@@ -62,6 +62,7 @@ static void die(const char *fmt, ...) {
 
 static uint64_t fbMcBase, fbSize, fbAperture;
 
+// A non-negative integer property PhxBringup published with setProperty(name, value, bits).
 static bool serviceProperty(io_service_t svc, const char *name, uint64_t *out) {
     CFStringRef key = CFStringCreateWithCString(NULL, name, kCFStringEncodingASCII);
     CFTypeRef v = key ? IORegistryEntryCreateCFProperty(svc, key, kCFAllocatorDefault, 0) : NULL;
@@ -77,18 +78,39 @@ static bool serviceProperty(io_service_t svc, const char *name, uint64_t *out) {
     return ok;
 }
 
+// phx-debug is published as a boolean (setProperty(name, bool)), so it reads back as kCFBooleanTrue, not as 1.
+static bool servicePropertyBool(io_service_t svc, const char *name, bool *out) {
+    CFStringRef key = CFStringCreateWithCString(NULL, name, kCFStringEncodingASCII);
+    CFTypeRef v = key ? IORegistryEntryCreateCFProperty(svc, key, kCFAllocatorDefault, 0) : NULL;
+    if (key)
+        CFRelease(key);
+    if (!v)
+        return false;
+    const bool isBool = CFGetTypeID(v) == CFBooleanGetTypeID();
+    if (isBool)
+        *out = CFBooleanGetValue((CFBooleanRef)v);
+    CFRelease(v);
+    return isBool;
+}
+
 static void open_kext(void) {
     io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PhxBringup"));
-    uint64_t debug = 0;
+    bool debug = false;
     if (!svc)
         die("PhxBringup service not found");
-    const bool ok = serviceProperty(svc, "phx-fb-mc-base", &fbMcBase) && serviceProperty(svc, "phx-fb-size", &fbSize) &&
-                    serviceProperty(svc, "phx-fb-aper-len", &fbAperture) && fbMcBase && fbSize && fbAperture &&
-                    serviceProperty(svc, "phx-debug", &debug);
-    kern_return_t kr = ok ? IOServiceOpen(svc, mach_task_self(), UC_TYPE, &conn) : kIOReturnNotFound;
-    IOObjectRelease(svc);
-    if (!ok)
-        die("cannot read PhxBringup's phx-fb-mc-base / phx-fb-size / phx-fb-aper-len / phx-debug");
+    const bool layout = serviceProperty(svc, "phx-fb-mc-base", &fbMcBase) && serviceProperty(svc, "phx-fb-size", &fbSize) &&
+                        serviceProperty(svc, "phx-fb-aper-len", &fbAperture) && fbMcBase && fbSize && fbAperture;
+    // Refuse before IOServiceOpen when debug is off, so nothing below runs against a kext that would reject it anyway.
+    const bool debugKnown = servicePropertyBool(svc, "phx-debug", &debug);
+    kern_return_t kr = (layout && debugKnown && debug) ? IOServiceOpen(svc, mach_task_self(), UC_TYPE, &conn)
+                                                        : kIOReturnNotPermitted;
+    IOObjectRelease(svc);   // the service is not needed past IOServiceOpen
+    if (!layout)
+        die("cannot read PhxBringup's phx-fb-mc-base / phx-fb-size / phx-fb-aper-len");
+    if (!debugKnown)
+        die("PhxBringup does not publish phx-debug as a boolean");
+    if (!debug)
+        die("PhxBringup runs without phxdebug=1: its debug selectors are closed");
     if (kr)
         die("IOServiceOpen: 0x%08x", kr);
     uint64_t in[2] = {1, 1u << 8}, out[4];
@@ -96,8 +118,6 @@ static void open_kext(void) {
     kr = IOConnectCallScalarMethod(conn, SEL_HELLO, in, 2, out, &n);
     if (kr)
         die("Hello: 0x%08x", kr);
-    if (debug != 1)
-        die("PhxBringup runs without phxdebug=1: its debug selectors are closed");
 }
 
 static uint32_t read_reg(uint32_t reg) {
@@ -243,6 +263,21 @@ static void print_reg(const char *name, uint32_t offset) {
     printf("%-20s 0x%04x: 0x%08x\n", name, phx_vcn40::kSeg1 + offset, read_reg(phx_vcn40::kSeg1 + offset));
 }
 
+// Registers outside the VCN that answer on a healthy chip (GRBM_STATUS is clear while the GC is idle, the SMUIO
+// GOLDEN_TSC counts, the SMU response register holds the last reply). A VCN register block that reads all-ones
+// means nothing on its own: the same read through the same path has to come back sane somewhere else.
+static void print_raw(const char *name, uint32_t reg) {
+    printf("%-20s 0x%05x: 0x%08x\n", name, reg, read_reg(reg));
+}
+
+static void print_control_registers(void) {
+    print_raw("GRBM_STATUS", 0x0DE3);
+    print_raw("GOLDEN_TSC_LO", 0x16a2e);
+    print_raw("GOLDEN_TSC_HI", 0x16a2d);
+    print_raw("SMU_RESP_REG", 0x1629A);
+    print_raw("SMU_MSG_REG", 0x16282);
+}
+
 // ---- commands ------------------------------------------------------------------------------------
 
 static int cmd_plan(void) {
@@ -261,6 +296,7 @@ static int cmd_status(void) {
     open_kext();
     printf("vram mc base 0x%llx size 0x%llx aperture 0x%llx\n", (unsigned long long)fbMcBase, (unsigned long long)fbSize,
            (unsigned long long)fbAperture);
+    print_control_registers();
     print_reg("UVD_POWER_STATUS", 0x0002);
     print_reg("UVD_STATUS", phx_vcn40::kUvdStatus);
     print_reg("UVD_VCPU_CNTL", phx_vcn40::kUvdVcpuCntl);
