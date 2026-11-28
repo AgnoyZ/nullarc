@@ -34,7 +34,6 @@
 #define SEL_HELLO 0
 #define SEL_READREGS 2
 #define SEL_DBG_VRAM_READ 102
-#define SEL_DBG_SMU 100
 #define SEL_DBG_FW_STAGE 104
 #define SEL_DBG_PSP_LOADIPFW 105
 #define SEL_DBG_WRITE_REG 108
@@ -510,24 +509,8 @@ static int cmd_peek(const char *offArg, const char *countArg) {
     return 0;
 }
 
-// Read-only: PPSMC_GetEnabledSmuFeatures (0x12, arg 0 = low dword, 1 = high dword), the same query Linux's smu13
-// issues. The bits name which DPM/PG features the SMU firmware currently manages.
-static int cmd_smufeatures(void) {
-    open_kext();
-    for (uint32_t half = 0; half < 2; half++) {
-        uint64_t in[2] = {0x12, half}, out[2] = {0, 0};
-        uint32_t n = 2;
-        kern_return_t kr = IOConnectCallScalarMethod(conn, SEL_DBG_SMU, in, 2, out, &n);
-        if (kr)
-            die("GetEnabledSmuFeatures(half %u): 0x%08x", half, kr);
-        printf("smu enabled features %s: 0x%08x (response 0x%02x)\n", half ? "hi" : "lo", (uint32_t)out[1],
-               (uint32_t)out[0]);
-    }
-    return 0;
-}
-
 static int usage(void) {
-    fprintf(stderr, "usage: vcnboot plan | status | peek <vram_byte_offset> [dwords] | smufeatures | "
+    fprintf(stderr, "usage: vcnboot plan | status | peek <vram_byte_offset> [dwords] "
                     "load <vcn_4_0_2.bin> | boot <fw_addr> <payload_bytes> | ringtest | stop\n");
     return 2;
 }
@@ -537,8 +520,6 @@ int main(int argc, char **argv) {
         return cmd_plan();
     if (argc == 2 && !strcmp(argv[1], "status"))
         return cmd_status();
-    if (argc == 2 && !strcmp(argv[1], "smufeatures"))
-        return cmd_smufeatures();
     if ((argc == 3 || argc == 4) && !strcmp(argv[1], "peek"))
         return cmd_peek(argv[2], argc == 4 ? argv[3] : NULL);
     if (argc == 2 && !strcmp(argv[1], "ringtest"))

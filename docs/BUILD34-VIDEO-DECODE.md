@@ -202,7 +202,7 @@ not a decode, not a Vulkan Video queue and not VideoToolbox acceleration.
 Hardware steps were run only after the user's explicit approval for each one. `load` was approved and run;
 `boot`, `ringtest` and `stop` were not.
 
-Measured, with the kext's read paths (`vcnboot status`, `peek`, `smufeatures`):
+Measured through the kext's read paths (`vcnboot status`, `vcnboot peek`, and the existing `phxctl` SMU query):
 
 | Observation | Value |
 |---|---|
