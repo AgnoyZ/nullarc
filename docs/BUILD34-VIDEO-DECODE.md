@@ -289,9 +289,56 @@ of the start plan: every step is verified by read-back and nothing can be read b
 Against the baseline kext the power commands report the kext's `NotPermitted` explicitly, so a closed allow-list
 is not mistaken for a silent SMU. The tool's mailbox use is held to the two power messages by its test.
 
-Not done on the hardware: the candidate is not built, installed or loaded, no `PowerUpVcn` has been sent, and no
-VCN register has been read with the block powered. The candidate changes what the root-only, `phxdebug=1`
+Not done on the hardware at that point: the candidate was not built, installed or loaded, no `PowerUpVcn` had been
+sent, and no VCN register had been read with the block powered. The next section builds it; it is still not
+installed or loaded. The candidate changes what the root-only, `phxdebug=1`
 debug selector may ask the SMU; it changes nothing on the boot path, the GFX/compute queues or the desktop.
+
+## The candidate is built; it is not installed, November 28
+
+`tools/build34_vcn_power_candidate.py` builds two bundles through the unchanged `src/phxbringup/build.sh` and the
+pinned MacKernelSDK (`3f750085…`), into an ignored `build/vcn-power-candidate-<date>-private` directory:
+
+| | control | candidate |
+|---|---|---|
+| source | the baseline `81f45aa2…` | the same with `vcn_power.py`'s four lines |
+| binary SHA-256 | `0414c22119bad9526a33ec97bb56b9e7a8fd26320976cf24e0cb541d0d882d10` | `a352ae4e2caf30cf4c118b4b0916cc527e3b459d6bedbbd47a729bb5626d88f8` |
+| image UUID | `2d6c39b3-1a0c-3e7f-979a-2821456a53b3` | `72db7f39-b2ef-37df-9f83-4a0144d3961c` |
+| kernel imports | 375 | 375, the same set |
+| warnings | the 3 known `-Wshadow` | the same 3 |
+
+The control is the accepted R1b image byte for byte (`0414c221…` is the `restore_binary_sha256` of the map-observer
+installation record), which is what makes the candidate meaningful: the toolchain, the SDK and the recipe still
+produce the image this Mac boots, so every difference between the two is the four lines. Four separate runs gave the
+same candidate hash.
+
+The difference is accounted for down to the byte, and the tool refuses unless it is. The two images have the same
+length; 80 bytes differ. One of them is in `__TEXT,__text`: inside `doDbgSmu` (`0x5c60..0x5d2c`, 204 bytes) the
+compiler turned the allow-list switch into a 64-bit bitmap, `movabs $0x87fcc000e, %rcx` followed by a bit test of the
+message id. In the candidate that immediate is `0x87fcc00ce`: bits 6 and 7 are set, no other bit changes. The
+other 79 bytes are the image UUID and the ad-hoc code signature, which follow from that one byte. The bundle's
+`Info.plist` and `CodeResources` are identical to the control's; the only bundle file that differs is the executable.
+
+`tools/vcn_power_trial.py` installs and rolls back on the EFI, one reviewed step at a time, and does nothing else:
+it starts no process, so it cannot mount the EFI, restart, load a kext or open the driver. `check` is read-only and
+reports which image is installed and whether the bundle holds exactly the three reviewed files. `install` requires
+the whole accepted R1b bundle to be installed and no backup to exist, copies the bundle to
+`EFI/OC/PhxBringup-R1b-backup-<date>`, verifies that copy, then replaces the one executable through a written,
+fsynced and renamed sibling and re-reads the result. `rollback` requires the candidate to be installed and the backup
+to be the accepted image, and puts it back the same way. Each step checks the exact SHA-256 of what it touches and
+refuses, writing nothing, on any surprise. `tests/test_build34_vcn_power_trial.py` runs the whole install and rollback
+against a fake EFI in a temporary directory with the two real images, and every refusal path: a wrong candidate, an
+unknown installed image, an extra file, a symlink, a corrupt backup, two backups.
+
+The state of this Mac when this was written: the ESP (`disk0s1`, "NO NAME", FAT32) is not mounted, and
+`/Volumes/EFI` is only an empty root-owned skeleton (`EFI/OC/Kexts/`, no `OpenCore.efi`), which the tool correctly
+does not accept as the EFI. `check` therefore reports that no EFI is mounted. Nothing was mounted, written,
+installed, loaded or restarted, and no SMU message was sent.
+
+Installing the candidate replaces the kernel OpenCore injects at boot. That is a boot-chain change and needs its
+own explicit authorization and a restart; the rollback above returns to the recorded R1b image. Once the candidate
+is loaded, the first hardware step is one `vcnboot powerup`, then `vcnboot status`: `UVD_POWER_STATUS` reading
+`0x101` would confirm the hypothesis; anything else refutes it and is worth recording.
 
 ## Validation and next gate
 

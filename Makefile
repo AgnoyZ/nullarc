@@ -526,3 +526,4 @@ build-build34-map-candidate:
 	python3 -B tools/build34_map_candidate.py --sdk "$(KERNEL_SDK)" --out "$(MAP_CANDIDATE_OUT)"
 	python3 -B tests/test_phx_vcn40_tool.py
 	python3 -B tests/test_upstream34_vcn_power.py
+	python3 -B tests/test_build34_vcn_power_trial.py
