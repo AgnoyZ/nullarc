@@ -449,3 +449,80 @@ real `MessageAvc`/`MessageHevc` and IT tables (including the
 not the SPS), surface layout from the address library, a real `Transport`
 over the kext's queue, DPB ownership and reference management, and every
 hardware gate above. No VCN decode has run.
+
+## The H.264 bitstream parser, November 29
+
+`src/vcn/phx_bitstream.h` is the bit reader the parsers share: `ue`/`se`,
+a sticky overflow flag, RBSP unescaping, `rbsp_trailing_bits`, and Annex-B and
+length-prefixed NAL splitting. `src/vcn/phx_h264_parser.{h,cpp}` reads
+parameter sets, slice headers and access-unit boundaries (ISO/IEC 14496-10
+7.3.2.1, 7.3.2.2, 7.3.3, 7.4.1.2.4), derives the POC (8.2.1.1) and keeps the
+decoded-picture buffer with the sliding window (8.2.5.3). The output model is
+the Vulkan video one that radv's `get_h264_param` consumes, so the field names
+can be read side by side with `vulkan_video_codec_h264std.h`. Only headers are
+read; macroblock data is never touched. The layer is pure CPU and does not go
+near the device or the kext.
+
+A picture is completed by the first slice of the next one (`parseNal`) or by
+`flush()`. Each picture carries the reference slots of the DPB as it was
+before the picture was inserted, which is what radv passes as
+`pReferenceSlots`. An IDR empties the DPB first, so its own list is empty.
+
+Refused at the slice that needs it, rather than mis-decoded: FMO, field-coded
+and MBAFF pictures, POC types 1 and 2, 4:2:2 and 4:4:4, `gaps_in_frame_num`,
+weighted prediction, long-term references and MMCO. Only the sliding window is
+implemented. This is the same subset radv can send: it never fills
+`num_slice_groups_minus1` or `pic_init_qs_minus26`. The VUI and HRD
+parameters are walked to find the end of the SPS and then dropped.
+
+The reference is an independent Python reader written from the spec, not from
+the C++, run over a real stream: adafruit/pi_hello_video `hello_video/test.h264`
+(31,008,729 bytes, 1920x1080, Main profile level 4.1; 3242 NAL units, 360
+pictures = 15 IDR + 180 P + 165 B, 8 slices each, POC type 0 with a wrap in the
+second half, sliding window of 2). The sample is not in the repository.
+`PHX_H264_SAMPLE=<path> ./build/tests/test_phx_h264_parser` parses all of it
+under ASan/UBSan and compares every picture's type, `frame_num`,
+`pic_order_cnt_lsb`, POC, slice count and reference set against
+`tests/phx_h264_sample_trace.h`, which the Python reader generates. Without
+the variable the comparison is skipped with a message; the embedded SPS, PPS
+and synthetic streams still run.
+
+The synthetic streams are written by a bit writer in the test, in syntax
+order, for what the real stream does not contain: B pictures that are
+references, POC wrap in both directions and exactly at half the range,
+`frame_num` wrap, `delta_pic_order_cnt_bottom`, multi-slice pictures with
+slice types 5..9, SP and SI, reference-list modification commands, a second
+IDR, every VUI branch alone and together, and each refused feature. The
+writer applies emulation prevention itself, so every synthetic NAL round-trips
+through the unescaping.
+
+Evidence this is worth: the tests and the real stream found seven real defects
+while the layer was written (below), and all 54 deliberate defects of a
+mutation run are killed, after tests were added for the five that survived the
+first run.
+
+The defects the tests found:
+
+- `parseSliceHeader` built a fresh header and lost the NAL type and
+  `nal_ref_idc` the caller had filled in, so every IDR was read as a
+  non-IDR slice.
+- `parseNal` returned the default `ok = false` on its success path; only the
+  path that completed a picture ever set it.
+- A picture's reference list was collected before the IDR emptied the DPB, so
+  an IDR was handed a list of pictures it must not reference.
+- `parseAnnexB`/`parseLengthPrefixed` did not flush, so the last picture of a
+  buffer was never returned while the comment said it was.
+- The SPS stopped before the VUI, so any SPS with `vui_parameters_present_flag`
+  (the real stream's) could not reach its stop bit.
+- Neither parameter set checked `rbsp_trailing_bits`, so a set truncated right
+  after its last field was accepted as valid.
+- In the bit reader: `ue()` on an empty or all-zero input did not set overflow;
+  unescaping used a run-of-zeros counter and removed a data `0x03` in
+  `00 00 03 03`; Annex-B splitting dropped the last NAL unit of a buffer.
+
+Still open, none of it hardware evidence: mapping these structures onto
+`StdVideoH264*`/`StdVideoDecodeH264*` and the VCN message, reference list
+construction (`RefPicList0/1` from the modification commands), output order
+and slot release, the HEVC parser, surface layout, a real `Transport` over the
+kext's queue, and every hardware gate above. Entropy decoding (CAVLC, CABAC)
+is the VCN's and is not parsed here. No VCN decode has run.

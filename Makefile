@@ -11,6 +11,8 @@ TESTS = $(TEST_BIN_DIR)/test_rdna3_discovery_uma \
         $(TEST_BIN_DIR)/test_phx_vcn40 \
         $(TEST_BIN_DIR)/test_phx_vcn_msg \
         $(TEST_BIN_DIR)/test_phx_vcn_session \
+        $(TEST_BIN_DIR)/test_phx_bitstream \
+        $(TEST_BIN_DIR)/test_phx_h264_parser \
         $(TEST_BIN_DIR)/test_rdna3_ip_dcn \
         $(TEST_BIN_DIR)/test_rdna3_ucode \
         $(TEST_BIN_DIR)/test_r3n_abi \
@@ -59,6 +61,14 @@ $(TEST_BIN_DIR)/test_phx_vcn40: tests/test_phx_vcn40.cpp tests/phx_vcn40_expecte
 
 $(TEST_BIN_DIR)/test_phx_vcn_msg: tests/test_phx_vcn_msg.cpp tests/phx_vcn_msg_mesa.h src/amd/phx_vcn_msg.h | $(TEST_BIN_DIR)
 	$(CXX) $(CXXFLAGS) $(INCLUDES) -fsanitize=address,undefined -fno-sanitize-recover=all $< -o $@
+
+$(TEST_BIN_DIR)/test_phx_bitstream: tests/test_phx_bitstream.cpp src/vcn/phx_bitstream.h | $(TEST_BIN_DIR)
+	$(CXX) $(CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all $(INCLUDES) $< -o $@
+
+$(TEST_BIN_DIR)/test_phx_h264_parser: tests/test_phx_h264_parser.cpp tests/phx_h264_sample_trace.h \
+        src/vcn/phx_h264_parser.cpp src/vcn/phx_h264_parser.h src/vcn/phx_bitstream.h | $(TEST_BIN_DIR)
+	$(CXX) $(CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all $(INCLUDES) -Itests \
+        tests/test_phx_h264_parser.cpp src/vcn/phx_h264_parser.cpp -o $@
 
 $(TEST_BIN_DIR)/test_phx_vcn_session: tests/test_phx_vcn_session.cpp src/vcn/phx_vcn_session.cpp src/vcn/phx_vcn_session.h src/amd/phx_vcn_msg.h | $(TEST_BIN_DIR)
 	$(CXX) $(CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all $(INCLUDES) tests/test_phx_vcn_session.cpp src/vcn/phx_vcn_session.cpp -o $@
