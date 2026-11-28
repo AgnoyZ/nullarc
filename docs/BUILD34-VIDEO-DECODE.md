@@ -215,7 +215,8 @@ Measured through the kext's read paths (`vcnboot status`, `vcnboot peek`, and th
 
 What the Linux ftrace in `hardware/dumps/firebat_u6c` shows: the driver's first access to the VCN is a read of
 `UVD_POWER_STATUS` (dword `0x7e02`) that returns `0x101`, before any write to a VCN register and with no VCN power
-message to the SMU. The same dword on this Mac reads `0xffffffff`.
+message to the SMU (as far as this trace shows — see the next section: it does not show SMU messages). The same
+dword on this Mac reads `0xffffffff`.
 
 Ruled out by these measurements, not by reasoning:
 
@@ -237,6 +238,60 @@ Corrections to earlier notes in this file: `0x0DE3` is the kext's read-back barr
 
 Next: nothing further is run on the hardware until the cause of the all-ones reads is found by reading, or the
 user approves a specific next step. `boot` would write to registers that currently cannot be read back.
+
+## Why the VCN reads all ones: it is power-gated by default, November 28
+
+Found by reading the Linux source, not by measuring. `smu_v13_0_4_ppsmc.h` says of message `0x07`:
+`PPSMC_MSG_PowerUpVcn — Power up VCN; VCN is power gated by default`. The Linux driver sends it in
+`smu_hw_init()` (`amdgpu_smu.c`), on the APU path and unconditionally:
+
+```c
+if (smu->is_apu) {
+    ret = smu_set_gfx_imu_enable(smu);              /* EnableGfxImu, 0x16 */
+    for (i = 0; i < adev->vcn.num_vcn_inst; i++)
+        smu_dpm_set_vcn_enable(smu, true, i);       /* PowerUpVcn, 0x07, arg = instance << 16 */
+    smu_dpm_set_jpeg_enable(smu, true);             /* PowerUpJpeg, 0x22 */
+    ...
+}
+```
+
+so it is the line after the `EnableGfxImu` this Mac's boot already sends. `tools/phxctl/bringup5.sh` sends
+`0x03, 0x02, 0x16` "in the Linux order" and stops there; `0x07` and `0x22` never went out. (The same message is
+also sent from `smu_set_default_dpm_table()` when `pg_flags` has `AMD_PG_SUPPORT_VCN`; the APU path above does not
+depend on that.) The SMU firmware's own enabled-feature mask, measured on this Mac earlier today
+(`lo 0xf3fff7ff`, `hi 0x07a5f3f3`), has bit 5 `VCN_DPM` and bit 27 `DS_VCN` set: the SMU counts VCN power as
+something it gates. The earlier note that "the driver's first VCN access is a read of `UVD_POWER_STATUS` with no
+VCN power message to the SMU" was read off the ftrace and is wrong about the cause: `regtrace_init.txt` records
+`amdgpu_device_rreg/wreg` only, and the SMU messages and PSP commands do not go through those two functions, so
+the power-up cannot be in it.
+
+Nothing on this Mac ever sent that message. `PhxBringup`'s debug SMU selector (100) is an allow-list that did not
+name `PowerUpVcn` (`0x07`) or `PowerDownVcn` (`0x06`), and `vcnboot` had no command that would. So the VCN MMIO
+domain answering `0xffffffff`, every register of both segments, is what a block that was never powered reads like
+through this path; the PSP reporting success for the firmware load does not power the block it was loaded for.
+This accounts for the measurements above: the same dword indexes, the same enabled SMU feature bits, a working
+read path, and a VCN that is off. It is an explanation that fits; it is not yet a measurement. The measurement
+that would confirm it is one `PowerUpVcn` followed by `UVD_POWER_STATUS` reading `0x101`.
+
+The build34 driver must stay the exact accepted baseline (`81f45aa2…`), so the kext change is a candidate and not
+an edit: `tools/upstream34_layout/vcn_power.py` holds the deterministic transform of the baseline
+`PhxBringup.cpp` and `PhxNativeABI.h` — two rows in the allow-list and the two message ids, nothing else — and
+refuses any input that is not the baseline. `tests/test_upstream34_vcn_power.py` checks that the candidate is the
+baseline plus exactly those four lines and reversible to it byte for byte, and compiles the real `doDbgSmu`
+extracted from the candidate against a fake owner (ASan/UBSan): `0x06` and `0x07` reach `smuMessage()` with the
+instance argument intact, every other id is refused before the mailbox as before, and the debug, privilege and
+shape gates still come first. The baseline function, through the same fixture, refuses the two messages.
+
+`vcnboot` gains `powerup` and `powerdown`, which send `PowerUpVcn` / `PowerDownVcn` (instance 0) and require the
+SMU's `0x1`, then re-read the power registers and `UVD_STATUS`. `status` prints whether the VCN domain answers or
+reads all ones. `boot` now refuses when the domain reads all ones, before it writes the shared page or any step
+of the start plan: every step is verified by read-back and nothing can be read back from a block that is off.
+Against the baseline kext the power commands report the kext's `NotPermitted` explicitly, so a closed allow-list
+is not mistaken for a silent SMU. The tool's mailbox use is held to the two power messages by its test.
+
+Not done on the hardware: the candidate is not built, installed or loaded, no `PowerUpVcn` has been sent, and no
+VCN register has been read with the block powered. The candidate changes what the root-only, `phxdebug=1`
+debug selector may ask the SMU; it changes nothing on the boot path, the GFX/compute queues or the desktop.
 
 ## Validation and next gate
 

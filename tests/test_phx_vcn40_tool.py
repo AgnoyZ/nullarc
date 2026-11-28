@@ -3,8 +3,9 @@
 
 Compiles tools/phxctl/vcnboot.cpp on this Mac, runs its only hardware-free command (`plan`) and checks that it
 prints exactly the start plan src/amd/phx_vcn40.h builds, with absolute register addresses. It also reads the
-tool's source: the only PhxBringup selectors it may use are the six read/staging ones, and it must not adopt a
-queue, submit an indirect buffer, ring a doorbell, or spawn a process.
+tool's source: the only PhxBringup selectors it may use are the read/staging ones and the SMU mailbox, and through
+the mailbox only the two VCN power messages (Linux smu_set_default_dpm_table's PowerUpVcn / PowerDownVcn). It must
+not adopt a queue, submit an indirect buffer, ring a doorbell, or spawn a process.
 
 Nothing here opens PhxBringup, needs root, or touches a register.
 """
@@ -69,7 +70,11 @@ START_PLAN = [
 ]
 SEG1 = 0x7E00
 ALLOWED_SELECTORS = {"SEL_HELLO": 0, "SEL_READREGS": 2, "SEL_DBG_VRAM_READ": 102, "SEL_DBG_FW_STAGE": 104,
-                      "SEL_DBG_PSP_LOADIPFW": 105, "SEL_DBG_WRITE_REG": 108, "SEL_DBG_VRAM_WRITE": 109}
+                      "SEL_DBG_PSP_LOADIPFW": 105, "SEL_DBG_WRITE_REG": 108, "SEL_DBG_VRAM_WRITE": 109,
+                      "SEL_DBG_SMU": 100}
+VCN_POWER_MESSAGES = {"kSmuPowerUpVcn": 0x07, "kSmuPowerDownVcn": 0x06}   # smu_v13_0_4_ppsmc.h
+KEXT_ABI = os.path.join(ROOT, "src", "phxbringup", "PhxNativeABI.h")
+KEXT = os.path.join(ROOT, "src", "phxbringup", "PhxBringup.cpp")
 
 
 class VcnbootTool(unittest.TestCase):
@@ -107,9 +112,11 @@ class VcnbootTool(unittest.TestCase):
         result = subprocess.run([self.bin], capture_output=True, text=True)
         self.assertEqual(result.returncode, 2)
         self.assertIn("plan | status", result.stderr)
+        self.assertIn("powerup | powerdown", result.stderr)
         for bad in (["status", "extra"], ["load"], ["load", "a", "b"], ["boot", "0x8008000000"], ["boot", "0x1", "1"],
                     ["boot", "0x8008000000", "0"], ["boot", "zz", "1"], ["boot", "0x8008000000", "1", "x"],
-                    ["boot", "0x8008000000", "99999999"], ["ringtest", "x"], ["stop", "y"], [""]):
+                    ["boot", "0x8008000000", "99999999"], ["ringtest", "x"], ["stop", "y"], ["powerup", "x"],
+                    ["powerdown", "1"], [""]):
             self.assertEqual(subprocess.run([self.bin] + bad, capture_output=True).returncode, 2, bad)
 
     def test_source_stays_within_the_debug_selectors(self):
@@ -117,12 +124,67 @@ class VcnbootTool(unittest.TestCase):
             source = handle.read()
         selectors = dict(re.findall(r"^#define\s+(SEL_[A-Z0-9_]+)\s+(\d+)\s*$", source, re.M))
         self.assertEqual({k: int(v) for k, v in selectors.items()}, ALLOWED_SELECTORS)
-        # no queue adoption, indirect-buffer submission, doorbell, SMU message or PSP ring control
-        for forbidden in ("SEL_SUBMIT", "SEL_CTX", "SEL_GEMVA", "SEL_DBG_ADOPTQ", "SEL_DBG_DOORBELL", "SEL_DBG_SMU",
+        # no queue adoption, indirect-buffer submission, doorbell or PSP ring control
+        for forbidden in ("SEL_SUBMIT", "SEL_CTX", "SEL_GEMVA", "SEL_DBG_ADOPTQ", "SEL_DBG_DOORBELL",
                           "SEL_DBG_PSP_RING", "SEL_DBG_PSP_CTL", "SEL_DBG_PSP_RAW", "SEL_DBG_CLAIM", "SEL_DBG_SYSMEM"):
             self.assertNotIn(forbidden, source)
         for forbidden in ("system(", "popen(", "execv", "fork(", "shutdown", "reboot"):
             self.assertNotIn(forbidden, source)
+
+    def test_the_smu_mailbox_carries_only_the_two_vcn_power_messages(self):
+        with open(TOOL) as handle:
+            source = handle.read()
+        # The message ids are named constants with the values Linux smu_v13_0_4_ppsmc.h gives them.
+        ids = dict(re.findall(r"^static const uint32_t (kSmu\w+) = (0x[0-9A-Fa-f]+)u;", source, re.M))
+        self.assertEqual({k: int(v, 16) for k, v in ids.items() if k.startswith("kSmuPower")},
+                         VCN_POWER_MESSAGES)
+        # Exactly one call site of the mailbox, and it sends one of the two ids with argument 0 (VCN instance 0).
+        calls = re.findall(r"IOConnectCallScalarMethod\(conn, SEL_DBG_SMU, in, 2, out, &n\)", source)
+        self.assertEqual(len(calls), 1)
+        body = source[source.index("static uint32_t vcn_smu(bool up) {"):source.index("static bool vcn_domain_answers(")]
+        self.assertIn("in[2] = {up ? kSmuPowerUpVcn : kSmuPowerDownVcn, 0}", body)
+        # The command rejects anything but the SMU's OK reply instead of continuing.
+        cmd = source[source.index("static int cmd_power(bool up) {"):source.index("// ---- commands ---")
+                      if "// ---- commands ---" in source[source.index("static int cmd_power(bool up) {"):] else len(source)]
+        self.assertIn("if (resp != kSmuOk) {", cmd)
+        self.assertLess(source.index("vcn_smu(up)"), source.index("print_vcn_power_registers();\n    if (up && !answered)"))
+
+    def test_boot_refuses_a_gated_block(self):
+        # 'boot' checks the VCN answers before it writes a single step: every step is verified by read-back, and a
+        # power-gated VCN reads all ones, so the plan could neither be verified nor trusted to have taken effect.
+        with open(TOOL) as handle:
+            source = handle.read()
+        boot = source[source.index("static int cmd_boot("):source.index("static int cmd_ringtest(")]
+        gate = boot.index("if (!vcn_domain_answers(NULL))")
+        self.assertLess(gate, boot.index("run_plan(plan"), "the gate precedes the start plan")
+        self.assertLess(gate, boot.index("vram_write32(kFwSharedOff, 1u << 2)"), "the gate precedes the shared page")
+
+    def test_the_candidate_kext_allows_the_vcn_power_messages(self):
+        # PhxBringup's debug SMU selector is an allow-list, and the build34 baseline does not name the two VCN power
+        # messages: through the baseline kext the tool's only power path is closed (that is the measured all-ones
+        # state of 2026-11-28). The reviewed change is the candidate tools/upstream34_layout/vcn_power.py applies to the
+        # exact baseline; the tool is useful only with that candidate loaded, so the candidate must carry both rows.
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "vcn_power", os.path.join(ROOT, "tools", "upstream34_layout", "vcn_power.py"))
+        vcn_power = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(vcn_power)
+        with open(KEXT_ABI) as handle:
+            abi = handle.read()
+        with open(KEXT) as handle:
+            kext = handle.read()
+        for name, value in (("PHX_PPSMC_PowerUpVcn", 0x07), ("PHX_PPSMC_PowerDownVcn", 0x06)):
+            m = re.search(r"^#define %s\s+(0x[0-9A-Fa-f]+)u" % name, vcn_power.ABI_INSERT, re.M)
+            self.assertIsNotNone(m, name)
+            self.assertEqual(int(m.group(1), 16), value, name)
+        # The baseline does not carry them (so a tool run against it fails closed with NotPermitted, not silently).
+        self.assertNotIn("PHX_PPSMC_PowerUpVcn", abi)
+        self.assertNotIn("PHX_PPSMC_PowerUpVcn", kext)
+        candidate = vcn_power.candidate_sources(kext.encode(), abi.encode())
+        kext = candidate[vcn_power.DRIVER].decode()
+        listing = kext[kext.index("IOReturn IOAccelPhxNativeClient::doDbgSmu("):kext.index("IOReturn IOAccelPhxNativeClient::doDbgPspRing(")]
+        for name in ("PHX_PPSMC_PowerUpVcn", "PHX_PPSMC_PowerDownVcn"):
+            self.assertRegex(listing, r"case %s:\s*\n\s*case |case %s:\s*\n\s*break;" % (name, name), name)
 
     def test_plan_does_not_open_the_kext(self):
         with open(TOOL) as handle:
