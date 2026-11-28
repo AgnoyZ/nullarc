@@ -23,7 +23,7 @@ static BootInput goodInput() {
     in.fwSharedMc = in.contextMc + kContextBytes;
     in.ringMc = in.fwSharedMc + kFwSharedBytes;
     in.ringDw = 1024;
-    in.fwBytes = 403584;                          // vcn_4_0_2.bin's common header ucode_size_bytes
+    in.fwBytes = 403600;                          // vcn_4_0_2.bin: ucode_size_bytes (0x62890)
     in.gbAddrConfig = 0x242;                      // Phoenix GB_ADDR_CONFIG
     return in;
 }
@@ -100,7 +100,8 @@ int main() {
     BootPlan p;
     assert(buildBootPlan(in, p));
     assert(p.count == 45);
-    assert(p.fwCacheBytes == 0x63000);           // page_align(403584 + 8)
+    assert(p.fwCacheBytes == 0x63000);           // page_align(403600 + 8) = 405504 -> 405504
+    assert(p.fwCacheBytes > in.fwBytes && p.fwCacheBytes - in.fwBytes <= kPageSize);
     assert(p.vcpuPoll == 35);
 
     // The composed values, from the Linux shifts: MUXA0/MUXB0 carry VARx_n = n for n = 1..4, MUX = 0, 1, 2,
@@ -255,6 +256,39 @@ int main() {
         assert(!buildBootPlan(b, q) && q.count == 0);
         // p itself is untouched by every check above
         assert(p.count == 45 && p.vcpuPoll == 35);
+    }
+
+    // ---- 4b. the stop plan, step by step (vcn_v4_0_3_stop without DPG) ----
+    {
+        BootPlan q;
+        memset(&q, 0xA5, sizeof(q));
+        assert(buildStopPlan(q));
+        assert(q.count == 12 && q.vcpuPoll == 0 && q.fwCacheBytes == 0);
+        uint32_t k = 0;
+        const auto waitAll = [&](uint32_t offset, uint32_t mask) {
+            const Step &w = at(q, k++);
+            assert(w.op == Op::WaitAll && w.reg == kSeg1 + offset && w.a == mask && w.b == 0);
+            assert(w.timeoutUs == 1000000);
+        };
+        waitAll(kUvdLmiStatus, kLmiStatusCleanAll);
+        expectRmw(q, k++, kUvdLmiCtrl2, 0, kLmiCtrl2StallArbUmc);
+        waitAll(kUvdLmiStatus, kLmiStatusUmcClean);
+        expectRmw(q, k++, kUvdRbArbCtrl, 0, kRbArbCtrlVcpuDis);
+        expectRmw(q, k++, kUvdVcpuCntl, 0, kVcpuCntlBlkRst);
+        expectRmw(q, k++, kUvdVcpuCntl, kVcpuCntlClkEn, 0);
+        expectRmw(q, k++, kUvdSoftReset, 0, kSoftResetLmiUmc);
+        expectRmw(q, k++, kUvdSoftReset, 0, kSoftResetLmi);
+        {
+            const Step &c = at(q, k++);
+            assert(c.op == Op::Clear && c.reg == kSeg1 + kUvdStatus);
+        }
+        expectRmw(q, k++, kUvdCgcCtrl, 0, (1u << kCgcCtrlClkGateDlyShift) | (4u << kCgcCtrlClkOffDelayShift));
+        expectRmw(q, k++, kUvdCgcCtrl, 0, kCgcCtrlModes);
+        expectRmw(q, k++, kUvdSuvdCgcCtrl, 0, kSuvdCgcCtrlModes);
+        assert(k == q.count);
+        // the stop plan touches only VCN registers the boot plan also knows
+        for (uint32_t i = 0; i < q.count; i++)
+            assert(q.steps[i].reg >= kSeg1 && q.steps[i].reg < kSeg1 + 0x1000);
     }
 
     // ---- 5. helpers ----

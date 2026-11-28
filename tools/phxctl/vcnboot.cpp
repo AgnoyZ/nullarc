@@ -1,0 +1,468 @@
+// vcnboot: bring up the Radeon 780M's VCN 4.0.2 unified queue through PhxBringup's existing debug selectors
+// (root, phxdebug=1).
+//
+//   vcnboot plan                    print the start plan; no PhxBringup, no root, no register
+//   vcnboot status                  read the VCN status registers
+//   vcnboot load <vcn_4_0_2.bin>    hand the firmware to the PSP (LOAD_IP_FW, type 13); prints the address it answers
+//   vcnboot boot <fw_addr> <crc32>  check the VRAM windows are free, prepare the shared page, run the start plan
+//   vcnboot ringtest                one END on the ring, then wait for the read pointer to move
+//   vcnboot stop                    run the stop plan
+//
+// build (on the Mac): clang++ -std=c++17 -O2 -o vcnboot tools/phxctl/vcnboot.cpp src/amd/rdna3_vcn_firmware.cpp -I src -I src/amd \
+//            -framework IOKit -framework CoreFoundation
+//
+// Only selectors PhxBringup already has are used: READREGS (2), VRAM read (102), FW stage (104), LOAD_IP_FW (105),
+// register write (108) and VRAM write (109). No queue is adopted and no indirect buffer is submitted: nothing here
+// reaches MES, the CP or a client's VM. The ring is driven through UVD_RB_WPTR, as Linux does it without a doorbell.
+// Not done here: DPG power gating, interrupts, VM flushes, a decode. A passing ringtest shows that the VCPU took
+// the ring and consumed one command, and nothing more.
+#include <IOKit/IOKitLib.h>
+#include <CoreFoundation/CoreFoundation.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include "phx_vcn40.h"
+#include "rdna3_vcn_firmware.h"
+
+#define UC_TYPE 0x4E34384Eu
+#define SEL_HELLO 0
+#define SEL_READREGS 2
+#define SEL_DBG_VRAM_READ 102
+#define SEL_DBG_FW_STAGE 104
+#define SEL_DBG_PSP_LOADIPFW 105
+#define SEL_DBG_WRITE_REG 108
+#define SEL_DBG_VRAM_WRITE 109
+
+// VRAM layout of the build34 bring-up (tools/phxctl/PhxUpstream34Layout.h): the GART and its tables below 0x8000000,
+// the PSP's TMR at [0x8000000, 0xC000000). The VCN's own windows start 4 MiB after the TMR and are checked to read
+// zero before anything is written to them.
+#define VCN_WINDOWS_OFFSET 0x0C400000ull
+#define VCN_RING_DW 1024
+#define VCN_FW_SLOT 0x900000u   // fw_buf offset, above the GFX firmware (whose last payload ends at 0x8C0000)
+
+static io_connect_t conn;
+
+static void die(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    fprintf(stderr, "vcnboot: ");
+    vfprintf(stderr, fmt, ap);
+    fputc('\n', stderr);
+    va_end(ap);
+    exit(1);
+}
+
+// ---- transport -------------------------------------------------------------------------------
+
+static uint64_t fbMcBase, fbSize, fbAperture;
+
+static bool serviceProperty(io_service_t svc, const char *name, uint64_t *out) {
+    CFStringRef key = CFStringCreateWithCString(NULL, name, kCFStringEncodingASCII);
+    CFTypeRef v = key ? IORegistryEntryCreateCFProperty(svc, key, kCFAllocatorDefault, 0) : NULL;
+    if (key)
+        CFRelease(key);
+    if (!v)
+        return false;
+    SInt64 n = 0;
+    const bool ok = CFGetTypeID(v) == CFNumberGetTypeID() && CFNumberGetValue((CFNumberRef)v, kCFNumberSInt64Type, &n) && n >= 0;
+    CFRelease(v);
+    if (ok)
+        *out = (uint64_t)n;
+    return ok;
+}
+
+static void open_kext(void) {
+    io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PhxBringup"));
+    uint64_t debug = 0;
+    if (!svc)
+        die("PhxBringup service not found");
+    const bool ok = serviceProperty(svc, "phx-fb-mc-base", &fbMcBase) && serviceProperty(svc, "phx-fb-size", &fbSize) &&
+                    serviceProperty(svc, "phx-fb-aper-len", &fbAperture) && fbMcBase && fbSize && fbAperture &&
+                    serviceProperty(svc, "phx-debug", &debug);
+    kern_return_t kr = ok ? IOServiceOpen(svc, mach_task_self(), UC_TYPE, &conn) : kIOReturnNotFound;
+    IOObjectRelease(svc);
+    if (!ok)
+        die("cannot read PhxBringup's phx-fb-mc-base / phx-fb-size / phx-fb-aper-len / phx-debug");
+    if (kr)
+        die("IOServiceOpen: 0x%08x", kr);
+    uint64_t in[2] = {1, 1u << 8}, out[4];
+    uint32_t n = 4;
+    kr = IOConnectCallScalarMethod(conn, SEL_HELLO, in, 2, out, &n);
+    if (kr)
+        die("Hello: 0x%08x", kr);
+    if (debug != 1)
+        die("PhxBringup runs without phxdebug=1: its debug selectors are closed");
+}
+
+static uint32_t read_reg(uint32_t reg) {
+    uint64_t in[3] = {reg, 1, 0xFFFFFFFFull};
+    uint32_t val = 0;
+    size_t sz = 4;
+    kern_return_t kr = IOConnectCallMethod(conn, SEL_READREGS, in, 3, NULL, 0, NULL, NULL, &val, &sz);
+    if (kr)
+        die("read register 0x%x: 0x%08x", reg, kr);
+    return val;
+}
+
+// Returns what the register reads back after the write.
+static uint32_t write_reg(uint32_t reg, uint32_t value) {
+    uint64_t in[2] = {reg, value}, out[1] = {0};
+    uint32_t n = 1;
+    kern_return_t kr = IOConnectCallScalarMethod(conn, SEL_DBG_WRITE_REG, in, 2, out, &n);
+    if (kr)
+        die("write register 0x%x: 0x%08x", reg, kr);
+    return (uint32_t)out[0];
+}
+
+static void vram_write32(uint64_t byteOff, uint32_t value) {
+    uint64_t in[2] = {byteOff, value};
+    kern_return_t kr = IOConnectCallScalarMethod(conn, SEL_DBG_VRAM_WRITE, in, 2, NULL, NULL);
+    if (kr)
+        die("VRAM write at +0x%llx: 0x%08x", (unsigned long long)byteOff, kr);
+}
+
+// count dwords from VRAM; false when the call fails (a failed read is never treated as data).
+static bool vram_read(uint64_t byteOff, uint32_t count, uint32_t *out) {
+    uint64_t in[2] = {byteOff, count};
+    size_t sz = count * 4;
+    return IOConnectCallMethod(conn, SEL_DBG_VRAM_READ, in, 2, NULL, 0, NULL, NULL, out, &sz) == kIOReturnSuccess &&
+           sz == count * 4;
+}
+
+// True when every dword of [byteOff, byteOff + bytes) reads zero.
+static bool vram_is_zero(uint64_t byteOff, uint64_t bytes) {
+    uint32_t buf[256];
+    for (uint64_t o = 0; o < bytes; o += sizeof(buf)) {
+        const uint32_t n = (uint32_t)((bytes - o < sizeof(buf) ? bytes - o : sizeof(buf)) / 4);
+        if (!vram_read(byteOff + o, n, buf))
+            return false;
+        for (uint32_t i = 0; i < n; i++)
+            if (buf[i])
+                return false;
+    }
+    return true;
+}
+
+// ---- the VCN's windows -------------------------------------------------------------------------
+
+static const uint64_t kStackOff = VCN_WINDOWS_OFFSET;
+static const uint64_t kContextOff = kStackOff + phx_vcn40::kStackBytes;
+static const uint64_t kFwSharedOff = kContextOff + phx_vcn40::kContextBytes;
+static const uint64_t kRingOff = kFwSharedOff + phx_vcn40::kFwSharedBytes;
+static const uint64_t kWindowsBytes = VCN_RING_DW * 4 + phx_vcn40::kStackBytes + phx_vcn40::kContextBytes +
+                                      phx_vcn40::kFwSharedBytes;
+
+// `base` is the GPU's FB location in MC space (phx-fb-mc-base): the plan is the same offline and live, only the
+// base differs.
+static phx_vcn40::BootInput bootInput(uint64_t base, uint64_t fwAddr, uint32_t fwBytes) {
+    phx_vcn40::BootInput in{};
+    in.vramBase = base;
+    in.vramSize = 4ull << 30;                     // this GPU's UMA carve-out (phx-fb-size)
+    in.fwTmrMc = fwAddr;
+    in.stackMc = base + kStackOff;
+    in.contextMc = base + kContextOff;
+    in.fwSharedMc = base + kFwSharedOff;
+    in.ringMc = base + kRingOff;
+    in.ringDw = VCN_RING_DW;
+    in.fwBytes = fwBytes;
+    in.gbAddrConfig = 0x242;                      // Phoenix GB_ADDR_CONFIG (docs/stage3-acceleration-plan.md, step D)
+    return in;
+}
+
+// ---- running a plan ------------------------------------------------------------------------------
+
+static bool wait_reg(uint32_t reg, uint32_t mask, uint32_t expected, uint32_t timeoutUs, uint32_t *last) {
+    for (uint32_t waited = 0;; waited += 100) {
+        const uint32_t v = read_reg(reg);
+        if ((v & mask) == expected) {
+            *last = v;
+            return true;
+        }
+        if (waited >= timeoutUs) {
+            *last = v;
+            return false;
+        }
+        usleep(100);
+    }
+}
+
+// Runs a plan step by step. Every write is checked against its read-back: the bits the step means to set are set,
+// the bits it means to clear are clear, and no other bit moved. Stops at the first step that fails.
+// Returns false with *failedAt = the step and *lastValue = what the register last read.
+static bool run_plan(const phx_vcn40::BootPlan &plan, uint32_t *failedAt, uint32_t *lastValue) {
+    for (uint32_t i = 0; i < plan.count; i++) {
+        const phx_vcn40::Step &s = plan.steps[i];
+        const uint32_t r = s.reg;   // plan registers are absolute (kSeg1 + offset) already
+        const uint32_t before = (s.op == phx_vcn40::Op::Rmw) ? read_reg(r) : 0;
+        uint32_t back = 0;
+        bool ok = true;
+        switch (s.op) {
+        case phx_vcn40::Op::Write:
+            back = write_reg(r, s.a);
+            ok = back == s.a;
+            break;
+        case phx_vcn40::Op::Rmw:
+            back = write_reg(r, (before & ~s.a) | s.b);
+            ok = (back & ~s.a) == (before & ~s.a) && (back & s.a) == (s.b & s.a) && (back & s.b) == s.b;
+            break;
+        case phx_vcn40::Op::Clear:
+            back = write_reg(r, 0);
+            ok = back == 0;
+            break;
+        case phx_vcn40::Op::Poll:
+        case phx_vcn40::Op::Stall:
+        case phx_vcn40::Op::WaitAll: {
+            const uint32_t expected = s.op == phx_vcn40::Op::WaitAll ? s.a : s.b;
+            ok = wait_reg(r, s.a, expected, s.timeoutUs, &back);
+            break;
+        }
+        }
+        if (!ok) {
+            *failedAt = i;
+            *lastValue = back;
+            return false;
+        }
+    }
+    return true;
+}
+
+static void print_step(uint32_t i, const phx_vcn40::Step &s) {
+    const char *op = s.op == phx_vcn40::Op::Write ? "write  " : s.op == phx_vcn40::Op::Rmw ? "rmw    " :
+                     s.op == phx_vcn40::Op::Poll ? "poll   " : s.op == phx_vcn40::Op::Stall ? "stall  " :
+                     s.op == phx_vcn40::Op::WaitAll ? "waitall" : "clear  ";
+    printf("%2u %s 0x%04x a=0x%08x b=0x%08x t=%u\n", i, op, s.reg, s.a, s.b, s.timeoutUs);
+}
+
+static void print_reg(const char *name, uint32_t offset) {
+    printf("%-20s 0x%04x: 0x%08x\n", name, phx_vcn40::kSeg1 + offset, read_reg(phx_vcn40::kSeg1 + offset));
+}
+
+// ---- commands ------------------------------------------------------------------------------------
+
+static int cmd_plan(void) {
+    const uint64_t base = 0x8000000000ull;   // this GPU's FB location (phx-fb-mc-base); 'status' prints the live one
+    phx_vcn40::BootPlan plan;
+    const phx_vcn40::BootInput in = bootInput(base, base + 0x8000000, 403600);   // the TMR start; vcn_4_0_2.bin payload (0x62890)
+    if (!phx_vcn40::buildBootPlan(in, plan))
+        die("the start plan does not validate offline");
+    printf("fw_cache_bytes 0x%x\n", plan.fwCacheBytes);
+    for (uint32_t i = 0; i < plan.count; i++)
+        print_step(i, plan.steps[i]);
+    return 0;
+}
+
+static int cmd_status(void) {
+    open_kext();
+    printf("vram mc base 0x%llx size 0x%llx aperture 0x%llx\n", (unsigned long long)fbMcBase, (unsigned long long)fbSize,
+           (unsigned long long)fbAperture);
+    print_reg("UVD_POWER_STATUS", 0x0002);
+    print_reg("UVD_STATUS", phx_vcn40::kUvdStatus);
+    print_reg("UVD_VCPU_CNTL", phx_vcn40::kUvdVcpuCntl);
+    print_reg("UVD_MASTINT_EN", phx_vcn40::kUvdMastintEn);
+    print_reg("UVD_LMI_STATUS", phx_vcn40::kUvdLmiStatus);
+    print_reg("UVD_RB_BASE_LO", phx_vcn40::kUvdRbBaseLo);
+    print_reg("UVD_RB_SIZE", phx_vcn40::kUvdRbSize);
+    print_reg("UVD_RB_RPTR", phx_vcn40::kUvdRbRptr);
+    print_reg("UVD_RB_WPTR", phx_vcn40::kUvdRbWptr);
+    print_reg("VCN_RB_ENABLE", phx_vcn40::kVcnRbEnable);
+    return 0;
+}
+
+// Reads the whole file; *data must be freed by the caller.
+static bool read_file(const char *path, uint8_t **data, size_t *size) {
+    FILE *f = fopen(path, "rb");
+    struct stat st;
+    if (!f || fstat(fileno(f), &st) != 0 || st.st_size <= 0 || st.st_size > 64 << 20) {
+        if (f)
+            fclose(f);
+        return false;
+    }
+    uint8_t *buf = (uint8_t *)malloc((size_t)st.st_size);
+    const size_t got = buf ? fread(buf, 1, (size_t)st.st_size, f) : 0;
+    fclose(f);
+    if (!buf || got != (size_t)st.st_size) {
+        free(buf);
+        return false;
+    }
+    *data = buf;
+    *size = got;
+    return true;
+}
+
+// CRC-32 (IEEE, as the firmware headers' crc32 field), over [data, data + size).
+static uint32_t crc32(const uint8_t *data, size_t size) {
+    uint32_t c = 0xFFFFFFFFu;
+    for (size_t i = 0; i < size; i++) {
+        c ^= data[i];
+        for (int b = 0; b < 8; b++)
+            c = (c >> 1) ^ (0xEDB88320u & (0u - (c & 1u)));
+    }
+    return ~c;
+}
+
+static int cmd_load(const char *path) {
+    uint8_t *data = NULL;
+    size_t size = 0;
+    if (!read_file(path, &data, &size))
+        die("cannot read %s", path);
+    const char *base = strrchr(path, '/');
+    base = base ? base + 1 : path;
+    // The same checks the kext-side parser applies: the exact file name and IP 4.0.2, a valid payload range.
+    const rdna3::VcnFirmwareProfile profile{{4, 0, 2}, "vcn_4_0_2.bin"};
+    rdna3::VcnFirmwareImage image{};
+    if (!rdna3::vcn_firmware_image_parse(base, data, size, profile, image))
+        die("%s is not the VCN 4.0.2 firmware this tool loads (vcn_4_0_2.bin)", path);
+    const uint32_t fileCrc = data[28] | data[29] << 8 | data[30] << 16 | (uint32_t)data[31] << 24;
+    const uint32_t crc = crc32(data + image.payload_offset, image.payload_size);
+    printf("firmware %s version 0x%08x payload %u bytes at 0x%x header_crc32 0x%08x computed_crc32 0x%08x\n", path,
+           image.version, image.payload_size, image.payload_offset, fileCrc, crc);
+    if (image.payload_size > phx_vcn40::kMaxFwBytes - VCN_FW_SLOT)
+        die("payload of %u bytes does not fit fw_buf slot 0x%x", image.payload_size, VCN_FW_SLOT);
+    open_kext();
+    // The PSP ring must exist (bringup5.sh creates it); LOAD_IP_FW is the same call the GFX firmware went through.
+    uint32_t staged = 0;
+    while (staged < image.payload_size) {
+        const uint32_t chunk = image.payload_size - staged > 4096 ? 4096 : image.payload_size - staged;
+        uint64_t in[1] = {VCN_FW_SLOT + staged};
+        kern_return_t kr = IOConnectCallMethod(conn, SEL_DBG_FW_STAGE, in, 1, data + image.payload_offset + staged, chunk,
+                                               NULL, NULL, NULL, NULL);
+        if (kr)
+            die("stage at fw_buf+0x%x: 0x%08x", VCN_FW_SLOT + staged, kr);
+        staged += chunk;
+    }
+    uint64_t lin[3] = {phx_vcn40::kPspFwTypeVcn, VCN_FW_SLOT, staged}, out[4] = {0, 0, 0, 0};
+    uint32_t n = 4;
+    kern_return_t kr = IOConnectCallScalarMethod(conn, SEL_DBG_PSP_LOADIPFW, lin, 3, out, &n);
+    free(data);
+    if (kr)
+        die("LOAD_IP_FW (VCN): 0x%08x", kr);
+    printf("loadfw fwtype %u size %u -> status 0x%08x  %llu us  fw_addr 0x%08x%08x\n", phx_vcn40::kPspFwTypeVcn, staged,
+           (uint32_t)out[0], (unsigned long long)out[1], (uint32_t)out[3], (uint32_t)out[2]);
+    if (out[0] != 0 || !(out[2] | out[3]))
+        fprintf(stderr, "vcnboot: the PSP did not place the firmware (status 0x%08x)\n", (uint32_t)out[0]);
+    return (out[0] == 0 && (out[2] | out[3])) ? 0 : 2;
+}
+
+static int cmd_boot(uint64_t fwAddr, uint32_t fwBytes) {
+    open_kext();
+    if (kStackOff + kWindowsBytes > fbAperture)
+        die("the CPU aperture (0x%llx) does not cover the VCN windows at +0x%llx", (unsigned long long)fbAperture,
+            (unsigned long long)kStackOff);
+    if (read_reg(phx_vcn40::kSeg1 + phx_vcn40::kUvdStatus) & phx_vcn40::kStatusVcpuBooted)
+        die("the VCPU already reports up: run 'vcnboot stop' first");
+    // Nothing else is known to use this region; that is checked here rather than assumed.
+    for (uint64_t o = 0; o < kWindowsBytes; o += 4096)
+        if (!vram_is_zero(kStackOff + o, 4096))
+            die("VRAM +0x%llx is in use (does not read zero): not overwriting it", (unsigned long long)(kStackOff + o));
+    const phx_vcn40::BootInput in = bootInput(fbMcBase, fwAddr, fwBytes);
+    phx_vcn40::BootPlan plan;
+    if (!phx_vcn40::buildBootPlan(in, plan))
+        die("the start plan does not validate for this firmware address and this VRAM");
+    // The shared structure, as Linux vcn_v4_0_3_fw_shared_init leaves it: UNIFIED_QUEUE, sq.is_enabled = 1.
+    vram_write32(kFwSharedOff, 1u << 2);
+    vram_write32(kFwSharedOff + 16, 1);
+    uint32_t readBack[2];
+    if (!vram_read(kFwSharedOff, 2, readBack) || readBack[0] != (1u << 2) || readBack[1] != 0)
+        die("the shared page does not read back what was written");
+    if (!vram_read(kFwSharedOff + 16, 1, readBack) || readBack[0] != 1)
+        die("the shared page does not read back what was written");
+    printf("windows stack +0x%llx context +0x%llx shared +0x%llx ring +0x%llx (%u dwords)\n", (unsigned long long)kStackOff,
+           (unsigned long long)kContextOff, (unsigned long long)kFwSharedOff, (unsigned long long)kRingOff, VCN_RING_DW);
+    uint32_t failedAt = 0, last = 0;
+    if (!run_plan(plan, &failedAt, &last)) {
+        printf("start plan stopped at step %u of %u (register 0x%04x reads 0x%08x):\n", failedAt, plan.count,
+               plan.steps[failedAt].reg, last);
+        print_step(failedAt, plan.steps[failedAt]);
+        print_reg("UVD_STATUS", phx_vcn40::kUvdStatus);
+        print_reg("UVD_POWER_STATUS", 0x0002);
+        return 3;
+    }
+    printf("start plan complete: VCPU up, ring enabled\n");
+    print_reg("UVD_STATUS", phx_vcn40::kUvdStatus);
+    print_reg("UVD_RB_RPTR", phx_vcn40::kUvdRbRptr);
+    print_reg("UVD_RB_WPTR", phx_vcn40::kUvdRbWptr);
+    return 0;
+}
+
+static int cmd_ringtest(void) {
+    open_kext();
+    const uint32_t rptrReg = phx_vcn40::kSeg1 + phx_vcn40::kUvdRbRptr, wptrReg = phx_vcn40::kSeg1 + phx_vcn40::kUvdRbWptr;
+    if (!(read_reg(phx_vcn40::kSeg1 + phx_vcn40::kUvdStatus) & phx_vcn40::kStatusVcpuBooted))
+        die("the VCPU is not up: run 'vcnboot boot' first");
+    if (!(read_reg(phx_vcn40::kSeg1 + phx_vcn40::kVcnRbEnable) & phx_vcn40::kRbEnableRbEn))
+        die("the ring is not enabled");
+    const uint32_t rptr = read_reg(rptrReg), wptr = read_reg(wptrReg);
+    if (rptr != wptr)
+        die("the ring is not idle (rptr %u, wptr %u)", rptr, wptr);
+    // amdgpu_vcn_enc_ring_test_ring: one END, commit, and the read pointer must move. A frame is padded to 64 dwords.
+    for (uint32_t i = 0; i < 64; i++)
+        vram_write32(kRingOff + (wptr + i) * 4, i == 0 ? 0x1u : 0x0u);   // VCN_ENC_CMD_END, then NO_OP
+    write_reg(wptrReg, wptr + 64);
+    uint32_t v = 0;
+    if (!wait_reg(rptrReg, 0xFFFFFFFFu, wptr + 64, 1000000, &v)) {
+        printf("ringtest FAILED: rptr 0x%08x after 1 s (expected %u), UVD_STATUS 0x%08x\n", v, wptr + 64,
+               read_reg(phx_vcn40::kSeg1 + phx_vcn40::kUvdStatus));
+        return 4;
+    }
+    printf("ringtest passed: rptr %u -> %u\n", rptr, v);
+    return 0;
+}
+
+static int cmd_stop(void) {
+    open_kext();
+    phx_vcn40::BootPlan plan;
+    if (!phx_vcn40::buildStopPlan(plan))
+        die("the stop plan does not validate offline");
+    // Linux sets FW_QUEUE_DPG_HOLD_OFF in the shared structure first (VRAM, not a register).
+    uint32_t sq = 0;
+    if (!vram_read(kFwSharedOff + 16, 1, &sq))
+        die("cannot read the shared page at +0x%llx", (unsigned long long)kFwSharedOff);
+    vram_write32(kFwSharedOff + 16, sq | 2u);
+    uint32_t failedAt = 0, last = 0;
+    if (!run_plan(plan, &failedAt, &last)) {
+        printf("stop plan stopped at step %u of %u (register 0x%04x reads 0x%08x)\n", failedAt, plan.count,
+               plan.steps[failedAt].reg, last);
+        print_step(failedAt, plan.steps[failedAt]);
+        return 3;
+    }
+    printf("stop plan complete\n");
+    print_reg("UVD_STATUS", phx_vcn40::kUvdStatus);
+    return 0;
+}
+
+static int usage(void) {
+    fprintf(stderr, "usage: vcnboot plan | status | load <vcn_4_0_2.bin> | boot <fw_addr> <payload_bytes> | ringtest | stop\n");
+    return 2;
+}
+
+int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "plan"))
+        return cmd_plan();
+    if (argc == 2 && !strcmp(argv[1], "status"))
+        return cmd_status();
+    if (argc == 2 && !strcmp(argv[1], "ringtest"))
+        return cmd_ringtest();
+    if (argc == 2 && !strcmp(argv[1], "stop"))
+        return cmd_stop();
+    if (argc == 3 && !strcmp(argv[1], "load"))
+        return cmd_load(argv[2]);
+    if (argc == 4 && !strcmp(argv[1], "boot")) {
+        // <fw_addr>: the MC address LOAD_IP_FW answered with; <payload_bytes>: the size it printed.
+        char *end = NULL, *end2 = NULL;
+        const unsigned long long fwAddr = strtoull(argv[2], &end, 0);
+        const unsigned long long fwBytes = strtoull(argv[3], &end2, 0);
+        if (argv[2][0] == '\0' || !end || *end || argv[3][0] == '\0' || !end2 || *end2)
+            return usage();
+        // VRAM on this GPU lives at 0x8000000000 and above; the firmware is some MiB, never 4 GiB.
+        if (fwAddr < 0x8000000000ull || fwAddr > 0xFFFFFFFFFFull || !fwBytes || fwBytes > (64ull << 20))
+            return usage();
+        return cmd_boot(fwAddr, (uint32_t)fwBytes);
+    }
+    return usage();
+}

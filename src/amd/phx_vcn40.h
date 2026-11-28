@@ -144,8 +144,9 @@ inline bool windowsOverlap(uint64_t a, uint64_t ab, uint64_t b, uint64_t bb) {
 //   Rmw:       reg = (reg & ~a) | b                    (Linux WREG32_P / RMW of a read value)
 //   Poll:      wait until (reg & a) == b, at most timeoutUs; give up otherwise
 //   Stall:     wait until (reg & a) == 0, at most timeoutUs (Linux SOC15_WAIT_ON_RREG ... 0, 0xFFFFFFFF)
+//   WaitAll:   wait until (reg & a) == a, at most timeoutUs (Linux SOC15_WAIT_ON_RREG ... mask, mask)
 //   Clear:     reg = 0
-enum class Op : uint8_t { Write, Rmw, Poll, Stall, Clear };
+enum class Op : uint8_t { Write, Rmw, Poll, Stall, WaitAll, Clear };
 
 struct Step {
     Op op;
@@ -304,6 +305,51 @@ inline bool buildBootPlan(const BootInput &in, BootPlan &plan) {
     }
     return true;
 }
+
+// Linux vcn_v4_0_3_stop(), the branch without DPG, in its order. The caller first sets FW_QUEUE_DPG_HOLD_OFF in the
+// shared structure (VRAM, not a register) and keeps the queue idle, as Linux does.
+//   UVD_STATUS is waited on for UVD_STATUS__IDLE, a bit the 4.0 headers do not define (the wait is a no-op there).
+inline bool buildStopPlan(BootPlan &plan) {
+        plan = {};
+        Step *s = plan.steps;
+        uint32_t n = 0;
+        bool overflow = false;
+        const auto put = [&](Op op, uint32_t offset, uint32_t a, uint32_t b, uint32_t timeoutUs) {
+            if (n >= kBootPlanSteps) {
+                overflow = true;
+                return;
+            }
+            s[n++] = {op, reg1(offset), a, b, timeoutUs};
+        };
+        const auto rmw = [&](uint32_t offset, uint32_t clear, uint32_t set) { put(Op::Rmw, offset, clear, set, 0); };
+    
+        // wait for the LMI write path to be clean
+        put(Op::WaitAll, kUvdLmiStatus, kLmiStatusCleanAll, 0, 1000000);
+        // stall UMC channel, then wait for it to be clean
+        rmw(kUvdLmiCtrl2, 0, kLmiCtrl2StallArbUmc);
+        put(Op::WaitAll, kUvdLmiStatus, kLmiStatusUmcClean, 0, 1000000);
+        // block VCPU register access, hold it in reset, stop its clock
+        rmw(kUvdRbArbCtrl, 0, kRbArbCtrlVcpuDis);
+        rmw(kUvdVcpuCntl, 0, kVcpuCntlBlkRst);
+        rmw(kUvdVcpuCntl, kVcpuCntlClkEn, 0);
+        // reset LMI UMC, then LMI
+        rmw(kUvdSoftReset, 0, kSoftResetLmiUmc);
+        rmw(kUvdSoftReset, 0, kSoftResetLmi);
+        // clear VCN status
+        put(Op::Clear, kUvdStatus, 0, 0, 0);
+    
+        // vcn_v4_0_3_enable_clock_gating(): software clock gating with every gate in mode
+        rmw(kUvdCgcCtrl, 0, (1u << kCgcCtrlClkGateDlyShift) | (4u << kCgcCtrlClkOffDelayShift));
+        rmw(kUvdCgcCtrl, 0, kCgcCtrlModes);
+        rmw(kUvdSuvdCgcCtrl, 0, kSuvdCgcCtrlModes);
+    
+        plan.count = n;
+        if (overflow) {
+            plan = {};
+            return false;
+        }
+        return true;
+    }
 
 // Linux retries the boot poll up to ten times, asserting BLK_RST for 10 ms and releasing it in between.
 inline void vcpuResetSteps(Step out[2]) {
