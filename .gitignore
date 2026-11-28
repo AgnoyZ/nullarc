@@ -38,5 +38,5 @@ MSDM.dsl
 *.rom
 VFCT.bin
 
-# Local agent notes with credentials (see CLAUDE.md)
+# Local agent notes with credentials; never committed
 CLAUDE.local.md
