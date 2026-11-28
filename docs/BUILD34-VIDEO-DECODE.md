@@ -128,6 +128,75 @@ existing PSP GFX firmware loader and GFX/compute ring path are not substitutes
 for these VCN-specific operations. No VCN registers, firmware mailboxes, queue
 state or GPU execution are changed by this step.
 
+## VCN register plans and the vcnboot tool, November 28, 2026
+
+`src/amd/phx_vcn40.h` adds the piece the sections above say was missing: the VCN-specific start and stop
+sequences. It follows Linux `drivers/gpu/drm/amd/amdgpu/vcn_v4_0_3.c`, the file that implements
+`vcn_v4_0_ip_block` — the block IP 4.0.2 binds to (`amdgpu_discovery.c`) — on its non-DPG paths,
+`vcn_v4_0_3_start()` and `vcn_v4_0_3_stop()`.
+
+- **Start plan, 45 steps**: software clock gating off, VCPU clock on, master interrupt off, LMI MC/UMC
+  channels enabled, LMI_CTRL/MPC/mux setup, the three VCPU cache windows (firmware in the TMR, 128 KiB stack,
+  512 KiB context) and the non-cache window (the shared page), both tiling registers, VCPU register access
+  unblocked, reset released, the boot poll on `UVD_STATUS` bit 1, master interrupt on, then the ring: base,
+  size, disabled, pointers zero, enabled. It stops there: no ring content, no write pointer, no doorbell.
+- **Stop plan, 12 steps**: LMI clean wait, UMC stall and clean wait, VCPU blocked / held in reset / clock off,
+  LMI UMC and LMI reset, status cleared, hardware clock gating.
+- **Read-modify-write is data.** Each step carries `(clear, set)` so nothing is assumed about a register's
+  current value, as Linux's `WREG32_P`.
+- **76 constants against Linux.** `tests/phx_vcn40_expected.h` holds values parsed from
+  `vcn_4_0_0_offset.h`, `vcn_4_0_0_sh_mask.h`, `amdgpu_vcn.h` and `psp_gfx_if.h`, each row naming its
+  definition; `tests/test_phx_vcn40.cpp` requires every constant to match and every constant to have a row.
+  The 4.0.0 and 4.0.3 headers agree on every register and mask used. They do not agree in general:
+  `VCN_RRMT_CNTL` exists only in the 4.0.3 header, so it is deliberately absent — Linux's
+  `vcn_v4_0_3_hw_init` reads it on a 4.0.2 part too, which lands on some other register (harmless, but a
+  reminder that "the same driver file" is not "the same silicon").
+- **Input validation.** Every runtime address is checked before one step is stored: page aligned, inside VRAM,
+  the four driver-owned windows disjoint, the ring a power of two in 64..65536 dwords, the firmware payload no
+  larger than the 16 MiB staging buffer. A refused build leaves an empty plan.
+
+Two defects were found by the tests while this was written and are fixed: the first plan had 41 steps in a
+40-step array and the overflow was only checked after the write; and the firmware size had no upper bound.
+
+`tools/phxctl/vcnboot.cpp` runs the plans through debug selectors PhxBringup already has (READREGS 2,
+VRAM read 102, FW stage 104, LOAD_IP_FW 105, register write 108, VRAM write 109), so **no kernel change is
+needed to try the VCN**. `plan` prints the start sequence without opening IOKit; `status` only reads; `load`
+stages `vcn_4_0_2.bin` and hands it to the PSP as type 13 and prints the address it answers with; `boot`
+refuses unless the VRAM windows read zero, prepares the shared page the way `vcn_v4_0_3_fw_shared_init`
+leaves it (`UNIFIED_QUEUE`, `sq.is_enabled = 1`), and runs the start plan; `ringtest` is Linux's
+`amdgpu_vcn_enc_ring_test_ring` (one `END`, then the read pointer must move); `stop` runs the stop plan.
+Every write is checked against its read-back and a plan halts at the first failing step. The tool adopts no
+queue, submits no indirect buffer, rings no doorbell and spawns nothing; `tests/test_phx_vcn40_tool.py`
+compiles it and holds it to that.
+
+The VRAM windows sit at +0x0C400000 (stack), +0x0C420000 (context), +0x0C4A0000 (shared), +0x0C4A1000
+(ring, 1024 dwords): above the PSP's TMR [0x8000000, 0xC000000), inside the 256 MiB BAR0 aperture, and
+outside the UMA pool RADV and Metal use (from +0x10000000). `boot` still checks the region reads zero.
+
+**Firmware.** linux-firmware `amdgpu/vcn_4_0_2.bin`, sha256
+`5633a5212d41e1f3932c1e7e630b1f2c8c4d27bc53ce8149c3be75d1d832053c`, under `LICENSES/amdgpu` (the
+repository carries it as `LICENSES/amdgpu.txt`). Common header v1.0, IP 4.0, version `0x09118037`
+(ENC 1.24, DEC 9, revision 55), payload 403600 bytes at 0x100; the payload's CRC-32 matches the header's
+field. The Linux dmesg of this GPU (`hardware/dumps/firebat_u6c/linux_amdgpu_trace/dmesg_init.txt`) shows
+the same ENC 1.24 / DEC 9 at revision 34 — an older firmware build of the same major versions.
+
+**Not done on the hardware.** No VCN register has been read or written, no firmware has been loaded, no
+command submitted: everything above is source and CPU-test evidence. The authorization in
+`BUILD34-SCOPE.md` for an isolated manual candidate applies after review of firmware provenance, the
+startup/queue/completion path, resource lifetime, candidate admission and rollback; this step closes the
+firmware-provenance and startup-sequence parts of that review and none of the others. In particular the
+completion path is still a polling read pointer with no interrupt, there is no VM flush, no
+decoded-surface ownership and no provider, and `PhxBringup` still owns no VCN queue — `vcnboot` is a
+bring-up instrument, not the queue owner RADV would need.
+
+**Proposed first hardware step, in this order and each one stopping on a surprise:**
+1. `vcnboot status` — read-only. Tells whether the VCN registers answer at all before anything is powered.
+2. `vcnboot load` — the PSP places the firmware; the answer must be a TMR address, status 0.
+3. `vcnboot boot` — the VCPU must report up within 1 s. If not, `stop` and the result stands as recorded.
+4. `vcnboot ringtest`, then `vcnboot stop`.
+A passing ringtest is the first measured decode-hardware evidence on this platform and nothing more: it is
+not a decode, not a Vulkan Video queue and not VideoToolbox acceleration.
+
 ## Validation and next gate
 
 The plugin CPU tests cover AMD-only, exact opt-in, WindowServer exclusion, and
