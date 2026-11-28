@@ -383,3 +383,69 @@ candidate, record candidate hashes and OS build, perform finite codec/output
 validation, and remove that candidate to return to the recorded pre-trial
 driver baseline on a failed admission or runtime check. Automatic deployment,
 build41/build42 and unreviewed firmware/provider binaries remain out of scope.
+
+## The hardware-independent decode session layer, November 28
+
+With the VCN still power-gated (the candidate that sends `PowerUpVcn` is built
+but not installed), the part of decode that needs no device was done first:
+the RDECODE messages and the unified-queue decode IBs of one H.264/HEVC
+session. Mesa is the only source. Nothing in this step reads or writes a
+register, allocates a GPU buffer, submits an IB or touches the kext; the
+baseline `PhxBringup.cpp` hash is unchanged.
+
+`src/amd/phx_vcn_msg.h` transcribes the messages of Mesa
+`src/amd/common/ac_vcn_dec.h` and the three decode-engine constants of
+`ac_vcn.h`: the engine-info package, the decode-buffer IB package, the message
+envelope, the create/decode/dynamic-DPB messages, the H.264 and HEVC messages,
+the IT scaling tables and the feedback header. It was produced mechanically
+from the Mesa text, not typed. `tests/phx_vcn_msg_mesa.h` keeps the Mesa C
+structs verbatim and `test_phx_vcn_msg` compiles them beside the C++ ones:
+40 constants, 14 struct sizes and 259 field offsets and array extents must
+agree (314 checks).
+
+`src/vcn/phx_vcn_session.{h,cpp}` builds the commands the way
+`vcn_build_create_cmd` and `vcn_build_decode_cmd` do for
+`AMD_IP_VCN_UNIFIED`, `AC_VIDEO_DEC_TIER2`, unprotected content and no
+feedback buffer (Mesa allocates one only for VCN < 4.0.0, so completion is the
+ring fence, not a feedback buffer). Everything that needs the device is behind
+a `Transport` (allocate/release, flush, submit, isComplete, clock); the session
+layer is: the sizing (`calc_ctx_size_avc/hevc`, `get_embedded_size`), the two
+IB builders, and a small state machine (`open`, `submitCreate`, `decode`,
+`close`) with a real monotonic wait budget and sticky device faults.
+
+What is deliberately NOT reproduced: the non-unified register kick, the
+address library's surface layout (the caller supplies pitch/height/sizes),
+bitstream parsing, and a destroy message (Mesa never sets `build_destroy_cmd`
+for the unified queue; radv skips it). A context size that would wrap in
+Mesa's `unsigned` arithmetic is refused instead.
+
+`test_phx_vcn_session` runs the layer on a fake transport with a deterministic
+clock under ASan/UBSan and compares the create IB dword by dword and the
+decode IB and embedded buffer field by field with Mesa's code. Of 32
+deliberate defects, 31 are detected; the one survivor moves the `send_cmd`
+calls, which is equivalent on the unified queue because each only writes its
+own flag and address. The tests found five real defects while the layer was
+written: the session-context address was written with its halves reversed
+(`rvcn_decode_buffer_t` is the one pair stored `hi` then `lo`), a misuse error
+faulted a healthy session, `releaseAll` never released, an allocation failure
+was sticky, and a missing function body. Two further mutations exposed weak
+tests rather than weak code: addresses whose low halves were all zero and a
+geometry where the 256-byte alignment happened to be the identity.
+
+The untracked drafts carried over from `main` (`phx_vcn402*.h`,
+`phx_vcn_client.*`, the H.264/HEVC parsers) were compared with Mesa and found
+to disagree on the core constants: `RADEON_VCN_ENGINE_INFO` `0x1` against
+`0x30000001`, decode engine `0` against `3`, create/decode message ids, the
+HEVC and dynamic-DPB ids, an invented IB header with a checksum where Mesa has
+two 16-byte packages and none, `index[8]` against `index[1]`. They are not
+used. They were moved out of the source tree to
+`build/main-branch-vcn-drafts-20261128/` unmodified; the bitstream readers
+there are a reasonable starting point for the parser step, their message
+definitions are not.
+
+Still open, none of it hardware evidence: a bitstream parser that fills the
+real `MessageAvc`/`MessageHevc` and IT tables (including the
+`gaps_in_frame_num` and extension-support bits and `mbaff` from the picture,
+not the SPS), surface layout from the address library, a real `Transport`
+over the kext's queue, DPB ownership and reference management, and every
+hardware gate above. No VCN decode has run.
