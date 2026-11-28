@@ -34,6 +34,7 @@
 #define SEL_HELLO 0
 #define SEL_READREGS 2
 #define SEL_DBG_VRAM_READ 102
+#define SEL_DBG_SMU 100
 #define SEL_DBG_FW_STAGE 104
 #define SEL_DBG_PSP_LOADIPFW 105
 #define SEL_DBG_WRITE_REG 108
@@ -263,15 +264,16 @@ static void print_reg(const char *name, uint32_t offset) {
     printf("%-20s 0x%04x: 0x%08x\n", name, phx_vcn40::kSeg1 + offset, read_reg(phx_vcn40::kSeg1 + offset));
 }
 
-// Registers outside the VCN that answer on a healthy chip (GRBM_STATUS is clear while the GC is idle, the SMUIO
-// GOLDEN_TSC counts, the SMU response register holds the last reply). A VCN register block that reads all-ones
-// means nothing on its own: the same read through the same path has to come back sane somewhere else.
+// Registers outside the VCN that answer on a healthy chip (the SMUIO GOLDEN_TSC counts, the SMU response register
+// holds the last reply, GRBM_STATUS reads 0xa800302c on this Mac). A VCN register block that reads all-ones means
+// nothing on its own: the same read through the same path has to come back sane somewhere else.
 static void print_raw(const char *name, uint32_t reg) {
     printf("%-20s 0x%05x: 0x%08x\n", name, reg, read_reg(reg));
 }
 
 static void print_control_registers(void) {
-    print_raw("GRBM_STATUS", 0x0DE3);
+    print_raw("GC readback reg", 0x0DE3);   // the register the kext reads back as a barrier (not GRBM_STATUS)
+    print_raw("GRBM_STATUS", 0x2004);       // GC 11.0.1 segment 0 (0x1260) + 0x0da4
     print_raw("GOLDEN_TSC_LO", 0x16a2e);
     print_raw("GOLDEN_TSC_HI", 0x16a2d);
     print_raw("SMU_RESP_REG", 0x1629A);
@@ -297,7 +299,14 @@ static int cmd_status(void) {
     printf("vram mc base 0x%llx size 0x%llx aperture 0x%llx\n", (unsigned long long)fbMcBase, (unsigned long long)fbSize,
            (unsigned long long)fbAperture);
     print_control_registers();
+    // UVD_PGFSM_CONFIG / UVD_PGFSM_STATUS / UVD_POWER_STATUS / UVD_JPEG_POWER_STATUS (uvd_pg_dec, Linux
+    // read PGFSM_STATUS = 0x2a6aaaa8 and POWER_STATUS = 0x101 on this APU before touching the VCN).
+    print_reg("UVD_PGFSM_CONFIG", 0x0000);
+    print_reg("UVD_PGFSM_STATUS", 0x0001);
+    print_raw("VCN seg0 +0", phx_vcn40::kSeg0);
+    print_raw("VCN seg0 +1", phx_vcn40::kSeg0 + 1);
     print_reg("UVD_POWER_STATUS", 0x0002);
+    print_reg("UVD_JPEG_POWER_STATUS", 0x0003);
     print_reg("UVD_STATUS", phx_vcn40::kUvdStatus);
     print_reg("UVD_VCPU_CNTL", phx_vcn40::kUvdVcpuCntl);
     print_reg("UVD_MASTINT_EN", phx_vcn40::kUvdMastintEn);
@@ -416,7 +425,14 @@ static int cmd_boot(uint64_t fwAddr, uint32_t fwBytes) {
                plan.steps[failedAt].reg, last);
         print_step(failedAt, plan.steps[failedAt]);
         print_reg("UVD_STATUS", phx_vcn40::kUvdStatus);
-        print_reg("UVD_POWER_STATUS", 0x0002);
+        // UVD_PGFSM_CONFIG / UVD_PGFSM_STATUS / UVD_POWER_STATUS / UVD_JPEG_POWER_STATUS (uvd_pg_dec, Linux
+    // read PGFSM_STATUS = 0x2a6aaaa8 and POWER_STATUS = 0x101 on this APU before touching the VCN).
+    print_reg("UVD_PGFSM_CONFIG", 0x0000);
+    print_reg("UVD_PGFSM_STATUS", 0x0001);
+    print_raw("VCN seg0 +0", phx_vcn40::kSeg0);
+    print_raw("VCN seg0 +1", phx_vcn40::kSeg0 + 1);
+    print_reg("UVD_POWER_STATUS", 0x0002);
+    print_reg("UVD_JPEG_POWER_STATUS", 0x0003);
         return 3;
     }
     printf("start plan complete: VCPU up, ring enabled\n");
@@ -472,8 +488,47 @@ static int cmd_stop(void) {
     return 0;
 }
 
+// Read-only: dwords of VRAM at a byte offset, to see where the PSP actually put a firmware image.
+static int cmd_peek(const char *offArg, const char *countArg) {
+    char *end = NULL;
+    const unsigned long long off = strtoull(offArg, &end, 0);
+    if (!end || *end || (off & 3))
+        die("peek: <vram_byte_offset> must be a dword-aligned byte offset");
+    const uint32_t count = countArg ? (uint32_t)strtoul(countArg, NULL, 0) : 16;
+    if (count < 1 || count > 256)
+        die("peek: the dword count is 1..256");
+    open_kext();
+    uint32_t buf[256];
+    if (!vram_read(off, count, buf))
+        die("cannot read %u dwords at VRAM +0x%llx", count, off);
+    for (uint32_t i = 0; i < count; i += 8) {
+        printf("+0x%08llx:", (unsigned long long)(off + i * 4));
+        for (uint32_t j = i; j < count && j < i + 8; j++)
+            printf(" %08x", buf[j]);
+        printf("\n");
+    }
+    return 0;
+}
+
+// Read-only: PPSMC_GetEnabledSmuFeatures (0x12, arg 0 = low dword, 1 = high dword), the same query Linux's smu13
+// issues. The bits name which DPM/PG features the SMU firmware currently manages.
+static int cmd_smufeatures(void) {
+    open_kext();
+    for (uint32_t half = 0; half < 2; half++) {
+        uint64_t in[2] = {0x12, half}, out[2] = {0, 0};
+        uint32_t n = 2;
+        kern_return_t kr = IOConnectCallScalarMethod(conn, SEL_DBG_SMU, in, 2, out, &n);
+        if (kr)
+            die("GetEnabledSmuFeatures(half %u): 0x%08x", half, kr);
+        printf("smu enabled features %s: 0x%08x (response 0x%02x)\n", half ? "hi" : "lo", (uint32_t)out[1],
+               (uint32_t)out[0]);
+    }
+    return 0;
+}
+
 static int usage(void) {
-    fprintf(stderr, "usage: vcnboot plan | status | load <vcn_4_0_2.bin> | boot <fw_addr> <payload_bytes> | ringtest | stop\n");
+    fprintf(stderr, "usage: vcnboot plan | status | peek <vram_byte_offset> [dwords] | smufeatures | "
+                    "load <vcn_4_0_2.bin> | boot <fw_addr> <payload_bytes> | ringtest | stop\n");
     return 2;
 }
 
@@ -482,6 +537,10 @@ int main(int argc, char **argv) {
         return cmd_plan();
     if (argc == 2 && !strcmp(argv[1], "status"))
         return cmd_status();
+    if (argc == 2 && !strcmp(argv[1], "smufeatures"))
+        return cmd_smufeatures();
+    if ((argc == 3 || argc == 4) && !strcmp(argv[1], "peek"))
+        return cmd_peek(argv[2], argc == 4 ? argv[3] : NULL);
     if (argc == 2 && !strcmp(argv[1], "ringtest"))
         return cmd_ringtest();
     if (argc == 2 && !strcmp(argv[1], "stop"))

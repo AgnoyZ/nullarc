@@ -197,6 +197,47 @@ bring-up instrument, not the queue owner RADV would need.
 A passing ringtest is the first measured decode-hardware evidence on this platform and nothing more: it is
 not a decode, not a Vulkan Video queue and not VideoToolbox acceleration.
 
+## What was measured on the target Mac, November 28, 2026
+
+Hardware steps were run only after the user's explicit approval for each one. `load` was approved and run;
+`boot`, `ringtest` and `stop` were not.
+
+Measured, with the kext's read paths (`vcnboot status`, `peek`, `smufeatures`):
+
+| Observation | Value |
+|---|---|
+| PSP `LOAD_IP_FW`, type VCN (13), payload 403600 bytes (CRC-32 equal to the header) | status `0x00000000`, 67 ms, `fw_addr 0x8008a10000` |
+| Staged payload in VRAM at `+0x4900000` | the payload signature is there |
+| 14 VCN registers (both segments, PGFSM config/status, power status, JPEG power status) | every one `0xffffffff`, before and after the load |
+| Non-VCN controls through the same read path | sane: GOLDEN_TSC counting, `GRBM_STATUS 0xa800302c`, SMU reply `0x1` |
+| SMU `GetEnabledSmuFeatures` on this Mac | `lo 0xf3fff7ff`, `hi 0x07a5f3f3` |
+| Same query in the Linux ftrace of the same APU, just before its first VCN access | `lo 0xf3fff7fd`, `hi 0x07a5f3f3` |
+
+What the Linux ftrace in `hardware/dumps/firebat_u6c` shows: the driver's first access to the VCN is a read of
+`UVD_POWER_STATUS` (dword `0x7e02`) that returns `0x101`, before any write to a VCN register and with no VCN power
+message to the SMU. The same dword on this Mac reads `0xffffffff`.
+
+Ruled out by these measurements, not by reasoning:
+
+- The register address: the Linux driver uses the same dword indexes.
+- A broken read path: other blocks answer through it.
+- A missing SMU feature: the enabled-feature bits are identical, except two that are set here and not there.
+- A wrong staging address or a TMR mismatch: the payload is where the tool put it, and `fw_addr` lies inside the
+  64 MiB TMR `bringup5.sh` set up.
+
+Not known. The whole VCN MMIO domain answers all-ones, including registers that are readable while the block
+sleeps under DPG. The PSP reporting success does not show that the VCPU is running. The load was done while
+the desktop was already up, after RLC autoload; the Linux driver loads VCN in the same order. The Linux ftrace
+firmware is revision 34 (`0x09118022`), the loaded one revision 55 (`0x09118037`). None of this separates a block
+that is held off by hardware from one that the PSP has not actually been given.
+
+Corrections to earlier notes in this file: `0x0DE3` is the kext's read-back barrier register, not `GRBM_STATUS
+(`0x2004` here). BAR5 is 512 KiB on this APU, so the VCN cannot be reached at `0x7e00 + 0x1e000`; only the
+`0x7e00..0x8521` range the Linux driver uses is reachable.
+
+Next: nothing further is run on the hardware until the cause of the all-ones reads is found by reading, or the
+user approves a specific next step. `boot` would write to registers that currently cannot be read back.
+
 ## Validation and next gate
 
 The plugin CPU tests cover AMD-only, exact opt-in, WindowServer exclusion, and
