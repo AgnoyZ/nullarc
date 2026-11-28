@@ -4,6 +4,8 @@
 //   vcnboot plan                    print the start plan; no PhxBringup, no root, no register
 //   vcnboot status                  read the VCN status registers
 //   vcnboot load <vcn_4_0_2.bin>    hand the firmware to the PSP (LOAD_IP_FW, type 13); prints the address it answers
+//   vcnboot powerup                 SMU PowerUpVcn (0x07): the VCN is power-gated by default; then re-read its registers
+//   vcnboot powerdown               SMU PowerDownVcn (0x06): the paired way back, after 'stop'
 //   vcnboot boot <fw_addr> <crc32>  check the VRAM windows are free, prepare the shared page, run the start plan
 //   vcnboot ringtest                one END on the ring, then wait for the read pointer to move
 //   vcnboot stop                    run the stop plan
@@ -12,10 +14,15 @@
 //            -framework IOKit -framework CoreFoundation
 //
 // Only selectors PhxBringup already has are used: READREGS (2), VRAM read (102), FW stage (104), LOAD_IP_FW (105),
-// register write (108) and VRAM write (109). No queue is adopted and no indirect buffer is submitted: nothing here
+// register write (108), VRAM write (109) and the SMU mailbox (100, only the two VCN power messages). No queue is
+// adopted and no indirect buffer is submitted: nothing here
 // reaches MES, the CP or a client's VM. The ring is driven through UVD_RB_WPTR, as Linux does it without a doorbell.
 // Not done here: DPG power gating, interrupts, VM flushes, a decode. A passing ringtest shows that the VCPU took
 // the ring and consumed one command, and nothing more.
+//
+// 'powerup' / 'powerdown' need the build34 VCN power candidate (tools/upstream34_layout/vcn_power.py) loaded: the
+// accepted baseline's debug SMU allow-list does not name the two VCN power messages and answers NotPermitted. Against
+// the baseline, 'status' and 'boot' report the block as gated and refuse, which is the measured state to fix.
 #include <IOKit/IOKitLib.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <stdarg.h>
@@ -38,6 +45,14 @@
 #define SEL_DBG_PSP_LOADIPFW 105
 #define SEL_DBG_WRITE_REG 108
 #define SEL_DBG_VRAM_WRITE 109
+#define SEL_DBG_SMU 100
+
+// smu_v13_0_4_ppsmc.h: "PPSMC_MSG_PowerUpVcn 0x07: Power up VCN; VCN is power gated by default". Linux sends it in
+// smu_hw_init() (amdgpu_smu.c) on the APU path, as the line after the EnableGfxImu bringup5.sh already sends, for
+// every VCN instance with the instance in the argument's upper half. This GPU has one VCN instance: the argument is 0.
+static const uint32_t kSmuPowerUpVcn = 0x07u;
+static const uint32_t kSmuPowerDownVcn = 0x06u;
+static const uint32_t kSmuOk = 0x1u;
 
 // VRAM layout of the build34 bring-up (tools/phxctl/PhxUpstream34Layout.h): the GART and its tables below 0x8000000,
 // the PSP's TMR at [0x8000000, 0xC000000). The VCN's own windows start 4 MiB after the TMR and are checked to read
@@ -279,6 +294,74 @@ static void print_control_registers(void) {
     print_raw("SMU_MSG_REG", 0x16282);
 }
 
+// The only SMU messages this tool sends: PowerUpVcn / PowerDownVcn. Returns the SMU's reply, 0 when none arrived.
+// A refusal by the kext itself (NotPermitted: the allow-list does not name the message) is reported separately, so a
+// baseline kext is not mistaken for a silent SMU.
+static uint32_t vcn_smu(bool up) {
+    uint64_t in[2] = {up ? kSmuPowerUpVcn : kSmuPowerDownVcn, 0}, out[2] = {0, 0};
+    uint32_t n = 2;
+    kern_return_t kr = IOConnectCallScalarMethod(conn, SEL_DBG_SMU, in, 2, out, &n);
+    if (kr == kIOReturnNotPermitted)
+        fprintf(stderr,
+                "vcnboot: PhxBringup refused the VCN power message (NotPermitted): this is the baseline kext, whose debug "
+                "SMU allow-list does not name it. The build34 VCN power candidate must be loaded first.\n");
+    else if (kr == kIOReturnTimeout)
+        fprintf(stderr, "vcnboot: the SMU did not answer the VCN power message\n");
+    else if (kr)
+        fprintf(stderr, "vcnboot: SMU mailbox call failed: 0x%08x\n", kr);
+    if (kr || n != 2)
+        return 0;
+    return (uint32_t)out[0];
+}
+
+// UVD_POWER_STATUS as the VCN's own "is the block there" probe: it read 0x101 on this APU under Linux before any
+// other VCN access, and 0xffffffff on this Mac while the block was still gated (BUILD34-VIDEO-DECODE.md).
+static bool vcn_domain_answers(uint32_t *powerStatus) {
+    const uint32_t v = read_reg(phx_vcn40::kSeg1 + 0x0002);
+    if (powerStatus)
+        *powerStatus = v;
+    return v != 0xFFFFFFFFu;
+}
+
+static void print_vcn_power_registers(void) {
+    print_reg("UVD_PGFSM_CONFIG", 0x0000);
+    print_reg("UVD_PGFSM_STATUS", 0x0001);
+    print_raw("VCN seg0 +0", phx_vcn40::kSeg0);
+    print_raw("VCN seg0 +1", phx_vcn40::kSeg0 + 1);
+    print_reg("UVD_POWER_STATUS", 0x0002);
+    print_reg("UVD_JPEG_POWER_STATUS", 0x0003);
+    print_reg("UVD_STATUS", phx_vcn40::kUvdStatus);
+}
+
+static int cmd_power(bool up) {
+    open_kext();
+    uint32_t before = 0;
+    const bool answeredBefore = vcn_domain_answers(&before);
+    printf("UVD_POWER_STATUS before: 0x%08x (%s)\n", before, answeredBefore ? "the VCN answers" : "all ones: gated");
+    const uint32_t resp = vcn_smu(up);
+    printf("SMU %sVcn -> reply 0x%x\n", up ? "PowerUp" : "PowerDown", resp);
+    if (resp != kSmuOk) {
+        printf("%s FAILED: the SMU did not acknowledge (expected 0x%x)\n", up ? "powerup" : "powerdown", kSmuOk);
+        return 5;
+    }
+    // The block takes a moment to leave its gated state; Linux simply proceeds, so poll briefly, read-only.
+    uint32_t after = 0;
+    bool answered = false;
+    for (uint32_t waited = 0;; waited += 1000) {
+        answered = vcn_domain_answers(&after);
+        if (answered || waited >= 100000)
+            break;
+        usleep(1000);
+    }
+    print_vcn_power_registers();
+    if (up && !answered) {
+        printf("powerup FAILED: UVD_POWER_STATUS still reads 0x%08x after 100 ms\n", after);
+        return 6;
+    }
+    printf("%s: UVD_POWER_STATUS 0x%08x -> 0x%08x\n", up ? "powerup" : "powerdown", before, after);
+    return 0;
+}
+
 // ---- commands ------------------------------------------------------------------------------------
 
 static int cmd_plan(void) {
@@ -298,15 +381,9 @@ static int cmd_status(void) {
     printf("vram mc base 0x%llx size 0x%llx aperture 0x%llx\n", (unsigned long long)fbMcBase, (unsigned long long)fbSize,
            (unsigned long long)fbAperture);
     print_control_registers();
-    // UVD_PGFSM_CONFIG / UVD_PGFSM_STATUS / UVD_POWER_STATUS / UVD_JPEG_POWER_STATUS (uvd_pg_dec, Linux
-    // read PGFSM_STATUS = 0x2a6aaaa8 and POWER_STATUS = 0x101 on this APU before touching the VCN).
-    print_reg("UVD_PGFSM_CONFIG", 0x0000);
-    print_reg("UVD_PGFSM_STATUS", 0x0001);
-    print_raw("VCN seg0 +0", phx_vcn40::kSeg0);
-    print_raw("VCN seg0 +1", phx_vcn40::kSeg0 + 1);
-    print_reg("UVD_POWER_STATUS", 0x0002);
-    print_reg("UVD_JPEG_POWER_STATUS", 0x0003);
-    print_reg("UVD_STATUS", phx_vcn40::kUvdStatus);
+    print_vcn_power_registers();
+    printf("VCN domain: %s\n", vcn_domain_answers(NULL) ? "answers (powered)" :
+           "reads all ones (power-gated: run 'vcnboot powerup')");
     print_reg("UVD_VCPU_CNTL", phx_vcn40::kUvdVcpuCntl);
     print_reg("UVD_MASTINT_EN", phx_vcn40::kUvdMastintEn);
     print_reg("UVD_LMI_STATUS", phx_vcn40::kUvdLmiStatus);
@@ -400,6 +477,9 @@ static int cmd_boot(uint64_t fwAddr, uint32_t fwBytes) {
             (unsigned long long)kStackOff);
     if (read_reg(phx_vcn40::kSeg1 + phx_vcn40::kUvdStatus) & phx_vcn40::kStatusVcpuBooted)
         die("the VCPU already reports up: run 'vcnboot stop' first");
+    // Every step of the start plan is checked against its read-back, and nothing can be read back from a gated block.
+    if (!vcn_domain_answers(NULL))
+        die("the VCN registers read all ones (power-gated): run 'vcnboot powerup' first");
     // Nothing else is known to use this region; that is checked here rather than assumed.
     for (uint64_t o = 0; o < kWindowsBytes; o += 4096)
         if (!vram_is_zero(kStackOff + o, 4096))
@@ -424,14 +504,7 @@ static int cmd_boot(uint64_t fwAddr, uint32_t fwBytes) {
                plan.steps[failedAt].reg, last);
         print_step(failedAt, plan.steps[failedAt]);
         print_reg("UVD_STATUS", phx_vcn40::kUvdStatus);
-        // UVD_PGFSM_CONFIG / UVD_PGFSM_STATUS / UVD_POWER_STATUS / UVD_JPEG_POWER_STATUS (uvd_pg_dec, Linux
-    // read PGFSM_STATUS = 0x2a6aaaa8 and POWER_STATUS = 0x101 on this APU before touching the VCN).
-    print_reg("UVD_PGFSM_CONFIG", 0x0000);
-    print_reg("UVD_PGFSM_STATUS", 0x0001);
-    print_raw("VCN seg0 +0", phx_vcn40::kSeg0);
-    print_raw("VCN seg0 +1", phx_vcn40::kSeg0 + 1);
-    print_reg("UVD_POWER_STATUS", 0x0002);
-    print_reg("UVD_JPEG_POWER_STATUS", 0x0003);
+        print_vcn_power_registers();
         return 3;
     }
     printf("start plan complete: VCPU up, ring enabled\n");
@@ -511,7 +584,8 @@ static int cmd_peek(const char *offArg, const char *countArg) {
 
 static int usage(void) {
     fprintf(stderr, "usage: vcnboot plan | status | peek <vram_byte_offset> [dwords] "
-                    "load <vcn_4_0_2.bin> | boot <fw_addr> <payload_bytes> | ringtest | stop\n");
+                    "load <vcn_4_0_2.bin> | powerup | powerdown | boot <fw_addr> <payload_bytes> | "
+                    "ringtest | stop\n");
     return 2;
 }
 
@@ -520,6 +594,10 @@ int main(int argc, char **argv) {
         return cmd_plan();
     if (argc == 2 && !strcmp(argv[1], "status"))
         return cmd_status();
+    if (argc == 2 && !strcmp(argv[1], "powerup"))
+        return cmd_power(true);
+    if (argc == 2 && !strcmp(argv[1], "powerdown"))
+        return cmd_power(false);
     if ((argc == 3 || argc == 4) && !strcmp(argv[1], "peek"))
         return cmd_peek(argv[2], argc == 4 ? argv[3] : NULL);
     if (argc == 2 && !strcmp(argv[1], "ringtest"))
