@@ -99,6 +99,8 @@ struct Options {
     bool lowLatency = false;
     bool prependSignature = true;
     bool skipZeroCheck = false;
+    bool noReadback = false;
+    bool quietFrames = false;
     uint32_t timeoutMs = 2000u;
     uint32_t maxFrames = 0u;
     uint64_t arenaOffset = kDefaultArenaOffset;
@@ -1136,6 +1138,7 @@ int runDecodeSession(VramBackend &backend, uint64_t fbMcBase, uint32_t initialRp
     devCfg.ringVramOffset = kVcnRingOffset;
     devCfg.ringDw = kVcnRingDwords;
     devCfg.wrapWptrToRing = true;
+    devCfg.zeroVramOnAllocate = (opt.mode == RunMode::DryRun);
 
     int rc = vramDev.open(devCfg);
     if (rc != 0) {
@@ -1178,29 +1181,42 @@ int runDecodeSession(VramBackend &backend, uint64_t fbMcBase, uint32_t initialRp
     decCfg.preferP010For10Bit = opt.preferP010;
     decCfg.lowLatency = opt.lowLatency;
 
-    VideoDecoder decoder(transport, decCfg);
+    const uint64_t tStartMs = monotonicNowMs();
+    uint64_t readbackTotalMs = 0;
+    int callbackRc = 0;
 
-    auto drainReadyFrames = [&]() -> int {
-        VideoFrame vf{};
-        while (decoder.popFrame(vf)) {
-            int exportRc = 0;
-            if (opt.maxFrames == 0u || framesOutCount < opt.maxFrames) {
-                FrameSummary sum{};
-                sum.index = framesOutCount;
-                exportRc = readBackAndExportFrame(vramDev, vf, yuvFile, sum);
-                if (exportRc == 0) {
-                    printf("frame[%u]: poc=%d decode_order=%u %ux%u fmt=%s y_fnv32=0x%08x uv_fnv32=0x%08x\n",
-                           sum.index, sum.poc, sum.decodeOrder, sum.width, sum.height,
-                           sum.format == PixelFormat::P010 ? "p010" : "nv12", sum.lumaHash, sum.chromaHash);
-                    framesOutCount++;
-                }
+    auto onFrame = [&](const VideoFrame &vf) {
+        if (callbackRc != 0)
+            return;
+        if (opt.maxFrames != 0u && framesOutCount >= opt.maxFrames)
+            return;
+        if (opt.noReadback && !yuvFile) {
+            if (!opt.quietFrames) {
+                printf("frame[%u]: poc=%d decode_order=%u %ux%u fmt=%s (readback skipped)\n",
+                       framesOutCount, vf.frame.poc, vf.frame.decodeOrder, vf.frame.crop.width,
+                       vf.frame.crop.height, vf.format == PixelFormat::P010 ? "p010" : "nv12");
             }
-            (void)decoder.releaseFrame(vf.frame.slotIndex);
-            if (exportRc != 0)
-                return exportRc;
+            framesOutCount++;
+            return;
         }
-        return 0;
+        const uint64_t rbStart = monotonicNowMs();
+        FrameSummary sum{};
+        sum.index = framesOutCount;
+        const int exportRc = readBackAndExportFrame(vramDev, vf, yuvFile, sum);
+        readbackTotalMs += monotonicNowMs() - rbStart;
+        if (exportRc != 0) {
+            callbackRc = exportRc;
+            return;
+        }
+        if (!opt.quietFrames) {
+            printf("frame[%u]: poc=%d decode_order=%u %ux%u fmt=%s y_fnv32=0x%08x uv_fnv32=0x%08x\n",
+                   sum.index, sum.poc, sum.decodeOrder, sum.width, sum.height,
+                   sum.format == PixelFormat::P010 ? "p010" : "nv12", sum.lumaHash, sum.chromaHash);
+        }
+        framesOutCount++;
     };
+
+    VideoDecoder decoder(transport, decCfg, onFrame);
 
     int feedRc = 0;
     const std::vector<NalUnit> nals = splitAnnexB(bitstream.data(), bitstream.size());
@@ -1209,9 +1225,10 @@ int runDecodeSession(VramBackend &backend, uint64_t fbMcBase, uint32_t initialRp
         feedRc = decoder.feedNal(nal.data, nal.size);
         if (feedRc != 0)
             break;
-        feedRc = drainReadyFrames();
-        if (feedRc != 0)
+        if (callbackRc != 0) {
+            feedRc = callbackRc;
             break;
+        }
     }
     if (feedRc == 0 && nalCount == 0) {
         fprintf(stderr, "vcndecode: no Annex-B NAL units found in input (%zu bytes)\n", bitstream.size());
@@ -1219,9 +1236,11 @@ int runDecodeSession(VramBackend &backend, uint64_t fbMcBase, uint32_t initialRp
     }
     if (feedRc == 0)
         feedRc = decoder.flush();
-    if (feedRc == 0)
-        feedRc = drainReadyFrames();
+    if (feedRc == 0 && callbackRc != 0)
+        feedRc = callbackRc;
 
+    const uint64_t totalMs = monotonicNowMs() - tStartMs;
+    const uint64_t decodeOnlyMs = (totalMs >= readbackTotalMs) ? (totalMs - readbackTotalMs) : 0;
     picturesDecodedOut = decoder.picturesDecoded();
     const int closeDecRc = decoder.close();
     const int closeTrRc = transport.close();
@@ -1243,6 +1262,11 @@ int runDecodeSession(VramBackend &backend, uint64_t fbMcBase, uint32_t initialRp
     printf("summary: codec=%s nals=%zu pictures=%u frames=%u retired_seq=%u wptr_dw=%" PRIu64 " rptr_dw=%" PRIu64 "\n",
            opt.codec == Codec::H264 ? "h264" : "hevc", nalCount, picturesDecodedOut, framesOutCount,
            transport.retiredSeq(), transport.wptrDw(), transport.rptrDw());
+    const double decodeFps =
+        (decodeOnlyMs > 0) ? (static_cast<double>(picturesDecodedOut) * 1000.0 / static_cast<double>(decodeOnlyMs))
+                           : 0.0;
+    printf("timing: total_ms=%" PRIu64 " decode_ms=%" PRIu64 " readback_ms=%" PRIu64 " decode_fps=%.1f\n",
+           totalMs, decodeOnlyMs, readbackTotalMs, decodeFps);
     return 0;
 }
 
@@ -1263,6 +1287,8 @@ void printUsage(const char *prog) {
             "  --arena-mb <n>         Decode VRAM arena size in MiB (default: 32)\n"
             "  --no-signature         Do not prepend VCN 4.0 IB signature header\n"
             "  --skip-zero-check      Skip live arena all-zero check (--live only)\n"
+            "  --no-readback          Skip VRAM frame readback (for decode throughput benchmark)\n"
+            "  --quiet                Suppress per-frame output lines\n"
             "  --max-frames <n>       Limit dumped/counted frames (0 = unlimited)\n",
             prog);
 }
@@ -1299,6 +1325,10 @@ bool parseArgs(int argc, char **argv, Options &opt) {
             opt.prependSignature = false;
         } else if (strcmp(arg, "--skip-zero-check") == 0) {
             opt.skipZeroCheck = true;
+        } else if (strcmp(arg, "--no-readback") == 0) {
+            opt.noReadback = true;
+        } else if (strcmp(arg, "--quiet") == 0) {
+            opt.quietFrames = true;
         } else if (strcmp(arg, "--codec") == 0 && idx + 1 < argc) {
             const char *val = argv[++idx];
             if (strcmp(val, "h264") == 0 || strcmp(val, "avc") == 0)

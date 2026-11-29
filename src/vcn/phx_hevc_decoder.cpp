@@ -96,12 +96,19 @@ int HevcDecoder::ensureSession(const HevcSps &sps) {
     return 0;
 }
 
-int HevcDecoder::ensureSlotBuffer(uint8_t slot, uint32_t codedWidth, uint32_t codedHeight) {
+int HevcDecoder::acquireTargetBuffer(uint8_t slot, uint32_t codedWidth, uint32_t codedHeight) {
     if (slot >= HevcParser::kMaxDpbSlots)
         return -EINVAL;
     SlotState &st = slots_[slot];
     if (st.buffer.handle != 0)
         return 0;
+    if (!freeTargets_.empty()) {
+        const TargetEntry entry = freeTargets_.back();
+        freeTargets_.pop_back();
+        st.buffer = entry.buffer;
+        st.surface = entry.surface;
+        return 0;
+    }
     const uint64_t bytes = (outputFormat_ == HevcOutputFormat::P010)
                                ? linearP010SurfaceBytes(codedWidth, codedHeight, activeDpbAlignment_)
                                : linearNv12SurfaceBytes(codedWidth, codedHeight, activeDpbAlignment_);
@@ -120,11 +127,44 @@ int HevcDecoder::ensureSlotBuffer(uint8_t slot, uint32_t codedWidth, uint32_t co
         transport_.release(buf);
         return -EINVAL;
     }
+    st.buffer = buf;
+    st.surface = surf;
+    return 0;
+}
+
+void HevcDecoder::recycleTargetBuffer(uint8_t slot) {
+    if (slot >= HevcParser::kMaxDpbSlots)
+        return;
+    SlotState &st = slots_[slot];
+    if (st.buffer.handle != 0) {
+        freeTargets_.push_back(TargetEntry{st.buffer, st.surface});
+        st.buffer = Transport::Buffer{};
+        st.surface = Surface{};
+    }
+}
+
+int HevcDecoder::ensureDpbBuffer(uint8_t slot, uint32_t codedWidth, uint32_t codedHeight) {
+    if (slot >= HevcParser::kMaxDpbSlots)
+        return -EINVAL;
+    SlotState &st = slots_[slot];
+    if (st.dpbBuffer.handle != 0)
+        return 0;
+    if (!freeDpbs_.empty()) {
+        const TargetEntry entry = freeDpbs_.back();
+        freeDpbs_.pop_back();
+        st.dpbBuffer = entry.buffer;
+        st.dpbSurface = entry.surface;
+        return 0;
+    }
+    const uint64_t bytes = (outputFormat_ == HevcOutputFormat::P010)
+                               ? linearP010SurfaceBytes(codedWidth, codedHeight, activeDpbAlignment_)
+                               : linearNv12SurfaceBytes(codedWidth, codedHeight, activeDpbAlignment_);
+    if (bytes == 0)
+        return -EINVAL;
     Transport::Buffer dpbBuf = transport_.allocate(bytes, kBufferAlign);
     if (dpbBuf.handle == 0 || !dpbBuf.cpu) {
         if (dpbBuf.handle != 0)
             transport_.release(dpbBuf);
-        transport_.release(buf);
         return -ENOMEM;
     }
     const Surface dpbSurf = (outputFormat_ == HevcOutputFormat::P010)
@@ -132,14 +172,41 @@ int HevcDecoder::ensureSlotBuffer(uint8_t slot, uint32_t codedWidth, uint32_t co
                                 : makeLinearNv12Surface(dpbBuf.va, codedWidth, codedHeight, activeDpbAlignment_);
     if (dpbSurf.lumaVa == 0) {
         transport_.release(dpbBuf);
-        transport_.release(buf);
         return -EINVAL;
     }
-    st.buffer = buf;
-    st.surface = surf;
     st.dpbBuffer = dpbBuf;
     st.dpbSurface = dpbSurf;
     return 0;
+}
+
+void HevcDecoder::recycleDpbBuffer(uint8_t slot) {
+    if (slot >= HevcParser::kMaxDpbSlots)
+        return;
+    SlotState &st = slots_[slot];
+    if (st.dpbBuffer.handle != 0) {
+        freeDpbs_.push_back(TargetEntry{st.dpbBuffer, st.dpbSurface});
+        st.dpbBuffer = Transport::Buffer{};
+        st.dpbSurface = Surface{};
+    }
+}
+
+void HevcDecoder::reclaimInactiveDpbBuffers(const HevcPicture &pic) {
+    bool activeRef[HevcParser::kMaxDpbSlots]{};
+    for (uint32_t idx = 0; idx < pic.referenceSlotCount; idx++) {
+        const uint8_t refSlot = pic.refSlotIndex[idx];
+        if (refSlot < HevcParser::kMaxDpbSlots)
+            activeRef[refSlot] = true;
+    }
+    if (pic.slotIndex < HevcParser::kMaxDpbSlots)
+        activeRef[pic.slotIndex] = true;
+    for (uint8_t slot = 0; slot < HevcParser::kMaxDpbSlots; slot++) {
+        if (!activeRef[slot] && slots_[slot].dpbBuffer.handle != 0)
+            recycleDpbBuffer(slot);
+        if (!activeRef[slot] && !slots_[slot].inReorderQueue && !slots_[slot].inReadyQueue &&
+            !slots_[slot].heldByCaller) {
+            (void)parser_.releaseSlot(slot);
+        }
+    }
 }
 
 int HevcDecoder::ensureBitstreamBuffer(size_t requiredBytes) {
@@ -166,6 +233,7 @@ void HevcDecoder::emitFrame(const DecodedFrame &frame) {
     framesOutput_++;
     if (onFrame_) {
         onFrame_(frame);
+        recycleTargetBuffer(frame.slotIndex);
         parser_.releaseSlot(frame.slotIndex);
         return;
     }
@@ -226,9 +294,15 @@ int HevcDecoder::decodePicture(const HevcPicture &pic, const std::vector<uint8_t
     if (dstSlot.inReorderQueue || dstSlot.inReadyQueue || dstSlot.heldByCaller)
         return -EBUSY;
 
-    rc = ensureSlotBuffer(pic.slotIndex, codedWidth_, codedHeight_);
+    reclaimInactiveDpbBuffers(pic);
+    rc = acquireTargetBuffer(pic.slotIndex, codedWidth_, codedHeight_);
     if (rc != 0)
         return rc;
+    rc = ensureDpbBuffer(pic.slotIndex, codedWidth_, codedHeight_);
+    if (rc != 0) {
+        recycleTargetBuffer(pic.slotIndex);
+        return rc;
+    }
 
     Surface refSurfaces[HevcParser::kMaxDpbSlots];
     uint32_t refIds[HevcParser::kMaxDpbSlots];
@@ -278,9 +352,12 @@ int HevcDecoder::decodePicture(const HevcPicture &pic, const std::vector<uint8_t
             fault_ = session_.fault();
         return rc;
     }
+    if (!pic.isReference)
+        recycleDpbBuffer(pic.slotIndex);
 
     picturesDecoded_++;
     if (!pic.picOutputFlag) {
+        recycleTargetBuffer(pic.slotIndex);
         parser_.releaseSlot(pic.slotIndex);
         return 0;
     }
@@ -400,6 +477,7 @@ bool HevcDecoder::releaseFrame(uint8_t slotIndex) {
     if (slotIndex >= HevcParser::kMaxDpbSlots || !slots_[slotIndex].heldByCaller)
         return false;
     slots_[slotIndex].heldByCaller = false;
+    recycleTargetBuffer(slotIndex);
     parser_.releaseSlot(slotIndex);
     return true;
 }
@@ -418,6 +496,16 @@ void HevcDecoder::releaseOwnedBuffers() {
         }
         slots_[idx] = SlotState{};
     }
+    for (TargetEntry &entry : freeTargets_) {
+        if (entry.buffer.handle != 0)
+            transport_.release(entry.buffer);
+    }
+    freeTargets_.clear();
+    for (TargetEntry &entry : freeDpbs_) {
+        if (entry.buffer.handle != 0)
+            transport_.release(entry.buffer);
+    }
+    freeDpbs_.clear();
 }
 
 int HevcDecoder::close() {

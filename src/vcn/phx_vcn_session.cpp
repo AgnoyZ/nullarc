@@ -444,6 +444,7 @@ int DecodeSession::open(const SessionParams &p) {
     session_ = transport_.allocate(sessionContextSize() + hwContextSize(p), 4096);
     if (session_.handle == 0)
         return fail(-ENOMEM);
+    transport_.flushCpuWrites(session_, 0, sessionContextSize());
     embedded_ = transport_.allocate(embeddedSize(p), kEmbeddedAlign);
     if (embedded_.handle == 0) {
         releaseAll();

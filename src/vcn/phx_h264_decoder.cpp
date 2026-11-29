@@ -77,12 +77,19 @@ int H264Decoder::ensureSession(const H264Sps &sps) {
     return 0;
 }
 
-int H264Decoder::ensureSlotBuffer(uint8_t slot, uint32_t codedWidth, uint32_t codedHeight) {
+int H264Decoder::acquireTargetBuffer(uint8_t slot, uint32_t codedWidth, uint32_t codedHeight) {
     if (slot >= H264Parser::kMaxDpbSlots)
         return -EINVAL;
     SlotState &st = slots_[slot];
     if (st.buffer.handle != 0)
         return 0;
+    if (!freeTargets_.empty()) {
+        const TargetEntry entry = freeTargets_.back();
+        freeTargets_.pop_back();
+        st.buffer = entry.buffer;
+        st.surface = entry.surface;
+        return 0;
+    }
     const uint64_t bytes = linearNv12SurfaceBytes(codedWidth, codedHeight, cfg_.dpbAlignment);
     if (bytes == 0)
         return -EINVAL;
@@ -97,24 +104,82 @@ int H264Decoder::ensureSlotBuffer(uint8_t slot, uint32_t codedWidth, uint32_t co
         transport_.release(buf);
         return -EINVAL;
     }
+    st.buffer = buf;
+    st.surface = surf;
+    return 0;
+}
+
+void H264Decoder::recycleTargetBuffer(uint8_t slot) {
+    if (slot >= H264Parser::kMaxDpbSlots)
+        return;
+    SlotState &st = slots_[slot];
+    if (st.buffer.handle != 0) {
+        freeTargets_.push_back(TargetEntry{st.buffer, st.surface});
+        st.buffer = Transport::Buffer{};
+        st.surface = Surface{};
+    }
+}
+
+int H264Decoder::ensureDpbBuffer(uint8_t slot, uint32_t codedWidth, uint32_t codedHeight) {
+    if (slot >= H264Parser::kMaxDpbSlots)
+        return -EINVAL;
+    SlotState &st = slots_[slot];
+    if (st.dpbBuffer.handle != 0)
+        return 0;
+    if (!freeDpbs_.empty()) {
+        const TargetEntry entry = freeDpbs_.back();
+        freeDpbs_.pop_back();
+        st.dpbBuffer = entry.buffer;
+        st.dpbSurface = entry.surface;
+        return 0;
+    }
+    const uint64_t bytes = linearNv12SurfaceBytes(codedWidth, codedHeight, cfg_.dpbAlignment);
+    if (bytes == 0)
+        return -EINVAL;
     Transport::Buffer dpbBuf = transport_.allocate(bytes, kBufferAlign);
     if (dpbBuf.handle == 0 || !dpbBuf.cpu) {
         if (dpbBuf.handle != 0)
             transport_.release(dpbBuf);
-        transport_.release(buf);
         return -ENOMEM;
     }
     const Surface dpbSurf = makeLinearNv12Surface(dpbBuf.va, codedWidth, codedHeight, cfg_.dpbAlignment);
     if (dpbSurf.lumaVa == 0) {
         transport_.release(dpbBuf);
-        transport_.release(buf);
         return -EINVAL;
     }
-    st.buffer = buf;
-    st.surface = surf;
     st.dpbBuffer = dpbBuf;
     st.dpbSurface = dpbSurf;
     return 0;
+}
+
+void H264Decoder::recycleDpbBuffer(uint8_t slot) {
+    if (slot >= H264Parser::kMaxDpbSlots)
+        return;
+    SlotState &st = slots_[slot];
+    if (st.dpbBuffer.handle != 0) {
+        freeDpbs_.push_back(TargetEntry{st.dpbBuffer, st.dpbSurface});
+        st.dpbBuffer = Transport::Buffer{};
+        st.dpbSurface = Surface{};
+    }
+}
+
+void H264Decoder::reclaimInactiveDpbBuffers(const H264Picture &pic) {
+    bool activeRef[H264Parser::kMaxDpbSlots]{};
+    for (uint32_t idx = 0; idx < pic.referenceSlotCount; idx++) {
+        const uint8_t refSlot = pic.refSlotIndex[idx];
+        if (refSlot < H264Parser::kMaxDpbSlots)
+            activeRef[refSlot] = true;
+    }
+    if (pic.slotIndex < H264Parser::kMaxDpbSlots)
+        activeRef[pic.slotIndex] = true;
+    for (uint8_t slot = 0; slot < H264Parser::kMaxDpbSlots; slot++) {
+        if (!activeRef[slot] && slots_[slot].dpbBuffer.handle != 0)
+            recycleDpbBuffer(slot);
+        if (!activeRef[slot] && !slots_[slot].inReorderQueue && !slots_[slot].inReadyQueue &&
+            !slots_[slot].heldByCaller) {
+            (void)parser_.releaseSlot(slot);
+        }
+    }
 }
 
 int H264Decoder::ensureBitstreamBuffer(size_t requiredBytes) {
@@ -141,6 +206,7 @@ void H264Decoder::emitFrame(const DecodedFrame &frame) {
     framesOutput_++;
     if (onFrame_) {
         onFrame_(frame);
+        recycleTargetBuffer(frame.slotIndex);
         parser_.releaseSlot(frame.slotIndex);
         return;
     }
@@ -201,9 +267,15 @@ int H264Decoder::decodePicture(const H264Picture &pic, const std::vector<uint8_t
     if (dstSlot.inReorderQueue || dstSlot.inReadyQueue || dstSlot.heldByCaller)
         return -EBUSY;
 
-    rc = ensureSlotBuffer(pic.slotIndex, codedWidth_, codedHeight_);
+    reclaimInactiveDpbBuffers(pic);
+    rc = acquireTargetBuffer(pic.slotIndex, codedWidth_, codedHeight_);
     if (rc != 0)
         return rc;
+    rc = ensureDpbBuffer(pic.slotIndex, codedWidth_, codedHeight_);
+    if (rc != 0) {
+        recycleTargetBuffer(pic.slotIndex);
+        return rc;
+    }
 
     // Build reference surface list (all DPB references + current reconstruction slot, matching radv).
     Surface refSurfaces[H264Parser::kMaxDpbSlots];
@@ -254,6 +326,8 @@ int H264Decoder::decodePicture(const H264Picture &pic, const std::vector<uint8_t
             fault_ = session_.fault();
         return rc;
     }
+    if (!pic.isReference)
+        recycleDpbBuffer(pic.slotIndex);
 
     picturesDecoded_++;
     DecodedFrame frame{};
@@ -369,6 +443,7 @@ bool H264Decoder::releaseFrame(uint8_t slotIndex) {
     if (slotIndex >= H264Parser::kMaxDpbSlots || !slots_[slotIndex].heldByCaller)
         return false;
     slots_[slotIndex].heldByCaller = false;
+    recycleTargetBuffer(slotIndex);
     parser_.releaseSlot(slotIndex);
     return true;
 }
@@ -387,6 +462,16 @@ void H264Decoder::releaseOwnedBuffers() {
         }
         slots_[idx] = SlotState{};
     }
+    for (TargetEntry &entry : freeTargets_) {
+        if (entry.buffer.handle != 0)
+            transport_.release(entry.buffer);
+    }
+    freeTargets_.clear();
+    for (TargetEntry &entry : freeDpbs_) {
+        if (entry.buffer.handle != 0)
+            transport_.release(entry.buffer);
+    }
+    freeDpbs_.clear();
 }
 
 int H264Decoder::close() {

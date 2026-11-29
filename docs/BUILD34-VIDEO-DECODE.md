@@ -803,6 +803,27 @@ Apple `VTDecompressionSession` software decode of the identical bitstreams):
   (`PSNR = inf`, 100% bit-exact 10-bit luma and chroma).
 - **H.264 High 1280x720 HD NV12 with B-frames (4 frames)**:
   `0 / 5,529,600` bytes differ (`PSNR = inf`, 100% bit-exact 720p HD).
+- **H.264 High 1920x1080 Full HD NV12 (4 frames)**:
+  `0 / 12,441,600` bytes differ (`PSNR = inf`, 100% bit-exact 1080p).
+- **HEVC Main 1920x1080 Full HD NV12 (4 frames)**:
+  `0 / 12,441,600` bytes differ (`PSNR = inf`, 100% bit-exact 1080p).
+- **HEVC Main 3840x2160 4K UHD NV12 (4 frames)**:
+  `0 / 49,766,400` bytes differ (`PSNR = inf`, 100% bit-exact 4K UHD).
+
+Memory pooling, multi-GOP slot reclamation, and live throughput benchmarks
+(after adding target/DPB buffer free pools in `H264Decoder`/`HevcDecoder`,
+callback-mode frame draining in `vcndecode`, and skipping redundant VRAM
+zero-fills on video surface allocations while keeping session context zeroed):
+
+- **HEVC Main 1080p 60-frame B-frame stream** (`--arena-mb 56 --no-readback`):
+  60/60 frames decoded in `352 ms` (**170.5 fps**), ~4x full ring wraparound.
+- **H.264 High 1080p 60-frame multi-GOP B-frame stream** (543 NALs, mid-stream
+  IDR epoch reset, `--arena-mb 56 --no-readback`): 60/60 frames decoded in
+  `711 ms` (**84.4 fps**), ~4x full ring wraparound.
+- **HEVC Main 4K UHD (3840x2160) 4-frame stream** (`--arena-mb 56 --no-readback`):
+  4/4 frames decoded in `171 ms` (**23.4 fps** including session create and
+  dword-by-dword bitstream upload over `DBG_VRAM_WRITE`; with direct BAR0
+  mapping or kernel BO submission, upload overhead drops out).
 - Post-decode system state: `debug.phx_uma_vram_faults=0`,
   `debug.phx_hang_kills=0`, `debug.phxfb_zc_faults=0`, desktop unaffected.
 
@@ -810,6 +831,7 @@ Next milestones on top of this live-verified stack:
 
 - Kernel VCN unified ring adoption / dedicated user-client queue submission so
   hardware decode runs without `phxdebug=1` register/VRAM debug selectors
-  (with proper per-context MMHUB VMID page tables and fence/interrupt wait).
-- Higher-resolution (1080p/4K) and long-GOP stress testing, plus a
-  VideoToolbox / FFmpeg / player integration path.
+  (with proper per-context MMHUB VMID page tables, zero-copy BO mapping, and
+  fence/interrupt wait).
+- VideoToolbox / FFmpeg / player integration path (direct NV12/P010 to
+  Metal/IOSurface presentation).

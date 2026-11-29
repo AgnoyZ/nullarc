@@ -82,7 +82,11 @@ private:
     };
 
     int ensureSession(const HevcSps &sps);
-    int ensureSlotBuffer(uint8_t slot, uint32_t codedWidth, uint32_t codedHeight);
+    int acquireTargetBuffer(uint8_t slot, uint32_t codedWidth, uint32_t codedHeight);
+    void recycleTargetBuffer(uint8_t slot);
+    int ensureDpbBuffer(uint8_t slot, uint32_t codedWidth, uint32_t codedHeight);
+    void recycleDpbBuffer(uint8_t slot);
+    void reclaimInactiveDpbBuffers(const HevcPicture &pic);
     int ensureBitstreamBuffer(size_t requiredBytes);
     int decodePicture(const HevcPicture &pic, const std::vector<uint8_t> &auBytes);
     void appendSliceNal(const uint8_t *nal, size_t size);
@@ -108,6 +112,12 @@ private:
     uint32_t picturesDecoded_ = 0;
     uint32_t framesOutput_ = 0;
     SlotState slots_[HevcParser::kMaxDpbSlots];
+    struct TargetEntry {
+        Transport::Buffer buffer{};
+        Surface surface{};
+    };
+    std::vector<TargetEntry> freeTargets_;
+    std::vector<TargetEntry> freeDpbs_;
     Transport::Buffer bitstreamBuf_{};
     std::vector<uint8_t> pendingAuBytes_;
     std::vector<DecodedFrame> reorderQueue_;
