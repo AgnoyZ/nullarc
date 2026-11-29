@@ -51,9 +51,10 @@ Verified on macOS 26.7.2 (`25G332`), AMD Radeon 780M (`gfx1103`):
 - Live hardware status (verified 2026-11-29 on Radeon 780M VCN 4.0.2):
   SMU `powerup` -> PSP `load` -> PSP indirect DPG SRAM `boot-dpg` -> `ringtest`
   -> `vcndecode --live` achieves **100% bit-exact** hardware decode (0 differing
-  bytes vs. VideoToolbox software decode) for H.264 High NV12 (320x240 and
-  1280x720 HD with B-frames), HEVC Main NV12 (with hierarchical B-frames), and
-  HEVC Main10 10-bit P010 with zero GPU/UMA faults.
+  bytes vs. VideoToolbox software decode) for H.264 High NV12 (320x240, 720p,
+  1080p), HEVC Main NV12 (320x240, 1080p, 4K 3840x2160), and HEVC Main10
+  10-bit P010, plus 60-frame 1080p B-frame live throughput of 170.5 fps (HEVC)
+  and 84.4 fps (H.264) with zero GPU/UMA faults.
 
 ## Development, Testing & Safety Discipline
 

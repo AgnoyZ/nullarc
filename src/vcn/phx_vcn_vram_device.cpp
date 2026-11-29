@@ -176,11 +176,13 @@ Transport::Buffer VramRingDevice::allocate(uint64_t size, uint32_t alignment) {
         buf.cpu = alloc->shadow.data();
         buf.size = allocSize;
         buf.handle = alloc->handle;
-        // Zero-initialize backing VRAM so stale bytes are never visible to VCN.
-        flushCpuWrites(buf, 0, allocSize);
-        if (lastIoError_ != 0) {
-            release(buf);
-            return Transport::Buffer{};
+        if (cfg_.zeroVramOnAllocate) {
+            // Zero-initialize backing VRAM so stale bytes are never visible to VCN.
+            flushCpuWrites(buf, 0, allocSize);
+            if (lastIoError_ != 0) {
+                release(buf);
+                return Transport::Buffer{};
+            }
         }
         return buf;
     }

@@ -52,6 +52,10 @@ public:
         uint32_t rptrRegIndex = phx_vcn40::reg1(phx_vcn40::kUvdRbRptr);
         // VCN 4.0.2 UVD_RB_WPTR wraps modulo ringDw when true, or holds monotonic dword count when false.
         bool wrapWptrToRing = true;
+        // When false, allocate() still zero-initializes CPU shadow memory (and callers that require
+        // zeroed VRAM still call flushCpuWrites()), avoiding multi-megabyte dword-by-dword VRAM
+        // zero fills on large DPB/target video surfaces.
+        bool zeroVramOnAllocate = true;
     };
 
     explicit VramRingDevice(VramBackend &backend) : backend_(backend) {}

@@ -3,7 +3,7 @@
 > - **`PhxBringup`**（实机 UUID `9A5954A6-46FA-34E3-A2EC-4A6A51C8CC44`）：Build34 4 GiB 高 UMA 显存池 + GPU Telemetry + VCN SMU 电源白名单（`debug.phx_uma_vram=2`、`debug.phx_gpu_ts=1`）· [docs/BUILD34-UMA-VRAM.md](docs/BUILD34-UMA-VRAM.md)
 > - **`PhxAccel`**（实机 UUID `43D52C94-0A22-3F33-A99A-0B7A999BA110`）：DCN 3.1.4 平坦页表零拷贝显示 + 可选硬件光标 · [docs/BUILD34-PRESENT-COPY.md](docs/BUILD34-PRESENT-COPY.md) · [docs/BUILD34-HWCURSOR.md](docs/BUILD34-HWCURSOR.md)
 > - **`NVMTLDriver`**（实机 UUID `D41A9465-5446-3156-916C-C7CC41994EE5`）：Metal over Vulkan (RADV) 与异步上传环
-> - **当前活跃开发（VCN 4.0.2 硬件视频解码，已实机跑通位精确解码）**：已在 Radeon 780M 真机完成 SMU 上电 → PSP 固件加载 → 间接 DPG SRAM 启动 → 统一环解码，H.264（含 B 帧 / 720p HD）、HEVC Main（含分层 B 帧）及 HEVC Main10 10-bit P010 均达到 0 字节差异位精确解码 · [docs/BUILD34-VIDEO-DECODE.md](docs/BUILD34-VIDEO-DECODE.md)
+> - **当前活跃开发（VCN 4.0.2 硬件视频解码，已实机跑通至 4K 位精确解码）**：已在 Radeon 780M 真机完成 SMU 上电 → PSP 固件加载 → 间接 DPG SRAM 启动 → 统一环解码，H.264（最高 1080p）、HEVC Main（最高 4K 3840×2160）及 HEVC Main10 10-bit P010 均达到 0 字节差异位精确解码，1080p 60 帧实机解码吞吐达 170.5 fps（HEVC）/ 84.4 fps（H.264） · [docs/BUILD34-VIDEO-DECODE.md](docs/BUILD34-VIDEO-DECODE.md)
 >
 > **Default branch `upstream34/vram-layout-fix` (live-verified build34 baseline).**
 > All new work composes directly on top of the currently live hardware-verified
