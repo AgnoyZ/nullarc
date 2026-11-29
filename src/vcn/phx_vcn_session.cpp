@@ -26,7 +26,7 @@ constexpr uint32_t kEmbeddedAlign = 256;
 uint32_t align256(uint32_t v) {
     return (v + kEmbeddedAlign - 1) & ~(kEmbeddedAlign - 1);
 }
-constexpr uint32_t kArrayModeAddrlibSelGfx10 = 0x00000000u;   // RDECODE_ARRAY_MODE_ADDRLIB_SEL_GFX10
+constexpr uint32_t kArrayModeAddrlibSelGfx11 = 0x00000003u;   // RDECODE_ARRAY_MODE_ADDRLIB_SEL_GFX11
 constexpr uint32_t kDecodeLowLatency = 0x00000080u;           // RDECODE_FLAGS_LOW_LATENCY_MASK
 
 // Mesa's send_cmd for the unified queue: one flag and one 64-bit address per command. Every hi/lo
@@ -248,6 +248,14 @@ BuildResult buildDecodeCommand(const SessionParams &p, const Picture &pic, uint6
     MessageDynamicDpb dpb{};
     if (!resolveDpb(p, pic, cur, dpb))
         return r.status = -EINVAL, r;
+    const bool isP010 = (p.codec == Codec::Hevc && pic.hevc && pic.hevc->p010Mode != 0);
+    const uint32_t lumaBpe = isP010 ? 2u : 1u;
+    const uint32_t chromaBpe = isP010 ? 4u : 2u;
+    if (cur->lumaPitch < lumaBpe || (cur->lumaPitch % lumaBpe) != 0 ||
+        cur->chromaPitch < chromaBpe || (cur->chromaPitch % chromaBpe) != 0 ||
+        pic.target.lumaPitch < lumaBpe || (pic.target.lumaPitch % lumaBpe) != 0 ||
+        pic.target.chromaPitch < chromaBpe || (pic.target.chromaPitch % chromaBpe) != 0)
+        return r.status = -EINVAL, r;
 
     // ---- embedded buffer: header, index[decode], index[codec], index[dynamic-DPB], messages ----
     // Mesa: header, then one index per extra message, then decode, drm, keyblob, dynamic-DPB, codec.
@@ -295,15 +303,15 @@ BuildResult buildDecodeCommand(const SessionParams &p, const Picture &pic, uint6
     decode.dtSize = static_cast<uint32_t>(pic.target.size());
     decode.hwCtxtSize = hwContextSize(p);
     decode.swCtxtSize = kSessionContextSize;
-    decode.dbPitch = cur->lumaPitch;      // TIER2 takes the DPB geometry from the current picture
-    decode.dbPitchUv = cur->chromaPitch;
+    decode.dbPitch = cur->lumaPitch / lumaBpe;
+    decode.dbPitchUv = cur->chromaPitch / chromaBpe;
     decode.dbAlignedHeight = cur->alignedHeight;
     decode.dbSwizzleMode = cur->swizzleMode;
-    decode.dbArrayMode = kArrayModeAddrlibSelGfx10;
-    decode.dtPitch = pic.target.lumaPitch;
-    decode.dtUvPitch = pic.target.chromaPitch;
+    decode.dbArrayMode = kArrayModeAddrlibSelGfx11;
+    decode.dtPitch = pic.target.lumaPitch / lumaBpe;
+    decode.dtUvPitch = pic.target.chromaPitch / chromaBpe;
     decode.dtSwizzleMode = pic.target.swizzleMode;
-    decode.dtArrayMode = kArrayModeAddrlibSelGfx10;
+    decode.dtArrayMode = kArrayModeAddrlibSelGfx11;
     decode.dtLumaTopOffset = pic.target.tileSwizzle << 8;
     decode.dtChromaTopOffset = static_cast<uint32_t>(pic.target.chromaVa - pic.target.lumaVa) |
                                (pic.target.chromaTileSwizzle << 8);
@@ -313,10 +321,10 @@ BuildResult buildDecodeCommand(const SessionParams &p, const Picture &pic, uint6
     dpb.dpbArraySize = pic.dpbArraySize;
     dpb.dpbCurrLo = static_cast<uint32_t>(cur->lumaVa);
     dpb.dpbCurrHi = static_cast<uint32_t>(cur->lumaVa >> 32);
-    dpb.dpbLumaPitch = cur->lumaPitch;
+    dpb.dpbLumaPitch = cur->lumaPitch / lumaBpe;
     dpb.dpbLumaAlignedHeight = cur->alignedHeight;
     dpb.dpbLumaAlignedSize = cur->sliceSize;
-    dpb.dpbChromaPitch = cur->chromaPitch;
+    dpb.dpbChromaPitch = cur->chromaPitch / chromaBpe;
     dpb.dpbChromaAlignedHeight = cur->chromaAlignedHeight;
     dpb.dpbChromaAlignedSize = static_cast<uint32_t>(cur->chromaTotalSize);
 

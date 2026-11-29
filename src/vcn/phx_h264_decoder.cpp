@@ -97,8 +97,23 @@ int H264Decoder::ensureSlotBuffer(uint8_t slot, uint32_t codedWidth, uint32_t co
         transport_.release(buf);
         return -EINVAL;
     }
+    Transport::Buffer dpbBuf = transport_.allocate(bytes, kBufferAlign);
+    if (dpbBuf.handle == 0 || !dpbBuf.cpu) {
+        if (dpbBuf.handle != 0)
+            transport_.release(dpbBuf);
+        transport_.release(buf);
+        return -ENOMEM;
+    }
+    const Surface dpbSurf = makeLinearNv12Surface(dpbBuf.va, codedWidth, codedHeight, cfg_.dpbAlignment);
+    if (dpbSurf.lumaVa == 0) {
+        transport_.release(dpbBuf);
+        transport_.release(buf);
+        return -EINVAL;
+    }
     st.buffer = buf;
     st.surface = surf;
+    st.dpbBuffer = dpbBuf;
+    st.dpbSurface = dpbSurf;
     return 0;
 }
 
@@ -196,13 +211,13 @@ int H264Decoder::decodePicture(const H264Picture &pic, const std::vector<uint8_t
     uint32_t numRefs = 0;
     for (uint32_t idx = 0; idx < pic.referenceSlotCount; idx++) {
         const uint8_t refSlot = pic.refSlotIndex[idx];
-        if (refSlot >= H264Parser::kMaxDpbSlots || slots_[refSlot].buffer.handle == 0)
+        if (refSlot >= H264Parser::kMaxDpbSlots || slots_[refSlot].dpbBuffer.handle == 0)
             return -EINVAL;
-        refSurfaces[numRefs] = slots_[refSlot].surface;
+        refSurfaces[numRefs] = slots_[refSlot].dpbSurface;
         refIds[numRefs] = refSlot;
         numRefs++;
     }
-    refSurfaces[numRefs] = slots_[pic.slotIndex].surface;
+    refSurfaces[numRefs] = slots_[pic.slotIndex].dpbSurface;
     refIds[numRefs] = pic.slotIndex;
     numRefs++;
 
@@ -366,8 +381,11 @@ void H264Decoder::releaseOwnedBuffers() {
     for (uint32_t idx = 0; idx < H264Parser::kMaxDpbSlots; idx++) {
         if (slots_[idx].buffer.handle != 0) {
             transport_.release(slots_[idx].buffer);
-            slots_[idx] = SlotState{};
         }
+        if (slots_[idx].dpbBuffer.handle != 0) {
+            transport_.release(slots_[idx].dpbBuffer);
+        }
+        slots_[idx] = SlotState{};
     }
 }
 

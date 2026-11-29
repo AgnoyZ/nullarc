@@ -285,9 +285,9 @@ static void testDecode() {
     assert(d.hwCtxtSize == hwContextSize(p) && d.swCtxtSize == 128u * 1024u);
     assert(d.dpbSize == 0);   // tier 2 sends no DPB buffer
     // db_* come from the CURRENT picture, which is the reference with id 5 (same geometry here)
-    assert(d.dbPitch == 1920 && d.dbPitchUv == 1920 && d.dbAlignedHeight == 1088);
-    assert(d.dbSwizzleMode == 4 && d.dbArrayMode == 0);
-    assert(d.dtPitch == 1920 && d.dtUvPitch == 1920 && d.dtSwizzleMode == 4 && d.dtArrayMode == 0);
+    assert(d.dbPitch == 1920 && d.dbPitchUv == 960 && d.dbAlignedHeight == 1088);
+    assert(d.dbSwizzleMode == 4 && d.dbArrayMode == 3);
+    assert(d.dtPitch == 1920 && d.dtUvPitch == 960 && d.dtSwizzleMode == 4 && d.dtArrayMode == 3);
     assert(d.dtLumaTopOffset == 3u << 8);
     assert(d.dtChromaTopOffset == ((pic.target.chromaVa - pic.target.lumaVa) | (5u << 8)));
     assert(d.mifWrcEn == 1);
@@ -306,7 +306,7 @@ static void testDecode() {
             assert(dpb.dpbAddrLo[i] == 0 && dpb.dpbAddrHi[i] == 0);
     assert(dpb.dpbCurrLo == static_cast<uint32_t>(pic.refs[0].lumaVa) && dpb.dpbCurrHi == static_cast<uint32_t>(pic.refs[0].lumaVa >> 32));
     assert(dpb.dpbLumaPitch == 1920 && dpb.dpbLumaAlignedHeight == 1088);
-    assert(dpb.dpbChromaPitch == 1920 && dpb.dpbChromaAlignedHeight == 544);
+    assert(dpb.dpbChromaPitch == 960 && dpb.dpbChromaAlignedHeight == 544);
     assert(dpb.dpbLumaAlignedSize == 1920u * 1088u && dpb.dpbChromaAlignedSize == 1920u * 1088u / 2);
     assert(avc.frameNum == 77);
     for (auto &v : its.scalingList4x4)
@@ -645,10 +645,10 @@ static void testCurrentPictureGeometry() {
     const MessageDecode &d = *reinterpret_cast<const MessageDecode *>(e + embeddedDecodeOffset());
     const MessageDynamicDpb &dpb = *reinterpret_cast<const MessageDynamicDpb *>(e + embeddedDpbOffset());
     // db_* = current picture = the reference
-    assert(d.dbPitch == 2048 && d.dbPitchUv == 2048 && d.dbAlignedHeight == 1152);
+    assert(d.dbPitch == 2048 && d.dbPitchUv == 1024 && d.dbAlignedHeight == 1152);
     assert(d.dbSwizzleMode == 9 && d.dbSwizzleMode != d.dtSwizzleMode);
     // dt_* = decode target
-    assert(d.dtPitch == 1024 && d.dtUvPitch == 1024);
+    assert(d.dtPitch == 1024 && d.dtUvPitch == 512);
     assert(d.dtSize == 1024u * 576u + 1024u * 576u / 2);
     // dpbCurr = the reference, whose address differs from the target in BOTH halves
     assert(dpb.dpbCurrLo == refLo && dpb.dpbCurrHi == refHi);
@@ -659,7 +659,7 @@ static void testCurrentPictureGeometry() {
     const DecodeBuffer &db = *reinterpret_cast<const DecodeBuffer *>(&ib[6]);
     assert(db.targetBufferAddressLo == tgtLo && db.targetBufferAddressHi == tgtHi);
     assert(dpb.dpbLumaPitch == 2048 && dpb.dpbLumaAlignedHeight == 1152);
-    assert(dpb.dpbChromaPitch == 2048 && dpb.dpbChromaAlignedHeight == 576);
+    assert(dpb.dpbChromaPitch == 1024 && dpb.dpbChromaAlignedHeight == 576);
     assert(dpb.dpbLumaAlignedSize == 2048u * 1152u);
 }
 

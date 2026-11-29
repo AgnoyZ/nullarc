@@ -714,11 +714,12 @@ private:
             return -EBADMSG;
 
         const uint64_t lumaVa =
-            static_cast<uint64_t>(dpbMsg.dpbCurrLo) | (static_cast<uint64_t>(dpbMsg.dpbCurrHi) << 32);
-        const uint32_t pitch = dpbMsg.dpbLumaPitch;
+            static_cast<uint64_t>(db.targetBufferAddressLo) | (static_cast<uint64_t>(db.targetBufferAddressHi) << 32);
+        const bool isP010 = haveHevc && (hevcMsg.p010Mode != 0);
+        const uint32_t pitch = decMsg.dtPitch * (isP010 ? 2u : 1u);
         const uint32_t height = dpbMsg.dpbLumaAlignedHeight;
         const uint32_t chromaH = dpbMsg.dpbChromaAlignedHeight;
-        const uint32_t chromaOff = dpbMsg.dpbLumaAlignedSize;
+        const uint32_t chromaOff = decMsg.dtChromaTopOffset;
         if (pitch == 0 || height == 0 || chromaH == 0 || chromaOff == 0)
             return -EBADMSG;
 
@@ -727,7 +728,6 @@ private:
         if (!surf)
             return -EFAULT;
 
-        const bool isP010 = haveHevc && (hevcMsg.p010Mode != 0);
         const uint32_t frameTag = decodeCmds_;
         for (uint32_t rowIdx = 0; rowIdx < decMsg.heightInSamples && rowIdx < height; rowIdx++) {
             uint8_t *row = surf + static_cast<size_t>(rowIdx) * pitch;
@@ -1352,8 +1352,10 @@ void printLiveProbe(const PhxBringupVramBackend::LiveInfo &info, const Options &
     const uint64_t rbBase = (static_cast<uint64_t>(info.rbBaseHi) << 32) | info.rbBaseLo;
     const uint64_t expectedRbBase = info.fbMcBase + kVcnRingOffset;
     const bool powered = (info.uvdPowerStatus != 0xffffffffu);
-    const bool vcpuUp = powered && ((info.uvdStatus & phx_vcn40::kStatusVcpuBooted) != 0);
-    const bool rbEnabled = powered && ((info.vcnRbEnable & phx_vcn40::kRbEnableRbEn) != 0);
+    const bool dpgMode = powered && ((info.uvdPowerStatus & (1u << 2)) != 0);
+    const bool vcpuUp = powered && (dpgMode || (info.uvdStatus != 0xdeadbeefu &&
+                                                (info.uvdStatus & phx_vcn40::kStatusVcpuBooted) != 0));
+    const bool rbEnabled = powered && ((info.vcnRbEnable & (phx_vcn40::kRbEnableRbEn | 0x4u)) != 0);
     const bool rbMatches = rbEnabled && (rbBase == expectedRbBase) && (info.rbSize == kVcnRingDwords);
     const bool rbIdle = rbEnabled && (info.rbRptr == info.rbWptr) && (info.rbRptr < kVcnRingDwords);
 
@@ -1439,12 +1441,15 @@ int main(int argc, char **argv) {
         fprintf(stderr, "vcndecode: VCN domain reads all ones (power-gated); run 'vcnboot powerup' first\n");
         return 5;
     }
-    if ((info.uvdStatus & phx_vcn40::kStatusVcpuBooted) == 0) {
-        fprintf(stderr, "vcndecode: VCN VCPU is not booted (UVD_STATUS=0x%08x); run 'vcnboot boot' first\n",
+    const bool dpgMode = (info.uvdPowerStatus & (1u << 2)) != 0;
+    const bool vcpuUp = dpgMode || (info.uvdStatus != 0xdeadbeefu &&
+                                    (info.uvdStatus & phx_vcn40::kStatusVcpuBooted) != 0);
+    if (!vcpuUp) {
+        fprintf(stderr, "vcndecode: VCN VCPU is not booted (UVD_STATUS=0x%08x); run 'vcnboot boot-dpg' first\n",
                 info.uvdStatus);
         return 5;
     }
-    if ((info.vcnRbEnable & phx_vcn40::kRbEnableRbEn) == 0) {
+    if ((info.vcnRbEnable & (phx_vcn40::kRbEnableRbEn | 0x4u)) == 0) {
         fprintf(stderr, "vcndecode: VCN ring is not enabled (VCN_RB_ENABLE=0x%08x)\n", info.vcnRbEnable);
         return 5;
     }

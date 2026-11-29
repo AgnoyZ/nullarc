@@ -312,7 +312,7 @@ struct FakeVcnRingDevice final : RingDevice {
             rec.dpbChromaAlignedHeight = dpb.dpbChromaAlignedHeight;
             rec.targetVa = (static_cast<uint64_t>(db.targetBufferAddressHi) << 32) | db.targetBufferAddressLo;
             rec.dpbCurrVa = (static_cast<uint64_t>(dpb.dpbCurrHi) << 32) | dpb.dpbCurrLo;
-            assert(rec.targetVa == rec.dpbCurrVa);
+            assert(rec.targetVa != 0 && rec.dpbCurrVa != 0 && rec.targetVa != rec.dpbCurrVa);
             memcpy(rec.refFrameList, avc.refFrameList, 16);
             for (uint32_t j = 0; j < 16; j++)
                 rec.refVas[j] = (static_cast<uint64_t>(dpb.dpbAddrHi[j]) << 32) | dpb.dpbAddrLo[j];
@@ -509,12 +509,12 @@ static void testFullPipelineReorderAndRingWrap() {
     assert(dev.observed[1].bitstream == expectedIdrBsd);
     // Second decode IB (P frame): 1 reference pointing to IDR's slot 0.
     assert(dev.observed[2].refCount == 1 && dev.observed[2].refFrameList[0] == 0);
-    assert(dev.observed[2].refVas[0] == dev.observed[1].targetVa);
+    assert(dev.observed[2].refVas[0] == dev.observed[1].dpbCurrVa);
     // Third decode IB (B frame): 2 references pointing to IDR (slot 0) and P (slot 1).
     assert(dev.observed[3].refCount == 2);
     assert(dev.observed[3].refFrameList[0] == 0 && dev.observed[3].refFrameList[1] == 1);
-    assert(dev.observed[3].refVas[0] == dev.observed[1].targetVa);
-    assert(dev.observed[3].refVas[1] == dev.observed[2].targetVa);
+    assert(dev.observed[3].refVas[0] == dev.observed[1].dpbCurrVa);
+    assert(dev.observed[3].refVas[1] == dev.observed[2].dpbCurrVa);
     assert(ring.wptrDw() == 42u * 64u);
     assert(ring.retiredSeq() == 42);
     assert(ring.inFlightCount() == 0);
