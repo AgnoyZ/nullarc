@@ -1,34 +1,19 @@
-> **2026-11-18 上游历史同步：** 已审查并合并上游 `3497d87` 的提交历史；运行驱动源码继续固定为本地 build34。
-> 本次仅采纳发布包 PCI 校验及其 CPU 测试、`release/` 忽略规则，其余运行时修改明确暂缓，见[逐项合并记录](docs/UPSTREAM-SYNC-20261118.md)。
-> Git 的零落后计数不表示所有上游修复均已启用或获得实机验收。
-
-> **默认分支 `upstream34/vram-layout-fix`：build 34 基线＋显存地址修复＋A1/A2/修正版 A3。**
-> 2026-11-16 已将 `backport/upstream34-a1-a3` 的既有提交与实机验证记录迁入，
-> 包含 A3 的 2 秒采样修正；按所有者要求，迁入操作不再重复测试。
-> 2026-11-17 在原版与等长 NOP 对照均复现 IB 错值后，外层 ACQUIRE 镜像通过两次受保护提交，
-> 已将逐字节相同的最小计算提交同步修改纳入默认源码；内核 ABI、启动工具及 A1/A2/A3 保留。
-> 实机测试结束已恢复原版 build34、GPU 停用；源码集成不代表本机持续运行修复镜像。
-> 2026-11-17 修复镜像配合原已安装运行库通过约 151 秒桌面接管、Metal 输出与帧进展验证，随后独立恢复。
-> **2026-11-16 的 WindowServer watchdog 仍保留；持续使用加速桌面的准入继续 HOLD。**
-> 新增验证不代表长期稳定、卡顿根因已解决、PR28 等待已实测或帧率提高。
-> [桌面接管短测、观察器修正与恢复](docs/BUILD34-DESKTOP-VALIDATION.md) ·
-> [计算提交同步修改、三组对照与恢复记录](docs/BUILD34-SUBMIT-MEMSYNC.md) ·
-> [回移内容、既有验证与回退](docs/UPSTREAM34-BACKPORT.md) ·
-> [原始显存修复基线](docs/UPSTREAM34-LAYOUT-CORRECTION.md)。
-> 以下上游参考机器的表现不代表本机长期稳定性或本次迁入的帧率结果。
+> **默认分支 `upstream34/vram-layout-fix`：以当前实机验证的 build34 栈为唯一开发基线。**
+> 每次开发与候选镜像构建都在当前实机已验证并运行的版本上增量叠加，不回退旧基线（见 [AGENTS.md](AGENTS.md)）：
+> - **`PhxBringup`**（实机 UUID `EB0D3DEE-DFF8-3262-8A13-E96EC0A59370`）：Build34 4 GiB 高 UMA 显存池 + GPU Telemetry（`debug.phx_uma_vram=2`、`debug.phx_gpu_ts=1`）· [docs/BUILD34-UMA-VRAM.md](docs/BUILD34-UMA-VRAM.md)
+> - **`PhxAccel`**（实机 UUID `43D52C94-0A22-3F33-A99A-0B7A999BA110`）：DCN 3.1.4 平坦页表零拷贝显示 + 可选硬件光标 · [docs/BUILD34-PRESENT-COPY.md](docs/BUILD34-PRESENT-COPY.md) · [docs/BUILD34-HWCURSOR.md](docs/BUILD34-HWCURSOR.md)
+> - **`NVMTLDriver`**（实机 UUID `D41A9465-5446-3156-916C-C7CC41994EE5`）：Metal over Vulkan (RADV) 与异步上传环
+> - **当前活跃开发（VCN 4.0.2 硬件视频解码）**：在实机 UMA+Telemetry 镜像之上叠加 SMU VCN 电源白名单（`tools/build34_uma_stage.py --with-vcn-power`）及用户态 `vcnboot` / `vcndecode` 工具 · [docs/BUILD34-VIDEO-DECODE.md](docs/BUILD34-VIDEO-DECODE.md)
 >
-> **Default: build-34 baseline, VRAM layout correction and A1/A2/corrected A3.**
-> The existing candidate commits and hardware records are preserved. No repeat
-> testing is required for this source transfer. Native accelerated desktop
-> adoption remains on HOLD after the post-gate WindowServer watchdog.
-> Active development and hardware tests use default build34 only. The minimal
-> compute-submit ACQUIRE fix passed two guarded native dispatches after both
-> original and equal-footprint NOP controls failed, and its exact source is
-> integrated. A subsequent bounded desktop/Metal trial passed with the retained
-> installed runtime, including about 151 seconds of frame observation. The
-> machine was recovered to the original image with GPU off. Persistent desktop
-> adoption, long-run stability, PR28 GPU waits and FPS remain unaccepted.
-> This branch publishes no binaries.
+> **Default branch `upstream34/vram-layout-fix` (live-verified build34 baseline).**
+> All new work composes directly on top of the currently live hardware-verified
+> macOS 26.7.2 / Radeon 780M (`gfx1103`) stack:
+> - [4 GiB UMA VRAM & GPU Telemetry](docs/BUILD34-UMA-VRAM.md) (`PhxBringup`, `tools/build34_uma_stage.py`)
+> - [DCN 3.1.4 Zero-Copy Present](docs/BUILD34-PRESENT-COPY.md) & [Hardware Cursor](docs/BUILD34-HWCURSOR.md) (`PhxAccel`)
+> - [VCN 4.0.2 Hardware Video Decode](docs/BUILD34-VIDEO-DECODE.md) (`vcnboot`, `vcndecode`, `tools/vcn_uma_power_trial.py`)
+>
+> This branch publishes no binaries. See [AGENTS.md](AGENTS.md) for live-baseline
+> and hardware-validation rules.
 
 <p align="center">
   <picture>

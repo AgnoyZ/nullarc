@@ -91,7 +91,8 @@ struct IbWriter {
 
 bool validParams(const SessionParams &p) {
     return p.maxWidth != 0 && p.maxHeight != 0 && p.maxNumRef != 0 && p.maxNumRef <= kMaxDpbSlots &&
-           (p.codec == Codec::H264 || p.codec == Codec::Hevc);
+           (p.codec == Codec::H264 || p.codec == Codec::Hevc) &&
+           (p.maxBitDepth == 8 || (p.codec == Codec::Hevc && p.maxBitDepth == 10));
 }
 
 bool putMessage(uint8_t *embedded, uint32_t embeddedBytes, uint32_t off, const void *msg, size_t bytes) {
@@ -118,6 +119,16 @@ uint32_t hwContextSize(const SessionParams &p) {
         const uint64_t widthInMb = width / 16;
         const uint64_t heightInMb = (height / 16 + 1) & ~1ull;   // align(height_in_mb, 2)
         bytes = static_cast<uint64_t>(p.maxNumRef) * align256(static_cast<uint32_t>(widthInMb * heightInMb * 192));
+    } else if (p.maxBitDepth == 10) {
+        // Mesa calc_ctx_size_hevc, max_bit_depth == 10 (64x64 max CTB size)
+        const uint64_t widthInCtb = (static_cast<uint64_t>(width) + 63u) >> 6;
+        const uint64_t heightInCtb = (static_cast<uint64_t>(height) + 63u) >> 6;
+        const uint64_t ctxRow = (widthInCtb * 16u * 16u + 255u) & ~255ull;
+        const uint64_t maxMbAddr = (static_cast<uint64_t>(height) + 255u) / 256u;
+        const uint64_t cmBufferSize = static_cast<uint64_t>(p.maxNumRef) * ctxRow * heightInCtb;
+        const uint64_t dbLeftTileCtxSize = (4096u / 16u) * (32u + 16u * 4u);
+        const uint64_t dbLeftTilePxlSize = 2u * (maxMbAddr * 2u * 2048u + 1024u);
+        bytes = cmBufferSize + dbLeftTileCtxSize + dbLeftTilePxlSize;
     } else {
         // Mesa calc_ctx_size_hevc, max_bit_depth != 10
         bytes = static_cast<uint64_t>((width + 255) / 16) * ((height + 255) / 16) * 16 * p.maxNumRef + 52 * 1024;
@@ -168,25 +179,49 @@ BuildResult buildCreateCommand(const SessionParams &p, uint64_t sessionVa, uint6
 
 namespace {
 
-// Mesa vcn_build_decode_cmd, TIER2: the current picture is the reference whose id equals curId,
-// else the decode target. Ids index the 16-entry DPB table and must be unique.
-bool resolveDpb(const Picture &pic, const Surface *&cur) {
-    if (pic.curId >= kMaxDpbSlots || pic.numRefs > kMaxDpbSlots || pic.dpbArraySize == 0 ||
-        pic.dpbArraySize > kMaxDpbSlots)
+// Mesa vcn_build_decode_cmd, TIER2: maps each supplied reference surface onto the index j where its
+// slot id appears in the codec message's ref_id_list[0..dpbArraySize), and identifies the current
+// picture surface (the reference whose id equals curId, else the decode target).
+bool resolveDpb(const SessionParams &p, const Picture &pic, const Surface *&cur, MessageDynamicDpb &dpb) {
+    const uint32_t maxArray = (p.codec == Codec::H264) ? kH264MaxRefPics : kH265MaxRefPics;
+    if (pic.curId >= kMaxDpbSlots || pic.numRefs > kMaxDpbSlots || pic.dpbArraySize > maxArray)
         return false;
+    if (pic.numRefs > 0 && (!pic.refs || !pic.refIds))
+        return false;
+    const uint8_t *refIdList = (p.codec == Codec::H264) ? pic.avc->refFrameList : pic.hevc->refPicList;
+    const uint8_t unusedSentinel = (p.codec == Codec::H264) ? 0xffu : 0x7fu;
+    dpb = MessageDynamicDpb{};
     bool seen[kMaxDpbSlots] = {};
     cur = nullptr;
     for (uint32_t i = 0; i < pic.numRefs; i++) {
         const uint32_t id = pic.refIds[i];
-        if (id >= pic.dpbArraySize || seen[id] || pic.refs[i].lumaVa == 0)
+        if (id >= kMaxDpbSlots || seen[id] || pic.refs[i].lumaVa == 0)
             return false;
         seen[id] = true;
+        bool found = false;
+        for (uint32_t j = 0; j < pic.dpbArraySize; j++) {
+            const uint8_t raw = refIdList[j];
+            if (raw == unusedSentinel)
+                continue;
+            const uint32_t slotId = (p.codec == Codec::H264) ? (raw & 0x7fu) : raw;
+            if (id != slotId)
+                continue;
+            dpb.dpbAddrLo[j] = static_cast<uint32_t>(pic.refs[i].lumaVa);
+            dpb.dpbAddrHi[j] = static_cast<uint32_t>(pic.refs[i].lumaVa >> 32);
+            found = true;
+        }
         if (id == pic.curId)
             cur = &pic.refs[i];
+        else if (!found)
+            return false;
+    }
+    for (uint32_t j = 0; j < pic.dpbArraySize; j++) {
+        if (refIdList[j] != unusedSentinel && dpb.dpbAddrLo[j] == 0 && dpb.dpbAddrHi[j] == 0)
+            return false;
     }
     if (!cur)
         cur = &pic.target;
-    return cur->lumaVa != 0;
+    return cur->lumaVa != 0 && cur->alignedHeight != 0 && cur->chromaAlignedHeight != 0;
 }
 
 } // namespace
@@ -210,7 +245,8 @@ BuildResult buildDecodeCommand(const SessionParams &p, const Picture &pic, uint6
     if (pic.lowLatency > 1)
         return r.status = -EINVAL, r;
     const Surface *cur = nullptr;
-    if (!resolveDpb(pic, cur))
+    MessageDynamicDpb dpb{};
+    if (!resolveDpb(p, pic, cur, dpb))
         return r.status = -EINVAL, r;
 
     // ---- embedded buffer: header, index[decode], index[codec], index[dynamic-DPB], messages ----
@@ -274,11 +310,6 @@ BuildResult buildDecodeCommand(const SessionParams &p, const Picture &pic, uint6
     decode.mifWrcEn = 1;   // vcn_version >= VCN_3_0_0
     decode.decodeFlags = kDecodeUseDynamicDpb | (pic.lowLatency ? kDecodeLowLatency : 0u);
 
-    MessageDynamicDpb dpb{};
-    for (uint32_t i = 0; i < pic.numRefs; i++) {
-        dpb.dpbAddrLo[pic.refIds[i]] = static_cast<uint32_t>(pic.refs[i].lumaVa);
-        dpb.dpbAddrHi[pic.refIds[i]] = static_cast<uint32_t>(pic.refs[i].lumaVa >> 32);
-    }
     dpb.dpbArraySize = pic.dpbArraySize;
     dpb.dpbCurrLo = static_cast<uint32_t>(cur->lumaVa);
     dpb.dpbCurrHi = static_cast<uint32_t>(cur->lumaVa >> 32);
@@ -286,6 +317,7 @@ BuildResult buildDecodeCommand(const SessionParams &p, const Picture &pic, uint6
     dpb.dpbLumaAlignedHeight = cur->alignedHeight;
     dpb.dpbLumaAlignedSize = cur->sliceSize;
     dpb.dpbChromaPitch = cur->chromaPitch;
+    dpb.dpbChromaAlignedHeight = cur->chromaAlignedHeight;
     dpb.dpbChromaAlignedSize = static_cast<uint32_t>(cur->chromaTotalSize);
 
     IbWriter w{ib, ibCapacityDwords};
@@ -436,6 +468,12 @@ int DecodeSession::submitCreate() {
 int DecodeSession::decode(const Picture &pic) {
     if (state_ != SessionState::Created || !createSubmitted_ || fault_ != 0)
         return fail(-EINVAL);
+    if (!createRetired_) {
+        const int waitRc = waitSeq(createSeq_);
+        if (waitRc != 0)
+            return fail(waitRc);
+        createRetired_ = true;
+    }
     uint32_t ib[kMaxDecodeCmdDwords];
     const BuildResult r = buildDecodeCommand(params_, pic, session_.va, embedded_.va, embedded_.cpu,
                                              static_cast<uint32_t>(embedded_.size), ib, kMaxDecodeCmdDwords);
@@ -473,7 +511,7 @@ int DecodeSession::close() {
     }
     releaseAll();
     state_ = SessionState::Empty;
-    createSubmitted_ = decodeSubmitted_ = false;
+    createSubmitted_ = createRetired_ = decodeSubmitted_ = false;
     return 0;
 }
 

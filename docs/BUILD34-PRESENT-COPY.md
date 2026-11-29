@@ -13,8 +13,7 @@ A bounded, filtered IORegistry read on macOS 26.7.2 build 25G332 found one
 build34 `PhxBringup` child and one `PhxAMDFB` child under the target PCI
 device. It also counted the known `AMDSupport`, `NMXAccel` and
 `PhxDeviceControl` children without retaining the registry snapshot or
-emitting property values; see the [route observer](../tools/build34_dcn_route_observation.py)
-and [sanitized result](validation/build34-dcn-route-topology-20261126.json).
+emitting property values; see the [route observer](../tools/build34_dcn_route_observation.py).
 
 This is service topology only. It does not identify the active HUBP route,
 prove that either framebuffer service owns the live fetch, resolve a DMA
@@ -33,9 +32,7 @@ query finds PhxAccel; strict signature verification of its on-disk bundle
 passes. The installed executable does not match the one-shot observer candidate
 hash, so the candidate remains offline. An in-memory parse of the complete
 boot/system/AuxKC metadata reports 232/180/4 records (416 total), including 29
-codeless records and the PhxAccel entry. The sanitized
-[preflight result](validation/build34-dcn-route-preflight-20261126.json)
-records no disk/cache change.
+codeless records and the PhxAccel entry, with no disk/cache change.
 
 The existing PhxAMDFB still publishes no firmware/HUBP sample metadata;
 `active_hubp_route_observed`, `route_provider_proven`, and
@@ -173,13 +170,12 @@ filtered snapshot had no `iommu-parent` and no visible `IOMapper`, so a future
 observation would currently be unresolved. A unique active service would
 still prove only a current service match, not DMA address-domain qualification,
 translation lifetime, actual DCN fetches, the active HUBP route, or zero-copy
-safety. Those results remain false. See the
-[non-waiting source-only evidence](validation/build34-dcn-mapper-nonwait-20261126.json).
+safety. Those results remain false.
 
 ## Offline DCN zero-copy prerequisite, November 24
 
-For subsequent local hardware comparisons, hold the [verified internal 2x
-mode](BUILD34-SCOPE.md#saved-local-2x-preference) fixed on the copy baseline
+For subsequent local hardware comparisons, hold the verified internal 2x
+mode fixed on the copy baseline
 and the direct-present candidate: 1280x800 logical, 2560x1600 backing,
 120 Hz. Check the active mode before and after each run; a saved preference
 or an enumerated mode alone does not qualify a comparison. Use the physical
@@ -436,8 +432,7 @@ matching descriptor cannot rule out per-page bounce buffering. A null mapper
 does not establish identity, and the presence of `mapToPhysicalAddress()`
 does not prove that the concrete implementation can resolve this live lease
 without a fallback. The equality check is conditional on trusted callbacks;
-it cannot independently attest a mapper or a DCN route. See
-[device DMA backing](BUILD34-SYSTEM-WRITEBACK.md#device-dma-backing).
+it cannot independently attest a mapper or a DCN route.
 This stage does not encode PTE flags: the generic AMDGPU definitions alone
 do not establish which permissions and cache attributes work on the live
 DCN path.
@@ -817,7 +812,7 @@ This uses XNU interfaces without importing implementation code.
 The separate `BUILD34_DCN_PIN_MAP_DIRECT` selector stages a direct physical
 path for a platform on which the target DCN requester is independently proven
 to read host physical addresses unchanged. It is never a fallback for a failed
-mapper lookup. The [target mapper observation](BUILD34-SYSTEM-WRITEBACK.md#host-iommu-and-the-release-boundary)
+mapper lookup. Target mapper observation alone
 does not establish that guarantee. Admission requires a current domain
 generation from the exact PCI provider and positive DCN fetch evidence for
 each page's descriptor, offset and physical address. The hook remains null;
@@ -1409,8 +1404,8 @@ two independent raw reads: the matcher delegates both loads to a new
 `DcnCoherentFenceAccess::samplePair` hook that stays null in staged source
 (declared, `{nullptr}`-initialized, never assigned), so every adoption still
 refuses. A second independent read of the cookie between two tail checks
-cannot prove the pair was ever consistent — the [fence-reader
-study](BUILD34-FENCE-READER.md) already rejects single and repeated raw
+cannot prove the pair was ever consistent — prior fence-reader
+analysis already rejects single and repeated raw
 loads as coherence evidence — so the pair read is now a single typed
 contract the future reader must satisfy. The fence offset must also be
 dword-aligned with eight readable bytes in both the aperture length and the
@@ -1593,7 +1588,7 @@ lock contention and revocation; SDK checks do not qualify the hardware.
 
 ## Accepted baseline measurement, November 20
 
-[R1b's bounded pressure proof](BUILD34-RING-BACKPRESSURE.md) passed before
+R1b's bounded pressure proof passed before
 this R2 work began. The same accepted R1b/VBL/optimized-AML/accepted-plugin
 installation remains active on macOS 26.7.2 build 25G332. No driver, startup
 job, configuration, cache, EFI, ACPI or power change was made by profiling.
@@ -1642,7 +1637,7 @@ cache metadata, loaded AML, startup receipts and exact recovery/jobs. The
 same WindowServer survived, VBL/copy counters advanced, four checked errors
 remained zero and no matching diagnostic report appeared. SSE and vsync were
 both one before and after. No panel, trace, probe or pending power process
-remains. See [sanitized evidence](validation/build34-r2-present-baseline-20261120.json).
+remains.
 
 ## Preserved measurement refusals
 
@@ -1710,8 +1705,7 @@ boot/system-collection links remain exact. Separate independent readback
 reparsed this metadata, checked candidate/source signatures and the full
 retained runtime/EFI/cache/AML/jobs, and observed desktop progress, zero
 checked errors and no new report. No cache worker, guard, panel, trace,
-native probe or power process remains. See
-[offline evidence](validation/build34-r2-packed-copy-offline-20261120.json).
+native probe or power process remains.
 
 **This candidate is not installed or loaded.** A fresh R2a-compatible
 controller must retain the current accepted R1b/VBL/AML/plugin as exact
@@ -1784,8 +1778,7 @@ and IODeviceTree before the persisted single-use request. Preserve the
 45/150/300-second limits, exact recovery, daily PR28 250 ms/WindowServer
 exclusion and disabled resident monitors. Same-boot startup acceptance must
 close automatic power recovery before any display measurement. Installed
-state is not loaded-image or hardware acceptance; R3–R6 remain pending. See
-[independent installation evidence](validation/build34-r2-packed-copy-installation-20261120.json).
+state is not loaded-image or hardware acceptance; R3–R6 remain pending.
 
 This does not implement AMD asynchronous presentation or a DCN flip. Moving
 the wait/copy to a worker still requires bounded ownership, cancellation,
@@ -1853,8 +1846,7 @@ Keep the passed installation active and preserve consumed scopes. R2's
 asynchronous wait/copy and DCN lifecycle work remain unresolved; do not
 remove readiness/completion protection to make timings appear faster.
 R3 source/measurement work can now proceed with the safe global reclamation
-watermark retained. R3–R6 have no hardware acceptance. See
-[sanitized loaded-trial evidence](validation/build34-r2-packed-copy-boot-20261120.json).
+watermark retained. R3–R6 have no hardware acceptance.
 
 ## Source-only scanout pin cancellation retry, November 26
 
@@ -1889,7 +1881,7 @@ required zero-copy hooks remain unbound, so no zero-copy candidate was admitted.
 Only sanitized booleans and counts were retained. No raw registry data or
 property values were saved or emitted; no device registers were accessed, no
 driver was installed or reloaded, no GPU work was submitted and no restart was
-requested. See the [sanitized preflight record](validation/build34-dcn-domain-screen-20261126.json).
+requested.
 
 ### Current-mode gate recheck, November 26, 2026
 
@@ -1897,7 +1889,7 @@ A later read-only `make check-build34-scanout-mode` recheck refused because
 the currently selected mode is 2560x1600 logical / 2560x1600 backing at
 120 Hz, with AppKit backing scale 1.0. The saved preference recorded above
 does not establish that the active session is still in native 2x. The
-separate sanitized [mode-gate result](validation/build34-scanout-mode-current-20261126.json)
+separate sanitized mode-gate result
 records only display counts and mode geometry. No display setting was
 changed, and no zero-copy comparison, DMA mapping, register access, driver
 installation/reload, GPU work, or restart was performed. Re-run the gate only
@@ -1907,7 +1899,7 @@ passing that gate is a comparison prerequisite, not zero-copy admission.
 A same-session refresh on commit `0050c4f` repeated the refusal and found the
 mapper probe metadata still unpublished, `iommu-parent` absent, and the
 filtered child counts unchanged. The active HUBP route and device DMA domain
-remain unproven. See the consolidated [read-only recheck](validation/build34-dcn-admission-recheck-20261126.json).
+remain unproven.
 
 ### Native 2x gate restored, November 26, 2026
 
@@ -1917,8 +1909,7 @@ mapper observer still reports `iommu-parent` absent and its runtime probe
 metadata unpublished. The service counts remain one each for PhxBringup and
 PhxAMDFB, but active HUBP route/provider and device DMA domain are still
 unproven. No mapper lookup was executed by this production image, no register
-or DMA operation was performed, and no zero-copy candidate was admitted. See
-the [post-2x prerequisite record](validation/build34-dcn-admission-after-2x-20261126.json).
+or DMA operation was performed, and no zero-copy candidate was admitted.
 
 ## DCN flat-page-table source integration, November 26, 2026
 

@@ -176,6 +176,10 @@ public:
     Result parseAnnexB(const uint8_t *data, size_t size);
     Result parseLengthPrefixed(const uint8_t *data, size_t size, uint32_t lengthSize);
 
+    // Releases a DPB slot that is no longer needed for display. A slot that is still marked as a
+    // reference stays in use until the sliding window or an IDR unmarks it.
+    bool releaseSlot(uint8_t slot);
+
     const H264Sps &sps(uint32_t id) const { return sps_[id]; }
     const H264Pps &pps(uint32_t id) const { return pps_[id]; }
 

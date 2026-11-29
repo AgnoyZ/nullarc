@@ -60,7 +60,7 @@ and discovery contents are not a free-space map, and subtracting the BAR0
 size is not a way to derive one. The existing RADV budgets remain 256 MiB
 visible VRAM, 1536 MiB high VRAM and a separate 512 MiB GTT cap. These values
 neither measure free memory at the reported refresh stall nor identify its
-cause; see [the page-switch retest](BUILD34-REFRESH-STALL.md).
+cause.
 
 ### Ownership audit and host exclusion
 
@@ -346,3 +346,18 @@ installed to EFI and verified on real hardware:
   `MTLResourceStorageModePrivate` buffers all allocate in real UMA VRAM, pass
   GPU blit readback, and release cleanly on exit with `fallbacks = 0`,
   `faults = 0`, and `debug.phx_hang_kills = 0`.
+
+### Active Live-Verified Baseline (2026-11-29)
+
+The current live-verified `PhxBringup.kext` running on this machine is the
+subsequent **4 GiB UMA + GPU Telemetry** build staged by
+`tools/build34_uma_stage.py`:
+
+- **Live UUID**: `EB0D3DEE-DFF8-3262-8A13-E96EC0A59370`
+- **SHA-256**: `46c64e822ed536af58c37028c251dfda82eab86519de9cc2fc51606d946e9e97` (380 imports)
+- **Active runtime state**: `debug.phx_uma_vram = 2` (`phx-uma-full-bytes = 3959422976`),
+  `debug.phx_gpu_ts = 1`, `phx-debug = Yes`, `debug.phx_hang_kills = 0`.
+- **Incremental development rule**: All further `PhxBringup` work (including
+  VCN 4.0.2 SMU power allow-listing via `tools/build34_uma_stage.py --with-vcn-power`,
+  see `docs/BUILD34-VIDEO-DECODE.md`) composes directly onto this live-verified
+  UMA+Telemetry baseline rather than older pre-UMA or bare R1b images.

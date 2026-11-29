@@ -29,6 +29,7 @@ struct Surface {
     uint32_t lumaPitch = 0;        // bytes
     uint32_t chromaPitch = 0;      // bytes
     uint32_t alignedHeight = 0;    // surf_height of the address library
+    uint32_t chromaAlignedHeight = 0; // UV plane surf_height (typically alignedHeight / 2 for NV12)
     uint32_t sliceSize = 0;        // surf_slice_size of the luma plane
     uint32_t totalSize = 0;       // total_size of the luma plane
     uint32_t chromaTotalSize = 0;  // total_size of the UV plane
@@ -78,6 +79,7 @@ struct SessionParams {
     uint32_t maxHeight = 0;
     uint32_t maxNumRef = 0;
     uint32_t streamHandle = 0;
+    uint8_t maxBitDepth = 8;   // 8 for H.264 / HEVC Main; 10 for HEVC Main10
 };
 
 uint32_t sessionContextSize();               // RDECODE_SESSION_CONTEXT_SIZE
@@ -106,7 +108,7 @@ struct Picture {
     // embedded buffer. Required: Mesa copies the parser's lists here on every decode.
     const phx_vcn_msg::AvcIts *avcIts = nullptr;     // when codec == H264
     const phx_vcn_msg::HevcIts *hevcIts = nullptr;   // when codec == Hevc
-    uint32_t dpbArraySize = 0;   // ref_id_size: number of entries the DPB table holds (1..16)
+    uint32_t dpbArraySize = 0;   // ref_id_size: number of entries the DPB table holds (0..16 for AVC, 0..15 for HEVC)
     uint32_t lowLatency = 0;
 };
 
@@ -191,6 +193,7 @@ private:
     uint32_t createSeq_ = 0;
     uint32_t lastSeq_ = 0;
     bool createSubmitted_ = false;
+    bool createRetired_ = false;
     bool decodeSubmitted_ = false;
     Transport::Buffer session_{};
     Transport::Buffer embedded_{};

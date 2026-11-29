@@ -470,7 +470,7 @@ static int cmd_load(const char *path) {
     return (out[0] == 0 && (out[2] | out[3])) ? 0 : 2;
 }
 
-static int cmd_boot(uint64_t fwAddr, uint32_t fwBytes) {
+static int cmd_boot(uint64_t fwAddr, uint32_t fwBytes, bool zeroWindows) {
     open_kext();
     if (kStackOff + kWindowsBytes > fbAperture)
         die("the CPU aperture (0x%llx) does not cover the VCN windows at +0x%llx", (unsigned long long)fbAperture,
@@ -480,10 +480,15 @@ static int cmd_boot(uint64_t fwAddr, uint32_t fwBytes) {
     // Every step of the start plan is checked against its read-back, and nothing can be read back from a gated block.
     if (!vcn_domain_answers(NULL))
         die("the VCN registers read all ones (power-gated): run 'vcnboot powerup' first");
+    if (zeroWindows) {
+        for (uint64_t o = 0; o < kWindowsBytes; o += 4)
+            vram_write32(kStackOff + o, 0);
+    }
     // Nothing else is known to use this region; that is checked here rather than assumed.
     for (uint64_t o = 0; o < kWindowsBytes; o += 4096)
         if (!vram_is_zero(kStackOff + o, 4096))
-            die("VRAM +0x%llx is in use (does not read zero): not overwriting it", (unsigned long long)(kStackOff + o));
+            die("VRAM +0x%llx is in use (does not read zero): not overwriting it (pass --zero-windows to clear cold DRAM)",
+                (unsigned long long)(kStackOff + o));
     const phx_vcn40::BootInput in = bootInput(fbMcBase, fwAddr, fwBytes);
     phx_vcn40::BootPlan plan;
     if (!phx_vcn40::buildBootPlan(in, plan))
@@ -606,17 +611,20 @@ int main(int argc, char **argv) {
         return cmd_stop();
     if (argc == 3 && !strcmp(argv[1], "load"))
         return cmd_load(argv[2]);
-    if (argc == 4 && !strcmp(argv[1], "boot")) {
+    if ((argc == 4 || (argc == 5 && !strcmp(argv[2], "--zero-windows"))) && !strcmp(argv[1], "boot")) {
         // <fw_addr>: the MC address LOAD_IP_FW answered with; <payload_bytes>: the size it printed.
+        const bool zeroWindows = (argc == 5);
+        const char *addrArg = zeroWindows ? argv[3] : argv[2];
+        const char *bytesArg = zeroWindows ? argv[4] : argv[3];
         char *end = NULL, *end2 = NULL;
-        const unsigned long long fwAddr = strtoull(argv[2], &end, 0);
-        const unsigned long long fwBytes = strtoull(argv[3], &end2, 0);
-        if (argv[2][0] == '\0' || !end || *end || argv[3][0] == '\0' || !end2 || *end2)
+        const unsigned long long fwAddr = strtoull(addrArg, &end, 0);
+        const unsigned long long fwBytes = strtoull(bytesArg, &end2, 0);
+        if (addrArg[0] == '\0' || !end || *end || bytesArg[0] == '\0' || !end2 || *end2)
             return usage();
         // VRAM on this GPU lives at 0x8000000000 and above; the firmware is some MiB, never 4 GiB.
         if (fwAddr < 0x8000000000ull || fwAddr > 0xFFFFFFFFFFull || !fwBytes || fwBytes > (64ull << 20))
             return usage();
-        return cmd_boot(fwAddr, (uint32_t)fwBytes);
+        return cmd_boot(fwAddr, (uint32_t)fwBytes, zeroWindows);
     }
     return usage();
 }

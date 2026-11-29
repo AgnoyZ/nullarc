@@ -117,6 +117,7 @@ static Surface surface(uint64_t va, uint32_t pitch, uint32_t height, uint32_t sl
     s.lumaPitch = pitch;
     s.chromaPitch = pitch;
     s.alignedHeight = height;
+    s.chromaAlignedHeight = height / 2;
     s.sliceSize = slice;
     s.totalSize = slice;
     s.chromaTotalSize = slice / 2;
@@ -229,6 +230,9 @@ static Picture avcPicture() {
     pic.curId = 5;
     static MessageAvc msg{};
     msg.frameNum = 77;
+    memset(msg.refFrameList, 0xff, sizeof(msg.refFrameList));
+    // Slot 9 is the active reference at ref_frame_list[0]; slot 5 is the current picture (curId).
+    msg.refFrameList[0] = 9;
     static AvcIts its{};
     for (auto &v : its.scalingList4x4)
         for (auto &x : v)
@@ -292,15 +296,17 @@ static void testDecode() {
     assert(d.decodeBufferFlags ==
            (kFlagMsgBuffer | kFlagContext | kFlagItScaling | kFlagBitstream | kFlagDecodingTarget));
 
-    // the DPB table: addresses by id, the current picture at id 5
+    // the DPB table: TIER2 places each reference at its index j in refFrameList (here j=0 for slot 9),
+    // while the current picture (slot 5) goes into dpbCurrLo/Hi.
     assert(dpb.dpbArraySize == 16);
-    assert(dpb.dpbAddrLo[5] == static_cast<uint32_t>(pic.refs[0].lumaVa) && dpb.dpbAddrHi[5] == static_cast<uint32_t>(pic.refs[0].lumaVa >> 32));
-    assert(dpb.dpbAddrLo[9] == static_cast<uint32_t>(pic.refs[1].lumaVa) && dpb.dpbAddrHi[9] == static_cast<uint32_t>(pic.refs[1].lumaVa >> 32));
+    assert(dpb.dpbAddrLo[0] == static_cast<uint32_t>(pic.refs[1].lumaVa) &&
+           dpb.dpbAddrHi[0] == static_cast<uint32_t>(pic.refs[1].lumaVa >> 32));
     for (uint32_t i = 0; i < 16; i++)
-        if (i != 5 && i != 9)
+        if (i != 0)
             assert(dpb.dpbAddrLo[i] == 0 && dpb.dpbAddrHi[i] == 0);
     assert(dpb.dpbCurrLo == static_cast<uint32_t>(pic.refs[0].lumaVa) && dpb.dpbCurrHi == static_cast<uint32_t>(pic.refs[0].lumaVa >> 32));
     assert(dpb.dpbLumaPitch == 1920 && dpb.dpbLumaAlignedHeight == 1088);
+    assert(dpb.dpbChromaPitch == 1920 && dpb.dpbChromaAlignedHeight == 544);
     assert(dpb.dpbLumaAlignedSize == 1920u * 1088u && dpb.dpbChromaAlignedSize == 1920u * 1088u / 2);
     assert(avc.frameNum == 77);
     for (auto &v : its.scalingList4x4)
@@ -360,13 +366,31 @@ static void testRefusals() {
     k = avcPicture();
     k.bitstreamSize = 0;
     untouched(buildDecodeCommand(p, k, s, m, emb.data(), 999, ib.data(), cap));
-    // the current picture must be found when it is claimed to be a reference
+    // missing surface for a declared reference (refFrameList[0] == 9 with numRefs == 0) is refused
     k = avcPicture();
     k.curId = 5;
     k.refIds = nullptr;
     k.numRefs = 0;
-    // cur falls back to the target: allowed
+    untouched(buildDecodeCommand(p, k, s, m, emb.data(), static_cast<uint32_t>(emb.size()), ib.data(), cap));
+    // when no references are declared (IDR / I frame), cur falls back to the target: allowed
+    static MessageAvc idrMsg{};
+    memset(idrMsg.refFrameList, 0xff, sizeof(idrMsg.refFrameList));
+    k.avc = &idrMsg;
     assert(buildDecodeCommand(p, k, s, m, emb.data(), static_cast<uint32_t>(emb.size()), ib.data(), cap).status == 0);
+    // an extra reference id not named in refFrameList (and != curId) is refused (Mesa ac_vcn_dec.c)
+    k = avcPicture();
+    static const uint32_t unknownRef[2] = {5, 11};
+    k.refIds = unknownRef;
+    std::fill(ib.begin(), ib.end(), 0xdeadbeef);
+    std::fill(emb.begin(), emb.end(), 0xee);
+    untouched(buildDecodeCommand(p, k, s, m, emb.data(), static_cast<uint32_t>(emb.size()), ib.data(), cap));
+    // zero chromaAlignedHeight on the current surface is refused
+    k = avcPicture();
+    k.avc = &idrMsg;
+    k.numRefs = 0;
+    k.refIds = nullptr;
+    k.target.chromaAlignedHeight = 0;
+    untouched(buildDecodeCommand(p, k, s, m, emb.data(), static_cast<uint32_t>(emb.size()), ib.data(), cap));
     // duplicate ids are refused
     k = avcPicture();
     static const uint32_t dup[2] = {5, 5};
@@ -463,6 +487,8 @@ static void testHevcAndRecovery() {
     static MessageHevc msg{};
     msg.currPoc = -8;
     msg.isNonRef = 1;
+    memset(msg.refPicList, 0x7f, sizeof(msg.refPicList));
+    msg.refPicList[0] = 0;
     static HevcIts its{};
     its.scalingList32x32[1][0] = 9;
     static const Surface refs[1] = {surface(0x8300000000ull, 1280, 736, 1280u * 736u)};
@@ -506,6 +532,7 @@ static void testHevcAndRecovery() {
     assert(dpb.dpbCurrLo == 0x00000000u && dpb.dpbCurrHi == 0x82);
     assert(dpb.dpbArraySize == 15);
     assert(dpb.dpbAddrHi[0] == 0x83);
+    assert(dpb.dpbChromaAlignedHeight == 368);
     assert(hevc.currPoc == -8 && hevc.isNonRef == 1);
     assert(hi.scalingList32x32[1][0] == 9);
     const DecodeBuffer &db = *reinterpret_cast<const DecodeBuffer *>(&ib[6]);
@@ -562,6 +589,23 @@ static void testHevcAndRecovery() {
         assert(s4.close() == 0);
         assert(s4.sessionState() == SessionState::Empty && late.releases == 2);
     }
+
+    // decode() must wait for the create IB to retire before overwriting the shared embedded buffer.
+    FakeTransport race;
+    {
+        DecodeSession s5(race, 10);
+        assert(s5.open(h264()) == 0 && s5.submitCreate() == 0);
+        race.setDelay(1, 1000);
+        const MessageHeader before = *reinterpret_cast<const MessageHeader *>(s5.embeddedBuffer().cpu);
+        assert(before.msgType == kMsgCreate);
+        assert(s5.decode(avcPicture()) == -ETIMEDOUT);
+        // Embedded buffer still holds the intact Create message because decode() did not overwrite it.
+        const MessageHeader after = *reinterpret_cast<const MessageHeader *>(s5.embeddedBuffer().cpu);
+        assert(after.msgType == kMsgCreate && after.totalSize == before.totalSize);
+        assert(race.submitted.size() == 1);
+        race.setDelay(1, 0);
+        assert(s5.close() == 0 && race.releases == 2);
+    }
 }
 
 // ---- 7. geometry the earlier pictures could not tell apart ----
@@ -584,7 +628,11 @@ static void testCurrentPictureGeometry() {
     refSurface.tileSwizzle = 1;
     static const Surface *refPtr = &refSurface;
     static const uint32_t ids[1] = {2};
+    static MessageAvc curMsg{};
+    memset(curMsg.refFrameList, 0xff, sizeof(curMsg.refFrameList));
+    curMsg.refFrameList[0] = 2;
     Picture pic = avcPicture();
+    pic.avc = &curMsg;
     pic.refs = refPtr;
     pic.refIds = ids;
     pic.numRefs = 1;
@@ -604,11 +652,14 @@ static void testCurrentPictureGeometry() {
     assert(d.dtSize == 1024u * 576u + 1024u * 576u / 2);
     // dpbCurr = the reference, whose address differs from the target in BOTH halves
     assert(dpb.dpbCurrLo == refLo && dpb.dpbCurrHi == refHi);
-    assert(dpb.dpbAddrLo[2] == refLo && dpb.dpbAddrHi[2] == refHi);
+    // refFrameList[0] == 2 -> placed at index 0, not index 2
+    assert(dpb.dpbAddrLo[0] == refLo && dpb.dpbAddrHi[0] == refHi);
+    assert(dpb.dpbAddrLo[2] == 0 && dpb.dpbAddrHi[2] == 0);
     // the IB's decode target is the target in both halves
     const DecodeBuffer &db = *reinterpret_cast<const DecodeBuffer *>(&ib[6]);
     assert(db.targetBufferAddressLo == tgtLo && db.targetBufferAddressHi == tgtHi);
     assert(dpb.dpbLumaPitch == 2048 && dpb.dpbLumaAlignedHeight == 1152);
+    assert(dpb.dpbChromaPitch == 2048 && dpb.dpbChromaAlignedHeight == 576);
     assert(dpb.dpbLumaAlignedSize == 2048u * 1152u);
 }
 

@@ -16,21 +16,22 @@ namespace phx_vcn {
 
 namespace {
 
-// Table 8-13: default_4x4_intra, default_4x4_inter, default_8x8_intra, default_8x8_inter.
+// ISO/IEC 14496-10 Table 7-3 / 7-4: Default_4x4_Intra, Default_4x4_Inter, Default_8x8_Intra,
+// Default_8x8_Inter in zigzag scan order (the bitstream and Vulkan StdVideoH264ScalingLists order).
 const uint8_t kDefault4x4Intra[16] = {
-    6, 13, 20, 28, 13, 20, 28, 32, 20, 28, 32, 37, 28, 32, 37, 42};
+    6, 13, 13, 20, 20, 20, 28, 28, 28, 28, 32, 32, 32, 37, 37, 42};
 const uint8_t kDefault4x4Inter[16] = {
-    10, 14, 20, 24, 14, 20, 24, 27, 20, 24, 27, 30, 24, 27, 30, 34};
+    10, 14, 14, 20, 20, 20, 24, 24, 24, 24, 27, 27, 27, 30, 30, 34};
 const uint8_t kDefault8x8Intra[64] = {
-    6, 10, 13, 16, 18, 23, 25, 27, 10, 11, 16, 18, 23, 25, 27, 29,
-    13, 16, 18, 23, 25, 27, 29, 31, 16, 18, 23, 25, 27, 29, 31, 33,
-    18, 23, 25, 27, 29, 31, 33, 36, 23, 25, 27, 29, 31, 33, 36, 38,
-    25, 27, 29, 31, 33, 36, 38, 40, 27, 29, 31, 33, 36, 38, 40, 42};
+    6, 10, 10, 13, 11, 13, 16, 16, 16, 16, 18, 18, 18, 18, 18, 23,
+    23, 23, 23, 23, 23, 25, 25, 25, 25, 25, 25, 25, 27, 27, 27, 27,
+    27, 27, 27, 27, 29, 29, 29, 29, 29, 29, 29, 31, 31, 31, 31, 31,
+    31, 33, 33, 33, 33, 33, 36, 36, 36, 36, 38, 38, 38, 40, 40, 42};
 const uint8_t kDefault8x8Inter[64] = {
-    9, 13, 15, 17, 19, 21, 22, 24, 13, 13, 17, 19, 21, 22, 24, 25,
-    15, 17, 19, 21, 22, 24, 25, 27, 17, 19, 21, 22, 24, 25, 27, 28,
-    19, 21, 22, 24, 25, 27, 28, 30, 21, 22, 24, 25, 27, 28, 30, 32,
-    22, 24, 25, 27, 28, 30, 32, 33, 24, 25, 27, 28, 30, 32, 33, 35};
+    9, 13, 13, 15, 13, 15, 17, 17, 17, 17, 19, 19, 19, 19, 19, 21,
+    21, 21, 21, 21, 21, 22, 22, 22, 22, 22, 22, 22, 24, 24, 24, 24,
+    24, 24, 24, 24, 25, 25, 25, 25, 25, 25, 25, 27, 27, 27, 27, 27,
+    27, 28, 28, 28, 28, 28, 30, 30, 30, 30, 32, 32, 32, 33, 33, 35};
 
 // scaling_list() (7.3.2.1.1.1) as FFmpeg's decode_scaling_list does it. The list is kept in the
 // order it is transmitted, the zigzag order, which is the order of Vulkan's StdVideoH264ScalingLists;
@@ -80,11 +81,13 @@ bool scalingMatrix(BitReader &r, uint32_t chromaFormatIdc, const uint8_t (*fallb
         inPps ? fallback4[0] : kDefault4x4Intra,
         inPps ? fallback4[3] : kDefault4x4Inter,
         inPps ? fallback8[0] : kDefault8x8Intra,
-        inPps ? fallback8[3] : kDefault8x8Inter,
+        inPps ? fallback8[1] : kDefault8x8Inter,
     };
     for (uint32_t i = 0; i < 12; i++)
         present[i] = false;
-    // (list, size, default, fallback) in transmission order. 4x4 is 0..5; 8x8 is 0,3,1,4,2,5.
+    // (list, size, default, fallback) in ISO/IEC 14496-10 Table 7-2 and Vulkan
+    // StdVideoH264ScalingLists transmission order: 4x4 is 0..5, 8x8 is 0..5 (0 Intra Y, 1 Inter Y,
+    // 2 Intra Cb, 3 Inter Cb, 4 Intra Cr, 5 Inter Cr).
     struct Step { uint32_t list; uint32_t size; const uint8_t *def; const uint8_t *fallback; };
     Step steps[12] = {
         {0, 16, kDefault4x4Intra, fb[0]},
@@ -94,11 +97,11 @@ bool scalingMatrix(BitReader &r, uint32_t chromaFormatIdc, const uint8_t (*fallb
         {4, 16, kDefault4x4Inter, list4x4[3]},
         {5, 16, kDefault4x4Inter, list4x4[4]},
         {0, 64, kDefault8x8Intra, fb[2]},
-        {3, 64, kDefault8x8Inter, fb[3]},
-        {1, 64, kDefault8x8Intra, list8x8[0]},
-        {4, 64, kDefault8x8Inter, list8x8[3]},
-        {2, 64, kDefault8x8Intra, list8x8[1]},
-        {5, 64, kDefault8x8Inter, list8x8[4]},
+        {1, 64, kDefault8x8Inter, fb[3]},
+        {2, 64, kDefault8x8Intra, list8x8[0]},
+        {3, 64, kDefault8x8Inter, list8x8[1]},
+        {4, 64, kDefault8x8Intra, list8x8[2]},
+        {5, 64, kDefault8x8Inter, list8x8[3]},
     };
     for (uint32_t k = 0; k < 6 + n8; k++) {
         const Step &st = steps[k];
@@ -108,7 +111,7 @@ bool scalingMatrix(BitReader &r, uint32_t chromaFormatIdc, const uint8_t (*fallb
         bool transmitted = false;
         if (!scalingList(r, dst, st.size, st.def, st.fallback, transmitted))
             return false;
-        present[st.list] = transmitted;
+        present[k] = transmitted;
     }
     return !r.overflowed();
 }
@@ -827,6 +830,15 @@ H264Parser::Result H264Parser::parseLengthPrefixed(const uint8_t *data, size_t s
         last = r;
     last.ok = true;
     return last;
+}
+
+bool H264Parser::releaseSlot(uint8_t slot) {
+    if (slot >= kMaxDpbSlots || !dpb_[slot].inUse)
+        return false;
+    if (dpb_[slot].isReference)
+        return false;
+    dpb_[slot] = DpbEntry{};
+    return true;
 }
 
 } // namespace phx_vcn
