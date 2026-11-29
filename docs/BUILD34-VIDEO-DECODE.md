@@ -758,7 +758,58 @@ Private rebuild verification with the pinned MacKernelSDK:
   SHA-256-pinned `check` / `install` (with full EFI backup) / `rollback` for
   this UMA+Telemetry pair without touching `tools/vcn_power_trial.py`.
 
-Not yet executed on hardware (requires root/sudo password, ESP mount, and
-restart): installing the candidate to `disk0s1` EFI, rebooting into
-`UUID 9A5954A6-...`, and running `vcnboot powerup` -> `load` -> `boot` ->
-`ringtest` -> `vcndecode --live`.
+## Live VCN 4.0.2 Hardware Bring-Up and Bit-Exact Decode, November 29
+
+Installed the `UMA+Telemetry+VCN-Power` `PhxBringup.kext` candidate
+(`UUID 9A5954A6-46FA-34E3-A2EC-4A6A51C8CC44`, SHA-256
+`eab439dd6fa0ff9d021354ab3bcbbef6853dfd58f895d6157f687c474dd17bb4`) to EFI
+with a full backup of `EB0D3DEE-...` and rebooted macOS 26.7.2 (`25G332`) on
+AMD Radeon 780M (`gfx1103`). Post-reboot state verified clean (`debug.phx_uma_vram=2`,
+`debug.phx_gpu_ts=1`, `debug.phxfb_zerocopy=1`, `debug.phx_uma_vram_faults=0`,
+`debug.phx_hang_kills=0`, `debug.phxfb_zc_faults=0`).
+
+Live hardware bring-up findings and protocol fixes verified on real silicon:
+
+1. **SMU Power-Up (`vcnboot powerup`)**: `PowerUpVcn (0x07)` succeeds
+   (`reply 0x1`), bringing `UVD_POWER_STATUS` from `0xffffffff` to `0x00000001`
+   (`UVD_PGFSM_STATUS = 0x2aaaaaaa`).
+2. **PSP Firmware Load (`vcnboot load vcn_4_0_2.bin`)**: `LOAD_IP_FW` succeeds
+   (`status 0x00000000`, `~65 ms`, `fw_addr = 0x8008a10000`).
+3. **PSP Indirect DPG SRAM Boot (`vcnboot boot-dpg --zero-windows`)**:
+   Direct MMIO to `CACHE0`/`CACHE1`/`UVD_VCPU_CNTL` is PSP security-locked on
+   Phoenix VCN 4.0.2. Building the 31-pair DPG SRAM table (using dword-shifted
+   `SOC15_DPG_MODE_OFFSET`) and submitting it via `GFX_FW_TYPE_VCN0_RAM (49)`
+   succeeds (`status 0x00000000`, `~1 ms`), arms `UVD_POWER_STATUS = 0x00000105`,
+   enables the unified queue (`VCN_RB_ENABLE__RB1_EN`, bit 2), and passes
+   `vcnboot ringtest` (`rptr 0 -> 64`, clean modulo-1024 ring wraparound).
+4. **GFX11 / VCN 4.0.2 Decode Surface Layout Fixes** (`src/vcn/phx_vcn_session.cpp`,
+   `src/vcn/phx_h264_decoder.cpp`, `src/vcn/phx_hevc_decoder.cpp`):
+   - Set `dbArrayMode` and `dtArrayMode` to `RDECODE_ARRAY_MODE_ADDRLIB_SEL_GFX11 (3)`.
+   - Convert byte pitches to element pitches (`surf_pitch`) for VCN messages:
+     NV12 luma `/1`, chroma `/2`; P010 luma `/2`, chroma `/4` across `dtPitch`,
+     `dtUvPitch`, `dbPitch`, `dbPitchUv`, `dpbLumaPitch`, and `dpbChromaPitch`.
+   - Allocate distinct DPB (`dpbCurr`/`dpbAddr`) and linear decode target
+     (`kCmdDecodingTarget`) VRAM buffers per slot so VCN's internal tiled DPB
+     reconstruction never overwrites the linear NV12/P010 output surface.
+
+Live `vcndecode --live` hardware verification (compared byte-for-byte against
+Apple `VTDecompressionSession` software decode of the identical bitstreams):
+
+- **H.264 High 320x240 NV12 with B-frames (8 frames)**: `0 / 921,600` bytes
+  differ (`PSNR = inf`, 100% bit-exact across all 8 display-reordered frames).
+- **HEVC Main 320x240 NV12 with hierarchical B-frames (8 frames)**:
+  `0 / 921,600` bytes differ (`PSNR = inf`, 100% bit-exact across all 8 frames).
+- **HEVC Main10 320x240 10-bit P010 (4 frames)**: `0 / 921,600` bytes differ
+  (`PSNR = inf`, 100% bit-exact 10-bit luma and chroma).
+- **H.264 High 1280x720 HD NV12 with B-frames (4 frames)**:
+  `0 / 5,529,600` bytes differ (`PSNR = inf`, 100% bit-exact 720p HD).
+- Post-decode system state: `debug.phx_uma_vram_faults=0`,
+  `debug.phx_hang_kills=0`, `debug.phxfb_zc_faults=0`, desktop unaffected.
+
+Next milestones on top of this live-verified stack:
+
+- Kernel VCN unified ring adoption / dedicated user-client queue submission so
+  hardware decode runs without `phxdebug=1` register/VRAM debug selectors
+  (with proper per-context MMHUB VMID page tables and fence/interrupt wait).
+- Higher-resolution (1080p/4K) and long-GOP stress testing, plus a
+  VideoToolbox / FFmpeg / player integration path.

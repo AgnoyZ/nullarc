@@ -83,6 +83,8 @@ private:
     struct SlotState {
         Transport::Buffer buffer{};
         Surface surface{};
+        Transport::Buffer dpbBuffer{};
+        Surface dpbSurface{};
         bool inReorderQueue = false;
         bool inReadyQueue = false;
         bool heldByCaller = false;

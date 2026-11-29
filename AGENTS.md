@@ -22,9 +22,10 @@
 
 Verified on macOS 26.7.2 (`25G332`), AMD Radeon 780M (`gfx1103`):
 
-- **`org.drip.PhxBringup` (1.0.0)** — Build34 **4 GiB UMA + GPU Telemetry**
-  - Live UUID: `EB0D3DEE-DFF8-3262-8A13-E96EC0A59370`
-  - SHA-256: `46c64e822ed536af58c37028c251dfda82eab86519de9cc2fc51606d946e9e97` (380 imports)
+- **`org.drip.PhxBringup` (1.0.0)** — Build34 **4 GiB UMA + GPU Telemetry + VCN SMU Power**
+  - Live UUID: `9A5954A6-46FA-34E3-A2EC-4A6A51C8CC44`
+  - SHA-256: `eab439dd6fa0ff9d021354ab3bcbbef6853dfd58f895d6157f687c474dd17bb4` (380 imports,
+    1-byte `__text` delta over prior UMA+Telemetry baseline `EB0D3DEE-DFF8-3262-8A13-E96EC0A59370`)
   - Active sysctls/state: `debug.phx_uma_vram = 2` (3776 MiB high-UMA pool),
     `debug.phx_gpu_ts = 1`, `phx-debug = Yes`, `debug.phx_hang_kills = 0`
   - Reference: `docs/BUILD34-UMA-VRAM.md`, `tools/build34_uma_stage.py`
@@ -41,12 +42,18 @@ Verified on macOS 26.7.2 (`25G332`), AMD Radeon 780M (`gfx1103`):
 - Kernel staging composes onto the live UMA+Telemetry image via
   `tools/build34_uma_stage.py --with-vcn-power`, adding only SMU allow-list IDs
   `PowerDownVcn (0x06)` and `PowerUpVcn (0x07)` in `doDbgSmu` (1-byte `__text`
-  delta vs. the reproduced live control).
+  delta vs. the prior live control `EB0D3DEE-DFF8-3262-8A13-E96EC0A59370`).
 - Hardware trial installer/rollback: `tools/vcn_uma_power_trial.py` (SHA-256
   pinned, full EFI backup required before touching `OC/Kexts/PhxBringup.kext`).
-- Userspace decode tools: `make build/vcnboot` (`tools/phxctl/vcnboot.c`) and
+- Userspace decode tools: `make build/vcnboot` (`tools/phxctl/vcnboot.cpp`) and
   `make build/vcndecode` (`tools/phxctl/vcndecode.cpp`, dual-mode `--dry-run`,
   `--probe-live`, `--live`).
+- Live hardware status (verified 2026-11-29 on Radeon 780M VCN 4.0.2):
+  SMU `powerup` -> PSP `load` -> PSP indirect DPG SRAM `boot-dpg` -> `ringtest`
+  -> `vcndecode --live` achieves **100% bit-exact** hardware decode (0 differing
+  bytes vs. VideoToolbox software decode) for H.264 High NV12 (320x240 and
+  1280x720 HD with B-frames), HEVC Main NV12 (with hierarchical B-frames), and
+  HEVC Main10 10-bit P010 with zero GPU/UMA faults.
 
 ## Development, Testing & Safety Discipline
 

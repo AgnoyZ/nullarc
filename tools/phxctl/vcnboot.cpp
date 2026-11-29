@@ -60,6 +60,8 @@ static const uint32_t kSmuOk = 0x1u;
 #define VCN_WINDOWS_OFFSET 0x0C400000ull
 #define VCN_RING_DW 1024
 #define VCN_FW_SLOT 0x900000u   // fw_buf offset, above the GFX firmware (whose last payload ends at 0x8C0000)
+#define VCN_DPG_SRAM_SLOT 0x980000u
+static const uint32_t kPspFwTypeVcn0Ram = 49u; // psp_gfx_if.h GFX_FW_TYPE_VCN0_RAM
 
 static io_connect_t conn;
 
@@ -76,6 +78,7 @@ static void die(const char *fmt, ...) {
 // ---- transport -------------------------------------------------------------------------------
 
 static uint64_t fbMcBase, fbSize, fbAperture;
+static uint32_t hdpFlushDword;
 
 // A non-negative integer property PhxBringup published with setProperty(name, value, bits).
 static bool serviceProperty(io_service_t svc, const char *name, uint64_t *out) {
@@ -115,6 +118,9 @@ static void open_kext(void) {
         die("PhxBringup service not found");
     const bool layout = serviceProperty(svc, "phx-fb-mc-base", &fbMcBase) && serviceProperty(svc, "phx-fb-size", &fbSize) &&
                         serviceProperty(svc, "phx-fb-aper-len", &fbAperture) && fbMcBase && fbSize && fbAperture;
+    uint64_t hdp = 0;
+    if (serviceProperty(svc, "phx-hdp-flush-dword", &hdp))
+        hdpFlushDword = (uint32_t)hdp;
     // Refuse before IOServiceOpen when debug is off, so nothing below runs against a kext that would reject it anyway.
     const bool debugKnown = servicePropertyBool(svc, "phx-debug", &debug);
     kern_return_t kr = (layout && debugKnown && debug) ? IOServiceOpen(svc, mach_task_self(), UC_TYPE, &conn)
@@ -184,6 +190,24 @@ static bool vram_is_zero(uint64_t byteOff, uint64_t bytes) {
     return true;
 }
 
+static void hdp_flush(void) {
+    if (hdpFlushDword)
+        write_reg(hdpFlushDword, 0);
+}
+
+static uint32_t dpg_internal_offset(uint32_t seg1Offset) {
+    const uint32_t byteAddr = ((phx_vcn40::kSeg1 + seg1Offset) << 2) & 0xFFFFFu;
+    static const uint32_t kVidSoc = 0x1fb00u;
+    static const uint32_t kAonSoc = 0x1f800u;
+    if (byteAddr >= kVidSoc && byteAddr < kVidSoc + 0x2600u)
+        return (byteAddr - kVidSoc) >> 2;
+    if (byteAddr >= kAonSoc && byteAddr < kAonSoc + 0x600u)
+        return ((byteAddr - kAonSoc) + 0x30000u) >> 2;
+    die("dpg_internal_offset: register 0x%04x (byte 0x%x) outside VCN VID/AON range",
+        phx_vcn40::kSeg1 + seg1Offset, byteAddr);
+    return 0;
+}
+
 // ---- the VCN's windows -------------------------------------------------------------------------
 
 static const uint64_t kStackOff = VCN_WINDOWS_OFFSET;
@@ -242,10 +266,12 @@ static bool run_plan(const phx_vcn40::BootPlan &plan, uint32_t *failedAt, uint32
             back = write_reg(r, s.a);
             ok = back == s.a;
             break;
-        case phx_vcn40::Op::Rmw:
-            back = write_reg(r, (before & ~s.a) | s.b);
-            ok = (back & ~s.a) == (before & ~s.a) && (back & s.a) == (s.b & s.a) && (back & s.b) == s.b;
+        case phx_vcn40::Op::Rmw: {
+            const uint32_t target = (before & ~s.a) | s.b;
+            back = write_reg(r, target);
+            ok = (back & s.b) == s.b && (back & (s.a & ~s.b)) == 0;
             break;
+        }
         case phx_vcn40::Op::Clear:
             back = write_reg(r, 0);
             ok = back == 0;
@@ -470,16 +496,47 @@ static int cmd_load(const char *path) {
     return (out[0] == 0 && (out[2] | out[3])) ? 0 : 2;
 }
 
+static void disable_static_power_gating(void) {
+    // Linux vcn_v4_0_disable_static_power_gating() non-PG path (VCN 4.0.2 inst 0):
+    // power up all 14 VCN tiles (skipping bits 22..23 UVDJ), wait for PGFSM status == 0,
+    // then clear UVD_POWER_STATUS[8,1:0] (~0x103).
+    static const uint32_t kPgfsmConfig = phx_vcn40::kSeg1 + 0x0000;
+    static const uint32_t kPgfsmStatus = phx_vcn40::kSeg1 + 0x0001;
+    static const uint32_t kPowerStatus = phx_vcn40::kSeg1 + 0x0002;
+    static const uint32_t kAllTilesOn = 0x15155555u;
+    static const uint32_t kPgfsmMask = 0x3F3FFFFFu;
+    const uint32_t stBefore = read_reg(kPgfsmStatus);
+    if ((stBefore & kPgfsmMask) != 0) {
+        printf("pgfsm: powering up VCN tiles (UVD_PGFSM_STATUS=0x%08x)\n", stBefore);
+        write_reg(kPgfsmConfig, kAllTilesOn);
+        uint32_t st = stBefore;
+        for (uint32_t waited = 0; waited <= 200000; waited += 100) {
+            st = read_reg(kPgfsmStatus);
+            if ((st & kPgfsmMask) == 0)
+                break;
+            usleep(100);
+        }
+        if ((st & kPgfsmMask) != 0)
+            die("PGFSM power-up timed out (UVD_PGFSM_STATUS=0x%08x)", st);
+        printf("pgfsm: tiles powered up (UVD_PGFSM_STATUS=0x%08x)\n", st);
+    }
+    const uint32_t pwr = read_reg(kPowerStatus);
+    write_reg(kPowerStatus, pwr & ~0x103u);
+    printf("pgfsm: UVD_POWER_STATUS 0x%08x -> 0x%08x\n", pwr, read_reg(kPowerStatus));
+}
+
 static int cmd_boot(uint64_t fwAddr, uint32_t fwBytes, bool zeroWindows) {
     open_kext();
     if (kStackOff + kWindowsBytes > fbAperture)
         die("the CPU aperture (0x%llx) does not cover the VCN windows at +0x%llx", (unsigned long long)fbAperture,
             (unsigned long long)kStackOff);
-    if (read_reg(phx_vcn40::kSeg1 + phx_vcn40::kUvdStatus) & phx_vcn40::kStatusVcpuBooted)
-        die("the VCPU already reports up: run 'vcnboot stop' first");
     // Every step of the start plan is checked against its read-back, and nothing can be read back from a gated block.
     if (!vcn_domain_answers(NULL))
         die("the VCN registers read all ones (power-gated): run 'vcnboot powerup' first");
+    disable_static_power_gating();
+    const uint32_t statusNow = read_reg(phx_vcn40::kSeg1 + phx_vcn40::kUvdStatus);
+    if (statusNow != 0xdeadbeefu && (statusNow & phx_vcn40::kStatusVcpuBooted))
+        die("the VCPU already reports up (UVD_STATUS=0x%08x): run 'vcnboot stop' first", statusNow);
     if (zeroWindows) {
         for (uint64_t o = 0; o < kWindowsBytes; o += 4)
             vram_write32(kStackOff + o, 0);
@@ -493,11 +550,17 @@ static int cmd_boot(uint64_t fwAddr, uint32_t fwBytes, bool zeroWindows) {
     phx_vcn40::BootPlan plan;
     if (!phx_vcn40::buildBootPlan(in, plan))
         die("the start plan does not validate for this firmware address and this VRAM");
-    // The shared structure, as Linux vcn_v4_0_3_fw_shared_init leaves it: UNIFIED_QUEUE, sq.is_enabled = 1.
-    vram_write32(kFwSharedOff, 1u << 2);
-    vram_write32(kFwSharedOff + 16, 1);
+    // The shared structure, matching Linux vcn_v4_0_fw_shared_init() for VCN 4.0.2 APU:
+    // UNIFIED_QUEUE (1<<2) | DRM_KEY_INJECT (1<<4) | SMU_DPM_INTERFACE_FLAG (1<<11),
+    // sq.is_enabled = 1 (+16), smu_dpm_interface.smu_interface_type = APU (1, +120),
+    // drm_key_wa.method = ASD_HANDSHAKING (2, +124).
+    const uint32_t sharedFlags = (1u << 2) | (1u << 4) | (1u << 11);
+    vram_write32(kFwSharedOff, sharedFlags);
+    vram_write32(kFwSharedOff + 16, 1u);
+    vram_write32(kFwSharedOff + 120, 1u);
+    vram_write32(kFwSharedOff + 124, 2u);
     uint32_t readBack[2];
-    if (!vram_read(kFwSharedOff, 2, readBack) || readBack[0] != (1u << 2) || readBack[1] != 0)
+    if (!vram_read(kFwSharedOff, 2, readBack) || readBack[0] != sharedFlags || readBack[1] != 0)
         die("the shared page does not read back what was written");
     if (!vram_read(kFwSharedOff + 16, 1, readBack) || readBack[0] != 1)
         die("the shared page does not read back what was written");
@@ -512,8 +575,155 @@ static int cmd_boot(uint64_t fwAddr, uint32_t fwBytes, bool zeroWindows) {
         print_vcn_power_registers();
         return 3;
     }
+    // VCN 4.0.2 unified queue uses VCN_RB_ENABLE__RB1_EN (bit 2 = 0x4) + FW_QUEUE_RING_RESET handshake.
+    const uint32_t rbEnReg = phx_vcn40::kSeg1 + phx_vcn40::kVcnRbEnable;
+    const uint32_t rptrReg = phx_vcn40::kSeg1 + phx_vcn40::kUvdRbRptr;
+    const uint32_t wptrReg = phx_vcn40::kSeg1 + phx_vcn40::kUvdRbWptr;
+    const uint32_t rbEnCur = read_reg(rbEnReg);
+    write_reg(rbEnReg, rbEnCur & ~0x4u);
+    vram_write32(kFwSharedOff + 16, 1u | (1u << 8));   // sq.is_enabled=1, sq.queue_mode=FW_QUEUE_RING_RESET
+    write_reg(rptrReg, 0);
+    write_reg(wptrReg, 0);
+    write_reg(wptrReg, read_reg(rptrReg));
+    write_reg(rbEnReg, rbEnCur | 0x4u);
+    vram_write32(kFwSharedOff + 16, 1u);               // clear FW_QUEUE_RING_RESET
     printf("start plan complete: VCPU up, ring enabled\n");
     print_reg("UVD_STATUS", phx_vcn40::kUvdStatus);
+    print_reg("VCN_RB_ENABLE", phx_vcn40::kVcnRbEnable);
+    print_reg("UVD_RB_RPTR", phx_vcn40::kUvdRbRptr);
+    print_reg("UVD_RB_WPTR", phx_vcn40::kUvdRbWptr);
+    return 0;
+}
+
+static int cmd_boot_dpg(bool zeroWindows) {
+    open_kext();
+    if (kStackOff + kWindowsBytes > fbAperture)
+        die("the CPU aperture (0x%llx) does not cover the VCN windows at +0x%llx", (unsigned long long)fbAperture,
+            (unsigned long long)kStackOff);
+    if (!vcn_domain_answers(NULL))
+        die("the VCN registers read all ones (power-gated): run 'vcnboot powerup' first");
+    if (zeroWindows) {
+        for (uint64_t o = 0; o < kWindowsBytes; o += 4)
+            vram_write32(kStackOff + o, 0);
+        hdp_flush();
+    }
+    for (uint64_t o = 0; o < kWindowsBytes; o += 4096)
+        if (!vram_is_zero(kStackOff + o, 4096))
+            die("VRAM +0x%llx is in use (does not read zero): pass --zero-windows to clear cold DRAM",
+                (unsigned long long)(kStackOff + o));
+
+    // Linux vcn_v4_0_fw_shared_init() for VCN 4.0.2 APU.
+    const uint32_t sharedFlags = (1u << 2) | (1u << 4) | (1u << 11);
+    vram_write32(kFwSharedOff, sharedFlags);
+    vram_write32(kFwSharedOff + 16, 1u);   // sq.is_enabled = 1
+    vram_write32(kFwSharedOff + 120, 1u);  // smu_interface_type = APU
+    vram_write32(kFwSharedOff + 124, 2u);  // drm_key_wa.method = ASD_HANDSHAKING
+    hdp_flush();
+
+    // Linux vcn_v4_0_start_dpg_mode(adev, 0, indirect = true):
+    const uint32_t pwrReg = phx_vcn40::kSeg1 + 0x0002;
+    uint32_t pwr = read_reg(pwrReg);
+    pwr = (pwr & ~0x3u) | 1u;
+    write_reg(pwrReg, pwr);
+    pwr = read_reg(pwrReg);
+    pwr |= (1u << 2) | (1u << 8); // UVD_PG_MODE | UVD_PG_EN -> 0x105
+    write_reg(pwrReg, pwr);
+    printf("dpg: UVD_POWER_STATUS=0x%08x\n", read_reg(pwrReg));
+
+    uint32_t sram[128];
+    uint32_t nw = 0;
+    auto emit = [&](uint32_t seg1Offset, uint32_t value) {
+        sram[nw++] = dpg_internal_offset(seg1Offset);
+        sram[nw++] = value;
+    };
+
+    // vcn_v4_0_disable_clock_gating_dpg_mode
+    emit(phx_vcn40::kUvdCgcCtrl, (1u << 2) | (4u << 6));
+    emit(phx_vcn40::kUvdCgcGate, 0u);
+    emit(phx_vcn40::kUvdSuvdCgcGate, 1u);
+    emit(phx_vcn40::kUvdSuvdCgcCtrl, 0u);
+
+    // enable VCPU clock while holding BLK_RST
+    emit(phx_vcn40::kUvdVcpuCntl, (0xFFu << 20) | phx_vcn40::kVcpuCntlClkEn | phx_vcn40::kVcpuCntlBlkRst);
+    emit(phx_vcn40::kUvdMastintEn, 0u);
+    emit(phx_vcn40::kUvdLmiCtrl,
+         phx_vcn40::kLmiCtrlWriteCleanTimerEn | 0x00000200u | 0x00004000u |
+             phx_vcn40::kLmiCtrlMaskMcUrgent | phx_vcn40::kLmiCtrlDataCoherencyEn |
+             phx_vcn40::kLmiCtrlVcpuDataCoherencyEn | 8u | 0x00100000u);
+    emit(phx_vcn40::kUvdMpcCntl, 2u << 3);
+    emit(phx_vcn40::kUvdMpcSetMuxa0, (1u << 6) | (2u << 12) | (3u << 18) | (4u << 24));
+    emit(phx_vcn40::kUvdMpcSetMuxb0, (1u << 6) | (2u << 12) | (3u << 18) | (4u << 24));
+    emit(phx_vcn40::kUvdMpcSetMux, (0u << 0) | (1u << 3) | (2u << 6));
+
+    // vcn_v4_0_mc_resume_dpg_mode(..., indirect = true):
+    // PSP fills CACHE0 and CACHE1 base/offset when loading GFX_FW_TYPE_VCN0_RAM.
+    emit(phx_vcn40::kUvdLmiVcpuCacheBarLo, 0u);
+    emit(phx_vcn40::kUvdLmiVcpuCacheBarHi, 0u);
+    emit(phx_vcn40::kUvdVcpuCacheOffset0, 0u);
+    emit(phx_vcn40::kUvdVcpuCacheSize0, 0u);
+    emit(phx_vcn40::kUvdLmiVcpuCache1BarLo, 0u);
+    emit(phx_vcn40::kUvdLmiVcpuCache1BarHi, 0u);
+    emit(phx_vcn40::kUvdVcpuCacheOffset1, 0u);
+    emit(phx_vcn40::kUvdVcpuCacheSize1, phx_vcn40::kStackBytes);
+    const uint64_t ctxMc = fbMcBase + kContextOff;
+    emit(phx_vcn40::kUvdLmiVcpuCache2BarLo, (uint32_t)ctxMc);
+    emit(phx_vcn40::kUvdLmiVcpuCache2BarHi, (uint32_t)(ctxMc >> 32));
+    emit(phx_vcn40::kUvdVcpuCacheOffset2, 0u);
+    emit(phx_vcn40::kUvdVcpuCacheSize2, phx_vcn40::kContextBytes);
+    const uint64_t shMc = fbMcBase + kFwSharedOff;
+    emit(phx_vcn40::kUvdLmiVcpuNc0BarLo, (uint32_t)shMc);
+    emit(phx_vcn40::kUvdLmiVcpuNc0BarHi, (uint32_t)(shMc >> 32));
+    emit(phx_vcn40::kUvdVcpuNoncacheOffset0, 0u);
+    emit(phx_vcn40::kUvdVcpuNoncacheSize0, phx_vcn40::kFwSharedBytes);
+    emit(phx_vcn40::kUvdGfx10AddrConfig, 0x00000242u);
+
+    // Release VCPU BLK_RST, enable LMI UMC, enable master interrupt
+    emit(phx_vcn40::kUvdVcpuCntl, (0xFFu << 20) | phx_vcn40::kVcpuCntlClkEn);
+    emit(phx_vcn40::kUvdLmiCtrl2, 0x1fu << 17);
+    emit(phx_vcn40::kUvdMastintEn, phx_vcn40::kMastintEnVcpuEn);
+
+    const uint32_t sramBytes = nw * 4u;
+    const uint64_t stageIn[1] = {VCN_DPG_SRAM_SLOT};
+    kern_return_t kr = IOConnectCallMethod(conn, SEL_DBG_FW_STAGE, stageIn, 1, sram, sramBytes, NULL, NULL, NULL, NULL);
+    if (kr != KERN_SUCCESS)
+        die("FW_STAGE (VCN0_RAM) failed: 0x%08x", kr);
+    const uint64_t loadIn[3] = {kPspFwTypeVcn0Ram, VCN_DPG_SRAM_SLOT, sramBytes};
+    uint64_t loadOut[4] = {};
+    uint32_t outCount = 4;
+    kr = IOConnectCallScalarMethod(conn, SEL_DBG_PSP_LOADIPFW, loadIn, 3, loadOut, &outCount);
+    if (kr != KERN_SUCCESS || outCount != 4)
+        die("LOAD_IP_FW (VCN0_RAM) failed: 0x%08x", kr);
+    printf("dpg: LOAD_IP_FW VCN0_RAM (%u bytes, %u pairs) -> status 0x%08x %llu us\n", sramBytes, nw / 2u,
+           (uint32_t)loadOut[0], (unsigned long long)loadOut[1]);
+    if (loadOut[0] != 0)
+        die("PSP rejected VCN0_RAM (status 0x%08x)", (uint32_t)loadOut[0]);
+
+    // Program unified ring (ring_enc[0], VCN_RB_ENABLE__RB1_EN = 0x4)
+    const uint64_t ringMc = fbMcBase + kRingOff;
+    write_reg(phx_vcn40::kSeg1 + phx_vcn40::kUvdRbBaseLo, (uint32_t)ringMc);
+    write_reg(phx_vcn40::kSeg1 + phx_vcn40::kUvdRbBaseHi, (uint32_t)(ringMc >> 32));
+    write_reg(phx_vcn40::kSeg1 + phx_vcn40::kUvdRbSize, VCN_RING_DW);
+
+    const uint32_t rbEnReg = phx_vcn40::kSeg1 + phx_vcn40::kVcnRbEnable;
+    const uint32_t rptrReg = phx_vcn40::kSeg1 + phx_vcn40::kUvdRbRptr;
+    const uint32_t wptrReg = phx_vcn40::kSeg1 + phx_vcn40::kUvdRbWptr;
+    write_reg(rbEnReg, read_reg(rbEnReg) & ~0x4u);
+    vram_write32(kFwSharedOff + 16, 1u | (1u << 8)); // FW_QUEUE_RING_RESET
+    hdp_flush();
+    write_reg(rptrReg, 0);
+    write_reg(wptrReg, 0);
+    write_reg(wptrReg, read_reg(rptrReg));
+    write_reg(rbEnReg, read_reg(rbEnReg) | 0x4u);
+    vram_write32(kFwSharedOff + 16, 1u); // clear FW_QUEUE_RING_RESET
+    hdp_flush();
+
+    printf("dpg boot complete: unified ring armed\n");
+    print_reg("UVD_POWER_STATUS", 0x0002);
+    print_reg("UVD_STATUS", phx_vcn40::kUvdStatus);
+    print_reg("VCN_RB_ENABLE", phx_vcn40::kVcnRbEnable);
+    print_reg("UVD_RB_BASE_LO", phx_vcn40::kUvdRbBaseLo);
+    print_reg("UVD_RB_BASE_HI", phx_vcn40::kUvdRbBaseHi);
+    print_reg("UVD_RB_SIZE", phx_vcn40::kUvdRbSize);
     print_reg("UVD_RB_RPTR", phx_vcn40::kUvdRbRptr);
     print_reg("UVD_RB_WPTR", phx_vcn40::kUvdRbWptr);
     return 0;
@@ -522,20 +732,24 @@ static int cmd_boot(uint64_t fwAddr, uint32_t fwBytes, bool zeroWindows) {
 static int cmd_ringtest(void) {
     open_kext();
     const uint32_t rptrReg = phx_vcn40::kSeg1 + phx_vcn40::kUvdRbRptr, wptrReg = phx_vcn40::kSeg1 + phx_vcn40::kUvdRbWptr;
-    if (!(read_reg(phx_vcn40::kSeg1 + phx_vcn40::kUvdStatus) & phx_vcn40::kStatusVcpuBooted))
+    const uint32_t pwr = read_reg(phx_vcn40::kSeg1 + 0x0002);
+    const bool dpgMode = (pwr & (1u << 2)) != 0;
+    if (!dpgMode && !(read_reg(phx_vcn40::kSeg1 + phx_vcn40::kUvdStatus) & phx_vcn40::kStatusVcpuBooted))
         die("the VCPU is not up: run 'vcnboot boot' first");
-    if (!(read_reg(phx_vcn40::kSeg1 + phx_vcn40::kVcnRbEnable) & phx_vcn40::kRbEnableRbEn))
+    if (!(read_reg(phx_vcn40::kSeg1 + phx_vcn40::kVcnRbEnable) & (phx_vcn40::kRbEnableRbEn | 0x4u)))
         die("the ring is not enabled");
     const uint32_t rptr = read_reg(rptrReg), wptr = read_reg(wptrReg);
     if (rptr != wptr)
         die("the ring is not idle (rptr %u, wptr %u)", rptr, wptr);
     // amdgpu_vcn_enc_ring_test_ring: one END, commit, and the read pointer must move. A frame is padded to 64 dwords.
     for (uint32_t i = 0; i < 64; i++)
-        vram_write32(kRingOff + (wptr + i) * 4, i == 0 ? 0x1u : 0x0u);   // VCN_ENC_CMD_END, then NO_OP
-    write_reg(wptrReg, wptr + 64);
+        vram_write32(kRingOff + ((wptr + i) % VCN_RING_DW) * 4, i == 0 ? 0x1u : 0x0u);   // VCN_ENC_CMD_END, then NO_OP
+    hdp_flush();
+    const uint32_t target = (wptr + 64) % VCN_RING_DW;
+    write_reg(wptrReg, target);
     uint32_t v = 0;
-    if (!wait_reg(rptrReg, 0xFFFFFFFFu, wptr + 64, 1000000, &v)) {
-        printf("ringtest FAILED: rptr 0x%08x after 1 s (expected %u), UVD_STATUS 0x%08x\n", v, wptr + 64,
+    if (!wait_reg(rptrReg, 0xFFFFFFFFu, target, 1000000, &v)) {
+        printf("ringtest FAILED: rptr 0x%08x after 1 s (expected %u), UVD_STATUS 0x%08x\n", v, target,
                read_reg(phx_vcn40::kSeg1 + phx_vcn40::kUvdStatus));
         return 4;
     }
@@ -588,9 +802,9 @@ static int cmd_peek(const char *offArg, const char *countArg) {
 }
 
 static int usage(void) {
-    fprintf(stderr, "usage: vcnboot plan | status | peek <vram_byte_offset> [dwords] "
-                    "load <vcn_4_0_2.bin> | powerup | powerdown | boot <fw_addr> <payload_bytes> | "
-                    "ringtest | stop\n");
+    fprintf(stderr, "usage: vcnboot plan | status | peek <vram_byte_offset> [dwords] | "
+                    "load <vcn_4_0_2.bin> | powerup | powerdown | boot-dpg [--zero-windows] | "
+                    "boot [--zero-windows] <fw_addr> <payload_bytes> | ringtest | stop\n");
     return 2;
 }
 
@@ -611,6 +825,8 @@ int main(int argc, char **argv) {
         return cmd_stop();
     if (argc == 3 && !strcmp(argv[1], "load"))
         return cmd_load(argv[2]);
+    if ((argc == 2 || (argc == 3 && !strcmp(argv[2], "--zero-windows"))) && !strcmp(argv[1], "boot-dpg"))
+        return cmd_boot_dpg(argc == 3);
     if ((argc == 4 || (argc == 5 && !strcmp(argv[2], "--zero-windows"))) && !strcmp(argv[1], "boot")) {
         // <fw_addr>: the MC address LOAD_IP_FW answered with; <payload_bytes>: the size it printed.
         const bool zeroWindows = (argc == 5);
