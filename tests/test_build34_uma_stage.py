@@ -7,9 +7,10 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tools'))
-from build34_uma_stage import DRIVER_SHA256, sha256, stage_driver
+from build34_uma_stage import DRIVER_SHA256, sha256, stage_abi, stage_driver
 
 DRIVER = ROOT / 'src/phxbringup/PhxBringup.cpp'
+ABI = ROOT / 'src/phxbringup/PhxNativeABI.h'
 UMA_HEADER = ROOT / 'src/phxbringup/PhxUmaPool.h'
 
 
@@ -81,6 +82,21 @@ class Build34UmaStageTests(unittest.TestCase):
         self.assertIn('SPDX-License-Identifier: MIT OR GPL-2.0-only', header_text)
         self.assertNotIn('PolyForm', header_text)
         self.assertNotIn('PolyForm', staged)
+
+    def test_optional_vcn_power_composition(self):
+        default_staged = stage_driver(DRIVER.read_bytes()).decode('utf-8')
+        self.assertNotIn('PHX_PPSMC_PowerUpVcn', default_staged)
+        self.assertNotIn('PHX_PPSMC_PowerDownVcn', default_staged)
+
+        vcn_staged = stage_driver(DRIVER.read_bytes(), with_vcn_power=True).decode('utf-8')
+        self.assertIn('case PHX_PPSMC_PowerUpVcn:', vcn_staged)
+        self.assertIn('case PHX_PPSMC_PowerDownVcn:', vcn_staged)
+        self.assertIn('#include "PhxUmaPool.h"', vcn_staged)
+        self.assertIn('#include "PhxTelemetry.h"', vcn_staged)
+
+        vcn_abi = stage_abi(ABI.read_bytes(), with_vcn_power=True).decode('utf-8')
+        self.assertIn('#define PHX_PPSMC_PowerUpVcn           0x07u', vcn_abi)
+        self.assertIn('#define PHX_PPSMC_PowerDownVcn         0x06u', vcn_abi)
 
 
 if __name__ == '__main__':

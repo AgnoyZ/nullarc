@@ -21,6 +21,8 @@ namespace phx_vcn_msg {
 constexpr uint32_t kEngineInfo = 0x30000001u;   // RADEON_VCN_ENGINE_INFO
 constexpr uint32_t kEngineInfoSize = 0x00000010u;   // RADEON_VCN_ENGINE_INFO_SIZE
 constexpr uint32_t kEngineTypeDecode = 0x00000003u;   // RADEON_VCN_ENGINE_TYPE_DECODE
+constexpr uint32_t kSignature = 0x30000002u;   // RADEON_VCN_SIGNATURE
+constexpr uint32_t kSignatureSize = 0x00000010u;   // RADEON_VCN_SIGNATURE_SIZE
 
 // ---- decode messages (Mesa src/amd/common/ac_vcn_dec.h) ----
 constexpr uint32_t kIbParamDecodeBuffer = 0x00000001u;   // RDECODE_IB_PARAM_DECODE_BUFFER

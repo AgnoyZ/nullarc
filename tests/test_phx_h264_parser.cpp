@@ -1200,6 +1200,119 @@ static void testPictureBoundaries() {
     }
 }
 
+static void testScalingListsAndSlotRelease() {
+    // High profile SPS with seq_scaling_matrix_present_flag = 1:
+    //   4x4[0]: transmitted constant 20 (delta +12, then 15x 0)
+    //   4x4[1..2]: not present -> fallback to 4x4[0]
+    //   4x4[3]: signalled with delta = -8 at j=0 -> useDefaultScalingMatrixFlag (zigzag Default_4x4_Inter)
+    //   4x4[4..5]: not present -> fallback to 4x4[3]
+    //   8x8[0] (Intra Y): transmitted constant 30 (delta +22, then 63x 0)
+    //   8x8[1] (Inter Y): not present -> fallback to zigzag Default_8x8_Inter
+    BitWriter w;
+    w.bits(100, 8);   // High profile
+    w.bits(0, 8);
+    w.bits(41, 8);
+    w.ue(0);          // sps_id
+    w.ue(1);          // chroma_format_idc = 4:2:0
+    w.ue(0);          // bit_depth_luma_minus8
+    w.ue(0);          // bit_depth_chroma_minus8
+    w.bit(0);         // qpprime_y_zero_transform_bypass_flag
+    w.bit(1);         // seq_scaling_matrix_present_flag
+    // 4x4[0]
+    w.bit(1);
+    w.se(12);         // 8 + 12 = 20
+    for (int j = 1; j < 16; j++) w.se(0);
+    // 4x4[1], 4x4[2] absent -> fallback to 4x4[0]
+    w.bit(0);
+    w.bit(0);
+    // 4x4[3] useDefaultScalingMatrixFlag: nextScale = (8 + -8) & 0xff = 0 at j=0
+    w.bit(1);
+    w.se(-8);
+    // 4x4[4], 4x4[5] absent -> fallback to 4x4[3]
+    w.bit(0);
+    w.bit(0);
+    // 8x8[0] (Intra Y) transmitted constant 30
+    w.bit(1);
+    w.se(22);
+    for (int j = 1; j < 64; j++) w.se(0);
+    // 8x8[1] (Inter Y) absent -> fallback to Default_8x8_Inter (zigzag)
+    w.bit(0);
+
+    w.ue(0);          // log2_max_frame_num_minus4
+    w.ue(0);          // pic_order_cnt_type
+    w.ue(0);          // log2_max_pic_order_cnt_lsb_minus4
+    w.ue(2);          // max_num_ref_frames
+    w.bit(0);         // gaps
+    w.ue(19);         // 320px
+    w.ue(14);         // 240px
+    w.bit(1);         // frame_mbs_only_flag
+    w.bit(1);         // direct_8x8_inference_flag
+    w.bit(0);         // frame_cropping_flag
+    w.bit(0);         // vui
+    w.trailing();
+
+    H264Parser parser;
+    const std::vector<uint8_t> spsN = nal(3, 7, w.out());
+    CHECK(parser.parseNal(spsN.data(), spsN.size()).ok);
+    const H264Sps &s = parser.sps(0);
+    CHECK(s.valid && s.seqScalingMatrixPresentFlag);
+    // 8x8[0] present must land at index 6 and MUST NOT clobber 4x4[0] at index 0.
+    CHECK(s.scalingListPresent[0] && !s.scalingListPresent[1] && !s.scalingListPresent[3]);
+    CHECK(s.scalingListPresent[6] && !s.scalingListPresent[7]);
+    for (int j = 0; j < 16; j++) {
+        CHECK(s.scalingList4x4[0][j] == 20);
+        CHECK(s.scalingList4x4[1][j] == 20);
+        CHECK(s.scalingList4x4[2][j] == 20);
+    }
+    // Zigzag Default_4x4_Inter: 10, 14, 14, 20, 20, 20, 24, 24, 24, 24, 27, 27, 27, 30, 30, 34
+    const uint8_t wantZz4Inter[16] = {10, 14, 14, 20, 20, 20, 24, 24, 24, 24, 27, 27, 27, 30, 30, 34};
+    CHECK(memcmp(s.scalingList4x4[3], wantZz4Inter, 16) == 0);
+    CHECK(memcmp(s.scalingList4x4[4], wantZz4Inter, 16) == 0);
+    CHECK(memcmp(s.scalingList4x4[5], wantZz4Inter, 16) == 0);
+    for (int j = 0; j < 64; j++)
+        CHECK(s.scalingList8x8[0][j] == 30);
+    // 8x8[1] is Inter Y (Vulkan index 1, NOT index 3); check its zigzag Default_8x8_Inter prefix.
+    CHECK(s.scalingList8x8[1][0] == 9 && s.scalingList8x8[1][1] == 13 &&
+          s.scalingList8x8[1][2] == 13 && s.scalingList8x8[1][3] == 15 &&
+          s.scalingList8x8[1][4] == 13 && s.scalingList8x8[1][63] == 35);
+
+    // PPS with transform_8x8_mode_flag = 1 and pic_scaling_matrix_present_flag = 1, all flags 0:
+    // must inherit 4x4[0], 4x4[3], 8x8[0], and 8x8[1] from the SPS.
+    BitWriter pw;
+    pw.ue(0); pw.ue(0);
+    pw.bit(1); pw.bit(0); pw.ue(0); pw.ue(0); pw.ue(0);
+    pw.bit(0); pw.bits(0, 2);
+    pw.se(0); pw.se(0); pw.se(0);
+    pw.bit(1); pw.bit(0); pw.bit(0);
+    pw.bit(1);   // transform_8x8_mode_flag
+    pw.bit(1);   // pic_scaling_matrix_present_flag
+    for (int k = 0; k < 8; k++) pw.bit(0);
+    pw.se(0);    // second_chroma_qp_index_offset
+    pw.trailing();
+    const std::vector<uint8_t> ppsN = nal(3, 8, pw.out());
+    CHECK(parser.parseNal(ppsN.data(), ppsN.size()).ok);
+    const H264Pps &p = parser.pps(0);
+    CHECK(p.valid && p.transform8x8ModeFlag && p.picScalingMatrixPresentFlag);
+    CHECK(memcmp(p.scalingList4x4[0], s.scalingList4x4[0], 16) == 0);
+    CHECK(memcmp(p.scalingList4x4[3], s.scalingList4x4[3], 16) == 0);
+    CHECK(memcmp(p.scalingList8x8[0], s.scalingList8x8[0], 64) == 0);
+    CHECK(memcmp(p.scalingList8x8[1], s.scalingList8x8[1], 64) == 0);
+
+    // releaseSlot(): refuses out-of-range, empty, and active-reference slots; releases non-ref slots.
+    CHECK(!parser.releaseSlot(16));
+    CHECK(!parser.releaseSlot(0));
+    const std::vector<uint8_t> idr = sliceNal(SliceOptions{.idr = true, .pocLsb = 0});
+    const std::vector<uint8_t> nonRefB = sliceNal(SliceOptions{.nalRefIdc = 0, .rawSliceType = 1, .frameNum = 1, .pocLsb = 2});
+    CHECK(parser.parseNal(idr.data(), idr.size()).ok);
+    const H264Parser::Result r1 = parser.parseNal(nonRefB.data(), nonRefB.size());
+    CHECK(r1.ok && r1.completedPicture && r1.picture.slotIndex == 0 && r1.picture.isReference);
+    const H264Parser::Result r2 = parser.flush();
+    CHECK(r2.ok && r2.completedPicture && r2.picture.slotIndex == 1 && !r2.picture.isReference);
+    CHECK(!parser.releaseSlot(0));   // still a reference
+    CHECK(parser.releaseSlot(1));    // non-reference slot released
+    CHECK(!parser.releaseSlot(1));   // already released
+}
+
 } // namespace
 
 int main() {
@@ -1217,6 +1330,7 @@ int main() {
     testMalformed();
     testVui();
     testPictureBoundaries();
+    testScalingListsAndSlotRelease();
     testRealStream();
     if (failures) {
         printf("%d check(s) failed\n", failures);

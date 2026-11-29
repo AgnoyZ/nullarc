@@ -27,8 +27,11 @@ from pathlib import Path
 import platform
 import shutil
 import subprocess
+import sys
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'tools'))
+from upstream34_layout import vcn_power
 DRIVER_REL = 'src/phxbringup/PhxBringup.cpp'
 DRIVER_SHA256 = '81f45aa2e8166bc6ebed4106129bebebfd70f9b4bbea6dbe389be46263e3c699'
 
@@ -1441,7 +1444,7 @@ def sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def stage_driver(driver_bytes: bytes) -> bytes:
+def stage_driver(driver_bytes: bytes, with_vcn_power: bool = False) -> bytes:
     if type(driver_bytes) is not bytes or sha256(driver_bytes) != DRIVER_SHA256:
         raise ValueError('PhxBringup.cpp SHA-256 mismatch; expected exact build34 baseline')
     text = driver_bytes.decode('utf-8')
@@ -1452,10 +1455,18 @@ def stage_driver(driver_bytes: bytes) -> bytes:
         if count != 1:
             raise ValueError(f'Anchor count {count} != 1 for: {old[:60]!r}')
         text = text.replace(old, new, 1)
+    if with_vcn_power:
+        if text.count(vcn_power.DRIVER_ANCHOR) != 1:
+            raise ValueError('VCN power allow-list anchor drift in staged UMA driver')
+        text = text.replace(vcn_power.DRIVER_ANCHOR, vcn_power.DRIVER_INSERT, 1)
     return text.encode('utf-8')
 
 
-def build_candidate(sdk_path: Path, out_dir: Path) -> Path:
+def stage_abi(abi_bytes: bytes, with_vcn_power: bool = False) -> bytes:
+    return vcn_power.candidate_abi(abi_bytes) if with_vcn_power else abi_bytes
+
+
+def build_candidate(sdk_path: Path, out_dir: Path, with_vcn_power: bool = False) -> Path:
     if platform.system() != 'Darwin' or platform.machine() != 'x86_64':
         raise RuntimeError('Native kext build requires Intel macOS')
     out_dir = out_dir.resolve()
@@ -1472,7 +1483,10 @@ def build_candidate(sdk_path: Path, out_dir: Path) -> Path:
     phx_dir = ROOT / 'src/phxbringup'
     for name in ('Info.plist', 'PhxNativeABI.h', 'PhxUmaPool.h', 'PhxTelemetry.h', 'kmod_info.c', 'build.sh'):
         shutil.copy2(phx_dir / name, src_dir / name)
-    staged = stage_driver((phx_dir / 'PhxBringup.cpp').read_bytes())
+    if with_vcn_power:
+        staged_abi = stage_abi((phx_dir / 'PhxNativeABI.h').read_bytes(), with_vcn_power=True)
+        (src_dir / 'PhxNativeABI.h').write_bytes(staged_abi)
+    staged = stage_driver((phx_dir / 'PhxBringup.cpp').read_bytes(), with_vcn_power=with_vcn_power)
     (src_dir / 'PhxBringup.cpp').write_bytes(staged)
 
     subprocess.run(['/bin/sh', str(src_dir / 'build.sh'), str(sdk_path.resolve())],
@@ -1489,8 +1503,10 @@ def main() -> int:
     parser = argparse.ArgumentParser(description='Stage/build opt-in build34 UMA PhxBringup candidate')
     parser.add_argument('--sdk', type=Path, required=True, help='Path to MacKernelSDK')
     parser.add_argument('--out', type=Path, required=True, help='Fresh build/*-private output path')
+    parser.add_argument('--with-vcn-power', action='store_true',
+                        help='Also allow SMU PowerUpVcn (0x07) and PowerDownVcn (0x06) in doDbgSmu')
     args = parser.parse_args()
-    kext = build_candidate(args.sdk, args.out)
+    kext = build_candidate(args.sdk, args.out, with_vcn_power=args.with_vcn_power)
     exe = kext / 'Contents/MacOS/PhxBringup'
     print(f'staged PhxBringup.kext: {kext}')
     print(f'sha256: {sha256(exe.read_bytes())}')

@@ -182,7 +182,7 @@ the same ENC 1.24 / DEC 9 at revision 34 — an older firmware build of the same
 
 **Not done on the hardware.** No VCN register has been read or written, no firmware has been loaded, no
 command submitted: everything above is source and CPU-test evidence. The authorization in
-`BUILD34-SCOPE.md` for an isolated manual candidate applies after review of firmware provenance, the
+`AGENTS.md` for an isolated manual candidate applies after review of firmware provenance, the
 startup/queue/completion path, resource lifetime, candidate admission and rollback; this step closes the
 firmware-provenance and startup-sequence parts of that review and none of the others. In particular the
 completion path is still a polling read pointer with no interrupt, there is no VM flush, no
@@ -362,7 +362,7 @@ source and complete license/build provenance (or implement an independently
 auditable VideoToolbox provider against the exact RADV runtime), then confirm
 codec/profile support and the output-buffer contract. An isolated build34 VCN
 candidate installation/load and finite GPU decode validation have since been
-explicitly authorized in `BUILD34-SCOPE.md`; that authorization does not make
+explicitly authorized in `AGENTS.md`; that authorization does not make
 the current incomplete path deployable, authorize automatic deployment, or
 count as decode evidence. No candidate has been installed or VCN decode task
 submitted in this step.
@@ -526,3 +526,239 @@ construction (`RefPicList0/1` from the modification commands), output order
 and slot release, the HEVC parser, surface layout, a real `Transport` over the
 kext's queue, and every hardware gate above. Entropy decoding (CAVLC, CABAC)
 is the VCN's and is not parsed here. No VCN decode has run.
+
+## End-to-end H.264-to-VCN pipeline and unified-ring transport, November 29
+
+This step connects the H.264 parser (`src/vcn/phx_h264_parser.{h,cpp}`), the
+VCN 4.0.x decode session layer (`src/vcn/phx_vcn_session.{h,cpp}`), and the
+unified-queue ring packet encoder (`src/phxbringup/PhxVcnQueue.h`) into one
+hardware-independent decode pipeline. Everything remains pure CPU over
+abstract device interfaces; no kext file, baseline hash, EFI image, register,
+or GPU queue is touched.
+
+Three new modules close the gap between bitstream parsing and unified-ring
+submission:
+
+- `src/vcn/phx_h264_vcn.{h,cpp}` translates a completed `H264Picture` into
+  `phx_vcn_msg::MessageAvc` and raster-order `phx_vcn_msg::AvcIts` matching
+  Mesa `radv_video.c` (`get_h264_param`, `update_h264_scaling`) and
+  `ac_vcn_dec.c` (`build_avc_msg`, TIER2), computes the ISO/IEC 14496-10
+  7.4.2.1.1 4:2:0 display crop rectangle, and lays out 256-byte-pitch linear
+  NV12 surfaces (`ADDR_SW_LINEAR`, 32-row VCN 4.0.2 DPB alignment).
+- `src/vcn/phx_h264_decoder.{h,cpp}` drives an H.264 byte stream (Annex-B or
+  length-prefixed AVCC) through `H264Parser`, buffers each access unit's slice
+  NALs with 4-byte Annex-B start codes, lazily allocates linear NV12 DPB slot
+  buffers, submits through `DecodeSession`, and outputs display-ordered frames
+  by POC with IDR epoch draining and caller slot-release protection (`-EBUSY`
+  when a slot is still queued or held by the caller).
+- `src/vcn/phx_vcn_ring_transport.{h,cpp}` implements `phx_vcn::Transport`
+  over `PhxVcnQueue.h`'s `place_unified_submission`, staging each IB into GPU
+  memory, emitting `IB + FENCE + TRAP + END + 64-dw NOP` alignment packets,
+  tracking ring wrap and monotonic 32-bit fence retirement, and retaining all
+  buffers on timeout or device fault to avoid DMA use-after-free.
+
+Six real defects in the existing CPU layers were found and fixed while wiring
+the pipeline against Mesa `ac_vcn_dec.c` and ISO/IEC 14496-10:
+
+- `phx_vcn_session.cpp` indexed TIER2 `dpbAddrLo/Hi` by DPB slot ID instead of
+  the matching position `j` in `MessageAvc::refFrameList` /
+  `MessageHevc::refPicList` (Mesa `ac_vcn_dec.c` lines 2052-2063), and did not
+  reject missing or undeclared reference surfaces.
+- `phx_vcn_session.cpp` left `MessageDynamicDpb::dpbChromaAlignedHeight` zero
+  (`Surface` lacked `chromaAlignedHeight`; Mesa sets it from plane 1's aligned
+  height).
+- `DecodeSession::decode()` overwrote the single shared `embedded_` buffer
+  without first waiting for `submitCreate()`'s Create IB to retire, creating a
+  real DMA race against the asynchronous Create submission.
+- `phx_h264_parser.cpp` stored raster-order ISO default scaling matrices
+  (`kDefault4x4*`, `kDefault8x8*`) alongside zigzag-order transmitted lists.
+- `phx_h264_parser.cpp` placed 8x8 Inter Y at `scalingList8x8[3]` instead of
+  Table 7-2 / Vulkan index `scalingList8x8[1]`.
+- `phx_h264_parser.cpp` recorded 8x8 scaling-list presence at `present[st.list]`
+  instead of `present[k]`, clobbering 4x4 presence flags.
+
+Validation (ASan/UBSan, `-Wall -Wextra -Werror`):
+
+- `test_phx_h264_parser` adds scaling-list and `releaseSlot()` regression tests.
+- `test_phx_vcn_session` verifies TIER2 `refFrameList` index mapping,
+  `dpbChromaAlignedHeight`, reference mismatch refusals, and Create-before-
+  Decode `embedded_` retirement ordering.
+- `test_phx_h264_vcn` verifies crop rects, linear NV12 geometry, zigzag->raster
+  scaling-list derivation, and every `MessageAvc`/`AvcIts` field.
+- `test_phx_h264_pipeline` runs 41-frame multi-slice/multi-GOP B-frame streams
+  and AVCC streams end to end through `H264Decoder` -> `DecodeSession` ->
+  `UnifiedRingTransport` -> a fake VCN ring device that decodes every ring
+  packet, inspects GPU VA-referenced IBs/messages/DPB addresses/bitstreams,
+  exercises ring wrap, `-EBUSY` slot protection, Create/Decode timeouts,
+  `writeWptr` failures, bogus fence values, and verifies zero leaked buffers on
+  clean close.
+
+Still open, none of it hardware evidence: installing and testing the built
+`vcn_power` kext candidate (requires explicit owner authorization and restart),
+verifying `PowerUpVcn` + `boot` + `ringtest` on the live VCN 4.0.2 block, a
+real `RingDevice` backed by an adopted kernel VCN queue + GMC VM flush +
+interrupts, tiled surface layout (addrlib), HEVC parser, and a provenance-
+reviewed VideoToolbox provider. No VCN hardware decode has run.
+
+## End-to-end HEVC (H.265) CPU pipeline (8-bit Main & 10-bit Main10), November 29
+
+Extends the hardware-independent VCN 4.0.2 decode stack with full HEVC
+(ITU-T H.265) parsing, VCN message translation, 8/10-bit session sizing, and
+end-to-end decoding over `DecodeSession` and `UnifiedRingTransport`. Everything
+remains pure CPU; no kext, EFI image, register, or live GPU queue is touched.
+
+- `src/vcn/phx_vcn_session.{h,cpp}` adds `SessionParams::maxBitDepth` (default
+  `8`) and implements Mesa `calc_ctx_size_hevc()`'s 10-bit 64x64-CTB context
+  buffer sizing alongside the existing 8-bit formula.
+- `src/vcn/phx_hevc_parser.{h,cpp}` parses 2-byte HEVC NAL headers, VPS, SPS
+  (`profile_tier_level`, conformance window, `scaling_list_data`, up to 64
+  `st_ref_pic_set` entries including inter-RPS prediction, long-term SPS refs,
+  VUI/HRD skip), PPS (tiles up to 19x21, deblocking, scaling lists), and VCL
+  slice segment headers (independent + dependent multi-slice), derives POC
+  (H.265 8.3.1), evaluates short-term and long-term RPS (`RefPicSetStCurrBefore`,
+  `RefPicSetStCurrAfter`, `RefPicSetLtCurr`, inline `st_rps_bits`,
+  `num_delta_pocs_of_ref_rps_idx`), and manages 16 DPB slots with `outputDone`
+  and reference-lifetime tracking (`releaseSlot()`).
+- `src/vcn/phx_hevc_vcn.{h,cpp}` computes 4:2:0 conformance crop rectangles,
+  VCN 4.0.2 DPB alignment (`32` for 8-bit Main, `64` for 10-bit Main10),
+  256-byte-pitch linear P010 surfaces, HEVC scaling lists (PPS > SPS > H.265
+  defaults), and `buildHevcMessage()` populating `MessageHevc` + `HevcIts`
+  matching Mesa `radv_video.c` (`get_h265_param`) and `ac_vcn_dec.c`
+  (`build_hevc_msg`, P010 MSB mode or NV12 `RDECODE_DITHERING_RANDOM = 5`).
+- `src/vcn/phx_hevc_decoder.{h,cpp}` drives Annex-B and length-prefixed (hvcC)
+  HEVC streams through `HevcParser` -> `phx_hevc_vcn` -> `DecodeSession`, with
+  lazy NV12/P010 DPB slot allocation, POC display-order reordering, IRAP epoch
+  draining, `-EBUSY` slot overwrite protection, and DMA-safe buffer retention
+  on timeout/fault.
+
+Validation (ASan/UBSan, `-Wall -Wextra -Werror`):
+
+- `test_phx_hevc_parser` verifies VPS/SPS/PPS, explicit/copied/default scaling
+  lists, inter-predicted SPS RPS, inline slice RPS, long-term RPS, multi-slice
+  dependent segments, POC wrap, and sticky refusals (4:4:4 chroma, invalid
+  `temporal_id_plus1`/`layer_id`, >19 tile columns).
+- `test_phx_hevc_vcn` verifies conformance crop, linear P010 geometry, 8/10-bit
+  `hwContextSize()` parity with Mesa, RPS slot-to-`refPicList` remapping,
+  P010 vs 10-to-8 NV12 dithering flags, and invalid-input refusals.
+- `test_phx_hevc_pipeline` runs 27-frame multi-GOP B-frame streams (8-bit
+  Annex-B NV12, 10-bit hvcC P010, 10-bit Annex-B 10-to-8 NV12) end to end
+  through `HevcDecoder` -> `DecodeSession` -> `UnifiedRingTransport` -> fake
+  VCN unified ring, exercising ring wrap, incremental queue-mode slot release,
+  `-EBUSY` slot protection, decode timeout buffer retention, and zero leaked
+  buffers on clean close.
+
+Still open, none of it hardware evidence: installing and testing the built
+`vcn_power` kext candidate (requires explicit owner authorization and restart),
+verifying `PowerUpVcn` + `boot` + `ringtest` on the live VCN 4.0.2 block, a
+real `RingDevice` backed by an adopted kernel VCN queue + GMC VM flush +
+interrupts, tiled surface layout (addrlib), and a provenance-reviewed
+VideoToolbox provider. No VCN hardware decode has run.
+
+## Unified VideoDecoder facade, external-ring MMHUB VM-flush & VramRingDevice, November 29
+
+Closes the remaining hardware-independent gap between the H.264/HEVC decoders
+and VCN 4.0.2 VRAM/MMIO bring-up primitives (`vcnboot.cpp` + `phx_vcn40.h`),
+still pure CPU with zero kext, EFI, register, or live GPU changes.
+
+- `src/vcn/phx_vcn_ring_transport.{h,cpp}` extends `UnifiedRingTransport` with
+  pre-initialized external ring attachment (`Config::externalRing` +
+  `initialWptrDw`/`initialRptrDw`, for rings already brought up by `vcnboot` or
+  an adopted kernel queue) and optional 24-dword MMHUB VM-flush core sequence
+  emission (`Config::vmFlush` + `invalidateVm()`), validated through
+  `PhxVcnQueue.h`'s `encode_mmhub_vm_flush_core_sequence`.
+- `src/vcn/phx_vcn_vram_device.{h,cpp}` implements `VramRingDevice` over an
+  abstract `VramBackend` (`readVramDwords`/`writeVramDwords` in <=256-dword
+  chunks matching `SEL_DBG_VRAM_READ`, `flushHdp`, `readReg32`/`writeReg32` for
+  `UVD_RB_WPTR`/`UVD_RB_RPTR`, and monotonic clock), with a coalescing 256B/
+  4KiB-aligned VRAM free-list arena, zero-on-alloc VRAM staging, and
+  `readBackBuffer()` for reading decoded output planes back from VRAM.
+- `src/vcn/phx_video_decoder.{h,cpp}` provides a codec-agnostic `VideoDecoder`
+  facade unifying `H264Decoder` and `HevcDecoder` behind one API (`Codec`,
+  `PixelFormat::Nv12`/`P010`, Annex-B and length-prefixed input, callback and
+  pull-queue modes).
+
+Validation (ASan/UBSan, `-Wall -Wextra -Werror`):
+
+- `test_phx_vcn_vram_device` verifies VRAM arena allocation/coalescing/overlap
+  refusal, `readBackBuffer()`, I/O error propagation, external-ring attachment
+  starting at a non-zero ring pointer (post-`ringtest`), initial and
+  post-`invalidateVm()` 24-dword MMHUB VM-flush packets, HDP flushes before
+  every `UVD_RB_WPTR` write, and sequential H.264 (NV12) + HEVC Main10 (P010)
+  decoding through `VideoDecoder` -> `DecodeSession` -> `UnifiedRingTransport`
+  -> `VramRingDevice` -> simulated VCN 4.0.2 VRAM + MMIO registers with zero
+  leaked allocations on clean close.
+
+Still open, none of it hardware evidence: installing and testing the built
+`vcn_power` kext candidate (requires explicit owner authorization and restart),
+verifying `PowerUpVcn` + `boot` + `ringtest` on the live VCN 4.0.2 block,
+wiring a live `VramBackend` or adopted kernel VCN queue (with verified MMHUB
+VMID page-table setup), tiled surface layout (addrlib), and a
+provenance-reviewed VideoToolbox provider. No VCN hardware decode has run.
+
+## Dual-mode VCN decode harness (`vcndecode`), November 29
+
+Adds `tools/phxctl/vcndecode.cpp` (`make build/vcndecode`), a dual-mode
+simulated and live PhxBringup VCN 4.0.2 decode CLI bridging `VideoDecoder`,
+`DecodeSession`, `UnifiedRingTransport` (with VCN 4.0 IB signature header
+enabled by default and VMID 0 linear MC bring-up), and `VramRingDevice`:
+
+- `DecodedFrame::bufferHandle` is populated by `H264Decoder` and `HevcDecoder`
+  so callers can read decoded NV12/P010 planes back from VRAM via
+  `VramRingDevice::readBackBuffer()`.
+- `--dry-run` (default) executes against a pure-CPU simulated VCN 4.0.2
+  VRAM/MMIO backend using either built-in 4-frame Annex-B self-test streams
+  (H.264 320x240 IDR+P+B+P or HEVC Main10 320x256->320x240 IDR+P+B+P) or an
+  external `--input <path>` Annex-B file, verifying IB signature checksums,
+  reordered display output, per-plane FNV-1a hashes, and optional cropped
+  NV12/P010 raw dump (`--out-yuv`).
+- `--probe-live` opens `PhxBringup` read-only and reports FB MC/BAR0 geometry,
+  `phx-hdp-flush-dword`, `UVD_POWER_STATUS`, `UVD_STATUS`, `VCN_RB_ENABLE`,
+  `UVD_RB_BASE/SIZE/RPTR/WPTR`, and head/tail zero checks on the default
+  decode VRAM arena (`+0x0C500000`, 32 MiB inside BAR0 above `vcnboot`'s
+  windows). Writes nothing to registers or VRAM.
+- `--live` requires `phxdebug=1`, a powered and booted VCN, an enabled idle
+  ring matching `vcnboot`'s `+0x0C4A1000` (1024-dw) layout, and an all-zero
+  VRAM arena (unless `--skip-zero-check` is explicitly passed). It uses only
+  PhxBringup's existing selectors (`HELLO` 0, `READREGS` 2, `DBG_VRAM_READ`
+  102, `DBG_WRITE_REG` 108, `DBG_VRAM_WRITE` 109) and performs HDP flushes
+  before publishing `UVD_RB_WPTR`; it touches no SMU, PSP, queue adoption, or
+  doorbell selector.
+
+Validation (`tests/test_phx_vcndecode_tool.py`, ASan/UBSan, `-Wall -Wextra
+-Werror`): compiles `vcndecode`, checks selector/safety discipline, verifies
+H.264 NV12 and HEVC Main10 P010/NV12 dry-run decoding, POC reordering,
+`--low-latency`, `--no-signature`, `--max-frames`, exact cropped `--out-yuv`
+byte sizes, and invalid CLI refusals. No live VCN hardware decode has run.
+
+## UMA+Telemetry+VCN-Power candidate for the live Mac, November 29
+
+Inspection of the running Mac (`kextstat` + `ioreg -c PhxBringup`) showed the
+booted driver is the build34 **4 GiB UMA + GPU telemetry** image
+(`UUID EB0D3DEE-DFF8-3262-8A13-E96EC0A59370`, not the earlier bare R1b image).
+`tools/build34_uma_stage.py` now supports `--with-vcn-power`, composing
+`tools/upstream34_layout/vcn_power.py`'s two `doDbgSmu` allow-list entries
+(`PowerDownVcn 0x06`, `PowerUpVcn 0x07`) onto the UMA+Telemetry staged source
+without altering `src/phxbringup/PhxBringup.cpp`.
+
+Private rebuild verification with the pinned MacKernelSDK:
+
+- Control (`uma-control-20261129-110605-private`): reproduces the exact running
+  image (`UUID EB0D3DEE-DFF8-3262-8A13-E96EC0A59370`,
+  SHA-256 `46c64e822ed536af58c37028c251dfda82eab86519de9cc2fc51606d946e9e97`,
+  380 imports).
+- Candidate (`uma-vcn-power-candidate-20261129-110605-private`):
+  `UUID 9A5954A6-46FA-34E3-A2EC-4A6A51C8CC44`,
+  SHA-256 `eab439dd6fa0ff9d021354ab3bcbbef6853dfd58f895d6157f687c474dd17bb4`,
+  identical 380 imports, identical `Info.plist` and `CodeResources`, strict
+  ad-hoc codesign valid, and a **1-byte** `__TEXT,__text` delta at `0x93f9`
+  inside `IOAccelPhxNativeClient::doDbgSmu` (`movabsq $0x87fcc000e` ->
+  `$0x87fcc00ce`, adding only SMU IDs `0x06` and `0x07`).
+- `tools/vcn_uma_power_trial.py` (tested by
+  `tests/test_build34_vcn_uma_power_trial.py`) provides subprocess-free,
+  SHA-256-pinned `check` / `install` (with full EFI backup) / `rollback` for
+  this UMA+Telemetry pair without touching `tools/vcn_power_trial.py`.
+
+Not yet executed on hardware (requires root/sudo password, ESP mount, and
+restart): installing the candidate to `disk0s1` EFI, rebooting into
+`UUID 9A5954A6-...`, and running `vcnboot powerup` -> `load` -> `boot` ->
+`ringtest` -> `vcndecode --live`.

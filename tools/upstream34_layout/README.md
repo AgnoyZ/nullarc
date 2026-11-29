@@ -27,6 +27,6 @@ hashes with private compiler logs. It does not install or run either executable,
 build a kernel, download firmware or publish binaries. The original unused
 `val` warning remains unchanged.
 
-See [scope, evidence and rollback](../../docs/UPSTREAM34-LAYOUT-CORRECTION.md).
+See [AGENTS.md](../../AGENTS.md) and [docs/BUILD34-UMA-VRAM.md](../../docs/BUILD34-UMA-VRAM.md) for the current live-verified build34 baseline.
 CPU tests and successful compilation do not prove hardware acceleration,
 an accelerated desktop or ownership of the selected VRAM regions.
