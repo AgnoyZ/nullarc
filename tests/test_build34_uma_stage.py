@@ -98,6 +98,18 @@ class Build34UmaStageTests(unittest.TestCase):
         self.assertIn('#define PHX_PPSMC_PowerUpVcn           0x07u', vcn_abi)
         self.assertIn('#define PHX_PPSMC_PowerDownVcn         0x06u', vcn_abi)
 
+    def test_optional_uma_local_nc_changes_only_high_uma_pte_store(self):
+        driver = DRIVER.read_bytes()
+        for base in ({}, dict(with_vcn_power=True)):
+            live = stage_driver(driver, **base)
+            nc = stage_driver(driver, with_uma_local_nc=True, **base)
+            anchor = b'        *pte = leaf;\n        flushLine(pte);'
+            self.assertEqual(live.count(anchor), 1)
+            self.assertEqual(nc, live.replace(anchor, b'        // GFX11 PTE MTYPE[50:48]: NC is encoded as zero.\n'
+                                             b'        *pte = leaf & ~(7ull << 48);\n        flushLine(pte);'))
+            uma_map = nc.split(b'IOReturn PhxBringup::vmMapUma(', 1)[1].split(b'\n}\n', 1)[0]
+            self.assertIn(b'*pte = leaf & ~(7ull << 48);', uma_map)
+
 
 if __name__ == '__main__':
     unittest.main()
