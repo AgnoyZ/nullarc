@@ -31,7 +31,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tools'))
-from upstream34_layout import vcn_power
+from upstream34_layout import bo_fence_retire, vcn_power
 DRIVER_REL = 'src/phxbringup/PhxBringup.cpp'
 DRIVER_SHA256 = '81f45aa2e8166bc6ebed4106129bebebfd70f9b4bbea6dbe389be46263e3c699'
 
@@ -1445,7 +1445,8 @@ def sha256(data: bytes) -> str:
 
 
 def stage_driver(driver_bytes: bytes, with_vcn_power: bool = False,
-                 *, with_uma_local_nc: bool = False, with_uma_zero_clflush: bool = False) -> bytes:
+                 *, with_uma_local_nc: bool = False, with_uma_zero_clflush: bool = False,
+                 with_bo_fence_retire: bool = False) -> bytes:
     if type(driver_bytes) is not bytes or sha256(driver_bytes) != DRIVER_SHA256:
         raise ValueError('PhxBringup.cpp SHA-256 mismatch; expected exact build34 baseline')
     text = driver_bytes.decode('utf-8')
@@ -1460,6 +1461,11 @@ def stage_driver(driver_bytes: bytes, with_vcn_power: bool = False,
         if text.count(vcn_power.DRIVER_ANCHOR) != 1:
             raise ValueError('VCN power allow-list anchor drift in staged UMA driver')
         text = text.replace(vcn_power.DRIVER_ANCHOR, vcn_power.DRIVER_INSERT, 1)
+    if with_bo_fence_retire:
+        try:
+            text = bo_fence_retire.candidate_driver(text)
+        except ValueError as error:
+            raise ValueError(f'BO fence-retire anchor drift in staged UMA driver: {error}') from None
     staged = text.encode('utf-8')
     if with_uma_local_nc:
         anchor = b'        *pte = leaf;\n        flushLine(pte);'
@@ -1510,7 +1516,8 @@ def stage_abi(abi_bytes: bytes, with_vcn_power: bool = False) -> bytes:
 
 
 def build_candidate(sdk_path: Path, out_dir: Path, with_vcn_power: bool = False,
-                    *, with_uma_local_nc: bool = False, with_uma_zero_clflush: bool = False) -> Path:
+                    *, with_uma_local_nc: bool = False, with_uma_zero_clflush: bool = False,
+                    with_bo_fence_retire: bool = False) -> Path:
     if platform.system() != 'Darwin' or platform.machine() != 'x86_64':
         raise RuntimeError('Native kext build requires Intel macOS')
     out_dir = out_dir.resolve()
@@ -1531,7 +1538,8 @@ def build_candidate(sdk_path: Path, out_dir: Path, with_vcn_power: bool = False,
         staged_abi = stage_abi((phx_dir / 'PhxNativeABI.h').read_bytes(), with_vcn_power=True)
         (src_dir / 'PhxNativeABI.h').write_bytes(staged_abi)
     staged = stage_driver((phx_dir / 'PhxBringup.cpp').read_bytes(), with_vcn_power=with_vcn_power,
-                          with_uma_local_nc=with_uma_local_nc, with_uma_zero_clflush=with_uma_zero_clflush)
+                          with_uma_local_nc=with_uma_local_nc, with_uma_zero_clflush=with_uma_zero_clflush,
+                          with_bo_fence_retire=with_bo_fence_retire)
     (src_dir / 'PhxBringup.cpp').write_bytes(staged)
 
     subprocess.run(['/bin/sh', str(src_dir / 'build.sh'), str(sdk_path.resolve())],
@@ -1554,10 +1562,14 @@ def main() -> int:
                         help='Experiment: use GFX11 MTYPE_NC for high-UMA BO page mappings')
     parser.add_argument('--with-uma-zero-clflush', action='store_true',
                         help='Experiment: clflush every CPU cache line zeroUmaRange clears in the high-UMA pool')
+    parser.add_argument('--with-bo-fence-retire', action='store_true',
+                        help='Opt-in: hold a freed BO\'s backing until the GPU retires the client\'s last submission '
+                             '(upstream PR #18), UMA-aware, composed on the staged driver')
     args = parser.parse_args()
     kext = build_candidate(args.sdk, args.out, with_vcn_power=args.with_vcn_power,
                            with_uma_local_nc=args.with_uma_local_nc,
-                           with_uma_zero_clflush=args.with_uma_zero_clflush)
+                           with_uma_zero_clflush=args.with_uma_zero_clflush,
+                           with_bo_fence_retire=args.with_bo_fence_retire)
     exe = kext / 'Contents/MacOS/PhxBringup'
     print(f'staged PhxBringup.kext: {kext}')
     print(f'sha256: {sha256(exe.read_bytes())}')

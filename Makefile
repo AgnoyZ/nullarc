@@ -165,6 +165,12 @@ test: $(TESTS)
 	python3 -B tests/test_build34_dcn_route_observation.py
 	python3 -B tests/test_build34_uma_observation.py
 	python3 -B tests/test_build34_uma_stage.py
+	python3 -B tests/test_build34_bo_fence_retire.py
+	python3 -B tests/test_bringup_failures.py
+	python3 -B tests/test_phxctl_cli.py
+	python3 -B tests/test_install_safety.py
+	python3 -B tests/test_phxgpu_restore.py
+	python3 -B tests/test_accelerator_selection.py
 	python3 -B tests/test_build34_dcn_firmware_observation.py
 	python3 -B tests/test_build34_dcn_firmware_observer_candidate.py
 	python3 -B tests/test_build34_pci_irq_observation.py
@@ -226,6 +232,7 @@ test-build34-uma-vram: $(TEST_BIN_DIR)/test_build34_uma_vram $(TEST_BIN_DIR)/tes
 	python3 -B tests/test_build34_uma_observation.py
 	python3 -B tests/test_build34_uma_host_map.py
 	python3 -B tests/test_build34_uma_stage.py
+	python3 -B tests/test_build34_bo_fence_retire.py
 
 $(TEST_BIN_DIR)/test_build34_uma_vram: tests/test_build34_uma_vram.cpp tools/build34_uma_vram.h | $(TEST_BIN_DIR)
 	$(CXX) $(CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all $< -o $@
