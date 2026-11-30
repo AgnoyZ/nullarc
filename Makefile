@@ -168,6 +168,7 @@ test: $(TESTS)
 	python3 -B tests/test_build34_bo_fence_retire.py
 	python3 -B tests/test_bringup_failures.py
 	python3 -B tests/test_phxctl_cli.py
+	python3 -B tests/test_phxcppc.py
 	python3 -B tests/test_install_safety.py
 	python3 -B tests/test_phxgpu_restore.py
 	python3 -B tests/test_accelerator_selection.py
