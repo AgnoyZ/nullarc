@@ -1445,7 +1445,7 @@ def sha256(data: bytes) -> str:
 
 
 def stage_driver(driver_bytes: bytes, with_vcn_power: bool = False,
-                 *, with_uma_local_nc: bool = False) -> bytes:
+                 *, with_uma_local_nc: bool = False, with_uma_zero_clflush: bool = False) -> bytes:
     if type(driver_bytes) is not bytes or sha256(driver_bytes) != DRIVER_SHA256:
         raise ValueError('PhxBringup.cpp SHA-256 mismatch; expected exact build34 baseline')
     text = driver_bytes.decode('utf-8')
@@ -1467,7 +1467,42 @@ def stage_driver(driver_bytes: bytes, with_vcn_power: bool = False,
             raise ValueError('High-UMA PTE write anchor drift')
         staged = staged.replace(anchor, b'        // GFX11 PTE MTYPE[50:48]: NC is encoded as zero.\n'
                                 b'        *pte = leaf & ~(7ull << 48);\n        flushLine(pte);', 1)
+    if with_uma_zero_clflush:
+        staged = apply_uma_zero_clflush(staged)
     return staged
+
+
+# Single-variable experiment: write back and invalidate every 64-byte CPU cache line that zeroUmaRange()
+# just cleared, before the mapping is released. The high-UMA leaf PTE is SYSTEM=0/SNOOPED=0, so a GPU
+# access does not snoop the CPU caches; a dirty 0x00 line left in L2/L3 by the write-combined bzero is
+# evicted to DRAM later and overwrites what the GPU wrote (measured 2026-11-30: 9/10 first-touch failures,
+# zero-fill growing on every re-read; evicting the CPU caches first made the same kernel pass 200/200).
+UMA_ZERO_CLFLUSH_ANCHOR = (
+    b'    bzero(reinterpret_cast<void *>(map->getVirtualAddress()), static_cast<size_t>(bytes));\n'
+    b'    __asm__ __volatile__("sfence" ::: "memory");\n'
+    b'    map->release();\n'
+    b'    hdpFlush();\n'
+)
+UMA_ZERO_CLFLUSH_INSERT = (
+    b'    uint8_t *const zeroPtr = reinterpret_cast<uint8_t *>(map->getVirtualAddress());\n'
+    b'    bzero(zeroPtr, static_cast<size_t>(bytes));\n'
+    b'    // write back + invalidate every 64-byte CPU cache line of the cleared range while the mapping is live\n'
+    b'    const uintptr_t flushStart = reinterpret_cast<uintptr_t>(zeroPtr) & ~static_cast<uintptr_t>(63);\n'
+    b'    const uintptr_t flushEnd = reinterpret_cast<uintptr_t>(zeroPtr) + static_cast<size_t>(bytes);\n'
+    b'    for (uintptr_t p = flushStart; p < flushEnd; p += 64) {\n'
+    b'        __asm__ __volatile__("clflush (%0)" :: "r"(p) : "memory");\n'
+    b'    }\n'
+    b'    __asm__ __volatile__("mfence" ::: "memory");\n'
+    b'    __asm__ __volatile__("sfence" ::: "memory");\n'
+    b'    map->release();\n'
+    b'    hdpFlush();\n'
+)
+
+
+def apply_uma_zero_clflush(staged: bytes) -> bytes:
+    if staged.count(UMA_ZERO_CLFLUSH_ANCHOR) != 1:
+        raise ValueError('zeroUmaRange anchor drift in staged UMA driver')
+    return staged.replace(UMA_ZERO_CLFLUSH_ANCHOR, UMA_ZERO_CLFLUSH_INSERT, 1)
 
 
 def stage_abi(abi_bytes: bytes, with_vcn_power: bool = False) -> bytes:
@@ -1475,7 +1510,7 @@ def stage_abi(abi_bytes: bytes, with_vcn_power: bool = False) -> bytes:
 
 
 def build_candidate(sdk_path: Path, out_dir: Path, with_vcn_power: bool = False,
-                    *, with_uma_local_nc: bool = False) -> Path:
+                    *, with_uma_local_nc: bool = False, with_uma_zero_clflush: bool = False) -> Path:
     if platform.system() != 'Darwin' or platform.machine() != 'x86_64':
         raise RuntimeError('Native kext build requires Intel macOS')
     out_dir = out_dir.resolve()
@@ -1496,7 +1531,7 @@ def build_candidate(sdk_path: Path, out_dir: Path, with_vcn_power: bool = False,
         staged_abi = stage_abi((phx_dir / 'PhxNativeABI.h').read_bytes(), with_vcn_power=True)
         (src_dir / 'PhxNativeABI.h').write_bytes(staged_abi)
     staged = stage_driver((phx_dir / 'PhxBringup.cpp').read_bytes(), with_vcn_power=with_vcn_power,
-                          with_uma_local_nc=with_uma_local_nc)
+                          with_uma_local_nc=with_uma_local_nc, with_uma_zero_clflush=with_uma_zero_clflush)
     (src_dir / 'PhxBringup.cpp').write_bytes(staged)
 
     subprocess.run(['/bin/sh', str(src_dir / 'build.sh'), str(sdk_path.resolve())],
@@ -1517,9 +1552,12 @@ def main() -> int:
                         help='Also allow SMU PowerUpVcn (0x07) and PowerDownVcn (0x06) in doDbgSmu')
     parser.add_argument('--with-uma-local-nc', action='store_true',
                         help='Experiment: use GFX11 MTYPE_NC for high-UMA BO page mappings')
+    parser.add_argument('--with-uma-zero-clflush', action='store_true',
+                        help='Experiment: clflush every CPU cache line zeroUmaRange clears in the high-UMA pool')
     args = parser.parse_args()
     kext = build_candidate(args.sdk, args.out, with_vcn_power=args.with_vcn_power,
-                           with_uma_local_nc=args.with_uma_local_nc)
+                           with_uma_local_nc=args.with_uma_local_nc,
+                           with_uma_zero_clflush=args.with_uma_zero_clflush)
     exe = kext / 'Contents/MacOS/PhxBringup'
     print(f'staged PhxBringup.kext: {kext}')
     print(f'sha256: {sha256(exe.read_bytes())}')
