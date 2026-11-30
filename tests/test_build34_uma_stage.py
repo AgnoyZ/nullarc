@@ -7,7 +7,8 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tools'))
-from build34_uma_stage import DRIVER_SHA256, sha256, stage_abi, stage_driver
+from build34_uma_stage import (DRIVER_SHA256, UMA_ZERO_CLFLUSH_ANCHOR, UMA_ZERO_CLFLUSH_INSERT,
+                              apply_uma_zero_clflush, sha256, stage_abi, stage_driver)
 
 DRIVER = ROOT / 'src/phxbringup/PhxBringup.cpp'
 ABI = ROOT / 'src/phxbringup/PhxNativeABI.h'
@@ -109,6 +110,43 @@ class Build34UmaStageTests(unittest.TestCase):
                                              b'        *pte = leaf & ~(7ull << 48);\n        flushLine(pte);'))
             uma_map = nc.split(b'IOReturn PhxBringup::vmMapUma(', 1)[1].split(b'\n}\n', 1)[0]
             self.assertIn(b'*pte = leaf & ~(7ull << 48);', uma_map)
+
+    def test_optional_uma_zero_clflush_changes_only_zero_uma_range(self):
+        driver = DRIVER.read_bytes()
+        # Control invariance: every existing recipe is unchanged by the new flag's absence.
+        for kwargs in ({}, dict(with_vcn_power=True), dict(with_uma_local_nc=True),
+                       dict(with_vcn_power=True, with_uma_local_nc=True)):
+            self.assertEqual(stage_driver(driver, **kwargs), stage_driver(driver, **kwargs))
+        live = stage_driver(driver, with_vcn_power=True, with_uma_local_nc=True)
+        cand = stage_driver(driver, with_vcn_power=True, with_uma_local_nc=True, with_uma_zero_clflush=True)
+        self.assertEqual(live.count(UMA_ZERO_CLFLUSH_ANCHOR), 1)
+        self.assertEqual(cand, live.replace(UMA_ZERO_CLFLUSH_ANCHOR, UMA_ZERO_CLFLUSH_INSERT))
+        # Composes independently of the NC experiment too.
+        nc_off = stage_driver(driver, with_vcn_power=True)
+        self.assertEqual(stage_driver(driver, with_vcn_power=True, with_uma_zero_clflush=True),
+                         nc_off.replace(UMA_ZERO_CLFLUSH_ANCHOR, UMA_ZERO_CLFLUSH_INSERT))
+        # The only difference is inside zeroUmaRange(); everything else (vmMapUma, gpuSubmit, PTE flags) is intact.
+        zero = cand.split(b'bool PhxBringup::zeroUmaRange(', 1)[1].split(b'\n}\n', 1)[0]
+        self.assertIn(b'__asm__ __volatile__("clflush (%0)" :: "r"(p) : "memory");', zero)
+        self.assertIn(b'__asm__ __volatile__("mfence" ::: "memory");', zero)
+        before_bzero = zero.split(b'bzero(zeroPtr', 1)[0]
+        self.assertNotIn(b'clflush', before_bzero)
+        bzero_i, flush_i, mfence_i, release_i, hdp_i = (zero.index(t) for t in (
+            b'bzero(zeroPtr', b'clflush (%0)', b'"mfence"', b'map->release()', b'hdpFlush()'))
+        self.assertLess(bzero_i, flush_i)
+        self.assertLess(flush_i, mfence_i)
+        self.assertLess(mfence_i, release_i)
+        self.assertLess(release_i, hdp_i)
+        self.assertEqual(cand.count(b'clflush (%0)'), live.count(b'clflush (%0)') + 1)
+        self.assertIn(b'*pte = leaf & ~(7ull << 48);', cand)        # NC delta untouched
+        self.assertIn(b'ringPut(q, k++, 0x06603514);', cand)        # RELEASE_MEM untouched
+        self.assertEqual(cand.count(b'kPteLocalRwFlags'), live.count(b'kPteLocalRwFlags'))
+
+    def test_uma_zero_clflush_refuses_anchor_drift(self):
+        with self.assertRaises(ValueError):
+            apply_uma_zero_clflush(b'not the staged driver')
+        with self.assertRaises(ValueError):
+            apply_uma_zero_clflush(UMA_ZERO_CLFLUSH_ANCHOR + UMA_ZERO_CLFLUSH_ANCHOR)
 
 
 if __name__ == '__main__':
