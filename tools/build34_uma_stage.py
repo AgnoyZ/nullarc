@@ -31,7 +31,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tools'))
-from upstream34_layout import bo_fence_retire, smu_pm, vcn_power
+from upstream34_layout import apu_mem_budgets, bo_fence_retire, smu_pm, vcn_power
 DRIVER_REL = 'src/phxbringup/PhxBringup.cpp'
 DRIVER_SHA256 = '81f45aa2e8166bc6ebed4106129bebebfd70f9b4bbea6dbe389be46263e3c699'
 
@@ -1446,7 +1446,8 @@ def sha256(data: bytes) -> str:
 
 def stage_driver(driver_bytes: bytes, with_vcn_power: bool = False,
                  *, with_uma_local_nc: bool = False, with_uma_zero_clflush: bool = False,
-                 with_bo_fence_retire: bool = False, with_smu_pm: bool = False) -> bytes:
+                 with_bo_fence_retire: bool = False, with_smu_pm: bool = False,
+                 with_apu_mem_budgets: bool = False) -> bytes:
     if type(driver_bytes) is not bytes or sha256(driver_bytes) != DRIVER_SHA256:
         raise ValueError('PhxBringup.cpp SHA-256 mismatch; expected exact build34 baseline')
     text = driver_bytes.decode('utf-8')
@@ -1471,6 +1472,11 @@ def stage_driver(driver_bytes: bytes, with_vcn_power: bool = False,
             text = smu_pm.candidate_driver(text).decode('utf-8')
         except ValueError as error:
             raise ValueError(f'SMU PM anchor drift in staged UMA driver: {error}') from None
+    if with_apu_mem_budgets:
+        try:
+            text = apu_mem_budgets.candidate_driver(text).decode('utf-8')
+        except ValueError as error:
+            raise ValueError(f'APU memory budget anchor drift in staged UMA driver: {error}') from None
     staged = text.encode('utf-8')
     if with_uma_local_nc:
         anchor = b'        *pte = leaf;\n        flushLine(pte);'
@@ -1526,7 +1532,8 @@ def stage_abi(abi_bytes: bytes, with_vcn_power: bool = False, with_smu_pm: bool 
 
 def build_candidate(sdk_path: Path, out_dir: Path, with_vcn_power: bool = False,
                     *, with_uma_local_nc: bool = False, with_uma_zero_clflush: bool = False,
-                    with_bo_fence_retire: bool = False, with_smu_pm: bool = False) -> Path:
+                    with_bo_fence_retire: bool = False, with_smu_pm: bool = False,
+                    with_apu_mem_budgets: bool = False) -> Path:
     if platform.system() != 'Darwin' or platform.machine() != 'x86_64':
         raise RuntimeError('Native kext build requires Intel macOS')
     out_dir = out_dir.resolve()
@@ -1551,7 +1558,8 @@ def build_candidate(sdk_path: Path, out_dir: Path, with_vcn_power: bool = False,
         (src_dir / 'PhxNativeABI.h').write_bytes(staged_abi)
     staged = stage_driver((phx_dir / 'PhxBringup.cpp').read_bytes(), with_vcn_power=with_vcn_power,
                           with_uma_local_nc=with_uma_local_nc, with_uma_zero_clflush=with_uma_zero_clflush,
-                          with_bo_fence_retire=with_bo_fence_retire, with_smu_pm=with_smu_pm)
+                          with_bo_fence_retire=with_bo_fence_retire, with_smu_pm=with_smu_pm,
+                          with_apu_mem_budgets=with_apu_mem_budgets)
     (src_dir / 'PhxBringup.cpp').write_bytes(staged)
 
     subprocess.run(['/bin/sh', str(src_dir / 'build.sh'), str(sdk_path.resolve())],
@@ -1580,12 +1588,16 @@ def main() -> int:
     parser.add_argument('--with-smu-pm', action='store_true',
                         help='Opt-in: SMU 13.0.4 telemetry and GFX clock policy, debug.phx_pm_* (upstream PR #14); '
                              'additive, clock gating off unless debug.phx_pm_cg asks for it')
+    parser.add_argument('--with-apu-mem-budgets', action='store_true',
+                        help='Opt-in: all-client wired-BO accounting and cap, debug.phx_mem_*, larger per-client pools '
+                             '(upstream PR #17); high-UMA pool BOs are not counted')
     args = parser.parse_args()
     kext = build_candidate(args.sdk, args.out, with_vcn_power=args.with_vcn_power,
                            with_uma_local_nc=args.with_uma_local_nc,
                            with_uma_zero_clflush=args.with_uma_zero_clflush,
                            with_bo_fence_retire=args.with_bo_fence_retire,
-                           with_smu_pm=args.with_smu_pm)
+                           with_smu_pm=args.with_smu_pm,
+                           with_apu_mem_budgets=args.with_apu_mem_budgets)
     exe = kext / 'Contents/MacOS/PhxBringup'
     print(f'staged PhxBringup.kext: {kext}')
     print(f'sha256: {sha256(exe.read_bytes())}')

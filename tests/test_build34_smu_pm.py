@@ -69,7 +69,7 @@ def method(source: str, signature: str) -> str:
 def functions(source: str):
     """{name: body} for every out-of-line function of the staged driver (Class::x, and the file-static pm* helpers)."""
     found = {}
-    for pattern, name_group in ((r'^(?:[A-Za-z_][\w:<>\*& ]*?\s)?(\w+)::(\w+)\([^;{]*?\)\s*(?:const\s*)?\{', 2),
+    for pattern, name_group in ((r'^(?:[A-Za-z_][\w:<>\*& ]*?[\s\*&])?(\w+)::(\w+)\([^;{]*?\)\s*(?:const\s*)?\{', 2),
                                 (r'^static [^\n(]*?\b(pm\w+)\([^;{]*?\)\s*\{', 1)):
         for m in re.finditer(pattern, source, re.M):
             if m.group(name_group) not in found:
