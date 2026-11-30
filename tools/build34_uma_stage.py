@@ -31,7 +31,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tools'))
-from upstream34_layout import bo_fence_retire, vcn_power
+from upstream34_layout import bo_fence_retire, smu_pm, vcn_power
 DRIVER_REL = 'src/phxbringup/PhxBringup.cpp'
 DRIVER_SHA256 = '81f45aa2e8166bc6ebed4106129bebebfd70f9b4bbea6dbe389be46263e3c699'
 
@@ -1446,7 +1446,7 @@ def sha256(data: bytes) -> str:
 
 def stage_driver(driver_bytes: bytes, with_vcn_power: bool = False,
                  *, with_uma_local_nc: bool = False, with_uma_zero_clflush: bool = False,
-                 with_bo_fence_retire: bool = False) -> bytes:
+                 with_bo_fence_retire: bool = False, with_smu_pm: bool = False) -> bytes:
     if type(driver_bytes) is not bytes or sha256(driver_bytes) != DRIVER_SHA256:
         raise ValueError('PhxBringup.cpp SHA-256 mismatch; expected exact build34 baseline')
     text = driver_bytes.decode('utf-8')
@@ -1466,6 +1466,11 @@ def stage_driver(driver_bytes: bytes, with_vcn_power: bool = False,
             text = bo_fence_retire.candidate_driver(text)
         except ValueError as error:
             raise ValueError(f'BO fence-retire anchor drift in staged UMA driver: {error}') from None
+    if with_smu_pm:
+        try:
+            text = smu_pm.candidate_driver(text).decode('utf-8')
+        except ValueError as error:
+            raise ValueError(f'SMU PM anchor drift in staged UMA driver: {error}') from None
     staged = text.encode('utf-8')
     if with_uma_local_nc:
         anchor = b'        *pte = leaf;\n        flushLine(pte);'
@@ -1511,13 +1516,17 @@ def apply_uma_zero_clflush(staged: bytes) -> bytes:
     return staged.replace(UMA_ZERO_CLFLUSH_ANCHOR, UMA_ZERO_CLFLUSH_INSERT, 1)
 
 
-def stage_abi(abi_bytes: bytes, with_vcn_power: bool = False) -> bytes:
-    return vcn_power.candidate_abi(abi_bytes) if with_vcn_power else abi_bytes
+def stage_abi(abi_bytes: bytes, with_vcn_power: bool = False, with_smu_pm: bool = False) -> bytes:
+    if with_vcn_power:
+        abi_bytes = vcn_power.candidate_abi(abi_bytes)
+    if with_smu_pm:
+        abi_bytes = smu_pm.candidate_abi(abi_bytes)
+    return abi_bytes
 
 
 def build_candidate(sdk_path: Path, out_dir: Path, with_vcn_power: bool = False,
                     *, with_uma_local_nc: bool = False, with_uma_zero_clflush: bool = False,
-                    with_bo_fence_retire: bool = False) -> Path:
+                    with_bo_fence_retire: bool = False, with_smu_pm: bool = False) -> Path:
     if platform.system() != 'Darwin' or platform.machine() != 'x86_64':
         raise RuntimeError('Native kext build requires Intel macOS')
     out_dir = out_dir.resolve()
@@ -1531,15 +1540,18 @@ def build_candidate(sdk_path: Path, out_dir: Path, with_vcn_power: bool = False,
     amd_dir = out_dir / 'src/amd'
     amd_dir.mkdir(parents=True, mode=0o700)
     shutil.copy2(ROOT / 'src/amd/phx_topology.h', amd_dir / 'phx_topology.h')
+    if with_smu_pm:
+        shutil.copy2(ROOT / 'src/amd/phx_smu_pm.h', amd_dir / 'phx_smu_pm.h')
     phx_dir = ROOT / 'src/phxbringup'
     for name in ('Info.plist', 'PhxNativeABI.h', 'PhxUmaPool.h', 'PhxTelemetry.h', 'kmod_info.c', 'build.sh'):
         shutil.copy2(phx_dir / name, src_dir / name)
-    if with_vcn_power:
-        staged_abi = stage_abi((phx_dir / 'PhxNativeABI.h').read_bytes(), with_vcn_power=True)
+    if with_vcn_power or with_smu_pm:
+        staged_abi = stage_abi((phx_dir / 'PhxNativeABI.h').read_bytes(), with_vcn_power=with_vcn_power,
+                              with_smu_pm=with_smu_pm)
         (src_dir / 'PhxNativeABI.h').write_bytes(staged_abi)
     staged = stage_driver((phx_dir / 'PhxBringup.cpp').read_bytes(), with_vcn_power=with_vcn_power,
                           with_uma_local_nc=with_uma_local_nc, with_uma_zero_clflush=with_uma_zero_clflush,
-                          with_bo_fence_retire=with_bo_fence_retire)
+                          with_bo_fence_retire=with_bo_fence_retire, with_smu_pm=with_smu_pm)
     (src_dir / 'PhxBringup.cpp').write_bytes(staged)
 
     subprocess.run(['/bin/sh', str(src_dir / 'build.sh'), str(sdk_path.resolve())],
@@ -1565,11 +1577,15 @@ def main() -> int:
     parser.add_argument('--with-bo-fence-retire', action='store_true',
                         help='Opt-in: hold a freed BO\'s backing until the GPU retires the client\'s last submission '
                              '(upstream PR #18), UMA-aware, composed on the staged driver')
+    parser.add_argument('--with-smu-pm', action='store_true',
+                        help='Opt-in: SMU 13.0.4 telemetry and GFX clock policy, debug.phx_pm_* (upstream PR #14); '
+                             'additive, clock gating off unless debug.phx_pm_cg asks for it')
     args = parser.parse_args()
     kext = build_candidate(args.sdk, args.out, with_vcn_power=args.with_vcn_power,
                            with_uma_local_nc=args.with_uma_local_nc,
                            with_uma_zero_clflush=args.with_uma_zero_clflush,
-                           with_bo_fence_retire=args.with_bo_fence_retire)
+                           with_bo_fence_retire=args.with_bo_fence_retire,
+                           with_smu_pm=args.with_smu_pm)
     exe = kext / 'Contents/MacOS/PhxBringup'
     print(f'staged PhxBringup.kext: {kext}')
     print(f'sha256: {sha256(exe.read_bytes())}')
