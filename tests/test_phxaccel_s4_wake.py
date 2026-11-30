@@ -135,7 +135,7 @@ class PhxFbWake(unittest.TestCase):
         gate = method(FB, '    static IOReturn wakeGated(OSObject *o, void *, void *, void *, void *) {')
         self.assertIn('me->pagingState = true;', gate)
         self.assertIn('wl->runAction(&PhxAMDFB::wakeGated, this);', FB)
-        self.assertIn('wakeupGate(e, false)', gate)   # wake the sleepers on fServerConnect, without broadcasting
+        self.assertIn('wakeupGate(e, false)', gate)   # oneThread = false: every sleeper on fServerConnect is woken
         self.assertIn('Gate::wake(wl, &me->fServerConnect);', gate)
         force = method(FB, '    void forceWake() {')
         # no work loop: the gate is still opened, and the DidWake / DidPowerOn pair is delivered either way
