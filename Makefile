@@ -166,6 +166,7 @@ test: $(TESTS)
 	python3 -B tests/test_build34_uma_observation.py
 	python3 -B tests/test_build34_uma_stage.py
 	python3 -B tests/test_build34_bo_fence_retire.py
+	python3 -B tests/test_sleeppolicy.py
 	python3 -B tests/test_bringup_failures.py
 	python3 -B tests/test_phxctl_cli.py
 	python3 -B tests/test_install_safety.py
