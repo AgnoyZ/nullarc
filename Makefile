@@ -29,7 +29,8 @@ TESTS = $(TEST_BIN_DIR)/test_rdna3_discovery_uma \
         $(TEST_BIN_DIR)/test_phx_telemetry \
         $(TEST_BIN_DIR)/test_build34_dcn_page_layout \
         $(TEST_BIN_DIR)/test_build34_dcn_flip_readback \
-        $(TEST_BIN_DIR)/test_nmplugin_video_decode_gate
+        $(TEST_BIN_DIR)/test_nmplugin_video_decode_gate \
+        $(TEST_BIN_DIR)/test_phx_smu_pm
 
 .PHONY: all test clean kext fixtures
 
@@ -40,6 +41,9 @@ $(TEST_BIN_DIR):
 
 $(TEST_BIN_DIR)/test_phx_topology: tests/test_phx_topology.cpp | $(TEST_BIN_DIR)
 	$(CXX) $(CXXFLAGS) $(INCLUDES) $^ -o $@
+
+$(TEST_BIN_DIR)/test_phx_smu_pm: tests/test_phx_smu_pm.cpp src/amd/phx_smu_pm.h | $(TEST_BIN_DIR)
+	$(CXX) $(CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all -Isrc/amd $< -o $@
 
 $(TEST_BIN_DIR)/test_phx_dcn_zerocopy: tests/test_phx_dcn_zerocopy.cpp src/phxaccel/accel/phx_dcn_zerocopy.h | $(TEST_BIN_DIR)
 	$(CXX) $(CXXFLAGS) $< -o $@
@@ -168,6 +172,7 @@ test: $(TESTS)
 	python3 -B tests/test_build34_bo_fence_retire.py
 	python3 -B tests/test_bringup_failures.py
 	python3 -B tests/test_phxctl_cli.py
+	python3 -B tests/test_phxctl_mesboot_idle.py
 	python3 -B tests/test_phxcppc.py
 	python3 -B tests/test_install_safety.py
 	python3 -B tests/test_phxgpu_restore.py
