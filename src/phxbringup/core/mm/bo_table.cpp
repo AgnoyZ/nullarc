@@ -1,0 +1,394 @@
+// SPDX-License-Identifier: MIT
+// bo_table.cpp — the BO table (blueprint §2.1.2): the live IOAccelPhxNativeClient's bos[]/maps[] and its
+// doBoCreate / doBoFree / doBoImportHost / doGemVa / ibCovered, decision for decision, on os_iface.
+//
+// Two things are deliberately different from the pinned kext, both invisible to userspace (ABI 1.12 is unchanged):
+//   * the free-slot search is O(1): a 64-word bitmap and __builtin_ctzll yield the LOWEST free slot, which is
+//     exactly the index the live `while (h < PHXN_MAX_BOS && bos[h].md) h++` loop produced, so userspace sees the
+//     same handle sequence (tests/core/test_pinned_parity.cpp checks 10^4 random operations for 100% identity);
+//   * every Bo carries a generation (BoHandle {slot, gen}); kernel-side holders of a handle resolve to nothing
+//     once the slot was released, instead of to whatever the slot now holds (the "BO handle 308 twice" class).
+//
+// Locking: lock_ (rank Client) is the live client lock. The GPU and UMA services are called under it exactly as
+// the live code called owner->; they take their own locks in the DAG's order. No blocking os call under lock_:
+// memory is allocated before the table is locked, freed after it is unlocked (the dance doBoFree() did by hand).
+#include "phx_mm.h"
+#include "mm/wired_budget.h"
+#include "mm/uma_pool.h"
+
+// free() defers to the zombie ring and reaps through it: both live in bo_fence_retire.cpp (bool BoTable::deferZombie,
+// void BoTable::reapLocked / reap / reapRetired / closeAll).
+
+namespace phx {
+namespace mm {
+
+namespace {
+constexpr uint32_t kWords = kMaxBos / 64;
+constexpr uint64_t kVaMask = (1ull << 48) - 1;
+inline bool vaCanonical(uint64_t va) {
+    // the live vaCanonical(): bits 63..47 all equal bit 47
+    const uint64_t top = va >> 47;
+    return top == 0 || top == 0x1FFFF;
+}
+inline uint64_t alignUp4k(uint64_t v) { return (v + 4095) & ~4095ull; }
+inline void zeroBytes(volatile uint8_t *p, uint64_t n) { for (uint64_t i = 0; i < n; i++) p[i] = 0; }   // bzero
+inline uint64_t min64(uint64_t a, uint64_t b) { return a < b ? a : b; }
+} // namespace
+
+BoTable::BoTable() : freeCount_(kMaxBos - 1), liveBos_(0), liveMaps_(0), nZombies_(0) {
+    for (uint32_t i = 0; i < kWords; i++) used_[i] = 0;
+    for (uint32_t i = 0; i < kMaxBos; i++) gen_[i] = 0;
+    used_[0] = 1;   // slot 0 is never handed out: handle 0 is the userspace "no handle", the live table starts at 1
+}
+
+Status BoTable::init(phx_os_ctx *os, uint64_t ownerId, WiredBudget *budget, UmaPool *uma, GpuMapper *gpu, uint32_t vmid,
+                     const Budgets &budgets) {
+    os_ = os; ownerId_ = ownerId; budget_ = budget; uma_ = uma; gpu_ = gpu; vmid_ = vmid; budgets_ = budgets;
+    lock_ = phx_os_mutex_alloc(os, "phx_client", PHX_OS_RANK_CLIENT);
+    return lock_ ? Status::Ok : Status::NoMemory;
+}
+
+void BoTable::destroy() {
+    if (lock_) { phx_os_mutex_free(lock_); lock_ = nullptr; }
+}
+
+// ---- the O(1) lowest-free slot --------------------------------------------------------------------------
+uint32_t BoTable::takeFreeSlotLocked() {
+    for (uint32_t w = 0; w < kWords; w++) {
+        const uint64_t free = ~used_[w];
+        if (!free) continue;
+        const uint32_t bit = static_cast<uint32_t>(__builtin_ctzll(free));
+        used_[w] |= 1ull << bit;
+        freeCount_--;
+        return w * 64 + bit;
+    }
+    return kMaxBos;
+}
+void BoTable::putFreeSlotLocked(uint32_t slot) {
+    if (slot >= kMaxBos) return;
+    used_[slot / 64] &= ~(1ull << (slot % 64));
+    freeCount_++;
+    gen_[slot] = (gen_[slot] + 1) & ((1u << kGenBits) - 1u);   // the next Bo in this slot is a different Bo
+}
+
+const Bo *BoTable::lookupUserspace(uint32_t userspaceHandle) const {
+    if (userspaceHandle == 0 || userspaceHandle >= kMaxBos) return nullptr;
+    return bos_[userspaceHandle].live() ? &bos_[userspaceHandle] : nullptr;
+}
+
+Bo *BoTable::lookup(BoHandle h) {
+    if (h.slot() >= kMaxBos || !bos_[h.slot()].live()) return nullptr;
+    return bos_[h.slot()].gen == h.gen() ? &bos_[h.slot()] : nullptr;
+}
+// The userspace handle is slot + 1 (the table indexes by slot, which is what the live code did with h).
+Bo *BoTable::lookupUserspace(uint32_t userspaceHandle) {
+    if (userspaceHandle == 0 || userspaceHandle >= kMaxBos) return nullptr;
+    return bos_[userspaceHandle].live() ? &bos_[userspaceHandle] : nullptr;
+}
+
+// ---- create ---------------------------------------------------------------------------------------------
+Status BoTable::create(const BoCreateIn &in, BoHandle *out, uint64_t *outSize, uint32_t *outDomain, uint32_t *outBits) {
+    uint64_t size = in.boSize;
+    if (size == 0) return Status::BadArgument;
+    size = alignUp4k(size);
+    uint64_t align = in.alignment;
+    if (align && ((align & (align - 1)) || align > (2ull << 20))) return Status::BadArgument;
+    if (align < 4096) align = 4096;
+    const uint64_t d = in.domains, f = in.domainFlags;
+    if (d == 0 || (d & ~(kDomainGtt | kDomainVram))) return Status::Unsupported;
+    if (f & (kCreateEncrypted | kCreateCpMqdGfx9 | kCreatePreemptible)) return Status::Unsupported;
+    const bool wantsHiUma = (d & kDomainVram) && (f & kCreateNoCpuAccess) && !(f & kCreateCpuAccessRequired);
+
+    lock();
+    reapLocked(false);   // what the GPU has retired comes back before a slot is looked for (#18)
+
+    // The live code takes the lowest free slot here and keeps it on every refusal below; so does this.
+    const uint32_t h = takeFreeSlotLocked();
+    if (h >= kMaxBos) {
+        if (budget_) budget_->refused(Refusal::Handles, "BO handle", size);
+        unlock();
+        return Status::NoResources;
+    }
+
+    if (wantsHiUma && uma_) {
+        // umaAlloc takes umaLock and zeroes through a WC window (a blocking alloc): NO lock held, as live.
+        unlock();
+        phx::uma::HighUmaAllocator::Allocation a{};
+        const Status r = uma_->alloc(ownerId_, size, align, &a);
+        lock();
+        if (r == Status::Ok) {
+            Bo &b = bos_[h];
+            b = Bo{};
+            b.backing = Backing::Uma; b.gen = gen_[h]; b.size = a.bytes; b.domain = 4;
+            b.bits = kPlacedHiPool | kPlacedZeroed;
+            b.uma.ownerId = ownerId_; b.uma.serial = a.serial; b.uma.offset = a.vramOffset; b.uma.slot = a.slot;
+            liveBos_++;
+            umaUsed_ += a.bytes;
+            *out = makeHandle(h, b.gen); *outSize = a.bytes; *outDomain = 4; *outBits = b.bits;
+            unlock();
+            return Status::Ok;
+        }
+    }
+
+    uint32_t domain, bits;
+    uint64_t *pool;
+    uint64_t poolCap;                 // the cap the chosen pool is settled against after the allocation
+    uint64_t effectiveGttCap = budgets_.gttCap;
+    if (d & kDomainVram) {
+        if (visUsed_ + size <= budgets_.visTotal) {
+            domain = 4; bits = kPlacedCpuMappable | kPlacedZeroed; pool = &visUsed_; poolCap = budgets_.visTotal;
+        } else if (wantsHiUma && hiUsed_ + size <= budgets_.hiTotal) {
+            domain = 4; bits = kPlacedHiPool | kPlacedZeroed; pool = &hiUsed_; poolCap = budgets_.hiTotal;
+        } else {
+            if (budget_) budget_->refused(wantsHiUma ? Refusal::Hi : Refusal::Vis,
+                                          wantsHiUma ? "VRAM (CPU-visible and wired high pools full)" : "CPU-visible VRAM", size);
+            putFreeSlotLocked(h);
+            unlock();
+            return Status::NoMemory;
+        }
+    } else {
+        uint64_t umaHiTotal = 0, umaHiFree = 0;
+        int umaMode = 0;
+        if (uma_ && uma_->queryHiPool(&umaHiTotal, &umaHiFree, &umaMode) && umaMode >= 2) effectiveGttCap = budgets_.umaFullGttCap;
+        if (size > budgets_.gttMaxBo || gttUsed_ + size > effectiveGttCap) {
+            if (budget_) budget_->refused(Refusal::Gtt, "GTT", size);
+            putFreeSlotLocked(h);
+            unlock();
+            return Status::NoMemory;
+        }
+        domain = 2; bits = kPlacedZeroed; pool = &gttUsed_; poolCap = effectiveGttCap;
+    }
+
+    // Charged once the BO is certain to be made (#17): the pool is chosen and a handle was found. The charge and
+    // the kernel allocation are outside the lock in this port; the pool counter is settled after the allocation,
+    // under the lock, and the pool is re-checked there (another creator may have filled it meanwhile).
+    const bool charged = !budget_ || budget_->charge(size);
+    if (!charged) {
+        putFreeSlotLocked(h);
+        unlock();
+        return Status::NoMemory;
+    }
+    unlock();
+    phx_os_mem *mem = nullptr;
+    if (phx_os_mem_alloc(os_, PHX_OS_MEM_SYS_PAGES, size, PHX_OS_PAGE_BYTES, &mem) != 0) {
+        if (budget_) { budget_->uncharge(size); budget_->refused(Refusal::Alloc, "kernel allocation", size); }
+        lock(); putFreeSlotLocked(h); unlock();
+        return Status::NoMemory;
+    }
+    lock();
+    if (*pool + size > poolCap) {
+        unlock();
+        phx_os_mem_free(os_, mem);
+        if (budget_) budget_->uncharge(size);
+        lock(); putFreeSlotLocked(h); unlock();
+        return Status::NoMemory;
+    }
+    struct phx_os_mem_info info;
+    if (phx_os_mem_info(os_, mem, 0, &info) != 0 || !info.kva) {
+        unlock();
+        phx_os_mem_free(os_, mem);
+        if (budget_) budget_->uncharge(size);
+        lock(); putFreeSlotLocked(h); unlock();
+        return Status::NoMemory;
+    }
+    zeroBytes(static_cast<volatile uint8_t *>(info.kva), size);
+    *pool += size;
+    Bo &b = bos_[h];
+    b = Bo{};
+    b.backing = Backing::Sys; b.gen = gen_[h]; b.size = size; b.domain = domain; b.bits = bits;
+    b.mem = mem; b.kva = static_cast<uint8_t *>(info.kva);
+    liveBos_++;
+    *out = makeHandle(h, b.gen); *outSize = size; *outDomain = domain; *outBits = bits;
+    unlock();
+    return Status::Ok;
+}
+
+// ---- import ---------------------------------------------------------------------------------------------
+Status BoTable::importHost(uint64_t userVa, uint64_t bytes, void *task, BoHandle *out) {
+    if (!userVa || !bytes || (userVa & 4095) || (bytes & 4095) || !task) return Status::BadArgument;
+    lock();
+    if (bytes > budgets_.hostMaxBo || hostUsed_ + bytes > budgets_.hostCap) {
+        if (budget_) budget_->refused(Refusal::Host, "host import", bytes);
+        unlock();
+        return Status::NoMemory;
+    }
+    const uint32_t h = takeFreeSlotLocked();
+    if (h >= kMaxBos) {
+        if (budget_) budget_->refused(Refusal::Handles, "BO handle (host import)", bytes);
+        unlock();
+        return Status::NoResources;
+    }
+    unlock();
+    if (budget_ && !budget_->charge(bytes)) { lock(); putFreeSlotLocked(h); unlock(); return Status::NoMemory; }
+    phx_os_mem *mem = nullptr;
+    if (phx_os_mem_import(os_, userVa, bytes, task, &mem) != 0) {
+        if (budget_) budget_->uncharge(bytes);
+        lock(); putFreeSlotLocked(h); unlock();
+        return Status::NoMemory;
+    }
+    lock();
+    hostUsed_ += bytes;
+    Bo &b = bos_[h];
+    b = Bo{};
+    b.backing = Backing::Host; b.gen = gen_[h]; b.size = bytes; b.domain = 2; b.bits = 0; b.mem = mem;
+    liveBos_++;
+    *out = makeHandle(h, b.gen);
+    unlock();
+    return Status::Ok;
+}
+
+// ---- release helpers ------------------------------------------------------------------------------------
+// NO lock held: frees memory / returns a UMA slot (umaFree may wait for the GPU).
+void BoTable::releaseBacking(Bo &b) {
+    if (b.backing == Backing::Uma) {
+        if (uma_) uma_->free(b.uma.ownerId, b.uma.slot, b.uma.serial, 0);
+    } else if (b.backing != Backing::None) {
+        phx_os_mem_free(os_, b.mem);     // the backend completes a host import before releasing it
+        if (budget_) budget_->uncharge(b.size);
+    }
+    b = Bo{};
+}
+
+void BoTable::unmapAllLocked(uint32_t userspaceHandle, Bo *b) {
+    for (uint32_t i = 0; i < kMaxMaps; i++) {
+        if (maps_[i].used && maps_[i].bo.slot() == userspaceHandle) {
+            // the live code: a UMA Bo's PTEs go only when the client has a VMID; an ordinary Bo's go always
+            if ((b && b->backing == Backing::Uma && vmid_ && gpu_) || (vmid_ && gpu_)) gpu_->unmap(vmid_, maps_[i].va, maps_[i].size);
+            maps_[i].used = false; liveMaps_--;
+        }
+    }
+}
+
+// ---- free -----------------------------------------------------------------------------------------------
+Status BoTable::free(uint32_t userspaceHandle, uint64_t lastSeq) {
+    lock();
+    Bo *b = lookupUserspace(userspaceHandle);
+    if (!b) { unlock(); return Status::NotFound; }
+    reapLocked(false);
+    unmapAllLocked(userspaceHandle, b);
+    if (b->backing == Backing::Uma) {
+        const uint64_t freedBytes = b->size;
+        umaUsed_ = umaUsed_ >= freedBytes ? umaUsed_ - freedBytes : 0;
+        // the slot is cleared before the lock is dropped: a concurrent free of this handle finds nothing
+        const Bo freed = *b;
+        *b = Bo{}; liveBos_--; putFreeSlotLocked(userspaceHandle);
+        if (gpuBusy(lastSeq)) {
+            if (deferZombie(freed, lastSeq)) { unlock(); return Status::Ok; }
+            // The list is full and the GPU is stuck: the tables no longer reach these pages (unmapAllLocked), so
+            // every zombie is released and so is this Bo. (The #18 patch released the zombies but dropped this
+            // last Bo on the floor: its IOMemoryDescriptor was never released, one leak per stuck-client free.
+            // The sim's leak counter caught the port reproducing it; test_zombie_retire pins the fix.)
+            reapLocked(true);
+            unlock();
+            releaseBacking(const_cast<Bo &>(freed));
+            return Status::Ok;
+        }
+        unlock();
+        if (uma_) uma_->free(freed.uma.ownerId, freed.uma.slot, freed.uma.serial, lastSeq);
+        return Status::Ok;
+    }
+    if (b->backing == Backing::Host) hostUsed_ -= b->size;
+    else if (b->domain == 2) gttUsed_ -= b->size;
+    else if (b->bits & kPlacedHiPool) hiUsed_ -= b->size;
+    else visUsed_ -= b->size;
+    const Bo freed = *b;
+    *b = Bo{}; liveBos_--; putFreeSlotLocked(userspaceHandle);
+    if (gpuBusy(lastSeq)) {
+        if (deferZombie(freed, lastSeq)) { unlock(); return Status::Ok; }
+        reapLocked(true);   // the list is full and the GPU is stuck: its tables no longer reach these pages
+        unlock();
+        releaseBacking(const_cast<Bo &>(freed));   // and this one too (see the UMA branch above)
+        return Status::Ok;
+    }
+    unlock();
+    releaseBacking(const_cast<Bo &>(freed));
+    return Status::Ok;
+}
+
+// ---- map / unmap ----------------------------------------------------------------------------------------
+Status BoTable::map(uint32_t userspaceHandle, uint64_t vaCanon, uint64_t off, uint64_t size, uint32_t flags, uint32_t op) {
+    if (userspaceHandle == 0 || (flags & kVmPagePrt)) return Status::Unsupported;
+    if (op == kVaOpClear || op == kVaOpReplace) return Status::Unsupported;
+    if (op != kVaOpMap && op != kVaOpUnmap) return Status::BadArgument;
+    lock();
+    Bo *b = lookupUserspace(userspaceHandle);
+    if (!b) { unlock(); return Status::NotFound; }
+    if (!vaCanonical(vaCanon)) { unlock(); return Status::BadArgument; }
+    const uint64_t va = vaCanon & kVaMask;
+    if (((vaCanon | off | size) & 4095) || size == 0) { unlock(); return Status::BadArgument; }
+    if (va < 0x10000 || va + size > (1ull << 48)) { unlock(); return Status::BadArgument; }
+    if (off + size > b->size) { unlock(); return Status::BadArgument; }
+
+    if (op == kVaOpMap) {
+        int freei = -1;
+        for (uint32_t i = 0; i < kMaxMaps; i++) {
+            if (!maps_[i].used) {
+                if (freei < 0) freei = static_cast<int>(i);
+                continue;
+            }
+            if (va < maps_[i].va + maps_[i].size && maps_[i].va < va + size) { unlock(); return Status::BadArgument; }
+        }
+        if (freei < 0) {
+            if (budget_) budget_->refused(Refusal::Maps, "GPU map slot", size);
+            unlock();
+            return Status::NoMemory;
+        }
+        Map &m = maps_[freei];
+        m = Map{}; m.used = true; m.bo = makeHandle(userspaceHandle, b->gen); m.va = va; m.size = size; m.off = off; m.flags = flags;
+        liveMaps_++;
+        if (gpu_ && gpu_->gpuReady()) {
+            bool r = false;
+            if (vmid_) {
+                if (b->backing == Backing::Uma)
+                    r = gpu_->mapUma(vmid_, va, b->uma.ownerId, b->uma.slot, b->uma.serial, off, size, (flags & (1u << 2)) != 0);
+                else
+                    r = gpu_->mapSys(vmid_, va, b->mem, off, size);
+            }
+            if (!r) { m.used = false; liveMaps_--; unlock(); return Status::NoResources; }
+        }
+        unlock();
+        return Status::Ok;
+    }
+    for (uint32_t i = 0; i < kMaxMaps; i++) {
+        if (maps_[i].used && maps_[i].bo.slot() == userspaceHandle && maps_[i].va == va && maps_[i].size == size) {
+            maps_[i].used = false; liveMaps_--;
+            if (vmid_ && gpu_) gpu_->unmap(vmid_, va, size);
+            unlock();
+            return Status::Ok;
+        }
+    }
+    unlock();
+    return Status::BadArgument;
+}
+
+bool BoTable::ibCovered(uint64_t vaCanon, uint64_t bytes) const {
+    uint64_t cur = vaCanon & kVaMask;
+    const uint64_t end = cur + bytes;
+    while (cur < end) {
+        bool ok = false;
+        for (uint32_t i = 0; i < kMaxMaps; i++) {
+            const Map &mp = maps_[i];
+            if (mp.used && (mp.flags & kVmPageExecutable) && cur >= mp.va && cur < mp.va + mp.size) {
+                // CP instruction fetch from the high UMA carve-out faults on Phoenix (live 2026-11-28): refuse it
+                const Bo *mapped = lookupUserspace(mp.bo.slot());
+                if (mapped && mapped->backing == Backing::Uma) return false;
+                cur = min64(mp.va + mp.size, end);
+                ok = true;
+                break;
+            }
+        }
+        if (!ok) return false;
+    }
+    return true;
+}
+
+Stats BoTable::stats() { lock(); Stats s = statsLocked(); unlock(); return s; }
+Stats BoTable::statsLocked() const {
+    Stats s;
+    s.visUsed = visUsed_; s.hiUsed = hiUsed_; s.gttUsed = gttUsed_; s.hostUsed = hostUsed_; s.umaUsed = umaUsed_;
+    s.liveBos = liveBos_; s.liveMaps = liveMaps_; s.zombies = nZombies_; s.freeSlots = freeCount_;
+    return s;
+}
+
+} // namespace phx::mm
+} // namespace phx
