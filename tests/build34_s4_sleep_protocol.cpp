@@ -134,12 +134,16 @@ void PhxBringup::submitWait(Submitter &who) {
     who.done = true;
     leftSubmits++;
 }
+// The staged tail is dropped in whole: it lets go of gpuLock itself (the first of its two sections), restores,
+// takes the lock again and releases. So the harness takes the lock at the top, as adoptQueue() does, and nothing
+// after: the tail ends with the lock free.
 void PhxBringup::adopt(uint32_t qi) {
     IOLockLock(gpuLock);
 //@INCLUDE:drop
     gq[qi].ready = true;      // stands for the queue fields the real adoptQueue writes here
 //@INCLUDE:release
-    IOLockUnlock(gpuLock);
+    assert(!gpuLock->held() && "adoptQueue() returned with gpuLock held");
+    assert(!umaLock->held() && "adoptQueue() returned with umaLock held");
 }
 //@INCLUDE:hangHead
     if (gpuLock) {
@@ -265,11 +269,17 @@ int main() {
     sleeps = 0;
     e.setPowerState(0, nullptr);
     assert(e.isSleeping && !e.suspended && sleeps == 0);
-    // ---- the high-UMA fault trip of the staged sleep entry is still made, under umaLock, released before the drain ----
+    // ---- a high-UMA pool at the sleep: no fault is tripped any more (the contents are saved instead). The save
+    // runs once the GPU is drained and held, after umaLock is out of the way, with no lock held across it ----
     PhxBringup u; driven = &u;
     u.umaActiveMode = 2; u.gSeq = 10; u.arm(5);
+    u.saves = 0; u.savesHeld = 0; u.savesSuspended = 0;
     u.setPowerState(0, nullptr);
-    assert(u.umaFaultTrips == 1 && u.retiredAtSleep == 10 && u.suspended && !u.umaLock->held());
+    assert(u.umaFaultTrips == 0 && "the sleep entry still trips the pool: nothing would be saved");
+    assert(u.retiredAtSleep == 10 && u.suspended && !u.umaLock->held() && !u.gpuLock->held());
+    assert(u.saves == 1 && "the save did not run");
+    assert(u.savesSuspended == 1 && "the save ran before the hold was published");
+    assert(u.savesHeld == 0 && "a lock was held across the save");
     // ---- the power change to wake says what is held and releases nothing itself ----
     u.setPowerState(1, nullptr);
     assert(!u.isSleeping && u.suspended);

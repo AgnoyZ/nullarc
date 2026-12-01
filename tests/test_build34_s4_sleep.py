@@ -15,6 +15,7 @@ is dropped whatever state it is in.
 from pathlib import Path
 import importlib.util
 import itertools
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -93,8 +94,8 @@ class ControlInvariance(unittest.TestCase):
 
     def test_flag_changes_every_recipe_and_keeps_the_other_features(self):
         driver = DRIVER.read_bytes()
-        markers = {b'*pte = leaf & ~(7ull << 48);': 'local_nc', b'clflush (%0)': 'zero_clflush',
-                   b'case PHX_PPSMC_PowerUpVcn:': 'vcn_power', b'reapZombies(true);': 'bo_fence_retire'}
+        markers = {b'*pte = leaf & ~(7ull << 48);': 'local_nc', b'case PHX_PPSMC_PowerUpVcn:': 'vcn_power',
+                   b'reapZombies(true);': 'bo_fence_retire'}
         for kwargs in recipes():
             with self.subTest(kwargs=kwargs):
                 plain = stage_driver(driver, **kwargs)
@@ -103,6 +104,13 @@ class ControlInvariance(unittest.TestCase):
                 # the S4 delta is additive: nothing that was there is gone, nothing absent appears
                 for marker, name in markers.items():
                     self.assertEqual(patched.count(marker), plain.count(marker), name)
+                # ...with the one exception this fork's part asks for: the restore writes the carve-out through a
+                # write-combining mapping, and a high-UMA leaf PTE is not snooped, so it must clflush what it wrote
+                # before the mapping goes. Exactly one more clflush loop, and no more: a second would be a stray
+                # cache flush somewhere on the sleep or wake path.
+                self.assertEqual(patched.count(b'clflush (%0)'), plain.count(b'clflush (%0)') + 1)
+                # ...and that one is in umaCopyRange(), nowhere else
+                self.assertEqual(method(patched.decode(), 'bool PhxBringup::umaCopyRange(').count('clflush (%0)'), 1)
                 # applied after the others, so its own text is identical whatever else is on
                 tail = patched[patched.index(b'    volatile bool suspended{false};'):]
                 self.assertIn(b'if (suspended)\n        return;', patched)
@@ -114,19 +122,21 @@ class AnchorDrift(unittest.TestCase):
         s4 = staged()
         with self.assertRaisesRegex(ValueError, 'anchor count 0 != 1'):
             s4_sleep.candidate_driver('not the staged driver')
-        # four anchors are rewritten (text is inserted inside their span), so they are gone from the patched text;
-        # the three insert-after ones begin with the anchor itself and are therefore still there, exactly once
-        rewritten = {s4_sleep.POWER_ANCHOR, s4_sleep.ADOPT_TAIL_ANCHOR, s4_sleep.RETIRED_ANCHOR, s4_sleep.HANG_ANCHOR}
-        self.assertEqual(len(rewritten), 4)
-        for anchor in (s4_sleep.DECL_ANCHOR, s4_sleep.POWER_ANCHOR, s4_sleep.ADOPT_HEAD_ANCHOR, s4_sleep.ADOPT_TAIL_ANCHOR,
-                       s4_sleep.RETIRED_ANCHOR, s4_sleep.SUBMIT_ANCHOR, s4_sleep.HANG_ANCHOR):
-            with self.subTest(anchor=anchor[:60]):
-                self.assertEqual(staged(False).count(anchor), 1)           # present exactly once before the patch
-                self.assertEqual(s4.count(anchor), 0 if anchor in rewritten else 1)
-                with self.assertRaises(ValueError):
-                    s4_sleep.candidate_driver(staged(False).replace(anchor, anchor + anchor, 1))
-                with self.assertRaises(ValueError):
-                    s4_sleep.candidate_driver(staged(False).replace(anchor, '', 1))
+        # Every anchor the module defines is covered, not a hand-kept list: one added later is tested the day it lands.
+        anchors = {name: getattr(s4_sleep, name) for name in dir(s4_sleep)
+                    if name.endswith('_ANCHOR') and isinstance(getattr(s4_sleep, name), str)}
+        self.assertGreaterEqual(len(anchors), 20)
+        plain = staged(False)
+        for name, anchor in sorted(anchors.items()):
+            with self.subTest(anchor=name):
+                self.assertEqual(plain.count(anchor), 1, 'present exactly once before the patch')
+                # still there exactly once (an insert-after or a rewritten span), or gone because it was replaced whole
+                self.assertIn(s4.count(anchor), (0, 1))
+                # drifted either way: doubled, or gone -- refused, never silently skipped
+                with self.assertRaisesRegex(ValueError, 'anchor count 2 != 1'):
+                    s4_sleep.candidate_driver(plain.replace(anchor, anchor + anchor, 1))
+                with self.assertRaisesRegex(ValueError, 'anchor count 0 != 1'):
+                    s4_sleep.candidate_driver(plain.replace(anchor, '', 1))
         # the transform refuses what it is not given: the baseline (no UMA staging) and the wrong base
         with self.assertRaises(ValueError):
             s4_sleep.candidate_driver(DRIVER.read_text())
@@ -151,32 +161,36 @@ class AnchorDrift(unittest.TestCase):
     def test_anchors_are_the_forks_not_upstreams(self):
         # the staged sleep entry carries the high-UMA fault trip, the staged hangCheck takes gpuLock first, and the
         # staged gpuSubmit has the telemetry pid: the patch is anchored on all three
-        self.assertIn('IOLockUnlock(umaLock);', s4_sleep.POWER_ANCHOR)      # the high-UMA block's lock, released
-        self.assertIn('IOLockUnlock(umaLock);', method(staged(False), 'IOReturn PhxBringup::setPowerState(')
-                      [:method(staged(False), 'IOReturn PhxBringup::setPowerState(').index('} else {')])
-        self.assertIn('umaPool.tripFault();', staged(False))
+        self.assertIn('umaPool.tripFault();', s4_sleep.POWER_ANCHOR)      # the whole function, trip included, is the anchor
+        self.assertIn('umaPool.tripFault();', staged(False))               # ...and it is what the fork stages today
         self.assertIn('for (GpuQueue &q : gq)\n            retireQueueLocked(q);', s4_sleep.HANG_ANCHOR)
         self.assertIn('uint64_t *seqOut, int32_t pid) {', s4_sleep.SUBMIT_ANCHOR)
 
 
 class SuspendHoldLockOrder(unittest.TestCase):
-    def test_set_power_state_drains_unlocked_then_holds_under_the_lock(self):
+    def test_set_power_state_drains_unlocked_then_holds_then_saves_unlocked(self):
         power = method(staged(), 'IOReturn PhxBringup::setPowerState(')
-        # the fork's high-UMA block is kept, whole, and runs first
-        self.assertIn('if (umaLock) {\n            IOLockLock(umaLock);\n            if (umaActiveMode != 0)\n'
-                      '                umaPool.tripFault();\n            IOLockUnlock(umaLock);\n        }', power)
-        uma_unlock = power.index('IOLockUnlock(umaLock);')
-        self.assertLess(uma_unlock, power.index('retiredAtSleep = gpuRetired();'))
-        # the drain loop (with its sleeps) runs BEFORE gpuLock is taken, and no umaLock is held by then
+        # The fork's high-UMA fault trip is NOT kept: a trip is permanent (allocate() refuses while faulted_), so with
+        # it every high-UMA allocation after a *successful* wake would fall back for good. The contents are saved
+        # instead; the trip is what a failed save does (umaFailClosed()).
+        self.assertNotIn('umaPool.tripFault()', power)
+        self.assertNotIn('IOLockLock(umaLock)', power)
+        # the drain loop (with its sleeps) runs BEFORE gpuLock is taken
         drain = power.index('for (int i = 0; i < 2000 && gpuRetired() < gSeq; i++)')
         gpu_lock = power.index('IOLockLock(gpuLock);')
-        self.assertLess(uma_unlock, drain)
         self.assertLess(drain, gpu_lock)
         self.assertIn('for (int i = 0; i < 2000 && gpuRetired() < gSeq; i++)\n                IOSleep(1);', power)
         # what runs under gpuLock: read, store, publish, unlock. No sleep, no second lock.
         under = power[gpu_lock:power.index('IOLockUnlock(gpuLock);')]
         self.assertEqual(under, 'IOLockLock(gpuLock);\n            retiredAtSleep = gpuRetired();\n'
                                 '            suspended = true;\n            ')
+        # the save is made once the GPU is held, and with no lock held: it allocates and copies, which sleep
+        save = power.index('umaSaveUma();')
+        self.assertLess(power.index('suspended = true;'), save)
+        self.assertLess(power.index('IOLockUnlock(gpuLock);'), save)
+        self.assertEqual(power[power.index('IOLockUnlock(gpuLock);') + len('IOLockUnlock(gpuLock);'):save]
+                         .count('IOLockLock('), 0)
+        self.assertNotIn('umaSaveUma();', power[power.index('} else {'):])   # only on the way to sleep
         # the hold is published only when the GPU was up, and only on the way to sleep
         self.assertIn('if (gpuLock && gpuReady()) {', power)
         wake = power[power.index('} else {'):]
@@ -237,39 +251,114 @@ class SuspendHoldLockOrder(unittest.TestCase):
         self.assertLess(submit.index('while (suspended)'), submit.index('const uint64_t start = mach_absolute_time();'))
         self.assertLess(submit.index('IOLockUnlock(gpuLock);'), submit.index('for (bool retried = false;;'))
 
-    def test_adopt_queue_drops_every_binding_and_releases_on_gfx_only(self):
+    def test_adopt_queue_drops_every_binding_restores_unlocked_then_releases_on_gfx_only(self):
         adopt = method(staged(), 'IOReturn PhxBringup::adoptQueue(')
-        lock = adopt.index('IOLockLock(gpuLock);')
-        unlock = adopt.index('IOLockUnlock(gpuLock);')
-        # everything the patch adds in adoptQueue is between those two
-        for text in ('vm[i].hw = 0; n++;', 'hwv[i].ctx = 0; hwv[i].lastSeq = 0;', 'IOLockWakeup(gpuLock, &resumeEvent, false);'):
+        first_lock = adopt.index('IOLockLock(gpuLock);')
+        first_unlock = adopt.index('IOLockUnlock(gpuLock);')
+        # the VMID drop sits in the first locked region
+        for text in ('vm[i].hw = 0; n++;', 'hwv[i].ctx = 0; hwv[i].lastSeq = 0;'):
             with self.subTest(text=text):
-                self.assertLess(lock, adopt.index(text))
-                self.assertGreater(unlock, adopt.index(text))
+                self.assertLess(first_lock, adopt.index(text))
+                self.assertGreater(first_unlock, adopt.index(text))
+        # The restore is not in it. gpuLock is released for the restore and taken again to publish: the copies and the
+        # mappings sleep, and no lock may be held across them. The gap is safe because `suspended` still parks every
+        # submitter, so nothing reaches the half-adopted queue.
+        self.assertEqual(adopt.count('IOLockLock(gpuLock);'), 2)
+        self.assertEqual(adopt.count('IOLockUnlock(gpuLock);'), 2)
+        restore = adopt.index('umaRestore();')
+        self.assertLess(first_unlock, restore)
+        self.assertLess(restore, adopt.index('IOLockLock(gpuLock);', first_lock + 1))
+        self.assertEqual(adopt[first_unlock:restore].count('IOLockLock('), 0)      # no lock of any kind held there
         # the VMID drop: compute queue only (adopted first), all contexts, all hardware VMIDs, values not trusted
         head = adopt[adopt.index('bzero(&q, sizeof(q));'):adopt.index('q.gfx = qi == 1;')]
         self.assertIn('if (qi == 0) {', head)
         self.assertIn('for (uint32_t i = 0; i < kMaxCtx; i++)\n            if (vm[i].hw) { vm[i].hw = 0; n++; }', head)
         self.assertIn('for (uint32_t i = 0; i < kNumUserVmids; i++) { hwv[i].ctx = 0; hwv[i].lastSeq = 0; }', head)
         self.assertNotIn('hwv[vm[i].hw', head)         # not one cleared through the other: an out-of-step binding goes too
-        # the release: gfx queue only (adopted last), after the queue is ready
-        tail = adopt[adopt.index('q.ready = true;'):unlock]
+        # the order: queue ready -> restore -> release. The data is back in the carve-out before a submission can run.
+        self.assertLess(adopt.index('q.ready = true;'), restore)
+        self.assertLess(restore, adopt.index('suspended = false;'))
+        # the release: gfx queue only (adopted last), under the retaken gpuLock
+        second_lock = adopt.index('IOLockLock(gpuLock);', first_lock + 1)
+        tail = adopt[second_lock:adopt.index('IOLockUnlock(gpuLock);', second_lock)]
         self.assertRegex(tail, r'if \(qi == 1 && suspended\) \{[^\n]*\n        suspended = false;\n'
                               r'        IOLockWakeup\(gpuLock, &resumeEvent, false\);')
-        self.assertLess(adopt.index('q.ready = true;'), adopt.index('IOLockWakeup('))
         self.assertEqual(adopt.count('IOLockWakeup('), 1)
+        # the deferred releases run once the hold has ended: umaFree() defers again while `suspended` is set, so
+        # they must not be attempted inside the locked region or before the release
+        self.assertLess(adopt.index('suspended = false;'), adopt.index('umaReleaseDeferred();'))
+        self.assertLess(adopt.index('IOLockWakeup('), adopt.index('umaReleaseDeferred();'))
         # the tables themselves are left alone: they are system memory and came back with the image
         self.assertNotIn('bzero(p,', adopt)
         self.assertNotIn('vmFlushTlb', adopt)
 
-    def test_high_uma_boundary_is_documented_and_not_claimed_fixed(self):
-        # the patch holds and resumes submissions; it does not preserve high-UMA BOs across the power-off
-        self.assertNotIn('umaPool', s4_sleep.ADOPT_HEAD_INSERT + s4_sleep.ADOPT_TAIL_INSERT + s4_sleep.POWER_INSERT)
-        self.assertIn('does NOT make high-UMA BOs safe', s4_sleep.__doc__)
+    def test_high_uma_save_and_restore_are_documented_as_offline_only(self):
+        # The patch carries the high-UMA pool across the power-off and fails closed. None of it has been run in a
+        # live S4 cycle, and neither the module nor the doc may say otherwise.
+        self.assertIn('This is offline-verified only', s4_sleep.__doc__)
         doc = (ROOT / 'docs/SLEEP.md').read_text()
-        self.assertIn('does not survive the power-off', doc)
-        self.assertIn('LOST, and nothing in the port re-creates them', doc)
         self.assertIn('Nothing here has been run on hardware', doc)
+        self.assertIn('offline-verified only', doc)
+        self.assertIn('not yet hardware-verified in a live S4 cycle', doc)
+        # the old boundary (the contents are lost and nothing re-creates them) is gone: that is no longer true
+        self.assertNotIn('LOST, and nothing in the port re-creates them', doc)
+        self.assertNotIn('does not survive the power-off', doc)
+        # the doc names every sysctl the patch registers, and the sysctl names in the doc exist in the staged driver
+        for name in ('phx_s4_uma_cap_mb', 'phx_s4_uma_saved_bos', 'phx_s4_uma_saved_bytes', 'phx_s4_uma_restored_bos',
+                     'phx_s4_uma_fails', 'phx_s4_abort'):
+            with self.subTest(sysctl=name):
+                self.assertIn(f'debug.{name}', doc)
+                self.assertIn(f'sysctl__debug_{name}', staged())
+
+    def test_every_sysctl_the_doc_names_in_the_checklist_exists(self):
+        # A checklist that tells the owner to read a sysctl that is not there wastes a hardware trial.
+        doc = (ROOT / 'docs/SLEEP.md').read_text()
+        checklist = doc[doc.index('## First hardware trial checklist'):]
+        s4 = staged()
+        import re
+        named = set(re.findall(r'debug\.(phx\w+)', checklist))       # the bare name, as the kext registers it
+        self.assertTrue(named)
+        # the driver's own sysctls, by what the kext registers
+        registered = set(re.findall(r'sysctl_register_oid\(&sysctl__debug_(phx_\w+)\);', s4))
+        # phxsleep_* is PhxSleepPolicy's and phxsleep_ecreg is not in this checklist; the accelerator's are
+        # phxfb_*/nvaccel_*, checked by tests/test_phxaccel_s4_wake.py against its source
+        for name in sorted(named):
+            with self.subTest(sysctl=name):
+                if name.startswith('phxsleep_'):
+                    self.assertIn(f'"{name}"', (ROOT / 'src/sleeppolicy/PhxSleepPolicy.cpp').read_text())
+                elif name.startswith(('phxfb_', 'nvaccel_')):
+                    # as the accelerator declares them: OID_AUTO, phxfb_zc_flips,
+                    source = ((ROOT / 'src/phxaccel/accel/phxfb.cpp').read_text()
+                              + (ROOT / 'src/phxaccel/accel/nvrm-accel.cpp').read_text())
+                    self.assertIn(f'OID_AUTO, {name},', source)
+                else:
+                    self.assertIn(name, registered)
+
+    def test_the_sysctls_are_registered_with_the_others_and_taken_away_in_stop(self):
+        s4 = staged()
+        names = ('phx_s4_uma_cap_mb', 'phx_s4_uma_saved_bos', 'phx_s4_uma_saved_bytes', 'phx_s4_uma_restored_bos',
+                 'phx_s4_uma_fails', 'phx_s4_abort')
+        # they are registered where the fork's own UMA counters are, and unregistered in stop(), in reverse
+        for name in names:
+            self.assertEqual(s4.count(f'sysctl_register_oid(&sysctl__debug_{name});'), 1, name)
+            self.assertEqual(s4.count(f'sysctl_unregister_oid(&sysctl__debug_{name});'), 1, name)
+        order = [s4.index(f'sysctl_unregister_oid(&sysctl__debug_{n});') for n in names]
+        self.assertEqual(order, sorted(order, reverse=True), 'unregistered in the reverse of the registration order')
+        # the cap is read-write and defaults to a bounded value; the counters are read-only; 0 disables the save
+        self.assertIn('static int gS4UmaCapMb = 2048;', s4)
+        self.assertIn('SYSCTL_INT(_debug, OID_AUTO, phx_s4_uma_cap_mb, CTLFLAG_RW | CTLFLAG_LOCKED, &gS4UmaCapMb, 0,',
+                      s4)
+        for name in names[1:5]:
+            self.assertIn(f'SYSCTL_QUAD(_debug, OID_AUTO, {name}, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gS4', s4)
+        self.assertIn('CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0, sysctl_s4_abort, "I"', s4)
+        # 0 = fail closed: no cap, nothing is saved and the pool is tripped
+        self.assertIn('const uint64_t cap = capMb > 0 ? static_cast<uint64_t>(capMb) << 20 : 0;', s4)
+        # the mirror table is taken at start (never at the sleep) and freed in stop(), after the copies
+        self.assertEqual(s4.count('s4Slots = static_cast<S4UmaSlot *>(IOMallocZero(sizeof(S4UmaSlot) * kS4UmaMaxSlots));'), 1)
+        stop = method(s4, 'void PhxBringup::stop(IOService *provider) {')
+        self.assertLess(stop.index('umaDropBackups();'), stop.index('IOLockFree(umaLock);'))
+        self.assertLess(stop.index('IOLockFree(umaLock);'), stop.index('IOFree(s4Slots, sizeof(S4UmaSlot) * kS4UmaMaxSlots);'))
+        self.assertIn('gPhxSelf = nullptr;', stop[:stop.index('umaDropBackups();')])   # nothing reaches a going object
 
 
 class SuspendResumeProtocol(unittest.TestCase):
@@ -307,6 +396,17 @@ struct PhxBringup {
     int umaActiveMode{0};
     int umaFaultTrips = 0;
     struct { PhxBringup *owner; void tripFault() { owner->umaFaultTrips++; } } umaPool{this};
+    // The save, counted: this harness runs the hold/resume protocol and the sleep entry; what the save copies is
+    // the high-UMA harness's (tests/build34_s4_sleep_uma.cpp, the real bodies). Here it stands in, and records
+    // the state it was called in.
+    int saves = 0, savesHeld = 0, savesSuspended = 0;
+    void umaSaveUma() {
+        saves++;
+        if (gpuLock->held() || umaLock->held()) savesHeld++;
+        if (suspended) savesSuspended++;
+    }
+    void umaRestore() {}
+    void umaReleaseDeferred() {}
     IOLock *gpuLock{&gpuLockStorage};
     bool ready{true};
     bool advanceOnSleep = true;
@@ -345,7 +445,10 @@ struct PhxBringup {
         wait_block = submit[submit.index('    if (suspended) {'):submit.index('    // doSubmit retains')]
         adopt = method(s4, 'IOReturn PhxBringup::adoptQueue(')
         drop = adopt[adopt.index('    if (qi == 0) {'):adopt.index('    q.gfx = qi == 1;')]
-        release = adopt[adopt.index('    if (qi == 1 && suspended) {'):adopt.index('    IOLockUnlock(gpuLock);\n    IOLog("PhxBringup: adopted')]
+        # the tail of adoptQueue(): the queue ready, gpuLock let go, the restore, gpuLock taken again, the
+        # release, gpuLock let go, the deferred releases. Two lock sections: what runs between them runs unlocked.
+        ready = adopt.index('    q.ready = true;\n')
+        release = adopt[adopt.index('    IOLockUnlock(gpuLock);', ready):adopt.index('    IOLog("PhxBringup: adopted')]
         hang = method(s4, 'void PhxBringup::hangCheck() {')
         hang_head = hang[:hang.index('    const int limitMs = gHangMs;')]   # the guard and the retire pass
         self.assertTrue(hang_head.startswith('void PhxBringup::hangCheck() {\n    if (suspended)\n        return;'))
@@ -377,6 +480,114 @@ struct PhxBringup {
         for signature in ('    if (suspended) {', '    if (qi == 0) {', '    if (qi == 1 && suspended) {'):
             self.assertNotIn(signature, plain)
 
+
+
+class HighUmaSaveRestore(unittest.TestCase):
+    """The real save/restore bodies, the real pool and the real umaAlloc()/umaFree()/umaQuarantine(), run under
+    ASan+UBSan against a simulated carve-out (wiped between the sleep and the wake) and a simulated CPU cache
+    (tests/build34_s4_sleep_uma.cpp says what the model does and does not catch)."""
+
+    SCENARIOS = ('roundtrip', 'cap', 'oom', 'mapfail', 'restorerestorefail', 'failclosed', 'abort',
+                 'freesuspended', 'allocsuspended', 'twice', 'orphan', 'race')
+
+    @staticmethod
+    def _pieces():
+        s4 = staged()
+        alloc = method(s4, 'bool PhxBringup::umaAlloc(')
+        free = method(s4, 'void PhxBringup::umaFree(')
+        quarantine = method(s4, 'void PhxBringup::umaQuarantine(')
+        i = s4.index('    struct S4UmaSlot {')
+        j = s4.index('public:\n    void umaAbort();')
+        members = s4[i:j] + 'public:\n    void umaAbort();\n};\n'
+        decls = ''
+        for sig in ('bool umaAlloc(', 'void umaFree(', 'void umaQuarantine('):
+            k = s4.index('    ' + sig)
+            decls += s4[k:s4.index(';', k) + 1] + '\n'
+        bodies = (ROOT / 'tools/upstream34_layout/s4_sleep_uma.cpp').read_text()
+        return dict(alloc=alloc, free=free, quarantine=quarantine, members=members, decls=decls, bodies=bodies)
+
+    # the three instructions and the copy, which ASan intercepts: replaced by the model, each after its count is known
+    SUBSTITUTIONS = (
+        ('__asm__ __volatile__("clflush (%0)" :: "r"(p) : "memory")', 's4Clflush(p)'),
+        ('__asm__ __volatile__("mfence" ::: "memory")', 's4Mfence()'),
+        ('__asm__ __volatile__("sfence" ::: "memory")', 's4Sfence()'),
+        ('bcopy(', 's4Bcopy('),
+    )
+
+    def _build(self, pieces=None, **replace):
+        pieces = dict(pieces or self._pieces())
+        pieces.update(replace)
+        harness = (ROOT / 'tests/build34_s4_sleep_uma.cpp').read_text()
+        for marker, text in (('decls', pieces['decls']), ('members', pieces['members']),
+                             ('bodies', pieces['alloc'] + pieces['bodies'] + pieces['quarantine'] + pieces['free'])):
+            self.assertEqual(harness.count(f'//@INCLUDE:{marker}'), 1, marker)
+            harness = harness.replace(f'//@INCLUDE:{marker}', text)
+        for old, new in self.SUBSTITUTIONS:
+            harness = harness.replace(old, new)
+        self.assertNotIn('__asm__', harness, 'an instruction the model does not stand for')
+        self.assertNotIn('//@INCLUDE:', harness)
+        temp = tempfile.mkdtemp(prefix='s4uma.')
+        self.addCleanup(shutil.rmtree, temp, True)
+        path, binary = Path(temp) / 'test.cpp', Path(temp) / 'test'
+        path.write_text(harness)
+        shutil.copyfile(ROOT / 'src/phxbringup/PhxUmaPool.h', Path(temp) / 'PhxUmaPool.h')
+        built = subprocess.run(['clang++', '-std=c++17', '-O1', '-g', '-pthread', '-fsanitize=address,undefined',
+                                '-fno-sanitize-recover=all', str(path), '-o', str(binary)], capture_output=True, text=True)
+        self.assertEqual(built.returncode, 0, built.stderr)
+        return binary
+
+    def _run(self, binary, scenario):
+        ran = subprocess.run([str(binary), scenario], capture_output=True, text=True, timeout=180)
+        self.assertEqual(ran.returncode, 0, f'{scenario}: {(ran.stdout + ran.stderr)[-1500:]}')
+        self.assertEqual(ran.stdout, 'ok\n')
+        return ran
+
+    def test_every_scenario_on_the_real_bodies(self):
+        # one build (about 45 s under the sanitizers), every scenario against it
+        binary = self._build()
+        for scenario in self.SCENARIOS:
+            with self.subTest(scenario=scenario):
+                self._run(binary, scenario)
+
+    # ---- mutations: each one must fail a scenario, and each asserts that it took ----
+    FLUSH_LOOP = ('            for (uintptr_t p = reinterpret_cast<uintptr_t>(va); p < reinterpret_cast<uintptr_t>(va + n); p += 64)\n'
+                  '                __asm__ __volatile__("clflush (%0)" :: "r"(p) : "memory");\n')
+    FENCES = ('            __asm__ __volatile__("mfence" ::: "memory");\n'
+              '            __asm__ __volatile__("sfence" ::: "memory");\n')
+    RELEASE = '        map->release();\n        if (!toBuffer)\n            hdpFlush();\n'
+    MUTATIONS = (
+        # name, which piece, old, new, scenarios that must fail
+        ('no-clflush-loop', 'bodies', FLUSH_LOOP, '', ('roundtrip',)),
+        ('clflush-after-release', 'bodies', RELEASE,
+         '        if (!toBuffer)\n            hdpFlush();\n' + FLUSH_LOOP + '        map->release();\n', ('roundtrip',)),
+        ('alloc-ignores-suspended', 'alloc', 'const bool ok = !suspended && s4Slots &&', 'const bool ok = s4Slots &&',
+         ('allocsuspended',)),
+        ('free-ignores-suspended', 'free',
+         '    if (suspended) {\n        s4SlotMarkFreeing(ownerId, slot, serial);\n        return;\n    }\n', '',
+         ('freesuspended',)),
+        ('no-fail-closed-trip', 'bodies', '    umaPool.tripFault();\n    window = umaPool.window();',
+         '    window = umaPool.window();', ('failclosed',)),
+        ('no-fail-closed-ptes', 'bodies', '                            table[i] = 0;\n                            flushLine(&table[i]);\n',
+         '', ('failclosed',)),
+        ('clflush-before-copy', 'bodies', FLUSH_LOOP, '', ('roundtrip',)),      # then the loop is put back before the copy
+    )
+
+    def test_mutations_are_caught(self):
+        pieces = self._pieces()
+        for name, which, old, new, must_fail in self.MUTATIONS:
+            with self.subTest(mutation=name):
+                self.assertEqual(pieces[which].count(old), 1, f'{name}: its pattern does not match once')
+                text = pieces[which].replace(old, new)
+                if name == 'clflush-before-copy':
+                    at = '            bcopy(buf + off, va, static_cast<size_t>(n));\n'
+                    self.assertEqual(text.count(at), 1)
+                    text = text.replace(at, self.FLUSH_LOOP + at)
+                self.assertNotEqual(text, pieces[which])
+                binary = self._build(pieces, **{which: text})
+                for scenario in must_fail:
+                    ran = subprocess.run([str(binary), scenario], capture_output=True, text=True, timeout=180)
+                    self.assertNotEqual(ran.returncode, 0, f'{name}: {scenario} still passes')
+                    self.assertIn('check failed', ran.stderr, f'{name}: {scenario} failed for another reason')
 
 
 if __name__ == '__main__':

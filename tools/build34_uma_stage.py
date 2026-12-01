@@ -1571,8 +1571,10 @@ def main() -> int:
                         help='Opt-in: hold a freed BO\'s backing until the GPU retires the client\'s last submission '
                              '(upstream PR #18), UMA-aware, composed on the staged driver')
     parser.add_argument('--with-s4-sleep', action='store_true',
-                        help='Opt-in: hold GPU submissions from a system sleep until the queues are adopted again after '
-                             'the wake, and drop stale VMID bindings (upstream PR #20); does not preserve high-UMA BOs')
+                        help='Opt-in, offline-verified only: hold GPU submissions from a system sleep until the queues '
+                             'are adopted again after the wake, drop stale VMID bindings (upstream PR #20), and carry the '
+                             'high-UMA pool\'s contents across the power-off in system RAM (fail-closed: a save or '
+                             'restore that cannot complete trips the pool)')
     args = parser.parse_args()
     kext = build_candidate(args.sdk, args.out, with_vcn_power=args.with_vcn_power,
                            with_uma_local_nc=args.with_uma_local_nc,
