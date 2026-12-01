@@ -622,3 +622,31 @@ CORE_SIM       := $(CORE_DIR)/backend_sim.cpp $(wildcard $(CORE_DIR)/mm/*.cpp)
 check-arch:
 	@test -n "$(KERNEL_SDK)" || (echo "Set KERNEL_SDK to the reviewed SDK checkout"; exit 2)
 	python3 -B tools/check_core_arch.py --kernel-sdk "$(KERNEL_SDK)"
+
+# G4: build.sh's kernel flags plus the core's frame cap, then a real kext link and the import audit.
+CORE_KERNEL_OBJS := $(CORE_DIR)/mm/bo_table.cpp $(CORE_DIR)/mm/bo_fence_retire.cpp $(CORE_DIR)/mm/uma_pool.cpp \
+                    $(CORE_DIR)/mm/wired_budget.cpp $(CORE_DIR)/mm/s4_save_restore.cpp $(CORE_DIR)/backend_iokit.cpp
+CORE_KEXT_DIR    := build/core-kext
+CORE_KEXT_CXXFLAGS := -arch x86_64 -mmacosx-version-min=11.0 -mkernel -fno-builtin -fno-common -nostdinc \
+    -I$(KERNEL_SDK)/Headers -I$(CORE_DIR) -DKERNEL -DKERNEL_PRIVATE -DDRIVER_PRIVATE -DAPPLE -DNeXT -Os \
+    -Wall -std=c++17 -fapple-kext -fno-rtti -fno-exceptions -Wextra -Werror -Wframe-larger-than=1024 \
+    -Werror=atomic-memory-ordering
+
+.PHONY: kext-v2-compile
+kext-v2-compile:
+	@test -n "$(KERNEL_SDK)" || (echo "Set KERNEL_SDK to the reviewed SDK checkout"; exit 2)
+	rm -rf $(CORE_KEXT_DIR) && mkdir -p $(CORE_KEXT_DIR)
+	clang -x c -arch x86_64 -mmacosx-version-min=11.0 -mkernel -fno-builtin -fno-common -nostdinc \
+    -I$(KERNEL_SDK)/Headers -DKERNEL -DKERNEL_PRIVATE -DDRIVER_PRIVATE -DAPPLE -DNeXT -Os -Wall \
+    -c src/phxbringup/kmod_info.c -o $(CORE_KEXT_DIR)/kmod_info.o
+	set -e; for src in $(CORE_KERNEL_OBJS); do \
+    obj=$(CORE_KEXT_DIR)/$$(basename $$src .cpp).o; \
+    echo "CC  $$src"; \
+    clang++ $(CORE_KEXT_CXXFLAGS) -c $$src -o $$obj; \
+  done
+	clang++ -arch x86_64 -mmacosx-version-min=11.0 -nostdlib -Xlinker -kext \
+    -L$(KERNEL_SDK)/Library/x86_64 -lkmod -lcc_kext $(CORE_KEXT_DIR)/kmod_info.o \
+    $(addprefix $(CORE_KEXT_DIR)/,$(notdir $(CORE_KERNEL_OBJS:.cpp=.o))) -o $(CORE_KEXT_DIR)/core_v2
+	@echo "---- audit: the pure core reaches the OS only through phx_os_*; every backend import is one the live kext imports (or is named and justified); no C++ runtime / STL; every frame <= 1024 B"
+	@python3 -B tools/check_core_arch.py --audit-kext $(CORE_KEXT_DIR) --kernel-sdk "$(KERNEL_SDK)"
+	@echo "kext-v2-compile: OK ($(CORE_KEXT_DIR)/core_v2)"
