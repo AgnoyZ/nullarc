@@ -596,3 +596,29 @@ build-build34-map-candidate:
 	python3 -B tests/test_phx_vcn40_tool.py
 	python3 -B tests/test_upstream34_vcn_power.py
 	python3 -B tests/test_build34_vcn_power_trial.py
+
+# ---- phx_core: the NVRM-style core over the phx_os_* contract (gate targets; append-only) --------------------
+# src/phxbringup/core is pure C++17 with no IOKit outside backend_iokit.cpp. The pinned PhxBringup.cpp is never
+# touched: the core is built and tested beside it. The targets below are offline (no kext is loaded, nothing is
+# installed) and are NOT part of `all` / `test`.
+#
+#   make check-arch         G1: the architecture rules (tools/check_core_arch.py) -- needs KERNEL_SDK for R7 / R8
+#
+# KERNEL_SDK is the reviewed kernel SDK checkout (the same variable build.sh and the staging tools take).
+
+CORE_DIR       := src/phxbringup/core
+CORE_TEST_DIR  := tests/core
+CORE_BIN_DIR   := build/core
+SDKROOT_PATH   := $(shell xcrun --show-sdk-path 2>/dev/null)
+CORE_LIBCXX    := $(SDKROOT_PATH)/usr/include/c++/v1
+
+# The core/mm tests: no RTTI, no exceptions, the sim backend, and the SDK's libc++ headers by -isystem so the
+# core's own -nostdinc++ discipline is not confused with the tests' (the tests are ordinary C++ and may use std::).
+CORE_CXXFLAGS := -std=c++17 -fno-rtti -fno-exceptions -Wall -Wextra -Werror -DPHX_OS_SIM \
+                 -isystem $(CORE_LIBCXX) -I$(CORE_TEST_DIR) -I$(CORE_DIR) -Isrc/phxbringup
+CORE_SIM       := $(CORE_DIR)/backend_sim.cpp $(wildcard $(CORE_DIR)/mm/*.cpp)
+
+.PHONY: check-arch
+check-arch:
+	@test -n "$(KERNEL_SDK)" || (echo "Set KERNEL_SDK to the reviewed SDK checkout"; exit 2)
+	python3 -B tools/check_core_arch.py --kernel-sdk "$(KERNEL_SDK)"
