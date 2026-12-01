@@ -1438,9 +1438,21 @@ static void nvmtl_stitch_dump(const char *what, NSString *dag, NSArray *fns, id 
 // XProtect's remediators and Photos' analysis ran them in the background and took WindowServer down with them
 // (2026-10-21, 2026-10-22). Their libraries are refused here, so those frameworks run the networks on the CPU.
 // NVMTL_ALLOW_NN=1 lets them through, for debugging the hang.
+// NVMTL_NN_PROBE=1 lets them through for ONE process only: the nnprobe diagnostic tool (tools/mtlprobe/nnprobe.m),
+// which dispatches a single kernel into buffers it allocated itself, with a bounded wait. Both conditions must hold -
+// the variable, and that this process is nnprobe - so the variable set in the environment of Preview, qlmanage or
+// any other program changes nothing for it.
 static BOOL nvmtl_nn_library(NSString *path) {
     static int allow = -1;
-    if (allow < 0) { const char *e = getenv("NVMTL_ALLOW_NN"); allow = e && e[0] == '1'; }
+    if (allow < 0) {
+        const char *e = getenv("NVMTL_ALLOW_NN"); allow = e && e[0] == '1';
+        if (!allow) {
+            const char *p = getenv("NVMTL_NN_PROBE");
+            static const char *probe = "nnprobe";
+            allow = p && p[0] == '1' && strcmp(getprogname(), probe) == 0;
+            if (allow) nvlog("library: NVMTL_NN_PROBE=1 in nnprobe - neural-network libraries are NOT refused in this process");
+        }
+    }
     if (allow || !path) return NO;
     if (![path containsString:@"/Espresso.framework/"] && ![path containsString:@"/MPSNeuralNetwork.framework/"]) return NO;
     static int said; if (!said++) nvlog("library: %s refused - neural-network kernels hang this GPU, the framework runs them on the CPU", path.UTF8String);
