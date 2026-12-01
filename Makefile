@@ -597,12 +597,16 @@ build-build34-map-candidate:
 	python3 -B tests/test_upstream34_vcn_power.py
 	python3 -B tests/test_build34_vcn_power_trial.py
 
-# ---- phx_core: the NVRM-style core over the phx_os_* contract (gate targets; append-only) --------------------
+# ---- phx_core: the NVRM-style core over the phx_os_* contract (gate targets; append-only) --------------------------
 # src/phxbringup/core is pure C++17 with no IOKit outside backend_iokit.cpp. The pinned PhxBringup.cpp is never
 # touched: the core is built and tested beside it. The targets below are offline (no kext is loaded, nothing is
 # installed) and are NOT part of `all` / `test`.
 #
 #   make check-arch         G1: the architecture rules (tools/check_core_arch.py) -- needs KERNEL_SDK for R7 / R8
+#   make test-core          G2: tests/core under ASan + UBSan (leaks: the sim's own counter; LSan is unsupported on macOS)
+#   make test-core-tsan     G3: tests/core/tsan_* under ThreadSanitizer (0 races)
+#   make kext-v2-compile    G4: core/mm + backend_iokit under build.sh's kernel flags, linked as a kext; imports audited
+#                           against the LIVE kext's import table (380 symbols), frames measured, no C++ runtime / STL
 #
 # KERNEL_SDK is the reviewed kernel SDK checkout (the same variable build.sh and the staging tools take).
 
@@ -612,18 +616,52 @@ CORE_BIN_DIR   := build/core
 SDKROOT_PATH   := $(shell xcrun --show-sdk-path 2>/dev/null)
 CORE_LIBCXX    := $(SDKROOT_PATH)/usr/include/c++/v1
 
-# The core/mm tests: no RTTI, no exceptions, the sim backend, and the SDK's libc++ headers by -isystem so the
-# core's own -nostdinc++ discipline is not confused with the tests' (the tests are ordinary C++ and may use std::).
+# G2 / G3: no RTTI, no exceptions, the sim backend, and the SDK's libc++ headers by -isystem so the core's own
+# -nostdinc++ discipline is not confused with the tests' (the tests are ordinary C++ and may use std::).
 CORE_CXXFLAGS := -std=c++17 -fno-rtti -fno-exceptions -Wall -Wextra -Werror -DPHX_OS_SIM \
                  -isystem $(CORE_LIBCXX) -I$(CORE_TEST_DIR) -I$(CORE_DIR) -Isrc/phxbringup
 CORE_SIM       := $(CORE_DIR)/backend_sim.cpp $(wildcard $(CORE_DIR)/mm/*.cpp)
+
+CORE_UNIT_TESTS := test_os_iface_sim test_bo_table test_uma_pool test_zombie_retire \
+                   test_s4_save_restore test_budgets test_lock_order test_pinned_parity
+CORE_TSAN_TESTS := tsan_bo_churn tsan_uma_churn
+
+# G6: the pinned driver's doBoCreate / doBoFree / doGemVa, sliced verbatim from the UMA-STAGED source (what the
+# live kext runs, made by tools/build34_uma_stage.py from the pinned file), for test_pinned_parity.
+# The slice is written by tools/check_core_arch.py --write-pinned-slice.
+$(CORE_BIN_DIR)/pinned_slice_body.inc: src/phxbringup/PhxBringup.cpp tools/build34_uma_stage.py \
+                                              tools/check_core_arch.py | $(CORE_BIN_DIR)
+	python3 -B tools/check_core_arch.py --write-pinned-slice $@
+
+$(CORE_BIN_DIR)/test_pinned_parity: tests/core/test_pinned_parity.cpp $(CORE_SIM) tests/core/harness.h \
+                                    $(wildcard $(CORE_DIR)/*.h) $(CORE_BIN_DIR)/pinned_slice_body.inc | $(CORE_BIN_DIR)
+	$(CXX) $(CORE_CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all -O1 -g $< $(CORE_SIM) -lpthread -o $@
+
+$(CORE_BIN_DIR)/test_%: tests/core/test_%.cpp $(CORE_SIM) tests/core/harness.h $(wildcard $(CORE_DIR)/*.h) $(wildcard $(CORE_DIR)/mm/*.h) | $(CORE_BIN_DIR)
+	$(CXX) $(CORE_CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all -O1 -g $< $(CORE_SIM) -lpthread -o $@
+
+$(CORE_BIN_DIR)/tsan_%: tests/core/tsan_%.cpp $(CORE_SIM) tests/core/harness.h $(wildcard $(CORE_DIR)/*.h) $(wildcard $(CORE_DIR)/mm/*.h) | $(CORE_BIN_DIR)
+	$(CXX) $(CORE_CXXFLAGS) -fsanitize=thread -O1 -g $< $(CORE_SIM) -lpthread -o $@
+
+$(CORE_BIN_DIR):
+	mkdir -p $@
 
 .PHONY: check-arch
 check-arch:
 	@test -n "$(KERNEL_SDK)" || (echo "Set KERNEL_SDK to the reviewed SDK checkout"; exit 2)
 	python3 -B tools/check_core_arch.py --kernel-sdk "$(KERNEL_SDK)"
 
-# G4: build.sh's kernel flags plus the core's frame cap, then a real kext link and the import audit.
+.PHONY: test-core
+test-core: $(addprefix $(CORE_BIN_DIR)/,$(CORE_UNIT_TESTS))
+	@for t in $(CORE_UNIT_TESTS); do ASAN_OPTIONS=detect_leaks=0 $(CORE_BIN_DIR)/$$t || exit 1; done
+	@echo "test-core: OK ($(words $(CORE_UNIT_TESTS)) tests, ASan + UBSan)"
+
+.PHONY: test-core-tsan
+test-core-tsan: $(addprefix $(CORE_BIN_DIR)/,$(CORE_TSAN_TESTS))
+	@for t in $(CORE_TSAN_TESTS); do $(CORE_BIN_DIR)/$$t || exit 1; done
+	@echo "test-core-tsan: OK ($(words $(CORE_TSAN_TESTS)) tests, ThreadSanitizer, 0 races)"
+
+# G4: build.sh's kernel flags plus the core's frame cap, then a real kext link and the undefined-symbol audit.
 CORE_KERNEL_OBJS := $(CORE_DIR)/mm/bo_table.cpp $(CORE_DIR)/mm/bo_fence_retire.cpp $(CORE_DIR)/mm/uma_pool.cpp \
                     $(CORE_DIR)/mm/wired_budget.cpp $(CORE_DIR)/mm/s4_save_restore.cpp $(CORE_DIR)/backend_iokit.cpp
 CORE_KEXT_DIR    := build/core-kext
