@@ -48,71 +48,98 @@ on this branch**: `PhxSleepPolicy`, the two PhxAccel sysctls, `tools/phxwake` an
 are an offline port, compile- and unit-tested only. The desktop resume PR #20 describes has **not** been observed on
 the build34 stack.
 
-Two things differ from upstream's machine and both matter for a wake:
+Two things differ from upstream's machine and both matter for a wake. Both are handled here, by code that is
+**offline-verified only (not yet hardware-verified in a live S4 cycle)**: unit-tested against the real bodies, built
+and disassembled, never run through a sleep on this stack.
 
-### 1. The high-UMA pool (`debug.phx_uma_vram = 2`) does not survive the power-off
+### 1. The high-UMA pool (`debug.phx_uma_vram = 2`) is saved into the image and written back
 
 Upstream's statement "buffer objects need no saving: every BO is an `IOBufferMemoryDescriptor` in system memory" is
-true of upstream's driver and of the *ordinary* build34 BO path. It is **not** true of a build34 high-UMA BO
-(`b.uma == true`, `md == nullptr`), whose backing is a slot of `PhxUmaPool` inside the firmware UMA carve-out.
+true of upstream's driver and of the *ordinary* build34 BO path. It is not true of a build34 high-UMA BO
+(`b.uma == true`, `md == nullptr`), whose backing is a slot of `PhxUmaPool` inside the firmware UMA carve-out: the
+carve-out is not part of the image XNU writes. `--with-s4-sleep` carries it:
 
-| What | Across S4 | Why |
+| When | What |
+|---|---|
+| `setPowerState(0)`, after the GPU has drained and submissions are held | Every live slot is copied, in 2 MiB pieces through a write-combining mapping, into an `IOBufferMemoryDescriptor`. That is kernel memory, so it goes into the hibernation image with everything else. Before each piece is read, `hdpFlush()` and `mfence`, so what the GPU last wrote is in the carve-out. |
+| The gfx `adoptQueue()` (the last thing the bring-up does), before submissions are released | Each saved range is copied back into the carve-out, and **before each piece's mapping is released** every 64-byte line just written is `clflush`ed, then `mfence`, `sfence`, then `hdpFlush()`. A high-UMA leaf PTE is `SYSTEM=0 / SNOOPED=0`: the GPU does not snoop the CPU caches, so a dirty line left behind would be evicted later over the restored data (the corruption `zeroUmaRange()` showed). Only then is `suspended` cleared. |
+
+The pool's own records are kernel memory and come back with the image, so after the wake they and the carve-out
+agree. Nothing is tripped, nothing falls back: a session with high-UMA BOs live resumes with them intact.
+
+**Fail closed.** A save or restore that cannot complete never leaves the pool half-true. If the live slots are over
+the cap, or a system-memory copy or a mapping cannot be had, every copy is released, the pool is tripped
+(`umaPool.tripFault()`) and every page-table entry of every client context that points into the high-UMA window is
+cleared and the TLB flushed, so the GPU takes a real VM fault on the next access to a high-UMA BO instead of
+reading what the firmware left in the carve-out. `debug.phx_uma_vram_faults` and `debug.phx_s4_uma_fails` show it.
+
+**No slot changes while held.** `umaAlloc()` refuses while suspended (the request falls back to system memory, as
+when the pool is full). `umaFree()` marks the slot and returns at once: it stays allocated, is saved and restored
+like any other, and is given back once the hold has ended. The save lists the slots from a table the driver keeps
+(`s4Slots`, indexed by the pool's own slot index) rather than from `PhxUmaPool`'s private records, so
+`PhxUmaPool.h` and the control build are untouched.
+
+**Locking.** The order is unchanged (client lock -> `gpuLock` -> `umaLock`). Nothing that can sleep runs under
+`gpuLock` or `umaLock`: not a descriptor allocation, a mapping, a copy or `IOSleep`. `adoptQueue()` lets go of
+`gpuLock` for the restore and takes it again to publish the release, as the hold was published; `suspended` keeps
+every submitter parked through the gap.
+
+| Sysctl | | |
 |---|---|---|
-| Client page tables (`c.chunk[]`), PTEs, `Bo`/`Map` records, `vm[]`, `hwv[]`, `gSeq` | **Restored** | Kernel memory, in the image. |
-| Hardware VMID page-table base registers | **Lost**, re-programmed | `adoptQueue()` drops every `vm[i].hw`, the next `vmBind()` writes the bases again. |
-| Ring, write-back, fence scratch, GART/PSP firmware in BAR0 | **Lost**, re-created | `phxwake.sh` runs the bring-up again, which re-adopts the queues. |
-| **DRAM contents of every live high-UMA slot** | **LOST, and nothing in the port re-creates them** | The carve-out is not part of the image XNU writes. |
-| `PhxUmaPool` records (`ownerId`, `serial`, `range`, `nextSerial_`) | **Restored, and stale** | They still say the slots are allocated; nothing marks them invalid. |
+| `debug.phx_s4_uma_cap_mb` | read-write, default **2048** | System RAM in MiB the copies may take. `0` = do not save: the pool is tripped at the sleep instead. |
+| `debug.phx_s4_uma_saved_bos` | read-only | Slots saved at the last sleep (what is held after a repeated sleep). |
+| `debug.phx_s4_uma_saved_bytes` | read-only | Bytes saved at the last sleep. |
+| `debug.phx_s4_uma_restored_bos` | read-only | Slots restored at the last wake. |
+| `debug.phx_s4_uma_fails` | read-only | Save or restore failures. Each tripped the pool and cleared every high-UMA mapping. |
+| `debug.phx_s4_abort` | write `1` | The wake found the GPU still up, so no power was lost: the copies are released, the hold ends and nothing is restored. `tools/phxwake/phxwake.sh` writes it. |
 
-Concretely, after a wake from hibernation with high-UMA BOs live:
+The live stack's pool is 3776 MiB, larger than the default cap: on the live machine, a sleep with more than 2048 MiB
+of high-UMA slots live fails closed (the pool is tripped, the session resumes on system memory for new allocations).
+Raise the cap before the first hardware trial only if the image has room for it: the copies are wired kernel memory
+for as long as the sleep lasts, and the hibernation image grows by the same amount.
 
-- The mappings come back **valid**: PTEs still point at the carve-out pages, and `vmBind()` re-programs the bases, so
-  the GPU reads and writes those addresses without a fault. The *content* is whatever the firmware left there (on a
-  cold power-on, typically zeros or boot-time leftovers). This is a **silent** data loss, not a VM fault: the
-  `debug.phx_uma_vram_faults` will not show it.
-- The client (RADV/Mesa) believes its VRAM heap is intact: shader-constant buffers, descriptor sets, index/vertex
-  buffers, rendered-but-not-presented images allocated in the high-UMA pool are garbage. Expect corrupted rendering or
-  GPU hangs, not a clean failure.
-- The pool cannot recover by itself: `umaFree()` will release slots as clients close them, so the leak is not
-  permanent, but within the restored session every pre-sleep high-UMA BO is suspect.
+A slot that is quarantined is not restored: the GPU may still be writing it, and the pool will not give it out again.
 
-**What works cleanly:** a session where no high-UMA BO is live at the sleep (all GPU BOs on the ordinary system-memory
-path, or no Metal clients at all). That is upstream's configuration. The staging patch does not change the pool and
-does not add a suspend hook, so this boundary is architectural and intentional for this port; **do not treat S4 with
-`debug.phx_uma_vram = 2` high-UMA BOs live as safe.** The live stack has `debug.phx_uma_vram = 2` (3776 MiB
-high-UMA pool) by default, so on the live machine this is the *default* situation once anything allocates there.
+### 2. Zero-copy scanout (`debug.phxfb_zerocopy = 1`): re-armed lazily by the next flip
 
-A real fix (out of scope for this port) needs the driver to either (a) save live high-UMA slots into the image on
-`setPowerState(0)` and restore them after re-adoption, or (b) refuse the sleep / fail affected submissions while a
-high-UMA BO is live. Neither is implemented; `setPowerState(0)` in the staged patch only drains and holds.
+At the sleep `PhxAMDFB::setPowerState(0)` runs `curDisableImmediate()` and `zcHome(true)`: contexts cleared, aperture
+restored, `fZcArmed = false`. The DCN's programming is lost with the power, and the two flags
+(`debug.phxfb_zerocopy`, `debug.nvaccel_iop_flip`) stay on. **Nothing re-arms it eagerly.** `forceWake()` makes no
+DCN write, and `phxwake.sh` adds none: on a GPU that has just come back from a power cycle an eager re-arm would be
+an untested register write, and the framebuffer already has a safe path.
 
-### 2. Zero-copy scanout (`debug.phxfb_zerocopy = 1`): torn down at sleep, flags left on, never re-armed
+The safe path is the flip's: `zcFlip()` calls `zcArm()` lazily, so the **first flip after the wake** re-arms zero-copy
+against the re-adopted GPU and, if `zcArm()` refuses, falls back to a copy. The framebuffer's `zcHomeLocked()` returns
+before it reads any fault status while disarmed, so a wake cannot latch `fZcTripped`. The expected result on
+hardware is zero-copy again after one or two flips; a copied panel that never goes back to zero-copy is the sign that
+`zcArm()` is refusing, and that is what to look at, not a failure of the display.
 
-The fork's `phxboot.sh` enables DCN 3.1.4 zero-copy *after* the bring-up, once the panel is clean, and the live stack
-runs with it on. The ported `phxwake.sh` comes from upstream, which has no zero-copy: it re-runs the bring-up and
-writes `debug.phxfb_wake=1` and `debug.nvaccelfb=9`, and nothing else. What that leaves after a wake:
-
-| | At sleep | After the ported wake |
+| Sysctl | | |
 |---|---|---|
-| `PhxAMDFB::setPowerState(0)` | `curDisableImmediate()` (cursor off), `zcHome(true)` = **full teardown**: contexts cleared, aperture restored, `fZcArmed = false` | not re-run |
-| DCN hardware (VMID slots, HUBP addresses, flat page tables) | lost with the power | **not re-programmed** (`zcArm()` is never called) |
-| `debug.phxfb_zerocopy` (`gPhxZeroCopy`) | unchanged | still **1** |
-| `debug.nvaccel_iop_flip` (`gIopFlip`) | unchanged | still **1** |
-| `debug.phxfb_hwcursor` | unchanged | still **1** if it was on |
+| `debug.phxfb_zc_state` | read-only | `0` disarmed, `1` armed, `2` tripped. |
+| `debug.phxfb_zc_arm_refused` | read-only | Times `zcArm()` refused. It climbs after a wake if the lazy re-arm is not getting through. |
+| `debug.phxfb_zc_flips`, `debug.phxfb_zc_fallbacks`, `debug.phxfb_zc_faults` | read-only | As before: flips that scanned out directly, that fell back to a copy, DCN faults. |
 
-So the two flags say "zero-copy on" while the framebuffer is disarmed. The framebuffer's flip path checks `fZcArmed`
-first and refuses (counted in `debug.phxfb_zc_fallbacks`, the accelerator then copies: `nvaccel_iop_flip_refused`),
-so the expected result is a **copied** panel, which is a working picture. That expectation is from reading the code,
-not from a wake: this flag/armed mismatch has not been exercised, and it is the first thing to check on hardware
-(`sysctl debug.phxfb_zc_fallbacks` should climb and `debug.nvaccel_iop_ok` should climb with it).
+`zcFlip()` reads the DCN's fault status itself, and when a flip sees a fault it trips the framebuffer and clears
+`debug.phxfb_zerocopy`. The guard in `tools/phxwake/phxwake.sh` is the backstop for a fault no flip reports, and it
+mirrors `phxboot.sh`'s boot watch: it writes no display register, it only ever takes the two flags away, and it never
+*sets* zero-copy. In `/var/log/phxwake.log`:
 
-The scan-out surface itself is an IOSurface in **system memory**, so its content is in the image; only the DCN's
-programming is gone. If the surface was allocated in the high-UMA pool, section 1 applies to it as well.
+- `zero-copy before: faults N, state S, flips F, fallbacks B`, read before the wake's bring-up, and `zero-copy after`
+  once the gate has been opened: the four counters on both sides of the bring-up.
+- **`zc_faults` grew across the wake: `debug.phxfb_zerocopy=0 debug.nvaccel_iop_flip=0`**, and the log line says so
+  (`zero-copy at wake: DCN faults went 0 -> 1, ...`). The panel is copied from then on. A count that was already
+  there and did not grow is left alone: `phxboot.sh`'s own runtime watcher deals with a standing fault. A reading
+  that is not a number (`n/a`: no such sysctl) is not compared.
+- The re-arm is on the **first flip after the wake**, which is after the script has returned, so a fault of that
+  re-arm cannot be in the readings above. A detached watch keeps reading for 60 s (every 3 s), and takes the flags
+  away the same way (`zero-copy watch: DCN faults went ...`). It ends earlier once flips have come and the panel has
+  gone still (`zero-copy watch: flipped and then still, no fault`), and is not started at all with zero-copy off
+  (`zero-copy watch: not started`). The script itself returns as soon as the gate is open; `phxwaked` is free.
 
-**Do not add `debug.phxfb_zerocopy=0/1` or `debug.phxfb_hwcursor=1` to `phxwake.sh` without hardware testing.** A
-re-arm would need `zcArm()` to rebuild the flat page tables against the re-adopted GPU and the cursor to be
-re-programmed; neither is part of this port, and `forceWake()` deliberately touches neither
-(`tests/test_phxaccel_s4_wake.py` pins that).
+Do not add an eager `zcArm()`, `debug.phxfb_zerocopy=1` or `debug.phxfb_hwcursor=1` to `phxwake.sh` without a
+hardware trial: `tests/test_phxaccel_s4_wake.py` pins that `forceWake()` touches none of it, and
+`tests/test_phxwake.py` runs the script and pins every write it can make.
 
 ### 3. `phxwake.sh` and the fork's bring-up path
 
@@ -140,3 +167,50 @@ Notes on the last two rows:
   the ESP's `config.plist`; it never touches `bringup5.sh`, `phxctl` or the GPU. The one coupling is
   `hibernating_boot()`, which requires `PhxSleepPolicy`'s sysctl to read `1` — i.e. the policy must have won the
   handler race, or `setup` refuses.
+
+### A sleep called off
+
+`--with-s4-sleep` holds submissions from `setPowerState(0)` until the gfx queue is adopted again. A hibernation that is
+called off after that point (the image is not written, the machine does not power off) never re-adopts the queues,
+so without help the hold would last until a reboot. `phxwake.sh` finds the GPU still up (`GRBM_STATUS` is not 0),
+writes `debug.phx_s4_abort=1`, and the kext releases the copies, ends the hold and wakes the sleepers without
+restoring and without reading a register (the carve-out never lost its contents).
+
+## First hardware trial checklist
+
+Nothing below has been run. The first S4 cycle on this stack is an experiment with a rollback, not a confirmation.
+Stage the kext with `--with-s4-sleep`, keep the EFI backup from `tools/vcn_uma_power_trial.py`, and read:
+
+Before the sleep (with a Metal client holding high-UMA BOs):
+
+- `sysctl debug.phx_uma_vram debug.phx_uma_vram_bytes` — the pool is live (`phx_uma_vram` is `2`), and how
+  many bytes are in it against the cap.
+- `sysctl debug.phx_s4_uma_cap_mb debug.phx_s4_uma_fails debug.phx_s4_uma_saved_bos` — the cap as staged, and
+  both counters at 0.
+- `sysctl debug.phxfb_zc_state debug.phxfb_zc_flips debug.phxfb_zc_fallbacks debug.phxfb_zc_faults
+  debug.phxfb_zc_arm_refused debug.phxfb_zerocopy` — zero-copy on (`zerocopy` is 1, `zc_state` is 0 or 1), and
+  where the counters stand. The wake guard takes its own baseline of `zc_faults` when it runs.
+- `grep -c . /var/log/phxwake.log` — the lines to compare the next wake's output against.
+
+After the wake:
+
+- `sysctl debug.phx_s4_uma_saved_bos debug.phx_s4_uma_saved_bytes debug.phx_s4_uma_restored_bos
+  debug.phx_s4_uma_fails` — `saved_bos == restored_bos`, `saved_bytes` within the cap, `fails == 0`. `fails` above
+  0 means the pool was tripped: the session is on system memory for new allocations and the high-UMA BOs that were
+  live are not to be trusted.
+- `sysctl debug.phx_uma_vram_faults` — still what it was: no new fault from the wake.
+- `tail -n 20 /var/log/phxwake.log` — `zero-copy before`, `zero-copy after`, and how the watch ended. Expected:
+  `zc_faults` the same in both lines, and `zero-copy watch: flipped and then still, no fault`. A line
+  `zero-copy at wake: DCN faults went a -> b` or `zero-copy watch: DCN faults went a -> b` means the fault came
+  with the wake and the guard has dropped the flags (`... the flag could not be dropped` if the write was refused).
+  `zero-copy watch: 60 s are up` is not a failure: nothing moved on the panel for a minute.
+- `sysctl debug.phxfb_zc_state debug.phxfb_zc_flips debug.phxfb_zc_fallbacks debug.phxfb_zc_faults
+  debug.phxfb_zc_arm_refused debug.phxfb_zerocopy` — `zc_state` should reach `1` (armed) after the first flips,
+  `zc_flips` should climb, `zc_fallbacks` should stop climbing, `zc_arm_refused` should stay at 0. `zc_faults`
+  should be what it was before the sleep. If it grew and `phxfb_zerocopy` reads `0`, the display was served by
+  copy from the wake on: safe, and the wake's DCN programming is what to look at, not the high-UMA restore.
+- The desktop: a correct picture, not corruption. If `fails == 0` and the picture is wrong, stop: that is the case
+  the offline tests cannot see, and the `clflush` ordering in the disassembly is the first thing to doubt.
+
+Then a second sleep in the same session, and a sleep called off (sleep, wake the machine before the image is written),
+to see `phx_s4_abort` end the hold.
