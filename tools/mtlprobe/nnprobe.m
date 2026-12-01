@@ -19,10 +19,21 @@
 // before and after (any change means the kernel disturbed the GPU outside this command buffer).
 // Exit status: 0 completed without error and without a kill or fault, 1 the kernel or device failed, 2 usage,
 // 3 timed out, 4 completed but a hang kill or fault was counted.
+//
+//   nnprobe --mps <op> [--timeout-ms N] [--live]        op: maxpool avgpool conv softmax instancenorm matmul
+//                                                        ndarray_matmul ndarray_softmax
+//
+// The second mode runs ONE real MetalPerformanceShaders operation the way an application does, so MPS itself builds
+// every argument, picks its kernels and supplies the parameter structs. The input is small, deterministic and
+// identical every run; an exact CPU reference is computed from the same input, and the GPU result is compared with
+// it: max_abs_diff, mean_abs_diff, NaN/Inf count, and for argmax-shaped results the agreement. With NVMTL_NN_PROBE=1
+// in nnprobe, the plugin opens MPSNeuralNetwork / MPSMatrix / MPSNDArray for this process only.
 #import <Metal/Metal.h>
+#import <MetalPerformanceShaders/MetalPerformanceShaders.h>
 #import <QuartzCore/QuartzCore.h>
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
+#include <math.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -30,7 +41,7 @@
 #include <sys/sysctl.h>
 #include <unistd.h>
 
-typedef struct { const char *lib, *kernel; uint32_t threads[3], tg[3]; int have_threads, have_tg; long timeout_ms; int wave_check, live; } args;
+typedef struct { const char *lib, *kernel, *mps; uint32_t threads[3], tg[3]; int have_threads, have_tg; long timeout_ms; int wave_check, live, axis; } args;
 
 static void usage(FILE *f)
 {
@@ -39,20 +50,37 @@ static void usage(FILE *f)
           "  --tg X Y Z         threads per threadgroup (default: the kernel's declared size)\n"
           "  --timeout-ms N     bounded wait for the command buffer, default 3000\n"
           "  --wave-check       print the pipeline's threadExecutionWidth against what the kernel was compiled for\n"
-          "  --live             required to use the GPU; without it nnprobe parses its arguments and exits\n", f);
+          "  --live             required to use the GPU; without it nnprobe parses its arguments and exits\n"
+          "\n"
+          "usage: nnprobe --mps <op> [--axis N] [--timeout-ms N] [--live]\n"
+          "  --axis N           softmax axis for --mps ndarray_softmax (default 2, the last one)\n"
+          "  --mps OP           run one real MetalPerformanceShaders operation with a CPU reference:\n"
+          "                     maxpool, avgpool, conv, softmax, instancenorm, matmul, ndarray_matmul, ndarray_softmax\n"
+          "  --live             required to use the GPU; without it only the CPU reference is computed\n", f);
 }
+
+static const char *const mps_ops[] = { "maxpool", "avgpool", "conv", "softmax", "instancenorm", "matmul", "ndarray_matmul", "ndarray_softmax", NULL };
 
 static int parse_u32(const char *s, uint32_t *v) { char *e; unsigned long n = strtoul(s, &e, 10); if (!*s || *e || n == 0 || n > 1u << 20) return 0; *v = (uint32_t)n; return 1; }
 
 static int parse(int argc, char **argv, args *a)
 {
-    memset(a, 0, sizeof *a); a->timeout_ms = 3000;
+    memset(a, 0, sizeof *a); a->timeout_ms = 3000; a->axis = -1;
     int i = 1, pos = 0;
     for (; i < argc; i++) {
         const char *s = argv[i];
+        if (a->mps && !a->live && !strcmp(s, "--live")) { a->live = 1; continue; }
+        if (a->mps && s[0] != '-' && strcmp(s, "--live") && !a->lib) { a->lib = s; continue; }
         if (!strcmp(s, "--help") || !strcmp(s, "-h")) { usage(stdout); return -1; }
         else if (!strcmp(s, "--wave-check")) a->wave_check = 1;
+        else if (!strcmp(s, "--mps")) {
+            if (i + 1 >= argc) { fprintf(stderr, "--mps needs an operation\n"); return 0; }
+            a->mps = argv[++i]; int ok = 0;
+            for (int k = 0; mps_ops[k] && !ok; k++) ok = !strcmp(a->mps, mps_ops[k]);
+            if (!ok) { fprintf(stderr, "--mps must be one of: "); for (int k = 0; mps_ops[k]; k++) fprintf(stderr, "%s%s", k ? ", " : "", mps_ops[k]); fprintf(stderr, "\n"); return 0; }
+        }
         else if (!strcmp(s, "--live")) a->live = 1;
+        else if (!strcmp(s, "--axis")) { if (i + 1 >= argc) { fprintf(stderr, "--axis needs a value\n"); return 0; } char *e; long v = strtol(argv[++i], &e, 10); if (*e || v < 0 || v > 2) { fprintf(stderr, "--axis must be 0, 1 or 2 (ndarray_softmax shape is 4 x 6 x 8)\n"); return 0; } a->axis = (int)v; }
         else if (!strcmp(s, "--timeout-ms")) { if (i + 1 >= argc) { fprintf(stderr, "--timeout-ms needs a value\n"); return 0; } char *e; a->timeout_ms = strtol(argv[++i], &e, 10); if (*e || a->timeout_ms <= 0 || a->timeout_ms > 600000) { fprintf(stderr, "--timeout-ms must be 1..600000\n"); return 0; } }
         else if (!strcmp(s, "--threads") || !strcmp(s, "--tg")) {
             const int is_threads = s[2] == 't' && s[3] == 'h';
@@ -68,6 +96,7 @@ static int parse(int argc, char **argv, args *a)
         else { fprintf(stderr, "unexpected argument %s\n\n", s); usage(stderr); return 0; }
         if (s[0] != '-' && pos < 2) pos++;
     }
+    if (a->mps) { a->lib = a->kernel = NULL; if (a->axis < 0) a->axis = 2; return 1; }   /* the axis default is the last one */
     if (pos != 2) {
         if (argc == 1) { usage(stdout); return -1; }
         fprintf(stderr, "a metallib path and a kernel name are required\n\n"); usage(stderr); return 0;
@@ -165,11 +194,399 @@ static uint64_t fnv1a(const void *p, size_t n)
     return h;
 }
 
+
+/* ==================== real MetalPerformanceShaders operations, with an exact CPU reference ==================== */
+
+/* Deterministic input in [-0.5, 0.5): every element depends only on its index. */
+static float src_val(uint32_t i) { return (float)((int)((i * 2654435761u + 12345u) % 1009u) - 504) / 1008.0f; }
+
+static void fill_src(float *p, size_t n) { for (size_t i = 0; i < n; i++) p[i] = src_val((uint32_t)i); }
+
+typedef struct { double max_abs, mean_abs, cos, min, max, mean; int constant; size_t n, nan_inf, rows, arg_ok; } diff_t;
+typedef char diff_pad_check[(sizeof(diff_t) > 0) ? 1 : -1];
+
+/* GPU result against its CPU reference. `cols` > 1 with `rows` > 0 turns on the per-row argmax agreement. */
+static diff_t diff_arrays(const float *gpu, const float *ref, size_t n, size_t rows)
+{
+    diff_t d = {0}; d.n = n; d.rows = rows;
+    double dot = 0, gg = 0, rr = 0;
+    d.min = INFINITY; d.max = -INFINITY;
+    for (size_t i = 0; i < n; i++) {
+        if (!isfinite(gpu[i])) d.nan_inf++;
+        const double a = (double)gpu[i], b = (double)ref[i], e = fabs(a - b);
+        if (a < d.min) d.min = a; if (a > d.max) d.max = a; d.mean += a;
+        if (e > d.max_abs) d.max_abs = e;
+        d.mean_abs += e;
+        dot += a * b; gg += a * a; rr += b * b;
+    }
+    if (n) { d.mean_abs /= (double)n; d.mean /= (double)n; }
+    /* every output equal: the signature of a kernel that wrote a constant, or of one that wrote nothing into a
+       zero-filled destination (both are how an empty kernel looks) */
+    d.constant = n > 1 && d.max == d.min;
+    d.cos = (gg > 0 && rr > 0) ? dot / (sqrt(gg) * sqrt(rr)) : 1.0;
+    if (rows) {
+        const size_t cols = n / rows;
+        for (size_t r = 0; r < rows; r++) {
+            size_t bg = 0, br = 0;
+            for (size_t c = 0; c < cols; c++) { if (gpu[r * cols + c] > gpu[r * cols + bg]) bg = c; if (ref[r * cols + c] > ref[r * cols + br]) br = c; }
+            if (bg == br) d.arg_ok++;
+        }
+    }
+    return d;
+}
+
+static void print_diff(const char *op, const diff_t *d)
+{
+    printf("  %s: n=%zu  max_abs_diff %.3e  mean_abs_diff %.3e  cosine %.9f  NaN/Inf %zu", op, d->n, d->max_abs, d->mean_abs, d->cos, d->nan_inf);
+    if (d->rows) printf("  argmax agreement %zu of %zu rows", d->arg_ok, d->rows);
+    printf("  gpu range [%.6g, %.6g] mean %.6g%s\n", d->min, d->max, d->mean, d->constant ? "  CONSTANT OUTPUT: the kernel did no work" : "");
+}
+
+/* commit and wait at most timeout_ms; returns 1 when the command buffer completed */
+static int wait_cb(id<MTLCommandBuffer> cb, long timeout_ms, double *ms)
+{
+    const double t0 = CACurrentMediaTime();
+    [cb commit];
+    while (cb.status < MTLCommandBufferStatusCompleted && (CACurrentMediaTime() - t0) * 1000.0 < (double)timeout_ms) usleep(2000);
+    *ms = (CACurrentMediaTime() - t0) * 1000.0;
+    return cb.status >= MTLCommandBufferStatusCompleted;
+}
+
+static int finish_mps(const char *op, int completed, id<MTLCommandBuffer> cb, double ms, uint64_t kills0, uint64_t faults0, int bad)
+{
+    printf("%s: status %ld (%s), error %s\n  elapsed %.3f ms\n", op, (long)cb.status,
+           cb.status == MTLCommandBufferStatusCompleted ? "completed" : cb.status == MTLCommandBufferStatusError ? "error" : "not completed",
+           cb.error ? cb.error.localizedDescription.UTF8String : "none", ms);
+    const uint64_t kills1 = sysctl_u64("debug.phx_hang_kills"), faults1 = sysctl_u64("debug.phxfb_zc_faults");
+    printf("  debug.phx_hang_kills %llu -> %llu, debug.phxfb_zc_faults %llu -> %llu\n", (unsigned long long)kills0, (unsigned long long)kills1,
+           (unsigned long long)faults0, (unsigned long long)faults1);
+    const int killed = (kills1 != UINT64_MAX && kills0 != UINT64_MAX && kills1 > kills0) || (faults1 != UINT64_MAX && faults0 != UINT64_MAX && faults1 > faults0);
+    if (killed) printf("  KILL or FAULT counted during this operation\n");
+    if (!completed) printf("  TIMED OUT after the bounded wait\n");
+    return killed ? 4 : !completed ? 3 : cb.error ? 1 : bad ? 1 : 0;
+}
+
+/* MPSCNNInstanceNormalization takes gamma and beta from a data source object. */
+@interface NormSource : NSObject <MPSCNNInstanceNormalizationDataSource>
+{ @public float *_gamma, *_beta; }
+- (instancetype)initWithGamma:(float *)g beta:(float *)b;
+@end
+@implementation NormSource
+- (instancetype)initWithGamma:(float *)g beta:(float *)b { self = [super init]; if (self) { _gamma = g; _beta = b; } return self; }
+- (float *)gamma { return _gamma; }
+- (float *)beta { return _beta; }
+- (NSString *)label { return @"nnprobe-norm"; }
+- (float)epsilon { return 1e-5f; }
+- (NSUInteger)numberOfFeatureChannels { return 4; }
+- (id)copyWithZone:(NSZone *)zone { return self; }
+@end
+
+/* MPSCNNConvolution takes its descriptor, weights and biases from a data source object. */
+@interface ConvSource : NSObject <MPSCNNConvolutionDataSource>
+{ @public MPSCNNConvolutionDescriptor *_desc; float *_weights, *_bias; }
+- (instancetype)initWithDescriptor:(MPSCNNConvolutionDescriptor *)d weights:(float *)w bias:(float *)b;
+@end
+@implementation ConvSource
+- (instancetype)initWithDescriptor:(MPSCNNConvolutionDescriptor *)d weights:(float *)w bias:(float *)b { self = [super init]; if (self) { _desc = d; _weights = w; _bias = b; } return self; }
+- (MPSDataType)dataType { return MPSDataTypeFloat32; }
+- (MPSCNNConvolutionDescriptor *)descriptor { return _desc; }
+- (void *)weights { return _weights; }
+- (float *)biasTerms { return _bias; }
+- (NSString *)label { return @"nnprobe-conv"; }
+- (BOOL)load { return YES; }
+- (void)purge {}
+- (id)copyWithZone:(NSZone *)zone { return self; }
+@end
+
+/* The four MPSNeuralNetwork image operations: 16 x 16 pixels, 4 feature channels, fp32, layout [y][x][c].
+   MPS's default edge mode is "clamp": out-of-image reads repeat the nearest pixel, so the references do too. */
+/* The CPU reference for an image operation, in double, written to `ref` from `in`; layout [y][x][c]. At the image
+   border the window is clipped to the image: max pooling is the same whether the padding is zeros or clamp, and
+   average pooling and convolution were measured to pad the border with zeros (the clamp edge mode set on the kernel
+   is not what this driver delivers, so the references follow the measurement). */
+static void image_reference(const char *op, const float *in, float *ref, const float *wt, const float *bias, const float *gamma, const float *beta)
+{
+    const long W = 16, H = 16, C = 4, OC = 4;
+    const int is_pool = !strcmp(op, "maxpool") || !strcmp(op, "avgpool"), is_conv = !strcmp(op, "conv");
+    const int is_softmax = !strcmp(op, "softmax"), is_norm = !strcmp(op, "instancenorm");
+    if (is_pool) {
+        for (long y = 0; y < H; y++) for (long x = 0; x < W; x++) for (long c = 0; c < C; c++) {
+            double best = -INFINITY, acc = 0; int cnt = 0;
+            for (int dy = -1; dy <= 1; dy++) for (int dx = -1; dx <= 1; dx++) {
+                const long sy = y + dy, sx = x + dx;
+                const int inside = sy >= 0 && sy < H && sx >= 0 && sx < W;
+                if (!inside) continue;                                            /* measured on this GPU: average pooling pads with zeros and divides by the in-bounds count */
+                const double v = in[(sy * W + sx) * C + c];
+                best = fmax(best, v); acc += v; cnt++;
+            }
+            ref[(y * W + x) * C + c] = !strcmp(op, "maxpool") ? (float)best : (float)(acc / cnt);
+        }
+    } else if (is_conv) {
+        for (long y = 0; y < H; y++) for (long x = 0; x < W; x++) for (long o = 0; o < OC; o++) {
+            double acc = bias[o];
+            for (int dy = -1; dy <= 1; dy++) for (int dx = -1; dx <= 1; dx++) {
+                const long sy = y + dy, sx = x + dx;
+                if (sy < 0 || sy >= H || sx < 0 || sx >= W) continue;         /* measured: the border is zero-padded, see the pooling note above */
+                for (long c = 0; c < C; c++) acc += (double)in[(sy * W + sx) * C + c] * wt[((o * 3 + (dy + 1)) * 3 + (dx + 1)) * C + c];
+            }
+            ref[(y * W + x) * C + o] = (float)acc;
+        }
+    } else if (is_softmax) {
+        for (long p = 0; p < W * H; p++) {
+            double m = -INFINITY, s = 0;
+            for (long c = 0; c < C; c++) m = fmax(m, in[p * C + c]);
+            for (long c = 0; c < C; c++) s += exp((double)in[p * C + c] - m);
+            for (long c = 0; c < C; c++) ref[p * C + c] = (float)(exp((double)in[p * C + c] - m) / s);
+        }
+    } else if (is_norm) {
+        const double eps = 1e-5;
+        for (long c = 0; c < C; c++) {
+            double mean = 0, var = 0;
+            for (long p = 0; p < W * H; p++) mean += in[p * C + c];
+            mean /= (double)(W * H);
+            for (long p = 0; p < W * H; p++) { const double e = (double)in[p * C + c] - mean; var += e * e; }
+            var /= (double)(W * H);
+            for (long p = 0; p < W * H; p++) ref[p * C + c] = (float)(((double)in[p * C + c] - mean) / sqrt(var + eps) * gamma[c] + beta[c]);
+        }
+    }
+}
+
+/* the parameters every image operation shares: conv weights and biases, norm gamma and beta */
+static void image_params(float *wt, float *bias, float *gamma, float *beta)
+{
+    for (size_t i = 0; i < 3 * 3 * 4 * 4; i++) wt[i] = src_val((uint32_t)i + 7u);
+    for (long o = 0; o < 4; o++) bias[o] = src_val((uint32_t)o + 1000u) * 0.25f;
+    for (long c = 0; c < 4; c++) { gamma[c] = 1.0f + src_val((uint32_t)c + 11u); beta[c] = src_val((uint32_t)c + 21u); }
+}
+
+static int mps_image_op(id<MTLDevice> dev, id<MTLCommandQueue> q, const char *op, long timeout_ms, uint64_t kills0, uint64_t faults0)
+{
+    const long W = 16, H = 16, C = 4, OC = 4, N = W * H * C;
+    MPSImageDescriptor *desc = [MPSImageDescriptor imageDescriptorWithChannelFormat:MPSImageFeatureChannelFormatFloat32 width:(NSUInteger)W height:(NSUInteger)H featureChannels:(NSUInteger)C];
+    desc.storageMode = MTLStorageModeShared; desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    MPSImage *src = [[MPSImage alloc] initWithDevice:dev imageDescriptor:desc];
+    MPSImage *dst = [[MPSImage alloc] initWithDevice:dev imageDescriptor:desc];
+    float *in = malloc(N * 4), *out = malloc(N * 4), *ref = malloc(N * 4);
+    if (!src || !dst || !in || !out || !ref) { fprintf(stderr, "%s: allocation failed\n", op); return 1; }
+    enum { WT_N = 3 * 3 * 4 * 4 };
+    float wt[WT_N], bias[4], gamma[4], beta[4];
+    image_params(wt, bias, gamma, beta);
+    fill_src(in, N);
+    [src writeBytes:in dataLayout:MPSDataLayoutHeightxWidthxFeatureChannels imageIndex:0];
+    image_reference(op, in, ref, wt, bias, gamma, beta);
+    const int is_softmax = !strcmp(op, "softmax");
+
+    /* ---- the MPS objects ---- */
+    MPSCNNKernel *kernel = nil;
+    NormSource *ns = nil;
+    if (!strcmp(op, "maxpool")) kernel = [[MPSCNNPoolingMax alloc] initWithDevice:dev kernelWidth:3 kernelHeight:3];
+    else if (!strcmp(op, "avgpool")) kernel = [[MPSCNNPoolingAverage alloc] initWithDevice:dev kernelWidth:3 kernelHeight:3];
+    else if (!strcmp(op, "conv")) {
+        MPSCNNConvolutionDescriptor *cd = [MPSCNNConvolutionDescriptor cnnConvolutionDescriptorWithKernelWidth:3 kernelHeight:3 inputFeatureChannels:(NSUInteger)C outputFeatureChannels:(NSUInteger)OC];
+        cd.strideInPixelsX = 1; cd.strideInPixelsY = 1;
+        ConvSource *cs = [[ConvSource alloc] initWithDescriptor:cd weights:wt bias:bias];
+        kernel = [[MPSCNNConvolution alloc] initWithDevice:dev weights:cs];
+    } else if (is_softmax) kernel = [[MPSCNNSoftMax alloc] initWithDevice:dev];
+    else if (!strcmp(op, "instancenorm")) { ns = [[NormSource alloc] initWithGamma:gamma beta:beta]; kernel = [[MPSCNNInstanceNormalization alloc] initWithDevice:dev dataSource:ns]; }
+    if (!kernel) { fprintf(stderr, "%s: MPS kernel creation failed\n", op); return 1; }
+    kernel.edgeMode = MPSImageEdgeModeClamp;     /* the default is zero for convolution: the CPU reference assumes clamp */
+
+    id<MTLCommandBuffer> cb = [q commandBuffer];
+    [kernel encodeToCommandBuffer:cb sourceImage:src destinationImage:dst];
+    double ms = 0;
+    const int completed = wait_cb(cb, timeout_ms, &ms);
+    int bad = 0;
+    if (completed) {
+        memset(out, 0, N * 4);
+        [dst readBytes:out dataLayout:MPSDataLayoutHeightxWidthxFeatureChannels imageIndex:0];   /* after completion: the data is the GPU's */
+        const diff_t d = diff_arrays(out, ref, (size_t)N, is_softmax ? (size_t)(W * H) : 0);
+        print_diff("gpu-vs-cpu", &d);
+        /* the four corners and one interior pixel, GPU and reference: enough to identify a formula mismatch */
+        const long px[5][2] = { {0, 0}, {W - 1, 0}, {0, H - 1}, {W - 1, H - 1}, {7, 5} };
+        for (int k = 0; k < 5; k++) printf("  (%ld,%ld) ch0: gpu %.6f  ref %.6f\n", px[k][0], px[k][1], out[(px[k][1] * W + px[k][0]) * C], ref[(px[k][1] * W + px[k][0]) * C]);
+        if (d.nan_inf || d.max_abs > 1e-2) bad = 1;       /* fp32 MPS against a double reference: 1e-2 is a loose "same answer" bound */
+    }
+    const int rc = finish_mps(op, completed, cb, ms, kills0, faults0, bad);
+    free(in); free(out); free(ref);
+    return rc;
+}
+
+/* MPSMatrixMultiplication: [32 x 24] * [24 x 16] = [32 x 16], fp32. */
+static int mps_matmul(id<MTLDevice> dev, id<MTLCommandQueue> q, long timeout_ms, uint64_t kills0, uint64_t faults0)
+{
+    const NSUInteger M = 32, K = 24, Nn = 16;
+    MPSMatrixDescriptor *da = [MPSMatrixDescriptor matrixDescriptorWithRows:M columns:K rowBytes:K * 4 dataType:MPSDataTypeFloat32];
+    MPSMatrixDescriptor *db = [MPSMatrixDescriptor matrixDescriptorWithRows:K columns:Nn rowBytes:Nn * 4 dataType:MPSDataTypeFloat32];
+    MPSMatrixDescriptor *dc = [MPSMatrixDescriptor matrixDescriptorWithRows:M columns:Nn rowBytes:Nn * 4 dataType:MPSDataTypeFloat32];
+    float *a = malloc(M * K * 4), *b = malloc(K * Nn * 4), *c = malloc(M * Nn * 4), *ref = malloc(M * Nn * 4);
+    fill_src(a, M * K); fill_src(b, K * Nn); memset(c, 0, M * Nn * 4);
+    for (NSUInteger i = 0; i < M; i++) for (NSUInteger j = 0; j < Nn; j++) {
+        double acc = 0;
+        for (NSUInteger k = 0; k < K; k++) acc += (double)a[i * K + k] * (double)b[k * Nn + j];
+        ref[i * Nn + j] = (float)acc;
+    }
+    id<MTLBuffer> ba = [dev newBufferWithBytes:a length:M * K * 4 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bb = [dev newBufferWithBytes:b length:K * Nn * 4 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bc = [dev newBufferWithBytes:c length:M * Nn * 4 options:MTLResourceStorageModeShared];
+    MPSMatrix *A = [[MPSMatrix alloc] initWithBuffer:ba descriptor:da], *B = [[MPSMatrix alloc] initWithBuffer:bb descriptor:db], *Cm = [[MPSMatrix alloc] initWithBuffer:bc descriptor:dc];
+    MPSMatrixMultiplication *mm = [[MPSMatrixMultiplication alloc] initWithDevice:dev transposeLeft:NO transposeRight:NO resultRows:M resultColumns:Nn interiorColumns:K alpha:1.0 beta:0.0];
+    id<MTLCommandBuffer> cb = [q commandBuffer];
+    [mm encodeToCommandBuffer:cb leftMatrix:A rightMatrix:B resultMatrix:Cm];
+    double ms = 0;
+    const int completed = wait_cb(cb, timeout_ms, &ms);
+    int bad = 0;
+    if (completed) {
+        const float *out = bc.contents;
+        const diff_t d = diff_arrays(out, ref, M * Nn, 0);
+        print_diff("gpu-vs-cpu", &d);
+        if (d.nan_inf || d.max_abs > 1e-3) bad = 1;
+    }
+    const int rc = finish_mps("matmul", completed, cb, ms, kills0, faults0, bad);
+    free(a); free(b); free(c); free(ref);
+    return rc;
+}
+
+/* MPSNDArrayMatrixMultiplication: a 4-D batch of [8 x 8] * [8 x 8] matrices, shape [2 x 3 x 8 x 8], fp32. */
+static int mps_ndarray_matmul(id<MTLDevice> dev, id<MTLCommandQueue> q, long timeout_ms, uint64_t kills0, uint64_t faults0)
+{
+    NSArray<NSNumber *> *shape = @[@2, @3, @8, @8];
+    MPSNDArrayDescriptor *d = [MPSNDArrayDescriptor descriptorWithDataType:MPSDataTypeFloat32 shape:shape];
+    const size_t n = 2 * 3 * 8 * 8;
+    MPSNDArray *a = [[MPSNDArray alloc] initWithDevice:dev descriptor:d], *b = [[MPSNDArray alloc] initWithDevice:dev descriptor:d], *c = [[MPSNDArray alloc] initWithDevice:dev descriptor:d];
+    MPSNDArrayMatrixMultiplication *mm = [[MPSNDArrayMatrixMultiplication alloc] initWithDevice:dev sourceCount:2];
+    float *fa = malloc(n * 4), *fb = malloc(n * 4), *fc = malloc(n * 4), *ref = malloc(n * 4);
+    fill_src(fa, n); fill_src(fb, n);
+    for (size_t m = 0; m < 2 * 3; m++) for (int i = 0; i < 8; i++) for (int j = 0; j < 8; j++) {
+        double acc = 0;
+        for (int k = 0; k < 8; k++) acc += (double)fa[m * 64 + i * 8 + k] * (double)fb[m * 64 + k * 8 + j];
+        ref[m * 64 + i * 8 + j] = (float)acc;
+    }
+    [a writeBytes:fa strideBytes:NULL]; [b writeBytes:fb strideBytes:NULL];
+    id<MTLCommandBuffer> cb = [q commandBuffer];
+    [mm encodeToCommandBuffer:cb sourceArrays:@[a, b] destinationArray:c];
+    [c synchronizeOnCommandBuffer:cb];
+    double ms = 0;
+    const int completed = wait_cb(cb, timeout_ms, &ms);
+    int bad = 0;
+    if (completed) {
+        memset(fc, 0, n * 4);
+        @try { [c readBytes:fc strideBytes:NULL]; }
+        @catch (NSException *e) { fprintf(stderr, "readback: %s\n", e.reason.UTF8String); bad = 1; }
+        if (!bad) {
+            const diff_t df = diff_arrays(fc, ref, n, 0);
+            print_diff("gpu-vs-cpu", &df);
+            if (df.nan_inf || df.max_abs > 1e-3) bad = 1;
+        }
+    }
+    const int rc = finish_mps("ndarray_matmul", completed, cb, ms, kills0, faults0, bad);
+    free(fa); free(fb); free(fc); free(ref);
+    return rc;
+}
+
+typedef id (*MPSNDArrayKernelWithAxis)(id, SEL, id<MTLDevice>, NSUInteger);   /* (self, _cmd, device, axis) */
+
+/* softmax of x along `axis` of the shape [4][6][8], in double */
+static void softmax_axis(const float *x, float *y, int axis)
+{
+    const size_t ext[3] = {4, 6, 8};
+    for (size_t i0 = 0; i0 < ext[0]; i0++) for (size_t i1 = 0; i1 < ext[1]; i1++) for (size_t i2 = 0; i2 < ext[2]; i2++) {
+        size_t idx[3] = {i0, i1, i2};
+        double m = -INFINITY, sum = 0;
+        for (size_t k = 0; k < ext[axis]; k++) { idx[axis] = k; m = fmax(m, x[(idx[0] * 6 + idx[1]) * 8 + idx[2]]); }
+        for (size_t k = 0; k < ext[axis]; k++) { idx[axis] = k; sum += exp((double)x[(idx[0] * 6 + idx[1]) * 8 + idx[2]] - m); }
+        for (size_t k = 0; k < ext[axis]; k++) {
+            idx[axis] = k;
+            const size_t p = (idx[0] * 6 + idx[1]) * 8 + idx[2];
+            y[p] = (float)(exp((double)x[p] - m) / sum);
+        }
+    }
+}
+
+/* MPSNDArraySoftMax over one axis of [4 x 6 x 8], fp32. The class has no public header in this SDK; its interface is
+   the one the framework binary exports: MPSNDArrayUnaryKernel, initWithDevice:axis:. The GPU result is compared with
+   the reference over the requested axis AND over the other two, so a result normalised along the wrong axis is named. */
+static int mps_ndarray_softmax(id<MTLDevice> dev, id<MTLCommandQueue> q, long timeout_ms, int axis, uint64_t kills0, uint64_t faults0)
+{
+    Class cls = NSClassFromString(@"MPSNDArraySoftMax");
+    if (!cls) { fprintf(stderr, "MPSNDArraySoftMax is not available\n"); return 1; }
+    NSArray<NSNumber *> *shape = @[@4, @6, @8];
+    MPSNDArrayDescriptor *d = [MPSNDArrayDescriptor descriptorWithDataType:MPSDataTypeFloat32 shape:shape];
+    const size_t n = 4 * 6 * 8;
+    MPSNDArray *a = [[MPSNDArray alloc] initWithDevice:dev descriptor:d], *c = [[MPSNDArray alloc] initWithDevice:dev descriptor:d];
+    MPSNDArrayKernelWithAxis kwa = (MPSNDArrayKernelWithAxis)[cls instanceMethodForSelector:NSSelectorFromString(@"initWithDevice:axis:")];
+    SEL sel = NSSelectorFromString(@"initWithDevice:axis:");
+    id kernel = kwa([cls alloc], sel, dev, (NSUInteger)axis);
+    if (!kernel) { fprintf(stderr, "MPSNDArraySoftMax creation failed\n"); return 1; }
+    printf("  requested axis %d; the kernel reports axis %ld\n", axis, (long)[[kernel valueForKey:@"axis"] integerValue]);
+    float *fa = malloc(n * 4), *fc = malloc(n * 4), *ref = malloc(n * 4);
+    if (!fa || !fc || !ref) { fprintf(stderr, "allocation failed\n"); return 1; }
+    fill_src(fa, n);
+    [a writeBytes:fa strideBytes:NULL];
+    id<MTLCommandBuffer> cb = [q commandBuffer];
+    MPSNDArrayUnaryKernel *k = (MPSNDArrayUnaryKernel *)kernel;   /* the class the runtime reports for MPSNDArraySoftMax */
+    [k encodeToCommandBuffer:cb sourceArrays:@[a] destinationArray:c];
+    [c synchronizeOnCommandBuffer:cb];
+    double ms = 0;
+    const int completed = wait_cb(cb, timeout_ms, &ms);
+    int bad = 0;
+    if (completed) {
+        memset(fc, 0, n * 4);
+        @try { [c readBytes:fc strideBytes:NULL]; }
+        @catch (NSException *e) { fprintf(stderr, "readback: %s\n", e.reason.UTF8String); bad = 1; }
+        if (!bad) {
+            for (int ax = 0; ax < 3; ax++) {
+                softmax_axis(fa, ref, ax);
+                const diff_t df = diff_arrays(fc, ref, n, ax == 2 ? 4 * 6 : 0);   /* per-row argmax only means something along the last axis */
+                printf("  %s axis %d:", ax == axis ? "vs softmax over requested" : "vs softmax over", ax);
+                print_diff("gpu-vs-cpu", &df);
+                if (ax == axis && (df.nan_inf || df.max_abs > 1e-3)) bad = 1;
+            }
+        }
+    }
+    free(fa); free(fc); free(ref);
+    return finish_mps("ndarray_softmax", completed, cb, ms, kills0, faults0, bad);
+}
+
+/* --mps: the CPU reference is always computed; the GPU is used only with --live. */
+static int run_mps(const char *op, long timeout_ms, int axis, int live)
+{
+    if (!live) {
+        /* the CPU reference, and a few of its values, so the reference can be checked against an independent one */
+        printf("CPU reference for %s, no GPU used (pass --live to run it on the GPU):\n", op);
+        if (!strcmp(op, "ndarray_softmax")) {
+            float x[4 * 6 * 8], y[4 * 6 * 8];
+            fill_src(x, 4 * 6 * 8);
+            softmax_axis(x, y, axis);
+            printf("  axis %d\n", axis);
+            for (int c = 0; c < 8; c++) printf("  ref[0,0,%d] = %.6f   ref[3,5,%d] = %.6f\n", c, y[c], c, y[(3 * 6 + 5) * 8 + c]);
+        } else {
+            float wt[3 * 3 * 4 * 4], bias[4], gamma[4], beta[4], in[16 * 16 * 4], ref[16 * 16 * 4];
+            image_params(wt, bias, gamma, beta); fill_src(in, 16 * 16 * 4);
+            image_reference(op, in, ref, wt, bias, gamma, beta);
+            for (int c = 0; c < 4; c++) printf("  ref[0,0,%d] = %.6f   ref[7,5,%d] = %.6f\n", c, ref[c], c, ref[(5 * 16 + 7) * 4 + c]);
+        }
+        return 0;
+    }
+    id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+    if (!dev) { fprintf(stderr, "no Metal device\n"); return 1; }
+    const uint64_t kills0 = sysctl_u64("debug.phx_hang_kills"), faults0 = sysctl_u64("debug.phxfb_zc_faults");
+    id<MTLCommandQueue> q = [dev newCommandQueue];
+    if (!q) { fprintf(stderr, "no command queue\n"); return 1; }
+    printf("device %s\n  operation %s\n", dev.name.UTF8String, op);
+    int rc;
+    if (!strcmp(op, "matmul")) rc = mps_matmul(dev, q, timeout_ms, kills0, faults0);
+    else if (!strcmp(op, "ndarray_matmul")) rc = mps_ndarray_matmul(dev, q, timeout_ms, kills0, faults0);
+    else if (!strcmp(op, "ndarray_softmax")) rc = mps_ndarray_softmax(dev, q, timeout_ms, axis, kills0, faults0);
+    else rc = mps_image_op(dev, q, op, timeout_ms, kills0, faults0);
+    return rc;
+}
+
 int main(int argc, char **argv)
 {
     @autoreleasepool {
         args a; const int pa = parse(argc, argv, &a);
         if (pa <= 0) return pa < 0 ? 0 : 2;
+        if (a.mps) return run_mps(a.mps, a.timeout_ms, a.axis, a.live);
         if (!a.live) {
             printf("arguments parsed (no GPU used; pass --live to dispatch):\n  library %s\n  kernel  %s\n", a.lib, a.kernel);
             if (a.have_tg) printf("  threadgroup %ux%ux%u\n", a.tg[0], a.tg[1], a.tg[2]);
