@@ -9,6 +9,7 @@
 #import <Metal/Metal.h>
 
 void nvlog(const char *fmt, ...);
+static int nvmtl_phoenix_color_gtt(uint32_t format, uint32_t type);
 
 #import "NVMTLObjects.h"
 #import "nvmtl_sampler_key.h"
@@ -3963,6 +3964,8 @@ void nvmtl_heap_back(NVMTLHeap *h, NSUInteger size, int shared) {
     if (nvmtl_depthfmt_public(d.pixelFormat, &dvk, &dasp) == 0 || nvmtl_pixfmt_public(d.pixelFormat, &vkf, &bpp, &a8)) return nil;
     const uint32_t w = (uint32_t)d.width, hh = (uint32_t)d.height, mips = (uint32_t)(d.mipmapLevelCount ? d.mipmapLevelCount : 1);
     const uint32_t type = (uint32_t)d.textureType, layers = nvmtl_vk_layers_for_desc(type, (uint32_t)d.arrayLength, (uint32_t)d.depth);
+    // Automatic heaps can use a standalone image when their backing would bypass the Phoenix workaround.
+    if (nvmtl_phoenix_color_gtt(vkf, type)) return nil;
     const int wantStex = (d.usage & MTLTextureUsageShaderWrite) != 0;
     const uint32_t key[12] = { 1, w, hh, vkf, bpp, (uint32_t)a8, mips, (uint32_t)wantStex, type, layers, 0, 0 };
     NVMTLTexture *t = [NVMTLTexture new];
