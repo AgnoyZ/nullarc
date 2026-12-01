@@ -68,6 +68,7 @@ static inline const char *nvmtl_pick_vk(const char *staged, const char *dev) {
  */
 #include <IOKit/IOKitLib.h>
 static uint16_t g_vendor, g_pci_device;
+static uint32_t g_device_id;   /* Vulkan device id, what nvmtl_phoenix_color_gtt() keys on */
 static uint64_t g_accelerator_id;
 static pthread_mutex_t g_accelerator_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint16_t nvmtl_pci_id_of(io_service_t accel, CFStringRef key)
@@ -796,6 +797,7 @@ static int nvmtl_vk_initialize(void)
     }
     snprintf(g_name, sizeof g_name, "%s", pp.deviceName);
     g_lim = pp.limits;
+    g_device_id = pp.deviceID;
     { VkPhysicalDeviceShaderSMBuiltinsPropertiesNV sm = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SM_BUILTINS_PROPERTIES_NV };
       VkPhysicalDeviceProperties2 p2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &sm };
       pvkGetPhysicalDeviceProperties2(g_pdev, &p2); g_sm_count = sm.shaderSMCount;
@@ -1858,6 +1860,33 @@ static VkResult nvmtl_alloc_opaque_image_mem(const VkMemoryRequirements *mr, voi
     }
     return result;
 }
+/* NVMTL_PHOENIX_COLOR_GTT=1: on Phoenix (Vulkan device id 0x1900, AMD vendor) allocate 2-D colour images of the
+   formats below in a host-visible, host-coherent, NON device-local memory type instead of the usual one.
+   Off unless the variable is exactly "1". */
+static int nvmtl_phoenix_color_gtt(uint32_t format, uint32_t type)
+{
+    if (g_device_id != 0x1900 || nvmtl_vk_vendor() != 0x1002 || type != 2 ||
+        (format != VK_FORMAT_B8G8R8A8_UNORM && format != VK_FORMAT_B8G8R8A8_SRGB &&
+         format != VK_FORMAT_R8_UNORM && format != VK_FORMAT_R16G16B16A16_SFLOAT)) return 0;
+    const char *mode = getenv("NVMTL_PHOENIX_COLOR_GTT");
+    return mode && !strcmp(mode, "1");
+}
+static VkResult nvmtl_alloc_phoenix_color_gtt(const VkMemoryRequirements *mr, nvk_image *image)
+{
+    const VkMemoryPropertyFlags coherent = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    const int type = memtype(mr->memoryTypeBits, coherent);
+    if (type < 0 || (g_memp.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
+        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    VkMemoryAllocateInfo info = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, mr->size, (uint32_t)type };
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    const VkResult result = pvkAllocateMemory(g_dev, &info, NULL, &memory);
+    if (result == VK_SUCCESS) {
+        image->mem = memory;
+        image->sysmem = 1;
+        nvlog("vk: Phoenix color image format %u uses system memory type %d (NVMTL_PHOENIX_COLOR_GTT=1)", image->fmt, type);
+    }
+    return result;
+}
 static void nvmtl_failed_image(nvk_image *image)
 {
     if (image->view) pvkDestroyImageView(g_dev, (VkImageView)image->view, NULL);
@@ -1944,7 +1973,11 @@ static int nvmtl_vk_image_create_typed_lifetime_body(uint32_t w, uint32_t h, uin
     nvmtl_vk_image_mutable(&ici, out);
     VKCK(nvmtl_opaque_CreateImage(g_dev, &ici, NULL, &out->img), "vkCreateImage");
     VkMemoryRequirements mr; pvkGetImageMemoryRequirements(g_dev, out->img, &mr);
-    VKCK(nvmtl_alloc_opaque_image_mem(&mr, &out->mem, &out->sysmem, "colour"), "vkAllocateMemory(image)");
+    if (nvmtl_phoenix_color_gtt(vkfmt, mtl_type)) {
+        VKCK(nvmtl_alloc_phoenix_color_gtt(&mr, out), "vkAllocateMemory(Phoenix color image system memory)");
+    } else {
+        VKCK(nvmtl_alloc_opaque_image_mem(&mr, &out->mem, &out->sysmem, "colour"), "vkAllocateMemory(image)");
+    }
     out->alloc = mr.size;
     VKCK(pvkBindImageMemory(g_dev, out->img, out->mem, 0), "vkBindImageMemory");
     VkComponentMapping swz = a8 ? (VkComponentMapping){ VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_R }
@@ -6113,6 +6146,7 @@ int nvmtl_vk_image_reback(nvk_image *i, int to_sysmem, int a8)
 {
     if (g_state != 1 || !i || !i->img || i->placed || !i->usage || i->vpair || i->samples > 1 || i->mtl_type == 4 || i->mtl_type > 7
         || (i->usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) return -1;
+    if (!to_sysmem && nvmtl_phoenix_color_gtt(i->fmt, i->mtl_type)) return 1;
     nvmtl_vk_image_upload_barrier(i);   // migrating the image recreates its memory: drain a pending upload first
     if (!to_sysmem == !i->sysmem) return 1;
     const uint32_t t = i->mtl_type;
@@ -6192,6 +6226,7 @@ int nvmtl_vk_image_migrate(nvk_image *i, int to_sysmem, int a8, nvk_image *old_o
 {
     if (g_state != 1 || !i || !i->img || i->placed || !i->usage || i->vpair || i->samples > 1 || i->mtl_type == 4 || i->mtl_type > 7
         || (i->usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) return -1;
+    if (!to_sysmem && nvmtl_phoenix_color_gtt(i->fmt, i->mtl_type)) return 1;
     if (!to_sysmem == !i->sysmem) return 1;
     const uint32_t t = i->mtl_type, mips = i->mips ? i->mips : 1, nl = t == 7 ? 1 : (i->layers ? i->layers : 1);
     VkImageCreateInfo ici = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, NULL, (VkImageCreateFlags)i->vkflags,
