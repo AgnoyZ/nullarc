@@ -30,7 +30,8 @@ TESTS = $(TEST_BIN_DIR)/test_rdna3_discovery_uma \
         $(TEST_BIN_DIR)/test_build34_dcn_page_layout \
         $(TEST_BIN_DIR)/test_build34_dcn_flip_readback \
         $(TEST_BIN_DIR)/test_nmplugin_video_decode_gate \
-        $(TEST_BIN_DIR)/test_phx_smu_pm
+        $(TEST_BIN_DIR)/test_phx_smu_pm \
+        $(TEST_BIN_DIR)/test_build34_bo_handle_dup
 
 .PHONY: all test clean kext fixtures
 
@@ -134,6 +135,41 @@ $(TEST_BIN_DIR)/test_r3n_abi: src/uapi/r3n_user_client.cpp src/winsys/radv_r3n_w
 
 $(TEST_BIN_DIR)/test_nmplugin_video_decode_gate: tests/test_nmplugin_video_decode_gate.c src/nmplugin/nvmtl_video_decode_gate.h | $(TEST_BIN_DIR)
 	$(CC) -std=c11 -Wall -Wextra -Werror -O2 $< -o $@
+
+# radv-darwin BO handle returned twice (mesa-patches-build34/0009): the shim's bos[] table
+# against a fake kext with PhxBringup's exact lowest-free-slot scan and a park hook inside
+# BO_FREE. Self-contained (no Mesa checkout), CPU only. The suite build asserts the FIXED
+# order (clear-then-free + dup-branch free); the counterexample targets below assert the
+# unpatched order reproduces the TOCTOU and the kernel BO leak.
+BO_DUP_TEST = tests/test_build34_bo_handle_dup.c
+BO_DUP_SAN_FLAGS = -O1 -g -Wall -Wextra -Werror -fno-omit-frame-pointer -fno-sanitize-recover=all
+$(TEST_BIN_DIR)/test_build34_bo_handle_dup: $(BO_DUP_TEST) | $(TEST_BIN_DIR)
+	$(CC) -std=gnu11 $(BO_DUP_SAN_FLAGS) -fsanitize=address,undefined -DBO_TABLE_EXPECT_PATCHED=1 $< -o $@
+
+.PHONY: test-build34-bo-handle-dup test-build34-bo-handle-dup-tsan \
+        test-build34-bo-handle-dup-before test-build34-bo-handle-dup-patch
+test-build34-bo-handle-dup: $(TEST_BIN_DIR)/test_build34_bo_handle_dup
+	$(TEST_BIN_DIR)/test_build34_bo_handle_dup
+	python3 -B tests/test_build34_bo_handle_dup_patch.py
+
+test-build34-bo-handle-dup-tsan:
+	@mkdir -p $(TEST_BIN_DIR)
+	$(CC) -std=gnu11 -O1 -g -Wall -Wextra -Werror -fno-omit-frame-pointer -fno-sanitize-recover=all \
+	    -fsanitize=thread -DBO_TABLE_EXPECT_PATCHED=1 $(BO_DUP_TEST) -o $(TEST_BIN_DIR)/test_build34_bo_handle_dup_tsan
+	$(TEST_BIN_DIR)/test_build34_bo_handle_dup_tsan
+
+# The before-half: the same test compiled in the unpatched order must reproduce the dup,
+# the -EIO and the orphaned kernel BO (deterministically in test 1/2, under load in test 3).
+test-build34-bo-handle-dup-before:
+	@mkdir -p $(TEST_BIN_DIR)
+	$(CC) -std=gnu11 $(BO_DUP_SAN_FLAGS) -fsanitize=address,undefined -DBO_TABLE_EXPECT_PATCHED=0 \
+	    $(BO_DUP_TEST) -o $(TEST_BIN_DIR)/test_build34_bo_handle_dup_before
+	$(TEST_BIN_DIR)/test_build34_bo_handle_dup_before 2>/tmp/bo-handle-dup-before.stderr
+	@grep -q "kext returned BO handle .* twice" /tmp/bo-handle-dup-before.stderr && \
+	    echo "counterexample: unpatched order prints 'kext returned BO handle N twice' (expected)"
+
+test-build34-bo-handle-dup-patch:
+	python3 -B tests/test_build34_bo_handle_dup_patch.py
 
 test: $(TESTS)
 	python3 -B tests/test_release_pci_matches.py
