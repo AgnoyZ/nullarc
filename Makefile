@@ -281,6 +281,7 @@ test-build34-uma-vram: $(TEST_BIN_DIR)/test_build34_uma_vram $(TEST_BIN_DIR)/tes
 	python3 -B tests/test_build34_bo_fence_retire.py
 	python3 -B tests/test_build34_smu_pm.py
 	python3 -B tests/test_build34_apu_mem_budgets.py
+	python3 -B tests/test_build34_combo_plan_a.py
 
 $(TEST_BIN_DIR)/test_build34_uma_vram: tests/test_build34_uma_vram.cpp tools/build34_uma_vram.h | $(TEST_BIN_DIR)
 	$(CXX) $(CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all $< -o $@

@@ -124,12 +124,20 @@ class BoFenceRetireStaging(unittest.TestCase):
         uma_branch = free[free.index('if (b->uma) {'):free.index('if (b->host) {')]
         self.assertLess(uma_branch.index('*b = Bo{};'), uma_branch.index('IOLockUnlock(lock);'))
         self.assertIn('if (owner && gpuBusy(seq)) {', uma_branch)
-        self.assertIn('if (!deferZombie(freed, seq)) {', uma_branch)
+        # the deferral is held in a flag: when the list is full and the GPU is stuck, the held ones are reaped
+        # and this BO falls through to the idle free (umaFree), so its pool slot is never dropped
+        self.assertIn('bool deferred = deferZombie(freed, seq);', uma_branch)
+        self.assertIn('if (!deferred) {', uma_branch)
+        self.assertLess(uma_branch.index('reapZombies(true);'), uma_branch.index('if (deferred)'))
+        self.assertIn('if (deferred)\n                return kIOReturnSuccess;', uma_branch)
         self.assertLess(uma_branch.index('if (owner && gpuBusy(seq))'), uma_branch.index('owner->umaFree('))
         tail = free[free.index('if (b->host) {'):]
         self.assertIn('if (owner && gpuBusy(lastSeq)) {', tail)
         self.assertLess(tail.index('*b = Bo{};'), tail.index('boRelease(*b);'))
+        # idle free releases *b; the full-list fallback releases the held copy as well (its charge goes back)
         self.assertEqual(tail.count('boRelease(*b);'), 1)
+        self.assertEqual(tail.count('boRelease(held);'), 1)
+        self.assertLess(tail.index('reapZombies(true);'), tail.index('boRelease(held);'))
         unmap = method(patched, 'void IOAccelPhxNativeClient::boUnmapAll(')
         self.assertIn('if (vmid && owner)\n                owner->vmUnmap(vmid, maps[i].va, maps[i].size);', unmap)
         self.assertNotIn('b->uma && vmid', unmap)   # every BO's PTEs are cleared, not only UMA ones
@@ -228,6 +236,129 @@ int main() {
     assert(!deferred([&] { return c.deferZombie(extra, 50); }));
     assert(sleeps == 2000 && !lockHeld);
     delete[] c.zombies;
+    printf("ok\n");
+}
+'''
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / 'test.cpp'
+            path.write_text(harness)
+            binary = Path(temp) / 'test'
+            subprocess.run(['clang++', '-std=c++17', '-O1', '-g', '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
+                            str(path), '-o', str(binary)], check=True, capture_output=True)
+            result = subprocess.run([str(binary)], check=True, capture_output=True, timeout=20)
+            self.assertEqual(result.stdout, b'ok\n')
+
+    def test_full_list_fallback_in_do_bo_free_releases_the_freed_bo(self):
+        """The caller's side of the full-list fallback, compiled from the real doBoFree.
+
+        Before the fix the caller cleared the slot, called deferZombie (false: list full, GPU stuck), reaped the
+        held ones and returned: the freed BO itself was dropped, so its descriptor (or UMA pool slot) leaked,
+        and with --with-apu-mem-budgets its charge stayed in phx_mem_bytes for good. Nothing tested this
+        path: test_zombies_reap_uma_and_host_backings... only checks deferZombie's return value.
+        """
+        patched = stage_driver(DRIVER.read_bytes(), with_bo_fence_retire=True, **FULL).decode('utf-8')
+        bodies = (method(patched, 'bool IOAccelPhxNativeClient::gpuBusy(') +
+                  method(patched, 'bool IOAccelPhxNativeClient::deferZombie(') +
+                  method(patched, 'void IOAccelPhxNativeClient::reapZombies(') +
+                  method(patched, 'void IOAccelPhxNativeClient::boRelease(') +
+                  method(patched, 'void IOAccelPhxNativeClient::boUnmapAll(') +
+                  method(patched, 'IOAccelPhxNativeClient::Bo *IOAccelPhxNativeClient::findBo(') +
+                  method(patched, 'IOReturn IOAccelPhxNativeClient::doBoFree('))
+        harness = r'''
+#include <cassert>
+#include <cstdint>
+#include <cstring>
+#include <cstdio>
+static int lockHeld = 0, sleeps = 0;
+#define IOLockLock(l) do { assert(!lockHeld); lockHeld = 1; } while (0)
+#define IOLockUnlock(l) do { assert(lockHeld); lockHeld = 0; } while (0)
+#define IOSleep(ms) do { assert(!lockHeld); sleeps++; } while (0)
+static volatile int gBoDeferred = 0;
+#define OSIncrementAtomic(p) (__atomic_add_fetch((p), 1, __ATOMIC_SEQ_CST), 0)
+static int liveMds = 0, umaFrees = 0;
+struct IOMemoryDescriptor { int released = 0, completed = 0; void release() { assert(!released); released++; liveMds--; }
+                            void complete() { completed++; } };
+struct PhxBringup {
+    uint64_t retired = 0; bool ready = true;
+    bool gpuReady() { return ready; }
+    uint64_t gpuRetired() { return retired; }
+    void umaFree(uint64_t, uint32_t, uint64_t, uint64_t) { assert(!lockHeld); umaFrees++; }   // the real one waits/quarantines internally
+    void vmUnmap(uint32_t, uint64_t, uint64_t) {}
+    void telemetryAddMemory(int, int64_t, int64_t, int64_t) {}
+};
+struct IOExternalMethodArguments { uint32_t scalarInputCount = 1, scalarOutputCount = 0; uint64_t scalarInput[8] = {0};
+    size_t structureInputSize = 0, structureOutputSize = 0; const void *structureInputDescriptor = nullptr;
+    void *structureOutputDescriptor = nullptr; };
+static bool shape(const IOExternalMethodArguments *a, uint32_t sin, uint32_t sout, uint32_t stin, uint32_t stout) {
+    return a->scalarInputCount == sin && a->scalarOutputCount == sout && a->structureInputSize == stin &&
+           a->structureOutputSize == stout && !a->structureInputDescriptor && !a->structureOutputDescriptor;
+}
+using IOReturn = int; constexpr int kIOReturnSuccess = 0, kIOReturnBadArgument = 1, kIOReturnNotFound = 2;
+constexpr uint32_t PHXN_PLACED_HI_POOL = 1u << 2, PHXN_MAX_BOS = 16;
+struct IOAccelPhxNativeClient {
+    struct Bo { IOMemoryDescriptor *md; uint64_t size; uint32_t domain; uint32_t bits; uint8_t *kva; bool host;
+                bool uma; uint32_t umaSlot; uint64_t umaSerial; uint64_t umaOffset; };
+    struct Map { bool used; uint32_t handle; uint64_t va, size; };
+    struct Zombie { Bo bo; uint64_t seq; };
+    static constexpr uint32_t kMaxZombies = 1024, kZombieBatch = 32;
+    static constexpr int kMaxMaps = 4;
+    PhxBringup *owner; Zombie *zombies; uint32_t nZombies; Bo *bos; Map *maps;
+    uint64_t umaOwnerId = 7, lastSeq = 0; void *lock = nullptr; uint32_t vmid = 0; int clientPid = 1;
+    uint64_t visUsed = 0, hiUsed = 0, umaUsed = 0, gttUsed = 0, hostUsed = 0;
+    void boRelease(Bo &b);
+    void reapZombies(bool all);
+    void boUnmapAll(uint32_t h);
+    bool deferZombie(const Bo &freed, uint64_t seq);
+    bool gpuBusy(uint64_t seq);
+    Bo *findBo(uint32_t h);
+    IOReturn doBoFree(IOExternalMethodArguments *a);
+};
+'''
+        harness += bodies
+        harness += r'''
+static IOMemoryDescriptor mds[2 * IOAccelPhxNativeClient::kMaxZombies + 2];   // one per BO ever made
+static int mdsNext = 0;
+static PhxBringup bringup;
+int main() {
+    IOAccelPhxNativeClient c{&bringup, new IOAccelPhxNativeClient::Zombie[IOAccelPhxNativeClient::kMaxZombies], 0,
+                             new IOAccelPhxNativeClient::Bo[PHXN_MAX_BOS](), new IOAccelPhxNativeClient::Map[IOAccelPhxNativeClient::kMaxMaps]()};
+    bringup.retired = 0; c.lastSeq = 50;                    // the GPU is stuck 50 behind
+    // the list fills up with 1024 zombies: each BO lives in slot (i % 15) + 1 and is freed while busy
+    for (int i = 0; i < (int)IOAccelPhxNativeClient::kMaxZombies; i++) {
+        uint32_t h = (i % 15) + 1;
+        c.bos[h] = IOAccelPhxNativeClient::Bo{&mds[mdsNext++], 4096, 2, 0, nullptr, false, false, 0, 0, 0}; liveMds++; c.gttUsed += 4096;   // domain 2: a GTT BO, as doBoCreate would account it
+        IOExternalMethodArguments a; a.scalarInput[0] = h;
+        lockHeld = 1; assert(c.doBoFree(&a) == kIOReturnSuccess); assert(lockHeld); lockHeld = 0;
+        assert(!c.bos[h].md && c.bos[h].size == 0);          // the slot was cleared under the lock
+    }
+    assert(c.nZombies == IOAccelPhxNativeClient::kMaxZombies && liveMds == 1024);
+    // the 1025th wired BO: the list is full, the GPU is stuck. The fallback must release the held ones AND
+    // this BO: no descriptor left alive, visUsed back to 0.
+    sleeps = 0;
+    c.bos[1] = IOAccelPhxNativeClient::Bo{&mds[mdsNext++], 4096, 2, 0, nullptr, false, false, 0, 0, 0}; liveMds++; c.gttUsed += 4096;   // domain 2: a GTT BO, as doBoCreate would account it
+    {
+        IOExternalMethodArguments a; a.scalarInput[0] = 1;
+        lockHeld = 1; assert(c.doBoFree(&a) == kIOReturnSuccess); assert(lockHeld); lockHeld = 0;
+    }
+    assert(sleeps == 2000);                                  // deferZombie waited for the GPU, without the lock
+    assert(c.nZombies == 0 && liveMds == 0 && c.gttUsed == 0);
+    // the same through the UMA branch: the slot goes back to the pool like an idle free
+    c.nZombies = 0;
+    for (int i = 0; i < (int)IOAccelPhxNativeClient::kMaxZombies; i++) {
+        uint32_t h = (i % 15) + 1;
+        c.bos[h] = IOAccelPhxNativeClient::Bo{nullptr, 4096, 4, 0, nullptr, false, true, h, (uint64_t)(100 + i), 0}; c.umaUsed += 4096;
+        IOExternalMethodArguments a; a.scalarInput[0] = h;
+        lockHeld = 1; assert(c.doBoFree(&a) == kIOReturnSuccess); assert(lockHeld); lockHeld = 0;
+    }
+    assert(c.nZombies == IOAccelPhxNativeClient::kMaxZombies && umaFrees == 0);
+    c.bos[1] = IOAccelPhxNativeClient::Bo{nullptr, 4096, 4, 0, nullptr, false, true, 1, 999, 0}; c.umaUsed += 4096;
+    {
+        IOExternalMethodArguments a; a.scalarInput[0] = 1;
+        lockHeld = 1; assert(c.doBoFree(&a) == kIOReturnSuccess); assert(lockHeld); lockHeld = 0;
+    }
+    assert(c.nZombies == 0 && umaFrees == (int)IOAccelPhxNativeClient::kMaxZombies + 1 && c.umaUsed == 0);
+    assert(gBoDeferred == 2 * IOAccelPhxNativeClient::kMaxZombies);   // the two refusals were not counted as deferrals
+    delete[] c.zombies; delete[] c.bos; delete[] c.maps;
     printf("ok\n");
 }
 '''
