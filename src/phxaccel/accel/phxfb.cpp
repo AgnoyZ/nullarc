@@ -41,7 +41,12 @@ SYSCTL_INT(_debug, OID_AUTO, phxfb_alias, CTLFLAG_RW | CTLFLAG_LOCKED, &gAlias, 
            "1 = frames are copied into the scan-out through its system-RAM address (the carve-out), 0 = through the GPU's BAR");
 int gPhxZeroCopy = 0;
 static SInt64 gZcFlips, gZcFaults, gZcFallbacks, gZcReuses, gZcTlbFlushes, gZcPendingWaits;
+// Post-wake observability (read-only). A wake from hibernation powers the DCN down and zcHome(true) disarms
+// zero-copy at the sleep; the next flip re-arms it lazily (zcFlip -> zcArm) and falls back to a copy if zcArm
+// refuses. Nothing here arms, disarms or writes a register: it only reports what happened.
+static SInt64 gZcArmRefused;   // flips whose lazy zcArm() refused: it climbs after a wake that does not re-arm
 static int gZcLastStatus = 0;
+static int phxfb_zc_state_sysctl SYSCTL_HANDLER_ARGS;
 static unsigned int gZcLastFmt = 0;
 int gPhxHwCursor = 0;
 static SInt64 gCurImages, gCurMoves, gCurErrors;
@@ -55,6 +60,10 @@ SYSCTL_PROC(_debug, OID_AUTO, phxfb_zerocopy, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG
 SYSCTL_QUAD(_debug, OID_AUTO, phxfb_zc_flips, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcFlips, "DCN zero-copy scanout flips issued");
 SYSCTL_QUAD(_debug, OID_AUTO, phxfb_zc_faults, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcFaults, "DCN VM faults observed by zero-copy scanout");
 SYSCTL_QUAD(_debug, OID_AUTO, phxfb_zc_fallbacks, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcFallbacks, "zero-copy scanout requests refused");
+SYSCTL_PROC(_debug, OID_AUTO, phxfb_zc_state, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
+            phxfb_zc_state_sysctl, "I", "0 = zero-copy disarmed, 1 = armed, 2 = tripped by a DCN VM fault (read-only)");
+SYSCTL_QUAD(_debug, OID_AUTO, phxfb_zc_arm_refused, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcArmRefused,
+            "zero-copy flips whose lazy re-arm (zcArm) refused: climbs after a wake that does not re-arm");
 SYSCTL_QUAD(_debug, OID_AUTO, phxfb_zc_reuses, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcReuses, "DCN zero-copy VMID slots safely recycled via MMHUB TLB flush");
 SYSCTL_QUAD(_debug, OID_AUTO, phxfb_zc_tlb_flushes, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcTlbFlushes, "MMHUB ENG16 TLB invalidations completed for DCN zero-copy");
 SYSCTL_QUAD(_debug, OID_AUTO, phxfb_zc_pending_waits, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcPendingWaits, "DCN zero-copy flips that waited for a prior flip to latch");
@@ -95,7 +104,8 @@ static IOService *phxBacklightCreate(PhxAMDFB *fb);
 
 static struct sysctl_oid *const kFbOids[] = { &sysctl__debug_phxfb_alias, &sysctl__debug_phxfb_zerocopy,
                                               &sysctl__debug_phxfb_zc_flips, &sysctl__debug_phxfb_zc_faults,
-                                              &sysctl__debug_phxfb_zc_fallbacks, &sysctl__debug_phxfb_zc_reuses,
+                                              &sysctl__debug_phxfb_zc_fallbacks, &sysctl__debug_phxfb_zc_arm_refused,
+                                              &sysctl__debug_phxfb_zc_state, &sysctl__debug_phxfb_zc_reuses,
                                               &sysctl__debug_phxfb_zc_tlb_flushes, &sysctl__debug_phxfb_zc_pending_waits,
                                               &sysctl__debug_phxfb_zc_last_status, &sysctl__debug_phxfb_zc_last_fmt,
                                               &sysctl__debug_phxfb_hwcursor, &sysctl__debug_phxfb_hwcur_images,
@@ -718,6 +728,7 @@ class PhxAMDFB : public IOFramebuffer {
         return result;
     }
 
+
     bool zcArm() {
         if (fZcArmed) return true;
         using namespace phx::dcnzc;
@@ -975,6 +986,9 @@ class PhxAMDFB : public IOFramebuffer {
             }
         }
         if (!zcArm()) {
+            // The lazy re-arm refused (after a wake, a not-yet-idle HUBP or an aperture that is not home yet): this
+            // flip copies. Counted apart from the fallbacks, which also cover requests refused before this point.
+            OSAddAtomic64(1, &gZcArmRefused);
             request->status = phx::dcnzc::kApertureConflict;
             gZcLastStatus = request->status;
             IOReturn home = fZcArmed ? zcHomeLocked(true) : kIOReturnSuccess;
@@ -1346,6 +1360,15 @@ public:
     void stop(IOService *provider) override;
     IOReturn zcDisableImmediate() { return zcHome(true); }
     void hwCursorDisableImmediate() { curDisableImmediate(); }
+    // For debug.phxfb_zc_state: read-only, under the lock the writers hold. A tripped framebuffer is reported as
+    // tripped whether or not it is still armed, as zcFlip() refuses it either way. It writes nothing.
+    int zcState() {
+        if (!fZcLock) return 0;
+        IOLockLock(fZcLock);
+        const int state = fZcTripped ? 2 : (fZcArmed ? 1 : 0);
+        IOLockUnlock(fZcLock);
+        return state;
+    }
     IOReturn enableController() override { return kIOReturnSuccess; }
     bool isConsoleDevice() override { return !fBeside; }
     IODeviceMemory *getApertureRange(IOPixelAperture aperture) override {
@@ -2049,6 +2072,15 @@ static int phxfb_zerocopy_sysctl SYSCTL_HANDLER_ARGS
             (void)fb->zcDisableImmediate();
     }
     return 0;
+}
+
+// Read-only: a write is answered, and changes nothing.
+static int phxfb_zc_state_sysctl SYSCTL_HANDLER_ARGS
+{
+    if (req->newptr) return EPERM;
+    int value = 0;
+    if (PhxAMDFB *fb = __atomic_load_n(&gPhxFbInstance, __ATOMIC_ACQUIRE)) value = fb->zcState();
+    return sysctl_handle_int(oidp, &value, 0, req);
 }
 
 static int phxfb_hwcursor_sysctl SYSCTL_HANDLER_ARGS
