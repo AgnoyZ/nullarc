@@ -54,9 +54,11 @@ Status Space::prepareRange(uint64_t va, uint64_t bytes) {
     }
     if (need > kMaxTables) return Status::NoResources;
     // The walk allocates at `used`, so the reservation must cover the tables already handed out plus this
-    // range's own. Over-reserving by the shared directories it reuses is safe; under-reserving is not.
-    const uint64_t want = static_cast<uint64_t>(used) + need;
-    if (want > kMaxTables) return Status::NoResources;
+    // range's own. It may reuse directories and leaf tables this context already has, so used + need can exceed
+    // kMaxTables for a perfectly valid map into existing tables: clamp the reservation to the hard cap instead of
+    // refusing here. A walk that really needs a new table past kMaxTables still answers NoResources in walk().
+    uint64_t want = static_cast<uint64_t>(used) + need;
+    if (want > kMaxTables) want = kMaxTables;
     if (reserved >= want) return Status::Ok;
     return ensureTables(static_cast<uint32_t>(want)) ? Status::Ok : Status::NoMemory;
 }

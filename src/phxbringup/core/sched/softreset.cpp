@@ -69,19 +69,28 @@ Status Scheduler::wait(const Ticket &t, uint64_t timeoutNs) {
     }
 }
 
-// One queue, under gpuLock: its in-flight range goes into the lost history, and it restarts empty.
+// One queue, under gpuLock: its unfinished range goes into the lost history, and it restarts empty.
 void Scheduler::restartQueue(Queue &c) {
     if (!isReady(c)) return;
     if (c.tail != c.head) {
-        const uint32_t first = c.head & (kDepth - 1), last = (c.tail - 1) & (kDepth - 1);
-        const uint64_t lo = histLoad(&c.fseq[first]), hi = histLoad(&c.fseq[last]);
-        rememberLost(lo, hi);
-        if (ops.lost) {
-            // in sequence order, oldest first
-            for (uint32_t i = c.head; i != c.tail; i++)
-                ops.lost(ops.ctx, histLoad(&c.fseq[i & (kDepth - 1)]), c.fpid[i & (kDepth - 1)]);
+        // The fence's last value is what the GPU finished before the reset: entries at or below it are DONE even if
+        // the retire thread has not popped them yet. They must stay Ok -- their ticket may be waited on after the
+        // reset -- so the lost history starts at the first entry above the fence. Announcing a finished submission
+        // would turn completed work into a false Faulted, which is exactly what a reset must not do.
+        const uint64_t done = queueFence(c);
+        uint32_t first = c.head;
+        while (first != c.tail && histLoad(&c.fseq[first & (kDepth - 1)]) <= done) first++;
+        if (first != c.tail) {
+            const uint32_t firstSlot = first & (kDepth - 1), lastSlot = (c.tail - 1) & (kDepth - 1);
+            const uint64_t lo = histLoad(&c.fseq[firstSlot]), hi = histLoad(&c.fseq[lastSlot]);
+            rememberLost(lo, hi);
+            if (ops.lost) {
+                // in sequence order, oldest first
+                for (uint32_t i = first; i != c.tail; i++)
+                    ops.lost(ops.ctx, histLoad(&c.fseq[i & (kDepth - 1)]), c.fpid[i & (kDepth - 1)]);
+            }
+            atomic_add_i32(&lostSubmits, static_cast<int32_t>(c.tail - first));
         }
-        atomic_add_i32(&lostSubmits, static_cast<int32_t>(c.tail - c.head));
     }
     __atomic_store_n(&c.head, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&c.tail, 0u, __ATOMIC_RELEASE);

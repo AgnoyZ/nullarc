@@ -150,12 +150,16 @@ Ops psp13Ops();      // ip/psp13.cpp
 static constexpr uint32_t kRegSqCmd      = 0x1260 + 0x111b;
 static constexpr uint32_t kRegRlcSafeMode = 0xa000 + 0x0980;
 Status gfxKillWaves(phx_os_ctx *os, uint32_t vmid, bool all);
+// The Gfx block's debug.phx_hang_kills counter (atomic read: the watchdog increments it).
+uint32_t gfx11Kills();
 // The Gfx11 block's own state (its RLC lock is the Device's). The scheduler's Ops::killWaves is this: the block's
 // soft_reset body with one VMID. Takes rlcLock itself; the caller holds nothing above a leaf.
 Status gfxKillWavesLocked(void *ctx, uint32_t vmid, bool all);
 // Installs each block's state: what the Device's blocks[].ctx point at. Called before the traversals.
 void gfx11Bind(phx_os_ctx *os, phx_os_mutex *rlcLock, void **ctxOut);
 void psp13Bind(phx_os_ctx *os, void **ctxOut);
+// The TOS response flag as last observed by psp13's hw_init (telemetry only: the block never refuses bring-up).
+bool psp13TosUp();
 void vcn4Bind(Device *dev, uint32_t instance, void **ctxOut);
 void mes11Bind(const volatile uint32_t *wb, volatile uint32_t *rptr, void **ctxOut);   // the firmware ring's wptr / rptr
 void dcn314Bind(void **ctxOut);
@@ -177,8 +181,15 @@ struct PmState {
     int      cap = 0;         // the governor's SoftMax
     int      modeApplied = 0;
     uint32_t ticks = 0, updates = 0, errors = 0;
-    int      gfxclk = 0, busy = 0, socketMw = 0, gfxTemp = 0;
+    // The live pmStep()'s SmuMetrics_t fields (smu_pm.py:530-558): instantaneous and averaged clocks, activity,
+    // power, temperatures and the per-core C0 mean. Units: MHz, mW, centi-%, centi-C.
+    int      gfxclk = 0, gfxclkAvg = 0, busy = 0, busyAvg = 0;
+    int      fclkAvg = 0, socclk = 0, memclk = 0;
+    int      socketMw = 0, socketMwAvg = 0, coreMwAvg = 0, apuMw = 0, vddMw = 0, socMw = 0;
+    int      gfxTemp = 0, socTemp = 0;
     uint16_t throttler = 0;
+    int      c0 = 0;
+    int      vramWasZero = 0;  // the SMU table page was clear before first use
     int      cgState = 0;
     uint32_t cgApplies = 0;
 };

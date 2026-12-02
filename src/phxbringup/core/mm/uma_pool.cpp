@@ -93,6 +93,9 @@ bool UmaPool::probe(const FbGeometry &fb, Probe *out) {
     Probe p{};
     p.geometry = phx::uma::Geometry{fb.mcBase, fb.physBase, fb.fbBytes, fb.bar0Bytes};
     p.aliasMatched = fb.aliasMatched;
+    p.aliasSame = fb.aliasSame;
+    p.aliasTotal = fb.aliasTotal;
+    p.aliasNonZero = fb.aliasNonZero;
     if (phx::uma::geometryValid(p.geometry) && os_) {
         const uint32_t memsizeMb = phx_os_mmio_read(os_, phx::uma::kRegRccConfigMemsize);
         const uint32_t ipVer     = phx_os_mmio_read(os_, phx::uma::kRegIpDiscoveryVersion);
@@ -160,7 +163,19 @@ bool UmaPool::ensureAdmittedLocked(int requestedMode, bool sleeping) {
             return true;
         }
     }
-    if (!probe_.aliasMatched) return false;   // the shell's verifyUmaAliasReadOnly result (re-run on demand)
+    // The pinned ensureUmaAdmittedLocked re-runs the read-only alias check here if the first probe was taken before
+    // scanout was live. The shell owns BAR0's VA, so the pool asks it; a successful re-check updates the probe and
+    // admission proceeds. This runs under umaLock exactly where the pinned code ran it.
+    if (!probe_.aliasMatched && aliasVerifier_) {
+        uint32_t same = 0, total = 0, nonZero = 0;
+        if (aliasVerifier_->verifyAlias(&same, &total, &nonZero)) {
+            probe_.aliasMatched = true;
+            probe_.aliasSame = same;
+            probe_.aliasTotal = total;
+            probe_.aliasNonZero = nonZero;
+        }
+    }
+    if (!probe_.aliasMatched) return false;
     const phx::uma::Range target = (targetMode == 2) ? probe_.plan.fullHighWindow : probe_.plan.pilotWindow;
     const phx::uma::HostExclusionStatus hostStatus =
         (targetMode == 2) ? probe_.fullHostStatus : probe_.pilotHostStatus;

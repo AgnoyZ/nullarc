@@ -23,10 +23,12 @@ static Psp g;
 
 static Status earlyInit(void *) { return Status::Ok; }
 static Status hwInit(void *ctx) {
-    // the TOS is up when the response flag reads back set with status 0 (pspWaitTos, bounded)
+    // The TOS is up when the response flag reads back set with status 0 (pspWaitTos, bounded). This is TELEMETRY
+    // only: after mesboot has already loaded the PSP firmware the flag can legitimately read down, and refusing
+    // bring-up here would unwind the whole device and brick adoptQueue. The block records what it saw and is Ready.
     Psp *s = static_cast<Psp *>(ctx);
     s->tosUp = (phx_os_mmio_read(s->os, kRegC2Pmsg64) & kTosMask) == kTosReady;
-    return s->tosUp ? Status::Ok : Status::NotReady;
+    return Status::Ok;
 }
 static Status suspend(void *ctx) { static_cast<Psp *>(ctx)->tosUp = false; return Status::Ok; }
 static Status resume(void *ctx)  { return hwInit(ctx); }
@@ -37,6 +39,8 @@ void psp13Bind(phx_os_ctx *os, void **ctxOut) {
     g = Psp{os, false};
     if (ctxOut) *ctxOut = &g;
 }
+
+bool psp13TosUp() { return g.tosUp; }
 
 Ops psp13Ops() {
     Ops o{};

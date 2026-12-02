@@ -2,9 +2,10 @@
 // ip/vcn4.cpp — the VCN 4.0.2 video block.
 //
 // VCN is power-gated by default (smu_v13_0_4_ppsmc.h: "PowerUpVcn 0x07: Power up VCN; VCN is power gated by
-// default"). The live kext's bring-up (tools/upstream34_layout/vcn_power.py) adds PowerUpVcn / PowerDownVcn to
-// the debug SMU allow-list; here the block's hw_init asks ITS DEPENDENCY for it -- Vcn4 -> Smu13 -- through the
-// one mailbox, so the message is serialized with every other SMU message and runs after the SMU is up.
+// default"). The live 4A5DC6E3 leaves it gated until tools/phxctl/vcnboot explicitly sends PowerUpVcn through the
+// debug SMU selector; hw_init must NOT power it up on every boot (that would burn idle VCN power). So this block
+// is VCN's place in the power ORDER only: hw_init marks it ready, powered stays false, and suspend/hw_fini are
+// no-ops until something explicitly powers it. smuPowerVcn() remains the one explicit path (debug selector 100).
 //
 // The decode pipeline itself (tools/phxctl/vcnboot, vcndecode: PSP load, the DPG SRAM boot, the ring test) is
 // the userspace bring-up's and stays there; this block is VCN's place in the power order.
@@ -25,14 +26,10 @@ static Status earlyInit(void *) { return Status::Ok; }
 
 static Status hwInit(void *ctx) {
     Vcn &v = *static_cast<Vcn *>(ctx);
-    // the dependency: the SMU block (Vcn4 -> Smu13), already Ready when this runs
-    const Block *smu = v.dev ? v.dev->find(IdSmu) : nullptr;
-    if (!smu || smu->state != State::Ready || !smu->ctx) return Status::NotReady;
-    // PowerUpVcn: msg 0x07, arg = inst << 16 (the live vcn_power.py)
-    const Status r = smuPowerVcn(smu->ctx, true, v.instance);
-    if (r != Status::Ok) return r;
-    v.powered = true;
-    v.powerUps++;
+    // The dependency is still part of the DAG (Vcn4 -> Smu13, Psp13): the block is only Ready after they are.
+    // But nothing is sent: VCN stays power-gated until an explicit power-on path (the debug selector / vcnboot)
+    // asks the SMU for PowerUpVcn 0x07. This is the live kext's cold-boot behaviour.
+    v.powered = false;
     return Status::Ok;
 }
 
@@ -49,7 +46,7 @@ static Status suspend(void *ctx) {
     return Status::Ok;
 }
 
-static Status resume(void *ctx) { return hwInit(ctx); }
+static Status resume(void *ctx) { return hwInit(ctx); }   // still gated: resume does not power VCN on
 static bool   isIdle(void *ctx) { return !static_cast<Vcn *>(ctx)->powered; }
 static Status hwFini(void *ctx) {
     Vcn &v = *static_cast<Vcn *>(ctx);

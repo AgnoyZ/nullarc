@@ -8,6 +8,8 @@
 //   * a blocked enter() is released by resume_complete() and is then counted;
 //   * suspend_begin(timeout) returns false with a caller still inside and leaves the gate closed (the shell can
 //     retry or abort), and a drain after that caller leaves succeeds;
+//   * a timed-out suspend_begin() is recoverable: the shell calls resume_complete() as its abort path, which
+//     reopens the gate (no permanent wedge) even while the stuck caller is still inside;
 //   * no lock is leaked: the sim's mutex registry is empty after destroy.
 #include <atomic>
 #include <chrono>
@@ -149,12 +151,38 @@ static void testTimeoutWithStuckCaller() {
     phx_os_ctx_destroy(os);
 }
 
+static void testTimeoutAbortReopens() {
+    phx_os_ctx *os = makeCtx();
+    mm::PmGate gate;
+    CHECK_EQ((int)gate.init(os), (int)Status::Ok);
+    std::atomic<bool> leave{false};
+    std::thread stuck([&] {
+        CHECK(gate.enter());
+        while (!leave) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        gate.exit();
+    });
+    while (gate.active() == 0) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    CHECK(!gate.suspend_begin(10ull * 1000ull * 1000ull));   // 10 ms: not drained
+    CHECK(gate.suspended());
+    CHECK(!gate.try_enter());                                  // closed while the shell decides
+    gate.resume_complete();                                    // the shell's abort path (setPowerState timeout)
+    CHECK(!gate.suspended());
+    CHECK(gate.try_enter());                                   // usable again: the device is not wedged
+    gate.exit();
+    leave = true;
+    stuck.join();
+    CHECK_EQ(gate.active(), 0);
+    gate.destroy();
+    phx_os_ctx_destroy(os);
+}
+
 int main() {
     testEnterExit();
     testTryEnterRefusedWhileSuspended();
     testSuspendDrainsInFlight();
     testResumeUnblocksWaiter();
     testTimeoutWithStuckCaller();
+    testTimeoutAbortReopens();
     fprintf(stderr, "test_pm_gate: OK\n");
     return 0;
 }

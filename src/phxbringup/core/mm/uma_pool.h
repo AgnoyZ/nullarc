@@ -29,6 +29,16 @@ public:
     virtual uint64_t gpuRetired() const = 0;
 };
 
+// The shell's verifyUmaAliasReadOnly(): the BAR0-vs-phx-fb-phys alias check needs BAR0's kernel VA, which the pool
+// does not own. The pool calls this on demand when a probe found aliasMatched == false (a black boot screen before
+// desktop scanout is the usual reason), exactly as the pinned ensureUmaAdmittedLocked calls verifyUmaAliasReadOnly
+// again before refusing admission. It returns true and the three sample counts when the alias now matches.
+class AliasVerifier {
+public:
+    virtual ~AliasVerifier() {}
+    virtual bool verifyAlias(uint32_t *same, uint32_t *total, uint32_t *nonZero) = 0;
+};
+
 struct UmaCounters {
     int64_t allocs = 0, frees = 0, faults = 0, fallbacks = 0, bytesLive = 0;
 };
@@ -41,6 +51,7 @@ struct FbGeometry {
     uint64_t fbBytes;     // phx-fb-size: the whole framebuffer (16 MiB aligned)
     uint64_t bar0Bytes;   // phx-fb-aper-len: BAR0 (256 MiB)
     bool     aliasMatched;   // the shell's verifyUmaAliasReadOnly() result (BAR0 and phx-fb-phys alias the same bytes)
+    uint32_t aliasSame = 0, aliasTotal = 0, aliasNonZero = 0;   // its sample counts, for phx-uma-alias-*
 };
 
 // The S4 mirror (s4_save_restore.h) hooks the pool's alloc / free / quarantine so the mirror is always current,
@@ -83,6 +94,9 @@ public:
     bool probe(const FbGeometry &fb, Probe *out);
 
     void setObserver(UmaObserver *o) { observer_ = o; }
+    // On-demand alias re-verification (the pool calls it under umaLock only when the probe says false). Set before
+    // the first query/alloc; the pointer is published once at init time.
+    void setAliasVerifier(AliasVerifier *v) { aliasVerifier_ = v; }
     // While an S4 hold lasts no slot is given out (s4_sleep: umaAlloc refuses while suspended).
     void setSuspended(bool s) { suspended_ = s; }
     bool suspended() const { return suspended_; }
@@ -139,6 +153,7 @@ private:
     int   activeMode_ = 0;
     bool  suspended_ = false;
     UmaObserver *observer_ = nullptr;
+    AliasVerifier *aliasVerifier_ = nullptr;
     UmaCounters counters_{};
 };
 

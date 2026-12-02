@@ -178,11 +178,50 @@ static void testObserverAndSuspended() {
     dev.pool.setObserver(nullptr);
 }
 
+// The pinned ensureUmaAdmittedLocked re-runs verifyUmaAliasReadOnly when the cold-boot probe missed the alias.
+// Here the shell's verifier starts false (black screen), then reports a match once scanout is live: the pool must
+// ask it again on the next alloc and admit without a new probe().
+struct FakeAlias final : mm::AliasVerifier {
+    bool result = false;
+    uint32_t same = 0, total = 0, nonZero = 0;
+    int calls = 0;
+    bool verifyAlias(uint32_t *s, uint32_t *t, uint32_t *n) override {
+        calls++;
+        if (s) *s = same;
+        if (t) *t = total;
+        if (n) *n = nonZero;
+        return result;
+    }
+};
+
+static void testAliasReverifyAdmits() {
+    SimDev dev;
+    mm::UmaPool::Probe p{};
+    mm::FbGeometry noAlias{SimDev::kFbPhys, SimDev::kMcBase, SimDev::kFbBytes, SimDev::kBar0, false};
+    CHECK(dev.pool.probe(noAlias, &p));
+    dev.pool.setMode(1);
+    FakeAlias v;
+    dev.pool.setAliasVerifier(&v);
+    phx::uma::HighUmaAllocator::Allocation a{};
+    CHECK(dev.pool.alloc(1, 4096, 4096, &a) == Status::NoMemory);   // alias still false: refused
+    CHECK(v.calls >= 1);
+    v.result = true;
+    v.same = 4096; v.total = 4096; v.nonZero = 100;
+    CHECK(dev.pool.alloc(1, 4096, 4096, &a) == Status::Ok);         // the on-demand re-check admitted it
+    CHECK(dev.pool.probeResult().aliasMatched);
+    CHECK_EQ(dev.pool.probeResult().aliasSame, 4096u);
+    CHECK_EQ(dev.pool.probeResult().aliasTotal, 4096u);
+    CHECK_EQ(dev.pool.probeResult().aliasNonZero, 100u);
+    CHECK(dev.pool.free(1, a.slot, a.serial, 0) == Status::Ok);
+    dev.pool.setAliasVerifier(nullptr);
+}
+
 int main() {
     testProbeClassification();
     testAllocZeroFree();
     testDirtyCacheNegative();
     testObserverAndSuspended();
+    testAliasReverifyAdmits();
     printf("test_uma_pool: OK\n");
     return 0;
 }

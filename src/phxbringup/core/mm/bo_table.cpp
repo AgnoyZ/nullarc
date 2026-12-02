@@ -42,8 +42,9 @@ BoTable::BoTable() : freeCount_(kMaxBos - 1), liveBos_(0), liveMaps_(0), nZombie
 }
 
 Status BoTable::init(phx_os_ctx *os, uint64_t ownerId, WiredBudget *budget, UmaPool *uma, GpuMapper *gpu, uint32_t vmid,
-                     const Budgets &budgets) {
+                     const Budgets &budgets, BoCounters *counters) {
     os_ = os; ownerId_ = ownerId; budget_ = budget; uma_ = uma; gpu_ = gpu; vmid_ = vmid; budgets_ = budgets;
+    counters_ = counters;
     lock_ = phx_os_mutex_alloc(os, "phx_client", PHX_OS_RANK_CLIENT);
     return lock_ ? Status::Ok : Status::NoMemory;
 }

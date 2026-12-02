@@ -148,6 +148,23 @@ int main() {
         CHECK_EQ(f.s.result(n), Status::Ok);
     }
 
+    // ---- 4b. a finished but not-yet-retired submission is NOT announced as lost ------------------------------
+    // The GPU writes its fence when it finishes; the retire thread may not have popped the queue entry yet. A
+    // reset must leave that ticket Ok -- announcing it lost would turn completed work into a false Faulted.
+    {
+        const sched::Ticket finished = f.submit(1, true, 1);   // gfx queue
+        f.finish(1, finished.seq);                              // the GPU finished it...
+        CHECK_EQ(f.s.result(finished), Status::Ok);             // ... but retire() is NOT called
+        const sched::Ticket inFlight = f.submit(2, true, 1);
+        const size_t before = f.h.lost.size();
+        CHECK_EQ(f.s.softReset(), Status::Ok);
+        CHECK_EQ(f.h.lost.size(), before + 1);                  // only the unfinished one is announced
+        CHECK_EQ(f.h.lost.back(), inFlight.seq);
+        CHECK_EQ(f.s.result(finished), Status::Ok);             // completed work stayed Ok
+        CHECK_EQ(f.s.result(inFlight), Status::Faulted);
+        f.retire();
+    }
+
     // ---- 8. a reset with nothing in flight ---------------------------------------------------------------------
     {
         const uint64_t gen = f.s.generation, lostCount = f.h.lost.size();

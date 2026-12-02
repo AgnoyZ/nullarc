@@ -220,6 +220,7 @@ static bool setup(Smu &s) {
     uint32_t nonzero = 0;
     for (uint32_t i = 0; i < 1024; i++) nonzero |= page[i];
     const bool wasClear = nonzero == 0;
+    s.pm.vramWasZero = wasClear ? 1 : 0;
     for (uint32_t i = 0; i < 1024; i++) page[i] = 0;
     phx::atomic_sfence();
     (void)page[0];
@@ -268,12 +269,26 @@ static void step(Smu &s) {
     s.fails = 0;
     s.pm.ticks++;
     s.pm.updates++;
-    // what the live pmStep records for the sysctls
+    // what the live pmStep records for the sysctls (smu_pm.py:530-558, field for field)
     s.pm.gfxclk = m.GfxclkFrequency;
+    s.pm.gfxclkAvg = m.AverageGfxclkFrequency;
     s.pm.busy = m.GfxActivity / 100;
+    s.pm.busyAvg = m.AverageGfxActivity / 100;
+    s.pm.fclkAvg = m.AverageFclkFrequency;
+    s.pm.socclk = m.SocclkFrequency;
+    s.pm.memclk = m.MemclkFrequency;
     s.pm.socketMw = m.CurrentSocketPower;
+    s.pm.socketMwAvg = m.AverageSocketPower;
+    s.pm.coreMwAvg = m.AverageCorePower;
+    s.pm.apuMw = static_cast<int>(m.ApuPower);
+    s.pm.vddMw = m.Power[0];
+    s.pm.socMw = m.Power[1];
     s.pm.gfxTemp = m.GfxTemperature;
+    s.pm.socTemp = m.SocTemperature;
     s.pm.throttler = m.ThrottlerStatus;
+    uint32_t c0 = 0;
+    for (uint16_t r : m.AverageCoreC0Residency) c0 += r;
+    s.pm.c0 = static_cast<int>(c0 / 8);
     clockPolicy(s, m.GfxActivity / 100);   // the live pmPolicy(m)
     cgPolicy(s);
 }
@@ -358,7 +373,10 @@ PmConfig &smu13Config() { return g.cfg; }
 
 Status smu13Tick() {
     Smu &s = g;
-    if (!s.dev || s.dead || s.sleeping || !s.ready) return Status::NotReady;
+    // No `!s.ready` here: step() itself retries setup() when the SMU is not up yet. The live pmStep() does exactly
+    // this when ready == false && !dead, so a tick after adoptQueue can bring the PM telemetry up lazily even if
+    // hwInitAll() could not complete synchronously (setPowerState/suspend still gate the tick).
+    if (!s.dev || s.dead || s.sleeping) return Status::NotReady;
     step(s);
     return Status::Ok;
 }

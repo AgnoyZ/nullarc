@@ -70,5 +70,7 @@ Ops gfx11Ops() {
     return o;
 }
 
+uint32_t gfx11Kills() { return __atomic_load_n(&g.kills, __ATOMIC_ACQUIRE); }
+
 } // namespace phx::ip
 } // namespace phx
