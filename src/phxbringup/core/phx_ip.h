@@ -171,11 +171,13 @@ void sdma6Bind(void **ctxOut);
 struct PmConfig {
     int mode    = 0;      // 0 PMFW default, 1 fixed range re-asserted every ~10 s, 2 governor on SoftMax
     int gfxMax  = 0;      // mode 1/2: the ceiling asked for (0 = the PMFW's own)
-    int up      = 60;     // governor: busy at or above this % -> the ceiling
-    int target  = 40;     // governor: the load to hold
-    int stepDown = 200;   // governor: the most the ceiling may fall per tick (MHz)
+    int up      = 70;     // governor: busy at or above this % -> the ceiling (the live phx_pm_up default)
+    int target  = 50;     // governor: the load to hold (the live phx_pm_target default)
+    int stepDown = 300;   // governor: the most the ceiling may fall per tick, MHz (the live phx_pm_step_down)
     int cg      = 0;      // 1: GFX clock gating on
-    int periodMs = 100;   // the tick
+    int periodMs = 100;   // the block's own timer when > 0 (the shell owns the timer and passes 0)
+    int tickMs  = 100;    // the period the owner calls smu13Tick() at: mode 1's ~10 s re-assert cadence
+    uint16_t pciDeviceId = 0;   // the provider's device id; 0 = unknown (DriverIf handshake is then the only gate)
 };
 // ---- the one production binding of the 780M's seven blocks --------------------------------------------------------
 // Device::init refuses a block whose ctx is null. Keeping the block list here -- next to the table that registers the

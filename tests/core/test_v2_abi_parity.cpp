@@ -5,7 +5,7 @@
 //   1. ABI: every phxn_* struct size, every selector number, the NVRMSurfShareEsc escape and the telemetry ABI
 //      version are what PhxNativeABI.h / PhxTelemetry.h say, and phx::v2::statusToIor() is total.
 //   2. Tables: the sysctl table carries EVERY live debug.phx* name (61) plus the 4 v2 observables, with the live
-//      types, read-only flags and defaults; the IORegistry table carries every live key, with phx-build=35 and
+//      types, read-only flags and defaults; the IORegistry table carries every live key, with phx-build=36 and
 //      phx-stage="V2". The table is ALSO registered through the sim backend, so "the table is well-formed" is
 //      measured by the OS contract and not only by a scan.
 //   3. The audited backend fixes: read from the source text, because they are properties of code that only
@@ -46,7 +46,7 @@ static_assert(PHXN_SEL_DBG_SMU == 100 && PHXN_SEL_DBG_PSP_RING == 101 && PHXN_SE
               PHXN_SEL_DBG_VRAM_WRITE == 109 && PHXN_SEL_DBG_DOORBELL == 110 && PHXN_SEL_DBG_SYSMEM == 111 &&
               PHXN_SEL_DBG_ADOPTQ == 112 && PHXN_SEL_DBG_CLAIM == 113, "debug selectors 100..113");
 static_assert(PHXN_ABI_VERSION == 1 && PHXN_ABI_MINOR == 12, "ABI 1.12");
-static_assert(kKextBuild == 35, "phx-build 35");
+static_assert(kKextBuild == 36, "phx-build 36");
 static_assert(PHXN_MAX_BOS == 4096 && PHXN_MAX_IBS == 64 && PHXN_MAX_CTX == 64 && PHXN_FENCE_SLOTS == 16,
               "ABI capacity");
 

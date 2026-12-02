@@ -20,9 +20,9 @@ namespace phx {
 namespace v2 {
 
 // ---- identity ------------------------------------------------------------------------------------------------------
-// phx-build / phx-stage are what the live stack's scripts and ioreg checks read. v2 is build 35, stage "V2": a
+// phx-build / phx-stage are what the live stack's scripts and ioreg checks read. v2 is build 36, stage "V2": a
 // different build number on purpose -- "is this the rewrite or the old driver?" must be answerable from ioreg alone.
-static constexpr uint32_t kKextBuild = 35;
+static constexpr uint32_t kKextBuild = 36;
 static constexpr const char *kStage = "V2";
 static constexpr uint32_t kAbiVersion = PHXN_ABI_VERSION;
 static constexpr uint32_t kAbiMinor = PHXN_ABI_MINOR;
