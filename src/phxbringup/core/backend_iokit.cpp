@@ -27,8 +27,12 @@
 
 // PHX_OS_STUB: a service the kext backend does not hook yet logs ONCE (NullMoth's NV_XNU_STUB_HIT discipline), so a
 // missing primitive is visible in the log instead of silently doing nothing.
-#define PHX_OS_STUB(name) do { static volatile bool _hit = false; \
-    if (!OSCompareAndSwap(false, true, &_hit)) IOLog("phx_os_iokit: STUB %s\n", name); } while (0)
+// OSCompareAndSwap takes a volatile UInt32* (not a bool*), and it returns true when the swap HAPPENED -- i.e. on the
+// first hit. The first version passed a bool* (a different, 1-byte object) and logged on every hit but the first.
+// No primitive in this backend is a stub today: the macro exists for the next one, and gate K4 asserts the linked
+// image contains no "phx_os_iokit: STUB" string at all.
+#define PHX_OS_STUB(name) do { static volatile UInt32 _hit = 0; \
+    if (OSCompareAndSwap(0, 1, &_hit)) IOLog("phx_os_iokit: STUB %s\n", name); } while (0)
 
 // ---- objects ------------------------------------------------------------------------------------------------
 struct phx_os_mem {
@@ -72,7 +76,10 @@ struct phx_os_ctx {
     IOLock             *ctxLock;
     // sysctls: registered lazily on the first client, exactly as the live kext does (it starts from the boot
     // collection, before BSD is up).
-    struct sysctl_oid  *oids[64];
+    // 128 slots: the live 4A5DC6E3 registers 61 (debug.phxbos_flush, phxbos_flush_bytes and 59 debug.phx_*), v2 adds
+    // phx_soft_resets / phx_s4_saves / phx_s4_restores / phx_pm_gate_suspended, and a later layer still has room.
+    // 64 (the first cut) could not hold the live table plus one more layer.
+    struct sysctl_oid  *oids[128];
     uint32_t            nOids;
     phx_os_efi_desc   *efi;             // a copy taken once at attach
     uint32_t            efiCount;
@@ -81,11 +88,15 @@ struct phx_os_ctx {
     uint32_t            nTimers;
 };
 
-// ---- HDP flush: the live kext's hdpFlush() verbatim ---------------------------------------------------------
+// ---- HDP flush: the live kext's hdpFlush() verbatim, with the aperture bounds checked -------------------------
+// hdpFlush() is reached from the WC drain (every submission) and from attach; before attach (or on a BAR5 that was
+// rejected) mmio is null, and a null dereference here is a kernel panic on the first submission.
 static inline void hdpFlush(phx_os_ctx *c) {
-    if (c->hdpFlushDword)
+    if (!c || !c->mmio) return;
+    if (c->hdpFlushDword && c->hdpFlushDword < c->mmioDwords)
         c->mmio[c->hdpFlushDword] = 0;
-    (void)c->mmio[kGrbmStatus];
+    if (kGrbmStatus < c->mmioDwords)
+        (void)c->mmio[kGrbmStatus];
 }
 
 // ---- context ------------------------------------------------------------------------------------------------
@@ -151,8 +162,18 @@ extern "C" void phx_os_iokit_attach(phx_os_ctx *c, volatile uint32_t *mmio, uint
 extern "C" void phx_os_iokit_set_ring(phx_os_ctx *c, volatile uint32_t *ringBase) { c->ringBase = ringBase; }
 
 // ---- 1-2 MMIO -----------------------------------------------------------------------------------------------
-extern "C" uint32_t phx_os_mmio_read(phx_os_ctx *c, uint32_t reg) { return c->mmio[reg]; }
-extern "C" void phx_os_mmio_write(phx_os_ctx *c, uint32_t reg, uint32_t val) { c->mmio[reg] = val; }
+// Bounds and attachment are checked HERE, not only in the shell: a register index past the aperture, or a read
+// before phx_os_iokit_attach() ran, dereferenced whatever happened to follow the null mmio pointer (a kernel panic
+// the first time a timer fired before start() finished mapping BAR5). Reads answer 0 and writes are dropped: a
+// register the aperture does not have reads as the PCIe default anyway.
+extern "C" uint32_t phx_os_mmio_read(phx_os_ctx *c, uint32_t reg) {
+    if (!c || !c->mmio || reg >= c->mmioDwords) return 0;
+    return c->mmio[reg];
+}
+extern "C" void phx_os_mmio_write(phx_os_ctx *c, uint32_t reg, uint32_t val) {
+    if (!c || !c->mmio || reg >= c->mmioDwords) return;
+    c->mmio[reg] = val;
+}
 
 // ---- 4-7 memory ---------------------------------------------------------------------------------------------
 extern "C" int phx_os_mem_alloc(phx_os_ctx *c, int kind, uint64_t bytes, uint64_t align, phx_os_mem **out) {
@@ -235,7 +256,13 @@ extern "C" int phx_os_mem_import(phx_os_ctx *c, uint64_t user_va, uint64_t bytes
     const IOReturn r = md->prepare();
     if (r != kIOReturnSuccess) { md->release(); return 1; }
     phx_os_mem *m = (phx_os_mem *)IOMallocZero(sizeof(*m));
-    if (!m) { md->release(); return 1; }
+    if (!m) {
+        // prepare() succeeded: the pages are wired and the descriptor owns the prepare. release() alone leaked the
+        // prepare (the pages stayed wired for the life of the kext); complete() is the unprepare, then release().
+        md->complete();
+        md->release();
+        return 1;
+    }
     m->magic = kMemMagic; m->kind = PHX_OS_MEM_SYS_PAGES; m->bytes = bytes; m->hostMd = md;
     *out = m;
     return 0;
@@ -262,7 +289,8 @@ extern "C" int phx_os_cache_maint(phx_os_ctx *c, int op, const void *kva, uint64
         // gpuSubmit L936-945: sfence; read back the ring base; HDP flush; mfence. (The shell writes the writeback
         // shadow between the two halves exactly as the live kext does: it calls this twice with the wb write between.)
         __asm__ __volatile__("sfence" ::: "memory");
-        (void)*reinterpret_cast<const volatile uint32_t *>(c->ringBase);   // the ring base the shell installed
+        if (c && c->ringBase)   // the ring base the shell installed; null before adoptQueue
+            (void)*reinterpret_cast<const volatile uint32_t *>(c->ringBase);
         hdpFlush(c);
         __asm__ __volatile__("mfence" ::: "memory");
         return 0;
@@ -308,7 +336,18 @@ extern "C" uint64_t phx_os_time_ns(phx_os_ctx *c) {
     absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
     return ns;
 }
-extern "C" void phx_os_sleep_us(phx_os_ctx *c, uint32_t us) { (void)c; IOSleep(us ? us : 1); }
+// IOSleep() takes MILLISECONDS (IODelay takes microseconds). The first version passed the microsecond count
+// straight through, so every 1000 us sleep -- the BO zombie hold (2000 of them), the UMA free wait (2000), the
+// scheduler's ring-space retry -- slept 1000 ms instead of 1 ms: a client close that should have waited 2 s could
+// wait half an hour with the GPU lock in play. Every core caller passes exactly 1000 us, so the conversion is the
+// live kext's IOSleep(1) restored; a sub-millisecond request spins in IODelay (it cannot be expressed in ms) and 0
+// is a no-op rather than a surprise 1 ms.
+extern "C" void phx_os_sleep_us(phx_os_ctx *c, uint32_t us) {
+    (void)c;
+    if (!us) return;
+    if (us < 1000) { IODelay(us); return; }
+    IOSleep((us + 999) / 1000);
+}
 extern "C" void phx_os_delay_us(phx_os_ctx *c, uint32_t us) { (void)c; IODelay(us); }
 
 // ---- 17 log: formatted ONCE into a bounded stack buffer, then one IOLog ----------------------------------
@@ -333,24 +372,33 @@ extern "C" void phx_os_log(phx_os_ctx *c, int level, const char *fmt, ...) {
 // expansion does too). Only the two variable-backed types are supported; 'p' (proc) sysctls are the shell's.
 extern "C" int phx_os_sysctl_register(phx_os_ctx *c, const struct phx_os_sysctl_def *defs, uint32_t count) {
     if (!defs) return count ? 1 : 0;
+    if (!c) return 1;
+    const uint32_t kMaxOids = (uint32_t)(sizeof(c->oids) / sizeof(c->oids[0]));
+    // Capacity first: a table that does not fit must not register half of itself and leave the rest of the caller's
+    // OIDs pointing at variables the kernel cannot see.
+    if (count > kMaxOids || c->nOids + count > kMaxOids) return 1;
     for (uint32_t i = 0; i < count; i++) {
         if (!defs[i].name || !defs[i].var || (defs[i].type != PHX_OS_SYSCTL_TYPE_INT && defs[i].type != PHX_OS_SYSCTL_TYPE_QUAD))
             return 1;
-        if (c->nOids >= 64) return 1;
         // The same struct the SYSCTL_INT / SYSCTL_QUAD macros build, field by field: SYSCTL_STRUCT_INIT
         // stringifies its name argument (#name), so a runtime name cannot go through it. The macro puts the
         // struct in a linker set that registers at load, before BSD is up; the live kext registers lazily on
         // the first client, and so does this. INT: arg2 = sizeof(int), fmt "I"; QUAD: arg2 = 0, fmt "Q".
+        // The handler follows the TYPE: CTLTYPE_QUAD with sysctl_handle_int (the first cut set it unconditionally)
+        // reads and writes a 4-byte int where the caller's quad lives, i.e. the top half of every 64-bit counter
+        // was never read and a write truncated the value. XNU dispatches on oid_handler, not on oid_kind.
         const bool isInt = defs[i].type == PHX_OS_SYSCTL_TYPE_INT;
+        const bool rdOnly = (defs[i].flags & PHX_OS_SYSCTL_RD) != 0;
         struct sysctl_oid *oid = (struct sysctl_oid *)IOMallocZero(sizeof(*oid));
         if (!oid) return 1;
         oid->oid_parent  = &sysctl__debug_children;
         oid->oid_number  = OID_AUTO;
-        oid->oid_kind    = (int)((isInt ? CTLTYPE_INT : CTLTYPE_QUAD) | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+        oid->oid_kind    = (int)((isInt ? CTLTYPE_INT : CTLTYPE_QUAD) |
+                                 (rdOnly ? CTLFLAG_RD : CTLFLAG_RW) | CTLFLAG_LOCKED | CTLFLAG_OID2);
         oid->oid_arg1    = defs[i].var;
         oid->oid_arg2    = (int)(isInt ? sizeof(int) : 0);
         oid->oid_name    = defs[i].name;
-        oid->oid_handler = sysctl_handle_int;
+        oid->oid_handler = isInt ? sysctl_handle_int : sysctl_handle_quad;
         oid->oid_fmt     = isInt ? "I" : "Q";
         oid->oid_descr   = defs[i].desc;
         oid->oid_version = SYSCTL_OID_VERSION;
@@ -361,38 +409,53 @@ extern "C" int phx_os_sysctl_register(phx_os_ctx *c, const struct phx_os_sysctl_
 }
 
 // ---- 19 periodic timer: thread_call, with the cancel_wait contract -------------------------------------------
+// `stop` is the documented thread_call self-rearm idiom (the live kext's hangStop/hangCall): set it with RELEASE
+// before cancel_wait, read it with ACQUIRE before re-arming, so a tick that is already running either sees the flag
+// and does not arm again, or armed before the cancel and is cancelled by it.
 static void phxOsTimerTick(thread_call_param_t p0, thread_call_param_t) {
     PhxOsTimer *t = (PhxOsTimer *)p0;
-    if (t->stop) return;
+    if (__atomic_load_n(&t->stop, __ATOMIC_ACQUIRE)) return;
     t->fn(t->arg);
-    if (!t->stop) {
+    if (!__atomic_load_n(&t->stop, __ATOMIC_ACQUIRE)) {
         uint64_t d;
         clock_interval_to_deadline(t->periodMs, kMillisecondScale, &d);
         thread_call_enter_delayed(t->call, d);
     }
 }
 
+// The timers[] registry is written by a client's start/stop thread and by timer cancellation from any thread: the
+// first cut mutated it lock-free (two cancels could hand out the same slot twice and lose a timer). Every mutation
+// is under ctxLock now. thread_call_cancel_wait() is called with the lock DROPPED: it waits for a running callback,
+// and the callback must never be blocked behind the registry lock.
 extern "C" int phx_os_timer_periodic(phx_os_ctx *c, uint32_t period_ms, phx_os_timer_fn fn, void *arg, void **timer_out) {
+    if (!c) return 1;
     if (timer_out == nullptr && fn == nullptr) {
         // cancel: thread_call_cancel_wait, free, unregister
         PhxOsTimer *t = (PhxOsTimer *)arg;
         if (!t) return 0;
-        t->stop = true;
+        __atomic_store_n(&t->stop, true, __ATOMIC_RELEASE);
         thread_call_cancel_wait(t->call);
+        if (c->ctxLock) IOLockLock(c->ctxLock);
+        for (uint32_t i = 0; i < c->nTimers; i++)
+            if (c->timers[i] == t) { c->timers[i] = c->timers[--c->nTimers]; break; }
+        if (c->ctxLock) IOLockUnlock(c->ctxLock);
         thread_call_free(t->call);
-        for (uint32_t i = 0; i < t->ctx->nTimers; i++)
-            if (t->ctx->timers[i] == t) { t->ctx->timers[i] = t->ctx->timers[--t->ctx->nTimers]; break; }
         IOFree(t, sizeof(*t));
         return 0;
     }
-    if (!fn || !timer_out || !period_ms || c->nTimers >= 16) return 1;
+    if (!fn || !timer_out || !period_ms) return 1;
     *timer_out = nullptr;
+    const uint32_t kMaxTimers = (uint32_t)(sizeof(c->timers) / sizeof(c->timers[0]));
     PhxOsTimer *t = (PhxOsTimer *)IOMallocZero(sizeof(*t));
     if (!t) return 1;
     t->fn = fn; t->arg = arg; t->ctx = c; t->periodMs = period_ms;
     t->call = thread_call_allocate(phxOsTimerTick, t);
     if (!t->call) { IOFree(t, sizeof(*t)); return 1; }
-    c->timers[c->nTimers++] = t;
+    if (c->ctxLock) IOLockLock(c->ctxLock);
+    const bool full = c->nTimers >= kMaxTimers;
+    if (!full) c->timers[c->nTimers++] = t;
+    if (c->ctxLock) IOLockUnlock(c->ctxLock);
+    if (full) { thread_call_free(t->call); IOFree(t, sizeof(*t)); return 1; }
     uint64_t d;
     clock_interval_to_deadline(period_ms, kMillisecondScale, &d);
     thread_call_enter_delayed(t->call, d);
