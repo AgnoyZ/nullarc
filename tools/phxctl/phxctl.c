@@ -31,8 +31,10 @@
 #define SEL_DBG_PSP_RAW 107
 #define SEL_DBG_WRITE_REG 108
 #define SEL_DBG_VRAM_WRITE 109
+#define SEL_DBG_FAULT 114
 
 static io_connect_t conn;
+static uint64_t hello_abi, hello_build;   // the HELLO reply the open already required; printed by `hello`
 
 static int open_kext(void)
 {
@@ -55,6 +57,8 @@ static int open_kext(void)
       fprintf(stderr, "Hello: 0x%08x\n", kr);
       return -1;
    }
+   hello_abi = out[0];
+   hello_build = out[1];
    return 0;
 }
 
@@ -132,11 +136,46 @@ int main(int argc, char **argv)
    if (open_kext())
       return 1;
 
-   if (!strcmp(argv[1], "layout")) {
+   if (!strcmp(argv[1], "hello")) {
+      // The identity half of the startup admission: the build the client will actually talk to, and the ABI it speaks.
+      printf("hello abi=0x%llx build=%llu\n", (unsigned long long)hello_abi, (unsigned long long)hello_build);
+      return IOServiceClose(conn) ? 74 : 0;
+   } else if (!strcmp(argv[1], "layout")) {
       printf("%llu %llu %llu %llu %llu %llu\n",
              (unsigned long long)(uint32_t)phx34_live.tocMC, (unsigned long long)(phx34_live.tocMC >> 32),
              (unsigned long long)(uint32_t)phx34_live.tmrMC, (unsigned long long)(phx34_live.tmrMC >> 32),
              (unsigned long long)(uint32_t)phx34_live.tmrPhysical, (unsigned long long)(phx34_live.tmrPhysical >> 32));
+      return IOServiceClose(conn) ? 74 : 0;
+   } else if (!strcmp(argv[1], "fault")) {
+      // Read-only first-fault snapshot (selector 114). A healthy device: magic answers, valid == 0.
+      uint64_t in[1] = {0}, out[16] = {0};
+      uint32_t n = 16;
+      kern_return_t kr = IOConnectCallScalarMethod(conn, SEL_DBG_FAULT, in, 1, out, &n);
+      if (kr || n != 16) {
+         fprintf(stderr, "fault: transport/size failure kr 0x%08x scalars %u/16\n", kr, n);
+         return 74;
+      }
+      char name[17];
+      for (int i = 0; i < 16; i++) {
+         const char c = (char)((out[14 + i / 8] >> (8 * (i % 8))) & 0xff);
+         name[i] = (c >= 0x20 && c < 0x7f && c != '"' && c != '\\') ? c : '?';
+      }
+      name[16] = '\0';
+      const uint64_t flags = out[1];
+      printf("{\"magic\":%llu,\"valid\":%llu,\"reason\":%llu,\"queue\":%llu,\"stage\":%llu,"
+             "\"generation\":%llu,\"seq\":%llu,\"fence\":%llu,\"vmid\":%llu,\"pid\":%lld,"
+             "\"now_ns\":%llu,\"submit_ns\":%llu,\"resets\":%llu,\"later_events\":%llu,"
+             "\"head\":%llu,\"tail\":%llu,\"wptr\":%llu,\"done_end\":%llu,\"vm_ctx\":%llu,"
+             "\"vm_last_seq\":%llu,\"name\":\"%s\"}\n",
+             (unsigned long long)out[0], (unsigned long long)(flags & 0xff),
+             (unsigned long long)((flags >> 8) & 0xff), (unsigned long long)((flags >> 16) & 0xff),
+             (unsigned long long)((flags >> 24) & 0xff), (unsigned long long)out[2],
+             (unsigned long long)out[3], (unsigned long long)out[4], (unsigned long long)out[5],
+             (long long)(int64_t)out[6], (unsigned long long)out[7], (unsigned long long)out[8],
+             (unsigned long long)(out[9] & 0xffffffffu), (unsigned long long)(out[9] >> 32),
+             (unsigned long long)(out[10] & 0xffffffffu), (unsigned long long)(out[10] >> 32),
+             (unsigned long long)(out[11] & 0xffffffffu), (unsigned long long)(out[11] >> 32),
+             (unsigned long long)out[12], (unsigned long long)out[13], name);
       return IOServiceClose(conn) ? 74 : 0;
    } else if (!strcmp(argv[1], "regs")) {
       for (int i = 2; i < argc; i++) {
