@@ -117,8 +117,13 @@ struct IpDev {
                 t[68] = 4300;  // AverageSocketPower
                 t[69] = 3000;  // AverageCorePower
                 for (uint32_t i = 0; i < 8; i++) t[70 + i] = static_cast<uint16_t>(1000 + i * 100);  // C0[0..7]
-            } else if (arg == 4) {                          // DpmClocks: MinGfxClk at 296, MaxGfxClk at 298
-                t[148] = 400; t[149] = 2200;
+            } else if (arg == 4) {                          // DpmClocks: MinGfxClk uint32 at +296, MaxGfxClk at +300
+                uint8_t *dpm = d->fb.data() + 0x1200000;
+                const uint32_t lo = 400, hi = 2200;
+                for (uint32_t i = 0; i < 4; i++) {
+                    dpm[296 + i] = static_cast<uint8_t>((lo >> (8 * i)) & 0xFF);
+                    dpm[300 + i] = static_cast<uint8_t>((hi >> (8 * i)) & 0xFF);
+                }
             }
         }
         *resp = 0x01u; return 0;

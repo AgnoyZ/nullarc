@@ -325,9 +325,13 @@ bool PhxBringup::start(IOService *provider) {
     if (phx_os_timer_periodic(os_, 500, &PhxBringup::watchdogTick, this, &watchdogTimer_) != 0) {
         watchdogTimer_ = nullptr;
     }
-    uint32_t period = static_cast<uint32_t>(ints_[static_cast<uint32_t>(Var::PmMs)]);
-    if (period < 50) period = 50;
-    if (phx_os_timer_periodic(os_, period, &PhxBringup::pmTick, this, &pmTimer_) != 0) pmTimer_ = nullptr;
+    // the live pmTick(): phx_pm_ms = 0 keeps the timer alive at 1 s so a later sysctl write takes effect (the
+    // gate below only runs the SMU step while phx_pm_ms > 0), and anything under 50 ms runs at 50.
+    int period = ints_[static_cast<uint32_t>(Var::PmMs)];
+    if (period <= 0) period = 1000;
+    else if (period < 50) period = 50;
+    if (phx_os_timer_periodic(os_, static_cast<uint32_t>(period), &PhxBringup::pmTick, this, &pmTimer_) != 0)
+        pmTimer_ = nullptr;
 
     IOLog("PhxBringup: v2 service up (build %u, mmio %llu KiB, bar0 %llu MiB, uma mode %d, debug %d)\n", kKextBuild,
           (unsigned long long)(info.bar5_len >> 10), (unsigned long long)(fbAperLen_ >> 20), uma_.mode(), debug_ ? 1 : 0);
@@ -434,7 +438,8 @@ void PhxBringup::pmTick(void *arg) {
     if (!d || d->stopped_ || d->sleeping_) return;
     if (!d->pmGate_.try_enter()) return;
     d->applyTuningInputs();
-    ip::smu13Tick();
+    // the live pmTick(): phx_pm_ms = 0 is telemetry OFF, not a faster tick
+    if (d->ints_[static_cast<uint32_t>(Var::PmMs)] > 0) ip::smu13Tick();
     d->refreshSysctls();
     d->pmGate_.exit();
 }
@@ -951,6 +956,9 @@ phx::Status PhxBringup::bindBlocks(phx::ip::Device *dev, void *ctx) {
     p.pm.stepDown = d->ints_[static_cast<uint32_t>(Var::PmStepDown)];
     p.pm.cg = d->ints_[static_cast<uint32_t>(Var::PmCg)];
     p.pm.periodMs = 0;   // one timer: the shell's, behind the counted gate
+    const int tickMs = d->ints_[static_cast<uint32_t>(Var::PmMs)];
+    p.pm.tickMs = tickMs > 50 ? tickMs : 50;   // the period the shell's PM timer runs at
+    p.pm.pciDeviceId = d->pci_->configRead16(2);   // the live pmSetup's SMU 13.0.4 device gate
     return phx::ip::bind780m(dev, p);
 }
 
@@ -967,6 +975,8 @@ void PhxBringup::applyTuningInputs() {
     pm.stepDown = ints_[static_cast<uint32_t>(Var::PmStepDown)];
     pm.cg = ints_[static_cast<uint32_t>(Var::PmCg)];
     pm.periodMs = 0;
+    const int tickMs = ints_[static_cast<uint32_t>(Var::PmMs)];
+    pm.tickMs = tickMs > 50 ? tickMs : 50;   // mode 1's re-assert cadence follows the shell's timer
 }
 
 void PhxBringup::refreshSysctls() {

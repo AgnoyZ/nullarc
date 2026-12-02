@@ -122,8 +122,10 @@ static void clockPolicy(Smu &s, int busy) {
     const phxpm::Range r = phxpm::clampRange(0, s.cfg.gfxMax, s.pm.dpmMin, s.pm.dpmMax);
     const int lo = r.lo, hi = r.hi;
     if (mode == 1) {
-        // as Linux AUTO: set the range, re-assert it every ~10 s in case a GFX power-up reset it
-        const uint32_t period = static_cast<uint32_t>(s.cfg.periodMs > 50 ? s.cfg.periodMs : 50);
+        // as Linux AUTO: set the range, re-assert it every ~10 s in case a GFX power-up reset it. The cadence is
+        // in TICKS, so it must use the period the owner actually calls smu13Tick() at (tickMs), not periodMs:
+        // the shell owns the timer and sets periodMs = 0 on purpose.
+        const uint32_t period = static_cast<uint32_t>(s.cfg.tickMs > 50 ? s.cfg.tickMs : 50);
         const uint32_t every = static_cast<uint32_t>(10000 / period);
         if (s.pm.modeApplied != 1 || s.pm.hardMin != lo || s.pm.softMax != hi || (every && s.pm.ticks % every == 0))
             if (setRange(s, lo, hi)) s.pm.modeApplied = 1;
@@ -210,6 +212,14 @@ static_assert(__builtin_offsetof(Metrics, MetricsCounter) == 156, "MetricsCounte
 // ---- setup: the live pmSetup() --------------------------------------------------------------------------------------
 static bool setup(Smu &s) {
     if (s.dead) return false;
+    // SMU 13.0.4 only (the live pmSetup's first gate): Phoenix 0x15bf / 0x15c8 and this 780M (0x1900). Raphael
+    // 0x164e speaks SMU 13.0.5. 0 = the owner did not say; the DriverIf handshake below is then the gate.
+    if (s.cfg.pciDeviceId && s.cfg.pciDeviceId != 0x15bf && s.cfg.pciDeviceId != 0x15c8 &&
+        s.cfg.pciDeviceId != 0x1900) {
+        s.pm.state = -1;
+        s.dead = true;
+        return false;
+    }
     if (!s.os || !s.aper || !s.mcBase || kSmuTableVramOff + 4096 > s.aper->fbBytes) { s.pm.state = -2; s.dead = true; return false; }
     uint32_t ifv = 0, after = 0;
     if (!send(s, kMsgGetDriverIfVersion, 0, &ifv, &after) || after != kDriverIfVersion) {
@@ -233,10 +243,13 @@ static bool setup(Smu &s) {
         return false;
     }
     // the GFX range the PMFW allows (Linux smu_v13_0_4_set_fine_grain_gfx_freq_parameters). DpmClocks_t is an
-    // array of 16-bit MHz entries: MinGfxClk at 296, MaxGfxClk at 298 -- two uint16, not one uint32.
-    uint16_t dpm[kDpmClocksBytes / 2];
+    // array of 32-bit MHz entries: MinGfxClk at +296 and MaxGfxClk at +300 (tools/upstream34_layout/smu_pm.py:
+    // "MinGfxClk at +296, MaxGfxClk at +300, 304 bytes in all"), not two uint16 at +296/+298: reading +298 as a
+    // uint16 reads the high half of MinGfxClk (0 for every real clock), which leaves the range empty.
+    static_assert(kDpmClocksBytes % 4 == 0, "DpmClocks_t is an array of 32-bit entries");
+    uint32_t dpm[kDpmClocksBytes / 4];
     if (transfer(s, kTableDpmClocks, dpm, sizeof(dpm)) == Status::Ok) {
-        const uint32_t lo = dpm[kDpmClocksMinGfxOff / 2], hi = dpm[kDpmClocksMinGfxOff / 2 + 1];
+        const uint32_t lo = dpm[kDpmClocksMinGfxOff / 4], hi = dpm[kDpmClocksMinGfxOff / 4 + 1];
         if (lo >= 100 && hi <= 4000 && lo < hi) { s.pm.dpmMin = static_cast<int>(lo); s.pm.dpmMax = static_cast<int>(hi); }
     }
     phx_os_log(s.os, PHX_OS_LOG_INFO, "smu13: driver table at MC 0x%llx (page was %s), GFX DPM %d..%d MHz",
@@ -343,7 +356,8 @@ static Status hwFini(void *ctx) {
     if (s.timer) { phx_os_timer_periodic(s.os, 0, nullptr, nullptr, &s.timer); s.timer = nullptr; }
     s.sleeping = true;
     if (s.cgOn) { s.cfg.cg = 0; cgPolicy(s); }
-    if (s.pm.modeApplied) setRange(s, s.pm.dpmMin, s.pm.dpmMax);
+    // the live stop(): only a block that came up and has a PMFW range to hand back sends anything
+    if (s.ready && s.pm.modeApplied && s.pm.dpmMax) setRange(s, s.pm.dpmMin, s.pm.dpmMax);
     s.pm.modeApplied = 0;
     s.ready = false;
     return Status::Ok;
