@@ -307,3 +307,14 @@ branch: `tests/core/test_fault_capture.cpp`, `tests/test_phx_v2_startup.py`,
 No kext was installed, loaded or signed with a real identity; no EFI, NVRAM, launchd or boot-args change; no
 GPU submission or hardware trial; no reboot. `src/phxbringup/PhxBringup.cpp` (baseline `81f45aa2…`) is
 untouched, and withdrawn build 41/42 remain out of scope.
+
+## Offline delivery (this branch)
+
+`build/v2-startup-package-5a3f9bb` was staged from the clean commit `5a3f9bb` with the reviewed
+MacKernelSDK. The candidate `PhxBringup.kext` binary SHA-256 is
+`961f34561fff48778fcb2a210ceda66a4ed6f9a5dc82a9a15d535f8912e728fa` (Info.plist
+`05d17cf6d755730497021298d4f57153066d4d64228fdcf28e358b61a82375a5`); a live kext UUID exists only after
+the owner installs it, so the running baseline UUID remains `701B7D47-69B9-35C5-BC47-F36AA7287DBB` (build
+36) until then. The package is not installed and performed no hardware, EFI, NVRAM or launchd action;
+`manifest.json` hashes all 30 files, both configurations and the protected scripts. Trial entry:
+`startup-config.trial.json` (`expect_build` 36); production entry: `startup-config.build34.json` (34).
