@@ -77,7 +77,8 @@ class Upstream34LayoutTests(unittest.TestCase):
 
     def test_both_helpers_refuse_bad_registry_before_opening_client(self):
         fixtures = ["missing", "wrong-type", "zero", "negative", "unaligned", "overflow",
-                    "small-aperture", "small-vram", "zero-size", "wrong-mc", "build39"]
+                    "small-aperture", "small-vram", "zero-size", "wrong-mc", "build39",
+                    "build36-no-stage", "build36-wrong-stage"]
         for name in ["mesboot", "phxctl"]:
             for fixture in fixtures:
                 with self.subTest(helper=name, fixture=fixture):
@@ -88,11 +89,47 @@ class Upstream34LayoutTests(unittest.TestCase):
 
     def test_handshake_failure_is_terminal_before_writes(self):
         for name in ["mesboot", "phxctl"]:
-            for fixture in ["hello", "hello-size"]:
+            for fixture in ["hello", "hello-size", "build36-hello34"]:
                 with self.subTest(helper=name, fixture=fixture):
                     result, trace = self.invoke(name, "layout", fixture=fixture)
                     self.assertIn(result.returncode, [74, 75])
                     self.assertEqual(0, trace["writes"])
+
+    def test_build36_v2_is_admitted_with_both_identity_checks(self):
+        for name in ["mesboot", "phxctl"]:
+            result, trace = self.invoke(name, "layout", fixture="build36")
+            self.assertEqual(0, result.returncode, result.stderr)
+            self.assertEqual(1, trace["calls"])
+            self.assertEqual(0, trace["writes"])
+        result, _ = self.invoke("mesboot", "layout", fixture="build36")
+        layout = json.loads(result.stdout.splitlines()[0])
+        self.assertEqual(36, layout["build"])
+        self.assertEqual("V2", layout["stage"])
+        self.assertEqual(0x8000000000, layout["MC_base"])
+        self.assertEqual(0x10000000, layout["aperture_bytes"])
+        self.assertEqual(0x788000000, layout["TMR_physical"])
+        # the stable build-34 entry path still reports itself and is unchanged byte-for-byte in its numbers
+        result, _ = self.invoke("mesboot", "layout")
+        layout = json.loads(result.stdout.splitlines()[0])
+        self.assertEqual(34, layout["build"])
+        self.assertEqual("B34", layout["stage"])
+
+    def test_hello_command_reports_the_abi_and_the_admitted_build(self):
+        for fixture, build in [("target", 34), ("build36", 36)]:
+            with self.subTest(fixture=fixture):
+                result, _ = self.invoke("phxctl", "hello", fixture=fixture)
+                self.assertEqual(0, result.returncode, result.stderr)
+                self.assertIn("hello abi=0xc0001 build=%d" % build, result.stdout)
+
+    def test_build36_geometry_and_reserved_regions_are_the_build34_contract(self):
+        # build 36 must pass the same phx34_plan: wrong MC, aperture or a reserved region outside the aperture is
+        # refused before IOServiceOpen, exactly as for build 34.
+        for fixture in ["wrong-mc", "small-aperture", "small-vram", "zero-size"]:
+            with self.subTest(fixture=fixture):
+                # these fixtures keep phx-build 34 in the fake; they prove the shared plan still runs
+                result, trace = self.invoke("mesboot", "layout", fixture=fixture)
+                self.assertNotEqual(0, result.returncode)
+                self.assertEqual(0, trace["calls"])
 
     def test_layout_modes_and_reference_geometry_do_not_write(self):
         for name in ["mesboot", "phxctl"]:

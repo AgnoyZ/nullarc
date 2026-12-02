@@ -819,9 +819,10 @@ int main(int argc, char **argv)
    if (open_kext()) return 1;
    if (argc < 2) { fprintf(stderr, "mesboot gart|mes|kiq|all\n"); return 2; }
    if (!strcmp(argv[1], "layout")) {
-      printf("{\"build\":34,\"MC_base\":%llu,\"physical_base\":%llu,\"VRAM_bytes\":%llu,"
+      printf("{\"build\":%llu,\"stage\":\"%s\",\"MC_base\":%llu,\"physical_base\":%llu,\"VRAM_bytes\":%llu,"
              "\"aperture_bytes\":%llu,\"table_physical\":%llu,\"default_physical\":%llu,"
              "\"system_aperture_high\":%u,\"TMR_physical\":%llu,\"GPU_commands\":0}\n",
+             (unsigned long long)phx34_build, phx34_stage,
              (unsigned long long)VRAM_MC, (unsigned long long)FB_PA,
              (unsigned long long)phx34_live.geometry.bytes, (unsigned long long)phx34_live.geometry.aperture,
              (unsigned long long)phx34_live.tablePhysical, (unsigned long long)phx34_live.defaultPhysical,
