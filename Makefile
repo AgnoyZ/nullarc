@@ -623,7 +623,8 @@ CORE_LIBCXX    := $(SDKROOT_PATH)/usr/include/c++/v1
 CORE_CXXFLAGS := -std=c++17 -fno-rtti -fno-exceptions -Wall -Wextra -Werror -DPHX_OS_SIM \
                  -isystem $(CORE_LIBCXX) -I$(CORE_TEST_DIR) -I$(CORE_DIR) -Isrc/phxbringup
 CORE_SIM       := $(CORE_DIR)/backend_sim.cpp $(wildcard $(CORE_DIR)/mm/*.cpp) \
-                  $(wildcard $(CORE_DIR)/vm/*.cpp) $(wildcard $(CORE_DIR)/sched/*.cpp)
+                  $(wildcard $(CORE_DIR)/vm/*.cpp) $(wildcard $(CORE_DIR)/sched/*.cpp) \
+                  $(wildcard $(CORE_DIR)/ip/*.cpp)
 
 CORE_UNIT_TESTS := test_os_iface_sim test_bo_table test_uma_pool test_zombie_retire \
                    test_s4_save_restore test_budgets test_lock_order test_pinned_parity test_gpuvm \

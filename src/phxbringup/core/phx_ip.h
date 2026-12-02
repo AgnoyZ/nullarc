@@ -1,0 +1,196 @@
+// SPDX-License-Identifier: MIT
+// phx_ip.h — the IP block layer of phx_core (blueprint §2.4). OS-agnostic: no IOKit, no STL, fixed capacity,
+// talking to the OS only through os_iface.h.
+//
+// What moves here from the live PhxBringup.cpp:
+//   the bring-up's blocks, each its own braces today (PSP boot, MES, SMU messages, the GC rings, DCN, VCN)
+//     -> one Ops table per block (ip/ip_table.cpp) and one Device that walks them in dependency order
+//   doDbgSmu / smuMessage / the SMU PM patch (tools/upstream34_layout/smu_pm.py) -> Smu13 (ip/smu13.cpp)
+//   PowerUpVcn (tools/upstream34_layout/vcn_power.py)                            -> Vcn4::hw_init (ip/vcn4.cpp)
+//   killWaves (SQ_CMD inside RLC safe mode)                                        -> Gfx11::soft_reset (ip/gfx11.cpp)
+//
+// NVRM's shape, on the 780M's DAG (src/amd/amdgpu's init sequence, gfx_v11_0 / mes_v11_0 / smu_v13_0):
+//
+//   Gfx11  -> Smu13, Psp13, Mes11          Mes11  -> Psp13
+//   Dcn314 -> Smu13                        Vcn4   -> Smu13, Psp13
+//   Sdma6  -> Mes11, Psp13                Smu13, Psp13 -> nothing
+//
+// early_init runs leaves first (a block after everything it depends on), hw_init the same way, suspend in REVERSE
+// (a block before everything that depends on it), resume forward again, hw_fini in reverse. soft_reset calls each
+// block that has a reset, in forward order. The traversal is ITERATIVE (a work list over a dependency bitmask): no
+// recursion, and a cycle is refused at init rather than walked.
+//
+// What stays out on purpose: the DCN block is a lifecycle wrapper only (what the block needs to be brought up,
+// suspended and resumed in order with the others). display/dc, DML, DRM, TTM and linuxkpi are NOT ported.
+//
+// Lock rule. The SMU mailbox and the RLC safe-mode sequence are each one leaf lock, held alone (ranks Smu and Rlc):
+// so a block's callback may take ITS OWN leaf lock, and the caller must hold nothing of higher rank. That is why
+// sched::Scheduler::softReset and its watchdog release gpuLock before calling here.
+#pragma once
+
+#include "os_iface.h"
+#include "phx_err.h"
+#include "phx_atomic.h"
+#include "phx_sched.h"   // for sched::Aperture only: the BAR windows the blocks' registers and tables live in
+
+namespace phx {
+namespace ip {
+
+static constexpr uint32_t kMaxBlocks = 8;    // 7 on the 780M; the eighth is the invalid / "none" slot
+typedef uint8_t Mask;                        // a block set, one bit per block index
+
+enum Id : uint32_t {
+    IdNone   = 0,
+    IdGfx    = 1,
+    IdMes    = 2,
+    IdSdma   = 3,
+    IdDcn    = 4,
+    IdVcn    = 5,
+    IdSmu    = 6,
+    IdPsp    = 7,
+};
+
+// ---- a block's lifecycle = an Ops table ----------------------------------------------------------------------------
+// Every callback returns Ok, or the Status that stops the traversal (the blocks that were already brought up are
+// then taken down in reverse: there is no half-initialised device left behind).
+struct Ops {
+    Status (*early_init)(void *ctx);
+    Status (*hw_init   )(void *ctx);
+    Status (*suspend   )(void *ctx);
+    Status (*resume    )(void *ctx);
+    bool   (*is_idle   )(void *ctx);
+    Status (*soft_reset)(void *ctx);
+    Status (*hw_fini   )(void *ctx);
+};
+
+enum class State : uint8_t { Off = 0, Early = 1, Ready = 2, Suspended = 3 };
+
+struct Block {
+    const char *name;
+    uint32_t    id;                 // Id::...
+    Mask        dependsOnMask;      // bit i: this block needs block i
+    Ops         ops;
+    void       *ctx;                // the block's own state, handed to every callback
+    State       state;
+};
+
+// ---- the device: the blocks, their order, and the SMU mailbox ----------------------------------------------------
+class Device {
+public:
+    // What the SMU block needs from the driver: ONE message path, the live smuMessage() (the mailbox under
+    // smuLock: request, poll the response, the "after" register). Returns 0 and the response, or 1 when the SMU
+    // did not answer. It is this layer's only route to the firmware, so every message -- PM, PowerUpVcn,
+    // the debug selector -- is serialized by the same lock.
+    typedef int (*SmuMessage)(void *ctx, uint32_t msg, uint32_t arg, uint32_t *resp, uint32_t *after);
+
+    Block       blocks[kMaxBlocks]{};
+    uint32_t    count = 0;          // blocks in use
+    phx_os_ctx *os = nullptr;
+    phx_os_mutex *smuLock = nullptr;   // rank Smu: a leaf, held alone
+    phx_os_mutex *rlcLock = nullptr;   // rank Rlc: a leaf, held alone
+    void       *smuCtx = nullptr;      // the mailbox's owner
+    SmuMessage  smuMessage = nullptr;
+    State       deviceState = State::Off;
+
+    // What the shell knows and this layer does not: where the BAR0 / BAR2 apertures are, which writeback is the
+    // MES ring's, the PM configuration. Called by init() once the leaf locks exist (the blocks take rlcLock),
+    // to run the blocks' *Bind functions -- each hands a block its state. A block left without state makes
+    // init() fail: it could not be traversed.
+    typedef Status (*Bind)(Device *dev, void *ctx);
+
+    // Registers the 780M's seven blocks with their Ops and DAG, allocates the two leaf locks, calls `bind`, and
+    // checks every block has its state. Ok / BadArgument / NoMemory / NoResources (a block unbound).
+    Status init(phx_os_ctx *ctx, void *smuCtx, SmuMessage message, Bind bind, void *bindCtx);
+    void   destroy();
+
+    // ---- the traversals (iterative) -----------------------------------------------------------------------------
+    Status earlyInitAll();
+    Status hwInitAll();
+    // Reverse order: a block before everything that depends on it. Blocks that are not Ready are skipped.
+    Status suspendAll();
+    // Forward order. Blocks that are Suspended are resumed; Ready ones are left alone.
+    Status resumeAll();
+    // Every block with a reset, forward order. On a block's failure the traversal stops and says so. The caller
+    // holds NO lock of rank above a leaf (blocks take smuLock / rlcLock).
+    Status softReset();
+    // Reverse order, to Off. Never fails: a fini that cannot run leaves that block Ready and says so.
+    Status hwFiniAll();
+
+    Block *find(uint32_t id);
+    const Block *find(uint32_t id) const;
+    // How many blocks are in each of the traversals' orders (tests).
+    uint32_t orderCount() const { return count; }
+
+private:
+    // forward = leaves first (a block after its dependencies); !forward = the reverse of that.
+    // Fills order[] with the block indexes and returns false on a cycle.
+    bool topoSort(uint32_t *order, bool forward) const;
+    // Runs one Ops member over the blocks, in `order`, moving each from `from` to `to`. On a failure, what this
+    // traversal already moved is taken back with `undo`, in reverse. A member is named by which FIELD of Ops it
+    // is (a pointer to a function-pointer field, not to a member function).
+    typedef Status (*Ops::*Member)(void *);
+    Status run(Member fn, const uint32_t *order, uint32_t n, State from, State to, Member undo);
+};
+
+// ---- the blocks (one unit each) ------------------------------------------------------------------------------------
+// Each builds its Ops table around the caller's state. The functions are the table's entries; nothing else of a
+// block is exported.
+Ops gfx11Ops();      // ip/gfx11.cpp
+Ops mes11Ops();      // ip/mes11.cpp
+Ops sdma6Ops();      // ip/sdma6.cpp
+Ops dcn314Ops();     // ip/dcn314.cpp  (lifecycle only)
+Ops vcn4Ops();       // ip/vcn4.cpp
+Ops smu13Ops();      // ip/smu13.cpp
+Ops psp13Ops();      // ip/psp13.cpp
+
+// gfx_v11_0_ring_soft_recovery, the live killWaves(): SQ_CMD kill of one VMID's waves (all = false) or of every
+// wave, inside RLC safe mode. Call it under NOTHING but rlcLock (a leaf): the caller (the scheduler's watchdog)
+// releases gpuLock first. Returns Ok / NotReady, and does the live 1000 x 1 us safe-mode poll (which may run
+// under a lock: each delay is under the cap).
+static constexpr uint32_t kRegSqCmd      = 0x1260 + 0x111b;
+static constexpr uint32_t kRegRlcSafeMode = 0xa000 + 0x0980;
+Status gfxKillWaves(phx_os_ctx *os, uint32_t vmid, bool all);
+// The Gfx11 block's own state (its RLC lock is the Device's). The scheduler's Ops::killWaves is this: the block's
+// soft_reset body with one VMID. Takes rlcLock itself; the caller holds nothing above a leaf.
+Status gfxKillWavesLocked(void *ctx, uint32_t vmid, bool all);
+// Installs each block's state: what the Device's blocks[].ctx point at. Called before the traversals.
+void gfx11Bind(phx_os_ctx *os, phx_os_mutex *rlcLock, void **ctxOut);
+void psp13Bind(phx_os_ctx *os, void **ctxOut);
+void vcn4Bind(Device *dev, uint32_t instance, void **ctxOut);
+void mes11Bind(const volatile uint32_t *wb, volatile uint32_t *rptr, void **ctxOut);   // the firmware ring's wptr / rptr
+void dcn314Bind(void **ctxOut);
+
+// ---- SMU 13.0.4: the PM policy's knobs and what it reports (the debug.phx_pm_* of the live kext) ----------------
+struct PmConfig {
+    int mode    = 0;      // 0 PMFW default, 1 fixed range re-asserted every ~10 s, 2 governor on SoftMax
+    int gfxMax  = 0;      // mode 1/2: the ceiling asked for (0 = the PMFW's own)
+    int up      = 60;     // governor: busy at or above this % -> the ceiling
+    int target  = 40;     // governor: the load to hold
+    int stepDown = 200;   // governor: the most the ceiling may fall per tick (MHz)
+    int cg      = 0;      // 1: GFX clock gating on
+    int periodMs = 100;   // the tick
+};
+struct PmState {
+    int      state = 0;       // 1 running; -1 DriverIf mismatch, -2 table page not ours, -3 mailbox, -4 metrics
+    int      dpmMin = 0, dpmMax = 0;   // the GFX range the PMFW allows (MHz)
+    int      hardMin = 0, softMax = 0; // what is in force
+    int      cap = 0;         // the governor's SoftMax
+    int      modeApplied = 0;
+    uint32_t ticks = 0, updates = 0, errors = 0;
+    int      gfxclk = 0, busy = 0, socketMw = 0, gfxTemp = 0;
+    uint16_t throttler = 0;
+    int      cgState = 0;
+    uint32_t cgApplies = 0;
+};
+
+// ---- Smu13's public face: what the shell binds, what dependents ask for ---------------------------------------------
+void        smu13Bind(Device *dev, phx_os_ctx *os, const sched::Aperture *aperture, uint64_t mcBase,
+                     const PmConfig &cfg, void **ctxOut);
+const PmState &smu13State();
+PmConfig   &smu13Config();
+// PowerUpVcn / PowerDownVcn (the live vcn_power.py: msg 0x07 / 0x06, arg = inst << 16), through the ONE mailbox.
+// `ctx` is the Smu13 block's state. Ok / NotReady (the table is not set up) / Faulted (the SMU refused).
+Status smuPowerVcn(void *ctx, bool up, uint32_t inst);
+
+} // namespace phx::ip
+} // namespace phx
