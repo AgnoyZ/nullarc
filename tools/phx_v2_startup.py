@@ -17,12 +17,21 @@ The startup contract this tool enforces, in the order the live build-36 acceptan
                  already-claimed accelerator that cannot report the contract refuses reinitialization;
     pm        -- the GPU PM policy is ready only when the contract's PM bit is set (the kernel sets it only
                  for BOTH adopted queues with a valid DPM range: state==1 AND dpm_min>0 AND
-                 dpm_max>dpm_min). Before adoption the measured SMU answered state=1 with DPM 0..0;
-                 `--pm-ready` is the same probe a PM daemon must gate on, so policy cannot run on state=1;
-    claim     -- the accelerator is claimed once per boot, inside the approved PRE-LOGIN window: the
-                 framebuffer is up, a panel-opened IOFramebufferUserClient exists, the console is not a
-                 logged-in desktop and the phxboot-off kill switch is absent. LaunchOnlyOnce/RunAtLoad are
-                 not proof of the window; if it is missed the claim is refused, not forced.
+                 dpm_max>dpm_min). Before adoption the measured SMU answered state=1 with DPM 0..0.
+                 `--pm-ready` is the probe a PM daemon must gate on; with expect_build 36 it requires the v2
+                 contract and never falls back to the legacy DPM-only rule (build 34 keeps that rule), and
+                 `--boot-state` tells the daemon whether THIS boot's startup finished, failed or is pending;
+    desktop   -- which framebuffer actually owns the panel is read from `ioreg -rc IOFramebuffer -d2`, per
+                 instance: the firmware framebuffer (IONDRVFramebuffer) keeps the firmware desktop and this
+                 entry may claim NMXAccel under it; PhxAMDFB is the M2 panel whose busy hold the supervised
+                 phxboot.sh owns, so this entry fails closed before bring-up (open target panel, released or
+                 unreadable hold, or the unsupported M2 window are refused, never claimed);
+    claim     -- the accelerator is claimed once per boot, inside the PRE-LOGIN window proven for the
+                 observed desktop: on the firmware framebuffer its OWN panel client must be open, the console
+                 must be readable and not a logged-in desktop, and the phxboot-off kill switch absent.
+                 LaunchOnlyOnce/RunAtLoad are not proof of the window; another display's client is not
+                 evidence; an unreadable console or IORegistry is never treated as pre-login, and a window
+                 that does not open is refused, not forced.
 
 No new kernel retry is needed for the PM ordering: the existing adoptQueue re-runs setup() after GFX IMU,
 and this tool treats a boot where the range never becomes valid as a startup failure instead of claiming.
@@ -87,6 +96,10 @@ STARTUP_CLAIMED = 1 << 4
 STARTUP_FAULT = 1 << 5
 STARTUP_QUEUES = STARTUP_COMPUTE_QUEUE | STARTUP_GFX_QUEUE
 
+# `--boot-state` exit codes for the PM daemon: only 0 may lead to a policy write (and only after --pm-ready).
+BOOT_STATE_EXIT = {"ready": 0, "failed": 1, "pending": 2, "running": 2, "unknown": 2,
+                   "boot-unknown": 3, "journal-unknown": 2}
+
 ADOPT_COMPUTE = "adopt queue -> kr 0x0"
 ADOPT_GFX = "adopt gfx queue -> kr 0x0"
 
@@ -95,6 +108,23 @@ ADOPT_GFX = "adopt gfx queue -> kr 0x0"
 # is executed.
 PROTECTED_MARKERS = ("PHX34_WATCHDOG_ACK", '[ ! -f "${PHX34_WATCHDOG_ACK:-}" ]')
 FORBIDDEN_SCRIPT_TEXT = ("nohup shutdown", "killall shutdown", "shutdown -r")
+
+# The desktop the panel actually shows, from the classes in `ioreg -rc IOFramebuffer -d2`. These are the two
+# framebuffer classes the live machine presents; anything else is another display and is never the target.
+FRAMEBUFFER_TARGETS = {"phxamdfb": "PhxAMDFB", "firmware": "IONDRVFramebuffer"}
+PANEL_CLIENT_CLASS = "IOFramebufferUserClient"
+PRELOGIN_CONSOLE_USERS = ("root", "_mbsetupuser", "loginwindow")
+
+# Absolute command paths the adapter executes. The package pins these defaults; the `commands` config key is
+# an explicit, root-owned override so the pseudo-environment tests can exercise the REAL entry point (the PM
+# daemon runs this tool against fake sysctl/ioreg/stat binaries) without trusting a PATH or the environment.
+DEFAULT_COMMANDS = {
+    "sysctl": "/usr/sbin/sysctl",
+    "ioreg": "/usr/sbin/ioreg",
+    "nvram": "/usr/sbin/nvram",
+    "stat": "/usr/bin/stat",
+    "bash": "/bin/bash",
+}
 
 
 def install_paths(root):
@@ -119,6 +149,7 @@ DEFAULTS = {
     "phxctl": DEFAULT_ROOT + "/gpu/phxctl/phxctl",
     "full_sh": DEFAULT_ROOT + "/gpu/full.sh",
     "phxboot_off": LIVE_PHXBOOT_OFF,
+    "commands": dict(DEFAULT_COMMANDS),
     "poll_s": 0.25,
     "timeouts": {"service_s": 60.0, "sysctl_s": 10.0, "bringup_s": 300.0, "pm_s": 90.0, "claim_s": 20.0},
 }
@@ -195,6 +226,14 @@ def normalize_config(value):
                              % (key, paths[key], config[key]))
     _absolute(config["journal"], "journal")
     _absolute(config["phxboot_off"], "phxboot_off")
+    commands = config["commands"]
+    if not isinstance(commands, dict) or not set(commands) <= set(DEFAULT_COMMANDS):
+        raise ValueError("commands must be an object naming only %s" % ", ".join(sorted(DEFAULT_COMMANDS)))
+    merged = dict(DEFAULT_COMMANDS)
+    merged.update(commands)
+    for name, command in merged.items():
+        _absolute(command, "commands." + name)
+    config["commands"] = merged
     if config["expect_build"] not in (None, 34, 36):
         raise ValueError("expect_build must be null, 34 or 36")
     if config["hidpi"] not in ("auto", "explicit", "off"):
@@ -382,6 +421,103 @@ def check_hidpi(state, config, boot, boot_args):
     return state
 
 
+# ---- the desktop the panel actually shows ---------------------------------------------------------------------------
+def parse_framebuffer_tree(text):
+    """Read `ioreg -rc IOFramebuffer -d2`, attributing each panel client to its own framebuffer instance.
+
+    ioreg prints every matching framebuffer as a root (`+-o .Display_boot <class IONDRVFramebuffer, ...>`) and
+    the open clients as children of the instance that owns them. A client on another display's framebuffer
+    is therefore never evidence for the target. PhxAMDFB is the M2 panel; IONDRVFramebuffer is the firmware
+    desktop. Anything unreadable or classifiable as neither is an unknown observation, not a window.
+    """
+    empty = {"read_ok": False, "instances": [], "mode": None, "target_class": None,
+             "target_present": False, "target_panel_opened": False, "bypass_panel_opened": False}
+    if not isinstance(text, str) or not text.strip():
+        return empty
+    instances = []
+    current = None
+    for line in text.splitlines():
+        marker = line.find("+-o ")
+        if marker < 0:
+            continue
+        node = line[marker + 4:]
+        match = re.search(r"<class ([^,>]+)", node)
+        if match is None:
+            continue
+        klass = match.group(1).strip()
+        if marker // 2 == 0:
+            current = {"name": node.split()[0] if node.split() else "", "class": klass,
+                       "panel_opened": False}
+            instances.append(current)
+        elif current is not None and klass == PANEL_CLIENT_CLASS:
+            current["panel_opened"] = True
+    mode = None
+    if any(instance["class"] == "PhxAMDFB" for instance in instances):
+        mode = "phxamdfb"
+    elif any(instance["class"] == "IONDRVFramebuffer" for instance in instances):
+        mode = "firmware"
+    target_class = FRAMEBUFFER_TARGETS.get(mode)
+    targets = [instance for instance in instances if instance["class"] == target_class]
+    bypass = [instance for instance in instances if instance["class"] != target_class]
+    return {"read_ok": True, "instances": instances, "mode": mode, "target_class": target_class,
+            "target_present": bool(targets),
+            "target_panel_opened": any(instance["panel_opened"] for instance in targets),
+            "bypass_panel_opened": any(instance["panel_opened"] for instance in bypass)}
+
+
+def window_summary(window):
+    """The diagnostic fields of one claim-window record (the tree itself stays out of refusal details)."""
+    if not isinstance(window, dict):
+        return window
+    return {key: window.get(key) for key in
+            ("mode", "target_class", "target_present", "target_panel_opened", "bypass_panel_opened",
+             "hold", "console_user", "console_known", "desktop_busy", "framebuffer_read_ok",
+             "kill_switch", "accelerator_present")}
+
+
+def window_disposition(window):
+    """Judge ONE claim-window observation: (state, refusal, timeout_reason).
+
+    `ready` means claim; `refuse` stops at once; `wait` polls again and ends with `timeout_reason`.
+    The firmware desktop keeps WindowServer on the firmware framebuffer, so its target panel client being
+    open is the approved window. PhxAMDFB is the opposite: WindowServer must NOT have opened that panel
+    before the supervised arming, and this candidate never arms or claims it. An unreadable console or
+    IORegistry is never pre-login evidence: it stays `wait` and ends as claim-window-unknown.
+    """
+    if not isinstance(window, dict):
+        return "wait", None, "claim-window-unknown"
+    if window.get("kill_switch"):
+        return "refuse", "phxboot-off", None
+    if not window.get("framebuffer_read_ok"):
+        return "wait", None, "claim-window-unknown"
+    mode = window.get("mode")
+    console_known = bool(window.get("console_known"))
+    if mode == "phxamdfb":
+        if window.get("target_panel_opened"):
+            return "refuse", "m2-panel-open", None
+        hold = window.get("hold")
+        if hold is None:
+            return "wait", None, "m2-hold-unknown"
+        if hold != 1:
+            return "refuse", "m2-hold-released", None
+        if not console_known:
+            return "wait", None, "claim-window-unknown"
+        if window.get("desktop_busy"):
+            return "refuse", "claim-window-missed", None
+        # The safe M2 window exists, but this delivery does not arm or claim the PhxAMDFB panel: the
+        # existing supervised phxboot.sh owns that path. Fail closed here instead of claiming it.
+        return "refuse", "m2-supervised-path", None
+    if mode == "firmware":
+        if not console_known:
+            return "wait", None, "claim-window-unknown"
+        if window.get("desktop_busy"):
+            return "refuse", "claim-window-missed", None
+        if window.get("target_present") and window.get("target_panel_opened"):
+            return "ready", None, None
+        return "wait", None, "claim-window-missed"
+    return "wait", None, "claim-window-unknown"
+
+
 # ---- the startup state machine ---------------------------------------------------------------------------------------
 class Startup:
     def __init__(self, config, journal, io, clock=time.monotonic, sleep=time.sleep):
@@ -501,6 +637,48 @@ class Startup:
         self.observed["boot_args_sha256"] = sha256_text(boot_args if isinstance(boot_args, str) else "")
         self._step("hidpi", detail=state)
 
+    def _desktop(self):
+        """Fail closed at the candidate entry on the desktop this delivery does not support.
+
+        The real `ioreg -rc IOFramebuffer -d2` tree decides: PhxAMDFB on the panel is the M2 path that the
+        existing supervised phxboot.sh arms, so this candidate refuses before bring-up, claim or any PM
+        policy. An open target panel is the hard failure; a released or unreadable busy hold is refused too;
+        a still-held window with the panel closed is explicitly left to the supervised path. A tree that is
+        not readable yet is retried briefly and then left to the claim window, which never treats an unknown
+        observation as a window.
+        """
+        started = self.clock()
+        timeout = self.config["timeouts"]["claim_s"]
+        while True:
+            try:
+                window = self.io.claim_window()
+            except Exception as exc:
+                window = {"error": repr(exc)[:200]}
+            if isinstance(window, dict):
+                if window.get("kill_switch"):
+                    raise StartupRefused("phxboot-off", window_summary(window))
+                if window.get("framebuffer_read_ok") and window.get("mode") == "phxamdfb":
+                    summary = window_summary(window)
+                    if window.get("target_panel_opened"):
+                        raise StartupRefused("m2-panel-open", summary)
+                    hold = window.get("hold")
+                    if hold is None:
+                        if self._spent(started, timeout):
+                            raise StartupRefused("m2-hold-unknown", summary)
+                    elif hold != 1:
+                        raise StartupRefused("m2-hold-released", summary)
+                    else:
+                        raise StartupRefused("m2-supervised-path", summary)
+                elif window.get("framebuffer_read_ok") and window.get("mode") == "firmware":
+                    self.observed["desktop"] = window_summary(window)
+                    self._step("desktop", detail="firmware " + window.get("target_class", ""))
+                    return
+            if self._spent(started, timeout):
+                self.observed["desktop"] = window_summary(window) if isinstance(window, dict) else window
+                self._step("desktop", "unknown")
+                return
+            self._sleep_until(started, timeout)
+
     def _record_early(self, pm):
         if not isinstance(pm, dict) or self.early is not None:
             return
@@ -606,33 +784,34 @@ class Startup:
             self._sleep_until(started, timeout)
 
     def _claim_window(self):
-        """The approved pre-login window, from evidence -- not from RunAtLoad/LaunchOnlyOnce.
+        """The approved pre-login window for the desktop this boot presents, from evidence only.
 
-        Ready when the framebuffer is up, a panel-opened IOFramebufferUserClient exists, the console is not
-        a logged-in desktop, and the live phxboot-off kill switch is absent. A kill switch refuses at once;
-        a window that never opens inside claim_s refuses the claim instead of forcing it.
+        The desktop phase already refused PhxAMDFB; this check is repeated so a mode that appears late
+        cannot slip through. On the firmware framebuffer the target's OWN panel client must be open and the
+        console readable and pre-login; a client on another framebuffer is not evidence. An unreadable
+        console or IORegistry is never treated as pre-login: that wait ends with claim-window-unknown, while
+        a proven firmware window whose panel never opens ends with claim-window-missed.
         """
         started = self.clock()
         timeout = self.config["timeouts"]["claim_s"]
         window = None
+        timeout_reason = "claim-window-unknown"
         while True:
             try:
                 window = self.io.claim_window()
             except Exception as exc:
-                window = {"error": str(exc)}
-            if isinstance(window, dict):
-                if window.get("kill_switch"):
-                    raise StartupRefused("phxboot-off", window)
-                ready = (bool(window.get("framebuffer")) and bool(window.get("panel_opened"))
-                         and not bool(window.get("desktop_busy")))
-            else:
-                ready = False
-            if ready:
+                window = {"error": repr(exc)[:200]}
+            state, reason, wait_reason = window_disposition(window)
+            if state == "ready":
                 self.observed["claim_window"] = window
-                self._step("claim", "window", "pre-login framebuffer panel opened")
+                self._step("claim", "window", "pre-login firmware framebuffer panel opened")
                 return window
+            if state == "refuse":
+                raise StartupRefused(reason, window_summary(window))
+            timeout_reason = wait_reason or timeout_reason
             if self._spent(started, timeout):
-                raise StartupRefused("claim-window-missed", window)
+                raise StartupRefused(timeout_reason,
+                                     window_summary(window) if isinstance(window, dict) else window)
             self._sleep_until(started, timeout)
 
     def _claim_visible(self, bits):
@@ -674,25 +853,98 @@ class Startup:
                 raise StartupRefused("claim-not-visible", "NMXAccel/claimed bit absent")
             self._sleep_until(started, timeout)
 
-    # -- the PM daemon's readiness probe
-    def pm_ready(self):
-        """The ONLY readiness a PM policy may gate on: the contract's PM bit (dual queues + valid DPM range).
+    # -- the PM daemon's readiness probes
+    def _observed_build(self):
+        try:
+            reader = getattr(self.io, "build_identity", None)
+            build = reader() if callable(reader) else None
+        except Exception:
+            return None
+        return build if build in ADMITTED_BUILDS else None
 
-        For a legacy entry without the contract the explicit DPM range is the readiness. state==1 alone is
-        never ready: that was the measured pre-adoption state.
+    def pm_ready(self):
+        """The ONLY readiness a PM policy may gate on, strict about the configured build.
+
+        With expect_build 36 the v2 contract is required: both queue bits, the contract PM bit and a valid
+        DPM range. The legacy DPM-only rule is kept only for build 34 (the stable entry, which has no v2
+        sysctls), and for an unnamed build only when the running build is detected as 34. state==1 alone is
+        never ready: that was the measured pre-adoption state. An unidentified or unexpected build is not
+        ready either.
         """
         bits = self.io.startup_bits()
         self._raise_if_faulted(bits)
         pm = self.io.pm()
         self._record_early(pm)
-        if bits is None:
-            ready = self._pm_ready(pm)
-            source = "legacy-dpm"
+        expected = self.config["expect_build"]
+        observed = self._observed_build()
+        if expected is None:
+            expected = observed
+        report = {"tool": TOOL, "status": "pm-not-ready", "source": "unknown",
+                  "expected_build": expected, "observed_build": observed,
+                  "startup_bits": bits, "pm": pm if isinstance(pm, dict) else None}
+        if expected not in ADMITTED_BUILDS:
+            report["reason"] = "build-unknown"
+            return report
+        if observed is not None and observed != expected:
+            report["reason"] = "build-not-expected"
+            return report
+        if expected == 36:
+            report["source"] = "contract-bits"
+            if bits is None:
+                report["reason"] = "startup-contract-missing"
+            elif (bits & STARTUP_QUEUES) != STARTUP_QUEUES:
+                report["reason"] = "queues-not-adopted"
+            elif not bits & STARTUP_PM:
+                report["reason"] = "pm-bit-absent"
+            elif not self._pm_ready(pm):
+                report["reason"] = "dpm-not-valid"
+            else:
+                report["status"] = "pm-ready"
+            return report
+        report["source"] = "legacy-dpm"
+        if self._pm_ready(pm):
+            report["status"] = "pm-ready"
         else:
-            ready = ((bits & STARTUP_QUEUES) == STARTUP_QUEUES) and bool(bits & STARTUP_PM) and self._pm_ready(pm)
-            source = "contract-bits"
-        return {"tool": TOOL, "status": "pm-ready" if ready else "pm-not-ready", "source": source,
-                "startup_bits": bits, "pm": pm if isinstance(pm, dict) else None}
+            report["reason"] = "dpm-not-valid"
+        return report
+
+    def boot_state(self):
+        """The once-per-boot startup state for the PM daemon, keyed by the running boot session.
+
+        ready means started/ready-unclaimed, failed means this boot's startup closed with a failure, pending
+        covers a missing/running/other-boot record, and boot-unknown means the boot identity could not be
+        read. The daemon may apply GPU PM only on ready, and only after --pm-ready also passes.
+        """
+        try:
+            boot = _token(self.io.boot_session())
+        except Exception as exc:
+            return {"tool": TOOL, "status": "boot-state", "state": "boot-unknown", "ready": False,
+                    "detail": repr(exc)[:300]}
+        if not os.path.isdir(self.journal.directory):
+            return {"tool": TOOL, "status": "boot-state", "state": "pending", "ready": False,
+                    "reason": "no-record", "boot": boot}
+        try:
+            record = self.journal.status()
+        except (OSError, ValueError) as exc:
+            return {"tool": TOOL, "status": "boot-state", "state": "journal-unknown", "ready": False,
+                    "detail": str(exc)[:300]}
+        if record is None:
+            return {"tool": TOOL, "status": "boot-state", "state": "pending", "ready": False,
+                    "reason": "no-record", "boot": boot}
+        if record.get("boot") != boot:
+            return {"tool": TOOL, "status": "boot-state", "state": "pending", "ready": False,
+                    "reason": "other-boot", "boot": boot}
+        outcome = record.get("outcome")
+        state = {"started": "ready", "ready-unclaimed": "ready", "failed": "failed",
+                 "running": "running"}.get(outcome, "unknown")
+        result = {"tool": TOOL, "status": "boot-state", "state": state, "ready": state == "ready",
+                  "outcome": outcome, "phase": record.get("phase"), "boot": boot,
+                  "updated": record.get("updated")}
+        if not result["ready"]:
+            result["reason"] = "startup-" + str(state)
+            if record.get("detail") is not None:
+                result["detail"] = record["detail"]
+        return result
 
     # -- entry points
     def run(self):
@@ -709,6 +961,10 @@ class Startup:
             self._hidpi(boot)
             bits = self.io.startup_bits()
             self.observed["startup_bits"] = bits
+            # An accelerator claimed in this boot has no action left to take: the desktop gate protects the
+            # actions (bring-up/claim), so an already-claimed boot verifies instead of refusing on its state.
+            if bits is None or not bits & STARTUP_CLAIMED:
+                self._desktop()
             self._raise_if_faulted(bits)
             self.observed["pm_before"] = self._pm_before()
             bits, source = self._queues(bits)
@@ -771,6 +1027,7 @@ class LiveIO:
     def __init__(self, config, runner=subprocess.run):
         self.config = config
         self.runner = runner
+        self.commands = config["commands"]
 
     def _run(self, argv, timeout=20, env=None, stdin=subprocess.DEVNULL):
         return self.runner(argv, stdin=stdin, capture_output=True, timeout=timeout,
@@ -784,7 +1041,7 @@ class LiveIO:
         return result.stdout.decode(errors="replace")
 
     def boot_session(self):
-        return self._read(["/usr/sbin/sysctl", "-n", "kern.bootsessionuuid"]).strip()
+        return self._read([self.commands["sysctl"], "-n", "kern.bootsessionuuid"]).strip()
 
     def service(self):
         try:
@@ -809,13 +1066,24 @@ class LiveIO:
         return record
 
     def _ioreg(self, argv):
-        result = self._run(["/usr/sbin/ioreg"] + argv)
+        result = self._run([self.commands["ioreg"]] + argv)
         if result.returncode:
             return ""
         return result.stdout.decode(errors="replace")
 
+    def _ioreg_text(self, argv):
+        """None on a failed read: an empty string is an answer, a read failure is not."""
+        result = self._run([self.commands["ioreg"]] + argv)
+        if result.returncode:
+            return None
+        return result.stdout.decode(errors="replace")
+
     def startup_bits(self):
         match = re.search(r'"phx-startup"\s*=\s*(\d+)', self._ioreg(["-l", "-n", "PhxBringup", "-r"]))
+        return int(match.group(1)) if match else None
+
+    def build_identity(self):
+        match = re.search(r'"phx-build"\s*=\s*(\d+)', self._ioreg(["-l", "-n", "PhxBringup", "-r"]))
         return int(match.group(1)) if match else None
 
     def fault(self):
@@ -828,7 +1096,7 @@ class LiveIO:
             return None
 
     def boot_args(self):
-        result = self._run(["/usr/sbin/nvram", "boot-args"])
+        result = self._run([self.commands["nvram"], "boot-args"])
         if result.returncode:
             return ""
         text = result.stdout.decode(errors="replace")
@@ -847,7 +1115,7 @@ class LiveIO:
                  "phx_pm_gfx_temp": "gfx_temp", "phx_pm_soc_temp": "soc_temp",
                  "phx_pm_socket_mw": "socket_mw", "phx_pm_apu_mw": "apu_mw",
                  "phx_pm_vdd_mw": "vdd_mw", "phx_pm_gfxclk": "gfxclk"}
-        result = self._run(["/usr/sbin/sysctl"] + ["debug." + name for name in names])
+        result = self._run([self.commands["sysctl"]] + ["debug." + name for name in names])
         values = {}
         for line in result.stdout.decode(errors="replace").splitlines():
             match = re.match(r"debug\.(\w+):\s*(-?\d+)", line)
@@ -857,7 +1125,7 @@ class LiveIO:
 
     def sysctl_readback(self):
         """The lazy-registration verification: the v2 table must be readable after the first client."""
-        result = self._run(["/usr/sbin/sysctl", "-n", "debug.phx_wait_timeouts"])
+        result = self._run([self.commands["sysctl"], "-n", "debug.phx_wait_timeouts"])
         if result.returncode:
             return None
         text = result.stdout.decode(errors="replace").strip()
@@ -866,19 +1134,40 @@ class LiveIO:
     def claim_present(self):
         return "NMXAccel" in self._ioreg(["-rc", "NMXAccel", "-d0"])
 
+    def _hold(self):
+        """`debug.phxfb_hold` (1 = PhxAMDFB busy hold active): an integer, or None when unreadable."""
+        result = self._run([self.commands["sysctl"], "-n", "debug.phxfb_hold"])
+        if result.returncode:
+            return None
+        text = result.stdout.decode(errors="replace").strip()
+        return int(text) if re.fullmatch(r"-?\d+", text) else None
+
     def claim_window(self):
-        """The pre-login evidence the live phxboot.sh uses, as one record (read-only)."""
+        """The desktop and pre-login evidence, attributed to the framebuffer that actually owns it.
+
+        The tree comes from `ioreg -rc IOFramebuffer -d2`, so a client on another display's framebuffer is
+        never counted for the target. The console user is only pre-login evidence when the read succeeded:
+        an empty string from a failed `stat` is NOT a console user. `debug.phxfb_hold` is read only for the
+        PhxAMDFB desktop, where the supervised path requires it still held.
+        """
         kill_switch = os.path.lexists(self.config["phxboot_off"])
-        console = ""
+        console = None
         try:
-            console = self._read(["/usr/bin/stat", "-f", "%Su", "/dev/console"]).strip()
+            text = self._read([self.commands["stat"], "-f", "%Su", "/dev/console"]).strip()
+            console = text or None
         except Exception:
-            console = ""
-        framebuffer = "IOFramebuffer" in self._ioreg(["-rc", "IOFramebuffer", "-d0"])
-        panel = bool(self._ioreg(["-rc", "IOFramebufferUserClient", "-d0"]).strip())
+            console = None
+        tree_text = self._ioreg_text(["-rc", "IOFramebuffer", "-d2"])
+        tree = parse_framebuffer_tree(tree_text)
+        hold = self._hold() if tree["mode"] == "phxamdfb" else None
         return {"kill_switch": kill_switch, "console_user": console,
-                "desktop_busy": console not in ("", "root", "_mbsetupuser", "loginwindow"),
-                "framebuffer": framebuffer, "panel_opened": panel,
+                "console_known": console is not None,
+                "desktop_busy": console is not None and console not in PRELOGIN_CONSOLE_USERS,
+                "framebuffer_read_ok": tree["read_ok"], "mode": tree["mode"],
+                "target_class": tree["target_class"], "target_present": tree["target_present"],
+                "target_panel_opened": tree["target_panel_opened"],
+                "bypass_panel_opened": tree["bypass_panel_opened"],
+                "instances": tree["instances"], "hold": hold,
                 "accelerator_present": self.claim_present()}
 
     def _require_protected(self):
@@ -939,7 +1228,7 @@ class LiveIO:
         env = os.environ.copy()
         env.update({"HOME": self.config["install_root"], "MC": "1", "CS": "1", "ADOPT": "1", "GFX": "1",
                     "AG": "1", "PHX34_WATCHDOG_ACK": ack})
-        rc, out, err = self._run_group(["/bin/bash", self.config["full_sh"], "kiqsched"],
+        rc, out, err = self._run_group([self.commands["bash"], self.config["full_sh"], "kiqsched"],
                                        self.config["timeouts"]["bringup_s"], env)
         output = (out + err).decode(errors="replace")[-65536:]
         return {"rc": rc, "output": output, "supervised": True}
@@ -968,7 +1257,10 @@ def main(argv=None):
     parser.add_argument("--journal", type=Path)
     parser.add_argument("--observe", action="store_true", help="read-only admission and state, no journal")
     parser.add_argument("--pm-ready", action="store_true",
-                        help="read-only PM policy readiness (dual queues + valid DPM range)")
+                        help="read-only PM policy readiness (the build-36 contract or the build-34 DPM rule)")
+    parser.add_argument("--boot-state", action="store_true",
+                        help="once-per-boot startup state for the PM daemon (0 ready, 1 failed, "
+                             "2 pending/running, 3 boot unknown)")
     parser.add_argument("--status", action="store_true", help="print the once-per-boot journal record")
     parser.add_argument("--rollback-dry-run", action="store_true", help="print the rollback plan and exit")
     parser.add_argument("--claim", dest="claim", action="store_true", default=None)
@@ -998,7 +1290,7 @@ def main(argv=None):
         _print({"tool": TOOL, "status": "journal", "journal": str(directory), "record": record})
         return 0
     if args.config is None:
-        parser.error("--config is required for an observe or action run")
+        parser.error("--config is required for an observe, boot-state or action run")
     try:
         config = _load_config(args.config)
     except (OSError, ValueError) as exc:
@@ -1009,6 +1301,14 @@ def main(argv=None):
     if args.claim is not None:
         config["claim"] = args.claim
     io = LiveIO(config)
+    if args.boot_state:
+        try:
+            report = Startup(config, BootJournal(config["journal"]), io).boot_state()
+        except Exception as exc:
+            report = {"tool": TOOL, "status": "boot-state", "state": "boot-unknown", "ready": False,
+                      "detail": repr(exc)[:300]}
+        _print(report)
+        return BOOT_STATE_EXIT.get(report["state"], 2)
     if args.pm_ready:
         try:
             report = Startup(config, None, io).pm_ready()

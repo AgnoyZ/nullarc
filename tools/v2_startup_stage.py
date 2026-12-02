@@ -7,9 +7,10 @@ the two-build layout admission patch), the protected full.sh/bringup5.sh generat
 tools/build34_exact_bootstrap_once.py from the pinned sources (so the staged scripts carry the supervision
 gate and no shutdown arming or `killall shutdown`), the explicit startup runner with its pseudo-environment
 and LiveIO tests, two startup configurations (trial build 36 and production build 34) rooted in ONE private
-install root, the install map that maps every staged file to that root, this document, the rollback dry run
-and either an ad-hoc signed kext candidate built by the repository's own reproducible recipe or that recipe
-verbatim when no reviewed MacKernelSDK is supplied.
+install root, the power-tune kit (PR #53) with its v2 gate file and the offline daemon tests, the install map
+that maps every staged file to its destination and orders activation/rollback so the old and new startup jobs
+never run in parallel, this document, the rollback dry run and either an ad-hoc signed kext candidate built by
+the repository's own reproducible recipe or that recipe verbatim when no reviewed MacKernelSDK is supplied.
 
 Every file is hashed into manifest.json. The tool refuses to overwrite a previous package, records whether
 the worktree was clean, and states explicitly that it performed no hardware, EFI, NVRAM or launchd action.
@@ -31,6 +32,11 @@ UPSTREAM_COMMIT = "9dd76b604fca5e0125bd3caa5723df0f611ff27f"
 TOOLS_BUILD = ROOT / "tools/upstream34_layout/build.py"
 STARTUP_TOOL = ROOT / "tools/phx_v2_startup.py"
 STARTUP_TEST = ROOT / "tests/test_phx_v2_startup.py"
+POWER_TUNE = ROOT / "tools/phx-power-tune"
+POWER_TUNE_TEST = ROOT / "tests/test_phx_power_tune.py"
+POWER_TUNE_FILES = ("phx-power-tune.sh", "install.sh", "uninstall.sh", "local.nullarc.phx-power-tune.plist",
+                    "local.nullarc.phx-power-tune.conf", "README.md")
+POWER_TUNE_LABEL = "local.nullarc.phx-power-tune"
 SOURCE_FULL = ROOT / "tools/phxctl/full.sh"
 SOURCE_BRINGUP = ROOT / "tools/phxctl/bringup5.sh"
 DOC = ROOT / "docs/V2-STARTUP.md"
@@ -104,6 +110,16 @@ def verify_protected(name, text):
     return text
 
 
+def power_tune_gate(config_file="startup/startup-config.trial.json"):
+    """The root-owned KEY=value file the PM daemon reads (never sourced); see tools/phx-power-tune."""
+    root = STARTUP_ROOT
+    return ("# local.nullarc.phx-power-tune gates GPU PM on THIS boot's v2 startup: boot-state 0 and --pm-ready.\n"
+            "# Installed by the v2 package (install-map.json). For the build-34 production entry point,\n"
+            "# point PHX_V2_GATE_CONFIG at %s/startup/startup-config.build34.json instead.\n"
+            "PHX_V2_GATE_TOOL=%s/startup/phx_v2_startup.py\n"
+            "PHX_V2_GATE_CONFIG=%s/%s\n" % (root, root, root, config_file))
+
+
 def install_map():
     """Every staged file -> its destination, mode and role under the one install root."""
     paths = _startup_paths()
@@ -140,17 +156,66 @@ def install_map():
             "template": "startup/local.phxv2startup.plist.example",
             "installed_by": "owner",
             "config": root + "/startup/startup-config.trial.json",
-            "note": "RunAtLoad/LaunchOnlyOnce only schedule the run: the runner proves the claim window from "
-                    "framebuffer, panel-opened IOFramebufferUserClient, console-user and phxboot-off evidence",
+            "note": "RunAtLoad/LaunchOnlyOnce only schedule the run: the runner proves the desktop from "
+                    "`ioreg -rc IOFramebuffer -d2` (firmware target's own panel client; PhxAMDFB/M2 refused "
+                    "to the supervised phxboot.sh path), the pre-login console and the phxboot-off evidence",
         },
         "pm_policy": {
             "gate_command": "/usr/bin/python3 %s/startup/phx_v2_startup.py --config "
-                            "%s/startup/startup-config.trial.json --pm-ready" % (root, root),
-            "go": "exit 0 and status pm-ready",
-            "requires": "BOTH adopted queues and the contract PM bit (state==1 AND dpm_min>0 AND "
-                        "dpm_max>dpm_min)",
-            "never": "state==1 alone: before adoption the measured SMU answered state=1 with DPM 0..0",
+                            "%s/startup/startup-config.trial.json --boot-state (require exit 0), then the "
+                            "same command with --pm-ready (require exit 0)" % (root, root),
+            "go": "boot-state exit 0 AND pm-ready exit 0",
+            "requires": "build 36: the v2 contract with BOTH adopted queues and the PM bit (state==1 AND "
+                        "dpm_min>0 AND dpm_max>dpm_min); the build-34 config keeps the legacy DPM-range rule",
+            "never": "state==1 alone, or a missing contract on the trial (expect_build 36) config: the "
+                     "measured pre-adoption state was state=1 with DPM 0..0",
+            "daemon": "tools/phx-power-tune (installed as %s) reads %s/startup/pm-gate.conf and applies "
+                      "GPU PM only after both gates; CPPC stays independent" % (POWER_TUNE_LABEL, root),
         },
+        "power_tune": {
+            "label": POWER_TUNE_LABEL,
+            "kit": "power-tune/",
+            "files": [
+                {"from": "power-tune/phx-power-tune.sh",
+                 "to": "/Library/Application Support/Nullarc/phx-power-tune.sh", "mode": "0755"},
+                {"from": "power-tune/local.nullarc.phx-power-tune.conf",
+                 "to": "/Library/Preferences/" + POWER_TUNE_LABEL + ".conf", "mode": "0644"},
+                {"from": "power-tune/" + POWER_TUNE_LABEL + ".plist",
+                 "to": "/Library/LaunchDaemons/" + POWER_TUNE_LABEL + ".plist", "mode": "0644"},
+                {"from": "power-tune/pm-gate.conf", "to": root + "/startup/pm-gate.conf", "mode": "0600"},
+            ],
+            "kit_files": ["power-tune/install.sh", "power-tune/uninstall.sh", "power-tune/README.md",
+                          "power-tune/test_phx_power_tune.py"],
+            "gate_file": root + "/startup/pm-gate.conf",
+            "gate_tool": root + "/startup/phx_v2_startup.py",
+            "gate_config": root + "/startup/startup-config.trial.json",
+            "gate_config_build34": root + "/startup/startup-config.build34.json",
+            "what": "GPU SMU PM (debug.phx_pm_*) is applied only after --boot-state 0 and --pm-ready exit 0; "
+                    "CPPC (debug.phx_cppc_*) stays independent; without the gate file the daemon keeps the "
+                    "original state==1 gate",
+        },
+        "activation_order": [
+            "1. Keep the full EFI backup and the loaded-baseline record; this package installs nothing itself.",
+            "2. Install every `files` entry into the private root (root:wheel, modes as listed) and the "
+            "power-tune kit's own script/config/plist (install.sh installs those, keeping an existing config).",
+            "3. Install power-tune/pm-gate.conf as " + root + "/startup/pm-gate.conf (0600). It must name the "
+            "runner and the startup config actually used (trial for build 36, build34 for the stable entry).",
+            "4. launchctl bootout system/local.phxboot (the owner's existing supervisor) and verify it is not "
+            "loaded. Do NOT bootstrap local.phxv2startup while it is loaded: the old and new startup jobs must "
+            "never run in parallel in one boot.",
+            "5. launchctl bootstrap system /Library/LaunchDaemons/local.phxv2startup.plist (the ONE startup job).",
+            "6. sudo tools/phx-power-tune/install.sh (or bootstrap its plist by hand). It boots out any older "
+            "copy, then bootstraps the gate-aware daemon; its gate file must already be in place.",
+        ],
+        "rollback_order": [
+            "1. sudo tools/phx-power-tune/uninstall.sh --revert-runtime: boots the power-tune daemon out, "
+            "removes its files and writes debug.phx_pm_gfx_max=0 debug.phx_pm_mode=0 debug.phx_pm_cg=0.",
+            "2. launchctl bootout system/local.phxv2startup and verify it is not loaded.",
+            "3. Restore OC/Kexts from the full EFI backup and reboot; this package changes no boot-args, NVRAM, "
+            "EFI or launchd state itself.",
+            "4. Only with the baseline kext loaded again (kmutil showloaded) bootstrap the owner's old "
+            "local.phxboot supervisor. Never bootstrap it beside local.phxv2startup.",
+        ],
         "not_performed_by_package": ["file installation", "kext staging or loading", "EFI or NVRAM writes",
                                      "launchd installation or loading", "GPU/VCN hardware actions", "reboot"],
     }
@@ -162,9 +227,11 @@ def launchd_template():
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!-- Owner-supervised template. Installing it is an owner action, outside this package's staging.
      RunAtLoad/LaunchOnlyOnce only schedule the run; they are NOT proof of the claim window. The runner
-     itself checks phxboot-off, the framebuffer, a panel-opened IOFramebufferUserClient and the console
-     user, and refuses a missed window. Gate PM policy on `--pm-ready` (dual queues + a valid DPM range),
-     never on state==1 alone. -->
+     reads the desktop from `ioreg -rc IOFramebuffer -d2`: the firmware framebuffer's own panel client is
+     the supported NMXAccel window, while PhxAMDFB (M2) is refused to the supervised phxboot.sh path. It
+     also refuses a missed window, an unreadable console/IORegistry and phxboot-off. Do not load this job
+     while local.phxboot is loaded (see install-map.json activation_order). Gate PM policy on `--boot-state`
+     0 and `--pm-ready` (build 36: the v2 contract, both queues and a valid DPM range), never state==1 alone. -->
 <plist version="1.0">
 <dict>
     <key>Label</key><string>local.phxv2startup</string>
@@ -219,7 +286,9 @@ def main(argv=None):
     if status and not args.allow_dirty:
         print(json.dumps({"status": "refused", "reason": "worktree-dirty", "detail": status[:400]}))
         return 2
-    for required in (STARTUP_TOOL, STARTUP_TEST, DOC, SOURCE_FULL, SOURCE_BRINGUP):
+    required_inputs = [STARTUP_TOOL, STARTUP_TEST, DOC, SOURCE_FULL, SOURCE_BRINGUP, POWER_TUNE_TEST]
+    required_inputs += [POWER_TUNE / name for name in POWER_TUNE_FILES]
+    for required in required_inputs:
         if not required.exists():
             print(json.dumps({"status": "refused", "reason": "missing-input", "detail": str(required)}))
             return 2
@@ -258,12 +327,27 @@ def main(argv=None):
     docs_dir.mkdir(mode=0o700)
     shutil.copy2(DOC, docs_dir / "V2-STARTUP.md")
 
-    # 4. The install map: every staged artifact -> the ONE private root, plus the PM policy gate.
+    # 3b. The PR #53 power-tune kit, its offline test and the v2 gate file the daemon reads. The kit's own
+    #     install.sh performs the /Library installation; the gate file is the package's explicit integration.
+    power_dir = destination / "power-tune"
+    power_dir.mkdir(mode=0o700)
+    for name in POWER_TUNE_FILES:
+        shutil.copy2(POWER_TUNE / name, power_dir / name)
+    shutil.copy2(POWER_TUNE_TEST, power_dir / "test_phx_power_tune.py")
+    gate = power_dir / "pm-gate.conf"
+    gate.write_text(power_tune_gate())
+    os.chmod(gate, 0o600)
+
+    # 4. The install map: every staged artifact -> its destination, the PM policy gate and the ordering that
+    #    keeps the old (local.phxboot) and new (local.phxv2startup) startup jobs from ever running together.
     mapping = install_map()
     (destination / "install-map.json").write_text(json.dumps(mapping, indent=2, sort_keys=True) + "\n")
-    for entry in mapping["files"]:
-        if not (destination / entry["from"]).is_file():
-            raise RuntimeError("install map names a missing staged file: %s" % entry["from"])
+    staged_inputs = [entry["from"] for entry in mapping["files"]]
+    staged_inputs += [entry["from"] for entry in mapping["power_tune"]["files"]]
+    staged_inputs += mapping["power_tune"]["kit_files"]
+    for relative in staged_inputs:
+        if not (destination / relative).is_file():
+            raise RuntimeError("install map names a missing staged file: %s" % relative)
 
     # 5. The rollback dry run, produced by the staged runner itself (no device read).
     rollback = json.loads(run([sys.executable, "-B", str(startup_dir / "phx_v2_startup.py"),
@@ -327,6 +411,18 @@ def main(argv=None):
                                      "shutdown_paths": False}
                               for name in scripts},
         "pm_policy": mapping["pm_policy"],
+        "power_tune": {
+            "label": POWER_TUNE_LABEL,
+            "script_sha256": sha(destination / "power-tune/phx-power-tune.sh"),
+            "conf_sha256": sha(destination / "power-tune" / (POWER_TUNE_LABEL + ".conf")),
+            "plist_sha256": sha(destination / "power-tune" / (POWER_TUNE_LABEL + ".plist")),
+            "gate_sha256": sha(gate),
+            "gate_file": mapping["power_tune"]["gate_file"],
+            "gate_tool": mapping["power_tune"]["gate_tool"],
+            "gate_config": mapping["power_tune"]["gate_config"],
+            "activation_order": mapping["activation_order"],
+            "rollback_order": mapping["rollback_order"],
+        },
         "kernel": kernel,
         "rollback_dry_run_sha256": sha(destination / "rollback-dry-run.json"),
         "hardware_actions": False,
@@ -345,7 +441,8 @@ def main(argv=None):
                       "install_root": STARTUP_ROOT,
                       "trial_expect_build": configs["trial"]["expect_build"],
                       "build34_expect_build": configs["build34"]["expect_build"],
-                      "pm_ready_gate": mapping["pm_policy"]["go"]}))
+                      "pm_ready_gate": mapping["pm_policy"]["go"],
+                      "power_tune_gate": mapping["power_tune"]["gate_file"]}))
     return 0
 
 

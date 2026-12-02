@@ -177,6 +177,7 @@ test: $(TESTS)
 	python3 -B tests/test_phxctl_mesboot_idle.py
 	python3 -B tests/test_phx_v2_startup.py
 	python3 -B tests/test_v2_startup_stage.py
+	python3 -B tests/test_phx_power_tune.py
 	python3 -B tests/test_phxcppc.py
 	python3 -B tests/test_install_safety.py
 	python3 -B tests/test_phxgpu_restore.py
@@ -731,6 +732,11 @@ kext-v2-compile:
 
 # G4b: the v2 shell as a signed kext bundle, then K1-K5 over the bundle itself (frames, no C++ runtime, the three
 # bundle files and a valid signature, the instruction invariants, and every import exported by the live KC).
+# macOS only (plutil): the offline test of the phx-power-tune LaunchDaemon and its v2 startup gate.
+.PHONY: test-phx-power-tune
+test-phx-power-tune:
+	python3 -B tests/test_phx_power_tune.py
+
 .PHONY: kext-v2-bundle
 kext-v2-bundle:
 	@test -n "$(KERNEL_SDK)" || (echo "Set KERNEL_SDK to the reviewed SDK checkout"; exit 2)
