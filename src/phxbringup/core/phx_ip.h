@@ -188,6 +188,10 @@ void        smu13Bind(Device *dev, phx_os_ctx *os, const sched::Aperture *apertu
                      const PmConfig &cfg, void **ctxOut);
 const PmState &smu13State();
 PmConfig   &smu13Config();
+// One PM tick, owned by the shell's timer: the live pmStep() with the counted PM gate held around it. The
+// shell sets PmConfig::periodMs = 0 so the block runs no timer of its own (one timer, one gate). Ok, or
+// NotReady when the block is not up / asleep / dead. Takes the SMU leaf lock only, never a lock of higher rank.
+Status smu13Tick();
 // PowerUpVcn / PowerDownVcn (the live vcn_power.py: msg 0x07 / 0x06, arg = inst << 16), through the ONE mailbox.
 // `ctx` is the Smu13 block's state. Ok / NotReady (the table is not set up) / Faulted (the SMU refused).
 Status smuPowerVcn(void *ctx, bool up, uint32_t inst);

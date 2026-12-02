@@ -498,3 +498,17 @@ extern "C" void *phx_os_iokit_wc_map(phx_os_ctx *c, uint64_t phys, uint64_t byte
     return reinterpret_cast<void *>(map->getVirtualAddress());
 }
 extern "C" void phx_os_iokit_wc_unmap(phx_os_ctx *c, IOMemoryMap *map) { (void)c; if (map) map->release(); }
+
+// ---- clientMemoryForType: the descriptor behind a BO ----------------------------------------------------------
+// The live kext kept the IOMemoryDescriptor each Bo was made from and retained it for the mapping. The core's
+// BoTable keeps the phx_os_mem, so the shell asks the backend for the same object: a SYS_PAGES BO lends its
+// IOBufferMemoryDescriptor, a host import its (prepared) IOMemoryDescriptor, and a high-UMA BO nothing -- there is
+// no CPU mapping of the carve-out, so clientMemoryForType refuses it. Returns RETAINED, or NULL.
+extern "C" IOMemoryDescriptor *phx_os_iokit_mem_descriptor(phx_os_ctx *c, phx_os_mem *m) {
+    (void)c;
+    if (!m || m->magic != kMemMagic) return nullptr;
+    IOMemoryDescriptor *md = m->bufMd ? static_cast<IOMemoryDescriptor *>(m->bufMd)
+                                      : static_cast<IOMemoryDescriptor *>(m->hostMd);
+    if (md) md->retain();
+    return md;
+}
