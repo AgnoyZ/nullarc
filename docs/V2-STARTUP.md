@@ -310,7 +310,7 @@ untouched, and withdrawn build 41/42 remain out of scope.
 
 ## Offline delivery (this branch)
 
-`build/v2-startup-package-5a3f9bb` was staged from the clean commit `5a3f9bb` with the reviewed
+`build/v2-startup-package-fa2d44f` was staged from the clean commit `fa2d44f` with the reviewed
 MacKernelSDK. The candidate `PhxBringup.kext` binary SHA-256 is
 `961f34561fff48778fcb2a210ceda66a4ed6f9a5dc82a9a15d535f8912e728fa` (Info.plist
 `05d17cf6d755730497021298d4f57153066d4d64228fdcf28e358b61a82375a5`); a live kext UUID exists only after
