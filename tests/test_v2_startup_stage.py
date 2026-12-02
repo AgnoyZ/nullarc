@@ -9,6 +9,7 @@ import hashlib
 import importlib.util
 import json
 from pathlib import Path
+import plistlib
 import shutil
 import subprocess
 import sys
@@ -84,6 +85,7 @@ class StageUnitTest(unittest.TestCase):
         self.assertIn(root + "/gpu/phxctl/mesboot", targets)
         self.assertIn(root + "/startup/startup-config.trial.json", targets)
         self.assertIn(root + "/startup/startup-config.build34.json", targets)
+        self.assertIn(root + "/startup/v2_startup_cutover.py", targets)
         self.assertIn(self.stage.JOURNAL_DIR, {m["path"] for m in mapping["layout"]})
         self.assertIn(self.stage.BOOTSTRAP_RESERVATION, {m["path"] for m in mapping["layout"]})
         self.assertEqual("startup/local.phxv2startup.plist.example", mapping["launchd"]["template"])
@@ -93,6 +95,9 @@ class StageUnitTest(unittest.TestCase):
         self.assertIn("state==1 alone", mapping["pm_policy"]["never"])
         self.assertIn("BOTH adopted queues", mapping["pm_policy"]["requires"])
         self.assertIn("file installation", mapping["not_performed_by_package"])
+        # The daemon refuses an existing-but-unusable gate path instead of falling back to state==1.
+        self.assertIn("unusable", mapping["power_tune"]["what"])
+        self.assertIn("absent gate file", mapping["power_tune"]["what"])
         # The PM daemon integration: the gate file names this package's runner and one startup config.
         power = mapping["power_tune"]
         self.assertEqual(root + "/startup/pm-gate.conf", power["gate_file"])
@@ -104,15 +109,34 @@ class StageUnitTest(unittest.TestCase):
         gate_text = self.stage.power_tune_gate()
         self.assertIn("PHX_V2_GATE_TOOL=" + root + "/startup/phx_v2_startup.py", gate_text)
         self.assertIn("PHX_V2_GATE_CONFIG=" + root + "/startup/startup-config.trial.json", gate_text)
-        # Old (local.phxboot) and new (local.phxv2startup) startup jobs must never run in parallel.
+        # Old (local.phxboot) and new (local.phxv2startup) startup jobs must never run in parallel, and
+        # bootout alone is not enough: the old plists are RunAtLoad and their labels are enabled in the
+        # persistent override store, so only launchctl disable survives the cold boot.
+        cutover = mapping["cutover"]
+        self.assertEqual(root + "/startup/v2_startup_cutover.py", cutover["tool"])
+        self.assertEqual("startup/test_v2_startup_cutover.py", cutover["test"])
+        self.assertEqual("local.phxboot", cutover["old_supervisor"])
+        self.assertEqual("local.phxv2startup", cutover["new_label"])
+        self.assertIn("build34-startup-admission", cutover["discovery"])
+        self.assertIn("RunAtLoad=true", cutover["why_bootout_is_not_enough"])
+        self.assertIn("launchctl disable", cutover["isolation"])
+        self.assertIn("never calls launchctl bootstrap", cutover["staged_not_bootstrapped"])
+        self.assertIn("backup hashes", cutover["backout_success"])
         activation = "\n".join(mapping["activation_order"])
-        self.assertIn("bootout system/local.phxboot", activation)
-        self.assertIn("Do NOT bootstrap local.phxv2startup while it is loaded", activation)
-        self.assertIn("local.phxv2startup.plist", activation)
+        self.assertIn("v2_startup_cutover.py backup --backup", activation)
+        self.assertIn("v2_startup_cutover.py prepare --backup", activation)
+        self.assertIn("persistently DISABLE", activation)
+        self.assertIn("does not bootstrap a job", activation)
+        self.assertIn("verify --backup", activation)
+        self.assertIn("--phase prepared", activation)
+        self.assertIn("install.sh without --stage", activation)
+        self.assertIn("Never bootstrap local.phxv2startup beside", activation)
         rollback = "\n".join(mapping["rollback_order"])
-        self.assertIn("uninstall.sh --revert-runtime", rollback)
-        self.assertIn("bootout system/local.phxv2startup", rollback)
-        self.assertIn("Never bootstrap it beside local.phxv2startup", rollback)
+        self.assertIn("v2_startup_cutover.py rollback --backup", rollback)
+        self.assertIn("Do NOT run power-tune/uninstall.sh", rollback)
+        self.assertIn("deletion is not restoration", rollback)
+        self.assertIn("--phase rolledback", rollback)
+        self.assertIn("only the original startup labels", rollback)
 
     def test_launchd_template_uses_the_private_root_and_does_not_claim_the_window(self):
         template = self.stage.launchd_template()
@@ -120,8 +144,15 @@ class StageUnitTest(unittest.TestCase):
         self.assertIn(root + "/startup/phx_v2_startup.py", template)
         self.assertIn(root + "/startup/startup-config.trial.json", template)
         self.assertIn("NOT proof of the claim window", template)
-        self.assertIn("--pm-ready", template)
+        self.assertIn("boot-state 0 and pm-ready 0", template)
         self.assertNotIn("/Users/Shared/gpu/phx", template)
+        # The template is a real plist: an XML comment may not contain "--", and plistlib must parse it.
+        data = plistlib.loads(template.encode())
+        self.assertEqual("local.phxv2startup", data["Label"])
+        self.assertEqual(["/usr/bin/python3", root + "/startup/phx_v2_startup.py", "--config",
+                          root + "/startup/startup-config.trial.json"], data["ProgramArguments"])
+        self.assertIs(data["RunAtLoad"], True)
+        self.assertIs(data["LaunchOnlyOnce"], True)
 
 
 class StageTest(unittest.TestCase):
@@ -168,7 +199,9 @@ class StageTest(unittest.TestCase):
             self.assertTrue(path.is_file(), relative)
             self.assertEqual(meta["sha256"], sha(path), relative)
             self.assertEqual(meta["bytes"], path.stat().st_size, relative)
-        for relative in ("startup/phx_v2_startup.py", "startup/startup-config.trial.json",
+        for relative in ("startup/phx_v2_startup.py", "startup/v2_startup_cutover.py",
+                         "startup/test_v2_startup_cutover.py",
+                         "startup/startup-config.trial.json",
                          "startup/startup-config.build34.json", "startup/local.phxv2startup.plist.example",
                          "startup/test_phx_v2_startup.py", "scripts/full.sh", "scripts/bringup5.sh",
                          "power-tune/phx-power-tune.sh", "power-tune/install.sh",
@@ -180,6 +213,15 @@ class StageTest(unittest.TestCase):
                          "tools/bin/mesboot", "tools/bin/phxctl", "tools/source/LICENSE",
                          "tools/source/LICENSES/MIT.txt", "tools/source/LICENSES/GPL-2.0-only.txt"):
             self.assertTrue((destination / relative).is_file(), relative)
+
+        cutover = manifest["cutover"]
+        self.assertEqual("/Users/Shared/phx-v2/startup/v2_startup_cutover.py", cutover["tool"])
+        self.assertEqual(sha(destination / "startup/v2_startup_cutover.py"), cutover["tool_sha256"])
+        self.assertEqual(sha(destination / "startup/test_v2_startup_cutover.py"), cutover["test_sha256"])
+        self.assertEqual("local.phxboot", cutover["old_supervisor"])
+        self.assertEqual("local.phxv2startup", cutover["new_label"])
+        self.assertIn("RunAtLoad=true", cutover["why_bootout_is_not_enough"])
+        self.assertIn("backup hashes", cutover["backout_success"])
 
         power = manifest["power_tune"]
         self.assertEqual(sha(destination / "power-tune/phx-power-tune.sh"), power["script_sha256"])

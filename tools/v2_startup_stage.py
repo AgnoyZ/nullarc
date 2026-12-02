@@ -34,6 +34,8 @@ STARTUP_TOOL = ROOT / "tools/phx_v2_startup.py"
 STARTUP_TEST = ROOT / "tests/test_phx_v2_startup.py"
 POWER_TUNE = ROOT / "tools/phx-power-tune"
 POWER_TUNE_TEST = ROOT / "tests/test_phx_power_tune.py"
+CUTOVER_TOOL = ROOT / "tools/v2_startup_cutover.py"
+CUTOVER_TEST = ROOT / "tests/test_v2_startup_cutover.py"
 POWER_TUNE_FILES = ("phx-power-tune.sh", "install.sh", "uninstall.sh", "local.nullarc.phx-power-tune.plist",
                     "local.nullarc.phx-power-tune.conf", "README.md")
 POWER_TUNE_LABEL = "local.nullarc.phx-power-tune"
@@ -147,6 +149,8 @@ def install_map():
             {"from": "scripts/full.sh", "to": paths["full_sh"], "mode": "0755"},
             {"from": "scripts/bringup5.sh", "to": paths["bringup_sh"], "mode": "0755"},
             {"from": "startup/phx_v2_startup.py", "to": root + "/startup/phx_v2_startup.py", "mode": "0755"},
+            {"from": "startup/v2_startup_cutover.py", "to": root + "/startup/v2_startup_cutover.py",
+             "mode": "0755"},
             {"from": "startup/startup-config.trial.json",
              "to": root + "/startup/startup-config.trial.json", "mode": "0600"},
             {"from": "startup/startup-config.build34.json",
@@ -191,31 +195,73 @@ def install_map():
             "gate_config": root + "/startup/startup-config.trial.json",
             "gate_config_build34": root + "/startup/startup-config.build34.json",
             "what": "GPU SMU PM (debug.phx_pm_*) is applied only after --boot-state 0 and --pm-ready exit 0; "
-                    "CPPC (debug.phx_cppc_*) stays independent; without the gate file the daemon keeps the "
+                    "CPPC (debug.phx_cppc_*) stays independent; a gate path that exists but is unusable (bad "
+                    "format, missing/relative references, unreadable, non-regular file, dangling symlink) "
+                    "skips GPU PM instead of falling back, and only a definitely absent gate file keeps the "
                     "original state==1 gate",
         },
         "activation_order": [
             "1. Keep the full EFI backup and the loaded-baseline record; this package installs nothing itself.",
-            "2. Install every `files` entry into the private root (root:wheel, modes as listed) and the "
-            "power-tune kit's own script/config/plist (install.sh installs those, keeping an existing config).",
-            "3. Install power-tune/pm-gate.conf as " + root + "/startup/pm-gate.conf (0600). It must name the "
-            "runner and the startup config actually used (trial for build 36, build34 for the stable entry).",
-            "4. launchctl bootout system/local.phxboot (the owner's existing supervisor) and verify it is not "
-            "loaded. Do NOT bootstrap local.phxv2startup while it is loaded: the old and new startup jobs must "
-            "never run in parallel in one boot.",
-            "5. launchctl bootstrap system /Library/LaunchDaemons/local.phxv2startup.plist (the ONE startup job).",
-            "6. sudo tools/phx-power-tune/install.sh (or bootstrap its plist by hand). It boots out any older "
-            "copy, then bootstraps the gate-aware daemon; its gate file must already be in place.",
+            "2. Install every `files` entry into the private root (root:wheel, modes as listed), including the "
+            "cutover tool, and install power-tune/pm-gate.conf as " + root + "/startup/pm-gate.conf (0600). It "
+            "must name the runner and the startup config actually used (trial for build 36, build34 for the "
+            "stable entry).",
+            "3. sudo python3 " + root + "/startup/v2_startup_cutover.py backup --backup <new dir>: record every "
+            "old startup label's enable/disable state and loaded state, its plist, the power-tune script and "
+            "the owner's power-tune config. Nothing is changed yet.",
+            "4. sudo python3 " + root + "/startup/v2_startup_cutover.py prepare --backup <dir> --package "
+            "<delivery package>: persistently DISABLE the old supervisor and every job that shares its private "
+            "runner (on the 2026-12-02 live machine local.phxboot and "
+            "local.nullarc.build34-startup-admission), boot any loaded copy out, stage the v2 plist and the "
+            "power-tune files, and persistently ENABLE only local.phxv2startup and "
+            "local.nullarc.phx-power-tune. It does not bootstrap a job, boot the supervisor or write a sysctl: "
+            "the cutover is staged to the next boot.",
+            "5. sudo python3 " + root + "/startup/v2_startup_cutover.py verify --backup <dir> --phase prepared: "
+            "old labels disabled and not loaded; new labels enabled and not loaded. Only then reboot.",
+            "6. Reboot and accept: `--boot-state` 0 and `--pm-ready` 0 from the trial config, the v2 journal "
+            "ready, the old runner labels did not start, and GPU PM waited for the pm-gate.conf gate. Never "
+            "bootstrap local.phxv2startup beside the old supervisor; never run power-tune/install.sh without "
+            "--stage during the cutover (its default bootstraps the daemon into the current domain).",
         ],
         "rollback_order": [
-            "1. sudo tools/phx-power-tune/uninstall.sh --revert-runtime: boots the power-tune daemon out, "
-            "removes its files and writes debug.phx_pm_gfx_max=0 debug.phx_pm_mode=0 debug.phx_pm_cg=0.",
-            "2. launchctl bootout system/local.phxv2startup and verify it is not loaded.",
-            "3. Restore OC/Kexts from the full EFI backup and reboot; this package changes no boot-args, NVRAM, "
-            "EFI or launchd state itself.",
-            "4. Only with the baseline kext loaded again (kmutil showloaded) bootstrap the owner's old "
-            "local.phxboot supervisor. Never bootstrap it beside local.phxv2startup.",
+            "1. BEFORE the reboot: sudo python3 " + root + "/startup/v2_startup_cutover.py rollback --backup "
+            "<dir>. It persistently disables and boots out local.phxv2startup, restores the backed-up plists, "
+            "power-tune script and owner config byte-for-byte, and restores every original enable/disable "
+            "state. Do NOT run power-tune/uninstall.sh: it deletes the live PM config, and deletion is not "
+            "restoration.",
+            "2. sudo python3 " + root + "/startup/v2_startup_cutover.py verify --backup <dir> --phase "
+            "rolledback: the new label is disabled and not loaded and every restored hash matches the backup.",
+            "3. Restore OC/Kexts from the full EFI backup and reboot; this package changes no boot-args, "
+            "NVRAM, EFI or kernel state itself.",
+            "4. After reboot verify the baseline kext (UUID/build) and that only the original startup labels "
+            "ran. The old supervisor is enabled exactly as it was at backup time; never bootstrap it beside a "
+            "new job.",
         ],
+        "cutover": {
+            "tool": root + "/startup/v2_startup_cutover.py",
+            "test": "startup/test_v2_startup_cutover.py",
+            "old_supervisor": "local.phxboot",
+            "new_label": "local.phxv2startup",
+            "power_label": POWER_TUNE_LABEL,
+            "discovery": "every /Library/LaunchDaemons plist whose ProgramArguments name the same private "
+                         "python runner as local.phxboot; on the 2026-12-02 live machine that is local.phxboot "
+                         "(startup) and local.nullarc.build34-startup-admission (guardian)",
+            "why_bootout_is_not_enough": "both old plists carry RunAtLoad=true and their labels are enabled in "
+                                         "launchd's persistent override store; bootout only affects the current "
+                                         "domain, so the next cold boot would register them beside v2",
+            "isolation": "launchctl disable system/<label> (persistent) + bootout if loaded, verified through "
+                         "launchctl print-disabled and launchctl print",
+            "staged_not_bootstrapped": "prepare installs the files and enables the labels but never calls "
+                                       "launchctl bootstrap; the new jobs start at the next boot",
+            "commands": ["backup --backup <dir>", "prepare --backup <dir> --package <package>",
+                         "verify --backup <dir> --phase prepared", "rollback --backup <dir>",
+                         "verify --backup <dir> --phase rolledback"],
+            "backout_success": "new startup label disabled in the persistent store and not loaded; the power "
+                               "label back to its backed-up enable state and not loaded; every restored plist, "
+                               "the power script and the owner config match the backup hashes; the v2 plist "
+                               "removed when it did not exist at backup; after the reboot the baseline kext "
+                               "UUID/build is back and only the original startup labels ran",
+        },
         "not_performed_by_package": ["file installation", "kext staging or loading", "EFI or NVRAM writes",
                                      "launchd installation or loading", "GPU/VCN hardware actions", "reboot"],
     }
@@ -230,8 +276,9 @@ def launchd_template():
      reads the desktop from `ioreg -rc IOFramebuffer -d2`: the firmware framebuffer's own panel client is
      the supported NMXAccel window, while PhxAMDFB (M2) is refused to the supervised phxboot.sh path. It
      also refuses a missed window, an unreadable console/IORegistry and phxboot-off. Do not load this job
-     while local.phxboot is loaded (see install-map.json activation_order). Gate PM policy on `--boot-state`
-     0 and `--pm-ready` (build 36: the v2 contract, both queues and a valid DPM range), never state==1 alone. -->
+     while local.phxboot is loaded (see install-map.json activation_order). Gate PM policy on the runner's
+     boot-state 0 and pm-ready 0 (build 36: the v2 contract, both queues and a valid DPM range), never
+     state==1 alone. -->
 <plist version="1.0">
 <dict>
     <key>Label</key><string>local.phxv2startup</string>
@@ -286,7 +333,8 @@ def main(argv=None):
     if status and not args.allow_dirty:
         print(json.dumps({"status": "refused", "reason": "worktree-dirty", "detail": status[:400]}))
         return 2
-    required_inputs = [STARTUP_TOOL, STARTUP_TEST, DOC, SOURCE_FULL, SOURCE_BRINGUP, POWER_TUNE_TEST]
+    required_inputs = [STARTUP_TOOL, STARTUP_TEST, DOC, SOURCE_FULL, SOURCE_BRINGUP, POWER_TUNE_TEST,
+                       CUTOVER_TOOL, CUTOVER_TEST]
     required_inputs += [POWER_TUNE / name for name in POWER_TUNE_FILES]
     for required in required_inputs:
         if not required.exists():
@@ -318,6 +366,9 @@ def main(argv=None):
     shutil.copy2(STARTUP_TOOL, startup_dir / "phx_v2_startup.py")
     os.chmod(startup_dir / "phx_v2_startup.py", 0o755)
     shutil.copy2(STARTUP_TEST, startup_dir / "test_phx_v2_startup.py")
+    shutil.copy2(CUTOVER_TOOL, startup_dir / "v2_startup_cutover.py")
+    os.chmod(startup_dir / "v2_startup_cutover.py", 0o755)
+    shutil.copy2(CUTOVER_TEST, startup_dir / "test_v2_startup_cutover.py")
     configs = {"trial": startup_config(36), "build34": startup_config(34)}
     for label, config in configs.items():
         (startup_dir / ("startup-config.%s.json" % label)).write_text(
@@ -411,6 +462,19 @@ def main(argv=None):
                                      "shutdown_paths": False}
                               for name in scripts},
         "pm_policy": mapping["pm_policy"],
+        "cutover": {
+            "tool": mapping["cutover"]["tool"],
+            "tool_sha256": sha(startup_dir / "v2_startup_cutover.py"),
+            "test": mapping["cutover"]["test"],
+            "test_sha256": sha(startup_dir / "test_v2_startup_cutover.py"),
+            "old_supervisor": mapping["cutover"]["old_supervisor"],
+            "new_label": mapping["cutover"]["new_label"],
+            "power_label": mapping["cutover"]["power_label"],
+            "discovery": mapping["cutover"]["discovery"],
+            "why_bootout_is_not_enough": mapping["cutover"]["why_bootout_is_not_enough"],
+            "staged_not_bootstrapped": mapping["cutover"]["staged_not_bootstrapped"],
+            "backout_success": mapping["cutover"]["backout_success"],
+        },
         "power_tune": {
             "label": POWER_TUNE_LABEL,
             "script_sha256": sha(destination / "power-tune/phx-power-tune.sh"),
@@ -442,7 +506,8 @@ def main(argv=None):
                       "trial_expect_build": configs["trial"]["expect_build"],
                       "build34_expect_build": configs["build34"]["expect_build"],
                       "pm_ready_gate": mapping["pm_policy"]["go"],
-                      "power_tune_gate": mapping["power_tune"]["gate_file"]}))
+                      "power_tune_gate": mapping["power_tune"]["gate_file"],
+                      "cutover_tool": mapping["cutover"]["tool"]}))
     return 0
 
 
