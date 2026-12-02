@@ -29,6 +29,9 @@ linked image core_v2; the gate compiles nothing itself:
       the backend uses beyond that set is a FAIL and must be justified in the allow-list below, by name, or removed.
   K3  no C++ runtime and no STL anywhere: __cxa_*, operator new / delete, _Unwind*, __gxx_personality*, std::
   K4  every function's stack frame is <= FRAME_CAP bytes, read from the object's code (the prologue's sub)
+  K5  every undefined external of the linked image is EXPORTED by the live
+      /System/Library/KernelCollections/BootKernelExtensions.kc -- a kext can only load if the running kernel
+      collection provides every symbol it imports, so the image is checked against the machine it will run on
 
 Why K2 is "the live kext imports it" and not "it is declared in a KPI header": the public KPI headers declare a
 symbol, but which of them the kernel actually exports to a third-party kext is the kernel's business, and the
@@ -98,7 +101,6 @@ LIVE_IMPORTED = 380   # the live kext's imports, recorded in AGENTS.md; measured
 # directory) only to measure what the live kext imports and to slice its BO code for the parity test.
 PINNED = os.path.join(ROOT, "src", "phxbringup", "PhxBringup.cpp")
 PINNED_SHA256 = "81f45aa2e8166bc6ebed4106129bebebfd70f9b4bbea6dbe389be46263e3c699"
-PINNED_FUNCTIONS = ("doBoCreate", "doBoFree", "doGemVa")
 
 
 def fail(rule, where, what):
@@ -216,21 +218,29 @@ def compile_half(kernel_sdk):
     strict = ["-std=c++17", "-fno-rtti", "-fno-exceptions", "-nostdinc++", "-Wall", "-Wextra", "-Werror",
               "-Werror=atomic-memory-ordering", "-fsyntax-only", "-I", CORE]
 
-    # R7 compiles every unit of core/mm. A core/ with no mm/ yet is nothing to check (the contract commit lands
-    # before core/mm): stated as such, not a crash and not a silent pass. Units that exist are all compiled.
-    mm = os.path.join(CORE, "mm")
-    units = sorted(f for f in os.listdir(mm) if f.endswith(".cpp")) if os.path.isdir(mm) else []
+    # R7 compiles every unit of every pure layer -- core/mm, core/vm, core/sched, core/ip -- with NO standard C++
+    # headers at all. A layer with no units yet is nothing to check (stated as such: not a crash, not a silent
+    # pass); every unit that exists in any of them is compiled, so a layer cannot escape the gate by being new.
     r7_bad = 0
-    for u in units:
-        r = subprocess.run([cxx] + strict + [os.path.join(mm, u)], capture_output=True, text=True)
-        if r.returncode != 0:
-            r7_bad += fail("R7", "mm/" + u, "does not compile under the core flags\n" + r.stderr.strip()[:1500])
+    r7_per_layer = []
+    for layer in NO_STD_DIRS:
+        d = os.path.join(CORE, layer)
+        units = sorted(f for f in os.listdir(d) if f.endswith(".cpp")) if os.path.isdir(d) else []
+        failed = 0
+        for u in units:
+            r = subprocess.run([cxx] + strict + [os.path.join(d, u)], capture_output=True, text=True)
+            if r.returncode != 0:
+                failed += 1
+                r7_bad += fail("R7", layer + "/" + u, "does not compile under the core flags\n" + r.stderr.strip()[:1500])
+        r7_per_layer.append((layer, len(units), failed))
     bad += r7_bad
     if r7_bad == 0:
-        if units:
-            print("R7  core/mm: %d units compile with no standard C++ headers, -Werror" % len(units))
+        total = sum(n for _, n, _ in r7_per_layer)
+        detail = ", ".join("%s %d" % (layer, n) for layer, n, _ in r7_per_layer)
+        if total:
+            print("R7  core/{mm,vm,sched,ip}: %d units compile with no standard C++ headers, -Werror (%s)" % (total, detail))
         else:
-            print("R7  core/mm has no translation units yet: nothing to compile")
+            print("R7  core/{mm,vm,sched,ip} have no translation units yet: nothing to compile")
 
     headers = os.path.join(sdk, "Headers")
     if not os.path.isdir(headers):
@@ -438,9 +448,37 @@ def audit_kext(directory, kernel_sdk=None):
                 bad += fail("K4", "%s:%s" % (o, fn), "stack frame %d B, cap %d" % (size, FRAME_CAP))
     print("K4  largest stack frame %d B in %s (%s); %d functions with a frame, cap %d"
           % (worst[0], worst[2], worst[1], total, FRAME_CAP))
+    # ---- K5: every undefined external is exported by the LIVE kernel collection
+    bad += audit_live_exports(image, undefined)
+
     if bad == 0:
         print("audit-kext: OK")
     return bad
+
+
+LIVE_KC = "/System/Library/KernelCollections/BootKernelExtensions.kc"
+
+
+def audit_live_exports(image, undefined):
+    """K5: the symbols `image` imports must all be exported by the running kernel collection."""
+    if not undefined:
+        return 0
+    if not os.path.isfile(LIVE_KC):
+        return fail("K5", LIVE_KC, "the live kernel collection is not readable: the image's imports are NOT verified")
+    r = subprocess.run(["nm", "-arch", "x86_64", "-g", LIVE_KC], capture_output=True, text=True)
+    if r.returncode != 0:
+        return fail("K5", LIVE_KC, "nm failed: %s" % r.stderr.strip()[:300])
+    exported = set()
+    for line in r.stdout.splitlines():
+        f = line.split()
+        if len(f) >= 3 and f[1] != "U":
+            exported.add(f[2])
+    missing = sorted(u for u in undefined if u not in exported)
+    for u in missing:
+        fail("K5", image, "undefined symbol not exported by the live kernel collection: %s" % u)
+    if not missing:
+        print("K5  all %d undefined symbols are exported by the live %s" % (len(undefined), os.path.basename(LIVE_KC)))
+    return len(missing)
 
 
 # Backend imports that the live kext does NOT import, used on purpose. A name goes in only with a reason, and every
@@ -486,9 +524,44 @@ def self_test():
     return bad
 
 
-def write_pinned_slice(path):
+PINNED_CLASS = "IOAccelPhxNativeClient"
+PINNED_SLICES = {
+    # name: (class, (functions...)). The pinned functions are sliced as members of a test-side stand-in class of the
+    # same shape, so the test compiles the live code itself over fake hardware.
+    # the BO code of the pinned parity test (test_pinned_parity)
+    "": (PINNED_CLASS, ("doBoCreate", "doBoFree", "doGemVa")),
+    # the ring scheduler of gate G6 (test_submit_golden): the queue code and the packets, verbatim
+    "sched": ("PhxBringup", ("adoptQueue", "ringPut", "queueFence", "gpuRetired", "retireQueueLocked", "gpuSubmit",
+                            "hangCheck", "killWaves")),
+}
+
+
+def function_body(lines, name, cls):
+    """The lines of `cls::name`, from its signature to its closing brace (brace depth, the same as the BO slice)."""
+    start = next(i for i, l in enumerate(lines) if l.startswith("%s %s::%s(" % (RETURN_OF[name], cls, name)))
+    depth, end = 0, None
+    for i in range(start, len(lines)):
+        depth += lines[i].count("{") - lines[i].count("}")
+        if depth == 0 and i > start:
+            end = i
+            break
+    if end is None:
+        return None
+    return lines[start:end + 1]
+
+
+# return type of each sliced function (the signature's first token): what tells one definition from its declaration
+RETURN_OF = {
+    "doBoCreate": "IOReturn", "doBoFree": "IOReturn", "doGemVa": "IOReturn",
+    "adoptQueue": "IOReturn", "ringPut": "void", "queueFence": "uint64_t", "gpuRetired": "uint64_t",
+    "retireQueueLocked": "void", "gpuSubmit": "IOReturn", "hangCheck": "void", "killWaves": "void",
+}
+
+
+def write_pinned_slice(path, which=""):
     """G6's input. Refuses to write anything if PhxBringup.cpp is not the pinned file: parity with "some driver"
     is not parity with the live one."""
+    cls, funcs = PINNED_SLICES[which]
     with open(PINNED, "rb") as fh:
         raw = fh.read()
     digest = hashlib.sha256(raw).hexdigest()
@@ -497,21 +570,18 @@ def write_pinned_slice(path):
     sys.path.insert(0, os.path.join(ROOT, "tools"))
     import build34_uma_stage as stage
     lines = stage.stage_driver(raw).decode("utf-8").split("\n")
-    out = ["// GENERATED from the UMA-staged PhxBringup.cpp (pinned SHA-256 %s...): doBoCreate / doBoFree /"
-           " doGemVa, verbatim." % PINNED_SHA256[:16],
+    out = ["// GENERATED from the UMA-staged PhxBringup.cpp (pinned SHA-256 %s...): %s, verbatim." %
+           (PINNED_SHA256[:16], " / ".join(funcs)),
            "// Do not edit: tools/check_core_arch.py --write-pinned-slice regenerates it.", ""]
-    for name in PINNED_FUNCTIONS:
-        start = next(i for i, l in enumerate(lines) if l.startswith("IOReturn IOAccelPhxNativeClient::%s(" % name))
-        depth, end = 0, None
-        for i in range(start, len(lines)):
-            depth += lines[i].count("{") - lines[i].count("}")
-            if depth == 0 and i > start:
-                end = i
-                break
-        if end is None:
+    for name in funcs:
+        body = function_body(lines, name, cls)
+        if body is None:
             return fail("G6", PINNED, "cannot find the end of %s" % name)
-        out += [l.replace("IOAccelPhxNativeClient::", "PinnedClient::") for l in lines[start:end + 1]]
-        out.append("")
+        if cls == PINNED_CLASS:
+            out += [l.replace(cls + "::", "PinnedClient::") for l in body]
+        else:
+            out += [l.replace(cls + "::", "PinnedDev::") for l in body]
+        out.append("")   # a blank line after every function, the last one included: the BO slice's byte layout
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     with open(path, "w", encoding="utf-8") as fh:
         fh.write("\n".join(out))
@@ -528,11 +598,12 @@ def main():
                     help="G4: audit a linked core kext image and its objects in DIR (K1-K3)")
     ap.add_argument("--write-pinned-slice", metavar="PATH", default=None,
                     help="G6: write the pinned driver's doBoCreate / doBoFree / doGemVa to PATH (the parity input)")
+    ap.add_argument("--slice", default="", choices=sorted(PINNED_SLICES), help="which pinned slice --write-pinned-slice writes")
     ap.add_argument("--self-test", action="store_true",
                     help="prove the gate catches what it claims to (the frame reader, on a known probe)")
     args = ap.parse_args()
     if args.write_pinned_slice:
-        return write_pinned_slice(args.write_pinned_slice)
+        return write_pinned_slice(args.write_pinned_slice, args.slice)
     if args.self_test:
         return self_test()
     if args.audit_kext:
