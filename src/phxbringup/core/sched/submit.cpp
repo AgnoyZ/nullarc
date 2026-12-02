@@ -141,6 +141,7 @@ Status Scheduler::submit(uint32_t ctx, bool gfx, const uint64_t *ibVa, const uin
     histStore(&c.fseq[slot], seq);   // read without the lock by retired()
     c.fend[slot] = c.wptr;
     c.fvmid[slot] = vmid;
+    c.fgen[slot] = gen;                // the exact generation the Ticket carries; noteWaitTimeout re-checks it
     c.fpid[slot] = pid;
     c.fSubmitNs[slot] = submitNs;
     c.fHasTs[slot] = emitTs ? 1u : 0u;

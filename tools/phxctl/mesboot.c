@@ -840,7 +840,12 @@ int main(int argc, char **argv)
    if (!strcmp(argv[1], "kiqsched")) { kiq_init_only(); gpause(); gnote("after kiq init"); sched_test(); }
    if (!strcmp(argv[1], "claim")) {   // GPU is up: let PhxAccel (the Metal accelerator) start on it
       uint64_t in[1] = {1};
-      printf("claim -> kr 0x%x\n", IOConnectCallScalarMethod(conn, 113, in, 1, NULL, NULL));
+      const kern_return_t kr = IOConnectCallScalarMethod(conn, 113, in, 1, NULL, NULL);
+      printf("claim -> kr 0x%x\n", kr);
+      // A REFUSED claim is a failed startup step, not a success: exiting 0 here let the supervised startup treat
+      // a closed window (or a bad selector) as done. 74 = EX_IOERR, the same "the step failed" code the layout
+      // branch returns when it cannot close the connection.
+      return kr == KERN_SUCCESS ? 0 : 74;
    }
    if (!strcmp(argv[1], "gfx")) {   // MES already running (after kiqsched): continue its ring where the last run left it
       sch_wptr = vr(SCH_WB + 16); sch_seq = vr(SCH_WB + 32);

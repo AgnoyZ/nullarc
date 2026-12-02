@@ -28,6 +28,9 @@ struct SchedHooks {
     std::atomic<uint32_t> lockViolations{0};
     int32_t namePid = 0;                 // the pid the fake telemetry knows...
     char name[16] = {};                  // ... and the proc_name it returns for it
+    // The reset-ordering probe: what the snapshot looked like when Ops::softReset (the hardware callback) ran.
+    uint32_t faultValidAtReset = 0;      // faultValid() from inside the callback
+    uint32_t faultReasonAtReset = 0;     // the retained reason, 0 when none
 };
 
 struct SchedFixture {
@@ -35,6 +38,7 @@ struct SchedFixture {
         phx_os_ctx *os;
         SchedHooks *h;
         phx_os_mutex *rlc;
+        sched::Scheduler *s;
     } c;
     std::vector<uint8_t> fb, db;
     sched::Aperture aper;
@@ -59,7 +63,15 @@ struct SchedFixture {
         (void)ip::gfxKillWaves(c->os, vmid, all);
         phx_os_mutex_unlock(c->rlc);
     }
-    static void reset(void *cv) { static_cast<Ctx *>(cv)->h->resets++; }
+    static void reset(void *cv) {
+        Ctx *c = static_cast<Ctx *>(cv);
+        c->h->resets++;
+        // The ordering probe: softReset() must have published the snapshot BEFORE it calls the hardware, so the
+        // callback sees the evidence it is about to erase. (Runs with gpuLock NOT held, as the IP layer's does.)
+        c->h->faultValidAtReset = c->s->faultValid() ? 1u : 0u;
+        sched::Fault f{};
+        c->h->faultReasonAtReset = c->s->faultSnapshot(&f) ? f.reason : 0u;
+    }
     static void gpuTime(void *cv, int32_t pid, uint64_t ns, bool hw) {
         SchedHooks *h = static_cast<Ctx *>(cv)->h;
         if (pid > 0) { h->gpuTimeNs += ns; if (hw) h->hwTime++; }
@@ -77,7 +89,7 @@ struct SchedFixture {
     }
 
     void init(phx_os_ctx *os) {
-        c = Ctx{os, &h, nullptr};
+        c = Ctx{os, &h, nullptr, &s};
         fb.assign(kSfFbBytes, 0); db.assign(kSfDbBytes, 0);
         aper = sched::Aperture{fb.data(), kSfFbBytes, db.data(), kSfDbBytes};
         gpuLock = phx_os_mutex_alloc(os, "gpu", PHX_OS_RANK_GPU);

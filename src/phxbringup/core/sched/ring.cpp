@@ -26,6 +26,12 @@ Status Scheduler::init(phx_os_ctx *ctx, const Aperture *ap, uint64_t mc, phx_os_
     __atomic_store_n(&lastRetired, 0ull, __ATOMIC_RELAXED);
     __atomic_store_n(&softResets, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&lostSubmits, 0, __ATOMIC_RELAXED);
+    // The retained snapshot and its separate publication word: both are member state that a re-init (tests, a
+    // reload) must clear, or a previous boot's fault would read as this one's.
+    fault = Fault{};
+    __atomic_store_n(&faultPublished, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&clientWaitTimeouts, 0, __ATOMIC_RELAXED);
+    lastWaitTimeout = WaitTimeout{};
     return Status::Ok;
 }
 
@@ -37,7 +43,8 @@ void Scheduler::clearQueue(Queue &c) {
     c.lastDone = c.lastProgress = 0; c.killedSeq = 0; c.killedAll = false;
     c.generation = 0; c.resets = 0;
     for (uint32_t i = 0; i < kDepth; i++) {
-        c.fseq[i] = 0; c.fend[i] = 0; c.fvmid[i] = 0; c.fpid[i] = 0; c.fSubmitNs[i] = 0; c.fHasTs[i] = 0;
+        c.fseq[i] = 0; c.fend[i] = 0; c.fvmid[i] = 0; c.fgen[i] = 0; c.fpid[i] = 0;
+        c.fSubmitNs[i] = 0; c.fHasTs[i] = 0;
     }
     c.head = 0; c.tail = 0;
 }

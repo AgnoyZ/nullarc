@@ -6,17 +6,23 @@ The startup contract this tool enforces, in the order the live build-36 acceptan
 
     identity  -- the PhxBringup service is up, and it is build 34 (stable entry) or build 36 stage "V2",
                  with the pinned UMA geometry and the ABI-1.12 HELLO reply;
+    sysctls   -- the HELLO/QUERYINFO client that ran as part of identity also registered the v2 sysctl
+                 table (registration is lazy, from the first user client, because a boot-collection kext
+                 starts before BSD). For build 36 the startup READ-BACK of debug.phx_wait_timeouts is a
+                 required step; build 34 has no v2 sysctls and records the check as not applicable;
     hidpi     -- the display contract is explicit (the `phxfbhires` boot-arg the kernel reads) or an
-                 explicitly sealed contract for THIS boot and THESE boot-args; the old /options-only shape
-                 is a stale contract and refuses startup instead of being silently reinterpreted;
-    queues    -- compute and gfx are adopted once (the v2 shell reports the two startup bits; the stable
-                 build-34 entry and the accepted build-36 image report the same-source tools' adoption lines);
-    pm        -- the GPU PM policy is ready only when the DPM range is valid (state==1 AND dpm_min>0 AND
-                 dpm_max>dpm_min), not when state==1 alone: before adoption the measured SMU answered
-                 state=1 with DPM 0..0, and only the adoption's lazyBringup/hwInitAll after EnableGfxImu
-                 produced 800..2700 MHz. Early temperature/power samples stay recorded meanwhile;
-    claim     -- the accelerator is claimed once per boot pre-login, and the claim is verified by the
-                 kernel's claimed bit plus the NMXAccel service appearing.
+                 explicitly sealed contract prepared in an EARLIER boot; the old /options-only shape is a
+                 stale contract and refuses startup instead of being silently reinterpreted;
+    queues    -- compute and gfx are adopted once. Partial adoption, a contract that disappears, or an
+                 already-claimed accelerator that cannot report the contract refuses reinitialization;
+    pm        -- the GPU PM policy is ready only when the contract's PM bit is set (the kernel sets it only
+                 for BOTH adopted queues with a valid DPM range: state==1 AND dpm_min>0 AND
+                 dpm_max>dpm_min). Before adoption the measured SMU answered state=1 with DPM 0..0;
+                 `--pm-ready` is the same probe a PM daemon must gate on, so policy cannot run on state=1;
+    claim     -- the accelerator is claimed once per boot, inside the approved PRE-LOGIN window: the
+                 framebuffer is up, a panel-opened IOFramebufferUserClient exists, the console is not a
+                 logged-in desktop and the phxboot-off kill switch is absent. LaunchOnlyOnce/RunAtLoad are
+                 not proof of the window; if it is missed the claim is refused, not forced.
 
 No new kernel retry is needed for the PM ordering: the existing adoptQueue re-runs setup() after GFX IMU,
 and this tool treats a boot where the range never becomes valid as a startup failure instead of claiming.
@@ -26,6 +32,12 @@ Safety properties:
     a second invocation in the same boot never re-runs bring-up and never claims again;
   * an already-adopted device (startup bits say so) skips bring-up and goes straight to PM/claim;
   * identity/geometry/ABI/HiDPI checks happen before any write, and a GPU fault bit fails fast;
+  * bring-up runs ONLY the audited protected entry: the tool verifies that the packaged full.sh/bringup5.sh
+    carry the require-supervision gate, never contain the shutdown-arming or `killall shutdown` code, passes
+    PHX34_WATCHDOG_ACK (an owner-private file it creates), and runs the script in its own process group so a
+    timeout kills the whole group. The tool itself never calls shutdown or killall;
+  * every configured path is validated against ONE install root, so the tool cannot verify one set of tools
+    while the scripts execute another from a live/HOME directory;
   * the tool installs nothing, edits no NVRAM/EFI/LaunchDaemons and never reboots; rollback is a reboot.
 """
 import argparse
@@ -33,6 +45,7 @@ import hashlib
 import json
 import os
 import re
+import signal
 import stat
 import subprocess
 import sys
@@ -40,11 +53,17 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
-TOOL = "phx-v2-startup/1"
+TOOL = "phx-v2-startup/2"
 ABI_1_12 = 0xC0001
 ADMITTED_BUILDS = (34, 36)
 V2_STAGE = "V2"
 BUILD34_STAGES = (None, "", "B34", "V1")
+
+# The private root for the audited tools and scripts. It is deliberately NOT the live /Users/Shared/gpu:
+# the package stages its own tools whose `~/gpu/...` references resolve inside THIS root (HOME = root), so the
+# startup can never verify one set of scripts and execute another.
+DEFAULT_ROOT = "/Users/Shared/phx-v2"
+LIVE_PHXBOOT_OFF = "/Users/Shared/gpu/phxboot-off"
 
 # The layout tools prove exactly this geometry (mesboot layout prints it back). The startup refuses to act on
 # anything else before it opens a client or writes a register.
@@ -71,19 +90,37 @@ STARTUP_QUEUES = STARTUP_COMPUTE_QUEUE | STARTUP_GFX_QUEUE
 ADOPT_COMPUTE = "adopt queue -> kr 0x0"
 ADOPT_GFX = "adopt gfx queue -> kr 0x0"
 
+# The protected entry's markers (tools/build34_exact_bootstrap_once.py). A full.sh/bringup5.sh that does not
+# carry the supervision gate, or that still carries the shutdown arming / cancellation, is refused before it
+# is executed.
+PROTECTED_MARKERS = ("PHX34_WATCHDOG_ACK", '[ ! -f "${PHX34_WATCHDOG_ACK:-}" ]')
+FORBIDDEN_SCRIPT_TEXT = ("nohup shutdown", "killall shutdown", "shutdown -r")
+
+
+def install_paths(root):
+    """The ONE mapping from the install root to every audited tool and script."""
+    return {
+        "mesboot": root + "/gpu/phxctl/mesboot",
+        "phxctl": root + "/gpu/phxctl/phxctl",
+        "full_sh": root + "/gpu/full.sh",
+        "bringup_sh": root + "/gpu/bringup5.sh",
+    }
+
+
 DEFAULTS = {
-    "version": 1,
+    "version": 2,
+    "install_root": DEFAULT_ROOT,
     "expect_build": None,
     "hidpi": "auto",
     "sealed_contract": None,
     "claim": False,
     "journal": "/var/db/phx-v2-startup",
-    "mesboot": "/Users/Shared/gpu/phxctl/mesboot",
-    "phxctl": "/Users/Shared/gpu/phxctl/phxctl",
-    "full_sh": "/Users/Shared/gpu/full.sh",
-    "home": "/Users/Shared",
+    "mesboot": DEFAULT_ROOT + "/gpu/phxctl/mesboot",
+    "phxctl": DEFAULT_ROOT + "/gpu/phxctl/phxctl",
+    "full_sh": DEFAULT_ROOT + "/gpu/full.sh",
+    "phxboot_off": LIVE_PHXBOOT_OFF,
     "poll_s": 0.25,
-    "timeouts": {"service_s": 60.0, "bringup_s": 300.0, "pm_s": 90.0, "claim_s": 20.0},
+    "timeouts": {"service_s": 60.0, "sysctl_s": 10.0, "bringup_s": 300.0, "pm_s": 90.0, "claim_s": 20.0},
 }
 CONFIG_KEYS = set(DEFAULTS)
 TIMEOUT_KEYS = set(DEFAULTS["timeouts"])
@@ -104,7 +141,7 @@ ROLLBACK_PLAN = {
                    "staging tool, never by this startup",
     "verify_commands": [
         "ioreg -l -n PhxBringup -r | grep -E 'phx-build|phx-stage|phx-startup'",
-        "sysctl -n debug.phx_pm_state debug.phx_pm_dpm_min debug.phx_pm_dpm_max",
+        "sysctl -n debug.phx_wait_timeouts debug.phx_pm_state debug.phx_pm_dpm_min debug.phx_pm_dpm_max",
         "sysctl -n debug.phx_hang_kills debug.phx_soft_resets",
         "ioreg -rc NMXAccel -d0",
     ],
@@ -126,6 +163,14 @@ def _token(value):
     return value
 
 
+def _absolute(value, name):
+    if not isinstance(value, str) or not value or not os.path.isabs(value):
+        raise ValueError("startup path %s must be an absolute path" % name)
+    if os.path.normpath(value) != value or value == "/":
+        raise ValueError("startup path %s must be normalized and not /" % name)
+    return value
+
+
 def sha256_text(value):
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
@@ -139,17 +184,23 @@ def normalize_config(value):
         raise ValueError("unknown startup configuration keys: %s" % ", ".join(sorted(unknown)))
     config = json.loads(json.dumps(DEFAULTS))
     config.update(value)
-    if config["version"] != 1:
+    if config["version"] != 2:
         raise ValueError("unsupported startup configuration version")
+    root = _absolute(config["install_root"], "install_root")
+    paths = install_paths(root)
+    # The path-consistency contract: the tool verifies exactly the files the scripts will execute.
+    for key in ("mesboot", "phxctl", "full_sh"):
+        if config[key] != paths[key]:
+            raise ValueError("startup path %s must be %s under install_root, not %s"
+                             % (key, paths[key], config[key]))
+    _absolute(config["journal"], "journal")
+    _absolute(config["phxboot_off"], "phxboot_off")
     if config["expect_build"] not in (None, 34, 36):
         raise ValueError("expect_build must be null, 34 or 36")
     if config["hidpi"] not in ("auto", "explicit", "off"):
         raise ValueError("hidpi must be auto, explicit or off")
     if type(config["claim"]) is not bool:
         raise ValueError("claim must be boolean")
-    for key in ("journal", "mesboot", "phxctl", "full_sh", "home"):
-        if not isinstance(config[key], str) or not config[key]:
-            raise ValueError("startup path %s must be a nonempty string" % key)
     if type(config["poll_s"]) not in (int, float) or not 0 < config["poll_s"] <= 5:
         raise ValueError("poll_s must be in (0, 5]")
     timeouts = config["timeouts"]
@@ -167,6 +218,11 @@ def normalize_config(value):
             raise ValueError("sealed boot-args digest must be 64 lowercase hex characters")
         _token(sealed["prepared_boot"])
     return config
+
+
+def watchdog_ack_path(config):
+    """The owner-private supervision token, inside the journal directory (created by the runner)."""
+    return config["journal"] + "/watchdog-ack"
 
 
 # ---- journal: durable once-per-boot state ---------------------------------------------------------------------------
@@ -223,6 +279,11 @@ class BootJournal:
     @staticmethod
     def _write(directory, record):
         temp = "state.json.tmp"
+        # The lock is held: a leftover temp file can only be from a crash inside a previous write.
+        try:
+            os.unlink(temp, dir_fd=directory)
+        except FileNotFoundError:
+            pass
         fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory)
         try:
             with os.fdopen(fd, "w", encoding="ascii") as handle:
@@ -312,9 +373,12 @@ def check_hidpi(state, config, boot, boot_args):
         if actual != sealed["boot_args_sha256"]:
             raise StartupRefused("hidpi-contract-digest-mismatch",
                                  "boot-args %s != sealed %s" % (actual, sealed["boot_args_sha256"]))
-        if boot != sealed["prepared_boot"]:
-            raise StartupRefused("hidpi-contract-boot-mismatch",
-                                 "prepared boot %s != current %s" % (sealed["prepared_boot"], boot))
+        # Next-trial sealing (the semantics tools/build34_startup_host.py uses): the contract is prepared in
+        # `prepared_boot` and applies to a LATER boot. The boot UUID after a reboot cannot be known when the
+        # contract is sealed, so equality can never be the test; sealing during THIS boot is what is refused.
+        if boot == sealed["prepared_boot"]:
+            raise StartupRefused("hidpi-contract-same-boot",
+                                 "contract prepared in boot %s: it applies to the next boot" % boot)
     return state
 
 
@@ -408,6 +472,28 @@ class Startup:
                                     ("build", "stage", "hello_build", "hello_abi")}
         self._step("service", detail="build %s stage %s" % (build, stage))
 
+    def _sysctls(self):
+        """The HELLO/QUERYINFO in _identity opened the first user client, which is what registers the table."""
+        if self.observed["service"]["build"] != 36:
+            self._step("sysctls", "legacy-not-required")
+            return
+        started = self.clock()
+        timeout = self.config["timeouts"]["sysctl_s"]
+        while True:
+            value = None
+            try:
+                value = self.io.sysctl_readback()
+            except Exception:
+                value = None
+            if isinstance(value, int):
+                self.observed["sysctl_wait_timeouts"] = value
+                self._step("sysctls", "registered", "debug.phx_wait_timeouts=%d" % value)
+                return
+            if self._spent(started, timeout):
+                raise StartupRefused("sysctl-not-registered",
+                                     "debug.phx_wait_timeouts absent after HELLO (lazy registration failed)")
+            self._sleep_until(started, timeout)
+
     def _hidpi(self, boot):
         boot_args = self.io.boot_args()
         state = check_hidpi(hidpi_state(boot_args, self.io.dt_hidpi()), self.config, boot, boot_args)
@@ -443,14 +529,20 @@ class Startup:
         return pm.get("state") == 1 and lo > 0 and hi > lo
 
     def _queues(self, bits):
-        if bits is not None and (bits & STARTUP_QUEUES) == STARTUP_QUEUES:
-            # The device already adopted both queues (an earlier run or the owner's manual step): never
-            # re-run bring-up; continue from the PM readiness check.
+        if bits is not None and bits & STARTUP_QUEUES:
+            if (bits & STARTUP_QUEUES) != STARTUP_QUEUES:
+                # One queue adopted and the other not: re-running bring-up would reinitialize the active ring.
+                raise StartupRefused("queue-adoption-partial", hex(bits))
             self._step("queues", "already-adopted", hex(bits))
             return bits, "contract-bits"
         if bits is None:
-            # No startup contract property: build 34's stable entry and the accepted build-36 image show
-            # adoption only through the same-source tools' output. The journal is their once-per-boot guard.
+            # No startup contract property. A claimed accelerator proves a device that is ALREADY driving and
+            # cannot report queue readiness: refusing is the only safe answer, never reinitializing it.
+            if self.io.claim_present():
+                raise StartupRefused("active-device-without-contract",
+                                     "an accelerator is already claimed and phx-startup is absent")
+            # Legacy path: build 34's stable entry and the accepted build-36 image show adoption only through
+            # the same-source tools' output; the journal is their once-per-boot guard.
             self._step("queues", "bringup")
             result = self.io.bringup()
             if not isinstance(result, dict) or result.get("rc") != 0:
@@ -458,22 +550,27 @@ class Startup:
             output = result.get("output") or ""
             if ADOPT_COMPUTE not in output or ADOPT_GFX not in output:
                 raise StartupRefused("queue-adoption-missing", "adoption lines absent from bring-up output")
+            after = self.io.startup_bits()
+            if after is not None:
+                self._raise_if_faulted(after)
+                if (after & STARTUP_QUEUES) != STARTUP_QUEUES:
+                    raise StartupRefused("queue-adoption-missing", hex(after))
             self.observed["bringup"] = {"rc": 0}
             self._step("queues", "adopted", "legacy-tools")
-            return None, "legacy-tools"
+            return after, ("contract-bits" if after is not None else "legacy-tools")
         self._step("queues", "bringup")
         result = self.io.bringup()
         if not isinstance(result, dict) or result.get("rc") != 0:
             raise StartupRefused("bringup-failed", None if not isinstance(result, dict) else result.get("rc"))
-        bits = self.io.startup_bits()
-        if bits is None:
+        after = self.io.startup_bits()
+        if after is None:
             raise StartupRefused("startup-contract-disappeared")
-        self._raise_if_faulted(bits)
-        if (bits & STARTUP_QUEUES) != STARTUP_QUEUES:
-            raise StartupRefused("queue-adoption-missing", hex(bits))
+        self._raise_if_faulted(after)
+        if (after & STARTUP_QUEUES) != STARTUP_QUEUES:
+            raise StartupRefused("queue-adoption-missing", hex(after))
         self.observed["bringup"] = {"rc": 0}
         self._step("queues", "adopted", "contract-bits")
-        return bits, "contract-bits"
+        return after, "contract-bits"
 
     def _pm(self, bits):
         if self.observed["service"]["build"] == 34:
@@ -490,8 +587,12 @@ class Startup:
         while True:
             pm = self.io.pm()
             self._record_early(pm)
-            bits_now = self.io.startup_bits() if bits is not None else None
+            bits_now = self.io.startup_bits()
+            if bits is not None and bits_now is None:
+                raise StartupRefused("startup-contract-disappeared")
             self._raise_if_faulted(bits_now)
+            if bits_now is not None and (bits_now & STARTUP_QUEUES) != STARTUP_QUEUES:
+                raise StartupRefused("queue-adoption-lost", hex(bits_now))
             contract_ready = True if bits_now is None else bool(bits_now & STARTUP_PM)
             if self._pm_ready(pm) and contract_ready:
                 self.observed["pm"] = pm
@@ -502,6 +603,36 @@ class Startup:
                 # policy is NOT ready and claiming would publish an accelerator with no clock policy.
                 raise StartupRefused("pm-not-ready", {key: pm.get(key) if isinstance(pm, dict) else None
                                                       for key in ("state", "dpm_min", "dpm_max")})
+            self._sleep_until(started, timeout)
+
+    def _claim_window(self):
+        """The approved pre-login window, from evidence -- not from RunAtLoad/LaunchOnlyOnce.
+
+        Ready when the framebuffer is up, a panel-opened IOFramebufferUserClient exists, the console is not
+        a logged-in desktop, and the live phxboot-off kill switch is absent. A kill switch refuses at once;
+        a window that never opens inside claim_s refuses the claim instead of forcing it.
+        """
+        started = self.clock()
+        timeout = self.config["timeouts"]["claim_s"]
+        window = None
+        while True:
+            try:
+                window = self.io.claim_window()
+            except Exception as exc:
+                window = {"error": str(exc)}
+            if isinstance(window, dict):
+                if window.get("kill_switch"):
+                    raise StartupRefused("phxboot-off", window)
+                ready = (bool(window.get("framebuffer")) and bool(window.get("panel_opened"))
+                         and not bool(window.get("desktop_busy")))
+            else:
+                ready = False
+            if ready:
+                self.observed["claim_window"] = window
+                self._step("claim", "window", "pre-login framebuffer panel opened")
+                return window
+            if self._spent(started, timeout):
+                raise StartupRefused("claim-window-missed", window)
             self._sleep_until(started, timeout)
 
     def _claim_visible(self, bits):
@@ -520,6 +651,7 @@ class Startup:
         if bits is not None and bits & STARTUP_CLAIMED:
             self._step("claim", "already-claimed")
         else:
+            self._claim_window()
             code = self.io.claim()
             if code != 0:
                 raise StartupRefused("claim-failed", code)
@@ -536,6 +668,26 @@ class Startup:
                 raise StartupRefused("claim-not-visible", "NMXAccel/claimed bit absent")
             self._sleep_until(started, timeout)
 
+    # -- the PM daemon's readiness probe
+    def pm_ready(self):
+        """The ONLY readiness a PM policy may gate on: the contract's PM bit (dual queues + valid DPM range).
+
+        For a legacy entry without the contract the explicit DPM range is the readiness. state==1 alone is
+        never ready: that was the measured pre-adoption state.
+        """
+        bits = self.io.startup_bits()
+        self._raise_if_faulted(bits)
+        pm = self.io.pm()
+        self._record_early(pm)
+        if bits is None:
+            ready = self._pm_ready(pm)
+            source = "legacy-dpm"
+        else:
+            ready = ((bits & STARTUP_QUEUES) == STARTUP_QUEUES) and bool(bits & STARTUP_PM) and self._pm_ready(pm)
+            source = "contract-bits"
+        return {"tool": TOOL, "status": "pm-ready" if ready else "pm-not-ready", "source": source,
+                "startup_bits": bits, "pm": pm if isinstance(pm, dict) else None}
+
     # -- entry points
     def run(self):
         boot = _token(self.io.boot_session())
@@ -547,6 +699,7 @@ class Startup:
                                 prior=prior)
         try:
             self._identity()
+            self._sysctls()
             self._hidpi(boot)
             bits = self.io.startup_bits()
             self.observed["startup_bits"] = bits
@@ -575,6 +728,7 @@ class Startup:
         """Read-only: the same admission checks, no journal, no bring-up, no claim."""
         boot = _token(self.io.boot_session())
         self._identity()
+        self._sysctls()
         self._hidpi(boot)
         bits = self.io.startup_bits()
         self._raise_if_faulted(bits)
@@ -604,7 +758,7 @@ class Startup:
         return result
 
 
-# ---- live adapter: read-only observation, then the pinned same-source bring-up ---------------------------------------
+# ---- live adapter: read-only observation, then the audited protected bring-up ----------------------------------------
 class LiveIO:
     """The only class that touches the machine; used by the supervised live entry, never by the tests."""
 
@@ -695,24 +849,99 @@ class LiveIO:
                 values[names[match.group(1)]] = int(match.group(2))
         return values or None
 
+    def sysctl_readback(self):
+        """The lazy-registration verification: the v2 table must be readable after the first client."""
+        result = self._run(["/usr/sbin/sysctl", "-n", "debug.phx_wait_timeouts"])
+        if result.returncode:
+            return None
+        text = result.stdout.decode(errors="replace").strip()
+        return int(text) if re.fullmatch(r"-?\d+", text) else None
+
     def claim_present(self):
         return "NMXAccel" in self._ioreg(["-rc", "NMXAccel", "-d0"])
 
-    def bringup(self):
-        env = os.environ.copy()
-        env.update({"HOME": self.config["home"], "MC": "1", "CS": "1", "ADOPT": "1", "GFX": "1", "AG": "1"})
+    def claim_window(self):
+        """The pre-login evidence the live phxboot.sh uses, as one record (read-only)."""
+        kill_switch = os.path.lexists(self.config["phxboot_off"])
+        console = ""
         try:
-            result = self._run(["/bin/bash", self.config["full_sh"], "kiqsched"],
-                               timeout=self.config["timeouts"]["bringup_s"] + 60, env=env)
+            console = self._read(["/usr/bin/stat", "-f", "%Su", "/dev/console"]).strip()
+        except Exception:
+            console = ""
+        framebuffer = "IOFramebuffer" in self._ioreg(["-rc", "IOFramebuffer", "-d0"])
+        panel = bool(self._ioreg(["-rc", "IOFramebufferUserClient", "-d0"]).strip())
+        return {"kill_switch": kill_switch, "console_user": console,
+                "desktop_busy": console not in ("", "root", "_mbsetupuser", "loginwindow"),
+                "framebuffer": framebuffer, "panel_opened": panel,
+                "accelerator_present": self.claim_present()}
+
+    def _require_protected(self):
+        """Refuse to execute anything but the audited protected entry (no shutdown arming, no killall)."""
+        for path in (self.config["full_sh"], install_paths(self.config["install_root"])["bringup_sh"]):
+            try:
+                with open(path, "r", encoding="utf-8", errors="replace") as handle:
+                    text = handle.read(1 << 20)
+            except OSError as exc:
+                raise StartupRefused("bringup-script-unreadable", "%s: %s" % (path, exc))
+            for marker in PROTECTED_MARKERS:
+                if marker not in text:
+                    raise StartupRefused("bringup-script-unprotected", "%s lacks %s" % (path, marker))
+            for forbidden in FORBIDDEN_SCRIPT_TEXT:
+                if forbidden in text:
+                    raise StartupRefused("bringup-script-unprotected", "%s still has %r" % (path, forbidden))
+
+    def _watchdog_ack(self):
+        """Create/verify the owner-private PHX34_WATCHDOG_ACK token inside the journal directory."""
+        directory = self.config["journal"]
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+        info = os.lstat(directory)
+        if info.st_uid != os.geteuid() or info.st_mode & 0o077 or not stat.S_ISDIR(info.st_mode):
+            raise StartupRefused("watchdog-ack-unsafe", "journal directory is not owner-private")
+        path = watchdog_ack_path(self.config)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        try:
+            handle_info = os.fstat(fd)
+            if not stat.S_ISREG(handle_info.st_mode) or handle_info.st_nlink != 1 or \
+                    handle_info.st_uid != os.geteuid():
+                raise StartupRefused("watchdog-ack-unsafe", "supervision token is not a private file")
+            os.write(fd, b"phx-v2 supervised\n")
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        return path
+
+    def _run_group(self, argv, timeout, env):
+        """Run in its own process group; on timeout kill the GROUP (a child may hold the device open)."""
+        process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE, env=env, start_new_session=True)
+        try:
+            out, err = process.communicate(timeout=timeout)
+            rc = process.returncode
         except subprocess.TimeoutExpired:
-            return {"rc": 124, "output": "bring-up timed out"}
-        output = (result.stdout + result.stderr).decode(errors="replace")[-65536:]
-        return {"rc": result.returncode, "output": output}
+            try:
+                os.killpg(os.getpgid(process.pid), signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                process.kill()
+            out, err = process.communicate()
+            rc = 124
+        return rc, (out or b""), (err or b"")
+
+    def bringup(self):
+        """The audited protected full.sh, with the supervision token and no reboot path it could take."""
+        self._require_protected()
+        ack = self._watchdog_ack()
+        env = os.environ.copy()
+        env.update({"HOME": self.config["install_root"], "MC": "1", "CS": "1", "ADOPT": "1", "GFX": "1",
+                    "AG": "1", "PHX34_WATCHDOG_ACK": ack})
+        rc, out, err = self._run_group(["/bin/bash", self.config["full_sh"], "kiqsched"],
+                                       self.config["timeouts"]["bringup_s"], env)
+        output = (out + err).decode(errors="replace")[-65536:]
+        return {"rc": rc, "output": output, "supervised": True}
 
     def claim(self):
         try:
             result = self._run([self.config["mesboot"], "claim"], timeout=30,
-                               env=dict(os.environ, HOME=self.config["home"]))
+                               env=dict(os.environ, HOME=self.config["install_root"]))
         except subprocess.TimeoutExpired:
             return 124
         return result.returncode
@@ -732,6 +961,8 @@ def main(argv=None):
     parser.add_argument("--config", type=Path)
     parser.add_argument("--journal", type=Path)
     parser.add_argument("--observe", action="store_true", help="read-only admission and state, no journal")
+    parser.add_argument("--pm-ready", action="store_true",
+                        help="read-only PM policy readiness (dual queues + valid DPM range)")
     parser.add_argument("--status", action="store_true", help="print the once-per-boot journal record")
     parser.add_argument("--rollback-dry-run", action="store_true", help="print the rollback plan and exit")
     parser.add_argument("--claim", dest="claim", action="store_true", default=None)
@@ -772,6 +1003,17 @@ def main(argv=None):
     if args.claim is not None:
         config["claim"] = args.claim
     io = LiveIO(config)
+    if args.pm_ready:
+        try:
+            report = Startup(config, None, io).pm_ready()
+            _print(report)
+            return 0 if report["status"] == "pm-ready" else 75
+        except StartupRefused as refusal:
+            _print({"tool": TOOL, "status": "failed", "reason": refusal.reason, "detail": refusal.detail})
+            return 75
+        except Exception as exc:
+            _print({"tool": TOOL, "status": "failed", "reason": "pm-ready-error", "detail": repr(exc)[:512]})
+            return 75
     if args.observe:
         try:
             _print(Startup(config, None, io).observe())

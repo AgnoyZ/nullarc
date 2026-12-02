@@ -78,6 +78,7 @@ struct Queue {
     uint64_t dbByte, wptr, doneEnd;
     volatile uint64_t fseq[kDepth], fend[kDepth];
     volatile uint32_t fvmid[kDepth];      // the hardware VMID each outstanding submission runs under
+    volatile uint32_t fgen[kDepth];       // the scheduler generation its Ticket carries (exact-attribution check)
     volatile int32_t  fpid[kDepth];
     volatile uint64_t fSubmitNs[kDepth];
     volatile uint32_t fHasTs[kDepth];     // bool, as a word
@@ -133,10 +134,27 @@ struct Ops {
 // finds no earlier capture. Written under gpuLock with no allocation and no logging, and retained across every
 // later kill/reset (laterEvents counts them), so the consequence never overwrites the cause.
 enum class FaultReason : uint32_t {
-    None = 0, HangStage1 = 1, HangStage2 = 2, HangStage3 = 3, WaitTimeout = 4, SoftReset = 5,
+    None = 0, HangStage1 = 1, HangStage2 = 2, HangStage3 = 3,
+    WaitTimeout = 4,   // only when the watchdog is disabled (no confirmation path); otherwise a WaitTimeout record
+    SoftReset = 5,
 };
+// A matched client budget timeout. It is NOT the first-fault snapshot: while the watchdog is armed, only the
+// watchdog/soft-reset paths may occupy that snapshot, so a short or even a long client wait cannot mask the first
+// confirmed GPU failure. It is recorded (precise queue, generation, pid and fence, re-checked under gpuLock) and
+// counted, so a budget timeout is still observable as its own event.
+struct WaitTimeout {
+    uint64_t seq;          // the exact ticket the client waited on
+    uint64_t fence;        // that queue's real fence at the call (always < seq when recorded)
+    uint64_t nowNs;        // when the timeout was observed
+    uint64_t submitNs;     // when seq was submitted
+    uint32_t queue;        // 0 compute, 1 gfx
+    uint32_t generation;   // the generation seq's Ticket carries
+    int32_t  pid;          // the waiting process (and the submission's pid)
+    uint32_t count;        // matched client timeouts so far this boot
+};
+
 struct Fault {
-    uint32_t valid;        // 1 once captured; release-published, readers copy under gpuLock
+    uint32_t valid;        // 1 once captured; the lock-free publication is the separate faultPublished flag
     uint32_t reason;       // FaultReason
     uint32_t queue;        // 0 compute, 1 gfx, 0xFFFFFFFF when no queue can be named
     uint32_t stage;        // watchdog stage (1..3), 0 for a wait timeout / reset
@@ -195,6 +213,12 @@ struct Scheduler {
                                        // it is unknown (StaleHandle), never Ok
     volatile uint32_t generation;      // +1 at every soft reset (what a Ticket carries); atomic: result() reads it unlocked
     Fault    fault{};                  // the retained first-fault snapshot (see captureFaultLocked)
+    // The lock-free publication of `fault`. `fault` itself is written plainly under gpuLock and is only copied under
+    // gpuLock; the separate release-published flag is the only field a lock-free reader touches.
+    mutable volatile uint32_t faultPublished;
+    // Matched client budget timeouts (not first faults while the watchdog is armed).
+    volatile int32_t clientWaitTimeouts;
+    WaitTimeout lastWaitTimeout{};     // the last matched one, written/read under gpuLock
 
     Status init(phx_os_ctx *ctx, const Aperture *aperture, uint64_t mcBase, phx_os_mutex *gpuLock,
                 vm::VmidLender *lender, const Ops &ops);
@@ -236,13 +260,19 @@ struct Scheduler {
     void tick(uint64_t nowNs);
 
     // ---- the first-fault snapshot (read-only diagnostics) ---------------------------------------------------------
-    // A client wait for `seq` timed out: capture it if nothing was captured yet. Takes gpuLock (the caller holds no
-    // lock), never blocks on anything else, and never logs. Called only on the failure path, never per submit.
+    // A client wait for `seq` timed out. The exact history entry is located under gpuLock and its queue, pid,
+    // generation and REAL fence are re-checked; without that exact evidence the call records nothing. A completed
+    // fence is a healthy short wait, not a fault. While the watchdog is armed the matched timeout is recorded as a
+    // WaitTimeout observation only -- the watchdog's stage 1 remains the first confirmed GPU failure. With the
+    // watchdog disabled there is no confirmation path, so the matched timeout is the retained first fault.
+    // Called only on the failure path, never per submit; no allocation, no logging.
     void noteWaitTimeout(uint64_t seq, int32_t pid);
     // Copies the retained snapshot under gpuLock. False when nothing has been captured (a healthy device).
     bool faultSnapshot(Fault *out);
+    // Copies the last matched client budget timeout under gpuLock (diagnostics/tests).
+    bool waitTimeoutSnapshot(WaitTimeout *out);
     // Lock-free "has anything been captured": the shell's PM tick uses it to avoid taking gpuLock every tick.
-    bool faultValid() const { return __atomic_load_n(&fault.valid, __ATOMIC_ACQUIRE) != 0; }
+    bool faultValid() const { return __atomic_load_n(&faultPublished, __ATOMIC_ACQUIRE) != 0; }
 
     // ---- reset -----------------------------------------------------------------------------------------------------
     // Drops the work that will never finish and restarts the rings. Ops::softReset first (no lock held: the IP
@@ -266,8 +296,9 @@ private:
     void restartQueue(Queue &c);
     // Writes the one retained snapshot if none is valid yet; otherwise only bumps laterEvents. gpuLock held.
     void captureFaultLocked(FaultReason reason, uint32_t qi, uint64_t seq, int32_t pid, uint32_t stage);
-    // The queue whose history holds `seq`; 0xFFFFFFFF when no queue does (already retired or reset away).
-    uint32_t queueHoldingLocked(uint64_t seq) const;
+    // The queue whose history holds `seq`; 0xFFFFFFFF when no queue does (already retired or reset away). On a
+    // match, *slot receives the history slot index.
+    uint32_t queueHoldingLocked(uint64_t seq, uint32_t *slot) const;
     // The 64-bit fence as two dwords, low first. gpuLock held (softReset / adopt).
     void writeFence(const Queue &c, uint64_t v);
     // Which of q[] a queue is (0 compute, 1 gfx).
