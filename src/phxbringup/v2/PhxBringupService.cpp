@@ -127,12 +127,24 @@ void PhxBringup::publishAliasProps() {
 
 // ---- start -----------------------------------------------------------------------------------------------------
 bool PhxBringup::start(IOService *provider) {
+    // First durable marker: every step below is a stage boundary, so the next boot's kernel log names the first
+    // step that failed even when the failure happens before registerService() and no service node exists.
+    IOLog("PhxBringup: v2 start entry (build %u)\n", kKextBuild);
     int dummy = 0;
-    if (PE_parse_boot_argn("-phxbringupoff", &dummy, sizeof(dummy))) return false;
-    if (!IOService::start(provider)) return false;
+    if (PE_parse_boot_argn("-phxbringupoff", &dummy, sizeof(dummy))) {
+        IOLog("PhxBringup: v2 start skipped (-phxbringupoff)\n");
+        return false;
+    }
+    if (!IOService::start(provider)) {
+        IOLog("PhxBringup: v2 IOService::start failed\n");
+        return false;
+    }
     stopped_ = false;
     pci_ = OSDynamicCast(IOPCIDevice, provider);
-    if (!pci_) return false;
+    if (!pci_) {
+        IOLog("PhxBringup: v2 provider is not an IOPCIDevice\n");
+        return false;
+    }
     pci_->retain();
 
     // Identity first: "which GPU is this?" is answered from the PCI ids, before anything touches a register.
@@ -140,6 +152,7 @@ bool PhxBringup::start(IOService *provider) {
         const uint16_t v = pci_->configRead16(0), dv = pci_->configRead16(2);
         const uint8_t rev = pci_->configRead8(8);
         const uint16_t sv = pci_->configRead16(0x2c), sd = pci_->configRead16(0x2e);
+        IOLog("PhxBringup: v2 provider %04x:%04x rev %02x\n", v, dv, rev);
         topology_ = phx_find_topology(v, dv, rev, sv, sd);
         if (topology_) {
             setProperty("phx-topology-cu", static_cast<unsigned long long>(topology_->cu_active_number), 32);
@@ -192,6 +205,7 @@ bool PhxBringup::start(IOService *provider) {
     info.bar5_len = mmio_->getLength();
     os_ = phx_os_ctx_create(&info);
     if (!os_) {
+        IOLog("PhxBringup: v2 phx_os_ctx_create failed\n");
         teardown();
         return false;
     }
@@ -222,6 +236,7 @@ bool PhxBringup::start(IOService *provider) {
     telemetryLock_ = phx_os_mutex_alloc(os_, "v2-telemetry", PHX_OS_RANK_TELEMETRY);
     sysctlLock_ = phx_os_mutex_alloc(os_, "v2-sysctl", PHX_OS_RANK_NONE);
     if (!stateLock_ || !gpuLock_ || !pspLock_ || !telemetryLock_ || !sysctlLock_) {
+        IOLog("PhxBringup: v2 lock allocation failed\n");
         teardown();
         return false;
     }
@@ -252,6 +267,7 @@ bool PhxBringup::start(IOService *provider) {
     };
     ops.noteSubmit = [](void *c, int32_t pid, uint64_t ns) { static_cast<PhxBringup *>(c)->telemetrySubmit(pid, ns); };
     if (sched_.init(os_, &aperture_, fbMcBase_, gpuLock_, &lender_, ops) != phx::Status::Ok) {
+        IOLog("PhxBringup: v2 scheduler init failed\n");
         teardown();
         return false;
     }
@@ -280,6 +296,7 @@ bool PhxBringup::start(IOService *provider) {
     s4_.init(os_, &uma_, &PhxBringup::revokeEntry, this);
     uma_.setObserver(&s4_);
     if (pmGate_.init(os_) != phx::Status::Ok) {
+        IOLog("PhxBringup: v2 PM gate init failed\n");
         teardown();
         return false;
     }
@@ -291,10 +308,13 @@ bool PhxBringup::start(IOService *provider) {
     ip::PmConfig &slots = ip::smu13Config();
     slots = pm;
     ipDev_.count = 0;
-    if (ipDev_.init(os_, this, &PhxBringup::smuBridge, &PhxBringup::bindBlocks, this) != phx::Status::Ok) {
+    const phx::Status ipr = ipDev_.init(os_, this, &PhxBringup::smuBridge, &PhxBringup::bindBlocks, this);
+    if (ipr != phx::Status::Ok) {
+        IOLog("PhxBringup: v2 IP block init failed (%d)\n", static_cast<int>(ipr));
         teardown();
         return false;
     }
+    IOLog("PhxBringup: v2 IP blocks bound (%u)\n", ipDev_.count);
     ipDev_.earlyInitAll();
 
     publishProps();
@@ -916,26 +936,22 @@ void PhxBringup::schedSoftReset() {
 // ---- the IP DAG's block state ------------------------------------------------------------------------------------
 phx::Status PhxBringup::bindBlocks(phx::ip::Device *dev, void *ctx) {
     PhxBringup *d = static_cast<PhxBringup *>(ctx);
-    void *c = nullptr;
-    phx::ip::Block *b = nullptr;
-    if ((b = dev->find(phx::ip::IdGfx))) { ip::gfx11Bind(d->os_, dev->rlcLock, &c); b->ctx = c; }
-    if ((b = dev->find(phx::ip::IdPsp))) { ip::psp13Bind(d->os_, &c); b->ctx = c; }
-    if ((b = dev->find(phx::ip::IdMes))) { ip::mes11Bind(nullptr, nullptr, &c); b->ctx = c; }
-    if ((b = dev->find(phx::ip::IdDcn))) { ip::dcn314Bind(&c); b->ctx = c; }
-    if ((b = dev->find(phx::ip::IdVcn))) { ip::vcn4Bind(dev, 0, &c); b->ctx = c; }
-    if ((b = dev->find(phx::ip::IdSmu))) {
-        ip::PmConfig pm{};
-        pm.mode = d->ints_[static_cast<uint32_t>(Var::PmMode)];
-        pm.gfxMax = d->ints_[static_cast<uint32_t>(Var::PmGfxMax)];
-        pm.up = d->ints_[static_cast<uint32_t>(Var::PmUp)];
-        pm.target = d->ints_[static_cast<uint32_t>(Var::PmTarget)];
-        pm.stepDown = d->ints_[static_cast<uint32_t>(Var::PmStepDown)];
-        pm.cg = d->ints_[static_cast<uint32_t>(Var::PmCg)];
-        pm.periodMs = 0;
-        ip::smu13Bind(dev, d->os_, &d->aperture_, d->fbMcBase_, pm, &c);
-        b->ctx = c;
-    }
-    return phx::Status::Ok;
+    // The block list lives in core (bind780m): the shell supplies its context, the leaf lock the Device allocated,
+    // the BAR0 aperture and the PM knobs, and core binds EVERY block the table registers. A shell-local copy of
+    // this list is how SDMA was missed and start() died before publishing the service.
+    phx::ip::BindParams p{};
+    p.os = d->os_;
+    p.rlcLock = dev->rlcLock;
+    p.aperture = &d->aperture_;
+    p.mcBase = d->fbMcBase_;
+    p.pm.mode = d->ints_[static_cast<uint32_t>(Var::PmMode)];
+    p.pm.gfxMax = d->ints_[static_cast<uint32_t>(Var::PmGfxMax)];
+    p.pm.up = d->ints_[static_cast<uint32_t>(Var::PmUp)];
+    p.pm.target = d->ints_[static_cast<uint32_t>(Var::PmTarget)];
+    p.pm.stepDown = d->ints_[static_cast<uint32_t>(Var::PmStepDown)];
+    p.pm.cg = d->ints_[static_cast<uint32_t>(Var::PmCg)];
+    p.pm.periodMs = 0;   // one timer: the shell's, behind the counted gate
+    return phx::ip::bind780m(dev, p);
 }
 
 void PhxBringup::applyTuningInputs() {
