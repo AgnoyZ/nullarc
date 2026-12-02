@@ -4,11 +4,16 @@
 // One Scheduler, two queues, 6 submitter threads (each its own VM context: map / unmap pages under gpuLock,
 // submit to gfx or compute, wait on the ticket), a GPU thread (writes the fences: the hardware's side), a
 // retire thread (retireLocked under gpuLock, then the watchdog's tick), two lock-free reader threads calling
-// retired() in a tight loop, and one soft reset in the middle. What must hold:
+// retired() in a tight loop, and a STORM of dual-queue soft resets -- 2 ranges each, more than kLostHistory, so the
+// lost history is evicted while the generation distance is still under it. The readers also call result() on the
+// tickets that storm dropped, so the cold path (the lost history under gpuLock) races the resets that shift it.
+// What must hold:
 //   - retired() is monotonic and never above a submission that is still unfinished (the live gpuRetired's
 //     contract: conservative, never too large) -- checked by the readers against their own observation of
 //     the fences;
 //   - every ticket ends Ok or Faulted (never Busy once the GPU has passed it and the queue drained);
+//   - a ticket a reset dropped NEVER reads Ok, however many resets have evicted its range since (Faulted while it
+//     is remembered, StaleHandle after -- never the fence's "finished");
 //   - the sequences the lender hands out are unique, and every context's VMID is one of 8..15;
 //   - the fence of a queue is monotonic, and the retire / soft-reset accounting is exact;
 //   - no TSan race, no lock-order violation, no leak.
@@ -24,6 +29,10 @@ using namespace phx;
 using namespace phx::test;
 
 static constexpr int kSubmitThreads = 6, kReaderThreads = 2, kPerThread = 400;
+// Each dual-queue reset records ONE range per queue, so this many resets record 2 * kStorm ranges: more than
+// kLostHistory, which is exactly the eviction case (the generation distance stays under the watermark).
+static constexpr uint32_t kStorm = sched::Scheduler::kLostHistory / 2 + 2;
+static constexpr uint32_t kMaxDropped = 2 * kStorm;
 
 static uint64_t encodePage(void *, uint64_t off) { return off | 0x77ull; }   // any valid leaf: the walk's shape is what runs
 
@@ -45,17 +54,28 @@ int main() {
     for (uint32_t c = 1; c <= kSubmitThreads; c++) f.giveSpace(c);
 
     std::atomic<bool> gpuDone{false}, submittersDone{false}, pauseGpu{false};
+    std::atomic<uint32_t> pauseAcks{0};                      // the GPU thread: "I am inside the paused branch"
     std::atomic<uint64_t> maxSeen[2]{{0}, {0}};              // the readers' own view of each fence
     std::atomic<uint64_t> readerViolations{0}, readerSamples{0}, monoViolations{0}, oldestViolations{0};
-    std::atomic<uint64_t> okCount{0}, faultedCount{0}, busyAtEnd{0};
+    std::atomic<uint64_t> okCount{0}, faultedCount{0}, busyAtEnd{0}, stormFaulted{0};   // stormFaulted: outside the
+                                                                                        // per-thread loop count
     std::atomic<uint64_t> lastRetired{0}, retiredRegressions{0};
     std::atomic<uint32_t> resetsSeen{0};
+    // the tickets the storm dropped: the readers poll result() on them while later resets shift the lost history
+    std::atomic<uint64_t> droppedSeq[kMaxDropped];
+    std::atomic<uint32_t> droppedGen[kMaxDropped];
+    std::atomic<uint32_t> droppedCount{0};
+    std::atomic<uint64_t> falseOk{0}, oldSamples{0}, oldFaulted{0}, oldStale{0};
 
     // ---- the GPU: finishes whatever is in flight, queue by queue, in order ------------------------------------------------
     std::thread gpu([&] {
         uint64_t upto[2] = {0, 0};
         while (!gpuDone.load(std::memory_order_acquire)) {
-            if (pauseGpu.load(std::memory_order_acquire)) { phx_os_sim_step(os, 1000); continue; }
+            if (pauseGpu.load(std::memory_order_acquire)) {
+                pauseAcks.fetch_add(1, std::memory_order_release);
+                phx_os_sim_step(os, 1000);
+                continue;
+            }
             for (int qi = 0; qi < 2; qi++) {
                 const uint32_t tail = __atomic_load_n(&f.s.q[qi].tail, __ATOMIC_ACQUIRE);
                 if (tail == 0) continue;
@@ -88,6 +108,22 @@ int main() {
         readers.emplace_back([&, k] {
             uint64_t last = 0;
             while (!submittersDone.load(std::memory_order_acquire)) {
+                // result() on tickets a reset dropped: the COLD path, which reads the lost history under
+                // gpuLock while a reset may be appending to / shifting it. Their work never ran -- the reset took
+                // it away -- so they can never read Ok (Faulted while remembered, StaleHandle once evicted).
+                const uint32_t nd = droppedCount.load(std::memory_order_acquire);
+                for (uint32_t i = 0; i < nd; i++) {
+                    const sched::Ticket t{droppedSeq[i].load(std::memory_order_relaxed),
+                                          droppedGen[i].load(std::memory_order_relaxed)};
+                    const Status st = f.s.result(t);
+                    oldSamples++;
+                    if (st == Status::Faulted) oldFaulted++;
+                    else if (st == Status::StaleHandle) oldStale++;
+                    else { falseOk++; if (falseOk.load() <= 4)
+                        fprintf(stderr, "  dropped seq %llu gen %u reads %d (generation now %u)\n",
+                                (unsigned long long)t.seq, t.generation, static_cast<int>(st),
+                                __atomic_load_n(&f.s.generation, __ATOMIC_ACQUIRE)); }
+                }
                 const uint64_t r = f.s.retired();
                 readerSamples++;
                 if (r < last) { readerViolations++; monoViolations++; }            // monotonic
@@ -171,17 +207,30 @@ int main() {
                 st = f.s.wait(tk, 50000000ull);
                 if (st == Status::Busy) { busyAtEnd++; }
                 else if (st == Status::Faulted) faultedCount++; else if (st == Status::Ok) okCount++; else { fprintf(stderr, "  unexpected ticket status %d\n", static_cast<int>(st)); CHECK(false); }
-                // once, from one thread: the soft reset, while everything else runs
-                if (t == 0 && i == kPerThread / 2) {
-                    // a submission that is certainly in flight when the reset lands: the GPU is paused, so it
-                    // cannot finish it first. It must come back Faulted -- never Ok, never Busy forever.
+                // from one thread, kStorm times across the run: a DUAL-QUEUE soft reset while everything else
+                // runs. Two submissions that are certainly in flight when it lands (the GPU is paused and has
+                // acknowledged the pause, so it cannot finish them first): one per queue, so the reset records
+                // kLostHistory-worthy history -- 2 ranges each -- and the oldest ranges get evicted.
+                if (t == 0 && i % (kPerThread / static_cast<int>(kStorm)) == 0 && resetsIssued.load() < kStorm) {
                     pauseGpu.store(true, std::memory_order_release);
-                    sched::Ticket sac{};
-                    CHECK_EQ(f.s.submit(ctx, true, f.ibVa, f.ibDw, 1, &sac, 999), Status::Ok);
-                    resetsIssued++;
+                    const uint32_t ack0 = pauseAcks.load(std::memory_order_acquire);
+                    while (pauseAcks.load(std::memory_order_acquire) == ack0) phx_os_sim_step(os, 100);
+                    sched::Ticket sg{}, sc{};
+                    CHECK_EQ(f.s.submit(ctx, true, f.ibVa, f.ibDw, 1, &sg, 999), Status::Ok);
+                    CHECK_EQ(f.s.submit(ctx, false, f.ibVa, f.ibDw, 1, &sc, 999), Status::Ok);
+                    const uint32_t n0 = droppedCount.load(std::memory_order_relaxed);
+                    CHECK(n0 + 2 <= kMaxDropped);
                     CHECK_EQ(f.s.softReset(), Status::Ok);
+                    droppedSeq[n0].store(sg.seq, std::memory_order_relaxed);
+                    droppedGen[n0].store(sg.generation, std::memory_order_relaxed);
+                    droppedSeq[n0 + 1].store(sc.seq, std::memory_order_relaxed);
+                    droppedGen[n0 + 1].store(sc.generation, std::memory_order_relaxed);
+                    droppedCount.store(n0 + 2, std::memory_order_release);   // published after both entries
                     pauseGpu.store(false, std::memory_order_release);
-                    CHECK_EQ(f.s.wait(sac, 10000000ull), Status::Faulted);
+                    resetsIssued++;
+                    CHECK_EQ(f.s.wait(sg, 10000000ull), Status::Faulted);
+                    CHECK_EQ(f.s.wait(sc, 10000000ull), Status::Faulted);
+                    stormFaulted.fetch_add(2);
                     resetsSeen++;
                 }
             }
@@ -199,14 +248,23 @@ int main() {
     CHECK_EQ(okCount.load() + faultedCount.load() + busyAtEnd.load(), static_cast<uint64_t>(kSubmitThreads * kPerThread));
     CHECK(busyAtEnd.load() == 0);                           // the GPU finished everything: every ticket resolved
     // (the reset's own dropped submission is checked where it is made; the races may drop others or none)
-    CHECK_EQ(resetsIssued.load(), 1u);
-    CHECK_EQ(f.h.resets, 1u);
-    CHECK_EQ(f.s.generation, 1u);
+    CHECK_EQ(resetsIssued.load(), kStorm);
+    CHECK_EQ(f.h.resets, static_cast<uint64_t>(kStorm));
+    CHECK_EQ(f.s.generation, kStorm);
+    // the lost history really was overrun (2 ranges per reset, only kLostHistory kept), and every dropped ticket
+    // the readers saw read Faulted or StaleHandle -- never Ok
+    CHECK_EQ(droppedCount.load(), kMaxDropped);
+    CHECK(f.h.lost.size() >= sched::Scheduler::kLostHistory);
+    CHECK(oldSamples.load() > 0);
+    CHECK_EQ(falseOk.load(), 0u);
+    CHECK(oldFaulted.load() > 0);
+    CHECK(oldStale.load() > 0);                             // eviction happened, and it says StaleHandle
     // exact accounting: the lost ones were announced once each
     // Every dropped submission is announced exactly once, and every one its owner waited on reads Faulted; the
     // reset may also drop work that other threads had in flight at that instant (at most one each, plus ours).
-    CHECK(f.h.lost.size() >= faultedCount.load() + 1u);
-    CHECK(f.h.lost.size() <= faultedCount.load() + 1u + static_cast<uint64_t>(kSubmitThreads));
+    CHECK_EQ(stormFaulted.load(), 2ull * kStorm);
+    CHECK(f.h.lost.size() >= faultedCount.load() + stormFaulted.load());
+    CHECK(f.h.lost.size() <= faultedCount.load() + stormFaulted.load() + static_cast<uint64_t>(kSubmitThreads));
     {   // no duplicate announcements
         std::vector<uint64_t> sorted(f.h.lost);
         std::sort(sorted.begin(), sorted.end());
@@ -225,9 +283,12 @@ int main() {
         CHECK(owners <= 1);
     }
     (void)lastRetired; (void)maxSeen;
-    printf("  tsan_sched_vm_churn: %llu ok, %llu faulted, %llu reader samples (mono %llu, oldest %llu), resets %u\n", (unsigned long long)okCount.load(),
+    printf("  tsan_sched_vm_churn: %llu ok, %llu faulted, %llu reader samples (mono %llu, oldest %llu), resets %u,"
+           " old tickets %llu (faulted %llu, stale %llu, FALSE OK %llu)\n", (unsigned long long)okCount.load(),
            (unsigned long long)faultedCount.load(), (unsigned long long)readerSamples.load(),
-           (unsigned long long)monoViolations.load(), (unsigned long long)oldestViolations.load(), f.s.generation);
+           (unsigned long long)monoViolations.load(), (unsigned long long)oldestViolations.load(), f.s.generation,
+           (unsigned long long)oldSamples.load(), (unsigned long long)oldFaulted.load(),
+           (unsigned long long)oldStale.load(), (unsigned long long)falseOk.load());
     f.teardown();
     delete fp;
     phx_os_ctx_destroy(os);

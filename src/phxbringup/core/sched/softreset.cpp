@@ -19,6 +19,8 @@ namespace sched {
 
 void Scheduler::rememberLost(uint64_t lo, uint64_t hi) {
     if (lostCount == kLostHistory) {   // full: forget the oldest
+        lostEvicted = true;            // ... and remember WHOSE it was: the count alone cannot say
+        if (lost[0].generation > lostEvictedGen) lostEvictedGen = lost[0].generation;
         for (uint32_t i = 1; i < kLostHistory; i++) lost[i - 1] = lost[i];
         lostCount--;
     }
@@ -32,9 +34,25 @@ Status Scheduler::result(const Ticket &t) const {
     // bumps the generation; a reader that sees the bumped generation sees the ranges.
     const uint32_t gen = __atomic_load_n(&generation, __ATOMIC_ACQUIRE);
     if (gen != t.generation) {
+        // COLD path, and the only one that touches the lost history. rememberLost() appends under gpuLock and
+        // SHIFTS the array when it is full, so reading lost[] / lostCount / the eviction watermark without the
+        // lock would race with a reset landing right now. The caller holds no lock (wait() sleeps and retries
+        // outside it), so take it here: the hot gen == t.generation path above stays lock-free.
+        phx_os_mutex_lock(gpuLock);
+        const uint32_t genLocked = __atomic_load_n(&generation, __ATOMIC_ACQUIRE);
         for (uint32_t i = 0; i < lostCount && i < kLostHistory; i++)
-            if (lost[i].generation == t.generation && t.seq >= lost[i].lo && t.seq <= lost[i].hi) return Status::Faulted;
-        if (gen - t.generation >= kLostHistory) return Status::StaleHandle;   // older than what is remembered
+            if (lost[i].generation == t.generation && t.seq >= lost[i].lo && t.seq <= lost[i].hi) {
+                phx_os_mutex_unlock(gpuLock);
+                return Status::Faulted;
+            }
+        // No range matches. Either the distance is beyond the whole history, or this ticket's generation had a
+        // range EVICTED -- which the distance alone does not show, since a dual-queue reset records two ranges
+        // per generation. Either way the answer is unknown, and unknown must never read as finished: the reset
+        // moved every fence to the newest sequence, so falling through would report Ok for work that never ran.
+        const bool stale = (genLocked - t.generation >= kLostHistory) ||
+                           (lostEvicted && t.generation <= lostEvictedGen);
+        phx_os_mutex_unlock(gpuLock);
+        if (stale) return Status::StaleHandle;
     }
     // Not lost: then the fence decides. A ticket taken before a reset that is in no lost range retired before
     // the reset took the lock, and its sequence is <= the reset's fence.

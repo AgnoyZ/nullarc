@@ -4,7 +4,8 @@
 //   1. the clock restarts on every tick that sees the queue idle or its fence moved;
 //   2. a full limit of a still fence -> stage 1, the oldest unfinished submission's VMID;
 //   3. stage 2 (every wave) is a FULL limit after stage 1 (stage 1 restarts the clock, the outer gate is first);
-//   4. stage 3 (the soft reset) is the next tick after stage 2 if the fence still has not moved;
+//   4. stage 3 (the soft reset) is a full limit after stage 2 -- the kill-all gets the same recovery window
+//      stage 1 gets -- and never before;
 //   5. once the fence moves, the stage bookkeeping is forgotten and nothing fires again;
 //   6. a kill that frees the queue stops the escalation: no kill-all, no reset;
 //   7. two queues hang independently;
@@ -76,7 +77,16 @@ int main() {
         CHECK_EQ(f.h.kills.size(), 2u);
         CHECK(f.h.kills[1].all);
         CHECK(f.s.q[1].killedAll);
-        // ---- 4. the next tick: stage 3, the soft reset ---------------------------------------------------------
+        // ---- 4. a full limit after the kill-all: stage 3, the soft reset -----------------------------------------
+        // stage 2 restarted the clock (stage 3 is not a trigger-happy reset on the next tick: the kill-all is
+        // given the same full limit stage 1 got before the queue is taken away).
+        f.s.tick(phx_os_time_ns(os));
+        CHECK_EQ(f.h.resets, 0u);                           // dt == 0 after the kill-all: nothing
+        phx_os_sim_advance(os, 99000000);
+        f.s.tick(phx_os_time_ns(os));
+        CHECK_EQ(f.h.resets, 0u);                           // 99 ms after the kill-all: still nothing
+        CHECK_EQ(f.h.kills.size(), 2u);
+        phx_os_sim_advance(os, 2000000);                    // 101 ms after the kill-all
         f.s.tick(phx_os_time_ns(os));
         CHECK_EQ(f.h.resets, 1u);
         CHECK_EQ(f.h.lost.size(), 2u);
@@ -137,6 +147,9 @@ int main() {
         CHECK_EQ(f.h.kills.size(), 7u);
         CHECK(f.h.kills[5].all);
         CHECK(f.h.kills[6].all);
+        f.s.tick(phx_os_time_ns(os));                       // dt == 0 after both kill-alls: no reset
+        CHECK_EQ(f.h.resets, 1u);
+        phx_os_sim_advance(os, 100000000);                  // a full limit after the kill-alls
         f.s.tick(phx_os_time_ns(os));                       // both at stage 3: one soft reset for both queues
         CHECK_EQ(f.h.resets, 2u);
         CHECK_EQ(f.h.lost.size(), 4u);
