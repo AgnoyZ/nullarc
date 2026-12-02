@@ -89,9 +89,30 @@ class StageUnitTest(unittest.TestCase):
         self.assertEqual("startup/local.phxv2startup.plist.example", mapping["launchd"]["template"])
         self.assertEqual(root + "/startup/startup-config.trial.json", mapping["launchd"]["config"])
         self.assertIn("--pm-ready", mapping["pm_policy"]["gate_command"])
+        self.assertIn("--boot-state", mapping["pm_policy"]["gate_command"])
         self.assertIn("state==1 alone", mapping["pm_policy"]["never"])
         self.assertIn("BOTH adopted queues", mapping["pm_policy"]["requires"])
         self.assertIn("file installation", mapping["not_performed_by_package"])
+        # The PM daemon integration: the gate file names this package's runner and one startup config.
+        power = mapping["power_tune"]
+        self.assertEqual(root + "/startup/pm-gate.conf", power["gate_file"])
+        self.assertEqual(root + "/startup/phx_v2_startup.py", power["gate_tool"])
+        self.assertEqual(root + "/startup/startup-config.trial.json", power["gate_config"])
+        self.assertEqual(root + "/startup/startup-config.build34.json", power["gate_config_build34"])
+        self.assertEqual([power["gate_file"]],
+                         [entry["to"] for entry in power["files"] if entry["from"] == "power-tune/pm-gate.conf"])
+        gate_text = self.stage.power_tune_gate()
+        self.assertIn("PHX_V2_GATE_TOOL=" + root + "/startup/phx_v2_startup.py", gate_text)
+        self.assertIn("PHX_V2_GATE_CONFIG=" + root + "/startup/startup-config.trial.json", gate_text)
+        # Old (local.phxboot) and new (local.phxv2startup) startup jobs must never run in parallel.
+        activation = "\n".join(mapping["activation_order"])
+        self.assertIn("bootout system/local.phxboot", activation)
+        self.assertIn("Do NOT bootstrap local.phxv2startup while it is loaded", activation)
+        self.assertIn("local.phxv2startup.plist", activation)
+        rollback = "\n".join(mapping["rollback_order"])
+        self.assertIn("uninstall.sh --revert-runtime", rollback)
+        self.assertIn("bootout system/local.phxv2startup", rollback)
+        self.assertIn("Never bootstrap it beside local.phxv2startup", rollback)
 
     def test_launchd_template_uses_the_private_root_and_does_not_claim_the_window(self):
         template = self.stage.launchd_template()
@@ -150,10 +171,29 @@ class StageTest(unittest.TestCase):
         for relative in ("startup/phx_v2_startup.py", "startup/startup-config.trial.json",
                          "startup/startup-config.build34.json", "startup/local.phxv2startup.plist.example",
                          "startup/test_phx_v2_startup.py", "scripts/full.sh", "scripts/bringup5.sh",
+                         "power-tune/phx-power-tune.sh", "power-tune/install.sh",
+                         "power-tune/uninstall.sh", "power-tune/pm-gate.conf",
+                         "power-tune/local.nullarc.phx-power-tune.plist",
+                         "power-tune/local.nullarc.phx-power-tune.conf",
+                         "power-tune/test_phx_power_tune.py",
                          "install-map.json", "docs/V2-STARTUP.md",
                          "tools/bin/mesboot", "tools/bin/phxctl", "tools/source/LICENSE",
                          "tools/source/LICENSES/MIT.txt", "tools/source/LICENSES/GPL-2.0-only.txt"):
             self.assertTrue((destination / relative).is_file(), relative)
+
+        power = manifest["power_tune"]
+        self.assertEqual(sha(destination / "power-tune/phx-power-tune.sh"), power["script_sha256"])
+        self.assertEqual(sha(destination / "power-tune/pm-gate.conf"), power["gate_sha256"])
+        self.assertEqual("/Users/Shared/phx-v2/startup/pm-gate.conf", power["gate_file"])
+        self.assertEqual("/Users/Shared/phx-v2/startup/phx_v2_startup.py", power["gate_tool"])
+        self.assertTrue(power["activation_order"])
+        self.assertTrue(power["rollback_order"])
+        runner = (destination / "power-tune/phx-power-tune.sh").read_text()
+        for marker in ("--boot-state", "--pm-ready", "pm-gate.conf", "V2_GATE"):
+            self.assertIn(marker, runner)
+        gate_text = (destination / "power-tune/pm-gate.conf").read_text()
+        self.assertIn("PHX_V2_GATE_TOOL=/Users/Shared/phx-v2/startup/phx_v2_startup.py", gate_text)
+        self.assertIn("PHX_V2_GATE_CONFIG=/Users/Shared/phx-v2/startup/startup-config.trial.json", gate_text)
 
         rollback = json.loads((destination / "rollback-dry-run.json").read_text())
         self.assertEqual("rollback-dry-run", rollback["status"])
@@ -177,6 +217,10 @@ class StageTest(unittest.TestCase):
         for entry in mapping["files"]:
             self.assertTrue((destination / entry["from"]).is_file(), entry)
             self.assertTrue(entry["to"].startswith("/Users/Shared/phx-v2/"), entry)
+        for entry in mapping["power_tune"]["files"]:
+            self.assertTrue((destination / entry["from"]).is_file(), entry)
+        for relative in mapping["power_tune"]["kit_files"]:
+            self.assertTrue((destination / relative).is_file(), relative)
 
         for name in ("full.sh", "bringup5.sh"):
             text = (destination / "scripts" / name).read_text()

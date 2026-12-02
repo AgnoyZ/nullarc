@@ -64,7 +64,9 @@ class FakeIO:
                  bringup_output=ADOPTED, queues_on_bringup=True, claim_rc=0, claim_visible=False,
                  claim_visible_after_claim=True, service_after=0, boot_args=BOOT_ARGS, dt_hidpi=None,
                  fault=None, sysctl_value=0, sysctl_after=0, claim_window=None, window_after=0,
-                 drop_contract_at_call=None, drop_contract_on_claim=False):
+                 window_mode="firmware", target_panel=True, bypass_panel=False, hold=None,
+                 console_user="root", console_known=True, framebuffer_read_ok=True,
+                 build_identity="same", drop_contract_at_call=None, drop_contract_on_claim=False):
         self.boot = boot
         self.build = build
         self.stage = stage
@@ -88,6 +90,14 @@ class FakeIO:
         self.sysctl_after = sysctl_after
         self.window_value = claim_window
         self.window_after = window_after
+        self.window_mode = window_mode
+        self.target_panel = target_panel
+        self.bypass_panel = bypass_panel
+        self.hold = hold
+        self.console_user = console_user
+        self.console_known = console_known
+        self.framebuffer_read_ok = framebuffer_read_ok
+        self.build_identity_value = build if build_identity == "same" else build_identity
         self.drop_contract_at_call = drop_contract_at_call
         self.drop_contract_on_claim = drop_contract_on_claim
         self.service_calls = 0
@@ -137,20 +147,43 @@ class FakeIO:
     def dt_hidpi(self):
         return self.dt_value
 
+    def build_identity(self):
+        return self.build_identity_value
+
     def claim_present(self):
         return self.claim_visible
 
     def claim_window(self):
+        """One `claim_window()` record in the live shape: desktop mode, target vs bypass panel clients."""
         self.window_calls += 1
+        panel = self.target_panel
+        hold = self.hold
+        kill = False
+        busy = self.console_known and self.console_user not in STARTUP.PRELOGIN_CONSOLE_USERS
+        read_ok = self.framebuffer_read_ok
         if self.window_calls <= self.window_after:
-            return {"kill_switch": False, "framebuffer": True, "panel_opened": False, "desktop_busy": False}
-        if self.window_value == "kill":
-            return {"kill_switch": True, "framebuffer": True, "panel_opened": True, "desktop_busy": False}
-        if self.window_value == "missed":
-            return {"kill_switch": False, "framebuffer": True, "panel_opened": False, "desktop_busy": False}
-        if self.window_value == "busy":
-            return {"kill_switch": False, "framebuffer": True, "panel_opened": True, "desktop_busy": True}
-        return {"kill_switch": False, "framebuffer": True, "panel_opened": True, "desktop_busy": False}
+            panel = False
+            hold = 1 if self.window_mode == "phxamdfb" else hold
+        elif self.window_value == "kill":
+            kill, panel = True, True
+        elif self.window_value == "missed":
+            panel = False
+        elif self.window_value == "busy":
+            panel, busy = True, True
+        if not read_ok:
+            return {"kill_switch": kill, "console_user": self.console_user,
+                    "console_known": self.console_known, "desktop_busy": busy,
+                    "framebuffer_read_ok": False, "mode": None, "target_class": None,
+                    "target_present": False, "target_panel_opened": False,
+                    "bypass_panel_opened": False, "instances": [], "hold": None,
+                    "accelerator_present": self.claim_visible}
+        return {"kill_switch": kill, "console_user": self.console_user,
+                "console_known": self.console_known, "desktop_busy": busy,
+                "framebuffer_read_ok": True, "mode": self.window_mode,
+                "target_class": STARTUP.FRAMEBUFFER_TARGETS.get(self.window_mode),
+                "target_present": self.window_mode in ("firmware", "phxamdfb"),
+                "target_panel_opened": panel, "bypass_panel_opened": self.bypass_panel,
+                "instances": [], "hold": hold, "accelerator_present": self.claim_visible}
 
     def bringup(self):
         self.bringup_calls += 1
@@ -214,10 +247,12 @@ class StartupTest(unittest.TestCase):
         self.assertEqual([{"phase": "service", "outcome": "ok", "detail": "build 36 stage V2"},
                           {"phase": "sysctls", "outcome": "registered", "detail": "debug.phx_wait_timeouts=0"},
                           {"phase": "hidpi", "outcome": "ok", "detail": "off"},
+                          {"phase": "desktop", "outcome": "ok", "detail": "firmware IONDRVFramebuffer"},
                           {"phase": "queues", "outcome": "bringup"},
                           {"phase": "queues", "outcome": "adopted", "detail": "contract-bits"},
                           {"phase": "pm", "outcome": "ready", "detail": "DPM 800..2700"},
-                          {"phase": "claim", "outcome": "window", "detail": "pre-login framebuffer panel opened"},
+                          {"phase": "claim", "outcome": "window",
+                           "detail": "pre-login firmware framebuffer panel opened"},
                           {"phase": "claim", "outcome": "requested"},
                           {"phase": "claim", "outcome": "verified"}], result["phases"])
         # the pre-adoption sample: state=1 with an empty range, yet temperature and power are already valid
@@ -304,10 +339,11 @@ class StartupTest(unittest.TestCase):
         result, journal = self.run_startup(io)
         self.assertEqual("started", result["status"], result)
         self.assertEqual("legacy-tools", result["source"])
-        self.assertEqual(["service", "sysctls", "hidpi", "queues", "queues", "pm", "claim", "claim", "claim"],
+        self.assertEqual(["service", "sysctls", "hidpi", "desktop", "queues", "queues", "pm",
+                          "claim", "claim", "claim"],
                          [entry["phase"] for entry in result["phases"]])
         self.assertEqual("legacy-not-required", result["phases"][1]["outcome"])
-        self.assertEqual("legacy-not-required", result["phases"][5]["outcome"])
+        self.assertEqual("legacy-not-required", result["phases"][6]["outcome"])
         self.assertIsNone(result["observations"]["pm_before"])
         self.assertEqual(1, io.bringup_calls)
         self.assertEqual(1, io.claim_calls)
@@ -379,6 +415,7 @@ class StartupTest(unittest.TestCase):
         result, _ = self.run_startup(io)
         self.assertEqual("failed", result["status"], result)
         self.assertEqual("phxboot-off", result["reason"])
+        self.assertEqual(0, io.bringup_calls)          # the entry stops before any device action
         self.assertEqual(0, io.claim_calls)
 
     def test_claim_window_missed_refuses_instead_of_forcing(self):
@@ -401,6 +438,85 @@ class StartupTest(unittest.TestCase):
         self.assertEqual("started", result["status"], result)
         self.assertEqual(3, io.window_calls)
         self.assertEqual(1, io.claim_calls)
+
+    def test_another_framebuffers_client_is_not_the_firmware_window(self):
+        # Only a bypass instance has a panel client; the target firmware framebuffer has none.
+        io = FakeIO(window_mode="firmware", target_panel=False, bypass_panel=True)
+        result, _ = self.run_startup(io)
+        self.assertEqual("failed", result["status"], result)
+        self.assertEqual("claim-window-missed", result["reason"])
+        self.assertEqual(0, io.claim_calls)
+
+    def test_unreadable_framebuffer_is_not_a_window(self):
+        io = FakeIO(framebuffer_read_ok=False)
+        result, _ = self.run_startup(io)
+        self.assertEqual("failed", result["status"], result)
+        self.assertEqual("claim-window-unknown", result["reason"])
+        self.assertEqual(0, io.claim_calls)
+        self.assertEqual("unknown", [entry["outcome"] for entry in result["phases"]
+                                     if entry["phase"] == "desktop"][0])
+
+    def test_unreadable_console_is_not_prelogin_evidence(self):
+        # The old adapter read a failed `stat` as an empty console user and called that pre-login.
+        io = FakeIO(console_known=False, console_user=None)
+        result, _ = self.run_startup(io)
+        self.assertEqual("failed", result["status"], result)
+        self.assertEqual("claim-window-unknown", result["reason"])
+        self.assertEqual(0, io.claim_calls)
+
+    # -- the PhxAMDFB (M2) desktop is not this entry's path -----------------------------------------------------------
+    def test_m2_desktop_is_refused_at_the_entry(self):
+        io = FakeIO(window_mode="phxamdfb", target_panel=False, hold=1)
+        result, journal = self.run_startup(io)
+        self.assertEqual("failed", result["status"], result)
+        self.assertEqual("m2-supervised-path", result["reason"])
+        self.assertEqual(0, io.bringup_calls)          # no queue adoption on the supervised M2 path
+        self.assertEqual(0, io.claim_calls)
+        self.assertEqual("failed", self.journal_record(journal)["outcome"])
+
+    def test_m2_open_target_panel_is_refused(self):
+        io = FakeIO(window_mode="phxamdfb", target_panel=True, hold=1)
+        result, _ = self.run_startup(io)
+        self.assertEqual("m2-panel-open", result["reason"])
+        self.assertEqual(0, io.bringup_calls)
+        self.assertEqual(0, io.claim_calls)
+
+    def test_m2_released_hold_is_refused(self):
+        io = FakeIO(window_mode="phxamdfb", target_panel=False, hold=0)
+        result, _ = self.run_startup(io)
+        self.assertEqual("m2-hold-released", result["reason"])
+        self.assertEqual(0, io.bringup_calls)
+
+    def test_m2_unreadable_hold_is_refused(self):
+        io = FakeIO(window_mode="phxamdfb", target_panel=False, hold=None)
+        result, _ = self.run_startup(io)
+        self.assertEqual("m2-hold-unknown", result["reason"])
+        self.assertEqual(0, io.bringup_calls)
+
+    def test_m2_bypass_client_does_not_open_the_target_panel(self):
+        # The firmware framebuffer's client belongs to another display; the PhxAMDFB target is closed.
+        io = FakeIO(window_mode="phxamdfb", target_panel=False, bypass_panel=True, hold=1)
+        result, _ = self.run_startup(io)
+        self.assertEqual("m2-supervised-path", result["reason"])
+        self.assertEqual(0, io.bringup_calls)
+        self.assertEqual(0, io.claim_calls)
+
+    def test_m2_appearing_after_the_entry_refuses_at_claim(self):
+        class LateM2(FakeIO):
+            def claim_window(self):
+                if self.window_calls:
+                    return super().claim_window()
+                self.window_calls = 1
+                record = super().claim_window()
+                record.update({"mode": "firmware", "target_class": "IONDRVFramebuffer",
+                               "target_present": True, "target_panel_opened": True, "hold": None})
+                return record
+
+        io = LateM2(window_mode="phxamdfb", target_panel=True, hold=1)
+        result, _ = self.run_startup(io)
+        self.assertEqual("failed", result["status"], result)
+        self.assertEqual("m2-panel-open", result["reason"])
+        self.assertEqual(0, io.claim_calls)
 
     def test_already_claimed_skips_window_and_claim(self):
         claimed = STARTUP.STARTUP_SERVICE | STARTUP.STARTUP_QUEUES | STARTUP.STARTUP_CLAIMED
@@ -444,7 +560,7 @@ class StartupTest(unittest.TestCase):
         self.assertEqual("started", result["status"], result)
         self.assertEqual(0, io.bringup_calls)          # never reinitialize an active device
         self.assertEqual(1, io.claim_calls)
-        self.assertEqual("already-adopted", result["phases"][3]["outcome"])
+        self.assertEqual("already-adopted", result["phases"][4]["outcome"])
 
     def test_claim_disabled_stops_ready_unclaimed(self):
         journal = self.journal()
@@ -452,7 +568,7 @@ class StartupTest(unittest.TestCase):
         result, _ = self.run_startup(io, journal=journal, claim=False)
         self.assertEqual("ready-unclaimed", result["status"], result)
         self.assertEqual(0, io.claim_calls)
-        self.assertEqual(0, io.window_calls)
+        self.assertEqual(1, io.window_calls)           # the desktop gate ran; no claim window was needed
         self.assertEqual("ready-unclaimed", self.journal_record(journal)["outcome"])
         second_io = FakeIO()
         second, _ = self.run_startup(second_io, journal=journal)
@@ -503,52 +619,72 @@ class StartupTest(unittest.TestCase):
         self.assertFalse(report["rollback"]["reboots"])
         self.assertTrue(report["rollback"]["verify_commands"])
 
-    # -- the PM daemon probe -----------------------------------------------------------------------------------------
-    def test_pm_ready_probe_requires_dual_queues_and_the_contract_bit(self):
-        class Stub:
-            def __init__(self, bits, pm, fault=None):
-                self.bits, self.pm_value, self.fault_record = bits, pm, fault
+    # -- the PM daemon probes ----------------------------------------------------------------------------------------
+    class PmStub:
+        def __init__(self, bits, pm, build=None, fault=None):
+            self.bits, self.pm_value, self.build, self.fault_record = bits, pm, build, fault
 
-            def startup_bits(self):
-                return self.bits
+        def startup_bits(self):
+            return self.bits
 
-            def pm(self):
-                return self.pm_value
+        def pm(self):
+            return self.pm_value
 
-            def fault(self):
-                return self.fault_record
+        def fault(self):
+            return self.fault_record
 
-        config = self.config()
+        def build_identity(self):
+            return self.build
+
+    def test_pm_ready_build36_requires_the_contract(self):
         both = STARTUP.STARTUP_QUEUES | STARTUP.STARTUP_PM
         cases = [
-            (STARTUP.STARTUP_SERVICE | STARTUP.STARTUP_PM, POST_PM, False),   # no queues: state/dpm alone is not it
-            (STARTUP.STARTUP_SERVICE | STARTUP.STARTUP_QUEUES, POST_PM, False),  # range but no contract PM bit
-            (STARTUP.STARTUP_SERVICE | both, PRE_PM, False),                # bit but no valid range
-            (STARTUP.STARTUP_SERVICE | both, POST_PM, True),
-            (None, PRE_PM, False),                                          # legacy: state=1, DPM 0..0
-            (None, POST_PM, True),                                          # legacy: explicit range
+            (STARTUP.STARTUP_SERVICE | both, POST_PM, "pm-ready", None),
+            (STARTUP.STARTUP_SERVICE | STARTUP.STARTUP_PM, POST_PM, "pm-not-ready", "queues-not-adopted"),
+            (STARTUP.STARTUP_SERVICE | STARTUP.STARTUP_QUEUES, POST_PM, "pm-not-ready", "pm-bit-absent"),
+            (STARTUP.STARTUP_SERVICE | both, PRE_PM, "pm-not-ready", "dpm-not-valid"),
+            # The live 701B7D47 trial result: no contract property, a valid-looking DPM range. The trial
+            # config must not take the missing-contract legacy path.
+            (None, POST_PM, "pm-not-ready", "startup-contract-missing"),
+            (None, PRE_PM, "pm-not-ready", "startup-contract-missing"),
         ]
-        for bits, pm, ready in cases:
+        for bits, pm, status, reason in cases:
             with self.subTest(bits=bits, pm=pm):
-                report = STARTUP.Startup(config, None, Stub(bits, pm)).pm_ready()
+                report = STARTUP.Startup(self.config(expect_build=36), None,
+                                         self.PmStub(bits, pm, build=36)).pm_ready()
+                self.assertEqual(status, report["status"])
+                self.assertEqual(reason, report.get("reason"))
+                self.assertEqual("contract-bits", report["source"])
+                self.assertEqual(36, report["expected_build"])
+
+    def test_pm_ready_build34_keeps_the_legacy_dpm_rule(self):
+        for bits, pm, ready in [(None, POST_PM, True), (None, PRE_PM, False)]:
+            with self.subTest(bits=bits):
+                report = STARTUP.Startup(self.config(expect_build=34), None,
+                                         self.PmStub(bits, pm, build=34)).pm_ready()
                 self.assertEqual("pm-ready" if ready else "pm-not-ready", report["status"])
-                self.assertEqual(ready, report["status"] == "pm-ready")
-        report = STARTUP.Startup(config, None, Stub(None, PRE_PM)).pm_ready()
+                self.assertEqual("legacy-dpm", report["source"])
+
+    def test_pm_ready_without_expect_build_detects_the_running_build(self):
+        config = self.config()
+        report = STARTUP.Startup(config, None, self.PmStub(None, POST_PM, build=34)).pm_ready()
+        self.assertEqual("pm-ready", report["status"])
+        self.assertEqual("legacy-dpm", report["source"])
+        report = STARTUP.Startup(config, None, self.PmStub(None, POST_PM, build=36)).pm_ready()
         self.assertEqual("pm-not-ready", report["status"])
+        self.assertEqual("startup-contract-missing", report["reason"])
+        report = STARTUP.Startup(config, None, self.PmStub(None, POST_PM, build=None)).pm_ready()
+        self.assertEqual("pm-not-ready", report["status"])
+        self.assertEqual("build-unknown", report["reason"])
+        report = STARTUP.Startup(self.config(expect_build=36), None,
+                                 self.PmStub(None, POST_PM, build=34)).pm_ready()
+        self.assertEqual("build-not-expected", report["reason"])
 
     def test_pm_ready_fails_on_a_fault(self):
-        class Stub:
-            def startup_bits(self):
-                return STARTUP.STARTUP_SERVICE | STARTUP.STARTUP_FAULT
-
-            def pm(self):
-                return POST_PM
-
-            def fault(self):
-                return {"valid": 1, "reason": 1, "pid": 9}
-
+        stub = self.PmStub(STARTUP.STARTUP_SERVICE | STARTUP.STARTUP_FAULT, POST_PM,
+                           build=36, fault={"valid": 1, "reason": 1, "pid": 9})
         with self.assertRaises(STARTUP.StartupRefused):
-            STARTUP.Startup(self.config(), None, Stub()).pm_ready()
+            STARTUP.Startup(self.config(), None, stub).pm_ready()
 
     # -- HiDPI contract classification -------------------------------------------------------------------------------
     def test_hidpi_shapes(self):
@@ -626,6 +762,214 @@ class StartupTest(unittest.TestCase):
             STARTUP.normalize_config({"phxboot_off": "relative/phxboot-off"})
         with self.assertRaises(ValueError):
             STARTUP.normalize_config({"version": 1})
+        # Command paths are explicit absolute config values, never resolved through PATH or the environment.
+        with self.assertRaises(ValueError):
+            STARTUP.normalize_config({"commands": {"sysctl": "sysctl"}})
+        with self.assertRaises(ValueError):
+            STARTUP.normalize_config({"commands": {"sysctl": "/usr/sbin/../bin/sysctl"}})
+        with self.assertRaises(ValueError):
+            STARTUP.normalize_config({"commands": {"python": "/usr/bin/python3"}})
+        with self.assertRaises(ValueError):
+            STARTUP.normalize_config({"commands": "sysctl=/usr/sbin/sysctl"})
+        merged = STARTUP.normalize_config({"commands": {"sysctl": "/fake/sysctl"}})
+        self.assertEqual("/fake/sysctl", merged["commands"]["sysctl"])
+        self.assertEqual("/usr/sbin/ioreg", merged["commands"]["ioreg"])
+
+
+# Real ioreg tree shapes: each framebuffer is a root, and its panel clients are the children under it.
+FIRMWARE_TREE = """+-o .Display_boot  <class IONDRVFramebuffer, id 0x1000002a0, registered, matched, active, busy 0, retain 9>
+  {
+    "IOClass" = "IONDRVFramebuffer"
+    "IOUserClientClass" = "IOFramebufferUserClient"
+  }
+
+  +-o IOFramebufferUserClient  <class IOFramebufferUserClient, id 0x1000003b1, registered, matched, active, busy 0, retain 5>
+    {
+      "IOClass" = "IOFramebufferUserClient"
+    }
+  +-o IOFramebufferSharedUserClient  <class IOFramebufferSharedUserClient, id 0x1000003c2, registered, matched, active, busy 0, retain 5>
+"""
+
+M2_BYPASS_TREE = """+-o .Display_boot  <class IONDRVFramebuffer, id 0x1000002a0, registered, matched, active, busy 0, retain 9>
+  {
+    "IOClass" = "IONDRVFramebuffer"
+  }
+
+  +-o IOFramebufferUserClient  <class IOFramebufferUserClient, id 0x1000003b1, registered, matched, active, busy 0, retain 5>
+
++-o PhxAMDFB  <class PhxAMDFB, id 0x1000004c0, registered, matched, active, busy 0, retain 12>
+  {
+    "IOClass" = "PhxAMDFB"
+  }
+"""
+
+M2_OPEN_TREE = """+-o PhxAMDFB  <class PhxAMDFB, id 0x1000004c0, registered, matched, active, busy 0, retain 12>
+  {
+    "IOClass" = "PhxAMDFB"
+  }
+
+  +-o IOFramebufferUserClient  <class IOFramebufferUserClient, id 0x1000005d3, registered, matched, active, busy 0, retain 5>
+"""
+
+UNKNOWN_TREE = """+-o .Display_external  <class AppleCLCD2, id 0x1000006e0, registered, matched, active, busy 0, retain 7>
+  {
+    "IOClass" = "AppleCLCD2"
+  }
+
+  +-o IOFramebufferUserClient  <class IOFramebufferUserClient, id 0x1000007f1, registered, matched, active, busy 0, retain 5>
+"""
+
+
+class FramebufferTreeTest(unittest.TestCase):
+    """The parser that attributes a panel client to the framebuffer instance that owns it."""
+
+    def test_firmware_framebuffer_with_its_panel_client(self):
+        tree = STARTUP.parse_framebuffer_tree(FIRMWARE_TREE)
+        self.assertTrue(tree["read_ok"])
+        self.assertEqual("firmware", tree["mode"])
+        self.assertEqual("IONDRVFramebuffer", tree["target_class"])
+        self.assertTrue(tree["target_present"])
+        self.assertTrue(tree["target_panel_opened"])
+        self.assertFalse(tree["bypass_panel_opened"])
+
+    def test_m2_bypass_client_is_not_the_target_panel(self):
+        tree = STARTUP.parse_framebuffer_tree(M2_BYPASS_TREE)
+        self.assertEqual("phxamdfb", tree["mode"])
+        self.assertEqual("PhxAMDFB", tree["target_class"])
+        self.assertTrue(tree["target_present"])
+        self.assertFalse(tree["target_panel_opened"])
+        self.assertTrue(tree["bypass_panel_opened"])   # the firmware display's client, not the target
+
+    def test_m2_open_target_panel(self):
+        tree = STARTUP.parse_framebuffer_tree(M2_OPEN_TREE)
+        self.assertEqual("phxamdfb", tree["mode"])
+        self.assertTrue(tree["target_panel_opened"])
+        self.assertFalse(tree["bypass_panel_opened"])
+
+    def test_another_framebuffer_class_is_an_unknown_desktop(self):
+        tree = STARTUP.parse_framebuffer_tree(UNKNOWN_TREE)
+        self.assertTrue(tree["read_ok"])
+        self.assertIsNone(tree["mode"])
+        self.assertFalse(tree["target_present"])
+        self.assertFalse(tree["target_panel_opened"])
+
+    def test_unreadable_or_empty_output_is_not_a_window(self):
+        for text in (None, "", "   \n"):
+            with self.subTest(text=text):
+                tree = STARTUP.parse_framebuffer_tree(text)
+                self.assertFalse(tree["read_ok"])
+                self.assertIsNone(tree["mode"])
+                self.assertFalse(tree["target_present"])
+
+    def test_disposition_never_turns_an_unknown_into_a_window(self):
+        firmware = {"kill_switch": False, "framebuffer_read_ok": True, "mode": "firmware",
+                    "target_present": True, "target_panel_opened": True,
+                    "console_known": True, "desktop_busy": False}
+        self.assertEqual(("ready", None, None), STARTUP.window_disposition(firmware))
+        for change, expected in [({"console_known": False}, "claim-window-unknown"),
+                                 ({"framebuffer_read_ok": False}, "claim-window-unknown"),
+                                 ({"target_panel_opened": False}, "claim-window-missed"),
+                                 ({"kill_switch": True}, "phxboot-off")]:
+            window = dict(firmware, **change)
+            state, reason, wait_reason = STARTUP.window_disposition(window)
+            if reason is not None:
+                self.assertEqual(("refuse", expected), (state, reason))
+            else:
+                self.assertEqual(("wait", expected), (state, wait_reason))
+        m2 = {"kill_switch": False, "framebuffer_read_ok": True, "mode": "phxamdfb",
+              "target_present": True, "target_panel_opened": False, "hold": 1,
+              "console_known": True, "desktop_busy": False}
+        self.assertEqual(("refuse", "m2-supervised-path", None), STARTUP.window_disposition(m2))
+        self.assertEqual(("refuse", "m2-panel-open", None),
+                         STARTUP.window_disposition(dict(m2, target_panel_opened=True)))
+        self.assertEqual(("refuse", "m2-hold-released", None),
+                         STARTUP.window_disposition(dict(m2, hold=0)))
+        self.assertEqual(("wait", None, "m2-hold-unknown"),
+                         STARTUP.window_disposition(dict(m2, hold=None)))
+
+
+class BootStateTest(unittest.TestCase):
+    """The PM daemon's boot-state probe through the real CLI, a real journal and a fake boot-session read."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.journal = self.tmp / "journal"
+        self.root = self.tmp / "root"
+        paths = STARTUP.install_paths(str(self.root))
+        self.fake = self.tmp / "sysctl"
+        self.write_sysctl(BOOT)
+        self.config_path = self.tmp / "config.json"
+        self.config = STARTUP.normalize_config({
+            "install_root": str(self.root), "journal": str(self.journal), "claim": False,
+            "phxboot_off": str(self.tmp / "phxboot-off"),
+            "mesboot": paths["mesboot"], "phxctl": paths["phxctl"], "full_sh": paths["full_sh"],
+            "commands": {"sysctl": str(self.fake)},
+        })
+        self.config_path.write_text(json.dumps(self.config))
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def write_sysctl(self, boot=None):
+        body = "#!/bin/sh\n"
+        if boot is not None:
+            body += ('if [ "$1" = "-n" ] && [ "$2" = "kern.bootsessionuuid" ]; then\n'
+                     '    echo "%s"\n    exit 0\nfi\n' % boot)
+        body += "exit 1\n"
+        self.fake.write_text(body)
+        self.fake.chmod(0o755)
+
+    def seed(self, boot, outcome, phase="claim"):
+        journal = STARTUP.BootJournal(str(self.journal))
+        self.assertIsNone(journal.begin(boot))
+        journal.finish(boot, outcome, phase)
+
+    def boot_state(self):
+        output = stdio.StringIO()
+        with redirect_stdout(output):
+            code = STARTUP.main(["--config", str(self.config_path), "--boot-state"])
+        return code, json.loads(output.getvalue())
+
+    def test_started_boot_is_ready(self):
+        self.seed(BOOT, "started")
+        code, report = self.boot_state()
+        self.assertEqual((0, "ready", True), (code, report["state"], report["ready"]))
+        self.assertEqual("started", report["outcome"])
+
+    def test_ready_unclaimed_is_ready(self):
+        self.seed(BOOT, "ready-unclaimed")
+        code, report = self.boot_state()
+        self.assertEqual((0, "ready"), (code, report["state"]))
+
+    def test_failed_startup_is_not_ready(self):
+        self.seed(BOOT, "failed")
+        code, report = self.boot_state()
+        self.assertEqual((1, "failed", False), (code, report["state"], report["ready"]))
+        self.assertEqual("startup-failed", report["reason"])
+
+    def test_running_startup_is_pending(self):
+        self.seed(BOOT, "running", phase="start")
+        code, report = self.boot_state()
+        self.assertEqual((2, "running"), (code, report["state"]))
+
+    def test_no_record_and_another_boots_record_are_pending(self):
+        code, report = self.boot_state()
+        self.assertEqual((2, "pending", "no-record"), (code, report["state"], report["reason"]))
+        self.seed(OTHER_BOOT, "started")
+        code, report = self.boot_state()
+        self.assertEqual((2, "pending", "other-boot"), (code, report["state"], report["reason"]))
+
+    def test_unsafe_journal_is_pending_not_ready(self):
+        self.journal.mkdir(mode=0o755)
+        os.chmod(self.journal, 0o755)
+        code, report = self.boot_state()
+        self.assertEqual((2, "journal-unknown"), (code, report["state"]))
+
+    def test_unreadable_boot_identity_is_boot_unknown(self):
+        self.write_sysctl(None)
+        self.seed(BOOT, "started")
+        code, report = self.boot_state()
+        self.assertEqual((3, "boot-unknown", False), (code, report["state"], report["ready"]))
 
 
 PROTECTED_BRINGUP = """#!/bin/bash
@@ -633,6 +977,22 @@ PROTECTED_BRINGUP = """#!/bin/bash
 [ -n "${PHX34_WATCHDOG_ACK:-}" ] || exit 75
 exit 0
 """
+
+
+class FakeRunner:
+    """A subprocess.run stand-in for LiveIO: one (returncode, stdout) answer per command, recorded."""
+
+    def __init__(self, answers):
+        self.answers = answers
+        self.calls = []
+
+    def __call__(self, argv, **kwargs):
+        self.calls.append(list(argv))
+        answer = self.answers(argv)
+        if answer is None:
+            return subprocess.CompletedProcess(argv, 1, b"", b"unexpected command")
+        rc, text = answer
+        return subprocess.CompletedProcess(argv, rc, text.encode(), b"")
 
 
 class LiveIOAdapterTest(unittest.TestCase):
@@ -734,6 +1094,73 @@ class LiveIOAdapterTest(unittest.TestCase):
         self.assertEqual("bringup-script-unprotected", caught.exception.reason)
         self.assertFalse(self.witness.exists())
         self.assert_no_reboot_command()
+
+    def claim_io(self, answers, commands=None):
+        runner = FakeRunner(answers)
+        overrides = {"commands": commands} if commands else {}
+        return STARTUP.LiveIO(self.config(**overrides), runner=runner), runner
+
+    @staticmethod
+    def window_answers(tree, console=("root\n", True), hold=None):
+        def answers(argv):
+            joined = " ".join(argv)
+            if "-rc IOFramebuffer -d2" in joined:
+                return (0, tree) if tree is not None else (1, "")
+            if "-rc NMXAccel -d0" in joined:
+                return 0, ""
+            if "-f %Su /dev/console" in joined:
+                text, ok = console
+                return (0 if ok else 1), text
+            if "debug.phxfb_hold" in joined:
+                return (0, "%d\n" % hold) if hold is not None else (1, "")
+            return None
+        return answers
+
+    def test_claim_window_reads_the_real_framebuffer_tree(self):
+        io, runner = self.claim_io(self.window_answers(FIRMWARE_TREE))
+        window = io.claim_window()
+        self.assertTrue(window["framebuffer_read_ok"])
+        self.assertEqual("firmware", window["mode"])
+        self.assertTrue(window["target_panel_opened"])
+        self.assertEqual("root", window["console_user"])
+        self.assertTrue(window["console_known"])
+        self.assertFalse(window["desktop_busy"])
+        self.assertIsNone(window["hold"])
+        # The firmware desktop never depends on the M2 busy hold: the sysctl is not even read.
+        self.assertFalse(any("debug.phxfb_hold" in " ".join(call) for call in runner.calls))
+
+    def test_claim_window_never_counts_another_displays_client(self):
+        io, _ = self.claim_io(self.window_answers(M2_BYPASS_TREE, hold=1))
+        window = io.claim_window()
+        self.assertEqual("phxamdfb", window["mode"])
+        self.assertFalse(window["target_panel_opened"])
+        self.assertTrue(window["bypass_panel_opened"])
+        self.assertEqual(1, window["hold"])
+
+    def test_claim_window_empty_stat_output_is_not_prelogin(self):
+        io, _ = self.claim_io(self.window_answers(FIRMWARE_TREE, console=("", True)))
+        window = io.claim_window()
+        self.assertIsNone(window["console_user"])
+        self.assertFalse(window["console_known"])
+
+    def test_claim_window_failed_reads_are_unknown_not_prelogin(self):
+        io, _ = self.claim_io(self.window_answers(None, console=("", False)))
+        window = io.claim_window()
+        self.assertFalse(window["framebuffer_read_ok"])
+        self.assertIsNone(window["mode"])
+        self.assertFalse(window["console_known"])
+        self.assertIsNone(window["hold"])
+
+    def test_claim_window_uses_the_configured_command_paths(self):
+        commands = {"sysctl": str(self.tmp / "fake-sysctl"), "ioreg": str(self.tmp / "fake-ioreg"),
+                    "stat": str(self.tmp / "fake-stat"), "nvram": str(self.tmp / "fake-nvram"),
+                    "bash": str(self.tmp / "fake-bash")}
+        io, runner = self.claim_io(self.window_answers(M2_OPEN_TREE, hold=1), commands=commands)
+        io.claim_window()
+        called = {call[0] for call in runner.calls}
+        self.assertIn(commands["ioreg"], called)
+        self.assertIn(commands["stat"], called)
+        self.assertIn(commands["sysctl"], called)
 
     def test_claim_propagates_an_early_selector_failure(self):
         tools = self.root / "gpu/phxctl"

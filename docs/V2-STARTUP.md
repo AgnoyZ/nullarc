@@ -5,8 +5,12 @@ the live build-36 acceptance of 2026-12-03 (`/Users/zhazhatao/nullarc-build36-ac
 logs in that directory). The independent-acceptance pass (`c76d6e8` delivery history preserved) hardened
 the startup runner to execute only the audited protected entry, prove the pre-login claim window, use
 next-boot sealed-contract semantics and verify lazy sysctl registration, and made the first-fault
-diagnostics exact about ticket attribution and publication. Nothing here was installed, loaded, run on the
-GPU, or written to EFI/NVRAM/launchd during the offline work.
+diagnostics exact about ticket attribution and publication. A second pass closed the two remaining
+cold-boot boundaries: the desktop the panel actually shows (firmware vs PhxAMDFB/M2) now decides the
+claim window from per-framebuffer evidence instead of a global client, and `--pm-ready` enforces the
+configured build (the trial config requires the v2 contract) with `--boot-state` plus the PR #53
+phx-power-tune daemon integrated through an explicit, rollback-ordered gate. Nothing here was installed,
+loaded, run on the GPU, or written to EFI/NVRAM/launchd during the offline work.
 
 ## Why
 
@@ -40,9 +44,12 @@ The v2 shell publishes `phx-startup` (u32 IORegistry property) as an OR of phase
 | 4 | claimed | the once-per-boot accelerator claim succeeded |
 | 5 | fault | a first-fault snapshot is valid |
 
-`tools/phx_v2_startup.py` enforces the order **service → sysctl read-back → HiDPI contract → compute/gfx
-adoption → PM readiness (dual queue + DPM range) → pre-login window → NMXAccel claim**, with read-only
-identity checks before any write. If `phx-startup` is absent (the stable build 34 entry and the accepted
+`tools/phx_v2_startup.py` enforces the order **service → sysctl read-back → HiDPI contract → desktop
+classification → compute/gfx adoption → PM readiness (dual queue + DPM range) → pre-login window →
+NMXAccel claim**, with read-only identity checks before any write. The desktop classification reads
+`ioreg -rc IOFramebuffer -d2`: a PhxAMDFB (M2) panel refuses the candidate before bring-up and is left to
+the existing supervised `phxboot.sh`; the firmware framebuffer (`IONDRVFramebuffer`) keeps the firmware
+desktop and is the only desktop this delivery claims under. If `phx-startup` is absent (the stable build 34 entry and the accepted
 build-36 image), the same order is checked from the same-source tools' output: both
 `adopt queue -> kr 0x0` and `adopt gfx queue -> kr 0x0`, then the DPM-range sysctls (build 36) or the
 legacy claim signal (build 34). The v2 sysctl table is registered lazily from the first user client
@@ -131,19 +138,41 @@ The runner executes bring-up only through the audited protected scripts, generat
   files the tool verified. The tool never executes an unprotected copy from the live `HOME/gpu` tree.
 
 The claim is allowed only inside the approved pre-login window, proven from evidence rather than from
-`RunAtLoad`/`LaunchOnlyOnce`: the framebuffer exists (`ioreg -rc IOFramebuffer`), a panel-opened
-`IOFramebufferUserClient` exists, the console is not a logged-in desktop, and the live `phxboot-off` kill
-switch is absent. A kill switch refuses at once (`phxboot-off`); a window that never opens refuses the
-claim (`claim-window-missed`) instead of forcing it. The claim is verified by the claimed contract bit
-and NMXAccel presence; `mesboot claim` now returns 74 when selector 113 refuses, so an early claim failure
-is a failed startup step, not a silent success.
+`RunAtLoad`/`LaunchOnlyOnce`, and attributed to the framebuffer that actually owns the panel:
 
-The PM policy daemon (an owner installation, not part of this package) must gate on the contract, not on
-`state=1`: run `phx_v2_startup.py --config ... --pm-ready` and proceed only on exit 0 / `pm-ready`. That
-probe requires both adopted queues and the contract PM bit, i.e. `state==1` **and** a valid DPM range. The
-kernel sets the bit under the same rule, so a policy cannot run on the measured pre-adoption
-`state=1, DPM 0..0` state. The staged launchd template documents the same rule and does not itself apply
-any PM policy.
+* `LiveIO.claim_window()` parses `ioreg -rc IOFramebuffer -d2` as a tree: every `IOFramebufferUserClient`
+  is counted for the framebuffer instance printing it, never globally. The mode is the classes that are
+  actually present: `PhxAMDFB` = the M2 panel, `IONDRVFramebuffer` = the firmware desktop.
+* **Firmware desktop (supported).** The firmware framebuffer keeps WindowServer. The window requires the
+  firmware target's OWN panel client to be open, the console to be readable and not a logged-in desktop,
+  and the live `phxboot-off` kill switch absent. A client on another framebuffer is not evidence: the
+  wait ends as `claim-window-missed`.
+* **PhxAMDFB / M2 (not this delivery).** Under the PhxAMDFB busy hold, claim/arming must complete BEFORE
+  WindowServer opens the target panel; `ioreg -rc PhxAMDFB -d2` containing `IOFramebufferUserClient` is
+  the existing supervised path's failure condition (`m2_fail`). The candidate therefore fails closed at
+  the entry, before bring-up: an open target panel is `m2-panel-open`, a hold that is no longer held is
+  `m2-hold-released`, an unreadable `debug.phxfb_hold` is `m2-hold-unknown`, and a still-held window with
+  the target panel closed is `m2-supervised-path` — left to the existing supervised `phxboot.sh`, never
+  claimed here. Another display's client cannot make the target panel look open or closed.
+* An unreadable console (`stat /dev/console` failure) or IORegistry is never treated as pre-login
+  evidence: the wait ends as `claim-window-unknown`, distinct from the proven-but-missed window. The
+  claim is verified by the claimed contract bit and NMXAccel presence; `mesboot claim` returns 74 when
+  selector 113 refuses, so an early claim failure is a failed startup step, not a silent success.
+
+The PM policy daemon is the repository's PR #53 `phx-power-tune` kit (`tools/phx-power-tune`, installed as
+`local.nullarc.phx-power-tune`), integrated through the gate file
+`/Users/Shared/phx-v2/startup/pm-gate.conf` (plain `KEY=value`, never sourced; it names the runner and the
+startup config). Before GPU PM it runs `phx_v2_startup.py --config ... --boot-state` (this boot's journal:
+0 ready, 1 failed, 2 pending/running/other-boot, 3 boot unknown) and then `--pm-ready`; GPU PM runs only
+when both exit 0. A failed startup refuses at once, a pending one is retried for the wait budget and then
+refused. `--pm-ready` is strict about the configured build: `expect_build: 36` (the trial config) requires
+the v2 contract — both adopted queues and the contract PM bit, i.e. `state==1` **and** a valid DPM
+range — and never falls back to the missing-contract legacy path (the live 701B7D47 probe returned exit 0
+with `source=legacy-dpm` and `startup_bits=null`; that result is now `pm-not-ready`,
+`startup-contract-missing`). The build-34 configuration keeps the legacy DPM-range rule. A detected build
+that does not match the config is `build-not-expected`; an unidentified build is `build-unknown`. The
+CPPC tuning stays independent of the GPU gate. The staged launchd template documents the same rule and
+does not itself apply any PM policy.
 
 ## First-fault diagnostics
 
@@ -198,6 +227,7 @@ lazily by the first user client and read back by the startup.
 python3 -B tools/phx_v2_startup.py --rollback-dry-run
 python3 -B tools/phx_v2_startup.py --config <root>/startup/startup-config.trial.json --observe
 python3 -B tools/phx_v2_startup.py --config <root>/startup/startup-config.trial.json --pm-ready
+python3 -B tools/phx_v2_startup.py --config <root>/startup/startup-config.trial.json --boot-state
 python3 -B tools/phx_v2_startup.py --config <root>/startup/startup-config.trial.json --status
 sudo python3 -B tools/phx_v2_startup.py --config <root>/startup/startup-config.trial.json   # bring-up + PM + claim
 ```
@@ -207,26 +237,35 @@ The package carries `startup-config.trial.json` (`expect_build: 36`) and `startu
 `"hidpi": "explicit"`, journal `/var/db/phx-v2-startup`, and the live `phxboot-off` kill switch path.
 
 Exit codes: 0 started / ready-unclaimed / observed / pm-ready / already-started; 2 invalid config;
-75 failed/closed/pm-not-ready; 77 root required. The result is one JSON object (phases, observations,
-`pm_before`, `pm_early`, rollback plan on failure).
+75 failed/closed/pm-not-ready; 77 root required; `--boot-state` additionally returns 1 for a failed
+startup this boot, 2 for pending/running/other-boot, and 3 when the boot identity cannot be read. The
+result is one JSON object (phases, observations, `desktop`, `pm_before`, `pm_early`, rollback plan on
+failure). The adapter's command paths are the explicit `commands` config values (defaults: absolute
+system paths); they are not resolved through PATH or the environment. The staged configs pin the
+defaults, and the pseudo-environment tests use this key to run the real runner against fake binaries.
 
 * `tools/v2_startup_stage.py DEST [--kernel-sdk <MacKernelSDK>]` — stages the pinned same-source tools
   (materialized from upstream `9dd76b604fca5e0125bd3caa5723df0f611ff27f` + `layout-fix.patch`, compiled and
   ad-hoc signed), the protected `full.sh`/`bringup5.sh` generated by
   `tools/build34_exact_bootstrap_once.py`, the startup runner and tests, the trial and build-34 configs,
-  the launchd template, `install-map.json` (layout, per-file destination/mode, the PM `--pm-ready` gate),
-  this document, the rollback dry run and either the signed `PhxBringup.kext` candidate or the exact
+  the launchd template, the PR #53 `tools/phx-power-tune` kit with its offline test and the generated
+  `pm-gate.conf`, `install-map.json` (layout, per-file destination/mode, the `--boot-state` +
+  `--pm-ready` PM gate, the `power_tune` files and the activation/rollback order that keeps
+  `local.phxboot` and `local.phxv2startup` from ever running in parallel), this document, the rollback dry
+  run and either the signed `PhxBringup.kext` candidate or the exact
   `make kext-v2-compile`/`kext-v2-bundle` recipe. `manifest.json` hashes every file, records the
-  protected-script hashes and states `hardware_actions: false`, `installed: false`,
-  `efi_or_nvram_written: false`, `launchd_installed: false`. It refuses an existing destination.
+  protected-script hashes and the power-tune kit/gate hashes, and states `hardware_actions: false`,
+  `installed: false`, `efi_or_nvram_written: false`, `launchd_installed: false`. It refuses an existing
+  destination.
 
 ## Offline gates
 
 ```
 make test-core                      # 18 core tests, ASan+UBSan (includes test_fault_capture, test_watchdog)
 make test-core-tsan                 # 6 TSan tests, including tsan_fault_churn (publication race)
-python3 -B tests/test_phx_v2_startup.py -v          # 44 tests, pseudo-environment + real LiveIO adapter
-python3 -B tests/test_v2_startup_stage.py -v        # configs, install map, protected scripts, package
+python3 -B tests/test_phx_v2_startup.py -v          # 73 tests: desktop/claim window, PM gate, boot-state, LiveIO
+python3 -B tests/test_v2_startup_stage.py -v        # configs, install map, power-tune gate, protected scripts, package
+make test-phx-power-tune                            # 36 tests: the real daemon entry point, installer and gate
 python3 -B tests/test_upstream34_layout.py -v
 make check-arch KERNEL_SDK=<MacKernelSDK>
 make kext-v2-compile KERNEL_SDK=<MacKernelSDK>
@@ -255,19 +294,30 @@ to run, supervised, on a cold boot; nothing in this repository performs it.
    reviewed SDK in a clean worktree and confirm it reproduces the live binary/UUID before installing the
    candidate; then install only the isolated delta (this branch's kext).
 3. **Install the staged package** into the owner-private pre-login location `/Users/Shared/phx-v2`
-   following `install-map.json` (root 0700; `HOME` for the protected scripts is that root); install the
-   launchd template only after the owner approves it. The trial install uses
-   `startup-config.trial.json` (`expect_build: 36`); the stable build 34 entry keeps
+   following `install-map.json` (root 0700; `HOME` for the protected scripts is that root). The trial
+   install uses `startup-config.trial.json` (`expect_build: 36`); the stable build 34 entry keeps
    `startup-config.build34.json`. Both use `hidpi: "explicit"` with `phxfbhires` in the boot-args **or** a
-   `sealed_contract` prepared in an EARLIER boot for the current boot-args digest.
+   `sealed_contract` prepared in an EARLIER boot for the current boot-args digest. Follow the install
+   map's `activation_order`: install the files and `power-tune/pm-gate.conf` (pointing at the config in
+   use), then `launchctl bootout system/local.phxboot` and verify it is gone **before** bootstrapping
+   `local.phxv2startup`; the old and new startup jobs must never be loaded together. Then run
+   `tools/phx-power-tune/install.sh`, whose daemon reads the gate file (the original `state==1` gate is
+   kept only when the gate file is absent). This delivery supports the firmware desktop only: if
+   `ioreg -rc PhxAMDFB -d0` shows PhxAMDFB, stop — the candidate refuses M2 and the existing supervised
+   `phxboot.sh` path owns it.
 4. **Cold boot.** The job runs once. Expected in `/var/log/phxv2startup.log` (JSON): phases service →
-   sysctls registered → hidpi → queues → pm (`DPM 800..2700`) → claim window → claim verified;
-   `pm_before` shows `state=1, dpm 0..0` with valid temperature/power; journal outcome `started`.
+   sysctls registered → hidpi → desktop (`firmware IONDRVFramebuffer`) → queues → pm (`DPM 800..2700`) →
+   claim window → claim verified; `pm_before` shows `state=1, dpm 0..0` with valid temperature/power;
+   journal outcome `started`. An M2 boot instead records `m2-panel-open` / `m2-hold-released` /
+   `m2-hold-unknown` / `m2-supervised-path` and performs no bring-up or claim.
 5. **Verify** (read-only): `ioreg -l -n PhxBringup -r | grep phx-startup` shows service+compute+gfx+PM+claimed;
    `sysctl debug.phx_pm_state/dpm_min/dpm_max` = 1 / 800 / 2700;
    `sysctl debug.phx_wait_timeouts` is readable and 0; `ioreg -rc NMXAccel -d0` present before login;
-   `debug.phx_hang_kills = debug.phx_soft_resets = 0`; `phxctl fault` reports `valid: 0`. Confirm the PM
-   daemon saw `--pm-ready` exit 0 rather than applying policy on `state=1` alone.
+   `debug.phx_hang_kills = debug.phx_soft_resets = 0`; `phxctl fault` reports `valid: 0`. Confirm
+   `--boot-state` exits 0 for this boot and `--pm-ready` exits 0 (build 36: `source=contract-bits` with
+   both queues and the PM bit) before `/var/log/phx-power-tune.log` shows `v2 gate: pm-ready` and
+   `GPU PM OK`; a missing contract, `state=1` with `DPM 0..0`, or a failed startup leaves GPU PM
+   skipped while CPPC still applies.
 6. **Existing offscreen check**: rerun the accepted `vkprobe` (256/256 readback, fence signalled) and the
    256 MiB High-UMA alloc/free with no fault/fallback.
 
@@ -275,13 +325,19 @@ Failure criteria and rollback:
 
 * identity/geometry/ABI mismatch, stale HiDPI contract, `debug.phx_wait_timeouts` not registered after
   HELLO, partial/lost/disappeared queue contract, an active accelerator without a contract, PM never
-  reaching a valid DPM range, a missed claim window, `phxboot-off` present, claim refused by selector 113,
-  or any fault bit → the runner records `failed` and does **not** claim; the boot stays closed (no retry).
-  Rollback is a reboot; the tool changes no persisted state.
+  reaching a valid DPM range, a missed (`claim-window-missed`) or unreadable (`claim-window-unknown`)
+  window, `phxboot-off` present, claim refused by selector 113, any fault bit, or any M2 refusal
+  (`m2-panel-open`, `m2-hold-released`, `m2-hold-unknown`, `m2-supervised-path`) → the runner records
+  `failed` and does **not** claim; the boot stays closed (no retry). Rollback is a reboot; the tool
+  changes no persisted state.
+* a PM gate that is not ready (`startup-contract-missing`, `queues-not-adopted`, `pm-bit-absent`,
+  `dpm-not-valid`, `build-not-expected`, `build-unknown`) skips only GPU PM; CPPC stays independent.
 * after a failed claim: do not retry in the same boot (kernel CAS once per boot); verify and reboot.
-* to remove the candidate: restore the full EFI backup (`OC/Kexts/PhxBringup.kext` and the rest), reboot,
-  confirm the baseline UUID is loaded again. The startup tool never touches EFI/NVRAM/launchd, so no other
-  rollback exists.
+* to remove the candidate: follow the install map's `rollback_order` — boot the power-tune daemon out
+  (`uninstall.sh --revert-runtime`), boot `local.phxv2startup` out, restore the full EFI backup
+  (`OC/Kexts/PhxBringup.kext` and the rest), reboot, confirm the baseline UUID is loaded again, and only
+  then re-enable the owner's old `local.phxboot` supervisor (never beside the new one). The startup tool
+  never touches EFI/NVRAM/launchd, so no other rollback exists.
 
 ## Reuse, upstream and licenses
 
@@ -291,7 +347,8 @@ Failure criteria and rollback:
 | protected `full.sh`/`bringup5.sh` (supervision gate replacing the reboot arming and `killall shutdown`) | local `tools/build34_exact_bootstrap_once.py` (`stage_full`, `stage_bringup`) | branch baseline `8b43eba` | MIT | the staged scripts are regenerated by that exact transform and re-verified by the runner before execution |
 | once-per-boot private journal semantics (`flock`, owner-only, `O_NOFOLLOW`, fsync, terminal decision) | local `tools/build34_startup_recovery.py` (`StartupRecovery`) | branch baseline `8b43eba` | MIT | reduced to one record per boot for a daily startup, same I/O rules |
 | startup host/preflight contracts and supervised ordering | local `tools/build34_startup_host.py`, `tools/build34_startup_preflight.py` | `8b43eba` | MIT | same explicit-config/supervised pattern; no sealed owner files are copied |
-| pre-login claim-window evidence (framebuffer, panel-opened `IOFramebufferUserClient`, console user, `phxboot-off` kill switch) | live `phxboot.sh` behavior (read-only reference, no code ported) | live build-36 host | MIT | reimplemented as a read-only `claim_window()` probe with a bounded wait; a missed window is refused, `LaunchOnlyOnce` is not proof |
+| pre-login claim-window evidence (per-framebuffer `IOFramebufferUserClient`, PhxAMDFB hold/panel rule, console user, `phxboot-off` kill switch) | live `phxboot.sh` and `src/phxaccel/accel/phxagdc.cpp` busy-hold behavior (read-only reference, no code ported) | live build-36 host | MIT | reimplemented as a read-only `claim_window()` probe over `ioreg -rc IOFramebuffer -d2` with a bounded wait; firmware window accepted, M2 refused to the supervised path, unknown observation never pre-login |
+| PR #53 phx-power-tune daemon (boot-time #14 GPU PM + #21 PhxCPPC) | repository PR #53 commits `0187601` + `3cb7aa4` | `0187601`, `3cb7aa4` | MIT | minimal v2 gate: `pm-gate.conf` names the runner/config, `--boot-state` + `--pm-ready` before GPU PM, legacy `state==1` fallback without the gate file, CPPC independent; daemon tests run the real entry point |
 | watchdog stages, queue history/generation, soft reset, VMID lender/GPUVM binding | local `src/phxbringup/core/sched/*`, `core/vm/gpuvm.*` | `8b43eba` | MIT (core) | capture points added at stage 1/2/3, soft reset and wait timeout; no behavior change on the healthy path |
 | process telemetry name resolution | local `src/phxbringup/PhxTelemetry.h`, `v2/PhxBringupService.*` | `8b43eba` | MIT | bounded copy at capture under the existing lock rank |
 | PM readiness and DPM window | local `core/ip/smu13.cpp`, live build-36 evidence | `8b43eba` + acceptance report | MIT (core) | readiness test moved to the startup contract (DPM range); no kernel retry added |
@@ -314,8 +371,15 @@ untouched, and withdrawn build 41/42 remain out of scope.
 that adds this section; its `manifest.json` records that commit as `repo_head`. The candidate
 `PhxBringup.kext` binary SHA-256 is
 `961f34561fff48778fcb2a210ceda66a4ed6f9a5dc82a9a15d535f8912e728fa` (Info.plist
-`05d17cf6d755730497021298d4f57153066d4d64228fdcf28e358b61a82375a5`); a live kext UUID exists only after
+`05d17cf6d755730497021298d4f57153066d4d64228fdcf28e358b61a82375a5`); its Mach-O UUID reads offline as
+`449631D4-A524-375E-8957-D40671EC73DA` (`xcrun dwarfdump --uuid`) and becomes the live kext UUID only when
 the owner installs it, so the running baseline UUID remains `701B7D47-69B9-35C5-BC47-F36AA7287DBB` (build
 36) until then. The package is not installed and performed no hardware, EFI, NVRAM or launchd action;
-`manifest.json` hashes all 30 files, both configurations and the protected scripts. Trial entry:
-`startup-config.trial.json` (`expect_build` 36); production entry: `startup-config.build34.json` (34).
+`manifest.json` hashes all 38 files, both configurations, the protected scripts and the phx-power-tune kit
+(`power-tune/phx-power-tune.sh`, `install.sh`, `uninstall.sh`, its plist/config and test, plus the
+`power-tune/pm-gate.conf` gate that names this package's runner and trial config). The install map fixes the
+activation order (boot `local.phxboot` out and verify it is gone before `local.phxv2startup` is bootstrapped;
+only then install the power-tune daemon) and the rollback order (daemon `--revert-runtime`, then boot out
+`local.phxv2startup`, restore the EFI backup and reboot, and only then the old supervisor — the two startup
+jobs never run beside each other). Trial entry: `startup-config.trial.json` (`expect_build` 36); production
+entry: `startup-config.build34.json` (34).
