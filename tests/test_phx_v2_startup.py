@@ -21,8 +21,9 @@ SPEC = importlib.util.spec_from_file_location("phx_v2_startup", ROOT / "tools/ph
 STARTUP = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(STARTUP)
 
-BOOT = "4A9F0E02-8448-43C9-AC49-4590927E7C09"
-OTHER_BOOT = "D8FED71E-B445-4F44-B779-CBFF17914763"
+# Synthetic boot-session ids: the journal treats these as opaque keys, and no real boot id belongs in the tree.
+BOOT = "11111111-2222-4333-8444-555555555555"
+OTHER_BOOT = "AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE"
 BOOT_ARGS = "amfi=0x80 phxdebug=1 phx_uma_vram=2"
 BOOT_ARGS_EXPLICIT = BOOT_ARGS + " phxfbhires"
 
