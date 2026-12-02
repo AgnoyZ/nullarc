@@ -175,6 +175,8 @@ test: $(TESTS)
 	python3 -B tests/test_bringup_failures.py
 	python3 -B tests/test_phxctl_cli.py
 	python3 -B tests/test_phxctl_mesboot_idle.py
+	python3 -B tests/test_phx_v2_startup.py
+	python3 -B tests/test_v2_startup_stage.py
 	python3 -B tests/test_phxcppc.py
 	python3 -B tests/test_install_safety.py
 	python3 -B tests/test_phxgpu_restore.py
