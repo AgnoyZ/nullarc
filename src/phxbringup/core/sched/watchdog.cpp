@@ -57,6 +57,8 @@ void Scheduler::tick(uint64_t nowNs) {
                 act[k].stage = 1;
                 act[k].vmid = c.fvmid[oldest];
                 act[k].seq = histLoad(&c.fseq[oldest]);
+                // FIRST evidence, before killWaves runs: the history, the fence and the VMID binding are intact.
+                captureFaultLocked(FaultReason::HangStage1, k, act[k].seq, 0, 1);
                 c.killedSeq = histLoad(&c.fseq[oldest]);
                 c.killedAll = false;
                 c.lastProgress = nowNs;
@@ -65,6 +67,7 @@ void Scheduler::tick(uint64_t nowNs) {
                 // is what enforces the full limit; the pinned branch's `>= limit / 2` is subsumed by it)
                 act[k].stage = 2;
                 act[k].seq = histLoad(&c.fseq[oldest]);
+                captureFaultLocked(FaultReason::HangStage2, k, act[k].seq, 0, 2);
                 c.killedAll = true;
                 // The kill-all gets its own full limit before the queue is taken away: without this the reset
                 // fires on the very next tick (dt == 0) and the kill is never given a chance to work.
@@ -74,6 +77,7 @@ void Scheduler::tick(uint64_t nowNs) {
                 // is NOT restarted here: if the reset does not free the queue, the next tick resets again.
                 act[k].stage = 3;
                 act[k].seq = histLoad(&c.fseq[oldest]);
+                captureFaultLocked(FaultReason::HangStage3, k, act[k].seq, 0, 3);
             }
         }
     }

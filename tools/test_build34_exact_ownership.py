@@ -20,7 +20,7 @@ FIXTURE = 'tests/test_build34_exact_ownership.cpp'
 NATIVE = 'tests/test_build34_exact_native_contract.cpp'
 PINNED = {
     DRIVER: '81f45aa2e8166bc6ebed4106129bebebfd70f9b4bbea6dbe389be46263e3c699',
-    'src/phxbringup/PhxNativeABI.h': 'cb37e93dcab4faf8c9e672ad04793f2e363ae1e815c9913251cebcff5cd42c90',
+    'src/phxbringup/PhxNativeABI.h': 'eba2090c0b9c1174e33f03cc63651add59e9e433743811d1b57a7ed2d981b782',
     'src/amd/phx_topology.h': '28445bee8fc0f13a08aa52f114e4570ab6d6b8c068421dd10cf16023c06014d5',
 }
 

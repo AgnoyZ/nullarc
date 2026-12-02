@@ -123,6 +123,20 @@ Status Scheduler::softReset() {
     // 2. the scheduler's view, under gpuLock
     phx_os_mutex_lock(gpuLock);
     const uint64_t now = phx_os_time_ns(os);
+    // A reset with no earlier capture (a direct reset, or a watchdog configuration that skipped stage 1) still
+    // records what it is about to erase: restartQueue below clears the history and moves the fence.
+    bool capturedReset = __atomic_load_n(&fault.valid, __ATOMIC_ACQUIRE) != 0;
+    for (uint32_t k = 0; k < kQueues && !capturedReset; k++) {
+        Queue &c = q[k];
+        if (!isReady(c)) continue;
+        const uint64_t done = queueFence(c);
+        for (uint32_t i = c.head; i != c.tail; i++)
+            if (histLoad(&c.fseq[i & (kDepth - 1)]) > done) {
+                captureFaultLocked(FaultReason::SoftReset, k, 0, 0, 0);
+                capturedReset = true;
+                break;
+            }
+    }
     // restartQueue records each lost range under the CURRENT generation -- the one the lost tickets carry
     for (uint32_t k = 0; k < kQueues; k++) {
         Queue &c = q[k];

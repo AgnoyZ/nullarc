@@ -76,6 +76,16 @@ Status Scheduler::adopt(uint32_t qi, uint64_t ringOff, uint64_t ringDw, uint64_t
         return Status::BadArgument;
     phx_os_mutex_lock(gpuLock);
     Queue &c = q[qi];
+    // Once per boot, not once per call: a retried startup (phxboot re-running its queue step, a second client)
+    // that names the SAME ring, writeback, doorbell and fence is already done -- re-clearing would silently drop
+    // the live history and reinitialize an active queue. A DIFFERENT geometry on an adopted queue is refused:
+    // adoption never reinitializes a queue the device may be driving.
+    if (isReady(c)) {
+        const bool same = (c.gfx == (qi == 1)) && c.ringOff == ringOff && c.ringDw == ringDw &&
+                          c.wbOff == wbOff && c.fenceOff == fenceOff && c.dbByte == dbByte;
+        phx_os_mutex_unlock(gpuLock);
+        return same ? Status::Ok : Status::Busy;
+    }
     clearQueue(c);
     c.gfx = qi == 1;
     c.ringOff = static_cast<uint32_t>(ringOff);

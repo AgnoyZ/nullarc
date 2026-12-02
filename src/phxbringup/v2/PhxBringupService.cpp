@@ -266,6 +266,10 @@ bool PhxBringup::start(IOService *provider) {
         static_cast<PhxBringup *>(c)->telemetryGpuTime(pid, ns, hw);
     };
     ops.noteSubmit = [](void *c, int32_t pid, uint64_t ns) { static_cast<PhxBringup *>(c)->telemetrySubmit(pid, ns); };
+    // The first-fault snapshot resolves the process name once, at capture time (Gpu -> Telemetry ascending).
+    ops.procName = [](void *c, int32_t pid, char *out, uint32_t cap) -> uint32_t {
+        return static_cast<PhxBringup *>(c)->telemetryName(pid, out, cap);
+    };
     if (sched_.init(os_, &aperture_, fbMcBase_, gpuLock_, &lender_, ops) != phx::Status::Ok) {
         IOLog("PhxBringup: v2 scheduler init failed\n");
         teardown();
@@ -317,6 +321,12 @@ bool PhxBringup::start(IOService *provider) {
     IOLog("PhxBringup: v2 IP blocks bound (%u)\n", ipDev_.count);
     ipDev_.earlyInitAll();
 
+    // Eager sysctl registration (the startup-order fix). The live build-36 acceptance showed that the table used
+    // to appear only when the first user client opened: the PM launch job waits for debug.phx_pm_state, and with
+    // the build-36 tools refused at admission no client could open, so that wait always timed out. Registration
+    // binds pointers only; the PM tick keeps the values current from here on.
+    registerSysctlsOnce();
+
     publishProps();
     publishUmaProps();
 
@@ -335,6 +345,10 @@ bool PhxBringup::start(IOService *provider) {
 
     IOLog("PhxBringup: v2 service up (build %u, mmio %llu KiB, bar0 %llu MiB, uma mode %d, debug %d)\n", kKextBuild,
           (unsigned long long)(info.bar5_len >> 10), (unsigned long long)(fbAperLen_ >> 20), uma_.mode(), debug_ ? 1 : 0);
+    // SERVICE is the first observable phase of the startup contract; the property exists before the service is
+    // registered, so a reader that finds the node always sees at least this bit.
+    __atomic_or_fetch(&startupFlags_, kStartupService, __ATOMIC_ACQ_REL);
+    publishStartup();
     registerService();
     return true;
 }
@@ -933,9 +947,17 @@ IOReturn PhxBringup::adoptQueue(const uint64_t in[6]) {
     if (!lazyBringup()) return kIOReturnNotReady;
     const uint32_t qi = static_cast<uint32_t>(in[5] & 1);
     const phx::Status r = sched_.adopt(qi, in[0], in[1], in[2], in[3], in[4], in[5] & ~1ull);
+    if (r == phx::Status::Busy) {
+        // Adoption is once per boot per queue: a retry that names a different geometry must never reinitialize a
+        // queue the GPU may already be driving (Scheduler::adopt keeps the first geometry and refuses this one).
+        IOLog("PhxBringup: v2 %s queue already adopted with a different geometry; refused\n", qi ? "gfx" : "compute");
+        return statusToIor(r);
+    }
     if (r != phx::Status::Ok) return statusToIor(r);
     phx_os_iokit_set_ring(os_, reinterpret_cast<volatile uint32_t *>(aperture_.fb + in[0]));
-    IOLog("PhxBringup: v2 adopted %s queue ring=+0x%llx (%llu dw) wptr=%llu doorbell=+0x%llx\n", qi ? "gfx" : "compute",
+    __atomic_or_fetch(&startupFlags_, qi ? kStartupGfxQueue : kStartupComputeQueue, __ATOMIC_ACQ_REL);
+    publishStartup();
+    IOLog("PhxBringup: v2 %s queue ready ring=+0x%llx (%llu dw) wptr=%llu doorbell=+0x%llx\n", qi ? "gfx" : "compute",
           static_cast<unsigned long long>(in[0]), static_cast<unsigned long long>(in[1]),
           static_cast<unsigned long long>(in[4]), static_cast<unsigned long long>(in[3]));
     return kIOReturnSuccess;
@@ -943,11 +965,23 @@ IOReturn PhxBringup::adoptQueue(const uint64_t in[6]) {
 
 IOReturn PhxBringup::claimAccel() {
     if (!pci_ || !gpuReady()) return kIOReturnNotReady;
+    // Once per boot: a retried claim (the startup tool after a partial run, a second script) is a no-op that
+    // reports success, so a stale retry can neither re-run matching over a live accelerator nor flip the flag.
+    if (!OSCompareAndSwap(0, 1, &claimed_)) return kIOReturnSuccess;
     pci_->setProperty("nmxgpu-claimed", kOSBooleanTrue);
+    // registerService() is void in this SDK: whether matching actually ran is observed by the startup tool through
+    // the NMXAccel service and the kStartupClaimed bit, with a bounded deadline. A failed verification closes the
+    // boot rather than silently retrying the claim.
     pci_->registerService();
+    __atomic_or_fetch(&startupFlags_, kStartupClaimed, __ATOMIC_ACQ_REL);
+    publishStartup();
     IOLog("PhxBringup: GPU claimed for PhxAccel, matching re-run\n");
     return kIOReturnSuccess;
 }
+
+void PhxBringup::noteWaitTimeout(uint64_t seq, int32_t pid) { sched_.noteWaitTimeout(seq, pid); }
+
+bool PhxBringup::faultSnapshot(phx::sched::Fault *out) { return sched_.faultSnapshot(out); }
 
 void PhxBringup::schedKillWaves(uint32_t vmid, bool all) {
     phx::ip::Block *b = ipDev_.find(phx::ip::IdGfx);
@@ -1060,6 +1094,15 @@ void PhxBringup::refreshSysctls() {
     quads_[static_cast<uint32_t>(Var::VramUsedBytes)] = static_cast<int64_t>(telemetry_.vramUsedBytes());
     ints_[static_cast<uint32_t>(Var::GpuUtil)] = static_cast<int32_t>(telemetry_.cachedUtilPct());
     ints_[static_cast<uint32_t>(Var::GpuTs)] = sched_.tsEnable;
+    // PM readiness is a RANGE, not the state latch. The live build-36 acceptance measured state=1 with
+    // dpm_min=dpm_max=0 before GFX IMU (setup() ran before the PMFW had a valid DpmClocks table) and 800..2700
+    // after the first adoptQueue's hwInitAll re-ran setup(). Only the range makes the PM policy -- and a pre-login
+    // claim -- safe; the earlier temperature/power readings stay valid and are published above regardless.
+    if (pm.state == 1 && pm.dpmMin > 0 && pm.dpmMax > pm.dpmMin)
+        __atomic_or_fetch(&startupFlags_, kStartupPm, __ATOMIC_ACQ_REL);
+    if (!(__atomic_load_n(&startupFlags_, __ATOMIC_ACQUIRE) & kStartupFault) && sched_.faultValid())
+        __atomic_or_fetch(&startupFlags_, kStartupFault, __ATOMIC_ACQ_REL);
+    publishStartup();
 }
 
 // ---- IORegistry --------------------------------------------------------------------------------------------------
@@ -1069,6 +1112,20 @@ void PhxBringup::publishProps() {
     setProperty("phx-debug", debug_);
     setProperty("phx-fb-aper-phys", static_cast<unsigned long long>(fbAperPhys_), 64);
     setProperty("phx-fb-aper-len", static_cast<unsigned long long>(fbAperLen_), 64);
+    setProperty("phx-startup", static_cast<unsigned long long>(0), 32);
+}
+
+// The startup contract's observable sequence: kStartupService/ComputeQueue/GfxQueue/Pm/Claimed/Fault, OR-ed by
+// the phase that completes and published here. Monotonic per boot; a repeated call with no new bit writes nothing.
+void PhxBringup::publishStartup() {
+    if (!stateLock_) return;
+    phx_os_mutex_lock(stateLock_);
+    const UInt32 flags = __atomic_load_n(&startupFlags_, __ATOMIC_ACQUIRE);
+    if (flags != publishedStartup_) {
+        publishedStartup_ = flags;
+        setProperty("phx-startup", static_cast<unsigned long long>(flags), 32);
+    }
+    phx_os_mutex_unlock(stateLock_);
 }
 
 void PhxBringup::publishUmaProps() {
@@ -1131,6 +1188,23 @@ void PhxBringup::telemetrySnapshot(PhxGpuTelemetrySnapshot *out) {
     if (telemetryLock_) phx_os_mutex_lock(telemetryLock_);
     telemetry_.snapshot(*out, phx_os_time_ns(os_), vis, phx::mm::Budgets{}.gttCap);
     if (telemetryLock_) phx_os_mutex_unlock(telemetryLock_);
+}
+
+// The scheduler's first-fault capture runs under gpuLock (rank Gpu) and asks for the retained name here; the
+// telemetry lock is rank Telemetry, the documented ascending order. One bounded copy, no allocation.
+uint32_t PhxBringup::telemetryName(int32_t pid, char *out, uint32_t cap) {
+    if (!out || !cap) return 0;
+    out[0] = '\0';
+    if (!telemetryLock_) return 0;
+    char name[PHX_TELEMETRY_NAME_LEN] = {};
+    phx_os_mutex_lock(telemetryLock_);
+    const bool found = telemetry_.procName(pid, name);
+    phx_os_mutex_unlock(telemetryLock_);
+    if (!found) return 0;
+    uint32_t n = 0;
+    while (n + 1 < cap && name[n]) { out[n] = name[n]; n++; }
+    out[n] = '\0';
+    return n;
 }
 
 // ---- PhxAccel bridge: phxGpuTelemetry (invoked by PhxAccel on this service) ---------------------------------------

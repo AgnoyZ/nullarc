@@ -26,6 +26,8 @@ struct SchedHooks {
     uint64_t resets = 0, gpuTimeNs = 0, hwTime = 0, submits = 0;
     std::vector<uint64_t> lost;
     std::atomic<uint32_t> lockViolations{0};
+    int32_t namePid = 0;                 // the pid the fake telemetry knows...
+    char name[16] = {};                  // ... and the proc_name it returns for it
 };
 
 struct SchedFixture {
@@ -64,6 +66,15 @@ struct SchedFixture {
     }
     static void noteSubmit(void *cv, int32_t pid, uint64_t) { if (pid > 0) static_cast<Ctx *>(cv)->h->submits++; }
     static void lost(void *cv, uint64_t seq, int32_t) { static_cast<Ctx *>(cv)->h->lost.push_back(seq); }
+    // The first-fault capture's phone-a-friend: a bounded copy under gpuLock, as the shell's does.
+    static uint32_t procName(void *cv, int32_t pid, char *out, uint32_t cap) {
+        SchedHooks *h = static_cast<Ctx *>(cv)->h;
+        if (!out || !cap || pid <= 0 || pid != h->namePid) return 0;
+        uint32_t n = 0;
+        while (n + 1 < cap && h->name[n]) { out[n] = h->name[n]; n++; }
+        out[n] = '\0';
+        return n;
+    }
 
     void init(phx_os_ctx *os) {
         c = Ctx{os, &h, nullptr};
@@ -83,6 +94,7 @@ struct SchedFixture {
         sched::Ops ops{};
         ops.ctx = &c;
         ops.killWaves = kill; ops.softReset = reset; ops.gpuTime = gpuTime; ops.noteSubmit = noteSubmit; ops.lost = lost;
+        ops.procName = procName;
         return ops;
     }
     // context `ctx` gets a VM space (tables) and may submit
