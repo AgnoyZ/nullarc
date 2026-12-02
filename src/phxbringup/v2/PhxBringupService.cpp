@@ -801,11 +801,9 @@ void PhxBringup::vmidNoteSeq(uint32_t ctx, uint64_t seq) {
 
 uint32_t PhxBringup::spaceTablesUsed(uint32_t ctxHandle) {
     phx::vm::Space *s = space(ctxHandle);
-    if (!s) return 0;
-    phx_os_mutex_lock(gpuLock_);
-    const uint32_t used = s->used;
-    phx_os_mutex_unlock(gpuLock_);
-    return used;
+    // `used` is written by walk() under gpuLock with an atomic store; usedTables() is the acquire load a lock-free
+    // reader uses (RC4), so no lock is needed here.
+    return s ? s->usedTables() : 0;
 }
 phx::vm::Space *PhxBringup::space(uint32_t ctxHandle) {
     return (ctxHandle && ctxHandle <= phx::vm::kMaxCtx) ? &spaces_[ctxHandle - 1] : nullptr;
@@ -834,7 +832,11 @@ void PhxBringup::vmidFree(uint32_t ctxHandle, uint64_t lastSeq) {
     if (ctxHandle == 0 || ctxHandle > phx::vm::kMaxCtx) return;
     for (uint32_t i = 0; i < 2000 && gpuRetired() < lastSeq; i++) phx_os_sleep_us(os_, 1000);
     phx_os_mutex_lock(gpuLock_);
+    // RC2: the hardware VMID must be invalidated BEFORE its tables are cleared (release() drops c.hw, so it is
+    // captured first). The live vmidFree's vmFlushTlb(c.hw) is the same order.
+    const uint32_t hw = spaces_[ctxHandle - 1].hw;
     lender_.release(ctxHandle);
+    if (hw) (void)phx::vm::tlbFlush(os_, hw);
     spaces_[ctxHandle - 1].resetTables();
     phx_os_mutex_unlock(gpuLock_);
     phx_os_mutex_lock(stateLock_);
@@ -845,7 +847,14 @@ void PhxBringup::vmidFree(uint32_t ctxHandle, uint64_t lastSeq) {
 phx::Status PhxBringup::spacePrepare(uint32_t ctxHandle, uint64_t va, uint64_t bytes) {
     phx::vm::Space *s = space(ctxHandle);
     if (!s || !s->busy) return phx::Status::NoResources;
-    return s->prepareRange(va & phx::vm::kVaMask, bytes);
+    // RC4: walk() advances `used` under gpuLock_, so the reservation computation must not read it lock-free.
+    // Snapshot it under gpuLock_, then reserve from the snapshot: prepareRange's allocation stays outside every
+    // mutex (phx_os_mem_alloc may sleep), and a concurrent walk can only make the reservation conservative --
+    // if it uses more tables than the snapshot covered, that walk answers NoResources, never corruption.
+    phx_os_mutex_lock(gpuLock_);
+    const uint32_t usedNow = s->usedTables();
+    phx_os_mutex_unlock(gpuLock_);
+    return s->prepareRange(va & phx::vm::kVaMask, bytes, usedNow);
 }
 
 bool PhxBringup::mapSys(uint32_t ctx, uint64_t va, phx_os_mem *mem, uint64_t off, uint64_t size) {
@@ -853,6 +862,9 @@ bool PhxBringup::mapSys(uint32_t ctx, uint64_t va, phx_os_mem *mem, uint64_t off
     if (!s || !s->busy || !mem) return false;
     phx_os_mutex_lock(gpuLock_);
     const phx::Status r = s->mapPages(va, mem, off, size, phx::vm::kSysPage);
+    // RC2: a bound context's translations are stale the moment a PTE changes; flush unconditionally (also on the
+    // rollback path of a failed map). The live vmMap does exactly this under the same lock.
+    if (s->hw) (void)phx::vm::tlbFlush(os_, s->hw);
     phx_os_mutex_unlock(gpuLock_);
     return r == phx::Status::Ok;
 }
@@ -871,6 +883,7 @@ bool PhxBringup::mapUma(uint32_t ctx, uint64_t va, uint64_t ownerId, uint32_t sl
     V2UmaEnc e{&uma_, ownerId, slot, serial, executable};
     phx_os_mutex_lock(gpuLock_);
     const phx::Status r = s->mapEncoded(va, off, size, &v2UmaEncodePage, &e);
+    if (s->hw) (void)phx::vm::tlbFlush(os_, s->hw);   // RC2, as mapSys
     phx_os_mutex_unlock(gpuLock_);
     return r == phx::Status::Ok;
 }
@@ -880,6 +893,7 @@ bool PhxBringup::unmapRange(uint32_t ctx, uint64_t va, uint64_t size) {
     if (!s || !s->busy) return false;
     phx_os_mutex_lock(gpuLock_);
     const phx::Status r = s->unmap(va, size);
+    if (s->hw) (void)phx::vm::tlbFlush(os_, s->hw);   // RC2, as mapSys
     phx_os_mutex_unlock(gpuLock_);
     return r == phx::Status::Ok;
 }

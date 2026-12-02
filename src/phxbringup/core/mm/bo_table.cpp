@@ -321,6 +321,11 @@ Status BoTable::map(uint32_t userspaceHandle, uint64_t vaCanon, uint64_t off, ui
     if (off + size > b->size) { unlock(); return Status::BadArgument; }
 
     if (op == kVaOpMap) {
+        // RC3, the core-side guarantee: a MAP with a GPU that is not ready cannot be recorded. The record is what
+        // ibCovered() consults, so recording one with no page tables behind it (vmid 0, prepare skipped) would
+        // later vouch for an unmapped range and the CP would stall on it. The shell refuses earlier; this makes
+        // the invariant true for every caller of BoTable.
+        if (gpu_ && !gpu_->gpuReady()) { unlock(); return Status::NotReady; }
         int freei = -1;
         for (uint32_t i = 0; i < kMaxMaps; i++) {
             if (!maps_[i].used) {

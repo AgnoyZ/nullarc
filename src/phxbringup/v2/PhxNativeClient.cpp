@@ -290,16 +290,30 @@ IOReturn IOAccelPhxNativeClient::doGemVa(IOExternalMethodArguments *a) {
     if (v->operation == PHX_AMDGPU_VA_OP_CLEAR || v->operation == PHX_AMDGPU_VA_OP_REPLACE) return kIOReturnUnsupported;
     if (v->operation != PHX_AMDGPU_VA_OP_MAP && v->operation != PHX_AMDGPU_VA_OP_UNMAP) return kIOReturnBadArgument;
     if (!vaCanonical(v->va_address)) return kIOReturnBadArgument;
-    // Prepare the page-table budget before the walk and with no mutex held: prepareRange may allocate, and an
-    // allocation under the client lock is exactly what the os_iface contract forbids.
-    if (v->operation == PHX_AMDGPU_VA_OP_MAP && owner_->gpuReady()) {
-        // No silent fall-through to table_.map with vmid == 0 (that would record a map the GPU cannot see).
-        if (!ensureVmid()) return kIOReturnNoResources;
-        const phx::Status pr = prepareSpace(v->va_address & phx::vm::kVaMask, v->map_size);
-        if (pr != phx::Status::Ok) return statusToIor(pr);
+    // RC3: a MAP is refused while the GPU is not ready. The old code skipped ensureVmid/prepareSpace and still
+    // fell through to table_.map, recording a VA range with vmid_ == 0 -- no page tables behind it, yet
+    // ibCovered() then vouched for the range on a later submit. The live doGemVa has the same hole (it records
+    // maps[] and skips vmMap); the v2 shell refuses instead of keeping a mapping the GPU cannot see.
+    if (v->operation == PHX_AMDGPU_VA_OP_MAP && !owner_->gpuReady()) return kIOReturnNotReady;
+    // Serialize the whole page-table mutation of this client (prepare + map/unmap walk), not only the prepare:
+    // prepareRange allocates with no mutex held, and a second doGemVa thread walking the same Space would race
+    // the chunk/reserved publication (RC4).
+    if (!beginGemVa()) return kIOReturnNoResources;
+    IOReturn ret = kIOReturnSuccess;
+    if (v->operation == PHX_AMDGPU_VA_OP_MAP) {
+        if (!ensureVmid()) {
+            ret = kIOReturnNoResources;
+        } else {
+            const phx::Status pr = owner_->spacePrepare(vmid_, v->va_address & phx::vm::kVaMask, v->map_size);
+            ret = pr == phx::Status::Ok
+                      ? statusToIor(table_.map(v->handle, v->va_address, v->offset_in_bo, v->map_size, v->flags, v->operation))
+                      : statusToIor(pr);
+        }
+    } else {
+        ret = statusToIor(table_.map(v->handle, v->va_address, v->offset_in_bo, v->map_size, v->flags, v->operation));
     }
-    const phx::Status r = table_.map(v->handle, v->va_address, v->offset_in_bo, v->map_size, v->flags, v->operation);
-    return statusToIor(r);
+    endGemVa();
+    return ret;
 }
 
 IOReturn IOAccelPhxNativeClient::doCtx(IOExternalMethodArguments *a) {
@@ -461,11 +475,13 @@ void IOAccelPhxNativeClient::flushBos() {
     if (bytes) owner_->noteFlushBytes(bytes);
 }
 
-// prepareRange allocates page-table chunks (phx_os_mem_alloc may sleep), so it must run with NO lock held. The
+// prepareRange allocates page-table chunks (phx_os_mem_alloc may sleep), so it must run with NO mutex held. The
 // per-client flag + mutex serializes two doGemVa threads of one process without holding the lock across the
-// allocation: the winner sets `preparing_`, drops the lock, allocates, re-takes the lock and wakes waiters.
-phx::Status IOAccelPhxNativeClient::prepareSpace(uint64_t va, uint64_t bytes) {
-    if (!prepareLock_) return owner_->spacePrepare(vmid_, va, bytes);
+// allocation: the winner sets `preparing_`, drops the lock, prepares and walks the tables, then clears the flag
+// and wakes the waiters. The gate spans the map itself too, so the prepare's chunk/reserved publication cannot
+// race another thread's walk of the same Space.
+bool IOAccelPhxNativeClient::beginGemVa() {
+    if (!prepareLock_) return true;
     static const uintptr_t kPrepEvent = 0x50524550u;   // 'PREP'
     phx_os_mutex_lock(prepareLock_);
     while (__atomic_load_n(&preparing_, __ATOMIC_ACQUIRE) != 0) {
@@ -475,10 +491,14 @@ phx::Status IOAccelPhxNativeClient::prepareSpace(uint64_t va, uint64_t bytes) {
     }
     __atomic_store_n(&preparing_, 1, __ATOMIC_RELEASE);
     phx_os_mutex_unlock(prepareLock_);
-    const phx::Status r = owner_->spacePrepare(vmid_, va, bytes);
+    return true;
+}
+
+void IOAccelPhxNativeClient::endGemVa() {
+    if (!prepareLock_) return;
+    static const uintptr_t kPrepEvent = 0x50524550u;   // 'PREP'
     phx_os_mutex_lock(prepareLock_);
     __atomic_store_n(&preparing_, 0, __ATOMIC_RELEASE);
     phx_os_mutex_wake(prepareLock_, reinterpret_cast<void *>(kPrepEvent));
     phx_os_mutex_unlock(prepareLock_);
-    return r;
 }

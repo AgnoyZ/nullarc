@@ -129,7 +129,12 @@ struct Space {
     // prepare() for a known range: reserves exactly the tables its walk can create (the shared directories plus
     // one leaf table per 2 MiB window), so a large contiguous mapping does not reserve the 4-tables-a-page worst
     // case and fail against kMaxTables. Same contract as prepare(): NO mutex held, may block, may fail.
-    Status prepareRange(uint64_t va, uint64_t bytes);
+    // `usedNow` is the caller's snapshot of `used` taken under the lock that serializes walk() (gpuLock_): this
+    // function never reads the live counter, so a concurrent walk cannot race the reservation (RC4).
+    Status prepareRange(uint64_t va, uint64_t bytes, uint32_t usedNow);
+    // The table count, for a lock-free reader that needs a snapshot: walk() writes `used` under gpuLock_, so a
+    // reader must either hold that lock or use this acquire load.
+    uint32_t usedTables() const { return __atomic_load_n(&used, __ATOMIC_ACQUIRE); }
     // How many more 4 KiB pages this context can still map (worst case) without another prepare().
     uint32_t capacityPages() const;
 

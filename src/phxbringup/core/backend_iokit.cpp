@@ -271,6 +271,9 @@ extern "C" int phx_os_mem_import(phx_os_ctx *c, uint64_t user_va, uint64_t bytes
 // ---- 8-9 cache maintenance (the live kext's sequences, verbatim) -------------------------------------------
 extern "C" int phx_os_cache_maint(phx_os_ctx *c, int op, const void *kva, uint64_t bytes) {
     if (op != PHX_OS_CACHE_WC_DRAIN && !kva) return 1;   // WC_DRAIN is a hdpFlush(): it names no range
+    // A ranged flush with a zero length executes no clflush and used to be a silent success: that is exactly
+    // the live 6CDF4F65 RC1 (0 clflush over a 64 MiB map). Refuse it in the hardware backend too.
+    if ((op == PHX_OS_CACHE_FLUSH_LINE || op == PHX_OS_CACHE_WB_INV) && bytes == 0) return 1;
     const uint8_t *p = static_cast<const uint8_t *>(kva);
     switch (op) {
     case PHX_OS_CACHE_FLUSH_LINE:
