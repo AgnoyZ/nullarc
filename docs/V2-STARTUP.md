@@ -225,7 +225,7 @@ Exit codes: 0 started / ready-unclaimed / observed / pm-ready / already-started;
 ```
 make test-core                      # 18 core tests, ASan+UBSan (includes test_fault_capture, test_watchdog)
 make test-core-tsan                 # 6 TSan tests, including tsan_fault_churn (publication race)
-python3 -B tests/test_phx_v2_startup.py -v          # 43 tests, pseudo-environment + real LiveIO adapter
+python3 -B tests/test_phx_v2_startup.py -v          # 44 tests, pseudo-environment + real LiveIO adapter
 python3 -B tests/test_v2_startup_stage.py -v        # configs, install map, protected scripts, package
 python3 -B tests/test_upstream34_layout.py -v
 make check-arch KERNEL_SDK=<MacKernelSDK>

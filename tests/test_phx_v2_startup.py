@@ -64,7 +64,7 @@ class FakeIO:
                  bringup_output=ADOPTED, queues_on_bringup=True, claim_rc=0, claim_visible=False,
                  claim_visible_after_claim=True, service_after=0, boot_args=BOOT_ARGS, dt_hidpi=None,
                  fault=None, sysctl_value=0, sysctl_after=0, claim_window=None, window_after=0,
-                 drop_contract_at_call=None):
+                 drop_contract_at_call=None, drop_contract_on_claim=False):
         self.boot = boot
         self.build = build
         self.stage = stage
@@ -89,6 +89,7 @@ class FakeIO:
         self.window_value = claim_window
         self.window_after = window_after
         self.drop_contract_at_call = drop_contract_at_call
+        self.drop_contract_on_claim = drop_contract_on_claim
         self.service_calls = 0
         self.bits_calls = 0
         self.sysctl_calls = 0
@@ -163,6 +164,8 @@ class FakeIO:
     def claim(self):
         self.claim_calls += 1
         if self.claim_rc == 0:
+            if self.drop_contract_on_claim:
+                self._bits = None
             if self.claim_visible_after_claim:
                 self.claim_visible = True
             if self._bits is not None:
@@ -348,6 +351,13 @@ class StartupTest(unittest.TestCase):
         self.assertEqual("failed", result["status"], result)
         self.assertEqual("startup-contract-disappeared", result["reason"])
         self.assertEqual(0, io.claim_calls)
+
+    def test_contract_disappearing_at_claim_refuses(self):
+        io = FakeIO(drop_contract_on_claim=True)
+        result, _ = self.run_startup(io)
+        self.assertEqual("failed", result["status"], result)
+        self.assertEqual("startup-contract-disappeared", result["reason"])
+        self.assertEqual(1, io.claim_calls)
 
     def test_queue_bit_lost_during_pm_refuses(self):
         class LoseGfx(FakeIO):
