@@ -15,6 +15,14 @@ static Status resume(void *)    { return Status::Ok; }
 static bool   isIdle(void *)    { return true; }
 static Status hwFini(void *)    { return Status::Ok; }
 
+// The Device requires non-null state for every block; SDMA's ops above do not read it. A stable object of its own
+// keeps the slot honest without inventing state the block does not need.
+static uint32_t gSdmaState;
+
+void sdma6Bind(void **ctxOut) {
+    if (ctxOut) *ctxOut = &gSdmaState;
+}
+
 Ops sdma6Ops() {
     Ops o{};
     o.early_init = earlyInit; o.hw_init = hwInit; o.suspend = suspend; o.resume = resume;

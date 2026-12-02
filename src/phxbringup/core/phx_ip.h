@@ -163,6 +163,9 @@ bool psp13TosUp();
 void vcn4Bind(Device *dev, uint32_t instance, void **ctxOut);
 void mes11Bind(const volatile uint32_t *wb, volatile uint32_t *rptr, void **ctxOut);   // the firmware ring's wptr / rptr
 void dcn314Bind(void **ctxOut);
+// SDMA's lifecycle ops ignore their context, but Device::init requires every block to carry non-null state (a null
+// ctx is refused with NoResources BEFORE any traversal). The block hands out a stable address for that slot.
+void sdma6Bind(void **ctxOut);
 
 // ---- SMU 13.0.4: the PM policy's knobs and what it reports (the debug.phx_pm_* of the live kext) ----------------
 struct PmConfig {
@@ -174,6 +177,19 @@ struct PmConfig {
     int cg      = 0;      // 1: GFX clock gating on
     int periodMs = 100;   // the tick
 };
+// ---- the one production binding of the 780M's seven blocks --------------------------------------------------------
+// Device::init refuses a block whose ctx is null. Keeping the block list here -- next to the table that registers the
+// blocks -- means a shell cannot silently omit one: the earlier v2 shell bound six of seven (SDMA missing), so
+// init answered NoResources before start() could publish the service. The shell supplies only what it alone knows.
+struct BindParams {
+    phx_os_ctx *os = nullptr;
+    phx_os_mutex *rlcLock = nullptr;
+    const sched::Aperture *aperture = nullptr;
+    uint64_t mcBase = 0;
+    PmConfig pm{};
+};
+Status bind780m(Device *dev, const BindParams &p);
+
 struct PmState {
     int      state = 0;       // 1 running; -1 DriverIf mismatch, -2 table page not ours, -3 mailbox, -4 metrics
     int      dpmMin = 0, dpmMax = 0;   // the GFX range the PMFW allows (MHz)

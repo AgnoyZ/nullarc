@@ -12,7 +12,9 @@
 //      no PowerDownVcn (0x06) on suspend until something explicitly powers it;
 //   7. Gfx11::soft_reset is the kill-all under rlcLock: the live register sequence, and nothing else moved;
 //   8. a soft reset walks the Ready blocks forward and marks each one reset; suspend skips non-Ready blocks;
-//   9. init refuses a block the shell left without state (NoResources), and frees the locks.
+//   9. init refuses a block the shell left without state (NoResources), and frees the locks;
+//  10. the production binder (what the v2 shell calls) binds all seven blocks -- SDMA included -- so init succeeds
+//      and both traversals run. The shell's own six-block copy is what made Device::init refuse the device.
 #include "os_sim_harness.h"
 #include "phx_ip.h"
 
@@ -136,6 +138,17 @@ struct IpDev {
         ip::psp13Bind(d->os, &b[6].ctx);
         return Status::Ok;
     }
+    // What the production v2 shell calls: core's one binding of the table's seven blocks.
+    static Status productionBind(ip::Device *dev, void *cv) {
+        IpDev *d = static_cast<IpDev *>(cv);
+        ip::BindParams p{};
+        p.os = d->os;
+        p.rlcLock = dev->rlcLock;
+        p.aperture = &d->aper;
+        p.mcBase = 0x8000000000ull;
+        p.pm.periodMs = 0;
+        return ip::bind780m(dev, p);
+    }
     // ---- the register spies: RLC safe mode, SQ_CMD, the PSP's TOS flag -----------------------------------------
     // one read hook per hooked register (the hook carries the user pointer, not the register)
     static uint32_t readTos(void *cv) { return static_cast<IpDev *>(cv)->log.tosReady ? 0x80000000u : 0u; }
@@ -149,7 +162,7 @@ struct IpDev {
         IpDev *d = static_cast<IpDev *>(cv);
         d->log.sqCmd = val; d->log.sqCmds.push_back(val); d->log.add("reg", "sq-cmd");
     }
-    void init(bool tos = true) {
+    void init(bool tos = true, bool production = false) {
         struct phx_os_pci_info info{};
         info.bar5_len = 256ull << 20;
         os = phx_os_ctx_create(&info);
@@ -164,7 +177,7 @@ struct IpDev {
         aper = sched::Aperture{fb.data(), fb.size(), db.data(), db.size()};
         log.tosReady = tos;
         unspy();
-        CHECK_EQ(dev.init(os, this, smuMessage, bind, this), Status::Ok);
+        CHECK_EQ(dev.init(os, this, smuMessage, production ? productionBind : bind, this), Status::Ok);
         // wrap every block's Ops in the spy
         static const char *names[8] = {"gfx", "mes", "sdma", "dcn", "vcn", "smu", "psp"};
         for (uint32_t i = 0; i < dev.count; i++) {
@@ -421,6 +434,22 @@ int main() {
         phx_os_sim_leaks(d.os, &objs, &bytes);
         CHECK_EQ(objs, 0u); CHECK_EQ(bytes, 0ull);
         phx_os_ctx_destroy(d.os);
+    }
+
+    // ---- 10. the production binder: seven blocks, SDMA included, the device accepts it --------------------------
+    {
+        IpDev d;
+        d.init(true, true);
+        CHECK_EQ(d.dev.count, 7u);
+        // every block carries state: Device::init would have returned NoResources otherwise
+        for (uint32_t i = 0; i < d.dev.count; i++) CHECK(d.dev.blocks[i].ctx != nullptr);
+        const ip::Block *sdma = d.dev.find(ip::IdSdma);
+        CHECK(sdma && sdma->ctx);
+        // the binder alone is enough for the traversals: nothing is left for the shell to fill in
+        CHECK_EQ(d.dev.earlyInitAll(), Status::Ok);
+        CHECK_EQ(d.dev.hwInitAll(), Status::Ok);
+        for (uint32_t i = 0; i < d.dev.count; i++) CHECK_EQ(static_cast<int>(d.dev.blocks[i].state), static_cast<int>(ip::State::Ready));
+        d.destroy();
     }
 
     printf("test_ip_lifecycle: OK\n");
