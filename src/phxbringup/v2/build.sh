@@ -16,10 +16,12 @@ OBJ="$ROOT/build/v2-private/obj"
 rm -rf "$ROOT/build/v2-private"
 mkdir -p "$OUT/Contents/MacOS" "$OBJ"
 
-# The kernel flags build34 lives by, plus the frame cap the audit (K1) checks.
+# The kernel flags build34 lives by, plus the frame cap the audit (K1) checks. -fno-strict-aliasing is XNU/Linux
+# kernel build hygiene, defence in depth: ip/smu13.cpp's transfer() is TBAA-clean by construction and the -O2
+# test_smu13_dpm gate proves it with strict aliasing enabled.
 CFLAGS="-arch x86_64 -mmacosx-version-min=11.0 -mkernel -fno-builtin -fno-common -nostdinc
   -I$MKSDK/Headers -I$ROOT -I$ROOT/core -I$HERE -DKERNEL -DKERNEL_PRIVATE -DDRIVER_PRIVATE -DAPPLE -DNeXT -Os
-  -Wall -Wextra -Werror -Wframe-larger-than=1024 -Werror=atomic-memory-ordering"
+  -fno-strict-aliasing -Wall -Wextra -Werror -Wframe-larger-than=1024 -Werror=atomic-memory-ordering"
 CXXFLAGS="$CFLAGS -std=c++17 -fapple-kext -fno-rtti -fno-exceptions"
 
 echo "CC  kmod_info.c"

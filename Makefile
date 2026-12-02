@@ -630,7 +630,7 @@ CORE_SIM       := $(CORE_DIR)/backend_sim.cpp $(wildcard $(CORE_DIR)/mm/*.cpp) \
 CORE_UNIT_TESTS := test_os_iface_sim test_bo_table test_uma_pool test_zombie_retire \
                    test_s4_save_restore test_budgets test_lock_order test_pinned_parity test_gpuvm \
                    test_submit_golden test_watchdog test_softreset test_ip_lifecycle test_pm_gate \
-                   test_v2_abi_parity test_smu13_dpm
+                   test_v2_abi_parity test_smu13_dpm test_smu13_dpm_san
 CORE_TSAN_TESTS := tsan_bo_churn tsan_uma_churn tsan_sched_vm_churn tsan_pm_gate_churn
 
 # G6: the pinned driver's doBoCreate / doBoFree / doGemVa, sliced verbatim from the UMA-STAGED source (what the
@@ -656,6 +656,19 @@ $(CORE_BIN_DIR)/test_pinned_parity: tests/core/test_pinned_parity.cpp $(CORE_SIM
 
 CORE_TEST_DEPS := $(CORE_SIM) $(wildcard tests/core/*.h) $(wildcard $(CORE_DIR)/*.h) $(wildcard $(CORE_DIR)/mm/*.h)
 
+# The strict-aliasing regression (live 6CDF4F65): built at -O2 with the compiler's default -fstrict-aliasing and
+# deliberately WITHOUT the kernel's -fno-strict-aliasing, so a transfer() that stores through `uint32_t *` into
+# SmuMetrics_t constant-folds its uint16_t fields to the zero from `Metrics m{}` and this test fails. It is the same
+# optimizer decision the live -Os kext made; -O2 makes it deterministic on the host toolchain.
+# No sanitizer here, on purpose: ASan/UBSan instrumentation suppresses that TBAA decision (verified: the old
+# type-punning transfer passes under both and fails only clean), and the gate exists to see the optimizer's choice.
+# test_smu13_dpm_san below builds the same source WITH ASan+UBSan for memory-safety coverage.
+$(CORE_BIN_DIR)/test_smu13_dpm: tests/core/test_smu13_dpm.cpp $(CORE_TEST_DEPS) | $(CORE_BIN_DIR)
+	$(CXX) $(CORE_CXXFLAGS) -O2 -fstrict-aliasing -g $< $(CORE_SIM) -lpthread -o $@
+
+$(CORE_BIN_DIR)/test_smu13_dpm_san: tests/core/test_smu13_dpm.cpp $(CORE_TEST_DEPS) | $(CORE_BIN_DIR)
+	$(CXX) $(CORE_CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all -O2 -fstrict-aliasing -g $< $(CORE_SIM) -lpthread -o $@
+
 $(CORE_BIN_DIR)/test_%: tests/core/test_%.cpp $(CORE_TEST_DEPS) | $(CORE_BIN_DIR)
 	$(CXX) $(CORE_CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all -O1 -g $< $(CORE_SIM) -lpthread -o $@
 
@@ -673,7 +686,7 @@ check-arch:
 .PHONY: test-core
 test-core: $(addprefix $(CORE_BIN_DIR)/,$(CORE_UNIT_TESTS))
 	@for t in $(CORE_UNIT_TESTS); do ASAN_OPTIONS=detect_leaks=0 $(CORE_BIN_DIR)/$$t || exit 1; done
-	@echo "test-core: OK ($(words $(CORE_UNIT_TESTS)) tests, ASan + UBSan)"
+	@echo "test-core: OK ($(words $(CORE_UNIT_TESTS)) tests, ASan + UBSan; test_smu13_dpm is the -O2 TBAA gate)"
 
 .PHONY: test-core-tsan
 test-core-tsan: $(addprefix $(CORE_BIN_DIR)/,$(CORE_TSAN_TESTS))
@@ -683,14 +696,16 @@ test-core-tsan: $(addprefix $(CORE_BIN_DIR)/,$(CORE_TSAN_TESTS))
 # G4: build.sh's kernel flags plus the core's frame cap, then a real kext link and the undefined-symbol audit.
 # Every translation unit of core/{backend_iokit,mm,vm,sched,ip}: the pure layers in dependency order, the one
 # backend last. (backend_iokit.cpp is the only file here that includes an OS header.)
+# -fno-strict-aliasing is XNU/Linux kernel build hygiene, defence in depth: the typed table copies in the core are
+# TBAA-clean by construction and the -O2 test_smu13_dpm gate proves it with strict aliasing enabled.
 CORE_KERNEL_SRCS := $(sort $(wildcard $(CORE_DIR)/mm/*.cpp) $(wildcard $(CORE_DIR)/vm/*.cpp) \
                            $(wildcard $(CORE_DIR)/sched/*.cpp) $(wildcard $(CORE_DIR)/ip/*.cpp)) $(CORE_DIR)/backend_iokit.cpp
 CORE_KERNEL_OBJS := $(CORE_KERNEL_SRCS)
 CORE_KEXT_DIR    := build/core-kext
 CORE_KEXT_CXXFLAGS := -arch x86_64 -mmacosx-version-min=11.0 -mkernel -fno-builtin -fno-common -nostdinc \
     -I$(KERNEL_SDK)/Headers -I$(CORE_DIR) -DKERNEL -DKERNEL_PRIVATE -DDRIVER_PRIVATE -DAPPLE -DNeXT -Os \
-    -Wall -std=c++17 -fapple-kext -fno-rtti -fno-exceptions -Wextra -Werror -Wframe-larger-than=1024 \
-    -Werror=atomic-memory-ordering
+    -Wall -std=c++17 -fapple-kext -fno-rtti -fno-exceptions -fno-strict-aliasing -Wextra -Werror \
+    -Wframe-larger-than=1024 -Werror=atomic-memory-ordering
 
 .PHONY: kext-v2-compile
 kext-v2-compile:

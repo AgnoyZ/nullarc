@@ -94,8 +94,16 @@ static bool send(Smu &s, uint32_t msg, uint32_t arg, uint32_t *resp = nullptr, u
 static Status transfer(Smu &s, uint32_t tableId, void *out, uint32_t len) {
     if (!send(s, kMsgTransferTableSmu2Dram, tableId)) return Status::Faulted;
     const volatile uint32_t *src = reinterpret_cast<const volatile uint32_t *>(s.aper->fb + kSmuTableVramOff);
-    uint32_t *dst = static_cast<uint32_t *>(out);
-    for (uint32_t i = 0; i < len / 4; i++) dst[i] = src[i];
+    uint8_t *dst = static_cast<uint8_t *>(out);
+    // The destination is a caller's object -- SmuMetrics_t is 15 uint16_t fields and a few uint32_t ones. A store
+    // through `uint32_t *` is not allowed to alias a uint16_t member under C++ strict aliasing, and Clang's TBAA
+    // does exactly that: at -O2/-Os it deleted every uint16_t load in step() and wrote the zero from `Metrics m{}`
+    // (live 6CDF4F65, __ZN3phx2ipL4stepERNS0_3SmuE: `xorl %eax, %eax; movq %rax, 0x64(%rbx)..`). Copying the
+    // dword through a `uint8_t *` + memcpy is the C++17-blessed way to make bytes land in an object of any type.
+    for (uint32_t i = 0; i < len / 4; i++) {
+        const uint32_t w = src[i];
+        __builtin_memcpy(dst + i * 4, &w, 4);
+    }
     return Status::Ok;
 }
 
