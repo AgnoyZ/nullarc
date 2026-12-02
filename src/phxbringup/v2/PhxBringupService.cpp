@@ -652,8 +652,14 @@ IOReturn PhxBringup::pspRunCmd(uint32_t cmdId, const uint32_t *unionWords, uint3
     frame.fence_value = fence;
     volatile uint32_t *slotp = reinterpret_cast<volatile uint32_t *>(base + ringOff_ +
                                                                      static_cast<uint64_t>(slot) * PHX_PSP_GFX_FRAME_SIZE);
-    const uint32_t *src = reinterpret_cast<const uint32_t *>(&frame);
-    for (uint32_t i = 0; i < PHX_PSP_GFX_FRAME_SIZE / 4; i++) slotp[i] = src[i];
+    // PhxGfxRbFrame is a packed object with uint8_t members: reading it through `const uint32_t *` is the same
+    // strict-aliasing hazard the SMU transfer() had. Go through bytes + memcpy, one dword at a time.
+    const uint8_t *src = reinterpret_cast<const uint8_t *>(&frame);
+    for (uint32_t i = 0; i < PHX_PSP_GFX_FRAME_SIZE / 4; i++) {
+        uint32_t w;
+        memcpy(&w, src + i * 4, 4);
+        slotp[i] = w;
+    }
 
     __asm__ __volatile__("sfence" ::: "memory");
     hdpFlush();

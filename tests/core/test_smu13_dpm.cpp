@@ -1,21 +1,28 @@
 // SPDX-License-Identifier: MIT
-// test_smu13_dpm.cpp — the Smu13 PM block's DpmClocks_t field width and the clock policy it feeds.
+// test_smu13_dpm.cpp — the Smu13 PM block's DpmClocks_t field width, the clock policy it feeds, and the
+// strict-aliasing regression that the live 6CDF4F65 telemetry proved.
 //
-// The live 6CDF4F65 defect: smu13.cpp read DpmClocks_t as an array of uint16_t (MinGfxClk at +296, MaxGfxClk at
-// +298). The firmware's DpmClocks_t is an array of uint32_t (tools/upstream34_layout/smu_pm.py:81-83, 437-444):
-// MinGfxClk at +296, MaxGfxClk at +300. On little-endian x86_64 the uint16 read at +298 is the HIGH half of
-// MinGfxClk -- 0 for every real clock -- so `lo < hi` (800 < 0) was false and dpmMin/dpmMax stayed 0, which is
-// why clockPolicy() returned early on live 6CDF4F65 (phx_pm_dpm_min = phx_pm_dpm_max = 0).
-//
-// The fixture writes the exact bytes the PMFW writes: 800 = 0x00000320 at +296 (so +298..+299 are 0x00 0x00) and
-// 2700 = 0x00000A8C at +300. A uint16 implementation cannot pass section 1: it would fail the range check.
+// Section 1 is the live 6CDF4F65 DpmClocks_t defect: smu13.cpp read the table as an array of uint16_t (MinGfxClk at
+// +296, MaxGfxClk at +298). The firmware's DpmClocks_t is an array of uint32_t (tools/upstream34_layout/smu_pm.py:
+// 81-83, 437-444): MinGfxClk at +296, MaxGfxClk at +300. On little-endian x86_64 the uint16 read at +298 is the
+// HIGH half of MinGfxClk -- 0 for every real clock -- so `lo < hi` (800 < 0) was false and dpmMin/dpmMax stayed 0,
+// which is why clockPolicy() returned early on live 6CDF4F65 (phx_pm_dpm_min = phx_pm_dpm_max = 0).
 //
 // Section 2 drives the policy the range feeds: mode 1 (live AUTO) sends HardMinGfxClk(800) and SoftMaxGfxClk(2700);
 // mode 2 (the governor) sends HardMinGfxClk(800) and a SoftMaxGfxClk at or below the PMFW ceiling (2700), then
 // lowers only the SoftMax on a quiet tick (floor unchanged, one message).
+//
+// Section 5 is the second live 6CDF4F65 defect: transfer() copied SmuMetrics_t through `uint32_t *dst`. Under
+// Clang -O2/-Os strict aliasing a uint32_t store cannot alias a uint16_t member, so the compiler deleted every
+// uint16_t load in step() and wrote the zero from `Metrics m{}` (otool -tV: xorl %eax, %eax; movq %rax,
+// 0x64(%rbx)...), while ApuPower (a uint32_t) survived. The fixture fills EVERY SmuMetrics_t field with a distinct
+// non-zero value and section 5 asserts every published PmState field exactly; the Makefile compiles THIS test at
+// -O2 with -fstrict-aliasing on purpose. A type-punning transfer() fails it; the memcpy one passes.
 #include "os_sim_harness.h"
 #include "phx_ip.h"
 
+#include <cstddef>
+#include <cstring>
 #include <utility>
 #include <vector>
 
@@ -28,6 +35,43 @@ constexpr uint32_t kMsgTransferTableSmu2Dram = 0x0Fu;
 constexpr uint32_t kMsgSetSoftMaxGfxClk = 0x1Bu;
 constexpr uint32_t kMsgSetHardMinGfxClk = 0x1Cu;
 
+// SmuMetrics_t of smu13_driver_if_v13_0_4.h (DriverIf 8), byte for byte. A mirror, so the fixture can write each
+// field at its real offset; the static_asserts are the ABI (the same ones smu13.cpp pins).
+struct Metrics {
+    uint16_t GfxclkFrequency, SocclkFrequency, VclkFrequency, DclkFrequency, MemclkFrequency, spare;
+    uint16_t GfxActivity, UvdActivity;
+    uint16_t Voltage[2], Current[2], Power[2];
+    uint16_t CoreFrequency[8], CorePower[8], CoreTemperature[8];
+    uint16_t L3Frequency, L3Temperature;
+    uint16_t GfxTemperature, SocTemperature, ThrottlerStatus;
+    uint16_t CurrentSocketPower, StapmOpnLimit, StapmCurrentLimit;
+    uint32_t ApuPower, dGpuPower;
+    uint16_t VddTdcValue, SocTdcValue, VddEdcValue, SocEdcValue;
+    uint16_t InfrastructureCpuMaxFreq, InfrastructureGfxMaxFreq;
+    uint16_t SkinTemp, DeviceState, CurTemp, FilterAlphaValue;
+    uint16_t AverageGfxclkFrequency, AverageFclkFrequency, AverageGfxActivity, AverageSocclkFrequency;
+    uint16_t AverageVclkFrequency, AverageVcnActivity, AverageDRAMReads, AverageDRAMWrites;
+    uint16_t AverageSocketPower, AverageCorePower;
+    uint16_t AverageCoreC0Residency[8];
+    uint32_t MetricsCounter;
+};
+static_assert(sizeof(Metrics) == 160, "SmuMetrics_t is 160 bytes");
+static_assert(offsetof(Metrics, ApuPower) == 92, "ApuPower at 92");
+static_assert(offsetof(Metrics, AverageGfxclkFrequency) == 120, "averages at 120");
+static_assert(offsetof(Metrics, AverageCoreC0Residency) == 140, "C0 at 140");
+static_assert(offsetof(Metrics, MetricsCounter) == 156, "MetricsCounter at 156");
+
+// Every value the fixture puts in the table, named once: a field the compiler folds to 0 (or reads at the wrong
+// offset) cannot equal these. All non-zero.
+constexpr uint16_t kGfxclk = 1234, kSocclk = 567, kMemclk = 937;
+constexpr uint16_t kGfxTemp = 4262, kSocTemp = 3911;      // centi-C: 42.62 / 39.11
+constexpr uint16_t kThrottler = 7;
+constexpr uint16_t kSocketMw = 25587, kSocketMwAvg = 24001, kCoreMwAvg = 8765;
+constexpr uint16_t kVddMw = 18989, kSocMw = 4321;
+constexpr uint32_t kApuMw = 26244;
+constexpr uint16_t kAvgGfxclk = 1188, kAvgFclk = 1777, kAvgGfxActivity = 3800;
+constexpr uint16_t kC0[8] = {10, 20, 30, 40, 50, 60, 70, 80};   // mean 45
+
 struct Fixture {
     phx_os_ctx *os = nullptr;
     std::vector<uint8_t> fb, db;
@@ -35,7 +79,7 @@ struct Fixture {
     ip::Device dev;
     std::vector<std::pair<uint32_t, uint32_t>> msgs;   // every SMU message (msg, arg), in order
     uint32_t dpmLo = 800, dpmHi = 2700;
-    uint32_t activity = 8000;                          // GfxActivity, centi-%: 80 %
+    uint32_t activity = 4321;                          // GfxActivity, centi-%: 43 %
     int mode = 1;
     int tickMs = 250;
     uint16_t deviceId = 0x1900;
@@ -46,6 +90,70 @@ struct Fixture {
         p[1] = static_cast<uint8_t>((v >> 8) & 0xFF);
         p[2] = static_cast<uint8_t>((v >> 16) & 0xFF);
         p[3] = static_cast<uint8_t>((v >> 24) & 0xFF);
+    }
+    static void putLe16(uint8_t *p, uint16_t v) {
+        p[0] = static_cast<uint8_t>(v & 0xFF);
+        p[1] = static_cast<uint8_t>(v >> 8);
+    }
+    static void put16(uint8_t *page, size_t off, uint16_t v) { putLe16(page + off, v); }
+    static void put32(uint8_t *page, size_t off, uint32_t v) { putLe32(page + off, v); }
+
+    // EVERY field of SmuMetrics_t, at its own offset, with a distinct non-zero value. The instantaneous GfxActivity
+    // is the fixture's `activity` so the governor sections can drive it.
+    void fillMetrics(uint8_t *page) const {
+        std::memset(page, 0, sizeof(Metrics));
+        put16(page, offsetof(Metrics, GfxclkFrequency), kGfxclk);
+        put16(page, offsetof(Metrics, SocclkFrequency), kSocclk);
+        put16(page, offsetof(Metrics, VclkFrequency), 611);
+        put16(page, offsetof(Metrics, DclkFrequency), 722);
+        put16(page, offsetof(Metrics, MemclkFrequency), kMemclk);
+        put16(page, offsetof(Metrics, spare), 11);
+        put16(page, offsetof(Metrics, GfxActivity), static_cast<uint16_t>(activity));
+        put16(page, offsetof(Metrics, UvdActivity), 13);
+        for (uint32_t i = 0; i < 2; i++) {
+            put16(page, offsetof(Metrics, Voltage) + i * 2, static_cast<uint16_t>(901 + i));
+            put16(page, offsetof(Metrics, Current) + i * 2, static_cast<uint16_t>(1001 + i));
+        }
+        put16(page, offsetof(Metrics, Power) + 0, kVddMw);
+        put16(page, offsetof(Metrics, Power) + 2, kSocMw);
+        for (uint32_t i = 0; i < 8; i++) {
+            put16(page, offsetof(Metrics, CoreFrequency) + i * 2, static_cast<uint16_t>(2001 + i));
+            put16(page, offsetof(Metrics, CorePower) + i * 2, static_cast<uint16_t>(2101 + i));
+            put16(page, offsetof(Metrics, CoreTemperature) + i * 2, static_cast<uint16_t>(2201 + i));
+        }
+        put16(page, offsetof(Metrics, L3Frequency), 2300);
+        put16(page, offsetof(Metrics, L3Temperature), 2301);
+        put16(page, offsetof(Metrics, GfxTemperature), kGfxTemp);
+        put16(page, offsetof(Metrics, SocTemperature), kSocTemp);
+        put16(page, offsetof(Metrics, ThrottlerStatus), kThrottler);
+        put16(page, offsetof(Metrics, CurrentSocketPower), kSocketMw);
+        put16(page, offsetof(Metrics, StapmOpnLimit), 24002);
+        put16(page, offsetof(Metrics, StapmCurrentLimit), 24003);
+        put32(page, offsetof(Metrics, ApuPower), kApuMw);
+        put32(page, offsetof(Metrics, dGpuPower), 26001);
+        put16(page, offsetof(Metrics, VddTdcValue), 25001);
+        put16(page, offsetof(Metrics, SocTdcValue), 25002);
+        put16(page, offsetof(Metrics, VddEdcValue), 25003);
+        put16(page, offsetof(Metrics, SocEdcValue), 25004);
+        put16(page, offsetof(Metrics, InfrastructureCpuMaxFreq), 3800);
+        put16(page, offsetof(Metrics, InfrastructureGfxMaxFreq), 2700);
+        put16(page, offsetof(Metrics, SkinTemp), 25005);
+        put16(page, offsetof(Metrics, DeviceState), 3);
+        put16(page, offsetof(Metrics, CurTemp), 25006);
+        put16(page, offsetof(Metrics, FilterAlphaValue), 25007);
+        put16(page, offsetof(Metrics, AverageGfxclkFrequency), kAvgGfxclk);
+        put16(page, offsetof(Metrics, AverageFclkFrequency), kAvgFclk);
+        put16(page, offsetof(Metrics, AverageGfxActivity), kAvgGfxActivity);
+        put16(page, offsetof(Metrics, AverageSocclkFrequency), 555);
+        put16(page, offsetof(Metrics, AverageVclkFrequency), 622);
+        put16(page, offsetof(Metrics, AverageVcnActivity), 33);
+        put16(page, offsetof(Metrics, AverageDRAMReads), 44);
+        put16(page, offsetof(Metrics, AverageDRAMWrites), 55);
+        put16(page, offsetof(Metrics, AverageSocketPower), kSocketMwAvg);
+        put16(page, offsetof(Metrics, AverageCorePower), kCoreMwAvg);
+        for (uint32_t i = 0; i < 8; i++)
+            put16(page, offsetof(Metrics, AverageCoreC0Residency) + i * 2, kC0[i]);
+        put32(page, offsetof(Metrics, MetricsCounter), 424242);
     }
 
     static int smuMessage(void *cv, uint32_t msg, uint32_t arg, uint32_t *resp, uint32_t *after) {
@@ -58,10 +166,7 @@ struct Fixture {
                 putLe32(page + 296, f->dpmLo);
                 putLe32(page + 300, f->dpmHi);
             } else if (arg == 7u) {                     // SmuMetrics_t, 160 bytes
-                uint16_t *t = reinterpret_cast<uint16_t *>(page);
-                for (uint32_t i = 0; i < 160 / 2; i++) t[i] = 0;
-                t[0] = 1200;                            // GfxclkFrequency, MHz
-                t[6] = static_cast<uint16_t>(f->activity);   // GfxActivity, centi-%
+                f->fillMetrics(page);
             }
         }
         *resp = 0x01u;                                  // Result_OK
@@ -140,7 +245,55 @@ int main() {
         f.destroy();
     }
 
-    // ---- 2. mode 1: the live AUTO range, HardMin = the PMFW floor, SoftMax = the PMFW ceiling -------------------
+    // ---- 2. the live 6CDF4F65 strict-aliasing regression: every SmuMetrics_t field survives the copy into uint16_t members --------
+    // The table holds a distinct non-zero value in EVERY field (above). If transfer() type-puns through uint32_t*,
+    // Clang -O2/TBAA deletes the uint16_t loads and step() publishes 0 (the live 6CDF4F65 signature); the memcpy
+    // copy must publish every exact value.
+    {
+        Fixture f;
+        f.mode = 0;                                     // no clock traffic: telemetry only
+        f.activity = 4321;                              // GfxActivity = 43.21 %
+        f.init();
+        CHECK_EQ(ip::smu13Tick(), Status::Ok);          // setup() + one Metrics transfer
+        const ip::PmState &pm = ip::smu13State();
+        CHECK_EQ(pm.state, 1);
+        CHECK_EQ(pm.ticks, 1u);
+        CHECK_EQ(pm.updates, 1u);
+        CHECK_EQ(pm.gfxclk, static_cast<int>(kGfxclk));
+        CHECK_EQ(pm.gfxclkAvg, static_cast<int>(kAvgGfxclk));
+        CHECK_EQ(pm.busy, static_cast<int>(f.activity / 100));
+        CHECK_EQ(pm.busyAvg, static_cast<int>(kAvgGfxActivity / 100));
+        CHECK_EQ(pm.fclkAvg, static_cast<int>(kAvgFclk));
+        CHECK_EQ(pm.socclk, static_cast<int>(kSocclk));
+        CHECK_EQ(pm.memclk, static_cast<int>(kMemclk));
+        CHECK_EQ(pm.socketMw, static_cast<int>(kSocketMw));
+        CHECK_EQ(pm.socketMwAvg, static_cast<int>(kSocketMwAvg));
+        CHECK_EQ(pm.coreMwAvg, static_cast<int>(kCoreMwAvg));
+        CHECK_EQ(pm.apuMw, static_cast<int>(kApuMw));
+        CHECK_EQ(pm.vddMw, static_cast<int>(kVddMw));
+        CHECK_EQ(pm.socMw, static_cast<int>(kSocMw));
+        CHECK_EQ(pm.gfxTemp, static_cast<int>(kGfxTemp));
+        CHECK_EQ(pm.socTemp, static_cast<int>(kSocTemp));
+        CHECK_EQ(pm.throttler, kThrottler);
+        CHECK_EQ(pm.c0, 45);                            // (10+20+30+40+50+60+70+80) / 8
+        f.destroy();
+    }
+
+    // ---- 3. the same table on a later tick: the values are read per tick, not folded once -----------------------------------------
+    {
+        Fixture f;
+        f.mode = 0;
+        f.init();
+        CHECK_EQ(ip::smu13Tick(), Status::Ok);
+        const int g1 = ip::smu13State().gfxclk;
+        CHECK_EQ(ip::smu13Tick(), Status::Ok);
+        CHECK_EQ(ip::smu13State().gfxclk, g1);         // same table: same reading, and still non-zero
+        CHECK(ip::smu13State().gfxclk != 0);
+        CHECK_EQ(ip::smu13State().updates, 2u);
+        f.destroy();
+    }
+
+    // ---- 4. mode 1: the live AUTO range, HardMin = the PMFW floor, SoftMax = the PMFW ceiling -------------------------------------
     {
         Fixture f;
         f.mode = 1;
@@ -158,7 +311,7 @@ int main() {
         f.destroy();
     }
 
-    // ---- 3. mode 2: the governor on SoftMax, never above the PMFW's 2700 and never below its 800 ---------------
+    // ---- 5. mode 2: the governor on SoftMax, never above the PMFW's 2700 and never below its 800 ----------------------------------
     {
         Fixture f;
         f.mode = 2;
@@ -189,7 +342,7 @@ int main() {
         f.destroy();
     }
 
-    // ---- 4. a foreign device id is refused before any mailbox traffic, as the live pmSetup does -----------------
+    // ---- 6. a foreign device id is refused before any mailbox traffic, as the live pmSetup does -----------------------------------
     {
         Fixture f;
         f.deviceId = 0x164e;                            // Raphael: SMU 13.0.5, not 13.0.4
