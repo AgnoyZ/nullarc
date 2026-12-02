@@ -177,6 +177,7 @@ test: $(TESTS)
 	python3 -B tests/test_phxctl_mesboot_idle.py
 	python3 -B tests/test_phx_v2_startup.py
 	python3 -B tests/test_v2_startup_stage.py
+	python3 -B tests/test_v2_startup_cutover.py
 	python3 -B tests/test_phx_power_tune.py
 	python3 -B tests/test_phxcppc.py
 	python3 -B tests/test_install_safety.py
@@ -736,6 +737,11 @@ kext-v2-compile:
 .PHONY: test-phx-power-tune
 test-phx-power-tune:
 	python3 -B tests/test_phx_power_tune.py
+
+# Offline: the launchd cutover across two boots with a fake launchctl and a temporary root.
+.PHONY: test-v2-startup-cutover
+test-v2-startup-cutover:
+	python3 -B tests/test_v2_startup_cutover.py
 
 .PHONY: kext-v2-bundle
 kext-v2-bundle:

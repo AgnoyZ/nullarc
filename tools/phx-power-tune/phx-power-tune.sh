@@ -9,8 +9,10 @@
 # GPU PM is gated on the v2 startup when the package installed its gate file
 # (/Users/Shared/phx-v2/startup/pm-gate.conf, naming the startup tool and its config): this boot's startup
 # must be ready (--boot-state 0) AND --pm-ready must pass (build 36: the v2 contract, both queues and a
-# valid DPM range; build 34: the legacy DPM rule). state==1 alone is never enough. Without the gate file
-# the daemon keeps the legacy state==1 gate of the original build-34 installation. CPPC stays independent.
+# valid DPM range; build 34: the legacy DPM rule). state==1 alone is never enough. Only a gate file that is
+# definitely ABSENT keeps the legacy state==1 gate of the original build-34 installation; a gate path that
+# exists but is unusable (bad format, missing/relative references, unreadable, not a regular file, dangling
+# symlink) skips GPU PM instead of falling back. CPPC stays independent in every case.
 set -u
 
 CONF="${PHX_TUNE_CONF:-/Library/Preferences/local.nullarc.phx-power-tune.conf}"
@@ -24,6 +26,7 @@ V2_GATE="${PHX_TUNE_V2_GATE:-/Users/Shared/phx-v2/startup/pm-gate.conf}"
 V2_PYTHON="${PHX_TUNE_V2_PYTHON:-/usr/bin/python3}"
 V2_TOOL=""
 V2_CONFIG=""
+# legacy: no gate path at all; v2: a valid gate file; refuse: a gate path exists but is unusable
 V2_MODE="legacy"
 
 # Defaults (empirically verified on Ryzen 8845HS / H 255 + Radeon 780M)
@@ -96,12 +99,18 @@ sset() {
     sysctl -w "$1=$2" >/dev/null 2>&1
 }
 
+# A gate path is present when anything occupies it, including a dangling symlink (`-e` is false there) or a
+# non-regular file. Only a definitely absent path may use the legacy gate.
+v2_gate_present() {
+    [ -e "$V2_GATE" ] || [ -L "$V2_GATE" ]
+}
+
 # The v2 package installs this root-owned KEY=value file (never sourced) naming the startup tool and the
 # config the PM daemon must gate on. A missing file keeps the original build-34 behavior; a file that names
-# anything but two absolute, existing, whitespace-free paths is ignored as unusable, never half-applied.
+# anything but two absolute, existing, whitespace-free paths is refused, never half-applied and never
+# silently downgraded to the legacy gate.
 load_v2_gate() {
-    V2_MODE="legacy"
-    [ -f "$V2_GATE" ] || return 0
+    [ -f "$V2_GATE" ] && [ -r "$V2_GATE" ] && [ -x "$V2_PYTHON" ] || return 1
     local line key val tool="" config=""
     while IFS= read -r line || [ -n "$line" ]; do
         line="${line%%#*}"
@@ -115,7 +124,7 @@ load_v2_gate() {
             PHX_V2_GATE_CONFIG) config="$val" ;;
             *) return 1 ;;
         esac
-    done <"$V2_GATE"
+    done <"$V2_GATE" || return 1
     [ -n "$tool" ] && [ -n "$config" ] || return 1
     case "$tool$config" in *[!A-Za-z0-9._/-]*) return 1 ;; esac
     case "$tool" in /*) ;; *) return 1 ;; esac
@@ -132,6 +141,10 @@ load_v2_gate() {
 # A failed startup refuses GPU PM immediately; pending/unknown states are retried for the wait budget and
 # then refused. A kill switch that appears during the gate exits without writing anything.
 v2_gate() {
+    if [ "$V2_MODE" = "refuse" ]; then
+        log "v2 gate: unusable gate path; GPU PM is skipped (CPPC remains independent)"
+        return 1
+    fi
     if [ "$V2_MODE" != "v2" ]; then
         log "v2 gate: no v2 startup gate configured; legacy state==1 gate"
         return 0
@@ -180,14 +193,14 @@ if [ "$(sget kern.safeboot)" = "1" ]; then
 fi
 
 load_conf
-if [ -f "$V2_GATE" ]; then
-    if load_v2_gate; then
-        log "v2 gate configured: tool=$V2_TOOL config=$V2_CONFIG"
-    else
-        log "WARN: unusable v2 gate file $V2_GATE: keeping the legacy state==1 gate"
-    fi
-else
+if ! v2_gate_present; then
+    V2_MODE="legacy"
     log "v2 gate: $V2_GATE absent: keeping the legacy state==1 gate"
+elif load_v2_gate; then
+    log "v2 gate configured: tool=$V2_TOOL config=$V2_CONFIG"
+else
+    V2_MODE="refuse"
+    log "WARN: unusable v2 gate path $V2_GATE: skipping GPU PM (CPPC stays independent)"
 fi
 log "target config: PM_CG=$PM_CG PM_MODE=$PM_MODE PM_GFX_MAX=$PM_GFX_MAX CPPC_ENABLE=$CPPC_ENABLE CPPC_BOOST=$CPPC_BOOST CPPC_MIN=$CPPC_MIN CPPC_MAX=$CPPC_MAX CPPC_EPP=$CPPC_EPP"
 

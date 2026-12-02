@@ -482,12 +482,20 @@ class V2GateTest(unittest.TestCase):
                         'phx_pm_apu_mw': 23, 'phx_pm_vdd_mw': 3, 'phx_pm_gfxclk': 800}}
         self.state_file.write_text(json.dumps(state))
         self.write_config(expect_build)
+        if self.journal.exists():          # repeated subTests share one sandbox but each needs this boot
+            shutil.rmtree(self.journal)
         if outcome is not None:
             self.seed(outcome)
-        if gate:
+        if gate is False:
+            if self.gate.is_dir():
+                shutil.rmtree(self.gate)
+            else:
+                self.gate.unlink(missing_ok=True)
+        elif gate is True:
             self.gate.write_text(gate_text if gate_text is not None else
                                  'PHX_V2_GATE_TOOL=%s\nPHX_V2_GATE_CONFIG=%s\n'
                                  % (self.tool, self.config_path))
+        # gate == 'keep': a test prepared the path itself (directory, symlink, unreadable file)
         s = self.sandbox
         s.sysctl()
         s.writes.write_text('')
@@ -561,11 +569,65 @@ class V2GateTest(unittest.TestCase):
         self.assertIn('absent: keeping the legacy state==1 gate', log)
         self.assertIn('legacy state==1 gate', log)
 
-    def test_unusable_gate_file_falls_back_to_the_legacy_gate(self):
-        result, writes, log = self.tune(self.FULL, gate_text='PHX_V2_GATE_TOOL=relative/tool\n')
+    def test_an_unusable_gate_file_skips_gpu_pm_and_keeps_cppc(self):
+        # A gate path that exists but is unusable must not silently downgrade to state==1: a half-installed
+        # or wrong-path gate file must not let GPU PM run untested.
+        tool, config = str(self.tool), str(self.config_path)
+        not_exec = self.base / 'not-executable'
+        not_exec.write_text('#!/bin/sh\nexit 0\n')
+        not_exec.chmod(0o644)
+        invalid = {
+            'malformed line': 'PHX_V2_GATE_TOOL=%s\nPHX_V2_GATE_CONFIG=%s\nBROKEN\n' % (tool, config),
+            'unknown key': 'PHX_V2_GATE_TOOL=%s\nPHX_V2_GATE_CONFIG=%s\nPHX_TUNE_CONF=/tmp/x\n'
+                           % (tool, config),
+            'relative tool': 'PHX_V2_GATE_TOOL=%s\nPHX_V2_GATE_CONFIG=%s\n'
+                             % ('relative/tool', config),
+            'relative config': 'PHX_V2_GATE_TOOL=%s\nPHX_V2_GATE_CONFIG=startup.json\n' % tool,
+            'missing config key': 'PHX_V2_GATE_TOOL=%s\n' % tool,
+            'tool absent': 'PHX_V2_GATE_TOOL=%s\nPHX_V2_GATE_CONFIG=%s\n'
+                           % (str(self.base / 'no-tool'), config),
+            'tool not executable': 'PHX_V2_GATE_TOOL=%s\nPHX_V2_GATE_CONFIG=%s\n'
+                                   % (str(not_exec), config),
+            'config absent': 'PHX_V2_GATE_TOOL=%s\nPHX_V2_GATE_CONFIG=%s\n'
+                             % (tool, str(self.base / 'no-config')),
+        }
+        for name, text in invalid.items():
+            with self.subTest(gate=name):
+                result, writes, log = self.tune(self.FULL, gate_text=text)
+                self.assertEqual(result.returncode, 0, log)
+                self.assertEqual(writes, CPPC_WRITES)
+                self.assertIn('WARN: unusable v2 gate path', log)
+                self.assertIn('GPU PM is skipped (CPPC remains independent)', log)
+                self.assertNotIn('GPU PM OK', log)
+                self.assertIn('CPU CPPC OK', log)
+                self.assertNotIn('absent: keeping the legacy state==1 gate', log)
+
+    def test_a_gate_path_that_is_a_directory_or_a_dangling_symlink_is_invalid(self):
+        directory = self.base / 'gate-directory'
+        directory.mkdir()
+        dangling = self.base / 'gate-dangling'
+        dangling.symlink_to(self.base / 'missing-target')
+        for name, path in (('directory', directory), ('dangling symlink', dangling)):
+            with self.subTest(gate=name):
+                self.gate = path
+                result, writes, log = self.tune(self.FULL, gate='keep')
+                self.assertEqual(result.returncode, 0, log)
+                self.assertEqual(writes, CPPC_WRITES)
+                self.assertIn('unusable v2 gate path', log)
+                self.assertNotIn('GPU PM OK', log)
+                self.assertIn('CPU CPPC OK', log)
+                self.assertNotIn('absent: keeping the legacy state==1 gate', log)
+
+    @unittest.skipIf(os.geteuid() == 0, 'root can read a mode-000 file')
+    def test_an_unreadable_gate_file_is_invalid_not_legacy(self):
+        self.gate.write_text('PHX_V2_GATE_TOOL=%s\nPHX_V2_GATE_CONFIG=%s\n'
+                             % (self.tool, self.config_path))
+        self.gate.chmod(0)
+        result, writes, log = self.tune(self.FULL, gate='keep')
         self.assertEqual(result.returncode, 0, log)
-        self.assertEqual(writes, DEFAULT_WRITES)
-        self.assertIn('WARN: unusable v2 gate file', log)
+        self.assertEqual(writes, CPPC_WRITES)
+        self.assertIn('unusable v2 gate path', log)
+        self.assertNotIn('GPU PM OK', log)
 
     def test_pm_ready_that_passes_without_a_ready_boot_is_not_enough(self):
         # boot-state is the first gate: a started journal is required even when pm-ready would pass.
@@ -602,8 +664,8 @@ class InstallTest(unittest.TestCase):
     def tearDown(self):
         self._tmp.cleanup()
 
-    def install(self, uid='0'):
-        return subprocess.run(['bash', str(self.kit / 'install.sh')], env=dict(
+    def install(self, *args, uid='0'):
+        return subprocess.run(['bash', str(self.kit / 'install.sh'), *args], env=dict(
             self.sandbox.env, FAKE_UID=uid), capture_output=True, text=True, timeout=30)
 
     def uninstall(self, *args, uid='0'):
@@ -638,8 +700,27 @@ class InstallTest(unittest.TestCase):
         self.assertIn('INSTALLED AND BOOTSTRAPPED: system/' + LABEL, result.stdout)
         self.assertEqual(self.sandbox.conf.read_text(), 'PM_CG=0\n')
         self.assertInstalled()
-        self.assertEqual(self.launchctl(), ['bootout system/' + LABEL,
+        self.assertEqual(self.launchctl(), ['bootout system/' + LABEL, 'enable system/' + LABEL,
                                             'bootstrap system ' + str(self.plist)])
+
+    def test_stage_installs_and_enables_for_the_next_boot_without_bootstrapping(self):
+        # The trial cutover must not run the daemon on the old kernel or the current desktop: --stage keeps
+        # it out of the system domain and only persists the enable bit launchd reads at the next boot.
+        self.sandbox.conf.write_text('PM_CG=0\n')
+        result = self.install('--stage')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('STAGED FOR NEXT BOOT (not bootstrapped): system/' + LABEL, result.stdout)
+        self.assertNotIn('BOOTSTRAPPED', result.stdout)
+        self.assertEqual(self.sandbox.conf.read_text(), 'PM_CG=0\n')
+        self.assertInstalled()
+        self.assertEqual(self.launchctl(), ['bootout system/' + LABEL, 'enable system/' + LABEL])
+
+    def test_unknown_install_flag_is_refused_before_any_change(self):
+        result = self.install('--bootstrap-now')
+        self.assertEqual(result.returncode, 2)
+        self.assertIn('usage:', result.stderr)
+        self.assertFalse(self.support.exists())
+        self.assertEqual(self.launchctl(), [])
 
     def assertInstalled(self):
         self.assertEqual(self.installed.read_bytes(), (self.kit / 'phx-power-tune.sh').read_bytes())
