@@ -86,6 +86,7 @@ public:
 
     phx::mm::WiredBudget &budget() { return budget_; }
     phx::mm::UmaPool     &uma()    { return uma_; }
+    phx::mm::BoCounters  &boCounters() { return boCounters_; }
     phx::mm::PmGate      &pmGate() { return pmGate_; }
     phx::mm::GpuMapper   *mapper() { return &gpuMapper_; }
     phx::vm::VmidLender  &lender() { return lender_; }
@@ -97,6 +98,14 @@ public:
                 uint64_t size, bool executable);
     bool unmapRange(uint32_t ctx, uint64_t va, uint64_t size);
     void revokeWindow(uint64_t physLo, uint64_t physHi);
+
+    // The read-only BAR0-vs-phx-fb-phys alias check (tools/build34_uma_stage.py:273-307): 16 MiB of the FB
+    // sampled against BAR0, 4096 stride-spaced dwords. Callable again once desktop scanout is live; the pool asks
+    // through aliasVerify_ when admission finds aliasMatched false.
+    bool     verifyUmaAliasReadOnly(bool publishProps);
+    void     publishAliasProps();      // phx-uma-alias-* after an on-demand re-check
+    uint32_t spaceTablesUsed(uint32_t ctxHandle);
+    void     noteFlushBytes(uint64_t bytes) { phx::atomic_fetch_add_i64(&flushBytes_, static_cast<int64_t>(bytes)); }
 
     // ---- telemetry (PhxAccel's phxGpuTelemetry) -------------------------------------------------------
     void telemetryOpen(int32_t pid, const char *name);
@@ -134,6 +143,10 @@ private:
         bool     gpuReady() const override { return d->gpuReady(); }
         uint64_t gpuRetired() const override { return d->gpuRetired(); }
     } umaRetire_;
+    struct AliasReverify final : public phx::mm::AliasVerifier {
+        PhxBringup *d = nullptr;
+        bool verifyAlias(uint32_t *same, uint32_t *total, uint32_t *nonZero) override;
+    } aliasVerify_;
 
     static void watchdogTick(void *arg);
     static phx::Status bindBlocks(phx::ip::Device *dev, void *ctx);
@@ -174,6 +187,11 @@ private:
     volatile UInt32 bringupState_ = 0;   // 0 not tried, 1 in progress, 2 up, 3 failed
     volatile SInt32 sessionOpen_ = 0;
     volatile SInt32 softResets_ = 0;
+    volatile SInt32 umaAliasMatched_ = 0;
+    volatile UInt32 umaAliasSame_ = 0, umaAliasTotal_ = 0, umaAliasNonZero_ = 0;
+    SInt32   pubAliasMatched_ = -1;
+    UInt32   pubAliasSame_ = 0, pubAliasTotal_ = 0, pubAliasNonZero_ = 0;
+    volatile int64_t flushBytes_ = 0;
     bool          smuUsed_ = false;
     bool          ctxInUse_[phx::vm::kMaxCtx] = {};
 
@@ -187,6 +205,7 @@ private:
     phx::sched::Scheduler   sched_;
     phx::mm::WiredBudget    budget_;
     phx::mm::UmaPool        uma_;
+    phx::mm::BoCounters     boCounters_{};
     phx::mm::S4SaveRestore  s4_;
     phx::mm::PmGate         pmGate_;
     phx::ip::Device         ipDev_;

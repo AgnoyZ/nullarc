@@ -38,7 +38,8 @@ bool BoTable::deferZombie(const Bo &freed, uint64_t seq) {
     zq_[nZombies_].bo = freed;
     zq_[nZombies_].seq = seq;
     nZombies_++;
-    phx::atomic_fetch_add_i32(&deferredCount, 1);   // debug.phx_bo_deferred
+    phx::atomic_fetch_add_i32(&deferredCount, 1);   // debug.phx_bo_deferred (this client)
+    if (counters_) phx::atomic_fetch_add_i32(&counters_->deferred, 1);
     return true;
 }
 
@@ -90,8 +91,10 @@ uint32_t BoTable::reapRetired(uint64_t retiredSeq) {
 // pool, release the backing outside the lock, in bounded batches. Leaves 0 live / 0 zombie / every slot free.
 void BoTable::closeAll() {
     lock();
-    if (gpu_ && gpu_->gpuReady() && gpu_->gpuRetired() < lastSeq_)
+    if (gpu_ && gpu_->gpuReady() && gpu_->gpuRetired() < lastSeq_) {
         phx::atomic_fetch_add_i32(&closeBusyCount, 1);
+        if (counters_) phx::atomic_fetch_add_i32(&counters_->closeBusy, 1);
+    }
     reapLocked(true);
     Bo pending[kZombieBatch];
     uint32_t n = 0;

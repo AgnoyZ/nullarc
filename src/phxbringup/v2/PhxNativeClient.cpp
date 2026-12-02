@@ -22,6 +22,15 @@ static inline bool vaCanonical(uint64_t va) {
     return top == 0 || top == 0x1FFFF;
 }
 
+// Counts one GPU submission against the PM gate for its whole lifetime, on every return path. enter() blocks
+// while setPowerState(Off) is draining, exactly as the gate's contract says the user-client path must.
+struct GateGuard {
+    phx::mm::PmGate *gate = nullptr;
+    bool entered = false;
+    bool enter(phx::mm::PmGate &g) { gate = &g; entered = g.enter(); return entered; }
+    ~GateGuard() { if (entered) gate->exit(); }
+};
+
 bool IOAccelPhxNativeClient::initWithTask(task_t owningTask, void *securityID, UInt32 type) {
     if (!IOUserClient::initWithTask(owningTask, securityID, type)) return false;
     privileged_ = clientHasPrivilege(owningTask, kIOClientPrivilegeAdministrator) == kIOReturnSuccess;
@@ -33,10 +42,20 @@ bool IOAccelPhxNativeClient::start(IOService *provider) {
     owner_ = OSDynamicCast(PhxBringup, provider);
     if (!owner_) return false;
     if (owner_->sessionClaim()) sessionClaimed_ = true;
+    prepareLock_ = phx_os_mutex_alloc(owner_->osCtx(), "v2-client-prep", PHX_OS_RANK_NONE);
+    if (!prepareLock_) return false;
     const phx::Status r = table_.init(owner_->osCtx(), reinterpret_cast<uint64_t>(this), &owner_->budget(),
-                                      &owner_->uma(), owner_->mapper(), 0, phx::mm::Budgets{});
-    if (r != phx::Status::Ok) return false;
-    owner_->telemetryOpen(proc_selfpid(), nullptr);
+                                      &owner_->uma(), owner_->mapper(), 0, phx::mm::Budgets{},
+                                      &owner_->boCounters());
+    if (r != phx::Status::Ok) {
+        phx_os_mutex_free(prepareLock_);
+        prepareLock_ = nullptr;
+        return false;
+    }
+    const int32_t pid = proc_selfpid();
+    char procName[32] = {};
+    proc_name(pid, procName, sizeof(procName));
+    owner_->telemetryOpen(pid, procName);
     return IOUserClient::start(provider);
 }
 
@@ -64,6 +83,7 @@ void IOAccelPhxNativeClient::free() {
         vmid_ = 0;
     }
     table_.destroy();
+    if (prepareLock_) { phx_os_mutex_free(prepareLock_); prepareLock_ = nullptr; }
     if (sessionClaimed_ && owner_) owner_->sessionRelease();
     IOUserClient::free();
 }
@@ -140,6 +160,12 @@ IOReturn IOAccelPhxNativeClient::doQueryInfo(IOExternalMethodArguments *a) {
     if (!shape(a, 0, 0, 0, sizeof(phxn_info))) return kIOReturnBadArgument;
     const phx::mm::Stats st = table_.stats();
     const phx::mm::Budgets b{};
+    const uint64_t visFree = b.visTotal > st.visUsed ? b.visTotal - st.visUsed : 0;
+    // tools/build34_uma_stage.py:1104-1140: ask the pool (which re-checks the BAR0/FB alias on demand), then
+    // report the combined visible+high heap for mode 2 and the split heaps for mode 1. The GTT cap changes with
+    // mode 2 so RADV/NVMTL compute the real ~4 GiB DEVICE_LOCAL heap.
+    uint64_t umaHiTotal = 0, umaHiFree = 0;
+    int umaMode = 0;
     phxn_info inf;
     bzero(&inf, sizeof(inf));
     inf.abi_version = PHXN_ABI_VERSION;
@@ -151,15 +177,31 @@ IOReturn IOAccelPhxNativeClient::doQueryInfo(IOExternalMethodArguments *a) {
     inf.gc_version = (11u << 16) | 1u;
     inf.ring_size_dw = 4096;
     inf.max_ibs = PHXN_MAX_IBS;
-    inf.vram_vis_total = b.visTotal;
-    inf.vram_vis_free = b.visTotal > st.visUsed ? b.visTotal - st.visUsed : 0;
-    inf.vram_hi_total = b.hiTotal;
-    inf.vram_hi_free = b.hiTotal > st.hiUsed ? b.hiTotal - st.hiUsed : 0;
-    inf.gtt_cap = b.gttCap;
+    if (owner_->uma().queryHiPool(&umaHiTotal, &umaHiFree, &umaMode)) {
+        if (umaMode >= 2) {
+            inf.vram_vis_total = b.visTotal + umaHiTotal;
+            inf.vram_vis_free = visFree + umaHiFree;
+            inf.vram_hi_total = 0;
+            inf.vram_hi_free = 0;
+            inf.gtt_cap = b.umaFullGttCap;
+        } else {
+            inf.vram_vis_total = b.visTotal;
+            inf.vram_vis_free = visFree;
+            inf.vram_hi_total = umaHiTotal;
+            inf.vram_hi_free = umaHiFree;
+            inf.gtt_cap = b.gttCap;
+        }
+    } else {
+        inf.vram_vis_total = b.visTotal;
+        inf.vram_vis_free = visFree;
+        inf.vram_hi_total = b.hiTotal;
+        inf.vram_hi_free = b.hiTotal > st.hiUsed ? b.hiTotal - st.hiUsed : 0;
+        inf.gtt_cap = b.gttCap;
+    }
     inf.gtt_used = st.gttUsed;
     inf.gtt_max_bo = b.gttMaxBo;
     inf.pt_cap = phx::vm::kMaxTables;
-    inf.pt_used = 0;
+    inf.pt_used = vmid_ ? owner_->spaceTablesUsed(vmid_) : 0;
     inf.seq_emitted = emitted_;
     inf.seq_retired = owner_->gpuReady() ? owner_->gpuRetired() : emitted_;
     inf.va_low_first = 0x10000;
@@ -250,8 +292,10 @@ IOReturn IOAccelPhxNativeClient::doGemVa(IOExternalMethodArguments *a) {
     if (!vaCanonical(v->va_address)) return kIOReturnBadArgument;
     // Prepare the page-table budget before the walk and with no mutex held: prepareRange may allocate, and an
     // allocation under the client lock is exactly what the os_iface contract forbids.
-    if (v->operation == PHX_AMDGPU_VA_OP_MAP && owner_->gpuReady() && ensureVmid()) {
-        const phx::Status pr = owner_->spacePrepare(vmid_, v->va_address & phx::vm::kVaMask, v->map_size);
+    if (v->operation == PHX_AMDGPU_VA_OP_MAP && owner_->gpuReady()) {
+        // No silent fall-through to table_.map with vmid == 0 (that would record a map the GPU cannot see).
+        if (!ensureVmid()) return kIOReturnNoResources;
+        const phx::Status pr = prepareSpace(v->va_address & phx::vm::kVaMask, v->map_size);
         if (pr != phx::Status::Ok) return statusToIor(pr);
     }
     const phx::Status r = table_.map(v->handle, v->va_address, v->offset_in_bo, v->map_size, v->flags, v->operation);
@@ -332,6 +376,8 @@ IOReturn IOAccelPhxNativeClient::doSubmit(IOExternalMethodArguments *a) {
         return kIOReturnBadArgument;
     }
 
+    GateGuard gate;
+    if (owner_->gpuReady() && !gate.enter(owner_->pmGate())) return kIOReturnNotReady;
     flushBos();
     if (owner_->gpuReady()) {
         if (!ensureVmid()) return kIOReturnNoResources;
@@ -403,11 +449,36 @@ IOReturn IOAccelPhxNativeClient::doWaitSeq(IOExternalMethodArguments *a) {
 void IOAccelPhxNativeClient::flushBos() {
     const int mode = owner_->flushMode();
     if (!mode) return;
+    uint64_t bytes = 0;
     table_.lock();
     for (uint32_t h = 1; h < PHXN_MAX_BOS; h++) {
         phx::mm::Bo *b = table_.lookupUserspace(h);
         if (!b || !b->kva) continue;
         phx_os_cache_maint(owner_->osCtx(), PHX_OS_CACHE_FLUSH_LINE, b->kva, b->size);
+        bytes += b->size;
     }
     table_.unlock();
+    if (bytes) owner_->noteFlushBytes(bytes);
+}
+
+// prepareRange allocates page-table chunks (phx_os_mem_alloc may sleep), so it must run with NO lock held. The
+// per-client flag + mutex serializes two doGemVa threads of one process without holding the lock across the
+// allocation: the winner sets `preparing_`, drops the lock, allocates, re-takes the lock and wakes waiters.
+phx::Status IOAccelPhxNativeClient::prepareSpace(uint64_t va, uint64_t bytes) {
+    if (!prepareLock_) return owner_->spacePrepare(vmid_, va, bytes);
+    static const uintptr_t kPrepEvent = 0x50524550u;   // 'PREP'
+    phx_os_mutex_lock(prepareLock_);
+    while (__atomic_load_n(&preparing_, __ATOMIC_ACQUIRE) != 0) {
+        if (phx_os_mutex_sleep(prepareLock_, reinterpret_cast<void *>(kPrepEvent), 0) != 0) {
+            /* spurious wake: re-check */
+        }
+    }
+    __atomic_store_n(&preparing_, 1, __ATOMIC_RELEASE);
+    phx_os_mutex_unlock(prepareLock_);
+    const phx::Status r = owner_->spacePrepare(vmid_, va, bytes);
+    phx_os_mutex_lock(prepareLock_);
+    __atomic_store_n(&preparing_, 0, __ATOMIC_RELEASE);
+    phx_os_mutex_wake(prepareLock_, reinterpret_cast<void *>(kPrepEvent));
+    phx_os_mutex_unlock(prepareLock_);
+    return r;
 }

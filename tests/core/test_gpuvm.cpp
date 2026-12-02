@@ -153,6 +153,20 @@ int main() {
         CHECK_EQ(sp.readPte(va), sysPte(pageOf(m, d.os, 0)));
     }
 
+    // A range that reuses existing tables near the hard cap must not be refused by used + need > kMaxTables: the
+    // reservation is clamped to kMaxTables and the walk decides (it may reuse every table it needs). Old code
+    // answered NoResources here even though no new table was needed.
+    {
+        Space s2;
+        CHECK_EQ(s2.init(d.os), Status::Ok);
+        s2.used = kMaxTables - 2;
+        s2.reserved = kMaxTables;
+        CHECK_EQ(s2.prepareRange(0x400000000ull, 64ull << 20), Status::Ok);
+        CHECK_EQ(s2.used, kMaxTables - 2);        // prepareRange reserves only; it hands no table out
+        CHECK_EQ(s2.reserved, kMaxTables);
+        s2.releaseChunks();
+    }
+
     // ---- 3. the TLB flush says when the engine did not ack ---------------------------------------------------------
     d.ackAlways = false;
     phx_os_sim_step(d.os, 0);

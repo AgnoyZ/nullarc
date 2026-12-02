@@ -6,10 +6,10 @@
 //      resume the forward order again;
 //   2. the states: Off -> Early -> Ready -> Suspended -> Ready -> Off, per block, by the traversal that moved it;
 //   3. a failing hw_init unwinds what it already moved, in reverse, and the device stays Early;
-//   4. the PSP not ready (TOS flag down) refuses the bring-up the way the live driver does: NotReady, unwound;
+//   4. the PSP's TOS flag is telemetry, never a bring-up veto: a down flag is recorded and the device still runs;
 //   5. a cycle in the table is refused at init (a copy of the table with Mes11 -> Gfx11 added);
-//   6. Vcn4::hw_init reaches the SMU through its dependency: PowerUpVcn (0x07) AFTER the SMU's setup and BEFORE
-//      anything that depends on VCN; suspend powers it down (0x06) BEFORE the SMU's own suspend;
+//   6. Vcn4::hw_init leaves VCN power-gated (live 4A5DC6E3 cold-boot behaviour): no PowerUpVcn (0x07) at boot and
+//      no PowerDownVcn (0x06) on suspend until something explicitly powers it;
 //   7. Gfx11::soft_reset is the kill-all under rlcLock: the live register sequence, and nothing else moved;
 //   8. a soft reset walks the Ready blocks forward and marks each one reset; suspend skips non-Ready blocks;
 //   9. init refuses a block the shell left without state (NoResources), and frees the locks.
@@ -98,9 +98,23 @@ struct IpDev {
             for (uint32_t i = 0; i < 2048; i++) t[i] = 0;
             if (arg == 7) {                                 // SmuMetrics: 160 bytes
                 t[0] = 1200;   // GfxclkFrequency MHz
-                t[14] = 8000;  // GfxActivity centi-% = 80 %
-                t[32] = 4500;  // CurrentSocketPower mW
-                t[29] = 6500;  // GfxTemperature centi-C
+                t[1] = 800;    // SocclkFrequency
+                t[4] = 1200;   // MemclkFrequency
+                t[6] = 8000;   // GfxActivity centi-% = 80 %
+                t[12] = 900;   // Power[0] VDDCR_VDD mW
+                t[13] = 300;   // Power[1] VDDCR_SOC mW
+                t[40] = 6500;  // GfxTemperature centi-C
+                t[41] = 5500;  // SocTemperature
+                t[42] = 1;     // ThrottlerStatus
+                t[43] = 4500;  // CurrentSocketPower mW
+                reinterpret_cast<uint32_t *>(t)[23] = 42000;   // ApuPower (offset 92)
+                t[60] = 1100;  // AverageGfxclkFrequency
+                t[61] = 1000;  // AverageFclkFrequency
+                t[62] = 7000;  // AverageGfxActivity centi-% = 70 %
+                t[63] = 950;   // AverageSocclkFrequency
+                t[68] = 4300;  // AverageSocketPower
+                t[69] = 3000;  // AverageCorePower
+                for (uint32_t i = 0; i < 8; i++) t[70 + i] = static_cast<uint16_t>(1000 + i * 100);  // C0[0..7]
             } else if (arg == 4) {                          // DpmClocks: MinGfxClk at 296, MaxGfxClk at 298
                 t[148] = 400; t[149] = 2200;
             }
@@ -217,18 +231,15 @@ int main() {
         CHECK_EQ(count(h, ":hw"), 7u);
         for (uint32_t i = 0; i < d.dev.count; i++) CHECK_EQ(static_cast<int>(d.dev.blocks[i].state), static_cast<int>(ip::State::Ready));
 
-        // 6: Vcn4 reached the SMU through its dependency
+        // 6: VCN stays power-gated at boots: nothing sent PowerUpVcn (0x07)
         bool upSeen = false;
         for (auto &m : d.log.smu) if (m.first == 0x07 && m.second == 0) upSeen = true;
-        CHECK(upSeen);
-        // and the SMU's own setup came first: SetDriverDramAddr before PowerUpVcn
-        size_t addrAt = SIZE_MAX, upAt = SIZE_MAX;
-        for (size_t i = 0; i < d.log.smu.size(); i++) {
-            if (d.log.smu[i].first == 0x0E && addrAt == SIZE_MAX) addrAt = i;
-            if (d.log.smu[i].first == 0x07 && upAt == SIZE_MAX) upAt = i;
-        }
-        CHECK(addrAt < upAt);
-        // the PM state is live: the metrics were read once by hw_init (ticks = 0 with no timer, but the range known)
+        CHECK(!upSeen);
+        // the SMU's own setup still ran: SetDriverDramAddr is there
+        bool addrSeen = false;
+        for (auto &m : d.log.smu) if (m.first == 0x0E) addrSeen = true;
+        CHECK(addrSeen);
+        // the PM state is live: the DPM range was read by setup (ticks = 0 with no timer)
         fprintf(stderr, "\n");
         CHECK_EQ(ip::smu13State().dpmMin, 400);
         CHECK_EQ(ip::smu13State().dpmMax, 2200);
@@ -237,18 +248,12 @@ int main() {
         const size_t s0 = d.log.events.size();
         CHECK_EQ(d.dev.suspendAll(), Status::Ok);
         std::string s = d.join(s0);
-        // Vcn's power-down is before the SMU's suspend
-        {
-            size_t downAt = SIZE_MAX, smuSus = SIZE_MAX;
-            for (size_t i = 0; i < d.log.smu.size(); i++) if (d.log.smu[i].first == 0x06 && downAt == SIZE_MAX) downAt = i;
-            const size_t smuIdx = s.find("smu:suspend");
-            CHECK(smuIdx != std::string::npos);
-            // the SMU's PowerDownVcn is issued by vcn:suspend, which is before smu:suspend in the event log
-            const size_t vcnIdx = s.find("vcn:suspend");
-            CHECK(vcnIdx < smuIdx);
-            CHECK(downAt != SIZE_MAX);
-            (void)smuSus;
-        }
+        // VCN was never powered, so suspend sends no PowerDownVcn (0x06)
+        bool downSeen = false;
+        for (auto &m : d.log.smu) if (m.first == 0x06) downSeen = true;
+        CHECK(!downSeen);
+        CHECK(s.find("smu:suspend") != std::string::npos);
+        CHECK(s.find("vcn:suspend") != std::string::npos);
         CHECK_EQ(count(s, ":suspend"), 7u);
         CHECK(s.find("gfx:suspend") < s.find("smu:suspend"));
         CHECK(s.find("gfx:suspend") < s.find("mes:suspend"));
@@ -290,6 +295,38 @@ int main() {
         d.destroy();
     }
 
+    // ---- 2b. lazy smu13 setup from a PM tick, and every SmuMetrics_t field the live sysctls expose -------------
+    {
+        IpDev d;
+        d.init();
+        CHECK_EQ(d.dev.earlyInitAll(), Status::Ok);
+        CHECK_EQ(ip::smu13State().state, 0);               // hwInitAll never ran: the block is not up yet
+        CHECK_EQ(ip::smu13Tick(), Status::Ok);              // step() sets it up lazily (no !ready gate in tick)
+        const ip::PmState &pm = ip::smu13State();
+        CHECK_EQ(pm.state, 1);
+        CHECK_EQ(pm.dpmMin, 400);
+        CHECK_EQ(pm.dpmMax, 2200);
+        CHECK_EQ(pm.gfxclk, 1200);
+        CHECK_EQ(pm.gfxclkAvg, 1100);
+        CHECK_EQ(pm.busy, 80);
+        CHECK_EQ(pm.busyAvg, 70);
+        CHECK_EQ(pm.fclkAvg, 1000);
+        CHECK_EQ(pm.socclk, 800);
+        CHECK_EQ(pm.memclk, 1200);
+        CHECK_EQ(pm.socketMw, 4500);
+        CHECK_EQ(pm.socketMwAvg, 4300);
+        CHECK_EQ(pm.coreMwAvg, 3000);
+        CHECK_EQ(pm.apuMw, 42000);
+        CHECK_EQ(pm.vddMw, 900);
+        CHECK_EQ(pm.socMw, 300);
+        CHECK_EQ(pm.gfxTemp, 6500);
+        CHECK_EQ(pm.socTemp, 5500);
+        CHECK_EQ(pm.throttler, 1);
+        CHECK_EQ(pm.c0, 1350);                            // mean of 1000, 1100, ..., 1700
+        CHECK_EQ(pm.vramWasZero, 1);                      // the table page was clear before first use
+        d.destroy();
+    }
+
     // ---- 3. a failing hw_init unwinds in reverse ---------------------------------------------------------------
     {
         IpDev d;
@@ -320,33 +357,31 @@ int main() {
         d.destroy();
     }
 
-    // ---- 4. the PSP's TOS is not up: NotReady, unwound --------------------------------------------------------
+    // ---- 4. the PSP's TOS flag is down after mesboot: recorded, never a bring-up veto -------------------------
     {
         IpDev d;
         d.init(/*tos*/ false);
         CHECK_EQ(d.dev.earlyInitAll(), Status::Ok);
         d.log.events.clear();
-        CHECK_EQ(d.dev.hwInitAll(), Status::NotReady);
-        // the PSP is a root: nothing that depends on it ran
+        CHECK_EQ(d.dev.hwInitAll(), Status::Ok);          // adoptQueue must not be bricked by a post-mesboot flag
+        CHECK(!ip::psp13TosUp());                          // the observation is kept for telemetry
         std::string h = d.join(0);
-        CHECK(h.find("mes:hw") == std::string::npos);
-        CHECK(h.find("gfx:hw") == std::string::npos);
-        CHECK(h.find("vcn:hw") == std::string::npos);
-        // the SMU (the other root) may have run and is unwound
-        for (uint32_t i = 0; i < d.dev.count; i++) CHECK_EQ(static_cast<int>(d.dev.blocks[i].state), static_cast<int>(ip::State::Early));
+        CHECK(h.find("mes:hw") != std::string::npos);
+        CHECK(h.find("gfx:hw") != std::string::npos);
+        for (uint32_t i = 0; i < d.dev.count; i++) CHECK_EQ(static_cast<int>(d.dev.blocks[i].state), static_cast<int>(ip::State::Ready));
         d.destroy();
     }
 
-    // ---- 4b. the SMU refuses PowerUpVcn: Vcn fails, and the device unwinds ----------------------------------------
+    // ---- 4b. an explicit PowerUpVcn still goes through the SMU and reports its refusal --------------------------
     {
         IpDev d;
         d.init();
         d.log.refuseVcn = true;
         CHECK_EQ(d.dev.earlyInitAll(), Status::Ok);
-        d.log.events.clear();
-        CHECK_EQ(d.dev.hwInitAll(), Status::Faulted);
-        CHECK(d.join(0).find("vcn:hw-refused") != std::string::npos);
-        for (uint32_t i = 0; i < d.dev.count; i++) CHECK_EQ(static_cast<int>(d.dev.blocks[i].state), static_cast<int>(ip::State::Early));
+        CHECK_EQ(d.dev.hwInitAll(), Status::Ok);          // no implicit PowerUpVcn: bring-up is unaffected
+        const ip::Block *smu = d.dev.find(ip::IdSmu);
+        CHECK(smu && smu->ctx);
+        CHECK_EQ(ip::smuPowerVcn(smu->ctx, true, 0), Status::Faulted);   // the explicit path is honest
         d.destroy();
     }
 

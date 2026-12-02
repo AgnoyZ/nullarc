@@ -109,6 +109,14 @@ struct Stats {
     uint32_t freeSlots = 0;
 };
 
+// Device-wide BO counters the shell exposes as debug.phx_bo_deferred / phx_bo_close_busy. Every client table
+// updates its own integers (the live kext's bos[] and closeBusy were per client); when the shell passes one of
+// these, the table also adds the event here, so one read gives the device total.
+struct BoCounters {
+    volatile int32_t deferred = 0;
+    volatile int32_t closeBusy = 0;
+};
+
 struct BoCreateIn {
     uint64_t boSize, alignment, domains, domainFlags;
 };
@@ -149,7 +157,7 @@ public:
     // `uma` allocates/frees high-UMA backing; NULL disables the UMA path (every VRAM BO is wired).
     // `gpu` maps/unmaps PTEs; NULL means the GPU is not ready (mappings are recorded only).
     Status init   (phx_os_ctx *os, uint64_t ownerId, WiredBudget *budget, UmaPool *uma, GpuMapper *gpu, uint32_t vmid,
-                  const Budgets &budgets = Budgets{});
+                  const Budgets &budgets = Budgets{}, BoCounters *counters = nullptr);
     void   destroy();
     bool   ready() const { return lock_ != nullptr; }
 
@@ -205,6 +213,7 @@ private:
     WiredBudget  *budget_ = nullptr;
     UmaPool      *uma_    = nullptr;
     GpuMapper    *gpu_    = nullptr;
+    BoCounters   *counters_ = nullptr;
     Budgets       budgets_{};
 
     Bo   bos_[kMaxBos];

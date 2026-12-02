@@ -11,6 +11,7 @@
 
 #include <pexpert/pexpert.h>
 #include <kern/clock.h>
+#include <IOKit/IODeviceMemory.h>
 #include <libkern/OSAtomic.h>
 #include <string.h>
 
@@ -56,6 +57,73 @@ bool PhxBringup::GpuMapper::mapUma(uint32_t vmid, uint64_t va, uint64_t ownerId,
 }
 bool PhxBringup::GpuMapper::unmap(uint32_t vmid, uint64_t va, uint64_t size) { return d->unmapRange(vmid, va, size); }
 uint64_t PhxBringup::Retire::gpuRetired() const { return d->gpuRetired(); }
+
+bool PhxBringup::AliasReverify::verifyAlias(uint32_t *same, uint32_t *total, uint32_t *nonZero) {
+    const bool matched = d->verifyUmaAliasReadOnly(false);
+    if (same) *same = __atomic_load_n(&d->umaAliasSame_, __ATOMIC_ACQUIRE);
+    if (total) *total = __atomic_load_n(&d->umaAliasTotal_, __ATOMIC_ACQUIRE);
+    if (nonZero) *nonZero = __atomic_load_n(&d->umaAliasNonZero_, __ATOMIC_ACQUIRE);
+    return matched;
+}
+
+// tools/build34_uma_stage.py:273-307, line for line: map 16 MiB of phx-fb-phys write-combined and sample 4096
+// stride-spaced dwords against BAR0. The first sample can be all black before desktop scanout, hence the
+// re-callable form: the UMA pool calls it again on admission (publishProps=false; the PM tick republishes).
+bool PhxBringup::verifyUmaAliasReadOnly(bool publishProps) {
+    if (!fbAper_ || fbAperLen_ < (16ull << 20) || !fbPhys_) {
+        __atomic_store_n(&umaAliasMatched_, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&umaAliasSame_, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&umaAliasTotal_, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&umaAliasNonZero_, 0, __ATOMIC_RELEASE);
+        return false;
+    }
+    const uint64_t probeBytes = 16ull << 20;
+    IODeviceMemory *dm = IODeviceMemory::withRange(fbPhys_, probeBytes);
+    if (!dm) return false;
+    IOMemoryMap *alias = dm->map(kIOMapWriteCombineCache);
+    dm->release();
+    if (!alias) return false;
+    const volatile uint32_t *a = reinterpret_cast<const volatile uint32_t *>(alias->getVirtualAddress());
+    const volatile uint32_t *b = reinterpret_cast<const volatile uint32_t *>(fbAper_->getVirtualAddress());
+    const uint64_t words = probeBytes / 4;
+    const uint64_t step = words / 4096u;
+    uint32_t same = 0, total = 0, nonZero = 0;
+    for (uint64_t w = 0; w < words && total < 4096u; w += step, ++total) {
+        const uint32_t va = a[w], vb = b[w];
+        same += (va == vb) ? 1u : 0u;
+        nonZero += (vb != 0) ? 1u : 0u;
+    }
+    alias->release();
+    const bool matched = phx::uma::aliasVerificationMatches(same, total, nonZero);
+    __atomic_store_n(&umaAliasSame_, same, __ATOMIC_RELEASE);
+    __atomic_store_n(&umaAliasTotal_, total, __ATOMIC_RELEASE);
+    __atomic_store_n(&umaAliasNonZero_, nonZero, __ATOMIC_RELEASE);
+    __atomic_store_n(&umaAliasMatched_, matched ? 1 : 0, __ATOMIC_RELEASE);
+    if (publishProps) {
+        setProperty("phx-uma-alias-matched", matched);
+        setProperty("phx-uma-alias-same", static_cast<unsigned long long>(same), 32);
+        setProperty("phx-uma-alias-total", static_cast<unsigned long long>(total), 32);
+        setProperty("phx-uma-alias-nonzero", static_cast<unsigned long long>(nonZero), 32);
+        pubAliasMatched_ = matched ? 1 : 0;
+        pubAliasSame_ = same; pubAliasTotal_ = total; pubAliasNonZero_ = nonZero;
+    }
+    return matched;
+}
+
+void PhxBringup::publishAliasProps() {
+    const int32_t matched = __atomic_load_n(&umaAliasMatched_, __ATOMIC_ACQUIRE);
+    const uint32_t same = __atomic_load_n(&umaAliasSame_, __ATOMIC_ACQUIRE);
+    const uint32_t total = __atomic_load_n(&umaAliasTotal_, __ATOMIC_ACQUIRE);
+    const uint32_t nonZero = __atomic_load_n(&umaAliasNonZero_, __ATOMIC_ACQUIRE);
+    if (matched == pubAliasMatched_ && same == pubAliasSame_ && total == pubAliasTotal_ &&
+        nonZero == pubAliasNonZero_)
+        return;
+    setProperty("phx-uma-alias-matched", matched != 0);
+    setProperty("phx-uma-alias-same", static_cast<unsigned long long>(same), 32);
+    setProperty("phx-uma-alias-total", static_cast<unsigned long long>(total), 32);
+    setProperty("phx-uma-alias-nonzero", static_cast<unsigned long long>(nonZero), 32);
+    pubAliasMatched_ = matched; pubAliasSame_ = same; pubAliasTotal_ = total; pubAliasNonZero_ = nonZero;
+}
 
 // ---- start -----------------------------------------------------------------------------------------------------
 bool PhxBringup::start(IOService *provider) {
@@ -191,13 +259,21 @@ bool PhxBringup::start(IOService *provider) {
     sched_.tsEnable = ints_[static_cast<uint32_t>(Var::GpuTs)];
 
     // The UMA pool: probe only. probe() reads registers and the boot-args map; it never waits for firmware.
+    // The read-only alias check runs once here, after BAR0 is mapped. A black boot screen can make it miss; the
+    // pool will ask for it again (aliasVerify_) when a client's queryHiPool/alloc tries to admit high-UMA.
+    verifyUmaAliasReadOnly(true);
     phx::mm::FbGeometry fb{};
     fb.physBase = fbPhys_;
     fb.mcBase = fbMcBase_;
     fb.fbBytes = fbSize_;
     fb.bar0Bytes = fbAperLen_;
-    fb.aliasMatched = false;
+    fb.aliasMatched = __atomic_load_n(&umaAliasMatched_, __ATOMIC_ACQUIRE) != 0;
+    fb.aliasSame = __atomic_load_n(&umaAliasSame_, __ATOMIC_ACQUIRE);
+    fb.aliasTotal = __atomic_load_n(&umaAliasTotal_, __ATOMIC_ACQUIRE);
+    fb.aliasNonZero = __atomic_load_n(&umaAliasNonZero_, __ATOMIC_ACQUIRE);
     uma_.init(os_, &umaRetire_);
+    aliasVerify_.d = this;
+    uma_.setAliasVerifier(&aliasVerify_);
     phx::mm::UmaPool::Probe probe{};
     uma_.probe(fb, &probe);
     uma_.setMode(ints_[static_cast<uint32_t>(Var::UmaVram)]);
@@ -300,7 +376,11 @@ IOReturn PhxBringup::setPowerState(unsigned long ordinal, IOService *whichDevice
         // Stop admission first, then drain what is in flight. A caller that is still inside after the timeout
         // leaves the gate CLOSED: the sleep is refused rather than run over a live submission.
         if (!pmGate_.suspend_begin(2000ull * 1000000ull)) {
-            IOLog("PhxBringup: sleep refused: a submission did not drain\n");
+            // A timed-out drain leaves the gate closed until resume_complete(). If we return with sleeping_
+            // false, the wake path never runs and the gate stays shut forever: reopen it here (nothing was
+            // suspended yet) so the device stays usable and a later sleep can retry.
+            pmGate_.resume_complete();
+            IOLog("PhxBringup: sleep refused: a submission did not drain; gate reopened\n");
             return IOPMAckImplied;
         }
         ipDev_.suspendAll();
@@ -681,8 +761,20 @@ bool PhxBringup::gpuReady() const {
 uint64_t PhxBringup::gpuRetired() const { return sched_.retired(); }
 void PhxBringup::vmidNoteSeq(uint32_t ctx, uint64_t seq) {
     if (ctx == 0 || ctx > phx::vm::kMaxCtx) return;
-    if (!spaces_[ctx - 1].busy || !spaces_[ctx - 1].hw) return;
-    lender_.noteSeq(spaces_[ctx - 1].hw, seq);
+    // The Space's busy/hw are written under gpuLock (mapSys/mapUma/vmidFree); lender_.noteSeq walks the hw[]
+    // table those writers also move. Read and update them together under the same lock the walk uses.
+    phx_os_mutex_lock(gpuLock_);
+    if (spaces_[ctx - 1].busy && spaces_[ctx - 1].hw) lender_.noteSeq(spaces_[ctx - 1].hw, seq);
+    phx_os_mutex_unlock(gpuLock_);
+}
+
+uint32_t PhxBringup::spaceTablesUsed(uint32_t ctxHandle) {
+    phx::vm::Space *s = space(ctxHandle);
+    if (!s) return 0;
+    phx_os_mutex_lock(gpuLock_);
+    const uint32_t used = s->used;
+    phx_os_mutex_unlock(gpuLock_);
+    return used;
 }
 phx::vm::Space *PhxBringup::space(uint32_t ctxHandle) {
     return (ctxHandle && ctxHandle <= phx::vm::kMaxCtx) ? &spaces_[ctxHandle - 1] : nullptr;
@@ -774,17 +866,21 @@ void PhxBringup::revokeWindow(uint64_t physLo, uint64_t physHi) {
 bool PhxBringup::lazyBringup() {
     uint32_t s = bringupState_;
     if (s == 2) return true;
-    if (s == 3) return false;
+    if (s == 3) return true;   // an earlier attempt finished: adoption never depends on optional IP status
     if (OSCompareAndSwap(0, 1, &bringupState_)) {
         // The first userspace ask is the point at which the GPU is to be driven: only now does the IP DAG run its
-        // hw_init (SMU mailbox, PSP TOS, VCN power). cold boot never waits here.
+        // hw_init. A failure here is REPORTED, never fatal: psp13 records the TOS flag without refusing, vcn4
+        // stays power-gated, and smu13Tick() retries setup() on later PM ticks. adoptQueue must always proceed
+        // (live 4A5DC6E3 behaviour): refusing it would brick mesboot and WindowServer/Metal.
         const phx::Status r = ipDev_.hwInitAll();
         if (r != phx::Status::Ok)
-            phx_os_log(os_, PHX_OS_LOG_ERROR, "v2: hwInitAll failed (%d): the GPU stays undriven", static_cast<int>(r));
-        __atomic_store_n(&bringupState_, r == phx::Status::Ok ? 2u : 3u, __ATOMIC_RELEASE);
+            phx_os_log(os_, PHX_OS_LOG_ERROR,
+                       "v2: optional IP blocks not ready (%d); adoption continues, smu13 retries on the PM tick",
+                       static_cast<int>(r));
+        __atomic_store_n(&bringupState_, 2u, __ATOMIC_RELEASE);
     }
     while (__atomic_load_n(&bringupState_, __ATOMIC_ACQUIRE) == 1) phx_os_delay_us(os_, 100);
-    return __atomic_load_n(&bringupState_, __ATOMIC_ACQUIRE) == 2;
+    return true;
 }
 
 IOReturn PhxBringup::adoptQueue(const uint64_t in[6]) {
@@ -858,6 +954,7 @@ void PhxBringup::applyTuningInputs() {
 }
 
 void PhxBringup::refreshSysctls() {
+    publishAliasProps();   // an on-demand alias re-check inside queryHiPool/alloc updated the members
     const phx::mm::UmaCounters &uc = uma_.counters();
     phx::uma::HighUmaAllocator::Stats us = uma_.stats();
     ints_[static_cast<uint32_t>(Var::UmaVramAllocs)] = 0;   // quads are written below
@@ -882,19 +979,35 @@ void PhxBringup::refreshSysctls() {
     ints_[static_cast<uint32_t>(Var::PmDpmMin)] = pm.dpmMin;
     ints_[static_cast<uint32_t>(Var::PmDpmMax)] = pm.dpmMax;
     ints_[static_cast<uint32_t>(Var::PmGfxclk)] = pm.gfxclk;
-    ints_[static_cast<uint32_t>(Var::PmGfxclkAvg)] = pm.gfxclk;
+    ints_[static_cast<uint32_t>(Var::PmGfxclkAvg)] = pm.gfxclkAvg;
     ints_[static_cast<uint32_t>(Var::PmBusy)] = pm.busy;
-    ints_[static_cast<uint32_t>(Var::PmBusyAvg)] = pm.busy;
+    ints_[static_cast<uint32_t>(Var::PmBusyAvg)] = pm.busyAvg;
+    ints_[static_cast<uint32_t>(Var::PmFclkAvg)] = pm.fclkAvg;
+    ints_[static_cast<uint32_t>(Var::PmSocclk)] = pm.socclk;
+    ints_[static_cast<uint32_t>(Var::PmMemclk)] = pm.memclk;
     ints_[static_cast<uint32_t>(Var::PmSocketMw)] = pm.socketMw;
+    ints_[static_cast<uint32_t>(Var::PmSocketMwAvg)] = pm.socketMwAvg;
+    ints_[static_cast<uint32_t>(Var::PmCoreMwAvg)] = pm.coreMwAvg;
+    ints_[static_cast<uint32_t>(Var::PmApuMw)] = pm.apuMw;
+    ints_[static_cast<uint32_t>(Var::PmVddMw)] = pm.vddMw;
+    ints_[static_cast<uint32_t>(Var::PmSocMw)] = pm.socMw;
     ints_[static_cast<uint32_t>(Var::PmGfxTemp)] = pm.gfxTemp;
+    ints_[static_cast<uint32_t>(Var::PmSocTemp)] = pm.socTemp;
     ints_[static_cast<uint32_t>(Var::PmThrottler)] = pm.throttler;
+    ints_[static_cast<uint32_t>(Var::PmC0)] = pm.c0;
     ints_[static_cast<uint32_t>(Var::PmHardmin)] = pm.hardMin;
     ints_[static_cast<uint32_t>(Var::PmSoftmax)] = pm.softMax;
     ints_[static_cast<uint32_t>(Var::PmUpdates)] = static_cast<int32_t>(pm.updates);
     ints_[static_cast<uint32_t>(Var::PmErrors)] = static_cast<int32_t>(pm.errors);
+    ints_[static_cast<uint32_t>(Var::PmVramWasZero)] = pm.vramWasZero;
     ints_[static_cast<uint32_t>(Var::PmCgState)] = pm.cgState;
     ints_[static_cast<uint32_t>(Var::PmCgApplies)] = static_cast<int32_t>(pm.cgApplies);
-    ints_[static_cast<uint32_t>(Var::SoftResets)] = sched_.softResets;
+    ints_[static_cast<uint32_t>(Var::HangKills)] = static_cast<int32_t>(ip::gfx11Kills());
+    ints_[static_cast<uint32_t>(Var::BoDeferred)] = phx::atomic_load_i32(&boCounters_.deferred, phx::Order::Acquire);
+    ints_[static_cast<uint32_t>(Var::BoCloseBusy)] = phx::atomic_load_i32(&boCounters_.closeBusy, phx::Order::Acquire);
+    quads_[static_cast<uint32_t>(Var::PhxbosFlushBytes)] = phx::atomic_load_i64(&flushBytes_, phx::Order::Acquire);
+    ints_[static_cast<uint32_t>(Var::SoftResets)] =
+        __atomic_load_n(&sched_.softResets, __ATOMIC_ACQUIRE);
     quads_[static_cast<uint32_t>(Var::S4Saves)] = s4_.counters().savedBos;
     quads_[static_cast<uint32_t>(Var::S4Restores)] = s4_.counters().restoredBos;
     ints_[static_cast<uint32_t>(Var::PmGateSuspended)] = pmGate_.suspended() ? 1 : 0;

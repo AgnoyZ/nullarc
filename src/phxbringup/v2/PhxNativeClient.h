@@ -54,6 +54,7 @@ private:
 
     bool     debugAllowed() const;
     bool     ensureVmid();
+    phx::Status prepareSpace(uint64_t va, uint64_t bytes);   // serializes prepareRange (allocates, may sleep)
     void     flushBos();
     void     writePendingFence(uint64_t seq);
 
@@ -67,5 +68,7 @@ private:
     uint32_t     pendFenceHandle_ = 0, pendFenceOffset_ = 0;
     uint64_t     pendFenceSeq_ = 0;
     bool         ctx_[PHXN_MAX_CTX + 1] = {};
+    phx_os_mutex *prepareLock_ = nullptr;
+    volatile int32_t preparing_ = 0;
     phx::mm::BoTable table_;             // ~460 KiB: one per client, as the live bos[]/maps[] were
 };
