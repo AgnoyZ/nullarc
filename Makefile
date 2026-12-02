@@ -30,6 +30,7 @@ TESTS = $(TEST_BIN_DIR)/test_rdna3_discovery_uma \
         $(TEST_BIN_DIR)/test_build34_dcn_page_layout \
         $(TEST_BIN_DIR)/test_build34_dcn_flip_readback \
         $(TEST_BIN_DIR)/test_nmplugin_video_decode_gate \
+        $(TEST_BIN_DIR)/test_nmplugin_desc_array \
         $(TEST_BIN_DIR)/test_phx_smu_pm \
         $(TEST_BIN_DIR)/test_build34_bo_handle_dup
 
@@ -460,6 +461,15 @@ $(TEST_BIN_DIR)/test_nmplugin_sampler_key: tests/test_nmplugin_sampler_key.m src
 .PHONY: test-nmplugin-sampler-key test-nmplugin-surface-key test-nmplugin-descriptor-mask test-nmplugin-refresh-surface-publish
 test-nmplugin-sampler-key: $(TEST_BIN_DIR)/test_nmplugin_sampler_key
 	./$(TEST_BIN_DIR)/test_nmplugin_sampler_key
+
+$(TEST_BIN_DIR)/test_nmplugin_desc_array: tests/test_nmplugin_desc_array.c src/nmplugin/nvmtl_spirv_desc.h Makefile | $(TEST_BIN_DIR)
+	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g \
+		-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer \
+		-Isrc/nmplugin tests/test_nmplugin_desc_array.c -o $@
+
+.PHONY: test-nmplugin-desc-array
+test-nmplugin-desc-array: $(TEST_BIN_DIR)/test_nmplugin_desc_array
+	./$(TEST_BIN_DIR)/test_nmplugin_desc_array
 
 test-nmplugin-surface-key:
 	python3 tests/test_nmplugin_surface_key.py

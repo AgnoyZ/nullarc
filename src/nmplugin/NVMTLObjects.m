@@ -977,11 +977,25 @@ static BOOL nvmtl_function_writes_texture(NVMTLFunction *fn, NSUInteger index) {
     NSArray *bindings = fn ? nvmtl_function_reflection(fn)[@"bindings"] : nil;
     if (![bindings isKindOfClass:[NSArray class]]) return NO;
     for (NSDictionary *b in bindings) {
-        if (![b isKindOfClass:[NSDictionary class]] || [b[@"metal_index"] unsignedLongValue] != index) continue;
+        if (![b isKindOfClass:[NSDictionary class]]) continue;
         NSString *kind = b[@"kind"], *access = b[@"access"];
         if (![kind isKindOfClass:[NSString class]] || [kind hasPrefix:@"Embedded"] || [kind isEqualToString:@"Buffer"] || [kind isEqualToString:@"Sampler"]
             || [kind isEqualToString:@"StaticSampler"]) continue;
-        if ([kind isEqualToString:@"StorageImage"] || ([access isKindOfClass:[NSString class]] && ([access isEqualToString:@"Storage"] || [access isEqualToString:@"ReadWrite"] || [access isEqualToString:@"WriteOnly"]))) return YES;
+        // A TextureArray is an MPSImageBatch-style descriptor array: it covers
+        // [metal_index, metal_index + descriptor.count), not just its base
+        // index. StorageImageArray is its writable sibling. Scalar bindings
+        // keep the exact-index match.
+        const BOOL array = [kind isEqualToString:@"TextureArray"] || [kind isEqualToString:@"StorageImageArray"];
+        const NSUInteger base = [b[@"metal_index"] unsignedLongValue];
+        if (array) {
+            id desc = b[@"descriptor"];
+            const NSUInteger count = [desc isKindOfClass:[NSDictionary class]] && [desc[@"count"] isKindOfClass:[NSNumber class]]
+                                   ? [desc[@"count"] unsignedLongValue] : 0;
+            if (count) { if (index < base || index - base >= count) continue; }
+            else if (index < base || index >= 128) continue;   /* one texture band, no count in the reflection */
+        } else if (base != index) continue;
+        if ([kind isEqualToString:@"StorageImage"] || [kind isEqualToString:@"StorageImageArray"]
+            || ([access isKindOfClass:[NSString class]] && ([access isEqualToString:@"Storage"] || [access isEqualToString:@"ReadWrite"] || [access isEqualToString:@"WriteOnly"]))) return YES;
     }
     return NO;
 }

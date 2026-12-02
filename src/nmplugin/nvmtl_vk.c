@@ -24,6 +24,7 @@
 #include "nvmtl_cmd_refusal.h"
 #include "nvmtl_wave_size.h"
 #include "nvmtl_sampler_state.h"
+#include "nvmtl_spirv_desc.h"
 static int g_sampler_anisotropy, g_sampler_mirror_clamp;
 static int g_scalar_layout;
 
@@ -1652,19 +1653,10 @@ static int nvmtl_vk_view_guard(const nvk_image *img, uint32_t vkfmt, int a8, VkI
 }
 static uint32_t nvmtl_spirv_stex_hi(const void *p, size_t n)
 {
-    enum { STEX0 = 480, NSTEX = 128 };
-    const uint32_t *w = (const uint32_t *)p; size_t nw = n / 4; uint32_t hi = 0;
-    if (!p || nw < 5 || w[0] != 0x07230203u) return 0;
-    for (size_t i = 5; i < nw; ) {
-        uint32_t wc = w[i] >> 16, op = w[i] & 0xffffu;
-        if (!wc || i + wc > nw) break;
-        if (op == 71 && wc == 4 && w[i + 2] == 33) {
-            uint32_t b = w[i + 3];
-            if (b >= STEX0 && b < STEX0 + NSTEX && b - STEX0 + 1 > hi) hi = b - STEX0 + 1;
-        }
-        i += wc;
-    }
-    return hi;
+    /* Descriptor arrays: OpTypeArray(OpTypeImage, 128) at Binding 480 reaches
+     * slot 607, not just 480. The pure-C helper decodes OpTypeArray so every
+     * spanned storage-texture descriptor is written before the set is bound. */
+    return nvmtl_spirv_stex_hi_impl(p, n);
 }
 int nvmtl_vk_image_create_mips(uint32_t w, uint32_t h, int bgra, uint32_t mips, nvk_image *out)
 {
@@ -2136,8 +2128,15 @@ int nvmtl_vk_image_create(uint32_t w, uint32_t h, nvk_image *out) { return nvmtl
 #define NVMTL_STEX_BASE (NVMTL_ADDRESS_BINDING + 1)
 #define NVMTL_STEX_BINDING_NUMBER 480
 #define NVMTL_NBIND (NVMTL_STEX_BASE + NVMTL_NSTEX)
+#define NVMTL_BIND_WORDS ((NVMTL_NBIND + 63) / 64)
 #define NVMTL_DISPATCH_PC_BYTES 48
 _Static_assert(NVMTL_STEX_BINDING_NUMBER == 480 && NVMTL_NSTEX == 128, "nvmtl_spirv_stex_hi() scans for this band by value");
+_Static_assert(NVMTL_BIND_WORDS * 64 >= NVMTL_NBIND, "nvmtl_bindtable::chg must hold every binding index");
+_Static_assert(NVMTL_STEX_BASE <= 256, "nvmtl_bindtable::lastw[4] covers every pre-storage binding");
+_Static_assert(NVMTL_BIND_WORDS == NVMTL_SD_BIND_WORDS && NVMTL_NBUF == NVMTL_SD_NBUF && NVMTL_NTEX == NVMTL_SD_NTEX
+               && NVMTL_NSAMP == NVMTL_SD_NSAMP && NVMTL_ADDRESS_BINDING == NVMTL_SD_ADDRESS_BINDING
+               && NVMTL_STEX_BASE == NVMTL_SD_STEX_BASE && NVMTL_NSTEX == NVMTL_SD_NSTEX,
+               "nvmtl_spirv_desc.h must describe the same bands as nvmtl_vk.c");
 
 #define NVMTL_MAX_SETS 4096
 int nvmtl_vk_dual_src(void) { return g_dual; }
@@ -2200,36 +2199,13 @@ static int nvmtl_desc_mask_on(void)
 static int nvmtl_spirv_bmask_x(const void *p, size_t n, uint64_t out[4], int skip_fetch);
 static int nvmtl_spirv_bmask(const void *p, size_t n, uint64_t out[4])
 { return nvmtl_spirv_bmask_x(p, n, out, 0); }
-/* Set 3 framebuffer-fetch descriptors, like the set 2 heap, are bound separately. */
+/* Set 3 framebuffer-fetch descriptors, like the set 2 heap, are bound separately.
+ * Descriptor arrays: OpTypeArray(OpTypeImage, 128) at Binding 96 covers the
+ * sampled band 96..159, not just 96. The pure-C helper sets every spanned bit
+ * and never bleeds into the sampler band 160..191. */
 static int nvmtl_spirv_bmask_x(const void *p, size_t n, uint64_t out[4], int skip_fetch)
 {
-    const uint32_t *w = (const uint32_t *)p; size_t nw = n / 4;
-    memset(out, 0, 4 * sizeof *out);
-    if (!p || nw < 5 || w[0] != 0x07230203u) return 0;
-    // the bindless texture heap (set 2, bound once per command buffer) has bindings of its own: its binding 0 is not
-    // the stage's buffer 0, and counting it put every textured draw on the slow descriptor path
-    const uint32_t bound = w[3];
-    uint8_t *heap = bound && bound < (1u << 24) ? (uint8_t *)calloc(bound, 1) : NULL;
-    if (!heap) return 0;
-    for (size_t i = 5; i < nw; ) {
-        uint32_t wc = w[i] >> 16, op = w[i] & 0xffffu;
-        if (!wc || i + wc > nw) { free(heap); return 0; }
-        if (op == 71 && wc == 4 && w[i + 2] == 34 && (w[i + 3] == 2 || (skip_fetch && w[i + 3] == 3)) && w[i + 1] < bound) heap[w[i + 1]] = 1;
-        i += wc;
-    }
-    int ok = 1;
-    for (size_t i = 5; i < nw; ) {
-        uint32_t wc = w[i] >> 16, op = w[i] & 0xffffu;
-        if (op == 71 && wc == 4 && w[i + 2] == 33 && !(w[i + 1] < bound && heap[w[i + 1]])) {
-            uint32_t b = w[i + 3];
-            if (b == NVMTL_ADDRESS_BINDING_NUMBER) out[NVMTL_ADDRESS_BINDING >> 6] |= 1ull << (NVMTL_ADDRESS_BINDING & 63);
-            else if (b < NVMTL_ADDRESS_BINDING) out[b >> 6] |= 1ull << (b & 63);
-            else if (!(b >= NVMTL_STEX_BINDING_NUMBER && b < NVMTL_STEX_BINDING_NUMBER + NVMTL_NSTEX)) { ok = 0; break; }
-        }
-        i += wc;
-    }
-    free(heap);
-    return ok;
+    return nvmtl_spirv_bmask_x_impl(p, n, out, skip_fetch);
 }
 enum { NVMTL_SLOT_NONE = 0, NVMTL_SLOT_BUF, NVMTL_SLOT_TEX, NVMTL_SLOT_SAMP, NVMTL_SLOT_TEXBUF  };
 typedef struct { uint8_t kind; void *h; size_t off; size_t size; uint64_t address; } nvmtl_slot;
@@ -2243,7 +2219,7 @@ static int nvmtl_dirty_only_on(void)
 }
 typedef struct { nvmtl_slot s[2][NVMTL_NBIND];
                  uint8_t dirty[2]; VkDescriptorSet last[2]; unsigned last_idx[2]; uint32_t last_hi[2]; uint64_t lastw[2][4];
-                 uint64_t chg[2][4]; uint64_t texgen[2]; const void *emb_fn[2]; uint64_t emb_gen[2]; uint32_t emb_n[2];
+                 uint64_t chg[2][NVMTL_BIND_WORDS]; uint64_t texgen[2]; const void *emb_fn[2]; uint64_t emb_gen[2]; uint32_t emb_n[2];
                  uint64_t emb_key[2][NVMTL_EMB_KEYMAX];
                  uint32_t lastdyn[2]; void *lasttab[2];
                  uint64_t lasttb[2][4]; } nvmtl_bindtable;   /* the texel-buffer mask the last set was written with */
@@ -2680,7 +2656,9 @@ int nvmtl_vk_bind_buffer_offset(nvk_cmdbuf *c, uint32_t set, uint32_t index, siz
 
 static int nvmtl_bind_slot(nvk_cmdbuf *c, uint32_t set, uint32_t binding, uint8_t kind, void *h, size_t off)
 {
-    if (set > 1 || binding >= NVMTL_NBIND) return -1;
+    /* binding < NVMTL_NBIND (321) and NVMTL_BIND_WORDS == ceil(321/64) == 6,
+     * so (binding >> 6) <= 5: the chg word index below is always in bounds. */
+    if (set > 1 || binding >= NVMTL_NBIND || (binding >> 6) >= NVMTL_BIND_WORDS) return -1;
     if (!c->table) {
         c->table = calloc(1, sizeof(nvmtl_bindtable));
         if (!c->table) { nvlog("vk: out of memory for the binding table"); return -1; }
@@ -3140,7 +3118,7 @@ static VkDescriptorSet nvmtl_snapshot_set_c(nvk_cmdbuf *c, uint32_t which, const
     const int was = sametb && t->last[which] && t->dirty[which] && t->last_idx[which] < c->nsets
                     && (VkDescriptorSet)c->sets[t->last_idx[which]].set == t->last[which];
     if (was && nvmtl_table_ubo() && hi <= t->last_hi[which] && !(pm[0] & 0xffffffffull)
-        && !(t->chg[which][0] >> 32) && !t->chg[which][1] && !t->chg[which][2] && !t->chg[which][3]) {
+        && nvmtl_sd_bind_only_buffers(t->chg[which])) {
         int covered = 1;
         for (int k = 0; k < 4; k++) if (pm[k] & ~t->lastw[which][k]) covered = 0;
         const int table = NVMTL_E78_HAS(pm, NVMTL_ADDRESS_BINDING);
@@ -3159,15 +3137,10 @@ static VkDescriptorSet nvmtl_snapshot_set_c(nvk_cmdbuf *c, uint32_t which, const
     uint64_t m[4];
     for (int k = 0; k < 4; k++) m[k] = pm[k] | (live ? t->lastw[which][k] : 0);
     if (live && t->last_hi[which] > hi) hi = t->last_hi[which];
-    VkDescriptorSet from = VK_NULL_HANDLE; uint64_t cm[4] = { 0, 0, 0, 0 };
+    VkDescriptorSet from = VK_NULL_HANDLE; uint64_t cm[NVMTL_BIND_WORDS] = { 0 };
     if (live && nvmtl_dirty_only_on()) {
         from = t->last[which];
-        for (int k = 0; k < 4; k++) cm[k] = t->lastw[which][k];
-        for (uint32_t j = 0; j < NVMTL_NSTEX && NVMTL_STEX_BASE + j < 256; j++) {
-            const uint32_t i = NVMTL_STEX_BASE + j;
-            if (j < t->last_hi[which]) cm[i >> 6] |= 1ull << (i & 63); else cm[i >> 6] &= ~(1ull << (i & 63));
-        }
-        for (int k = 0; k < 4; k++) cm[k] &= ~t->chg[which][k];
+        nvmtl_sd_bind_copym(cm, t->lastw[which], t->last_hi[which], t->chg[which]);
     }
     VkDescriptorSet s = nvmtl_snapshot_set_md(c, which, hi, m, p->tbany ? tb : NULL, from, from ? cm : NULL);
     if (!s) return s;
@@ -7232,27 +7205,9 @@ int nvmtl_vk_bind_texel_view(nvk_cmdbuf *c, uint32_t set, uint32_t index, void *
 }
 static void nvmtl_spirv_texel_mask(const void *p, size_t n, uint64_t out[4])
 {
-    memset(out, 0, 4 * sizeof *out);
-    const uint32_t *w = (const uint32_t *)p; size_t nw = n / 4;
-    if (!p || nw < 5 || w[0] != 0x07230203u || !w[3] || w[3] > (1u << 22)) return;
-    const uint32_t bound = w[3];
-    uint8_t *kind = (uint8_t *)calloc(bound, 1);
-    if (!kind) return;
-    for (int pass = 0; pass < 2; pass++)
-        for (size_t i = 5; i < nw; ) {
-            uint32_t wc = w[i] >> 16, op = w[i] & 0xffffu;
-            if (!wc || i + wc > nw) break;
-            if (pass == 0 && op == 25 && wc >= 4 && w[i + 1] < bound && w[i + 3] == 5) kind[w[i + 1]] = 1;
-            if (pass == 0 && op == 32 && wc == 4 && w[i + 1] < bound && w[i + 3] < bound && kind[w[i + 3]] == 1) kind[w[i + 1]] = 2;
-            if (pass == 0 && op == 59 && wc >= 4 && w[i + 2] < bound && w[i + 1] < bound && kind[w[i + 1]] == 2) kind[w[i + 2]] = 3;
-            if (pass == 1 && op == 71 && wc == 4 && w[i + 2] == 33 && w[i + 1] < bound && kind[w[i + 1]] == 3) {
-                uint32_t b = w[i + 3];
-                if (b >= NVMTL_NBUF && b < NVMTL_NBUF + NVMTL_NTEX) { uint32_t k = b - NVMTL_NBUF; out[k >> 6] |= 1ull << (k & 63); }
-                else if (b >= NVMTL_STEX_BINDING_NUMBER && b < NVMTL_STEX_BINDING_NUMBER + NVMTL_NSTEX) { uint32_t k = b - NVMTL_STEX_BINDING_NUMBER; out[2 + (k >> 6)] |= 1ull << (k & 63); }
-            }
-            i += wc;
-        }
-    free(kind);
+    /* Also traces OpTypePointer -> OpTypeArray/OpTypeRuntimeArray ->
+     * OpTypeImage(Dim=Buffer), so a texel-buffer array marks every slot. */
+    nvmtl_spirv_texel_mask_impl(p, n, out);
 }
 
 int nvmtl_vk_bind_texture_view(nvk_cmdbuf *c, uint32_t set, uint32_t index, void *view)
