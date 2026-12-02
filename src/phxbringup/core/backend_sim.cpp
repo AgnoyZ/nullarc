@@ -80,6 +80,8 @@ struct SimTimer {
     SimTimer        *next;
 };
 
+struct FlushRec { const void *kva; uint64_t bytes; };
+
 struct phx_os_ctx {
     struct phx_os_pci_info    info;
     struct phx_os_sim_config  cfg;
@@ -88,6 +90,11 @@ struct phx_os_ctx {
     WLog     *wlog;  uint32_t wlog_head, wlog_count;
     uint32_t  hdp_flush_dword, hdp_flush_count, doorbell_without_hdp;
     uint32_t  hdp_since_doorbell;   // 1 once a WC_DRAIN / HDP flush ran since the last doorbell write
+    // cache-maintenance accounting (RC1: a 0-byte FLUSH_LINE/WB_INV executed no clflush at all and must fail)
+    uint64_t  flush_line_calls, flush_line_bytes, flush_line_zero_refused;
+    uint64_t  wb_inv_calls, wb_inv_bytes, wb_inv_zero_refused;
+    struct FlushRec flush_rec[64];
+    uint32_t  flush_rec_head;
     volatile uint32_t *ringBase;    // the fake ring the WC_DRAIN read-back touches (phx_os_sim_set_ring)
     volatile uint32_t  ringDummy;
     uint8_t  *doorbell;             // per-register "this is a doorbell" (the shell declares BAR2's indexes)
@@ -317,6 +324,45 @@ extern "C" uint64_t phx_os_sim_mmio_write_log(phx_os_ctx *c, uint32_t *reg, uint
 extern "C" uint32_t phx_os_sim_mmio_read_count(phx_os_ctx *c, uint32_t reg) { return reg < c->mmio_dwords ? c->read_count[reg] : 0; }
 extern "C" uint32_t phx_os_sim_hdp_flush_count(phx_os_ctx *c) { return c->hdp_flush_count; }
 
+extern "C" void phx_os_sim_cache_stats(phx_os_ctx *c, struct phx_os_sim_cache_counters *out) {
+    if (!c || !out) return;
+    out->flush_line_calls = __atomic_load_n(&c->flush_line_calls, __ATOMIC_ACQUIRE);
+    out->flush_line_bytes = __atomic_load_n(&c->flush_line_bytes, __ATOMIC_ACQUIRE);
+    out->flush_line_zero_refused = __atomic_load_n(&c->flush_line_zero_refused, __ATOMIC_ACQUIRE);
+    out->wb_inv_calls = __atomic_load_n(&c->wb_inv_calls, __ATOMIC_ACQUIRE);
+    out->wb_inv_bytes = __atomic_load_n(&c->wb_inv_bytes, __ATOMIC_ACQUIRE);
+    out->wb_inv_zero_refused = __atomic_load_n(&c->wb_inv_zero_refused, __ATOMIC_ACQUIRE);
+}
+
+extern "C" void phx_os_sim_cache_reset(phx_os_ctx *c) {
+    if (!c) return;
+    __atomic_store_n(&c->flush_line_calls, 0ull, __ATOMIC_RELAXED);
+    __atomic_store_n(&c->flush_line_bytes, 0ull, __ATOMIC_RELAXED);
+    __atomic_store_n(&c->flush_line_zero_refused, 0ull, __ATOMIC_RELAXED);
+    __atomic_store_n(&c->wb_inv_calls, 0ull, __ATOMIC_RELAXED);
+    __atomic_store_n(&c->wb_inv_bytes, 0ull, __ATOMIC_RELAXED);
+    __atomic_store_n(&c->wb_inv_zero_refused, 0ull, __ATOMIC_RELAXED);
+    pthread_mutex_lock(&c->ctx_lock);
+    memset(c->flush_rec, 0, sizeof(c->flush_rec));
+    c->flush_rec_head = 0;
+    pthread_mutex_unlock(&c->ctx_lock);
+}
+
+extern "C" int phx_os_sim_cache_was_flushed(phx_os_ctx *c, const void *kva, uint64_t bytes) {
+    if (!c || !kva || !bytes) return 0;
+    const uintptr_t lo = reinterpret_cast<uintptr_t>(kva), hi = lo + bytes;
+    int hit = 0;
+    pthread_mutex_lock(&c->ctx_lock);
+    for (uint32_t i = 0; i < 64; i++) {
+        const FlushRec &r = c->flush_rec[i];
+        if (!r.kva || !r.bytes) continue;
+        const uintptr_t rlo = reinterpret_cast<uintptr_t>(r.kva), rhi = rlo + r.bytes;
+        if (rlo <= lo && hi <= rhi) { hit = 1; break; }
+    }
+    pthread_mutex_unlock(&c->ctx_lock);
+    return hit;
+}
+
 // =====================================================================================================
 //  4-7 memory (alloc, free, info, import). All of them block in the kernel, so all are forbidden under a lock.
 // =====================================================================================================
@@ -416,6 +462,16 @@ extern "C" int phx_os_mem_import(phx_os_ctx *c, uint64_t user_va, uint64_t bytes
 // =====================================================================================================
 extern "C" int phx_os_cache_maint(phx_os_ctx *c, int op, const void *kva, uint64_t bytes) {
     if (op != PHX_OS_CACHE_WC_DRAIN && !kva) return 1;   // WC_DRAIN is a hdpFlush(): it names no range
+    const bool ranged = op == PHX_OS_CACHE_FLUSH_LINE || op == PHX_OS_CACHE_WB_INV;
+    if (ranged && bytes == 0) {
+        // Fail-closed: a 0-byte flush executed no clflush at all, yet used to return success. On live 6CDF4F65
+        // that is exactly RC1: phx_os_cache_maint(os, FLUSH_LINE, p + o, 0) in a per-line loop left every page
+        // table dirty, so the GPU walked a stale root. Refuse it and count it so a test can prove the core never
+        // asks for one.
+        uint64_t *n = op == PHX_OS_CACHE_FLUSH_LINE ? &c->flush_line_zero_refused : &c->wb_inv_zero_refused;
+        __atomic_fetch_add(n, 1, __ATOMIC_ACQ_REL);
+        return 1;
+    }
     switch (op) {
     case PHX_OS_CACHE_FLUSH_LINE:
     case PHX_OS_CACHE_WB_INV: {
@@ -423,17 +479,24 @@ extern "C" int phx_os_cache_maint(phx_os_ctx *c, int op, const void *kva, uint64
         // address is either a carve-out WC window (the dirty model applies) or an ordinary buffer (no-op).
         const uintptr_t lo = reinterpret_cast<uintptr_t>(kva) & ~(uintptr_t)(kCacheLine - 1);
         const uintptr_t hi = reinterpret_cast<uintptr_t>(kva) + bytes;
-        uint64_t covered = 0;
         pthread_mutex_lock(&c->ctx_lock);
+        // the last 64 flush ranges: phx_os_sim_cache_was_flushed() proves a page-table chunk went out as a range
+        FlushRec &rec = c->flush_rec[c->flush_rec_head % 64];
+        rec.kva = kva; rec.bytes = bytes; c->flush_rec_head++;
         if (c->carve_host && lo >= reinterpret_cast<uintptr_t>(c->carve_host) && hi <= reinterpret_cast<uintptr_t>(c->carve_host) + c->carve_bytes) {
             wbInv(c, lo - reinterpret_cast<uintptr_t>(c->carve_host), bytes);
-            covered = bytes;
         }
         pthread_mutex_unlock(&c->ctx_lock);
+        if (op == PHX_OS_CACHE_FLUSH_LINE) {
+            __atomic_fetch_add(&c->flush_line_calls, 1, __ATOMIC_ACQ_REL);
+            __atomic_fetch_add(&c->flush_line_bytes, bytes, __ATOMIC_ACQ_REL);
+        } else {
+            __atomic_fetch_add(&c->wb_inv_calls, 1, __ATOMIC_ACQ_REL);
+            __atomic_fetch_add(&c->wb_inv_bytes, bytes, __ATOMIC_ACQ_REL);
+        }
         for (uintptr_t p = lo; p < hi; p += kCacheLine) __asm__ __volatile__("clflush (%0)" :: "r"(p) : "memory");
         __asm__ __volatile__("mfence" ::: "memory");
         if (op == PHX_OS_CACHE_WB_INV) __asm__ __volatile__("sfence" ::: "memory");
-        (void)covered;
         return 0;
     }
     case PHX_OS_CACHE_WC_DRAIN: {

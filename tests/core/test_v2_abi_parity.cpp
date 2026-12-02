@@ -266,6 +266,99 @@ static void testBackendFixes() {
     CHECK(!has(b, "PHX_OS_STUB(\""));
 }
 
+static int countOf(const std::string &text, const char *needle) {
+    int n = 0;
+    for (size_t p = text.find(needle); p != std::string::npos; p = text.find(needle, p + 1)) n++;
+    return n;
+}
+
+// The body of the function whose signature contains `signature`, from its opening brace to its matching close.
+static std::string functionBody(const std::string &text, const char *signature) {
+    const size_t p = text.find(signature);
+    if (p == std::string::npos) return std::string();
+    const size_t b = text.find('{', p);
+    if (b == std::string::npos) return std::string();
+    int depth = 0;
+    for (size_t i = b; i < text.size(); i++) {
+        if (text[i] == '{') depth++;
+        else if (text[i] == '}' && --depth == 0) return text.substr(b, i - b + 1);
+    }
+    return std::string();
+}
+
+// ---- 4. the RADV VK_TIMEOUT root causes, asserted as structural properties of kernel-only code -----------------
+// RC1 (0-byte FLUSH_LINE), RC2 (TLB invalidation on every bound map/unmap/free) and RC3/RC4 (no phantom map,
+// `used` snapshotted under gpuLock) live in PhxBringupService.cpp / PhxNativeClient.cpp, which only compile in
+// the kernel. Like the backend fixes above, a revert must fail this test.
+static void testV2VmFixes() {
+    const std::string svc = repoFile("src/phxbringup/v2/PhxBringupService.cpp");
+    CHECK(!svc.empty());
+    // RC2: mapSys / mapUma / unmapRange each flush the bound context after the table write, under gpuLock.
+    struct Case { const char *sig, *write; };
+    const Case cases[] = {
+        {"bool PhxBringup::mapSys(", "s->mapPages("},
+        {"bool PhxBringup::mapUma(", "s->mapEncoded("},
+        {"bool PhxBringup::unmapRange(", "s->unmap("},
+    };
+    for (const Case &c : cases) {
+        const std::string body = functionBody(svc, c.sig);
+        CHECK(!body.empty());
+        CHECK(has(body, "phx_os_mutex_lock(gpuLock_)"));
+        CHECK(has(body, c.write));
+        CHECK(has(body, "if (s->hw) (void)phx::vm::tlbFlush(os_, s->hw);"));
+        CHECK(body.find(c.write) < body.find("phx::vm::tlbFlush"));
+        CHECK(body.find("phx::vm::tlbFlush") < body.find("phx_os_mutex_unlock(gpuLock_)"));
+    }
+    // RC2, vmidFree: capture hw, release, flush, THEN clear the tables.
+    const std::string vf = functionBody(svc, "void PhxBringup::vmidFree(");
+    CHECK(!vf.empty());
+    CHECK(has(vf, "const uint32_t hw = spaces_[ctxHandle - 1].hw;"));
+    CHECK(has(vf, "lender_.release(ctxHandle);"));
+    CHECK(has(vf, "if (hw) (void)phx::vm::tlbFlush(os_, hw);"));
+    CHECK(has(vf, "spaces_[ctxHandle - 1].resetTables();"));
+    CHECK(vf.find("const uint32_t hw") < vf.find("lender_.release"));
+    CHECK(vf.find("lender_.release") < vf.find("phx::vm::tlbFlush"));
+    CHECK(vf.find("phx::vm::tlbFlush") < vf.find("resetTables"));
+
+    // RC4: spacePrepare snapshots used under gpuLock and hands the snapshot to prepareRange.
+    const std::string sp = functionBody(svc, "phx::Status PhxBringup::spacePrepare(");
+    CHECK(!sp.empty());
+    CHECK(has(sp, "phx_os_mutex_lock(gpuLock_);"));
+    CHECK(has(sp, "const uint32_t usedNow = s->usedTables();"));
+    CHECK(has(sp, "s->prepareRange(va & phx::vm::kVaMask, bytes, usedNow)"));
+    CHECK(sp.find("s->usedTables()") < sp.find("s->prepareRange("));
+
+    // RC3: doGemVa refuses MAP before the GPU is ready, so table_.map can never record an unbacked range.
+    const std::string cl = repoFile("src/phxbringup/v2/PhxNativeClient.cpp");
+    CHECK(!cl.empty());
+    const std::string gv = functionBody(cl, "IOReturn IOAccelPhxNativeClient::doGemVa(");
+    CHECK(!gv.empty());
+    CHECK(has(gv, "if (v->operation == PHX_AMDGPU_VA_OP_MAP && !owner_->gpuReady()) return kIOReturnNotReady;"));
+    CHECK(gv.find("!owner_->gpuReady()") < gv.find("table_.map("));
+    CHECK(has(gv, "beginGemVa()"));
+    CHECK(has(gv, "endGemVa()"));
+}
+
+// ---- 5. RC1 at the source: no ranged flush with a literal 0 anywhere in the core -------------------------------
+static void testCacheMaintAudit() {
+    const std::string vm = repoFile("src/phxbringup/core/vm/gpuvm.cpp");
+    CHECK(!vm.empty());
+    CHECK(has(vm, "phx_os_cache_maint(os, PHX_OS_CACHE_FLUSH_LINE, p, kPtChunkBytes);"));
+    CHECK_EQ(countOf(vm, "PHX_OS_CACHE_FLUSH_LINE, e, sizeof(uint64_t)"), 1);
+    CHECK_EQ(countOf(vm, "PHX_OS_CACHE_FLUSH_LINE, pte, sizeof(uint64_t)"), 2);
+    CHECK_EQ(countOf(vm, "PHX_OS_CACHE_FLUSH_LINE, &t[e], sizeof(uint64_t)"), 1);
+    CHECK(!has(vm, "PHX_OS_CACHE_FLUSH_LINE, p + o, 0"));
+    CHECK(!has(vm, "PHX_OS_CACHE_FLUSH_LINE, e, 0)"));
+    CHECK(!has(vm, "PHX_OS_CACHE_FLUSH_LINE, pte, 0)"));
+    CHECK(!has(vm, "PHX_OS_CACHE_FLUSH_LINE, &t[e], 0)"));
+    const std::string io = repoFile("src/phxbringup/core/backend_iokit.cpp");
+    const std::string sim = repoFile("src/phxbringup/core/backend_sim.cpp");
+    CHECK(!io.empty()); CHECK(!sim.empty());
+    CHECK(has(io, "(op == PHX_OS_CACHE_FLUSH_LINE || op == PHX_OS_CACHE_WB_INV) && bytes == 0) return 1;"));
+    CHECK(has(sim, "const bool ranged = op == PHX_OS_CACHE_FLUSH_LINE || op == PHX_OS_CACHE_WB_INV;"));
+    CHECK(has(sim, "if (ranged && bytes == 0)"));
+}
+
 int main() {
     testNvrmEscape();
     testStatusMapping();
@@ -275,6 +368,8 @@ int main() {
     testPropTable();
     testSelectorTable();
     testBackendFixes();
+    testV2VmFixes();
+    testCacheMaintAudit();
     fprintf(stderr, "test_v2_abi_parity: OK\n");
     return 0;
 }

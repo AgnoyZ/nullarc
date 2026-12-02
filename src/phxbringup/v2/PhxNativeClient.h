@@ -54,7 +54,8 @@ private:
 
     bool     debugAllowed() const;
     bool     ensureVmid();
-    phx::Status prepareSpace(uint64_t va, uint64_t bytes);   // serializes prepareRange (allocates, may sleep)
+    bool     beginGemVa();     // the per-client page-table gate (see the .cpp): prepare + walk are one critical section
+    void     endGemVa();
     void     flushBos();
     void     writePendingFence(uint64_t seq);
 

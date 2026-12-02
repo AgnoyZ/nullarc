@@ -161,7 +161,7 @@ int main() {
         CHECK_EQ(s2.init(d.os), Status::Ok);
         s2.used = kMaxTables - 2;
         s2.reserved = kMaxTables;
-        CHECK_EQ(s2.prepareRange(0x400000000ull, 64ull << 20), Status::Ok);
+        CHECK_EQ(s2.prepareRange(0x400000000ull, 64ull << 20, s2.used), Status::Ok);
         CHECK_EQ(s2.used, kMaxTables - 2);        // prepareRange reserves only; it hands no table out
         CHECK_EQ(s2.reserved, kMaxTables);
         s2.releaseChunks();
@@ -208,6 +208,114 @@ int main() {
         for (uint64_t p = 0; p < 8; p++) CHECK_EQ(sp.readPte(refuse.base + p * kPageBytes), 0ull);
     }
     // (A map refused because the reserved tables run out, and the rollback it gets, is section 2's sparse map.)
+
+    // ---- 4b. RC1: EVERY page-table write is flushed as a non-zero range, and a zero-byte flush FAILS ------------
+    // On live 6CDF4F65 gpuvm.cpp called phx_os_cache_maint(..., FLUSH_LINE, p, 0) in a per-line loop: the backend's
+    // `for (o = 0; o < 0; ...)` ran 0 clflush for a 64 MiB map, the GPU walked a stale root and CP stalled. These
+    // assertions make that impossible to reintroduce silently: the sim counts every ranged flush and refuses 0.
+    {
+        Space s;
+        CHECK_EQ(s.init(d.os), Status::Ok);
+        phx_os_sim_cache_reset(d.os);
+        CHECK_EQ(s.acquire(d.os, 16), Status::Ok);       // ensureTables: 5 chunks, each ONE 64 KiB range flush
+        for (uint32_t k = 0; k < kPtChunks; k++) {
+            if (!s.chunk[k]) continue;
+            CHECK_EQ(phx_os_sim_cache_was_flushed(d.os, s.chunkKva[k], kPtChunkBytes), 1);
+        }
+        struct phx_os_sim_cache_counters st{};
+        phx_os_sim_cache_stats(d.os, &st);
+        CHECK_EQ(st.flush_line_calls, 5ull);
+        CHECK_EQ(st.flush_line_bytes, 5ull * kPtChunkBytes);
+        CHECK_EQ(st.flush_line_zero_refused, 0ull);
+
+        phx_os_mem *big = nullptr;
+        CHECK_EQ(phx_os_mem_alloc(d.os, PHX_OS_MEM_SYS_PAGES, 64ull << 20, kPageBytes, &big), 0);
+        const uint64_t kPages64M = (64ull << 20) / kPageBytes;      // 16384 leaves
+        phx_os_sim_cache_reset(d.os);
+        phx_os_mutex_lock(gpu);
+        CHECK_EQ(s.mapPages(0x800000000ull, big, 0, 64ull << 20, kSysPage), Status::Ok);
+        phx_os_mutex_unlock(gpu);
+        struct phx_os_sim_cache_counters ms{};
+        phx_os_sim_cache_stats(d.os, &ms);
+        CHECK(ms.flush_line_calls >= kPages64M);                    // one 8-byte flush per leaf PTE...
+        CHECK(ms.flush_line_bytes >= kPages64M * sizeof(uint64_t));
+        CHECK(ms.flush_line_calls >= kPages64M + 2);                // ...plus the directory PDEs on the way
+        CHECK_EQ(ms.flush_line_zero_refused, 0ull);
+
+        phx_os_sim_cache_reset(d.os);
+        phx_os_mutex_lock(gpu);
+        CHECK_EQ(s.unmap(0x800000000ull, 64ull << 20), Status::Ok);
+        phx_os_mutex_unlock(gpu);
+        phx_os_sim_cache_stats(d.os, &ms);
+        CHECK(ms.flush_line_calls >= kPages64M);                    // every cleared PTE was flushed
+        CHECK(ms.flush_line_bytes >= kPages64M * sizeof(uint64_t));
+        CHECK_EQ(ms.flush_line_zero_refused, 0ull);
+
+        phx_os_mutex_lock(gpu);
+        CHECK_EQ(s.mapPages(0x900000000ull, big, 0, 4 * kPageBytes, kSysPage), Status::Ok);
+        phx_os_mutex_unlock(gpu);
+        phx_os_sim_cache_reset(d.os);
+        CHECK_EQ(s.revokePhys(0, ~0ull), 4u);                       // the four leaves just mapped
+        phx_os_sim_cache_stats(d.os, &ms);
+        CHECK_EQ(ms.flush_line_calls, 4ull);
+        CHECK_EQ(ms.flush_line_bytes, 4ull * sizeof(uint64_t));
+        CHECK_EQ(ms.flush_line_zero_refused, 0ull);
+
+        // The primitive itself: a 0-byte ranged flush is an ERROR (it used to be a silent success and 0 clflush).
+        phx_os_sim_cache_reset(d.os);
+        uint64_t dummy = 0;
+        CHECK_EQ(phx_os_cache_maint(d.os, PHX_OS_CACHE_FLUSH_LINE, &dummy, 0), 1);
+        CHECK_EQ(phx_os_cache_maint(d.os, PHX_OS_CACHE_WB_INV, &dummy, 0), 1);
+        phx_os_sim_cache_stats(d.os, &ms);
+        CHECK_EQ(ms.flush_line_zero_refused, 1ull);
+        CHECK_EQ(ms.wb_inv_zero_refused, 1ull);
+        CHECK_EQ(ms.flush_line_calls, 0ull);
+        CHECK_EQ(ms.wb_inv_calls, 0ull);
+        phx_os_mem_free(d.os, big);
+        s.releaseChunks();
+        CHECK(phx_os_sim_last_violation(d.os) == nullptr);
+    }
+
+    // ---- 4c. A BOUND Space (hw != 0) drives the eng17 invalidation after every table mutation -------------------
+    // mapSys/mapUma/unmapRange/vmidFree all run `if (s->hw) tlbFlush(os_, s->hw)` after the walk (their four call
+    // sites are asserted structurally in test_v2_abi_parity). Here the core contract is exercised directly: each
+    // mutation followed by that flush writes kRegInvEng17Req with the live request word, the way the shell does.
+    {
+        Space s;
+        CHECK_EQ(s.init(d.os), Status::Ok);
+        CHECK_EQ(s.acquire(d.os, 8), Status::Ok);
+        phx_os_mem *m2 = nullptr;
+        CHECK_EQ(phx_os_mem_alloc(d.os, PHX_OS_MEM_SYS_PAGES, 8 * kPageBytes, kPageBytes, &m2), 0);
+        auto encLocalRw = [](void *, uint64_t off) -> uint64_t { return encode(0x900000000ull + off, kLocalRw); };
+        s.hw = 8;
+        const uint32_t want = 0x00F80000u | (1u << 8) | 1u;   // the live eng17 request word for VMID 8
+        d.tlbWrites = 0; d.tlbReq = 0;
+        phx_os_mutex_lock(gpu);
+        CHECK_EQ(s.mapPages(0xa00000000ull, m2, 0, kPageBytes, kSysPage), Status::Ok);      // mapSys
+        if (s.hw) (void)tlbFlush(d.os, s.hw);
+        phx_os_mutex_unlock(gpu);
+        CHECK_EQ(d.tlbWrites, 1u); CHECK_EQ(d.tlbReq, want);
+        phx_os_mutex_lock(gpu);
+        CHECK_EQ(s.mapEncoded(0xa10000000ull, 0, kPageBytes, encLocalRw, nullptr), Status::Ok);   // mapUma
+        if (s.hw) (void)tlbFlush(d.os, s.hw);
+        phx_os_mutex_unlock(gpu);
+        CHECK_EQ(d.tlbWrites, 2u); CHECK_EQ(d.tlbReq, want);
+        phx_os_mutex_lock(gpu);
+        CHECK_EQ(s.unmap(0xa00000000ull, kPageBytes), Status::Ok);                          // unmapRange
+        if (s.hw) (void)tlbFlush(d.os, s.hw);
+        phx_os_mutex_unlock(gpu);
+        CHECK_EQ(d.tlbWrites, 3u); CHECK_EQ(d.tlbReq, want);
+        phx_os_mutex_lock(gpu);
+        const uint32_t hw = s.hw;                                                          // vmidFree's order
+        s.resetTables();
+        if (hw) (void)tlbFlush(d.os, hw);
+        phx_os_mutex_unlock(gpu);
+        CHECK_EQ(d.tlbWrites, 4u); CHECK_EQ(d.tlbReq, want);
+        CHECK_EQ(s.hw, 0u);
+        phx_os_mem_free(d.os, m2);
+        s.releaseChunks();
+    }
+
     // ---- 5. revokePhys clears LEAVES into a physical range and never a directory ----------------------------------
     {
         Space s;

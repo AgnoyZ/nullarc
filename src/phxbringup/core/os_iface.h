@@ -140,6 +140,8 @@ int  phx_os_mem_import (phx_os_ctx *ctx, uint64_t user_va, uint64_t bytes, void 
 int  phx_os_cache_maint(phx_os_ctx *ctx, int op, const void *kva, uint64_t bytes);
 //   The backend owns the HDP-flush dword the live kext discovers at start (phx-hdp-flush-dword): WC_DRAIN writes
 //   it and reads GRBM_STATUS (dword 0x0DE3) back, exactly as hdpFlush() does.
+//   FLUSH_LINE and WB_INV are RANGED: bytes == 0 is an ERROR (non-zero return), because it issues no clflush at
+//   all and used to be a silent success -- the live 6CDF4F65 RC1 (0 clflush for a 64 MiB page-table map).
 
 // =============================================================================================================
 //  10-14  mutex + condition (one primitive set; the sleep/wake pair is the condvar)
@@ -199,6 +201,17 @@ void phx_os_sim_advance(phx_os_ctx *ctx, uint64_t ns);      // move the fake clo
 uint64_t phx_os_sim_mmio_write_log(phx_os_ctx *ctx, uint32_t *reg, uint32_t *val, uint32_t max); // drain the write log
 uint32_t phx_os_sim_mmio_read_count(phx_os_ctx *ctx, uint32_t reg);
 uint32_t phx_os_sim_hdp_flush_count(phx_os_ctx *ctx);
+// Cache-maintenance accounting (the RC1 gate): every PHX_OS_CACHE_FLUSH_LINE / PHX_OS_CACHE_WB_INV call is
+// counted with its byte length, and a zero-byte range is REFUSED and counted. was_flushed() answers whether
+// some recorded call covered [kva, kva+bytes) (a 64-entry ring), so a test can prove a page-table chunk was
+// flushed as a range and not left to a silent 0-byte loop.
+struct phx_os_sim_cache_counters {
+    uint64_t flush_line_calls, flush_line_bytes, flush_line_zero_refused;
+    uint64_t wb_inv_calls, wb_inv_bytes, wb_inv_zero_refused;
+};
+void phx_os_sim_cache_stats(phx_os_ctx *ctx, struct phx_os_sim_cache_counters *out);
+void phx_os_sim_cache_reset(phx_os_ctx *ctx);
+int  phx_os_sim_cache_was_flushed(phx_os_ctx *ctx, const void *kva, uint64_t bytes);
 // The violation recorder: when strict_lock_order is 0, the first violation is described here instead of aborting.
 struct phx_os_sim_violation { int kind; int outer_rank; int inner_rank; const char *blocking_call; };
 // kind: 1 rank inversion, 2 blocking call under a mutex, 3 doorbell written without an HDP flush first

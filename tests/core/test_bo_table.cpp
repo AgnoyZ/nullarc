@@ -157,6 +157,31 @@ int main() {
     CHECK_EQ(end.liveBos, 0u); CHECK_EQ(end.liveMaps, 0u); CHECK_EQ(end.zombies, 0u); CHECK_EQ(end.freeSlots, mm::kMaxBos - 1);
     CHECK_EQ(end.visUsed + end.hiUsed + end.gttUsed + end.hostUsed, 0ull);
     dev.deleteTable(t);
+
+    // ---- RC3: a MAP with the GPU not ready is refused and records NOTHING (no phantom ibCovered entry) ----------
+    // The v2 shell's old doGemVa skipped ensureVmid/prepareSpace and still called table_.map: the record existed
+    // with vmid 0 and no page tables, yet ibCovered() vouched for it on a later submit. The invariant is enforced
+    // here too, so every caller of BoTable gets it.
+    {
+        SimDev dev2;
+        mm::BoTable *g = dev2.newTable();
+        mm::BoHandle h{}; uint64_t sz = 0; uint32_t d = 0, b = 0;
+        CHECK_EQ(g->create(mm::BoCreateIn{8192, 0, mm::kDomainGtt, 0}, &h, &sz, &d, &b), Status::Ok);
+        const uint64_t va = 0x20000000ull;
+        const uint32_t kExec = 1u << 3;                       // PHX_AMDGPU_VM_PAGE_EXECUTABLE
+        dev2.gpu.ready = false;
+        CHECK_EQ(g->map(mm::toUserspace(h), va, 0, 8192, kExec, mm::kVaOpMap), Status::NotReady);
+        g->lock(); CHECK(!g->ibCovered(va, 8192)); g->unlock();
+        CHECK_EQ(g->stats().liveMaps, 0u);
+        CHECK_EQ(dev2.gpu.ptes.size(), 0u);
+        dev2.gpu.ready = true;
+        CHECK_EQ(g->map(mm::toUserspace(h), va, 0, 8192, kExec, mm::kVaOpMap), Status::Ok);
+        g->lock(); CHECK(g->ibCovered(va, 8192)); g->unlock();
+        g->closeAll();
+        dev2.deleteTable(g);
+        dev2.expectNoLeaks();
+    }
+
     printf("test_bo_table: OK (%d ops)\n", kOps);
     return 0;
 }
