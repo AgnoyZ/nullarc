@@ -139,6 +139,7 @@ IOReturn IOAccelPhxNativeClient::externalMethod(uint32_t selector, IOExternalMet
     case PHXN_SEL_DBG_SYSMEM: return doDbgSysMem(a);
     case PHXN_SEL_DBG_ADOPTQ: return doDbgAdoptQueue(a);
     case PHXN_SEL_DBG_CLAIM: return doDbgClaim(a);
+    case PHXN_SEL_DBG_FAULT: return doDbgFault(a);
     default: return kIOReturnBadArgument;
     }
 }
@@ -448,6 +449,11 @@ IOReturn IOAccelPhxNativeClient::doWaitSeq(IOExternalMethodArguments *a) {
         if (retired >= target) {
             flushBos();
             if (pendFenceSeq_ && pendFenceSeq_ <= retired) writePendingFence(pendFenceSeq_);
+        } else if (timeout != 0) {
+            // A client-observed wait TIMEOUT (the RADV VK_TIMEOUT path): retain it as the first fault, once, if
+            // the queue's own fence still says this sequence has not finished. A zero-timeout call is a query,
+            // not a failed submission, and never captures. Failure path only, never per submit.
+            owner_->noteWaitTimeout(target, proc_selfpid());
         }
         a->scalarOutput[0] = retired < target;
         a->scalarOutput[1] = retired;

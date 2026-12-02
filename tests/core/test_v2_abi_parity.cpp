@@ -44,7 +44,8 @@ static_assert(PHXN_SEL_DBG_SMU == 100 && PHXN_SEL_DBG_PSP_RING == 101 && PHXN_SE
               PHXN_SEL_DBG_PSP_SUBMIT == 103 && PHXN_SEL_DBG_FW_STAGE == 104 && PHXN_SEL_DBG_PSP_LOADIPFW == 105 &&
               PHXN_SEL_DBG_PSP_CTL == 106 && PHXN_SEL_DBG_PSP_RAW == 107 && PHXN_SEL_DBG_WRITE_REG == 108 &&
               PHXN_SEL_DBG_VRAM_WRITE == 109 && PHXN_SEL_DBG_DOORBELL == 110 && PHXN_SEL_DBG_SYSMEM == 111 &&
-              PHXN_SEL_DBG_ADOPTQ == 112 && PHXN_SEL_DBG_CLAIM == 113, "debug selectors 100..113");
+              PHXN_SEL_DBG_ADOPTQ == 112 && PHXN_SEL_DBG_CLAIM == 113 && PHXN_SEL_DBG_FAULT == 114,
+              "debug selectors 100..114");
 static_assert(PHXN_ABI_VERSION == 1 && PHXN_ABI_MINOR == 12, "ABI 1.12");
 static_assert(kKextBuild == 36, "phx-build 36");
 static_assert(PHXN_MAX_BOS == 4096 && PHXN_MAX_IBS == 64 && PHXN_MAX_CTX == 64 && PHXN_FENCE_SLOTS == 16,
@@ -174,7 +175,7 @@ static void testSysctlRegistration() {
 }
 
 static void testPropTable() {
-    CHECK_EQ(kPropCount, 27u);
+    CHECK_EQ(kPropCount, 28u);
     std::set<std::string> keys;
     for (uint32_t i = 0; i < kPropCount; i++) {
         CHECK_EQ((uint32_t)kProps[i].prop, i);
@@ -197,16 +198,25 @@ static void testPropTable() {
         for (uint32_t i = 0; i < kPropCount; i++) if (std::strcmp(kProps[i].key, k) == 0) found = true;
         if (!found) { fprintf(stderr, "missing live property: %s\n", k); std::exit(1); }
     }
+    CHECK(std::strcmp(kProps[(uint32_t)Prop::Startup].key, "phx-startup") == 0);
+    CHECK_EQ(kProps[(uint32_t)Prop::Startup].kind, '3');
+    // the startup contract's sequence is a bit set, and only ever OR-ed
+    CHECK_EQ(kStartupService, 1u << 0);
+    CHECK_EQ(kStartupComputeQueue, 1u << 1);
+    CHECK_EQ(kStartupGfxQueue, 1u << 2);
+    CHECK_EQ(kStartupPm, 1u << 3);
+    CHECK_EQ(kStartupClaimed, 1u << 4);
+    CHECK_EQ(kStartupFault, 1u << 5);
     CHECK(std::strcmp(kStage, "V2") == 0);
 }
 
 static void testSelectorTable() {
-    CHECK_EQ(kSelectorCount, 26u);
+    CHECK_EQ(kSelectorCount, 27u);
     std::set<uint32_t> sels;
     for (uint32_t i = 0; i < kSelectorCount; i++) CHECK(sels.insert(kSelectors[i].sel).second);
     for (uint32_t s = 0; s <= 8; s++) CHECK(sels.count(s) == 1);
     CHECK(sels.count(21) && sels.count(22) && sels.count(30));
-    for (uint32_t s = 100; s <= 113; s++) CHECK(sels.count(s) == 1);
+    for (uint32_t s = 100; s <= 114; s++) CHECK(sels.count(s) == 1);
 }
 
 // ---- 3. the audited backend fixes ------------------------------------------------------------------------------------
@@ -339,7 +349,49 @@ static void testV2VmFixes() {
     CHECK(has(gv, "endGemVa()"));
 }
 
-// ---- 5. RC1 at the source: no ranged flush with a literal 0 anywhere in the core -------------------------------
+// ---- 5. the startup-order and first-fault fixes, as structural properties of kernel-only code --------------------
+static void testV2StartupFixes() {
+    const std::string svc = repoFile("src/phxbringup/v2/PhxBringupService.cpp");
+    CHECK(!svc.empty());
+    const std::string start = functionBody(svc, "bool PhxBringup::start(");
+    CHECK(!start.empty());
+    // Sysctls are registered eagerly in start(), before the timers and registerService: the boot scripts wait for
+    // debug.phx_pm_state, and a client-open-only registration made that wait time out on every boot without one.
+    CHECK(start.find("registerSysctlsOnce();") != std::string::npos);
+    CHECK(start.find("registerSysctlsOnce();") < start.find("registerService();"));
+    CHECK(start.find("__atomic_or_fetch(&startupFlags_, kStartupService") < start.find("registerService();"));
+    // PM readiness is the DPM RANGE, not state=1: build-36 acceptance measured state=1 with dpm_min=dpm_max=0
+    // before GFX IMU, and 800..2700 after adoption re-ran setup().
+    CHECK(has(svc, "pm.state == 1 && pm.dpmMin > 0 && pm.dpmMax > pm.dpmMin"));
+    CHECK(has(svc, "__atomic_or_fetch(&startupFlags_, kStartupPm"));
+    // claim is once per boot: a retried claim succeeds without re-running matching over a live accelerator.
+    // registerService() is void in the kernel SDK, so the observable claim evidence is the property plus the
+    // kStartupClaimed bit (verified by the startup tool with a deadline), not a synchronous return value.
+    CHECK(has(svc, "if (!OSCompareAndSwap(0, 1, &claimed_)) return kIOReturnSuccess;"));
+    CHECK(has(svc, "pci_->registerService();"));
+    CHECK(!has(svc, "if (!pci_->registerService())"));
+    CHECK(has(svc, "__atomic_or_fetch(&startupFlags_, kStartupClaimed"));
+    // adoption publishes its phase and never reinitializes a different geometry
+    CHECK(has(svc, "qi ? kStartupGfxQueue : kStartupComputeQueue"));
+    CHECK(has(svc, "if (r == phx::Status::Busy) {"));
+    // the client's timed-out wait feeds the capture-once path
+    const std::string cl = repoFile("src/phxbringup/v2/PhxNativeClient.cpp");
+    CHECK(has(cl, "owner_->noteWaitTimeout(target, proc_selfpid());"));
+    // the watchdog captures BEFORE the stage-1 kill, and retains rather than overwrites
+    const std::string wd = repoFile("src/phxbringup/core/sched/watchdog.cpp");
+    CHECK(has(wd, "captureFaultLocked(FaultReason::HangStage1, k, act[k].seq, 0, 1);"));
+    CHECK(wd.find("captureFaultLocked(FaultReason::HangStage1") < wd.find("ops.killWaves(ops.ctx, a.vmid, false)"));
+    const std::string fault = repoFile("src/phxbringup/core/sched/fault.cpp");
+    CHECK(!fault.empty());
+    CHECK(has(fault, "if (__atomic_load_n(&fault.valid, __ATOMIC_ACQUIRE) != 0)"));
+    CHECK(has(fault, "fault.laterEvents++"));
+    CHECK(has(fault, "__atomic_store_n(&fault.valid, 1u, __ATOMIC_RELEASE)"));
+    // adoption is once per boot inside the scheduler too: same geometry is Ok, a different one is refused
+    const std::string ring = repoFile("src/phxbringup/core/sched/ring.cpp");
+    CHECK(has(ring, "return same ? Status::Ok : Status::Busy;"));
+}
+
+// ---- 6. RC1 at the source: no ranged flush with a literal 0 anywhere in the core -------------------------------
 static void testCacheMaintAudit() {
     const std::string vm = repoFile("src/phxbringup/core/vm/gpuvm.cpp");
     CHECK(!vm.empty());
@@ -369,6 +421,7 @@ int main() {
     testSelectorTable();
     testBackendFixes();
     testV2VmFixes();
+    testV2StartupFixes();
     testCacheMaintAudit();
     fprintf(stderr, "test_v2_abi_parity: OK\n");
     return 0;

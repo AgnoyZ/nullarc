@@ -199,6 +199,9 @@ enum class Prop : uint16_t {
     UmaRccMemsizeMb, UmaDiscoveryValid, UmaDiscoveryOffset, UmaDiscoverySig, UmaAliasMatched, UmaAliasSame,
     UmaAliasTotal, UmaAliasNonzero, UmaPlanValid, UmaPilotOffset, UmaPilotBytes, UmaPilotHostStatus,
     UmaFullBytes, UmaFullHostStatus,
+    // v2 startup contract: bit0 service, bit1/2 compute/gfx queue adopted, bit3 PM ready, bit4 accelerator
+    // claimed, bit5 first fault captured (see kStartup*). Monotonic for the life of the service.
+    Startup,
 };
 
 struct PropSpec { const char *key; char kind; Prop prop; };
@@ -231,11 +234,22 @@ static constexpr PropSpec kProps[] = {
     {"phx-uma-pilot-host-status",   '3', Prop::UmaPilotHostStatus},
     {"phx-uma-full-bytes",          '6', Prop::UmaFullBytes},
     {"phx-uma-full-host-status",    '3', Prop::UmaFullHostStatus},
+    {"phx-startup",                 '3', Prop::Startup},
 };
 static constexpr uint32_t kPropCount = sizeof(kProps) / sizeof(kProps[0]);
-static constexpr uint32_t kPropVarCount = static_cast<uint32_t>(Prop::UmaFullHostStatus) + 1;
+static constexpr uint32_t kPropVarCount = static_cast<uint32_t>(Prop::Startup) + 1;
 static_assert(kPropCount == kPropVarCount, "every Prop has exactly one row, in enum order");
-static_assert(kPropCount == 27, "27 live keys + the v2 identity");
+static_assert(kPropCount == 28, "27 live keys + the v2 identity + the v2 startup contract");
+
+// ---- the v2 startup contract's observable bits (the phx-startup property) ------------------------------------------
+// The ordering contract the startup tool enforces: SERVICE -> COMPUTE/GFX QUEUES -> PM -> CLAIM, each bit only ever
+// set, never cleared for the life of the service. FAULT is informational (the first-fault snapshot is valid).
+static constexpr uint32_t kStartupService      = 1u << 0;
+static constexpr uint32_t kStartupComputeQueue = 1u << 1;
+static constexpr uint32_t kStartupGfxQueue     = 1u << 2;
+static constexpr uint32_t kStartupPm           = 1u << 3;
+static constexpr uint32_t kStartupClaimed      = 1u << 4;
+static constexpr uint32_t kStartupFault        = 1u << 5;
 
 // ---- selectors -----------------------------------------------------------------------------------------------------
 // The ABI selectors the client must answer, exactly as PhxNativeABI.h numbers them. G2 checks the set.
@@ -252,9 +266,10 @@ static constexpr SelectorSpec kSelectors[] = {
     {PHXN_SEL_DBG_WRITE_REG, "DBG_WRITE_REG"}, {PHXN_SEL_DBG_VRAM_WRITE, "DBG_VRAM_WRITE"},
     {PHXN_SEL_DBG_DOORBELL, "DBG_DOORBELL"}, {PHXN_SEL_DBG_SYSMEM, "DBG_SYSMEM"},
     {PHXN_SEL_DBG_ADOPTQ, "DBG_ADOPTQ"}, {PHXN_SEL_DBG_CLAIM, "DBG_CLAIM"},
+    {PHXN_SEL_DBG_FAULT, "DBG_FAULT"},
 };
 static constexpr uint32_t kSelectorCount = sizeof(kSelectors) / sizeof(kSelectors[0]);
-static_assert(kSelectorCount == 26, "0..8, 21, 22, 30 and 100..113");
+static_assert(kSelectorCount == 27, "0..8, 21, 22, 30 and 100..114");
 
 // The one debug-selector gate: root AND the boot-arg phxdebug=1 (the live kext's rule). Compiled in unless a build
 // sets -DPHX_DEBUG_SELECTORS=0, so a release kext can drop the whole selector block.

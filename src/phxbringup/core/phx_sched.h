@@ -121,6 +121,39 @@ struct Ops {
     // A submission dropped by a soft reset (it will never finish). Runs under gpuLock, before the queue is
     // restarted, so the shell can account for it and tell the client (optional).
     void (*lost)(void *ctx, uint64_t seq, int32_t pid) = nullptr;
+    // The process name for the first-fault snapshot, resolved ONCE at capture time (optional). Runs under gpuLock;
+    // the shell's implementation takes its telemetry lock, which is rank Telemetry (3) -- Gpu (2) -> Telemetry (3)
+    // is the documented ascending order. Returns the length copied (0 when unknown). No allocation, no blocking.
+    uint32_t (*procName)(void *ctx, int32_t pid, char *out, uint32_t cap) = nullptr;
+};
+
+// ---- the first-fault snapshot ---------------------------------------------------------------------------------------
+// Captured ONCE, at the first evidence that a submission cannot finish: the watchdog's stage 1 (the earliest point,
+// where the queue history and the VMID binding are still intact), a client wait that timed out, or a reset that
+// finds no earlier capture. Written under gpuLock with no allocation and no logging, and retained across every
+// later kill/reset (laterEvents counts them), so the consequence never overwrites the cause.
+enum class FaultReason : uint32_t {
+    None = 0, HangStage1 = 1, HangStage2 = 2, HangStage3 = 3, WaitTimeout = 4, SoftReset = 5,
+};
+struct Fault {
+    uint32_t valid;        // 1 once captured; release-published, readers copy under gpuLock
+    uint32_t reason;       // FaultReason
+    uint32_t queue;        // 0 compute, 1 gfx, 0xFFFFFFFF when no queue can be named
+    uint32_t stage;        // watchdog stage (1..3), 0 for a wait timeout / reset
+    uint32_t generation;   // the scheduler generation at capture: a ticket carrying it is Faulted, not Busy
+    uint32_t vmid;         // the hardware VMID of the oldest unfinished submission (0 unknown)
+    uint32_t resets;       // that queue's soft-reset count at capture
+    uint32_t laterEvents;  // further fault events after the retained capture; the snapshot itself never changes
+    int32_t  pid;          // the submitting process
+    char     name[16];     // its proc_name at capture ("" when unavailable)
+    uint64_t seq;          // the oldest unfinished sequence (0 when none was in flight)
+    uint64_t fence;        // the queue's fence at capture
+    uint64_t nowNs;        // capture time (monotonic)
+    uint64_t submitNs;     // when seq was submitted (0 when unknown)
+    uint32_t head, tail;   // the queue's history window at capture
+    uint32_t wptr, doneEnd;
+    uint32_t vmCtx;        // the context the VMID was bound to (GPUVM's last transition for it)
+    uint64_t vmLastSeq;    // the newest sequence noted on that VMID
 };
 
 // ---- the scheduler -------------------------------------------------------------------------------------------------
@@ -161,6 +194,7 @@ struct Scheduler {
     uint32_t lostEvictedGen = 0;       // the newest generation whose range was forgotten: a ticket at or below
                                        // it is unknown (StaleHandle), never Ok
     volatile uint32_t generation;      // +1 at every soft reset (what a Ticket carries); atomic: result() reads it unlocked
+    Fault    fault{};                  // the retained first-fault snapshot (see captureFaultLocked)
 
     Status init(phx_os_ctx *ctx, const Aperture *aperture, uint64_t mcBase, phx_os_mutex *gpuLock,
                 vm::VmidLender *lender, const Ops &ops);
@@ -201,6 +235,15 @@ struct Scheduler {
     // (stage 3 is what the pinned driver lacks: there, a queue the kills do not free stays wedged).
     void tick(uint64_t nowNs);
 
+    // ---- the first-fault snapshot (read-only diagnostics) ---------------------------------------------------------
+    // A client wait for `seq` timed out: capture it if nothing was captured yet. Takes gpuLock (the caller holds no
+    // lock), never blocks on anything else, and never logs. Called only on the failure path, never per submit.
+    void noteWaitTimeout(uint64_t seq, int32_t pid);
+    // Copies the retained snapshot under gpuLock. False when nothing has been captured (a healthy device).
+    bool faultSnapshot(Fault *out);
+    // Lock-free "has anything been captured": the shell's PM tick uses it to avoid taking gpuLock every tick.
+    bool faultValid() const { return __atomic_load_n(&fault.valid, __ATOMIC_ACQUIRE) != 0; }
+
     // ---- reset -----------------------------------------------------------------------------------------------------
     // Drops the work that will never finish and restarts the rings. Ops::softReset first (no lock held: the IP
     // layer's own reset, under its leaf lock), then under gpuLock: every submission still in flight is reported
@@ -221,6 +264,10 @@ private:
     void takeTsWindow(Queue &c, uint64_t fenceOff);
     void rememberLost(uint64_t lo, uint64_t hi);
     void restartQueue(Queue &c);
+    // Writes the one retained snapshot if none is valid yet; otherwise only bumps laterEvents. gpuLock held.
+    void captureFaultLocked(FaultReason reason, uint32_t qi, uint64_t seq, int32_t pid, uint32_t stage);
+    // The queue whose history holds `seq`; 0xFFFFFFFF when no queue does (already retired or reset away).
+    uint32_t queueHoldingLocked(uint64_t seq) const;
     // The 64-bit fence as two dwords, low first. gpuLock held (softReset / adopt).
     void writeFence(const Queue &c, uint64_t v);
     // Which of q[] a queue is (0 compute, 1 gfx).

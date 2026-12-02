@@ -64,6 +64,18 @@ enum {
     PHXN_SEL_DBG_VRAM_WRITE = 109, /* in: [0] VRAM byte offset (dword-aligned) [1] dword value; writes via BAR0. */
     PHXN_SEL_DBG_ADOPTQ = 112,     /* in: [0] ring VRAM off [1] ring dwords [2] wb VRAM off (wptr shadow at +16) [3] doorbell byte off [4] wptr [5] fence VRAM off | queue (0 compute, 1 gfx) */
     PHXN_SEL_DBG_CLAIM = 113,      /* in: [0] 1 = mark the GPU driven (nmxgpu-claimed) and re-run matching so PhxAccel starts. */
+    PHXN_SEL_DBG_FAULT = 114,      /* in: [0] 0 (query). Read-only first-fault snapshot, 16 scalar outputs:
+                                      [0] magic 0x50484631 ('PHF1')
+                                      [1] valid | reason<<8 | queue<<16 | stage<<24
+                                          (reason: 1 hang stage 1, 2 stage 2, 3 stage 3, 4 wait timeout, 5 soft reset;
+                                           queue: 0 compute, 1 gfx, 0xff none)
+                                      [2] generation at capture  [3] oldest unfinished seq  [4] queue fence
+                                      [5] hardware VMID          [6] pid (sign-extended)      [7] capture now ns
+                                      [8] submit ns of seq       [9] resets | laterEvents<<32
+                                      [10] head | tail<<32       [11] wptr | doneEnd<<32
+                                      [12] GPUVM context          [13] GPUVM last seq for that VMID
+                                      [14] proc_name[0..7]        [15] proc_name[8..15]
+                                      All zero but the magic when valid == 0 (a healthy device). Never writes. */
     PHXN_SEL_DBG_SYSMEM = 111,     /* in: [0] op (1 alloc [1] bytes, 2 read [1] off, 3 write [1] off [2] val, 4 free)  out: [0] phys  [1] len/value */
     PHXN_SEL_DBG_DOORBELL = 110,   /* in: [0] doorbell BAR2 byte offset (8-aligned) [1] value lo [2] value hi; writes a 64-bit doorbell. */
 };

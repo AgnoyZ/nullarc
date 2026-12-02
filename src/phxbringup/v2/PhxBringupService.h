@@ -74,6 +74,10 @@ public:
 
     IOReturn adoptQueue(const uint64_t in[6]);
     IOReturn claimAccel();
+    // The client's wait for `seq` timed out: let the scheduler retain it as the first fault (capture-once).
+    void     noteWaitTimeout(uint64_t seq, int32_t pid);
+    // Read-only copy of the retained first-fault snapshot (debug selector 114).
+    bool     faultSnapshot(phx::sched::Fault *out);
 
     // ---- the GPU services core asks for ----------------------------------------------------------------
     bool     gpuReady() const;
@@ -113,7 +117,10 @@ public:
     void telemetrySubmit(int32_t pid, uint64_t submitNs);
     void telemetryGpuTime(int32_t pid, uint64_t gpuNs, bool fromHw);
     void telemetrySnapshot(PhxGpuTelemetrySnapshot *out);
+    // The retained proc_name for a pid, for the scheduler's first-fault capture (takes telemetryLock_).
+    uint32_t telemetryName(int32_t pid, char *out, uint32_t cap);
     void refreshSysctls();     // objects -> values (and the tuning inputs -> objects), the PM tick calls it
+    void publishStartup();     // publishes phx-startup when a bit changed (the startup contract's sequence)
 
     // The scheduler's Ops: they only forward; no algorithm here.
     void schedKillWaves(uint32_t vmid, bool all);
@@ -185,6 +192,9 @@ private:
     volatile bool stopped_ = false;
     volatile UInt32 sysctlUp_ = 0;
     volatile UInt32 bringupState_ = 0;   // 0 not tried, 1 in progress, 2 up, 3 failed
+    volatile UInt32 startupFlags_ = 0;   // phx-startup: kStartup* bits, monotonically OR-ed
+    UInt32        publishedStartup_ = 0; // under stateLock_: the last value written to the registry
+    volatile UInt32 claimed_ = 0;        // 1 after claimAccel registered the accelerator match (once per boot)
     volatile SInt32 sessionOpen_ = 0;
     volatile SInt32 softResets_ = 0;
     volatile SInt32 umaAliasMatched_ = 0;

@@ -176,6 +176,42 @@ IOReturn IOAccelPhxNativeClient::doDbgClaim(IOExternalMethodArguments *a) {
     return owner_->claimAccel();
 }
 
+// The first-fault snapshot, packed for exactly 16 scalar outputs (see PhxNativeABI.h's selector comment). Read
+// only: nothing here captures, resets, clears or writes. A healthy device answers magic + valid == 0.
+static uint64_t faultNameWord(const char name[16], uint32_t word) {
+    uint64_t v = 0;
+    for (uint32_t i = 0; i < 8; i++) v |= static_cast<uint64_t>(static_cast<uint8_t>(name[word * 8 + i])) << (8 * i);
+    return v;
+}
+
+IOReturn IOAccelPhxNativeClient::doDbgFault(IOExternalMethodArguments *a) {
+    if (!debugAllowed()) return owner_->debugEnabled() ? kIOReturnNotPrivileged : kIOReturnUnsupported;
+    if (!shape(a, 1, 16, 0, 0) || a->scalarInput[0] != 0) return kIOReturnBadArgument;
+    phx::sched::Fault f{};
+    const bool valid = owner_->faultSnapshot(&f);
+    for (uint32_t i = 0; i < 16; i++) a->scalarOutput[i] = 0;
+    a->scalarOutput[0] = 0x50484631u;   // 'PHF1': proves selector 114 answers, also when nothing was captured
+    if (!valid) return kIOReturnSuccess;
+    a->scalarOutput[1] = static_cast<uint64_t>(f.valid & 0xFFu) | (static_cast<uint64_t>(f.reason & 0xFFu) << 8) |
+                         (static_cast<uint64_t>(f.queue <= 1 ? f.queue : 0xFFu) << 16) |
+                         (static_cast<uint64_t>(f.stage & 0xFFu) << 24);
+    a->scalarOutput[2] = f.generation;
+    a->scalarOutput[3] = f.seq;
+    a->scalarOutput[4] = f.fence;
+    a->scalarOutput[5] = f.vmid;
+    a->scalarOutput[6] = static_cast<uint64_t>(static_cast<int64_t>(f.pid));
+    a->scalarOutput[7] = f.nowNs;
+    a->scalarOutput[8] = f.submitNs;
+    a->scalarOutput[9] = static_cast<uint64_t>(f.resets) | (static_cast<uint64_t>(f.laterEvents) << 32);
+    a->scalarOutput[10] = static_cast<uint64_t>(f.head) | (static_cast<uint64_t>(f.tail) << 32);
+    a->scalarOutput[11] = static_cast<uint64_t>(f.wptr) | (static_cast<uint64_t>(f.doneEnd) << 32);
+    a->scalarOutput[12] = f.vmCtx;
+    a->scalarOutput[13] = f.vmLastSeq;
+    a->scalarOutput[14] = faultNameWord(f.name, 0);
+    a->scalarOutput[15] = faultNameWord(f.name, 1);
+    return kIOReturnSuccess;
+}
+
 #else   // PHX_DEBUG_SELECTORS: a release kext drops the whole block; the dispatcher still answers
 IOReturn IOAccelPhxNativeClient::doDbgSmu(IOExternalMethodArguments *) { return kIOReturnUnsupported; }
 IOReturn IOAccelPhxNativeClient::doDbgPspRing(IOExternalMethodArguments *) { return kIOReturnUnsupported; }
@@ -191,4 +227,5 @@ IOReturn IOAccelPhxNativeClient::doDbgDoorbell(IOExternalMethodArguments *) { re
 IOReturn IOAccelPhxNativeClient::doDbgSysMem(IOExternalMethodArguments *) { return kIOReturnUnsupported; }
 IOReturn IOAccelPhxNativeClient::doDbgAdoptQueue(IOExternalMethodArguments *) { return kIOReturnUnsupported; }
 IOReturn IOAccelPhxNativeClient::doDbgClaim(IOExternalMethodArguments *) { return kIOReturnUnsupported; }
+IOReturn IOAccelPhxNativeClient::doDbgFault(IOExternalMethodArguments *) { return kIOReturnUnsupported; }
 #endif

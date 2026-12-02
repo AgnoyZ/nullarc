@@ -630,7 +630,7 @@ CORE_SIM       := $(CORE_DIR)/backend_sim.cpp $(wildcard $(CORE_DIR)/mm/*.cpp) \
 CORE_UNIT_TESTS := test_os_iface_sim test_bo_table test_uma_pool test_zombie_retire \
                    test_s4_save_restore test_budgets test_lock_order test_pinned_parity test_gpuvm \
                    test_submit_golden test_watchdog test_softreset test_ip_lifecycle test_pm_gate \
-                   test_v2_abi_parity test_smu13_dpm test_smu13_dpm_san
+                   test_fault_capture test_v2_abi_parity test_smu13_dpm test_smu13_dpm_san
 CORE_TSAN_TESTS := tsan_bo_churn tsan_uma_churn tsan_sched_vm_churn tsan_pm_gate_churn tsan_gpuvm_prepare
 
 # G6: the pinned driver's doBoCreate / doBoFree / doGemVa, sliced verbatim from the UMA-STAGED source (what the

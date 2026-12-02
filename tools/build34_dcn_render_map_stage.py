@@ -9,7 +9,7 @@ from test_build34_exact_ownership import method
 DRIVER = "src/phxbringup/PhxBringup.cpp"
 DRIVER_SHA256 = "81f45aa2e8166bc6ebed4106129bebebfd70f9b4bbea6dbe389be46263e3c699"
 ABI = "src/phxbringup/PhxNativeABI.h"
-ABI_SHA256 = "cb37e93dcab4faf8c9e672ad04793f2e363ae1e815c9913251cebcff5cd42c90"
+ABI_SHA256 = "eba2090c0b9c1174e33f03cc63651add59e9e433743811d1b57a7ed2d981b782"
 
 
 def stage(driver, abi):
