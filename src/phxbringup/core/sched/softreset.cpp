@@ -1,0 +1,116 @@
+// SPDX-License-Identifier: MIT
+// sched/softreset.cpp — recovering a queue the kills did not free, and what a caller learns of it.
+//
+// The pinned driver has no reset: once both of hangCheck's kills have run and the fence still does not move, the
+// queue is wedged until the driver is reloaded. softReset() drops the work that will never finish:
+//
+//   1. Ops::softReset -- the IP layer's reset (ip::Device::softReset), with NO lock held: the blocks take their
+//      own leaf locks, as killWaves takes the RLC lock.
+//   2. Under gpuLock: every submission still in flight is reported lost, each queue restarts empty with its fence
+//      at the newest sequence, and `generation` is bumped.
+//
+// What that gives a caller: a Ticket taken before the reset reports Faulted (its work was lost, it did not
+// finish), and every waiter on retired() is released, because nothing older than the newest sequence is running
+// any more. Without the generation, a lost submission would be Busy forever.
+#include "phx_sched.h"
+
+namespace phx {
+namespace sched {
+
+void Scheduler::rememberLost(uint64_t lo, uint64_t hi) {
+    if (lostCount == kLostHistory) {   // full: forget the oldest
+        for (uint32_t i = 1; i < kLostHistory; i++) lost[i - 1] = lost[i];
+        lostCount--;
+    }
+    lost[lostCount++] = Lost{lo, hi, __atomic_load_n(&generation, __ATOMIC_RELAXED)};   // under gpuLock
+}
+
+Status Scheduler::result(const Ticket &t) const {
+    if (t.seq == 0) return Status::BadArgument;
+    // Lost ranges first. A reset sets every fence to the newest sequence, so a DROPPED ticket would otherwise
+    // read as finished: the fence cannot tell "done" from "given up on". softReset writes the ranges and then
+    // bumps the generation; a reader that sees the bumped generation sees the ranges.
+    const uint32_t gen = __atomic_load_n(&generation, __ATOMIC_ACQUIRE);
+    if (gen != t.generation) {
+        for (uint32_t i = 0; i < lostCount && i < kLostHistory; i++)
+            if (lost[i].generation == t.generation && t.seq >= lost[i].lo && t.seq <= lost[i].hi) return Status::Faulted;
+        if (gen - t.generation >= kLostHistory) return Status::StaleHandle;   // older than what is remembered
+    }
+    // Not lost: then the fence decides. A ticket taken before a reset that is in no lost range retired before
+    // the reset took the lock, and its sequence is <= the reset's fence.
+    return retired() >= t.seq ? Status::Ok : Status::Busy;
+}
+
+Status Scheduler::wait(const Ticket &t, uint64_t timeoutNs) {
+    const uint64_t start = os ? phx_os_time_ns(os) : 0;
+    for (;;) {
+        const Status r = result(t);
+        if (r != Status::Busy) return r;
+        if (timeoutNs && phx_os_time_ns(os) - start >= timeoutNs) return Status::Busy;
+        phx_os_sleep_us(os, 1000);   // may block: never under a mutex
+    }
+}
+
+// One queue, under gpuLock: its in-flight range goes into the lost history, and it restarts empty.
+void Scheduler::restartQueue(Queue &c) {
+    if (!isReady(c)) return;
+    if (c.tail != c.head) {
+        const uint32_t first = c.head & (kDepth - 1), last = (c.tail - 1) & (kDepth - 1);
+        const uint64_t lo = histLoad(&c.fseq[first]), hi = histLoad(&c.fseq[last]);
+        rememberLost(lo, hi);
+        if (ops.lost) {
+            // in sequence order, oldest first
+            for (uint32_t i = c.head; i != c.tail; i++)
+                ops.lost(ops.ctx, histLoad(&c.fseq[i & (kDepth - 1)]), c.fpid[i & (kDepth - 1)]);
+        }
+        atomic_add_i32(&lostSubmits, static_cast<int32_t>(c.tail - c.head));
+    }
+    __atomic_store_n(&c.head, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&c.tail, 0u, __ATOMIC_RELEASE);
+    c.wptr = 0;
+    c.doneEnd = 0;
+    for (uint32_t i = 0; i < kDepth; i++) { histStore(&c.fseq[i], 0); c.fend[i] = 0; c.fvmid[i] = 0; c.fpid[i] = 0; c.fSubmitNs[i] = 0; c.fHasTs[i] = 0; }
+    // the ring itself is restarted too: the packets a CP re-reading from 0 would execute again are gone, and the
+    // writeback says 0 -- a reader of the writeback never sees a wptr from before the reset. (Plain stores: the
+    // ring is BAR0 memory, written under gpuLock exactly as submit writes it; the WC drain below publishes them.)
+    volatile uint32_t *ring = reinterpret_cast<volatile uint32_t *>(aper->fb + c.ringOff);
+    for (uint32_t i = 0; i < c.ringDw; i++) ring[i] = 0;
+    if (c.wbOff) {
+        volatile uint32_t *wb = reinterpret_cast<volatile uint32_t *>(aper->fb + c.wbOff + kWbWptrOff);
+        __atomic_store_n(&wb[0], 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&wb[1], 0u, __ATOMIC_RELEASE);
+    }
+    // the fence says everything is finished: every waiter on retired() is released
+    const uint64_t nowSeq = __atomic_load_n(&gSeq, __ATOMIC_ACQUIRE);
+    writeFence(c, nowSeq);
+    c.lastDone = nowSeq;
+    c.killedSeq = 0;
+    c.killedAll = false;
+    c.resets++;
+}
+
+Status Scheduler::softReset() {
+    if (!os || !aper || !gpuLock) return Status::NotReady;
+    // 1. the hardware, with no lock held
+    ops.softReset(ops.ctx);
+    // 2. the scheduler's view, under gpuLock
+    phx_os_mutex_lock(gpuLock);
+    const uint64_t now = phx_os_time_ns(os);
+    // restartQueue records each lost range under the CURRENT generation -- the one the lost tickets carry
+    for (uint32_t k = 0; k < kQueues; k++) {
+        Queue &c = q[k];
+        if (!isReady(c)) continue;
+        restartQueue(c);
+        c.lastProgress = now;
+    }
+    hdpFlush(os);
+    // the ranges are written: only now may a reader conclude from the generation that a ticket is not lost
+    const uint32_t gen = __atomic_add_fetch(&generation, 1u, __ATOMIC_ACQ_REL);   // releases the ranges above
+    for (uint32_t k = 0; k < kQueues; k++) q[k].generation = gen;
+    phx_os_mutex_unlock(gpuLock);
+    atomic_add_i32(&softResets, 1);
+    return Status::Ok;
+}
+
+} // namespace phx::sched
+} // namespace phx

@@ -209,6 +209,8 @@ public:
     uint32_t ctxOf(uint32_t vmid) const { return valid(vmid) ? hw[vmid - kFirstHwVmid].ctx : 0; }
     uint32_t vmidOf(uint32_t ctx) const;
     bool    valid(uint32_t vmid) const { return vmid >= kFirstHwVmid && vmid < kFirstHwVmid + kNumHwVmids; }
+    // The context handle is one of the device's and is lent (the live vmCtx(handle) != NULL).
+    bool    lent(uint32_t ctx) const { return spaces && ctx && ctx <= kMaxCtx && spaces[ctx - 1].busy; }
 
 private:
     Status rebind(uint32_t ctx, uint32_t slot);
