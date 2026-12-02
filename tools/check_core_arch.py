@@ -55,6 +55,7 @@ import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CORE = os.path.join(ROOT, "src", "phxbringup", "core")
+V2 = os.path.join(ROOT, "src", "phxbringup", "v2")
 CONTRACT = os.path.join(CORE, "os_iface.h")
 
 MAX_PRIMITIVES = 20
@@ -95,7 +96,8 @@ CORE_PATTERN = re.compile(r"^_+ZN(K)?(3phx|12phx_os_sim)")
 KPI_PATTERN = re.compile(r"^_+com\.apple\.kpi\.")
 CPP_RUNTIME = re.compile(r"(__cxa_|_Unwind|__gxx_personality|__cxa_guard|_ZSt|_ZNSt|_ZNKSt|_ZdlPv|_Znwm|_Znam|_ZdaPv)")
 FRAME_CAP = 1024
-LIVE_IMPORTED = 380   # the live kext's imports, recorded in AGENTS.md; measured afresh by live_imports()
+LIVE_IMPORTED = 380   # the staged pinned build's imports, measured afresh by live_imports()
+LIVE_4A5DC6E3_IMPORTED = 382   # the live 4A5DC6E3 image's `nm -u`, the reference the v2 bundle is diffed against
 
 # The pinned driver: the live-verified baseline, never edited. Read (and compiled to an object in a scratch
 # directory) only to measure what the live kext imports and to slice its BO code for the parity test.
@@ -208,6 +210,44 @@ def scan():
         bad += fail("R4", "os_iface.h", "%d primitives, cap is %d" % (len(primitives), MAX_PRIMITIVES))
     if bad == 0:
         print("R1-R5  scan clean over %d files" % len(files))
+    bad += scan_shell()
+    return bad
+
+
+# ---- the v2 shell (R9): the one tree that may include both core/ and <IOKit/...>, and must stay thin ----------
+SHELL_FORBIDDEN = ("vmPte", "ptTablePhys", "ptTable", "vmBind", "vmFlushTlb", "ringPut", "gpuSubmit", "ringEmit",
+                   "umaAlloc", "umaQuarantine", "memCharge", "memUncharge", "reapZombies", "deferZombie",
+                   "highUmaAlloc", "smwSend")
+STD_INCLUDE = re.compile(r"^\s*#\s*include\s*<(vector|string|map|memory|algorithm|mutex|thread|atomic|new|type_traits|initializer_list|utility)>")
+
+
+def scan_shell():
+    """R9: v2/ is the thin shell. It may speak IOKit and it may call core/, but an algorithm that already lives
+    under core/ may not be re-implemented here: the gate names the functions that would mean a duplicate."""
+    bad, files, lines = 0, [], 0
+    for base, _dirs, names in os.walk(V2):
+        for n in sorted(names):
+            if n.endswith((".h", ".hpp", ".cpp", ".c")):
+                files.append(os.path.join(base, n))
+    if not files:
+        return fail("R9", V2, "the v2 shell tree is missing")
+    for path in files:
+        rel = os.path.relpath(path, ROOT)
+        with open(path, "r", encoding="utf-8") as fh:
+            raw = fh.read()
+        lines += raw.count("\n") + 1
+        text = blank(raw)
+        for i, line in enumerate(raw.split("\n"), 1):
+            if STD_INCLUDE.match(line):
+                bad += fail("R9", "%s:%d" % (rel, i), "a standard C++ header in the kernel shell")
+        for tok in SHELL_FORBIDDEN:
+            for m in re.finditer(r"(?<![A-Za-z0-9_])" + re.escape(tok) + r"[ \t]*\(", text):
+                bad += fail("R9", "%s:%d" % (rel, text.count("\n", 0, m.start()) + 1),
+                            "%s(): an algorithm core/ owns, re-implemented in the shell" % tok)
+    if lines > 4000:
+        bad += fail("R9", V2, "%d lines: the shell is not thin any more (cap 4000)" % lines)
+    else:
+        print("R9  v2 shell: %d files, %d lines, no core algorithm duplicated" % (len(files), lines))
     return bad
 
 
@@ -456,6 +496,94 @@ def audit_kext(directory, kernel_sdk=None):
     return bad
 
 
+def audit_bundle(bundle, kernel_sdk=None):
+    """K1-K5 over the v2 KEXT BUNDLE: the image the EFI trial would install."""
+    bad = 0
+    bundle = os.path.abspath(bundle)
+    image = os.path.join(bundle, "Contents", "MacOS", "PhxBringup")
+    if not os.path.isfile(image):
+        return fail("K1", image, "the bundle has no executable")
+    # K3 first: the bundle's shape and its signature
+    files = []
+    for base, _dirs, names in os.walk(bundle):
+        for n in names:
+            full = os.path.join(base, n)
+            files.append(os.path.relpath(full, bundle))
+            if n.startswith("._") or n == ".DS_Store":
+                bad += fail("K3", os.path.relpath(full, bundle), "a Finder/xattr droppings file inside the bundle")
+    allowed = {"Contents/Info.plist", "Contents/MacOS/PhxBringup", "Contents/_CodeSignature/CodeResources"}
+    extra = sorted(set(files) - allowed)
+    for f in extra:
+        bad += fail("K3", f, "not one of the three files a kext bundle may contain")
+    missing = sorted(allowed - set(files))
+    for f in missing:
+        bad += fail("K3", f, "a required bundle file is missing")
+    r = subprocess.run(["codesign", "--verify", "--deep", "--strict", bundle], capture_output=True, text=True)
+    if r.returncode != 0:
+        bad += fail("K3", bundle, "codesign --verify --deep --strict failed: %s" % r.stderr.strip()[:300])
+    else:
+        print("K3  bundle has exactly %d files, codesign --verify --deep --strict passes" % len(files))
+    # K1: frames
+    worst, total = (0, ""), 0
+    for fn, size in frames_of(image).items():
+        total += 1
+        if size > worst[0]:
+            worst = (size, fn)
+        if size > FRAME_CAP:
+            bad += fail("K1", fn, "stack frame %d B, cap %d" % (size, FRAME_CAP))
+    print("K1  largest stack frame %d B (%s); %d functions with a frame, cap %d"
+          % (worst[0], worst[1], total, FRAME_CAP))
+    # K2: no C++ runtime / STL
+    undefined = undefined_of(image) or []
+    cpp = [u for u in undefined if CPP_RUNTIME.search(u)]
+    for u in cpp:
+        bad += fail("K2", image, "C++ runtime / STL symbol: %s" % u)
+    if not cpp:
+        print("K2  none of the %d imports is a C++ runtime or STL symbol" % len(undefined))
+    # K4: the instruction-level invariants, read from the image and the sources
+    dis = subprocess.run(["otool", "-tv", image], capture_output=True, text=True).stdout
+    for insn, why in (("clflush", "zeroRange / PHX_OS_CACHE_WB_INV"), ("mfence", "cache write-back barrier")):
+        if not re.search(r"\b%s\b" % insn, dis):
+            bad += fail("K4", image, "%s is not in the image: %s" % (insn, why))
+    strings = subprocess.run(["strings", "-a", image], capture_output=True, text=True).stdout
+    if "phx_os_iokit: STUB" in strings:
+        bad += fail("K4", image, "the image contains the STUB string: a primitive is not hooked")
+    with open(os.path.join(CORE, "phx_vm.h"), "r", encoding="utf-8") as fh:
+        vmh = fh.read()
+    for policy, want in (("kLocalRw", "Mtype::M4"), ("kLocalRead", "Mtype::M4")):
+        m = re.search(r"static constexpr PteFlags %s\s*\{([^}]*)\}" % policy, vmh)
+        if not m or want not in m.group(1):
+            bad += fail("K4", "core/phx_vm.h", "%s is not %s: a high-UMA PTE must not be non-coherent" % (policy, want))
+    with open(os.path.join(CORE, "mm", "uma_pool.cpp"), "r", encoding="utf-8") as fh:
+        if "PHX_OS_CACHE_WB_INV" not in fh.read():
+            bad += fail("K4", "core/mm/uma_pool.cpp", "zeroRange does not end with PHX_OS_CACHE_WB_INV")
+    print("K4  clflush + mfence in the image, no STUB string, high-UMA PTEs are M4 (never NC), "
+          "zeroRange ends with PHX_OS_CACHE_WB_INV")
+    # K5: every import exported by the live kernel collection, with the count and its delta
+    bad += audit_live_exports(image, undefined)
+    live = set(live_imports_names(kernel_sdk)) if kernel_sdk else set()
+    if live:
+        added = sorted(set(undefined) - live)
+        removed = sorted(live - set(undefined))
+        print("K5  %d imports (delta vs live 4A5DC6E3's %d: %+d)%s"
+              % (len(undefined), LIVE_4A5DC6E3_IMPORTED, len(undefined) - LIVE_4A5DC6E3_IMPORTED,
+                 "" if not added and not removed else " -- added: %s; dropped: %s" % (", ".join(added), ", ".join(removed))))
+    else:
+        print("K5  %d imports (the live kext records %d; no SDK given to diff names)" % (len(undefined), LIVE_IMPORTED))
+    if bad == 0:
+        print("audit-kext-bundle: OK")
+    return bad
+
+
+def live_imports_names(kernel_sdk):
+    """The live kext's import names (the staged pinned build, the same measurement K2 uses)."""
+    try:
+        names, why = live_imports(kernel_sdk)
+        return names or []
+    except Exception:
+        return []
+
+
 LIVE_KC = "/System/Library/KernelCollections/BootKernelExtensions.kc"
 
 
@@ -596,6 +724,8 @@ def main():
                     help="kernel SDK directory (default: $KERNEL_SDK, else ~/NootedRed/MacKernelSDK)")
     ap.add_argument("--audit-kext", metavar="DIR", default=None,
                     help="G4: audit a linked core kext image and its objects in DIR (K1-K3)")
+    ap.add_argument("--audit-kext-bundle", metavar="PATH", default=None,
+                    help="G4: audit a v2 PhxBringup.kext bundle (K1-K5)")
     ap.add_argument("--write-pinned-slice", metavar="PATH", default=None,
                     help="G6: write the pinned driver's doBoCreate / doBoFree / doGemVa to PATH (the parity input)")
     ap.add_argument("--slice", default="", choices=sorted(PINNED_SLICES), help="which pinned slice --write-pinned-slice writes")
@@ -608,6 +738,8 @@ def main():
         return self_test()
     if args.audit_kext:
         return 1 if audit_kext(args.audit_kext, args.kernel_sdk) else 0
+    if args.audit_kext_bundle:
+        return 1 if audit_bundle(args.audit_kext_bundle, args.kernel_sdk) else 0
     bad = 0
     if not args.compile_only:
         bad += scan()

@@ -356,6 +356,13 @@ void smu13Bind(Device *dev, phx_os_ctx *os, const sched::Aperture *aperture, uin
 const PmState &smu13State() { return g.pm; }
 PmConfig &smu13Config() { return g.cfg; }
 
+Status smu13Tick() {
+    Smu &s = g;
+    if (!s.dev || s.dead || s.sleeping || !s.ready) return Status::NotReady;
+    step(s);
+    return Status::Ok;
+}
+
 Ops smu13Ops() {
     Ops o{};
     o.early_init = earlyInit; o.hw_init = hwInit; o.suspend = suspend; o.resume = resume;

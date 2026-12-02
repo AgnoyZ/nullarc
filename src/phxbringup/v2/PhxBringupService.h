@@ -1,0 +1,211 @@
+// SPDX-License-Identifier: MIT
+// PhxBringupService.h — the v2 shell's device service: IOKit lifecycle and marshalling ONLY.
+//
+// The rule this file exists to keep (G1): every algorithm the driver owns lives under core/ — the BO lifecycle,
+// GPUVM, the ring scheduler, the UMA pool, the wired budget, S4 and the IP blocks. This class owns exactly what
+// core cannot own: the IOService, the PCI provider, the BAR mappings, the IORegistry keys, the sysctl table, the
+// timers, the PM gate that counts admission, and the PSP/SMU mailbox marshalling the debug selectors speak.
+//
+// It is a drop-in replacement for the live 4A5DC6E3: same class name ("PhxBringup"), same user client type
+// ('N48N'), same selectors, same IORegistry keys, same debug.phx* sysctls. Only phx-build (35) and phx-stage
+// ("V2") differ, on purpose.
+#pragma once
+
+#include <IOKit/IOService.h>
+#include <IOKit/IOUserClient.h>
+#include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
+#include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/IOMemoryDescriptor.h>
+#include <IOKit/pci/IOPCIDevice.h>
+
+#include "../PhxNativeABI.h"
+#include "../PhxTelemetry.h"
+#include "../core/os_iface.h"
+#include "../core/phx_mm.h"
+#include "../core/phx_vm.h"
+#include "../core/phx_sched.h"
+#include "../core/phx_ip.h"
+#include "../core/pm_gate.h"
+#include "../core/mm/uma_pool.h"
+#include "../core/mm/s4_save_restore.h"
+#include "../core/mm/wired_budget.h"
+#include "PhxV2Tables.h"
+
+class IOAccelPhxNativeClient;
+
+class PhxBringup : public IOService {
+    OSDeclareDefaultStructors(PhxBringup)
+
+public:
+    bool     start(IOService *provider) override;
+    void     stop(IOService *provider) override;
+    IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type, IOUserClient **handler) override;
+    IOReturn setPowerState(unsigned long ordinal, IOService *whichDevice) override;
+    IOReturn callPlatformFunction(const OSSymbol *fn, bool wait, void *p1, void *p2, void *p3, void *p4) override;
+
+    // ---- what the user client marshals to (each takes the locks it needs) ---------------------------------------
+    bool     debugEnabled() const { return debug_; }
+    int      flushMode() const { return ints_[static_cast<uint32_t>(phx::v2::Var::PhxbosFlush)]; }
+    uint32_t sessionClaim() { return OSCompareAndSwap(0, 1, &sessionOpen_) ? 1u : 0u; }
+    void     sessionRelease() { OSCompareAndSwap(1, 0, &sessionOpen_); }
+    const phx_topology *capturedTopology() const { return topology_; }
+    phx_os_ctx *osCtx() const { return os_; }
+    phx::ip::Device &ipDevice() { return ipDev_; }
+
+    IOReturn readRegs(uint32_t first, uint32_t count, uint32_t *out);
+    IOReturn vramRead(uint32_t byteOff, uint32_t count, uint32_t *out);
+    IOReturn writeReg(uint32_t reg, uint32_t value, uint32_t *readback);
+    IOReturn vramWrite(uint32_t byteOff, uint32_t value);
+    IOReturn doorbellWrite(uint64_t byteOff, uint64_t value);
+    IOReturn sysMem(uint64_t op, uint64_t a, uint64_t b, uint64_t *out0, uint64_t *out1);
+
+    // The PSP mailbox (debug selectors 101, 103..107). pspLock_ serialises the whole GPCOM command.
+    IOReturn pspRing(uint32_t op, uint64_t carveOffset, uint64_t out[4]);
+    IOReturn pspSubmit(uint32_t cmdId, uint64_t out[4]);
+    IOReturn fwStage(uint32_t dstOffset, const void *bytes, uint32_t len);
+    IOReturn loadIpFw(uint32_t fwType, uint32_t fwBufOffset, uint32_t size, uint64_t out[4]);
+    IOReturn pspCtl(uint32_t op, uint32_t arg, uint64_t out[4]);
+    IOReturn pspRaw(uint32_t cmdId, const uint32_t words[6], uint64_t out[4]);
+
+    // The ONE SMU mailbox (the live smuMessage): ip::Smu13 calls it under ipDev_->smuLock, the debug selector
+    // takes the same lock. No lock is taken here.
+    IOReturn smuMessage(uint32_t msg, uint32_t arg, uint32_t *resp, uint32_t *argAfter);
+
+    IOReturn adoptQueue(const uint64_t in[6]);
+    IOReturn claimAccel();
+
+    // ---- the GPU services core asks for ----------------------------------------------------------------
+    bool     gpuReady() const;
+    uint64_t gpuRetired() const;
+    void     vmidNoteSeq(uint32_t ctx, uint64_t seq);
+    uint32_t vmidAlloc();                       // 1..96, 0 when none
+    void     vmidFree(uint32_t ctxHandle, uint64_t lastSeq);
+    phx::Status spacePrepare(uint32_t ctxHandle, uint64_t va, uint64_t bytes);
+    phx::vm::Space *space(uint32_t ctxHandle);
+
+    phx::mm::WiredBudget &budget() { return budget_; }
+    phx::mm::UmaPool     &uma()    { return uma_; }
+    phx::mm::PmGate      &pmGate() { return pmGate_; }
+    phx::mm::GpuMapper   *mapper() { return &gpuMapper_; }
+    phx::vm::VmidLender  &lender() { return lender_; }
+    phx::sched::Scheduler &sched() { return sched_; }
+
+    // A client's context handle is bound to its BoTable; BoTable's mapper resolves the Space by handle.
+    bool mapSys(uint32_t ctx, uint64_t va, phx_os_mem *mem, uint64_t off, uint64_t size);
+    bool mapUma(uint32_t ctx, uint64_t va, uint64_t ownerId, uint32_t slot, uint64_t serial, uint64_t off,
+                uint64_t size, bool executable);
+    bool unmapRange(uint32_t ctx, uint64_t va, uint64_t size);
+    void revokeWindow(uint64_t physLo, uint64_t physHi);
+
+    // ---- telemetry (PhxAccel's phxGpuTelemetry) -------------------------------------------------------
+    void telemetryOpen(int32_t pid, const char *name);
+    void telemetryClose(int32_t pid);
+    void telemetrySubmit(int32_t pid, uint64_t submitNs);
+    void telemetryGpuTime(int32_t pid, uint64_t gpuNs, bool fromHw);
+    void telemetrySnapshot(PhxGpuTelemetrySnapshot *out);
+    void refreshSysctls();     // objects -> values (and the tuning inputs -> objects), the PM tick calls it
+
+    // The scheduler's Ops: they only forward; no algorithm here.
+    void schedKillWaves(uint32_t vmid, bool all);
+    void schedSoftReset();
+
+    // Registers the 65-row table once, on the first client (the live kext's lazy point).
+    void registerSysctlsOnce();
+
+private:
+    // The adapters that hand core/ the device's GPU view. Separate objects: IOService keeps single inheritance.
+    struct GpuMapper final : public phx::mm::GpuMapper {
+        PhxBringup *d = nullptr;
+        bool     gpuReady() const override;
+        uint64_t gpuRetired() const override;
+        bool     gpuBusy(uint64_t seq) const override;
+        bool     mapSys(uint32_t vmid, uint64_t va, phx_os_mem *mem, uint64_t off, uint64_t size) override;
+        bool     mapUma(uint32_t vmid, uint64_t va, uint64_t ownerId, uint32_t umaSlot, uint64_t umaSerial,
+                        uint64_t off, uint64_t size, bool executable) override;
+        bool     unmap(uint32_t vmid, uint64_t va, uint64_t size) override;
+    } gpuMapper_;
+    struct Retire final : public phx::vm::VmidLender::Retire {
+        PhxBringup *d = nullptr;
+        uint64_t gpuRetired() const override;
+    } retire_;
+    struct UmaRetire final : public phx::mm::RetireSource {
+        PhxBringup *d = nullptr;
+        bool     gpuReady() const override { return d->gpuReady(); }
+        uint64_t gpuRetired() const override { return d->gpuRetired(); }
+    } umaRetire_;
+
+    static void watchdogTick(void *arg);
+    static phx::Status bindBlocks(phx::ip::Device *dev, void *ctx);
+    static void revokeEntry(void *user, uint64_t physLo, uint64_t physHi) {
+        static_cast<PhxBringup *>(user)->revokeWindow(physLo, physHi);
+    }
+    static void pmTick(void *arg);
+    static int  smuBridge(void *ctx, uint32_t msg, uint32_t arg, uint32_t *resp, uint32_t *after);
+
+    void readFbLayout();
+    void clearRingState();
+    uint32_t smuPoll() const;
+    bool pspWaitTos(uint32_t timeoutMs) const;
+    IOReturn pspRunCmd(uint32_t cmdId, const uint32_t *unionWords, uint32_t nWords, uint64_t out[4]);
+    void publishProps();
+    void publishUmaProps();
+    void hdpFlush();
+    void applyTuningInputs();
+    bool lazyBringup();          // hwInitAll, once, on the first adoptQueue
+    void teardown();
+
+    IOPCIDevice  *pci_ = nullptr;
+    IOMemoryMap  *mmio_ = nullptr;
+    IOMemoryMap  *fbAper_ = nullptr;
+    IOMemoryMap  *doorbellMap_ = nullptr;
+    phx_os_ctx   *os_ = nullptr;
+    phx_os_mutex *stateLock_ = nullptr;
+    phx_os_mutex *gpuLock_ = nullptr;
+    phx_os_mutex *pspLock_ = nullptr;
+    phx_os_mutex *telemetryLock_ = nullptr;
+    phx_os_mutex *sysctlLock_ = nullptr;
+
+    const phx_topology *topology_ = nullptr;
+    bool          debug_ = false;
+    bool          sleeping_ = false;
+    volatile bool stopped_ = false;
+    volatile UInt32 sysctlUp_ = 0;
+    volatile UInt32 bringupState_ = 0;   // 0 not tried, 1 in progress, 2 up, 3 failed
+    volatile SInt32 sessionOpen_ = 0;
+    volatile SInt32 softResets_ = 0;
+    bool          smuUsed_ = false;
+    bool          ctxInUse_[phx::vm::kMaxCtx] = {};
+
+    uint64_t fbMcBase_ = 0, fbPhys_ = 0, fbSize_ = 0, fbAperPhys_ = 0, fbAperLen_ = 0;
+    uint32_t hdpFlushDword_ = 0;
+    phx::sched::Aperture aperture_{};
+
+    // The core, one object each. `spaces_` is the fixed 96-context table the lender lends from.
+    phx::vm::Space          spaces_[phx::vm::kMaxCtx];
+    phx::vm::VmidLender     lender_;
+    phx::sched::Scheduler   sched_;
+    phx::mm::WiredBudget    budget_;
+    phx::mm::UmaPool        uma_;
+    phx::mm::S4SaveRestore  s4_;
+    phx::mm::PmGate         pmGate_;
+    phx::ip::Device         ipDev_;
+    phx::telemetry::PhxTelemetryTracker telemetry_;
+
+    void         *watchdogTimer_ = nullptr;
+    void         *pmTimer_ = nullptr;
+
+    // ---- PSP debug state (selector 101), exactly the live kext's offsets --------------------------------
+    uint64_t ringMc_ = 0, ringOff_ = 0, cmdOff_ = 0, cmdMc_ = 0, fenceOff_ = 0, fenceMc_ = 0;
+    uint32_t fenceCounter_ = 0;
+    uint64_t tmrOff_ = 0, tmrMc_ = 0, tmrSize_ = 0;
+    uint64_t fwBufOff_ = 0, fwBufMc_ = 0, fwBufSize_ = 0;
+    bool     tmrSetUp_ = false;
+    IOBufferMemoryDescriptor *sysBuf_ = nullptr;
+
+    // ---- the sysctl table's storage: 'i' rows in ints_, 'q' rows in quads_, indexed by Var ---------------
+    int32_t  ints_[phx::v2::kVarCount];
+    int64_t  quads_[phx::v2::kVarCount];
+    struct phx_os_sysctl_def sysctlDefs_[phx::v2::kSysctlCount];
+    void *sysctlVar(uint32_t i);
+};

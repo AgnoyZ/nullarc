@@ -126,6 +126,10 @@ struct Space {
     // one comparison in the steady state. NEVER under gpuLock: phx_os_mem_alloc may sleep (the sim aborts on
     // that under any phx_os_mutex).
     Status prepare(uint32_t pages);
+    // prepare() for a known range: reserves exactly the tables its walk can create (the shared directories plus
+    // one leaf table per 2 MiB window), so a large contiguous mapping does not reserve the 4-tables-a-page worst
+    // case and fail against kMaxTables. Same contract as prepare(): NO mutex held, may block, may fail.
+    Status prepareRange(uint64_t va, uint64_t bytes);
     // How many more 4 KiB pages this context can still map (worst case) without another prepare().
     uint32_t capacityPages() const;
 

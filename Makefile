@@ -710,3 +710,13 @@ kext-v2-compile:
 	@echo "---- audit: the pure core reaches the OS only through phx_os_*; every backend import is one the live kext imports (or is named and justified); no C++ runtime / STL; every frame <= 1024 B"
 	@python3 -B tools/check_core_arch.py --audit-kext $(CORE_KEXT_DIR) --kernel-sdk "$(KERNEL_SDK)"
 	@echo "kext-v2-compile: OK ($(CORE_KEXT_DIR)/core_v2)"
+
+# G4b: the v2 shell as a signed kext bundle, then K1-K5 over the bundle itself (frames, no C++ runtime, the three
+# bundle files and a valid signature, the instruction invariants, and every import exported by the live KC).
+.PHONY: kext-v2-bundle
+kext-v2-bundle:
+	@test -n "$(KERNEL_SDK)" || (echo "Set KERNEL_SDK to the reviewed SDK checkout"; exit 2)
+	sh src/phxbringup/v2/build.sh "$(KERNEL_SDK)"
+	python3 -B tools/check_core_arch.py --audit-kext-bundle src/phxbringup/build/v2-private/PhxBringup.kext \
+	  --kernel-sdk "$(KERNEL_SDK)"
+	@echo "kext-v2-bundle: OK (build/v2-private/PhxBringup.kext)"

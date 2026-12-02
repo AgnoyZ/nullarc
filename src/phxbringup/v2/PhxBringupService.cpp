@@ -1,0 +1,1006 @@
+// SPDX-License-Identifier: MIT
+// PhxBringupService.cpp — IOKit lifecycle, IORegistry/sysctls, BAR mapping, and the PSP/SMU debug mailbox.
+//
+// Nothing in this file decides what a BO is, where a page table goes, when a ring has space, or whether the UMA
+// pool may hand out a slot: those are core/'s (phx_mm.h, phx_vm.h, phx_sched.h, phx_ip.h). What is here is the
+// part that must be here -- the IOService, the provider's BARs, the identity the live scripts read, the two
+// timers, the PM gate around them, and the byte-level mailbox the debug selectors speak.
+#include "PhxBringupService.h"
+#include "PhxV2Backend.h"
+#include "PhxNativeClient.h"
+
+#include <pexpert/pexpert.h>
+#include <kern/clock.h>
+#include <libkern/OSAtomic.h>
+#include <string.h>
+
+using namespace phx::v2;
+namespace ip = phx::ip;
+namespace sched = phx::sched;
+namespace vm = phx::vm;
+namespace mm = phx::mm;
+
+// ---- the PSP ring frame (64 B), the live kext's PhxGfxRbFrame ------------------------------------------------
+struct PhxGfxRbFrame {
+    uint32_t cmd_buf_addr_lo, cmd_buf_addr_hi, cmd_buf_size;
+    uint32_t fence_addr_lo, fence_addr_hi, fence_value;
+    uint32_t sid_lo, sid_hi;
+    uint8_t vmid, frame_type, reserved1[2];
+    uint32_t reserved2[7];
+} __attribute__((packed));
+static_assert(sizeof(PhxGfxRbFrame) == 64, "PhxGfxRbFrame must be 64 B");
+
+// The core's interfaces carry virtual destructors, so every class deriving from one gets a deleting destructor in
+// its vtable -- and that slot references the global operator delete even though nothing in the shell ever deletes
+// such an object (the pools, the gate, the scheduler and the spaces are members of the service, not heap objects).
+// The kernel's operator delete would be a C++ runtime import, which gate K2 forbids in a kext image. Defining it
+// here keeps the image free of the runtime, and makes a mistaken delete a log line instead of a silent free of a
+// pointer IOFree was never given.
+void operator delete(void *p) noexcept {
+    if (p) IOLog("PhxBringup: operator delete(%p): a plain C++ object was deleted\n", p);
+}
+void operator delete(void *p, size_t) noexcept { operator delete(p); }
+
+OSDefineMetaClassAndStructors(PhxBringup, IOService)
+
+// ---- the adapters ----------------------------------------------------------------------------------------------
+bool PhxBringup::GpuMapper::gpuReady() const { return d->gpuReady(); }
+uint64_t PhxBringup::GpuMapper::gpuRetired() const { return d->gpuRetired(); }
+bool PhxBringup::GpuMapper::gpuBusy(uint64_t seq) const { return seq != 0 && d->gpuReady() && d->gpuRetired() < seq; }
+bool PhxBringup::GpuMapper::mapSys(uint32_t vmid, uint64_t va, phx_os_mem *mem, uint64_t off, uint64_t size) {
+    return d->mapSys(vmid, va, mem, off, size);
+}
+bool PhxBringup::GpuMapper::mapUma(uint32_t vmid, uint64_t va, uint64_t ownerId, uint32_t umaSlot, uint64_t umaSerial,
+                                   uint64_t off, uint64_t size, bool executable) {
+    return d->mapUma(vmid, va, ownerId, umaSlot, umaSerial, off, size, executable);
+}
+bool PhxBringup::GpuMapper::unmap(uint32_t vmid, uint64_t va, uint64_t size) { return d->unmapRange(vmid, va, size); }
+uint64_t PhxBringup::Retire::gpuRetired() const { return d->gpuRetired(); }
+
+// ---- start -----------------------------------------------------------------------------------------------------
+bool PhxBringup::start(IOService *provider) {
+    int dummy = 0;
+    if (PE_parse_boot_argn("-phxbringupoff", &dummy, sizeof(dummy))) return false;
+    if (!IOService::start(provider)) return false;
+    stopped_ = false;
+    pci_ = OSDynamicCast(IOPCIDevice, provider);
+    if (!pci_) return false;
+    pci_->retain();
+
+    // Identity first: "which GPU is this?" is answered from the PCI ids, before anything touches a register.
+    {
+        const uint16_t v = pci_->configRead16(0), dv = pci_->configRead16(2);
+        const uint8_t rev = pci_->configRead8(8);
+        const uint16_t sv = pci_->configRead16(0x2c), sd = pci_->configRead16(0x2e);
+        topology_ = phx_find_topology(v, dv, rev, sv, sd);
+        if (topology_) {
+            setProperty("phx-topology-cu", static_cast<unsigned long long>(topology_->cu_active_number), 32);
+            setProperty("phx-topology-rb", static_cast<unsigned long long>(topology_->num_rb_pipes), 32);
+            IOLog("PhxBringup: topology matched: %u active CUs, %u RBs for device 0x%04x:0x%04x\n",
+                  topology_->cu_active_number, topology_->num_rb_pipes, v, dv);
+        }
+    }
+
+    PMinit();
+    provider->joinPMtree(this);
+    static IOPMPowerState pmStates[2] = {
+        {1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+        {1, IOPMDeviceUsable, IOPMPowerOn, IOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0}
+    };
+    registerPowerDriver(this, pmStates, 2);
+
+    {
+        const uint16_t cmd = pci_->configRead16(kIOPCIConfigCommand);
+        setProperty("phx-pci-cmd-before", static_cast<unsigned long long>(cmd), 16);
+        pci_->setBusMasterEnable(true);
+        pci_->setMemoryEnable(true);
+        setProperty("phx-pci-cmd-after", static_cast<unsigned long long>(pci_->configRead16(kIOPCIConfigCommand)), 16);
+    }
+
+    mmio_ = pci_->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress5);
+    fbAper_ = pci_->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0);
+    doorbellMap_ = pci_->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress2);
+    if (!mmio_ || !fbAper_) {
+        IOLog("PhxBringup: BAR5 or BAR0 did not map\n");
+        teardown();
+        return false;
+    }
+    fbAperLen_ = fbAper_->getLength();
+    fbAperPhys_ = fbAper_->getPhysicalAddress();
+
+    uint32_t dbg = 0;
+    debug_ = PE_parse_boot_argn("phxdebug", &dbg, sizeof(dbg)) && dbg == 1;
+
+    struct phx_os_pci_info info;
+    memset(&info, 0, sizeof(info));
+    info.vendor = pci_->configRead16(0);
+    info.device = pci_->configRead16(2);
+    info.revision = pci_->configRead8(8);
+    info.subsys_v = pci_->configRead16(0x2c);
+    info.subsys_d = pci_->configRead16(0x2e);
+    info.bar0_phys = fbAperPhys_;
+    info.bar0_len = fbAperLen_;
+    info.bar2_len = doorbellMap_ ? doorbellMap_->getLength() : 0;
+    info.bar5_len = mmio_->getLength();
+    os_ = phx_os_ctx_create(&info);
+    if (!os_) {
+        teardown();
+        return false;
+    }
+
+    // HDP flush window: the NBIO remap register holds the BAR5 byte offset where writing 0 drains the host data
+    // path. Accept it only if it is a plausible dword offset inside the aperture (the live start()).
+    {
+        volatile uint32_t *m = reinterpret_cast<volatile uint32_t *>(mmio_->getVirtualAddress());
+        const uint32_t remap = m[PHX_NBIO_REMAP_HDP_MEM_FLUSH_CNTL];
+        if (remap && remap != 0xFFFFFFFFu && (remap & 3) == 0 && static_cast<uint64_t>(remap) + 4 <= mmio_->getLength())
+            hdpFlushDword_ = remap >> 2;
+    }
+    phx_os_iokit_attach(os_, reinterpret_cast<volatile uint32_t *>(mmio_->getVirtualAddress()),
+                        mmio_->getLength() / 4, hdpFlushDword_);
+    setProperty("phx-hdp-flush-dword", static_cast<unsigned long long>(hdpFlushDword_), 32);
+
+    readFbLayout();
+    aperture_.fb = reinterpret_cast<uint8_t *>(fbAper_->getVirtualAddress());
+    aperture_.fbBytes = fbAperLen_;
+    if (doorbellMap_) {
+        aperture_.doorbell = reinterpret_cast<uint8_t *>(doorbellMap_->getVirtualAddress());
+        aperture_.doorbellBytes = doorbellMap_->getLength();
+    }
+
+    stateLock_ = phx_os_mutex_alloc(os_, "v2-state", PHX_OS_RANK_NONE);
+    gpuLock_ = phx_os_mutex_alloc(os_, "v2-gpu", PHX_OS_RANK_GPU);
+    pspLock_ = phx_os_mutex_alloc(os_, "v2-psp", PHX_OS_RANK_SMU);
+    telemetryLock_ = phx_os_mutex_alloc(os_, "v2-telemetry", PHX_OS_RANK_TELEMETRY);
+    sysctlLock_ = phx_os_mutex_alloc(os_, "v2-sysctl", PHX_OS_RANK_NONE);
+    if (!stateLock_ || !gpuLock_ || !pspLock_ || !telemetryLock_ || !sysctlLock_) {
+        teardown();
+        return false;
+    }
+
+    for (uint32_t i = 0; i < kSysctlCount; i++) {
+        ints_[i] = static_cast<int32_t>(kSysctls[i].def);
+        quads_[i] = kSysctls[i].def;
+    }
+    budget_.init(os_);
+    for (uint32_t i = 0; i < phx::vm::kMaxCtx; i++) {
+        spaces_[i].init(os_);
+        ctxInUse_[i] = false;
+    }
+    retire_.d = this;
+    umaRetire_.d = this;
+    gpuMapper_.d = this;
+    lender_.init(os_, spaces_, &retire_);
+    budget_.setCapMb(ints_[static_cast<uint32_t>(Var::MemCapMb)]);
+
+    phx::sched::Ops ops{};
+    ops.ctx = this;
+    ops.killWaves = [](void *c, uint32_t vmid, bool all) {
+        static_cast<PhxBringup *>(c)->schedKillWaves(vmid, all);
+    };
+    ops.softReset = [](void *c) { static_cast<PhxBringup *>(c)->schedSoftReset(); };
+    ops.gpuTime = [](void *c, int32_t pid, uint64_t ns, bool hw) {
+        static_cast<PhxBringup *>(c)->telemetryGpuTime(pid, ns, hw);
+    };
+    ops.noteSubmit = [](void *c, int32_t pid, uint64_t ns) { static_cast<PhxBringup *>(c)->telemetrySubmit(pid, ns); };
+    if (sched_.init(os_, &aperture_, fbMcBase_, gpuLock_, &lender_, ops) != phx::Status::Ok) {
+        teardown();
+        return false;
+    }
+    sched_.hangMs = ints_[static_cast<uint32_t>(Var::HangMs)];
+    sched_.tsEnable = ints_[static_cast<uint32_t>(Var::GpuTs)];
+
+    // The UMA pool: probe only. probe() reads registers and the boot-args map; it never waits for firmware.
+    phx::mm::FbGeometry fb{};
+    fb.physBase = fbPhys_;
+    fb.mcBase = fbMcBase_;
+    fb.fbBytes = fbSize_;
+    fb.bar0Bytes = fbAperLen_;
+    fb.aliasMatched = false;
+    uma_.init(os_, &umaRetire_);
+    phx::mm::UmaPool::Probe probe{};
+    uma_.probe(fb, &probe);
+    uma_.setMode(ints_[static_cast<uint32_t>(Var::UmaVram)]);
+    s4_.init(os_, &uma_, &PhxBringup::revokeEntry, this);
+    uma_.setObserver(&s4_);
+    if (pmGate_.init(os_) != phx::Status::Ok) {
+        teardown();
+        return false;
+    }
+
+    // The IP DAG. early_init only: a cold boot must not wait for firmware here. hwInitAll runs on the first
+    // adoptQueue (the point at which userspace says the GPU is to be driven).
+    phx::ip::PmConfig pm{};
+    pm.periodMs = 0;   // one timer: the shell's, behind the counted gate
+    ip::PmConfig &slots = ip::smu13Config();
+    slots = pm;
+    ipDev_.count = 0;
+    if (ipDev_.init(os_, this, &PhxBringup::smuBridge, &PhxBringup::bindBlocks, this) != phx::Status::Ok) {
+        teardown();
+        return false;
+    }
+    ipDev_.earlyInitAll();
+
+    publishProps();
+    publishUmaProps();
+
+    watchdogTimer_ = nullptr;
+    pmTimer_ = nullptr;
+    if (phx_os_timer_periodic(os_, 500, &PhxBringup::watchdogTick, this, &watchdogTimer_) != 0) {
+        watchdogTimer_ = nullptr;
+    }
+    uint32_t period = static_cast<uint32_t>(ints_[static_cast<uint32_t>(Var::PmMs)]);
+    if (period < 50) period = 50;
+    if (phx_os_timer_periodic(os_, period, &PhxBringup::pmTick, this, &pmTimer_) != 0) pmTimer_ = nullptr;
+
+    IOLog("PhxBringup: v2 service up (build %u, mmio %llu KiB, bar0 %llu MiB, uma mode %d, debug %d)\n", kKextBuild,
+          (unsigned long long)(info.bar5_len >> 10), (unsigned long long)(fbAperLen_ >> 20), uma_.mode(), debug_ ? 1 : 0);
+    registerService();
+    return true;
+}
+
+void PhxBringup::teardown() {
+    if (watchdogTimer_) {
+        phx_os_timer_periodic(os_, 0, nullptr, nullptr, &watchdogTimer_);
+        watchdogTimer_ = nullptr;
+    }
+    if (pmTimer_) {
+        phx_os_timer_periodic(os_, 0, nullptr, nullptr, &pmTimer_);
+        pmTimer_ = nullptr;
+    }
+    ipDev_.hwFiniAll();
+    ipDev_.destroy();
+    for (uint32_t i = 0; i < phx::vm::kMaxCtx; i++) spaces_[i].releaseChunks();
+    s4_.destroy();
+    uma_.destroy();
+    pmGate_.destroy();
+    if (sysBuf_) {
+        sysBuf_->release();
+        sysBuf_ = nullptr;
+    }
+    if (doorbellMap_) {
+        doorbellMap_->release();
+        doorbellMap_ = nullptr;
+    }
+    if (fbAper_) {
+        fbAper_->release();
+        fbAper_ = nullptr;
+    }
+    if (mmio_) {
+        mmio_->release();
+        mmio_ = nullptr;
+    }
+    if (stateLock_) { phx_os_mutex_free(stateLock_); stateLock_ = nullptr; }
+    if (gpuLock_) { phx_os_mutex_free(gpuLock_); gpuLock_ = nullptr; }
+    if (pspLock_) { phx_os_mutex_free(pspLock_); pspLock_ = nullptr; }
+    if (telemetryLock_) { phx_os_mutex_free(telemetryLock_); telemetryLock_ = nullptr; }
+    if (sysctlLock_) { phx_os_mutex_free(sysctlLock_); sysctlLock_ = nullptr; }
+    if (os_) {
+        phx_os_ctx_destroy(os_);
+        os_ = nullptr;
+    }
+    if (pci_) {
+        pci_->release();
+        pci_ = nullptr;
+    }
+}
+
+void PhxBringup::stop(IOService *provider) {
+    stopped_ = true;
+    teardown();
+    PMstop();
+    IOService::stop(provider);
+}
+
+// ---- power -------------------------------------------------------------------------------------------------------
+IOReturn PhxBringup::setPowerState(unsigned long ordinal, IOService *whichDevice) {
+    (void)whichDevice;
+    if (ordinal == 0) {
+        if (sleeping_) return IOPMAckImplied;
+        // Stop admission first, then drain what is in flight. A caller that is still inside after the timeout
+        // leaves the gate CLOSED: the sleep is refused rather than run over a live submission.
+        if (!pmGate_.suspend_begin(2000ull * 1000000ull)) {
+            IOLog("PhxBringup: sleep refused: a submission did not drain\n");
+            return IOPMAckImplied;
+        }
+        ipDev_.suspendAll();
+        s4_.save();
+        uma_.setSuspended(true);
+        sleeping_ = true;
+        IOLog("PhxBringup: powerStateWillChange to sleep (S4 mirror %d slots)\n", s4_.heldSlots());
+    } else {
+        if (!sleeping_) return IOPMAckImplied;
+        s4_.restore();
+        uma_.setSuspended(false);
+        ipDev_.resumeAll();
+        pmGate_.resume_complete();
+        sleeping_ = false;
+        IOLog("PhxBringup: powerStateDidChange from sleep\n");
+    }
+    return IOPMAckImplied;
+}
+
+// ---- timers ------------------------------------------------------------------------------------------------------
+void PhxBringup::watchdogTick(void *arg) {
+    PhxBringup *d = static_cast<PhxBringup *>(arg);
+    if (!d || d->stopped_ || d->sleeping_) return;
+    if (!d->pmGate_.try_enter()) return;   // never blocks: the watchdog must not wait behind a suspend
+    d->sched_.tick(phx_os_time_ns(d->os_));
+    d->pmGate_.exit();
+}
+
+void PhxBringup::pmTick(void *arg) {
+    PhxBringup *d = static_cast<PhxBringup *>(arg);
+    if (!d || d->stopped_ || d->sleeping_) return;
+    if (!d->pmGate_.try_enter()) return;
+    d->applyTuningInputs();
+    ip::smu13Tick();
+    d->refreshSysctls();
+    d->pmGate_.exit();
+}
+
+int PhxBringup::smuBridge(void *ctx, uint32_t msg, uint32_t arg, uint32_t *resp, uint32_t *after) {
+    PhxBringup *d = static_cast<PhxBringup *>(ctx);
+    return d && d->smuMessage(msg, arg, resp, after) == kIOReturnSuccess ? 0 : 1;
+}
+
+// ---- register access ---------------------------------------------------------------------------------------------
+void PhxBringup::readFbLayout() {
+    const uint32_t base = phx_os_mmio_read(os_, PHX_MMMC_VM_FB_LOCATION_BASE) & 0x00FFFFFFu;
+    const uint32_t top = phx_os_mmio_read(os_, PHX_MMMC_VM_FB_LOCATION_TOP) & 0x00FFFFFFu;
+    fbMcBase_ = static_cast<uint64_t>(base) << 24;
+    fbSize_ = top >= base ? (static_cast<uint64_t>(top - base) + 1) << 24 : 0;
+    fbPhys_ = static_cast<uint64_t>(phx_os_mmio_read(os_, PHX_MMMC_VM_FB_OFFSET)) << 24;
+    setProperty("phx-fb-mc-base", static_cast<unsigned long long>(fbMcBase_), 64);
+    setProperty("phx-fb-size", static_cast<unsigned long long>(fbSize_), 64);
+    setProperty("phx-fb-phys", static_cast<unsigned long long>(fbPhys_), 64);
+    static const char kModel780[] = "AMD Radeon 780M";
+    static const char kModel760[] = "AMD Radeon 760M";
+    static const char kModel740[] = "AMD Radeon 740M";
+    const char *model = kModel780;
+    unsigned modelSize = sizeof(kModel780);
+    if (topology_) {
+        if (topology_->cu_active_number <= 4) { model = kModel740; modelSize = sizeof(kModel740); }
+        else if (topology_->cu_active_number <= 8) { model = kModel760; modelSize = sizeof(kModel760); }
+    }
+    if (OSData *m = OSData::withBytes(model, modelSize)) {
+        pci_->setProperty("model", m);
+        m->release();
+    }
+    if (fbSize_) pci_->setProperty("VRAM,totalMB", static_cast<unsigned long long>(fbSize_ >> 20), 32);
+}
+
+void PhxBringup::hdpFlush() { phx_os_cache_maint(os_, PHX_OS_CACHE_WC_DRAIN, nullptr, 0); }
+
+IOReturn PhxBringup::readRegs(uint32_t first, uint32_t count, uint32_t *out) {
+    if (!os_) return kIOReturnNotReady;
+    if ((static_cast<uint64_t>(first) + count) * 4 > mmio_->getLength()) return kIOReturnBadArgument;
+    for (uint32_t i = 0; i < count; i++) out[i] = phx_os_mmio_read(os_, first + i);
+    return kIOReturnSuccess;
+}
+
+IOReturn PhxBringup::writeReg(uint32_t reg, uint32_t value, uint32_t *readback) {
+    if (!os_) return kIOReturnNotReady;
+    if ((static_cast<uint64_t>(reg) + 1) * 4 > mmio_->getLength()) return kIOReturnBadArgument;
+    phx_os_mmio_write(os_, reg, value);
+    __asm__ __volatile__("mfence" ::: "memory");
+    *readback = phx_os_mmio_read(os_, reg);
+    return kIOReturnSuccess;
+}
+
+IOReturn PhxBringup::vramRead(uint32_t byteOff, uint32_t count, uint32_t *out) {
+    if (!fbAper_) return kIOReturnNotReady;
+    if ((byteOff & 3) || static_cast<uint64_t>(byteOff) + static_cast<uint64_t>(count) * 4 > fbAperLen_)
+        return kIOReturnBadArgument;
+    volatile uint32_t *v = reinterpret_cast<volatile uint32_t *>(aperture_.fb + byteOff);
+    for (uint32_t i = 0; i < count; i++) out[i] = v[i];
+    return kIOReturnSuccess;
+}
+
+IOReturn PhxBringup::vramWrite(uint32_t byteOff, uint32_t value) {
+    if (!fbAper_) return kIOReturnNotReady;
+    if ((byteOff & 3) || static_cast<uint64_t>(byteOff) + 4 > fbAperLen_) return kIOReturnBadArgument;
+    *reinterpret_cast<volatile uint32_t *>(aperture_.fb + byteOff) = value;
+    __asm__ __volatile__("sfence" ::: "memory");
+    return kIOReturnSuccess;
+}
+
+IOReturn PhxBringup::doorbellWrite(uint64_t byteOff, uint64_t value) {
+    if (!doorbellMap_) return kIOReturnNotReady;
+    if ((byteOff & 7) || byteOff + 8 > doorbellMap_->getLength()) return kIOReturnBadArgument;
+    *reinterpret_cast<volatile uint64_t *>(aperture_.doorbell + byteOff) = value;
+    return kIOReturnSuccess;
+}
+
+IOReturn PhxBringup::sysMem(uint64_t op, uint64_t a, uint64_t b, uint64_t *out0, uint64_t *out1) {
+    *out0 = *out1 = 0;
+    if (op == 1) {
+        if (sysBuf_) { sysBuf_->release(); sysBuf_ = nullptr; }
+        if (a == 0 || a > (64ull << 20)) return kIOReturnBadArgument;
+        sysBuf_ = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+            kernel_task, kIODirectionInOut | kIOMemoryPhysicallyContiguous, a, 0x00007FFFFFFFF000ull);
+        if (!sysBuf_) return kIOReturnNoMemory;
+        bzero(sysBuf_->getBytesNoCopy(), a);
+        *out0 = sysBuf_->getPhysicalAddress();
+        *out1 = sysBuf_->getLength();
+        return kIOReturnSuccess;
+    }
+    if (!sysBuf_) return kIOReturnNotReady;
+    if (op == 4) { sysBuf_->release(); sysBuf_ = nullptr; return kIOReturnSuccess; }
+    if ((a & 3) || a + 4 > sysBuf_->getLength()) return kIOReturnBadArgument;
+    volatile uint32_t *p = reinterpret_cast<volatile uint32_t *>(static_cast<uint8_t *>(sysBuf_->getBytesNoCopy()) + a);
+    if (op == 2) {
+        __asm__ __volatile__("clflush (%0)\n\tmfence" ::"r"(p) : "memory");
+        *out1 = *p;
+        *out0 = sysBuf_->getPhysicalAddress();
+        return kIOReturnSuccess;
+    }
+    if (op == 3) {
+        *p = static_cast<uint32_t>(b);
+        __asm__ __volatile__("clflush (%0)\n\tmfence" ::"r"(p) : "memory");
+        return kIOReturnSuccess;
+    }
+    return kIOReturnBadArgument;
+}
+
+// ---- PSP mailbox (debug selectors 101, 103..107) ---------------------------------------------------------------
+bool PhxBringup::pspWaitTos(uint32_t timeoutMs) const {
+    for (uint32_t i = 0; i < timeoutMs * 10; i++) {
+        if ((phx_os_mmio_read(os_, PHX_PSP_C2PMSG_64) & PHX_MBOX_TOS_MASK) == PHX_MBOX_TOS_READY) return true;
+        phx_os_delay_us(os_, 100);
+    }
+    return false;
+}
+
+void PhxBringup::clearRingState() {
+    ringMc_ = ringOff_ = cmdOff_ = cmdMc_ = fenceOff_ = fenceMc_ = 0;
+    fenceCounter_ = 0;
+    tmrOff_ = tmrMc_ = tmrSize_ = 0;
+    fwBufOff_ = fwBufMc_ = fwBufSize_ = 0;
+    tmrSetUp_ = false;
+}
+
+IOReturn PhxBringup::pspRing(uint32_t op, uint64_t carveOffset, uint64_t out[4]) {
+    if (!os_ || !fbAper_ || !fbMcBase_) return kIOReturnNotReady;
+    IOReturn r = kIOReturnSuccess;
+    phx_os_mutex_lock(pspLock_);
+    if (op == 1) {
+        if (ringMc_) {
+            r = kIOReturnExclusiveAccess;
+        } else if ((carveOffset & 0xFFF) || carveOffset + PHX_PSP_FENCE_REL + 0x1000 > PHX_VRAM_TMR_OFF ||
+                   PHX_VRAM_FWBUF_OFF + PHX_VRAM_FWBUF_SIZE > fbAperLen_) {
+            r = kIOReturnBadArgument;
+        } else {
+            volatile uint32_t *ring = reinterpret_cast<volatile uint32_t *>(aperture_.fb + carveOffset);
+            uint32_t nonzero = 0;
+            for (uint32_t i = 0; i < PHX_PSP_RING_BUF_SIZE / 4; i++) nonzero |= ring[i];
+            out[2] = nonzero == 0;
+            for (uint32_t i = 0; i < PHX_PSP_RING_BUF_SIZE / 4; i++) ring[i] = 0;
+            if (!pspWaitTos(2000)) {
+                r = kIOReturnNotReady;
+            } else {
+                ringMc_ = fbMcBase_ + carveOffset;
+                phx_os_mmio_write(os_, PHX_PSP_C2PMSG_69, static_cast<uint32_t>(ringMc_));
+                phx_os_mmio_write(os_, PHX_PSP_C2PMSG_70, static_cast<uint32_t>(ringMc_ >> 32));
+                phx_os_mmio_write(os_, PHX_PSP_C2PMSG_71, PHX_PSP_RING_SIZE);
+                phx_os_mmio_write(os_, PHX_PSP_C2PMSG_64, PHX_PSP_RING_TYPE_KM << 16);
+                phx_os_sleep_us(os_, 20 * 1000);
+                if (!pspWaitTos(2000)) {
+                    r = kIOReturnTimeout;
+                    ringMc_ = 0;
+                } else {
+                    ringOff_ = carveOffset;
+                    cmdOff_ = carveOffset + PHX_PSP_CMD_REL;
+                    fenceOff_ = carveOffset + PHX_PSP_FENCE_REL;
+                    cmdMc_ = fbMcBase_ + cmdOff_;
+                    fenceMc_ = fbMcBase_ + fenceOff_;
+                    fenceCounter_ = 0;
+                    tmrOff_ = PHX_VRAM_TMR_OFF;
+                    tmrMc_ = fbMcBase_ + tmrOff_;
+                    tmrSize_ = 0;
+                    tmrSetUp_ = false;
+                    fwBufOff_ = PHX_VRAM_FWBUF_OFF;
+                    fwBufMc_ = fbMcBase_ + fwBufOff_;
+                    fwBufSize_ = PHX_VRAM_FWBUF_SIZE;
+                    volatile uint32_t *cmd = reinterpret_cast<volatile uint32_t *>(aperture_.fb + cmdOff_);
+                    volatile uint32_t *fen = reinterpret_cast<volatile uint32_t *>(aperture_.fb + fenceOff_);
+                    for (uint32_t i = 0; i < 0x1000 / 4; i++) { cmd[i] = 0; fen[i] = 0; }
+                    phx_os_mmio_write(os_, PHX_PSP_C2PMSG_67, 0);
+                }
+            }
+        }
+    } else if (op == 2) {
+        phx_os_mmio_write(os_, PHX_PSP_C2PMSG_64, PHX_GFX_CTRL_CMD_ID_DESTROY_RINGS);
+        phx_os_sleep_us(os_, 20 * 1000);
+        if (!pspWaitTos(2000)) r = kIOReturnTimeout;
+        clearRingState();
+    } else if (op != 3) {
+        r = kIOReturnBadArgument;
+    }
+    out[0] = phx_os_mmio_read(os_, PHX_PSP_C2PMSG_64);
+    out[1] = ringMc_;
+    out[3] = phx_os_mmio_read(os_, PHX_PSP_C2PMSG_67);
+    phx_os_mutex_unlock(pspLock_);
+    return r;
+}
+
+IOReturn PhxBringup::pspRunCmd(uint32_t cmdId, const uint32_t *unionWords, uint32_t nWords, uint64_t out[4]) {
+    volatile uint8_t *base = aperture_.fb;
+    volatile uint32_t *cmd = reinterpret_cast<volatile uint32_t *>(base + cmdOff_);
+    volatile uint32_t *fen = reinterpret_cast<volatile uint32_t *>(base + fenceOff_);
+    for (uint32_t i = 0; i < PHX_PSP_CMD_BUF_SIZE / 4; i++) cmd[i] = 0;
+    cmd[PHX_PSP_CMD_HDR_CMD_ID_OFFSET / 4] = cmdId;
+    for (uint32_t i = 0; i < nWords && i < 14; i++) cmd[PHX_PSP_GFX_CMD_UNION_OFFSET / 4 + i] = unionWords[i];
+    const uint32_t fence = ++fenceCounter_;
+    fen[0] = 0;
+
+    uint32_t wptr = phx_os_mmio_read(os_, PHX_PSP_C2PMSG_67);
+    const uint32_t ringSizeDw = PHX_PSP_RING_SIZE / 4, frameSizeDw = PHX_PSP_GFX_FRAME_SIZE / 4;
+    const uint32_t slot = (wptr % ringSizeDw == 0) ? 0 : wptr / frameSizeDw;
+    if (slot >= PHX_PSP_RING_SIZE / PHX_PSP_GFX_FRAME_SIZE) return kIOReturnInternalError;
+    PhxGfxRbFrame frame;
+    bzero(&frame, sizeof(frame));
+    frame.cmd_buf_addr_lo = static_cast<uint32_t>(cmdMc_);
+    frame.cmd_buf_addr_hi = static_cast<uint32_t>(cmdMc_ >> 32);
+    frame.fence_addr_lo = static_cast<uint32_t>(fenceMc_);
+    frame.fence_addr_hi = static_cast<uint32_t>(fenceMc_ >> 32);
+    frame.fence_value = fence;
+    volatile uint32_t *slotp = reinterpret_cast<volatile uint32_t *>(base + ringOff_ +
+                                                                     static_cast<uint64_t>(slot) * PHX_PSP_GFX_FRAME_SIZE);
+    const uint32_t *src = reinterpret_cast<const uint32_t *>(&frame);
+    for (uint32_t i = 0; i < PHX_PSP_GFX_FRAME_SIZE / 4; i++) slotp[i] = src[i];
+
+    __asm__ __volatile__("sfence" ::: "memory");
+    hdpFlush();
+    wptr = (wptr + frameSizeDw) % ringSizeDw;
+    phx_os_mmio_write(os_, PHX_PSP_C2PMSG_67, wptr);
+
+    uint32_t observed = 0, us = 0;
+    const uint32_t budgetUs = 5000000;
+    while (us < budgetUs) {
+        observed = fen[0];
+        if (observed == fence) break;
+        phx_os_sleep_us(os_, 1000);
+        us += 1000;
+    }
+    out[0] = (observed == fence) ? cmd[PHX_PSP_GFX_RESP_OFFSET / 4] : 0xFFFFFFFFu;
+    out[1] = us;
+    out[2] = cmd[(PHX_PSP_GFX_RESP_OFFSET + 8) / 4];
+    out[3] = cmd[(PHX_PSP_GFX_RESP_OFFSET + 12) / 4];
+    return kIOReturnSuccess;
+}
+
+IOReturn PhxBringup::pspSubmit(uint32_t cmdId, uint64_t out[4]) {
+    if (!os_ || !fbAper_) return kIOReturnNotReady;
+    if (cmdId != PHX_PSP_GFX_CMD_FB_FW_RESERV_ADDR && cmdId != PHX_PSP_GFX_CMD_FB_FW_RESERV_EXT_ADDR)
+        return kIOReturnNotPermitted;
+    phx_os_mutex_lock(pspLock_);
+    const IOReturn r = ringMc_ ? pspRunCmd(cmdId, nullptr, 0, out) : kIOReturnNotReady;
+    phx_os_mutex_unlock(pspLock_);
+    return r;
+}
+
+IOReturn PhxBringup::fwStage(uint32_t dstOffset, const void *bytes, uint32_t len) {
+    if (!fbAper_ || !fwBufSize_) return kIOReturnNotReady;
+    if ((dstOffset & 3) || static_cast<uint64_t>(dstOffset) + len > fwBufSize_) return kIOReturnBadArgument;
+    phx_os_mutex_lock(pspLock_);
+    volatile uint8_t *dst = aperture_.fb + fwBufOff_ + dstOffset;
+    const uint8_t *s = static_cast<const uint8_t *>(bytes);
+    uint32_t i = 0;
+    for (; i + 4 <= len; i += 4) {
+        uint32_t v;
+        memcpy(&v, s + i, 4);
+        *reinterpret_cast<volatile uint32_t *>(dst + i) = v;
+    }
+    if (i < len) {
+        uint32_t v = 0;
+        memcpy(&v, s + i, len - i);
+        *reinterpret_cast<volatile uint32_t *>(dst + i) = v;
+    }
+    __asm__ __volatile__("sfence" ::: "memory");
+    phx_os_mutex_unlock(pspLock_);
+    return kIOReturnSuccess;
+}
+
+IOReturn PhxBringup::loadIpFw(uint32_t fwType, uint32_t fwBufOffset, uint32_t size, uint64_t out[4]) {
+    if (!os_ || !fbAper_) return kIOReturnNotReady;
+    if ((fwBufOffset & 3) || size == 0 || static_cast<uint64_t>(fwBufOffset) + size > fwBufSize_)
+        return kIOReturnBadArgument;
+    phx_os_mutex_lock(pspLock_);
+    IOReturn r;
+    if (!ringMc_) {
+        r = kIOReturnNotReady;
+    } else {
+        const uint64_t mc = fwBufMc_ + fwBufOffset;
+        uint32_t u[4] = {static_cast<uint32_t>(mc), static_cast<uint32_t>(mc >> 32), size, fwType};
+        r = pspRunCmd(PHX_PSP_GFX_CMD_LOAD_IP_FW, u, 4, out);
+    }
+    phx_os_mutex_unlock(pspLock_);
+    return r;
+}
+
+IOReturn PhxBringup::pspCtl(uint32_t op, uint32_t arg, uint64_t out[4]) {
+    if (!os_ || !fbAper_) return kIOReturnNotReady;
+    phx_os_mutex_lock(pspLock_);
+    IOReturn r;
+    if (!ringMc_) {
+        r = kIOReturnNotReady;
+    } else if (op == 1) {
+        uint32_t size = arg ? arg : 0x400000u;
+        if (size > PHX_VRAM_TMR_CAP) size = PHX_VRAM_TMR_CAP;
+        tmrSize_ = size;
+        const uint64_t tmrPa = fbPhys_ + tmrOff_;
+        uint32_t u[6] = {static_cast<uint32_t>(tmrMc_), static_cast<uint32_t>(tmrMc_ >> 32), size, 0x2u,
+                         static_cast<uint32_t>(tmrPa), static_cast<uint32_t>(tmrPa >> 32)};
+        r = pspRunCmd(PHX_PSP_GFX_CMD_SETUP_TMR, u, 6, out);
+        if (r == kIOReturnSuccess) tmrSetUp_ = true;
+    } else if (op == 2) {
+        r = pspRunCmd(PHX_PSP_GFX_CMD_AUTOLOAD_RLC, nullptr, 0, out);
+    } else {
+        r = kIOReturnBadArgument;
+    }
+    phx_os_mutex_unlock(pspLock_);
+    return r;
+}
+
+IOReturn PhxBringup::pspRaw(uint32_t cmdId, const uint32_t words[6], uint64_t out[4]) {
+    if (!os_ || !fbAper_) return kIOReturnNotReady;
+    phx_os_mutex_lock(pspLock_);
+    const IOReturn r = ringMc_ ? pspRunCmd(cmdId, words, 6, out) : kIOReturnNotReady;
+    phx_os_mutex_unlock(pspLock_);
+    return r;
+}
+
+// ---- SMU mailbox (no lock here: the Device's smuLock or the debug selector holds it) -----------------------------
+uint32_t PhxBringup::smuPoll() const {
+    for (uint32_t i = 0; i < 200000; i++) {
+        const uint32_t r = phx_os_mmio_read(os_, PHX_SMU_RESP_REG);
+        if (r) return r;
+        phx_os_delay_us(os_, 10);
+    }
+    return 0;
+}
+
+IOReturn PhxBringup::smuMessage(uint32_t msg, uint32_t arg, uint32_t *resp, uint32_t *argAfter) {
+    if (!os_) return kIOReturnNotReady;
+    if (smuUsed_ && smuPoll() == 0) return kIOReturnBusy;
+    smuUsed_ = true;
+    phx_os_mmio_write(os_, PHX_SMU_RESP_REG, 0);
+    phx_os_mmio_write(os_, PHX_SMU_ARG_REG, arg);
+    phx_os_mmio_write(os_, PHX_SMU_MSG_REG, msg);
+    const uint32_t r = smuPoll();
+    *resp = r;
+    *argAfter = phx_os_mmio_read(os_, PHX_SMU_ARG_REG);
+    return r ? kIOReturnSuccess : kIOReturnTimeout;
+}
+
+// ---- the GPU services core asks for ------------------------------------------------------------------------------
+bool PhxBringup::gpuReady() const {
+    return sched::isReady(sched_.q[0]) || sched::isReady(sched_.q[1]);
+}
+uint64_t PhxBringup::gpuRetired() const { return sched_.retired(); }
+void PhxBringup::vmidNoteSeq(uint32_t ctx, uint64_t seq) {
+    if (ctx == 0 || ctx > phx::vm::kMaxCtx) return;
+    if (!spaces_[ctx - 1].busy || !spaces_[ctx - 1].hw) return;
+    lender_.noteSeq(spaces_[ctx - 1].hw, seq);
+}
+phx::vm::Space *PhxBringup::space(uint32_t ctxHandle) {
+    return (ctxHandle && ctxHandle <= phx::vm::kMaxCtx) ? &spaces_[ctxHandle - 1] : nullptr;
+}
+
+uint32_t PhxBringup::vmidAlloc() {
+    if (!gpuReady()) return 0;
+    uint32_t pick = 0;
+    phx_os_mutex_lock(stateLock_);
+    for (uint32_t i = 0; i < phx::vm::kMaxCtx; i++) {
+        if (!ctxInUse_[i]) { ctxInUse_[i] = true; pick = i + 1; break; }
+    }
+    phx_os_mutex_unlock(stateLock_);
+    if (!pick) return 0;
+    phx::vm::Space &s = spaces_[pick - 1];
+    if (s.acquire(os_, 0) != phx::Status::Ok) {
+        phx_os_mutex_lock(stateLock_);
+        ctxInUse_[pick - 1] = false;
+        phx_os_mutex_unlock(stateLock_);
+        return 0;
+    }
+    return pick;
+}
+
+void PhxBringup::vmidFree(uint32_t ctxHandle, uint64_t lastSeq) {
+    if (ctxHandle == 0 || ctxHandle > phx::vm::kMaxCtx) return;
+    for (uint32_t i = 0; i < 2000 && gpuRetired() < lastSeq; i++) phx_os_sleep_us(os_, 1000);
+    phx_os_mutex_lock(gpuLock_);
+    lender_.release(ctxHandle);
+    spaces_[ctxHandle - 1].resetTables();
+    phx_os_mutex_unlock(gpuLock_);
+    phx_os_mutex_lock(stateLock_);
+    ctxInUse_[ctxHandle - 1] = false;
+    phx_os_mutex_unlock(stateLock_);
+}
+
+phx::Status PhxBringup::spacePrepare(uint32_t ctxHandle, uint64_t va, uint64_t bytes) {
+    phx::vm::Space *s = space(ctxHandle);
+    if (!s || !s->busy) return phx::Status::NoResources;
+    return s->prepareRange(va & phx::vm::kVaMask, bytes);
+}
+
+bool PhxBringup::mapSys(uint32_t ctx, uint64_t va, phx_os_mem *mem, uint64_t off, uint64_t size) {
+    phx::vm::Space *s = space(ctx);
+    if (!s || !s->busy || !mem) return false;
+    phx_os_mutex_lock(gpuLock_);
+    const phx::Status r = s->mapPages(va, mem, off, size, phx::vm::kSysPage);
+    phx_os_mutex_unlock(gpuLock_);
+    return r == phx::Status::Ok;
+}
+
+struct V2UmaEnc { phx::mm::UmaPool *pool; uint64_t ownerId; uint32_t slot; uint64_t serial; bool exec; };
+static uint64_t v2UmaEncodePage(void *ctx, uint64_t off) {
+    V2UmaEnc *e = static_cast<V2UmaEnc *>(ctx);
+    uint64_t pte = 0;
+    return e->pool->encodePagePte(e->ownerId, e->slot, e->serial, off, e->exec, &pte) ? pte : 0;
+}
+
+bool PhxBringup::mapUma(uint32_t ctx, uint64_t va, uint64_t ownerId, uint32_t slot, uint64_t serial, uint64_t off,
+                        uint64_t size, bool executable) {
+    phx::vm::Space *s = space(ctx);
+    if (!s || !s->busy) return false;
+    V2UmaEnc e{&uma_, ownerId, slot, serial, executable};
+    phx_os_mutex_lock(gpuLock_);
+    const phx::Status r = s->mapEncoded(va, off, size, &v2UmaEncodePage, &e);
+    phx_os_mutex_unlock(gpuLock_);
+    return r == phx::Status::Ok;
+}
+
+bool PhxBringup::unmapRange(uint32_t ctx, uint64_t va, uint64_t size) {
+    phx::vm::Space *s = space(ctx);
+    if (!s || !s->busy) return false;
+    phx_os_mutex_lock(gpuLock_);
+    const phx::Status r = s->unmap(va, size);
+    phx_os_mutex_unlock(gpuLock_);
+    return r == phx::Status::Ok;
+}
+
+void PhxBringup::revokeWindow(uint64_t physLo, uint64_t physHi) {
+    phx_os_mutex_lock(gpuLock_);
+    for (uint32_t i = 0; i < phx::vm::kMaxCtx; i++) {
+        if (!spaces_[i].busy) continue;
+        if (spaces_[i].revokePhys(physLo, physHi) && spaces_[i].hw) phx::vm::tlbFlush(os_, spaces_[i].hw);
+    }
+    phx_os_mutex_unlock(gpuLock_);
+}
+
+// ---- adopt / claim -----------------------------------------------------------------------------------------------
+bool PhxBringup::lazyBringup() {
+    uint32_t s = bringupState_;
+    if (s == 2) return true;
+    if (s == 3) return false;
+    if (OSCompareAndSwap(0, 1, &bringupState_)) {
+        // The first userspace ask is the point at which the GPU is to be driven: only now does the IP DAG run its
+        // hw_init (SMU mailbox, PSP TOS, VCN power). cold boot never waits here.
+        const phx::Status r = ipDev_.hwInitAll();
+        if (r != phx::Status::Ok)
+            phx_os_log(os_, PHX_OS_LOG_ERROR, "v2: hwInitAll failed (%d): the GPU stays undriven", static_cast<int>(r));
+        __atomic_store_n(&bringupState_, r == phx::Status::Ok ? 2u : 3u, __ATOMIC_RELEASE);
+    }
+    while (__atomic_load_n(&bringupState_, __ATOMIC_ACQUIRE) == 1) phx_os_delay_us(os_, 100);
+    return __atomic_load_n(&bringupState_, __ATOMIC_ACQUIRE) == 2;
+}
+
+IOReturn PhxBringup::adoptQueue(const uint64_t in[6]) {
+    if (!fbAper_ || !doorbellMap_ || !os_) return kIOReturnNotReady;
+    if (!lazyBringup()) return kIOReturnNotReady;
+    const uint32_t qi = static_cast<uint32_t>(in[5] & 1);
+    const phx::Status r = sched_.adopt(qi, in[0], in[1], in[2], in[3], in[4], in[5] & ~1ull);
+    if (r != phx::Status::Ok) return statusToIor(r);
+    phx_os_iokit_set_ring(os_, reinterpret_cast<volatile uint32_t *>(aperture_.fb + in[0]));
+    IOLog("PhxBringup: v2 adopted %s queue ring=+0x%llx (%llu dw) wptr=%llu doorbell=+0x%llx\n", qi ? "gfx" : "compute",
+          static_cast<unsigned long long>(in[0]), static_cast<unsigned long long>(in[1]),
+          static_cast<unsigned long long>(in[4]), static_cast<unsigned long long>(in[3]));
+    return kIOReturnSuccess;
+}
+
+IOReturn PhxBringup::claimAccel() {
+    if (!pci_ || !gpuReady()) return kIOReturnNotReady;
+    pci_->setProperty("nmxgpu-claimed", kOSBooleanTrue);
+    pci_->registerService();
+    IOLog("PhxBringup: GPU claimed for PhxAccel, matching re-run\n");
+    return kIOReturnSuccess;
+}
+
+void PhxBringup::schedKillWaves(uint32_t vmid, bool all) {
+    phx::ip::Block *b = ipDev_.find(phx::ip::IdGfx);
+    if (b && b->ctx) ip::gfxKillWavesLocked(b->ctx, vmid, all);
+}
+void PhxBringup::schedSoftReset() {
+    ipDev_.softReset();
+    phx::atomic_fetch_add_i32(&softResets_, 1);
+}
+
+// ---- the IP DAG's block state ------------------------------------------------------------------------------------
+phx::Status PhxBringup::bindBlocks(phx::ip::Device *dev, void *ctx) {
+    PhxBringup *d = static_cast<PhxBringup *>(ctx);
+    void *c = nullptr;
+    phx::ip::Block *b = nullptr;
+    if ((b = dev->find(phx::ip::IdGfx))) { ip::gfx11Bind(d->os_, dev->rlcLock, &c); b->ctx = c; }
+    if ((b = dev->find(phx::ip::IdPsp))) { ip::psp13Bind(d->os_, &c); b->ctx = c; }
+    if ((b = dev->find(phx::ip::IdMes))) { ip::mes11Bind(nullptr, nullptr, &c); b->ctx = c; }
+    if ((b = dev->find(phx::ip::IdDcn))) { ip::dcn314Bind(&c); b->ctx = c; }
+    if ((b = dev->find(phx::ip::IdVcn))) { ip::vcn4Bind(dev, 0, &c); b->ctx = c; }
+    if ((b = dev->find(phx::ip::IdSmu))) {
+        ip::PmConfig pm{};
+        pm.mode = d->ints_[static_cast<uint32_t>(Var::PmMode)];
+        pm.gfxMax = d->ints_[static_cast<uint32_t>(Var::PmGfxMax)];
+        pm.up = d->ints_[static_cast<uint32_t>(Var::PmUp)];
+        pm.target = d->ints_[static_cast<uint32_t>(Var::PmTarget)];
+        pm.stepDown = d->ints_[static_cast<uint32_t>(Var::PmStepDown)];
+        pm.cg = d->ints_[static_cast<uint32_t>(Var::PmCg)];
+        pm.periodMs = 0;
+        ip::smu13Bind(dev, d->os_, &d->aperture_, d->fbMcBase_, pm, &c);
+        b->ctx = c;
+    }
+    return phx::Status::Ok;
+}
+
+void PhxBringup::applyTuningInputs() {
+    sched_.hangMs = ints_[static_cast<uint32_t>(Var::HangMs)];
+    sched_.tsEnable = ints_[static_cast<uint32_t>(Var::GpuTs)];
+    budget_.setCapMb(ints_[static_cast<uint32_t>(Var::MemCapMb)]);
+    uma_.setMode(ints_[static_cast<uint32_t>(Var::UmaVram)]);
+    ip::PmConfig &pm = ip::smu13Config();
+    pm.mode = ints_[static_cast<uint32_t>(Var::PmMode)];
+    pm.gfxMax = ints_[static_cast<uint32_t>(Var::PmGfxMax)];
+    pm.up = ints_[static_cast<uint32_t>(Var::PmUp)];
+    pm.target = ints_[static_cast<uint32_t>(Var::PmTarget)];
+    pm.stepDown = ints_[static_cast<uint32_t>(Var::PmStepDown)];
+    pm.cg = ints_[static_cast<uint32_t>(Var::PmCg)];
+    pm.periodMs = 0;
+}
+
+void PhxBringup::refreshSysctls() {
+    const phx::mm::UmaCounters &uc = uma_.counters();
+    phx::uma::HighUmaAllocator::Stats us = uma_.stats();
+    ints_[static_cast<uint32_t>(Var::UmaVramAllocs)] = 0;   // quads are written below
+    quads_[static_cast<uint32_t>(Var::UmaVramAllocs)] = uc.allocs;
+    quads_[static_cast<uint32_t>(Var::UmaVramFrees)] = uc.frees;
+    quads_[static_cast<uint32_t>(Var::UmaVramFallbacks)] = uc.fallbacks;
+    quads_[static_cast<uint32_t>(Var::UmaVramBytes)] = static_cast<int64_t>(us.usedBytes);
+    ints_[static_cast<uint32_t>(Var::UmaVramFaults)] = static_cast<int32_t>(uc.faults);
+    quads_[static_cast<uint32_t>(Var::MemBytes)] = budget_.bytes();
+    quads_[static_cast<uint32_t>(Var::MemPeak)] = budget_.peak();
+    ints_[static_cast<uint32_t>(Var::MemRefVis)] = budget_.refusals(phx::mm::Refusal::Vis);
+    ints_[static_cast<uint32_t>(Var::MemRefHi)] = budget_.refusals(phx::mm::Refusal::Hi);
+    ints_[static_cast<uint32_t>(Var::MemRefGtt)] = budget_.refusals(phx::mm::Refusal::Gtt);
+    ints_[static_cast<uint32_t>(Var::MemRefCap)] = budget_.refusals(phx::mm::Refusal::Cap);
+    ints_[static_cast<uint32_t>(Var::MemRefHandles)] = budget_.refusals(phx::mm::Refusal::Handles);
+    ints_[static_cast<uint32_t>(Var::MemRefMaps)] = budget_.refusals(phx::mm::Refusal::Maps);
+    ints_[static_cast<uint32_t>(Var::MemRefPt)] = budget_.refusals(phx::mm::Refusal::Pt);
+    ints_[static_cast<uint32_t>(Var::MemRefAlloc)] = budget_.refusals(phx::mm::Refusal::Alloc);
+    ints_[static_cast<uint32_t>(Var::MemRefHost)] = budget_.refusals(phx::mm::Refusal::Host);
+    const phx::ip::PmState &pm = ip::smu13State();
+    ints_[static_cast<uint32_t>(Var::PmState)] = pm.state;
+    ints_[static_cast<uint32_t>(Var::PmDpmMin)] = pm.dpmMin;
+    ints_[static_cast<uint32_t>(Var::PmDpmMax)] = pm.dpmMax;
+    ints_[static_cast<uint32_t>(Var::PmGfxclk)] = pm.gfxclk;
+    ints_[static_cast<uint32_t>(Var::PmGfxclkAvg)] = pm.gfxclk;
+    ints_[static_cast<uint32_t>(Var::PmBusy)] = pm.busy;
+    ints_[static_cast<uint32_t>(Var::PmBusyAvg)] = pm.busy;
+    ints_[static_cast<uint32_t>(Var::PmSocketMw)] = pm.socketMw;
+    ints_[static_cast<uint32_t>(Var::PmGfxTemp)] = pm.gfxTemp;
+    ints_[static_cast<uint32_t>(Var::PmThrottler)] = pm.throttler;
+    ints_[static_cast<uint32_t>(Var::PmHardmin)] = pm.hardMin;
+    ints_[static_cast<uint32_t>(Var::PmSoftmax)] = pm.softMax;
+    ints_[static_cast<uint32_t>(Var::PmUpdates)] = static_cast<int32_t>(pm.updates);
+    ints_[static_cast<uint32_t>(Var::PmErrors)] = static_cast<int32_t>(pm.errors);
+    ints_[static_cast<uint32_t>(Var::PmCgState)] = pm.cgState;
+    ints_[static_cast<uint32_t>(Var::PmCgApplies)] = static_cast<int32_t>(pm.cgApplies);
+    ints_[static_cast<uint32_t>(Var::SoftResets)] = sched_.softResets;
+    quads_[static_cast<uint32_t>(Var::S4Saves)] = s4_.counters().savedBos;
+    quads_[static_cast<uint32_t>(Var::S4Restores)] = s4_.counters().restoredBos;
+    ints_[static_cast<uint32_t>(Var::PmGateSuspended)] = pmGate_.suspended() ? 1 : 0;
+    quads_[static_cast<uint32_t>(Var::VramUsedBytes)] = static_cast<int64_t>(telemetry_.vramUsedBytes());
+    ints_[static_cast<uint32_t>(Var::GpuUtil)] = static_cast<int32_t>(telemetry_.cachedUtilPct());
+    ints_[static_cast<uint32_t>(Var::GpuTs)] = sched_.tsEnable;
+}
+
+// ---- IORegistry --------------------------------------------------------------------------------------------------
+void PhxBringup::publishProps() {
+    setProperty("phx-build", static_cast<unsigned long long>(kKextBuild), 32);
+    setProperty("phx-stage", kStage);
+    setProperty("phx-debug", debug_);
+    setProperty("phx-fb-aper-phys", static_cast<unsigned long long>(fbAperPhys_), 64);
+    setProperty("phx-fb-aper-len", static_cast<unsigned long long>(fbAperLen_), 64);
+}
+
+void PhxBringup::publishUmaProps() {
+    const phx::mm::UmaPool::Probe &p = uma_.probeResult();
+    setProperty("phx-uma-rcc-memsize-mb", static_cast<unsigned long long>(p.discovery.rccMemsizeMb), 32);
+    setProperty("phx-uma-discovery-valid", p.discovery.signatureValid);
+    setProperty("phx-uma-discovery-offset", static_cast<unsigned long long>(p.discovery.discoveryOffset), 64);
+    setProperty("phx-uma-discovery-sig", static_cast<unsigned long long>(p.discovery.discoverySignature), 32);
+    setProperty("phx-uma-alias-matched", p.aliasMatched);
+    setProperty("phx-uma-alias-same", static_cast<unsigned long long>(p.aliasSame), 32);
+    setProperty("phx-uma-alias-total", static_cast<unsigned long long>(p.aliasTotal), 32);
+    setProperty("phx-uma-alias-nonzero", static_cast<unsigned long long>(p.aliasNonZero), 32);
+    setProperty("phx-uma-plan-valid", p.plan.valid);
+    setProperty("phx-uma-pilot-offset", static_cast<unsigned long long>(p.plan.pilotWindow.offset), 64);
+    setProperty("phx-uma-pilot-bytes", static_cast<unsigned long long>(p.plan.pilotWindow.bytes), 64);
+    setProperty("phx-uma-pilot-host-status", static_cast<unsigned long long>(p.pilotHostStatus), 32);
+    setProperty("phx-uma-full-bytes", static_cast<unsigned long long>(p.plan.fullHighWindow.bytes), 64);
+    setProperty("phx-uma-full-host-status", static_cast<unsigned long long>(p.fullHostStatus), 32);
+}
+
+// ---- sysctls -----------------------------------------------------------------------------------------------------
+void *PhxBringup::sysctlVar(uint32_t i) {
+    return kSysctls[i].type == 'q' ? static_cast<void *>(&quads_[i]) : static_cast<void *>(&ints_[i]);
+}
+
+void PhxBringup::registerSysctlsOnce() {
+    if (__atomic_load_n(&sysctlUp_, __ATOMIC_ACQUIRE) != 0) return;
+    phx_os_mutex_lock(sysctlLock_);
+    if (!sysctlUp_) {
+        for (uint32_t i = 0; i < kSysctlCount; i++) {
+            sysctlDefs_[i].name = kSysctls[i].name;
+            sysctlDefs_[i].type = kSysctls[i].type == 'q' ? PHX_OS_SYSCTL_TYPE_QUAD : PHX_OS_SYSCTL_TYPE_INT;
+            sysctlDefs_[i].var = sysctlVar(i);
+            sysctlDefs_[i].desc = "PhxBringup v2";
+            sysctlDefs_[i].flags = kSysctls[i].rd ? PHX_OS_SYSCTL_RD : 0u;
+        }
+        const int r = phx_os_sysctl_register(os_, sysctlDefs_, kSysctlCount);
+        if (r == 0) __atomic_store_n(&sysctlUp_, 1u, __ATOMIC_RELEASE);
+        else phx_os_log(os_, PHX_OS_LOG_ERROR, "v2: sysctl table register failed (%d)", r);
+    }
+    phx_os_mutex_unlock(sysctlLock_);
+}
+
+// ---- telemetry ---------------------------------------------------------------------------------------------------
+void PhxBringup::telemetryOpen(int32_t pid, const char *name) {
+    if (telemetryLock_) { phx_os_mutex_lock(telemetryLock_); telemetry_.clientOpen(pid, name); phx_os_mutex_unlock(telemetryLock_); }
+}
+void PhxBringup::telemetryClose(int32_t pid) {
+    if (telemetryLock_) { phx_os_mutex_lock(telemetryLock_); telemetry_.clientClose(pid); phx_os_mutex_unlock(telemetryLock_); }
+}
+void PhxBringup::telemetrySubmit(int32_t pid, uint64_t submitNs) {
+    if (telemetryLock_) { phx_os_mutex_lock(telemetryLock_); telemetry_.noteSubmit(pid, submitNs); phx_os_mutex_unlock(telemetryLock_); }
+}
+void PhxBringup::telemetryGpuTime(int32_t pid, uint64_t gpuNs, bool hw) {
+    if (telemetryLock_) { phx_os_mutex_lock(telemetryLock_); telemetry_.addGpuTime(pid, gpuNs, hw); phx_os_mutex_unlock(telemetryLock_); }
+}
+void PhxBringup::telemetrySnapshot(PhxGpuTelemetrySnapshot *out) {
+    if (!out) return;
+    const uint64_t vis = fbSize_ ? fbSize_ : phx::mm::Budgets{}.visTotal;
+    if (telemetryLock_) phx_os_mutex_lock(telemetryLock_);
+    telemetry_.snapshot(*out, phx_os_time_ns(os_), vis, phx::mm::Budgets{}.gttCap);
+    if (telemetryLock_) phx_os_mutex_unlock(telemetryLock_);
+}
+
+// ---- PhxAccel bridge: phxGpuTelemetry (invoked by PhxAccel on this service) ---------------------------------------
+IOReturn PhxBringup::callPlatformFunction(const OSSymbol *fn, bool wait, void *p1, void *p2, void *p3, void *p4) {
+    if (fn && fn->isEqualTo(PHX_TELEMETRY_FN)) {
+        if (!p1) return kIOReturnBadArgument;
+        telemetrySnapshot(static_cast<PhxGpuTelemetrySnapshot *>(p1));
+        return kIOReturnSuccess;
+    }
+    return IOService::callPlatformFunction(fn, wait, p1, p2, p3, p4);
+}
+
+// ---- newUserClient -----------------------------------------------------------------------------------------------
+IOReturn PhxBringup::newUserClient(task_t owningTask, void *securityID, UInt32 type, IOUserClient **handler) {
+    // The sysctls go up with the first client, from user space, exactly as the live kext does: a boot-collection
+    // kext starts before BSD, where the debug node may not exist yet.
+    registerSysctlsOnce();
+    if (type != PHXN_UC_TYPE) return kIOReturnBadArgument;
+    IOAccelPhxNativeClient *client = OSTypeAlloc(IOAccelPhxNativeClient);
+    if (!client) return kIOReturnNoMemory;
+    if (!client->initWithTask(owningTask, securityID, type) || !client->attach(this)) {
+        client->release();
+        return kIOReturnNoMemory;
+    }
+    if (!client->start(this)) {
+        client->detach(this);
+        client->release();
+        return kIOReturnExclusiveAccess;
+    }
+    *handler = client;
+    return kIOReturnSuccess;
+}

@@ -34,6 +34,33 @@ Status Space::prepare(uint32_t pages) {
     return ensureTables(static_cast<uint32_t>(want)) ? Status::Ok : Status::NoMemory;
 }
 
+Status Space::prepareRange(uint64_t va, uint64_t bytes) {
+    if (!os) return Status::NotReady;
+    if (bytes == 0 || (va & (kPageBytes - 1)) || (bytes & (kPageBytes - 1)) || va + bytes > (1ull << 48))
+        return Status::BadArgument;
+    // Count the tables walk() will hand out for this exact range. Table indexes are handed out in increasing
+    // order, so reserving this many is what makes the walk allocation-free: the root, each new directory level,
+    // and one leaf table per 2 MiB window (a leaf table covers 512 pages).
+    uint64_t need = 1;                       // the root
+    uint64_t cur = va, end = va + bytes;
+    uint32_t lastL2 = ~0u, lastL1 = ~0u;
+    while (cur < end) {
+        const uint32_t l2 = static_cast<uint32_t>((cur >> 39) & 511);
+        const uint32_t l1 = static_cast<uint32_t>((cur >> 30) & 511);
+        if (l2 != lastL2) { need++; lastL2 = l2; lastL1 = ~0u; }
+        if (l1 != lastL1) { need++; lastL1 = l1; }
+        need++;                              // this window's leaf table
+        cur = (cur & ~((1ull << 21) - 1)) + (1ull << 21);
+    }
+    if (need > kMaxTables) return Status::NoResources;
+    // The walk allocates at `used`, so the reservation must cover the tables already handed out plus this
+    // range's own. Over-reserving by the shared directories it reuses is safe; under-reserving is not.
+    const uint64_t want = static_cast<uint64_t>(used) + need;
+    if (want > kMaxTables) return Status::NoResources;
+    if (reserved >= want) return Status::Ok;
+    return ensureTables(static_cast<uint32_t>(want)) ? Status::Ok : Status::NoMemory;
+}
+
 uint32_t Space::capacityPages() const { return reserved < kMaxTables ? (kMaxTables - reserved) / 4 : 0; }
 
 // The live ptTablePhys(), for a whole range of tables: allocates, zeroes and flushes the chunks that hold

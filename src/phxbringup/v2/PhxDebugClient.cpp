@@ -1,0 +1,194 @@
+// SPDX-License-Identifier: MIT
+// PhxDebugClient.cpp — selectors 100..113: root AND phxdebug=1, exactly the live kext's gate.
+//
+// These are the selectors tools/phxctl/{vcnboot,vcndecode} and the bring-up scripts drive: a register read or
+// write, a VRAM dword, a doorbell, a system-memory window, the PSP GPCOM ring, and the one SMU mailbox. They are
+// marshalling: the PSP/SMU register sequences live in PhxBringupService.cpp (the equivalent of the pinned file's
+// owner methods), and the SMU lock they take is the ip::Device's own smuLock, so a debug message and the PM tick
+// cannot interleave in the mailbox.
+#include "PhxNativeClient.h"
+
+using namespace phx::v2;
+
+// The SMU driver table page (smu13's kSmuTableVramOff): a PSP ring over it would corrupt the PMFW table.
+static constexpr uint64_t kSmuTableOff = 0x1200000ull;
+static constexpr uint64_t kSmuTableLen = 0x1000ull;
+
+static bool shape(const IOExternalMethodArguments *a, uint32_t sin, uint32_t sout, uint32_t stin, uint32_t stout) {
+    return a->scalarInputCount == sin && a->scalarOutputCount == sout && a->structureInputSize == stin &&
+           a->structureOutputSize == stout && !a->structureInputDescriptor && !a->structureOutputDescriptor;
+}
+
+#if PHX_DEBUG_SELECTORS
+
+IOReturn IOAccelPhxNativeClient::doDbgSmu(IOExternalMethodArguments *a) {
+    if (!debugAllowed()) return owner_->debugEnabled() ? kIOReturnNotPrivileged : kIOReturnUnsupported;
+    if (!shape(a, 2, 2, 0, 0) || a->scalarInput[1] > 0xFFFFFFFFull) return kIOReturnBadArgument;
+    switch (a->scalarInput[0]) {
+    case PHX_PPSMC_TestMessage:
+    case PHX_PPSMC_GetPmfwVersion:
+    case PHX_PPSMC_GetDriverIfVersion:
+    case PHX_PPSMC_GetEnabledSmuFeatures:
+    case PHX_PPSMC_AllowGfxOff:
+    case PHX_PPSMC_DisallowGfxOff:
+    case PHX_PPSMC_EnableGfxImu:
+    case PHX_PPSMC_GetGfxclkFrequency:
+    case PHX_PPSMC_GetFclkFrequency:
+    case PHX_PPSMC_SetHardMinGfxClk:
+    case PHX_PPSMC_SetSoftMaxGfxClk:
+    case PHX_PPSMC_SetHardMinFclkByFreq:
+    case PHX_PPSMC_SetSoftMaxFclkByFreq:
+    case PHX_PPSMC_SetHardMinSocclkByFreq:
+    case PHX_PPSMC_SetSoftMaxSocclkByFreq:
+    case 0x06u:   // PowerDownVcn (stage34's allow-list)
+    case 0x07u:   // PowerUpVcn
+        break;
+    default:
+        return kIOReturnNotPermitted;
+    }
+    uint32_t resp = 0, after = 0;
+    phx::ip::Device &dev = owner_->ipDevice();
+    phx_os_mutex_lock(dev.smuLock);
+    const IOReturn r = owner_->smuMessage(static_cast<uint32_t>(a->scalarInput[0]),
+                                          static_cast<uint32_t>(a->scalarInput[1]), &resp, &after);
+    phx_os_mutex_unlock(dev.smuLock);
+    a->scalarOutput[0] = resp;
+    a->scalarOutput[1] = after;
+    return r;
+}
+
+IOReturn IOAccelPhxNativeClient::doDbgPspRing(IOExternalMethodArguments *a) {
+    if (!debugAllowed()) return owner_->debugEnabled() ? kIOReturnNotPrivileged : kIOReturnUnsupported;
+    if (!shape(a, 2, 4, 0, 0)) return kIOReturnBadArgument;
+    // The ring + cmd + fence region (48 KiB) must not overlap the SMU driver table page: a ring over the PMFW's
+    // table would zero it on creation and the next SMU transfer would land in the ring.
+    const uint64_t carve = a->scalarInput[1];
+    if (a->scalarInput[0] == 1 && carve < kSmuTableOff + kSmuTableLen &&
+        carve + PHX_PSP_FENCE_REL + 0x1000 > kSmuTableOff)
+        return kIOReturnExclusiveAccess;
+    uint64_t out[4] = {0, 0, 0, 0};
+    const IOReturn r = owner_->pspRing(static_cast<uint32_t>(a->scalarInput[0]), carve, out);
+    for (int i = 0; i < 4; i++) a->scalarOutput[i] = out[i];
+    return r;
+}
+
+IOReturn IOAccelPhxNativeClient::doDbgVramRead(IOExternalMethodArguments *a) {
+    if (!debugAllowed()) return owner_->debugEnabled() ? kIOReturnNotPrivileged : kIOReturnUnsupported;
+    if (a->scalarInputCount != 2 || a->scalarOutputCount != 0 || a->structureInputSize != 0)
+        return kIOReturnBadArgument;
+    const uint64_t off = a->scalarInput[0], count = a->scalarInput[1];
+    if (count < 1 || count > 256 || off > 0xFFFFFFFFull || a->structureOutputSize != count * 4)
+        return kIOReturnBadArgument;
+    return owner_->vramRead(static_cast<uint32_t>(off), static_cast<uint32_t>(count),
+                            static_cast<uint32_t *>(a->structureOutput));
+}
+
+IOReturn IOAccelPhxNativeClient::doDbgPspSubmit(IOExternalMethodArguments *a) {
+    if (!debugAllowed()) return owner_->debugEnabled() ? kIOReturnNotPrivileged : kIOReturnUnsupported;
+    if (!shape(a, 1, 4, 0, 0) || a->scalarInput[0] > 0xFFFFFFFFull) return kIOReturnBadArgument;
+    uint64_t out[4] = {0, 0, 0, 0};
+    const IOReturn r = owner_->pspSubmit(static_cast<uint32_t>(a->scalarInput[0]), out);
+    for (int i = 0; i < 4; i++) a->scalarOutput[i] = out[i];
+    return r;
+}
+
+IOReturn IOAccelPhxNativeClient::doDbgFwStage(IOExternalMethodArguments *a) {
+    if (!debugAllowed()) return owner_->debugEnabled() ? kIOReturnNotPrivileged : kIOReturnUnsupported;
+    if (a->scalarInputCount != 1 || a->scalarOutputCount != 0 || a->structureOutputSize != 0)
+        return kIOReturnBadArgument;
+    if (a->structureInputDescriptor || !a->structureInput || a->structureInputSize == 0 ||
+        a->structureInputSize > 4096 || a->scalarInput[0] > 0xFFFFFFFFull)
+        return kIOReturnBadArgument;
+    return owner_->fwStage(static_cast<uint32_t>(a->scalarInput[0]), a->structureInput, a->structureInputSize);
+}
+
+IOReturn IOAccelPhxNativeClient::doDbgLoadIpFw(IOExternalMethodArguments *a) {
+    if (!debugAllowed()) return owner_->debugEnabled() ? kIOReturnNotPrivileged : kIOReturnUnsupported;
+    if (!shape(a, 3, 4, 0, 0) || a->scalarInput[0] > 0xFFFFFFFFull || a->scalarInput[1] > 0xFFFFFFFFull ||
+        a->scalarInput[2] > 0xFFFFFFFFull)
+        return kIOReturnBadArgument;
+    uint64_t out[4] = {0, 0, 0, 0};
+    const IOReturn r = owner_->loadIpFw(static_cast<uint32_t>(a->scalarInput[0]), static_cast<uint32_t>(a->scalarInput[1]),
+                                        static_cast<uint32_t>(a->scalarInput[2]), out);
+    for (int i = 0; i < 4; i++) a->scalarOutput[i] = out[i];
+    return r;
+}
+
+IOReturn IOAccelPhxNativeClient::doDbgPspCtl(IOExternalMethodArguments *a) {
+    if (!debugAllowed()) return owner_->debugEnabled() ? kIOReturnNotPrivileged : kIOReturnUnsupported;
+    if (!shape(a, 2, 4, 0, 0) || a->scalarInput[0] > 0xFFFFFFFFull || a->scalarInput[1] > 0xFFFFFFFFull)
+        return kIOReturnBadArgument;
+    uint64_t out[4] = {0, 0, 0, 0};
+    const IOReturn r = owner_->pspCtl(static_cast<uint32_t>(a->scalarInput[0]), static_cast<uint32_t>(a->scalarInput[1]), out);
+    for (int i = 0; i < 4; i++) a->scalarOutput[i] = out[i];
+    return r;
+}
+
+IOReturn IOAccelPhxNativeClient::doDbgPspRaw(IOExternalMethodArguments *a) {
+    if (!debugAllowed()) return owner_->debugEnabled() ? kIOReturnNotPrivileged : kIOReturnUnsupported;
+    if (!shape(a, 7, 4, 0, 0)) return kIOReturnBadArgument;
+    uint32_t w[6];
+    for (int i = 0; i < 6; i++) w[i] = static_cast<uint32_t>(a->scalarInput[i + 1]);
+    uint64_t out[4] = {0, 0, 0, 0};
+    const IOReturn r = owner_->pspRaw(static_cast<uint32_t>(a->scalarInput[0]), w, out);
+    for (int i = 0; i < 4; i++) a->scalarOutput[i] = out[i];
+    return r;
+}
+
+IOReturn IOAccelPhxNativeClient::doDbgWriteReg(IOExternalMethodArguments *a) {
+    if (!debugAllowed()) return owner_->debugEnabled() ? kIOReturnNotPrivileged : kIOReturnUnsupported;
+    if (!shape(a, 2, 1, 0, 0) || a->scalarInput[0] > 0xFFFFFFFFull || a->scalarInput[1] > 0xFFFFFFFFull)
+        return kIOReturnBadArgument;
+    uint32_t rb = 0;
+    const IOReturn r = owner_->writeReg(static_cast<uint32_t>(a->scalarInput[0]), static_cast<uint32_t>(a->scalarInput[1]), &rb);
+    a->scalarOutput[0] = rb;
+    return r;
+}
+
+IOReturn IOAccelPhxNativeClient::doDbgVramWrite(IOExternalMethodArguments *a) {
+    if (!debugAllowed()) return owner_->debugEnabled() ? kIOReturnNotPrivileged : kIOReturnUnsupported;
+    if (!shape(a, 2, 0, 0, 0) || a->scalarInput[0] > 0xFFFFFFFFull || a->scalarInput[1] > 0xFFFFFFFFull)
+        return kIOReturnBadArgument;
+    return owner_->vramWrite(static_cast<uint32_t>(a->scalarInput[0]), static_cast<uint32_t>(a->scalarInput[1]));
+}
+
+IOReturn IOAccelPhxNativeClient::doDbgDoorbell(IOExternalMethodArguments *a) {
+    if (!debugAllowed()) return owner_->debugEnabled() ? kIOReturnNotPrivileged : kIOReturnUnsupported;
+    if (!shape(a, 3, 0, 0, 0)) return kIOReturnBadArgument;
+    return owner_->doorbellWrite(a->scalarInput[0], a->scalarInput[1] | (a->scalarInput[2] << 32));
+}
+
+IOReturn IOAccelPhxNativeClient::doDbgSysMem(IOExternalMethodArguments *a) {
+    if (!debugAllowed()) return owner_->debugEnabled() ? kIOReturnNotPrivileged : kIOReturnUnsupported;
+    if (!shape(a, 3, 2, 0, 0)) return kIOReturnBadArgument;
+    return owner_->sysMem(a->scalarInput[0], a->scalarInput[1], a->scalarInput[2], &a->scalarOutput[0], &a->scalarOutput[1]);
+}
+
+IOReturn IOAccelPhxNativeClient::doDbgAdoptQueue(IOExternalMethodArguments *a) {
+    if (!debugAllowed()) return owner_->debugEnabled() ? kIOReturnNotPrivileged : kIOReturnUnsupported;
+    if (!shape(a, 6, 0, 0, 0)) return kIOReturnBadArgument;
+    return owner_->adoptQueue(a->scalarInput);
+}
+
+IOReturn IOAccelPhxNativeClient::doDbgClaim(IOExternalMethodArguments *a) {
+    if (!debugAllowed()) return owner_->debugEnabled() ? kIOReturnNotPrivileged : kIOReturnUnsupported;
+    if (!shape(a, 1, 0, 0, 0) || a->scalarInput[0] != 1) return kIOReturnBadArgument;
+    return owner_->claimAccel();
+}
+
+#else   // PHX_DEBUG_SELECTORS: a release kext drops the whole block; the dispatcher still answers
+IOReturn IOAccelPhxNativeClient::doDbgSmu(IOExternalMethodArguments *) { return kIOReturnUnsupported; }
+IOReturn IOAccelPhxNativeClient::doDbgPspRing(IOExternalMethodArguments *) { return kIOReturnUnsupported; }
+IOReturn IOAccelPhxNativeClient::doDbgVramRead(IOExternalMethodArguments *) { return kIOReturnUnsupported; }
+IOReturn IOAccelPhxNativeClient::doDbgPspSubmit(IOExternalMethodArguments *) { return kIOReturnUnsupported; }
+IOReturn IOAccelPhxNativeClient::doDbgFwStage(IOExternalMethodArguments *) { return kIOReturnUnsupported; }
+IOReturn IOAccelPhxNativeClient::doDbgLoadIpFw(IOExternalMethodArguments *) { return kIOReturnUnsupported; }
+IOReturn IOAccelPhxNativeClient::doDbgPspCtl(IOExternalMethodArguments *) { return kIOReturnUnsupported; }
+IOReturn IOAccelPhxNativeClient::doDbgPspRaw(IOExternalMethodArguments *) { return kIOReturnUnsupported; }
+IOReturn IOAccelPhxNativeClient::doDbgWriteReg(IOExternalMethodArguments *) { return kIOReturnUnsupported; }
+IOReturn IOAccelPhxNativeClient::doDbgVramWrite(IOExternalMethodArguments *) { return kIOReturnUnsupported; }
+IOReturn IOAccelPhxNativeClient::doDbgDoorbell(IOExternalMethodArguments *) { return kIOReturnUnsupported; }
+IOReturn IOAccelPhxNativeClient::doDbgSysMem(IOExternalMethodArguments *) { return kIOReturnUnsupported; }
+IOReturn IOAccelPhxNativeClient::doDbgAdoptQueue(IOExternalMethodArguments *) { return kIOReturnUnsupported; }
+IOReturn IOAccelPhxNativeClient::doDbgClaim(IOExternalMethodArguments *) { return kIOReturnUnsupported; }
+#endif
