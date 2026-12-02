@@ -605,8 +605,10 @@ build-build34-map-candidate:
 #   make check-arch         G1: the architecture rules (tools/check_core_arch.py) -- needs KERNEL_SDK for R7 / R8
 #   make test-core          G2: tests/core under ASan + UBSan (leaks: the sim's own counter; LSan is unsupported on macOS)
 #   make test-core-tsan     G3: tests/core/tsan_* under ThreadSanitizer (0 races)
-#   make kext-v2-compile    G4: core/mm + backend_iokit under build.sh's kernel flags, linked as a kext; imports audited
-#                           against the LIVE kext's import table (380 symbols), frames measured, no C++ runtime / STL
+#   make kext-v2-compile    G4: core/{mm,vm,sched,ip} + backend_iokit under build.sh's kernel flags, linked as a kext;
+#                           imports audited against the LIVE kext's import table (380 symbols) AND against the live
+#                           /System/Library/KernelCollections/BootKernelExtensions.kc export table, frames measured,
+#                           no C++ runtime / STL
 #
 # KERNEL_SDK is the reviewed kernel SDK checkout (the same variable build.sh and the staging tools take).
 
@@ -620,10 +622,11 @@ CORE_LIBCXX    := $(SDKROOT_PATH)/usr/include/c++/v1
 # -nostdinc++ discipline is not confused with the tests' (the tests are ordinary C++ and may use std::).
 CORE_CXXFLAGS := -std=c++17 -fno-rtti -fno-exceptions -Wall -Wextra -Werror -DPHX_OS_SIM \
                  -isystem $(CORE_LIBCXX) -I$(CORE_TEST_DIR) -I$(CORE_DIR) -Isrc/phxbringup
-CORE_SIM       := $(CORE_DIR)/backend_sim.cpp $(wildcard $(CORE_DIR)/mm/*.cpp)
+CORE_SIM       := $(CORE_DIR)/backend_sim.cpp $(wildcard $(CORE_DIR)/mm/*.cpp) \
+                  $(wildcard $(CORE_DIR)/vm/*.cpp)
 
 CORE_UNIT_TESTS := test_os_iface_sim test_bo_table test_uma_pool test_zombie_retire \
-                   test_s4_save_restore test_budgets test_lock_order test_pinned_parity
+                   test_s4_save_restore test_budgets test_lock_order test_pinned_parity test_gpuvm
 CORE_TSAN_TESTS := tsan_bo_churn tsan_uma_churn
 
 # G6: the pinned driver's doBoCreate / doBoFree / doGemVa, sliced verbatim from the UMA-STAGED source (what the
@@ -637,10 +640,12 @@ $(CORE_BIN_DIR)/test_pinned_parity: tests/core/test_pinned_parity.cpp $(CORE_SIM
                                     $(wildcard $(CORE_DIR)/*.h) $(CORE_BIN_DIR)/pinned_slice_body.inc | $(CORE_BIN_DIR)
 	$(CXX) $(CORE_CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all -O1 -g $< $(CORE_SIM) -lpthread -o $@
 
-$(CORE_BIN_DIR)/test_%: tests/core/test_%.cpp $(CORE_SIM) tests/core/harness.h $(wildcard $(CORE_DIR)/*.h) $(wildcard $(CORE_DIR)/mm/*.h) | $(CORE_BIN_DIR)
+CORE_TEST_DEPS := $(CORE_SIM) tests/core/harness.h $(wildcard $(CORE_DIR)/*.h) $(wildcard $(CORE_DIR)/mm/*.h)
+
+$(CORE_BIN_DIR)/test_%: tests/core/test_%.cpp $(CORE_TEST_DEPS) | $(CORE_BIN_DIR)
 	$(CXX) $(CORE_CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all -O1 -g $< $(CORE_SIM) -lpthread -o $@
 
-$(CORE_BIN_DIR)/tsan_%: tests/core/tsan_%.cpp $(CORE_SIM) tests/core/harness.h $(wildcard $(CORE_DIR)/*.h) $(wildcard $(CORE_DIR)/mm/*.h) | $(CORE_BIN_DIR)
+$(CORE_BIN_DIR)/tsan_%: tests/core/tsan_%.cpp $(CORE_TEST_DEPS) | $(CORE_BIN_DIR)
 	$(CXX) $(CORE_CXXFLAGS) -fsanitize=thread -O1 -g $< $(CORE_SIM) -lpthread -o $@
 
 $(CORE_BIN_DIR):
@@ -662,8 +667,11 @@ test-core-tsan: $(addprefix $(CORE_BIN_DIR)/,$(CORE_TSAN_TESTS))
 	@echo "test-core-tsan: OK ($(words $(CORE_TSAN_TESTS)) tests, ThreadSanitizer, 0 races)"
 
 # G4: build.sh's kernel flags plus the core's frame cap, then a real kext link and the undefined-symbol audit.
-CORE_KERNEL_OBJS := $(CORE_DIR)/mm/bo_table.cpp $(CORE_DIR)/mm/bo_fence_retire.cpp $(CORE_DIR)/mm/uma_pool.cpp \
-                    $(CORE_DIR)/mm/wired_budget.cpp $(CORE_DIR)/mm/s4_save_restore.cpp $(CORE_DIR)/backend_iokit.cpp
+# Every translation unit of core/{backend_iokit,mm,vm,sched,ip}: the pure layers in dependency order, the one
+# backend last. (backend_iokit.cpp is the only file here that includes an OS header.)
+CORE_KERNEL_SRCS := $(sort $(wildcard $(CORE_DIR)/mm/*.cpp) $(wildcard $(CORE_DIR)/vm/*.cpp) \
+                           $(wildcard $(CORE_DIR)/sched/*.cpp) $(wildcard $(CORE_DIR)/ip/*.cpp)) $(CORE_DIR)/backend_iokit.cpp
+CORE_KERNEL_OBJS := $(CORE_KERNEL_SRCS)
 CORE_KEXT_DIR    := build/core-kext
 CORE_KEXT_CXXFLAGS := -arch x86_64 -mmacosx-version-min=11.0 -mkernel -fno-builtin -fno-common -nostdinc \
     -I$(KERNEL_SDK)/Headers -I$(CORE_DIR) -DKERNEL -DKERNEL_PRIVATE -DDRIVER_PRIVATE -DAPPLE -DNeXT -Os \
