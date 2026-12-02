@@ -321,11 +321,11 @@ bool PhxBringup::start(IOService *provider) {
     IOLog("PhxBringup: v2 IP blocks bound (%u)\n", ipDev_.count);
     ipDev_.earlyInitAll();
 
-    // Eager sysctl registration (the startup-order fix). The live build-36 acceptance showed that the table used
-    // to appear only when the first user client opened: the PM launch job waits for debug.phx_pm_state, and with
-    // the build-36 tools refused at admission no client could open, so that wait always timed out. Registration
-    // binds pointers only; the PM tick keeps the values current from here on.
-    registerSysctlsOnce();
+    // Sysctl registration is LAZY, from the first user client (newUserClient), exactly as the live kext does: a
+    // boot-collection kext starts before BSD, where the debug node may not exist yet, so registering here would
+    // silently depend on start() ordering. The startup tool's first HELLO/QUERYINFO is what brings the table up
+    // (see registerSysctlsOnce), and the startup contract makes the tool READ BACK debug.phx_wait_timeouts so the
+    // registration is verified as a startup step rather than assumed.
 
     publishProps();
     publishUmaProps();
@@ -1088,17 +1088,23 @@ void PhxBringup::refreshSysctls() {
     quads_[static_cast<uint32_t>(Var::PhxbosFlushBytes)] = phx::atomic_load_i64(&flushBytes_, phx::Order::Acquire);
     ints_[static_cast<uint32_t>(Var::SoftResets)] =
         __atomic_load_n(&sched_.softResets, __ATOMIC_ACQUIRE);
+    ints_[static_cast<uint32_t>(Var::WaitTimeouts)] =
+        __atomic_load_n(&sched_.clientWaitTimeouts, __ATOMIC_ACQUIRE);
     quads_[static_cast<uint32_t>(Var::S4Saves)] = s4_.counters().savedBos;
     quads_[static_cast<uint32_t>(Var::S4Restores)] = s4_.counters().restoredBos;
     ints_[static_cast<uint32_t>(Var::PmGateSuspended)] = pmGate_.suspended() ? 1 : 0;
     quads_[static_cast<uint32_t>(Var::VramUsedBytes)] = static_cast<int64_t>(telemetry_.vramUsedBytes());
     ints_[static_cast<uint32_t>(Var::GpuUtil)] = static_cast<int32_t>(telemetry_.cachedUtilPct());
     ints_[static_cast<uint32_t>(Var::GpuTs)] = sched_.tsEnable;
-    // PM readiness is a RANGE, not the state latch. The live build-36 acceptance measured state=1 with
-    // dpm_min=dpm_max=0 before GFX IMU (setup() ran before the PMFW had a valid DpmClocks table) and 800..2700
-    // after the first adoptQueue's hwInitAll re-ran setup(). Only the range makes the PM policy -- and a pre-login
-    // claim -- safe; the earlier temperature/power readings stay valid and are published above regardless.
-    if (pm.state == 1 && pm.dpmMin > 0 && pm.dpmMax > pm.dpmMin)
+    // PM readiness is a RANGE over BOTH ADOPTED QUEUES, not the state latch. The live build-36 acceptance measured
+    // state=1 with dpm_min=dpm_max=0 before GFX IMU (setup() ran before the PMFW had a valid DpmClocks table) and
+    // 800..2700 after the first adoptQueue's hwInitAll re-ran setup(). Neither is a PM policy input on its own: a
+    // daemon that read only state=1 would apply policy before the DPM table exists, and one that read the range
+    // after only one queue was adopted would apply it while the other ring is still unowned. The earlier
+    // temperature/power readings stay valid and are published above regardless.
+    const uint32_t flagsNow = __atomic_load_n(&startupFlags_, __ATOMIC_ACQUIRE);
+    const uint32_t bothQueues = kStartupComputeQueue | kStartupGfxQueue;
+    if ((flagsNow & bothQueues) == bothQueues && pm.state == 1 && pm.dpmMin > 0 && pm.dpmMax > pm.dpmMin)
         __atomic_or_fetch(&startupFlags_, kStartupPm, __ATOMIC_ACQ_REL);
     if (!(__atomic_load_n(&startupFlags_, __ATOMIC_ACQUIRE) & kStartupFault) && sched_.faultValid())
         __atomic_or_fetch(&startupFlags_, kStartupFault, __ATOMIC_ACQ_REL);

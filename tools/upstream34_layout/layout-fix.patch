@@ -184,7 +184,7 @@
     grbm_select(0, 0, 0, 0);
     printf("gfx hqd after map: active=%u base=0x%x cntl=0x%08x dbctl=0x%08x rptr=%u\n", rd(SEG0(0x1e80)), rd(SEG0(0x1e86)),
            rd(SEG0(0x1e8f)), rd(SEG0(0x1e8d)), rd(SEG0(0x1e88)));
-@@ -741,14 +818,26 @@
+@@ -741,16 +818,33 @@
  {
     if (open_kext()) return 1;
     if (argc < 2) { fprintf(stderr, "mesboot gart|mes|kiq|all\n"); return 2; }
@@ -212,7 +212,15 @@
 +   if (!strcmp(argv[1], "kiqsched")) { kiq_init_only(); gpause(); gnote("after kiq init"); sched_test(); }
     if (!strcmp(argv[1], "claim")) {   // GPU is up: let PhxAccel (the Metal accelerator) start on it
        uint64_t in[1] = {1};
-       printf("claim -> kr 0x%x\n", IOConnectCallScalarMethod(conn, 113, in, 1, NULL, NULL));
+-      printf("claim -> kr 0x%x\n", IOConnectCallScalarMethod(conn, 113, in, 1, NULL, NULL));
++      const kern_return_t kr = IOConnectCallScalarMethod(conn, 113, in, 1, NULL, NULL);
++      printf("claim -> kr 0x%x\n", kr);
++      // A REFUSED claim is a failed startup step, not a success: exiting 0 here let the supervised startup treat
++      // a closed window (or a bad selector) as done. 74 = EX_IOERR, the same "the step failed" code the layout
++      // branch returns when it cannot close the connection.
++      return kr == KERN_SUCCESS ? 0 : 74;
+    }
+    if (!strcmp(argv[1], "gfx")) {   // MES already running (after kiqsched): continue its ring where the last run left it
 --- a/tools/phxctl/phxctl.c
 +++ b/tools/phxctl/phxctl.c
 @@ -15,6 +15,8 @@

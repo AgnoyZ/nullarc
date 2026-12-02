@@ -82,7 +82,7 @@ static void testStatusMapping() {
 
 // ---- 2. tables -------------------------------------------------------------------------------------------------------
 static void testSysctlTable() {
-    CHECK_EQ(kSysctlCount, 65u);
+    CHECK_EQ(kSysctlCount, 66u);
     CHECK_EQ(kLiveSysctlCount, 61u);
     std::set<std::string> names;
     uint32_t phx = 0, phxbos = 0, ro = 0, quads = 0;
@@ -97,9 +97,16 @@ static void testSysctlTable() {
         if (s.type == 'q') quads++;
     }
     CHECK_EQ(phxbos, 2u);
-    CHECK_EQ(phx, 63u);                               // 59 live + 4 v2
-    CHECK_EQ(ro, 53u);
+    CHECK_EQ(phx, 64u);                               // 59 live + 5 v2
+    CHECK_EQ(ro, 54u);
     CHECK_EQ(quads, 10u);
+    // the v2 diagnostic added for the budget-timeout/first-fault split: read-only, last, default 0
+    const SysctlSpec &wt = kSysctls[kSysctlCount - 1];
+    CHECK(std::strcmp(wt.name, "phx_wait_timeouts") == 0);
+    CHECK_EQ((uint32_t)wt.var, (uint32_t)Var::WaitTimeouts);
+    CHECK_EQ(wt.type, 'i');
+    CHECK(wt.rd);
+    CHECK_EQ(wt.def, 0);
     // every live name is present, with the live type
     for (uint32_t i = 0; i < kLiveSysctlCount; i++) {
         const char *want = kLiveSysctlNames[i];
@@ -355,15 +362,21 @@ static void testV2StartupFixes() {
     CHECK(!svc.empty());
     const std::string start = functionBody(svc, "bool PhxBringup::start(");
     CHECK(!start.empty());
-    // Sysctls are registered eagerly in start(), before the timers and registerService: the boot scripts wait for
-    // debug.phx_pm_state, and a client-open-only registration made that wait time out on every boot without one.
-    CHECK(start.find("registerSysctlsOnce();") != std::string::npos);
-    CHECK(start.find("registerSysctlsOnce();") < start.find("registerService();"));
+    // Sysctl registration is LAZY, from the first user client: a boot-collection kext starts before BSD, where
+    // the debug node may not exist yet. start() must NOT register; newUserClient does, and the startup tool's
+    // HELLO/QUERYINFO plus a debug.* read-back is the verification step.
+    CHECK(!has(start, "registerSysctlsOnce();"));
     CHECK(start.find("__atomic_or_fetch(&startupFlags_, kStartupService") < start.find("registerService();"));
-    // PM readiness is the DPM RANGE, not state=1: build-36 acceptance measured state=1 with dpm_min=dpm_max=0
-    // before GFX IMU, and 800..2700 after adoption re-ran setup().
-    CHECK(has(svc, "pm.state == 1 && pm.dpmMin > 0 && pm.dpmMax > pm.dpmMin"));
+    const std::string nuc = functionBody(svc, "IOReturn PhxBringup::newUserClient(");
+    CHECK(!nuc.empty());
+    CHECK(has(nuc, "registerSysctlsOnce();"));
+    CHECK(nuc.find("registerSysctlsOnce();") < nuc.find("PHXN_UC_TYPE"));
+    // PM readiness is dual-queue adoption AND the DPM RANGE, not state=1 alone: build-36 acceptance measured
+    // state=1 with dpm_min=dpm_max=0 before GFX IMU, and 800..2700 after adoption re-ran setup().
+    CHECK(has(svc, "const uint32_t bothQueues = kStartupComputeQueue | kStartupGfxQueue;"));
+    CHECK(has(svc, "if ((flagsNow & bothQueues) == bothQueues && pm.state == 1 && pm.dpmMin > 0 && pm.dpmMax > pm.dpmMin)"));
     CHECK(has(svc, "__atomic_or_fetch(&startupFlags_, kStartupPm"));
+    CHECK(has(svc, "Var::WaitTimeouts"));
     // claim is once per boot: a retried claim succeeds without re-running matching over a live accelerator.
     // registerService() is void in the kernel SDK, so the observable claim evidence is the property plus the
     // kStartupClaimed bit (verified by the startup tool with a deadline), not a synchronous return value.
@@ -383,9 +396,24 @@ static void testV2StartupFixes() {
     CHECK(wd.find("captureFaultLocked(FaultReason::HangStage1") < wd.find("ops.killWaves(ops.ctx, a.vmid, false)"));
     const std::string fault = repoFile("src/phxbringup/core/sched/fault.cpp");
     CHECK(!fault.empty());
-    CHECK(has(fault, "if (__atomic_load_n(&fault.valid, __ATOMIC_ACQUIRE) != 0)"));
+    // Publication: the snapshot (valid included) is written plainly ONLY under gpuLock; the lock-free reader
+    // loads the separate release-published word. Nothing lock-free may touch fault.valid.
+    CHECK(!has(fault, "__atomic_load_n(&fault.valid"));
+    CHECK(!has(fault, "__atomic_store_n(&fault.valid"));
+    CHECK(has(fault, "if (__atomic_load_n(&faultPublished, __ATOMIC_ACQUIRE) != 0)"));
     CHECK(has(fault, "fault.laterEvents++"));
-    CHECK(has(fault, "__atomic_store_n(&fault.valid, 1u, __ATOMIC_RELEASE)"));
+    CHECK(has(fault, "__atomic_store_n(&faultPublished, 1u, __ATOMIC_RELEASE)"));
+    // Exact attribution: same submission (pid), same generation, and the REAL fence re-checked under gpuLock.
+    CHECK(has(fault, "if (c.fpid[slot] != pid || c.fgen[slot] != c.generation)"));
+    CHECK(has(fault, "if (fence >= seq)"));
+    CHECK(has(fault, "if (hangMs <= 0) captureFaultLocked(FaultReason::WaitTimeout, qi, seq, pid, 0);"));
+    CHECK(has(fault, "const uint32_t qi = queueHoldingLocked(seq, &slot);"));
+    // The generation is recorded with every submission (the Ticket's, re-checked at timeout).
+    CHECK(has(repoFile("src/phxbringup/core/sched/submit.cpp"), "c.fgen[slot] = gen;"));
+    // softReset snapshots BEFORE the hardware callback (and keeps the callback lock-free).
+    const std::string sr = repoFile("src/phxbringup/core/sched/softreset.cpp");
+    CHECK(!sr.empty());
+    CHECK(sr.find("captureFaultLocked(FaultReason::SoftReset") < sr.find("ops.softReset(ops.ctx);"));
     // adoption is once per boot inside the scheduler too: same geometry is Ok, a different one is refused
     const std::string ring = repoFile("src/phxbringup/core/sched/ring.cpp");
     CHECK(has(ring, "return same ? Status::Ok : Status::Busy;"));

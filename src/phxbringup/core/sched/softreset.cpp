@@ -4,9 +4,11 @@
 // The pinned driver has no reset: once both of hangCheck's kills have run and the fence still does not move, the
 // queue is wedged until the driver is reloaded. softReset() drops the work that will never finish:
 //
-//   1. Ops::softReset -- the IP layer's reset (ip::Device::softReset), with NO lock held: the blocks take their
+//   1. Under gpuLock, BEFORE the hardware callback: if nothing was captured yet, the oldest unfinished submission
+//      of the first stuck queue is snapshotted -- the reset is about to erase exactly that evidence.
+//   2. Ops::softReset -- the IP layer's reset (ip::Device::softReset), with NO lock held: the blocks take their
 //      own leaf locks, as killWaves takes the RLC lock.
-//   2. Under gpuLock: every submission still in flight is reported lost, each queue restarts empty with its fence
+//   3. Under gpuLock: every submission still in flight is reported lost, each queue restarts empty with its fence
 //      at the newest sequence, and `generation` is bumped.
 //
 // What that gives a caller: a Ticket taken before the reset reports Faulted (its work was lost, it did not
@@ -96,7 +98,10 @@ void Scheduler::restartQueue(Queue &c) {
     __atomic_store_n(&c.tail, 0u, __ATOMIC_RELEASE);
     c.wptr = 0;
     c.doneEnd = 0;
-    for (uint32_t i = 0; i < kDepth; i++) { histStore(&c.fseq[i], 0); c.fend[i] = 0; c.fvmid[i] = 0; c.fpid[i] = 0; c.fSubmitNs[i] = 0; c.fHasTs[i] = 0; }
+    for (uint32_t i = 0; i < kDepth; i++) {
+        histStore(&c.fseq[i], 0); c.fend[i] = 0; c.fvmid[i] = 0; c.fgen[i] = 0; c.fpid[i] = 0;
+        c.fSubmitNs[i] = 0; c.fHasTs[i] = 0;
+    }
     // the ring itself is restarted too: the packets a CP re-reading from 0 would execute again are gone, and the
     // writeback says 0 -- a reader of the writeback never sees a wptr from before the reset. (Plain stores: the
     // ring is BAR0 memory, written under gpuLock exactly as submit writes it; the WC drain below publishes them.)
@@ -118,25 +123,26 @@ void Scheduler::restartQueue(Queue &c) {
 
 Status Scheduler::softReset() {
     if (!os || !aper || !gpuLock) return Status::NotReady;
-    // 1. the hardware, with no lock held
-    ops.softReset(ops.ctx);
-    // 2. the scheduler's view, under gpuLock
+    // 1. The snapshot, BEFORE the hardware callback. A direct reset, or a watchdog configuration that skipped
+    //    stage 1, still records what it is about to erase while the history is exactly what the reset will drop;
+    //    captureFaultLocked is a no-op when an earlier (stage 1) capture already holds the evidence. Same gpuLock
+    //    scope as the restart below -- no lock is held across the callback (baseline reset lock scope).
     phx_os_mutex_lock(gpuLock);
-    const uint64_t now = phx_os_time_ns(os);
-    // A reset with no earlier capture (a direct reset, or a watchdog configuration that skipped stage 1) still
-    // records what it is about to erase: restartQueue below clears the history and moves the fence.
-    bool capturedReset = __atomic_load_n(&fault.valid, __ATOMIC_ACQUIRE) != 0;
-    for (uint32_t k = 0; k < kQueues && !capturedReset; k++) {
+    for (uint32_t k = 0; k < kQueues; k++) {
         Queue &c = q[k];
         if (!isReady(c)) continue;
         const uint64_t done = queueFence(c);
+        bool inFlight = false;
         for (uint32_t i = c.head; i != c.tail; i++)
-            if (histLoad(&c.fseq[i & (kDepth - 1)]) > done) {
-                captureFaultLocked(FaultReason::SoftReset, k, 0, 0, 0);
-                capturedReset = true;
-                break;
-            }
+            if (histLoad(&c.fseq[i & (kDepth - 1)]) > done) { inFlight = true; break; }
+        if (inFlight) { captureFaultLocked(FaultReason::SoftReset, k, 0, 0, 0); break; }
     }
+    phx_os_mutex_unlock(gpuLock);
+    // 2. the hardware, with no lock held
+    ops.softReset(ops.ctx);
+    // 3. the scheduler's view, under gpuLock
+    phx_os_mutex_lock(gpuLock);
+    const uint64_t now = phx_os_time_ns(os);
     // restartQueue records each lost range under the CURRENT generation -- the one the lost tickets carry
     for (uint32_t k = 0; k < kQueues; k++) {
         Queue &c = q[k];
