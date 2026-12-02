@@ -640,8 +640,10 @@ class Startup:
             return False
         if bits is not None:
             bits_now = self.io.startup_bits()
+            if bits_now is None:
+                raise StartupRefused("startup-contract-disappeared")
             self._raise_if_faulted(bits_now)
-            return bool(bits_now is not None and bits_now & STARTUP_CLAIMED)
+            return bool(bits_now & STARTUP_CLAIMED)
         return True
 
     def _claim(self, bits):
@@ -652,11 +654,15 @@ class Startup:
             self._step("claim", "already-claimed")
         else:
             self._claim_window()
+            had_contract = bits is not None
             code = self.io.claim()
             if code != 0:
                 raise StartupRefused("claim-failed", code)
-            bits = self.io.startup_bits() if bits is not None else None
-            self._raise_if_faulted(bits)
+            if had_contract:
+                bits = self.io.startup_bits()
+                if bits is None:
+                    raise StartupRefused("startup-contract-disappeared")
+                self._raise_if_faulted(bits)
             self._step("claim", "requested")
         started = self.clock()
         timeout = self.config["timeouts"]["claim_s"]
