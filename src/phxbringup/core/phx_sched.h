@@ -1,0 +1,238 @@
+// SPDX-License-Identifier: MIT
+// phx_sched.h — the ring scheduler of phx_core (blueprint §2.3). OS-agnostic: no IOKit, no STL, fixed capacity,
+// talking to the OS only through os_iface.h. Everything here compiles as a user-space test under
+// ASan/UBSan/TSan and as a kernel object under -mkernel -fapple-kext -nostdinc.
+//
+// What moves here from the live PhxBringup.cpp:
+//   adoptQueue / GpuQueue / ringPut / queueFence                  -> Scheduler::adopt / Queue (sched/ring.cpp)
+//   gpuSubmit (the PM4 packets)                                   -> Scheduler::submit   (sched/submit.cpp)
+//   gpuRetired / retireQueueLocked                                -> Scheduler::retired / retireLocked
+//   hangCheck / hangTick (the 500 ms timer)                       -> Scheduler::tick     (sched/watchdog.cpp)
+//   (nothing: the pinned driver has no reset path)                -> Scheduler::softReset (sched/softreset.cpp)
+//
+// The packets are the live ones, dword for dword: the compute prefix, RELEASE_MEM (timestamp), INDIRECT_BUFFER
+// (with the canonical sign-extension an upper-half IB needs) and RELEASE_MEM (fence). test_submit_golden runs
+// the pinned gpuSubmit, sliced verbatim out of the UMA-STAGED source, beside this code over the same fake
+// device and compares the ring, the writeback, the doorbell and the history after every operation.
+//
+// Two things are deliberately NOT what the pinned code does:
+//   1. The watchdog has a third stage. hangCheck kills the waves of one VMID, then every wave, and then -- if
+//      the queue is STILL stuck -- nothing more, forever. tick() goes on to softReset().
+//   2. A queue can be reset without reloading the driver. softReset() drops the work that will never finish,
+//      restarts the ring, and bumps `generation`: a ticket from before the reset reports Faulted (its submission
+//      was lost), never Busy-forever. Every waiter that polls gpuRetired() is released by the same reset, since
+//      the fence is set to the newest sequence.
+//
+// Lock rule: the queue state, the VMID binding and the packets are written under gpuLock (rank Gpu). Three
+// things run with NO lock held: retireLocked's caller is tick() which takes gpuLock itself; the retry sleep in
+// submit() (phx_os_sleep_us may block: illegal under a mutex); and Ops::softReset, which the IP layer runs
+// under its own leaf lock (Rlc), so gpuLock must be released first -- exactly as the pinned hangCheck releases
+// gpuLock before killWaves.
+//
+// The lock-free reader (retired) is the pinned gpuRetired()'s idiom: the entry is written, a compiler barrier
+// follows, then `tail` moves past it; the reader loads `tail`, then `head`, then the entries. It is written
+// with the __atomic builtins on the same volatile fields, which cost nothing on x86 (plain mov) and let
+// ThreadSanitizer check the pattern instead of reporting the idiom itself.
+#pragma once
+
+#include "os_iface.h"
+#include "phx_err.h"
+#include "phx_atomic.h"
+#include "phx_vm.h"
+
+namespace phx {
+namespace sched {
+
+// ---- geometry: the live kext's ---------------------------------------------------------------------------------------
+static constexpr uint32_t kQueues        = 2;      // 0 = compute, 1 = gfx
+static constexpr uint32_t kDepth         = 64;     // history slots per queue (fseq / fend / ...)
+static constexpr uint32_t kMaxOutstanding = 63;    // at most 63 in flight, so one slot is always spare
+static constexpr uint64_t kRetryBudgetNs = 2000000000ull;   // submit waits this long for ring space, then Busy
+static constexpr uint64_t kRingKeepDw    = 16;     // the ring's last 16 dwords are never used (the CP needs them)
+static constexpr uint32_t kWbWptrOff     = 16;     // the CP reads its wptr writeback at wbOff + 16
+
+// GPU timestamps (the live PhxTelemetry.h constants): the counter is a 100 MHz clock, one submission is at
+// most 10 s, and the fallback (submit .. retire, no hardware timestamp) is capped at 50 ms.
+static constexpr uint64_t kNsPerTick           = 10ull;
+static constexpr uint64_t kMaxSingleSubmitNs   = 10000000000ull;
+static constexpr uint64_t kFallbackSubmitMaxNs = 50000000ull;
+
+// ---- the two BAR apertures, mapped by the backend ---------------------------------------------------------------------
+// Ring, fence, writeback and timestamps live in VRAM reached through BAR0; the doorbells through BAR2. This is
+// memory, not a service, so it is data handed over at init (the backend maps both; the pure layer only loads and
+// stores through them) and the os_iface contract stays closed.
+struct Aperture {
+    uint8_t *fb       = nullptr;   // BAR0: the framebuffer aperture (write-combined), kva
+    uint64_t fbBytes  = 0;
+    uint8_t *doorbell = nullptr;   // BAR2: the doorbell aperture, kva
+    uint64_t doorbellBytes = 0;
+};
+
+// ---- a queue (= GpuQueue) -------------------------------------------------------------------------------------------
+// Sequence numbers are global across the queues; each queue's fence holds the last sequence it finished, and
+// fseq / fend keep its outstanding submissions in order (sequence, ring position after it).
+struct Queue {
+    volatile uint32_t ready;              // bool, as a word: read without the lock
+    bool     gfx;
+    uint32_t ringOff, ringDw, wbOff, fenceOff, tsOff;
+    uint64_t dbByte, wptr, doneEnd;
+    volatile uint64_t fseq[kDepth], fend[kDepth];
+    volatile uint32_t fvmid[kDepth];      // the hardware VMID each outstanding submission runs under
+    volatile int32_t  fpid[kDepth];
+    volatile uint64_t fSubmitNs[kDepth];
+    volatile uint32_t fHasTs[kDepth];     // bool, as a word
+    volatile uint32_t head, tail;
+    uint64_t lastDone, lastProgress;      // the watchdog's view: the fence seen last, and when it last moved
+    uint64_t killedSeq;
+    bool     killedAll;
+    uint32_t generation;                  // +1 at every soft reset
+    uint32_t resets;                      // how many soft resets this queue went through
+};
+
+// hdpFlush(): drains the host data path before a doorbell (PHX_OS_CACHE_WC_DRAIN is the backend's, the exact
+// live sequence: sfence, read-back, HDP flush, GRBM_STATUS read, mfence).
+// The history's sequence numbers are written under gpuLock and ALSO read without it (retired(), the live
+// gpuRetired's lock-free reader): both sides go through the atomic helpers, so the race-free proof of the
+// writer / reader pair is the compiler's, not a comment's. The readers' acquire on head / tail orders them.
+static inline uint64_t histLoad(const volatile uint64_t *p) { return __atomic_load_n(p, __ATOMIC_RELAXED); }
+static inline void histStore(volatile uint64_t *p, uint64_t v) { __atomic_store_n(p, v, __ATOMIC_RELAXED); }
+static inline void hdpFlush(phx_os_ctx *os) { phx_os_cache_maint(os, PHX_OS_CACHE_WC_DRAIN, nullptr, 0); }
+// Whether a queue is adopted; the reader loads it without the lock.
+static inline bool isReady(const Queue &c) { return __atomic_load_n(&c.ready, __ATOMIC_ACQUIRE) != 0; }
+
+// ---- what a submission gets back ------------------------------------------------------------------------------------
+struct Ticket {
+    uint64_t seq = 0;        // 0 = nothing was submitted
+    uint32_t generation = 0; // the scheduler's generation at submission
+};
+
+// ---- what the scheduler needs from the rest of the driver -----------------------------------------------------------
+struct Ops {
+    void *ctx = nullptr;
+    // gfx_v11_0_ring_soft_recovery: SQ_CMD kill of one VMID's waves, or of every wave. Called with gpuLock NOT
+    // held (it takes the RLC lock, a leaf). Required.
+    void (*killWaves)(void *ctx, uint32_t vmid, bool all) = nullptr;
+    // The IP layer's reset (ip::Device::softReset). Called with gpuLock NOT held: the IP blocks take their own
+    // leaf locks. Required.
+    void (*softReset)(void *ctx) = nullptr;
+    // Telemetry, the live retireQueueLocked's calls (optional). gpuTime runs under gpuLock.
+    void (*gpuTime)(void *ctx, int32_t pid, uint64_t gpuNs, bool fromHw) = nullptr;
+    void (*noteSubmit)(void *ctx, int32_t pid, uint64_t submitNs) = nullptr;
+    // A submission dropped by a soft reset (it will never finish). Runs under gpuLock, before the queue is
+    // restarted, so the shell can account for it and tell the client (optional).
+    void (*lost)(void *ctx, uint64_t seq, int32_t pid) = nullptr;
+};
+
+// ---- the scheduler -------------------------------------------------------------------------------------------------
+// The state is one object with no heap and no allocation after init. `gpuLock` is the device's (rank Gpu), owned
+// by the shell; the scheduler never frees it.
+struct Scheduler {
+    // A range of sequence numbers dropped by one soft reset: everything in [lo, hi] was in flight and is lost.
+    struct Lost {
+        uint64_t lo, hi;
+        uint32_t generation;   // the generation BEFORE the reset, i.e. the one the tickets carry
+    };
+    static constexpr uint32_t kLostHistory = 8;
+
+    phx_os_ctx    *os     = nullptr;
+    const Aperture *aper  = nullptr;
+    phx_os_mutex  *gpuLock = nullptr;
+    vm::VmidLender *lender = nullptr;   // the VMID lender (vm/gpuvm.cpp): submit binds under gpuLock
+    Ops            ops{};
+    uint64_t       mcBase = 0;          // = fbMcBase: a BAR0 offset X is the GPU address mcBase + X in a packet
+
+    Queue    q[kQueues]{};
+    volatile uint64_t gSeq;             // the newest sequence PUBLISHED (its queue history holds it); monotonic
+    volatile uint64_t gNext;            // the sequence allocator (the next ticket's number): >= gSeq while a
+                                        // submit is between the allocation and the tail++ that publishes it
+    mutable volatile uint64_t lastRetired;   // retired() is monotonic: "<= r finished" is permanent, so the
+                                        // reader never answers lower than an answer it already gave
+    int      tsEnable = 1;              // = debug.phx_gpu_ts
+    int      hangMs   = 3000;           // = debug.phx_hang_ms; <= 0 disables the watchdog
+    volatile int32_t softResets;        // = debug.phx_soft_resets
+    volatile int32_t lostSubmits;       // submissions dropped by soft resets
+
+    Lost     lost[kLostHistory]{};      // the last kLostHistory resets, oldest first
+    uint32_t lostCount = 0;            // how many of them are valid
+    volatile uint32_t generation;      // +1 at every soft reset (what a Ticket carries); atomic: result() reads it unlocked
+
+    Status init(phx_os_ctx *ctx, const Aperture *aperture, uint64_t mcBase, phx_os_mutex *gpuLock,
+                vm::VmidLender *lender, const Ops &ops);
+
+    // ---- rings -----------------------------------------------------------------------------------------------------
+    // The live adoptQueue: queue qi (0 compute, 1 gfx) on a ring the caller already owns. ringDw a power of two in
+    // [256, 65536]; every offset 8-byte aligned (the ring: 256), inside its aperture. The fence is set to the
+    // current sequence and the timestamp window (fence + 0x100, 1 KiB) is taken when it overlaps nothing. The
+    // queue starts empty. Ok / NotReady / BadArgument. Takes gpuLock.
+    Status adopt(uint32_t qi, uint64_t ringOff, uint64_t ringDw, uint64_t wbOff, uint64_t dbByte, uint64_t wptr, uint64_t fenceOff);
+    uint64_t queueFence(const Queue &c) const;   // the 64-bit fence (two volatile dwords), lock-free
+
+    // ---- submission -----------------------------------------------------------------------------------------------
+    // The live gpuSubmit. Submits n indirect buffers (ibVa[i], ibDw[i] dwords) under the context's hardware VMID,
+    // on the gfx queue when `gfx`, the compute queue otherwise (each falls back to the other when not adopted).
+    // Waits up to ~2 s for ring space. Ok / NotReady (no queue, or the context is not lent) / BadArgument (n and
+    // its arrays disagree, or the submission cannot fit the ring) / Busy (no ring space or no VMID in time).
+    Status submit(uint32_t ctx, bool gfx, const uint64_t *ibVa, const uint32_t *ibDw, uint32_t n, Ticket *out, int32_t pid);
+    // How a submission ended. Ok: finished. Busy: still running. Faulted: dropped by a soft reset, it never
+    // finished. StaleHandle: the ticket is older than the remembered resets (kLostHistory ago): unknown, and
+    // reported as such rather than guessed.
+    Status result(const Ticket &t) const;
+    // Polls result() until it is not Busy or `timeoutNs` passes (0: forever). Never under a mutex: it sleeps.
+    Status wait(const Ticket &t, uint64_t timeoutNs);
+
+    // ---- retirement -----------------------------------------------------------------------------------------------
+    // Everything up to the returned sequence has finished: the oldest submission still running on any queue,
+    // minus one. Lock-free. After a soft reset this is the newest sequence (nothing older is running).
+    uint64_t retired() const;
+    // The live retireQueueLocked: pops what the fence passed, with the telemetry. gpuLock held.
+    void retireLocked(Queue &c);
+
+    // ---- the watchdog ---------------------------------------------------------------------------------------------
+    // The live hangCheck's two stages, then one more. Call about every 500 ms with a monotonic nanosecond time.
+    // A queue whose fence has not moved for hangMs has the waves of its oldest submission's VMID killed; half
+    // as long later, still stuck, every wave; a full hangMs after that, still stuck, the queues are soft-reset
+    // (stage 3 is what the pinned driver lacks: there, a queue the kills do not free stays wedged).
+    void tick(uint64_t nowNs);
+
+    // ---- reset -----------------------------------------------------------------------------------------------------
+    // Drops the work that will never finish and restarts the rings. Ops::softReset first (no lock held: the IP
+    // layer's own reset, under its leaf lock), then under gpuLock: every submission still in flight is reported
+    // lost (Ops::lost, the lost[] ranges), each queue restarts empty from wptr 0 with its fence at the newest
+    // sequence, and `generation` is bumped -- so a ticket from before the reset reports Faulted, and every
+    // waiter on gpuRetired() is released. Ok / NotReady. Never under a mutex: Ops::softReset may block.
+    Status softReset();
+
+    // ---- helpers (tests, the shell) -------------------------------------------------------------------------------
+    // The context `ctx` is lent (the live vmCtx(handle) != NULL).
+    bool ctxLent(uint32_t ctx) const { return lender && lender->lent(ctx); }
+    uint64_t nowNs() const { return phx_os_time_ns(os); }
+    // The ring's kernel address (what the WC drain reads back, as the pinned code reads its ring base).
+    volatile uint32_t *ringBase(const Queue &c) const { return reinterpret_cast<volatile uint32_t *>(aper->fb + c.ringOff); }
+
+private:
+    void clearQueue(Queue &c);
+    void takeTsWindow(Queue &c, uint64_t fenceOff);
+    void rememberLost(uint64_t lo, uint64_t hi);
+    void restartQueue(Queue &c);
+    // The 64-bit fence as two dwords, low first. gpuLock held (softReset / adopt).
+    void writeFence(const Queue &c, uint64_t v);
+    // Which of q[] a queue is (0 compute, 1 gfx).
+    static uint32_t qiOf(const Queue &c) { return c.gfx ? 1u : 0u; }
+};
+
+// ticks -> nanoseconds, the live phx::telemetry::ticksToNs (0 when the pair is unusable)
+static inline uint64_t ticksToNs(uint64_t tsStart, uint64_t tsEnd) {
+    if (tsStart == 0 || tsEnd <= tsStart) return 0;
+    const uint64_t deltaTicks = tsEnd - tsStart;
+    if (deltaTicks > (kMaxSingleSubmitNs / kNsPerTick)) return 0;
+    return deltaTicks * kNsPerTick;
+}
+// the fallback duration (submit .. retire) when there is no hardware timestamp: clampFallbackNs
+static inline uint64_t clampFallbackNs(uint64_t submitNs, uint64_t retireNs) {
+    if (retireNs <= submitNs) return 0;
+    const uint64_t deltaNs = retireNs - submitNs;
+    return deltaNs > kFallbackSubmitMaxNs ? kFallbackSubmitMaxNs : deltaNs;
+}
+
+} // namespace phx::sched
+} // namespace phx

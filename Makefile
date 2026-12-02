@@ -623,11 +623,12 @@ CORE_LIBCXX    := $(SDKROOT_PATH)/usr/include/c++/v1
 CORE_CXXFLAGS := -std=c++17 -fno-rtti -fno-exceptions -Wall -Wextra -Werror -DPHX_OS_SIM \
                  -isystem $(CORE_LIBCXX) -I$(CORE_TEST_DIR) -I$(CORE_DIR) -Isrc/phxbringup
 CORE_SIM       := $(CORE_DIR)/backend_sim.cpp $(wildcard $(CORE_DIR)/mm/*.cpp) \
-                  $(wildcard $(CORE_DIR)/vm/*.cpp)
+                  $(wildcard $(CORE_DIR)/vm/*.cpp) $(wildcard $(CORE_DIR)/sched/*.cpp)
 
 CORE_UNIT_TESTS := test_os_iface_sim test_bo_table test_uma_pool test_zombie_retire \
-                   test_s4_save_restore test_budgets test_lock_order test_pinned_parity test_gpuvm
-CORE_TSAN_TESTS := tsan_bo_churn tsan_uma_churn
+                   test_s4_save_restore test_budgets test_lock_order test_pinned_parity test_gpuvm \
+                   test_submit_golden test_watchdog test_softreset test_ip_lifecycle
+CORE_TSAN_TESTS := tsan_bo_churn tsan_uma_churn tsan_sched_vm_churn
 
 # G6: the pinned driver's doBoCreate / doBoFree / doGemVa, sliced verbatim from the UMA-STAGED source (what the
 # live kext runs, made by tools/build34_uma_stage.py from the pinned file), for test_pinned_parity.
@@ -636,11 +637,21 @@ $(CORE_BIN_DIR)/pinned_slice_body.inc: src/phxbringup/PhxBringup.cpp tools/build
                                               tools/check_core_arch.py | $(CORE_BIN_DIR)
 	python3 -B tools/check_core_arch.py --write-pinned-slice $@
 
-$(CORE_BIN_DIR)/test_pinned_parity: tests/core/test_pinned_parity.cpp $(CORE_SIM) tests/core/harness.h \
+# ... and its ring scheduler's queue code for test_submit_golden (the same refusal of a PhxBringup.cpp that is
+# not the pinned file).
+$(CORE_BIN_DIR)/pinned_sched_body.inc: src/phxbringup/PhxBringup.cpp tools/build34_uma_stage.py \
+                                       tools/check_core_arch.py | $(CORE_BIN_DIR)
+	python3 -B tools/check_core_arch.py --slice sched --write-pinned-slice $@
+
+$(CORE_BIN_DIR)/test_submit_golden: tests/core/test_submit_golden.cpp $(CORE_SIM) $(wildcard tests/core/*.h) \
+                                    $(wildcard $(CORE_DIR)/*.h) $(CORE_BIN_DIR)/pinned_sched_body.inc | $(CORE_BIN_DIR)
+	$(CXX) $(CORE_CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all -O1 -g $< $(CORE_SIM) -lpthread -o $@
+
+$(CORE_BIN_DIR)/test_pinned_parity: tests/core/test_pinned_parity.cpp $(CORE_SIM) $(wildcard tests/core/*.h) \
                                     $(wildcard $(CORE_DIR)/*.h) $(CORE_BIN_DIR)/pinned_slice_body.inc | $(CORE_BIN_DIR)
 	$(CXX) $(CORE_CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all -O1 -g $< $(CORE_SIM) -lpthread -o $@
 
-CORE_TEST_DEPS := $(CORE_SIM) tests/core/harness.h $(wildcard $(CORE_DIR)/*.h) $(wildcard $(CORE_DIR)/mm/*.h)
+CORE_TEST_DEPS := $(CORE_SIM) $(wildcard tests/core/*.h) $(wildcard $(CORE_DIR)/*.h) $(wildcard $(CORE_DIR)/mm/*.h)
 
 $(CORE_BIN_DIR)/test_%: tests/core/test_%.cpp $(CORE_TEST_DEPS) | $(CORE_BIN_DIR)
 	$(CXX) $(CORE_CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all -O1 -g $< $(CORE_SIM) -lpthread -o $@

@@ -1,0 +1,98 @@
+// SPDX-License-Identifier: MIT
+// sched/watchdog.cpp — the hang watchdog: the live hangCheck's two stages, then a third.
+//
+// Stage 1  the fence has not moved for hangMs: kill the waves of the oldest unfinished submission's VMID.
+// Stage 2  half as long later, still stuck: kill every wave.
+// Stage 3  half as long later again, still stuck: softReset() -- the work is not coming back, so the queue is
+//          restarted instead of being left wedged. This is the stage the pinned driver lacks.
+//
+// killWaves runs with gpuLock NOT held (it takes the RLC lock, a leaf): as the pinned code does, the history is
+// inspected under the lock and copied out, and the kill / reset happen after the unlock.
+#include "phx_sched.h"
+
+namespace phx {
+namespace sched {
+
+void Scheduler::tick(uint64_t nowNs) {
+    if (!os || !aper || !gpuLock) return;
+    // What the kills will name, decided under the lock.
+    struct Action {
+        Queue  *queue;
+        uint32_t vmid;
+        uint64_t seq;
+        // 0: nothing, 1: kill one VMID's waves, 2: kill every wave, 3: soft reset
+        uint32_t stage;
+    } act[kQueues]{};
+    bool retireFirst = false;
+    for (uint32_t k = 0; k < kQueues; k++) act[k].queue = &q[k];
+
+    phx_os_mutex_lock(gpuLock);
+    for (uint32_t k = 0; k < kQueues; k++)
+        if (isReady(q[k])) { retireLocked(q[k]); retireFirst = true; }
+    const int limitMs = hangMs;
+    const uint64_t limit = static_cast<uint64_t>(limitMs > 0 ? limitMs : 0) * 1000000ull;
+    if (limitMs > 0 && retireFirst) {
+        for (uint32_t k = 0; k < kQueues; k++) {
+            Queue &c = q[k];
+            if (!isReady(c)) continue;
+            const uint64_t done = queueFence(c);
+            const uint32_t tail = c.tail;
+            uint32_t oldest = 0;
+            bool found = false;
+            for (uint32_t i = c.head; i != tail && !found; i++) {
+                if (histLoad(&c.fseq[i & (kDepth - 1)]) > done) {
+                    oldest = i & (kDepth - 1);
+                    found = true;
+                }
+            }
+            if (!found || done != c.lastDone) {   // idle, or moving: the clock restarts
+                c.lastDone = done;
+                c.lastProgress = nowNs;
+                continue;
+            }
+            if (nowNs - c.lastProgress < limit) continue;
+            if (c.killedSeq != histLoad(&c.fseq[oldest])) {
+                act[k].stage = 1;
+                act[k].vmid = c.fvmid[oldest];
+                act[k].seq = histLoad(&c.fseq[oldest]);
+                c.killedSeq = histLoad(&c.fseq[oldest]);
+                c.killedAll = false;
+                c.lastProgress = nowNs;
+            } else if (!c.killedAll) {
+                // the live rule: half the limit after the first kill did not free the queue
+                if (nowNs - c.lastProgress < limit / 2) continue;
+                act[k].stage = 2;
+                act[k].seq = histLoad(&c.fseq[oldest]);
+                c.killedAll = true;
+            } else if (nowNs - c.lastProgress >= limit / 2) {
+                // stage 3: every wave was killed half the limit ago and the fence has still not moved. The
+                // clock is NOT restarted here: if the reset does not free the queue, the next tick resets again
+                // rather than waiting another limit.
+                act[k].stage = 3;
+                act[k].seq = histLoad(&c.fseq[oldest]);
+            }
+        }
+    }
+    phx_os_mutex_unlock(gpuLock);
+
+    for (uint32_t k = 0; k < kQueues; k++) {
+        const Action &a = act[k];
+        if (a.stage == 1) {
+            ops.killWaves(ops.ctx, a.vmid, false);
+            phx_os_log(os, PHX_OS_LOG_INFO, "%s queue stuck %d ms at seq %llu: killed the waves of VMID %u",
+                       a.queue->gfx ? "gfx" : "compute", limitMs, (unsigned long long)a.seq, a.vmid);
+        } else if (a.stage == 2) {
+            ops.killWaves(ops.ctx, 0, true);
+            phx_os_log(os, PHX_OS_LOG_INFO, "%s queue still stuck at seq %llu: killed every wave",
+                       a.queue->gfx ? "gfx" : "compute", (unsigned long long)a.seq);
+        } else if (a.stage == 3) {
+            phx_os_log(os, PHX_OS_LOG_INFO, "%s queue dead at seq %llu after two kills: soft reset",
+                       a.queue->gfx ? "gfx" : "compute", (unsigned long long)a.seq);
+            softReset();
+            break;   // the reset restarted every queue: nothing is left to act on
+        }
+    }
+}
+
+} // namespace phx::sched
+} // namespace phx
