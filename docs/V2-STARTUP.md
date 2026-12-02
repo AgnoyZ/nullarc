@@ -310,8 +310,9 @@ untouched, and withdrawn build 41/42 remain out of scope.
 
 ## Offline delivery (this branch)
 
-`build/v2-startup-package-fa2d44f` was staged from the clean commit `fa2d44f` with the reviewed
-MacKernelSDK. The candidate `PhxBringup.kext` binary SHA-256 is
+`build/v2-startup-package-delivery` was staged with the reviewed MacKernelSDK from the clean branch head
+that adds this section; its `manifest.json` records that commit as `repo_head`. The candidate
+`PhxBringup.kext` binary SHA-256 is
 `961f34561fff48778fcb2a210ceda66a4ed6f9a5dc82a9a15d535f8912e728fa` (Info.plist
 `05d17cf6d755730497021298d4f57153066d4d64228fdcf28e358b61a82375a5`); a live kext UUID exists only after
 the owner installs it, so the running baseline UUID remains `701B7D47-69B9-35C5-BC47-F36AA7287DBB` (build
