@@ -95,12 +95,18 @@ PHX_OS_STATIC_ASSERT_SIZE(struct phx_os_efi_desc, 40);   // = sizeof(EFI_MEMORY_
 // ---- sysctl / timer -----------------------------------------------------------------------------------------
 struct phx_os_sysctl_def {
     const char *name;      // "phx_uma_vram" (the "debug." prefix is the backend's)
-    int         type;      // 'i' int32, 'q' int64, 'p' proc (read-only value callback)
+    int         type;      // 'i' int32, 'q' int64
     void       *var;       // the variable the sysctl reads/writes
     const char *desc;
+    // PHX_OS_SYSCTL_RD or 0 (read-write). Appended after the first four fields WITH a default member initializer, so
+    // every existing aggregate initialiser ({name, type, var, desc}) stays valid and -Wmissing-field-initializers
+    // stays quiet; the live kext's read-only counters (phx_hang_kills, phx_uma_vram_bytes, ...) must not accept a
+    // write, and everything the tuning scripts write must. (This header is C++-only: it already uses static_assert.)
+    uint32_t    flags = 0;
 };
 #define PHX_OS_SYSCTL_TYPE_INT   'i'
 #define PHX_OS_SYSCTL_TYPE_QUAD  'q'
+#define PHX_OS_SYSCTL_RD         0x1u    // read-only (CTLFLAG_RD); 0 = read-write (CTLFLAG_RW)
 
 typedef void (*phx_os_timer_fn)(void *arg);
 
@@ -203,6 +209,10 @@ const uint8_t *phx_os_sim_carveout_gpu_view(phx_os_ctx *ctx);   // what the GPU 
 void        phx_os_sim_carveout_gpu_write(phx_os_ctx *ctx, uint64_t offset, const uint8_t *src, uint64_t n);
 // Leak tracker: objects/bytes still allocated under this ctx (must be 0/0 at destroy).
 void        phx_os_sim_leaks(phx_os_ctx *ctx, uint32_t *objects, uint64_t *bytes);
+// The registered sysctl table as the sim recorded it (type 'i'/'q', PHX_OS_SYSCTL_RD flag): lets an offline test
+// check a table's exact types and read-only claims against the live kext's names.
+int         phx_os_sim_sysctl_type (phx_os_ctx *ctx, uint32_t index);
+uint32_t    phx_os_sim_sysctl_flags(phx_os_ctx *ctx, uint32_t index);
 // Allocation fault injection: the Nth mem_alloc from now fails (0 = off).
 void        phx_os_sim_fail_next_alloc(phx_os_ctx *ctx, uint32_t n);
 void        phx_os_sim_timer_pause(phx_os_ctx *ctx, void *timer);  // stop firing without freeing

@@ -38,7 +38,7 @@ thread_local LockStack t_stack;
 
 struct Hook   { uint32_t (*read)(void *); void (*write)(void *, uint32_t); void *user; };
 struct WLog   { uint32_t reg, val; };
-struct Sysctl { char name[64]; };
+struct Sysctl { char name[64]; int type; uint32_t flags; };
 
 } // namespace
 
@@ -554,10 +554,14 @@ extern "C" int phx_os_mutex_sleep(phx_os_mutex *m, void *event, uint64_t timeout
     if (timeout_ns == 0) {
         while (pthread_cond_wait(&m->cv, &m->m) == 0) { /* signalled */ break; }
     } else {
-        struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
-        uint64_t ns = (uint64_t)ts.tv_nsec + timeout_ns;
-        ts.tv_sec += (time_t)(ns / 1000000000ull); ts.tv_nsec = (long)(ns % 1000000000ull);
-        rc = pthread_cond_timedwait(&m->cv, &m->m, &ts) == ETIMEDOUT ? 1 : 0;
+        // A RELATIVE timeout on purpose: macOS's pthread_cond_timedwait takes an absolute CLOCK_REALTIME deadline,
+        // and the deadline this used to build came from clock_gettime(CLOCK_MONOTONIC) -- an uptime in the past
+        // compared with 2026, so every timed wait answered ETIMEDOUT at once. Nothing in the core used a timeout
+        // until the PM gate's drain did; pthread_cond_timedwait_relative_np is the macOS interface for it.
+        struct timespec rel;
+        rel.tv_sec = (time_t)(timeout_ns / 1000000000ull);
+        rel.tv_nsec = (long)(timeout_ns % 1000000000ull);
+        rc = pthread_cond_timedwait_relative_np(&m->cv, &m->m, &rel) == ETIMEDOUT ? 1 : 0;
     }
     __atomic_fetch_sub(&m->waiters, 1, __ATOMIC_ACQ_REL);
     return rc;
@@ -633,19 +637,29 @@ extern "C" int phx_os_sysctl_register(phx_os_ctx *c, const struct phx_os_sysctl_
     if (!defs) return count ? 1 : 0;
     pthread_mutex_lock(&c->ctx_lock);
     int rc = 0;
+    // WHOLE TABLE OR NOTHING, the way the kext backend checks capacity first: a table that does not fit, or that
+    // names the same sysctl twice, must not leave half of itself registered.
+    if (count > kSysctlCap || c->nsysctl + count > kSysctlCap) rc = 1;
     for (uint32_t i = 0; i < count && rc == 0; i++) {
         if (!defs[i].name || !defs[i].var) { rc = 1; break; }
-        bool dup = false;
-        for (uint32_t j = 0; j < c->nsysctl; j++) if (strncmp(c->sysctls[j].name, defs[i].name, sizeof(c->sysctls[j].name)) == 0) dup = true;
-        if (dup) { rc = 1; break; }     // a name registered twice is a kernel-side bug the real backend would panic on
-        if (c->nsysctl >= kSysctlCap) { rc = 1; break; }
-        snprintf(c->sysctls[c->nsysctl++].name, sizeof(c->sysctls[0].name), "%s", defs[i].name);
+        for (uint32_t j = 0; j < c->nsysctl; j++)
+            if (strncmp(c->sysctls[j].name, defs[i].name, sizeof(c->sysctls[j].name)) == 0) rc = 1;
+        for (uint32_t j = 0; j < i; j++)
+            if (defs[j].name && strcmp(defs[j].name, defs[i].name) == 0) rc = 1;
+    }
+    for (uint32_t i = 0; i < count && rc == 0; i++) {
+        Sysctl &s = c->sysctls[c->nsysctl++];
+        snprintf(s.name, sizeof(s.name), "%s", defs[i].name);
+        s.type = defs[i].type;
+        s.flags = defs[i].flags;   // PHX_OS_SYSCTL_RD: the sim keeps it so a table's read-only claim is testable
     }
     pthread_mutex_unlock(&c->ctx_lock);
     return rc;
 }
 
 extern "C" uint32_t phx_os_sim_sysctl_count(phx_os_ctx *c) { return c->nsysctl; }
+extern "C" int phx_os_sim_sysctl_type(phx_os_ctx *c, uint32_t i) { return i < c->nsysctl ? c->sysctls[i].type : 0; }
+extern "C" uint32_t phx_os_sim_sysctl_flags(phx_os_ctx *c, uint32_t i) { return i < c->nsysctl ? c->sysctls[i].flags : 0; }
 
 // =====================================================================================================
 //  19 periodic timer: a pthread with the thread_call contract (cancel waits for a firing callback)

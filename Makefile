@@ -621,15 +621,17 @@ CORE_LIBCXX    := $(SDKROOT_PATH)/usr/include/c++/v1
 # G2 / G3: no RTTI, no exceptions, the sim backend, and the SDK's libc++ headers by -isystem so the core's own
 # -nostdinc++ discipline is not confused with the tests' (the tests are ordinary C++ and may use std::).
 CORE_CXXFLAGS := -std=c++17 -fno-rtti -fno-exceptions -Wall -Wextra -Werror -DPHX_OS_SIM \
-                 -isystem $(CORE_LIBCXX) -I$(CORE_TEST_DIR) -I$(CORE_DIR) -Isrc/phxbringup
+                 -isystem $(CORE_LIBCXX) -I$(CORE_TEST_DIR) -I$(CORE_DIR) -Isrc/phxbringup \
+                 -Isrc/phxbringup/v2
 CORE_SIM       := $(CORE_DIR)/backend_sim.cpp $(wildcard $(CORE_DIR)/mm/*.cpp) \
                   $(wildcard $(CORE_DIR)/vm/*.cpp) $(wildcard $(CORE_DIR)/sched/*.cpp) \
                   $(wildcard $(CORE_DIR)/ip/*.cpp)
 
 CORE_UNIT_TESTS := test_os_iface_sim test_bo_table test_uma_pool test_zombie_retire \
                    test_s4_save_restore test_budgets test_lock_order test_pinned_parity test_gpuvm \
-                   test_submit_golden test_watchdog test_softreset test_ip_lifecycle
-CORE_TSAN_TESTS := tsan_bo_churn tsan_uma_churn tsan_sched_vm_churn
+                   test_submit_golden test_watchdog test_softreset test_ip_lifecycle test_pm_gate \
+                   test_v2_abi_parity
+CORE_TSAN_TESTS := tsan_bo_churn tsan_uma_churn tsan_sched_vm_churn tsan_pm_gate_churn
 
 # G6: the pinned driver's doBoCreate / doBoFree / doGemVa, sliced verbatim from the UMA-STAGED source (what the
 # live kext runs, made by tools/build34_uma_stage.py from the pinned file), for test_pinned_parity.
