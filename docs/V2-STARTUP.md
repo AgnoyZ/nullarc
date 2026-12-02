@@ -13,8 +13,9 @@ The live build-36 acceptance showed three startup-order defects and one diagnost
    client opened (geometry admission and the HELLO build check were both pinned to 34);
 2. because no client opened, the v2 sysctls (registered lazily in `newUserClient`) never appeared, and the
    PM launch job timed out waiting for `debug.phx_pm_state`; a later read-only HELLO/QUERYINFO woke it;
-3. the sealed HiDPI display contract was rejected at its boot-args digest assertion (`fe9a3cd6…` live vs
-   `5a56cfb4…` sealed, prepared boot `D8FED71E…` vs current `4A9F0E02…`), so the supervised path never ran;
+3. the sealed HiDPI display contract was rejected at its boot-args digest assertion (the live boot-args digest
+   no longer matched the sealed one, and the prepared boot session was not the current boot session), so the
+   supervised path never ran;
 4. the first failed/hung submission left no retained evidence once the watchdog killed waves or reset a
    queue.
 
