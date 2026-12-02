@@ -114,8 +114,9 @@ class Fixture:
         tool.chmod(0o755)
         config = private / "startup-config.trial.json"
         config.write_text("{}\n")
-        (private / "pm-gate.conf").write_text(
-            "PHX_V2_GATE_TOOL=%s\nPHX_V2_GATE_CONFIG=%s\n" % (tool, config))
+        self.gate = private / "pm-gate.conf"
+        self.old_gate = "PHX_V2_GATE_TOOL=%s\nPHX_V2_GATE_CONFIG=%s\n" % (tool, config)
+        self.gate.write_text(self.old_gate)
 
         stage = load("v2_startup_stage_under_test", ROOT / "tools/v2_startup_stage.py")
         self.package = self.base / "package"
@@ -204,10 +205,12 @@ class CutoverTest(unittest.TestCase):
                          "prepare must not bootstrap any job")
         self.assertNotIn("local.phxboot", state["loaded"])
 
-        # The staged files exist, the owner's config is untouched and the new script is current.
+        # The staged files exist, the owner's config is untouched, the new script and gate are current.
         self.assertTrue((self.f.launchd / (NEW + ".plist")).is_file())
         self.assertEqual(self.f.conf.read_text(), OLD_CONFIG)
         self.assertEqual(self.f.script.read_text(), (KIT / "phx-power-tune.sh").read_text())
+        self.assertNotEqual(self.f.gate.read_text(), self.f.old_gate)
+        self.assertIn("PHX_V2_GATE_TOOL=", self.f.gate.read_text())
 
         boot = self.f.boot()
         self.assertIn(NEW, boot)
@@ -234,6 +237,7 @@ class CutoverTest(unittest.TestCase):
         self.assertFalse((self.f.launchd / (NEW + ".plist")).exists())
         self.assertEqual(self.f.script.read_text(), OLD_SCRIPT)
         self.assertEqual(self.f.conf.read_text(), OLD_CONFIG)
+        self.assertEqual(self.f.gate.read_text(), self.f.old_gate)
         self.assertEqual(self.f.output("verify", "--backup", str(self.backup), "--phase",
                                        "rolledback")["ok"], True)
 
@@ -244,13 +248,15 @@ class CutoverTest(unittest.TestCase):
         self.assertNotIn(NEW, boot)
 
     def test_rollback_removes_only_the_files_that_were_absent_at_backup(self):
-        for path in (self.f.script, self.f.conf, self.f.launchd / (POWER + ".plist")):
+        for path in (self.f.script, self.f.conf, self.f.gate, self.f.launchd / (POWER + ".plist")):
             path.unlink()
         self.prepared()
         self.assertTrue(self.f.conf.is_file())      # prepare installed the default config
+        self.assertTrue(self.f.gate.is_file())      # ... and the package's gate file
         self.f.output("rollback", "--backup", str(self.backup))
         self.assertFalse(self.f.script.exists())
         self.assertFalse(self.f.conf.exists())
+        self.assertFalse(self.f.gate.exists())
         self.assertFalse((self.f.launchd / (POWER + ".plist")).exists())
         self.assertTrue(self.f.output("verify", "--backup", str(self.backup), "--phase",
                                       "rolledback")["ok"])

@@ -203,25 +203,36 @@ def install_map():
         "activation_order": [
             "1. Keep the full EFI backup and the loaded-baseline record; this package installs nothing itself.",
             "2. Install every `files` entry into the private root (root:wheel, modes as listed), including the "
-            "cutover tool, and install power-tune/pm-gate.conf as " + root + "/startup/pm-gate.conf (0600). It "
-            "must name the runner and the startup config actually used (trial for build 36, build34 for the "
-            "stable entry).",
+            "cutover tool. Do NOT install power-tune/pm-gate.conf or the power-tune files yet: `backup` must "
+            "capture any gate, script and owner config that already exist, and `prepare` stages the package's "
+            "copies afterwards.",
             "3. sudo python3 " + root + "/startup/v2_startup_cutover.py backup --backup <new dir>: record every "
-            "old startup label's enable/disable state and loaded state, its plist, the power-tune script and "
-            "the owner's power-tune config. Nothing is changed yet.",
+            "old startup label's enable/disable state and loaded state, its plist, the power-tune script, the "
+            "owner's power-tune config and any pre-existing " + root + "/startup/pm-gate.conf. Nothing is "
+            "changed yet.",
             "4. sudo python3 " + root + "/startup/v2_startup_cutover.py prepare --backup <dir> --package "
             "<delivery package>: persistently DISABLE the old supervisor and every job that shares its private "
             "runner (on the 2026-12-02 live machine local.phxboot and "
-            "local.nullarc.build34-startup-admission), boot any loaded copy out, stage the v2 plist and the "
-            "power-tune files, and persistently ENABLE only local.phxv2startup and "
+            "local.nullarc.build34-startup-admission), boot any loaded copy out, stage the v2 plist, the "
+            "power-tune files and pm-gate.conf (naming the trial config for build 36 / the build34 config for "
+            "the stable entry), and persistently ENABLE only local.phxv2startup and "
             "local.nullarc.phx-power-tune. It does not bootstrap a job, boot the supervisor or write a sysctl: "
             "the cutover is staged to the next boot.",
             "5. sudo python3 " + root + "/startup/v2_startup_cutover.py verify --backup <dir> --phase prepared: "
-            "old labels disabled and not loaded; new labels enabled and not loaded. Only then reboot.",
-            "6. Reboot and accept: `--boot-state` 0 and `--pm-ready` 0 from the trial config, the v2 journal "
-            "ready, the old runner labels did not start, and GPU PM waited for the pm-gate.conf gate. Never "
-            "bootstrap local.phxv2startup beside the old supervisor; never run power-tune/install.sh without "
-            "--stage during the cutover (its default bootstraps the daemon into the current domain).",
+            "old labels disabled and not loaded; new labels enabled and not loaded. If prepare exits partway, "
+            "do NOT reboot: run rollback --backup <dir> (restores the old labels, plists, power script/config "
+            "and any pre-existing gate), verify --phase rolledback, fix the cause and run prepare again.",
+            "6. Keep the full EFI backup, then replace OC/Kexts/PhxBringup.kext with the package's "
+            "kernel/PhxBringup.kext. Read the staged EFI file back BEFORE rebooting: binary SHA-256 "
+            "961f34561fff48778fcb2a210ceda66a4ed6f9a5dc82a9a15d535f8912e728fa, Mach-O UUID "
+            "449631D4-A524-375E-8957-D40671EC73DA (`xcrun dwarfdump --uuid`), Info.plist "
+            "05d17cf6d755730497021298d4f57153066d4d64228fdcf28e358b61a82375a5, and "
+            "`codesign --verify --deep --strict` OK. Any mismatch: restore the EFI backup instead of rebooting.",
+            "7. Reboot and accept: `--boot-state` 0 and `--pm-ready` 0 from the trial config, the v2 journal "
+            "ready, the old runner labels did not start, the live kext UUID is the candidate, and GPU PM "
+            "waited for the pm-gate.conf gate. Never bootstrap local.phxv2startup beside the old supervisor; "
+            "never run power-tune/install.sh without --stage during the cutover (its default bootstraps the "
+            "daemon into the current domain).",
         ],
         "rollback_order": [
             "1. BEFORE the reboot: sudo python3 " + root + "/startup/v2_startup_cutover.py rollback --backup "
@@ -253,6 +264,12 @@ def install_map():
                          "launchctl print-disabled and launchctl print",
             "staged_not_bootstrapped": "prepare installs the files and enables the labels but never calls "
                                        "launchctl bootstrap; the new jobs start at the next boot",
+            "prepare_recovery": "if prepare exits non-zero after changing launchd, do NOT reboot: run "
+                                "rollback --backup <dir> and verify --phase rolledback (the old labels, "
+                                "plists, power script/config and any pre-existing gate come back), then fix "
+                                "the cause and run prepare again",
+            "gate_backup": "backup records any pre-existing " + root + "/startup/pm-gate.conf; rollback "
+                           "restores those bytes, or removes the gate when none existed before the trial",
             "commands": ["backup --backup <dir>", "prepare --backup <dir> --package <package>",
                          "verify --backup <dir> --phase prepared", "rollback --backup <dir>",
                          "verify --backup <dir> --phase rolledback"],
@@ -473,6 +490,8 @@ def main(argv=None):
             "discovery": mapping["cutover"]["discovery"],
             "why_bootout_is_not_enough": mapping["cutover"]["why_bootout_is_not_enough"],
             "staged_not_bootstrapped": mapping["cutover"]["staged_not_bootstrapped"],
+            "prepare_recovery": mapping["cutover"]["prepare_recovery"],
+            "gate_backup": mapping["cutover"]["gate_backup"],
             "backout_success": mapping["cutover"]["backout_success"],
         },
         "power_tune": {

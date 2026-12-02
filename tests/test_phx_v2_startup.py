@@ -728,6 +728,72 @@ class StartupTest(unittest.TestCase):
                                      sealed_contract=stale)
         self.assertEqual("hidpi-contract-digest-mismatch", result["reason"])
 
+    def test_resealed_options_only_contract_is_admitted_on_a_later_boot(self):
+        # The live ThinkBook boot is options-only (phxfb-hidpi=1, no phxfbhires). The documented resealed
+        # alternative must work without touching boot-args, in both HiDPI-on modes: the digest and the
+        # different prepared boot are the admission test.
+        sealed = {"boot_args_sha256": STARTUP.sha256_text(BOOT_ARGS), "prepared_boot": OTHER_BOOT}
+        for mode in ("auto", "explicit"):
+            with self.subTest(mode=mode):
+                io = FakeIO(boot_args=BOOT_ARGS, dt_hidpi="1")
+                result, _ = self.run_startup(io, hidpi=mode, sealed_contract=sealed)
+                self.assertEqual("started", result["status"], result)
+                self.assertEqual("options-only", result["observations"]["hidpi"])
+                self.assertGreaterEqual(io.bringup_calls, 1)
+
+    def test_resealed_options_only_still_refuses_every_unproven_case(self):
+        sealed = {"boot_args_sha256": STARTUP.sha256_text(BOOT_ARGS), "prepared_boot": OTHER_BOOT}
+        cases = [
+            ("unsealed-auto", FakeIO(boot_args=BOOT_ARGS, dt_hidpi="1"),
+             {"hidpi": "auto"}, "stale-hidpi-contract"),
+            ("unsealed-explicit", FakeIO(boot_args=BOOT_ARGS, dt_hidpi="1"),
+             {"hidpi": "explicit"}, "stale-hidpi-contract"),
+            ("mismatched-digest", FakeIO(boot_args=BOOT_ARGS, dt_hidpi="1"),
+             {"hidpi": "auto", "sealed_contract": dict(
+                 sealed, boot_args_sha256=STARTUP.sha256_text(BOOT_ARGS_EXPLICIT))},
+             "hidpi-contract-digest-mismatch"),
+            ("same-boot", FakeIO(boot_args=BOOT_ARGS, dt_hidpi="1"),
+             {"hidpi": "auto", "sealed_contract": dict(sealed, prepared_boot=BOOT)},
+             "hidpi-contract-same-boot"),
+            ("wrong-desktop-mode", FakeIO(boot_args=BOOT_ARGS, dt_hidpi="1"),
+             {"hidpi": "off", "sealed_contract": sealed}, "hidpi-unexpected"),
+            ("explicit-without-arg", FakeIO(boot_args=BOOT_ARGS, dt_hidpi=None),
+             {"hidpi": "explicit"}, "hidpi-missing-explicit-boot-arg"),
+        ]
+        for name, fake, overrides, reason in cases:
+            with self.subTest(case=name):
+                result, _ = self.run_startup(fake, **overrides)
+                self.assertEqual(reason, result["reason"], result)
+        # An unreadable boot-args read (nvram failed) must not be admitted by a digest of the empty string.
+        empty = {"boot_args_sha256": STARTUP.sha256_text(""), "prepared_boot": OTHER_BOOT}
+        result, _ = self.run_startup(FakeIO(boot_args="", dt_hidpi="1"), hidpi="auto",
+                                     sealed_contract=empty)
+        self.assertEqual("hidpi-input-unreadable", result["reason"])
+
+    def test_staged_trial_config_admits_the_resealed_options_only_boot(self):
+        # The trial config the package actually installs (expect_build 36, hidpi explicit) plus the
+        # owner-supplied reseal for this options-only boot: the real Startup path must start.
+        spec = importlib.util.spec_from_file_location("v2_startup_stage_for_hidpi",
+                                                      ROOT / "tools/v2_startup_stage.py")
+        stage = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = stage
+        spec.loader.exec_module(stage)
+        sealed = {"boot_args_sha256": STARTUP.sha256_text(BOOT_ARGS), "prepared_boot": OTHER_BOOT}
+        journal = self.journal()
+        config = STARTUP.normalize_config(dict(
+            stage.startup_config(36), journal=str(journal),
+            phxboot_off=str(self.tmp / "phxboot-off"), poll_s=1.0, sealed_contract=sealed,
+            timeouts={"service_s": 5, "sysctl_s": 5, "bringup_s": 5, "pm_s": 5, "claim_s": 5}))
+        self.assertEqual("explicit", config["hidpi"])
+        self.assertEqual(36, config["expect_build"])
+        io = FakeIO(boot_args=BOOT_ARGS, dt_hidpi="1")
+        clock = FakeClock()
+        result = STARTUP.Startup(config, STARTUP.BootJournal(str(journal)), io,
+                                 clock=clock, sleep=clock.sleep).run()
+        self.assertEqual("started", result["status"], result)
+        self.assertEqual("options-only", result["observations"]["hidpi"])
+        self.assertGreaterEqual(io.bringup_calls, 1)
+
     # -- read-only observe and config strictness ---------------------------------------------------------------------
     def test_observe_is_read_only(self):
         journal = self.journal()

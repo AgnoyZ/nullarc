@@ -15,8 +15,12 @@ missing/relative references, unreadable, non-regular, dangling symlink) now fail
 falling back to `state==1`, and the cutover persistently disables the old `RunAtLoad` startup labels
 (`local.phxboot` and the guardian that shares its private runner) in launchd's override store before a
 cold boot, stages the new jobs to the next boot without bootstrapping them, and restores the owner's
-config and enable states on rollback. Nothing here was installed, loaded, run on the GPU, or written to
-EFI/NVRAM/launchd during the offline work.
+config and enable states on rollback. A fourth pass made the documented resealed-contract alternative
+actually work for the live options-only boot (`/options phxfb-hidpi=1`, no `phxfbhires`): a supplied
+`sealed_contract` that matches this boot's args and names an earlier preparation boot now admits
+options-only, while unsealed, mismatched, same-boot, wrong-desktop-mode and unreadable-input cases stay
+refused; the cutover backup/rollback also accounts for the gate file. Nothing here was installed,
+loaded, run on the GPU, or written to EFI/NVRAM/launchd during the offline work.
 
 ## Why
 
@@ -97,19 +101,23 @@ The startup tool classifies what it observes:
 | observed | classification | action |
 | --- | --- | --- |
 | `phxfbhires` boot-arg present | `explicit` / `explicit+options` (new candidate) | accepted when the explicit configuration asks for it |
-| only `/options phxfb-hidpi = 1` | `options-only` (old sealed-contract shape) | **refused**: `stale-hidpi-contract`; reseal or move to the boot-arg |
+| only `/options phxfb-hidpi = 1` | `options-only` (old sealed-contract shape) | **refused** (`stale-hidpi-contract`) unless intentionally resealed: a `sealed_contract` whose digest matches THIS boot and whose `prepared_boot` is an earlier boot admits it |
 | neither | `off` | accepted only when HiDPI is configured off |
-| sealed contract supplied | digest + next-boot check | refused with `hidpi-contract-digest-mismatch` or `hidpi-contract-same-boot` |
+| sealed contract supplied | digest + next-boot check | refused with `hidpi-contract-digest-mismatch` or `hidpi-contract-same-boot`; an options-only boot with unreadable boot-args is `hidpi-input-unreadable` |
 
-The tool never edits boot-args or NVRAM. Two owner decisions are possible and stay explicit:
+The live ThinkBook boot is options-only (`/options phxfb-hidpi = 1`, no `phxfbhires`), so it is refused
+until one of the two owner decisions below is made. The tool never edits boot-args or NVRAM.
 
 * **New candidate:** add `phxfbhires` to the boot-args, set `"hidpi": "explicit"` in the startup config;
-* **Resealed contract:** regenerate the owner-private contract for the current boot-args digest and the
-  preparation boot session, pass it as `sealed_contract` (`boot_args_sha256`, `prepared_boot`) and use
-  `"hidpi": "auto"`. Sealing follows the existing next-trial semantics: `prepared_boot` is the boot the
-  contract was prepared in, and startup requires `boot != prepared_boot` (the boot session id after a
-  reboot cannot be known when the contract is sealed). It retains the boot-args digest check, wrong-boot
-  refusal and the boot-journal anti-reentry.
+* **Resealed contract (supported for the options-only boot without changing boot-args):** regenerate the
+  owner-private contract for the current boot-args digest and the preparation boot session, pass it as
+  `sealed_contract` (`boot_args_sha256`, `prepared_boot`) and use `"hidpi": "auto"` (or `"explicit"`;
+  both are HiDPI-on modes). Sealing follows the existing next-trial semantics: `prepared_boot` is the
+  boot the contract was prepared in, and startup requires `boot != prepared_boot` (the boot session id
+  after a reboot cannot be known when the contract is sealed). `check_hidpi` admits options-only only
+  after BOTH the digest and the different-prepared-boot checks pass; an unsealed, mismatched, same-boot,
+  wrong-desktop-mode (`hidpi: "off"`) or unreadable-boot-args observation is still refused. It retains
+  the boot-journal anti-reentry.
 
 Supervised means: the runner is invoked by the owner-installed launch job (template in the staged package),
 not by a logged-in user; it refuses to act without an explicit config, and it requires root for an action
@@ -273,13 +281,14 @@ defaults, and the pseudo-environment tests use this key to run the real runner a
   the launchd side of the trial. `backup` records every old startup label's enable/disable and loaded
   state (the old supervisor plus any job whose `ProgramArguments` name the same private python runner,
   which is how the live `local.nullarc.build34-startup-admission` guardian is found), its plist, the
-  power-tune script and the owner's power-tune config. `prepare` persistently disables and boots out the
+  power-tune script, the owner's power-tune config and any pre-existing `pm-gate.conf`. `prepare` persistently disables and boots out the
   old labels (`launchctl disable`, because their plists are `RunAtLoad=true` and a plain `bootout` is
   undone by the next cold boot), installs the v2 plist and power-tune files, and persistently enables
   only `local.phxv2startup` and `local.nullarc.phx-power-tune` for the next boot: it never calls
   `launchctl bootstrap`, starts no daemon and writes no sysctl. `rollback` disables and boots out the new
-  startup label before any reboot, then restores the backed-up plists, power-tune script and owner config
-  byte-for-byte and every original enable/disable state; it deliberately does not run
+  startup label before any reboot, then restores the backed-up plists, power-tune script, owner config
+  and gate file (or removes a gate that did not exist) byte-for-byte and every original enable/disable
+  state; it deliberately does not run
   `phx-power-tune/uninstall.sh`, which deletes the live PM config. `verify` checks the prepared or
   rolled-back state and prints the explicit backout criteria listed in the install map. The offline test
   simulates two cold boots with a fake launchctl and asserts that the new labels start in the first and
@@ -290,7 +299,7 @@ defaults, and the pseudo-environment tests use this key to run the real runner a
 ```
 make test-core                      # 18 core tests, ASan+UBSan (includes test_fault_capture, test_watchdog)
 make test-core-tsan                 # 6 TSan tests, including tsan_fault_churn (publication race)
-python3 -B tests/test_phx_v2_startup.py -v          # 73 tests: desktop/claim window, PM gate, boot-state, LiveIO
+python3 -B tests/test_phx_v2_startup.py -v          # 76 tests: desktop/claim window, PM gate, boot-state, LiveIO, resealed options-only
 python3 -B tests/test_v2_startup_stage.py -v        # configs, install map, cutover contract, power-tune gate, package
 python3 -B tests/test_v2_startup_cutover.py -v      # 6 tests: two cold boots, fake launchctl, original config restored
 make test-phx-power-tune                            # 40 tests: the real daemon entry point, installer, stage mode and gate
@@ -321,31 +330,48 @@ to run, supervised, on a cold boot; nothing in this repository performs it.
 2. **Control reproduction** (Live-Verified Baseline Rule): build the baseline `8b43eba` v2 kext with the same
    reviewed SDK in a clean worktree and confirm it reproduces the live binary/UUID before installing the
    candidate; then install only the isolated delta (this branch's kext).
-3. **Install the staged package** into the owner-private pre-login location `/Users/Shared/phx-v2`
-   following `install-map.json` (root 0700; `HOME` for the protected scripts is that root). The trial
-   install uses `startup-config.trial.json` (`expect_build: 36`); the stable build 34 entry keeps
-   `startup-config.build34.json`. Both use `hidpi: "explicit"` with `phxfbhires` in the boot-args **or** a
-   `sealed_contract` prepared in an EARLIER boot for the current boot-args digest. Follow the install
-   map's `activation_order`: install every `files` entry (including `startup/v2_startup_cutover.py`) and
-   `power-tune/pm-gate.conf` (pointing at the config in use), then run
-   `sudo python3 /Users/Shared/phx-v2/startup/v2_startup_cutover.py backup --backup <new dir>`,
-   `prepare --backup <dir> --package <delivery package>`, and
+3. **Install the staged files and cut over launchd** into the owner-private pre-login location
+   `/Users/Shared/phx-v2`, following `install-map.json` (root 0700; `HOME` for the protected scripts is
+   that root). The trial install uses `startup-config.trial.json` (`expect_build: 36`); the stable build 34
+   entry keeps `startup-config.build34.json`. Both are HiDPI-on: add `phxfbhires` to the boot-args and keep
+   `hidpi: "explicit"`, **or** keep this machine's options-only boot unchanged and pass a
+   `sealed_contract` prepared in an EARLIER boot for the current boot-args digest (supported in both
+   `"explicit"` and `"auto"`; the runner admits options-only only after the digest and different-prepared-
+   boot checks pass). Follow the install map's `activation_order` in this order and do not reorder:
+   install every `files` entry (including `startup/v2_startup_cutover.py`) but **do NOT install
+   `power_tune.files` or `power-tune/pm-gate.conf` yet** — they are installed by `prepare` after the
+   backup so a pre-existing gate is captured first. Then run
+   `sudo python3 /Users/Shared/phx-v2/startup/v2_startup_cutover.py backup --backup <new dir>` (records
+   every old startup label's enable/loaded state, its plist, the power-tune script, the owner's config and
+   any pre-existing `pm-gate.conf`), then
+   `prepare --backup <dir> --package <delivery package>`, then
    `verify --backup <dir> --phase prepared`. `prepare` persistently disables `local.phxboot` and every job
    that shares its private runner (the live `local.nullarc.build34-startup-admission` guardian), boots out
-   any loaded copy, stages the v2 plist and power-tune files, and enables only `local.phxv2startup` and
-   `local.nullarc.phx-power-tune` for the next boot. It never calls `launchctl bootstrap` and writes no
-   sysctl: nothing starts on the old kernel or the current desktop. Do not run
-   `power-tune/install.sh` without `--stage` during the cutover; its default bootstraps the daemon now.
-   The power-tune daemon reads the gate file when it starts at the next boot (the original `state==1`
-   gate is kept only when the gate path is definitely absent; an existing-but-unusable gate skips GPU PM).
+   any loaded copy, stages the v2 plist and power-tune files including the package gate, and enables only
+   `local.phxv2startup` and `local.nullarc.phx-power-tune` for the next boot. It never calls
+   `launchctl bootstrap` and writes no sysctl: nothing starts on the old kernel or the current desktop.
+   Do not run `power-tune/install.sh` without `--stage` during the cutover; its default bootstraps the
+   daemon now. The power-tune daemon reads the gate file when it starts at the next boot (the original
+   `state==1` gate is kept only when the gate path is definitely absent; an existing-but-unusable gate
+   skips GPU PM). **Recovery if prepare (or the file install) exits partway: do NOT reboot.** Run
+   `rollback --backup <dir>` first — it restores the backed-up plists, script, config and gate bytes and
+   the original enable states — then fix the failing step and run `backup` (fresh) and `prepare` again.
    This delivery supports the firmware desktop only: if `ioreg -rc PhxAMDFB -d0` shows PhxAMDFB, stop —
    the candidate refuses M2 and the existing supervised `phxboot.sh` path owns it.
-4. **Cold boot.** The job runs once. Expected in `/var/log/phxv2startup.log` (JSON): phases service →
+4. **Replace the candidate kext and read it back cold, before rebooting.** With the full EFI backup from
+   step 1 in hand, replace `OC/Kexts/PhxBringup.kext` with the package kext, then read the file back
+   (not the running kext) and require all of: binary SHA-256
+   `961f34561fff48778fcb2a210ceda66a4ed6f9a5dc82a9a15d535f8912e728fa`, Info.plist
+   `05d17cf6d755730497021298d4f57153066d4d64228fdcf28e358b61a82375a5`, `xcrun dwarfdump --uuid` =
+   `449631D4-A524-375E-8957-D40671EC73DA`, and `codesign --verify --deep --strict` on the bundle. A
+   mismatch means stop and restore the EFI backup; do not boot the candidate. The running baseline UUID
+   stays `701B7D47-69B9-35C5-BC47-F36AA7287DBB` until this replacement takes effect at the reboot.
+5. **Cold boot.** The job runs once. Expected in `/var/log/phxv2startup.log` (JSON): phases service →
    sysctls registered → hidpi → desktop (`firmware IONDRVFramebuffer`) → queues → pm (`DPM 800..2700`) →
    claim window → claim verified; `pm_before` shows `state=1, dpm 0..0` with valid temperature/power;
    journal outcome `started`. An M2 boot instead records `m2-panel-open` / `m2-hold-released` /
    `m2-hold-unknown` / `m2-supervised-path` and performs no bring-up or claim.
-5. **Verify** (read-only): `ioreg -l -n PhxBringup -r | grep phx-startup` shows service+compute+gfx+PM+claimed;
+6. **Verify** (read-only): `ioreg -l -n PhxBringup -r | grep phx-startup` shows service+compute+gfx+PM+claimed;
    `sysctl debug.phx_pm_state/dpm_min/dpm_max` = 1 / 800 / 2700;
    `sysctl debug.phx_wait_timeouts` is readable and 0; `ioreg -rc NMXAccel -d0` present before login;
    `debug.phx_hang_kills = debug.phx_soft_resets = 0`; `phxctl fault` reports `valid: 0`. Confirm
@@ -353,12 +379,13 @@ to run, supervised, on a cold boot; nothing in this repository performs it.
    both queues and the PM bit) before `/var/log/phx-power-tune.log` shows `v2 gate: pm-ready` and
    `GPU PM OK`; a missing contract, `state=1` with `DPM 0..0`, or a failed startup leaves GPU PM
    skipped while CPPC still applies.
-6. **Existing offscreen check**: rerun the accepted `vkprobe` (256/256 readback, fence signalled) and the
+7. **Existing offscreen check**: rerun the accepted `vkprobe` (256/256 readback, fence signalled) and the
    256 MiB High-UMA alloc/free with no fault/fallback.
 
 Failure criteria and rollback:
 
-* identity/geometry/ABI mismatch, stale HiDPI contract, `debug.phx_wait_timeouts` not registered after
+* identity/geometry/ABI mismatch, stale HiDPI contract (or unreadable boot-args on an options-only boot,
+  `hidpi-input-unreadable`), `debug.phx_wait_timeouts` not registered after
   HELLO, partial/lost/disappeared queue contract, an active accelerator without a contract, PM never
   reaching a valid DPM range, a missed (`claim-window-missed`) or unreadable (`claim-window-unknown`)
   window, `phxboot-off` present, claim refused by selector 113, any fault bit, or any M2 refusal
@@ -371,11 +398,14 @@ Failure criteria and rollback:
   non-regular file, dangling symlink) also skips GPU PM; only a definitely absent gate path keeps the
   legacy `state==1` gate.
 * after a failed claim: do not retry in the same boot (kernel CAS once per boot); verify and reboot.
-* to remove the candidate: follow the install map's `rollback_order`. **Before the reboot**, run
+* to remove the candidate — or whenever `prepare`/the file install exited partway — follow the install
+  map's `rollback_order`. **Before the reboot**, run
   `sudo python3 /Users/Shared/phx-v2/startup/v2_startup_cutover.py rollback --backup <dir>`: it
   persistently disables and boots out `local.phxv2startup`, restores the backed-up plists, power-tune
-  script and owner config byte-for-byte, and restores every original enable/disable state (including the
-  old `local.phxboot` supervisor and its guardian). Do **not** run `uninstall.sh --revert-runtime` here:
+  script, owner config and any pre-existing `pm-gate.conf` byte-for-byte (a gate that did not exist at
+  backup is removed), and restores every original enable/disable state (including the old `local.phxboot`
+  supervisor and its guardian). Never reboot into a half-cutover state. Do **not** run
+  `uninstall.sh --revert-runtime` here:
   it deletes the live PM config, and deletion is not restoration. `verify --phase rolledback` must pass
   (new label disabled, not loaded, all hashes match the backup), then restore the full EFI backup
   (`OC/Kexts/PhxBringup.kext` and the rest) and reboot. After reboot confirm the baseline UUID/build and
@@ -423,13 +453,16 @@ reused. The package is not installed and performed no hardware, EFI, NVRAM or la
 offline test, and the phx-power-tune kit (`power-tune/phx-power-tune.sh`, `install.sh`, `uninstall.sh`, its
 plist/config and test, plus the `power-tune/pm-gate.conf` gate that names this package's runner and trial
 config). The install map fixes the cutover: `v2_startup_cutover.py backup` records every old startup
-label's enable/disable state, its plist, the power-tune script and the owner's config; `prepare`
-persistently disables the old supervisor and the guardian that shares its private runner (`launchctl
-disable`, not a bootout that the next cold boot would undo), boots any loaded copy out, stages the new
-plist/files and enables only the new labels for the next boot without bootstrapping them;
-`verify --phase prepared` must pass before the reboot. Rollback runs `v2_startup_cutover.py rollback`
-before the reboot: the new label is disabled and booted out, the plists, power-tune script and owner
-config are restored byte-for-byte and the original enable states are restored — never `uninstall.sh`,
+label's enable/disable state, its plist, the power-tune script, the owner's config and any pre-existing
+gate file; `prepare` persistently disables the old supervisor and the guardian that shares its private
+runner (`launchctl disable`, not a bootout that the next cold boot would undo), boots any loaded copy
+out, stages the new plist/power files (including the package gate) and enables only the new labels for
+the next boot without bootstrapping them; `verify --phase prepared` must pass before the reboot, and a
+`prepare` that exits partway is recovered with `rollback --backup` first, never a reboot. The install map
+then replaces `OC/Kexts/PhxBringup.kext` and reads the binary SHA-256, Info.plist SHA-256, Mach-O UUID
+and codesign result back from the file BEFORE rebooting. Rollback runs `v2_startup_cutover.py rollback`
+before the reboot: the new label is disabled and booted out, the plists, power-tune script, owner config
+and gate are restored byte-for-byte and the original enable states are restored — never `uninstall.sh`,
 which deletes the live PM config — then the EFI backup is restored and the machine rebooted. The two
 startup jobs never run beside each other. Trial entry: `startup-config.trial.json` (`expect_build` 36);
 production entry: `startup-config.build34.json` (34).

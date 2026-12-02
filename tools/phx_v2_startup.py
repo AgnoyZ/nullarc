@@ -398,15 +398,19 @@ def check_hidpi(state, config, boot, boot_args):
     sealed = config["sealed_contract"]
     if mode == "off" and state != "off":
         raise StartupRefused("hidpi-unexpected", state)
-    if mode == "explicit":
-        if state in ("off",):
-            raise StartupRefused("hidpi-missing-explicit-boot-arg")
-        if state == "options-only":
+    if mode == "explicit" and state == "off":
+        raise StartupRefused("hidpi-missing-explicit-boot-arg")
+    if state == "options-only":
+        # The old shape is refused unless the owner intentionally resealed this boot's contract: a
+        # `sealed_contract` naming this boot-args digest and the EARLIER boot it was prepared in. The
+        # digest and next-boot checks below are the admission test; nothing else admits options-only.
+        if not isinstance(boot_args, str) or not boot_args.strip():
+            raise StartupRefused("hidpi-input-unreadable",
+                                 "boot-args are unreadable while /options phxfb-hidpi is set")
+        if sealed is None:
             raise StartupRefused("stale-hidpi-contract",
-                                 "/options phxfb-hidpi is set but the phxfbhires boot-arg is absent")
-    if mode == "auto" and state == "options-only":
-        raise StartupRefused("stale-hidpi-contract",
-                             "/options phxfb-hidpi is set but the phxfbhires boot-arg is absent")
+                                 "/options phxfb-hidpi is set but the phxfbhires boot-arg is absent; "
+                                 "reseal the contract for this boot or move to the boot-arg")
     if sealed is not None:
         actual = sha256_text(boot_args if isinstance(boot_args, str) else "")
         if actual != sealed["boot_args_sha256"]:

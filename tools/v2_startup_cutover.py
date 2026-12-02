@@ -7,8 +7,8 @@ The owner's old supervisor (`local.phxboot`) and every job that shares its priva
 and carry `RunAtLoad=true`, so `launchctl bootout` alone only affects the current domain: the next boot
 registers them again and they would run beside `local.phxv2startup`.  This tool therefore:
 
-  backup    records the original labels (enable/disable, loaded), their plists, the power-tune script
-            and the owner's power-tune config under one backup directory
+  backup    records the original labels (enable/disable, loaded), their plists, the power-tune script,
+            the owner's power-tune config and any pre-existing v2 gate file under one backup directory
   prepare   persistently DISABLES the old startup labels (and boots out any loaded copy), installs the
             new plists/files without bootstrapping, and persistently ENABLES only the new labels: the
             whole cutover is staged to the next boot, with no GPU or sysctl action now
@@ -42,6 +42,10 @@ POWER_LABEL = "local.nullarc.phx-power-tune"
 LAUNCHD_DIR = "/Library/LaunchDaemons"
 POWER_FILES = ("/Library/Application Support/Nullarc/phx-power-tune.sh",
                "/Library/Preferences/" + POWER_LABEL + ".conf")
+# The trial installs its own gate file. It is backed up and restored like the owner config, because a
+# pre-existing gate (an earlier package or a build-34 entry) must come back byte-for-byte on rollback.
+GATE_FILE = "/Users/Shared/phx-v2/startup/pm-gate.conf"
+BACKUP_FILES = POWER_FILES + (GATE_FILE,)
 DISABLED_RE = re.compile(r'^\s*"([^"]+)"\s*=>\s*(disabled|enabled)\s*$')
 V2_PLIST_TEMPLATE = "startup/local.phxv2startup.plist.example"
 
@@ -218,7 +222,7 @@ def cmd_backup(args):
         labels[label] = record
 
     files = {}
-    for path in POWER_FILES:
+    for path in BACKUP_FILES:
         source = under(args.root, path)
         record = {"path": path, "present": source.is_file()}
         if source.is_file():
@@ -317,14 +321,15 @@ def stage_package(package, root):
     return kept_config
 
 
-def gate_files_present(mapping, root):
-    """The private-root runner, config and gate must be installed before the cutover is staged."""
-    gate = under(root, mapping["power_tune"]["gate_file"])
+def runner_files_present(mapping, root):
+    """The private-root runner and config must be installed before the cutover.
+
+    The gate file is deliberately NOT required here: `backup` records any gate that already exists and
+    `prepare` stages the package's gate afterwards, so rollback can put a replaced gate back.
+    """
     tool = under(root, mapping["power_tune"]["gate_tool"])
     config = under(root, mapping["power_tune"]["gate_config"])
     missing = []
-    if not gate.is_file():
-        missing.append(str(gate))
     if not (tool.is_file() and os.access(tool, os.X_OK)):
         missing.append(str(tool))
     if not config.is_file():
@@ -346,7 +351,7 @@ def cmd_prepare(args):
     verify_backup_intact(manifest)
     verify_live_unchanged(manifest, args.root)
     # Refuse before changing anything if the package files were not installed into the private root.
-    gate_files_present(mapping, args.root)
+    runner_files_present(mapping, args.root)
     if not (package / V2_PLIST_TEMPLATE).is_file():
         raise CutoverError("package lacks %s" % V2_PLIST_TEMPLATE)
 
