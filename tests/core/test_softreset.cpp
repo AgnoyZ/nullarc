@@ -9,7 +9,9 @@
 //   6. wait(): a waiter on a lost ticket returns Faulted at once, without the GPU;
 //   7. softReset runs Ops::softReset with NO lock held (a leaf-lock deadlock is refused by the sim);
 //   8. softReset with nothing in flight is harmless: nothing lost, generation still moves;
-//   9. the scheduler keeps working across many resets.
+//   9. the scheduler keeps working across many resets;
+//  10. a DUAL-QUEUE reset records two ranges, so kLostHistory ranges cover fewer than kLostHistory resets: a
+//      ticket whose range was evicted is StaleHandle -- never Ok, even though its generation distance is small.
 #include "sched_fixture.h"
 
 using namespace phx;
@@ -112,6 +114,38 @@ int main() {
         CHECK_EQ(f.s.result(x), Status::Faulted);
         CHECK_EQ(f.s.result(y), Status::Ok);
         CHECK_EQ(f.h.resets, gen0 + 1 + sched::Scheduler::kLostHistory + 2);
+    }
+
+    // ---- 10. dual-queue resets fill the history twice as fast as the generation watermark can see ---------------
+    {
+        const uint32_t g0 = f.s.generation;
+        // 4 resets with both queues in flight = 8 ranges: the history is exactly full, nothing forgotten yet
+        sched::Ticket g[5]{}, c[5]{};
+        for (uint32_t r = 0; r < 5; r++) {
+            g[r] = f.submit(1, true, 1);
+            c[r] = f.submit(2, false, 1);
+            CHECK_EQ(f.s.softReset(), Status::Ok);
+            CHECK_EQ(f.s.result(g[r]), Status::Faulted);
+            CHECK_EQ(f.s.result(c[r]), Status::Faulted);
+            if (r == 3) {                                     // 8 ranges: full, but the oldest is still there
+                CHECK_EQ(f.s.result(g[0]), Status::Faulted);
+                CHECK_EQ(f.s.result(c[0]), Status::Faulted);
+            }
+        }
+        CHECK_EQ(f.s.generation, g0 + 5);
+        // The 5th dual-queue reset evicted BOTH ranges of generation g0. That ticket is only 5 generations old --
+        // under kLostHistory, so the generation watermark alone calls it "recent" -- and the reset moved its
+        // queue's fence to the newest sequence, so the fence alone calls it "finished". It must be StaleHandle.
+        CHECK(g0 + 5 - g[0].generation < sched::Scheduler::kLostHistory);
+        CHECK_EQ(f.s.result(g[0]), Status::StaleHandle);
+        CHECK_EQ(f.s.result(c[0]), Status::StaleHandle);
+        // the most recent dual-queue reset is still remembered, on both queues
+        CHECK_EQ(f.s.result(g[4]), Status::Faulted);
+        CHECK_EQ(f.s.result(c[4]), Status::Faulted);
+        // ... and the scheduler is still usable
+        const sched::Ticket n = f.submit(1, true, 1);
+        f.finish(1, n.seq); f.retire();
+        CHECK_EQ(f.s.result(n), Status::Ok);
     }
 
     // ---- 8. a reset with nothing in flight ---------------------------------------------------------------------

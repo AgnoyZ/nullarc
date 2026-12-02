@@ -19,7 +19,8 @@ Status Scheduler::init(phx_os_ctx *ctx, const Aperture *ap, uint64_t mc, phx_os_
     os = ctx; aper = ap; gpuLock = lock; lender = l; ops = o; mcBase = mc;
     for (uint32_t i = 0; i < kQueues; i++) clearQueue(q[i]);
     for (uint32_t i = 0; i < kLostHistory; i++) lost[i] = Lost{};
-    lostCount = 0; __atomic_store_n(&generation, 0u, __ATOMIC_RELEASE);
+    lostCount = 0; lostEvicted = false; lostEvictedGen = 0;
+    __atomic_store_n(&generation, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&gSeq, 0ull, __ATOMIC_RELAXED);
     __atomic_store_n(&gNext, 0ull, __ATOMIC_RELAXED);
     __atomic_store_n(&lastRetired, 0ull, __ATOMIC_RELAXED);

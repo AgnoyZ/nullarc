@@ -133,6 +133,9 @@ struct Scheduler {
         uint32_t generation;   // the generation BEFORE the reset, i.e. the one the tickets carry
     };
     static constexpr uint32_t kLostHistory = 8;
+    // A reset with both queues in flight records TWO ranges (one per queue), so kLostHistory ranges cover fewer
+    // than kLostHistory resets: a ticket can be older than what is remembered while its generation distance still
+    // looks recent. What was evicted is therefore tracked by generation, not inferred from the count.
 
     phx_os_ctx    *os     = nullptr;
     const Aperture *aper  = nullptr;
@@ -152,8 +155,11 @@ struct Scheduler {
     volatile int32_t softResets;        // = debug.phx_soft_resets
     volatile int32_t lostSubmits;       // submissions dropped by soft resets
 
-    Lost     lost[kLostHistory]{};      // the last kLostHistory resets, oldest first
+    Lost     lost[kLostHistory]{};      // the last kLostHistory RANGES (a dual-queue reset records two), oldest first
     uint32_t lostCount = 0;            // how many of them are valid
+    bool     lostEvicted = false;      // has any range been forgotten yet
+    uint32_t lostEvictedGen = 0;       // the newest generation whose range was forgotten: a ticket at or below
+                                       // it is unknown (StaleHandle), never Ok
     volatile uint32_t generation;      // +1 at every soft reset (what a Ticket carries); atomic: result() reads it unlocked
 
     Status init(phx_os_ctx *ctx, const Aperture *aperture, uint64_t mcBase, phx_os_mutex *gpuLock,
@@ -174,8 +180,9 @@ struct Scheduler {
     // its arrays disagree, or the submission cannot fit the ring) / Busy (no ring space or no VMID in time).
     Status submit(uint32_t ctx, bool gfx, const uint64_t *ibVa, const uint32_t *ibDw, uint32_t n, Ticket *out, int32_t pid);
     // How a submission ended. Ok: finished. Busy: still running. Faulted: dropped by a soft reset, it never
-    // finished. StaleHandle: the ticket is older than the remembered resets (kLostHistory ago): unknown, and
-    // reported as such rather than guessed.
+    // finished. StaleHandle: the ticket is older than the remembered ranges (kLostHistory ago, or its range was
+    // evicted): unknown, and reported as such rather than guessed. Takes gpuLock on that cold path only; a caller
+    // holding gpuLock must not call it.
     Status result(const Ticket &t) const;
     // Polls result() until it is not Busy or `timeoutNs` passes (0: forever). Never under a mutex: it sleeps.
     Status wait(const Ticket &t, uint64_t timeoutNs);
@@ -189,8 +196,8 @@ struct Scheduler {
 
     // ---- the watchdog ---------------------------------------------------------------------------------------------
     // The live hangCheck's two stages, then one more. Call about every 500 ms with a monotonic nanosecond time.
-    // A queue whose fence has not moved for hangMs has the waves of its oldest submission's VMID killed; half
-    // as long later, still stuck, every wave; a full hangMs after that, still stuck, the queues are soft-reset
+    // A queue whose fence has not moved for hangMs has the waves of its oldest submission's VMID killed; a full
+    // hangMs later, still stuck, every wave; a full hangMs after THAT, still stuck, the queues are soft-reset
     // (stage 3 is what the pinned driver lacks: there, a queue the kills do not free stays wedged).
     void tick(uint64_t nowNs);
 

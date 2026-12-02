@@ -705,9 +705,19 @@ int main() {
         b.core.s.tick(phx_os_time_ns(g_os));                              // stage 2
         CHECK_EQ(b.core.h.kills.size(), kills0 + 2);
         CHECK_EQ(b.core.h.resets, 0u);
-        // stage 2 does not restart the clock (the pinned rule), and stage 3 asks for limit / 2 since the LAST
-        // restart -- which the stage-2 tick already satisfies. So it is the very next tick: a second reset
-        // attempt at once if the kill-all did not free the queue, not another 100 ms of a hung GPU.
+        // Stage 2 DOES restart the clock (unlike the pinned slice, which has no third stage to reach): stage 3
+        // comes a full limit after the kill-all, so the kill gets a real recovery window instead of the reset
+        // firing on the very next tick with dt == 0. (The kills cost simulated time, so measure from the clock
+        // stage 2 itself recorded, as section 5 does.)
+        b.core.s.tick(phx_os_time_ns(g_os));
+        CHECK_EQ(b.core.h.resets, 0u);                                    // dt == 0 after the kill-all: nothing
+        const uint64_t prog2 = b.core.s.q[1].lastProgress;
+        while (phx_os_time_ns(g_os) + 1000000ull - prog2 < 100000000ull) {  // 1 ms short of the limit
+            phx_os_sim_advance(g_os, 1000000);
+            b.core.s.tick(phx_os_time_ns(g_os));
+            CHECK_EQ(b.core.h.resets, 0u);                                // still nothing: the window is real
+        }
+        phx_os_sim_advance(g_os, 2000000);
         b.core.s.tick(phx_os_time_ns(g_os));
         CHECK_EQ(b.core.h.resets, 1u);
         CHECK_EQ(b.core.h.lost.size(), 2u);

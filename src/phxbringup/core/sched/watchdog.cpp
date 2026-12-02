@@ -2,9 +2,11 @@
 // sched/watchdog.cpp — the hang watchdog: the live hangCheck's two stages, then a third.
 //
 // Stage 1  the fence has not moved for hangMs: kill the waves of the oldest unfinished submission's VMID.
-// Stage 2  half as long later, still stuck: kill every wave.
-// Stage 3  half as long later again, still stuck: softReset() -- the work is not coming back, so the queue is
-//          restarted instead of being left wedged. This is the stage the pinned driver lacks.
+// Stage 2  a full hangMs later, still stuck: kill every wave. (The pinned hangCheck fires it a full limit after
+//          stage 1, not half -- its outer gate runs first, and stage 1 moved lastProgress.)
+// Stage 3  a full hangMs after the kill-all, still stuck: softReset() -- the work is not coming back, so the
+//          queue is restarted instead of being left wedged. This is the stage the pinned driver lacks; the
+//          kill-all is given a full limit to free the queue before the reset takes it away.
 //
 // killWaves runs with gpuLock NOT held (it takes the RLC lock, a leaf): as the pinned code does, the history is
 // inspected under the lock and copied out, and the kill / reset happen after the unlock.
@@ -59,15 +61,17 @@ void Scheduler::tick(uint64_t nowNs) {
                 c.killedAll = false;
                 c.lastProgress = nowNs;
             } else if (!c.killedAll) {
-                // the live rule: half the limit after the first kill did not free the queue
-                if (nowNs - c.lastProgress < limit / 2) continue;
+                // the live rule: a full limit after the first kill did not free the queue (the outer gate above
+                // is what enforces the full limit; the pinned branch's `>= limit / 2` is subsumed by it)
                 act[k].stage = 2;
                 act[k].seq = histLoad(&c.fseq[oldest]);
                 c.killedAll = true;
-            } else if (nowNs - c.lastProgress >= limit / 2) {
-                // stage 3: every wave was killed half the limit ago and the fence has still not moved. The
-                // clock is NOT restarted here: if the reset does not free the queue, the next tick resets again
-                // rather than waiting another limit.
+                // The kill-all gets its own full limit before the queue is taken away: without this the reset
+                // fires on the very next tick (dt == 0) and the kill is never given a chance to work.
+                c.lastProgress = nowNs;
+            } else {
+                // stage 3: every wave was killed a full limit ago and the fence still has not moved. The clock
+                // is NOT restarted here: if the reset does not free the queue, the next tick resets again.
                 act[k].stage = 3;
                 act[k].seq = histLoad(&c.fseq[oldest]);
             }
