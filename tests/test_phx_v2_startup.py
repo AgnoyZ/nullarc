@@ -273,6 +273,8 @@ class StartupTest(unittest.TestCase):
         self.assertEqual(1, io.bringup_calls)
         self.assertEqual(0, io.claim_calls)            # never publish an accelerator without a PM policy
         self.assertEqual("failed", self.journal_record(journal)["outcome"])
+        # The refusal belongs to the PM phase, not to the last phase that completed (queues).
+        self.assertEqual("pm", self.journal_record(journal)["phase"])
         self.assertEqual([], result["rollback"]["changes_by_tool"])
 
     def test_pm_range_is_not_enough_without_adoption(self):
@@ -425,6 +427,8 @@ class StartupTest(unittest.TestCase):
         self.assertEqual("claim-window-missed", result["reason"])
         self.assertEqual(0, io.claim_calls)
         self.assertEqual("failed", self.journal_record(journal)["outcome"])
+        # A missed claim window is a claim failure, not a PM failure (PM was the last phase that completed).
+        self.assertEqual("claim", self.journal_record(journal)["phase"])
 
     def test_logged_in_desktop_is_not_the_claim_window(self):
         io = FakeIO(claim_window="busy")

@@ -586,7 +586,11 @@ class Startup:
             raise StartupRefused("gpu-fault", self._fault_detail())
 
     # -- phases
+    # `self.phase` names the phase a refusal happened IN, not the last phase that completed: the journal
+    # and `--boot-state` must attribute a failure to the step that refused (a missed claim window is a
+    # claim failure even though PM was the last successful step).
     def _identity(self):
+        self.phase = "service"
         service = self._poll("service", self.io.service, lambda v: isinstance(v, dict),
                              self.config["timeouts"]["service_s"])
         build = service.get("build")
@@ -614,6 +618,7 @@ class Startup:
 
     def _sysctls(self):
         """The HELLO/QUERYINFO in _identity opened the first user client, which is what registers the table."""
+        self.phase = "sysctls"
         if self.observed["service"]["build"] != 36:
             self._step("sysctls", "legacy-not-required")
             return
@@ -635,6 +640,7 @@ class Startup:
             self._sleep_until(started, timeout)
 
     def _hidpi(self, boot):
+        self.phase = "hidpi"
         boot_args = self.io.boot_args()
         state = check_hidpi(hidpi_state(boot_args, self.io.dt_hidpi()), self.config, boot, boot_args)
         self.observed["hidpi"] = state
@@ -651,6 +657,7 @@ class Startup:
         not readable yet is retried briefly and then left to the claim window, which never treats an unknown
         observation as a window.
         """
+        self.phase = "desktop"
         started = self.clock()
         timeout = self.config["timeouts"]["claim_s"]
         while True:
@@ -711,6 +718,7 @@ class Startup:
         return pm.get("state") == 1 and lo > 0 and hi > lo
 
     def _queues(self, bits):
+        self.phase = "queues"
         if bits is not None and bits & STARTUP_QUEUES:
             if (bits & STARTUP_QUEUES) != STARTUP_QUEUES:
                 # One queue adopted and the other not: re-running bring-up would reinitialize the active ring.
@@ -755,6 +763,7 @@ class Startup:
         return after, "contract-bits"
 
     def _pm(self, bits):
+        self.phase = "pm"
         if self.observed["service"]["build"] == 34:
             pm = self.io.pm()                         # advisory only: the stable entry has no v2 PM sysctls
             self._record_early(pm)
@@ -830,6 +839,7 @@ class Startup:
         return True
 
     def _claim(self, bits):
+        self.phase = "claim"
         if not self.config["claim"]:
             self._step("claim", "not-requested")
             return "ready-unclaimed", bits
