@@ -242,6 +242,13 @@ struct Scheduler {
     // evicted): unknown, and reported as such rather than guessed. Takes gpuLock on that cold path only; a caller
     // holding gpuLock must not call it.
     Status result(const Ticket &t) const;
+    // The same answer, but NEVER takes gpuLock: the caller may hold a RANK_NONE lock (the presentation fence
+    // does), and Gpu (2) under NONE would invert the lock order. Only the hot case -- a ticket whose generation
+    // is the live one -- is answered; a ticket from any other generation is StaleHandle without consulting the
+    // lost history (a reset bumps `generation` before it publishes the restarted rings, so a ticket that could
+    // have been lost can never read Ok here). Ok comes from the lock-free retired() watermark, which is exact
+    // for a ticket of the live generation that was actually submitted and is monotonic.
+    Status resultLockFree(const Ticket &t) const;
     // Polls result() until it is not Busy or `timeoutNs` passes (0: forever). Never under a mutex: it sleeps.
     Status wait(const Ticket &t, uint64_t timeoutNs);
 

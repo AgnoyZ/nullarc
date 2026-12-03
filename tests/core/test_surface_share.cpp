@@ -27,7 +27,7 @@ struct FakeMap : mm::GpuMapper {
     phx_os_ctx *os = nullptr;
     bool ready = true;
     uint64_t retired = 0;
-    struct Rec { uint32_t vmid; uint64_t va, off, size; phx_os_mem *mem; uint64_t phys; };
+    struct Rec { uint32_t vmid; uint64_t va, off, size; phx_os_mem *mem; uint64_t phys; bool writable; bool shared; };
     Rec recs[128];
     uint32_t n = 0;
     uint32_t unmapped = 0;
@@ -38,7 +38,14 @@ struct FakeMap : mm::GpuMapper {
     bool mapSys(uint32_t vmid, uint64_t va, phx_os_mem *m, uint64_t off, uint64_t size) override {
         struct phx_os_mem_info info{};
         if (!m || phx_os_mem_info(os, m, off, &info) != 0) return false;
-        if (n < 128) recs[n++] = Rec{vmid, va, off, size, m, info.phys};
+        if (n < 128) recs[n++] = Rec{vmid, va, off, size, m, info.phys, true, false};
+        return true;
+    }
+    bool mapShared(uint32_t vmid, uint64_t va, phx_os_mem *m, uint64_t off, uint64_t size,
+                   bool writable) override {
+        struct phx_os_mem_info info{};
+        if (!m || phx_os_mem_info(os, m, off, &info) != 0) return false;
+        if (n < 128) recs[n++] = Rec{vmid, va, off, size, m, info.phys, writable, true};
         return true;
     }
     bool mapUma(uint32_t, uint64_t, uint64_t, uint32_t, uint64_t, uint64_t, uint64_t, bool) override { return false; }
@@ -77,6 +84,15 @@ phx_os_mem *allocMem(phx_os_ctx *os, uint64_t bytes) {
     CHECK(phx_os_mem_alloc(os, PHX_OS_MEM_SYS_PAGES, bytes, 4096, &m) == 0);
     CHECK(m);
     return m;
+}
+
+// The shell gives the registry the IOSurface object it resolved, one retained reference per operation. Here the
+// "object" is a stable address and the callback counts how many references the registry gave back.
+struct FakeSurface { uint32_t id; };
+struct IdentityUser { uint32_t released = 0; };
+void releaseIdentity(void *user, void *identity) {
+    (void)identity;
+    static_cast<IdentityUser *>(user)->released++;
 }
 
 void checkSimClean(phx_os_ctx *os) {
@@ -130,61 +146,90 @@ void testLayout() {
 void testExportImport() {
     phx_os_ctx *os = makeOs();
     mm::SurfaceShare sh;
-    CHECK(sh.init(os, nullptr, 0x19001002ull) == Status::Ok);
+    IdentityUser ids;
+    CHECK(sh.init(os, nullptr, 0x19001002ull, &releaseIdentity, &ids) == Status::Ok);
 
+    FakeSurface surf{0x1111};
     const uint64_t len = bgra64().length;
     phx_os_mem *mem = allocMem(os, len);
     mm::SharedRef r1{};
     uint64_t c1 = 0;
-    CHECK(sh.exportBacking(0x1111, bgra64(), mem, mm::ShareRead | mm::ShareWrite, 100, &r1, &c1) == Status::Ok);
+    phx_os_mem *canon1 = nullptr;
+    CHECK(sh.exportBacking(0x1111, bgra64(), mem, mm::ShareRead | mm::ShareWrite, 100, &surf, &r1, &c1,
+                           &canon1) == Status::Ok);
     CHECK(r1.valid());
+    CHECK(canon1 == mem);          // the new entry's own backing is the canonical one
     CHECK(sh.cookieValid(c1, nullptr, nullptr));
 
-    // a repeated export with the same layout joins; the redundant mem is freed by the registry
+    // A second export (a second client's own lookup of the same IOSurface) joins. The registry hands back the
+    // FIRST export's backing -- the one it holds -- and releases both redundant objects the join made obsolete.
+    // The real EXPORT path must hand `canon2` to createShared; handing `mem2` would be a use-after-free.
     phx_os_mem *mem2 = allocMem(os, len);
     mm::SharedRef r2{};
     uint64_t c2 = 0;
-    CHECK(sh.exportBacking(0x1111, bgra64(), mem2, mm::ShareRead | mm::ShareWrite, 101, &r2, &c2) == Status::Ok);
+    phx_os_mem *canon2 = nullptr;
+    CHECK(sh.exportBacking(0x1111, bgra64(), mem2, mm::ShareRead | mm::ShareWrite, 101, &surf, &r2, &c2,
+                           &canon2) == Status::Ok);
     CHECK_EQ(r2.raw, r1.raw);
     CHECK_EQ(c2, c1);
+    CHECK(canon2 == mem);          // NOT mem2: the join's duplicate died inside the registry
     CHECK_EQ(sh.stats().live, 1u);
+    CHECK_EQ(ids.released, 1u);    // the join's redundant surface reference was given back
+    // the canonical object is still alive and resolvable (the duplicate was the one freed)
+    struct phx_os_mem_info ci{};
+    CHECK(phx_os_mem_info(os, canon2, 0, &ci) == 0);
 
     // a different layout on the same key is refused (the first exporter's geometry is authoritative)
     phx_os_mem *mem3 = allocMem(os, len);
     mm::SurfaceLayout other = bgra64(); other.pitch = 512; other.length = 32768;
-    mm::SharedRef bad{}; uint64_t badCookie = 0;
-    CHECK(sh.exportBacking(0x1111, other, mem3, mm::ShareRead, 102, &bad, &badCookie) == Status::BadArgument);
+    mm::SharedRef bad{}; uint64_t badCookie = 0; phx_os_mem *badCanon = nullptr;
+    CHECK(sh.exportBacking(0x1111, other, mem3, mm::ShareRead, 102, &surf, &bad, &badCookie, &badCanon) ==
+          Status::BadArgument);
     phx_os_mem_free(os, mem3);   // the caller keeps it on failure
     CHECK(sh.stats().refusedLayout >= 1);
 
+    // the same id resolving to a DIFFERENT IOSurface object never joins the old entry
+    FakeSurface impostor{0x1111};
+    phx_os_mem *mem5 = allocMem(os, len);
+    mm::SharedRef r5{}; uint64_t c5 = 0; phx_os_mem *canon5 = nullptr;
+    CHECK(sh.exportBacking(0x1111, bgra64(), mem5, mm::ShareRead, 102, &impostor, &r5, &c5, &canon5) ==
+          Status::BadArgument);
+    phx_os_mem_free(os, mem5);
+    CHECK(sh.stats().refusedIdentity >= 1);
+
     // permissions: a read-only grant refuses a write importer
+    FakeSurface surf2{0x2222};
     phx_os_mem *mem4 = allocMem(os, len);
-    mm::SharedRef r4{}; uint64_t c4 = 0;
-    CHECK(sh.exportBacking(0x2222, bgra64(), mem4, mm::ShareRead, 103, &r4, &c4) == Status::Ok);
+    mm::SharedRef r4{}; uint64_t c4 = 0; phx_os_mem *canon4 = nullptr;
+    CHECK(sh.exportBacking(0x2222, bgra64(), mem4, mm::ShareRead, 103, &surf2, &r4, &c4, &canon4) == Status::Ok);
     mm::SharedRef ir{}; phx_os_mem *im = nullptr; mm::SurfaceLayout il{};
-    CHECK(sh.importBacking(c4, 0x2222, 0, mm::ShareRead | mm::ShareWrite, 104, &ir, &im, &il) ==
+    CHECK(sh.importBacking(c4, 0x2222, 0, mm::ShareRead | mm::ShareWrite, 104, &surf2, &ir, &im, &il) ==
           Status::BadArgument);
     CHECK(sh.stats().refusedPerm >= 1);
 
     // wrong key via a valid cookie
-    CHECK(sh.importBacking(c4, 0x3333, 0, mm::ShareRead, 104, &ir, &im, &il) == Status::BadArgument);
-    CHECK(sh.importBacking(c4, 0x2222, 1, mm::ShareRead, 104, &ir, &im, &il) == Status::BadArgument);
+    CHECK(sh.importBacking(c4, 0x3333, 0, mm::ShareRead, 104, &surf2, &ir, &im, &il) == Status::BadArgument);
+    CHECK(sh.importBacking(c4, 0x2222, 1, mm::ShareRead, 104, &surf2, &ir, &im, &il) == Status::BadArgument);
+    // a different object for the right key is refused
+    CHECK(sh.importBacking(c4, 0x2222, 0, mm::ShareRead, 104, &impostor, &ir, &im, &il) == Status::BadArgument);
+    CHECK(sh.stats().refusedIdentity >= 2);
 
     // tampered cookie
-    CHECK(sh.importBacking(c4 ^ 1u, 0x2222, 0, mm::ShareRead, 104, &ir, &im, &il) == Status::StaleHandle);
+    CHECK(sh.importBacking(c4 ^ 1u, 0x2222, 0, mm::ShareRead, 104, &surf2, &ir, &im, &il) == Status::StaleHandle);
 
     // a valid import returns the SAME backing and layout
-    CHECK(sh.importBacking(c4, 0x2222, 0, mm::ShareRead, 104, &ir, &im, &il) == Status::Ok);
+    CHECK(sh.importBacking(c4, 0x2222, 0, mm::ShareRead, 104, &surf2, &ir, &im, &il) == Status::Ok);
     CHECK(im == mem4);
     CHECK(mm::layoutEqual(il, bgra64()));
 
-    // release every reference; the backing is freed exactly once at the end
+    // release every reference; each backing is freed exactly once at the end
     CHECK(sh.release(r1, 100) == Status::Ok);
     CHECK(sh.release(r2, 101) == Status::Ok);
     CHECK(sh.release(ir, 104) == Status::Ok);
     CHECK(sh.release(r4, 103) == Status::Ok);
     CHECK_EQ(sh.stats().live, 0u);
     CHECK_EQ(sh.stats().freed, 2u);
+    CHECK_EQ(ids.released, 3u);    // join + both entries
     // a stale reference is refused, never double-freed
     CHECK(sh.release(r1, 100) == Status::StaleHandle);
 
@@ -197,13 +242,15 @@ void testTwoClients() {
     phx_os_ctx *os = makeOs();
     FakeMap gpu; gpu.os = os;
     mm::SurfaceShare sh;
-    CHECK(sh.init(os, nullptr, 0x19001002ull) == Status::Ok);
+    IdentityUser ids;
+    CHECK(sh.init(os, nullptr, 0x19001002ull, &releaseIdentity, &ids) == Status::Ok);
 
     mm::BoTable a, b;
     CHECK(a.init(os, 0xA, nullptr, nullptr, &gpu, 1, mm::Budgets{}, nullptr, &sh) == Status::Ok);
     CHECK(b.init(os, 0xB, nullptr, nullptr, &gpu, 2, mm::Budgets{}, nullptr, &sh) == Status::Ok);
 
     const mm::SurfaceLayout L = bgra64();
+    FakeSurface surf{0x4242};
     phx_os_mem *mem = allocMem(os, L.length);
     struct phx_os_mem_info mi{};
     CHECK(phx_os_mem_info(os, mem, 0, &mi) == 0);
@@ -211,24 +258,27 @@ void testTwoClients() {
     CHECK(kva);
 
     // producer
-    mm::SharedRef ra{}; uint64_t cookie = 0;
-    CHECK(sh.exportBacking(0x4242, L, mem, mm::ShareRead | mm::ShareWrite, 200, &ra, &cookie) == Status::Ok);
+    mm::SharedRef ra{}; uint64_t cookie = 0; phx_os_mem *canonA = nullptr;
+    CHECK(sh.exportBacking(0x4242, L, mem, mm::ShareRead | mm::ShareWrite, 200, &surf, &ra, &cookie, &canonA) ==
+          Status::Ok);
+    CHECK(canonA == mem);
     mm::BoHandle ha{};
-    CHECK(a.createShared(ra, mem, L.length, &ha) == Status::Ok);
+    CHECK(a.createShared(ra, canonA, L.length, mm::ShareRead | mm::ShareWrite, 0x4242, 0, &ha) == Status::Ok);
     CHECK_EQ(a.stats().sharedBos, 1u);
     const uint64_t vaA = 0x100000;
     CHECK(a.map(mm::toUserspace(ha), vaA, 0, L.length, 0, mm::kVaOpMap) == Status::Ok);
 
     // consumer imports and maps into its own context at a different VA
     mm::SharedRef rb{}; phx_os_mem *memB = nullptr; mm::SurfaceLayout lb{};
-    CHECK(sh.importBacking(cookie, 0x4242, 0, mm::ShareRead, 300, &rb, &memB, &lb) == Status::Ok);
+    CHECK(sh.importBacking(cookie, 0x4242, 0, mm::ShareRead, 300, &surf, &rb, &memB, &lb) == Status::Ok);
     CHECK(memB == mem);
     mm::BoHandle hb{};
-    CHECK(b.createShared(rb, memB, lb.length, &hb) == Status::Ok);
+    CHECK(b.createShared(rb, memB, lb.length, mm::ShareRead, 0x4242, 0, &hb) == Status::Ok);
     const uint64_t vaB = 0x900000;
     CHECK(b.map(mm::toUserspace(hb), vaB, 0, lb.length, 0, mm::kVaOpMap) == Status::Ok);
 
-    // same object, same physical page, each in its own VMID
+    // same object, same physical page, each in its own VMID; the read-only importer's PTE is read-only, the
+    // producer's is writable, and neither is executable
     const FakeMap::Rec *ra_rec = gpu.at(vaA);
     const FakeMap::Rec *rb_rec = gpu.at(vaB);
     CHECK(ra_rec && rb_rec);
@@ -237,6 +287,21 @@ void testTwoClients() {
     CHECK_EQ(ra_rec->phys, rb_rec->phys);
     CHECK_EQ(ra_rec->vmid, 1u);
     CHECK_EQ(rb_rec->vmid, 2u);
+    CHECK(ra_rec->shared && rb_rec->shared);
+    CHECK(ra_rec->writable);
+    CHECK(!rb_rec->writable);
+
+    // a shared plane is data: an executable mapping is refused, and so is the ordinary BOFREE path
+    CHECK(b.map(mm::toUserspace(hb), 0xA00000, 0, lb.length, mm::kVmPageExecutable, mm::kVaOpMap) ==
+          Status::Unsupported);
+    CHECK(b.free(mm::toUserspace(hb), 0) == Status::Unsupported);
+    CHECK_EQ(b.stats().sharedBos, 1u);
+
+    // the selector-23 release path is the one that may drop it
+    CHECK_EQ(a.holdsSharedSurface(0x4242, 0, mm::ShareRead, nullptr), true);
+    CHECK_EQ(b.holdsSharedSurface(0x4242, 0, mm::ShareRead, nullptr), true);
+    CHECK_EQ(b.holdsSharedSurface(0x4242, 0, mm::ShareWrite, nullptr), false);
+    CHECK_EQ(a.holdsSharedSurface(0x4243, 0, mm::ShareRead, nullptr), false);
 
     // one frame written once is visible to both mappings (no copy: both resolve the same object/page)
     for (uint32_t i = 0; i < 64; i++) kva[i] = static_cast<uint8_t>(i * 3 + 1);
@@ -272,19 +337,25 @@ void testScanoutRef() {
     mm::BoTable a;
     CHECK(a.init(os, 0xA, nullptr, nullptr, &gpu, 1, mm::Budgets{}, nullptr, &sh) == Status::Ok);
 
+    FakeSurface surf{0x5151};
     phx_os_mem *mem = allocMem(os, bgra64().length);
-    mm::SharedRef ra{}; uint64_t cookie = 0;
-    CHECK(sh.exportBacking(0x5151, bgra64(), mem, mm::ShareRead | mm::ShareWrite, 1, &ra, &cookie) == Status::Ok);
+    mm::SharedRef ra{}; uint64_t cookie = 0; phx_os_mem *canon = nullptr;
+    CHECK(sh.exportBacking(0x5151, bgra64(), mem, mm::ShareRead | mm::ShareWrite, 1, &surf, &ra, &cookie,
+                           &canon) == Status::Ok);
     mm::BoHandle h{};
-    CHECK(a.createShared(ra, mem, bgra64().length, &h) == Status::Ok);
+    CHECK(a.createShared(ra, canon, bgra64().length, mm::ShareRead | mm::ShareWrite, 0x5151, 0, &h) ==
+          Status::Ok);
 
     // the display path takes its own reference (the analogue of nvKms holding the memory)
     mm::SharedRef scan{}; phx_os_mem *sm = nullptr; mm::SurfaceLayout sl{};
-    CHECK(sh.importBacking(cookie, 0x5151, 0, mm::ShareRead, 2, &scan, &sm, &sl) == Status::Ok);
+    CHECK(sh.importBacking(cookie, 0x5151, 0, mm::ShareRead, 2, &surf, &scan, &sm, &sl) == Status::Ok);
 
     a.closeAll();                       // both clients gone, DCN still scanning out
     CHECK_EQ(sh.stats().live, 1u);
-    CHECK(sh.lookup(0x5151, 0, nullptr, nullptr, nullptr, nullptr) == true);
+    mm::ShareState st = mm::ShareState::Empty;
+    CHECK(sh.lookup(0x5151, 0, &surf, nullptr, nullptr, nullptr, &st) == true);
+    CHECK(st == mm::ShareState::Live);
+    CHECK(sh.lookup(0x5151, 0, nullptr, nullptr, nullptr, nullptr, nullptr) == true);
     CHECK(sh.release(scan, 2) == Status::Ok);
     CHECK_EQ(sh.stats().live, 0u);
 
@@ -296,25 +367,31 @@ void testInvalidate() {
     phx_os_ctx *os = makeOs();
     mm::SurfaceShare sh;
     CHECK(sh.init(os, nullptr, 0x19001002ull) == Status::Ok);
+    FakeSurface surf{0x6060};
     phx_os_mem *mem = allocMem(os, bgra64().length);
-    mm::SharedRef r{}; uint64_t cookie = 0;
-    CHECK(sh.exportBacking(0x6060, bgra64(), mem, mm::ShareRead | mm::ShareWrite, 1, &r, &cookie) == Status::Ok);
+    mm::SharedRef r{}; uint64_t cookie = 0; phx_os_mem *canon = nullptr;
+    CHECK(sh.exportBacking(0x6060, bgra64(), mem, mm::ShareRead | mm::ShareWrite, 1, &surf, &r, &cookie,
+                           &canon) == Status::Ok);
     CHECK(sh.cookieValid(cookie, nullptr, nullptr));
 
     const uint64_t nextEpoch = sh.epoch() + 1;
     CHECK(sh.invalidate(nextEpoch) == Status::Ok);
     CHECK(!sh.cookieValid(cookie, nullptr, nullptr));   // old cookie no longer parses
     mm::SharedRef ir{}; phx_os_mem *im = nullptr; mm::SurfaceLayout il{};
-    CHECK(sh.importBacking(cookie, 0x6060, 0, mm::ShareRead, 2, &ir, &im, &il) == Status::StaleHandle);
+    CHECK(sh.importBacking(cookie, 0x6060, 0, mm::ShareRead, 2, &surf, &ir, &im, &il) == Status::StaleHandle);
 
     mm::SharedRef lr{}; mm::SurfaceLayout lo{}; mm::ShareState st = mm::ShareState::Empty;
-    CHECK(!sh.lookup(0x6060, 0, &lr, &lo, nullptr, &st));
+    CHECK(!sh.lookup(0x6060, 0, &surf, &lr, &lo, nullptr, &st));
     CHECK(st == mm::ShareState::Revoked);
+    // the same id resolved to a new object is not the revoked entry
+    FakeSurface surfNew{0x6060};
+    CHECK(!sh.lookup(0x6060, 0, &surfNew, &lr, &lo, nullptr, &st));
+    CHECK(st == mm::ShareState::Empty);
 
     // a new export after the epoch change works in a fresh slot; the old holder can still release
     phx_os_mem *mem2 = allocMem(os, bgra64().length);
-    mm::SharedRef r2{}; uint64_t c2 = 0;
-    CHECK(sh.exportBacking(0x6060, bgra64(), mem2, mm::ShareRead, 3, &r2, &c2) == Status::Ok);
+    mm::SharedRef r2{}; uint64_t c2 = 0; phx_os_mem *canon2 = nullptr;
+    CHECK(sh.exportBacking(0x6060, bgra64(), mem2, mm::ShareRead, 3, &surfNew, &r2, &c2, &canon2) == Status::Ok);
     CHECK(c2 != cookie);
     CHECK(sh.release(r, 1) == Status::Ok);
     CHECK_EQ(sh.stats().revoked, 0u);
@@ -334,22 +411,25 @@ void testBounds() {
     {
         mm::SurfaceShare sh;
         CHECK(sh.init(os, nullptr, 0x19001002ull) == Status::Ok);
+        FakeSurface surf{0x7000};
         phx_os_mem *mem = allocMem(os, bgra64().length);
-        mm::SharedRef first{}; uint64_t cookie = 0;
-        CHECK(sh.exportBacking(0x7000, bgra64(), mem, mm::ShareRead | mm::ShareWrite, 1, &first, &cookie) ==
-              Status::Ok);
+        mm::SharedRef first{}; uint64_t cookie = 0; phx_os_mem *canon = nullptr;
+        CHECK(sh.exportBacking(0x7000, bgra64(), mem, mm::ShareRead | mm::ShareWrite, 1, &surf, &first, &cookie,
+                               &canon) == Status::Ok);
         // the same backing can be joined up to kShareMaxRefs; the next join is refused, not evicted
         mm::SharedRef refs[mm::kShareMaxRefs];
         uint32_t got = 1;
         refs[0] = first;
         for (uint32_t i = 1; i < mm::kShareMaxRefs; i++) {
-            mm::SharedRef r{}; uint64_t c = 0;
-            CHECK(sh.exportBacking(0x7000, bgra64(), mem, mm::ShareRead, 1, &r, &c) == Status::Ok);
+            mm::SharedRef r{}; uint64_t c = 0; phx_os_mem *cn = nullptr;
+            CHECK(sh.exportBacking(0x7000, bgra64(), mem, mm::ShareRead, 1, &surf, &r, &c, &cn) == Status::Ok);
             CHECK_EQ(r.raw, first.raw);
+            CHECK(cn == mem);
             refs[got++] = r;
         }
-        mm::SharedRef extra{}; uint64_t ce = 0;
-        CHECK(sh.exportBacking(0x7000, bgra64(), mem, mm::ShareRead, 1, &extra, &ce) == Status::NoResources);
+        mm::SharedRef extra{}; uint64_t ce = 0; phx_os_mem *cx = nullptr;
+        CHECK(sh.exportBacking(0x7000, bgra64(), mem, mm::ShareRead, 1, &surf, &extra, &ce, &cx) ==
+              Status::NoResources);
         for (uint32_t i = 0; i < got; i++) CHECK(sh.release(refs[i], 1) == Status::Ok);
         CHECK_EQ(sh.stats().live, 0u);
         sh.destroy();
@@ -360,21 +440,46 @@ void testBounds() {
         CHECK(sh.init(os, nullptr, 0x19001002ull) == Status::Ok);
         phx_os_mem *mems[mm::kShareMaxEntries + 1];
         mm::SharedRef refs[mm::kShareMaxEntries + 1];
+        FakeSurface surfs[mm::kShareMaxEntries + 1];
         for (uint32_t i = 0; i < mm::kShareMaxEntries; i++) {
             mems[i] = allocMem(os, bgra64().length);
-            uint64_t c = 0;
-            CHECK(sh.exportBacking(0x8000 + i, bgra64(), mems[i], mm::ShareRead, 1, &refs[i], &c) == Status::Ok);
+            surfs[i].id = 0x8000 + i;
+            uint64_t c = 0; phx_os_mem *cn = nullptr;
+            CHECK(sh.exportBacking(0x8000 + i, bgra64(), mems[i], mm::ShareRead, 1, &surfs[i], &refs[i], &c, &cn) ==
+                  Status::Ok);
         }
         mems[mm::kShareMaxEntries] = allocMem(os, bgra64().length);
-        mm::SharedRef over{}; uint64_t co = 0;
-        CHECK(sh.exportBacking(0x8999, bgra64(), mems[mm::kShareMaxEntries], mm::ShareRead, 1, &over, &co) ==
-              Status::NoResources);
+        surfs[mm::kShareMaxEntries].id = 0x8999;
+        mm::SharedRef over{}; uint64_t co = 0; phx_os_mem *cx = nullptr;
+        CHECK(sh.exportBacking(0x8999, bgra64(), mems[mm::kShareMaxEntries], mm::ShareRead, 1,
+                               &surfs[mm::kShareMaxEntries], &over, &co, &cx) == Status::NoResources);
         phx_os_mem_free(os, mems[mm::kShareMaxEntries]);
         for (uint32_t i = 0; i < mm::kShareMaxEntries; i++) CHECK(sh.release(refs[i], 1) == Status::Ok);
         CHECK_EQ(sh.stats().live, 0u);
         sh.destroy();
     }
     checkSimClean(os);
+    phx_os_ctx_destroy(os);
+}
+
+// ---- service stop with a holder that did not drain: destroy frees every backing and identity -------------------
+void testDestroyDrains() {
+    phx_os_ctx *os = makeOs();
+    IdentityUser ids;
+    {
+        mm::SurfaceShare sh;
+        CHECK(sh.init(os, nullptr, 0x19001002ull, &releaseIdentity, &ids) == Status::Ok);
+        FakeSurface s1{0x9001}, s2{0x9002};
+        phx_os_mem *m1 = allocMem(os, bgra64().length);
+        phx_os_mem *m2 = allocMem(os, bgra64().length);
+        mm::SharedRef r1{}, r2{}; uint64_t c1 = 0, c2 = 0; phx_os_mem *cn = nullptr;
+        CHECK(sh.exportBacking(0x9001, bgra64(), m1, mm::ShareRead, 1, &s1, &r1, &c1, &cn) == Status::Ok);
+        CHECK(sh.exportBacking(0x9002, bgra64(), m2, mm::ShareRead, 2, &s2, &r2, &c2, &cn) == Status::Ok);
+        CHECK_EQ(sh.stats().live, 2u);
+        sh.destroy();   // no release() ran: the registry must still return both mems and both identities
+    }
+    CHECK_EQ(ids.released, 2u);
+    checkSimClean(os);   // both backings were freed exactly once
     phx_os_ctx_destroy(os);
 }
 
@@ -387,6 +492,7 @@ int main() {
     testScanoutRef();
     testInvalidate();
     testBounds();
+    testDestroyDrains();
     printf("test_surface_share: OK\n");
     return 0;
 }

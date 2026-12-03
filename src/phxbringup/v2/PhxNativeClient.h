@@ -60,6 +60,14 @@ private:
     void     endGemVa();
     void     flushBos();
     void     writePendingFence(uint64_t seq);
+    // The real scheduler tickets this connection submitted successfully. ARM may only bind one of these (with the
+    // generation the ticket carries), so a client cannot arm a made-up sequence or a CPU-simulated completion.
+    void     noteTicket(uint64_t seq, uint32_t generation);
+    bool     recentTicket(uint64_t seq, uint32_t *generationOut) const;
+    static constexpr uint32_t kRecentTickets = 8;
+    uint64_t recentSeq_[kRecentTickets] = {};
+    uint32_t recentGen_[kRecentTickets] = {};
+    uint32_t recentPos_ = 0;
 
     PhxBringup  *owner_ = nullptr;
     task_t       task_ = nullptr;

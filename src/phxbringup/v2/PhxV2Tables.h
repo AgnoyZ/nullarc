@@ -298,5 +298,46 @@ static constexpr const char *kNvSurfVramFn = "nvSurfVram";
 static constexpr const char *kNmxAccelClass = "NMXAccel";
 static_assert(PHX_TELEMETRY_ABI_VERSION == 1, "telemetry ABI v1 as PhxAccel expects");
 
+// ---- display-path latch evidence (kernel to kernel; NOT a user ABI) --------------------------------------------
+// The owner of the ACTUAL DCN latch (PhxAMDFB's zero-copy flip path) calls this on the PhxBringup service after it
+// has confirmed that the address it programmed is latched: HUBP's programmed address/VMID agree with
+// EARLIEST_INUSE, the pending/update-locked bits are clear, and the frame is the one whose producer ticket
+// completed and whose backing the registry still holds. A user client cannot mint it: selector 23 PRESENT is
+// refused, and this symbol is only reachable through the in-kernel service. `latchToken` is the framebuffer's
+// monotonic latch/flip counter at confirmation (0 is not evidence); a VBL arrival or a submit counter is not.
+// The companion layout in the PhxAccel increment must stay byte-identical (40 B); see docs/BUILD36-DCN-ZC.md.
+struct PhxSurfPresentEsc {
+    uint32_t version;      // 1
+    uint32_t surfaceID;
+    uint32_t plane;
+    uint32_t head;         // the DCN head whose HUBP latched
+    uint32_t backingRef;   // the SurfaceShare SharedRef.raw the display path flipped (0 refused)
+    uint32_t status;       // out: phx::Status
+    uint64_t seq;          // the producer's version/ticket the flip carried
+    uint64_t latchToken;   // monotonic latch evidence; 0 refused
+    void    *identity;     // the IOSurface object the display path flipped; compared with the registry's
+};
+static_assert(sizeof(PhxSurfPresentEsc) == 48, "PhxSurfPresentEsc v1 is 48 bytes");
+static constexpr uint32_t kPhxSurfPresentVersion = 1;
+static constexpr const char *kPhxSurfPresentFn = "phxSurfPresent";
+
+// The display path's exact-object query, called before it programs a flip. Unlike an id-only mark, this names the
+// IOSurface OBJECT the display holds and answers with the live registry backing generation plus the newest
+// COMPOSITED version bound to it. No composited version -> the flip may still run, but it carries no Presented
+// evidence. Byte-identical companion: src/phxaccel/accel/phx_dcn_zerocopy.h.
+struct PhxSurfResolveEsc {
+    uint32_t version;      // 1
+    uint32_t surfaceID;
+    uint32_t plane;
+    uint32_t status;       // out: phx::Status
+    uint32_t backingRef;   // out: SharedRef.raw of the live registry entry
+    uint32_t state;        // out: phx::sched::SurfState of the resolved version (3 = Composited)
+    uint64_t seq;          // out: the newest composited version bound to backingRef
+    void    *identity;     // in: the IOSurface object the display path holds
+};
+static_assert(sizeof(PhxSurfResolveEsc) == 40, "PhxSurfResolveEsc v1 is 40 bytes");
+static constexpr uint32_t kPhxSurfResolveVersion = 1;
+static constexpr const char *kPhxSurfResolveFn = "phxSurfResolve";
+
 } // namespace v2
 } // namespace phx

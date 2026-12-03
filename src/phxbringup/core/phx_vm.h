@@ -87,6 +87,11 @@ static constexpr uint64_t encode(uint64_t phys, const PteFlags &f) {
 static constexpr PteFlags kSysPage   {true, true, true, true, true, true,  Mtype::M4};
 static constexpr PteFlags kLocalRw   {true, false, false, true, true, true,  Mtype::M4};
 static constexpr PteFlags kLocalRead {true, false, false, true, true, false, Mtype::M4};
+//   A shared surface plane is data, never executable. The grant decides the write bit: an importer that holds
+//   ShareRead only maps read-only; the producer (ShareWrite) maps read/write. Same snooped system-page bits
+//   otherwise, because the plane is host memory the GPU must see coherently.
+static constexpr PteFlags kSharedRead  {true, true, true, false, true, false, Mtype::M4};
+static constexpr PteFlags kSharedWrite {true, true, true, false, true, true,  Mtype::M4};
 
 // Decodes the fragment bits of a leaf PTE (the walk and the tests read PTEs back with it).
 struct PteInfo { uint64_t phys; PteFlags flags; };

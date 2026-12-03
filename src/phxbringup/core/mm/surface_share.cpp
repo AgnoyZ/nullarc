@@ -54,12 +54,15 @@ bool layoutEqual(const SurfaceLayout &a, const SurfaceLayout &b) {
 }
 
 // ---- lifecycle ------------------------------------------------------------------------------------------------
-Status SurfaceShare::init(phx_os_ctx *os, phx_os_mutex *lock, uint64_t deviceId) {
+Status SurfaceShare::init(phx_os_ctx *os, phx_os_mutex *lock, uint64_t deviceId,
+                          IdentityReleaseFn releaseIdentity, void *identityUser) {
     if (!os) return Status::BadArgument;
     if (lock_) { os_ = os; return Status::Ok; }   // already initialised
     os_ = os;
     lock_ = lock;
     ownsLock_ = false;
+    identRelease_ = releaseIdentity;
+    identUser_ = identityUser;
     if (!lock_) {
         lock_ = phx_os_mutex_alloc(os, "phx_surface_share", PHX_OS_RANK_NONE);
         if (!lock_) return Status::NoMemory;
@@ -71,12 +74,39 @@ Status SurfaceShare::init(phx_os_ctx *os, phx_os_mutex *lock, uint64_t deviceId)
     return Status::Ok;
 }
 
+// Service stop with holders that did not drain: free every backing and give every identity back. One entry at a
+// time, because phx_os_mem_free (unprepare) and the identity release may block and must run with no lock held.
 void SurfaceShare::destroy() {
+    for (;;) {
+        phx_os_mem *mem = nullptr;
+        void *identity = nullptr;
+        bool found = false;
+        if (lock_) {
+            phx_os_mutex_lock(lock_);
+            for (uint32_t i = 0; i < kShareMaxEntries; i++) {
+                Entry &e = e_[i];
+                if (!e.used) continue;
+                mem = e.mem;
+                identity = e.identity;
+                e = Entry{};
+                gen_[i] = (gen_[i] + 1) & genMask();
+                if (!gen_[i]) gen_[i] = 1;
+                found = true;
+                break;
+            }
+            if (usedCount_ && found) usedCount_--;
+            phx_os_mutex_unlock(lock_);
+        }
+        if (!found) break;
+        if (mem && os_) phx_os_mem_free(os_, mem);
+        if (identity && identRelease_) identRelease_(identUser_, identity);
+    }
     if (lock_ && ownsLock_) phx_os_mutex_free(lock_);
     lock_ = nullptr;
     ownsLock_ = false;
     usedCount_ = 0;
     for (uint32_t i = 0; i < kShareMaxEntries; i++) e_[i] = Entry{};
+    st_ = ShareStats{};
 }
 
 // ---- slot / cookie helpers ------------------------------------------------------------------------------------
@@ -144,8 +174,10 @@ bool SurfaceShare::cookieValid(uint64_t cookie, uint32_t *slot, uint32_t *gen) c
 
 // ---- export --------------------------------------------------------------------------------------------------
 Status SurfaceShare::exportBacking(uint32_t surfaceID, const SurfaceLayout &layout, phx_os_mem *mem, uint32_t perm,
-                                   int32_t exporterPid, SharedRef *out, uint64_t *cookieOut) {
-    if (!lock_ || !mem || !out || !cookieOut) return Status::NotReady;
+                                   int32_t exporterPid, void *identity, SharedRef *out, uint64_t *cookieOut,
+                                   phx_os_mem **canonicalOut) {
+    if (canonicalOut) *canonicalOut = nullptr;
+    if (!lock_ || !mem || !identity || !out || !cookieOut || !canonicalOut) return Status::NotReady;
     if (surfaceID == 0) return Status::BadArgument;
     if (perm == 0 || (perm & ~static_cast<uint32_t>(ShareRead | ShareWrite)) != 0) return Status::BadArgument;
     if (validateLayout(layout) != LayoutError::None) {
@@ -155,9 +187,11 @@ Status SurfaceShare::exportBacking(uint32_t surfaceID, const SurfaceLayout &layo
         return Status::BadArgument;
     }
 
-    phx_os_mem *doomed = nullptr;   // a redundant object the join made unnecessary
+    phx_os_mem *doomedMem = nullptr;   // a redundant object the join made unnecessary
+    void *doomedIdent = nullptr;       // its matching retained surface reference
     SharedRef ref{};
     uint64_t cookie = 0;
+    phx_os_mem *canonical = nullptr;
     phx_os_mutex_lock(lock_);
     Entry *e = findLiveLocked(surfaceID, layout.plane);
     if (e) {
@@ -166,16 +200,26 @@ Status SurfaceShare::exportBacking(uint32_t surfaceID, const SurfaceLayout &layo
             phx_os_mutex_unlock(lock_);
             return Status::BadArgument;
         }
+        if (e->identity != identity) {
+            // The id now resolves to a different IOSurface object (the old one died and its id was reissued, or
+            // this exporter resolved a different object): never attach a new object's authority to the old
+            // backing. The caller keeps its own mem/identity and must release them.
+            st_.refusedIdentity++;
+            phx_os_mutex_unlock(lock_);
+            return Status::BadArgument;
+        }
         if (e->refs >= kShareMaxRefs) {
             st_.refusedFull++;
             phx_os_mutex_unlock(lock_);
             return Status::NoResources;
         }
-        if (mem != e->mem) doomed = mem;
+        if (mem != e->mem) doomedMem = mem;
+        doomedIdent = identity;   // the entry already holds its own reference to this same object
         e->refs++;
         const uint32_t slot = static_cast<uint32_t>(e - e_);
         ref = makeSharedRef(slot, e->gen);
         cookie = cookieForLocked(slot, e->gen);
+        canonical = e->mem;
         st_.exported++;
         st_.refs++;
     } else {
@@ -192,6 +236,7 @@ Status SurfaceShare::exportBacking(uint32_t surfaceID, const SurfaceLayout &layo
         n.surfaceID = surfaceID;
         n.layout = layout;
         n.mem = mem;
+        n.identity = identity;
         n.perm = perm;
         n.exporterPid = exporterPid;
         n.refs = 1;
@@ -199,24 +244,27 @@ Status SurfaceShare::exportBacking(uint32_t surfaceID, const SurfaceLayout &layo
         usedCount_++;
         ref = makeSharedRef(slot, n.gen);
         cookie = cookieForLocked(slot, n.gen);
+        canonical = mem;
         st_.live++;
         st_.refs++;
         st_.exported++;
     }
     phx_os_mutex_unlock(lock_);
 
-    if (doomed) phx_os_mem_free(os_, doomed);   // outside the lock: may block
+    if (doomedMem) phx_os_mem_free(os_, doomedMem);                       // outside the lock: may block
+    if (doomedIdent && identRelease_) identRelease_(identUser_, doomedIdent);
     *out = ref;
     *cookieOut = cookie;
+    *canonicalOut = canonical;
     return Status::Ok;
 }
 
 // ---- import --------------------------------------------------------------------------------------------------
 Status SurfaceShare::importBacking(uint64_t cookie, uint32_t surfaceID, uint32_t plane, uint32_t wantPerm,
-                                   int32_t importerPid, SharedRef *out, phx_os_mem **memOut,
+                                   int32_t importerPid, void *identity, SharedRef *out, phx_os_mem **memOut,
                                    SurfaceLayout *layoutOut) {
     (void)importerPid;
-    if (!lock_ || !out || !memOut || !layoutOut) return Status::NotReady;
+    if (!lock_ || !identity || !out || !memOut || !layoutOut) return Status::NotReady;
     if (wantPerm == 0 || (wantPerm & ~static_cast<uint32_t>(ShareRead | ShareWrite)) != 0) return Status::BadArgument;
 
     phx_os_mutex_lock(lock_);
@@ -233,6 +281,13 @@ Status SurfaceShare::importBacking(uint64_t cookie, uint32_t surfaceID, uint32_t
         return Status::StaleHandle;
     }
     if (e.surfaceID != surfaceID || e.layout.plane != plane) {
+        phx_os_mutex_unlock(lock_);
+        return Status::BadArgument;
+    }
+    if (e.identity != identity) {
+        // The caller's id resolves to a different IOSurface object than the exported one: possession of the
+        // cookie does not carry the old object's authority onto the new one.
+        st_.refusedIdentity++;
         phx_os_mutex_unlock(lock_);
         return Status::BadArgument;
     }
@@ -263,6 +318,7 @@ Status SurfaceShare::release(SharedRef ref, int32_t pid) {
     (void)pid;
     if (!lock_) return Status::NotReady;
     phx_os_mem *doomed = nullptr;
+    void *doomedIdent = nullptr;
     phx_os_mutex_lock(lock_);
     Entry *e = entryOfLocked(ref);
     if (!e || e->refs == 0) {
@@ -275,6 +331,7 @@ Status SurfaceShare::release(SharedRef ref, int32_t pid) {
     st_.released++;
     if (e->refs == 0) {
         doomed = e->mem;
+        doomedIdent = e->identity;
         const uint32_t slot = static_cast<uint32_t>(e - e_);
         if (!e->revoked) st_.live--;
         else st_.revoked--;
@@ -286,6 +343,7 @@ Status SurfaceShare::release(SharedRef ref, int32_t pid) {
     }
     phx_os_mutex_unlock(lock_);
     if (doomed) phx_os_mem_free(os_, doomed);   // outside the lock: may block (unprepare)
+    if (doomedIdent && identRelease_) identRelease_(identUser_, doomedIdent);
     return Status::Ok;
 }
 
@@ -310,16 +368,20 @@ Status SurfaceShare::invalidate(uint64_t newEpoch) {
 }
 
 // ---- lookup / stats ------------------------------------------------------------------------------------------
-bool SurfaceShare::lookup(uint32_t surfaceID, uint32_t plane, SharedRef *out, SurfaceLayout *layoutOut,
-                          uint32_t *permOut, ShareState *stateOut) const {
+bool SurfaceShare::lookup(uint32_t surfaceID, uint32_t plane, void *identity, SharedRef *out,
+                          SurfaceLayout *layoutOut, uint32_t *permOut, ShareState *stateOut) const {
     if (!lock_) return false;
     phx_os_mutex_lock(lock_);
     const Entry *live = findLiveLocked(surfaceID, plane);
     const Entry *anyRevoked = nullptr;
+    if (live && identity && live->identity != identity) live = nullptr;
     if (!live) {
         for (uint32_t i = 0; i < kShareMaxEntries; i++) {
             const Entry &e = e_[i];
-            if (e.used && e.revoked && e.surfaceID == surfaceID && e.layout.plane == plane) { anyRevoked = &e; break; }
+            if (!e.used || !e.revoked || e.surfaceID != surfaceID || e.layout.plane != plane) continue;
+            if (identity && e.identity != identity) continue;
+            anyRevoked = &e;
+            break;
         }
     }
     bool ok = false;

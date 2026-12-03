@@ -99,15 +99,31 @@ public:
 
     // ---- surface sharing (selector 23): the ONLY place an IOSurface id becomes authority --------------------
     // The calling task's own IOSurface reference is looked up through IOSurfaceRoot (lookupSurface(id, task)),
-    // exactly as PhxAccel's nvrm-accel.cpp does; a bare id from any other task resolves to nothing. surfaceBacking
-    // additionally verifies the client's layout against the surface's own geometry and returns a phx_os_mem over
-    // the plane window (owned by the SurfaceShare entry once exported). surfaceAuthorize is the check-only form
-    // used by import/arm/present; offset/length 0 skips the range check.
+    // exactly as PhxAccel's nvrm-accel.cpp does; a bare id from any other task resolves to nothing. Each call
+    // below re-resolves the surface for the CALLING task and hands the registry the retained OBJECT, never just
+    // the id: a surface id reissued to a new object can never import or consume the old object's backing.
+    //
+    // surfaceBacking verifies the client's layout against the surface's own geometry and returns a phx_os_mem
+    // over the plane window AND the +1 IOSurface reference (identity) that the export transfers to the registry.
+    // On failure both outputs are null and nothing is retained. surfaceIdentity is the check-only form (caller
+    // releases it with releaseSurfaceIdentity). surfaceComposite is the producer's version-specific consumption
+    // handoff; surfacePresentLatched is the DISPLAY path's latch confirmation (kernel platform function only).
     phx::Status surfaceBacking(task_t task, uint32_t surfaceID, const phx::mm::SurfaceLayout &layout,
-                               phx_os_mem **memOut);
-    phx::Status surfaceAuthorize(task_t task, uint32_t surfaceID, uint32_t plane, uint64_t offset, uint64_t length);
-    // WindowServer's composite mark (selector 22, ready != 0): consumes the newest Ready version for the surface.
-    void surfaceMark(uint32_t surfaceID, uint32_t ready);
+                               phx_os_mem **memOut, void **identityOut);
+    phx::Status surfaceIdentity(task_t task, uint32_t surfaceID, void **identityOut);
+    static void releaseSurfaceIdentity(void *user, void *identity);
+    phx::Status surfaceComposite(task_t task, uint32_t surfaceID, uint32_t plane, uint64_t seq, int32_t actorPid);
+    // The display path's exact-object resolve (kernel platform function phxSurfResolve): given the IOSurface
+    // object it is about to scan out, the live registry backing generation and the newest COMPOSITED version
+    // bound to it. Ok only when all three exist; the caller then programs the flip and reports the latch.
+    phx::Status surfaceResolve(void *identity, uint32_t surfaceID, uint32_t plane, uint32_t *backingRef,
+                               uint64_t *seqOut, uint32_t *stateOut);
+    // The latch confirmation (phxSurfPresent): the exact object, version and backing the display flipped, plus a
+    // nonzero latch token the caller minted only after HUBP's programmed address/VMID matched EARLIEST_INUSE
+    // with pending clear. Every link is re-checked here; a reset-revoked entry refuses.
+    phx::Status surfacePresentLatched(void *identity, uint32_t surfaceID, uint32_t plane, uint64_t seq,
+                                      uint32_t backingRef, uint32_t head, uint64_t latchToken);
+    bool surfShareEnabled() const { return __atomic_load_n(&surfShareGate_, __ATOMIC_ACQUIRE) != 0; }
     void surfaceTick();     // advances the version state machine (timeouts) from the PM tick
     phx::mm::GpuMapper   *mapper() { return &gpuMapper_; }
     phx::vm::VmidLender  &lender() { return lender_; }
@@ -115,6 +131,8 @@ public:
 
     // A client's context handle is bound to its BoTable; BoTable's mapper resolves the Space by handle.
     bool mapSys(uint32_t ctx, uint64_t va, phx_os_mem *mem, uint64_t off, uint64_t size);
+    // A Shared BO's grant decides the PTE: never executable; writable only when the Bo holds ShareWrite.
+    bool mapSharedRange(uint32_t ctx, uint64_t va, phx_os_mem *mem, uint64_t off, uint64_t size, bool writable);
     bool mapUma(uint32_t ctx, uint64_t va, uint64_t ownerId, uint32_t slot, uint64_t serial, uint64_t off,
                 uint64_t size, bool executable);
     bool unmapRange(uint32_t ctx, uint64_t va, uint64_t size);
@@ -154,6 +172,8 @@ private:
         uint64_t gpuRetired() const override;
         bool     gpuBusy(uint64_t seq) const override;
         bool     mapSys(uint32_t vmid, uint64_t va, phx_os_mem *mem, uint64_t off, uint64_t size) override;
+        bool     mapShared(uint32_t vmid, uint64_t va, phx_os_mem *mem, uint64_t off, uint64_t size,
+                           bool writable) override;
         bool     mapUma(uint32_t vmid, uint64_t va, uint64_t ownerId, uint32_t umaSlot, uint64_t umaSerial,
                         uint64_t off, uint64_t size, bool executable) override;
         bool     unmap(uint32_t vmid, uint64_t va, uint64_t size) override;
@@ -171,11 +191,19 @@ private:
         PhxBringup *d = nullptr;
         bool verifyAlias(uint32_t *same, uint32_t *total, uint32_t *nonZero) override;
     } aliasVerify_;
-    // The scheduler's lock-free retirement/generation view for the async version fence (sched/surface_ready.h).
+    // The scheduler's lock-free exact-ticket view for the async version fence (sched/surface_ready.h). It runs
+    // under SurfaceReady's RANK_NONE lock, so it must never take gpuLock: resultLockFree answers only a ticket of
+    // the live generation, and fails closed (StaleHandle) across a reset. ARM has already proved the ticket is the
+    // calling connection's own real submission, so an Ok/Busy answer here is about the right ticket.
     struct SurfaceRetire final : public phx::sched::SurfaceRetire {
         PhxBringup *d = nullptr;
-        uint64_t retired() const override { return d->sched_.retired(); }
         uint32_t generation() const override { return __atomic_load_n(&d->sched_.generation, __ATOMIC_ACQUIRE); }
+        phx::Status result(uint64_t seq, uint32_t generation) const override {
+            phx::sched::Ticket t{};
+            t.seq = seq;
+            t.generation = generation;
+            return d->sched_.resultLockFree(t);
+        }
     } surfaceRetire_;
 
     static void watchdogTick(void *arg);
@@ -219,6 +247,7 @@ private:
     UInt32        publishedStartup_ = 0; // under stateLock_: the last value written to the registry
     volatile UInt32 claimed_ = 0;        // 1 after claimAccel registered the accelerator match (once per boot)
     volatile SInt32 sessionOpen_ = 0;
+    volatile SInt32 surfShareGate_ = 0;  // debug.phx_surfshare: selector 23's mutating ops, DEFAULT OFF
     uint32_t      shareGen_ = 0;         // the scheduler generation the surface registry's epoch matches (PM tick)
     volatile SInt32 softResets_ = 0;
     volatile SInt32 umaAliasMatched_ = 0;

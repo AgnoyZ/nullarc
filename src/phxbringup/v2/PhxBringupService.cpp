@@ -51,6 +51,10 @@ bool PhxBringup::GpuMapper::gpuBusy(uint64_t seq) const { return seq != 0 && d->
 bool PhxBringup::GpuMapper::mapSys(uint32_t vmid, uint64_t va, phx_os_mem *mem, uint64_t off, uint64_t size) {
     return d->mapSys(vmid, va, mem, off, size);
 }
+bool PhxBringup::GpuMapper::mapShared(uint32_t vmid, uint64_t va, phx_os_mem *mem, uint64_t off, uint64_t size,
+                                      bool writable) {
+    return d->mapSharedRange(vmid, va, mem, off, size, writable);
+}
 bool PhxBringup::GpuMapper::mapUma(uint32_t vmid, uint64_t va, uint64_t ownerId, uint32_t umaSlot, uint64_t umaSerial,
                                    uint64_t off, uint64_t size, bool executable) {
     return d->mapUma(vmid, va, ownerId, umaSlot, umaSerial, off, size, executable);
@@ -285,7 +289,10 @@ bool PhxBringup::start(IOService *provider) {
     // still draining keeps its mapping until it releases.
     surfaceRetire_.d = this;
     shareGen_ = __atomic_load_n(&sched_.generation, __ATOMIC_ACQUIRE);
-    if (share_.init(os_, nullptr, fbPhys_ ^ (fbSize_ >> 12) ^ 0x50485353ull) != phx::Status::Ok ||
+    // The identity-release callback gives the registry a way to hand every retained IOSurface reference back when
+    // an entry is released, joined redundantly, or drained at service stop. The registry never dereferences it.
+    if (share_.init(os_, nullptr, fbPhys_ ^ (fbSize_ >> 12) ^ 0x50485353ull, &PhxBringup::releaseSurfaceIdentity,
+                    nullptr) != phx::Status::Ok ||
         surfaces_.init(os_, nullptr, &surfaceRetire_, phx::sched::kSrMaxWaitNs) != phx::Status::Ok) {
         IOLog("PhxBringup: v2 surface registry init failed\n");
         teardown();
@@ -490,15 +497,10 @@ void PhxBringup::surfaceTick() {
     surfaces_.advance(phx_os_time_ns(os_));
 }
 
-void PhxBringup::surfaceMark(uint32_t surfaceID, uint32_t ready) {
-    if (!os_ || !surfaceID) return;
-    if (ready) {
-        uint64_t seq = 0;
-        if (surfaces_.newest(surfaceID, 0, phx::sched::SurfState::Ready, &seq, nullptr))
-            surfaces_.composited(surfaceID, 0, seq, phx_os_time_ns(os_));
-    }
-    surfaces_.advance(phx_os_time_ns(os_));
-}
+// surfaceMark() (the selector-22 mark consuming the newest Ready version) was removed on purpose: an id-only
+// mark cannot name a version, so it may not advance the async fence. Selector 22 keeps its original behaviour
+// (forward the accelerator's mark and report its status); the version-specific COMPOSITE op of selector 23 is
+// the only Ready->Composited transition, and Presented comes only from the display path's latch confirmation.
 
 int PhxBringup::smuBridge(void *ctx, uint32_t msg, uint32_t arg, uint32_t *resp, uint32_t *after) {
     PhxBringup *d = static_cast<PhxBringup *>(ctx);
@@ -913,6 +915,20 @@ phx::Status PhxBringup::spacePrepare(uint32_t ctxHandle, uint64_t va, uint64_t b
     return s->prepareRange(va & phx::vm::kVaMask, bytes, usedNow);
 }
 
+bool PhxBringup::mapSharedRange(uint32_t ctx, uint64_t va, phx_os_mem *mem, uint64_t off, uint64_t size,
+                                bool writable) {
+    phx::vm::Space *s = space(ctx);
+    if (!s || !s->busy || !mem) return false;
+    phx_os_mutex_lock(gpuLock_);
+    // The grant, not the caller's flags, decides the PTE: read-only importers get no write bit at all, and a
+    // shared plane is never executable. Same lock scope and TLB flush as mapSys.
+    const phx::Status r = s->mapPages(va, mem, off, size,
+                                      writable ? phx::vm::kSharedWrite : phx::vm::kSharedRead);
+    if (s->hw) (void)phx::vm::tlbFlush(os_, s->hw);
+    phx_os_mutex_unlock(gpuLock_);
+    return r == phx::Status::Ok;
+}
+
 bool PhxBringup::mapSys(uint32_t ctx, uint64_t va, phx_os_mem *mem, uint64_t off, uint64_t size) {
     phx::vm::Space *s = space(ctx);
     if (!s || !s->busy || !mem) return false;
@@ -1211,8 +1227,22 @@ void PhxBringup::registerSysctlsOnce() {
             sysctlDefs_[i].flags = kSysctls[i].rd ? PHX_OS_SYSCTL_RD : 0u;
         }
         const int r = phx_os_sysctl_register(os_, sysctlDefs_, kSysctlCount);
-        if (r == 0) __atomic_store_n(&sysctlUp_, 1u, __ATOMIC_RELEASE);
-        else phx_os_log(os_, PHX_OS_LOG_ERROR, "v2: sysctl table register failed (%d)", r);
+        if (r == 0) {
+            // selector 23's mutating ops are DEFAULT OFF behind their own gate, registered as a second row so the
+            // pinned 66-row live table is untouched. RELEASE/CANCEL/READY stay available when it is 0 so a client
+            // can always drain; a write takes effect on the next op (the gate is read per call).
+            struct phx_os_sysctl_def gate{};
+            gate.name = "phx_surfshare";
+            gate.type = PHX_OS_SYSCTL_TYPE_INT;
+            gate.var = const_cast<int32_t *>(&surfShareGate_);
+            gate.desc = "PhxBringup v2 selector-23 share/async fence (0 off, default)";
+            gate.flags = 0;
+            const int gr = phx_os_sysctl_register(os_, &gate, 1);
+            if (gr != 0) phx_os_log(os_, PHX_OS_LOG_ERROR, "v2: phx_surfshare register failed (%d)", gr);
+            __atomic_store_n(&sysctlUp_, 1u, __ATOMIC_RELEASE);
+        } else {
+            phx_os_log(os_, PHX_OS_LOG_ERROR, "v2: sysctl table register failed (%d)", r);
+        }
     }
     phx_os_mutex_unlock(sysctlLock_);
 }
@@ -1260,6 +1290,27 @@ IOReturn PhxBringup::callPlatformFunction(const OSSymbol *fn, bool wait, void *p
     if (fn && fn->isEqualTo(PHX_TELEMETRY_FN)) {
         if (!p1) return kIOReturnBadArgument;
         telemetrySnapshot(static_cast<PhxGpuTelemetrySnapshot *>(p1));
+        return kIOReturnSuccess;
+    }
+    if (fn && fn->isEqualTo(phx::v2::kPhxSurfResolveFn)) {
+        // The display path asks, for the IOSurface OBJECT it is about to flip, which shared backing generation is
+        // live and which composited version carries it. In-kernel only; id-only queries are impossible.
+        if (!p1) return kIOReturnBadArgument;
+        phx::v2::PhxSurfResolveEsc *e = static_cast<phx::v2::PhxSurfResolveEsc *>(p1);
+        if (e->version != phx::v2::kPhxSurfResolveVersion) return kIOReturnUnsupported;
+        e->status = static_cast<uint32_t>(surfaceResolve(e->identity, e->surfaceID, e->plane, &e->backingRef,
+                                                         &e->seq, &e->state));
+        return kIOReturnSuccess;
+    }
+    if (fn && fn->isEqualTo(phx::v2::kPhxSurfPresentFn)) {
+        // The display path's latch confirmation. In-kernel only (a user client cannot reach this symbol), and the
+        // fence re-checks everything: the exact IOSurface object, the version, the live backing generation, the
+        // Composited state, and a nonzero latch token. The reply is in band so the caller can log the refusal.
+        if (!p1) return kIOReturnBadArgument;
+        phx::v2::PhxSurfPresentEsc *e = static_cast<phx::v2::PhxSurfPresentEsc *>(p1);
+        if (e->version != phx::v2::kPhxSurfPresentVersion) return kIOReturnUnsupported;
+        e->status = static_cast<uint32_t>(surfacePresentLatched(e->identity, e->surfaceID, e->plane, e->seq,
+                                                                e->backingRef, e->head, e->latchToken));
         return kIOReturnSuccess;
     }
     return IOService::callPlatformFunction(fn, wait, p1, p2, p3, p4);
