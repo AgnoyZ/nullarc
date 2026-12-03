@@ -133,6 +133,13 @@ authorized IOSurface backing
   bad frame, so it never inflates the fallback or latch-timeout totals that an
   operator reads as a scaling failure. Frame drops on a dark panel still take
   HOME, so display sleep cannot leave a slot frame on the pipe into wake.
+- **Sleep/wake retains the front frame.** Both `setPowerState(0)` (system sleep)
+  and `displayPower(false)` set one state flag before HOME; a frame racing the
+  transition is dropped as asleep, not as a latch timeout. The pin over the frame
+  on the pipe is kept through sleep (a kept pin is a leak, a freed one is a torn
+  screen) and is given back only when the first post-wake frame's own latch
+  confirms, or on a confirmed HOME. Repeated wake follows the same rule: one
+  supersede per accepted frame, never a release on wake itself.
 - Still not wired: #29 has not yet installed `scaledHandoff` (its transaction
   lands on its own branch), so until it does every scaled frame is refused
   here, which is the correct fail-closed state.
