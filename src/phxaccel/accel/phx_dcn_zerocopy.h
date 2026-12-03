@@ -379,4 +379,62 @@ inline constexpr uint32_t kPhxSurfResolveVersion = 1;
 inline constexpr const char *kPhxSurfPresentFn = "phxSurfPresent";
 inline constexpr const char *kPhxSurfResolveFn = "phxSurfResolve";
 
+// v2 of the latch report: the display names the pin, the HUBP primary address it read back and the VMID nibble.
+// Must stay byte-identical with PhxV2Tables.h (72 bytes).
+struct PhxSurfPresentEsc2 {
+    uint32_t version;     // 2
+    uint32_t surfaceID;
+    uint32_t plane;
+    uint32_t head;
+    uint32_t backingRef;
+    uint32_t status;      // out: phx::Status
+    uint64_t seq;
+    uint64_t latchToken;
+    void    *identity;
+    uint64_t lease;
+    uint64_t address;
+    uint32_t vmid;
+    uint32_t reserved;
+};
+static_assert(sizeof(PhxSurfPresentEsc2) == 72, "PhxSurfPresentEsc2 v2 is 72 bytes");
+inline constexpr uint32_t kPhxSurfPresentVersion2 = 2;
+
+// Acquire the canonical registry backing for a DCN flip: pins it, returns its authoritative layout, every 4 KiB
+// physical page, the backing generation and the newest composited version bound to it. Byte-identical with
+// PhxV2Tables.h (96 bytes).
+struct PhxSurfDcnAcquireEsc {
+    uint32_t version;     // 1
+    uint32_t surfaceID;
+    uint32_t plane;
+    uint32_t head;
+    uint32_t width;
+    uint32_t height;
+    uint32_t pitch;
+    uint32_t format;      // PHXN_SS_FMT_*
+    uint32_t maxPages;
+    uint32_t status;      // out: phx::Status
+    uint32_t backingRef;
+    uint32_t pageCount;
+    uint32_t reserved[3];
+    uint64_t seq;
+    uint64_t lease;
+    void    *identity;
+    uint64_t *pages;
+};
+static_assert(sizeof(PhxSurfDcnAcquireEsc) == 96, "PhxSurfDcnAcquireEsc v1 is 96 bytes");
+
+struct PhxSurfDcnReleaseEsc {
+    uint32_t version;     // 1
+    uint32_t head;
+    uint32_t status;      // out: phx::Status
+    uint32_t reserved;
+    uint64_t lease;
+};
+static_assert(sizeof(PhxSurfDcnReleaseEsc) == 24, "PhxSurfDcnReleaseEsc v1 is 24 bytes");
+
+inline constexpr uint32_t kPhxSurfDcnAcquireVersion = 1;
+inline constexpr uint32_t kPhxSurfDcnReleaseVersion = 1;
+inline constexpr const char *kPhxSurfDcnAcquireFn = "phxSurfDcnAcquire";
+inline constexpr const char *kPhxSurfDcnReleaseFn = "phxSurfDcnRelease";
+
 } // namespace phx::dcnzc
