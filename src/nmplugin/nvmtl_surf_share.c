@@ -14,6 +14,7 @@
 // "not available" and the old path stays in use.
 //
 #include "nvmtl_surf_share.h"
+#include "nvmtl_vk.h"
 #include "../uapi/phx_surf_share_c.h"
 
 #include <pthread.h>
@@ -58,10 +59,15 @@ struct nvmtl_ss_provider_v1 {
 };
 typedef void (*nvmtl_ss_set_provider_fn)(const struct nvmtl_ss_provider_v1 *);
 typedef int (*nvmtl_ss_available_fn)(void);
+typedef uint64_t (*nvmtl_ss_ticket_fn)(void);
+__attribute__((weak)) nvmtl_submit_ticket_fn nvmtl_submit_ticket;
 
 static nvmtl_ss_set_provider_fn g_ss_set_provider;
+static nvmtl_ss_ticket_fn g_ss_ticket;
 static struct nvmtl_ss_provider_v1 g_ss_provider;
 static int g_ss_provider_installed;
+static uint64_t nvmtl_ss_last_submit(void) { return g_ss_ticket ? g_ss_ticket() : 0; }
+static int nvmtl_ss_ticket_hooks_installed;
 
 static void *nvmtl_ss_provider_adopt(uint64_t connection, int *capable_out)
 {
@@ -74,12 +80,34 @@ static void *nvmtl_ss_provider_adopt(uint64_t connection, int *capable_out)
     return c;
 }
 
+static phx_ss_client *nvmtl_ss_borrowed_client(void)
+{
+    phx_ss_client *c = phx_ss_process_client();
+    pthread_mutex_lock(&g_ss_lock);
+    if (c && g_ss != c) { g_ss = c; g_ss_state = 1; }
+    pthread_mutex_unlock(&g_ss_lock);
+    return c;
+}
+
+/* Same refresh as nvmtl_ss_borrowed_client(), for callers that already hold g_ss_lock.
+ * Non-recursive mutexes make the unlocked helper unsafe inside bind/publish/release. */
+static phx_ss_client *nvmtl_ss_borrowed_client_locked(void)
+{
+    phx_ss_client *c = phx_ss_process_client();
+    if (c && g_ss != c) { g_ss = c; g_ss_state = 1; }
+    return c;
+}
+
 static void nvmtl_ss_provider_clear(void)
 {
     pthread_mutex_lock(&g_ss_lock);
     g_ss = NULL;
     g_ss_state = 0;
     pthread_mutex_unlock(&g_ss_lock);
+    // The process-global registration must be dropped here, before the owner (RADV) closes the io_connect_t.
+    // Callers must not have to remember phx_ss_adopt_process_client(NULL) alongside this callback.
+    phx_ss_adopt_process_client(NULL);
+    if (nvmtl_ss_ticket_hooks_installed) nvmtl_submit_ticket = NULL;
     phx_ss_clear_submits();
     nvmtl_ss_log_once("phx surf-share: connection registration cleared before close");
 }
@@ -89,8 +117,17 @@ static void nvmtl_ss_provider_clear(void)
  * ticket, and the kernel still rejects old/cross-surface tickets on ARM. */
 void nvmtl_ss_provider_note_submit_for(uint64_t seq, uint32_t surfaceID, uint32_t plane, uint32_t generation)
 {
-    if (seq && surfaceID)
+    if (seq && surfaceID && generation)
         phx_ss_note_submit_for_surface(seq, surfaceID, plane, generation);
+}
+
+int nvmtl_ss_note_submit_transaction(uint64_t seq, uint32_t surfaceID, uint32_t plane, uint32_t generation)
+{
+    // The transaction's target is explicit. A normal submit with no surface target, a failed/early-returned submit,
+    // or an unknown generation records no ticket; no caller may fall back to the global newest sequence.
+    if (!seq || !surfaceID || !generation || plane != 0) return 0;
+    nvmtl_ss_provider_note_submit_for(seq, surfaceID, plane, generation);
+    return 1;
 }
 
 /* Called from the plugin once libvulkan_radeon is dlopened. Missing symbol or a
@@ -102,7 +139,8 @@ void nvmtl_surf_share_register_provider(void *icd_handle)
     if (!e || e[0] != '1') return;
     nvmtl_ss_available_fn available = (nvmtl_ss_available_fn)dlsym(icd_handle, "radv_darwin_surf_share_available");
     g_ss_set_provider = (nvmtl_ss_set_provider_fn)dlsym(icd_handle, "radv_darwin_surf_share_set_provider");
-    if (!available || !g_ss_set_provider || available() != 1 || !g_ss_set_provider) {
+    g_ss_ticket = (nvmtl_ss_ticket_fn)dlsym(icd_handle, "radv_darwin_surf_share_last_ticket");
+    if (!available || !g_ss_set_provider || !g_ss_ticket || available() != 1) {
         g_ss_set_provider = NULL;
         nvmtl_ss_log_once("phx surf-share: RADV provider ABI absent - old path");
         return;
@@ -114,6 +152,12 @@ void nvmtl_surf_share_register_provider(void *icd_handle)
     g_ss_provider.note_submit = nvmtl_ss_provider_note_submit_for;
     g_ss_set_provider(&g_ss_provider);
     g_ss_provider_installed = 1;
+    if (!nvmtl_ss_ticket_hooks_installed) {
+        // Installed only after the versioned provider ABI is present. This is the exact seq the Mesa hook just
+        // recorded for the successful submit, never a guessed or global-newest fallback.
+        nvmtl_submit_ticket = nvmtl_ss_last_submit;
+        nvmtl_ss_ticket_hooks_installed = 1;
+    }
     nvmtl_ss_log_once("phx surf-share: provider registered with RADV");
 }
 
@@ -146,7 +190,7 @@ int nvmtl_surf_share_on(void)
 
     /* The process's registered connection, if the winsys has opened one yet. If not, stay undecided (-1) and let
      * a later bind look again: the plugin can be used before RADV has opened its shared connection. */
-    phx_ss_client *c = phx_ss_process_client();
+    phx_ss_client *c = nvmtl_ss_borrowed_client();
     pthread_mutex_lock(&g_ss_lock);
     if (g_ss_state < 0 && c) {
         g_ss = c;
@@ -184,7 +228,7 @@ int nvmtl_surf_share_bind(uint32_t surfaceID, uint32_t plane, uint32_t format, u
     struct nvmtl_ss_binding *slot = NULL;
     for (unsigned i = 0; i < NVMTL_SS_MAX_SURFACES; i++)
         if (!g_ss_bindings[i].surfaceID) { slot = &g_ss_bindings[i]; break; }
-    phx_ss_client *c = g_ss;
+    phx_ss_client *c = nvmtl_ss_borrowed_client_locked();
     pthread_mutex_unlock(&g_ss_lock);
     if (!slot || !c) return -1;
 
@@ -209,24 +253,26 @@ int nvmtl_surf_share_bind(uint32_t surfaceID, uint32_t plane, uint32_t format, u
 
 /* ARM one produced version and publish the exact ticket the kernel acknowledged. This is the production bridge from
  * the GPU completion mark to the fence: without COMPOSITE the fence never reaches Composited and the display path has
- * no version it may name (it must not pick a "newest" of its own). ARM/COMPOSITE are two calls so the seq we publish
- * is the one the kernel returned after binding the ticket to THIS connection, the surface object and its backing
- * generation -- not a seq guessed from this process's counter. */
-int nvmtl_surf_share_publish(uint32_t surfaceID, uint64_t *seqOut)
+ * no version it may name. ARM/COMPOSITE are two calls so the seq we publish is the one the kernel returned after
+ * binding the ticket to THIS connection, the surface object and its backing generation -- not a seq guessed from
+ * this process's counter. `generation` is the registry generation the caller actually wrote; 0 selects the legacy
+ * newest-per-surface behaviour for old callers/tests only. */
+static int nvmtl_surf_share_publish_at(uint32_t surfaceID, uint32_t plane, uint32_t generation, uint64_t *seqOut)
 {
     if (seqOut) *seqOut = 0;
     if (!surfaceID || !nvmtl_surf_share_on()) return -1;
 
-    /* The ticket is the RADV submit this process really made over THIS surface/plane. The global newest submit
-     * would let a frame for another backing be published here; the kernel would still refuse it, but the version
-     * would never advance. RADV records the ticket per surface with phx_ss_note_submit_for_surface(). */
-    uint64_t seq = phx_ss_last_submit_for_surface(surfaceID, 0, NULL);
+    /* The ticket is the RADV submit this process really made over THIS surface/plane/registry generation. A global
+     * newest or a plain per-surface newest can fence an old backing; an exact-generation publisher must name the
+     * generation its submit recorded. */
+    const uint64_t seq = generation
+        ? phx_ss_submit_for_surface_generation(surfaceID, plane, generation)
+        : phx_ss_last_submit_for_surface(surfaceID, plane, NULL);
     if (!seq) return -1;
 
     pthread_mutex_lock(&g_ss_lock);
     struct nvmtl_ss_binding *b = binding_locked(surfaceID);
-    phx_ss_client *c = g_ss;
-    uint32_t plane = 0;   /* v1 shares plane 0 only; the kernel refuses other planes */
+    phx_ss_client *c = nvmtl_ss_borrowed_client_locked();
     pthread_mutex_unlock(&g_ss_lock);
     if (!b || !c) return -1;
 
@@ -261,6 +307,17 @@ int nvmtl_surf_share_publish(uint32_t surfaceID, uint64_t *seqOut)
     return 0;
 }
 
+int nvmtl_surf_share_publish(uint32_t surfaceID, uint64_t *seqOut)
+{
+    return nvmtl_surf_share_publish_at(surfaceID, 0, 0, seqOut);
+}
+
+int nvmtl_ss_publish_frame(uint32_t surfaceID, uint32_t plane, uint32_t generation, uint64_t *seqOut)
+{
+    if (!surfaceID || !generation || plane != 0) return -1;
+    return nvmtl_surf_share_publish_at(surfaceID, plane, generation, seqOut);
+}
+
 int nvmtl_surf_share_arm(uint32_t surfaceID)
 {
     uint64_t seq = 0;
@@ -271,7 +328,7 @@ int nvmtl_surf_share_release(uint32_t surfaceID)
 {
     pthread_mutex_lock(&g_ss_lock);
     struct nvmtl_ss_binding *b = binding_locked(surfaceID);
-    phx_ss_client *c = g_ss;
+    phx_ss_client *c = nvmtl_ss_borrowed_client_locked();
     uint32_t bo = b ? b->bo : 0;
     pthread_mutex_unlock(&g_ss_lock);
     if (!b || !c || !bo) return -1;

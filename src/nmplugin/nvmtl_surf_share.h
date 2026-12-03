@@ -23,6 +23,16 @@ void nvmtl_surf_share_register_provider(void *icd_handle);
 // Provider callback: record a successful submit under its exact surface/plane/generation.
 void nvmtl_ss_provider_note_submit_for(uint64_t seq, uint32_t surfaceID, uint32_t plane, uint32_t generation);
 
+/* Producer transaction: a caller that has just made a RADV submit on the borrowed N48N connection declares the
+ * exact IOSurface backing that submit wrote. The ticket is recorded for that surface/plane/generation only; a
+ * NULL gss sequence or a zero surface/generation records nothing. It is safe on the old path. */
+int nvmtl_ss_note_submit_transaction(uint64_t seq, uint32_t surfaceID, uint32_t plane, uint32_t generation);
+
+/* Publish a specific recorded frame identity. No newest-seq and no all-bindings broadcast: the exact
+ * generation must still be the one recorded with the ticket. Returns 0 only after the kernel ACKed ARM and
+ * COMPOSITE for that same ticket. */
+int nvmtl_ss_publish_frame(uint32_t surfaceID, uint32_t plane, uint32_t generation, uint64_t *seqOut);
+
 // 1 when the service is usable (this process's winsys connection is registered and the plugin is opted in); the
 // plugin never opens a connection of its own -- see the CONNECTION note in the .c. Cheap: a cached state read.
 int nvmtl_surf_share_on(void);

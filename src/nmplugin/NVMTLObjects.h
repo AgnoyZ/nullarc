@@ -45,6 +45,7 @@ static inline void *nvmtl_buf_cpu(NVMTLBuffer *b) { nvmtl_buf_settle(b); return 
   uint32_t _viewType, _viewSlices, _relativeLevel, _relativeSlice;
   uint32_t _baseSlice, _baseLevel;
   uint32_t _surfSeed, _surfGen; BOOL _surfSynced, _surfOwned;
+  uint32_t _ssGeneration;   /* selector-23 registry generation of the last committed write to this backing */
   nvk_buffer _vramBuf; BOOL _vramOn;
   nvk_buffer _hostBuf; BOOL _hostOn;   // the image lies on the IOSurface's own pages (nvmtl_surface_image_create)
   BOOL _hostCopy; size_t _hostRow;     // or a private image the GPU copies to and from those pages (_hostBuf, rows _hostRow apart)

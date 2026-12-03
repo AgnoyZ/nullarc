@@ -18,6 +18,8 @@
     unsigned encoders;
     NSArray *signals;
     nvmtl_inflight *inflight;
+    uint64_t ssTicket;        /* the successful N48N submit ticket for this part, if any */
+    NSMutableArray *ssTargets; /* NVMTLFrameTarget objects for exact backing publication */
     int aheadFailed;
     BOOL waitFolded;
     BOOL aheadEmpty;
@@ -42,6 +44,18 @@ static int nvmtl_gsub_finish(NVMTLSubmissionPart *part) {
 }
 @end
 @implementation NVMTLPendingSurfaceWrite @end
+// The generation a part will publish is snapshotted when the surface is marked dirty, before the part is sealed.
+// A texture that has no selector-23 binding keeps _ssGeneration == 0 and no frame target is recorded.
+static void nvmtl_ss_mark_generation(NVMTLTexture *t) {
+    if (!t) return;
+    NVMTLTexture *r = t->_parent ?: t;
+    if (r->_surf && r->_vramOn && !r->_ssGeneration) r->_ssGeneration = nvmtl_vram_gen(r->_surf, r->_plane);
+}
+@interface NVMTLFrameTarget : NSObject {
+@public uint32_t surfaceID, plane, generation;
+}
+@end
+@implementation NVMTLFrameTarget @end
 // Queue keys and command-buffer references are weak. An abandoned recording is
 // never registered; completion removes committed entries without retaining VRAM.
 static NSMapTable *nvmtl_surface_writers;
@@ -386,6 +400,20 @@ static BOOL nvmtl_surface_commit_wait(NVMTLCommandBuffer *cb) {
     part->commands = _c;
     memset(&_c, 0, sizeof(_c));
     part->resources = [(NVMTLResSet *)_resources nvmtlTakeAll]; part->surfaces = [_surfDirty copy];
+    // Snapshot the exact backing identity at seal time: the surface's seed/tag can move before this part reaches
+    // the GPU, and a later frame must not borrow this part's ticket. No surface target records nothing.
+    for (NVMTLTexture *t in part->surfaces) {
+        NVMTLTexture *r = t->_parent ?: t;
+        nvmtl_ss_mark_generation(t);
+        if (!r->_surf || !r->_vramOn || r->_plane != 0 || !r->_ssGeneration) continue;
+        NVMTLFrameTarget *target = [NVMTLFrameTarget new];
+        target->surfaceID = (uint32_t)IOSurfaceGetID(r->_surf);
+        target->plane = (uint32_t)r->_plane;
+        target->generation = r->_ssGeneration;
+        if (!part->ssTargets) part->ssTargets = [NSMutableArray new];
+        [part->ssTargets addObject:target];
+    }
+    part->ssTicket = 0;
     // Another process may read an IOSurface once its writer is scheduled, and nothing orders its queue after ours.
     static int after = -1; if (after < 0) { const char *e = getenv("NVMTL_SCHEDULE_AFTER_SURFACE_WRITES"); after = e && e[0] == '1'; }
     NVMTLTexture *drawable = _present ? (_present->_parent ?: _present) : nil;
@@ -665,6 +693,7 @@ static void nvmtl_prepare_submission_copies(NVMTLSubmissionPart *part) {
             return NO;
         }
         part->inflight = f;
+        part->ssTicket = f->ssTicket;
         nvmtl_evfold_promise_part(part);
         const unsigned long long n = atomic_fetch_add(&gsub_inflight, 1) + 1;
         if (n > atomic_load(&gsub_peak)) atomic_store(&gsub_peak, n);
@@ -726,7 +755,13 @@ static void nvmtl_gsub_ahead_pass1(void) {
         else {
             nvmtl_prepare_submission_copies(part);
             for (NVMTLBuffer *buffer in part->copyInputs) nvmtl_buffer_sync_in(buffer);
-            result = nvmtl_vk_submit_wait(&part->commands);
+            nvmtl_inflight *inlinePart = nvmtl_vk_inflight_new();
+            if (!inlinePart) result = -1;
+            else {
+                result = nvmtl_vk_submit_begin(&part->commands, inlinePart);
+                if (!result) { part->ssTicket = inlinePart->ssTicket; result = nvmtl_vk_submit_finish(inlinePart); }
+                nvmtl_vk_inflight_free(inlinePart);
+            }
         }
         if (result == -2) {
             if (!nvmtl_quarantined_parts) nvmtl_quarantined_parts = [NSMutableArray new];
@@ -734,11 +769,24 @@ static void nvmtl_gsub_ahead_pass1(void) {
         }
         if (result == 0) [self nvmtlCollectDeviceTiming:&part->commands];
         BOOL published = result == 0;
+        if (published && part->ssTicket) {
+            // Only the exact successful submit ticket is handed over. A normal submit with no target, a failed
+            // submit, or a part sealed before a surface became eligible records nothing.
+            for (NVMTLFrameTarget *target in part->ssTargets)
+                nvmtl_ss_note_submit_transaction(part->ssTicket, target->surfaceID, target->plane, target->generation);
+        }
         if (published) {
             // the GPU has finished this part: its surfaces' kernel marks are released (nvmtl_ws_part_landed) before the
             // surface work below, which takes the surface's own lock
             NSMutableArray *settled = [NSMutableArray new];
             for (NVMTLTexture *texture in nvmtl_ws_part_landed(self, _nextPart, settled)) if (![texture nvmtlSurfaceOut]) published = NO;
+            if (published && result == 0) {
+                // ARM/COMPOSITE the exact frame identity with the same ticket just recorded. A refusal is a
+                // synchronous, in-band failure: the old copy/mark path has already completed and is unchanged.
+                for (NVMTLFrameTarget *target in part->ssTargets)
+                    if (nvmtl_ss_publish_frame(target->surfaceID, target->plane, target->generation, NULL) != 0)
+                        published = NO;
+            }
             if (!nvmtl_ws_publish_settled(settled, self)) published = NO;
             for (NVMTLBuffer *buffer in nvmtl_submission_copies(part->resources, YES)) nvmtl_buffer_sync_out(buffer);
         }
