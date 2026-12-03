@@ -320,6 +320,60 @@ void testFixtureDifferentBackingSameId() {
            HandoffRefusal::None);
 }
 
+// The release channel #29 uses names only a lease. The ring is what turns that into the head the pin was taken for,
+// and it retires a lease exactly once: HOME (take) or a newer frame's latch (supersede), never both.
+void testLeaseRing() {
+    LeaseRing ring;
+    uint32_t head = 99;
+    assert(!ring.find(11, &head));
+    assert(ring.count() == 0);
+    assert(ring.add(11, 0) && ring.add(12, 2));
+    assert(ring.count() == 2);
+    assert(ring.find(11, &head) && head == 0);
+    assert(ring.find(12, &head) && head == 2);
+    assert(ring.take(11, &head) && head == 0);   // HOME retires it, with the head the pin was taken for
+    assert(!ring.find(11, &head));
+    assert(!ring.take(11, &head));               // a second release is a no-op, never a second release
+    assert(ring.count() == 1);
+
+    // A newer frame's own latch retires every OTHER recorded lease and keeps the one that just latched.
+    ring.add(13, 1);
+    uint32_t retired = 0;
+    uint64_t seen[LeaseRing::kCapacity]{};
+    uint32_t heads[LeaseRing::kCapacity]{};
+    const uint32_t n = ring.supersede(13, [&](uint64_t lease, uint32_t h) {
+        if (retired < LeaseRing::kCapacity) { seen[retired] = lease; heads[retired] = h; }
+        ++retired;
+    });
+    assert(n == 1 && retired == 1 && seen[0] == 12 && heads[0] == 2);
+    assert(ring.count() == 1 && ring.find(13, &head) && head == 1);
+    ring.clear();
+    assert(ring.count() == 0);
+
+    // Full ring: the newest lease is kept and NOT evicted -- leaking one pin is the safe direction.
+    for (uint32_t i = 0; i < LeaseRing::kCapacity; ++i) assert(ring.add(100 + i, i));
+    assert(!ring.add(200, 3));
+    assert(ring.count() == LeaseRing::kCapacity);
+    assert(!ring.find(200, &head));
+}
+
+// The NullMoth P0 classification: no head and a dark panel describe the display, so they win over format/geometry,
+// and a latch timeout is only ever reached when everything before it passed.
+void testDropClassification() {
+    using phx::dcnzc::classifyRefusal;
+    assert(classifyRefusal(true, false, true, true, false) == DropReason::None);
+    assert(classifyRefusal(false, false, true, true, false) == DropReason::NoHead);
+    assert(classifyRefusal(false, true, false, false, true) == DropReason::NoHead);   // the display wins
+    assert(classifyRefusal(true, true, true, true, true) == DropReason::DisplayAsleep);
+    assert(classifyRefusal(true, false, false, true, true) == DropReason::Format);
+    assert(classifyRefusal(true, false, true, false, true) == DropReason::Geometry);
+    assert(classifyRefusal(true, false, true, true, true) == DropReason::LatchTimeout);
+    // Every classified reason is distinct: an operator reading the counters can tell them apart.
+    assert(DropReason::NoHead != DropReason::DisplayAsleep && DropReason::DisplayAsleep != DropReason::Format &&
+           DropReason::Format != DropReason::Geometry && DropReason::Geometry != DropReason::LatchTimeout &&
+           DropReason::LatchTimeout != DropReason::None);
+}
+
 } // namespace
 
 int main() {
@@ -332,6 +386,8 @@ int main() {
     testFixtureSamePages();
     testFixtureDifferentBackingSameId();
     testFixtureLongTermReuse();
+    testLeaseRing();
+    testDropClassification();
     std::printf("dcn handoff contract: 2880x1800/11520 pages reach the DCN table, 1440x900 never CPU-scales\n");
     return 0;
 }

@@ -169,6 +169,108 @@ enum class ReleasePoint : uint8_t { None = 0, NewLatch = 1, Home = 2 };
 
 inline constexpr bool releasePermitted(ReleasePoint point) { return point != ReleasePoint::None; }
 
+// ---- giving an accepted pin back (#29 -> #30) -------------------------------------------------------------------
+// A pin whose handoff() returned true belongs to the transaction, but only #30 knows which head and which registry
+// entry it names. #29 calls this at the ONE point its own latch rule permits: after HOME is confirmed (end()).
+// A replacement frame's own confirmed latch needs no call: zcHandOffScaledLocked treats a successful handoff as
+// NewLatch and releases every older scaled lease itself. Never called on a timeout, a failed latch or kTxHomeFailed
+// -- those keep the pin, and a kept pin is a leak, which is the safe direction.
+// `lease` is the value the callback received in VerifiedBacking::lease (0 is a no-op).
+using ScaledReleaseFn = void (*)(uint64_t lease);
+inline ScaledReleaseFn scaledRelease = nullptr;
+
+// The display's own bookkeeping for leases it handed to the transaction: lease value -> the head it was pinned for.
+// #29 never names a head, and phxfb never guesses one at release time. A replacement frame's own confirmed latch
+// is what retires every older lease (supersede); HOME retires the last (take). When the ring is full the pin is
+// kept and the caller counts it: evicting a live lease would free pages a pipe may still scan.
+class LeaseRing {
+public:
+    static constexpr uint32_t kCapacity = 4;
+
+    bool add(uint64_t lease, uint32_t head) {
+        if (!lease) return false;
+        for (uint32_t i = 0; i < kCapacity; ++i)
+            if (slot_[i] == lease) { head_[i] = head; return true; }
+        for (uint32_t i = 0; i < kCapacity; ++i)
+            if (!slot_[i]) { slot_[i] = lease; head_[i] = head; return true; }
+        return false;
+    }
+
+    bool find(uint64_t lease, uint32_t *headOut) const {
+        for (uint32_t i = 0; i < kCapacity; ++i)
+            if (slot_[i] && slot_[i] == lease) { if (headOut) *headOut = head_[i]; return true; }
+        return false;
+    }
+
+    // Remove one lease and answer the head it was pinned for. False when it was never recorded (already retired, or
+    // an overflow): a release the ring cannot name is not performed here.
+    bool take(uint64_t lease, uint32_t *headOut) {
+        for (uint32_t i = 0; i < kCapacity; ++i)
+            if (slot_[i] && slot_[i] == lease) {
+                if (headOut) *headOut = head_[i];
+                slot_[i] = 0;
+                head_[i] = 0;
+                return true;
+            }
+        return false;
+    }
+
+    // A newer frame's own latch is confirmed: every OTHER recorded lease may be given back now. `release` is called
+    // once per retired lease with (lease, head). Returns how many were retired.
+    template <typename Fn>
+    uint32_t supersede(uint64_t keep, Fn release) {
+        uint32_t retired = 0;
+        for (uint32_t i = 0; i < kCapacity; ++i) {
+            if (!slot_[i] || slot_[i] == keep) continue;
+            const uint64_t lease = slot_[i];
+            const uint32_t head = head_[i];
+            slot_[i] = 0;
+            head_[i] = 0;
+            release(lease, head);
+            ++retired;
+        }
+        return retired;
+    }
+
+    uint32_t count() const {
+        uint32_t n = 0;
+        for (uint32_t i = 0; i < kCapacity; ++i)
+            if (slot_[i]) ++n;
+        return n;
+    }
+
+    void clear() {
+        for (uint32_t i = 0; i < kCapacity; ++i) { slot_[i] = 0; head_[i] = 0; }
+    }
+
+private:
+    uint64_t slot_[kCapacity]{};
+    uint32_t head_[kCapacity]{};
+};
+
+// ---- why a frame was not programmed (NullMoth P0) ---------------------------------------------------------------
+// Classified SEPARATELY so an operator can tell a dark/asleep panel from an unsupported format from a latch that
+// never came; folding them into one "fallback" counter is what hides a broken scaler behind a sleeping display.
+// Order matters: no head and a dark panel describe the display, not the backing, so they win over format/geometry.
+enum class DropReason : uint8_t {
+    None = 0,
+    NoHead,         // the head is not attached/present: nothing to scan into
+    DisplayAsleep,  // display sleep / backlight dark: frames are dropped, not refused as bad
+    Format,         // the backing's pixel format cannot be scanned (never CPU-converted here)
+    Geometry,       // width/height/pitch are not this mode's (a scaled layout is neither: it has its own kind)
+    LatchTimeout,   // a flip was programmed and its own latch never confirmed within the budget
+};
+
+inline DropReason classifyRefusal(bool headPresent, bool displayAsleep, bool formatSupported, bool geometryValid,
+                                  bool timedOut) {
+    if (!headPresent) return DropReason::NoHead;
+    if (displayAsleep) return DropReason::DisplayAsleep;
+    if (!formatSupported) return DropReason::Format;
+    if (!geometryValid) return DropReason::Geometry;
+    if (timedOut) return DropReason::LatchTimeout;
+    return DropReason::None;
+}
+
 // ---- presented evidence -----------------------------------------------------------------------------------------
 // A frame is presented only when the address/VMID the driver programmed for THIS frame are the ones HUBP reports
 // as current (pending and update-locked clear, programmed == EARLIEST_INUSE, VMID nibble equal). This wraps the

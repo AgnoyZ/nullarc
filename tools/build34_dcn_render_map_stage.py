@@ -9,7 +9,9 @@ from test_build34_exact_ownership import method
 DRIVER = "src/phxbringup/PhxBringup.cpp"
 DRIVER_SHA256 = "81f45aa2e8166bc6ebed4106129bebebfd70f9b4bbea6dbe389be46263e3c699"
 ABI = "src/phxbringup/PhxNativeABI.h"
-ABI_SHA256 = "eba2090c0b9c1174e33f03cc63651add59e9e433743811d1b57a7ed2d981b782"
+# Selector 23 (PHXN_SEL_SURF_SHARE) was reserved additively in 51c48c2; ABI 1.12 itself is unchanged. This stage
+# hashes the ABI but never parses it, so the pin moves with that additive block.
+ABI_SHA256 = "8db89d9f26f338800db49ad1ef5938dc346ddb500bdca9a6e3f948763630d71f"
 
 
 def stage(driver, abi):
