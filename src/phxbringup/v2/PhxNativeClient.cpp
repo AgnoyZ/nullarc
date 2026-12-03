@@ -161,8 +161,13 @@ IOReturn IOAccelPhxNativeClient::doHello(IOExternalMethodArguments *a) {
     if (want & ~static_cast<uint64_t>(PHXN_HELLO_F_MINOR | PHXN_HELLO_F_SURFSHARE)) return kIOReturnBadArgument;
     if (a->scalarInput[0] != PHXN_ABI_VERSION) return kIOReturnUnsupported;
     hello_ = true;
+    // Advertise SURFSHARE only while the gate is on: the capability bit means "usable now", not "compiled in".
+    // The gate is read again on every mutating selector-23 op, so turning it off later still stops new grants.
+    const uint64_t surfShare = (want & PHXN_HELLO_F_SURFSHARE) && owner_->surfShareEnabled()
+                                   ? static_cast<uint64_t>(PHXN_HELLO_F_SURFSHARE)
+                                   : 0;
     a->scalarOutput[0] = PHXN_ABI_VERSION | ((want & PHXN_HELLO_F_MINOR) ? static_cast<uint64_t>(PHXN_ABI_MINOR) << 16 : 0) |
-                         (want & PHXN_HELLO_F_SURFSHARE);
+                         surfShare;
     a->scalarOutput[1] = kKextBuild;
     a->scalarOutput[2] = PHXN_MAX_IBS;
     a->scalarOutput[3] = PHXN_VMID;
@@ -184,8 +189,11 @@ IOReturn IOAccelPhxNativeClient::doQueryInfo(IOExternalMethodArguments *a) {
     inf.abi_version = PHXN_ABI_VERSION;
     inf.kext_build = kKextBuild;
     inf.reserved[2] = PHXN_ABI_MINOR;
-    inf.flags = PHXN_INFO_S1B_POSITIVE | PHXN_INFO_NATIVE_BOOT | PHXN_INFO_SURFSHARE;
-    inf.reserved[3] = PHXN_SURF_SHARE_VERSION;
+    // SURFSHARE is reported only while debug.phx_surfshare is on, matching what HELLO would grant right now. The
+    // version is advertised with it; a client that reads 0 falls back to the copy path without probing selector 23.
+    inf.flags = PHXN_INFO_S1B_POSITIVE | PHXN_INFO_NATIVE_BOOT |
+                (owner_->surfShareEnabled() ? PHXN_INFO_SURFSHARE : 0u);
+    inf.reserved[3] = owner_->surfShareEnabled() ? PHXN_SURF_SHARE_VERSION : 0u;
     inf.vmid = PHXN_VMID;
     inf.gb_addr_config = 0x00000242u;
     inf.gc_version = (11u << 16) | 1u;
@@ -413,6 +421,7 @@ IOReturn IOAccelPhxNativeClient::doSubmit(IOExternalMethodArguments *a) {
         const phx::Status r = owner_->sched().submit(vmid_, gfx, va, dw, h.num_ibs, &t, proc_selfpid());
         if (r != phx::Status::Ok) return statusToIor(r);
         emitted_ = t.seq;
+        noteTicket(t.seq, t.generation);
         table_.setLastSeq(t.seq);
         owner_->vmidNoteSeq(vmid_, t.seq);
         if (haveFence) {
@@ -427,6 +436,25 @@ IOReturn IOAccelPhxNativeClient::doSubmit(IOExternalMethodArguments *a) {
     if (haveFence) writePendingFence(seq);
     a->scalarOutput[0] = seq;
     return kIOReturnSuccess;
+}
+
+// Only a successful Scheduler::submit records a ticket. The CPU-simulated submit path (no GPU) never calls this,
+// so an ARM naming its counter value is refused: a version can never be fenced on work that never ran.
+void IOAccelPhxNativeClient::noteTicket(uint64_t seq, uint32_t generation) {
+    const uint32_t slot = __atomic_fetch_add(&recentPos_, 1u, __ATOMIC_RELAXED) % kRecentTickets;
+    __atomic_store_n(&recentSeq_[slot], seq, __ATOMIC_RELAXED);
+    __atomic_store_n(&recentGen_[slot], generation, __ATOMIC_RELAXED);
+}
+
+bool IOAccelPhxNativeClient::recentTicket(uint64_t seq, uint32_t *generationOut) const {
+    if (!seq) return false;
+    for (uint32_t i = 0; i < kRecentTickets; i++) {
+        if (__atomic_load_n(&recentSeq_[i], __ATOMIC_RELAXED) == seq) {
+            if (generationOut) *generationOut = __atomic_load_n(&recentGen_[i], __ATOMIC_RELAXED);
+            return true;
+        }
+    }
+    return false;
 }
 
 void IOAccelPhxNativeClient::writePendingFence(uint64_t seq) {

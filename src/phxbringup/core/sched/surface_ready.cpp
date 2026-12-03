@@ -135,17 +135,40 @@ void SurfaceReady::applyResetLocked(uint32_t newGeneration) {
 }
 
 // ---- producer ------------------------------------------------------------------------------------------------
-Status SurfaceReady::arm(uint32_t surfaceID, uint32_t plane, uint64_t seq, uint32_t producerId, uint64_t nowNs) {
-    if (!lock_ || !retire_ || surfaceID == 0 || seq == 0) return Status::BadArgument;
+Status SurfaceReady::arm(uint32_t surfaceID, uint32_t plane, uint64_t seq, uint32_t producerId, uint32_t backingRef,
+                         uint32_t ticketGeneration, uint64_t nowNs) {
+    if (!lock_ || !retire_ || surfaceID == 0 || seq == 0 || producerId == 0 || backingRef == 0 ||
+        ticketGeneration == 0)
+        return Status::BadArgument;
     phx_os_mutex_lock(lock_);
-    if (findLocked(surfaceID, plane, seq)) {   // idempotent re-arm of the same ticket
+    if (Version *dup = findLocked(surfaceID, plane, seq)) {   // idempotent only for the SAME binding
+        const bool same = dup->backingRef == backingRef && dup->generation == ticketGeneration &&
+                          dup->producerId == producerId;
         phx_os_mutex_unlock(lock_);
-        return Status::Ok;
+        if (!same) st_.refusedTicket++;
+        return same ? Status::Ok : Status::BadArgument;
     }
     if (seq <= maxSeqLocked(surfaceID, plane)) {
         st_.refusedStale++;
         phx_os_mutex_unlock(lock_);
         return Status::StaleHandle;
+    }
+    const uint32_t gen = retire_->generation();
+    if (gen != generation_) applyResetLocked(gen);
+    // A ticket minted before a reset carries the old generation; arming it after the reset must not make the
+    // jumped retirement watermark look like completion.
+    if (ticketGeneration != generation_) {
+        st_.refusedTicket++;
+        phx_os_mutex_unlock(lock_);
+        return Status::StaleHandle;
+    }
+    // The scheduler's own result for THIS ticket decides. Ok: already finished (Ready at arm). Busy: in flight.
+    // Faulted/unknown: never consumable, and never armed.
+    const Status ticket = retire_->result(seq, ticketGeneration);
+    if (ticket != Status::Ok && ticket != Status::Busy) {
+        st_.refusedTicket++;
+        phx_os_mutex_unlock(lock_);
+        return ticket == Status::Faulted ? Status::Faulted : Status::StaleHandle;
     }
     if (pendingLocked(surfaceID, plane) >= kSrMaxPendingPerSurface) {
         st_.refusedBusy++;
@@ -158,20 +181,17 @@ Status SurfaceReady::arm(uint32_t surfaceID, uint32_t plane, uint64_t seq, uint3
         phx_os_mutex_unlock(lock_);
         return Status::Busy;
     }
-    const uint32_t gen = retire_->generation();
-    if (gen != generation_) applyResetLocked(gen);
     v->used = true;
     v->surfaceID = surfaceID;
     v->plane = plane;
     v->seq = seq;
     v->producerId = producerId;
-    v->generation = generation_;
+    v->generation = ticketGeneration;
+    v->backingRef = backingRef;
     v->armNs = nowNs;
     v->deadlineNs = addSat(nowNs, deadlineNs_);
     v->serial = ++serial_;
-    // The producer may arm after its submission already retired: it is consumable immediately, but only under
-    // the generation it was armed in (a reset in between makes it Failed above).
-    v->state = (retire_->retired() >= seq) ? SurfState::Ready : SurfState::Producing;
+    v->state = ticket == Status::Ok ? SurfState::Ready : SurfState::Producing;
     recomputeLocked();
     phx_os_mutex_unlock(lock_);
     return Status::Ok;
@@ -182,12 +202,16 @@ void SurfaceReady::advance(uint64_t nowNs) {
     phx_os_mutex_lock(lock_);
     const uint32_t gen = retire_->generation();
     if (gen != generation_) applyResetLocked(gen);
-    const uint64_t retired = retire_->retired();
     for (uint32_t i = 0; i < kSrSlots; i++) {
         Version &v = v_[i];
         if (!v.used || v.state != SurfState::Producing) continue;
         if (v.generation != generation_) { v.state = SurfState::Failed; continue; }
-        if (retired >= v.seq) { v.state = SurfState::Ready; continue; }
+        const Status ticket = retire_->result(v.seq, v.generation);
+        if (ticket == Status::Ok) { v.state = SurfState::Ready; continue; }
+        if (ticket != Status::Busy) {   // Faulted or unknown: never promote a lost version
+            v.state = SurfState::Failed;
+            continue;
+        }
         if (nowNs >= v.deadlineNs) { v.state = SurfState::Failed; st_.timeouts++; }
     }
     recomputeLocked();
@@ -227,14 +251,19 @@ bool SurfaceReady::newest(uint32_t surfaceID, uint32_t plane, SurfState want, ui
     return true;
 }
 
-Status SurfaceReady::composited(uint32_t surfaceID, uint32_t plane, uint64_t seq, uint64_t nowNs) {
+Status SurfaceReady::composited(uint32_t surfaceID, uint32_t plane, uint64_t seq, uint32_t actorId,
+                                uint64_t nowNs) {
     (void)nowNs;
-    if (!lock_) return Status::NotReady;
+    if (!lock_ || actorId == 0) return Status::BadArgument;
     phx_os_mutex_lock(lock_);
     Version *v = findLocked(surfaceID, plane, seq);
     if (!v) {
         phx_os_mutex_unlock(lock_);
         return Status::StaleHandle;
+    }
+    if (v->producerId != actorId) {   // only the connection that produced this version may consume it
+        phx_os_mutex_unlock(lock_);
+        return Status::BadArgument;
     }
     if (v->state != SurfState::Ready) {
         phx_os_mutex_unlock(lock_);
@@ -251,9 +280,10 @@ Status SurfaceReady::composited(uint32_t surfaceID, uint32_t plane, uint64_t seq
     return Status::Ok;
 }
 
-Status SurfaceReady::present(uint32_t surfaceID, uint32_t plane, uint64_t seq, uint64_t nowNs) {
+Status SurfaceReady::presentLatched(uint32_t surfaceID, uint32_t plane, uint64_t seq, uint32_t head,
+                                    uint64_t latchToken, uint64_t nowNs) {
     (void)nowNs;
-    if (!lock_) return Status::NotReady;
+    if (!lock_ || seq == 0 || latchToken == 0) return Status::BadArgument;   // a VBL arrival is not latch evidence
     phx_os_mutex_lock(lock_);
     Version *v = findLocked(surfaceID, plane, seq);
     if (!v) {
@@ -264,23 +294,43 @@ Status SurfaceReady::present(uint32_t surfaceID, uint32_t plane, uint64_t seq, u
         phx_os_mutex_unlock(lock_);
         return v->state == SurfState::Failed ? Status::Faulted : Status::NotReady;
     }
-    if (seq <= maxStateSeqLocked(surfaceID, plane, SurfState::Presented)) {
+    // The latched version must be the NEWEST composited/presented one for the key: a late latch of an older
+    // frame must not overwrite the record of a newer frame that already reached the display. Strictly-less
+    // excludes v itself (already Composited) while still catching any newer Composited/Presented record.
+    if (seq < maxStateSeqLocked(surfaceID, plane, SurfState::Composited)) {
         phx_os_mutex_unlock(lock_);
         return Status::BadArgument;
     }
     v->state = SurfState::Presented;
+    v->presentHead = head;
+    v->latchToken = latchToken;
+    // Recycle everything for this key that can never be consumed or presented again: an older frame (the display
+    // is past it) and any failed one. A newer in-flight/composited version is kept. This is what lets a steady
+    // stream of completed frames reuse the 64 records instead of exhausting them.
+    for (uint32_t i = 0; i < kSrSlots; i++) {
+        Version &u = v_[i];
+        if (!u.used || &u == v || u.surfaceID != surfaceID || u.plane != plane) continue;
+        if (u.state == SurfState::Failed || u.seq < v->seq) {
+            u = Version{};
+            st_.recycled++;
+        }
+    }
     recomputeLocked();
     phx_os_mutex_unlock(lock_);
     return Status::Ok;
 }
 
-Status SurfaceReady::cancel(uint32_t surfaceID, uint32_t plane, uint64_t seq) {
-    if (!lock_) return Status::NotReady;
+Status SurfaceReady::cancel(uint32_t surfaceID, uint32_t plane, uint64_t seq, uint32_t actorId) {
+    if (!lock_ || actorId == 0) return Status::NotReady;
     phx_os_mutex_lock(lock_);
     Version *v = findLocked(surfaceID, plane, seq);
     if (!v) {
         phx_os_mutex_unlock(lock_);
         return Status::StaleHandle;
+    }
+    if (v->producerId != actorId) {   // only the connection that produced this version may cancel it
+        phx_os_mutex_unlock(lock_);
+        return Status::BadArgument;
     }
     if (v->state == SurfState::Presented) {   // already on the display: nothing to cancel
         phx_os_mutex_unlock(lock_);
@@ -293,6 +343,19 @@ Status SurfaceReady::cancel(uint32_t surfaceID, uint32_t plane, uint64_t seq) {
     recomputeLocked();
     phx_os_mutex_unlock(lock_);
     return Status::Ok;
+}
+
+bool SurfaceReady::backingOf(uint32_t surfaceID, uint32_t plane, uint64_t seq, uint32_t *refOut) const {
+    if (!lock_ || !refOut) return false;
+    phx_os_mutex_lock(lock_);
+    const Version *v = findLocked(surfaceID, plane, seq);
+    if (!v) {
+        phx_os_mutex_unlock(lock_);
+        return false;
+    }
+    *refOut = v->backingRef;
+    phx_os_mutex_unlock(lock_);
+    return true;
 }
 
 Status SurfaceReady::retire(uint32_t surfaceID, uint32_t plane, uint64_t seq) {

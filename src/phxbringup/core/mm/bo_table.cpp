@@ -241,8 +241,10 @@ Status BoTable::importHost(uint64_t userVa, uint64_t bytes, void *task, BoHandle
 // ---- shared backing (cross-process IOSurface plane) ------------------------------------------------------
 // The reference was obtained by SurfaceShare::exportBacking/importBacking and is transferred here. A failure
 // leaves it with the caller, which must release it.
-Status BoTable::createShared(SharedRef ref, phx_os_mem *mem, uint64_t bytes, BoHandle *out) {
-    if (!share_ || !ref.valid() || !mem || !bytes || !out) return Status::BadArgument;
+Status BoTable::createShared(SharedRef ref, phx_os_mem *mem, uint64_t bytes, uint32_t perm, uint32_t surfaceID,
+                             uint32_t plane, BoHandle *out) {
+    if (!share_ || !ref.valid() || !mem || !bytes || !surfaceID || !out) return Status::BadArgument;
+    if (perm == 0 || (perm & ~(ShareRead | ShareWrite)) != 0) return Status::BadArgument;
     lock();
     reapLocked(false);
     const uint32_t h = takeFreeSlotLocked();
@@ -253,11 +255,28 @@ Status BoTable::createShared(SharedRef ref, phx_os_mem *mem, uint64_t bytes, BoH
     Bo &b = bos_[h];
     b = Bo{};
     b.backing = Backing::Shared; b.gen = gen_[h]; b.size = bytes; b.domain = 2; b.bits = 0;
-    b.mem = mem; b.share = ref;
+    b.mem = mem; b.share = ref; b.sharePerm = perm; b.shareSurfaceID = surfaceID; b.sharePlane = plane;
     liveBos_++; sharedBos_++; sharedUsed_ += bytes;
     *out = makeHandle(h, b.gen);
     unlock();
     return Status::Ok;
+}
+
+bool BoTable::holdsSharedSurface(uint32_t surfaceID, uint32_t plane, uint32_t needPerm, SharedRef *refOut) {
+    if (!surfaceID || !needPerm) return false;
+    bool found = false;
+    lock();
+    for (uint32_t h = 1; h < kMaxBos; h++) {
+        const Bo &b = bos_[h];
+        if (!b.live() || b.backing != Backing::Shared) continue;
+        if (b.shareSurfaceID != surfaceID || b.sharePlane != plane) continue;
+        if ((b.sharePerm & needPerm) != needPerm) continue;
+        if (refOut) *refOut = b.share;
+        found = true;
+        break;
+    }
+    unlock();
+    return found;
 }
 
 // ---- release helpers ------------------------------------------------------------------------------------
@@ -287,9 +306,19 @@ void BoTable::unmapAllLocked(uint32_t userspaceHandle, Bo *b) {
 
 // ---- free -----------------------------------------------------------------------------------------------
 Status BoTable::free(uint32_t userspaceHandle, uint64_t lastSeq) {
+    return releaseCommon(userspaceHandle, lastSeq, false);
+}
+Status BoTable::releaseShared(uint32_t userspaceHandle, uint64_t lastSeq) {
+    return releaseCommon(userspaceHandle, lastSeq, true);
+}
+Status BoTable::releaseCommon(uint32_t userspaceHandle, uint64_t lastSeq, bool requireShared) {
     lock();
     Bo *b = lookupUserspace(userspaceHandle);
     if (!b) { unlock(); return Status::NotFound; }
+    // A Shared Bo is a grant over another client's (or the display's) backing: only the selector-23 RELEASE may
+    // drop it, and that path may drop nothing else. closeAll() bypasses both (it is the connection teardown).
+    const bool shared = b->backing == Backing::Shared;
+    if (requireShared != shared) { unlock(); return requireShared ? Status::BadArgument : Status::Unsupported; }
     reapLocked(false);
     unmapAllLocked(userspaceHandle, b);
     if (b->backing == Backing::Uma) {
@@ -355,6 +384,8 @@ Status BoTable::map(uint32_t userspaceHandle, uint64_t vaCanon, uint64_t off, ui
         // later vouch for an unmapped range and the CP would stall on it. The shell refuses earlier; this makes
         // the invariant true for every caller of BoTable.
         if (gpu_ && !gpu_->gpuReady()) { unlock(); return Status::NotReady; }
+        // A shared plane is data. Never map it executable, whatever the caller asked for.
+        if (b->backing == Backing::Shared && (flags & kVmPageExecutable)) { unlock(); return Status::Unsupported; }
         int freei = -1;
         for (uint32_t i = 0; i < kMaxMaps; i++) {
             if (!maps_[i].used) {
@@ -376,6 +407,8 @@ Status BoTable::map(uint32_t userspaceHandle, uint64_t vaCanon, uint64_t off, ui
             if (vmid_) {
                 if (b->backing == Backing::Uma)
                     r = gpu_->mapUma(vmid_, va, b->uma.ownerId, b->uma.slot, b->uma.serial, off, size, (flags & (1u << 2)) != 0);
+                else if (b->backing == Backing::Shared)
+                    r = gpu_->mapShared(vmid_, va, b->mem, off, size, (b->sharePerm & ShareWrite) != 0);
                 else
                     r = gpu_->mapSys(vmid_, va, b->mem, off, size);
             }

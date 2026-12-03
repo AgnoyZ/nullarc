@@ -180,8 +180,9 @@ enum {
     PHXN_SS_OP_RELEASE = 3,   /* in: bo_handle (free the client's Bo and its reference) */
     PHXN_SS_OP_ARM     = 4,   /* in: surfaceID, plane, seq (0 = the client's newest submission), status/state out */
     PHXN_SS_OP_READY   = 5,   /* in: surfaceID, plane, seq ; out: state */
-    PHXN_SS_OP_PRESENT = 6,   /* in: surfaceID, plane, seq ; the composite reached the display */
+    PHXN_SS_OP_PRESENT = 6,   /* reserved: REFUSED. Presented needs the display path's latch (not a user call) */
     PHXN_SS_OP_CANCEL  = 7,   /* in: surfaceID, plane, seq */
+    PHXN_SS_OP_COMPOSITE = 8, /* in: surfaceID, plane, seq: this producer's version was consumed by the composite */
 };
 
 #define PHXN_SS_PERM_READ  (1u << 0)

@@ -42,9 +42,9 @@ IOReturn IOAccelPhxNativeClient::doSurfGpuMark(IOExternalMethodArguments *a) {
     e.status = kNvrmSsOff;
     const IOReturn r = accel->callPlatformFunction(fn, false, &e, task_, reinterpret_cast<void *>(kNvrmEscSurfDirty), nullptr);
     a->scalarOutput[0] = r == kIOReturnSuccess ? e.status : kNvrmSsOff;
-    // The mark also advances the async version fence: the accelerator accepted WindowServer's "the composite of
-    // this surface is done" (pending == 0), so the newest Ready version for it becomes Composited. The presented
-    // transition stays with the display path (a VBL/flip belongs to the framebuffer, not to this mark).
-    if (r == kIOReturnSuccess && e.status == 0 && a->scalarInput[1] == 0) owner_->surfaceMark(e.surfaceID, 1);
+    // Selector 22 keeps its ORIGINAL semantics: forward WindowServer's mark and report the accelerator's status.
+    // It no longer advances the async version fence -- an id-only mark cannot name which version was composited,
+    // so it must not stand in for the version-specific COMPOSITE handoff (selector 23, op 8). Presented is never
+    // reachable from this path at all: only the display path's latch confirmation can set it.
     return kIOReturnSuccess;
 }

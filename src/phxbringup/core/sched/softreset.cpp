@@ -61,6 +61,12 @@ Status Scheduler::result(const Ticket &t) const {
     return retired() >= t.seq ? Status::Ok : Status::Busy;
 }
 
+Status Scheduler::resultLockFree(const Ticket &t) const {
+    if (t.seq == 0) return Status::BadArgument;
+    if (__atomic_load_n(&generation, __ATOMIC_ACQUIRE) != t.generation) return Status::StaleHandle;
+    return retired() >= t.seq ? Status::Ok : Status::Busy;
+}
+
 Status Scheduler::wait(const Ticket &t, uint64_t timeoutNs) {
     const uint64_t start = os ? phx_os_time_ns(os) : 0;
     for (;;) {

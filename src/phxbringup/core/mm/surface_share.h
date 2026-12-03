@@ -146,32 +146,51 @@ struct ShareStats {
     uint32_t refusedStale = 0;
     uint32_t refusedPerm = 0;
     uint32_t refusedFull = 0;
+    uint32_t refusedIdentity = 0;   // the looked-up IOSurface object is not the one this entry was exported from
 };
+
+// The registry never dereferences an OS object. The shell hands it the IOSurface object it resolved through
+// IOSurfaceRoot::lookupSurface (the lookup's retained reference is TRANSFERRED to the registry on a new export),
+// and the registry keeps that reference for the entry's whole life. A later IPC naming the same surface id has
+// to present the same object: when the old IOSurface is freed and its id is reissued, the new object's pointer
+// differs, and the old one cannot be at that address while the registry holds it. `releaseIdentity` is how the
+// entry gives the reference back (called with no registry lock held; the shell releases the OSObject there).
+typedef void (*IdentityReleaseFn)(void *user, void *identity);
+
+// One retained identity per export attempt is passed in. On success the registry owns it (joining releases the
+// redundant reference); on any error the caller keeps it, exactly like `mem`.
 
 // The registry. One per device, owned by the shell; shared by every client's BoTable.
 class SurfaceShare {
 public:
     // `deviceId` seeds the cookie check (the shell passes the device's PCI identity or a boot-unique value).
-    // `os` and `lock` are not owned. Idempotent for a repeated init on the same object.
-    Status init(phx_os_ctx *os, phx_os_mutex *lock, uint64_t deviceId);
-    void   destroy();                      // frees nothing that holders still reference (the caller drains first)
+    // `os` and `lock` are not owned. Idempotent for a repeated init on the same object. `releaseIdentity` is
+    // called (outside every lock) for each identity the registry still holds when an entry dies.
+    Status init(phx_os_ctx *os, phx_os_mutex *lock, uint64_t deviceId,
+                IdentityReleaseFn releaseIdentity = nullptr, void *identityUser = nullptr);
+    void   destroy();                      // frees every backing and identity a holder left behind (service stop)
 
     // Export a plane the SHELL has already authorized for `exporterPid` (IOSurfaceRoot lookup under that task).
-    // On success the registry OWNS `mem` (it frees a redundant object when it joins an existing entry) and
-    // returns one reference in *out plus an opaque, epoch-bound cookie. On any error the caller keeps `mem`.
-    // A repeated export of the same (surface, plane) with an identical layout joins the entry; a different
-    // layout is refused (the first exporter's geometry is authoritative).
+    // On success the registry OWNS `mem` and `identity` (it releases a redundant pair when it joins an existing
+    // entry) and returns one reference in *out, an opaque epoch-bound cookie, and in *canonicalOut the ONE
+    // backing object the entry holds. The caller must hand *canonicalOut (not its own `mem`) to createShared.
+    // On any error the caller keeps both. A repeated export of the same (surface, plane) with an identical layout
+    // and the same resolved IOSurface object joins; a different layout or object is refused.
     Status exportBacking(uint32_t surfaceID, const SurfaceLayout &layout, phx_os_mem *mem, uint32_t perm,
-                         int32_t exporterPid, SharedRef *out, uint64_t *cookieOut);
+                         int32_t exporterPid, void *identity, SharedRef *out, uint64_t *cookieOut,
+                         phx_os_mem **canonicalOut);
 
     // Import by cookie. The SHELL must have re-validated the calling task's IOSurface reference for this
-    // (surfaceID, plane) first; this call then proves the cookie is intact, belongs to the current device
-    // epoch, names the same key, is not revoked, and that the requested rights are a subset of the grant.
+    // (surfaceID, plane) first and pass the object it resolved: it must be the exact object the entry was
+    // exported from. This call then proves the cookie is intact, belongs to the current device epoch, names the
+    // same key, is not revoked, and that the requested rights are a subset of the grant.
     // Returns one reference and the entry's memory (owned by the registry; do NOT free it).
     Status importBacking(uint64_t cookie, uint32_t surfaceID, uint32_t plane, uint32_t wantPerm,
-                         int32_t importerPid, SharedRef *out, phx_os_mem **memOut, SurfaceLayout *layoutOut);
+                         int32_t importerPid, void *identity, SharedRef *out, phx_os_mem **memOut,
+                         SurfaceLayout *layoutOut);
 
-    // Drop one reference. The last one frees the backing (outside the lock). A stale ref is refused.
+    // Drop one reference. The last one frees the backing and gives the identity back (both outside the lock). A
+    // stale ref is refused.
     Status release(SharedRef ref, int32_t pid);
 
     // A device generation change (GPU reset, S4 restore, stop): every live entry is revoked in one step and the
@@ -181,7 +200,8 @@ public:
     uint64_t epoch() const { return epoch_; }
 
     // No reference taken. Used by the shell to validate an arm/present against a live backing, and by tests.
-    bool lookup(uint32_t surfaceID, uint32_t plane, SharedRef *out, SurfaceLayout *layoutOut,
+    // `identity` (when non-null) must be the same object the entry was exported from; a mismatch reads as empty.
+    bool lookup(uint32_t surfaceID, uint32_t plane, void *identity, SharedRef *out, SurfaceLayout *layoutOut,
                 uint32_t *permOut, ShareState *stateOut) const;
 
     ShareStats stats() const;
@@ -196,6 +216,7 @@ private:
         uint32_t      surfaceID = 0;
         SurfaceLayout layout{};
         phx_os_mem   *mem = nullptr;
+        void         *identity = nullptr;   // the retained IOSurface object the export was authorized against
         uint32_t      perm = 0;
         int32_t       exporterPid = 0;
         uint32_t      refs = 0;
@@ -211,6 +232,8 @@ private:
     uint64_t     epoch_ = 0;
     uint32_t     secret32_ = 0;
     uint32_t     usedCount_ = 0;
+    IdentityReleaseFn identRelease_ = nullptr;
+    void        *identUser_ = nullptr;
     mutable ShareStats st_{};                // guarded by lock_ (stats() copies under it)
 
     Entry       *findLiveLocked(uint32_t surfaceID, uint32_t plane);

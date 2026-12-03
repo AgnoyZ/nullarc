@@ -95,6 +95,9 @@ struct Bo {
         uint32_t slot = 0;
     } uma{};
     SharedRef   share{};             // Shared: the registry reference this Bo owns (released on free)
+    uint32_t    sharePerm = 0;       // Shared: the grant this Bo holds (ShareRead | ShareWrite), enforced at map
+    uint32_t    shareSurfaceID = 0;  // Shared: the plane this Bo was created for (selector-23 checks)
+    uint32_t    sharePlane = 0;
     bool live() const { return backing != Backing::None; }
 };
 
@@ -137,6 +140,14 @@ public:
     virtual uint64_t gpuRetired() const = 0;               // lock-free reader (the live gpuRetired())
     virtual bool     gpuBusy(uint64_t seq) const = 0;      // a ready GPU whose retired seq is behind `seq` (seq != 0)
     virtual bool mapSys (uint32_t vmid, uint64_t va, phx_os_mem *mem, uint64_t off, uint64_t size) = 0;
+    // A shared surface plane: the grant decides the PTE. Read-only when the Bo's rights lack ShareWrite, and
+    // never executable (a shared scanout/compute plane is data). The default forwards to mapSys so a test
+    // mapper that does not model PTE rights keeps working; the shell overrides it with the real encoder.
+    virtual bool mapShared(uint32_t vmid, uint64_t va, phx_os_mem *mem, uint64_t off, uint64_t size,
+                           bool writable) {
+        (void)writable;
+        return mapSys(vmid, va, mem, off, size);
+    }
     virtual bool mapUma (uint32_t vmid, uint64_t va, uint64_t ownerId, uint32_t umaSlot, uint64_t umaSerial,
                         uint64_t off, uint64_t size, bool executable) = 0;
     virtual bool unmap  (uint32_t vmid, uint64_t va, uint64_t size) = 0;
@@ -167,13 +178,22 @@ public:
     Status create     (const BoCreateIn &in, BoHandle *out, uint64_t *outSize, uint32_t *outDomain, uint32_t *outBits);
     Status importHost (uint64_t userVa, uint64_t bytes, void *task, BoHandle *out);
     // A BO over a surface backing another client exported: `ref` is one SurfaceShare reference (the registry's
-    // `mem` is owned by the entry and must NOT be freed here). Ownership of `ref` transfers to the Bo; if this
-    // call fails the caller must release(ref). No memory is charged to this client: the backing was exported
-    // and accounted once by its owner, and importing adds a mapping, not an allocation.
-    Status createShared(SharedRef ref, phx_os_mem *mem, uint64_t bytes, BoHandle *out);
+    // `mem` is owned by the entry and must NOT be freed here), `perm` is the grant this Bo holds (the registry
+    // already checked it is a subset of the exporter's) and (surfaceID, plane) name the plane it was created
+    // for. Ownership of `ref` transfers to the Bo; if this call fails the caller must release(ref). No memory is
+    // charged to this client: the backing was exported and accounted once by its owner, and importing adds a
+    // mapping, not an allocation.
+    Status createShared(SharedRef ref, phx_os_mem *mem, uint64_t bytes, uint32_t perm, uint32_t surfaceID,
+                        uint32_t plane, BoHandle *out);
+    // Does this client hold a Shared Bo over exactly (surfaceID, plane) whose grant includes `needPerm`? On true,
+    // *refOut is that Bo's registry reference (the shell compares it with the version's bound backing).
+    bool   holdsSharedSurface(uint32_t surfaceID, uint32_t plane, uint32_t needPerm, SharedRef *refOut);
     // Frees the BO: unmaps every GPU mapping at once, then releases the backing, or holds it as a zombie until the
     // GPU has retired `lastSeq` (#18). Returns NotFound for an unknown or stale userspace handle.
     Status free        (uint32_t userspaceHandle, uint64_t lastSeq);
+    // The ONLY release path for a Shared Bo (selector 23 RELEASE). Refuses every other backing, so an ordinary
+    // BOFREE cannot drop a shared grant out from under the other client or the display.
+    Status releaseShared(uint32_t userspaceHandle, uint64_t lastSeq);
     Status map         (uint32_t userspaceHandle, uint64_t vaCanon, uint64_t off, uint64_t size, uint32_t flags, uint32_t op);
     // EXEC-flagged map coverage over [va, va+bytes); a range mapped from a high-UMA BO is refused (live CP fault,
     // 2026-11-28). Caller holds lock_.
@@ -207,6 +227,9 @@ public:
 
 private:
     void   releaseBacking  (Bo &b);              // NO lock held: frees memory / returns UMA slot (may block)
+    // The body of free()/releaseShared(): one lock hold, so the backing check and the release cannot race a
+    // second free of the same userspace handle. requireShared: only Backing::Shared; !requireShared: never Shared.
+    Status releaseCommon   (uint32_t userspaceHandle, uint64_t lastSeq, bool requireShared);
     void   unmapAllLocked  (uint32_t userspaceHandle, Bo *b);   // drops map slots and PTEs
     bool   gpuBusy         (uint64_t seq) const { return gpu_ && gpu_->gpuBusy(seq); }
     bool   deferZombie     (const Bo &freed, uint64_t seq);      // lock_ held; may drop it to wait
