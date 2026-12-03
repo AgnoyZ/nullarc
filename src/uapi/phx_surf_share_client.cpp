@@ -205,6 +205,28 @@ Result Client::cancel(uint32_t surfaceID, uint32_t plane, uint64_t seq) {
 // ---- the real N48N transport ------------------------------------------------------------------------------------
 #if defined(__APPLE__)
 namespace {
+// Selector 23 is sent on the SAME io_connect_t that made the submit. Two transports share this wire logic:
+//   * IokitTransport opens and owns its connection (offline probes / a caller with no other N48N client);
+//   * BorrowedN48nTransport wraps the RADV winsys's already-open connection, never opens or closes it.
+// Neither opens a second connection behind the caller's back: the borrow path is the production one.
+bool n48nHello(io_connect_t conn, bool *capableOut) {
+    uint64_t in[2] = {PHXN_ABI_VERSION, PHXN_HELLO_F_MINOR | PHXN_HELLO_F_SURFSHARE};
+    uint64_t out[4] = {};
+    uint32_t outCount = 4;
+    if (IOConnectCallScalarMethod(conn, PHXN_SEL_HELLO, in, 2, out, &outCount) != KERN_SUCCESS ||
+        outCount < 1 || (out[0] & 0xffffu) != PHXN_ABI_VERSION)
+        return false;
+    if (capableOut) *capableOut = (out[0] & PHXN_HELLO_F_SURFSHARE) != 0;
+    return true;
+}
+
+bool n48nCall(io_connect_t conn, const phxn_surf_share &in, phxn_surf_share *out) {
+    if (!conn || !out) return false;
+    size_t outSize = sizeof(*out);
+    return IOConnectCallStructMethod(conn, PHXN_SEL_SURF_SHARE, &in, sizeof(in), out, &outSize) == KERN_SUCCESS &&
+           outSize == sizeof(*out);
+}
+
 class IokitTransport final : public Transport {
 public:
     bool open() override {
@@ -214,28 +236,32 @@ public:
         const kern_return_t kr = IOServiceOpen(service, mach_task_self(), PHXN_UC_TYPE, &conn_);
         IOObjectRelease(service);
         if (kr != KERN_SUCCESS || !conn_) return false;
-        uint64_t in[2] = {PHXN_ABI_VERSION, PHXN_HELLO_F_MINOR | PHXN_HELLO_F_SURFSHARE};
-        uint64_t out[4] = {};
-        uint32_t outCount = 4;
-        if (IOConnectCallScalarMethod(conn_, PHXN_SEL_HELLO, in, 2, out, &outCount) != KERN_SUCCESS ||
-            outCount < 1 || (out[0] & 0xffffu) != PHXN_ABI_VERSION) {
-            close();
-            return false;
-        }
-        capable_ = (out[0] & PHXN_HELLO_F_SURFSHARE) != 0;
-        return true;   // open succeeds without the capability; capable() tells the caller which path to take
+        // open succeeds without the capability; capable() tells the caller which path to take.
+        if (!n48nHello(conn_, &capable_)) { close(); return false; }
+        return true;
     }
     void close() override {
         if (conn_) { IOServiceClose(conn_); conn_ = 0; }
         capable_ = false;
     }
     bool capable() const override { return capable_; }
-    bool call(const phxn_surf_share &in, phxn_surf_share *out) override {
-        if (!conn_ || !out) return false;
-        size_t outSize = sizeof(*out);
-        return IOConnectCallStructMethod(conn_, PHXN_SEL_SURF_SHARE, &in, sizeof(in), out, &outSize) == KERN_SUCCESS &&
-               outSize == sizeof(*out);
+    bool call(const phxn_surf_share &in, phxn_surf_share *out) override { return n48nCall(conn_, in, out); }
+private:
+    io_connect_t conn_ = 0;
+    bool capable_ = false;
+};
+
+class BorrowedN48nTransport final : public Transport {
+public:
+    explicit BorrowedN48nTransport(io_connect_t conn) : conn_(conn) {}
+    // The RADV winsys owns this connection; Client::close() must not close it.
+    bool open() override {
+        if (!conn_) return false;
+        return n48nHello(conn_, &capable_);   // re-negotiate on the SAME connection; no IOServiceOpen
     }
+    void close() override { capable_ = false; }   // never IOServiceClose: the owner (RADV) does that
+    bool capable() const override { return capable_; }
+    bool call(const phxn_surf_share &in, phxn_surf_share *out) override { return n48nCall(conn_, in, out); }
 private:
     io_connect_t conn_ = 0;
     bool capable_ = false;
@@ -243,8 +269,19 @@ private:
 } // namespace
 
 Transport *createIokitTransport() { return new IokitTransport(); }
+
+Transport *createBorrowedN48nTransport(uint64_t connection, uint32_t *capableOut) {
+    if (capableOut) *capableOut = 0;
+    if (!connection || connection > UINT32_MAX) return nullptr;
+    auto *t = new BorrowedN48nTransport(static_cast<io_connect_t>(connection));
+    if (!t->open()) { delete t; return nullptr; }   // Hello on the SAME connection; no IOServiceOpen
+    if (!t->capable()) { delete t; return nullptr; }
+    if (capableOut) *capableOut = 1;
+    return t;   // already open; Client::open will call open() again (idempotent for the borrowed transport)
+}
 #else
 Transport *createIokitTransport() { return nullptr; }
+Transport *createBorrowedN48nTransport(uint64_t, uint32_t *) { return nullptr; }
 #endif
 
 } // namespace share

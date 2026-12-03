@@ -38,6 +38,13 @@ phx_ss_client *phx_ss_open(int *capableOut);
 void phx_ss_close(phx_ss_client *c);
 int  phx_ss_kernel_status(const phx_ss_client *c);
 
+/* Production: adopt the RADV/Darwin winsys's ALREADY-OPEN N48N io_connect_t as this process's ONE shared-surface
+ * connection. No second IOServiceOpen: the kernel records submit tickets on that connection, so a ticket from RADV
+ * cannot be armed over a connection opened separately by the plugin. The caller owns `connection` and must keep it
+ * alive until phx_ss_adopt_process_client(NULL) is called; the borrowed client never closes it. Returns NULL when
+ * the service/capability is absent (the caller keeps its old path). */
+phx_ss_client *phx_ss_adopt_n48n_connection(uint64_t connection, int *capableOut);
+
 /* Registers `c` as this process's shared-surface connection (`c` may be NULL to clear). The caller keeps
  * ownership. Returns the previous registration. */
 phx_ss_client *phx_ss_adopt_process_client(phx_ss_client *c);
@@ -68,7 +75,11 @@ int phx_ss_cancel(phx_ss_client *c, uint32_t surfaceID, uint32_t plane, uint64_t
  * kernel re-checks that the calling connection submitted that sequence, so a ticket from another connection is
  * refused rather than accepted. */
 void     phx_ss_note_submit(uint64_t seq, uint32_t generation);
+/* Production: record a successful N48N submit under its surface/plane. A publisher must use this, not the global
+ * newest, so a frame for one backing is never fenced with another surface's ticket. */
+void     phx_ss_note_submit_for_surface(uint64_t seq, uint32_t surfaceID, uint32_t plane, uint32_t generation);
 uint64_t phx_ss_last_submit(uint32_t *generationOut);
+uint64_t phx_ss_last_submit_for_surface(uint32_t surfaceID, uint32_t plane, uint32_t *generationOut);
 void     phx_ss_clear_submits(void);
 
 #ifdef __cplusplus

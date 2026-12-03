@@ -22,11 +22,31 @@ using phx::share::Result;
 using phx::share::SurfaceDesc;
 using phx::share::Ticket;
 
+// A C handle over the ONE process-wide C++ client. `client` is owned when `owns` is true (phx_ss_open / adoption
+// of a borrowed io_connect_t); otherwise it aliases the RADV winsys's C++ Client (phx_ss_process_client), so the
+// plugin and the submitter are literally the same connection -- there is no second process-global.
 struct phx_ss_client {
-    Client client;
+    Client *client = nullptr;
+    bool owns = false;       // true when this handle owns the Client (and its transport)
 };
 
 static phx_ss_client *gProcessClient;
+static phx_ss_client gBorrowedProcessHandle;   // non-owning C view of the RADV winsys C++ client
+
+// Per-(surface,plane) newest submit ticket. The global "newest submit" is NOT enough: a frame for surface A must
+// never be fenced with the newest submit for surface B. The kernel still proves the ticket belongs to this
+// connection, this plane and the backing held at submit time; this ring only avoids handing the plugin a ticket
+// that belongs to another surface. Written on submit, read on publish.
+namespace {
+constexpr uint32_t kSurfaceTickets = 16;
+struct SurfaceTicket {
+    uint32_t surfaceID = 0, plane = 0;
+    uint64_t seq = 0;
+    uint32_t generation = 0;
+};
+SurfaceTicket gSurfaceTickets[kSurfaceTickets];
+uint32_t gSurfaceTicketPos = 0;
+} // namespace
 
 namespace {
 inline uint32_t st(Result r, const Client &c) {
@@ -44,9 +64,12 @@ phx_ss_client *phx_ss_open(int *capableOut) {
                                                       : phx::share::createIokitTransport();
     if (!t) return nullptr;
     auto *c = new phx_ss_client();
+    c->client = new Client();
+    c->owns = true;
     // Client::open() closes the transport itself when Hello withheld SURFSHARE (gate off, or an older kext); both
     // that and "no PhxBringup" mean the same thing to a caller: keep the old path.
-    if (!c->client.open(t)) {
+    if (!c->client->open(t)) {
+        delete c->client;
         delete c;
         return nullptr;
     }
@@ -57,21 +80,57 @@ phx_ss_client *phx_ss_open(int *capableOut) {
 void phx_ss_close(phx_ss_client *c) {
     if (!c) return;
     if (gProcessClient == c) phx_ss_adopt_process_client(nullptr);
-    c->client.close();
+    if (c->owns) { c->client->close(); delete c->client; }   // a borrowed C++ client belongs to RADV
     delete c;
 }
 
-// The registry keeps the C handle so no pointer is reinterpreted between the two types.
+// ---- the ONE process-wide connection -------------------------------------------------------------------------------
+// There is exactly one shared-surface connection per process. It is the N48N io_connect_t on which the RADV winsys
+// made the submit (the kernel records tickets on that connection). Both the C ABI here and the C++ client use the
+// SAME phx::share::processClient() registry; the C handle is a thin owner wrapper, never a second global.
 phx_ss_client *phx_ss_adopt_process_client(phx_ss_client *c) {
     phx_ss_client *prev = gProcessClient;
     gProcessClient = c;
-    phx::share::adoptProcessClient(c ? &c->client : nullptr);
+    phx::share::adoptProcessClient(c ? c->client : nullptr);
     return prev;
 }
 
-phx_ss_client *phx_ss_process_client(void) { return gProcessClient; }
+phx_ss_client *phx_ss_process_client(void) {
+    // One C handle over the C++ process client, whether RADV registered it through C++ or this C ABI did. No second
+    // global and no second io_connect_t: the plugin borrows the exact connection that made the submit tickets.
+    phx::share::Client *cc = phx::share::processClient();
+    if (!cc) { gProcessClient = nullptr; return nullptr; }
+    if (gProcessClient && gProcessClient->client == cc) return gProcessClient;
+    if (!gBorrowedProcessHandle.client) {
+        gBorrowedProcessHandle.client = cc;
+        gBorrowedProcessHandle.owns = false;
+    } else {
+        gBorrowedProcessHandle.client = cc;
+    }
+    gProcessClient = &gBorrowedProcessHandle;
+    return gProcessClient;
+}
 
-int phx_ss_kernel_status(const phx_ss_client *c) { return c ? c->client.kernelStatus() : 0; }
+// Production registration: wrap the RADV submitter's ALREADY-OPEN N48N connection. No second IOServiceOpen, no
+// second process global. `connection` is an io_connect_t; the caller (RADV) owns it and must keep it alive until
+// phx_ss_adopt_process_client(nullptr) is called and the connection is then closed by RADV.
+phx_ss_client *phx_ss_adopt_n48n_connection(uint64_t connection, int *capableOut) {
+    if (capableOut) *capableOut = 0;
+    uint32_t capable = 0;
+    phx::share::Transport *t = phx::share::createBorrowedN48nTransport(connection, &capable);
+    if (!t) return nullptr;
+    auto *c = new phx_ss_client();
+    c->client = new Client();
+    c->owns = true;
+    if (!c->client->open(t)) { delete c->client; delete c; return nullptr; }   // open on same conn; owns/deletes t
+    if (!c->client->capable()) { c->client->close(); delete c->client; delete c; return nullptr; }
+    phx_ss_adopt_process_client(c);
+    if (capableOut) *capableOut = 1;
+    return c;
+}
+
+
+int phx_ss_kernel_status(const phx_ss_client *c) { return c ? c->client->kernelStatus() : 0; }
 
 int phx_ss_export(phx_ss_client *c, uint32_t surfaceID, uint32_t plane, uint32_t format, uint32_t width,
                   uint32_t height, uint32_t pitch, uint64_t offset, uint64_t length, uint32_t perm,
@@ -86,8 +145,8 @@ int phx_ss_export(phx_ss_client *c, uint32_t surfaceID, uint32_t plane, uint32_t
     d.layout.pitch = pitch;
     d.layout.offset = offset;
     d.layout.length = length;
-    const Result r = c->client.exportBacking(d, perm, cookieOut, boOut);
-    if (statusOut) *statusOut = st(r, c->client);
+    const Result r = c->client->exportBacking(d, perm, cookieOut, boOut);
+    if (statusOut) *statusOut = st(r, *c->client);
     return static_cast<int>(r);
 }
 
@@ -95,18 +154,18 @@ int phx_ss_import(phx_ss_client *c, uint32_t surfaceID, uint32_t plane, uint64_t
                   uint32_t *boOut, uint32_t *pitchOut, uint64_t *lengthOut, uint32_t *statusOut) {
     if (!c) return PHX_SS_C_NO_CAPABILITY;
     Layout l{};
-    const Result r = c->client.importBacking(surfaceID, plane, cookie, perm, &l, boOut);
+    const Result r = c->client->importBacking(surfaceID, plane, cookie, perm, &l, boOut);
     if (r == Result::Ok) {
         if (pitchOut) *pitchOut = l.pitch;
         if (lengthOut) *lengthOut = l.length;
     }
-    if (statusOut) *statusOut = st(r, c->client);
+    if (statusOut) *statusOut = st(r, *c->client);
     return static_cast<int>(r);
 }
 
 int phx_ss_release(phx_ss_client *c, uint32_t bo) {
     if (!c) return PHX_SS_C_NO_CAPABILITY;
-    return static_cast<int>(c->client.release(bo));
+    return static_cast<int>(c->client->release(bo));
 }
 
 int phx_ss_arm(phx_ss_client *c, uint32_t surfaceID, uint32_t plane, uint64_t seq, uint32_t *stateOut,
@@ -119,8 +178,8 @@ int phx_ss_arm_acked(phx_ss_client *c, uint32_t surfaceID, uint32_t plane, uint6
     if (seqOut) *seqOut = 0;
     if (!c) return PHX_SS_C_NO_CAPABILITY;
     uint64_t acked = 0;
-    const Result r = c->client.arm(surfaceID, plane, Ticket{seq, 0}, stateOut, &acked);
-    if (statusOut) *statusOut = st(r, c->client);
+    const Result r = c->client->arm(surfaceID, plane, Ticket{seq, 0}, stateOut, &acked);
+    if (statusOut) *statusOut = st(r, *c->client);
     if (r == Result::Ok && seqOut) *seqOut = acked;
     return static_cast<int>(r);
 }
@@ -128,27 +187,39 @@ int phx_ss_arm_acked(phx_ss_client *c, uint32_t surfaceID, uint32_t plane, uint6
 int phx_ss_ready(phx_ss_client *c, uint32_t surfaceID, uint32_t plane, uint64_t seq, uint32_t *stateOut,
                  uint32_t *statusOut) {
     if (!c) return PHX_SS_C_NO_CAPABILITY;
-    const Result r = c->client.ready(surfaceID, plane, seq, stateOut, nullptr);
-    if (statusOut) *statusOut = st(r, c->client);
+    const Result r = c->client->ready(surfaceID, plane, seq, stateOut, nullptr);
+    if (statusOut) *statusOut = st(r, *c->client);
     return static_cast<int>(r);
 }
 
 int phx_ss_composite(phx_ss_client *c, uint32_t surfaceID, uint32_t plane, uint64_t seq, uint32_t *stateOut,
                      uint32_t *statusOut) {
     if (!c) return PHX_SS_C_NO_CAPABILITY;
-    const Result r = c->client.composite(surfaceID, plane, seq, stateOut);
-    if (statusOut) *statusOut = st(r, c->client);
+    const Result r = c->client->composite(surfaceID, plane, seq, stateOut);
+    if (statusOut) *statusOut = st(r, *c->client);
     return static_cast<int>(r);
 }
 
 int phx_ss_cancel(phx_ss_client *c, uint32_t surfaceID, uint32_t plane, uint64_t seq, uint32_t *statusOut) {
     if (!c) return PHX_SS_C_NO_CAPABILITY;
-    const Result r = c->client.cancel(surfaceID, plane, seq);
-    if (statusOut) *statusOut = st(r, c->client);
+    const Result r = c->client->cancel(surfaceID, plane, seq);
+    if (statusOut) *statusOut = st(r, *c->client);
     return static_cast<int>(r);
 }
 
 void phx_ss_note_submit(uint64_t seq, uint32_t generation) { phx::share::noteSubmit(seq, generation); }
+
+// Record the newest submit for THIS surface/plane. A producer must use this, not phx_ss_last_submit(), so a frame
+// for one backing is never fenced with another surface's submit ticket.
+void phx_ss_note_submit_for_surface(uint64_t seq, uint32_t surfaceID, uint32_t plane, uint32_t generation) {
+    if (!seq || !surfaceID) return;
+    phx::share::noteSubmit(seq, generation);   // keep the global record for compatibility/tests
+    const uint32_t slot = __atomic_fetch_add(&gSurfaceTicketPos, 1u, __ATOMIC_RELAXED) % kSurfaceTickets;
+    gSurfaceTickets[slot].surfaceID = surfaceID;
+    gSurfaceTickets[slot].plane = plane;
+    gSurfaceTickets[slot].generation = generation;
+    __atomic_store_n(&gSurfaceTickets[slot].seq, seq, __ATOMIC_RELEASE);
+}
 
 uint64_t phx_ss_last_submit(uint32_t *generationOut) {
     const Ticket t = phx::share::lastSubmit();
@@ -156,6 +227,26 @@ uint64_t phx_ss_last_submit(uint32_t *generationOut) {
     return t.seq;
 }
 
-void phx_ss_clear_submits(void) { phx::share::clearSubmitTickets(); }
+uint64_t phx_ss_last_submit_for_surface(uint32_t surfaceID, uint32_t plane, uint32_t *generationOut) {
+    uint64_t best = 0;
+    uint32_t gen = 0;
+    for (uint32_t i = 0; i < kSurfaceTickets; ++i) {
+        const uint64_t s = __atomic_load_n(&gSurfaceTickets[i].seq, __ATOMIC_ACQUIRE);
+        if (s > best && gSurfaceTickets[i].surfaceID == surfaceID && gSurfaceTickets[i].plane == plane) {
+            best = s;
+            gen = gSurfaceTickets[i].generation;
+        }
+    }
+    if (generationOut) *generationOut = gen;
+    return best;
+}
+
+void phx_ss_clear_submits(void) {
+    phx::share::clearSubmitTickets();
+    for (uint32_t i = 0; i < kSurfaceTickets; ++i) {
+        __atomic_store_n(&gSurfaceTickets[i].seq, 0ull, __ATOMIC_RELEASE);
+        gSurfaceTickets[i] = SurfaceTicket{};
+    }
+}
 
 } // extern "C"

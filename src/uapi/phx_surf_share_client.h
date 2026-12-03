@@ -121,6 +121,21 @@ void clearSubmitTickets();
 void adoptProcessClient(Client *client);
 Client *processClient();
 
+// ---- production: adopt the RADV submitter's N48N connection ---------------------------------------------------
+// The kernel records every successful Scheduler::submit on the io_connect_t that made it (recentTicket() in
+// PhxNativeClient). A client that opens its own IOServiceOpen("PhxBringup", ..., 'N48N') connection can negotiate
+// the SURFSHARE capability, but ARM naming a ticket from the RADV connection is always refused: that connection
+// never saw the submit. In production the RADV/Darwin winsys therefore hands its ALREADY-OPEN io_connect_t here;
+// the borrowed transport sends selector 23 on that same connection and never opens or closes a second one.
+//
+// `conn` is owned by the caller (RADV) and stays valid until that caller closes it; the borrowed transport does NOT
+// IOServiceClose it. Returns false if conn is null or Hello does not grant SURFSHARE. On true the caller must keep
+// the connection alive for as long as any shared-surface client exists, and must clear it (adoptProcessClient(nullptr)
+// -> phx_ss_adopt_process_client(NULL)) before closing it.
+// Only available on Apple; returns null elsewhere. The caller owns the returned client (pass it to
+// adoptProcessClient to register it); close that registration before closing the underlying io_connect_t.
+Transport *createBorrowedN48nTransport(uint64_t connection, uint32_t *capableOut = nullptr);
+
 
 // The real N48N transport. Returns null on a host without IOKit or when PhxBringup is not present.
 Transport *createIokitTransport();
