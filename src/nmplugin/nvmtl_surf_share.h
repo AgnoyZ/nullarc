@@ -1,0 +1,45 @@
+//
+//  nvmtl_surf_share.h — opt-in selector 23 inside the Metal plugin (NVMTLDriver).
+//
+// The plugin imports an IOSurface's own pages (VK_EXT_external_memory_host) or its family VRAM and writes them with
+// RADV submits in this same process. With PhxBringup's shared-surface service enabled, the plugin can additionally
+// EXPORT that plane once (so the display path and a second client have one canonical backing to reference) and ARM
+// each produced version against the RADV submit that actually wrote it.
+//
+// Everything is opt-in and fail-open to the OLD path: with no env opt-in, no PhxBringup, an older kext, or the
+// runtime gate off, every function returns -1 quickly and no selector-23 call is made. Nothing here changes what
+// the plugin writes or when; it only reports it.
+//
+#pragma once
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// 1 when the service is usable (this process's winsys connection is registered and the plugin is opted in); the
+// plugin never opens a connection of its own -- see the CONNECTION note in the .c. Cheap: a cached state read.
+int nvmtl_surf_share_on(void);
+
+// The IOSurface pixel fourcc mapped to the wire format (PHXN_SS_FMT_*); 0 when the format has no shared form, in
+// which case the caller must not bind. Kept next to the fourcc table the kext checks against.
+uint32_t nvmtl_surf_share_fourcc(uint32_t pixelFormat);
+
+// Bind one IOSurface plane to the shared service (EXPORT once per surface). `format` is a PHXN_SS_FMT_*.
+// Returns 0 when bound (or already bound), -1 when the old path applies. Safe to call on every binding attempt.
+int nvmtl_surf_share_bind(uint32_t surfaceID, uint32_t plane, uint32_t format, uint32_t width, uint32_t height,
+                          uint32_t pitch, uint64_t length);
+
+// ARM a produced version for `surfaceID` against the newest RADV submit this process recorded. Returns 0 when the
+// kernel armed it, -1 when there is no ticket, the surface is not bound, or the kernel refused.
+int nvmtl_surf_share_arm(uint32_t surfaceID);
+
+// RELEASE the bound Bo for one surface (exactly once; the entry is dropped).
+int nvmtl_surf_share_release(uint32_t surfaceID);
+
+// Drop every binding and close the client. The kernel also frees any remaining Shared Bo when the connection closes.
+void nvmtl_surf_share_close(void);
+
+#ifdef __cplusplus
+}
+#endif

@@ -23,6 +23,7 @@
 #include "nvmtl_upload_ring.h"
 #include "nvmtl_cmd_refusal.h"
 #include "nvmtl_sampler_state.h"
+#include "nvmtl_surf_share.h"   /* selector 23, opt-in: bind/arm only, never a pixel path */
 static int g_sampler_anisotropy, g_sampler_mirror_clamp;
 static int g_scalar_layout;
 
@@ -1991,6 +1992,10 @@ uint32_t nvmtl_vk_surface_gpu_mark(uint32_t surfaceID, int pending)
     if (!g_phx_mark_conn) return 0x80000002u;
     uint64_t in[2] = { surfaceID, pending ? 1u : 0u }, out = 0x80000002u; uint32_t n = 1;
     if (IOConnectCallScalarMethod(g_phx_mark_conn, 22, in, 2, &out, &n) != KERN_SUCCESS) return 0x80000002u;
+    /* The kernel took the completion mark for a real surface: the GPU's writes to it are done. Hand the produced
+     * version to the shared service, naming the RADV submit this process actually made. A refusal is silent and
+     * changes nothing -- the mark (the old path) has already been delivered. surfaceID 0 is the probe call. */
+    if (surfaceID && !pending && (uint32_t)out == 0) nvmtl_surf_share_arm(surfaceID);
     return (uint32_t)out;
 }
 /* 1 when NVAccel publishes NVAccelSurfaceWait: its page-off waits for a surface WindowServer's GPU is still writing */

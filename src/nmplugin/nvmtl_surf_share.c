@@ -1,0 +1,189 @@
+//
+//  nvmtl_surf_share.c — the plugin's selector-23 glue (see nvmtl_surf_share.h).
+//
+// This file does two things and nothing else:
+//   1. EXPORT a plane once, so the kernel's registry has the canonical backing the display path will reference.
+//   2. ARM a produced version with the ticket this process's RADV submit really returned.
+// It never writes pixels, never chooses a layout, and never retries a refusal. The shared Bo handle is owned here
+// and released here (RELEASE, not BOFREE) or by the kernel at connection close.
+//
+// CONNECTION: selector 23 binds a ticket to the connection that submitted it, and an ARM naming another
+// connection's ticket is refused. RADV is the submitting side, so the winsys owns the one shared connection and
+// registers it (phx_ss_adopt_process_client). This plugin BORROWS it and never opens a second one: a ticket
+// minted by the winsys would be refused on a different connection. Before the winsys registers it, bind reports
+// "not available" and the old path stays in use.
+//
+#include "nvmtl_surf_share.h"
+#include "../uapi/phx_surf_share_c.h"
+
+#include <pthread.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdio.h>
+
+#define NVMTL_SS_MAX_SURFACES 64
+
+struct nvmtl_ss_binding {
+    uint32_t surfaceID;
+    uint32_t bo;
+    uint64_t length;
+};
+
+static pthread_mutex_t g_ss_lock = PTHREAD_MUTEX_INITIALIZER;
+static phx_ss_client *g_ss;            /* BORROWED from the process registry; never closed here */
+static int g_ss_state = -1;            /* -1 not decided (retry), 0 unavailable (old path), 1 usable */
+static struct nvmtl_ss_binding g_ss_bindings[NVMTL_SS_MAX_SURFACES];
+static unsigned g_ss_log;
+
+static void nvmtl_ss_log_once(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+#include <stdarg.h>
+static void nvmtl_ss_log_once(const char *fmt, ...)
+{
+    if (g_ss_log++ >= 8) return;
+    va_list ap; va_start(ap, fmt); vfprintf(stderr, fmt, ap); va_end(ap); fputc('\n', stderr);
+}
+
+/* The plugin may hand the same surface to many wrappers; the registry's entry is per surface, so the binding is
+ * keyed by ID and held for the process lifetime (or until an explicit release). Caller holds g_ss_lock. */
+static struct nvmtl_ss_binding *binding_locked(uint32_t surfaceID)
+{
+    for (unsigned i = 0; i < NVMTL_SS_MAX_SURFACES; i++)
+        if (g_ss_bindings[i].surfaceID == surfaceID) return &g_ss_bindings[i];
+    return NULL;
+}
+
+int nvmtl_surf_share_on(void)
+{
+    pthread_mutex_lock(&g_ss_lock);
+    const int state = g_ss_state;
+    pthread_mutex_unlock(&g_ss_lock);
+    if (state >= 0) return state;
+
+    /* Opt-in: the shared service changes who owns the backing, so it is never chosen by default. */
+    const char *e = getenv("NVMTL_PHX_SURFSHARE");
+    if (!e || e[0] != '1') {
+        pthread_mutex_lock(&g_ss_lock);
+        if (g_ss_state < 0) g_ss_state = 0;
+        const int now = g_ss_state;
+        pthread_mutex_unlock(&g_ss_lock);
+        nvmtl_ss_log_once("phx surf-share: off (NVMTL_PHX_SURFSHARE unset) - old path");
+        return now;
+    }
+
+    /* The process's registered connection, if the winsys has opened one yet. If not, stay undecided (-1) and let
+     * a later bind look again: the plugin can be used before RADV has opened its shared connection. */
+    phx_ss_client *c = phx_ss_process_client();
+    pthread_mutex_lock(&g_ss_lock);
+    if (g_ss_state < 0 && c) {
+        g_ss = c;
+        g_ss_state = 1;
+        nvmtl_ss_log_once("phx surf-share: on (borrowing the winsys connection)");
+    }
+    const int now = g_ss_state;
+    pthread_mutex_unlock(&g_ss_lock);
+    return now;
+}
+
+/* The IOSurface fourccs the kext's formatFromFourcc() accepts, in its order. A format outside this set has no
+ * shared representation: binding it would be refused (BadArgument) and the caller would log a refusal per surface
+ * for no reason, so it is mapped to 0 here and bind() is skipped by its caller. */
+uint32_t nvmtl_surf_share_fourcc(uint32_t f)
+{
+    switch (f) {
+    case 0x42475241u: return 1u;   /* 'BGRA' -> PHXN_SS_FMT_BGRA8 */
+    case 0x52474241u: return 2u;   /* 'RGBA' -> PHXN_SS_FMT_RGBA8 */
+    case 0x6C313072u: return 3u;   /* 'l10r' ARGB2101010 -> PHXN_SS_FMT_BGR10A2 */
+    case 0x78663230u:              /* 'xf20' biplanar 10-bit */
+    case 0x78343230u: return 4u;   /* 'x420' -> PHXN_SS_FMT_P010 */
+    default:          return 0u;
+    }
+}
+
+int nvmtl_surf_share_bind(uint32_t surfaceID, uint32_t plane, uint32_t format, uint32_t width, uint32_t height,
+                          uint32_t pitch, uint64_t length)
+{
+    if (!surfaceID || plane != 0 || !format || !width || !height || !pitch || !length || !nvmtl_surf_share_on())
+        return -1;   /* plane 0 only and a known format: v1 has no independent plane-1 geometry to check */
+
+    pthread_mutex_lock(&g_ss_lock);
+    if (binding_locked(surfaceID)) { pthread_mutex_unlock(&g_ss_lock); return 0; }   /* already bound */
+    struct nvmtl_ss_binding *slot = NULL;
+    for (unsigned i = 0; i < NVMTL_SS_MAX_SURFACES; i++)
+        if (!g_ss_bindings[i].surfaceID) { slot = &g_ss_bindings[i]; break; }
+    phx_ss_client *c = g_ss;
+    pthread_mutex_unlock(&g_ss_lock);
+    if (!slot || !c) return -1;
+
+    uint64_t cookie = 0;
+    uint32_t bo = 0, status = 0;
+    const int r = phx_ss_export(c, surfaceID, plane, format, width, height, pitch, 0, length,
+                                PHX_SS_C_PERM_READ | PHX_SS_C_PERM_WRITE, &cookie, &bo, &status);
+    if (r != PHX_SS_C_OK) {
+        static unsigned n;
+        if (n++ < 8) nvmtl_ss_log_once("phx surf-share: surface %u export refused (%d/%u)", surfaceID, r, status);
+        return -1;
+    }
+    pthread_mutex_lock(&g_ss_lock);
+    slot->surfaceID = surfaceID;
+    slot->bo = bo;
+    slot->length = length;
+    pthread_mutex_unlock(&g_ss_lock);
+    nvmtl_ss_log_once("phx surf-share: surface %u plane %u exported (bo %u, %llu bytes)", surfaceID, plane, bo,
+                      (unsigned long long)length);
+    return 0;
+}
+
+int nvmtl_surf_share_arm(uint32_t surfaceID)
+{
+    if (!surfaceID || !nvmtl_surf_share_on()) return -1;
+
+    /* The ticket is the RADV submit this process really made over the shared backing. RADV records every N48N
+     * submit; the kernel re-checks that THIS connection made the named one, so a stale/foreign seq is refused
+     * rather than believed. */
+    uint64_t seq = phx_ss_last_submit(NULL);
+    if (!seq) return -1;
+
+    pthread_mutex_lock(&g_ss_lock);
+    const struct nvmtl_ss_binding *b = binding_locked(surfaceID);
+    phx_ss_client *c = g_ss;
+    uint32_t plane = 0;   /* v1 shares plane 0 only; the kernel refuses other planes */
+    pthread_mutex_unlock(&g_ss_lock);
+    if (!b || !c) return -1;
+
+    uint32_t state = 0, status = 0;
+    const int r = phx_ss_arm(c, surfaceID, plane, seq, &state, &status);
+    if (r != PHX_SS_C_OK) {
+        static unsigned n;
+        if (n++ < 8) nvmtl_ss_log_once("phx surf-share: surface %u arm of seq %llu refused (%d/%u)", surfaceID,
+                                       (unsigned long long)seq, r, status);
+        return -1;
+    }
+    return 0;
+}
+
+int nvmtl_surf_share_release(uint32_t surfaceID)
+{
+    pthread_mutex_lock(&g_ss_lock);
+    struct nvmtl_ss_binding *b = binding_locked(surfaceID);
+    phx_ss_client *c = g_ss;
+    uint32_t bo = b ? b->bo : 0;
+    pthread_mutex_unlock(&g_ss_lock);
+    if (!b || !c || !bo) return -1;
+
+    const int r = phx_ss_release(c, bo);
+    /* Either way the binding is gone: a handle the service no longer knows must not be reused by this plugin. */
+    pthread_mutex_lock(&g_ss_lock);
+    b = binding_locked(surfaceID);
+    if (b) { b->surfaceID = 0; b->bo = 0; b->length = 0; }
+    pthread_mutex_unlock(&g_ss_lock);
+    return r == PHX_SS_C_OK ? 0 : -1;
+}
+
+void nvmtl_surf_share_close(void)
+{
+    pthread_mutex_lock(&g_ss_lock);
+    g_ss = NULL;   /* borrowed: the winsys owns and closes it, and the kernel frees held Shared Bos at close */
+    g_ss_state = 0;
+    for (unsigned i = 0; i < NVMTL_SS_MAX_SURFACES; i++) g_ss_bindings[i] = (struct nvmtl_ss_binding){0};
+    pthread_mutex_unlock(&g_ss_lock);
+}
