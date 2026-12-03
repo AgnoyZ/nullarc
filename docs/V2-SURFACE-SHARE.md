@@ -236,15 +236,31 @@ address or error string is returned.
   it. An accelerator-originated, version-carrying composite mark is the
   #28-dependent refinement; until then the composite gate is an ordering gate
   owned by the producer, and Presented still requires the display latch.
-- **RADV/NVMTL hooks.** Selector 23 is wired into the RADV Darwin winsys
-  (`src/winsys/radv_r3n_winsys.cpp`: it records every real N48N submit and
-  owns the process's one shared-surface connection) and into the Metal plugin
-  (`src/nmplugin/nvmtl_surf_share.c`, opt-in `NVMTL_PHX_SURFSHARE=1`), which
-  borrows the winsys connection and arms the newest submit. Both fail open to
-  the old path when the service or capability is absent. They have not been
-  run against real hardware; the host probe
-  (`tools/phx_surf_share_probe.py`) exercises the authorization/refusal shape
-  and producer-exit readback across two real processes, not through the GPU.
+- **RADV/NVMTL hooks and build boundary.** The offline winsys adapter
+  (`src/winsys/radv_r3n_winsys.cpp`) is compiled ONLY into host tests (Makefile
+  `test_r3n_abi`/`test_surf_share_client`); it is not linked into the shipped
+  RADV dylib. The production dylib is built from external Mesa
+  `f5cb8ee032adabef599ae892ec4e42d796b84da9` + Cobalt64 0001..0009 + the
+  phoenix patches in `mesa-patches-phoenix/` (base build recipe in that dir's
+  README). No provider for `phx_ss_adopt_process_client`/`phx_ss_note_submit`
+  exists in those patches or any branch in this tree (git grep over all refs);
+  the previous doc claim that the adapter was "wired into the RADV Darwin
+  winsys" described the offline adapter, not the shipped Mesa dylib.
+  The connection that actually records a submit ticket is the
+  `io_connect_t` opened by `acd_kext_open_iokit()` in
+  `src/amd/common/darwin/ac_darwin_iokit.c` (see patch 0003/0005): the kernel
+  records `recentTicket()` on that `IOAccelPhxNativeClient` instance. A second
+  `IOServiceOpen("PhxBringup", ..., 'N48N')` can negotiate SURFSHARE but can
+  never ARM a RADV ticket. This tree now exports a stable C ABI
+  (`phx_ss_adopt_n48n_connection`, `phx_ss_note_submit_for_surface`,
+  `phx_ss_process_client`) from the NVMTLDriver bundle so a Mesa patch can hand
+  that exact connection and each surface's ticket to the one process-global
+  client; the C shim and the C++ winsys now share one registry, and publishing
+  refuses an empty/mismatched ARM ACK instead of falling back to a guessed
+  seq. The plugin remains opt-in (`NVMTL_PHX_SURFSHARE=1`) and fails open.
+  Real selector-23 capability, DCN latch and GPU completion remain hardware
+  evidence; the two-process Mach-port probe (`tools/phx_surface_xfer_probe.c`,
+  8/8) proves only OS IOSurface authority across processes, not a GPU fence.
 
 ## Increments and rollback
 

@@ -43,6 +43,9 @@ public:
     uint64_t lastSeq() const { return lastSeq_; }
     int calls() const { return calls_; }
     void setCapable(bool c) { capable_ = c; }
+    // Fault injection: override the seq the kernel echoes in an ARM reply. 0 means no override (normal echo).
+    // A non-zero value != the submitted seq models a broken/foreign ACK that a publisher must refuse, not follow.
+    void setAckOverride(uint64_t seq) { ackOverride_ = seq; }
 
 private:
     struct Ticket { uint64_t seq = 0; uint32_t vmid = 1, surfaceID = 0, plane = 0; bool wrote = false; };
@@ -56,6 +59,7 @@ private:
     bool capable_ = true;
     bool opened_ = false;
     uint64_t lastSeq_ = 0;
+    uint64_t ackOverride_ = 0;
     uint32_t lastBo_ = 0;
     int calls_ = 0;
     std::map<uint32_t, Bo> bos_;
@@ -221,7 +225,7 @@ inline bool FakeSurfShareTransport::call(const phxn_surf_share &in, phxn_surf_sh
         }
         if (!w || !(wperm & PHXN_SS_PERM_WRITE) || !wbo) { r.status = kBadArgument; break; }
         world_->setVersion(in.surfaceID, in.plane, seq, PHXN_SS_STATE_READY, world_->idOf(this));
-        r.seq = seq;
+        r.seq = ackOverride_ ? ackOverride_ : seq;
         r.state = PHXN_SS_STATE_READY;
         r.status = kOk;
         break;

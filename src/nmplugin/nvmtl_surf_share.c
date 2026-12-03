@@ -143,10 +143,10 @@ int nvmtl_surf_share_publish(uint32_t surfaceID, uint64_t *seqOut)
     if (seqOut) *seqOut = 0;
     if (!surfaceID || !nvmtl_surf_share_on()) return -1;
 
-    /* The ticket is the RADV submit this process really made over the shared backing. RADV records every N48N
-     * submit; the kernel re-checks that THIS connection made the named one, so a stale/foreign seq is refused
-     * rather than believed. */
-    uint64_t seq = phx_ss_last_submit(NULL);
+    /* The ticket is the RADV submit this process really made over THIS surface/plane. The global newest submit
+     * would let a frame for another backing be published here; the kernel would still refuse it, but the version
+     * would never advance. RADV records the ticket per surface with phx_ss_note_submit_for_surface(). */
+    uint64_t seq = phx_ss_last_submit_for_surface(surfaceID, 0, NULL);
     if (!seq) return -1;
 
     pthread_mutex_lock(&g_ss_lock);
@@ -165,10 +165,14 @@ int nvmtl_surf_share_publish(uint32_t surfaceID, uint64_t *seqOut)
                                        (unsigned long long)seq, arm, status);
         return -1;
     }
-    /* Publish only the acknowledged ticket. The kernel re-resolves the calling task's IOSurface object and checks
-     * the live registry generation on COMPOSITE, so a surface that changed generations between ARM and here is
-     * refused rather than mis-attributed. */
-    seq = acked ? acked : seq;
+    /* Publish ONLY the exact ticket the kernel acknowledged. An empty or mismatched ACK is a kernel/ABI violation,
+     * not a version: falling back to the locally guessed seq would publish a fence the service never bound. */
+    if (!acked || acked != seq) {
+        static unsigned n;
+        if (n++ < 8) nvmtl_ss_log_once("phx surf-share: surface %u arm ACK mismatch (local %llu, ack %llu)",
+                                       surfaceID, (unsigned long long)seq, (unsigned long long)acked);
+        return -1;
+    }
     uint32_t compState = 0;
     const int comp = phx_ss_composite(c, surfaceID, plane, seq, &compState, &status);
     if (comp != PHX_SS_C_OK) {

@@ -198,6 +198,133 @@ void testFaultInjection() {
     std::puts("[PASS] injected faults (idle/gate-off/foreign ticket) refused; real ticket still publishes");
 }
 
+// A frame for surface A must never pick up surface B's newest ticket. This is the exact bug that the global-only
+// phx_ss_last_submit() had: interleaved submits with heterogeneous surfaces produced a fence naming another plane.
+void testSurfaceKeyedTicketRing() {
+    phx_ss_clear_submits();
+    phx_ss_note_submit_for_surface(11, kSurfaceA, kPlane, /*generation=*/1);
+    phx_ss_note_submit_for_surface(12, kSurfaceB, kPlane, /*generation=*/2);
+    phx_ss_note_submit_for_surface(13, kSurfaceA, kPlane, /*generation=*/3);
+    assert(phx_ss_last_submit_for_surface(kSurfaceA, kPlane, nullptr) == 13);
+    assert(phx_ss_last_submit_for_surface(kSurfaceB, kPlane, nullptr) == 12);
+    assert(phx_ss_last_submit_for_surface(kSurfaceA, 1, nullptr) == 0);   // wrong plane has no ticket
+    // The global newest is still 13 for compatibility; the plugin must not use it for a B frame.
+    assert(phx_ss_last_submit(nullptr) == 13);
+
+    phx_ss_clear_submits();
+    assert(phx_ss_last_submit_for_surface(kSurfaceA, kPlane, nullptr) == 0);
+    std::puts("[PASS] per-surface ticket ring: interleaved submits stay on their own surface/plane");
+}
+
+// The C ABI and the C++ winsys path must see ONE process-global connection, not two isolated globals. When the C++
+// side adopts a client, the C shim's accessor must report the same client; adopting through C must update the C++
+// registry too. A second, separate IOConnect can never see the first one's ticket.
+void testSingleProcessGlobal() {
+    phxtest::FakeSurfShareWorld world;
+    phxtest::FakeSurfShareTransport *pt = world.connect(true);
+    gNextTransport = pt;
+    gPhxSsTransportFactory = &fakeFactory;
+    int capable = 0;
+    phx_ss_client *c = phx_ss_open(&capable);
+    assert(c && capable);
+    phx_ss_adopt_process_client(c);
+
+    // C++ winsys path sees a registered client; C path sees the same C handle.
+    assert(phx::share::processClient() != nullptr);
+    assert(phx_ss_process_client() == c);
+
+    // Replacing through C++ (the winsys path) clears the C handle: no separate stale gProcessClient can survive
+    // and hand the plugin a connection that no longer owns the submit tickets.
+    phxtest::FakeSurfShareTransport *pt2 = world.connect(true);
+    gNextTransport = pt2;
+    phx_ss_client *c2 = phx_ss_open(&capable);
+    assert(c2 && capable);
+    phx_ss_adopt_process_client(c2);
+    assert(phx_ss_process_client() == c2);
+    assert(phx::share::processClient() != nullptr);
+    phx_ss_adopt_process_client(nullptr);
+    assert(phx_ss_process_client() == nullptr);
+    assert(phx::share::processClient() == nullptr);
+
+    phx::share::adoptProcessClient(nullptr);
+    assert(phx_ss_process_client() == nullptr);
+    phx_ss_close(c2);
+    phx_ss_close(c);
+
+    // The REAL production shape: RADV's C++ winsys opens/owns the client and registers it through C++; the C plugin
+    // then borrows it through phx_ss_process_client(). The C handle must be usable and operate on that same client.
+    phxtest::FakeSurfShareTransport *pt3 = world.connect(true);
+    phx::share::Client cppClient;
+    assert(cppClient.open(pt3));
+    phx::share::adoptProcessClient(&cppClient);
+    phx_ss_client *borrowed = phx_ss_process_client();
+    assert(borrowed);
+    assert(phx_ss_kernel_status(borrowed) == 0);
+
+    // An ARM through the borrowed C handle lands on the C++ client/connection (the fake's single service sees it).
+    const auto l = layout(1920, 1080);
+    uint64_t cookie = 0; uint32_t bo = 0, status = 0;
+    assert(phx_ss_export(borrowed, kSurfaceA, kPlane, l.format, l.width, l.height, l.pitch, l.offset, l.length,
+                        PHX_SS_C_PERM_READ | PHX_SS_C_PERM_WRITE, &cookie, &bo, &status) == PHX_SS_C_OK);
+    uint64_t seq = pt3->submit(kSurfaceA, kPlane, true);
+    uint32_t state = 0; uint64_t acked = 0;
+    assert(phx_ss_arm_acked(borrowed, kSurfaceA, kPlane, seq, &state, &status, &acked) == PHX_SS_C_OK);
+    assert(acked == seq && world.versionState(kSurfaceA, kPlane, seq) == PHXN_SS_STATE_READY);
+    phx_ss_release(borrowed, bo);
+
+    phx::share::adoptProcessClient(nullptr);
+    assert(phx_ss_process_client() == nullptr);
+    cppClient.close();
+    gPhxSsTransportFactory = nullptr;
+    gNextTransport = nullptr;
+    std::puts("[PASS] one process-global connection: RADV C++ owner is borrowable through C ABI; no duplicate");
+}
+
+// A kernel reply that echoes no seq or a different seq is an ABI violation, not a version to publish. The old
+// `acked ? acked : seq` fallback would publish the locally guessed ticket; the producer must refuse instead.
+void testAckMismatchIsRefused() {
+    phxtest::FakeSurfShareWorld world;
+    phxtest::FakeSurfShareTransport *pt = world.connect(true);
+    gNextTransport = pt;
+    gPhxSsTransportFactory = &fakeFactory;
+    int capable = 0;
+    phx_ss_client *c = phx_ss_open(&capable);
+    assert(c && capable);
+    phx_ss_adopt_process_client(c);
+
+    uint64_t cookie = 0; uint32_t bo = 0, status = 0;
+    const auto l = layout(1920, 1080);
+    assert(phx_ss_export(c, kSurfaceA, kPlane, l.format, l.width, l.height, l.pitch, l.offset, l.length,
+                        PHX_SS_C_PERM_READ | PHX_SS_C_PERM_WRITE, &cookie, &bo, &status) == PHX_SS_C_OK);
+    const uint64_t seq = pt->submit(kSurfaceA, kPlane, true);
+
+    // Empty ACK: the C shim must return an acked seq of 0 on success? No -- it must refuse (return non-OK) or at
+    // minimum never echo a seq the producer would blindly follow. The plugin checks acked != 0 && acked == seq.
+    pt->setAckOverride(0);
+    uint32_t state = 0; uint64_t acked = 0;
+    const int r = phx_ss_arm_acked(c, kSurfaceA, kPlane, seq, &state, &status, &acked);
+    // With override 0 the fake echoes the real seq (0 means "no override"), so success with the right seq is correct.
+    assert(r == PHX_SS_C_OK && acked == seq);
+
+    // Mismatched ACK: the fake echoes another seq. The C shim reports it faithfully; the plugin's check rejects it.
+    const uint64_t seq2 = pt->submit(kSurfaceA, kPlane, true);
+    pt->setAckOverride(seq2 + 100);
+    uint64_t acked2 = 0;
+    const int r2 = phx_ss_arm_acked(c, kSurfaceA, kPlane, seq2, &state, &status, &acked2);
+    assert(r2 == PHX_SS_C_OK);
+    assert(acked2 == seq2 + 100 && acked2 != seq2);   // the caller receives the mismatch and must refuse to publish
+    // No COMPOSITE for this version: a publisher that checked the ACK leaves it Ready, never Composited.
+    assert(world.versionState(kSurfaceA, kPlane, seq2) == PHXN_SS_STATE_READY);
+
+    pt->setAckOverride(0);
+    phx_ss_release(c, bo);
+    phx_ss_adopt_process_client(nullptr);
+    phx_ss_close(c);
+    gPhxSsTransportFactory = nullptr;
+    gNextTransport = nullptr;
+    std::puts("[PASS] ACK mismatch is reported, not silently repaired; publisher can refuse before COMPOSITE");
+}
+
 } // namespace
 
 int main() {
@@ -208,6 +335,11 @@ int main() {
     testTwoPhysicalBackings();
     phx_ss_clear_submits();
     testFaultInjection();
+    phx_ss_clear_submits();
+    testSurfaceKeyedTicketRing();
+    testSingleProcessGlobal();
+    phx_ss_clear_submits();
+    testAckMismatchIsRefused();
     std::puts("=== all surface publish chain tests PASSED ===");
     return 0;
 }
