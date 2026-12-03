@@ -47,6 +47,7 @@ static void               nvAccelWriteStamp(int index, unsigned int value);
 #define ALOG(fmt, ...) do { kprintf(NV_LOG_TAG fmt "\n", ##__VA_ARGS__); IOLog(NV_LOG_TAG fmt "\n", ##__VA_ARGS__); } while (0)
 #include <libkern/c++/OSSymbol.h>
 #include "nvrm_vram_abi.h"
+#include "phx_dcn_zerocopy.h"   // PhxSurfResolveEsc / PhxSurfPresentEsc: the kernel-to-kernel latch contract
 #include <IOKit/IODeviceMemory.h>
 #include "tahoe_fwd.h"   // macOS 26: inherited slots Apple no longer exports, forwarded through its vtables
 #include "nvaccel_stubs.h"
@@ -1251,6 +1252,7 @@ public:
 
 static int    gNvIop = 0;
 static SInt64 gCntIopOk, gCntIopFail, gCntIopEmpty, gCntIopSrcRes, gCntIopSrcSurf, gCntIopBlank;
+static SInt64 gCntIopNoPresentEvidence;   // the transaction carried no composited version: scanout still runs
 static SInt64 gCntIopOkHead[kNvMaxFB];
 #define NVIOP_LOG_MAX 40
 static unsigned gIopLogs = 0;
@@ -1382,6 +1384,9 @@ bool NVDisplayPipe::isTransactionComplete(IOAccelDisplayPipeTransaction2 *)
 static void nvAccelSurfScanoutSync(IOSurface *s);
 static bool nvAccelSurfCopyReady(IOSurface *s, unsigned head);
 static bool nvAccelIopFlip(IOService *fb, unsigned head, IOSurface *s, void *pipe);
+// The display transaction's OWN version handoff. performTransaction selected this exact IOSurface for plane 0;
+// resolving it here (once, before any programming) is what lets zcFlip report that frame and not a newer one.
+static bool nvAccelResolvePresent(IOSurface *s, unsigned *backingRefOut, unsigned long long *seqOut);
 static bool nvSurfWaitReady(unsigned int id);
 static bool nvAccelIopHome(IOService *fb, unsigned head);
 IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
@@ -2388,6 +2393,33 @@ static bool nvAccelIopAsyncStart(void *pipe, IOService *fb, unsigned head, IOSur
     thread_call_enter(e->call);
     return true;
 }
+static bool nvAccelResolvePresent(IOSurface *s, unsigned *backingRefOut, unsigned long long *seqOut)
+{
+    if (backingRefOut) *backingRefOut = 0;
+    if (seqOut) *seqOut = 0;
+    if (!s) return false;
+#ifdef NMX_ACCEL
+    NVAccel *a = NVAccel::gAccel;
+    if (!a || !a->ensureNativeService() || !a->fNative) return false;
+    phx::dcnzc::PhxSurfResolveEsc e{};
+    e.version = phx::dcnzc::kPhxSurfResolveVersion;
+    e.surfaceID = s->getSurfaceID();
+    e.plane = 0;
+    e.identity = s;
+    const OSSymbol *sym = OSSymbol::withCStringNoCopy(phx::dcnzc::kPhxSurfResolveFn);
+    if (!sym) return false;
+    const IOReturn r = a->fNative->callPlatformFunction(sym, false, &e, nullptr, nullptr, nullptr);
+    sym->release();
+    if (r != kIOReturnSuccess || e.status != 0u || !e.backingRef || !e.seq) return false;
+    *backingRefOut = e.backingRef;
+    *seqOut = e.seq;
+    return true;
+#else
+    (void)s;
+    return false;
+#endif
+}
+
 static bool nvAccelIopFlip(IOService *fb, unsigned head, IOSurface *s, void *pipe)
 {
     if (!fb || !s || head >= kNvMaxFB) return false;
@@ -2414,6 +2446,17 @@ static bool nvAccelIopFlip(IOService *fb, unsigned head, IOSurface *s, void *pip
         request.memoryDescriptor = s->getMemoryDescriptor();
         request.head = head;   // v2: the latch-confirmed Presented report names this head
         request.plane = 0;
+        // v3: THIS transaction's version, resolved now while the display pipe is holding the surface it selected.
+        // zcFlip consumes exactly these numbers; it never re-resolves a "newest composited" version at flip time.
+        unsigned presentRef = 0;
+        unsigned long long presentSeq = 0;
+        if (nvAccelResolvePresent(s, &presentRef, &presentSeq)) {
+            request.presentValid = 1;
+            request.presentBackingRef = presentRef;
+            request.presentSeq = presentSeq;
+        } else {
+            OSAddAtomic64(1, &gCntIopNoPresentEvidence);
+        }
         const OSSymbol *symbol = OSSymbol::withCStringNoCopy(PHX_FB_FN_ZEROCOPY_FLIP);
         IOReturn result = symbol ? fb->callPlatformFunction(symbol, false, &request, nullptr, nullptr, nullptr) : kIOReturnNoMemory;
         if (symbol) symbol->release();

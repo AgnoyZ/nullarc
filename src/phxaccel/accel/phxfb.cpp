@@ -45,6 +45,10 @@ static SInt64 gZcFlips, gZcFaults, gZcFallbacks, gZcReuses, gZcTlbFlushes, gZcPe
 // the PhxBringup fence accepted the exact (object, version, backing, head, latch token). The unconfirmed counter
 // is the fail-closed side: a programmed flip displaced before it latched, or a latch the service refused.
 static SInt64 gZcPresented, gZcPresentUnconfirmed, gZcPresentRefused, gZcPresentUnresolved;
+// The canonical-backing lease (gap 3): frames scanned through PhxBringup's registry pages carry a pin; a page that
+// differs from the display's own descriptor, or a pin that could not be taken, is counted and the flip loses its
+// Presented evidence (never silently mapped from the wrong pages).
+static SInt64 gZcLeaseAcquired, gZcLeaseRefused, gZcPageMismatch, gZcLeaseReleased;
 static int gZcLastStatus = 0;
 static unsigned int gZcLastFmt = 0;
 int gPhxHwCursor = 0;
@@ -66,6 +70,10 @@ SYSCTL_QUAD(_debug, OID_AUTO, phxfb_zc_presented, CTLFLAG_RD | CTLFLAG_LOCKED, &
 SYSCTL_QUAD(_debug, OID_AUTO, phxfb_zc_present_unconfirmed, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcPresentUnconfirmed, "programmed frames displaced before their latch could be confirmed (never reported Presented)");
 SYSCTL_QUAD(_debug, OID_AUTO, phxfb_zc_present_refused, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcPresentRefused, "latch confirmations the PhxBringup fence refused (stale version/backing/object)");
 SYSCTL_QUAD(_debug, OID_AUTO, phxfb_zc_present_unresolved, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcPresentUnresolved, "flips with no composited shared version to attach Presented evidence to");
+SYSCTL_QUAD(_debug, OID_AUTO, phxfb_zc_lease_acquired, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcLeaseAcquired, "DCN flips that pinned the canonical PhxBringup backing");
+SYSCTL_QUAD(_debug, OID_AUTO, phxfb_zc_lease_refused, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcLeaseRefused, "DCN flips whose registry pin was refused (flip carries no Presented evidence)");
+SYSCTL_QUAD(_debug, OID_AUTO, phxfb_zc_page_mismatch, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcPageMismatch, "registry pages that differed from the display descriptor's (flip refused)");
+SYSCTL_QUAD(_debug, OID_AUTO, phxfb_zc_lease_released, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcLeaseReleased, "backing pins released after a confirmed latch or HOME");
 SYSCTL_INT(_debug, OID_AUTO, phxfb_zc_last_status, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcLastStatus, 0, "last zero-copy flip status");
 SYSCTL_UINT(_debug, OID_AUTO, phxfb_zc_last_fmt, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcLastFmt, 0, "last zero-copy request pixelFormat");
 SYSCTL_PROC(_debug, OID_AUTO, phxfb_hwcursor, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0,
@@ -109,6 +117,10 @@ static struct sysctl_oid *const kFbOids[] = { &sysctl__debug_phxfb_alias, &sysct
                                               &sysctl__debug_phxfb_zc_present_unconfirmed,
                                               &sysctl__debug_phxfb_zc_present_refused,
                                               &sysctl__debug_phxfb_zc_present_unresolved,
+                                              &sysctl__debug_phxfb_zc_lease_acquired,
+                                              &sysctl__debug_phxfb_zc_lease_refused,
+                                              &sysctl__debug_phxfb_zc_page_mismatch,
+                                              &sysctl__debug_phxfb_zc_lease_released,
                                               &sysctl__debug_phxfb_zc_last_status, &sysctl__debug_phxfb_zc_last_fmt,
                                               &sysctl__debug_phxfb_hwcursor, &sysctl__debug_phxfb_hwcur_images,
                                               &sysctl__debug_phxfb_hwcur_moves, &sysctl__debug_phxfb_hwcur_errors,
@@ -162,6 +174,10 @@ class PhxAMDFB : public IOFramebuffer {
         bool contextOwned = false;
     };
     ZcSlot fZcSlots[phx::dcnzc::kSlotCount]{};
+    // Scratch for the registry's physical page list (kMaxScanoutPages * 8 = 64 KiB): too large for the kernel
+    // stack, allocated once and reused under fZcLock.
+    IOBufferMemoryDescriptor *fZcPhysBuf = nullptr;
+    uint64_t *fZcPhysPages = nullptr;
     phx::dcnzc::ApertureSnapshot fZcAperture{};
     uint64_t fZcHomeAddr = 0;
     uint64_t fZcUseSeq = 0;
@@ -179,9 +195,21 @@ class PhxAMDFB : public IOFramebuffer {
         uint64_t address = 0;
         uint32_t surfaceID = 0, plane = 0, head = 0, backingRef = 0, vmid = 0;
         void *identity = nullptr;
+        uint64_t lease = 0;   // the PhxBringup pin over this exact backing (0 = unshared/legacy)
         bool valid = false;
     };
     ZcPendingPresent fZcPending;
+    // The pin over the frame currently on the pipe. It moves here only when a NEW frame's latch is confirmed, so
+    // the backing of the frame being replaced is not freed while the display can still be scanning it. HOME
+    // (confirmed) is the other safe point: after it, no slot frame is scanned and every pin is released.
+    uint64_t fZcFrontLease = 0;
+    uint32_t fZcFrontLeaseHead = 0;
+    // Pins whose frame was displaced without a confirmed latch. They are not released on trust; a confirmed HOME
+    // is what proves the pipe no longer reads them.
+    static constexpr uint32_t kZcOrphanLeases = 8;
+    uint64_t fZcOrphanLease[kZcOrphanLeases]{};
+    uint32_t fZcOrphanHead[kZcOrphanLeases]{};
+    uint32_t fZcOrphanPos = 0;
     uint64_t fZcLatchToken = 0;
     IOBufferMemoryDescriptor *fCurBuf = nullptr;
     uint32_t *fCurKva = nullptr;
@@ -577,20 +605,104 @@ class PhxAMDFB : public IOFramebuffer {
         return r;
     }
 
-    // Before programming a flip, ask the fence which composited version and live backing generation this exact
-    // IOSurface OBJECT belongs to. Failure only means the flip carries no Presented evidence; it never blocks the
-    // scanout (the existing accelerator path decides whether the flip happens at all).
-    bool zcResolvePresentLocked(PhxZeroCopyFlipRequest *request, uint32_t *backingRefOut, uint64_t *seqOut) {
-        phx::dcnzc::PhxSurfResolveEsc e{};
-        e.version = phx::dcnzc::kPhxSurfResolveVersion;
+    // The version evidence is the DISPLAY TRANSACTION's, not a guess made here. nvAccelIopFlip resolved the exact
+    // IOSurface the display pipe selected into (seq, backingRef) before calling us; we consume exactly that pair.
+    // A transaction that carried none leaves the flip without Presented evidence (it still scans out), and a
+    // version superseded between the transaction and this call is refused by the fence's newest-composited rule
+    // instead of being silently recorded as another frame.
+    static bool zcTransactionPresent(const PhxZeroCopyFlipRequest *request, uint32_t *backingRefOut,
+                                     uint64_t *seqOut) {
+        if (!request || !request->presentValid || !request->presentBackingRef || !request->presentSeq ||
+            !request->surface)
+            return false;
+        *backingRefOut = request->presentBackingRef;
+        *seqOut = request->presentSeq;
+        return true;
+    }
+
+    bool zcEnsurePhysBuf() {
+        if (fZcPhysPages) return true;
+        IOBufferMemoryDescriptor *b = IOBufferMemoryDescriptor::inTaskWithOptions(
+            kernel_task, kIODirectionInOut, phx::dcnzc::kMaxScanoutPages * sizeof(uint64_t), 4096);
+        if (!b || b->prepare() != kIOReturnSuccess) {
+            if (b) b->release();
+            return false;
+        }
+        fZcPhysBuf = b;
+        fZcPhysPages = static_cast<uint64_t *>(b->getBytesNoCopy());
+        return fZcPhysPages != nullptr;
+    }
+
+    // Release a pin only when the caller has proved the pages are no longer scanned (a newer frame's confirmed
+    // latch, or a confirmed HOME). A refused/unknown lease stays where it is: leaking a pin is safe, freeing pages
+    // the pipe may still read is not.
+    void zcReleasePin(uint64_t lease, uint32_t head) {
+        if (!lease) return;
+        phx::dcnzc::PhxSurfDcnReleaseEsc e{};
+        e.version = phx::dcnzc::kPhxSurfDcnReleaseVersion;
+        e.head = head;
+        e.lease = lease;
+        if (zcCallBringup(phx::dcnzc::kPhxSurfDcnReleaseFn, &e) == kIOReturnSuccess && e.status == 0u)
+            OSAddAtomic64(1, &gZcLeaseReleased);
+    }
+
+    void zcRetainOrphanPin(uint64_t lease, uint32_t head) {
+        if (!lease) return;
+        for (uint32_t i = 0; i < kZcOrphanLeases; i++)
+            if (!fZcOrphanLease[i]) { fZcOrphanLease[i] = lease; fZcOrphanHead[i] = head; return; }
+        // The ring is bounded: keeping one extra pin is the fail-safe choice.
+    }
+
+    void zcReleasePinsAfterHomeLocked() {
+        zcReleasePin(fZcFrontLease, fZcFrontLeaseHead);
+        fZcFrontLease = 0;
+        fZcFrontLeaseHead = 0;
+        for (uint32_t i = 0; i < kZcOrphanLeases; i++) {
+            zcReleasePin(fZcOrphanLease[i], fZcOrphanHead[i]);
+            fZcOrphanLease[i] = 0;
+            fZcOrphanHead[i] = 0;
+        }
+    }
+
+    // Ask PhxBringup for the canonical registry backing of the IOSurface this transaction selected: every physical
+    // page of the plane, not a copy of the descriptor's list. The display then compares each page with its own
+    // descriptor; a single difference refuses the flip instead of scanning pages the fence did not vouch for.
+    bool zcAcquireBackingLocked(const PhxZeroCopyFlipRequest *request, IOMemoryDescriptor *memory,
+                                uint32_t pageCount, uint32_t *backingRefOut, uint64_t *leaseOut) {
+        *backingRefOut = 0;
+        *leaseOut = 0;
+        if (!request || !request->presentValid || !memory || !pageCount || !zcEnsurePhysBuf()) return false;
+        phx::dcnzc::PhxSurfDcnAcquireEsc e{};
+        e.version = phx::dcnzc::kPhxSurfDcnAcquireVersion;
         e.surfaceID = request->surfaceID;
         e.plane = request->plane;
+        e.head = request->head;
+        e.width = request->width;
+        e.height = request->height;
+        e.pitch = request->pitch;
+        e.format = request->pixelFormat;   // the fourcc; the service maps it and compares with the entry
+        e.maxPages = phx::dcnzc::kMaxScanoutPages;
         e.identity = request->surface;
-        if (zcCallBringup(phx::dcnzc::kPhxSurfResolveFn, &e) != kIOReturnSuccess || e.status != 0u ||
-            !e.backingRef || !e.seq)
+        e.pages = fZcPhysPages;
+        if (zcCallBringup(phx::dcnzc::kPhxSurfDcnAcquireFn, &e) != kIOReturnSuccess || e.status != 0u ||
+            !e.lease || !e.backingRef || e.pageCount != pageCount || e.backingRef != request->presentBackingRef) {
+            OSAddAtomic64(1, &gZcLeaseRefused);
             return false;
+        }
+        for (uint32_t page = 0; page < pageCount; page++) {
+            IOByteCount segmentLength = 0;
+            const uint64_t mdPhys = memory->getPhysicalSegment(static_cast<uint64_t>(page) * phx::dcnzc::kPageBytes,
+                                                               &segmentLength, kIOMemoryMapperNone);
+            if (segmentLength < phx::dcnzc::kPageBytes || mdPhys != fZcPhysPages[page]) {
+                OSAddAtomic64(1, &gZcPageMismatch);
+                // Nothing has been programmed with this pin, so it is safe to give back immediately.
+                zcReleasePin(e.lease, request->head);
+                return false;
+            }
+        }
+        OSAddAtomic64(1, &gZcLeaseAcquired);
         *backingRefOut = e.backingRef;
-        *seqOut = e.seq;
+        *leaseOut = e.lease;
         return true;
     }
 
@@ -606,19 +718,46 @@ class PhxAMDFB : public IOFramebuffer {
         if (programmed != fZcPending.address ||
             !phx::dcnzc::latchConfirmed(flip, vmidReg, programmed, earliest, fZcPending.vmid))
             return;
-        phx::dcnzc::PhxSurfPresentEsc e{};
-        e.version = phx::dcnzc::kPhxSurfPresentVersion;
-        e.surfaceID = fZcPending.surfaceID;
-        e.plane = fZcPending.plane;
-        e.head = fZcPending.head;
-        e.backingRef = fZcPending.backingRef;
-        e.seq = fZcPending.seq;
-        e.latchToken = ++fZcLatchToken;   // minted only here: a VBL arrival or a submit count never reaches this
-        e.identity = fZcPending.identity;
-        const IOReturn r = zcCallBringup(phx::dcnzc::kPhxSurfPresentFn, &e);
-        fZcPending.valid = false;
-        if (r == kIOReturnSuccess && e.status == 0u) OSAddAtomic64(1, &gZcPresented);
+        IOReturn r = kIOReturnError;
+        uint32_t status = 0;
+        if (fZcPending.lease) {
+            // v2: the pin, the version and the address/VMID read back from HEAD0 are one piece of evidence.
+            phx::dcnzc::PhxSurfPresentEsc2 e{};
+            e.version = phx::dcnzc::kPhxSurfPresentVersion2;
+            e.surfaceID = fZcPending.surfaceID;
+            e.plane = fZcPending.plane;
+            e.head = fZcPending.head;
+            e.backingRef = fZcPending.backingRef;
+            e.seq = fZcPending.seq;
+            e.latchToken = ++fZcLatchToken;   // minted only here: a VBL arrival or a submit count never reaches this
+            e.identity = fZcPending.identity;
+            e.lease = fZcPending.lease;
+            e.address = fZcPending.address;
+            e.vmid = fZcPending.vmid;
+            r = zcCallBringup(phx::dcnzc::kPhxSurfPresentFn, &e);
+            status = e.status;
+        } else {
+            phx::dcnzc::PhxSurfPresentEsc e{};
+            e.version = phx::dcnzc::kPhxSurfPresentVersion;
+            e.surfaceID = fZcPending.surfaceID;
+            e.plane = fZcPending.plane;
+            e.head = fZcPending.head;
+            e.backingRef = fZcPending.backingRef;
+            e.seq = fZcPending.seq;
+            e.latchToken = ++fZcLatchToken;
+            e.identity = fZcPending.identity;
+            r = zcCallBringup(phx::dcnzc::kPhxSurfPresentFn, &e);
+            status = e.status;
+        }
+        const bool accepted = r == kIOReturnSuccess && status == 0u;
+        if (accepted) OSAddAtomic64(1, &gZcPresented);
         else OSAddAtomic64(1, &gZcPresentRefused);
+        // The new frame is now the one on the pipe (its latch was confirmed), whether or not the fence accepted the
+        // report: only now may the frame it replaced give its pin back.
+        zcReleasePin(fZcFrontLease, fZcFrontLeaseHead);
+        fZcFrontLease = fZcPending.lease;
+        fZcFrontLeaseHead = fZcPending.head;
+        fZcPending.valid = false;
     }
 
     // The frame is being displaced (HOME, recycle, disable, fault) without a confirmed latch. Its evidence is
@@ -626,6 +765,9 @@ class PhxAMDFB : public IOFramebuffer {
     // zcWaitCurrentLatched / HOME safety checks.
     void zcDropPendingLocked() {
         if (!fZcPending.valid) return;
+        // The frame was displaced without a confirmed latch. Its pin is NOT returned here: a later confirmed HOME
+        // is what proves the pipe stopped reading it.
+        zcRetainOrphanPin(fZcPending.lease, fZcPending.head);
         fZcPending.valid = false;
         OSAddAtomic64(1, &gZcPresentUnconfirmed);
     }
@@ -803,6 +945,9 @@ class PhxAMDFB : public IOFramebuffer {
             return kIOReturnBusy;
         }
         fZcFrontSlot = -1;
+        // HOME is latched: no slot frame is on the pipe any more, so every pin of ours can go. This is also what
+        // the orphan list waited for; before this point a dropped frame's pages are never freed.
+        zcReleasePinsAfterHomeLocked();
         if (!teardownAll) return kIOReturnSuccess;
         bool contextsCleared = true;
         for (uint32_t index = 0; index < phx::dcnzc::kSlotCount; ++index) {
@@ -895,7 +1040,10 @@ class PhxAMDFB : public IOFramebuffer {
         return -1;
     }
 
-    int zcAcquireSlot(PhxZeroCopyFlipRequest *request, IOMemoryDescriptor *memory, uint64_t bytes, uint32_t pageCount) {
+    // `registryPages`, when non-null, is the canonical backing page list PhxBringup just pinned; the PTEs are built
+    // from it (already compared with the descriptor by zcAcquireBackingLocked), never from the descriptor alone.
+    int zcAcquireSlot(PhxZeroCopyFlipRequest *request, IOMemoryDescriptor *memory, uint64_t bytes, uint32_t pageCount,
+                      const uint64_t *registryPages) {
         int selected = -1;
         bool recycled = false;
         for (uint32_t index = 0; index < phx::dcnzc::kSlotCount; ++index)
@@ -961,10 +1109,12 @@ class PhxAMDFB : public IOFramebuffer {
         bzero(slot.pageTableKva, phx::dcnzc::kPageTableBytes);
         for (uint32_t page = 0; page < pageCount; ++page) {
             IOByteCount segmentLength = 0;
-            const uint64_t phys = memory->getPhysicalSegment(static_cast<uint64_t>(page) * phx::dcnzc::kPageBytes,
-                                                              &segmentLength, kIOMemoryMapperNone);
+            const uint64_t mdPhys = memory->getPhysicalSegment(static_cast<uint64_t>(page) * phx::dcnzc::kPageBytes,
+                                                                &segmentLength, kIOMemoryMapperNone);
+            const uint64_t phys = registryPages ? registryPages[page] : mdPhys;
             uint64_t pte = 0;
             if (segmentLength < phx::dcnzc::kPageBytes ||
+                (registryPages && phys != mdPhys) ||
                 !phx::dcnzc::encodeLeafPte(phys, pte)) {
                 memory->complete(kIODirectionOut);
                 memory->release();
@@ -1103,14 +1253,25 @@ class PhxAMDFB : public IOFramebuffer {
         uint32_t targetDcnFmt = phx::dcnzc::kDcnFormatArgb8888;
         (void)phx::dcnzc::dcnPixelFormatFor(request->pixelFormat, targetDcnFmt);
         int slotIndex = zcFindSlot(request->surfaceID, memory, request->pixelFormat);
-        if (slotIndex < 0) slotIndex = zcAcquireSlot(request, memory, bytes, pageCount);
+        uint32_t presentRef = 0;
+        uint64_t presentSeq = 0, lease = 0;
+        bool presentAttempted = false, havePresent = false;
         if (slotIndex < 0) {
-            if (request->status == phx::dcnzc::kBadArgs) request->status = phx::dcnzc::kNoEvictableSlot;
-            gZcLastStatus = request->status;
-            IOReturn home = zcHomeLocked(false);
-            IOLockUnlock(fZcLock);
-            OSAddAtomic64(1, &gZcFallbacks);
-            return home == kIOReturnSuccess ? kIOReturnBusy : home;
+            // A new slot's page table is built from the registry's pinned pages when the transaction carries a
+            // composited version; otherwise the existing descriptor path is unchanged.
+            presentAttempted = true;
+            havePresent = zcTransactionPresent(request, &presentRef, &presentSeq) &&
+                          zcAcquireBackingLocked(request, memory, pageCount, &presentRef, &lease);
+            slotIndex = zcAcquireSlot(request, memory, bytes, pageCount, havePresent ? fZcPhysPages : nullptr);
+            if (slotIndex < 0) {
+                if (lease) zcReleasePin(lease, request->head);   // nothing was programmed with it
+                if (request->status == phx::dcnzc::kBadArgs) request->status = phx::dcnzc::kNoEvictableSlot;
+                gZcLastStatus = request->status;
+                IOReturn home = zcHomeLocked(false);
+                IOLockUnlock(fZcLock);
+                OSAddAtomic64(1, &gZcFallbacks);
+                return home == kIOReturnSuccess ? kIOReturnBusy : home;
+            }
         }
         const uint64_t address = phx::dcnzc::slotVa(static_cast<uint32_t>(slotIndex));
         const uint32_t vmid = phx::dcnzc::kFirstVmid + static_cast<uint32_t>(slotIndex);
@@ -1118,11 +1279,12 @@ class PhxAMDFB : public IOFramebuffer {
         if (slotIndex != fZcFrontSlot || (zcRead(phx::dcnzc::kRegHubpVmid0) & 0xfu) != vmid ||
             zcAddress(phx::dcnzc::kRegHubpPrimLo, phx::dcnzc::kRegHubpPrimHi) != address ||
             (zcRead(phx::dcnzc::kRegHubpSurfaceConfig) & phx::dcnzc::kFormatMask) != targetDcnFmt) {
-            // Ask the fence BEFORE programming: this exact IOSurface object's composited version and live
-            // backing generation. No answer means the flip still runs but carries no Presented evidence.
-            uint32_t presentRef = 0;
-            uint64_t presentSeq = 0;
-            const bool havePresent = zcResolvePresentLocked(request, &presentRef, &presentSeq);
+            // The transaction's own version, resolved at the display-pipe entry that selected this IOSurface.
+            // No answer means the flip still runs but carries no Presented evidence.
+            if (!presentAttempted) {
+                havePresent = zcTransactionPresent(request, &presentRef, &presentSeq) &&
+                              zcAcquireBackingLocked(request, memory, pageCount, &presentRef, &lease);
+            }
             if (!havePresent) OSAddAtomic64(1, &gZcPresentUnresolved);
             const bool latched = zcWaitCurrentLatched(50);
             if (latched) {
@@ -1131,6 +1293,7 @@ class PhxAMDFB : public IOFramebuffer {
             }
             zcDropPendingLocked();
             if (!latched || !zcFlipTo(vmid, address, targetDcnFmt)) {
+                if (lease) zcRetainOrphanPin(lease, request->head);   // released only by a confirmed HOME
                 request->status = phx::dcnzc::kLockTimeout;
                 gZcLastStatus = request->status;
                 IOReturn home = zcHomeLocked(true);
@@ -1149,7 +1312,10 @@ class PhxAMDFB : public IOFramebuffer {
                 fZcPending.backingRef = presentRef;
                 fZcPending.vmid = vmid;
                 fZcPending.identity = request->surface;
+                fZcPending.lease = lease;
                 fZcPending.valid = true;
+            } else if (lease) {
+                zcRetainOrphanPin(lease, request->head);
             }
         }
         request->status = phx::dcnzc::kOk;
@@ -2124,6 +2290,11 @@ void PhxAMDFB::stop(IOService *provider)
     if (zcHomeResult == kIOReturnSuccess) {
         zcCleanupPageTables();
         curFreeBuffer();
+        if (fZcPhysBuf) {
+            fZcPhysBuf->complete();
+            OSSafeReleaseNULL(fZcPhysBuf);
+            fZcPhysPages = nullptr;
+        }
     }
     if (fVblWorkLoop) {
         fVblWorkLoop->runAction(vblRetire, this);
