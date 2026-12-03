@@ -40,7 +40,8 @@ struct phx_os_mem {
     int                      kind;
     uint64_t                 bytes;
     IOBufferMemoryDescriptor *bufMd;    // SYS_PAGES / CONTIG
-    IOMemoryDescriptor       *hostMd;   // host import (the caller's pages, prepared)
+    IOMemoryDescriptor       *hostMd;   // host import / shared surface window (retained, prepared)
+    uint64_t                 hostOff;   // hostMd's byte offset that this mem's offset 0 names
     IOMemoryMap              *wcMap;    // WC_ALIAS (a write-combining map of a physical range)
     uint64_t                 phys;
     uint8_t                 *kva;       // SYS_PAGES / CONTIG: the buffer; WC_ALIAS: the mapping
@@ -240,7 +241,8 @@ extern "C" int phx_os_mem_info(phx_os_ctx *c, const phx_os_mem *m, uint64_t offs
             out->phys = pa; out->kva = m->bufMd->getBytesNoCopy();
         } else if (m->hostMd) {
             IOByteCount segLen = 0;
-            out->phys = m->hostMd->getPhysicalSegment(offset, &segLen, kIOMemoryMapperNone);   // never dereferenced by the kernel
+            // never dereferenced by the kernel; hostOff makes a surface plane window start at its own offset
+            out->phys = m->hostMd->getPhysicalSegment(m->hostOff + offset, &segLen, kIOMemoryMapperNone);
         }
     }
     return 0;
@@ -264,6 +266,31 @@ extern "C" int phx_os_mem_import(phx_os_ctx *c, uint64_t user_va, uint64_t bytes
         return 1;
     }
     m->magic = kMemMagic; m->kind = PHX_OS_MEM_SYS_PAGES; m->bytes = bytes; m->hostMd = md;
+    *out = m;
+    return 0;
+}
+
+// A window of an ALREADY-AUTHORIZED in-kernel memory descriptor (an IOSurface plane, resolved by the shell under
+// the calling task) as a phx_os_mem. This is not a contract primitive: only the IOKit side of the shell can have
+// such a descriptor, and it is declared in v2/PhxV2Backend.h. The descriptor is retained and prepared for the life
+// of the mem (the same prepare()/complete() pairing PhxAccel's iopMapSurface uses on a surface descriptor); the
+// window is named by hostOff, so no sub-descriptor object is needed on LP64. No physical address or kernel pointer
+// is returned to userspace -- mem_info resolves a physical segment only for the GPU mapper.
+extern "C" int phx_os_iokit_mem_from_descriptor(phx_os_ctx *c, IOMemoryDescriptor *md, uint64_t offset, uint64_t bytes,
+                                                phx_os_mem **out) {
+    (void)c;
+    if (!md || !out || !bytes || (offset & 4095) || (bytes & 4095)) return 1;
+    *out = nullptr;
+    const uint64_t total = md->getLength();
+    if (offset > total || bytes > total - offset) return 1;   // the window is not inside the surface
+    if (md->prepare() != kIOReturnSuccess) return 1;
+    phx_os_mem *m = (phx_os_mem *)IOMallocZero(sizeof(*m));
+    if (!m) {
+        md->complete();
+        return 1;
+    }
+    md->retain();   // owned by the mem; free() completes and releases it
+    m->magic = kMemMagic; m->kind = PHX_OS_MEM_SYS_PAGES; m->bytes = bytes; m->hostMd = md; m->hostOff = offset;
     *out = m;
     return 0;
 }

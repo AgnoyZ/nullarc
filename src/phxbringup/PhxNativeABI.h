@@ -40,6 +40,12 @@ enum {
     PHXN_SEL_TOPOLOGY  = 30,
     PHXN_SEL_SURF_GPU_MARK = 22,   /* in: [0] IOSurface id [1] 1 pending, 0 ready -> out [0] the accelerator's answer (0 taken):
                                       WindowServer's composite marks, handed to PhxAccel's NMXAccel (nvSurfVram) */
+    PHXN_SEL_SURF_SHARE = 23,      /* ABI 1.12 additive: a versioned struct in/out (phxn_surf_share) that shares one
+                                      IOSurface plane's physical backing between two authorized clients (export /
+                                      import / release) and fences a produced version through the pipeline
+                                      (arm / ready / present / cancel). The capability is negotiated through
+                                      PHXN_HELLO_F_SURFSHARE / PHXN_INFO_SURFSHARE; the selector number is reserved
+                                      here, the struct is versioned, and ABI 1.12 itself is unchanged. */
     PHXN_SEL_BOIMPORTHOST = 21,    /* ABI 1.9: in [0] host VA [1] size [2] flags 0 [3] GPU VA 0 -> out [0] handle [1] size [2] 0 [3] bits */
     /* Phoenix-only debug selectors: root, and only with the boot-arg phxdebug=1. */
     PHXN_SEL_DBG_SMU   = 100,  /* in: [0] SMU 13.0.4 message id (allow-list) [1] argument   out: [0] response [1] argument register after */
@@ -158,6 +164,69 @@ enum {
 #define PHXN_INFO_HUNG         (1u << 0)
 #define PHXN_INFO_S1B_POSITIVE (1u << 1)
 #define PHXN_INFO_NATIVE_BOOT  (1u << 2)
+#define PHXN_INFO_SURFSHARE    (1u << 8)   /* PHXN_SEL_SURF_SHARE is implemented; info.reserved[3] carries its version */
+
+/* ---- PHXN_SEL_SURF_SHARE (selector 23, version 1): cross-process surface backing + async version fence --------
+ * The struct below is the whole wire contract. `status` is a phx::Status value (0 Ok, otherwise the core's enum);
+ * no error string, no kernel pointer and no physical address is ever returned. `cookie` is an opaque,
+ * device-epoch-bound token: possession alone is NOT authorization (the shell re-checks the calling task's
+ * IOSurface reference on every import) — it only lets the registry find the shared entry and reject stale ones. */
+#define PHXN_HELLO_F_SURFSHARE (1u << 9)   /* request the capability in Hello; also accepted together with MINOR */
+#define PHXN_SURF_SHARE_VERSION 1u
+
+enum {
+    PHXN_SS_OP_EXPORT  = 1,   /* in: surfaceID, plane, layout, flags=PERM_* ; out: cookie, bo_handle, status */
+    PHXN_SS_OP_IMPORT  = 2,   /* in: surfaceID, plane, cookie, flags=PERM_* ; out: bo_handle, offset/length, status */
+    PHXN_SS_OP_RELEASE = 3,   /* in: bo_handle (free the client's Bo and its reference) */
+    PHXN_SS_OP_ARM     = 4,   /* in: surfaceID, plane, seq (0 = the client's newest submission), status/state out */
+    PHXN_SS_OP_READY   = 5,   /* in: surfaceID, plane, seq ; out: state */
+    PHXN_SS_OP_PRESENT = 6,   /* in: surfaceID, plane, seq ; the composite reached the display */
+    PHXN_SS_OP_CANCEL  = 7,   /* in: surfaceID, plane, seq */
+};
+
+#define PHXN_SS_PERM_READ  (1u << 0)
+#define PHXN_SS_PERM_WRITE (1u << 1)
+
+/* Mirrors phx::mm::PixelFormat (the shell maps the IOSurface fourcc to one of these). */
+enum {
+    PHXN_SS_FMT_BGRA8   = 1,
+    PHXN_SS_FMT_RGBA8   = 2,
+    PHXN_SS_FMT_BGR10A2 = 3,
+    PHXN_SS_FMT_P010    = 4,
+    PHXN_SS_FMT_R8      = 5,
+    PHXN_SS_FMT_RG8     = 6,
+};
+
+/* Mirrors phx::sched::SurfState. */
+enum {
+    PHXN_SS_STATE_NONE       = 0,
+    PHXN_SS_STATE_PRODUCING  = 1,
+    PHXN_SS_STATE_READY      = 2,
+    PHXN_SS_STATE_COMPOSITED = 3,
+    PHXN_SS_STATE_PRESENTED  = 4,
+    PHXN_SS_STATE_FAILED     = 5,
+};
+
+struct phxn_surf_share {
+    uint32_t version;      /* PHXN_SURF_SHARE_VERSION */
+    uint32_t op;           /* PHXN_SS_OP_* */
+    uint32_t surfaceID;
+    uint32_t plane;        /* 0..15: the NVRMSurfShareEsc plane limit */
+    uint32_t format;       /* PHXN_SS_FMT_* (export/import) */
+    uint32_t width;
+    uint32_t height;
+    uint32_t pitch;        /* bytes per row */
+    uint64_t offset;       /* within the IOSurface backing, 4 KiB aligned */
+    uint64_t length;       /* >= pitch*height, 4 KiB aligned */
+    uint64_t cookie;       /* out(export) / in(import) */
+    uint64_t seq;          /* arm / ready / present / cancel */
+    uint32_t bo_handle;    /* out: this client's Bo over the shared backing */
+    uint32_t status;       /* out: phx::Status (0 = Ok) */
+    uint32_t state;        /* out: PHXN_SS_STATE_* */
+    uint32_t flags;        /* in: PHXN_SS_PERM_* on export/import */
+    uint32_t reserved[4];
+};
+static_assert(sizeof(struct phxn_surf_share) == 96, "phxn_surf_share is 96 B");
 
 /* BoCreate scalar out [3] */
 #define PHXN_PLACED_CPU_MAPPABLE (1u << 0)

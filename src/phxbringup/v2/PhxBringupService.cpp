@@ -278,6 +278,17 @@ bool PhxBringup::start(IOService *provider) {
     sched_.hangMs = ints_[static_cast<uint32_t>(Var::HangMs)];
     sched_.tsEnable = ints_[static_cast<uint32_t>(Var::GpuTs)];
 
+    // Surface sharing (selector 23): one device-wide registry shared by every client's BoTable. The cookie secret
+    // is bound to the framebuffer geometry; surfaceTick() moves the registry's epoch whenever the scheduler's
+    // generation changes (soft reset / S4 restore), so a cookie minted before a reset never imports after it.
+    // Existing references are NOT yanked: a client that is still draining keeps its mapping until it releases.
+    shareGen_ = __atomic_load_n(&sched_.generation, __ATOMIC_ACQUIRE);
+    if (share_.init(os_, nullptr, fbPhys_ ^ (fbSize_ >> 12) ^ 0x50485353ull) != phx::Status::Ok) {
+        IOLog("PhxBringup: v2 surface registry init failed\n");
+        teardown();
+        return false;
+    }
+
     // The UMA pool: probe only. probe() reads registers and the boot-args map; it never waits for firmware.
     // The read-only alias check runs once here, after BAR0 is mapped. A black boot screen can make it miss; the
     // pool will ask for it again (aliasVerify_) when a client's queryHiPool/alloc tries to admit high-UMA.
@@ -365,6 +376,9 @@ void PhxBringup::teardown() {
     ipDev_.hwFiniAll();
     ipDev_.destroy();
     for (uint32_t i = 0; i < phx::vm::kMaxCtx; i++) spaces_[i].releaseChunks();
+    // Only reached with every client gone (stop() after clientClose); a backing a holder still references is not
+    // freed here -- destroy() drops the records, and the owners' releases already ran.
+    share_.destroy();
     s4_.destroy();
     uma_.destroy();
     pmGate_.destroy();
@@ -455,7 +469,19 @@ void PhxBringup::pmTick(void *arg) {
     // the live pmTick(): phx_pm_ms = 0 is telemetry OFF, not a faster tick
     if (d->ints_[static_cast<uint32_t>(Var::PmMs)] > 0) ip::smu13Tick();
     d->refreshSysctls();
+    d->surfaceTick();
     d->pmGate_.exit();
+}
+
+// A scheduler generation change (soft reset, S4 restore) revokes every shared cookie in one step, so a cookie
+// minted before a reset never imports after it.
+void PhxBringup::surfaceTick() {
+    if (!os_) return;
+    const uint32_t gen = __atomic_load_n(&sched_.generation, __ATOMIC_ACQUIRE);
+    if (gen != shareGen_) {
+        shareGen_ = gen;
+        share_.invalidate(share_.epoch() + 1);
+    }
 }
 
 int PhxBringup::smuBridge(void *ctx, uint32_t msg, uint32_t arg, uint32_t *resp, uint32_t *after) {

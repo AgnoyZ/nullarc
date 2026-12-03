@@ -22,7 +22,7 @@ public:
     IOReturn clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory) override;
 
 private:
-    // selectors 0..8, 21, 22, 30
+    // selectors 0..8, 21, 22, 23, 30
     IOReturn doHello(IOExternalMethodArguments *a);
     IOReturn doQueryInfo(IOExternalMethodArguments *a);
     IOReturn doTopology(IOExternalMethodArguments *a);
@@ -35,6 +35,7 @@ private:
     IOReturn doSubmit(IOExternalMethodArguments *a);
     IOReturn doWaitSeq(IOExternalMethodArguments *a);
     IOReturn doSurfGpuMark(IOExternalMethodArguments *a);
+    IOReturn doSurfShare(IOExternalMethodArguments *a);   // selector 23: export/import/release + arm/ready/present/cancel
 
     // selectors 100..113 (compiled out with -DPHX_DEBUG_SELECTORS=0)
     IOReturn doDbgSmu(IOExternalMethodArguments *a);

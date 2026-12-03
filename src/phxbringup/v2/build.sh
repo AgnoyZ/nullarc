@@ -31,7 +31,7 @@ clang -x c $CFLAGS -c "$HERE/kmod_info.c" -o "$OBJ/kmod_info.o"
 # kext does (backend_iokit.cpp is the only one that includes an OS header).
 CORE_SRCS=$(find "$ROOT/core/mm" "$ROOT/core/vm" "$ROOT/core/sched" "$ROOT/core/ip" -name '*.cpp' | sort)
 for src in $CORE_SRCS "$ROOT/core/backend_iokit.cpp" "$HERE/PhxBringupService.cpp" "$HERE/PhxNativeClient.cpp" \
-           "$HERE/PhxDebugClient.cpp" "$HERE/PhxAccelBridge.cpp"; do
+           "$HERE/PhxDebugClient.cpp" "$HERE/PhxAccelBridge.cpp" "$HERE/PhxSurfaceShare.cpp"; do
   obj="$OBJ/$(basename "$src" .cpp).o"
   echo "CC  ${src#$ROOT/}"
   clang++ $CXXFLAGS -c "$src" -o "$obj"

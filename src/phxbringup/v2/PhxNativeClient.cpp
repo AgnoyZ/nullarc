@@ -46,7 +46,7 @@ bool IOAccelPhxNativeClient::start(IOService *provider) {
     if (!prepareLock_) return false;
     const phx::Status r = table_.init(owner_->osCtx(), reinterpret_cast<uint64_t>(this), &owner_->budget(),
                                       &owner_->uma(), owner_->mapper(), 0, phx::mm::Budgets{},
-                                      &owner_->boCounters());
+                                      &owner_->boCounters(), &owner_->surfaceShare());
     if (r != phx::Status::Ok) {
         phx_os_mutex_free(prepareLock_);
         prepareLock_ = nullptr;
@@ -101,7 +101,13 @@ IOReturn IOAccelPhxNativeClient::clientMemoryForType(UInt32 type, IOOptionBits *
     if (!memory) return kIOReturnBadArgument;
     table_.lock();
     const phx::mm::Bo *b = table_.lookupUserspace(type);
-    IOMemoryDescriptor *md = (b && b->mem) ? phx_os_iokit_mem_descriptor(owner_->osCtx(), b->mem) : nullptr;
+    // A shared BO is GPU-only by contract: its mem is a subrange of another client's authorized IOSurface, and
+    // mapping that descriptor into this client's address space is neither needed for the zero-copy path nor part
+    // of the selector-23 grant. Refuse it exactly like a high-UMA BO, so no descriptor (and no physical range)
+    // crosses processes through this call.
+    const bool shared = b && b->backing == phx::mm::Backing::Shared;
+    IOMemoryDescriptor *md = (b && b->mem && !shared) ? phx_os_iokit_mem_descriptor(owner_->osCtx(), b->mem)
+                                                      : nullptr;
     table_.unlock();
     if (!md) return kIOReturnNotFound;   // a high-UMA BO has no CPU map: never hand the carve-out to userspace
     *memory = md;
@@ -125,6 +131,7 @@ IOReturn IOAccelPhxNativeClient::externalMethod(uint32_t selector, IOExternalMet
     case PHXN_SEL_GEMVA: return doGemVa(a);
     case PHXN_SEL_CTX: return doCtx(a);
     case PHXN_SEL_SUBMIT: return doSubmit(a);
+    case PHXN_SEL_SURF_SHARE: return doSurfShare(a);
     case PHXN_SEL_DBG_SMU: return doDbgSmu(a);
     case PHXN_SEL_DBG_PSP_RING: return doDbgPspRing(a);
     case PHXN_SEL_DBG_VRAM_READ: return doDbgVramRead(a);
@@ -147,10 +154,15 @@ IOReturn IOAccelPhxNativeClient::externalMethod(uint32_t selector, IOExternalMet
 // ---- selectors 0..8, 21, 22, 30 ----------------------------------------------------------------------------------
 IOReturn IOAccelPhxNativeClient::doHello(IOExternalMethodArguments *a) {
     if (!shape(a, 2, 4, 0, 0)) return kIOReturnBadArgument;
-    if (a->scalarInput[1] != 0 && a->scalarInput[1] != PHXN_HELLO_F_MINOR) return kIOReturnBadArgument;
+    // Additive capability negotiation: the base call carries 0, an ABI 1.12 client asks for MINOR, and a client
+    // that wants selector 23 also sets SURFSHARE. Anything else is a flag this kext does not speak -- refuse it,
+    // never silently mask it.
+    const uint64_t want = a->scalarInput[1];
+    if (want & ~static_cast<uint64_t>(PHXN_HELLO_F_MINOR | PHXN_HELLO_F_SURFSHARE)) return kIOReturnBadArgument;
     if (a->scalarInput[0] != PHXN_ABI_VERSION) return kIOReturnUnsupported;
     hello_ = true;
-    a->scalarOutput[0] = PHXN_ABI_VERSION | (a->scalarInput[1] ? static_cast<uint64_t>(PHXN_ABI_MINOR) << 16 : 0);
+    a->scalarOutput[0] = PHXN_ABI_VERSION | ((want & PHXN_HELLO_F_MINOR) ? static_cast<uint64_t>(PHXN_ABI_MINOR) << 16 : 0) |
+                         (want & PHXN_HELLO_F_SURFSHARE);
     a->scalarOutput[1] = kKextBuild;
     a->scalarOutput[2] = PHXN_MAX_IBS;
     a->scalarOutput[3] = PHXN_VMID;
@@ -172,7 +184,8 @@ IOReturn IOAccelPhxNativeClient::doQueryInfo(IOExternalMethodArguments *a) {
     inf.abi_version = PHXN_ABI_VERSION;
     inf.kext_build = kKextBuild;
     inf.reserved[2] = PHXN_ABI_MINOR;
-    inf.flags = PHXN_INFO_S1B_POSITIVE | PHXN_INFO_NATIVE_BOOT;
+    inf.flags = PHXN_INFO_S1B_POSITIVE | PHXN_INFO_NATIVE_BOOT | PHXN_INFO_SURFSHARE;
+    inf.reserved[3] = PHXN_SURF_SHARE_VERSION;
     inf.vmid = PHXN_VMID;
     inf.gb_addr_config = 0x00000242u;
     inf.gc_version = (11u << 16) | 1u;

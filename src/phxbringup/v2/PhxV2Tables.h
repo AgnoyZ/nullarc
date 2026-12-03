@@ -261,6 +261,7 @@ static constexpr SelectorSpec kSelectors[] = {
     {PHXN_SEL_BOCREATE, "BOCREATE"}, {PHXN_SEL_BOFREE, "BOFREE"}, {PHXN_SEL_BOIMPORTHOST, "BOIMPORTHOST"},
     {PHXN_SEL_GEMVA, "GEMVA"}, {PHXN_SEL_CTX, "CTX"}, {PHXN_SEL_SUBMIT, "SUBMIT"}, {PHXN_SEL_WAITSEQ, "WAITSEQ"},
     {PHXN_SEL_TOPOLOGY, "TOPOLOGY"}, {PHXN_SEL_SURF_GPU_MARK, "SURF_GPU_MARK"},
+    {PHXN_SEL_SURF_SHARE, "SURF_SHARE"},
     {PHXN_SEL_DBG_SMU, "DBG_SMU"}, {PHXN_SEL_DBG_PSP_RING, "DBG_PSP_RING"},
     {PHXN_SEL_DBG_VRAM_READ, "DBG_VRAM_READ"}, {PHXN_SEL_DBG_PSP_SUBMIT, "DBG_PSP_SUBMIT"},
     {PHXN_SEL_DBG_FW_STAGE, "DBG_FW_STAGE"}, {PHXN_SEL_DBG_PSP_LOADIPFW, "DBG_PSP_LOADIPFW"},
@@ -271,7 +272,7 @@ static constexpr SelectorSpec kSelectors[] = {
     {PHXN_SEL_DBG_FAULT, "DBG_FAULT"},
 };
 static constexpr uint32_t kSelectorCount = sizeof(kSelectors) / sizeof(kSelectors[0]);
-static_assert(kSelectorCount == 27, "0..8, 21, 22, 30 and 100..114");
+static_assert(kSelectorCount == 28, "0..8, 21, 22, 23 (additive), 30 and 100..114");
 
 // The one debug-selector gate: root AND the boot-arg phxdebug=1 (the live kext's rule). Compiled in unless a build
 // sets -DPHX_DEBUG_SELECTORS=0, so a release kext can drop the whole selector block.
@@ -288,6 +289,11 @@ static_assert(sizeof(NvrmSurfShareEsc) == 40, "NVRMSurfShareEsc v2 is 40 bytes")
 static constexpr uint32_t kNvrmEscSurfDirty = 0xE3;      // NVRM_ESC_SURF_DIRTY
 static constexpr uint32_t kNvrmSsPlaneGpuMark = 0x80000000u;
 static constexpr uint32_t kNvrmSsOff = 0x80000002u;
+// PHXN_SEL_SURF_SHARE (23) is additive and versioned; the v2 shell advertises it through PHXN_HELLO_F_SURFSHARE
+// and PHXN_INFO_SURFSHARE without touching ABI 1.12. G2 checks the shared struct size here.
+static_assert(sizeof(struct phxn_surf_share) == 96, "phxn_surf_share v1 is 96 bytes");
+static constexpr uint32_t kNvrmSsPermRead = 1u;
+static constexpr uint32_t kNvrmSsPermWrite = 2u;
 static constexpr const char *kNvSurfVramFn = "nvSurfVram";
 static constexpr const char *kNmxAccelClass = "NMXAccel";
 static_assert(PHX_TELEMETRY_ABI_VERSION == 1, "telemetry ABI v1 as PhxAccel expects");

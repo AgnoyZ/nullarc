@@ -39,7 +39,15 @@ static_assert(PHXN_SEL_HELLO == 0 && PHXN_SEL_QUERYINFO == 1 && PHXN_SEL_READREG
               PHXN_SEL_WAITSEQ == 8, "selectors 0..8");
 static_assert(PHXN_SEL_BOIMPORTHOST == 21, "ABI 1.9 host import");
 static_assert(PHXN_SEL_SURF_GPU_MARK == 22, "composite marks");
+static_assert(PHXN_SEL_SURF_SHARE == 23, "additive shared-surface + version fence selector");
 static_assert(PHXN_SEL_TOPOLOGY == 30, "topology");
+static_assert(sizeof(struct phxn_surf_share) == 96, "phxn_surf_share is 96 B");
+static_assert(PHXN_SURF_SHARE_VERSION == 1u, "surface-share struct version");
+static_assert(PHXN_INFO_SURFSHARE == (1u << 8) && PHXN_HELLO_F_SURFSHARE == (1u << 9), "capability negotiation");
+static_assert(PHXN_SS_OP_EXPORT == 1 && PHXN_SS_OP_IMPORT == 2 && PHXN_SS_OP_RELEASE == 3 &&
+              PHXN_SS_OP_ARM == 4 && PHXN_SS_OP_READY == 5 && PHXN_SS_OP_PRESENT == 6 && PHXN_SS_OP_CANCEL == 7,
+              "surface-share ops");
+static_assert(PHXN_SS_STATE_NONE == 0 && PHXN_SS_STATE_PRESENTED == 4 && PHXN_SS_STATE_FAILED == 5, "states");
 static_assert(PHXN_SEL_DBG_SMU == 100 && PHXN_SEL_DBG_PSP_RING == 101 && PHXN_SEL_DBG_VRAM_READ == 102 &&
               PHXN_SEL_DBG_PSP_SUBMIT == 103 && PHXN_SEL_DBG_FW_STAGE == 104 && PHXN_SEL_DBG_PSP_LOADIPFW == 105 &&
               PHXN_SEL_DBG_PSP_CTL == 106 && PHXN_SEL_DBG_PSP_RAW == 107 && PHXN_SEL_DBG_WRITE_REG == 108 &&
@@ -218,11 +226,11 @@ static void testPropTable() {
 }
 
 static void testSelectorTable() {
-    CHECK_EQ(kSelectorCount, 27u);
+    CHECK_EQ(kSelectorCount, 28u);
     std::set<uint32_t> sels;
     for (uint32_t i = 0; i < kSelectorCount; i++) CHECK(sels.insert(kSelectors[i].sel).second);
     for (uint32_t s = 0; s <= 8; s++) CHECK(sels.count(s) == 1);
-    CHECK(sels.count(21) && sels.count(22) && sels.count(30));
+    CHECK(sels.count(21) && sels.count(22) && sels.count(23) && sels.count(30));
     for (uint32_t s = 100; s <= 114; s++) CHECK(sels.count(s) == 1);
 }
 
