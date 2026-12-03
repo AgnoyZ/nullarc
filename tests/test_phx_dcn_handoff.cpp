@@ -1,0 +1,300 @@
+// SPDX-License-Identifier: MIT
+// test_phx_dcn_handoff.cpp — the #30 -> #29 handoff contract, exercised offline with no GPU.
+//
+// Every assertion here is a case the two branches would otherwise disagree about: a backing that is not the
+// selected mode's exact layout, a ticket the scheduler has not retired, a pin over a different generation, a page
+// list that does not cover the authoritative span. The positive cases prove the same canonical pages reach the DCN
+// page table (so what the GPU wrote is what the pipe scans) and that 1440x900 HiDPI is never CPU-scaled.
+#include "../src/phxaccel/accel/phx_dcn_handoff.h"
+#include "dcn_handoff_fixture.h"
+
+#include <cassert>
+#include <cstdio>
+#include <vector>
+
+using namespace phx::dcnzc;
+
+namespace {
+
+// 2560x1600 panel, 10240-byte row pitch: the native raster this machine reports.
+constexpr uint32_t kFbW = 2560, kFbH = 1600, kFbPitch = 10240;
+
+VerifiedBacking nativeBacking() {
+    VerifiedBacking b;
+    b.surfaceID = 0x9101;
+    b.plane = 0;
+    b.backingRef = 0x00400001u;
+    b.pixelFormat = kPixelFormatBgra;
+    b.width = kFbW;
+    b.height = kFbH;
+    b.pitch = kFbPitch;
+    b.offset = 0;
+    b.length = static_cast<uint64_t>(kFbPitch) * kFbH;
+    b.seq = 41;
+    b.lease = 7;
+    b.identity = reinterpret_cast<void *>(0xdead0001);
+    return b;
+}
+
+VerifiedBacking hidpiBacking() {
+    VerifiedBacking b;
+    b.surfaceID = 0x9102;
+    b.plane = 0;
+    b.backingRef = 0x00400002u;
+    b.pixelFormat = kPixelFormatBgra;
+    b.width = kHidpiBackingW;
+    b.height = kHidpiBackingH;
+    b.pitch = kHidpiPitchBytes;
+    b.offset = 0;
+    b.length = kHidpiSpanBytes;
+    b.seq = 90;
+    b.lease = 8;
+    b.identity = reinterpret_cast<void *>(0xdead0002);
+    return b;
+}
+
+void testNativeLayoutUnchanged() {
+    // The exact 2x desktop and the 10-bit native mode both stay Native: no scaler, no new rule.
+    assert(classifyLayout(kFbW, kFbH, kFbPitch, 0, kPixelFormatBgra, kFbW, kFbH, kFbPitch, false) ==
+           LayoutKind::Native);
+    assert(classifyLayout(kFbW, kFbH, kFbPitch, 0, kPixelFormatL10r, kFbW, kFbH, kFbPitch, false) ==
+           LayoutKind::Native);
+    // A raster-sized backing is Native regardless of a verified scale plan: the plan is not consulted.
+    assert(classifyLayout(kFbW, kFbH, kFbPitch, 0, kPixelFormatBgra, kFbW, kFbH, kFbPitch, true) ==
+           LayoutKind::Native);
+}
+
+void testScaledNeedsTheExactPlan() {
+    // The one scaled backing is admitted only with a verified plan.
+    assert(classifyLayout(kHidpiBackingW, kHidpiBackingH, kHidpiPitchBytes, 0, kPixelFormatBgra, kFbW, kFbH,
+                          kFbPitch, true) == LayoutKind::ScaledExact);
+    assert(classifyLayout(kHidpiBackingW, kHidpiBackingH, kHidpiPitchBytes, 0, kPixelFormatBgra, kFbW, kFbH,
+                          kFbPitch, false) == LayoutKind::None);
+    // Every near miss is refused: a padded pitch, a different height, a l10r scaled plane, a base offset.
+    assert(classifyLayout(kHidpiBackingW, kHidpiBackingH, 11520 + 256, 0, kPixelFormatBgra, kFbW, kFbH, kFbPitch,
+                          true) == LayoutKind::None);
+    assert(classifyLayout(kHidpiBackingW, kHidpiBackingH - 1, kHidpiPitchBytes, 0, kPixelFormatBgra, kFbW, kFbH,
+                          kFbPitch, true) == LayoutKind::None);
+    assert(classifyLayout(kHidpiBackingW, kHidpiBackingH, kHidpiPitchBytes, 0, kPixelFormatL10r, kFbW, kFbH,
+                          kFbPitch, true) == LayoutKind::None);
+    assert(classifyLayout(kHidpiBackingW, kHidpiBackingH, kHidpiPitchBytes, 4096, kPixelFormatBgra, kFbW, kFbH,
+                          kFbPitch, true) == LayoutKind::None);
+    // 1440x900 is the LOGICAL size, never a backing: it has no page-table span of its own and is refused.
+    assert(classifyLayout(kHidpiLogicalW, kHidpiLogicalH, kHidpiLogicalW * 4u, 0, kPixelFormatBgra, kFbW, kFbH,
+                          kFbPitch, true) == LayoutKind::None);
+}
+
+void testCheckHandoff() {
+    const VerifiedBacking n = nativeBacking();
+    assert(checkHandoff(n, 50, n.backingRef, n.seq, kFbW, kFbH, kFbPitch, false) == HandoffRefusal::None);
+    // The ticket must be retired: watermark below the seq, or no watermark at all, is refused.
+    assert(checkHandoff(n, 40, n.backingRef, n.seq, kFbW, kFbH, kFbPitch, false) == HandoffRefusal::Version);
+    assert(checkHandoff(n, 0, n.backingRef, n.seq, kFbW, kFbH, kFbPitch, false) == HandoffRefusal::Version);
+    // A pin over another generation, or a version that names a different seq, is refused.
+    assert(checkHandoff(n, 50, n.backingRef + 1, n.seq, kFbW, kFbH, kFbPitch, false) == HandoffRefusal::Backing);
+    assert(checkHandoff(n, 50, n.backingRef, n.seq + 1, kFbW, kFbH, kFbPitch, false) == HandoffRefusal::Version);
+    // A span that is not pitch*height (the shape a descriptor with padding would have) is refused.
+    VerifiedBacking shortSpan = n;
+    shortSpan.length -= 4096;
+    assert(checkHandoff(shortSpan, 50, n.backingRef, n.seq, kFbW, kFbH, kFbPitch, false) == HandoffRefusal::Span);
+    // No lease / no object / a nonzero plane: nothing was pinned or selected.
+    VerifiedBacking noLease = n;
+    noLease.lease = 0;
+    assert(checkHandoff(noLease, 50, n.backingRef, n.seq, kFbW, kFbH, kFbPitch, false) == HandoffRefusal::Lease);
+    VerifiedBacking noObject = n;
+    noObject.identity = nullptr;
+    assert(checkHandoff(noObject, 50, n.backingRef, n.seq, kFbW, kFbH, kFbPitch, false) ==
+           HandoffRefusal::Identity);
+    VerifiedBacking plane1 = n;
+    plane1.plane = 1;
+    assert(checkHandoff(plane1, 50, n.backingRef, n.seq, kFbW, kFbH, kFbPitch, false) ==
+           HandoffRefusal::Identity);
+    // The scaled backing passes with the plan, and is refused without it as a LAYOUT refusal (a CPU scale would
+    // otherwise be the only way to show it).
+    const VerifiedBacking h = hidpiBacking();
+    assert(checkHandoff(h, 100, h.backingRef, h.seq, kFbW, kFbH, kFbPitch, true) == HandoffRefusal::None);
+    assert(checkHandoff(h, 100, h.backingRef, h.seq, kFbW, kFbH, kFbPitch, false) == HandoffRefusal::Layout);
+    // expectedBackingRef/expectedSeq of 0 mean "no expectation" only for the caller's own resolve; they still do
+    // not waive the retired-ticket and lease checks.
+    assert(checkHandoff(n, 50, 0, 0, kFbW, kFbH, kFbPitch, false) == HandoffRefusal::None);
+}
+
+void testPageTable() {
+    const VerifiedBacking h = hidpiBacking();
+    const uint32_t pages = spanPages(h.length);
+    assert(pages == (kHidpiSpanBytes + 4095) / 4096);
+    std::vector<uint64_t> phys(pages), table(kMaxScanoutPages, 0xffffffffffffffffull);
+    for (uint32_t i = 0; i < pages; ++i) phys[i] = 0x100000000ull + static_cast<uint64_t>(i) * 4096ull;
+    uint32_t written = 0;
+    assert(buildPageTable(h, phys.data(), pages, table.data(), kMaxScanoutPages, &written));
+    assert(written == pages);
+    for (uint32_t i = 0; i < pages; ++i) {
+        uint64_t expected = 0;
+        assert(encodeLeafPte(phys[i], expected));
+        assert(table[i] == expected);
+    }
+    // Every entry past the span is zeroed: a reused slot cannot scan a stale page.
+    for (uint32_t i = pages; i < kMaxScanoutPages; ++i) assert(table[i] == 0);
+
+    // A short page list, a list with a hole, or a list bigger than the span is refused (and leaves no PTEs).
+    std::vector<uint64_t> shortList(phys.begin(), phys.end() - 1);
+    uint32_t count = 0;
+    std::vector<uint64_t> untouched(kMaxScanoutPages, 0xfeedfaceull);
+    assert(!buildPageTable(h, shortList.data(), static_cast<uint32_t>(shortList.size()), untouched.data(),
+                           kMaxScanoutPages, &count));
+    assert(count == 0 && untouched[0] == 0xfeedfaceull);
+    std::vector<uint64_t> holed = phys;
+    holed[pages / 2] = 0;
+    assert(!buildPageTable(h, holed.data(), pages, untouched.data(), kMaxScanoutPages, &count));
+    std::vector<uint64_t> extra = phys;
+    extra.push_back(phys.back() + 4096);
+    assert(!buildPageTable(h, extra.data(), pages + 1, untouched.data(), kMaxScanoutPages, &count));
+    // A page that is not 4 KiB aligned is not a page.
+    std::vector<uint64_t> misaligned = phys;
+    misaligned[1] += 1;
+    assert(!buildPageTable(h, misaligned.data(), pages, untouched.data(), kMaxScanoutPages, &count));
+    // A table too small for the span is refused rather than truncated.
+    assert(!buildPageTable(h, phys.data(), pages, untouched.data(), pages - 1, &count));
+}
+
+void testReleasePoints() {
+    // Only a newer confirmed latch or a confirmed HOME releases; nothing else does.
+    assert(!releasePermitted(ReleasePoint::None));
+    assert(releasePermitted(ReleasePoint::NewLatch));
+    assert(releasePermitted(ReleasePoint::Home));
+}
+
+void testPresentEvidence() {
+    const VerifiedBacking h = hidpiBacking();
+    const uint64_t address = slotVa(0);
+    const uint32_t vmid = kFirstVmid;
+    assert(presentEvidence(h, 0, vmid, address, address, vmid, 0, 1));
+    // pending/update-locked, a different earliest address, another VMID: not this frame's latch.
+    assert(!presentEvidence(h, kFlipPending, vmid, address, address, vmid, 0, 1));
+    assert(!presentEvidence(h, kFlipUpdateLocked, vmid, address, address, vmid, 0, 1));
+    assert(!presentEvidence(h, 0, vmid, address, address + kPageBytes, vmid, 0, 1));
+    assert(!presentEvidence(h, 0, kFirstVmid + 1, address, address, vmid, 0, 1));
+    // A report without a lease, version, backing, or a fresh latch token is not evidence.
+    VerifiedBacking noLease = h;
+    noLease.lease = 0;
+    assert(!presentEvidence(noLease, 0, vmid, address, address, vmid, 0, 1));
+    VerifiedBacking noSeq = h;
+    noSeq.seq = 0;
+    assert(!presentEvidence(noSeq, 0, vmid, address, address, vmid, 0, 1));
+    assert(!presentEvidence(h, 0, vmid, address, address, vmid, 0, 0));
+    assert(!presentEvidence(h, 0, vmid, address, address, vmid, 4, 1));
+    // A register read that failed is never evidence.
+    assert(!presentEvidence(h, UINT32_MAX, vmid, address, address, vmid, 0, 1));
+    assert(!presentEvidence(h, 0, UINT32_MAX, address, address, vmid, 0, 1));
+}
+
+// ---- the fixture: the SAME pages the GPU wrote reach the DCN table --------------------------------------------
+void testFixtureSamePages() {
+    phxdmltest::FakeCanonicalBacking backing;
+    phxdmltest::FakeCanonicalBacking::Layout layout;
+    layout.surfaceID = 0x9301;
+    layout.width = kHidpiBackingW;
+    layout.height = kHidpiBackingH;
+    layout.pitch = kHidpiPitchBytes;
+    layout.pixelFormat = kPixelFormatBgra;
+    layout.backingRef = 0x00ab0001u;
+    assert(backing.create(layout));
+
+    const uint64_t seq = backing.submit(0x5a);
+    backing.retireThrough(seq);
+
+    VerifiedBacking v;
+    assert(backing.acquire(layout, kFbW, kFbH, kFbPitch, true, &v));
+    assert(v.seq == seq && v.backingRef == layout.backingRef && v.length == kHidpiSpanBytes);
+    assert(checkHandoff(v, backing.retirements(), v.backingRef, v.seq, kFbW, kFbH, kFbPitch, true) ==
+           HandoffRefusal::None);
+
+    std::vector<uint64_t> table(kMaxScanoutPages, 0);
+    uint32_t count = 0;
+    assert(buildPageTable(v, backing.pages().data(), static_cast<uint32_t>(backing.pages().size()), table.data(),
+                          kMaxScanoutPages, &count));
+    assert(count == backing.pages().size());
+
+    // Follow the table the way HUBP would: every entry resolves INTO the backing's own bytes, and the bytes are
+    // the pattern the GPU submit wrote. A copy or a same-sized impostor would fail the second check.
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint64_t phys = table[i] & kPhysPageMask;
+        const uint8_t *page = nullptr;
+        assert(backing.readPage(phys, &page));
+        assert(page && page[0] == 0x5a && page[kPageBytes - 1] == 0x5a);
+    }
+
+    // The retired gate is real: a submit the scheduler has not reported refuses the handoff even though the pin
+    // answers. That is the "read only after the exact ticket retired" rule.
+    const VerifiedBacking pinned = v;
+    assert(checkHandoff(pinned, seq - 1, pinned.backingRef, pinned.seq, kFbW, kFbH, kFbPitch, true) ==
+           HandoffRefusal::Version);
+
+    // 1440x900 as a BACKING is refused by the acquire (no plan, and it is not the generated layout), so the only
+    // way to show it is the accurate fallback: nothing here hands it pages to CPU-scale.
+    phxdmltest::FakeCanonicalBacking::Layout logical = layout;
+    logical.width = kHidpiLogicalW;
+    logical.height = kHidpiLogicalH;
+    logical.pitch = kHidpiLogicalW * 4u;
+    VerifiedBacking refused{};
+    assert(!backing.acquire(logical, kFbW, kFbH, kFbPitch, true, &refused));
+    assert(!refused.identity && !refused.lease);
+
+    // After the pin is released (a confirmed HOME), nothing may be built from it.
+    backing.release(v.lease);
+    assert(!backing.pinned());
+}
+
+// A different backing with the same surface id and the same geometry is NOT interchangeable: the generation is
+// part of the handoff, so #29 cannot be handed a page list from the previous backing by a stale id.
+void testFixtureDifferentBackingSameId() {
+    phxdmltest::FakeCanonicalBacking first, second;
+    phxdmltest::FakeCanonicalBacking::Layout layout;
+    layout.surfaceID = 0x9401;
+    layout.width = kFbW;
+    layout.height = kFbH;
+    layout.pitch = kFbPitch;
+    layout.backingRef = 0x00ac0001u;
+    assert(first.create(layout, 0x300000000ull));
+    layout.backingRef = 0x00ac0002u;
+    assert(second.create(layout, 0x400000000ull));
+
+    const uint64_t seq1 = first.submit(0x11);
+    first.retireThrough(seq1);
+    const uint64_t seq2 = second.submit(0x22);
+    second.retireThrough(seq2);
+
+    VerifiedBacking a, b;
+    assert(first.acquire(layout, kFbW, kFbH, kFbPitch, false, &a));
+    phxdmltest::FakeCanonicalBacking::Layout l2 = layout;
+    assert(second.acquire(l2, kFbW, kFbH, kFbPitch, false, &b));
+    assert(a.backingRef != b.backingRef);
+    // Passing the OTHER backing's generation/seq must refuse: the pages and the version are one identity.
+    assert(checkHandoff(b, second.retirements(), a.backingRef, b.seq, kFbW, kFbH, kFbPitch, false) ==
+           HandoffRefusal::Backing);
+    // Each backing numbers its own tickets from 1, so seq1 and seq2 collide numerically: this is exactly why the
+    // handoff carries the backing generation as well as the seq. A seq the fence never named for THIS backing is
+    // refused.
+    assert(seq1 == seq2);
+    assert(checkHandoff(b, second.retirements(), b.backingRef, seq2 + 1, kFbW, kFbH, kFbPitch, false) ==
+           HandoffRefusal::Version);
+    assert(checkHandoff(b, second.retirements(), a.backingRef, seq2, kFbW, kFbH, kFbPitch, false) ==
+           HandoffRefusal::Backing);
+    assert(checkHandoff(b, second.retirements(), b.backingRef, seq2, kFbW, kFbH, kFbPitch, false) ==
+           HandoffRefusal::None);
+}
+
+} // namespace
+
+int main() {
+    testNativeLayoutUnchanged();
+    testScaledNeedsTheExactPlan();
+    testCheckHandoff();
+    testPageTable();
+    testReleasePoints();
+    testPresentEvidence();
+    testFixtureSamePages();
+    testFixtureDifferentBackingSameId();
+    std::printf("dcn handoff contract: 2880x1800/11520 pages reach the DCN table, 1440x900 never CPU-scales\n");
+    return 0;
+}

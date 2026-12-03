@@ -1,21 +1,30 @@
 #!/usr/bin/env python3
 """Build the two build36 v2 surface packages, offline, and record their identity.
 
-This is the reproducible form of the 2026-12-03 evidence in
-docs/V2-SURFACE-SHARE.md and docs/BUILD36-DCN-ZC.md. It never installs,
-loads, reboots or writes outside build/: it materialises source trees from
-pinned commits, builds with the pinned MacKernelSDK, and writes a manifest
+This is the reproducible form of the evidence in docs/V2-SURFACE-SHARE.md and
+docs/BUILD36-DCN-ZC.md. It never installs, loads, reboots or writes outside
+build/: it materialises source trees from pinned commits, builds with the
+pinned MacKernelSDK, and writes a manifest (readable back with --verify-only)
 plus acceptance/rollback notes.
 
     python3 -B tools/build36_surface_package.py --sdk-repo /path/to/MacKernelSDK
+    python3 -B tools/build36_surface_package.py --verify-only        # re-read + re-hash only
 
-Increments:
-  * PhxBringup (v2 shell, MIT): HEAD's src/phxbringup + src/amd, previous
-    candidate commit 1027188 as the control.
-  * PhxAccel (PolyForm-NC): the loaded B20053A6 control (d182b769) plus the
-    historically verified zero-copy set (62b959f..2334d73) plus the latch
-    patch (4f18e1f), restricted to the four zc files. The CONTROL ITSELF is
-    rebuilt first and must hash to the loaded B20053A6 binary.
+The two increments are INDEPENDENT bundles and are staged as separate trees and
+separate patches, because they are installed/reverted separately:
+
+  * PhxAccel (PolyForm-NC) — the native DCN direct-scan increment. Source is
+    THIS branch's src/phxaccel. Its control is the live B20053A6 binary, which
+    must rebuild byte-for-byte from d182b769 with the pinned SDK.
+  * PhxBringup (MIT) — the shared/async increment (selector 23 + the version
+    fence + the DCN backing lease). Source is THIS branch's src/phxbringup +
+    src/amd. Its live control is dedb2bc (the #28 boot), which must rebuild
+    byte-for-byte; 1027188 (the earlier #30 candidate) stays as a transitional
+    control so the pre-#28 comparison is not lost.
+
+Neither bundle's delta is required for the other to load: PhxAccel reaches the
+fence only through optional kernel platform functions, and PhxBringup's
+selector 23 is additive to the user ABI.
 """
 import argparse
 import hashlib
@@ -28,54 +37,28 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 WORK = ROOT / "build" / "phx30"
 
-CONTROL_COMMIT = "d182b7695fe24b061cce08361838ab41d8fea2cf"
-ZC_COMMIT = "2334d73"
-LATCH_COMMIT = "4f18e1f"
-BRINGUP_CONTROL = "1027188"
+# ---- pins --------------------------------------------------------------------------------------------------------
 SDK_COMMIT = "3f750085caa17ec3a7880f11c11bf4f48cd6a164"
 
-CONTROL_SHA = "8e677b77caa23f404e3a011ca0648fd839bd6ab9264d8697e27f8e2e70997564"
-CONTROL_UUID = "B20053A6-6825-3EDF-90AA-3254C1436A68"
-CANDIDATE_SHA = "184af830a80f6405f69aeefeaf340b603727a4bbf882bb7dc936c0d213a1f09a"
-CANDIDATE_UUID = "461E0629-EA22-3629-883C-471D9BD4C5DC"
-BRINGUP_SHA = "dcc24611aca2d239d1d71bdc2757e0ff19b723a4a9503f0da1d0f4fcb3395ac5"
-BRINGUP_UUID = "54243603-7999-3A4C-834D-8848E842D018"
+ACCEL_CONTROL_COMMIT = "d182b7695fe24b061cce08361838ab41d8fea2cf"   # the loaded B20053A6 PhxAccel
+ACCEL_CONTROL_SHA = "8e677b77caa23f404e3a011ca0648fd839bd6ab9264d8697e27f8e2e70997564"
+ACCEL_CONTROL_UUID = "B20053A6-6825-3EDF-90AA-3254C1436A68"
+ACCEL_CANDIDATE_SHA = "968eda24bcc2dff72e3863c10ee140b8977724f6e956ee43a61a51b0da88cbb2"
+ACCEL_CANDIDATE_UUID = "FCB2CD61-86A8-3177-8369-3A6A3DDD2544"
 
-ZC_FILES = [
-    "src/phxaccel/accel/nvrm-accel.cpp",
-    "src/phxaccel/accel/phx_dcn_zerocopy.h",
-    "src/phxaccel/accel/phxfb.cpp",
-    "src/phxaccel/nvrm_vram_abi.h",
-]
+BRINGUP_CONTROL_COMMIT = "dedb2bc"      # the #28 live boot
+BRINGUP_CONTROL_SHA = "961f34561fff48778fcb2a210ceda66a4ed6f9a5dc82a9a15d535f8912e728fa"
+BRINGUP_CONTROL_UUID = "449631D4-A524-375E-8957-D40671EC73DA"
+BRINGUP_TRANSITIONAL_COMMIT = "1027188"  # the earlier #30 candidate, kept for the pre-#28 comparison
+BRINGUP_TRANSITIONAL_SHA = "0e5458a6772b190206e9b596456017a3950ce152bce8ebf39c660b4f9f5304ac"
+BRINGUP_TRANSITIONAL_UUID = "6E0918C4-D3F8-340A-8C05-BD3487D146EC"
+BRINGUP_CANDIDATE_SHA = "6fe4192311a5b58810b6449f893dde9aa3751ca8b8f3a6ea4f6e43f160b439d9"
+BRINGUP_CANDIDATE_UUID = "74942C6A-2DB9-35AD-88B1-A9D2A13D9AB1"
 
-# The 2334d73 tree predates the cursor fields, so two hunks of the latch patch have different context there.
-MEMBER_ANCHOR = "    int fZcFrontSlot = -1;\n    bool fZcArmed = false, fZcTripped = false;\n    bool fHiRes = false;"
-MEMBER_REPLACEMENT = """    int fZcFrontSlot = -1;
-    bool fZcArmed = false, fZcTripped = false;
-    // The frame this driver programmed but has not yet confirmed latched. It stays pending (and its slot/backing
-    // stay retained) until latchConfirmed() sees HUBP's programmed address/VMID agree with EARLIEST_INUSE and the
-    // pending bit clear; only then is it reported. A HOME return, recycle or replacement first tries once more,
-    // then DROPS the evidence -- an unconfirmed frame is never reported Presented.
-    struct ZcPendingPresent {
-        uint64_t seq = 0;
-        uint64_t address = 0;
-        uint32_t surfaceID = 0, plane = 0, head = 0, backingRef = 0, vmid = 0;
-        void *identity = nullptr;
-        bool valid = false;
-    };
-    ZcPendingPresent fZcPending;
-    uint64_t fZcLatchToken = 0;
-    bool fHiRes = false;"""
-HOME_ANCHOR = """    IOReturn zcHomeLocked(bool teardownAll) {
-        if (!fZcArmed) return kIOReturnSuccess;
-        const uint32_t fault"""
-HOME_REPLACEMENT = """    IOReturn zcHomeLocked(bool teardownAll) {
-        if (!fZcArmed) return kIOReturnSuccess;
-        // The frame being replaced gets one last chance to be recognized as latched; if it never latched, its
-        // evidence is dropped BEFORE the HOME flip overwrites the registers. Nothing is reported on trust.
-        zcConfirmPresentedLocked();
-        zcDropPendingLocked();
-        const uint32_t fault"""
+# PhxAccel needs PhxTelemetry.h from src/phxbringup (the telemetry ABI is shared, not a link dependency).
+ACCEL_PATHS = ["src/phxaccel"]
+ACCEL_EXTRA_PATHS = ["src/phxbringup/PhxTelemetry.h"]
+BRINGUP_PATHS = ["src/phxbringup", "src/amd"]
 
 
 def run(cmd, cwd=None, capture=False):
@@ -95,8 +78,8 @@ def sha(path):
     return h.hexdigest()
 
 
-def binary(path):
-    return Path(path) / "Contents/MacOS" / Path(path).stem
+def binary(kext):
+    return Path(kext) / "Contents/MacOS" / Path(kext).stem
 
 
 def uuid(path):
@@ -121,115 +104,213 @@ def extract(commit, destination, *paths):
         raise RuntimeError(f"git archive {commit} failed")
 
 
-def build_accel(tree, sdk):
-    run(["sh", str(tree / "src/phxaccel/build.sh"), str(sdk)])
+def identity(kext):
+    b = binary(kext)
+    return {"sha256": sha(b), "uuid": uuid(b), "info_plist": sha(Path(kext) / "Contents/Info.plist"),
+            "imports": imports(b)}
 
 
-def stage_candidate():
-    candidate = WORK / "candidate"
-    shutil.copytree(WORK / "control", candidate)
-    zc = git("diff", CONTROL_COMMIT, ZC_COMMIT, "--", *ZC_FILES)
-    latch = git("diff", f"{LATCH_COMMIT}^", LATCH_COMMIT, "--", *ZC_FILES)
-    (WORK / "zc.patch").write_text(zc)
-    (WORK / "latch.patch").write_text(latch)
-    for patch in (WORK / "zc.patch", WORK / "latch.patch"):
-        subprocess.run(["patch", "-p1", "-s", "-i", str(patch)], cwd=candidate, check=False)
-    source = candidate / "src/phxaccel/accel/phxfb.cpp"
-    text = source.read_text()
-    if "ZcPendingPresent" not in text.split("bool fHiRes", 1)[0]:
-        if MEMBER_ANCHOR not in text:
-            raise RuntimeError("latch member anchor missing")
-        text = text.replace(MEMBER_ANCHOR, MEMBER_REPLACEMENT, 1)
-    if HOME_ANCHOR in text:
-        text = text.replace(HOME_ANCHOR, HOME_REPLACEMENT, 1)
-    if "zcConfirmPresentedLocked();\n        zcDropPendingLocked();\n        const uint32_t fault" not in text:
-        raise RuntimeError("HOME latch confirmation missing")
-    source.write_text(text)
-    return candidate
+def import_delta(before, after):
+    added = sorted(set(after) - set(before))
+    dropped = sorted(set(before) - set(after))
+    return added, dropped
 
 
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--sdk-repo", required=True, help="MacKernelSDK git checkout (SDK_COMMIT is extracted)")
-    args = parser.parse_args()
-
-    if WORK.exists():
-        shutil.rmtree(WORK)
-    WORK.mkdir(parents=True)
-
+def stage_sdk(sdk_repo):
     sdk = WORK / "sdk"
-    sdk.mkdir()
-    archive = subprocess.Popen(["git", "-C", args.sdk_repo, "archive", SDK_COMMIT], stdout=subprocess.PIPE)
+    sdk.mkdir(parents=True)
+    archive = subprocess.Popen(["git", "-C", sdk_repo, "archive", SDK_COMMIT], stdout=subprocess.PIPE)
     subprocess.run(["tar", "-x", "-C", str(sdk)], stdin=archive.stdout, check=True)
     archive.wait()
     if archive.returncode:
         raise RuntimeError("MacKernelSDK archive failed")
+    return sdk
 
-    extract(CONTROL_COMMIT, WORK / "control", "src/phxaccel")
-    build_accel(WORK / "control", sdk)
-    control_bin = binary(WORK / "control/src/phxaccel/build/PhxAccel.kext")
-    control = {"sha256": sha(control_bin), "uuid": uuid(control_bin), "imports": imports(control_bin)}
-    if control["sha256"] != CONTROL_SHA or control["uuid"] != CONTROL_UUID:
-        raise RuntimeError(f"control is not B20053A6: {control['sha256']} {control['uuid']}")
 
-    candidate_tree = stage_candidate()
-    build_accel(candidate_tree, sdk)
-    candidate_bin = binary(candidate_tree / "src/phxaccel/build/PhxAccel.kext")
-    candidate = {"sha256": sha(candidate_bin), "uuid": uuid(candidate_bin), "imports": imports(candidate_bin)}
-    if candidate["sha256"] != CANDIDATE_SHA or candidate["uuid"] != CANDIDATE_UUID:
-        raise RuntimeError(f"candidate drifted from the recorded build: {candidate['sha256']} {candidate['uuid']}")
-    added = sorted(set(candidate["imports"]) - set(control["imports"]))
-    dropped = sorted(set(control["imports"]) - set(candidate["imports"]))
+def build_accel(tree, sdk):
+    run(["sh", str(tree / "src/phxaccel/build.sh"), str(sdk)])
+    return tree / "src/phxaccel/build/PhxAccel.kext"
 
-    run(["sh", str(ROOT / "src/phxbringup/v2/build.sh"), str(sdk)])
-    bringup = binary(ROOT / "src/phxbringup/build/v2-private/PhxBringup.kext")
-    bringup_id = {"sha256": sha(bringup), "uuid": uuid(bringup), "imports": imports(bringup)}
-    if bringup_id["sha256"] != BRINGUP_SHA or bringup_id["uuid"] != BRINGUP_UUID:
-        raise RuntimeError(f"PhxBringup candidate drifted: {bringup_id['sha256']} {bringup_id['uuid']}")
-    run(["codesign", "--verify", "--deep", "--strict", str(ROOT / "src/phxbringup/build/v2-private/PhxBringup.kext")])
 
-    extract(BRINGUP_CONTROL, WORK / "bringup-control", "src/phxbringup", "src/amd")
-    run(["sh", str(WORK / "bringup-control/src/phxbringup/v2/build.sh"), str(sdk)])
-    bc = binary(WORK / "bringup-control/src/phxbringup/build/v2-private/PhxBringup.kext")
-    bringup_control = {"sha256": sha(bc), "uuid": uuid(bc), "imports": imports(bc)}
+def build_bringup(tree, sdk):
+    run(["sh", str(tree / "src/phxbringup/v2/build.sh"), str(sdk)])
+    return tree / "src/phxbringup/build/v2-private/PhxBringup.kext"
+
+
+def expect(what, got, want_sha, want_uuid):
+    if got["sha256"] != want_sha or got["uuid"] != want_uuid:
+        raise RuntimeError(f"{what} drifted: {got['sha256']} {got['uuid']} "
+                           f"(recorded {want_sha} {want_uuid})")
+
+
+def write_patch(name, old, new, paths):
+    text = git("diff", old, new, "--", *paths)
+    path = WORK / name
+    path.write_text(text)
+    return {"file": name, "bytes": len(text.encode()), "sha256": hashlib.sha256(text.encode()).hexdigest(),
+            "files": sorted(line[6:] for line in text.splitlines() if line.startswith("+++ b/"))}
+
+
+def build():
+    if WORK.exists():
+        shutil.rmtree(WORK)
+    WORK.mkdir(parents=True)
+    sdk = stage_sdk(ARGS.sdk_repo)
+
+    # ---- PhxAccel: the live control, then THIS branch as the DCN direct-scan candidate ---------------------------
+    extract(ACCEL_CONTROL_COMMIT, WORK / "accel-control", *ACCEL_PATHS)
+    accel_control = identity(build_accel(WORK / "accel-control", sdk))
+    expect("PhxAccel control (B20053A6)", accel_control, ACCEL_CONTROL_SHA, ACCEL_CONTROL_UUID)
+
+    accel_candidate_tree = WORK / "accel-candidate"
+    extract("HEAD", accel_candidate_tree, *ACCEL_PATHS)
+    extract("HEAD", accel_candidate_tree, *ACCEL_EXTRA_PATHS)   # PhxTelemetry.h beside src/phxaccel
+    accel_candidate = identity(build_accel(accel_candidate_tree, sdk))
+    expect("PhxAccel candidate", accel_candidate, ACCEL_CANDIDATE_SHA, ACCEL_CANDIDATE_UUID)
+    accel_added, accel_dropped = import_delta(accel_control["imports"], accel_candidate["imports"])
+    accel_patch = write_patch("phxaccel.patch", ACCEL_CONTROL_COMMIT, "HEAD", ACCEL_PATHS)
+
+    # ---- PhxBringup: the live #28 control, the transitional control, then THIS branch ---------------------------
+    extract(BRINGUP_CONTROL_COMMIT, WORK / "bringup-control", *BRINGUP_PATHS)
+    bringup_control = identity(build_bringup(WORK / "bringup-control", sdk))
+    expect("PhxBringup control (dedb2bc / 449631D4)", bringup_control, BRINGUP_CONTROL_SHA, BRINGUP_CONTROL_UUID)
+
+    extract(BRINGUP_TRANSITIONAL_COMMIT, WORK / "bringup-transitional", *BRINGUP_PATHS)
+    bringup_transitional = identity(build_bringup(WORK / "bringup-transitional", sdk))
+    expect("PhxBringup transitional control (1027188)", bringup_transitional, BRINGUP_TRANSITIONAL_SHA,
+           BRINGUP_TRANSITIONAL_UUID)
+
+    bringup_candidate_tree = WORK / "bringup-candidate"
+    extract("HEAD", bringup_candidate_tree, *BRINGUP_PATHS)
+    bringup_candidate = identity(build_bringup(bringup_candidate_tree, sdk))
+    expect("PhxBringup candidate", bringup_candidate, BRINGUP_CANDIDATE_SHA, BRINGUP_CANDIDATE_UUID)
+    run(["codesign", "--verify", "--deep", "--strict",
+         str(bringup_candidate_tree / "src/phxbringup/build/v2-private/PhxBringup.kext")])
+    bringup_added, bringup_dropped = import_delta(bringup_control["imports"], bringup_candidate["imports"])
+    bringup_patch = write_patch("phxbringup.patch", BRINGUP_CONTROL_COMMIT, "HEAD", BRINGUP_PATHS)
 
     manifest = {
         "generated_by": "tools/build36_surface_package.py",
         "scope": "offline source/build evidence only; nothing installed, loaded, rebooted or pushed",
-        "pins": {"control_commit": CONTROL_COMMIT, "zc_commit": ZC_COMMIT, "latch_commit": LATCH_COMMIT,
-                 "bringup_control_commit": BRINGUP_CONTROL, "sdk_commit": SDK_COMMIT},
-        "phxaccel": {"control": control, "candidate": candidate,
-                     "imports_added": added, "imports_dropped": dropped,
-                     "files": ZC_FILES},
-        "phxbringup": {"control": bringup_control, "candidate": bringup_id,
-                       "imports_added": sorted(set(bringup_id["imports"]) - set(bringup_control["imports"])),
-                       "imports_dropped": sorted(set(bringup_control["imports"]) - set(bringup_id["imports"]))},
-        "switches": {"debug.phx_surfshare": 0, "debug.phxfb_zerocopy": 0},
+        "not_deployable": "candidate bundles; the hardware A/B in docs/BUILD36-DCN-ZC.md decides",
+        "pins": {"sdk_commit": SDK_COMMIT,
+                 "accel_control_commit": ACCEL_CONTROL_COMMIT,
+                 "bringup_control_commit": BRINGUP_CONTROL_COMMIT,
+                 "bringup_transitional_commit": BRINGUP_TRANSITIONAL_COMMIT,
+                 "candidate_source": "HEAD of this branch"},
+        "increments": {
+            "phxaccel_dcn_direct_scan": {
+                "paths": ACCEL_PATHS + ACCEL_EXTRA_PATHS,
+                "patch": accel_patch,
+                "control": {k: v for k, v in accel_control.items() if k != "imports"},
+                "candidate": {k: v for k, v in accel_candidate.items() if k != "imports"},
+                "imports": {"control": len(accel_control["imports"]),
+                            "candidate": len(accel_candidate["imports"]),
+                            "added": accel_added, "dropped": accel_dropped},
+                "kext": "build/phx30/accel-candidate/src/phxaccel/build/PhxAccel.kext",
+            },
+            "phxbringup_shared_async": {
+                "paths": BRINGUP_PATHS,
+                "patch": bringup_patch,
+                "control": {k: v for k, v in bringup_control.items() if k != "imports"},
+                "transitional_control": {k: v for k, v in bringup_transitional.items() if k != "imports"},
+                "candidate": {k: v for k, v in bringup_candidate.items() if k != "imports"},
+                "imports": {"control": len(bringup_control["imports"]),
+                            "target": len(bringup_candidate["imports"]),
+                            "added": bringup_added, "dropped": bringup_dropped},
+                "kext": "build/phx30/bringup-candidate/src/phxbringup/build/v2-private/PhxBringup.kext",
+            },
+        },
+        "switches": {"debug.phx_surfshare": 0, "debug.phxfb_zerocopy": 0, "debug.phxfb_hwcursor": 0},
         "real_hardware": "not run",
     }
     (WORK / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
-    (WORK / "README.txt").write_text(
-        "build36 v2 surface packages (offline)\n"
-        "-------------------------------------\n"
-        f"PhxAccel control   {control['sha256']}  {control['uuid']}\n"
-        f"PhxAccel candidate {candidate['sha256']}  {candidate['uuid']}\n"
-        f"  import delta: +{len(added)} -{len(dropped)} (must be 0/0)\n"
-        f"PhxBringup control   {bringup_control['sha256']}  {bringup_control['uuid']}\n"
-        f"PhxBringup candidate {bringup_id['sha256']}  {bringup_id['uuid']}\n"
-        f"  import delta: +{len(manifest['phxbringup']['imports_added'])} "
-        f"-{len(manifest['phxbringup']['imports_dropped'])}\n\n"
-        "Replace/restore each kext independently (they are separate bundles):\n"
-        "  copy the built bundle over OC/Kexts/<name>.kext after an EFI backup; restore the backup to roll back.\n"
-        "  PhxBringup: src/phxbringup/build/v2-private/PhxBringup.kext\n"
-        "  PhxAccel:   build/phx30/candidate/src/phxaccel/build/PhxAccel.kext\n\n"
-        "A/B after #28 (coordinator, hardware): copy path with both gates 0, then\n"
-        "  sysctl -w debug.phx_surfshare=1 debug.phxfb_zerocopy=1 and the same workload.\n"
-        "Accept: phxfb_zc_presented rises, head 0 latch/present counters rise, CPU scanout copies/time\n"
-        "for the target window are 0, picture normal, no new GPU/UMA fault/hang/reset. Then\n"
-        "  sysctl -w debug.phxfb_zerocopy=0 (HOME + copy-present normal), then debug.phx_surfshare=0.\n"
-        "Rollback: restore both bundles from the EFI backup; no NVRAM/launchd/AuxKC change is involved.\n")
+    (WORK / "README.txt").write_text(README.format(
+        accel_control=accel_control, accel_candidate=accel_candidate,
+        accel_added=len(accel_added), accel_dropped=len(accel_dropped),
+        bringup_control=bringup_control, bringup_transitional=bringup_transitional,
+        bringup_candidate=bringup_candidate, bringup_added=len(bringup_added),
+        bringup_dropped=len(bringup_dropped)))
     print((WORK / "README.txt").read_text())
     print("build36-surface-package: OK")
+
+
+README = """build36 v2 surface packages (offline)
+-------------------------------------
+PhxAccel  (native DCN direct scan; PolyForm-NC)
+  control    {accel_control[sha256]}  {accel_control[uuid]}
+  candidate  {accel_candidate[sha256]}  {accel_candidate[uuid]}
+  import delta: +{accel_added} -{accel_dropped}   (telemetry + HW cursor symbols; see manifest imports)
+PhxBringup (shared/async + DCN backing lease; MIT)
+  control (#28 live)  {bringup_control[sha256]}  {bringup_control[uuid]}
+  transitional        {bringup_transitional[sha256]}  {bringup_transitional[uuid]}
+  candidate           {bringup_candidate[sha256]}  {bringup_candidate[uuid]}
+  import delta vs #28 control: +{bringup_added} -{bringup_dropped}
+
+Each increment is its own bundle and its own patch (phxaccel.patch, phxbringup.patch
+in this directory). They are installed and reverted separately; neither needs the other
+to load. Both gates default OFF; nothing here is deployable until the A/B passes.
+
+Replace/restore each kext independently (after a full EFI backup):
+  PhxAccel:   build/phx30/accel-candidate/src/phxaccel/build/PhxAccel.kext
+  PhxBringup: build/phx30/bringup-candidate/src/phxbringup/build/v2-private/PhxBringup.kext
+
+Rollback targets are distinct artefacts -- do not confuse them:
+  PhxBringup -> the #28 live 449631D4 (rebuilds from dedb2bc with this SDK),
+                NOT the older build-36 EFI 701B7D47; see docs/V2-STARTUP.md.
+  PhxAccel   -> the live B20053A6 (rebuilds from d182b769), never a mixed pair.
+
+A/B (coordinator, hardware; docs/BUILD36-DCN-ZC.md):
+  both gates 0 -> record copy path -> sysctl -w debug.phx_surfshare=1 debug.phxfb_zerocopy=1
+  -> same workload. Accept: phxfb_zc_presented rises, head 0 latch counters rise, CPU scanout
+  copies/time for the target window are 0, picture normal, no new GPU/UMA fault/hang/reset,
+  debug.phxfb_zc_page_mismatch stays 0, debug.phxfb_zc_scaled_refused rises only if a scaled
+  desktop is attempted (it is refused, not CPU-scaled, until #29 installs its transaction).
+  Then debug.phxfb_zerocopy=0 (HOME + copy-present normal), then debug.phx_surfshare=0.
+"""
+
+
+def verify_only():
+    manifest = json.loads((WORK / "manifest.json").read_text())
+    bad = []
+    for name, inc in manifest["increments"].items():
+        kext = ROOT / inc["kext"]
+        if not kext.exists():
+            bad.append(f"{name}: {inc['kext']} missing")
+            continue
+        got = identity(kext)
+        want = inc["candidate"]
+        if got["sha256"] != want["sha256"] or got["uuid"] != want["uuid"]:
+            bad.append(f"{name}: {got['sha256']} {got['uuid']} != {want['sha256']} {want['uuid']}")
+        else:
+            print(f"{name}: OK {got['sha256']} {got['uuid']}")
+        patch = WORK / inc["patch"]["file"]
+        if not patch.exists() or hashlib.sha256(patch.read_bytes()).hexdigest() != inc["patch"]["sha256"]:
+            bad.append(f"{name}: patch {inc['patch']['file']} does not match its manifest hash")
+    if bad:
+        for line in bad:
+            print("FAIL " + line)
+        return 1
+    print("build36-surface-package: manifest reads back OK")
+    return 0
+
+
+ARGS = None
+
+
+def main():
+    global ARGS
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--sdk-repo", help="MacKernelSDK git checkout (SDK_COMMIT is extracted)")
+    parser.add_argument("--verify-only", action="store_true",
+                        help="re-read build/phx30/manifest.json and re-hash the built bundles")
+    ARGS = parser.parse_args()
+    if ARGS.verify_only:
+        return verify_only()
+    if not ARGS.sdk_repo:
+        parser.error("--sdk-repo is required unless --verify-only")
+    build()
+    return 0
 
 
 if __name__ == "__main__":

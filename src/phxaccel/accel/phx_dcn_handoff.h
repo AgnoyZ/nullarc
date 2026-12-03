@@ -1,0 +1,186 @@
+// phx_dcn_handoff.h — the ONE versioned handoff contract between the shared-surface path (this branch, #30) and
+// the DCN scaled transaction (#29, src/phxaccel/accel/phx_hidpi_scanout.h).
+//
+// #29 owns the DSCL/DML transaction and the OTG timing; #30 owns WHICH backing a transaction may point at and the
+// exact pages behind it. Neither side re-implements the other's map/latch/reference logic: this header is the
+// seam. #29 includes it for the backing half (layout admission, page-table fill, release points) and keeps its own
+// scaler/DLG/OTG half. The display path (phxfb.cpp) uses the same predicates for its native flips.
+//
+// What the contract fixes, and why every field is needed:
+//   * the IOSurface identity/plane the display transaction actually selected (not "newest composited");
+//   * the exact submit ticket (seq) and the retirement watermark observed before any page is read -- a version the
+//     scheduler has not retired is not readable for scanout, even if the fence would name it later;
+//   * the SAME backing generation (backingRef) and the registry's authoritative offset/length/stride/format, so
+//     the span mapped for DCN is the span the GPU wrote;
+//   * a controlled DCN pin (lease) held until a newer frame's own latch, or a confirmed HOME, proves the pipe has
+//     stopped reading it;
+//   * the head/address/VMID read back from HUBP, so "presented" is only reported when the frame the driver
+//     programmed is the frame the pipe is scanning;
+//   * the one scaled layout that has a DML plan (packed BGRA 2880x1800, pitch 11520) on the fixed 2560x1600 panel
+//     timing. Native 2560x1600 is unchanged; anything else is refused, never scaled on the CPU.
+//
+// Pure C++ (no IOKit, no allocation, no MMIO): the kext, #29's transaction and host tests all compile it.
+#pragma once
+#include <stdint.h>
+
+#include "phx_dcn_zerocopy.h"
+
+namespace phx::dcnzc {
+
+// ---- the selected-mode layout rule ------------------------------------------------------------------------------
+// The panel's physical timing never changes; only the backing the compositor renders into may. The exact-HiDPI
+// backing is 2880x1800 (logical 1440x900 at density 2), packed BGRA with a 11520-byte row pitch. That is the only
+// scaled layout with a generated DML plan; there is no generic "any size" path (a wrong size would silently be
+// CPU-scaled, which is what this file exists to refuse).
+inline constexpr uint32_t kPanelRasterW = 2560;
+inline constexpr uint32_t kPanelRasterH = 1600;
+inline constexpr uint32_t kHidpiLogicalW = 1440;
+inline constexpr uint32_t kHidpiLogicalH = 900;
+inline constexpr uint32_t kHidpiBackingW = 2880;
+inline constexpr uint32_t kHidpiBackingH = 1800;
+inline constexpr uint32_t kHidpiPitchBytes = 11520;   // 2880 * 4, no padding
+inline constexpr uint64_t kHidpiSpanBytes = static_cast<uint64_t>(kHidpiPitchBytes) * kHidpiBackingH;
+
+enum class LayoutKind : uint8_t {
+    None = 0,        // not a layout this display may program
+    Native = 1,      // the backing equals the raster: the existing zero-copy path, no scaler
+    ScaledExact = 2, // THE scaled HiDPI backing; requires a verified scale plan for this panel
+};
+
+// The layout admission rule. Native is exactly today's rule (width/height/pitch equal the framebuffer raster) and
+// is never loosened. ScaledExact is admitted only for the one generated backing AND only when the caller holds a
+// verified scale plan for this panel timing; otherwise the request is refused and the existing accurate path
+// (copy-present, or the caller's own fallback) applies. No shadow backing and no CPU scale are ever produced here.
+inline LayoutKind classifyLayout(uint32_t width, uint32_t height, uint32_t pitchBytes, uint64_t offset,
+                                 uint32_t pixelFormat, uint32_t fbWidth, uint32_t fbHeight, uint32_t fbPitchBytes,
+                                 bool scaledPlanVerified) {
+    if (!width || !height || (pitchBytes & 3u) != 0 || offset != 0) return LayoutKind::None;
+    if (width == fbWidth && height == fbHeight && pitchBytes == fbPitchBytes && pixelFormat == kPixelFormatBgra)
+        return LayoutKind::Native;
+    if (width == fbWidth && height == fbHeight && pitchBytes == fbPitchBytes && pixelFormat == kPixelFormatL10r)
+        return LayoutKind::Native;
+    if (scaledPlanVerified && pixelFormat == kPixelFormatBgra && width == kHidpiBackingW &&
+        height == kHidpiBackingH && pitchBytes == kHidpiPitchBytes)
+        return LayoutKind::ScaledExact;
+    return LayoutKind::None;
+}
+
+// True for exactly the generated scaled backing, independent of whether a plan is verified. The native zero-copy
+// path uses this to NAME a scaled desktop it must hand to #29 (rather than reporting it as a geometry mismatch and
+// letting it reach a CPU scale); it never admits it.
+inline bool isScaledHidpiBacking(uint32_t width, uint32_t height, uint32_t pitchBytes, uint32_t pixelFormat) {
+    return pixelFormat == kPixelFormatBgra && width == kHidpiBackingW && height == kHidpiBackingH &&
+           pitchBytes == kHidpiPitchBytes;
+}
+
+inline uint32_t spanPages(uint64_t spanBytes) {
+    return static_cast<uint32_t>((spanBytes + kPageBytes - 1ull) / kPageBytes);
+}
+
+// ---- the scaled transaction's entry point -----------------------------------------------------------------------
+// #29 installs this once (at start) and owns everything past it: DSCL/DLG/OTG, the latch, and the release point.
+// The display path calls it with the verified backing and a page table ALREADY built from the registry's pages.
+// The callback returns true only when it accepted the frame; on false nothing was programmed and the caller still
+// owns (and frees) the pin. Returning true transfers the pin's release to the transaction's own latch/HOME rule.
+// A null callback means "no verified scale plan", so a scaled backing is refused, never shown by another means.
+using ScaledHandoffFn = bool (*)(const struct VerifiedBacking *backing, const uint64_t *pageTable,
+                                 uint32_t pageCount, uint32_t rasterW, uint32_t rasterH, bool planVerified);
+inline ScaledHandoffFn scaledHandoff = nullptr;
+
+// ---- what the registry answered (phxSurfDcnAcquire v2) ----------------------------------------------------------
+// The display fills this from the acquire reply and the values it read back; verifyHandoff() then answers whether
+// every link is the same object/generation/span that the GPU wrote. Zero in any identifying field is "no evidence".
+struct VerifiedBacking {
+    uint32_t surfaceID = 0;
+    uint32_t plane = 0;
+    uint32_t backingRef = 0;   // SharedRef.raw of the live registry entry (the pin's generation)
+    uint32_t pixelFormat = 0;  // the IOSurface fourcc the display path selected (kPixelFormatBgra/kPixelFormatL10r)
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint32_t pitch = 0;        // bytes per row, authoritative
+    uint64_t offset = 0;       // authoritative base offset (0 for the exported plane)
+    uint64_t length = 0;       // authoritative span, bytes
+    uint64_t seq = 0;          // the version the GPU produced this backing with
+    uint64_t lease = 0;        // the DCN pin taken for this backing
+    void    *identity = nullptr;   // the IOSurface object the transaction selected
+};
+
+enum class HandoffRefusal : uint8_t {
+    None = 0,
+    Identity,   // no surface object / plane != 0: nothing was actually selected
+    Layout,     // not the selected mode's exact layout (would need a CPU/mismatched scan)
+    Span,       // offset/length/pitch do not describe the verified page span
+    Version,    // the ticket is not retired yet, or does not name the backing the pin holds
+    Backing,    // the pin is over a different generation than the version was armed with
+    Lease,      // no DCN pin: the pages are not held for scanout
+};
+
+// The one predicate both sides call before a page is read. `retiredThrough` is the scheduler watermark the caller
+// observed (an exact ticket is retired iff seq <= retiredThrough and seq != 0); the fence only names versions whose
+// own ticket the scheduler reported Ok, so a named seq is retired -- this re-check makes that explicit and refuses
+// a caller that hands over an un-retired or foreign ticket.
+inline HandoffRefusal checkHandoff(const VerifiedBacking &b, uint64_t retiredThrough, uint32_t expectedBackingRef,
+                                   uint64_t expectedSeq, uint32_t fbWidth, uint32_t fbHeight, uint32_t fbPitchBytes,
+                                   bool scaledPlanVerified) {
+    if (!b.identity || b.plane != 0 || !b.surfaceID) return HandoffRefusal::Identity;
+    const LayoutKind kind = classifyLayout(b.width, b.height, b.pitch, b.offset, b.pixelFormat, fbWidth, fbHeight,
+                                           fbPitchBytes, scaledPlanVerified);
+    if (kind == LayoutKind::None) return HandoffRefusal::Layout;
+    if (!b.pitch || b.length != static_cast<uint64_t>(b.pitch) * b.height) return HandoffRefusal::Span;
+    if (kind == LayoutKind::ScaledExact &&
+        (b.width != kHidpiBackingW || b.height != kHidpiBackingH || b.pitch != kHidpiPitchBytes))
+        return HandoffRefusal::Layout;
+    if (!b.seq || !retiredThrough || b.seq > retiredThrough) return HandoffRefusal::Version;
+    if (expectedBackingRef && b.backingRef != expectedBackingRef) return HandoffRefusal::Backing;
+    if (expectedSeq && b.seq != expectedSeq) return HandoffRefusal::Version;
+    if (!b.backingRef || !b.lease) return HandoffRefusal::Lease;
+    return HandoffRefusal::None;
+}
+
+// ---- the page table #29 programs --------------------------------------------------------------------------------
+// Fill the DCN flat page table from the REGISTRY's physical pages. The count is derived from the authoritative
+// span, so a short list cannot leave stale PTEs and a long list cannot scan past the backing. All-or-nothing:
+// either every entry is written from a nonzero, page-aligned, in-range page, or the table is left zero and false
+// is returned.
+inline bool buildPageTable(const VerifiedBacking &b, const uint64_t *pages, uint32_t pageCount, uint64_t *table,
+                           uint32_t tableCapacity, uint32_t *pageCountOut) {
+    if (pageCountOut) *pageCountOut = 0;
+    if (!table || !pages || !tableCapacity || !b.length) return false;
+    const uint32_t need = spanPages(b.length);
+    if (!need || need > tableCapacity || need > kMaxScanoutPages || pageCount != need) return false;
+    for (uint32_t page = 0; page < need; ++page)
+        if (!validPhysPage(pages[page])) return false;
+    uint64_t encoded = 0;
+    for (uint32_t page = 0; page < need; ++page) {
+        if (!encodeLeafPte(pages[page], encoded)) return false;
+        table[page] = encoded;
+    }
+    for (uint32_t page = need; page < tableCapacity; ++page) table[page] = 0;
+    if (pageCountOut) *pageCountOut = need;
+    return true;
+}
+
+// ---- when a pin may be given back -------------------------------------------------------------------------------
+// Only two events prove the pipe no longer reads a backing: a NEWER frame's own latch was confirmed (so this frame
+// left the pipe), or the firmware surface is confirmed back on the pipe (HOME latched). Nothing else -- not a VBL
+// edge, not a submit count, not a timeout -- releases a pin. A pin kept too long is a leak; pages freed under a
+// scanning pipe are a corrupted screen, so the rule is deliberately one-sided.
+enum class ReleasePoint : uint8_t { None = 0, NewLatch = 1, Home = 2 };
+
+inline constexpr bool releasePermitted(ReleasePoint point) { return point != ReleasePoint::None; }
+
+// ---- presented evidence -----------------------------------------------------------------------------------------
+// A frame is presented only when the address/VMID the driver programmed for THIS frame are the ones HUBP reports
+// as current (pending and update-locked clear, programmed == EARLIEST_INUSE, VMID nibble equal). This wraps the
+// shared latchConfirmed() so #29 and phxfb reach the same verdict, and names the exact version/backing/lease the
+// report must carry. `programmedAddress` is the slot VA the caller actually wrote for this frame -- a later flip
+// to another slot is not this frame's latch, so the caller must pass its own address, not re-read a "current" one.
+// `latchToken` must be freshly minted for this observation (never reused, never a VBL count).
+inline bool presentEvidence(const VerifiedBacking &b, uint32_t flipCtl, uint32_t vmidReg, uint64_t programmedAddress,
+                            uint64_t earliest, uint32_t vmid, uint32_t head, uint64_t latchToken) {
+    if (!b.identity || !b.backingRef || !b.seq || !b.lease || !latchToken || head > 3) return false;
+    if (!programmedAddress) return false;
+    return latchConfirmed(flipCtl, vmidReg, programmedAddress, earliest, vmid);
+}
+
+} // namespace phx::dcnzc

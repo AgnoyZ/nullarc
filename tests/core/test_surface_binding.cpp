@@ -156,6 +156,45 @@ void testArmNeedsTheBinding() {
     phx_os_ctx_destroy(os);
 }
 
+// ---- a read-only grant is not a write: it neither binds a ticket nor arms a version ------------------------------
+void testReadOnlyGrantCannotArm() {
+    phx_os_ctx *os = makeOs();
+    FakeMap gpu; gpu.os = os;
+    mm::SurfaceShare sh;
+    IdentityUser ids;
+    CHECK(sh.init(os, nullptr, 0x19001002ull, &releaseIdentity, &ids) == Status::Ok);
+    mm::BoTable t;
+    CHECK(t.init(os, 0xB, nullptr, nullptr, &gpu, 3, mm::Budgets{}, nullptr, &sh) == Status::Ok);
+
+    FakeSurface surf{0xB001};
+    const mm::SurfaceLayout L = bgra64();
+    phx_os_mem *mem = allocMem(os, L.length);
+    mm::SharedRef ro{};
+    uint64_t cookie = 0;
+    phx_os_mem *canon = nullptr;
+    CHECK(sh.exportBacking(0xB001, L, mem, mm::ShareRead, 70, &surf, &ro, &cookie, &canon) == Status::Ok);
+
+    mm::BoHandle h{};
+    CHECK(t.createShared(ro, canon, L.length, mm::ShareRead, 0xB001, 0, &h) == Status::Ok);
+    CHECK(t.map(mm::toUserspace(h), 0x200000, 0, L.length, 0, mm::kVaOpMap) == Status::Ok);
+    // The read-only plane is mapped, but a submit over it binds nothing: no write can have happened through it.
+    t.noteSubmitShared(21, 3);
+    CHECK_EQ(t.sharedWriteBinding(21, 0xB001, 0, ro, 3), false);
+    // And the grant itself is not a write grant, so the ARM-side "holds a writable grant" question is false.
+    mm::SharedRef held{};
+    CHECK_EQ(t.holdsSharedSurface(0xB001, 0, mm::ShareWrite, &held), false);
+    CHECK_EQ(t.holdsSharedSurface(0xB001, 0, mm::ShareRead, &held), true);
+
+    // The grant owned the export's reference: releasing it frees the entry, and the exporter's own later release
+    // is a stale handle rather than a second free.
+    CHECK(t.releaseShared(mm::toUserspace(h), 22) == Status::Ok);
+    CHECK_EQ(sh.stats().live, 0u);
+    CHECK(sh.release(ro, 70) == Status::StaleHandle);
+    t.destroy(); sh.destroy();
+    checkSimClean(os);
+    phx_os_ctx_destroy(os);
+}
+
 // ---- READY/stateChecked are answered for the held backing generation, not for a matching id ---------------------
 void testReadyNeedsTheHeldBacking() {
     phx_os_ctx *os = makeOs();
@@ -260,5 +299,6 @@ int main() {
     testArmNeedsTheBinding();
     testReadyNeedsTheHeldBacking();
     testPinHoldsTheCanonicalBacking();
+    testReadOnlyGrantCannotArm();
     return 0;
 }

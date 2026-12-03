@@ -78,6 +78,26 @@ authorized IOSurface backing
   says the pipe is safe. Descriptor CPU pages, GPUVM pages and the backing
   DCN sees are distinct in the existing build34 layout; this patch does not
   merge them.
+- The exact version is resolved **once**, at the display transaction entry
+  (`nvAccelIopFlip`), against the IOSurface object the display holds, and
+  travels in the flip request (`presentValid`/`presentBackingRef`/`presentSeq`,
+  ABI v3). `zcFlip` consumes that pair and never resolves again, so a version
+  superseded between resolve and flip is refused by the newest-composited rule
+  instead of being flipped as if it were the resolved one.
+- The pages the pipe scans are the **registry's**, not the descriptor's.
+  `zcAcquireBackingLocked` pins the canonical backing through
+  `phxSurfDcnAcquire`, requires the returned backing generation to equal the
+  request's, compares every 4 KiB physical page of the descriptor against the
+  registry's page for that offset, and then `zcAcquireSlot` builds the PTEs
+  from the registry pages (still cross-checking the descriptor's). A page
+  mismatch releases the pin before anything is programmed.
+- A pin is released only when actual hardware ownership says the pages are no
+  longer scanned: a replacement frame's confirmed latch, or a confirmed HOME.
+  A frame displaced before its latch, or a flip that failed after acquiring,
+  leaves its pin in a bounded orphan ring that only a confirmed HOME drains —
+  leaking a pin is safe, freeing pages the pipe may still read is not.
+  `phxfb_zc_lease_acquired` / `_refused` / `_page_mismatch` / `_released`
+  make this visible.
 - On timeout, reset, black-screen failure, process exit or switching back to
   the copy path, the HOME/old scanout is confirmed first. If it cannot be
   confirmed, the evidence is dropped (`phxfb_zc_present_unconfirmed`) and the
@@ -86,6 +106,19 @@ authorized IOSurface backing
   unchanged.
 - Unvalidated scaling/layout falls back: `validSurfaceRequest` refuses
   non-native geometry/stride/format and the caller keeps copy-present.
+- **The scaled HiDPI desktop (1440x900 logical / 2880x1800 backing, pitch
+  11520) is not programmed here.** `phx_dcn_handoff.h` is the versioned seam to
+  the #29 DSCL transaction: layout admission for exactly that backing with a
+  verified plan, the registry-page page table (`buildPageTable`), the release
+  points (a newer confirmed latch or a confirmed HOME, nothing else), and the
+  presented predicate. `zcFlip` recognises the generated backing and hands the
+  verified pages plus a retained pin to `phx::dcnzc::scaledHandoff`; with no
+  verified plan or no pin it refuses (`phxfb_zc_scaled_refused`) so the caller
+  keeps its accurate fallback. Nothing on this path CPU-scales a frame, and
+  native 2560x1600 is unchanged.
+- Still not wired: #29 has not yet installed `scaledHandoff` (its transaction
+  lands on its own branch), so until it does every scaled frame is refused
+  here, which is the correct fail-closed state.
 
 ## Offline evidence
 
@@ -116,13 +149,23 @@ shared surface, or the A/B below.
 
 ## A/B acceptance after #28 (coordinator only)
 
-1. Install and boot the exact B20053A6 PhxAccel control plus the matching
-   PhxBringup candidate; confirm the live identities (`kextstat`,
-   `ioreg -rn PhxAccel`, `ioreg -rn PhxBringup`) and that
-   `debug.phxfb_zerocopy=0`, `debug.phx_surfshare=0`.
-2. Same workload, copy path: record `debug.phxfb_zc_*` (all zero/inactive),
-   CPU scanout copy counts/time for the target window, and window/picture
-   state.
+The control and the candidate are different binaries, and the control does not
+have this increment's sysctls. Step 1 must not read them from the control.
+
+0. **Native B20053A6 baseline (evidence only, no A/B).** With the exact live
+   B20053A6 PhxAccel (and its matching PhxBringup build) record the identities
+   (`kextstat`, `ioreg -rn PhxAccel`, `ioreg -rn PhxBringup`) and the normal
+   copy-present picture/copy counts. `debug.phxfb_zerocopy` does **not** exist
+   in this binary: do not read it there. Keep this record separate from the
+   A/B below; it is the reference the candidate is compared against, not a leg.
+1. Install and boot the **candidate** PhxAccel (the DCN increment over that
+   control) plus the matching PhxBringup candidate. Confirm the live
+   identities and that the candidate's switches are at their defaults —
+   `debug.phxfb_zerocopy=0` and `debug.phx_surfshare=0` — i.e. the candidate is
+   running its copy path, byte-for-byte the control's behaviour.
+2. Same workload on the candidate, copy path (both switches still 0): record
+   `debug.phxfb_zc_*` (all zero/inactive), CPU scanout copy counts/time for the
+   target window, and window/picture state. This is the candidate's own A-leg.
 3. Enable `debug.phx_surfshare=1` and `debug.phxfb_zerocopy=1`; drive the same
    workload. Accept only if: `phxfb_zc_presented` increases, head 0's actual
    latch/zero-copy present counters increase, CPU scanout copies and time for
@@ -131,14 +174,24 @@ shared surface, or the A/B below.
 4. Write `debug.phxfb_zerocopy=0`: HOME returns, copy-present resumes, picture
    stays normal. Then `debug.phx_surfshare=0` and confirm a drain.
 5. Rollback: restore the exact B20053A6 PhxAccel and the prior PhxBringup
-   bundle from the EFI backup; this increment never runs on its own.
+   bundle from the EFI backup; this increment never runs on its own. The
+   PhxBringup rollback target and the older 701B7D47 build-36 EFI are
+   different artefacts: see the identity table in `docs/V2-STARTUP.md`, and
+   restore only the one that matches the boot being reverted.
 
 ## Boundaries
 
 - First phase: internal-panel native raster, packed BGRA/l10r geometry the
   IOSurface reports. Scaling, rotation, tiling and unsupported formats take
   the existing path.
-- The descriptor↔registry-mem equality proof is the #28-dependent interface:
-  until PhxAMDFB obtains the scanout backing through the v2 service, the
-  presented counter proves the fence and the latch, not descriptor identity.
-  Recorded here rather than assumed.
+- Descriptor identity: the display no longer assumes it. `phxSurfDcnAcquire`
+  pins the canonical registry backing and enumerates its physical pages; the
+  driver compares them one by one with the descriptor's and builds the PTEs
+  from the registry's. This is wired and unit-tested offline; it has **not**
+  been run against a real IOSurface or a real HUBP, so the hardware trial is
+  still the step that proves it.
+- Still not wired: the PhxAccel side cannot yet obtain the display object
+  through a genuinely cross-process path — it holds the IOSurface object that
+  `nvAccelIopFlip` already had. The two-process probe
+  (`tools/phx_surf_share_probe.py`) exercises authorization/refusal and
+  producer-exit readback on a host, not through the GPU.
