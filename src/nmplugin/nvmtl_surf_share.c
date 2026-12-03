@@ -20,6 +20,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
+#include <dlfcn.h>
 
 #define NVMTL_SS_MAX_SURFACES 64
 
@@ -41,6 +42,79 @@ static void nvmtl_ss_log_once(const char *fmt, ...)
 {
     if (g_ss_log++ >= 8) return;
     va_list ap; va_start(ap, fmt); vfprintf(stderr, fmt, ap); va_end(ap); fputc('\n', stderr);
+}
+
+/* Provider installed into the RADV Darwin winsys (mesa-patches-phoenix 0008).
+ * It lets RADV hand us the exact N48N connection that receives submit tickets,
+ * and calls us after every successful submit. This plugin owns the mapping from
+ * a submit ticket to the IOSurface it wrote; the kernel, not this table, proves
+ * that the ticket belongs to the connection and the backing generation. */
+struct nvmtl_ss_provider_v1 {
+    uint32_t version;
+    void *(*adopt_connection)(uint64_t connection, int *capable_out);
+    void (*clear_registration)(void);
+    /* The ticket and its exact producer-declared surface/plane/generation. */
+    void (*note_submit)(uint64_t seq, uint32_t surfaceID, uint32_t plane, uint32_t generation);
+};
+typedef void (*nvmtl_ss_set_provider_fn)(const struct nvmtl_ss_provider_v1 *);
+typedef int (*nvmtl_ss_available_fn)(void);
+
+static nvmtl_ss_set_provider_fn g_ss_set_provider;
+static struct nvmtl_ss_provider_v1 g_ss_provider;
+static int g_ss_provider_installed;
+
+static void *nvmtl_ss_provider_adopt(uint64_t connection, int *capable_out)
+{
+    phx_ss_client *c = phx_ss_adopt_n48n_connection(connection, capable_out);
+    pthread_mutex_lock(&g_ss_lock);
+    g_ss = c;
+    g_ss_state = c ? 1 : 0;
+    pthread_mutex_unlock(&g_ss_lock);
+    if (c) nvmtl_ss_log_once("phx surf-share: adopted the RADV N48N connection");
+    return c;
+}
+
+static void nvmtl_ss_provider_clear(void)
+{
+    pthread_mutex_lock(&g_ss_lock);
+    g_ss = NULL;
+    g_ss_state = 0;
+    pthread_mutex_unlock(&g_ss_lock);
+    phx_ss_clear_submits();
+    nvmtl_ss_log_once("phx surf-share: connection registration cleared before close");
+}
+
+/* A submit carries exactly the surface/plane/generation its producer supplies.
+ * No all-surface broadcast: interleaved frames must never borrow each other's
+ * ticket, and the kernel still rejects old/cross-surface tickets on ARM. */
+void nvmtl_ss_provider_note_submit_for(uint64_t seq, uint32_t surfaceID, uint32_t plane, uint32_t generation)
+{
+    if (seq && surfaceID)
+        phx_ss_note_submit_for_surface(seq, surfaceID, plane, generation);
+}
+
+/* Called from the plugin once libvulkan_radeon is dlopened. Missing symbol or a
+ * different ABI version leaves the old path intact: no connection is borrowed. */
+void nvmtl_surf_share_register_provider(void *icd_handle)
+{
+    if (!icd_handle || g_ss_provider_installed) return;
+    const char *e = getenv("NVMTL_PHX_SURFSHARE");
+    if (!e || e[0] != '1') return;
+    nvmtl_ss_available_fn available = (nvmtl_ss_available_fn)dlsym(icd_handle, "radv_darwin_surf_share_available");
+    g_ss_set_provider = (nvmtl_ss_set_provider_fn)dlsym(icd_handle, "radv_darwin_surf_share_set_provider");
+    if (!available || !g_ss_set_provider || available() != 1 || !g_ss_set_provider) {
+        g_ss_set_provider = NULL;
+        nvmtl_ss_log_once("phx surf-share: RADV provider ABI absent - old path");
+        return;
+    }
+    memset(&g_ss_provider, 0, sizeof(g_ss_provider));
+    g_ss_provider.version = 1;
+    g_ss_provider.adopt_connection = nvmtl_ss_provider_adopt;
+    g_ss_provider.clear_registration = nvmtl_ss_provider_clear;
+    g_ss_provider.note_submit = nvmtl_ss_provider_note_submit_for;
+    g_ss_set_provider(&g_ss_provider);
+    g_ss_provider_installed = 1;
+    nvmtl_ss_log_once("phx surf-share: provider registered with RADV");
 }
 
 /* The plugin may hand the same surface to many wrappers; the registry's entry is per surface, so the binding is
@@ -213,6 +287,9 @@ int nvmtl_surf_share_release(uint32_t surfaceID)
 
 void nvmtl_surf_share_close(void)
 {
+    /* RADV clears its registration before it closes the connection; drop our
+     * borrowed view here as well so no later ARM can use a dead ticket. */
+    nvmtl_ss_provider_clear();
     pthread_mutex_lock(&g_ss_lock);
     g_ss = NULL;   /* borrowed: the winsys owns and closes it, and the kernel frees held Shared Bos at close */
     g_ss_state = 0;

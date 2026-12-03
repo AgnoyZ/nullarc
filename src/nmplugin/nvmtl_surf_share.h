@@ -17,6 +17,12 @@
 extern "C" {
 #endif
 
+// Register the selector-23 provider into an already-dlopened libvulkan_radeon.
+// Safe on any ICD: a missing ABI/version is silently ignored and the old path is retained.
+void nvmtl_surf_share_register_provider(void *icd_handle);
+// Provider callback: record a successful submit under its exact surface/plane/generation.
+void nvmtl_ss_provider_note_submit_for(uint64_t seq, uint32_t surfaceID, uint32_t plane, uint32_t generation);
+
 // 1 when the service is usable (this process's winsys connection is registered and the plugin is opted in); the
 // plugin never opens a connection of its own -- see the CONNECTION note in the .c. Cheap: a cached state read.
 int nvmtl_surf_share_on(void);
