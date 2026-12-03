@@ -752,3 +752,13 @@ kext-v2-bundle:
 	python3 -B tools/check_core_arch.py --audit-kext-bundle src/phxbringup/build/v2-private/PhxBringup.kext \
 	  --kernel-sdk "$(KERNEL_SDK)"
 	@echo "kext-v2-bundle: OK (build/v2-private/PhxBringup.kext)"
+
+# The build36 v2 surface packages: rebuilds the loaded-B20053A6 control from d182b769, the DCN candidate
+# (zc set 62b959f..2334d73 + latch patch 4f18e1f), the v2 shell and its 1027188 control; verifies every pinned
+# SHA-256/UUID and the import delta, then writes build/phx30/{manifest.json,README.txt}. Offline: it writes only
+# under build/ and never installs, loads, reboots or changes EFI/AuxKC/NVRAM/launchd.
+.PHONY: build36-surface-package
+build36-surface-package:
+	@test -n "$(KERNEL_SDK_REPO)" || (echo "Set KERNEL_SDK_REPO to the MacKernelSDK checkout"; exit 2)
+	python3 -B tools/build36_surface_package.py --sdk-repo "$(KERNEL_SDK_REPO)"
+	@echo "build36-surface-package: OK (build/phx30)"

@@ -1,0 +1,144 @@
+# Build 36 v2: DCN 3.1.4 direct scanout of a WindowServer IOSurface
+
+**Status: offline candidate only.** Nothing in this document was run on the
+GPU. Real acceptance is the coordinator's, after #28 provides the native
+copy-present comparison. Historical build34 evidence is reference material;
+build 36 v2 field data is recorded separately.
+
+## What this increment is
+
+The 780M display pipe scans out the panel's native-raster WindowServer
+IOSurface directly, instead of the existing CPU copy into the framebuffer, and
+reports a frame **Presented** only after it has confirmed the *actual HUBP
+latch* for that frame. It is the display half of
+`docs/V2-SURFACE-SHARE.md`; the shared/async fence works without it.
+
+Independent switches (no new tuning inputs):
+
+| sysctl | default | effect |
+|---|---|---|
+| `debug.phxfb_zerocopy` | 0 | 1 enables the DCN flat-page-table direct scan; writing 0 immediately returns HOME and restores copy-present. |
+| `debug.phx_surfshare` | 0 | the shared/async fence the Presented report is checked against. |
+
+Read-only diagnostics added: `phxfb_zc_presented`,
+`phxfb_zc_present_unconfirmed`, `phxfb_zc_present_refused`,
+`phxfb_zc_present_unresolved`, alongside the existing `zc_flips`,
+`zc_faults`, `zc_fallbacks`, `zc_pending_waits`, `zc_tlb_flushes`.
+
+## Provenance (reused code, reference functions, commits, licences)
+
+The increment is the historically hardware-verified build34 zero-copy set,
+not the full `815102c` PhxAccel:
+
+- `62b959f` *validate opt-in DCN 3.1.4 flat-page-table zero-copy scanout*
+- `e4dcec3` *MMHUB ENG16 TLB invalidation, VMID reuse and l10r path*
+- `2334d73` *wait for pending DCN flip and pace zero-copy on VBL*
+
+plus this work's latch-evidence patch (commit `4f18e1f`, restricted to the four
+files below). `9589cb7` (hardware cursor) and later changes are deliberately
+**not** part of the candidate.
+
+| file | licence | what is reused |
+|---|---|---|
+| `src/phxaccel/accel/phx_dcn_zerocopy.h` | PolyForm Noncommercial 1.0.0 | pure helpers: flat root/leaf PTE encoding, aperture and slot-VA validation, `validSurfaceRequest`, `dcnPixelFormatFor`, MMHUB invalidate request, context ownership, HUBP geometry/peer checks, **new** `latchConfirmed` and the two Presented contract structs |
+| `src/phxaccel/accel/phxfb.cpp` | PolyForm Noncommercial 1.0.0 | `zcArm`/`zcAcquireSlot`/`zcFlip`/`zcWaitLatched`/`zcWaitCurrentLatched`/`zcHomeLocked`, ENG16 TLB flush and VMID recycling, VBL pacing; **new** pending-Presented machinery and the PhxBringup callback |
+| `src/phxaccel/accel/nvrm-accel.cpp` | PolyForm Noncommercial 1.0.0 | `nvAccelIopFlip` builds the zero-copy request from the composited IOSurface; now fills `head`/`plane` |
+| `src/phxaccel/nvrm_vram_abi.h` | PolyForm Noncommercial 1.0.0 | `PhxZeroCopyFlipRequest`; version bumped 1 -> 2 with `head`/`plane` |
+| `src/phxbringup/v2/PhxV2Tables.h`, `PhxBringupService.*`, `PhxSurfaceShare.cpp` | MIT | the `phxSurfResolve` / `phxSurfPresent` receivers and the fence (see `V2-SURFACE-SHARE.md`) |
+
+Reference-only (not copied): NullMoth `45040e97` composite selection,
+IOSurface/native-backing resolution and flip completion/fallback; NVIDIA
+`f6913565` resource release and flip events. AMD register semantics are the
+repo's existing `phx_dcn_zerocopy.h` validation and build34 evidence
+(`docs/BUILD34-PRESENT-COPY.md` lines 1914–2038, 2118–2177).
+
+## Acceptance chain (what "Presented" means)
+
+```
+authorized IOSurface backing
+  -> producer ticket (real Scheduler::submit, same scheduler generation) succeeds
+  -> cache/memory visibility (WC drain/end of submit; unchanged build34 path)
+  -> the backing enters that head's scanout mapping
+  -> HUBP programmed address/VMID == EARLIEST_INUSE and pending/update-locked clear
+  -> phxSurfPresent (object, plane, seq, backingRef, head, latchToken)
+  -> the fence marks that version Presented and recycles older versions
+```
+
+- `phxSurfResolve` is called **before** programming a flip, with the exact
+  IOSurface object PhxAMDFB is about to scan. It answers the live registry
+  backing generation and the newest **Composited** version bound to it. No
+  answer means the flip still runs, but it carries no Presented evidence.
+- `latchConfirmed(flip, vmidReg, programmed, earliest, vmid)` is the only
+  predicate that mints the token: pending and update-locked clear, programmed
+  address == EARLIEST_INUSE, and the programmed VMID agrees.
+- The token increases only at a confirmed latch. A VBL arrival, a frame
+  counter, or an incremented submit counter never reaches it.
+- Front and pending are retained until the replacement latch is confirmed:
+  the old front slot is not released until `zcWaitCurrentLatched` (or HOME)
+  says the pipe is safe. Descriptor CPU pages, GPUVM pages and the backing
+  DCN sees are distinct in the existing build34 layout; this patch does not
+  merge them.
+- On timeout, reset, black-screen failure, process exit or switching back to
+  the copy path, the HOME/old scanout is confirmed first. If it cannot be
+  confirmed, the evidence is dropped (`phxfb_zc_present_unconfirmed`) and the
+  slot/backing are not freed while their pages may still be scanned. The
+  existing `zcHomeLocked`/`zcReleaseSurface` wait-and-refuse behaviour is
+  unchanged.
+- Unvalidated scaling/layout falls back: `validSurfaceRequest` refuses
+  non-native geometry/stride/format and the caller keeps copy-present.
+
+## Offline evidence
+
+Reproduced on this machine (2026-12-03) with MacKernelSDK
+`3f750085caa17ec3a7880f11c11bf4f48cd6a164`:
+
+| binary | SHA-256 | UUID | imports |
+|---|---|---|---|
+| PhxAccel control = `git archive d182b769 src/phxaccel` | `8e677b77caa23f404e3a011ca0648fd839bd6ab9264d8697e27f8e2e70997564` | `B20053A6-6825-3EDF-90AA-3254C1436A68` | 1003 |
+| DCN candidate = control + `62b959f..2334d73` + `4f18e1f` | `184af830a80f6405f69aeefeaf340b603727a4bbf882bb7dc936c0d213a1f09a` | `461E0629-EA22-3629-883C-471D9BD4C5DC` | 1003 (added: none; dropped: none) |
+
+The control hash and UUID are the loaded B20053A6 bundle, so the candidate is
+a source delta over the exact live control with **no new dynamic import**.
+The recipe is scripted in `tools/build36_surface_package.py` (offline; writes
+only under `build/`).
+
+- `tests/test_phx_dcn_zerocopy.cpp` (pure, `-O2 -Wall -Wextra -Werror`):
+  PTE/aperture/geometry/context/HUBP checks plus the new latch predicate
+  refusals — pending set, update-locked set, another slot's VMID, programmed
+  != EARLIEST_INUSE, a different frame's address, zero address, failed
+  register reads — and both contract struct layouts (48 B / 40 B).
+- `test_phx_dcn_cursor` still passes.
+- The PhxBringup side: see the evidence table in `V2-SURFACE-SHARE.md`
+  (signed bundle, all imports exported by the live KC).
+
+Not run: any GPU/VCN/DCN execution, a real panel flip, a real two-process
+shared surface, or the A/B below.
+
+## A/B acceptance after #28 (coordinator only)
+
+1. Install and boot the exact B20053A6 PhxAccel control plus the matching
+   PhxBringup candidate; confirm the live identities (`kextstat`,
+   `ioreg -rn PhxAccel`, `ioreg -rn PhxBringup`) and that
+   `debug.phxfb_zerocopy=0`, `debug.phx_surfshare=0`.
+2. Same workload, copy path: record `debug.phxfb_zc_*` (all zero/inactive),
+   CPU scanout copy counts/time for the target window, and window/picture
+   state.
+3. Enable `debug.phx_surfshare=1` and `debug.phxfb_zerocopy=1`; drive the same
+   workload. Accept only if: `phxfb_zc_presented` increases, head 0's actual
+   latch/zero-copy present counters increase, CPU scanout copies and time for
+   the target direct-scan window are zero, windows and panel are normal, and
+   there is no new GPU/UMA fault, hang, reset or `zc_present_refused` storm.
+4. Write `debug.phxfb_zerocopy=0`: HOME returns, copy-present resumes, picture
+   stays normal. Then `debug.phx_surfshare=0` and confirm a drain.
+5. Rollback: restore the exact B20053A6 PhxAccel and the prior PhxBringup
+   bundle from the EFI backup; this increment never runs on its own.
+
+## Boundaries
+
+- First phase: internal-panel native raster, packed BGRA/l10r geometry the
+  IOSurface reports. Scaling, rotation, tiling and unsupported formats take
+  the existing path.
+- The descriptor↔registry-mem equality proof is the #28-dependent interface:
+  until PhxAMDFB obtains the scanout backing through the v2 service, the
+  presented counter proves the fence and the latch, not descriptor identity.
+  Recorded here rather than assumed.
