@@ -5796,9 +5796,21 @@ static void nvmtl_pre_drop(nvmtl_prologue *p)
     for (unsigned i = 0; i < p->nhold; i++) if (p->hold[i] && nvmtl_pre_release_hook) nvmtl_pre_release_hook(p->hold[i]);
     p->nhold = 0;
 }
-struct nvmtl_inflight { nvk_cmdbuf *c; VkFence fence; nvmtl_prologue pre; uint64_t pt[8]; uint64_t ssTicket; };
+struct nvmtl_inflight { nvk_cmdbuf *c; VkFence fence; nvmtl_prologue pre; uint64_t pt[8]; nvmtl_ss_receipt ssReceipt; };
 nvmtl_inflight *nvmtl_vk_inflight_new(void) { return calloc(1, sizeof(nvmtl_inflight)); }
 void nvmtl_vk_inflight_free(nvmtl_inflight *f) { free(f); }
+void nvmtl_ss_inflight_receipt(const nvmtl_inflight *f, nvmtl_ss_receipt *out)
+{
+    if (out) *out = f ? f->ssReceipt : (nvmtl_ss_receipt){0};
+}
+void nvmtl_vk_submit_declare_target(nvk_cmdbuf *c, uint32_t surfaceID, uint32_t plane, uint32_t generation)
+{
+    (void)c;
+    if (!nvmtl_ss_declare_target || !surfaceID || !generation || plane != 0) return;
+    pthread_mutex_lock(&nvmtl_submit_mutex);
+    nvmtl_ss_declare_target(surfaceID, plane, generation);
+    pthread_mutex_unlock(&nvmtl_submit_mutex);
+}
 void nvmtl_vk_gsub_nvk_stats(uint64_t *out, unsigned n)
 {
     static void (*fn)(uint64_t *, unsigned); static int looked;
@@ -5902,9 +5914,12 @@ int nvmtl_vk_submit_begin_at(nvk_cmdbuf *c, nvmtl_inflight *f, const char *who)
     const uint64_t sE = nvmtl_perf_now();
     if (pt[0]) { pt[1] = pt[0] + (sA - pt[0]) + (sD - sC); pt[2] = pt[1] + (sB - sA) + (sE - sD); pt[3] = pt[2] + (sC - sB); }
     result = g_state == 1 ? pvkQueueSubmit(g_queue, 1, &si, fence) : VK_ERROR_DEVICE_LOST;
-    // The RADV/Darwin winsys records the exact kernel ticket on this submission under the lock that serialises
-    // every QueueSubmit. Only a successful submit has a ticket; an early return below records none.
-    if (nvmtl_submit_ticket && result == VK_SUCCESS) f->ssTicket = nvmtl_submit_ticket();
+    // Only ONE declared target is supported: the declaration, this QueueSubmit and its receipt are all under
+    // nvmtl_submit_mutex. A normal submit, another queue/connection's submit, or a failure leaves no receipt.
+    if (result == VK_SUCCESS && nvmtl_ss_submit_receipt)
+        nvmtl_ss_submit_receipt(&f->ssReceipt.surfaceID, &f->ssReceipt.plane, &f->ssReceipt.generation, &f->ssReceipt.seq);
+    else
+        f->ssReceipt = (nvmtl_ss_receipt){0};
     pthread_mutex_unlock(&nvmtl_submit_mutex);
     pt[4] = nvmtl_perf_now();
     g_cmd_submitted++;

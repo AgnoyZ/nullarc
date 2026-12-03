@@ -18,7 +18,7 @@
     unsigned encoders;
     NSArray *signals;
     nvmtl_inflight *inflight;
-    uint64_t ssTicket;        /* the successful N48N submit ticket for this part, if any */
+    nvmtl_ss_receipt ssReceipt; /* exact successful submit identity for this part, if provable */
     NSMutableArray *ssTargets; /* NVMTLFrameTarget objects for exact backing publication */
     int aheadFailed;
     BOOL waitFolded;
@@ -413,7 +413,7 @@ static BOOL nvmtl_surface_commit_wait(NVMTLCommandBuffer *cb) {
         if (!part->ssTargets) part->ssTargets = [NSMutableArray new];
         [part->ssTargets addObject:target];
     }
-    part->ssTicket = 0;
+    part->ssReceipt = (nvmtl_ss_receipt){0};
     // Another process may read an IOSurface once its writer is scheduled, and nothing orders its queue after ours.
     static int after = -1; if (after < 0) { const char *e = getenv("NVMTL_SCHEDULE_AFTER_SURFACE_WRITES"); after = e && e[0] == '1'; }
     NVMTLTexture *drawable = _present ? (_present->_parent ?: _present) : nil;
@@ -685,15 +685,19 @@ static void nvmtl_prepare_submission_copies(NVMTLSubmissionPart *part) {
         for (NVMTLBuffer *buffer in part->copyInputs) nvmtl_buffer_sync_in(buffer);
         [self nvmtlMarkScheduled];
         if (!_legacyKernelStart) _legacyKernelStart = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9;
+        nvmtl_vk_submit_declare_target(&part->commands, part->ssTargets.count == 1 ? ((NVMTLFrameTarget *)part->ssTargets[0])->surfaceID : 0,
+                                       part->ssTargets.count == 1 ? ((NVMTLFrameTarget *)part->ssTargets[0])->plane : 0,
+                                       part->ssTargets.count == 1 ? ((NVMTLFrameTarget *)part->ssTargets[0])->generation : 0);
         const int r = nvmtl_vk_submit_begin(&part->commands, f);
         _nextSubmit++;
+        if (r) nvmtl_vk_submit_declare_target(&part->commands, 0, 0, 0);
         if (r) {
             nvmtl_vk_inflight_free(f);
             part->aheadFailed = r;
             return NO;
         }
         part->inflight = f;
-        part->ssTicket = f->ssTicket;
+        nvmtl_ss_inflight_receipt(f, &part->ssReceipt);
         nvmtl_evfold_promise_part(part);
         const unsigned long long n = atomic_fetch_add(&gsub_inflight, 1) + 1;
         if (n > atomic_load(&gsub_peak)) atomic_store(&gsub_peak, n);
@@ -758,8 +762,13 @@ static void nvmtl_gsub_ahead_pass1(void) {
             nvmtl_inflight *inlinePart = nvmtl_vk_inflight_new();
             if (!inlinePart) result = -1;
             else {
+                nvmtl_vk_submit_declare_target(&part->commands, part->ssTargets.count == 1 ? ((NVMTLFrameTarget *)part->ssTargets[0])->surfaceID : 0,
+                                               part->ssTargets.count == 1 ? ((NVMTLFrameTarget *)part->ssTargets[0])->plane : 0,
+                                               part->ssTargets.count == 1 ? ((NVMTLFrameTarget *)part->ssTargets[0])->generation : 0);
                 result = nvmtl_vk_submit_begin(&part->commands, inlinePart);
-                if (!result) { part->ssTicket = inlinePart->ssTicket; result = nvmtl_vk_submit_finish(inlinePart); }
+                if (result) nvmtl_vk_submit_declare_target(&part->commands, 0, 0, 0);
+                if (!result) nvmtl_ss_inflight_receipt(inlinePart, &part->ssReceipt);
+                result = nvmtl_vk_submit_finish(inlinePart);
                 nvmtl_vk_inflight_free(inlinePart);
             }
         }
@@ -769,23 +778,30 @@ static void nvmtl_gsub_ahead_pass1(void) {
         }
         if (result == 0) [self nvmtlCollectDeviceTiming:&part->commands];
         BOOL published = result == 0;
-        if (published && part->ssTicket) {
-            // Only the exact successful submit ticket is handed over. A normal submit with no target, a failed
-            // submit, or a part sealed before a surface became eligible records nothing.
-            for (NVMTLFrameTarget *target in part->ssTargets)
-                nvmtl_ss_note_submit_transaction(part->ssTicket, target->surfaceID, target->plane, target->generation);
+        // Publish only for a provable single-target single-submit on this connection. The receipt carries the exact
+        // identity back from Mesa; never use a global newest ticket or write the same seq to every target. If the
+        // receipt is absent or does not name exactly one sealed target, keep the copy/mark path and publish nothing.
+        NVMTLFrameTarget *receiptTarget = nil;
+        if (published && part->ssReceipt.seq && part->ssTargets.count == 1) {
+            NVMTLFrameTarget *target = part->ssTargets[0];
+            if (target->surfaceID == part->ssReceipt.surfaceID && target->plane == part->ssReceipt.plane &&
+                target->generation == part->ssReceipt.generation)
+                receiptTarget = target;
         }
         if (published) {
             // the GPU has finished this part: its surfaces' kernel marks are released (nvmtl_ws_part_landed) before the
             // surface work below, which takes the surface's own lock
             NSMutableArray *settled = [NSMutableArray new];
             for (NVMTLTexture *texture in nvmtl_ws_part_landed(self, _nextPart, settled)) if (![texture nvmtlSurfaceOut]) published = NO;
-            if (published && result == 0) {
-                // ARM/COMPOSITE the exact frame identity with the same ticket just recorded. A refusal is a
-                // synchronous, in-band failure: the old copy/mark path has already completed and is unchanged.
-                for (NVMTLFrameTarget *target in part->ssTargets)
-                    if (nvmtl_ss_publish_frame(target->surfaceID, target->plane, target->generation, NULL) != 0)
-                        published = NO;
+            // Optional bridge. Any refusal (gate off, missing provider, wrong ACK, closed connection) falls back to
+            // the copy/mark path that already succeeded; it never fails an already completed command buffer.
+            if (receiptTarget && published && result == 0) {
+                uint64_t acked = 0;
+                nvmtl_ss_note_submit_transaction(part->ssReceipt.seq, receiptTarget->surfaceID, receiptTarget->plane,
+                                                  receiptTarget->generation);
+                if (nvmtl_ss_publish_frame(receiptTarget->surfaceID, receiptTarget->plane, receiptTarget->generation, &acked) != 0 ||
+                    acked != part->ssReceipt.seq)
+                    receiptTarget = nil;
             }
             if (!nvmtl_ws_publish_settled(settled, self)) published = NO;
             for (NVMTLBuffer *buffer in nvmtl_submission_copies(part->resources, YES)) nvmtl_buffer_sync_out(buffer);

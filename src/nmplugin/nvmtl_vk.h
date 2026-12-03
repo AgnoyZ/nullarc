@@ -189,11 +189,20 @@ void nvmtl_vk_cmd_dispatch_threads(nvk_cmdbuf *c, nvk_pipeline *p, const uint32_
 void nvmtl_vk_cmd_dispatch_indirect_tg(nvk_cmdbuf *c, nvk_pipeline *p, nvk_buffer *b, size_t off, const uint32_t tg[3]);
 void nvmtl_vk_cmd_end_render(nvk_cmdbuf *c);
 int  nvmtl_vk_submit_wait_at(nvk_cmdbuf *c, const char *who);
-/* The RADV/Darwin winsys installs this to return the exact successful-submit ticket recorded on the borrowed N48N
- * connection. It is called under nvmtl_submit_mutex immediately after QueueSubmit succeeds; no ticket on error. */
-typedef uint64_t (*nvmtl_submit_ticket_fn)(void);
-extern nvmtl_submit_ticket_fn nvmtl_submit_ticket;
+/* The RADV/Darwin winsys declares one exact frame target before QueueSubmit and returns the one-shot receipt after
+ * success. Both are called under nvmtl_submit_mutex; a normal submit, a failure, or another connection's submit
+ * produces no receipt. `nvmtl_inflight` stays opaque to Objective-C. */
+typedef void (*nvmtl_ss_declare_target_fn)(uint32_t surfaceID, uint32_t plane, uint32_t generation);
+typedef int (*nvmtl_ss_submit_receipt_fn)(uint32_t *surfaceID, uint32_t *plane, uint32_t *generation, uint64_t *seq);
+extern nvmtl_ss_declare_target_fn nvmtl_ss_declare_target;
+extern nvmtl_ss_submit_receipt_fn nvmtl_ss_submit_receipt;
+/* Ticket identity for one exact successful submit, copied out of the winsys under the submit mutex. */
+typedef struct { uint32_t surfaceID, plane, generation; uint64_t seq; } nvmtl_ss_receipt;
 typedef struct nvmtl_inflight nvmtl_inflight;
+void nvmtl_ss_inflight_receipt(const nvmtl_inflight *f, nvmtl_ss_receipt *out);
+/* Declare the single exact frame target this command buffer will write. Called before submit; the winsys consumes
+ * the declaration under its submit mutex only when this exact QueueSubmit is made. */
+void nvmtl_vk_submit_declare_target(nvk_cmdbuf *c, uint32_t surfaceID, uint32_t plane, uint32_t generation);
 nvmtl_inflight *nvmtl_vk_inflight_new(void);
 void nvmtl_vk_inflight_free(nvmtl_inflight *f);
 int nvmtl_vk_image_reback(nvk_image *i, int to_sysmem, int a8);

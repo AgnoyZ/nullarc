@@ -6,9 +6,9 @@ import hashlib
 INPUTS = {
     "NVMTLDevice.m": "e308a4f2fe613cf36a314dc928371b67a1bab243493311515a59300d19408bd0",
     "NVMTLObjects.m": "0456902b2e085ac51aaf93e2ad04a66f965236c47e5a5832226d86a22c78e867",
-    "NVMTLEventSync.m": "2189751872f292a1ab3e0aebbad478d1e76f5e9cf5e83718320dfa3dc2d2b58e",
-    "nvmtl_vk.c": "9725455b3b0b666e9024f7b60cbc785ed03c020ac6851cd8c1f19b811c892686",
-    "nvmtl_vk.h": "b40d288858263b6fd5082ad1b562fb4e49514392a6e62cc51357fbe76971fd1d",
+    "NVMTLEventSync.m": "c7dd67526a87522e94d092028a7500f53dbf1a8bc508deb82a1d90ffb948253b",
+    "nvmtl_vk.c": "6b01525ec486b8f147ddda652adb85c6a71e8bc115c15bc4a9d915cbdb8957bd",
+    "nvmtl_vk.h": "1107629fd7cf0874d42d63bee8614c7b27ebfa2bb01d9ed533d02ef464a6233a",
 }
 
 
@@ -98,7 +98,7 @@ def stage(inputs):
             "static void nvmtl_cmd_retire(nvk_cmdbuf *c)\n{\n"
             "    c->dcn_recording = (nvmtl_dcn_recording){0};\n"
             "    c->dcn_completed = (nvmtl_dcn_observation){0};\n")
-    replace(vk, "struct nvmtl_inflight { nvk_cmdbuf *c; VkFence fence; nvmtl_prologue pre; uint64_t pt[8]; uint64_t ssTicket; };",
+    replace(vk, "struct nvmtl_inflight { nvk_cmdbuf *c; VkFence fence; nvmtl_prologue pre; uint64_t pt[8]; nvmtl_ss_receipt ssReceipt; };",
             """struct nvmtl_inflight { nvk_cmdbuf *c; VkFence fence; nvmtl_prologue pre; uint64_t pt[8];
     nvmtl_dcn_observation dcn_submitted;
 };
@@ -106,7 +106,7 @@ static uint64_t nvmtl_dcn_submit_serial;""")
     replace(vk, "    memset(f, 0, sizeof *f); f->c = c;\n",
             "    memset(f, 0, sizeof *f); f->c = c;\n"
             "    if (c) c->dcn_completed = (nvmtl_dcn_observation){0};\n")
-    replace(vk, "    if (nvmtl_submit_ticket && result == VK_SUCCESS) f->ssTicket = nvmtl_submit_ticket();\n", "")
+    replace(vk, "    if (result == VK_SUCCESS && nvmtl_ss_submit_receipt)\n        nvmtl_ss_submit_receipt(&f->ssReceipt.surfaceID, &f->ssReceipt.plane, &f->ssReceipt.generation, &f->ssReceipt.seq);\n    else\n        f->ssReceipt = (nvmtl_ss_receipt){0};\n", "")
     replace(vk, "    result = g_state == 1 ? pvkQueueSubmit(g_queue, 1, &si, fence) : VK_ERROR_DEVICE_LOST;\n",
             """    result = g_state == 1 ? pvkQueueSubmit(g_queue, 1, &si, fence) : VK_ERROR_DEVICE_LOST;
     if (result == VK_SUCCESS && !c->in_rp && !c->encoding_error && !c->skipped)
