@@ -166,7 +166,7 @@ Reproduced on this machine (2026-12-03) with MacKernelSDK
 | binary | SHA-256 | UUID | imports |
 |---|---|---|---|
 | PhxAccel control = `git archive d182b769 src/phxaccel` | `8e677b77caa23f404e3a011ca0648fd839bd6ab9264d8697e27f8e2e70997564` | `B20053A6-6825-3EDF-90AA-3254C1436A68` | 1003 |
-| DCN candidate = this branch's `src/phxaccel` at HEAD | `a5b6b1d714fe39755885312a96e9e3989ac7760e948c8d0f8e6336a4ea60b605` | `C9263DB0-F122-3CDA-9030-39218C1C96B4` | 1019 (+20 / -4) |
+| DCN candidate = this branch's `src/phxaccel` at HEAD | `9fc92152a40c21a29ef240a4f40a260c07f01f491127d1642af647697a9d1f6d` | `8632A2AB-2500-3241-876B-F95D46515B15` | 1019 (+20 / -4) |
 
 The control hash and UUID are the loaded B20053A6 bundle. The candidate's
 import delta is the two features landed since the control that are **not**
