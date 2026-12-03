@@ -23,6 +23,7 @@ TESTS = $(TEST_BIN_DIR)/test_rdna3_discovery_uma \
         $(TEST_BIN_DIR)/test_rdna3_ucode \
         $(TEST_BIN_DIR)/test_r3n_abi \
         $(TEST_BIN_DIR)/test_surf_share_client \
+        $(TEST_BIN_DIR)/test_surf_share_publish \
         $(TEST_BIN_DIR)/test_phx_topology \
         $(TEST_BIN_DIR)/test_phx_dcn_zerocopy \
         $(TEST_BIN_DIR)/test_phx_dcn_handoff \
@@ -146,6 +147,14 @@ $(TEST_BIN_DIR)/test_surf_share_client: tests/test_surf_share_client.cpp tests/f
 	$(CXX) $(CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all $(INCLUDES) \
 	    tests/test_surf_share_client.cpp src/uapi/phx_surf_share_client.cpp src/uapi/r3n_user_client.cpp \
 	    src/winsys/radv_r3n_winsys.cpp -framework IOKit -framework CoreFoundation -o $@
+
+# Production publish chain through the real C ABI (phx_surf_share_c.cpp) with a link-time fake transport.
+$(TEST_BIN_DIR)/test_surf_share_publish: tests/test_surf_share_publish.cpp tests/fake_surf_share.h \
+        src/uapi/phx_surf_share_c.cpp src/uapi/phx_surf_share_c.h \
+        src/uapi/phx_surf_share_client.cpp src/uapi/phx_surf_share_client.h | $(TEST_BIN_DIR)
+	$(CXX) $(CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all $(INCLUDES) \
+	    tests/test_surf_share_publish.cpp src/uapi/phx_surf_share_c.cpp src/uapi/phx_surf_share_client.cpp \
+	    -framework IOKit -framework CoreFoundation -o $@
 
 $(TEST_BIN_DIR)/test_nmplugin_video_decode_gate: tests/test_nmplugin_video_decode_gate.c src/nmplugin/nvmtl_video_decode_gate.h | $(TEST_BIN_DIR)
 	$(CC) -std=c11 -Wall -Wextra -Werror -O2 $< -o $@

@@ -60,9 +60,14 @@ inline phx::dcnzc::ScaledHandoffFn zcScaledHandoffFn() { return phx::dcnzc::scal
 // panel, an unsupported format, a bad geometry and a latch that never came are different faults, and folding them
 // together is what hides a broken scaler behind a sleeping display.
 static SInt64 gZcDropNoHead, gZcDropAsleep, gZcDropFormat, gZcDropGeometry, gZcDropLatchTimeout;
-// A scaled release #29 asked for while the frame path held the lock (it was called from inside handoff()). The
-// lease stays in the ring; a later confirmed HOME releases it. Counted so a deferred release is visible.
+// A scaled release #29 asked for while the frame path held the lock (it was called from inside handoff()), or a
+// handoff that may have written a flip without confirming its latch. The lease stays held; a later confirmed HOME
+// releases it. Counted so a deferred release is visible.
 static SInt64 gZcScaledReleaseDeferred;
+// A handoff that reported NotTouched: the transaction provably never wrote a register, so the new pin is returned
+// now and no lease is retained. Distinct from the deferred counter so an operator can tell a clean refusal from an
+// unproven one.
+static SInt64 gZcScaledReleaseUntouched;
 // The scaled leases this framebuffer handed to #29, with the head each was pinned for. #29 never names a head;
 // this ring is how a release (HOME, or a newer frame's own confirmed latch) reaches the right one.
 static void zcScaledReleaseThunk(uint64_t lease);
@@ -101,7 +106,8 @@ SYSCTL_QUAD(_debug, OID_AUTO, phxfb_zc_drop_asleep, CTLFLAG_RD | CTLFLAG_LOCKED,
 SYSCTL_QUAD(_debug, OID_AUTO, phxfb_zc_drop_format, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcDropFormat, "frames dropped for an unscannable pixel format");
 SYSCTL_QUAD(_debug, OID_AUTO, phxfb_zc_drop_geometry, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcDropGeometry, "frames dropped for a geometry that is not this mode's");
 SYSCTL_QUAD(_debug, OID_AUTO, phxfb_zc_drop_latch_timeout, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcDropLatchTimeout, "frames programmed whose own latch never confirmed (counted separately from fallbacks)");
-SYSCTL_QUAD(_debug, OID_AUTO, phxfb_zc_scaled_release_deferred, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcScaledReleaseDeferred, "scaled lease releases deferred because the frame path held the lock; a confirmed HOME releases them");
+SYSCTL_QUAD(_debug, OID_AUTO, phxfb_zc_scaled_release_deferred, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcScaledReleaseDeferred, "scaled leases retained because a latch was unconfirmed or the lock was held; a confirmed HOME releases them");
+SYSCTL_QUAD(_debug, OID_AUTO, phxfb_zc_scaled_release_untouched, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcScaledReleaseUntouched, "scaled pins returned because the transaction proved it never wrote a flip");
 SYSCTL_INT(_debug, OID_AUTO, phxfb_zc_last_status, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcLastStatus, 0, "last zero-copy flip status");
 SYSCTL_UINT(_debug, OID_AUTO, phxfb_zc_last_fmt, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcLastFmt, 0, "last zero-copy request pixelFormat");
 SYSCTL_PROC(_debug, OID_AUTO, phxfb_hwcursor, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0,
@@ -157,6 +163,7 @@ static struct sysctl_oid *const kFbOids[] = { &sysctl__debug_phxfb_alias, &sysct
                                               &sysctl__debug_phxfb_zc_drop_geometry,
                                               &sysctl__debug_phxfb_zc_drop_latch_timeout,
                                               &sysctl__debug_phxfb_zc_scaled_release_deferred,
+                                              &sysctl__debug_phxfb_zc_scaled_release_untouched,
                                               &sysctl__debug_phxfb_zc_last_status, &sysctl__debug_phxfb_zc_last_fmt,
                                               &sysctl__debug_phxfb_hwcursor, &sysctl__debug_phxfb_hwcur_images,
                                               &sysctl__debug_phxfb_hwcur_moves, &sysctl__debug_phxfb_hwcur_errors,
@@ -829,21 +836,30 @@ class PhxAMDFB : public IOFramebuffer {
             return kIOReturnUnsupported;
         }
         request->backingLease = lease;   // the out field the handoff owns: the pin travels with the report
-        if (!handoff(&verified, fZcScaledTable, written, fWidth, fHeight, planVerified)) {
-            // The scaled transaction refused (its own preflight/clock/plan gates). Its release point owns the pin
-            // only once it accepted; on refusal nothing was programmed with it.
-            zcReleasePin(lease, request->head);
-            request->backingLease = 0;
+        phx::dcnzc::lastHandoffResult = phx::dcnzc::HandoffResult::None;
+        const bool accepted = handoff(&verified, fZcScaledTable, written, fWidth, fHeight, planVerified);
+        const phx::dcnzc::HandoffResult result = phx::dcnzc::interpretHandoff(accepted);
+        if (result != phx::dcnzc::HandoffResult::NewLatch) {
+            // Only a proven "never touched the pipe" refusal may return this pin now. A transaction that wrote a
+            // flip but could not confirm its latch (kTxHomeFailed/latch timeout) is Uncertain: the new pages may
+            // still be scanned, so BOTH the new pin and every older one stay held until a confirmed latch/HOME.
+            // Keeping a pin is a bounded leak; freeing one under a pipe that may read it corrupts the screen.
+            request->backingLease = 0;   // the caller must not believe this pin was retired
             OSAddAtomic64(1, &gZcScaledRefused);
-            request->status = kHwNotReady;
+            if (result == phx::dcnzc::HandoffResult::NotTouched) {
+                zcReleasePin(lease, request->head);
+                OSAddAtomic64(1, &gZcScaledReleaseUntouched);
+            } else {
+                zcRetainOrphanPin(lease, request->head);   // drained only by a confirmed HOME
+                OSAddAtomic64(1, &gZcScaledReleaseDeferred);
+                request->status = kLockTimeout;
+            }
             gZcLastStatus = request->status;
             return kIOReturnUnsupported;
         }
-        // Accepted. The transaction owns the frame now, but NOT the pin's address: remember (lease -> head) so a
-        // later release reaches the right head, and release every older scaled lease now. A successful handoff
-        // means the transaction latched a newer frame, which is the one release point the contract allows besides
-        // HOME; the frame it replaced is no longer scanned. A pin the ring could not record is kept (leak-safe) and
-        // counted, never guessed.
+        // Accepted AND the replacement latch was confirmed. The frame's pin address is still this framebuffer's to
+        // remember: record (lease -> head) so a later HOME reaches the right head, and release every older scaled
+        // lease now (the newer latch proved them off the pipe). An unrecordable pin is kept, never guessed.
         if (!fZcScaledLeases.add(lease, request->head)) OSAddAtomic64(1, &gZcScaledRefused);
         fZcScaledLeases.supersede(lease, [this](uint64_t old, uint32_t head) { zcReleasePin(old, head); });
         OSAddAtomic64(1, &gZcScaledHanded);

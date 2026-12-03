@@ -133,8 +133,14 @@ int nvmtl_surf_share_bind(uint32_t surfaceID, uint32_t plane, uint32_t format, u
     return 0;
 }
 
-int nvmtl_surf_share_arm(uint32_t surfaceID)
+/* ARM one produced version and publish the exact ticket the kernel acknowledged. This is the production bridge from
+ * the GPU completion mark to the fence: without COMPOSITE the fence never reaches Composited and the display path has
+ * no version it may name (it must not pick a "newest" of its own). ARM/COMPOSITE are two calls so the seq we publish
+ * is the one the kernel returned after binding the ticket to THIS connection, the surface object and its backing
+ * generation -- not a seq guessed from this process's counter. */
+int nvmtl_surf_share_publish(uint32_t surfaceID, uint64_t *seqOut)
 {
+    if (seqOut) *seqOut = 0;
     if (!surfaceID || !nvmtl_surf_share_on()) return -1;
 
     /* The ticket is the RADV submit this process really made over the shared backing. RADV records every N48N
@@ -144,21 +150,43 @@ int nvmtl_surf_share_arm(uint32_t surfaceID)
     if (!seq) return -1;
 
     pthread_mutex_lock(&g_ss_lock);
-    const struct nvmtl_ss_binding *b = binding_locked(surfaceID);
+    struct nvmtl_ss_binding *b = binding_locked(surfaceID);
     phx_ss_client *c = g_ss;
     uint32_t plane = 0;   /* v1 shares plane 0 only; the kernel refuses other planes */
     pthread_mutex_unlock(&g_ss_lock);
     if (!b || !c) return -1;
 
     uint32_t state = 0, status = 0;
-    const int r = phx_ss_arm(c, surfaceID, plane, seq, &state, &status);
-    if (r != PHX_SS_C_OK) {
+    uint64_t acked = 0;
+    const int arm = phx_ss_arm_acked(c, surfaceID, plane, seq, &state, &status, &acked);
+    if (arm != PHX_SS_C_OK) {
         static unsigned n;
         if (n++ < 8) nvmtl_ss_log_once("phx surf-share: surface %u arm of seq %llu refused (%d/%u)", surfaceID,
-                                       (unsigned long long)seq, r, status);
+                                       (unsigned long long)seq, arm, status);
         return -1;
     }
+    /* Publish only the acknowledged ticket. The kernel re-resolves the calling task's IOSurface object and checks
+     * the live registry generation on COMPOSITE, so a surface that changed generations between ARM and here is
+     * refused rather than mis-attributed. */
+    seq = acked ? acked : seq;
+    uint32_t compState = 0;
+    const int comp = phx_ss_composite(c, surfaceID, plane, seq, &compState, &status);
+    if (comp != PHX_SS_C_OK) {
+        /* The version stays Ready: the display will not name it as Presented, and the next completion retains. A
+         * CANCEL is not issued here because the ticket may simply be in flight (the fence owns its own deadline). */
+        static unsigned n;
+        if (n++ < 8) nvmtl_ss_log_once("phx surf-share: surface %u composite of seq %llu refused (%d/%u)", surfaceID,
+                                       (unsigned long long)seq, comp, status);
+        return -1;
+    }
+    if (seqOut) *seqOut = seq;
     return 0;
+}
+
+int nvmtl_surf_share_arm(uint32_t surfaceID)
+{
+    uint64_t seq = 0;
+    return nvmtl_surf_share_publish(surfaceID, &seq);
 }
 
 int nvmtl_surf_share_release(uint32_t surfaceID)

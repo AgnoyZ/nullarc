@@ -87,6 +87,29 @@ using ScaledHandoffFn = bool (*)(const struct VerifiedBacking *backing, const ui
                                  uint32_t pageCount, uint32_t rasterW, uint32_t rasterH, bool planVerified);
 inline ScaledHandoffFn scaledHandoff = nullptr;
 
+// The precise result of a handoff. A bool cannot express "I refused before touching the pipe" versus "I wrote a
+// flip whose latch never confirmed": both are false on the old signature, but only the former may release the pin.
+// #29 stores the last result here at each call; phxfb reads it immediately after handoff() returns. When the
+// extended channel is not installed (older #29), the bool is interpreted as the conservative result below.
+enum class HandoffResult : uint8_t {
+    None = 0,          // no handoff attempted; the caller owns the pin
+    NotTouched = 1,    // refused before any register write; the new pages are provably unscanned -> release safe
+    NewLatch = 2,      // accepted; a newer frame's own latch is confirmed -> release older pins, keep this one
+    Uncertain = 3,     // a flip may have been written and no replacement latch/HOME confirmed -> RETAIN all leases
+};
+inline HandoffResult lastHandoffResult = HandoffResult::None;
+using ScaledResultFn = void (*)(HandoffResult result);
+inline ScaledResultFn scaledResult = nullptr;
+
+// How phxfb interprets the legacy bool when no result channel was installed: true is NewLatch (the transaction
+// accepted and latched); false is Uncertain -- a refused handoff may still have written a flip (kTxHomeFailed), and
+// freeing pages on an unproven refusal would scan memory the pipe may still read. This is deliberately the safe
+// direction; a #29 that installs scaledResult can report NotTouched to reclaim a pin it never used.
+inline HandoffResult interpretHandoff(bool accepted) {
+    if (scaledResult) return lastHandoffResult;
+    return accepted ? HandoffResult::NewLatch : HandoffResult::Uncertain;
+}
+
 // ---- what the registry answered (phxSurfDcnAcquire v2) ----------------------------------------------------------
 // The display fills this from the acquire reply and the values it read back; verifyHandoff() then answers whether
 // every link is the same object/generation/span that the GPU wrote. Zero in any identifying field is "no evidence".

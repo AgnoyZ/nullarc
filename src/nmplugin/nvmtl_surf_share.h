@@ -30,8 +30,13 @@ uint32_t nvmtl_surf_share_fourcc(uint32_t pixelFormat);
 int nvmtl_surf_share_bind(uint32_t surfaceID, uint32_t plane, uint32_t format, uint32_t width, uint32_t height,
                           uint32_t pitch, uint64_t length);
 
-// ARM a produced version for `surfaceID` against the newest RADV submit this process recorded. Returns 0 when the
-// kernel armed it, -1 when there is no ticket, the surface is not bound, or the kernel refused.
+// ARM a produced version for `surfaceID` against the newest RADV submit this process recorded, then publish the
+// exact ticket the kernel acknowledged as COMPOSITE. The kernel binds the ticket to this connection and checks the
+// surface reference and backing generation on both calls; a refusal is returned and nothing is guessed. Returns 0
+// only when the exact (surface, plane, seq) reached Composited, -1 when there is no ticket, the surface is not
+// bound, or either kernel call refused. `seqOut` receives the acked ticket when non-null.
+int nvmtl_surf_share_publish(uint32_t surfaceID, uint64_t *seqOut);
+// ARM only (kept for the plug-in's older callers and offline tests); this alone does NOT make a version composited.
 int nvmtl_surf_share_arm(uint32_t surfaceID);
 
 // RELEASE the bound Bo for one surface (exactly once; the entry is dropped).

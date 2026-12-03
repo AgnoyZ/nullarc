@@ -120,13 +120,18 @@ authorized IOSurface backing
   `start()` (only with `phxfb-hidpitrial=1` and a verified scaler path) and
   removes its own `phxHiDpiFrameV1` producer entry; the two branches converge
   here and nowhere else.
-- **Pin lifetime after acceptance.** When `handoff()` returns true, the pin is
-  recorded as `(lease -> head)` in a 4-entry ring. A later accepted handoff is
-  a *newer frame's own latch*, so it releases every older scaled lease; a
-  confirmed HOME releases the rest. #29 never names a head — it calls
+- **Pin lifetime after acceptance.** When `handoff()` confirms a replacement
+  latch (`HandoffResult::NewLatch`), the pin is recorded as `(lease -> head)` in
+  a 4-entry ring and every older scaled lease is released. A confirmed HOME
+  releases the rest. #29 never names a head — it calls
   `phx::dcnzc::scaledRelease(lease)` (one argument) and the ring answers the
-  head. Never on a timeout, a failed latch or `kTxHomeFailed`: those keep the
-  pin, and a kept pin is a leak, which is safe.
+  head. On `NotTouched` (the transaction proved it never wrote a flip) the new
+  pin is returned immediately. On `Uncertain` (a flip may have been written but
+  no replacement latch/HOME was confirmed) **both** the new pin and every older
+  one are retained; a kept pin is a bounded leak, a freed one under a scanning
+  pipe corrupts the screen. Never on a timeout, a failed latch or
+  `kTxHomeFailed`. Without the result channel the legacy bool is read
+  conservatively: `false` is `Uncertain`, never a release.
 - **NullMoth P0 drop classification, counted separately.** A frame is dropped
   under one of `phxfb_zc_drop_no_head`, `_asleep`, `_format`, `_geometry`,
   `_latch_timeout`. A dark panel or an absent head is a display state, not a
@@ -143,6 +148,15 @@ authorized IOSurface backing
 - Still not wired: #29 has not yet installed `scaledHandoff` (its transaction
   lands on its own branch), so until it does every scaled frame is refused
   here, which is the correct fail-closed state.
+- **Production publish chain (offline-verified).** The real Metal producer path
+  is `NVMTLDevice.m` binds `IOSurfaceRef` -> `nvmtl_surf_share_bind` (one
+  EXPORT) -> GPU mark -> `nvmtl_surf_share_publish`: it ARMs the exact RADV
+  submit ticket the kernel acknowledged with `phx_ss_arm_acked`, then
+  COMPOSITEs that **same** seq with `phx_ss_composite`. Only that call advances
+  the fence to `Composited`; the display may then name one exact version. A
+  plugin old entry `nvmtl_surf_share_arm` now delegates to publish. The
+  task-scoped `IOSurfaceRoot::lookupSurface(id, task)` authorization and the
+  DCN page table remain hardware steps, not claimed by these offline tests.
 
 ## Offline evidence
 

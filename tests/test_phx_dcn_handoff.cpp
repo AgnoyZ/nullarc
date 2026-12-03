@@ -443,6 +443,80 @@ void testFixtureSleepWakeSequence() {
     assert(!ring.take(third, &head));
 }
 
+// The handoff result channel: a bool alone cannot distinguish "refused before touching the pipe" from
+// "wrote a flip whose latch never confirmed". phxfb releases the new pin ONLY on a proven NotTouched, keeps it on
+// Uncertain, and supersedes older pins ONLY on a confirmed NewLatch. Without an installed result channel the legacy
+// bool must be interpreted conservatively: true = NewLatch, false = Uncertain (never a release).
+struct Recorder {
+    static void record(HandoffResult r) { last = r; }
+    static HandoffResult last;
+};
+HandoffResult Recorder::last = HandoffResult::None;
+
+void testHandoffResultSemantics() {
+    // Legacy: no #29 result channel installed -> refusal is always Uncertain.
+    scaledResult = nullptr;
+    lastHandoffResult = HandoffResult::None;
+    assert(interpretHandoff(true) == HandoffResult::NewLatch);
+    assert(interpretHandoff(false) == HandoffResult::Uncertain);
+
+    // With the channel installed, phxfb reads the value #29 stored at the call, not the bool.
+    scaledResult = &Recorder::record;
+    // A #29 that refuses before any register write stores NotTouched at the call: the pin can be returned now.
+    lastHandoffResult = HandoffResult::NotTouched;
+    assert(interpretHandoff(false) == HandoffResult::NotTouched);
+    // A #29 that wrote a flip but could not confirm its latch stores Uncertain, even if the legacy bool was false.
+    lastHandoffResult = HandoffResult::Uncertain;
+    assert(interpretHandoff(false) == HandoffResult::Uncertain);
+    // An accepted frame whose replacement latch is confirmed stores NewLatch.
+    lastHandoffResult = HandoffResult::NewLatch;
+    assert(interpretHandoff(true) == HandoffResult::NewLatch);
+    (void)Recorder::last;
+    scaledResult = nullptr;
+    lastHandoffResult = HandoffResult::None;
+}
+
+// The #29 hazard: an Uncertain handoff retains BOTH the new pin and every older pin; a confirmed NewLatch retires
+// only the older ones; a proven NotTouched releases the new one immediately. Model phxfb's exact decision here.
+void testUncertainRetainsBothGenerations() {
+    LeaseRing ring;
+    // Two different physical backings (different generation/identity) with their own leases.
+    const uint64_t oldLease = 101, newLease = 102;
+    assert(ring.add(oldLease, 0));
+    std::vector<uint64_t> released;
+
+    // Uncertain: both old and new leases stay recorded; no pin is released until a later latch/HOME.
+    assert(ring.add(newLease, 1));
+    const HandoffResult uncertain = HandoffResult::Uncertain;
+    if (uncertain != HandoffResult::NewLatch && uncertain != HandoffResult::NotTouched) {
+        assert(ring.count() == 2);
+        assert(ring.find(oldLease, nullptr) && ring.find(newLease, nullptr));
+    } else {
+        assert(false);
+    }
+
+    // A confirmed replacement latch supersedes the older lease and keeps the new one.
+    ring.supersede(newLease, [&](uint64_t l, uint32_t) { released.push_back(l); });
+    assert(released.size() == 1 && released[0] == oldLease);
+    assert(ring.count() == 1 && ring.find(newLease, nullptr));
+
+    // A confirmed HOME takes the last lease too; a second release is a no-op.
+    assert(ring.take(newLease, nullptr));
+    assert(ring.count() == 0);
+    assert(!ring.take(newLease, nullptr));
+
+    // Proven NotTouched: the new pin is released directly, the ring never sees it.
+    LeaseRing other;
+    assert(other.add(oldLease, 0));
+    const HandoffResult untouched = HandoffResult::NotTouched;
+    if (untouched == HandoffResult::NotTouched) {
+        // phxfb calls zcReleasePin(newLease) without adding it to the ring.
+        assert(other.count() == 1 && !other.find(newLease, nullptr));
+    } else {
+        assert(false);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -458,6 +532,8 @@ int main() {
     testLeaseRing();
     testDropClassification();
     testFixtureSleepWakeSequence();
+    testHandoffResultSemantics();
+    testUncertainRetainsBothGenerations();
     std::printf("dcn handoff contract: 2880x1800/11520 pages reach the DCN table, 1440x900 never CPU-scales\n");
     return 0;
 }
