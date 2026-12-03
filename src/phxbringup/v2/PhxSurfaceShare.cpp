@@ -146,9 +146,11 @@ IOReturn IOAccelPhxNativeClient::doSurfShare(IOExternalMethodArguments *a) {
     }
 
     const int32_t pid = proc_selfpid();
+    const uint64_t now = phx_os_time_ns(owner_->osCtx());
     phx::mm::SurfaceLayout L{};
     L.offset = in.offset; L.length = in.length; L.pitch = in.pitch;
     L.width = in.width; L.height = in.height; L.format = in.format; L.plane = in.plane;
+    phx::sched::SurfState st = phx::sched::SurfState::None;
 
     switch (in.op) {
     case PHXN_SS_OP_EXPORT: {
@@ -214,6 +216,51 @@ IOReturn IOAccelPhxNativeClient::doSurfShare(IOExternalMethodArguments *a) {
     }
     case PHXN_SS_OP_RELEASE:
         r = table_.free(in.bo_handle, table_.lastSeq());
+        break;
+    case PHXN_SS_OP_ARM: {
+        const uint64_t seq = in.seq ? in.seq : emitted_;
+        if (!seq) break;
+        r = owner_->surfaceAuthorize(task_, in.surfaceID, in.plane, 0, 0);
+        if (r == phx::Status::Ok)
+            r = owner_->surfaceReady().arm(in.surfaceID, in.plane, seq, static_cast<uint32_t>(pid), now);
+        if (r == phx::Status::Ok) {
+            out.seq = seq;
+            if (owner_->surfaceReady().stateOf(in.surfaceID, in.plane, seq, &st) == phx::Status::Ok)
+                out.state = static_cast<uint32_t>(st);
+        }
+        break;
+    }
+    case PHXN_SS_OP_READY: {
+        r = owner_->surfaceAuthorize(task_, in.surfaceID, in.plane, 0, 0);
+        if (r == phx::Status::Ok) {
+            owner_->surfaceReady().advance(now);
+            if (in.seq) {
+                r = owner_->surfaceReady().stateOf(in.surfaceID, in.plane, in.seq, &st);
+            } else {
+                uint64_t newestSeq = 0;
+                if (owner_->surfaceReady().newest(in.surfaceID, in.plane, phx::sched::SurfState::Ready, &newestSeq,
+                                                  &st)) {
+                    out.seq = newestSeq;
+                    r = phx::Status::Ok;
+                } else {
+                    r = phx::Status::NotFound;
+                }
+            }
+            if (r == phx::Status::Ok) out.state = static_cast<uint32_t>(st);
+        }
+        break;
+    }
+    case PHXN_SS_OP_PRESENT:
+        r = owner_->surfaceAuthorize(task_, in.surfaceID, in.plane, 0, 0);
+        if (r == phx::Status::Ok)
+            r = owner_->surfaceReady().present(in.surfaceID, in.plane, in.seq, now);
+        if (r == phx::Status::Ok &&
+            owner_->surfaceReady().stateOf(in.surfaceID, in.plane, in.seq, &st) == phx::Status::Ok)
+            out.state = static_cast<uint32_t>(st);
+        break;
+    case PHXN_SS_OP_CANCEL:
+        r = owner_->surfaceAuthorize(task_, in.surfaceID, in.plane, 0, 0);
+        if (r == phx::Status::Ok) r = owner_->surfaceReady().cancel(in.surfaceID, in.plane, in.seq);
         break;
     default:
         break;

@@ -31,6 +31,7 @@
 #include "../core/mm/s4_save_restore.h"
 #include "../core/mm/surface_share.h"
 #include "../core/mm/wired_budget.h"
+#include "../core/sched/surface_ready.h"
 #include "PhxV2Tables.h"
 
 class IOAccelPhxNativeClient;
@@ -94,6 +95,7 @@ public:
     phx::mm::BoCounters  &boCounters() { return boCounters_; }
     phx::mm::PmGate      &pmGate() { return pmGate_; }
     phx::mm::SurfaceShare &surfaceShare() { return share_; }
+    phx::sched::SurfaceReady &surfaceReady() { return surfaces_; }
 
     // ---- surface sharing (selector 23): the ONLY place an IOSurface id becomes authority --------------------
     // The calling task's own IOSurface reference is looked up through IOSurfaceRoot (lookupSurface(id, task)),
@@ -104,7 +106,9 @@ public:
     phx::Status surfaceBacking(task_t task, uint32_t surfaceID, const phx::mm::SurfaceLayout &layout,
                                phx_os_mem **memOut);
     phx::Status surfaceAuthorize(task_t task, uint32_t surfaceID, uint32_t plane, uint64_t offset, uint64_t length);
-    void surfaceTick();     // moves the registry epoch when the scheduler generation changes
+    // WindowServer's composite mark (selector 22, ready != 0): consumes the newest Ready version for the surface.
+    void surfaceMark(uint32_t surfaceID, uint32_t ready);
+    void surfaceTick();     // advances the version state machine (timeouts) from the PM tick
     phx::mm::GpuMapper   *mapper() { return &gpuMapper_; }
     phx::vm::VmidLender  &lender() { return lender_; }
     phx::sched::Scheduler &sched() { return sched_; }
@@ -167,6 +171,12 @@ private:
         PhxBringup *d = nullptr;
         bool verifyAlias(uint32_t *same, uint32_t *total, uint32_t *nonZero) override;
     } aliasVerify_;
+    // The scheduler's lock-free retirement/generation view for the async version fence (sched/surface_ready.h).
+    struct SurfaceRetire final : public phx::sched::SurfaceRetire {
+        PhxBringup *d = nullptr;
+        uint64_t retired() const override { return d->sched_.retired(); }
+        uint32_t generation() const override { return __atomic_load_n(&d->sched_.generation, __ATOMIC_ACQUIRE); }
+    } surfaceRetire_;
 
     static void watchdogTick(void *arg);
     static phx::Status bindBlocks(phx::ip::Device *dev, void *ctx);
@@ -232,8 +242,10 @@ private:
     phx::mm::BoCounters     boCounters_{};
     phx::mm::S4SaveRestore  s4_;
     phx::mm::PmGate         pmGate_;
-    // Device-wide: every client's BoTable shares share_, so two clients map the same entry.
+    // Device-wide, one each: every client's BoTable shares share_ (so two clients map the same entry), and every
+    // arm/present goes through surfaces_ (so a version is Ready only under the generation it was armed in).
     phx::mm::SurfaceShare   share_;
+    phx::sched::SurfaceReady surfaces_;
     phx::ip::Device         ipDev_;
     phx::telemetry::PhxTelemetryTracker telemetry_;
 

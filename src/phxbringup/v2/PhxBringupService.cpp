@@ -278,12 +278,15 @@ bool PhxBringup::start(IOService *provider) {
     sched_.hangMs = ints_[static_cast<uint32_t>(Var::HangMs)];
     sched_.tsEnable = ints_[static_cast<uint32_t>(Var::GpuTs)];
 
-    // Surface sharing (selector 23): one device-wide registry shared by every client's BoTable. The cookie secret
-    // is bound to the framebuffer geometry; surfaceTick() moves the registry's epoch whenever the scheduler's
-    // generation changes (soft reset / S4 restore), so a cookie minted before a reset never imports after it.
-    // Existing references are NOT yanked: a client that is still draining keeps its mapping until it releases.
+    // Surface sharing (selector 23) and the async version fence: one device-wide registry and one state machine,
+    // shared by every client's BoTable. The cookie secret is bound to the framebuffer geometry; the registry's
+    // epoch is moved by surfaceTick() whenever the scheduler's generation changes (soft reset / S4 restore), so a
+    // cookie minted before a reset never imports after it. Existing references are NOT yanked: a client that is
+    // still draining keeps its mapping until it releases.
+    surfaceRetire_.d = this;
     shareGen_ = __atomic_load_n(&sched_.generation, __ATOMIC_ACQUIRE);
-    if (share_.init(os_, nullptr, fbPhys_ ^ (fbSize_ >> 12) ^ 0x50485353ull) != phx::Status::Ok) {
+    if (share_.init(os_, nullptr, fbPhys_ ^ (fbSize_ >> 12) ^ 0x50485353ull) != phx::Status::Ok ||
+        surfaces_.init(os_, nullptr, &surfaceRetire_, phx::sched::kSrMaxWaitNs) != phx::Status::Ok) {
         IOLog("PhxBringup: v2 surface registry init failed\n");
         teardown();
         return false;
@@ -378,6 +381,7 @@ void PhxBringup::teardown() {
     for (uint32_t i = 0; i < phx::vm::kMaxCtx; i++) spaces_[i].releaseChunks();
     // Only reached with every client gone (stop() after clientClose); a backing a holder still references is not
     // freed here -- destroy() drops the records, and the owners' releases already ran.
+    surfaces_.destroy();
     share_.destroy();
     s4_.destroy();
     uma_.destroy();
@@ -473,8 +477,9 @@ void PhxBringup::pmTick(void *arg) {
     d->pmGate_.exit();
 }
 
-// A scheduler generation change (soft reset, S4 restore) revokes every shared cookie in one step, so a cookie
-// minted before a reset never imports after it.
+// The async version fence's two device-level transitions. A scheduler generation change (soft reset, S4 restore)
+// revokes every shared cookie in one step; the fence itself detects the same change and fails everything short of
+// the last Presented frame, so a consumer keeps a valid picture across the reset.
 void PhxBringup::surfaceTick() {
     if (!os_) return;
     const uint32_t gen = __atomic_load_n(&sched_.generation, __ATOMIC_ACQUIRE);
@@ -482,6 +487,17 @@ void PhxBringup::surfaceTick() {
         shareGen_ = gen;
         share_.invalidate(share_.epoch() + 1);
     }
+    surfaces_.advance(phx_os_time_ns(os_));
+}
+
+void PhxBringup::surfaceMark(uint32_t surfaceID, uint32_t ready) {
+    if (!os_ || !surfaceID) return;
+    if (ready) {
+        uint64_t seq = 0;
+        if (surfaces_.newest(surfaceID, 0, phx::sched::SurfState::Ready, &seq, nullptr))
+            surfaces_.composited(surfaceID, 0, seq, phx_os_time_ns(os_));
+    }
+    surfaces_.advance(phx_os_time_ns(os_));
 }
 
 int PhxBringup::smuBridge(void *ctx, uint32_t msg, uint32_t arg, uint32_t *resp, uint32_t *after) {
