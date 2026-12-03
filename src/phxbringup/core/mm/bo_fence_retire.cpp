@@ -107,6 +107,10 @@ void BoTable::closeAll() {
             umaUsed_ = umaUsed_ >= b.size ? umaUsed_ - b.size : 0;
         else if (b.backing == Backing::Host)
             hostUsed_ -= b.size;
+        else if (b.backing == Backing::Shared) {
+            sharedUsed_ = sharedUsed_ >= b.size ? sharedUsed_ - b.size : 0;
+            if (sharedBos_) sharedBos_--;
+        }
         else if (b.domain == 2)
             gttUsed_ -= b.size;
         else if (b.bits & kPlacedHiPool)

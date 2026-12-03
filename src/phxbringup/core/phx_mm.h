@@ -21,6 +21,7 @@
 #include "os_iface.h"
 #include "phx_err.h"
 #include "phx_atomic.h"
+#include "mm/surface_share.h"   // SharedRef: a Bo may hold one reference to a device-wide shared surface backing
 
 namespace phx {
 namespace mm {
@@ -79,7 +80,7 @@ struct BoHandle {
 static inline BoHandle makeHandle(uint32_t slot, uint32_t gen) { return BoHandle{(gen << kSlotBits) | slot}; }
 static inline uint32_t    toUserspace(BoHandle h) { return h.slot(); }   // today's contract: the handle is the index
 
-enum class Backing : uint8_t { None = 0, Sys = 1, Uma = 2, Host = 3 };
+enum class Backing : uint8_t { None = 0, Sys = 1, Uma = 2, Host = 3, Shared = 4 };
 
 struct Bo {
     Backing     backing = Backing::None;
@@ -87,12 +88,13 @@ struct Bo {
     uint64_t    size    = 0;
     uint32_t    domain  = 0;
     uint32_t    bits    = 0;
-    phx_os_mem *mem     = nullptr;   // Sys / Host
-    uint8_t    *kva     = nullptr;   // the kernel's view of a Sys BO; NULL for Host and Uma
+    phx_os_mem *mem     = nullptr;   // Sys / Host / Shared (a Shared mem is owned by the SurfaceShare entry)
+    uint8_t    *kva     = nullptr;   // the kernel's view of a Sys BO; NULL for Host, Uma and Shared
     struct Uma {
         uint64_t ownerId = 0, serial = 0, offset = 0;
         uint32_t slot = 0;
     } uma{};
+    SharedRef   share{};             // Shared: the registry reference this Bo owns (released on free)
     bool live() const { return backing != Backing::None; }
 };
 
@@ -104,8 +106,8 @@ struct Map {
 };
 
 struct Stats {
-    uint64_t visUsed = 0, hiUsed = 0, gttUsed = 0, hostUsed = 0, umaUsed = 0;
-    uint32_t liveBos = 0, liveMaps = 0, zombies = 0;
+    uint64_t visUsed = 0, hiUsed = 0, gttUsed = 0, hostUsed = 0, umaUsed = 0, sharedUsed = 0;
+    uint32_t liveBos = 0, liveMaps = 0, zombies = 0, sharedBos = 0;
     uint32_t freeSlots = 0;
 };
 
@@ -157,12 +159,18 @@ public:
     // `uma` allocates/frees high-UMA backing; NULL disables the UMA path (every VRAM BO is wired).
     // `gpu` maps/unmaps PTEs; NULL means the GPU is not ready (mappings are recorded only).
     Status init   (phx_os_ctx *os, uint64_t ownerId, WiredBudget *budget, UmaPool *uma, GpuMapper *gpu, uint32_t vmid,
-                  const Budgets &budgets = Budgets{}, BoCounters *counters = nullptr);
+                  const Budgets &budgets = Budgets{}, BoCounters *counters = nullptr,
+                  SurfaceShare *share = nullptr);
     void   destroy();
     bool   ready() const { return lock_ != nullptr; }
 
     Status create     (const BoCreateIn &in, BoHandle *out, uint64_t *outSize, uint32_t *outDomain, uint32_t *outBits);
     Status importHost (uint64_t userVa, uint64_t bytes, void *task, BoHandle *out);
+    // A BO over a surface backing another client exported: `ref` is one SurfaceShare reference (the registry's
+    // `mem` is owned by the entry and must NOT be freed here). Ownership of `ref` transfers to the Bo; if this
+    // call fails the caller must release(ref). No memory is charged to this client: the backing was exported
+    // and accounted once by its owner, and importing adds a mapping, not an allocation.
+    Status createShared(SharedRef ref, phx_os_mem *mem, uint64_t bytes, BoHandle *out);
     // Frees the BO: unmaps every GPU mapping at once, then releases the backing, or holds it as a zombie until the
     // GPU has retired `lastSeq` (#18). Returns NotFound for an unknown or stale userspace handle.
     Status free        (uint32_t userspaceHandle, uint64_t lastSeq);
@@ -214,6 +222,7 @@ private:
     UmaPool      *uma_    = nullptr;
     GpuMapper    *gpu_    = nullptr;
     BoCounters   *counters_ = nullptr;
+    SurfaceShare *share_  = nullptr;   // the device-wide shared-backing registry (NULL: no sharing this client)
     Budgets       budgets_{};
 
     Bo   bos_[kMaxBos];
@@ -231,7 +240,8 @@ private:
     Zombie   zq_[kMaxZombies];
     uint32_t nZombies_;
 
-    uint64_t visUsed_ = 0, hiUsed_ = 0, gttUsed_ = 0, hostUsed_ = 0, umaUsed_ = 0;
+    uint64_t visUsed_ = 0, hiUsed_ = 0, gttUsed_ = 0, hostUsed_ = 0, umaUsed_ = 0, sharedUsed_ = 0;
+    uint32_t sharedBos_ = 0;
     uint64_t lastSeq_ = 0;
 };
 

@@ -29,6 +29,7 @@
 #include "../core/pm_gate.h"
 #include "../core/mm/uma_pool.h"
 #include "../core/mm/s4_save_restore.h"
+#include "../core/mm/surface_share.h"
 #include "../core/mm/wired_budget.h"
 #include "PhxV2Tables.h"
 
@@ -92,6 +93,18 @@ public:
     phx::mm::UmaPool     &uma()    { return uma_; }
     phx::mm::BoCounters  &boCounters() { return boCounters_; }
     phx::mm::PmGate      &pmGate() { return pmGate_; }
+    phx::mm::SurfaceShare &surfaceShare() { return share_; }
+
+    // ---- surface sharing (selector 23): the ONLY place an IOSurface id becomes authority --------------------
+    // The calling task's own IOSurface reference is looked up through IOSurfaceRoot (lookupSurface(id, task)),
+    // exactly as PhxAccel's nvrm-accel.cpp does; a bare id from any other task resolves to nothing. surfaceBacking
+    // additionally verifies the client's layout against the surface's own geometry and returns a phx_os_mem over
+    // the plane window (owned by the SurfaceShare entry once exported). surfaceAuthorize is the check-only form
+    // used by import/arm/present; offset/length 0 skips the range check.
+    phx::Status surfaceBacking(task_t task, uint32_t surfaceID, const phx::mm::SurfaceLayout &layout,
+                               phx_os_mem **memOut);
+    phx::Status surfaceAuthorize(task_t task, uint32_t surfaceID, uint32_t plane, uint64_t offset, uint64_t length);
+    void surfaceTick();     // moves the registry epoch when the scheduler generation changes
     phx::mm::GpuMapper   *mapper() { return &gpuMapper_; }
     phx::vm::VmidLender  &lender() { return lender_; }
     phx::sched::Scheduler &sched() { return sched_; }
@@ -196,6 +209,7 @@ private:
     UInt32        publishedStartup_ = 0; // under stateLock_: the last value written to the registry
     volatile UInt32 claimed_ = 0;        // 1 after claimAccel registered the accelerator match (once per boot)
     volatile SInt32 sessionOpen_ = 0;
+    uint32_t      shareGen_ = 0;         // the scheduler generation the surface registry's epoch matches (PM tick)
     volatile SInt32 softResets_ = 0;
     volatile SInt32 umaAliasMatched_ = 0;
     volatile UInt32 umaAliasSame_ = 0, umaAliasTotal_ = 0, umaAliasNonZero_ = 0;
@@ -218,6 +232,8 @@ private:
     phx::mm::BoCounters     boCounters_{};
     phx::mm::S4SaveRestore  s4_;
     phx::mm::PmGate         pmGate_;
+    // Device-wide: every client's BoTable shares share_, so two clients map the same entry.
+    phx::mm::SurfaceShare   share_;
     phx::ip::Device         ipDev_;
     phx::telemetry::PhxTelemetryTracker telemetry_;
 

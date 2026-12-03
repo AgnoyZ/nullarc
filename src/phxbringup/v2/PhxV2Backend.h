@@ -19,6 +19,10 @@ void phx_os_iokit_attach(phx_os_ctx *c, volatile uint32_t *mmio, uint64_t dwords
 void phx_os_iokit_set_ring(phx_os_ctx *c, volatile uint32_t *ringBase);
 // clientMemoryForType: the descriptor behind a BO, retained for the caller (NULL when the kind has none).
 IOMemoryDescriptor *phx_os_iokit_mem_descriptor(phx_os_ctx *c, phx_os_mem *m);
+// Surface sharing (selector 23): a page-aligned window of an in-kernel descriptor the shell obtained from an
+// IOSurface it authorized under the calling task. The subrange retains the parent; free() releases the chain.
+int phx_os_iokit_mem_from_descriptor(phx_os_ctx *c, IOMemoryDescriptor *md, uint64_t offset, uint64_t bytes,
+                                     phx_os_mem **out);
 // write-combining windows over a physical range (the UMA pool's zeroing / S4 copies).
 void *phx_os_iokit_wc_map(phx_os_ctx *c, uint64_t phys, uint64_t bytes, IOMemoryMap **mapOut);
 void phx_os_iokit_wc_unmap(phx_os_ctx *c, IOMemoryMap *map);

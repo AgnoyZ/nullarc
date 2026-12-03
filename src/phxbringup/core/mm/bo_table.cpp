@@ -42,9 +42,9 @@ BoTable::BoTable() : freeCount_(kMaxBos - 1), liveBos_(0), liveMaps_(0), nZombie
 }
 
 Status BoTable::init(phx_os_ctx *os, uint64_t ownerId, WiredBudget *budget, UmaPool *uma, GpuMapper *gpu, uint32_t vmid,
-                     const Budgets &budgets, BoCounters *counters) {
+                     const Budgets &budgets, BoCounters *counters, SurfaceShare *share) {
     os_ = os; ownerId_ = ownerId; budget_ = budget; uma_ = uma; gpu_ = gpu; vmid_ = vmid; budgets_ = budgets;
-    counters_ = counters;
+    counters_ = counters; share_ = share;
     lock_ = phx_os_mutex_alloc(os, "phx_client", PHX_OS_RANK_CLIENT);
     return lock_ ? Status::Ok : Status::NoMemory;
 }
@@ -238,11 +238,36 @@ Status BoTable::importHost(uint64_t userVa, uint64_t bytes, void *task, BoHandle
     return Status::Ok;
 }
 
+// ---- shared backing (cross-process IOSurface plane) ------------------------------------------------------
+// The reference was obtained by SurfaceShare::exportBacking/importBacking and is transferred here. A failure
+// leaves it with the caller, which must release it.
+Status BoTable::createShared(SharedRef ref, phx_os_mem *mem, uint64_t bytes, BoHandle *out) {
+    if (!share_ || !ref.valid() || !mem || !bytes || !out) return Status::BadArgument;
+    lock();
+    reapLocked(false);
+    const uint32_t h = takeFreeSlotLocked();
+    if (h >= kMaxBos) {
+        unlock();
+        return Status::NoResources;
+    }
+    Bo &b = bos_[h];
+    b = Bo{};
+    b.backing = Backing::Shared; b.gen = gen_[h]; b.size = bytes; b.domain = 2; b.bits = 0;
+    b.mem = mem; b.share = ref;
+    liveBos_++; sharedBos_++; sharedUsed_ += bytes;
+    *out = makeHandle(h, b.gen);
+    unlock();
+    return Status::Ok;
+}
+
 // ---- release helpers ------------------------------------------------------------------------------------
 // NO lock held: frees memory / returns a UMA slot (umaFree may wait for the GPU).
 void BoTable::releaseBacking(Bo &b) {
     if (b.backing == Backing::Uma) {
         if (uma_) uma_->free(b.uma.ownerId, b.uma.slot, b.uma.serial, 0);
+    } else if (b.backing == Backing::Shared) {
+        // NOT phx_os_mem_free: the SurfaceShare entry owns the one backing. Dropping the last reference frees it.
+        if (share_) share_->release(b.share, 0);
     } else if (b.backing != Backing::None) {
         phx_os_mem_free(os_, b.mem);     // the backend completes a host import before releasing it
         if (budget_) budget_->uncharge(b.size);
@@ -289,6 +314,10 @@ Status BoTable::free(uint32_t userspaceHandle, uint64_t lastSeq) {
         return Status::Ok;
     }
     if (b->backing == Backing::Host) hostUsed_ -= b->size;
+    else if (b->backing == Backing::Shared) {
+        sharedUsed_ = sharedUsed_ >= b->size ? sharedUsed_ - b->size : 0;
+        if (sharedBos_) sharedBos_--;
+    }
     else if (b->domain == 2) gttUsed_ -= b->size;
     else if (b->bits & kPlacedHiPool) hiUsed_ -= b->size;
     else visUsed_ -= b->size;
@@ -392,7 +421,9 @@ Stats BoTable::stats() { lock(); Stats s = statsLocked(); unlock(); return s; }
 Stats BoTable::statsLocked() const {
     Stats s;
     s.visUsed = visUsed_; s.hiUsed = hiUsed_; s.gttUsed = gttUsed_; s.hostUsed = hostUsed_; s.umaUsed = umaUsed_;
+    s.sharedUsed = sharedUsed_;
     s.liveBos = liveBos_; s.liveMaps = liveMaps_; s.zombies = nZombies_; s.freeSlots = freeCount_;
+    s.sharedBos = sharedBos_;
     return s;
 }
 

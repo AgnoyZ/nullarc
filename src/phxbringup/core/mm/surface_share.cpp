@@ -1,0 +1,350 @@
+// SPDX-License-Identifier: MIT
+// surface_share.cpp — the registry of surface_share.h. Pure C++17 over os_iface.h: no OS service besides the
+// contract's mutex and phx_os_mem_free, no libc, no STL, fixed capacity.
+//
+// The authorization split is the important one to keep in mind while reading:
+//   * the SHELL decides whether a calling task may name a surface at all (IOSurfaceRoot::lookupSurface under
+//     that task). Nothing here can grant that, and nothing here accepts a raw id as proof.
+//   * this registry decides whether a *cookie* is intact, current, names the same plane, and is not revoked,
+//     and it owns the one backing all holders share. The cookie is bound to the device epoch and to the slot
+//     generation, so a reset (invalidate) or a slot reuse makes every old cookie stale rather than aliasing a
+//     new occupant.
+#include "mm/surface_share.h"
+
+namespace phx {
+namespace mm {
+
+namespace {
+inline uint32_t mix32(uint32_t x) {
+    x ^= x >> 16;
+    x *= 0x7feb352du;
+    x ^= x >> 15;
+    x *= 0x846ca68bu;
+    x ^= x >> 16;
+    return x;
+}
+inline uint32_t genMask() { return (1u << kShareGenBits) - 1u; }
+inline uint32_t slotMask() { return (1u << kShareSlotBits) - 1u; }
+} // namespace
+
+// ---- the pure layout contract ---------------------------------------------------------------------------------
+LayoutError validateLayout(const SurfaceLayout &l) {
+    if (l.plane >= kSharePlaneMax) return LayoutError::BadPlane;
+    const uint32_t bpp = bytesPerPixel(static_cast<PixelFormat>(l.format));
+    if (!bpp) return LayoutError::BadFormat;
+    if (l.width == 0 || l.height == 0 || l.width > 16384 || l.height > 16384) return LayoutError::BadDims;
+    const uint64_t minPitch = static_cast<uint64_t>(l.width) * bpp;
+    if (l.pitch == 0 || (l.pitch % kSharePitchAlign) != 0 || static_cast<uint64_t>(l.pitch) < minPitch ||
+        l.pitch > (1u << 20))
+        return LayoutError::BadPitch;
+    if ((l.offset % kSharePageAlign) != 0) return LayoutError::BadOffset;
+    if (l.length == 0 || (l.length % kSharePageAlign) != 0) return LayoutError::BadLength;
+    // offset + length must stay inside one bounded plane window and must not wrap.
+    if (l.offset > kShareMaxBytes || l.length > kShareMaxBytes || l.offset + l.length < l.offset ||
+        l.offset + l.length > kShareMaxBytes)
+        return LayoutError::Overflow;
+    const uint64_t rows = static_cast<uint64_t>(l.pitch) * l.height;
+    if (l.length < rows) return LayoutError::BadLength;
+    return LayoutError::None;
+}
+
+bool layoutEqual(const SurfaceLayout &a, const SurfaceLayout &b) {
+    return a.offset == b.offset && a.length == b.length && a.pitch == b.pitch && a.width == b.width &&
+           a.height == b.height && a.format == b.format && a.plane == b.plane;
+}
+
+// ---- lifecycle ------------------------------------------------------------------------------------------------
+Status SurfaceShare::init(phx_os_ctx *os, phx_os_mutex *lock, uint64_t deviceId) {
+    if (!os) return Status::BadArgument;
+    if (lock_) { os_ = os; return Status::Ok; }   // already initialised
+    os_ = os;
+    lock_ = lock;
+    ownsLock_ = false;
+    if (!lock_) {
+        lock_ = phx_os_mutex_alloc(os, "phx_surface_share", PHX_OS_RANK_NONE);
+        if (!lock_) return Status::NoMemory;
+        ownsLock_ = true;
+    }
+    secret32_ = mix32(static_cast<uint32_t>(deviceId) ^ 0x50485353u /* 'PHSS' */);
+    if (!secret32_) secret32_ = 97531u;   // mix32 is not zero-biased, but keep the check total
+    epoch_ = 1;
+    return Status::Ok;
+}
+
+void SurfaceShare::destroy() {
+    if (lock_ && ownsLock_) phx_os_mutex_free(lock_);
+    lock_ = nullptr;
+    ownsLock_ = false;
+    usedCount_ = 0;
+    for (uint32_t i = 0; i < kShareMaxEntries; i++) e_[i] = Entry{};
+}
+
+// ---- slot / cookie helpers ------------------------------------------------------------------------------------
+SurfaceShare::Entry *SurfaceShare::findLiveLocked(uint32_t surfaceID, uint32_t plane) {
+    for (uint32_t i = 0; i < kShareMaxEntries; i++) {
+        Entry &e = e_[i];
+        if (e.used && !e.revoked && e.surfaceID == surfaceID && e.layout.plane == plane) return &e;
+    }
+    return nullptr;
+}
+const SurfaceShare::Entry *SurfaceShare::findLiveLocked(uint32_t surfaceID, uint32_t plane) const {
+    for (uint32_t i = 0; i < kShareMaxEntries; i++) {
+        const Entry &e = e_[i];
+        if (e.used && !e.revoked && e.surfaceID == surfaceID && e.layout.plane == plane) return &e;
+    }
+    return nullptr;
+}
+
+SurfaceShare::Entry *SurfaceShare::entryOfLocked(SharedRef ref) {
+    if (!ref.valid()) return nullptr;
+    const uint32_t slot = ref.slot();
+    if (slot >= kShareMaxEntries) return nullptr;
+    Entry &e = e_[slot];
+    if (!e.used || e.gen != ref.gen()) return nullptr;
+    return &e;
+}
+
+uint32_t SurfaceShare::takeSlotLocked() {
+    for (uint32_t i = 0; i < kShareMaxEntries; i++) {
+        if (e_[i].used) continue;
+        gen_[i] = (gen_[i] + 1) & genMask();
+        if (!gen_[i]) gen_[i] = 1;
+        return i;
+    }
+    return kShareMaxEntries;
+}
+
+uint64_t SurfaceShare::cookieForLocked(uint32_t slot, uint32_t gen) const {
+    const uint32_t hi = ((gen & genMask()) << kShareSlotBits) | (slot & slotMask());
+    const uint32_t epochMix = static_cast<uint32_t>(epoch_ * 0x9E3779B1ull);
+    const uint32_t chk = mix32(hi ^ epochMix ^ secret32_);
+    return (static_cast<uint64_t>(hi) << 32) | chk;
+}
+
+bool SurfaceShare::parseCookieLocked(uint64_t cookie, uint32_t *slot, uint32_t *gen) const {
+    const uint32_t hi = static_cast<uint32_t>(cookie >> 32);
+    const uint32_t chk = static_cast<uint32_t>(cookie);
+    const uint32_t s = hi & slotMask();
+    const uint32_t g = (hi >> kShareSlotBits) & genMask();
+    if (s >= kShareMaxEntries || g == 0) return false;
+    const uint32_t epochMix = static_cast<uint32_t>(epoch_ * 0x9E3779B1ull);
+    if (chk != mix32(hi ^ epochMix ^ secret32_)) return false;
+    if (slot) *slot = s;
+    if (gen) *gen = g;
+    return true;
+}
+
+bool SurfaceShare::cookieValid(uint64_t cookie, uint32_t *slot, uint32_t *gen) const {
+    if (!lock_) return false;
+    phx_os_mutex_lock(lock_);
+    const bool ok = parseCookieLocked(cookie, slot, gen);
+    phx_os_mutex_unlock(lock_);
+    return ok;
+}
+
+// ---- export --------------------------------------------------------------------------------------------------
+Status SurfaceShare::exportBacking(uint32_t surfaceID, const SurfaceLayout &layout, phx_os_mem *mem, uint32_t perm,
+                                   int32_t exporterPid, SharedRef *out, uint64_t *cookieOut) {
+    if (!lock_ || !mem || !out || !cookieOut) return Status::NotReady;
+    if (surfaceID == 0) return Status::BadArgument;
+    if (perm == 0 || (perm & ~static_cast<uint32_t>(ShareRead | ShareWrite)) != 0) return Status::BadArgument;
+    if (validateLayout(layout) != LayoutError::None) {
+        phx_os_mutex_lock(lock_);
+        st_.refusedLayout++;
+        phx_os_mutex_unlock(lock_);
+        return Status::BadArgument;
+    }
+
+    phx_os_mem *doomed = nullptr;   // a redundant object the join made unnecessary
+    SharedRef ref{};
+    uint64_t cookie = 0;
+    phx_os_mutex_lock(lock_);
+    Entry *e = findLiveLocked(surfaceID, layout.plane);
+    if (e) {
+        if (!layoutEqual(e->layout, layout)) {
+            st_.refusedLayout++;
+            phx_os_mutex_unlock(lock_);
+            return Status::BadArgument;
+        }
+        if (e->refs >= kShareMaxRefs) {
+            st_.refusedFull++;
+            phx_os_mutex_unlock(lock_);
+            return Status::NoResources;
+        }
+        if (mem != e->mem) doomed = mem;
+        e->refs++;
+        const uint32_t slot = static_cast<uint32_t>(e - e_);
+        ref = makeSharedRef(slot, e->gen);
+        cookie = cookieForLocked(slot, e->gen);
+        st_.exported++;
+        st_.refs++;
+    } else {
+        const uint32_t slot = takeSlotLocked();
+        if (slot >= kShareMaxEntries) {
+            st_.refusedFull++;
+            phx_os_mutex_unlock(lock_);
+            return Status::NoResources;
+        }
+        Entry &n = e_[slot];
+        n = Entry{};
+        n.used = true;
+        n.gen = gen_[slot];
+        n.surfaceID = surfaceID;
+        n.layout = layout;
+        n.mem = mem;
+        n.perm = perm;
+        n.exporterPid = exporterPid;
+        n.refs = 1;
+        n.serial = ++serial_;
+        usedCount_++;
+        ref = makeSharedRef(slot, n.gen);
+        cookie = cookieForLocked(slot, n.gen);
+        st_.live++;
+        st_.refs++;
+        st_.exported++;
+    }
+    phx_os_mutex_unlock(lock_);
+
+    if (doomed) phx_os_mem_free(os_, doomed);   // outside the lock: may block
+    *out = ref;
+    *cookieOut = cookie;
+    return Status::Ok;
+}
+
+// ---- import --------------------------------------------------------------------------------------------------
+Status SurfaceShare::importBacking(uint64_t cookie, uint32_t surfaceID, uint32_t plane, uint32_t wantPerm,
+                                   int32_t importerPid, SharedRef *out, phx_os_mem **memOut,
+                                   SurfaceLayout *layoutOut) {
+    (void)importerPid;
+    if (!lock_ || !out || !memOut || !layoutOut) return Status::NotReady;
+    if (wantPerm == 0 || (wantPerm & ~static_cast<uint32_t>(ShareRead | ShareWrite)) != 0) return Status::BadArgument;
+
+    phx_os_mutex_lock(lock_);
+    uint32_t slot = 0, gen = 0;
+    if (!parseCookieLocked(cookie, &slot, &gen)) {
+        st_.refusedStale++;
+        phx_os_mutex_unlock(lock_);
+        return Status::StaleHandle;
+    }
+    Entry &e = e_[slot];
+    if (!e.used || e.gen != gen || e.revoked) {
+        st_.refusedStale++;
+        phx_os_mutex_unlock(lock_);
+        return Status::StaleHandle;
+    }
+    if (e.surfaceID != surfaceID || e.layout.plane != plane) {
+        phx_os_mutex_unlock(lock_);
+        return Status::BadArgument;
+    }
+    if ((wantPerm & ~e.perm) != 0) {
+        st_.refusedPerm++;
+        phx_os_mutex_unlock(lock_);
+        return Status::BadArgument;
+    }
+    if (e.refs >= kShareMaxRefs) {
+        st_.refusedFull++;
+        phx_os_mutex_unlock(lock_);
+        return Status::NoResources;
+    }
+    e.refs++;
+    e.importers++;
+    st_.refs++;
+    st_.imported++;
+    st_.importers++;
+    *out = makeSharedRef(slot, gen);
+    *memOut = e.mem;
+    *layoutOut = e.layout;
+    phx_os_mutex_unlock(lock_);
+    return Status::Ok;
+}
+
+// ---- release -------------------------------------------------------------------------------------------------
+Status SurfaceShare::release(SharedRef ref, int32_t pid) {
+    (void)pid;
+    if (!lock_) return Status::NotReady;
+    phx_os_mem *doomed = nullptr;
+    phx_os_mutex_lock(lock_);
+    Entry *e = entryOfLocked(ref);
+    if (!e || e->refs == 0) {
+        st_.refusedStale++;
+        phx_os_mutex_unlock(lock_);
+        return Status::StaleHandle;
+    }
+    e->refs--;
+    st_.refs--;
+    st_.released++;
+    if (e->refs == 0) {
+        doomed = e->mem;
+        const uint32_t slot = static_cast<uint32_t>(e - e_);
+        if (!e->revoked) st_.live--;
+        else st_.revoked--;
+        *e = Entry{};
+        gen_[slot] = (gen_[slot] + 1) & genMask();
+        if (!gen_[slot]) gen_[slot] = 1;
+        if (usedCount_) usedCount_--;
+        st_.freed++;
+    }
+    phx_os_mutex_unlock(lock_);
+    if (doomed) phx_os_mem_free(os_, doomed);   // outside the lock: may block (unprepare)
+    return Status::Ok;
+}
+
+// ---- generation change ---------------------------------------------------------------------------------------
+Status SurfaceShare::invalidate(uint64_t newEpoch) {
+    if (!lock_) return Status::NotReady;
+    if (newEpoch <= epoch_) return Status::BadArgument;
+    phx_os_mutex_lock(lock_);
+    epoch_ = newEpoch;
+    uint32_t revoked = 0;
+    for (uint32_t i = 0; i < kShareMaxEntries; i++) {
+        Entry &e = e_[i];
+        if (!e.used) continue;
+        e.revoked = true;
+        revoked++;
+    }
+    st_.live = 0;
+    st_.revoked = revoked;
+    // Cookies minted under the old epoch no longer parse, so every issuer must re-export after this point.
+    phx_os_mutex_unlock(lock_);
+    return Status::Ok;
+}
+
+// ---- lookup / stats ------------------------------------------------------------------------------------------
+bool SurfaceShare::lookup(uint32_t surfaceID, uint32_t plane, SharedRef *out, SurfaceLayout *layoutOut,
+                          uint32_t *permOut, ShareState *stateOut) const {
+    if (!lock_) return false;
+    phx_os_mutex_lock(lock_);
+    const Entry *live = findLiveLocked(surfaceID, plane);
+    const Entry *anyRevoked = nullptr;
+    if (!live) {
+        for (uint32_t i = 0; i < kShareMaxEntries; i++) {
+            const Entry &e = e_[i];
+            if (e.used && e.revoked && e.surfaceID == surfaceID && e.layout.plane == plane) { anyRevoked = &e; break; }
+        }
+    }
+    bool ok = false;
+    if (live) {
+        if (out) *out = makeSharedRef(static_cast<uint32_t>(live - e_), live->gen);
+        if (layoutOut) *layoutOut = live->layout;
+        if (permOut) *permOut = live->perm;
+        if (stateOut) *stateOut = ShareState::Live;
+        ok = true;
+    } else if (anyRevoked) {
+        if (stateOut) *stateOut = ShareState::Revoked;
+    } else if (stateOut) {
+        *stateOut = ShareState::Empty;
+    }
+    phx_os_mutex_unlock(lock_);
+    return ok;
+}
+
+ShareStats SurfaceShare::stats() const {
+    if (!lock_) return ShareStats{};
+    phx_os_mutex_lock(lock_);
+    const ShareStats s = st_;
+    phx_os_mutex_unlock(lock_);
+    return s;
+}
+
+} // namespace mm
+} // namespace phx
