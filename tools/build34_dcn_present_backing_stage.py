@@ -4,7 +4,9 @@ import hashlib
 
 
 ACCEL = "src/phxaccel/accel/nvrm-accel.cpp"
-ACCEL_SHA256 = "fd026f6effcf42a957c28582510c52f12107efefcd3d94af545451a52d739ffc"
+# The accelerator grew the selector-23 resolve/present handoff after this observation was pinned; the anchors this
+# stage rewrites are unchanged, so the staged copy still observes the same build34 descriptor.
+ACCEL_SHA256 = "c4168536cba6f51d98737d7b0d16d3ebfe695a4a44f513ec5f2e634f05d85900"
 
 
 def stage(accelerator):

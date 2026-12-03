@@ -116,6 +116,23 @@ authorized IOSurface backing
   verified plan or no pin it refuses (`phxfb_zc_scaled_refused`) so the caller
   keeps its accurate fallback. Nothing on this path CPU-scales a frame, and
   native 2560x1600 is unchanged.
+- **One production entry: `phx::dcnzc::scaledHandoff`.** #29 installs it at
+  `start()` (only with `phxfb-hidpitrial=1` and a verified scaler path) and
+  removes its own `phxHiDpiFrameV1` producer entry; the two branches converge
+  here and nowhere else.
+- **Pin lifetime after acceptance.** When `handoff()` returns true, the pin is
+  recorded as `(lease -> head)` in a 4-entry ring. A later accepted handoff is
+  a *newer frame's own latch*, so it releases every older scaled lease; a
+  confirmed HOME releases the rest. #29 never names a head — it calls
+  `phx::dcnzc::scaledRelease(lease)` (one argument) and the ring answers the
+  head. Never on a timeout, a failed latch or `kTxHomeFailed`: those keep the
+  pin, and a kept pin is a leak, which is safe.
+- **NullMoth P0 drop classification, counted separately.** A frame is dropped
+  under one of `phxfb_zc_drop_no_head`, `_asleep`, `_format`, `_geometry`,
+  `_latch_timeout`. A dark panel or an absent head is a display state, not a
+  bad frame, so it never inflates the fallback or latch-timeout totals that an
+  operator reads as a scaling failure. Frame drops on a dark panel still take
+  HOME, so display sleep cannot leave a slot frame on the pipe into wake.
 - Still not wired: #29 has not yet installed `scaledHandoff` (its transaction
   lands on its own branch), so until it does every scaled frame is refused
   here, which is the correct fail-closed state.
@@ -156,8 +173,13 @@ and re-hashes both built bundles. Offline; it writes only under `build/`.
   backing's own bytes, then proves every DCN page-table entry built from the
   registry's page list resolves into those same bytes (not a same-sized copy),
   that the ticket must be retired before any page is read, that a different
-  backing with the same surface id and geometry is refused by generation, and
-  that 1440x900 as a backing is refused entirely (no plan, not the generated
+  backing with the same surface id and geometry is refused by generation, that
+  the lease ring resolves a release to the head it was pinned for exactly once
+  (a second release is a no-op, a newer latch supersedes the older leases and
+  keeps the new one, and a full ring keeps rather than evicts), and that the
+  P0 drop classification ranks no-head/dark over format/geometry and never
+  merges a latch timeout with them. It also proves that 1440x900 as a backing
+  is refused entirely (no plan, not the generated
   layout) rather than reaching a CPU scale.
 
 Not run: any GPU/VCN/DCN execution, a real panel flip, a real two-process

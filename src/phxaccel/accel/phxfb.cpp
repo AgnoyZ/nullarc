@@ -56,6 +56,16 @@ static SInt64 gZcLeaseAcquired, gZcLeaseRefused, gZcPageMismatch, gZcLeaseReleas
 static SInt64 gZcScaledHanded, gZcScaledRefused;
 // The scaled transaction (#29) installs phx::dcnzc::scaledHandoff; this file only decides whether it may be called.
 inline phx::dcnzc::ScaledHandoffFn zcScaledHandoffFn() { return phx::dcnzc::scaledHandoff; }
+// NullMoth P0: why a frame was not programmed. These are SEPARATE from the fallback counter on purpose -- a dark
+// panel, an unsupported format, a bad geometry and a latch that never came are different faults, and folding them
+// together is what hides a broken scaler behind a sleeping display.
+static SInt64 gZcDropNoHead, gZcDropAsleep, gZcDropFormat, gZcDropGeometry, gZcDropLatchTimeout;
+// A scaled release #29 asked for while the frame path held the lock (it was called from inside handoff()). The
+// lease stays in the ring; a later confirmed HOME releases it. Counted so a deferred release is visible.
+static SInt64 gZcScaledReleaseDeferred;
+// The scaled leases this framebuffer handed to #29, with the head each was pinned for. #29 never names a head;
+// this ring is how a release (HOME, or a newer frame's own confirmed latch) reaches the right one.
+static void zcScaledReleaseThunk(uint64_t lease);
 static int gZcLastStatus = 0;
 static unsigned int gZcLastFmt = 0;
 int gPhxHwCursor = 0;
@@ -83,6 +93,15 @@ SYSCTL_QUAD(_debug, OID_AUTO, phxfb_zc_page_mismatch, CTLFLAG_RD | CTLFLAG_LOCKE
 SYSCTL_QUAD(_debug, OID_AUTO, phxfb_zc_lease_released, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcLeaseReleased, "backing pins released after a confirmed latch or HOME");
 SYSCTL_QUAD(_debug, OID_AUTO, phxfb_zc_scaled_handed, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcScaledHanded, "scaled HiDPI frames handed to the DSCL transaction with verified pages");
 SYSCTL_QUAD(_debug, OID_AUTO, phxfb_zc_scaled_refused, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcScaledRefused, "scaled HiDPI frames refused (no plan, no pin, no page identity): existing accurate fallback");
+// NullMoth P0 drop accounting, one counter per reason: no head, display asleep, unsupported format, bad geometry,
+// and a latch timeout. A latch timeout is deliberately NOT merged into the fallback total: the frame reached the
+// pipe and did not confirm, which is a different fault from a frame the display never programmed.
+SYSCTL_QUAD(_debug, OID_AUTO, phxfb_zc_drop_no_head, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcDropNoHead, "frames dropped because the head is not present");
+SYSCTL_QUAD(_debug, OID_AUTO, phxfb_zc_drop_asleep, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcDropAsleep, "frames dropped because the display is asleep (dark, not an error)");
+SYSCTL_QUAD(_debug, OID_AUTO, phxfb_zc_drop_format, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcDropFormat, "frames dropped for an unscannable pixel format");
+SYSCTL_QUAD(_debug, OID_AUTO, phxfb_zc_drop_geometry, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcDropGeometry, "frames dropped for a geometry that is not this mode's");
+SYSCTL_QUAD(_debug, OID_AUTO, phxfb_zc_drop_latch_timeout, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcDropLatchTimeout, "frames programmed whose own latch never confirmed (counted separately from fallbacks)");
+SYSCTL_QUAD(_debug, OID_AUTO, phxfb_zc_scaled_release_deferred, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcScaledReleaseDeferred, "scaled lease releases deferred because the frame path held the lock; a confirmed HOME releases them");
 SYSCTL_INT(_debug, OID_AUTO, phxfb_zc_last_status, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcLastStatus, 0, "last zero-copy flip status");
 SYSCTL_UINT(_debug, OID_AUTO, phxfb_zc_last_fmt, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcLastFmt, 0, "last zero-copy request pixelFormat");
 SYSCTL_PROC(_debug, OID_AUTO, phxfb_hwcursor, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0,
@@ -132,6 +151,12 @@ static struct sysctl_oid *const kFbOids[] = { &sysctl__debug_phxfb_alias, &sysct
                                               &sysctl__debug_phxfb_zc_lease_released,
                                               &sysctl__debug_phxfb_zc_scaled_handed,
                                               &sysctl__debug_phxfb_zc_scaled_refused,
+                                              &sysctl__debug_phxfb_zc_drop_no_head,
+                                              &sysctl__debug_phxfb_zc_drop_asleep,
+                                              &sysctl__debug_phxfb_zc_drop_format,
+                                              &sysctl__debug_phxfb_zc_drop_geometry,
+                                              &sysctl__debug_phxfb_zc_drop_latch_timeout,
+                                              &sysctl__debug_phxfb_zc_scaled_release_deferred,
                                               &sysctl__debug_phxfb_zc_last_status, &sysctl__debug_phxfb_zc_last_fmt,
                                               &sysctl__debug_phxfb_hwcursor, &sysctl__debug_phxfb_hwcur_images,
                                               &sysctl__debug_phxfb_hwcur_moves, &sysctl__debug_phxfb_hwcur_errors,
@@ -219,6 +244,9 @@ class PhxAMDFB : public IOFramebuffer {
     // (confirmed) is the other safe point: after it, no slot frame is scanned and every pin is released.
     uint64_t fZcFrontLease = 0;
     uint32_t fZcFrontLeaseHead = 0;
+    // Scaled leases accepted by #29, each with the head it is pinned for. The transaction never names a head; this
+    // ring is how a release reaches the right one. Guarded by fZcLock (the thunk takes it).
+    phx::dcnzc::LeaseRing fZcScaledLeases;
     // Pins whose frame was displaced without a confirmed latch. They are not released on trust; a confirmed HOME
     // is what proves the pipe no longer reads them.
     static constexpr uint32_t kZcOrphanLeases = 8;
@@ -687,6 +715,8 @@ class PhxAMDFB : public IOFramebuffer {
             fZcOrphanLease[i] = 0;
             fZcOrphanHead[i] = 0;
         }
+        // A confirmed HOME also proves the pipe has left every scaled frame this framebuffer handed to #29.
+        fZcScaledLeases.supersede(0, [this](uint64_t lease, uint32_t head) { zcReleasePin(lease, head); });
     }
 
     // Ask PhxBringup for the canonical registry backing of the IOSurface this transaction selected: every physical
@@ -809,6 +839,13 @@ class PhxAMDFB : public IOFramebuffer {
             gZcLastStatus = request->status;
             return kIOReturnUnsupported;
         }
+        // Accepted. The transaction owns the frame now, but NOT the pin's address: remember (lease -> head) so a
+        // later release reaches the right head, and release every older scaled lease now. A successful handoff
+        // means the transaction latched a newer frame, which is the one release point the contract allows besides
+        // HOME; the frame it replaced is no longer scanned. A pin the ring could not record is kept (leak-safe) and
+        // counted, never guessed.
+        if (!fZcScaledLeases.add(lease, request->head)) OSAddAtomic64(1, &gZcScaledRefused);
+        fZcScaledLeases.supersede(lease, [this](uint64_t old, uint32_t head) { zcReleasePin(old, head); });
         OSAddAtomic64(1, &gZcScaledHanded);
         request->status = kOk;
         gZcLastStatus = request->status;
@@ -1082,6 +1119,26 @@ class PhxAMDFB : public IOFramebuffer {
         return result;
     }
 
+    // The one release channel #29 calls (installed as phx::dcnzc::scaledRelease at start). It names a lease, never a
+    // head; the ring records which head that lease was pinned for. A lease the ring does not hold was already
+    // retired (HOME or a newer latch), so this is a no-op rather than a second release.
+    void zcReleaseScaledLease(uint64_t lease) {
+        if (!lease || !fZcLock) return;
+        // The thunk is reachable from inside handoff(), where fZcLock is already held and IOLockLock is not
+        // recursive. A failed try-lock therefore leaves the lease in the ring (a later confirmed HOME releases it)
+        // instead of deadlocking or releasing under a pipe we cannot prove has moved on.
+        if (!IOLockTryLock(fZcLock)) { OSAddAtomic64(1, &gZcScaledReleaseDeferred); return; }
+        uint32_t head = 0;
+        if (fZcScaledLeases.take(lease, &head)) zcReleasePin(lease, head);
+        IOLockUnlock(fZcLock);
+    }
+
+public:
+    // Installed as phx::dcnzc::scaledRelease. A plain function pointer carries no instance, so the process-wide
+    // framebuffer is the one that owns the ring; after stop() the pointer is cleared before the instance dies.
+    void releaseScaledLease(uint64_t lease) { zcReleaseScaledLease(lease); }
+
+private:
     bool zcArm() {
         if (fZcArmed) return true;
         using namespace phx::dcnzc;
@@ -1272,6 +1329,25 @@ class PhxAMDFB : public IOFramebuffer {
         if (!fZcLock) return kIOReturnNotReady;
         IOLockLock(fZcLock);
         zcConfirmPresentedLocked();   // a frame programmed last call may have latched since
+        // NullMoth P0: a head that is not present, or a panel that is asleep, is not a bad frame. Classify it before
+        // any register work and drop it under its own counter, so a dark display never inflates the fallback or
+        // latch-timeout totals an operator reads as a scaling failure.
+        if (request && request->version == PHX_FB_ABI_ZEROCOPY_VERSION) {
+            const phx::dcnzc::DropReason why = phx::dcnzc::classifyRefusal(
+                headPresent(), displayAsleep(), true, true, false);
+            if (why == phx::dcnzc::DropReason::NoHead || why == phx::dcnzc::DropReason::DisplayAsleep) {
+                OSAddAtomic64(1, why == phx::dcnzc::DropReason::NoHead ? &gZcDropNoHead : &gZcDropAsleep);
+                request->status = why == phx::dcnzc::DropReason::NoHead ? phx::dcnzc::kHwNotReady
+                                                                        : phx::dcnzc::kDisabled;
+                gZcLastStatus = request->status;
+                // A dark panel still gets HOME if the pipe is armed: the frame is not scanned out either way, and
+                // leaving a slot on the pipe through display sleep is what tore the wake frame before.
+                IOReturn result = (fZcArmed && why == phx::dcnzc::DropReason::DisplayAsleep) ? zcHomeLocked(false)
+                                                                                            : kIOReturnNotReady;
+                IOLockUnlock(fZcLock);
+                return result == kIOReturnSuccess ? kIOReturnNotReady : result;
+            }
+        }
         if (!gPhxZeroCopy || fZcTripped || fStopping || !request ||
             request->version != PHX_FB_ABI_ZEROCOPY_VERSION || !request->surface || !request->memoryDescriptor ||
             request->plane != 0 || request->head > 3) {
@@ -1299,8 +1375,11 @@ class PhxAMDFB : public IOFramebuffer {
                 return scaled;
             }
             uint32_t dummyDcnFmt = 0;
-            request->status = phx::dcnzc::dcnPixelFormatFor(request->pixelFormat, dummyDcnFmt) ?
-                phx::dcnzc::kGeometryMismatch : phx::dcnzc::kUnsupportedFormat;
+            const bool formatSupported = phx::dcnzc::dcnPixelFormatFor(request->pixelFormat, dummyDcnFmt);
+            request->status = formatSupported ? phx::dcnzc::kGeometryMismatch : phx::dcnzc::kUnsupportedFormat;
+            // Format and geometry are counted apart from a latch timeout and from each other: an operator reading
+            // these knows whether the compositor handed an unscannable pixel format or the wrong size.
+            OSAddAtomic64(1, formatSupported ? &gZcDropGeometry : &gZcDropFormat);
             gZcLastStatus = request->status;
             IOReturn home = zcHomeLocked(false);
             IOLockUnlock(fZcLock);
@@ -1414,6 +1493,9 @@ class PhxAMDFB : public IOFramebuffer {
             zcDropPendingLocked();
             if (!latched || !zcFlipTo(vmid, address, targetDcnFmt)) {
                 if (lease) zcRetainOrphanPin(lease, request->head);   // released only by a confirmed HOME
+                // A programmed frame whose own latch did not confirm is its OWN fault, counted separately from
+                // format/geometry and from the general fallback total.
+                OSAddAtomic64(1, &gZcDropLatchTimeout);
                 request->status = phx::dcnzc::kLockTimeout;
                 gZcLastStatus = request->status;
                 IOReturn home = zcHomeLocked(true);
@@ -1728,6 +1810,13 @@ public:
         }
         return any;
     }
+    // A head is "present" when this panel's raster was published and the framebuffer is still live; the zero-copy
+    // path has one head and the request already names it. A frame for any other head is not this display's to drop
+    // on, so it keeps the ordinary path.
+    bool headPresent() const { return fWidth && fHeight && fRowBytes && !fStopping; }
+    // Display sleep is a display state, not a fault: a dark panel drops frames under its own counter instead of
+    // reaching the latch-timeout or fallback totals. Set from both the display-power and system-power paths.
+    bool fDisplayAsleep = false;
     // Display sleep left the backlight lit over a black or torn frame (2026-10-25). Besides brightness 0, a connection
     // powered down goes dark and gets its level back on power-up; a brightness set while dark waits.
     bool fBlDark = false;
@@ -1737,6 +1826,9 @@ public:
         return backlightWrite(level);
     }
     void displayPower(bool on) {
+        // The display state is recorded even when there is no backlight to drive: the frame path classifies a dark
+        // panel under its own counter instead of reporting an unsupported frame or a latch timeout.
+        fDisplayAsleep = !on;
         if (!on) {
             curDisableImmediate();
             (void)zcHome(true);
@@ -1749,6 +1841,7 @@ public:
         PFBLOG("backlight: display power %s, level %u", on ? "on" : "off", fBlSaved);
     }
     bool backlightDark() const { return fBlDark; }
+    bool displayAsleep() const { return fDisplayAsleep; }
     // which calls reach the panel, newest first, as the registry property PhxTrace (the brightness slider moved and no
     // brightness parameter arrived, 2026-10-25); the log does not reach the unified log
     char fTrace[16][48] = {}; unsigned fTraceN = 0;
@@ -1857,6 +1950,9 @@ public:
     // power and connection answers as NullMoth's NMIntelFB/NVRMFB give them: acknowledge at once, never queue on the
     // controller thread (a base-class power change waited 45 s for an acknowledge and froze WindowServer restarts)
     IOReturn setPowerState(unsigned long ordinal, IOService *) override {
+        // System sleep is display sleep for the frame path: recorded before HOME, so a frame racing the transition
+        // is dropped under the asleep counter rather than as a latch failure.
+        fDisplayAsleep = ordinal == 0;
         if (ordinal == 0) {
             curDisableImmediate();
             (void)zcHome(true);
@@ -2162,6 +2258,15 @@ public:
 
 OSDefineMetaClassAndStructors(PhxAMDFB, IOFramebuffer)
 
+// The scaled transaction's release channel (phx::dcnzc::scaledRelease). A plain function pointer carries no
+// instance; the one published framebuffer owns the lease ring, and stop() clears the pointer before the instance
+// goes away. A lease the ring no longer holds was already retired by HOME or a newer frame's latch.
+static void zcScaledReleaseThunk(uint64_t lease)
+{
+    if (PhxAMDFB *fb = __atomic_load_n(&gPhxFbInstance, __ATOMIC_ACQUIRE))
+        fb->releaseScaledLease(lease);
+}
+
 // The panel's brightness as a display parameter. IOGraphics looks for parameter handlers under the framebuffer, and
 // takes a built-in TFT panel for a backlit one (AppleBacklightDisplay) only while a service named "backlight" exists.
 class PhxBacklight : public IODisplayParameterHandler {
@@ -2395,6 +2500,10 @@ bool PhxAMDFB::start(IOService *provider)
     phxHoldInit(this, kBootHoldSec);
     phxAgdcInstall();
     if (!gFbSysctl) { for (auto *o : kFbOids) sysctl_register_oid(o); gFbSysctl = true; }
+    // The scaled transaction's release channel: #29 calls it after HOME is confirmed, naming only the lease. The
+    // ring this framebuffer kept at handoff time names the head. Installed before the instance is published, so a
+    // producer can never see an accepted lease with no way to give it back.
+    phx::dcnzc::scaledRelease = &zcScaledReleaseThunk;
     __atomic_store_n(&gPhxFbInstance, this, __ATOMIC_RELEASE);
     PFBLOG("panel published: %ux%u row %u at 0x%llx (vbl timer %s)", fWidth, fHeight, fRowBytes,
            (unsigned long long)fBase, fVblTimer ? "running" : "MISSING");
@@ -2404,6 +2513,7 @@ bool PhxAMDFB::start(IOService *provider)
 void PhxAMDFB::stop(IOService *provider)
 {
     __atomic_store_n(&fStopping, true, __ATOMIC_RELEASE);
+    if (phx::dcnzc::scaledRelease == &zcScaledReleaseThunk) phx::dcnzc::scaledRelease = nullptr;
     __atomic_store_n(&gPhxFbInstance, nullptr, __ATOMIC_RELEASE);
     curDisableImmediate();
     const IOReturn zcHomeResult = zcHome(true);
