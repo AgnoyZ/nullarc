@@ -21,8 +21,16 @@ def main():
     allocation = source[source.index("    fVblWorkLoop = IOWorkLoop::workLoop();"):
                         source.index("    static IOPMPowerState states[2]")]
     stop = method(source, "void PhxAMDFB::stop(IOService *provider)")
-    drain = stop[stop.index("    __atomic_store_n(&fStopping"):
-                 stop.index("    if (gAliasSysctl)")]
+    # The drain under test is the VBL teardown only: the stop flag and the work-loop retire/release. stop() also
+    # tears down zero-copy, cursor, AGDC and the pool, which this harness does not model, so slicing to the next
+    # statement would pull in calls the doubles do not provide (and did, once zero-copy was added to stop()).
+    flagStart = stop.index("    __atomic_store_n(&fStopping")
+    flag = stop[flagStart:stop.index("\n", flagStart) + 1]
+    loop = stop[stop.index("    if (fVblWorkLoop) {"):
+                stop.index("    phxAgdcRemove();")]
+    agdc = stop[stop.index("    phxAgdcRemove();"):
+                stop.index("\n", stop.index("    phxAgdcRemove();")) + 1]
+    drain = flag + loop + agdc
     template = (ROOT / "tests/build34_vbl_scheduling.cpp").read_text()
     for marker, value in {
         "// ACTUAL_VBL_CALLBACK": method(source, "static void vblFire("),
