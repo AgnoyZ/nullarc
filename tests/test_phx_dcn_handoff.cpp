@@ -374,6 +374,75 @@ void testDropClassification() {
            DropReason::LatchTimeout != DropReason::None);
 }
 
+// A sleep/wake sequence, offline: a dark panel drops frames without a latch timeout, the frame on the pipe stays
+// retained across the sleep (nothing releases it while it may still be scanned), the first frame after wake is a
+// fresh generation, and the old pin is given back only when the replacement's latch confirms -- never on wake.
+void testFixtureSleepWakeSequence() {
+    phxdmltest::FakeCanonicalBacking backing;
+    phxdmltest::FakeCanonicalBacking::Layout layout;
+    layout.surfaceID = 0x9501;
+    layout.width = kHidpiBackingW;
+    layout.height = kHidpiBackingH;
+    layout.pitch = kHidpiPitchBytes;
+    layout.pixelFormat = kPixelFormatBgra;
+    layout.backingRef = 0x00ad0001u;
+    assert(backing.create(layout));
+
+    LeaseRing ring;
+    bool headPresent = true, asleep = false;
+    auto present = [&](uint64_t *leaseOut) {
+        const uint64_t seq = backing.submit(0x31);
+        backing.retireThrough(seq);
+        VerifiedBacking v;
+        assert(backing.acquire(layout, kFbW, kFbH, kFbPitch, true, &v));
+        if (classifyRefusal(headPresent, asleep, true, true, false) != DropReason::None) return false;
+        assert(checkHandoff(v, backing.retirements(), v.backingRef, v.seq, kFbW, kFbH, kFbPitch, true) ==
+               HandoffRefusal::None);
+        assert(ring.add(v.lease, 0));
+        ring.supersede(v.lease, [&](uint64_t old, uint32_t) { backing.release(old); });
+        if (leaseOut) *leaseOut = v.lease;
+        return true;
+    };
+
+    uint64_t front = 0;
+    assert(present(&front));
+    assert(ring.count() == 1 && front != 0);
+
+    // Display sleep: frames are dropped as asleep, not as a latch timeout, and nothing is released while the pipe
+    // may still be scanning the front frame.
+    asleep = true;
+    assert(classifyRefusal(headPresent, asleep, true, true, false) == DropReason::DisplayAsleep);
+    assert(!present(nullptr));
+    assert(ring.count() == 1);
+    assert(backing.pinned());
+    // System sleep keeps the same state; a bridge/head that disappears is NoHead and still not a timeout.
+    headPresent = false;
+    assert(classifyRefusal(headPresent, asleep, true, true, false) == DropReason::NoHead);
+    assert(!present(nullptr));
+    assert(ring.count() == 1 && backing.pinned());
+
+    // Wake: the first frame after the GPU/mapping/head are ready is accepted and, only because it superseded the
+    // old one, the previous pin is given back. Repeated wake is the same rule: buy one frame per generation.
+    headPresent = true;
+    asleep = false;
+    uint64_t second = 0;
+    assert(present(&second));
+    assert(second != front);                         // a fresh lease, not the reused one
+    assert(ring.count() == 1 && ring.find(second, nullptr));
+    assert(!ring.find(front, nullptr));              // the old lease was retired by the newer latch
+    assert(backing.pinned());                        // the new frame's own pin is what stays
+    // A second wake frame keeps the same pattern.
+    uint64_t third = 0;
+    assert(present(&third));
+    assert(ring.count() == 1 && ring.find(third, nullptr));
+
+    // HOME retires the last pin exactly once.
+    uint32_t head = 9;
+    assert(ring.take(third, &head) && head == 0);
+    assert(ring.count() == 0);
+    assert(!ring.take(third, &head));
+}
+
 } // namespace
 
 int main() {
@@ -388,6 +457,7 @@ int main() {
     testFixtureLongTermReuse();
     testLeaseRing();
     testDropClassification();
+    testFixtureSleepWakeSequence();
     std::printf("dcn handoff contract: 2880x1800/11520 pages reach the DCN table, 1440x900 never CPU-scales\n");
     return 0;
 }
