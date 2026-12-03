@@ -130,8 +130,8 @@ phx::Status PhxBringup::surfaceBacking(task_t task, uint32_t surfaceID, const ph
 // entry's reference generation must equal the version's bound backingRef. That is the whole binding: one
 // authorized IOSurface object, one backing generation, one producer version.
 phx::Status PhxBringup::surfaceComposite(task_t task, uint32_t surfaceID, uint32_t plane, uint64_t seq,
-                                         int32_t actorPid) {
-    if (!os_ || !seq || plane != 0) return phx::Status::BadArgument;
+                                         uint32_t actorConnId) {
+    if (!os_ || !seq || !actorConnId || plane != 0) return phx::Status::BadArgument;
     void *identity = nullptr;
     phx::Status r = surfaceIdentity(task, surfaceID, &identity);
     if (r != phx::Status::Ok) return r;
@@ -151,7 +151,7 @@ phx::Status PhxBringup::surfaceComposite(task_t task, uint32_t surfaceID, uint32
         } else if (ref.raw != backingRef) {
             r = phx::Status::StaleHandle;   // a newer/different backing generation: this version is not current
         } else {
-            r = surfaces_.composited(surfaceID, plane, seq, static_cast<uint32_t>(actorPid), now);
+            r = surfaces_.composited(surfaceID, plane, seq, actorConnId, now);
         }
     }
     releaseSurfaceIdentity(nullptr, identity);
@@ -208,6 +208,143 @@ phx::Status PhxBringup::surfacePresentLatched(void *identity, uint32_t surfaceID
         state != phx::mm::ShareState::Live || ref.raw != backingRef)
         return phx::Status::StaleHandle;
     return surfaces_.presentLatched(surfaceID, plane, seq, head, latchToken, now);
+}
+
+// ---- DCN canonical-backing lease (kernel to kernel) -------------------------------------------------------------
+// The display must build its DCN page table from the registry's OWN pinned pages, not from a descriptor it made
+// itself. This validates the caller's layout against the entry's authoritative one, pins the entry, and writes
+// every 4 KiB physical page. PhxAccel compares these pages with its descriptor's pages and refuses on any
+// difference; a page-table entry therefore names exactly the registry backing, not "some MD with the same size".
+phx::Status PhxBringup::surfaceDcnAcquire(void *identity, uint32_t surfaceID, uint32_t plane, uint32_t head,
+                                         uint32_t width, uint32_t height, uint32_t pitch, uint32_t fourcc,
+                                         uint64_t *pages, uint32_t maxPages, uint32_t *pageCountOut,
+                                         uint32_t *backingRefOut, uint64_t *seqOut, uint64_t *leaseOut) {
+    if (pageCountOut) *pageCountOut = 0;
+    if (backingRefOut) *backingRefOut = 0;
+    if (seqOut) *seqOut = 0;
+    if (leaseOut) *leaseOut = 0;
+    if (!os_ || !identity || !surfaceID || plane != 0 || head > 3 || !pages || !maxPages || !pageCountOut ||
+        !backingRefOut || !seqOut || !leaseOut)
+        return phx::Status::BadArgument;
+    const uint32_t fmt = formatFromFourcc(fourcc);
+    if (!fmt) return phx::Status::Unsupported;
+    surfaces_.advance(phx_os_time_ns(os_));
+    phx::mm::SharedRef look{};
+    phx::mm::SurfaceLayout live{};
+    phx::mm::ShareState state = phx::mm::ShareState::Empty;
+    if (!share_.lookup(surfaceID, plane, identity, &look, &live, nullptr, &state) ||
+        state != phx::mm::ShareState::Live)
+        return phx::Status::StaleHandle;
+    // The display's geometry/format is checked against the entry, not trusted: a caller that disagrees with the
+    // exported plane must not map its own idea of the layout onto these pages.
+    if (live.width != width || live.height != height || live.pitch != pitch || live.format != fmt)
+        return phx::Status::BadArgument;
+    const uint64_t pageCount64 = (live.length + 4095ull) / 4096ull;
+    if (!pageCount64 || pageCount64 > maxPages) return phx::Status::NoResources;
+
+    phx::mm::SharedRef pin{};
+    phx::mm::SurfaceLayout pinned{};
+    phx::Status r = share_.pinBacking(surfaceID, plane, identity, &pin, &pinned);
+    if (r != phx::Status::Ok) return r;
+    if (pin.raw != look.raw) {   // the entry changed under us: the pin does not describe the lookup
+        share_.release(pin, 0);
+        return phx::Status::StaleHandle;
+    }
+    phx_os_mem *mem = share_.backingMem(pin);
+    if (!mem || pinned.length != live.length) {
+        share_.release(pin, 0);
+        return phx::Status::StaleHandle;
+    }
+    for (uint32_t page = 0; page < static_cast<uint32_t>(pageCount64); page++) {
+        struct phx_os_mem_info info{};
+        if (phx_os_mem_info(os_, mem, static_cast<uint64_t>(page) * 4096ull, &info) != 0 || !info.phys ||
+            (info.phys & 4095ull)) {
+            share_.release(pin, 0);
+            return phx::Status::BadArgument;
+        }
+        pages[page] = info.phys;
+    }
+    uint64_t seq = 0;
+    phx::sched::SurfState st = phx::sched::SurfState::None;
+    uint32_t bound = 0;
+    if (surfaces_.newest(surfaceID, plane, phx::sched::SurfState::Composited, &seq, &st) &&
+        surfaces_.backingOf(surfaceID, plane, seq, &bound) && bound == pin.raw)
+        ;   // seq is this backing's newest composited version
+    else
+        seq = 0;   // the scanout is still allowed; it just carries no Presented evidence
+
+    if (!dcnLock_) {
+        share_.release(pin, 0);
+        return phx::Status::NotReady;
+    }
+    phx_os_mutex_lock(dcnLock_);
+    DcnLease *slot = nullptr;
+    for (uint32_t i = 0; i < kDcnLeases; i++)
+        if (!dcnLeases_[i].used) { slot = &dcnLeases_[i]; break; }
+    if (!slot) {
+        phx_os_mutex_unlock(dcnLock_);
+        share_.release(pin, 0);
+        return phx::Status::NoResources;
+    }
+    const uint64_t token = ++dcnLeaseToken_;
+    slot->used = true;
+    slot->token = token;
+    slot->ref = pin;
+    slot->surfaceID = surfaceID;
+    slot->plane = plane;
+    slot->head = head;
+    slot->backingRef = pin.raw;
+    slot->seq = seq;
+    slot->identity = identity;
+    phx_os_mutex_unlock(dcnLock_);
+
+    *pageCountOut = static_cast<uint32_t>(pageCount64);
+    *backingRefOut = pin.raw;
+    *seqOut = seq;
+    *leaseOut = token;
+    return phx::Status::Ok;
+}
+
+phx::Status PhxBringup::surfaceDcnRelease(uint64_t lease, uint32_t head) {
+    if (!os_ || !lease || !dcnLock_ || head > 3) return phx::Status::BadArgument;
+    phx::mm::SharedRef ref{};
+    phx_os_mutex_lock(dcnLock_);
+    DcnLease *slot = nullptr;
+    for (uint32_t i = 0; i < kDcnLeases; i++)
+        if (dcnLeases_[i].used && dcnLeases_[i].token == lease && dcnLeases_[i].head == head)
+            { slot = &dcnLeases_[i]; break; }
+    if (!slot) {
+        phx_os_mutex_unlock(dcnLock_);
+        return phx::Status::StaleHandle;
+    }
+    ref = slot->ref;
+    *slot = DcnLease{};
+    phx_os_mutex_unlock(dcnLock_);
+    return share_.release(ref, 0);   // outside the lease lock; may free the backing (no scanout can own it now)
+}
+
+// v2 present: the display's pin, the address/VMID it read back and the version must all be the same lease. A pin
+// taken for an older composited version refuses a newer seq, so a late report cannot be attributed to it.
+phx::Status PhxBringup::surfacePresentLatched2(void *identity, uint32_t surfaceID, uint32_t plane, uint64_t seq,
+                                               uint32_t backingRef, uint32_t head, uint64_t latchToken,
+                                               uint64_t lease, uint64_t address, uint32_t vmid) {
+    if (!os_ || !lease || !address || (address & 4095ull) || !vmid || !dcnLock_)
+        return phx::Status::BadArgument;
+    phx_os_mutex_lock(dcnLock_);
+    const DcnLease *slot = nullptr;
+    for (uint32_t i = 0; i < kDcnLeases; i++)
+        if (dcnLeases_[i].used && dcnLeases_[i].token == lease) { slot = &dcnLeases_[i]; break; }
+    if (!slot || slot->head != head || slot->surfaceID != surfaceID || slot->plane != plane ||
+        slot->identity != identity || slot->backingRef != backingRef || slot->ref.raw != backingRef) {
+        phx_os_mutex_unlock(dcnLock_);
+        return phx::Status::StaleHandle;
+    }
+    if (slot->seq && slot->seq != seq) {
+        phx_os_mutex_unlock(dcnLock_);
+        return phx::Status::StaleHandle;   // the pin belongs to a different composited version
+    }
+    phx_os_mutex_unlock(dcnLock_);
+    return surfacePresentLatched(identity, surfaceID, plane, seq, backingRef, head, latchToken);
 }
 
 // ---- selector 23 ------------------------------------------------------------------------------------------------
@@ -359,10 +496,16 @@ IOReturn IOAccelPhxNativeClient::doSurfShare(IOExternalMethodArguments *a) {
             r = phx::Status::BadArgument;   // the producer must hold its own writable grant over this plane
             break;
         }
+        // The grant alone is not the binding: the named ticket must have been submitted by THIS connection, in
+        // THIS VMID, while that exact writable backing was mapped. A ticket minted before the import (or after a
+        // release/re-map that changed the grant) does not arm the version.
+        if (!vmid_ || !table_.sharedWriteBinding(seq, in.surfaceID, in.plane, held, vmid_)) {
+            r = phx::Status::StaleHandle;
+            break;
+        }
         r = owner_->surfaceIdentity(task_, in.surfaceID, &identity);   // the task must still own the surface
         if (r == phx::Status::Ok)
-            r = owner_->surfaceReady().arm(in.surfaceID, in.plane, seq, static_cast<uint32_t>(pid), held.raw,
-                                           ticketGen, now);
+            r = owner_->surfaceReady().arm(in.surfaceID, in.plane, seq, connId_, held.raw, ticketGen, now);
         PhxBringup::releaseSurfaceIdentity(nullptr, identity);
         if (r == phx::Status::Ok) {
             out.seq = seq;
@@ -377,12 +520,23 @@ IOReturn IOAccelPhxNativeClient::doSurfShare(IOExternalMethodArguments *a) {
         PhxBringup::releaseSurfaceIdentity(nullptr, identity);
         if (r == phx::Status::Ok) {
             owner_->surfaceReady().advance(now);
+            // READY is answered only to a connection that actually holds this plane's live shared backing (its
+            // own SharedRef generation). Merely being able to name the surface is not enough: a stale/foreign
+            // backing must not read someone else's version as its own.
+            phx::mm::SharedRef held{};
+            if (!table_.holdsSharedSurface(in.surfaceID, in.plane, 0, &held)) {
+                r = phx::Status::StaleHandle;
+                break;
+            }
             if (in.seq) {
-                r = owner_->surfaceReady().stateOf(in.surfaceID, in.plane, in.seq, &st);
+                r = owner_->surfaceReady().stateChecked(in.surfaceID, in.plane, in.seq, held.raw, &st);
             } else {
                 uint64_t newestSeq = 0;
+                uint32_t bound = 0;
                 if (owner_->surfaceReady().newest(in.surfaceID, in.plane, phx::sched::SurfState::Ready, &newestSeq,
-                                                  &st)) {
+                                                  &st) &&
+                    owner_->surfaceReady().backingOf(in.surfaceID, in.plane, newestSeq, &bound) &&
+                    bound == held.raw) {
                     out.seq = newestSeq;
                     r = phx::Status::Ok;
                 } else {
@@ -396,7 +550,7 @@ IOReturn IOAccelPhxNativeClient::doSurfShare(IOExternalMethodArguments *a) {
     case PHXN_SS_OP_COMPOSITE:
         // Version-specific consumption handoff: names the exact (surface, plane, seq) this producer armed, and
         // re-checks the caller's IOSurface object against the registry entry generation the version is bound to.
-        r = owner_->surfaceComposite(task_, in.surfaceID, in.plane, in.seq, pid);
+        r = owner_->surfaceComposite(task_, in.surfaceID, in.plane, in.seq, connId_);
         if (r == phx::Status::Ok &&
             owner_->surfaceReady().stateOf(in.surfaceID, in.plane, in.seq, &st) == phx::Status::Ok)
             out.state = static_cast<uint32_t>(st);
@@ -411,7 +565,7 @@ IOReturn IOAccelPhxNativeClient::doSurfShare(IOExternalMethodArguments *a) {
         r = owner_->surfaceIdentity(task_, in.surfaceID, &identity);
         PhxBringup::releaseSurfaceIdentity(nullptr, identity);
         if (r == phx::Status::Ok)
-            r = owner_->surfaceReady().cancel(in.surfaceID, in.plane, in.seq, static_cast<uint32_t>(pid));
+            r = owner_->surfaceReady().cancel(in.surfaceID, in.plane, in.seq, connId_);
         break;
     }
     default:

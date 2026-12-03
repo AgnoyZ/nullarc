@@ -347,6 +347,39 @@ Status SurfaceShare::release(SharedRef ref, int32_t pid) {
     return Status::Ok;
 }
 
+// ---- kernel display pin --------------------------------------------------------------------------------------
+Status SurfaceShare::pinBacking(uint32_t surfaceID, uint32_t plane, void *identity, SharedRef *out,
+                                SurfaceLayout *layoutOut) {
+    if (!lock_ || !surfaceID || !identity || !out) return Status::NotReady;
+    phx_os_mutex_lock(lock_);
+    Entry *e = findLiveLocked(surfaceID, plane);
+    if (!e || e->identity != identity) {
+        st_.refusedIdentity++;
+        phx_os_mutex_unlock(lock_);
+        return Status::StaleHandle;
+    }
+    if (e->refs >= kShareMaxRefs) {
+        st_.refusedFull++;
+        phx_os_mutex_unlock(lock_);
+        return Status::NoResources;
+    }
+    e->refs++;
+    st_.refs++;
+    *out = makeSharedRef(static_cast<uint32_t>(e - e_), e->gen);
+    if (layoutOut) *layoutOut = e->layout;
+    phx_os_mutex_unlock(lock_);
+    return Status::Ok;
+}
+
+phx_os_mem *SurfaceShare::backingMem(SharedRef ref) const {
+    if (!lock_) return nullptr;
+    phx_os_mutex_lock(lock_);
+    Entry *e = const_cast<SurfaceShare *>(this)->entryOfLocked(ref);
+    phx_os_mem *mem = e ? e->mem : nullptr;
+    phx_os_mutex_unlock(lock_);
+    return mem;
+}
+
 // ---- generation change ---------------------------------------------------------------------------------------
 Status SurfaceShare::invalidate(uint64_t newEpoch) {
     if (!lock_) return Status::NotReady;

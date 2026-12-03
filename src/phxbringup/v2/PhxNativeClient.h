@@ -71,6 +71,7 @@ private:
 
     PhxBringup  *owner_ = nullptr;
     task_t       task_ = nullptr;
+    uint32_t     connId_ = 0;            // this connection's producer/consumer identity (not the pid)
     bool         privileged_ = false;
     bool         hello_ = false;
     bool         sessionClaimed_ = false;

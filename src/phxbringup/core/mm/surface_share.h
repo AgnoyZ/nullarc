@@ -193,6 +193,14 @@ public:
     // stale ref is refused.
     Status release(SharedRef ref, int32_t pid);
 
+    // Kernel display pin: the display path takes one reference to the LIVE entry over this exact object, so the
+    // backing cannot be freed/reused while its pages may still be scanned. Only the in-kernel surface service calls
+    // this (never a user client); the token is returned to the kernel caller and released with release(). Refused
+    // for a revoked entry or an identity mismatch. `layoutOut` is the entry's authoritative layout.
+    Status pinBacking(uint32_t surfaceID, uint32_t plane, void *identity, SharedRef *out, SurfaceLayout *layoutOut);
+    // The backing object a held reference names (NULL for a stale/foreign reference). For kernel page enumeration.
+    phx_os_mem *backingMem(SharedRef ref) const;
+
     // A device generation change (GPU reset, S4 restore, stop): every live entry is revoked in one step and the
     // cookie epoch moves, so every previously issued cookie and ref is now stale for NEW operations. Existing
     // references stay valid until released (a mapped client that is still draining is not yanked). Monotonic.
