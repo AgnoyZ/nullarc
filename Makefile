@@ -22,6 +22,7 @@ TESTS = $(TEST_BIN_DIR)/test_rdna3_discovery_uma \
         $(TEST_BIN_DIR)/test_rdna3_ip_dcn \
         $(TEST_BIN_DIR)/test_rdna3_ucode \
         $(TEST_BIN_DIR)/test_r3n_abi \
+        $(TEST_BIN_DIR)/test_surf_share_client \
         $(TEST_BIN_DIR)/test_phx_topology \
         $(TEST_BIN_DIR)/test_phx_dcn_zerocopy \
         $(TEST_BIN_DIR)/test_phx_dcn_cursor \
@@ -129,8 +130,18 @@ $(TEST_BIN_DIR)/test_build34_dcn_flip_readback: tests/test_build34_dcn_flip_read
 $(TEST_BIN_DIR)/test_rdna3_ucode: src/amd/rdna3_ucode_extract.cpp tests/test_rdna3_ucode.cpp | $(TEST_BIN_DIR)
 	$(CXX) $(CXXFLAGS) $(INCLUDES) $^ -o $@
 
-$(TEST_BIN_DIR)/test_r3n_abi: src/uapi/r3n_user_client.cpp src/winsys/radv_r3n_winsys.cpp tests/test_r3n_abi.cpp | $(TEST_BIN_DIR)
-	$(CXX) $(CXXFLAGS) $(INCLUDES) $^ -o $@
+$(TEST_BIN_DIR)/test_r3n_abi: src/uapi/r3n_user_client.cpp src/winsys/radv_r3n_winsys.cpp \
+        src/uapi/phx_surf_share_client.cpp tests/test_r3n_abi.cpp | $(TEST_BIN_DIR)
+	$(CXX) $(CXXFLAGS) $(INCLUDES) $^ -framework IOKit -framework CoreFoundation -o $@
+
+# Selector 23 client state machine (offline; the RADV winsys + the plugin glue are the clients under test). It
+# links the real client and winsys and the fake kernel in tests/fake_surf_share.h. No device is opened.
+$(TEST_BIN_DIR)/test_surf_share_client: tests/test_surf_share_client.cpp tests/fake_surf_share.h \
+        src/uapi/phx_surf_share_client.cpp src/uapi/phx_surf_share_client.h \
+        src/winsys/radv_r3n_winsys.cpp src/winsys/radv_r3n_winsys.h src/uapi/r3n_user_client.cpp | $(TEST_BIN_DIR)
+	$(CXX) $(CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all $(INCLUDES) \
+	    tests/test_surf_share_client.cpp src/uapi/phx_surf_share_client.cpp src/uapi/r3n_user_client.cpp \
+	    src/winsys/radv_r3n_winsys.cpp -framework IOKit -framework CoreFoundation -o $@
 
 $(TEST_BIN_DIR)/test_nmplugin_video_decode_gate: tests/test_nmplugin_video_decode_gate.c src/nmplugin/nvmtl_video_decode_gate.h | $(TEST_BIN_DIR)
 	$(CC) -std=c11 -Wall -Wextra -Werror -O2 $< -o $@
@@ -635,7 +646,7 @@ CORE_UNIT_TESTS := test_os_iface_sim test_bo_table test_uma_pool test_zombie_ret
                    test_s4_save_restore test_budgets test_lock_order test_pinned_parity test_gpuvm \
                    test_submit_golden test_watchdog test_softreset test_ip_lifecycle test_pm_gate \
                    test_fault_capture test_v2_abi_parity test_smu13_dpm test_smu13_dpm_san \
-                   test_surface_share test_surface_ready
+                   test_surface_share test_surface_ready test_surface_binding
 CORE_TSAN_TESTS := tsan_bo_churn tsan_uma_churn tsan_sched_vm_churn tsan_fault_churn tsan_pm_gate_churn \
                    tsan_gpuvm_prepare
 

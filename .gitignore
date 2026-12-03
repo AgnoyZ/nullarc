@@ -1,5 +1,8 @@
 # Build outputs and compilation artifacts
 build/
+# The Metal plugin's built bundle and its per-file objects (src/nmplugin/build.sh)
+src/nmplugin/NVMTLDriver.new
+src/nmplugin/build/
 dist/
 release/
 *.o

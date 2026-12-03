@@ -1,0 +1,129 @@
+//
+//  phx_surf_share_client.h — the userspace half of PhxBringup selector 23 (v1).
+//
+// Both native clients share this: RADV's Darwin winsys (src/winsys) and the NVMTLDriver Vulkan plugin
+// (src/nmplugin). It speaks the versioned 96-byte struct from PhxNativeABI.h and nothing else; the transport is an
+// interface so the same state machine is exercised offline against a fake kernel.
+//
+// Rules the callers must follow (the kernel enforces them again):
+//   * EXPORT/IMPORT/ARM/COMPOSITE are only attempted when Hello advertised PHXN_HELLO_F_SURFSHARE. No capability
+//     means the old path (selector 21 host import / per-process copy) stays in use, unchanged.
+//   * ARM names a real scheduler ticket: the sequence the same process's N48N submit returned. The kernel refuses
+//     a made-up/CPU-simulated sequence, a ticket from before the shared map, or one submitted in another VMID.
+//   * PRESENT is not a user operation. It is refused; the display path reports the latch in-kernel.
+//   * Every failure is a normal return value. Nothing here retries or falls back to a different backing silently.
+//
+// This file is transport-neutral C++ (no IOKit, no STL containers); the IOKit transport lives in the .cpp.
+//
+#pragma once
+#include <stdint.h>
+#include "../phxbringup/PhxNativeABI.h"
+
+namespace phx {
+namespace share {
+
+// The client-visible result. `Kernel` carries the phx::Status value in band so a caller can distinguish
+// "this kernel refuses sharing" (Unsupported/Stale) from an I/O failure.
+enum class Result : int32_t {
+    Ok = 0,
+    NoCapability = -1,   // Hello did not grant SURFSHARE (gate off or an older kext): keep the old path
+    Refused = -2,        // phx::Status != 0, see kernelStatus()
+    BadArgument = -3,
+    IoError = -4,
+};
+
+struct Layout {
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint32_t pitch = 0;    // bytes per row
+    uint32_t format = 0;   // PHXN_SS_FMT_*
+    uint64_t offset = 0;
+    uint64_t length = 0;
+    uint32_t plane = 0;
+};
+
+struct SurfaceDesc {
+    uint32_t surfaceID = 0;
+    uint32_t plane = 0;
+    Layout layout{};
+};
+
+struct Ticket {
+    uint64_t seq = 0;
+    uint32_t generation = 0;   // informational; the kernel binds the connection-side generation itself
+    bool valid() const { return seq != 0; }
+};
+
+// The kernel call. A fake implements the same shape in tests; IokitTransport is the real one.
+class Transport {
+public:
+    virtual ~Transport() {}
+    // Opens PhxBringup 'N48N' and performs Hello asking for SURFSHARE. Returns true only when the capability is
+    // granted. Called once by Client::open().
+    virtual bool open() = 0;
+    virtual void close() = 0;
+    virtual bool capable() const = 0;
+    virtual bool call(const phxn_surf_share &in, phxn_surf_share *out) = 0;
+};
+
+class Client {
+public:
+    Client() = default;
+    ~Client() { close(); }
+    Client(const Client &) = delete;
+    Client &operator=(const Client &) = delete;
+
+    // Opens the transport and negotiates the capability. False (NoCapability semantics) leaves the client closed and
+    // DELETES the transport (ownership passes in here either way); callers then take the old path. A transport must
+    // therefore be heap-allocated (`new FakeTransport`, createIokitTransport()).
+    bool open(Transport *transport);
+    void close();
+    bool isOpen() const { return transport_ != nullptr; }
+    bool capable() const { return transport_ && transport_->capable(); }
+
+    Result exportBacking(const SurfaceDesc &desc, uint32_t perm, uint64_t *cookieOut, uint32_t *boOut);
+    Result importBacking(uint32_t surfaceID, uint32_t plane, uint64_t cookie, uint32_t perm, Layout *layoutOut,
+                         uint32_t *boOut);
+    Result release(uint32_t bo);
+    // `ticket` must be a real submit sequence (0 = "the connection's newest", only for a caller that just
+    // submitted and needs the kernel to name it). `stateOut` is PHXN_SS_STATE_*.
+    Result arm(uint32_t surfaceID, uint32_t plane, const Ticket &ticket, uint32_t *stateOut, uint64_t *seqOut);
+    // A consumer asks about the version bound to the backing IT holds. `heldBacking` is the cookie/ref the
+    // import returned? v1 has no user-visible ref; pass 0 and the kernel checks the calling connection's grant.
+    Result ready(uint32_t surfaceID, uint32_t plane, uint64_t seq, uint32_t *stateOut, uint64_t *readySeqOut);
+    Result composite(uint32_t surfaceID, uint32_t plane, uint64_t seq, uint32_t *stateOut);
+    Result cancel(uint32_t surfaceID, uint32_t plane, uint64_t seq);
+
+    int32_t kernelStatus() const { return kernelStatus_; }
+    const phxn_surf_share &lastReply() const { return last_; }
+
+private:
+    Result callOp(uint32_t op, phxn_surf_share &s);
+    Transport *transport_ = nullptr;
+    int32_t kernelStatus_ = 0;
+    phxn_surf_share last_{};   // value-initialised C struct (see init)
+    bool initialized_ = false;
+};
+
+// ---- process-wide submit tickets -------------------------------------------------------------------------------
+// The RADV winsys records every successful N48N submit here (and the kernel independently binds the ticket to that
+// connection). The NVMTL plugin, which submits through the same process's RADV, arms with the newest recorded
+// ticket. This is NOT authority by itself: the kernel re-checks that the calling connection submitted the seq.
+void noteSubmit(uint64_t seq, uint32_t generation = 0);
+Ticket lastSubmit();
+void clearSubmitTickets();
+
+// ---- the process's ONE shared-surface connection -------------------------------------------------------------
+// Selector 23 binds a ticket to the CONNECTION that submitted it, and an ARM naming another connection's ticket is
+// refused by the kernel. The plugin and RADV therefore must share one N48N connection for shared surfaces: the
+// winsys owns it (it is the side that submits), registers it here, and any other client in the process borrows it.
+// adoptProcessClient(nullptr) clears it. Registration is not authorization: the kernel still decides.
+void adoptProcessClient(Client *client);
+Client *processClient();
+
+
+// The real N48N transport. Returns null on a host without IOKit or when PhxBringup is not present.
+Transport *createIokitTransport();
+
+} // namespace share
+} // namespace phx

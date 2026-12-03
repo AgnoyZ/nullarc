@@ -1,0 +1,277 @@
+//
+//  fake_surf_share.h — an offline stand-in for the kernel half of selector 23.
+//
+// One `FakeSurfShareWorld` is the service (registry + version table); `world.connect()` makes a connection whose
+// state is per-connection exactly as the kext's is: its own Bo handle space, its own submit tickets, its own
+// identity. That is what lets a test model two clients of the same surface without pretending they are one.
+//
+// The fake is not a second policy. It enforces the ONE contract that makes the shared path safe — ARM names a
+// ticket THIS connection submitted, over THIS plane, in THIS VMID, while a writable shared backing was mapped —
+// and refuses what the real kext refuses for reasons a host test can see (no capability, gate off, wrong version,
+// unknown cookie, geometry drift, wrong ticket, wrong plane, duplicate composite, PRESENT). The kernel's
+// IOSurface-object / page-table checks cannot be faked; those are covered by the two-process probe and the
+// hardware trials, not here.
+//
+#pragma once
+#include "../src/uapi/phx_surf_share_client.h"
+#include <map>
+#include <vector>
+
+namespace phxtest {
+
+// The parts of phx::Status the fake distinguishes (values match src/phxbringup/core/phx_status.h).
+enum : uint32_t {
+    kOk = 0,
+    kUnsupported = 2,
+    kBadArgument = 3,
+    kNotFound = 4,
+    kStaleHandle = 9,
+};
+
+class FakeSurfShareWorld;
+
+class FakeSurfShareTransport final : public phx::share::Transport {
+public:
+    FakeSurfShareTransport(FakeSurfShareWorld *world, bool capable);
+    bool open() override { opened_ = true; return true; }
+    void close() override { opened_ = false; }
+    bool capable() const override { return capable_; }
+    bool call(const phxn_surf_share &in, phxn_surf_share *out) override;
+
+    // A real N48N submit this CONNECTION made, over `surfaceID`/`plane`, with a write or not.
+    uint64_t submit(uint32_t surfaceID, uint32_t plane, bool wrote, uint32_t vmid = 1);
+    uint64_t lastSeq() const { return lastSeq_; }
+    int calls() const { return calls_; }
+    void setCapable(bool c) { capable_ = c; }
+
+private:
+    struct Ticket { uint64_t seq = 0; uint32_t vmid = 1, surfaceID = 0, plane = 0; bool wrote = false; };
+    struct Bo { uint64_t cookie = 0; uint32_t perm = 0; };
+
+    const Ticket *ticket(uint64_t seq) const {
+        for (const auto &t : tickets_) if (t.seq == seq) return &t;
+        return nullptr;
+    }
+    FakeSurfShareWorld *world_ = nullptr;
+    bool capable_ = true;
+    bool opened_ = false;
+    uint64_t lastSeq_ = 0;
+    uint32_t lastBo_ = 0;
+    int calls_ = 0;
+    std::map<uint32_t, Bo> bos_;
+    std::vector<Ticket> tickets_;
+};
+
+// The service.
+class FakeSurfShareWorld {
+public:
+    struct Entry {
+        uint32_t surfaceID = 0, plane = 0, perm = 0;
+        uint64_t ownerConn = 0, cookie = 0;
+        phxn_surf_share layout{};
+    };
+
+    FakeSurfShareTransport *connect(bool capable = true) {
+        auto *t = new FakeSurfShareTransport(this, capable);
+        conns_.push_back(t);
+        return t;
+    }
+    void setGate(bool g) { gate_ = g; }
+    bool gate() const { return gate_; }
+
+    // Per-entry state read by the tests.
+    uint32_t versionState(uint32_t surfaceID, uint32_t plane, uint64_t seq) const {
+        auto it = versions_.find(Key(surfaceID, plane, seq));
+        return it == versions_.end() ? PHXN_SS_STATE_NONE : it->second;
+    }
+    size_t entryCount() const { return entries_.size(); }
+    size_t connCount() const { return conns_.size(); }
+
+    // ---- called by a connection --------------------------------------------------------------------------------
+    uint64_t addEntry(FakeSurfShareTransport *conn, const phxn_surf_share &in) {
+        Entry e;
+        e.surfaceID = in.surfaceID;
+        e.plane = in.plane;
+        e.perm = in.flags;
+        e.ownerConn = idOf(conn);
+        e.cookie = ++lastCookie_;
+        e.layout = in;
+        entries_[e.cookie] = e;
+        return e.cookie;
+    }
+    const Entry *entry(uint64_t cookie) const {
+        auto it = entries_.find(cookie);
+        return it == entries_.end() ? nullptr : &it->second;
+    }
+    bool boIs(uint64_t cookie, uint32_t surfaceID, uint32_t plane) const {
+        const Entry *e = entry(cookie);
+        return e && e->surfaceID == surfaceID && e->plane == plane;
+    }
+    uint64_t idOf(const FakeSurfShareTransport *conn) {
+        for (size_t i = 0; i < conns_.size(); i++) if (conns_[i] == conn) return i + 1;
+        return 0;
+    }
+    // `owner` is the connection that produced the version: only it may claim the composite or cancel it.
+    void setVersion(uint32_t s, uint32_t p, uint64_t seq, uint32_t st, uint64_t owner = 0) {
+        versions_[Key(s, p, seq)] = st;
+        if (owner) owners_[Key(s, p, seq)] = owner;
+    }
+    uint64_t versionOwner(uint32_t s, uint32_t p, uint64_t seq) const {
+        auto it = owners_.find(Key(s, p, seq));
+        return it == owners_.end() ? 0 : it->second;
+    }
+
+    static uint64_t Key(uint32_t s, uint32_t p, uint64_t q) {
+        return (static_cast<uint64_t>(s) << 40) | (static_cast<uint64_t>(p) << 32) | q;
+    }
+
+private:
+    bool gate_ = true;
+    uint64_t lastCookie_ = 0x5000;
+    std::map<uint64_t, Entry> entries_;
+    std::map<uint64_t, uint32_t> versions_;
+    std::map<uint64_t, uint64_t> owners_;
+    std::vector<FakeSurfShareTransport *> conns_;
+};
+
+// ---- FakeSurfShareTransport ------------------------------------------------------------------------------------
+
+inline FakeSurfShareTransport::FakeSurfShareTransport(FakeSurfShareWorld *world, bool capable)
+    : world_(world), capable_(capable) {
+    // Each connection has its OWN handle space, as the kext's per-user-client table does. Starting them apart
+    // makes a test catch the mistake of using one connection's handle on another, which would still "work" if
+    // every connection counted from 1.
+    lastBo_ = world_ ? static_cast<uint32_t>(world_->connCount()) * 1000u : 0u;
+}
+
+inline uint64_t FakeSurfShareTransport::submit(uint32_t surfaceID, uint32_t plane, bool wrote, uint32_t vmid) {
+    Ticket t;
+    t.seq = ++lastSeq_;
+    t.vmid = vmid;
+    t.surfaceID = surfaceID;
+    t.plane = plane;
+    t.wrote = wrote;
+    tickets_.push_back(t);
+    return t.seq;
+}
+
+inline bool FakeSurfShareTransport::call(const phxn_surf_share &in, phxn_surf_share *out) {
+    if (!opened_ || !world_) return false;
+    calls_++;
+    phxn_surf_share r = in;
+    r.bo_handle = 0;
+    r.cookie = 0;
+    r.seq = 0;
+    r.state = PHXN_SS_STATE_NONE;
+    r.status = kBadArgument;
+    if (in.version != PHXN_SURF_SHARE_VERSION) { *out = r; return true; }
+
+    switch (in.op) {
+    case PHXN_SS_OP_EXPORT: {
+        if (!world_->gate()) { r.status = kUnsupported; break; }
+        if (!in.surfaceID || !in.flags || !in.pitch || !in.length) break;
+        r.cookie = world_->addEntry(this, in);
+        r.bo_handle = ++lastBo_;
+        bos_[r.bo_handle] = Bo{r.cookie, PHXN_SS_PERM_READ | PHXN_SS_PERM_WRITE};
+        r.status = kOk;
+        break;
+    }
+    case PHXN_SS_OP_IMPORT: {
+        if (!world_->gate()) { r.status = kUnsupported; break; }
+        const FakeSurfShareWorld::Entry *e = world_->entry(in.cookie);
+        if (!e) { r.status = kNotFound; break; }
+        if (in.surfaceID != e->surfaceID || in.plane != e->plane) break;
+        if (in.flags & ~e->perm) break;
+        if ((in.pitch && in.pitch != e->layout.pitch) || (in.length && in.length != e->layout.length) ||
+            (in.format && in.format != e->layout.format) || (in.width && in.width != e->layout.width) ||
+            (in.height && in.height != e->layout.height))
+            break;
+        r.bo_handle = ++lastBo_;
+        bos_[r.bo_handle] = Bo{in.cookie, in.flags};
+        r.pitch = e->layout.pitch;
+        r.length = e->layout.length;
+        r.offset = e->layout.offset;
+        r.format = e->layout.format;
+        r.width = e->layout.width;
+        r.height = e->layout.height;
+        r.status = kOk;
+        break;
+    }
+    case PHXN_SS_OP_RELEASE: {
+        auto it = bos_.find(in.bo_handle);
+        if (it == bos_.end()) break;
+        bos_.erase(it);
+        r.status = kOk;
+        break;
+    }
+    case PHXN_SS_OP_ARM: {
+        if (!world_->gate()) { r.status = kUnsupported; break; }
+        // seq 0 means "this connection's newest submission", exactly as the kext reads it.
+        const uint64_t seq = in.seq ? in.seq : lastSeq_;
+        const Ticket *t = ticket(seq);
+        if (!t || t->surfaceID != in.surfaceID || t->plane != in.plane) { r.status = kStaleHandle; break; }
+        if (!t->wrote) { r.status = kStaleHandle; break; }
+        const Bo *w = nullptr;
+        uint32_t wbo = 0, wperm = 0;
+        for (const auto &kv : bos_) {
+            if ((kv.second.perm & PHXN_SS_PERM_WRITE) && world_->boIs(kv.second.cookie, in.surfaceID, in.plane)) {
+                w = &kv.second; wbo = kv.first; wperm = kv.second.perm;
+                break;
+            }
+        }
+        if (!w || !(wperm & PHXN_SS_PERM_WRITE) || !wbo) { r.status = kBadArgument; break; }
+        world_->setVersion(in.surfaceID, in.plane, seq, PHXN_SS_STATE_READY, world_->idOf(this));
+        r.seq = seq;
+        r.state = PHXN_SS_STATE_READY;
+        r.status = kOk;
+        break;
+    }
+    case PHXN_SS_OP_READY: {
+        if (!world_->versionState(in.surfaceID, in.plane, in.seq)) { r.status = kNotFound; break; }
+        bool holds = false;
+        for (const auto &kv : bos_)
+            if (world_->boIs(kv.second.cookie, in.surfaceID, in.plane)) { holds = true; break; }
+        if (!holds) { r.status = kStaleHandle; break; }
+        r.seq = in.seq;
+        r.state = world_->versionState(in.surfaceID, in.plane, in.seq);
+        r.status = kOk;
+        break;
+    }
+    case PHXN_SS_OP_COMPOSITE: {
+        if (!world_->gate()) { r.status = kUnsupported; break; }
+        if (world_->versionState(in.surfaceID, in.plane, in.seq) != PHXN_SS_STATE_READY) {
+            r.status = kNotFound;
+            break;
+        }
+        // Only the connection that armed the version may say its frame was consumed.
+        if (world_->versionOwner(in.surfaceID, in.plane, in.seq) != world_->idOf(this)) {
+            r.status = kStaleHandle;
+            break;
+        }
+        world_->setVersion(in.surfaceID, in.plane, in.seq, PHXN_SS_STATE_COMPOSITED,
+                           world_->versionOwner(in.surfaceID, in.plane, in.seq));
+        r.state = PHXN_SS_STATE_COMPOSITED;
+        r.status = kOk;
+        break;
+    }
+    case PHXN_SS_OP_CANCEL: {
+        if (!world_->versionState(in.surfaceID, in.plane, in.seq)) { r.status = kNotFound; break; }
+        if (world_->versionOwner(in.surfaceID, in.plane, in.seq) != world_->idOf(this)) {
+            r.status = kStaleHandle;
+            break;
+        }
+        world_->setVersion(in.surfaceID, in.plane, in.seq, PHXN_SS_STATE_FAILED);
+        r.status = kOk;
+        break;
+    }
+    case PHXN_SS_OP_PRESENT:
+        r.status = kUnsupported;   // never a user call: the display path reports the latch
+        break;
+    default:
+        break;
+    }
+    *out = r;
+    return true;
+}
+
+} // namespace phxtest

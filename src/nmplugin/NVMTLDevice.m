@@ -23,6 +23,7 @@
 #include "nvmtl_sample_positions.h"
 #include "nvmtl_video_decode_gate.h"
 #include "nvmtl_log_failure.h"
+#include "nvmtl_surf_share.h"   /* selector 23: bind/arm only, opt-in, never a pixel path */
 #include <sys/sysctl.h>
 #ifndef NVMTL_RELEASE
 #define NVMTL_RELEASE 0
@@ -948,6 +949,18 @@ static void nvmtl_vram_tag_set(IOSurfaceRef surf, NSUInteger plane, uint32_t see
     CFDataRef d = CFDataCreate(NULL, (const UInt8 *)&t, sizeof t); CFStringRef k = nvmtl_vram_tag_key(plane);
     IOSurfaceSetValue(surf, k, d); CFRelease(k); CFRelease(d);
 }
+/* Opt-in selector 23: publish this plane's canonical backing once, with the surface's OWN geometry (the kernel
+ * checks it against the IOSurface and refuses a mismatch). The format is the surface's pixel fourcc, not the
+ * requested view's, because the registry keys one entry per surface. Failure is silent by design: every branch that
+ * calls this has already carried the pixels on the old path. */
+static void nvmtl_surf_share_bind_surface(IOSurfaceRef surf)
+{
+    if (!surf) return;
+    nvmtl_surf_share_bind((uint32_t)IOSurfaceGetID(surf), 0, nvmtl_surf_share_fourcc(IOSurfaceGetPixelFormat(surf)),
+                          (uint32_t)IOSurfaceGetWidth(surf), (uint32_t)IOSurfaceGetHeight(surf),
+                          (uint32_t)IOSurfaceGetBytesPerRow(surf),
+                          (uint64_t)IOSurfaceGetBytesPerRow(surf) * IOSurfaceGetHeight(surf));
+}
 static int nvmtl_surface_image_create(NVMTLTexture *t, IOSurfaceRef surf, NSUInteger plane, uint32_t w, uint32_t h,
                                       uint32_t vkf, uint32_t bpp, int a8, int stex)
 {
@@ -969,6 +982,7 @@ static int nvmtl_surface_image_create(NVMTLTexture *t, IOSurfaceRef surf, NSUInt
             if (!nvmtl_vk_buffer_import_host(base, span, &hb)) {
                 if (!nvmtl_vk_image_create_buffer_alias(w, h, vkf, bpp, a8, stex, 1, &hb, 0, row, &t->_i)) {
                     t->_hostBuf = hb; t->_hostOn = YES; t->_surfSeed = IOSurfaceGetSeed(surf); t->_surfSynced = YES;
+                    nvmtl_surf_share_bind_surface(surf);   /* the AMD path in practice: pages already shared */
                     static unsigned long long nh; static unsigned said;
                     if (said++ < 8 || ++nh % 2000 == 0)
                         nvlog("surface %u %ux%u pitch %zu -> its own pages (host import, no copies)", (unsigned)IOSurfaceGetID(surf), w, h, row);
@@ -986,6 +1000,7 @@ static int nvmtl_surface_image_create(NVMTLTexture *t, IOSurfaceRef surf, NSUInt
                 if (!nvmtl_vk_image_create_buffer_alias(w, h, vkf, bpp, a8, stex, 1, &vb, 0, row, &t->_i)) {
                     if (copyBuf.buf) nvmtl_vk_buffer_destroy(&copyBuf);
                     t->_vramBuf = vb; t->_vramOn = YES; g_surf_vram++;
+                    nvmtl_surf_share_bind_surface(surf);
                     uint32_t seed = IOSurfaceGetSeed(surf);
                     int current = nvmtl_vram_tag_current(surf, 0, seed);
                     if (current) { t->_surfSeed = seed; t->_surfSynced = YES; }
