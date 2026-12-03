@@ -12,7 +12,10 @@
 
 #define NVRM_VRAM_FN_SCANOUT  "nvScanoutInfo"
 
-#define PHX_FB_ABI_ZEROCOPY_VERSION 1u
+/* v2 adds the display head (and a reserved plane) so the latch-confirmed Presented report can name the exact
+ * (surface, plane, head) that latched. A v1 caller is refused: it carries no head, and an unnameable frame is not
+ * evidence. */
+#define PHX_FB_ABI_ZEROCOPY_VERSION 2u
 #define PHX_FB_FN_ZEROCOPY_FLIP     "phxZeroCopyFlip"
 #define PHX_FB_FN_ZEROCOPY_HOME     "phxZeroCopyHome"
 
@@ -42,4 +45,6 @@ struct PhxZeroCopyFlipRequest {
     int status;
     void *surface;
     void *memoryDescriptor;
+    unsigned int head;    /* v2: the DCN head whose HUBP the flip programs */
+    unsigned int plane;   /* v2: reserved, must be 0 */
 };

@@ -329,4 +329,54 @@ bool hubpPeersIdle(const ReadReg &readReg) {
     return false;
 }
 
+// ---- the latch predicate and the Presented handoff -------------------------------------------------------------
+// One place decides "the frame the HUBP was programmed with is the one being scanned out": the flip register has
+// neither pending nor update-locked set, the programmed address equals EARLIEST_INUSE, and the programmed VMID is
+// the slot's VMID. A VBL arrival, a frame counter, or "the flip command was written" are all NOT this. Returns
+// false for a register read that failed (UINT32_MAX) and for the all-zero/unknown state.
+inline bool latchConfirmed(uint32_t flip, uint32_t vmidReg, uint64_t programmed, uint64_t earliest, uint32_t vmid) {
+    if (flip == UINT32_MAX || vmidReg == UINT32_MAX) return false;
+    if (flip & (kFlipPending | kFlipUpdateLocked)) return false;
+    if (!programmed || programmed != earliest) return false;
+    if ((vmidReg & 0xfu) != (vmid & 0xfu)) return false;
+    return true;
+}
+
+// The Presented report names the exact frame: a version sequence, the registry backing generation the producer was
+// bound to, and a nonzero latch token minted only after latchConfirmed(). All zero is "no evidence" and is refused
+// by the service. 48 bytes; the canonical companion definition lives in src/phxbringup/v2/PhxV2Tables.h (MIT) and
+// the two must stay byte-identical (both static_assert 48).
+struct PhxSurfPresentEsc {
+    uint32_t version;     // 1
+    uint32_t surfaceID;
+    uint32_t plane;
+    uint32_t head;
+    uint32_t backingRef;
+    uint32_t status;      // out: phx::Status
+    uint64_t seq;
+    uint64_t latchToken;
+    void    *identity;    // the IOSurface object the display path flipped (compared with the registry's)
+};
+static_assert(sizeof(PhxSurfPresentEsc) == 48, "PhxSurfPresentEsc v1 is 48 bytes");
+
+// Resolve an authorized surface object to the shared backing generation and the newest COMPOSITED version that
+// carries it. The display path calls this BEFORE programming a flip; `Ok` means "this object, this backing, this
+// version is presentable evidence". id-only lookup is deliberately impossible: `identity` is the IOSurface object.
+struct PhxSurfResolveEsc {
+    uint32_t version;     // 1
+    uint32_t surfaceID;
+    uint32_t plane;
+    uint32_t status;      // out: phx::Status
+    uint32_t backingRef;  // out: SharedRef.raw of the live registry entry
+    uint32_t state;       // out: 3 = the resolved version is Composited
+    uint64_t seq;         // out: the newest composited version bound to backingRef
+    void    *identity;    // in: the IOSurface object the display path holds
+};
+static_assert(sizeof(PhxSurfResolveEsc) == 40, "PhxSurfResolveEsc v1 is 40 bytes");
+
+inline constexpr uint32_t kPhxSurfPresentVersion = 1;
+inline constexpr uint32_t kPhxSurfResolveVersion = 1;
+inline constexpr const char *kPhxSurfPresentFn = "phxSurfPresent";
+inline constexpr const char *kPhxSurfResolveFn = "phxSurfResolve";
+
 } // namespace phx::dcnzc

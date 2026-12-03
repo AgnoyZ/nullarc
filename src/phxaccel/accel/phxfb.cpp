@@ -41,6 +41,10 @@ SYSCTL_INT(_debug, OID_AUTO, phxfb_alias, CTLFLAG_RW | CTLFLAG_LOCKED, &gAlias, 
            "1 = frames are copied into the scan-out through its system-RAM address (the carve-out), 0 = through the GPU's BAR");
 int gPhxZeroCopy = 0;
 static SInt64 gZcFlips, gZcFaults, gZcFallbacks, gZcReuses, gZcTlbFlushes, gZcPendingWaits;
+// The Presented handoff (build 36 v2): a frame is counted here only after its OWN HUBP latch was confirmed and
+// the PhxBringup fence accepted the exact (object, version, backing, head, latch token). The unconfirmed counter
+// is the fail-closed side: a programmed flip displaced before it latched, or a latch the service refused.
+static SInt64 gZcPresented, gZcPresentUnconfirmed, gZcPresentRefused, gZcPresentUnresolved;
 static int gZcLastStatus = 0;
 static unsigned int gZcLastFmt = 0;
 int gPhxHwCursor = 0;
@@ -58,6 +62,10 @@ SYSCTL_QUAD(_debug, OID_AUTO, phxfb_zc_fallbacks, CTLFLAG_RD | CTLFLAG_LOCKED, &
 SYSCTL_QUAD(_debug, OID_AUTO, phxfb_zc_reuses, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcReuses, "DCN zero-copy VMID slots safely recycled via MMHUB TLB flush");
 SYSCTL_QUAD(_debug, OID_AUTO, phxfb_zc_tlb_flushes, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcTlbFlushes, "MMHUB ENG16 TLB invalidations completed for DCN zero-copy");
 SYSCTL_QUAD(_debug, OID_AUTO, phxfb_zc_pending_waits, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcPendingWaits, "DCN zero-copy flips that waited for a prior flip to latch");
+SYSCTL_QUAD(_debug, OID_AUTO, phxfb_zc_presented, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcPresented, "frames whose own HUBP latch was confirmed and accepted by the surface fence");
+SYSCTL_QUAD(_debug, OID_AUTO, phxfb_zc_present_unconfirmed, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcPresentUnconfirmed, "programmed frames displaced before their latch could be confirmed (never reported Presented)");
+SYSCTL_QUAD(_debug, OID_AUTO, phxfb_zc_present_refused, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcPresentRefused, "latch confirmations the PhxBringup fence refused (stale version/backing/object)");
+SYSCTL_QUAD(_debug, OID_AUTO, phxfb_zc_present_unresolved, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcPresentUnresolved, "flips with no composited shared version to attach Presented evidence to");
 SYSCTL_INT(_debug, OID_AUTO, phxfb_zc_last_status, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcLastStatus, 0, "last zero-copy flip status");
 SYSCTL_UINT(_debug, OID_AUTO, phxfb_zc_last_fmt, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcLastFmt, 0, "last zero-copy request pixelFormat");
 SYSCTL_PROC(_debug, OID_AUTO, phxfb_hwcursor, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0,
@@ -97,6 +105,10 @@ static struct sysctl_oid *const kFbOids[] = { &sysctl__debug_phxfb_alias, &sysct
                                               &sysctl__debug_phxfb_zc_flips, &sysctl__debug_phxfb_zc_faults,
                                               &sysctl__debug_phxfb_zc_fallbacks, &sysctl__debug_phxfb_zc_reuses,
                                               &sysctl__debug_phxfb_zc_tlb_flushes, &sysctl__debug_phxfb_zc_pending_waits,
+                                              &sysctl__debug_phxfb_zc_presented,
+                                              &sysctl__debug_phxfb_zc_present_unconfirmed,
+                                              &sysctl__debug_phxfb_zc_present_refused,
+                                              &sysctl__debug_phxfb_zc_present_unresolved,
                                               &sysctl__debug_phxfb_zc_last_status, &sysctl__debug_phxfb_zc_last_fmt,
                                               &sysctl__debug_phxfb_hwcursor, &sysctl__debug_phxfb_hwcur_images,
                                               &sysctl__debug_phxfb_hwcur_moves, &sysctl__debug_phxfb_hwcur_errors,
@@ -158,6 +170,19 @@ class PhxAMDFB : public IOFramebuffer {
     uint32_t fZcVmidsConsumed = 0;
     int fZcFrontSlot = -1;
     bool fZcArmed = false, fZcTripped = false;
+    // The frame this driver programmed but has not yet confirmed latched. It stays pending (and its slot/backing
+    // stay retained) until latchConfirmed() sees HUBP's programmed address/VMID agree with EARLIEST_INUSE and the
+    // pending bit clear; only then is it reported. A HOME return, recycle or replacement first tries once more,
+    // then DROPS the evidence -- an unconfirmed frame is never reported Presented.
+    struct ZcPendingPresent {
+        uint64_t seq = 0;
+        uint64_t address = 0;
+        uint32_t surfaceID = 0, plane = 0, head = 0, backingRef = 0, vmid = 0;
+        void *identity = nullptr;
+        bool valid = false;
+    };
+    ZcPendingPresent fZcPending;
+    uint64_t fZcLatchToken = 0;
     IOBufferMemoryDescriptor *fCurBuf = nullptr;
     uint32_t *fCurKva = nullptr;
     uint64_t fCurPtes[phx::dcncur::kCursorTotalPages]{};
@@ -496,9 +521,8 @@ class PhxAMDFB : public IOFramebuffer {
             if (flip == UINT32_MAX || vmidReg == UINT32_MAX || programmed == UINT64_MAX ||
                 earliest == UINT64_MAX)
                 return false;
-            if (!(flip & (phx::dcnzc::kFlipPending | phx::dcnzc::kFlipUpdateLocked)) &&
-                (vmidReg & 0xfu) == vmid &&
-                programmed == address && earliest == address)
+            if (phx::dcnzc::latchConfirmed(flip, vmidReg, programmed, earliest, vmid) &&
+                programmed == address)
                 return true;
             if (spins++ < 5) IODelay(100);
             else IOSleep(1);
@@ -512,16 +536,98 @@ class PhxAMDFB : public IOFramebuffer {
         uint32_t spins = 0;
         while (mach_absolute_time() < deadline) {
             const uint32_t flip = zcRead(phx::dcnzc::kRegHubpFlipCtl);
+            const uint32_t vmidReg = zcRead(phx::dcnzc::kRegHubpVmid0);
             const uint64_t programmed = zcAddress(phx::dcnzc::kRegHubpPrimLo, phx::dcnzc::kRegHubpPrimHi);
             const uint64_t earliest = zcAddress(phx::dcnzc::kRegHubpEarliestLo, phx::dcnzc::kRegHubpEarliestHi);
-            if (flip == UINT32_MAX || programmed == UINT64_MAX || earliest == UINT64_MAX)
+            if (flip == UINT32_MAX || vmidReg == UINT32_MAX || programmed == UINT64_MAX ||
+                earliest == UINT64_MAX)
                 return false;
-            if (!(flip & (phx::dcnzc::kFlipPending | phx::dcnzc::kFlipUpdateLocked)) &&
-                programmed == earliest) return true;
+            // The programmed VMID is whatever the last flip selected; the predicate only needs it to be a real
+            // VMID and to agree with the register's own low nibble.
+            if (phx::dcnzc::latchConfirmed(flip, vmidReg, programmed, earliest, vmidReg & 0xfu))
+                return true;
             if (spins++ < 5) IODelay(100);
             else IOSleep(1);
         }
         return false;
+    }
+
+    // ---- the Presented handoff to PhxBringup's surface fence -----------------------------------------------
+    // The service is found by class name once (the same in-kernel discovery PhxAccel uses for phxGpuTelemetry).
+    // Both symbols are kernel-only: a user client cannot call platform functions on the service.
+    static IOService *zcBringupService() {
+        static IOService *service = nullptr;
+        IOService *s = __atomic_load_n(&service, __ATOMIC_ACQUIRE);
+        if (s) return s;
+        OSDictionary *match = IOService::serviceMatching("PhxBringup");
+        if (!match) return nullptr;
+        IOService *found = IOService::copyMatchingService(match);
+        match->release();
+        if (!found) return nullptr;
+        if (!OSCompareAndSwapPtr(nullptr, found, reinterpret_cast<void *volatile *>(&service))) found->release();
+        return __atomic_load_n(&service, __ATOMIC_ACQUIRE);
+    }
+    static IOReturn zcCallBringup(const char *fn, void *arg) {
+        IOService *service = zcBringupService();
+        if (!service || !fn || !arg) return kIOReturnNotFound;
+        const OSSymbol *symbol = OSSymbol::withCStringNoCopy(fn);
+        if (!symbol) return kIOReturnNoMemory;
+        const IOReturn r = service->callPlatformFunction(symbol, false, arg, nullptr, nullptr, nullptr);
+        symbol->release();
+        return r;
+    }
+
+    // Before programming a flip, ask the fence which composited version and live backing generation this exact
+    // IOSurface OBJECT belongs to. Failure only means the flip carries no Presented evidence; it never blocks the
+    // scanout (the existing accelerator path decides whether the flip happens at all).
+    bool zcResolvePresentLocked(PhxZeroCopyFlipRequest *request, uint32_t *backingRefOut, uint64_t *seqOut) {
+        phx::dcnzc::PhxSurfResolveEsc e{};
+        e.version = phx::dcnzc::kPhxSurfResolveVersion;
+        e.surfaceID = request->surfaceID;
+        e.plane = request->plane;
+        e.identity = request->surface;
+        if (zcCallBringup(phx::dcnzc::kPhxSurfResolveFn, &e) != kIOReturnSuccess || e.status != 0u ||
+            !e.backingRef || !e.seq)
+            return false;
+        *backingRefOut = e.backingRef;
+        *seqOut = e.seq;
+        return true;
+    }
+
+    // Confirm the pending frame's OWN latch and report it. The predicate is the shared pure helper: pending and
+    // update-locked clear, programmed address == EARLIEST_INUSE, programmed VMID agrees. The address must also be
+    // the exact address this driver programmed -- a later flip to another slot is NOT this frame's latch.
+    void zcConfirmPresentedLocked() {
+        if (!fZcPending.valid) return;
+        const uint32_t flip = zcRead(phx::dcnzc::kRegHubpFlipCtl);
+        const uint32_t vmidReg = zcRead(phx::dcnzc::kRegHubpVmid0);
+        const uint64_t programmed = zcAddress(phx::dcnzc::kRegHubpPrimLo, phx::dcnzc::kRegHubpPrimHi);
+        const uint64_t earliest = zcAddress(phx::dcnzc::kRegHubpEarliestLo, phx::dcnzc::kRegHubpEarliestHi);
+        if (programmed != fZcPending.address ||
+            !phx::dcnzc::latchConfirmed(flip, vmidReg, programmed, earliest, fZcPending.vmid))
+            return;
+        phx::dcnzc::PhxSurfPresentEsc e{};
+        e.version = phx::dcnzc::kPhxSurfPresentVersion;
+        e.surfaceID = fZcPending.surfaceID;
+        e.plane = fZcPending.plane;
+        e.head = fZcPending.head;
+        e.backingRef = fZcPending.backingRef;
+        e.seq = fZcPending.seq;
+        e.latchToken = ++fZcLatchToken;   // minted only here: a VBL arrival or a submit count never reaches this
+        e.identity = fZcPending.identity;
+        const IOReturn r = zcCallBringup(phx::dcnzc::kPhxSurfPresentFn, &e);
+        fZcPending.valid = false;
+        if (r == kIOReturnSuccess && e.status == 0u) OSAddAtomic64(1, &gZcPresented);
+        else OSAddAtomic64(1, &gZcPresentRefused);
+    }
+
+    // The frame is being displaced (HOME, recycle, disable, fault) without a confirmed latch. Its evidence is
+    // dropped, never reported; the slot's own references are released by the caller only after the usual
+    // zcWaitCurrentLatched / HOME safety checks.
+    void zcDropPendingLocked() {
+        if (!fZcPending.valid) return;
+        fZcPending.valid = false;
+        OSAddAtomic64(1, &gZcPresentUnconfirmed);
     }
 
     void zcFlushTable(ZcSlot &slot) {
@@ -675,6 +781,10 @@ class PhxAMDFB : public IOFramebuffer {
 
     IOReturn zcHomeLocked(bool teardownAll) {
         if (!fZcArmed) return kIOReturnSuccess;
+        // The frame being replaced gets one last chance to be recognized as latched; if it never latched, its
+        // evidence is dropped BEFORE the HOME flip overwrites the registers. Nothing is reported on trust.
+        zcConfirmPresentedLocked();
+        zcDropPendingLocked();
         curDisableLocked();
         const uint32_t fault = zcRead(phx::dcnzc::kRegVmFaultStatus);
         if ((fault == UINT32_MAX || (fault & 0xffffu) != 0) && !fZcTripped) {
@@ -902,8 +1012,10 @@ class PhxAMDFB : public IOFramebuffer {
     IOReturn zcFlip(PhxZeroCopyFlipRequest *request) {
         if (!fZcLock) return kIOReturnNotReady;
         IOLockLock(fZcLock);
+        zcConfirmPresentedLocked();   // a frame programmed last call may have latched since
         if (!gPhxZeroCopy || fZcTripped || fStopping || !request ||
-            request->version != PHX_FB_ABI_ZEROCOPY_VERSION || !request->surface || !request->memoryDescriptor) {
+            request->version != PHX_FB_ABI_ZEROCOPY_VERSION || !request->surface || !request->memoryDescriptor ||
+            request->plane != 0 || request->head > 3) {
             gZcLastStatus = !gPhxZeroCopy ? phx::dcnzc::kDisabled : (fZcTripped ? phx::dcnzc::kTripped : phx::dcnzc::kBadArgs);
             IOReturn result = (fZcArmed && !gPhxZeroCopy) ? zcHomeLocked(true) : kIOReturnNotReady;
             IOLockUnlock(fZcLock);
@@ -966,6 +1078,7 @@ class PhxAMDFB : public IOFramebuffer {
         if (entryFlip & phx::dcnzc::kFlipPending) {
             OSAddAtomic64(1, &gZcPendingWaits);
             if (!zcWaitCurrentLatched(25)) {
+                zcDropPendingLocked();
                 request->status = phx::dcnzc::kHwNotReady;
                 gZcLastStatus = request->status;
                 IOReturn home = zcHomeLocked(false);
@@ -973,6 +1086,10 @@ class PhxAMDFB : public IOFramebuffer {
                 OSAddAtomic64(1, &gZcFallbacks);
                 return home == kIOReturnSuccess ? kIOReturnNotReady : home;
             }
+            // The wait above observed the pending frame's OWN latch (programmed == EARLIEST_INUSE, pending
+            // clear): report it now, before this call programs anything else.
+            zcConfirmPresentedLocked();
+            zcDropPendingLocked();
         }
         if (!zcArm()) {
             request->status = phx::dcnzc::kApertureConflict;
@@ -1001,7 +1118,19 @@ class PhxAMDFB : public IOFramebuffer {
         if (slotIndex != fZcFrontSlot || (zcRead(phx::dcnzc::kRegHubpVmid0) & 0xfu) != vmid ||
             zcAddress(phx::dcnzc::kRegHubpPrimLo, phx::dcnzc::kRegHubpPrimHi) != address ||
             (zcRead(phx::dcnzc::kRegHubpSurfaceConfig) & phx::dcnzc::kFormatMask) != targetDcnFmt) {
-            if (!zcWaitCurrentLatched(50) || !zcFlipTo(vmid, address, targetDcnFmt)) {
+            // Ask the fence BEFORE programming: this exact IOSurface object's composited version and live
+            // backing generation. No answer means the flip still runs but carries no Presented evidence.
+            uint32_t presentRef = 0;
+            uint64_t presentSeq = 0;
+            const bool havePresent = zcResolvePresentLocked(request, &presentRef, &presentSeq);
+            if (!havePresent) OSAddAtomic64(1, &gZcPresentUnresolved);
+            const bool latched = zcWaitCurrentLatched(50);
+            if (latched) {
+                // The wait observed the frame programmed LAST call latch; report it before replacing it.
+                zcConfirmPresentedLocked();
+            }
+            zcDropPendingLocked();
+            if (!latched || !zcFlipTo(vmid, address, targetDcnFmt)) {
                 request->status = phx::dcnzc::kLockTimeout;
                 gZcLastStatus = request->status;
                 IOReturn home = zcHomeLocked(true);
@@ -1010,6 +1139,18 @@ class PhxAMDFB : public IOFramebuffer {
                 return home == kIOReturnSuccess ? kIOReturnBusy : home;
             }
             fZcFrontSlot = slotIndex;
+            if (havePresent) {
+                fZcPending = ZcPendingPresent{};
+                fZcPending.seq = presentSeq;
+                fZcPending.address = address;
+                fZcPending.surfaceID = request->surfaceID;
+                fZcPending.plane = request->plane;
+                fZcPending.head = request->head;
+                fZcPending.backingRef = presentRef;
+                fZcPending.vmid = vmid;
+                fZcPending.identity = request->surface;
+                fZcPending.valid = true;
+            }
         }
         request->status = phx::dcnzc::kOk;
         gZcLastStatus = request->status;

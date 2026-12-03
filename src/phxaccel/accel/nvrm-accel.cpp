@@ -2412,6 +2412,8 @@ static bool nvAccelIopFlip(IOService *fb, unsigned head, IOSurface *s, void *pip
         request.pitch = static_cast<unsigned int>(pitch);
         request.surface = s;
         request.memoryDescriptor = s->getMemoryDescriptor();
+        request.head = head;   // v2: the latch-confirmed Presented report names this head
+        request.plane = 0;
         const OSSymbol *symbol = OSSymbol::withCStringNoCopy(PHX_FB_FN_ZEROCOPY_FLIP);
         IOReturn result = symbol ? fb->callPlatformFunction(symbol, false, &request, nullptr, nullptr, nullptr) : kIOReturnNoMemory;
         if (symbol) symbol->release();
