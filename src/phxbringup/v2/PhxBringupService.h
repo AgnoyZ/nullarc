@@ -112,7 +112,8 @@ public:
                                phx_os_mem **memOut, void **identityOut);
     phx::Status surfaceIdentity(task_t task, uint32_t surfaceID, void **identityOut);
     static void releaseSurfaceIdentity(void *user, void *identity);
-    phx::Status surfaceComposite(task_t task, uint32_t surfaceID, uint32_t plane, uint64_t seq, int32_t actorPid);
+    phx::Status surfaceComposite(task_t task, uint32_t surfaceID, uint32_t plane, uint64_t seq,
+                                 uint32_t actorConnId);
     // The display path's exact-object resolve (kernel platform function phxSurfResolve): given the IOSurface
     // object it is about to scan out, the live registry backing generation and the newest COMPOSITED version
     // bound to it. Ok only when all three exist; the caller then programs the flip and reports the latch.
@@ -123,7 +124,23 @@ public:
     // with pending clear. Every link is re-checked here; a reset-revoked entry refuses.
     phx::Status surfacePresentLatched(void *identity, uint32_t surfaceID, uint32_t plane, uint64_t seq,
                                       uint32_t backingRef, uint32_t head, uint64_t latchToken);
+    // DCN backing lease (kernel platform functions phxSurfDcnAcquire/phxSurfDcnRelease). Acquire pins the live
+    // registry entry, verifies the caller's layout against it, enumerates every 4 KiB physical page and answers
+    // the backing generation + newest composited version. The display builds its page table from THESE pages and
+    // compares them with its own descriptor's; it releases the pin only after HOME/latch says the pages are no
+    // longer scanned. Present2 additionally requires the pin and re-checks the version against it.
+    phx::Status surfaceDcnAcquire(void *identity, uint32_t surfaceID, uint32_t plane, uint32_t head,
+                                  uint32_t width, uint32_t height, uint32_t pitch, uint32_t fourcc,
+                                  uint64_t *pages, uint32_t maxPages, uint32_t *pageCountOut,
+                                  uint32_t *backingRefOut, uint64_t *seqOut, uint64_t *leaseOut);
+    phx::Status surfaceDcnRelease(uint64_t lease, uint32_t head);
+    phx::Status surfacePresentLatched2(void *identity, uint32_t surfaceID, uint32_t plane, uint64_t seq,
+                                       uint32_t backingRef, uint32_t head, uint64_t latchToken, uint64_t lease,
+                                       uint64_t address, uint32_t vmid);
     bool surfShareEnabled() const { return __atomic_load_n(&surfShareGate_, __ATOMIC_ACQUIRE) != 0; }
+    // A unique id for one user-client connection. Two clients of the same process are distinct producers/consumers;
+    // a bare pid would let one connection composite or cancel another's version.
+    uint32_t nextConnectionId() { return static_cast<uint32_t>(__atomic_add_fetch(&connSeq_, 1, __ATOMIC_RELAXED)); }
     void surfaceTick();     // advances the version state machine (timeouts) from the PM tick
     phx::mm::GpuMapper   *mapper() { return &gpuMapper_; }
     phx::vm::VmidLender  &lender() { return lender_; }
@@ -248,6 +265,21 @@ private:
     volatile UInt32 claimed_ = 0;        // 1 after claimAccel registered the accelerator match (once per boot)
     volatile SInt32 sessionOpen_ = 0;
     volatile SInt32 surfShareGate_ = 0;  // debug.phx_surfshare: selector 23's mutating ops, DEFAULT OFF
+    volatile SInt32 connSeq_ = 0;        // a per-connection id: ARM/COMPOSITE/CANCEL are connection-scoped, not pid
+    // Display pins (one per scanning slot). Each holds one SurfaceShare reference over the exact backing the DCN
+    // branch programmed, so neither a producer's release nor a reset can free pages that may still be scanned.
+    struct DcnLease {
+        bool      used = false;
+        uint64_t  token = 0;
+        phx::mm::SharedRef ref{};
+        uint32_t  surfaceID = 0, plane = 0, head = 0, backingRef = 0;
+        uint64_t  seq = 0;          // the composited version the pin was taken for (0 = none)
+        void     *identity = nullptr;
+    };
+    static constexpr uint32_t kDcnLeases = 16;
+    DcnLease      dcnLeases_[kDcnLeases]{};
+    uint64_t      dcnLeaseToken_ = 0;
+    phx_os_mutex *dcnLock_ = nullptr;
     uint32_t      shareGen_ = 0;         // the scheduler generation the surface registry's epoch matches (PM tick)
     volatile SInt32 softResets_ = 0;
     volatile SInt32 umaAliasMatched_ = 0;

@@ -239,6 +239,7 @@ bool PhxBringup::start(IOService *provider) {
     pspLock_ = phx_os_mutex_alloc(os_, "v2-psp", PHX_OS_RANK_SMU);
     telemetryLock_ = phx_os_mutex_alloc(os_, "v2-telemetry", PHX_OS_RANK_TELEMETRY);
     sysctlLock_ = phx_os_mutex_alloc(os_, "v2-sysctl", PHX_OS_RANK_NONE);
+    dcnLock_ = phx_os_mutex_alloc(os_, "v2-dcn-lease", PHX_OS_RANK_NONE);
     if (!stateLock_ || !gpuLock_ || !pspLock_ || !telemetryLock_ || !sysctlLock_) {
         IOLog("PhxBringup: v2 lock allocation failed\n");
         teardown();
@@ -414,6 +415,7 @@ void PhxBringup::teardown() {
     if (pspLock_) { phx_os_mutex_free(pspLock_); pspLock_ = nullptr; }
     if (telemetryLock_) { phx_os_mutex_free(telemetryLock_); telemetryLock_ = nullptr; }
     if (sysctlLock_) { phx_os_mutex_free(sysctlLock_); sysctlLock_ = nullptr; }
+    if (dcnLock_) { phx_os_mutex_free(dcnLock_); dcnLock_ = nullptr; }
     if (os_) {
         phx_os_ctx_destroy(os_);
         os_ = nullptr;
@@ -1307,10 +1309,34 @@ IOReturn PhxBringup::callPlatformFunction(const OSSymbol *fn, bool wait, void *p
         // fence re-checks everything: the exact IOSurface object, the version, the live backing generation, the
         // Composited state, and a nonzero latch token. The reply is in band so the caller can log the refusal.
         if (!p1) return kIOReturnBadArgument;
+        const uint32_t version = *static_cast<const uint32_t *>(p1);
+        if (version == phx::v2::kPhxSurfPresentVersion2) {
+            phx::v2::PhxSurfPresentEsc2 *e = static_cast<phx::v2::PhxSurfPresentEsc2 *>(p1);
+            e->status = static_cast<uint32_t>(surfacePresentLatched2(
+                e->identity, e->surfaceID, e->plane, e->seq, e->backingRef, e->head, e->latchToken, e->lease,
+                e->address, e->vmid));
+            return kIOReturnSuccess;
+        }
         phx::v2::PhxSurfPresentEsc *e = static_cast<phx::v2::PhxSurfPresentEsc *>(p1);
         if (e->version != phx::v2::kPhxSurfPresentVersion) return kIOReturnUnsupported;
         e->status = static_cast<uint32_t>(surfacePresentLatched(e->identity, e->surfaceID, e->plane, e->seq,
                                                                 e->backingRef, e->head, e->latchToken));
+        return kIOReturnSuccess;
+    }
+    if (fn && fn->isEqualTo(phx::v2::kPhxSurfDcnAcquireFn)) {
+        if (!p1) return kIOReturnBadArgument;
+        phx::v2::PhxSurfDcnAcquireEsc *e = static_cast<phx::v2::PhxSurfDcnAcquireEsc *>(p1);
+        if (e->version != phx::v2::kPhxSurfDcnAcquireVersion || !e->pages) return kIOReturnUnsupported;
+        e->status = static_cast<uint32_t>(surfaceDcnAcquire(
+            e->identity, e->surfaceID, e->plane, e->head, e->width, e->height, e->pitch, e->format, e->pages,
+            e->maxPages, &e->pageCount, &e->backingRef, &e->seq, &e->lease));
+        return kIOReturnSuccess;
+    }
+    if (fn && fn->isEqualTo(phx::v2::kPhxSurfDcnReleaseFn)) {
+        if (!p1) return kIOReturnBadArgument;
+        phx::v2::PhxSurfDcnReleaseEsc *e = static_cast<phx::v2::PhxSurfDcnReleaseEsc *>(p1);
+        if (e->version != phx::v2::kPhxSurfDcnReleaseVersion) return kIOReturnUnsupported;
+        e->status = static_cast<uint32_t>(surfaceDcnRelease(e->lease, e->head));
         return kIOReturnSuccess;
     }
     return IOService::callPlatformFunction(fn, wait, p1, p2, p3, p4);

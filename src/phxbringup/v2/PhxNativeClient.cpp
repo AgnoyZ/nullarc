@@ -41,6 +41,8 @@ bool IOAccelPhxNativeClient::initWithTask(task_t owningTask, void *securityID, U
 bool IOAccelPhxNativeClient::start(IOService *provider) {
     owner_ = OSDynamicCast(PhxBringup, provider);
     if (!owner_) return false;
+    connId_ = owner_->nextConnectionId();
+    if (!connId_) return false;
     if (owner_->sessionClaim()) sessionClaimed_ = true;
     prepareLock_ = phx_os_mutex_alloc(owner_->osCtx(), "v2-client-prep", PHX_OS_RANK_NONE);
     if (!prepareLock_) return false;
@@ -422,6 +424,10 @@ IOReturn IOAccelPhxNativeClient::doSubmit(IOExternalMethodArguments *a) {
         if (r != phx::Status::Ok) return statusToIor(r);
         emitted_ = t.seq;
         noteTicket(t.seq, t.generation);
+        // Bind this exact ticket to the writable shared backing(s) this connection has mapped in this VMID at the
+        // moment of submission. ARM later requires the binding, so a ticket from before the import/release (or
+        // from another VMID/connection) cannot arm a version of that plane.
+        table_.noteSubmitShared(t.seq, vmid_);
         table_.setLastSeq(t.seq);
         owner_->vmidNoteSeq(vmid_, t.seq);
         if (haveFence) {

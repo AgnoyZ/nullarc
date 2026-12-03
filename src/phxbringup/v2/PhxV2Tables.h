@@ -339,5 +339,69 @@ static_assert(sizeof(PhxSurfResolveEsc) == 40, "PhxSurfResolveEsc v1 is 40 bytes
 static constexpr uint32_t kPhxSurfResolveVersion = 1;
 static constexpr const char *kPhxSurfResolveFn = "phxSurfResolve";
 
+// The DCN branch's backing acquisition (kernel to kernel). It pins the ONE canonical registry backing the display
+// is about to scan, verifies the caller's layout against the entry's authoritative one, and answers with every
+// 4 KiB physical page of the plane, so the display builds its page table from the registry's pages -- not from
+// its own descriptor -- and the two can be compared page by page. `lease` is the pin; the display releases it
+// only after HOME/latch has confirmed the pages are no longer scanned. Byte-identical companion:
+// src/phxaccel/accel/phx_dcn_zerocopy.h.
+struct PhxSurfDcnAcquireEsc {
+    uint32_t version;      // 1
+    uint32_t surfaceID;
+    uint32_t plane;
+    uint32_t head;
+    uint32_t width;
+    uint32_t height;
+    uint32_t pitch;
+    uint32_t format;       // PHXN_SS_FMT_*
+    uint32_t maxPages;     // capacity of `pages`
+    uint32_t status;       // out: phx::Status
+    uint32_t backingRef;   // out: the pinned entry's SharedRef.raw
+    uint32_t pageCount;    // out: pages written (<= maxPages)
+    uint32_t reserved[3];  // 0; pads the two pointers to their 8-byte alignment and the struct to 96 B
+    uint64_t seq;          // out: newest composited version bound to this backing (0 = none)
+    uint64_t lease;        // out: display pin token (0 = not pinned)
+    void    *identity;     // in: the IOSurface object the display holds
+    uint64_t *pages;       // in: caller's array; out: physical addresses of page 0..pageCount-1
+};
+static_assert(sizeof(PhxSurfDcnAcquireEsc) == 96, "PhxSurfDcnAcquireEsc v1 is 96 bytes");
+static constexpr uint32_t kPhxSurfDcnAcquireVersion = 1;
+static constexpr const char *kPhxSurfDcnAcquireFn = "phxSurfDcnAcquire";
+
+// Release the display pin. The caller names the exact lease and head it took; an unknown/stale lease is refused.
+struct PhxSurfDcnReleaseEsc {
+    uint32_t version;      // 1
+    uint32_t head;
+    uint32_t status;       // out: phx::Status
+    uint32_t reserved;
+    uint64_t lease;
+};
+static_assert(sizeof(PhxSurfDcnReleaseEsc) == 24, "PhxSurfDcnReleaseEsc v1 is 24 bytes");
+static constexpr uint32_t kPhxSurfDcnReleaseVersion = 1;
+static constexpr const char *kPhxSurfDcnReleaseFn = "phxSurfDcnRelease";
+
+// v2 of the latch report: the display names the pin (lease), the address and VMID it actually saw latched, in
+// addition to the v1 evidence. The service requires the lease to be the exact pin over (surface, plane, backing,
+// head) and, when the pin recorded a composited version, the same seq. v1 stays accepted for a kernel caller that
+// only has the object (it is never reachable from user space).
+struct PhxSurfPresentEsc2 {
+    uint32_t version;      // 2
+    uint32_t surfaceID;
+    uint32_t plane;
+    uint32_t head;
+    uint32_t backingRef;
+    uint32_t status;       // out: phx::Status
+    uint64_t seq;
+    uint64_t latchToken;
+    void    *identity;
+    uint64_t lease;
+    uint64_t address;      // the HUBP primary address the display read back
+    uint32_t vmid;         // the HUBP VMID nibble it read back
+    uint32_t reserved;
+};
+static_assert(sizeof(PhxSurfPresentEsc2) == 72, "PhxSurfPresentEsc2 v2 is 72 bytes");
+static constexpr uint32_t kPhxSurfPresentVersion2 = 2;
+static constexpr const char *kPhxSurfPresentFn2 = "phxSurfPresent";
+
 } // namespace v2
 } // namespace phx

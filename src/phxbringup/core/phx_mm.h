@@ -188,6 +188,16 @@ public:
     // Does this client hold a Shared Bo over exactly (surfaceID, plane) whose grant includes `needPerm`? On true,
     // *refOut is that Bo's registry reference (the shell compares it with the version's bound backing).
     bool   holdsSharedSurface(uint32_t surfaceID, uint32_t plane, uint32_t needPerm, SharedRef *refOut);
+    // ---- submit -> backing binding -------------------------------------------------------------------------
+    // ARM may only bind a ticket that this client actually submitted while it held the SAME writable shared
+    // backing mapped in the SAME GPUVM context. noteSubmitShared is called by the shell after Scheduler::submit
+    // returned Ok; it snapshots every Shared+ShareWrite Bo of this client that currently has a GPU mapping, with
+    // the ticket and VMID. A ticket from before the import/release, one submitted in another VMID, or one from
+    // another connection therefore cannot arm a version of this plane. This is still not a proof of what the IB
+    // writes (PhxBringup does not parse command streams); it binds the ticket's execution context to the grant.
+    void   noteSubmitShared(uint64_t seq, uint32_t vmid);
+    bool   sharedWriteBinding(uint64_t seq, uint32_t surfaceID, uint32_t plane, SharedRef ref,
+                              uint32_t vmid) const;
     // Frees the BO: unmaps every GPU mapping at once, then releases the backing, or holds it as a zombie until the
     // GPU has retired `lastSeq` (#18). Returns NotFound for an unknown or stale userspace handle.
     Status free        (uint32_t userspaceHandle, uint64_t lastSeq);
@@ -262,6 +272,22 @@ private:
     struct Zombie { Bo bo; uint64_t seq; };
     Zombie   zq_[kMaxZombies];
     uint32_t nZombies_;
+
+    // (ticket, VMID) -> writable shared Bo snapshot. Fixed ring; a later submit overwrites the oldest. A binding
+    // that has been overwritten can no longer arm (fail closed), which is the bounded-history contract of the
+    // recent-ticket ring above it.
+    struct SharedWrite {
+        uint64_t  seq = 0;
+        uint32_t  vmid = 0;
+        uint32_t  bo = 0;          // the BoHandle raw value at submit time (slot+generation)
+        SharedRef ref{};
+        uint32_t  surfaceID = 0, plane = 0, perm = 0;
+    };
+    static constexpr uint32_t kSharedWriteRing = 64;
+    SharedWrite sw_[kSharedWriteRing]{};
+    uint32_t    swPos_ = 0;
+    uint32_t    swCount_ = 0;
+    void dropSharedWritesLocked(uint32_t boRaw);   // the grant/mapping a binding names is gone
 
     uint64_t visUsed_ = 0, hiUsed_ = 0, gttUsed_ = 0, hostUsed_ = 0, umaUsed_ = 0, sharedUsed_ = 0;
     uint32_t sharedBos_ = 0;

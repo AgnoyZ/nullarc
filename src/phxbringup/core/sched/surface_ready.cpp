@@ -232,6 +232,20 @@ Status SurfaceReady::stateOf(uint32_t surfaceID, uint32_t plane, uint64_t seq, S
     return Status::Ok;
 }
 
+Status SurfaceReady::stateChecked(uint32_t surfaceID, uint32_t plane, uint64_t seq, uint32_t heldBackingRef,
+                                  SurfState *out) const {
+    if (!lock_ || !out || !heldBackingRef) return Status::BadArgument;
+    phx_os_mutex_lock(lock_);
+    const Version *v = findLocked(surfaceID, plane, seq);
+    if (!v || v->backingRef != heldBackingRef) {
+        phx_os_mutex_unlock(lock_);
+        return Status::StaleHandle;
+    }
+    *out = v->state;
+    phx_os_mutex_unlock(lock_);
+    return Status::Ok;
+}
+
 bool SurfaceReady::newest(uint32_t surfaceID, uint32_t plane, SurfState want, uint64_t *seqOut,
                           SurfState *stateOut) const {
     if (!lock_) return false;

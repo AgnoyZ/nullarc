@@ -120,6 +120,11 @@ public:
     void advance(uint64_t nowNs);
 
     Status stateOf(uint32_t surfaceID, uint32_t plane, uint64_t seq, SurfState *out) const;
+    // READY as a holder asks it: the version must be bound to the SAME registry backing generation the caller
+    // currently holds (its own SharedRef). A client that can name the surface but holds a different/stale backing
+    // gets StaleHandle instead of someone else's version state.
+    Status stateChecked(uint32_t surfaceID, uint32_t plane, uint64_t seq, uint32_t heldBackingRef,
+                        SurfState *out) const;
     // The newest version at/above `atLeast` for the key (Ready, Composited or Presented). False when none.
     bool newest(uint32_t surfaceID, uint32_t plane, SurfState atLeast, uint64_t *seqOut, SurfState *stateOut) const;
 

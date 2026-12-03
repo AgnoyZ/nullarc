@@ -263,7 +263,8 @@ Status BoTable::createShared(SharedRef ref, phx_os_mem *mem, uint64_t bytes, uin
 }
 
 bool BoTable::holdsSharedSurface(uint32_t surfaceID, uint32_t plane, uint32_t needPerm, SharedRef *refOut) {
-    if (!surfaceID || !needPerm) return false;
+    // needPerm == 0 asks "any live grant"; otherwise every named right must be held.
+    if (!surfaceID) return false;
     bool found = false;
     lock();
     for (uint32_t h = 1; h < kMaxBos; h++) {
@@ -277,6 +278,65 @@ bool BoTable::holdsSharedSurface(uint32_t surfaceID, uint32_t plane, uint32_t ne
     }
     unlock();
     return found;
+}
+
+// ---- ticket -> writable-shared-backing binding ----------------------------------------------------------
+void BoTable::noteSubmitShared(uint64_t seq, uint32_t vmid) {
+    if (!seq || !vmid || !share_) return;
+    lock();
+    if (!sharedBos_) { unlock(); return; }
+    for (uint32_t h = 1; h < kMaxBos; h++) {
+        const Bo &b = bos_[h];
+        if (!b.live() || b.backing != Backing::Shared || (b.sharePerm & ShareWrite) == 0) continue;
+        bool mapped = false;
+        for (uint32_t i = 0; i < kMaxMaps; i++) {
+            const Map &m = maps_[i];
+            if (m.used && m.bo.slot() == h && m.bo.gen() == b.gen) { mapped = true; break; }
+        }
+        if (!mapped) continue;
+        SharedWrite &w = sw_[swPos_];
+        w = SharedWrite{};
+        w.seq = seq;
+        w.vmid = vmid;
+        w.bo = makeHandle(h, b.gen).raw;
+        w.ref = b.share;
+        w.surfaceID = b.shareSurfaceID;
+        w.plane = b.sharePlane;
+        w.perm = b.sharePerm;
+        swPos_ = (swPos_ + 1) % kSharedWriteRing;
+        if (swCount_ < kSharedWriteRing) swCount_++;
+    }
+    unlock();
+}
+
+bool BoTable::sharedWriteBinding(uint64_t seq, uint32_t surfaceID, uint32_t plane, SharedRef ref,
+                                 uint32_t vmid) const {
+    if (!seq || !surfaceID || !ref.valid() || !vmid) return false;
+    const_cast<BoTable *>(this)->lock();
+    bool ok = false;
+    for (uint32_t k = 0; k < swCount_; k++) {
+        const SharedWrite &w = sw_[k];
+        if (!w.seq || w.seq != seq || w.vmid != vmid || w.surfaceID != surfaceID || w.plane != plane ||
+            w.ref.raw != ref.raw || (w.perm & ShareWrite) == 0)
+            continue;
+        // The binding is only valid while the exact Bo generation it names is still the client's writable shared
+        // grant. A release bumps the slot generation, so a stale binding resolves to nothing here.
+        BoHandle bh{w.bo};
+        if (bh.slot() >= kMaxBos) continue;
+        const Bo &b = const_cast<BoTable *>(this)->bos_[bh.slot()];
+        if (b.live() && b.gen == bh.gen() && b.backing == Backing::Shared &&
+            b.share.raw == ref.raw && (b.sharePerm & ShareWrite)) {
+            ok = true;
+            break;
+        }
+    }
+    const_cast<BoTable *>(this)->unlock();
+    return ok;
+}
+
+void BoTable::dropSharedWritesLocked(uint32_t boRaw) {
+    for (uint32_t k = 0; k < swCount_; k++)
+        if (sw_[k].bo == boRaw) sw_[k] = SharedWrite{};
 }
 
 // ---- release helpers ------------------------------------------------------------------------------------
@@ -321,6 +381,7 @@ Status BoTable::releaseCommon(uint32_t userspaceHandle, uint64_t lastSeq, bool r
     if (requireShared != shared) { unlock(); return requireShared ? Status::BadArgument : Status::Unsupported; }
     reapLocked(false);
     unmapAllLocked(userspaceHandle, b);
+    dropSharedWritesLocked(makeHandle(userspaceHandle, b->gen).raw);   // a released grant can no longer arm
     if (b->backing == Backing::Uma) {
         const uint64_t freedBytes = b->size;
         umaUsed_ = umaUsed_ >= freedBytes ? umaUsed_ - freedBytes : 0;
@@ -419,7 +480,9 @@ Status BoTable::map(uint32_t userspaceHandle, uint64_t vaCanon, uint64_t off, ui
     }
     for (uint32_t i = 0; i < kMaxMaps; i++) {
         if (maps_[i].used && maps_[i].bo.slot() == userspaceHandle && maps_[i].va == va && maps_[i].size == size) {
+            const uint32_t boRaw = maps_[i].bo.raw;
             maps_[i].used = false; liveMaps_--;
+            dropSharedWritesLocked(boRaw);   // the PTE this binding relied on is gone
             if (vmid_ && gpu_) gpu_->unmap(vmid_, va, size);
             unlock();
             return Status::Ok;
