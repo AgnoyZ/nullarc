@@ -3,10 +3,10 @@ Subject: [PATCH] radv/darwin: opt-in selector-23 shared-surface provider
 
 --- a/src/amd/common/darwin/ac_darwin_kext.h
 +++ b/src/amd/common/darwin/ac_darwin_kext.h
-@@ -99,6 +99,46 @@
+@@ -99,6 +99,52 @@
  struct acd_kext *acd_kext_create(const struct acd_kext_ops *ops, void *ctx);
  void acd_kext_destroy(struct acd_kext *k);
-
+ 
 +/* ---- opt-in selector-23 provider (NVMTLDriver) ----
 + *
 + * The kernel records a successful submit ticket on the io_connect_t that made
@@ -42,20 +42,34 @@ Subject: [PATCH] radv/darwin: opt-in selector-23 shared-surface provider
 + * is consumed and cleared by the next successful submit on this connection. */
 +void acd_surf_share_declare_target(uint32_t surfaceID, uint32_t plane, uint32_t generation);
 +void acd_surf_share_clear_target(void);
-+/* Exact seq recorded by the last successful submit on this process's N48N
-+ * connection. Used by NVMTL to fence the command buffer it just submitted; it
-+ * is never inferred from a global newest-seq ring. */
-+uint64_t acd_surf_share_last_ticket(void);
++/* The declaration is bound to the calling thread and consumed only by the next
++ * successful submit on that SAME thread; another queue/connection's submit on a
++ * different thread cannot inherit the frame identity. */
++/* Exact receipt of ONE successful submit made while a frame target was declared.
++ * Returns 1 only when a target was declared, this submit really succeeded, and
++ * no other submit consumed the declaration. NVMTL must call this immediately
++ * after its own QueueSubmit, on the same thread under its submit mutex. The
++ * provider callback receives the same exact identity it declared. A zero or
++ * failure leaves the caller with no publication evidence. */
++int acd_surf_share_submit_receipt(uint32_t *surfaceID, uint32_t *plane, uint32_t *generation, uint64_t *seq);
 +
  /* Backend selection: RADV_DARWIN_MOCK=1 gives the in-process mock, otherwise the
   * IOKit transport (IOServiceOpen of Navi48Bringup, type 'N48N'). Logs one clear
   * stderr line and returns -errno on failure. */
 --- a/src/amd/common/darwin/ac_darwin_kext.c
 +++ b/src/amd/common/darwin/ac_darwin_kext.c
-@@ -74,6 +74,64 @@
+@@ -8,6 +8,7 @@
+ #include "ac_darwin_kext.h"
+ 
+ #include <errno.h>
++#include <pthread.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -74,6 +75,98 @@
     void *ctx;
  };
-
+ 
 +/* One process-wide producer registration, installed by the Metal plugin. No
 + * connection is opened here: the provider borrows the one the IOKit transport
 + * already owns. A stale provider must never outlive the submitter connection.
@@ -64,7 +78,13 @@ Subject: [PATCH] radv/darwin: opt-in selector-23 shared-surface provider
 +static const struct acd_surf_share_provider *volatile acd_surf_provider;
 +static uint32_t acd_target_ready;
 +static uint32_t acd_target_surface, acd_target_plane, acd_target_generation;
-+static uint64_t acd_last_ticket;
++static pthread_t acd_target_thread;
++/* One-shot receipt of the successful submit that consumed the declared target.
++ * Cleared at every declare/clear/close; never a global newest ticket. The
++ * submit mutex in the producer serialises declaration, submit and receipt. */
++static uint32_t acd_receipt_ready;
++static uint32_t acd_receipt_surface, acd_receipt_plane, acd_receipt_generation;
++static uint64_t acd_receipt_seq;
 +
 +const struct acd_surf_share_provider *
 +acd_surf_share_provider(void)
@@ -84,6 +104,9 @@ Subject: [PATCH] radv/darwin: opt-in selector-23 shared-surface provider
 +   __atomic_store_n(&acd_target_surface, surfaceID, __ATOMIC_RELAXED);
 +   __atomic_store_n(&acd_target_plane, plane, __ATOMIC_RELAXED);
 +   __atomic_store_n(&acd_target_generation, generation, __ATOMIC_RELAXED);
++   acd_target_thread = pthread_self();
++   __atomic_store_n(&acd_receipt_ready, 0u, __ATOMIC_RELEASE);
++   __atomic_store_n(&acd_receipt_seq, 0ull, __ATOMIC_RELAXED);
 +   __atomic_store_n(&acd_target_ready, surfaceID && generation ? 1u : 0u, __ATOMIC_RELEASE);
 +}
 +
@@ -91,12 +114,26 @@ Subject: [PATCH] radv/darwin: opt-in selector-23 shared-surface provider
 +acd_surf_share_clear_target(void)
 +{
 +   __atomic_store_n(&acd_target_ready, 0u, __ATOMIC_RELEASE);
++   __atomic_store_n(&acd_receipt_ready, 0u, __ATOMIC_RELEASE);
++   __atomic_store_n(&acd_receipt_seq, 0ull, __ATOMIC_RELAXED);
 +}
 +
-+uint64_t
-+acd_surf_share_last_ticket(void)
++int
++acd_surf_share_submit_receipt(uint32_t *surfaceID, uint32_t *plane, uint32_t *generation, uint64_t *seq)
 +{
-+   return __atomic_load_n(&acd_last_ticket, __ATOMIC_ACQUIRE);
++   if (!__atomic_exchange_n(&acd_receipt_ready, 0u, __ATOMIC_ACQ_REL))
++      return 0;
++   const uint32_t s = __atomic_load_n(&acd_receipt_surface, __ATOMIC_RELAXED);
++   const uint32_t p = __atomic_load_n(&acd_receipt_plane, __ATOMIC_RELAXED);
++   const uint32_t g = __atomic_load_n(&acd_receipt_generation, __ATOMIC_RELAXED);
++   const uint64_t q = __atomic_load_n(&acd_receipt_seq, __ATOMIC_RELAXED);
++   if (!s || !g || !q)
++      return 0;
++   if (surfaceID) *surfaceID = s;
++   if (plane) *plane = p;
++   if (generation) *generation = g;
++   if (seq) *seq = q;
++   return 1;
 +}
 +
 +static void
@@ -107,17 +144,28 @@ Subject: [PATCH] radv/darwin: opt-in selector-23 shared-surface provider
 +      return;
 +   if (!__atomic_exchange_n(&acd_target_ready, 0u, __ATOMIC_ACQ_REL))
 +      return;   // a normal submit has no frame target: it is never published
++   if (!pthread_equal(acd_target_thread, pthread_self()))
++      return;   // another queue/connection's submit cannot inherit this thread's frame identity
 +   const uint32_t surfaceID = __atomic_load_n(&acd_target_surface, __ATOMIC_RELAXED);
 +   const uint32_t plane = __atomic_load_n(&acd_target_plane, __ATOMIC_RELAXED);
 +   const uint32_t generation = __atomic_load_n(&acd_target_generation, __ATOMIC_RELAXED);
-+   if (surfaceID && generation)
-+      p->note_submit_targeted(seq, surfaceID, plane, generation);
++   if (!surfaceID || !generation)
++      return;
++   /* Publish the exact ticket to the consumer now, then keep the same identity
++    * as the one-shot receipt for this QueueSubmit. Both come from the same
++    * successful kcall; neither is a global newest ticket. */
++   p->note_submit_targeted(seq, surfaceID, plane, generation);
++   __atomic_store_n(&acd_receipt_surface, surfaceID, __ATOMIC_RELAXED);
++   __atomic_store_n(&acd_receipt_plane, plane, __ATOMIC_RELAXED);
++   __atomic_store_n(&acd_receipt_generation, generation, __ATOMIC_RELAXED);
++   __atomic_store_n(&acd_receipt_seq, seq, __ATOMIC_RELAXED);
++   __atomic_store_n(&acd_receipt_ready, 1u, __ATOMIC_RELEASE);
 +}
 +
  /* G6: the service class of the N48N open. A pointer to one of the two string literals below (never to the caller's buffer). */
  static const char *volatile acd_service_class = ACD_SERVICE_PHOENIX;
-
-@@ -118,6 +176,12 @@
+ 
+@@ -118,6 +211,12 @@
  {
     if (!k)
        return;
@@ -130,16 +178,28 @@ Subject: [PATCH] radv/darwin: opt-in selector-23 shared-surface provider
     if (k->ops.close)
        k->ops.close(k->ctx);
     free(k);
-@@ -557,7 +621,12 @@
+@@ -527,6 +626,10 @@
+ 
+    if (plan->n_ibs == 0)
+       return -EINVAL;
++   /* A target may fence exactly ONE kernel submit; a split command buffer has no
++    * single ticket that proves the whole write set. */
++   if (plan->n_ibs > N48N_MAX_IBS)
++      acd_surf_share_clear_target();
+ 
+    for (uint32_t off = 0; off < plan->n_ibs; off += N48N_MAX_IBS) {
+       uint32_t n = plan->n_ibs - off;
+@@ -557,7 +660,13 @@
        if (nout != 1)
           return -EIO;
        seq = sout[0];
-+      __atomic_store_n(&acd_last_ticket, seq, __ATOMIC_RELEASE);
 +      if (seq)
 +         acd_surf_share_note_targeted(seq);
     }
-+   if (!seq)
-+      acd_surf_share_clear_target();   // a failed/early-returned submit never publishes a stale target
++   if (!seq) {
++      /* No kernel submit succeeded: consume nothing and leave no one-shot target behind. */
++      acd_surf_share_clear_target();
++   }
     *last_seqno = seq;
     return 0;
  }
@@ -163,10 +223,10 @@ Subject: [PATCH] radv/darwin: opt-in selector-23 shared-surface provider
        .map = iokit_map,
 --- a/src/amd/vulkan/winsys/amdgpu/radv_darwin_scanout.c
 +++ b/src/amd/vulkan/winsys/amdgpu/radv_darwin_scanout.c
-@@ -66,7 +66,47 @@
+@@ -66,7 +66,48 @@
     return 0;
  }
-
+ 
 +/* The plugin dlopens this dylib and installs its provider through this versioned
 + * ABI. Installing or clearing a provider changes no pixel path; the kernel still
 + * proves that a ticket was submitted on the borrowed connection. */
@@ -199,12 +259,13 @@ Subject: [PATCH] radv/darwin: opt-in selector-23 shared-surface provider
 +   acd_surf_share_clear_target();
 +}
 +
-+/* Exact ticket of the last successful submit on this process's N48N connection.
-+ * NVMTL calls this under the submit mutex immediately after QueueSubmit returns. */
-+API uint64_t
-+radv_darwin_surf_share_last_ticket(void)
++/* Exact one-shot receipt of the successful submit that consumed the declared
++ * frame target. NVMTL calls this under its QueueSubmit mutex immediately after
++ * the call; zero means no provable single-target receipt and old path only. */
++API int
++radv_darwin_surf_share_submit_receipt(uint32_t *surfaceID, uint32_t *plane, uint32_t *generation, uint64_t *seq)
 +{
-+   return acd_surf_share_last_ticket();
++   return acd_surf_share_submit_receipt(surfaceID, plane, generation, seq);
 +}
 +
 +API int
@@ -214,17 +275,17 @@ Subject: [PATCH] radv/darwin: opt-in selector-23 shared-surface provider
 --- a/src/amd/vulkan/winsys/amdgpu/radv_darwin_scanout.h
 +++ b/src/amd/vulkan/winsys/amdgpu/radv_darwin_scanout.h
 @@ -12,6 +12,7 @@
-
+ 
  #include <vulkan/vulkan.h>
  #include "navi48_native_abi.h"
 +#include "common/darwin/ac_darwin_kext.h"
-
+ 
  #ifdef __cplusplus
  extern "C" {
 @@ -38,6 +39,16 @@
                            uint64_t *sout, uint32_t *nsout, void *stout, size_t *stoutsz);
  int radv_darwin_n48n_bo_handle(VkDevice dev, VkDeviceMemory mem, uint32_t *handle);
-
+ 
 +/* Opt-in selector-23 bridge: NVMTLDriver registers its provider through this
 + * exported entry and declares the exact frame target before each submit. RADV
 + * consumes that one-shot target only after a successful submit on the same
@@ -233,7 +294,7 @@ Subject: [PATCH] radv/darwin: opt-in selector-23 shared-surface provider
 +int radv_darwin_surf_share_available(void);
 +void radv_darwin_surf_share_declare_target(uint32_t surfaceID, uint32_t plane, uint32_t generation);
 +void radv_darwin_surf_share_clear_target(void);
-+uint64_t radv_darwin_surf_share_last_ticket(void);
++int radv_darwin_surf_share_submit_receipt(uint32_t *surfaceID, uint32_t *plane, uint32_t *generation, uint64_t *seq);
 +
  /* G6 (sandboxed applications): choose the IOService the 'N48N' connection is opened on. cls is "Navi48Bringup" (the default: WindowServer, root tools,
   * command-line programs) or "Navi48Accelerator" (the aux kext's IOAccelerator, the only service a sandboxed application's profile lets it open a user client

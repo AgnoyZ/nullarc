@@ -59,14 +59,13 @@ struct nvmtl_ss_provider_v1 {
 };
 typedef void (*nvmtl_ss_set_provider_fn)(const struct nvmtl_ss_provider_v1 *);
 typedef int (*nvmtl_ss_available_fn)(void);
-typedef uint64_t (*nvmtl_ss_ticket_fn)(void);
-__attribute__((weak)) nvmtl_submit_ticket_fn nvmtl_submit_ticket;
+typedef int (*nvmtl_ss_submit_receipt_fn)(uint32_t *, uint32_t *, uint32_t *, uint64_t *);
+nvmtl_ss_declare_target_fn nvmtl_ss_declare_target;
+nvmtl_ss_submit_receipt_fn nvmtl_ss_submit_receipt;
 
 static nvmtl_ss_set_provider_fn g_ss_set_provider;
-static nvmtl_ss_ticket_fn g_ss_ticket;
 static struct nvmtl_ss_provider_v1 g_ss_provider;
 static int g_ss_provider_installed;
-static uint64_t nvmtl_ss_last_submit(void) { return g_ss_ticket ? g_ss_ticket() : 0; }
 static int nvmtl_ss_ticket_hooks_installed;
 
 static void *nvmtl_ss_provider_adopt(uint64_t connection, int *capable_out)
@@ -107,7 +106,10 @@ static void nvmtl_ss_provider_clear(void)
     // The process-global registration must be dropped here, before the owner (RADV) closes the io_connect_t.
     // Callers must not have to remember phx_ss_adopt_process_client(NULL) alongside this callback.
     phx_ss_adopt_process_client(NULL);
-    if (nvmtl_ss_ticket_hooks_installed) nvmtl_submit_ticket = NULL;
+    if (nvmtl_ss_ticket_hooks_installed) {
+        nvmtl_ss_declare_target = NULL;
+        nvmtl_ss_submit_receipt = NULL;
+    }
     phx_ss_clear_submits();
     nvmtl_ss_log_once("phx surf-share: connection registration cleared before close");
 }
@@ -139,8 +141,9 @@ void nvmtl_surf_share_register_provider(void *icd_handle)
     if (!e || e[0] != '1') return;
     nvmtl_ss_available_fn available = (nvmtl_ss_available_fn)dlsym(icd_handle, "radv_darwin_surf_share_available");
     g_ss_set_provider = (nvmtl_ss_set_provider_fn)dlsym(icd_handle, "radv_darwin_surf_share_set_provider");
-    g_ss_ticket = (nvmtl_ss_ticket_fn)dlsym(icd_handle, "radv_darwin_surf_share_last_ticket");
-    if (!available || !g_ss_set_provider || !g_ss_ticket || available() != 1) {
+    nvmtl_ss_declare_target_fn declare = (nvmtl_ss_declare_target_fn)dlsym(icd_handle, "radv_darwin_surf_share_declare_target");
+    nvmtl_ss_submit_receipt_fn receipt = (nvmtl_ss_submit_receipt_fn)dlsym(icd_handle, "radv_darwin_surf_share_submit_receipt");
+    if (!available || !g_ss_set_provider || !declare || !receipt || available() != 1) {
         g_ss_set_provider = NULL;
         nvmtl_ss_log_once("phx surf-share: RADV provider ABI absent - old path");
         return;
@@ -153,9 +156,10 @@ void nvmtl_surf_share_register_provider(void *icd_handle)
     g_ss_set_provider(&g_ss_provider);
     g_ss_provider_installed = 1;
     if (!nvmtl_ss_ticket_hooks_installed) {
-        // Installed only after the versioned provider ABI is present. This is the exact seq the Mesa hook just
-        // recorded for the successful submit, never a guessed or global-newest fallback.
-        nvmtl_submit_ticket = nvmtl_ss_last_submit;
+        // Only a versioned provider with the one-shot declare/receipt ABI can fence a frame. The call sequence
+        // stays under nvmtl_submit_mutex; no global newest ticket is used.
+        nvmtl_ss_declare_target = declare;
+        nvmtl_ss_submit_receipt = receipt;
         nvmtl_ss_ticket_hooks_installed = 1;
     }
     nvmtl_ss_log_once("phx surf-share: provider registered with RADV");
