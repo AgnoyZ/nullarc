@@ -5904,7 +5904,7 @@ int nvmtl_vk_submit_begin_at(nvk_cmdbuf *c, nvmtl_inflight *f, const char *who)
     result = g_state == 1 ? pvkQueueSubmit(g_queue, 1, &si, fence) : VK_ERROR_DEVICE_LOST;
     // The RADV/Darwin winsys records the exact kernel ticket on this submission under the lock that serialises
     // every QueueSubmit. Only a successful submit has a ticket; an early return below records none.
-    if (nvmtl_submit_ticket_fn && result == VK_SUCCESS) f->ssTicket = nvmtl_submit_ticket_fn();
+    if (nvmtl_submit_ticket && result == VK_SUCCESS) f->ssTicket = nvmtl_submit_ticket();
     pthread_mutex_unlock(&nvmtl_submit_mutex);
     pt[4] = nvmtl_perf_now();
     g_cmd_submitted++;
