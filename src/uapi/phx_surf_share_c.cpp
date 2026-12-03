@@ -12,6 +12,10 @@
 static_assert(PHX_SS_C_PERM_READ == PHXN_SS_PERM_READ, "PHX_SS_C_PERM_READ mirrors PHXN_SS_PERM_READ");
 static_assert(PHX_SS_C_PERM_WRITE == PHXN_SS_PERM_WRITE, "PHX_SS_C_PERM_WRITE mirrors PHXN_SS_PERM_WRITE");
 
+// Offline test seam: when set, phx_ss_open() uses this transport factory instead of the IOKit one. Production never
+// sets it; tests link the same C shim against a fake selector-23 kernel without opening a real user client.
+phx::share::Transport *(*gPhxSsTransportFactory)() = nullptr;
+
 using phx::share::Client;
 using phx::share::Layout;
 using phx::share::Result;
@@ -36,7 +40,8 @@ extern "C" {
 
 phx_ss_client *phx_ss_open(int *capableOut) {
     if (capableOut) *capableOut = 0;
-    phx::share::Transport *t = phx::share::createIokitTransport();
+    phx::share::Transport *t = gPhxSsTransportFactory ? gPhxSsTransportFactory()
+                                                      : phx::share::createIokitTransport();
     if (!t) return nullptr;
     auto *c = new phx_ss_client();
     // Client::open() closes the transport itself when Hello withheld SURFSHARE (gate off, or an older kext); both
@@ -106,9 +111,17 @@ int phx_ss_release(phx_ss_client *c, uint32_t bo) {
 
 int phx_ss_arm(phx_ss_client *c, uint32_t surfaceID, uint32_t plane, uint64_t seq, uint32_t *stateOut,
                uint32_t *statusOut) {
+    return phx_ss_arm_acked(c, surfaceID, plane, seq, stateOut, statusOut, nullptr);
+}
+
+int phx_ss_arm_acked(phx_ss_client *c, uint32_t surfaceID, uint32_t plane, uint64_t seq, uint32_t *stateOut,
+                     uint32_t *statusOut, uint64_t *seqOut) {
+    if (seqOut) *seqOut = 0;
     if (!c) return PHX_SS_C_NO_CAPABILITY;
-    const Result r = c->client.arm(surfaceID, plane, Ticket{seq, 0}, stateOut, nullptr);
+    uint64_t acked = 0;
+    const Result r = c->client.arm(surfaceID, plane, Ticket{seq, 0}, stateOut, &acked);
     if (statusOut) *statusOut = st(r, c->client);
+    if (r == Result::Ok && seqOut) *seqOut = acked;
     return static_cast<int>(r);
 }
 

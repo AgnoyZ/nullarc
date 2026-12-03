@@ -54,6 +54,10 @@ int phx_ss_release(phx_ss_client *c, uint32_t bo);
 /* `seq` must be a submit sequence this same process's N48N connection actually returned (see phx_ss_note_submit). */
 int phx_ss_arm(phx_ss_client *c, uint32_t surfaceID, uint32_t plane, uint64_t seq, uint32_t *stateOut,
                uint32_t *statusOut);
+/* Same call, but also returns the ticket seq the kernel ACKed (0 only on refusal). A caller that publishes a
+ * produced version must COMPOSITE this exact seq, never a seq guessed from its own counter. */
+int phx_ss_arm_acked(phx_ss_client *c, uint32_t surfaceID, uint32_t plane, uint64_t seq, uint32_t *stateOut,
+                     uint32_t *statusOut, uint64_t *seqOut);
 int phx_ss_ready(phx_ss_client *c, uint32_t surfaceID, uint32_t plane, uint64_t seq, uint32_t *stateOut,
                  uint32_t *statusOut);
 int phx_ss_composite(phx_ss_client *c, uint32_t surfaceID, uint32_t plane, uint64_t seq, uint32_t *stateOut,
