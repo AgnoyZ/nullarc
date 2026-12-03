@@ -128,12 +128,20 @@ Reproduced on this machine (2026-12-03) with MacKernelSDK
 | binary | SHA-256 | UUID | imports |
 |---|---|---|---|
 | PhxAccel control = `git archive d182b769 src/phxaccel` | `8e677b77caa23f404e3a011ca0648fd839bd6ab9264d8697e27f8e2e70997564` | `B20053A6-6825-3EDF-90AA-3254C1436A68` | 1003 |
-| DCN candidate = control + `62b959f..2334d73` + `4f18e1f` | `184af830a80f6405f69aeefeaf340b603727a4bbf882bb7dc936c0d213a1f09a` | `461E0629-EA22-3629-883C-471D9BD4C5DC` | 1003 (added: none; dropped: none) |
+| DCN candidate = this branch's `src/phxaccel` at HEAD | `968eda24bcc2dff72e3863c10ee140b8977724f6e956ee43a61a51b0da88cbb2` | `FCB2CD61-86A8-3177-8369-3A6A3DDD2544` | 1019 (+20 / -4) |
 
-The control hash and UUID are the loaded B20053A6 bundle, so the candidate is
-a source delta over the exact live control with **no new dynamic import**.
-The recipe is scripted in `tools/build36_surface_package.py` (offline; writes
-only under `build/`).
+The control hash and UUID are the loaded B20053A6 bundle. The candidate's
+import delta is the two features landed since the control that are **not**
+part of the direct-scan increment itself: the per-process telemetry
+(`IOAccelStatistics2`/`IOAccelSubmitter2`/`IOReport`, `8cd45d7`) and the
+opt-in hardware cursor (`IOFramebuffer::setCursorImage`/`setCursorState`
+dropped, replaced by the DCN cursor programming, `9589cb7`). None of the
+direct-scan code adds a dynamic dependency; every added symbol belongs to one
+of those two, and all of them are exported by the live KC.
+
+The recipe is scripted in `tools/build36_surface_package.py`; it stages the
+two increments as separate patches and `--verify-only` re-reads the manifest
+and re-hashes both built bundles. Offline; it writes only under `build/`.
 
 - `tests/test_phx_dcn_zerocopy.cpp` (pure, `-O2 -Wall -Wextra -Werror`):
   PTE/aperture/geometry/context/HUBP checks plus the new latch predicate
@@ -143,6 +151,14 @@ only under `build/`).
 - `test_phx_dcn_cursor` still passes.
 - The PhxBringup side: see the evidence table in `V2-SURFACE-SHARE.md`
   (signed bundle, all imports exported by the live KC).
+- `tests/test_phx_dcn_handoff.cpp` (pure, ASan + UBSan): the #29 seam. The
+  fixture writes a known pattern through a "GPU submit" into one canonical
+  backing's own bytes, then proves every DCN page-table entry built from the
+  registry's page list resolves into those same bytes (not a same-sized copy),
+  that the ticket must be retired before any page is read, that a different
+  backing with the same surface id and geometry is refused by generation, and
+  that 1440x900 as a backing is refused entirely (no plan, not the generated
+  layout) rather than reaching a CPU scale.
 
 Not run: any GPU/VCN/DCN execution, a real panel flip, a real two-process
 shared surface, or the A/B below.
@@ -192,6 +208,15 @@ have this increment's sysctls. Step 1 must not read them from the control.
   still the step that proves it.
 - Still not wired: the PhxAccel side cannot yet obtain the display object
   through a genuinely cross-process path — it holds the IOSurface object that
-  `nvAccelIopFlip` already had. The two-process probe
-  (`tools/phx_surf_share_probe.py`) exercises authorization/refusal and
-  producer-exit readback on a host, not through the GPU.
+  `nvAccelIopFlip` already had. `tools/phx_surf_share_probe.py` now runs as a
+  REAL two-process probe (forked producer/consumer, the descriptor passed over
+  SCM_RIGHTS, the consumer reading after the producer exits): it proves
+  unauthorized refusal, same-generation readback, descriptor-owned lifetime
+  after producer exit, and refusal of a process that never received the
+  descriptor. That is the host authorization shape, not the kernel's
+  IOSurfaceRoot lookup and not a GPU write; `--live` additionally speaks
+  Hello + selector 23 to a loaded PhxBringup and reports the kernel's own
+  answer instead of a claimed result.
+- The scaled HiDPI seam is `phx_dcn_handoff.h`; it is compiled and unit-tested
+  but `scaledHandoff` is installed only by the #29 branch, so in this tree a
+  scaled desktop is always refused (fail-closed).
