@@ -80,6 +80,10 @@ void     phx_ss_note_submit(uint64_t seq, uint32_t generation);
 void     phx_ss_note_submit_for_surface(uint64_t seq, uint32_t surfaceID, uint32_t plane, uint32_t generation);
 uint64_t phx_ss_last_submit(uint32_t *generationOut);
 uint64_t phx_ss_last_submit_for_surface(uint32_t surfaceID, uint32_t plane, uint32_t *generationOut);
+/* Exact-generation lookup: returns the newest ticket recorded for THIS surface/plane when its recorded generation
+ * equals `generation`, else 0. A publisher that knows which backing generation it wrote must use this, not the
+ * newest ticket, so an old-generation ticket can never fence a newer backing. */
+uint64_t phx_ss_submit_for_surface_generation(uint32_t surfaceID, uint32_t plane, uint32_t generation);
 void     phx_ss_clear_submits(void);
 
 #ifdef __cplusplus

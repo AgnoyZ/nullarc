@@ -205,9 +205,12 @@ void testSurfaceKeyedTicketRing() {
     phx_ss_note_submit_for_surface(11, kSurfaceA, kPlane, /*generation=*/1);
     phx_ss_note_submit_for_surface(12, kSurfaceB, kPlane, /*generation=*/2);
     phx_ss_note_submit_for_surface(13, kSurfaceA, kPlane, /*generation=*/3);
-    assert(phx_ss_last_submit_for_surface(kSurfaceA, kPlane, nullptr) == 13);
-    assert(phx_ss_last_submit_for_surface(kSurfaceB, kPlane, nullptr) == 12);
-    assert(phx_ss_last_submit_for_surface(kSurfaceA, 1, nullptr) == 0);   // wrong plane has no ticket
+    assert(phx_ss_submit_for_surface_generation(kSurfaceA, kPlane, 1) == 11);
+    assert(phx_ss_submit_for_surface_generation(kSurfaceA, kPlane, 2) == 0); // 2 belongs to B, never A
+    assert(phx_ss_submit_for_surface_generation(kSurfaceA, kPlane, 3) == 13);
+    assert(phx_ss_submit_for_surface_generation(kSurfaceA, kPlane, 0) == 0); // unknown generation never matches
+    assert(phx_ss_submit_for_surface_generation(kSurfaceB, kPlane, 2) == 12);
+    assert(phx_ss_submit_for_surface_generation(kSurfaceA, 1, 3) == 0);   // wrong plane has no ticket
     // The global newest is still 13 for compatibility; the plugin must not use it for a B frame.
     assert(phx_ss_last_submit(nullptr) == 13);
 

@@ -253,6 +253,20 @@ uint64_t phx_ss_last_submit_for_surface(uint32_t surfaceID, uint32_t plane, uint
     return best;
 }
 
+uint64_t phx_ss_submit_for_surface_generation(uint32_t surfaceID, uint32_t plane, uint32_t generation) {
+    uint64_t best = 0;
+    // Generation 0 means "no registry generation was supplied": never let that match the default zero in an
+    // unwritten ring slot and turn an unknown backing into a fenced frame.
+    if (!surfaceID || !generation) return 0;
+    for (uint32_t i = 0; i < kSurfaceTickets; ++i) {
+        const uint64_t s = __atomic_load_n(&gSurfaceTickets[i].seq, __ATOMIC_ACQUIRE);
+        if (s > best && gSurfaceTickets[i].surfaceID == surfaceID && gSurfaceTickets[i].plane == plane &&
+            gSurfaceTickets[i].generation == generation)
+            best = s;
+    }
+    return best;
+}
+
 void phx_ss_clear_submits(void) {
     phx::share::clearSubmitTickets();
     for (uint32_t i = 0; i < kSurfaceTickets; ++i) {

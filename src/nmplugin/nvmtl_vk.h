@@ -95,7 +95,8 @@ int  nvmtl_vk_cmd_abandon(nvk_cmdbuf *c);
 void nvmtl_vk_cmd_counts(uint64_t *begun, uint64_t *submitted, uint64_t *abandoned);
 const char *nvmtl_vk_device_name(void);
 /* the GPU vendor (0x10de, 0x1002, 0x8086) of this process's Metal device; set from the accelerator it was made on */
-uint16_t nvmtl_vk_set_accelerator(mach_port_t accelerator);
+typedef unsigned int nvmtl_mach_port_t;
+uint16_t nvmtl_vk_set_accelerator(nvmtl_mach_port_t accelerator);
 uint16_t nvmtl_vk_vendor(void);
 void nvmtl_vk_limits(uint32_t *layers, uint32_t *shared_bytes, uint32_t wg[3], uint32_t *wg_inv, uint32_t *sm);
 int nvmtl_vk_tg_reject(const uint32_t l[3], const uint32_t *t, const char *kernel, uint32_t lin);
@@ -188,6 +189,10 @@ void nvmtl_vk_cmd_dispatch_threads(nvk_cmdbuf *c, nvk_pipeline *p, const uint32_
 void nvmtl_vk_cmd_dispatch_indirect_tg(nvk_cmdbuf *c, nvk_pipeline *p, nvk_buffer *b, size_t off, const uint32_t tg[3]);
 void nvmtl_vk_cmd_end_render(nvk_cmdbuf *c);
 int  nvmtl_vk_submit_wait_at(nvk_cmdbuf *c, const char *who);
+/* The RADV/Darwin winsys installs this to return the exact successful-submit ticket recorded on the borrowed N48N
+ * connection. It is called under nvmtl_submit_mutex immediately after QueueSubmit succeeds; no ticket on error. */
+typedef uint64_t (*nvmtl_submit_ticket_fn)(void);
+extern nvmtl_submit_ticket_fn nvmtl_submit_ticket;
 typedef struct nvmtl_inflight nvmtl_inflight;
 nvmtl_inflight *nvmtl_vk_inflight_new(void);
 void nvmtl_vk_inflight_free(nvmtl_inflight *f);

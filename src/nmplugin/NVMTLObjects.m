@@ -925,10 +925,14 @@ void nvmtl_vk_buffer_retire(nvk_buffer *b);
 #include <fcntl.h>
 #include <unistd.h>
 #include <errno.h>
+static void nvmtl_ss_mark_generation(NVMTLTexture *t);
 static void nvmtl_surf_dirty(NVMTLCommandBuffer *cb, NVMTLTexture *t) {
     if (!cb || !t) return;
     NVMTLTexture *r = t->_parent ? t->_parent : t;
     if (!r->_surf && !r->_bufCopy) return;
+    // Snapshot the generation this write will make current before the part is sealed and before a CPU lock can
+    // move the IOSurface seed. A surface without a shared binding keeps 0 and records no selector-23 frame.
+    nvmtl_ss_mark_generation(t);
     if (!cb->_surfDirty) cb->_surfDirty = [NSMutableSet new];
     [cb->_surfDirty addObject:r];
 }
@@ -1355,6 +1359,7 @@ static void nvmtl_surface_remark_later(NVMTLTexture *r, uint32_t seed) {
         uint32_t seed = IOSurfaceGetSeed(r->_surf);
         r->_surfSeed = seed; r->_surfSynced = YES;
         r->_surfGen = nvmtl_vram_tag_bump(r->_surf, r->_plane, seed);
+        r->_ssGeneration = r->_surfGen;   // the generation this committed write made current
         if (dirtied && marked > 0) nvmtl_surface_remark_later(r, seed);
         static unsigned nd; if (nd++ < 6 || nd % 5000 == 0) nvlog("surface-out -> dirty, no copy (%ux%u surface %u seed %u, #%u)", r->_i.w, r->_i.h, (unsigned)IOSurfaceGetID(r->_surf), seed, nd);
         return YES;

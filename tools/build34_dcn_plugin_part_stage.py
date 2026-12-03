@@ -134,6 +134,6 @@ static void nvmtl_dcn_part_landed(NVMTLSubmissionPart *part, BOOL published) {
 """)
     replace(events, "        const int r = nvmtl_vk_submit_begin(&part->commands, f);\n",
             "        nvmtl_dcn_part_prepare(part);\n        const int r = nvmtl_vk_submit_begin(&part->commands, f);\n")
-    replace(events, "            result = nvmtl_vk_submit_wait(&part->commands);\n",
-            "            nvmtl_dcn_part_prepare(part);\n            result = nvmtl_vk_submit_wait(&part->commands);\n")
+    replace(events, "                result = nvmtl_vk_submit_begin(&part->commands, inlinePart);\n",
+            "                nvmtl_dcn_part_prepare(part);\n                result = nvmtl_vk_submit_begin(&part->commands, inlinePart);\n")
     return sources

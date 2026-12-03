@@ -69,6 +69,11 @@ void testProviderLifecycleAndInterleaving() {
     assert(nvmtl_surf_share_bind(kSurfaceA, 0, 1, 1920, 1080, 7680, 8294400ull) == 0);
     assert(nvmtl_surf_share_bind(kSurfaceB, 0, 1, 1920, 1080, 7680, 8294400ull) == 0);
 
+    // A normal submit with no declared surface/generation records nothing, even though the fake transport has a ticket.
+    uint64_t untargeted = radvConn->submit(kSurfaceA, 0, true);
+    assert(nvmtl_ss_note_submit_transaction(untargeted, kSurfaceA, 0, 0) == 0);
+    assert(phx_ss_last_submit_for_surface(kSurfaceA, 0, nullptr) == 0);
+
     // Interleaved submits for two different backings: each publish must use its own ticket.
     uint64_t seqB = radvConn->submit(kSurfaceB, 0, true);
     noteSubmit(seqB, kSurfaceB, 0, 1);
@@ -83,9 +88,14 @@ void testProviderLifecycleAndInterleaving() {
     assert(world.versionState(kSurfaceB, 0, seqB) == PHXN_SS_STATE_COMPOSITED);
 
     // Wrong ACK and empty ACK are refused, not repaired.
+    // An old generation may not borrow a newer generation's ticket: the exact-generation lookup stays on seqA.
     uint64_t seqA2 = radvConn->submit(kSurfaceA, 0, true);
-    radvConn->setAckOverride(seqA2 + 7);
     noteSubmit(seqA2, kSurfaceA, 0, 3);
+    out = 999;
+    assert(phx_ss_submit_for_surface_generation(kSurfaceA, 0, 2) == seqA);
+    assert(nvmtl_ss_publish_frame(kSurfaceA, 0, 2, &out) == 0 && out == seqA);
+    assert(phx_ss_submit_for_surface_generation(kSurfaceB, 0, 1) == seqB);
+    radvConn->setAckOverride(seqA2 + 7);
     out = 999;
     assert(nvmtl_surf_share_publish(kSurfaceA, &out) != 0 && out == 0);
     radvConn->setAckOverride(0);
