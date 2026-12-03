@@ -115,6 +115,21 @@ valid until released, and a revoked entry refuses Presented.
   backing outside every lock.
 - `holdsSharedSurface(surface, plane, need, &ref)` is how ARM proves the
   caller holds a writable grant and learns the registry generation to bind.
+  `need == 0` asks "any live grant" (READY's form); otherwise every named right
+  must be held.
+- **The grant alone is not the write.** A grant says a Bo *may* point at the
+  plane; it does not say the named ticket ever wrote it. `BoTable::noteSubmitShared`
+  records `(ticket, VMID, surface, plane, SharedRef, Bo generation)` at the
+  moment `Scheduler::submit` returns Ok, for every live `Shared` + `ShareWrite`
+  Bo that has an active map in that VMID. ARM requires an exact match
+  (`sharedWriteBinding`); bindings are dropped on release and on UNMAP, and the
+  Bo generation is re-checked when the binding is read. A submit made before the
+  import, over another plane, in another VMID, or after an unmap/release does
+  not arm a version.
+- **A pin for the display.** `SurfaceShare::pinBacking` takes a reference on a
+  live entry *by IOSurface object* and returns its authoritative layout;
+  `backingMem` resolves only while that reference is live. This is what
+  `phxSurfDcnAcquire` hands the display path (see `BUILD36-DCN-ZC.md`).
 
 ### Fence
 
@@ -131,7 +146,14 @@ valid until released, and a revoked entry refuses Presented.
 - **Ticket provenance.** ARM accepts only a ticket this connection actually
   submitted (`IOAccelPhxNativeClient` records the last eight successful
   `Scheduler::submit` tickets). The CPU-simulated submit path records none, so
-  it can never arm a version.
+  it can never arm a version. Producer/consumer authority is per *connection*
+  (`connId_`, assigned at start), not per pid: two connections in one process
+  cannot composite or cancel each other's versions.
+- **READY is answered for the held backing.** `stateChecked` refuses a version
+  whose `backingRef` is not the generation the caller holds; READY requires the
+  caller to hold a live shared grant over the plane. Naming the surface id and
+  the seq is not enough — a stale or foreign backing cannot read another
+  client's version.
 - **Consumption and presented.** `COMPOSITE` (op 8) is the producer's
   version-specific consumption handoff: the actor must be the version's
   producer, the caller's IOSurface object must still be the registry's, and

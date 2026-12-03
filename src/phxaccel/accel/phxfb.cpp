@@ -28,6 +28,7 @@
 #include "../PhxHardwarePolicy.hpp"
 #include "phx_panel_timing.h"
 #include "phx_dcn_zerocopy.h"
+#include "phx_dcn_handoff.h"   // the #30 -> #29 versioned handoff: layout admission, page table, release points
 #include "phx_dcn_cursor.h"
 
 void phxAgdcInstall();   // phxagdc.cpp: the AppleGraphicsDeviceControl that reports this panel (debug.phxagdc)
@@ -49,6 +50,12 @@ static SInt64 gZcPresented, gZcPresentUnconfirmed, gZcPresentRefused, gZcPresent
 // differs from the display's own descriptor, or a pin that could not be taken, is counted and the flip loses its
 // Presented evidence (never silently mapped from the wrong pages).
 static SInt64 gZcLeaseAcquired, gZcLeaseRefused, gZcPageMismatch, gZcLeaseReleased;
+// The scaled HiDPI desktop (1440x900 logical, 2880x1800 backing, pitch 11520) is NOT scanned by this file: it is
+// handed to the #29 scaled transaction with the verified pages and a retained pin, or the display takes its
+// existing accurate fallback. It is never CPU-scaled and never silently accepted as a native geometry.
+static SInt64 gZcScaledHanded, gZcScaledRefused;
+// The scaled transaction (#29) installs phx::dcnzc::scaledHandoff; this file only decides whether it may be called.
+inline phx::dcnzc::ScaledHandoffFn zcScaledHandoffFn() { return phx::dcnzc::scaledHandoff; }
 static int gZcLastStatus = 0;
 static unsigned int gZcLastFmt = 0;
 int gPhxHwCursor = 0;
@@ -74,6 +81,8 @@ SYSCTL_QUAD(_debug, OID_AUTO, phxfb_zc_lease_acquired, CTLFLAG_RD | CTLFLAG_LOCK
 SYSCTL_QUAD(_debug, OID_AUTO, phxfb_zc_lease_refused, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcLeaseRefused, "DCN flips whose registry pin was refused (flip carries no Presented evidence)");
 SYSCTL_QUAD(_debug, OID_AUTO, phxfb_zc_page_mismatch, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcPageMismatch, "registry pages that differed from the display descriptor's (flip refused)");
 SYSCTL_QUAD(_debug, OID_AUTO, phxfb_zc_lease_released, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcLeaseReleased, "backing pins released after a confirmed latch or HOME");
+SYSCTL_QUAD(_debug, OID_AUTO, phxfb_zc_scaled_handed, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcScaledHanded, "scaled HiDPI frames handed to the DSCL transaction with verified pages");
+SYSCTL_QUAD(_debug, OID_AUTO, phxfb_zc_scaled_refused, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcScaledRefused, "scaled HiDPI frames refused (no plan, no pin, no page identity): existing accurate fallback");
 SYSCTL_INT(_debug, OID_AUTO, phxfb_zc_last_status, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcLastStatus, 0, "last zero-copy flip status");
 SYSCTL_UINT(_debug, OID_AUTO, phxfb_zc_last_fmt, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcLastFmt, 0, "last zero-copy request pixelFormat");
 SYSCTL_PROC(_debug, OID_AUTO, phxfb_hwcursor, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0,
@@ -121,6 +130,8 @@ static struct sysctl_oid *const kFbOids[] = { &sysctl__debug_phxfb_alias, &sysct
                                               &sysctl__debug_phxfb_zc_lease_refused,
                                               &sysctl__debug_phxfb_zc_page_mismatch,
                                               &sysctl__debug_phxfb_zc_lease_released,
+                                              &sysctl__debug_phxfb_zc_scaled_handed,
+                                              &sysctl__debug_phxfb_zc_scaled_refused,
                                               &sysctl__debug_phxfb_zc_last_status, &sysctl__debug_phxfb_zc_last_fmt,
                                               &sysctl__debug_phxfb_hwcursor, &sysctl__debug_phxfb_hwcur_images,
                                               &sysctl__debug_phxfb_hwcur_moves, &sysctl__debug_phxfb_hwcur_errors,
@@ -178,6 +189,10 @@ class PhxAMDFB : public IOFramebuffer {
     // stack, allocated once and reused under fZcLock.
     IOBufferMemoryDescriptor *fZcPhysBuf = nullptr;
     uint64_t *fZcPhysPages = nullptr;
+    // The scaled desktop's PTEs, built from the same registry pages. Kept apart from any slot's table so the
+    // native path and a scaled frame can never share a half-written table.
+    IOBufferMemoryDescriptor *fZcScaledBuf = nullptr;
+    uint64_t *fZcScaledTable = nullptr;
     phx::dcnzc::ApertureSnapshot fZcAperture{};
     uint64_t fZcHomeAddr = 0;
     uint64_t fZcUseSeq = 0;
@@ -621,16 +636,26 @@ class PhxAMDFB : public IOFramebuffer {
     }
 
     bool zcEnsurePhysBuf() {
-        if (fZcPhysPages) return true;
+        if (fZcPhysPages) return fZcScaledTable != nullptr;
         IOBufferMemoryDescriptor *b = IOBufferMemoryDescriptor::inTaskWithOptions(
             kernel_task, kIODirectionInOut, phx::dcnzc::kMaxScanoutPages * sizeof(uint64_t), 4096);
         if (!b || b->prepare() != kIOReturnSuccess) {
             if (b) b->release();
             return false;
         }
+        IOBufferMemoryDescriptor *s = IOBufferMemoryDescriptor::inTaskWithOptions(
+            kernel_task, kIODirectionInOut, phx::dcnzc::kMaxScanoutPages * sizeof(uint64_t), 4096);
+        if (!s || s->prepare() != kIOReturnSuccess) {
+            if (s) s->release();
+            b->complete();
+            b->release();
+            return false;
+        }
         fZcPhysBuf = b;
         fZcPhysPages = static_cast<uint64_t *>(b->getBytesNoCopy());
-        return fZcPhysPages != nullptr;
+        fZcScaledBuf = s;
+        fZcScaledTable = static_cast<uint64_t *>(s->getBytesNoCopy());
+        return fZcPhysPages != nullptr && fZcScaledTable != nullptr;
     }
 
     // Release a pin only when the caller has proved the pages are no longer scanned (a newer frame's confirmed
@@ -667,10 +692,16 @@ class PhxAMDFB : public IOFramebuffer {
     // Ask PhxBringup for the canonical registry backing of the IOSurface this transaction selected: every physical
     // page of the plane, not a copy of the descriptor's list. The display then compares each page with its own
     // descriptor; a single difference refuses the flip instead of scanning pages the fence did not vouch for.
+    // `verifiedOut`, when given, is filled with the authoritative identity/layout/version/lease. The version the
+    // service answers is a COMPOSITED one, and the fence only reaches Composited after the producer's exact ticket
+    // was armed (scheduler result Ok) and released through Ready, so `seq` here is already a retired ticket; the
+    // handoff contract is told so explicitly below.
     bool zcAcquireBackingLocked(const PhxZeroCopyFlipRequest *request, IOMemoryDescriptor *memory,
-                                uint32_t pageCount, uint32_t *backingRefOut, uint64_t *leaseOut) {
+                                uint32_t pageCount, uint32_t *backingRefOut, uint64_t *leaseOut,
+                                phx::dcnzc::VerifiedBacking *verifiedOut = nullptr) {
         *backingRefOut = 0;
         *leaseOut = 0;
+        if (verifiedOut) *verifiedOut = phx::dcnzc::VerifiedBacking{};
         if (!request || !request->presentValid || !memory || !pageCount || !zcEnsurePhysBuf()) return false;
         phx::dcnzc::PhxSurfDcnAcquireEsc e{};
         e.version = phx::dcnzc::kPhxSurfDcnAcquireVersion;
@@ -703,7 +734,85 @@ class PhxAMDFB : public IOFramebuffer {
         OSAddAtomic64(1, &gZcLeaseAcquired);
         *backingRefOut = e.backingRef;
         *leaseOut = e.lease;
+        if (verifiedOut) {
+            verifiedOut->surfaceID = request->surfaceID;
+            verifiedOut->plane = request->plane;
+            verifiedOut->backingRef = e.backingRef;
+            verifiedOut->pixelFormat = request->pixelFormat;
+            verifiedOut->width = request->width;
+            verifiedOut->height = request->height;
+            verifiedOut->pitch = request->pitch;
+            verifiedOut->offset = 0;
+            verifiedOut->length = static_cast<uint64_t>(request->pitch) * request->height;
+            verifiedOut->seq = e.seq;
+            verifiedOut->lease = e.lease;
+            verifiedOut->identity = request->surface;
+        }
         return true;
+    }
+
+    // The scaled HiDPI desktop: the backing is NOT the panel raster, so this file must not program it as if it
+    // were. With a verified scale plan and the exact generated layout, the canonical pages and the retained pin
+    // are handed to the scaled transaction, which owns DSCL/DLG/OTG and the latch. Without either, the frame is
+    // refused and the display takes its existing accurate path; nothing here ever CPU-scales a backing.
+    IOReturn zcHandOffScaledLocked(PhxZeroCopyFlipRequest *request, IOMemoryDescriptor *memory) {
+        using namespace phx::dcnzc;
+        const uint32_t pageCount = spanPages(static_cast<uint64_t>(request->pitch) * request->height);
+        const phx::dcnzc::ScaledHandoffFn handoff = zcScaledHandoffFn();
+        const bool planVerified = handoff != nullptr;
+        if (!planVerified || !pageCount || pageCount > kMaxScanoutPages ||
+            !isScaledHidpiBacking(request->width, request->height, request->pitch, request->pixelFormat)) {
+            OSAddAtomic64(1, &gZcScaledRefused);
+            request->status = planVerified ? kGeometryMismatch : kUnsupportedFormat;
+            gZcLastStatus = request->status;
+            return kIOReturnUnsupported;   // the caller keeps its accurate fallback
+        }
+        uint32_t presentRef = 0;
+        uint64_t presentSeq = 0, lease = 0;
+        VerifiedBacking verified{};
+        if (!zcTransactionPresent(request, &presentRef, &presentSeq) ||
+            !zcAcquireBackingLocked(request, memory, pageCount, &presentRef, &lease, &verified)) {
+            OSAddAtomic64(1, &gZcScaledRefused);
+            request->status = kGeometryMismatch;
+            gZcLastStatus = request->status;
+            return kIOReturnUnsupported;
+        }
+        // The registry answered a composited version; the fence reaches Composited only after the producer's
+        // ticket was armed with the scheduler's own Ok, so the ticket is retired. State it, and let the contract
+        // re-check every identity/span/version link before a page is read.
+        const uint64_t retiredThrough = verified.seq;
+        const HandoffRefusal refusal = checkHandoff(verified, retiredThrough, request->presentBackingRef,
+                                                    request->presentSeq, fWidth, fHeight, fRowBytes, true);
+        if (refusal != HandoffRefusal::None) {
+            zcReleasePin(lease, request->head);
+            OSAddAtomic64(1, &gZcScaledRefused);
+            request->status = refusal == HandoffRefusal::Layout ? kGeometryMismatch : kBadArgs;
+            gZcLastStatus = request->status;
+            return kIOReturnUnsupported;
+        }
+        uint32_t written = 0;
+        if (!buildPageTable(verified, fZcPhysPages, pageCount, fZcScaledTable, kMaxScanoutPages, &written)) {
+            zcReleasePin(lease, request->head);
+            OSAddAtomic64(1, &gZcScaledRefused);
+            request->status = kBadPhysPage;
+            gZcLastStatus = request->status;
+            return kIOReturnUnsupported;
+        }
+        request->backingLease = lease;   // the out field the handoff owns: the pin travels with the report
+        if (!handoff(&verified, fZcScaledTable, written, fWidth, fHeight, planVerified)) {
+            // The scaled transaction refused (its own preflight/clock/plan gates). Its release point owns the pin
+            // only once it accepted; on refusal nothing was programmed with it.
+            zcReleasePin(lease, request->head);
+            request->backingLease = 0;
+            OSAddAtomic64(1, &gZcScaledRefused);
+            request->status = kHwNotReady;
+            gZcLastStatus = request->status;
+            return kIOReturnUnsupported;
+        }
+        OSAddAtomic64(1, &gZcScaledHanded);
+        request->status = kOk;
+        gZcLastStatus = request->status;
+        return kIOReturnSuccess;
     }
 
     // Confirm the pending frame's OWN latch and report it. The predicate is the shared pure helper: pending and
@@ -1178,6 +1287,17 @@ class PhxAMDFB : public IOFramebuffer {
         uint32_t pageCount = 0;
         if (!phx::dcnzc::validSurfaceRequest(request->pixelFormat, request->width, request->height,
                                              request->pitch, fWidth, fHeight, fRowBytes, bytes, pageCount)) {
+            // The scaled HiDPI desktop is not this file's to program: it goes to the #29 DSCL transaction with the
+            // verified pages and a retained pin, or the caller keeps its accurate fallback. It is never treated as
+            // a geometry mismatch that some other path could CPU-scale.
+            if (phx::dcnzc::isScaledHidpiBacking(request->width, request->height, request->pitch,
+                                                request->pixelFormat)) {
+                IOMemoryDescriptor *scaledMemory = static_cast<IOMemoryDescriptor *>(request->memoryDescriptor);
+                const IOReturn scaled = zcHandOffScaledLocked(request, scaledMemory);
+                IOLockUnlock(fZcLock);
+                if (scaled != kIOReturnSuccess) OSAddAtomic64(1, &gZcFallbacks);
+                return scaled;
+            }
             uint32_t dummyDcnFmt = 0;
             request->status = phx::dcnzc::dcnPixelFormatFor(request->pixelFormat, dummyDcnFmt) ?
                 phx::dcnzc::kGeometryMismatch : phx::dcnzc::kUnsupportedFormat;
@@ -2294,6 +2414,11 @@ void PhxAMDFB::stop(IOService *provider)
             fZcPhysBuf->complete();
             OSSafeReleaseNULL(fZcPhysBuf);
             fZcPhysPages = nullptr;
+        }
+        if (fZcScaledBuf) {
+            fZcScaledBuf->complete();
+            OSSafeReleaseNULL(fZcScaledBuf);
+            fZcScaledTable = nullptr;
         }
     }
     if (fVblWorkLoop) {
