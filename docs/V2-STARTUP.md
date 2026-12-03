@@ -445,7 +445,7 @@ boot whose kext does not match its startup contract.
 | #30 transitional PhxBringup | `1027188` | `0e5458a6772b190206e9b596456017a3950ce152bce8ebf39c660b4f9f5304ac` | `6E0918C4-D3F8-340A-8C05-BD3487D146EC` | a mid-development candidate kept only as a transitional control |
 | #30 PhxBringup candidate | this branch HEAD | `6fe4192311a5b58810b6449f893dde9aa3751ca8b8f3a6ea4f6e43f160b439d9` | `74942C6A-2DB9-35AD-88B1-A9D2A13D9AB1` | the shared/async + DCN-lease candidate (not deployable until the A/B) |
 | PhxAccel B20053A6 | `d182b769` | `8e677b77caa23f404e3a011ca0648fd839bd6ab9264d8697e27f8e2e70997564` | `B20053A6-6825-3EDF-90AA-3254C1436A68` | the live accelerator; control for the DCN direct-scan candidate |
-| PhxAccel DCN candidate | this branch HEAD | `968eda24bcc2dff72e3863c10ee140b8977724f6e956ee43a61a51b0da88cbb2` | `FCB2CD61-86A8-3177-8369-3A6A3DDD2544` | the DCN direct-scan + scaled-handoff candidate |
+| PhxAccel DCN candidate | this branch HEAD | `a5b6b1d714fe39755885312a96e9e3989ac7760e948c8d0f8e6336a4ea60b605` | `C9263DB0-F122-3CDA-9030-39218C1C96B4` | the DCN direct-scan + scaled-handoff candidate |
 
 All rebuilds listed here use MacKernelSDK
 `3f750085caa17ec3a7880f11c11bf4f48cd6a164`; `tools/build36_surface_package.py
