@@ -7,7 +7,7 @@ INPUTS = {
     "NVMTLDevice.m": "e308a4f2fe613cf36a314dc928371b67a1bab243493311515a59300d19408bd0",
     "NVMTLObjects.m": "0456902b2e085ac51aaf93e2ad04a66f965236c47e5a5832226d86a22c78e867",
     "NVMTLEventSync.m": "2189751872f292a1ab3e0aebbad478d1e76f5e9cf5e83718320dfa3dc2d2b58e",
-    "nvmtl_vk.c": "7bf32dbc7701d22a3573ca1233b53b5e84fd16163e63558219d1d62b750ea522",
+    "nvmtl_vk.c": "9725455b3b0b666e9024f7b60cbc785ed03c020ac6851cd8c1f19b811c892686",
     "nvmtl_vk.h": "b40d288858263b6fd5082ad1b562fb4e49514392a6e62cc51357fbe76971fd1d",
 }
 
@@ -106,7 +106,7 @@ static uint64_t nvmtl_dcn_submit_serial;""")
     replace(vk, "    memset(f, 0, sizeof *f); f->c = c;\n",
             "    memset(f, 0, sizeof *f); f->c = c;\n"
             "    if (c) c->dcn_completed = (nvmtl_dcn_observation){0};\n")
-    replace(vk, "    if (nvmtl_submit_ticket_fn && result == VK_SUCCESS) f->ssTicket = nvmtl_submit_ticket_fn();\n", "")
+    replace(vk, "    if (nvmtl_submit_ticket && result == VK_SUCCESS) f->ssTicket = nvmtl_submit_ticket();\n", "")
     replace(vk, "    result = g_state == 1 ? pvkQueueSubmit(g_queue, 1, &si, fence) : VK_ERROR_DEVICE_LOST;\n",
             """    result = g_state == 1 ? pvkQueueSubmit(g_queue, 1, &si, fence) : VK_ERROR_DEVICE_LOST;
     if (result == VK_SUCCESS && !c->in_rp && !c->encoding_error && !c->skipped)
