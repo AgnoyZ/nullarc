@@ -25,6 +25,7 @@ TESTS = $(TEST_BIN_DIR)/test_rdna3_discovery_uma \
         $(TEST_BIN_DIR)/test_surf_share_client \
         $(TEST_BIN_DIR)/test_surf_share_publish \
         $(TEST_BIN_DIR)/test_nvmtl_publish \
+        $(TEST_BIN_DIR)/test_phx_surf_provider \
         $(TEST_BIN_DIR)/test_phx_topology \
         $(TEST_BIN_DIR)/test_phx_dcn_zerocopy \
         $(TEST_BIN_DIR)/test_phx_dcn_handoff \
@@ -164,6 +165,15 @@ $(TEST_BIN_DIR)/test_nvmtl_publish: tests/test_nvmtl_publish.cpp tests/fake_surf
 	$(CC) -std=c11 -Wall -Wextra -O1 -Isrc -Isrc/uapi -c src/nmplugin/nvmtl_surf_share.c -o $(TEST_BIN_DIR)/nvmtl_surf_share_pub.o
 	$(CXX) $(CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all $(INCLUDES) \
 	    tests/test_nvmtl_publish.cpp $(TEST_BIN_DIR)/nvmtl_surf_share_pub.o src/uapi/phx_surf_share_c.cpp \
+	    src/uapi/phx_surf_share_client.cpp -framework IOKit -framework CoreFoundation -o $@
+
+$(TEST_BIN_DIR)/test_phx_surf_provider: tests/test_phx_surf_provider.cpp tests/fake_surf_share.h \
+        src/nmplugin/nvmtl_surf_share.c src/nmplugin/nvmtl_surf_share.h \
+        src/uapi/phx_surf_share_c.cpp src/uapi/phx_surf_share_c.h \
+        src/uapi/phx_surf_share_client.cpp src/uapi/phx_surf_share_client.h | $(TEST_BIN_DIR)
+	$(CC) -std=c11 -Wall -Wextra -O1 -Isrc -Isrc/uapi -c src/nmplugin/nvmtl_surf_share.c -o $(TEST_BIN_DIR)/nvmtl_surf_share_provider.o
+	$(CXX) $(CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all $(INCLUDES) \
+	    tests/test_phx_surf_provider.cpp $(TEST_BIN_DIR)/nvmtl_surf_share_provider.o src/uapi/phx_surf_share_c.cpp \
 	    src/uapi/phx_surf_share_client.cpp -framework IOKit -framework CoreFoundation -o $@
 
 $(TEST_BIN_DIR)/test_nmplugin_video_decode_gate: tests/test_nmplugin_video_decode_gate.c src/nmplugin/nvmtl_video_decode_gate.h | $(TEST_BIN_DIR)

@@ -80,6 +80,8 @@ phx_ss_client *phx_ss_open(int *capableOut) {
 void phx_ss_close(phx_ss_client *c) {
     if (!c) return;
     if (gProcessClient == c) phx_ss_adopt_process_client(nullptr);
+    // Nothing may be armed after this connection is gone; discard every recorded ticket before the close.
+    phx_ss_clear_submits();
     if (c->owns) { c->client->close(); delete c->client; }   // a borrowed C++ client belongs to RADV
     delete c;
 }
@@ -92,6 +94,9 @@ phx_ss_client *phx_ss_adopt_process_client(phx_ss_client *c) {
     phx_ss_client *prev = gProcessClient;
     gProcessClient = c;
     phx::share::adoptProcessClient(c ? c->client : nullptr);
+    // A registration change means a different submitting connection. Any ticket recorded before it belongs to the
+    // old connection and must never be published through the new one (nor survive a close/reopen of the same name).
+    phx_ss_clear_submits();
     return prev;
 }
 
@@ -124,6 +129,9 @@ phx_ss_client *phx_ss_adopt_n48n_connection(uint64_t connection, int *capableOut
     c->owns = true;
     if (!c->client->open(t)) { delete c->client; delete c; return nullptr; }   // open on same conn; owns/deletes t
     if (!c->client->capable()) { c->client->close(); delete c->client; delete c; return nullptr; }
+    // Tickets belong to the connection that submitted them. A new (or reopened) connection must not inherit any
+    // per-surface ticket recorded by an earlier one, even if an io_connect_t name happens to be reused.
+    phx_ss_clear_submits();
     phx_ss_adopt_process_client(c);
     if (capableOut) *capableOut = 1;
     return c;
@@ -180,6 +188,10 @@ int phx_ss_arm_acked(phx_ss_client *c, uint32_t surfaceID, uint32_t plane, uint6
     uint64_t acked = 0;
     const Result r = c->client->arm(surfaceID, plane, Ticket{seq, 0}, stateOut, &acked);
     if (statusOut) *statusOut = st(r, *c->client);
+    // ARM must echo the exact ticket it bound. An empty or different ACK is an ABI/transport violation: it is not a
+    // version to publish, and the caller must not COMPOSITE a guessed sequence. Refuse here for every caller, not
+    // only in the plugin.
+    if (r == Result::Ok && !acked) return PHX_SS_C_REFUSED;
     if (r == Result::Ok && seqOut) *seqOut = acked;
     return static_cast<int>(r);
 }
