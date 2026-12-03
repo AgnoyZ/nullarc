@@ -432,6 +432,25 @@ Evidence: `/Users/zhazhatao/nullarc-build36-accept-20261203/REPORT.md` and `logs
 branch: `tests/core/test_fault_capture.cpp`, `tests/test_phx_v2_startup.py`,
 `tests/test_upstream34_layout.py`, and the staging manifest.
 
+## Artefact identities (do not conflate)
+
+The #28 boot and the earlier build-36 EFI are different artefacts with
+different rollback targets. Restoring one when the other is meant leaves a
+boot whose kext does not match its startup contract.
+
+| artefact | source commit | binary SHA-256 | UUID | what it is |
+|---|---|---|---|---|
+| #28 live PhxBringup | `dedb2bc` | `961f34561fff48778fcb2a210ceda66a4ed6f9a5dc82a9a15d535f8912e728fa` | `449631D4-A524-375E-8957-D40671EC73DA` | the boot the owner is running; the packaged PhxBringup **control** and the rollback target for the v2 surface increments |
+| pre-#28 build-36 EFI | (older) | — | `701B7D47-69B9-35C5-BC47-F36AA7287DBB` | the earlier build-36 EFI and startup set; **not** a v2-surface rollback target |
+| #30 transitional PhxBringup | `1027188` | `0e5458a6772b190206e9b596456017a3950ce152bce8ebf39c660b4f9f5304ac` | `6E0918C4-D3F8-340A-8C05-BD3487D146EC` | a mid-development candidate kept only as a transitional control |
+| #30 PhxBringup candidate | this branch HEAD | `6fe4192311a5b58810b6449f893dde9aa3751ca8b8f3a6ea4f6e43f160b439d9` | `74942C6A-2DB9-35AD-88B1-A9D2A13D9AB1` | the shared/async + DCN-lease candidate (not deployable until the A/B) |
+| PhxAccel B20053A6 | `d182b769` | `8e677b77caa23f404e3a011ca0648fd839bd6ab9264d8697e27f8e2e70997564` | `B20053A6-6825-3EDF-90AA-3254C1436A68` | the live accelerator; control for the DCN direct-scan candidate |
+| PhxAccel DCN candidate | this branch HEAD | `968eda24bcc2dff72e3863c10ee140b8977724f6e956ee43a61a51b0da88cbb2` | `FCB2CD61-86A8-3177-8369-3A6A3DDD2544` | the DCN direct-scan + scaled-handoff candidate |
+
+All rebuilds listed here use MacKernelSDK
+`3f750085caa17ec3a7880f11c11bf4f48cd6a164`; `tools/build36_surface_package.py
+--verify-only` re-reads them from `build/phx30/manifest.json`.
+
 ## Not done here
 
 No kext was installed, loaded or signed with a real identity; no EFI, NVRAM, launchd or boot-args change; no

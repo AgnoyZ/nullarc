@@ -245,6 +245,42 @@ void testFixtureSamePages() {
     assert(!backing.pinned());
 }
 
+// Long-term reuse: the same backing is acquired and released frame after frame. Every generation must hand the
+// SAME canonical pages, and an idle frame (no new latch, no HOME) must retain its pin rather than release it.
+void testFixtureLongTermReuse() {
+    phxdmltest::FakeCanonicalBacking backing;
+    phxdmltest::FakeCanonicalBacking::Layout layout;
+    layout.surfaceID = 0x9501;
+    layout.width = kHidpiBackingW;
+    layout.height = kHidpiBackingH;
+    layout.pitch = kHidpiPitchBytes;
+    layout.backingRef = 0x00ad0001u;
+    assert(backing.create(layout));
+    const std::vector<uint64_t> gold = backing.pages();
+
+    std::vector<uint64_t> table(kMaxScanoutPages, 0);
+    uint64_t lastLease = 0;
+    for (int frame = 0; frame < 200; ++frame) {
+        const uint64_t seq = backing.submit(static_cast<uint8_t>(frame));
+        backing.retireThrough(seq);
+        VerifiedBacking v;
+        assert(backing.acquire(layout, kFbW, kFbH, kFbPitch, true, &v));
+        assert(v.lease > lastLease);       // a fresh pin each frame
+        lastLease = v.lease;
+        assert(checkHandoff(v, backing.retirements(), v.backingRef, v.seq, kFbW, kFbH, kFbPitch, true) ==
+               HandoffRefusal::None);
+        uint32_t count = 0;
+        assert(buildPageTable(v, backing.pages().data(), static_cast<uint32_t>(backing.pages().size()),
+                              table.data(), kMaxScanoutPages, &count));
+        for (uint32_t i = 0; i < count; ++i) assert((table[i] & kPhysPageMask) == gold[i]);
+        // Frame N-1's pin is released only by frame N's own confirmed latch, not by the acquire above.
+        if (frame > 0) assert(releasePermitted(ReleasePoint::NewLatch));
+        backing.release(v.lease);
+    }
+    // An idle head: no new latch and no HOME, so the front pin is not released.
+    assert(!releasePermitted(ReleasePoint::None));
+}
+
 // A different backing with the same surface id and the same geometry is NOT interchangeable: the generation is
 // part of the handoff, so #29 cannot be handed a page list from the previous backing by a stale id.
 void testFixtureDifferentBackingSameId() {
@@ -295,6 +331,7 @@ int main() {
     testPresentEvidence();
     testFixtureSamePages();
     testFixtureDifferentBackingSameId();
+    testFixtureLongTermReuse();
     std::printf("dcn handoff contract: 2880x1800/11520 pages reach the DCN table, 1440x900 never CPU-scales\n");
     return 0;
 }

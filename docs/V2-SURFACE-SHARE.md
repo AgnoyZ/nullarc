@@ -183,24 +183,32 @@ address or error string is returned.
 
 ## Offline evidence (2026-12-03, live baseline untouched)
 
-- `make test-core`: 20 tests pass under ASan+UBSan, including rewritten
+- `make test-core`: 21 tests pass under ASan+UBSan, including rewritten
   `test_surface_share` (canonical join, identity mismatch, perm/exec refusals,
-  destroy drain, leak counter 0) and `test_surface_ready` (exact-ticket vs
+  destroy drain, leak counter 0), `test_surface_ready` (exact-ticket vs
   watermark, faulted tickets, latch token required, foreign composite/cancel
-  refused, timeout, reset, 200-frame recycling with bounded `used`).
+  refused, timeout, reset, 200-frame recycling with bounded `used`), and
+  `test_surface_binding` (a ticket binds only while the exact writable grant
+  was mapped in its VMID; READY is answered for the held backing generation;
+  a read-only grant cannot bind or arm; the display pin is by object and keeps
+  the canonical backing alive).
 - `make kext-v2-compile KERNEL_SDK=…`: OK (K1–K5, 39 imports, no C++
   runtime).
 - `make kext-v2-bundle KERNEL_SDK=…`: signed bundle verifies `--deep
-  --strict`; 390 imports, all exported by the live KC; the six IOSurface
-  symbols and `IOService::waitForMatchingService` are the only additions over
-  the live shell's 382 (K5 line). `Info.plist` declares
+  --strict`; 390 imports, all exported by the live KC. Against the #28 live
+  control (`dedb2bc`, 383 imports) the additions are exactly the six IOSurface
+  symbols and `IOService::waitForMatchingService`; `Info.plist` declares
   `com.apple.iokit.IOSurface 1.0`.
-- PhxBringup candidate: SHA-256 `dcc24611aca2d239d1d71bdc2757e0ff19b723a4a9503f0da1d0f4fcb3395ac5`,
-  UUID `54243603-7999-3A4C-834D-8848E842D018`. The previous candidate
-  (`1027188`) rebuilt from an archive with the same SDK is
-  `0e5458a6772b190206e9b596456017a3950ce152bce8ebf39c660b4f9f5304ac`
-  (`6E0918C4-D3F8-340A-8C05-BD3487D146EC`); import sets are identical
-  (390/390), so this increment adds no dynamic dependency.
+- PhxBringup candidate: SHA-256 `6fe4192311a5b58810b6449f893dde9aa3751ca8b8f3a6ea4f6e43f160b439d9`,
+  UUID `74942C6A-2DB9-35AD-88B1-A9D2A13D9AB1`.
+- Control reproductions (same pinned SDK), scripted and re-read back with
+  `tools/build36_surface_package.py --verify-only`:
+  - the #28 live control `dedb2bc` rebuilds to
+    `961f34561fff48778fcb2a210ceda66a4ed6f9a5dc82a9a15d535f8912e728fa`
+    (`449631D4-A524-375E-8957-D40671EC73DA`) — the packaged control;
+  - `1027188` (the earlier #30 candidate) rebuilds to
+    `0e5458a6772b190206e9b596456017a3950ce152bce8ebf39c660b4f9f5304ac`
+    (`6E0918C4-D3F8-340A-8C05-BD3487D146EC`) — a transitional control only.
 - Not run here: two-process Native RADV/Metal readback on one backing, a real
   DCN scanout of a shared plane, any hardware presentation. Those are
   coordinator-side acceptance steps.
@@ -214,21 +222,29 @@ address or error string is returned.
   offset would lift this.
 - **Display mapping proof.** The shell proves that the display path's
   IOSurface object is the registry's object and that the version and backing
-  generations match. It cannot yet prove that the pages the DCN head mapped
-  are exactly that object's pages: PhxAMDFB builds its own flat page table
-  from the memory descriptor. The DCN increment passes the descriptor's
-  IOSurface object through `phxSurfResolve`, but the final descriptor↔entry
-  mem comparison becomes possible only when the accelerator obtains the
-  backing through this service (the #28 takeover). Until then, the presented
-  counter is evidence of the fence, not of descriptor identity.
+  generations match. `phxSurfDcnAcquire` now goes further: it pins the
+  canonical registry backing, enumerates its 4 KiB physical pages, and the
+  display compares them one by one with its own descriptor before building
+  PTEs from the registry's pages -- so a page mismatch refuses the flip rather
+  than scanning pages the fence did not vouch for (`phxfb_zc_page_mismatch`).
+  This is unit-tested offline; it has not run against a real IOSurface or HUBP,
+  so the hardware trial is still what proves descriptor identity in the field.
+  The `phx_dcn_handoff.h` contract carries the same identity to the scaled
+  transaction (#29) as authoritative offset/length/stride/format.
 - **Composite source.** `COMPOSITE` is the producer's version-specific
   handoff. Selector 22's mark carries no sequence, so it cannot stand in for
   it. An accelerator-originated, version-carrying composite mark is the
   #28-dependent refinement; until then the composite gate is an ordering gate
   owned by the producer, and Presented still requires the display latch.
-- **RADV/NVMTL hooks.** Userspace is not modified here; callers keep the
-  host-import fallback until the coordinator's two-process hardware probe
-  passes.
+- **RADV/NVMTL hooks.** Selector 23 is wired into the RADV Darwin winsys
+  (`src/winsys/radv_r3n_winsys.cpp`: it records every real N48N submit and
+  owns the process's one shared-surface connection) and into the Metal plugin
+  (`src/nmplugin/nvmtl_surf_share.c`, opt-in `NVMTL_PHX_SURFSHARE=1`), which
+  borrows the winsys connection and arms the newest submit. Both fail open to
+  the old path when the service or capability is absent. They have not been
+  run against real hardware; the host probe
+  (`tools/phx_surf_share_probe.py`) exercises the authorization/refusal shape
+  and producer-exit readback across two real processes, not through the GPU.
 
 ## Increments and rollback
 
@@ -236,10 +252,19 @@ address or error string is returned.
 |---|---|---|
 | shared | `51c48c2` + `surface-share/-ready: bind every grant, ticket and latch to exact evidence` (`bbfeb64`) | registry identity/canonical join, Bo grants, selector 23 export/import/release, IOSurface bridge, `test_surface_share` |
 | async | `1027188` + `bbfeb64` | exact-ticket fence, COMPOSITE, latch receiver, selector-22 decoupling, gate, `test_surface_ready` |
-| DCN direct scan | `4f18e1f` (PhxAccel) | `docs/BUILD36-DCN-ZC.md` |
+| DCN direct scan | `4f18e1f` + `68558a9` (PhxAccel) | `docs/BUILD36-DCN-ZC.md` |
+| scaled HiDPI handoff | `phx_dcn_handoff.h` + the `zcHandOffScaledLocked` seam (PhxAccel) | the #30 -> #29 contract: 2880x1800/pitch 11520 admission, registry-page table, release points, presented predicate; `test_phx_dcn_handoff` |
 
-Rollback: write `debug.phx_surfshare=0` (mutating ops stop, clients can drain),
-then `git revert bbfeb64` to return to the pre-fix shared+async base, or revert
-`51c48c2`/`1027188` as well for the pre-#30 tree. Nothing in these commits
-touches EFI, AuxKC, system plugins, NVRAM, launchd or the boot set; no
-hardware run is claimed.
+The two bundles are separate artefacts. Rollback, in order:
+
+1. `sysctl -w debug.phx_surfshare=0` and `debug.phxfb_zerocopy=0` (mutating
+   ops stop; clients drain; HOME returns).
+2. PhxAccel: restore the live B20053A6 bundle (rebuilds from `d182b769` with
+   the pinned SDK) — never a mixed pair with a different PhxBringup.
+3. PhxBringup: restore the #28 live `449631D4` bundle (rebuilds from
+   `dedb2bc`). This is a different artefact from the older build-36 EFI
+   `701B7D47`; restore only the one that matches the boot being reverted (see
+   the identity table in `docs/V2-STARTUP.md`).
+
+Nothing in these commits touches EFI, AuxKC, system plugins, NVRAM, launchd or
+the boot set; no hardware run is claimed.
