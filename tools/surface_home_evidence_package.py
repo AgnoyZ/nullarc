@@ -29,14 +29,20 @@ ROOT = Path(__file__).resolve().parent.parent
 WORK = ROOT / "build" / "surface-home-evidence"
 SCRATCH = ROOT / "build" / "surface-home-evidence-scratch"
 OLD_PACKAGE = ROOT / "build" / "surface-pair"
+# The 2ac3b572 diagnostic package is sealed before this build replaces the
+# same-named work product, and its candidate is retained as a control.
+PREV_WORK = ROOT / "build" / "surface-home-evidence-2ac3b572"
 
 SDK_COMMIT = "3f750085caa17ec3a7880f11c11bf4f48cd6a164"
 OLD_ACCEL_SOURCE_COMMIT = "5c19f41"          # the old build36 PhxAccel source pin
 OLD_ACCEL_SHA = "9fc92152a40c21a29ef240a4f40a260c07f01f491127d1642af647697a9d1f6d"
 OLD_ACCEL_UUID = "8632A2AB-2500-3241-876B-F95D46515B15"
 
-NEW_ACCEL_SHA = "2ac3b5724aaead232c3a613ec394ba7baeef742e980edc2bb0d47f2b93857022"
-NEW_ACCEL_UUID = "90644331-2EA0-3011-9F06-029C7C731D86"
+PREV_ACCEL_SHA = "2ac3b5724aaead232c3a613ec394ba7baeef742e980edc2bb0d47f2b93857022"
+PREV_ACCEL_UUID = "90644331-2EA0-3011-9F06-029C7C731D86"
+
+NEW_ACCEL_SHA = "f7830491836b6a5d98abe09f71e204e83b844cb69abff714ae4269c187ec4049"
+NEW_ACCEL_UUID = "F356E0BE-D317-3C07-9EF2-1642AA96E900"
 
 BRINGUP_SHA = "6fe4192311a5b58810b6449f893dde9aa3751ca8b8f3a6ea4f6e43f160b439d9"
 BRINGUP_UUID = "74942C6A-2DB9-35AD-88B1-A9D2A13D9AB1"
@@ -47,6 +53,11 @@ PAIR_ROLLBACK_NVMTL_SHA = "0daad8d08fc3117feafcac75e8a4aabde1e9b7f0139dc4888532f
 PAIR_ROLLBACK_MESA_SHA = "2cb548dd291cab636923a191a0fdaf0caa0fb41f3b2b9d5f91c12b42f1d06782"
 
 # path relative to build/surface-pair -> (destination under controls/, expected sha)
+# The previously sealed diagnostic candidate is copied from its preserved
+# package, not rebuilt, so its bytes stay an independent recovery control.
+PREV_CONTROL_REL = "kernel/PhxAccel.kext"
+PREV_CONTROL_DEST = "PhxAccel-2ac3b572.kext"
+
 CONTROL_FILES = {
     "kernel/PhxAccel.kext": ("PhxAccel-9fc92152.kext", OLD_ACCEL_SHA, "binary"),
     "kernel/PhxBringup.kext": ("PhxBringup-6fe41923.kext", BRINGUP_SHA, "binary"),
@@ -128,7 +139,54 @@ def tree(sdk, commit, destination):
     return destination / "src/phxaccel/build/PhxAccel.kext"
 
 
+def verify_frozen(package):
+    frozen = Path(package) / "FROZEN.sha256"
+    if not frozen.is_file():
+        raise RuntimeError("missing FROZEN.sha256 in " + str(package))
+    for line in frozen.read_text().splitlines():
+        want, rel = line.split("  ", 1)
+        path = Path(package) / rel
+        if not path.is_file() or sha(path) != want:
+            raise RuntimeError("FROZEN mismatch in %s: %s" % (package, rel))
+
+
+def preserve_previous_package():
+    """Move the prior sealed diagnostic aside before WORK is replaced.
+
+    Refuses to delete a same-named work product that is not the pinned
+    2ac3b572 package, so an unrelated build cannot be destroyed by accident.
+    """
+    source = None
+    if WORK.exists():
+        manifest_path = WORK / "manifest.json"
+        if not manifest_path.is_file():
+            raise RuntimeError("refusing to replace %s: no manifest.json" % WORK)
+        m = json.loads(manifest_path.read_text())
+        if m.get("candidate", {}).get("executable_sha256") != PREV_ACCEL_SHA:
+            raise RuntimeError("refusing to replace %s: it is not the pinned 2ac3b572 package" % WORK)
+        verify_frozen(WORK)
+        source = WORK
+    if PREV_WORK.exists():
+        verify_frozen(PREV_WORK)
+        m = json.loads((PREV_WORK / "manifest.json").read_text())
+        if m.get("candidate", {}).get("executable_sha256") != PREV_ACCEL_SHA:
+            raise RuntimeError("preserved package drifted: " + str(PREV_WORK))
+        return PREV_WORK
+    if source is None:
+        return None
+    shutil.copytree(source, PREV_WORK, symlinks=False)
+    verify_frozen(PREV_WORK)
+    return PREV_WORK
+
+
 def check_old_controls_unchanged():
+    if PREV_WORK.exists():
+        prev = PREV_WORK / PREV_CONTROL_REL
+        if not prev.is_dir():
+            raise RuntimeError("preserved diagnostic package has no candidate: " + str(prev))
+        if sha(binary(prev)) != PREV_ACCEL_SHA or uuid(binary(prev)) != PREV_ACCEL_UUID:
+            raise RuntimeError("preserved 2ac3b572 candidate drifted: " + str(prev))
+        verify_frozen(PREV_WORK)
     for rel, (dest, want, kind) in CONTROL_FILES.items():
         source = OLD_PACKAGE / rel
         if not source.exists():
@@ -153,6 +211,9 @@ This package is separate from, and never overwrites, build/surface-pair or
 build/phx30.  The old PhxAccel 9fc92152/8632A2AB, PhxBringup
 6fe41923/74942C6A and NVMTL/Mesa pair are kept both in their original places
 and as byte-identical copies under controls/ for an independent recovery.
+The prior 2ac3b572 diagnostic package is preserved at
+build/surface-home-evidence-2ac3b572 and its candidate is copied to
+controls/{prev_control}.
 
 Candidate identity
 ------------------
@@ -164,28 +225,44 @@ Info.plist:    CFBundleVersion {version}
 Patch:         phxaccel-home-diagnostic.patch ({patch_bytes} bytes)
 Imports:       {imports_note}
 
-Read-only HOME snapshot ABI (sysctl, no physical address exposed)
------------------------------------------------------------------
-debug.phxfb_zc_home_snapshot   48-byte opaque payload, authoritative/coherent
-debug.phxfb_zc_home_epoch      monotonic attempt epoch (scalar mirror)
-debug.phxfb_zc_home_outcome    1 unarmed, 2 already-home, 3 latched,
-                               4 teardown-complete, 5 teardown-incomplete,
-                               6 disable-complete, 7 timeout, 8 invalid
-debug.phxfb_zc_home_vmid       HUBP_VMID0 (0xffffffff when readback invalid)
-debug.phxfb_zc_home_addr_match 1 = programmed address == expected HOME address
-debug.phxfb_zc_home_observed   1 = steady HOME was read back in this attempt
-debug.phxfb_zc_home_terminal   1 = disable-complete, or unarmed with gate off
-debug.phxfb_zc_home_flags      bit field documented in phx_dcn_home.h
+Authoritative explicit-disable snapshot (80-byte opaque, one read)
+------------------------------------------------------------------
+debug.phxfb_zc_home_snapshot returns one PhxHomeRequestSnapshot.  It is the
+result of the explicit disable write, not "the last HOME attempt": an
+ordinary copy-path platform HOME, a sleep HOME, a fault, a refusal or a prior
+presentation can advance the diagnostic attempt tracker but cannot change this
+request's state or terminal value.
 
-Opaque payload offsets (little-endian): epoch u64 at 0; reason u32 at 8;
-outcome u32 at 12; flags u32 at 16; vmid u32 at 20; teardown u32 at 24;
-homeObserved u32 at 28; provenLatch u32 at 32; terminal u32 at 36;
-reserved u32 at 40; total 48 bytes.  Read it with:
+  request    i64 at 0   monotonic explicit disable write id
+  generation i64 at 8   gate-off generation (changes on re-enable/reset)
+  state      u32 at 16  0 none, 1 pending, 2 complete, 3 failed, 4 unarmed
+  source     u32 at 20  0 none, 1 direct, 2 reverified (repeated write)
+  epoch      i64 at 32  attempt that produced the observation
+  reason     u32 at 40  0 disable (required for a valid request)
+  outcome    u32 at 44  1 unarmed, 2 already-home, 3 latched,
+                        4 teardown-complete, 5 teardown-incomplete,
+                        6 disable-complete, 7 timeout, 8 invalid
+  flags      u32 at 48  bit2 = programmed address matched the HOME address
+  vmid       u32 at 52  HUBP_VMID0 (0xffffffff when the readback was invalid)
+  teardown   u32 at 56  bit0 contexts cleared, bit1 aperture restored
+  observed   u32 at 60  1 = steady HOME actually read back
+  proven     u32 at 64  1 = latch proven (may be non-terminal)
+  terminal   u32 at 68  1 = copy-present-safe for this request
 
-  sysctl -b debug.phxfb_zc_home_snapshot | xxd -g4
+Only state=complete + reason=disable + terminal=1 is accepted.  That requires
+a latch sample and completed teardown; bare unarmed (shared-only/reset),
+timeout, invalid and teardown-incomplete are never terminal.  No physical
+address is exposed, only the VMID and the address-match flag.
 
-The scalar mirrors are only valid when debug.phxfb_zc_home_epoch is the same
-before and after the group of reads; the opaque payload needs no retry.
+The scalar debug.phxfb_zc_home_* OIDs are convenience mirrors only.  The
+epoch is written before the scalar fields, so reading epoch before/after is
+not a coherent proof; decode one opaque read instead.  The decoder is
+tools/phx_home_snapshot.py (it performs exactly one sysctl -b read):
+
+  python3 -B tools/phx_home_snapshot.py
+  python3 -B tools/phx_home_snapshot.py --json
+  python3 -B tools/phx_home_snapshot.py --field request
+  python3 -B tools/phx_home_snapshot.py --require-disable
 
 Phase gate
 ----------
@@ -194,67 +271,55 @@ candidate is loaded and debug.phxfb_zc_home_snapshot exists.  The old
 9fc92152 candidate can only be used for a shared-surface trial: it has no
 positive read-back of the HOME transition, so its Phase 3 cannot be observed.
 
-Exact Phase 3 capture
----------------------
-1. Take the pre-disable epoch and the head-0 copy control:
+Exact Phase 3 capture (executable; no ellipses)
+-----------------------------------------------
+# 0. request id before this gate close
+prior=$(python3 -B tools/phx_home_snapshot.py --field request)
 
-     before_epoch=$(sysctl -n debug.phxfb_zc_home_epoch)
-     before_copies=$(sysctl -n debug.nvaccel_iop_copy_h0)
-     before_us=$(sysctl -n debug.nvaccel_iop_copy_h0_us_sum)
+# 1. close the gate; the write itself opens the request and proves HOME
+sudo sysctl -w debug.phxfb_zerocopy=0
 
-2. Close the gate:  sudo sysctl -w debug.phxfb_zerocopy=0
+# 2. read ONE opaque payload and decode exactly that read
+snap=$(sysctl -b debug.phxfb_zc_home_snapshot | xxd -p -c 1000)
+python3 -B tools/phx_home_snapshot.py --payload-hex "$snap" --require-disable
 
-3. Re-read until the new epoch reports disable-complete.  Record exactly
-   when that first happened:
+# 3. require this write's request, not a prior disable
+req=$(python3 -B tools/phx_home_snapshot.py --payload-hex "$snap" --field request)
+test "$req" -gt "$prior"
 
-     epoch=$(sysctl -n debug.phxfb_zc_home_epoch)
-     outcome=$(sysctl -n debug.phxfb_zc_home_outcome)
-     observed=$(sysctl -n debug.phxfb_zc_home_observed)
-     terminal=$(sysctl -n debug.phxfb_zc_home_terminal)
-     vmid=$(sysctl -n debug.phxfb_zc_home_vmid)
-     addr_match=$(sysctl -n debug.phxfb_zc_home_addr_match)
+# 4. same-workload copy-present window; both baselines are taken after the
+#    terminal HOME above and cover the same 2.0 s window
+python3 -B tools/phx_home_snapshot.py --window 2.0 --expect-request "$req"
 
-   Require epoch > before_epoch, outcome = 6, observed = 1, terminal = 1,
-   vmid = 0 and addr_match = 1.  outcome 5 (teardown-incomplete) proves the
-   latch but NOT copy-present safety; outcome 1 (unarmed) is a shared-only
-   result, not a proven disable of an armed pipe.
-
-4. Copy-present control/delta, same head-0 workload.  Start the window only
-   after step 3 first reported outcome 6; keep heads 1-4 quiet and require
-   the zero-copy flip/presented counters not to rise.  Wait exactly 2.0 s
-   (>= two refresh intervals at any supported panel rate), then:
-
-     after_copies=$(sysctl -n debug.nvaccel_iop_copy_h0)
-     after_us=$(sysctl -n debug.nvaccel_iop_copy_h0_us_sum)
-     flips_before=... ; flips_after=...
-
-   Require (after_copies - before_copies) > 0 and
-   (after_us - before_us) > 0, with no new phxfb_zc_flips/presented.  These
-   two counters are incremented only after the CPU copy loop completed a
-   head-0 frame; debug.nvaccel_iop_src_surf/ok_h0 also count zero-copy flips
-   and suppressed frames, and nvaccel_iop_flip_home counts failed attempts,
-   so they cannot establish copies themselves.
+--require-disable requires state=2, reason=disable, outcome in {{6,2}},
+observed=1, proven_latch=1, terminal=1, vmid=0, addr_match=1, teardown=3.
+--window additionally requires head-0 copy_h0 and copy_h0_us_sum deltas > 0
+with zero phxfb_zc_flips/presented growth, quiet heads 1-4, and the same
+request/generation and kext identities before and after.  src_surf/ok_h0 also
+count zero-copy flips and suppressed frames, and nvaccel_iop_flip_home counts
+failed attempts, so they cannot establish copies.
 
 Rollback
 --------
 Shared-surface only (Phase 2 never enabled; direct scan never started):
-  debug.phxfb_zerocopy stayed 0.  The HOME snapshot is absent or outcome 1
-  (unarmed) with terminal 1.  Quit the sharing clients, set
-  debug.phx_surfshare=0, run the surface-pair trial-stage recover, and
-  relaunch.  No HOME transition is required, and no direct-scan teardown is
-  being claimed.  Restore the old PhxAccel control only if the diagnostic
-  kext was installed.
+  debug.phxfb_zerocopy stayed 0.  The snapshot is state=none (0) or unarmed
+  (4), never complete.  Do not run --require-disable or --window.  Quit the
+  sharing clients, set debug.phx_surfshare=0, run the surface-pair
+  trial-stage recover, and relaunch.  No HOME transition is required and no
+  direct-scan teardown is claimed.  Restore the old PhxAccel control only if
+  the diagnostic kext was installed.
 
 After a direct-scan trial:
-  require outcome 6 + terminal 1 + the copy delta above, then quit the
-  sharing clients, set debug.phx_surfshare=0, run the surface-pair recover,
-  relaunch, and restore the old PhxAccel 9fc92152/8632A2AB (or the live
-  B20053A6 control) from controls/.  PhxBringup 6fe41923/74942C6A and the
-  NVMTL/Mesa candidate/rollback pairs are separate controls and are not
-  rebuilt or overwritten by this package.
+  require the one-opaque-snapshot proof and the 2.0 s copy window above,
+  then quit the sharing clients, set debug.phx_surfshare=0, run the
+  surface-pair recover, relaunch, and restore the old PhxAccel
+  9fc92152/8632A2AB (or the live B20053A6 control) from controls/.
+  PhxBringup 6fe41923/74942C6A, the NVMTL/Mesa pair and the preserved
+  2ac3b572 diagnostic are separate controls and are not rebuilt or
+  overwritten by this package.
 
-Controls (byte-identical copies made from build/surface-pair at pack time)
---------------------------------------------------------------------------
+Controls (byte-identical copies made at pack time)
+--------------------------------------------------
 {controls}
 
 Verify
@@ -267,7 +332,8 @@ workload, restarts WindowServer or reboots.
 """.format(identity=identity_lines, source_commit=m["pins"]["source_commit"],
            sdk_commit=m["pins"]["sdk_commit"], version=m["candidate"]["version"],
            patch_bytes=m["pins"]["diagnostic_patch"]["bytes"],
-           imports_note=m["imports_delta"]["note"], controls=controls)
+           imports_note=m["imports_delta"]["note"], controls=controls,
+           prev_control=PREV_CONTROL_DEST)
     path.write_text(text)
 
 
@@ -277,6 +343,7 @@ def build(args):
         raise SystemExit("MacKernelSDK not found at %s; pass --mksdk" % sdk)
     commit = args.commit or git("rev-parse", "HEAD").strip()
     old_identity = check_old_controls_unchanged()
+    previous = preserve_previous_package()
 
     if WORK.exists():
         shutil.rmtree(WORK)
@@ -313,6 +380,21 @@ def build(args):
         if got_sha != want:
             raise RuntimeError("control copy drifted: %s" % dest)
 
+    if previous is not None:
+        source = previous / PREV_CONTROL_REL
+        dest = WORK / "controls" / PREV_CONTROL_DEST
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(source, dest, symlinks=False)
+        got_sha = sha(binary(dest))
+        got_uuid = uuid(binary(dest))
+        verify_signature(dest)
+        if got_sha != PREV_ACCEL_SHA or got_uuid != PREV_ACCEL_UUID:
+            raise RuntimeError("preserved diagnostic candidate drifted: %s" % dest)
+        controls[PREV_CONTROL_DEST] = {
+            "sha256": got_sha, "uuid": got_uuid,
+            "source": str(source), "preserved_package": str(previous),
+        }
+
     patch = git("diff", OLD_ACCEL_SOURCE_COMMIT, commit, "--", "src/phxaccel")
     patch_path = WORK / "phxaccel-home-diagnostic.patch"
     patch_path.write_text(patch)
@@ -332,6 +414,12 @@ def build(args):
             "sdk_commit": SDK_COMMIT,
             "sdk_path": str(sdk),
             "old_package": str(OLD_PACKAGE),
+            "previous_package": str(previous) if previous is not None else None,
+            "previous_candidate": {
+                "sha256": PREV_ACCEL_SHA,
+                "uuid": PREV_ACCEL_UUID,
+                "control": PREV_CONTROL_DEST if previous is not None else None,
+            },
             "diagnostic_patch": {
                 "file": "phxaccel-home-diagnostic.patch",
                 "bytes": len(patch.encode()),
@@ -340,7 +428,7 @@ def build(args):
             },
         },
         "candidate": {
-            "version": "0.2",
+            "version": "0.3",
             "executable_sha256": got["sha256"],
             "uuid": got["uuid"],
             "info_plist_sha256": got["info_plist_sha256"],
@@ -357,14 +445,33 @@ def build(args):
         },
         "controls": controls,
         "abi": {
-            "snapshot": "debug.phxfb_zc_home_snapshot (48-byte opaque, coherent under fZcLock)",
-            "scalars": ["debug.phxfb_zc_home_epoch", "debug.phxfb_zc_home_outcome",
-                        "debug.phxfb_zc_home_vmid", "debug.phxfb_zc_home_addr_match",
-                        "debug.phxfb_zc_home_observed", "debug.phxfb_zc_home_terminal",
-                        "debug.phxfb_zc_home_flags"],
+            "snapshot": "debug.phxfb_zc_home_snapshot (80-byte opaque authoritative explicit-disable result, coherent seqlock read detached from the framebuffer instance)",
+            "snapshot_size": 80,
+            "snapshot_fields": {
+                "request": "i64 at 0 (monotonic explicit disable write id)",
+                "generation": "i64 at 8 (gate-off generation)",
+                "state": "u32 at 16 (0 none, 1 pending, 2 complete, 3 failed, 4 unarmed)",
+                "source": "u32 at 20 (0 none, 1 direct, 2 reverified)",
+                "epoch": "i64 at 32 (attempt that produced the observation)",
+                "reason": "u32 at 40 (0 disable for a valid request)",
+                "outcome": "u32 at 44 (1..8 as below)",
+                "flags": "u32 at 48",
+                "vmid": "u32 at 52",
+                "teardown": "u32 at 56 (bit0 contexts, bit1 aperture)",
+                "observed": "u32 at 60",
+                "proven_latch": "u32 at 64",
+                "terminal": "u32 at 68",
+            },
+            "scalars": ["debug.phxfb_zc_home_request", "debug.phxfb_zc_home_state",
+                        "debug.phxfb_zc_home_source", "debug.phxfb_zc_home_epoch",
+                        "debug.phxfb_zc_home_outcome", "debug.phxfb_zc_home_vmid",
+                        "debug.phxfb_zc_home_addr_match", "debug.phxfb_zc_home_observed",
+                        "debug.phxfb_zc_home_terminal", "debug.phxfb_zc_home_flags"],
+            "scalar_note": "mirrors only; epoch is written before the scalar fields, so an epoch read before/after is not a coherent snapshot. Decode one opaque read.",
             "outcomes": {"1": "unarmed", "2": "already-home", "3": "latched",
                          "4": "teardown-complete", "5": "teardown-incomplete",
                          "6": "disable-complete", "7": "timeout", "8": "invalid"},
+            "decoder": "tools/phx_home_snapshot.py (--decode/--require-disable/--window)",
             "copy_counters": ["debug.nvaccel_iop_copy_h0", "debug.nvaccel_iop_copy_h0_us_sum"],
             "copy_window_seconds": 2.0,
             "phase_gate": "Phase 2 requires this candidate and the HOME snapshot; the old "
@@ -372,11 +479,14 @@ def build(args):
                           "cannot be observed",
         },
         "rollback": {
-            "shared_only": "outcome 1 (unarmed) + terminal 1 or no snapshot; quit clients, "
-                           "debug.phx_surfshare=0, surface-pair recover; no direct-scan teardown claimed",
-            "after_direct_scan": "require outcome 6 + terminal 1 + head-0 copy delta; then quit "
-                                 "clients, debug.phx_surfshare=0, surface-pair recover, restore old "
-                                 "PhxAccel 9fc92152/8632A2AB (or live B20053A6) from controls/",
+            "shared_only": "state unarmed (4) or none (0), never a terminal proof; direct scan never "
+                           "started. Quit clients, debug.phx_surfshare=0, surface-pair recover; no "
+                           "direct-scan teardown claimed",
+            "after_direct_scan": "require the one opaque snapshot state=complete + reason=disable + "
+                                 "outcome 6/2 + observed=1 + terminal=1 + vmid=0 + addr_match=1 + "
+                                 "teardown=3, plus the 2.0 s head-0 copy delta; then quit clients, "
+                                 "debug.phx_surfshare=0, surface-pair recover, restore old PhxAccel "
+                                 "9fc92152/8632A2AB (or live B20053A6) from controls/",
         },
         "verification": {
             "this_offline_pass": [
@@ -385,7 +495,9 @@ def build(args):
                 "tools/build36_surface_package.py --verify-only",
                 "tools/surface_home_evidence_package.py --verify-only",
                 "tools/surface_home_evidence_package.py --rebuild-check",
-                "test_phx_dcn_home (unarmed/invalid/timeout/success/repeat/epoch + head-0 copy)",
+                "test_phx_dcn_home (unarmed/retained/timeout/success/repeat/invalidate/"
+                "ordinary-copy/racing/epoch + head-0 copy)",
+                "tools/phx_home_snapshot.py decoder (--payload-hex offline) and package verify-only",
             ],
             "pending_hardware": [
                 "load this candidate with the pinned PhxBringup and observe outcome 6 + copy delta",

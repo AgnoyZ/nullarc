@@ -236,12 +236,16 @@ have this increment's sysctls. Step 1 must not read them from the control.
    `nvaccel_iop_copy_h0` delta is zero (and `_us_sum` does not grow), windows
    and panel are normal, and there is no new GPU/UMA fault, hang, reset or
    `zc_present_refused` storm.
-4. Write `debug.phxfb_zerocopy=0`: require `debug.phxfb_zc_home_snapshot`
-   `outcome=6` (disable-complete), `terminal=1`, `observed=1`, `vmid=0`,
-   `addr_match=1` for the new epoch, then a 2.0 s window with a rising
-   `nvaccel_iop_copy_h0`/`_us_sum` delta, a normal picture, and no new
-   unconfirmed/deferred flips. `outcome=5` is a proven latch with unfinished
-   teardown, not success. Then `debug.phx_surfshare=0` and confirm a drain.
+4. Write `debug.phxfb_zerocopy=0`: decode one
+   `debug.phxfb_zc_home_snapshot` and require `state=complete`,
+   `reason=disable`, `outcome=6`/`2`, `terminal=1`, `observed=1`,
+   `proven_latch=1`, `vmid=0`, `addr_match=1`, `teardown=3` and the current
+   request id (`python3 -B tools/phx_home_snapshot.py --require-disable`),
+   then the same-request 2.0 s window with a rising
+   `nvaccel_iop_copy_h0`/`_us_sum` delta, zero new flips/presented, a normal
+   picture, and no new unconfirmed/deferred flips. `outcome=5` is a proven
+   latch with unfinished teardown, not success; `state=unarmed` is shared-only
+   or reset, never terminal. Then `debug.phx_surfshare=0` and confirm a drain.
 5. Rollback: restore the exact B20053A6 PhxAccel and the prior PhxBringup
    bundle from the EFI backup; this increment never runs on its own. The
    PhxBringup rollback target and the older 701B7D47 build-36 EFI are

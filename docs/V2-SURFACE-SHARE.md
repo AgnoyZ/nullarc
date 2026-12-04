@@ -276,15 +276,17 @@ The two bundles are separate artefacts. Rollback has two distinct states:
 **Shared-surface only (direct scan never started).** Both gates stayed 0, so
 there is no HOME transition to prove. Quit the sharing clients, set
 `debug.phx_surfshare=0`, run the surface-pair recover, relaunch. If the
-diagnostic candidate was installed, its snapshot reads `outcome=1` (unarmed)
-with `terminal=1` only because the gate is off; that is the explicit
-"no direct scan" semantics, not a latch claim.
+diagnostic candidate was installed, its request snapshot reads `state=none`
+(0) or `state=unarmed` (4), never `complete`, with `terminal=0`; that is the
+explicit "no direct scan" semantics, not a latch claim.
 
 **After a direct-scan trial.** Close the direct-scan gate first:
 `sysctl -w debug.phxfb_zerocopy=0`, then require positive HOME evidence from
-the diagnostic PhxAccel (`debug.phxfb_zc_home_snapshot`: `outcome=6`,
-`terminal=1`, `observed=1`, `vmid=0`, `addr_match=1`) and normal copy-present
-over a 2.0 s window (no new `phxfb_zc_flips`/`phxfb_zc_presented`, no rising
+the diagnostic PhxAccel (`debug.phxfb_zc_home_snapshot`, decoded once:
+`state=complete`, `reason=disable`, `outcome=6`/`2`, `terminal=1`,
+`observed=1`, `proven_latch=1`, `vmid=0`, `addr_match=1`, `teardown=3`, and
+the current request id) and normal copy-present over a same-request 2.0 s
+window (no new `phxfb_zc_flips`/`phxfb_zc_presented`, no rising
 unconfirmed/deferred counters, normal panel picture, and rising
 `debug.nvaccel_iop_copy_h0` / `debug.nvaccel_iop_copy_h0_us_sum` for a quiet
 head 0). A 0 readback alone is not HOME proof: `phxfb_zerocopy_sysctl`

@@ -74,9 +74,18 @@ static SInt64 gZcScaledReleaseUntouched;
 static void zcScaledReleaseThunk(uint64_t lease);
 static int gZcLastStatus = 0;
 static unsigned int gZcLastFmt = 0;
-// Mirrors of the authoritative per-attempt HOME snapshot, published under fZcLock.  The opaque
-// snapshot is the coherent read; these scalars exist for shell use and must be retried until the
-// epoch is stable across the read.
+// The authoritative explicit-disable result, detached from the framebuffer instance so a sysctl
+// read can never race stop()/fZcLock teardown.  Writers hold fZcLock; a seqlock around the 80-byte
+// payload makes one opaque read coherent.  The scalars are convenience mirrors only: they are
+// written field by field after the payload, so a scalar epoch read before/after is NOT a
+// substitute for decoding one opaque snapshot.
+static phx::dcnzc::HomeRequestSnapshot gZcHomeRequestPub;
+static volatile uint64_t gZcHomePubSeq = 0;
+static void zcPublishHomeRequest(const phx::dcnzc::HomeRequestSnapshot &s);
+static void zcReadHomeRequest(phx::dcnzc::HomeRequestSnapshot *out);
+static SInt64 gZcHomeRequestPubId = 0;
+static int gZcHomeStatePub = 0;
+static int gZcHomeSourcePub = 0;
 static SInt64 gZcHomeEpochPub = 0;
 static int gZcHomeOutcomePub = 0;
 static unsigned int gZcHomeVmidPub = 0xffffffffu;
@@ -94,22 +103,28 @@ static int phxfb_zc_home_snapshot_sysctl SYSCTL_HANDLER_ARGS;
 // The coherent HOME snapshot (opaque, authoritative) plus scalar mirrors.  The scalar reads are
 // only valid when the epoch is the same before and after them; the opaque snapshot needs no retry.
 SYSCTL_PROC(_debug, OID_AUTO, phxfb_zc_home_snapshot, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED,
-            nullptr, 0, phxfb_zc_home_snapshot_sysctl, "S,PhxHomeSnapshot",
-            "coherent last HOME attempt: epoch, reason, outcome, flags, VMID, address-match/observed/terminal");
+            nullptr, 0, phxfb_zc_home_snapshot_sysctl, "S,PhxHomeRequestSnapshot",
+            "coherent explicit-disable result: request, generation, state, source and the HOME observation");
+SYSCTL_QUAD(_debug, OID_AUTO, phxfb_zc_home_request, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcHomeRequestPubId,
+            "explicit disable request id (scalar mirror of the opaque snapshot)");
+SYSCTL_INT(_debug, OID_AUTO, phxfb_zc_home_state, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcHomeStatePub, 0,
+           "explicit disable state: 0 none, 1 pending, 2 complete, 3 failed, 4 unarmed (scalar mirror)");
+SYSCTL_INT(_debug, OID_AUTO, phxfb_zc_home_source, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcHomeSourcePub, 0,
+           "proof source: 0 none, 1 direct armed HOME, 2 repeated request re-verified (scalar mirror)");
 SYSCTL_QUAD(_debug, OID_AUTO, phxfb_zc_home_epoch, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcHomeEpochPub,
-            "monotonic HOME attempt epoch (scalar mirror; retry until stable)");
+            "attempt epoch that produced the explicit-disable observation (scalar mirror)");
 SYSCTL_INT(_debug, OID_AUTO, phxfb_zc_home_outcome, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcHomeOutcomePub, 0,
-           "last HOME outcome: 1 unarmed, 2 already-home, 3 latched, 4 teardown-complete, 5 teardown-incomplete, 6 disable-complete, 7 timeout, 8 invalid");
+           "explicit-disable outcome: 1 unarmed, 2 already-home, 3 latched, 4 teardown-complete, 5 teardown-incomplete, 6 disable-complete, 7 timeout, 8 invalid");
 SYSCTL_UINT(_debug, OID_AUTO, phxfb_zc_home_vmid, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcHomeVmidPub, 0,
-            "HUBP_VMID0 read back for the last HOME attempt (0xffffffff when the readback was invalid)");
+            "HUBP_VMID0 read back for the explicit-disable observation (0xffffffff when invalid)");
 SYSCTL_INT(_debug, OID_AUTO, phxfb_zc_home_addr_match, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcHomeAddrMatchPub, 0,
            "1 = the programmed HUBP address equalled the expected HOME address (the address itself is never exposed)");
 SYSCTL_INT(_debug, OID_AUTO, phxfb_zc_home_observed, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcHomeObservedPub, 0,
-           "1 = this attempt actually read back the steady HOME state (address, EARLIEST_INUSE, VMID, status, format)");
+           "1 = the explicit disable actually read back the steady HOME state (address, EARLIEST_INUSE, VMID, status, format)");
 SYSCTL_INT(_debug, OID_AUTO, phxfb_zc_home_terminal, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcHomeTerminalPub, 0,
-           "1 = copy-present-safe terminal: disable-complete, or unarmed with the gate off");
+           "1 = copy-present-safe terminal: disable-complete or re-verified already-home, never bare unarmed");
 SYSCTL_INT(_debug, OID_AUTO, phxfb_zc_home_flags, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcHomeFlagsPub, 0,
-           "HOME evidence flags (see phx_dcn_home.h: armed/address/earliest/pending/update/vmid/format/flip/teardown/gate/observed/pins)");
+           "HOME evidence flags (see phx_dcn_home.h: armed/address/earliest/pending/update/vmid/format/flip/teardown/gate/observed/pins/never-armed/retained)");
 SYSCTL_PROC(_debug, OID_AUTO, phxfb_zerocopy, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0,
             phxfb_zerocopy_sysctl, "I",
             "1 = allow opt-in DCN VMID flat-page-table scanout; 0 = immediate HOME return and CPU-copy fallback");
@@ -198,6 +213,9 @@ static struct sysctl_oid *const kFbOids[] = { &sysctl__debug_phxfb_alias, &sysct
                                               &sysctl__debug_phxfb_zc_last_status, &sysctl__debug_phxfb_zc_last_fmt,
                                               &sysctl__debug_phxfb_hwcursor, &sysctl__debug_phxfb_hwcur_images,
                                               &sysctl__debug_phxfb_zc_home_snapshot,
+                                              &sysctl__debug_phxfb_zc_home_request,
+                                              &sysctl__debug_phxfb_zc_home_state,
+                                              &sysctl__debug_phxfb_zc_home_source,
                                               &sysctl__debug_phxfb_zc_home_epoch,
                                               &sysctl__debug_phxfb_zc_home_outcome,
                                               &sysctl__debug_phxfb_zc_home_vmid,
@@ -272,7 +290,13 @@ class PhxAMDFB : public IOFramebuffer {
     uint32_t fZcVmidsConsumed = 0;
     int fZcFrontSlot = -1;
     bool fZcArmed = false, fZcTripped = false;
-    phx::dcnzc::HomeAttemptTracker fZcHomeTracker;   // epoch + published HOME observation, under fZcLock
+    phx::dcnzc::HomeCoordinator fZcHomeCoordinator;   // explicit-disable result, under fZcLock
+    // The HOME address/format of the last completed explicit disable.  It is
+    // retained only for the same gate-off generation, so a repeated disable
+    // can re-read the latch instead of borrowing an older observation; every
+    // re-enable/reset/power transition clears it.
+    uint64_t fZcRetainedHomeAddr = 0;
+    uint32_t fZcRetainedHomeFmt = 0;
     // The frame this driver programmed but has not yet confirmed latched. It stays pending (and its slot/backing
     // stay retained) until latchConfirmed() sees HUBP's programmed address/VMID agree with EARLIEST_INUSE and the
     // pending bit clear; only then is it reported. A HOME return, recycle or replacement first tries once more,
@@ -627,20 +651,28 @@ class PhxAMDFB : public IOFramebuffer {
         IOLockUnlock(fZcLock);
     }
 
-    bool zcWaitLatched(uint32_t vmid, uint64_t address, uint32_t timeoutMs) {
+    // The caller passes the expected address/format in `sample`; every spin
+    // overwrites the register fields, so on success it is exactly the sample
+    // that satisfied the wait, and on failure it is the last sample seen.  A
+    // HOME proof must be built from this sample, never from a later ad hoc
+    // read that a delayed latch could turn into a false success.
+    bool zcWaitLatched(uint32_t vmid, uint64_t address, uint32_t timeoutMs,
+                       phx::dcnzc::HomeReadback *sample = nullptr) {
         uint64_t deadline = 0;
         clock_interval_to_deadline(timeoutMs, kMillisecondScale, &deadline);
         uint32_t spins = 0;
+        phx::dcnzc::HomeReadback r{};
+        if (sample) r = *sample;
         while (mach_absolute_time() < deadline) {
-            const uint32_t flip = zcRead(phx::dcnzc::kRegHubpFlipCtl);
-            const uint32_t vmidReg = zcRead(phx::dcnzc::kRegHubpVmid0);
-            const uint64_t programmed = zcAddress(phx::dcnzc::kRegHubpPrimLo, phx::dcnzc::kRegHubpPrimHi);
-            const uint64_t earliest = zcAddress(phx::dcnzc::kRegHubpEarliestLo, phx::dcnzc::kRegHubpEarliestHi);
-            if (flip == UINT32_MAX || vmidReg == UINT32_MAX || programmed == UINT64_MAX ||
-                earliest == UINT64_MAX)
-                return false;
-            if (phx::dcnzc::latchConfirmed(flip, vmidReg, programmed, earliest, vmid) &&
-                programmed == address)
+            r.flip = zcRead(phx::dcnzc::kRegHubpFlipCtl);
+            r.vmid = zcRead(phx::dcnzc::kRegHubpVmid0);
+            r.programmed = zcAddress(phx::dcnzc::kRegHubpPrimLo, phx::dcnzc::kRegHubpPrimHi);
+            r.earliest = zcAddress(phx::dcnzc::kRegHubpEarliestLo, phx::dcnzc::kRegHubpEarliestHi);
+            r.surfaceConfig = zcRead(phx::dcnzc::kRegHubpSurfaceConfig);
+            if (sample) *sample = r;
+            if (!phx::dcnzc::homeReadbackValid(r)) return false;
+            if (phx::dcnzc::latchConfirmed(r.flip, r.vmid, r.programmed, r.earliest, vmid) &&
+                r.programmed == address)
                 return true;
             if (spins++ < 5) IODelay(100);
             else IOSleep(1);
@@ -648,21 +680,23 @@ class PhxAMDFB : public IOFramebuffer {
         return false;
     }
 
-    bool zcWaitCurrentLatched(uint32_t timeoutMs) {
+    bool zcWaitCurrentLatched(uint32_t timeoutMs, phx::dcnzc::HomeReadback *sample = nullptr) {
         uint64_t deadline = 0;
         clock_interval_to_deadline(timeoutMs, kMillisecondScale, &deadline);
         uint32_t spins = 0;
+        phx::dcnzc::HomeReadback r{};
+        if (sample) r = *sample;
         while (mach_absolute_time() < deadline) {
-            const uint32_t flip = zcRead(phx::dcnzc::kRegHubpFlipCtl);
-            const uint32_t vmidReg = zcRead(phx::dcnzc::kRegHubpVmid0);
-            const uint64_t programmed = zcAddress(phx::dcnzc::kRegHubpPrimLo, phx::dcnzc::kRegHubpPrimHi);
-            const uint64_t earliest = zcAddress(phx::dcnzc::kRegHubpEarliestLo, phx::dcnzc::kRegHubpEarliestHi);
-            if (flip == UINT32_MAX || vmidReg == UINT32_MAX || programmed == UINT64_MAX ||
-                earliest == UINT64_MAX)
-                return false;
+            r.flip = zcRead(phx::dcnzc::kRegHubpFlipCtl);
+            r.vmid = zcRead(phx::dcnzc::kRegHubpVmid0);
+            r.programmed = zcAddress(phx::dcnzc::kRegHubpPrimLo, phx::dcnzc::kRegHubpPrimHi);
+            r.earliest = zcAddress(phx::dcnzc::kRegHubpEarliestLo, phx::dcnzc::kRegHubpEarliestHi);
+            r.surfaceConfig = zcRead(phx::dcnzc::kRegHubpSurfaceConfig);
+            if (sample) *sample = r;
+            if (!phx::dcnzc::homeReadbackValid(r)) return false;
             // The programmed VMID is whatever the last flip selected; the predicate only needs it to be a real
             // VMID and to agree with the register's own low nibble.
-            if (phx::dcnzc::latchConfirmed(flip, vmidReg, programmed, earliest, vmidReg & 0xfu))
+            if (phx::dcnzc::latchConfirmed(r.flip, r.vmid, r.programmed, r.earliest, r.vmid & 0xfu))
                 return true;
             if (spins++ < 5) IODelay(100);
             else IOSleep(1);
@@ -1123,41 +1157,46 @@ class PhxAMDFB : public IOFramebuffer {
         bzero(slot.expectedContext, sizeof(slot.expectedContext));
     }
 
-    // Publish one accepted observation for the current attempt and mirror it
-    // to the scalar read-only OIDs.  Called only under fZcLock.
-    void publishHomeLocked(const phx::dcnzc::HomeInputs &in) {
-        if (!fZcHomeTracker.publish(in)) return;
-        const phx::dcnzc::HomeSnapshot &s = fZcHomeTracker.snapshot();
-        gZcHomeEpochPub = s.epoch;
-        gZcHomeOutcomePub = static_cast<int>(s.outcome);
-        gZcHomeVmidPub = s.vmid;
-        gZcHomeAddrMatchPub = (s.flags & phx::dcnzc::kHomeFlagAddressMatched) ? 1 : 0;
-        gZcHomeObservedPub = static_cast<int>(s.homeObserved);
-        gZcHomeTerminalPub = static_cast<int>(s.terminal);
-        gZcHomeFlagsPub = static_cast<int>(s.flags);
+    // Publish one accepted observation and its explicit-request result to the
+    // detached opaque payload.  Called only under fZcLock.
+    void publishHomeLocked(const phx::dcnzc::HomeInputs &in, int64_t explicitRequest) {
+        if (!fZcHomeCoordinator.publish(in, explicitRequest)) return;
+        zcPublishHomeRequest(fZcHomeCoordinator.request());
     }
 
-    IOReturn zcHomeLocked(bool teardownAll, uint32_t reason = phx::dcnzc::kHomeReasonDisable) {
+    // `explicitRequest` is nonzero only for the write that is closing the
+    // gate.  Every other caller (sleep, fault, refusal, platform, stop) passes
+    // 0, so its HOME can advance the general attempt epoch but can never
+    // overwrite the disable request's proof.
+    IOReturn zcHomeLocked(bool teardownAll, uint32_t reason = phx::dcnzc::kHomeReasonRefusal,
+                          int64_t explicitRequest = 0) {
         const bool armedOnEntry = fZcArmed;
         const bool gateOff = __atomic_load_n(&gPhxZeroCopy, __ATOMIC_ACQUIRE) == 0;
-        const int64_t epoch = fZcHomeTracker.begin(reason).epoch;
-        const uint64_t expectedAddress = armedOnEntry ? fZcHomeAddr : 0;
+        const int64_t epoch = fZcHomeCoordinator.beginAttempt(reason).epoch;
+        // Only an explicit repeat may re-verify the retained HOME; an
+        // unrelated unarmed attempt keeps expectedAddress 0 and is reported as
+        // unarmed/shared-only, never as a latch.
+        const bool retained = explicitRequest != 0 && !armedOnEntry && fZcRetainedHomeAddr != 0;
+        const uint64_t expectedAddress =
+            armedOnEntry ? fZcHomeAddr : (retained ? fZcRetainedHomeAddr : 0);
         const uint32_t expectedFormat =
-            armedOnEntry ? (fZcOrigSurfCfg & phx::dcnzc::kFormatMask) : 0u;
+            armedOnEntry ? (fZcOrigSurfCfg & phx::dcnzc::kFormatMask)
+                         : (retained ? fZcRetainedHomeFmt : 0u);
 
-        const auto readback = [&]() {
-            phx::dcnzc::HomeReadback r{};
+        phx::dcnzc::HomeReadback sample{};
+        sample.expectedAddress = expectedAddress;
+        sample.expectedFormat = expectedFormat;
+        const auto readNow = [&]() {
+            phx::dcnzc::HomeReadback r = sample;   // keep the expected fields
             r.flip = zcRead(phx::dcnzc::kRegHubpFlipCtl);
             r.vmid = zcRead(phx::dcnzc::kRegHubpVmid0);
             r.programmed = zcAddress(phx::dcnzc::kRegHubpPrimLo, phx::dcnzc::kRegHubpPrimHi);
             r.earliest = zcAddress(phx::dcnzc::kRegHubpEarliestLo, phx::dcnzc::kRegHubpEarliestHi);
             r.surfaceConfig = zcRead(phx::dcnzc::kRegHubpSurfaceConfig);
-            r.expectedAddress = expectedAddress;
-            r.expectedFormat = expectedFormat;
             return r;
         };
         const auto publish = [&](const phx::dcnzc::HomeReadback &r, bool flipIssued, bool pinsReleased,
-                                 bool contextsCleared, bool apertureRestored) {
+                                 bool contextsCleared, bool apertureRestored, bool teardownAlready) {
             phx::dcnzc::HomeInputs in{};
             in.epoch = epoch;
             in.reason = reason;
@@ -1169,16 +1208,25 @@ class PhxAMDFB : public IOFramebuffer {
             in.readback = r;
             in.contextsCleared = contextsCleared;
             in.apertureRestored = apertureRestored;
-            publishHomeLocked(in);
+            in.teardownAlreadyComplete = teardownAlready;
+            publishHomeLocked(in, explicitRequest);
         };
 
-        // A previous presentation, sleep HOME or completed disable can never
-        // answer this attempt: begin() opened a new epoch and cleared the
-        // observation, and publish() refuses a stale epoch.  An unarmed pipe
-        // has no HOME transition to prove; it is reported as such, and is
-        // terminal only when the gate is already off (shared-only rollback).
-        if (!fZcArmed) {
-            publish(readback(), false, false, false, false);
+        // Unarmed: a previous presentation, sleep HOME or completed disable can
+        // never answer a new attempt.  A repeated explicit disable may verify
+        // the retained HOME address with a fresh sample (the teardown already
+        // completed in this gate-off generation); everything else is reported
+        // as unarmed/invalid, never terminal.
+        if (!armedOnEntry) {
+            if (retained) {
+                if (!zcWaitLatched(0, fZcRetainedHomeAddr, 50, &sample)) {
+                    publish(sample, false, false, false, false, false);
+                    return kIOReturnBusy;
+                }
+                publish(sample, false, false, true, true, true);
+                return kIOReturnSuccess;
+            }
+            publish(readNow(), false, false, false, false, false);
             return kIOReturnSuccess;
         }
         // The frame being replaced gets one last chance to be recognized as latched; if it never latched, its
@@ -1191,40 +1239,43 @@ class PhxAMDFB : public IOFramebuffer {
             fZcTripped = true;
             OSAddAtomic64(1, &gZcFaults);
         }
-        const uint32_t vmid = zcRead(phx::dcnzc::kRegHubpVmid0);
-        const uint64_t current = zcAddress(phx::dcnzc::kRegHubpPrimLo, phx::dcnzc::kRegHubpPrimHi);
-        if (vmid == UINT32_MAX || current == UINT64_MAX) {
-            publish(readback(), false, false, false, false);
+        sample = readNow();
+        if (!phx::dcnzc::homeReadbackValid(sample)) {
+            publish(sample, false, false, false, false, false);
             return kIOReturnNotReady;
         }
         const uint32_t homeFmt = fZcOrigSurfCfg & phx::dcnzc::kFormatMask;
-        const uint32_t liveFmt = zcRead(phx::dcnzc::kRegHubpSurfaceConfig) & phx::dcnzc::kFormatMask;
+        const uint32_t liveFmt = sample.surfaceConfig & phx::dcnzc::kFormatMask;
         bool flipIssued = false;
-        if ((vmid & 0xfu) != 0 || current != fZcHomeAddr || liveFmt != homeFmt) {
-            if (!zcWaitCurrentLatched(50)) {
-                publish(readback(), false, false, false, false);
+        if ((sample.vmid & 0xfu) != 0 || sample.programmed != fZcHomeAddr || liveFmt != homeFmt) {
+            if (!zcWaitCurrentLatched(50, &sample)) {
+                publish(sample, false, false, false, false, false);
+                return kIOReturnBusy;
+            }
+            if (!zcFlipTo(0, fZcHomeAddr, homeFmt)) {
+                publish(sample, false, false, false, false, false);
                 return kIOReturnBusy;
             }
             flipIssued = true;
-            if (!zcFlipTo(0, fZcHomeAddr, homeFmt) || !zcWaitLatched(0, fZcHomeAddr, 50)) {
-                publish(readback(), flipIssued, false, false, false);
+            if (!zcWaitLatched(0, fZcHomeAddr, 50, &sample)) {
+                publish(sample, flipIssued, false, false, false, false);
                 return kIOReturnBusy;
             }
-        } else if (!zcWaitLatched(0, fZcHomeAddr, 50)) {
-            publish(readback(), false, false, false, false);
+        } else if (!zcWaitLatched(0, fZcHomeAddr, 50, &sample)) {
+            publish(sample, false, false, false, false, false);
             return kIOReturnBusy;
         }
-        // Sample once, immediately after the wait proved HOME, and publish that
-        // exact observation even if teardown runs later: a teardown failure
-        // must not erase the latch proof, and a final register read must not
-        // turn a proven latch into an unrelated readback error.
-        const phx::dcnzc::HomeReadback confirmed = readback();
+        // `sample` is exactly the spin that satisfied the HOME wait.  Publish
+        // that observation even if teardown later fails: a teardown failure
+        // must not erase the latch proof, and no later ad hoc read can turn a
+        // failed wait into a success.
+        const phx::dcnzc::HomeReadback confirmed = sample;
         fZcFrontSlot = -1;
         // HOME is latched: no slot frame is on the pipe any more, so every pin of ours can go. This is also what
         // the orphan list waited for; before this point a dropped frame's pages are never freed.
         zcReleasePinsAfterHomeLocked();
         if (!teardownAll) {
-            publish(confirmed, flipIssued, true, false, false);
+            publish(confirmed, flipIssued, true, false, false, false);
             return kIOReturnSuccess;
         }
         bool contextsCleared = true;
@@ -1237,23 +1288,29 @@ class PhxAMDFB : public IOFramebuffer {
             zcReleaseSurface(slot);
         }
         if (!contextsCleared) {
-            publish(confirmed, flipIssued, true, false, false);
+            publish(confirmed, flipIssued, true, false, false, false);
             return kIOReturnNotReady;
         }
         if (!zcRestoreAperture()) {
-            publish(confirmed, flipIssued, true, true, false);
+            publish(confirmed, flipIssued, true, true, false, false);
             return kIOReturnNotReady;
         }
         fZcArmed = false;
         fZcHomeAddr = 0;
-        publish(confirmed, flipIssued, true, true, true);
+        // Retaining the HOME address is what lets a repeated explicit disable
+        // re-read the latch instead of borrowing stale evidence.  It is cleared
+        // by every re-enable/reset/power transition.
+        fZcRetainedHomeAddr = expectedAddress;
+        fZcRetainedHomeFmt = expectedFormat;
+        publish(confirmed, flipIssued, true, true, true, false);
         return kIOReturnSuccess;
     }
 
-    IOReturn zcHome(bool teardownAll, uint32_t reason = phx::dcnzc::kHomeReasonDisable) {
+    IOReturn zcHome(bool teardownAll, uint32_t reason = phx::dcnzc::kHomeReasonRefusal,
+                    int64_t explicitRequest = 0) {
         if (!fZcLock) return kIOReturnNotReady;
         IOLockLock(fZcLock);
-        IOReturn result = zcHomeLocked(teardownAll, reason);
+        IOReturn result = zcHomeLocked(teardownAll, reason, explicitRequest);
         IOLockUnlock(fZcLock);
         return result;
     }
@@ -1491,7 +1548,7 @@ private:
             request->version != PHX_FB_ABI_ZEROCOPY_VERSION || !request->surface || !request->memoryDescriptor ||
             request->plane != 0 || request->head > 3) {
             gZcLastStatus = !gPhxZeroCopy ? phx::dcnzc::kDisabled : (fZcTripped ? phx::dcnzc::kTripped : phx::dcnzc::kBadArgs);
-            IOReturn result = (fZcArmed && !gPhxZeroCopy) ? zcHomeLocked(true) : kIOReturnNotReady;
+            IOReturn result = (fZcArmed && !gPhxZeroCopy) ? zcHomeLocked(true, phx::dcnzc::kHomeReasonRefusal) : kIOReturnNotReady;
             IOLockUnlock(fZcLock);
             OSAddAtomic64(1, &gZcFallbacks);
             return result == kIOReturnSuccess ? kIOReturnNotOpen : result;
@@ -1520,7 +1577,7 @@ private:
             // these knows whether the compositor handed an unscannable pixel format or the wrong size.
             OSAddAtomic64(1, formatSupported ? &gZcDropGeometry : &gZcDropFormat);
             gZcLastStatus = request->status;
-            IOReturn home = zcHomeLocked(false);
+            IOReturn home = zcHomeLocked(false, phx::dcnzc::kHomeReasonRefusal);
             IOLockUnlock(fZcLock);
             OSAddAtomic64(1, &gZcFallbacks);
             return home == kIOReturnSuccess ? kIOReturnUnsupported : home;
@@ -1529,6 +1586,12 @@ private:
         if (fault == UINT32_MAX || (fault & 0xffffu) != 0) {
             fZcTripped = true;
             gPhxZeroCopy = 0;
+            // A VM fault is a reset-class event: a terminal proof from an
+            // earlier gate-off period must not survive it.
+            fZcHomeCoordinator.invalidate();
+            fZcRetainedHomeAddr = 0;
+            fZcRetainedHomeFmt = 0;
+            zcPublishHomeRequest(fZcHomeCoordinator.request());
             OSAddAtomic64(1, &gZcFaults);
             request->status = phx::dcnzc::kVmFault;
             gZcLastStatus = request->status;
@@ -1540,7 +1603,7 @@ private:
         if (fZcArmed && !zcApertureCurrent()) {
             request->status = phx::dcnzc::kHwNotReady;
             gZcLastStatus = request->status;
-            IOReturn home = zcHomeLocked(true);
+            IOReturn home = zcHomeLocked(true, phx::dcnzc::kHomeReasonRefusal);
             IOLockUnlock(fZcLock);
             OSAddAtomic64(1, &gZcFallbacks);
             return home == kIOReturnSuccess ? kIOReturnNotReady : home;
@@ -1549,7 +1612,7 @@ private:
                 [this](uint32_t reg) { return zcRead(reg); }, false, true) || !zcHubpPeersIdle()) {
             request->status = phx::dcnzc::kHwNotReady;
             gZcLastStatus = request->status;
-            IOReturn home = zcHomeLocked(true);
+            IOReturn home = zcHomeLocked(true, phx::dcnzc::kHomeReasonRefusal);
             IOLockUnlock(fZcLock);
             OSAddAtomic64(1, &gZcFallbacks);
             return home == kIOReturnSuccess ? kIOReturnNotReady : home;
@@ -1558,7 +1621,7 @@ private:
         if (entryFlip == UINT32_MAX) {
             request->status = phx::dcnzc::kHwNotReady;
             gZcLastStatus = request->status;
-            IOReturn home = zcHomeLocked(true);
+            IOReturn home = zcHomeLocked(true, phx::dcnzc::kHomeReasonRefusal);
             IOLockUnlock(fZcLock);
             OSAddAtomic64(1, &gZcFallbacks);
             return home == kIOReturnSuccess ? kIOReturnNotReady : home;
@@ -1569,7 +1632,7 @@ private:
                 zcDropPendingLocked();
                 request->status = phx::dcnzc::kHwNotReady;
                 gZcLastStatus = request->status;
-                IOReturn home = zcHomeLocked(false);
+                IOReturn home = zcHomeLocked(false, phx::dcnzc::kHomeReasonRefusal);
                 IOLockUnlock(fZcLock);
                 OSAddAtomic64(1, &gZcFallbacks);
                 return home == kIOReturnSuccess ? kIOReturnNotReady : home;
@@ -1582,7 +1645,7 @@ private:
         if (!zcArm()) {
             request->status = phx::dcnzc::kApertureConflict;
             gZcLastStatus = request->status;
-            IOReturn home = fZcArmed ? zcHomeLocked(true) : kIOReturnSuccess;
+            IOReturn home = fZcArmed ? zcHomeLocked(true, phx::dcnzc::kHomeReasonRefusal) : kIOReturnSuccess;
             IOLockUnlock(fZcLock);
             OSAddAtomic64(1, &gZcFallbacks);
             return home == kIOReturnSuccess ? kIOReturnNotReady : home;
@@ -1605,7 +1668,7 @@ private:
                 if (lease) zcReleasePin(lease, request->head);   // nothing was programmed with it
                 if (request->status == phx::dcnzc::kBadArgs) request->status = phx::dcnzc::kNoEvictableSlot;
                 gZcLastStatus = request->status;
-                IOReturn home = zcHomeLocked(false);
+                IOReturn home = zcHomeLocked(false, phx::dcnzc::kHomeReasonRefusal);
                 IOLockUnlock(fZcLock);
                 OSAddAtomic64(1, &gZcFallbacks);
                 return home == kIOReturnSuccess ? kIOReturnBusy : home;
@@ -1637,7 +1700,7 @@ private:
                 OSAddAtomic64(1, &gZcDropLatchTimeout);
                 request->status = phx::dcnzc::kLockTimeout;
                 gZcLastStatus = request->status;
-                IOReturn home = zcHomeLocked(true);
+                IOReturn home = zcHomeLocked(true, phx::dcnzc::kHomeReasonRefusal);
                 IOLockUnlock(fZcLock);
                 OSAddAtomic64(1, &gZcFallbacks);
                 return home == kIOReturnSuccess ? kIOReturnBusy : home;
@@ -1971,6 +2034,10 @@ public:
         if (!on) {
             curDisableImmediate();
             (void)zcHome(true, phx::dcnzc::kHomeReasonSleep);
+        } else {
+            // A wake can arm the pipe again when the gate is on; stale terminal
+            // data from an earlier gate-off period must not survive it.
+            zcNotePowerOn();
         }
         if (!fBacklight || on != fBlDark) return;
         if (!on && !(backlightRead(&fBlSaved) && backlightWrite(0))) return;
@@ -2003,17 +2070,77 @@ public:
     }
     bool start(IOService *provider) override;
     void stop(IOService *provider) override;
-    // Copy the authoritative, coherent HOME snapshot while holding fZcLock.  The opaque sysctl uses
-    // this; the scalar OIDs are mirrors to be retried until their epoch stops changing.
-    void homeSnapshot(phx::dcnzc::HomeSnapshot *out) {
-        if (!out) return;
-        *out = phx::dcnzc::HomeSnapshot{};
-        if (!fZcLock) return;
+    // Close the gate and prove HOME in one fZcLock interval.  The gate store is
+    // inside the same critical section as the HOME attempt (and the request is
+    // opened before the store), so an ordinary copy that observes 0 blocks on
+    // fZcLock until this request has published its own proof; it can never run
+    // the actual return first and leave this call looking unarmed.  A queued
+    // retry after the unlock still clears gIopFlipped, but it cannot touch the
+    // explicit request's evidence.
+    IOReturn zcDisableRequest() {
+        if (!fZcLock) {
+            __atomic_store_n(&gPhxZeroCopy, 0, __ATOMIC_RELEASE);
+            return kIOReturnNotReady;
+        }
         IOLockLock(fZcLock);
-        *out = fZcHomeTracker.snapshot();
+        const bool gateWasOff = __atomic_load_n(&gPhxZeroCopy, __ATOMIC_ACQUIRE) == 0;
+        if (!gateWasOff) {
+            // A new armed period starts here; no earlier generation's retained
+            // HOME may answer this request.
+            fZcRetainedHomeAddr = 0;
+            fZcRetainedHomeFmt = 0;
+        }
+        const int64_t request = fZcHomeCoordinator.beginDisableRequest(gateWasOff);
+        zcPublishHomeRequest(fZcHomeCoordinator.request());
+        __atomic_store_n(&gPhxZeroCopy, 0, __ATOMIC_RELEASE);
+        const IOReturn result = zcHomeLocked(true, phx::dcnzc::kHomeReasonDisable, request);
+        IOLockUnlock(fZcLock);
+        return result;
+    }
+
+    // Re-enable and stale-proof invalidation.  The generation advances so a
+    // queued call from the old gate-off period cannot complete a new request.
+    void zcEnableZeroCopy() {
+        if (!fZcLock) {
+            __atomic_store_n(&gPhxZeroCopy, 1, __ATOMIC_RELEASE);
+            phx::dcnzc::HomeRequestSnapshot invalid{};
+            invalid.state = phx::dcnzc::kHomeRequestNone;
+            invalid.snapshot.vmid = UINT32_MAX;
+            zcPublishHomeRequest(invalid);
+            return;
+        }
+        IOLockLock(fZcLock);
+        fZcHomeCoordinator.invalidate();
+        fZcRetainedHomeAddr = 0;
+        fZcRetainedHomeFmt = 0;
+        __atomic_store_n(&gPhxZeroCopy, 1, __ATOMIC_RELEASE);
+        zcPublishHomeRequest(fZcHomeCoordinator.request());
         IOLockUnlock(fZcLock);
     }
-    IOReturn zcDisableImmediate() { return zcHome(true); }
+
+    void zcInvalidateDisableProof() {
+        if (!fZcLock) {
+            phx::dcnzc::HomeRequestSnapshot invalid{};
+            invalid.state = phx::dcnzc::kHomeRequestNone;
+            invalid.snapshot.vmid = UINT32_MAX;
+            zcPublishHomeRequest(invalid);
+            return;
+        }
+        IOLockLock(fZcLock);
+        fZcHomeCoordinator.invalidate();
+        fZcRetainedHomeAddr = 0;
+        fZcRetainedHomeFmt = 0;
+        zcPublishHomeRequest(fZcHomeCoordinator.request());
+        IOLockUnlock(fZcLock);
+    }
+
+    // Power transitions that can arm the pipe again drop stale terminal data.
+    void zcNotePowerOn() {
+        const bool gateOn = __atomic_load_n(&gPhxZeroCopy, __ATOMIC_ACQUIRE) != 0;
+        if (gateOn) zcInvalidateDisableProof();
+    }
+
+    IOReturn zcDisableImmediate() { return zcDisableRequest(); }
     void hwCursorDisableImmediate() { curDisableImmediate(); }
     IOReturn enableController() override { return kIOReturnSuccess; }
     bool isConsoleDevice() override { return !fBeside; }
@@ -2105,6 +2232,8 @@ public:
         if (ordinal == 0) {
             curDisableImmediate();
             (void)zcHome(true, phx::dcnzc::kHomeReasonSleep);
+        } else {
+            zcNotePowerOn();
         }
         handleEvent(ordinal ? kIOFBNotifyDidPowerOn : kIOFBNotifyWillPowerOff);
         return kIOPMAckImplied;
@@ -2605,6 +2734,11 @@ bool PhxAMDFB::start(IOService *provider)
         if (fBacklight) { fBacklight->detach(this); OSSafeReleaseNULL(fBacklight); }
         OSSafeReleaseNULL(fMmio); OSSafeReleaseNULL(fSurfMap); return false;
     }
+    // A new instance never inherits a previous instance's disable proof.
+    fZcHomeCoordinator.invalidate();
+    fZcRetainedHomeAddr = 0;
+    fZcRetainedHomeFmt = 0;
+    zcPublishHomeRequest(fZcHomeCoordinator.request());
     uint32_t hwCurArg = 0;
     if (PE_parse_boot_argn("phxfbhwcursor", &hwCurArg, sizeof hwCurArg) && hwCurArg == 1)
         __atomic_store_n(&gPhxHwCursor, 1, __ATOMIC_RELEASE);
@@ -2666,6 +2800,9 @@ void PhxAMDFB::stop(IOService *provider)
     __atomic_store_n(&gPhxFbInstance, nullptr, __ATOMIC_RELEASE);
     curDisableImmediate();
     const IOReturn zcHomeResult = zcHome(true, phx::dcnzc::kHomeReasonStop);
+    // The instance is going away: a terminal disable proof from it must not be
+    // read as evidence for a later instance or a recovered rollback.
+    zcInvalidateDisableProof();
     if (zcHomeResult == kIOReturnSuccess) {
         zcCleanupPageTables();
         curFreeBuffer();
@@ -2698,11 +2835,51 @@ void PhxAMDFB::stop(IOService *provider)
     if (zcHomeResult == kIOReturnSuccess && fZcLock) { IOLockFree(fZcLock); fZcLock = nullptr; }
 }
 
+static void zcPublishHomeRequest(const phx::dcnzc::HomeRequestSnapshot &s)
+{
+    const uint64_t seq = __atomic_load_n(&gZcHomePubSeq, __ATOMIC_RELAXED);
+    __atomic_store_n(&gZcHomePubSeq, seq + 1, __ATOMIC_RELEASE);   // odd: a write is in progress
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    __builtin_memcpy(&gZcHomeRequestPub, &s, sizeof s);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    __atomic_store_n(&gZcHomePubSeq, seq + 2, __ATOMIC_RELEASE);   // even: coherent again
+    const phx::dcnzc::HomeSnapshot &h = s.snapshot;
+    gZcHomeRequestPubId = s.request;
+    gZcHomeStatePub = static_cast<int>(s.state);
+    gZcHomeSourcePub = static_cast<int>(s.source);
+    gZcHomeEpochPub = h.epoch;
+    gZcHomeOutcomePub = static_cast<int>(h.outcome);
+    gZcHomeVmidPub = h.vmid;
+    gZcHomeAddrMatchPub = (h.flags & phx::dcnzc::kHomeFlagAddressMatched) ? 1 : 0;
+    gZcHomeObservedPub = static_cast<int>(h.homeObserved);
+    gZcHomeTerminalPub = static_cast<int>(h.terminal);
+    gZcHomeFlagsPub = static_cast<int>(h.flags);
+}
+
+// One coherent 80-byte read, independent of the framebuffer instance and
+// fZcLock lifetime.  A writer that never finished is reported as "none", never
+// as a torn proof.
+static void zcReadHomeRequest(phx::dcnzc::HomeRequestSnapshot *out)
+{
+    if (!out) return;
+    for (unsigned tries = 0; tries < 1024; ++tries) {
+        const uint64_t a = __atomic_load_n(&gZcHomePubSeq, __ATOMIC_ACQUIRE);
+        if (a & 1) continue;
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        __builtin_memcpy(out, &gZcHomeRequestPub, sizeof *out);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        const uint64_t b = __atomic_load_n(&gZcHomePubSeq, __ATOMIC_ACQUIRE);
+        if (a == b) return;
+    }
+    *out = phx::dcnzc::HomeRequestSnapshot{};
+    out->state = phx::dcnzc::kHomeRequestNone;
+    out->snapshot.vmid = UINT32_MAX;
+}
+
 static int phxfb_zc_home_snapshot_sysctl SYSCTL_HANDLER_ARGS
 {
-    phx::dcnzc::HomeSnapshot snapshot{};
-    if (PhxAMDFB *fb = __atomic_load_n(&gPhxFbInstance, __ATOMIC_ACQUIRE))
-        fb->homeSnapshot(&snapshot);
+    phx::dcnzc::HomeRequestSnapshot snapshot{};
+    zcReadHomeRequest(&snapshot);
     return sysctl_handle_opaque(oidp, &snapshot, sizeof(snapshot), req);
 }
 
@@ -2712,11 +2889,16 @@ static int phxfb_zerocopy_sysctl SYSCTL_HANDLER_ARGS
     const int error = sysctl_handle_int(oidp, &value, 0, req);
     if (error || !req->newptr) return error;
     const int normalized = value ? 1 : 0;
-    __atomic_store_n(&gPhxZeroCopy, normalized, __ATOMIC_RELEASE);
-    if (!normalized) {
-        if (PhxAMDFB *fb = __atomic_load_n(&gPhxFbInstance, __ATOMIC_ACQUIRE))
-            (void)fb->zcDisableImmediate();
+    PhxAMDFB *fb = __atomic_load_n(&gPhxFbInstance, __ATOMIC_ACQUIRE);
+    if (normalized) {
+        if (fb) fb->zcEnableZeroCopy();
+        else __atomic_store_n(&gPhxZeroCopy, 1, __ATOMIC_RELEASE);
+    } else {
+        if (fb) (void)fb->zcDisableRequest();
+        else __atomic_store_n(&gPhxZeroCopy, 0, __ATOMIC_RELEASE);
     }
+    // With no framebuffer there is no HOME proof to publish; stop() already
+    // invalidated the instance that owned the previous one.
     return 0;
 }
 

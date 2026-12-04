@@ -59,57 +59,79 @@ observed. The diagnostic companion adds only that evidence and two dedicated
 head-0 copy counters; it does not change scanout, latch/lease handling, the
 sysctl knob ABI or any default-off path.
 
+This revision makes the **explicit disable write** the authoritative request.
+The write opens a monotonic request id before storing the gate to 0 and
+performs the gate store plus the HOME attempt inside one `fZcLock` interval, so
+a queued ordinary copy blocks until the request has published its own proof.
+The 80-byte opaque snapshot carries the request id, gate-off generation,
+state, proof source and the observation; an ordinary platform HOME from the
+next copy, a sleep HOME, a fault, a refusal or an earlier presentation can
+advance the diagnostic attempt counters but can never overwrite the request.
+A repeated write of 0 re-reads the retained HOME address and proves that new
+request from actual readback; re-enable, instance reset and power transitions
+that can re-arm invalidate it.
+
 | item | value |
 |---|---|
-| executable SHA-256 | `2ac3b5724aaead232c3a613ec394ba7baeef742e980edc2bb0d47f2b93857022` |
-| UUID | `90644331-2EA0-3011-9F06-029C7C731D86` |
-| Info.plist | `CFBundleVersion` 0.2 |
-| source commit | `3ac7beb` (adds `phx_dcn_home.h`, `phx_iop_copy.h` and the `phxfb.cpp` publication) |
+| executable SHA-256 | `f7830491836b6a5d98abe09f71e204e83b844cb69abff714ae4269c187ec4049` |
+| UUID | `F356E0BE-D317-3C07-9EF2-1642AA96E900` |
+| Info.plist | `CFBundleVersion` 0.3 |
+| source commit | the commit that adds the request/order fix; the package records it |
+| prior package | `build/surface-home-evidence-2ac3b572` (`2ac3b572`/`90644331`) preserved, with `controls/PhxAccel-2ac3b572.kext` |
 | patch | `phxaccel-home-diagnostic.patch` in the package |
 | import delta | only `_sysctl_handle_opaque` (exported by the live BootKernelExtensions.kc) |
 | package | `build/surface-home-evidence/`, read back with `python3 -B tools/surface_home_evidence_package.py --verify-only` |
 | rebuild proof | `python3 -B tools/surface_home_evidence_package.py --rebuild-check` |
+| decoder | `python3 -B tools/phx_home_snapshot.py` (one `sysctl -b` read) |
 
 The package keeps byte-identical copies of the old PhxAccel
-`9fc92152`/`8632A2AB`, PhxBringup `6fe41923`/`74942C6A` and the candidate and
-rollback NVMTL/Mesa pairs under `controls/`. It never rewrites
-`build/surface-pair` or `build/phx30`; those remain the immutable old package.
+`9fc92152`/`8632A2AB`, PhxBringup `6fe41923`/`74942C6A`, the candidate and
+rollback NVMTL/Mesa pairs, and the prior `2ac3b572` diagnostic candidate under
+`controls/`. It never rewrites `build/surface-pair`, `build/phx30` or the
+preserved `build/surface-home-evidence-2ac3b572` package.
 
-Read-only HOME snapshot (all under the existing `fZcLock`; no physical address
-is exposed):
+The authoritative snapshot is `debug.phxfb_zc_home_snapshot`, one 80-byte
+opaque `PhxHomeRequestSnapshot` (layout in the package README):
 
-| sysctl | meaning |
+| field | meaning |
 |---|---|
-| `debug.phxfb_zc_home_snapshot` | 48-byte opaque, coherent snapshot: epoch u64 at 0; reason, outcome, flags, vmid, teardown, homeObserved, provenLatch, terminal at 8,12,16,20,24,28,32,36; reserved at 40 |
-| `debug.phxfb_zc_home_epoch` | monotonic attempt epoch; scalar mirrors must be retried until it is stable |
-| `debug.phxfb_zc_home_outcome` | 1 unarmed, 2 already-home, 3 latched, 4 teardown-complete, 5 teardown-incomplete, 6 disable-complete, 7 timeout, 8 invalid |
-| `debug.phxfb_zc_home_vmid` | HUBP_VMID0 read back; `0xffffffff` when readback was invalid |
-| `debug.phxfb_zc_home_addr_match` | 1 = programmed HUBP address equalled the expected HOME address |
-| `debug.phxfb_zc_home_observed` | 1 = steady HOME (address, EARLIEST_INUSE, VMID, pending/update status, format) was read back in this attempt |
-| `debug.phxfb_zc_home_terminal` | 1 = `disable-complete`, or `unarmed` with the gate off |
-| `debug.phxfb_zc_home_flags` | armed/address/earliest/pending/update/VMID/format/flip/teardown/gate/observed/pins bits |
+| `request` | monotonic explicit disable write id; a new write is a new request |
+| `generation` | gate-off generation; changes on re-enable/reset/invalidation |
+| `state` | 0 none, 1 pending, 2 complete, 3 failed, 4 unarmed |
+| `source` | 0 none, 1 direct armed HOME, 2 repeated write re-verified |
+| `reason` | 0 `disable` for a valid request |
+| `outcome` | 1 unarmed, 2 already-home, 3 latched, 4 teardown-complete, 5 teardown-incomplete, 6 disable-complete, 7 timeout, 8 invalid |
+| `vmid` | HUBP_VMID0; `0xffffffff` when the readback was invalid |
+| `addr_match` | 1 = programmed HUBP address equalled the expected HOME address |
+| `teardown` | bit0 contexts cleared, bit1 aperture restored |
+| `observed` / `proven_latch` / `terminal` | steady HOME read back / latch proven / copy-present-safe for this request |
 
-A new attempt starts a new epoch and clears the observation, so a prior
-presentation, sleep HOME or completed disable cannot answer it. A failed or
-invalid confirmation (`timeout`, `invalid`, `teardown-incomplete`) is never
-terminal. `unarmed` is explicit: zero-copy was not armed at observation time,
-which is the shared-only case, not a proven disable of an armed pipe.
+Only `state=complete` with `reason=disable`, `observed=1`, `proven_latch=1`,
+`terminal=1`, `vmid=0`, `addr_match=1` and `teardown=3` is accepted. A bare
+`unarmed` is the shared-only or reset case and is never terminal; `timeout`,
+`invalid` and `teardown-incomplete` are failures. The scalar
+`debug.phxfb_zc_home_*` OIDs are mirrors only: the epoch is written before the
+scalar fields, so an epoch read before/after is not a coherent snapshot.
 
-Captures (the package README repeats these with the shell commands):
+Captures (executable, no ellipses; the package README repeats them):
 
-1. Take `debug.phxfb_zc_home_epoch`, `debug.nvaccel_iop_copy_h0` and
-   `debug.nvaccel_iop_copy_h0_us_sum` before closing the gate.
-2. `sysctl -w debug.phxfb_zerocopy=0`.
-3. Re-read the snapshot until the new epoch reports `outcome=6`,
-   `observed=1`, `terminal=1`, `vmid=0`, `addr_match=1`, with no new
-   `phxfb_zc_flips`/`phxfb_zc_presented`.
-4. Start the 2.0 s copy window only after step 3 first reports outcome 6.
-   Require `nvaccel_iop_copy_h0` and `nvaccel_iop_copy_h0_us_sum` deltas > 0
-   for the same quiet head 0 (keep `nvaccel_iop_ok_h1`..`_h4` deltas zero).
-   These counters are incremented only after the CPU copy loop completed a
-   head-0 frame. `src_surf`/`ok_h0` also count zero-copy flips and suppressed
-   frames, and `nvaccel_iop_flip_home` counts failed attempts, so they cannot
-   establish copies themselves.
+```
+prior=$(python3 -B tools/phx_home_snapshot.py --field request)
+sudo sysctl -w debug.phxfb_zerocopy=0
+snap=$(sysctl -b debug.phxfb_zc_home_snapshot | xxd -p -c 1000)
+python3 -B tools/phx_home_snapshot.py --payload-hex "$snap" --require-disable
+req=$(python3 -B tools/phx_home_snapshot.py --payload-hex "$snap" --field request)
+test "$req" -gt "$prior"
+python3 -B tools/phx_home_snapshot.py --window 2.0 --expect-request "$req"
+```
+
+`--window` takes both the copy and the flip/presented baselines **after** the
+terminal HOME, over the same 2.0 s quiet-head-0 window, and requires the
+request/generation and kext identities to stay unchanged. These counters are
+incremented only after the CPU copy loop completed a head-0 frame;
+`src_surf`/`ok_h0` also count zero-copy flips and suppressed frames, and
+`nvaccel_iop_flip_home` counts failed attempts, so they cannot establish
+copies.
 
 Phase gate: do not enable Phase 2 unless this diagnostic candidate is loaded
 and `debug.phxfb_zc_home_snapshot` exists. With only `9fc92152`, a
@@ -372,7 +394,7 @@ No live change. Packages, hashes, verify-only and drills only.
 ### Phase 2 — internal-display zero-copy (separate, after phase 1)
 
 Requires the **HOME-evidence diagnostic** PhxAccel candidate
-(`2ac3b572...`/`90644331...`) loaded and `debug.phxfb_zc_home_snapshot`
+(`f7830491...`/`F356E0BE...`) loaded and `debug.phxfb_zc_home_snapshot`
 present. The currently installed `c34ea49f` bundle is neither, so this phase
 first needs an authorized EFI/AuxKC stage and reboot (full EFI backup); it
 cannot run from the userspace package alone. Do not enable this phase with the
@@ -393,29 +415,45 @@ would have to fall back to the unsound counter heuristics.
 The order is part of the safety contract; do **not** run `recover` first.
 
 1. **Close the direct-scan gate.** `sudo sysctl -w debug.phxfb_zerocopy=0`.
-   The 0 readback proves only the flag. The handler stores 0 and calls
-   `zcDisableImmediate`/`zcHome(true)` but discards its `IOReturn`
-   (`(void)fb->zcDisableImmediate()` in `phxfb_zerocopy_sysctl`), so a 0
-   readback is **not** proof that HOME was confirmed. With the diagnostic
-   candidate, read the positive evidence instead: a new
-   `debug.phxfb_zc_home_epoch` whose snapshot reports `outcome=6`
-   (`disable-complete`), `observed=1`, `terminal=1`, `vmid=0` and
-   `addr_match=1`. Require the coherent opaque snapshot for the decision; the
-   scalar mirrors are only valid when the epoch is stable across the reads.
+   The diagnostic write opens a monotonic request id before storing 0, and
+   performs the gate store plus the HOME attempt under the same `fZcLock`, so
+   a queued ordinary copy cannot return HOME first and leave this write
+   looking unarmed. The 0 readback alone is still only the flag; require the
+   request's own proof from one opaque read:
+
+   ```
+   prior=$(python3 -B tools/phx_home_snapshot.py --field request)
+   sudo sysctl -w debug.phxfb_zerocopy=0
+   snap=$(sysctl -b debug.phxfb_zc_home_snapshot | xxd -p -c 1000)
+   python3 -B tools/phx_home_snapshot.py --payload-hex "$snap" --require-disable
+   req=$(python3 -B tools/phx_home_snapshot.py --payload-hex "$snap" --field request)
+   test "$req" -gt "$prior"
+   ```
+
+   Require `state=complete`, `reason=disable`, `outcome=6` (or `2` for a
+   repeated write that re-verified the retained HOME), `observed=1`,
+   `proven_latch=1`, `terminal=1`, `vmid=0`, `addr_match=1` and `teardown=3`,
+   with `request` greater than the prior one. A prior presentation, sleep
+   HOME or ordinary copy-path platform HOME cannot satisfy this request;
    `teardown-incomplete` (5) proves the latch but not copy-present safety;
-   `timeout`/`invalid` are failures; `unarmed` (1) is the shared-only case.
-2. **Require the diagnostic terminal snapshot and a normal copy-present
-   window before touching anything else.** The authoritative read is
-   `sysctl -b debug.phxfb_zc_home_snapshot`; require `outcome=6`,
-   `terminal=1`, `observed=1`, `vmid=0`, `addr_match=1`, and no new
-   `phxfb_zc_flips`/`phxfb_zc_presented`. Then start the copy window only
-   after that snapshot first reported outcome 6: record
-   `debug.nvaccel_iop_copy_h0` and `_copy_h0_us_sum`, wait 2.0 s (at least two
-   refresh intervals), and require both deltas > 0 for the same head 0 with
-   `nvaccel_iop_ok_h1`..`_h4` quiet. These are the only counters incremented
-   after a completed CPU copy; `src_surf`/`ok_h0` include zero-copy flips and
-   suppressed frames, and `nvaccel_iop_flip_home` counts failed attempts.
-   If the snapshot is absent (the old candidate) or any required value is
+   `timeout`/`invalid` are failures; `unarmed` (4) is the shared-only or reset
+   case and is never terminal. Decode one opaque read; the scalar mirrors are
+   not a substitute because the epoch is written before the fields.
+2. **Require the same-request copy-present window before touching anything
+   else.** Run:
+
+   ```
+   python3 -B tools/phx_home_snapshot.py --window 2.0 --expect-request "$req"
+   ```
+
+   It reads one opaque snapshot, requires the same request/generation and the
+   terminal proof, then takes both the head-0 copy and the
+   `phxfb_zc_flips`/`presented` baselines **after** that terminal HOME, over
+   the same 2.0 s quiet-head-0 window. It requires
+   `nvaccel_iop_copy_h0` and `_copy_h0_us_sum` deltas > 0, zero new
+   `phxfb_zc_flips`/`phxfb_zc_presented`, `nvaccel_iop_ok_h1`..`_h4` quiet,
+   and unchanged request/generation and kext identities. If the snapshot is
+   absent (the old candidate), not this request, or any required value is
    missing, stop here: phase 3 stays gated and both gates and the staged
    userspace stay in place. Do not run `recover` on the old
    `acquired == released` equality; a page-mismatch release is counted
@@ -450,8 +488,9 @@ to proceed when that evidence is absent.
    read back pixel-exact by a second process.
 2. **Same-load head 0 latch and CPU scanout copy count/time.** Existing:
    offline latch/fence and DCN handoff unit tests, `test_phx_dcn_home`
-   (unarmed/invalid/timeout/success/repeat/epoch plus the head-0 copy branch),
-   and the diagnostic candidate's `phxfb_zc_home_*` snapshot and
+   (unarmed/retained/timeout/success/repeat/invalidate/ordinary-copy/racing/
+   epoch plus the head-0 copy branch), `tools/phx_home_snapshot.py`, and the
+   diagnostic candidate's `phxfb_zc_home_*` request snapshot and
    `nvaccel_iop_copy_h0*` counters. Pending: the hardware A/B in phase 2 and
    the phase 3 windows.
 3. **P0 drop classification.** Existing: the NullMoth P0 drop rule is
@@ -462,10 +501,11 @@ to proceed when that evidence is absent.
    links one inode, and the drills prove byte-identical restoration with the
    conf inode kept; `recover` refuses unrelated drift and recovers an
    interrupted write only through its durable progress record; the kernel gates
-   default 0. The diagnostic candidate supplies the positive HOME snapshot and
-   the dedicated head-0 copy counters. Pending: phase 3 on hardware, in the
-   order above (zero-copy gate 0, outcome 6 + terminal + copy delta, sharing
-   applications quit and share gate 0, then `recover`, then relaunch).
+   default 0. The diagnostic candidate supplies the request-scoped HOME
+   proof and the dedicated head-0 copy counters. Pending: phase 3 on
+   hardware, in the order above (zero-copy gate 0, state=complete + reason=
+   disable + terminal + same-request copy delta, sharing applications quit and
+   share gate 0, then `recover`, then relaunch).
 
 ## Rollback outside a staged trial
 
@@ -481,20 +521,23 @@ boot-set change is part of the userspace package.
 These are different states and must not be described by the same evidence:
 
 - **Shared-surface rollback (direct scan never started).** Both gates stayed
-  0; `debug.phxfb_zerocopy` was never enabled, or the diagnostic snapshot is
-  absent/`unarmed` (1) with `terminal=1` because the gate is off. There is no
-  HOME transition to prove and no direct-scan teardown to claim. Quit the
-  sharing clients, set `debug.phx_surfshare=0`, run the surface-pair recover,
-  relaunch. Restore the old PhxAccel control only if the diagnostic kext was
-  installed; the shared-only trial did not depend on its HOME evidence.
-- **Rollback after a direct-scan trial.** Require the diagnostic snapshot
-  `outcome=6` (`disable-complete`), `observed=1`, `terminal=1`, `vmid=0`,
-  `addr_match=1` and the 2.0 s head-0 copy delta, in the Phase 3 order. Only
-  then quit the sharing clients, set `debug.phx_surfshare=0`, run the
-  surface-pair recover, relaunch, and restore the old PhxAccel
-  `9fc92152`/`8632A2AB` (or the live B20053A6) from the diagnostic package's
-  `controls/`. PhxBringup `6fe41923`/`74942C6A` and the NVMTL/Mesa
-  candidate/rollback pairs are separate controls and stay unchanged.
+  0; `debug.phxfb_zerocopy` was never enabled. The snapshot is `state=none`
+  (0) or `unarmed` (4) and never `complete`; do not run `--require-disable` or
+  `--window`. There is no HOME transition to prove and no direct-scan
+  teardown to claim. Quit the sharing clients, set `debug.phx_surfshare=0`,
+  run the surface-pair recover, relaunch. Restore the old PhxAccel control
+  only if the diagnostic kext was installed; the shared-only trial did not
+  depend on its HOME evidence.
+- **Rollback after a direct-scan trial.** Require one opaque snapshot with
+  `state=complete`, `reason=disable`, `outcome=6`/`2`, `observed=1`,
+  `proven_latch=1`, `terminal=1`, `vmid=0`, `addr_match=1`, `teardown=3`, the
+  current request id and the same-request 2.0 s head-0 copy window, in the
+  Phase 3 order. Only then quit the sharing clients, set
+  `debug.phx_surfshare=0`, run the surface-pair recover, relaunch, and restore
+  the old PhxAccel `9fc92152`/`8632A2AB` (or the live B20053A6) from the
+  diagnostic package's `controls/`. PhxBringup `6fe41923`/`74942C6A`, the
+  NVMTL/Mesa candidate/rollback pairs and the preserved `2ac3b572` diagnostic
+  are separate controls and stay unchanged.
 - `teardown-incomplete` (5) proves the latch but not copy-present safety;
   do not treat it as either rollback state, and do not run `recover` on it.
 
