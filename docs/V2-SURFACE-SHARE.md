@@ -274,10 +274,16 @@ address or error string is returned.
 The two bundles are separate artefacts. Rollback, in order:
 
 1. Close the direct-scan gate first: `sysctl -w debug.phxfb_zerocopy=0`, then
-   require confirmed HOME and normal copy-present (pins `acquired == released`,
-   no new presentations, stable unconfirmed/deferred counters, normal panel
-   picture). A 0 readback alone is not HOME proof: `phxfb_zerocopy_sysctl`
-   discards `zcDisableImmediate`'s return. Then quit the sharing clients and
+   require positive HOME evidence and normal copy-present (settled window with
+   no new `phxfb_zc_flips`/`phxfb_zc_presented`, no rising unconfirmed/deferred
+   counters, normal panel picture, and rising `nvaccel_iop_src_surf`/
+   `nvaccel_iop_src_res` plus `nvaccel_iop_copy_us_sum` for a quiet head 0).
+   A 0 readback alone is not HOME proof: `phxfb_zerocopy_sysctl` discards
+   `zcDisableImmediate`'s return. Absolute `acquired == released` is also not
+   proof: a page-mismatch release is counted in `phxfb_zc_lease_released`
+   without a matching acquire, so the equality can fail on a clean HOME or
+   pass with an outstanding lease, and no counter reports the HUBP HOME
+   address/VMID latch. Then quit the sharing clients and
    `sysctl -w debug.phx_surfshare=0`. The full order is in
    `docs/V2-SURFACE-TRIAL-PACKAGE.md` phase 3.
 2. PhxAccel: restore the live B20053A6 bundle (rebuilds from `d182b769` with

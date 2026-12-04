@@ -15,8 +15,12 @@ backup and the state machine.  The cases cover:
   * a bad staged signature, a corrupted backup, a changed binary and a
     replaced conf inode all refuse before any live write;
   * an interrupted in-place conf write is recovered through its durable
-    progress record, while an unrelated config edit after a successful stage
-    refuses instead of being silently overwritten;
+    progress record only when the current bytes are an exact prefix of the
+    operation's verified payload; an unrelated config edit after a successful
+    stage, an edit appended to a genuine fragment, a record with the wrong
+    operation/endpoints, and a drift after a completed restore all refuse;
+  * an interrupted restore and a repeated interruption (a leftover earlier
+    fragment proven through bounded history) still recover;
   * a backup lock or a target-directory lock refuses a concurrent run before
     it writes anything;
   * recovery metadata from another backup directory is refused.
@@ -46,7 +50,8 @@ CODESIGN_REL = "Contents/_CodeSignature/CodeResources"
 
 NO_FAULTS = ("PHX_TRIAL_FAIL_AFTER", "PHX_TRIAL_FAIL_DYLIB_PATH", "PHX_TRIAL_SIGN",
              "PHX_TRIAL_ROOT", "PHX_TRIAL_TEST", "PHX_TRIAL_CRASH_AFTER",
-             "PHX_TRIAL_CRASH_CONF_BYTES", "PHX_TRIAL_WRITE_LOG")
+             "PHX_TRIAL_CRASH_CONF_BYTES", "PHX_TRIAL_CRASH_BEFORE_CONF_WRITE",
+             "PHX_TRIAL_CRASH_AFTER_RESTORE", "PHX_TRIAL_WRITE_LOG")
 
 
 def sha(path):
@@ -801,6 +806,136 @@ def test_state_from_other_backup_refused(base):
     assert after["confs"][0]["bytes"] == before["confs"][0]["bytes"]
 
 
+def test_drift_after_interrupted_install_refused(base):
+    root = make_root(base)
+    orig = snapshot(root)
+    backup = root / "private/tmp/backup-drift-after-crash"
+    result = stage(root, backup, extra={"PHX_TRIAL_CRASH_CONF_BYTES": "3"})
+    assert result.returncode == 137, (result.returncode, result.stderr)
+    data = state(backup)
+    assert data["progress"]["conf-0"]["operation"] == "install"
+    conf = root / CONF_REL
+    assert conf.read_bytes() == b"NVM"
+    installed = snapshot(root)
+    installed_exe = next(t["post_sha256"] for t in data["targets"] if t["id"] == "bundle-0-exe")
+    assert installed["bundles"][0]["exe"] == installed_exe
+    # An unrelated edit appended to the genuine fragment is not a prefix of
+    # the intended staged payload: recovery must refuse before writing.
+    with open(conf, "ab") as handle:
+        handle.write(b"\nNVMTL_OPERATOR_EDIT=survive\n")
+    drifted = conf.read_bytes()
+    result = recover(root, backup)
+    assert result.returncode == 2, (result.returncode, result.stderr)
+    assert "recovery-preflight-failed" in result.stderr, result.stderr
+    assert conf.read_bytes() == drifted, "recover clobbered a post-interruption edit"
+    after = snapshot(root)
+    assert after["bundles"][0]["exe"] == installed_exe, "recover wrote after a refused preflight"
+    assert after["dylibs"][0]["sha"] == installed["dylibs"][0]["sha"]
+    # Restoring the exact proven fragment is still a supported retry.
+    conf.write_bytes(b"NVM")
+    result = recover(root, backup)
+    assert result.returncode == 0, result.stderr
+    assert_live(root, "alias", orig, "drift-after-crash-retry")
+
+
+def test_forged_conf_progress_endpoints_refused(base):
+    root = make_root(base)
+    orig = snapshot(root)
+    backup = root / "private/tmp/backup-forged-progress"
+    result = stage(root, backup, extra={"PHX_TRIAL_CRASH_CONF_BYTES": "3"})
+    assert result.returncode == 137, (result.returncode, result.stderr)
+    conf = root / CONF_REL
+    assert conf.read_bytes() == b"NVM"
+    # The fragment is a prefix of the staged payload, but this record claims a
+    # restore whose endpoint pair is the install pair.  Endpoint identity is
+    # part of admission, so the record cannot license the fragment.
+    data = state(backup)
+    data["progress"]["conf-0"]["operation"] = "restore"
+    (backup / "state.json").write_text(json.dumps(data))
+    result = recover(root, backup)
+    assert result.returncode == 2, (result.returncode, result.stderr)
+    assert "recovery-preflight-failed" in result.stderr, result.stderr
+    assert conf.read_bytes() == b"NVM"
+    # The genuine install record still recovers the trial.
+    data["progress"]["conf-0"]["operation"] = "install"
+    (backup / "state.json").write_text(json.dumps(data))
+    result = recover(root, backup)
+    assert result.returncode == 0, result.stderr
+    assert_live(root, "alias", orig, "forged-progress-retry")
+
+
+def test_interrupted_restore_retry(base):
+    root = make_root(base)
+    orig = snapshot(root)
+    orig_bytes = orig["confs"][0]["bytes"]
+    backup = root / "private/tmp/backup-crash-restore"
+    result = stage(root, backup)
+    assert result.returncode == 0, result.stderr
+    result = recover(root, backup, extra={"PHX_TRIAL_CRASH_CONF_BYTES": "4"})
+    assert result.returncode == 137, (result.returncode, result.stderr)
+    data = state(backup)
+    progress = data["progress"]["conf-0"]
+    assert progress["operation"] == "restore", progress
+    assert progress["phase"] == "begin"
+    conf = root / CONF_REL
+    assert conf.read_bytes() == orig_bytes[:4], conf.read_bytes()
+    assert os.lstat(root / GB_CONF_REL).st_ino == os.lstat(conf).st_ino
+    result = recover(root, backup)
+    assert result.returncode == 0, result.stderr
+    assert_live(root, "alias", orig, "crash-restore-retry")
+    assert not (state(backup).get("progress") or {}).get("conf-0")
+
+
+def test_repeated_interruption_history_admits_earlier_fragment(base):
+    root = make_root(base)
+    orig = snapshot(root)
+    orig_len = len(orig["confs"][0]["bytes"])
+    # This fragment includes bytes past the original length, so it is a prefix
+    # of the staged install payload but NOT a prefix of the restore payload.
+    # After the retry records a restore attempt but crashes before truncating,
+    # only the carried install history can prove the leftover fragment.
+    backup = root / "private/tmp/backup-repeat-crash"
+    result = stage(root, backup, extra={"PHX_TRIAL_CRASH_CONF_BYTES": str(orig_len + 5)})
+    assert result.returncode == 137, (result.returncode, result.stderr)
+    fragment = (root / CONF_REL).read_bytes()
+    assert len(fragment) == orig_len + 5 and fragment[:orig_len] == orig["confs"][0]["bytes"]
+    result = recover(root, backup, extra={"PHX_TRIAL_CRASH_BEFORE_CONF_WRITE": "1"})
+    assert result.returncode == 137, (result.returncode, result.stderr)
+    data = state(backup)
+    progress = data["progress"]["conf-0"]
+    assert progress["operation"] == "restore", progress
+    assert any(item.get("operation") == "install" for item in progress.get("history") or []), progress
+    assert (root / CONF_REL).read_bytes() == fragment
+    result = recover(root, backup)
+    assert result.returncode == 0, result.stderr
+    assert_live(root, "alias", orig, "repeat-crash-history")
+
+
+def test_durable_restore_progress_blocks_later_drift(base):
+    root = make_root(base)
+    orig = snapshot(root)
+    backup = root / "private/tmp/backup-durable-restore"
+    result = stage(root, backup, extra={"PHX_TRIAL_CRASH_CONF_BYTES": "3"})
+    assert result.returncode == 137, (result.returncode, result.stderr)
+    assert state(backup)["progress"]["conf-0"]["operation"] == "install"
+    result = recover(root, backup, extra={"PHX_TRIAL_CRASH_AFTER_RESTORE": "conf-0"})
+    assert result.returncode == 137, (result.returncode, result.stderr)
+    data = state(backup)
+    # The verified restore withdrew the begin record durably; a later crash
+    # cannot leave stale permission to accept a third hash.
+    assert "conf-0" not in (data.get("progress") or {}), data.get("progress")
+    conf = root / CONF_REL
+    assert conf.read_bytes() == orig["confs"][0]["bytes"]
+    assert os.lstat(root / GB_CONF_REL).st_ino == os.lstat(conf).st_ino
+    with open(conf, "ab") as handle:
+        handle.write(b"\nNVMTL_OPERATOR_EDIT=late\n")
+    drifted = conf.read_bytes()
+    result = recover(root, backup)
+    assert result.returncode == 2, (result.returncode, result.stderr)
+    assert "recovery-preflight-failed" in result.stderr, result.stderr
+    assert conf.read_bytes() == drifted, "a completed restore left stale third-hash permission"
+
+
 CASES = [
     test_roundtrip,
     test_hardlinks_and_coderesources,
@@ -833,6 +968,11 @@ CASES = [
     test_target_busy_refuses_stage,
     test_recover_tolerates_stale_device_number,
     test_state_from_other_backup_refused,
+    test_drift_after_interrupted_install_refused,
+    test_forged_conf_progress_endpoints_refused,
+    test_interrupted_restore_retry,
+    test_repeated_interruption_history_admits_earlier_fragment,
+    test_durable_restore_progress_blocks_later_drift,
 ]
 
 

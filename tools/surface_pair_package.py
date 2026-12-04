@@ -90,10 +90,14 @@ SWITCHES = {
         {"phase": "3", "name": "disable / copy-present",
          "actions": [
              "debug.phxfb_zerocopy=0 (close the direct-scan gate first; a 0 readback alone is NOT HOME proof)",
-             "require HOME evidence: phxfb_zc_lease_acquired stops rising, acquired-released == 0, "
-             "phxfb_zc_present_unconfirmed and phxfb_zc_scaled_release_deferred do not rise, the panel "
-             "picture is normal and the CPU copy-present path is visible; if this evidence is unavailable, "
-             "stop before any user-space mutation",
+             "require positive HOME evidence and a settled copy-present window: after no new "
+             "phxfb_zc_flips/phxfb_zc_presented over two refresh intervals, phxfb_zc_present_unconfirmed "
+             "and phxfb_zc_scaled_release_deferred do not rise, the panel picture is normal, and the CPU "
+             "copy path is visible for the same quiet head-0 workload (nvaccel_iop_src_surf + "
+             "nvaccel_iop_src_res and nvaccel_iop_copy_us_sum rise; heads 1-4 quiet). Absolute "
+             "acquired == released is not proof (page-mismatch releases are counted without an acquire); "
+             "no counter reports the HUBP HOME address/VMID latch. If positive HOME evidence is "
+             "unavailable, stop before any user-space mutation",
              "close/drain shared surfaces: quit every sharing application (no process left, no new lease), "
              "then debug.phx_surfshare=0",
              "trial-stage.sh recover (restore the user-space files)",
@@ -242,9 +246,9 @@ def write_stage_tool():
 # path), freezes bytes/metadata/backups, signs in an isolated directory and
 # installs only by atomic single-file replacement; all live writes stop at the
 # first failure and roll back.  Disable one switch at a time: close
-# debug.phxfb_zerocopy first and require HOME evidence (pins acquired ==
-# released, no new presentations, normal picture) before closing
-# debug.phx_surfshare and running recover.
+# debug.phxfb_zerocopy first and require positive HOME evidence plus a settled
+# normal copy-present window before closing debug.phx_surfshare and running
+# recover.  Counter equality is not HOME proof (see README).
 #   ./trial-stage.sh status  [--gpubundles|--phxgpu|--both]
 #   ./trial-stage.sh stage   [--gpubundles|--phxgpu|--both] [--backup DIR]
 #   ./trial-stage.sh recover [--backup DIR]
@@ -447,8 +451,12 @@ recovered independently (separate ids, directories and backups); aliases of one
 real bundle stay one target. Grouped hard-linked dylib names are written once
 and relinked to one new inode. nvrm610.conf is written in place once so its
 inode and both hard links survive; the write is preceded by a durable progress
-record, so an interrupted write is recoverable while an unrelated edit after a
-successful stage is refused, not silently discarded. The backup directory is
+record, so an interrupted write is recoverable only when the current bytes are
+an exact prefix (including empty) of the operation's verified intended payload;
+an edit appended to a genuine fragment, or a record whose operation/endpoints
+do not match this target, is unrelated drift and is refused, not silently
+discarded. Progress for a verified restore is persisted before the next target,
+so a later crash cannot leave stale permission. The backup directory is
 created exclusively and a caller-supplied path is never removed; target
 directories and the backup are locked, so concurrent stage/recover runs refuse
 instead of interleaving. Any failure before the first live write removes only
@@ -460,12 +468,24 @@ backup remains the only source of the true live bytes.
 
 Disable order for phase 3 (do not run recover first):
   1. sudo sysctl -w debug.phxfb_zerocopy=0  (close the direct-scan gate)
-  2. require HOME evidence: phxfb_zc_lease_acquired stops rising and
-     acquired-released returns to 0, phxfb_zc_present_unconfirmed and
-     phxfb_zc_scaled_release_deferred do not rise, the panel picture is normal
-     and the CPU copy-present path is visible. A 0 sysctl readback alone is
-     not HOME proof: phxfb_zerocopy_sysctl discards zcDisableImmediate's
-     return. If this evidence is unavailable, stop before touching user-space.
+  2. require positive HOME evidence and a settled copy-present window. A 0
+     sysctl readback alone is not HOME proof: phxfb_zerocopy_sysctl discards
+     zcDisableImmediate's return. Absolute acquired == released is also not
+     proof: zcAcquireBackingLocked releases a pin on a page mismatch before
+     incrementing phxfb_zc_lease_acquired, and zcReleasePin counts that
+     successful release, so a release can exist without an acquire; the
+     equality can fail on a clean HOME or pass with an outstanding lease. No
+     counter reports the HUBP HOME address/VMID latch, and zcHomeLocked may
+     confirm a prior in-flight frame on entry, so compare snapshots only after
+     no new phxfb_zc_flips/phxfb_zc_presented over two refresh intervals.
+     Require phxfb_zc_present_unconfirmed and
+     phxfb_zc_scaled_release_deferred not to rise, the panel picture normal,
+     and the CPU copy path visible for the same quiet head-0 workload using
+     debug.nvaccel_iop_src_surf + debug.nvaccel_iop_src_res and
+     debug.nvaccel_iop_copy_us_sum (device-wide; keep heads 1-4 quiet via
+     nvaccel_iop_ok_h1..h4; src_surf alone includes zero-copy flips, so
+     copy_us_sum must rise too). If positive HOME evidence is unavailable,
+     phase 3 stays gated: stop before touching user-space.
   3. quit every application sharing a surface, then sudo sysctl -w debug.phx_surfshare=0
   4. ./trial-stage.sh recover --backup <the same backup>
   5. relaunch the app (WindowServer separately)
