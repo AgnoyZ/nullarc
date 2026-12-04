@@ -392,7 +392,47 @@ No live change. Packages, hashes, verify-only and drills only.
 3. Enable only the share gate: `sudo sysctl -w debug.phx_surfshare=1`;
    read back `sysctl -n debug.phx_surfshare` = 1. Keep
    `debug.phxfb_zerocopy=0`.
-4. Relaunch the application. Accept only when a real GPU write on one shared
+4. Run the bounded acceptance workload against the live selector-23 slice and
+   record its output:
+
+   ```
+   make build/phx_surface_accept
+   ./build/phx_surface_accept --live              # --surface WxH optional (default 641x361)
+   ./build/phx_surface_accept --self-check        # non-GPU; safe on any host
+   ```
+
+   The workload (source `tools/phx_surface_accept.mm`, frozen with its sources
+   in `build/surface-accept/`; `python3 -B tools/surface_accept_package.py
+   --verify-only|--rebuild-check`) uses two independent PIDs. The producer
+   creates a real IOSurface and Metal renders/clears two distinguishable
+   generations over a CPU sentinel; completion is polled against a bounded
+   timeout rather than an unbounded `waitUntilCompleted`. A second exec'd
+   process receives only a Mach port right, names the same object through
+   `IOSurfaceLookupFromMachPort`, and reads both generations back pixel-exact
+   with pitch/bounds-aware checks. Two no-right processes prove authorization:
+   one has neither port nor id, and one knows the **real** target surface id and
+   opens the real selector-23 client but never received the surface object, so
+   the kernel must refuse IMPORT as `phx::Status::NotFound` (4) — not
+   `Unsupported` (7, gate off) and not an I/O error. The production client
+   (`src/uapi/phx_surf_share_c.cpp` over `phx::share::Client`) performs a
+   geometry-negative EXPORT (`BadArgument` 3), the real EXPORT, a foreign-cookie
+   IMPORT (`StaleHandle` 5), the real IMPORT in the consumer (held valid through
+   the final readback) and READY (`NotFound` 4, proving the grant was held).
+   Consumer-side failures propagate through its exit code.
+
+   Exit 0 means the selector-23 fence (ARM/READY/COMPOSITE) was established.
+   Exit 20 means **both ends' authorization and the pixel phases are proven**
+   and the only missing observation is the same-connection real RADV/N48N submit
+   ticket: ARM needs a sequence that connection actually submitted, a Metal
+   completion is not an N48N submit, and this standalone process performs no
+   RADV submit — record that explicitly, never as a pass. Exit 1 is a failure,
+   including: SURFSHARE withheld, any positive EXPORT/IMPORT not Ok, a negative
+   control refused for the wrong reason (I/O, gate-off or unexpected Ok), a
+   Metal/Mach/pipe/child timeout, any consumer check failure, or an ARM accepted
+   without a submit. A missing gate or a timeout can never yield 20. CPU or
+   Metal bytes alone can never turn the fence leg green.
+
+5. Relaunch the application. Accept only when a real GPU write on one shared
    backing is read back pixel-exact by a second process, the plugin reports the
    nominated import as wrapped, and there are no GPU/UMA faults. Record the
    evidence.
@@ -421,8 +461,28 @@ would have to fall back to the unsound counter heuristics.
 The order is part of the safety contract; do **not** run `recover` first.
 Run it only after the display and system power have settled awake: any sleep,
 wake, system sleep/wake or repeated/cancelled wake revokes the proof even with
-the gate off, and the window will reject the stale result. If that happens,
-let the display settle and re-run the disable write.
+the gate off, and the window will reject the stale result.
+
+**If freshness is lost to a power transition, re-closing does not restore it.**
+The transition clears `fZcRetainedHomeAddr`/`fZcRetainedHomeFmt` and leaves
+`fZcArmed` false after the earlier successful teardown. A subsequent
+`sudo sysctl -w debug.phxfb_zerocopy=0` (the gate is already 0) opens a new
+request id but has no armed pipe and no retained HOME to re-read, so it
+publishes `state=unarmed` (4), `outcome=unarmed` (1), `terminal=0`,
+`source=none`; `--require-disable` and `--window` refuse it. That unarmed
+result is **not** a verified HOME proof: do not run `recover` or close the
+share gate on it, do not loop the disable write, and do not re-enable or
+overwrite files to force a pass. The established paths are: (a) an explicitly
+authorized fresh direct-scan period — enable `debug.phxfb_zerocopy=1`, let the
+display actually arm and present a direct-scan frame (the Phase 2 acceptance
+for that new period), then write `0`; this produces a new request/generation
+with its own direct HOME proof and same-request window; or (b) if a fresh
+direct-scan period is not acceptable, reboot (the sysctls are runtime-only, so
+both gates return to their 0 defaults and the display is back on the copy
+path), then run the shared-surface recovery: quit the sharing clients,
+`debug.phx_surfshare=0`, `trial-stage.sh recover`, relaunch. Until one of
+those is done, stop Phase 3 in place with both gates and the staged userspace
+unchanged and escalate to the owner.
 
 1. **Close the direct-scan gate.** `sudo sysctl -w debug.phxfb_zerocopy=0`.
    The diagnostic write opens a monotonic request id before storing 0, and
@@ -507,8 +567,13 @@ to proceed when that evidence is absent.
 
 1. **Two-process pixel readback.** Existing: `tools/phx_surface_xfer_probe.c`
    8/8 proves OS IOSurface authority across processes; `test_surface_binding`
-   pins the CPU grant rules. Pending: a real GPU write on one shared backing
-   read back pixel-exact by a second process.
+   pins the CPU grant rules; `tools/phx_surface_accept.mm` (frozen in
+   `build/surface-accept/`, `make test-surface-accept`) adds the full workload
+   and its non-GPU self-check, and its `--live` mode performs the real GPU
+   writes and the cross-process pixel-exact reads. Pending: run `--live` on
+   hardware. The workload's selector-23 ARM/READY/COMPOSITE leg stays SKIP
+   standalone (no N48N submit ticket); the RADV winsys submitter must record
+   that submit, so the fence is a missing observation, not a pass.
 2. **Same-load head 0 latch and CPU scanout copy count/time.** Existing:
    offline latch/fence and DCN handoff unit tests, `test_phx_dcn_home`
    (unarmed/retained/timeout/success/repeat/invalidate/ordinary-copy/racing/
@@ -543,14 +608,15 @@ boot-set change is part of the userspace package.
 
 These are different states and must not be described by the same evidence:
 
-- **Shared-surface rollback (direct scan never started).** Both gates stayed
-  0; `debug.phxfb_zerocopy` was never enabled. The snapshot is `state=none`
-  (0) or `unarmed` (4) and never `complete`; do not run `--require-disable` or
-  `--window`. There is no HOME transition to prove and no direct-scan
-  teardown to claim. Quit the sharing clients, set `debug.phx_surfshare=0`,
-  run the surface-pair recover, relaunch. Restore the old PhxAccel control
-  only if the diagnostic kext was installed; the shared-only trial did not
-  depend on its HOME evidence.
+- **Shared-surface rollback (direct scan never started).** The direct-scan gate
+  `debug.phxfb_zerocopy` stayed 0 for the whole trial; `debug.phx_surfshare`
+  was 1 to run the shared path and is closed during recovery. The snapshot is
+  `state=none` (0) or `unarmed` (4) and never `complete`; do not run
+  `--require-disable` or `--window`. There is no HOME transition to prove and
+  no direct-scan teardown to claim. Quit the sharing clients, set
+  `debug.phx_surfshare=0`, run the surface-pair recover, relaunch. Restore the
+  old PhxAccel control only if the diagnostic kext was installed; the
+  shared-only trial did not depend on its HOME evidence.
 - **Rollback after a direct-scan trial.** Require one opaque snapshot with
   `state=complete`, `reason=disable`, `outcome=6`/`2`, `observed=1`,
   `proven_latch=1`, `terminal=1`, `vmid=0`, `addr_match=1`, `teardown=3`, the
