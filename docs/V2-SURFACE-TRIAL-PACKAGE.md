@@ -94,44 +94,88 @@ config, `rm -rf` bundle replacement and swallowed `codesign` errors are gone.
   `.libvulkan_radeon.dylib.link.N` sibling from an earlier atomic install; that
   name is not a load path, so it is counted and left on its original inode, while
   any visible extra hard-link name still refuses.
-- **Freeze before any write.** A private `0700` backup holds every target's
-  bytes, mode, owner, flags, times and xattrs, plus the original conf bytes and
-  the expected new conf bytes. The backup reads back and is verified before the
-  first live write; `state.json` is written before the first write.
-- **Sign in isolation, verify, re-hash.** The live bundle is copied whole to
-  the backup's staging directory, only its executable is replaced with the
+- **Targets are isolated and locked.** Two distinct selected
+  `NVMTLDriver.bundle` directories are separate targets with their own staged
+  tree, backup names and ids (`bundle-0-*`, `bundle-1-*`); dylibs and confs get
+  per-group staged paths. Aliases of the same real bundle or the same inode
+  stay one target. Every target directory is `flock`ed in sorted order for the
+  whole stage/recover, and the backup directory has its own exclusive lock: a
+  concurrent run against another backup refuses `target-busy`, and a
+  concurrent recover refuses `backup-busy`, instead of interleaving writes or
+  recovery metadata.
+- **Backup ownership is proven, not assumed.** The backup directory is created
+  exclusively with `os.mkdir` and marked with a random token (`0700`
+  directory, `0600` marker). A pre-existing directory, file or symlink target,
+  a lost creation race, or any error before `mkdir` refuses `backup-exists`
+  and is never read, written or removed. Only a directory this invocation
+  created, with a matching inode and token, is a cleanup candidate, and only
+  before the durable state records that live mutation began. Missing parent
+  directories are created one level at a time and only empty ones created by
+  this run are removed again.
+- **Freeze before any write.** The owned private `0700` backup holds every
+  target's bytes, mode, owner, flags, times and xattrs, plus the original conf
+  bytes and the expected new conf bytes. The backup reads back and is verified
+  before the first live write. `state.json` records the backup path, device,
+  inode and token; `mutation_started` and the `written` list are fsynced
+  before the first target is touched, and again before each target.
+- **Sign in isolation, verify, re-hash.** Each live bundle is copied whole to
+  its own staging directory, only its executable is replaced with the
   packaged candidate, and the copy is signed there
   (`codesign --force --sign - --identifier com.nullmoth.NVMTLDriver`) and
   checked with `codesign --verify --deep --strict`. The staged file set may
   differ from live only in `Contents/MacOS/NVMTLDriver` and, if it changes,
   `Contents/_CodeSignature/CodeResources` (the main executable is sealed by its
   embedded CodeDirectory, so CodeResources is usually unchanged). Info.plist
-  and nested libraries must stay byte-identical. The Mesa dylib is signed and
-  verified in the same directory.
+  and nested libraries must stay byte-identical. Each Mesa dylib is signed and
+  verified in its own directory.
 - **Atomic single-file replacement only.** Each live binary is replaced by a
   new file created in its own directory, metadata applied, fsynced, re-hashed
   and `os.replace`d over the target (the verified
   `tools/vcn_uma_power_trial.py` flow). Before each replacement the target's
   current hash must still be the frozen original (or, during rollback, the
   expected staged hash); an unexpected change refuses rather than overwriting
-  it. The bundle keeps its directory, Info.plist and nested libraries. The conf
-  is the one in-place write (`ftruncate` + write + fsync) so its inode and both
-  hard links survive; before writing, its inode and complete link set must
-  still match the frozen values, and the original bytes are restored through
-  the same inode.
-- **Failure is a rollback, not a half-install.** Every target is recorded before
-  any of its paths is touched (so a two-path dylib that fails on the second name
-  is still restored on both), and every written target is restored in reverse
-  order from the frozen backups with the original hashes verified, ending
-  `rolled-back` or `rollback-incomplete` with the exact targets. `--both` has
-  the same guarantee: everything is preflighted and frozen before the first
-  location is touched.
-- **Recovery refuses a bad backup or a changed target.** `recover` verifies
-  every backup hash and every binary's current hash, and the conf's inode and
-  link set, before writing; a missing/corrupt backup or a replaced target
-  refuses the whole recovery and leaves the live files untouched. On success it
-  restores the frozen bytes/metadata, verifies every original hash, and checks
-  the conf inode.
+  it. The bundle keeps its directory, Info.plist and nested libraries. A
+  grouped hard-linked dylib is installed once and the remaining names are
+  hard-linked to the same new inode (temporary link + `os.replace`), so the
+  group remains **one file**; install and rollback verify the shared
+  `(device, inode)` rather than only equal bytes. Original binary inode
+  numbers are not preserved (only the conf's is); the link relation among the
+  selected names is. The conf is the one in-place write (`ftruncate` + write +
+  fsync) so its inode and both hard links survive, and its inode is written
+  exactly once per operation; before writing, its inode and complete link set
+  must still match the frozen values, and the original bytes are restored
+  through the same inode.
+- **Failure is a rollback, not a half-install.** Every target is recorded
+  durably before any of its paths is touched (so a two-path dylib that fails on
+  the second name is still restored on both, and a crash leaves the list on
+  disk), and every written target is restored in reverse order from the frozen
+  backups with the original hashes verified, ending `rolled-back` or
+  `rollback-incomplete` with the exact targets. `--both` has the same
+  guarantee: everything is preflighted and frozen before the first location is
+  touched.
+- **Recovery distinguishes interruption from drift.** `recover` first proves
+  the directory's marker/token and that `state.json` names this backup
+  directory, takes the backup and target locks, then verifies every backup hash,
+  every binary's current hash, and the conf's inode and link set, all before
+  writing. An unrelated conf edit after a successful stage is a third hash with
+  no matching progress record and refuses the whole recovery, leaving the edit
+  and every target untouched. The only accepted third hash is the exact target
+  whose durable per-target progress record (`operation`, `begin`, `before`,
+  `after`) says an in-place write started and did not finish (a crash or power
+  loss); recovery is then bounded to restoring that target's frozen original
+  through its frozen inode. A missing/corrupt backup, a replaced target or a
+  foreign state refuses the whole recovery. On success it restores the frozen
+  bytes/metadata, verifies every original hash, and checks the conf inode.
+
+Supported replacement semantics, stated exactly: the conf is the only target
+whose original inode is preserved. Every replaced binary (including each name
+of a grouped hard-linked dylib) receives a new inode; grouped names are
+relinked to one shared new inode rather than split into equal copies, and the
+original binary inode numbers are not restored. Only one staged trial per
+target set is supported at a time: the locks stop concurrent runs, but a
+*sequential* second `stage` would freeze the already-staged bytes as its
+"originals". Run `recover` before staging again; the first backup remains the
+only source of the true live bytes until a successful recovery.
 
 `status` is read-only and reports the candidate pins, live hashes and (outside
 the offline test root) the two kernel gate values when the OIDs exist.
@@ -141,20 +185,20 @@ the offline test root) the two kernel gate values when the OIDs exist.
 `tests/test_surface_trial_stage.py` runs the generated wrapper in temporary
 `build/phx-surface-drill-*` roots, never a system directory:
 
-1. stage -> recover round trip with the real candidate hashes;
-2. both `nvrm610.conf` names keep one inode and both dylib names get identical
-   content;
+1. stage -> recover round trip with the real candidate hashes, grouped dylib
+   names staying one inode and the conf keeping its frozen inode;
+2. `CodeResources` is not rewritten when signing leaves it identical;
 3. a partial selection of a hard-linked dylib is refused before writing;
 4. a partial selection of the in-place conf is refused even when the dylib
    names are independent, so no unfrozen hard-link name can be modified;
 5. a bad staged signature refuses before any live write;
 6. a corrupted backup refuses the whole recovery and leaves the staged files;
-7. a live file changed by another process refuses recovery and is not
+7. a failure on the second path of a two-path dylib records the target first
+   and restores both names to one inode, leaving no split link state;
+8. a live file changed by another process refuses recovery and is not
    overwritten;
-8. a replaced conf inode (or a changed conf link set) refuses recovery, so the
-   tool never writes the frozen bytes through a file it no longer owns;
-9. a failure after replacing one path of the two-path dylib records the target
-   before the write and restores both names, leaving no split hard-link state;
+9. a replaced conf inode refuses recovery, so the tool never writes the frozen
+   bytes through a file it no longer owns;
 10. a failure on the next target rolls the previous one back, conf inode intact;
 11. a wrong live bundle identifier refuses;
 12. an unwritable target directory refuses;
@@ -162,10 +206,44 @@ the offline test root) the two kernel gate values when the OIDs exist.
     original live bytes while the load path is staged and recovered;
 14. any other extra hard-link name (including an unexpected hidden one) refuses
     before writing;
-15. `status` reports the manifest pins and live hashes without writing.
+15. `status` reports the manifest pins and live hashes without writing;
+16. a pre-existing backup directory with a sentinel survives a `backup-exists`
+    refusal byte-for-byte, including its inode and entry list;
+17. a pre-existing file at the backup path survives;
+18. a backup path that is a symlink to a populated directory leaves the target
+    directory and sentinel untouched;
+19. two concurrent stage starts with one backup produce exactly one owner and
+    one refusal, and the winner's backup recovers to the originals;
+20. a failure after the backup was created removes only the run's own backup
+    and leaves a pre-existing parent sentinel intact;
+21. `--both` on two distinct signed bundles with different resources and
+    dylibs stages/recover both independently, with both signatures verified,
+    distinct ids/paths, restored inodes and byte-identical originals;
+22. a failure after both bundle executables were installed (the second group
+    started) rolls both bundles back and verifies both signatures;
+23. `--both` on symlink/hard-link aliases of one real bundle dedupes to one
+    bundle, one dylib and one conf target;
+24. the conf inode is written exactly once per stage and once per recover
+    (write log), not once per hard-link name;
+25. an abrupt crash after the first installed target leaves `status=staging`
+    with a durable `written` list, and recover restores every original;
+26. an abrupt crash with a three-byte partial conf write leaves a durable
+    per-target progress record; recover accepts that bounded case and restores
+    the original bytes through the frozen inode;
+27. an unrelated config line appended after a successful stage makes recover
+    refuse (`recovery-preflight-failed`) and preserves the edit and every
+    binary; removing the edit and retrying recovers;
+28. a held backup lock makes recover refuse `backup-busy` without writing, and
+    the retry after release succeeds;
+29. a held target-directory lock makes stage refuse `target-busy` without
+    creating a backup or writing a target;
+30. a stale `st_dev` in the state (as after a reboot) is tolerated while the
+    token and inode still identify the backup; recovery succeeds;
+31. recovery metadata copied into another backup directory is refused
+    (`backup-owner-mismatch`) without touching the live files.
 
-Result this pass: 15/15 PASS; `trial-stage.sh` also passes `sh -n`, and
-`--verify-only` re-hashes all 37 packaged files and 22 patches, re-verifies
+Result this pass: 31/31 PASS; `trial-stage.sh` also passes `sh -n`, and
+`--verify-only` re-hashes every packaged file and all 22 patches, re-verifies
 both kext signatures and re-compiles the stage program.
 
 ## Phased trial (all switches default off; none executed here)
@@ -214,13 +292,50 @@ from the userspace package alone.
 
 ### Phase 3 — disable and restore copy-present
 
-1. `sudo build/surface-pair/trial-stage.sh recover --backup <the same backup>`:
-   restores the frozen bytes/metadata (conf inode preserved) and removes the
-   `NVMTL_PHX_SURFSHARE` line.
-2. `sudo sysctl -w debug.phxfb_zerocopy=0`; `sudo sysctl -w debug.phx_surfshare=0`.
-3. Relaunch the application (WindowServer separately where applicable).
+The order is part of the safety contract; do **not** run `recover` first.
+
+1. **Close the direct-scan gate.** `sudo sysctl -w debug.phxfb_zerocopy=0`.
+   The 0 readback proves only the flag. The handler stores 0 and calls
+   `zcDisableImmediate`/`zcHome(true)` but discards its `IOReturn`
+   (`(void)fb->zcDisableImmediate()` in `phxfb_zerocopy_sysctl`), so a 0
+   readback is **not** proof that HOME was confirmed.
+2. **Require confirmed HOME and normal copy-present before touching anything
+   else.** A pin is released (`phxfb_zc_lease_released`) only after a confirmed
+   HOME or a newer frame's confirmed latch; with the gate at 0 no newer frame
+   is programmed. Over a settle window (a few frames at the current refresh
+   rate), require:
+   - `debug.phxfb_zc_lease_acquired` stops rising;
+   - `debug.phxfb_zc_lease_acquired - debug.phxfb_zc_lease_released == 0`
+     (every pin returned through a confirmed HOME);
+   - `debug.phxfb_zc_present_unconfirmed` and
+     `debug.phxfb_zc_scaled_release_deferred` do not rise;
+   - no new `phxfb_zc_presented`/`phxfb_zc_flips` after the disable;
+   - the operator sees the normal internal-panel picture and the CPU
+     copy-present path is visible again (copy counts/time nonzero for the
+     window, per `docs/BUILD36-DCN-ZC.md`).
+   If any counter/OID is unavailable or the visual check cannot be made, stop
+   here: leave both gates and the staged userspace in place. Do not run
+   `recover` on a readback alone.
+3. **Close/drain shared surfaces.** Quit every application that exported or
+   imported a shared surface and confirm no such process remains (an active
+   client is the holder; `RELEASE`/`CANCEL` stay available while the gate is
+   off, so a client can always drain). Then
+   `sudo sysctl -w debug.phx_surfshare=0` and read back 0.
+4. **Restore user-space files.** Only now run
+   `sudo build/surface-pair/trial-stage.sh recover --backup <the same backup>`.
+   It proves the backup marker/token, verifies every backup and every current
+   hash before writing, restores the frozen bytes/metadata (conf inode
+   preserved), and removes the `NVMTL_PHX_SURFSHARE` line. If it refuses
+   because of unrelated drift, do not delete the operator edit to force it;
+   leave the backup in place and decide with the owner.
+5. **Relaunch the application** (WindowServer separately where applicable).
    Accept when the live hashes equal the frozen originals, the conf inode is
    unchanged, the picture is normal and the CPU copy path is visible again.
+
+Kernel staging/reboot, sysctl enablement, latch/copy-counter evidence and the
+P0 drop classification are live hardware evidence. The offline package and the
+drills neither produce nor claim them; they only prove the tooling and refuse
+to proceed when that evidence is absent.
 
 ## Real-machine checklist (existing evidence vs pending)
 
@@ -234,9 +349,14 @@ from the userspace package alone.
 3. **P0 drop classification.** Existing: the NullMoth P0 drop rule is
    documented and unit-tested offline. Pending: no new P0 drops during the A/B
    window.
-4. **Copy-present after disable.** Existing: the stage tool's in-place conf
-   rewrite and the drills prove byte-identical restoration with the inode kept;
-   the kernel gates default 0. Pending: phase 3 on hardware.
+4. **Copy-present after disable.** Existing: the stage tool writes the conf
+   inode once (the drills log one write per operation), keeps grouped dylib
+   links one inode, and the drills prove byte-identical restoration with the
+   conf inode kept; `recover` refuses unrelated drift and recovers an
+   interrupted write only through its durable progress record; the kernel gates
+   default 0. Pending: phase 3 on hardware, in the order above (zero-copy gate
+   0, confirmed HOME and normal copy-present, sharing applications quit and
+   share gate 0, then `recover`, then relaunch).
 
 ## Rollback outside a staged trial
 
