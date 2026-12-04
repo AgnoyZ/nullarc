@@ -68,30 +68,120 @@ static struct nvmtl_ss_provider_v1 g_ss_provider;
 static int g_ss_provider_installed;
 static int nvmtl_ss_ticket_hooks_installed;
 static uint64_t g_ss_connection;   /* exact io_connect_t RADV adopted; 0 on the old path */
+/* Registration epoch. A connection may be reopened with the same io_connect_t number, so the epoch (not the number
+ * alone) identifies registration identity. A receipt captured under one registration never authorizes a later one.
+ * g_ss_publishing counts publications in flight; a close/re-register waits for them before reusing the process
+ * client, so validation, binding, the borrowed client and both selector calls are one lifetime. */
+static uint64_t g_ss_epoch;
+static unsigned g_ss_publishing;
+static pthread_cond_t g_ss_publish_cv = PTHREAD_COND_INITIALIZER;
+static pthread_t g_ss_publish_thread;
+static int g_ss_publish_active;
+/* A close/re-register interposed synchronously from the publishing thread (offline transport hooks, and the same
+ * reentrant shape if a provider callback ever calls back) cannot block on the mutex it already holds. It records an
+ * auditable deferred registration change; publish refuses to continue on it and applies the change as it leaves. */
+static int g_ss_deferred_clear;
+static phx_ss_client *g_ss_deferred_client;
+static uint64_t g_ss_deferred_connection;
+static int g_ss_deferred_capable;
+static int g_ss_deferred_clear_tickets;
+void (*nvmtl_ss_test_after_validate)(uint64_t connection);
+void (*nvmtl_ss_test_after_arm)(uint64_t connection);
+
+static int nvmtl_ss_reentrant_publisher(void)
+{
+    return g_ss_publish_active && pthread_equal(pthread_self(), g_ss_publish_thread);
+}
 
 /* Offline tests cannot turn a fake transport pointer into an io_connect_t (that would dereference a user
  * pointer as a Mach port). They install a fake factory and call this seam with the fake transport's integer
  * identity; it runs the same adoption path with an already-registered C client. Production never uses it. */
-void *nvmtl_ss_provider_adopt_for_test(uint64_t connection, int *capable_out)
+static void nvmtl_ss_apply_deferred_locked(void)
 {
-    phx_ss_client *c = phx_ss_process_client();
+    if (g_ss_deferred_client) {
+        g_ss = g_ss_deferred_client;
+        g_ss_state = 1;
+        g_ss_connection = g_ss_deferred_connection;
+        g_ss_epoch++;
+    } else if (g_ss_deferred_clear) {
+        g_ss = NULL;
+        g_ss_state = 0;
+        g_ss_connection = 0;
+        g_ss_epoch++;
+    }
+    g_ss_deferred_clear = 0;
+    g_ss_deferred_clear_tickets = 0;
+    g_ss_deferred_client = NULL;
+    g_ss_deferred_connection = 0;
+    g_ss_deferred_capable = 0;
+}
+
+void *nvmtl_ss_provider_adopt_client_for_test(phx_ss_client *c, uint64_t connection, int *capable_out)
+{
     if (!c) return NULL;
+    if (nvmtl_ss_reentrant_publisher()) {
+        g_ss_deferred_client = c;
+        g_ss_deferred_connection = connection;
+        g_ss_deferred_capable = 1;
+        if (capable_out) *capable_out = 1;
+        return c;
+    }
     pthread_mutex_lock(&g_ss_lock);
+    if (nvmtl_ss_reentrant_publisher()) {
+        g_ss_deferred_client = c;
+        g_ss_deferred_connection = connection;
+        g_ss_deferred_capable = 1;
+        pthread_mutex_unlock(&g_ss_lock);
+        if (capable_out) *capable_out = 1;
+        return c;
+    }
+    while (g_ss_publishing) pthread_cond_wait(&g_ss_publish_cv, &g_ss_lock);
     g_ss = c;
     g_ss_state = 1;
     g_ss_connection = connection;
+    g_ss_epoch++;
     pthread_mutex_unlock(&g_ss_lock);
     if (capable_out) *capable_out = 1;
     return c;
+}
+
+void *nvmtl_ss_provider_adopt_client(phx_ss_client *c, uint64_t connection, int *capable_out)
+{
+    if (nvmtl_ss_reentrant_publisher()) return nvmtl_ss_provider_adopt_client_for_test(c, connection, capable_out);
+    if (!c) return NULL;
+    pthread_mutex_lock(&g_ss_lock);
+    while (g_ss_publishing) pthread_cond_wait(&g_ss_publish_cv, &g_ss_lock);
+    g_ss = c;
+    g_ss_state = 1;
+    g_ss_connection = connection;
+    g_ss_epoch++;
+    pthread_mutex_unlock(&g_ss_lock);
+    if (capable_out) *capable_out = 1;
+    return c;
+}
+
+void *nvmtl_ss_provider_adopt_for_test(uint64_t connection, int *capable_out)
+{
+    return nvmtl_ss_provider_adopt_client(phx_ss_process_client(), connection, capable_out);
 }
 
 static void *nvmtl_ss_provider_adopt(uint64_t connection, int *capable_out)
 {
     phx_ss_client *c = phx_ss_adopt_n48n_connection(connection, capable_out);
     pthread_mutex_lock(&g_ss_lock);
+    if (nvmtl_ss_reentrant_publisher()) {
+        g_ss_deferred_client = c;
+        g_ss_deferred_connection = c ? connection : 0;
+        g_ss_deferred_capable = c ? 1 : 0;
+        pthread_mutex_unlock(&g_ss_lock);
+        if (capable_out) *capable_out = g_ss_deferred_capable;
+        return c;
+    }
+    while (g_ss_publishing) pthread_cond_wait(&g_ss_publish_cv, &g_ss_lock);
     g_ss = c;
     g_ss_state = c ? 1 : 0;
     g_ss_connection = c ? connection : 0;
+    g_ss_epoch++;
     pthread_mutex_unlock(&g_ss_lock);
     if (c) nvmtl_ss_log_once("phx surf-share: adopted the RADV N48N connection");
     return c;
@@ -117,6 +207,33 @@ static phx_ss_client *nvmtl_ss_borrowed_client_locked(void)
 
 /* Mesa passes the exact connection being destroyed. A different connection's close must not clear this one's
  * provider, registration or submit tickets: each io_connect_t owns its own tickets. */
+static void nvmtl_ss_provider_clear_locked(uint64_t connection)
+{
+    if (connection && g_ss_connection && connection != g_ss_connection) {
+        return;
+    }
+    /* Close the admission gate first: an in-flight publication cannot be re-pointed at a replacement connection. */
+    /* The hook-safe variant must defer; a normal close can clear tickets synchronously after the gate. */
+    const int reentrant = nvmtl_ss_reentrant_publisher();
+    g_ss_deferred_clear = reentrant;
+    g_ss_deferred_clear_tickets = reentrant;
+    g_ss = NULL;
+    g_ss_state = 0;
+    g_ss_connection = 0;
+    g_ss_epoch++;
+    // Drop the process registration before the owner (RADV) closes this io_connect_t.
+    if (!reentrant) phx_ss_adopt_process_client(NULL);
+    /* No exact-receipt publication may survive the closing connection, even if an older copy/mark caller kept a
+     * generation/ticket pair in the process-wide ring. */
+    if (!reentrant) phx_ss_clear_submits();
+    nvmtl_ss_log_once("phx surf-share: connection registration cleared before close");
+}
+
+void nvmtl_ss_provider_clear_for_test(uint64_t connection)
+{
+    nvmtl_ss_provider_clear_locked(connection);
+}
+
 static void nvmtl_ss_provider_clear(uint64_t connection)
 {
     pthread_mutex_lock(&g_ss_lock);
@@ -124,16 +241,15 @@ static void nvmtl_ss_provider_clear(uint64_t connection)
         pthread_mutex_unlock(&g_ss_lock);
         return;
     }
-    g_ss = NULL;
-    g_ss_state = 0;
-    g_ss_connection = 0;
+    if (nvmtl_ss_reentrant_publisher()) {
+        /* Hook already runs under g_ss_lock; record the auditable deferred change without re-locking. */
+        nvmtl_ss_provider_clear_locked(connection);
+        pthread_mutex_unlock(&g_ss_lock);
+        return;
+    }
+    while (g_ss_publishing) pthread_cond_wait(&g_ss_publish_cv, &g_ss_lock);
+    nvmtl_ss_provider_clear_locked(connection);
     pthread_mutex_unlock(&g_ss_lock);
-    // Drop the process registration before the owner (RADV) closes this io_connect_t.
-    phx_ss_adopt_process_client(NULL);
-    /* No exact-receipt publication may survive the closing connection, even if an older copy/mark caller kept a
-     * generation/ticket pair in the process-wide ring. */
-    phx_ss_clear_submits();
-    nvmtl_ss_log_once("phx surf-share: connection registration cleared before close");
 }
 
 uint64_t nvmtl_ss_connection(void)
@@ -142,6 +258,14 @@ uint64_t nvmtl_ss_connection(void)
     const uint64_t connection = g_ss_connection;
     pthread_mutex_unlock(&g_ss_lock);
     return connection;
+}
+
+uint64_t nvmtl_ss_epoch(void)
+{
+    pthread_mutex_lock(&g_ss_lock);
+    const uint64_t epoch = g_ss_epoch;
+    pthread_mutex_unlock(&g_ss_lock);
+    return epoch;
 }
 
 /* A submit carries exactly the surface/plane/generation its producer supplies.
@@ -294,74 +418,111 @@ int nvmtl_surf_share_bind(uint32_t surfaceID, uint32_t plane, uint32_t format, u
  * binding the ticket to THIS connection, the surface object and its backing generation -- not a seq guessed from
  * this process's counter. `generation` is the registry generation the caller actually wrote; 0 selects the legacy
  * newest-per-surface behaviour for old callers/tests only. */
-static int nvmtl_surf_share_publish_seq(uint32_t surfaceID, uint32_t plane, uint64_t seq, uint64_t *seqOut)
+/* One publication is one protected operation: validate the receipt/binding, keep the borrowed client alive, and
+ * make ARM + COMPOSITE while the registration cannot be closed or replaced underneath it. clear/adopt wait for
+ * g_ss_publishing before touching g_ss/g_ss_connection, so an in-flight publication finishes on the connection that
+ * submitted its ticket instead of being re-pointed at a replacement client. */
+static int nvmtl_surf_share_publish_locked(uint32_t surfaceID, uint32_t plane, uint64_t seq,
+                                            const nvmtl_ss_publish_receipt_t *receipt, uint64_t *seqOut)
 {
-    if (seqOut) *seqOut = 0;
-    if (!surfaceID || !seq || !nvmtl_surf_share_on()) return -1;
-    pthread_mutex_lock(&g_ss_lock);
-    struct nvmtl_ss_binding *b = binding_locked(surfaceID);
-    phx_ss_client *c = nvmtl_ss_borrowed_client_locked();
-    pthread_mutex_unlock(&g_ss_lock);
-    if (!b || !c) return -1;
-
-    uint32_t state = 0, status = 0;
+    int rc = -1;
     uint64_t acked = 0;
-    /* ARM uses the exact seq from the submit receipt determined before this call. The kernel ACK must name that
-     * same seq before COMPOSITE; a discrepancy is a refusal, never a reason to republish a different ticket. */
+    uint32_t state = 0, status = 0, compState = 0;
+    phx_ss_client *c = NULL;
+    int clear_tickets = 0;
+    phx_ss_client *deferred_client = NULL;
+    g_ss_publishing++;
+    g_ss_publish_active = 1;
+    g_ss_publish_thread = pthread_self();
+    if (!surfaceID || !seq || g_ss_state != 1 || !g_ss) goto out;
+    if (receipt) {
+        /* The numeric io_connect_t alone is not registration identity: close/reopen may reuse the number. The epoch
+         * captured with the submit receipt must still be the live provider registration. */
+        if (g_ss_connection != receipt->connection || g_ss_epoch != receipt->epoch ||
+            g_ss_deferred_clear || g_ss_deferred_client)
+            goto out;
+        /* Validate the exact ticket while the registration is still ours. A second ticket for this generation is
+         * not a substitute for the caller's receipt. Nothing here records a new ticket: a late completion must not
+         * re-note a possibly revoked receipt into a replacement connection's ring. */
+        if (!phx_ss_submit_recorded(receipt->seq, receipt->surfaceID, receipt->plane, receipt->generation)) goto out;
+        seq = receipt->seq;
+        surfaceID = receipt->surfaceID;
+        plane = receipt->plane;
+    }
+    if (!binding_locked(surfaceID)) goto out;
+    c = nvmtl_ss_borrowed_client_locked();
+    if (!c || g_ss != c || g_ss_state != 1) goto out;
+    if (nvmtl_ss_test_after_validate) nvmtl_ss_test_after_validate(g_ss_connection);
+    /* A reentrant close/re-register deferred at the boundary invalidates this operation before the first selector
+     * call. It is applied on return; the caller keeps the copy/mark path. */
+    if (g_ss_deferred_clear || g_ss_deferred_client || g_ss != c || g_ss_state != 1) goto out;
+
     const int arm = phx_ss_arm_acked(c, surfaceID, plane, seq, &state, &status, &acked);
     if (arm != PHX_SS_C_OK) {
         static unsigned n;
         if (n++ < 8) nvmtl_ss_log_once("phx surf-share: surface %u arm of seq %llu refused (%d/%u)", surfaceID,
                                        (unsigned long long)seq, arm, status);
-        return -1;
+        goto out;
     }
-    /* Publish ONLY the exact ticket the kernel acknowledged. An empty or mismatched ACK is a kernel/ABI violation,
-     * not a version: falling back to the locally guessed seq would publish a fence the service never bound. */
+    /* Publish ONLY the exact ticket the kernel acknowledged. An empty or mismatched ACK is an ABI violation, not a
+     * version: falling back to a guessed seq would publish a fence the service never bound. */
     if (!acked || acked != seq) {
         static unsigned n;
         if (n++ < 8) nvmtl_ss_log_once("phx surf-share: surface %u arm ACK mismatch (local %llu, ack %llu)",
                                        surfaceID, (unsigned long long)seq, (unsigned long long)acked);
-        return -1;
+        goto out;
     }
-    uint32_t compState = 0;
+    if (nvmtl_ss_test_after_arm) nvmtl_ss_test_after_arm(g_ss_connection);
+    /* Same rule after ARM: the deferred registration change cannot redirect COMPOSITE to a replacement client. */
+    if (g_ss_deferred_clear || g_ss_deferred_client || g_ss != c || g_ss_state != 1) goto out;
     const int comp = phx_ss_composite(c, surfaceID, plane, seq, &compState, &status);
     if (comp != PHX_SS_C_OK) {
-        /* The version stays Ready: the display will not name it as Presented, and the next completion retains. A
-         * CANCEL is not issued here because the ticket may simply be in flight (the fence owns its own deadline). */
         static unsigned n;
         if (n++ < 8) nvmtl_ss_log_once("phx surf-share: surface %u composite of seq %llu refused (%d/%u)", surfaceID,
                                        (unsigned long long)seq, comp, status);
-        return -1;
+        goto out;
     }
     if (seqOut) *seqOut = seq;
-    return 0;
+    rc = 0;
+out:
+    /* A reentrant close/re-register was recorded rather than allowed to swap the client mid-operation. Apply it
+     * only now, once the caller's ARM/COMPOSITE are no longer in flight. */
+    clear_tickets = g_ss_deferred_clear_tickets;
+    deferred_client = g_ss_deferred_client;
+    /* Return the auditable deferred registration change to the ordinary registration path only after the gate is
+     * released; no late completion may re-note the old receipt into a replacement connection's ticket ring. */
+    nvmtl_ss_apply_deferred_locked();
+    g_ss_publish_active = 0;
+    g_ss_publishing--;
+    pthread_cond_signal(&g_ss_publish_cv);
+    pthread_mutex_unlock(&g_ss_lock);
+    if (clear_tickets) phx_ss_clear_submits();
+    if (deferred_client) phx_ss_adopt_process_client((phx_ss_client *)deferred_client);
+    return rc;
 }
 
-/* Legacy publish path: retain the exact-generation lookup for old callers/offline tests. A producer that has the
- * submit receipt must use nvmtl_ss_publish_receipt() instead, which also verifies the connection identity. */
+/* Legacy publish path: retain the exact-generation lookup for old callers/offline tests. The producer path must use
+ * nvmtl_ss_publish_receipt() so it also names the submitting connection and registration epoch. */
 static int nvmtl_surf_share_publish_at(uint32_t surfaceID, uint32_t plane, uint32_t generation, uint64_t *seqOut)
 {
+    if (seqOut) *seqOut = 0;
     if (!surfaceID || plane != 0 || !nvmtl_surf_share_on()) return -1;
     const uint64_t seq = generation
         ? phx_ss_submit_for_surface_generation(surfaceID, plane, generation)
         : phx_ss_last_submit_for_surface(surfaceID, plane, NULL);
-    return nvmtl_surf_share_publish_seq(surfaceID, plane, seq, seqOut);
+    if (!seq) return -1;
+    pthread_mutex_lock(&g_ss_lock);
+    return nvmtl_surf_share_publish_locked(surfaceID, plane, seq, NULL, seqOut);
 }
 
 int nvmtl_ss_publish_receipt(const nvmtl_ss_publish_receipt_t *receipt, uint64_t *seqOut)
 {
     if (seqOut) *seqOut = 0;
-    if (!receipt || !receipt->connection || !receipt->seq || !receipt->surfaceID || !receipt->generation ||
-        receipt->plane != 0 || !nvmtl_surf_share_on())
+    if (!receipt || !receipt->connection || !receipt->epoch || !receipt->seq || !receipt->surfaceID ||
+        !receipt->generation || receipt->plane != 0 || !nvmtl_surf_share_on())
         return -1;
-    /* Connection identity is part of the receipt. A receipt captured before a close/re-registration must never
-     * be used through the new connection, even if the kernel happens to reuse the io_connect_t name. */
-    if (nvmtl_ss_connection() != receipt->connection) return -1;
-    /* The ticket for this exact sequence must still be recorded for the same backing. A second ticket for the
-     * same generation is not a substitute for the caller's receipt: generate 4 must not publish ticket 5. */
-    if (!phx_ss_submit_recorded(receipt->seq, receipt->surfaceID, receipt->plane, receipt->generation))
-        return -1;
-    return nvmtl_surf_share_publish_seq(receipt->surfaceID, receipt->plane, receipt->seq, seqOut);
+    pthread_mutex_lock(&g_ss_lock);
+    return nvmtl_surf_share_publish_locked(receipt->surfaceID, receipt->plane, receipt->seq, receipt, seqOut);
 }
 
 int nvmtl_surf_share_publish(uint32_t surfaceID, uint64_t *seqOut)

@@ -28,6 +28,7 @@ void nvmtl_ss_provider_note_submit_for(uint64_t seq, uint32_t surfaceID, uint32_
  * tickets are scoped to the io_connect_t that made them. */
 typedef struct {
     uint64_t connection;
+    uint64_t epoch;
     uint64_t seq;
     uint32_t surfaceID, plane, generation;
 } nvmtl_ss_publish_receipt_t;
@@ -42,6 +43,22 @@ int nvmtl_ss_note_submit_transaction(uint64_t seq, uint32_t surfaceID, uint32_t 
  * the same seq before COMPOSITE. No newest-ticket lookup; a stale or closed-connection receipt is refused. Returns
  * 0 only after the kernel ACKed ARM and COMPOSITE for that exact receipt. */
 int nvmtl_ss_publish_receipt(const nvmtl_ss_publish_receipt_t *receipt, uint64_t *seqOut);
+/* Registration epoch, paired with nvmtl_ss_connection(): both identity and epoch are required to prove a receipt
+ * belongs to the live registration rather than an earlier connection with the same io_connect_t number. */
+uint64_t nvmtl_ss_epoch(void);
+/* Offline test hooks only: invoked while g_ss_lock is held at the two publication boundaries. Production leaves
+ * both null. They let a fixture switch the borrowed client/registry exactly between validation and ARM, and
+ * between ARM and COMPOSITE, without dereferencing a user pointer as a Mach port. */
+extern void (*nvmtl_ss_test_after_validate)(uint64_t connection);
+extern void (*nvmtl_ss_test_after_arm)(uint64_t connection);
+/* Offline seam for a reentrant boundary hook: adopt an already-resolved client without calling back into the
+ * process registry while the publication gate is held. Production never uses it. */
+struct phx_ss_client;
+void *nvmtl_ss_provider_adopt_client(struct phx_ss_client *c, uint64_t connection, int *capable_out);
+/* Hook-safe clear for the offline boundary fixture: assumes the publication gate lock is already held. */
+void nvmtl_ss_provider_clear_for_test(uint64_t connection);
+/* Hook-safe adopt for the offline boundary fixture: assumes the publication gate lock is already held. */
+void *nvmtl_ss_provider_adopt_client_for_test(struct phx_ss_client *c, uint64_t connection, int *capable_out);
 
 /* Legacy publish path: looks up a ticket by exact generation in the process ring. Kept for old callers and tests;
  * the production frame path must use nvmtl_ss_publish_receipt() so it also names the submitting connection. */
