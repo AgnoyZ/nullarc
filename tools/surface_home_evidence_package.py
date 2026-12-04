@@ -41,8 +41,8 @@ OLD_ACCEL_UUID = "8632A2AB-2500-3241-876B-F95D46515B15"
 PREV_ACCEL_SHA = "2ac3b5724aaead232c3a613ec394ba7baeef742e980edc2bb0d47f2b93857022"
 PREV_ACCEL_UUID = "90644331-2EA0-3011-9F06-029C7C731D86"
 
-NEW_ACCEL_SHA = "f7830491836b6a5d98abe09f71e204e83b844cb69abff714ae4269c187ec4049"
-NEW_ACCEL_UUID = "F356E0BE-D317-3C07-9EF2-1642AA96E900"
+NEW_ACCEL_SHA = "3c6c73066d76429e9fe285adc476933ca3465a8e559cad7d3b22a8bbab3e89d6"
+NEW_ACCEL_UUID = "F0192E61-008C-380D-A220-B7C25391B11B"
 
 BRINGUP_SHA = "6fe4192311a5b58810b6449f893dde9aa3751ca8b8f3a6ea4f6e43f160b439d9"
 BRINGUP_UUID = "74942C6A-2DB9-35AD-88B1-A9D2A13D9AB1"
@@ -150,33 +150,49 @@ def verify_frozen(package):
             raise RuntimeError("FROZEN mismatch in %s: %s" % (package, rel))
 
 
-def preserve_previous_package():
-    """Move the prior sealed diagnostic aside before WORK is replaced.
+def preserve_previous_packages():
+    """Keep every prior sealed work product before WORK is replaced.
 
-    Refuses to delete a same-named work product that is not the pinned
-    2ac3b572 package, so an unrelated build cannot be destroyed by accident.
+    The immediately prior WORK is copied to
+    build/surface-home-evidence-<sha12> (or verified there if an earlier build
+    already preserved it) whenever it is not the 2ac3b572 control.  The
+    2ac3b572 package stays at PREV_WORK and is returned so its candidate can be
+    copied into controls/.  Nothing is deleted: a same-named work product is
+    preserved before the new build replaces the WORK path.
     """
-    source = None
+    work_sha = None
+    preserved_work = None
     if WORK.exists():
         manifest_path = WORK / "manifest.json"
         if not manifest_path.is_file():
             raise RuntimeError("refusing to replace %s: no manifest.json" % WORK)
-        m = json.loads(manifest_path.read_text())
-        if m.get("candidate", {}).get("executable_sha256") != PREV_ACCEL_SHA:
-            raise RuntimeError("refusing to replace %s: it is not the pinned 2ac3b572 package" % WORK)
         verify_frozen(WORK)
-        source = WORK
+        m = json.loads(manifest_path.read_text())
+        work_sha = m.get("candidate", {}).get("executable_sha256", "")
+        if not work_sha:
+            raise RuntimeError("refusing to replace %s: no candidate identity" % WORK)
+        if work_sha != PREV_ACCEL_SHA:
+            dest = ROOT / "build" / ("surface-home-evidence-" + work_sha[:12])
+            if dest.exists():
+                verify_frozen(dest)
+                dm = json.loads((dest / "manifest.json").read_text())
+                if dm.get("candidate", {}).get("executable_sha256") != work_sha:
+                    raise RuntimeError("preserved work product drifted: " + str(dest))
+            else:
+                shutil.copytree(WORK, dest, symlinks=False)
+                verify_frozen(dest)
+            preserved_work = dest
     if PREV_WORK.exists():
         verify_frozen(PREV_WORK)
         m = json.loads((PREV_WORK / "manifest.json").read_text())
         if m.get("candidate", {}).get("executable_sha256") != PREV_ACCEL_SHA:
             raise RuntimeError("preserved package drifted: " + str(PREV_WORK))
-        return PREV_WORK
-    if source is None:
-        return None
-    shutil.copytree(source, PREV_WORK, symlinks=False)
-    verify_frozen(PREV_WORK)
-    return PREV_WORK
+        return PREV_WORK, preserved_work
+    if WORK.exists() and work_sha == PREV_ACCEL_SHA:
+        shutil.copytree(WORK, PREV_WORK, symlinks=False)
+        verify_frozen(PREV_WORK)
+        return PREV_WORK, preserved_work
+    return None, preserved_work
 
 
 def check_old_controls_unchanged():
@@ -213,7 +229,9 @@ build/phx30.  The old PhxAccel 9fc92152/8632A2AB, PhxBringup
 and as byte-identical copies under controls/ for an independent recovery.
 The prior 2ac3b572 diagnostic package is preserved at
 build/surface-home-evidence-2ac3b572 and its candidate is copied to
-controls/{prev_control}.
+controls/{prev_control}.  Any other earlier diagnostic work product is
+preserved, sealed and unchanged, under
+build/surface-home-evidence-<sha12> before this path is replaced.
 
 Candidate identity
 ------------------
@@ -343,7 +361,7 @@ def build(args):
         raise SystemExit("MacKernelSDK not found at %s; pass --mksdk" % sdk)
     commit = args.commit or git("rev-parse", "HEAD").strip()
     old_identity = check_old_controls_unchanged()
-    previous = preserve_previous_package()
+    previous, preserved_work = preserve_previous_packages()
 
     if WORK.exists():
         shutil.rmtree(WORK)
@@ -415,6 +433,7 @@ def build(args):
             "sdk_path": str(sdk),
             "old_package": str(OLD_PACKAGE),
             "previous_package": str(previous) if previous is not None else None,
+            "previous_work_package": str(preserved_work) if preserved_work is not None else None,
             "previous_candidate": {
                 "sha256": PREV_ACCEL_SHA,
                 "uuid": PREV_ACCEL_UUID,

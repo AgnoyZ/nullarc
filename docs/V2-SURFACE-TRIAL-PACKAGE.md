@@ -68,16 +68,18 @@ state, proof source and the observation; an ordinary platform HOME from the
 next copy, a sleep HOME, a fault, a refusal or an earlier presentation can
 advance the diagnostic attempt counters but can never overwrite the request.
 A repeated write of 0 re-reads the retained HOME address and proves that new
-request from actual readback; re-enable, instance reset and power transitions
-that can re-arm invalidate it.
+request from actual readback; only an explicit disable write can create that
+retained address, so a sleep, fault, refusal or ordinary platform HOME cannot
+donate its teardown to a later request. Re-enable, instance reset and power
+transitions that can re-arm invalidate it.
 
 | item | value |
 |---|---|
-| executable SHA-256 | `f7830491836b6a5d98abe09f71e204e83b844cb69abff714ae4269c187ec4049` |
-| UUID | `F356E0BE-D317-3C07-9EF2-1642AA96E900` |
+| executable SHA-256 | `3c6c73066d76429e9fe285adc476933ca3465a8e559cad7d3b22a8bbab3e89d6` |
+| UUID | `F0192E61-008C-380D-A220-B7C25391B11B` |
 | Info.plist | `CFBundleVersion` 0.3 |
-| source commit | the commit that adds the request/order fix; the package records it |
-| prior package | `build/surface-home-evidence-2ac3b572` (`2ac3b572`/`90644331`) preserved, with `controls/PhxAccel-2ac3b572.kext` |
+| source commit | `2bd919f` (request-scoped ordering plus explicit-only HOME retention; the package records the full hash) |
+| prior package | `build/surface-home-evidence-2ac3b572` (`2ac3b572`/`90644331`) preserved, with `controls/PhxAccel-2ac3b572.kext`; the immediately prior `f7830491`/`F356E0BE` package is preserved at `build/surface-home-evidence-f7830491836b` |
 | patch | `phxaccel-home-diagnostic.patch` in the package |
 | import delta | only `_sysctl_handle_opaque` (exported by the live BootKernelExtensions.kc) |
 | package | `build/surface-home-evidence/`, read back with `python3 -B tools/surface_home_evidence_package.py --verify-only` |
@@ -394,7 +396,7 @@ No live change. Packages, hashes, verify-only and drills only.
 ### Phase 2 — internal-display zero-copy (separate, after phase 1)
 
 Requires the **HOME-evidence diagnostic** PhxAccel candidate
-(`f7830491...`/`F356E0BE...`) loaded and `debug.phxfb_zc_home_snapshot`
+(`3c6c7306...`/`F0192E61...`) loaded and `debug.phxfb_zc_home_snapshot`
 present. The currently installed `c34ea49f` bundle is neither, so this phase
 first needs an authorized EFI/AuxKC stage and reboot (full EFI backup); it
 cannot run from the userspace package alone. Do not enable this phase with the
