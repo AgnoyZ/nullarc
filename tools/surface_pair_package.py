@@ -43,6 +43,17 @@ CANDIDATE_COMMIT = "1d66df7ecb9b0014604c23b68f600716ab17131e"
 ROLLBACK_COMMIT = "e826c41fda12903ece12f39ca978fec284e74f13"
 BASELINE_COMMIT = "973673ec827b10af2ad2cc09daf9e550453c6041"
 
+# Kernel companions that carry the two switches this trial documents.  They are
+# built from the same tree as the userspace pair (the surface-share commits did
+# not touch src/phxbringup or src/phxaccel) and are byte-identical to the
+# build36 pins.
+KERNEL_COMMIT = "5c19f41"
+SDK_COMMIT = "3f750085caa17ec3a7880f11c11bf4f48cd6a164"
+BRINGUP_SHA = "6fe4192311a5b58810b6449f893dde9aa3751ca8b8f3a6ea4f6e43f160b439d9"
+BRINGUP_UUID = "74942C6A-2DB9-35AD-88B1-A9D2A13D9AB1"
+ACCEL_SHA = "9fc92152a40c21a29ef240a4f40a260c07f01f491127d1642af647697a9d1f6d"
+ACCEL_UUID = "8632A2AB-2500-3241-876B-F95D46515B15"
+
 CANDIDATE_NVMTL_SHA = "adea6fe9d31b1821ea063182210ec461508e3935b16254c85ee42ed60c47d2bc"
 ROLLBACK_NVMTL_SHA = "0daad8d08fc3117feafcac75e8a4aabde1e9b7f0139dc4888532f6fdcf773cf2"
 BASELINE_NVMTL_SHA = "4b5370755e27932c3e52388f03caa4f6fab8dd3ad537089381f1ffca0563566e"
@@ -61,9 +72,26 @@ REPO_PATCHES = ["0008-radv-darwin-surface-share-provider.patch",
                 "0010-radv-darwin-token-nominate-result.patch"]
 
 SWITCHES = {
-    "trial_on": "NVMTL_PHX_SURFSHARE=1 in the launching environment or /Library/GPUBundles/nvmtl/nvrm610.conf",
-    "trial_off": "unset the knob (default); a running process keeps its current path until relaunched",
+    "userspace": {
+        "NVMTL_PHX_SURFSHARE": "1 selects the nominated host import; unset/default keeps the copy/mark path",
+        "scope": "environment of the launched application, or the inode-preserving nvrm610.conf line the stage tool adds",
+    },
     "kernel_gates": {"debug.phx_surfshare": 0, "debug.phxfb_zerocopy": 0, "debug.phxfb_hwcursor": 0},
+    "phases": [
+        {"phase": "0", "name": "offline", "state": "no live change; packages, hashes and drills only"},
+        {"phase": "1", "name": "share only",
+         "requires": ["PhxBringup v2 build36 selector 23 loaded", "debug.phx_surfshare=1 (authorized sysctl)",
+                      "NVMTL_PHX_SURFSHARE=1 (stage tool)"],
+         "keep_off": ["debug.phxfb_zerocopy=0"],
+         "accept": "two-process pixel readback on one shared backing"},
+        {"phase": "2", "name": "internal-display zero-copy",
+         "requires": ["phase 1 accepted", "pinned PhxAccel candidate loaded", "debug.phxfb_zerocopy=1 (authorized sysctl)"],
+         "accept": "same-load head 0 latch counters and zero CPU scanout copies in the direct-scan window; HOME picture normal"},
+        {"phase": "3", "name": "disable / copy-present",
+         "actions": ["trial-stage.sh recover", "debug.phxfb_zerocopy=0", "debug.phx_surfshare=0",
+                     "relaunch the app (WindowServer separately)"],
+         "accept": "byte-identical live files restored, conf inode preserved, CPU copy path visible"},
+    ],
     "unchanged": ["kernel ABI", "provider ABI v2", "EFI", "AuxKC", "NVRAM", "sysctl values", "WindowServer"],
 }
 
@@ -97,6 +125,18 @@ def extract(commit, destination):
         raise RuntimeError(f"git archive {commit} failed")
 
 
+def extract_paths(commit, destination, *paths):
+    if destination.exists():
+        shutil.rmtree(destination)
+    destination.mkdir(parents=True)
+    archive = subprocess.Popen(["git", "-C", str(ROOT), "archive", commit, *paths],
+                               stdout=subprocess.PIPE)
+    subprocess.run(["tar", "-x", "-C", str(destination)], stdin=archive.stdout, check=True)
+    archive.wait()
+    if archive.returncode:
+        raise RuntimeError(f"git archive {commit} {' '.join(paths)} failed")
+
+
 def build_nvmtl(commit, vulkan_headers):
     tree = SCRATCH / f"nvmtl-{commit[:7]}"
     extract(commit, tree)
@@ -117,6 +157,13 @@ def uuid_of(path):
         if line.startswith("UUID: "):
             return line.split()[1]
     return None
+
+
+def binary(kext):
+    return Path(kext) / "Contents/MacOS" / Path(kext).stem
+
+
+uuid = uuid_of
 
 
 def exports(path):
@@ -175,87 +222,133 @@ def pair_entry(commit, nvmtl_path, nvmtl_sha, mesa_path, mesa_sha, mesa_inputs, 
     }
 
 
-def write_trial_scripts():
-    stage = WORK / "trial-stage.sh"
-    text = '''#!/bin/sh
-# Trial staging for the selector-23 NVMTL/Mesa pair. NOT RUN by the package build.
-# Requires root and explicit authorization; every touched file is backed up first.
-#   ./trial-stage.sh status
-#   ./trial-stage.sh stage   [--gpubundles|--phxgpu|--both]
-#   ./trial-stage.sh recover [--gpubundles|--phxgpu|--both] [BACKUP_DIR]
+def write_stage_tool():
+    """Deliver the audited stage/recover program and a thin wrapper that runs it."""
+    program = WORK / "trial_stage.py"
+    shutil.copy2(ROOT / "tools" / "surface_trial_stage.py", program)
+    wrapper = WORK / "trial-stage.sh"
+    wrapper.write_text("""#!/bin/sh
+# Stage/recover the frozen selector-23 NVMTL/Mesa pair.  NOT RUN by the package build.
+# The program preflights every live target, freezes bytes/metadata/backups,
+# signs in an isolated directory and installs only by atomic single-file
+# replacement; all live writes stop at the first failure and roll back.
+#   ./trial-stage.sh status  [--gpubundles|--phxgpu|--both]
+#   ./trial-stage.sh stage   [--gpubundles|--phxgpu|--both] [--backup DIR]
+#   ./trial-stage.sh recover [--backup DIR]
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
-WHAT=${1:-status}; shift || true
-TARGET=${1:---gpubundles}
-case $TARGET in --gpubundles|--phxgpu|--both) ;; *) echo "bad target $TARGET" >&2; exit 2;; esac
-TS=$(date +%Y%m%d-%H%M%S)
-BK=${3:-/Users/Shared/gpu/backup/surface-pair-$TS}
-GB_BUNDLE=/Library/GPUBundles/NVMTLDriver.bundle
-GB_DYLIB=/Library/GPUBundles/nvmtl/libvulkan_radeon.dylib
-GB_CONF=/Library/GPUBundles/nvmtl/nvrm610.conf
-PG=/System/Library/CoreServices/CoreTypes.bundle/Contents/Library/PhxGPU
-PG_BUNDLE=$PG/NVMTLDriver.bundle
-PG_DYLIB=$PG/nvmtl/libvulkan_radeon.dylib
-PG_CONF=$PG/nvmtl/nvrm610.conf
-want_gb=0; want_pg=0
-if [ "$TARGET" = --gpubundles ] || [ "$TARGET" = --both ]; then want_gb=1; fi
-if [ "$TARGET" = --phxgpu ] || [ "$TARGET" = --both ]; then want_pg=1; fi
-sha() { shasum -a 256 "$1" | cut -d' ' -f1; }
-check() { [ "$(sha "$1")" = "$2" ] || { echo "hash mismatch: $1" >&2; exit 1; }; }
-set_knob() { # file, 1 add, 0 remove
-  f=$1
-  if [ ! -f "$f" ]; then : > "$f"; fi
-  grep -v '^NVMTL_PHX_SURFSHARE=' "$f" > "$f.tmp" || true
-  if [ "$2" = 1 ]; then echo 'NVMTL_PHX_SURFSHARE=1' >> "$f.tmp"; fi
-  mv "$f.tmp" "$f"; chmod 644 "$f"
-}
-install_into() { # bundle, dylib, conf, tag
-  b=$1; d=$2; c=$3; t=$4
-  cp -a "$b" "$BK/$t-NVMTLDriver.bundle"
-  cp -a "$d" "$BK/$t-libvulkan_radeon.dylib"
-  if [ -f "$c" ]; then cp -a "$c" "$BK/$t-nvrm610.conf"; fi
-  cp "$HERE/pairs/1d66df7/NVMTLDriver.new" "$b/Contents/MacOS/NVMTLDriver"
-  cp "$HERE/pairs/1d66df7/libvulkan_radeon.dylib" "$d"
-  codesign --force --sign - "$b" "$d" >/dev/null 2>&1 || true
-  set_knob "$c" 1
-}
-restore_from() { # bundle, dylib, conf, tag
-  b=$1; d=$2; c=$3; t=$4
-  if [ -d "$BK/$t-NVMTLDriver.bundle" ]; then rm -rf "$b"; ditto "$BK/$t-NVMTLDriver.bundle" "$b"; fi
-  if [ -f "$BK/$t-libvulkan_radeon.dylib" ]; then cp -a "$BK/$t-libvulkan_radeon.dylib" "$d"; fi
-  if [ -f "$BK/$t-nvrm610.conf" ]; then cp -a "$BK/$t-nvrm610.conf" "$c"; else set_knob "$c" 0; fi
-}
-case $WHAT in
-status)
-  echo "package candidate NVMTL __NVMTL_SHA__"
-  echo "package candidate Mesa  __MESA_SHA__"
-  for p in "$GB_BUNDLE/Contents/MacOS/NVMTLDriver" "$PG_BUNDLE/Contents/MacOS/NVMTLDriver" "$GB_DYLIB" "$PG_DYLIB"; do
-    if [ -e "$p" ]; then echo "installed $p $(sha "$p")"; else echo "absent    $p"; fi
-  done
-  ;;
-stage)
-  if [ "$(id -u)" != 0 ]; then echo "stage needs root" >&2; exit 1; fi
-  check "$HERE/pairs/1d66df7/NVMTLDriver.new" __NVMTL_SHA__
-  check "$HERE/pairs/1d66df7/libvulkan_radeon.dylib" __MESA_SHA__
-  mkdir -p "$BK"
-  if [ $want_gb = 1 ]; then install_into "$GB_BUNDLE" "$GB_DYLIB" "$GB_CONF" gpubundles; fi
-  if [ $want_pg = 1 ]; then install_into "$PG_BUNDLE" "$PG_DYLIB" "$PG_CONF" phxgpu; fi
-  echo "staged; backup $BK. Relaunch the app (WindowServer needs its own restart) before checking."
-  ;;
-recover)
-  if [ "$(id -u)" != 0 ]; then echo "recover needs root" >&2; exit 1; fi
-  if [ ! -d "$BK" ]; then echo "backup not found: $BK" >&2; exit 1; fi
-  if [ $want_gb = 1 ]; then restore_from "$GB_BUNDLE" "$GB_DYLIB" "$GB_CONF" gpubundles; fi
-  if [ $want_pg = 1 ]; then restore_from "$PG_BUNDLE" "$PG_DYLIB" "$PG_CONF" phxgpu; fi
-  echo "recovered from $BK; relaunch the app before accepting copy-present."
-  ;;
-*) echo "usage: $0 status|stage|recover [--gpubundles|--phxgpu|--both] [backup]" >&2; exit 2;;
-esac
-'''
-    text = text.replace("__NVMTL_SHA__", CANDIDATE_NVMTL_SHA).replace("__MESA_SHA__", CANDIDATE_MESA_SHA)
-    stage.write_text(text)
-    stage.chmod(0o755)
-    return "trial-stage.sh"
+exec /usr/bin/python3 "$HERE/trial_stage.py" --package "$HERE" "$@"
+""")
+    wrapper.chmod(0o755)
+    return {
+        "wrapper": "trial-stage.sh",
+        "program": "trial_stage.py",
+        "sha256": {"trial-stage.sh": sha(wrapper), "trial_stage.py": sha(program)},
+        "interface": ["status", "stage", "recover"],
+        "test": "tests/test_surface_trial_stage.py",
+        "safety": [
+            "preflight resolves every live target and refuses an unproven identity or permission",
+            "all targets and metadata (mode/owner/flags/times/xattrs) and the original conf bytes are frozen first",
+            "signs the bundle and dylib in a private staging directory, then codesign --verify --deep --strict",
+            "live binaries are replaced only by a new file in the same directory and os.replace",
+            "NVMTLDriver.bundle keeps its directory/Info.plist/nested libraries; only the executable and CodeResources",
+            "nvrm610.conf is rewritten in place to keep its inode and both hard links",
+            "any failure after the first write rolls back every written target and verifies the original hashes",
+            "recover verifies every backup before writing; a bad backup refuses the whole recovery",
+        ],
+    }
+
+
+def build_kernel_candidates(sdk):
+    bringup_tree = SCRATCH / "kernel-bringup"
+    extract_paths(KERNEL_COMMIT, bringup_tree, "src/phxbringup", "src/amd")
+    run(["sh", str(bringup_tree / "src/phxbringup/v2/build.sh"), str(sdk)])
+    bringup = bringup_tree / "src/phxbringup/build/v2-private/PhxBringup.kext"
+
+    accel_tree = SCRATCH / "kernel-accel"
+    extract_paths(KERNEL_COMMIT, accel_tree, "src/phxaccel", "src/phxbringup/PhxTelemetry.h")
+    run(["sh", str(accel_tree / "src/phxaccel/build.sh"), str(sdk)])
+    accel = accel_tree / "src/phxaccel/build/PhxAccel.kext"
+
+    records = {}
+    for name, kext, want_sha, want_uuid, identifier in (
+            ("PhxBringup", bringup, BRINGUP_SHA, BRINGUP_UUID, "org.drip.PhxBringup"),
+            ("PhxAccel", accel, ACCEL_SHA, ACCEL_UUID, "com.luuumi.PhxAccel")):
+        exe = binary(kext)
+        got_sha, got_uuid = sha(exe), uuid(exe)
+        if got_sha != want_sha or got_uuid != want_uuid:
+            raise RuntimeError(f"{name} kernel candidate drifted: {got_sha} {got_uuid}")
+        run(["codesign", "--verify", "--deep", "--strict", str(kext)])
+        plist = kext / "Contents/Info.plist"
+        got_id = run(["/usr/libexec/PlistBuddy", "-c", "Print :CFBundleIdentifier", str(plist)]).strip()
+        if got_id != identifier:
+            raise RuntimeError(f"{name} identifier drifted: {got_id}")
+        dest = WORK / "kernel" / kext.name
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(kext, dest)
+        files = {str(p.relative_to(dest)): sha(p) for p in sorted(dest.rglob("*")) if p.is_file()}
+        records[name] = {
+            "kext": str(dest.relative_to(WORK)),
+            "executable": str(Path("Contents/MacOS") / Path(kext).stem),
+            "executable_sha256": got_sha,
+            "uuid": got_uuid,
+            "identifier": got_id,
+            "codesign": "codesign --verify --deep --strict OK",
+            "files": files,
+            "built_from": KERNEL_COMMIT,
+            "sdk_commit": SDK_COMMIT,
+            "paths": ["src/phxbringup", "src/amd"] if name == "PhxBringup"
+                     else ["src/phxaccel", "src/phxbringup/PhxTelemetry.h"],
+        }
+    records["PhxBringup"].update({
+        "build": 36, "stage": "V2", "abi": "1.12 (0xC0001)",
+        "selector_23": "export/import/release + arm/ready/present/cancel",
+        "gates": {"debug.phx_surfshare": 0},
+        "gate_note": "selector-23 mutating ops are refused while debug.phx_surfshare is 0; "
+                     "the table registers lazily from the first user client",
+    })
+    records["PhxAccel"].update({
+        "gates": {"debug.phxfb_zerocopy": 0},
+        "gate_note": "direct-scan DCN VMID flat-page-table is opt-in; 0 returns HOME and uses the CPU copy path",
+    })
+    return records
+
+
+def observe_live():
+    """Read-only snapshot of the live identities and switch visibility; never writes."""
+    def text(argv):
+        result = subprocess.run(argv, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        return result.stdout.strip() if result.returncode == 0 else None
+
+    obs = {"observed_on": "2026-12-04", "method": "read-only kextstat/ioreg/sysctl/shasum/dwarfdump",
+           "note": "observations, not package pins; the live userspace binaries are not shipped",
+           "live_kexts": None, "phxbringup": None, "phxaccel_bundle": None,
+           "userspace": {}, "gates": {}}
+    kexts = text(["/usr/sbin/kextstat"])
+    if kexts:
+        obs["live_kexts"] = [line for line in kexts.splitlines()
+                             if "PhxBringup" in line or "PhxAccel" in line]
+    ioreg = text(["/usr/sbin/ioreg", "-l", "-n", "PhxBringup", "-r"])
+    if ioreg:
+        obs["phxbringup"] = [line.strip() for line in ioreg.splitlines()
+                             if any(key in line for key in ('"phx-build"', '"phx-stage"', '"phx-startup"'))]
+    accel = text(["/usr/sbin/ioreg", "-l", "-n", "PhxAccel", "-r"])
+    obs["phxaccel_loaded"] = bool(accel and "PhxAccel" in accel)
+    installed = Path("/Library/Extensions/PhxAccel.kext/Contents/MacOS/PhxAccel")
+    if installed.is_file():
+        obs["phxaccel_bundle"] = {"path": str(installed), "sha256": sha(installed),
+                                  "uuid": uuid(installed)}
+    for rel in ("/Library/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver",
+                "/Library/GPUBundles/nvmtl/libvulkan_radeon.dylib",
+                "/System/Library/CoreServices/CoreTypes.bundle/Contents/Library/"
+                "PhxGPU/nvmtl/libvulkan_radeon.dylib"):
+        path = Path(rel)
+        if path.is_file():
+            obs["userspace"][rel] = {"sha256": sha(path), "uuid": uuid(path)}
+    for name in ("phx_surfshare", "phxfb_zerocopy", "phxfb_hwcursor"):
+        value = text(["/usr/sbin/sysctl", "-n", "debug." + name])
+        obs["gates"]["debug." + name] = value if value is not None else "unknown (OID absent/unregistered)"
+    return obs
 
 
 def write_readme(m):
@@ -267,10 +360,19 @@ def write_readme(m):
     checklist = "\n".join(
         f"  - {c['item']}\n      existing: {c['existing']}\n      pending:  {c['pending']}"
         for c in m["trial_checklist"])
+    missing = "\n".join("  - " + item for item in m["missing_offline"])
+    gates = m["kernel_companions"]
+    phases = "\n".join(
+        "  phase {phase} ({name}): {state}{req}{actions}".format(
+            phase=x["phase"], name=x["name"], state=x.get("state", ""),
+            req=(" requires " + ", ".join(x["requires"])) if x.get("requires") else "",
+            actions=(" actions: " + "; ".join(x["actions"])) if x.get("actions") else "")
+        for x in m["switches"]["phases"])
     readme = f"""selector-23 NVMTL/Mesa trial package (offline, frozen)
 =====================================================
-Nothing here is installed, loaded or rebooted. The stage/recover script is
+Nothing here is installed, loaded or rebooted. The stage/recover tool is
 delivered for the real machine and must only run with explicit authorization.
+All switches are off by default.
 
 Pairs (each side built from its own commit; hashes pinned):
 {line('candidate', p['candidate'])}
@@ -284,16 +386,28 @@ Correction to the earlier receipt: NVMTL 0daad8d0 belongs to e826c41 and pairs
 with Mesa 2cb548dd; the 973673e pair is NVMTL 4b537075 + Mesa 99371297
 (provider only). The rollback for this trial is the e826c41 pair.
 
+Kernel companions built from the same tree with the pinned MacKernelSDK:
+  PhxBringup  {gates['PhxBringup']['executable_sha256']}
+              UUID {gates['PhxBringup']['uuid']}  {gates['PhxBringup']['identifier']}
+              build {gates['PhxBringup']['build']} stage {gates['PhxBringup']['stage']} ABI {gates['PhxBringup']['abi']}
+              selector 23, gate debug.phx_surfshare=0 (default off)
+  PhxAccel    {gates['PhxAccel']['executable_sha256']}
+              UUID {gates['PhxAccel']['uuid']}  {gates['PhxAccel']['identifier']}
+              gate debug.phxfb_zerocopy=0 (default off, CPU copy fallback)
+
+Phased enablement (all off by default; sysctl writes need separate authorization):
+{phases}
+
 Switches:
-  on : {m['switches']['trial_on']}
-  off: {m['switches']['trial_off']}
-  kernel gates stay: {m['switches']['kernel_gates']}
+  userspace: {m['switches']['userspace']['NVMTL_PHX_SURFSHARE']}
+  kernel   : {m['switches']['kernel_gates']}
   unchanged: {', '.join(m['switches']['unchanged'])}
 
 Build inputs:
   Mesa baseline {m['pins']['mesa_baseline_sha256']}
   Patch order: {' -> '.join(m['pins']['mesa_patch_order'])} (hashes in manifest)
   Toolchain: {m['pins']['toolchain']}
+  Kernel: commit {m['pins']['kernel_candidate_commit']}, SDK {m['pins']['kernel_sdk_commit']}
   NVMTL: src/nmplugin/build.sh at each commit with the pinned Vulkan-Headers.
 
 Frozen list: manifest.json + FROZEN.sha256; re-read with
@@ -302,14 +416,19 @@ Frozen list: manifest.json + FROZEN.sha256; re-read with
 Real-machine checklist (evidence vs pending):
 {checklist}
 
-Staging and recovery:
-  ./trial-stage.sh status
-  ./trial-stage.sh stage   --both      # backs up both installs, installs candidate, adds the knob
-  ./trial-stage.sh recover --both <backup-dir>
-Recovery to the current copy-present path: recover restores the byte-identical
-backups and removes NVMTL_PHX_SURFSHARE; relaunch the app (WindowServer
-separately). The production live bundle (UUID D41A9465) is never shipped here;
-the stage backup is its recovery source.
+Staging and recovery (root; the tool preflights everything before writing):
+  ./trial-stage.sh status  --both
+  ./trial-stage.sh stage   --both --backup /path/to/private-backup
+  ./trial-stage.sh recover --backup /path/to/private-backup
+The tool signs in a private staging directory, verifies --deep --strict, and
+replaces live binaries only by atomic new-inode replacement; NVMTLDriver.bundle
+keeps its directory/Info.plist/nested libraries (only the executable and, when
+changed, CodeResources are replaced). nvrm610.conf is rewritten in place so its
+inode and both hard links survive. Any failure rolls back everything written;
+recover verifies every backup before writing and refuses a bad backup.
+
+Missing offline (stated, not silently skipped):
+{missing}
 """
     (WORK / "README.txt").write_text(readme)
 
@@ -340,7 +459,12 @@ def build(args):
                           "mesa b66b7e4b + candidate patches 01..19 + 0008 (provider only)",
                           ["radv_darwin_surf_share_available", "radv_darwin_surf_share_set_provider"])
 
-    script = write_trial_scripts()
+    script = write_stage_tool()
+    sdk = Path(args.mksdk).expanduser().resolve()
+    if not (sdk / "Headers").is_dir() or not (sdk / "Library/x86_64").is_dir():
+        raise SystemExit(f"MacKernelSDK not found at {sdk}; pass --mksdk")
+    kernel = build_kernel_candidates(sdk)
+    live = observe_live() if args.observe_live else None
     patches = patch_records(args.mesa_patches_dir)
     for rec in patches:
         src = (ROOT / "mesa-patches-phoenix-work" / rec["name"]) if rec["source"] == "repo" \
@@ -359,19 +483,30 @@ def build(args):
     }
 
     manifest = {
-        "schema": 1,
+        "schema": 2,
         "generated_by": "tools/surface_pair_package.py",
-        "scope": "offline userspace pair only; nothing installed, loaded, rebooted or written outside build/",
+        "scope": "offline userspace pair and pinned kernel companions; nothing installed, loaded, "
+                 "rebooted or written outside build/",
         "pins": {
             "candidate_commit": CANDIDATE_COMMIT,
             "rollback_commit": ROLLBACK_COMMIT,
             "previous_offline_baseline_commit": BASELINE_COMMIT,
+            "kernel_candidate_commit": KERNEL_COMMIT,
+            "kernel_sdk_commit": SDK_COMMIT,
+            "kernel_build": {
+                "PhxBringup": {"paths": ["src/phxbringup", "src/amd"],
+                               "command": "src/phxbringup/v2/build.sh <MacKernelSDK>"},
+                "PhxAccel": {"paths": ["src/phxaccel", "src/phxbringup/PhxTelemetry.h"],
+                             "command": "src/phxaccel/build.sh <MacKernelSDK>"},
+            },
             "mesa_baseline_sha256": MESA_BASELINE_SHA,
             "mesa_patch_order": ["candidate patches 01..19", "0008", "0009", "0010"],
             "mesa_patches": patches,
             "toolchain": toolchain,
         },
         "switches": SWITCHES,
+        "kernel_companions": kernel,
+        "stage_tool": script,
         "pairs": {
             "candidate": candidate,
             "rollback": rollback,
@@ -382,27 +517,43 @@ def build(args):
                               "copy/mark path; the earlier receipt mislabeled 0daad8d0 (e826c41) as its NVMTL",
             },
         },
+        "live_observation": live,
         "live_copy_present_recovery": {
-            "production_identity_recorded_elsewhere": "live NVMTL bundle UUID D41A9465-5446-3156-916C-C7CC41994EE5 "
-                                                      "(AGENTS.md); no binary shipped in this package",
-            "path": "the production plugin keeps its copy-present path whenever NVMTL_PHX_SURFSHARE is unset, which "
-                    "is the default",
-            "stage_script": script,
-            "recover": "trial-stage.sh recover restores the byte-identical backups taken at stage time and removes "
-                       "the NVMTL_PHX_SURFSHARE line; relaunch the app (WindowServer separately) afterwards",
+            "production_binaries": "the live NVMTL/Mesa binaries are not shipped; the stage-time backup is the "
+                                   "only recovery source for the exact live bytes",
+            "recorded_identity_is_stale": "the UUIDs recorded in AGENTS.md do not match the binaries currently "
+                                          "live on this machine; the stage tool therefore proves the live target "
+                                          "structurally and freezes its actual hash instead of pinning a stale UUID",
+            "path": "the production plugin keeps its copy-present path whenever NVMTL_PHX_SURFSHARE is unset "
+                    "(the default) and both kernel gates are 0",
+            "stage_program": "trial-stage.sh",
+            "recover": "trial-stage.sh recover restores the frozen bytes/metadata (the conf keeps its inode) and "
+                       "removes the NVMTL_PHX_SURFSHARE line; relaunch the app (WindowServer separately) afterwards",
             "never": ["no EFI/AuxKC/NVRAM/sysctl change", "no driver load or reboot by this package"],
         },
+        "missing_offline": [
+            "the live PhxBringup binary is loaded from the boot collection/EFI (not mounted); only its reported "
+            "kextstat UUID and ioreg build/stage are observable, so its bytes and selector-23 ABI cannot be "
+            "verified offline",
+            "the installed /Library/Extensions/PhxAccel.kext is not the pinned candidate and is not loaded, so the "
+            "zero-copy phase needs an authorized EFI/AuxKC stage and reboot before it can run",
+            "debug.phx_surfshare and debug.phxfb_zerocopy are not readable until the lazy sysctl table/client and "
+            "PhxAccel exist; this pass records the OIDs as unknown rather than claiming a value",
+            "the real-machine stage/recover and pixel/latch/copy-counter acceptance are not run in this offline pass",
+        ],
         "verification": {
             "offline_this_pass": [
                 "make test (full)", "test_phx_surf_provider", "test_surf_share_publish", "test_nvmtl_publish",
                 "make test-core", "tests/test_mesa_nominate.cpp", "tests/test_mesa_nominate_patch.py",
-                "tests/test_build34_dcn_render_write.py", "tools/build36_surface_package.py --verify-only",
+                "tests/test_surface_trial_stage.py (isolated stage/recover, hardlink/inode, bad signature, "
+                "bad backup, mid-install rollback, unwritable/wrong-target refusal)",
+                "tools/build36_surface_package.py --verify-only", "surface_pair_package.py --verify-only",
             ],
             "pending_hardware": [
-                "two-process Native RADV/Metal pixel readback on one shared backing",
-                "same-load head 0 latch counters and CPU scanout copy count/time",
-                "NullMoth P0 drop classification",
-                "copy-present after disabling both switches",
+                "phase 1: two-process Native RADV/Metal pixel readback on one shared backing",
+                "phase 2: same-load head 0 latch counters and CPU scanout copy count/time",
+                "phase 2: NullMoth P0 drop classification",
+                "phase 3: copy-present after disabling both switches and recovering the files",
             ],
         },
         "trial_checklist": [
@@ -419,9 +570,9 @@ def build(args):
              "existing": "NullMoth P0 drop rule is documented and unit-tested in the offline classification",
              "pending": "no new P0 drops during the A/B window; none counted from a no-head/dark frame"},
             {"item": "copy-present after disable",
-             "existing": "stage script removes NVMTL_PHX_SURFSHARE; kernel gates default 0; recover restores "
-                         "byte-identical backups",
-             "pending": "after relaunch, picture normal and CPU copy path visibly restored"},
+             "existing": "the stage tool rewrites nvrm610.conf in place (inode preserved) and recover restores the "
+                         "frozen bytes; the kernel gates default 0; the drills prove byte-identical restoration",
+             "pending": "phase 3 on hardware: after relaunch the picture is normal and the CPU copy path is visible"},
         ],
         "files": {},
     }
@@ -437,6 +588,8 @@ def build(args):
     for name in ("candidate", "rollback", "previous_offline_baseline"):
         p = manifest["pairs"][name]
         print(f"  {name:26s} {p['commit'][:7]}  NVMTL {p['nvmtl']['sha256'][:16]}  Mesa {p['mesa']['sha256'][:16]}")
+    for name, info in manifest["kernel_companions"].items():
+        print(f"  kernel {name:19s} {info['executable_sha256'][:16]}  {info['uuid']}")
     shutil.rmtree(SCRATCH, ignore_errors=True)
     print(f"package: {WORK}")
     return 0
@@ -478,6 +631,46 @@ def verify_only():
         path = WORK / "patches" / rec["name"]
         if not path.is_file() or sha(path) != rec["sha256"]:
             problems.append(f"patch {rec['name']} missing or drifted")
+
+    if manifest.get("schema") != 2:
+        problems.append("manifest schema is not 2")
+    for name, want_sha, want_uuid in (("PhxBringup", BRINGUP_SHA, BRINGUP_UUID),
+                                      ("PhxAccel", ACCEL_SHA, ACCEL_UUID)):
+        info = manifest.get("kernel_companions", {}).get(name)
+        if not info:
+            problems.append(f"kernel companion {name} missing")
+            continue
+        if info.get("executable_sha256") != want_sha or info.get("uuid") != want_uuid:
+            problems.append(f"kernel companion {name} pin drift")
+        kext = WORK / info["kext"]
+        exe = kext / info["executable"]
+        if not exe.is_file() or sha(exe) != want_sha:
+            problems.append(f"kernel companion {name} executable missing or drifted")
+        elif subprocess.run(["codesign", "--verify", "--deep", "--strict", str(kext)],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode:
+            problems.append(f"kernel companion {name} signature invalid")
+        for rel, digest in info.get("files", {}).items():
+            path = kext / rel
+            if not path.is_file() or sha(path) != digest:
+                problems.append(f"kernel companion {name} file {rel} missing or drifted")
+    stage = manifest.get("stage_tool", {})
+    for name, digest in stage.get("sha256", {}).items():
+        path = WORK / name
+        if not path.is_file() or sha(path) != digest:
+            problems.append(f"stage tool {name} missing or drifted")
+    wrapper = WORK / stage.get("wrapper", "trial-stage.sh")
+    if not wrapper.is_file() or subprocess.run(["sh", "-n", str(wrapper)],
+                                               stdout=subprocess.DEVNULL,
+                                               stderr=subprocess.DEVNULL).returncode:
+        problems.append("stage wrapper is missing or not valid sh")
+    program = WORK / stage.get("program", "trial_stage.py")
+    if program.is_file():
+        try:
+            compile(program.read_text(), str(program), "exec")
+        except SyntaxError as exc:
+            problems.append(f"stage program does not compile: {exc}")
+    else:
+        problems.append("stage program missing")
     if problems:
         for p in problems:
             print("FAIL " + p)
@@ -496,6 +689,9 @@ def main():
     ap.add_argument("--mesa-baseline")
     ap.add_argument("--mesa-patches-dir")
     ap.add_argument("--vulkan-headers", default=str(Path.home() / "gpu" / "Vulkan-Headers" / "include"))
+    ap.add_argument("--mksdk", default=str(ROOT / "build" / "phx30" / "sdk"))
+    ap.add_argument("--observe-live", action="store_true",
+                    help="read-only snapshot of the live identities/switch visibility into the package")
     args = ap.parse_args()
     if args.verify_only:
         return verify_only()

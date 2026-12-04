@@ -254,6 +254,10 @@ test: $(TESTS)
 	done
 	@echo "All unit tests passed successfully!"
 
+.PHONY: test-surface-pair
+test-surface-pair:
+	python3 -B tests/test_surface_trial_stage.py
+
 fixtures:
 	bash tools/fetch_test_firmware.sh tests/fixtures/phoenix
 
