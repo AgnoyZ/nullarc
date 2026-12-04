@@ -1,9 +1,6 @@
-From: Phoenix RADV Darwin shared-surface provider
-Subject: [PATCH] radv/darwin: opt-in selector-23 shared-surface provider
-
 --- a/src/amd/common/darwin/ac_darwin_kext.h
 +++ b/src/amd/common/darwin/ac_darwin_kext.h
-@@ -99,6 +99,52 @@
+@@ -99,6 +99,55 @@
  struct acd_kext *acd_kext_create(const struct acd_kext_ops *ops, void *ctx);
  void acd_kext_destroy(struct acd_kext *k);
  
@@ -19,14 +16,14 @@ Subject: [PATCH] radv/darwin: opt-in selector-23 shared-surface provider
 + * no pixel path. The version lets a newer plugin and an older dylib (or vice
 + * versa) keep the old path.
 + */
-+#define ACD_SURF_SHARE_PROVIDER_VERSION 1
++#define ACD_SURF_SHARE_PROVIDER_VERSION 2
 +
 +struct acd_surf_share_provider {
 +   uint32_t version;
 +   /* Exports the process's one selector-23 C client over the live IOKit
 +    * connection. Returns non-NULL when the ABI/capability is present, else NULL. */
 +   void *(*adopt_connection)(uint64_t connection, int *capable_out);
-+   void (*clear_registration)(void);
++   void (*clear_registration)(uint64_t connection);
 +   /* One-shot exact-frame transaction: called once per successful targeted submit.
 +    * A zero surfaceID/generation records nothing. */
 +   void (*note_submit_targeted)(uint64_t seq, uint32_t surfaceID, uint32_t plane, uint32_t generation);
@@ -38,10 +35,12 @@ Subject: [PATCH] radv/darwin: opt-in selector-23 shared-surface provider
 + * registration before IOServiceClose. The pointer is published with release
 + * semantics and read with acquire semantics by the snapshotting callers. */
 +const struct acd_surf_share_provider *acd_surf_share_provider(void);
++/* Remember the exact io_connect_t adopted by IOKit for this kext instance. */
++void acd_surf_share_adopt_connection(uint64_t connection);
 +/* One-shot frame identity declared by NVMTL immediately before QueueSubmit. It
 + * is consumed and cleared by the next successful submit on this connection. */
-+void acd_surf_share_declare_target(uint32_t surfaceID, uint32_t plane, uint32_t generation);
-+void acd_surf_share_clear_target(void);
++void acd_surf_share_declare_target(uint64_t connection, uint32_t surfaceID, uint32_t plane, uint32_t generation);
++void acd_surf_share_clear_target(uint64_t connection);
 +/* The declaration is bound to the calling thread and consumed only by the next
 + * successful submit on that SAME thread; another queue/connection's submit on a
 + * different thread cannot inherit the frame identity. */
@@ -51,7 +50,8 @@ Subject: [PATCH] radv/darwin: opt-in selector-23 shared-surface provider
 + * after its own QueueSubmit, on the same thread under its submit mutex. The
 + * provider callback receives the same exact identity it declared. A zero or
 + * failure leaves the caller with no publication evidence. */
-+int acd_surf_share_submit_receipt(uint32_t *surfaceID, uint32_t *plane, uint32_t *generation, uint64_t *seq);
++int acd_surf_share_submit_receipt(uint64_t connection, uint32_t *surfaceID, uint32_t *plane,
++                                  uint32_t *generation, uint64_t *seq);
 +
  /* Backend selection: RADV_DARWIN_MOCK=1 gives the in-process mock, otherwise the
   * IOKit transport (IOServiceOpen of Navi48Bringup, type 'N48N'). Logs one clear
@@ -66,25 +66,37 @@ Subject: [PATCH] radv/darwin: opt-in selector-23 shared-surface provider
  #include <stdio.h>
  #include <stdlib.h>
  #include <string.h>
-@@ -74,6 +75,98 @@
+@@ -73,6 +74,142 @@
+    struct acd_kext_ops ops;
     void *ctx;
  };
- 
++
 +/* One process-wide producer registration, installed by the Metal plugin. No
 + * connection is opened here: the provider borrows the one the IOKit transport
 + * already owns. A stale provider must never outlive the submitter connection.
 + * The one-shot frame target is written by NVMTL before QueueSubmit and consumed
 + * once under the submit lock; no global newest seq is ever treated as a target. */
 +static const struct acd_surf_share_provider *volatile acd_surf_provider;
-+static uint32_t acd_target_ready;
-+static uint32_t acd_target_surface, acd_target_plane, acd_target_generation;
-+static pthread_t acd_target_thread;
-+/* One-shot receipt of the successful submit that consumed the declared target.
-+ * Cleared at every declare/clear/close; never a global newest ticket. The
-+ * submit mutex in the producer serialises declaration, submit and receipt. */
-+static uint32_t acd_receipt_ready;
-+static uint32_t acd_receipt_surface, acd_receipt_plane, acd_receipt_generation;
-+static uint64_t acd_receipt_seq;
++
++/* Target/receipt state is PER CONNECTION. A ticket belongs to the io_connect_t
++ * that submitted it: another connection's close, submit or re-registration must
++ * never consume, publish or clear this connection's one-shot frame identity. */
++#define ACD_SS_CONNECTIONS 8
++struct acd_surf_share_slot {
++   uint64_t connection;
++   uint32_t declared;
++   uint32_t target_surface, target_plane, target_generation;
++   pthread_t target_thread;
++   uint32_t receipt_ready;
++   uint32_t receipt_surface, receipt_plane, receipt_generation;
++   uint64_t receipt_seq;
++   uint32_t submits;   /* successful ACD_SEL_SUBMIT calls since the target was declared */
++   uint32_t failed;    /* a split or failed submit disqualifies this targeted transaction */
++};
++static struct acd_surf_share_slot acd_ss_slots[ACD_SS_CONNECTIONS];
++/* The connection the IOKit transport just adopted; recorded before the kext is created so a targeted submit can
++ * find its slot without a second handle being passed through the DRM layer. */
++static uint64_t acd_ss_adopted_connection;
 +
 +const struct acd_surf_share_provider *
 +acd_surf_share_provider(void)
@@ -99,113 +111,150 @@ Subject: [PATCH] radv/darwin: opt-in selector-23 shared-surface provider
 +}
 +
 +void
-+acd_surf_share_declare_target(uint32_t surfaceID, uint32_t plane, uint32_t generation)
++acd_surf_share_adopt_connection(uint64_t connection)
 +{
-+   __atomic_store_n(&acd_target_surface, surfaceID, __ATOMIC_RELAXED);
-+   __atomic_store_n(&acd_target_plane, plane, __ATOMIC_RELAXED);
-+   __atomic_store_n(&acd_target_generation, generation, __ATOMIC_RELAXED);
-+   acd_target_thread = pthread_self();
-+   __atomic_store_n(&acd_receipt_ready, 0u, __ATOMIC_RELEASE);
-+   __atomic_store_n(&acd_receipt_seq, 0ull, __ATOMIC_RELAXED);
-+   __atomic_store_n(&acd_target_ready, surfaceID && generation ? 1u : 0u, __ATOMIC_RELEASE);
++   acd_ss_adopted_connection = connection;
++}
++
++static struct acd_surf_share_slot *
++acd_surf_share_slot(uint64_t connection, int create)
++{
++   if (!connection) return NULL;
++   for (unsigned i = 0; i < ACD_SS_CONNECTIONS; i++)
++      if (acd_ss_slots[i].connection == connection)
++         return &acd_ss_slots[i];
++   if (!create) return NULL;
++   for (unsigned i = 0; i < ACD_SS_CONNECTIONS; i++) {
++      struct acd_surf_share_slot *s = &acd_ss_slots[i];
++      if (s->connection) continue;
++      memset(s, 0, sizeof(*s));
++      s->connection = connection;
++      return s;
++   }
++   return NULL;
 +}
 +
 +void
-+acd_surf_share_clear_target(void)
++acd_surf_share_declare_target(uint64_t connection, uint32_t surfaceID, uint32_t plane, uint32_t generation)
 +{
-+   __atomic_store_n(&acd_target_ready, 0u, __ATOMIC_RELEASE);
-+   __atomic_store_n(&acd_receipt_ready, 0u, __ATOMIC_RELEASE);
-+   __atomic_store_n(&acd_receipt_seq, 0ull, __ATOMIC_RELAXED);
++   struct acd_surf_share_slot *s = acd_surf_share_slot(connection, 1);
++   if (!s) return;
++   /* Only one producer declares at a time on this connection; the declaration is consumed by exactly the next
++    * successful ACD_SEL_SUBMIT on this same connection and thread. */
++   s->target_surface = surfaceID;
++   s->target_plane = plane;
++   s->target_generation = generation;
++   s->target_thread = pthread_self();
++   s->receipt_ready = 0;
++   s->receipt_seq = 0;
++   s->submits = 0;
++   s->failed = 0;
++   __atomic_store_n(&s->declared, surfaceID && generation ? 1u : 0u, __ATOMIC_RELEASE);
++}
++
++void
++acd_surf_share_clear_target(uint64_t connection)
++{
++   struct acd_surf_share_slot *s = acd_surf_share_slot(connection, 0);
++   if (!s) return;
++   __atomic_store_n(&s->declared, 0u, __ATOMIC_RELEASE);
++   s->receipt_ready = 0;
++   s->receipt_seq = 0;
++   s->submits = 0;
++   s->failed = 1;   /* revocation after the submit invalidates any late receipt */
 +}
 +
 +int
-+acd_surf_share_submit_receipt(uint32_t *surfaceID, uint32_t *plane, uint32_t *generation, uint64_t *seq)
++acd_surf_share_submit_receipt(uint64_t connection, uint32_t *surfaceID, uint32_t *plane, uint32_t *generation,
++                              uint64_t *seq)
 +{
-+   if (!__atomic_exchange_n(&acd_receipt_ready, 0u, __ATOMIC_ACQ_REL))
++   struct acd_surf_share_slot *s = acd_surf_share_slot(connection, 0);
++   if (!s || !__atomic_exchange_n(&s->receipt_ready, 0u, __ATOMIC_ACQ_REL))
 +      return 0;
-+   const uint32_t s = __atomic_load_n(&acd_receipt_surface, __ATOMIC_RELAXED);
-+   const uint32_t p = __atomic_load_n(&acd_receipt_plane, __ATOMIC_RELAXED);
-+   const uint32_t g = __atomic_load_n(&acd_receipt_generation, __ATOMIC_RELAXED);
-+   const uint64_t q = __atomic_load_n(&acd_receipt_seq, __ATOMIC_RELAXED);
-+   if (!s || !g || !q)
-+      return 0;
-+   if (surfaceID) *surfaceID = s;
-+   if (plane) *plane = p;
-+   if (generation) *generation = g;
++   /* Exactly one successful kernel submit and no split/failure may have produced this receipt. */
++   const int valid = s->submits == 1 && !s->failed && s->receipt_surface && s->receipt_generation && s->receipt_seq;
++   const uint32_t sr = s->receipt_surface, pr = s->receipt_plane, gr = s->receipt_generation;
++   const uint64_t q = s->receipt_seq;
++   s->receipt_seq = 0;
++   if (!valid) return 0;
++   if (surfaceID) *surfaceID = sr;
++   if (plane) *plane = pr;
++   if (generation) *generation = gr;
 +   if (seq) *seq = q;
 +   return 1;
 +}
 +
++/* Called after each successful ACD_SEL_SUBMIT. Registration and publication use the same seq from this one kcall. */
 +static void
-+acd_surf_share_note_targeted(uint64_t seq)
++acd_surf_share_note_targeted(uint64_t connection, uint64_t seq)
 +{
 +   const struct acd_surf_share_provider *p = acd_surf_share_provider();
-+   if (!seq || !p || p->version != ACD_SURF_SHARE_PROVIDER_VERSION || !p->note_submit_targeted)
++   struct acd_surf_share_slot *s = acd_surf_share_slot(connection, 0);
++   if (!seq || !s || !p || p->version != ACD_SURF_SHARE_PROVIDER_VERSION || !p->note_submit_targeted)
 +      return;
-+   if (!__atomic_exchange_n(&acd_target_ready, 0u, __ATOMIC_ACQ_REL))
++   if (!__atomic_exchange_n(&s->declared, 0u, __ATOMIC_ACQ_REL))
 +      return;   // a normal submit has no frame target: it is never published
-+   if (!pthread_equal(acd_target_thread, pthread_self()))
-+      return;   // another queue/connection's submit cannot inherit this thread's frame identity
-+   const uint32_t surfaceID = __atomic_load_n(&acd_target_surface, __ATOMIC_RELAXED);
-+   const uint32_t plane = __atomic_load_n(&acd_target_plane, __ATOMIC_RELAXED);
-+   const uint32_t generation = __atomic_load_n(&acd_target_generation, __ATOMIC_RELAXED);
-+   if (!surfaceID || !generation)
++   if (!pthread_equal(s->target_thread, pthread_self()))
++      return;   // another thread/queue's submit cannot inherit this thread's frame identity
++   s->submits++;
++   if (s->submits != 1 || s->failed || s->target_surface == 0 || s->target_generation == 0)
 +      return;
-+   /* Publish the exact ticket to the consumer now, then keep the same identity
-+    * as the one-shot receipt for this QueueSubmit. Both come from the same
-+    * successful kcall; neither is a global newest ticket. */
-+   p->note_submit_targeted(seq, surfaceID, plane, generation);
-+   __atomic_store_n(&acd_receipt_surface, surfaceID, __ATOMIC_RELAXED);
-+   __atomic_store_n(&acd_receipt_plane, plane, __ATOMIC_RELAXED);
-+   __atomic_store_n(&acd_receipt_generation, generation, __ATOMIC_RELAXED);
-+   __atomic_store_n(&acd_receipt_seq, seq, __ATOMIC_RELAXED);
-+   __atomic_store_n(&acd_receipt_ready, 1u, __ATOMIC_RELEASE);
++   p->note_submit_targeted(seq, s->target_surface, s->target_plane, s->target_generation);
++   s->receipt_surface = s->target_surface;
++   s->receipt_plane = s->target_plane;
++   s->receipt_generation = s->target_generation;
++   s->receipt_seq = seq;
++   s->receipt_ready = 1;
 +}
-+
+ 
  /* G6: the service class of the N48N open. A pointer to one of the two string literals below (never to the caller's buffer). */
  static const char *volatile acd_service_class = ACD_SERVICE_PHOENIX;
- 
-@@ -118,6 +211,12 @@
+@@ -118,6 +255,15 @@
  {
     if (!k)
        return;
 +   /* Registration cleanup MUST precede IOServiceClose: after close the borrowed
 +    * connection is gone and any ticket held by the plugin would be stale. */
++   const uint64_t connection = acd_ss_adopted_connection;
++   struct acd_surf_share_slot *s = acd_surf_share_slot(connection, 0);
++   if (s) memset(s, 0, sizeof(*s));
 +   const struct acd_surf_share_provider *p = acd_surf_share_provider();
 +   if (p && p->version == ACD_SURF_SHARE_PROVIDER_VERSION && p->clear_registration)
-+      p->clear_registration();
-+   acd_surf_share_clear_target();
++      p->clear_registration(connection);
++   acd_ss_adopted_connection = 0;
     if (k->ops.close)
        k->ops.close(k->ctx);
     free(k);
-@@ -527,6 +626,10 @@
+@@ -527,6 +673,12 @@
  
     if (plan->n_ibs == 0)
        return -EINVAL;
-+   /* A target may fence exactly ONE kernel submit; a split command buffer has no
-+    * single ticket that proves the whole write set. */
-+   if (plan->n_ibs > N48N_MAX_IBS)
-+      acd_surf_share_clear_target();
++   const uint64_t connection = acd_ss_adopted_connection;
++   struct acd_surf_share_slot *target = acd_surf_share_slot(connection, 0);
++   /* plan->n_ibs only splits ONE acd_kext_submit call. A target fences exactly ONE kernel
++    * ACD_SEL_SUBMIT: a second kcall in this loop, a failed kcall or a zero seq disqualifies it. */
++   if (target && target->declared && plan->n_ibs > N48N_MAX_IBS)
++      target->failed = 1;
  
     for (uint32_t off = 0; off < plan->n_ibs; off += N48N_MAX_IBS) {
        uint32_t n = plan->n_ibs - off;
-@@ -557,7 +660,13 @@
+@@ -557,7 +709,13 @@
        if (nout != 1)
           return -EIO;
        seq = sout[0];
 +      if (seq)
-+         acd_surf_share_note_targeted(seq);
++         acd_surf_share_note_targeted(connection, seq);
++      else if (target)
++         target->failed = 1;
     }
-+   if (!seq) {
-+      /* No kernel submit succeeded: consume nothing and leave no one-shot target behind. */
-+      acd_surf_share_clear_target();
-+   }
++   if (!seq && target)
++      target->failed = 1;   /* no kernel submit succeeded; no one-shot receipt may survive */
     *last_seqno = seq;
     return 0;
  }
 --- a/src/amd/common/darwin/ac_darwin_iokit.c
 +++ b/src/amd/common/darwin/ac_darwin_iokit.c
-@@ -131,6 +131,15 @@
+@@ -131,6 +131,17 @@
     }
     c->conn = conn;
     c->proxy = proxy;
@@ -217,13 +266,15 @@ Subject: [PATCH] radv/darwin: opt-in selector-23 shared-surface provider
 +      int capable = 0;
 +      if (!p->adopt_connection((uint64_t)conn, &capable) || !capable)
 +         fprintf(stderr, "radv-darwin: selector-23 capability absent; shared-surface path off\n");
++      else
++         acd_surf_share_adopt_connection((uint64_t)conn);
 +   }
     const struct acd_kext_ops ops = {
        .call = iokit_call,
        .map = iokit_map,
 --- a/src/amd/vulkan/winsys/amdgpu/radv_darwin_scanout.c
 +++ b/src/amd/vulkan/winsys/amdgpu/radv_darwin_scanout.c
-@@ -66,7 +66,48 @@
+@@ -66,7 +66,49 @@
     return 0;
  }
  
@@ -236,7 +287,7 @@ Subject: [PATCH] radv/darwin: opt-in selector-23 shared-surface provider
 +    * install before the borrowed connection closes. */
 +   acd_surf_share_set_provider(provider);
 +   if (!provider)
-+      acd_surf_share_clear_target();
++      acd_surf_share_clear_target(0);
 +}
 +
  API int
@@ -248,24 +299,25 @@ Subject: [PATCH] radv/darwin: opt-in selector-23 shared-surface provider
 +/* NVMTL declares the exact frame identity immediately before QueueSubmit; the
 + * next successful submit consumes it once. A disabled provider ignores it. */
 +API void
-+radv_darwin_surf_share_declare_target(uint32_t surfaceID, uint32_t plane, uint32_t generation)
++radv_darwin_surf_share_declare_target(uint64_t connection, uint32_t surfaceID, uint32_t plane, uint32_t generation)
 +{
-+   acd_surf_share_declare_target(surfaceID, plane, generation);
++   acd_surf_share_declare_target(connection, surfaceID, plane, generation);
 +}
 +
 +API void
-+radv_darwin_surf_share_clear_target(void)
++radv_darwin_surf_share_clear_target(uint64_t connection)
 +{
-+   acd_surf_share_clear_target();
++   acd_surf_share_clear_target(connection);
 +}
 +
 +/* Exact one-shot receipt of the successful submit that consumed the declared
 + * frame target. NVMTL calls this under its QueueSubmit mutex immediately after
 + * the call; zero means no provable single-target receipt and old path only. */
 +API int
-+radv_darwin_surf_share_submit_receipt(uint32_t *surfaceID, uint32_t *plane, uint32_t *generation, uint64_t *seq)
++radv_darwin_surf_share_submit_receipt(uint64_t connection, uint32_t *surfaceID, uint32_t *plane,
++                                      uint32_t *generation, uint64_t *seq)
 +{
-+   return acd_surf_share_submit_receipt(surfaceID, plane, generation, seq);
++   return acd_surf_share_submit_receipt(connection, surfaceID, plane, generation, seq);
 +}
 +
 +API int
@@ -282,7 +334,7 @@ Subject: [PATCH] radv/darwin: opt-in selector-23 shared-surface provider
  
  #ifdef __cplusplus
  extern "C" {
-@@ -38,6 +39,16 @@
+@@ -38,6 +39,17 @@
                            uint64_t *sout, uint32_t *nsout, void *stout, size_t *stoutsz);
  int radv_darwin_n48n_bo_handle(VkDevice dev, VkDeviceMemory mem, uint32_t *handle);
  
@@ -292,9 +344,10 @@ Subject: [PATCH] radv/darwin: opt-in selector-23 shared-surface provider
 + * connection; no global newest seq or all-bindings broadcast is used. */
 +void radv_darwin_surf_share_set_provider(const struct acd_surf_share_provider *provider);
 +int radv_darwin_surf_share_available(void);
-+void radv_darwin_surf_share_declare_target(uint32_t surfaceID, uint32_t plane, uint32_t generation);
-+void radv_darwin_surf_share_clear_target(void);
-+int radv_darwin_surf_share_submit_receipt(uint32_t *surfaceID, uint32_t *plane, uint32_t *generation, uint64_t *seq);
++void radv_darwin_surf_share_declare_target(uint64_t connection, uint32_t surfaceID, uint32_t plane, uint32_t generation);
++void radv_darwin_surf_share_clear_target(uint64_t connection);
++int radv_darwin_surf_share_submit_receipt(uint64_t connection, uint32_t *surfaceID, uint32_t *plane,
++                                          uint32_t *generation, uint64_t *seq);
 +
  /* G6 (sandboxed applications): choose the IOService the 'N48N' connection is opened on. cls is "Navi48Bringup" (the default: WindowServer, root tools,
   * command-line programs) or "Navi48Accelerator" (the aux kext's IOAccelerator, the only service a sandboxed application's profile lets it open a user client

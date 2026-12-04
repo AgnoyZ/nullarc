@@ -112,7 +112,7 @@ class RenderWrite(unittest.TestCase):
     def test_exact_part_callsite_lifetime(self):
         sources = part.stage(self.inputs)
         vk, events = sources["nvmtl_vk.c"], sources["NVMTLEventSync.m"]
-        begin = function(vk, "int nvmtl_vk_submit_begin_at(nvk_cmdbuf *c, nvmtl_inflight *f, const char *who)\n{")
+        begin = function(vk, "int nvmtl_vk_submit_begin_at(nvk_cmdbuf *c, nvmtl_inflight *f,\n                             uint32_t targetSurfaceID, uint32_t targetPlane, uint32_t targetGeneration,\n                             const char *who)\n{")
         finish = function(vk, "int nvmtl_vk_submit_finish(nvmtl_inflight *f)\n{")
         start = "    const nvmtl_dcn_attachment *attachment = &c->dcn_recording.recorded;"
         self.assertLess(begin.index("pthread_mutex_lock(&nvmtl_submit_mutex)"), begin.index(start))

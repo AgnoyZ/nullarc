@@ -189,20 +189,23 @@ void nvmtl_vk_cmd_dispatch_threads(nvk_cmdbuf *c, nvk_pipeline *p, const uint32_
 void nvmtl_vk_cmd_dispatch_indirect_tg(nvk_cmdbuf *c, nvk_pipeline *p, nvk_buffer *b, size_t off, const uint32_t tg[3]);
 void nvmtl_vk_cmd_end_render(nvk_cmdbuf *c);
 int  nvmtl_vk_submit_wait_at(nvk_cmdbuf *c, const char *who);
-/* The RADV/Darwin winsys declares one exact frame target before QueueSubmit and returns the one-shot receipt after
- * success. Both are called under nvmtl_submit_mutex; a normal submit, a failure, or another connection's submit
- * produces no receipt. `nvmtl_inflight` stays opaque to Objective-C. */
-typedef void (*nvmtl_ss_declare_target_fn)(uint32_t surfaceID, uint32_t plane, uint32_t generation);
-typedef int (*nvmtl_ss_submit_receipt_fn)(uint32_t *surfaceID, uint32_t *plane, uint32_t *generation, uint64_t *seq);
+/* The RADV/Darwin winsys declares one exact frame target immediately before QueueSubmit and returns the one-shot
+ * receipt only after that exact submit succeeds. Declaration, submit, receipt and revocation all happen under
+ * nvmtl_submit_mutex on the borrowed connection; a normal submit, a failed/early-returned submit, or another
+ * connection produces no receipt. `nvmtl_inflight` stays opaque to Objective-C. */
+typedef void (*nvmtl_ss_declare_target_fn)(uint64_t connection, uint32_t surfaceID, uint32_t plane, uint32_t generation);
+typedef void (*nvmtl_ss_clear_target_fn)(uint64_t connection);
+typedef int (*nvmtl_ss_submit_receipt_fn)(uint64_t connection, uint32_t *surfaceID, uint32_t *plane,
+                                          uint32_t *generation, uint64_t *seq);
 extern nvmtl_ss_declare_target_fn nvmtl_ss_declare_target;
+extern nvmtl_ss_clear_target_fn nvmtl_ss_clear_target;
 extern nvmtl_ss_submit_receipt_fn nvmtl_ss_submit_receipt;
+/* The borrowed connection whose submit tickets this process may publish; 0 on the old path. */
+uint64_t nvmtl_ss_connection(void);
 /* Ticket identity for one exact successful submit, copied out of the winsys under the submit mutex. */
 typedef struct { uint32_t surfaceID, plane, generation; uint64_t seq; } nvmtl_ss_receipt;
 typedef struct nvmtl_inflight nvmtl_inflight;
 void nvmtl_ss_inflight_receipt(const nvmtl_inflight *f, nvmtl_ss_receipt *out);
-/* Declare the single exact frame target this command buffer will write. Called before submit; the winsys consumes
- * the declaration under its submit mutex only when this exact QueueSubmit is made. */
-void nvmtl_vk_submit_declare_target(nvk_cmdbuf *c, uint32_t surfaceID, uint32_t plane, uint32_t generation);
 nvmtl_inflight *nvmtl_vk_inflight_new(void);
 void nvmtl_vk_inflight_free(nvmtl_inflight *f);
 int nvmtl_vk_image_reback(nvk_image *i, int to_sysmem, int a8);
@@ -216,9 +219,11 @@ void nvmtl_vk_bindless_rewrite(uint32_t slot, void *view);
 void nvmtl_vk_res2_stats(uint64_t out[5]);
 int nvmtl_vk_buffer_migrate(nvk_buffer *b, int to_sysmem);
 void nvmtl_vk_res3_stats(uint64_t out[6]);
-int  nvmtl_vk_submit_begin_at(nvk_cmdbuf *c, nvmtl_inflight *f, const char *who);
+int  nvmtl_vk_submit_begin_at(nvk_cmdbuf *c, nvmtl_inflight *f,
+                              uint32_t targetSurfaceID, uint32_t targetPlane, uint32_t targetGeneration,
+                              const char *who);
 #define nvmtl_vk_submit_wait(c) nvmtl_vk_submit_wait_at((c), __func__)
-#define nvmtl_vk_submit_begin(c, f) nvmtl_vk_submit_begin_at((c), (f), __func__)
+#define nvmtl_vk_submit_begin(c, f, s, p, g) nvmtl_vk_submit_begin_at((c), (f), (s), (p), (g), __func__)
 int  nvmtl_vk_submit_finish(nvmtl_inflight *f);
 void nvmtl_vk_gsub_nvk_stats(uint64_t *out, unsigned n);
 int nvmtl_vk_pre_open(void);

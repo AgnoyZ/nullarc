@@ -6,9 +6,9 @@ import hashlib
 INPUTS = {
     "NVMTLDevice.m": "e308a4f2fe613cf36a314dc928371b67a1bab243493311515a59300d19408bd0",
     "NVMTLObjects.m": "0456902b2e085ac51aaf93e2ad04a66f965236c47e5a5832226d86a22c78e867",
-    "NVMTLEventSync.m": "c7dd67526a87522e94d092028a7500f53dbf1a8bc508deb82a1d90ffb948253b",
-    "nvmtl_vk.c": "6b01525ec486b8f147ddda652adb85c6a71e8bc115c15bc4a9d915cbdb8957bd",
-    "nvmtl_vk.h": "1107629fd7cf0874d42d63bee8614c7b27ebfa2bb01d9ed533d02ef464a6233a",
+    "NVMTLEventSync.m": "4c0d4ef357faa2edcd3f2fa8160177c84243e8ea3da682d30e8fd7d255b10509",
+    "nvmtl_vk.c": "a6bfcf451bf19cf4919443a952fd4d5c7b650b888c88d00e49ba6f8c16d0d518",
+    "nvmtl_vk.h": "2d0ad4862907926ad99c8f0b60d0e48e66653f39bab6abc614911dc4433309b5",
 }
 
 
@@ -106,7 +106,11 @@ static uint64_t nvmtl_dcn_submit_serial;""")
     replace(vk, "    memset(f, 0, sizeof *f); f->c = c;\n",
             "    memset(f, 0, sizeof *f); f->c = c;\n"
             "    if (c) c->dcn_completed = (nvmtl_dcn_observation){0};\n")
-    replace(vk, "    if (result == VK_SUCCESS && nvmtl_ss_submit_receipt)\n        nvmtl_ss_submit_receipt(&f->ssReceipt.surfaceID, &f->ssReceipt.plane, &f->ssReceipt.generation, &f->ssReceipt.seq);\n    else\n        f->ssReceipt = (nvmtl_ss_receipt){0};\n", "")
+    # The DCN harness compiles only the actual QueueSubmit/DCN observation window; the selector-23 target
+    # declaration/receipt lives outside that window and is stripped with it so the staging stays CPU-only.
+    replace(vk, """    // The target enters with THIS submit call. It is declared only now, after every preparation step has succeeded,\n    // immediately before the final QueueSubmit and under the same mutex that captures the one-shot receipt. Every\n    // exit below revokes it, so a zero kernel submit, preparation failure or QueueSubmit error cannot leak a target\n    // into the next ordinary submit on this thread/connection.\n    const uint64_t connection = nvmtl_ss_connection();\n    const int targeted = connection && nvmtl_ss_declare_target && nvmtl_ss_clear_target && nvmtl_ss_submit_receipt &&\n                         targetSurfaceID && targetGeneration && targetPlane == 0;\n    if (targeted) nvmtl_ss_declare_target(connection, targetSurfaceID, targetPlane, targetGeneration);\n    result = g_state == 1 ? pvkQueueSubmit(g_queue, 1, &si, fence) : VK_ERROR_DEVICE_LOST;\n    if (targeted) {\n        if (result == VK_SUCCESS)\n            nvmtl_ss_submit_receipt(connection, &f->ssReceipt.surfaceID, &f->ssReceipt.plane,\n                                    &f->ssReceipt.generation, &f->ssReceipt.seq);\n        nvmtl_ss_clear_target(connection);\n        if (result != VK_SUCCESS || !f->ssReceipt.seq || f->ssReceipt.surfaceID != targetSurfaceID ||\n            f->ssReceipt.plane != targetPlane || f->ssReceipt.generation != targetGeneration)\n            f->ssReceipt = (nvmtl_ss_receipt){0};\n    }\n    pthread_mutex_unlock(&nvmtl_submit_mutex);\n""",
+            "    result = g_state == 1 ? pvkQueueSubmit(g_queue, 1, &si, fence) : VK_ERROR_DEVICE_LOST;\n"
+            "    pthread_mutex_unlock(&nvmtl_submit_mutex);\n")
     replace(vk, "    result = g_state == 1 ? pvkQueueSubmit(g_queue, 1, &si, fence) : VK_ERROR_DEVICE_LOST;\n",
             """    result = g_state == 1 ? pvkQueueSubmit(g_queue, 1, &si, fence) : VK_ERROR_DEVICE_LOST;
     if (result == VK_SUCCESS && !c->in_rp && !c->encoding_error && !c->skipped)
