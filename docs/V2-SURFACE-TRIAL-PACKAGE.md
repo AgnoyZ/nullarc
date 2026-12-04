@@ -64,7 +64,7 @@ sysctl knob ABI or any default-off path.
 | executable SHA-256 | `2ac3b5724aaead232c3a613ec394ba7baeef742e980edc2bb0d47f2b93857022` |
 | UUID | `90644331-2EA0-3011-9F06-029C7C731D86` |
 | Info.plist | `CFBundleVersion` 0.2 |
-| source commit | the commit that adds `phx_dcn_home.h`, `phx_iop_copy.h` and the `phxfb.cpp` publication |
+| source commit | `3ac7beb` (adds `phx_dcn_home.h`, `phx_iop_copy.h` and the `phxfb.cpp` publication) |
 | patch | `phxaccel-home-diagnostic.patch` in the package |
 | import delta | only `_sysctl_handle_opaque` (exported by the live BootKernelExtensions.kc) |
 | package | `build/surface-home-evidence/`, read back with `python3 -B tools/surface_home_evidence_package.py --verify-only` |
