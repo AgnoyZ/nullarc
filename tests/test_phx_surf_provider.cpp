@@ -19,6 +19,7 @@ extern nvmtl_ss_submit_receipt_fn nvmtl_ss_submit_receipt;
 uint64_t nvmtl_ss_connection(void);
 void *nvmtl_ss_provider_adopt_for_test(uint64_t, int *);
 }
+#include "../src/nmplugin/nvmtl_surf_share.h"
 #include "../src/uapi/phx_surf_share_c.h"
 #include "../src/uapi/phx_surf_share_client.h"
 
@@ -134,20 +135,64 @@ void testProviderLifecycleAndInterleaving() {
     assert(phx_ss_submit_for_surface_generation(kSurfaceA, 0, 2) == seqA);
     assert(nvmtl_ss_publish_frame(kSurfaceA, 0, 3, &out) == 0 && out == seqA2);
 
+    // Regression for the reported order bug: two receipts for the SAME generation. Production now publishes the
+    // caller's exact receipt; a newest-ticket lookup would silently fence ticket 5 when the caller returned 4.
+    const uint64_t earlier = targetedSubmit(gConn, kSurfaceA, 9);
+    const uint64_t later = targetedSubmit(gConn, kSurfaceA, 9);
+    assert(earlier < later);
+    assert(nvmtl_ss_note_submit_transaction(earlier, kSurfaceA, 0, 9));
+    nvmtl_ss_publish_receipt_t firstReceiptBug = {};
+    firstReceiptBug.connection = gConn; firstReceiptBug.seq = earlier; firstReceiptBug.surfaceID = kSurfaceA; firstReceiptBug.plane = 0; firstReceiptBug.generation = 9;
+    out = 0;
+    const int firstResult = nvmtl_ss_publish_receipt(&firstReceiptBug, &out);
+    // The caller's exact ticket is published, NOT the newest ticket for the generation.
+    assert(firstResult == 0 && out == earlier);
+    assert(world.versionState(kSurfaceA, 0, earlier) == PHXN_SS_STATE_COMPOSITED);
+    assert(world.versionState(kSurfaceA, 0, later) == PHXN_SS_STATE_NONE);
+
+    // A fabricated seq that was never recorded is refused; a second real receipt still publishes its own ticket.
+    nvmtl_ss_publish_receipt_t unknown = firstReceiptBug;
+    unknown.seq = later + 1000;
+    out = 999;
+    assert(nvmtl_ss_publish_receipt(&unknown, &out) != 0 && out == 0);
+    nvmtl_ss_publish_receipt_t current = firstReceiptBug;
+    current.seq = later;
+    assert(nvmtl_ss_note_submit_transaction(later, kSurfaceA, 0, 9));
+    out = 0;
+    const int publishResult = nvmtl_ss_publish_receipt(&current, &out);
+    std::printf("earlier receipt=%llu later receipt=%llu first_ACK=%llu exact_rc=%d exact_ACK=%llu\n",
+                (unsigned long long)earlier, (unsigned long long)later, (unsigned long long)earlier,
+                publishResult, (unsigned long long)out);
+    assert(publishResult == 0 && out == later);
+    assert(world.versionState(kSurfaceA, 0, later) == PHXN_SS_STATE_COMPOSITED);
+
     // Interleaved surfaces: B's ticket never fences A and vice versa.
     uint64_t seqB = targetedSubmit(gConn, kSurfaceB, 1);
     assert(phx_ss_submit_for_surface_generation(kSurfaceB, 0, 1) == seqB);
-    assert(nvmtl_ss_publish_frame(kSurfaceB, 0, 1, &out) == 0 && out == seqB);
+    nvmtl_ss_publish_receipt_t bReceipt = {};
+    bReceipt.connection = gConn; bReceipt.seq = seqB; bReceipt.surfaceID = kSurfaceB; bReceipt.generation = 1;
+    assert(nvmtl_ss_note_submit_transaction(seqB, kSurfaceB, 0, 1));
+    assert(nvmtl_ss_publish_receipt(&bReceipt, &out) == 0 && out == seqB);
 
-    // Wrong ACK is refused, not repaired; leave the version Ready and cancel before close.
-    uint64_t bad = targetedSubmit(gConn, kSurfaceA, 4);
+    // Wrong ACK through the production entry: ARM may leave the version Ready but COMPOSITE must never happen.
+    const uint64_t bad = targetedSubmit(gConn, kSurfaceA, 10);
     radvConn->setAckOverride(bad + 7);
+    nvmtl_ss_publish_receipt_t badReceipt = {};
+    badReceipt.connection = gConn; badReceipt.seq = bad; badReceipt.surfaceID = kSurfaceA; badReceipt.generation = 10;
     out = 999;
-    assert(nvmtl_ss_publish_frame(kSurfaceA, 0, 4, &out) != 0 && out == 0);
+    assert(nvmtl_ss_note_submit_transaction(bad, kSurfaceA, 0, 10));
+    assert(nvmtl_ss_publish_receipt(&badReceipt, &out) != 0 && out == 0);
     radvConn->setAckOverride(0);
+    assert(world.versionState(kSurfaceA, 0, bad) == PHXN_SS_STATE_READY);
     uint32_t status = 0;
     phx_ss_client *c = phx_ss_process_client();
     assert(c && phx_ss_cancel(c, kSurfaceA, 0, bad, &status) == PHX_SS_C_OK);
+
+    // A wrong connection on the receipt is refused before any selector-23 call.
+    badReceipt.connection = gConn + 100;
+    out = 999;
+    assert(nvmtl_ss_publish_receipt(&badReceipt, &out) != 0 && out == 0);
+    badReceipt.connection = gConn;
 
     // Another connection closing must not clear this connection's registration or receipts.
     phxtest::FakeSurfShareTransport *other = world.connect(true);
@@ -155,11 +200,11 @@ void testProviderLifecycleAndInterleaving() {
     assert(nvmtl_ss_connection() == gConn);
     assert(phx_ss_last_submit_for_surface(kSurfaceA, 0, nullptr) == bad);
 
-    // Publish/close interleave: close this connection's registration, then no late ARM may succeed.
+    // Publish/close interleave: close this connection's registration, then no late receipt may be published.
     gInstalled->clear_registration(gConn);
     assert(nvmtl_ss_connection() == 0);
     out = 999;
-    assert(nvmtl_ss_publish_frame(kSurfaceA, 0, 3, &out) != 0 && out == 0);
+    assert(nvmtl_ss_publish_receipt(&current, &out) != 0 && out == 0);
     phx_ss_clear_submits();
     nvmtl_surf_share_close();
 
@@ -175,9 +220,13 @@ void testProviderLifecycleAndInterleaving() {
     assert(reopenedBorrowed && capable && nvmtl_ss_connection() == gConn);
     assert(nvmtl_surf_share_bind(kSurfaceA, 0, 1, 1920, 1080, 7680, 8294400ull) == 0);
     assert(phx_ss_last_submit_for_surface(kSurfaceA, 0, nullptr) == 0);
-    assert(nvmtl_ss_publish_frame(kSurfaceA, 0, 1, &out) != 0 && out == 0);
+    out = 999;
+    assert(nvmtl_ss_publish_receipt(&current, &out) != 0 && out == 0);
     uint64_t first = targetedSubmit(gConn, kSurfaceA, 1);
-    assert(nvmtl_ss_publish_frame(kSurfaceA, 0, 1, &out) == 0 && out == first);
+    nvmtl_ss_publish_receipt_t firstReceipt = {};
+    firstReceipt.connection = gConn; firstReceipt.seq = first; firstReceipt.surfaceID = kSurfaceA; firstReceipt.generation = 1;
+    assert(nvmtl_ss_note_submit_transaction(first, kSurfaceA, 0, 1));
+    assert(nvmtl_ss_publish_receipt(&firstReceipt, &out) == 0 && out == firstReceipt.seq);
 
     gInstalled->clear_registration(gConn);
     phx_ss_clear_submits();

@@ -294,19 +294,10 @@ int nvmtl_surf_share_bind(uint32_t surfaceID, uint32_t plane, uint32_t format, u
  * binding the ticket to THIS connection, the surface object and its backing generation -- not a seq guessed from
  * this process's counter. `generation` is the registry generation the caller actually wrote; 0 selects the legacy
  * newest-per-surface behaviour for old callers/tests only. */
-static int nvmtl_surf_share_publish_at(uint32_t surfaceID, uint32_t plane, uint32_t generation, uint64_t *seqOut)
+static int nvmtl_surf_share_publish_seq(uint32_t surfaceID, uint32_t plane, uint64_t seq, uint64_t *seqOut)
 {
     if (seqOut) *seqOut = 0;
-    if (!surfaceID || !nvmtl_surf_share_on()) return -1;
-
-    /* The ticket is the RADV submit this process really made over THIS surface/plane/registry generation. A global
-     * newest or a plain per-surface newest can fence an old backing; an exact-generation publisher must name the
-     * generation its submit recorded. */
-    const uint64_t seq = generation
-        ? phx_ss_submit_for_surface_generation(surfaceID, plane, generation)
-        : phx_ss_last_submit_for_surface(surfaceID, plane, NULL);
-    if (!seq) return -1;
-
+    if (!surfaceID || !seq || !nvmtl_surf_share_on()) return -1;
     pthread_mutex_lock(&g_ss_lock);
     struct nvmtl_ss_binding *b = binding_locked(surfaceID);
     phx_ss_client *c = nvmtl_ss_borrowed_client_locked();
@@ -344,6 +335,33 @@ static int nvmtl_surf_share_publish_at(uint32_t surfaceID, uint32_t plane, uint3
     }
     if (seqOut) *seqOut = seq;
     return 0;
+}
+
+/* Legacy publish path: retain the exact-generation lookup for old callers/offline tests. A producer that has the
+ * submit receipt must use nvmtl_ss_publish_receipt() instead, which also verifies the connection identity. */
+static int nvmtl_surf_share_publish_at(uint32_t surfaceID, uint32_t plane, uint32_t generation, uint64_t *seqOut)
+{
+    if (!surfaceID || plane != 0 || !nvmtl_surf_share_on()) return -1;
+    const uint64_t seq = generation
+        ? phx_ss_submit_for_surface_generation(surfaceID, plane, generation)
+        : phx_ss_last_submit_for_surface(surfaceID, plane, NULL);
+    return nvmtl_surf_share_publish_seq(surfaceID, plane, seq, seqOut);
+}
+
+int nvmtl_ss_publish_receipt(const nvmtl_ss_publish_receipt_t *receipt, uint64_t *seqOut)
+{
+    if (seqOut) *seqOut = 0;
+    if (!receipt || !receipt->connection || !receipt->seq || !receipt->surfaceID || !receipt->generation ||
+        receipt->plane != 0 || !nvmtl_surf_share_on())
+        return -1;
+    /* Connection identity is part of the receipt. A receipt captured before a close/re-registration must never
+     * be used through the new connection, even if the kernel happens to reuse the io_connect_t name. */
+    if (nvmtl_ss_connection() != receipt->connection) return -1;
+    /* The ticket for this exact sequence must still be recorded for the same backing. A second ticket for the
+     * same generation is not a substitute for the caller's receipt: generate 4 must not publish ticket 5. */
+    if (!phx_ss_submit_recorded(receipt->seq, receipt->surfaceID, receipt->plane, receipt->generation))
+        return -1;
+    return nvmtl_surf_share_publish_seq(receipt->surfaceID, receipt->plane, receipt->seq, seqOut);
 }
 
 int nvmtl_surf_share_publish(uint32_t surfaceID, uint64_t *seqOut)

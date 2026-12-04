@@ -793,14 +793,22 @@ static void nvmtl_gsub_ahead_pass1(void) {
             // surface work below, which takes the surface's own lock
             NSMutableArray *settled = [NSMutableArray new];
             for (NVMTLTexture *texture in nvmtl_ws_part_landed(self, _nextPart, settled)) if (![texture nvmtlSurfaceOut]) published = NO;
-            // Optional bridge. The receipt's explicit seq is the caller's seq: ARM and COMPOSITE must use that same
-            // identity. Any refusal (gate off, missing provider, wrong ACK, closed connection) falls back to the
-            // copy/mark path that already succeeded; it never fails an already completed command buffer.
+            // Optional bridge. The submit receipt is captured under the same mutex as QueueSubmit and contains the
+            // connection identity as well as the exact seq. Consume that receipt directly: no newest-ticket lookup and
+            // no COMPOSITE until ARM ACKs the caller's seq. Any refusal (gate off, missing provider, wrong ACK,
+            // closed/reopened connection) falls back to the copy/mark path that already succeeded; it never fails an
+            // already completed command buffer.
             if (receiptTarget && published && result == 0) {
+                nvmtl_ss_publish_receipt_t publishReceipt = {0};
+                publishReceipt.connection = part->ssReceipt.connection;
+                publishReceipt.seq = part->ssReceipt.seq;
+                publishReceipt.surfaceID = part->ssReceipt.surfaceID;
+                publishReceipt.plane = part->ssReceipt.plane;
+                publishReceipt.generation = part->ssReceipt.generation;
                 uint64_t acked = 0;
                 if (!nvmtl_ss_note_submit_transaction(part->ssReceipt.seq, receiptTarget->surfaceID, receiptTarget->plane,
                                                       receiptTarget->generation) ||
-                    nvmtl_ss_publish_frame(receiptTarget->surfaceID, receiptTarget->plane, receiptTarget->generation, &acked) != 0 ||
+                    nvmtl_ss_publish_receipt(&publishReceipt, &acked) != 0 ||
                     acked != part->ssReceipt.seq)
                     receiptTarget = nil;
             }

@@ -84,6 +84,9 @@ uint64_t phx_ss_last_submit_for_surface(uint32_t surfaceID, uint32_t plane, uint
  * equals `generation`, else 0. A publisher that knows which backing generation it wrote must use this, not the
  * newest ticket, so an old-generation ticket can never fence a newer backing. */
 uint64_t phx_ss_submit_for_surface_generation(uint32_t surfaceID, uint32_t plane, uint32_t generation);
+/* Exact-ticket membership test: is THIS seq still recorded for this surface/plane/generation? A publisher holding
+ * a submit receipt uses this to reject a different (even newer) ticket for the same generation. */
+int      phx_ss_submit_recorded(uint64_t seq, uint32_t surfaceID, uint32_t plane, uint32_t generation);
 void     phx_ss_clear_submits(void);
 
 #ifdef __cplusplus

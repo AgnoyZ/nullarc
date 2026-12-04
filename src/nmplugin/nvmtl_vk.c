@@ -5920,9 +5920,11 @@ int nvmtl_vk_submit_begin_at(nvk_cmdbuf *c, nvmtl_inflight *f,
     if (targeted) nvmtl_ss_declare_target(connection, targetSurfaceID, targetPlane, targetGeneration);
     result = g_state == 1 ? pvkQueueSubmit(g_queue, 1, &si, fence) : VK_ERROR_DEVICE_LOST;
     if (targeted) {
-        if (result == VK_SUCCESS)
+        if (result == VK_SUCCESS) {
             nvmtl_ss_submit_receipt(connection, &f->ssReceipt.surfaceID, &f->ssReceipt.plane,
                                     &f->ssReceipt.generation, &f->ssReceipt.seq);
+            f->ssReceipt.connection = connection;
+        }
         nvmtl_ss_clear_target(connection);
         if (result != VK_SUCCESS || !f->ssReceipt.seq || f->ssReceipt.surfaceID != targetSurfaceID ||
             f->ssReceipt.plane != targetPlane || f->ssReceipt.generation != targetGeneration)
