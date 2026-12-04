@@ -5,14 +5,21 @@ Every case builds an isolated temporary root (never a system directory), runs
 the package's actual wrapper and program, and checks the live files, the frozen
 backup and the state machine.  The cases cover:
 
-  * stage -> recover round trip with the real candidate hashes;
-  * the two nvrm610.conf hard links keep their inode through stage and recover;
-  * both dylib aliases are replaced consistently, and a partial selection of a
-    hard-linked binary is refused;
-  * a bad staged signature refuses before any live write;
-  * a corrupted backup refuses the whole recovery before any live write;
-  * a failure on the second target rolls the first one back;
-  * a wrong live bundle identity and an unwritable target directory refuse.
+  * stage -> recover round trips with the real candidate hashes, for one bundle
+    reached through a symlink alias and for two distinct signed bundles with
+    different live resources;
+  * hard-linked dylib names stay one inode through install and rollback, and
+    the two nvrm610.conf names keep their frozen inode;
+  * a caller-supplied backup directory (or file, or symlink target) is never
+    removed, and concurrent starts produce exactly one owner;
+  * a bad staged signature, a corrupted backup, a changed binary and a
+    replaced conf inode all refuse before any live write;
+  * an interrupted in-place conf write is recovered through its durable
+    progress record, while an unrelated config edit after a successful stage
+    refuses instead of being silently overwritten;
+  * a backup lock or a target-directory lock refuses a concurrent run before
+    it writes anything;
+  * recovery metadata from another backup directory is refused.
 
 No GPU, kext, EFI, sysctl, WindowServer or reboot is touched.
 """
@@ -23,6 +30,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
@@ -34,9 +42,11 @@ CONF_REL = "System/Library/CoreServices/CoreTypes.bundle/Contents/Library/PhxGPU
 GB_BUNDLE_REL = "Library/GPUBundles/NVMTLDriver.bundle"
 GB_DYLIB_REL = "Library/GPUBundles/nvmtl/libvulkan_radeon.dylib"
 GB_CONF_REL = "Library/GPUBundles/nvmtl/nvrm610.conf"
+CODESIGN_REL = "Contents/_CodeSignature/CodeResources"
 
 NO_FAULTS = ("PHX_TRIAL_FAIL_AFTER", "PHX_TRIAL_FAIL_DYLIB_PATH", "PHX_TRIAL_SIGN",
-             "PHX_TRIAL_ROOT", "PHX_TRIAL_TEST")
+             "PHX_TRIAL_ROOT", "PHX_TRIAL_TEST", "PHX_TRIAL_CRASH_AFTER",
+             "PHX_TRIAL_CRASH_CONF_BYTES", "PHX_TRIAL_WRITE_LOG")
 
 
 def sha(path):
@@ -55,22 +65,26 @@ def checked(argv, **kwargs):
     return result.stdout
 
 
-def make_root(base):
-    root = base / "root"
-    root.mkdir(parents=True)
-    (root / ".phx-trial-sandbox").write_text("offline drill\n")
+def compile_exe(base, tag):
+    source = base / ("bundle-%s.c" % tag)
+    source.write_text("int phx_drill_bundle_%s(void) { return %d; }\n" % (tag, ord(tag[0])))
+    out = base / ("NVMTLDriver-%s" % tag)
+    checked(["clang", "-arch", "x86_64", "-bundle", "-o", str(out), str(source)])
+    return out
 
-    exe_src = base / "bundle.c"
-    exe_src.write_text("int phx_drill_bundle(void) { return 0; }\n")
-    exe = base / "NVMTLDriver"
-    checked(["clang", "-arch", "x86_64", "-bundle", "-o", str(exe), str(exe_src)])
-    dylib_src = base / "dylib.c"
-    dylib_src.write_text("int phx_drill_dylib(void) { return 0; }\n")
-    dylib = base / "libvulkan_radeon.dylib"
+
+def compile_dylib(base, tag):
+    source = base / ("dylib-%s.c" % tag)
+    source.write_text("int phx_drill_dylib_%s(void) { return %d; }\n" % (tag, ord(tag[0])))
+    out = base / ("libvulkan_radeon-%s.dylib" % tag)
     checked(["clang", "-arch", "x86_64", "-dynamiclib", "-install_name",
-             "@rpath/libvulkan_radeon.dylib", "-o", str(dylib), str(dylib_src)])
+             "@rpath/libvulkan_radeon.dylib", "-o", str(out), str(source)])
+    return out
 
-    bundle = root / BUNDLE_REL
+
+def make_bundle(base, root, rel, tag, resource_text):
+    exe = compile_exe(base, tag)
+    bundle = root / rel
     (bundle / "Contents/MacOS").mkdir(parents=True)
     (bundle / "Contents/_CodeSignature").mkdir()
     (bundle / "Contents/Resources").mkdir()
@@ -81,47 +95,105 @@ def make_root(base):
                        "CFBundleName": "NVMTLDriver",
                        "CFBundleVersion": "1.0",
                        "CFBundlePackageType": "BNDL"}, handle)
-    (bundle / "Contents/Resources/drill.txt").write_text("unchanged resource\n")
+    (bundle / ("Contents/Resources/resource-%s.txt" % tag)).write_text(resource_text)
     checked(["codesign", "--force", "--sign", "-", "--identifier", "com.nullmoth.NVMTLDriver",
              str(bundle)])
+    return bundle
 
-    gb = root / "Library/GPUBundles"
-    (gb / "nvmtl").mkdir(parents=True)
-    os.symlink(bundle, gb / "NVMTLDriver.bundle")
 
-    sysn = bundle.parent / "nvmtl"
-    sysn.mkdir()
-    shutil.copy2(dylib, sysn / "libvulkan_radeon.dylib")
-    checked(["codesign", "--force", "--sign", "-", str(sysn / "libvulkan_radeon.dylib")])
-    os.link(sysn / "libvulkan_radeon.dylib", gb / "nvmtl/libvulkan_radeon.dylib")
+def make_dylib(base, root, rel, tag):
+    dylib = compile_dylib(base, tag)
+    target = root / rel
+    target.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(dylib, target)
+    checked(["codesign", "--force", "--sign", "-", str(target)])
+    return target
 
-    conf = sysn / "nvrm610.conf"
-    conf.write_text("NVMTL_OTHER=1\nNVMTL_KEEP=yes\n")
-    os.link(conf, gb / "nvmtl/nvrm610.conf")
 
+def make_conf(root, rel, text):
+    target = root / rel
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(text)
+    return target
+
+
+def make_root(base, layout="alias"):
+    root = base / "root"
+    root.mkdir(parents=True)
+    (root / ".phx-trial-sandbox").write_text("offline drill\n")
+    if layout == "alias":
+        make_bundle(base, root, BUNDLE_REL, "pg", "unchanged resource\n")
+        dylib = make_dylib(base, root, DYLIB_REL, "pg")
+        conf = make_conf(root, CONF_REL, "NVMTL_OTHER=1\nNVMTL_KEEP=yes\n")
+        gb = root / "Library/GPUBundles"
+        (gb / "nvmtl").mkdir(parents=True)
+        os.symlink(root / BUNDLE_REL, gb / "NVMTLDriver.bundle")
+        os.link(dylib, root / GB_DYLIB_REL)
+        os.link(conf, root / GB_CONF_REL)
+    elif layout == "distinct":
+        make_bundle(base, root, GB_BUNDLE_REL, "ga", "gb-bundle resource\n")
+        make_dylib(base, root, GB_DYLIB_REL, "ga")
+        make_conf(root, GB_CONF_REL, "NVMTL_SIDE=gb\nNVMTL_KEEP=gb\n")
+        make_bundle(base, root, BUNDLE_REL, "pg", "pg-bundle resource\n")
+        make_dylib(base, root, DYLIB_REL, "pg")
+        make_conf(root, CONF_REL, "NVMTL_SIDE=pg\nNVMTL_KEEP=pg\n")
+    else:
+        raise AssertionError("unknown layout %r" % layout)
     return root
 
 
-def live(root):
-    bundle = root / BUNDLE_REL
-    exe = bundle / "Contents/MacOS/NVMTLDriver"
-    dylib = root / DYLIB_REL
-    conf = root / CONF_REL
-    return {
-        "exe": exe,
-        "dylib": dylib,
-        "gb_dylib": root / GB_DYLIB_REL,
-        "conf": conf,
-        "gb_conf": root / GB_CONF_REL,
-        "bundle": bundle,
-        "plist": sha(bundle / "Contents/Info.plist"),
-        "resource": sha(bundle / "Contents/Resources/drill.txt"),
-        "code": sha(bundle / "Contents/_CodeSignature/CodeResources"),
-        "exe_sha": sha(exe),
-        "dylib_sha": sha(dylib),
-        "conf_bytes": conf.read_bytes(),
-        "conf_ino": os.lstat(conf).st_ino,
-    }
+def snapshot(root, layout="alias"):
+    """Everything recovery must restore byte-for-byte, with link identities."""
+    if layout == "alias":
+        bundle_paths = [root / BUNDLE_REL]
+        dylib_groups = [[root / DYLIB_REL, root / GB_DYLIB_REL]]
+        conf_groups = [[root / CONF_REL, root / GB_CONF_REL]]
+    else:
+        bundle_paths = [root / GB_BUNDLE_REL, root / BUNDLE_REL]
+        dylib_groups = [[root / GB_DYLIB_REL], [root / DYLIB_REL]]
+        conf_groups = [[root / GB_CONF_REL], [root / CONF_REL]]
+    bundles = []
+    for bundle in bundle_paths:
+        resources = {path.name: sha(path) for path in (bundle / "Contents/Resources").iterdir()
+                     if path.is_file()}
+        bundles.append({
+            "path": str(bundle),
+            "plist": sha(bundle / "Contents/Info.plist"),
+            "resources": resources,
+            "exe": sha(bundle / "Contents/MacOS/NVMTLDriver"),
+            "code": sha(bundle / CODESIGN_REL),
+        })
+    dylibs = []
+    for group in dylib_groups:
+        st = os.lstat(group[0])
+        dylibs.append({"paths": [str(path) for path in group], "sha": sha(group[0]),
+                       "inos": [(os.lstat(path).st_dev, os.lstat(path).st_ino) for path in group],
+                       "frozen_ino": (st.st_dev, st.st_ino)})
+    confs = []
+    for group in conf_groups:
+        st = os.lstat(group[0])
+        confs.append({"paths": [str(path) for path in group],
+                      "bytes": group[0].read_bytes(), "frozen_ino": (st.st_dev, st.st_ino)})
+    return {"bundles": bundles, "dylibs": dylibs, "confs": confs}
+
+
+def assert_live(root, layout, want, label):
+    cur = snapshot(root, layout)
+    for index, (before, after) in enumerate(zip(want["bundles"], cur["bundles"])):
+        assert after["exe"] == before["exe"], label + ": bundle %d executable differs" % index
+        assert after["plist"] == before["plist"], label + ": bundle %d plist differs" % index
+        assert after["resources"] == before["resources"], label + ": bundle %d resources differ" % index
+        assert after["code"] == before["code"], label + ": bundle %d CodeResources differs" % index
+        checked(["codesign", "--verify", "--deep", "--strict", after["path"]])
+    for index, (before, after) in enumerate(zip(want["dylibs"], cur["dylibs"])):
+        assert after["sha"] == before["sha"], label + ": dylib %d bytes differ" % index
+        assert len(set(after["inos"])) == 1, label + ": dylib %d hard links were split" % index
+        checked(["codesign", "--verify", "--strict", after["paths"][0]])
+    for index, (before, after) in enumerate(zip(want["confs"], cur["confs"])):
+        assert after["bytes"] == before["bytes"], label + ": conf %d bytes differ" % index
+        assert after["frozen_ino"] == before["frozen_ino"], label + ": conf %d inode changed" % index
+        assert len({os.lstat(path).st_ino for path in after["paths"]}) == 1, \
+            label + ": conf %d link set split" % index
 
 
 def env_for(root, extra=None):
@@ -133,7 +205,7 @@ def env_for(root, extra=None):
     return env
 
 
-def stage(root, backup, selection="--both", extra=None):
+def stage(root, backup, selection="--both", extra=None, layout="alias"):
     return subprocess.run([str(WRAPPER), "stage", selection, "--backup", str(backup)],
                           env=env_for(root, extra), text=True,
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -149,49 +221,37 @@ def state(backup):
     return json.loads((backup / "state.json").read_text())
 
 
-def assert_original(root, orig, label):
-    cur = live(root)
-    assert cur["exe_sha"] == orig["exe_sha"], label + ": executable not restored"
-    assert cur["dylib_sha"] == orig["dylib_sha"], label + ": dylib not restored"
-    assert cur["conf_bytes"] == orig["conf_bytes"], label + ": conf bytes not restored"
-    assert cur["conf_ino"] == orig["conf_ino"], label + ": conf inode changed"
-    assert os.lstat(cur["gb_conf"]).st_ino == orig["conf_ino"], label + ": gb conf link split"
-    assert cur["plist"] == orig["plist"] and cur["resource"] == orig["resource"], label + ": bundle metadata changed"
-    checked(["codesign", "--verify", "--deep", "--strict", str(cur["bundle"])])
-
-
 def test_roundtrip(base):
     root = make_root(base)
-    orig = live(root)
+    orig = snapshot(root)
     backup = root / "private/tmp/backup-roundtrip"
     result = stage(root, backup)
     assert result.returncode == 0, result.stderr
     data = state(backup)
     assert data["status"] == "staged", data["status"]
-    assert [t["id"] for t in data["targets"]] == ["bundle-exe", "dylib-0", "conf-0"], data["targets"]
-    installed = live(root)
+    assert [t["id"] for t in data["targets"]] == ["bundle-0-exe", "dylib-0", "conf-0"], data["targets"]
+    installed = snapshot(root)
     post = {t["id"]: t["post_sha256"] for t in data["targets"]}
-    assert installed["exe_sha"] == post["bundle-exe"]
-    assert installed["dylib_sha"] == post["dylib-0"]
-    assert installed["gb_dylib"].read_bytes() == installed["dylib"].read_bytes()
-    assert b"NVMTL_PHX_SURFSHARE=1" in installed["conf"].read_bytes()
-    assert installed["conf_ino"] == orig["conf_ino"]
-    assert os.lstat(installed["gb_conf"]).st_ino == orig["conf_ino"]
-    assert installed["plist"] == orig["plist"] and installed["resource"] == orig["resource"]
-    assert installed["code"] == orig["code"], "CodeResources should stay identical"
-    checked(["codesign", "--verify", "--deep", "--strict", str(installed["bundle"])])
-    assert checked(["codesign", "--verify", "--strict", str(installed["dylib"])]) is not None
+    assert installed["bundles"][0]["exe"] == post["bundle-0-exe"]
+    assert installed["dylibs"][0]["sha"] == post["dylib-0"]
+    assert len(set(installed["dylibs"][0]["inos"])) == 1, "grouped dylib links were split"
+    assert b"NVMTL_PHX_SURFSHARE=1" in installed["confs"][0]["bytes"]
+    assert installed["confs"][0]["frozen_ino"] == orig["confs"][0]["frozen_ino"]
+    assert installed["bundles"][0]["plist"] == orig["bundles"][0]["plist"]
+    assert installed["bundles"][0]["resources"] == orig["bundles"][0]["resources"]
+    assert installed["bundles"][0]["code"] == orig["bundles"][0]["code"]
+    checked(["codesign", "--verify", "--deep", "--strict", installed["bundles"][0]["path"]])
+    checked(["codesign", "--verify", "--strict", installed["dylibs"][0]["paths"][0]])
 
     result = recover(root, backup)
     assert result.returncode == 0, result.stderr
-    data = state(backup)
-    assert data["status"] == "recovered", data["status"]
-    assert_original(root, orig, "roundtrip")
+    assert state(backup)["status"] == "recovered"
+    assert_live(root, "alias", orig, "roundtrip")
 
 
 def test_hardlinks_and_coderesources(base):
     root = make_root(base)
-    orig = live(root)
+    orig = snapshot(root)
     assert os.lstat(root / DYLIB_REL).st_nlink == 2
     assert os.lstat(root / CONF_REL).st_nlink == 2
     backup = root / "private/tmp/backup-links"
@@ -199,34 +259,29 @@ def test_hardlinks_and_coderesources(base):
     assert result.returncode == 0, result.stderr
     data = state(backup)
     ids = [t["id"] for t in data["targets"]]
-    assert "bundle-code" not in ids, "no-op CodeResources must not be a write target"
-    installed = live(root)
-    assert installed["conf_ino"] == orig["conf_ino"]
-    assert os.lstat(installed["conf"]).st_nlink == 2
-    assert os.lstat(installed["gb_conf"]).st_ino == installed["conf_ino"]
-    assert installed["dylib"].read_bytes() == installed["gb_dylib"].read_bytes()
-    assert result.returncode == 0
+    assert "bundle-0-code" not in ids, "no-op CodeResources must not be a write target"
+    installed = snapshot(root)
+    assert installed["confs"][0]["frozen_ino"] == orig["confs"][0]["frozen_ino"]
+    assert len(set(installed["dylibs"][0]["inos"])) == 1
     result = recover(root, backup)
     assert result.returncode == 0, result.stderr
-    assert_original(root, orig, "hardlinks")
+    assert_live(root, "alias", orig, "hardlinks")
 
 
 def test_partial_binary_hardlink_refused(base):
     root = make_root(base)
-    orig = live(root)
+    orig = snapshot(root)
     backup = root / "private/tmp/backup-partial"
     result = stage(root, backup, selection="--gpubundles")
     assert result.returncode == 2, (result.returncode, result.stderr)
     assert "dylib-hardlink-not-covered" in result.stderr, result.stderr
     assert not backup.exists(), "a refused preflight must leave no backup directory"
-    cur = live(root)
-    assert cur["exe_sha"] == orig["exe_sha"] and cur["dylib_sha"] == orig["dylib_sha"]
-    assert cur["conf_bytes"] == orig["conf_bytes"]
+    assert_live(root, "alias", orig, "partial-binary")
 
 
 def test_partial_conf_hardlink_refused(base):
     root = make_root(base)
-    orig = live(root)
+    orig = snapshot(root)
     gb = root / GB_DYLIB_REL
     independent = base / "independent.dylib"
     shutil.copy2(gb, independent)
@@ -239,15 +294,18 @@ def test_partial_conf_hardlink_refused(base):
     assert result.returncode == 2, (result.returncode, result.stderr)
     assert "conf-hardlink-not-covered" in result.stderr, result.stderr
     assert not backup.exists(), "a refused preflight must leave no backup directory"
-    cur = live(root)
-    assert cur["exe_sha"] == orig["exe_sha"] and cur["dylib_sha"] == orig["dylib_sha"]
-    assert cur["conf_bytes"] == orig["conf_bytes"]
-    assert os.lstat(cur["gb_conf"]).st_ino == orig["conf_ino"]
+    # This drill deliberately splits the dylib aliases, so only byte identity
+    # is meaningful here; the conf link set is still one inode.
+    cur = snapshot(root)
+    assert cur["dylibs"][0]["sha"] == orig["dylibs"][0]["sha"]
+    assert cur["confs"][0]["bytes"] == orig["confs"][0]["bytes"]
+    assert cur["confs"][0]["frozen_ino"] == orig["confs"][0]["frozen_ino"]
+    assert cur["bundles"][0]["exe"] == orig["bundles"][0]["exe"]
 
 
 def test_bad_signature_refused_before_write(base):
     root = make_root(base)
-    orig = live(root)
+    orig = snapshot(root)
     stub = base / "fake-codesign"
     stub.write_text("#!/bin/sh\nexit 0\n")
     stub.chmod(0o755)
@@ -256,9 +314,7 @@ def test_bad_signature_refused_before_write(base):
     assert result.returncode == 2, (result.returncode, result.stderr)
     assert "signature-invalid" in result.stderr, result.stderr
     assert not backup.exists()
-    cur = live(root)
-    assert cur["exe_sha"] == orig["exe_sha"] and cur["dylib_sha"] == orig["dylib_sha"]
-    assert cur["conf_bytes"] == orig["conf_bytes"] and cur["conf_ino"] == orig["conf_ino"]
+    assert_live(root, "alias", orig, "badsig")
 
 
 def test_bad_backup_refuses_recover(base):
@@ -270,19 +326,19 @@ def test_bad_backup_refuses_recover(base):
     target = next(t for t in data["targets"] if t["id"] == "dylib-0")
     with open(backup / target["backup"], "ab") as handle:
         handle.write(b"corrupt")
-    before = live(root)
+    before = snapshot(root)
     result = recover(root, backup)
     assert result.returncode == 2, (result.returncode, result.stderr)
     assert "recovery-preflight-failed" in result.stderr, result.stderr
-    after = live(root)
-    assert after["dylib_sha"] == before["dylib_sha"], "recovery wrote despite a bad backup"
-    assert after["exe_sha"] == before["exe_sha"]
-    assert after["conf_bytes"] == before["conf_bytes"]
+    after = snapshot(root)
+    assert after["dylibs"][0]["sha"] == before["dylibs"][0]["sha"], "recovery wrote despite a bad backup"
+    assert after["bundles"][0]["exe"] == before["bundles"][0]["exe"]
+    assert after["confs"][0]["bytes"] == before["confs"][0]["bytes"]
 
 
 def test_partial_dylib_path_failure_rolls_back(base):
     root = make_root(base)
-    orig = live(root)
+    orig = snapshot(root)
     backup = root / "private/tmp/backup-partial-dylib"
     result = stage(root, backup, extra={"PHX_TRIAL_FAIL_DYLIB_PATH": "1"})
     assert result.returncode == 1, (result.returncode, result.stderr)
@@ -290,7 +346,7 @@ def test_partial_dylib_path_failure_rolls_back(base):
     data = state(backup)
     assert data["status"] == "rolled-back", data
     assert data["rollback_errors"] == []
-    assert_original(root, orig, "partial-dylib")
+    assert_live(root, "alias", orig, "partial-dylib")
 
 
 def test_changed_live_refuses_recover(base):
@@ -325,7 +381,7 @@ def test_conf_inode_change_refuses_recover(base):
 
 def test_second_target_failure_rolls_back(base):
     root = make_root(base)
-    orig = live(root)
+    orig = snapshot(root)
     backup = root / "private/tmp/backup-partial-fail"
     result = stage(root, backup, extra={"PHX_TRIAL_FAIL_AFTER": "1"})
     assert result.returncode == 1, (result.returncode, result.stderr)
@@ -333,12 +389,15 @@ def test_second_target_failure_rolls_back(base):
     data = state(backup)
     assert data["status"] == "rolled-back", data
     assert data["rollback_errors"] == []
-    assert_original(root, orig, "second-target")
+    assert data["mutation_started"] is True
+    assert all((backup / target["backup"]).is_file() for target in data["targets"]), \
+        "the frozen originals must survive a rollback"
+    assert_live(root, "alias", orig, "second-target")
 
 
 def test_wrong_live_identity_refused(base):
     root = make_root(base)
-    orig = live(root)
+    orig = snapshot(root)
     plist = root / BUNDLE_REL / "Contents/Info.plist"
     with open(plist, "wb") as handle:
         plistlib.dump({"CFBundleIdentifier": "com.example.Other",
@@ -348,15 +407,15 @@ def test_wrong_live_identity_refused(base):
     assert result.returncode == 2, (result.returncode, result.stderr)
     assert "bundle-identity-mismatch" in result.stderr, result.stderr
     assert not backup.exists()
-    cur = live(root)
-    assert cur["exe_sha"] == orig["exe_sha"] and cur["dylib_sha"] == orig["dylib_sha"]
+    cur = snapshot(root)
+    assert cur["bundles"][0]["exe"] == orig["bundles"][0]["exe"]
+    assert cur["dylibs"][0]["sha"] == orig["dylibs"][0]["sha"]
 
 
 def test_unwritable_target_refused(base):
     root = make_root(base)
-    orig = live(root)
-    target_dir = root / DYLIB_REL
-    target_dir = target_dir.parent
+    orig = snapshot(root)
+    target_dir = (root / DYLIB_REL).parent
     target_dir.chmod(0o555)
     try:
         backup = root / "private/tmp/backup-unwritable"
@@ -364,15 +423,14 @@ def test_unwritable_target_refused(base):
         assert result.returncode == 2, (result.returncode, result.stderr)
         assert "directory-not-writable" in result.stderr, result.stderr
         assert not backup.exists()
-        cur = live(root)
-        assert cur["exe_sha"] == orig["exe_sha"] and cur["dylib_sha"] == orig["dylib_sha"]
+        assert_live(root, "alias", orig, "unwritable")
     finally:
         target_dir.chmod(0o755)
 
 
 def test_hidden_atomic_link_allowed(base):
     root = make_root(base)
-    orig = live(root)
+    orig = snapshot(root)
     original_dylib = (root / DYLIB_REL).read_bytes()
     sysn = root / DYLIB_REL
     hidden = sysn.parent / ".libvulkan_radeon.dylib.link.999"
@@ -381,18 +439,17 @@ def test_hidden_atomic_link_allowed(base):
     backup = root / "private/tmp/backup-hidden-link"
     result = stage(root, backup)
     assert result.returncode == 0, result.stderr
-    assert live(root)["dylib_sha"] != orig["dylib_sha"]
+    assert snapshot(root)["dylibs"][0]["sha"] != orig["dylibs"][0]["sha"]
     assert hidden.read_bytes() == original_dylib, "hidden atomic link must keep the live bytes"
     result = recover(root, backup)
     assert result.returncode == 0, result.stderr
-    cur = live(root)
-    assert cur["dylib_sha"] == orig["dylib_sha"]
+    assert_live(root, "alias", orig, "hidden-link")
     assert hidden.read_bytes() == original_dylib
 
 
 def test_unexpected_hidden_link_refused(base):
     root = make_root(base)
-    orig = live(root)
+    orig = snapshot(root)
     sysn = root / DYLIB_REL
     os.link(sysn, sysn.parent / ".unexpected.link.1")
     backup = root / "private/tmp/backup-unexpected-hidden"
@@ -400,8 +457,7 @@ def test_unexpected_hidden_link_refused(base):
     assert result.returncode == 2, (result.returncode, result.stderr)
     assert "dylib-extra-hardlink" in result.stderr, result.stderr
     assert not backup.exists()
-    cur = live(root)
-    assert cur["dylib_sha"] == orig["dylib_sha"] and cur["conf_bytes"] == orig["conf_bytes"]
+    assert_live(root, "alias", orig, "unexpected-hidden")
 
 
 def test_status_reports_candidate_and_live(base):
@@ -414,6 +470,335 @@ def test_status_reports_candidate_and_live(base):
     assert report["manifest"]["candidate_nvmtl"] == manifest["pairs"]["candidate"]["nvmtl"]["sha256"]
     assert report["manifest"]["candidate_mesa"] == manifest["pairs"]["candidate"]["mesa"]["sha256"]
     assert any(entry.get("sha256") for entry in report["live"])
+
+
+# ---- backup ownership ----------------------------------------------------------------------------------------------
+def test_preexisting_backup_dir_preserved(base):
+    root = make_root(base)
+    orig = snapshot(root)
+    backup = root / "private/tmp/existing"
+    backup.mkdir(parents=True)
+    sentinel = backup / "sentinel.txt"
+    sentinel.write_text("keep me\n")
+    ino = os.lstat(backup).st_ino
+    result = stage(root, backup)
+    assert result.returncode == 2, (result.returncode, result.stderr)
+    assert "backup-exists" in result.stderr, result.stderr
+    assert backup.is_dir() and os.lstat(backup).st_ino == ino
+    assert sentinel.read_text() == "keep me\n"
+    assert sorted(path.name for path in backup.iterdir()) == ["sentinel.txt"]
+    assert_live(root, "alias", orig, "existing-backup-dir")
+
+
+def test_preexisting_backup_file_preserved(base):
+    root = make_root(base)
+    orig = snapshot(root)
+    backup = root / "private/tmp/existing-file"
+    backup.parent.mkdir(parents=True, exist_ok=True)
+    backup.write_text("not a directory\n")
+    result = stage(root, backup)
+    assert result.returncode == 2, (result.returncode, result.stderr)
+    assert "backup-exists" in result.stderr, result.stderr
+    assert backup.is_file() and backup.read_text() == "not a directory\n"
+    assert_live(root, "alias", orig, "existing-backup-file")
+
+
+def test_backup_symlink_target_preserved(base):
+    root = make_root(base)
+    orig = snapshot(root)
+    real = root / "private/tmp/real-backup"
+    real.mkdir(parents=True)
+    sentinel = real / "sentinel.txt"
+    sentinel.write_text("survive\n")
+    link = root / "private/tmp/backup-link"
+    os.symlink(real, link)
+    result = stage(root, link)
+    assert result.returncode == 2, (result.returncode, result.stderr)
+    assert "backup-exists" in result.stderr, result.stderr
+    assert real.is_dir() and sentinel.read_text() == "survive\n"
+    assert sorted(path.name for path in real.iterdir()) == ["sentinel.txt"]
+    assert_live(root, "alias", orig, "backup-symlink")
+
+
+def test_concurrent_starts_one_owner(base):
+    root = make_root(base)
+    orig = snapshot(root)
+    backup = root / "private/tmp/backup-race"
+    argv = [str(WRAPPER), "stage", "--both", "--backup", str(backup)]
+    env = env_for(root)
+    first = subprocess.Popen(argv, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    second = subprocess.Popen(argv, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    out1, err1 = first.communicate(timeout=120)
+    out2, err2 = second.communicate(timeout=120)
+    codes = sorted([first.returncode, second.returncode])
+    assert codes == [0, 2], (codes, err1, err2)
+    loser = err1 if first.returncode == 2 else err2
+    # The loser is refused either at the exclusive backup creation or at the
+    # target-directory lock, whichever it reaches first; either way exactly
+    # one process owns the stage and the other wrote nothing.
+    assert "backup-exists" in loser or "target-busy" in loser, loser
+    assert state(backup)["status"] == "staged"
+    result = recover(root, backup)
+    assert result.returncode == 0, result.stderr
+    assert_live(root, "alias", orig, "concurrent-starts")
+
+
+def test_existing_parent_sentinel_survives(base):
+    root = make_root(base)
+    orig = snapshot(root)
+    parent = root / "private/tmp"
+    parent.mkdir(parents=True)
+    sentinel = parent / "parent-sentinel.txt"
+    sentinel.write_text("parent stays\n")
+    stub = base / "fake-codesign"
+    stub.write_text("#!/bin/sh\nexit 1\n")
+    stub.chmod(0o755)
+    backup = parent / "backup-fails-after-create"
+    result = stage(root, backup, extra={"PHX_TRIAL_SIGN": str(stub)})
+    assert result.returncode == 2, (result.returncode, result.stderr)
+    assert not backup.exists(), "the owned backup should be cleaned before any live write"
+    assert parent.is_dir() and sentinel.read_text() == "parent stays\n"
+    assert_live(root, "alias", orig, "parent-sentinel")
+
+
+# ---- two distinct bundles ------------------------------------------------------------------------------------------
+def test_two_distinct_bundles_roundtrip(base):
+    root = make_root(base, layout="distinct")
+    orig = snapshot(root, "distinct")
+    assert orig["bundles"][0]["resources"] != orig["bundles"][1]["resources"]
+    assert orig["dylibs"][0]["sha"] != orig["dylibs"][1]["sha"]
+    backup = root / "private/tmp/backup-two"
+    result = stage(root, backup)
+    assert result.returncode == 0, result.stderr
+    data = state(backup)
+    ids = [t["id"] for t in data["targets"]]
+    assert ids == ["bundle-0-exe", "bundle-1-exe", "dylib-0", "dylib-1", "conf-0", "conf-1"], ids
+    assert data["status"] == "staged"
+    post = {t["id"]: t["post_sha256"] for t in data["targets"]}
+    installed = snapshot(root, "distinct")
+    assert installed["bundles"][0]["exe"] == post["bundle-0-exe"]
+    assert installed["bundles"][1]["exe"] == post["bundle-1-exe"]
+    assert installed["bundles"][0]["exe"] != installed["bundles"][1]["exe"]
+    # Both live dylibs are replaced by the same packaged candidate bytes; the
+    # two bundles differ in their live resources, not in the staged dylib.
+    assert installed["dylibs"][0]["sha"] == post["dylib-0"]
+    assert installed["dylibs"][1]["sha"] == post["dylib-1"]
+    for index in (0, 1):
+        assert installed["bundles"][index]["resources"] == orig["bundles"][index]["resources"]
+        assert installed["bundles"][index]["plist"] == orig["bundles"][index]["plist"]
+        checked(["codesign", "--verify", "--deep", "--strict", installed["bundles"][index]["path"]])
+        checked(["codesign", "--verify", "--strict", installed["dylibs"][index]["paths"][0]])
+        assert b"NVMTL_PHX_SURFSHARE=1" in installed["confs"][index]["bytes"]
+        assert installed["confs"][index]["frozen_ino"] == orig["confs"][index]["frozen_ino"]
+    result = recover(root, backup)
+    assert result.returncode == 0, result.stderr
+    assert_live(root, "distinct", orig, "two-bundles")
+
+
+def test_two_distinct_bundles_second_group_rolls_back(base):
+    root = make_root(base, layout="distinct")
+    orig = snapshot(root, "distinct")
+    backup = root / "private/tmp/backup-two-rollback"
+    result = stage(root, backup, extra={"PHX_TRIAL_FAIL_AFTER": "2"})
+    assert result.returncode == 1, (result.returncode, result.stderr)
+    assert "test-fault-injected" in result.stderr, result.stderr
+    data = state(backup)
+    assert data["status"] == "rolled-back", data
+    assert data["rollback_errors"] == []
+    assert data["written"] == ["bundle-0-exe", "bundle-1-exe"], data["written"]
+    assert_live(root, "distinct", orig, "two-bundles-rollback")
+
+
+def test_alias_duplicates_dedupe(base):
+    root = make_root(base)
+    orig = snapshot(root)
+    backup = root / "private/tmp/backup-dedupe"
+    result = stage(root, backup)
+    assert result.returncode == 0, result.stderr
+    data = state(backup)
+    assert [t["id"] for t in data["targets"]] == ["bundle-0-exe", "dylib-0", "conf-0"], data["targets"]
+    assert len(data["targets"][1]["paths"]) == 2, "the two dylib aliases must be one target"
+    assert len(data["targets"][2]["paths"]) == 2, "the two conf aliases must be one target"
+    result = recover(root, backup)
+    assert result.returncode == 0, result.stderr
+    assert_live(root, "alias", orig, "dedupe")
+
+
+def test_conf_inode_written_once(base):
+    root = make_root(base)
+    orig = snapshot(root)
+    log = base / "writes.log"
+    backup = root / "private/tmp/backup-write-once"
+    result = stage(root, backup, extra={"PHX_TRIAL_WRITE_LOG": str(log)})
+    assert result.returncode == 0, result.stderr
+    lines = log.read_text().splitlines()
+    assert len(lines) == 1, lines
+    assert Path(lines[0]) == root / GB_CONF_REL
+    result = recover(root, backup, extra={"PHX_TRIAL_WRITE_LOG": str(log)})
+    assert result.returncode == 0, result.stderr
+    lines = log.read_text().splitlines()
+    assert len(lines) == 2, lines
+    assert lines[0] == lines[1]
+    assert_live(root, "alias", orig, "write-once")
+
+
+# ---- interruption vs drift -----------------------------------------------------------------------------------------
+def test_crash_mid_stage_recover(base):
+    root = make_root(base)
+    orig = snapshot(root)
+    backup = root / "private/tmp/backup-crash-stage"
+    result = stage(root, backup, extra={"PHX_TRIAL_CRASH_AFTER": "0"})
+    assert result.returncode == 137, (result.returncode, result.stderr)
+    data = state(backup)
+    assert data["status"] == "staging", data["status"]
+    assert data["mutation_started"] is True
+    assert data["written"] == ["bundle-0-exe"], data["written"]
+    assert snapshot(root)["bundles"][0]["exe"] == data["targets"][0]["post_sha256"]
+    result = recover(root, backup)
+    assert result.returncode == 0, result.stderr
+    assert_live(root, "alias", orig, "crash-stage")
+
+
+def test_crash_mid_conf_write_recover(base):
+    root = make_root(base)
+    orig = snapshot(root)
+    backup = root / "private/tmp/backup-crash-conf"
+    result = stage(root, backup, extra={"PHX_TRIAL_CRASH_CONF_BYTES": "3"})
+    assert result.returncode == 137, (result.returncode, result.stderr)
+    data = state(backup)
+    assert data["status"] == "staging", data["status"]
+    assert data["progress"]["conf-0"]["operation"] == "install"
+    assert data["progress"]["conf-0"]["phase"] == "begin"
+    conf = root / CONF_REL
+    broken = conf.read_bytes()
+    assert broken != orig["confs"][0]["bytes"] and len(broken) == 3, broken
+    assert os.lstat(root / GB_CONF_REL).st_ino == os.lstat(conf).st_ino
+    result = recover(root, backup)
+    assert result.returncode == 0, result.stderr
+    assert_live(root, "alias", orig, "crash-conf")
+
+
+def test_operator_conf_drift_refused(base):
+    root = make_root(base)
+    orig = snapshot(root)
+    backup = root / "private/tmp/backup-drift"
+    result = stage(root, backup)
+    assert result.returncode == 0, result.stderr
+    data = state(backup)
+    conf = root / CONF_REL
+    staged = conf.read_bytes()
+    with open(conf, "ab") as handle:
+        handle.write(b"OPERATOR_EDIT=1\n")
+    drifted = conf.read_bytes()
+    result = recover(root, backup)
+    assert result.returncode == 2, (result.returncode, result.stderr)
+    assert "recovery-preflight-failed" in result.stderr, result.stderr
+    assert conf.read_bytes() == drifted, "recover silently discarded an unrelated config edit"
+    assert snapshot(root)["bundles"][0]["exe"] == next(
+        t["post_sha256"] for t in data["targets"] if t["id"] == "bundle-0-exe")
+    # Removing the unrelated edit restores the supported staged state, and a
+    # retry then recovers the original bytes through the same inode.
+    with open(conf, "wb") as handle:
+        handle.write(staged)
+    result = recover(root, backup)
+    assert result.returncode == 0, result.stderr
+    assert_live(root, "alias", orig, "drift-retry")
+
+
+def test_backup_busy_refuses_recover(base):
+    root = make_root(base)
+    backup = root / "private/tmp/backup-busy"
+    result = stage(root, backup)
+    assert result.returncode == 0, result.stderr
+    holder = base / "hold.py"
+    holder.write_text(
+        "import fcntl, os, sys, time\n"
+        "fd = os.open(sys.argv[1], os.O_RDWR)\n"
+        "fcntl.flock(fd, fcntl.LOCK_EX)\n"
+        "open(sys.argv[2], 'w').write('ready')\n"
+        "time.sleep(120)\n")
+    ready = base / "holder-ready"
+    process = subprocess.Popen([sys.executable, str(holder), str(backup / "lock"), str(ready)])
+    try:
+        deadline = time.time() + 20
+        while not ready.exists() and time.time() < deadline:
+            time.sleep(0.05)
+        assert ready.exists(), "lock holder did not start"
+        before = snapshot(root)
+        result = recover(root, backup)
+        assert result.returncode == 2, (result.returncode, result.stderr)
+        assert "backup-busy" in result.stderr, result.stderr
+        after = snapshot(root)
+        assert after["bundles"][0]["exe"] == before["bundles"][0]["exe"]
+        assert after["confs"][0]["bytes"] == before["confs"][0]["bytes"]
+    finally:
+        process.kill()
+        process.wait()
+    result = recover(root, backup)
+    assert result.returncode == 0, result.stderr
+
+
+def test_target_busy_refuses_stage(base):
+    root = make_root(base)
+    orig = snapshot(root)
+    holder = base / "hold-dir.py"
+    holder.write_text(
+        "import fcntl, os, sys, time\n"
+        "fd = os.open(sys.argv[1], os.O_RDONLY)\n"
+        "fcntl.flock(fd, fcntl.LOCK_EX)\n"
+        "open(sys.argv[2], 'w').write('ready')\n"
+        "time.sleep(120)\n")
+    ready = base / "dir-ready"
+    process = subprocess.Popen([sys.executable, str(holder),
+                                str((root / GB_DYLIB_REL).parent), str(ready)])
+    try:
+        deadline = time.time() + 20
+        while not ready.exists() and time.time() < deadline:
+            time.sleep(0.05)
+        assert ready.exists(), "directory lock holder did not start"
+        backup = root / "private/tmp/backup-target-busy"
+        result = stage(root, backup)
+        assert result.returncode == 2, (result.returncode, result.stderr)
+        assert "target-busy" in result.stderr, result.stderr
+        assert not backup.exists(), "a busy target must not leave a backup behind"
+        assert_live(root, "alias", orig, "target-busy")
+    finally:
+        process.kill()
+        process.wait()
+
+
+def test_recover_tolerates_stale_device_number(base):
+    # A reboot can change st_dev; the token and inode are the durable identity.
+    root = make_root(base)
+    orig = snapshot(root)
+    backup = root / "private/tmp/backup-dev"
+    result = stage(root, backup)
+    assert result.returncode == 0, result.stderr
+    data = state(backup)
+    data["backup_dev"] = 123456789
+    (backup / "state.json").write_text(json.dumps(data))
+    result = recover(root, backup)
+    assert result.returncode == 0, result.stderr
+    assert_live(root, "alias", orig, "stale-device")
+
+
+def test_state_from_other_backup_refused(base):
+    root = make_root(base)
+    backup = root / "private/tmp/backup-owner"
+    result = stage(root, backup)
+    assert result.returncode == 0, result.stderr
+    before = snapshot(root)
+    other = root / "private/tmp/backup-other"
+    shutil.copytree(backup, other)
+    data = json.loads((other / "state.json").read_text())
+    data["backup"] = str(other)
+    (other / "state.json").write_text(json.dumps(data))
+    result = recover(root, other)
+    assert result.returncode == 2, (result.returncode, result.stderr)
+    assert "backup-owner-mismatch" in result.stderr, result.stderr
+    after = snapshot(root)
+    assert after["bundles"][0]["exe"] == before["bundles"][0]["exe"]
+    assert after["confs"][0]["bytes"] == before["confs"][0]["bytes"]
 
 
 CASES = [
@@ -432,6 +817,22 @@ CASES = [
     test_hidden_atomic_link_allowed,
     test_unexpected_hidden_link_refused,
     test_status_reports_candidate_and_live,
+    test_preexisting_backup_dir_preserved,
+    test_preexisting_backup_file_preserved,
+    test_backup_symlink_target_preserved,
+    test_concurrent_starts_one_owner,
+    test_existing_parent_sentinel_survives,
+    test_two_distinct_bundles_roundtrip,
+    test_two_distinct_bundles_second_group_rolls_back,
+    test_alias_duplicates_dedupe,
+    test_conf_inode_written_once,
+    test_crash_mid_stage_recover,
+    test_crash_mid_conf_write_recover,
+    test_operator_conf_drift_refused,
+    test_backup_busy_refuses_recover,
+    test_target_busy_refuses_stage,
+    test_recover_tolerates_stale_device_number,
+    test_state_from_other_backup_refused,
 ]
 
 

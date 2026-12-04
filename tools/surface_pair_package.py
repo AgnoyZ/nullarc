@@ -88,8 +88,16 @@ SWITCHES = {
          "requires": ["phase 1 accepted", "pinned PhxAccel candidate loaded", "debug.phxfb_zerocopy=1 (authorized sysctl)"],
          "accept": "same-load head 0 latch counters and zero CPU scanout copies in the direct-scan window; HOME picture normal"},
         {"phase": "3", "name": "disable / copy-present",
-         "actions": ["trial-stage.sh recover", "debug.phxfb_zerocopy=0", "debug.phx_surfshare=0",
-                     "relaunch the app (WindowServer separately)"],
+         "actions": [
+             "debug.phxfb_zerocopy=0 (close the direct-scan gate first; a 0 readback alone is NOT HOME proof)",
+             "require HOME evidence: phxfb_zc_lease_acquired stops rising, acquired-released == 0, "
+             "phxfb_zc_present_unconfirmed and phxfb_zc_scaled_release_deferred do not rise, the panel "
+             "picture is normal and the CPU copy-present path is visible; if this evidence is unavailable, "
+             "stop before any user-space mutation",
+             "close/drain shared surfaces: quit every sharing application (no process left, no new lease), "
+             "then debug.phx_surfshare=0",
+             "trial-stage.sh recover (restore the user-space files)",
+             "relaunch the app (WindowServer separately)"],
          "accept": "byte-identical live files restored, conf inode preserved, CPU copy path visible"},
     ],
     "unchanged": ["kernel ABI", "provider ABI v2", "EFI", "AuxKC", "NVRAM", "sysctl values", "WindowServer"],
@@ -229,9 +237,14 @@ def write_stage_tool():
     wrapper = WORK / "trial-stage.sh"
     wrapper.write_text("""#!/bin/sh
 # Stage/recover the frozen selector-23 NVMTL/Mesa pair.  NOT RUN by the package build.
-# The program preflights every live target, freezes bytes/metadata/backups,
-# signs in an isolated directory and installs only by atomic single-file
-# replacement; all live writes stop at the first failure and roll back.
+# The program preflights every live target, locks the target directories,
+# creates the backup directory exclusively (never removing a caller-supplied
+# path), freezes bytes/metadata/backups, signs in an isolated directory and
+# installs only by atomic single-file replacement; all live writes stop at the
+# first failure and roll back.  Disable one switch at a time: close
+# debug.phxfb_zerocopy first and require HOME evidence (pins acquired ==
+# released, no new presentations, normal picture) before closing
+# debug.phx_surfshare and running recover.
 #   ./trial-stage.sh status  [--gpubundles|--phxgpu|--both]
 #   ./trial-stage.sh stage   [--gpubundles|--phxgpu|--both] [--backup DIR]
 #   ./trial-stage.sh recover [--backup DIR]
@@ -248,13 +261,19 @@ exec /usr/bin/python3 "$HERE/trial_stage.py" --package "$HERE" "$@"
         "test": "tests/test_surface_trial_stage.py",
         "safety": [
             "preflight resolves every live target and refuses an unproven identity or permission",
-            "all targets and metadata (mode/owner/flags/times/xattrs) and the original conf bytes are frozen first",
-            "signs the bundle and dylib in a private staging directory, then codesign --verify --deep --strict",
+            "target directories and the backup are locked; a concurrent stage/recover refuses target-busy/backup-busy",
+            "the backup directory is created exclusively with an ownership token; a caller-supplied path is never removed",
+            "cleanup removes only this invocation's backup and only before the first live write",
+            "all targets and metadata (mode/owner/flags/times/xattrs) and the original conf bytes are frozen before any write",
+            "two distinct bundles get separate staged directories, backups and target ids; aliases stay one target",
+            "signs each bundle and dylib in a private staging directory, then codesign --verify --deep --strict",
             "live binaries are replaced only by a new file in the same directory and os.replace",
             "NVMTLDriver.bundle keeps its directory/Info.plist/nested libraries; only the executable and CodeResources",
-            "nvrm610.conf is rewritten in place to keep its inode and both hard links",
+            "grouped hard-linked dylib names are installed once and relinked to one new inode",
+            "nvrm610.conf is written in place once to keep its inode and both hard links; progress is durable before the write",
             "any failure after the first write rolls back every written target and verifies the original hashes",
-            "recover verifies every backup before writing; a bad backup refuses the whole recovery",
+            "recover proves the backup marker/token, verifies every backup and current hash, and refuses unrelated conf drift",
+            "a third conf hash is recovered only through a per-target progress record naming an interrupted in-place write",
         ],
     }
 
@@ -423,9 +442,33 @@ Staging and recovery (root; the tool preflights everything before writing):
 The tool signs in a private staging directory, verifies --deep --strict, and
 replaces live binaries only by atomic new-inode replacement; NVMTLDriver.bundle
 keeps its directory/Info.plist/nested libraries (only the executable and, when
-changed, CodeResources are replaced). nvrm610.conf is rewritten in place so its
-inode and both hard links survive. Any failure rolls back everything written;
-recover verifies every backup before writing and refuses a bad backup.
+changed, CodeResources are replaced). Two distinct bundles are staged and
+recovered independently (separate ids, directories and backups); aliases of one
+real bundle stay one target. Grouped hard-linked dylib names are written once
+and relinked to one new inode. nvrm610.conf is written in place once so its
+inode and both hard links survive; the write is preceded by a durable progress
+record, so an interrupted write is recoverable while an unrelated edit after a
+successful stage is refused, not silently discarded. The backup directory is
+created exclusively and a caller-supplied path is never removed; target
+directories and the backup are locked, so concurrent stage/recover runs refuse
+instead of interleaving. Any failure before the first live write removes only
+this invocation's backup; any failure after it rolls back everything written;
+recover proves the backup marker/token, verifies every backup before writing
+and refuses a bad backup. Run recover before staging again: a sequential second
+stage would freeze the already-staged bytes as its originals, while the first
+backup remains the only source of the true live bytes.
+
+Disable order for phase 3 (do not run recover first):
+  1. sudo sysctl -w debug.phxfb_zerocopy=0  (close the direct-scan gate)
+  2. require HOME evidence: phxfb_zc_lease_acquired stops rising and
+     acquired-released returns to 0, phxfb_zc_present_unconfirmed and
+     phxfb_zc_scaled_release_deferred do not rise, the panel picture is normal
+     and the CPU copy-present path is visible. A 0 sysctl readback alone is
+     not HOME proof: phxfb_zerocopy_sysctl discards zcDisableImmediate's
+     return. If this evidence is unavailable, stop before touching user-space.
+  3. quit every application sharing a surface, then sudo sysctl -w debug.phx_surfshare=0
+  4. ./trial-stage.sh recover --backup <the same backup>
+  5. relaunch the app (WindowServer separately)
 
 Missing offline (stated, not silently skipped):
 {missing}
@@ -528,7 +571,9 @@ def build(args):
                     "(the default) and both kernel gates are 0",
             "stage_program": "trial-stage.sh",
             "recover": "trial-stage.sh recover restores the frozen bytes/metadata (the conf keeps its inode) and "
-                       "removes the NVMTL_PHX_SURFSHARE line; relaunch the app (WindowServer separately) afterwards",
+                       "removes the NVMTL_PHX_SURFSHARE line. Run it only after debug.phxfb_zerocopy=0 with HOME "
+                       "evidence, the sharing applications have exited and debug.phx_surfshare=0; relaunch the app "
+                       "(WindowServer separately) afterwards. A 0 zerocopy readback alone is not HOME proof.",
             "never": ["no EFI/AuxKC/NVRAM/sysctl change", "no driver load or reboot by this package"],
         },
         "missing_offline": [
@@ -545,8 +590,10 @@ def build(args):
             "offline_this_pass": [
                 "make test (full)", "test_phx_surf_provider", "test_surf_share_publish", "test_nvmtl_publish",
                 "make test-core", "tests/test_mesa_nominate.cpp", "tests/test_mesa_nominate_patch.py",
-                "tests/test_surface_trial_stage.py (isolated stage/recover, hardlink/inode, bad signature, "
-                "bad backup, mid-install rollback, unwritable/wrong-target refusal)",
+                "tests/test_surface_trial_stage.py (31 isolated drills: stage/recover, two distinct signed "
+                "bundles, grouped hardlink identity, exclusive backup ownership/collision/concurrent start, "
+                "bad signature/backup, mid-install rollback, interrupted conf write vs operator drift, "
+                "backup/target lock refusal, foreign recovery metadata)",
                 "tools/build36_surface_package.py --verify-only", "surface_pair_package.py --verify-only",
             ],
             "pending_hardware": [
@@ -570,9 +617,13 @@ def build(args):
              "existing": "NullMoth P0 drop rule is documented and unit-tested in the offline classification",
              "pending": "no new P0 drops during the A/B window; none counted from a no-head/dark frame"},
             {"item": "copy-present after disable",
-             "existing": "the stage tool rewrites nvrm610.conf in place (inode preserved) and recover restores the "
-                         "frozen bytes; the kernel gates default 0; the drills prove byte-identical restoration",
-             "pending": "phase 3 on hardware: after relaunch the picture is normal and the CPU copy path is visible"},
+             "existing": "the stage tool writes nvrm610.conf in place once (inode preserved), keeps grouped dylib "
+                         "links one inode, and recover restores the frozen bytes after proving every backup; it "
+                         "refuses an unrelated conf edit and recovers an interrupted write only through its durable "
+                         "progress record; the kernel gates default 0",
+             "pending": "phase 3 on hardware: close debug.phxfb_zerocopy first, prove HOME (pins acquired==released, "
+                        "no new presentations/deferred releases, normal picture with CPU copy-present), then quit the "
+                        "sharing apps, close debug.phx_surfshare, recover and relaunch"},
         ],
         "files": {},
     }

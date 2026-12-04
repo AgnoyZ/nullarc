@@ -273,8 +273,13 @@ address or error string is returned.
 
 The two bundles are separate artefacts. Rollback, in order:
 
-1. `sysctl -w debug.phx_surfshare=0` and `debug.phxfb_zerocopy=0` (mutating
-   ops stop; clients drain; HOME returns).
+1. Close the direct-scan gate first: `sysctl -w debug.phxfb_zerocopy=0`, then
+   require confirmed HOME and normal copy-present (pins `acquired == released`,
+   no new presentations, stable unconfirmed/deferred counters, normal panel
+   picture). A 0 readback alone is not HOME proof: `phxfb_zerocopy_sysctl`
+   discards `zcDisableImmediate`'s return. Then quit the sharing clients and
+   `sysctl -w debug.phx_surfshare=0`. The full order is in
+   `docs/V2-SURFACE-TRIAL-PACKAGE.md` phase 3.
 2. PhxAccel: restore the live B20053A6 bundle (rebuilds from `d182b769` with
    the pinned SDK) — never a mixed pair with a different PhxBringup.
 3. PhxBringup: restore the #28 live `449631D4` bundle (rebuilds from
