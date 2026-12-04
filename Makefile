@@ -26,6 +26,7 @@ TESTS = $(TEST_BIN_DIR)/test_rdna3_discovery_uma \
         $(TEST_BIN_DIR)/test_surf_share_publish \
         $(TEST_BIN_DIR)/test_nvmtl_publish \
         $(TEST_BIN_DIR)/test_phx_surf_provider \
+        $(TEST_BIN_DIR)/test_mesa_nominate \
         $(TEST_BIN_DIR)/test_phx_topology \
         $(TEST_BIN_DIR)/test_phx_dcn_zerocopy \
         $(TEST_BIN_DIR)/test_phx_dcn_handoff \
@@ -183,6 +184,9 @@ $(TEST_BIN_DIR)/test_phx_surf_provider: tests/test_phx_surf_provider.cpp tests/f
 $(TEST_BIN_DIR)/test_nmplugin_video_decode_gate: tests/test_nmplugin_video_decode_gate.c src/nmplugin/nvmtl_video_decode_gate.h | $(TEST_BIN_DIR)
 	$(CC) -std=c11 -Wall -Wextra -Werror -O2 $< -o $@
 
+$(TEST_BIN_DIR)/test_mesa_nominate: tests/test_mesa_nominate.cpp src/nmplugin/ac_darwin_nominate.h | $(TEST_BIN_DIR)
+	$(CXX) $(CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all $< -o $@
+
 test: $(TESTS)
 	python3 -B tests/test_release_pci_matches.py
 	python3 -B tests/test_render_surface_clear.py
@@ -209,6 +213,7 @@ test: $(TESTS)
 	CXX="$(CXX)" python3 -B tests/test_build34_dcn_render_map.py
 	CXX="$(CXX)" python3 -B tests/test_build34_dcn_exact_writer.py
 	python3 -B tests/test_build34_dcn_render_write.py
+	python3 -B tests/test_mesa_nominate_patch.py
 	python3 -B tests/test_build34_dcn_radv_binding.py
 	python3 -B tests/test_build34_present_copy_host.py
 	python3 -B tests/test_build34_map_observation.py

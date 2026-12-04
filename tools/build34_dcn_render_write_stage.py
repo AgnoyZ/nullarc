@@ -4,11 +4,11 @@ import hashlib
 
 
 INPUTS = {
-    "NVMTLDevice.m": "3702762bcaa15730d51665c9f100b580727a4f3c9eb75e24b3c7356c9cd88a4d",
+    "NVMTLDevice.m": "15de73818625aa6f5f4b826f39ec6959ca11a24094dc16c27e650d1c179aa0b5",
     "NVMTLObjects.m": "0456902b2e085ac51aaf93e2ad04a66f965236c47e5a5832226d86a22c78e867",
     "NVMTLEventSync.m": "68c6cd55d5a8199c8499d46aabe5aae5c475ba5b787b475fc0f0d2aee9814430",
-    "nvmtl_vk.c": "61c2e9c019b3e33ee019279d0d8be2ac53e98a458f9852bc13b09a77056932de",
-    "nvmtl_vk.h": "23ae992d1f7d60086e227ef03987bbbd2dcd84788b05eea6bc6a0a709b8e05d3",
+    "nvmtl_vk.c": "9fd039b9f940083411db82ebbbf31fa7fe9dda074f84af5e1b812b637e3ace80",
+    "nvmtl_vk.h": "d1960f9f9cc05deafd3ba0de1b099f7e96097d26d37caab3a96a03f07204e6a8",
 }
 
 
@@ -28,8 +28,8 @@ def stage(inputs):
     header = "nvmtl_vk.h"
     replace(header, '#include "nvmtl_sample_positions.h"\n',
             '#include "nvmtl_sample_positions.h"\n#include "build34_dcn_render_write.h"\n')
-    replace(header, "uint32_t sharedBo; /* selector-23 canonical Shared Bo this buffer wraps: RELEASE it when the buffer dies */ } nvk_buffer;",
-            "uint32_t sharedBo; /* selector-23 canonical Shared Bo this buffer wraps: RELEASE it when the buffer dies */ unsigned dcn_host_allocation; } nvk_buffer;")
+    replace(header, "nvmtl_ss_grant sharedGrant; /* selector-23 grant this buffer actually wrapped (zero = none): retire it, never assume it */ } nvk_buffer;",
+            "nvmtl_ss_grant sharedGrant; /* selector-23 grant this buffer actually wrapped (zero = none): retire it, never assume it */ unsigned dcn_host_allocation; } nvk_buffer;")
     replace(header, "uint64_t up_token; } nvk_image;",
             "uint64_t up_token; nvmtl_dcn_attachment dcn_attachment; } nvk_image;")
     replace(header, "               } nvk_cmdbuf;",

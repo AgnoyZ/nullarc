@@ -87,15 +87,52 @@ int nvmtl_surf_share_publish(uint32_t surfaceID, uint64_t *seqOut);
 int nvmtl_surf_share_arm(uint32_t surfaceID);
 
 /* Canonical backing for a real producer that writes an IOSurface's own pages. After nvmtl_surf_share_bind() the
- * cached export's Shared Bo is this process's writable grant over the canonical backing. The host path nominates
- * that exact Bo (by host pointer + span) to RADV before VK_EXT_external_memory_host imports the surface's pages;
- * RADV then wraps/maps THIS Bo at the render resource's real VA instead of a fresh Host Bo, so a submitted ticket
- * can bind to it. Nomination grants nothing by itself: the kernel still proves the ticket/backing in ARM. */
-int nvmtl_surf_share_canonical_bo(uint32_t surfaceID, uint32_t *boOut);
-int nvmtl_surf_share_nominate(uint32_t surfaceID, const void *base, uint64_t span);
-void nvmtl_surf_share_nominate_clear(const void *base);
-/* RELEASE one exact canonical Bo (the buffer wrapping it was destroyed); the matching cache entry is dropped. */
-int nvmtl_surf_share_release_bo(uint32_t bo);
+ * cached export's Shared Bo is this process's writable grant over the canonical backing. A grant names the exact
+ * export AND the registration that made it, so a buffer from an earlier registration can never retire a newer
+ * binding that happens to reuse the same kext handle number. */
+typedef struct {
+    uint32_t bo;          /* selector-23 Shared Bo handle (0 = no grant) */
+    uint32_t surfaceID;   /* the exported surface */
+    uint64_t connection;  /* registration that exported it */
+    uint64_t epoch;       /* registration epoch (the number alone is not identity) */
+} nvmtl_ss_grant;
+
+/* The live cached grant for `surfaceID` on the current registration, or -1. */
+int nvmtl_surf_share_grant(uint32_t surfaceID, nvmtl_ss_grant *out);
+
+/* Pair one host-import attempt with the canonical grant: publishes a nomination carrying (handle, connection,
+ * epoch) to the paired RADV. Returns 0 and sets *tokenOut; -1 when the RADV has no nomination ABI, the grant is not
+ * the live binding, or the argument is bad. Nothing is claimed by this call. */
+int nvmtl_surf_share_nominate_grant(const nvmtl_ss_grant *grant, const void *base, uint64_t span,
+                                    uint64_t *tokenOut);
+
+/* Ask RADV what that exact token's import actually produced. Returns 0 ONLY when the wrapper installed by the
+ * import is exactly this grant's kext handle and still the live binding on the same connection/epoch; every
+ * fallback (no wrapper, duplicate view, superseded nomination, registration change) returns -1. */
+int nvmtl_surf_share_claim_grant(const nvmtl_ss_grant *grant, uint64_t token);
+
+/* Withdraw a nomination whose import is over (no-op once consumed/superseded). */
+void nvmtl_surf_share_withdraw_nomination(uint64_t token);
+
+/* Retire this exact grant after the buffer that wrapped it is gone. A grant from an earlier registration never
+ * touches the replacement connection's selector (its per-connection handle space may name a different grant); the
+ * kernel frees it when that connection closes. Returns 0 only when THIS registration's exact entry was released. */
+int nvmtl_surf_share_retire_grant(const nvmtl_ss_grant *grant);
+
+/* Host import with the nomination/consume/claim sequence tied to one import. `import` is the ordinary host import
+ * (0 on success, nonzero on failure, exactly like nvmtl_vk_buffer_import_host). The nominated attempt is retried
+ * once WITHOUT a nomination if it fails, and that retry can never own the grant. On success *grantOut receives the
+ * identity the successful import was nominated with (zero when none) and *ownedOut is 1 only when the import
+ * actually wrapped that exact grant and it is still the live binding. */
+typedef int (*nvmtl_ss_host_import_fn)(void *ctx, const void *base, uint64_t span);
+int nvmtl_surf_share_import_host(uint32_t surfaceID, const void *base, uint64_t span,
+                                 nvmtl_ss_host_import_fn import, void *ctx,
+                                 nvmtl_ss_grant *grantOut, int *ownedOut);
+
+/* Offline test hook only: model an ICD without the nomination ABI by making the v2 symbols unavailable (0) or
+ * restoring whatever register_provider resolved (1). Production never calls it. */
+void nvmtl_ss_test_set_nominate_available(int available);
+
 // RELEASE the bound Bo for one surface (exactly once; the entry is dropped).
 int nvmtl_surf_share_release(uint32_t surfaceID);
 

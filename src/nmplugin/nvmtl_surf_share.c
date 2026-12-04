@@ -67,14 +67,21 @@ nvmtl_ss_declare_target_fn nvmtl_ss_declare_target;
 nvmtl_ss_clear_target_fn nvmtl_ss_clear_target;
 nvmtl_ss_submit_receipt_fn nvmtl_ss_submit_receipt;
 
-typedef int (*nvmtl_ss_nominate_fn)(const void *ptr, uint64_t size, uint32_t handle);
-typedef void (*nvmtl_ss_clear_nominate_fn)(const void *ptr);
+/* Additive RADV exports (mesa-patches-phoenix 0010): pair one canonical Shared Bo with one host import and report
+ * what that import actually wrapped. An older dylib has none of these symbols; the host path then keeps its
+ * ordinary Host Bo and claims no ownership at all. */
+typedef uint64_t (*nvmtl_ss_nominate_fn)(const void *ptr, uint64_t size, uint32_t handle, uint64_t connection,
+                                         uint64_t epoch);
+typedef void (*nvmtl_ss_clear_nominate_fn)(uint64_t token);
+typedef int (*nvmtl_ss_import_result_fn)(uint64_t token, uint32_t *handle, uint64_t *connection, uint64_t *epoch,
+                                         uint32_t *wrapped);
 
 static nvmtl_ss_set_provider_fn g_ss_set_provider;
-/* Additive RADV export (mesa-patches-phoenix 0008): nominate an existing kext Bo for the next host import. An
- * older dylib has no such symbol; the host path then keeps its ordinary Host Bo (no claim is made). */
 static nvmtl_ss_nominate_fn g_ss_nominate;
 static nvmtl_ss_clear_nominate_fn g_ss_clear_nominate;
+static nvmtl_ss_import_result_fn g_ss_import_result;
+static int g_ss_nominate_available;   /* all three v2 symbols resolved at registration */
+static int g_ss_nominate_resolved;    /* what registration resolved, for the offline availability hook */
 static struct nvmtl_ss_provider_v1 g_ss_provider;
 static int g_ss_provider_installed;
 static int nvmtl_ss_ticket_hooks_installed;
@@ -319,8 +326,11 @@ void nvmtl_surf_share_register_provider(void *icd_handle)
     nvmtl_ss_clear_target_fn clear = (nvmtl_ss_clear_target_fn)dlsym(icd_handle, "radv_darwin_surf_share_clear_target");
     nvmtl_ss_submit_receipt_fn receipt = (nvmtl_ss_submit_receipt_fn)dlsym(icd_handle, "radv_darwin_surf_share_submit_receipt");
     /* Additive: absent on an older dylib, in which case the host path imports an ordinary Host Bo. */
-    g_ss_nominate = (nvmtl_ss_nominate_fn)dlsym(icd_handle, "radv_darwin_surf_share_nominate_host_bo");
-    g_ss_clear_nominate = (nvmtl_ss_clear_nominate_fn)dlsym(icd_handle, "radv_darwin_surf_share_clear_host_bo");
+    g_ss_nominate = (nvmtl_ss_nominate_fn)dlsym(icd_handle, "radv_darwin_surf_share_nominate_host_bo_v2");
+    g_ss_clear_nominate = (nvmtl_ss_clear_nominate_fn)dlsym(icd_handle, "radv_darwin_surf_share_clear_host_bo_v2");
+    g_ss_import_result = (nvmtl_ss_import_result_fn)dlsym(icd_handle, "radv_darwin_surf_share_host_import_result");
+    g_ss_nominate_available = g_ss_nominate && g_ss_clear_nominate && g_ss_import_result;
+    g_ss_nominate_resolved = g_ss_nominate_available;
     /* Version 2 adds connection-scoped clear/declare/receipt; an older dylib keeps the old path. */
     if (!available || !g_ss_set_provider || !declare || !clear || !receipt || available() != 2) {
         g_ss_set_provider = NULL;
@@ -622,53 +632,135 @@ int nvmtl_surf_share_release(uint32_t surfaceID)
     return r == PHX_SS_C_OK ? 0 : -1;
 }
 
-/* The exact Shared Bo this surface's export created on the live registration, or 0. The host path nominates it to
- * RADV so the render resource is that canonical backing, not a separate Host Bo over the same pages. */
-int nvmtl_surf_share_canonical_bo(uint32_t surfaceID, uint32_t *boOut)
+/* The live cached grant for one surface, including the registration that exported it. binding_locked() already
+ * requires the CURRENT connection and epoch, so a returned grant is live by construction. */
+int nvmtl_surf_share_grant(uint32_t surfaceID, nvmtl_ss_grant *out)
 {
-    if (boOut) *boOut = 0;
-    if (!surfaceID || !boOut) return -1;
+    if (out) memset(out, 0, sizeof *out);
+    if (!surfaceID || !out) return -1;
     pthread_mutex_lock(&g_ss_lock);
     const struct nvmtl_ss_binding *slot = binding_locked(surfaceID);
-    const uint32_t bo = slot ? slot->bo : 0;
+    if (slot && slot->bo) {
+        out->bo = slot->bo;
+        out->surfaceID = slot->surfaceID;
+        out->connection = slot->connection;
+        out->epoch = slot->epoch;
+    }
     pthread_mutex_unlock(&g_ss_lock);
-    *boOut = bo;
-    return bo ? 0 : -1;
+    return out->bo ? 0 : -1;
 }
 
-/* Pair (base, span) with the canonical Bo for exactly one upcoming host import. RADV wraps that Bo; a nominated
- * import that fails leaves the caller to retry the ordinary host import (nomination_clear + a second call). */
-int nvmtl_surf_share_nominate(uint32_t surfaceID, const void *base, uint64_t span)
+/* Publish the grant for exactly one upcoming host import. The Mesa side pairs (pointer, size) with the handle and
+ * echoes (handle, connection, epoch) in the import's result, so ownership is decided by that result, never by the
+ * mere existence of ssBo. */
+int nvmtl_surf_share_nominate_grant(const nvmtl_ss_grant *grant, const void *base, uint64_t span,
+                                    uint64_t *tokenOut)
 {
-    if (!base || !span || !g_ss_nominate) return -1;
-    uint32_t bo = 0;
-    if (nvmtl_surf_share_canonical_bo(surfaceID, &bo) || !bo) return -1;
-    return g_ss_nominate(base, span, bo) == 0 ? 0 : -1;
-}
-
-void nvmtl_surf_share_nominate_clear(const void *base)
-{
-    if (g_ss_clear_nominate) g_ss_clear_nominate(base);
-}
-
-/* The buffer that wrapped the canonical Bo is gone: retire exactly that grant. A buffer from an earlier
- * registration must NOT be RELEASEed on the replacement connection: BO handles are per-connection, so the number
- * can name a different grant there. With no live-registration entry for this Bo, the grant belongs to the dead
- * connection, whose close frees it; this function then touches nothing. */
-int nvmtl_surf_share_release_bo(uint32_t bo)
-{
-    if (!bo) return -1;
+    if (tokenOut) *tokenOut = 0;
+    if (!grant || !grant->bo || !base || !span || !g_ss_nominate_available) return -1;
+    /* Re-check the exact entry right before publishing: a clear/re-adopt or a rebound surface may have moved it
+     * between grant() and here. */
+    int live;
     pthread_mutex_lock(&g_ss_lock);
+    const struct nvmtl_ss_binding *slot = binding_locked(grant->surfaceID);
+    live = slot && slot->bo == grant->bo && slot->connection == grant->connection &&
+           slot->epoch == grant->epoch && grant->connection == g_ss_connection && grant->epoch == g_ss_epoch;
+    pthread_mutex_unlock(&g_ss_lock);
+    if (!live) return -1;
+    const uint64_t token = g_ss_nominate(base, span, grant->bo, grant->connection, grant->epoch);
+    if (!token) return -1;
+    if (tokenOut) *tokenOut = token;
+    return 0;
+}
+
+/* 0 only when the import that consumed `token` actually installed a wrapper for THIS grant's handle and the grant is
+ * still the live binding of the same registration+epoch. Anything else is a fallback the caller must not own. */
+int nvmtl_surf_share_claim_grant(const nvmtl_ss_grant *grant, uint64_t token)
+{
+    if (!grant || !grant->bo || !token || !g_ss_import_result) return -1;
+    uint32_t handle = 0, wrapped = 0;
+    uint64_t connection = 0, epoch = 0;
+    if (g_ss_import_result(token, &handle, &connection, &epoch, &wrapped) != 0) return -1;
+    if (!wrapped || handle != grant->bo || connection != grant->connection || epoch != grant->epoch) return -1;
+    pthread_mutex_lock(&g_ss_lock);
+    const struct nvmtl_ss_binding *slot = binding_locked(grant->surfaceID);
+    const int owned = slot && slot->bo == grant->bo && slot->connection == grant->connection &&
+                      slot->epoch == grant->epoch && grant->connection == g_ss_connection &&
+                      grant->epoch == g_ss_epoch;
+    pthread_mutex_unlock(&g_ss_lock);
+    return owned ? 0 : -1;
+}
+
+void nvmtl_surf_share_withdraw_nomination(uint64_t token)
+{
+    if (token && g_ss_clear_nominate) g_ss_clear_nominate(token);
+}
+
+/* Retire exactly this grant. A buffer from an earlier registration must NOT be RELEASEed on the replacement
+ * connection: BO handles are per-connection, so the number can name a different grant there (a same-numbered new
+ * grant is exactly what the fixture forces). With no live-registration entry for this identity, the grant belongs
+ * to the dead connection, whose close frees it; this function then touches nothing. */
+int nvmtl_surf_share_retire_grant(const nvmtl_ss_grant *grant)
+{
+    if (!grant || !grant->bo) return -1;
+    pthread_mutex_lock(&g_ss_lock);
+    if (grant->connection != g_ss_connection || grant->epoch != g_ss_epoch) {
+        pthread_mutex_unlock(&g_ss_lock);
+        return -1;   /* dead registration: never touch the live selector */
+    }
     phx_ss_client *c = NULL;
     for (unsigned i = 0; i < NVMTL_SS_MAX_SURFACES; i++) {
         struct nvmtl_ss_binding *b = &g_ss_bindings[i];
-        if (!b->surfaceID || b->bo != bo || b->connection != g_ss_connection || b->epoch != g_ss_epoch) continue;
+        if (!b->surfaceID || b->bo != grant->bo || b->surfaceID != grant->surfaceID ||
+            b->connection != grant->connection || b->epoch != grant->epoch)
+            continue;
         *b = (struct nvmtl_ss_binding){0};
         c = nvmtl_ss_borrowed_client_locked();
         break;
     }
     pthread_mutex_unlock(&g_ss_lock);
-    return c && phx_ss_release(c, bo) == PHX_SS_C_OK ? 0 : -1;
+    return c && phx_ss_release(c, grant->bo) == PHX_SS_C_OK ? 0 : -1;
+}
+
+void nvmtl_ss_test_set_nominate_available(int available)
+{
+    g_ss_nominate_available = available ? g_ss_nominate_resolved : 0;
+}
+
+int nvmtl_surf_share_import_host(uint32_t surfaceID, const void *base, uint64_t span,
+                                 nvmtl_ss_host_import_fn import, void *ctx,
+                                 nvmtl_ss_grant *grantOut, int *ownedOut)
+{
+    if (grantOut) memset(grantOut, 0, sizeof *grantOut);
+    if (ownedOut) *ownedOut = 0;
+    if (!import) return -1;
+
+    nvmtl_ss_grant grant;
+    uint64_t token = 0;
+    const int nominated = nvmtl_surf_share_grant(surfaceID, &grant) == 0 &&
+                          nvmtl_surf_share_nominate_grant(&grant, base, span, &token) == 0;
+    int r = import(ctx, base, span);
+    int owned = 0;
+    if (nominated) {
+        owned = nvmtl_surf_share_claim_grant(&grant, token) == 0;
+        nvmtl_surf_share_withdraw_nomination(token);
+    }
+    if (r && nominated) {
+        /* The nominated attempt failed: retry the ordinary host import WITHOUT a nomination. That retry creates a
+         * Host Bo (or nothing), so it can never own the canonical grant. */
+        r = import(ctx, base, span);
+        owned = 0;
+    }
+    if (r == 0) {
+        /* grantOut names the identity this import was NOMINATED with; without a nomination it is zero, so a
+         * caller can never mistake a plain Host Bo for a grant-carrying import. */
+        if (grantOut) {
+            if (nominated) *grantOut = grant;
+            else memset(grantOut, 0, sizeof *grantOut);
+        }
+        if (ownedOut) *ownedOut = owned;
+    }
+    return r;
 }
 
 void nvmtl_surf_share_close(void)
