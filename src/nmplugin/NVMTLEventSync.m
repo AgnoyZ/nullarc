@@ -801,6 +801,7 @@ static void nvmtl_gsub_ahead_pass1(void) {
             if (receiptTarget && published && result == 0) {
                 nvmtl_ss_publish_receipt_t publishReceipt = {0};
                 publishReceipt.connection = part->ssReceipt.connection;
+                publishReceipt.epoch = part->ssReceipt.epoch;
                 publishReceipt.seq = part->ssReceipt.seq;
                 publishReceipt.surfaceID = part->ssReceipt.surfaceID;
                 publishReceipt.plane = part->ssReceipt.plane;

@@ -202,8 +202,15 @@ extern nvmtl_ss_clear_target_fn nvmtl_ss_clear_target;
 extern nvmtl_ss_submit_receipt_fn nvmtl_ss_submit_receipt;
 /* The borrowed connection whose submit tickets this process may publish; 0 on the old path. */
 uint64_t nvmtl_ss_connection(void);
-/* Ticket identity for one exact successful submit, copied out of the winsys under the submit mutex. */
-typedef struct { uint64_t connection; uint64_t seq; uint32_t surfaceID, plane, generation; } nvmtl_ss_receipt;
+/* Ticket identity for one exact successful submit, copied out of the winsys under the submit mutex. `epoch`
+ * identifies the provider registration that received the ticket: io_connect_t names can be reused after close, so
+ * a matching numeric connection alone can never prove that a receipt belongs to the current registration. */
+typedef struct {
+    uint64_t connection;
+    uint64_t epoch;
+    uint64_t seq;
+    uint32_t surfaceID, plane, generation;
+} nvmtl_ss_receipt;
 typedef struct nvmtl_inflight nvmtl_inflight;
 void nvmtl_ss_inflight_receipt(const nvmtl_inflight *f, nvmtl_ss_receipt *out);
 nvmtl_inflight *nvmtl_vk_inflight_new(void);

@@ -17,7 +17,11 @@ extern nvmtl_ss_declare_target_fn nvmtl_ss_declare_target;
 extern nvmtl_ss_clear_target_fn nvmtl_ss_clear_target;
 extern nvmtl_ss_submit_receipt_fn nvmtl_ss_submit_receipt;
 uint64_t nvmtl_ss_connection(void);
+uint64_t nvmtl_ss_epoch(void);
 void *nvmtl_ss_provider_adopt_for_test(uint64_t, int *);
+void nvmtl_ss_provider_clear_for_test(uint64_t connection);
+extern void (*nvmtl_ss_test_after_validate)(uint64_t connection);
+extern void (*nvmtl_ss_test_after_arm)(uint64_t connection);
 }
 #include "../src/nmplugin/nvmtl_surf_share.h"
 #include "../src/uapi/phx_surf_share_c.h"
@@ -44,7 +48,8 @@ struct MesaProvider {
     void (*note_submit)(uint64_t, uint32_t, uint32_t, uint32_t);
 };
 static MesaProvider *gInstalled;
-static void setProvider(const MesaProvider *p) { gInstalled = const_cast<MesaProvider *>(p); }
+static MesaProvider *gProvider;
+static void setProvider(const MesaProvider *p) { gInstalled = const_cast<MesaProvider *>(p); gProvider = gInstalled; }
 static int available(void) { return 2; }
 struct Target { uint64_t connection; uint32_t s, p, g; } gDeclared;
 static void declareTarget(uint64_t connection, uint32_t s, uint32_t p, uint32_t g) {
@@ -77,11 +82,15 @@ static void enable() { setenv("NVMTL_PHX_SURFSHARE", "1", 1); }
 // One Mesa submit transaction: declare under the submit mutex, make ONE fake kernel submit, capture the receipt,
 // revoke the declaration, and only then hand the exact receipt identity to the plugin.
 static phxtest::FakeSurfShareTransport *gSubmitConn;
-static uint64_t targetedSubmit(uint64_t connection, uint32_t surfaceID, uint32_t generation) {
+static uint64_t targetedSubmitOn(phxtest::FakeSurfShareTransport *submitConn, uint64_t connection,
+                                 uint32_t surfaceID, uint32_t generation) {
     assert(nvmtl_ss_declare_target && nvmtl_ss_clear_target && nvmtl_ss_submit_receipt);
+    gConn = connection;
+    gDeclared = {};
+    gReceiptSeq = 0;
     nvmtl_ss_declare_target(connection, surfaceID, 0, generation);
-    assert(gSubmitConn);
-    uint64_t seq = gSubmitConn->submit(surfaceID, 0, true);
+    assert(submitConn);
+    uint64_t seq = submitConn->submit(surfaceID, 0, true);
     gReceiptSeq = seq;
     nvmtl_ss_provider_note_submit_for(seq, surfaceID, 0, generation);
     uint32_t rs = 0, rp = 0, rg = 0; uint64_t rq = 0;
@@ -89,6 +98,9 @@ static uint64_t targetedSubmit(uint64_t connection, uint32_t surfaceID, uint32_t
     nvmtl_ss_clear_target(connection);
     assert(got && rq == seq && rs == surfaceID && rp == 0 && rg == generation);
     return seq;
+}
+static uint64_t targetedSubmit(uint64_t connection, uint32_t surfaceID, uint32_t generation) {
+    return targetedSubmitOn(gSubmitConn, connection, surfaceID, generation);
 }
 
 void testProviderLifecycleAndInterleaving() {
@@ -103,7 +115,7 @@ void testProviderLifecycleAndInterleaving() {
 
     // Real production registration: resolves the exported callbacks through dlsym and installs our v2 provider.
     nvmtl_surf_share_register_provider((void *)0x1);
-    assert(gInstalled && gInstalled->version == 2);
+    assert(gProvider && gProvider->version == 2);
     int capable = 0;
     // The offline C shim's transport factory supplies the fake connection; production uses the real borrowed
     // io_connect_t directly (createBorrowedN48nTransport). This is the same adopt callback the plugin installs.
@@ -142,7 +154,7 @@ void testProviderLifecycleAndInterleaving() {
     assert(earlier < later);
     assert(nvmtl_ss_note_submit_transaction(earlier, kSurfaceA, 0, 9));
     nvmtl_ss_publish_receipt_t firstReceiptBug = {};
-    firstReceiptBug.connection = gConn; firstReceiptBug.seq = earlier; firstReceiptBug.surfaceID = kSurfaceA; firstReceiptBug.plane = 0; firstReceiptBug.generation = 9;
+    firstReceiptBug.connection = gConn; firstReceiptBug.epoch = nvmtl_ss_epoch(); firstReceiptBug.seq = earlier; firstReceiptBug.surfaceID = kSurfaceA; firstReceiptBug.plane = 0; firstReceiptBug.generation = 9;
     out = 0;
     const int firstResult = nvmtl_ss_publish_receipt(&firstReceiptBug, &out);
     // The caller's exact ticket is published, NOT the newest ticket for the generation.
@@ -170,7 +182,7 @@ void testProviderLifecycleAndInterleaving() {
     uint64_t seqB = targetedSubmit(gConn, kSurfaceB, 1);
     assert(phx_ss_submit_for_surface_generation(kSurfaceB, 0, 1) == seqB);
     nvmtl_ss_publish_receipt_t bReceipt = {};
-    bReceipt.connection = gConn; bReceipt.seq = seqB; bReceipt.surfaceID = kSurfaceB; bReceipt.generation = 1;
+    bReceipt.connection = gConn; bReceipt.epoch = nvmtl_ss_epoch(); bReceipt.seq = seqB; bReceipt.surfaceID = kSurfaceB; bReceipt.generation = 1;
     assert(nvmtl_ss_note_submit_transaction(seqB, kSurfaceB, 0, 1));
     assert(nvmtl_ss_publish_receipt(&bReceipt, &out) == 0 && out == seqB);
 
@@ -178,7 +190,7 @@ void testProviderLifecycleAndInterleaving() {
     const uint64_t bad = targetedSubmit(gConn, kSurfaceA, 10);
     radvConn->setAckOverride(bad + 7);
     nvmtl_ss_publish_receipt_t badReceipt = {};
-    badReceipt.connection = gConn; badReceipt.seq = bad; badReceipt.surfaceID = kSurfaceA; badReceipt.generation = 10;
+    badReceipt.connection = gConn; badReceipt.epoch = nvmtl_ss_epoch(); badReceipt.seq = bad; badReceipt.surfaceID = kSurfaceA; badReceipt.generation = 10;
     out = 999;
     assert(nvmtl_ss_note_submit_transaction(bad, kSurfaceA, 0, 10));
     assert(nvmtl_ss_publish_receipt(&badReceipt, &out) != 0 && out == 0);
@@ -224,7 +236,7 @@ void testProviderLifecycleAndInterleaving() {
     assert(nvmtl_ss_publish_receipt(&current, &out) != 0 && out == 0);
     uint64_t first = targetedSubmit(gConn, kSurfaceA, 1);
     nvmtl_ss_publish_receipt_t firstReceipt = {};
-    firstReceipt.connection = gConn; firstReceipt.seq = first; firstReceipt.surfaceID = kSurfaceA; firstReceipt.generation = 1;
+    firstReceipt.connection = gConn; firstReceipt.epoch = nvmtl_ss_epoch(); firstReceipt.seq = first; firstReceipt.surfaceID = kSurfaceA; firstReceipt.generation = 1;
     assert(nvmtl_ss_note_submit_transaction(first, kSurfaceA, 0, 1));
     assert(nvmtl_ss_publish_receipt(&firstReceipt, &out) == 0 && out == firstReceipt.seq);
 
@@ -235,6 +247,164 @@ void testProviderLifecycleAndInterleaving() {
     gWorld = nullptr;
     gInstalled = nullptr;
     std::puts("[PASS] real dlsym callbacks: connection-scoped close, re-register first frame, exact ACK, interleaving");
+}
+
+// Lifecycle boundary regression: switching registration between validation and ARM, or between ARM and COMPOSITE,
+// must not use the replacement client for a receipt minted by the old connection. A fake selector-23 call count
+// makes the prohibited call visible; the fake kernel itself refuses the foreign ticket.
+static bool gSwitchAtValidate = false;
+static phxtest::FakeSurfShareWorld *gSwitchWorld = nullptr;
+static phxtest::FakeSurfShareTransport *gSwitchConn = nullptr;
+static phx_ss_client *gSwitchPreopened;
+static void switchRegistrationNow(uint64_t currentConnection) {
+    nvmtl_ss_provider_clear_for_test(currentConnection);
+    phx_ss_adopt_process_client(gSwitchPreopened);
+    gConn = gSwitchWorld->idOf(gSwitchConn);
+    int capable = 0;
+    assert(nvmtl_ss_provider_adopt_client_for_test(gSwitchPreopened, gConn, &capable));
+}
+static void switchRegistration(uint64_t currentConnection) {
+    if (gSwitchAtValidate) switchRegistrationNow(currentConnection);
+}
+static void switchRegistrationAtArm(uint64_t currentConnection) {
+    if (!gSwitchAtValidate) switchRegistrationNow(currentConnection);
+}
+
+void testRegistrationBoundarySwitch() {
+    enable();
+    phxtest::FakeSurfShareWorld world;
+    phxtest::FakeSurfShareTransport *first = world.connect(true);
+    phxtest::FakeSurfShareTransport *reopened = world.connect(true);
+    uint64_t originalConn = world.idOf(first);
+    uint64_t replacementConn = world.idOf(reopened);
+    gWorld = &world;
+    gSubmitConn = first;
+    gNext = first;
+    gPhxSsTransportFactory = &fakeFactory;
+    int capable = 0;
+    phx_ss_client *oldClient = phx_ss_open(&capable);
+    assert(oldClient && capable);
+    phx_ss_adopt_process_client(oldClient);
+    assert(gProvider && gProvider->version == 2);
+    void *borrowed = nvmtl_ss_provider_adopt_for_test(originalConn, &capable);
+    assert(borrowed && capable && nvmtl_ss_connection() == originalConn);
+    assert(nvmtl_surf_share_bind(kSurfaceA, 0, 1, 1920, 1080, 7680, 8294400ull) == 0);
+
+    gSwitchWorld = &world;
+    gSwitchConn = reopened;
+    gNext = reopened;
+    gSwitchPreopened = phx_ss_open(&capable);
+    assert(gSwitchPreopened && capable);
+    gNext = first;
+    const uint64_t seq = targetedSubmitOn(first, originalConn, kSurfaceA, 21);
+    assert(nvmtl_ss_note_submit_transaction(seq, kSurfaceA, 0, 21));
+    nvmtl_ss_publish_receipt_t receipt = {};
+    receipt.connection = originalConn;
+    receipt.epoch = nvmtl_ss_epoch();
+    receipt.seq = seq;
+    receipt.surfaceID = kSurfaceA;
+    receipt.generation = 21;
+
+    for (int boundary = 0; boundary < 2; ++boundary) {
+        phxtest::FakeSurfShareTransport *conn = first;
+        phxtest::FakeSurfShareTransport *replacement = reopened;
+        gSubmitConn = conn;
+        gNext = replacement;
+        int before = conn->calls();
+        int replacementBefore = replacement->calls();
+        gSwitchAtValidate = boundary == 0;
+        nvmtl_ss_test_after_validate = switchRegistration;
+        nvmtl_ss_test_after_arm = switchRegistrationAtArm;
+        uint64_t out = 999;
+        const int rc = nvmtl_ss_publish_receipt(&receipt, &out);
+        nvmtl_ss_test_after_validate = nullptr;
+        nvmtl_ss_test_after_arm = nullptr;
+        const int calls = conn->calls() - before;
+        const int replacementCalls = replacement->calls() - replacementBefore;
+        std::printf("boundary %d old=%llu replacement=%llu rc=%d old_calls=%d replacement_calls=%d\n", boundary,
+                    (unsigned long long)originalConn, (unsigned long long)replacementConn, rc, calls,
+                    replacementCalls);
+        assert(rc != 0 && out == 0);
+        // Validation switch: no selector call at all. ARM switch: ARM on the ORIGINAL connection only, and the
+        // deferred registration change blocks COMPOSITE. The replacement connection is never touched.
+        assert(calls == (boundary == 0 ? 0 : 1));
+        assert(replacementCalls == 0);
+        assert(world.versionState(kSurfaceA, 0, seq) != PHXN_SS_STATE_COMPOSITED);
+
+        // Reset for the next boundary on a fresh registration and a fresh exact receipt.
+        gProvider->clear_registration(gConn);
+        phx_ss_clear_submits();
+        gConn = originalConn;
+        gSubmitConn = first;
+        gNext = first;
+        phx_ss_client *reset = phx_ss_open(&capable);
+        assert(reset && capable);
+        phx_ss_adopt_process_client(reset);
+        assert(nvmtl_ss_provider_adopt_for_test(originalConn, &capable));
+        const uint64_t next = targetedSubmitOn(first, originalConn, kSurfaceA, 22 + boundary);
+        assert(nvmtl_ss_note_submit_transaction(next, kSurfaceA, 0, 22 + boundary));
+        receipt.epoch = nvmtl_ss_epoch();
+        receipt.seq = next;
+        receipt.generation = 22 + boundary;
+    }
+    phx_ss_clear_submits();
+    nvmtl_surf_share_close();
+    gPhxSsTransportFactory = nullptr;
+    std::puts("[PASS] registration switch at validate->ARM and ARM->COMPOSITE cannot redirect a receipt");
+}
+
+// A late completion must not re-note the old receipt into a replacement connection's ticket ring, even if the
+// io_connect_t number is numerically reused. The epoch is part of receipt identity.
+void testSameNumberReopenAndLateCompletion() {
+    enable();
+    phxtest::FakeSurfShareWorld world;
+    phxtest::FakeSurfShareTransport *old = world.connect(true);
+    gWorld = &world;
+    gSubmitConn = old;
+    gNext = old;
+    gPhxSsTransportFactory = &fakeFactory;
+    int capable = 0;
+    phx_ss_client *oldClient = phx_ss_open(&capable);
+    assert(oldClient && capable);
+    phx_ss_adopt_process_client(oldClient);
+    const uint64_t reusedNumber = world.idOf(old);
+    uint64_t originalEpoch = 0;
+    void *borrowed = nvmtl_ss_provider_adopt_for_test(reusedNumber, &capable);
+    assert(borrowed && capable);
+    originalEpoch = nvmtl_ss_epoch();
+    assert(nvmtl_surf_share_bind(kSurfaceA, 0, 1, 1920, 1080, 7680, 8294400ull) == 0);
+
+    const uint64_t staleSeq = targetedSubmitOn(old, reusedNumber, kSurfaceA, 31);
+    assert(nvmtl_ss_note_submit_transaction(staleSeq, kSurfaceA, 0, 31));
+    nvmtl_ss_publish_receipt_t stale = {};
+    stale.connection = reusedNumber;
+    stale.epoch = originalEpoch;
+    stale.seq = staleSeq;
+    stale.surfaceID = kSurfaceA;
+    stale.generation = 31;
+
+    // Reopen with the SAME numeric connection identity. A late publish of the old receipt must be refused and must
+    // not have re-recorded its ticket in the replacement's ring.
+    gProvider->clear_registration(reusedNumber);
+    phx_ss_clear_submits();
+    phxtest::FakeSurfShareTransport *reopened = world.connect(true);
+    gConn = world.idOf(reopened);
+    gSubmitConn = reopened;
+    gNext = reopened;
+    phx_ss_client *newClient = phx_ss_open(&capable);
+    assert(newClient && capable);
+    phx_ss_adopt_process_client(newClient);
+    assert(nvmtl_ss_provider_adopt_for_test(reusedNumber, &capable));
+    assert(nvmtl_ss_epoch() != originalEpoch);
+    assert(phx_ss_submit_recorded(staleSeq, kSurfaceA, 0, 31) == 0);
+    uint64_t out = 999;
+    assert(nvmtl_ss_publish_receipt(&stale, &out) != 0 && out == 0);
+    assert(phx_ss_submit_recorded(staleSeq, kSurfaceA, 0, 31) == 0);
+    assert(world.versionState(kSurfaceA, 0, staleSeq) == PHXN_SS_STATE_NONE);
+    phx_ss_clear_submits();
+    nvmtl_surf_share_close();
+    gPhxSsTransportFactory = nullptr;
+    std::puts("[PASS] same-number reopen rejects late receipt and never re-notes its ticket");
 }
 
 void testZeroSubmitAndOldPath() {
@@ -253,6 +423,8 @@ int main() {
     std::puts("=== RADV -> NVMTL provider seam (offline, real dlsym callbacks) ===");
     phx_ss_clear_submits();
     testProviderLifecycleAndInterleaving();
+    testRegistrationBoundarySwitch();
+    testSameNumberReopenAndLateCompletion();
     testZeroSubmitAndOldPath();
     std::puts("=== all provider seam tests PASSED ===");
     return 0;

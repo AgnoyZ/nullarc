@@ -5924,6 +5924,7 @@ int nvmtl_vk_submit_begin_at(nvk_cmdbuf *c, nvmtl_inflight *f,
             nvmtl_ss_submit_receipt(connection, &f->ssReceipt.surfaceID, &f->ssReceipt.plane,
                                     &f->ssReceipt.generation, &f->ssReceipt.seq);
             f->ssReceipt.connection = connection;
+            f->ssReceipt.epoch = nvmtl_ss_epoch();
         }
         nvmtl_ss_clear_target(connection);
         if (result != VK_SUCCESS || !f->ssReceipt.seq || f->ssReceipt.surfaceID != targetSurfaceID ||
