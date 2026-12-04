@@ -121,6 +121,16 @@ void clearSubmitTickets();
 void adoptProcessClient(Client *client);
 Client *processClient();
 
+// ---- Hello reply decode ----------------------------------------------------------------------------------------
+// Selector 0 returns `ABI version | minor << 16 | granted capability bits` in scalarOutput[0]. The low 16 bits are
+// therefore NOT a bare version: with `debug.phx_surfshare=1` the kernel grants PHXN_HELLO_F_SURFSHARE (bit 9), so a
+// correct reply is 0xC0201 (version 1, minor 12), while gate-off is 0xC0001. Only the defined, granted capability
+// bits are stripped before the version comparison; any other bit left in the version field is a real ABI mismatch.
+// This is the single decode used by BOTH the owning (IokitTransport) and borrowing (BorrowedN48nTransport) paths.
+// Returns false for an I/O failure, an empty/short reply, or a genuinely wrong ABI. `capableOut` (optional)
+// receives the SURFSHARE grant.
+bool decodeHelloReply(bool callOk, uint32_t outCount, uint64_t reply, bool *capableOut = nullptr);
+
 // ---- production: adopt the RADV submitter's N48N connection ---------------------------------------------------
 // The kernel records every successful Scheduler::submit on the io_connect_t that made it (recentTicket() in
 // PhxNativeClient). A client that opens its own IOServiceOpen("PhxBringup", ..., 'N48N') connection can negotiate

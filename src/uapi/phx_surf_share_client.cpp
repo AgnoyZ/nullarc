@@ -202,6 +202,17 @@ Result Client::cancel(uint32_t surfaceID, uint32_t plane, uint64_t seq) {
     return callOp(PHXN_SS_OP_CANCEL, s);
 }
 
+bool decodeHelloReply(bool callOk, uint32_t outCount, uint64_t reply, bool *capableOut) {
+    if (!callOk || outCount < 1) return false;
+    // scalarOutput[0] = ABI version (low 16) | minor << 16 | the capability bits the kernel actually GRANTED.
+    // Only defined returned capability bits may be removed before the version check: masking more would hide a
+    // genuinely wrong ABI, masking none (the old code) rejects a valid gate-on reply like 0xC0201.
+    constexpr uint64_t kGrantedCapabilityBits = PHXN_HELLO_F_SURFSHARE;
+    if ((reply & 0xffffu & ~kGrantedCapabilityBits) != PHXN_ABI_VERSION) return false;
+    if (capableOut) *capableOut = (reply & PHXN_HELLO_F_SURFSHARE) != 0;
+    return true;
+}
+
 // ---- the real N48N transport ------------------------------------------------------------------------------------
 #if defined(__APPLE__)
 namespace {
@@ -213,11 +224,8 @@ bool n48nHello(io_connect_t conn, bool *capableOut) {
     uint64_t in[2] = {PHXN_ABI_VERSION, PHXN_HELLO_F_MINOR | PHXN_HELLO_F_SURFSHARE};
     uint64_t out[4] = {};
     uint32_t outCount = 4;
-    if (IOConnectCallScalarMethod(conn, PHXN_SEL_HELLO, in, 2, out, &outCount) != KERN_SUCCESS ||
-        outCount < 1 || (out[0] & 0xffffu) != PHXN_ABI_VERSION)
-        return false;
-    if (capableOut) *capableOut = (out[0] & PHXN_HELLO_F_SURFSHARE) != 0;
-    return true;
+    const kern_return_t kr = IOConnectCallScalarMethod(conn, PHXN_SEL_HELLO, in, 2, out, &outCount);
+    return decodeHelloReply(kr == KERN_SUCCESS, outCount, out[0], capableOut);
 }
 
 bool n48nCall(io_connect_t conn, const phxn_surf_share &in, phxn_surf_share *out) {

@@ -23,6 +23,7 @@ TESTS = $(TEST_BIN_DIR)/test_rdna3_discovery_uma \
         $(TEST_BIN_DIR)/test_rdna3_ucode \
         $(TEST_BIN_DIR)/test_r3n_abi \
         $(TEST_BIN_DIR)/test_surf_share_client \
+        $(TEST_BIN_DIR)/test_surf_share_hello_decode \
         $(TEST_BIN_DIR)/test_surf_share_publish \
         $(TEST_BIN_DIR)/test_nvmtl_publish \
         $(TEST_BIN_DIR)/test_phx_surf_provider \
@@ -172,6 +173,13 @@ $(TEST_BIN_DIR)/test_surf_share_client: tests/test_surf_share_client.cpp tests/f
 	$(CXX) $(CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all $(INCLUDES) \
 	    tests/test_surf_share_client.cpp src/uapi/phx_surf_share_client.cpp src/uapi/r3n_user_client.cpp \
 	    src/winsys/radv_r3n_winsys.cpp -framework IOKit -framework CoreFoundation -o $@
+
+# The production Hello reply decode, including the live gate-on value 0xC0201 that the old low16 check rejected.
+$(TEST_BIN_DIR)/test_surf_share_hello_decode: tests/test_surf_share_hello_decode.cpp \
+        src/uapi/phx_surf_share_client.cpp src/uapi/phx_surf_share_client.h | $(TEST_BIN_DIR)
+	$(CXX) $(CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all $(INCLUDES) \
+	    tests/test_surf_share_hello_decode.cpp src/uapi/phx_surf_share_client.cpp \
+	    -framework IOKit -framework CoreFoundation -o $@
 
 # Production publish chain through the real C ABI (phx_surf_share_c.cpp) with a link-time fake transport.
 $(TEST_BIN_DIR)/test_surf_share_publish: tests/test_surf_share_publish.cpp tests/fake_surf_share.h \
