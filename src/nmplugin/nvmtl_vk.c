@@ -6055,7 +6055,11 @@ static void nvmtl_vk_buffer_destroy_body(nvk_buffer *b)
     if (b->pool) pool_buffer_release(b);
     if (!b->placed && !b->imported && b->mem && b->map && pvkUnmapMemory) { pvkUnmapMemory(g_dev, (VkDeviceMemory)b->mem); b->map = NULL; }
     if (b->bar1) g_bar1_bytes -= b->alloc;
+    const uint32_t sharedBo = b->sharedBo;
     if (!b->placed && b->mem) { pvkFreeMemory(g_dev, (VkDeviceMemory)b->mem, NULL); g_alloc_bytes -= b->alloc; }
+    /* The VkDeviceMemory above wrapped a selector-23 canonical Shared Bo (Mesa skipped BO_FREE for it). Retire
+     * that exact grant through selector 23, never through BOFREE, once the wrapper is gone. */
+    if (sharedBo) nvmtl_surf_share_release_bo(sharedBo);
     memset(b, 0, sizeof *b);
 }
 

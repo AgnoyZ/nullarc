@@ -76,6 +76,16 @@ static int submitReceipt(uint64_t connection, uint32_t *s, uint32_t *p, uint32_t
     gReceiptSeq = 0; gDeclared = {};
     return 1;
 }
+// The additive RADV nomination export: records the ONE (pointer,size,handle) the plugin would hand RADV, so a test
+// can prove the render resource wraps the SAME canonical Bo that selector-23 EXPORT returned (not a fresh Host Bo
+// and not an unused alias).
+struct Nomination { const void *ptr; uint64_t size; uint32_t handle; int calls; } gNomination;
+static int nominateHostBo(const void *ptr, uint64_t size, uint32_t handle) {
+    if (!ptr || !size || !handle) return -1;
+    gNomination = {ptr, size, handle, gNomination.calls + 1};
+    return 0;
+}
+static void clearNominate(const void *) {}
 // The fake ICD handle is resolved by dlsym(); this override supplies the real exported symbols offline.
 extern "C" void *dlsym(void *handle, const char *symbol) {
     (void)handle;
@@ -84,6 +94,8 @@ extern "C" void *dlsym(void *handle, const char *symbol) {
     if (!std::strcmp(symbol, "radv_darwin_surf_share_declare_target")) return (void *)&declareTarget;
     if (!std::strcmp(symbol, "radv_darwin_surf_share_clear_target")) return (void *)&clearTarget;
     if (!std::strcmp(symbol, "radv_darwin_surf_share_submit_receipt")) return (void *)&submitReceipt;
+    if (!std::strcmp(symbol, "radv_darwin_surf_share_nominate_host_bo")) return (void *)&nominateHostBo;
+    if (!std::strcmp(symbol, "radv_darwin_surf_share_clear_host_bo")) return (void *)&clearNominate;
     return nullptr;
 }
 
@@ -563,6 +575,201 @@ void testZeroSubmitAndOldPath() {
     std::puts("[PASS] zero kernel submit leaves no receipt; copy/mark stays authoritative");
 }
 
+// A REAL release of the old binding, then a reopen and a fresh bind, must complete a first frame on the NEW
+// registration. The old grant's retirement may neither drop the new cache entry nor let the old receipt publish.
+void testReleaseThenReopenFirstFrame() {
+    enable();
+    phxtest::FakeSurfShareWorld world;
+    gWorld = &world;
+    phxtest::FakeSurfShareTransport *old = world.connect(true);
+    const uint64_t oldId = world.idOf(old);
+    gConn = oldId;
+    gSubmitConn = old;
+    gNext = old;
+    gPhxSsTransportFactory = &fakeFactory;
+    int capable = 0;
+    phx_ss_client *oldClient = phx_ss_open(&capable);
+    assert(oldClient && capable);
+    phx_ss_adopt_process_client(oldClient);
+    assert(nvmtl_ss_provider_adopt_for_test(oldId, &capable));
+    assert(nvmtl_surf_share_bind(kSurfaceA, 0, 1, 1920, 1080, 7680, 8294400ull) == 0);
+    uint32_t firstBo = 0;
+    assert(nvmtl_surf_share_canonical_bo(kSurfaceA, &firstBo) == 0 && firstBo);
+
+    const uint64_t oldSeq = targetedSubmitOn(old, oldId, kSurfaceA, 51);
+    assert(nvmtl_ss_note_submit_transaction(oldSeq, kSurfaceA, 0, 51));
+    nvmtl_ss_publish_receipt_t oldReceipt = {};
+    oldReceipt.connection = oldId;
+    oldReceipt.epoch = nvmtl_ss_epoch();
+    oldReceipt.seq = oldSeq;
+    oldReceipt.surfaceID = kSurfaceA;
+    oldReceipt.generation = 51;
+    uint64_t out = 999;
+    assert(nvmtl_ss_publish_receipt(&oldReceipt, &out) == 0 && out == oldSeq);
+    assert(world.versionState(kSurfaceA, 0, oldSeq) == PHXN_SS_STATE_COMPOSITED);
+
+    // The real RELEASE path retires exactly the grant that produced this frame.
+    assert(nvmtl_surf_share_release(kSurfaceA) == 0);
+    uint32_t gone = 123;
+    assert(nvmtl_surf_share_canonical_bo(kSurfaceA, &gone) == -1 && gone == 0);
+    out = 999;
+    assert(nvmtl_ss_publish_receipt(&oldReceipt, &out) != 0 && out == 0);
+
+    // Reopen the SAME surface on a new registration and complete its first frame.
+    gProvider->clear_registration(oldId);
+    phx_ss_clear_submits();
+    phxtest::FakeSurfShareTransport *fresh = world.connect(true);
+    const uint64_t freshId = world.idOf(fresh);
+    gConn = freshId;
+    gSubmitConn = fresh;
+    gNext = fresh;
+    phx_ss_client *freshClient = phx_ss_open(&capable);
+    assert(freshClient && capable);
+    phx_ss_adopt_process_client(freshClient);
+    assert(nvmtl_ss_provider_adopt_for_test(freshId, &capable));
+    assert(nvmtl_surf_share_bind(kSurfaceA, 0, 1, 1920, 1080, 7680, 8294400ull) == 0);
+    uint32_t freshBo = 0;
+    assert(nvmtl_surf_share_canonical_bo(kSurfaceA, &freshBo) == 0 && freshBo && freshBo != firstBo);
+    // A buffer from the dead registration must not RELEASE its old handle on the replacement connection (per-
+    // connection handle spaces can reuse the number): no selector call, and the live binding is untouched.
+    const int freshBefore = fresh->calls();
+    assert(nvmtl_surf_share_release_bo(firstBo) == -1);
+    assert(fresh->calls() == freshBefore);
+    uint32_t still = 0;
+    assert(nvmtl_surf_share_canonical_bo(kSurfaceA, &still) == 0 && still == freshBo);
+
+    const uint64_t freshSeq = targetedSubmitOn(fresh, freshId, kSurfaceA, 52);
+    assert(nvmtl_ss_note_submit_transaction(freshSeq, kSurfaceA, 0, 52));
+    nvmtl_ss_publish_receipt_t freshReceipt = {};
+    freshReceipt.connection = freshId;
+    freshReceipt.epoch = nvmtl_ss_epoch();
+    freshReceipt.seq = freshSeq;
+    freshReceipt.surfaceID = kSurfaceA;
+    freshReceipt.generation = 52;
+    out = 999;
+    assert(nvmtl_ss_publish_receipt(&freshReceipt, &out) == 0 && out == freshSeq);
+    assert(world.versionState(kSurfaceA, 0, freshSeq) == PHXN_SS_STATE_COMPOSITED);
+    // The old registration's receipt is still stale; only the exact new one published.
+    out = 999;
+    assert(nvmtl_ss_publish_receipt(&oldReceipt, &out) != 0 && out == 0);
+    assert(world.versionState(kSurfaceA, 0, oldSeq) == PHXN_SS_STATE_COMPOSITED);
+
+    phx_ss_clear_submits();
+    nvmtl_surf_share_close();
+    gPhxSsTransportFactory = nullptr;
+    gWorld = nullptr;
+    std::puts("[PASS] real old release -> reopen -> new bind completes a first frame; old receipt stays stale");
+}
+
+// Two different surfaces race for the ONE free cache slot. The winner must keep its binding, the loser must not
+// overwrite it, and the loser's exported grant must be retired rather than cached.
+void testSlotContentionKeepsWinner() {
+    enable();
+    phxtest::FakeSurfShareWorld world;
+    gWorld = &world;
+    phxtest::FakeSurfShareTransport *conn = world.connect(true);
+    gConn = world.idOf(conn);
+    gNext = conn;
+    gSubmitConn = conn;
+    gPhxSsTransportFactory = &fakeFactory;
+    int capable = 0;
+    phx_ss_client *client = phx_ss_open(&capable);
+    assert(client && capable);
+    phx_ss_adopt_process_client(client);
+    assert(nvmtl_ss_provider_adopt_for_test(gConn, &capable));
+
+    constexpr uint32_t kLoser = 0x6A01, kWinner = 0x6A02;
+    static bool fired = false;
+    fired = false;
+    // Runs inside the loser's EXPORT, before its cache write: the winner takes the same (still free) slot.
+    conn->setExportHook([] {
+        if (fired) return;
+        fired = true;
+        assert(nvmtl_surf_share_bind(kWinner, 0, 1, 1920, 1080, 7680, 8294400ull) == 0);
+    });
+    const int rc = nvmtl_surf_share_bind(kLoser, 0, 1, 1920, 1080, 7680, 8294400ull);
+    conn->setExportHook(nullptr);
+    assert(fired);
+    assert(rc == -1);
+
+    uint32_t bo = 0;
+    assert(nvmtl_surf_share_canonical_bo(kWinner, &bo) == 0 && bo);
+    assert(nvmtl_surf_share_canonical_bo(kLoser, &bo) == -1 && bo == 0);
+    assert(world.entryCount() == 2);   // both exports reached the service; only the winner is cached
+
+    // The winner's binding still publishes; the uncached loser cannot.
+    const uint64_t winSeq = targetedSubmitOn(conn, gConn, kWinner, 61);
+    assert(nvmtl_ss_note_submit_transaction(winSeq, kWinner, 0, 61));
+    nvmtl_ss_publish_receipt_t win = {};
+    win.connection = gConn; win.epoch = nvmtl_ss_epoch(); win.seq = winSeq;
+    win.surfaceID = kWinner; win.generation = 61;
+    uint64_t out = 999;
+    assert(nvmtl_ss_publish_receipt(&win, &out) == 0 && out == winSeq);
+    const uint64_t loseSeq = targetedSubmitOn(conn, gConn, kLoser, 62);
+    assert(nvmtl_ss_note_submit_transaction(loseSeq, kLoser, 0, 62));
+    nvmtl_ss_publish_receipt_t lose = win;
+    lose.seq = loseSeq; lose.surfaceID = kLoser; lose.generation = 62;
+    out = 999;
+    assert(nvmtl_ss_publish_receipt(&lose, &out) != 0 && out == 0);
+
+    phx_ss_clear_submits();
+    nvmtl_surf_share_close();
+    gPhxSsTransportFactory = nullptr;
+    gWorld = nullptr;
+    std::puts("[PASS] a different surface cannot take a live binding slot; the loser is retired, not cached");
+}
+
+// The host path nominates the canonical Shared Bo that selector-23 EXPORT returned, so RADV's host import wraps
+// THAT grant (and its real VA gets mapped) instead of minting a Host Bo over the same pages. This checks the
+// production call site's contract at the plugin seam: same handle, same pages, and RELEASE drops only its entry.
+void testNominationPairsCanonicalBo() {
+    enable();
+    phxtest::FakeSurfShareWorld world;
+    gWorld = &world;
+    phxtest::FakeSurfShareTransport *conn = world.connect(true);
+    gConn = world.idOf(conn);
+    gNext = conn;
+    gSubmitConn = conn;
+    gPhxSsTransportFactory = &fakeFactory;
+    int capable = 0;
+    phx_ss_client *client = phx_ss_open(&capable);
+    assert(client && capable);
+    phx_ss_adopt_process_client(client);
+    assert(nvmtl_ss_provider_adopt_for_test(gConn, &capable));
+
+    constexpr uint32_t kSurfX = 0x7B01, kSurfY = 0x7B02;
+    assert(nvmtl_surf_share_bind(kSurfX, 0, 1, 1920, 1080, 7680, 8294400ull) == 0);
+    assert(nvmtl_surf_share_bind(kSurfY, 0, 1, 1920, 1080, 7680, 8294400ull) == 0);
+    uint32_t boX = 0, boY = 0;
+    assert(nvmtl_surf_share_canonical_bo(kSurfX, &boX) == 0 && boX);
+    assert(nvmtl_surf_share_canonical_bo(kSurfY, &boY) == 0 && boY && boY != boX);
+    // Nothing is nominated until the host path asks for it, and an unbound surface cannot nominate.
+    assert(gNomination.calls == 0);
+    assert(nvmtl_surf_share_nominate(0x7BFF, (const void *)0x1000, 0x10000) == -1);
+    // The production call site: (surface pages, span) paired with the exact canonical Bo.
+    assert(nvmtl_surf_share_nominate(kSurfX, (const void *)0x1000, 0x10000) == 0);
+    assert(gNomination.calls == 1);
+    assert(gNomination.ptr == (const void *)0x1000 && gNomination.size == 0x10000);
+    assert(gNomination.handle == boX);   // RADV would wrap the SAME grant selector-23 created
+    assert(nvmtl_surf_share_nominate(kSurfY, (const void *)0x2000, 0x10000) == 0);
+    assert(gNomination.calls == 2 && gNomination.handle == boY);
+    nvmtl_surf_share_nominate_clear((const void *)0x2000);
+
+    // Destroying the buffer that wrapped X releases exactly X's grant and drops only its cache entry.
+    assert(nvmtl_surf_share_release_bo(boX) == 0);
+    uint32_t now = 999;
+    assert(nvmtl_surf_share_canonical_bo(kSurfX, &now) == -1 && now == 0);
+    assert(nvmtl_surf_share_canonical_bo(kSurfY, &now) == 0 && now == boY);
+    assert(nvmtl_surf_share_nominate(kSurfX, (const void *)0x1000, 0x10000) == -1);
+    assert(nvmtl_surf_share_release_bo(boX) == -1);   // already retired: no second RELEASE
+
+    phx_ss_clear_submits();
+    nvmtl_surf_share_close();
+    gPhxSsTransportFactory = nullptr;
+    gWorld = nullptr;
+    std::puts("[PASS] nomination pairs the host import with the canonical Shared Bo; release drops only its entry");
+}
+
 } // namespace
 
 int main() {
@@ -574,6 +781,9 @@ int main() {
     testZeroSubmitAndOldPath();
     testConcurrentRealProviderAdopt();
     testBindCacheGenerationSwitch();
+    testReleaseThenReopenFirstFrame();
+    testSlotContentionKeepsWinner();
+    testNominationPairsCanonicalBo();
     std::puts("=== all provider seam tests PASSED ===");
     return 0;
 }

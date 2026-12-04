@@ -49,7 +49,10 @@ static int nvmtl_gsub_finish(NVMTLSubmissionPart *part) {
 static void nvmtl_ss_mark_generation(NVMTLTexture *t) {
     if (!t) return;
     NVMTLTexture *r = t->_parent ?: t;
-    if (r->_surf && r->_vramOn && !r->_ssGeneration) r->_ssGeneration = nvmtl_vram_gen(r->_surf, r->_plane);
+    /* Both production backings occlude the surface's own pages: the family-VRAM path and the AMD host-import path.
+     * A host-imported texture is bound and gets its generation in nvmtl_surface_image_create; the tag is the
+     * producer's own witness (never authority -- the kernel re-checks the bound backing). */
+    if (r->_surf && (r->_vramOn || r->_hostOn) && !r->_ssGeneration) r->_ssGeneration = nvmtl_vram_gen(r->_surf, r->_plane);
 }
 @interface NVMTLFrameTarget : NSObject {
 @public uint32_t surfaceID, plane, generation;
@@ -405,7 +408,7 @@ static BOOL nvmtl_surface_commit_wait(NVMTLCommandBuffer *cb) {
     for (NVMTLTexture *t in part->surfaces) {
         NVMTLTexture *r = t->_parent ?: t;
         nvmtl_ss_mark_generation(t);
-        if (!r->_surf || !r->_vramOn || r->_plane != 0 || !r->_ssGeneration) continue;
+        if (!r->_surf || !(r->_vramOn || r->_hostOn) || r->_plane != 0 || !r->_ssGeneration) continue;
         NVMTLFrameTarget *target = [NVMTLFrameTarget new];
         target->surfaceID = (uint32_t)IOSurfaceGetID(r->_surf);
         target->plane = (uint32_t)r->_plane;
