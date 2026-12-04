@@ -58,6 +58,10 @@ enum HomeFlag : uint32_t {
     kHomeFlagGateOff             = 1u << 12,  // debug.phxfb_zerocopy was 0 at observation
     kHomeFlagHomeObserved        = 1u << 13,  // the expected HOME state was actually read back
     kHomeFlagPinsReleased        = 1u << 14,  // zcReleasePinsAfterHomeLocked ran after the proof
+    kHomeFlagNeverArmed          = 1u << 15,  // fZcArmed was false on entry
+    kHomeFlagReadbackValid       = 1u << 16,  // the MMIO readback was usable
+    kHomeFlagRetainedHome        = 1u << 17,  // unarmed request verified against the retained HOME address
+    kHomeFlagTeardownAlready     = 1u << 18,  // teardown was completed earlier in this gate-off generation
 };
 
 struct HomeReadback {
@@ -81,6 +85,10 @@ struct HomeInputs {
     HomeReadback readback;
     bool contextsCleared;
     bool apertureRestored;
+    // A repeated explicit disable can verify the retained HOME address without
+    // arming again: the context/aperture teardown already completed earlier in
+    // this same gate-off generation and no re-enable has happened since.
+    bool teardownAlreadyComplete;
 };
 
 struct HomeSnapshot {
@@ -124,7 +132,9 @@ inline HomeSnapshot evaluateHome(const HomeInputs &in) {
 
     uint32_t flags = 0;
     if (in.armedOnEntry) flags |= kHomeFlagArmedOnEntry;
+    else flags |= kHomeFlagNeverArmed;
     if (r.expectedAddress != 0) flags |= kHomeFlagExpectedAddress;
+    if (valid) flags |= kHomeFlagReadbackValid;
     if (valid) {
         if (r.expectedAddress != 0 && r.programmed == r.expectedAddress) flags |= kHomeFlagAddressMatched;
         if (r.expectedAddress != 0 && r.earliest == r.expectedAddress) flags |= kHomeFlagEarliestMatched;
@@ -134,10 +144,12 @@ inline HomeSnapshot evaluateHome(const HomeInputs &in) {
         if ((r.surfaceConfig & kFormatMask) == (r.expectedFormat & kFormatMask))
             flags |= kHomeFlagFormatMatched;
     }
+    if (!in.armedOnEntry && r.expectedAddress != 0) flags |= kHomeFlagRetainedHome;
     if (in.flipIssued) flags |= kHomeFlagFlipIssued;
     if (in.teardownRequested) flags |= kHomeFlagTeardownRequested;
     if (in.contextsCleared) flags |= kHomeFlagContextsCleared;
     if (in.apertureRestored) flags |= kHomeFlagApertureRestored;
+    if (in.teardownAlreadyComplete) flags |= kHomeFlagTeardownAlready;
     if (in.gateOff) flags |= kHomeFlagGateOff;
     if (steady) flags |= kHomeFlagHomeObserved;
     if (in.pinsReleased) flags |= kHomeFlagPinsReleased;
@@ -147,9 +159,29 @@ inline HomeSnapshot evaluateHome(const HomeInputs &in) {
     s.homeObserved = steady ? 1u : 0u;
     s.provenLatch = steady ? 1u : 0u;
 
+    // Unarmed is not automatically a success: shared-only (never armed, no
+    // retained HOME) is reported as such, a reset/unusable readback is
+    // invalid, and a repeated disable may only be terminal when the retained
+    // HOME address was actually read back steady and the earlier teardown in
+    // this generation is credited explicitly.
     if (!in.armedOnEntry) {
-        s.outcome = kHomeUnarmed;
-        s.terminal = in.gateOff ? 1u : 0u;
+        if (!valid) {
+            s.outcome = kHomeInvalid;
+            return s;
+        }
+        if (r.expectedAddress == 0) {
+            s.outcome = kHomeUnarmed;
+            return s;
+        }
+        if (!steady) {
+            s.outcome = kHomeTimeout;
+            return s;
+        }
+        s.outcome = kHomeAlreadyHome;
+        if (in.teardownRequested && in.teardownAlreadyComplete && in.gateOff) {
+            s.terminal = 1u;
+            s.teardown = 3u;
+        }
         return s;
     }
     if (!valid) {
@@ -222,6 +254,111 @@ public:
 private:
     int64_t epoch_ = 0;
     HomeSnapshot snapshot_{};
+};
+
+// The authoritative result of an explicit disable request.  It is deliberately
+// separate from HomeAttemptTracker: ordinary copy-path HOMEs (platform, sleep,
+// refusal) and repeated retries still advance the attempt tracker, but they
+// can never overwrite the evidence of the request that actually closed the
+// gate.  `request` is monotonic and returned to the caller, so a reader can
+// prove the snapshot belongs to the write it just made; `generation` changes
+// only when a new gate-off period begins (or on invalidation), so a repeated
+// disable can be re-verified without borrowing an earlier generation.
+enum HomeRequestState : uint32_t {
+    kHomeRequestNone = 0,      // no explicit disable request has run
+    kHomeRequestPending = 1,   // the write started but no valid observation exists yet
+    kHomeRequestComplete = 2,  // terminal: latch + teardown proven for this request
+    kHomeRequestFailed = 3,    // an attempt ran, but latch/teardown proof is absent
+    kHomeRequestUnarmed = 4,   // no proof: shared-only, or an unarmed pipe with no retained HOME
+};
+
+enum HomeProofSource : uint32_t {
+    kHomeProofNone = 0,
+    kHomeProofDirect = 1,       // this request's own armed HOME attempt
+    kHomeProofReverified = 2,   // repeated request: fresh readback of the retained HOME
+};
+
+struct HomeRequestSnapshot {
+    int64_t request;
+    int64_t generation;
+    uint32_t state;
+    uint32_t source;
+    uint32_t reserved;
+    uint32_t reserved2;
+    HomeSnapshot snapshot;
+};
+static_assert(sizeof(HomeRequestSnapshot) == 80,
+              "PhxHomeRequestSnapshot is an 80-byte read-only sysctl payload");
+
+class HomeCoordinator {
+public:
+    // Open an explicit disable request.  Called before the gate is stored to
+    // 0, so any ordinary gate-off retry that follows belongs to this request's
+    // generation and cannot be mistaken for an unrelated earlier HOME.
+    int64_t beginDisableRequest(bool gateWasOff) {
+        if (!gateWasOff) ++generation_;
+        ++request_;
+        requestSnapshot_ = HomeRequestSnapshot{};
+        requestSnapshot_.request = request_;
+        requestSnapshot_.generation = generation_;
+        requestSnapshot_.state = kHomeRequestPending;
+        requestSnapshot_.source = kHomeProofNone;
+        requestSnapshot_.snapshot.epoch = attempts_.epoch();
+        requestSnapshot_.snapshot.reason = kHomeReasonDisable;
+        requestSnapshot_.snapshot.outcome = kHomeNone;
+        requestSnapshot_.snapshot.vmid = UINT32_MAX;
+        return request_;
+    }
+
+    HomeSnapshot beginAttempt(uint32_t reason) { return attempts_.begin(reason); }
+
+    // Publish exactly one observation for an attempt.  `explicitRequest` is 0
+    // for every unrelated attempt (platform HOME, sleep, refusal, fault,
+    // stop); such an attempt is visible in lastAttempt() but cannot change the
+    // explicit disable result.  A stale request id (a queued call from before
+    // a newer write) is ignored for the same reason.
+    bool publish(const HomeInputs &in, int64_t explicitRequest) {
+        if (!attempts_.publish(in)) return false;
+        if (explicitRequest == 0) return true;
+        if (requestSnapshot_.state != kHomeRequestPending) return true;
+        if (explicitRequest != requestSnapshot_.request) return true;
+        const HomeSnapshot &observed = attempts_.snapshot();
+        HomeSnapshot proof = observed;
+        proof.reason = kHomeReasonDisable;
+        requestSnapshot_.snapshot = proof;
+        if (observed.terminal) {
+            requestSnapshot_.state = kHomeRequestComplete;
+            requestSnapshot_.source = in.teardownAlreadyComplete ? kHomeProofReverified : kHomeProofDirect;
+        } else if (observed.outcome == kHomeUnarmed) {
+            requestSnapshot_.state = kHomeRequestUnarmed;
+        } else {
+            requestSnapshot_.state = kHomeRequestFailed;
+        }
+        return true;
+    }
+
+    // Re-enable, instance replacement/reset, and power transitions that can
+    // arm again drop every stale terminal value.  The generation advances so
+    // an in-flight or queued call from the old generation cannot complete the
+    // new one.
+    void invalidate() {
+        ++generation_;
+        requestSnapshot_ = HomeRequestSnapshot{};
+        requestSnapshot_.generation = generation_;
+        requestSnapshot_.state = kHomeRequestNone;
+        requestSnapshot_.snapshot.vmid = UINT32_MAX;
+    }
+
+    const HomeRequestSnapshot &request() const { return requestSnapshot_; }
+    const HomeSnapshot &lastAttempt() const { return attempts_.snapshot(); }
+    int64_t currentRequest() const { return requestSnapshot_.request; }
+    int64_t generation() const { return generation_; }
+
+private:
+    HomeAttemptTracker attempts_;
+    HomeRequestSnapshot requestSnapshot_{};
+    int64_t request_ = 0;
+    int64_t generation_ = 0;
 };
 
 }  // namespace phx::dcnzc
