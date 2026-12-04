@@ -141,6 +141,18 @@ class LoadedIdentityTests(unittest.TestCase):
         with self.assertRaisesRegex(snap.IdentityError, "kextstat -l failed"):
             self.identities("", returncode=1, stderr="kmutil: boom")
 
+    def test_missing_kextstat_rejected(self):
+        with mock.patch.object(snap.subprocess, "run",
+                               side_effect=FileNotFoundError("kextstat")):
+            with self.assertRaisesRegex(snap.IdentityError, "could not run"):
+                snap.read_loaded_identities(EXPECTED)
+
+    def test_missing_sysctl_rejected(self):
+        with mock.patch.object(snap.subprocess, "run",
+                               side_effect=FileNotFoundError("sysctl")):
+            with self.assertRaisesRegex(SystemExit, "could not run"):
+                snap.read_sysctl_int("debug.example")
+
     def test_duplicate_identifier_rejected(self):
         text = kextstat_text() + "  121 0 0 0 0 com.luuumi.PhxAccel (0.3) %s <1>\n" % ACCEL_UUID
         with self.assertRaisesRegex(snap.IdentityError, "more than once"):

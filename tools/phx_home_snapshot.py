@@ -111,6 +111,8 @@ def read_sysctl_bytes(name):
     except subprocess.CalledProcessError as exc:
         raise SystemExit("sysctl -b %s failed (exit %d): %s" %
                          (name, exc.returncode, (exc.stderr or b"").decode(errors="replace").strip()))
+    except OSError as exc:
+        raise SystemExit("sysctl -b %s could not run: %s" % (name, exc))
     return proc.stdout
 
 
@@ -121,6 +123,8 @@ def read_sysctl_int(name):
     except subprocess.CalledProcessError as exc:
         raise SystemExit("sysctl -n %s failed (exit %d): %s" %
                          (name, exc.returncode, (exc.stderr or "").strip()))
+    except OSError as exc:
+        raise SystemExit("sysctl -n %s could not run: %s" % (name, exc))
     try:
         return int(out, 0)
     except ValueError:
@@ -182,8 +186,11 @@ def parse_loaded_identities(text, expected):
 
 
 def read_loaded_identities(expected):
-    result = subprocess.run(["kextstat", "-l"], check=False, text=True,
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        result = subprocess.run(["kextstat", "-l"], check=False, text=True,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    except OSError as exc:
+        raise IdentityError("kextstat -l could not run: %s" % exc)
     if result.returncode != 0:
         raise IdentityError("kextstat -l failed (exit %d): %s" %
                             (result.returncode, (result.stderr or "").strip() or "no output"))
