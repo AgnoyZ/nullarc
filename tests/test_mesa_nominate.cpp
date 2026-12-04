@@ -27,6 +27,7 @@ struct FakeBo {
 };
 
 struct FakeCore {
+    uint64_t device_connection = 0;   // the live kext connection the import goes through
     FakeBo bos[N48N_MAX_BOS];
     int va_map_calls = 0;
     const void *va_mapped_ptr = nullptr;
@@ -42,6 +43,12 @@ static int host_import(struct acd_nominate_state *st, FakeCore *core, const void
     uint32_t handle = 0;
     uint64_t connection = 0, epoch = 0;
     acd_nominate_consume(st, ptr, size, &token, &handle, &connection, &epoch);
+    // Before wrapping, the import proves the nomination belongs to the connection it is actually using.
+    if (token && connection != core->device_connection) {
+        acd_nominate_report(st, token, handle, connection, epoch, 0);
+        token = 0;
+        handle = 0;
+    }
     if (duplicate_view) {
         // The canonical wrapper already exists: Mesa returns it; the import did not install anything new.
         if (token) acd_nominate_report(st, token, handle, connection, epoch, 0);
@@ -101,6 +108,7 @@ void testExactWrapMapsRealVa() {
     struct acd_nominate_state st;
     acd_nominate_init(&st);
     FakeCore core;
+    core.device_connection = 0xA1;
     const char page[64] = {};
     const void *ptr = page;
     const uint64_t token = acd_nominate_publish(&st, ptr, sizeof page, 77, 0xA1, 0xB2);
@@ -179,6 +187,7 @@ void testBoundsAndFailuresReportFallback() {
     struct acd_nominate_state st;
     acd_nominate_init(&st);
     FakeCore core;
+    core.device_connection = 7;
     char page[32] = {};
 
     // Handle 0 and handles at/over the table size must never index the Bo table.
@@ -209,6 +218,28 @@ void testBoundsAndFailuresReportFallback() {
     std::puts("[PASS] out-of-range, failed and duplicate-view imports all report fallback without touching the table");
 }
 
+void testWrongDeviceConnectionFallsBack() {
+    struct acd_nominate_state st;
+    acd_nominate_init(&st);
+    FakeCore core;
+    core.device_connection = 0xC0DE;
+    char page[32] = {};
+    const uint64_t token = acd_nominate_publish(&st, page, sizeof page, 55, 0x1234, 9);   // a different connection
+    assert(token);
+    assert(host_import(&st, &core, page, sizeof page) == 0);
+    Result r = result(&st, token);
+    assert(r.rc == 0 && r.wrapped == 0 && r.handle == 55 && r.connection == 0x1234);
+    assert(core.va_map_calls == 0 && !core.bos[55].used);
+    // The same nomination for the connection actually in use wraps normally.
+    const uint64_t ok = acd_nominate_publish(&st, page, sizeof page, 55, core.device_connection, 9);
+    assert(host_import(&st, &core, page, sizeof page) == 0);
+    Result r2 = result(&st, ok);
+    assert(r2.rc == 0 && r2.wrapped == 1 && r2.connection == core.device_connection);
+    assert(core.va_map_calls == 1 && core.bos[55].used);
+    acd_nominate_fini(&st);
+    std::puts("[PASS] a nomination from another connection falls back; the live connection still wraps");
+}
+
 void testConcurrentSameAndDifferentPointers() {
     struct acd_nominate_state st;
     acd_nominate_init(&st);
@@ -235,6 +266,7 @@ void testConcurrentSameAndDifferentPointers() {
             assert(r.rc == 0 || r.rc == 1);
         }
         core = FakeCore{};   // fresh Bo table between rounds
+        core.device_connection = 1;
     }
 
     // Different pointers from two threads: both nominations are served in publication order, each import
@@ -253,6 +285,7 @@ void testConcurrentSameAndDifferentPointers() {
         a.join();
         b.join();
         core = FakeCore{};
+        core.device_connection = 1;
     }
     acd_nominate_fini(&st);
     std::puts("[PASS] concurrent same/different pointers never cross-consume or corrupt the nomination state");
@@ -267,6 +300,7 @@ int main() {
     testWrongRangeOrThreadCannotConsume();
     testSupersedeAndWithdraw();
     testBoundsAndFailuresReportFallback();
+    testWrongDeviceConnectionFallsBack();
     testConcurrentSameAndDifferentPointers();
     std::puts("=== all nomination stand-in tests PASSED ===");
     return 0;
