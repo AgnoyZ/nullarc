@@ -86,6 +86,16 @@ int nvmtl_surf_share_publish(uint32_t surfaceID, uint64_t *seqOut);
 // ARM only (kept for the plug-in's older callers and offline tests); this alone does NOT make a version composited.
 int nvmtl_surf_share_arm(uint32_t surfaceID);
 
+/* Canonical backing for a real producer that writes an IOSurface's own pages. After nvmtl_surf_share_bind() the
+ * cached export's Shared Bo is this process's writable grant over the canonical backing. The host path nominates
+ * that exact Bo (by host pointer + span) to RADV before VK_EXT_external_memory_host imports the surface's pages;
+ * RADV then wraps/maps THIS Bo at the render resource's real VA instead of a fresh Host Bo, so a submitted ticket
+ * can bind to it. Nomination grants nothing by itself: the kernel still proves the ticket/backing in ARM. */
+int nvmtl_surf_share_canonical_bo(uint32_t surfaceID, uint32_t *boOut);
+int nvmtl_surf_share_nominate(uint32_t surfaceID, const void *base, uint64_t span);
+void nvmtl_surf_share_nominate_clear(const void *base);
+/* RELEASE one exact canonical Bo (the buffer wrapping it was destroyed); the matching cache entry is dropped. */
+int nvmtl_surf_share_release_bo(uint32_t bo);
 // RELEASE the bound Bo for one surface (exactly once; the entry is dropped).
 int nvmtl_surf_share_release(uint32_t surfaceID);
 

@@ -67,7 +67,14 @@ nvmtl_ss_declare_target_fn nvmtl_ss_declare_target;
 nvmtl_ss_clear_target_fn nvmtl_ss_clear_target;
 nvmtl_ss_submit_receipt_fn nvmtl_ss_submit_receipt;
 
+typedef int (*nvmtl_ss_nominate_fn)(const void *ptr, uint64_t size, uint32_t handle);
+typedef void (*nvmtl_ss_clear_nominate_fn)(const void *ptr);
+
 static nvmtl_ss_set_provider_fn g_ss_set_provider;
+/* Additive RADV export (mesa-patches-phoenix 0008): nominate an existing kext Bo for the next host import. An
+ * older dylib has no such symbol; the host path then keeps its ordinary Host Bo (no claim is made). */
+static nvmtl_ss_nominate_fn g_ss_nominate;
+static nvmtl_ss_clear_nominate_fn g_ss_clear_nominate;
 static struct nvmtl_ss_provider_v1 g_ss_provider;
 static int g_ss_provider_installed;
 static int nvmtl_ss_ticket_hooks_installed;
@@ -311,6 +318,9 @@ void nvmtl_surf_share_register_provider(void *icd_handle)
     nvmtl_ss_declare_target_fn declare = (nvmtl_ss_declare_target_fn)dlsym(icd_handle, "radv_darwin_surf_share_declare_target");
     nvmtl_ss_clear_target_fn clear = (nvmtl_ss_clear_target_fn)dlsym(icd_handle, "radv_darwin_surf_share_clear_target");
     nvmtl_ss_submit_receipt_fn receipt = (nvmtl_ss_submit_receipt_fn)dlsym(icd_handle, "radv_darwin_surf_share_submit_receipt");
+    /* Additive: absent on an older dylib, in which case the host path imports an ordinary Host Bo. */
+    g_ss_nominate = (nvmtl_ss_nominate_fn)dlsym(icd_handle, "radv_darwin_surf_share_nominate_host_bo");
+    g_ss_clear_nominate = (nvmtl_ss_clear_nominate_fn)dlsym(icd_handle, "radv_darwin_surf_share_clear_host_bo");
     /* Version 2 adds connection-scoped clear/declare/receipt; an older dylib keeps the old path. */
     if (!available || !g_ss_set_provider || !declare || !clear || !receipt || available() != 2) {
         g_ss_set_provider = NULL;
@@ -403,6 +413,15 @@ int nvmtl_surf_share_bind(uint32_t surfaceID, uint32_t plane, uint32_t format, u
     if (slot) { pthread_mutex_unlock(&g_ss_lock); return 0; }   /* already bound on THIS registration */
     for (unsigned i = 0; i < NVMTL_SS_MAX_SURFACES; i++)
         if (!g_ss_bindings[i].surfaceID) { slot = &g_ss_bindings[i]; break; }
+    if (!slot) {
+        /* No free slot: a previous registration's entries may still be present because it was closed without a
+         * provider clear. Reclaim only entries that no longer match this registration. */
+        for (unsigned i = 0; i < NVMTL_SS_MAX_SURFACES; i++)
+            if (g_ss_bindings[i].surfaceID &&
+                (g_ss_bindings[i].connection != g_ss_connection || g_ss_bindings[i].epoch != g_ss_epoch)) {
+                slot = &g_ss_bindings[i]; break;
+            }
+    }
     phx_ss_client *c = nvmtl_ss_borrowed_client_locked();
     const uint64_t connection = g_ss_connection;
     const uint64_t epoch = g_ss_epoch;
@@ -419,19 +438,36 @@ int nvmtl_surf_share_bind(uint32_t surfaceID, uint32_t plane, uint32_t format, u
         return -1;
     }
     pthread_mutex_lock(&g_ss_lock);
-    /* The registration can change while export is outside the lock. Never write a stale export into a slot that a
-     * clear/re-adopt may have invalidated (or into a slot now claimed by a newer binding). */
-    if (g_ss != c || g_ss_connection != connection || g_ss_epoch != epoch || g_ss_state != 1 ||
-        (g_ss_bindings[slot - g_ss_bindings].surfaceID && binding_locked(surfaceID))) {
-        pthread_mutex_unlock(&g_ss_lock);
-        return -1;
+    /* The registration can change while export is outside the lock, and a concurrent bind of a DIFFERENT surface
+     * can claim this very slot. Accept only a slot that is still free or still holds a superseded registration's
+     * entry; refuse to overwrite a live binding (the old guard only looked for a duplicate of THIS surface, so the
+     * losing surface overwrote the winner and its grant leaked). */
+    int keep = 1, alreadyBound = 0;
+    const int sameRegistration =
+        g_ss == c && g_ss_connection == connection && g_ss_epoch == epoch && g_ss_state == 1;
+    if (!sameRegistration) {
+        keep = 0;   /* the export belongs to a registration that is no longer live: never cache it */
+    } else if (binding_locked(surfaceID)) {
+        keep = 0;   /* a concurrent bind of this same surface won: ours is a redundant grant */
+        alreadyBound = 1;
+    } else if (slot->surfaceID && slot->connection == connection && slot->epoch == epoch) {
+        keep = 0;   /* a concurrent bind of a different surface claimed this slot in this registration */
     }
-    slot->surfaceID = surfaceID;
-    slot->bo = bo;
-    slot->length = length;
-    slot->connection = connection;
-    slot->epoch = epoch;
+    if (keep) {
+        slot->surfaceID = surfaceID;
+        slot->bo = bo;
+        slot->length = length;
+        slot->connection = connection;
+        slot->epoch = epoch;
+    }
     pthread_mutex_unlock(&g_ss_lock);
+
+    if (!keep) {
+        /* This handle was exported by THIS connection, so only this connection may retire it. A slot that now
+         * belongs to another surface's binding is left untouched. */
+        (void)phx_ss_release(c, bo);
+        return alreadyBound ? 0 : -1;
+    }
     nvmtl_ss_log_once("phx surf-share: surface %u plane %u exported (bo %u, %llu bytes)", surfaceID, plane, bo,
                       (unsigned long long)length);
     return 0;
@@ -573,19 +609,66 @@ int nvmtl_surf_share_arm(uint32_t surfaceID)
 int nvmtl_surf_share_release(uint32_t surfaceID)
 {
     pthread_mutex_lock(&g_ss_lock);
-    struct nvmtl_ss_binding *b = binding_locked(surfaceID);
+    struct nvmtl_ss_binding *slot = binding_locked(surfaceID);
     phx_ss_client *c = nvmtl_ss_borrowed_client_locked();
-    uint32_t bo = b ? b->bo : 0;
+    if (!slot || !c || !slot->bo) { pthread_mutex_unlock(&g_ss_lock); return -1; }
+    /* Pin the exact entry: a concurrent clear/re-adopt or a second surface's fresh bind can move it before the
+     * unlock. RELEASE is issued on the connection that exported this BO, and only THAT entry may be retired. */
+    struct nvmtl_ss_binding taken = *slot;
+    *slot = (struct nvmtl_ss_binding){0};
     pthread_mutex_unlock(&g_ss_lock);
-    if (!b || !c || !bo) return -1;
 
-    const int r = phx_ss_release(c, bo);
-    /* Either way the binding is gone: a handle the service no longer knows must not be reused by this plugin. */
-    pthread_mutex_lock(&g_ss_lock);
-    b = binding_locked(surfaceID);
-    if (b) { *b = (struct nvmtl_ss_binding){0}; }
-    pthread_mutex_unlock(&g_ss_lock);
+    const int r = phx_ss_release(c, taken.bo);
     return r == PHX_SS_C_OK ? 0 : -1;
+}
+
+/* The exact Shared Bo this surface's export created on the live registration, or 0. The host path nominates it to
+ * RADV so the render resource is that canonical backing, not a separate Host Bo over the same pages. */
+int nvmtl_surf_share_canonical_bo(uint32_t surfaceID, uint32_t *boOut)
+{
+    if (boOut) *boOut = 0;
+    if (!surfaceID || !boOut) return -1;
+    pthread_mutex_lock(&g_ss_lock);
+    const struct nvmtl_ss_binding *slot = binding_locked(surfaceID);
+    const uint32_t bo = slot ? slot->bo : 0;
+    pthread_mutex_unlock(&g_ss_lock);
+    *boOut = bo;
+    return bo ? 0 : -1;
+}
+
+/* Pair (base, span) with the canonical Bo for exactly one upcoming host import. RADV wraps that Bo; a nominated
+ * import that fails leaves the caller to retry the ordinary host import (nomination_clear + a second call). */
+int nvmtl_surf_share_nominate(uint32_t surfaceID, const void *base, uint64_t span)
+{
+    if (!base || !span || !g_ss_nominate) return -1;
+    uint32_t bo = 0;
+    if (nvmtl_surf_share_canonical_bo(surfaceID, &bo) || !bo) return -1;
+    return g_ss_nominate(base, span, bo) == 0 ? 0 : -1;
+}
+
+void nvmtl_surf_share_nominate_clear(const void *base)
+{
+    if (g_ss_clear_nominate) g_ss_clear_nominate(base);
+}
+
+/* The buffer that wrapped the canonical Bo is gone: retire exactly that grant. A buffer from an earlier
+ * registration must NOT be RELEASEed on the replacement connection: BO handles are per-connection, so the number
+ * can name a different grant there. With no live-registration entry for this Bo, the grant belongs to the dead
+ * connection, whose close frees it; this function then touches nothing. */
+int nvmtl_surf_share_release_bo(uint32_t bo)
+{
+    if (!bo) return -1;
+    pthread_mutex_lock(&g_ss_lock);
+    phx_ss_client *c = NULL;
+    for (unsigned i = 0; i < NVMTL_SS_MAX_SURFACES; i++) {
+        struct nvmtl_ss_binding *b = &g_ss_bindings[i];
+        if (!b->surfaceID || b->bo != bo || b->connection != g_ss_connection || b->epoch != g_ss_epoch) continue;
+        *b = (struct nvmtl_ss_binding){0};
+        c = nvmtl_ss_borrowed_client_locked();
+        break;
+    }
+    pthread_mutex_unlock(&g_ss_lock);
+    return c && phx_ss_release(c, bo) == PHX_SS_C_OK ? 0 : -1;
 }
 
 void nvmtl_surf_share_close(void)

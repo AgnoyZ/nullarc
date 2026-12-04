@@ -957,10 +957,17 @@ static void nvmtl_surf_share_bind_surface(IOSurfaceRef surf, NVMTLTexture *t)
 {
     if (!surf) return;
     const uint32_t sid = (uint32_t)IOSurfaceGetID(surf);
+    /* The canonical Bo must cover the exact host range RADV imports and GemVa-maps (the page-aligned span), not
+     * merely the visible rows: RADV maps the imported buffer at its real render VA, and the kernel refuses a map
+     * that runs past the Bo. `span` is the same value the host import uses below. */
+    const uint64_t row = IOSurfaceGetBytesPerRow(surf);
+    uint64_t len = row * IOSurfaceGetHeight(surf);
+    const size_t al = nvmtl_vk_host_import_align();
+    const size_t alloc = IOSurfaceGetAllocSize(surf);
+    if (al && alloc) { const uint64_t span = (alloc + al - 1) & ~(uint64_t)(al - 1); if (span >= len) len = span; }
     if (nvmtl_surf_share_bind(sid, 0, nvmtl_surf_share_fourcc(IOSurfaceGetPixelFormat(surf)),
                               (uint32_t)IOSurfaceGetWidth(surf), (uint32_t)IOSurfaceGetHeight(surf),
-                              (uint32_t)IOSurfaceGetBytesPerRow(surf),
-                              (uint64_t)IOSurfaceGetBytesPerRow(surf) * IOSurfaceGetHeight(surf)) == 0) {
+                              (uint32_t)row, len) == 0) {
         // The registry generation is not exposed to userspace in v1 (the cookie is an opaque token); the
         // IOSurface's NVMTL VRAM tag increments on every committed write and is the producer's generation
         // witness. It is never authority: the kernel still re-checks the ticket's writable BO binding and
@@ -985,11 +992,24 @@ static int nvmtl_surface_image_create(NVMTLTexture *t, IOSurfaceRef surf, NSUInt
         const size_t alloc = IOSurfaceGetAllocSize(surf), span = al ? (alloc + al - 1) & ~(al - 1) : 0;
         if (base && al && !((uintptr_t)base & (al - 1)) && alloc && (size_t)w * (bpp ? bpp : 4) <= row
             && h <= sh && row % 32 == 0 && row * (h - 1) + (size_t)w * (bpp ? bpp : 4) <= alloc) {
+            /* Export FIRST so the canonical Shared Bo exists, then nominate it for exactly this host import:
+             * RADV wraps that Bo and GemVa-maps it at the render resource's real VA, so a submitted ticket can
+             * bind to the canonical backing. On any miss/refusal the ordinary Host Bo path is retried below. */
+            nvmtl_surf_share_bind_surface(surf, t);
+            const uint32_t ssid = (uint32_t)IOSurfaceGetID(surf);
+            uint32_t ssBo = 0;
+            (void)nvmtl_surf_share_canonical_bo(ssid, &ssBo);
+            if (ssBo) (void)nvmtl_surf_share_nominate(ssid, base, span);
             nvk_buffer hb;
-            if (!nvmtl_vk_buffer_import_host(base, span, &hb)) {
+            int imported = nvmtl_vk_buffer_import_host(base, span, &hb);
+            const int wrapped = ssBo && !imported;
+            if (ssBo) nvmtl_surf_share_nominate_clear(base);
+            if (imported && ssBo) imported = nvmtl_vk_buffer_import_host(base, span, &hb);   /* duplicate view: Host Bo */
+            if (!imported) {
+                if (wrapped) hb.sharedBo = ssBo;   /* the memory above is the canonical Shared Bo: retire it with the buffer */
                 if (!nvmtl_vk_image_create_buffer_alias(w, h, vkf, bpp, a8, stex, 1, &hb, 0, row, &t->_i)) {
-                    t->_hostBuf = hb; t->_hostOn = YES; t->_surfSeed = IOSurfaceGetSeed(surf); t->_surfSynced = YES;
-                    nvmtl_surf_share_bind_surface(surf, t);   /* the AMD path in practice: pages already shared */
+                    t->_hostBuf = hb; t->_hostOn = YES;
+                    t->_surfSeed = IOSurfaceGetSeed(surf); t->_surfSynced = YES;
                     static unsigned long long nh; static unsigned said;
                     if (said++ < 8 || ++nh % 2000 == 0)
                         nvlog("surface %u %ux%u pitch %zu -> its own pages (host import, no copies)", (unsigned)IOSurfaceGetID(surf), w, h, row);

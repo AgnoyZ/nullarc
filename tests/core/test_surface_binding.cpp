@@ -293,6 +293,124 @@ void testPinHoldsTheCanonicalBacking() {
     phx_os_ctx_destroy(os);
 }
 
+// ---- two grants over the SAME canonical pages: only the grant that was MAPPED at submit time binds ------------
+// The exporter's grant and an importer's grant are two Bo objects holding two references to ONE canonical backing
+// (identical pages, same entry reference). A submit binds only while a writable grant is actually mapped in the
+// submitting VMID; a live but unmapped twin over the same pages does not keep the binding alive.
+void testSamePagesTwoBackings() {
+    phx_os_ctx *os = makeOs();
+    FakeMap gpu; gpu.os = os;
+    mm::SurfaceShare sh;
+    IdentityUser ids;
+    CHECK(sh.init(os, nullptr, 0x19001002ull, &releaseIdentity, &ids) == Status::Ok);
+    mm::BoTable t;
+    CHECK(t.init(os, 0xC, nullptr, nullptr, &gpu, 3, mm::Budgets{}, nullptr, &sh) == Status::Ok);
+
+    const uint32_t sid = 0xD001;
+    FakeSurface surf{sid};
+    const mm::SurfaceLayout L = bgra64();
+    phx_os_mem *mem = allocMem(os, L.length);
+    mm::SharedRef exp{};
+    uint64_t cookie = 0;
+    phx_os_mem *canon = nullptr;
+    CHECK(sh.exportBacking(sid, L, mem, mm::ShareRead | mm::ShareWrite, 80, &surf, &exp, &cookie, &canon) ==
+          Status::Ok);
+    mm::SharedRef imp{};
+    phx_os_mem *impMem = nullptr;
+    mm::SurfaceLayout impLayout{};
+    CHECK(sh.importBacking(cookie, sid, 0, mm::ShareRead | mm::ShareWrite, 81, &surf, &imp, &impMem, &impLayout) ==
+          Status::Ok);
+    CHECK_EQ(imp.raw, exp.raw);   // one entry, two references
+    CHECK(impMem == canon);       // the importer's twin grant is over the SAME pages
+    CHECK_EQ(sh.stats().refs, 2u);
+
+    mm::BoHandle he{};
+    CHECK(t.createShared(exp, canon, L.length, mm::ShareRead | mm::ShareWrite, sid, 0, &he) == Status::Ok);
+    mm::BoHandle hi{};
+    CHECK(t.createShared(imp, impMem, L.length, mm::ShareRead | mm::ShareWrite, sid, 0, &hi) == Status::Ok);
+
+    // Neither grant is mapped yet: a submit binds nothing.
+    t.noteSubmitShared(41, 3);
+    CHECK_EQ(t.sharedWriteBinding(41, sid, 0, exp, 3), false);
+
+    // Map ONLY the exporter's Bo. It binds.
+    CHECK(t.map(mm::toUserspace(he), 0x300000, 0, L.length, 0, mm::kVaOpMap) == Status::Ok);
+    t.noteSubmitShared(42, 3);
+    CHECK_EQ(t.sharedWriteBinding(42, sid, 0, exp, 3), true);
+
+    // Hand the mapping to the importer's twin: the old submit does not carry over, the new one binds.
+    CHECK(t.map(mm::toUserspace(he), 0x300000, 0, L.length, 0, mm::kVaOpUnmap) == Status::Ok);
+    CHECK(t.map(mm::toUserspace(hi), 0x300000, 0, L.length, 0, mm::kVaOpMap) == Status::Ok);
+    t.noteSubmitShared(43, 3);
+    CHECK_EQ(t.sharedWriteBinding(42, sid, 0, exp, 3), false);
+    CHECK_EQ(t.sharedWriteBinding(43, sid, 0, exp, 3), true);
+
+    // Release the MAPPED grant: the binding dies even though the other grant over the same pages is still live.
+    CHECK(t.releaseShared(mm::toUserspace(hi), 44) == Status::Ok);
+    CHECK_EQ(t.sharedWriteBinding(43, sid, 0, exp, 3), false);
+    CHECK(t.releaseShared(mm::toUserspace(he), 45) == Status::Ok);
+    // Both Bo releases consumed the two references; the two registry references are now stale.
+    CHECK(sh.release(exp, 80) == Status::StaleHandle);
+    CHECK(sh.release(imp, 81) == Status::StaleHandle);
+    CHECK_EQ(sh.stats().live, 0u);
+    t.destroy(); sh.destroy();
+    checkSimClean(os);
+    phx_os_ctx_destroy(os);
+}
+
+// ---- publication is ordered and one-shot: a completed version cannot be published again ------------------------
+// ARM binds the exact ticket; COMPOSITE consumes exactly that Ready version once, only for its own producer, and
+// only in sequence order. After a newer composite or a present, the stale version stays refused.
+void testPostCompletionPublication() {
+    phx_os_ctx *os = makeOs();
+    FakeRetire retire;
+    retire.retired = 1000;   // both tickets below already finished
+    sched::SurfaceReady sr;
+    CHECK(sr.init(os, nullptr, &retire, 100000000ull) == Status::Ok);
+
+    const uint32_t sid = 0x9101;
+    const uint32_t heldA = mm::makeSharedRef(5, 1).raw;
+    const uint32_t heldB = mm::makeSharedRef(5, 2).raw;   // superseded generation of the same slot
+
+    // Bad bindings are refused before a version exists: wrong ticket generation, no backing, no producer.
+    CHECK(sr.arm(sid, 0, 51, 7, heldA, 2, 0) == Status::StaleHandle);
+    CHECK(sr.arm(sid, 0, 51, 7, 0, 1, 0) == Status::BadArgument);
+    CHECK(sr.arm(sid, 0, 51, 0, heldA, 1, 0) == Status::BadArgument);
+
+    CHECK(sr.arm(sid, 0, 51, 7, heldA, 1, 0) == Status::Ok);
+    sched::SurfState st = sched::SurfState::None;
+    CHECK(sr.stateChecked(sid, 0, 51, heldA, &st) == Status::Ok && st == sched::SurfState::Ready);
+    CHECK(sr.stateChecked(sid, 0, 51, heldB, &st) == Status::StaleHandle);   // wrong backing generation
+
+    // Only the producing connection may consume it.
+    CHECK(sr.composited(sid, 0, 51, 8, 0) == Status::BadArgument);
+    CHECK(sr.composited(sid, 0, 51, 7, 0) == Status::Ok);
+    st = sched::SurfState::None;
+    CHECK(sr.stateChecked(sid, 0, 51, heldA, &st) == Status::Ok && st == sched::SurfState::Composited);
+    // Post-completion republication is refused, not idempotent.
+    CHECK(sr.composited(sid, 0, 51, 7, 0) == Status::NotReady);
+
+    // A newer version may publish, but not one older than the newest composite.
+    CHECK(sr.arm(sid, 0, 52, 7, heldA, 1, 0) == Status::Ok);
+    CHECK(sr.composited(sid, 0, 51, 7, 0) == Status::NotReady);
+    CHECK(sr.composited(sid, 0, 52, 7, 0) == Status::Ok);
+
+    // Presented needs real latch evidence and only follows the newest composite.
+    CHECK(sr.presentLatched(sid, 0, 51, 1, 1, 0) == Status::BadArgument);   // not the newest composite
+    CHECK(sr.presentLatched(sid, 0, 52, 1, 0, 0) == Status::BadArgument);   // a VBL arrival is not a latch token
+    CHECK(sr.presentLatched(sid, 0, 52, 1, 0xACE1, 0) == Status::Ok);
+    st = sched::SurfState::None;
+    CHECK(sr.stateChecked(sid, 0, 52, heldA, &st) == Status::Ok && st == sched::SurfState::Presented);
+    // Nothing may re-publish a Presented version.
+    CHECK(sr.composited(sid, 0, 52, 7, 0) == Status::NotReady);
+    // The present recycled the older frame; only the Presented record is left, and only it may be retired.
+    CHECK(sr.retire(sid, 0, 51) == Status::StaleHandle);
+    CHECK(sr.retire(sid, 0, 52) == Status::Ok);
+
+    sr.destroy();
+    phx_os_ctx_destroy(os);
+}
+
 } // namespace
 
 int main() {
@@ -300,5 +418,7 @@ int main() {
     testReadyNeedsTheHeldBacking();
     testPinHoldsTheCanonicalBacking();
     testReadOnlyGrantCannotArm();
+    testSamePagesTwoBackings();
+    testPostCompletionPublication();
     return 0;
 }
