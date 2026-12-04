@@ -47,10 +47,13 @@ def main():
     files = parse_patch(text)
     drm = files.get('src/amd/common/darwin/ac_darwin_drm.c')
     drm_h = files.get('src/amd/common/darwin/ac_darwin_drm.h')
+    kext = files.get('src/amd/common/darwin/ac_darwin_kext.c')
+    kext_h = files.get('src/amd/common/darwin/ac_darwin_kext.h')
     scanout = files.get('src/amd/vulkan/winsys/amdgpu/radv_darwin_scanout.c')
     scanout_h = files.get('src/amd/vulkan/winsys/amdgpu/radv_darwin_scanout.h')
     header_added = files.get('src/amd/common/darwin/ac_darwin_nominate.h')
     for name, part in [('ac_darwin_drm.c', drm), ('ac_darwin_drm.h', drm_h),
+                       ('ac_darwin_kext.c', kext), ('ac_darwin_kext.h', kext_h),
                        ('radv_darwin_scanout.c', scanout), ('radv_darwin_scanout.h', scanout_h),
                        ('ac_darwin_nominate.h', header_added)]:
         assert part is not None, f'patch does not touch {name}'
@@ -61,24 +64,34 @@ def main():
     assert installed == source, 'patch 0010 header differs from src/nmplugin/ac_darwin_nominate.h'
     assert '#include "../src/nmplugin/ac_darwin_nominate.h"' in stand_in.read_text()
 
-    # 2. The import path consumes, bounds-checks, reports, and answers by token.
+    # 2. The import path consumes, checks the live connection, bounds-checks, reports, and answers by token.
     drm_text = '\n'.join(drm)
     for needle in ['acd_nominate_consume(&acd_nominate, cpu, size,',
+                   'nominated_connection != acd_surf_share_current_connection()',
                    'acd_nominate_handle_fits(nominated, N48N_MAX_BOS)',
                    'acd_nominate_report(&acd_nominate, token,',
                    'acd_surf_share_host_import_result(uint64_t token']:
         assert drm_text.count(needle) >= 1, f'missing in 0010 ac_darwin_drm.c: {needle}'
-    # every nominated exit reports: the wrap, the allocation failure and the fallback
-    assert drm_text.count('acd_nominate_report(&acd_nominate, token,') == 3, 'reports != 3 exits'
-    # bounds check happens BEFORE the table index
+    # every nominated exit reports: wrong connection, the wrap, the allocation failure and the fallback
+    assert drm_text.count('acd_nominate_report(&acd_nominate, token,') == 4, 'reports != 4 exits'
+    # the connection check and the bounds check both happen BEFORE the table index
     body = drm_text
+    assert body.index('acd_surf_share_current_connection') < body.index('dev->core->bos[nominated] = nb')
     assert body.index('acd_nominate_handle_fits') < body.index('dev->core->bos[nominated] = nb')
     # the old single-slot helpers are gone
     for gone in ['acd_take_nominated_bo', 'acd_nominate_ptr', 'acd_nominate_size',
                  'acd_nominate_handle =', 'acd_nominate_handle;']:
         assert gone not in drm_text, f'0010 still adds {gone}'
 
-    # 3. Exactly the v2 exports, and none of the old v1 names.
+    # 3. The kext layer owns the live connection and answers with acquire semantics.
+    kext_text = '\n'.join(kext)
+    kext_h_text = '\n'.join(kext_h)
+    assert 'uint64_t\nacd_surf_share_current_connection(void)' in kext_text
+    assert '__atomic_load_n(&acd_ss_adopted_connection, __ATOMIC_ACQUIRE)' in kext_text
+    assert '__atomic_store_n(&acd_ss_adopted_connection' in kext_text
+    assert 'acd_surf_share_current_connection(void);' in kext_h_text
+
+    # 4. Exactly the v2 exports, and none of the old v1 names.
     scanout_text = '\n'.join(scanout)
     for sym in ['radv_darwin_surf_share_nominate_host_bo_v2',
                 'radv_darwin_surf_share_clear_host_bo_v2',
@@ -88,7 +101,7 @@ def main():
                 'radv_darwin_surf_share_clear_host_bo(']:
         assert old not in scanout_text and old not in '\n'.join(scanout_h), f'v1 export remains: {old}'
 
-    # 4. The plugin resolves exactly those symbols.
+    # 5. The plugin resolves exactly those symbols.
     plugin = plugin_c.read_text()
     for sym in ['radv_darwin_surf_share_nominate_host_bo_v2',
                 'radv_darwin_surf_share_clear_host_bo_v2',

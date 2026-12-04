@@ -1,4 +1,4 @@
-Selector-23 canonical backing: key the nomination to one import and report what it actually wrapped.
+Selector-23 canonical backing: key the nomination to one import, verify the connection, and report the result.
 
 This replaces the single-slot (pointer, size, handle) nomination from 0009. The old pairing was
 process-wide and returned no result, so the plugin had to infer a wrap from "ssBo is non-zero and
@@ -15,6 +15,9 @@ ac_darwin_drm.c and byte-for-byte identical to the copy the offline CPU stand-in
 
   - One pending nomination; a newer publish supersedes it.
   - Consumed only by the publishing thread for the identical (pointer, size).
+  - Before wrapping, the consuming import compares the nomination's claimed connection with the
+    process's live kext connection (acd_surf_share_current_connection); a closed/replaced
+    connection reports a fallback instead of installing a wrapper for another connection's handle.
   - The consuming acd_create_bo_from_user_mem reports wrapped=1 ONLY when it installed a wrapper for
     exactly the nominated handle; duplicate view, allocation failure and out-of-range handle report 0.
   - The nominated handle is bounds-checked against N48N_MAX_BOS before it indexes core->bos.
@@ -134,10 +137,14 @@ Generated for the offline verification record; not applied by `make`.
  }
  
  int
-@@ -1044,31 +1035,49 @@
+@@ -1044,31 +1035,57 @@
     if (!cpu || !size)
        return -EINVAL;
  
+-   /* A nominated selector-23 Shared BO is the real render resource: wrap it (the kext already authorized it and
+-    * RADV will GemVa-map it at the resource's VA). If the handle is already wrapped by this core, fall through to the
+-    * ordinary host import so a second view cannot alias one wrapper. */
+-   const uint32_t nominated = acd_take_nominated_bo(cpu, size);
 +   /* A nomination pairs THIS import with one canonical Shared BO. Consume it first: the answer reported below is
 +    * the only thing that tells the plugin whether the wrap actually happened, so every exit from the nominated
 +    * path reports exactly what this import did. */
@@ -146,10 +153,15 @@ Generated for the offline verification record; not applied by `make`.
 +   uint64_t nominated_connection = 0, nominated_epoch = 0;
 +   acd_nominate_consume(&acd_nominate, cpu, size, &token, &nominated, &nominated_connection, &nominated_epoch);
 +
-    /* A nominated selector-23 Shared BO is the real render resource: wrap it (the kext already authorized it and
--    * RADV will GemVa-map it at the resource's VA). If the handle is already wrapped by this core, fall through to the
--    * ordinary host import so a second view cannot alias one wrapper. */
--   const uint32_t nominated = acd_take_nominated_bo(cpu, size);
++   /* The nomination names the connection that authorized the export; wrap only while the process's live kext
++    * connection is still that one. After a close/reopen the handle number belongs to a different connection, so a
++    * stale nomination reports a fallback and this import stays an ordinary Host BO. */
++   if (nominated && nominated_connection != acd_surf_share_current_connection()) {
++      acd_nominate_report(&acd_nominate, token, nominated, nominated_connection, nominated_epoch, 0);
++      nominated = 0;
++   }
++
++   /* A nominated selector-23 Shared BO is the real render resource: wrap it (the kext already authorized it and
 +    * RADV will GemVa-map it at the resource's VA). The handle comes from the plugin and is not trusted to index
 +    * the table: an out-of-range value is an ordinary host import, reported as a fallback. A handle already wrapped
 +    * by this core is a duplicate view and falls through the same way. */
@@ -231,6 +243,65 @@ Generated for the offline verification record; not applied by `make`.
  /* True when the kernel reported ABI >= 1.9 (BoImportHost); RADV's has_userptr / EXT_external_memory_host follow it. */
  bool acd_device_has_userptr(acd_device_handle dev);
  
+--- a/src/amd/common/darwin/ac_darwin_kext.c
++++ b/src/amd/common/darwin/ac_darwin_kext.c
+@@ -117,9 +117,18 @@
+ void
+ acd_surf_share_adopt_connection(uint64_t connection)
+ {
+-   acd_ss_adopted_connection = connection;
++   __atomic_store_n(&acd_ss_adopted_connection, connection, __ATOMIC_RELEASE);
+ }
+ 
++/* The process's live native kext connection (0 when none is adopted). acd_create_bo_from_user_mem compares a
++ * nomination's claimed connection with this before wrapping: a nomination from a closed or replaced connection must
++ * fall back to an ordinary Host BO rather than install a wrapper for a handle that belongs to another connection. */
++uint64_t
++acd_surf_share_current_connection(void)
++{
++   return __atomic_load_n(&acd_ss_adopted_connection, __ATOMIC_ACQUIRE);
++}
++
+ static struct acd_surf_share_slot *
+ acd_surf_share_slot(uint64_t connection, int create)
+ {
+@@ -250,13 +259,13 @@
+       return;
+    /* Registration cleanup MUST precede IOServiceClose: after close the borrowed
+     * connection is gone and any ticket held by the plugin would be stale. */
+-   const uint64_t connection = acd_ss_adopted_connection;
++   const uint64_t connection = __atomic_load_n(&acd_ss_adopted_connection, __ATOMIC_ACQUIRE);
+    struct acd_surf_share_slot *s = acd_surf_share_slot(connection, 0);
+    if (s) memset(s, 0, sizeof(*s));
+    const struct acd_surf_share_provider *p = acd_surf_share_provider();
+    if (p && p->version == ACD_SURF_SHARE_PROVIDER_VERSION && p->clear_registration)
+       p->clear_registration(connection);
+-   acd_ss_adopted_connection = 0;
++   __atomic_store_n(&acd_ss_adopted_connection, 0, __ATOMIC_RELEASE);
+    if (k->ops.close)
+       k->ops.close(k->ctx);
+    free(k);
+@@ -668,7 +677,7 @@
+ 
+    if (plan->n_ibs == 0)
+       return -EINVAL;
+-   const uint64_t connection = acd_ss_adopted_connection;
++   const uint64_t connection = __atomic_load_n(&acd_ss_adopted_connection, __ATOMIC_ACQUIRE);
+    struct acd_surf_share_slot *target = acd_surf_share_slot(connection, 0);
+    /* plan->n_ibs only splits ONE acd_kext_submit call. A target fences exactly ONE kernel
+     * ACD_SEL_SUBMIT: a second kcall in this loop, a failed kcall or a zero seq disqualifies it. */
+--- a/src/amd/common/darwin/ac_darwin_kext.h
++++ b/src/amd/common/darwin/ac_darwin_kext.h
+@@ -132,6 +132,9 @@
+ const struct acd_surf_share_provider *acd_surf_share_provider(void);
+ /* Remember the exact io_connect_t adopted by IOKit for this kext instance. */
+ void acd_surf_share_adopt_connection(uint64_t connection);
++/* The connection currently backing the process-wide core (0 when none). A host import compares a nomination's
++ * claimed connection with this before it wraps the nominated handle. */
++uint64_t acd_surf_share_current_connection(void);
+ /* One-shot frame identity declared by NVMTL immediately before QueueSubmit. It
+  * is consumed and cleared by the next successful submit on this connection. */
+ void acd_surf_share_declare_target(uint64_t connection, uint32_t surfaceID, uint32_t plane, uint32_t generation);
 --- a/src/amd/vulkan/winsys/amdgpu/radv_darwin_scanout.c
 +++ b/src/amd/vulkan/winsys/amdgpu/radv_darwin_scanout.c
 @@ -109,23 +109,33 @@
