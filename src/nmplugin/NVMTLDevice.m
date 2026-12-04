@@ -975,6 +975,10 @@ static void nvmtl_surf_share_bind_surface(IOSurfaceRef surf, NVMTLTexture *t)
         if (t && !t->_ssGeneration) t->_ssGeneration = nvmtl_vram_tag_bump(surf, 0, IOSurfaceGetSeed(surf));
     }
 }
+static int nvmtl_host_import_cb(void *ctx, const void *base, uint64_t span)
+{
+    return nvmtl_vk_buffer_import_host((void *)base, (size_t)span, (nvk_buffer *)ctx);
+}
 static int nvmtl_surface_image_create(NVMTLTexture *t, IOSurfaceRef surf, NSUInteger plane, uint32_t w, uint32_t h,
                                       uint32_t vkf, uint32_t bpp, int a8, int stex)
 {
@@ -992,21 +996,19 @@ static int nvmtl_surface_image_create(NVMTLTexture *t, IOSurfaceRef surf, NSUInt
         const size_t alloc = IOSurfaceGetAllocSize(surf), span = al ? (alloc + al - 1) & ~(al - 1) : 0;
         if (base && al && !((uintptr_t)base & (al - 1)) && alloc && (size_t)w * (bpp ? bpp : 4) <= row
             && h <= sh && row % 32 == 0 && row * (h - 1) + (size_t)w * (bpp ? bpp : 4) <= alloc) {
-            /* Export FIRST so the canonical Shared Bo exists, then nominate it for exactly this host import:
-             * RADV wraps that Bo and GemVa-maps it at the render resource's real VA, so a submitted ticket can
-             * bind to the canonical backing. On any miss/refusal the ordinary Host Bo path is retried below. */
+            /* Export FIRST so the canonical Shared Bo exists, then run the host import through the nomination
+             * sequence: RADV wraps that Bo only when this exact import consumed the nomination, and the grant is
+             * attached to the buffer ONLY when that wrap is reported. A missing symbol, a superseded nomination, a
+             * duplicate view or an ordinary fallback leaves the buffer a Host Bo over the same pages, and the
+             * cached binding is not retired when it dies. */
             nvmtl_surf_share_bind_surface(surf, t);
             const uint32_t ssid = (uint32_t)IOSurfaceGetID(surf);
-            uint32_t ssBo = 0;
-            (void)nvmtl_surf_share_canonical_bo(ssid, &ssBo);
-            if (ssBo) (void)nvmtl_surf_share_nominate(ssid, base, span);
             nvk_buffer hb;
-            int imported = nvmtl_vk_buffer_import_host(base, span, &hb);
-            const int wrapped = ssBo && !imported;
-            if (ssBo) nvmtl_surf_share_nominate_clear(base);
-            if (imported && ssBo) imported = nvmtl_vk_buffer_import_host(base, span, &hb);   /* duplicate view: Host Bo */
+            nvmtl_ss_grant grant;
+            int owns = 0;
+            int imported = nvmtl_surf_share_import_host(ssid, base, span, nvmtl_host_import_cb, &hb, &grant, &owns);
             if (!imported) {
-                if (wrapped) hb.sharedBo = ssBo;   /* the memory above is the canonical Shared Bo: retire it with the buffer */
+                if (owns) hb.sharedGrant = grant;   /* the successful import really wrapped THIS grant */
                 if (!nvmtl_vk_image_create_buffer_alias(w, h, vkf, bpp, a8, stex, 1, &hb, 0, row, &t->_i)) {
                     t->_hostBuf = hb; t->_hostOn = YES;
                     t->_surfSeed = IOSurfaceGetSeed(surf); t->_surfSynced = YES;

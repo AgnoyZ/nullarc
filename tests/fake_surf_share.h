@@ -51,6 +51,9 @@ public:
     // between the plugin's export call and its cache write.
     // Non-owning: the hook must remain alive until the next export or setExportHook(nullptr).
     void setExportHook(std::function<void()> hook) { exportHook_ = std::move(hook); }
+    // Force the NEXT exported BO on this connection to be `next` (then continue from there). Two connections can
+    // thus hand out the SAME numeric handle, modeling per-connection handle spaces that collide after a reopen.
+    void setNextBo(uint32_t next) { lastBo_ = next - 1; }
 
 private:
     struct Ticket { uint64_t seq = 0; uint32_t vmid = 1, surfaceID = 0, plane = 0; bool wrote = false; };

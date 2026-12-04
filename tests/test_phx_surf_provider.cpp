@@ -76,16 +76,141 @@ static int submitReceipt(uint64_t connection, uint32_t *s, uint32_t *p, uint32_t
     gReceiptSeq = 0; gDeclared = {};
     return 1;
 }
-// The additive RADV nomination export: records the ONE (pointer,size,handle) the plugin would hand RADV, so a test
-// can prove the render resource wraps the SAME canonical Bo that selector-23 EXPORT returned (not a fresh Host Bo
-// and not an unused alias).
-struct Nomination { const void *ptr; uint64_t size; uint32_t handle; int calls; } gNomination;
-static int nominateHostBo(const void *ptr, uint64_t size, uint32_t handle) {
-    if (!ptr || !size || !handle) return -1;
-    gNomination = {ptr, size, handle, gNomination.calls + 1};
+// The additive RADV v2 nomination ABI, modeled exactly like Mesa's state machine: ONE pending nomination (a newer
+// publish supersedes it), consumable only by the publishing thread for the identical (pointer, size), and an
+// answer keyed by token that reports what the import ACTUALLY wrapped. The test sets the outcome per import.
+struct FakeNom {
+    bool used = false;
+    uint64_t token = 0;
+    const void *ptr = nullptr;
+    uint64_t size = 0;
+    uint32_t handle = 0;
+    uint64_t connection = 0, epoch = 0;
+    pthread_t thread{};
+};
+struct FakeAnswer {
+    bool used = false;
+    uint64_t token = 0;
+    uint32_t handle = 0;
+    uint64_t connection = 0, epoch = 0;
+    int wrapped = 0;
+};
+static pthread_mutex_t gNomLock = PTHREAD_MUTEX_INITIALIZER;
+static FakeNom gNom;
+static FakeAnswer gAnswers[16];
+static unsigned gAnswerPos, gNomToken, gNomCalls, gClearCalls, gResultCalls;
+
+static uint64_t nominateHostBoV2(const void *ptr, uint64_t size, uint32_t handle, uint64_t connection,
+                                 uint64_t epoch) {
+    if (!ptr || !size || !handle) return 0;
+    pthread_mutex_lock(&gNomLock);
+    const uint64_t token = ++gNomToken;
+    gNom = FakeNom{true, token, ptr, size, handle, connection, epoch, pthread_self()};
+    gNomCalls++;
+    pthread_mutex_unlock(&gNomLock);
+    return token;
+}
+static void clearHostBoV2(uint64_t token) {
+    pthread_mutex_lock(&gNomLock);
+    if (gNom.used && gNom.token == token) gNom = FakeNom{};
+    gClearCalls++;
+    pthread_mutex_unlock(&gNomLock);
+}
+static int hostImportResult(uint64_t token, uint32_t *handle, uint64_t *connection, uint64_t *epoch,
+                            uint32_t *wrapped) {
+    if (handle) *handle = 0;
+    if (connection) *connection = 0;
+    if (epoch) *epoch = 0;
+    if (wrapped) *wrapped = 0;
+    if (!token) return -1;
+    pthread_mutex_lock(&gNomLock);
+    gResultCalls++;
+    for (auto &a : gAnswers) {
+        if (!a.used || a.token != token) continue;
+        if (handle) *handle = a.handle;
+        if (connection) *connection = a.connection;
+        if (epoch) *epoch = a.epoch;
+        if (wrapped) *wrapped = (uint32_t)a.wrapped;
+        a = FakeAnswer{};
+        pthread_mutex_unlock(&gNomLock);
+        return 0;
+    }
+    pthread_mutex_unlock(&gNomLock);
+    return 1;   // no import consumed this token (superseded/withdrawn/never imported)
+}
+
+// The test's stand-in for acd_create_bo_from_user_mem: consumes the pending nomination on its FIRST call (as Mesa
+// does before the allocation can fail) and records the configured outcome for that token.
+enum NomOutcome { NOM_NONE, NOM_WRAP, NOM_FALLBACK, NOM_WRAP_OTHER_HANDLE, NOM_WRAP_OTHER_EPOCH,
+                  NOM_WRAP_OTHER_CONNECTION };
+struct FakeImport {
+    int calls = 0, failFirst = 0;
+    NomOutcome outcome = NOM_NONE;
+    uint64_t token = 0;
+    uint32_t handle = 0;
+    uint64_t connection = 0, epoch = 0;
+};
+static void answer(uint64_t token, uint32_t handle, uint64_t connection, uint64_t epoch, int wrapped) {
+    pthread_mutex_lock(&gNomLock);
+    FakeAnswer &a = gAnswers[gAnswerPos];
+    gAnswerPos = (gAnswerPos + 1) % 16;
+    a = FakeAnswer{true, token, handle, connection, epoch, wrapped};
+    pthread_mutex_unlock(&gNomLock);
+}
+// Mesa wraps a given canonical BO once; a later import over the same pages finds the existing view and gets an
+// ordinary Host Bo instead. Modeling that keeps "at most one owner per grant" true under concurrency.
+struct FakeWrapped { bool used = false; const void *ptr = nullptr; uint64_t size = 0; uint32_t handle = 0; };
+static FakeWrapped gWrapped;
+static void resetNominationFakes() {
+    pthread_mutex_lock(&gNomLock);
+    gNom = FakeNom{};
+    for (auto &a : gAnswers) a = FakeAnswer{};
+    gAnswerPos = gNomToken = gNomCalls = gClearCalls = gResultCalls = 0;
+    gWrapped = FakeWrapped{};
+    pthread_mutex_unlock(&gNomLock);
+}
+static int standInImport(void *ctx, const void *base, uint64_t span) {
+    auto *f = static_cast<FakeImport *>(ctx);
+    f->calls++;
+    if (f->calls == 1) {
+        uint64_t token = 0;
+        uint32_t handle = 0;
+        uint64_t connection = 0, epoch = 0;
+        pthread_mutex_lock(&gNomLock);
+        if (gNom.used && gNom.ptr == base && gNom.size == span && pthread_equal(gNom.thread, pthread_self())) {
+            token = gNom.token;
+            handle = gNom.handle;
+            connection = gNom.connection;
+            epoch = gNom.epoch;
+            gNom = FakeNom{};
+        }
+        pthread_mutex_unlock(&gNomLock);
+        f->token = token;
+        f->handle = handle;
+        f->connection = connection;
+        f->epoch = epoch;
+        if (token) {
+            if (f->outcome == NOM_WRAP) {
+                pthread_mutex_lock(&gNomLock);
+                if (gWrapped.used && gWrapped.ptr == base && gWrapped.size == span && gWrapped.handle == handle)
+                    f->outcome = NOM_FALLBACK;   // duplicate view: Mesa reuses the existing wrapper
+                else
+                    gWrapped = FakeWrapped{true, base, span, handle};
+                pthread_mutex_unlock(&gNomLock);
+            }
+            switch (f->outcome) {
+            case NOM_NONE: break;
+            case NOM_WRAP: answer(token, handle, connection, epoch, 1); break;
+            case NOM_FALLBACK: answer(token, handle, connection, epoch, 0); break;
+            case NOM_WRAP_OTHER_HANDLE: answer(token, handle + 1, connection, epoch, 1); break;
+            case NOM_WRAP_OTHER_EPOCH: answer(token, handle, connection, epoch + 1, 1); break;
+            case NOM_WRAP_OTHER_CONNECTION: answer(token, handle, connection + 1, epoch, 1); break;
+            }
+        }
+    }
+    if (f->calls == 1 && f->failFirst) return -1;
     return 0;
 }
-static void clearNominate(const void *) {}
 // The fake ICD handle is resolved by dlsym(); this override supplies the real exported symbols offline.
 extern "C" void *dlsym(void *handle, const char *symbol) {
     (void)handle;
@@ -94,8 +219,9 @@ extern "C" void *dlsym(void *handle, const char *symbol) {
     if (!std::strcmp(symbol, "radv_darwin_surf_share_declare_target")) return (void *)&declareTarget;
     if (!std::strcmp(symbol, "radv_darwin_surf_share_clear_target")) return (void *)&clearTarget;
     if (!std::strcmp(symbol, "radv_darwin_surf_share_submit_receipt")) return (void *)&submitReceipt;
-    if (!std::strcmp(symbol, "radv_darwin_surf_share_nominate_host_bo")) return (void *)&nominateHostBo;
-    if (!std::strcmp(symbol, "radv_darwin_surf_share_clear_host_bo")) return (void *)&clearNominate;
+    if (!std::strcmp(symbol, "radv_darwin_surf_share_nominate_host_bo_v2")) return (void *)&nominateHostBoV2;
+    if (!std::strcmp(symbol, "radv_darwin_surf_share_clear_host_bo_v2")) return (void *)&clearHostBoV2;
+    if (!std::strcmp(symbol, "radv_darwin_surf_share_host_import_result")) return (void *)&hostImportResult;
     return nullptr;
 }
 
@@ -593,8 +719,9 @@ void testReleaseThenReopenFirstFrame() {
     phx_ss_adopt_process_client(oldClient);
     assert(nvmtl_ss_provider_adopt_for_test(oldId, &capable));
     assert(nvmtl_surf_share_bind(kSurfaceA, 0, 1, 1920, 1080, 7680, 8294400ull) == 0);
-    uint32_t firstBo = 0;
-    assert(nvmtl_surf_share_canonical_bo(kSurfaceA, &firstBo) == 0 && firstBo);
+    nvmtl_ss_grant first;
+    assert(nvmtl_surf_share_grant(kSurfaceA, &first) == 0 && first.bo && first.surfaceID == kSurfaceA);
+    assert(first.connection == gConn && first.epoch == nvmtl_ss_epoch());
 
     const uint64_t oldSeq = targetedSubmitOn(old, oldId, kSurfaceA, 51);
     assert(nvmtl_ss_note_submit_transaction(oldSeq, kSurfaceA, 0, 51));
@@ -610,8 +737,8 @@ void testReleaseThenReopenFirstFrame() {
 
     // The real RELEASE path retires exactly the grant that produced this frame.
     assert(nvmtl_surf_share_release(kSurfaceA) == 0);
-    uint32_t gone = 123;
-    assert(nvmtl_surf_share_canonical_bo(kSurfaceA, &gone) == -1 && gone == 0);
+    nvmtl_ss_grant gone = {1, 1, 1, 1};
+    assert(nvmtl_surf_share_grant(kSurfaceA, &gone) == -1 && gone.bo == 0);
     out = 999;
     assert(nvmtl_ss_publish_receipt(&oldReceipt, &out) != 0 && out == 0);
 
@@ -628,15 +755,18 @@ void testReleaseThenReopenFirstFrame() {
     phx_ss_adopt_process_client(freshClient);
     assert(nvmtl_ss_provider_adopt_for_test(freshId, &capable));
     assert(nvmtl_surf_share_bind(kSurfaceA, 0, 1, 1920, 1080, 7680, 8294400ull) == 0);
-    uint32_t freshBo = 0;
-    assert(nvmtl_surf_share_canonical_bo(kSurfaceA, &freshBo) == 0 && freshBo && freshBo != firstBo);
+    nvmtl_ss_grant freshGrant;
+    assert(nvmtl_surf_share_grant(kSurfaceA, &freshGrant) == 0 && freshGrant.bo && freshGrant.bo != first.bo);
+    assert(freshGrant.connection == freshId && freshGrant.epoch == nvmtl_ss_epoch() &&
+           freshGrant.epoch != first.epoch);
     // A buffer from the dead registration must not RELEASE its old handle on the replacement connection (per-
     // connection handle spaces can reuse the number): no selector call, and the live binding is untouched.
     const int freshBefore = fresh->calls();
-    assert(nvmtl_surf_share_release_bo(firstBo) == -1);
+    assert(nvmtl_surf_share_retire_grant(&first) == -1);
     assert(fresh->calls() == freshBefore);
-    uint32_t still = 0;
-    assert(nvmtl_surf_share_canonical_bo(kSurfaceA, &still) == 0 && still == freshBo);
+    nvmtl_ss_grant still;
+    assert(nvmtl_surf_share_grant(kSurfaceA, &still) == 0 && still.bo == freshGrant.bo &&
+           still.connection == freshId);
 
     const uint64_t freshSeq = targetedSubmitOn(fresh, freshId, kSurfaceA, 52);
     assert(nvmtl_ss_note_submit_transaction(freshSeq, kSurfaceA, 0, 52));
@@ -692,9 +822,10 @@ void testSlotContentionKeepsWinner() {
     assert(fired);
     assert(rc == -1);
 
-    uint32_t bo = 0;
-    assert(nvmtl_surf_share_canonical_bo(kWinner, &bo) == 0 && bo);
-    assert(nvmtl_surf_share_canonical_bo(kLoser, &bo) == -1 && bo == 0);
+    nvmtl_ss_grant bo = {1, 1, 1, 1};
+    assert(nvmtl_surf_share_grant(kWinner, &bo) == 0 && bo.bo);
+    bo = (nvmtl_ss_grant){1, 1, 1, 1};
+    assert(nvmtl_surf_share_grant(kLoser, &bo) == -1 && bo.bo == 0);
     assert(world.entryCount() == 2);   // both exports reached the service; only the winner is cached
 
     // The winner's binding still publishes; the uncached loser cannot.
@@ -719,10 +850,11 @@ void testSlotContentionKeepsWinner() {
     std::puts("[PASS] a different surface cannot take a live binding slot; the loser is retired, not cached");
 }
 
-// The host path nominates the canonical Shared Bo that selector-23 EXPORT returned, so RADV's host import wraps
-// THAT grant (and its real VA gets mapped) instead of minting a Host Bo over the same pages. This checks the
-// production call site's contract at the plugin seam: same handle, same pages, and RELEASE drops only its entry.
-void testNominationPairsCanonicalBo() {
+// The host import is nominated with the canonical grant, but ONLY the import result may grant ownership. This
+// fixture drives every outcome Mesa can report through the same plugin seam: no ABI, no grant, an unconsumed
+// nomination, an ordinary Host Bo fallback, a wrap of a different handle/connection/epoch, and the exact wrap.
+static void testImportOutcomeDecidesOwnership() {
+    resetNominationFakes();
     enable();
     phxtest::FakeSurfShareWorld world;
     gWorld = &world;
@@ -737,37 +869,299 @@ void testNominationPairsCanonicalBo() {
     phx_ss_adopt_process_client(client);
     assert(nvmtl_ss_provider_adopt_for_test(gConn, &capable));
 
-    constexpr uint32_t kSurfX = 0x7B01, kSurfY = 0x7B02;
-    assert(nvmtl_surf_share_bind(kSurfX, 0, 1, 1920, 1080, 7680, 8294400ull) == 0);
-    assert(nvmtl_surf_share_bind(kSurfY, 0, 1, 1920, 1080, 7680, 8294400ull) == 0);
-    uint32_t boX = 0, boY = 0;
-    assert(nvmtl_surf_share_canonical_bo(kSurfX, &boX) == 0 && boX);
-    assert(nvmtl_surf_share_canonical_bo(kSurfY, &boY) == 0 && boY && boY != boX);
-    // Nothing is nominated until the host path asks for it, and an unbound surface cannot nominate.
-    assert(gNomination.calls == 0);
-    assert(nvmtl_surf_share_nominate(0x7BFF, (const void *)0x1000, 0x10000) == -1);
-    // The production call site: (surface pages, span) paired with the exact canonical Bo.
-    assert(nvmtl_surf_share_nominate(kSurfX, (const void *)0x1000, 0x10000) == 0);
-    assert(gNomination.calls == 1);
-    assert(gNomination.ptr == (const void *)0x1000 && gNomination.size == 0x10000);
-    assert(gNomination.handle == boX);   // RADV would wrap the SAME grant selector-23 created
-    assert(nvmtl_surf_share_nominate(kSurfY, (const void *)0x2000, 0x10000) == 0);
-    assert(gNomination.calls == 2 && gNomination.handle == boY);
-    nvmtl_surf_share_nominate_clear((const void *)0x2000);
+    constexpr uint32_t kSurf = 0x7C01;
+    const void *base = (const void *)0x10000;
+    constexpr uint64_t kSpan = 0x20000;
+    assert(nvmtl_surf_share_bind(kSurf, 0, 1, 1920, 1080, 7680, 8294400ull) == 0);
+    nvmtl_ss_grant live;
+    assert(nvmtl_surf_share_grant(kSurf, &live) == 0 && live.bo);
 
-    // Destroying the buffer that wrapped X releases exactly X's grant and drops only its cache entry.
-    assert(nvmtl_surf_share_release_bo(boX) == 0);
-    uint32_t now = 999;
-    assert(nvmtl_surf_share_canonical_bo(kSurfX, &now) == -1 && now == 0);
-    assert(nvmtl_surf_share_canonical_bo(kSurfY, &now) == 0 && now == boY);
-    assert(nvmtl_surf_share_nominate(kSurfX, (const void *)0x1000, 0x10000) == -1);
-    assert(nvmtl_surf_share_release_bo(boX) == -1);   // already retired: no second RELEASE
+    // (1) An older ICD exports no v2 nomination ABI: the ordinary import still runs, nothing is nominated or owned.
+    nvmtl_ss_test_set_nominate_available(0);
+    {
+        FakeImport f;
+        f.outcome = NOM_WRAP;
+        nvmtl_ss_grant g = {1, 1, 1, 1};
+        int owns = 1;
+        const unsigned nominateBefore = gNomCalls, clearBefore = gClearCalls;
+        assert(nvmtl_surf_share_import_host(kSurf, base, kSpan, standInImport, &f, &g, &owns) == 0);
+        assert(f.calls == 1 && !f.token);
+        assert(gNomCalls == nominateBefore && gClearCalls == clearBefore);
+        assert(!owns);
+        assert(g.bo == 0 && g.surfaceID == 0 && g.connection == 0 && g.epoch == 0);   // no result: no ownership
+    }
+    nvmtl_ss_test_set_nominate_available(1);
+
+    // (2) An unbound surface cannot nominate: the import is the ordinary Host Bo path and owns nothing.
+    {
+        FakeImport f;
+        f.outcome = NOM_WRAP;
+        nvmtl_ss_grant g = {1, 1, 1, 1};
+        int owns = 1;
+        const unsigned nominateBefore = gNomCalls;
+        assert(nvmtl_surf_share_import_host(0x7CFF, base, kSpan, standInImport, &f, &g, &owns) == 0);
+        assert(f.calls == 1 && !f.token && gNomCalls == nominateBefore && !owns && g.bo == 0);
+    }
+
+    // For the remaining outcomes the nomination IS published; the answer decides ownership.
+    struct Case { NomOutcome outcome; bool owns; const char *what; };
+    const Case cases[] = {
+        {NOM_NONE, false, "unconsumed nomination (duplicate view already wraps the canonical BO)"},
+        {NOM_FALLBACK, false, "ordinary Host Bo fallback"},
+        {NOM_WRAP_OTHER_HANDLE, false, "wrapped a different kext handle"},
+        {NOM_WRAP_OTHER_EPOCH, false, "wrapped the same number on an earlier epoch"},
+        {NOM_WRAP_OTHER_CONNECTION, false, "wrapped the same number on another connection"},
+        {NOM_WRAP, true, "exact wrap of the live grant"},
+    };
+    for (const Case &c : cases) {
+        FakeImport f;
+        f.outcome = c.outcome;
+        nvmtl_ss_grant g;
+        int owns = -1;
+        const unsigned nominateBefore = gNomCalls, clearBefore = gClearCalls, resultBefore = gResultCalls;
+        assert(nvmtl_surf_share_import_host(kSurf, base, kSpan, standInImport, &f, &g, &owns) == 0);
+        assert(f.calls == 1 && f.token);
+        assert(gNomCalls == nominateBefore + 1 && gClearCalls == clearBefore + 1 && gResultCalls == resultBefore + 1);
+        assert(g.bo == live.bo && g.surfaceID == kSurf && g.connection == gConn);   // the nominated identity
+        assert(owns == (c.owns ? 1 : 0));
+        if (c.owns) {
+            assert(nvmtl_surf_share_claim_grant(&g, f.token) == -1);   // result consumed once; never re-claimable
+            assert(nvmtl_surf_share_retire_grant(&g) == 0);           // the owner may retire it
+            nvmtl_ss_grant now = {1, 1, 1, 1};
+            assert(nvmtl_surf_share_grant(kSurf, &now) == -1 && now.bo == 0);
+            assert(nvmtl_surf_share_bind(kSurf, 0, 1, 1920, 1080, 7680, 8294400ull) == 0);
+            assert(nvmtl_surf_share_grant(kSurf, &live) == 0 && live.bo);
+        } else {
+            // A fallback buffer was never given ownership, so the live binding must be untouched.
+            assert(nvmtl_surf_share_claim_grant(&g, f.token) == -1);   // result consumed once; never re-claimable
+            nvmtl_ss_grant now;
+            assert(nvmtl_surf_share_grant(kSurf, &now) == 0 && now.bo == live.bo);
+        }
+        std::printf("[INFO] import outcome handled: %s -> owns=%d\n", c.what, owns);
+    }
+
+    // (7) The nominated attempt fails; the retry runs WITHOUT a nomination and can never own the grant.
+    {
+        FakeImport f;
+        f.outcome = NOM_WRAP;
+        f.failFirst = 1;
+        nvmtl_ss_grant g = {1, 1, 1, 1};
+        int owns = 1;
+        const unsigned nominateBefore = gNomCalls;
+        assert(nvmtl_surf_share_import_host(kSurf, base, kSpan, standInImport, &f, &g, &owns) == 0);
+        assert(f.calls == 2 && f.token && gNomCalls == nominateBefore + 1);
+        assert(g.bo == live.bo && owns == 0);
+        nvmtl_ss_grant now;
+        assert(nvmtl_surf_share_grant(kSurf, &now) == 0 && now.bo == live.bo);   // retry never retired it
+        assert(nvmtl_surf_share_retire_grant(&g) == 0);
+    }
 
     phx_ss_clear_submits();
     nvmtl_surf_share_close();
     gPhxSsTransportFactory = nullptr;
     gWorld = nullptr;
-    std::puts("[PASS] nomination pairs the host import with the canonical Shared Bo; release drops only its entry");
+    std::puts("[PASS] ownership follows the RADV import result, never ssBo; every fallback leaves the grant alive");
+}
+
+// Duplicate views of one canonical BO: the first import wraps and owns the grant; a second import over the same
+// pages falls back to an ordinary Host Bo and owns nothing. Destroying the fallback first must leave the owner's
+// grant intact, and destroying the owner retires exactly once -- in either order.
+static void testDuplicateViewDestroyOrder() {
+    resetNominationFakes();
+    enable();
+    phxtest::FakeSurfShareWorld world;
+    gWorld = &world;
+    phxtest::FakeSurfShareTransport *conn = world.connect(true);
+    gConn = world.idOf(conn);
+    gNext = conn;
+    gSubmitConn = conn;
+    gPhxSsTransportFactory = &fakeFactory;
+    int capable = 0;
+    phx_ss_client *client = phx_ss_open(&capable);
+    assert(client && capable);
+    phx_ss_adopt_process_client(client);
+    assert(nvmtl_ss_provider_adopt_for_test(gConn, &capable));
+
+    constexpr uint32_t kSurf = 0x7D01;
+    const void *base = (const void *)0x30000;
+    constexpr uint64_t kSpan = 0x8000;
+    assert(nvmtl_surf_share_bind(kSurf, 0, 1, 1280, 720, 5120, 3686400ull) == 0);
+
+    auto importOne = [&](NomOutcome outcome, bool *owned, nvmtl_ss_grant *grant) {
+        FakeImport f;
+        f.outcome = outcome;
+        int owns = -1;
+        assert(nvmtl_surf_share_import_host(kSurf, base, kSpan, standInImport, &f, grant, &owns) == 0);
+        *owned = owns == 1;
+    };
+
+    nvmtl_ss_grant owner, dup;
+    bool ownerOwns = false, dupOwns = true;
+    importOne(NOM_WRAP, &ownerOwns, &owner);
+    importOne(NOM_FALLBACK, &dupOwns, &dup);
+    assert(ownerOwns && !dupOwns && owner.bo && dup.bo == owner.bo);
+
+    // Duplicate view destroyed first: it owns nothing, so the owner's grant stays live.
+    const int callsAfter = conn->calls();
+    nvmtl_ss_grant now;
+    assert(nvmtl_surf_share_grant(kSurf, &now) == 0 && now.bo == owner.bo);
+    assert(conn->calls() == callsAfter);
+    // Owner destroyed second: exactly one RELEASE, and the binding is gone.
+    assert(nvmtl_surf_share_retire_grant(&owner) == 0);
+    assert(nvmtl_surf_share_grant(kSurf, &now) == -1 && now.bo == 0);
+    // The duplicate's stale grant identity can no longer release anything.
+    assert(nvmtl_surf_share_retire_grant(&dup) == -1);
+
+    // Opposite order: owner first retires; the surviving duplicate's destroy is a no-op (it was never owned).
+    assert(nvmtl_surf_share_bind(kSurf, 0, 1, 1280, 720, 5120, 3686400ull) == 0);
+    importOne(NOM_WRAP, &ownerOwns, &owner);
+    importOne(NOM_FALLBACK, &dupOwns, &dup);
+    assert(ownerOwns && !dupOwns);
+    assert(nvmtl_surf_share_retire_grant(&owner) == 0);
+    assert(nvmtl_surf_share_grant(kSurf, &now) == -1);
+    assert(nvmtl_surf_share_retire_grant(&dup) == -1);
+    // rebind the same pages: the service hands out a fresh grant rather than resurrecting the retired number
+    assert(nvmtl_surf_share_bind(kSurf, 0, 1, 1280, 720, 5120, 3686400ull) == 0);
+    assert(nvmtl_surf_share_grant(kSurf, &now) == 0 && now.bo);
+
+    phx_ss_clear_submits();
+    nvmtl_surf_share_close();
+    gPhxSsTransportFactory = nullptr;
+    gWorld = nullptr;
+    std::puts("[PASS] duplicate views destroy in either order without orphaning or double-releasing the grant");
+}
+
+// After a reopen the replacement connection can hand out the SAME numeric kext handle. A buffer from the dead
+// registration must not RELEASE that number on the new connection; the new grant must survive until its own owner
+// retires it. This is the collision the old bare-handle API could not tell apart.
+static void testSameNumberNewGrantSurvivesOldRetire() {
+    resetNominationFakes();
+    enable();
+    phxtest::FakeSurfShareWorld world;
+    gWorld = &world;
+    phxtest::FakeSurfShareTransport *old = world.connect(true);
+    old->setNextBo(4242);
+    const uint64_t oldId = world.idOf(old);
+    gConn = oldId;
+    gSubmitConn = old;
+    gNext = old;
+    gPhxSsTransportFactory = &fakeFactory;
+    int capable = 0;
+    phx_ss_client *oldClient = phx_ss_open(&capable);
+    assert(oldClient && capable);
+    phx_ss_adopt_process_client(oldClient);
+    assert(nvmtl_ss_provider_adopt_for_test(oldId, &capable));
+    assert(nvmtl_surf_share_bind(kSurfaceA, 0, 1, 1920, 1080, 7680, 8294400ull) == 0);
+    nvmtl_ss_grant oldGrant;
+    assert(nvmtl_surf_share_grant(kSurfaceA, &oldGrant) == 0 && oldGrant.bo == 4242 && oldGrant.connection == oldId);
+    const uint64_t oldEpoch = oldGrant.epoch;
+
+    gProvider->clear_registration(oldId);
+    phx_ss_clear_submits();
+    phxtest::FakeSurfShareTransport *fresh = world.connect(true);
+    fresh->setNextBo(4242);   // per-connection handle space: the same number names a DIFFERENT grant
+    const uint64_t freshId = world.idOf(fresh);
+    gConn = freshId;
+    gSubmitConn = fresh;
+    gNext = fresh;
+    phx_ss_client *freshClient = phx_ss_open(&capable);
+    assert(freshClient && capable);
+    phx_ss_adopt_process_client(freshClient);
+    assert(nvmtl_ss_provider_adopt_for_test(freshId, &capable));
+    assert(nvmtl_surf_share_bind(kSurfaceA, 0, 1, 1920, 1080, 7680, 8294400ull) == 0);
+    nvmtl_ss_grant freshGrant;
+    assert(nvmtl_surf_share_grant(kSurfaceA, &freshGrant) == 0 && freshGrant.bo == oldGrant.bo);   // same number
+    assert(freshGrant.connection == freshId && freshGrant.epoch == nvmtl_ss_epoch() && freshGrant.epoch != oldEpoch);
+
+    // The old buffer is destroyed while the new binding uses the same number.
+    const int freshCallsBefore = fresh->calls();
+    assert(nvmtl_surf_share_retire_grant(&oldGrant) == -1);
+    assert(fresh->calls() == freshCallsBefore);   // the dead registration never touches the new selector
+    nvmtl_ss_grant now;
+    assert(nvmtl_surf_share_grant(kSurfaceA, &now) == 0 && now.bo == freshGrant.bo &&
+           now.connection == freshId && now.epoch == freshGrant.epoch);
+
+    // The new owner CAN retire it, and only then does the number go away.
+    assert(nvmtl_surf_share_retire_grant(&freshGrant) == 0);
+    assert(fresh->calls() == freshCallsBefore + 1);
+    assert(nvmtl_surf_share_grant(kSurfaceA, &now) == -1 && now.bo == 0);
+
+    phx_ss_clear_submits();
+    nvmtl_surf_share_close();
+    gPhxSsTransportFactory = nullptr;
+    gWorld = nullptr;
+    std::puts("[PASS] an old buffer never releases a same-numbered grant on the reopened connection");
+}
+
+// Two threads importing over the same pages: nominations are single-slot and thread-affine, so at most one import
+// can own the grant, a superseded one falls back, and the loser's stale grant can never retire the winner's.
+static void testConcurrentImportOwnership() {
+    resetNominationFakes();
+    enable();
+    phxtest::FakeSurfShareWorld world;
+    gWorld = &world;
+    phxtest::FakeSurfShareTransport *conn = world.connect(true);
+    gConn = world.idOf(conn);
+    gNext = conn;
+    gSubmitConn = conn;
+    gPhxSsTransportFactory = &fakeFactory;
+    int capable = 0;
+    phx_ss_client *client = phx_ss_open(&capable);
+    assert(client && capable);
+    phx_ss_adopt_process_client(client);
+    assert(nvmtl_ss_provider_adopt_for_test(gConn, &capable));
+
+    constexpr uint32_t kSurf = 0x7E01;
+    const void *base = (const void *)0x50000;
+    constexpr uint64_t kSpan = 0x4000;
+    assert(nvmtl_surf_share_bind(kSurf, 0, 1, 1024, 1024, 4096, 4194304ull) == 0);
+
+    for (int round = 0; round < 50; round++) {
+        nvmtl_ss_grant g[2];
+        int owns[2] = {-1, -1};
+        FakeImport f[2];
+        f[0].outcome = NOM_WRAP;
+        f[1].outcome = NOM_WRAP;   // both WANT the wrap; the single-slot state machine decides
+        std::thread t0([&] {
+            assert(nvmtl_surf_share_import_host(kSurf, base, kSpan, standInImport, &f[0], &g[0], &owns[0]) == 0);
+        });
+        std::thread t1([&] {
+            assert(nvmtl_surf_share_import_host(kSurf, base, kSpan, standInImport, &f[1], &g[1], &owns[1]) == 0);
+        });
+        t0.join();
+        t1.join();
+        assert(owns[0] == 0 || owns[0] == 1);
+        assert(owns[1] == 0 || owns[1] == 1);
+        assert(owns[0] + owns[1] <= 1);   // the canonical entry has exactly one owner
+        int winner = owns[0] ? 0 : (owns[1] ? 1 : -1);
+        nvmtl_ss_grant live;
+        const bool bound = nvmtl_surf_share_grant(kSurf, &live) == 0;
+        if (winner >= 0) {
+            assert(bound && g[winner].bo == live.bo);
+            // The losing buffer's identity (if any) cannot retire the winner's grant.
+            const int loser = 1 - winner;
+            if (g[loser].bo) {
+                nvmtl_ss_grant stale = g[loser];
+                if (stale.bo == live.bo) stale.epoch ^= 1;
+                assert(nvmtl_surf_share_retire_grant(&stale) == -1);
+                assert(nvmtl_surf_share_grant(kSurf, &live) == 0 && live.bo == g[winner].bo);
+            }
+            assert(nvmtl_surf_share_retire_grant(&g[winner]) == 0);
+        } else {
+            assert(bound);   // nobody owned it, but the live binding was never dropped
+        }
+        // Whatever survived (one owner retired by its own buffer, or the unowned binding) is retired before the
+        // next round, which then binds a fresh export with a new grant identity.
+        nvmtl_ss_grant live2;
+        if (nvmtl_surf_share_grant(kSurf, &live2) == 0) assert(nvmtl_surf_share_retire_grant(&live2) == 0);
+        assert(nvmtl_surf_share_bind(kSurf, 0, 1, 1024, 1024, 4096, 4194304ull) == 0);
+    }
+
+    phx_ss_clear_submits();
+    nvmtl_surf_share_close();
+    gPhxSsTransportFactory = nullptr;
+    gWorld = nullptr;
+    std::puts("[PASS] concurrent imports yield at most one grant owner; the loser cannot retire it");
 }
 
 } // namespace
@@ -783,7 +1177,10 @@ int main() {
     testBindCacheGenerationSwitch();
     testReleaseThenReopenFirstFrame();
     testSlotContentionKeepsWinner();
-    testNominationPairsCanonicalBo();
+    testImportOutcomeDecidesOwnership();
+    testDuplicateViewDestroyOrder();
+    testSameNumberNewGrantSurvivesOldRetire();
+    testConcurrentImportOwnership();
     std::puts("=== all provider seam tests PASSED ===");
     return 0;
 }
