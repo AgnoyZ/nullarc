@@ -119,6 +119,9 @@ phx_ss_client *phx_ss_process_client(void) {
 // Production registration: wrap the RADV submitter's ALREADY-OPEN N48N connection. No second IOServiceOpen, no
 // second process global. `connection` is an io_connect_t; the caller (RADV) owns it and must keep it alive until
 // phx_ss_adopt_process_client(nullptr) is called and the connection is then closed by RADV.
+#ifdef PHX_SS_REAL_ALIAS
+#define phx_ss_adopt_n48n_connection phx_ss_adopt_n48n_connection_real
+#endif
 phx_ss_client *phx_ss_adopt_n48n_connection(uint64_t connection, int *capableOut) {
     if (capableOut) *capableOut = 0;
     uint32_t capable = 0;
@@ -267,6 +270,11 @@ uint64_t phx_ss_submit_for_surface_generation(uint32_t surfaceID, uint32_t plane
     return best;
 }
 
+#ifdef PHX_SS_REAL_ALIAS
+// Test seam: the provider test interposes phx_ss_submit_recorded() and the IOKit adopt factory to drive a concurrent
+// adopt after validation. The real implementations are renamed at compile time so the interposers remain callable.
+#define phx_ss_submit_recorded phx_ss_submit_recorded_real
+#endif
 int phx_ss_submit_recorded(uint64_t seq, uint32_t surfaceID, uint32_t plane, uint32_t generation) {
     if (!seq || !surfaceID || !generation) return 0;
     for (uint32_t i = 0; i < kSurfaceTickets; ++i) {

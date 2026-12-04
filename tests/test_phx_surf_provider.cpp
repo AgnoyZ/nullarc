@@ -32,8 +32,18 @@ extern void (*nvmtl_ss_test_after_arm)(uint64_t connection);
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
+#include <thread>
 
 extern phx::share::Transport *(*gPhxSsTransportFactory)();
+
+namespace phx_test_interpose {
+void run_adopt_thread();
+void join();
+bool was_adopted();
+void reset();
+void set_provider_adopt(void *(*fn)(uint64_t, int *));
+void prepare(phx_ss_client *client, uint64_t connection, void (*hook)(uint64_t));
+}
 
 namespace {
 
@@ -407,6 +417,73 @@ void testSameNumberReopenAndLateCompletion() {
     std::puts("[PASS] same-number reopen rejects late receipt and never re-notes its ticket");
 }
 
+// A second thread runs the real gProvider->adopt_connection callback. Its only substituted piece is the IOKit
+// wrapper in the interposer, which mirrors production by installing the replacement process client before the real
+// provider callback takes the plugin gate. The old receipt must still ARM/COMPOSITE on the original connection.
+static void triggerConcurrentAdoptAfterValidation(uint64_t) { phx_test_interpose::run_adopt_thread(); }
+
+void testConcurrentRealProviderAdopt() {
+    enable();
+    phxtest::FakeSurfShareWorld world;
+    phxtest::FakeSurfShareWorld *previousWorld = gWorld;
+    phxtest::FakeSurfShareTransport *previousSubmitConn = gSubmitConn;
+    phxtest::FakeSurfShareTransport *previousNext = gNext;
+    gWorld = &world;
+    phxtest::FakeSurfShareTransport *original = world.connect(true);
+    phxtest::FakeSurfShareTransport *replacement = world.connect(true);
+    gConn = world.idOf(original);
+    gSubmitConn = original;
+    gNext = original;
+    gPhxSsTransportFactory = &fakeFactory;
+    int capable = 0;
+    phx_ss_client *originalClient = phx_ss_open(&capable);
+    assert(originalClient && capable);
+    phx_ss_adopt_process_client(originalClient);
+    assert(nvmtl_ss_provider_adopt_for_test(gConn, &capable) == originalClient && capable);
+    assert(nvmtl_surf_share_bind(kSurfaceA, 0, 1, 1920, 1080, 7680, 8294400ull) == 0);
+
+    gNext = replacement;
+    phx_ss_client *replacementClient = phx_ss_open(&capable);
+    assert(replacementClient && capable);
+    gNext = original;
+    phx_test_interpose::set_provider_adopt(gProvider->adopt_connection);
+    phx_test_interpose::prepare(replacementClient, world.idOf(replacement), triggerConcurrentAdoptAfterValidation);
+
+    const uint64_t seq = targetedSubmitOn(original, gConn, kSurfaceA, 31);
+    assert(nvmtl_ss_note_submit_transaction(seq, kSurfaceA, 0, 31));
+    nvmtl_ss_publish_receipt_t receipt = {};
+    receipt.connection = gConn;
+    receipt.epoch = nvmtl_ss_epoch();
+    receipt.seq = seq;
+    receipt.surfaceID = kSurfaceA;
+    receipt.generation = 31;
+
+    const int originalBefore = original->calls();
+    const int replacementBefore = replacement->calls();
+    uint64_t out = 999;
+    const int rc = nvmtl_ss_publish_receipt(&receipt, &out);
+    phx_test_interpose::join();
+    const int originalCalls = original->calls() - originalBefore;
+    const int replacementCalls = replacement->calls() - replacementBefore;
+    std::printf("concurrent adopt: old=%llu replacement=%llu rc=%d old_calls=%d replacement_calls=%d\n",
+                (unsigned long long)gConn, (unsigned long long)world.idOf(replacement), rc, originalCalls,
+                replacementCalls);
+    assert(phx_test_interpose::was_adopted());
+    assert(rc == 0 && out == seq);
+    assert(originalCalls == 2 && replacementCalls == 0);
+    assert(world.versionState(kSurfaceA, 0, seq) == PHXN_SS_STATE_COMPOSITED);
+    assert(nvmtl_ss_connection() == world.idOf(replacement));
+
+    phx_ss_clear_submits();
+    nvmtl_surf_share_close();
+    gPhxSsTransportFactory = nullptr;
+    gWorld = previousWorld;
+    gSubmitConn = previousSubmitConn;
+    gNext = previousNext;
+    phx_test_interpose::reset();
+    std::puts("[PASS] concurrent real provider adopt cannot redirect an in-flight receipt");
+}
+
 void testZeroSubmitAndOldPath() {
     enable();
     // A declaration revoked before any submit yields no receipt: the copy/mark fallback remains in force.
@@ -426,6 +503,7 @@ int main() {
     testRegistrationBoundarySwitch();
     testSameNumberReopenAndLateCompletion();
     testZeroSubmitAndOldPath();
+    testConcurrentRealProviderAdopt();
     std::puts("=== all provider seam tests PASSED ===");
     return 0;
 }

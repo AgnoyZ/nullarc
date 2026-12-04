@@ -168,12 +168,16 @@ $(TEST_BIN_DIR)/test_nvmtl_publish: tests/test_nvmtl_publish.cpp tests/fake_surf
 	    src/uapi/phx_surf_share_client.cpp -framework IOKit -framework CoreFoundation -o $@
 
 $(TEST_BIN_DIR)/test_phx_surf_provider: tests/test_phx_surf_provider.cpp tests/fake_surf_share.h \
+        tests/test_phx_surf_provider_interpose.cpp \
         src/nmplugin/nvmtl_surf_share.c src/nmplugin/nvmtl_surf_share.h \
         src/uapi/phx_surf_share_c.cpp src/uapi/phx_surf_share_c.h \
         src/uapi/phx_surf_share_client.cpp src/uapi/phx_surf_share_client.h | $(TEST_BIN_DIR)
 	$(CC) -std=c11 -Wall -Wextra -O1 -Isrc -Isrc/uapi -c src/nmplugin/nvmtl_surf_share.c -o $(TEST_BIN_DIR)/nvmtl_surf_share_provider.o
+	$(CXX) -std=c++17 -Wall -Wextra -Werror -O2 -DPHX_SS_REAL_ALIAS $(INCLUDES) -c src/uapi/phx_surf_share_c.cpp -o $(TEST_BIN_DIR)/phx_surf_share_c_real.o
 	$(CXX) $(CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all $(INCLUDES) \
-	    tests/test_phx_surf_provider.cpp $(TEST_BIN_DIR)/nvmtl_surf_share_provider.o src/uapi/phx_surf_share_c.cpp \
+	    tests/test_phx_surf_provider.cpp tests/test_phx_surf_provider_interpose.cpp \
+	    $(TEST_BIN_DIR)/nvmtl_surf_share_provider.o \
+	    $(TEST_BIN_DIR)/phx_surf_share_c_real.o \
 	    src/uapi/phx_surf_share_client.cpp -framework IOKit -framework CoreFoundation -o $@
 
 $(TEST_BIN_DIR)/test_nmplugin_video_decode_gate: tests/test_nmplugin_video_decode_gate.c src/nmplugin/nvmtl_video_decode_gate.h | $(TEST_BIN_DIR)
