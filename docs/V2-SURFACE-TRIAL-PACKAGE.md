@@ -410,15 +410,17 @@ No live change. Packages, hashes, verify-only and drills only.
    process receives only a Mach port right, names the same object through
    `IOSurfaceLookupFromMachPort`, and reads both generations back pixel-exact
    with pitch/bounds-aware checks. Two no-right processes prove authorization:
-   one has neither port nor id, and one knows the **real** target surface id and
-   opens the real selector-23 client but never received the surface object, so
-   the kernel must refuse IMPORT as `phx::Status::NotFound` (4) — not
-   `Unsupported` (7, gate off) and not an I/O error. The production client
-   (`src/uapi/phx_surf_share_c.cpp` over `phx::share::Client`) performs a
-   geometry-negative EXPORT (`BadArgument` 3), the real EXPORT, a foreign-cookie
-   IMPORT (`StaleHandle` 5), the real IMPORT in the consumer (held valid through
-   the final readback) and READY (`NotFound` 4, proving the grant was held).
-   Consumer-side failures propagate through its exit code.
+   one has neither port nor id, and one knows the **real** target surface id,
+   carries the **real valid export cookie** and opens the real selector-23
+   client, but never received the surface object — so only the IOSurface right
+   is missing and the kernel must refuse IMPORT as `phx::Status::NotFound` (4),
+   not `Unsupported` (7, gate off) and not an I/O error. The separate
+   held-object/bad-cookie control stays in the consumer (`StaleHandle` 5). The
+   production client (`src/uapi/phx_surf_share_c.cpp` over
+   `phx::share::Client`) performs a geometry-negative EXPORT (`BadArgument` 3),
+   the real EXPORT, that bad-cookie IMPORT, the real IMPORT in the consumer
+   (held valid through the final readback) and READY (`NotFound` 4, proving the
+   grant was held). Consumer-side failures propagate through its exit code.
 
    Exit 0 means the selector-23 fence (ARM/READY/COMPOSITE) was established.
    Exit 20 means **both ends' authorization and the pixel phases are proven**
@@ -429,8 +431,19 @@ No live change. Packages, hashes, verify-only and drills only.
    including: SURFSHARE withheld, any positive EXPORT/IMPORT not Ok, a negative
    control refused for the wrong reason (I/O, gate-off or unexpected Ok), a
    Metal/Mach/pipe/child timeout, any consumer check failure, or an ARM accepted
-   without a submit. A missing gate or a timeout can never yield 20. CPU or
-   Metal bytes alone can never turn the fence leg green.
+   without a submit. Exit 3 is the 180 s process-wide deadline expiring in a
+   synchronous Metal/IOKit call. A missing gate or a timeout can never yield 20.
+   CPU or Metal bytes alone can never turn the fence leg green.
+
+   Cleanup and bounds: only a positive pid this process itself forked is waited
+   on or signalled, so a failed fork (`pid < 0`) never reaches `waitpid(-1)`
+   (whose `ECHILD == -1` could look like the pid and a false success) or
+   `kill(-1, SIGKILL)`; a timed-out child is killed and reaped by its exact pid.
+   The consumer's Mach-name handshake read is bounded (10 s), SIGPIPE is
+   ignored so a closed pipe (EPIPE) still reaps the child, and if the first GPU
+   generation does not complete within its 10 s bound the surface is withheld
+   (no port is sent). Inner waits are 10 s; a synchronous call that never
+   returns is caught by the 180 s outer deadline.
 
 5. Relaunch the application. Accept only when a real GPU write on one shared
    backing is read back pixel-exact by a second process, the plugin reports the

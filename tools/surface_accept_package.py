@@ -105,7 +105,10 @@ def retained_controls():
     controls = {}
     for rel in ("build/surface-pair/manifest.json", "build/surface-pair/FROZEN.sha256",
                 "build/surface-home-evidence/manifest.json", "build/surface-home-evidence/FROZEN.sha256",
-                "build/phx30/manifest.json"):
+                "build/phx30/manifest.json",
+                "build/surface-accept-3ac034bd/phx_surface_accept",
+                "build/surface-accept-3ac034bd/manifest.json",
+                "build/surface-accept-3ac034bd/FROZEN.sha256"):
         path = ROOT / rel
         if path.is_file():
             controls[rel] = sha(path)
@@ -134,8 +137,10 @@ WHAT IT DOES (live, --live)
     through IOSurfaceLookupFromMachPort, and reads two distinguishable generations of the same object back
     pixel-exact with pitch/bounds-aware checks;
   * a no-right negative control: one child has neither port nor id; another knows the REAL target surface id
-    and a foreign cookie, opens the real selector-23 client, but never received the surface object. The kernel
-    must refuse IMPORT as phx::Status NotFound (4) - not Unsupported (7, gate off) and not an I/O error;
+    and carries the REAL valid export cookie, opens the real selector-23 client, but never received the surface
+    object. Only the IOSurface right is missing, so the kernel must refuse IMPORT as phx::Status NotFound (4) -
+    not Unsupported (7, gate off) and not an I/O error. The separate "holds the object, bad cookie" control
+    stays in the consumer (StaleHandle 5);
   * selector 23 through the PRODUCTION client (src/uapi/phx_surf_share_c.cpp over phx::share::Client): a
     geometry-negative EXPORT (BadArgument 3), the real EXPORT, a foreign-cookie IMPORT (StaleHandle 5), the real
     IMPORT in the consumer (kept valid through BOTH generation readbacks), and READY (NotFound 4, proving the
@@ -165,6 +170,19 @@ EXIT CODES
   20  both ends' authorization (EXPORT plus IMPORT on the real ids/cookies) and the pixel phases are proven, and
       the ONLY missing observation is the same-connection real RADV/N48N ticket (ARM refused StaleHandle)
   2   usage/argument error
+  3   the process-wide deadline (180 s, SIGALRM) expired, e.g. a synchronous Metal/IOKit call never returned
+
+CLEANUP AND BOUNDS
+  * Only a positive pid this process itself forked is waited on or signalled. A failed fork (pid < 0) never
+    reaches waitpid/kill, so waitpid(-1)'s ECHILD == -1 cannot look like success and kill(-1, SIGKILL) is never
+    issued; a timed-out child is killed and reaped by its exact pid.
+  * The consumer handshake read is bounded: a child that never names its Mach service is killed and reaped after
+    10 s instead of blocking the parent in a bare read.
+  * SIGPIPE is ignored, so a consumer that closed its end (EPIPE) is still reaped.
+  * If the first GPU generation does not complete within its 10 s bound, the surface is withheld: no port is
+    sent and the consumer is stopped.
+  * Every Metal completion, mach_msg, pipe read and child wait is bounded by 10 s; the whole process by 180 s.
+    A timeout is exit 1 (or the outer 180 s deadline exits 3), never an implicit pass.
 
 FALSE-PASS AND TIMEOUT PATHS (checked, never silently passed)
   * Missing SURFSHARE is exit 1, not a SKIP and never 20.
@@ -172,8 +190,6 @@ FALSE-PASS AND TIMEOUT PATHS (checked, never silently passed)
     the parent.
   * Each negative control asserts the exact phx::Status refusal and rejects Unsupported (gate off) or IO_ERROR,
     so a gated/old kext cannot masquerade as an authorization proof.
-  * Every Metal completion, mach_msg send/receive, pipe read and child wait is bounded by 10 s; a timeout prints
-    the reason and exits 1, and children are killed on every early path.
   * Ordinary Metal or CPU completion can never make the selector-23 ARM/READY/COMPOSITE leg pass.
 
 DISPOSITION OF EXIT 20
@@ -224,7 +240,8 @@ def build():
             "modes": {"--self-check": "pure logic + CPU-fixture two-process plumbing (no GPU, no driver)",
                       "--live": "opt-in real GPU + selector 23; fails if SURFSHARE is withheld and requires "
                                 "debug.phx_surfshare=1",
-                      "--negative-live": "internal: real surface id, no surface object; expects NotFound"},
+                      "--negative-live": "internal: real surface id + real valid cookie, no surface object; "
+                                         "expects NotFound"},
         },
         "build": {
             "compiler": CXX,
@@ -245,18 +262,25 @@ def build():
                                 "wrong-reason negative control, timeout, consumer failure, or ARM without a submit)",
                            "20": "both ends' authorization and pixel phases proven; the only missing observation "
                                  "is the same-connection real RADV/N48N submit ticket",
-                           "2": "usage/argument error"},
-            "timeouts": "GPU completion, mach_msg send/receive, pipe reads and child waits are bounded by 10 s; "
-                        "any timeout is exit 1 and children are killed on every early path",
+                           "2": "usage/argument error",
+                           "3": "the 180 s process-wide deadline expired in a synchronous Metal/IOKit call"},
+            "timeouts": "Metal completion, mach_msg send/receive, pipe reads and child waits are bounded by 10 s; "
+                        "the whole process by 180 s (SIGALRM, exit 3). Only a positive pid this process forked is "
+                        "ever waited on or signalled; the consumer handshake read is bounded; SIGPIPE is ignored "
+                        "so EPIPE still reaps; a failed first GPU frame withholds the surface",
         },
         "establishes": [
             "two independent PIDs (producer and exec'd consumer)",
             "authorized receipt of the same IOSurface object/ID over a Mach port right",
             "GPU-only writes of two distinguishable generations with bounded, completed command buffers",
             "pitch/bounds-aware pixel-exact cross-process readback of both generations",
-            "a no-right negative control, plus a real-target-id selector-23 negative that must be refused NotFound",
+            "a no-right negative control, plus a real-target-id + real-cookie selector-23 negative that must be "
+            "refused NotFound (only the IOSurface right missing)",
             "real selector-23 EXPORT/IMPORT (grant retained through both readbacks), a geometry-negative EXPORT "
-            "(BadArgument) and a foreign-cookie IMPORT refusal (StaleHandle)",
+            "(BadArgument) and a held-object/bad-cookie IMPORT refusal (StaleHandle)",
+            "cleanup bounds: a failed fork never waits on or signals a non-positive pid, only the started child "
+            "is cleaned up, the consumer handshake read is bounded, EPIPE still reaps, and a failed first GPU "
+            "frame withholds the surface",
         ],
         "does_not_establish": [
             "selector-23 ARM/READY/COMPOSITE: needs a real N48N submit ticket on the same connection; a Metal "
