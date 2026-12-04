@@ -2035,13 +2035,16 @@ public:
         // The display state is recorded even when there is no backlight to drive: the frame path classifies a dark
         // panel under its own counter instead of reporting an unsupported frame or a latch timeout.
         fDisplayAsleep = !on;
+        // Sleep and wake are both power transitions.  The exported disable
+        // proof belongs to the gate-off period before this transition, and
+        // Phase 3 verifies with the gate off, so revoke it unconditionally:
+        // a proof that straddles sleep/wake (or a repeated/cancelled wake)
+        // must never answer the copy window.  This touches only the proof;
+        // arming, leases and scanout are unchanged.
+        zcNotePowerTransition();
         if (!on) {
             curDisableImmediate();
             (void)zcHome(true, phx::dcnzc::kHomeReasonSleep);
-        } else {
-            // A wake can arm the pipe again when the gate is on; stale terminal
-            // data from an earlier gate-off period must not survive it.
-            zcNotePowerOn();
         }
         if (!fBacklight || on != fBlDark) return;
         if (!on && !(backlightRead(&fBlSaved) && backlightWrite(0))) return;
@@ -2082,11 +2085,22 @@ public:
     // retry after the unlock still clears gIopFlipped, but it cannot touch the
     // explicit request's evidence.
     IOReturn zcDisableRequest() {
+        if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
+            // stop() owns the final publication.  A sysctl writer that raced
+            // the instance teardown must not open a request after it.
+            __atomic_store_n(&gPhxZeroCopy, 0, __ATOMIC_RELEASE);
+            return kIOReturnNotReady;
+        }
         if (!fZcLock) {
             __atomic_store_n(&gPhxZeroCopy, 0, __ATOMIC_RELEASE);
             return kIOReturnNotReady;
         }
         IOLockLock(fZcLock);
+        if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
+            __atomic_store_n(&gPhxZeroCopy, 0, __ATOMIC_RELEASE);
+            IOLockUnlock(fZcLock);
+            return kIOReturnNotReady;
+        }
         const bool gateWasOff = __atomic_load_n(&gPhxZeroCopy, __ATOMIC_ACQUIRE) == 0;
         if (!gateWasOff) {
             // A new armed period starts here; no earlier generation's retained
@@ -2105,6 +2119,7 @@ public:
     // Re-enable and stale-proof invalidation.  The generation advances so a
     // queued call from the old gate-off period cannot complete a new request.
     void zcEnableZeroCopy() {
+        if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) return;
         if (!fZcLock) {
             __atomic_store_n(&gPhxZeroCopy, 1, __ATOMIC_RELEASE);
             phx::dcnzc::HomeRequestSnapshot invalid{};
@@ -2114,6 +2129,12 @@ public:
             return;
         }
         IOLockLock(fZcLock);
+        if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
+            // Do not re-enable or republish while the instance is going away;
+            // stop() already published the final "none".
+            IOLockUnlock(fZcLock);
+            return;
+        }
         fZcHomeCoordinator.invalidate();
         fZcRetainedHomeAddr = 0;
         fZcRetainedHomeFmt = 0;
@@ -2138,11 +2159,13 @@ public:
         IOLockUnlock(fZcLock);
     }
 
-    // Power transitions that can arm the pipe again drop stale terminal data.
-    void zcNotePowerOn() {
-        const bool gateOn = __atomic_load_n(&gPhxZeroCopy, __ATOMIC_ACQUIRE) != 0;
-        if (gateOn) zcInvalidateDisableProof();
-    }
+    // Any actual display/system power transition revokes the exported disable
+    // proof, whether the zero-copy gate is on or off.  Phase 3 verifies with
+    // the gate off, so an old terminal result must not survive sleep/wake (or
+    // a repeated/cancelled wake) through the copy window.  This advances the
+    // gate-off generation and clears the retained HOME address, but leaves
+    // arming, leases and scanout untouched.
+    void zcNotePowerTransition() { zcInvalidateDisableProof(); }
 
     IOReturn zcDisableImmediate() { return zcDisableRequest(); }
     void hwCursorDisableImmediate() { curDisableImmediate(); }
@@ -2233,11 +2256,12 @@ public:
         // System sleep is display sleep for the frame path: recorded before HOME, so a frame racing the transition
         // is dropped under the asleep counter rather than as a latch failure.
         fDisplayAsleep = ordinal == 0;
+        // A system sleep or wake revokes the exported disable proof for the
+        // same reason as displayPower(), including while the gate is off.
+        zcNotePowerTransition();
         if (ordinal == 0) {
             curDisableImmediate();
             (void)zcHome(true, phx::dcnzc::kHomeReasonSleep);
-        } else {
-            zcNotePowerOn();
         }
         handleEvent(ordinal ? kIOFBNotifyDidPowerOn : kIOFBNotifyWillPowerOff);
         return kIOPMAckImplied;
