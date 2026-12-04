@@ -14,6 +14,7 @@
 //
 #pragma once
 #include "../src/uapi/phx_surf_share_client.h"
+#include <functional>
 #include <map>
 #include <vector>
 
@@ -46,6 +47,10 @@ public:
     // Fault injection: override the seq the kernel echoes in an ARM reply. 0 means no override (normal echo).
     // A non-zero value != the submitted seq models a broken/foreign ACK that a publisher must refuse, not follow.
     void setAckOverride(uint64_t seq) { ackOverride_ = seq; }
+    // Fault injection: run this hook inside EXPORT before the new BO is recorded, to model a registration switch
+    // between the plugin's export call and its cache write.
+    // Non-owning: the hook must remain alive until the next export or setExportHook(nullptr).
+    void setExportHook(std::function<void()> hook) { exportHook_ = std::move(hook); }
 
 private:
     struct Ticket { uint64_t seq = 0; uint32_t vmid = 1, surfaceID = 0, plane = 0; bool wrote = false; };
@@ -60,6 +65,7 @@ private:
     bool opened_ = false;
     uint64_t lastSeq_ = 0;
     uint64_t ackOverride_ = 0;
+    std::function<void()> exportHook_;
     uint32_t lastBo_ = 0;
     int calls_ = 0;
     std::map<uint32_t, Bo> bos_;
@@ -174,6 +180,7 @@ inline bool FakeSurfShareTransport::call(const phxn_surf_share &in, phxn_surf_sh
     case PHXN_SS_OP_EXPORT: {
         if (!world_->gate()) { r.status = kUnsupported; break; }
         if (!in.surfaceID || !in.flags || !in.pitch || !in.length) break;
+        if (exportHook_) exportHook_();
         r.cookie = world_->addEntry(this, in);
         r.bo_handle = ++lastBo_;
         bos_[r.bo_handle] = Bo{r.cookie, PHXN_SS_PERM_READ | PHXN_SS_PERM_WRITE};

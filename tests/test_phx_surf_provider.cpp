@@ -18,6 +18,7 @@ extern nvmtl_ss_clear_target_fn nvmtl_ss_clear_target;
 extern nvmtl_ss_submit_receipt_fn nvmtl_ss_submit_receipt;
 uint64_t nvmtl_ss_connection(void);
 uint64_t nvmtl_ss_epoch(void);
+void nvmtl_ss_provider_clear_for_test(uint64_t connection);
 void *nvmtl_ss_provider_adopt_for_test(uint64_t, int *);
 void nvmtl_ss_provider_clear_for_test(uint64_t connection);
 extern void (*nvmtl_ss_test_after_validate)(uint64_t connection);
@@ -221,6 +222,10 @@ void testProviderLifecycleAndInterleaving() {
     gInstalled->clear_registration(world.idOf(other));
     assert(nvmtl_ss_connection() == gConn);
     assert(phx_ss_last_submit_for_surface(kSurfaceA, 0, nullptr) == bad);
+    // The other connection's close left this surface binding on the live registration untouched.
+    const int otherCloseCalls = radvConn->calls();
+    assert(nvmtl_surf_share_bind(kSurfaceA, 0, 1, 1920, 1080, 7680, 8294400ull) == 0);
+    assert(radvConn->calls() == otherCloseCalls);
 
     // Publish/close interleave: close this connection's registration, then no late receipt may be published.
     gInstalled->clear_registration(gConn);
@@ -228,7 +233,8 @@ void testProviderLifecycleAndInterleaving() {
     out = 999;
     assert(nvmtl_ss_publish_receipt(&current, &out) != 0 && out == 0);
     phx_ss_clear_submits();
-    nvmtl_surf_share_close();
+    // Production has no caller that calls nvmtl_surf_share_close() here: Mesa acd_kext_destroy only invokes
+    // clear_registration(connection) and then closes the owner. Exercise exactly that path.
 
     // Re-registration after close: first frame on the new connection has no inherited ticket.
     phxtest::FakeSurfShareTransport *reopened = world.connect(true);
@@ -240,7 +246,11 @@ void testProviderLifecycleAndInterleaving() {
     phx_ss_adopt_process_client(reopenedClient);
     void *reopenedBorrowed = nvmtl_ss_provider_adopt_for_test(gConn, &capable);
     assert(reopenedBorrowed && capable && nvmtl_ss_connection() == gConn);
+    // The same IOSurface must re-export on the new registration. A successful bind with zero selector calls is the
+    // stale-cache regression: it left the copied/marked frame referencing the closed connection's shared BO.
+    const int beforeBind = reopened->calls();
     assert(nvmtl_surf_share_bind(kSurfaceA, 0, 1, 1920, 1080, 7680, 8294400ull) == 0);
+    assert(reopened->calls() - beforeBind == 1);
     assert(phx_ss_last_submit_for_surface(kSurfaceA, 0, nullptr) == 0);
     out = 999;
     assert(nvmtl_ss_publish_receipt(&current, &out) != 0 && out == 0);
@@ -249,6 +259,14 @@ void testProviderLifecycleAndInterleaving() {
     firstReceipt.connection = gConn; firstReceipt.epoch = nvmtl_ss_epoch(); firstReceipt.seq = first; firstReceipt.surfaceID = kSurfaceA; firstReceipt.generation = 1;
     assert(nvmtl_ss_note_submit_transaction(first, kSurfaceA, 0, 1));
     assert(nvmtl_ss_publish_receipt(&firstReceipt, &out) == 0 && out == firstReceipt.seq);
+    assert(world.versionState(kSurfaceA, 0, firstReceipt.seq) == PHXN_SS_STATE_COMPOSITED);
+
+    // A stale release from the old registration must not delete the new connection's fresh binding.
+    assert(nvmtl_surf_share_release(kSurfaceA) == 0);
+    assert(nvmtl_surf_share_bind(kSurfaceA, 0, 1, 1920, 1080, 7680, 8294400ull) == 0);
+    const int afterFreshBind = reopened->calls();
+    assert(nvmtl_surf_share_bind(kSurfaceA, 0, 1, 1920, 1080, 7680, 8294400ull) == 0);
+    assert(reopened->calls() == afterFreshBind);   // cached on the live registration
 
     gInstalled->clear_registration(gConn);
     phx_ss_clear_submits();
@@ -335,9 +353,9 @@ void testRegistrationBoundarySwitch() {
                     (unsigned long long)originalConn, (unsigned long long)replacementConn, rc, calls,
                     replacementCalls);
         assert(rc != 0 && out == 0);
-        // Validation switch: no selector call at all. ARM switch: ARM on the ORIGINAL connection only, and the
-        // deferred registration change blocks COMPOSITE. The replacement connection is never touched.
-        assert(calls == (boundary == 0 ? 0 : 1));
+        // A registration switch invalidates the binding cache before either selector call. The old receipt is
+        // refused with no selector call on the original or replacement connection; COMPOSITE never happens.
+        assert(calls == 0);
         assert(replacementCalls == 0);
         assert(world.versionState(kSurfaceA, 0, seq) != PHXN_SS_STATE_COMPOSITED);
 
@@ -422,6 +440,57 @@ void testSameNumberReopenAndLateCompletion() {
 // provider callback takes the plugin gate. The old receipt must still ARM/COMPOSITE on the original connection.
 static void triggerConcurrentAdoptAfterValidation(uint64_t) { phx_test_interpose::run_adopt_thread(); }
 
+// A registration switch between the plugin's export call and its cache write must not install a stale BO.
+void testBindCacheGenerationSwitch() {
+    enable();
+    phxtest::FakeSurfShareWorld world;
+    gWorld = &world;
+    phxtest::FakeSurfShareTransport *conn = world.connect(true);
+    phxtest::FakeSurfShareTransport *replacement = world.connect(true);
+    gConn = world.idOf(conn);
+    gNext = conn;
+    gSubmitConn = conn;
+    gPhxSsTransportFactory = &fakeFactory;
+    int capable = 0;
+    phx_ss_client *client = phx_ss_open(&capable);
+    assert(client && capable);
+    phx_ss_adopt_process_client(client);
+    assert(nvmtl_ss_provider_adopt_for_test(gConn, &capable));
+    assert(nvmtl_surf_share_bind(kSurfaceA, 0, 1, 1920, 1080, 7680, 8294400ull) == 0);
+    // Use a DIFFERENT surface so the first one's cache entry cannot satisfy this bind.
+    constexpr uint32_t kRaceSurface = 0x55AA;
+
+    // Re-adopt on a different connection while the old surface's export is in flight.
+    gNext = replacement;
+    phx_ss_client *replacementClient = phx_ss_open(&capable);
+    assert(replacementClient && capable);
+    gNext = conn;
+    const uint64_t replacementId = world.idOf(replacement);
+    conn->setExportHook([replacement, replacementClient, replacementId] {
+        int c = 0;
+        gProvider->clear_registration(gConn);
+        gConn = replacementId;
+        gNext = replacement;
+        uint64_t saved = gConn;
+        phx_ss_adopt_process_client(replacementClient);
+        assert(nvmtl_ss_provider_adopt_for_test(saved, &c) == replacementClient && c);
+        gConn = saved;
+    });
+    const int rc = nvmtl_surf_share_bind(kRaceSurface, 0, 1, 1920, 1080, 7680, 8294400ull);
+    conn->setExportHook(nullptr);
+    assert(rc == -1);
+    assert(nvmtl_ss_connection() == replacementId);
+    // The losing export did not overwrite the cache; a fresh bind on the new registration exports exactly once.
+    const int before = replacement->calls();
+    assert(nvmtl_surf_share_bind(kRaceSurface, 0, 1, 1920, 1080, 7680, 8294400ull) == 0);
+    assert(replacement->calls() - before == 1);
+    phx_ss_clear_submits();
+    nvmtl_surf_share_close();
+    gPhxSsTransportFactory = nullptr;
+    gWorld = nullptr;
+    std::puts("[PASS] registration switch during bind export leaves no stale cache entry");
+}
+
 void testConcurrentRealProviderAdopt() {
     enable();
     phxtest::FakeSurfShareWorld world;
@@ -504,6 +573,7 @@ int main() {
     testSameNumberReopenAndLateCompletion();
     testZeroSubmitAndOldPath();
     testConcurrentRealProviderAdopt();
+    testBindCacheGenerationSwitch();
     std::puts("=== all provider seam tests PASSED ===");
     return 0;
 }

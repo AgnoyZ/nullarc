@@ -29,6 +29,10 @@ struct nvmtl_ss_binding {
     uint32_t surfaceID;
     uint32_t bo;
     uint64_t length;
+    /* A binding is an export on ONE registration. Including its connection and epoch in the identity keeps a
+     * re-adopted connection from silently reusing an export made on the closed one, exactly as for a receipt. */
+    uint64_t connection;
+    uint64_t epoch;
 };
 
 static pthread_mutex_t g_ss_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -96,8 +100,14 @@ static int nvmtl_ss_reentrant_publisher(void)
 /* Offline tests cannot turn a fake transport pointer into an io_connect_t (that would dereference a user
  * pointer as a Mach port). They install a fake factory and call this seam with the fake transport's integer
  * identity; it runs the same adoption path with an already-registered C client. Production never uses it. */
+static void nvmtl_ss_bindings_invalidate_locked(void)
+{
+    for (unsigned i = 0; i < NVMTL_SS_MAX_SURFACES; i++) g_ss_bindings[i] = (struct nvmtl_ss_binding){0};
+}
+
 static void nvmtl_ss_apply_deferred_locked(void)
 {
+    if (g_ss_deferred_client || g_ss_deferred_clear) nvmtl_ss_bindings_invalidate_locked();
     if (g_ss_deferred_client) {
         g_ss = g_ss_deferred_client;
         g_ss_state = 1;
@@ -140,6 +150,7 @@ void *nvmtl_ss_provider_adopt_client_for_test(phx_ss_client *c, uint64_t connect
     g_ss_state = 1;
     g_ss_connection = connection;
     g_ss_epoch++;
+    nvmtl_ss_bindings_invalidate_locked();
     pthread_mutex_unlock(&g_ss_lock);
     if (capable_out) *capable_out = 1;
     return c;
@@ -155,6 +166,7 @@ void *nvmtl_ss_provider_adopt_client(phx_ss_client *c, uint64_t connection, int 
     g_ss_state = 1;
     g_ss_connection = connection;
     g_ss_epoch++;
+    nvmtl_ss_bindings_invalidate_locked();
     pthread_mutex_unlock(&g_ss_lock);
     if (capable_out) *capable_out = 1;
     return c;
@@ -221,6 +233,7 @@ static void nvmtl_ss_provider_clear_locked(uint64_t connection)
     g_ss_state = 0;
     g_ss_connection = 0;
     g_ss_epoch++;
+    nvmtl_ss_bindings_invalidate_locked();
     // Drop the process registration before the owner (RADV) closes this io_connect_t.
     if (!reentrant) phx_ss_adopt_process_client(NULL);
     /* No exact-receipt publication may survive the closing connection, even if an older copy/mark caller kept a
@@ -322,12 +335,13 @@ void nvmtl_surf_share_register_provider(void *icd_handle)
     nvmtl_ss_log_once("phx surf-share: provider registered with RADV");
 }
 
-/* The plugin may hand the same surface to many wrappers; the registry's entry is per surface, so the binding is
- * keyed by ID and held for the process lifetime (or until an explicit release). Caller holds g_ss_lock. */
+/* A cached export is valid only for the registration that made it. Caller holds g_ss_lock. */
 static struct nvmtl_ss_binding *binding_locked(uint32_t surfaceID)
 {
     for (unsigned i = 0; i < NVMTL_SS_MAX_SURFACES; i++)
-        if (g_ss_bindings[i].surfaceID == surfaceID) return &g_ss_bindings[i];
+        if (g_ss_bindings[i].surfaceID == surfaceID && g_ss_bindings[i].connection == g_ss_connection &&
+            g_ss_bindings[i].epoch == g_ss_epoch)
+            return &g_ss_bindings[i];
     return NULL;
 }
 
@@ -385,11 +399,13 @@ int nvmtl_surf_share_bind(uint32_t surfaceID, uint32_t plane, uint32_t format, u
         return -1;   /* plane 0 only and a known format: v1 has no independent plane-1 geometry to check */
 
     pthread_mutex_lock(&g_ss_lock);
-    if (binding_locked(surfaceID)) { pthread_mutex_unlock(&g_ss_lock); return 0; }   /* already bound */
-    struct nvmtl_ss_binding *slot = NULL;
+    struct nvmtl_ss_binding *slot = binding_locked(surfaceID);
+    if (slot) { pthread_mutex_unlock(&g_ss_lock); return 0; }   /* already bound on THIS registration */
     for (unsigned i = 0; i < NVMTL_SS_MAX_SURFACES; i++)
         if (!g_ss_bindings[i].surfaceID) { slot = &g_ss_bindings[i]; break; }
     phx_ss_client *c = nvmtl_ss_borrowed_client_locked();
+    const uint64_t connection = g_ss_connection;
+    const uint64_t epoch = g_ss_epoch;
     pthread_mutex_unlock(&g_ss_lock);
     if (!slot || !c) return -1;
 
@@ -403,9 +419,18 @@ int nvmtl_surf_share_bind(uint32_t surfaceID, uint32_t plane, uint32_t format, u
         return -1;
     }
     pthread_mutex_lock(&g_ss_lock);
+    /* The registration can change while export is outside the lock. Never write a stale export into a slot that a
+     * clear/re-adopt may have invalidated (or into a slot now claimed by a newer binding). */
+    if (g_ss != c || g_ss_connection != connection || g_ss_epoch != epoch || g_ss_state != 1 ||
+        (g_ss_bindings[slot - g_ss_bindings].surfaceID && binding_locked(surfaceID))) {
+        pthread_mutex_unlock(&g_ss_lock);
+        return -1;
+    }
     slot->surfaceID = surfaceID;
     slot->bo = bo;
     slot->length = length;
+    slot->connection = connection;
+    slot->epoch = epoch;
     pthread_mutex_unlock(&g_ss_lock);
     nvmtl_ss_log_once("phx surf-share: surface %u plane %u exported (bo %u, %llu bytes)", surfaceID, plane, bo,
                       (unsigned long long)length);
@@ -558,7 +583,7 @@ int nvmtl_surf_share_release(uint32_t surfaceID)
     /* Either way the binding is gone: a handle the service no longer knows must not be reused by this plugin. */
     pthread_mutex_lock(&g_ss_lock);
     b = binding_locked(surfaceID);
-    if (b) { b->surfaceID = 0; b->bo = 0; b->length = 0; }
+    if (b) { *b = (struct nvmtl_ss_binding){0}; }
     pthread_mutex_unlock(&g_ss_lock);
     return r == PHX_SS_C_OK ? 0 : -1;
 }
