@@ -223,15 +223,25 @@ have this increment's sysctls. Step 1 must not read them from the control.
    `debug.phxfb_zerocopy=0` and `debug.phx_surfshare=0` — i.e. the candidate is
    running its copy path, byte-for-byte the control's behaviour.
 2. Same workload on the candidate, copy path (both switches still 0): record
-   `debug.phxfb_zc_*` (all zero/inactive), CPU scanout copy counts/time for the
-   target window, and window/picture state. This is the candidate's own A-leg.
+   `debug.phxfb_zc_*` (all zero/inactive), `debug.nvaccel_iop_copy_h0` and
+   `debug.nvaccel_iop_copy_h0_us_sum` (completed head-0 CPU copies and elapsed
+   time over a fixed 2.0 s window; `src_surf`/`src_res` also count flip and
+   suppress cases, so they cannot establish zero copies), and window/picture
+   state. This is the candidate's own A-leg. The diagnostic PhxAccel
+   companion adds `debug.phxfb_zc_home_snapshot` and these two counters; it
+   does not change scanout behaviour.
 3. Enable `debug.phx_surfshare=1` and `debug.phxfb_zerocopy=1`; drive the same
    workload. Accept only if: `phxfb_zc_presented` increases, head 0's actual
-   latch/zero-copy present counters increase, CPU scanout copies and time for
-   the target direct-scan window are zero, windows and panel are normal, and
-   there is no new GPU/UMA fault, hang, reset or `zc_present_refused` storm.
-4. Write `debug.phxfb_zerocopy=0`: HOME returns, copy-present resumes, picture
-   stays normal. Then `debug.phx_surfshare=0` and confirm a drain.
+   latch/zero-copy present counters increase, the 2.0 s head-0
+   `nvaccel_iop_copy_h0` delta is zero (and `_us_sum` does not grow), windows
+   and panel are normal, and there is no new GPU/UMA fault, hang, reset or
+   `zc_present_refused` storm.
+4. Write `debug.phxfb_zerocopy=0`: require `debug.phxfb_zc_home_snapshot`
+   `outcome=6` (disable-complete), `terminal=1`, `observed=1`, `vmid=0`,
+   `addr_match=1` for the new epoch, then a 2.0 s window with a rising
+   `nvaccel_iop_copy_h0`/`_us_sum` delta, a normal picture, and no new
+   unconfirmed/deferred flips. `outcome=5` is a proven latch with unfinished
+   teardown, not success. Then `debug.phx_surfshare=0` and confirm a drain.
 5. Rollback: restore the exact B20053A6 PhxAccel and the prior PhxBringup
    bundle from the EFI backup; this increment never runs on its own. The
    PhxBringup rollback target and the older 701B7D47 build-36 EFI are

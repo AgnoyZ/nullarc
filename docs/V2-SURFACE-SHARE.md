@@ -271,24 +271,38 @@ address or error string is returned.
 | DCN direct scan | `4f18e1f` + `68558a9` (PhxAccel) | `docs/BUILD36-DCN-ZC.md` |
 | scaled HiDPI handoff | `phx_dcn_handoff.h` + the `zcHandOffScaledLocked` seam (PhxAccel) | the #30 -> #29 contract: 2880x1800/pitch 11520 admission, registry-page table, release points, presented predicate; `test_phx_dcn_handoff` |
 
-The two bundles are separate artefacts. Rollback, in order:
+The two bundles are separate artefacts. Rollback has two distinct states:
 
-1. Close the direct-scan gate first: `sysctl -w debug.phxfb_zerocopy=0`, then
-   require positive HOME evidence and normal copy-present (settled window with
-   no new `phxfb_zc_flips`/`phxfb_zc_presented`, no rising unconfirmed/deferred
-   counters, normal panel picture, and rising `nvaccel_iop_src_surf`/
-   `nvaccel_iop_src_res` plus `nvaccel_iop_copy_us_sum` for a quiet head 0).
-   A 0 readback alone is not HOME proof: `phxfb_zerocopy_sysctl` discards
-   `zcDisableImmediate`'s return. Absolute `acquired == released` is also not
-   proof: a page-mismatch release is counted in `phxfb_zc_lease_released`
-   without a matching acquire, so the equality can fail on a clean HOME or
-   pass with an outstanding lease, and no counter reports the HUBP HOME
-   address/VMID latch. Then quit the sharing clients and
-   `sysctl -w debug.phx_surfshare=0`. The full order is in
-   `docs/V2-SURFACE-TRIAL-PACKAGE.md` phase 3.
-2. PhxAccel: restore the live B20053A6 bundle (rebuilds from `d182b769` with
-   the pinned SDK) — never a mixed pair with a different PhxBringup.
-3. PhxBringup: restore the #28 live `449631D4` bundle (rebuilds from
+**Shared-surface only (direct scan never started).** Both gates stayed 0, so
+there is no HOME transition to prove. Quit the sharing clients, set
+`debug.phx_surfshare=0`, run the surface-pair recover, relaunch. If the
+diagnostic candidate was installed, its snapshot reads `outcome=1` (unarmed)
+with `terminal=1` only because the gate is off; that is the explicit
+"no direct scan" semantics, not a latch claim.
+
+**After a direct-scan trial.** Close the direct-scan gate first:
+`sysctl -w debug.phxfb_zerocopy=0`, then require positive HOME evidence from
+the diagnostic PhxAccel (`debug.phxfb_zc_home_snapshot`: `outcome=6`,
+`terminal=1`, `observed=1`, `vmid=0`, `addr_match=1`) and normal copy-present
+over a 2.0 s window (no new `phxfb_zc_flips`/`phxfb_zc_presented`, no rising
+unconfirmed/deferred counters, normal panel picture, and rising
+`debug.nvaccel_iop_copy_h0` / `debug.nvaccel_iop_copy_h0_us_sum` for a quiet
+head 0). A 0 readback alone is not HOME proof: `phxfb_zerocopy_sysctl`
+discards `zcDisableImmediate`'s return, and the old un-instrumented candidate
+cannot report the latch. Absolute `acquired == released` is also not proof: a
+page-mismatch release is counted in `phxfb_zc_lease_released` without a
+matching acquire. `outcome=5` (teardown-incomplete) proves the latch but not
+copy-present safety: do not run `recover` on it. Then quit the sharing
+clients and `sysctl -w debug.phx_surfshare=0`. The full order is in
+`docs/V2-SURFACE-TRIAL-PACKAGE.md` phase 3.
+
+Then restore the bundles:
+
+1. PhxAccel: restore the live B20053A6 bundle (rebuilds from `d182b769` with
+   the pinned SDK), or the frozen trial candidate `9fc92152`/`8632A2AB` when
+   coming from the diagnostic companion — never a mixed pair with a different
+   PhxBringup.
+2. PhxBringup: restore the #28 live `449631D4` bundle (rebuilds from
    `dedb2bc`). This is a different artefact from the older build-36 EFI
    `701B7D47`; restore only the one that matches the boot being reverted (see
    the identity table in `docs/V2-STARTUP.md`).

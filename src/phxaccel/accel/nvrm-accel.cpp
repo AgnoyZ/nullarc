@@ -28,6 +28,7 @@
 #include "IOAccelAllocationInfo.h"
 #include "IOAccelSubmitter2.h"
 #include "PhxTelemetry.h"
+#include "phx_iop_copy.h"
 #endif
 #include "../nvrm_gpuva_abi.h"
 class NVMemoryMap;
@@ -1301,6 +1302,10 @@ IOReturn NVDisplayPipe::validateTransaction(IOAccelDisplayPipeTransaction2 *)
 static bool nvAccelIopAsyncBusy(const void *pipe);
 static int gIopBench;   // debug.nvaccel_iop_bench: 1 = time a read-only pass over the next copied frame's source
 static SInt64 gIopReadUs, gIopCopyUs, gIopCopyUsMax, gIopCopyUsSum;
+// Dedicated completed-CPU-copy accounting for head 0.  The older source/ok counters also count
+// zero-copy flips and suppressed frames, so they cannot prove copies resumed; these two are
+// incremented only after the CPU copy loop completed a frame for head 0.
+static SInt64 gCntIopCopyH0, gIopCopyH0UsSum;
 // The present cadence against the panel's (PhxFB's VBL tick, phxfb.cpp): gaps between copied frames of about one
 // refresh, two, three, or more (idle), and the summed delay from the last tick to each present.
 extern uint64_t gPhxVblLastAbs, gPhxFrameAbs;
@@ -1533,6 +1538,8 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
         uint64_t ns; absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
         const SInt64 us = (SInt64)(ns / 1000);
         gIopCopyUs = us; OSAddAtomic64(us, &gIopCopyUsSum);
+        phx::iopcopy::noteCompletedCopy(head, us, &gCntIopCopyH0, &gIopCopyH0UsSum,
+                                       [](int64_t *p, int64_t v) { OSAddAtomic64(v, p); });
         if (us > gIopCopyUsMax) gIopCopyUsMax = us;
     }
     OSAddAtomic64(1, fromRes ? &gCntIopSrcRes : &gCntIopSrcSurf);
@@ -1633,6 +1640,8 @@ NVACCEL_CNT(nvaccel_iop_read_us,      gIopReadUs,         "the last bench: micro
 NVACCEL_CNT(nvaccel_iop_copy_us,      gIopCopyUs,         "microseconds the last copied frame took");
 NVACCEL_CNT(nvaccel_iop_copy_us_max,  gIopCopyUsMax,      "the slowest copied frame, microseconds");
 NVACCEL_CNT(nvaccel_iop_copy_us_sum,  gIopCopyUsSum,      "microseconds spent copying frames (over nvaccel_iop_src_surf + nvaccel_iop_src_res frames)");
+NVACCEL_CNT(nvaccel_iop_copy_h0,      gCntIopCopyH0,      "head 0: completed CPU scanout copies (incremented only after the copy loop finished)");
+NVACCEL_CNT(nvaccel_iop_copy_h0_us_sum, gIopCopyH0UsSum,   "head 0: cumulative microseconds in the completed CPU scanout copy loop");
 NVACCEL_CNT(nvaccel_iop_gap1,         gCntIopGap[0],      "copied frames about one panel refresh after the previous one");
 NVACCEL_CNT(nvaccel_iop_gap2,         gCntIopGap[1],      "copied frames about two refreshes after the previous one (one refresh skipped)");
 NVACCEL_CNT(nvaccel_iop_gap3,         gCntIopGap[2],      "copied frames about three refreshes after the previous one");
@@ -1790,6 +1799,8 @@ static void nvaccelInstallSysctl(void)
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_sse);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_us);    sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_us_max);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_us_sum);
+    sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_h0);
+    sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_h0_us_sum);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_gap1);       sysctl_register_oid(&sysctl__debug_nvaccel_iop_gap2);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_gap3);       sysctl_register_oid(&sysctl__debug_nvaccel_iop_gap4);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_phase_us_sum);

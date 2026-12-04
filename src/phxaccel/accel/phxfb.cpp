@@ -30,6 +30,7 @@
 #include "phx_dcn_zerocopy.h"
 #include "phx_dcn_handoff.h"   // the #30 -> #29 versioned handoff: layout admission, page table, release points
 #include "phx_dcn_cursor.h"
+#include "phx_dcn_home.h"   // read-only HOME evidence: epoch, outcome, VMID, address-match
 
 void phxAgdcInstall();   // phxagdc.cpp: the AppleGraphicsDeviceControl that reports this panel (debug.phxagdc)
 void phxAgdcRemove();
@@ -73,12 +74,42 @@ static SInt64 gZcScaledReleaseUntouched;
 static void zcScaledReleaseThunk(uint64_t lease);
 static int gZcLastStatus = 0;
 static unsigned int gZcLastFmt = 0;
+// Mirrors of the authoritative per-attempt HOME snapshot, published under fZcLock.  The opaque
+// snapshot is the coherent read; these scalars exist for shell use and must be retried until the
+// epoch is stable across the read.
+static SInt64 gZcHomeEpochPub = 0;
+static int gZcHomeOutcomePub = 0;
+static unsigned int gZcHomeVmidPub = 0xffffffffu;
+static int gZcHomeAddrMatchPub = 0;
+static int gZcHomeObservedPub = 0;
+static int gZcHomeTerminalPub = 0;
+static int gZcHomeFlagsPub = 0;
 int gPhxHwCursor = 0;
 static SInt64 gCurImages, gCurMoves, gCurErrors;
 class PhxAMDFB;
 static PhxAMDFB *gPhxFbInstance = nullptr;
 static int phxfb_zerocopy_sysctl SYSCTL_HANDLER_ARGS;
 static int phxfb_hwcursor_sysctl SYSCTL_HANDLER_ARGS;
+static int phxfb_zc_home_snapshot_sysctl SYSCTL_HANDLER_ARGS;
+// The coherent HOME snapshot (opaque, authoritative) plus scalar mirrors.  The scalar reads are
+// only valid when the epoch is the same before and after them; the opaque snapshot needs no retry.
+SYSCTL_PROC(_debug, OID_AUTO, phxfb_zc_home_snapshot, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED,
+            nullptr, 0, phxfb_zc_home_snapshot_sysctl, "S,PhxHomeSnapshot",
+            "coherent last HOME attempt: epoch, reason, outcome, flags, VMID, address-match/observed/terminal");
+SYSCTL_QUAD(_debug, OID_AUTO, phxfb_zc_home_epoch, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcHomeEpochPub,
+            "monotonic HOME attempt epoch (scalar mirror; retry until stable)");
+SYSCTL_INT(_debug, OID_AUTO, phxfb_zc_home_outcome, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcHomeOutcomePub, 0,
+           "last HOME outcome: 1 unarmed, 2 already-home, 3 latched, 4 teardown-complete, 5 teardown-incomplete, 6 disable-complete, 7 timeout, 8 invalid");
+SYSCTL_UINT(_debug, OID_AUTO, phxfb_zc_home_vmid, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcHomeVmidPub, 0,
+            "HUBP_VMID0 read back for the last HOME attempt (0xffffffff when the readback was invalid)");
+SYSCTL_INT(_debug, OID_AUTO, phxfb_zc_home_addr_match, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcHomeAddrMatchPub, 0,
+           "1 = the programmed HUBP address equalled the expected HOME address (the address itself is never exposed)");
+SYSCTL_INT(_debug, OID_AUTO, phxfb_zc_home_observed, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcHomeObservedPub, 0,
+           "1 = this attempt actually read back the steady HOME state (address, EARLIEST_INUSE, VMID, status, format)");
+SYSCTL_INT(_debug, OID_AUTO, phxfb_zc_home_terminal, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcHomeTerminalPub, 0,
+           "1 = copy-present-safe terminal: disable-complete, or unarmed with the gate off");
+SYSCTL_INT(_debug, OID_AUTO, phxfb_zc_home_flags, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcHomeFlagsPub, 0,
+           "HOME evidence flags (see phx_dcn_home.h: armed/address/earliest/pending/update/vmid/format/flip/teardown/gate/observed/pins)");
 SYSCTL_PROC(_debug, OID_AUTO, phxfb_zerocopy, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0,
             phxfb_zerocopy_sysctl, "I",
             "1 = allow opt-in DCN VMID flat-page-table scanout; 0 = immediate HOME return and CPU-copy fallback");
@@ -166,6 +197,14 @@ static struct sysctl_oid *const kFbOids[] = { &sysctl__debug_phxfb_alias, &sysct
                                               &sysctl__debug_phxfb_zc_scaled_release_untouched,
                                               &sysctl__debug_phxfb_zc_last_status, &sysctl__debug_phxfb_zc_last_fmt,
                                               &sysctl__debug_phxfb_hwcursor, &sysctl__debug_phxfb_hwcur_images,
+                                              &sysctl__debug_phxfb_zc_home_snapshot,
+                                              &sysctl__debug_phxfb_zc_home_epoch,
+                                              &sysctl__debug_phxfb_zc_home_outcome,
+                                              &sysctl__debug_phxfb_zc_home_vmid,
+                                              &sysctl__debug_phxfb_zc_home_addr_match,
+                                              &sysctl__debug_phxfb_zc_home_observed,
+                                              &sysctl__debug_phxfb_zc_home_terminal,
+                                              &sysctl__debug_phxfb_zc_home_flags,
                                               &sysctl__debug_phxfb_hwcur_moves, &sysctl__debug_phxfb_hwcur_errors,
                                               &sysctl__debug_phxfb_vbl_staged,
                                               &sysctl__debug_phxfb_vbl_n, &sysctl__debug_phxfb_vbl_late_us_sum,
@@ -233,6 +272,7 @@ class PhxAMDFB : public IOFramebuffer {
     uint32_t fZcVmidsConsumed = 0;
     int fZcFrontSlot = -1;
     bool fZcArmed = false, fZcTripped = false;
+    phx::dcnzc::HomeAttemptTracker fZcHomeTracker;   // epoch + published HOME observation, under fZcLock
     // The frame this driver programmed but has not yet confirmed latched. It stays pending (and its slot/backing
     // stay retained) until latchConfirmed() sees HUBP's programmed address/VMID agree with EARLIEST_INUSE and the
     // pending bit clear; only then is it reported. A HOME return, recycle or replacement first tries once more,
@@ -1083,8 +1123,64 @@ class PhxAMDFB : public IOFramebuffer {
         bzero(slot.expectedContext, sizeof(slot.expectedContext));
     }
 
-    IOReturn zcHomeLocked(bool teardownAll) {
-        if (!fZcArmed) return kIOReturnSuccess;
+    // Publish one accepted observation for the current attempt and mirror it
+    // to the scalar read-only OIDs.  Called only under fZcLock.
+    void publishHomeLocked(const phx::dcnzc::HomeInputs &in) {
+        if (!fZcHomeTracker.publish(in)) return;
+        const phx::dcnzc::HomeSnapshot &s = fZcHomeTracker.snapshot();
+        gZcHomeEpochPub = s.epoch;
+        gZcHomeOutcomePub = static_cast<int>(s.outcome);
+        gZcHomeVmidPub = s.vmid;
+        gZcHomeAddrMatchPub = (s.flags & phx::dcnzc::kHomeFlagAddressMatched) ? 1 : 0;
+        gZcHomeObservedPub = static_cast<int>(s.homeObserved);
+        gZcHomeTerminalPub = static_cast<int>(s.terminal);
+        gZcHomeFlagsPub = static_cast<int>(s.flags);
+    }
+
+    IOReturn zcHomeLocked(bool teardownAll, uint32_t reason = phx::dcnzc::kHomeReasonDisable) {
+        const bool armedOnEntry = fZcArmed;
+        const bool gateOff = __atomic_load_n(&gPhxZeroCopy, __ATOMIC_ACQUIRE) == 0;
+        const int64_t epoch = fZcHomeTracker.begin(reason).epoch;
+        const uint64_t expectedAddress = armedOnEntry ? fZcHomeAddr : 0;
+        const uint32_t expectedFormat =
+            armedOnEntry ? (fZcOrigSurfCfg & phx::dcnzc::kFormatMask) : 0u;
+
+        const auto readback = [&]() {
+            phx::dcnzc::HomeReadback r{};
+            r.flip = zcRead(phx::dcnzc::kRegHubpFlipCtl);
+            r.vmid = zcRead(phx::dcnzc::kRegHubpVmid0);
+            r.programmed = zcAddress(phx::dcnzc::kRegHubpPrimLo, phx::dcnzc::kRegHubpPrimHi);
+            r.earliest = zcAddress(phx::dcnzc::kRegHubpEarliestLo, phx::dcnzc::kRegHubpEarliestHi);
+            r.surfaceConfig = zcRead(phx::dcnzc::kRegHubpSurfaceConfig);
+            r.expectedAddress = expectedAddress;
+            r.expectedFormat = expectedFormat;
+            return r;
+        };
+        const auto publish = [&](const phx::dcnzc::HomeReadback &r, bool flipIssued, bool pinsReleased,
+                                 bool contextsCleared, bool apertureRestored) {
+            phx::dcnzc::HomeInputs in{};
+            in.epoch = epoch;
+            in.reason = reason;
+            in.armedOnEntry = armedOnEntry;
+            in.teardownRequested = teardownAll;
+            in.flipIssued = flipIssued;
+            in.pinsReleased = pinsReleased;
+            in.gateOff = gateOff;
+            in.readback = r;
+            in.contextsCleared = contextsCleared;
+            in.apertureRestored = apertureRestored;
+            publishHomeLocked(in);
+        };
+
+        // A previous presentation, sleep HOME or completed disable can never
+        // answer this attempt: begin() opened a new epoch and cleared the
+        // observation, and publish() refuses a stale epoch.  An unarmed pipe
+        // has no HOME transition to prove; it is reported as such, and is
+        // terminal only when the gate is already off (shared-only rollback).
+        if (!fZcArmed) {
+            publish(readback(), false, false, false, false);
+            return kIOReturnSuccess;
+        }
         // The frame being replaced gets one last chance to be recognized as latched; if it never latched, its
         // evidence is dropped BEFORE the HOME flip overwrites the registers. Nothing is reported on trust.
         zcConfirmPresentedLocked();
@@ -1097,20 +1193,40 @@ class PhxAMDFB : public IOFramebuffer {
         }
         const uint32_t vmid = zcRead(phx::dcnzc::kRegHubpVmid0);
         const uint64_t current = zcAddress(phx::dcnzc::kRegHubpPrimLo, phx::dcnzc::kRegHubpPrimHi);
-        if (vmid == UINT32_MAX || current == UINT64_MAX) return kIOReturnNotReady;
+        if (vmid == UINT32_MAX || current == UINT64_MAX) {
+            publish(readback(), false, false, false, false);
+            return kIOReturnNotReady;
+        }
         const uint32_t homeFmt = fZcOrigSurfCfg & phx::dcnzc::kFormatMask;
         const uint32_t liveFmt = zcRead(phx::dcnzc::kRegHubpSurfaceConfig) & phx::dcnzc::kFormatMask;
+        bool flipIssued = false;
         if ((vmid & 0xfu) != 0 || current != fZcHomeAddr || liveFmt != homeFmt) {
-            if (!zcWaitCurrentLatched(50)) return kIOReturnBusy;
-            if (!zcFlipTo(0, fZcHomeAddr, homeFmt) || !zcWaitLatched(0, fZcHomeAddr, 50)) return kIOReturnBusy;
+            if (!zcWaitCurrentLatched(50)) {
+                publish(readback(), false, false, false, false);
+                return kIOReturnBusy;
+            }
+            flipIssued = true;
+            if (!zcFlipTo(0, fZcHomeAddr, homeFmt) || !zcWaitLatched(0, fZcHomeAddr, 50)) {
+                publish(readback(), flipIssued, false, false, false);
+                return kIOReturnBusy;
+            }
         } else if (!zcWaitLatched(0, fZcHomeAddr, 50)) {
+            publish(readback(), false, false, false, false);
             return kIOReturnBusy;
         }
+        // Sample once, immediately after the wait proved HOME, and publish that
+        // exact observation even if teardown runs later: a teardown failure
+        // must not erase the latch proof, and a final register read must not
+        // turn a proven latch into an unrelated readback error.
+        const phx::dcnzc::HomeReadback confirmed = readback();
         fZcFrontSlot = -1;
         // HOME is latched: no slot frame is on the pipe any more, so every pin of ours can go. This is also what
         // the orphan list waited for; before this point a dropped frame's pages are never freed.
         zcReleasePinsAfterHomeLocked();
-        if (!teardownAll) return kIOReturnSuccess;
+        if (!teardownAll) {
+            publish(confirmed, flipIssued, true, false, false);
+            return kIOReturnSuccess;
+        }
         bool contextsCleared = true;
         for (uint32_t index = 0; index < phx::dcnzc::kSlotCount; ++index) {
             ZcSlot &slot = fZcSlots[index];
@@ -1120,17 +1236,24 @@ class PhxAMDFB : public IOFramebuffer {
             }
             zcReleaseSurface(slot);
         }
-        if (!contextsCleared) return kIOReturnNotReady;
-        if (!zcRestoreAperture()) return kIOReturnNotReady;
+        if (!contextsCleared) {
+            publish(confirmed, flipIssued, true, false, false);
+            return kIOReturnNotReady;
+        }
+        if (!zcRestoreAperture()) {
+            publish(confirmed, flipIssued, true, true, false);
+            return kIOReturnNotReady;
+        }
         fZcArmed = false;
         fZcHomeAddr = 0;
+        publish(confirmed, flipIssued, true, true, true);
         return kIOReturnSuccess;
     }
 
-    IOReturn zcHome(bool teardownAll) {
+    IOReturn zcHome(bool teardownAll, uint32_t reason = phx::dcnzc::kHomeReasonDisable) {
         if (!fZcLock) return kIOReturnNotReady;
         IOLockLock(fZcLock);
-        IOReturn result = zcHomeLocked(teardownAll);
+        IOReturn result = zcHomeLocked(teardownAll, reason);
         IOLockUnlock(fZcLock);
         return result;
     }
@@ -1358,7 +1481,7 @@ private:
                 gZcLastStatus = request->status;
                 // A dark panel still gets HOME if the pipe is armed: the frame is not scanned out either way, and
                 // leaving a slot on the pipe through display sleep is what tore the wake frame before.
-                IOReturn result = (fZcArmed && why == phx::dcnzc::DropReason::DisplayAsleep) ? zcHomeLocked(false)
+                IOReturn result = (fZcArmed && why == phx::dcnzc::DropReason::DisplayAsleep) ? zcHomeLocked(false, phx::dcnzc::kHomeReasonSleep)
                                                                                             : kIOReturnNotReady;
                 IOLockUnlock(fZcLock);
                 return result == kIOReturnSuccess ? kIOReturnNotReady : result;
@@ -1409,7 +1532,7 @@ private:
             OSAddAtomic64(1, &gZcFaults);
             request->status = phx::dcnzc::kVmFault;
             gZcLastStatus = request->status;
-            IOReturn home = zcHomeLocked(true);
+            IOReturn home = zcHomeLocked(true, phx::dcnzc::kHomeReasonFault);
             IOLockUnlock(fZcLock);
             OSAddAtomic64(1, &gZcFallbacks);
             return home == kIOReturnSuccess ? kIOReturnError : home;
@@ -1847,7 +1970,7 @@ public:
         fDisplayAsleep = !on;
         if (!on) {
             curDisableImmediate();
-            (void)zcHome(true);
+            (void)zcHome(true, phx::dcnzc::kHomeReasonSleep);
         }
         if (!fBacklight || on != fBlDark) return;
         if (!on && !(backlightRead(&fBlSaved) && backlightWrite(0))) return;
@@ -1880,6 +2003,16 @@ public:
     }
     bool start(IOService *provider) override;
     void stop(IOService *provider) override;
+    // Copy the authoritative, coherent HOME snapshot while holding fZcLock.  The opaque sysctl uses
+    // this; the scalar OIDs are mirrors to be retried until their epoch stops changing.
+    void homeSnapshot(phx::dcnzc::HomeSnapshot *out) {
+        if (!out) return;
+        *out = phx::dcnzc::HomeSnapshot{};
+        if (!fZcLock) return;
+        IOLockLock(fZcLock);
+        *out = fZcHomeTracker.snapshot();
+        IOLockUnlock(fZcLock);
+    }
     IOReturn zcDisableImmediate() { return zcHome(true); }
     void hwCursorDisableImmediate() { curDisableImmediate(); }
     IOReturn enableController() override { return kIOReturnSuccess; }
@@ -1971,7 +2104,7 @@ public:
         fDisplayAsleep = ordinal == 0;
         if (ordinal == 0) {
             curDisableImmediate();
-            (void)zcHome(true);
+            (void)zcHome(true, phx::dcnzc::kHomeReasonSleep);
         }
         handleEvent(ordinal ? kIOFBNotifyDidPowerOn : kIOFBNotifyWillPowerOff);
         return kIOPMAckImplied;
@@ -2252,7 +2385,7 @@ public:
         if (fn && fn->isEqualTo(PHX_FB_FN_ZEROCOPY_FLIP))
             return zcFlip(static_cast<PhxZeroCopyFlipRequest *>(p1));
         if (fn && fn->isEqualTo(PHX_FB_FN_ZEROCOPY_HOME))
-            return zcHome(true);
+            return zcHome(true, phx::dcnzc::kHomeReasonPlatform);
         if (fn && fn->isEqualTo(NVRM_VRAM_FN_SCANOUT)) {
             NVRMVramRequest *r = (NVRMVramRequest *)p1;
             if (!r || r->version != NVRM_VRAM_ABI_VERSION) return kIOReturnBadArgument;
@@ -2532,7 +2665,7 @@ void PhxAMDFB::stop(IOService *provider)
     if (phx::dcnzc::scaledRelease == &zcScaledReleaseThunk) phx::dcnzc::scaledRelease = nullptr;
     __atomic_store_n(&gPhxFbInstance, nullptr, __ATOMIC_RELEASE);
     curDisableImmediate();
-    const IOReturn zcHomeResult = zcHome(true);
+    const IOReturn zcHomeResult = zcHome(true, phx::dcnzc::kHomeReasonStop);
     if (zcHomeResult == kIOReturnSuccess) {
         zcCleanupPageTables();
         curFreeBuffer();
@@ -2563,6 +2696,14 @@ void PhxAMDFB::stop(IOService *provider)
     poolFree();
     IOFramebuffer::stop(provider);
     if (zcHomeResult == kIOReturnSuccess && fZcLock) { IOLockFree(fZcLock); fZcLock = nullptr; }
+}
+
+static int phxfb_zc_home_snapshot_sysctl SYSCTL_HANDLER_ARGS
+{
+    phx::dcnzc::HomeSnapshot snapshot{};
+    if (PhxAMDFB *fb = __atomic_load_n(&gPhxFbInstance, __ATOMIC_ACQUIRE))
+        fb->homeSnapshot(&snapshot);
+    return sysctl_handle_opaque(oidp, &snapshot, sizeof(snapshot), req);
 }
 
 static int phxfb_zerocopy_sysctl SYSCTL_HANDLER_ARGS
