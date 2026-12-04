@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Offline fixture for tools/phx_surface_accept.mm (the Phase 1 selector-23 acceptance workload).
 
-It builds the workload and runs only `--self-check`: the pure pattern/pitch/bounds logic plus a CPU-fixture
-two-process run of the exact Mach-port/IOSurface handoff the live workload uses. No Metal device, no GPU, no
+It builds the workload and runs only `--self-check`: the pure pattern/pitch/bounds logic, a CPU-fixture
+two-process run of the exact Mach-port/IOSurface handoff, and targeted cleanup guards (a failed fork never
+waits on or signals a non-positive pid, only the started child is cleaned up, a silent Mach-name handshake is
+bounded, EPIPE still reaps, and a failed first GPU frame withholds the surface). No Metal device, no GPU, no
 PhxBringup user client and no kernel gate is touched, so this proves the plumbing and the verifier, never GPU or
 selector-23 acceptance (which remain the opt-in `--live` run on the real machine).
 """
@@ -24,6 +26,14 @@ REQUIRED = [
     "consumer reads the second GPU generation on the same object/backing",
     "a process without the port cannot name a surface",
     "verifier rejects a caller that ignores the real pitch",
+    "a failed fork (pid < 0) is never waited on",
+    "a failed fork (pid < 0) is never signalled",
+    "wait_child times out, kills and reaps only the child it was given",
+    "the other started child was not signalled or reaped",
+    "read_all_timeout bounds a silent Mach-name handshake",
+    "start_consumer times out and reaps a child that never names its Mach service",
+    "EPIPE on a closed pipe still allows the child to be reaped",
+    "a failed first GPU frame withholds the surface handoff",
 ]
 
 

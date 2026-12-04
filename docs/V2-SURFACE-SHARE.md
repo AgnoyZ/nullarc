@@ -213,14 +213,20 @@ address or error string is returned.
   (also `tests/test_phx_surface_accept.py`) builds `tools/phx_surface_accept.mm`
   and runs its non-GPU `--self-check`: pure BGRA/pitch/bounds logic, the exact
   kernel-refusal predicates (accept `BadArgument`/`NotFound`/`StaleHandle`,
-  reject gate-off `Unsupported` and I/O), and a CPU-fixture two-process run of
-  the exact Mach-port/IOSurface handoff (25/25). The frozen executable and
-  sources are in `build/surface-accept/` (`tools/surface_accept_package.py
-  --verify-only` and `--rebuild-check`, hash `3ac034bd...`). The opt-in
+  reject gate-off `Unsupported` and I/O), a CPU-fixture two-process run of the
+  exact Mach-port/IOSurface handoff, and cleanup guards (a failed fork is never
+  waited on or signalled, only the started child is cleaned up, the Mach-name
+  handshake read is bounded, EPIPE still reaps, and a failed first GPU frame
+  withholds the surface) — 37/37. The frozen executable and sources are in
+  `build/surface-accept/` (`tools/surface_accept_package.py --verify-only` and
+  `--rebuild-check`, hash `65511021...`, UUID `1487630E...`); the prior
+  `3ac034bd…` package is
+  preserved byte-for-byte in `build/surface-accept-3ac034bd/`. The opt-in
   `--live` path is the real GPU + selector-23 workload the Phase 1 runbook
   names; it was not run in this offline pass. It fails (exit 1) if SURFSHARE is
-  withheld or any positive EXPORT/IMPORT fails, and returns 20 only when both
-  ends' authorization and the pixel phases are proven and the sole gap is the
+  withheld or any positive EXPORT/IMPORT fails, bounds every inner wait at 10 s
+  and the whole process at 180 s (exit 3), and returns 20 only when both ends'
+  authorization and the pixel phases are proven and the sole gap is the
   same-connection RADV submit ticket.
 - Not run here: the `--live` GPU/Metal readback, a real
   DCN scanout of a shared plane, any hardware presentation. Those are

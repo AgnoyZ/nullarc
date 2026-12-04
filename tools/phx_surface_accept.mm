@@ -10,8 +10,10 @@
 //      names it through the documented IOSurfaceLookupFromMachPort; it reads the same object back pixel-exact,
 //      pitch/bounds aware, for two distinguishable generations of the same object;
 //    * separate processes with no right prove the documented API does not yield the surface: one has neither port
-//      nor id, and one knows the REAL target surface id and opens the real selector-23 client but never received
-//      the surface object, so the kernel must refuse IMPORT as NotFound (not Unsupported/I-O);
+//      nor id, and one knows the REAL target surface id, carries the REAL valid export cookie, and opens the real
+//      selector-23 client, but never received the surface object. The kernel must refuse IMPORT as NotFound (4)
+//      because only the IOSurface right is missing — not Unsupported (7, gate off) and not an I/O error. The
+//      separate "holds the object but sends a bad cookie" control stays in the consumer (StaleHandle 5);
 //    * the selector-23 legs use the PRODUCTION client (src/uapi/phx_surf_share_c.cpp over
 //      phx::share::Client): a geometry-negative EXPORT, the real EXPORT, a foreign-cookie IMPORT refusal and the
 //      real IMPORT in the consumer. Every answer is the kernel's own status/state.
@@ -31,9 +33,15 @@
 //          and the ONLY missing observation is the same-connection real RADV/N48N submit ticket, so ARM is
 //          refused StaleHandle and the fence leg is SKIP. Metal or CPU completion can NEVER produce 20.
 //      2   usage/argument error
+//      3   the process-wide deadline (kOverallSec) expired; a synchronous Metal/IOKit call may have blocked
 //
-//  Timeouts: Metal completion, mach_msg send/receive, pipe reads and every child wait are bounded by kTimeoutMs;
-//  a timeout is a hard FAIL (exit 1), never an implicit pass, and children are killed on every early path.
+//  Timeouts and cleanup: Metal completion, mach_msg send/receive, pipe reads and every child wait are bounded by
+//  kTimeoutMs, and the whole process by kOverallSec (SIGALRM). A timeout is a hard FAIL (exit 1), never an implicit
+//  pass. Only a positive pid this process itself forked is ever waited on or signalled: a failed fork (pid < 0)
+//  never reaches waitpid/kill, so waitpid(-1)'s ECHILD==-1 can never be mistaken for success and kill(-1) is never
+//  issued. The consumer start is bounded by a timed handshake read; if it never names its Mach service, the parent
+//  kills and reaps exactly that pid. SIGPIPE is ignored so a consumer that closed its end (EPIPE) is still reaped.
+//  If the first GPU generation does not complete within its bound, the surface is never handed over.
 //
 //  Modes:
 //      phx_surface_accept --self-check          # offline: pure logic + a CPU-fixture two-process plumbing test
@@ -109,6 +117,29 @@ uint64_t now_ms() {
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
 }
+
+// The whole process, including any synchronous Metal/IOKit call that never returns, is bounded by this. The
+// handler only calls async-signal-safe write/_exit.
+constexpr unsigned kOverallSec = 180;
+
+void on_overall_deadline(int) {
+    const char msg[] = "\nphx_surface_accept: overall deadline exceeded (exit 3)\n";
+    const ssize_t ignored = write(2, msg, sizeof(msg) - 1);
+    (void)ignored;
+    _exit(3);
+}
+
+// Only a positive pid this process itself forked may be waited on or signalled. This is the guard that keeps a
+// failed fork (pid == -1) away from waitpid(-1) (whose ECHILD return of -1 would equal -1 and look like success)
+// and away from kill(-1, SIGKILL). It is checked before any syscall in wait_child/stop_own_child.
+bool is_started_child(pid_t pid) { return pid > 0; }
+
+bool stop_own_child(pid_t pid) {
+    return is_started_child(pid) && kill(pid, SIGKILL) == 0;
+}
+
+// The surface may only be handed over after the first GPU generation actually completed within its bound.
+bool handoff_allowed(bool firstGpuCompleted) { return firstGpuCompleted; }
 
 // ---- result accounting -------------------------------------------------------------------------------------------
 int gPass = 0, gFail = 0, gSkip = 0;
@@ -258,9 +289,16 @@ bool write_all(int fd, const void *buf, size_t n) {
     return true;
 }
 
-bool read_all(int fd, void *buf, size_t n) {
+bool read_all_timeout(int fd, void *buf, size_t n, int timeout_ms) {
     char *p = (char *)buf;
+    const uint64_t deadline = now_ms() + (uint64_t)timeout_ms;
     while (n) {
+        const uint64_t now = now_ms();
+        if (now >= deadline) return false;
+        struct pollfd pfd = {fd, POLLIN, 0};
+        int pr;
+        do { pr = poll(&pfd, 1, (int)(deadline - now)); } while (pr < 0 && errno == EINTR);
+        if (pr <= 0) return false;   // deadline, EOF-without-POLLIN, or a poll error
         const ssize_t r = read(fd, p, n);
         if (r < 0) { if (errno == EINTR) continue; return false; }
         if (r == 0) return false;
@@ -282,22 +320,37 @@ int poll_byte(int fd, int timeout_ms) {
 // the pattern index. Acknowledgements stay ASCII '1'/'0' so a short read is obviously wrong.
 bool write_gen(int fd, uint8_t generation) { return write_all(fd, &generation, 1); }
 
+// Bounded reap of a child THIS process started. A non-positive pid is rejected before any syscall: waitpid(-1)
+// returning -1/ECHILD must never compare equal to a -1 pid and be reported as success, and kill(-1, SIGKILL) must
+// never be issued. On timeout only the exact pid is signalled, then reaped by a bounded WNOHANG loop (never a
+// blocking waitpid).
 bool wait_child(pid_t pid, int timeout_ms, int *statusOut) {
+    if (!is_started_child(pid)) return false;
     int waited = 0;
     for (;;) {
         int st = 0;
         const pid_t r = waitpid(pid, &st, WNOHANG);
         if (r == pid) { if (statusOut) *statusOut = st; return true; }
-        if (r < 0 && errno != EINTR) return false;
+        if (r < 0 && errno != EINTR) return false;   // ECHILD (already reaped) is never a success
         if (waited >= timeout_ms) {
-            kill(pid, SIGKILL);
-            waitpid(pid, &st, 0);
-            if (statusOut) *statusOut = st;
+            stop_own_child(pid);
+            for (int i = 0; i < 200; ++i) {   // up to 2 s to reap a SIGKILLed child
+                const pid_t k = waitpid(pid, &st, WNOHANG);
+                if (k == pid) { if (statusOut) *statusOut = st; return false; }
+                if (k < 0 && errno != EINTR) return false;
+                usleep(10 * 1000);
+            }
             return false;
         }
         usleep(10 * 1000);
         waited += 10;
     }
+}
+
+// The only entry point call sites use for a forked pid; it refuses a failed fork before wait_child sees it.
+bool reap_forked(pid_t pid, int timeout_ms, int *statusOut) {
+    if (!is_started_child(pid)) return false;
+    return wait_child(pid, timeout_ms, statusOut);
 }
 
 // ---- the exec'd consumer ----------------------------------------------------------------------------------------
@@ -450,13 +503,14 @@ int negative_child() {
     }
 }
 
-// A fresh process that knows the REAL target surface id and a cookie, and opens the real selector-23 client, but
-// never received the surface object. The kernel must refuse IMPORT because the id resolves to no surface under
-// THIS task (NotFound). That is the authorization refusal; Unsupported (gate off) or IO_ERROR (I/O) is not one, so
-// neither makes the negative control pass. Success means authorization is broken and the run fails.
+// A fresh process that knows the REAL target surface id and carries the REAL valid export cookie, and opens the
+// real selector-23 client, but never received the surface object. The kernel must refuse IMPORT because the id
+// resolves to no surface under THIS task (NotFound): only the IOSurface right is missing. Unsupported (gate off) or
+// IO_ERROR (I/O) is not that refusal, so neither makes the negative control pass. Success means authorization is
+// broken and the run fails. The separate "holds the object, bad cookie" control lives in the consumer (StaleHandle).
 int negative_live_child(uint32_t sid, uint64_t cookie) {
     @autoreleasepool {
-        printf("selector-23 negative-control pid %d (real surface id %u, no surface object in this task)\n",
+        printf("selector-23 negative-control pid %d (real surface id %u, real cookie, no surface object)\n",
                (int)getpid(), sid);
         int capable = 0;
         phx_ss_client *c = phx_ss_open(&capable);
@@ -488,11 +542,22 @@ struct Consumer {
     mach_port_t recv = MACH_PORT_NULL;
 };
 
-bool start_consumer(const char *self, uint64_t cookie, int live, Consumer *out) {
-    int name_pipe[2], ctl[2], ack[2];
-    if (pipe(name_pipe) || pipe(ctl) || pipe(ack)) return false;
+bool start_consumer(const char *self, uint64_t cookie, int live, Consumer *out,
+                    const char *mode = "--consumer", int timeout_ms = kTimeoutMs) {
+    int name_pipe[2] = {-1, -1}, ctl[2] = {-1, -1}, ack[2] = {-1, -1};
+    if (pipe(name_pipe) != 0) return false;
+    if (pipe(ctl) != 0) { close(name_pipe[0]); close(name_pipe[1]); return false; }
+    if (pipe(ack) != 0) {
+        close(name_pipe[0]); close(name_pipe[1]); close(ctl[0]); close(ctl[1]);
+        return false;
+    }
     const pid_t pid = fork();
-    if (pid < 0) return false;
+    if (pid < 0) {
+        close(name_pipe[0]); close(name_pipe[1]);
+        close(ctl[0]); close(ctl[1]);
+        close(ack[0]); close(ack[1]);
+        return false;
+    }
     if (pid == 0) {
         close(name_pipe[0]); close(ctl[1]); close(ack[0]);
         char a[16], b[16], c[16], d[32], e[4];
@@ -501,18 +566,26 @@ bool start_consumer(const char *self, uint64_t cookie, int live, Consumer *out) 
         snprintf(c, sizeof(c), "%d", ack[1]);
         snprintf(d, sizeof(d), "%llu", (unsigned long long)cookie);
         snprintf(e, sizeof(e), "%d", live ? 1 : 0);
-        char *args[] = {(char *)self, (char *)"--consumer", a, b, c, d, e, NULL};
+        char *args[] = {(char *)self, (char *)mode, a, b, c, d, e, NULL};
         execv(self, args);
         _exit(127);
     }
     close(name_pipe[1]); close(ctl[0]); close(ack[1]);
+    // Bounded handshake: a child that dies or hangs before naming its Mach service must not block the parent.
     char service[128] = {};
-    const bool named = read_all(name_pipe[0], service, sizeof(service));
+    const bool named = read_all_timeout(name_pipe[0], service, sizeof(service), timeout_ms);
     close(name_pipe[0]);
-    if (!named) { kill(pid, SIGKILL); waitpid(pid, NULL, 0); return false; }
+    if (!named) {
+        stop_own_child(pid);
+        reap_forked(pid, timeout_ms, NULL);
+        close(ctl[1]); close(ack[0]);
+        return false;
+    }
     mach_port_t recv = MACH_PORT_NULL;
     if (bootstrap_look_up(bootstrap_port, service, &recv) != KERN_SUCCESS) {
-        kill(pid, SIGKILL); waitpid(pid, NULL, 0);
+        stop_own_child(pid);
+        reap_forked(pid, timeout_ms, NULL);
+        close(ctl[1]); close(ack[0]);
         return false;
     }
     out->pid = pid;
@@ -653,28 +726,41 @@ int run_live(const char *self, uint32_t w, uint32_t h) {
             execv(self, args);
             _exit(127);
         }
-        int pst = 0;
-        const bool preaped = wait_child(ppid, kTimeoutMs, &pst);
-        check(preaped && WIFEXITED(pst) && WEXITSTATUS(pst) == 0,
-              "a process with neither port nor id cannot name the surface");
-
-        // No-right control #2 (the authorization negative): same real surface id, foreign cookie, and NO surface
-        // object in the child's task. The kernel must refuse authorization with NotFound. This is the unauthorized
-        // negative control through the same selector-23 API.
-        const uint64_t foreign = cookie ? (cookie ^ 1ull) : UINT64_C(3735928559);
-        char sidarg[16], ckarg[32];
-        snprintf(sidarg, sizeof(sidarg), "%u", sid);
-        snprintf(ckarg, sizeof(ckarg), "%llu", (unsigned long long)foreign);
-        pid_t npid = fork();
-        if (npid == 0) {
-            char *args[] = {(char *)self, (char *)"--negative-live", sidarg, ckarg, NULL};
-            execv(self, args);
-            _exit(127);
+        if (!is_started_child(ppid)) {
+            check(false, "could not fork the no-port negative control");
+        } else {
+            int pst = 0;
+            const bool preaped = reap_forked(ppid, kTimeoutMs, &pst);
+            check(preaped && WIFEXITED(pst) && WEXITSTATUS(pst) == 0,
+                  "a process with neither port nor id cannot name the surface");
         }
-        int nst = 0;
-        const bool nreaped = wait_child(npid, kTimeoutMs, &nst);
-        check(nreaped && WIFEXITED(nst) && WEXITSTATUS(nst) == 0,
-              "a process with the real surface id but no surface object is refused IMPORT (NotFound)");
+
+        // No-right control #2 (the authorization negative): the same REAL surface id and the REAL valid export
+        // cookie, but NO surface object in the child's task. Only the IOSurface right is missing, so the kernel
+        // must refuse IMPORT as NotFound. The separate "holds the object, bad cookie" control stays in the
+        // consumer (StaleHandle). This control means something only when a valid cookie was really exported.
+        if (exported) {
+            char sidarg[16], ckarg[32];
+            snprintf(sidarg, sizeof(sidarg), "%u", sid);
+            snprintf(ckarg, sizeof(ckarg), "%llu", (unsigned long long)cookie);
+            pid_t npid = fork();
+            if (npid == 0) {
+                char *args[] = {(char *)self, (char *)"--negative-live", sidarg, ckarg, NULL};
+                execv(self, args);
+                _exit(127);
+            }
+            if (!is_started_child(npid)) {
+                check(false, "could not fork the no-right selector-23 control");
+            } else {
+                int nst = 0;
+                const bool nreaped = reap_forked(npid, kTimeoutMs, &nst);
+                check(nreaped && WIFEXITED(nst) && WEXITSTATUS(nst) == 0,
+                      "the real surface id and real cookie without the surface object are refused IMPORT "
+                      "(NotFound)");
+            }
+        } else {
+            printf("  no-right selector-23 control not run: no valid export cookie\n");
+        }
 
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
         check(dev != nil, "Metal device present");
@@ -692,32 +778,44 @@ int run_live(const char *self, uint32_t w, uint32_t h) {
         check(texture != nil, "Metal texture over the IOSurface plane 0 (no copy)");
         check(queue != nil, "Metal command queue");
 
-        // Generation 1: the GPU clears red, then the port is sent. The consumer's first read must be red.
+        // Generation 1: the GPU clears red, then the port is sent. If this generation does not complete within its
+        // bound, the surface is withheld: no port is sent and the consumer (our own child) is killed and reaped.
         char why[200] = {};
         const bool g1 = texture && queue && gpu_clear(queue, texture, kPatterns[0], why, sizeof(why));
         check(g1, "GPU render/clear #1 completed (generation 1)");
         if (!g1) printf("         %s\n", why);
 
-        check(send_surface(&con, surf, 1), "producer sends only the Mach port over mach_msg (no id/pointer as authority)");
-        const int a1 = poll_byte(con.ack, kTimeoutMs);
-        check(a1 == '1', "consumer read generation 1 through its own reference");
-
-        bool g2 = false, a2ok = false;
-        if (a1 == '1') {
-            g2 = texture && queue && gpu_clear(queue, texture, kPatterns[1], why, sizeof(why));
-            check(g2, "GPU render/clear #2 completed (generation 2)");
-            if (g2) {
-                write_gen(con.ctl, 2);
-                const int a2 = poll_byte(con.ack, kTimeoutMs);
-                a2ok = (a2 == '1');
-                check(a2ok, "consumer read generation 2 on the same object/backing");
+        bool g2 = false, a1ok = false, a2ok = false;
+        if (handoff_allowed(g1)) {
+            const bool sent = send_surface(&con, surf, 1);
+            check(sent, "producer sends only the Mach port over mach_msg (no id/pointer as authority)");
+            if (!sent) stop_own_child(con.pid);   // no handoff: do not leave the consumer waiting
+            const int a1 = sent ? poll_byte(con.ack, kTimeoutMs) : -1;
+            a1ok = (a1 == '1');
+            check(a1ok, "consumer read generation 1 through its own reference");
+            if (a1ok) {
+                g2 = texture && queue && gpu_clear(queue, texture, kPatterns[1], why, sizeof(why));
+                check(g2, "GPU render/clear #2 completed (generation 2)");
+                if (g2) {
+                    // A consumer that already died closes its end; EPIPE is ignored (SIGPIPE) and the reap below
+                    // still runs.
+                    write_gen(con.ctl, 2);
+                    const int a2 = poll_byte(con.ack, kTimeoutMs);
+                    a2ok = (a2 == '1');
+                    check(a2ok, "consumer read generation 2 on the same object/backing");
+                }
             }
+        } else {
+            printf("  first GPU generation failed; surface withheld (no handoff)\n");
+            stop_own_child(con.pid);
         }
         write_gen(con.ctl, 0);
         int cst = 0;
-        const bool creaped = wait_child(con.pid, kTimeoutMs, &cst);
-        check(creaped && WIFEXITED(cst) && WEXITSTATUS(cst) == 0,
-              "consumer exited cleanly after its reads and selector-23 checks");
+        const bool creaped = reap_forked(con.pid, kTimeoutMs, &cst);
+        if (handoff_allowed(g1)) {
+            check(creaped && WIFEXITED(cst) && WEXITSTATUS(cst) == 0,
+                  "consumer exited cleanly after its reads and selector-23 checks");
+        }
         stop_consumer(&con);
 
         // The selector-23 fence leg: ARM must name a real N48N submit ticket on THIS connection. A Metal
@@ -746,7 +844,7 @@ int run_live(const char *self, uint32_t w, uint32_t h) {
         phx_ss_close(pc);
         CFRelease(surf);
         printf("  fence established: %s\n", fence ? "yes" : "no (see the SKIP above)");
-        return summary_exit(fence && g1 && g2 && a1 == '1' && a2ok);
+        return summary_exit(fence && g1 && g2 && a1ok && a2ok);
     }
 }
 
@@ -832,10 +930,14 @@ int self_check_plumbing(const char *self) {
             execv(self, args);
             _exit(127);
         }
-        int nst = 0;
-        const bool nreaped = wait_child(npid, kTimeoutMs, &nst);
-        check(nreaped && WIFEXITED(nst) && WEXITSTATUS(nst) == 0,
-              "plumbing: a process without the port cannot name a surface");
+        if (!is_started_child(npid)) {
+            check(false, "plumbing: could not fork the no-port control");
+        } else {
+            int nst = 0;
+            const bool nreaped = reap_forked(npid, kTimeoutMs, &nst);
+            check(nreaped && WIFEXITED(nst) && WEXITSTATUS(nst) == 0,
+                  "plumbing: a process without the port cannot name a surface");
+        }
 
         Consumer con;
         const bool started = start_consumer(self, 0, 0, &con);
@@ -854,7 +956,7 @@ int self_check_plumbing(const char *self) {
         }
         write_gen(con.ctl, 0);
         int cst = 0;
-        const bool creaped = wait_child(con.pid, kTimeoutMs, &cst);
+        const bool creaped = reap_forked(con.pid, kTimeoutMs, &cst);
         check(creaped && WIFEXITED(cst) && WEXITSTATUS(cst) == 0, "plumbing: consumer exited cleanly");
         stop_consumer(&con);
         CFRelease(surf);
@@ -862,11 +964,115 @@ int self_check_plumbing(const char *self) {
     }
 }
 
+// Targeted offline checks for the cleanup and bounded-handshake defects found in review. No real signal is sent to
+// anything except children this test itself forked, and a failed-fork pid is never given to waitpid/kill.
+int self_check_cleanup(const char *self) {
+    printf("self-check: cleanup and bounded-handshake guards\n");
+
+    // A failed fork (pid == -1) must never reach waitpid(-1) or kill(-1): waitpid(-1) returns -1 on ECHILD, which
+    // would equal a -1 pid and look like success, and kill(-1, SIGKILL) would signal every process we can reach.
+    check(!is_started_child(-1) && !is_started_child(0),
+          "a non-positive pid is never treated as a started child");
+    int st = 0;
+    check(!reap_forked(-1, 100, &st) && !reap_forked(0, 100, &st),
+          "a failed fork (pid < 0) is never waited on");
+    check(!stop_own_child(-1) && !stop_own_child(0),
+          "a failed fork (pid < 0) is never signalled");
+
+    // wait_child times out on, kills and reaps ONLY the child it was given; another child is untouched.
+    pid_t a = fork();
+    if (a == 0) { sleep(30); _exit(0); }
+    pid_t b = fork();
+    if (b == 0) { sleep(30); _exit(0); }
+    check(is_started_child(a) && is_started_child(b), "cleanup fixture: started two children");
+    if (is_started_child(a) && is_started_child(b)) {
+        int ast = 0;
+        const bool atimed = wait_child(a, 200, &ast);
+        check(!atimed && WIFSIGNALED(ast) && WTERMSIG(ast) == SIGKILL,
+              "wait_child times out, kills and reaps only the child it was given");
+        int bst = 0;
+        check(waitpid(b, &bst, WNOHANG) == 0, "the other started child was not signalled or reaped");
+        stop_own_child(b);
+        int b2 = 0;
+        check(wait_child(b, 2000, &b2), "the other started child is reaped by its own wait");
+    } else {
+        if (is_started_child(a)) { stop_own_child(a); reap_forked(a, 2000, NULL); }
+        if (is_started_child(b)) { stop_own_child(b); reap_forked(b, 2000, NULL); }
+    }
+
+    // A silent Mach-name handshake must time out instead of blocking a bare read forever.
+    int hp[2] = {-1, -1};
+    if (pipe(hp) == 0) {
+        char buf[4] = {};
+        const uint64_t t0 = now_ms();
+        const bool got = read_all_timeout(hp[0], buf, sizeof(buf), 150);
+        const uint64_t dt = now_ms() - t0;
+        check(!got && dt < 2000, "read_all_timeout bounds a silent Mach-name handshake");
+        const bool echoed = write_all(hp[1], "abc", 3) && read_all_timeout(hp[0], buf, 3, 1000) &&
+                            memcmp(buf, "abc", 3) == 0;
+        check(echoed, "read_all_timeout still reads a complete handshake");
+        close(hp[0]); close(hp[1]);
+    } else {
+        check(false, "cleanup fixture: handshake pipe");
+    }
+
+    // The real start_consumer path must give up on a child that never names its Mach service, not block in read().
+    {
+        const uint64_t t0 = now_ms();
+        Consumer bad;
+        const bool badStarted = start_consumer(self, 0, 0, &bad, "--no-hello", 300);
+        const uint64_t dt = now_ms() - t0;
+        check(!badStarted && dt < 5000,
+              "start_consumer times out and reaps a child that never names its Mach service");
+    }
+
+    // If the consumer closes its end, the parent's write gets EPIPE (SIGPIPE ignored) and the child is still reaped.
+    int target[2] = {-1, -1}, sync[2] = {-1, -1};
+    if (pipe(target) == 0 && pipe(sync) == 0) {
+        pid_t c = fork();
+        if (c == 0) {
+            close(target[0]);
+            close(sync[0]);
+            (void)!write(sync[1], "x", 1);
+            _exit(0);
+        }
+        if (is_started_child(c)) {
+            close(target[0]); close(sync[1]);
+            char x = 0;
+            const ssize_t got = read(sync[0], &x, 1);
+            const bool wrote = write_all(target[1], "z", 1);
+            int cst = 0;
+            const bool reaped = reap_forked(c, kTimeoutMs, &cst);
+            check(got == 1 && !wrote && reaped && WIFEXITED(cst) && WEXITSTATUS(cst) == 0,
+                  "EPIPE on a closed pipe still allows the child to be reaped");
+            close(target[1]); close(sync[0]);
+        } else {
+            check(false, "cleanup fixture: fork for the EPIPE case");
+            close(target[0]); close(target[1]); close(sync[0]); close(sync[1]);
+        }
+    } else {
+        check(false, "cleanup fixture: EPIPE pipes");
+        if (target[0] >= 0) { close(target[0]); close(target[1]); }
+        if (sync[0] >= 0) { close(sync[0]); close(sync[1]); }
+    }
+
+    // The first GPU frame gates the surface handoff (the live path withholds on failure).
+    check(!handoff_allowed(false) && handoff_allowed(true),
+          "a failed first GPU frame withholds the surface handoff");
+
+    return gFail ? 1 : 0;
+}
+
 } // namespace
 
 // ---- entry point ------------------------------------------------------------------------------------------------
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);   // keep the exec'd child's lines in order with the parent's
+    // A consumer that closed its pipe must surface as EPIPE, not kill us; and every process (parent and every
+    // exec'd helper) self-terminates if a synchronous Metal/IOKit call never returns.
+    signal(SIGPIPE, SIG_IGN);
+    signal(SIGALRM, on_overall_deadline);
+    alarm(kOverallSec);
     const int kDefaultW = 641, kDefaultH = 361;   // odd sizes make a padded bytesPerRow more likely
 
     if (argc >= 2 && !strcmp(argv[1], "--consumer")) {
@@ -875,6 +1081,8 @@ int main(int argc, char **argv) {
                               strtoull(argv[5], NULL, 10), atoi(argv[6]));
     }
     if (argc >= 2 && !strcmp(argv[1], "--negative")) return negative_child();
+    // Test-only: never names a Mach service, so the parent's bounded handshake must give up and reap it.
+    if (argc >= 2 && !strcmp(argv[1], "--no-hello")) { sleep(30); return 0; }
     if (argc >= 2 && !strcmp(argv[1], "--negative-live")) {
         if (argc != 4) return 2;
         return negative_live_child((uint32_t)strtoul(argv[2], NULL, 10), strtoull(argv[3], NULL, 10));
@@ -884,6 +1092,7 @@ int main(int argc, char **argv) {
         printf("phx_surface_accept self-check (offline)\n");
         int rc = self_check_logic();
         rc |= self_check_plumbing(argv[0]);
+        rc |= self_check_cleanup(argv[0]);
         printf("phx_surface_accept self-check: %d passed, %d failed\n", gPass, gFail);
         return rc ? 1 : 0;
     }
@@ -912,7 +1121,8 @@ int main(int argc, char **argv) {
             "  %s --self-check                 offline logic + CPU-fixture two-process plumbing\n"
             "  %s --live [--surface WxH]       real GPU + real selector-23 (opt-in; gate must be on)\n"
             "exit codes: 0 fence established, 1 failure (incl. missing capability/positive call/timeout),\n"
-            "            20 authorization+pixels proven and only the same-connection RADV ticket is missing\n",
-            argv[0], argv[0]);
+            "            20 authorization+pixels proven and only the same-connection RADV ticket is missing,\n"
+            "            3 overall deadline (%us) expired in a synchronous call\n",
+            argv[0], argv[0], kOverallSec);
     return 2;
 }
