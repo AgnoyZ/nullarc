@@ -103,9 +103,12 @@ constexpr uint32_t kPhxStatusUnsupported = 7;    // gate off / op not enabled: N
 bool refused_bad_geometry(int r, uint32_t status) {
     return r == PHX_SS_C_REFUSED && status == kPhxStatusBadArgument;
 }
-// StaleHandle is the core answer; NotFound is accepted only as the comment-documented shell alias.
+// StaleHandle is written raw onto the selector-23 wire (PhxSurfaceShare.cpp:575 stores static_cast<uint32_t> of
+// phx::Status), so the core-only "shell maps to NotFound" comment does not apply here: NotFound (4) must be
+// rejected for a bad cookie or a missing ticket. NotFound is only valid for the no-right IMPORT and no-version
+// READY predicates below.
 bool refused_stale(int r, uint32_t status) {
-    return r == PHX_SS_C_REFUSED && (status == kPhxStatusStaleHandle || status == kPhxStatusNotFound);
+    return r == PHX_SS_C_REFUSED && status == kPhxStatusStaleHandle;
 }
 bool refused_not_found(int r, uint32_t status) {
     return r == PHX_SS_C_REFUSED && status == kPhxStatusNotFound;
@@ -119,13 +122,10 @@ uint64_t now_ms() {
 }
 
 // The whole process, including any synchronous Metal/IOKit call that never returns, is bounded by this. The
-// handler only calls async-signal-safe write/_exit.
+// handler does NO output: a blocked or full stderr pipe must not defeat the deadline. Exit code 3 alone reports it.
 constexpr unsigned kOverallSec = 180;
 
 void on_overall_deadline(int) {
-    const char msg[] = "\nphx_surface_accept: overall deadline exceeded (exit 3)\n";
-    const ssize_t ignored = write(2, msg, sizeof(msg) - 1);
-    (void)ignored;
     _exit(3);
 }
 
@@ -653,10 +653,16 @@ bool gpu_clear(id<MTLCommandQueue> queue, id<MTLTexture> texture, const Pattern 
     return true;
 }
 
+// Pure exit decision, so the offline guards can prove that a recorded failure (including a wire-NotFound refusal
+// where StaleHandle was required) can never be reported as 20.
+int exit_for(int failures, bool fenceEstablished) {
+    if (failures) return 1;
+    return fenceEstablished ? 0 : 20;
+}
+
 int summary_exit(bool fenceEstablished) {
     printf("phx_surface_accept: %d passed, %d failed, %d skipped\n", gPass, gFail, gSkip);
-    if (gFail) return 1;
-    return fenceEstablished ? 0 : 20;
+    return exit_for(gFail, fenceEstablished);
 }
 
 // ---- live workload ----------------------------------------------------------------------------------------------
@@ -898,6 +904,12 @@ int self_check_logic() {
           "foreign-cookie refusal accepts StaleHandle");
     check(!refused_stale(PHX_SS_C_REFUSED, kPhxStatusUnsupported),
           "foreign-cookie refusal rejects gate-off Unsupported");
+    check(!refused_stale(PHX_SS_C_REFUSED, kPhxStatusNotFound),
+          "StaleHandle refusal rejects wire NotFound (the raw phx::Status has no IOReturn alias)");
+    check(exit_for(1, false) == 1,
+          "a recorded StaleHandle mismatch (wire NotFound) exits 1, never 20");
+    check(exit_for(0, false) == 20 && exit_for(0, true) == 0,
+          "exit 20/0 remain reachable only with zero failed checks");
     check(refused_bad_geometry(PHX_SS_C_REFUSED, kPhxStatusBadArgument),
           "geometry-negative accepts BadArgument");
     check(!refused_bad_geometry(PHX_SS_C_IO_ERROR, kPhxStatusBadArgument),

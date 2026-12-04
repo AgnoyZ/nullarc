@@ -432,8 +432,16 @@ No live change. Packages, hashes, verify-only and drills only.
    control refused for the wrong reason (I/O, gate-off or unexpected Ok), a
    Metal/Mach/pipe/child timeout, any consumer check failure, or an ARM accepted
    without a submit. Exit 3 is the 180 s process-wide deadline expiring in a
-   synchronous Metal/IOKit call. A missing gate or a timeout can never yield 20.
-   CPU or Metal bytes alone can never turn the fence leg green.
+   synchronous Metal/IOKit call; its handler writes nothing, so a full stderr
+   pipe cannot defeat the deadline. A missing gate or a timeout can never yield
+   20. CPU or Metal bytes alone can never turn the fence leg green.
+
+   Refusal codes are exact. `PhxSurfaceShare.cpp` writes the raw `phx::Status`
+   into the selector-23 struct, so the IOReturn-style "StaleHandle maps to
+   NotFound" alias does not apply: a bad-cookie IMPORT and a no-ticket ARM must
+   both answer `StaleHandle` (5), while `NotFound` (4) is accepted only for the
+   no-right IMPORT and the no-version READY. A wire `NotFound` where
+   `StaleHandle` is required is a failed check and cannot produce exit 20.
 
    Cleanup and bounds: only a positive pid this process itself forked is waited
    on or signalled, so a failed fork (`pid < 0`) never reaches `waitpid(-1)`

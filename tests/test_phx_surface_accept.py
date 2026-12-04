@@ -34,6 +34,8 @@ REQUIRED = [
     "start_consumer times out and reaps a child that never names its Mach service",
     "EPIPE on a closed pipe still allows the child to be reaped",
     "a failed first GPU frame withholds the surface handoff",
+    "StaleHandle refusal rejects wire NotFound",
+    "a recorded StaleHandle mismatch (wire NotFound) exits 1, never 20",
 ]
 
 

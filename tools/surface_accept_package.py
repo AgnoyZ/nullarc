@@ -108,7 +108,10 @@ def retained_controls():
                 "build/phx30/manifest.json",
                 "build/surface-accept-3ac034bd/phx_surface_accept",
                 "build/surface-accept-3ac034bd/manifest.json",
-                "build/surface-accept-3ac034bd/FROZEN.sha256"):
+                "build/surface-accept-3ac034bd/FROZEN.sha256",
+                "build/surface-accept-65511021/phx_surface_accept",
+                "build/surface-accept-65511021/manifest.json",
+                "build/surface-accept-65511021/FROZEN.sha256"):
         path = ROOT / rel
         if path.is_file():
             controls[rel] = sha(path)
@@ -170,7 +173,8 @@ EXIT CODES
   20  both ends' authorization (EXPORT plus IMPORT on the real ids/cookies) and the pixel phases are proven, and
       the ONLY missing observation is the same-connection real RADV/N48N ticket (ARM refused StaleHandle)
   2   usage/argument error
-  3   the process-wide deadline (180 s, SIGALRM) expired, e.g. a synchronous Metal/IOKit call never returned
+  3   the process-wide deadline (180 s, SIGALRM) expired, e.g. a synchronous Metal/IOKit call never returned.
+      The handler writes nothing (a full stderr pipe cannot defeat it); exit 3 alone reports it
 
 CLEANUP AND BOUNDS
   * Only a positive pid this process itself forked is waited on or signalled. A failed fork (pid < 0) never
@@ -183,6 +187,9 @@ CLEANUP AND BOUNDS
     sent and the consumer is stopped.
   * Every Metal completion, mach_msg, pipe read and child wait is bounded by 10 s; the whole process by 180 s.
     A timeout is exit 1 (or the outer 180 s deadline exits 3), never an implicit pass.
+  * StaleHandle is matched exactly (5): PhxSurfaceShare.cpp writes the raw phx::Status, so a wire NotFound (4)
+    is rejected for a bad cookie or a missing ticket. NotFound is accepted only for the no-right IMPORT and the
+    no-version READY.
 
 FALSE-PASS AND TIMEOUT PATHS (checked, never silently passed)
   * Missing SURFSHARE is exit 1, not a SKIP and never 20.
@@ -263,11 +270,13 @@ def build():
                            "20": "both ends' authorization and pixel phases proven; the only missing observation "
                                  "is the same-connection real RADV/N48N submit ticket",
                            "2": "usage/argument error",
-                           "3": "the 180 s process-wide deadline expired in a synchronous Metal/IOKit call"},
+                           "3": "the 180 s process-wide deadline expired in a synchronous Metal/IOKit call; its "
+                                "handler writes nothing, so a full stderr pipe cannot defeat it"},
             "timeouts": "Metal completion, mach_msg send/receive, pipe reads and child waits are bounded by 10 s; "
-                        "the whole process by 180 s (SIGALRM, exit 3). Only a positive pid this process forked is "
-                        "ever waited on or signalled; the consumer handshake read is bounded; SIGPIPE is ignored "
-                        "so EPIPE still reaps; a failed first GPU frame withholds the surface",
+                        "the whole process by 180 s (SIGALRM, exit 3, no output in the handler). Only a positive "
+                        "pid this process forked is ever waited on or signalled; the consumer handshake read is "
+                        "bounded; SIGPIPE is ignored so EPIPE still reaps; a failed first GPU frame withholds the "
+                        "surface",
         },
         "establishes": [
             "two independent PIDs (producer and exec'd consumer)",
@@ -277,7 +286,8 @@ def build():
             "a no-right negative control, plus a real-target-id + real-cookie selector-23 negative that must be "
             "refused NotFound (only the IOSurface right missing)",
             "real selector-23 EXPORT/IMPORT (grant retained through both readbacks), a geometry-negative EXPORT "
-            "(BadArgument) and a held-object/bad-cookie IMPORT refusal (StaleHandle)",
+            "(BadArgument) and a held-object/bad-cookie IMPORT refusal (exact StaleHandle 5; wire NotFound 4 is "
+            "rejected, and the exit decision proves such a mismatch cannot yield 20)",
             "cleanup bounds: a failed fork never waits on or signals a non-positive pid, only the started child "
             "is cleaned up, the consumer handshake read is bounded, EPIPE still reaps, and a failed first GPU "
             "frame withholds the surface",
