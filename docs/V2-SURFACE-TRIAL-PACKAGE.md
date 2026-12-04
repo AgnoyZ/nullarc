@@ -1,12 +1,15 @@
-# v2 shared-surface userspace pair: trial package and rollback baseline
+# v2 shared-surface trial package, kernel companions and recovery
 
-This note fixes the NVMTL plugin and the paired Mesa RADV dylib as complete,
-reproducible pairs, so a trial never mixes a plugin from one commit with a
-dylib from another. The machine-readable form is written by
-`tools/surface_pair_package.py` to `build/surface-pair/manifest.json`
-(read back with `--verify-only`).
+This note fixes the selector-23 NVMTL/Mesa userspace pair, the matching
+PhxBringup/PhxAccel kernel companions, and the only supported way to stage and
+recover them. The machine-readable form is
+`build/surface-pair/manifest.json`, re-read with
+`python3 tools/surface_pair_package.py --verify-only`; the stage/recover tool
+is `trial-stage.sh` + `trial_stage.py`, exercised by `make test-surface-pair`
+(`tests/test_surface_trial_stage.py`) in isolated temporary roots.
 
-Nothing here is installed, loaded, rebooted or changed on the live system.
+Nothing in this pass installed, loaded, rebooted, signed a live file, wrote
+EFI/AuxKC/NVRAM/sysctl, touched WindowServer or ran a GPU workload.
 
 ## Pairs
 
@@ -21,96 +24,239 @@ The earlier receipt paired e826c41's NVMTL `0daad8d0` with the 973673e Mesa
 `2cb548dd`; `99371297` is the provider-only dylib of 973673e, whose plugin is
 `4b537075`. The rollback for this trial is the complete e826c41 pair.
 
-Both sides were rebuilt from pinned sources this pass and their hashes checked;
-the Mesa rebuild is deterministic in both directions (0009 state -> `2cb548dd`,
-0010 state -> `28d588c8`).
+The Mesa baseline archive SHA-256 is
+`b66b7e4b8a5a6a9049e0266209f6f719895777932f2cbcd5eeb7bcbbfd47767d`. The 19
+external patches were recovered from the surviving published source archive
+(`.../nullarc-radv-8ba13b55bc7b/SOURCE/patches`) after the temporary candidate
+tree was removed by a host restart; the package freezes their exact hashes, so
+the inputs no longer depend on that temporary tree. The three repo patches are
+`0008`, `0009`, `0010`; `0010` is pinned by
+`tests/test_mesa_nominate_patch.py` (SHA-256
+`3027350015eaf97062afc61982036714e37d219767e8bd574fcb5279bc8ae8d3`).
 
-## Build inputs and patch order
+## Kernel companions (pinned, built offline from this tree)
 
-- Mesa baseline archive SHA-256 `b66b7e4b8a5a6a9049e0266209f6f719895777932f2cbcd5eeb7bcbbfd47767d`.
-- Candidate Mesa patches 01..19 (Cobalt64 0001-0009, radv-phoenix 0001-0007,
-  downstream 0001-0003), then the repo patches:
-  - `0008-radv-darwin-surface-share-provider.patch`
-  - `0009-radv-darwin-nominate-canonical-bo.patch`
-  - `0010-radv-darwin-token-nominate-result.patch` (token-keyed nomination,
-    import result, bounds check, live-connection check)
-- Per-file patch hashes are in `build/surface-pair/manifest.json`.
-- NVMTL: `src/nmplugin/build.sh` at each commit with
-  `~/gpu/Vulkan-Headers/include`; bundle is Mach-O x86_64.
-- Mesa toolchain: Meson 1.9.1, Ninja 1.13.0, glslang 16.5.0; the build tree
-  and its logs live under `build/mesa-surfshare-verify/round2/`.
-- `0010` applies with `patch -p1` on the 0009 tree and reproduces its seven
-  files byte-for-byte; its provenance is pinned by
-  `tests/test_mesa_nominate_patch.py`.
+Built from kernel commit `5c19f41` with MacKernelSDK commit
+`3f750085caa17ec3a7880f11c11bf4f48cd6a164`; both kexts pass
+`codesign --verify --deep --strict` and are byte-identical to the existing
+build36 candidate pins.
 
-## Nomination consumes only the authorizing connection
+| kext | executable SHA-256 | UUID | identifier | ABI / switch |
+|---|---|---|---|---|
+| PhxBringup | `6fe4192311a5b58810b6449f893dde9aa3751ca8b8f3a6ea4f6e43f160b439d9` | `74942C6A-2DB9-35AD-88B1-A9D2A13D9AB1` | `org.drip.PhxBringup` | build 36 stage `V2`, ABI 1.12 (`0xC0001`), selector 23, `debug.phx_surfshare` default 0 |
+| PhxAccel | `9fc92152a40c21a29ef240a4f40a260c07f01f491127d1642af647697a9d1f6d` | `8632A2AB-2500-3241-876B-F95D46515B15` | `com.luuumi.PhxAccel` | `debug.phxfb_zerocopy` default 0 (0 returns HOME and uses the CPU copy path) |
 
-Before `acd_create_bo_from_user_mem` wraps a nominated handle it now compares
-the nomination's claimed connection with the process's live kext connection
-(`acd_surf_share_current_connection`, acquire/release). A nomination from a
-closed or replaced connection reports `wrapped = 0` and falls back to an
-ordinary Host BO; the plugin then owns nothing. `tests/test_mesa_nominate.cpp`
-pins the wrong-connection fallback and the matching-connection wrap, and the
-provider test pins that a grant from a dead registration never touches the
-replacement selector.
+The package ships both kext bundles under `kernel/` with every file hash in the
+manifest, but the userspace stage tool does **not** install them. A kernel
+change goes through the EFI/AuxKC path with a full EFI backup and a reboot,
+which is outside this package and this pass.
 
-## Switches
+## What the live machine actually shows (read-only, 2026-12-04)
 
-| switch | default | effect |
-|---|---|---|
-| `NVMTL_PHX_SURFSHARE` (env or `nvrm610.conf`) | unset | 1 runs the nominated host import; unset keeps the copy/mark path |
-| `debug.phx_surfshare` | 0 | kernel selector-23 mutating ops stay off |
-| `debug.phxfb_zerocopy` | 0 | DCN direct scan stays off |
-| `debug.phxfb_hwcursor` | 0 | hardware cursor stays off |
+The identities recorded in `AGENTS.md` are stale for this machine. The
+read-only observation in `manifest.json.live_observation` records:
 
-Kernel ABI, provider ABI v2, EFI, AuxKC, NVRAM, sysctls and WindowServer are
-not changed by this package.
+- loaded `org.drip.PhxBringup` reports `phx-build = 36`, `phx-stage = "V2"`,
+  `phx-startup = 1`, but its kext UUID is not the built candidate's UUID, so it
+  is **not** byte-identical to the pinned PhxBringup above;
+- `/Library/Extensions/PhxAccel.kext` is `c34ea49f...` / UUID `BCDEB5BD...`,
+  not the pinned candidate, and it is not loaded;
+- the live NVMTL executable is `1a665964...` / UUID `178F1914...` and the live
+  Mesa dylib is `98271076...` / UUID `4E22A5B0...`; neither matches the
+  AGENTS.md UUIDs nor any packaged pair, and the live dylib does not export the
+  provider symbols, so the live path is copy-present;
+- `debug.phx_surfshare`, `debug.phxfb_zerocopy` and `debug.phxfb_hwcursor` are
+  unknown OIDs until the lazy sysctl table/user client and PhxAccel exist; no
+  live switch value is claimed.
 
-## Verification this pass (offline)
+Consequences: the stage tool proves a live target structurally (bundle
+identifier/executable/valid live signature, dylib Mach-O/install
+name/signature, conf regular file, hard-link set) and freezes its actual bytes
+rather than pinning a stale UUID. A kernel gate cannot be enabled from the
+userspace stage alone, and the zero-copy phase additionally needs the pinned
+PhxAccel loaded.
 
-- `make test`: RC=0 (log `build/receipt-verify/make-test-6a9d.log`).
-- Publish-direction tests under watchdogs: `test_phx_surf_provider`,
-  `test_surf_share_publish`, `test_nvmtl_publish` pass
-  (`build/receipt-verify/publish-directed-6a9d.log`).
-- `make test-core`: 21 tests pass under ASan+UBSan
-  (`build/receipt-verify/test-core-6a9d.log`).
-- `tests/test_mesa_nominate_patch.py` and `build36_surface_package.py
-  --verify-only` pass.
-- No GPU workload, install, load, reboot, EFI/AuxKC/NVRAM/WindowServer or
-  sysctl change.
+## Stage/recover safety design
 
-## Trial checklist (real machine; evidence vs pending)
+`trial-stage.sh` runs `trial_stage.py`; the old in-place `cp`, `mv` of the
+config, `rm -rf` bundle replacement and swallowed `codesign` errors are gone.
+
+- **Preflight before any write.** Resolve the real bundle behind the
+  `/Library/GPUBundles` symlink; dedupe aliases by real path and inode; require
+  `com.nullmoth.NVMTLDriver`/`NVMTLDriver`, a Mach-O executable and a valid
+  live deep signature; require a Mach-O dylib whose install name is
+  `libvulkan_radeon.dylib` and whose live signature verifies; require the conf
+  to be a regular file and require every hard-link name of each selected conf
+  to be selected (an in-place rewrite would otherwise modify an unfrozen
+  name); probe every target directory for writability and open the conf
+  writable without writing; refuse if any of this cannot be shown. A partially selected binary hard-link set is refused (it would
+  leave the unselected name on the old inode). The live dylib carries a hidden
+  `.libvulkan_radeon.dylib.link.N` sibling from an earlier atomic install; that
+  name is not a load path, so it is counted and left on its original inode, while
+  any visible extra hard-link name still refuses.
+- **Freeze before any write.** A private `0700` backup holds every target's
+  bytes, mode, owner, flags, times and xattrs, plus the original conf bytes and
+  the expected new conf bytes. The backup reads back and is verified before the
+  first live write; `state.json` is written before the first write.
+- **Sign in isolation, verify, re-hash.** The live bundle is copied whole to
+  the backup's staging directory, only its executable is replaced with the
+  packaged candidate, and the copy is signed there
+  (`codesign --force --sign - --identifier com.nullmoth.NVMTLDriver`) and
+  checked with `codesign --verify --deep --strict`. The staged file set may
+  differ from live only in `Contents/MacOS/NVMTLDriver` and, if it changes,
+  `Contents/_CodeSignature/CodeResources` (the main executable is sealed by its
+  embedded CodeDirectory, so CodeResources is usually unchanged). Info.plist
+  and nested libraries must stay byte-identical. The Mesa dylib is signed and
+  verified in the same directory.
+- **Atomic single-file replacement only.** Each live binary is replaced by a
+  new file created in its own directory, metadata applied, fsynced, re-hashed
+  and `os.replace`d over the target (the verified
+  `tools/vcn_uma_power_trial.py` flow). Before each replacement the target's
+  current hash must still be the frozen original (or, during rollback, the
+  expected staged hash); an unexpected change refuses rather than overwriting
+  it. The bundle keeps its directory, Info.plist and nested libraries. The conf
+  is the one in-place write (`ftruncate` + write + fsync) so its inode and both
+  hard links survive; before writing, its inode and complete link set must
+  still match the frozen values, and the original bytes are restored through
+  the same inode.
+- **Failure is a rollback, not a half-install.** Every target is recorded before
+  any of its paths is touched (so a two-path dylib that fails on the second name
+  is still restored on both), and every written target is restored in reverse
+  order from the frozen backups with the original hashes verified, ending
+  `rolled-back` or `rollback-incomplete` with the exact targets. `--both` has
+  the same guarantee: everything is preflighted and frozen before the first
+  location is touched.
+- **Recovery refuses a bad backup or a changed target.** `recover` verifies
+  every backup hash and every binary's current hash, and the conf's inode and
+  link set, before writing; a missing/corrupt backup or a replaced target
+  refuses the whole recovery and leaves the live files untouched. On success it
+  restores the frozen bytes/metadata, verifies every original hash, and checks
+  the conf inode.
+
+`status` is read-only and reports the candidate pins, live hashes and (outside
+the offline test root) the two kernel gate values when the OIDs exist.
+
+## Offline drills (all pass)
+
+`tests/test_surface_trial_stage.py` runs the generated wrapper in temporary
+`build/phx-surface-drill-*` roots, never a system directory:
+
+1. stage -> recover round trip with the real candidate hashes;
+2. both `nvrm610.conf` names keep one inode and both dylib names get identical
+   content;
+3. a partial selection of a hard-linked dylib is refused before writing;
+4. a partial selection of the in-place conf is refused even when the dylib
+   names are independent, so no unfrozen hard-link name can be modified;
+5. a bad staged signature refuses before any live write;
+6. a corrupted backup refuses the whole recovery and leaves the staged files;
+7. a live file changed by another process refuses recovery and is not
+   overwritten;
+8. a replaced conf inode (or a changed conf link set) refuses recovery, so the
+   tool never writes the frozen bytes through a file it no longer owns;
+9. a failure after replacing one path of the two-path dylib records the target
+   before the write and restores both names, leaving no split hard-link state;
+10. a failure on the next target rolls the previous one back, conf inode intact;
+11. a wrong live bundle identifier refuses;
+12. an unwritable target directory refuses;
+13. a hidden `.libvulkan_radeon.dylib.link.N` sibling is allowed and keeps the
+    original live bytes while the load path is staged and recovered;
+14. any other extra hard-link name (including an unexpected hidden one) refuses
+    before writing;
+15. `status` reports the manifest pins and live hashes without writing.
+
+Result this pass: 15/15 PASS; `trial-stage.sh` also passes `sh -n`, and
+`--verify-only` re-hashes all 37 packaged files and 22 patches, re-verifies
+both kext signatures and re-compiles the stage program.
+
+## Phased trial (all switches default off; none executed here)
+
+Sysctl writes are runtime only and need separate owner authorization; a reboot
+returns the source defaults (0). The stage tool never writes a sysctl.
+
+### Phase 0 — offline (this pass)
+
+No live change. Packages, hashes, verify-only and drills only.
+
+### Phase 1 — shared surfaces only
+
+1. Confirm the loaded PhxBringup is v2 build 36 with selector 23. The live
+   binary is not byte-identical to the pinned candidate, so either (a) the
+   owner accepts the live v2 build after a supervised read-only HELLO shows
+   `debug.phx_surfshare` appears and reads 0, or (b) stage the pinned
+   PhxBringup through the EFI/AuxKC path with a full EFI backup and reboot
+   (separate authorization).
+2. Stage userspace (root, explicit authorization):
+   `sudo build/surface-pair/trial-stage.sh stage --both --backup /Users/Shared/gpu/backup/surface-pair-<stamp>`.
+   The tool freezes first and writes only on a complete preflight. If the
+   application is launched with `NVMTL_PHX_SURFSHARE=1` in its own environment,
+   the conf line can be omitted instead; the packaged stage currently adds it.
+3. Enable only the share gate: `sudo sysctl -w debug.phx_surfshare=1`;
+   read back `sysctl -n debug.phx_surfshare` = 1. Keep
+   `debug.phxfb_zerocopy=0`.
+4. Relaunch the application. Accept only when a real GPU write on one shared
+   backing is read back pixel-exact by a second process, the plugin reports the
+   nominated import as wrapped, and there are no GPU/UMA faults. Record the
+   evidence.
+
+### Phase 2 — internal-display zero-copy (separate, after phase 1)
+
+Requires the pinned PhxAccel candidate loaded. The currently installed
+`c34ea49f` bundle is not that candidate and is not loaded, so this phase first
+needs an authorized EFI/AuxKC stage and reboot (full EFI backup); it cannot run
+from the userspace package alone.
+
+1. Enable only the direct-scan gate: `sudo sysctl -w debug.phxfb_zerocopy=1`;
+   read back = 1. Keep `debug.phx_surfshare=1`.
+2. Same-load acceptance: head 0 latch counters rise, `phxfb_zc_*` counters show
+   direct-scan presentation with no new faults/fallbacks, and CPU scanout copy
+   count/time for the direct-scan window are zero. Confirm the HOME/internal
+   panel picture is normal and pixel-correct before proceeding.
+
+### Phase 3 — disable and restore copy-present
+
+1. `sudo build/surface-pair/trial-stage.sh recover --backup <the same backup>`:
+   restores the frozen bytes/metadata (conf inode preserved) and removes the
+   `NVMTL_PHX_SURFSHARE` line.
+2. `sudo sysctl -w debug.phxfb_zerocopy=0`; `sudo sysctl -w debug.phx_surfshare=0`.
+3. Relaunch the application (WindowServer separately where applicable).
+   Accept when the live hashes equal the frozen originals, the conf inode is
+   unchanged, the picture is normal and the CPU copy path is visible again.
+
+## Real-machine checklist (existing evidence vs pending)
 
 1. **Two-process pixel readback.** Existing: `tools/phx_surface_xfer_probe.c`
    8/8 proves OS IOSurface authority across processes; `test_surface_binding`
    pins the CPU grant rules. Pending: a real GPU write on one shared backing
    read back pixel-exact by a second process.
 2. **Same-load head 0 latch and CPU scanout copy count/time.** Existing:
-   offline latch/fence and DCN handoff unit tests; counter names documented in
-   `docs/BUILD36-DCN-ZC.md`. Pending: hardware A/B where `phxfb_zc_presented`
-   and head 0 latch counters rise while CPU scanout copies/time for the
-   direct-scan window are zero.
+   offline latch/fence and DCN handoff unit tests; counter names in
+   `docs/BUILD36-DCN-ZC.md`. Pending: the hardware A/B in phase 2.
 3. **P0 drop classification.** Existing: the NullMoth P0 drop rule is
    documented and unit-tested offline. Pending: no new P0 drops during the A/B
    window.
-4. **Copy-present after disable.** Existing: the stage script removes the knob
-   and restores byte-identical backups; the kernel gates default to 0.
-   Pending: after relaunch the picture is normal and the CPU copy path is
-   visibly restored.
+4. **Copy-present after disable.** Existing: the stage tool's in-place conf
+   rewrite and the drills prove byte-identical restoration with the inode kept;
+   the kernel gates default 0. Pending: phase 3 on hardware.
 
-## Staging and recovery
+## Rollback outside a staged trial
 
-`build/surface-pair/trial-stage.sh` (root; not run by the package) supports
-`status`, `stage` and `recover` for `--gpubundles`, `--phxgpu` or `--both`.
-`stage` backs up the installed bundle, dylib and conf, installs the candidate
-pair, and adds `NVMTL_PHX_SURFSHARE=1`; `recover` restores those backups and
-removes the knob.
+The stage-time backup is the recovery source for the exact live bytes; do not
+substitute a packaged pair for it. If that backup is lost, the complete
+e826c41 pair is the closest reproducible userspace rollback, but it is not the
+live identity observed on this machine. Kernel changes are reverted only
+through the EFI/AuxKC path and its full EFI backup. No EFI, AuxKC, NVRAM or
+boot-set change is part of the userspace package.
 
-Live copy-present recovery path: the production plugin keeps copy-present
-whenever `NVMTL_PHX_SURFSHARE` is unset (the default). The live NVMTL bundle
-(UUID `D41A9465-5446-3156-916C-C7CC41994EE5`) is not shipped in this package;
-the stage-time backup is its recovery source. After `recover`, relaunch the
-application (and WindowServer separately) before accepting copy-present.
+## Missing offline pieces (stated, not silently skipped)
 
-Rollback outside a trial: install the complete e826c41 pair above; do not mix
-it with candidate files. No EFI or boot-set change is involved.
+1. The live PhxBringup binary is loaded from the boot collection/EFI, which is
+   not mounted; only its kextstat UUID and ioreg build/stage are observable, so
+   its bytes and selector-23 ABI cannot be verified offline.
+2. The installed PhxAccel is not the pinned candidate and is not loaded, so the
+   zero-copy phase needs an authorized EFI/AuxKC stage and reboot before it can
+   run.
+3. `debug.phx_surfshare` and `debug.phxfb_zerocopy` are unreadable until the
+   lazy sysctl table/client and PhxAccel exist; this pass records them as
+   unknown rather than claiming a value.
+4. The real-machine stage/recover, pixel readback, latch/copy-counter A/B and
+   P0 classification are not run in this offline pass.
