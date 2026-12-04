@@ -100,7 +100,8 @@ struct HomeSnapshot {
     uint32_t teardown;      // bit0 contexts cleared, bit1 aperture restored
     uint32_t homeObserved;  // 1 only when programmed+earliest+vmid+status+format all agreed
     uint32_t provenLatch;   // 1 when HOME was observed, even if teardown is unfinished
-    uint32_t terminal;      // 1 only for DisableComplete, or Unarmed with the gate off
+    uint32_t terminal;      // 1 only for DisableComplete, or a repeated explicit disable
+                            // re-verifying the retained HOME with completed teardown
     uint32_t reserved;
 };
 static_assert(sizeof(HomeSnapshot) == 48, "PhxHomeSnapshot is a 48-byte read-only sysctl payload");

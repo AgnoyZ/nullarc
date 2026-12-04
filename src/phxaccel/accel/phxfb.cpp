@@ -1298,10 +1298,14 @@ class PhxAMDFB : public IOFramebuffer {
         fZcArmed = false;
         fZcHomeAddr = 0;
         // Retaining the HOME address is what lets a repeated explicit disable
-        // re-read the latch instead of borrowing stale evidence.  It is cleared
-        // by every re-enable/reset/power transition.
-        fZcRetainedHomeAddr = expectedAddress;
-        fZcRetainedHomeFmt = expectedFormat;
+        // re-read the latch instead of borrowing stale evidence.  Only the
+        // explicit request may create that retained proof: a sleep, fault,
+        // refusal or stop HOME must not answer a later disable request.  It is
+        // cleared by every re-enable/reset/power transition.
+        if (explicitRequest != 0) {
+            fZcRetainedHomeAddr = expectedAddress;
+            fZcRetainedHomeFmt = expectedFormat;
+        }
         publish(confirmed, flipIssued, true, true, true, false);
         return kIOReturnSuccess;
     }
