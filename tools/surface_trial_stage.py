@@ -695,6 +695,11 @@ def write_in_place(path, data, expected_sha, meta, test=False):
     crash_bytes = 0
     if test and os.environ.get("PHX_TRIAL_CRASH_CONF_BYTES") is not None:
         crash_bytes = int(os.environ["PHX_TRIAL_CRASH_CONF_BYTES"])
+    if test and os.environ.get("PHX_TRIAL_CRASH_BEFORE_CONF_WRITE") is not None:
+        # A crash after the durable record but before the truncate leaves the
+        # earlier attempt's fragment in place; recovery must still admit it
+        # through the record's bounded history.
+        os._exit(137)
     fd = os.open(str(path), os.O_WRONLY | os.O_NOFOLLOW)
     try:
         os.ftruncate(fd, 0)
@@ -797,6 +802,19 @@ def read_state(backup_dir):
         raise Refused("state-invalid", str(exc))
 
 
+CONF_PAYLOAD = {"install": "staged", "restore": "backup"}
+MAX_CONF_HISTORY = 4
+
+
+def conf_endpoints(target, operation):
+    """The only (before, after) pair a conf operation may legitimately use."""
+    if operation == "install":
+        return target["orig_sha256"], target["new_sha256"]
+    if operation == "restore":
+        return target.get("post_sha256"), target["orig_sha256"]
+    return None
+
+
 def begin_progress(backup_dir, state, target, operation, before_sha, after_sha):
     """Durably record an in-place write before it starts.
 
@@ -805,10 +823,32 @@ def begin_progress(backup_dir, state, target, operation, before_sha, after_sha):
     in-place write may legitimately pass through.  Records are per target, so
     one interrupted write never hides or licenses another target.  Without a
     matching record, a third hash is unrelated drift and recovery refuses.
+
+    A previous unfinished record is carried as bounded history.  A crash can
+    land after this new record is durable but before the in-place file is
+    truncated, leaving the earlier attempt's proven fragment in place.  Each
+    history entry is still validated exactly like the newest one (operation,
+    endpoint identity and a verified payload prefix), so history never becomes
+    a broad "any hash" override.
     """
-    state.setdefault("progress", {})[target["id"]] = {
+    progress = state.setdefault("progress", {})
+    prior = progress.get(target["id"])
+    history = []
+    if isinstance(prior, dict) and prior.get("phase") == "begin":
+        for item in prior.get("history") or []:
+            if isinstance(item, dict):
+                history.append(dict(item))
+        history.append({"operation": prior.get("operation"), "before": prior.get("before"),
+                        "after": prior.get("after")})
+    unique = []
+    for item in history:
+        key = (item.get("operation"), item.get("before"), item.get("after"))
+        if key not in [(u.get("operation"), u.get("before"), u.get("after")) for u in unique]:
+            unique.append(item)
+    progress[target["id"]] = {
         "operation": operation, "phase": "begin", "before": before_sha,
-        "after": after_sha, "started": int(time.time())}
+        "after": after_sha, "started": int(time.time()),
+        "history": unique[-MAX_CONF_HISTORY:]}
     write_state(backup_dir, state)
 
 
@@ -818,12 +858,71 @@ def clear_progress(state, target):
     state["progress"] = progress
 
 
-def interrupted_conf_write(state, target):
+def conf_payload_bytes(backup_dir, target, operation, endpoint):
+    """Return the verified intended bytes for this operation, or None.
+
+    The payload must exist, hash to the record's endpoint, and (for an
+    install) still be exactly the knob-on transform of the frozen original
+    backup.  That ties the bytes a fragment is compared against to both the
+    journal and the verified backup, not merely to a hash the record names.
+    """
+    relative = CONF_PAYLOAD.get(operation)
+    if not relative:
+        return None
+    path = backup_dir / target[relative]
+    if not path.is_file():
+        return None
+    data = read_bytes(path)
+    if hashlib.sha256(data).hexdigest() != endpoint:
+        return None
+    if operation == "install":
+        original_path = backup_dir / target["backup"]
+        if not original_path.is_file():
+            return None
+        original = read_bytes(original_path)
+        if hashlib.sha256(original).hexdigest() != target["orig_sha256"]:
+            return None
+        if data != knob_on(original):
+            return None
+    return data
+
+
+def conf_record_admits(backup_dir, target, record, current):
+    """Prove ``current`` can be a partial truncate-then-write of this record.
+
+    Admission is an exact byte prefix (including empty) of the verified
+    intended payload, and the record's operation and endpoints must be the
+    ones this target can actually pass through.  A foreign edit after an
+    interrupted write is not a prefix and refuses; it is never licensed by the
+    mere existence of a begin record.
+    """
+    if not isinstance(record, dict):
+        return False
+    operation = record.get("operation")
+    endpoints = conf_endpoints(target, operation)
+    if endpoints is None:
+        return False
+    before, after = endpoints
+    if not before or not after:
+        return False
+    if record.get("before") != before or record.get("after") != after:
+        return False
+    payload = conf_payload_bytes(backup_dir, target, operation, after)
+    if payload is None:
+        return False
+    return len(current) <= len(payload) and payload[:len(current)] == current
+
+
+def interrupted_conf_write(backup_dir, state, target, current):
     progress = (state.get("progress") or {}).get(target["id"]) or {}
     if progress.get("phase") != "begin":
         return False
-    accepted = {target["orig_sha256"], target.get("post_sha256")}
-    return progress.get("before") in accepted and progress.get("after") in accepted
+    records = [{"operation": progress.get("operation"), "before": progress.get("before"),
+                "after": progress.get("after")}]
+    for item in progress.get("history") or []:
+        if isinstance(item, dict):
+            records.append(item)
+    return any(conf_record_admits(backup_dir, target, record, current) for record in records)
 
 
 # ---- freeze --------------------------------------------------------------------------------------------------------
@@ -1128,6 +1227,9 @@ def rollback(backup_dir, state, written, test):
             if any(sha(entry["path"]) != target["orig_sha256"] for entry in target["paths"]):
                 raise Refused("rollback-hash-mismatch", target["id"])
             clear_progress(state, target)
+            # Same rule as recovery: a verified restore withdraws its begin
+            # record durably before the next target is written.
+            write_state(backup_dir, state)
         except Exception as exc:  # noqa: BLE001 - every failure must be reported
             errors.append({"target": target["id"], "error": str(exc)})
     state["status"] = "rolled-back" if not errors else "rollback-incomplete"
@@ -1227,9 +1329,18 @@ def preflight_recovery(backup_dir, state):
                 problems.append(str(exc))
                 continue
             for entry in target["paths"]:
-                current = sha(entry["path"])
+                current = read_bytes(entry["path"])
+                current_sha = hashlib.sha256(current).hexdigest()
                 accepted = {target["orig_sha256"], target.get("post_sha256")}
-                if current not in accepted and not interrupted_conf_write(state, target):
+                if current_sha in accepted:
+                    continue
+                # A third hash is admitted only when its exact bytes can still
+                # be a partial write of this target and this journal
+                # operation, proven against the verified payload.  Anything
+                # else -- including an operator edit appended to a genuine
+                # fragment -- is drift and refuses here, before any target is
+                # modified.
+                if not interrupted_conf_write(backup_dir, state, target, current):
                     problems.append("%s has an unexpected current hash" % entry["path"])
             continue
         for entry in target["paths"]:
@@ -1279,6 +1390,13 @@ def cmd_recover(root, test, backup_dir):
                 if any(sha(entry["path"]) != target["orig_sha256"] for entry in target["paths"]):
                     raise Refused("recovered-hash-mismatch", target["id"])
                 clear_progress(state, target)
+                # Persist the cleared permission for this target before the
+                # next one is touched: a crash here must not leave a durable
+                # begin record that would later license a third hash for a
+                # write already completed and verified.
+                write_state(backup_dir, state)
+                if test and os.environ.get("PHX_TRIAL_CRASH_AFTER_RESTORE") == target["id"]:
+                    os._exit(137)
             except Exception as exc:  # noqa: BLE001
                 errors.append({"target": target["id"], "error": str(exc)})
         state["status"] = "recovered" if not errors else "recover-incomplete"

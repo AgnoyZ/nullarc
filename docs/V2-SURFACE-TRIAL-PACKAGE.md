@@ -162,10 +162,24 @@ config, `rm -rf` bundle replacement and swallowed `codesign` errors are gone.
   and every target untouched. The only accepted third hash is the exact target
   whose durable per-target progress record (`operation`, `begin`, `before`,
   `after`) says an in-place write started and did not finish (a crash or power
-  loss); recovery is then bounded to restoring that target's frozen original
-  through its frozen inode. A missing/corrupt backup, a replaced target or a
-  foreign state refuses the whole recovery. On success it restores the frozen
-  bytes/metadata, verifies every original hash, and checks the conf inode.
+  loss), **and** whose current bytes are an exact prefix -- including empty --
+  of that operation's verified intended payload (`staged` bytes for install,
+  the frozen `backup` bytes for restore). The record's operation and endpoint
+  pair must also be the ones this target can actually pass through, and the
+  install payload must still equal the knob-on transform of the verified
+  original. An edit appended to a genuine fragment is not a prefix and
+  refuses; it is never licensed by the record's existence alone. An unfinished
+  record carried from an earlier attempt is kept as bounded history (at most
+  four entries) and each entry is re-proven the same way, which admits a
+  leftover earlier fragment after a crash between recording and truncating
+  without adding a broad override. Recovery then restores that target's frozen
+  original through its frozen inode. Once a restore is verified, its progress
+  record is cleared and `state.json` is fsynced before the next target, so a
+  later crash cannot leave stale permission for an already-completed write.
+  `rollback` follows the same rule. A missing/corrupt backup, a replaced
+  target or a foreign state refuses the whole recovery. On success it restores
+  the frozen bytes/metadata, verifies every original hash, and checks the conf
+  inode.
 
 Supported replacement semantics, stated exactly: the conf is the only target
 whose original inode is preserved. Every replaced binary (including each name
@@ -227,9 +241,9 @@ the offline test root) the two kernel gate values when the OIDs exist.
     (write log), not once per hard-link name;
 25. an abrupt crash after the first installed target leaves `status=staging`
     with a durable `written` list, and recover restores every original;
-26. an abrupt crash with a three-byte partial conf write leaves a durable
-    per-target progress record; recover accepts that bounded case and restores
-    the original bytes through the frozen inode;
+26. an abrupt crash with a partial conf write leaves a durable per-target
+    progress record; recover accepts the exact prefix and restores the
+    original bytes through the frozen inode;
 27. an unrelated config line appended after a successful stage makes recover
     refuse (`recovery-preflight-failed`) and preserves the edit and every
     binary; removing the edit and retrying recovers;
@@ -240,9 +254,24 @@ the offline test root) the two kernel gate values when the OIDs exist.
 30. a stale `st_dev` in the state (as after a reboot) is tolerated while the
     token and inode still identify the backup; recovery succeeds;
 31. recovery metadata copied into another backup directory is refused
-    (`backup-owner-mismatch`) without touching the live files.
+    (`backup-owner-mismatch`) without touching the live files;
+32. an edit appended to a genuine interrupted-install fragment refuses and
+    preserves the edit and the staged binaries; restoring the exact fragment
+    and retrying recovers;
+33. a progress record forged to the wrong operation/endpoint pair cannot
+    license a prefix and refuses; restoring the genuine record recovers;
+34. an interrupted restore leaves a prefix of the frozen original under the
+    same inode and a `restore` progress record, and the next recover restores
+    the original;
+35. repeated interruption: after an install fragment, a retry records a
+    restore but crashes before truncating; the carried install history proves
+    the leftover fragment and the next recover succeeds;
+36. after a verified restore clears its progress and `state.json` is fsynced,
+    a crashed recovery plus a later operator edit cannot be accepted through
+    stale permission (`recovery-preflight-failed`), with both conf links still
+    one inode.
 
-Result this pass: 31/31 PASS; `trial-stage.sh` also passes `sh -n`, and
+Result this pass: 36/36 PASS; `trial-stage.sh` also passes `sh -n`, and
 `--verify-only` re-hashes every packaged file and all 22 patches, re-verifies
 both kext signatures and re-compiles the stage program.
 
@@ -299,23 +328,56 @@ The order is part of the safety contract; do **not** run `recover` first.
    `zcDisableImmediate`/`zcHome(true)` but discards its `IOReturn`
    (`(void)fb->zcDisableImmediate()` in `phxfb_zerocopy_sysctl`), so a 0
    readback is **not** proof that HOME was confirmed.
-2. **Require confirmed HOME and normal copy-present before touching anything
-   else.** A pin is released (`phxfb_zc_lease_released`) only after a confirmed
-   HOME or a newer frame's confirmed latch; with the gate at 0 no newer frame
-   is programmed. Over a settle window (a few frames at the current refresh
-   rate), require:
-   - `debug.phxfb_zc_lease_acquired` stops rising;
-   - `debug.phxfb_zc_lease_acquired - debug.phxfb_zc_lease_released == 0`
-     (every pin returned through a confirmed HOME);
+2. **Require positive HOME evidence and normal copy-present before touching
+   anything else.** The counters cannot supply that proof by themselves:
+
+   - `debug.phxfb_zc_lease_acquired` counts pins that passed the page check;
+     `zcAcquireBackingLocked` releases a pin on a page mismatch *before*
+     incrementing it, and `zcReleasePin` increments
+     `debug.phxfb_zc_lease_released` on that successful release. A release can
+     therefore exist without a matching acquire. Absolute
+     `acquired == released` is unsound in both directions: page-mismatch
+     releases can make a clean HOME fail the equality, and a mismatch release
+     can cancel out an outstanding valid lease and make the equality pass with
+     a pin still held. Do not use it as a proof.
+   - `zcHomeLocked` calls `zcConfirmPresentedLocked()` on entry, so a release
+     observed just after the gate closes may belong to a prior in-flight frame,
+     not to the HOME transition. Define the window only after the counters have
+     settled: take a snapshot, wait at least two panel refresh intervals, take
+     a second snapshot, and require no new `phxfb_zc_flips` /
+     `phxfb_zc_presented` between them. Only deltas inside a settled window
+     mean anything.
+   - A rising `debug.phxfb_zc_lease_released` (with no new flips/presented)
+     proves that some pin was returned, not that the HUBP HOME address/VMID
+     latch was observed. `phxfb_zc_last_status` is the last flip status, and
+     `PhxDcnZeroCopyVmidsConsumed` records which VMIDs were used; neither
+     reports the HOME address or VMID latch. There is no read-only positive
+     HOME source in the current PhxAccel candidate.
    - `debug.phxfb_zc_present_unconfirmed` and
-     `debug.phxfb_zc_scaled_release_deferred` do not rise;
-   - no new `phxfb_zc_presented`/`phxfb_zc_flips` after the disable;
-   - the operator sees the normal internal-panel picture and the CPU
-     copy-present path is visible again (copy counts/time nonzero for the
-     window, per `docs/BUILD36-DCN-ZC.md`).
-   If any counter/OID is unavailable or the visual check cannot be made, stop
-   here: leave both gates and the staged userspace in place. Do not run
-   `recover` on a readback alone.
+     `debug.phxfb_zc_scaled_release_deferred` must not rise in the settled
+     window.
+
+   For the same head-0 workload, the real copy-present counters are
+   `debug.nvaccel_iop_src_surf` (frames sourced from the IOSurface; the
+   zero-copy flip path increments this without a copy), `debug.nvaccel_iop_src_res`
+   (frames sourced from the accelerator's own VRAM resource and CPU-copied)
+   and `debug.nvaccel_iop_copy_us_sum` (cumulative microseconds in the CPU copy
+   loop, one entry per copied frame). These are device-wide, not per-head;
+   `debug.nvaccel_iop_ok_h0` is head 0 and `_h1`..`_h4` are the other heads.
+   Keep heads 1-4 quiet (zero deltas) and require `src_surf`/`src_res` **and**
+   `copy_us_sum` to rise for head 0 with no new zero-copy flips; `src_surf`
+   alone includes flips and is not copy evidence.
+
+   If positive HOME evidence is unavailable, stop here and leave both gates
+   and the staged userspace in place: phase 3 stays gated. Do not run
+   `recover` on a 0 readback, a stable counter, or the equality alone. The
+   minimal diagnostic that would unblock it (PhxAccel only, not part of this
+   round's immutable candidate) is a read-only record of the last
+   `zcHomeLocked` result plus the HUBP VMID/address observed after
+   `zcWaitLatched(0, fZcHomeAddr, ...)`, e.g. `debug.phxfb_zc_home_ok`,
+   `debug.phxfb_zc_home_vmid`, `debug.phxfb_zc_home_addr_lo/hi` and a
+   monotonic `debug.phxfb_zc_home_latched`; that is a new pinned PhxAccel
+   build with its own UUID/SHA and trial plan, not this userspace package.
 3. **Close/drain shared surfaces.** Quit every application that exported or
    imported a shared surface and confirm no such process remains (an active
    client is the holder; `RELEASE`/`CANCEL` stay available while the gate is
@@ -355,8 +417,8 @@ to proceed when that evidence is absent.
    conf inode kept; `recover` refuses unrelated drift and recovers an
    interrupted write only through its durable progress record; the kernel gates
    default 0. Pending: phase 3 on hardware, in the order above (zero-copy gate
-   0, confirmed HOME and normal copy-present, sharing applications quit and
-   share gate 0, then `recover`, then relaunch).
+   0, positive HOME evidence and normal copy-present, sharing applications quit
+   and share gate 0, then `recover`, then relaunch).
 
 ## Rollback outside a staged trial
 
