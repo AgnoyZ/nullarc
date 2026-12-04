@@ -53,20 +53,37 @@ static void nvmtl_ss_log_once(const char *fmt, ...)
 struct nvmtl_ss_provider_v1 {
     uint32_t version;
     void *(*adopt_connection)(uint64_t connection, int *capable_out);
-    void (*clear_registration)(void);
+    void (*clear_registration)(uint64_t connection);
     /* The ticket and its exact producer-declared surface/plane/generation. */
     void (*note_submit)(uint64_t seq, uint32_t surfaceID, uint32_t plane, uint32_t generation);
 };
 typedef void (*nvmtl_ss_set_provider_fn)(const struct nvmtl_ss_provider_v1 *);
 typedef int (*nvmtl_ss_available_fn)(void);
-typedef int (*nvmtl_ss_submit_receipt_fn)(uint32_t *, uint32_t *, uint32_t *, uint64_t *);
 nvmtl_ss_declare_target_fn nvmtl_ss_declare_target;
+nvmtl_ss_clear_target_fn nvmtl_ss_clear_target;
 nvmtl_ss_submit_receipt_fn nvmtl_ss_submit_receipt;
 
 static nvmtl_ss_set_provider_fn g_ss_set_provider;
 static struct nvmtl_ss_provider_v1 g_ss_provider;
 static int g_ss_provider_installed;
 static int nvmtl_ss_ticket_hooks_installed;
+static uint64_t g_ss_connection;   /* exact io_connect_t RADV adopted; 0 on the old path */
+
+/* Offline tests cannot turn a fake transport pointer into an io_connect_t (that would dereference a user
+ * pointer as a Mach port). They install a fake factory and call this seam with the fake transport's integer
+ * identity; it runs the same adoption path with an already-registered C client. Production never uses it. */
+void *nvmtl_ss_provider_adopt_for_test(uint64_t connection, int *capable_out)
+{
+    phx_ss_client *c = phx_ss_process_client();
+    if (!c) return NULL;
+    pthread_mutex_lock(&g_ss_lock);
+    g_ss = c;
+    g_ss_state = 1;
+    g_ss_connection = connection;
+    pthread_mutex_unlock(&g_ss_lock);
+    if (capable_out) *capable_out = 1;
+    return c;
+}
 
 static void *nvmtl_ss_provider_adopt(uint64_t connection, int *capable_out)
 {
@@ -74,6 +91,7 @@ static void *nvmtl_ss_provider_adopt(uint64_t connection, int *capable_out)
     pthread_mutex_lock(&g_ss_lock);
     g_ss = c;
     g_ss_state = c ? 1 : 0;
+    g_ss_connection = c ? connection : 0;
     pthread_mutex_unlock(&g_ss_lock);
     if (c) nvmtl_ss_log_once("phx surf-share: adopted the RADV N48N connection");
     return c;
@@ -97,21 +115,33 @@ static phx_ss_client *nvmtl_ss_borrowed_client_locked(void)
     return c;
 }
 
-static void nvmtl_ss_provider_clear(void)
+/* Mesa passes the exact connection being destroyed. A different connection's close must not clear this one's
+ * provider, registration or submit tickets: each io_connect_t owns its own tickets. */
+static void nvmtl_ss_provider_clear(uint64_t connection)
 {
     pthread_mutex_lock(&g_ss_lock);
+    if (connection && g_ss_connection && connection != g_ss_connection) {
+        pthread_mutex_unlock(&g_ss_lock);
+        return;
+    }
     g_ss = NULL;
     g_ss_state = 0;
+    g_ss_connection = 0;
     pthread_mutex_unlock(&g_ss_lock);
-    // The process-global registration must be dropped here, before the owner (RADV) closes the io_connect_t.
-    // Callers must not have to remember phx_ss_adopt_process_client(NULL) alongside this callback.
+    // Drop the process registration before the owner (RADV) closes this io_connect_t.
     phx_ss_adopt_process_client(NULL);
-    if (nvmtl_ss_ticket_hooks_installed) {
-        nvmtl_ss_declare_target = NULL;
-        nvmtl_ss_submit_receipt = NULL;
-    }
+    /* No exact-receipt publication may survive the closing connection, even if an older copy/mark caller kept a
+     * generation/ticket pair in the process-wide ring. */
     phx_ss_clear_submits();
     nvmtl_ss_log_once("phx surf-share: connection registration cleared before close");
+}
+
+uint64_t nvmtl_ss_connection(void)
+{
+    pthread_mutex_lock(&g_ss_lock);
+    const uint64_t connection = g_ss_connection;
+    pthread_mutex_unlock(&g_ss_lock);
+    return connection;
 }
 
 /* A submit carries exactly the surface/plane/generation its producer supplies.
@@ -142,14 +172,16 @@ void nvmtl_surf_share_register_provider(void *icd_handle)
     nvmtl_ss_available_fn available = (nvmtl_ss_available_fn)dlsym(icd_handle, "radv_darwin_surf_share_available");
     g_ss_set_provider = (nvmtl_ss_set_provider_fn)dlsym(icd_handle, "radv_darwin_surf_share_set_provider");
     nvmtl_ss_declare_target_fn declare = (nvmtl_ss_declare_target_fn)dlsym(icd_handle, "radv_darwin_surf_share_declare_target");
+    nvmtl_ss_clear_target_fn clear = (nvmtl_ss_clear_target_fn)dlsym(icd_handle, "radv_darwin_surf_share_clear_target");
     nvmtl_ss_submit_receipt_fn receipt = (nvmtl_ss_submit_receipt_fn)dlsym(icd_handle, "radv_darwin_surf_share_submit_receipt");
-    if (!available || !g_ss_set_provider || !declare || !receipt || available() != 1) {
+    /* Version 2 adds connection-scoped clear/declare/receipt; an older dylib keeps the old path. */
+    if (!available || !g_ss_set_provider || !declare || !clear || !receipt || available() != 2) {
         g_ss_set_provider = NULL;
         nvmtl_ss_log_once("phx surf-share: RADV provider ABI absent - old path");
         return;
     }
     memset(&g_ss_provider, 0, sizeof(g_ss_provider));
-    g_ss_provider.version = 1;
+    g_ss_provider.version = 2;
     g_ss_provider.adopt_connection = nvmtl_ss_provider_adopt;
     g_ss_provider.clear_registration = nvmtl_ss_provider_clear;
     g_ss_provider.note_submit = nvmtl_ss_provider_note_submit_for;
@@ -159,6 +191,7 @@ void nvmtl_surf_share_register_provider(void *icd_handle)
         // Only a versioned provider with the one-shot declare/receipt ABI can fence a frame. The call sequence
         // stays under nvmtl_submit_mutex; no global newest ticket is used.
         nvmtl_ss_declare_target = declare;
+        nvmtl_ss_clear_target = clear;
         nvmtl_ss_submit_receipt = receipt;
         nvmtl_ss_ticket_hooks_installed = 1;
     }
@@ -282,6 +315,8 @@ static int nvmtl_surf_share_publish_at(uint32_t surfaceID, uint32_t plane, uint3
 
     uint32_t state = 0, status = 0;
     uint64_t acked = 0;
+    /* ARM uses the exact seq from the submit receipt determined before this call. The kernel ACK must name that
+     * same seq before COMPOSITE; a discrepancy is a refusal, never a reason to republish a different ticket. */
     const int arm = phx_ss_arm_acked(c, surfaceID, plane, seq, &state, &status, &acked);
     if (arm != PHX_SS_C_OK) {
         static unsigned n;
@@ -350,7 +385,7 @@ void nvmtl_surf_share_close(void)
 {
     /* RADV clears its registration before it closes the connection; drop our
      * borrowed view here as well so no later ARM can use a dead ticket. */
-    nvmtl_ss_provider_clear();
+    nvmtl_ss_provider_clear(g_ss_connection);
     pthread_mutex_lock(&g_ss_lock);
     g_ss = NULL;   /* borrowed: the winsys owns and closes it, and the kernel frees held Shared Bos at close */
     g_ss_state = 0;

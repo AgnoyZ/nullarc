@@ -685,12 +685,12 @@ static void nvmtl_prepare_submission_copies(NVMTLSubmissionPart *part) {
         for (NVMTLBuffer *buffer in part->copyInputs) nvmtl_buffer_sync_in(buffer);
         [self nvmtlMarkScheduled];
         if (!_legacyKernelStart) _legacyKernelStart = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9;
-        nvmtl_vk_submit_declare_target(&part->commands, part->ssTargets.count == 1 ? ((NVMTLFrameTarget *)part->ssTargets[0])->surfaceID : 0,
-                                       part->ssTargets.count == 1 ? ((NVMTLFrameTarget *)part->ssTargets[0])->plane : 0,
-                                       part->ssTargets.count == 1 ? ((NVMTLFrameTarget *)part->ssTargets[0])->generation : 0);
-        const int r = nvmtl_vk_submit_begin(&part->commands, f);
+        NVMTLFrameTarget *submitTarget = part->ssTargets.count == 1 ? part->ssTargets[0] : nil;
+        const int r = nvmtl_vk_submit_begin(&part->commands, f,
+                                            submitTarget ? submitTarget->surfaceID : 0,
+                                            submitTarget ? submitTarget->plane : 0,
+                                            submitTarget ? submitTarget->generation : 0);
         _nextSubmit++;
-        if (r) nvmtl_vk_submit_declare_target(&part->commands, 0, 0, 0);
         if (r) {
             nvmtl_vk_inflight_free(f);
             part->aheadFailed = r;
@@ -762,11 +762,11 @@ static void nvmtl_gsub_ahead_pass1(void) {
             nvmtl_inflight *inlinePart = nvmtl_vk_inflight_new();
             if (!inlinePart) result = -1;
             else {
-                nvmtl_vk_submit_declare_target(&part->commands, part->ssTargets.count == 1 ? ((NVMTLFrameTarget *)part->ssTargets[0])->surfaceID : 0,
-                                               part->ssTargets.count == 1 ? ((NVMTLFrameTarget *)part->ssTargets[0])->plane : 0,
-                                               part->ssTargets.count == 1 ? ((NVMTLFrameTarget *)part->ssTargets[0])->generation : 0);
-                result = nvmtl_vk_submit_begin(&part->commands, inlinePart);
-                if (result) nvmtl_vk_submit_declare_target(&part->commands, 0, 0, 0);
+                NVMTLFrameTarget *submitTarget = part->ssTargets.count == 1 ? part->ssTargets[0] : nil;
+                result = nvmtl_vk_submit_begin(&part->commands, inlinePart,
+                                               submitTarget ? submitTarget->surfaceID : 0,
+                                               submitTarget ? submitTarget->plane : 0,
+                                               submitTarget ? submitTarget->generation : 0);
                 if (!result) nvmtl_ss_inflight_receipt(inlinePart, &part->ssReceipt);
                 result = nvmtl_vk_submit_finish(inlinePart);
                 nvmtl_vk_inflight_free(inlinePart);
@@ -793,13 +793,14 @@ static void nvmtl_gsub_ahead_pass1(void) {
             // surface work below, which takes the surface's own lock
             NSMutableArray *settled = [NSMutableArray new];
             for (NVMTLTexture *texture in nvmtl_ws_part_landed(self, _nextPart, settled)) if (![texture nvmtlSurfaceOut]) published = NO;
-            // Optional bridge. Any refusal (gate off, missing provider, wrong ACK, closed connection) falls back to
-            // the copy/mark path that already succeeded; it never fails an already completed command buffer.
+            // Optional bridge. The receipt's explicit seq is the caller's seq: ARM and COMPOSITE must use that same
+            // identity. Any refusal (gate off, missing provider, wrong ACK, closed connection) falls back to the
+            // copy/mark path that already succeeded; it never fails an already completed command buffer.
             if (receiptTarget && published && result == 0) {
                 uint64_t acked = 0;
-                nvmtl_ss_note_submit_transaction(part->ssReceipt.seq, receiptTarget->surfaceID, receiptTarget->plane,
-                                                  receiptTarget->generation);
-                if (nvmtl_ss_publish_frame(receiptTarget->surfaceID, receiptTarget->plane, receiptTarget->generation, &acked) != 0 ||
+                if (!nvmtl_ss_note_submit_transaction(part->ssReceipt.seq, receiptTarget->surfaceID, receiptTarget->plane,
+                                                      receiptTarget->generation) ||
+                    nvmtl_ss_publish_frame(receiptTarget->surfaceID, receiptTarget->plane, receiptTarget->generation, &acked) != 0 ||
                     acked != part->ssReceipt.seq)
                     receiptTarget = nil;
             }

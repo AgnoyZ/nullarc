@@ -5803,14 +5803,9 @@ void nvmtl_ss_inflight_receipt(const nvmtl_inflight *f, nvmtl_ss_receipt *out)
 {
     if (out) *out = f ? f->ssReceipt : (nvmtl_ss_receipt){0};
 }
-void nvmtl_vk_submit_declare_target(nvk_cmdbuf *c, uint32_t surfaceID, uint32_t plane, uint32_t generation)
-{
-    (void)c;
-    if (!nvmtl_ss_declare_target || !surfaceID || !generation || plane != 0) return;
-    pthread_mutex_lock(&nvmtl_submit_mutex);
-    nvmtl_ss_declare_target(surfaceID, plane, generation);
-    pthread_mutex_unlock(&nvmtl_submit_mutex);
-}
+/* A targeted submit carries its exact identity into the submit call. The winsys declaration is established only
+ * inside nvmtl_vk_submit_begin_at, immediately before QueueSubmit under the same mutex, and revoked on every exit
+ * after that point. No earlier preparation step can leave a declaration behind for the next ordinary submit. */
 void nvmtl_vk_gsub_nvk_stats(uint64_t *out, unsigned n)
 {
     static void (*fn)(uint64_t *, unsigned); static int looked;
@@ -5846,10 +5841,12 @@ static void nvmtl_subwho_note(const char *who, uint64_t ns)
 int nvmtl_vk_submit_wait_at(nvk_cmdbuf *c, const char *who)
 {
     nvmtl_inflight f;
-    const int r = nvmtl_vk_submit_begin_at(c, &f, who);
+    const int r = nvmtl_vk_submit_begin_at(c, &f, 0, 0, 0, who);
     return r ? r : nvmtl_vk_submit_finish(&f);
 }
-int nvmtl_vk_submit_begin_at(nvk_cmdbuf *c, nvmtl_inflight *f, const char *who)
+int nvmtl_vk_submit_begin_at(nvk_cmdbuf *c, nvmtl_inflight *f,
+                             uint32_t targetSurfaceID, uint32_t targetPlane, uint32_t targetGeneration,
+                             const char *who)
 {
     nvmtl_subwho_note(who, 0);
     memset(f, 0, sizeof *f); f->c = c;
@@ -5913,13 +5910,24 @@ int nvmtl_vk_submit_begin_at(nvk_cmdbuf *c, nvmtl_inflight *f, const char *who)
     nvmtl_wit_control(wseq);
     const uint64_t sE = nvmtl_perf_now();
     if (pt[0]) { pt[1] = pt[0] + (sA - pt[0]) + (sD - sC); pt[2] = pt[1] + (sB - sA) + (sE - sD); pt[3] = pt[2] + (sC - sB); }
+    // The target enters with THIS submit call. It is declared only now, after every preparation step has succeeded,
+    // immediately before the final QueueSubmit and under the same mutex that captures the one-shot receipt. Every
+    // exit below revokes it, so a zero kernel submit, preparation failure or QueueSubmit error cannot leak a target
+    // into the next ordinary submit on this thread/connection.
+    const uint64_t connection = nvmtl_ss_connection();
+    const int targeted = connection && nvmtl_ss_declare_target && nvmtl_ss_clear_target && nvmtl_ss_submit_receipt &&
+                         targetSurfaceID && targetGeneration && targetPlane == 0;
+    if (targeted) nvmtl_ss_declare_target(connection, targetSurfaceID, targetPlane, targetGeneration);
     result = g_state == 1 ? pvkQueueSubmit(g_queue, 1, &si, fence) : VK_ERROR_DEVICE_LOST;
-    // Only ONE declared target is supported: the declaration, this QueueSubmit and its receipt are all under
-    // nvmtl_submit_mutex. A normal submit, another queue/connection's submit, or a failure leaves no receipt.
-    if (result == VK_SUCCESS && nvmtl_ss_submit_receipt)
-        nvmtl_ss_submit_receipt(&f->ssReceipt.surfaceID, &f->ssReceipt.plane, &f->ssReceipt.generation, &f->ssReceipt.seq);
-    else
-        f->ssReceipt = (nvmtl_ss_receipt){0};
+    if (targeted) {
+        if (result == VK_SUCCESS)
+            nvmtl_ss_submit_receipt(connection, &f->ssReceipt.surfaceID, &f->ssReceipt.plane,
+                                    &f->ssReceipt.generation, &f->ssReceipt.seq);
+        nvmtl_ss_clear_target(connection);
+        if (result != VK_SUCCESS || !f->ssReceipt.seq || f->ssReceipt.surfaceID != targetSurfaceID ||
+            f->ssReceipt.plane != targetPlane || f->ssReceipt.generation != targetGeneration)
+            f->ssReceipt = (nvmtl_ss_receipt){0};
+    }
     pthread_mutex_unlock(&nvmtl_submit_mutex);
     pt[4] = nvmtl_perf_now();
     g_cmd_submitted++;
@@ -6795,7 +6803,7 @@ int nvmtl_vk_image_write_region_level_layer(nvk_queue *q, nvk_image *img, const 
     if (au) {
         // submit without waiting; queue order + the SHADER_READ barrier above order the copy before any later
         // draw that samples this image, and the handle is finished before a readback, destroy or re-upload.
-        if (nvmtl_vk_submit_begin_at(c, &au->infl, "tex upload async")) {
+        if (nvmtl_vk_submit_begin_at(c, &au->infl, 0, 0, 0, "tex upload async")) {
             if (au->from_ring) {
                 pthread_mutex_lock(&g_asyncup_mutex);
                 nvmtl_upring_mark_done(&g_upring, au->ring_slot, au->ring_seq);
