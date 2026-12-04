@@ -250,6 +250,7 @@ test: $(TESTS)
 	python3 -B tests/test_build34_exact_bootstrap_launcher.py
 	python3 -B tests/test_build34_exact_bootstrap_once.py
 	python3 -B tests/test_phx_vcndecode_tool.py
+	python3 -B tests/test_phx_home_snapshot.py
 	python3 -B tests/test_build34_vcn_uma_power_trial.py
 	@echo "=== Running RDNA 3 Driver Unit Tests ==="
 	@for t in $(TESTS); do \
