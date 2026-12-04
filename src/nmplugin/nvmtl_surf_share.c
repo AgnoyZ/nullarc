@@ -434,7 +434,11 @@ static int nvmtl_surf_share_publish_locked(uint32_t surfaceID, uint32_t plane, u
     g_ss_publishing++;
     g_ss_publish_active = 1;
     g_ss_publish_thread = pthread_self();
+    /* Freeze the concrete borrowed client at entry, before any hook can switch registration. Never query the
+     * process global again in this operation: an adopt from another thread may replace the global registration,
+     * but the old receipt belongs to the client and connection captured here. */
     if (!surfaceID || !seq || g_ss_state != 1 || !g_ss) goto out;
+    c = g_ss;
     if (receipt) {
         /* The numeric io_connect_t alone is not registration identity: close/reopen may reuse the number. The epoch
          * captured with the submit receipt must still be the live provider registration. */
@@ -450,7 +454,6 @@ static int nvmtl_surf_share_publish_locked(uint32_t surfaceID, uint32_t plane, u
         plane = receipt->plane;
     }
     if (!binding_locked(surfaceID)) goto out;
-    c = nvmtl_ss_borrowed_client_locked();
     if (!c || g_ss != c || g_ss_state != 1) goto out;
     if (nvmtl_ss_test_after_validate) nvmtl_ss_test_after_validate(g_ss_connection);
     /* A reentrant close/re-register deferred at the boundary invalidates this operation before the first selector
