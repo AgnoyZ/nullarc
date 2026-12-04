@@ -75,8 +75,10 @@ static void conn_open(ProbeConn *c) {
     uint64_t in[2] = { PHXN_ABI_VERSION, PHXN_HELLO_F_MINOR | PHXN_HELLO_F_SURFSHARE };
     uint64_t out[4] = {};
     uint32_t n = 4;
+    /* The low 16 bits are version | granted capability bits (bit 9 = SURFSHARE), so strip the grant before the
+       ABI check; otherwise a gate-on kernel answering 0xC0201 is misreported as not capable. */
     if (IOConnectCallScalarMethod(c->conn, PHXN_SEL_HELLO, in, 2, out, &n) == KERN_SUCCESS &&
-        n >= 1 && (out[0] & 0xffffu) == PHXN_ABI_VERSION)
+        n >= 1 && (out[0] & 0xffffu & ~(uint64_t)PHXN_HELLO_F_SURFSHARE) == PHXN_ABI_VERSION)
         c->capable = (out[0] & PHXN_HELLO_F_SURFSHARE) != 0;
 }
 
