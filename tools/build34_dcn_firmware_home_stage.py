@@ -8,7 +8,7 @@ from build34_exact_submit import once
 FRAMEBUFFER = 'src/phxaccel/accel/phxfb.cpp'
 # The framebuffer gained zero-copy, Presented, scaled-handoff and HOME-evidence code after this stage was pinned;
 # every anchor this stage inserts at is unchanged.
-FRAMEBUFFER_SHA256 = '9a30cccaaf3ec7e6970591fc47e872907b6d10c41ee7948e60df7c3715269710'
+FRAMEBUFFER_SHA256 = '082a72d3af39fdb95a4b8ffe35ff0ec2e5d61392df7aba214c5a4758b9243239'
 FIELDS = '''    IOLock *fDcnFirmwareLock = nullptr;
     bool fDcnFirmwareReady = false, fDcnFirmwarePower = false, fDcnFirmwareClosed = false;
 
