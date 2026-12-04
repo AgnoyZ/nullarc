@@ -554,7 +554,7 @@ def build(args):
                 "tools/surface_home_evidence_package.py --rebuild-check",
                 "test_phx_dcn_home (unarmed/retained/timeout/success/repeat/invalidate/"
                 "ordinary-copy/racing/epoch + head-0 copy)",
-                "test_phx_home_snapshot (28 fixtures: exact identities, empty/partial/failed "
+                "test_phx_home_snapshot (30 fixtures: exact identities, empty/partial/failed "
                 "kextstat, request/generation changes, gate re-enable, invalidation during end reads)",
                 "tools/phx_home_snapshot.py decoder (--payload-hex offline) and package verify-only",
             ],
