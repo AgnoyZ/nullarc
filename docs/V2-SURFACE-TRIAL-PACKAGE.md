@@ -70,27 +70,31 @@ advance the diagnostic attempt counters but can never overwrite the request.
 A repeated write of 0 re-reads the retained HOME address and proves that new
 request from actual readback; only an explicit disable write can create that
 retained address, so a sleep, fault, refusal or ordinary platform HOME cannot
-donate its teardown to a later request. Re-enable, instance reset and power
-transitions that can re-arm invalidate it.
+donate its teardown to a later request. Re-enable, instance start/stop and
+**either power transition** invalidate it: display sleep/wake and system
+sleep/wake revoke the proof even while the gate is off, including a
+repeated/cancelled wake, so a terminal result cannot straddle a transition
+into the Phase 3 copy window.
 
 | item | value |
 |---|---|
-| executable SHA-256 | `3c6c73066d76429e9fe285adc476933ca3465a8e559cad7d3b22a8bbab3e89d6` |
-| UUID | `F0192E61-008C-380D-A220-B7C25391B11B` |
+| executable SHA-256 | `098f899ce9d000ce24ecdb8b66ac19e6ce06554b0a65e7be860ac311be5dfeaa` |
+| UUID | `9E22053C-721A-314B-AC99-6D0A7EBBC404` |
 | Info.plist | `CFBundleVersion` 0.3 |
-| source commit | `2bd919f` (request-scoped ordering plus explicit-only HOME retention; the package records the full hash) |
-| prior package | `build/surface-home-evidence-2ac3b572` (`2ac3b572`/`90644331`) preserved, with `controls/PhxAccel-2ac3b572.kext`; the immediately prior `f7830491`/`F356E0BE` package is preserved at `build/surface-home-evidence-f7830491836b` |
+| source commit | `18aa315` (request-scoped ordering, explicit-only HOME retention and power-transition revocation; the package records the full hash) |
+| prior packages | `build/surface-home-evidence-2ac3b572` (`2ac3b572`/`90644331`) preserved, with `controls/PhxAccel-2ac3b572.kext`; `f7830491`/`F356E0BE` preserved at `build/surface-home-evidence-f7830491836b`; `3c6c7306`/`F0192E61` preserved at `build/surface-home-evidence-3c6c73066d76` |
 | patch | `phxaccel-home-diagnostic.patch` in the package |
 | import delta | only `_sysctl_handle_opaque` (exported by the live BootKernelExtensions.kc) |
 | package | `build/surface-home-evidence/`, read back with `python3 -B tools/surface_home_evidence_package.py --verify-only` |
 | rebuild proof | `python3 -B tools/surface_home_evidence_package.py --rebuild-check` |
-| decoder | `python3 -B tools/phx_home_snapshot.py` (one `sysctl -b` read) |
+| decoder | `python3 -B tools/phx_home_snapshot.py` (one `sysctl -b` read; the copy window requires exact loaded identities) |
 
 The package keeps byte-identical copies of the old PhxAccel
 `9fc92152`/`8632A2AB`, PhxBringup `6fe41923`/`74942C6A`, the candidate and
 rollback NVMTL/Mesa pairs, and the prior `2ac3b572` diagnostic candidate under
-`controls/`. It never rewrites `build/surface-pair`, `build/phx30` or the
-preserved `build/surface-home-evidence-2ac3b572` package.
+`controls/`. Any other earlier diagnostic work product is preserved sealed
+under `build/surface-home-evidence-<sha12>` rather than overwritten. It never
+rewrites `build/surface-pair`, `build/phx30` or a preserved package.
 
 The authoritative snapshot is `debug.phxfb_zc_home_snapshot`, one 80-byte
 opaque `PhxHomeRequestSnapshot` (layout in the package README):
@@ -396,7 +400,7 @@ No live change. Packages, hashes, verify-only and drills only.
 ### Phase 2 — internal-display zero-copy (separate, after phase 1)
 
 Requires the **HOME-evidence diagnostic** PhxAccel candidate
-(`3c6c7306...`/`F0192E61...`) loaded and `debug.phxfb_zc_home_snapshot`
+(`098f899c...`/`9E22053C...`) loaded and `debug.phxfb_zc_home_snapshot`
 present. The currently installed `c34ea49f` bundle is neither, so this phase
 first needs an authorized EFI/AuxKC stage and reboot (full EFI backup); it
 cannot run from the userspace package alone. Do not enable this phase with the
@@ -415,6 +419,10 @@ would have to fall back to the unsound counter heuristics.
 ### Phase 3 — disable and restore copy-present
 
 The order is part of the safety contract; do **not** run `recover` first.
+Run it only after the display and system power have settled awake: any sleep,
+wake, system sleep/wake or repeated/cancelled wake revokes the proof even with
+the gate off, and the window will reject the stale result. If that happens,
+let the display settle and re-run the disable write.
 
 1. **Close the direct-scan gate.** `sudo sysctl -w debug.phxfb_zerocopy=0`.
    The diagnostic write opens a monotonic request id before storing 0, and
@@ -434,33 +442,46 @@ The order is part of the safety contract; do **not** run `recover` first.
 
    Require `state=complete`, `reason=disable`, `outcome=6` (or `2` for a
    repeated write that re-verified the retained HOME), `observed=1`,
-   `proven_latch=1`, `terminal=1`, `vmid=0`, `addr_match=1` and `teardown=3`,
-   with `request` greater than the prior one. A prior presentation, sleep
-   HOME or ordinary copy-path platform HOME cannot satisfy this request;
-   `teardown-incomplete` (5) proves the latch but not copy-present safety;
-   `timeout`/`invalid` are failures; `unarmed` (4) is the shared-only or reset
-   case and is never terminal. Decode one opaque read; the scalar mirrors are
-   not a substitute because the epoch is written before the fields.
+   `proven_latch=1`, `terminal=1`, `vmid=0`, `addr_match=1`, `teardown=3` and
+   `gate_off=1`, with `request` greater than the prior one. A prior
+   presentation, sleep HOME or ordinary copy-path platform HOME cannot satisfy
+   this request; `teardown-incomplete` (5) proves the latch but not
+   copy-present safety; `timeout`/`invalid` are failures; `unarmed` (4) is the
+   shared-only or reset case and is never terminal. Decode one opaque read;
+   the scalar mirrors are not a substitute because the epoch is written before
+   the fields.
 2. **Require the same-request copy-present window before touching anything
    else.** Run:
 
    ```
-   python3 -B tools/phx_home_snapshot.py --window 2.0 --expect-request "$req"
+   python3 -B tools/phx_home_snapshot.py --window 2.0 \
+       --expect-request "$req" \
+       --expect-manifest build/surface-home-evidence/manifest.json
    ```
 
-   It reads one opaque snapshot, requires the same request/generation and the
-   terminal proof, then takes both the head-0 copy and the
-   `phxfb_zc_flips`/`presented` baselines **after** that terminal HOME, over
-   the same 2.0 s quiet-head-0 window. It requires
-   `nvaccel_iop_copy_h0` and `_copy_h0_us_sum` deltas > 0, zero new
-   `phxfb_zc_flips`/`phxfb_zc_presented`, `nvaccel_iop_ok_h1`..`_h4` quiet,
-   and unchanged request/generation and kext identities. If the snapshot is
-   absent (the old candidate), not this request, or any required value is
-   missing, stop here: phase 3 stays gated and both gates and the staged
-   userspace stay in place. Do not run `recover` on the old
-   `acquired == released` equality; a page-mismatch release is counted
-   without an acquire, so that equality can fail on a clean HOME or pass with
-   an outstanding lease.
+   The window refuses to run without exact loaded identities: both
+   `com.luuumi.PhxAccel` (this candidate's UUID) and `org.drip.PhxBringup`
+   (the packaged `6fe41923`/`74942C6A` control) must appear exactly once in a
+   successful `kextstat -l` listing with those UUIDs. An empty, partial,
+   duplicate or failed listing is a failure, never a stable identity. If this
+   trial deliberately uses a different compatible live PhxBringup, pass
+   `--expect-accel-uuid` and `--expect-bringup-uuid` with the exact loaded
+   UUIDs only after verifying that build supports selector 23/ABI and the HOME
+   snapshot; never reuse a control UUID for a different loaded bundle. The
+   window also requires `debug.phxfb_zerocopy=0` at both boundaries, then
+   takes both the head-0 copy and the `phxfb_zc_flips`/`presented` baselines
+   **after** that terminal HOME, over the same 2.0 s quiet-head-0 window. It
+   reads the end snapshot after the final counter and identity read, so an
+   invalidation during those reads fails it instead of accepting the stale
+   start request. It requires `nvaccel_iop_copy_h0` and `_copy_h0_us_sum`
+   deltas > 0, zero new `phxfb_zc_flips`/`phxfb_zc_presented`,
+   `nvaccel_iop_ok_h1`..`_h4` quiet, and unchanged request/generation and
+   kext identities. If the snapshot is absent (the old candidate), not this
+   request, or any required value is missing, stop here: phase 3 stays gated
+   and both gates and the staged userspace stay in place. Do not run `recover`
+   on the old `acquired == released` equality; a page-mismatch release is
+   counted without an acquire, so that equality can fail on a clean HOME or
+   pass with an outstanding lease.
 3. **Close/drain shared surfaces.** Quit every application that exported or
    imported a shared surface and confirm no such process remains (an active
    client is the holder; `RELEASE`/`CANCEL` stay available while the gate is

@@ -239,11 +239,17 @@ have this increment's sysctls. Step 1 must not read them from the control.
 4. Write `debug.phxfb_zerocopy=0`: decode one
    `debug.phxfb_zc_home_snapshot` and require `state=complete`,
    `reason=disable`, `outcome=6`/`2`, `terminal=1`, `observed=1`,
-   `proven_latch=1`, `vmid=0`, `addr_match=1`, `teardown=3` and the current
-   request id (`python3 -B tools/phx_home_snapshot.py --require-disable`),
-   then the same-request 2.0 s window with a rising
+   `proven_latch=1`, `vmid=0`, `addr_match=1`, `teardown=3`, `gate_off=1` and
+   the current request id (`python3 -B tools/phx_home_snapshot.py
+   --require-disable`), then the same-request 2.0 s window with a rising
    `nvaccel_iop_copy_h0`/`_us_sum` delta, zero new flips/presented, a normal
-   picture, and no new unconfirmed/deferred flips. `outcome=5` is a proven
+   picture, and no new unconfirmed/deferred flips. Run that window only after
+   the display has settled awake (a sleep/wake revokes the proof even with the
+   gate off) and pass its exact loaded identities:
+   `--window 2.0 --expect-request <req> --expect-manifest
+   build/surface-home-evidence/manifest.json`; a deliberately chosen
+   compatible live PhxBringup needs its exact UUID passed explicitly.
+   `outcome=5` is a proven
    latch with unfinished teardown, not success; `state=unarmed` is shared-only
    or reset, never terminal. Then `debug.phx_surfshare=0` and confirm a drain.
 5. Rollback: restore the exact B20053A6 PhxAccel and the prior PhxBringup

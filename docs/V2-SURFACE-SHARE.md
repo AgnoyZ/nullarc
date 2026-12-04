@@ -280,16 +280,23 @@ diagnostic candidate was installed, its request snapshot reads `state=none`
 (0) or `state=unarmed` (4), never `complete`, with `terminal=0`; that is the
 explicit "no direct scan" semantics, not a latch claim.
 
-**After a direct-scan trial.** Close the direct-scan gate first:
-`sysctl -w debug.phxfb_zerocopy=0`, then require positive HOME evidence from
-the diagnostic PhxAccel (`debug.phxfb_zc_home_snapshot`, decoded once:
-`state=complete`, `reason=disable`, `outcome=6`/`2`, `terminal=1`,
-`observed=1`, `proven_latch=1`, `vmid=0`, `addr_match=1`, `teardown=3`, and
+**After a direct-scan trial.** Run this after the display and system power
+have settled awake; a sleep/wake revokes the proof even with the gate off.
+Close the direct-scan gate first: `sysctl -w debug.phxfb_zerocopy=0`, then
+require positive HOME evidence from the diagnostic PhxAccel
+(`debug.phxfb_zc_home_snapshot`, decoded once: `state=complete`,
+`reason=disable`, `outcome=6`/`2`, `terminal=1`, `observed=1`,
+`proven_latch=1`, `vmid=0`, `addr_match=1`, `teardown=3`, `gate_off=1`, and
 the current request id) and normal copy-present over a same-request 2.0 s
 window (no new `phxfb_zc_flips`/`phxfb_zc_presented`, no rising
 unconfirmed/deferred counters, normal panel picture, and rising
 `debug.nvaccel_iop_copy_h0` / `debug.nvaccel_iop_copy_h0_us_sum` for a quiet
-head 0). A 0 readback alone is not HOME proof: `phxfb_zerocopy_sysctl`
+head 0). The window also requires the exact loaded `com.luuumi.PhxAccel` and
+`org.drip.PhxBringup` UUIDs (from the sealed manifest, or explicitly supplied
+for a deliberately chosen compatible live PhxBringup); an empty or partial
+`kextstat -l` is a failure, and it reads the end snapshot after the final
+counter and identity read so an intervening invalidation is rejected. A 0
+readback alone is not HOME proof: `phxfb_zerocopy_sysctl`
 discards `zcDisableImmediate`'s return, and the old un-instrumented candidate
 cannot report the latch. Absolute `acquired == released` is also not proof: a
 page-mismatch release is counted in `phxfb_zc_lease_released` without a

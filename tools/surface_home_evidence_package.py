@@ -41,8 +41,10 @@ OLD_ACCEL_UUID = "8632A2AB-2500-3241-876B-F95D46515B15"
 PREV_ACCEL_SHA = "2ac3b5724aaead232c3a613ec394ba7baeef742e980edc2bb0d47f2b93857022"
 PREV_ACCEL_UUID = "90644331-2EA0-3011-9F06-029C7C731D86"
 
-NEW_ACCEL_SHA = "3c6c73066d76429e9fe285adc476933ca3465a8e559cad7d3b22a8bbab3e89d6"
-NEW_ACCEL_UUID = "F0192E61-008C-380D-A220-B7C25391B11B"
+NEW_ACCEL_SHA = "098f899ce9d000ce24ecdb8b66ac19e6ce06554b0a65e7be860ac311be5dfeaa"
+NEW_ACCEL_UUID = "9E22053C-721A-314B-AC99-6D0A7EBBC404"
+ACCEL_ID = "com.luuumi.PhxAccel"
+BRINGUP_ID = "org.drip.PhxBringup"
 
 BRINGUP_SHA = "6fe4192311a5b58810b6449f893dde9aa3751ca8b8f3a6ea4f6e43f160b439d9"
 BRINGUP_UUID = "74942C6A-2DB9-35AD-88B1-A9D2A13D9AB1"
@@ -260,7 +262,8 @@ request's state or terminal value.
   outcome    u32 at 44  1 unarmed, 2 already-home, 3 latched,
                         4 teardown-complete, 5 teardown-incomplete,
                         6 disable-complete, 7 timeout, 8 invalid
-  flags      u32 at 48  bit2 = programmed address matched the HOME address
+  flags      u32 at 48  bit2 = programmed address matched the HOME address,
+                        bit12 = the proof was observed with the gate off
   vmid       u32 at 52  HUBP_VMID0 (0xffffffff when the readback was invalid)
   teardown   u32 at 56  bit0 contexts cleared, bit1 aperture restored
   observed   u32 at 60  1 = steady HOME actually read back
@@ -268,9 +271,16 @@ request's state or terminal value.
   terminal   u32 at 68  1 = copy-present-safe for this request
 
 Only state=complete + reason=disable + terminal=1 is accepted.  That requires
-a latch sample and completed teardown; bare unarmed (shared-only/reset),
-timeout, invalid and teardown-incomplete are never terminal.  No physical
-address is exposed, only the VMID and the address-match flag.
+a latch sample, gate off at observation and completed teardown; bare unarmed
+(shared-only/reset), timeout, invalid and teardown-incomplete are never
+terminal.  No physical address is exposed, only the VMID and the address-match
+flag.
+
+A sleep, wake, system sleep/wake or repeated/cancelled wake revokes this
+proof through the production power hooks even while the gate is off, and a
+re-enable, stop or new instance also invalidates it.  Close the gate after the
+last power transition; if the window reports invalidation, re-run the disable
+write once the display has settled.
 
 The scalar debug.phxfb_zc_home_* OIDs are convenience mirrors only.  The
 epoch is written before the scalar fields, so reading epoch before/after is
@@ -306,14 +316,26 @@ req=$(python3 -B tools/phx_home_snapshot.py --payload-hex "$snap" --field reques
 test "$req" -gt "$prior"
 
 # 4. same-workload copy-present window; both baselines are taken after the
-#    terminal HOME above and cover the same 2.0 s window
-python3 -B tools/phx_home_snapshot.py --window 2.0 --expect-request "$req"
+#    terminal HOME above and cover the same 2.0 s window.  Exact loaded
+#    identities are mandatory (see below).
+python3 -B tools/phx_home_snapshot.py --window 2.0 \\
+    --expect-request "$req" \\
+    --expect-manifest build/surface-home-evidence/manifest.json
 
 --require-disable requires state=2, reason=disable, outcome in {{6,2}},
-observed=1, proven_latch=1, terminal=1, vmid=0, addr_match=1, teardown=3.
---window additionally requires head-0 copy_h0 and copy_h0_us_sum deltas > 0
-with zero phxfb_zc_flips/presented growth, quiet heads 1-4, and the same
-request/generation and kext identities before and after.  src_surf/ok_h0 also
+observed=1, proven_latch=1, terminal=1, vmid=0, addr_match=1, teardown=3 and
+the gate-off flag.  --window also requires the exact loaded
+com.luuumi.PhxAccel UUID ({candidate_uuid}) and org.drip.PhxBringup UUID
+({bringup_uuid}) from this manifest; an empty, partial or mismatched kextstat
+listing is a failure, never a stable identity.  If this trial deliberately
+uses a different compatible live PhxBringup, pass --expect-accel-uuid and
+--expect-bringup-uuid with the exact loaded UUIDs after verifying that build
+supports selector 23/ABI and the HOME snapshot; never reuse a control UUID for
+a different loaded bundle.  The window reads both gate boundaries, both
+coherent snapshots, the counters and the identities, and reads the end
+snapshot last, so any invalidation during those reads fails it.  It requires
+head-0 copy_h0 and copy_h0_us_sum deltas > 0 with zero
+phxfb_zc_flips/presented growth and quiet heads 1-4.  src_surf/ok_h0 also
 count zero-copy flips and suppressed frames, and nvaccel_iop_flip_home counts
 failed attempts, so they cannot establish copies.
 
@@ -351,7 +373,8 @@ workload, restarts WindowServer or reboots.
            sdk_commit=m["pins"]["sdk_commit"], version=m["candidate"]["version"],
            patch_bytes=m["pins"]["diagnostic_patch"]["bytes"],
            imports_note=m["imports_delta"]["note"], controls=controls,
-           prev_control=PREV_CONTROL_DEST)
+           prev_control=PREV_CONTROL_DEST,
+           candidate_uuid=m["candidate"]["uuid"], bringup_uuid=BRINGUP_UUID)
     path.write_text(text)
 
 
@@ -474,7 +497,7 @@ def build(args):
                 "epoch": "i64 at 32 (attempt that produced the observation)",
                 "reason": "u32 at 40 (0 disable for a valid request)",
                 "outcome": "u32 at 44 (1..8 as below)",
-                "flags": "u32 at 48",
+                "flags": "u32 at 48 (bit2 address match, bit12 gate off at observation)",
                 "vmid": "u32 at 52",
                 "teardown": "u32 at 56 (bit0 contexts, bit1 aperture)",
                 "observed": "u32 at 60",
@@ -490,9 +513,23 @@ def build(args):
             "outcomes": {"1": "unarmed", "2": "already-home", "3": "latched",
                          "4": "teardown-complete", "5": "teardown-incomplete",
                          "6": "disable-complete", "7": "timeout", "8": "invalid"},
-            "decoder": "tools/phx_home_snapshot.py (--decode/--require-disable/--window)",
+            "decoder": "tools/phx_home_snapshot.py (--decode/--require-disable/--window; "
+                       "--window requires exact loaded identities)",
             "copy_counters": ["debug.nvaccel_iop_copy_h0", "debug.nvaccel_iop_copy_h0_us_sum"],
             "copy_window_seconds": 2.0,
+            "copy_window_identities": {
+                "accel": ACCEL_ID + " " + NEW_ACCEL_UUID,
+                "bringup": BRINGUP_ID + " " + BRINGUP_UUID,
+                "source": "sealed manifest candidate and packaged PhxBringup control, or "
+                          "explicit --expect-accel-uuid/--expect-bringup-uuid for a deliberately "
+                          "chosen compatible live PhxBringup verified for this trial",
+                "rejects": "empty, partial, duplicate, failed or mismatched kextstat output",
+            },
+            "proof_lifecycle": "display sleep/wake, system sleep/wake and repeated/cancelled wake "
+                               "revoke the request through the production power hooks even while "
+                               "the gate is off; re-enable, stop and a new instance also invalidate. "
+                               "The copy window reads the end snapshot after the final counter and "
+                               "identity read, so an intervening invalidation is rejected.",
             "phase_gate": "Phase 2 requires this candidate and the HOME snapshot; the old "
                           "9fc92152 candidate is shared-surface only because its Phase 3 HOME "
                           "cannot be observed",
@@ -503,9 +540,10 @@ def build(args):
                            "direct-scan teardown claimed",
             "after_direct_scan": "require the one opaque snapshot state=complete + reason=disable + "
                                  "outcome 6/2 + observed=1 + terminal=1 + vmid=0 + addr_match=1 + "
-                                 "teardown=3, plus the 2.0 s head-0 copy delta; then quit clients, "
-                                 "debug.phx_surfshare=0, surface-pair recover, restore old PhxAccel "
-                                 "9fc92152/8632A2AB (or live B20053A6) from controls/",
+                                 "teardown=3 + gate_off=1, the exact loaded Accel/Bringup UUIDs and "
+                                 "the 2.0 s head-0 copy delta, with the end snapshot read last; then "
+                                 "quit clients, debug.phx_surfshare=0, surface-pair recover, restore "
+                                 "old PhxAccel 9fc92152/8632A2AB (or live B20053A6) from controls/",
         },
         "verification": {
             "this_offline_pass": [
@@ -516,6 +554,8 @@ def build(args):
                 "tools/surface_home_evidence_package.py --rebuild-check",
                 "test_phx_dcn_home (unarmed/retained/timeout/success/repeat/invalidate/"
                 "ordinary-copy/racing/epoch + head-0 copy)",
+                "test_phx_home_snapshot (28 fixtures: exact identities, empty/partial/failed "
+                "kextstat, request/generation changes, gate re-enable, invalidation during end reads)",
                 "tools/phx_home_snapshot.py decoder (--payload-hex offline) and package verify-only",
             ],
             "pending_hardware": [
