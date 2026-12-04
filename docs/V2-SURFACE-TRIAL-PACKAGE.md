@@ -51,6 +51,70 @@ manifest, but the userspace stage tool does **not** install them. A kernel
 change goes through the EFI/AuxKC path with a full EFI backup and a reboot,
 which is outside this package and this pass.
 
+## HOME-evidence diagnostic companion (separately pinned)
+
+The old PhxAccel `9fc92152` candidate has no read-only proof that
+`zcHomeLocked` actually observed the HUBP HOME latch, so its Phase 3 cannot be
+observed. The diagnostic companion adds only that evidence and two dedicated
+head-0 copy counters; it does not change scanout, latch/lease handling, the
+sysctl knob ABI or any default-off path.
+
+| item | value |
+|---|---|
+| executable SHA-256 | `2ac3b5724aaead232c3a613ec394ba7baeef742e980edc2bb0d47f2b93857022` |
+| UUID | `90644331-2EA0-3011-9F06-029C7C731D86` |
+| Info.plist | `CFBundleVersion` 0.2 |
+| source commit | the commit that adds `phx_dcn_home.h`, `phx_iop_copy.h` and the `phxfb.cpp` publication |
+| patch | `phxaccel-home-diagnostic.patch` in the package |
+| import delta | only `_sysctl_handle_opaque` (exported by the live BootKernelExtensions.kc) |
+| package | `build/surface-home-evidence/`, read back with `python3 -B tools/surface_home_evidence_package.py --verify-only` |
+| rebuild proof | `python3 -B tools/surface_home_evidence_package.py --rebuild-check` |
+
+The package keeps byte-identical copies of the old PhxAccel
+`9fc92152`/`8632A2AB`, PhxBringup `6fe41923`/`74942C6A` and the candidate and
+rollback NVMTL/Mesa pairs under `controls/`. It never rewrites
+`build/surface-pair` or `build/phx30`; those remain the immutable old package.
+
+Read-only HOME snapshot (all under the existing `fZcLock`; no physical address
+is exposed):
+
+| sysctl | meaning |
+|---|---|
+| `debug.phxfb_zc_home_snapshot` | 48-byte opaque, coherent snapshot: epoch u64 at 0; reason, outcome, flags, vmid, teardown, homeObserved, provenLatch, terminal at 8,12,16,20,24,28,32,36; reserved at 40 |
+| `debug.phxfb_zc_home_epoch` | monotonic attempt epoch; scalar mirrors must be retried until it is stable |
+| `debug.phxfb_zc_home_outcome` | 1 unarmed, 2 already-home, 3 latched, 4 teardown-complete, 5 teardown-incomplete, 6 disable-complete, 7 timeout, 8 invalid |
+| `debug.phxfb_zc_home_vmid` | HUBP_VMID0 read back; `0xffffffff` when readback was invalid |
+| `debug.phxfb_zc_home_addr_match` | 1 = programmed HUBP address equalled the expected HOME address |
+| `debug.phxfb_zc_home_observed` | 1 = steady HOME (address, EARLIEST_INUSE, VMID, pending/update status, format) was read back in this attempt |
+| `debug.phxfb_zc_home_terminal` | 1 = `disable-complete`, or `unarmed` with the gate off |
+| `debug.phxfb_zc_home_flags` | armed/address/earliest/pending/update/VMID/format/flip/teardown/gate/observed/pins bits |
+
+A new attempt starts a new epoch and clears the observation, so a prior
+presentation, sleep HOME or completed disable cannot answer it. A failed or
+invalid confirmation (`timeout`, `invalid`, `teardown-incomplete`) is never
+terminal. `unarmed` is explicit: zero-copy was not armed at observation time,
+which is the shared-only case, not a proven disable of an armed pipe.
+
+Captures (the package README repeats these with the shell commands):
+
+1. Take `debug.phxfb_zc_home_epoch`, `debug.nvaccel_iop_copy_h0` and
+   `debug.nvaccel_iop_copy_h0_us_sum` before closing the gate.
+2. `sysctl -w debug.phxfb_zerocopy=0`.
+3. Re-read the snapshot until the new epoch reports `outcome=6`,
+   `observed=1`, `terminal=1`, `vmid=0`, `addr_match=1`, with no new
+   `phxfb_zc_flips`/`phxfb_zc_presented`.
+4. Start the 2.0 s copy window only after step 3 first reports outcome 6.
+   Require `nvaccel_iop_copy_h0` and `nvaccel_iop_copy_h0_us_sum` deltas > 0
+   for the same quiet head 0 (keep `nvaccel_iop_ok_h1`..`_h4` deltas zero).
+   These counters are incremented only after the CPU copy loop completed a
+   head-0 frame. `src_surf`/`ok_h0` also count zero-copy flips and suppressed
+   frames, and `nvaccel_iop_flip_home` counts failed attempts, so they cannot
+   establish copies themselves.
+
+Phase gate: do not enable Phase 2 unless this diagnostic candidate is loaded
+and `debug.phxfb_zc_home_snapshot` exists. With only `9fc92152`, a
+shared-surface trial is allowed but direct scan must stay off.
+
 ## What the live machine actually shows (read-only, 2026-12-04)
 
 The identities recorded in `AGENTS.md` are stale for this machine. The
@@ -307,17 +371,22 @@ No live change. Packages, hashes, verify-only and drills only.
 
 ### Phase 2 — internal-display zero-copy (separate, after phase 1)
 
-Requires the pinned PhxAccel candidate loaded. The currently installed
-`c34ea49f` bundle is not that candidate and is not loaded, so this phase first
-needs an authorized EFI/AuxKC stage and reboot (full EFI backup); it cannot run
-from the userspace package alone.
+Requires the **HOME-evidence diagnostic** PhxAccel candidate
+(`2ac3b572...`/`90644331...`) loaded and `debug.phxfb_zc_home_snapshot`
+present. The currently installed `c34ea49f` bundle is neither, so this phase
+first needs an authorized EFI/AuxKC stage and reboot (full EFI backup); it
+cannot run from the userspace package alone. Do not enable this phase with the
+old `9fc92152` candidate: its HOME transition cannot be observed, so Phase 3
+would have to fall back to the unsound counter heuristics.
 
 1. Enable only the direct-scan gate: `sudo sysctl -w debug.phxfb_zerocopy=1`;
    read back = 1. Keep `debug.phx_surfshare=1`.
 2. Same-load acceptance: head 0 latch counters rise, `phxfb_zc_*` counters show
-   direct-scan presentation with no new faults/fallbacks, and CPU scanout copy
-   count/time for the direct-scan window are zero. Confirm the HOME/internal
-   panel picture is normal and pixel-correct before proceeding.
+   direct-scan presentation with no new faults/fallbacks, and
+   `debug.nvaccel_iop_copy_h0` / `_copy_h0_us_sum` deltas are zero for the
+   direct-scan window (the older `src_surf`/`ok_h0` counters also count flips
+   and cannot prove zero copies). Confirm the HOME/internal panel picture is
+   normal and pixel-correct before proceeding.
 
 ### Phase 3 — disable and restore copy-present
 
@@ -327,57 +396,31 @@ The order is part of the safety contract; do **not** run `recover` first.
    The 0 readback proves only the flag. The handler stores 0 and calls
    `zcDisableImmediate`/`zcHome(true)` but discards its `IOReturn`
    (`(void)fb->zcDisableImmediate()` in `phxfb_zerocopy_sysctl`), so a 0
-   readback is **not** proof that HOME was confirmed.
-2. **Require positive HOME evidence and normal copy-present before touching
-   anything else.** The counters cannot supply that proof by themselves:
-
-   - `debug.phxfb_zc_lease_acquired` counts pins that passed the page check;
-     `zcAcquireBackingLocked` releases a pin on a page mismatch *before*
-     incrementing it, and `zcReleasePin` increments
-     `debug.phxfb_zc_lease_released` on that successful release. A release can
-     therefore exist without a matching acquire. Absolute
-     `acquired == released` is unsound in both directions: page-mismatch
-     releases can make a clean HOME fail the equality, and a mismatch release
-     can cancel out an outstanding valid lease and make the equality pass with
-     a pin still held. Do not use it as a proof.
-   - `zcHomeLocked` calls `zcConfirmPresentedLocked()` on entry, so a release
-     observed just after the gate closes may belong to a prior in-flight frame,
-     not to the HOME transition. Define the window only after the counters have
-     settled: take a snapshot, wait at least two panel refresh intervals, take
-     a second snapshot, and require no new `phxfb_zc_flips` /
-     `phxfb_zc_presented` between them. Only deltas inside a settled window
-     mean anything.
-   - A rising `debug.phxfb_zc_lease_released` (with no new flips/presented)
-     proves that some pin was returned, not that the HUBP HOME address/VMID
-     latch was observed. `phxfb_zc_last_status` is the last flip status, and
-     `PhxDcnZeroCopyVmidsConsumed` records which VMIDs were used; neither
-     reports the HOME address or VMID latch. There is no read-only positive
-     HOME source in the current PhxAccel candidate.
-   - `debug.phxfb_zc_present_unconfirmed` and
-     `debug.phxfb_zc_scaled_release_deferred` must not rise in the settled
-     window.
-
-   For the same head-0 workload, the real copy-present counters are
-   `debug.nvaccel_iop_src_surf` (frames sourced from the IOSurface; the
-   zero-copy flip path increments this without a copy), `debug.nvaccel_iop_src_res`
-   (frames sourced from the accelerator's own VRAM resource and CPU-copied)
-   and `debug.nvaccel_iop_copy_us_sum` (cumulative microseconds in the CPU copy
-   loop, one entry per copied frame). These are device-wide, not per-head;
-   `debug.nvaccel_iop_ok_h0` is head 0 and `_h1`..`_h4` are the other heads.
-   Keep heads 1-4 quiet (zero deltas) and require `src_surf`/`src_res` **and**
-   `copy_us_sum` to rise for head 0 with no new zero-copy flips; `src_surf`
-   alone includes flips and is not copy evidence.
-
-   If positive HOME evidence is unavailable, stop here and leave both gates
-   and the staged userspace in place: phase 3 stays gated. Do not run
-   `recover` on a 0 readback, a stable counter, or the equality alone. The
-   minimal diagnostic that would unblock it (PhxAccel only, not part of this
-   round's immutable candidate) is a read-only record of the last
-   `zcHomeLocked` result plus the HUBP VMID/address observed after
-   `zcWaitLatched(0, fZcHomeAddr, ...)`, e.g. `debug.phxfb_zc_home_ok`,
-   `debug.phxfb_zc_home_vmid`, `debug.phxfb_zc_home_addr_lo/hi` and a
-   monotonic `debug.phxfb_zc_home_latched`; that is a new pinned PhxAccel
-   build with its own UUID/SHA and trial plan, not this userspace package.
+   readback is **not** proof that HOME was confirmed. With the diagnostic
+   candidate, read the positive evidence instead: a new
+   `debug.phxfb_zc_home_epoch` whose snapshot reports `outcome=6`
+   (`disable-complete`), `observed=1`, `terminal=1`, `vmid=0` and
+   `addr_match=1`. Require the coherent opaque snapshot for the decision; the
+   scalar mirrors are only valid when the epoch is stable across the reads.
+   `teardown-incomplete` (5) proves the latch but not copy-present safety;
+   `timeout`/`invalid` are failures; `unarmed` (1) is the shared-only case.
+2. **Require the diagnostic terminal snapshot and a normal copy-present
+   window before touching anything else.** The authoritative read is
+   `sysctl -b debug.phxfb_zc_home_snapshot`; require `outcome=6`,
+   `terminal=1`, `observed=1`, `vmid=0`, `addr_match=1`, and no new
+   `phxfb_zc_flips`/`phxfb_zc_presented`. Then start the copy window only
+   after that snapshot first reported outcome 6: record
+   `debug.nvaccel_iop_copy_h0` and `_copy_h0_us_sum`, wait 2.0 s (at least two
+   refresh intervals), and require both deltas > 0 for the same head 0 with
+   `nvaccel_iop_ok_h1`..`_h4` quiet. These are the only counters incremented
+   after a completed CPU copy; `src_surf`/`ok_h0` include zero-copy flips and
+   suppressed frames, and `nvaccel_iop_flip_home` counts failed attempts.
+   If the snapshot is absent (the old candidate) or any required value is
+   missing, stop here: phase 3 stays gated and both gates and the staged
+   userspace stay in place. Do not run `recover` on the old
+   `acquired == released` equality; a page-mismatch release is counted
+   without an acquire, so that equality can fail on a clean HOME or pass with
+   an outstanding lease.
 3. **Close/drain shared surfaces.** Quit every application that exported or
    imported a shared surface and confirm no such process remains (an active
    client is the holder; `RELEASE`/`CANCEL` stay available while the gate is
@@ -406,8 +449,11 @@ to proceed when that evidence is absent.
    pins the CPU grant rules. Pending: a real GPU write on one shared backing
    read back pixel-exact by a second process.
 2. **Same-load head 0 latch and CPU scanout copy count/time.** Existing:
-   offline latch/fence and DCN handoff unit tests; counter names in
-   `docs/BUILD36-DCN-ZC.md`. Pending: the hardware A/B in phase 2.
+   offline latch/fence and DCN handoff unit tests, `test_phx_dcn_home`
+   (unarmed/invalid/timeout/success/repeat/epoch plus the head-0 copy branch),
+   and the diagnostic candidate's `phxfb_zc_home_*` snapshot and
+   `nvaccel_iop_copy_h0*` counters. Pending: the hardware A/B in phase 2 and
+   the phase 3 windows.
 3. **P0 drop classification.** Existing: the NullMoth P0 drop rule is
    documented and unit-tested offline. Pending: no new P0 drops during the A/B
    window.
@@ -416,9 +462,10 @@ to proceed when that evidence is absent.
    links one inode, and the drills prove byte-identical restoration with the
    conf inode kept; `recover` refuses unrelated drift and recovers an
    interrupted write only through its durable progress record; the kernel gates
-   default 0. Pending: phase 3 on hardware, in the order above (zero-copy gate
-   0, positive HOME evidence and normal copy-present, sharing applications quit
-   and share gate 0, then `recover`, then relaunch).
+   default 0. The diagnostic candidate supplies the positive HOME snapshot and
+   the dedicated head-0 copy counters. Pending: phase 3 on hardware, in the
+   order above (zero-copy gate 0, outcome 6 + terminal + copy delta, sharing
+   applications quit and share gate 0, then `recover`, then relaunch).
 
 ## Rollback outside a staged trial
 
@@ -428,6 +475,28 @@ e826c41 pair is the closest reproducible userspace rollback, but it is not the
 live identity observed on this machine. Kernel changes are reverted only
 through the EFI/AuxKC path and its full EFI backup. No EFI, AuxKC, NVRAM or
 boot-set change is part of the userspace package.
+
+## Rollback: shared-surface only vs after a direct-scan trial
+
+These are different states and must not be described by the same evidence:
+
+- **Shared-surface rollback (direct scan never started).** Both gates stayed
+  0; `debug.phxfb_zerocopy` was never enabled, or the diagnostic snapshot is
+  absent/`unarmed` (1) with `terminal=1` because the gate is off. There is no
+  HOME transition to prove and no direct-scan teardown to claim. Quit the
+  sharing clients, set `debug.phx_surfshare=0`, run the surface-pair recover,
+  relaunch. Restore the old PhxAccel control only if the diagnostic kext was
+  installed; the shared-only trial did not depend on its HOME evidence.
+- **Rollback after a direct-scan trial.** Require the diagnostic snapshot
+  `outcome=6` (`disable-complete`), `observed=1`, `terminal=1`, `vmid=0`,
+  `addr_match=1` and the 2.0 s head-0 copy delta, in the Phase 3 order. Only
+  then quit the sharing clients, set `debug.phx_surfshare=0`, run the
+  surface-pair recover, relaunch, and restore the old PhxAccel
+  `9fc92152`/`8632A2AB` (or the live B20053A6) from the diagnostic package's
+  `controls/`. PhxBringup `6fe41923`/`74942C6A` and the NVMTL/Mesa
+  candidate/rollback pairs are separate controls and stay unchanged.
+- `teardown-incomplete` (5) proves the latch but not copy-present safety;
+  do not treat it as either rollback state, and do not run `recover` on it.
 
 ## Missing offline pieces (stated, not silently skipped)
 
