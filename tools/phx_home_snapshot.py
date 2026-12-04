@@ -369,7 +369,7 @@ def main():
         return 0
     print_snapshot(s, args.json)
     if args.require_disable:
-        problems = require_disable(s)
+        problems = require_disable(s, require_gate_off=True)
         if problems:
             raise SystemExit("disable proof FAILED: " + "; ".join(problems))
         print("disable proof OK")
