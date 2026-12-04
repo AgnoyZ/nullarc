@@ -122,6 +122,24 @@ build/vcndecode: tools/phxctl/vcndecode.cpp src/vcn/phx_vcn_vram_device.cpp src/
 	mkdir -p build
 	$(CXX) $(CXXFLAGS) $(INCLUDES) tools/phxctl/vcndecode.cpp src/vcn/phx_vcn_vram_device.cpp src/vcn/phx_video_decoder.cpp src/vcn/phx_h264_decoder.cpp src/vcn/phx_h264_vcn.cpp src/vcn/phx_h264_parser.cpp src/vcn/phx_hevc_decoder.cpp src/vcn/phx_hevc_vcn.cpp src/vcn/phx_hevc_parser.cpp src/vcn/phx_vcn_session.cpp src/vcn/phx_vcn_ring_transport.cpp -framework IOKit -framework CoreFoundation -o $@
 
+# Phase 1 selector-23 acceptance workload: ObjC++/Metal + the production selector-23 C client. Its GPU/driver path
+# is opt-in (`--live`); `make test-surface-accept` and tests/test_phx_surface_accept.py only run `--self-check`
+# (pure logic + a CPU-fixture two-process Mach-port/IOSurface plumbing run), which needs no GPU and no kext.
+build/phx_surface_accept: tools/phx_surface_accept.mm src/uapi/phx_surf_share_c.cpp src/uapi/phx_surf_share_client.cpp \
+        src/uapi/phx_surf_share_c.h src/uapi/phx_surf_share_client.h src/phxbringup/PhxNativeABI.h
+	mkdir -p build
+	$(CXX) -std=c++17 -O2 $(INCLUDES) -c src/uapi/phx_surf_share_c.cpp -o build/phx_ss_c.o
+	$(CXX) -std=c++17 -O2 $(INCLUDES) -c src/uapi/phx_surf_share_client.cpp -o build/phx_ss_client.o
+	$(CXX) -std=c++17 -O2 -Wall -Wextra -Wno-deprecated-declarations -fobjc-arc $(INCLUDES) \
+	    -c tools/phx_surface_accept.mm -o build/phx_surface_accept.o
+	$(CXX) -framework Metal -framework Foundation -framework IOSurface -framework IOKit -framework CoreFoundation \
+	    build/phx_surface_accept.o build/phx_ss_c.o build/phx_ss_client.o -o $@
+	codesign --force --sign - $@
+
+.PHONY: test-surface-accept
+test-surface-accept: build/phx_surface_accept
+	./build/phx_surface_accept --self-check
+
 $(TEST_BIN_DIR)/test_rdna3_ip_dcn: src/amd/rdna3_ip_blocks.cpp src/amd/rdna3_dcn314_scanout.cpp src/amd/rdna3_rebar_uma.cpp tests/test_rdna3_ip_dcn.cpp | $(TEST_BIN_DIR)
 	$(CXX) $(CXXFLAGS) $(INCLUDES) $^ -o $@
 
@@ -191,7 +209,7 @@ $(TEST_BIN_DIR)/test_nmplugin_video_decode_gate: tests/test_nmplugin_video_decod
 $(TEST_BIN_DIR)/test_mesa_nominate: tests/test_mesa_nominate.cpp src/nmplugin/ac_darwin_nominate.h | $(TEST_BIN_DIR)
 	$(CXX) $(CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all $< -o $@
 
-test: $(TESTS)
+test: $(TESTS) build/phx_surface_accept
 	python3 -B tests/test_release_pci_matches.py
 	python3 -B tests/test_render_surface_clear.py
 	python3 -B tests/test_nmplugin_render_pass_integrity.py
@@ -251,6 +269,7 @@ test: $(TESTS)
 	python3 -B tests/test_build34_exact_bootstrap_once.py
 	python3 -B tests/test_phx_vcndecode_tool.py
 	python3 -B tests/test_phx_home_snapshot.py
+	python3 -B tests/test_phx_surface_accept.py
 	python3 -B tests/test_build34_vcn_uma_power_trial.py
 	@echo "=== Running RDNA 3 Driver Unit Tests ==="
 	@for t in $(TESTS); do \

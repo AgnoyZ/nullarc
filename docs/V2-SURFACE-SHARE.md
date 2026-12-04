@@ -209,9 +209,25 @@ address or error string is returned.
   - `1027188` (the earlier #30 candidate) rebuilds to
     `0e5458a6772b190206e9b596456017a3950ce152bce8ebf39c660b4f9f5304ac`
     (`6E0918C4-D3F8-340A-8C05-BD3487D146EC`) — a transitional control only.
-- Not run here: two-process Native RADV/Metal readback on one backing, a real
+- `/Library/Extensions`-free Phase 1 workload: `make test-surface-accept`
+  (also `tests/test_phx_surface_accept.py`) builds `tools/phx_surface_accept.mm`
+  and runs its non-GPU `--self-check`: pure BGRA/pitch/bounds logic, the exact
+  kernel-refusal predicates (accept `BadArgument`/`NotFound`/`StaleHandle`,
+  reject gate-off `Unsupported` and I/O), and a CPU-fixture two-process run of
+  the exact Mach-port/IOSurface handoff (25/25). The frozen executable and
+  sources are in `build/surface-accept/` (`tools/surface_accept_package.py
+  --verify-only` and `--rebuild-check`, hash `3ac034bd...`). The opt-in
+  `--live` path is the real GPU + selector-23 workload the Phase 1 runbook
+  names; it was not run in this offline pass. It fails (exit 1) if SURFSHARE is
+  withheld or any positive EXPORT/IMPORT fails, and returns 20 only when both
+  ends' authorization and the pixel phases are proven and the sole gap is the
+  same-connection RADV submit ticket.
+- Not run here: the `--live` GPU/Metal readback, a real
   DCN scanout of a shared plane, any hardware presentation. Those are
-  coordinator-side acceptance steps.
+  coordinator-side acceptance steps. The live workload's selector-23
+  ARM/READY/COMPOSITE leg is expected to be SKIP standalone (no N48N submit
+  ticket on its own connection); the production RADV winsys must record the
+  submit, so that is reported as a missing observation, never a pass.
 
 ## Known gaps and #28-dependent interfaces
 
@@ -259,8 +275,12 @@ address or error string is returned.
   refuses an empty/mismatched ARM ACK instead of falling back to a guessed
   seq. The plugin remains opt-in (`NVMTL_PHX_SURFSHARE=1`) and fails open.
   Real selector-23 capability, DCN latch and GPU completion remain hardware
-  evidence; the two-process Mach-port probe (`tools/phx_surface_xfer_probe.c`,
+  evidence. The two-process Mach-port probe (`tools/phx_surface_xfer_probe.c`,
   8/8) proves only OS IOSurface authority across processes, not a GPU fence.
+  `tools/phx_surface_accept.mm` combines that handoff with a real Metal
+  render/clear and the production selector-23 client; its offline `--self-check`
+  proves the plumbing, not a GPU fence, and its `--live` fence leg is SKIP
+  until a real N48N submit ticket is recorded on the same connection.
 
 ## Increments and rollback
 
@@ -273,15 +293,25 @@ address or error string is returned.
 
 The two bundles are separate artefacts. Rollback has two distinct states:
 
-**Shared-surface only (direct scan never started).** Both gates stayed 0, so
-there is no HOME transition to prove. Quit the sharing clients, set
-`debug.phx_surfshare=0`, run the surface-pair recover, relaunch. If the
-diagnostic candidate was installed, its request snapshot reads `state=none`
-(0) or `state=unarmed` (4), never `complete`, with `terminal=0`; that is the
-explicit "no direct scan" semantics, not a latch claim.
+**Shared-surface only (direct scan never started).** The direct-scan gate
+`debug.phxfb_zerocopy` stayed 0 for the whole trial (`debug.phx_surfshare` was
+1 to run the shared path and is closed during recovery), so there is no HOME
+transition to prove. Quit the sharing clients, set `debug.phx_surfshare=0`,
+run the surface-pair recover, relaunch. If the diagnostic candidate was
+installed, its request snapshot reads `state=none` (0) or `state=unarmed` (4),
+never `complete`, with `terminal=0`; that is the explicit "no direct scan"
+semantics, not a latch claim.
 
 **After a direct-scan trial.** Run this after the display and system power
-have settled awake; a sleep/wake revokes the proof even with the gate off.
+have settled awake; a sleep/wake revokes the proof even with the gate off
+(it clears the retained HOME address and leaves `fZcArmed` false). Re-closing
+the already-off gate after such a transition opens a new request but reports
+`state=unarmed` with `terminal=0`, never a HOME proof; do not treat it as
+verified and do not run `recover` on it. The established recovery is either an
+explicitly authorized fresh direct-scan period (`debug.phxfb_zerocopy=1`,
+let the display arm and present, then `0`) or a reboot to the 0 defaults
+followed by the shared-surface rollback; the exact order and disposition are in
+`docs/V2-SURFACE-TRIAL-PACKAGE.md` phase 3.
 Close the direct-scan gate first: `sysctl -w debug.phxfb_zerocopy=0`, then
 require positive HOME evidence from the diagnostic PhxAccel
 (`debug.phxfb_zc_home_snapshot`, decoded once: `state=complete`,
