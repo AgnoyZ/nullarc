@@ -23,14 +23,28 @@ void nvmtl_surf_share_register_provider(void *icd_handle);
 // Provider callback: record a successful submit under its exact surface/plane/generation.
 void nvmtl_ss_provider_note_submit_for(uint64_t seq, uint32_t surfaceID, uint32_t plane, uint32_t generation);
 
+/* The exact receipt returned by one producer submit, including the connection that received its kernel ticket.
+ * Production publication consumes this value; the surface/plane/generation/seq tuple alone is not enough because
+ * tickets are scoped to the io_connect_t that made them. */
+typedef struct {
+    uint64_t connection;
+    uint64_t seq;
+    uint32_t surfaceID, plane, generation;
+} nvmtl_ss_publish_receipt_t;
+
 /* Producer transaction: a caller that has just made a RADV submit on the borrowed N48N connection declares the
  * exact IOSurface backing that submit wrote. The ticket is recorded for that surface/plane/generation only; a
  * NULL gss sequence or a zero surface/generation records nothing. It is safe on the old path. */
 int nvmtl_ss_note_submit_transaction(uint64_t seq, uint32_t surfaceID, uint32_t plane, uint32_t generation);
 
-/* Publish a specific recorded frame identity. No newest-seq and no all-bindings broadcast: the exact
- * generation must still be the one recorded with the ticket. Returns 0 only after the kernel ACKed ARM and
- * COMPOSITE for that same ticket. */
+/* Publish ONE exact submit receipt. The receipt is the one captured under nvmtl_submit_mutex for this command
+ * buffer: its connection must still be the registered submitter, its backing must still be bound, and ARM must ACK
+ * the same seq before COMPOSITE. No newest-ticket lookup; a stale or closed-connection receipt is refused. Returns
+ * 0 only after the kernel ACKed ARM and COMPOSITE for that exact receipt. */
+int nvmtl_ss_publish_receipt(const nvmtl_ss_publish_receipt_t *receipt, uint64_t *seqOut);
+
+/* Legacy publish path: looks up a ticket by exact generation in the process ring. Kept for old callers and tests;
+ * the production frame path must use nvmtl_ss_publish_receipt() so it also names the submitting connection. */
 int nvmtl_ss_publish_frame(uint32_t surfaceID, uint32_t plane, uint32_t generation, uint64_t *seqOut);
 
 // 1 when the service is usable (this process's winsys connection is registered and the plugin is opted in); the

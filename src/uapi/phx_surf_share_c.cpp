@@ -267,6 +267,17 @@ uint64_t phx_ss_submit_for_surface_generation(uint32_t surfaceID, uint32_t plane
     return best;
 }
 
+int phx_ss_submit_recorded(uint64_t seq, uint32_t surfaceID, uint32_t plane, uint32_t generation) {
+    if (!seq || !surfaceID || !generation) return 0;
+    for (uint32_t i = 0; i < kSurfaceTickets; ++i) {
+        if (__atomic_load_n(&gSurfaceTickets[i].seq, __ATOMIC_ACQUIRE) == seq &&
+            gSurfaceTickets[i].surfaceID == surfaceID && gSurfaceTickets[i].plane == plane &&
+            gSurfaceTickets[i].generation == generation)
+            return 1;
+    }
+    return 0;
+}
+
 void phx_ss_clear_submits(void) {
     phx::share::clearSubmitTickets();
     for (uint32_t i = 0; i < kSurfaceTickets; ++i) {
