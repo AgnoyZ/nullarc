@@ -1,27 +1,44 @@
-Selector-23 acceptance trace: name the GemVa arguments AND the io_connect_t that carried the call.
+Selector-23 acceptance trace: name the GemVa arguments AND the exact transport lifetime that carried the call.
 
 The 64d5a34 live trial recorded "trace sel 5 nsin 0 stin 64 -> IOReturn 0x00000000", which proves a selector-5
 call succeeded but not which BO, operation, flags or VA it mapped -- nor which IOKit connection received it. With
 the kernel generation-0 ARM fix the next live run needs the exact production GEM_VA success (same N48N connection,
 canonical Shared BO, read/write permissions), not an inference from the absence of a flags=0xe refusal.
 
-This extends the EXISTING opt-in trace (RADV_DARWIN_TRACE=1, stderr only) for selector 5 only. It reads the
-concrete transport connection from the ops table (never a process-global guess) and prints pid + registration
-order, which disambiguate a numeric io_connect_t reused after close. No ABI, authorization, default log or
-presentation path changes; there is no new IOKit call. The Mesa binary paired with the kernel fix is rebuilt with
-this patch for the next trial; the previous 0012 revision (handle/flags/VA only) remains recorded in the bce18c1
-evidence and was never built into a sealed dylib.
+This extends the EXISTING opt-in trace (RADV_DARWIN_TRACE=1, stderr only) for selector 5 only. The real iokit_ctx
+assigns one registration ordinal when it is created and stores it; kcall returns that ordinal with the concrete
+io_connect_t from the same context. A process-wide counter read after the operation would mislabel A as B when B
+registers concurrently, and a numeric io_connect_t reused by a later context must be a new lifetime. The line keeps
+pid + conn + reg, so A/B interleaving and sequential handle reuse are attributable. No ABI, authorization, default
+log or presentation path changes; there is no new IOKit call. The host test in this patch drives two transport
+contexts interleaved and one sequential reuse through the real kcall trace.
 
 Applies after 0008..0011 with patch -p1 on the exact source that produced the sealed candidate
 libvulkan_radeon.dylib bdf08e51 (Mesa baseline b66b7e4b + candidate patches 01..19 + 0008..0011).
+
 --- a/src/amd/common/darwin/ac_darwin_kext.h
 +++ b/src/amd/common/darwin/ac_darwin_kext.h
-@@ -89,6 +89,8 @@
+@@ -78,6 +78,14 @@
+ /* SMUIO GOLDEN_TSC upper/lower (Phoenix, SMUIO 13.0.7): the 100 MHz counter the CP stamps; ReadRegs answers it for
+  * every client (PhxBringup build 31) */
+ #define ACD_GOLDEN_TSC_UPPER_REG   0x16a2du
++
++/* Stable identity of the transport this ops table calls through. `registration` is assigned once when a real
++ * iokit_ctx is created; it never changes for that context, so a call on A cannot be labelled with B's later
++ * registration (or with a new lifetime that reused A's numeric io_connect_t). */
++struct acd_kext_identity {
++   uint64_t connection;
++   uint64_t registration;
++};
+ 
+ struct acd_kext_ops {
+    /* IOConnectCallMethod; returns the kern_return_t / IOReturn. */
+@@ -89,6 +97,8 @@
     int (*unmap)(void *ctx, uint32_t handle, void *addr);
     /* IOServiceClose. */
     void (*close)(void *ctx);
-+   /* The concrete io_connect_t this ops table calls on; 0 for a transport without one. */
-+   uint64_t (*connection)(void *ctx);
++   /* The concrete io_connect_t and its lifetime ordinal; both 0 for a transport without one. */
++   struct acd_kext_identity (*identity)(void *ctx);
     /* CLOCK_MONOTONIC in ns; NULL = clock_gettime. */
     uint64_t (*now_ns)(void *ctx);
  };
@@ -35,27 +52,7 @@ libvulkan_radeon.dylib bdf08e51 (Mesa baseline b66b7e4b + candidate patches 01..
  
  /* ---- the mirrored structs must be layout-identical to their drm twins (D2) ---- */
  _Static_assert(sizeof(struct n48n_gem_create_in) == 32, "gem_create_in size");
-@@ -101,6 +102,10 @@
- /* The connection the IOKit transport just adopted; recorded before the kext is created so a targeted submit can
-  * find its slot without a second handle being passed through the DRM layer. */
- static uint64_t acd_ss_adopted_connection;
-+/* Registration ordering, incremented on every successful adopt. A numeric io_connect_t can be reused after
-+ * close, so a trace line carries this with the pid and the concrete connection: same number + later registration
-+ * is a different lifetime. */
-+static uint32_t acd_ss_registration;
- 
- const struct acd_surf_share_provider *
- acd_surf_share_provider(void)
-@@ -118,6 +123,8 @@
- acd_surf_share_adopt_connection(uint64_t connection)
- {
-    __atomic_store_n(&acd_ss_adopted_connection, connection, __ATOMIC_RELEASE);
-+   if (connection)
-+      __atomic_add_fetch(&acd_ss_registration, 1u, __ATOMIC_RELAXED);
- }
- 
- /* The process's live native kext connection (0 when none is adopted). acd_create_bo_from_user_mem compares a
-@@ -360,9 +367,25 @@
+@@ -360,9 +361,27 @@
  {
     int kr = k->ops.call(k->ctx, sel, sin, nsin, stin, stinsz, sout, nsout, stout, stoutsz);
     const int r = acd_kr_to_errno(sel, kr);
@@ -63,22 +60,24 @@ libvulkan_radeon.dylib bdf08e51 (Mesa baseline b66b7e4b + candidate patches 01..
 -      fprintf(stderr, "radv-darwin: trace sel %u nsin %u stin %zu -> IOReturn 0x%08x errno %d\n", sel, nsin, stinsz,
 -              (unsigned)kr, r);
 +   if (trace_enabled()) {
-+      /* The selectors below are the ones that establish the canonical Shared BO map. The transport's concrete
-+       * io_connect_t is read from the ops table (never a process-global guess); pid + registration order
-+       * disambiguate a numeric io_connect_t reused after close. Opt-in (RADV_DARWIN_TRACE=1), stderr only: no
-+       * ABI, authorization, default log or presentation change. */
-+      const unsigned long long conn =
-+         (unsigned long long)(k->ops.connection ? k->ops.connection(k->ctx) : 0);
-+      const unsigned reg = __atomic_load_n(&acd_ss_registration, __ATOMIC_RELAXED);
++      /* The selectors below are the ones that establish the canonical Shared BO map. The transport identity
++       * (concrete io_connect_t + ordinal assigned once when that context was created) is read from the ops
++       * table, never from a process-global counter after the operation. A call on A therefore keeps A's label
++       * when B registers concurrently, and a later lifetime that reuses A's numeric handle has a new ordinal.
++       * Opt-in (RADV_DARWIN_TRACE=1), stderr only: no ABI, authorization, default log or presentation change. */
++      const struct acd_kext_identity id =
++         k->ops.identity ? k->ops.identity(k->ctx) : (struct acd_kext_identity){0};
 +      if (sel == ACD_SEL_GEM_VA && stin && stinsz == sizeof(struct n48n_gem_va)) {
 +         const struct n48n_gem_va *va = (const struct n48n_gem_va *)stin;
-+         fprintf(stderr, "radv-darwin: trace sel %u gem_va pid %d conn %llu reg %u handle %u op %u flags 0x%x "
-+                 "va 0x%llx off 0x%llx size 0x%llx -> IOReturn 0x%08x errno %d\n", sel, (int)getpid(), conn, reg,
-+                 va->handle, va->operation, va->flags, (unsigned long long)va->va_address,
++         fprintf(stderr, "radv-darwin: trace sel %u gem_va pid %d conn %llu reg %llu handle %u op %u flags 0x%x "
++                 "va 0x%llx off 0x%llx size 0x%llx -> IOReturn 0x%08x errno %d\n", sel, (int)getpid(),
++                 (unsigned long long)id.connection, (unsigned long long)id.registration, va->handle,
++                 va->operation, va->flags, (unsigned long long)va->va_address,
 +                 (unsigned long long)va->offset_in_bo, (unsigned long long)va->map_size, (unsigned)kr, r);
 +      } else {
-+         fprintf(stderr, "radv-darwin: trace sel %u pid %d conn %llu reg %u nsin %u stin %zu -> IOReturn 0x%08x "
-+                 "errno %d\n", sel, (int)getpid(), conn, reg, nsin, stinsz, (unsigned)kr, r);
++         fprintf(stderr, "radv-darwin: trace sel %u pid %d conn %llu reg %llu nsin %u stin %zu -> IOReturn "
++                 "0x%08x errno %d\n", sel, (int)getpid(), (unsigned long long)id.connection,
++                 (unsigned long long)id.registration, nsin, stinsz, (unsigned)kr, r);
 +      }
 +   }
     return r;
@@ -86,24 +85,202 @@ libvulkan_radeon.dylib bdf08e51 (Mesa baseline b66b7e4b + candidate patches 01..
  
 --- a/src/amd/common/darwin/ac_darwin_iokit.c
 +++ b/src/amd/common/darwin/ac_darwin_iokit.c
-@@ -139,6 +139,12 @@
+@@ -22,6 +22,7 @@
+ struct iokit_ctx {
+    io_connect_t conn;
+    bool proxy; /* opened through NMXAccel: BO_CREATE and BO_IMPORT_HOST go as 15 and 16 */
++   uint64_t registration; /* assigned once at creation; never shared with another context */
+ };
+ 
+ /* PhxAccel's accelerator hands RADV a proxy of the PhxBringup client (type 'N48N'): a sandbox that admits only
+@@ -29,6 +30,11 @@
+  * selector 3 nor 21, so those travel as 15 and 16. */
+ #define ACD_PROXY_SERVICE "NMXAccel"
+ 
++/* Assign one ordinal per real transport lifetime. The value is copied into the context and read only from
++ * there afterwards, so two live contexts and a later reuse of the same io_connect_t number cannot borrow each
++ * other's registration label. */
++static uint64_t acd_iokit_registration;
++
+ /* Keep the original IOReturn before acd_kr_to_errno merges NoMemory and NoResources.
+  * Eight failures per operation per process, including concurrent clients; no pointer/VA values.
+  * No extra IOKit calls, allocation retries or changes to the transport's return value.
+@@ -139,6 +145,16 @@
     free(c);
  }
  
-+static uint64_t
-+iokit_connection(void *ctx)
++static struct acd_kext_identity
++iokit_identity(void *ctx)
 +{
-+   return (uint64_t)((struct iokit_ctx *)ctx)->conn;
++   const struct iokit_ctx *c = ctx;
++   return (struct acd_kext_identity){
++      .connection = (uint64_t)c->conn,
++      .registration = c->registration,
++   };
 +}
 +
  int
  acd_kext_open_iokit(struct acd_kext **out)
  {
-@@ -211,6 +217,7 @@
+@@ -195,6 +211,7 @@
+    }
+    c->conn = conn;
+    c->proxy = proxy;
++   c->registration = __atomic_add_fetch(&acd_iokit_registration, 1u, __ATOMIC_RELAXED);
+    /* The kernel records submit tickets on THIS io_connect_t. Hand it to the
+     * installed provider so the plugin negotiates selector 23 on the same
+     * connection instead of opening a second one that never saw the ticket. */
+@@ -211,6 +228,7 @@
        .map = iokit_map,
        .unmap = iokit_unmap,
        .close = iokit_close,
-+      .connection = iokit_connection,
++      .identity = iokit_identity,
     };
     *out = acd_kext_create(&ops, c);
     return *out ? 0 : -ENOMEM;
+--- /dev/null
++++ b/src/amd/common/darwin/test/acd_kext_identity_test.c
+@@ -0,0 +1,143 @@
++/*
++ * Host test for the opt-in selector-5 trace identity: the connection and
++ * registration ordinal come from the same transport context and never from a
++ * process-wide counter read after the call.
++ *
++ * Build and run:
++ *   clang -std=gnu11 -I include -I include/darwin -I src/amd/common/darwin \
++ *     src/amd/common/darwin/test/acd_kext_identity_test.c \
++ *     src/amd/common/darwin/ac_darwin_kext.c -o acd_kext_identity_test
++ *   ./acd_kext_identity_test
++ */
++#include "ac_darwin_kext.h"
++
++#include <errno.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++
++int acd_mock_open(struct acd_kext **out) { (void)out; return -ENODEV; }
++int acd_kext_open_iokit(struct acd_kext **out) { (void)out; return -ENODEV; }
++
++static int failures, checks;
++#define CHECK(c)                                                                                   \
++   do {                                                                                            \
++      checks++;                                                                                    \
++      if (!(c)) {                                                                                  \
++         failures++;                                                                               \
++         printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c);                                       \
++      }                                                                                            \
++   } while (0)
++
++struct fake {
++   uint64_t connection;
++   uint64_t registration;
++};
++
++static int
++fake_call(void *ctx, uint32_t sel, const uint64_t *sin, uint32_t nsin, const void *stin, size_t stinsz,
++          uint64_t *sout, uint32_t *nsout, void *stout, size_t *stoutsz)
++{
++   (void)ctx; (void)sel; (void)sin; (void)nsin; (void)stin; (void)stinsz;
++   (void)sout; (void)nsout; (void)stout; (void)stoutsz;
++   return 0;
++}
++
++static struct acd_kext_identity
++fake_identity(void *ctx)
++{
++   const struct fake *f = ctx;
++   return (struct acd_kext_identity){.connection = f->connection, .registration = f->registration};
++}
++
++static struct acd_kext *
++mk(struct fake *f)
++{
++   const struct acd_kext_ops ops = {.call = fake_call, .identity = fake_identity};
++   return acd_kext_create(&ops, f);
++}
++
++int
++main(void)
++{
++   char path[] = "/tmp/acd-kext-identity-XXXXXX";
++   int fd = mkstemp(path);
++   if (fd < 0) {
++      perror("mkstemp");
++      return 1;
++   }
++   close(fd);
++   if (!freopen(path, "w", stderr)) {
++      perror("freopen");
++      return 1;
++   }
++   setenv("RADV_DARWIN_TRACE", "1", 1);
++
++   struct fake a = {.connection = 0x100, .registration = 17};
++   struct fake b = {.connection = 0x200, .registration = 18};
++   struct fake reuse = {.connection = 0x100, .registration = 19};
++   struct acd_kext *ka = mk(&a);
++   struct acd_kext *kb = mk(&b);
++   CHECK(ka && kb && ka != kb);
++
++   struct drm_amdgpu_gem_va va = {
++      .handle = 0x44,
++      .operation = 3,
++      .flags = 0x5,
++      .va_address = 0x100000000ull,
++      .offset_in_bo = 0x20,
++      .map_size = 0x1000,
++   };
++   CHECK(acd_kext_gem_va(ka, &va) == 0);
++   CHECK(acd_kext_gem_va(kb, &va) == 0);
++   CHECK(acd_kext_gem_va(ka, &va) == 0); /* A after B registered: still A's ordinal */
++   acd_kext_destroy(kb);
++   struct acd_kext *kr = mk(&reuse); /* same numeric connection, new lifetime */
++   CHECK(kr && acd_kext_gem_va(kr, &va) == 0);
++   acd_kext_destroy(ka);
++   acd_kext_destroy(kr);
++   fflush(stderr);
++
++   FILE *f = fopen(path, "r");
++   CHECK(f != NULL);
++   unsigned conns[4] = {0}, regs[4] = {0}, handles[4] = {0};
++   unsigned n = 0;
++   if (f) {
++      char line[512];
++      while (fgets(line, sizeof(line), f) && n < 4) {
++         unsigned sel, handle, op, flags;
++         int pid, ioreturn_errno;
++         unsigned long long conn, reg, addr, off, size;
++         unsigned ioreturn;
++         if (sscanf(line,
++                    "radv-darwin: trace sel %u gem_va pid %d conn %llu reg %llu handle %u op %u flags 0x%x "
++                    "va 0x%llx off 0x%llx size 0x%llx -> IOReturn 0x%08x errno %d",
++                    &sel, &pid, &conn, &reg, &handle, &op, &flags, &addr, &off, &size, &ioreturn,
++                    &ioreturn_errno) == 12) {
++            CHECK(sel == ACD_SEL_GEM_VA);
++            CHECK(pid == (int)getpid());
++            CHECK(handle == va.handle && op == va.operation && flags == va.flags);
++            CHECK(addr == va.va_address && off == va.offset_in_bo && size == va.map_size);
++            CHECK(ioreturn == 0 && ioreturn_errno == 0);
++            conns[n] = (unsigned)conn;
++            regs[n] = (unsigned)reg;
++            handles[n] = handle;
++            n++;
++         }
++      }
++      fclose(f);
++   }
++   unlink(path);
++
++   CHECK(n == 4);
++   CHECK(conns[0] == 0x100 && regs[0] == 17); /* A */
++   CHECK(conns[1] == 0x200 && regs[1] == 18); /* B */
++   CHECK(conns[2] == 0x100 && regs[2] == 17); /* interleaved A stays A */
++   CHECK(conns[3] == 0x100 && regs[3] == 19); /* numeric reuse is a new lifetime */
++   CHECK(handles[0] == 0x44 && handles[1] == 0x44 && handles[2] == 0x44 && handles[3] == 0x44);
++
++   printf("acd_kext_identity_test: %d checks, %d failures\n", checks, failures);
++   return failures != 0;
++}

@@ -10,10 +10,13 @@
 #include "../src/uapi/phx_surf_share_c.h"
 #include "../src/uapi/phx_surf_share_client.h"
 
+#include <atomic>
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>
 #include <cstdint>
+#include <thread>
+#include <vector>
 
 extern phx::share::Transport *(*gPhxSsTransportFactory)();
 
@@ -114,12 +117,31 @@ void testPublishChainAndRefusals() {
     std::puts("[PASS] evidence is default-off; opt-in adds one READY, never changes a refusal");
 }
 
+void testEvidenceCacheRace() {
+    // The evidence decision is read from adopt/bind/nominate without a common lock. One racing compare-exchange
+    // must publish one value; every caller sees the same final state, never a torn/partly initialized cache.
+    setenv("NVMTL_PHX_SS_EVIDENCE", "1", 1);
+    nvmtl_ss_test_reset_evidence();
+    std::atomic<int> bad{0};
+    std::vector<std::thread> threads;
+    for (int i = 0; i < 8; i++)
+        threads.emplace_back([&bad]() {
+            for (int j = 0; j < 2000; j++)
+                if (nvmtl_ss_test_evidence_on() != 1) bad.fetch_add(1, std::memory_order_relaxed);
+        });
+    for (auto &thread : threads) thread.join();
+    assert(bad.load() == 0);
+    nvmtl_ss_test_set_evidence(0);
+    std::puts("[PASS] evidence enable cache is race-free across concurrent readers");
+}
+
 } // namespace
 
 int main() {
     std::puts("=== nvmtl production publish (offline, fake selector 23) ===");
     phx_ss_clear_submits();
     testPublishChainAndRefusals();
+    testEvidenceCacheRace();
     std::puts("=== all nvmtl production publish tests PASSED ===");
     return 0;
 }

@@ -195,8 +195,8 @@ $(TEST_BIN_DIR)/test_nvmtl_publish: tests/test_nvmtl_publish.cpp tests/fake_surf
         src/nmplugin/nvmtl_surf_share.c src/nmplugin/nvmtl_surf_share.h \
         src/uapi/phx_surf_share_c.cpp src/uapi/phx_surf_share_c.h \
         src/uapi/phx_surf_share_client.cpp src/uapi/phx_surf_share_client.h | $(TEST_BIN_DIR)
-	$(CC) -std=c11 -Wall -Wextra -O1 -Isrc -Isrc/uapi -c src/nmplugin/nvmtl_surf_share.c -o $(TEST_BIN_DIR)/nvmtl_surf_share_pub.o
-	$(CXX) $(CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all $(INCLUDES) \
+	$(CC) -std=c11 -DNVMTL_SS_TEST -Wall -Wextra -O1 -Isrc -Isrc/uapi -c src/nmplugin/nvmtl_surf_share.c -o $(TEST_BIN_DIR)/nvmtl_surf_share_pub.o
+	$(CXX) $(CXXFLAGS) -DNVMTL_SS_TEST -fsanitize=address,undefined -fno-sanitize-recover=all $(INCLUDES) \
 	    tests/test_nvmtl_publish.cpp $(TEST_BIN_DIR)/nvmtl_surf_share_pub.o src/uapi/phx_surf_share_c.cpp \
 	    src/uapi/phx_surf_share_client.cpp -framework IOKit -framework CoreFoundation -o $@
 
