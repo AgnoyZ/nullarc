@@ -36,6 +36,11 @@ REQUIRED = [
     "a failed first GPU frame withholds the surface handoff",
     "StaleHandle refusal rejects wire NotFound",
     "a recorded StaleHandle mismatch (wire NotFound) exits 1, never 20",
+    "export span: default 641x361 rounds the 947264 B allocation up to a 4 KiB page span (950272)",
+    "export span: 640x360 stays the page-aligned 921600 B allocation",
+    "export span refuses visible rows that do not fit the aligned allocation",
+    "export span refuses a zero or non-power-of-two alignment",
+    "export span refuses an alignment round-up that overflows",
 ]
 
 

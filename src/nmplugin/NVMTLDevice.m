@@ -24,6 +24,7 @@
 #include "nvmtl_video_decode_gate.h"
 #include "nvmtl_log_failure.h"
 #include "nvmtl_surf_share.h"   /* selector 23: bind/arm only, opt-in, never a pixel path */
+#include "../uapi/phx_surf_span.h"   /* ONE export/import span rule, shared with the Phase 1 probe */
 #include <sys/sysctl.h>
 #ifndef NVMTL_RELEASE
 #define NVMTL_RELEASE 0
@@ -961,11 +962,11 @@ static void nvmtl_surf_share_bind_surface(IOSurfaceRef surf, NVMTLTexture *t)
      * merely the visible rows: RADV maps the imported buffer at its real render VA, and the kernel refuses a map
      * that runs past the Bo. `span` is the same value the host import uses below. */
     const uint64_t row = IOSurfaceGetBytesPerRow(surf);
-    uint64_t len = row * IOSurfaceGetHeight(surf);
     const size_t al = nvmtl_vk_host_import_align();
     const size_t alloc = IOSurfaceGetAllocSize(surf);
-    if (al && alloc) { const uint64_t span = (alloc + al - 1) & ~(uint64_t)(al - 1); if (span >= len) len = span; }
-    if (nvmtl_surf_share_bind(sid, 0, nvmtl_surf_share_fourcc(IOSurfaceGetPixelFormat(surf)),
+    uint64_t len = 0;
+    if (phx_surface_export_span(row * IOSurfaceGetHeight(surf), alloc, al, &len) == 0 &&
+        nvmtl_surf_share_bind(sid, 0, nvmtl_surf_share_fourcc(IOSurfaceGetPixelFormat(surf)),
                               (uint32_t)IOSurfaceGetWidth(surf), (uint32_t)IOSurfaceGetHeight(surf),
                               (uint32_t)row, len) == 0) {
         // The registry generation is not exposed to userspace in v1 (the cookie is an opaque token); the
@@ -993,8 +994,11 @@ static int nvmtl_surface_image_create(NVMTLTexture *t, IOSurfaceRef surf, NSUInt
         void *base = IOSurfaceGetBaseAddress(surf);
         const size_t row = IOSurfaceGetBytesPerRow(surf), sh = IOSurfaceGetHeight(surf), al = nvmtl_vk_host_import_align();
         // the surface is mapped in whole pages: its allocation rounded up to the import alignment is still its own
-        const size_t alloc = IOSurfaceGetAllocSize(surf), span = al ? (alloc + al - 1) & ~(al - 1) : 0;
-        if (base && al && !((uintptr_t)base & (al - 1)) && alloc && (size_t)w * (bpp ? bpp : 4) <= row
+        const size_t alloc = IOSurfaceGetAllocSize(surf);
+        uint64_t span64 = 0;
+        const int spanOk = phx_surface_export_span(row * sh, alloc, al, &span64);
+        const size_t span = spanOk == 0 ? (size_t)span64 : 0;
+        if (base && al && !((uintptr_t)base & (al - 1)) && alloc && span && (size_t)w * (bpp ? bpp : 4) <= row
             && h <= sh && row % 32 == 0 && row * (h - 1) + (size_t)w * (bpp ? bpp : 4) <= alloc) {
             /* Export FIRST so the canonical Shared Bo exists, then run the host import through the nomination
              * sequence: RADV wraps that Bo only when this exact import consumed the nomination, and the grant is

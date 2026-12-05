@@ -43,6 +43,17 @@ CANDIDATE_COMMIT = "1d66df7ecb9b0014604c23b68f600716ab17131e"
 ROLLBACK_COMMIT = "e826c41fda12903ece12f39ca978fec284e74f13"
 BASELINE_COMMIT = "973673ec827b10af2ad2cc09daf9e550453c6041"
 
+# Sealed packages already on disk carry their own candidate pins; --verify-only selects the row by the
+# manifest's candidate_commit so freezing a newer pair never re-labels or breaks an older package.
+KNOWN_CANDIDATE_PINS = {
+    "1d66df7ecb9b0014604c23b68f600716ab17131e":
+        ("adea6fe9d31b1821ea063182210ec461508e3935b16254c85ee42ed60c47d2bc",
+         "28d588c88dbe2d4fdc4015229274340c4ebb975b104dfc3a27ea6d91634afaa1"),
+    "4dfbbc5f764af5e054178ca6b9deeb19995c920d":
+        ("280339c002b5e454c41e28792b3ea6a7b40f4c23f57b43086d1d95be90769648",
+         "28d588c88dbe2d4fdc4015229274340c4ebb975b104dfc3a27ea6d91634afaa1"),
+}
+
 # Kernel companions that carry the two switches this trial documents.  They are
 # built from the same tree as the userspace pair (the surface-share commits did
 # not touch src/phxbringup or src/phxaccel) and are byte-identical to the
@@ -213,7 +224,7 @@ def copy_artifact(src, dest):
 
 
 def pair_entry(commit, nvmtl_path, nvmtl_sha, mesa_path, mesa_sha, mesa_inputs, expect_exports,
-               forbid_v1=False):
+               forbid_v1=False, based_on=None):
     expect_hash(f"{commit[:7]} NVMTL", nvmtl_path, nvmtl_sha)
     expect_hash(f"{commit[:7]} Mesa", mesa_path, mesa_sha)
     got = exports(mesa_path)
@@ -226,12 +237,15 @@ def pair_entry(commit, nvmtl_path, nvmtl_sha, mesa_path, mesa_sha, mesa_inputs, 
             raise RuntimeError(f"{commit[:7]} Mesa still exports v1 names {stale}")
     nv = copy_artifact(nvmtl_path, WORK / "pairs" / commit[:7] / "NVMTLDriver.new")
     me = copy_artifact(mesa_path, WORK / "pairs" / commit[:7] / "libvulkan_radeon.dylib")
-    return {
+    entry = {
         "commit": commit,
         "mesa_inputs": mesa_inputs,
         "nvmtl": {**nv, "file": file_info(nvmtl_path), "uuid": uuid_of(nvmtl_path)},
         "mesa": {**me, "file": file_info(mesa_path), "exports": expect_exports},
     }
+    if based_on:
+        entry["based_on_commit"] = based_on
+    return entry
 
 
 def write_stage_tool():
@@ -512,8 +526,8 @@ def build(args):
 
     candidate = pair_entry(CANDIDATE_COMMIT, nv_candidate, CANDIDATE_NVMTL_SHA,
                            Path(args.mesa_candidate), CANDIDATE_MESA_SHA,
-                           "mesa b66b7e4b + candidate patches 01..19 + 0008 + 0009 + 0010", V2_EXPORTS,
-                           forbid_v1=True)
+                           args.candidate_mesa_inputs, V2_EXPORTS,
+                           forbid_v1=True, based_on=CANDIDATE_BASED_ON)
     rollback = pair_entry(ROLLBACK_COMMIT, nv_rollback, ROLLBACK_NVMTL_SHA,
                           Path(args.mesa_rollback), ROLLBACK_MESA_SHA,
                           "mesa b66b7e4b + candidate patches 01..19 + 0008 + 0009", V1_EXPORTS)
@@ -545,6 +559,8 @@ def build(args):
         "vulkan_headers": str(Path(args.vulkan_headers).expanduser()),
     }
 
+    mesa_patch_order = ["candidate patches 01..19"] + [Path(name).name.split("-", 1)[0]
+                                                        for name in REPO_PATCHES]
     manifest = {
         "schema": 2,
         "generated_by": "tools/surface_pair_package.py",
@@ -563,7 +579,7 @@ def build(args):
                              "command": "src/phxaccel/build.sh <MacKernelSDK>"},
             },
             "mesa_baseline_sha256": MESA_BASELINE_SHA,
-            "mesa_patch_order": ["candidate patches 01..19", "0008", "0009", "0010"],
+            "mesa_patch_order": mesa_patch_order,
             "mesa_patches": patches,
             "toolchain": toolchain,
         },
@@ -693,11 +709,20 @@ def verify_only():
     extra = sorted(actual - set(listed))
     if extra:
         problems.append(f"unlisted packaged files: {extra}")
-    for name, want in (("candidate", CANDIDATE_MESA_SHA), ("rollback", ROLLBACK_MESA_SHA),
-                       ("previous_offline_baseline", BASELINE_MESA_SHA)):
+    for name, want in (("rollback", ROLLBACK_MESA_SHA), ("previous_offline_baseline", BASELINE_MESA_SHA)):
         got = manifest["pairs"][name]["mesa"]["sha256"]
         if got != want:
             problems.append(f"{name} Mesa pin drift")
+    cand_commit = manifest.get("pins", {}).get("candidate_commit")
+    known = KNOWN_CANDIDATE_PINS.get(cand_commit)
+    if known is None:
+        problems.append(f"no known pins for candidate commit {cand_commit}")
+    else:
+        cand_nvmtl, cand_mesa = known
+        if manifest["pairs"]["candidate"]["mesa"]["sha256"] != cand_mesa:
+            problems.append("candidate Mesa pin drift")
+        if manifest["pairs"]["candidate"]["nvmtl"]["sha256"] != cand_nvmtl:
+            problems.append("candidate NVMTL pin drift")
     for rec in manifest["pins"]["mesa_patches"]:
         path = WORK / "patches" / rec["name"]
         if not path.is_file() or sha(path) != rec["sha256"]:
@@ -763,7 +788,30 @@ def main():
     ap.add_argument("--mksdk", default=str(ROOT / "build" / "phx30" / "sdk"))
     ap.add_argument("--observe-live", action="store_true",
                     help="read-only snapshot of the live identities/switch visibility into the package")
+    ap.add_argument("--package", help="package directory (default build/surface-pair)")
+    ap.add_argument("--candidate-commit")
+    ap.add_argument("--candidate-nvmtl-sha")
+    ap.add_argument("--candidate-mesa-sha")
+    ap.add_argument("--candidate-based-on")
+    ap.add_argument("--candidate-mesa-inputs",
+                    default="mesa b66b7e4b + candidate patches 01..19 + 0008 + 0009 + 0010")
+    ap.add_argument("--extra-repo-patch", action="append", default=[],
+                    help="additional mesa-patches-phoenix-work patch to include and copy (repeatable)")
     args = ap.parse_args()
+    global WORK, SCRATCH, CANDIDATE_COMMIT, CANDIDATE_NVMTL_SHA, CANDIDATE_MESA_SHA, CANDIDATE_BASED_ON
+    if args.package:
+        WORK = Path(args.package).expanduser().resolve()
+        SCRATCH = WORK / "work"
+    CANDIDATE_BASED_ON = args.candidate_based_on
+    if args.candidate_commit:
+        CANDIDATE_COMMIT = args.candidate_commit
+    if args.candidate_nvmtl_sha:
+        CANDIDATE_NVMTL_SHA = args.candidate_nvmtl_sha
+    if args.candidate_mesa_sha:
+        CANDIDATE_MESA_SHA = args.candidate_mesa_sha
+    for name in args.extra_repo_patch:
+        if name not in REPO_PATCHES:
+            REPO_PATCHES.append(name)
     if args.verify_only:
         return verify_only()
     if args.build:
