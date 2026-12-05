@@ -11,7 +11,137 @@ is `trial-stage.sh` + `trial_stage.py`, exercised by `make test-surface-pair`
 Nothing in this pass installed, loaded, rebooted, signed a live file, wrote
 EFI/AuxKC/NVRAM/sysctl, touched WindowServer or ran a GPU workload.
 
-## Pairs
+## Current offline reseal: `build/surface-pair-fix-d845ead` (2026-12-05)
+
+This is the package to use for the next authorized shared-only trial. It keeps
+the `bce18c1` PhxBringup bytes and the old `9fc92152` PhxAccel control, and adds
+only the opt-in Mesa GEM_VA trace and the opt-in NVMTL evidence/READY query.
+
+| role | commit | NVMTL SHA-256 / UUID | Mesa SHA-256 / UUID | inputs |
+|---|---|---|---|---|
+| candidate | `d845ead5dc48` | `2e0aaf1de15b7a6108d95f475a05ab5a4094af6e96a71085de518eeb278fb548` / `7AA1245F-B092-359C-A184-70E622434DE1` | `319db7064016e20e27706199ffb77ca8679e7501dd113ae4fb4692568a0ee383` / `DC04B86E-C324-3201-83C3-84F0FF17F026` | baseline + 01..19 + 0008 + 0009 + 0010 + 0011 + 0012 |
+| rollback | `64d5a34e4fcd` | `d229ba6c74dc5f8f42c6db6d89707f5923df1f5108b61c48919cf4dcd0129877` / `CABDFED9-94CF-3604-8567-349F2F29322A` | `bdf08e515be98f0c29d6de6780e410ec3939cb0441ef0894fcf4fb5576dd7b51` / sealed | last sealed userspace candidate |
+
+Kernel companions in the package:
+
+| kext | built from | executable SHA-256 | UUID |
+|---|---|---|---|
+| PhxBringup | `bce18c1` | `b5537870ed4d0c8ba5ae4bd0900649cc4c9f2265e3e41a58de6c7c5f977fcd20` | `2428F4C0-25FA-3973-85E9-2030064D6F6D` |
+| PhxAccel (unchanged control) | `5c19f41` | `9fc92152a40c21a29ef240a4f40a260c07f01f491127d1642af647697a9d1f6d` | `8632A2AB-2500-3241-876B-F95D46515B15` |
+
+The probe is built from the same source commit `d845ead`: executable
+`1e22974564b19c35cfdcfb29c8088b44238931b0bbc748d9fd9d1142999e4b9d`, UUID
+`41E6F13B-0509-398C-918C-11BC1120DD59`, self-check 48/48. Patch `0012` is
+`4b049698514f256db1ec72a2a2b77fb3fa6dd67c0c5a00acde64ef624dcb834a`.
+
+The userspace stage tool is the only installer in this package. It preflights
+and writes only the NVMTL bundle, the Mesa dylib group and `nvrm610.conf`; it
+never resolves or writes a kext path. `PhxAccel` is therefore not installed or
+changed by a shared-only stage, and the running PhxBringup identity is accepted
+as the live selector-23 provider (the package records its expected
+`b5537870`/`2428F4C0` identity separately for the live HELLO). Loading a new
+PhxBringup is an EFI/AuxKC operation with its own full backup and one reboot.
+
+### Mesa trace compile proof
+
+`0012` is applied to the exact source tree that built the sealed Mesa candidate
+(`build/surface-fix-6a0e19f3/mesa-src`, sealed `ac_darwin_kext.c`
+`ed7e2925...`, `ac_darwin_iokit.c` `01a880be...`, `ac_darwin_kext.h`
+`aba3945d...`). The recorded run:
+
+```
+patch -p1 --dry-run -d build/surface-fix-6a0e19f3/mesa-src \
+  < mesa-patches-phoenix-work/0012-radv-darwin-gem-va-trace.patch
+# then apply, rebuild the existing target, copy the dylib, reverse-apply:
+build/mesa-surfshare-verify/round2/fullbuild-attempt/tools/site/bin/ninja \
+  -C build/surface-fix-6a0e19f3/build-native src/amd/vulkan/libvulkan_radeon.dylib
+```
+
+The rebuild recompiled only `darwin_ac_darwin_iokit.c`,
+`darwin_ac_darwin_kext.c`, `darwin_ac_darwin_drm.c` and the scanout winsys
+object, and linked successfully. The source was then restored byte-for-byte
+(`SOURCE_RESTORED_EXACTLY`; hashes above). The sealed trace dylib
+`319db706...` was built earlier from the same patch; a fresh link produces
+identical code but the linker assigns a different `LC_UUID`, so its SHA-256 is
+not reproducible byte-for-byte
+(`build/surface-fix-415cd7/mesa-0012-build.txt`). The package therefore pins
+the sealed artifact and the exact patch/source hashes, not a claim that every
+relink is bit-identical.
+
+### NVMTL evidence and probe control
+
+`NVMTL_PHX_SS_EVIDENCE=1` is an explicit application-environment opt-in. It
+prints bounded lines at `adopt`, `export`, `nominate`, `map`, `arm`, `ready`
+and `composite`, carries pid, connection and registration epoch, and performs
+one read-only `READY` query between the exact ARM ACK and COMPOSITE on the same
+captured client. Unset/default makes no query and changes no success, fallback,
+ownership or timing. No cookie or raw pointer is printed; numeric handles are
+disambiguated by pid/connection/epoch.
+
+The probe's held-grant/no-version negative control is now a private 64x64 BGRA
+surface that the consumer alone exports and never submits or arms; it must
+answer `NotFound`. The main probe surface is only an observation (`NotFound`,
+or `Ok` with a named version), because the production plugin may legitimately
+publish that canonical backing before handoff. This removes the
+non-determinism without weakening the real target checks. The default
+641x361 geometry still falls back to a private image when the DRM-linear pitch
+is refused; this pass does **not** claim 641x361 GPU output is fixed.
+
+### Offline verification and runbook
+
+From the repository root (no privileges, no live writes):
+
+```
+python3 -B tools/surface_accept_package.py --verify-only \
+  --package build/surface-accept-fix-d845ead
+python3 -B tools/surface_pair_package.py --verify-only \
+  --package build/surface-pair-fix-d845ead
+PHX_TRIAL_PACKAGE="$PWD/build/surface-pair-fix-d845ead" \
+  python3 -B tests/test_surface_trial_stage.py
+PHX_TRIAL_PACKAGE="$PWD/build/surface-pair-fix-d845ead" \
+  python3 -B build/surface-fix-415cd7/verify_stage_original.py
+make test
+make test-core
+```
+
+The stage/recover drills use only isolated roots (`PHX_TRIAL_ROOT` +
+`PHX_TRIAL_TEST=1` + `.phx-trial-sandbox`) and pass 36/36 against this package.
+`verify_stage_original.py` additionally proves that recovery restores the
+backup's actual original userspace hashes and inode, not the staged candidate
+pair (`build/surface-fix-415cd7/stage-actual-original.txt`).
+
+For an authorized real shared-only trial, the sequence is:
+
+1. Read the live `kextstat`/`ioreg` state and record the pre-trial WindowServer
+   PID. If the plan requires the new `bce18c1` PhxBringup, that is the **one**
+   EFI/AuxKC + reboot window: back up the entire EFI, stage the kext, reboot,
+   and verify `ioreg -rn PhxBringup` reports build 36 / stage V2 and the
+   expected `b5537870`/`2428F4C0` identity. Restoring ESP bytes later does not
+   change the kernel already booted; only a later boot loads the restored
+   bytes. If the trial does not boot, the EFI backup is the recovery source.
+2. After the reboot, use the **post-boot** WindowServer PID as the baseline;
+   the pre-boot PID may have been terminated and recreated. Do not reuse the
+   old PID as proof of continuity.
+3. Stage userspace only:
+   `sudo build/surface-pair-fix-d845ead/trial-stage.sh stage --both
+   --backup <private-new-backup>`. The tool freezes the actual live files
+   first. It does not touch `PhxAccel` or any kext.
+4. Keep `debug.phxfb_zerocopy=0`; enable only `debug.phx_surfshare=1` with
+   separate authorization, launch the application with
+   `NVMTL_PHX_SURFSHARE=1` (and `NVMTL_PHX_SS_EVIDENCE=1` for evidence), and
+   run the sealed probe.
+5. Recover with `trial-stage.sh recover --backup <the same backup>` after
+   quitting every sharing application and closing the gate. Recovery restores
+   the actual saved originals (verified hashes and conf inode), not the staged
+   `64d5a34` pair. If the kernel must be rolled back, restore the full EFI
+   backup and reboot; that is a separate boot, not something the userspace
+   recover or an ESP byte restore can perform on the running kernel.
+
+## Pairs (earlier `build/surface-pair-fix-64d5a34` archive)
+
+The sections below record the previous sealed package and remain valid for
+that frozen directory; use the `d845ead` package and runbook above for the
+next trial.
 
 | role | commit | NVMTL bundle SHA-256 | Mesa dylib SHA-256 | Mesa inputs |
 |---|---|---|---|---|

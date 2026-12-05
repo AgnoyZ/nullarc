@@ -60,6 +60,32 @@ KNOWN_CANDIDATE_PINS = {
     "64d5a34e4fcde3d2f72244062aed897d45629615":
         ("d229ba6c74dc5f8f42c6db6d89707f5923df1f5108b61c48919cf4dcd0129877",
          "bdf08e515be98f0c29d6de6780e410ec3939cb0441ef0894fcf4fb5576dd7b51"),
+    "d845ead5dc480f312deafee82407d7892674511b":
+        ("2e0aaf1de15b7a6108d95f475a05ab5a4094af6e96a71085de518eeb278fb548",
+         "319db7064016e20e27706199ffb77ca8679e7501dd113ae4fb4692568a0ee383"),
+    "973673ec827b10af2ad2cc09daf9e550453c6041":
+        ("4b5370755e27932c3e52388f03caa4f6fab8dd3ad537089381f1ffca0563566e",
+         "9937129714db35d95d242346a525e2d6729e8e16dfbe033d7cac3204b8368067"),
+    "e826c41fda12903ece12f39ca978fec284e74f13":
+        ("0daad8d08fc3117feafcac75e8a4aabde1e9b7f0139dc4888532f6fdcf773cf2",
+         "2cb548dd291cab636923a191a0fdaf0caa0fb41f3b2b9d5f91c12b42f1d06782"),
+}
+
+# Kernel pins by short commit.  --verify-only anchors a package against this table rather than the
+# globals, so an older package still verifies after a newer kernel candidate is sealed.
+KNOWN_KERNEL_PINS = {
+    "5c19f41": (
+        "6fe4192311a5b58810b6449f893dde9aa3751ca8b8f3a6ea4f6e43f160b439d9",
+        "74942C6A-2DB9-35AD-88B1-A9D2A13D9AB1",
+        "9fc92152a40c21a29ef240a4f40a260c07f01f491127d1642af647697a9d1f6d",
+        "8632A2AB-2500-3241-876B-F95D46515B15",
+    ),
+    "bce18c1": (
+        "b5537870ed4d0c8ba5ae4bd0900649cc4c9f2265e3e41a58de6c7c5f977fcd20",
+        "2428F4C0-25FA-3973-85E9-2030064D6F6D",
+        "9fc92152a40c21a29ef240a4f40a260c07f01f491127d1642af647697a9d1f6d",
+        "8632A2AB-2500-3241-876B-F95D46515B15",
+    ),
 }
 
 # Kernel companions that carry the two switches this trial documents.  They are
@@ -67,6 +93,7 @@ KNOWN_CANDIDATE_PINS = {
 # not touch src/phxbringup or src/phxaccel) and are byte-identical to the
 # build36 pins.
 KERNEL_COMMIT = "5c19f41"
+ACCEL_COMMIT = "5c19f41"
 SDK_COMMIT = "3f750085caa17ec3a7880f11c11bf4f48cd6a164"
 BRINGUP_SHA = "6fe4192311a5b58810b6449f893dde9aa3751ca8b8f3a6ea4f6e43f160b439d9"
 BRINGUP_UUID = "74942C6A-2DB9-35AD-88B1-A9D2A13D9AB1"
@@ -304,6 +331,51 @@ exec /usr/bin/python3 "$HERE/trial_stage.py" --package "$HERE" "$@"
     }
 
 
+def copy_probe_package(source, want_sha):
+    """Copy the sealed acceptance probe and its sources beside the pair.
+
+    The probe is built by tools/surface_accept_package.py from the same source
+    commit; this verifies that exact binary and its listed inputs, then copies
+    them without re-signing or rebuilding.
+    """
+    src = Path(source).expanduser().resolve()
+    binary = src / "phx_surface_accept"
+    manifest_path = src / "manifest.json"
+    if not binary.is_file() or not manifest_path.is_file():
+        raise RuntimeError(f"probe package incomplete: {src}")
+    expect_hash("probe binary", binary, want_sha)
+    accept = json.loads(manifest_path.read_text())
+    if accept.get("tool", {}).get("sha256") != want_sha:
+        raise RuntimeError("probe package manifest disagrees with the requested binary pin")
+    if accept.get("self_check", {}).get("ok") is not True:
+        raise RuntimeError("probe package did not record a passing self-check")
+    dest = WORK / "probe"
+    if dest.exists():
+        shutil.rmtree(dest)
+    dest.mkdir(parents=True)
+    sources = {}
+    for rel, digest in accept.get("files", {}).items():
+        path = src / rel
+        if not path.is_file():
+            raise RuntimeError(f"probe package file missing: {rel}")
+        expect_hash(f"probe {rel}", path, digest)
+        out = dest / rel
+        out.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(path, out)
+        sources[rel] = digest
+    return {
+        "path": "probe/phx_surface_accept",
+        "sha256": want_sha,
+        "bytes": binary.stat().st_size,
+        "file": file_info(binary),
+        "uuid": uuid_of(binary),
+        "source_commit": accept.get("source_commit"),
+        "self_check": accept["self_check"]["summary"],
+        "package_manifest_sha256": sha(manifest_path),
+        "sources": sources,
+    }
+
+
 def build_kernel_candidates(sdk):
     bringup_tree = SCRATCH / "kernel-bringup"
     extract_paths(KERNEL_COMMIT, bringup_tree, "src/phxbringup", "src/amd")
@@ -311,7 +383,7 @@ def build_kernel_candidates(sdk):
     bringup = bringup_tree / "src/phxbringup/build/v2-private/PhxBringup.kext"
 
     accel_tree = SCRATCH / "kernel-accel"
-    extract_paths(KERNEL_COMMIT, accel_tree, "src/phxaccel", "src/phxbringup/PhxTelemetry.h")
+    extract_paths(ACCEL_COMMIT, accel_tree, "src/phxaccel", "src/phxbringup/PhxTelemetry.h")
     run(["sh", str(accel_tree / "src/phxaccel/build.sh"), str(sdk)])
     accel = accel_tree / "src/phxaccel/build/PhxAccel.kext"
 
@@ -340,7 +412,7 @@ def build_kernel_candidates(sdk):
             "identifier": got_id,
             "codesign": "codesign --verify --deep --strict OK",
             "files": files,
-            "built_from": KERNEL_COMMIT,
+            "built_from": KERNEL_COMMIT if name == "PhxBringup" else ACCEL_COMMIT,
             "sdk_commit": SDK_COMMIT,
             "paths": ["src/phxbringup", "src/amd"] if name == "PhxBringup"
                      else ["src/phxaccel", "src/phxbringup/PhxTelemetry.h"],
@@ -402,6 +474,18 @@ def write_readme(m):
     def line(name, e):
         return (f"  {name:26s} {e['commit'][:7]}  NVMTL {e['nvmtl']['sha256']}  "
                 f"Mesa {e['mesa']['sha256']}")
+    probe = m.get("probe")
+    probe_block = ""
+    if probe:
+        probe_block = f"""
+Probe (built from source commit {probe['source_commit']}):
+  {probe['path']}  {probe['sha256']}
+  UUID {probe['uuid']}; self-check {probe['self_check']}
+  The held-grant/no-version READY control is a private 64x64 surface the
+  consumer alone exports and never submits or arms. A production publisher may
+  legitimately arm the main probe surface on the same canonical backing before
+  handoff, so that surface's READY answer is an observation, not the control.
+"""
     checklist = "\n".join(
         f"  - {c['item']}\n      existing: {c['existing']}\n      pending:  {c['pending']}"
         for c in m["trial_checklist"])
@@ -427,10 +511,14 @@ Pairs (each side built from its own commit; hashes pinned):
 {line('previous offline baseline', p['previous_offline_baseline'])}
     Mesa inputs: {p['previous_offline_baseline']['mesa_inputs']}
 
-Correction to the earlier receipt: NVMTL 0daad8d0 belongs to e826c41 and pairs
-with Mesa 2cb548dd; the 973673e pair is NVMTL 4b537075 + Mesa 99371297
-(provider only). The rollback for this trial is the e826c41 pair.
+Earlier receipt correction (historical): NVMTL 0daad8d0 belongs to e826c41 and
+pairs with Mesa 2cb548dd; the 973673e pair is NVMTL 4b537075 + Mesa 99371297
+(provider only). The rollback for this trial is the {p['rollback']['commit'][:7]}
+pair, which is the last sealed userspace candidate, not the live original bytes:
+the actual live userspace is frozen by the stage tool at stage time and restored
+from that backup by recover.
 
+{probe_block}
 Kernel companions built from the same tree with the pinned MacKernelSDK:
   PhxBringup  {gates['PhxBringup']['executable_sha256']}
               UUID {gates['PhxBringup']['uuid']}  {gates['PhxBringup']['identifier']}
@@ -452,7 +540,7 @@ Build inputs:
   Mesa baseline {m['pins']['mesa_baseline_sha256']}
   Patch order: {' -> '.join(m['pins']['mesa_patch_order'])} (hashes in manifest)
   Toolchain: {m['pins']['toolchain']}
-  Kernel: commit {m['pins']['kernel_candidate_commit']}, SDK {m['pins']['kernel_sdk_commit']}
+  Kernel: PhxBringup {m['pins']['kernel_candidate_commit']}, PhxAccel {m['pins'].get('accel_candidate_commit', m['pins']['kernel_candidate_commit'])}, SDK {m['pins']['kernel_sdk_commit']}
   NVMTL: src/nmplugin/build.sh at each commit with the pinned Vulkan-Headers.
 
 Frozen list: manifest.json + FROZEN.sha256; re-read with
@@ -536,9 +624,13 @@ def build(args):
                            Path(args.mesa_candidate), CANDIDATE_MESA_SHA,
                            args.candidate_mesa_inputs, V2_EXPORTS,
                            forbid_v1=True, based_on=CANDIDATE_BASED_ON)
+    rollback_v2 = ROLLBACK_NVMTL_SHA == "d229ba6c74dc5f8f42c6db6d89707f5923df1f5108b61c48919cf4dcd0129877"
     rollback = pair_entry(ROLLBACK_COMMIT, nv_rollback, ROLLBACK_NVMTL_SHA,
                           Path(args.mesa_rollback), ROLLBACK_MESA_SHA,
-                          "mesa b66b7e4b + candidate patches 01..19 + 0008 + 0009", V1_EXPORTS)
+                          args.rollback_mesa_inputs or
+                          "mesa b66b7e4b + candidate patches 01..19 + 0008 + 0009",
+                          V2_EXPORTS if rollback_v2 else V1_EXPORTS,
+                          forbid_v1=rollback_v2)
     baseline = pair_entry(BASELINE_COMMIT, nv_baseline, BASELINE_NVMTL_SHA,
                           Path(args.mesa_baseline), BASELINE_MESA_SHA,
                           "mesa b66b7e4b + candidate patches 01..19 + 0008 (provider only)",
@@ -549,6 +641,7 @@ def build(args):
     if not (sdk / "Headers").is_dir() or not (sdk / "Library/x86_64").is_dir():
         raise SystemExit(f"MacKernelSDK not found at {sdk}; pass --mksdk")
     kernel = build_kernel_candidates(sdk)
+    probe = copy_probe_package(args.probe_package, args.probe_sha) if args.probe_package else None
     live = observe_live() if args.observe_live else None
     patches = patch_records(args.mesa_patches_dir)
     for rec in patches:
@@ -569,6 +662,11 @@ def build(args):
 
     mesa_patch_order = ["candidate patches 01..19"] + [Path(name).name.split("-", 1)[0]
                                                         for name in REPO_PATCHES]
+    switches = json.loads(json.dumps(SWITCHES))
+    if probe:
+        switches["userspace"]["NVMTL_PHX_SS_EVIDENCE"] = (
+            "1 prints the bounded selector-23 evidence lines and performs one read-only READY query between "
+            "ARM and COMPOSITE on the same captured client; unset/default makes no query, log or timing change")
     manifest = {
         "schema": 2,
         "generated_by": "tools/surface_pair_package.py",
@@ -579,6 +677,7 @@ def build(args):
             "rollback_commit": ROLLBACK_COMMIT,
             "previous_offline_baseline_commit": BASELINE_COMMIT,
             "kernel_candidate_commit": KERNEL_COMMIT,
+            "accel_candidate_commit": ACCEL_COMMIT,
             "kernel_sdk_commit": SDK_COMMIT,
             "kernel_build": {
                 "PhxBringup": {"paths": ["src/phxbringup", "src/amd"],
@@ -591,9 +690,10 @@ def build(args):
             "mesa_patches": patches,
             "toolchain": toolchain,
         },
-        "switches": SWITCHES,
+        "switches": switches,
         "kernel_companions": kernel,
         "stage_tool": script,
+        "probe": probe,
         "pairs": {
             "candidate": candidate,
             "rollback": rollback,
@@ -717,20 +817,17 @@ def verify_only():
     extra = sorted(actual - set(listed))
     if extra:
         problems.append(f"unlisted packaged files: {extra}")
-    for name, want in (("rollback", ROLLBACK_MESA_SHA), ("previous_offline_baseline", BASELINE_MESA_SHA)):
-        got = manifest["pairs"][name]["mesa"]["sha256"]
-        if got != want:
-            problems.append(f"{name} Mesa pin drift")
-    cand_commit = manifest.get("pins", {}).get("candidate_commit")
-    known = KNOWN_CANDIDATE_PINS.get(cand_commit)
-    if known is None:
-        problems.append(f"no known pins for candidate commit {cand_commit}")
-    else:
-        cand_nvmtl, cand_mesa = known
-        if manifest["pairs"]["candidate"]["mesa"]["sha256"] != cand_mesa:
-            problems.append("candidate Mesa pin drift")
-        if manifest["pairs"]["candidate"]["nvmtl"]["sha256"] != cand_nvmtl:
-            problems.append("candidate NVMTL pin drift")
+    for role in ("candidate", "rollback", "previous_offline_baseline"):
+        entry = manifest["pairs"][role]
+        known = KNOWN_CANDIDATE_PINS.get(entry["commit"])
+        if known is None:
+            problems.append(f"no known pins for {role} commit {entry['commit']}")
+            continue
+        want_nvmtl, want_mesa = known
+        if entry["mesa"]["sha256"] != want_mesa:
+            problems.append(f"{role} Mesa pin drift")
+        if entry["nvmtl"]["sha256"] != want_nvmtl:
+            problems.append(f"{role} NVMTL pin drift")
     for rec in manifest["pins"]["mesa_patches"]:
         path = WORK / "patches" / rec["name"]
         if not path.is_file() or sha(path) != rec["sha256"]:
@@ -738,8 +835,14 @@ def verify_only():
 
     if manifest.get("schema") != 2:
         problems.append("manifest schema is not 2")
-    for name, want_sha, want_uuid in (("PhxBringup", BRINGUP_SHA, BRINGUP_UUID),
-                                      ("PhxAccel", ACCEL_SHA, ACCEL_UUID)):
+    kcommit = manifest.get("pins", {}).get("kernel_candidate_commit", "")
+    known_kernel = KNOWN_KERNEL_PINS.get(kcommit[:7])
+    if known_kernel is None:
+        problems.append(f"no known kernel pins for commit {kcommit}")
+        known_kernel = (None, None, None, None)
+    want_bringup_sha, want_bringup_uuid, want_accel_sha, want_accel_uuid = known_kernel
+    for name, want_sha, want_uuid in (("PhxBringup", want_bringup_sha, want_bringup_uuid),
+                                      ("PhxAccel", want_accel_sha, want_accel_uuid)):
         info = manifest.get("kernel_companions", {}).get(name)
         if not info:
             problems.append(f"kernel companion {name} missing")
@@ -775,12 +878,24 @@ def verify_only():
             problems.append(f"stage program does not compile: {exc}")
     else:
         problems.append("stage program missing")
+    probe = manifest.get("probe")
+    if probe:
+        path = WORK / probe.get("path", "probe/phx_surface_accept")
+        if not path.is_file() or sha(path) != probe.get("sha256"):
+            problems.append("probe binary missing or drifted")
+        elif uuid_of(path) != probe.get("uuid"):
+            problems.append("probe UUID drifted")
+        for rel, digest in probe.get("sources", {}).items():
+            path = WORK / "probe" / rel
+            if not path.is_file() or sha(path) != digest:
+                problems.append(f"probe source {rel} missing or drifted")
     if problems:
         for p in problems:
             print("FAIL " + p)
         return 1
+    extra = " probe" if probe else ""
     print(f"surface-pair: manifest reads back OK ({len(listed)} files, "
-          f"{len(manifest['pins']['mesa_patches'])} patches)")
+          f"{len(manifest['pins']['mesa_patches'])} patches{extra})")
     return 0
 
 
@@ -803,10 +918,24 @@ def main():
     ap.add_argument("--candidate-based-on")
     ap.add_argument("--candidate-mesa-inputs",
                     default="mesa b66b7e4b + candidate patches 01..19 + 0008 + 0009 + 0010")
+    ap.add_argument("--rollback-commit")
+    ap.add_argument("--rollback-nvmtl-sha")
+    ap.add_argument("--rollback-mesa-sha")
+    ap.add_argument("--rollback-mesa-inputs")
+    ap.add_argument("--kernel-commit")
+    ap.add_argument("--accel-commit")
+    ap.add_argument("--kernel-bringup-sha")
+    ap.add_argument("--kernel-bringup-uuid")
+    ap.add_argument("--kernel-accel-sha")
+    ap.add_argument("--kernel-accel-uuid")
+    ap.add_argument("--probe-package")
+    ap.add_argument("--probe-sha")
     ap.add_argument("--extra-repo-patch", action="append", default=[],
                     help="additional mesa-patches-phoenix-work patch to include and copy (repeatable)")
     args = ap.parse_args()
     global WORK, SCRATCH, CANDIDATE_COMMIT, CANDIDATE_NVMTL_SHA, CANDIDATE_MESA_SHA, CANDIDATE_BASED_ON
+    global ROLLBACK_COMMIT, ROLLBACK_NVMTL_SHA, ROLLBACK_MESA_SHA
+    global KERNEL_COMMIT, ACCEL_COMMIT, BRINGUP_SHA, BRINGUP_UUID, ACCEL_SHA, ACCEL_UUID
     if args.package:
         WORK = Path(args.package).expanduser().resolve()
         SCRATCH = WORK / "work"
@@ -817,6 +946,24 @@ def main():
         CANDIDATE_NVMTL_SHA = args.candidate_nvmtl_sha
     if args.candidate_mesa_sha:
         CANDIDATE_MESA_SHA = args.candidate_mesa_sha
+    if args.rollback_commit:
+        ROLLBACK_COMMIT = args.rollback_commit
+    if args.rollback_nvmtl_sha:
+        ROLLBACK_NVMTL_SHA = args.rollback_nvmtl_sha
+    if args.rollback_mesa_sha:
+        ROLLBACK_MESA_SHA = args.rollback_mesa_sha
+    if args.kernel_commit:
+        KERNEL_COMMIT = args.kernel_commit
+    if args.accel_commit:
+        ACCEL_COMMIT = args.accel_commit
+    if args.kernel_bringup_sha:
+        BRINGUP_SHA = args.kernel_bringup_sha
+    if args.kernel_bringup_uuid:
+        BRINGUP_UUID = args.kernel_bringup_uuid
+    if args.kernel_accel_sha:
+        ACCEL_SHA = args.kernel_accel_sha
+    if args.kernel_accel_uuid:
+        ACCEL_UUID = args.kernel_accel_uuid
     for name in args.extra_repo_patch:
         if name not in REPO_PATCHES:
             REPO_PATCHES.append(name)
@@ -826,6 +973,8 @@ def main():
         missing = [n for n in ("mesa_candidate", "mesa_rollback", "mesa_baseline") if not getattr(args, n)]
         if missing:
             ap.error("--build needs " + ", ".join("--" + m.replace("_", "-") for m in missing))
+        if args.probe_package and not args.probe_sha:
+            ap.error("--probe-package needs --probe-sha")
         return build(args)
     ap.error("choose --build or --verify-only")
 
