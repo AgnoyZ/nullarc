@@ -72,13 +72,13 @@ build/mesa-surfshare-verify/round2/fullbuild-attempt/tools/site/bin/ninja \
 The rebuild recompiled only `darwin_ac_darwin_iokit.c`,
 `darwin_ac_darwin_kext.c`, `darwin_ac_darwin_drm.c` and the scanout winsys
 object, and linked successfully. The source was then restored byte-for-byte
-(`SOURCE_RESTORED_EXACTLY`; hashes above). The sealed trace dylib
-`319db706...` was built earlier from the same patch; a fresh link produces
-identical code but the linker assigns a different `LC_UUID`, so its SHA-256 is
-not reproducible byte-for-byte
-(`build/surface-fix-415cd7/mesa-0012-build.txt`). The package therefore pins
-the sealed artifact and the exact patch/source hashes, not a claim that every
-relink is bit-identical.
+(`SOURCE_RESTORED_EXACTLY`; hashes above). A fresh link produces identical
+code but the linker assigns a different `LC_UUID`, so its SHA-256 is not
+reproducible byte-for-byte. The package therefore pins the sealed artifact and
+the exact patch/source hashes, not a claim that every relink is bit-identical.
+The current identity dylib is `d4362dd7...` / `F76891B4...`; the earlier
+connection-only dylib was `319db706...`
+(`build/surface-fix-415cd7/mesa-0012-build.txt`).
 
 ### NVMTL evidence and probe control
 
@@ -107,10 +107,12 @@ From the repository root (no privileges, no live writes):
 python3 -B tools/surface_accept_package.py --verify-only \
   --package build/surface-accept-fix-d845ead
 python3 -B tools/surface_pair_package.py --verify-only \
-  --package build/surface-pair-fix-d845ead
-PHX_TRIAL_PACKAGE="$PWD/build/surface-pair-fix-d845ead" \
+  --package build/surface-pair-fix-14ce47d
+python3 -B tools/surface_pair_package.py --verify-only \
+  --package build/surface-pair-fix-d845ead          # previous package stays frozen
+PHX_TRIAL_PACKAGE="$PWD/build/surface-pair-fix-14ce47d" \
   python3 -B tests/test_surface_trial_stage.py
-PHX_TRIAL_PACKAGE="$PWD/build/surface-pair-fix-d845ead" \
+PHX_TRIAL_PACKAGE="$PWD/build/surface-pair-fix-14ce47d" \
   python3 -B build/surface-fix-415cd7/verify_stage_original.py
 make test
 make test-core
@@ -135,7 +137,7 @@ For an authorized real shared-only trial, the sequence is:
    the pre-boot PID may have been terminated and recreated. Do not reuse the
    old PID as proof of continuity.
 3. Stage userspace only:
-   `sudo build/surface-pair-fix-d845ead/trial-stage.sh stage --both
+   `sudo build/surface-pair-fix-14ce47d/trial-stage.sh stage --both
    --backup <private-new-backup>`. The tool freezes the actual live files
    first. It does not touch `PhxAccel` or any kext.
 4. Keep `debug.phxfb_zerocopy=0`; enable only `debug.phx_surfshare=1` with
@@ -152,7 +154,7 @@ For an authorized real shared-only trial, the sequence is:
 ## Pairs (earlier `build/surface-pair-fix-64d5a34` archive)
 
 The sections below record the previous sealed package and remain valid for
-that frozen directory; use the `d845ead` package and runbook above for the
+that frozen directory; use the `14ce47d` package and runbook above for the
 next trial.
 
 | role | commit | NVMTL bundle SHA-256 | Mesa dylib SHA-256 | Mesa inputs |
