@@ -447,6 +447,52 @@ static void testCacheMaintAudit() {
     CHECK(has(sim, "if (ranged && bytes == 0)"));
 }
 
+// ---- 7. runtime capability renegotiation on an EXISTING connection, as a property of the kernel-only code ------
+// e730: WindowServer's N48N connection was opened while debug.phx_surfshare was 0, so its Hello withheld
+// PHXN_HELLO_F_SURFSHARE and no later connection is created. The userspace fix re-sends HELLO on that same
+// connection. That is only safe if the kernel side is a pure re-read: doHello must consult the LIVE gate on every
+// call and must touch no submission, registration or connection state. Likewise HELLO's answer must not be cached
+// for selector 23: each gated op re-checks the gate, so a later HELLO cannot widen an already-open path.
+static void testV2SurfaceShareRenegotiation() {
+    const std::string cl = repoFile("src/phxbringup/v2/PhxNativeClient.cpp");
+    CHECK(!cl.empty());
+    const std::string hello = functionBody(cl, "IOReturn IOAccelPhxNativeClient::doHello(");
+    CHECK(!hello.empty());
+    // The advertised bit is derived from the live sysctl on THIS call, not from a cached capability.
+    CHECK(has(hello, "owner_->surfShareEnabled()"));
+    CHECK(::countOf(hello, "a->scalarInput[1]") > 0);
+    CHECK(has(hello, "hello_ = true;"));
+    // A repeated Hello is additive and reset-free: it must not touch Bo tables, VMIDs, submit-ticket rings,
+    // the connection identity, or the scheduler. Those are the exact state a re-Hello could otherwise corrupt.
+    CHECK(!has(hello, "table_"));
+    CHECK(!has(hello, "spaces_"));
+    CHECK(!has(hello, "connId_"));
+    CHECK(!has(hello, "vmidFree"));
+    CHECK(!has(hello, "ring"));
+    CHECK(!has(hello, "recent"));
+    CHECK(!has(hello, "submit"));
+    // QUERYINFO reports the same live gate, so a client that reads flags/version can decide without probing.
+    const std::string qi = functionBody(cl, "IOReturn IOAccelPhxNativeClient::doQueryInfo(");
+    CHECK(!qi.empty());
+    CHECK(::countOf(qi, "owner_->surfShareEnabled()") == 2);
+    CHECK(has(qi, "PHXN_INFO_SURFSHARE"));
+    CHECK(has(qi, "PHXN_SURF_SHARE_VERSION"));
+
+    // Selector 23: the gate is re-read for EACH gated op, not frozen at Hello time.
+    const std::string ss = repoFile("src/phxbringup/v2/PhxSurfaceShare.cpp");
+    CHECK(!ss.empty());
+    const std::string body = functionBody(ss, "IOReturn IOAccelPhxNativeClient::doSurfShare(");
+    CHECK(!body.empty());
+    CHECK(has(body, "gated && !owner_->surfShareEnabled()"));
+    CHECK(has(body, "in.op == PHXN_SS_OP_EXPORT"));
+    CHECK(has(body, "in.op == PHXN_SS_OP_IMPORT"));
+    CHECK(has(body, "in.op == PHXN_SS_OP_ARM"));
+    CHECK(has(body, "in.op == PHXN_SS_OP_COMPOSITE"));
+    // Drain/query ops stay available while the gate is off; PRESENT is never a user call.
+    CHECK(has(body, "in.op == PHXN_SS_OP_RELEASE || in.plane == 0"));
+    CHECK(has(body, "case PHXN_SS_OP_PRESENT:"));
+}
+
 int main() {
     testNvrmEscape();
     testStatusMapping();
@@ -459,6 +505,7 @@ int main() {
     testV2VmFixes();
     testV2StartupFixes();
     testCacheMaintAudit();
+    testV2SurfaceShareRenegotiation();
     fprintf(stderr, "test_v2_abi_parity: OK\n");
     return 0;
 }

@@ -46,13 +46,25 @@ The probe bytes are reused unchanged from `d845ead` (source commit `d845ead`):
 executable `1e22974564b19c35cfdcfb29c8088b44238931b0bbc748d9fd9d1142999e4b9d`, UUID
 `41E6F13B-0509-398C-918C-11BC1120DD59`, self-check 48/48.
 
+### Follow-up tool reseal: `build/surface-pair-fix-14ce47d-recover-fix`
+
+`build/e730-followup` reseals the same `14ce47d` pair and kernel companions with
+one changed file: `trial_stage.py`. It fixes recovery of a `nvrm610.conf` whose
+inode survived a reboot on the same volume while the frozen `st_dev` did not
+(e730 observed the device number change 16777224 -> 16777225). A changed device
+is now accepted only when the inode still matches and the file is on the
+CURRENT root volume; a replaced inode, split link set, changed link count, a
+file on another volume, or a device change between preflight and the in-place
+write still refuse. No pair, kext, probe or pin changed, and the earlier
+packages stay frozen and verify unchanged.
+
 The userspace stage tool is the only installer in this package. It preflights
 and writes only the NVMTL bundle, the Mesa dylib group and `nvrm610.conf`; it
 never resolves or writes a kext path. `PhxAccel` is therefore not installed or
 changed by a shared-only stage, and the running PhxBringup identity is accepted
 as the live selector-23 provider (the package records its expected
-`b5537870`/`2428F4C0` identity separately for the live HELLO). Loading a new
-PhxBringup is an EFI/AuxKC operation with its own full backup and one reboot.
+`b5537870`/`2428F4C0` identity separately for the live HELLO). On this machine,
+OpenCore loads the new PhxBringup from the internal ESP after a backup and a reboot.
 
 ### Mesa trace compile proof
 
@@ -109,8 +121,10 @@ python3 -B tools/surface_accept_package.py --verify-only \
 python3 -B tools/surface_pair_package.py --verify-only \
   --package build/surface-pair-fix-14ce47d
 python3 -B tools/surface_pair_package.py --verify-only \
+  --package build/surface-pair-fix-14ce47d-recover-fix
+python3 -B tools/surface_pair_package.py --verify-only \
   --package build/surface-pair-fix-d845ead          # previous package stays frozen
-PHX_TRIAL_PACKAGE="$PWD/build/surface-pair-fix-14ce47d" \
+PHX_TRIAL_PACKAGE="$PWD/build/surface-pair-fix-14ce47d-recover-fix" \
   python3 -B tests/test_surface_trial_stage.py
 PHX_TRIAL_PACKAGE="$PWD/build/surface-pair-fix-14ce47d" \
   python3 -B build/surface-fix-415cd7/verify_stage_original.py
@@ -119,31 +133,37 @@ make test-core
 ```
 
 The stage/recover drills use only isolated roots (`PHX_TRIAL_ROOT` +
-`PHX_TRIAL_TEST=1` + `.phx-trial-sandbox`) and pass 36/36 against this package.
+`PHX_TRIAL_TEST=1` + `.phx-trial-sandbox`) and pass 37/37 against this package.
 `verify_stage_original.py` additionally proves that recovery restores the
 backup's actual original userspace hashes and inode, not the staged candidate
 pair (`build/surface-fix-415cd7/stage-actual-original.txt`).
 
 For an authorized real shared-only trial, the sequence is:
 
-1. Read the live `kextstat`/`ioreg` state and record the pre-trial WindowServer
-   PID. If the plan requires the new `bce18c1` PhxBringup, that is the **one**
-   EFI/AuxKC + reboot window: back up the entire EFI, stage the kext, reboot,
-   and verify `ioreg -rn PhxBringup` reports build 36 / stage V2 and the
-   expected `b5537870`/`2428F4C0` identity. Restoring ESP bytes later does not
-   change the kernel already booted; only a later boot loads the restored
-   bytes. If the trial does not boot, the EFI backup is the recovery source.
+1. Follow the [Phase 1b machine runbook](#phase-1b-machine-runbook--m2-disk0s1-opencore-one-shot-arming)
+   to back up the ESP, cold-read the `bce18c1` PhxBringup, arm the next M2 boot
+   and verify the new running kernel (`2428F4C0…`, build 36, stage V2, ABI 1.12).
 2. After the reboot, use the **post-boot** WindowServer PID as the baseline;
    the pre-boot PID may have been terminated and recreated. Do not reuse the
    old PID as proof of continuity.
 3. Stage userspace only:
-   `sudo build/surface-pair-fix-14ce47d/trial-stage.sh stage --both
+   `sudo build/surface-pair-fix-14ce47d-recover-fix/trial-stage.sh stage --both
    --backup <private-new-backup>`. The tool freezes the actual live files
-   first. It does not touch `PhxAccel` or any kext.
-4. Keep `debug.phxfb_zerocopy=0`; enable only `debug.phx_surfshare=1` with
-   separate authorization, launch the application with
-   `NVMTL_PHX_SURFSHARE=1` (and `NVMTL_PHX_SS_EVIDENCE=1` for evidence), and
-   run the sealed probe.
+   first. It does not touch `PhxAccel` or any kext. Use this same package for
+   `recover`, so recovery across a reboot accepts the conf's unchanged inode on
+   the current volume.
+4. Enable `debug.phx_surfshare=1` for the authorized trial. Leave direct scan
+   off and record any unavailable direct-scan OIDs alongside the loaded PhxAccel
+   UUID and the measured copy-present baseline. Run the sealed probe with
+   `NVMTL_PHX_SURFSHARE=1 NVMTL_PHX_SS_EVIDENCE=1 RADV_DARWIN_TRACE=1`, twice
+   at `--live --surface 640x360` and once at the default `--live` size of 641x361.
+   Record the two-process pixel and authorization results independently of the
+   production fence. For the latter, match the successful non-executable
+   `GEM_VA` MAP to the exported Shared BO by PID, concrete connection, BO and
+   connection lifetime. Match ARM, READY and COMPOSITE by the same connection
+   and epoch, surface, plane and sequence. Require `ack == seq`, READY with
+   `result=0 state=2`, and COMPOSITE with `result=0 state=3`. A probe exit of
+   20 covers authorization and pixel readback.
 5. Recover with `trial-stage.sh recover --backup <the same backup>` after
    quitting every sharing application and closing the gate. Recovery restores
    the actual saved originals (verified hashes and conf inode), not the staged
@@ -634,37 +654,19 @@ Sealed acceptance probe:
   zero-copy (a private-image fallback is a copy), and the default 641x361 real row padding plus the
   visible-length/page-span checks are unchanged.
 
-Userspace is reused, not rebuilt: NVMTL `d229ba6c…`, Mesa `bdf08e51…`, conf `f4886efe…` from the sealed
-`64d5a34` pair. Mesa's selector-5 trace remains the existing opt-in `RADV_DARWIN_TRACE=1` line; it prints
-`sel 5 ... -> IOReturn` but not handle/flags. `mesa-patches-phoenix-work/0012-radv-darwin-gem-va-trace.patch`
-records a default-off extension of that line for a future Mesa build; it is not in the reused binary.
-
-Next live run (needs new owner authorization; not run here): stage only the new kernel with a full EFI
-backup, keep the running WindowServer and internal copy-present, stage the reused userspace pair, and
-enable only `debug.phx_surfshare=1` (`debug.phxfb_zerocopy=0`). Run the packaged probe `--live` twice at
-640x360 and once at default 641x361, and the production application. Exit 20 still proves only the probe's
-authorization and pixel halves. For the production fence, require an ARM reply whose acknowledged seq and
-state are the submitted ticket's, then READY `Composited` and COMPOSITE Ok. A successful ARM is itself the
-same-connection/writable-Shared-BO/ticket proof: `recentTicket` proves the connection submitted it,
-`holdsSharedSurface(ShareWrite)` proves the writable grant, and `sharedWriteBinding` proves the ticket was
-submitted while that backing was mapped in the client's VMID. With `RADV_DARWIN_TRACE=1`, a selector-5
-success supports the map; only a Mesa build with `0012` can attribute its handle/flags, so do not present
-the generic line as exact GEM_VA evidence. To make the exact ARM ACK / READY / COMPOSITE values visible in
-the log, the follow-up userspace build should add one capped success line in
-`nvmtl_surf_share_publish_locked` (it already holds `acked`, `state`, `compState`, the connection and the
-epoch; `nvlog` writes only when `NVMTL_LOG_PATH` is set). This kernel/probe seal deliberately does not
-rebuild NVMTL; the kernel's ARM reply and the production fence reaching `Composited` are the acceptance
-proof, and that log line belongs to the next userspace reseal. Default 641x361: the probe now reports
-`bytesPerElement=4`, but a 2624-byte row may still be refused by the DRM-linear path and fall back to a
-private copied image; whether the default geometry reaches the GPU path remains a live question. Close
-the gate and restore the kernel `6fe41923` / `74942C6A` plus the `64d5a34` userspace pair afterwards;
-verify hashes, conf inode, signatures, one Metal device, WindowServer PID, head-0 copy-present growth, no
-leftover processes, and no new wait timeouts / hang / reset / UMA faults.
+For the next live run, use the `14ce47d` userspace and its embedded `d845ead`
+probe from the current reseal above. The probe's production Metal path loads
+NVMTL/RADV and can emit the fence evidence while the standalone selector-23
+client checks authority and pixels. ARM verifies the exact ticket against the
+connection's writable grant, VMID and backing. Inspect the separate `GEM_VA`
+record to attribute the mapped BO and permissions. At 641x361, a 2624-byte
+row can still select a copied private image; record the actual GPU clear and
+pixel readback outcome. Restore the saved userspace backup after the trial.
 
 #### Phase 1b machine runbook — M2, `disk0s1` OpenCore, one-shot arming
 
 Scope is the shared-surface trial only: `debug.phx_surfshare=1`,
-`debug.phxfb_zerocopy=0`, no direct-scan phase, no new PhxAccel install. This
+internal copy-present and the existing PhxAccel. This
 adds the machine-specific boot steps to the Phase 1b acceptance above; the root
 cause, hashes and rollback bytes above are unchanged.
 
@@ -679,7 +681,7 @@ the same persistence path as `tools/build34_startup_host.py prepare_restart`
 (`/etc/kcpassword`, owner account) stay byte-for-byte unchanged. Back up the
 config directory and the startup plists before arming; rewrite neither.
 
-**Arm once, from the current boot, immediately before the supervised reboot.**
+**Arm once, after the ESP passes cold readback and before the supervised reboot.**
 
 ```sh
 sudo nvram phxfb-boot=1
@@ -691,7 +693,8 @@ sync
 
 Read back `nvram phxfb-boot` = 1, the IORegistry options blob above = 1, and the
 raw `boot-args` digest unchanged from the sealed contract. Record the readback
-in the trial directory. If any of these disagree, stop before touching EFI.
+in the trial directory. If any disagree, cancel the one-shot, restore the ESP
+files from the verified backup and stop before rebooting.
 
 **Cancel before the reboot.** If the boot is cancelled for any reason:
 
@@ -746,9 +749,13 @@ the desktop up, require all of these read-only checks before running
 - startup reached the M2 claim path: `phx-startup` bit 4 set (value ≥ 17),
   `nmxgpu-claimed` true, exactly one `NMXAccel`, and `PhxAccel` +
   `IOAcceleratorFamily2` loaded (`kextstat`);
-- Metal sees exactly one device for the 780M, and the copy-present counters
-  advance over a quiet head-0 window (`debug.nvaccel_iop_copy_h0` and
-  `debug.nvaccel_iop_copy_h0_us_sum` rise with `debug.phxfb_zerocopy=0`);
+- Metal sees exactly one device for the 780M. With the retained `BCDEB5BD…`
+  PhxAccel, record `debug.nvaccel_iop_ok_h0`, `debug.nvaccel_iop_src_surf`,
+  `debug.nvaccel_iop_copy_us_sum`, and `debug.phxfb_vbl_n` before and after
+  a quiet head-0 window. The first three should advance with the panel active.
+  The retained build can lack `debug.phxfb_zerocopy` and the dedicated
+  `debug.nvaccel_iop_copy_h0*` counters; record them as unavailable if absent.
+  If the direct-scan switch is present, confirm it reads 0 before proceeding.
 - no new wait timeout, hang, soft reset, or UMA fault.
 
 If any check fails, stop; do not stage userspace and do not retry the claim in
@@ -757,12 +764,12 @@ the same boot (the kernel claim is once per boot).
 **Rollback, two layers.** Userspace rollback is `trial-stage.sh recover --backup
 <the stage backup>` after quitting the sharing applications and setting
 `debug.phx_surfshare=0`; it restores the frozen NVMTL/Mesa bytes and the conf
-inode and needs no reboot, but relaunch the application (and WindowServer
-separately). EFI rollback is separate: restore `EFI/OC/Kexts/PhxBringup.kext`
-(and the rest of the backed-up `EFI/` tree), cold-read the restored file back to
-`6fe41923…` / `74942C6A…`, and **reboot** — restoring the ESP alone does not
-unload the running `bce18c1` kext. Only that reboot actually loads the original
-kernel, so userspace recovery alone never restores the kernel.
+inode. Verify signatures, saved hashes, the post-boot WindowServer PID, one
+Metal device and moving copy-present counters. EFI rollback is separate:
+restore the changed files in `EFI/OC/Kexts/PhxBringup.kext` from the full ESP
+backup and cold-read the restored file back to `6fe41923…` / `74942C6A…`.
+The original kernel loads on the next boot. Any immediate rollback reboot is
+a separate action from restoring the ESP bytes.
 
 ### Phase 2 — internal-display zero-copy (separate, after phase 1)
 

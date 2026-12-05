@@ -16,7 +16,7 @@ void (*afterRecorded)(uint64_t) = nullptr;
 phx_ss_client *replacementClient = nullptr;
 std::thread registration;
 uint64_t replacementConnection = 0;
-void *(*providerAdopt)(uint64_t, int *) = nullptr;
+void *(*providerAdopt)(uint64_t, uint64_t, int *) = nullptr;
 }
 
 extern "C" phx_ss_client *phx_ss_adopt_n48n_connection(uint64_t, int *capable) {
@@ -45,7 +45,7 @@ void *run_adopt_thread() {
     afterRecorded = nullptr;
     registration = std::thread([] {
         int capable = 0;
-        void *result = providerAdopt(replacementConnection, &capable);
+        void *result = providerAdopt(replacementConnection, 0, &capable);
         assert(result == replacementClient && capable);
     });
     while (!adopted.load(std::memory_order_acquire)) std::this_thread::yield();
@@ -55,5 +55,5 @@ void join() { registration.join(); }
 bool was_adopted() { return adopted.load(std::memory_order_acquire); }
 void reset() { afterRecorded = nullptr; replacementClient = nullptr; replacementConnection = 0; adopted.store(false); }
 
-void set_provider_adopt(void *(*fn)(uint64_t, int *)) { providerAdopt = fn; }
+void set_provider_adopt(void *(*fn)(uint64_t, uint64_t, int *)) { providerAdopt = fn; }
 }

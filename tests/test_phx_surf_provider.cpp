@@ -18,9 +18,8 @@ extern nvmtl_ss_clear_target_fn nvmtl_ss_clear_target;
 extern nvmtl_ss_submit_receipt_fn nvmtl_ss_submit_receipt;
 uint64_t nvmtl_ss_connection(void);
 uint64_t nvmtl_ss_epoch(void);
-void nvmtl_ss_provider_clear_for_test(uint64_t connection);
+void nvmtl_ss_provider_clear_for_test(uint64_t connection, uint64_t registration);
 void *nvmtl_ss_provider_adopt_for_test(uint64_t, int *);
-void nvmtl_ss_provider_clear_for_test(uint64_t connection);
 extern void (*nvmtl_ss_test_after_validate)(uint64_t connection);
 extern void (*nvmtl_ss_test_after_arm)(uint64_t connection);
 }
@@ -42,7 +41,7 @@ void run_adopt_thread();
 void join();
 bool was_adopted();
 void reset();
-void set_provider_adopt(void *(*fn)(uint64_t, int *));
+void set_provider_adopt(void *(*fn)(uint64_t, uint64_t, int *));
 void prepare(phx_ss_client *client, uint64_t connection, void (*hook)(uint64_t));
 }
 
@@ -54,14 +53,16 @@ phxtest::FakeSurfShareTransport *gNext = nullptr;
 uint64_t gConn = 0;
 struct MesaProvider {
     uint32_t version;
-    void *(*adopt_connection)(uint64_t, int *);
-    void (*clear_registration)(uint64_t);
+    void *(*adopt_connection)(uint64_t, uint64_t, int *);
+    void (*clear_registration)(uint64_t, uint64_t);
     void (*note_submit)(uint64_t, uint32_t, uint32_t, uint32_t);
+    uint64_t (*registration_epoch)(uint64_t, uint64_t);
+    int (*authorized)(uint64_t, uint64_t);
 };
 static MesaProvider *gInstalled;
 static MesaProvider *gProvider;
 static void setProvider(const MesaProvider *p) { gInstalled = const_cast<MesaProvider *>(p); gProvider = gInstalled; }
-static int available(void) { return 2; }
+static int available(void) { return 3; }
 struct Target { uint64_t connection; uint32_t s, p, g; } gDeclared;
 static void declareTarget(uint64_t connection, uint32_t s, uint32_t p, uint32_t g) {
     // A declaration for any connection other than the live one must not affect this process's target.
@@ -262,9 +263,9 @@ void testProviderLifecycleAndInterleaving() {
     gSubmitConn = radvConn;
     gPhxSsTransportFactory = &fakeFactory;
 
-    // Real production registration: resolves the exported callbacks through dlsym and installs our v2 provider.
+    // Real production registration: resolves the exported callbacks through dlsym and installs our v3 provider.
     nvmtl_surf_share_register_provider((void *)0x1);
-    assert(gProvider && gProvider->version == 2);
+    assert(gProvider && gProvider->version == 3);
     int capable = 0;
     // The offline C shim's transport factory supplies the fake connection; production uses the real borrowed
     // io_connect_t directly (createBorrowedN48nTransport). This is the same adopt callback the plugin installs.
@@ -357,7 +358,7 @@ void testProviderLifecycleAndInterleaving() {
 
     // Another connection closing must not clear this connection's registration or receipts.
     phxtest::FakeSurfShareTransport *other = world.connect(true);
-    gInstalled->clear_registration(world.idOf(other));
+    gInstalled->clear_registration(world.idOf(other), 0);
     assert(nvmtl_ss_connection() == gConn);
     assert(phx_ss_last_submit_for_surface(kSurfaceA, 0, nullptr) == bad);
     // The other connection's close left this surface binding on the live registration untouched.
@@ -366,7 +367,7 @@ void testProviderLifecycleAndInterleaving() {
     assert(radvConn->calls() == otherCloseCalls);
 
     // Publish/close interleave: close this connection's registration, then no late receipt may be published.
-    gInstalled->clear_registration(gConn);
+    gInstalled->clear_registration(gConn, 0);
     assert(nvmtl_ss_connection() == 0);
     out = 999;
     assert(nvmtl_ss_publish_receipt(&current, &out) != 0 && out == 0);
@@ -406,7 +407,7 @@ void testProviderLifecycleAndInterleaving() {
     assert(nvmtl_surf_share_bind(kSurfaceA, 0, 1, 1920, 1080, 7680, 8294400ull) == 0);
     assert(reopened->calls() == afterFreshBind);   // cached on the live registration
 
-    gInstalled->clear_registration(gConn);
+    gInstalled->clear_registration(gConn, 0);
     phx_ss_clear_submits();
     nvmtl_surf_share_close();
     gPhxSsTransportFactory = nullptr;
@@ -423,11 +424,11 @@ static phxtest::FakeSurfShareWorld *gSwitchWorld = nullptr;
 static phxtest::FakeSurfShareTransport *gSwitchConn = nullptr;
 static phx_ss_client *gSwitchPreopened;
 static void switchRegistrationNow(uint64_t currentConnection) {
-    nvmtl_ss_provider_clear_for_test(currentConnection);
+    nvmtl_ss_provider_clear_for_test(currentConnection, 0);
     phx_ss_adopt_process_client(gSwitchPreopened);
     gConn = gSwitchWorld->idOf(gSwitchConn);
     int capable = 0;
-    assert(nvmtl_ss_provider_adopt_client_for_test(gSwitchPreopened, gConn, &capable));
+    assert(nvmtl_ss_provider_adopt_client_for_test(gSwitchPreopened, gConn, 0, &capable));
 }
 static void switchRegistration(uint64_t currentConnection) {
     if (gSwitchAtValidate) switchRegistrationNow(currentConnection);
@@ -451,7 +452,7 @@ void testRegistrationBoundarySwitch() {
     phx_ss_client *oldClient = phx_ss_open(&capable);
     assert(oldClient && capable);
     phx_ss_adopt_process_client(oldClient);
-    assert(gProvider && gProvider->version == 2);
+    assert(gProvider && gProvider->version == 3);
     void *borrowed = nvmtl_ss_provider_adopt_for_test(originalConn, &capable);
     assert(borrowed && capable && nvmtl_ss_connection() == originalConn);
     assert(nvmtl_surf_share_bind(kSurfaceA, 0, 1, 1920, 1080, 7680, 8294400ull) == 0);
@@ -498,7 +499,7 @@ void testRegistrationBoundarySwitch() {
         assert(world.versionState(kSurfaceA, 0, seq) != PHXN_SS_STATE_COMPOSITED);
 
         // Reset for the next boundary on a fresh registration and a fresh exact receipt.
-        gProvider->clear_registration(gConn);
+        gProvider->clear_registration(gConn, 0);
         phx_ss_clear_submits();
         gConn = originalConn;
         gSubmitConn = first;
@@ -551,7 +552,7 @@ void testSameNumberReopenAndLateCompletion() {
 
     // Reopen with the SAME numeric connection identity. A late publish of the old receipt must be refused and must
     // not have re-recorded its ticket in the replacement's ring.
-    gProvider->clear_registration(reusedNumber);
+    gProvider->clear_registration(reusedNumber, 0);
     phx_ss_clear_submits();
     phxtest::FakeSurfShareTransport *reopened = world.connect(true);
     gConn = world.idOf(reopened);
@@ -606,7 +607,7 @@ void testBindCacheGenerationSwitch() {
     const uint64_t replacementId = world.idOf(replacement);
     conn->setExportHook([replacement, replacementClient, replacementId] {
         int c = 0;
-        gProvider->clear_registration(gConn);
+        gProvider->clear_registration(gConn, 0);
         gConn = replacementId;
         gNext = replacement;
         uint64_t saved = gConn;
@@ -743,7 +744,7 @@ void testReleaseThenReopenFirstFrame() {
     assert(nvmtl_ss_publish_receipt(&oldReceipt, &out) != 0 && out == 0);
 
     // Reopen the SAME surface on a new registration and complete its first frame.
-    gProvider->clear_registration(oldId);
+    gProvider->clear_registration(oldId, 0);
     phx_ss_clear_submits();
     phxtest::FakeSurfShareTransport *fresh = world.connect(true);
     const uint64_t freshId = world.idOf(fresh);
@@ -1056,7 +1057,7 @@ static void testSameNumberNewGrantSurvivesOldRetire() {
     assert(nvmtl_surf_share_grant(kSurfaceA, &oldGrant) == 0 && oldGrant.bo == 4242 && oldGrant.connection == oldId);
     const uint64_t oldEpoch = oldGrant.epoch;
 
-    gProvider->clear_registration(oldId);
+    gProvider->clear_registration(oldId, 0);
     phx_ss_clear_submits();
     phxtest::FakeSurfShareTransport *fresh = world.connect(true);
     fresh->setNextBo(4242);   // per-connection handle space: the same number names a DIFFERENT grant

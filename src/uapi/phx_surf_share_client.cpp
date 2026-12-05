@@ -5,6 +5,7 @@
 // PHXN_HELLO_F_SURFSHARE keeps its old path: no selector-23 call is attempted and no failure is retried here.
 //
 #include "phx_surf_share_client.h"
+#include <atomic>
 #include <string.h>
 
 #if defined(__APPLE__)
@@ -73,6 +74,24 @@ bool Client::open(Transport *transport) {
         return false;
     }
     return true;
+}
+
+// The borrowed-connection variant: a gate-off Hello is not a failed connection. Keep the transport so the same
+// connection can be asked again after the runtime gate opens; all ops still refuse while capable() is false.
+bool Client::attach(Transport *transport) {
+    close();
+    if (!transport) return false;
+    transport_ = transport;
+    last_ = phxn_surf_share{};
+    initialized_ = true;
+    (void)transport_->open();
+    return capable();
+}
+
+bool Client::renegotiate() {
+    if (!transport_) return false;
+    (void)transport_->renegotiate();
+    return capable();
 }
 
 void Client::close() {
@@ -238,25 +257,37 @@ bool n48nCall(io_connect_t conn, const phxn_surf_share &in, phxn_surf_share *out
 class IokitTransport final : public Transport {
 public:
     bool open() override {
-        if (conn_) return true;
-        io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PhxBringup"));
-        if (!service) return false;
-        const kern_return_t kr = IOServiceOpen(service, mach_task_self(), PHXN_UC_TYPE, &conn_);
-        IOObjectRelease(service);
-        if (kr != KERN_SUCCESS || !conn_) return false;
-        // open succeeds without the capability; capable() tells the caller which path to take.
-        if (!n48nHello(conn_, &capable_)) { close(); return false; }
+        if (!conn_) {
+            io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PhxBringup"));
+            if (!service) return false;
+            const kern_return_t kr = IOServiceOpen(service, mach_task_self(), PHXN_UC_TYPE, &conn_);
+            IOObjectRelease(service);
+            if (kr != KERN_SUCCESS || !conn_) return false;
+        }
+        // open on an already-open transport re-negotiates Hello on THIS io_connect_t; it never opens a second one.
+        bool capable = false;
+        if (!n48nHello(conn_, &capable)) { close(); return false; }
+        capable_.store(capable, std::memory_order_release);
+        return true;
+    }
+    bool renegotiate() override {
+        if (!conn_) return false;
+        bool capable = false;
+        if (!n48nHello(conn_, &capable)) { capable_.store(false, std::memory_order_release); return false; }
+        capable_.store(capable, std::memory_order_release);
         return true;
     }
     void close() override {
         if (conn_) { IOServiceClose(conn_); conn_ = 0; }
-        capable_ = false;
+        capable_.store(false, std::memory_order_release);
     }
-    bool capable() const override { return capable_; }
+    bool capable() const override { return capable_.load(std::memory_order_acquire); }
     bool call(const phxn_surf_share &in, phxn_surf_share *out) override { return n48nCall(conn_, in, out); }
 private:
     io_connect_t conn_ = 0;
-    bool capable_ = false;
+    // Read by the plugin's concurrent capability checks while a Hello may be in flight; a plain bool would be a
+    // data race. Release/acquire pairs the published answer with the call that produced it.
+    std::atomic<bool> capable_{false};
 };
 
 class BorrowedN48nTransport final : public Transport {
@@ -265,14 +296,23 @@ public:
     // The RADV winsys owns this connection; Client::close() must not close it.
     bool open() override {
         if (!conn_) return false;
-        return n48nHello(conn_, &capable_);   // re-negotiate on the SAME connection; no IOServiceOpen
+        bool capable = false;
+        const bool recognized = n48nHello(conn_, &capable);   // re-negotiate on the SAME connection; no IOServiceOpen
+        capable_.store(capable, std::memory_order_release);
+        recognized_.store(recognized, std::memory_order_release);
+        return recognized;
     }
-    void close() override { capable_ = false; }   // never IOServiceClose: the owner (RADV) does that
-    bool capable() const override { return capable_; }
+    bool renegotiate() override { return open(); }
+    void close() override { capable_.store(false, std::memory_order_release); }   // never IOServiceClose: RADV does
+    bool capable() const override { return capable_.load(std::memory_order_acquire); }
+    // True when Hello was decoded for this connection, whether or not the gate granted SURFSHARE. A wrong/older
+    // ABI or an I/O failure is not recognized: there is nothing to renegotiate later.
+    bool recognized() const { return recognized_.load(std::memory_order_acquire); }
     bool call(const phxn_surf_share &in, phxn_surf_share *out) override { return n48nCall(conn_, in, out); }
 private:
     io_connect_t conn_ = 0;
-    bool capable_ = false;
+    std::atomic<bool> capable_{false};
+    std::atomic<bool> recognized_{false};
 };
 } // namespace
 
@@ -282,10 +322,10 @@ Transport *createBorrowedN48nTransport(uint64_t connection, uint32_t *capableOut
     if (capableOut) *capableOut = 0;
     if (!connection || connection > UINT32_MAX) return nullptr;
     auto *t = new BorrowedN48nTransport(static_cast<io_connect_t>(connection));
-    if (!t->open()) { delete t; return nullptr; }   // Hello on the SAME connection; no IOServiceOpen
-    if (!t->capable()) { delete t; return nullptr; }
-    if (capableOut) *capableOut = 1;
-    return t;   // already open; Client::open will call open() again (idempotent for the borrowed transport)
+    t->open();   // Hello on the SAME connection; no IOServiceOpen
+    if (!t->recognized()) { delete t; return nullptr; }   // no ABI / wrong ABI / dead port: nothing to retry
+    if (capableOut) *capableOut = t->capable() ? 1 : 0;
+    return t;
 }
 #else
 Transport *createIokitTransport() { return nullptr; }

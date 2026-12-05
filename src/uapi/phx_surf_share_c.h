@@ -8,7 +8,9 @@
 // submitted it. The winsys opens and registers it (phx_ss_adopt_process_client); a client that only arms (the
 // plugin) borrows it with phx_ss_process_client. Opening a second connection and arming there would be refused by
 // the kernel, correctly. Every call is explicit: with no service, no capability, or no registered connection the
-// functions return PHX_SS_C_NO_CAPABILITY and the caller keeps its old path. Nothing here retries.
+// functions return PHX_SS_C_NO_CAPABILITY and the caller keeps its old path. No operation is retried here; the one
+// exception is phx_ss_renegotiate(), which the plugin rate-limits itself and which only re-sends Hello on the
+// connection it already holds.
 //
 #pragma once
 #include <stdint.h>
@@ -41,9 +43,20 @@ int  phx_ss_kernel_status(const phx_ss_client *c);
 /* Production: adopt the RADV/Darwin winsys's ALREADY-OPEN N48N io_connect_t as this process's ONE shared-surface
  * connection. No second IOServiceOpen: the kernel records submit tickets on that connection, so a ticket from RADV
  * cannot be armed over a connection opened separately by the plugin. The caller owns `connection` and must keep it
- * alive until phx_ss_adopt_process_client(NULL) is called; the borrowed client never closes it. Returns NULL when
- * the service/capability is absent (the caller keeps its old path). */
+ * alive until phx_ss_adopt_process_client(NULL) is called; the borrowed client never closes it.
+ *
+ * When the connection answered a well-formed Hello but the runtime gate withheld SURFSHARE, this still returns a
+ * registered client with `*capableOut = 0`: every selector-23 op refuses (NoCapability), and phx_ss_renegotiate()
+ * can ask the SAME connection again after the gate opens. It returns NULL only for a null/dead connection or an
+ * older/foreign ABI — those are never retried. */
 phx_ss_client *phx_ss_adopt_n48n_connection(uint64_t connection, int *capableOut);
+
+/* Re-send Hello on the client's existing connection (never opens or closes one). Returns 1 only when SURFSHARE is
+ * granted now; 0 leaves the caller on the old path. The kernel's Hello is idempotent: it updates the advertised
+ * capability from the live gate and nothing else, so this cannot alter the connection's submit tickets or BOs. */
+int phx_ss_renegotiate(phx_ss_client *c);
+/* 1 when the last Hello on this client's connection granted SURFSHARE. Cheap; no I/O. */
+int phx_ss_capable(const phx_ss_client *c);
 
 /* Registers `c` as this process's shared-surface connection (`c` may be NULL to clear). The caller keeps
  * ownership. Returns the previous registration. */

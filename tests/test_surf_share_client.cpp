@@ -308,9 +308,56 @@ void test_winsys_share_facade() {
 
 } // namespace
 
+// A connection that was connected while the gate was off must be reusable after the gate opens: the same transport
+// is asked again, no second connection is created, and nothing is fabricated while it is still incapable.
+void test_renegotiate_keeps_the_same_connection() {
+    phxtest::FakeSurfShareWorld world;
+    phxtest::FakeSurfShareTransport *t = world.connect(/*capable=*/false);
+    Client c;
+    assert(!c.attach(t));              // attach takes ownership and KEEPS a gate-off connection
+    assert(c.isOpen() && !c.capable());
+    assert(t->opens() == 1);
+
+    uint64_t cookie = 7;
+    uint32_t bo = 9;
+    assert(c.exportBacking(desc1080p(), PHXN_SS_PERM_READ | PHXN_SS_PERM_WRITE, &cookie, &bo) ==
+           Result::NoCapability);
+    assert(cookie == 7 && bo == 9);
+    assert(world.entryCount() == 0 && world.connCount() == 1);
+
+    // The runtime gate opens: Hello on the SAME connection now grants SURFSHARE. No IOCreateOpen happened.
+    t->setCapable(true);
+    assert(c.renegotiate());
+    assert(c.capable());
+    assert(t->opens() == 1 && t->renegotiates() == 1);
+    assert(world.connCount() == 1);
+    assert(c.exportBacking(desc1080p(), PHXN_SS_PERM_READ | PHXN_SS_PERM_WRITE, &cookie, &bo) == Result::Ok);
+    assert(cookie && bo);
+    assert(world.entryCount() == 1);
+
+    // Gate closes again: the next Hello withholds the capability and every op returns to NoCapability.
+    t->setCapable(false);
+    assert(!c.renegotiate());
+    assert(!c.capable());
+    assert(t->renegotiates() == 2);
+    assert(c.exportBacking(desc1080p(), PHXN_SS_PERM_READ | PHXN_SS_PERM_WRITE, &cookie, &bo) ==
+           Result::NoCapability);
+    c.close();   // owns and deletes the fake transport
+    std::cout << "[PASS] renegotiate reuses one connection; capability is re-read, never assumed\n";
+}
+
+void test_renegotiate_without_a_transport_is_refused() {
+    Client c;
+    assert(!c.renegotiate());
+    assert(!c.capable());
+    std::cout << "[PASS] renegotiate without a connection reports no capability\n";
+}
+
 int main() {
     std::cout << "=== Running selector 23 client tests (offline, fake kernel) ===\n";
     test_no_capability_keeps_old_path();
+    test_renegotiate_keeps_the_same_connection();
+    test_renegotiate_without_a_transport_is_refused();
     test_gate_off_is_refused_in_band();
     test_import_cannot_exceed_the_grant();
     test_producer_consumer_handoff();

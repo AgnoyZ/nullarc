@@ -21,6 +21,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
+#include <time.h>
 #include <unistd.h>
 #include <dlfcn.h>
 
@@ -41,6 +42,31 @@ static phx_ss_client *g_ss;            /* BORROWED from the process registry; ne
 static int g_ss_state = -1;            /* -1 not decided (retry), 0 unavailable (old path), 1 usable */
 static struct nvmtl_ss_binding g_ss_bindings[NVMTL_SS_MAX_SURFACES];
 static unsigned g_ss_log;
+
+/* Capability renegotiation. RADV performs Hello once, when it opens the N48N connection. If the runtime gate was
+ * still 0 then, that connection has no SURFSHARE grant for its whole lifetime and no new connection is opened
+ * afterwards. The kernel's Hello is idempotent (it re-reads the live gate and touches nothing else), so the SAME
+ * retained connection can be asked again on demand. Retries are rate-limited and never open or close a connection.
+ * g_ss_retrying makes a concurrent caller wait for the in-flight Hello instead of sending a second one. A provider
+ * clear (RADV is about to IOServiceClose) waits for the ONE in-flight Hello before letting the owner close, so the
+ * call is never made against a connection that the owner has already torn down and whose numeric port name a new
+ * context could have reused. */
+static uint64_t g_ss_retry_after_ns;       /* monotonic deadline for the next attempt */
+static uint64_t g_ss_retry_interval_ns = 1000000000ull;
+static int g_ss_retrying;
+static pthread_t g_ss_retry_thread;
+/* The numeric connection the in-flight Hello is using. A close of that connection must wait even if a replacement
+ * lifetime was adopted meanwhile (then g_ss_connection no longer names it, but the call in flight still targets the
+ * port the owner is about to close). The reply is still discarded by the post-check's full identity comparison. */
+static uint64_t g_ss_retry_connection;
+static pthread_cond_t g_ss_retry_cv = PTHREAD_COND_INITIALIZER;
+
+static uint64_t nvmtl_ss_now_ns(void)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
 
 static void nvmtl_ss_log_once(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 #include <stdarg.h>
@@ -105,14 +131,19 @@ int nvmtl_ss_test_evidence_on(void)
  * and calls us after every successful submit. This plugin owns the mapping from
  * a submit ticket to the IOSurface it wrote; the kernel, not this table, proves
  * that the ticket belongs to the connection and the backing generation. */
-struct nvmtl_ss_provider_v1 {
+struct nvmtl_ss_provider {
     uint32_t version;
-    void *(*adopt_connection)(uint64_t connection, int *capable_out);
-    void (*clear_registration)(uint64_t connection);
+    /* Admit exactly (connection, registration). Non-NULL even when the live gate withholds SURFSHARE: that is a
+     * registered lifetime that may be renegotiated later, and `*capable_out` says whether the gate grants it now. */
+    void *(*adopt_connection)(uint64_t connection, uint64_t registration, int *capable_out);
+    void (*clear_registration)(uint64_t connection, uint64_t registration);
     /* The ticket and its exact producer-declared surface/plane/generation. */
     void (*note_submit)(uint64_t seq, uint32_t surfaceID, uint32_t plane, uint32_t generation);
+    /* Live, no-I/O reads of THIS registration. A reused io_connect_t number or a cleared registration answers 0. */
+    uint64_t (*registration_epoch)(uint64_t connection, uint64_t registration);
+    int (*authorized)(uint64_t connection, uint64_t registration);
 };
-typedef void (*nvmtl_ss_set_provider_fn)(const struct nvmtl_ss_provider_v1 *);
+typedef void (*nvmtl_ss_set_provider_fn)(const struct nvmtl_ss_provider *);
 typedef int (*nvmtl_ss_available_fn)(void);
 nvmtl_ss_declare_target_fn nvmtl_ss_declare_target;
 nvmtl_ss_clear_target_fn nvmtl_ss_clear_target;
@@ -133,10 +164,14 @@ static nvmtl_ss_clear_nominate_fn g_ss_clear_nominate;
 static nvmtl_ss_import_result_fn g_ss_import_result;
 static int g_ss_nominate_available;   /* all three v2 symbols resolved at registration */
 static int g_ss_nominate_resolved;    /* what registration resolved, for the offline availability hook */
-static struct nvmtl_ss_provider_v1 g_ss_provider;
+static struct nvmtl_ss_provider g_ss_provider;
 static int g_ss_provider_installed;
 static int nvmtl_ss_ticket_hooks_installed;
 static uint64_t g_ss_connection;   /* exact io_connect_t RADV adopted; 0 on the old path */
+/* RADV's per-context lifetime ordinal for that connection. A numeric io_connect_t may be reused by a later context;
+ * (connection, registration) is the identity every provider callback and the in-flight Hello check use, so a stale
+ * reply or a renegotiation can never be applied to a replacement lifetime. */
+static uint64_t g_ss_registration;
 /* Registration epoch. A connection may be reopened with the same io_connect_t number, so the epoch (not the number
  * alone) identifies registration identity. A receipt captured under one registration never authorizes a later one.
  * g_ss_publishing counts publications in flight; a close/re-register waits for them before reusing the process
@@ -152,6 +187,7 @@ static int g_ss_publish_active;
 static int g_ss_deferred_clear;
 static phx_ss_client *g_ss_deferred_client;
 static uint64_t g_ss_deferred_connection;
+static uint64_t g_ss_deferred_registration;
 static int g_ss_deferred_capable;
 static int g_ss_deferred_clear_tickets;
 void (*nvmtl_ss_test_after_validate)(uint64_t connection);
@@ -175,122 +211,144 @@ static void nvmtl_ss_apply_deferred_locked(void)
     if (g_ss_deferred_client || g_ss_deferred_clear) nvmtl_ss_bindings_invalidate_locked();
     if (g_ss_deferred_client) {
         g_ss = g_ss_deferred_client;
-        g_ss_state = 1;
+        g_ss_state = phx_ss_capable(g_ss_deferred_client) ? 1 : 0;
         g_ss_connection = g_ss_deferred_connection;
+        g_ss_registration = g_ss_deferred_registration;
         g_ss_epoch++;
+        g_ss_retry_after_ns = 0;
     } else if (g_ss_deferred_clear) {
         g_ss = NULL;
         g_ss_state = 0;
         g_ss_connection = 0;
+        g_ss_registration = 0;
         g_ss_epoch++;
     }
     g_ss_deferred_clear = 0;
     g_ss_deferred_clear_tickets = 0;
     g_ss_deferred_client = NULL;
     g_ss_deferred_connection = 0;
+    g_ss_deferred_registration = 0;
     g_ss_deferred_capable = 0;
 }
 
-void *nvmtl_ss_provider_adopt_client_for_test(phx_ss_client *c, uint64_t connection, int *capable_out)
+void *nvmtl_ss_provider_adopt_client_for_test(phx_ss_client *c, uint64_t connection, uint64_t registration,
+                                              int *capable_out)
 {
     if (!c) return NULL;
+    const int capable = phx_ss_capable(c) ? 1 : 0;
     if (nvmtl_ss_reentrant_publisher()) {
         g_ss_deferred_client = c;
         g_ss_deferred_connection = connection;
-        g_ss_deferred_capable = 1;
-        if (capable_out) *capable_out = 1;
+        g_ss_deferred_registration = registration;
+        g_ss_deferred_capable = capable;
+        if (capable_out) *capable_out = capable;
         return c;
     }
     pthread_mutex_lock(&g_ss_lock);
     if (nvmtl_ss_reentrant_publisher()) {
         g_ss_deferred_client = c;
         g_ss_deferred_connection = connection;
-        g_ss_deferred_capable = 1;
+        g_ss_deferred_registration = registration;
+        g_ss_deferred_capable = capable;
         pthread_mutex_unlock(&g_ss_lock);
-        if (capable_out) *capable_out = 1;
+        if (capable_out) *capable_out = capable;
         return c;
     }
     while (g_ss_publishing) pthread_cond_wait(&g_ss_publish_cv, &g_ss_lock);
     g_ss = c;
-    g_ss_state = 1;
+    g_ss_state = capable;
     g_ss_connection = connection;
+    g_ss_registration = registration;
     g_ss_epoch++;
+    g_ss_retry_after_ns = 0;
     nvmtl_ss_bindings_invalidate_locked();
     pthread_mutex_unlock(&g_ss_lock);
-    if (capable_out) *capable_out = 1;
+    if (capable_out) *capable_out = capable;
     return c;
 }
 
-void *nvmtl_ss_provider_adopt_client(phx_ss_client *c, uint64_t connection, int *capable_out)
+void *nvmtl_ss_provider_adopt_client(phx_ss_client *c, uint64_t connection, uint64_t registration,
+                                     int *capable_out)
 {
-    if (nvmtl_ss_reentrant_publisher()) return nvmtl_ss_provider_adopt_client_for_test(c, connection, capable_out);
+    if (nvmtl_ss_reentrant_publisher())
+        return nvmtl_ss_provider_adopt_client_for_test(c, connection, registration, capable_out);
     if (!c) return NULL;
+    const int capable = phx_ss_capable(c) ? 1 : 0;
     pthread_mutex_lock(&g_ss_lock);
     while (g_ss_publishing) pthread_cond_wait(&g_ss_publish_cv, &g_ss_lock);
     g_ss = c;
-    g_ss_state = 1;
+    g_ss_state = capable;
     g_ss_connection = connection;
+    g_ss_registration = registration;
     g_ss_epoch++;
+    g_ss_retry_after_ns = 0;
     nvmtl_ss_bindings_invalidate_locked();
     pthread_mutex_unlock(&g_ss_lock);
-    if (capable_out) *capable_out = 1;
+    if (capable_out) *capable_out = capable;
     return c;
 }
 
 void *nvmtl_ss_provider_adopt_for_test(uint64_t connection, int *capable_out)
 {
-    return nvmtl_ss_provider_adopt_client(phx_ss_process_client(), connection, capable_out);
+    return nvmtl_ss_provider_adopt_client(phx_ss_process_client(), connection, 0, capable_out);
 }
 
-static void *nvmtl_ss_provider_adopt(uint64_t connection, int *capable_out)
+static void *nvmtl_ss_provider_adopt(uint64_t connection, uint64_t registration, int *capable_out)
 {
     phx_ss_client *c = phx_ss_adopt_n48n_connection(connection, capable_out);
+    const int capable = c && phx_ss_capable(c) ? 1 : 0;
     pthread_mutex_lock(&g_ss_lock);
     if (nvmtl_ss_reentrant_publisher()) {
         g_ss_deferred_client = c;
         g_ss_deferred_connection = c ? connection : 0;
-        g_ss_deferred_capable = c ? 1 : 0;
+        g_ss_deferred_registration = c ? registration : 0;
+        g_ss_deferred_capable = capable;
         pthread_mutex_unlock(&g_ss_lock);
-        if (capable_out) *capable_out = g_ss_deferred_capable;
+        if (capable_out) *capable_out = capable;
         return c;
     }
     while (g_ss_publishing) pthread_cond_wait(&g_ss_publish_cv, &g_ss_lock);
     g_ss = c;
-    g_ss_state = c ? 1 : 0;
+    /* A gate-off Hello still leaves a registered connection we may renegotiate; it is not usable until then. */
+    g_ss_state = capable;
     g_ss_connection = c ? connection : 0;
+    g_ss_registration = c ? registration : 0;
     g_ss_epoch++;
+    g_ss_retry_after_ns = 0;
     const uint64_t epoch = g_ss_epoch;
     pthread_mutex_unlock(&g_ss_lock);
     if (c) nvmtl_ss_log_once("phx surf-share: adopted the RADV N48N connection");
-    if (c) nvmtl_ss_evidence_line("phx surf-evidence: pid=%d op=adopt conn=%llu epoch=%llu",
-                                  (int)getpid(), (unsigned long long)connection, (unsigned long long)epoch);
+    if (c) nvmtl_ss_evidence_line("phx surf-evidence: pid=%d op=adopt conn=%llu reg=%llu epoch=%llu capable=%d",
+                                  (int)getpid(), (unsigned long long)connection,
+                                  (unsigned long long)registration, (unsigned long long)epoch, capable);
     return c;
 }
 
-static phx_ss_client *nvmtl_ss_borrowed_client(void)
-{
-    phx_ss_client *c = phx_ss_process_client();
-    pthread_mutex_lock(&g_ss_lock);
-    if (c && g_ss != c) { g_ss = c; g_ss_state = 1; }
-    pthread_mutex_unlock(&g_ss_lock);
-    return c;
-}
-
-/* Same refresh as nvmtl_ss_borrowed_client(), for callers that already hold g_ss_lock.
- * Non-recursive mutexes make the unlocked helper unsafe inside bind/publish/release. */
+/* Refresh the borrowed view from the process registry and record whether THIS connection is capable. Called with
+ * g_ss_lock held: the non-recursive mutex makes an unlocked variant unsafe in bind/publish/release. */
 static phx_ss_client *nvmtl_ss_borrowed_client_locked(void)
 {
     phx_ss_client *c = phx_ss_process_client();
-    if (c && g_ss != c) { g_ss = c; g_ss_state = 1; }
+    if (c && g_ss != c) { g_ss = c; g_ss_state = phx_ss_capable(c) ? 1 : 0; }
     return c;
 }
 
-/* Mesa passes the exact connection being destroyed. A different connection's close must not clear this one's
- * provider, registration or submit tickets: each io_connect_t owns its own tickets. */
-static void nvmtl_ss_provider_clear_locked(uint64_t connection)
+/* Returns 1 when (connection, registration) names THIS live registration. A zero registration from a legacy caller
+ * (offline seam) matches by connection. */
+static int nvmtl_ss_identity_matches_locked(uint64_t connection, uint64_t registration)
 {
-    if (connection && g_ss_connection && connection != g_ss_connection) {
-        return;
+    if (!g_ss || !g_ss_connection) return 0;
+    if (connection && connection != g_ss_connection) return 0;
+    if (registration && registration != g_ss_registration) return 0;
+    return 1;
+}
+
+/* Mesa passes the exact (connection, registration) being destroyed. A different lifetime's close must not clear
+ * this one's provider, registration or submit tickets, even when a later context reused the numeric io_connect_t. */
+static void nvmtl_ss_provider_clear_locked(uint64_t connection, uint64_t registration)
+{
+    if (!nvmtl_ss_identity_matches_locked(connection, registration)) {
+        if (connection && g_ss_connection) return;
     }
     /* Close the admission gate first: an in-flight publication cannot be re-pointed at a replacement connection. */
     /* The hook-safe variant must defer; a normal close can clear tickets synchronously after the gate. */
@@ -300,7 +358,9 @@ static void nvmtl_ss_provider_clear_locked(uint64_t connection)
     g_ss = NULL;
     g_ss_state = 0;
     g_ss_connection = 0;
+    g_ss_registration = 0;
     g_ss_epoch++;
+    g_ss_retry_after_ns = 0;   /* a replacement connection may be retried immediately */
     nvmtl_ss_bindings_invalidate_locked();
     // Drop the process registration before the owner (RADV) closes this io_connect_t.
     if (!reentrant) phx_ss_adopt_process_client(NULL);
@@ -310,26 +370,38 @@ static void nvmtl_ss_provider_clear_locked(uint64_t connection)
     nvmtl_ss_log_once("phx surf-share: connection registration cleared before close");
 }
 
-void nvmtl_ss_provider_clear_for_test(uint64_t connection)
+void nvmtl_ss_provider_clear_for_test(uint64_t connection, uint64_t registration)
 {
-    nvmtl_ss_provider_clear_locked(connection);
+    nvmtl_ss_provider_clear_locked(connection, registration);
 }
 
-static void nvmtl_ss_provider_clear(uint64_t connection)
+static void nvmtl_ss_provider_clear(uint64_t connection, uint64_t registration)
 {
     pthread_mutex_lock(&g_ss_lock);
-    if (connection && g_ss_connection && connection != g_ss_connection) {
-        pthread_mutex_unlock(&g_ss_lock);
-        return;
-    }
     if (nvmtl_ss_reentrant_publisher()) {
         /* Hook already runs under g_ss_lock; record the auditable deferred change without re-locking. */
-        nvmtl_ss_provider_clear_locked(connection);
+        nvmtl_ss_provider_clear_locked(connection, registration);
         pthread_mutex_unlock(&g_ss_lock);
         return;
     }
     while (g_ss_publishing) pthread_cond_wait(&g_ss_publish_cv, &g_ss_lock);
-    nvmtl_ss_provider_clear_locked(connection);
+    /* RADV calls this immediately BEFORE IOServiceClose. Wait for the ONE in-flight re-Hello on THIS numeric
+     * connection: its client pointer and port belong to the connection the owner is about to close, and letting the
+     * close overtake it could route the call to a reused port name. This wait happens BEFORE the identity check:
+     * a replacement lifetime may already have been adopted (so g_ss_connection names it instead), but the Hello in
+     * flight still targets the port being closed. The waiter releases g_ss_lock, so the Hello can finish and be
+     * discarded by its own post-check; the replacement registration is never touched. The same thread never waits on
+     * itself. */
+    while (g_ss_retrying && g_ss_retry_connection == connection &&
+           !(g_ss_publishing && pthread_equal(pthread_self(), g_ss_publish_thread)) &&
+           !pthread_equal(pthread_self(), g_ss_retry_thread))
+        pthread_cond_wait(&g_ss_retry_cv, &g_ss_lock);
+    /* Only the exact lifetime may clear the registration; a late clear of a replaced one is a no-op here. */
+    if (!nvmtl_ss_identity_matches_locked(connection, registration)) {
+        pthread_mutex_unlock(&g_ss_lock);
+        return;
+    }
+    nvmtl_ss_provider_clear_locked(connection, registration);
     pthread_mutex_unlock(&g_ss_lock);
 }
 
@@ -347,6 +419,35 @@ uint64_t nvmtl_ss_epoch(void)
     const uint64_t epoch = g_ss_epoch;
     pthread_mutex_unlock(&g_ss_lock);
     return epoch;
+}
+
+uint64_t nvmtl_ss_registration(void)
+{
+    pthread_mutex_lock(&g_ss_lock);
+    const uint64_t registration = g_ss_registration;
+    pthread_mutex_unlock(&g_ss_lock);
+    return registration;
+}
+
+/* Provider ABI v3 live reads. Mesa asks these at the actual import/wrap point instead of trusting the capability
+ * it saw at connection creation, so a same-connection renegotiation is visible and a reused io_connect_t number or
+ * a cleared registration is not. They take only g_ss_lock and never call back into Mesa. */
+static uint64_t nvmtl_ss_provider_registration_epoch(uint64_t connection, uint64_t registration)
+{
+    pthread_mutex_lock(&g_ss_lock);
+    const int match = nvmtl_ss_identity_matches_locked(connection, registration);
+    const uint64_t epoch = match ? g_ss_epoch : 0;
+    pthread_mutex_unlock(&g_ss_lock);
+    return epoch;
+}
+
+static int nvmtl_ss_provider_authorized(uint64_t connection, uint64_t registration)
+{
+    pthread_mutex_lock(&g_ss_lock);
+    const int match = nvmtl_ss_identity_matches_locked(connection, registration);
+    const int capable = match && g_ss_state == 1 && g_ss && phx_ss_capable(g_ss);
+    pthread_mutex_unlock(&g_ss_lock);
+    return capable ? 1 : 0;
 }
 
 /* A submit carries exactly the surface/plane/generation its producer supplies.
@@ -385,17 +486,20 @@ void nvmtl_surf_share_register_provider(void *icd_handle)
     g_ss_import_result = (nvmtl_ss_import_result_fn)dlsym(icd_handle, "radv_darwin_surf_share_host_import_result");
     g_ss_nominate_available = g_ss_nominate && g_ss_clear_nominate && g_ss_import_result;
     g_ss_nominate_resolved = g_ss_nominate_available;
-    /* Version 2 adds connection-scoped clear/declare/receipt; an older dylib keeps the old path. */
-    if (!available || !g_ss_set_provider || !declare || !clear || !receipt || available() != 2) {
+    /* Version 3 adds lifetime-keyed registration and the live epoch/authorization reads. An older dylib (v2 or
+     * absent) keeps the old path: no connection is borrowed and the ordinary Host Bo is imported. */
+    if (!available || !g_ss_set_provider || !declare || !clear || !receipt || available() != 3) {
         g_ss_set_provider = NULL;
         nvmtl_ss_log_once("phx surf-share: RADV provider ABI absent - old path");
         return;
     }
     memset(&g_ss_provider, 0, sizeof(g_ss_provider));
-    g_ss_provider.version = 2;
+    g_ss_provider.version = 3;
     g_ss_provider.adopt_connection = nvmtl_ss_provider_adopt;
     g_ss_provider.clear_registration = nvmtl_ss_provider_clear;
     g_ss_provider.note_submit = nvmtl_ss_provider_note_submit_for;
+    g_ss_provider.registration_epoch = nvmtl_ss_provider_registration_epoch;
+    g_ss_provider.authorized = nvmtl_ss_provider_authorized;
     g_ss_set_provider(&g_ss_provider);
     g_ss_provider_installed = 1;
     if (!nvmtl_ss_ticket_hooks_installed) {
@@ -421,35 +525,128 @@ static struct nvmtl_ss_binding *binding_locked(uint32_t surfaceID)
 
 int nvmtl_surf_share_on(void)
 {
+    phx_ss_client *c;
+    uint64_t epoch, connection, registration, now;
+
     pthread_mutex_lock(&g_ss_lock);
-    const int state = g_ss_state;
-    pthread_mutex_unlock(&g_ss_lock);
-    if (state >= 0) return state;
+    if (g_ss_state == 1) {
+        pthread_mutex_unlock(&g_ss_lock);
+        return 1;
+    }
 
     /* Opt-in: the shared service changes who owns the backing, so it is never chosen by default. */
     const char *e = getenv("NVMTL_PHX_SURFSHARE");
     if (!e || e[0] != '1') {
-        pthread_mutex_lock(&g_ss_lock);
+        const int was = g_ss_state;
         if (g_ss_state < 0) g_ss_state = 0;
-        const int now = g_ss_state;
         pthread_mutex_unlock(&g_ss_lock);
-        nvmtl_ss_log_once("phx surf-share: off (NVMTL_PHX_SURFSHARE unset) - old path");
-        return now;
+        if (was < 0) nvmtl_ss_log_once("phx surf-share: off (NVMTL_PHX_SURFSHARE unset) - old path");
+        return 0;
     }
 
-    /* The process's registered connection, if the winsys has opened one yet. If not, stay undecided (-1) and let
-     * a later bind look again: the plugin can be used before RADV has opened its shared connection. */
-    phx_ss_client *c = nvmtl_ss_borrowed_client();
-    pthread_mutex_lock(&g_ss_lock);
-    if (g_ss_state < 0 && c) {
+    /* The process's registered connection, if RADV has opened one. It may be the incapable client retained from a
+     * Hello that ran while the runtime gate was still 0; capability is re-read, never assumed from existence. */
+    c = nvmtl_ss_borrowed_client_locked();
+    if (c && phx_ss_capable(c)) {
         g_ss = c;
         g_ss_state = 1;
-        nvmtl_ss_log_once("phx surf-share: on (borrowing the winsys connection)");
+        pthread_mutex_unlock(&g_ss_lock);
+        return 1;
     }
-    const int now = g_ss_state;
+    if (!c) {
+        /* No connection yet: stay undecided and let a later bind look again after RADV registers one. */
+        pthread_mutex_unlock(&g_ss_lock);
+        return 0;
+    }
+
+    /* A concurrent caller is already renegotiating: wait for its Hello instead of sending a parallel one. */
+    while (g_ss_retrying) pthread_cond_wait(&g_ss_retry_cv, &g_ss_lock);
+    if (g_ss_state == 1) {
+        pthread_mutex_unlock(&g_ss_lock);
+        return 1;
+    }
+    c = nvmtl_ss_borrowed_client_locked();
+    if (c && phx_ss_capable(c)) {
+        g_ss = c;
+        g_ss_state = 1;
+        pthread_mutex_unlock(&g_ss_lock);
+        return 1;
+    }
+
+    /* Rate limit: a bind-heavy frame path must not turn into a Hello storm. The attempt is recorded before the
+     * I/O, so parallel callers that arrive after this point also fall back instead of queueing a second attempt. */
+    now = nvmtl_ss_now_ns();
+    if (now < g_ss_retry_after_ns) {
+        pthread_mutex_unlock(&g_ss_lock);
+        return 0;
+    }
+    g_ss_retry_after_ns = now + g_ss_retry_interval_ns;
+    g_ss_retrying = 1;
+    g_ss_retry_thread = pthread_self();
+    epoch = g_ss_epoch;
+    connection = g_ss_connection;
+    registration = g_ss_registration;
+    g_ss_retry_connection = connection;
     pthread_mutex_unlock(&g_ss_lock);
-    return now;
+
+    /* Preflight immediately before the I/O: the identity captured above must still be the live one. A close/adopt
+     * that already ran cannot be discovered only from the reply; the call is not made at all. The owner's close
+     * additionally waits for this retry (nvmtl_ss_provider_clear), so IOServiceClose cannot overtake the call. */
+    pthread_mutex_lock(&g_ss_lock);
+    const int still = g_ss == c && g_ss_state != 1 && g_ss_connection == connection &&
+                      g_ss_registration == registration && g_ss_epoch == epoch && !g_ss_deferred_clear &&
+                      !g_ss_deferred_client;
+    pthread_mutex_unlock(&g_ss_lock);
+
+    const int capable = still ? phx_ss_renegotiate(c) : 0;   /* Hello on the SAME connection; opens/closes nothing */
+
+    pthread_mutex_lock(&g_ss_lock);
+    g_ss_retrying = 0;
+    g_ss_retry_thread = 0;
+    g_ss_retry_connection = 0;
+    pthread_cond_broadcast(&g_ss_retry_cv);
+    /* Accept the grant only if the registration did not change while the Hello was in flight. A close/re-adopt in
+     * that window means the reply belongs to a connection that is no longer registered. */
+    if (capable && g_ss == c && g_ss_connection == connection && g_ss_registration == registration &&
+        g_ss_epoch == epoch && !g_ss_deferred_clear && !g_ss_deferred_client) {
+        g_ss_state = 1;
+        /* The gate-off lifetime's bindings (none can exist: EXPORT was refused) and submit receipts must not be
+         * carried into the capable lifetime; the epoch is the registration identity both are keyed by. */
+        g_ss_epoch++;
+        nvmtl_ss_bindings_invalidate_locked();
+        nvmtl_ss_log_once("phx surf-share: capability became available on the existing N48N connection");
+    }
+    const int state = g_ss_state;
+    pthread_mutex_unlock(&g_ss_lock);
+    return state;
 }
+
+#ifdef NVMTL_SS_TEST
+/* Offline drills only: make the throttle deterministic and observe the cached state. Production never calls these. */
+void nvmtl_ss_test_set_retry_interval(uint64_t ns)
+{
+    pthread_mutex_lock(&g_ss_lock);
+    g_ss_retry_interval_ns = ns;
+    pthread_mutex_unlock(&g_ss_lock);
+}
+void nvmtl_ss_test_reset_retry(void)
+{
+    pthread_mutex_lock(&g_ss_lock);
+    g_ss_retry_after_ns = 0;
+    pthread_mutex_unlock(&g_ss_lock);
+}
+int nvmtl_ss_test_state(void)
+{
+    pthread_mutex_lock(&g_ss_lock);
+    const int state = g_ss_state;
+    pthread_mutex_unlock(&g_ss_lock);
+    return state;
+}
+void nvmtl_ss_test_clear_registration(uint64_t connection, uint64_t registration)
+{
+    nvmtl_ss_provider_clear(connection, registration);
+}
+#endif
 
 /* The IOSurface fourccs the kext's formatFromFourcc() accepts, in its order. A format outside this set has no
  * shared representation: binding it would be refused (BadArgument) and the caller would log a refusal per surface
@@ -862,12 +1059,20 @@ int nvmtl_surf_share_import_host(uint32_t surfaceID, const void *base, uint64_t 
 
 void nvmtl_surf_share_close(void)
 {
-    /* RADV clears its registration before it closes the connection; drop our
-     * borrowed view here as well so no later ARM can use a dead ticket. */
-    nvmtl_ss_provider_clear(g_ss_connection);
+    /* RADV clears its registration before it closes the connection; drop our borrowed view here as well so no
+     * later ARM can use a dead ticket. Snapshot the exact lifetime (a numeric number alone is not identity) and
+     * let the provider clear path wait out an in-flight same-connection Hello before this connection goes away. */
+    pthread_mutex_lock(&g_ss_lock);
+    const uint64_t connection = g_ss_connection;
+    const uint64_t registration = g_ss_registration;
+    pthread_mutex_unlock(&g_ss_lock);
+    nvmtl_ss_provider_clear(connection, registration);
     pthread_mutex_lock(&g_ss_lock);
     g_ss = NULL;   /* borrowed: the winsys owns and closes it, and the kernel frees held Shared Bos at close */
     g_ss_state = 0;
+    g_ss_connection = 0;
+    g_ss_registration = 0;
+    g_ss_retry_after_ns = 0;
     for (unsigned i = 0; i < NVMTL_SS_MAX_SURFACES; i++) g_ss_bindings[i] = (struct nvmtl_ss_binding){0};
     pthread_mutex_unlock(&g_ss_lock);
 }
