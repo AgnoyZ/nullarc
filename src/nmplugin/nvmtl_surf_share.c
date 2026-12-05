@@ -59,11 +59,21 @@ static int g_ss_evidence = -1;
 static unsigned g_ss_evidence_lines;
 static int nvmtl_ss_evidence(void)
 {
-    if (g_ss_evidence < 0) {
+    /* adopt, bind and nominate can reach this without a common lock. Decide the one-time environment read with
+     * a compare-exchange, then read the published value with acquire semantics; no torn/partly-initialized cache
+     * and no second getenv decision from a racing caller. */
+    int state = __atomic_load_n(&g_ss_evidence, __ATOMIC_ACQUIRE);
+    if (state < 0) {
         const char *e = getenv("NVMTL_PHX_SS_EVIDENCE");
-        g_ss_evidence = e && e[0] == '1';
+        const int want = e && e[0] == '1';
+        int expected = -1;
+        if (__atomic_compare_exchange_n(&g_ss_evidence, &expected, want, 0,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            state = want;
+        else
+            state = expected;
     }
-    return g_ss_evidence;
+    return state;
 }
 static void nvmtl_ss_evidence_line(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 static void nvmtl_ss_evidence_line(const char *fmt, ...)
@@ -75,10 +85,20 @@ static void nvmtl_ss_evidence_line(const char *fmt, ...)
 
 /* Offline fixture seam: production never calls it. Lets one test process exercise default-off and opt-in without
  * relying on the one-time getenv cache. */
+#ifdef NVMTL_SS_TEST
 void nvmtl_ss_test_set_evidence(int on)
 {
-    g_ss_evidence = on ? 1 : 0;
+    __atomic_store_n(&g_ss_evidence, on ? 1 : 0, __ATOMIC_RELEASE);
 }
+void nvmtl_ss_test_reset_evidence(void)
+{
+    __atomic_store_n(&g_ss_evidence, -1, __ATOMIC_RELEASE);
+}
+int nvmtl_ss_test_evidence_on(void)
+{
+    return nvmtl_ss_evidence();
+}
+#endif
 
 /* Provider installed into the RADV Darwin winsys (mesa-patches-phoenix 0008).
  * It lets RADV hand us the exact N48N connection that receives submit tickets,
