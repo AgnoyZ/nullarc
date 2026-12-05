@@ -65,6 +65,25 @@ void testPublishChainAndRefusals() {
     assert(world.versionState(kSurfaceA, 0, seqA) == PHXN_SS_STATE_COMPOSITED);
     assert(world.versionState(kSurfaceB, 0, seqB) == PHXN_SS_STATE_NONE);   // interleaved B ticket not misattributed
 
+    // Evidence is opt-in. Default/disabled: the same publish chain must make no READY query and add no state.
+    nvmtl_ss_test_set_evidence(0);
+    int readyBefore = pt->readyCalls();
+    uint64_t seqAoff = pt->submit(kSurfaceA, 0, true);
+    phx_ss_note_submit_for_surface(seqAoff, kSurfaceA, 0, 4);
+    out = 0;
+    assert(nvmtl_surf_share_publish(kSurfaceA, &out) == 0 && out == seqAoff);
+    assert(pt->readyCalls() == readyBefore);
+
+    // Enabled: exactly one read-only READY for the same captured client/sequence, between ARM and COMPOSITE.
+    nvmtl_ss_test_set_evidence(1);
+    uint64_t seqAev = pt->submit(kSurfaceA, 0, true);
+    phx_ss_note_submit_for_surface(seqAev, kSurfaceA, 0, 5);
+    out = 0;
+    assert(nvmtl_surf_share_publish(kSurfaceA, &out) == 0 && out == seqAev);
+    assert(pt->readyCalls() == readyBefore + 1);
+    assert(world.versionState(kSurfaceA, 0, seqAev) == PHXN_SS_STATE_COMPOSITED);
+    nvmtl_ss_test_set_evidence(0);
+
     // Mismatched ACK: publish refuses, version stays Ready, no COMPOSITE for the guessed seq.
     uint64_t seqA2 = pt->submit(kSurfaceA, 0, true);
     pt->setAckOverride(seqA2 + 100);
@@ -73,6 +92,17 @@ void testPublishChainAndRefusals() {
     assert(nvmtl_surf_share_publish(kSurfaceA, &out) != 0);
     assert(out == 0);
     assert(world.versionState(kSurfaceA, 0, seqA2) == PHXN_SS_STATE_READY);   // armed but not composited
+    // The same mismatch with evidence enabled is still refused and still does not query READY.
+    nvmtl_ss_test_set_evidence(1);
+    readyBefore = pt->readyCalls();
+    uint64_t seqA3 = pt->submit(kSurfaceA, 0, true);
+    pt->setAckOverride(seqA3 + 100);
+    phx_ss_note_submit_for_surface(seqA3, kSurfaceA, 0, 6);
+    out = 999;
+    assert(nvmtl_surf_share_publish(kSurfaceA, &out) != 0);
+    assert(out == 0);
+    assert(pt->readyCalls() == readyBefore);
+    nvmtl_ss_test_set_evidence(0);
     pt->setAckOverride(0);
 
     nvmtl_surf_share_close();
@@ -81,6 +111,7 @@ void testPublishChainAndRefusals() {
     gPhxSsTransportFactory = nullptr;
     gNext = nullptr;
     std::puts("[PASS] production publish: per-surface ticket, exact ACK, mismatch refused, no cross-surface fence");
+    std::puts("[PASS] evidence is default-off; opt-in adds one READY, never changes a refusal");
 }
 
 } // namespace

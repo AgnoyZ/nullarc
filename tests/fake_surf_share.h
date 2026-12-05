@@ -43,6 +43,7 @@ public:
     uint64_t submit(uint32_t surfaceID, uint32_t plane, bool wrote, uint32_t vmid = 1);
     uint64_t lastSeq() const { return lastSeq_; }
     int calls() const { return calls_; }
+    int readyCalls() const { return readyCalls_; }
     void setCapable(bool c) { capable_ = c; }
     // Fault injection: override the seq the kernel echoes in an ARM reply. 0 means no override (normal echo).
     // A non-zero value != the submitted seq models a broken/foreign ACK that a publisher must refuse, not follow.
@@ -71,6 +72,7 @@ private:
     std::function<void()> exportHook_;
     uint32_t lastBo_ = 0;
     int calls_ = 0;
+    int readyCalls_ = 0;
     std::map<uint32_t, Bo> bos_;
     std::vector<Ticket> tickets_;
 };
@@ -241,6 +243,7 @@ inline bool FakeSurfShareTransport::call(const phxn_surf_share &in, phxn_surf_sh
         break;
     }
     case PHXN_SS_OP_READY: {
+        readyCalls_++;
         if (!world_->versionState(in.surfaceID, in.plane, in.seq)) { r.status = kNotFound; break; }
         bool holds = false;
         for (const auto &kv : bos_)
