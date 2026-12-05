@@ -249,6 +249,20 @@ def verify(args):
     if subprocess.run(["git", "-C", str(ROOT), "cat-file", "-e", cand.get("commit", "") + "^{commit}"],
                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode:
         problems.append("candidate commit is not in this repository")
+    else:
+        commit = cand["commit"]
+        for rel, want in cand.get("changed_by_this_fix", {}).items():
+            try:
+                got = hashlib.sha256(subprocess.check_output(["git", "-C", str(ROOT), "show", "%s:%s" % (commit, rel)])).hexdigest()
+            except subprocess.CalledProcessError:
+                problems.append("commit does not contain %s" % rel)
+                continue
+            if got != want:
+                problems.append("manifest source hash does not match commit for %s" % rel)
+        for rel, want in cand.get("tree", {}).items():
+            got = git("rev-parse", "%s:%s" % (commit, rel)).strip()
+            if got != want:
+                problems.append("tree hash drift for %s" % rel)
     if problems:
         for p in problems:
             print("FAIL " + p)
