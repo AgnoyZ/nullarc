@@ -14,6 +14,7 @@
 //
 #pragma once
 #include "../src/uapi/phx_surf_share_client.h"
+#include <atomic>
 #include <functional>
 #include <map>
 #include <vector>
@@ -34,9 +35,18 @@ class FakeSurfShareWorld;
 class FakeSurfShareTransport final : public phx::share::Transport {
 public:
     FakeSurfShareTransport(FakeSurfShareWorld *world, bool capable);
-    bool open() override { opened_ = true; return true; }
+    bool open() override { opened_ = true; opens_++; capable_.store(helloCapable_); return true; }
+    // The borrowed-connection renegotiation: same transport, same fake connection, one more Hello. helloCapable_ is
+    // what the kernel's live gate would answer on the NEXT Hello; capable_ is the last answer the client has seen.
+    bool renegotiate() override {
+        renegotiates_++;
+        if (renegotiateHook_) renegotiateHook_();
+        opened_ = true;
+        capable_.store(helloCapable_);
+        return true;
+    }
     void close() override { opened_ = false; }
-    bool capable() const override { return capable_; }
+    bool capable() const override { return capable_.load(); }
     bool call(const phxn_surf_share &in, phxn_surf_share *out) override;
 
     // A real N48N submit this CONNECTION made, over `surfaceID`/`plane`, with a write or not.
@@ -44,7 +54,13 @@ public:
     uint64_t lastSeq() const { return lastSeq_; }
     int calls() const { return calls_; }
     int readyCalls() const { return readyCalls_; }
-    void setCapable(bool c) { capable_ = c; }
+    int opens() const { return opens_; }
+    int renegotiates() const { return renegotiates_; }
+    void setRenegotiateHook(std::function<void()> hook) { renegotiateHook_ = std::move(hook); }
+    // Change what the connection's LAST Hello said (an already-answered capability), and what the next one says.
+    void setCapable(bool c) { capable_.store(c); helloCapable_ = c; }
+    // Change ONLY what the next Hello will say: the client keeps its previous answer until renegotiate().
+    void setHelloCapable(bool c) { helloCapable_ = c; }
     // Fault injection: override the seq the kernel echoes in an ARM reply. 0 means no override (normal echo).
     // A non-zero value != the submitted seq models a broken/foreign ACK that a publisher must refuse, not follow.
     void setAckOverride(uint64_t seq) { ackOverride_ = seq; }
@@ -65,7 +81,8 @@ private:
         return nullptr;
     }
     FakeSurfShareWorld *world_ = nullptr;
-    bool capable_ = true;
+    std::atomic<bool> capable_{true};
+    bool helloCapable_ = true;
     bool opened_ = false;
     uint64_t lastSeq_ = 0;
     uint64_t ackOverride_ = 0;
@@ -73,6 +90,9 @@ private:
     uint32_t lastBo_ = 0;
     int calls_ = 0;
     int readyCalls_ = 0;
+    int opens_ = 0;
+    int renegotiates_ = 0;
+    std::function<void()> renegotiateHook_;
     std::map<uint32_t, Bo> bos_;
     std::vector<Ticket> tickets_;
 };
@@ -152,7 +172,7 @@ private:
 // ---- FakeSurfShareTransport ------------------------------------------------------------------------------------
 
 inline FakeSurfShareTransport::FakeSurfShareTransport(FakeSurfShareWorld *world, bool capable)
-    : world_(world), capable_(capable) {
+    : world_(world), capable_(capable), helloCapable_(capable) {
     // Each connection has its OWN handle space, as the kext's per-user-client table does. Starting them apart
     // makes a test catch the mistake of using one connection's handle on another, which would still "work" if
     // every connection counted from 1.

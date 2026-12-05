@@ -43,9 +43,12 @@ int nvmtl_ss_note_submit_transaction(uint64_t seq, uint32_t surfaceID, uint32_t 
  * the same seq before COMPOSITE. No newest-ticket lookup; a stale or closed-connection receipt is refused. Returns
  * 0 only after the kernel ACKed ARM and COMPOSITE for that exact receipt. */
 int nvmtl_ss_publish_receipt(const nvmtl_ss_publish_receipt_t *receipt, uint64_t *seqOut);
-/* Registration epoch, paired with nvmtl_ss_connection(): both identity and epoch are required to prove a receipt
- * belongs to the live registration rather than an earlier connection with the same io_connect_t number. */
+/* Registration epoch, paired with nvmtl_ss_connection() and nvmtl_ss_registration(): all three are required to
+ * prove a receipt belongs to the live registration rather than an earlier connection that reused the same
+ * io_connect_t number. */
 uint64_t nvmtl_ss_epoch(void);
+/* RADV's per-context lifetime ordinal for the current registration (0 when none). */
+uint64_t nvmtl_ss_registration(void);
 /* Offline test hooks only: invoked while g_ss_lock is held at the two publication boundaries. Production leaves
  * both null. They let a fixture switch the borrowed client/registry exactly between validation and ARM, and
  * between ARM and COMPOSITE, without dereferencing a user pointer as a Mach port. */
@@ -54,18 +57,22 @@ extern void (*nvmtl_ss_test_after_arm)(uint64_t connection);
 /* Offline seam for a reentrant boundary hook: adopt an already-resolved client without calling back into the
  * process registry while the publication gate is held. Production never uses it. */
 struct phx_ss_client;
-void *nvmtl_ss_provider_adopt_client(struct phx_ss_client *c, uint64_t connection, int *capable_out);
+void *nvmtl_ss_provider_adopt_client(struct phx_ss_client *c, uint64_t connection, uint64_t registration,
+                                     int *capable_out);
 /* Hook-safe clear for the offline boundary fixture: assumes the publication gate lock is already held. */
-void nvmtl_ss_provider_clear_for_test(uint64_t connection);
+void nvmtl_ss_provider_clear_for_test(uint64_t connection, uint64_t registration);
 /* Hook-safe adopt for the offline boundary fixture: assumes the publication gate lock is already held. */
-void *nvmtl_ss_provider_adopt_client_for_test(struct phx_ss_client *c, uint64_t connection, int *capable_out);
+void *nvmtl_ss_provider_adopt_client_for_test(struct phx_ss_client *c, uint64_t connection, uint64_t registration,
+                                              int *capable_out);
 
 /* Legacy publish path: looks up a ticket by exact generation in the process ring. Kept for old callers and tests;
  * the production frame path must use nvmtl_ss_publish_receipt() so it also names the submitting connection. */
 int nvmtl_ss_publish_frame(uint32_t surfaceID, uint32_t plane, uint32_t generation, uint64_t *seqOut);
 
 // 1 when the service is usable (this process's winsys connection is registered and the plugin is opted in); the
-// plugin never opens a connection of its own -- see the CONNECTION note in the .c. Cheap: a cached state read.
+// plugin never opens a connection of its own -- see the CONNECTION note in the .c. If the registered connection was
+// adopted while the runtime gate was off, this may re-send Hello on that SAME connection (rate-limited) and report 1
+// once the gate opens. It never reattaches an already-imported ordinary Host Bo to a new grant.
 int nvmtl_surf_share_on(void);
 
 // The IOSurface pixel fourcc mapped to the wire format (PHXN_SS_FMT_*); 0 when the format has no shared form, in
@@ -139,6 +146,13 @@ void nvmtl_ss_test_set_nominate_available(int available);
 void nvmtl_ss_test_set_evidence(int on);
 void nvmtl_ss_test_reset_evidence(void);
 int nvmtl_ss_test_evidence_on(void);
+/* Make the capability-retry throttle deterministic, and observe the cached state, in the offline drill. */
+void nvmtl_ss_test_set_retry_interval(uint64_t ns);
+void nvmtl_ss_test_reset_retry(void);
+int nvmtl_ss_test_state(void);
+/* Drive the provider's real clear path (which waits for the in-flight Hello on that numeric connection) for an
+ * OLD lifetime, as Mesa does when a replaced context is destroyed. Offline only. */
+void nvmtl_ss_test_clear_registration(uint64_t connection, uint64_t registration);
 #endif
 
 // RELEASE the bound Bo for one surface (exactly once; the entry is dropped).

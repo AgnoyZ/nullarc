@@ -26,6 +26,7 @@ TESTS = $(TEST_BIN_DIR)/test_rdna3_discovery_uma \
         $(TEST_BIN_DIR)/test_surf_share_hello_decode \
         $(TEST_BIN_DIR)/test_surf_share_publish \
         $(TEST_BIN_DIR)/test_nvmtl_publish \
+        $(TEST_BIN_DIR)/test_surf_share_renegotiate \
         $(TEST_BIN_DIR)/test_phx_surf_provider \
         $(TEST_BIN_DIR)/test_mesa_nominate \
         $(TEST_BIN_DIR)/test_mesa_shared_noexec \
@@ -200,6 +201,15 @@ $(TEST_BIN_DIR)/test_nvmtl_publish: tests/test_nvmtl_publish.cpp tests/fake_surf
 	    tests/test_nvmtl_publish.cpp $(TEST_BIN_DIR)/nvmtl_surf_share_pub.o src/uapi/phx_surf_share_c.cpp \
 	    src/uapi/phx_surf_share_client.cpp -framework IOKit -framework CoreFoundation -o $@
 
+$(TEST_BIN_DIR)/test_surf_share_renegotiate: tests/test_surf_share_renegotiate.cpp tests/fake_surf_share.h \
+        src/nmplugin/nvmtl_surf_share.c src/nmplugin/nvmtl_surf_share.h \
+        src/uapi/phx_surf_share_c.cpp src/uapi/phx_surf_share_c.h \
+        src/uapi/phx_surf_share_client.cpp src/uapi/phx_surf_share_client.h | $(TEST_BIN_DIR)
+	$(CC) -std=c11 -DNVMTL_SS_TEST -Wall -Wextra -O1 -Isrc -Isrc/uapi -c src/nmplugin/nvmtl_surf_share.c -o $(TEST_BIN_DIR)/nvmtl_surf_share_reneg.o
+	$(CXX) $(CXXFLAGS) -DNVMTL_SS_TEST -fsanitize=address,undefined -fno-sanitize-recover=all $(INCLUDES) \
+	    tests/test_surf_share_renegotiate.cpp $(TEST_BIN_DIR)/nvmtl_surf_share_reneg.o src/uapi/phx_surf_share_c.cpp \
+	    src/uapi/phx_surf_share_client.cpp -framework IOKit -framework CoreFoundation -o $@
+
 $(TEST_BIN_DIR)/test_phx_surf_provider: tests/test_phx_surf_provider.cpp tests/fake_surf_share.h \
         tests/test_phx_surf_provider_interpose.cpp \
         src/nmplugin/nvmtl_surf_share.c src/nmplugin/nvmtl_surf_share.h \
@@ -297,8 +307,10 @@ test: $(TESTS) build/phx_surface_accept
 	@echo "All unit tests passed successfully!"
 
 .PHONY: test-surface-pair
+SURFACE_PAIR_PACKAGE ?= build/surface-pair-fix-14ce47d-recover-fix
+
 test-surface-pair:
-	python3 -B tests/test_surface_trial_stage.py
+	PHX_TRIAL_PACKAGE="$(abspath $(SURFACE_PAIR_PACKAGE))" python3 -B tests/test_surface_trial_stage.py
 
 fixtures:
 	bash tools/fetch_test_firmware.sh tests/fixtures/phoenix

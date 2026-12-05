@@ -23,6 +23,12 @@ backup and the state machine.  The cases cover:
     fragment proven through bounded history) still recover;
   * a backup lock or a target-directory lock refuses a concurrent run before
     it writes anything;
+  * a same-volume reboot leaves the conf inode intact but changes st_dev: both
+    the backup device and every frozen conf `meta.dev` may be stale, and
+    recovery accepts the live device only while the inode and link set match
+    and the file is on the current root volume (a replaced inode, split link
+    set, changed link count, another volume, or a mid-run device change still
+    refuse);
   * recovery metadata from another backup directory is refused.
 
 No GPU, kext, EFI, sysctl, WindowServer or reboot is touched.
@@ -39,8 +45,12 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
 # PHX_TRIAL_PACKAGE lets the same drills run against a newly sealed package
-# without replacing or re-freezing build/surface-pair.
-PACKAGE = Path(os.environ.get("PHX_TRIAL_PACKAGE", str(REPO / "build" / "surface-pair"))).expanduser()
+# without replacing or re-freezing build/surface-pair.  Prefer the newest sealed
+# follow-up locally; an explicitly named package is always honoured as given.
+_DEFAULT_PACKAGE = REPO / "build" / "surface-pair-fix-14ce47d-recover-fix"
+if not (_DEFAULT_PACKAGE / "manifest.json").is_file():
+    _DEFAULT_PACKAGE = REPO / "build" / "surface-pair"
+PACKAGE = Path(os.environ.get("PHX_TRIAL_PACKAGE", str(_DEFAULT_PACKAGE))).expanduser()
 WRAPPER = PACKAGE / "trial-stage.sh"
 BUNDLE_REL = "System/Library/CoreServices/CoreTypes.bundle/Contents/Library/PhxGPU/NVMTLDriver.bundle"
 DYLIB_REL = "System/Library/CoreServices/CoreTypes.bundle/Contents/Library/PhxGPU/nvmtl/libvulkan_radeon.dylib"
@@ -775,18 +785,196 @@ def test_target_busy_refuses_stage(base):
 
 
 def test_recover_tolerates_stale_device_number(base):
-    # A reboot can change st_dev; the token and inode are the durable identity.
+    # A reboot can change st_dev for the same APFS volume while the inode is unchanged.  The frozen device in
+    # the state (backup and per-target metadata) is then a stale anchor: recovery must accept the SAME inode on
+    # the CURRENT root volume, and must not rewrite the frozen numbers while doing so.
     root = make_root(base)
     orig = snapshot(root)
     backup = root / "private/tmp/backup-dev"
     result = stage(root, backup)
     assert result.returncode == 0, result.stderr
     data = state(backup)
-    data["backup_dev"] = 123456789
+    stale = 123456789
+    data["backup_dev"] = stale
+    conf_targets = [t for t in data["targets"] if t["kind"] == "conf"]
+    assert len(conf_targets) == 1
+    for entry in conf_targets[0]["paths"]:
+        entry["meta"]["dev"] = stale
     (backup / "state.json").write_text(json.dumps(data))
+
+    # The old preflight compared (st_dev, st_ino) to this frozen pair, so it refused exactly here: the live
+    # inode is the frozen one, but the live device is not the recorded one.
+    live = os.lstat(root / CONF_REL)
+    assert live.st_ino == conf_targets[0]["inode"]
+    assert live.st_dev != conf_targets[0]["paths"][0]["meta"]["dev"]
+
     result = recover(root, backup)
     assert result.returncode == 0, result.stderr
     assert_live(root, "alias", orig, "stale-device")
+    # Recovery accepted the live device for this run only; the durable metadata keeps the frozen number.
+    again = state(backup)
+    assert again["backup_dev"] == stale
+    assert all(entry["meta"]["dev"] == stale for target in again["targets"]
+               if target["kind"] == "conf" for entry in target["paths"])
+
+
+def load_trial_stage():
+    import importlib.util
+    path = PACKAGE / "trial_stage.py"
+    spec = importlib.util.spec_from_file_location("phx_trial_stage_under_test", str(path))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def fake_stat(real, dev=None, ino=None, nlink=None):
+    fields = list(real)
+    if dev is not None:
+        fields[2] = dev
+    if ino is not None:
+        fields[1] = ino
+    if nlink is not None:
+        fields[3] = nlink
+    return os.stat_result(fields)
+
+
+def test_conf_link_volume_guard(base):
+    # Unit-level guard for the same-volume reboot rule: a device change is admitted only while the inode is the
+    # frozen one and the file is on the run's current root volume.  Replaced inodes, a split link set and a
+    # changed link count still refuse, with or without the device change.
+    from unittest import mock
+
+    tool = load_trial_stage()
+    root = base / "guard-root"
+    root.mkdir()
+    conf = root / "nvrm610.conf"
+    alias = root / "alias.conf"
+    conf.write_text("NVMTL_X=1\n")
+    os.link(conf, alias)
+    st = os.lstat(conf)
+    target = {
+        "inode": st.st_ino,
+        "paths": [{"path": str(conf), "meta": {"dev": st.st_dev, "ino": st.st_ino}},
+                  {"path": str(alias), "meta": {"dev": st.st_dev, "ino": st.st_ino}}],
+    }
+    real_lstat = os.lstat
+    new_dev = st.st_dev + 7
+
+    def on_new_volume(path, ino=None, nlink=None, split_alias=False):
+        real = real_lstat(path)
+        if Path(path) == conf:
+            return fake_stat(real, dev=new_dev, ino=ino, nlink=nlink)
+        if Path(path) == alias:
+            return fake_stat(real, dev=new_dev, ino=(real.st_ino + 1 if split_alias else ino))
+        if Path(path) == root:
+            return fake_stat(real, dev=new_dev)
+        return real
+
+    # Same inode, changed device, same current volume: the reboot-shaped case succeeds.
+    with mock.patch.object(tool.os, "lstat", side_effect=on_new_volume):
+        live = tool.check_conf_links(target, str(root))
+    assert (live.st_dev, live.st_ino) == (new_dev, st.st_ino)
+    # ... and the legacy fixed-pair comparison is precisely what would have refused it.
+    assert (live.st_dev, live.st_ino) != (st.st_dev, target["inode"])
+
+    # Same inode, changed device, but the file is NOT on the run's root volume: refused.
+    def other_volume(path):
+        real = real_lstat(path)
+        if Path(path) in (conf, alias):
+            return fake_stat(real, dev=new_dev)
+        return real   # the root still reports the original device
+    with mock.patch.object(tool.os, "lstat", side_effect=other_volume):
+        try:
+            tool.check_conf_links(target, str(root))
+            raise AssertionError("a conf on another volume was accepted")
+        except tool.Refused as exc:
+            assert exc.reason == "conf-device-changed", exc.reason
+
+    # A replaced inode refuses even when the device matches the current volume.
+    with mock.patch.object(tool.os, "lstat", side_effect=lambda p: on_new_volume(p, ino=st.st_ino + 1)):
+        try:
+            tool.check_conf_links(target, str(root))
+            raise AssertionError("a replaced inode was accepted")
+        except tool.Refused as exc:
+            assert exc.reason == "conf-inode-changed", exc.reason
+
+    # One alias pointing at a different inode is still a split link set.
+    with mock.patch.object(tool.os, "lstat",
+                           side_effect=lambda p: on_new_volume(p, split_alias=True)):
+        try:
+            tool.check_conf_links(target, str(root))
+            raise AssertionError("a split link set was accepted")
+        except tool.Refused as exc:
+            assert exc.reason == "conf-hardlink-set-split", exc.reason
+
+    # A changed link count is still refused.
+    with mock.patch.object(tool.os, "lstat", side_effect=lambda p: on_new_volume(p, nlink=1)):
+        try:
+            tool.check_conf_links(target, str(root))
+            raise AssertionError("a changed link count was accepted")
+        except tool.Refused as exc:
+            assert exc.reason == "conf-hardlink-set-changed", exc.reason
+
+    # write_in_place pins the ONE write to the live device, so a device change between preflight and the write
+    # cannot be silently followed.
+    payload = b"NVMTL_X=2\n"
+    import hashlib
+    digest = hashlib.sha256(payload).hexdigest()
+    tool.write_in_place(str(conf), payload, digest, target["paths"][0]["meta"], test=False,
+                        expect_dev=st.st_dev)
+    assert conf.read_bytes() == payload
+    with mock.patch.object(tool.os, "lstat",
+                           side_effect=lambda p: fake_stat(real_lstat(p), dev=st.st_dev + 1)):
+        try:
+            tool.write_in_place(str(conf), payload, digest, target["paths"][0]["meta"], test=False,
+                                expect_dev=st.st_dev)
+            raise AssertionError("a mid-run device change was written through")
+        except tool.Refused as exc:
+            assert exc.reason == "conf-inode-changed", exc.reason
+    assert conf.read_bytes() == payload
+
+
+def test_conf_write_rechecks_the_opened_inode(base):
+    # lstat() and open() are separate lookups.  A concurrent rename between them can put a DIFFERENT regular file
+    # at the conf path; O_NOFOLLOW does not stop that.  The write must re-validate the descriptor it actually
+    # opened (regular file, same device and the frozen inode) before ftruncate, and leave a substitute untouched.
+    import hashlib
+    from unittest import mock
+
+    tool = load_trial_stage()
+    root = base / "write-race"
+    root.mkdir()
+    conf = root / "nvrm610.conf"
+    conf.write_text("NVMTL_X=1\n")
+    st = os.lstat(conf)
+    meta = {"dev": st.st_dev, "ino": st.st_ino}
+    payload = b"NVMTL_X=2\n"
+    digest = hashlib.sha256(payload).hexdigest()
+
+    substitute = root / "substitute.conf"
+    substitute.write_text("SUBSTITUTE-BYTES\n")
+    sub_st = os.lstat(substitute)
+    real_open = os.open
+
+    def swapping_open(path, flags, *args, **kwargs):
+        # Runs after write_in_place's lstat(): the subsequent open names another regular file (new inode).
+        os.replace(substitute, conf)
+        return real_open(path, flags, *args, **kwargs)
+
+    with mock.patch.object(tool.os, "open", side_effect=swapping_open):
+        try:
+            tool.write_in_place(str(conf), payload, digest, meta)
+            raise AssertionError("a substituted regular file was written through")
+        except tool.Refused as exc:
+            assert exc.reason == "conf-inode-changed", exc.reason
+
+    # Refused BEFORE ftruncate: the substitute keeps its bytes and identity (nothing was written to it).
+    assert conf.read_bytes() == b"SUBSTITUTE-BYTES\n"
+    now = os.lstat(conf)
+    assert (now.st_dev, now.st_ino) == (sub_st.st_dev, sub_st.st_ino)
+    # The same descriptor check is what a legitimate write passes, so an unchanged file still writes normally.
+    tool.write_in_place(str(conf), payload, digest, {"dev": now.st_dev, "ino": now.st_ino})
+    assert conf.read_bytes() == payload
 
 
 def test_state_from_other_backup_refused(base):
@@ -969,6 +1157,8 @@ CASES = [
     test_backup_busy_refuses_recover,
     test_target_busy_refuses_stage,
     test_recover_tolerates_stale_device_number,
+    test_conf_link_volume_guard,
+    test_conf_write_rechecks_the_opened_inode,
     test_state_from_other_backup_refused,
     test_drift_after_interrupted_install_refused,
     test_forged_conf_progress_endpoints_refused,

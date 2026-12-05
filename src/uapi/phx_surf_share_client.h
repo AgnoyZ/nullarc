@@ -64,6 +64,12 @@ public:
     virtual void close() = 0;
     virtual bool capable() const = 0;
     virtual bool call(const phxn_surf_share &in, phxn_surf_share *out) = 0;
+    // Re-runs Hello on the transport's EXISTING connection (never opens or closes one). For a borrowed N48N
+    // transport this is the one operation that can turn a gate-off boot connection into a capable one after the
+    // runtime gate is opened. Returns true when a well-formed Hello reply was decoded (capable() may still be
+    // false: the gate can still be off). The default refuses, so a transport that cannot renegotiate is treated as
+    // "no capability" rather than silently opening a second connection.
+    virtual bool renegotiate() { return false; }
 };
 
 class Client {
@@ -77,9 +83,16 @@ public:
     // DELETES the transport (ownership passes in here either way); callers then take the old path. A transport must
     // therefore be heap-allocated (`new FakeTransport`, createIokitTransport()).
     bool open(Transport *transport);
+    // Takes ownership of a transport and performs Hello, but KEEPS it even when SURFSHARE is withheld (gate off).
+    // The client then reports capable() == false and every op stays NoCapability; callers may renegotiate() later on
+    // the same connection. Used only for a borrowed connection the caller already owns.
+    bool attach(Transport *transport);
     void close();
     bool isOpen() const { return transport_ != nullptr; }
     bool capable() const { return transport_ && transport_->capable(); }
+    // Re-runs Hello on the existing connection. Returns true only when capable() is true afterwards. Never opens a
+    // second connection and never changes the process registration/ticket ring by itself.
+    bool renegotiate();
 
     Result exportBacking(const SurfaceDesc &desc, uint32_t perm, uint64_t *cookieOut, uint32_t *boOut);
     Result importBacking(uint32_t surfaceID, uint32_t plane, uint64_t cookie, uint32_t perm, Layout *layoutOut,
@@ -139,9 +152,11 @@ bool decodeHelloReply(bool callOk, uint32_t outCount, uint64_t reply, bool *capa
 // the borrowed transport sends selector 23 on that same connection and never opens or closes a second one.
 //
 // `conn` is owned by the caller (RADV) and stays valid until that caller closes it; the borrowed transport does NOT
-// IOServiceClose it. Returns false if conn is null or Hello does not grant SURFSHARE. On true the caller must keep
-// the connection alive for as long as any shared-surface client exists, and must clear it (adoptProcessClient(nullptr)
-// -> phx_ss_adopt_process_client(NULL)) before closing it.
+// IOServiceClose it. A connection with a well-formed Hello reply yields a transport even when SURFSHARE is withheld
+// (`capableOut` = 0), so the caller can renegotiate after the runtime gate opens on that SAME connection. Null means
+// the connection is invalid, did not answer, or answered a different/older ABI; such a connection is never retried.
+// On true the caller must keep the connection alive for as long as any shared-surface client exists, and must clear
+// it (adoptProcessClient(nullptr) -> phx_ss_adopt_process_client(NULL)) before closing it.
 // Only available on Apple; returns null elsewhere. The caller owns the returned client (pass it to
 // adoptProcessClient to register it); close that registration before closing the underlying io_connect_t.
 Transport *createBorrowedN48nTransport(uint64_t connection, uint32_t *capableOut = nullptr);

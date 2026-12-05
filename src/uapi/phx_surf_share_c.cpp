@@ -126,18 +126,27 @@ phx_ss_client *phx_ss_adopt_n48n_connection(uint64_t connection, int *capableOut
     if (capableOut) *capableOut = 0;
     uint32_t capable = 0;
     phx::share::Transport *t = phx::share::createBorrowedN48nTransport(connection, &capable);
-    if (!t) return nullptr;
+    if (!t) return nullptr;   // null/dead connection or an older/foreign ABI: nothing safe to retry
     auto *c = new phx_ss_client();
     c->client = new Client();
     c->owns = true;
-    if (!c->client->open(t)) { delete c->client; delete c; return nullptr; }   // open on same conn; owns/deletes t
-    if (!c->client->capable()) { c->client->close(); delete c->client; delete c; return nullptr; }
+    // attach() keeps a gate-off Hello's transport: the SAME connection can be renegotiated after the runtime gate
+    // opens. All ops still refuse while capable() is false, so the old path is unchanged until then.
+    c->client->attach(t);
     // Tickets belong to the connection that submitted them. A new (or reopened) connection must not inherit any
     // per-surface ticket recorded by an earlier one, even if an io_connect_t name happens to be reused.
     phx_ss_clear_submits();
     phx_ss_adopt_process_client(c);
-    if (capableOut) *capableOut = 1;
+    if (capableOut) *capableOut = c->client->capable() ? 1 : 0;
     return c;
+}
+
+int phx_ss_renegotiate(phx_ss_client *c) {
+    return (c && c->client->renegotiate()) ? 1 : 0;
+}
+
+int phx_ss_capable(const phx_ss_client *c) {
+    return (c && c->client->capable()) ? 1 : 0;
 }
 
 

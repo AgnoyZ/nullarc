@@ -667,13 +667,36 @@ def knob_on(data):
     return stripped + (KNOB + "=1\n").encode()
 
 
-def check_conf_links(target):
-    """Prove the in-place conf target still has its frozen inode and link set."""
+def check_conf_links(target, root=None):
+    """Prove the in-place conf target still has its frozen inode and link set.
+
+    ``st_dev`` is not a durable identity across a reboot: the same APFS volume
+    can present a different device number while the inode is unchanged (e730
+    observed 16777224 -> 16777225).  The inode and the link set therefore stay
+    mandatory, and a changed device is accepted only when the target still
+    lives on the CURRENT root volume.  The frozen ``meta["dev"]`` is the anchor
+    for a same-boot run, never a second identity to match forever.
+
+    Returns the live stat of the first name; callers pin the rest of the
+    mutation to its ``st_dev`` so a device change mid-run is still refused.
+    """
     entries = target["paths"]
     first = entries[0]
     st = os.lstat(first["path"])
-    if (st.st_dev, st.st_ino) != (first["meta"]["dev"], target["inode"]):
+    if st.st_ino != target["inode"]:
         raise Refused("conf-inode-changed", first["path"])
+    if root is not None:
+        try:
+            root_dev = os.lstat(str(root)).st_dev
+        except OSError:
+            raise Refused("conf-root-missing", str(root))
+        # The file must be on the volume the run was started for; a stale
+        # frozen device number is fine, a file that moved to another volume is
+        # not.
+        if st.st_dev != root_dev:
+            raise Refused("conf-device-changed", first["path"])
+    elif st.st_dev != first["meta"]["dev"]:
+        raise Refused("conf-device-changed", first["path"])
     if st.st_nlink != len(entries):
         raise Refused("conf-hardlink-set-changed",
                       "%s has %d links, %d frozen" % (first["path"], st.st_nlink, len(entries)))
@@ -681,12 +704,17 @@ def check_conf_links(target):
         cur = os.lstat(entry["path"])
         if (cur.st_dev, cur.st_ino) != (st.st_dev, st.st_ino):
             raise Refused("conf-hardlink-set-split", entry["path"])
+    return st
 
 
-def write_in_place(path, data, expected_sha, meta, test=False):
+def write_in_place(path, data, expected_sha, meta, test=False, expect_dev=None):
+    """Write the one conf inode in place, pinned to ``expect_dev`` when given."""
+    expected_dev = meta["dev"] if expect_dev is None else expect_dev
     st_before = os.lstat(path)
     if stat.S_ISLNK(st_before.st_mode):
         raise Refused("conf-symlink", str(path))
+    if (st_before.st_dev, st_before.st_ino) != (expected_dev, meta["ino"]):
+        raise Refused("conf-inode-changed", str(path))
     if test:
         log = os.environ.get("PHX_TRIAL_WRITE_LOG")
         if log:
@@ -702,6 +730,16 @@ def write_in_place(path, data, expected_sha, meta, test=False):
         os._exit(137)
     fd = os.open(str(path), os.O_WRONLY | os.O_NOFOLLOW)
     try:
+        # lstat() and open() are two namespaced lookups: a concurrent rename can put a different regular file at
+        # `path` between them, and O_NOFOLLOW does not stop that (it only refuses a final-component symlink).  The
+        # write would then truncate and replace bytes the caller never proved.  Re-validate the OPENED descriptor
+        # before the first mutation: it must be a regular file whose (device, inode) are exactly the pair this run
+        # verified.  A mismatch is refused with the descriptor still closed and the substitute untouched.
+        st_fd = os.fstat(fd)
+        if not stat.S_ISREG(st_fd.st_mode):
+            raise Refused("conf-not-regular", str(path))
+        if (st_fd.st_dev, st_fd.st_ino) != (expected_dev, meta["ino"]):
+            raise Refused("conf-inode-changed", str(path))
         os.ftruncate(fd, 0)
         os.lseek(fd, 0, os.SEEK_SET)
         payload = data[:crash_bytes] if crash_bytes else data
@@ -721,7 +759,7 @@ def write_in_place(path, data, expected_sha, meta, test=False):
     if sha(path) != expected_sha:
         raise Refused("conf-readback-mismatch", str(path))
     st_after = os.lstat(path)
-    if (st_after.st_dev, st_after.st_ino) != (meta["dev"], meta["ino"]):
+    if (st_after.st_dev, st_after.st_ino) != (expected_dev, meta["ino"]):
         raise Refused("conf-inode-changed", str(path))
 
 
@@ -1127,7 +1165,7 @@ def install_target(backup_dir, state, target, test):
     staged = backup_dir / target["staged"]
     entries = target["paths"]
     if target["kind"] == "conf":
-        check_conf_links(target)
+        live = check_conf_links(target, state.get("root"))
         for entry in entries:
             if sha(entry["path"]) != target["orig_sha256"]:
                 raise Refused("target-changed", entry["path"])
@@ -1135,11 +1173,14 @@ def install_target(backup_dir, state, target, test):
         begin_progress(backup_dir, state, target, "install",
                        target["orig_sha256"], target["new_sha256"])
         # One inode, one write: every name is the same file, so writing it
-        # again per name would only repeat the same mutation.
-        write_in_place(entries[0]["path"], data, target["new_sha256"], entries[0]["meta"], test)
+        # again per name would only repeat the same mutation.  `live.st_dev` is
+        # the device proved for THIS boot; the frozen number may be stale.
+        write_in_place(entries[0]["path"], data, target["new_sha256"], entries[0]["meta"], test,
+                       expect_dev=live.st_dev)
         for entry in entries:
             st = os.lstat(entry["path"])
-            if st.st_ino != target["inode"] or sha(entry["path"]) != target["new_sha256"]:
+            if (st.st_dev, st.st_ino) != (live.st_dev, target["inode"]) or \
+                    sha(entry["path"]) != target["new_sha256"]:
                 raise Refused("conf-hardlink-set-broken", entry["path"])
         return
 
@@ -1178,8 +1219,10 @@ def verify_installed(backup_dir, target, test):
             raise Refused("dylib-hardlink-split", target["id"])
         verify_signature(target["paths"][0]["path"], False, "installed dylib")
     if target["kind"] == "conf":
+        live = os.lstat(target["paths"][0]["path"])
         for entry in target["paths"]:
-            if os.lstat(entry["path"]).st_ino != target["inode"]:
+            st = os.lstat(entry["path"])
+            if (st.st_dev, st.st_ino) != (live.st_dev, target["inode"]):
                 raise Refused("conf-inode-changed", entry["path"])
 
 
@@ -1187,16 +1230,18 @@ def restore_target(backup_dir, state, target, test):
     source = backup_dir / target["backup"]
     entries = target["paths"]
     if target["kind"] == "conf":
-        check_conf_links(target)
+        live = check_conf_links(target, state.get("root"))
         data = read_bytes(source)
         begin_progress(backup_dir, state, target, "restore",
                        target.get("post_sha256"), target["orig_sha256"])
-        write_in_place(entries[0]["path"], data, target["orig_sha256"], entries[0]["meta"], test)
+        write_in_place(entries[0]["path"], data, target["orig_sha256"], entries[0]["meta"], test,
+                       expect_dev=live.st_dev)
         os.utime(entries[0]["path"],
                  ns=(entries[0]["meta"]["atime_ns"], entries[0]["meta"]["mtime_ns"]))
         for entry in entries:
             st = os.lstat(entry["path"])
-            if st.st_ino != target["inode"] or sha(entry["path"]) != target["orig_sha256"]:
+            if (st.st_dev, st.st_ino) != (live.st_dev, target["inode"]) or \
+                    sha(entry["path"]) != target["orig_sha256"]:
                 raise Refused("conf-hardlink-set-broken", entry["path"])
         return
 
@@ -1324,7 +1369,7 @@ def preflight_recovery(backup_dir, state):
             # an unrelated edit is drift and refuses before any target is
             # touched.
             try:
-                check_conf_links(target)
+                check_conf_links(target, state.get("root"))
             except Refused as exc:
                 problems.append(str(exc))
                 continue
