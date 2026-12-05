@@ -28,6 +28,7 @@ Sealed candidate rows (see KNOWN_CANDIDATE_PINS):
   64d5a34  NVMTL d229ba6c...  Mesa bdf08e51...  (above + 0011 non-exec Shared map)
   d845ead  NVMTL 2e0aaf1d...  Mesa 319db706...  (above + 0012 GEM_VA connection trace)
   14ce47d  NVMTL f11fad03...  Mesa d4362dd7...  (0012 per-transport lifetime ordinal)
+  a6b1496  NVMTL 5e012b4d...  Mesa cc6cba9c...  (above + 0013 registration/authorization split, provider v3)
   1d66df7  NVMTL adea6fe9...  Mesa 28d588c8...  (the pre-4dfbbc5 pair)
 
 The rollback pair is the exact predecessor of the candidate. The "previous
@@ -68,6 +69,9 @@ KNOWN_CANDIDATE_PINS = {
     "14ce47df5c2fe2e9959d97f64afe47f87fdb2a7d":
         ("f11fad03b5ce75d05f1e9e2ef8fdea429f30f2f0850a4c568423cee56d11149d",
          "d4362dd741709dbc82df02f5a2b4df3d103d158c50433d07e12df53c3affb64b"),
+    "a6b14965a8086c0bba0f61a9dd2ce7621327dbe1":
+        ("5e012b4dc3255a4e5bfedc0e84d31655b38fc33384cdaa1047367abc50035919",
+         "cc6cba9c68abfd533453e1e7033d955f85fd53cf7d08f3a9f35cc9b89e54cc5e"),
     "973673ec827b10af2ad2cc09daf9e550453c6041":
         ("4b5370755e27932c3e52388f03caa4f6fab8dd3ad537089381f1ffca0563566e",
          "9937129714db35d95d242346a525e2d6729e8e16dfbe033d7cac3204b8368067"),
@@ -155,7 +159,8 @@ SWITCHES = {
              "relaunch the app (WindowServer separately)"],
          "accept": "byte-identical live files restored, conf inode preserved, CPU copy path visible"},
     ],
-    "unchanged": ["kernel ABI", "provider ABI v2", "EFI", "AuxKC", "NVRAM", "sysctl values", "WindowServer"],
+    "unchanged": ["kernel ABI", "EFI", "AuxKC", "NVRAM", "sysctl values", "WindowServer"],
+    "provider_abi": "v3 (registration pair + live epoch/authorization reads); a v2/absent provider keeps the old path",
 }
 
 
@@ -739,10 +744,10 @@ def build(args):
             "offline_this_pass": [
                 "make test (full)", "test_phx_surf_provider", "test_surf_share_publish", "test_nvmtl_publish",
                 "make test-core", "tests/test_mesa_nominate.cpp", "tests/test_mesa_nominate_patch.py",
-                "tests/test_surface_trial_stage.py (31 isolated drills: stage/recover, two distinct signed "
+                "tests/test_surface_trial_stage.py (38 isolated drills: stage/recover, two distinct signed "
                 "bundles, grouped hardlink identity, exclusive backup ownership/collision/concurrent start, "
                 "bad signature/backup, mid-install rollback, interrupted conf write vs operator drift, "
-                "backup/target lock refusal, foreign recovery metadata)",
+                "backup/target lock refusal, foreign recovery metadata, and the lstat/open substitute swap)",
                 "tools/build36_surface_package.py --verify-only", "surface_pair_package.py --verify-only",
             ],
             "pending_hardware": [

@@ -58,6 +58,43 @@ file on another volume, or a device change between preflight and the in-place
 write still refuse. No pair, kext, probe or pin changed, and the earlier
 packages stay frozen and verify unchanged.
 
+### Follow-up pair: `build/surface-pair-fix-a6b1496` (2026-12-06)
+
+This is the package to use for the next authorized shared-only trial. It keeps
+the same kernel companions and probe and adds the provider-v3
+registration/authorization split (`0013`) plus the descriptor re-check in
+`trial_stage.py`. `14ce47d`, `14ce47d-recover-fix`, `d845ead`, `64d5a34`,
+`4dfbbc5` and `surface-pair` stay frozen and verify unchanged.
+
+| role | commit | NVMTL SHA-256 / UUID | Mesa SHA-256 / UUID | inputs |
+|---|---|---|---|---|
+| candidate | `a6b14965a808` | `5e012b4dc3255a4e5bfedc0e84d31655b38fc33384cdaa1047367abc50035919` / `C5CFD2CC-09C3-3929-BD20-B308D92B87FA` | `cc6cba9c68abfd533453e1e7033d955f85fd53cf7d08f3a9f35cc9b89e54cc5e` / `CA6BCA4B-CA86-3416-B696-9283FE158C6C` | baseline + 01..19 + 0008 + 0009 + 0010 + 0011 + 0012 + 0013 |
+| rollback | `64d5a34e4fcd` | `d229ba6c74dc5f8f42c6db6d89707f5923df1f5108b61c48919cf4dcd0129877` / `CABDFED9-94CF-3604-8567-349F2F29322A` | `bdf08e515be98f0c29d6de6780e410ec3939cb0441ef0894fcf4fb5576dd7b51` / sealed | last sealed userspace candidate before 0012 |
+| previous offline | `973673e` | `4b5370755e27932c3e52388f03caa4f6fab8dd3ad537089381f1ffca0563566e` | `9937129714db35d95d242346a525e2d6729e8e16dfbe033d7cac3204b8368067` | provider-only pair |
+
+`0013` is `ad56677b3a8dbc131a6b74d34006c70bf22ba99db9220d3cfd9a17d4c9e19565`.
+A gate-off HELLO is now a REGISTERED lifetime: Mesa records the exact
+`(io_connect_t, per-context registration ordinal)` pair even while
+`debug.phx_surfshare` withholds `SURFSHARE`, so the plugin's same-connection
+renegotiation can authorize NEW surfaces after the gate opens without opening
+a second connection. Authorization is re-read live at the host-import wrap
+point (provider `registration_epoch`/`authorized`), while the kernel still
+re-checks the gate on every selector-23 call. A superseded epoch, a closed
+lifetime, an unknown/older provider ABI and a numeric `io_connect_t` reused by
+a later context all keep the ordinary Host BO path; an old texture is never
+rebound in place. Mesa slots, declarations, receipts and teardown are keyed by
+the lifetime pair, and the plugin waits out the one in-flight same-connection
+HELLO before an owner's clear returns (including a replaced lifetime's clear),
+so `IOServiceClose` cannot overtake a call on a port name about to be reused.
+
+The receipt `trial_stage.py` now also re-validates the descriptor it actually
+opened (regular file, same device and inode as the run's verified pair) before
+`ftruncate`, closing the `lstat`/`open` rename race that could otherwise
+truncate a substitute file. The new drill
+`test_conf_write_rechecks_the_opened_inode` replaces the conf between those two
+lookups and asserts the substitute keeps its bytes and identity. The stage
+drills now pass 38/38 against this package.
+
 The userspace stage tool is the only installer in this package. It preflights
 and writes only the NVMTL bundle, the Mesa dylib group and `nvrm610.conf`; it
 never resolves or writes a kext path. `PhxAccel` is therefore not installed or
@@ -119,21 +156,23 @@ From the repository root (no privileges, no live writes):
 python3 -B tools/surface_accept_package.py --verify-only \
   --package build/surface-accept-fix-d845ead
 python3 -B tools/surface_pair_package.py --verify-only \
+  --package build/surface-pair-fix-a6b1496
+python3 -B tools/surface_pair_package.py --verify-only \
   --package build/surface-pair-fix-14ce47d
 python3 -B tools/surface_pair_package.py --verify-only \
   --package build/surface-pair-fix-14ce47d-recover-fix
 python3 -B tools/surface_pair_package.py --verify-only \
-  --package build/surface-pair-fix-d845ead          # previous package stays frozen
-PHX_TRIAL_PACKAGE="$PWD/build/surface-pair-fix-14ce47d-recover-fix" \
+  --package build/surface-pair-fix-d845ead          # previous packages stay frozen
+PHX_TRIAL_PACKAGE="$PWD/build/surface-pair-fix-a6b1496" \
   python3 -B tests/test_surface_trial_stage.py
-PHX_TRIAL_PACKAGE="$PWD/build/surface-pair-fix-14ce47d" \
+PHX_TRIAL_PACKAGE="$PWD/build/surface-pair-fix-a6b1496" \
   python3 -B build/surface-fix-415cd7/verify_stage_original.py
 make test
 make test-core
 ```
 
 The stage/recover drills use only isolated roots (`PHX_TRIAL_ROOT` +
-`PHX_TRIAL_TEST=1` + `.phx-trial-sandbox`) and pass 37/37 against this package.
+`PHX_TRIAL_TEST=1` + `.phx-trial-sandbox`) and pass 38/38 against this package.
 `verify_stage_original.py` additionally proves that recovery restores the
 backup's actual original userspace hashes and inode, not the staged candidate
 pair (`build/surface-fix-415cd7/stage-actual-original.txt`).
@@ -147,7 +186,7 @@ For an authorized real shared-only trial, the sequence is:
    the pre-boot PID may have been terminated and recreated. Do not reuse the
    old PID as proof of continuity.
 3. Stage userspace only:
-   `sudo build/surface-pair-fix-14ce47d-recover-fix/trial-stage.sh stage --both
+   `sudo build/surface-pair-fix-a6b1496/trial-stage.sh stage --both
    --backup <private-new-backup>`. The tool freezes the actual live files
    first. It does not touch `PhxAccel` or any kext. Use this same package for
    `recover`, so recovery across a reboot accepts the conf's unchanged inode on
@@ -174,7 +213,7 @@ For an authorized real shared-only trial, the sequence is:
 ## Pairs (earlier `build/surface-pair-fix-64d5a34` archive)
 
 The sections below record the previous sealed package and remain valid for
-that frozen directory; use the `14ce47d` package and runbook above for the
+that frozen directory; use the `a6b1496` package and runbook above for the
 next trial.
 
 | role | commit | NVMTL bundle SHA-256 | Mesa dylib SHA-256 | Mesa inputs |
@@ -654,7 +693,7 @@ Sealed acceptance probe:
   zero-copy (a private-image fallback is a copy), and the default 641x361 real row padding plus the
   visible-length/page-span checks are unchanged.
 
-For the next live run, use the `14ce47d` userspace and its embedded `d845ead`
+For the next live run, use the `a6b1496` userspace and its embedded `d845ead`
 probe from the current reseal above. The probe's production Metal path loads
 NVMTL/RADV and can emit the fence evidence while the standalone selector-23
 client checks authority and pixels. ARM verifies the exact ticket against the
