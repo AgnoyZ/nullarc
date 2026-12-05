@@ -136,7 +136,9 @@ Self-check : {summary} (non-GPU; no driver, no sysctl, no Metal device)
 WHAT IT DOES (live, --live)
   * producer creates a real IOSurface and Metal renders/clears it; completion is polled against a bounded
     timeout (no unbounded waitUntilCompleted). The surface is pre-filled with a CPU sentinel, so the expected
-    pixels can only be there because the GPU wrote them;
+    pixels can only be there because the GPU wrote them. The BGRA surface declares kIOSurfaceBytesPerElement=4,
+    so a driver private-image fallback reads the real element size. A created Metal texture is NOT a zero-copy
+    claim: the default 641x361 row pitch can be served from a private image with copies;
   * a second, independently exec'd process receives ONLY a Mach port holding the surface reference, names it
     through IOSurfaceLookupFromMachPort, and reads two distinguishable generations of the same object back
     pixel-exact with pitch/bounds-aware checks;
@@ -296,6 +298,8 @@ def build():
         "does_not_establish": [
             "selector-23 ARM/READY/COMPOSITE: needs a real N48N submit ticket on the same connection; a Metal "
             "completion is not one and this standalone workload performs no RADV submit (fence leg is SKIP)",
+            "a zero-copy texture path: a row pitch the DRM-linear path refuses (default 641x361) falls back to a "
+            "private image with copies, and this workload proves the Metal bytes, not zero-copy",
             "a real DCN scanout, HUBP latch, or Phase 2/3 HOME proof",
             "ordinary copy-present behavior after disable (PhxAccel diagnostic candidate, Phase 3)",
         ],
