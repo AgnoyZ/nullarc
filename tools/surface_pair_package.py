@@ -26,6 +26,8 @@ stage/recover scripts are NOT run here.
 Sealed candidate rows (see KNOWN_CANDIDATE_PINS):
   4dfbbc5  NVMTL 280339c0...  Mesa 28d588c8...  (baseline + 1..19 + 0008 + 0009 + 0010)
   64d5a34  NVMTL d229ba6c...  Mesa bdf08e51...  (above + 0011 non-exec Shared map)
+  d845ead  NVMTL 2e0aaf1d...  Mesa 319db706...  (above + 0012 GEM_VA connection trace)
+  14ce47d  NVMTL f11fad03...  Mesa d4362dd7...  (0012 per-transport lifetime ordinal)
   1d66df7  NVMTL adea6fe9...  Mesa 28d588c8...  (the pre-4dfbbc5 pair)
 
 The rollback pair is the exact predecessor of the candidate. The "previous
@@ -63,6 +65,9 @@ KNOWN_CANDIDATE_PINS = {
     "d845ead5dc480f312deafee82407d7892674511b":
         ("2e0aaf1de15b7a6108d95f475a05ab5a4094af6e96a71085de518eeb278fb548",
          "319db7064016e20e27706199ffb77ca8679e7501dd113ae4fb4692568a0ee383"),
+    "14ce47df5c2fe2e9959d97f64afe47f87fdb2a7d":
+        ("f11fad03b5ce75d05f1e9e2ef8fdea429f30f2f0850a4c568423cee56d11149d",
+         "d4362dd741709dbc82df02f5a2b4df3d103d158c50433d07e12df53c3affb64b"),
     "973673ec827b10af2ad2cc09daf9e550453c6041":
         ("4b5370755e27932c3e52388f03caa4f6fab8dd3ad537089381f1ffca0563566e",
          "9937129714db35d95d242346a525e2d6729e8e16dfbe033d7cac3204b8368067"),

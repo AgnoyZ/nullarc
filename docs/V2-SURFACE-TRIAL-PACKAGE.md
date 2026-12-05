@@ -11,16 +11,29 @@ is `trial-stage.sh` + `trial_stage.py`, exercised by `make test-surface-pair`
 Nothing in this pass installed, loaded, rebooted, signed a live file, wrote
 EFI/AuxKC/NVRAM/sysctl, touched WindowServer or ran a GPU workload.
 
-## Current offline reseal: `build/surface-pair-fix-d845ead` (2026-12-05)
+## Current offline reseal: `build/surface-pair-fix-14ce47d` (2026-12-05)
 
 This is the package to use for the next authorized shared-only trial. It keeps
-the `bce18c1` PhxBringup bytes and the old `9fc92152` PhxAccel control, and adds
-only the opt-in Mesa GEM_VA trace and the opt-in NVMTL evidence/READY query.
+the `bce18c1` PhxBringup bytes and the old `9fc92152` PhxAccel control, and
+replaces `build/surface-pair-fix-d845ead` with the per-transport-lifetime
+`0012` trace and the race-free NVMTL evidence gate. The `d845ead` package stays
+frozen and verifies unchanged.
 
 | role | commit | NVMTL SHA-256 / UUID | Mesa SHA-256 / UUID | inputs |
 |---|---|---|---|---|
-| candidate | `d845ead5dc48` | `2e0aaf1de15b7a6108d95f475a05ab5a4094af6e96a71085de518eeb278fb548` / `7AA1245F-B092-359C-A184-70E622434DE1` | `319db7064016e20e27706199ffb77ca8679e7501dd113ae4fb4692568a0ee383` / `DC04B86E-C324-3201-83C3-84F0FF17F026` | baseline + 01..19 + 0008 + 0009 + 0010 + 0011 + 0012 |
+| candidate | `14ce47df5c2f` | `f11fad03b5ce75d05f1e9e2ef8fdea429f30f2f0850a4c568423cee56d11149d` / `E93242EF-8D05-3819-B765-6315D12FD160` | `d4362dd741709dbc82df02f5a2b4df3d103d158c50433d07e12df53c3affb64b` / `F76891B4-A15C-3C48-B13F-0DDC673477DA` | baseline + 01..19 + 0008 + 0009 + 0010 + 0011 + 0012 |
 | rollback | `64d5a34e4fcd` | `d229ba6c74dc5f8f42c6db6d89707f5923df1f5108b61c48919cf4dcd0129877` / `CABDFED9-94CF-3604-8567-349F2F29322A` | `bdf08e515be98f0c29d6de6780e410ec3939cb0441ef0894fcf4fb5576dd7b51` / sealed | last sealed userspace candidate |
+| previous offline | `d845ead5dc48` | `2e0aaf1de15b7a6108d95f475a05ab5a4094af6e96a71085de518eeb278fb548` / `7AA1245F-B092-359C-A184-70E622434DE1` | `319db7064016e20e27706199ffb77ca8679e7501dd113ae4fb4692568a0ee383` / `DC04B86E-C324-3201-83C3-84F0FF17F026` | baseline + 01..19 + 0008 + 0009 + 0010 + 0011 + 0012 (connection-only trace) |
+
+`0012` in the new candidate is
+`3b85c37966386210a497c9ce37d4971c5da842ff0fa1f94a619179c48d23c818`; it assigns
+one registration ordinal per real `iokit_ctx` at creation and returns it with
+that context's `io_connect_t`, so interleaved A/B registrations and sequential
+numeric reuse are attributable. The host test drives exactly those cases through
+the real `kcall` trace. The NVMTL evidence decision is now published with one
+compare-exchange and read with acquire semantics, because adopt, bind and
+nominate reach it under different locking; the fixture hooks exist only under
+`NVMTL_SS_TEST`. Permissions, ABI and ordinary publish behavior are unchanged.
 
 Kernel companions in the package:
 
@@ -29,10 +42,9 @@ Kernel companions in the package:
 | PhxBringup | `bce18c1` | `b5537870ed4d0c8ba5ae4bd0900649cc4c9f2265e3e41a58de6c7c5f977fcd20` | `2428F4C0-25FA-3973-85E9-2030064D6F6D` |
 | PhxAccel (unchanged control) | `5c19f41` | `9fc92152a40c21a29ef240a4f40a260c07f01f491127d1642af647697a9d1f6d` | `8632A2AB-2500-3241-876B-F95D46515B15` |
 
-The probe is built from the same source commit `d845ead`: executable
-`1e22974564b19c35cfdcfb29c8088b44238931b0bbc748d9fd9d1142999e4b9d`, UUID
-`41E6F13B-0509-398C-918C-11BC1120DD59`, self-check 48/48. Patch `0012` is
-`4b049698514f256db1ec72a2a2b77fb3fa6dd67c0c5a00acde64ef624dcb834a`.
+The probe bytes are reused unchanged from `d845ead` (source commit `d845ead`):
+executable `1e22974564b19c35cfdcfb29c8088b44238931b0bbc748d9fd9d1142999e4b9d`, UUID
+`41E6F13B-0509-398C-918C-11BC1120DD59`, self-check 48/48.
 
 The userspace stage tool is the only installer in this package. It preflights
 and writes only the NVMTL bundle, the Mesa dylib group and `nvrm610.conf`; it
@@ -646,6 +658,109 @@ private copied image; whether the default geometry reaches the GPU path remains 
 the gate and restore the kernel `6fe41923` / `74942C6A` plus the `64d5a34` userspace pair afterwards;
 verify hashes, conf inode, signatures, one Metal device, WindowServer PID, head-0 copy-present growth, no
 leftover processes, and no new wait timeouts / hang / reset / UMA faults.
+
+#### Phase 1b machine runbook — M2, `disk0s1` OpenCore, one-shot arming
+
+Scope is the shared-surface trial only: `debug.phx_surfshare=1`,
+`debug.phxfb_zerocopy=0`, no direct-scan phase, no new PhxAccel install. This
+adds the machine-specific boot steps to the Phase 1b acceptance above; the root
+cause, hashes and rollback bytes above are unchanged.
+
+**What the current boot already used.** This M2 boot consumed its `phxfb-boot`
+one-shot. `PhxAccel::takeBootArming` refuses the panel on the next boot when the
+variable is absent, so the next boot must be armed again before rebooting; use
+the same persistence path as `tools/build34_startup_host.py prepare_restart`
+(nothing new). The startup job `local.phxv2startup.plist`
+(`RunAtLoad`/`LaunchOnlyOnce`/root, `--config startup-config.m2.json`),
+`startup-config.m2.json` (`desktop=m2`, `claim=true`, `expect_build=36`,
+`hidpi=explicit`, sealed boot-args contract) and auto-login
+(`/etc/kcpassword`, owner account) stay byte-for-byte unchanged. Back up the
+config directory and the startup plists before arming; rewrite neither.
+
+**Arm once, from the current boot, immediately before the supervised reboot.**
+
+```sh
+sudo nvram phxfb-boot=1
+sudo nvram IONVRAM-FORCESYNCNOW-PROPERTY=phxfb
+sudo nvram -x phxfb-boot                       # data MQ== (1)
+ioreg -p IODeviceTree -n options -r -d 1 -a    # phxfb-boot length 1, 0x31
+sync
+```
+
+Read back `nvram phxfb-boot` = 1, the IORegistry options blob above = 1, and the
+raw `boot-args` digest unchanged from the sealed contract. Record the readback
+in the trial directory. If any of these disagree, stop before touching EFI.
+
+**Cancel before the reboot.** If the boot is cancelled for any reason:
+
+```sh
+sudo nvram -d phxfb-boot
+sudo nvram IONVRAM-FORCESYNCNOW-PROPERTY=phxfb
+sync
+nvram phxfb-boot                               # must print "not found"
+```
+
+If a boot does not consume the reservation (AuxKC failure, panic, power loss),
+clear it from Recovery with `nvram -d phxfb-boot`, or boot once with
+`-phxfboff`, and verify it is absent before the next attempt. The startup
+journal is `/var/db/phx-v2-startup/state.json` and
+`/var/log/phxv2startup.log`.
+
+**Kernel delivery: `disk0s1` OpenCore, not AuxKC.** The established path is the
+OpenCore ESP on `disk0s1` (`EFI/OC/Kexts/PhxBringup.kext`). Mount it only for
+the supervised stage, take a full EFI backup first (entire `EFI/` tree, then
+verify the backup by cold readback), and record the ESP partition identity from
+the precheck. Replace only `PhxBringup.kext`; do not repartition, do not touch
+the Windows EFI, NVRAM boot order or security settings. A verified
+OpenCore-injected PhxBringup needs **no** AuxKC replacement: OpenCore injects
+the kext into the boot kernel collection, so `/Library/Extensions` and the AuxKC
+are left alone.
+
+After writing the candidate kext, read the **ESP file** back cold (not the
+running kext) and require the `bce18c1` values from the table above: executable
+SHA-256 `b5537870…`, Info.plist
+`ed2932efc0bec7ed2cf3610802d549a8e7bc8eccc576d23d3b949a83e8f26070`, Mach-O UUID
+`2428F4C0-25FA-3973-85E9-2030064D6F6D`, and `codesign --verify --deep --strict`
+OK on the bundle. A mismatch means restore the full EFI backup and do not boot
+the candidate. The generic procedure and failure criteria are in
+`docs/V2-STARTUP.md` §"Live cold-boot acceptance", steps 1 and 4.
+
+**Retain the installed PhxAccel.** Phase 1b does not install the packaged
+`9fc92152…`/`8632A2AB…` control. The live `/Library/Extensions/PhxAccel.kext`
+(`c34ea49f…` / UUID `BCDEB5BD…`, ad-hoc, KextPolicy allowed) stays as is; a
+verified OpenCore-injected PhxBringup is the only new kernel byte. Leave
+`/Library/Extensions`, the AuxKC, `local.phxv2startup` and auto-login unchanged.
+
+**Confirm the boot before staging userspace.** After the supervised reboot, with
+the desktop up, require all of these read-only checks before running
+`trial-stage.sh stage`:
+
+- loaded `org.drip.PhxBringup` is `2428F4C0-25FA-3973-85E9-2030064D6F6D`
+  (`kmutil showloaded -b org.drip.PhxBringup`), `phx-build = 36`,
+  `phx-stage = V2`, and `phxctl hello` reports `hello_abi = 0xC0001` (ABI 1.12,
+  selector 23 present);
+- the one-shot was consumed (`nvram phxfb-boot` not found), `PhxAMDFB` is
+  present with head 0;
+- startup reached the M2 claim path: `phx-startup` bit 4 set (value ≥ 17),
+  `nmxgpu-claimed` true, exactly one `NMXAccel`, and `PhxAccel` +
+  `IOAcceleratorFamily2` loaded (`kextstat`);
+- Metal sees exactly one device for the 780M, and the copy-present counters
+  advance over a quiet head-0 window (`debug.nvaccel_iop_copy_h0` and
+  `debug.nvaccel_iop_copy_h0_us_sum` rise with `debug.phxfb_zerocopy=0`);
+- no new wait timeout, hang, soft reset, or UMA fault.
+
+If any check fails, stop; do not stage userspace and do not retry the claim in
+the same boot (the kernel claim is once per boot).
+
+**Rollback, two layers.** Userspace rollback is `trial-stage.sh recover --backup
+<the stage backup>` after quitting the sharing applications and setting
+`debug.phx_surfshare=0`; it restores the frozen NVMTL/Mesa bytes and the conf
+inode and needs no reboot, but relaunch the application (and WindowServer
+separately). EFI rollback is separate: restore `EFI/OC/Kexts/PhxBringup.kext`
+(and the rest of the backed-up `EFI/` tree), cold-read the restored file back to
+`6fe41923…` / `74942C6A…`, and **reboot** — restoring the ESP alone does not
+unload the running `bce18c1` kext. Only that reboot actually loads the original
+kernel, so userspace recovery alone never restores the kernel.
 
 ### Phase 2 — internal-display zero-copy (separate, after phase 1)
 
