@@ -132,6 +132,9 @@ int nvmtl_surf_share_import_host(uint32_t surfaceID, const void *base, uint64_t 
 /* Offline test hook only: model an ICD without the nomination ABI by making the v2 symbols unavailable (0) or
  * restoring whatever register_provider resolved (1). Production never calls it. */
 void nvmtl_ss_test_set_nominate_available(int available);
+/* Offline test hook only: force the bounded NVMTL_PHX_SS_EVIDENCE decision (0 default/off, 1 on). Production
+ * leaves it alone and reads the environment once. */
+void nvmtl_ss_test_set_evidence(int on);
 
 // RELEASE the bound Bo for one surface (exactly once; the entry is dropped).
 int nvmtl_surf_share_release(uint32_t surfaceID);

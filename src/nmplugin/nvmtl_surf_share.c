@@ -21,6 +21,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
+#include <unistd.h>
 #include <dlfcn.h>
 
 #define NVMTL_SS_MAX_SURFACES 64
@@ -47,6 +48,36 @@ static void nvmtl_ss_log_once(const char *fmt, ...)
 {
     if (g_ss_log++ >= 8) return;
     va_list ap; va_start(ap, fmt); vfprintf(stderr, fmt, ap); va_end(ap); fputc('\n', stderr);
+}
+
+/* Bounded, explicit opt-in evidence for the selector-23 live run. Default off: it adds no call, no log and no
+ * timing change. When NVMTL_PHX_SS_EVIDENCE=1, the production entry points below print one line per event and the
+ * publish path performs one READY query between ARM and COMPOSITE on the same captured client. No cookie or raw
+ * pointer is printed: the numeric Shared Bo handle is paired with pid, connection and registration epoch, which
+ * disambiguates a reused handle across processes/lifetimes. */
+static int g_ss_evidence = -1;
+static unsigned g_ss_evidence_lines;
+static int nvmtl_ss_evidence(void)
+{
+    if (g_ss_evidence < 0) {
+        const char *e = getenv("NVMTL_PHX_SS_EVIDENCE");
+        g_ss_evidence = e && e[0] == '1';
+    }
+    return g_ss_evidence;
+}
+static void nvmtl_ss_evidence_line(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void nvmtl_ss_evidence_line(const char *fmt, ...)
+{
+    if (!nvmtl_ss_evidence()) return;
+    if (__atomic_fetch_add(&g_ss_evidence_lines, 1u, __ATOMIC_RELAXED) >= 32) return;
+    va_list ap; va_start(ap, fmt); vfprintf(stderr, fmt, ap); va_end(ap); fputc('\n', stderr);
+}
+
+/* Offline fixture seam: production never calls it. Lets one test process exercise default-off and opt-in without
+ * relying on the one-time getenv cache. */
+void nvmtl_ss_test_set_evidence(int on)
+{
+    g_ss_evidence = on ? 1 : 0;
 }
 
 /* Provider installed into the RADV Darwin winsys (mesa-patches-phoenix 0008).
@@ -208,8 +239,11 @@ static void *nvmtl_ss_provider_adopt(uint64_t connection, int *capable_out)
     g_ss_state = c ? 1 : 0;
     g_ss_connection = c ? connection : 0;
     g_ss_epoch++;
+    const uint64_t epoch = g_ss_epoch;
     pthread_mutex_unlock(&g_ss_lock);
     if (c) nvmtl_ss_log_once("phx surf-share: adopted the RADV N48N connection");
+    if (c) nvmtl_ss_evidence_line("phx surf-evidence: pid=%d op=adopt conn=%llu epoch=%llu",
+                                  (int)getpid(), (unsigned long long)connection, (unsigned long long)epoch);
     return c;
 }
 
@@ -480,6 +514,10 @@ int nvmtl_surf_share_bind(uint32_t surfaceID, uint32_t plane, uint32_t format, u
     }
     nvmtl_ss_log_once("phx surf-share: surface %u plane %u exported (bo %u, %llu bytes)", surfaceID, plane, bo,
                       (unsigned long long)length);
+    nvmtl_ss_evidence_line("phx surf-evidence: pid=%d op=export surface=%u plane=%u fmt=%u %ux%u pitch=%u "
+                           "len=%llu bo=%u conn=%llu epoch=%llu", (int)getpid(), surfaceID, plane, format,
+                           width, height, pitch, (unsigned long long)length, bo,
+                           (unsigned long long)connection, (unsigned long long)epoch);
     return 0;
 }
 
@@ -531,11 +569,17 @@ static int nvmtl_surf_share_publish_locked(uint32_t surfaceID, uint32_t plane, u
      * call. It is applied on return; the caller keeps the copy/mark path. */
     if (g_ss_deferred_clear || g_ss_deferred_client || g_ss != c || g_ss_state != 1) goto out;
 
+    const uint64_t armConnection = g_ss_connection;
+    const uint64_t armEpoch = g_ss_epoch;
     const int arm = phx_ss_arm_acked(c, surfaceID, plane, seq, &state, &status, &acked);
     if (arm != PHX_SS_C_OK) {
         static unsigned n;
         if (n++ < 8) nvmtl_ss_log_once("phx surf-share: surface %u arm of seq %llu refused (%d/%u)", surfaceID,
                                        (unsigned long long)seq, arm, status);
+        nvmtl_ss_evidence_line("phx surf-evidence: pid=%d op=arm surface=%u plane=%u seq=%llu result=%d "
+                               "state=%u status=%u ack=%llu conn=%llu epoch=%llu", (int)getpid(), surfaceID,
+                               plane, (unsigned long long)seq, arm, state, status, (unsigned long long)acked,
+                               (unsigned long long)armConnection, (unsigned long long)armEpoch);
         goto out;
     }
     /* Publish ONLY the exact ticket the kernel acknowledged. An empty or mismatched ACK is an ABI violation, not a
@@ -544,7 +588,25 @@ static int nvmtl_surf_share_publish_locked(uint32_t surfaceID, uint32_t plane, u
         static unsigned n;
         if (n++ < 8) nvmtl_ss_log_once("phx surf-share: surface %u arm ACK mismatch (local %llu, ack %llu)",
                                        surfaceID, (unsigned long long)seq, (unsigned long long)acked);
+        nvmtl_ss_evidence_line("phx surf-evidence: pid=%d op=arm surface=%u plane=%u seq=%llu result=ack-mismatch "
+                               "state=%u status=%u ack=%llu conn=%llu epoch=%llu", (int)getpid(), surfaceID,
+                               plane, (unsigned long long)seq, state, status, (unsigned long long)acked,
+                               (unsigned long long)armConnection, (unsigned long long)armEpoch);
         goto out;
+    }
+    nvmtl_ss_evidence_line("phx surf-evidence: pid=%d op=arm surface=%u plane=%u seq=%llu result=0 "
+                           "state=%u status=%u ack=%llu conn=%llu epoch=%llu", (int)getpid(), surfaceID, plane,
+                           (unsigned long long)seq, state, status, (unsigned long long)acked,
+                           (unsigned long long)armConnection, (unsigned long long)armEpoch);
+    if (nvmtl_ss_evidence()) {
+        /* Read-only same-client query, opt-in only: proves READY names this exact version on the backing this
+         * registration holds. It never changes publish success, fallback or ownership. */
+        uint32_t readyState = 0, readyStatus = 0;
+        const int ready = phx_ss_ready(c, surfaceID, plane, seq, &readyState, &readyStatus);
+        nvmtl_ss_evidence_line("phx surf-evidence: pid=%d op=ready surface=%u plane=%u seq=%llu result=%d "
+                               "state=%u status=%u conn=%llu epoch=%llu", (int)getpid(), surfaceID, plane,
+                               (unsigned long long)seq, ready, readyState, readyStatus,
+                               (unsigned long long)armConnection, (unsigned long long)armEpoch);
     }
     if (nvmtl_ss_test_after_arm) nvmtl_ss_test_after_arm(g_ss_connection);
     /* Same rule after ARM: the deferred registration change cannot redirect COMPOSITE to a replacement client. */
@@ -554,8 +616,16 @@ static int nvmtl_surf_share_publish_locked(uint32_t surfaceID, uint32_t plane, u
         static unsigned n;
         if (n++ < 8) nvmtl_ss_log_once("phx surf-share: surface %u composite of seq %llu refused (%d/%u)", surfaceID,
                                        (unsigned long long)seq, comp, status);
+        nvmtl_ss_evidence_line("phx surf-evidence: pid=%d op=composite surface=%u plane=%u seq=%llu result=%d "
+                               "state=%u status=%u conn=%llu epoch=%llu", (int)getpid(), surfaceID, plane,
+                               (unsigned long long)seq, comp, compState, status,
+                               (unsigned long long)armConnection, (unsigned long long)armEpoch);
         goto out;
     }
+    nvmtl_ss_evidence_line("phx surf-evidence: pid=%d op=composite surface=%u plane=%u seq=%llu result=0 "
+                           "state=%u status=%u conn=%llu epoch=%llu", (int)getpid(), surfaceID, plane,
+                           (unsigned long long)seq, compState, status,
+                           (unsigned long long)armConnection, (unsigned long long)armEpoch);
     if (seqOut) *seqOut = seq;
     rc = 0;
 out:
@@ -670,6 +740,10 @@ int nvmtl_surf_share_nominate_grant(const nvmtl_ss_grant *grant, const void *bas
     const uint64_t token = g_ss_nominate(base, span, grant->bo, grant->connection, grant->epoch);
     if (!token) return -1;
     if (tokenOut) *tokenOut = token;
+    nvmtl_ss_evidence_line("phx surf-evidence: pid=%d op=nominate surface=%u bo=%u conn=%llu epoch=%llu "
+                           "span=%llu", (int)getpid(), grant->surfaceID, grant->bo,
+                           (unsigned long long)grant->connection, (unsigned long long)grant->epoch,
+                           (unsigned long long)span);
     return 0;
 }
 
@@ -681,6 +755,9 @@ int nvmtl_surf_share_claim_grant(const nvmtl_ss_grant *grant, uint64_t token)
     uint32_t handle = 0, wrapped = 0;
     uint64_t connection = 0, epoch = 0;
     if (g_ss_import_result(token, &handle, &connection, &epoch, &wrapped) != 0) return -1;
+    nvmtl_ss_evidence_line("phx surf-evidence: pid=%d op=map surface=%u bo=%u handle=%u wrapped=%u conn=%llu "
+                           "epoch=%llu", (int)getpid(), grant->surfaceID, grant->bo, handle, wrapped,
+                           (unsigned long long)connection, (unsigned long long)epoch);
     if (!wrapped || handle != grant->bo || connection != grant->connection || epoch != grant->epoch) return -1;
     pthread_mutex_lock(&g_ss_lock);
     const struct nvmtl_ss_binding *slot = binding_locked(grant->surfaceID);

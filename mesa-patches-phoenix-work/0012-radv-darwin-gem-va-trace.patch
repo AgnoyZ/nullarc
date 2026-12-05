@@ -1,20 +1,61 @@
-Selector-23 acceptance trace: make the existing RADV_DARWIN_TRACE line name the GemVa arguments.
+Selector-23 acceptance trace: name the GemVa arguments AND the io_connect_t that carried the call.
 
 The 64d5a34 live trial recorded "trace sel 5 nsin 0 stin 64 -> IOReturn 0x00000000", which proves a selector-5
-call succeeded but not which BO, operation, flags or VA it mapped. With the kernel generation-0 ARM fix the next
-live run should capture the exact production GEM_VA success (same N48N connection, canonical Shared BO, read/write
-permissions) instead of inferring it from the absence of a flags=0xe refusal.
+call succeeded but not which BO, operation, flags or VA it mapped -- nor which IOKit connection received it. With
+the kernel generation-0 ARM fix the next live run needs the exact production GEM_VA success (same N48N connection,
+canonical Shared BO, read/write permissions), not an inference from the absence of a flags=0xe refusal.
 
-This is the narrow record the task allows: it extends the EXISTING opt-in trace (RADV_DARWIN_TRACE=1, stderr only)
-for selector 5 only, and changes no ABI, authorization, default log, or presentation path. It is recorded for the
-next Mesa build; the Mesa binary paired with the kernel fix is reused unchanged because the kernel's own ARM
-success already proves the same-connection writable Shared BO binding (recentTicket + holdsSharedSurface(ShareWrite)
-+ sharedWriteBinding under the exact ticket). With this patch, the next Mesa rebuild can also show handle/flags/VA.
+This extends the EXISTING opt-in trace (RADV_DARWIN_TRACE=1, stderr only) for selector 5 only. It reads the
+concrete transport connection from the ops table (never a process-global guess) and prints pid + registration
+order, which disambiguate a numeric io_connect_t reused after close. No ABI, authorization, default log or
+presentation path changes; there is no new IOKit call. The Mesa binary paired with the kernel fix is rebuilt with
+this patch for the next trial; the previous 0012 revision (handle/flags/VA only) remains recorded in the bce18c1
+evidence and was never built into a sealed dylib.
 
-Applies after 0008..0011 with patch -p1; verified to apply cleanly to the candidate kext source.
+Applies after 0008..0011 with patch -p1 on the exact source that produced the sealed candidate
+libvulkan_radeon.dylib bdf08e51 (Mesa baseline b66b7e4b + candidate patches 01..19 + 0008..0011).
+--- a/src/amd/common/darwin/ac_darwin_kext.h
++++ b/src/amd/common/darwin/ac_darwin_kext.h
+@@ -89,6 +89,8 @@
+    int (*unmap)(void *ctx, uint32_t handle, void *addr);
+    /* IOServiceClose. */
+    void (*close)(void *ctx);
++   /* The concrete io_connect_t this ops table calls on; 0 for a transport without one. */
++   uint64_t (*connection)(void *ctx);
+    /* CLOCK_MONOTONIC in ns; NULL = clock_gettime. */
+    uint64_t (*now_ns)(void *ctx);
+ };
 --- a/src/amd/common/darwin/ac_darwin_kext.c
 +++ b/src/amd/common/darwin/ac_darwin_kext.c
-@@ -232,9 +232,21 @@
+@@ -13,6 +13,7 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include <time.h>
++#include <unistd.h>
+ 
+ /* ---- the mirrored structs must be layout-identical to their drm twins (D2) ---- */
+ _Static_assert(sizeof(struct n48n_gem_create_in) == 32, "gem_create_in size");
+@@ -101,6 +102,10 @@
+ /* The connection the IOKit transport just adopted; recorded before the kext is created so a targeted submit can
+  * find its slot without a second handle being passed through the DRM layer. */
+ static uint64_t acd_ss_adopted_connection;
++/* Registration ordering, incremented on every successful adopt. A numeric io_connect_t can be reused after
++ * close, so a trace line carries this with the pid and the concrete connection: same number + later registration
++ * is a different lifetime. */
++static uint32_t acd_ss_registration;
+ 
+ const struct acd_surf_share_provider *
+ acd_surf_share_provider(void)
+@@ -118,6 +123,8 @@
+ acd_surf_share_adopt_connection(uint64_t connection)
+ {
+    __atomic_store_n(&acd_ss_adopted_connection, connection, __ATOMIC_RELEASE);
++   if (connection)
++      __atomic_add_fetch(&acd_ss_registration, 1u, __ATOMIC_RELAXED);
+ }
+ 
+ /* The process's live native kext connection (0 when none is adopted). acd_create_bo_from_user_mem compares a
+@@ -360,9 +367,25 @@
  {
     int kr = k->ops.call(k->ctx, sel, sin, nsin, stin, stinsz, sout, nsout, stout, stoutsz);
     const int r = acd_kr_to_errno(sel, kr);
@@ -22,20 +63,47 @@ Applies after 0008..0011 with patch -p1; verified to apply cleanly to the candid
 -      fprintf(stderr, "radv-darwin: trace sel %u nsin %u stin %zu -> IOReturn 0x%08x errno %d\n", sel, nsin, stinsz,
 -              (unsigned)kr, r);
 +   if (trace_enabled()) {
-+      /* Selector 5 (GemVa) needs its arguments in the trace: the generic line proves only that SOME map
-+       * succeeded, not which BO, flags and VA the later submission binds to. Still opt-in
-+       * (RADV_DARWIN_TRACE=1) and stderr only: no ABI, authorization, default log or presentation change. */
++      /* The selectors below are the ones that establish the canonical Shared BO map. The transport's concrete
++       * io_connect_t is read from the ops table (never a process-global guess); pid + registration order
++       * disambiguate a numeric io_connect_t reused after close. Opt-in (RADV_DARWIN_TRACE=1), stderr only: no
++       * ABI, authorization, default log or presentation change. */
++      const unsigned long long conn =
++         (unsigned long long)(k->ops.connection ? k->ops.connection(k->ctx) : 0);
++      const unsigned reg = __atomic_load_n(&acd_ss_registration, __ATOMIC_RELAXED);
 +      if (sel == ACD_SEL_GEM_VA && stin && stinsz == sizeof(struct n48n_gem_va)) {
 +         const struct n48n_gem_va *va = (const struct n48n_gem_va *)stin;
-+         fprintf(stderr, "radv-darwin: trace sel %u gem_va handle %u op %u flags 0x%x va 0x%llx off 0x%llx "
-+                 "size 0x%llx -> IOReturn 0x%08x errno %d\n", sel, va->handle, va->operation, va->flags,
-+                 (unsigned long long)va->va_address, (unsigned long long)va->offset_in_bo,
-+                 (unsigned long long)va->map_size, (unsigned)kr, r);
++         fprintf(stderr, "radv-darwin: trace sel %u gem_va pid %d conn %llu reg %u handle %u op %u flags 0x%x "
++                 "va 0x%llx off 0x%llx size 0x%llx -> IOReturn 0x%08x errno %d\n", sel, (int)getpid(), conn, reg,
++                 va->handle, va->operation, va->flags, (unsigned long long)va->va_address,
++                 (unsigned long long)va->offset_in_bo, (unsigned long long)va->map_size, (unsigned)kr, r);
 +      } else {
-+         fprintf(stderr, "radv-darwin: trace sel %u nsin %u stin %zu -> IOReturn 0x%08x errno %d\n", sel, nsin,
-+                 stinsz, (unsigned)kr, r);
++         fprintf(stderr, "radv-darwin: trace sel %u pid %d conn %llu reg %u nsin %u stin %zu -> IOReturn 0x%08x "
++                 "errno %d\n", sel, (int)getpid(), conn, reg, nsin, stinsz, (unsigned)kr, r);
 +      }
 +   }
     return r;
  }
  
+--- a/src/amd/common/darwin/ac_darwin_iokit.c
++++ b/src/amd/common/darwin/ac_darwin_iokit.c
+@@ -139,6 +139,12 @@
+    free(c);
+ }
+ 
++static uint64_t
++iokit_connection(void *ctx)
++{
++   return (uint64_t)((struct iokit_ctx *)ctx)->conn;
++}
++
+ int
+ acd_kext_open_iokit(struct acd_kext **out)
+ {
+@@ -211,6 +217,7 @@
+       .map = iokit_map,
+       .unmap = iokit_unmap,
+       .close = iokit_close,
++      .connection = iokit_connection,
+    };
+    *out = acd_kext_create(&ops, c);
+    return *out ? 0 : -ENOMEM;

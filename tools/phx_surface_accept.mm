@@ -16,7 +16,10 @@
 //      separate "holds the object but sends a bad cookie" control stays in the consumer (StaleHandle 5);
 //    * the selector-23 legs use the PRODUCTION client (src/uapi/phx_surf_share_c.cpp over
 //      phx::share::Client): a geometry-negative EXPORT, the real EXPORT, a foreign-cookie IMPORT refusal and the
-//      real IMPORT in the consumer. Every answer is the kernel's own status/state.
+//      real IMPORT in the consumer. Every answer is the kernel's own status/state. The held-grant/no-version
+//      negative control uses a fresh 64x64 surface the consumer alone exports and never submits or arms: the
+//      production plugin may legitimately publish the probe surface on the same canonical backing before the
+//      handoff, so only a private control surface gives a deterministic NotFound.
 //
 //  What it CANNOT establish on its own, and therefore reports as an explicit missing observation rather than a
 //  pass: selector-23 ARM/READY/COMPOSITE. ARM must name a sequence the SAME N48N connection actually submitted
@@ -451,16 +454,57 @@ int consumer_child(int name_fd, int ctl_fd, int ack_fd, uint64_t cookie, int liv
                            "is gate-off and IO_ERROR is I/O, neither proves authorization)\n", rb, statusBad,
                            PHX_SS_C_REFUSED, kPhxStatusStaleHandle, kPhxStatusUnsupported);
 
-                // READY with the valid grant still held, but no ARM: the kernel must answer NotFound for "no
-                // version". StaleHandle here would mean the grant was not actually held, so require NotFound.
+                // Deterministic held-grant/no-version control. The main probe surface may legitimately be
+                // published by the production plugin before this handoff (same canonical backing, a real
+                // producer version), so its READY(seq=0) answer is NOT a stable negative control. Export a
+                // fresh surface that only this consumer owns and never submit or arm it: READY must be
+                // NotFound because the grant is held but no version exists, regardless of what the production
+                // path does with the main surface.
+                uint32_t cpitch = 0;
+                size_t callocSize = 0;
+                IOSurfaceRef control = make_surface(64, 64, &cpitch, &callocSize);
+                if (!control) {
+                    check(false, "control surface for READY negative control was created");
+                } else {
+                    const uint32_t csid = (uint32_t)IOSurfaceGetID(control);
+                    const uint64_t cvisible = (uint64_t)cpitch * 64;
+                    uint64_t cspan = 0;
+                    const int cspanOk = phx_surface_export_span(cvisible, callocSize,
+                                                                 (uint64_t)getpagesize(), &cspan);
+                    uint64_t ccookie = 0;
+                    uint32_t cbo = 0, cstatus = 0;
+                    const int ce = (cspanOk == 0 && IOSurfaceGetBytesPerElement(control) == 4)
+                                       ? phx_ss_export(c, csid, 0, kSsFmtBgra8, 64, 64, cpitch, 0, cspan,
+                                                       PHX_SS_C_PERM_READ | PHX_SS_C_PERM_WRITE, &ccookie,
+                                                       &cbo, &cstatus)
+                                       : -1;
+                    check(ce == PHX_SS_C_OK && cbo != 0 && cstatus == 0 && ccookie != 0,
+                          "control: consumer EXPORTs a fresh 64x64 BGRA surface it alone owns");
+                    uint32_t cst = 0;
+                    const int cr = phx_ss_ready(c, csid, 0, 0, &cst, &cstatus);
+                    check(refused_not_found(cr, cstatus),
+                          "READY with the held control grant and no ARM reports NotFound (no version)");
+                    if (!refused_not_found(cr, cstatus))
+                        printf("         result=%d status=%u (NotFound=%u proves the grant is held; StaleHandle=%u "
+                               "would mean no grant; Unsupported=%u is gate-off)\n", cr, cstatus,
+                               kPhxStatusNotFound, kPhxStatusStaleHandle, kPhxStatusUnsupported);
+                    if (cbo) phx_ss_release(c, cbo);
+                    CFRelease(control);
+                }
+
+                // Observation, not a negative control: a production publisher may already have armed this exact
+                // canonical backing before the handoff. NotFound is the no-producer case; Ok names a real
+                // version for the backing this connection holds. Anything else is still a failure.
                 uint32_t st = 0;
                 const int rr = phx_ss_ready(c, sid, 0, 0, &st, &status);
-                check(refused_not_found(rr, status),
-                      "READY with the held grant and no ARM reports NotFound (grant retained, no version)");
-                if (!refused_not_found(rr, status))
-                    printf("         result=%d status=%u (NotFound=%u proves the grant is held; StaleHandle=%u "
-                           "would mean no grant; Unsupported=%u is gate-off)\n", rr, status, kPhxStatusNotFound,
-                           kPhxStatusStaleHandle, kPhxStatusUnsupported);
+                const bool readyObservation = refused_not_found(rr, status) ||
+                    (rr == PHX_SS_C_OK && status == 0 && st >= 1 && st <= 5);
+                check(readyObservation,
+                      "READY on the probe surface is NotFound or names a version for the held backing "
+                      "(legitimate production publication cannot fail the control)");
+                if (!readyObservation)
+                    printf("         result=%d status=%u state=%u (NotFound=%u or Ok with a state 1..5)\n",
+                           rr, status, st, kPhxStatusNotFound);
             }
         } else {
             skip("consumer selector-23 legs: live mode not requested for this process");
