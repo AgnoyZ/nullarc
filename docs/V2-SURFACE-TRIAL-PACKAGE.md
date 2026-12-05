@@ -458,6 +458,60 @@ No live change. Packages, hashes, verify-only and drills only.
    nominated import as wrapped, and there are no GPU/UMA faults. Record the
    evidence.
 
+### Phase 1b — generation-0 ARM fix (offline candidate; live run not executed here)
+
+The live Phase 1 run under `64d5a34` proved the probe's authorization and pixel legs at 640x360 (exit 20)
+but the production ARM returned `BadArgument` (-2/3) for every real ticket. Source root cause:
+`Scheduler::init` starts at generation 0, `submit()` puts that 0 into the real `Ticket`, and
+`SurfaceReady::arm` rejected `ticketGeneration == 0` before asking the scheduler about the exact ticket.
+`bce18c1` removes only that special case; the generation equality, exact-ticket result, producer,
+backing and threshold checks are unchanged. A regression now drives the REAL `Scheduler` over the fake
+GPU (generation-0 ticket: Producing -> Ready -> Composited; wrong generation/backing/producer and a
+pre-reset ticket after `softReset` still refused).
+
+Sealed kernel candidate (offline only):
+
+- Package `build/surface-bringup-fix-bce18c1`, commit `bce18c1` (baseline `a65505c`).
+- `PhxBringup` SHA-256 `b5537870ed4d0c8ba5ae4bd0900649cc4c9f2265e3e41a58de6c7c5f977fcd20`,
+  UUID `2428F4C0-25FA-3973-85E9-2030064D6F6D`, `codesign --verify --deep --strict` OK.
+- Rollback pair: `6fe4192311a5b58810b6449f893dde9aa3751ca8b8f3a6ea4f6e43f160b439d9` /
+  `74942C6A-2DB9-35AD-88B1-A9D2A13D9AB1`, as sealed in `build/surface-pair-fix-64d5a34/kernel/`.
+- `PhxAccel` unchanged: `9fc92152…` / `8632A2AB-…`.
+- Verify: `python3 -B tools/surface_bringup_package.py --verify-only --package build/surface-bringup-fix-bce18c1`.
+  Rebuild: add `--rebuild-check --sdk-repo <MacKernelSDK>`; it reproduces the same SHA-256 and UUID.
+
+Sealed acceptance probe:
+
+- Package `build/surface-accept-fix-bce18c1`, SHA-256
+  `290fdbbbfc3c2c1e07c48e07a7b48de5465048768fd6d54d2bc4e690af0ced26`,
+  UUID `B64ECC4B-1309-37C0-B6EB-1DEABF982906`, ad-hoc signed; `--self-check` 48 passed / 0 failed;
+  `--verify-only` and `--rebuild-check` read back.
+- The BGRA IOSurface now declares `kIOSurfaceBytesPerElement=4`; the Metal texture check no longer claims
+  zero-copy (a private-image fallback is a copy), and the default 641x361 real row padding plus the
+  visible-length/page-span checks are unchanged.
+
+Userspace is reused, not rebuilt: NVMTL `d229ba6c…`, Mesa `bdf08e51…`, conf `f4886efe…` from the sealed
+`64d5a34` pair. Mesa's selector-5 trace remains the existing opt-in `RADV_DARWIN_TRACE=1` line; it prints
+`sel 5 ... -> IOReturn` but not handle/flags. `mesa-patches-phoenix-work/0012-radv-darwin-gem-va-trace.patch`
+records a default-off extension of that line for a future Mesa build; it is not in the reused binary.
+
+Next live run (needs new owner authorization; not run here): stage only the new kernel with a full EFI
+backup, keep the running WindowServer and internal copy-present, stage the reused userspace pair, and
+enable only `debug.phx_surfshare=1` (`debug.phxfb_zerocopy=0`). Run the packaged probe `--live` twice at
+640x360 and once at default 641x361, and the production application. Exit 20 still proves only the probe's
+authorization and pixel halves. For the production fence, require an ARM reply whose acknowledged seq and
+state are the submitted ticket's, then READY `Composited` and COMPOSITE Ok. A successful ARM is itself the
+same-connection/writable-Shared-BO/ticket proof: `recentTicket` proves the connection submitted it,
+`holdsSharedSurface(ShareWrite)` proves the writable grant, and `sharedWriteBinding` proves the ticket was
+submitted while that backing was mapped in the client's VMID. With `RADV_DARWIN_TRACE=1`, a selector-5
+success supports the map; only a Mesa build with `0012` can attribute its handle/flags, so do not present
+the generic line as exact GEM_VA evidence. Default 641x361: the probe now reports
+`bytesPerElement=4`, but a 2624-byte row may still be refused by the DRM-linear path and fall back to a
+private copied image; whether the default geometry reaches the GPU path remains a live question. Close
+the gate and restore the kernel `6fe41923` / `74942C6A` plus the `64d5a34` userspace pair afterwards;
+verify hashes, conf inode, signatures, one Metal device, WindowServer PID, head-0 copy-present growth, no
+leftover processes, and no new wait timeouts / hang / reset / UMA faults.
+
 ### Phase 2 — internal-display zero-copy (separate, after phase 1)
 
 Requires the **HOME-evidence diagnostic** PhxAccel candidate
