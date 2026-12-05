@@ -25,6 +25,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 WORK = ROOT / "build" / "surface-accept"
+SOURCE_COMMIT = None   # --source-commit: the repo commit whose sources this package freezes
 
 SOURCE_FILES = [
     "tools/phx_surface_accept.mm",
@@ -129,6 +130,7 @@ SHA-256    : {binary_info['sha256']}
 UUID       : {uid}
 Signature  : ad-hoc (codesign --force --sign -; codesign --verify --strict OK)
 Sources    : src/ (copied verbatim below this file)
+Source commit: {SOURCE_COMMIT or 'unrecorded'}
 Fixture    : tests/test_phx_surface_accept.py
 Build      : python3 -B tools/surface_accept_package.py --build
 Self-check : {summary} (non-GPU; no driver, no sysctl, no Metal device)
@@ -242,6 +244,7 @@ def build():
         "schema": 1,
         "generated_by": "tools/surface_accept_package.py",
         "scope": "offline build + non-GPU self-check; no GPU, driver, sysctl, kext, EFI/AuxKC/NVRAM or reboot",
+        "source_commit": SOURCE_COMMIT,
         "tool": {
             **binary_info,
             "path": "phx_surface_accept",
@@ -258,7 +261,8 @@ def build():
             "compiler_version": run([CXX, "--version"]).splitlines()[0],
             "os": run(["sw_vers", "-productVersion"]).strip(),
             "sources": sources,
-            "reproduce": f"python3 -B tools/surface_accept_package.py --package {WORK} --rebuild-check",
+            "reproduce": f"python3 -B tools/surface_accept_package.py --package {WORK} --source-commit "
+                         f"{SOURCE_COMMIT or '<sha>'} --rebuild-check",
         },
         "self_check": {"ran": True, "ok": True, "summary": summary},
         "phase1": {
@@ -398,10 +402,12 @@ def main():
     ap.add_argument("--verify-only", action="store_true")
     ap.add_argument("--rebuild-check", action="store_true")
     ap.add_argument("--package", help="package directory (default build/surface-accept)")
+    ap.add_argument("--source-commit", help="repo commit whose sources this package freezes")
     args = ap.parse_args()
-    global WORK
+    global WORK, SOURCE_COMMIT
     if args.package:
         WORK = Path(args.package).expanduser().resolve()
+    SOURCE_COMMIT = args.source_commit
     if args.build:
         return build()
     if args.verify_only:
