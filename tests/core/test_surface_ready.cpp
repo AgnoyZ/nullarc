@@ -18,6 +18,8 @@
 //   * a successful present recycles older/dead records, so a sustained stream cannot exhaust the 64 slots;
 //   * wait() is bounded, sleeps between checks, and returns Timeout / Faulted / StaleHandle precisely.
 #include "os_sim_harness.h"
+#include "phx_sched.h"
+#include "sched_fixture.h"
 
 #include "sched/surface_ready.h"
 
@@ -52,6 +54,21 @@ struct FakeRetire : sched::SurfaceRetire {
         if (g != gen) return Status::StaleHandle;
         if (faultLo && seq >= faultLo && seq <= faultHi) return Status::Faulted;
         return retiredNow() >= seq ? Status::Ok : Status::Busy;
+    }
+};
+
+// The production adapter over the REAL Scheduler (the same shape as PhxBringupService's SurfaceRetire):
+// generation() reads the live atomic and result() asks resultLockFree for the exact ticket. This is what makes
+// the startup generation-0 case a real path rather than a fake's convention.
+struct RealRetire : sched::SurfaceRetire {
+    sched::Scheduler *s = nullptr;
+    explicit RealRetire(sched::Scheduler *sched) : s(sched) {}
+    uint32_t generation() const override { return __atomic_load_n(&s->generation, __ATOMIC_ACQUIRE); }
+    Status result(uint64_t seq, uint32_t g) const override {
+        sched::Ticket t{};
+        t.seq = seq;
+        t.generation = g;
+        return s->resultLockFree(t);
     }
 };
 
@@ -109,8 +126,72 @@ void testBasicChain() {
     phx_os_ctx_destroy(os);
 }
 
-void testArmSemantics() {
+// The #30 live failure: Scheduler::init() starts at generation 0, submit() puts that 0 into a real Ticket, and
+// arm() used to reject ticketGeneration == 0 before ever consulting the scheduler. This test drives the REAL
+// Scheduler over the fake GPU so the startup generation-0 ticket is minted by production code, then checks that
+// it arms, becomes Ready only after the scheduler retires it, composites, and that the surrounding exactness
+// checks still hold (wrong generation/backing/producer, pre-reset ticket after the first soft reset).
+void testStartupGenerationZeroRealScheduler() {
     phx_os_ctx *os = makeOs();
+    phx_os_sim_mmio_hook(os, vm::kRegInvEng17Ack, [](void *) -> uint32_t { return 0xFFFFu; }, nullptr, nullptr);
+    SchedFixture f;
+    f.init(os);
+    f.giveSpace(1);
+    RealRetire r{&f.s};
+    sched::SurfaceReady sr;
+    CHECK(sr.init(os, nullptr, &r, 100 * kMs) == Status::Ok);
+
+    // Production startup state: no soft reset has happened, so the live generation and the ticket's are both 0.
+    CHECK_EQ(r.generation(), 0u);
+    const sched::Ticket t = f.submit(1, false, 1, 7);
+    CHECK_EQ(t.seq, 1ull);
+    CHECK_EQ(t.generation, 0u);
+    CHECK(sr.arm(50, 0, t.seq, 7, kRef, t.generation, 0) == Status::Ok);
+
+    // An incomplete real ticket is Producing, never Ready, and cannot be consumed yet.
+    sched::SurfState st = sched::SurfState::None;
+    CHECK(sr.stateOf(50, 0, t.seq, &st) == Status::Ok && st == sched::SurfState::Producing);
+    CHECK(sr.composited(50, 0, t.seq, 7, 0) == Status::NotReady);
+
+    // The same ticket with a generation the scheduler is not in is refused as a mismatch (not accepted by kind).
+    CHECK(sr.arm(50, 0, t.seq, 7, kRef, 1, 0) == Status::BadArgument);       // duplicate, different ticket generation
+    CHECK(sr.arm(50, 1, t.seq, 7, kRef, 1, 0) == Status::StaleHandle);       // another key, wrong generation
+    CHECK(sr.arm(50, 1, t.seq, 0, kRef, 0, 0) == Status::BadArgument);       // unauthorized producer id
+
+    // The fake GPU really retires the submission, and the scheduler's own result makes the version Ready.
+    f.finish(0, t.seq);
+    f.retire();
+    sr.advance(0);
+    CHECK(sr.stateOf(50, 0, t.seq, &st) == Status::Ok && st == sched::SurfState::Ready);
+    CHECK(sr.stateChecked(50, 0, t.seq, kRef, &st) == Status::Ok && st == sched::SurfState::Ready);
+    CHECK(sr.stateChecked(50, 0, t.seq, kRef + 1, &st) == Status::StaleHandle);
+
+    // Only the version's own producer may consume it; then READY/COMPOSITE report the exact state.
+    CHECK(sr.composited(50, 0, t.seq, 8, 0) == Status::BadArgument);
+    CHECK(sr.composited(50, 0, t.seq, 7, 0) == Status::Ok);
+    CHECK(sr.stateOf(50, 0, t.seq, &st) == Status::Ok && st == sched::SurfState::Composited);
+
+    // A generation-0 ticket minted BEFORE the first soft reset must not arm after it: the live generation moved
+    // to 1, so the ticket's generation is stale even though 0 was valid at startup.
+    const sched::Ticket pre = f.submit(1, false, 1, 7);
+    CHECK_EQ(pre.generation, 0u);
+    CHECK_EQ(f.s.softReset(), Status::Ok);
+    CHECK_EQ(r.generation(), 1u);
+    CHECK(sr.arm(51, 0, pre.seq, 7, kRef, pre.generation, 0) == Status::StaleHandle);
+    CHECK(sr.stateOf(51, 0, pre.seq, &st) == Status::StaleHandle);
+
+    // A post-reset ticket (generation 1) is accepted on the same real scheduler.
+    const sched::Ticket post = f.submit(1, false, 1, 7);
+    CHECK_EQ(post.generation, 1u);
+    CHECK(sr.arm(51, 0, post.seq, 7, kRef, post.generation, 0) == Status::Ok);
+    CHECK(sr.stateOf(51, 0, post.seq, &st) == Status::Ok && st == sched::SurfState::Producing);
+
+    sr.destroy();
+    f.teardown();
+    phx_os_ctx_destroy(os);
+}
+
+void testArmSemantics() {    phx_os_ctx *os = makeOs();
     FakeRetire r; r.os = os;
     sched::SurfaceReady sr;
     CHECK(sr.init(os, nullptr, &r, 100 * kMs) == Status::Ok);
@@ -136,12 +217,13 @@ void testArmSemantics() {
     // a different plane is a different key
     CHECK(armAt(sr, 2, 1, 1, 1) == Status::Ok);
 
-    // invalid arguments: no surface, no seq, no producer, no backing, no ticket generation
+    // invalid arguments: no surface, no seq, no producer, no backing. Generation 0 is NOT invalid by itself: it
+    // is the scheduler's startup generation, so with the fake at generation 1 it is simply a generation mismatch.
     CHECK(armAt(sr, 0, 0, 11, 1) == Status::BadArgument);
     CHECK(armAt(sr, 2, 0, 0, 1) == Status::BadArgument);
     CHECK(sr.arm(2, 0, 11, 0, kRef, 1, 0) == Status::BadArgument);
     CHECK(sr.arm(2, 0, 11, 7, 0, 1, 0) == Status::BadArgument);
-    CHECK(sr.arm(2, 0, 11, 7, kRef, 0, 0) == Status::BadArgument);
+    CHECK(sr.arm(2, 0, 11, 7, kRef, 0, 0) == Status::StaleHandle);
 
     // a ticket minted before the last reset is refused even when it is armed after it
     CHECK(sr.arm(2, 0, 11, 7, kRef, 0xFFFFFFFFu, 0) == Status::StaleHandle);
@@ -466,6 +548,7 @@ void testWait() {
 
 int main() {
     testBasicChain();
+    testStartupGenerationZeroRealScheduler();
     testArmSemantics();
     testTicketResultNotWatermark();
     testNewestWriterWins();

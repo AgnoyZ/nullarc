@@ -26,6 +26,7 @@ REQUIRED = [
     "consumer reads the second GPU generation on the same object/backing",
     "a process without the port cannot name a surface",
     "verifier rejects a caller that ignores the real pitch",
+    "plumbing: the BGRA fixture declares bytesPerElement=4, not the default 1",
     "a failed fork (pid < 0) is never waited on",
     "a failed fork (pid < 0) is never signalled",
     "wait_child times out, kills and reaps only the child it was given",

@@ -137,8 +137,10 @@ void SurfaceReady::applyResetLocked(uint32_t newGeneration) {
 // ---- producer ------------------------------------------------------------------------------------------------
 Status SurfaceReady::arm(uint32_t surfaceID, uint32_t plane, uint64_t seq, uint32_t producerId, uint32_t backingRef,
                          uint32_t ticketGeneration, uint64_t nowNs) {
-    if (!lock_ || !retire_ || surfaceID == 0 || seq == 0 || producerId == 0 || backingRef == 0 ||
-        ticketGeneration == 0)
+    // Generation 0 is a REAL ticket: Scheduler::init() starts at 0 and a boot with no soft reset keeps it there.
+    // The ticket is still checked against retire_->generation() below, so a pre-reset generation-0 ticket is
+    // refused after the first reset (generation is bumped to 1) exactly like any other stale generation.
+    if (!lock_ || !retire_ || surfaceID == 0 || seq == 0 || producerId == 0 || backingRef == 0)
         return Status::BadArgument;
     phx_os_mutex_lock(lock_);
     if (Version *dup = findLocked(surfaceID, plane, seq)) {   // idempotent only for the SAME binding
