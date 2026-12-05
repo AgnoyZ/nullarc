@@ -38,7 +38,9 @@ import time
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
-PACKAGE = REPO / "build" / "surface-pair"
+# PHX_TRIAL_PACKAGE lets the same drills run against a newly sealed package
+# without replacing or re-freezing build/surface-pair.
+PACKAGE = Path(os.environ.get("PHX_TRIAL_PACKAGE", str(REPO / "build" / "surface-pair"))).expanduser()
 WRAPPER = PACKAGE / "trial-stage.sh"
 BUNDLE_REL = "System/Library/CoreServices/CoreTypes.bundle/Contents/Library/PhxGPU/NVMTLDriver.bundle"
 DYLIB_REL = "System/Library/CoreServices/CoreTypes.bundle/Contents/Library/PhxGPU/nvmtl/libvulkan_radeon.dylib"
