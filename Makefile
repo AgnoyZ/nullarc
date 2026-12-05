@@ -307,7 +307,7 @@ test: $(TESTS) build/phx_surface_accept
 	@echo "All unit tests passed successfully!"
 
 .PHONY: test-surface-pair
-SURFACE_PAIR_PACKAGE ?= build/surface-pair-fix-14ce47d-recover-fix
+SURFACE_PAIR_PACKAGE ?= build/surface-pair-fix-a6b1496
 
 test-surface-pair:
 	PHX_TRIAL_PACKAGE="$(abspath $(SURFACE_PAIR_PACKAGE))" python3 -B tests/test_surface_trial_stage.py
