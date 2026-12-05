@@ -28,6 +28,8 @@ TESTS = $(TEST_BIN_DIR)/test_rdna3_discovery_uma \
         $(TEST_BIN_DIR)/test_nvmtl_publish \
         $(TEST_BIN_DIR)/test_phx_surf_provider \
         $(TEST_BIN_DIR)/test_mesa_nominate \
+        $(TEST_BIN_DIR)/test_mesa_shared_noexec \
+        $(TEST_BIN_DIR)/test_surf_export_span \
         $(TEST_BIN_DIR)/test_phx_topology \
         $(TEST_BIN_DIR)/test_phx_dcn_zerocopy \
         $(TEST_BIN_DIR)/test_phx_dcn_home \
@@ -127,7 +129,7 @@ build/vcndecode: tools/phxctl/vcndecode.cpp src/vcn/phx_vcn_vram_device.cpp src/
 # is opt-in (`--live`); `make test-surface-accept` and tests/test_phx_surface_accept.py only run `--self-check`
 # (pure logic + a CPU-fixture two-process Mach-port/IOSurface plumbing run), which needs no GPU and no kext.
 build/phx_surface_accept: tools/phx_surface_accept.mm src/uapi/phx_surf_share_c.cpp src/uapi/phx_surf_share_client.cpp \
-        src/uapi/phx_surf_share_c.h src/uapi/phx_surf_share_client.h src/phxbringup/PhxNativeABI.h
+        src/uapi/phx_surf_share_c.h src/uapi/phx_surf_share_client.h src/uapi/phx_surf_span.h src/phxbringup/PhxNativeABI.h
 	mkdir -p build
 	$(CXX) -std=c++17 -O2 $(INCLUDES) -c src/uapi/phx_surf_share_c.cpp -o build/phx_ss_c.o
 	$(CXX) -std=c++17 -O2 $(INCLUDES) -c src/uapi/phx_surf_share_client.cpp -o build/phx_ss_client.o
@@ -217,6 +219,13 @@ $(TEST_BIN_DIR)/test_nmplugin_video_decode_gate: tests/test_nmplugin_video_decod
 $(TEST_BIN_DIR)/test_mesa_nominate: tests/test_mesa_nominate.cpp src/nmplugin/ac_darwin_nominate.h | $(TEST_BIN_DIR)
 	$(CXX) $(CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all $< -o $@
 
+# The one selector-23 export/import span rule (probe + NVMTLDriver) and the Shared-BO non-exec map policy.
+$(TEST_BIN_DIR)/test_surf_export_span: tests/test_surf_export_span.cpp src/uapi/phx_surf_span.h | $(TEST_BIN_DIR)
+	$(CXX) $(CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all $< -o $@
+
+$(TEST_BIN_DIR)/test_mesa_shared_noexec: tests/test_mesa_shared_noexec.cpp | $(TEST_BIN_DIR)
+	$(CXX) $(CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all $< -o $@
+
 test: $(TESTS) build/phx_surface_accept
 	python3 -B tests/test_release_pci_matches.py
 	python3 -B tests/test_render_surface_clear.py
@@ -244,6 +253,7 @@ test: $(TESTS) build/phx_surface_accept
 	CXX="$(CXX)" python3 -B tests/test_build34_dcn_exact_writer.py
 	python3 -B tests/test_build34_dcn_render_write.py
 	python3 -B tests/test_mesa_nominate_patch.py
+	python3 -B tests/test_surface_span_and_noexec.py
 	python3 -B tests/test_build34_dcn_radv_binding.py
 	python3 -B tests/test_build34_present_copy_host.py
 	python3 -B tests/test_build34_map_observation.py

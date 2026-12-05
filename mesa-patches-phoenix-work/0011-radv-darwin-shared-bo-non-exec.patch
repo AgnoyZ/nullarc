@@ -1,0 +1,236 @@
+Selector-23 canonical Shared BO: map it read/write, never executable.
+
+The 4dfbbc5 live trial recorded the production RADV map of the nominated wrapper reaching the kext GEMVA selector
+with flags 0xe (READABLE|WRITEABLE|EXECUTABLE). BoTable::map() refuses an executable Shared BO with Unsupported
+by design -- a shared plane is data -- so no writable Shared binding existed and ARM could only answer
+StaleHandle. The fix marks exactly that wrapper (the one acd_create_bo_from_user_mem wraps because the Metal
+plugin nominated an existing selector-23 BO: struct amdgpu_bo.external) and omits only
+AMDGPU_VM_PAGE_EXECUTABLE from its GemVa permissions. Read and write stay; ordinary allocations, Host BOs,
+instruction BOs and dma-buf imports keep RADV's normal read/write/exec flags, and the kernel policy is unchanged.
+
+Base: the pinned Mesa candidate tree that produced the paired libvulkan_radeon.dylib
+SHA-256 28d588c88dbe2d4fdc4015229274340c4ebb975b104dfc3a27ea6d91634afaa1 (Mesa baseline
+b66b7e4b8a5a6a9049e0266209f6f719895777932f2cbcd5eeb7bcbbfd47767d + patches 1..19 + 0008 + 0009 + 0010).
+Generated for the offline verification record; not applied by `make`.
+
+--- a/src/amd/common/ac_linux_drm.c
++++ b/src/amd/common/ac_linux_drm.c
+@@ -1061,6 +1061,16 @@
+    return acd_create_bo_from_user_mem(dev->ddev, cpu, size, &bo->abo);
+ #else
+    return amdgpu_create_bo_from_user_mem(dev->adev, cpu, size, &bo->abo);
++#endif
++}
++
++bool ac_drm_bo_is_external(ac_drm_bo bo)
++{
++#ifdef HAVE_AMDGPU_DARWIN
++   return acd_bo_is_external(bo.abo);
++#else
++   (void)bo;
++   return false;
+ #endif
+ }
+ 
+--- a/src/amd/common/ac_linux_drm.h
++++ b/src/amd/common/ac_linux_drm.h
+@@ -440,6 +440,9 @@
+ bool ac_drm_darwin_has_userptr(ac_drm_device *dev);
+ #endif
+ MESAPROC int ac_drm_bo_free(ac_drm_device *dev, ac_drm_bo bo) TAIL;
++/* True when `bo` is the wrapper of an EXISTING kext BO (the selector-23 canonical Shared BO): its map must keep
++ * read/write data permissions but never request AMDGPU_VM_PAGE_EXECUTABLE. Every other BO is unaffected. */
++MESAPROC bool ac_drm_bo_is_external(ac_drm_bo bo) TAIL;
+ MESAPROC int ac_drm_bo_cpu_map(ac_drm_device *dev, ac_drm_bo bo, void **cpu) TAIL;
+ MESAPROC int ac_drm_bo_cpu_unmap(ac_drm_device *dev, ac_drm_bo bo) TAIL;
+ MESAPROC int ac_drm_va_range_alloc(ac_drm_device *dev, enum amdgpu_gpu_va_range va_range_type,
+--- a/src/amd/common/darwin/ac_darwin_drm.c
++++ b/src/amd/common/darwin/ac_darwin_drm.c
+@@ -55,6 +55,12 @@
+    uint32_t meta_size;
+    uint8_t meta[ACD_METADATA_MAX];
+ };
++
++bool
++acd_bo_is_external(amdgpu_bo_handle bo)
++{
++   return bo && bo->external;
++}
+ 
+ /* Everything that belongs to the ONE native kext client of this process: the connection, the VA space
+  * (the kernel has one page-table tree per client), the BO table and the syncobj handle space.  Several
+--- a/src/amd/common/darwin/ac_darwin_drm.h
++++ b/src/amd/common/darwin/ac_darwin_drm.h
+@@ -60,6 +60,11 @@
+ int acd_bo_import(acd_device_handle dev, enum amdgpu_bo_handle_type type, uint32_t shared_handle,
+                   struct amdgpu_bo_import_result *result);
+ int acd_bo_free(acd_device_handle dev, amdgpu_bo_handle bo);
++/* True for the wrapper of an EXISTING kext BO nominated by the Metal plugin (the selector-23 canonical Shared
++ * BO): that BO is a shared data plane, so its GemVa mapping must never request AMDGPU_VM_PAGE_EXECUTABLE. Every
++ * other BO (ordinary allocation, Host BO, instruction BO, dma-buf import) keeps RADV's normal read/write/exec
++ * flags. */
++bool acd_bo_is_external(amdgpu_bo_handle bo);
+ int acd_bo_cpu_map(acd_device_handle dev, amdgpu_bo_handle bo, void **cpu);
+ int acd_bo_cpu_unmap(acd_device_handle dev, amdgpu_bo_handle bo);
+ int acd_create_bo_from_user_mem(acd_device_handle dev, void *cpu, uint64_t size,
+--- a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.c
++++ b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.c
+@@ -32,13 +32,19 @@
+ 
+ static int
+ radv_amdgpu_bo_va_op(struct radv_amdgpu_winsys *ws, uint32_t bo_handle, uint64_t offset, uint64_t size, uint64_t addr,
+-                     uint32_t bo_flags, uint64_t internal_flags, uint32_t ops)
++                     uint32_t bo_flags, uint64_t internal_flags, uint32_t ops, bool external)
+ {
+    uint64_t flags = internal_flags;
+    int r;
+ 
+    if (bo_handle) {
+-      flags = AMDGPU_VM_PAGE_READABLE | AMDGPU_VM_PAGE_EXECUTABLE;
++      /* A selector-23 Shared BO is data, not code: the kernel refuses an executable mapping of it (BoTable::
++       * mapShared -> Unsupported), and that refusal is correct. Request read (and write unless read-only) but
++       * never AMDGPU_VM_PAGE_EXECUTABLE for the nominated wrapper. Ordinary BOs -- allocations, Host BOs,
++       * instruction BOs, dma-buf imports -- keep the full read/write/exec flags. */
++      flags = AMDGPU_VM_PAGE_READABLE;
++      if (!external)
++         flags |= AMDGPU_VM_PAGE_EXECUTABLE;
+ 
+       if ((bo_flags & RADEON_FLAG_GL2_BYPASS) && ws->info.gfx_level >= GFX9)
+          flags |= AMDGPU_VM_MTYPE_UC;
+@@ -159,7 +165,8 @@
+       int r;
+ 
+       r = radv_amdgpu_bo_va_op(ws, radv_amdgpu_winsys_bo(ws->null_prt_bug.bo)->bo_handle, 0, chunk_size,
+-                               low_va + bo_offset + offset, 0, 0, ops);
++                               low_va + bo_offset + offset, 0, 0, ops,
++                               radv_amdgpu_winsys_bo(ws->null_prt_bug.bo)->external);
+       if (r)
+          return r;
+ 
+@@ -175,7 +182,7 @@
+ {
+    int r;
+ 
+-   r = radv_amdgpu_bo_va_op(ws, 0, 0, size, bo->base.va, 0, AMDGPU_VM_PAGE_PRT, AMDGPU_VA_OP_MAP);
++   r = radv_amdgpu_bo_va_op(ws, 0, 0, size, bo->base.va, 0, AMDGPU_VM_PAGE_PRT, AMDGPU_VA_OP_MAP, false);
+    if (r)
+       return r;
+ 
+@@ -194,7 +201,7 @@
+ {
+    int r;
+ 
+-   r = radv_amdgpu_bo_va_op(ws, 0, 0, bo->base.size, bo->base.va, 0, 0, AMDGPU_VA_OP_CLEAR);
++   r = radv_amdgpu_bo_va_op(ws, 0, 0, bo->base.size, bo->base.va, 0, 0, AMDGPU_VA_OP_CLEAR, false);
+    if (r)
+       return r;
+ 
+@@ -202,7 +209,7 @@
+       /* Clear the "LOW" address space mapping when it's released. */
+       const uint64_t low_va = radv_amdgpu_virtual_bo_get_low_addr(ws, bo);
+ 
+-      r = radv_amdgpu_bo_va_op(ws, 0, 0, bo->base.size, low_va, 0, 0, AMDGPU_VA_OP_CLEAR);
++      r = radv_amdgpu_bo_va_op(ws, 0, 0, bo->base.size, low_va, 0, 0, AMDGPU_VA_OP_CLEAR, false);
+    }
+ 
+    return r;
+@@ -215,7 +222,7 @@
+    int r;
+ 
+    r = radv_amdgpu_bo_va_op(ws, bo->bo_handle, bo_offset, size, parent->base.va + offset,
+-                            bo->flags & RADEON_FLAG_GL2_BYPASS, 0, AMDGPU_VA_OP_REPLACE);
++                            bo->flags & RADEON_FLAG_GL2_BYPASS, 0, AMDGPU_VA_OP_REPLACE, bo->external);
+    if (r)
+       return r;
+ 
+@@ -224,7 +231,7 @@
+       const uint64_t low_va = radv_amdgpu_virtual_bo_get_low_addr(ws, parent);
+ 
+       r = radv_amdgpu_bo_va_op(ws, bo->bo_handle, bo_offset, size, low_va + offset, bo->flags & RADEON_FLAG_GL2_BYPASS,
+-                               0, AMDGPU_VA_OP_REPLACE);
++                               0, AMDGPU_VA_OP_REPLACE, bo->external);
+       if (r)
+          return r;
+    }
+@@ -239,7 +246,8 @@
+ {
+    int r;
+ 
+-   r = radv_amdgpu_bo_va_op(ws, 0, 0, size, parent->base.va + offset, 0, AMDGPU_VM_PAGE_PRT, AMDGPU_VA_OP_REPLACE);
++   r = radv_amdgpu_bo_va_op(ws, 0, 0, size, parent->base.va + offset, 0, AMDGPU_VM_PAGE_PRT, AMDGPU_VA_OP_REPLACE,
++                            false);
+    if (r)
+       return r;
+ 
+@@ -389,7 +397,7 @@
+       radv_amdgpu_global_bo_list_del(ws, bo);
+ 
+    const uint64_t va_size = radv_amdgpu_bo_va_size(bo->base.size, bo->flags);
+-   radv_amdgpu_bo_va_op(ws, bo->bo_handle, 0, va_size, bo->base.va, 0, 0, AMDGPU_VA_OP_UNMAP);
++   radv_amdgpu_bo_va_op(ws, bo->bo_handle, 0, va_size, bo->base.va, 0, 0, AMDGPU_VA_OP_UNMAP, bo->external);
+    ac_drm_bo_free(ws->dev, bo->bo);
+ 
+    if (bo->base.initial_domain & RADEON_DOMAIN_VRAM) {
+@@ -645,7 +653,7 @@
+    r = ac_drm_bo_export(ws->dev, buf_handle, amdgpu_bo_handle_type_kms, &kms_handle);
+    assert(!r);
+ 
+-   r = radv_amdgpu_bo_va_op(ws, kms_handle, 0, size, va, flags, 0, AMDGPU_VA_OP_MAP);
++   r = radv_amdgpu_bo_va_op(ws, kms_handle, 0, size, va, flags, 0, AMDGPU_VA_OP_MAP, false);
+    if (r) {
+       result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+       goto error_va_map;
+@@ -654,7 +662,7 @@
+    if (flags & RADEON_FLAG_VM_PAD_1PAGE) {
+       /* Map the first page of the same BO as read-only after the BO itself. */
+       r = radv_amdgpu_bo_va_op(ws, kms_handle, 0, 4096, va + align64(size, 4096), flags | RADEON_FLAG_READ_ONLY, 0,
+-                               AMDGPU_VA_OP_MAP);
++                               AMDGPU_VA_OP_MAP, false);
+       if (r) {
+          result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+          goto error_va_map;
+@@ -847,7 +855,11 @@
+    ASSERTED int r = ac_drm_bo_export(ws->dev, buf_handle, amdgpu_bo_handle_type_kms, &kms_handle);
+    assert(!r);
+ 
+-   if (radv_amdgpu_bo_va_op(ws, kms_handle, 0, size, va, 0, 0, AMDGPU_VA_OP_MAP)) {
++   /* A nominated selector-23 Shared BO wraps the kext BO EXPORT already authorized. Map it read/write but never
++    * executable; every other host import stays an ordinary Host BO and keeps the normal exec permission. */
++   const bool external = ac_drm_bo_is_external(buf_handle);
++
++   if (radv_amdgpu_bo_va_op(ws, kms_handle, 0, size, va, 0, 0, AMDGPU_VA_OP_MAP, external)) {
+       result = VK_ERROR_UNKNOWN;
+       goto error_va_map;
+    }
+@@ -858,6 +870,7 @@
+    bo->base.size = size;
+    bo->bo = buf_handle;
+    bo->bo_handle = kms_handle;
++   bo->external = external;
+    bo->base.initial_domain = RADEON_DOMAIN_GTT;
+    bo->base.use_global_list = false;
+    bo->priority = priority;
+@@ -934,7 +947,7 @@
+       goto error_query;
+    }
+ 
+-   r = radv_amdgpu_bo_va_op(ws, kms_handle, 0, result.alloc_size, va, 0, 0, AMDGPU_VA_OP_MAP);
++   r = radv_amdgpu_bo_va_op(ws, kms_handle, 0, result.alloc_size, va, 0, 0, AMDGPU_VA_OP_MAP, false);
+    if (r) {
+       vk_result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+       goto error_va_map;
+--- a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.h
++++ b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.h
+@@ -37,6 +37,12 @@
+    void *cpu_map;
+ 
+    bool emulate_sparse_residency;
++
++   /* This BO wraps an EXISTING kext BO nominated by the Metal plugin (selector-23 canonical Shared BO). A shared
++    * data plane may be read and written, but the kernel refuses to map it executable, so every GemVa operation
++    * on this BO omits AMDGPU_VM_PAGE_EXECUTABLE. Ordinary allocations, Host BOs, instruction BOs and dma-buf
++    * imports keep the normal flags. */
++   bool external;
+ };
+ 
+ static inline struct radv_amdgpu_winsys_bo *

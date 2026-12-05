@@ -32,6 +32,7 @@ SOURCE_FILES = [
     "src/uapi/phx_surf_share_c.cpp",
     "src/uapi/phx_surf_share_client.h",
     "src/uapi/phx_surf_share_client.cpp",
+    "src/uapi/phx_surf_span.h",
     "src/phxbringup/PhxNativeABI.h",
     "src/amd/phx_topology.h",
     "tests/test_phx_surface_accept.py",
@@ -255,7 +256,7 @@ def build():
             "compiler_version": run([CXX, "--version"]).splitlines()[0],
             "os": run(["sw_vers", "-productVersion"]).strip(),
             "sources": sources,
-            "reproduce": "python3 -B tools/surface_accept_package.py --rebuild-check",
+            "reproduce": f"python3 -B tools/surface_accept_package.py --package {WORK} --rebuild-check",
         },
         "self_check": {"ran": True, "ok": True, "summary": summary},
         "phase1": {
@@ -392,7 +393,11 @@ def main():
     ap.add_argument("--build", action="store_true")
     ap.add_argument("--verify-only", action="store_true")
     ap.add_argument("--rebuild-check", action="store_true")
+    ap.add_argument("--package", help="package directory (default build/surface-accept)")
     args = ap.parse_args()
+    global WORK
+    if args.package:
+        WORK = Path(args.package).expanduser().resolve()
     if args.build:
         return build()
     if args.verify_only:

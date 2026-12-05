@@ -4,7 +4,9 @@ import hashlib
 
 
 INPUTS = {
-    "NVMTLDevice.m": "15de73818625aa6f5f4b826f39ec6959ca11a24094dc16c27e650d1c179aa0b5",
+    # re-pinned after the selector-23 export/import span helper (src/uapi/phx_surf_span.h) replaced the inline
+    # pitch*height length; the DCN attachment anchors below are unchanged.
+    "NVMTLDevice.m": "d94d8c848b621f4c6b9dab77db3dd7d6c983697579683570e50eb7d38cd384f7",
     "NVMTLObjects.m": "0456902b2e085ac51aaf93e2ad04a66f965236c47e5a5832226d86a22c78e867",
     "NVMTLEventSync.m": "68c6cd55d5a8199c8499d46aabe5aae5c475ba5b787b475fc0f0d2aee9814430",
     "nvmtl_vk.c": "9fd039b9f940083411db82ebbbf31fa7fe9dda074f84af5e1b812b637e3ace80",

@@ -82,6 +82,7 @@
 #include <vector>
 
 #include "../src/uapi/phx_surf_share_c.h"
+#include "../src/uapi/phx_surf_span.h"
 
 namespace {
 
@@ -411,14 +412,23 @@ int consumer_child(int name_fd, int ctl_fd, int ack_fd, uint64_t cookie, int liv
             } else {
                 uint32_t pitch = 0, status = 0;
                 uint64_t length = 0;
+                // The kernel stores and returns the exported LENGTH, which is the whole page-aligned allocation
+                // span (see phx_surf_span.h), not merely the pixel-visible end. Compute the same span here and
+                // require both the layout and the span; the pixel reads below still cover only every visible row.
+                const uint64_t visible = (uint64_t)IOSurfaceGetBytesPerRow(s) * IOSurfaceGetHeight(s);
+                uint64_t wantLen = 0;
+                const int spanOk = phx_surface_export_span(visible, IOSurfaceGetAllocSize(s),
+                                                           (uint64_t)getpagesize(), &wantLen);
                 const int r = phx_ss_import(c, sid, 0, cookie, PHX_SS_C_PERM_READ, &imp, &pitch, &length,
                                             &status);
-                const bool imported = (r == PHX_SS_C_OK && imp != 0 && status == 0 &&
-                                       pitch == IOSurfaceGetBytesPerRow(s) &&
-                                       length == (uint64_t)IOSurfaceGetBytesPerRow(s) * IOSurfaceGetHeight(s));
-                check(imported, "consumer IMPORT receives the same plane/layout the producer EXPORTed");
-                if (!imported) printf("         IMPORT result=%d status=%u bo=%u pitch=%u len=%llu\n", r, status,
-                                      imp, pitch, (unsigned long long)length);
+                const bool imported = (r == PHX_SS_C_OK && imp != 0 && status == 0 && spanOk == 0 &&
+                                       pitch == IOSurfaceGetBytesPerRow(s) && length == wantLen &&
+                                       wantLen >= visible);
+                check(imported, "consumer IMPORT receives the same plane/layout and page span the producer EXPORTed");
+                printf("         visible=%llu export_span=%llu import_len=%llu\n", (unsigned long long)visible,
+                       (unsigned long long)wantLen, (unsigned long long)length);
+                if (!imported) printf("         IMPORT result=%d status=%u bo=%u pitch=%u len=%llu span_ok=%d\n", r,
+                                      status, imp, pitch, (unsigned long long)length, spanOk);
 
                 // Same real surface id, a foreign cookie: the kernel must refuse StaleHandle. I/O or gate-off is
                 // not an authorization refusal, so it does not count.
@@ -690,10 +700,27 @@ int run_live(const char *self, uint32_t w, uint32_t h) {
             return summary_exit(false);
         }
 
+        // The visible rows end at pitch*h, but the selector window must be page aligned and inside the surface's
+        // page-rounded descriptor. phx_surface_export_span() is the same rule NVMTLDriver uses for this surface, so
+        // the probe cannot export a length the production pair would import differently. The pixel checks below
+        // remain pitch/bounds aware and read only the visible rows, which the span must contain.
+        const uint64_t visible = (uint64_t)pitch * h;
+        uint64_t exportLen = 0;
+        const int spanOk = phx_surface_export_span(visible, (uint64_t)alloc, (uint64_t)getpagesize(), &exportLen);
+        check(spanOk == 0 && exportLen % (uint64_t)getpagesize() == 0 && exportLen >= visible,
+              "EXPORT names the page-aligned allocation span and every visible row fits inside it");
+        printf("  visible rows=%llu B  export span=%llu B  page=%d\n", (unsigned long long)visible,
+               (unsigned long long)exportLen, getpagesize());
+        if (spanOk != 0) {
+            phx_ss_close(pc);
+            CFRelease(surf);
+            return summary_exit(false);
+        }
+
         uint64_t ckNeg = 0;
         uint32_t boNeg = 0, stNeg = 0;
         const int rn = phx_ss_export(pc, sid, 0, kSsFmtBgra8, w + 1, h, pitch, 0,
-                                     (uint64_t)pitch * h, PHX_SS_C_PERM_READ | PHX_SS_C_PERM_WRITE,
+                                     exportLen, PHX_SS_C_PERM_READ | PHX_SS_C_PERM_WRITE,
                                      &ckNeg, &boNeg, &stNeg);
         check(refused_bad_geometry(rn, stNeg),
               "EXPORT with mismatched geometry is refused BadArgument (not I/O/gate)");
@@ -704,7 +731,7 @@ int run_live(const char *self, uint32_t w, uint32_t h) {
 
         uint32_t status = 0;
         const int r = phx_ss_export(pc, sid, 0, kSsFmtBgra8, w, h, pitch, 0,
-                                    (uint64_t)pitch * h, PHX_SS_C_PERM_READ | PHX_SS_C_PERM_WRITE,
+                                    exportLen, PHX_SS_C_PERM_READ | PHX_SS_C_PERM_WRITE,
                                     &cookie, &bo, &status);
         exported = (r == PHX_SS_C_OK && cookie != 0 && bo != 0 && status == 0);
         check(exported, "producer EXPORT binds the canonical backing");
@@ -914,6 +941,26 @@ int self_check_logic() {
           "geometry-negative accepts BadArgument");
     check(!refused_bad_geometry(PHX_SS_C_IO_ERROR, kPhxStatusBadArgument),
           "geometry-negative rejects an I/O failure");
+
+    // The export/import span is the page-aligned allocation, not the unaligned visible end. These are the exact
+    // live geometries: 641x361 has pitch 2624 and alloc 947264 (not page aligned), 640x360 has 921600 (aligned).
+    uint64_t span = 0;
+    check(phx_surface_export_span(2624ull * 361ull, 947264ull, 4096, &span) == 0 && span == 950272ull,
+          "export span: default 641x361 rounds the 947264 B allocation up to a 4 KiB page span (950272)");
+    check(phx_surface_export_span(2560ull * 360ull, 921600ull, 4096, &span) == 0 && span == 921600ull,
+          "export span: 640x360 stays the page-aligned 921600 B allocation");
+    check(phx_surface_export_span(2624ull * 361ull, 947264ull, 16384, &span) == 0 && span == 950272ull &&
+          span % 16384 == 0,
+          "export span: a 16 KiB import alignment still yields a covering aligned span");
+    check(phx_surface_export_span(4097ull, 4096ull, 4096, &span) != 0,
+          "export span refuses visible rows that do not fit the aligned allocation");
+    check(phx_surface_export_span(2560ull * 360ull, 0, 4096, &span) != 0,
+          "export span refuses an empty allocation");
+    check(phx_surface_export_span(2560ull * 360ull, 921600ull, 0, &span) != 0 &&
+          phx_surface_export_span(2560ull * 360ull, 921600ull, 3000, &span) != 0,
+          "export span refuses a zero or non-power-of-two alignment");
+    check(phx_surface_export_span(UINT64_MAX, UINT64_MAX, 4096, &span) != 0,
+          "export span refuses an alignment round-up that overflows");
 
     return gFail ? 1 : 0;
 }
