@@ -15,13 +15,18 @@ the packaged content exactly).
         [--vulkan-headers ~/gpu/Vulkan-Headers/include]
     python3 -B tools/surface_pair_package.py --verify-only
 
-The package is build/surface-pair/. Nothing is installed, loaded, rebooted or
-written outside build/; the emitted stage/recover scripts are NOT run here.
+The package is build/surface-pair/; pass --package to freeze or verify a
+candidate beside the existing sealed packages instead of replacing it. A new
+candidate pair also needs --candidate-commit, --candidate-nvmtl-sha,
+--candidate-mesa-sha, optionally --extra-repo-patch, and a row in
+KNOWN_CANDIDATE_PINS so --verify-only can anchor that package's pins.
+Nothing is installed, loaded, rebooted or written outside build/; the emitted
+stage/recover scripts are NOT run here.
 
-Pairs frozen:
-  candidate  1d66df7  NVMTL adea6fe9...  Mesa 28d588c8...  (baseline + 1..19 + 0008 + 0009 + 0010)
-  rollback   e826c41  NVMTL 0daad8d0...  Mesa 2cb548dd...  (baseline + 1..19 + 0008 + 0009)
-  previous   973673e  NVMTL 4b537075...  Mesa 99371297...  (baseline + 1..19 + 0008)
+Sealed candidate rows (see KNOWN_CANDIDATE_PINS):
+  4dfbbc5  NVMTL 280339c0...  Mesa 28d588c8...  (baseline + 1..19 + 0008 + 0009 + 0010)
+  64d5a34  NVMTL d229ba6c...  Mesa bdf08e51...  (above + 0011 non-exec Shared map)
+  1d66df7  NVMTL adea6fe9...  Mesa 28d588c8...  (the pre-4dfbbc5 pair)
 
 The rollback pair is the exact predecessor of the candidate. The "previous
 offline baseline" is the older provider-only pair the earlier receipt mixed up
@@ -52,6 +57,9 @@ KNOWN_CANDIDATE_PINS = {
     "4dfbbc5f764af5e054178ca6b9deeb19995c920d":
         ("280339c002b5e454c41e28792b3ea6a7b40f4c23f57b43086d1d95be90769648",
          "28d588c88dbe2d4fdc4015229274340c4ebb975b104dfc3a27ea6d91634afaa1"),
+    "64d5a34e4fcde3d2f72244062aed897d45629615":
+        ("d229ba6c74dc5f8f42c6db6d89707f5923df1f5108b61c48919cf4dcd0129877",
+         "bdf08e515be98f0c29d6de6780e410ec3939cb0441ef0894fcf4fb5576dd7b51"),
 }
 
 # Kernel companions that carry the two switches this trial documents.  They are
