@@ -505,7 +505,12 @@ same-connection/writable-Shared-BO/ticket proof: `recentTicket` proves the conne
 `holdsSharedSurface(ShareWrite)` proves the writable grant, and `sharedWriteBinding` proves the ticket was
 submitted while that backing was mapped in the client's VMID. With `RADV_DARWIN_TRACE=1`, a selector-5
 success supports the map; only a Mesa build with `0012` can attribute its handle/flags, so do not present
-the generic line as exact GEM_VA evidence. Default 641x361: the probe now reports
+the generic line as exact GEM_VA evidence. To make the exact ARM ACK / READY / COMPOSITE values visible in
+the log, the follow-up userspace build should add one capped success line in
+`nvmtl_surf_share_publish_locked` (it already holds `acked`, `state`, `compState`, the connection and the
+epoch; `nvlog` writes only when `NVMTL_LOG_PATH` is set). This kernel/probe seal deliberately does not
+rebuild NVMTL; the kernel's ARM reply and the production fence reaching `Composited` are the acceptance
+proof, and that log line belongs to the next userspace reseal. Default 641x361: the probe now reports
 `bytesPerElement=4`, but a 2624-byte row may still be refused by the DRM-linear path and fall back to a
 private copied image; whether the default geometry reaches the GPU path remains a live question. Close
 the gate and restore the kernel `6fe41923` / `74942C6A` plus the `64d5a34` userspace pair afterwards;
