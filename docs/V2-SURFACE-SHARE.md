@@ -141,8 +141,12 @@ valid until released, and a revoked entry refuses Presented.
   comes from `SurfaceRetire::result(seq, generation)` — the scheduler's own
   Ok/Busy/Faulted/StaleHandle for *that* ticket — never from a retirement
   watermark. A ticket from before a reset is refused; a ticket the scheduler
-  lost under a moved watermark is Faulted, not Ready. `Scheduler::resultLockFree`
-  answers without `gpuLock`, because the fence holds a RANK_NONE lock.
+  lost under a moved watermark is Faulted, not Ready. Generation 0 is not
+  special: `Scheduler::init` starts there and a boot with no soft reset hands
+  out real generation-0 tickets, so ARM accepts them while the live generation
+  is still 0 and refuses them (StaleHandle) after the first reset bumps it.
+  `Scheduler::resultLockFree` answers without `gpuLock`, because the fence
+  holds a RANK_NONE lock.
 - **Ticket provenance.** ARM accepts only a ticket this connection actually
   submitted (`IOAccelPhxNativeClient` records the last eight successful
   `Scheduler::submit` tickets). The CPU-simulated submit path records none, so

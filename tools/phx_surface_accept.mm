@@ -22,7 +22,10 @@
 //  pass: selector-23 ARM/READY/COMPOSITE. ARM must name a sequence the SAME N48N connection actually submitted
 //  (IOAccelPhxNativeClient::recentTicket). A Metal command-buffer completion is not an N48N scheduler submit, and
 //  this standalone process does not perform a RADV submit, so ARM is expected to be refused and the fence leg is
-//  SKIP. Nothing here can make that leg pass from CPU or Metal bytes.
+//  SKIP. Nothing here can make that leg pass from CPU or Metal bytes. Nor does a successfully created Metal
+//  texture prove the texture path is zero-copy: the driver may serve an IOSurface whose row pitch the DRM-linear
+//  path refuses (the default 641x361) from a PRIVATE image with GPU copies. This workload proves the Metal bytes
+//  and the selector-23 authorization, and says so; it never counts a private-image copy as zero-copy.
 //
 //  Exit codes:
 //      0   every attempted check passed AND the selector-23 fence (ARM/READY/COMPOSITE) was established
@@ -243,18 +246,23 @@ IOSurfaceRef make_surface(uint32_t w, uint32_t h, uint32_t *pitchOut, size_t *al
     if (!dict) return NULL;
     int iw = (int)w, ih = (int)h, ipitch = (int)row;
     int64_t ialloc = (int64_t)(row * h);
+    int ibpe = 4;                    // BGRA8: one 32-bit pixel. Without this IOSurface reports bytesPerElement 1,
+                                     // and a driver private-image fallback (the 641x361 non-linear row pitch
+                                     // case) reads that as a 1-byte element and refuses to sync the surface.
     uint32_t fourcc = 0x42475241u;   // 'BGRA'
     CFNumberRef nw = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &iw);
     CFNumberRef nh = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &ih);
     CFNumberRef np = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &ipitch);
     CFNumberRef nb = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt64Type, &ialloc);
+    CFNumberRef ne = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &ibpe);
     CFNumberRef nf = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &fourcc);
     CFDictionarySetValue(dict, kIOSurfaceWidth, nw);
     CFDictionarySetValue(dict, kIOSurfaceHeight, nh);
+    CFDictionarySetValue(dict, kIOSurfaceBytesPerElement, ne);
     CFDictionarySetValue(dict, kIOSurfaceBytesPerRow, np);
     CFDictionarySetValue(dict, kIOSurfaceAllocSize, nb);
     CFDictionarySetValue(dict, kIOSurfacePixelFormat, nf);
-    CFRelease(nw); CFRelease(nh); CFRelease(np); CFRelease(nb); CFRelease(nf);
+    CFRelease(nw); CFRelease(nh); CFRelease(np); CFRelease(nb); CFRelease(ne); CFRelease(nf);
 
     IOSurfaceRef s = IOSurfaceCreate(dict);
     CFRelease(dict);
@@ -684,6 +692,8 @@ int run_live(const char *self, uint32_t w, uint32_t h) {
         IOSurfaceRef surf = make_surface(w, h, &pitch, &alloc);
         check(surf != NULL, "producer creates a real IOSurface with the target geometry");
         if (!surf) return summary_exit(false);
+        check(IOSurfaceGetBytesPerElement(surf) == 4,
+              "BGRA surface reports bytesPerElement=4, so a private-image fallback reads the real element size");
         const uint32_t sid = (uint32_t)IOSurfaceGetID(surf);
         printf("  producer pid %d surface id=%u %ux%u pitch=%u alloc=%zu sentinel=0x%08x\n",
                (int)getpid(), sid, w, h, pitch, alloc, kSentinel);
@@ -808,8 +818,15 @@ int run_live(const char *self, uint32_t w, uint32_t h) {
             texture = [dev newTextureWithDescriptor:td iosurface:surf plane:0];
             queue = [dev newCommandQueue];
         }
-        check(texture != nil, "Metal texture over the IOSurface plane 0 (no copy)");
+        check(texture != nil,
+              "Metal texture created over the IOSurface plane 0 (texture creation only; not a zero-copy claim)");
         check(queue != nil, "Metal command queue");
+        // The Metal API does not say whether the driver imported the IOSurface pages or fell back to a private
+        // image with copies. In particular, a row pitch the DRM-linear path refuses (641x361) falls back to a
+        // private texture; that path is a copy. This workload proves the GPU bytes and the selector-23
+        // authorization, never that the texture path is zero-copy.
+        printf("  texture path: Metal texture over plane 0; a driver private-image fallback is a copy and this leg "
+               "does not claim zero-copy\n");
 
         // Generation 1: the GPU clears red, then the port is sent. If this generation does not complete within its
         // bound, the surface is withheld: no port is sent and the consumer (our own child) is killed and reaped.
@@ -976,6 +993,8 @@ int self_check_plumbing(const char *self) {
         IOSurfaceRef surf = make_surface(w, h, &pitch, &alloc);
         check(surf != NULL, "plumbing: created a CPU fixture IOSurface");
         if (!surf) return 1;
+        check(IOSurfaceGetBytesPerElement(surf) == 4,
+              "plumbing: the BGRA fixture declares bytesPerElement=4, not the default 1");
         printf("  fixture surface id=%u %ux%u pitch=%u alloc=%zu\n", IOSurfaceGetID(surf), w, h, pitch, alloc);
 
         fill_surface_cpu(surf, kPatterns[0].rgba);

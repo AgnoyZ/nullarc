@@ -23,8 +23,10 @@
 //     retired() and still never have executed, and an older writer's late completion must never touch a newer
 //     writer's version. Faulted/unknown tickets are never Ready;
 //   * arm binds the version to the producer's submit ticket AND to the registry backing generation (the
-//     SharedRef) the frame was produced into; a ticket from before a reset, from another generation, or a
-//     backing that changed is refused;
+//     SharedRef) the frame was produced into; a ticket from another generation, a ticket minted before a reset,
+//     or a backing that changed is refused. Generation 0 is not special: Scheduler::init() starts there and a
+//     boot with no soft reset hands out real generation-0 tickets, so arm accepts it while the live generation
+//     is still 0 and refuses it (StaleHandle) once a reset has moved the live generation;
 //   * a queue-full arm is refused (Busy) rather than evicting a live version; the consumer keeps the last
 //     Ready/Presented frame;
 //   * a timeout/cancel fails the version (never reports it ready) and the previous Ready/Presented version is
@@ -109,10 +111,11 @@ public:
 
     // Arm a produced version. `seq`/`ticketGeneration` are the producer's REAL scheduler ticket (the shell has
     // already proved the ticket belongs to the calling connection); `backingRef` is the SurfaceShare entry
-    // generation (SharedRef.raw) the frame was written into. A ticket from another generation, a ticket the
-    // scheduler reports Faulted/unknown, or backingRef == 0 is refused; a version the scheduler already reports
-    // Ok starts Ready. An exact duplicate arm is idempotent; a seq older than one already armed for this key is
-    // StaleHandle; a bounded full table is Busy.
+    // generation (SharedRef.raw) the frame was written into. The ticket generation must equal the live scheduler
+    // generation, so generation 0 arms while the scheduler is in its startup generation and a pre-reset ticket is
+    // refused after the first soft reset. A ticket the scheduler reports Faulted/unknown, or backingRef == 0, is
+    // refused; a version the scheduler already reports Ok starts Ready. An exact duplicate arm is idempotent; a
+    // seq older than one already armed for this key is StaleHandle; a bounded full table is Busy.
     Status arm(uint32_t surfaceID, uint32_t plane, uint64_t seq, uint32_t producerId, uint32_t backingRef,
                uint32_t ticketGeneration, uint64_t nowNs);
 

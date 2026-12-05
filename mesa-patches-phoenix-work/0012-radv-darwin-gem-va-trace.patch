@@ -1,0 +1,41 @@
+Selector-23 acceptance trace: make the existing RADV_DARWIN_TRACE line name the GemVa arguments.
+
+The 64d5a34 live trial recorded "trace sel 5 nsin 0 stin 64 -> IOReturn 0x00000000", which proves a selector-5
+call succeeded but not which BO, operation, flags or VA it mapped. With the kernel generation-0 ARM fix the next
+live run should capture the exact production GEM_VA success (same N48N connection, canonical Shared BO, read/write
+permissions) instead of inferring it from the absence of a flags=0xe refusal.
+
+This is the narrow record the task allows: it extends the EXISTING opt-in trace (RADV_DARWIN_TRACE=1, stderr only)
+for selector 5 only, and changes no ABI, authorization, default log, or presentation path. It is recorded for the
+next Mesa build; the Mesa binary paired with the kernel fix is reused unchanged because the kernel's own ARM
+success already proves the same-connection writable Shared BO binding (recentTicket + holdsSharedSurface(ShareWrite)
++ sharedWriteBinding under the exact ticket). With this patch, the next Mesa rebuild can also show handle/flags/VA.
+
+Applies after 0008..0011 with patch -p1; verified to apply cleanly to the candidate kext source.
+--- a/src/amd/common/darwin/ac_darwin_kext.c
++++ b/src/amd/common/darwin/ac_darwin_kext.c
+@@ -232,9 +232,21 @@
+ {
+    int kr = k->ops.call(k->ctx, sel, sin, nsin, stin, stinsz, sout, nsout, stout, stoutsz);
+    const int r = acd_kr_to_errno(sel, kr);
+-   if (trace_enabled())
+-      fprintf(stderr, "radv-darwin: trace sel %u nsin %u stin %zu -> IOReturn 0x%08x errno %d\n", sel, nsin, stinsz,
+-              (unsigned)kr, r);
++   if (trace_enabled()) {
++      /* Selector 5 (GemVa) needs its arguments in the trace: the generic line proves only that SOME map
++       * succeeded, not which BO, flags and VA the later submission binds to. Still opt-in
++       * (RADV_DARWIN_TRACE=1) and stderr only: no ABI, authorization, default log or presentation change. */
++      if (sel == ACD_SEL_GEM_VA && stin && stinsz == sizeof(struct n48n_gem_va)) {
++         const struct n48n_gem_va *va = (const struct n48n_gem_va *)stin;
++         fprintf(stderr, "radv-darwin: trace sel %u gem_va handle %u op %u flags 0x%x va 0x%llx off 0x%llx "
++                 "size 0x%llx -> IOReturn 0x%08x errno %d\n", sel, va->handle, va->operation, va->flags,
++                 (unsigned long long)va->va_address, (unsigned long long)va->offset_in_bo,
++                 (unsigned long long)va->map_size, (unsigned)kr, r);
++      } else {
++         fprintf(stderr, "radv-darwin: trace sel %u nsin %u stin %zu -> IOReturn 0x%08x errno %d\n", sel, nsin,
++                 stinsz, (unsigned)kr, r);
++      }
++   }
+    return r;
+ }
+ 
