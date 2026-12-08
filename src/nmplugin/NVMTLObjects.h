@@ -32,6 +32,11 @@ static inline void nvmtl_buf_settle(NVMTLBuffer *b) {
     while (__atomic_load_n(&b->_zshadow, __ATOMIC_ACQUIRE) == 2) sched_yield();
 }
 static inline void *nvmtl_buf_cpu(NVMTLBuffer *b) { nvmtl_buf_settle(b); return b->_shadow.map ? b->_shadow.map : b->_b.map; }
+// One retired backing: the previous root image + host buffer (+ any view handles rebuilt away from them), kept
+// alive until the root texture itself dies. An in-flight command buffer that retained the root may still hold the
+// old VkImage/VkImageView handles; freeing them here (instead of at the swap) is what makes the lazy in-place
+// backing upgrade safe for those command buffers.
+@interface NVMTLRetiredBacking : NSObject { @public nvk_image _img; nvk_buffer _buf; void *_view; void *_swzView; } @end
 @interface NVMTLTexture : NSObject <MTLTexture> {
   @public nvk_image _i; nvk_queue *_q; IOSurfaceRef _surf; MTLPixelFormat _fmt; NSUInteger _plane;
   NVMTLHeap *_heap; NSUInteger _heapOffset;
@@ -46,6 +51,11 @@ static inline void *nvmtl_buf_cpu(NVMTLBuffer *b) { nvmtl_buf_settle(b); return 
   uint32_t _baseSlice, _baseLevel;
   uint32_t _surfSeed, _surfGen; BOOL _surfSynced, _surfOwned;
   uint32_t _ssGeneration;   /* selector-23 registry generation of the last committed write to this backing */
+  uint64_t _ssBindEpoch;    /* registration epoch whose upgrade installed the live grant (last SUCCESS, 0 = none) */
+  uint64_t _ssAttemptEpoch; /* registration epoch of the last failed upgrade attempt (one-retry-per-epoch gate) */
+  uint64_t _iGen;           /* bumped when the root backing image is swapped in place; views track it via _viewGen */
+  uint64_t _viewGen;        /* root _iGen this view's handles were built against (views/aliases only) */
+  NSMutableArray *_retiredBackings;   /* NVMTLRetiredBacking objects freed when this root dies (zero UAF for in-flight CBs) */
   nvk_buffer _vramBuf; BOOL _vramOn;
   nvk_buffer _hostBuf; BOOL _hostOn;   // the image lies on the IOSurface's own pages (nvmtl_surface_image_create)
   BOOL _hostCopy; size_t _hostRow;     // or a private image the GPU copies to and from those pages (_hostBuf, rows _hostRow apart)
@@ -61,6 +71,11 @@ static inline void *nvmtl_buf_cpu(NVMTLBuffer *b) { nvmtl_buf_settle(b); return 
 - (BOOL)nvmtlSurfaceOut;
 - (BOOL)nvmtlSurfaceOutDirtied:(BOOL)dirtied;
 @end
+// The lazy epoch-change backing upgrade for long-lived wrappers. Called before any use of the root's image or
+// views: once per registration epoch it re-imports a pre-grant host-backed root in place (swapping _i/_hostBuf,
+// retiring the old backing) and resyncs every view whose handles predate the new image. A no-op unless the share
+// gate is open, the epoch moved and the root still has no selector-23 generation.
+void nvmtl_surface_ensure_shared(NVMTLTexture *t);
 @interface NVMTLFunction : NSObject <MTLFunction> { @public NSData *_spirv; NSString *_fname; NSString *_stage; NSString *_air; NSDictionary *_fc; NSArray *_embedded; unsigned char _bcHash[32]; BOOL _bcHashed;
   NSDictionary *_refl; NSDictionary *_airNames; NSArray *_arguments;
   id _lib; id _fcv; NSString *_specName; BOOL _needsLink; } @end
@@ -251,6 +266,12 @@ id<MTLCounterSet> nvmtl_timestamp_counter_set(void);
   uint64_t _lastUse;
   int _lruReg, _wantOn;
   uint64_t _useEp;
+  // the device cache coordinates this wrapper was made under (weak: the cache owns lifetime; the strong pin is
+  // the device's keep dictionary). nvmtl_surface_ensure_shared re-registers the root there after an in-place
+  // upgrade so the next newTextureWithDescriptor hits the upgraded backing instead of fighting for the grant.
+  __weak id _surfCacheDev;
+  __weak NSMapTable *_surfCache;
+  NSString *_surfKey;
 } @end
 void nvmtl_texture_desc_swizzle(NVMTLTexture *t, MTLTextureDescriptor *d);
 #include <os/lock.h>

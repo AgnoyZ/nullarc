@@ -5,6 +5,7 @@
  */
 
 #import "nvmtl_surface_key.h"
+#import <os/log.h>
 
 @interface NVMTLQueueReservation : NSObject { @public __weak NVMTLCommandBuffer *buffer; } @end
 @implementation NVMTLQueueReservation @end
@@ -48,6 +49,10 @@ static int nvmtl_gsub_finish(NVMTLSubmissionPart *part) {
 // A texture that has no selector-23 binding keeps _ssGeneration == 0 and no frame target is recorded.
 static void nvmtl_ss_mark_generation(NVMTLTexture *t) {
     if (!t) return;
+    // The lazy epoch upgrade must run BEFORE the snapshot: WindowServer's boot-time swapchain wrappers never
+    // see newTextureWithDescriptor again, so this is their last chance to become a publishable target before
+    // this part is sealed (and a no-share-target row is what it would otherwise report).
+    nvmtl_surface_ensure_shared(t);
     NVMTLTexture *r = t->_parent ?: t;
     /* Both production backings occlude the surface's own pages: the family-VRAM path and the AMD host-import path.
      * A host-imported texture is bound and gets its generation in nvmtl_surface_image_create; the tag is the
@@ -59,6 +64,74 @@ static void nvmtl_ss_mark_generation(NVMTLTexture *t) {
 }
 @end
 @implementation NVMTLFrameTarget @end
+
+enum NVMTLSubmitEvidence {
+    NVMTLSubmitGPUFailed,
+    NVMTLSubmitNoDirtyRecords,
+    NVMTLSubmitNoShareTarget,
+    NVMTLSubmitManyShareTargets,
+    NVMTLSubmitNoReceipt,
+    NVMTLSubmitMismatchedReceipt,
+    NVMTLSubmitSurfaceOutFailed,
+    NVMTLSubmitPublishRefused,
+    NVMTLSubmitPublished,
+    NVMTLSubmitEvidenceCount,
+};
+
+// This diagnostic reports why each existing part did or did not publish a selector-23 ticket. It never changes the
+// selected target or invokes the provider. The live publish verdict reads the independent surface-share category and
+// still requires the real ARM/READY/COMPOSITE records.
+static void nvmtl_ws_submit_evidence(NVMTLSubmissionPart *part, enum NVMTLSubmitEvidence why)
+{
+    static os_log_t log;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *sampling = getenv("NVMTL_PHX_SS_SAMPLE_MS");
+        const char *sharing = getenv("NVMTL_PHX_SURFSHARE");
+        const char *process = getprogname();
+        if (sampling && !strcmp(sampling, "1000") && sharing && !strcmp(sharing, "1") &&
+            process && !strcmp(process, "WindowServer"))
+            log = os_log_create("com.phx.PhxBringup", "surface-submit");
+    });
+    if (!log || !os_log_type_enabled(log, OS_LOG_TYPE_DEBUG)) return;
+
+    static _Atomic uint64_t counts[NVMTLSubmitEvidenceCount], last[NVMTLSubmitEvidenceCount];
+    static const char *const names[NVMTLSubmitEvidenceCount] = {
+        "gpu-failed", "no-dirty-records", "no-share-target", "many-share-targets", "no-receipt",
+        "mismatched-receipt", "surface-out-failed", "publish-refused", "published",
+    };
+    const uint64_t count = atomic_fetch_add_explicit(&counts[why], 1, memory_order_relaxed) + 1;
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+    uint64_t prev = atomic_load_explicit(&last[why], memory_order_relaxed);
+    if ((prev && now >= prev && now - prev < NSEC_PER_SEC) ||
+        !atomic_compare_exchange_strong_explicit(&last[why], &prev, now,
+                                                memory_order_relaxed, memory_order_relaxed)) return;
+    NVMTLFrameTarget *target = part->ssTargets.count == 1 ? part->ssTargets[0] : nil;
+    const nvmtl_ss_receipt receipt = part->ssReceipt;
+    // Name the exact backing the seal-time target filter judged, so a no-share-target row says whether a surface
+    // was imported at all, which memory path it used, and whether the selector-23 generation was still zero. This
+    // reads the same fields nvmtlSealPartWithSignal filters on; it changes no share/seal/allocation state.
+    NVMTLTexture *probe = nil;
+    for (NVMTLTexture *t in part->surfaces) {
+        NVMTLTexture *r = t->_parent ?: t;
+        if (!probe && r->_surf) probe = r;
+        if (r->_surf && (r->_vramOn || r->_hostOn)) { probe = r; break; }
+    }
+    const uint32_t probeSurface = probe && probe->_surf ? (uint32_t)IOSurfaceGetID(probe->_surf) : 0;
+    os_log_debug(log, "phx submit-evidence: pid=%d outcome=%{public}s n=%llu dirty=%lu targets=%lu "
+                 "target_surface=%u target_plane=%u target_gen=%u receipt_surface=%u receipt_plane=%u "
+                 "receipt_gen=%u conn=%llu epoch=%llu seq=%llu "
+                 "surface=%u _surf=%u _vramOn=%u _hostOn=%u _plane=%lu _ssGeneration=%u",
+                 getpid(), names[why], (unsigned long long)count, (unsigned long)part->surfaces.count,
+                 (unsigned long)part->ssTargets.count, target ? target->surfaceID : 0,
+                 target ? target->plane : 0, target ? target->generation : 0,
+                 receipt.surfaceID, receipt.plane, receipt.generation, (unsigned long long)receipt.connection,
+                 (unsigned long long)receipt.epoch, (unsigned long long)receipt.seq,
+                 probeSurface, probe && probe->_surf ? 1u : 0u, probe && probe->_vramOn ? 1u : 0u,
+                 probe && probe->_hostOn ? 1u : 0u, (unsigned long)(probe ? probe->_plane : 0),
+                 probe ? probe->_ssGeneration : 0u);
+}
+
 // Queue keys and command-buffer references are weak. An abandoned recording is
 // never registered; completion removes committed entries without retaining VRAM.
 static NSMapTable *nvmtl_surface_writers;
@@ -770,8 +843,10 @@ static void nvmtl_gsub_ahead_pass1(void) {
                                                submitTarget ? submitTarget->surfaceID : 0,
                                                submitTarget ? submitTarget->plane : 0,
                                                submitTarget ? submitTarget->generation : 0);
-                if (!result) nvmtl_ss_inflight_receipt(inlinePart, &part->ssReceipt);
-                result = nvmtl_vk_submit_finish(inlinePart);
+                if (!result) {
+                    nvmtl_ss_inflight_receipt(inlinePart, &part->ssReceipt);
+                    result = nvmtl_vk_submit_finish(inlinePart);
+                }
                 nvmtl_vk_inflight_free(inlinePart);
             }
         }
@@ -785,6 +860,14 @@ static void nvmtl_gsub_ahead_pass1(void) {
         // identity back from Mesa; never use a global newest ticket or write the same seq to every target. If the
         // receipt is absent or does not name exactly one sealed target, keep the copy/mark path and publish nothing.
         NVMTLFrameTarget *receiptTarget = nil;
+        enum NVMTLSubmitEvidence evidence = NVMTLSubmitGPUFailed;
+        if (published) {
+            if (!part->surfaces.count) evidence = NVMTLSubmitNoDirtyRecords;
+            else if (!part->ssTargets.count) evidence = NVMTLSubmitNoShareTarget;
+            else if (part->ssTargets.count > 1) evidence = NVMTLSubmitManyShareTargets;
+            else if (!part->ssReceipt.seq) evidence = NVMTLSubmitNoReceipt;
+            else evidence = NVMTLSubmitMismatchedReceipt;
+        }
         if (published && part->ssReceipt.seq && part->ssTargets.count == 1) {
             NVMTLFrameTarget *target = part->ssTargets[0];
             if (target->surfaceID == part->ssReceipt.surfaceID && target->plane == part->ssReceipt.plane &&
@@ -796,6 +879,7 @@ static void nvmtl_gsub_ahead_pass1(void) {
             // surface work below, which takes the surface's own lock
             NSMutableArray *settled = [NSMutableArray new];
             for (NVMTLTexture *texture in nvmtl_ws_part_landed(self, _nextPart, settled)) if (![texture nvmtlSurfaceOut]) published = NO;
+            if (!published) evidence = NVMTLSubmitSurfaceOutFailed;
             // Optional bridge. The submit receipt is captured under the same mutex as QueueSubmit and contains the
             // connection identity as well as the exact seq. Consume that receipt directly: no newest-ticket lookup and
             // no COMPOSITE until ARM ACKs the caller's seq. Any refusal (gate off, missing provider, wrong ACK,
@@ -813,12 +897,17 @@ static void nvmtl_gsub_ahead_pass1(void) {
                 if (!nvmtl_ss_note_submit_transaction(part->ssReceipt.seq, receiptTarget->surfaceID, receiptTarget->plane,
                                                       receiptTarget->generation) ||
                     nvmtl_ss_publish_receipt(&publishReceipt, &acked) != 0 ||
-                    acked != part->ssReceipt.seq)
+                    acked != part->ssReceipt.seq) {
+                    evidence = NVMTLSubmitPublishRefused;
                     receiptTarget = nil;
+                } else {
+                    evidence = NVMTLSubmitPublished;
+                }
             }
             if (!nvmtl_ws_publish_settled(settled, self)) published = NO;
             for (NVMTLBuffer *buffer in nvmtl_submission_copies(part->resources, YES)) nvmtl_buffer_sync_out(buffer);
         }
+        nvmtl_ws_submit_evidence(part, evidence);
         if (!published) {
             [self nvmtlFinishExecution:[NSError errorWithDomain:MTLCommandBufferErrorDomain code:MTLCommandBufferErrorInternal
                 userInfo:@{NSLocalizedDescriptionKey:result ? @"GPU event segment submission failed" : @"Could not publish event segment writes"}]];

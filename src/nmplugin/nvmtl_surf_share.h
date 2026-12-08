@@ -146,10 +146,30 @@ void nvmtl_ss_test_set_nominate_available(int available);
 void nvmtl_ss_test_set_evidence(int on);
 void nvmtl_ss_test_reset_evidence(void);
 int nvmtl_ss_test_evidence_on(void);
+/* Offline test hooks for the unified-log mirror (the WindowServer /dev/null case): force the default-off
+ * os_log decision, redirect the mirrored line to a capture, and read the bounded-line counter. */
+void nvmtl_ss_test_set_unified(int on);
+void nvmtl_ss_test_reset_unified(void);
+void nvmtl_ss_test_set_unified_sink(void (*sink)(const char *));
+unsigned nvmtl_ss_test_unified_lines(void);
+/* Number of (surface, connection, epoch) buckets that emitted their one bounded `op=evidence-budget` marker. */
+unsigned nvmtl_ss_test_unified_exhausted(void);
+/* Time-sampled unified mode: force the interval (ms) and read the bounded total / window markers. */
+void nvmtl_ss_test_set_sample_ms(int ms);
+unsigned nvmtl_ss_test_sample_lines(void);
+unsigned nvmtl_ss_test_sample_markers(void);
+/* Force the rolling per-window sampled budget (0 = production formula) and the window length (0 = one hour), and
+ * read the budget the production formula would grant for a given interval. Offline only. */
+void nvmtl_ss_test_set_sample_budget(unsigned lines);
+void nvmtl_ss_test_set_sample_window_ns(unsigned long long ns);
+unsigned nvmtl_ss_test_sample_budget(int ms);
 /* Make the capability-retry throttle deterministic, and observe the cached state, in the offline drill. */
 void nvmtl_ss_test_set_retry_interval(uint64_t ns);
 void nvmtl_ss_test_reset_retry(void);
 int nvmtl_ss_test_state(void);
+/* Drive the monotonic clock the throttle reads (NULL restores CLOCK_MONOTONIC), so a drill can place two fresh
+ * surface binds on either side of the recorded retry deadline without sleeping. */
+void nvmtl_ss_test_set_now(uint64_t (*fn)(void));
 /* Drive the provider's real clear path (which waits for the in-flight Hello on that numeric connection) for an
  * OLD lifetime, as Mesa does when a replaced context is destroyed. Offline only. */
 void nvmtl_ss_test_clear_registration(uint64_t connection, uint64_t registration);
