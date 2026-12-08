@@ -21,9 +21,13 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
+#include <stdarg.h>
 #include <time.h>
 #include <unistd.h>
 #include <dlfcn.h>
+#if defined(__APPLE__)
+#include <os/log.h>
+#endif
 
 #define NVMTL_SS_MAX_SURFACES 64
 
@@ -35,6 +39,12 @@ struct nvmtl_ss_binding {
      * re-adopted connection from silently reusing an export made on the closed one, exactly as for a receipt. */
     uint64_t connection;
     uint64_t epoch;
+    /* Live imports that actually wrapped this grant. A slot with refs > 1 is shared by more than one NVMTLTexture
+     * wrapper (device-cache eviction or a racing wrapper creation); the first destructor only drops its own
+     * reference and leaves the binding for the survivor. refs is incremented only by a claim that handed ownership
+     * to a real import and decremented by that import's exactly-once retire, so it always equals the number of
+     * live hb.sharedGrant holders. */
+    unsigned refs;
 };
 
 static pthread_mutex_t g_ss_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -61,8 +71,16 @@ static pthread_t g_ss_retry_thread;
 static uint64_t g_ss_retry_connection;
 static pthread_cond_t g_ss_retry_cv = PTHREAD_COND_INITIALIZER;
 
+#ifdef NVMTL_SS_TEST
+/* Offline drill only: lets a fixture advance the same monotonic clock the throttle reads. Production has no such
+ * symbol and always reads CLOCK_MONOTONIC. */
+static uint64_t (*g_ss_test_now_ns)(void);
+#endif
 static uint64_t nvmtl_ss_now_ns(void)
 {
+#ifdef NVMTL_SS_TEST
+    if (g_ss_test_now_ns) return g_ss_test_now_ns();
+#endif
     struct timespec ts;
     if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
@@ -83,6 +101,35 @@ static void nvmtl_ss_log_once(const char *fmt, ...)
  * disambiguates a reused handle across processes/lifetimes. */
 static int g_ss_evidence = -1;
 static unsigned g_ss_evidence_lines;
+/* Opt-in TIME-SAMPLED unified evidence. A sustained 30 fps producer spends the 32-line per-surface budget in ~0.35 s,
+ * which is before any measured window. NVMTL_PHX_SS_SAMPLE_MS=<n> (default 0 = off) records at most one COMPLETE
+ * ARM/READY/COMPOSITE group per (surface, connection, epoch) every n ms. The record is bounded in RATE and in TOTAL
+ * PER ROLLING ONE-HOUR WINDOW: the window budget is exactly what the configured interval can spend in an hour
+ * (3 lines x (3600 s / n) + one group of slack), so normal sampling never exhausts it, while a long-lived
+ * WindowServer still carries complete groups in a window measured hours after boot. The window resets as time
+ * passes; a marker is emitted only when something actually exceeds that per-window bound (clock/accounting
+ * anomaly), never merely because the process has been alive for a while. Default off; never changes a selector-23
+ * result. stderr evidence is not sampled (it keeps its process-wide budget). */
+static int g_ss_sample_ms = -1;
+static unsigned g_ss_sample_lines;    /* total sampled unified lines (observable in the fixture) */
+static unsigned g_ss_sample_markers;  /* sampled-budget exhaustion markers */
+static int nvmtl_ss_sample_ms(void)
+{
+    int state = __atomic_load_n(&g_ss_sample_ms, __ATOMIC_ACQUIRE);
+    if (state < 0) {
+        const char *e = getenv("NVMTL_PHX_SS_SAMPLE_MS");
+        long ms = e ? strtol(e, NULL, 10) : 0;
+        if (ms < 0) ms = 0;
+        if (ms > 60000) ms = 60000;
+        int expected = -1;
+        if (__atomic_compare_exchange_n(&g_ss_sample_ms, &expected, (int)ms, 0,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            state = (int)ms;
+        else
+            state = expected;
+    }
+    return state;
+}
 static int nvmtl_ss_evidence(void)
 {
     /* adopt, bind and nominate can reach this without a common lock. Decide the one-time environment read with
@@ -101,12 +148,408 @@ static int nvmtl_ss_evidence(void)
     }
     return state;
 }
-static void nvmtl_ss_evidence_line(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
-static void nvmtl_ss_evidence_line(const char *fmt, ...)
+/* The unified-log sink for the SAME bounded evidence lines. WindowServer's stdin/stdout/stderr are all /dev/null,
+ * so the stderr channel above is invisible for the one process whose shared publish matters most. os_log writes
+ * to the unified log regardless of stdio, so this mirrors the line where it can be read with
+ *   log stream --level debug --predicate 'subsystem == "com.phx.PhxBringup"'
+ * DEFAULT OFF: os_log DEBUG is delivered only when a reader has enabled debug for the subsystem (`log stream
+ * --level debug`, which enables it for that stream's lifetime) or the subsystem level was set with
+ * `log config --mode level:debug --subsystem com.phx.PhxBringup`. In the ordinary configuration
+ * os_log_type_enabled(...DEBUG) is false, so this adds no record. It is activity-gated (only shared-surface entry
+ * points call it) and adds no selector-23 call: the READY query is a read-only state lookup, never
+ * EXPORT/ARM/COMPOSITE. Nothing here is authority and nothing can change a refusal.
+ *
+ * Budget: 32 lines PER (surface, connection, epoch), not one global 32. A globally shared budget could be spent by
+ * the first surfaces WindowServer exports, leaving the later/interested surface with no evidence at all. Keying
+ * by the registration lifetime also means a re-adopted connection starts with a fresh budget; the total is bounded
+ * by NVMTL_SS_MAX_SURFACES * 32. A surface that never gets a bucket (all 64 in use by this epoch) emits nothing,
+ * which is the safe direction. */
+#define NVMTL_SS_UL_PER_SURFACE 32u
+/* Sampled mode window: one rolling hour per (surface, connection, epoch). The line budget is what the configured
+ * interval can actually spend in that window, plus one group of slack. A 1 s interval therefore gets 10,803 lines
+ * (3,601 groups) per hour: bounded, and never exhausted by healthy sampling, so a WindowServer measured after many
+ * hours still has complete groups. The old fixed 256-line lifetime cap is gone: it made every window after ~85 s of
+ * sampling unprovable ("UNKNOWN by budget"), which is exactly what e873 A2 hit. */
+#define NVMTL_SS_SAMPLE_WINDOW_NS (3600ull * 1000000000ull)
+#define NVMTL_SS_SAMPLE_GROUP 3u   /* ARM + READY + COMPOSITE: one sampled generation is never partial */
+struct nvmtl_ss_ul_bucket {
+    uint32_t surfaceID;
+    uint64_t connection;
+    uint64_t epoch;
+    unsigned lines;           /* legacy 32-line budget */
+    uint64_t sample_last_ns;  /* last sampled generation */
+    uint64_t sample_seq;      /* the exactly-one generation whose ARM/READY/COMPOSITE may be recorded */
+    unsigned sample_lines;    /* lines already emitted for sample_seq (per group) */
+    unsigned sample_total;    /* sampled lines emitted for this lifetime (observable) */
+    uint64_t sample_window_start_ns; /* start of the current rolling window */
+    unsigned sample_window_lines;    /* sampled lines emitted in the current window (budget) */
+    unsigned sample_marked;   /* sampled window-cap marker emitted once per window */
+    uint64_t sample_composited_seq; /* last generation this bucket saw reach Composited: never sample it twice */
+};
+static struct nvmtl_ss_ul_bucket g_ss_ul_buckets[NVMTL_SS_MAX_SURFACES];
+
+/* Refusals get their own narrow channel. A per-surface bucket can be unavailable exactly when it matters most: all
+ * 64 surface buckets may already belong to this registration, and the surface that is refused then is a NEW one
+ * that never gets a bucket. Dropping that line hides the first refusal of a lifetime. This budget is keyed by the
+ * registration lifetime alone (connection, epoch), so the first NVMTL_SS_REFUSAL_PER_LIFETIME refusals are always
+ * emitted regardless of how the surface buckets are distributed. It is still bounded (at most
+ * NVMTL_SS_REFUSAL_LIFETIMES * NVMTL_SS_REFUSAL_PER_LIFETIME lines), and a newer lifetime may displace a stale one. */
+#define NVMTL_SS_REFUSAL_LIFETIMES 4u
+#define NVMTL_SS_REFUSAL_PER_LIFETIME 8u
+struct nvmtl_ss_refusal_bucket {
+    uint64_t connection;
+    uint64_t epoch;
+    unsigned lines;
+};
+static struct nvmtl_ss_refusal_bucket g_ss_refusal_buckets[NVMTL_SS_REFUSAL_LIFETIMES];
+
+static pthread_mutex_t g_ss_ul_lock = PTHREAD_MUTEX_INITIALIZER;
+static unsigned g_ss_unified_lines;   /* total emitted across every bucket (observable in the fixture) */
+static unsigned g_ss_ul_exhausted;    /* buckets that emitted their one budget-exhausted marker */
+#if defined(__APPLE__)
+static os_log_t nvmtl_ss_log(void)
 {
-    if (!nvmtl_ss_evidence()) return;
-    if (__atomic_fetch_add(&g_ss_evidence_lines, 1u, __ATOMIC_RELAXED) >= 32) return;
-    va_list ap; va_start(ap, fmt); vfprintf(stderr, fmt, ap); va_end(ap); fputc('\n', stderr);
+    static os_log_t log;
+    os_log_t made = __atomic_load_n(&log, __ATOMIC_ACQUIRE);
+    if (made) return made;
+    os_log_t fresh = os_log_create("com.phx.PhxBringup", "surface-share");
+    os_log_t expected = NULL;
+    if (!__atomic_compare_exchange_n(&log, &expected, fresh, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        /* Another thread won; os_log_t is a reference-counted object, but the loser's create() result is owned by
+         * the logging system and needs no release. Return the winner. */
+        return expected;
+    }
+    return fresh;
+}
+#endif
+#ifdef NVMTL_SS_TEST
+static int g_ss_unified_force = -1;                 /* -1: ask the OS, 0/1: fixture override */
+static void (*g_ss_test_unified_sink)(const char *);
+static unsigned g_ss_test_sample_budget;            /* 0: use the production window formula */
+static unsigned long long g_ss_test_sample_window_ns;
+#endif
+static int nvmtl_ss_unified(void)
+{
+#ifdef NVMTL_SS_TEST
+    const int forced = __atomic_load_n(&g_ss_unified_force, __ATOMIC_ACQUIRE);
+    if (forced >= 0) return forced;
+#endif
+#if defined(__APPLE__)
+    os_log_t log = nvmtl_ss_log();
+    return log && os_log_type_enabled(log, OS_LOG_TYPE_DEBUG) ? 1 : 0;
+#else
+    return 0;
+#endif
+}
+
+/* Find or create the bucket for this (surface, connection, epoch) registration lifetime. Caller holds g_ss_ul_lock.
+ * A bucket for a newer registration epoch may displace an older epoch's bucket. */
+static struct nvmtl_ss_ul_bucket *nvmtl_ss_ul_bucket_locked(uint32_t surfaceID, uint64_t connection, uint64_t epoch)
+{
+    struct nvmtl_ss_ul_bucket *freeSlot = NULL, *stale = NULL;
+    for (unsigned i = 0; i < NVMTL_SS_MAX_SURFACES; i++) {
+        struct nvmtl_ss_ul_bucket *k = &g_ss_ul_buckets[i];
+        if (k->surfaceID == surfaceID && k->connection == connection && k->epoch == epoch) return k;
+        if (!k->surfaceID && !freeSlot) freeSlot = k;
+        if (k->surfaceID && k->epoch != epoch && !stale) stale = k;
+    }
+    struct nvmtl_ss_ul_bucket *n = freeSlot ? freeSlot : stale;
+    if (!n) return NULL;
+    memset(n, 0, sizeof *n);
+    n->surfaceID = surfaceID;
+    n->connection = connection;
+    n->epoch = epoch;
+    return n;
+}
+
+static void nvmtl_ss_unified_write(const char *line)
+{
+#ifdef NVMTL_SS_TEST
+    if (g_ss_test_unified_sink) { g_ss_test_unified_sink(line); return; }
+#endif
+#if defined(__APPLE__)
+    os_log_t log = nvmtl_ss_log();
+    if (log) os_log_with_type(log, OS_LOG_TYPE_DEBUG, "%{public}s", line);
+#endif
+}
+
+/* Reserve one bounded line for this (surface, connection, epoch) in the default (unsampled) mode.
+ *   1  = caller may emit
+ *   0  = this surface's budget was already spent
+ *  -1  = this call spent the LAST line: the caller must emit one bounded exhaustion marker instead of the normal
+ *        line, so "logging stopped by budget" is distinguishable from "no publish happened". */
+static int nvmtl_ss_unified_take(uint32_t surfaceID, uint64_t connection, uint64_t epoch)
+{
+    int ok = 0;
+    pthread_mutex_lock(&g_ss_ul_lock);
+    struct nvmtl_ss_ul_bucket *b = nvmtl_ss_ul_bucket_locked(surfaceID, connection, epoch);
+    if (b && b->lines < NVMTL_SS_UL_PER_SURFACE) {
+        b->lines++;
+        ok = 1;
+    } else if (b && b->lines == NVMTL_SS_UL_PER_SURFACE) {
+        b->lines = NVMTL_SS_UL_PER_SURFACE + 1;   /* marked: marker emitted exactly once, then silent */
+        ok = -1;
+    }
+    pthread_mutex_unlock(&g_ss_ul_lock);
+    if (ok > 0) __atomic_fetch_add(&g_ss_unified_lines, 1u, __ATOMIC_RELAXED);
+    if (ok < 0) __atomic_fetch_add(&g_ss_ul_exhausted, 1u, __ATOMIC_RELAXED);
+    return ok;
+}
+
+/* Choose the ONE generation whose complete ARM/READY/COMPOSITE group may be recorded in the next interval. Returns 1
+ * when `seq` is that generation. The decision is per (surface, connection, epoch) and made once per publication, so
+ * all three lines of a sampled generation are recorded together (never an ARM without its READY/COMPOSITE). */
+static void nvmtl_ss_unified_marker(uint32_t surfaceID, uint64_t connection, uint64_t epoch, unsigned limit,
+                                    int sampled);
+static uint64_t nvmtl_ss_sample_window_ns(void)
+{
+#ifdef NVMTL_SS_TEST
+    unsigned long long forced = __atomic_load_n(&g_ss_test_sample_window_ns, __ATOMIC_ACQUIRE);
+    if (forced) return (uint64_t)forced;
+#endif
+    return NVMTL_SS_SAMPLE_WINDOW_NS;
+}
+static unsigned nvmtl_ss_sample_budget_lines(unsigned ms)
+{
+#ifdef NVMTL_SS_TEST
+    unsigned forced = __atomic_load_n(&g_ss_test_sample_budget, __ATOMIC_ACQUIRE);
+    if (forced) return forced;
+#endif
+    if (ms <= 0) return NVMTL_SS_SAMPLE_GROUP;
+    const uint64_t interval_ns = (uint64_t)ms * 1000000ull;
+    uint64_t groups = nvmtl_ss_sample_window_ns() / interval_ns + 1u;   /* one group of slack */
+    if (groups > (uint64_t)(UINT32_MAX / NVMTL_SS_SAMPLE_GROUP)) groups = UINT32_MAX / NVMTL_SS_SAMPLE_GROUP;
+    return (unsigned)groups * (unsigned)NVMTL_SS_SAMPLE_GROUP;
+}
+static void nvmtl_ss_evidence_group(uint32_t surfaceID, uint64_t connection, uint64_t epoch, uint64_t seq)
+{
+    const int ms = nvmtl_ss_sample_ms();
+    if (ms <= 0 || !nvmtl_ss_unified()) return;
+    const uint64_t interval = (uint64_t)ms * 1000000ull;
+    const uint64_t now = nvmtl_ss_now_ns();
+    const uint64_t window_ns = nvmtl_ss_sample_window_ns();
+    const unsigned budget = nvmtl_ss_sample_budget_lines((unsigned)ms);
+    int marker = 0;
+    pthread_mutex_lock(&g_ss_ul_lock);
+    struct nvmtl_ss_ul_bucket *b = nvmtl_ss_ul_bucket_locked(surfaceID, connection, epoch);
+    if (b) {
+        /* A NEW window starts when the old one has fully elapsed (a backwards clock step also starts one rather
+         * than stalling sampling forever). The budget is the configured interval's own one-hour spend, so a
+         * healthy producer cannot exhaust it; the marker below is an accounting/clock anomaly, not old age. */
+        if (!b->sample_window_start_ns || now < b->sample_window_start_ns ||
+            now - b->sample_window_start_ns >= window_ns) {
+            b->sample_window_start_ns = now ? now : 1;
+            b->sample_window_lines = 0;
+            b->sample_marked = 0;
+        }
+        if (b->sample_seq != seq && seq != b->sample_composited_seq) {
+            /* now < last is a clock step; treat it as elapsed rather than stalling sampling forever. */
+            if (!b->sample_last_ns || now < b->sample_last_ns || now - b->sample_last_ns >= interval) {
+                /* A group is admitted only when its complete ARM/READY/COMPOSITE fits: never a partial generation. */
+                if (b->sample_window_lines + NVMTL_SS_SAMPLE_GROUP > budget) {
+                    if (!b->sample_marked) {
+                        b->sample_marked = 1;
+                        marker = 1;
+                    }
+                } else {
+                    b->sample_last_ns = now;
+                    b->sample_seq = seq;
+                    b->sample_lines = 0;
+                    b->sample_marked = 0;
+                }
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_ss_ul_lock);
+    if (marker) {
+        __atomic_fetch_add(&g_ss_sample_markers, 1u, __ATOMIC_RELAXED);
+        nvmtl_ss_unified_marker(surfaceID, connection, epoch, budget, 1);
+    }
+}
+
+/* Reserve one line of the sampled generation, bounded by the current window budget.
+ *   1 = emit, 0 = not the sampled generation / the group is already complete (duplicate event, drop it),
+ *  -1 = emit the one window-cap marker (only when the budget is actually exceeded). */
+static int nvmtl_ss_sampled_take(uint32_t surfaceID, uint64_t connection, uint64_t epoch, uint64_t seq)
+{
+    int ok = 0;
+    const int ms = nvmtl_ss_sample_ms();
+    const unsigned budget = nvmtl_ss_sample_budget_lines((unsigned)(ms > 0 ? ms : 0));
+    pthread_mutex_lock(&g_ss_ul_lock);
+    struct nvmtl_ss_ul_bucket *b = nvmtl_ss_ul_bucket_locked(surfaceID, connection, epoch);
+    if (b && b->sample_seq == seq && !b->sample_marked) {
+        if (b->sample_lines >= NVMTL_SS_SAMPLE_GROUP) {
+            /* An extra ARM/READY/COMPOSITE line for an already-complete generation is a duplicate event (a
+             * retried publish, a second composite of the same seq). It is NOT budget exhaustion: the old code
+             * emitted the cap marker here and falsely reported lines=N with only three lines spent. */
+            ok = 0;
+        } else if (b->sample_window_lines + 1 > budget) {
+            b->sample_marked = 1;
+            ok = -1;
+        } else {
+            b->sample_lines++;
+            b->sample_window_lines++;
+            b->sample_total++;
+            ok = 1;
+        }
+    }
+    pthread_mutex_unlock(&g_ss_ul_lock);
+    if (ok > 0) __atomic_fetch_add(&g_ss_sample_lines, 1u, __ATOMIC_RELAXED);
+    if (ok < 0) __atomic_fetch_add(&g_ss_sample_markers, 1u, __ATOMIC_RELAXED);
+    return ok;
+}
+
+/* Record that this exact generation reached Composited. The kernel makes a version consumable exactly once
+ * (`composited()` accepts only state=Ready and moves it to Composited), so a later publish naming the same seq can
+ * never composite again. Choosing such a duplicate as the next sampled generation would spend ARM+READY and then
+ * end in a guaranteed NotReady COMPOSITE, i.e. a partial group with no complete same-seq chain. Skip it here so the
+ * sampled interval lands on the first publish of a fresh generation. */
+static void nvmtl_ss_sample_composited(uint32_t surfaceID, uint64_t connection, uint64_t epoch, uint64_t seq)
+{
+    if (nvmtl_ss_sample_ms() <= 0) return;
+    pthread_mutex_lock(&g_ss_ul_lock);
+    struct nvmtl_ss_ul_bucket *b = nvmtl_ss_ul_bucket_locked(surfaceID, connection, epoch);
+    if (b) b->sample_composited_seq = seq;
+    pthread_mutex_unlock(&g_ss_ul_lock);
+}
+
+/* The one bounded line that makes budget exhaustion observable on the SAME unified channel. It is not a publish:
+ * it says this (surface, connection, epoch) will emit no further ARM/READY/COMPOSITE lines. A consumer must treat
+ * a window with this marker as "WS evidence unavailable by budget", never as "the driver/hardware failed". */
+static void nvmtl_ss_unified_marker(uint32_t surfaceID, uint64_t connection, uint64_t epoch, unsigned limit,
+                                    int sampled)
+{
+    char line[288];
+    int n = snprintf(line, sizeof line,
+                     "phx surf-evidence: pid=%d op=evidence-budget state=exhausted surface=%u conn=%llu epoch=%llu "
+                     "lines=%u%s", (int)getpid(), surfaceID, (unsigned long long)connection,
+                     (unsigned long long)epoch, limit, sampled ? " sampled=1" : "");
+    if (n <= 0 || (size_t)n >= sizeof line) return;
+    nvmtl_ss_unified_write(line);
+}
+
+/* `surfaceID/connection/epoch` scope the unified-log budget only; they are not part of the line text (the format
+ * spells out the same values, so the two channels stay byte-identical). */
+static void nvmtl_ss_evidence_line(uint32_t surfaceID, uint64_t connection, uint64_t epoch, const char *fmt, ...)
+    __attribute__((format(printf, 4, 5)));
+static void nvmtl_ss_evidence_line(uint32_t surfaceID, uint64_t connection, uint64_t epoch, const char *fmt, ...)
+{
+    const int to_stderr = nvmtl_ss_evidence();
+    const int to_unified = nvmtl_ss_unified();
+    if (!to_stderr && !to_unified) return;
+    /* Format once: the stderr line and the unified-log line must be byte-identical, and neither may exceed the
+     * bounded buffer. The format strings below never carry a cookie, a raw/IOVA/physical address or pixel data;
+     * they name pid, connection, registration epoch, surface/plane, seq, op, state and status only. */
+    char line[256];
+    va_list ap; va_start(ap, fmt); vsnprintf(line, sizeof line, fmt, ap); va_end(ap);
+    if (to_stderr && __atomic_fetch_add(&g_ss_evidence_lines, 1u, __ATOMIC_RELAXED) < 32) {
+        fputs(line, stderr);
+        fputc('\n', stderr);
+    }
+    if (!to_unified) return;
+    const int take = nvmtl_ss_unified_take(surfaceID, connection, epoch);
+    if (take < 0) {
+        /* Exactly one bounded marker replaces the line that would have exceeded the budget. */
+        nvmtl_ss_unified_marker(surfaceID, connection, epoch, NVMTL_SS_UL_PER_SURFACE, 0);
+        return;
+    }
+    if (take > 0) nvmtl_ss_unified_write(line);
+}
+
+/* Sampled-mode line: only the generation chosen by nvmtl_ss_evidence_group() may be recorded, and the group is
+ * bounded by the rolling-window budget (see nvmtl_ss_sample_budget_lines). All three lines carry the same seq,
+ * which is also the seq other real events name, so a recorded group is always a complete, cross-checkable
+ * generation. An extra line for an already-complete generation is a duplicate event and is dropped silently. */
+static void nvmtl_ss_evidence_line_seq(uint32_t surfaceID, uint64_t connection, uint64_t epoch, uint64_t seq,
+                                       const char *fmt, ...) __attribute__((format(printf, 5, 6)));
+static void nvmtl_ss_evidence_line_seq(uint32_t surfaceID, uint64_t connection, uint64_t epoch, uint64_t seq,
+                                       const char *fmt, ...)
+{
+    const int to_stderr = nvmtl_ss_evidence();
+    const int to_unified = nvmtl_ss_unified();
+    if (!to_stderr && !to_unified) return;
+    char line[256];
+    va_list ap; va_start(ap, fmt); vsnprintf(line, sizeof line, fmt, ap); va_end(ap);
+    if (to_stderr && __atomic_fetch_add(&g_ss_evidence_lines, 1u, __ATOMIC_RELAXED) < 32) {
+        fputs(line, stderr);
+        fputc('\n', stderr);
+    }
+    if (!to_unified) return;
+    if (nvmtl_ss_sample_ms() <= 0) {
+        const int take = nvmtl_ss_unified_take(surfaceID, connection, epoch);
+        if (take < 0) {
+            nvmtl_ss_unified_marker(surfaceID, connection, epoch, NVMTL_SS_UL_PER_SURFACE, 0);
+            return;
+        }
+        if (take > 0) nvmtl_ss_unified_write(line);
+        return;
+    }
+    const int take = nvmtl_ss_sampled_take(surfaceID, connection, epoch, seq);
+    if (take < 0) {
+        nvmtl_ss_unified_marker(surfaceID, connection, epoch,
+                                nvmtl_ss_sample_budget_lines((unsigned)nvmtl_ss_sample_ms()), 1);
+        return;
+    }
+    if (take > 0) nvmtl_ss_unified_write(line);
+}
+
+/* Reserve one bounded refusal line for this registration lifetime. Independent of the per-surface buckets above,
+ * so a refusal naming a surface that never got a bucket is still emitted. Returns 1 when the caller may emit. */
+static int nvmtl_ss_refusal_take(uint64_t connection, uint64_t epoch)
+{
+    int ok = 0;
+    pthread_mutex_lock(&g_ss_ul_lock);
+    struct nvmtl_ss_refusal_bucket *b = NULL, *freeSlot = NULL, *stale = NULL;
+    for (unsigned i = 0; i < NVMTL_SS_REFUSAL_LIFETIMES; i++) {
+        struct nvmtl_ss_refusal_bucket *k = &g_ss_refusal_buckets[i];
+        if (k->connection == connection && k->epoch == epoch) { b = k; break; }
+        if (!k->connection && !k->epoch && !freeSlot) freeSlot = k;
+        if ((k->connection || k->epoch) && k->epoch != epoch && !stale) stale = k;
+    }
+    if (!b) {
+        struct nvmtl_ss_refusal_bucket *n = freeSlot ? freeSlot : stale;
+        if (n) {
+            n->connection = connection;
+            n->epoch = epoch;
+            n->lines = 0;
+            b = n;
+        }
+    }
+    if (b && b->lines < NVMTL_SS_REFUSAL_PER_LIFETIME) {
+        b->lines++;
+        ok = 1;
+    }
+    pthread_mutex_unlock(&g_ss_ul_lock);
+    if (ok) __atomic_fetch_add(&g_ss_unified_lines, 1u, __ATOMIC_RELAXED);
+    return ok;
+}
+
+/* A refusal is the highest-value evidence when a bounded table is full: it names the surface that lost, the bound
+ * and the occupancy. Emit it through the lifetime-keyed refusal channel so a full surface-bucket table cannot hide
+ * the first refusal. The text and channel restrictions are identical to nvmtl_ss_evidence_line (counts/ids only,
+ * never a cookie, handle, address or content). stderr keeps its process-wide 32-line budget. */
+static void nvmtl_ss_evidence_refusal(uint64_t connection, uint64_t epoch, const char *fmt, ...)
+    __attribute__((format(printf, 3, 4)));
+static void nvmtl_ss_evidence_refusal(uint64_t connection, uint64_t epoch, const char *fmt, ...)
+{
+    const int to_stderr = nvmtl_ss_evidence();
+    const int to_unified = nvmtl_ss_unified();
+    if (!to_stderr && !to_unified) return;
+    char line[256];
+    va_list ap; va_start(ap, fmt); vsnprintf(line, sizeof line, fmt, ap); va_end(ap);
+    if (to_stderr && __atomic_fetch_add(&g_ss_evidence_lines, 1u, __ATOMIC_RELAXED) < 32) {
+        fputs(line, stderr);
+        fputc('\n', stderr);
+    }
+    if (to_unified && nvmtl_ss_refusal_take(connection, epoch)) {
+#ifdef NVMTL_SS_TEST
+        if (g_ss_test_unified_sink) { g_ss_test_unified_sink(line); return; }
+#endif
+#if defined(__APPLE__)
+        os_log_t log = nvmtl_ss_log();
+        if (log) os_log_with_type(log, OS_LOG_TYPE_DEBUG, "%{public}s", line);
+#endif
+    }
 }
 
 /* Offline fixture seam: production never calls it. Lets one test process exercise default-off and opt-in without
@@ -123,6 +566,64 @@ void nvmtl_ss_test_reset_evidence(void)
 int nvmtl_ss_test_evidence_on(void)
 {
     return nvmtl_ss_evidence();
+}
+void nvmtl_ss_test_set_unified(int on)
+{
+    __atomic_store_n(&g_ss_unified_force, on ? 1 : 0, __ATOMIC_RELEASE);
+}
+void nvmtl_ss_test_reset_unified(void)
+{
+    __atomic_store_n(&g_ss_unified_force, -1, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_ss_unified_lines, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_ss_ul_exhausted, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_ss_sample_ms, -1, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_ss_sample_lines, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_ss_sample_markers, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_ss_test_sample_budget, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_ss_test_sample_window_ns, 0ull, __ATOMIC_RELEASE);
+    pthread_mutex_lock(&g_ss_ul_lock);
+    memset(g_ss_ul_buckets, 0, sizeof g_ss_ul_buckets);
+    memset(g_ss_refusal_buckets, 0, sizeof g_ss_refusal_buckets);
+    pthread_mutex_unlock(&g_ss_ul_lock);
+}
+void nvmtl_ss_test_set_sample_ms(int ms)
+{
+    __atomic_store_n(&g_ss_sample_ms, ms < 0 ? 0 : (ms > 60000 ? 60000 : ms), __ATOMIC_RELEASE);
+}
+/* Force the per-window sampled budget (0 restores the production formula) and the window length (0 restores the
+ * one-hour production window). Tests that need thousands of simulated seconds use a short window and/or a small
+ * budget instead of actually waiting. */
+void nvmtl_ss_test_set_sample_budget(unsigned lines)
+{
+    __atomic_store_n(&g_ss_test_sample_budget, lines, __ATOMIC_RELEASE);
+}
+void nvmtl_ss_test_set_sample_window_ns(unsigned long long ns)
+{
+    __atomic_store_n(&g_ss_test_sample_window_ns, ns, __ATOMIC_RELEASE);
+}
+unsigned nvmtl_ss_test_sample_budget(int ms)
+{
+    return nvmtl_ss_sample_budget_lines((unsigned)(ms > 0 ? ms : 0));
+}
+unsigned nvmtl_ss_test_sample_lines(void)
+{
+    return __atomic_load_n(&g_ss_sample_lines, __ATOMIC_ACQUIRE);
+}
+unsigned nvmtl_ss_test_sample_markers(void)
+{
+    return __atomic_load_n(&g_ss_sample_markers, __ATOMIC_ACQUIRE);
+}
+void nvmtl_ss_test_set_unified_sink(void (*sink)(const char *))
+{
+    g_ss_test_unified_sink = sink;
+}
+unsigned nvmtl_ss_test_unified_lines(void)
+{
+    return __atomic_load_n(&g_ss_unified_lines, __ATOMIC_ACQUIRE);
+}
+unsigned nvmtl_ss_test_unified_exhausted(void)
+{
+    return __atomic_load_n(&g_ss_ul_exhausted, __ATOMIC_ACQUIRE);
 }
 #endif
 
@@ -192,6 +693,22 @@ static int g_ss_deferred_capable;
 static int g_ss_deferred_clear_tickets;
 void (*nvmtl_ss_test_after_validate)(uint64_t connection);
 void (*nvmtl_ss_test_after_arm)(uint64_t connection);
+
+#ifdef NVMTL_SS_TEST
+/* Offline drill only: emit one export-refused line for a surface that has no bucket, against the live lifetime.
+ * It proves the refusal channel is independent of the 64 per-surface buckets. Production has no such symbol. */
+void nvmtl_ss_test_refuse_new_surface(uint32_t surfaceID, uint32_t used, uint32_t live, uint32_t cap)
+{
+    pthread_mutex_lock(&g_ss_lock);
+    const uint64_t connection = g_ss_connection;
+    const uint64_t epoch = g_ss_epoch;
+    pthread_mutex_unlock(&g_ss_lock);
+    nvmtl_ss_evidence_refusal(connection, epoch,
+                              "phx surf-evidence: pid=%d op=export-refused surface=%u plane=0 result=-2 status=2 "
+                              "reason=1 used=%u live=%u livecap=1 cap=%u conn=%llu epoch=%llu", (int)getpid(),
+                              surfaceID, used, live, cap, (unsigned long long)connection, (unsigned long long)epoch);
+}
+#endif
 
 static int nvmtl_ss_reentrant_publisher(void)
 {
@@ -318,7 +835,8 @@ static void *nvmtl_ss_provider_adopt(uint64_t connection, uint64_t registration,
     const uint64_t epoch = g_ss_epoch;
     pthread_mutex_unlock(&g_ss_lock);
     if (c) nvmtl_ss_log_once("phx surf-share: adopted the RADV N48N connection");
-    if (c) nvmtl_ss_evidence_line("phx surf-evidence: pid=%d op=adopt conn=%llu reg=%llu epoch=%llu capable=%d",
+    if (c) nvmtl_ss_evidence_line(0, connection, epoch,
+                                  "phx surf-evidence: pid=%d op=adopt conn=%llu reg=%llu epoch=%llu capable=%d",
                                   (int)getpid(), (unsigned long long)connection,
                                   (unsigned long long)registration, (unsigned long long)epoch, capable);
     return c;
@@ -555,7 +1073,13 @@ int nvmtl_surf_share_on(void)
     }
     if (!c) {
         /* No connection yet: stay undecided and let a later bind look again after RADV registers one. */
+        const uint64_t epoch = g_ss_epoch;
         pthread_mutex_unlock(&g_ss_lock);
+        /* Evidence is default-off; when a trial opts in, this names WHY the bind took the old path, so a silent
+         * fallback can never be read as a share. It changes no decision and makes no selector-23 call. */
+        nvmtl_ss_evidence_line(0, 0, epoch,
+                               "phx surf-evidence: pid=%d op=on-deferred reason=no-client retry_after_ns=0 "
+                               "conn=0 epoch=%llu", (int)getpid(), (unsigned long long)epoch);
         return 0;
     }
 
@@ -577,7 +1101,20 @@ int nvmtl_surf_share_on(void)
      * I/O, so parallel callers that arrive after this point also fall back instead of queueing a second attempt. */
     now = nvmtl_ss_now_ns();
     if (now < g_ss_retry_after_ns) {
+        const uint64_t deadline = g_ss_retry_after_ns;
+        const uint64_t connection_now = g_ss_connection;
+        const uint64_t registration_now = g_ss_registration;
+        const uint64_t epoch_now = g_ss_epoch;
         pthread_mutex_unlock(&g_ss_lock);
+        /* The rate-limit fallback is silent by design on the frame path. For a bounded trial it is the decisive
+         * early-exit reason: name it (default-off evidence) so "no export" is distinguishable from "not attempted".
+         * `retry_after_ns` is the SAME CLOCK_MONOTONIC deadline the next on() will compare against. The full
+         * conn/reg/epoch triple is emitted so the readiness gate can bind this window to the exact lifetime. */
+        nvmtl_ss_evidence_line(0, connection_now, epoch_now,
+                               "phx surf-evidence: pid=%d op=on-deferred reason=rate-limit retry_after_ns=%llu "
+                               "conn=%llu reg=%llu epoch=%llu", (int)getpid(), (unsigned long long)deadline,
+                               (unsigned long long)connection_now, (unsigned long long)registration_now,
+                               (unsigned long long)epoch_now);
         return 0;
     }
     g_ss_retry_after_ns = now + g_ss_retry_interval_ns;
@@ -607,8 +1144,10 @@ int nvmtl_surf_share_on(void)
     pthread_cond_broadcast(&g_ss_retry_cv);
     /* Accept the grant only if the registration did not change while the Hello was in flight. A close/re-adopt in
      * that window means the reply belongs to a connection that is no longer registered. */
-    if (capable && g_ss == c && g_ss_connection == connection && g_ss_registration == registration &&
-        g_ss_epoch == epoch && !g_ss_deferred_clear && !g_ss_deferred_client) {
+    const int accepted = capable && g_ss == c && g_ss_connection == connection &&
+                         g_ss_registration == registration && g_ss_epoch == epoch && !g_ss_deferred_clear &&
+                         !g_ss_deferred_client;
+    if (accepted) {
         g_ss_state = 1;
         /* The gate-off lifetime's bindings (none can exist: EXPORT was refused) and submit receipts must not be
          * carried into the capable lifetime; the epoch is the registration identity both are keyed by. */
@@ -617,7 +1156,26 @@ int nvmtl_surf_share_on(void)
         nvmtl_ss_log_once("phx surf-share: capability became available on the existing N48N connection");
     }
     const int state = g_ss_state;
+    const uint64_t result_epoch = g_ss_epoch;
+    const uint64_t retry_after = g_ss_retry_after_ns;
     pthread_mutex_unlock(&g_ss_lock);
+    /* One bounded evidence line per ATTEMPT (not per frame): the Hello's outcome and the deadline the throttle
+     * recorded. An accepted grant bumps the epoch, so the successful line names the new epoch; a refusal keeps the
+     * identity the attempt targeted. Nothing here is authority and the decision above is already final. */
+    if (accepted) {
+        nvmtl_ss_evidence_line(0, connection, result_epoch,
+                               "phx surf-evidence: pid=%d op=on-capable result=1 conn=%llu reg=%llu epoch=%llu "
+                               "retry_after_ns=%llu", (int)getpid(), (unsigned long long)connection,
+                               (unsigned long long)registration, (unsigned long long)result_epoch,
+                               (unsigned long long)retry_after);
+    } else {
+        const char *reason = !still ? "not-live" : (capable ? "registration-changed" : "gate-off");
+        nvmtl_ss_evidence_line(0, connection, epoch,
+                               "phx surf-evidence: pid=%d op=on-attempt result=0 reason=%s conn=%llu reg=%llu "
+                               "epoch=%llu retry_after_ns=%llu", (int)getpid(), reason,
+                               (unsigned long long)connection, (unsigned long long)registration,
+                               (unsigned long long)epoch, (unsigned long long)retry_after);
+    }
     return state;
 }
 
@@ -628,6 +1186,12 @@ void nvmtl_ss_test_set_retry_interval(uint64_t ns)
     pthread_mutex_lock(&g_ss_lock);
     g_ss_retry_interval_ns = ns;
     pthread_mutex_unlock(&g_ss_lock);
+}
+/* Drive the clock the throttle reads; NULL restores CLOCK_MONOTONIC. Set before the drill's first bind and clear
+ * when it ends so a later fixture in the same process uses the real clock. */
+void nvmtl_ss_test_set_now(uint64_t (*fn)(void))
+{
+    g_ss_test_now_ns = fn;
 }
 void nvmtl_ss_test_reset_retry(void)
 {
@@ -696,6 +1260,18 @@ int nvmtl_surf_share_bind(uint32_t surfaceID, uint32_t plane, uint32_t format, u
     if (r != PHX_SS_C_OK) {
         static unsigned n;
         if (n++ < 8) nvmtl_ss_log_once("phx surf-share: surface %u export refused (%d/%u)", surfaceID, r, status);
+        /* Counts only: [0] reason (1 share entry, 2 share ref, 3 BoTable BO), [1] occupancy, [2] cap, [3] live
+         * entries at an entry-table refusal. This names WHICH bound refused; the status code alone (NoResources)
+         * cannot distinguish them. used-live is the revoked-but-unreleased backlog. No cookie/address/content.
+         * A refusal goes through the lifetime-keyed refusal channel: when every surface bucket is already taken,
+         * the surface that is refused is a new one that would otherwise have no bucket at all. */
+        nvmtl_ss_evidence_refusal(connection, epoch,
+                                  "phx surf-evidence: pid=%d op=export-refused surface=%u plane=%u result=%d "
+                                  "status=%u reason=%u used=%u live=%u livecap=%u cap=%u conn=%llu epoch=%llu",
+                                  (int)getpid(), surfaceID, plane, r, status, phx_ss_last_reserved(c, 0),
+                                  phx_ss_last_reserved(c, 1), phx_ss_last_reserved(c, 3),
+                                  phx_ss_has_livediag(c), phx_ss_last_reserved(c, 2),
+                                  (unsigned long long)connection, (unsigned long long)epoch);
         return -1;
     }
     pthread_mutex_lock(&g_ss_lock);
@@ -720,6 +1296,7 @@ int nvmtl_surf_share_bind(uint32_t surfaceID, uint32_t plane, uint32_t format, u
         slot->length = length;
         slot->connection = connection;
         slot->epoch = epoch;
+        slot->refs = 0;   /* a reclaimed stale slot must not inherit the dead registration's wrapper count */
     }
     pthread_mutex_unlock(&g_ss_lock);
 
@@ -731,7 +1308,8 @@ int nvmtl_surf_share_bind(uint32_t surfaceID, uint32_t plane, uint32_t format, u
     }
     nvmtl_ss_log_once("phx surf-share: surface %u plane %u exported (bo %u, %llu bytes)", surfaceID, plane, bo,
                       (unsigned long long)length);
-    nvmtl_ss_evidence_line("phx surf-evidence: pid=%d op=export surface=%u plane=%u fmt=%u %ux%u pitch=%u "
+    nvmtl_ss_evidence_line(surfaceID, connection, epoch,
+                           "phx surf-evidence: pid=%d op=export surface=%u plane=%u fmt=%u %ux%u pitch=%u "
                            "len=%llu bo=%u conn=%llu epoch=%llu", (int)getpid(), surfaceID, plane, format,
                            width, height, pitch, (unsigned long long)length, bo,
                            (unsigned long long)connection, (unsigned long long)epoch);
@@ -793,10 +1371,14 @@ static int nvmtl_surf_share_publish_locked(uint32_t surfaceID, uint32_t plane, u
         static unsigned n;
         if (n++ < 8) nvmtl_ss_log_once("phx surf-share: surface %u arm of seq %llu refused (%d/%u)", surfaceID,
                                        (unsigned long long)seq, arm, status);
-        nvmtl_ss_evidence_line("phx surf-evidence: pid=%d op=arm surface=%u plane=%u seq=%llu result=%d "
-                               "state=%u status=%u ack=%llu conn=%llu epoch=%llu", (int)getpid(), surfaceID,
-                               plane, (unsigned long long)seq, arm, state, status, (unsigned long long)acked,
-                               (unsigned long long)armConnection, (unsigned long long)armEpoch);
+        nvmtl_ss_evidence_line(surfaceID, armConnection, armEpoch,
+                               "phx surf-evidence: pid=%d op=arm surface=%u plane=%u seq=%llu result=%d "
+                               "state=%u status=%u ack=%llu conn=%llu epoch=%llu reason=%u used=%u pending=%u "
+                               "slots=%u", (int)getpid(), surfaceID, plane, (unsigned long long)seq, arm, state,
+                               status, (unsigned long long)acked, (unsigned long long)armConnection,
+                               (unsigned long long)armEpoch, phx_ss_last_reserved(c, 0),
+                               phx_ss_last_reserved(c, 1), phx_ss_last_reserved(c, 2),
+                               phx_ss_last_reserved(c, 3));
         goto out;
     }
     /* Publish ONLY the exact ticket the kernel acknowledged. An empty or mismatched ACK is an ABI violation, not a
@@ -805,22 +1387,28 @@ static int nvmtl_surf_share_publish_locked(uint32_t surfaceID, uint32_t plane, u
         static unsigned n;
         if (n++ < 8) nvmtl_ss_log_once("phx surf-share: surface %u arm ACK mismatch (local %llu, ack %llu)",
                                        surfaceID, (unsigned long long)seq, (unsigned long long)acked);
-        nvmtl_ss_evidence_line("phx surf-evidence: pid=%d op=arm surface=%u plane=%u seq=%llu result=ack-mismatch "
+        nvmtl_ss_evidence_line(surfaceID, armConnection, armEpoch,
+                               "phx surf-evidence: pid=%d op=arm surface=%u plane=%u seq=%llu result=ack-mismatch "
                                "state=%u status=%u ack=%llu conn=%llu epoch=%llu", (int)getpid(), surfaceID,
                                plane, (unsigned long long)seq, state, status, (unsigned long long)acked,
                                (unsigned long long)armConnection, (unsigned long long)armEpoch);
         goto out;
     }
-    nvmtl_ss_evidence_line("phx surf-evidence: pid=%d op=arm surface=%u plane=%u seq=%llu result=0 "
+    /* Time-sampled mode chooses this generation once, so ARM/READY/COMPOSITE are recorded together or not at all.
+     * The decision is a no-op when sampling is off (default) and never affects ARM/COMPOSITE themselves. */
+    nvmtl_ss_evidence_group(surfaceID, armConnection, armEpoch, seq);
+    nvmtl_ss_evidence_line_seq(surfaceID, armConnection, armEpoch, seq,
+                           "phx surf-evidence: pid=%d op=arm surface=%u plane=%u seq=%llu result=0 "
                            "state=%u status=%u ack=%llu conn=%llu epoch=%llu", (int)getpid(), surfaceID, plane,
                            (unsigned long long)seq, state, status, (unsigned long long)acked,
                            (unsigned long long)armConnection, (unsigned long long)armEpoch);
-    if (nvmtl_ss_evidence()) {
+    if (nvmtl_ss_evidence() || nvmtl_ss_unified()) {
         /* Read-only same-client query, opt-in only: proves READY names this exact version on the backing this
          * registration holds. It never changes publish success, fallback or ownership. */
         uint32_t readyState = 0, readyStatus = 0;
         const int ready = phx_ss_ready(c, surfaceID, plane, seq, &readyState, &readyStatus);
-        nvmtl_ss_evidence_line("phx surf-evidence: pid=%d op=ready surface=%u plane=%u seq=%llu result=%d "
+        nvmtl_ss_evidence_line_seq(surfaceID, armConnection, armEpoch, seq,
+                               "phx surf-evidence: pid=%d op=ready surface=%u plane=%u seq=%llu result=%d "
                                "state=%u status=%u conn=%llu epoch=%llu", (int)getpid(), surfaceID, plane,
                                (unsigned long long)seq, ready, readyState, readyStatus,
                                (unsigned long long)armConnection, (unsigned long long)armEpoch);
@@ -833,13 +1421,16 @@ static int nvmtl_surf_share_publish_locked(uint32_t surfaceID, uint32_t plane, u
         static unsigned n;
         if (n++ < 8) nvmtl_ss_log_once("phx surf-share: surface %u composite of seq %llu refused (%d/%u)", surfaceID,
                                        (unsigned long long)seq, comp, status);
-        nvmtl_ss_evidence_line("phx surf-evidence: pid=%d op=composite surface=%u plane=%u seq=%llu result=%d "
+        nvmtl_ss_evidence_line(surfaceID, armConnection, armEpoch,
+                               "phx surf-evidence: pid=%d op=composite surface=%u plane=%u seq=%llu result=%d "
                                "state=%u status=%u conn=%llu epoch=%llu", (int)getpid(), surfaceID, plane,
                                (unsigned long long)seq, comp, compState, status,
                                (unsigned long long)armConnection, (unsigned long long)armEpoch);
         goto out;
     }
-    nvmtl_ss_evidence_line("phx surf-evidence: pid=%d op=composite surface=%u plane=%u seq=%llu result=0 "
+    nvmtl_ss_sample_composited(surfaceID, armConnection, armEpoch, seq);
+    nvmtl_ss_evidence_line_seq(surfaceID, armConnection, armEpoch, seq,
+                           "phx surf-evidence: pid=%d op=composite surface=%u plane=%u seq=%llu result=0 "
                            "state=%u status=%u conn=%llu epoch=%llu", (int)getpid(), surfaceID, plane,
                            (unsigned long long)seq, compState, status,
                            (unsigned long long)armConnection, (unsigned long long)armEpoch);
@@ -957,7 +1548,8 @@ int nvmtl_surf_share_nominate_grant(const nvmtl_ss_grant *grant, const void *bas
     const uint64_t token = g_ss_nominate(base, span, grant->bo, grant->connection, grant->epoch);
     if (!token) return -1;
     if (tokenOut) *tokenOut = token;
-    nvmtl_ss_evidence_line("phx surf-evidence: pid=%d op=nominate surface=%u bo=%u conn=%llu epoch=%llu "
+    nvmtl_ss_evidence_line(grant->surfaceID, grant->connection, grant->epoch,
+                           "phx surf-evidence: pid=%d op=nominate surface=%u bo=%u conn=%llu epoch=%llu "
                            "span=%llu", (int)getpid(), grant->surfaceID, grant->bo,
                            (unsigned long long)grant->connection, (unsigned long long)grant->epoch,
                            (unsigned long long)span);
@@ -972,17 +1564,34 @@ int nvmtl_surf_share_claim_grant(const nvmtl_ss_grant *grant, uint64_t token)
     uint32_t handle = 0, wrapped = 0;
     uint64_t connection = 0, epoch = 0;
     if (g_ss_import_result(token, &handle, &connection, &epoch, &wrapped) != 0) return -1;
-    nvmtl_ss_evidence_line("phx surf-evidence: pid=%d op=map surface=%u bo=%u handle=%u wrapped=%u conn=%llu "
+    nvmtl_ss_evidence_line(grant->surfaceID, connection, epoch,
+                           "phx surf-evidence: pid=%d op=map surface=%u bo=%u handle=%u wrapped=%u conn=%llu "
                            "epoch=%llu", (int)getpid(), grant->surfaceID, grant->bo, handle, wrapped,
                            (unsigned long long)connection, (unsigned long long)epoch);
     if (!wrapped || handle != grant->bo || connection != grant->connection || epoch != grant->epoch) return -1;
     pthread_mutex_lock(&g_ss_lock);
-    const struct nvmtl_ss_binding *slot = binding_locked(grant->surfaceID);
+    struct nvmtl_ss_binding *slot = binding_locked(grant->surfaceID);
     const int owned = slot && slot->bo == grant->bo && slot->connection == grant->connection &&
                       slot->epoch == grant->epoch && grant->connection == g_ss_connection &&
                       grant->epoch == g_ss_epoch;
+    /* One wrapper now owns this grant. Two NVMTLTexture wrappers can wrap the same grant in one (connection,
+     * epoch) -- a device-cache eviction or a racing wrapper creation -- and each will retire exactly its own
+     * destructor. Count them so the first retire cannot drop the binding the survivor still uses. */
+    if (owned) slot->refs++;
     pthread_mutex_unlock(&g_ss_lock);
     return owned ? 0 : -1;
+}
+
+/* Undo the reference a successful claim added when the nominated import itself then failed. The caller is
+ * falling back to owns == 0, so the grant is not held by that buffer after all. */
+static void nvmtl_ss_release_claim_ref(const nvmtl_ss_grant *grant)
+{
+    pthread_mutex_lock(&g_ss_lock);
+    struct nvmtl_ss_binding *slot = binding_locked(grant->surfaceID);
+    if (slot && slot->bo == grant->bo && slot->connection == grant->connection &&
+        slot->epoch == grant->epoch && slot->refs)
+        slot->refs--;
+    pthread_mutex_unlock(&g_ss_lock);
 }
 
 void nvmtl_surf_share_withdraw_nomination(uint64_t token)
@@ -1008,6 +1617,13 @@ int nvmtl_surf_share_retire_grant(const nvmtl_ss_grant *grant)
         if (!b->surfaceID || b->bo != grant->bo || b->surfaceID != grant->surfaceID ||
             b->connection != grant->connection || b->epoch != grant->epoch)
             continue;
+        /* More than one live wrapper holds this grant: this destructor retires only ITS reference. Dropping the
+         * slot or calling RELEASE here would break the wrapper that is still importing/submitting over it. */
+        if (b->refs > 1) {
+            b->refs--;
+            pthread_mutex_unlock(&g_ss_lock);
+            return 0;
+        }
         *b = (struct nvmtl_ss_binding){0};
         c = nvmtl_ss_borrowed_client_locked();
         break;
@@ -1034,16 +1650,21 @@ int nvmtl_surf_share_import_host(uint32_t surfaceID, const void *base, uint64_t 
     const int nominated = nvmtl_surf_share_grant(surfaceID, &grant) == 0 &&
                           nvmtl_surf_share_nominate_grant(&grant, base, span, &token) == 0;
     int r = import(ctx, base, span);
-    int owned = 0;
+    int owned = 0, claimed = 0;
     if (nominated) {
-        owned = nvmtl_surf_share_claim_grant(&grant, token) == 0;
+        claimed = nvmtl_surf_share_claim_grant(&grant, token) == 0;
+        owned = claimed;
         nvmtl_surf_share_withdraw_nomination(token);
     }
     if (r && nominated) {
         /* The nominated attempt failed: retry the ordinary host import WITHOUT a nomination. That retry creates a
-         * Host Bo (or nothing), so it can never own the canonical grant. */
+         * Host Bo (or nothing), so it can never own the canonical grant. If the failed import had already
+         * reported the wrap, the reference its claim took is rolled back with it: refs must count only live
+         * hb.sharedGrant holders. */
+        if (claimed) nvmtl_ss_release_claim_ref(&grant);
         r = import(ctx, base, span);
         owned = 0;
+        claimed = 0;
     }
     if (r == 0) {
         /* grantOut names the identity this import was NOMINATED with; without a nomination it is zero, so a

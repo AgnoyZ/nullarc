@@ -930,6 +930,10 @@ static void nvmtl_surf_dirty(NVMTLCommandBuffer *cb, NVMTLTexture *t) {
     if (!cb || !t) return;
     NVMTLTexture *r = t->_parent ? t->_parent : t;
     if (!r->_surf && !r->_bufCopy) return;
+    // A pre-grant host-backed wrapper gets its selector-23 binding here, before the generation snapshot below:
+    // WindowServer's long-lived swapchain wrappers never see newTextureWithDescriptor again, so the lazy in-place
+    // upgrade is their only route to a publishable target.
+    nvmtl_surface_ensure_shared(t);
     // Snapshot the generation this write will make current before the part is sealed and before a CPU lock can
     // move the IOSurface seed. A surface without a shared binding keeps 0 and records no selector-23 frame.
     nvmtl_ss_mark_generation(t);
@@ -1068,6 +1072,7 @@ static void nvmtl_surface_in_for_cb(NVMTLCommandBuffer *cb, NVMTLTexture *t) {
     // Importing the old CPU surface here would run ahead of this buffer and
     // overwrite that earlier GPU write. Queue order or the application's event supplies the dependency.
     if (nvmtl_surface_pending_write(cb, r)) return;
+    nvmtl_surface_ensure_shared(t);
     [t nvmtlSurfaceIn];
 }
 static unsigned nvmtl_surf_id(NVMTLTexture *t) { NVMTLTexture *r = (t && t->_parent) ? t->_parent : t; return (r && r->_surf) ? (unsigned)IOSurfaceGetID(r->_surf) : 0u; }
@@ -1137,6 +1142,17 @@ unsigned long long nvmtl_tex_objs_live(void) {
     return made > gone ? made - gone : 0;
 }
 unsigned long long nvmtl_tex_objs_released(void) { return nvmtl_tex_objs_gone; }
+// One retired backing/view generation. It keeps the replaced VkImage / host buffer / VkImageView handles alive
+// until the owning texture dies: a command buffer that already recorded the old handles (it retained the
+// NVMTLTexture wrapper, and this object rides on the wrapper's dealloc) must never find them destroyed.
+@implementation NVMTLRetiredBacking
+- (void)dealloc {
+    if (_view) nvmtl_vk_image_view_destroy(_view);
+    if (_swzView) nvmtl_vk_image_view_destroy(_swzView);
+    if (_img.img) nvmtl_vk_image_destroy(&_img);
+    if (_buf.buf) nvmtl_vk_buffer_destroy(&_buf);
+}
+@end
 @implementation NVMTLTexture
 + (instancetype)alloc { nvmtl_tex_objs_made++; return [super alloc]; }
 - (void)setResponsibleProcess:(int)pid { static int said; if (!said++) nvlog("setResponsibleProcess: pid %d on a texture - per-process attribution is not kept; nothing to set (said once)", pid); }
@@ -1152,6 +1168,7 @@ unsigned long long nvmtl_tex_objs_released(void) { return nvmtl_tex_objs_gone; }
 extern int nvmtl_depthfmt_public(MTLPixelFormat, uint32_t *, uint32_t *);
 - (nvk_image *)nvi { return _parent ? [_parent nvi] : &_i; }
 - (void *)nvview {
+    nvmtl_surface_ensure_shared(self);   // lazy epoch upgrade: run before any handle is read or built
     nvk_image *image = [self nvi];
     if (image->fmt == VK_FORMAT_D16_UNORM_S8_UINT || image->fmt == VK_FORMAT_D24_UNORM_S8_UINT || image->fmt == VK_FORMAT_D32_SFLOAT_S8_UINT) {
         uint32_t format = 0, aspect = 0;
@@ -1165,7 +1182,7 @@ extern int nvmtl_depthfmt_public(MTLPixelFormat, uint32_t *, uint32_t *);
     }
     return _ownView ? _ownView : image->view;
 }
-- (void *)nvsampleview { return _swzView ? _swzView : [self nvview]; }
+- (void *)nvsampleview { nvmtl_surface_ensure_shared(self); return _swzView ? _swzView : [self nvview]; }
 /* MTLTextureDescriptor.swizzle applies when the texture is sampled or read, not to attachments or shader writes, so it
  * gets a view of its own for the sampled binds and the identity view stays for everything else. IconServices hands
  * gray + alpha image layers over as RG8 with swizzle (r, r, r, g); with the swizzle dropped, alpha landed in green. */
@@ -1201,6 +1218,16 @@ void nvmtl_texture_desc_swizzle(NVMTLTexture *t, MTLTextureDescriptor *d) {
     if (_stTwin.img) nvmtl_vk_image_destroy(&_stTwin);
     if (!_parent && _vramOn) { nvmtl_vk_buffer_destroy(&_vramBuf); _vramOn = NO; }
     if (!_parent && (_hostOn || _hostCopy)) { nvmtl_vk_buffer_destroy(&_hostBuf); _hostOn = _hostCopy = NO; }
+    if (!_parent && _retiredBackings) {   // in-place upgrades: the replaced images/buffers/views die with the root
+        for (NVMTLRetiredBacking *old in _retiredBackings) {
+            if (old->_img.img) nvmtl_vk_image_destroy(&old->_img);
+            if (old->_buf.buf) nvmtl_vk_buffer_destroy(&old->_buf);
+            if (old->_view) nvmtl_vk_image_view_destroy(old->_view);
+            if (old->_swzView) nvmtl_vk_image_view_destroy(old->_swzView);
+            old->_img = (nvk_image){0}; old->_buf = (nvk_buffer){0}; old->_view = old->_swzView = NULL;
+        }
+        _retiredBackings = nil;
+    }
     if (_surfOwned && _surf) CFRelease(_surf);
     if (_subHeap) { NVMTLHeap *h = _subHeap; NSUInteger c = _subCharge; _subHeap = nil; _subCharge = 0;
                     if (_subPlaced && c) { _subPlaced = NO; [h nvmtlGiveRange:_heapOffset length:c]; }
@@ -1586,6 +1613,7 @@ static NVMTLTexture *nvmtl_texbuf_view(NVMTLTexture *t, MTLPixelFormat f) {
     v->_viewType = (uint32_t)self.textureType;
     v->_viewSlices = _parent ? _viewSlices : (v->_viewType == 7 ? 1 : ([self nvi]->layers ?: 1));
     v->_baseSlice = _baseSlice; v->_baseLevel = _baseLevel + (uint32_t)levels.location;
+    v->_viewGen = (v->_parent ?: self)->_iGen;   // start in sync with the root image the handles were built against
     extern int nvmtl_pixfmt_public(MTLPixelFormat f, uint32_t *vk, uint32_t *bpp, int *a8);
     extern int nvmtl_depthfmt_public(MTLPixelFormat f, uint32_t *vk, uint32_t *aspect);
     uint32_t dvk = 0, dasp = 0;
@@ -1632,6 +1660,7 @@ static uint32_t nvmtl_tex_attach_vkfmt(NVMTLTexture *t, int *a8) {
     v->_viewParent = self; v->_relativeLevel = (uint32_t)levels.location; v->_relativeSlice = (uint32_t)slices.location;
     v->_viewType = (uint32_t)tt; v->_viewSlices = (uint32_t)slices.length;
     v->_baseSlice = _baseSlice + (uint32_t)slices.location; v->_baseLevel = _baseLevel + (uint32_t)levels.location;
+    v->_viewGen = (v->_parent ?: self)->_iGen;   // start in sync with the root image the handles were built against
     extern int nvmtl_pixfmt_public(MTLPixelFormat f, uint32_t *vk, uint32_t *bpp, int *a8);
     extern int nvmtl_depthfmt_public(MTLPixelFormat f, uint32_t *vk, uint32_t *aspect);
     uint32_t depthFormat = 0, depthAspect = 0;
