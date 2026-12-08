@@ -1165,6 +1165,77 @@ static void testConcurrentImportOwnership() {
     std::puts("[PASS] concurrent imports yield at most one grant owner; the loser cannot retire it");
 }
 
+// Two NVMTLTexture wrappers can wrap the SAME canonical grant inside one (connection, epoch): a device-cache
+// eviction or a racing wrapper creation makes both imports report the wrap, so both own it. Retiring one wrapper
+// must only drop its own reference; only the LAST owner may clear the slot and issue the single RELEASE. This is
+// the same grant-shared case the earlier duplicate-view test cannot produce (there Mesa reuses the wrapper and the
+// second import owns nothing).
+static void testSharedGrantTwoOwners() {
+    resetNominationFakes();
+    enable();
+    phxtest::FakeSurfShareWorld world;
+    gWorld = &world;
+    phxtest::FakeSurfShareTransport *conn = world.connect(true);
+    gConn = world.idOf(conn);
+    gNext = conn;
+    gSubmitConn = conn;
+    gPhxSsTransportFactory = &fakeFactory;
+    int capable = 0;
+    phx_ss_client *client = phx_ss_open(&capable);
+    assert(client && capable);
+    phx_ss_adopt_process_client(client);
+    assert(nvmtl_ss_provider_adopt_for_test(gConn, &capable));
+
+    constexpr uint32_t kSurf = 0x7F01;
+    const void *base = (const void *)0x60000;
+    constexpr uint64_t kSpan = 0x4000;
+    assert(nvmtl_surf_share_bind(kSurf, 0, 1, 1024, 1024, 4096, 4194304ull) == 0);
+
+    auto importOwner = [&](nvmtl_ss_grant *grant) {
+        FakeImport f;
+        f.outcome = NOM_WRAP;
+        int owns = -1;
+        assert(nvmtl_surf_share_import_host(kSurf, base, kSpan, standInImport, &f, grant, &owns) == 0);
+        assert(owns == 1 && grant->bo);
+    };
+
+    // The fake memoizes "this canonical BO is already wrapped"; clear it so the second independent wrapper also
+    // reports the exact wrap. Production has no such memo: each wrapper's import really can wrap the grant.
+    nvmtl_ss_grant a, b;
+    importOwner(&a);
+    gWrapped = FakeWrapped{};
+    importOwner(&b);
+    assert(a.bo == b.bo && a.surfaceID == kSurf && b.surfaceID == kSurf);
+
+    nvmtl_ss_grant now;
+    assert(nvmtl_surf_share_grant(kSurf, &now) == 0 && now.bo == a.bo);
+    const int callsBefore = conn->calls();
+    // First destroy: only this wrapper's reference goes; the binding and its RELEASE stay for the survivor.
+    assert(nvmtl_surf_share_retire_grant(&a) == 0);
+    assert(conn->calls() == callsBefore);
+    assert(nvmtl_surf_share_grant(kSurf, &now) == 0 && now.bo == a.bo);
+    // Last destroy: exactly one RELEASE, and the binding is gone.
+    assert(nvmtl_surf_share_retire_grant(&b) == 0);
+    assert(conn->calls() == callsBefore + 1);
+    assert(nvmtl_surf_share_grant(kSurf, &now) == -1 && now.bo == 0);
+
+    // The opposite destroy order is equivalent.
+    assert(nvmtl_surf_share_bind(kSurf, 0, 1, 1024, 1024, 4096, 4194304ull) == 0);
+    importOwner(&a);
+    gWrapped = FakeWrapped{};
+    importOwner(&b);
+    assert(nvmtl_surf_share_retire_grant(&b) == 0);
+    assert(nvmtl_surf_share_grant(kSurf, &now) == 0 && now.bo == a.bo);
+    assert(nvmtl_surf_share_retire_grant(&a) == 0);
+    assert(nvmtl_surf_share_grant(kSurf, &now) == -1);
+
+    phx_ss_clear_submits();
+    nvmtl_surf_share_close();
+    gPhxSsTransportFactory = nullptr;
+    gWorld = nullptr;
+    std::puts("[PASS] two wrappers of one grant retire in either order; exactly one RELEASE");
+}
+
 } // namespace
 
 int main() {
@@ -1180,6 +1251,7 @@ int main() {
     testSlotContentionKeepsWinner();
     testImportOutcomeDecidesOwnership();
     testDuplicateViewDestroyOrder();
+    testSharedGrantTwoOwners();
     testSameNumberNewGrantSurvivesOldRetire();
     testConcurrentImportOwnership();
     std::puts("=== all provider seam tests PASSED ===");

@@ -508,6 +508,155 @@ void testSustainedRecycling() {
     phx_os_ctx_destroy(os);
 }
 
+// The superseded-Composited TTL (#1B): a Composited version strictly OLDER than a newer Composited/Presented
+// version of the same key can never be presented again (presentLatched orders on the newest composite), so after
+// kSrSupersededCompositedTtlNs advance() fails it. The NEWEST Composited is never taken, nothing expires at
+// nowNs == 0 (the deterministic clock), and a steady ARM -> COMPOSITE stream with no present can run far past
+// kSrSlots because the superseded versions are freed.
+void testSupersededCompositedTtl() {
+    phx_os_ctx *os = makeOs();
+    FakeRetire r; r.retiredSeq = 1000000;   // every ticket has retired: arm starts Ready
+    sched::SurfState st = sched::SurfState::None;
+
+    sched::SurfaceReady sr;
+    CHECK(sr.init(os, nullptr, &r, 1000 * kMs) == Status::Ok);
+    CHECK(sr.arm(70, 0, 1, 7, kRef, 1, 0) == Status::Ok);
+    CHECK(sr.composited(70, 0, 1, 7, 0) == Status::Ok);
+    CHECK(sr.arm(70, 0, 2, 7, kRef, 1, 0) == Status::Ok);
+    CHECK(sr.composited(70, 0, 2, 7, 0) == Status::Ok);
+
+    // At nowNs == 0 and before the TTL the superseded version is untouched (the deterministic-clock guard).
+    sr.advance(0);
+    CHECK(sr.stateOf(70, 0, 1, &st) == Status::Ok && st == sched::SurfState::Composited);
+    sr.advance(sched::kSrSupersededCompositedTtlNs - 1);
+    CHECK(sr.stateOf(70, 0, 1, &st) == Status::Ok && st == sched::SurfState::Composited);
+    // At the TTL it is Failed; the NEWEST Composited (seq 2) is never taken and stays presentable.
+    sr.advance(sched::kSrSupersededCompositedTtlNs);
+    CHECK(sr.stateOf(70, 0, 1, &st) == Status::Ok && st == sched::SurfState::Failed);
+    CHECK(sr.stateOf(70, 0, 2, &st) == Status::Ok && st == sched::SurfState::Composited);
+    CHECK(sr.presentLatched(70, 0, 2, 0, 1, 0) == Status::Ok);
+    sr.destroy();
+
+    // Steady state, never a present: 4x kSrSlots frames on one key. Every arm must still be accepted, because
+    // each superseded version expires one TTL after it was composited; a capacity refusal would be Busy.
+    sched::SurfaceReady sr2;
+    CHECK(sr2.init(os, nullptr, &r, 1000 * kMs) == Status::Ok);
+    const uint64_t step = kMs;   // 1 ms per frame: the 500 ms TTL covers 500 superseded records
+    for (uint64_t frame = 1; frame <= 4ull * sched::kSrSlots; frame++) {
+        const uint64_t now = frame * step;
+        sr2.advance(now);
+        CHECK(sr2.arm(70, 0, frame, 7, kRef, 1, now) == Status::Ok);
+        CHECK(sr2.composited(70, 0, frame, 7, now) == Status::Ok);
+        CHECK(sr2.stats().used <= sched::kSrSlots);
+    }
+    CHECK(sr2.stats().evicted > 0u);    // capacity came from expired (Failed) records, not from live ones
+    CHECK(sr2.stats().used <= sched::kSrSlots);
+    sr2.destroy();
+
+    phx_os_ctx_destroy(os);
+}
+
+// The un-consumed Ready TTL (#1B): a Ready version nobody composites is Failed after kSrUnconsumedReadyTtlNs,
+// freeing slot capacity. Producing keeps its own 100 ms deadline, and nowNs == 0 expires nothing.
+void testUnconsumedReadyTtl() {
+    phx_os_ctx *os = makeOs();
+    FakeRetire r; r.retiredSeq = 1000000;
+    sched::SurfState st = sched::SurfState::None;
+
+    sched::SurfaceReady sr;
+    CHECK(sr.init(os, nullptr, &r, 1000 * kMs) == Status::Ok);
+    CHECK(sr.arm(80, 0, 1, 7, kRef, 1, 0) == Status::Ok);
+    CHECK(sr.stateOf(80, 0, 1, &st) == Status::Ok && st == sched::SurfState::Ready);
+    sr.advance(0);
+    CHECK(sr.stateOf(80, 0, 1, &st) == Status::Ok && st == sched::SurfState::Ready);
+    sr.advance(sched::kSrUnconsumedReadyTtlNs - 1);
+    CHECK(sr.stateOf(80, 0, 1, &st) == Status::Ok && st == sched::SurfState::Ready);
+    sr.advance(sched::kSrUnconsumedReadyTtlNs);
+    CHECK(sr.stateOf(80, 0, 1, &st) == Status::Ok && st == sched::SurfState::Failed);
+    CHECK(sr.composited(80, 0, 1, 7, 0) == Status::Faulted);   // never silently consumed after expiry
+
+    // Producing is unchanged: its own deadline (1000 ms here) still fails it, independent of the Ready TTL.
+    r.retiredSeq = 0;   // seq 1 has not retired: arm starts Producing
+    CHECK(sr.arm(81, 0, 1, 7, kRef, 1, 0) == Status::Ok);
+    sr.advance(999 * kMs);
+    CHECK(sr.stateOf(81, 0, 1, &st) == Status::Ok && st == sched::SurfState::Producing);
+    sr.advance(1000 * kMs);
+    CHECK(sr.stateOf(81, 0, 1, &st) == Status::Ok && st == sched::SurfState::Failed);
+    sr.destroy();
+
+    // Capacity: a table full of orphaned Ready records is refused Busy; after the TTL fails them all, the same
+    // arm succeeds because slotLocked reclaims a Failed record.
+    r.retiredSeq = 1000000;
+    sched::SurfaceReady sr2;
+    CHECK(sr2.init(os, nullptr, &r, 1000 * kMs) == Status::Ok);
+    for (uint32_t i = 0; i < sched::kSrSlots; i++)
+        CHECK(sr2.arm(2000 + i, 0, 1, 7, kRef, 1, 0) == Status::Ok);
+    CHECK_EQ(sr2.stats().used, sched::kSrSlots);
+    CHECK(sr2.arm(9999, 0, 1, 7, kRef, 1, 0) == Status::Busy);
+    sr2.advance(sched::kSrUnconsumedReadyTtlNs);
+    CHECK_EQ(sr2.stats().ready, 0u);
+    CHECK_EQ(sr2.stats().failed, sched::kSrSlots);
+    CHECK(sr2.arm(9999, 0, 1, 7, kRef, 1, sched::kSrUnconsumedReadyTtlNs) == Status::Ok);
+    CHECK_EQ(sr2.stats().evicted, 1u);
+    sr2.destroy();
+
+    phx_os_ctx_destroy(os);
+}
+
+// Neither the NEWEST Composited version nor any Presented frame may be expired by a TTL, no matter how old: the
+// first is the only presentable frame of its key, the second is what the display is showing.
+void testNewestCompositedAndPresentedImmutable() {
+    phx_os_ctx *os = makeOs();
+    FakeRetire r; r.retiredSeq = 1000000;
+    sched::SurfState st = sched::SurfState::None;
+    sched::SurfaceReady sr;
+    CHECK(sr.init(os, nullptr, &r, 1000 * kMs) == Status::Ok);
+
+    CHECK(sr.arm(90, 0, 1, 7, kRef, 1, 0) == Status::Ok);   // key 90: the newest (only) Composited
+    CHECK(sr.composited(90, 0, 1, 7, 0) == Status::Ok);
+    CHECK(sr.arm(91, 0, 1, 7, kRef, 1, 0) == Status::Ok);   // key 91: Presented
+    CHECK(sr.composited(91, 0, 1, 7, 0) == Status::Ok);
+    CHECK(sr.presentLatched(91, 0, 1, 0, 1, 0) == Status::Ok);
+
+    for (int i = 0; i < 4; i++) sr.advance(30ull * 1000 * kMs);   // 30 s per step, 2 minutes in total
+    CHECK(sr.stateOf(90, 0, 1, &st) == Status::Ok && st == sched::SurfState::Composited);
+    CHECK(sr.stateOf(91, 0, 1, &st) == Status::Ok && st == sched::SurfState::Presented);
+    CHECK(sr.presentLatched(90, 0, 1, 0, 1, 0) == Status::Ok);   // the newest Composited is still presentable
+    CHECK(sr.newest(91, 0, sched::SurfState::Composited, nullptr, &st) && st == sched::SurfState::Presented);
+
+    sr.destroy();
+    phx_os_ctx_destroy(os);
+}
+
+// The end-to-end contract surfaceResolve()/surfaceDcnAcquire() now enforce: newest(atLeast = Composited) may
+// return an already-Presented frame, and presentLatched() refuses it. Filtering to Composited is therefore what
+// keeps a re-flip of an unchanged buffer from arming a doomed latch (phxfb_zc_present_refused) instead of
+// reporting a new present.
+void testPresentedFrameIsNotComposited() {
+    phx_os_ctx *os = makeOs();
+    FakeRetire r; r.retiredSeq = 1000000;
+    sched::SurfState st = sched::SurfState::None;
+    uint64_t seq = 0;
+    sched::SurfaceReady sr;
+    CHECK(sr.init(os, nullptr, &r, 1000 * kMs) == Status::Ok);
+    CHECK(sr.arm(95, 0, 1, 7, kRef, 1, 0) == Status::Ok);
+    CHECK(sr.composited(95, 0, 1, 7, 0) == Status::Ok);
+    CHECK(sr.presentLatched(95, 0, 1, 0, 1, 0) == Status::Ok);
+
+    // newest() at Composited returns the Presented version (atLeast is inclusive) ...
+    CHECK(sr.newest(95, 0, sched::SurfState::Composited, &seq, &st));
+    CHECK_EQ(seq, 1ull);
+    CHECK(st == sched::SurfState::Presented);
+    // ... and presentLatched() accepts ONLY Composited, so that version must not be handed to it.
+    CHECK(sr.presentLatched(95, 0, 1, 0, 2, 0) == Status::NotReady);
+    // The consumer still sees the on-screen frame through the Ready-or-later view.
+    CHECK(sr.newest(95, 0, sched::SurfState::Ready, &seq, &st));
+    CHECK(st == sched::SurfState::Presented);
+
+    sr.destroy();
+    phx_os_ctx_destroy(os);
+}
+
 void testWait() {
     phx_os_ctx *os = makeOs();
     FakeRetire r; r.os = os;
@@ -558,6 +707,10 @@ int main() {
     testCancelPermissionAndLastFrame();
     testGenerationReset();
     testSustainedRecycling();
+    testSupersededCompositedTtl();
+    testUnconsumedReadyTtl();
+    testNewestCompositedAndPresentedImmutable();
+    testPresentedFrameIsNotComposited();
     testWait();
     printf("test_surface_ready: OK\n");
     return 0;

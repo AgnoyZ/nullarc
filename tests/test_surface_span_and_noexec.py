@@ -69,7 +69,18 @@ def check_span_rule():
 
     n = plugin.read_text()
     assert '#include "../uapi/phx_surf_span.h"' in n
-    assert n.count('phx_surface_export_span(') == 2, 'plugin bind and import must share the helper'
+    # Every span the plugin derives -- the bind, the host import, and the lazy epoch re-import of a long-lived
+    # wrapper -- goes through the ONE helper. The count is a lower bound so a new import site may not fork the rule.
+    assert n.count('phx_surface_export_span(') >= 2, 'plugin bind and import must share the helper'
+    upgrade_at = n.find('static void nvmtl_surface_upgrade_root_locked(')
+    if upgrade_at >= 0:
+        brace = n.index('{', upgrade_at)
+        depth, end = 1, brace + 1
+        while depth:
+            depth += (n[end] == '{') - (n[end] == '}')
+            end += 1
+        assert 'phx_surface_export_span(' in n[upgrade_at:end], \
+            'the lazy epoch upgrade must use the shared helper'
     assert 'alloc + al - 1' not in n, 'plugin still re-implements the span formula inline'
     print('[PASS] the probe and NVMTLDriver share one page-aligned export/import span rule')
 

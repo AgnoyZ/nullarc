@@ -7,6 +7,8 @@
 // therefore rejected that valid reply (0x0201 != 1). This test calls the same `decodeHelloReply` that both real
 // transports (owning IokitTransport and borrowing BorrowedN48nTransport) use, and pins:
 //   * the actual gate-on reply 0xC0201 and gate-off 0xC0001 decode as ABI 1 with the right capability;
+//   * LIVEDIAG (bit 10, the refusal-liveness proof) is accepted ONLY together with SURFSHARE, so an old kernel
+//     (bit clear) keeps livecap unknown while a new one reports it;
 //   * a genuinely wrong ABI/version is still rejected, including an unknown flag bit (fail closed);
 //   * an empty/short reply and an I/O failure are rejected.
 //
@@ -21,16 +23,25 @@ namespace {
 constexpr uint64_t kHelloMinor12 = static_cast<uint64_t>(PHXN_ABI_MINOR) << 16;   // 0xC0000
 constexpr uint64_t kGateOff = PHXN_ABI_VERSION | kHelloMinor12;                    // 0xC0001
 constexpr uint64_t kSurfShareGranted = PHXN_ABI_VERSION | kHelloMinor12 | PHXN_HELLO_F_SURFSHARE;  // 0xC0201
+constexpr uint64_t kSurfShareLive = kSurfShareGranted | PHXN_HELLO_F_LIVEDIAG;     // 0xC0601
 
 void test_live_gate_on_reply() {
     bool capable = false;
-    assert(phx::share::decodeHelloReply(true, 4, kSurfShareGranted, &capable));
+    bool liveDiag = false;
+    assert(phx::share::decodeHelloReply(true, 4, kSurfShareGranted, &capable, &liveDiag));
     assert(capable);
+    assert(!liveDiag);   // an older kernel grants SURFSHARE but not the liveness proof
     assert(kSurfShareGranted == 0xC0201ull);
+    // The new kernel grants both from the same reply.
+    capable = false;
+    liveDiag = false;
+    assert(phx::share::decodeHelloReply(true, 4, kSurfShareLive, &capable, &liveDiag));
+    assert(capable && liveDiag);
+    assert(kSurfShareLive == 0xC0601ull);
     // Without the minor request the same grant is 0x0201; version 1 with the SURFSHARE bit, still valid.
     assert(phx::share::decodeHelloReply(true, 4, 0x0201ull, &capable));
     assert(capable);
-    std::cout << "[PASS] live gate-on reply 0xC0201 decodes as ABI 1 with SURFSHARE\n";
+    std::cout << "[PASS] live gate-on reply decodes SURFSHARE, and LIVEDIAG only when granted with it\n";
 }
 
 void test_gate_off_reply() {
@@ -51,8 +62,10 @@ void test_wrong_abi_is_rejected() {
     assert(!phx::share::decodeHelloReply(true, 4, kGateOff + 1u, &capable));              // version 2
     assert(!phx::share::decodeHelloReply(true, 4, kSurfShareGranted & ~0xffull, &capable));  // version 0 + grant
     assert(!phx::share::decodeHelloReply(true, 4, 0x000C0A01ull, &capable));              // 10.1, not 1.x
+    // LIVEDIAG without a SURFSHARE grant is not a reply shape this kernel produces: fail closed.
+    assert(!phx::share::decodeHelloReply(true, 4, kGateOff | PHXN_HELLO_F_LIVEDIAG, &capable));
     // An undefined flag in the version field is a different ABI to this client, never silently masked.
-    assert(!phx::share::decodeHelloReply(true, 4, kGateOff | (1ull << 10), &capable));
+    assert(!phx::share::decodeHelloReply(true, 4, kGateOff | (1ull << 11), &capable));
     assert(!phx::share::decodeHelloReply(true, 4, 0, &capable));
     assert(capable);   // rejections leave the caller's output untouched
     std::cout << "[PASS] genuinely wrong ABI / unknown flag rejected\n";
