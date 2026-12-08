@@ -172,6 +172,11 @@ enum {
  * device-epoch-bound token: possession alone is NOT authorization (the shell re-checks the calling task's
  * IOSurface reference on every import) — it only lets the registry find the shared entry and reject stale ones. */
 #define PHXN_HELLO_F_SURFSHARE (1u << 9)   /* request the capability in Hello; also accepted together with MINOR */
+/* Request/GRANT the refusal-liveness diagnostic.  This bit is the ONLY proof that reserved[3] on a reason=1
+ * EXPORT refusal is a real live-entry count: an older kernel neither accepts the request nor returns the bit, so
+ * a plugin line built against it carries live=0 only because the whole reserved block is zero.  Consumers must
+ * keep liveness unknown unless this bit was granted by the same connection; live=0 alone is not proof. */
+#define PHXN_HELLO_F_LIVEDIAG  (1u << 10)
 #define PHXN_SURF_SHARE_VERSION 1u
 
 enum {
@@ -225,7 +230,15 @@ struct phxn_surf_share {
     uint32_t status;       /* out: phx::Status (0 = Ok) */
     uint32_t state;        /* out: PHXN_SS_STATE_* */
     uint32_t flags;        /* in: PHXN_SS_PERM_* on export/import */
-    uint32_t reserved[4];
+    uint32_t reserved[4];  /* in: MUST be 0. out (refusals only): counts-only diagnostic —
+                            *   ARM Busy: [0] reason (1 per-surface pending quota, 2 global record table),
+                            *              [1] live version records, [2] in-flight versions for this key, [3] kSrSlots;
+                            *   EXPORT NoResources: [0] reason (1 share entry, 2 share ref, 3 BoTable BO),
+                            *              [1] occupancy of that bound, [2] its cap,
+                            *              [3] (reason 1 only) of [1], how many entries are still live rather than
+                            *                  revoked-but-unreleased; [1]-[3] is the stale-reference backlog.
+                            *              [3] is 0 for reasons 2 and 3.
+                            * Never a handle, address, cookie or content; the status code is unchanged. */
 };
 static_assert(sizeof(struct phxn_surf_share) == 96, "phxn_surf_share is 96 B");
 

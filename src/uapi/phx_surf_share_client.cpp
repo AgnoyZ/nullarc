@@ -221,14 +221,18 @@ Result Client::cancel(uint32_t surfaceID, uint32_t plane, uint64_t seq) {
     return callOp(PHXN_SS_OP_CANCEL, s);
 }
 
-bool decodeHelloReply(bool callOk, uint32_t outCount, uint64_t reply, bool *capableOut) {
+bool decodeHelloReply(bool callOk, uint32_t outCount, uint64_t reply, bool *capableOut, bool *liveDiagOut) {
     if (!callOk || outCount < 1) return false;
     // scalarOutput[0] = ABI version (low 16) | minor << 16 | the capability bits the kernel actually GRANTED.
     // Only defined returned capability bits may be removed before the version check: masking more would hide a
     // genuinely wrong ABI, masking none (the old code) rejects a valid gate-on reply like 0xC0201.
-    constexpr uint64_t kGrantedCapabilityBits = PHXN_HELLO_F_SURFSHARE;
+    constexpr uint64_t kGrantedCapabilityBits = PHXN_HELLO_F_SURFSHARE | PHXN_HELLO_F_LIVEDIAG;
     if ((reply & 0xffffu & ~kGrantedCapabilityBits) != PHXN_ABI_VERSION) return false;
+    // LIVEDIAG is meaningful only as an ADDITION to a SURFSHARE grant from the same reply; a reply that claims it
+    // without SURFSHARE is not a shape this kernel can produce, so fail closed rather than trust reserved[3].
+    if ((reply & PHXN_HELLO_F_LIVEDIAG) && !(reply & PHXN_HELLO_F_SURFSHARE)) return false;
     if (capableOut) *capableOut = (reply & PHXN_HELLO_F_SURFSHARE) != 0;
+    if (liveDiagOut) *liveDiagOut = (reply & PHXN_HELLO_F_LIVEDIAG) != 0;
     return true;
 }
 
@@ -239,12 +243,35 @@ namespace {
 //   * IokitTransport opens and owns its connection (offline probes / a caller with no other N48N client);
 //   * BorrowedN48nTransport wraps the RADV winsys's already-open connection, never opens or closes it.
 // Neither opens a second connection behind the caller's back: the borrow path is the production one.
-bool n48nHello(io_connect_t conn, bool *capableOut) {
-    uint64_t in[2] = {PHXN_ABI_VERSION, PHXN_HELLO_F_MINOR | PHXN_HELLO_F_SURFSHARE};
-    uint64_t out[4] = {};
-    uint32_t outCount = 4;
-    const kern_return_t kr = IOConnectCallScalarMethod(conn, PHXN_SEL_HELLO, in, 2, out, &outCount);
-    return decodeHelloReply(kr == KERN_SUCCESS, outCount, out[0], capableOut);
+bool n48nHello(io_connect_t conn, bool *capableOut, bool *liveDiagOut) {
+    // Compatibility: an OLD kernel rejects the whole request with kIOReturnBadArgument as soon as it sees an
+    // unknown want bit (the e856 doHello does exactly that).  Sending LIVEDIAG unconditionally would therefore
+    // cost that connection its otherwise-supported SURFSHARE.  Ask for everything first; if the kernel refuses the
+    // flags, retry once on the SAME connection with the legacy flags the old kernel understands.  That retry can
+    // only succeed on an old kernel, which then reports livecap=unknown (bit clear).  Any other error keeps its
+    // real meaning and is not retried.
+    const uint64_t legacy = static_cast<uint64_t>(PHXN_HELLO_F_MINOR) | PHXN_HELLO_F_SURFSHARE;
+    const uint64_t want = legacy | PHXN_HELLO_F_LIVEDIAG;
+    auto call = [&](uint64_t flags, uint64_t *reply, uint32_t *count) -> kern_return_t {
+        uint64_t in[2] = {PHXN_ABI_VERSION, flags};
+        uint64_t out[4] = {};
+        uint32_t n = 4;
+        const kern_return_t kr = IOConnectCallScalarMethod(conn, PHXN_SEL_HELLO, in, 2, out, &n);
+        *reply = out[0];
+        *count = n;
+        return kr;
+    };
+    uint64_t reply = 0;
+    uint32_t count = 0;
+    kern_return_t kr = call(want, &reply, &count);
+    if (kr == kIOReturnBadArgument) {
+        // The base request is well-formed, so a BadArgument is the kernel refusing the unknown LIVEDIAG bit:
+        // negotiate the old contract instead.  A second failure is reported as that failure.
+        kr = call(legacy, &reply, &count);
+        if (kr != KERN_SUCCESS) return false;
+        return decodeHelloReply(true, count, reply, capableOut, liveDiagOut);
+    }
+    return decodeHelloReply(kr == KERN_SUCCESS, count, reply, capableOut, liveDiagOut);
 }
 
 bool n48nCall(io_connect_t conn, const phxn_surf_share &in, phxn_surf_share *out) {
@@ -266,28 +293,39 @@ public:
         }
         // open on an already-open transport re-negotiates Hello on THIS io_connect_t; it never opens a second one.
         bool capable = false;
-        if (!n48nHello(conn_, &capable)) { close(); return false; }
+        bool liveDiag = false;
+        if (!n48nHello(conn_, &capable, &liveDiag)) { close(); return false; }
         capable_.store(capable, std::memory_order_release);
+        liveDiag_.store(liveDiag, std::memory_order_release);
         return true;
     }
     bool renegotiate() override {
         if (!conn_) return false;
         bool capable = false;
-        if (!n48nHello(conn_, &capable)) { capable_.store(false, std::memory_order_release); return false; }
+        bool liveDiag = false;
+        if (!n48nHello(conn_, &capable, &liveDiag)) {
+            capable_.store(false, std::memory_order_release);
+            liveDiag_.store(false, std::memory_order_release);
+            return false;
+        }
         capable_.store(capable, std::memory_order_release);
+        liveDiag_.store(liveDiag, std::memory_order_release);
         return true;
     }
     void close() override {
         if (conn_) { IOServiceClose(conn_); conn_ = 0; }
         capable_.store(false, std::memory_order_release);
+        liveDiag_.store(false, std::memory_order_release);
     }
     bool capable() const override { return capable_.load(std::memory_order_acquire); }
+    bool liveDiag() const override { return liveDiag_.load(std::memory_order_acquire); }
     bool call(const phxn_surf_share &in, phxn_surf_share *out) override { return n48nCall(conn_, in, out); }
 private:
     io_connect_t conn_ = 0;
     // Read by the plugin's concurrent capability checks while a Hello may be in flight; a plain bool would be a
     // data race. Release/acquire pairs the published answer with the call that produced it.
     std::atomic<bool> capable_{false};
+    std::atomic<bool> liveDiag_{false};
 };
 
 class BorrowedN48nTransport final : public Transport {
@@ -297,14 +335,20 @@ public:
     bool open() override {
         if (!conn_) return false;
         bool capable = false;
-        const bool recognized = n48nHello(conn_, &capable);   // re-negotiate on the SAME connection; no IOServiceOpen
+        bool liveDiag = false;
+        const bool recognized = n48nHello(conn_, &capable, &liveDiag);   // re-negotiate on the SAME connection; no IOServiceOpen
         capable_.store(capable, std::memory_order_release);
+        liveDiag_.store(liveDiag, std::memory_order_release);
         recognized_.store(recognized, std::memory_order_release);
         return recognized;
     }
     bool renegotiate() override { return open(); }
-    void close() override { capable_.store(false, std::memory_order_release); }   // never IOServiceClose: RADV does
+    void close() override {
+        capable_.store(false, std::memory_order_release);   // never IOServiceClose: RADV does
+        liveDiag_.store(false, std::memory_order_release);
+    }
     bool capable() const override { return capable_.load(std::memory_order_acquire); }
+    bool liveDiag() const override { return liveDiag_.load(std::memory_order_acquire); }
     // True when Hello was decoded for this connection, whether or not the gate granted SURFSHARE. A wrong/older
     // ABI or an I/O failure is not recognized: there is nothing to renegotiate later.
     bool recognized() const { return recognized_.load(std::memory_order_acquire); }
@@ -313,6 +357,7 @@ private:
     io_connect_t conn_ = 0;
     std::atomic<bool> capable_{false};
     std::atomic<bool> recognized_{false};
+    std::atomic<bool> liveDiag_{false};
 };
 } // namespace
 

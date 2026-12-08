@@ -175,8 +175,12 @@ bool SurfaceShare::cookieValid(uint64_t cookie, uint32_t *slot, uint32_t *gen) c
 // ---- export --------------------------------------------------------------------------------------------------
 Status SurfaceShare::exportBacking(uint32_t surfaceID, const SurfaceLayout &layout, phx_os_mem *mem, uint32_t perm,
                                    int32_t exporterPid, void *identity, SharedRef *out, uint64_t *cookieOut,
-                                   phx_os_mem **canonicalOut) {
+                                   phx_os_mem **canonicalOut, uint32_t *limitOut, uint32_t *limitUsedOut,
+                                   uint32_t *liveOut) {
     if (canonicalOut) *canonicalOut = nullptr;
+    if (limitOut) *limitOut = 0;
+    if (limitUsedOut) *limitUsedOut = 0;
+    if (liveOut) *liveOut = 0;
     if (!lock_ || !mem || !identity || !out || !cookieOut || !canonicalOut) return Status::NotReady;
     if (surfaceID == 0) return Status::BadArgument;
     if (perm == 0 || (perm & ~static_cast<uint32_t>(ShareRead | ShareWrite)) != 0) return Status::BadArgument;
@@ -210,6 +214,8 @@ Status SurfaceShare::exportBacking(uint32_t surfaceID, const SurfaceLayout &layo
         }
         if (e->refs >= kShareMaxRefs) {
             st_.refusedFull++;
+            if (limitOut) *limitOut = 2;   // the target backing already holds kShareMaxRefs
+            if (limitUsedOut) *limitUsedOut = e->refs;
             phx_os_mutex_unlock(lock_);
             return Status::NoResources;
         }
@@ -226,6 +232,9 @@ Status SurfaceShare::exportBacking(uint32_t surfaceID, const SurfaceLayout &layo
         const uint32_t slot = takeSlotLocked();
         if (slot >= kShareMaxEntries) {
             st_.refusedFull++;
+            if (limitOut) *limitOut = 1;   // no free entry (kShareMaxEntries)
+            if (limitUsedOut) *limitUsedOut = usedCount_;   // live + revoked-but-unreleased
+            if (liveOut) *liveOut = st_.live;               // usable entries; the rest are revoked and still held
             phx_os_mutex_unlock(lock_);
             return Status::NoResources;
         }
@@ -431,6 +440,27 @@ bool SurfaceShare::lookup(uint32_t surfaceID, uint32_t plane, void *identity, Sh
     }
     phx_os_mutex_unlock(lock_);
     return ok;
+}
+
+uint32_t SurfaceShare::liveSnapshot(uint32_t queryRaw, uint64_t *livesOut, uint32_t max, bool *completeOut,
+                                    uint64_t *queryLifeOut) const {
+    if (completeOut) *completeOut = false;
+    if (queryLifeOut) *queryLifeOut = 0;
+    if (!lock_ || !livesOut || !max) return 0;
+    uint32_t n = 0;
+    bool truncated = false;
+    phx_os_mutex_lock(lock_);
+    for (uint32_t i = 0; i < kShareMaxEntries; i++) {
+        const Entry &e = e_[i];
+        if (!e.used || e.revoked) continue;
+        const uint32_t raw = makeSharedRef(i, e.gen).raw;
+        if (queryRaw && raw == queryRaw && queryLifeOut) *queryLifeOut = e.serial;
+        if (n >= max) { truncated = true; break; }   // a live entry did not fit: the sample is inconclusive
+        livesOut[n++] = e.serial;
+    }
+    phx_os_mutex_unlock(lock_);
+    if (completeOut) *completeOut = !truncated;
+    return n;
 }
 
 ShareStats SurfaceShare::stats() const {

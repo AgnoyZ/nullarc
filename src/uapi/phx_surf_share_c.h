@@ -57,6 +57,9 @@ phx_ss_client *phx_ss_adopt_n48n_connection(uint64_t connection, int *capableOut
 int phx_ss_renegotiate(phx_ss_client *c);
 /* 1 when the last Hello on this client's connection granted SURFSHARE. Cheap; no I/O. */
 int phx_ss_capable(const phx_ss_client *c);
+/* 1 only when that same Hello granted PHXN_HELLO_F_LIVEDIAG. A live= value on an export refusal is meaningful only
+ * with this grant; without it, reserved[3]=0 is "not reported", not "zero live entries". */
+int phx_ss_has_livediag(const phx_ss_client *c);
 
 /* Registers `c` as this process's shared-surface connection (`c` may be NULL to clear). The caller keeps
  * ownership. Returns the previous registration. */
@@ -83,6 +86,12 @@ int phx_ss_ready(phx_ss_client *c, uint32_t surfaceID, uint32_t plane, uint64_t 
 int phx_ss_composite(phx_ss_client *c, uint32_t surfaceID, uint32_t plane, uint64_t seq, uint32_t *stateOut,
                      uint32_t *statusOut);
 int phx_ss_cancel(phx_ss_client *c, uint32_t surfaceID, uint32_t plane, uint64_t seq, uint32_t *statusOut);
+
+/* One word of the LAST selector-23 reply, index 0..3, else 0. ARM fills these ONLY when the kernel refused Busy:
+ * [0] reason (1 per-surface pending quota, 2 global record capacity), [1] live version records, [2] in-flight
+ * versions for this key, [3] kSrSlots. Counts only — no handle, address or content. Read it immediately after the
+ * ARM call; any later call replaces the reply. Every other op leaves zeros. */
+uint32_t phx_ss_last_reserved(const phx_ss_client *c, unsigned index);
 
 /* Process-wide record of successful submits; the plugin arms with the newest one. Not authority by itself: the
  * kernel re-checks that the calling connection submitted that sequence, so a ticket from another connection is

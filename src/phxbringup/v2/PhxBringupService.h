@@ -27,6 +27,8 @@
 #include "../core/phx_sched.h"
 #include "../core/phx_ip.h"
 #include "../core/pm_gate.h"
+#include "../core/power_transition.h"
+#include "../core/power_notify.h"
 #include "../core/mm/uma_pool.h"
 #include "../core/mm/s4_save_restore.h"
 #include "../core/mm/surface_share.h"
@@ -49,6 +51,12 @@ public:
     // ---- what the user client marshals to (each takes the locks it needs) ---------------------------------------
     bool     debugEnabled() const { return debug_; }
     int      flushMode() const { return ints_[static_cast<uint32_t>(phx::v2::Var::PhxbosFlush)]; }
+    // The client's admission gate for GPU work and the first frame. Asleep and ResumeFailed both answer false:
+    // the device, or the high-UMA mappings, has not been PROVEN back. setPowerState(1) is the only publisher.
+    bool     powerAwake() const {
+        return __atomic_load_n(&powerStage_, __ATOMIC_ACQUIRE) ==
+               static_cast<uint32_t>(phx::mm::PowerStage::Awake);
+    }
     uint32_t sessionClaim() { return OSCompareAndSwap(0, 1, &sessionOpen_) ? 1u : 0u; }
     void     sessionRelease() { OSCompareAndSwap(1, 0, &sessionOpen_); }
     const phx_topology *capturedTopology() const { return topology_; }
@@ -256,7 +264,20 @@ private:
 
     const phx_topology *topology_ = nullptr;
     bool          debug_ = false;
+    // `sleeping_` is the accepted-sleep latch the classifier uses: it stays true across a failed resume so a later
+    // DidWake is retried instead of being mistaken for a duplicate. `powerStage_` is what the client reads.
     bool          sleeping_ = false;
+    volatile UInt32 powerStage_ = static_cast<UInt32>(phx::mm::PowerStage::Awake);
+    // What the accepted sleep managed, and whether a failed restore already failed closed. The restore flag is
+    // latched so a retry cannot turn a tripped pool into "awake" by calling restore() a second time (it would
+    // find no copies and answer Ok). Written only from setPowerState.
+    phx::mm::SleepOutcome sleepOutcome_{};
+    bool          restoreFailedClosed_ = false;
+    UInt32        drainTimeouts_ = 0;   // LOCAL gate timeouts; not a count of OS sleep cancellations
+    UInt32        resumeFails_ = 0;
+    // Delivery record: one counter (and last tick) per kind/disposition. It answers "did THIS driver receive a
+    // duplicate DidWake?", which the effect counter phx-surf-wakes cannot. See core/power_notify.h.
+    phx::pmnotify::Log powerNotify_;
     volatile bool stopped_ = false;
     volatile UInt32 sysctlUp_ = 0;
     volatile UInt32 bringupState_ = 0;   // 0 not tried, 1 in progress, 2 up, 3 failed

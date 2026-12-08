@@ -152,6 +152,30 @@ phx::Status PhxBringup::surfaceComposite(task_t task, uint32_t surfaceID, uint32
             r = phx::Status::StaleHandle;   // a newer/different backing generation: this version is not current
         } else {
             r = surfaces_.composited(surfaceID, plane, seq, actorConnId, now);
+            if (r == phx::Status::NotReady) {
+                // The live p0 failure (#1A): Scheduler::retired() is the minimum across queues, so this seq can
+                // sit in Producing for microseconds (occasionally a few ms) right after the NVMTLEventSync
+                // queue-fence wait. That is a transient, not a refusal: an unconditional NotReady here orphaned
+                // the Ready slot forever (it was never composited, never presented, and only a TTL could free
+                // it). Wait boundedly WITHOUT holding any mutex, re-prove the identity/backing binding (the
+                // backing may have been revoked or re-shared across the wait), refresh the clock, advance, and
+                // retry the handoff exactly once.
+                phx::sched::SurfState vs = phx::sched::SurfState::None;
+                if (surfaces_.stateOf(surfaceID, plane, seq, &vs) == phx::Status::Ok &&
+                    vs == phx::sched::SurfState::Producing) {
+                    surfaces_.wait(surfaceID, plane, seq, 5000000ull);   // bounded 5 ms sleeping wait
+                    uint32_t rearmed = 0;
+                    phx::mm::SharedRef recheck{};
+                    phx::mm::ShareState state2 = phx::mm::ShareState::Empty;
+                    if (share_.lookup(surfaceID, plane, identity, &recheck, nullptr, nullptr, &state2) &&
+                        state2 == phx::mm::ShareState::Live && recheck.raw == backingRef &&
+                        surfaces_.backingOf(surfaceID, plane, seq, &rearmed) && rearmed == backingRef) {
+                        const uint64_t now2 = phx_os_time_ns(os_);
+                        surfaces_.advance(now2);
+                        r = surfaces_.composited(surfaceID, plane, seq, actorConnId, now2);
+                    }
+                }
+            }
         }
     }
     releaseSurfaceIdentity(nullptr, identity);
@@ -179,6 +203,8 @@ phx::Status PhxBringup::surfaceResolve(void *identity, uint32_t surfaceID, uint3
     phx::sched::SurfState st = phx::sched::SurfState::None;
     if (!surfaces_.newest(surfaceID, plane, phx::sched::SurfState::Composited, &seq, &st))
         return phx::Status::NotReady;   // nothing composited yet: the flip carries no Presented evidence
+    if (st != phx::sched::SurfState::Composited)
+        return phx::Status::NotReady;   // already Presented: this frame latched once; a re-flip carries no new latch
     uint32_t bound = 0;
     if (!surfaces_.backingOf(surfaceID, plane, seq, &bound) || bound != ref.raw)
         return phx::Status::StaleHandle;   // the composited version belongs to a superseded backing
@@ -267,8 +293,13 @@ phx::Status PhxBringup::surfaceDcnAcquire(void *identity, uint32_t surfaceID, ui
     uint64_t seq = 0;
     phx::sched::SurfState st = phx::sched::SurfState::None;
     uint32_t bound = 0;
+    // Only a still-Composited version may pass its seq as pending present evidence: an already-Presented frame
+    // has latched once, and presentLatched() would refuse it (NotReady), which used to show up as a
+    // phxfb_zc_present_refused spike with phxfb_zc_presented flat. The scanout is still allowed; it just
+    // carries no Presented evidence.
     if (surfaces_.newest(surfaceID, plane, phx::sched::SurfState::Composited, &seq, &st) &&
-        surfaces_.backingOf(surfaceID, plane, seq, &bound) && bound == pin.raw)
+        st == phx::sched::SurfState::Composited && surfaces_.backingOf(surfaceID, plane, seq, &bound) &&
+        bound == pin.raw)
         ;   // seq is this backing's newest composited version
     else
         seq = 0;   // the scanout is still allowed; it just carries no Presented evidence
@@ -409,14 +440,29 @@ IOReturn IOAccelPhxNativeClient::doSurfShare(IOExternalMethodArguments *a) {
         phx::mm::SharedRef ref{};
         uint64_t cookie = 0;
         phx_os_mem *canonical = nullptr;
+        uint32_t shareLimit = 0;   // 1 free entry, 2 refs on the target backing
+        uint32_t shareUsed = 0;    // that bound's occupancy at the refusal (counts only)
+        uint32_t shareLive = 0;    // of shareUsed, how many entries are live rather than revoked (bound 1 only)
         r = owner_->surfaceBacking(task_, in.surfaceID, L, &mem, &identity);
         if (r == phx::Status::Ok)
             r = owner_->surfaceShare().exportBacking(in.surfaceID, L, mem, in.flags, pid, identity, &ref, &cookie,
-                                                     &canonical);
+                                                     &canonical, &shareLimit, &shareUsed, &shareLive);
         if (r != phx::Status::Ok) {
             // The registry owns both only after a successful export; otherwise this call still does.
             if (mem) phx_os_mem_free(owner_->osCtx(), mem);
             if (identity) PhxBringup::releaseSurfaceIdentity(nullptr, identity);
+            if (r == phx::Status::NoResources && shareLimit) {
+                // Counts only: name WHICH bound refused, without a cookie, handle, address or content. A failure
+                // BEFORE exportBacking (shareLimit 0) has no proved bound, so it reports nothing rather than
+                // guessing an entry/ref attribution.
+                out.reserved[0] = shareLimit;   // 1 entry, 2 ref
+                out.reserved[1] = shareUsed;    // occupancy of THAT bound (not a global ref total)
+                out.reserved[2] = shareLimit == 2 ? phx::mm::kShareMaxRefs : phx::mm::kShareMaxEntries;
+                // For the entry-table bound, how many of `used` are still live. used-live is the number of
+                // revoked entries a generation change invalidated whose holders have not released: this is what
+                // separates a legitimately full table from a missing-release backlog. Bound 2 reports 0.
+                out.reserved[3] = shareLimit == 1 ? shareLive : 0;
+            }
             break;
         }
         // The join may have handed us the entry's canonical backing instead of `mem` (and already freed the
@@ -424,6 +470,13 @@ IOReturn IOAccelPhxNativeClient::doSurfShare(IOExternalMethodArguments *a) {
         phx::mm::BoHandle h{};
         r = table_.createShared(ref, canonical, L.length, in.flags, in.surfaceID, in.plane, &h);
         if (r != phx::Status::Ok) {
+            if (r == phx::Status::NoResources) {
+                // The BoTable side of the same EXPORT NoResources: the per-client BO table is full.
+                const phx::mm::Stats bs = table_.stats();
+                out.reserved[0] = 3;
+                out.reserved[1] = bs.liveBos;
+                out.reserved[2] = phx::mm::kMaxBos;
+            }
             owner_->surfaceShare().release(ref, pid);   // frees the backing/identity if this was its last reference
             break;
         }
@@ -504,8 +557,40 @@ IOReturn IOAccelPhxNativeClient::doSurfShare(IOExternalMethodArguments *a) {
             break;
         }
         r = owner_->surfaceIdentity(task_, in.surfaceID, &identity);   // the task must still own the surface
-        if (r == phx::Status::Ok)
-            r = owner_->surfaceReady().arm(in.surfaceID, in.plane, seq, connId_, held.raw, ticketGen, now);
+        if (r == phx::Status::Ok) {
+            // Same tick discipline as READY/COMPOSITE/RESOLVE/PRESENT/DCN_ACQUIRE: promote/expire before acting.
+            // Omitting it here was the #1B aggravator — expired-but-not-yet-failed records were invisible to the
+            // capacity pass until some other op happened to advance first.
+            owner_->surfaceReady().advance(now);
+            // Order matters and the two RANK_NONE locks never nest: read the insertion boundary under SurfaceReady's
+            // own lock FIRST (released before the registry is touched), then take ONE complete registry snapshot
+            // under SurfaceShare's own lock. A record armed after the boundary carries a serial above it, so this
+            // sample can never free a backing that connection B created and armed after A's snapshot. The registry's
+            // per-life identity — not the 12-bit SharedRef generation — is the absence evidence.
+            const uint64_t boundary = owner_->surfaceReady().livenessBoundary();
+            uint64_t liveLives[phx::mm::kShareMaxEntries];
+            bool liveComplete = false;
+            uint64_t myLife = 0;
+            const uint32_t liveCount = owner_->surfaceShare().liveSnapshot(held.raw, liveLives,
+                                                                           phx::mm::kShareMaxEntries, &liveComplete,
+                                                                           &myLife);
+            phx::sched::BackingLiveness live{};
+            live.lives = liveLives;
+            live.count = liveCount;
+            live.serialBoundary = boundary;
+            live.backingLife = myLife;
+            live.complete = liveComplete;
+            phx::sched::ArmBusyDiag busy{};
+            r = owner_->surfaceReady().arm(in.surfaceID, in.plane, seq, connId_, held.raw, ticketGen, now, &busy, live);
+            if (r == phx::Status::Busy) {
+                // Counts only (no handle/address/content): which capacity refused and the occupancy at that
+                // moment, so a live refusal is attributable without changing the status or the policy.
+                out.reserved[0] = busy.reason;
+                out.reserved[1] = busy.used;
+                out.reserved[2] = busy.pending;
+                out.reserved[3] = busy.slots;
+            }
+        }
         PhxBringup::releaseSurfaceIdentity(nullptr, identity);
         if (r == phx::Status::Ok) {
             out.seq = seq;
