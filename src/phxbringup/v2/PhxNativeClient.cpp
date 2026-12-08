@@ -27,9 +27,15 @@ static inline bool vaCanonical(uint64_t va) {
 struct GateGuard {
     phx::mm::PmGate *gate = nullptr;
     bool entered = false;
-    bool enter(phx::mm::PmGate &g) { gate = &g; entered = g.enter(); return entered; }
+    bool enter(phx::mm::PmGate &g, uint64_t timeoutNs = 0) { gate = &g; entered = g.enter(timeoutNs); return entered; }
     ~GateGuard() { if (entered) gate->exit(); }
 };
+
+// A caller already waiting on the gate when a suspend begins must not wait forever if the wake then fails. Two
+// seconds is the same budget setPowerState gives its drain; on timeout the call returns NOTREADY and userspace
+// retries. A normal sleep therefore still holds a submit across the transition, but a terminal ResumeFailed
+// cannot wedge the process.
+static constexpr uint64_t kAdmissionWaitNs = 2000ull * 1000000ull;
 
 bool IOAccelPhxNativeClient::initWithTask(task_t owningTask, void *securityID, UInt32 type) {
     if (!IOUserClient::initWithTask(owningTask, securityID, type)) return false;
@@ -69,6 +75,9 @@ IOReturn IOAccelPhxNativeClient::clientClose() {
         vmid_ = 0;
     }
     table_.closeAll();                                // drains every BO / zombie / budget outside the table lock
+    // This connection can never COMPOSITE or CANCEL again, and its id is monotonic and never reused: fail the
+    // Producing/Ready versions it produced (keeps Composited for a late display present, and Presented on screen).
+    if (owner_ && connId_) owner_->surfaceReady().producerClosed(connId_);
     if (sessionClaimed_) {
         owner_->sessionRelease();
         sessionClaimed_ = false;
@@ -85,6 +94,7 @@ void IOAccelPhxNativeClient::free() {
         vmid_ = 0;
     }
     table_.destroy();
+    if (owner_ && connId_) owner_->surfaceReady().producerClosed(connId_);   // idempotent if clientClose ran
     if (prepareLock_) { phx_os_mutex_free(prepareLock_); prepareLock_ = nullptr; }
     if (sessionClaimed_ && owner_) owner_->sessionRelease();
     IOUserClient::free();
@@ -160,7 +170,8 @@ IOReturn IOAccelPhxNativeClient::doHello(IOExternalMethodArguments *a) {
     // that wants selector 23 also sets SURFSHARE. Anything else is a flag this kext does not speak -- refuse it,
     // never silently mask it.
     const uint64_t want = a->scalarInput[1];
-    if (want & ~static_cast<uint64_t>(PHXN_HELLO_F_MINOR | PHXN_HELLO_F_SURFSHARE)) return kIOReturnBadArgument;
+    if (want & ~static_cast<uint64_t>(PHXN_HELLO_F_MINOR | PHXN_HELLO_F_SURFSHARE | PHXN_HELLO_F_LIVEDIAG))
+        return kIOReturnBadArgument;
     if (a->scalarInput[0] != PHXN_ABI_VERSION) return kIOReturnUnsupported;
     hello_ = true;
     // Advertise SURFSHARE only while the gate is on: the capability bit means "usable now", not "compiled in".
@@ -168,8 +179,14 @@ IOReturn IOAccelPhxNativeClient::doHello(IOExternalMethodArguments *a) {
     const uint64_t surfShare = (want & PHXN_HELLO_F_SURFSHARE) && owner_->surfShareEnabled()
                                    ? static_cast<uint64_t>(PHXN_HELLO_F_SURFSHARE)
                                    : 0;
+    // LIVEDIAG is granted only together with a SURFSHARE grant from the SAME reply: this build is the one that
+    // writes reserved[3] on a reason=1 refusal, and a client that did not also get SURFSHARE is not using it.
+    // A client that never asks for it cannot mistake a zeroed reserved block for a live count.
+    const uint64_t liveDiag = surfShare && (want & PHXN_HELLO_F_LIVEDIAG)
+                                  ? static_cast<uint64_t>(PHXN_HELLO_F_LIVEDIAG)
+                                  : 0;
     a->scalarOutput[0] = PHXN_ABI_VERSION | ((want & PHXN_HELLO_F_MINOR) ? static_cast<uint64_t>(PHXN_ABI_MINOR) << 16 : 0) |
-                         surfShare;
+                         surfShare | liveDiag;
     a->scalarOutput[1] = kKextBuild;
     a->scalarOutput[2] = PHXN_MAX_IBS;
     a->scalarOutput[3] = PHXN_VMID;
@@ -319,6 +336,16 @@ IOReturn IOAccelPhxNativeClient::doGemVa(IOExternalMethodArguments *a) {
     // ibCovered() then vouched for the range on a later submit. The live doGemVa has the same hole (it records
     // maps[] and skips vmMap); the v2 shell refuses instead of keeping a mapping the GPU cannot see.
     if (v->operation == PHX_AMDGPU_VA_OP_MAP && !owner_->gpuReady()) return kIOReturnNotReady;
+    // A MAP also needs the device awake: arming a first frame against page tables built while the mappings were
+    // not proven back is exactly the premature first frame the power lifecycle must refuse. UNMAP stays allowed
+    // so a client can still tear down.
+    if (v->operation == PHX_AMDGPU_VA_OP_MAP && !owner_->powerAwake()) return kIOReturnNotReady;
+    // Count a MAP against a suspend exactly like SUBMIT: without this, a mapping that arrived during the drain
+    // could still mutate page tables while the blocks were being parked. Bounded so a terminal ResumeFailed
+    // cannot wedge the caller.
+    GateGuard mapGate;
+    if (v->operation == PHX_AMDGPU_VA_OP_MAP && !mapGate.enter(owner_->pmGate(), kAdmissionWaitNs))
+        return kIOReturnNotReady;
     // Serialize the whole page-table mutation of this client (prepare + map/unmap walk), not only the prepare:
     // prepareRange allocates with no mutex held, and a second doGemVa thread walking the same Space would race
     // the chunk/reserved publication (RC4).
@@ -373,6 +400,10 @@ IOReturn IOAccelPhxNativeClient::doSubmit(IOExternalMethodArguments *a) {
         (h.flags & ~PHXN_CS_HAS_FENCE))
         return kIOReturnBadArgument;
     if (h.ctx_id == 0 || h.ctx_id > PHXN_MAX_CTX || !ctx_[h.ctx_id]) return kIOReturnNotFound;
+    // No GPU work is admitted while the device is asleep or a wake did not prove it back. This is checked BEFORE
+    // the gpuReady branch so the CPU-simulated path cannot mint a successful sequence for a fenced device either:
+    // the first frame after a sleep must be armed against a device whose mappings were actually restored.
+    if (!owner_->powerAwake()) return kIOReturnNotReady;
 
     uint64_t va[PHXN_MAX_IBS];
     uint32_t dw[PHXN_MAX_IBS];
@@ -415,7 +446,7 @@ IOReturn IOAccelPhxNativeClient::doSubmit(IOExternalMethodArguments *a) {
     }
 
     GateGuard gate;
-    if (owner_->gpuReady() && !gate.enter(owner_->pmGate())) return kIOReturnNotReady;
+    if (owner_->gpuReady() && !gate.enter(owner_->pmGate(), kAdmissionWaitNs)) return kIOReturnNotReady;
     flushBos();
     if (owner_->gpuReady()) {
         if (!ensureVmid()) return kIOReturnNoResources;
@@ -476,6 +507,9 @@ void IOAccelPhxNativeClient::writePendingFence(uint64_t seq) {
 
 IOReturn IOAccelPhxNativeClient::doWaitSeq(IOExternalMethodArguments *a) {
     if (!hello_) return kIOReturnNotReady;
+    // A wait cannot make progress against a device that is asleep or failed to resume; answer instead of spinning
+    // (or reading a retired counter the wake has not restored yet).
+    if (!owner_->powerAwake()) return kIOReturnNotReady;
     if (!shape(a, 3, 3, 0, 0)) return kIOReturnBadArgument;
     uint64_t target = a->scalarInput[0];
     const uint64_t em = emitted_;

@@ -63,6 +63,9 @@ public:
     virtual bool open() = 0;
     virtual void close() = 0;
     virtual bool capable() const = 0;
+    // True only when the SAME Hello reply granted PHXN_HELLO_F_LIVEDIAG: reserved[3] on a reason=1 refusal is a
+    // real live-entry count. An older kernel leaves the bit clear, and live=0 then means "not reported".
+    virtual bool liveDiag() const { return false; }
     virtual bool call(const phxn_surf_share &in, phxn_surf_share *out) = 0;
     // Re-runs Hello on the transport's EXISTING connection (never opens or closes one). For a borrowed N48N
     // transport this is the one operation that can turn a gate-off boot connection into a capable one after the
@@ -90,6 +93,7 @@ public:
     void close();
     bool isOpen() const { return transport_ != nullptr; }
     bool capable() const { return transport_ && transport_->capable(); }
+    bool liveDiag() const { return transport_ && transport_->liveDiag(); }
     // Re-runs Hello on the existing connection. Returns true only when capable() is true afterwards. Never opens a
     // second connection and never changes the process registration/ticket ring by itself.
     bool renegotiate();
@@ -141,8 +145,10 @@ Client *processClient();
 // bits are stripped before the version comparison; any other bit left in the version field is a real ABI mismatch.
 // This is the single decode used by BOTH the owning (IokitTransport) and borrowing (BorrowedN48nTransport) paths.
 // Returns false for an I/O failure, an empty/short reply, or a genuinely wrong ABI. `capableOut` (optional)
-// receives the SURFSHARE grant.
-bool decodeHelloReply(bool callOk, uint32_t outCount, uint64_t reply, bool *capableOut = nullptr);
+// receives the SURFSHARE grant; `liveDiagOut` (optional) receives the LIVEDIAG grant, which is the only proof that a
+// reason=1 refusal's reserved[3] is a real live-entry count rather than an untouched zero.
+bool decodeHelloReply(bool callOk, uint32_t outCount, uint64_t reply, bool *capableOut = nullptr,
+                      bool *liveDiagOut = nullptr);
 
 // ---- production: adopt the RADV submitter's N48N connection ---------------------------------------------------
 // The kernel records every successful Scheduler::submit on the io_connect_t that made it (recentTicket() in

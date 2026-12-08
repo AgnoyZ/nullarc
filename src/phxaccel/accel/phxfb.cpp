@@ -31,6 +31,7 @@
 #include "phx_dcn_handoff.h"   // the #30 -> #29 versioned handoff: layout admission, page table, release points
 #include "phx_dcn_cursor.h"
 #include "phx_dcn_home.h"   // read-only HOME evidence: epoch, outcome, VMID, address-match
+#include "phx_zc_obs.h"     // bounded, opt-in old-front replace/release observation (opaque ids only)
 
 void phxAgdcInstall();   // phxagdc.cpp: the AppleGraphicsDeviceControl that reports this panel (debug.phxagdc)
 void phxAgdcRemove();
@@ -51,6 +52,22 @@ static SInt64 gZcPresented, gZcPresentUnconfirmed, gZcPresentRefused, gZcPresent
 // differs from the display's own descriptor, or a pin that could not be taken, is counted and the flip loses its
 // Presented evidence (never silently mapped from the wrong pages).
 static SInt64 gZcLeaseAcquired, gZcLeaseRefused, gZcPageMismatch, gZcLeaseReleased;
+// Bounded, opt-in observation record for the old-front replacement/release decision. Disabled by default; it
+// holds opaque observation ids only -- never a lease, cookie or address. The ids are read-only correlation
+// tokens: no kernel API accepts them and they grant no permission. See phx_zc_obs.h for the safety rule.
+static phx::zcobs::Recorder gZcObs;
+static SInt64 gZcObsSessionPub, gZcObsTotalPub, gZcObsDroppedPub;
+static int gZcObsEnabledPub;
+static int phxfb_zc_obs_sysctl SYSCTL_HANDLER_ARGS;
+static int phxfb_zc_obs_dump_sysctl SYSCTL_HANDLER_ARGS;
+static phx::zcobs::Dump gZcObsDumpOut;
+static volatile uint32_t gZcObsDumpBusy;
+static void zcObsPublish() {
+    gZcObsSessionPub = (SInt64)gZcObs.session();
+    gZcObsTotalPub = (SInt64)gZcObs.total();
+    gZcObsDroppedPub = (SInt64)gZcObs.dropped();
+    gZcObsEnabledPub = gZcObs.enabled() ? 1 : 0;
+}
 // The scaled HiDPI desktop (1440x900 logical, 2880x1800 backing, pitch 11520) is NOT scanned by this file: it is
 // handed to the #29 scaled transaction with the verified pages and a retained pin, or the display takes its
 // existing accurate fallback. It is never CPU-scaled and never silently accepted as a native geometry.
@@ -142,6 +159,22 @@ SYSCTL_QUAD(_debug, OID_AUTO, phxfb_zc_lease_acquired, CTLFLAG_RD | CTLFLAG_LOCK
 SYSCTL_QUAD(_debug, OID_AUTO, phxfb_zc_lease_refused, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcLeaseRefused, "DCN flips whose registry pin was refused (flip carries no Presented evidence)");
 SYSCTL_QUAD(_debug, OID_AUTO, phxfb_zc_page_mismatch, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcPageMismatch, "registry pages that differed from the display descriptor's (flip refused)");
 SYSCTL_QUAD(_debug, OID_AUTO, phxfb_zc_lease_released, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcLeaseReleased, "backing pins released after a confirmed latch or HOME");
+// Opt-in old-front observation. RW 0/1 starts/stops a bounded window; the RO mirrors and the opaque dump are
+// read-only. The dump is struct phx::zcobs::Dump (40-byte header + 64*56-byte events, little-endian).
+SYSCTL_PROC(_debug, OID_AUTO, phxfb_zc_obs, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0,
+            phxfb_zc_obs_sysctl, "I",
+            "1 = record the next old-front replace/release/HOME window (opaque ids only); 0 = stop");
+SYSCTL_PROC(_debug, OID_AUTO, phxfb_zc_obs_dump, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
+            phxfb_zc_obs_dump_sysctl, "S,PhxZcObsDump",
+            "bounded old-front observation window (header + events; see phx_zc_obs.h)");
+SYSCTL_QUAD(_debug, OID_AUTO, phxfb_zc_obs_session, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcObsSessionPub,
+            "per-start nonce that binds the observation dump to this boot/load");
+SYSCTL_QUAD(_debug, OID_AUTO, phxfb_zc_obs_total, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcObsTotalPub,
+            "events recorded in the current opt-in window (including overwritten ones)");
+SYSCTL_QUAD(_debug, OID_AUTO, phxfb_zc_obs_dropped, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcObsDroppedPub,
+            "events overwritten because the bounded ring was full (must be 0 for a complete window)");
+SYSCTL_INT(_debug, OID_AUTO, phxfb_zc_obs_enabled, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcObsEnabledPub, 0,
+           "1 = the observation window is currently recording");
 SYSCTL_QUAD(_debug, OID_AUTO, phxfb_zc_scaled_handed, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcScaledHanded, "scaled HiDPI frames handed to the DSCL transaction with verified pages");
 SYSCTL_QUAD(_debug, OID_AUTO, phxfb_zc_scaled_refused, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcScaledRefused, "scaled HiDPI frames refused (no plan, no pin, no page identity): existing accurate fallback");
 // NullMoth P0 drop accounting, one counter per reason: no head, display asleep, unsupported format, bad geometry,
@@ -201,6 +234,12 @@ static struct sysctl_oid *const kFbOids[] = { &sysctl__debug_phxfb_alias, &sysct
                                               &sysctl__debug_phxfb_zc_lease_refused,
                                               &sysctl__debug_phxfb_zc_page_mismatch,
                                               &sysctl__debug_phxfb_zc_lease_released,
+                                              &sysctl__debug_phxfb_zc_obs,
+                                              &sysctl__debug_phxfb_zc_obs_dump,
+                                              &sysctl__debug_phxfb_zc_obs_session,
+                                              &sysctl__debug_phxfb_zc_obs_total,
+                                              &sysctl__debug_phxfb_zc_obs_dropped,
+                                              &sysctl__debug_phxfb_zc_obs_enabled,
                                               &sysctl__debug_phxfb_zc_scaled_handed,
                                               &sysctl__debug_phxfb_zc_scaled_refused,
                                               &sysctl__debug_phxfb_zc_drop_no_head,
@@ -315,6 +354,7 @@ class PhxAMDFB : public IOFramebuffer {
     // (confirmed) is the other safe point: after it, no slot frame is scanned and every pin is released.
     uint64_t fZcFrontLease = 0;
     uint32_t fZcFrontLeaseHead = 0;
+    uint32_t fZcFrontObs = 0;   // opaque observation id of the front whose pin fZcFrontLease holds
     // Scaled leases accepted by #29, each with the head it is pinned for. The transaction never names a head; this
     // ring is how a release reaches the right one. Guarded by fZcLock (the thunk takes it).
     phx::dcnzc::LeaseRing fZcScaledLeases;
@@ -770,14 +810,18 @@ class PhxAMDFB : public IOFramebuffer {
     // Release a pin only when the caller has proved the pages are no longer scanned (a newer frame's confirmed
     // latch, or a confirmed HOME). A refused/unknown lease stays where it is: leaking a pin is safe, freeing pages
     // the pipe may still read is not.
-    void zcReleasePin(uint64_t lease, uint32_t head) {
-        if (!lease) return;
+    // Returns true only when the service confirmed the release. A zero lease releases nothing and returns false.
+    bool zcReleasePin(uint64_t lease, uint32_t head) {
+        if (!lease) return false;
         phx::dcnzc::PhxSurfDcnReleaseEsc e{};
         e.version = phx::dcnzc::kPhxSurfDcnReleaseVersion;
         e.head = head;
         e.lease = lease;
-        if (zcCallBringup(phx::dcnzc::kPhxSurfDcnReleaseFn, &e) == kIOReturnSuccess && e.status == 0u)
+        if (zcCallBringup(phx::dcnzc::kPhxSurfDcnReleaseFn, &e) == kIOReturnSuccess && e.status == 0u) {
             OSAddAtomic64(1, &gZcLeaseReleased);
+            return true;
+        }
+        return false;
     }
 
     void zcRetainOrphanPin(uint64_t lease, uint32_t head) {
@@ -787,10 +831,22 @@ class PhxAMDFB : public IOFramebuffer {
         // The ring is bounded: keeping one extra pin is the fail-safe choice.
     }
 
-    void zcReleasePinsAfterHomeLocked() {
-        zcReleasePin(fZcFrontLease, fZcFrontLeaseHead);
+    // `request` is the explicit-disable request id (0 for an implicit HOME); `reason` is phx::dcnzc::HomeReason.
+    // Called only after a confirmed HOME latch, so the recorded HOME is terminal. The front pin is the old
+    // reference the classifier may attribute; orphan/scaled pins have no front observation id and are not named.
+    void zcReleasePinsAfterHomeLocked(int64_t request, uint32_t reason) {
+        const uint32_t frontObs = fZcFrontObs;
+        if (gZcObs.enabled())
+            gZcObs.home(fZcFrontLeaseHead, frontObs, (uint64_t)request, reason, true, mach_absolute_time());
+        if (fZcFrontLease) {
+            const bool released = zcReleasePin(fZcFrontLease, fZcFrontLeaseHead);
+            if (gZcObs.enabled())
+                gZcObs.release(fZcFrontLeaseHead, frontObs, 0, phx::zcobs::kViaHome, released,
+                               (uint64_t)request, reason, mach_absolute_time());
+        }
         fZcFrontLease = 0;
         fZcFrontLeaseHead = 0;
+        fZcFrontObs = 0;
         for (uint32_t i = 0; i < kZcOrphanLeases; i++) {
             zcReleasePin(fZcOrphanLease[i], fZcOrphanHead[i]);
             fZcOrphanLease[i] = 0;
@@ -798,6 +854,7 @@ class PhxAMDFB : public IOFramebuffer {
         }
         // A confirmed HOME also proves the pipe has left every scaled frame this framebuffer handed to #29.
         fZcScaledLeases.supersede(0, [this](uint64_t lease, uint32_t head) { zcReleasePin(lease, head); });
+        zcObsPublish();
     }
 
     // Ask PhxBringup for the canonical registry backing of the IOSurface this transaction selected: every physical
@@ -989,11 +1046,23 @@ class PhxAMDFB : public IOFramebuffer {
         if (accepted) OSAddAtomic64(1, &gZcPresented);
         else OSAddAtomic64(1, &gZcPresentRefused);
         // The new frame is now the one on the pipe (its latch was confirmed), whether or not the fence accepted the
-        // report: only now may the frame it replaced give its pin back.
-        zcReleasePin(fZcFrontLease, fZcFrontLeaseHead);
+        // report: only now may the frame it replaced give its pin back. The old pin is returned only when the
+        // successor is a DIFFERENT frame (different lease); a re-present of the same pin has nothing to return.
+        const uint32_t newObs = gZcObs.mintObs();
+        const uint32_t oldObs = fZcFrontObs;
+        const bool different = fZcFrontLease != 0 && fZcFrontLease != fZcPending.lease;
+        if (gZcObs.enabled()) gZcObs.replace(fZcPending.head, oldObs, newObs, mach_absolute_time());
+        if (different) {
+            const bool released = zcReleasePin(fZcFrontLease, fZcFrontLeaseHead);
+            if (gZcObs.enabled())
+                gZcObs.release(fZcFrontLeaseHead, oldObs, newObs, phx::zcobs::kViaReplace, released,
+                               0, 0, mach_absolute_time());
+        }
         fZcFrontLease = fZcPending.lease;
         fZcFrontLeaseHead = fZcPending.head;
+        fZcFrontObs = newObs;
         fZcPending.valid = false;
+        zcObsPublish();
     }
 
     // The frame is being displaced (HOME, recycle, disable, fault) without a confirmed latch. Its evidence is
@@ -1273,7 +1342,7 @@ class PhxAMDFB : public IOFramebuffer {
         fZcFrontSlot = -1;
         // HOME is latched: no slot frame is on the pipe any more, so every pin of ours can go. This is also what
         // the orphan list waited for; before this point a dropped frame's pages are never freed.
-        zcReleasePinsAfterHomeLocked();
+        zcReleasePinsAfterHomeLocked(explicitRequest, reason);
         if (!teardownAll) {
             publish(confirmed, flipIssued, true, false, false, false);
             return kIOReturnSuccess;
@@ -2767,6 +2836,11 @@ bool PhxAMDFB::start(IOService *provider)
     fZcRetainedHomeAddr = 0;
     fZcRetainedHomeFmt = 0;
     zcPublishHomeRequest(fZcHomeCoordinator.request());
+    // A fresh observation session per framebuffer start: the nonce binds a dump to this load, and a dump from an
+    // earlier boot/load can never be read as this round's evidence. Disabled until the operator opts in.
+    gZcObs.reset(phx::zcobs::sessionFrom(mach_absolute_time(), provider->getRegistryEntryID(),
+                                         (uint64_t)(uintptr_t)this));
+    zcObsPublish();
     uint32_t hwCurArg = 0;
     if (PE_parse_boot_argn("phxfbhwcursor", &hwCurArg, sizeof hwCurArg) && hwCurArg == 1)
         __atomic_store_n(&gPhxHwCursor, 1, __ATOMIC_RELEASE);
@@ -2826,6 +2900,8 @@ void PhxAMDFB::stop(IOService *provider)
     __atomic_store_n(&fStopping, true, __ATOMIC_RELEASE);
     if (phx::dcnzc::scaledRelease == &zcScaledReleaseThunk) phx::dcnzc::scaledRelease = nullptr;
     __atomic_store_n(&gPhxFbInstance, nullptr, __ATOMIC_RELEASE);
+    gZcObs.enable(false);
+    zcObsPublish();
     curDisableImmediate();
     const IOReturn zcHomeResult = zcHome(true, phx::dcnzc::kHomeReasonStop);
     // The instance is going away: a terminal disable proof from it must not be
@@ -2909,6 +2985,28 @@ static int phxfb_zc_home_snapshot_sysctl SYSCTL_HANDLER_ARGS
     phx::dcnzc::HomeRequestSnapshot snapshot{};
     zcReadHomeRequest(&snapshot);
     return sysctl_handle_opaque(oidp, &snapshot, sizeof(snapshot), req);
+}
+
+static int phxfb_zc_obs_sysctl SYSCTL_HANDLER_ARGS
+{
+    int value = gZcObs.enabled() ? 1 : 0;
+    const int error = sysctl_handle_int(oidp, &value, 0, req);
+    if (error || !req->newptr) return error;
+    gZcObs.enable(value != 0);
+    zcObsPublish();
+    return 0;
+}
+
+static int phxfb_zc_obs_dump_sysctl SYSCTL_HANDLER_ARGS
+{
+    // A debug-only, bounded read: serialize readers around the static dump buffer and never hand out a torn
+    // window. The recorder's own writer lock makes the copy coherent.
+    if (__atomic_exchange_n(&gZcObsDumpBusy, 1u, __ATOMIC_ACQ_REL) != 0) return EBUSY;
+    int rc = EBUSY;
+    if (gZcObs.snapshot(&gZcObsDumpOut))
+        rc = sysctl_handle_opaque(oidp, &gZcObsDumpOut, sizeof(gZcObsDumpOut), req);
+    __atomic_store_n(&gZcObsDumpBusy, 0u, __ATOMIC_RELEASE);
+    return rc;
 }
 
 static int phxfb_zerocopy_sysctl SYSCTL_HANDLER_ARGS

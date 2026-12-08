@@ -11,6 +11,7 @@
 
 #include <pexpert/pexpert.h>
 #include <kern/clock.h>
+#include <mach/mach_time.h>
 #include <IOKit/IODeviceMemory.h>
 #include <libkern/OSAtomic.h>
 #include <string.h>
@@ -43,6 +44,9 @@ void operator delete(void *p) noexcept {
 void operator delete(void *p, size_t) noexcept { operator delete(p); }
 
 OSDefineMetaClassAndStructors(PhxBringup, IOService)
+
+// The schema row is a variable-backed sysctl; 1 names the layout p0_snapshot.py/p0_verdict.py parse.
+static int32_t gPmNotifySchema = static_cast<int32_t>(phx::pmnotify::kVersion);
 
 // ---- the adapters ----------------------------------------------------------------------------------------------
 bool PhxBringup::GpuMapper::gpuReady() const { return d->gpuReady(); }
@@ -172,6 +176,10 @@ bool PhxBringup::start(IOService *provider) {
         {1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
         {1, IOPMDeviceUsable, IOPMPowerOn, IOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0}
     };
+    // A new service instance gets a new nonce; the userspace side binds it to kern.bootsessionuuid and the
+    // kext UUID. Must precede registerPowerDriver(): the platform may call setPowerState immediately after.
+    powerNotify_.reset(phx::pmnotify::sessionFrom(mach_continuous_time(), pci_->getRegistryEntryID(),
+                                                  static_cast<uint64_t>(reinterpret_cast<uintptr_t>(this))));
     registerPowerDriver(this, pmStates, 2);
 
     {
@@ -285,9 +293,11 @@ bool PhxBringup::start(IOService *provider) {
 
     // Surface sharing (selector 23) and the async version fence: one device-wide registry and one state machine,
     // shared by every client's BoTable. The cookie secret is bound to the framebuffer geometry; the registry's
-    // epoch is moved by surfaceTick() whenever the scheduler's generation changes (soft reset / S4 restore), so a
-    // cookie minted before a reset never imports after it. Existing references are NOT yanked: a client that is
-    // still draining keeps its mapping until it releases.
+    // epoch is moved by surfaceTick() whenever the scheduler's GENERATION changes (a GPU soft reset), so a cookie
+    // minted before a reset never imports after it. An accepted system sleep is a separate event: it fails the
+    // async versions through SurfaceReady::deviceSlept() (see setPowerState) and deliberately leaves the cookie
+    // epoch alone, because an IOSurface backing is system memory that the sleep preserves. Existing references
+    // are NOT yanked: a client that is still draining keeps its mapping until it releases.
     surfaceRetire_.d = this;
     shareGen_ = __atomic_load_n(&sched_.generation, __ATOMIC_ACQUIRE);
     // The identity-release callback gives the registry a way to hand every retained IOSurface reference back when
@@ -436,32 +446,120 @@ void PhxBringup::stop(IOService *provider) {
 // ---- power -------------------------------------------------------------------------------------------------------
 IOReturn PhxBringup::setPowerState(unsigned long ordinal, IOService *whichDevice) {
     (void)whichDevice;
-    if (ordinal == 0) {
-        if (sleeping_) return IOPMAckImplied;
-        // Stop admission first, then drain what is in flight. A caller that is still inside after the timeout
-        // leaves the gate CLOSED: the sleep is refused rather than run over a live submission.
-        if (!pmGate_.suspend_begin(2000ull * 1000000ull)) {
-            // A timed-out drain leaves the gate closed until resume_complete(). If we return with sleeping_
-            // false, the wake path never runs and the gate stays shut forever: reopen it here (nothing was
-            // suspended yet) so the device stays usable and a later sleep can retry.
-            pmGate_.resume_complete();
-            IOLog("PhxBringup: sleep refused: a submission did not drain; gate reopened\n");
-            return IOPMAckImplied;
-        }
-        ipDev_.suspendAll();
-        s4_.save();
+    // Five distinct outcomes, not one: accept, local drain timeout, resume, and two duplicate notifications.
+    // They are classified by a pure function so tests/core drives exactly this branch selection (see
+    // core/power_transition.h). Only an ACCEPTED sleep invalidates async versions; a drain timeout must not, and
+    // neither path may move the scheduler generation (a sleep is not a soft reset). The wake is failure-aware:
+    // the stage becomes Awake only when the sleep quiesced AND this wake restored AND the blocks came back.
+    const mm::PowerRequest req = ordinal == 0 ? mm::PowerRequest::WillSleep : mm::PowerRequest::DidWake;
+    // Both clock domains at callback entry: continuous advances across sleep (the userspace observer uses the
+    // same timebase), absolute does not (so the pair exposes the sleep gap). Order only; no wall clock here.
+    const uint64_t tickc = mach_continuous_time();
+    const uint64_t ticka = mach_absolute_time();
+    bool drained = true;
+    if (req == mm::PowerRequest::WillSleep && !sleeping_) {
+        drained = pmGate_.suspend_begin(2000ull * 1000000ull);
+        // The moment the drain completes, admission is closed to everything, not just gate users: the mapping
+        // path and the first-frame ARM check powerAwake(). Publishing here leaves no window in which a client
+        // can still see Awake while the blocks and the S4 mirror are being parked.
+        if (drained) __atomic_store_n(&powerStage_, static_cast<uint32_t>(mm::PowerStage::Asleep), __ATOMIC_RELEASE);
+    }
+    const mm::PowerDisposition disposition = mm::classifyPowerRequest(req, sleeping_, drained);
+    switch (disposition) {
+    case mm::PowerDisposition::AcceptSleep: {
+        // Admission is closed and every in-flight API caller has left: the suspend can no longer be run over a
+        // live submission. Fail the versions that have not reached the display and KEEP the last Presented frame;
+        // then park the blocks and mirror the high-UMA pool. The scheduler generation stays where it is.
+        //
+        // The sleep is accepted whether or not our own quiesce succeeds: the platform is not asking permission.
+        // A failed suspend or save is recorded, not hidden -- it keeps a later wake from claiming Awake.
+        uint32_t fenced = 0;
+        // The drain published Asleep above; this is the accepted sleep's device work.
+        surfaces_.deviceSlept(&fenced);
+        sleepOutcome_.suspendOk = ipDev_.suspendAll() == phx::Status::Ok;
+        sleepOutcome_.saveOk = s4_.save() == phx::Status::Ok;
+        restoreFailedClosed_ = false;
         uma_.setSuspended(true);
         sleeping_ = true;
-        IOLog("PhxBringup: powerStateWillChange to sleep (S4 mirror %d slots)\n", s4_.heldSlots());
-    } else {
-        if (!sleeping_) return IOPMAckImplied;
-        s4_.restore();
-        uma_.setSuspended(false);
-        ipDev_.resumeAll();
-        pmGate_.resume_complete();
-        sleeping_ = false;
-        IOLog("PhxBringup: powerStateDidChange from sleep\n");
+        const bool quiesced = sleepOutcome_.suspendOk && sleepOutcome_.saveOk;
+        setProperty("phx-power", quiesced ? "sleep" : "sleep-degraded");
+        setProperty("phx-surf-sleeps", static_cast<unsigned long long>(surfaces_.stats().sleepTransitions), 64);
+        setProperty("phx-surf-sleep-failed", static_cast<unsigned long long>(fenced), 32);
+        IOLog("PhxBringup: powerStateWillChange to sleep (S4 mirror %d slots, %u version(s) failed, suspend %s, "
+              "save %s)\n",
+              s4_.heldSlots(), fenced, sleepOutcome_.suspendOk ? "ok" : "FAILED",
+              sleepOutcome_.saveOk ? "ok" : "FAILED");
+        break;
     }
+    case mm::PowerDisposition::DrainTimeout:
+        // LOCAL gate decision only. suspend_begin() ran out with a caller still inside, so nothing was suspended
+        // or saved and nothing is failed or invalidated. Reopening the gate keeps the device usable and a later
+        // sleep retryable. IOPMAckImplied is NOT a veto: the platform may still remove power. If it does, the
+        // following DidWake looks exactly like a duplicate here; the fence's own timeout fails the stale records
+        // and a re-init is the recovery. Do not read this branch as "the system sleep was cancelled".
+        drainTimeouts_++;
+        pmGate_.resume_complete();
+        setProperty("phx-power", "drain-timeout");
+        setProperty("phx-drain-timeouts", static_cast<unsigned long long>(drainTimeouts_), 32);
+        IOLog("PhxBringup: local drain timeout: a submission did not drain; gate reopened (OS sleep not vetoed)\n");
+        break;
+    case mm::PowerDisposition::ResumeDevice: {
+        // Always release the hold: restore() drops the copies and clears the pool's suspended flag. It cannot
+        // heal a save that already failed closed (a second restore() would find no copies and answer Ok), so that
+        // answer is latched and not trusted. The blocks are only resumed after a trusted restore.
+        const phx::Status restore = s4_.restore();
+        if (restore != phx::Status::Ok) restoreFailedClosed_ = true;
+        const bool restoreOk = restore == phx::Status::Ok && !restoreFailedClosed_;
+        bool resumeOk = false;
+        if (restoreOk && sleepOutcome_.suspendOk && sleepOutcome_.saveOk)
+            resumeOk = ipDev_.resumeAll() == phx::Status::Ok;
+        const mm::WakeOutcome wake{restoreOk, resumeOk};
+        const mm::PowerStage next =
+            mm::afterWake(static_cast<mm::PowerStage>(__atomic_load_n(&powerStage_, __ATOMIC_ACQUIRE)),
+                          sleepOutcome_, wake);
+        if (next == mm::PowerStage::Awake) {
+            uma_.setSuspended(false);
+            // Clear the fence's asleep admission BEFORE the stage turns Awake and the gate releases a blocked
+            // submitter, so the first frame after the wake is armed against an awake device. Presented untouched.
+            surfaces_.deviceWoke();
+            __atomic_store_n(&powerStage_, static_cast<uint32_t>(mm::PowerStage::Awake), __ATOMIC_RELEASE);
+            pmGate_.resume_complete();
+            sleeping_ = false;
+            setProperty("phx-power", "awake");
+            setProperty("phx-surf-wakes", static_cast<unsigned long long>(surfaces_.stats().wakeTransitions), 64);
+            IOLog("PhxBringup: powerStateDidChange from sleep\n");
+        } else {
+            // The GPU or its high-UMA mappings were not proven back. Keep the gate closed and the fence asleep,
+            // and keep the last Presented frame: no first frame may be admitted against a half-restored device.
+            // sleeping_ stays true, so a later DidWake retries restore/resumeAll; a latched restore failure needs
+            // a reload/re-init (see docs), which is the recoverable path.
+            resumeFails_++;
+            __atomic_store_n(&powerStage_, static_cast<uint32_t>(mm::PowerStage::ResumeFailed), __ATOMIC_RELEASE);
+            setProperty("phx-power", "resume-failed");
+            setProperty("phx-resume-fails", static_cast<unsigned long long>(resumeFails_), 32);
+            IOLog("PhxBringup: wake did not complete (suspend %s, save %s, restore %s, resume %s): device stays "
+                  "fenced, retry on the next wake\n",
+                  sleepOutcome_.suspendOk ? "ok" : "FAILED", sleepOutcome_.saveOk ? "ok" : "FAILED",
+                  restoreOk ? "ok" : "FAILED", resumeOk ? "ok" : "FAILED");
+        }
+        break;
+    }
+    case mm::PowerDisposition::DuplicateSleep:
+    case mm::PowerDisposition::DuplicateWake:
+        // A repeated notification is not a second transition: no second save, no second invalidation, and no
+        // restore of something that was never saved.
+        break;
+    }
+    // Record AFTER the branch, so the disposition and the effect come from this same call. This is the delivery
+    // evidence: a second DidWake callback increments didwake_duplicate even though phx-surf-wakes stays +1. A
+    // ResumeDevice that ended ResumeFailed is a retry, not a transition, so it is counted separately: two DidWakes
+    // are then a failed attempt + a retry, not a deduped duplicate.
+    const uint32_t stageAfter = __atomic_load_n(&powerStage_, __ATOMIC_ACQUIRE);
+    const bool resumeFailed = disposition == mm::PowerDisposition::ResumeDevice &&
+                              stageAfter == static_cast<uint32_t>(mm::PowerStage::ResumeFailed);
+    powerNotify_.record(req == mm::PowerRequest::WillSleep ? phx::pmnotify::kWillSleep
+                                                            : phx::pmnotify::kDidWake,
+                        static_cast<uint32_t>(disposition), tickc, ticka, resumeFailed);
     return IOPMAckImplied;
 }
 
@@ -486,9 +584,11 @@ void PhxBringup::pmTick(void *arg) {
     d->pmGate_.exit();
 }
 
-// The async version fence's two device-level transitions. A scheduler generation change (soft reset, S4 restore)
-// revokes every shared cookie in one step; the fence itself detects the same change and fails everything short of
-// the last Presented frame, so a consumer keeps a valid picture across the reset.
+// The async version fence's device-level transitions. A scheduler GENERATION change (a GPU soft reset) revokes
+// every shared cookie in one step; the fence itself detects the same change and fails everything short of the last
+// Presented frame, so a consumer keeps a valid picture across the reset. An accepted system sleep is NOT a
+// generation change: setPowerState calls SurfaceReady::deviceSlept() explicitly, which fails the same records
+// without touching the scheduler generation or the cookie epoch (see the comment in start()).
 void PhxBringup::surfaceTick() {
     if (!os_) return;
     const uint32_t gen = __atomic_load_n(&sched_.generation, __ATOMIC_ACQUIRE);
@@ -1003,6 +1103,9 @@ bool PhxBringup::lazyBringup() {
 }
 
 IOReturn PhxBringup::adoptQueue(const uint64_t in[6]) {
+    // Re-adoption is the first thing a waking client does. It must not run against an asleep or half-resumed
+    // device: the caller retries and the next DidWake either completes or leaves the device fenced.
+    if (!powerAwake()) return kIOReturnNotReady;
     if (!fbAper_ || !doorbellMap_ || !os_) return kIOReturnNotReady;
     if (!lazyBringup()) return kIOReturnNotReady;
     const uint32_t qi = static_cast<uint32_t>(in[5] & 1);
@@ -1241,6 +1344,67 @@ void PhxBringup::registerSysctlsOnce() {
             gate.flags = 0;
             const int gr = phx_os_sysctl_register(os_, &gate, 1);
             if (gr != 0) phx_os_log(os_, PHX_OS_LOG_ERROR, "v2: phx_surfshare register failed (%d)", gr);
+            // Power-notification DELIVERY record, as separate read-only rows so the pinned 66-row live table
+            // is untouched. The userspace observer proves what the PLATFORM sent; these counters prove what
+            // THIS driver received (setPowerState is called once per delivered notification).
+            const phx::pmnotify::Counters &pc = powerNotify_.counters();
+            struct phx_os_sysctl_def pn[19];
+            memset(pn, 0, sizeof(pn));
+            pn[0] = {"phx_pm_notify_schema", PHX_OS_SYSCTL_TYPE_INT, &gPmNotifySchema,
+                     "PhxBringup power-notify schema (1)", PHX_OS_SYSCTL_RD};
+            pn[1] = {"phx_pm_notify_session", PHX_OS_SYSCTL_TYPE_QUAD,
+                     const_cast<uint64_t *>(&pc.session), "power-notify per-start nonce", PHX_OS_SYSCTL_RD};
+            pn[2] = {"phx_pm_notify_total", PHX_OS_SYSCTL_TYPE_QUAD,
+                     const_cast<uint64_t *>(&pc.total), "power notifications recorded", PHX_OS_SYSCTL_RD};
+            pn[3] = {"phx_pm_notify_first_tickc", PHX_OS_SYSCTL_TYPE_QUAD,
+                     const_cast<uint64_t *>(&pc.first_tickc), "first notification mach_continuous_time",
+                     PHX_OS_SYSCTL_RD};
+            pn[4] = {"phx_pm_notify_first_ticka", PHX_OS_SYSCTL_TYPE_QUAD,
+                     const_cast<uint64_t *>(&pc.first_ticka), "first notification mach_absolute_time",
+                     PHX_OS_SYSCTL_RD};
+            pn[5] = {"phx_pm_willsleep", PHX_OS_SYSCTL_TYPE_QUAD,
+                     const_cast<uint64_t *>(&pc.willsleep), "WillSleep callbacks", PHX_OS_SYSCTL_RD};
+            pn[6] = {"phx_pm_willsleep_accept", PHX_OS_SYSCTL_TYPE_QUAD,
+                     const_cast<uint64_t *>(&pc.willsleep_accept), "accepted WillSleep transitions",
+                     PHX_OS_SYSCTL_RD};
+            pn[7] = {"phx_pm_willsleep_duplicate", PHX_OS_SYSCTL_TYPE_QUAD,
+                     const_cast<uint64_t *>(&pc.willsleep_duplicate), "deduped duplicate WillSleep callbacks",
+                     PHX_OS_SYSCTL_RD};
+            pn[8] = {"phx_pm_willsleep_drain", PHX_OS_SYSCTL_TYPE_QUAD,
+                     const_cast<uint64_t *>(&pc.willsleep_drain), "local drain-timeout WillSleep callbacks",
+                     PHX_OS_SYSCTL_RD};
+            pn[9] = {"phx_pm_willsleep_accept_tickc", PHX_OS_SYSCTL_TYPE_QUAD,
+                     const_cast<uint64_t *>(&pc.willsleep_accept_tickc), "last accepted WillSleep tickc",
+                     PHX_OS_SYSCTL_RD};
+            pn[10] = {"phx_pm_willsleep_accept_ticka", PHX_OS_SYSCTL_TYPE_QUAD,
+                      const_cast<uint64_t *>(&pc.willsleep_accept_ticka), "last accepted WillSleep ticka",
+                      PHX_OS_SYSCTL_RD};
+            pn[11] = {"phx_pm_didwake", PHX_OS_SYSCTL_TYPE_QUAD,
+                      const_cast<uint64_t *>(&pc.didwake), "DidWake callbacks", PHX_OS_SYSCTL_RD};
+            pn[12] = {"phx_pm_didwake_resume", PHX_OS_SYSCTL_TYPE_QUAD,
+                      const_cast<uint64_t *>(&pc.didwake_resume), "transition-producing DidWake callbacks",
+                      PHX_OS_SYSCTL_RD};
+            pn[13] = {"phx_pm_didwake_resume_failed", PHX_OS_SYSCTL_TYPE_QUAD,
+                      const_cast<uint64_t *>(&pc.didwake_resume_failed), "ResumeDevice attempts that ended "
+                      "ResumeFailed (retries, not transitions)", PHX_OS_SYSCTL_RD};
+            pn[14] = {"phx_pm_didwake_duplicate", PHX_OS_SYSCTL_TYPE_QUAD,
+                      const_cast<uint64_t *>(&pc.didwake_duplicate), "delivered duplicate DidWake callbacks",
+                      PHX_OS_SYSCTL_RD};
+            pn[15] = {"phx_pm_didwake_resume_tickc", PHX_OS_SYSCTL_TYPE_QUAD,
+                      const_cast<uint64_t *>(&pc.didwake_resume_tickc), "last ResumeDevice tickc",
+                      PHX_OS_SYSCTL_RD};
+            pn[16] = {"phx_pm_didwake_resume_ticka", PHX_OS_SYSCTL_TYPE_QUAD,
+                      const_cast<uint64_t *>(&pc.didwake_resume_ticka), "last ResumeDevice ticka",
+                      PHX_OS_SYSCTL_RD};
+            pn[17] = {"phx_pm_didwake_duplicate_tickc", PHX_OS_SYSCTL_TYPE_QUAD,
+                      const_cast<uint64_t *>(&pc.didwake_duplicate_tickc), "last DuplicateWake tickc",
+                      PHX_OS_SYSCTL_RD};
+            pn[18] = {"phx_pm_didwake_duplicate_ticka", PHX_OS_SYSCTL_TYPE_QUAD,
+                      const_cast<uint64_t *>(&pc.didwake_duplicate_ticka), "last DuplicateWake ticka",
+                      PHX_OS_SYSCTL_RD};
+            const int pnr = phx_os_sysctl_register(os_, pn, 19);
+            if (pnr != 0)
+                phx_os_log(os_, PHX_OS_LOG_ERROR, "v2: power-notify sysctls register failed (%d)", pnr);
             __atomic_store_n(&sysctlUp_, 1u, __ATOMIC_RELEASE);
         } else {
             phx_os_log(os_, PHX_OS_LOG_ERROR, "v2: sysctl table register failed (%d)", r);

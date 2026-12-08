@@ -149,6 +149,12 @@ int phx_ss_capable(const phx_ss_client *c) {
     return (c && c->client->capable()) ? 1 : 0;
 }
 
+/* 1 only when Hello on this client's connection GRANTED PHXN_HELLO_F_LIVEDIAG. The refusal line must print this
+ * alongside live=: reserved[3]=0 without the grant is an old kernel's untouched zero, never a live-count of 0. */
+int phx_ss_has_livediag(const phx_ss_client *c) {
+    return (c && c->client->liveDiag()) ? 1 : 0;
+}
+
 
 int phx_ss_kernel_status(const phx_ss_client *c) { return c ? c->client->kernelStatus() : 0; }
 
@@ -229,6 +235,11 @@ int phx_ss_cancel(phx_ss_client *c, uint32_t surfaceID, uint32_t plane, uint64_t
     const Result r = c->client->cancel(surfaceID, plane, seq);
     if (statusOut) *statusOut = st(r, *c->client);
     return static_cast<int>(r);
+}
+
+uint32_t phx_ss_last_reserved(const phx_ss_client *c, unsigned index) {
+    if (!c || !c->client || index >= 4) return 0;
+    return c->client->lastReply().reserved[index];
 }
 
 void phx_ss_note_submit(uint64_t seq, uint32_t generation) { phx::share::noteSubmit(seq, generation); }

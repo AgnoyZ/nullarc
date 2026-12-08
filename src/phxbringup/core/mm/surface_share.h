@@ -176,9 +176,18 @@ public:
     // backing object the entry holds. The caller must hand *canonicalOut (not its own `mem`) to createShared.
     // On any error the caller keeps both. A repeated export of the same (surface, plane) with an identical layout
     // and the same resolved IOSurface object joins; a different layout or object is refused.
+    // On NoResources, `limitOut` (when non-null) names the bound that refused: 1 = no free entry (kShareMaxEntries),
+    // 2 = the target backing already holds kShareMaxRefs. `limitUsedOut` (when non-null) is that bound's occupancy
+    // at the refusal: used entries for 1, the target backing's references for 2. Counts only; nothing about the
+    // object is exposed. Both are 0 when the refusal is not a capacity bound.
+    // `liveOut` (when non-null) is, for bound 1 only, how many of those used entries are still LIVE (not revoked).
+    // `limitUsedOut - liveOut` is therefore the number of entries invalidated by a device generation change whose
+    // holder has not released yet: the difference between "64 backings still in use" and "64 stale references".
+    // It is 0 for bound 2 (the target backing's reference count is the whole story there) and on success.
     Status exportBacking(uint32_t surfaceID, const SurfaceLayout &layout, phx_os_mem *mem, uint32_t perm,
                          int32_t exporterPid, void *identity, SharedRef *out, uint64_t *cookieOut,
-                         phx_os_mem **canonicalOut);
+                         phx_os_mem **canonicalOut, uint32_t *limitOut = nullptr,
+                         uint32_t *limitUsedOut = nullptr, uint32_t *liveOut = nullptr);
 
     // Import by cookie. The SHELL must have re-validated the calling task's IOSurface reference for this
     // (surfaceID, plane) first and pass the object it resolved: it must be the exact object the entry was
@@ -213,6 +222,15 @@ public:
                 uint32_t *permOut, ShareState *stateOut) const;
 
     ShareStats stats() const;
+    // Snapshot the LIVE entries' identity for SurfaceReady's capacity pass, in ONE registry-lock section. Fills
+    // livesOut[k] = the k-th live entry's PER-LIFE serial. A freed slot's next occupant gets a new, larger serial,
+    // so unlike the 12-bit SharedRef generation a life can never wrap onto an old identity: its absence is a real
+    // proof the backing is gone. If `queryRaw` names a live entry, *queryLifeOut is that entry's life (the
+    // requester's own); otherwise it stays 0. *completeOut (when non-null) is true only when EVERY live entry fit
+    // in `max`; a short buffer reports false so the caller treats the set as inconclusive. Revoked entries are
+    // excluded (lookup reports them Revoked, not Live). No identity, address or content.
+    uint32_t liveSnapshot(uint32_t queryRaw, uint64_t *livesOut, uint32_t max, bool *completeOut,
+                          uint64_t *queryLifeOut = nullptr) const;
     // The cookie check alone (no registry state); exposed so a test can prove staleness without an entry.
     bool cookieValid(uint64_t cookie, uint32_t *slot, uint32_t *gen) const;
 
@@ -229,11 +247,11 @@ private:
         int32_t       exporterPid = 0;
         uint32_t      refs = 0;
         uint32_t      importers = 0;
-        uint32_t      serial = 0;
+        uint64_t      serial = 0;     // per-life identity: unique for the registry's lifetime, never reused
     };
     Entry        e_[kShareMaxEntries];
     uint32_t     gen_[kShareMaxEntries]{};   // per-slot generation, bumped when a slot is freed
-    uint32_t     serial_ = 0;
+    uint64_t     serial_ = 0;                // monotonic per-life identity (never wrapped in practice)
     phx_os_ctx  *os_ = nullptr;
     phx_os_mutex *lock_ = nullptr;
     bool         ownsLock_ = false;
