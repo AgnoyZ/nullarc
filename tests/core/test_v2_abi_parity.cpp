@@ -493,6 +493,35 @@ static void testV2SurfaceShareRenegotiation() {
     CHECK(has(body, "case PHXN_SS_OP_PRESENT:"));
 }
 
+// ---- 8. the surface-version fence's consumer contract, as a property of the kernel-only code -------------------
+// surfaceResolve() and surfaceDcnAcquire() must hand the display only a still-Composited version: newest() is
+// inclusive of Presented (atLeast), and presentLatched() refuses a Presented frame, so a re-flip of an unchanged
+// buffer would otherwise arm a doomed DCN latch (phxfb_zc_present_refused) instead of reporting no present. The
+// ARM op must also advance the fence like READY/COMPOSITE/RESOLVE/PRESENT/DCN_ACQUIRE, and COMPOSITE must retry
+// a transient Producing once (bounded wait) instead of orphaning the Ready slot.
+static void testV2SurfaceReadyContract() {
+    const std::string ss = repoFile("src/phxbringup/v2/PhxSurfaceShare.cpp");
+    CHECK(!ss.empty());
+
+    const std::string res = functionBody(ss, "phx::Status PhxBringup::surfaceResolve(");
+    CHECK(!res.empty());
+    CHECK(has(res, "if (st != phx::sched::SurfState::Composited)"));
+    CHECK(has(res, "return phx::Status::NotReady;"));
+
+    const std::string dcn = functionBody(ss, "phx::Status PhxBringup::surfaceDcnAcquire(");
+    CHECK(!dcn.empty());
+    CHECK(has(dcn, "st == phx::sched::SurfState::Composited &&"));
+
+    const std::string comp = functionBody(ss, "phx::Status PhxBringup::surfaceComposite(");
+    CHECK(!comp.empty());
+    CHECK(has(comp, "surfaces_.wait(surfaceID, plane, seq, 5000000ull)"));
+    CHECK(has(comp, "surfaces_.composited(surfaceID, plane, seq, actorConnId, now2)"));
+
+    const std::string arm = functionBody(ss, "case PHXN_SS_OP_ARM:");
+    CHECK(!arm.empty());
+    CHECK(has(arm, "owner_->surfaceReady().advance(now);"));
+}
+
 int main() {
     testNvrmEscape();
     testStatusMapping();
@@ -506,6 +535,7 @@ int main() {
     testV2StartupFixes();
     testCacheMaintAudit();
     testV2SurfaceShareRenegotiation();
+    testV2SurfaceReadyContract();
     fprintf(stderr, "test_v2_abi_parity: OK\n");
     return 0;
 }

@@ -27,6 +27,7 @@ TESTS = $(TEST_BIN_DIR)/test_rdna3_discovery_uma \
         $(TEST_BIN_DIR)/test_surf_share_publish \
         $(TEST_BIN_DIR)/test_nvmtl_publish \
         $(TEST_BIN_DIR)/test_surf_share_renegotiate \
+        $(TEST_BIN_DIR)/test_surf_share_two_phase \
         $(TEST_BIN_DIR)/test_phx_surf_provider \
         $(TEST_BIN_DIR)/test_mesa_nominate \
         $(TEST_BIN_DIR)/test_mesa_shared_noexec \
@@ -129,7 +130,7 @@ build/vcndecode: tools/phxctl/vcndecode.cpp src/vcn/phx_vcn_vram_device.cpp src/
 # Phase 1 selector-23 acceptance workload: ObjC++/Metal + the production selector-23 C client. Its GPU/driver path
 # is opt-in (`--live`); `make test-surface-accept` and tests/test_phx_surface_accept.py only run `--self-check`
 # (pure logic + a CPU-fixture two-process Mach-port/IOSurface plumbing run), which needs no GPU and no kext.
-build/phx_surface_accept: tools/phx_surface_accept.mm src/uapi/phx_surf_share_c.cpp src/uapi/phx_surf_share_client.cpp \
+build/phx_surface_accept: tools/phx_surface_accept.mm tools/phx_publish_evidence.h tools/phx_warmup.h src/uapi/phx_surf_share_c.cpp src/uapi/phx_surf_share_client.cpp \
         src/uapi/phx_surf_share_c.h src/uapi/phx_surf_share_client.h src/uapi/phx_surf_span.h src/phxbringup/PhxNativeABI.h
 	mkdir -p build
 	$(CXX) -std=c++17 -O2 $(INCLUDES) -c src/uapi/phx_surf_share_c.cpp -o build/phx_ss_c.o
@@ -140,9 +141,42 @@ build/phx_surface_accept: tools/phx_surface_accept.mm src/uapi/phx_surf_share_c.
 	    build/phx_surface_accept.o build/phx_ss_c.o build/phx_ss_client.o -o $@
 	codesign --force --sign - $@
 
+build/phx_publish_verdict: tools/phx_publish_verdict.cpp tools/phx_publish_evidence.h
+	mkdir -p build
+	$(CXX) -std=c++17 -O2 -Wall -Wextra -o $@ tools/phx_publish_verdict.cpp
+
+build/phx_evidence_test: tools/phx_evidence_test.cpp tools/phx_publish_evidence.h tools/phx_warmup.h
+	mkdir -p build
+	$(CXX) -std=c++17 -O2 -Wall -Wextra -o $@ tools/phx_evidence_test.cpp
+
+build/phx_roi_pattern: tools/phx_roi_pattern.mm
+	mkdir -p build
+	$(CXX) -std=c++17 -O2 -Wall -Wextra -fobjc-arc -framework Foundation -framework ImageIO -framework CoreGraphics \
+	    -o $@ tools/phx_roi_pattern.mm
+
+.PHONY: test-publish-evidence
+test-publish-evidence: build/phx_evidence_test build/phx_publish_verdict build/phx_roi_pattern
+	./build/phx_evidence_test
+	./build/phx_publish_verdict --help >/dev/null
+
 .PHONY: test-surface-accept
 test-surface-accept: build/phx_surface_accept
 	./build/phx_surface_accept --self-check
+	python3 -B tests/test_phx_surface_accept.py
+
+# The real-hardware two-phase producer: one PID/device/queue, gate-0 old texture retained, external gate-open
+# handshake, gate-1 new texture with two generations. `--live` is opt-in and needs a GPU + the live gate; the
+# default target and `make test-two-phase-producer` run only `--self-check` (pure CPU orchestration logic).
+build/phx_two_phase_producer: tools/phx_two_phase_producer.mm
+	mkdir -p build
+	$(CXX) -std=c++17 -O2 -Wall -Wextra -fobjc-arc \
+	    -framework Metal -framework Foundation -framework IOSurface -framework IOKit -framework CoreFoundation \
+	    $< -o $@
+	codesign --force --sign - $@
+
+.PHONY: test-two-phase-producer
+test-two-phase-producer: build/phx_two_phase_producer
+	./build/phx_two_phase_producer --self-check
 
 $(TEST_BIN_DIR)/test_rdna3_ip_dcn: src/amd/rdna3_ip_blocks.cpp src/amd/rdna3_dcn314_scanout.cpp src/amd/rdna3_rebar_uma.cpp tests/test_rdna3_ip_dcn.cpp | $(TEST_BIN_DIR)
 	$(CXX) $(CXXFLAGS) $(INCLUDES) $^ -o $@
@@ -210,6 +244,15 @@ $(TEST_BIN_DIR)/test_surf_share_renegotiate: tests/test_surf_share_renegotiate.c
 	    tests/test_surf_share_renegotiate.cpp $(TEST_BIN_DIR)/nvmtl_surf_share_reneg.o src/uapi/phx_surf_share_c.cpp \
 	    src/uapi/phx_surf_share_client.cpp -framework IOKit -framework CoreFoundation -o $@
 
+$(TEST_BIN_DIR)/test_surf_share_two_phase: tests/test_surf_share_two_phase.cpp tests/fake_surf_share.h \
+        src/nmplugin/nvmtl_surf_share.c src/nmplugin/nvmtl_surf_share.h \
+        src/uapi/phx_surf_share_c.cpp src/uapi/phx_surf_share_c.h \
+        src/uapi/phx_surf_share_client.cpp src/uapi/phx_surf_share_client.h | $(TEST_BIN_DIR)
+	$(CC) -std=c11 -DNVMTL_SS_TEST -Wall -Wextra -O1 -Isrc -Isrc/uapi -c src/nmplugin/nvmtl_surf_share.c -o $(TEST_BIN_DIR)/nvmtl_surf_share_two_phase.o
+	$(CXX) $(CXXFLAGS) -DNVMTL_SS_TEST -fsanitize=address,undefined -fno-sanitize-recover=all $(INCLUDES) \
+	    tests/test_surf_share_two_phase.cpp $(TEST_BIN_DIR)/nvmtl_surf_share_two_phase.o src/uapi/phx_surf_share_c.cpp \
+	    src/uapi/phx_surf_share_client.cpp -framework IOKit -framework CoreFoundation -o $@
+
 $(TEST_BIN_DIR)/test_phx_surf_provider: tests/test_phx_surf_provider.cpp tests/fake_surf_share.h \
         tests/test_phx_surf_provider_interpose.cpp \
         src/nmplugin/nvmtl_surf_share.c src/nmplugin/nvmtl_surf_share.h \
@@ -242,6 +285,7 @@ test: $(TESTS) build/phx_surface_accept
 	python3 -B tests/test_nmplugin_render_pass_integrity.py
 	python3 -B tests/test_nmplugin_release_logging.py
 	python3 -B tests/test_nmplugin_ws_mark_once.py
+	python3 -B tests/test_nmplugin_surface_epoch.py
 	python3 -B tests/test_nmplugin_multisample_copy_guard.py
 	python3 -B tests/test_nmplugin_upload_ring.py
 	python3 -B tests/test_nmplugin_nmxvt_registration.py
@@ -299,6 +343,9 @@ test: $(TESTS) build/phx_surface_accept
 	python3 -B tests/test_phx_home_snapshot.py
 	python3 -B tests/test_phx_surface_accept.py
 	python3 -B tests/test_build34_vcn_uma_power_trial.py
+	python3 -B tests/test_phx_frameflow.py
+	python3 -B tests/test_a2_preflight_parse.py
+	python3 -B tests/test_hello_pairing.py
 	@echo "=== Running RDNA 3 Driver Unit Tests ==="
 	@for t in $(TESTS); do \
 		echo "Running $$t..."; \
@@ -533,12 +580,15 @@ $(TEST_BIN_DIR)/test_nmplugin_sampler_key: tests/test_nmplugin_sampler_key.m src
 		-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer \
 		tests/test_nmplugin_sampler_key.m -framework Foundation -o $@
 
-.PHONY: test-nmplugin-sampler-key test-nmplugin-surface-key test-nmplugin-descriptor-mask test-nmplugin-refresh-surface-publish
+.PHONY: test-nmplugin-sampler-key test-nmplugin-surface-key test-nmplugin-surface-epoch test-nmplugin-descriptor-mask test-nmplugin-refresh-surface-publish
 test-nmplugin-sampler-key: $(TEST_BIN_DIR)/test_nmplugin_sampler_key
 	./$(TEST_BIN_DIR)/test_nmplugin_sampler_key
 
 test-nmplugin-surface-key:
 	python3 tests/test_nmplugin_surface_key.py
+
+test-nmplugin-surface-epoch:
+	python3 tests/test_nmplugin_surface_epoch.py
 
 test-nmplugin-descriptor-mask:
 	python3 tests/test_nmplugin_descriptor_mask.py

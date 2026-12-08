@@ -25,9 +25,11 @@ namespace phxtest {
 enum : uint32_t {
     kOk = 0,
     kUnsupported = 2,
+    kNoResources = 2,   // phx::Status::NoResources: the bounded-capacity EXPORT refusal
     kBadArgument = 3,
     kNotFound = 4,
     kStaleHandle = 9,
+    kBusy = 6,   // phx::Status::Busy: the version-capacity refusal the ARM diagnostic explains
 };
 
 class FakeSurfShareWorld;
@@ -64,6 +66,18 @@ public:
     // Fault injection: override the seq the kernel echoes in an ARM reply. 0 means no override (normal echo).
     // A non-zero value != the submitted seq models a broken/foreign ACK that a publisher must refuse, not follow.
     void setAckOverride(uint64_t seq) { ackOverride_ = seq; }
+    // Fault injection: after the fake has validated this connection's ticket and writable binding (exactly where
+    // the kext decides capacity), refuse ARM Busy and fill the reserved words with the counts a real refusal
+    // returns. reason 0 disables it.
+    void setArmBusy(uint32_t reason, uint32_t used, uint32_t pending, uint32_t slots) {
+        armBusy_[0] = reason; armBusy_[1] = used; armBusy_[2] = pending; armBusy_[3] = slots;
+    }
+    // Fault injection: refuse the next EXPORT NoResources and fill the reply's reserved words with the counts a
+    // real capacity refusal returns: [0] reason (1 share entry, 2 share ref, 3 BoTable BO), [1] occupancy, [2] cap,
+    // [3] for reason 1, the live subset of [1] (used-live is the revoked-but-unreleased backlog). reason 0 disables.
+    void setExportFail(uint32_t reason, uint32_t used, uint32_t cap, uint32_t live = 0) {
+        exportFail_[0] = reason; exportFail_[1] = used; exportFail_[2] = cap; exportFail_[3] = live;
+    }
     // Fault injection: run this hook inside EXPORT before the new BO is recorded, to model a registration switch
     // between the plugin's export call and its cache write.
     // Non-owning: the hook must remain alive until the next export or setExportHook(nullptr).
@@ -86,6 +100,8 @@ private:
     bool opened_ = false;
     uint64_t lastSeq_ = 0;
     uint64_t ackOverride_ = 0;
+    uint32_t armBusy_[4] = {0, 0, 0, 0};
+    uint32_t exportFail_[4] = {0, 0, 0, 0};
     std::function<void()> exportHook_;
     uint32_t lastBo_ = 0;
     int calls_ = 0;
@@ -205,6 +221,11 @@ inline bool FakeSurfShareTransport::call(const phxn_surf_share &in, phxn_surf_sh
     case PHXN_SS_OP_EXPORT: {
         if (!world_->gate()) { r.status = kUnsupported; break; }
         if (!in.surfaceID || !in.flags || !in.pitch || !in.length) break;
+        if (exportFail_[0]) {
+            r.status = kNoResources;
+            for (unsigned i = 0; i < 4; i++) r.reserved[i] = exportFail_[i];
+            break;
+        }
         if (exportHook_) exportHook_();
         r.cookie = world_->addEntry(this, in);
         r.bo_handle = ++lastBo_;
@@ -256,9 +277,24 @@ inline bool FakeSurfShareTransport::call(const phxn_surf_share &in, phxn_surf_sh
             }
         }
         if (!w || !(wperm & PHXN_SS_PERM_WRITE) || !wbo) { r.status = kBadArgument; break; }
-        world_->setVersion(in.surfaceID, in.plane, seq, PHXN_SS_STATE_READY, world_->idOf(this));
+        if (armBusy_[0]) {
+            r.status = kBusy;
+            for (unsigned i = 0; i < 4; i++) r.reserved[i] = armBusy_[i];
+            break;
+        }
+        // The kernel's ARM is idempotent ONLY for the SAME binding: `SurfaceReady::arm` returns Ok for a duplicate
+        // seq without touching its state, so an already-Composited version stays Composited and a second COMPOSITE
+        // of it is refused (`composited()` accepts only state=Ready).  A version owned by a DIFFERENT connection is
+        // not the same binding (the real kext refuses it), so the simplified fake re-arms it for that new owner.
+        const uint32_t prior = world_->versionState(in.surfaceID, in.plane, seq);
+        const bool sameBinding = prior != PHXN_SS_STATE_NONE && world_->versionOwner(in.surfaceID, in.plane, seq) == world_->idOf(this);
+        if (sameBinding) {
+            r.state = prior;
+        } else {
+            world_->setVersion(in.surfaceID, in.plane, seq, PHXN_SS_STATE_READY, world_->idOf(this));
+            r.state = PHXN_SS_STATE_READY;
+        }
         r.seq = ackOverride_ ? ackOverride_ : seq;
-        r.state = PHXN_SS_STATE_READY;
         r.status = kOk;
         break;
     }

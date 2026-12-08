@@ -428,8 +428,11 @@ void testBounds() {
             refs[got++] = r;
         }
         mm::SharedRef extra{}; uint64_t ce = 0; phx_os_mem *cx = nullptr;
-        CHECK(sh.exportBacking(0x7000, bgra64(), mem, mm::ShareRead, 1, &surf, &extra, &ce, &cx) ==
+        uint32_t lim = 0, limUsed = 0;
+        CHECK(sh.exportBacking(0x7000, bgra64(), mem, mm::ShareRead, 1, &surf, &extra, &ce, &cx, &lim, &limUsed) ==
               Status::NoResources);
+        CHECK_EQ(lim, 2u);                          // the target backing's reference bound
+        CHECK_EQ(limUsed, mm::kShareMaxRefs);       // its occupancy, not a global ref total
         for (uint32_t i = 0; i < got; i++) CHECK(sh.release(refs[i], 1) == Status::Ok);
         CHECK_EQ(sh.stats().live, 0u);
         sh.destroy();
@@ -451,11 +454,103 @@ void testBounds() {
         mems[mm::kShareMaxEntries] = allocMem(os, bgra64().length);
         surfs[mm::kShareMaxEntries].id = 0x8999;
         mm::SharedRef over{}; uint64_t co = 0; phx_os_mem *cx = nullptr;
+        uint32_t lim = 0, limUsed = 0;
         CHECK(sh.exportBacking(0x8999, bgra64(), mems[mm::kShareMaxEntries], mm::ShareRead, 1,
-                               &surfs[mm::kShareMaxEntries], &over, &co, &cx) == Status::NoResources);
+                               &surfs[mm::kShareMaxEntries], &over, &co, &cx, &lim, &limUsed) ==
+              Status::NoResources);
+        CHECK_EQ(lim, 1u);                          // the share-entry table bound
+        CHECK_EQ(limUsed, mm::kShareMaxEntries);    // its occupancy
         phx_os_mem_free(os, mems[mm::kShareMaxEntries]);
         for (uint32_t i = 0; i < mm::kShareMaxEntries; i++) CHECK(sh.release(refs[i], 1) == Status::Ok);
         CHECK_EQ(sh.stats().live, 0u);
+        sh.destroy();
+    }
+    checkSimClean(os);
+    phx_os_ctx_destroy(os);
+}
+
+// ---- an entry-table refusal reports live vs revoked, so a full table is attributable --------------------------
+// usedCount_ includes entries a generation change revoked while a holder still references them. The refusal must
+// therefore report how many of the 64 are LIVE: a table that is full of live backings and one that is full of
+// stale references look identical in `used` alone, and only the second is evidence of a release that is missing.
+void testEntryRefusalLiveVsRevoked() {
+    phx_os_ctx *os = makeOs();
+    {
+        mm::SurfaceShare sh;
+        CHECK(sh.init(os, nullptr, 0x19001003ull) == Status::Ok);
+        phx_os_mem *mems[mm::kShareMaxEntries + 1];
+        mm::SharedRef refs[mm::kShareMaxEntries + 1];
+        FakeSurface surfs[mm::kShareMaxEntries + 1];
+        for (uint32_t i = 0; i < mm::kShareMaxEntries; i++) {
+            mems[i] = allocMem(os, bgra64().length);
+            surfs[i].id = 0x9000 + i;
+            uint64_t c = 0; phx_os_mem *cn = nullptr;
+            CHECK(sh.exportBacking(0x9000 + i, bgra64(), mems[i], mm::ShareRead, 1, &surfs[i], &refs[i], &c, &cn) ==
+                  Status::Ok);
+        }
+        uint32_t lim = 0, limUsed = 0, live = 0xFFFFu;
+        mems[mm::kShareMaxEntries] = allocMem(os, bgra64().length);
+        surfs[mm::kShareMaxEntries].id = 0x9FFF;
+        mm::SharedRef over{}; uint64_t co = 0; phx_os_mem *cx = nullptr;
+        CHECK(sh.exportBacking(0x9FFF, bgra64(), mems[mm::kShareMaxEntries], mm::ShareRead, 1,
+                               &surfs[mm::kShareMaxEntries], &over, &co, &cx, &lim, &limUsed, &live) ==
+              Status::NoResources);
+        CHECK_EQ(lim, 1u);
+        CHECK_EQ(limUsed, mm::kShareMaxEntries);   // all 64 entry slots are used
+        CHECK_EQ(live, mm::kShareMaxEntries);      // and all of them are live backings: a legitimately full table
+
+        // A device generation change revokes every entry but frees none: used stays 64, live drops to 0. The same
+        // refusal now reports the stale-reference backlog (used - live = 64), which is the missing-release signal.
+        CHECK(sh.invalidate(2) == Status::Ok);
+        CHECK_EQ(sh.stats().live, 0u);
+        CHECK_EQ(sh.stats().revoked, mm::kShareMaxEntries);
+        lim = limUsed = 0; live = 0xFFFFu;
+        over = mm::SharedRef{}; co = 0; cx = nullptr;
+        CHECK(sh.exportBacking(0x9FFF, bgra64(), mems[mm::kShareMaxEntries], mm::ShareRead, 1,
+                               &surfs[mm::kShareMaxEntries], &over, &co, &cx, &lim, &limUsed, &live) ==
+              Status::NoResources);
+        CHECK_EQ(lim, 1u);
+        CHECK_EQ(limUsed, mm::kShareMaxEntries);
+        CHECK_EQ(live, 0u);                        // every used entry is revoked and still held
+
+        phx_os_mem_free(os, mems[mm::kShareMaxEntries]);
+        for (uint32_t i = 0; i < mm::kShareMaxEntries; i++) CHECK(sh.release(refs[i], 1) == Status::Ok);
+        CHECK_EQ(sh.stats().live, 0u);
+        CHECK_EQ(sh.stats().revoked, 0u);
+
+        // Mixed table: 32 live backings exported, then revoked by a generation change; 16 of those stale
+        // references are released, and 48 fresh exports fill the table. used == 64, live == 48, stale == 16.
+        const uint32_t kLive = 32, kDropped = 16, kFresh = mm::kShareMaxEntries - (kLive - kDropped);
+        phx_os_mem *lm[kLive];
+        FakeSurface ls[kLive];
+        mm::SharedRef lr[kLive];
+        for (uint32_t i = 0; i < kLive; i++) {
+            lm[i] = allocMem(os, bgra64().length);
+            ls[i].id = 0xA100u + i;
+            uint64_t c = 0; phx_os_mem *cn = nullptr;
+            CHECK(sh.exportBacking(0xA100u + i, bgra64(), lm[i], mm::ShareRead, 1, &ls[i], &lr[i], &c, &cn) ==
+                  Status::Ok);
+        }
+        CHECK(sh.invalidate(3) == Status::Ok);
+        for (uint32_t i = 0; i < kDropped; i++) CHECK(sh.release(lr[i], 1) == Status::Ok);
+        for (uint32_t i = 0; i < kFresh; i++) {
+            phx_os_mem *m = allocMem(os, bgra64().length);
+            FakeSurface s{0xC000u + i};
+            mm::SharedRef r{}; uint64_t c = 0; phx_os_mem *cn = nullptr;
+            CHECK(sh.exportBacking(0xC000u + i, bgra64(), m, mm::ShareRead, 1, &s, &r, &c, &cn) == Status::Ok);
+        }
+        lim = limUsed = 0; live = 0xFFFFu;
+        mm::SharedRef over2{}; uint64_t co2 = 0; phx_os_mem *cx2 = nullptr;
+        FakeSurface sOver{0xCFFF};
+        phx_os_mem *mOver = allocMem(os, bgra64().length);
+        CHECK(sh.exportBacking(0xCFFF, bgra64(), mOver, mm::ShareRead, 1, &sOver, &over2, &co2, &cx2,
+                               &lim, &limUsed, &live) == Status::NoResources);
+        CHECK_EQ(lim, 1u);
+        CHECK_EQ(limUsed, mm::kShareMaxEntries);
+        CHECK_EQ(live, mm::kShareMaxEntries - (kLive - kDropped));   // 48 live, 16 revoked-but-held
+        phx_os_mem_free(os, mOver);
+
+        for (uint32_t i = kDropped; i < kLive; i++) CHECK(sh.release(lr[i], 1) == Status::Ok);
         sh.destroy();
     }
     checkSimClean(os);
@@ -483,6 +578,70 @@ void testDestroyDrains() {
     phx_os_ctx_destroy(os);
 }
 
+// ---- liveSnapshot: per-life identity, completeness, and wrap-proof slot reuse ----------------------------------
+void testLiveSnapshot() {
+    phx_os_ctx *os = makeOs();
+    IdentityUser ids;
+    mm::SurfaceShare sh;
+    CHECK(sh.init(os, nullptr, 0x19001002ull, &releaseIdentity, &ids) == Status::Ok);
+    FakeSurface s1{0xA001}, s2{0xA002}, s3{0xA001};
+    const uint64_t len = bgra64().length;
+    mm::SharedRef r1{}, r2{};
+    uint64_t c1 = 0, c2 = 0;
+    phx_os_mem *cn = nullptr;
+    phx_os_mem *m1 = allocMem(os, len), *m2 = allocMem(os, len);
+    CHECK(sh.exportBacking(0xA001, bgra64(), m1, mm::ShareRead | mm::ShareWrite, 1, &s1, &r1, &c1, &cn) == Status::Ok);
+    CHECK(sh.exportBacking(0xA002, bgra64(), m2, mm::ShareRead | mm::ShareWrite, 2, &s2, &r2, &c2, &cn) == Status::Ok);
+
+    uint64_t lives[8];
+    bool complete = false;
+    uint64_t life1 = 0;
+    uint32_t n = sh.liveSnapshot(r1.raw, lives, 8, &complete, &life1);
+    CHECK_EQ(n, 2u);
+    CHECK(complete);
+    CHECK(life1 != 0);                                               // the requester's own life is resolved
+    CHECK(lives[0] != 0 && lives[1] != 0 && lives[0] != lives[1]);   // per-life identities, distinct
+    CHECK(life1 == lives[0] || life1 == lives[1]);
+
+    // A raw that names no live entry yields query life 0 (never a guess).
+    uint64_t none = 123;
+    CHECK_EQ(sh.liveSnapshot(0xDEADBEEFu, lives, 8, &complete, &none), 2u);
+    CHECK_EQ(none, 0u);
+
+    // A short buffer is explicitly NOT complete: absence from it must never be read as proof.
+    uint64_t oneLife = 0;
+    bool oneComplete = true;
+    CHECK_EQ(sh.liveSnapshot(0, &oneLife, 1, &oneComplete, nullptr), 1u);
+    CHECK(!oneComplete);
+
+    // Free entry 1 and re-export the same key: the slot may be reused, but the life is NEW and larger, so a wrapped
+    // 12-bit SharedRef generation can never alias the dead life.
+    CHECK(sh.release(r1, 1) == Status::Ok);
+    phx_os_mem *m3 = allocMem(os, len);
+    mm::SharedRef r3{};
+    uint64_t c3 = 0;
+    CHECK(sh.exportBacking(0xA001, bgra64(), m3, mm::ShareRead | mm::ShareWrite, 1, &s3, &r3, &c3, &cn) == Status::Ok);
+    uint64_t life3 = 0;
+    n = sh.liveSnapshot(r3.raw, lives, 8, &complete, &life3);
+    CHECK_EQ(n, 2u);
+    CHECK(complete);
+    CHECK(life3 > life1);   // a fresh life, never the old identity, even when the slot is reused
+
+    // invalidate excludes revoked entries from the LIVE sample (they are still held, but not Live). Zero live
+    // entries with complete == true is valid evidence, distinct from "no sample".
+    CHECK(sh.invalidate(2) == Status::Ok);
+    bool emptyComplete = false;
+    CHECK_EQ(sh.liveSnapshot(0, lives, 8, &emptyComplete, nullptr), 0u);
+    CHECK(emptyComplete);
+
+    CHECK(sh.release(r2, 2) == Status::Ok);
+    CHECK(sh.release(r3, 1) == Status::Ok);
+    CHECK_EQ(sh.stats().live, 0u);
+    sh.destroy();
+    checkSimClean(os);
+    phx_os_ctx_destroy(os);
+}
+
 } // namespace
 
 int main() {
@@ -492,6 +651,8 @@ int main() {
     testScanoutRef();
     testInvalidate();
     testBounds();
+    testEntryRefusalLiveVsRevoked();
+    testLiveSnapshot();
     testDestroyDrains();
     printf("test_surface_share: OK\n");
     return 0;
