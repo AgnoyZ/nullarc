@@ -13,6 +13,7 @@ LIB = ROOT / "src/nmplugin/NVMTLLibraryLoad.m"
 VK = ROOT / "src/nmplugin/nvmtl_vk.c"
 REC = ROOT / "src/nmplugin/nvmtl_cache_rec.h"
 VER = ROOT / "src/nmplugin/nvmtl_cache_version.h"
+PROFILE = ROOT / "src/nmplugin/nvmtl_app_profile.h"
 
 
 class CacheWiringTests(unittest.TestCase):
@@ -22,6 +23,7 @@ class CacheWiringTests(unittest.TestCase):
         cls.vk = VK.read_text()
         cls.rec = REC.read_text()
         cls.ver = VER.read_text()
+        cls.profile = PROFILE.read_text()
 
     def test_record_header_has_bounds_and_checksum(self):
         self.assertIn('#define NVMTL_CACHE_HEADER_BYTES   48u', self.rec)
@@ -51,8 +53,11 @@ class CacheWiringTests(unittest.TestCase):
                 f"expected {kind} on both read and write paths")
 
     def test_air_text_name_carries_the_contract_version(self):
-        self.assertIn(".cll", self.lib)
+        # The leaf literal moved into the app-profile helper (which also builds
+        # the profile-aware name); the driver still passes the contract version.
+        self.assertIn(".cll", self.lib + self.profile)
         self.assertIn("NVMTL_CACHE_CONTRACT_VERSION", self.lib)
+        self.assertIn("nvmtl_profile_air_leaf(", self.lib)
         # The old untagged .ll name must no longer be produced.
         self.assertNotIn('@"u2.ll" : @"ll"', self.lib)
 

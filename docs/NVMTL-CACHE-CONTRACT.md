@@ -1,9 +1,11 @@
 # NVMTL shader cache contract
 
-Status: implemented on `AgnoyZ/item32-cache-integrity` (offline-validated;
-no hardware run). This document is the contract the driver's caches are held
-to. It covers every cache the plugin owns under the NVIDIA/Metal-over-Vulkan
-path, plus the Mesa shader disk cache the driver points NVK/RADV at.
+Status: implemented on `AgnoyZ/item32-cache-integrity`, extended with per-app
+compile profiles on `AgnoyZ/item34-app-profiles` (both offline-validated; no
+hardware run). This document is the contract the driver's caches are held to.
+It covers every cache the plugin owns under the NVIDIA/Metal-over-Vulkan path,
+plus the Mesa shader disk cache the driver points NVK/RADV at. See
+`docs/NVMTL-APP-PROFILES.md` for the profile format and evidence.
 
 ## Why
 
@@ -43,16 +45,23 @@ file a miss; the digest makes silent corruption a miss.
 
 ## Caches
 
+`[.<profile>]` is present only for a process that matched an app profile.
+Without it every name is exactly the Item #32 name; see "Per-app compile
+profiles" below.
+
 | cache | file | key | payload | bound |
 |---|---|---|---|---|
-| AIR → LLVM IR text | `<airsha>.<u0\|u2>.<contract>.cll` | SHA-256(AIR) | LLVM IR text | 256 MiB |
-| AIR → SPIR-V | `<sha>.<stage>.<xlateTag>.c3.spv` | SHA-256(AIR/tail) | SPIR-V | 256 MiB |
-| function-constant specialization | `<sha>.fc1.<xlateTag>.c3.spv` | SHA-256(AIR+config) | SPIR-V | 256 MiB |
-| linked program | `<sha>.lk1.<xlateTag>.c3.spv` | SHA-256(link key) | SPIR-V | 256 MiB |
-| variant | `<sha>.variant1.<xlateTag>.c3.spv` | SHA-256(AIR+config) | SPIR-V | 256 MiB |
-| reflection | `<sha>.refl1.<xlateTag>.c3.spv` | SHA-256(AIR+config) | reflection JSON | 64 MiB |
+| AIR → LLVM IR text | `<airsha>.<u0\|u2>.<contract>[.<profile>].cll` | SHA-256(AIR) | LLVM IR text | 256 MiB |
+| AIR → SPIR-V | `<sha>.<stage>.<xlateTag>[.<profile>].c3.spv` | SHA-256(AIR/tail) | SPIR-V | 256 MiB |
+| function-constant specialization | `<sha>.fc1.<xlateTag>[.<profile>].c3.spv` | SHA-256(AIR+config) | SPIR-V | 256 MiB |
+| linked program | `<sha>.lk1.<xlateTag>[.<profile>].c3.spv` | SHA-256(link key) | SPIR-V | 256 MiB |
+| variant | `<sha>.variant1.<xlateTag>[.<profile>].c3.spv` | SHA-256(AIR+config) | SPIR-V | 256 MiB |
+| reflection | `<sha>.refl1.<xlateTag>[.<profile>].c3.spv` | SHA-256(AIR+config) | reflection JSON | 64 MiB |
 | metallib index | `idx2-<hex>.plist` | SHA-256(library) | binary plist | 64 MiB |
 | library key memo | `lk1-<hex>.bin` | path hash | fixed 128-byte record | exact |
+
+The index and the library-key memo are derived from the library bytes/path and
+do not compile, so they are deliberately not profile-scoped.
 
 All reads go through `nvmtl_cache_read_file` (regular file only, `fstat` size
 bound before allocation, rejects a file that grows while it is read) and
@@ -88,6 +97,23 @@ the rename is what makes replacement atomic for readers.
 - **Metallib index**: record `v` is now 2 and carries `tag`. A v1 record is
   rebuilt (it is a derived index, not user state).
 - **Library key memo**: unchanged (path + stat + edge digests, exact size).
+- **App profile**: `NVMTL_APP_PROFILE_SCHEMA` is part of the profile component
+  in every name. Bumping it makes all older profile entries unreachable and
+  the SPIR-V stale sweep drops them. The default profile's component is empty,
+  so its names and the record format are unchanged from Item #32.
+
+## Per-app compile profiles
+
+A profile selects the one compile-affecting switch the audit found
+(`NVMTL_NO_AIR_UNROLL`, `unroll=off`) for one executable, matched on the same
+`getprogname()` identity the rest of the plugin uses. A matched profile adds
+`p1-<16 hex of SHA-256(schema|name|unroll=...)>` to the six shader cache names
+above; the empty default tag leaves them byte-for-byte as Item #32 wrote them.
+Two profiles that compile differently therefore cannot share an entry, a
+profile's option change invalidates its own old entries, and the stale sweep
+removes names from an older schema while keeping other current-schema profiles
+that another running app may own. The Mesa disk cache namespace gains the same
+component only for a matched profile. Details: `docs/NVMTL-APP-PROFILES.md`.
 
 ## Mesa shader disk cache
 
@@ -127,6 +153,12 @@ versioning and pipeline keys.
   size-trimmed. Observed while auditing; not changed by this work.
 - The per-entry bounds are generous (256 MiB). They stop unbounded allocation;
   they are not a statement that such a shader exists.
+- App profiles have not been exercised in a real app: the first-launch
+  recompile after assigning a profile, and the cache hit/miss timing with a
+  profile active, are unmeasured (offline validation only).
+- Old same-schema profile entries (the profile's options changed but the schema
+  did not) are unreachable but are not swept by name; the SPIR-V size trimmer
+  reclaims them like any other unreachable entry.
 
 ## Offline gates
 
@@ -138,5 +170,12 @@ versioning and pipeline keys.
 - `tests/test_nmplugin_cache_wiring.py`: proves the driver's call sites use the
   bounded/checksummed/versioned helpers and that no unbounded cache read
   remains.
+- `tests/test_nmplugin_app_profile.c` (ASan/UBSan): profile identity and
+  matching, target-vs-control process scoping, compile-affecting option
+  coverage in cache names, Item #32 default names, stale-profile invalidation
+  and strict bounded parsing.
+- `tests/test_nmplugin_app_profile_wiring.py`: proves the profile is read from
+  a bounded root-owned file, applied before the translator tag, and passed to
+  the SPIR-V, AIR and Mesa key sites.
 - Full plugin bundle build (`src/nmplugin/build.sh` equivalent) still succeeds
   with the same warning count as the baseline.
