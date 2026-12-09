@@ -21,6 +21,7 @@
 #include <stdatomic.h>
 #include <time.h>
 #include "nvmtl_sample_positions.h"
+#include "nvmtl_capability_contract.h"
 #include "nvmtl_video_decode_gate.h"
 #include "nvmtl_wave_size.h"
 #include "nvmtl_log_failure.h"
@@ -41,6 +42,7 @@ static inline FILE *nvmtl_rel_fopen(const char *p, const char *m) { return nvmtl
 #define fopen(p, m) nvmtl_rel_fopen(p, m)
 #endif
 int nvmtl_vk_init(void);
+int nvmtl_vk_capability_snapshot(nvmtl_capability_snapshot *out);
 void nvmtl_gl_caps_enable(void);
 uint16_t nvmtl_vk_set_accelerator(mach_port_t accelerator);
 uint16_t nvmtl_vk_vendor(void);
@@ -2067,7 +2069,40 @@ static void nvmtl_log_compute_descriptor(MTLComputePipelineDescriptor *d) {
     if (!s.accelerationStructureSize) { MTLSizeAndAlign r = { 0, 256 }; return r; }
     return [self heapAccelerationStructureSizeAndAlignWithSize:s.accelerationStructureSize];
 }
-- (BOOL)supportsBCTextureCompression { return YES; }
+- (BOOL)supportsBCTextureCompression {
+    nvmtl_capability_snapshot caps;
+    if (nvmtl_vk_capability_snapshot(&caps)) {
+        static int said; if (!said++) nvlog("supportsBCTextureCompression: the RADV capability snapshot is unavailable - answering NO (UNKNOWN)");
+        return NO;
+    }
+    return nvmtl_cap_supports_bc_texture_compression(&caps) ? YES : NO;
+}
+- (BOOL)supports32BitFloatFiltering {
+    nvmtl_capability_snapshot caps;
+    if (nvmtl_vk_capability_snapshot(&caps)) {
+        static int said; if (!said++) nvlog("supports32BitFloatFiltering: the RADV capability snapshot is unavailable - answering NO (UNKNOWN)");
+        return NO;
+    }
+    return nvmtl_cap_supports_32bit_float_filtering(&caps) ? YES : NO;
+}
+- (BOOL)supports32BitMSAA {
+    nvmtl_capability_snapshot caps;
+    if (nvmtl_vk_capability_snapshot(&caps)) {
+        static int said; if (!said++) nvlog("supports32BitMSAA: the RADV capability snapshot is unavailable - answering NO (UNKNOWN)");
+        return NO;
+    }
+    return nvmtl_cap_supports_32bit_msaa(&caps) ? YES : NO;
+}
+- (BOOL)supportsVertexAmplificationCount:(NSUInteger)count {
+    nvmtl_capability_snapshot caps;
+    if (nvmtl_vk_capability_snapshot(&caps)) {
+        /* Count 1 is the identity path and needs no amplification state. */
+        if (count == 1) return YES;
+        static int said; if (!said++) nvlog("supportsVertexAmplificationCount:%lu: the RADV capability snapshot is unavailable - answering NO (UNKNOWN)", (unsigned long)count);
+        return NO;
+    }
+    return nvmtl_cap_supports_vertex_amplification_count(&caps, (uint32_t)count) ? YES : NO;
+}
 - (BOOL)supportsInt64 { return YES; }
 - (BOOL)isQuadDataSharingSupported { return YES; }
 - (BOOL)supportsCounterSampling:(MTLCounterSamplingPoint)p {
@@ -2196,10 +2231,12 @@ static void nvmtl_log_compute_descriptor(MTLComputePipelineDescriptor *d) {
 - (uint64_t)dedicatedMemorySize { return nvmtl_vk_vram_bytes(); }
 
 - (BOOL)nvmtlSampleCountOK:(NSUInteger)n {
-    if (n == 0 || (n & (n - 1)) != 0 || n > 64) return NO;
-    uint32_t col = 0, dep = 0; nvmtl_vk_pubcaps(&col, &dep, NULL, NULL);
-    if (!col) { static int said; if (!said++) nvlog("supportsTextureSampleCount:%lu: NVK reported no sample-count mask (Vulkan down) - answering NO (UNKNOWN)", (unsigned long)n); return NO; }
-    return ((col & dep) & (uint32_t)n) != 0;
+    nvmtl_capability_snapshot caps;
+    if (nvmtl_vk_capability_snapshot(&caps)) {
+        static int said; if (!said++) nvlog("supportsTextureSampleCount:%lu: the RADV capability snapshot is unavailable - answering NO (UNKNOWN)", (unsigned long)n);
+        return NO;
+    }
+    return nvmtl_cap_supports_texture_sample_count(&caps, (uint32_t)n) ? YES : NO;
 }
 - (BOOL)supportsTextureSampleCount:(NSUInteger)n { return [self nvmtlSampleCountOK:n]; }
 - (BOOL)supportsSampleCount:(NSUInteger)n { return [self nvmtlSampleCountOK:n]; }
