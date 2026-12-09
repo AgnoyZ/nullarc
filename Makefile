@@ -29,7 +29,8 @@ TESTS = $(TEST_BIN_DIR)/test_rdna3_discovery_uma \
         $(TEST_BIN_DIR)/test_phx_telemetry \
         $(TEST_BIN_DIR)/test_build34_dcn_page_layout \
         $(TEST_BIN_DIR)/test_build34_dcn_flip_readback \
-        $(TEST_BIN_DIR)/test_nmplugin_video_decode_gate
+        $(TEST_BIN_DIR)/test_nmplugin_video_decode_gate \
+        $(TEST_BIN_DIR)/test_nmplugin_packed_yuv422
 
 .PHONY: all test clean kext fixtures
 
@@ -131,6 +132,12 @@ $(TEST_BIN_DIR)/test_r3n_abi: src/uapi/r3n_user_client.cpp src/winsys/radv_r3n_w
 $(TEST_BIN_DIR)/test_nmplugin_video_decode_gate: tests/test_nmplugin_video_decode_gate.c src/nmplugin/nvmtl_video_decode_gate.h | $(TEST_BIN_DIR)
 	$(CC) -std=c11 -Wall -Wextra -Werror -O2 $< -o $@
 
+# CPU-only packed YCbCr 4:2:2 fixtures: colour bars, chroma order, frames and
+# IOSurface offsets. Never creates a Vulkan or Metal device.
+$(TEST_BIN_DIR)/test_nmplugin_packed_yuv422: tests/test_nmplugin_packed_yuv422.c src/nmplugin/nvmtl_packed_yuv422.h | $(TEST_BIN_DIR)
+	$(CC) -std=c11 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined -fno-sanitize-recover=all \
+		-Isrc/nmplugin $< -o $@
+
 test: $(TESTS)
 	python3 -B tests/test_release_pci_matches.py
 	python3 -B tests/test_render_surface_clear.py
@@ -138,6 +145,7 @@ test: $(TESTS)
 	python3 -B tests/test_nmplugin_release_logging.py
 	python3 -B tests/test_nmplugin_ws_mark_once.py
 	python3 -B tests/test_nmplugin_multisample_copy_guard.py
+	python3 -B tests/test_nmplugin_packed_yuv422.py
 	python3 -B tests/test_nmplugin_upload_ring.py
 	python3 -B tests/test_nmplugin_nmxvt_registration.py
 	python3 -B tests/test_build34_wait_deadline.py
@@ -401,9 +409,14 @@ $(TEST_BIN_DIR)/test_nmplugin_sampler_key: tests/test_nmplugin_sampler_key.m src
 		-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer \
 		tests/test_nmplugin_sampler_key.m -framework Foundation -o $@
 
-.PHONY: test-nmplugin-sampler-key test-nmplugin-surface-key test-nmplugin-descriptor-mask test-nmplugin-refresh-surface-publish
+.PHONY: test-nmplugin-sampler-key test-nmplugin-surface-key test-nmplugin-descriptor-mask test-nmplugin-refresh-surface-publish test-nmplugin-packed-yuv422
 test-nmplugin-sampler-key: $(TEST_BIN_DIR)/test_nmplugin_sampler_key
 	./$(TEST_BIN_DIR)/test_nmplugin_sampler_key
+
+# CPU-only packed YCbCr 4:2:2 contract, production mapping audit and fixtures.
+# Never creates a Vulkan or Metal device.
+test-nmplugin-packed-yuv422:
+	python3 -B tests/test_nmplugin_packed_yuv422.py
 
 test-nmplugin-surface-key:
 	python3 tests/test_nmplugin_surface_key.py
