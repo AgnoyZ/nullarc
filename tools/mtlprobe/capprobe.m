@@ -77,7 +77,7 @@ static id<MTLRenderPipelineState> renderPipeline(id<MTLDevice> dev, MTLPixelForm
     pd.fragmentFunction = [lib newFunctionWithName:@"fs"];
     pd.colorAttachments[0].pixelFormat = fmt;
     pd.rasterSampleCount = samples;
-    if (amplification > 1) pd.maxVertexAmplificationCount = amplification;
+    if (amplification >= 1) pd.maxVertexAmplificationCount = amplification;
     return [dev newRenderPipelineStateWithDescriptor:pd error:error];
 }
 
@@ -333,6 +333,90 @@ static int checkSample16(id<MTLDevice> dev)
     return 0;
 }
 
+// Count-1 is the identity path: the selector answers YES and the pipeline
+// (with maxVertexAmplificationCount explicitly 1) must build and draw.
+static int checkAmplificationCount1(id<MTLDevice> dev, id<MTLCommandQueue> q)
+{
+    g_checks++;
+    NSString *name = @"vertex-amplification-count-1-identity";
+    if (![dev supportsVertexAmplificationCount:1]) {
+        report("FAIL", name, @"supportsVertexAmplificationCount:1 is NO; count 1 is the identity path and must always answer YES");
+        return 1;
+    }
+    id<MTLTexture> target = makeTexture(dev, MTLPixelFormatRGBA8Unorm, 4, 4, 1,
+                                        MTLTextureType2DArray, 2);
+    if (!target) { report("FAIL", name, @"2D array target creation returned nil"); return 1; }
+    // Clear to red, draw green with an explicit count-1 pipeline: only slice 0
+    // may turn green and slice 1 must stay red. A count-1 draw must not leak
+    // into the second slice.
+    NSError *setup = nil;
+    {
+        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        rp.colorAttachments[0].texture = target;
+        rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rp.colorAttachments[0].clearColor = MTLClearColorMake(1, 0, 0, 1);
+        rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:rp];
+        [re endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) {
+            report("FAIL", name, @"clear pass failed");
+            return 1;
+        }
+    }
+    const float green[4] = {0.0f, 1.0f, 0.0f, 1.0f};
+    if (drawConstant(dev, q, target, nil, MTLPixelFormatRGBA8Unorm, 1, green, 1, NULL, &setup)) {
+        report("FAIL", name, [NSString stringWithFormat:@"count-1 pipeline or draw failed: %@", describeError(setup)]);
+        return 1;
+    }
+    uint8_t slice0[4 * 4 * 4] = {0}, slice1[4 * 4 * 4] = {0};
+    if (readTexture(dev, q, target, 0, slice0, 4 * 4) || readTexture(dev, q, target, 1, slice1, 4 * 4)) {
+        report("FAIL", name, @"slice readback failed");
+        return 1;
+    }
+    if (slice0[0] != 0 || slice0[1] != 255 || slice1[0] != 255 || slice1[1] != 0) {
+        report("FAIL", name, [NSString stringWithFormat:@"count-1 draw landed wrong: slice0 %u,%u,%u,%u slice1 %u,%u,%u,%u, expected slice0 0,255 green and slice1 255,0 red-clear",
+                              slice0[0], slice0[1], slice0[2], slice0[3], slice1[0], slice1[1], slice1[2], slice1[3]]);
+        return 1;
+    }
+    report("PASS", name, @"count-1 identity: pipeline with maxVertexAmplificationCount 1 built and drew slice 0 only (slice 1 kept its clear colour)");
+    return 0;
+}
+
+// Count 2 is unsupported: the selector must answer NO and pipeline creation
+// must fail with a readable error, independently of the selector.
+static int checkAmplificationCount2Refused(id<MTLDevice> dev)
+{
+    g_checks++;
+    NSString *name = @"vertex-amplification-count-2-pipeline-refused";
+    if ([dev supportsVertexAmplificationCount:2]) {
+        report("SKIP", name, @"supportsVertexAmplificationCount:2 is YES; the refusal contract below does not apply");
+        return 0;
+    }
+    id<MTLLibrary> lib = [dev newLibraryWithSource:kRenderSource options:nil error:nil];
+    if (!lib) { report("FAIL", name, @"library compilation failed"); return 1; }
+    MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+    pd.vertexFunction = [lib newFunctionWithName:@"vs"];
+    pd.fragmentFunction = [lib newFunctionWithName:@"fs"];
+    pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+    pd.maxVertexAmplificationCount = 2;
+    NSError *error = nil;
+    id<MTLRenderPipelineState> ps = [dev newRenderPipelineStateWithDescriptor:pd error:&error];
+    if (ps) {
+        report("FAIL", name, @"selector answers NO but a count-2 pipeline was created");
+        return 1;
+    }
+    NSString *why = error.localizedDescription ?: @"";
+    if (![why containsString:@"Amplification"] || ![why containsString:@"REFUSED"]) {
+        report("FAIL", name, [NSString stringWithFormat:@"pipeline failed but the error is not the amplification refusal: %@", why]);
+        return 1;
+    }
+    report("PASS", name, [NSString stringWithFormat:@"count-2 pipeline refused with a readable error: %@", why]);
+    return 0;
+}
+
 static int checkVertexAmplification(id<MTLDevice> dev, id<MTLCommandQueue> q)
 {
     g_checks++;
@@ -406,6 +490,8 @@ int main(int argc, char **argv)
         g_failures += checkMSAA32(dev, q);
         g_failures += checkBC(dev, q);
         g_failures += checkSample16(dev);
+        g_failures += checkAmplificationCount1(dev, q);
+        g_failures += checkAmplificationCount2Refused(dev);
         g_failures += checkVertexAmplification(dev, q);
         printf("live checks: %d run, %d failed\n", g_checks, g_failures);
         return g_failures ? 1 : 0;

@@ -146,6 +146,8 @@ def check_readback_fixture():
         "bc1-constant-red-sample",
         "msaa-16x-refused",
         "vertex-amplification-count-2-two-slices",
+        "vertex-amplification-count-1-identity",
+        "vertex-amplification-count-2-pipeline-refused",
     }
     check("readback fixture names every contract", ids == expected, f"missing {expected - ids}, extra {ids - expected}")
     for case in data.get("checks", []):
@@ -158,6 +160,29 @@ def check_readback_fixture():
     sixteen = next(c for c in data["checks"] if c["id"] == "msaa-16x-refused")
     check("readback fixture expects 16x texture creation to fail",
           sixteen["readback"].get("expected") is False)
+    va1 = next(c for c in data["checks"] if c["id"] == "vertex-amplification-count-1-identity")
+    check("readback fixture expects count-1 amplification to answer YES",
+          va1.get("expected_api") is True)
+    va2 = next(c for c in data["checks"] if c["id"] == "vertex-amplification-count-2-pipeline-refused")
+    check("readback fixture expects count-2 pipeline creation to fail",
+          va2["readback"].get("expected") is False and va2["readback"].get("type") == "pipeline_created")
+
+
+def check_pipeline_refusal():
+    probe = PROBE.read_text()
+    body = function_body(DEVICE, "- (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)d error:(NSError **)err {")
+    check("pipeline builder reads maxVertexAmplificationCount",
+          "maxVertexAmplificationCount" in body)
+    check("pipeline builder refuses an unsupported amplification count",
+          "REFUSED - maxVertexAmplificationCount" in body)
+    check("pipeline refusal names the missing encoder path",
+          "setVertexAmplificationCount:viewMappings:" in body)
+    check("pipeline refusal happens before Vulkan init",
+          body.index("maxVertexAmplificationCount") < body.index("nvmtl_vk_init()"))
+    check("probe measures the count-1 identity path",
+          "checkAmplificationCount1" in probe and "vertex-amplification-count-1-identity" in probe)
+    check("probe measures the count-2 pipeline refusal independently of the selector",
+          "checkAmplificationCount2Refused" in probe and "vertex-amplification-count-2-pipeline-refused" in probe)
 
 
 def main():
@@ -169,6 +194,7 @@ def main():
     check_contract_header()
     check_device_selectors()
     check_radv_paths()
+    check_pipeline_refusal()
     check_readback_fixture()
     subprocess.run([
         "xcrun", "clang", "-fobjc-arc", "-Wall", "-Wextra", "-Werror",

@@ -133,6 +133,42 @@
         "slice_0_rgba8": [255, 0, 0, 255],
         "slice_1_rgba8": [0, 255, 0, 255]
       }
+    },
+    {
+      "id": "vertex-amplification-count-1-identity",
+      "capability": "supportsVertexAmplificationCount:1",
+      "api_contract": "nvmtl_cap_supports_vertex_amplification_count(snapshot, 1) == 1 unconditionally: count 1 is the identity path and needs no amplification state",
+      "expected_api": true,
+      "pipeline": {
+        "color_format": "MTLPixelFormatRGBA8Unorm",
+        "texture_type": "MTLTextureType2DArray",
+        "array_length": 2,
+        "amplification_count": 1,
+        "load_action": "clear",
+        "clear_color": [0.0, 1.0, 0.0, 1.0],
+        "store_action": "store"
+      },
+      "readback": {
+        "slice_0_rgba8": [0, 255, 0, 255],
+        "slice_1_rgba8": [255, 0, 0, 255],
+        "note": "The target is cleared to red first; the green count-1 draw reaches slice 0 only and slice 1 keeps its red clear colour."
+      }
+    },
+    {
+      "id": "vertex-amplification-count-2-pipeline-refused",
+      "capability": "supportsVertexAmplificationCount:2",
+      "api_contract": "pipeline creation must fail when maxVertexAmplificationCount > 1 and the encoder does not carry view mappings; the error names the amplification refusal",
+      "expected_api": false,
+      "pipeline": {
+        "color_format": "MTLPixelFormatRGBA8Unorm",
+        "amplification_count": 2
+      },
+      "readback": {
+        "type": "pipeline_created",
+        "expected": false,
+        "error_contains": ["Amplification", "REFUSED"],
+        "note": "Probes the builder directly, independently of the selector: a descriptor asking for an unsupported count must fail with a readable pipeline error instead of silently building the single-view pipeline."
+      }
     }
   ],
   "live_checks_remaining": [
@@ -143,6 +179,8 @@
     "Run capprobe --live: 4x R32Uint allocation must succeed when supports32BitMSAA is YES.",
     "Run capprobe --live: BC1 constant-red sampling must read back 255,0,0,255 when BC is YES.",
     "Confirm supportsTextureSampleCount:16 answers NO on a 780M whose RADV mask advertises 16x.",
-    "Vertex amplification count 2 has no live check yet: the encoder path must be implemented first."
+    "Run capprobe --live: a count-1 amplification pipeline must build and draw slice 0 only.",
+    "Run capprobe --live: a count-2 amplification pipeline must be refused with the readable amplification error.",
+    "Vertex amplification count 2 rendering has no live check yet: the encoder path must be implemented first."
   ]
 }
