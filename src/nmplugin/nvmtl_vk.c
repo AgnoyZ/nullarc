@@ -22,6 +22,7 @@
 #include "nvmtl_tex_upload.h"
 #include "nvmtl_upload_ring.h"
 #include "nvmtl_cmd_refusal.h"
+#include "nvmtl_completion.h"
 #include "nvmtl_sampler_state.h"
 static int g_sampler_anisotropy, g_sampler_mirror_clamp;
 static int g_scalar_layout;
@@ -5764,6 +5765,24 @@ static void nvmtl_pre_drop(nvmtl_prologue *p)
 struct nvmtl_inflight { nvk_cmdbuf *c; VkFence fence; nvmtl_prologue pre; uint64_t pt[8]; };
 nvmtl_inflight *nvmtl_vk_inflight_new(void) { return calloc(1, sizeof(nvmtl_inflight)); }
 void nvmtl_vk_inflight_free(nvmtl_inflight *f) { free(f); }
+
+/* The process's first backend failure. RADV reports VK_ERROR_DEVICE_LOST from vkQueueSubmit or vkWaitForFences;
+   once that happens g_state is disabled and every later submit returns -2. Keeping the first VkResult and the
+   stage here lets each command buffer handed that -2 report the real cause instead of a generic refusal. */
+static nvmtl_cb_state g_vk_first_fault;
+static void nvmtl_vk_note_fault(int fault, int vk_result, const char *stage)
+{
+    if (!nvmtl_cb_note_fault(&g_vk_first_fault, fault, vk_result, stage)) return;
+    nvlog("vk: first backend failure retained: %s -> %s (VkResult %d)", stage,
+          nvmtl_vk_result_name(vk_result), vk_result);
+}
+int nvmtl_vk_first_fault(int *vk_result, const char **stage)
+{
+    if (!nvmtl_cb_recorded(&g_vk_first_fault)) return 0;
+    if (vk_result) *vk_result = g_vk_first_fault.vk_result;
+    if (stage) *stage = g_vk_first_fault.detail;
+    return 1;
+}
 void nvmtl_vk_gsub_nvk_stats(uint64_t *out, unsigned n)
 {
     static void (*fn)(uint64_t *, unsigned); static int looked;
@@ -5807,7 +5826,15 @@ int nvmtl_vk_submit_begin_at(nvk_cmdbuf *c, nvmtl_inflight *f, const char *who)
     nvmtl_subwho_note(who, 0);
     memset(f, 0, sizeof *f); f->c = c;
     uint64_t *const pt = f->pt;
-    if (g_state != 1 || !c || !c->cb) return -2;
+    if (g_state != 1 || !c || !c->cb) {
+        if (g_state != 1) {
+            if (!nvmtl_cb_recorded(&g_vk_first_fault))
+                nvmtl_vk_note_fault(NVMTL_CB_FAULT_LOST, 0, "backend disabled before command-buffer submission");
+        } else {
+            nvmtl_vk_note_fault(NVMTL_CB_FAULT_SUBMIT, 0, "command buffer is not recordable");
+        }
+        return -2;
+    }
     if (c->encoding_error || nvmtl_counter_flush(c)) { nvmtl_cmd_retire(c); return -1; }
     VkCommandBuffer counter_reset = VK_NULL_HANDLE;
     if (nvmtl_counter_reset_finish(c, &counter_reset)) { nvmtl_cmd_retire(c); return -1; }
@@ -5832,11 +5859,11 @@ int nvmtl_vk_submit_begin_at(nvk_cmdbuf *c, nvmtl_inflight *f, const char *who)
     }
     VkResult result = pvkEndCommandBuffer(c->cb);
     const uint64_t sB = nvmtl_perf_now();
-    if (result != VK_SUCCESS) { nvmtl_cmd_retire(c); return -1; }
+    if (result != VK_SUCCESS) { nvmtl_vk_note_fault(NVMTL_CB_FAULT_SUBMIT, result, "vkEndCommandBuffer"); nvmtl_cmd_retire(c); return -1; }
     VkFenceCreateInfo fci = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO }; VkFence fence;
     result = pvkCreateFence(g_dev, &fci, NULL, &fence);
     const uint64_t sC = nvmtl_perf_now();
-    if (result != VK_SUCCESS) { nvmtl_cmd_retire(c); return -1; }
+    if (result != VK_SUCCESS) { nvmtl_vk_note_fault(NVMTL_CB_FAULT_SUBMIT, result, "vkCreateFence"); nvmtl_cmd_retire(c); return -1; }
     nvmtl_prologue *const pre = &f->pre;
     pthread_mutex_lock(&nvmtl_submit_mutex);
     if (pro && nvmtl_pre_submit_hook) {
@@ -5872,6 +5899,8 @@ int nvmtl_vk_submit_begin_at(nvk_cmdbuf *c, nvmtl_inflight *f, const char *who)
     g_cmd_submitted++;
     if (result != VK_SUCCESS) {
         g_state = -1;
+        nvmtl_vk_note_fault(result == VK_ERROR_DEVICE_LOST ? NVMTL_CB_FAULT_LOST : NVMTL_CB_FAULT_SUBMIT,
+                            (int)result, "vkQueueSubmit");
         nvlog("vk: queue submit -> %d; disabling backend and retaining uncertain in-flight resources", result);
         return -2;
     }
@@ -5901,6 +5930,11 @@ int nvmtl_vk_submit_finish(nvmtl_inflight *f)
         if (g_state != 1) break;
         if (waited_ms >= give_up_ms) {
             nvlog("vk: fence still pending after %ld ms in %s with no error from the device; giving it up as lost", waited_ms, getprogname());
+            {
+                char detail[96];
+                snprintf(detail, sizeof detail, "fence never signalled (waited %ld ms)", waited_ms);
+                nvmtl_vk_note_fault(NVMTL_CB_FAULT_LOST, 0, detail);
+            }
             break;
         }
         if (waited_ms >= budget_ms && waited_ms - said_ms >= budget_ms) {
@@ -5918,12 +5952,19 @@ int nvmtl_vk_submit_finish(nvmtl_inflight *f)
     }
     if (wr != VK_SUCCESS || g_state != 1) {
         g_state = -1;
+        if (wr != VK_SUCCESS && wr != VK_TIMEOUT)
+            nvmtl_vk_note_fault(wr == VK_ERROR_DEVICE_LOST ? NVMTL_CB_FAULT_LOST : NVMTL_CB_FAULT_WAIT,
+                                (int)wr, "vkWaitForFences");
+        else if (!nvmtl_cb_recorded(&g_vk_first_fault))
+            nvmtl_vk_note_fault(NVMTL_CB_FAULT_LOST, 0, wr == VK_TIMEOUT
+                                ? "fence timed out without a device error" : "backend disabled while waiting for a fence");
         nvlog("vk: fence wait -> %d after %ld ms (budget %ld ms); the device is lost, disabling backend without retiring in-flight resources", wr, waited_ms, budget_ms);
         return -2;
     }
     if (c->wseq && c->wseq != NVMTL_WSEQ_BLIND) {
         if (nvmtl_keep_verdict(c->wseq) < 0) {
             g_state = -1;
+            nvmtl_vk_note_fault(NVMTL_CB_FAULT_LOST, 0, "completion witness missing");
             nvlog("vk: completion witness missing; disabling backend and retaining all in-flight resources");
             return -2;
         }
