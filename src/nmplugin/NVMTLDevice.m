@@ -1608,6 +1608,20 @@ void nvmtl_gl_tag_reflection(id refl, MTLRenderPipelineDescriptor *d);
     // descriptor it passed here, so every blit missed and built a new pipeline.
     d = [d copy];
     d = nvmtl_gl_rewrite_descriptor(d, err); if (!d) return nil;
+    /* Vertex amplification: the render encoder does not implement
+     * setVertexAmplificationCount:viewMappings:, so the device answers
+     * supportsVertexAmplificationCount: NO for every count but 1 (the
+     * identity path). Refuse a descriptor asking for more here with a
+     * readable error instead of silently building the single-view pipeline
+     * that would draw once and misrender. */
+    {
+        NSUInteger vac = [d respondsToSelector:@selector(maxVertexAmplificationCount)] ? d.maxVertexAmplificationCount : 1;
+        if (vac > 1)
+            return nvmtl_fail(err, [NSString stringWithFormat:
+                @"pipeline: REFUSED - maxVertexAmplificationCount %lu is not supported: the render encoder does not carry "
+                "setVertexAmplificationCount:viewMappings: view mappings (supportsVertexAmplificationCount: answers NO for %lu)",
+                (unsigned long)vac, (unsigned long)vac]);
+    }
     if (nvmtl_vk_init()) return nvmtl_fail(err, @"pipeline: Vulkan is not up in this process");
     id<MTLFunction> vfn = d.vertexFunction, ffn = d.fragmentFunction;
     if (!vfn) return nvmtl_fail(err, @"pipeline: descriptor is missing a vertex function");
