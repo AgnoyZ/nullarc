@@ -30,7 +30,8 @@ TESTS = $(TEST_BIN_DIR)/test_rdna3_discovery_uma \
         $(TEST_BIN_DIR)/test_build34_dcn_page_layout \
         $(TEST_BIN_DIR)/test_build34_dcn_flip_readback \
         $(TEST_BIN_DIR)/test_nmplugin_video_decode_gate \
-        $(TEST_BIN_DIR)/test_nmplugin_cache_integrity
+        $(TEST_BIN_DIR)/test_nmplugin_cache_integrity \
+        $(TEST_BIN_DIR)/test_nmplugin_app_profile
 
 .PHONY: all test clean kext fixtures
 
@@ -137,6 +138,11 @@ $(TEST_BIN_DIR)/test_nmplugin_cache_integrity: tests/test_nmplugin_cache_integri
 	$(CC) -std=gnu11 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined \
 	    -fno-sanitize-recover=all -Isrc/nmplugin $< -o $@
 
+$(TEST_BIN_DIR)/test_nmplugin_app_profile: tests/test_nmplugin_app_profile.c \
+        src/nmplugin/nvmtl_app_profile.h | $(TEST_BIN_DIR)
+	$(CC) -std=gnu11 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined \
+	    -fno-sanitize-recover=all -Isrc/nmplugin $< -o $@
+
 test: $(TESTS)
 	python3 -B tests/test_release_pci_matches.py
 	python3 -B tests/test_render_surface_clear.py
@@ -146,6 +152,7 @@ test: $(TESTS)
 	python3 -B tests/test_nmplugin_multisample_copy_guard.py
 	python3 -B tests/test_nmplugin_upload_ring.py
 	python3 -B tests/test_nmplugin_cache_wiring.py
+	python3 -B tests/test_nmplugin_app_profile_wiring.py
 	python3 -B tests/test_nmplugin_nmxvt_registration.py
 	python3 -B tests/test_build34_wait_deadline.py
 	python3 -B tests/test_build34_ring_backpressure.py
