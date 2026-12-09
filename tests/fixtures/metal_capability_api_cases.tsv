@@ -1,0 +1,30 @@
+# Offline API fixture for nvmtl_capability_contract.h.
+# Synthetic RADV query results -> the answers the Metal selectors must give.
+# Columns are TAB-separated:
+#   name  color  depth  f32mask  msaa32mask  bc  multiview  va_carried
+#         sample_query  va_query  want_sample_mask  want_sample  want_f32_filter
+#         want_msaa32  want_vertex_amp  want_bc
+# Sample masks use Vulkan bit positions (1, 2, 4, 8). 15 is 1|2|4|8 and 31 adds
+# the 16x bit RADV may report but the plugin cannot carry. 511 is all nine
+# 32-bit integer/float formats; 7 is R32Float|RG32Float|RGBA32Float.
+# This fixture never creates a device and never executes GPU work.
+radv_full_4x	15	15	7	511	1	1	0	4	1	15	1	1	1	1	1
+radv_full_count2_not_carried	15	15	7	511	1	1	0	4	2	15	1	1	1	0	1
+radv_full_count2_carried	15	15	7	511	1	1	1	4	2	15	1	1	1	1	1
+radv_full_count2_carried_no_multiview	15	15	7	511	1	0	1	4	2	15	1	1	1	0	1
+radv_full_va_count3_refused	15	15	7	511	1	1	1	4	3	15	1	1	1	0	1
+radv_full_va_count0_refused	15	15	7	511	1	1	1	4	0	15	1	1	1	0	1
+radv_16_not_carried	31	31	7	511	1	1	1	16	1	15	0	1	1	1	1
+radv_color_has_8_depth_lacks_8	15	5	7	511	1	1	0	8	1	5	0	1	1	1	1
+radv_color_has_8_depth_lacks_8_query4	15	5	7	511	1	1	0	4	1	5	1	1	1	1	1
+radv_f32_missing_rgba32f	15	15	3	511	1	1	0	4	1	15	1	0	1	1	1
+radv_msaa32_missing_one_format	15	15	7	255	1	1	0	4	1	15	1	1	0	1	1
+radv_msaa32_zero	15	15	7	0	1	1	0	4	1	15	1	1	0	1	1
+radv_bc_off	15	15	7	511	0	1	0	4	1	15	1	1	1	1	0
+radv_samples_zero	0	0	7	511	1	1	0	1	1	0	0	1	1	1	1
+radv_single_sample_only	1	1	7	511	1	1	0	1	1	1	1	1	1	1	1
+radv_two_samples_only	3	3	7	511	1	1	0	2	1	3	1	1	1	1	1
+radv_sample_query_not_power_of_two	15	15	7	511	1	1	0	6	1	15	0	1	1	1	1
+radv_two_not_in_device_mask	5	5	7	511	1	1	0	2	1	5	0	1	1	1	1
+radv_bc_only	0	0	0	0	1	0	0	0	1	0	0	0	0	1	1
+radv_va_two_without_samples	0	0	0	0	0	1	1	0	2	0	0	0	0	1	0
