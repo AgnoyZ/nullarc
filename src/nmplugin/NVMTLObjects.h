@@ -149,7 +149,7 @@ extern id gNVMTLMainDevice;
 - (BOOL)nvmtlSubmitAhead;
 - (void)nvmtlReleaseCapacity;
 - (void)nvmtlRecordEncodingError:(NSError *)error;
-- (void)nvmtlNoteFault:(int)fault vkResult:(int)vk_result detail:(NSString *)detail;
+- (BOOL)nvmtlNoteFault:(int)fault vkResult:(int)vk_result detail:(NSString *)detail;
 - (NSError *)nvmtlErrorFromFirstFault;
 - (NSError *)nvmtlErrorForFault:(int)fault vkResult:(int)vk_result detail:(NSString *)detail;
 - (void)nvmtlFinishCallbacks;

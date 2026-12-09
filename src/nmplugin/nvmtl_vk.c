@@ -5778,10 +5778,15 @@ static void nvmtl_vk_note_fault(int fault, int vk_result, const char *stage)
 }
 int nvmtl_vk_first_fault(int *vk_result, const char **stage)
 {
-    if (!nvmtl_cb_recorded(&g_vk_first_fault)) return 0;
-    if (vk_result) *vk_result = g_vk_first_fault.vk_result;
-    if (stage) *stage = g_vk_first_fault.detail;
-    return 1;
+    int recorded;
+    nvmtl_cb_lock(&g_vk_first_fault);
+    recorded = g_vk_first_fault.recorded;
+    if (recorded) {
+        if (vk_result) *vk_result = g_vk_first_fault.vk_result;
+        if (stage) *stage = g_vk_first_fault.detail;
+    }
+    nvmtl_cb_unlock(&g_vk_first_fault);
+    return recorded;
 }
 void nvmtl_vk_gsub_nvk_stats(uint64_t *out, unsigned n)
 {

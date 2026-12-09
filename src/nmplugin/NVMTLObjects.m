@@ -5014,16 +5014,25 @@ destinationBytesPerImage:(NSUInteger)img options:(MTLBlitOption)opt {
     if (__atomic_exchange_n(&_capacityHeld, NO, __ATOMIC_ACQ_REL)) dispatch_semaphore_signal(_queue->_capacity);
 }
 - (void)nvmtlRecordEncodingError:(NSError *)error {
-    if (!error || _cbError) return;
-    [self nvmtlNoteFault:NVMTL_CB_FAULT_ENCODING vkResult:0 detail:error.localizedDescription];
-    _cbError = error;
+    if (!error) return;
+    [_completionCondition lock];
+    BOOL first = _cbError == nil;
+    [_completionCondition unlock];
+    if (!first) return;
+    // A fault that loses this serialization point (another fault recorded first, or completion already
+    // happened) must not publish its NSError over the retained cause.
+    if (![self nvmtlNoteFault:NVMTL_CB_FAULT_ENCODING vkResult:0 detail:error.localizedDescription]) return;
+    [_completionCondition lock];
+    if (!_cbError) _cbError = error;
+    [_completionCondition unlock];
 }
-- (void)nvmtlNoteFault:(int)fault vkResult:(int)vk_result detail:(NSString *)detail {
-    if (!nvmtl_cb_note_fault(&_fault, fault, vk_result, detail.UTF8String)) return;
+- (BOOL)nvmtlNoteFault:(int)fault vkResult:(int)vk_result detail:(NSString *)detail {
+    if (!nvmtl_cb_note_fault(&_fault, fault, vk_result, detail.UTF8String)) return NO;
     char cause[320];
     nvmtl_cb_cause(&_fault, cause, sizeof cause);
     nvlog("vk: command buffer %p%s first failure: %s", (__bridge void *)self,
           _label.length ? [NSString stringWithFormat:@" (%@)", _label].UTF8String : "", cause);
+    return YES;
 }
 - (NSError *)nvmtlErrorFromFirstFault {
     char cause[320];
@@ -5033,7 +5042,7 @@ destinationBytesPerImage:(NSUInteger)img options:(MTLBlitOption)opt {
     return [NSError errorWithDomain:MTLCommandBufferErrorDomain code:nvmtl_cb_metal_code(&_fault) userInfo:info];
 }
 - (NSError *)nvmtlErrorForFault:(int)fault vkResult:(int)vk_result detail:(NSString *)detail {
-    [self nvmtlNoteFault:fault vkResult:vk_result detail:detail];
+    (void)[self nvmtlNoteFault:fault vkResult:vk_result detail:detail];
     return [self nvmtlErrorFromFirstFault];
 }
 - (void)setProtectionOptions:(unsigned long long)o { if (o) { static int said; if (!said++) nvlog("setProtectionOptions: 0x%llx asked - no protected-content path; protectionOptions stays 0 (said once)", o); } }
@@ -5044,6 +5053,7 @@ destinationBytesPerImage:(NSUInteger)img options:(MTLBlitOption)opt {
 - (unsigned long long)protectionOptions { return 0; }
 - (instancetype)init {
     if ((self = [super init])) {
+        nvmtl_cb_state_init(&_fault);
         _completionCondition = [NSCondition new];
         // Made here, never lazily: two threads encoding into one command buffer could each find it nil and store
         // their own set, and the set that lost was freed with the resources only it held (and under the other

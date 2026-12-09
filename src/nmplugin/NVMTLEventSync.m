@@ -503,16 +503,30 @@ static void nvmtl_ws_gputime(double submitted, double start, double end, double 
     // First error wins. An encoding refusal recorded earlier is the cause even when the queue submit that follows
     // reports a lost device; a device loss recorded first is not replaced by a later publication failure.
     if (error && !_cbError) {
-        [self nvmtlNoteFault:(error.code == MTLCommandBufferErrorOutOfMemory ? NVMTL_CB_FAULT_ENCODING : NVMTL_CB_FAULT_SUBMIT)
-                     vkResult:0 detail:error.localizedDescription];
+        (void)[self nvmtlNoteFault:(error.code == MTLCommandBufferErrorOutOfMemory ? NVMTL_CB_FAULT_ENCODING : NVMTL_CB_FAULT_SUBMIT)
+                          vkResult:0 detail:error.localizedDescription];
     }
-    if (!_cbError && nvmtl_cb_recorded(&_fault)) _cbError = [self nvmtlErrorFromFirstFault];
+    if (!_cbError && nvmtl_cb_recorded(&_fault)) {
+        [_completionCondition lock];
+        if (!_cbError) _cbError = [self nvmtlErrorFromFirstFault];
+        [_completionCondition unlock];
+    }
     error = _cbError;
     // Exactly once: the synchronous pump and the asynchronous execution worker can both reach a finished command
     // buffer, and a device loss can race both. Only the winner releases parts, publishes surfaces and fires handlers.
-    if (!nvmtl_cb_finalize(&_fault, error ? NVMTL_CB_OUTCOME_ERROR : NVMTL_CB_OUTCOME_COMPLETED)) {
+    // nvmtl_cb_finalize and nvmtl_cb_note_fault share one serialization point: a fault accepted before this call
+    // turns the outcome into ERROR even when the local error was still nil, and a fault accepted after it is
+    // refused. So COMPLETED is published only if no fault was accepted at or before the transition.
+    int finalized = nvmtl_cb_finalize(&_fault, error ? NVMTL_CB_OUTCOME_ERROR : NVMTL_CB_OUTCOME_COMPLETED);
+    if (finalized == NVMTL_CB_FINALIZE_DUPLICATE) {
         nvtrace("COMPLETE cb %p already finalized - duplicate completion ignored", (__bridge void *)self);
         return;
+    }
+    if (finalized == NVMTL_CB_FINALIZE_ERROR && !error) {
+        [_completionCondition lock];
+        if (!_cbError) _cbError = [self nvmtlErrorFromFirstFault];
+        error = _cbError;
+        [_completionCondition unlock];
     }
     if (error)
         nvlog("vk: command buffer %p%s finished with error %ld: %s (first cause retained; %u late handler%s)",
