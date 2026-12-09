@@ -10,6 +10,7 @@
 #import <IOSurface/IOSurface.h>
 #include "nvmtl_vk.h"
 #include "nvmtl_cmd_refusal.h"
+#include "nvmtl_completion.h"
 
 static inline NSMutableData *nvmtl_fc_storage(NSUInteger count) {
     const NSUInteger stride = 2 * sizeof(uint32_t) + sizeof(void *) + 16;
@@ -135,6 +136,7 @@ extern id gNVMTLMainDevice;
   dispatch_group_t _callbackGroup, _scheduledGroup;
   dispatch_group_t _surfaceCommitGroup; // optional execution/publication barrier, never waits for handlers
   BOOL _wasScheduled, _executionDone, _completionReady, _scheduleAfterPublish;
+  nvmtl_cb_state _fault;   // first failure retained for -error and the completion callbacks
   NSMutableArray *_signals;
   NSMutableArray *_waits;
 }
@@ -147,6 +149,9 @@ extern id gNVMTLMainDevice;
 - (BOOL)nvmtlSubmitAhead;
 - (void)nvmtlReleaseCapacity;
 - (void)nvmtlRecordEncodingError:(NSError *)error;
+- (void)nvmtlNoteFault:(int)fault vkResult:(int)vk_result detail:(NSString *)detail;
+- (NSError *)nvmtlErrorFromFirstFault;
+- (NSError *)nvmtlErrorForFault:(int)fault vkResult:(int)vk_result detail:(NSString *)detail;
 - (void)nvmtlFinishCallbacks;
 @end
 @interface NVMTLDepthStencilState : NSObject <MTLDepthStencilState> { @public int _write; int _compare;
