@@ -219,6 +219,7 @@ test: $(TESTS)
 	python3 -B tests/test_build34_r3_eop_evidence.py
 	python3 -B tests/test_build34_r3_writeback_layout.py
 	python3 -B tests/test_build34_present_profile.py
+	python3 -B tests/test_build34_event_wait_benchmark.py
 	python3 -B tests/test_build34_present_copy.py
 	CXX="$(CXX)" python3 -B tests/test_build34_dcn_render_map.py
 	CXX="$(CXX)" python3 -B tests/test_build34_dcn_exact_writer.py
