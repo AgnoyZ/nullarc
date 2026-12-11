@@ -66,7 +66,16 @@ enum {
     NVMTL_CACHE_KIND_REFLECT  = 5,   /* reflection JSON                     */
     NVMTL_CACHE_KIND_LINK     = 6,   /* linked SPIR-V                       */
     NVMTL_CACHE_KIND_VARIANT  = 7,   /* linked variant SPIR-V               */
+    NVMTL_CACHE_KIND_LOWERED  = 8,   /* address-lowered SPIR-V + align info */
+    NVMTL_CACHE_KIND_PIPELINE = 9,   /* VkPipelineCache serialized blob     */
 };
+
+/* Per-record payload bounds.  The lowered record is 16 bytes of align-guard
+ * diagnostics followed by the final SPIR-V module; the pipeline blob is the
+ * VkPipelineCache serialization.  Both are bounded before allocation so a
+ * corrupt length cannot make the driver reserve unbounded memory. */
+#define NVMTL_CACHE_LOWERED_MAX_BYTES   (16u * 1024u * 1024u)
+#define NVMTL_CACHE_PIPELINE_MAX_BYTES  (32u * 1024u * 1024u)
 
 static inline const char *nvmtl_cache_errstr(int code)
 {
@@ -202,6 +211,150 @@ static inline int nvmtl_spirv_is_whole(const uint8_t *b, size_t n)
     /* A bare 20-byte header is not a translated shader and is exactly what a
      * one-instruction module looks like after its tail is truncated. */
     return off == n && n > 20;
+}
+
+/* --- Address-lowered ("align guard") cache keys and payloads ----------------
+ *
+ * The lowered output of nvmtl_address_shader_g0 depends on the raw pre-lowering
+ * SPIR-V and on every knob that function reads: the caller's pass flags, the
+ * uniform address table (nvmtl_table_ubo), the align guard
+ * (nvmtl_align_guard_on), whether the translator exports
+ * nvmtl_lower_buffer_addresses_ex, whether the translator is open yet, the
+ * translator cache tag (which already embeds the translator dylib SHA-256 and
+ * the unroll mode), and the shared cache contract version.  The key below
+ * serializes exactly those, length-prefixed and in a fixed order, so no two
+ * different inputs collide by concatenation.
+ *
+ * The payload is a 16-byte little-endian header (the four align-guard
+ * diagnostic words from pass 0, so the "align guard: ... built SAFE" counters
+ * and binding masks survive a cache hit) followed by the final lowered SPIR-V
+ * module.  A payload is only accepted when the tail is a structurally whole
+ * SPIR-V module (nvmtl_spirv_is_whole).
+ */
+enum {
+    NVMTL_LOWERED_ENV_UBO         = 1u << 0,  /* nvmtl_table_ubo()             */
+    NVMTL_LOWERED_ENV_ALIGN_GUARD = 1u << 1,  /* nvmtl_align_guard_on()        */
+    NVMTL_LOWERED_ENV_LOWER_EX    = 1u << 2,  /* xlate_lower_ex != NULL        */
+    NVMTL_LOWERED_ENV_XLATE_READY = 1u << 3,  /* nvmtl_xlate_ready()           */
+};
+
+#define NVMTL_LOWERED_HEADER_BYTES 16u
+
+typedef struct {
+    uint32_t    flags;       /* pass flags handed to the lowering          */
+    uint32_t    env_bits;    /* NVMTL_LOWERED_ENV_*                        */
+    const char *domain;      /* "ag_render_v1" or "ag_g_v1"                */
+    const char *xlate_tag;   /* translator cache tag (gXlateTag)           */
+    const char *contract;    /* NULL -> NVMTL_CACHE_CONTRACT_VERSION       */
+    const void *input;       /* raw pre-lowering SPIR-V                    */
+    size_t      input_len;
+} nvmtl_lowered_key_inputs;
+
+static inline void nvmtl_cache_hash_u32(CC_SHA256_CTX *ctx, uint32_t v)
+{
+    uint8_t b[4];
+    nvmtl_cache_put32(b, v);
+    CC_SHA256_Update(ctx, b, 4);
+}
+
+static inline void nvmtl_cache_hash_u64(CC_SHA256_CTX *ctx, uint64_t v)
+{
+    uint8_t b[8];
+    nvmtl_cache_put64(b, v);
+    CC_SHA256_Update(ctx, b, 8);
+}
+
+/* A NULL string and the empty string are distinct: 0xffffffff marks NULL. */
+static inline void nvmtl_cache_hash_str(CC_SHA256_CTX *ctx, const char *s)
+{
+    if (!s) { nvmtl_cache_hash_u32(ctx, 0xffffffffu); return; }
+    const size_t n = strlen(s);
+    nvmtl_cache_hash_u32(ctx, n > UINT32_MAX ? 0xfffffffeu : (uint32_t)n);
+    for (size_t off = 0; off < n; off += 1u << 30)
+        CC_SHA256_Update(ctx, s + off, (CC_LONG)((n - off) < (1u << 30) ? (n - off) : (1u << 30)));
+}
+
+static inline int nvmtl_lowered_key(const nvmtl_lowered_key_inputs *in,
+                                    uint8_t out[CC_SHA256_DIGEST_LENGTH])
+{
+    if (!in || !out || (!in->input && in->input_len)) return -1;
+    CC_SHA256_CTX ctx;
+    CC_SHA256_Init(&ctx);
+    nvmtl_cache_hash_str(&ctx, "nvmtl-lowered-key-v1");
+    nvmtl_cache_hash_str(&ctx, in->domain);
+    nvmtl_cache_hash_str(&ctx, in->xlate_tag);
+    nvmtl_cache_hash_str(&ctx, in->contract ? in->contract : NVMTL_CACHE_CONTRACT_VERSION);
+    nvmtl_cache_hash_u32(&ctx, in->flags);
+    nvmtl_cache_hash_u32(&ctx, in->env_bits);
+    nvmtl_cache_hash_u64(&ctx, (uint64_t)in->input_len);
+    const uint8_t *p = in->input;
+    for (size_t off = 0; off < in->input_len; off += 1u << 30)
+        CC_SHA256_Update(&ctx, p + off,
+                         (CC_LONG)((in->input_len - off) < (1u << 30) ? (in->input_len - off) : (1u << 30)));
+    CC_SHA256_Final(out, &ctx);
+    return 0;
+}
+
+static inline int nvmtl_lowered_payload_encode(uint8_t *out, size_t cap,
+                                               const uint32_t info[4],
+                                               const void *spv, size_t spv_len)
+{
+    if (!out || (!spv && spv_len)) return -1;
+    if (spv_len > NVMTL_CACHE_LOWERED_MAX_BYTES - NVMTL_LOWERED_HEADER_BYTES) return -1;
+    const size_t need = NVMTL_LOWERED_HEADER_BYTES + spv_len;
+    if (cap < need) return -1;
+    for (unsigned i = 0; i < 4; i++)
+        nvmtl_cache_put32(out + 4u * i, info ? info[i] : 0u);
+    if (spv_len) memcpy(out + NVMTL_LOWERED_HEADER_BYTES, spv, spv_len);
+    return 0;
+}
+
+/* Parse a lowered payload.  The fixed header must be present and the tail must
+ * be a whole SPIR-V module; anything else is a clean cache miss. */
+static inline int nvmtl_lowered_payload_decode(const uint8_t *payload, size_t payload_len,
+                                               uint32_t info[4],
+                                               const uint8_t **spv, size_t *spv_len)
+{
+    if (spv) *spv = NULL;
+    if (spv_len) *spv_len = 0;
+    if (!payload || payload_len < NVMTL_LOWERED_HEADER_BYTES) return -1;
+    const uint8_t *tail = payload + NVMTL_LOWERED_HEADER_BYTES;
+    const size_t tail_len = payload_len - NVMTL_LOWERED_HEADER_BYTES;
+    if (!nvmtl_spirv_is_whole(tail, tail_len)) return -1;
+    if (info) for (unsigned i = 0; i < 4; i++) info[i] = nvmtl_cache_get32(payload + 4u * i);
+    if (spv) *spv = tail;
+    if (spv_len) *spv_len = tail_len;
+    return 0;
+}
+
+/* --- VkPipelineCache key ---------------------------------------------------
+ *
+ * A pipeline cache blob is only valid for the device and driver that produced
+ * it.  VkPhysicalDeviceProperties::pipelineCacheUUID is Vulkan's own answer for
+ * that; vendor, device and driver version make the intent explicit, and the
+ * shared contract version invalidates blobs across a driver change. */
+typedef struct {
+    uint32_t    vendor_id;
+    uint32_t    device_id;
+    uint32_t    driver_version;
+    uint8_t     pipeline_cache_uuid[16];
+    const char *contract;    /* NULL -> NVMTL_CACHE_CONTRACT_VERSION       */
+} nvmtl_pipeline_cache_key_inputs;
+
+static inline int nvmtl_pipeline_cache_key(const nvmtl_pipeline_cache_key_inputs *in,
+                                           uint8_t out[CC_SHA256_DIGEST_LENGTH])
+{
+    if (!in || !out) return -1;
+    CC_SHA256_CTX ctx;
+    CC_SHA256_Init(&ctx);
+    nvmtl_cache_hash_str(&ctx, "nvmtl-vk-pipeline-key-v1");
+    nvmtl_cache_hash_str(&ctx, in->contract ? in->contract : NVMTL_CACHE_CONTRACT_VERSION);
+    nvmtl_cache_hash_u32(&ctx, in->vendor_id);
+    nvmtl_cache_hash_u32(&ctx, in->device_id);
+    nvmtl_cache_hash_u32(&ctx, in->driver_version);
+    CC_SHA256_Update(&ctx, in->pipeline_cache_uuid, 16);
+    CC_SHA256_Final(out, &ctx);
+    return 0;
 }
 
 /* Structural validation of a *legacy* (unwrapped) LLVM IR text blob.  ASCII
