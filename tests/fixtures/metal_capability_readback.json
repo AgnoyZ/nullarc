@@ -144,14 +144,23 @@
         "texture_type": "MTLTextureType2DArray",
         "array_length": 2,
         "amplification_count": 1,
-        "load_action": "clear",
-        "clear_color": [0.0, 1.0, 0.0, 1.0],
-        "store_action": "store"
+        "target_preclear": {
+          "render_target_array_length": 2,
+          "load_action": "clear",
+          "clear_color": [1.0, 0.0, 0.0, 1.0],
+          "store_action": "store"
+        },
+        "draw": {
+          "render_target_array_length": 2,
+          "load_action": "load",
+          "clear_color": [0.0, 1.0, 0.0, 1.0],
+          "store_action": "store"
+        }
       },
       "readback": {
         "slice_0_rgba8": [0, 255, 0, 255],
         "slice_1_rgba8": [255, 0, 0, 255],
-        "note": "The target is cleared to red first; the green count-1 draw reaches slice 0 only and slice 1 keeps its red clear colour."
+        "note": "The layered preclear clears BOTH slices to red (renderTargetArrayLength 2), then the count-1 draw loads the pass and reaches slice 0 only. A clear-load draw pass would clear both layers green and hide a slice-1 leak."
       }
     },
     {

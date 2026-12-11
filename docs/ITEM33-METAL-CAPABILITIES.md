@@ -63,6 +63,14 @@ A capability is only exposed where a small test defines what YES means:
   keeps its clear colour) and `vertex-amplification-count-2-pipeline-refused`
   (a count-2 descriptor fails pipeline creation with the readable
   amplification error).
+* The count-1 readback needs two correct passes: a layered preclear with
+  `renderTargetArrayLength = 2` so **both** slices start red, then a
+  `MTLLoadActionLoad` draw so the pass does not clear slice 1 green before the
+  draw lands in slice 0. The 2026-12-10 live run failed here (`both slices
+  0,255,0,255`) because the preclear was non-layered and the draw used a
+  clear load over a two-layer attachment view; that was a probe defect, not a
+  plugin one. The offline checks in `tests/test_nmplugin_metal_capabilities.py`
+  pin the preclear, the load action and the layered clear scope.
 
 ## Offline artifacts
 
