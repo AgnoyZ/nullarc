@@ -75,6 +75,8 @@ void proc_selfname(char *buf, int size);
 // no-ops until the asynchronous engine has been initialised by the first gated flip.
 extern "C" int  phxAccelIopAsyncDrainAll(void);
 extern "C" int  phxAccelIopAsyncActive(void);
+extern "C" int  phxAccelIopAsyncReady(void);
+extern "C" void phxAccelIopAsyncClearFaultLatch(void);
 extern "C" void phxAccelIopAsyncHoldAll(void);
 extern "C" void phxAccelIopAsyncResumeAll(void);
 static volatile SInt64 gCntVmAlloc, gCntVmAllocBytes, gCntVmDealloc, gCntVmDeallocBytes, gCntVmRefused,
@@ -1491,7 +1493,7 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
     // Layer 3: a copied frame must never race an in-flight asynchronous flip on this head. Drain
     // first (bounded, fail-closed) so returning the panel to HOME cannot be undone by a worker
     // that had not programmed yet. Idle async state makes this a no-op.
-    if (phxAccelIopAsyncActive()) (void)phxAccelIopAsyncDrainAll();
+    if (phxAccelIopAsyncReady()) (void)phxAccelIopAsyncDrainAll();
     if (!nvAccelIopHome(fb, head)) return kIOReturnSuccess;
     const unsigned words = (((pitch < q.pitch) ? pitch : q.pitch) & ~3u) / 4;
     const unsigned spr = pitch / 4, dpr = q.pitch / 4;
@@ -2714,6 +2716,14 @@ extern "C" void phxAccelIopAsyncResumeAll(void)
 {
     if (gPhxZcAsyncEngine.ready()) gPhxZcAsyncEngine.resume_all();
 }
+extern "C" int phxAccelIopAsyncReady(void)
+{
+    return gPhxZcAsyncEngine.ready() ? 1 : 0;
+}
+extern "C" void phxAccelIopAsyncClearFaultLatch(void)
+{
+    if (gPhxZcAsyncEngine.ready()) gPhxZcAsyncEngine.clear_fault_latch();
+}
 
 static bool nvAccelIopFlip(IOService *fb, unsigned head, IOSurface *s, void *pipe, bool &deferred)
 {
@@ -2747,7 +2757,7 @@ static bool nvAccelIopFlip(IOService *fb, unsigned head, IOSurface *s, void *pip
                 // No worker could be created (or a quiesce is in progress): use the proven
                 // synchronous path, but let an in-flight async flip land first so the two
                 // programming orders can never invert.
-                if (phxAccelIopAsyncActive()) (void)phxAccelIopAsyncDrainAll();
+                if (phxAccelIopAsyncReady()) (void)phxAccelIopAsyncDrainAll();
             }
         }
         if (!gIopFlip || !gPhxZeroCopy || !nvSurfWaitReady(s->getSurfaceID())) {

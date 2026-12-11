@@ -24,9 +24,11 @@
  *    a queued "next" surface is retained and the overwritten one released.
  *  - The worker never holds the queue lock across nvSurfWaitReady, the present resolve, the
  *    zcFlip call or signalTransactionInterrupt.
- *  - drain() first marks the entry draining (so a worker that has not programmed yet aborts),
- *    drops a queued next, then waits a bounded time for an in-flight flip to exit. It never
- *    clears the draining mark while busy is still set, so a timeout is fail-closed.
+ *  - Quiesce state is refcounted: hold_all()/resume_all() pair a hold_depth, drain() owns a
+ *    drain_depth that only a clean idle exit decrements, and a drain timeout raises
+ *    fault_latched. A worker that has not programmed yet aborts while any of them is set; a
+ *    nested or duplicate resume can never release another caller's hold or a fail-closed latch.
+ *    Only clear_fault_latch() (the explicit debug.phxfb_zc_async=1 path) clears the latch.
  *  - Completion keys on the VBL sequence captured AFTER the flip was programmed, never on the
  *    submit-time sequence, so a late worker cannot complete a frame before its DCN latch and
  *    a normal frame is not forced to wait an extra refresh.
@@ -163,8 +165,15 @@ struct Entry {
     void *next_surface;
     PhxZeroCopyFlipRequest next_req;
     volatile s32 busy;
-    volatile s32 draining;
-    void *call;
+    // Quiesce state, refcounted so nested callers cannot release each other's hold:
+    //   hold_depth   - hold_all()/resume_all() pairs (display power, mode switch, teardown)
+    //   drain_depth  - drain() on entry, decremented only on a clean idle exit
+    //   fault_latched- set by a fail-closed drain timeout; cleared only by the explicit
+    //                  debug.phxfb_zc_async=1 path (clear_fault_latch)
+    volatile s32 hold_depth;
+    volatile s32 drain_depth;
+    volatile s32 fault_latched;
+    void *call;   // allocated once in init(), outside every lock; never on the hot path
     volatile u64 program_vbl_seq;
     volatile u64 program_abs_us;
     s32 refuse_run;
@@ -199,11 +208,17 @@ public:
             Entry &e = fE[i];
             e.pipe = nullptr; e.fb = nullptr; e.surface = nullptr;
             e.next_surface = nullptr;
-            e.busy = 0; e.draining = 0; e.call = nullptr;
+            e.busy = 0; e.hold_depth = 0; e.drain_depth = 0; e.fault_latched = 0;
+            e.call = nullptr;
             e.program_vbl_seq = 0; e.program_abs_us = 0; e.refuse_run = 0;
             e.owner = this; e.head = i;
             zero(e.req); zero(e.next_req);
         }
+        // thread_call_allocate() allocates kernel memory and may sleep, so it must never run
+        // under the queue lock. Allocate every head's call here, before the engine is published:
+        // the hot path performs no allocation at all. A failed allocation leaves that head on
+        // the proven synchronous path.
+        for (u32 i = 0; i < fN; i++) fE[i].call = fHost.alloc_call(fHost.ctx, &Engine::trampoline, &fE[i]);
         fReady = true;
     }
 
@@ -217,7 +232,7 @@ public:
         if (!fReady || head >= fN || !pipe) return kSync;
         Entry &e = fE[head];
         if (!fHost.enabled(fHost.ctx)) return kSync;
-        if (load32(&e.draining)) return kSync;   // a quiesce is in progress: use the synchronous path
+        if (quiesced(e)) return kSync;   // a quiesce is in progress: use the synchronous path
 
         const u64 start = fHost.now_us(fHost.ctx);
         if (load32(&e.busy)) {
@@ -239,8 +254,14 @@ public:
         }
         if (load32(&e.busy)) {
             // Still in flight past the bound: queue this frame for the worker, replacing an
-            // older queued frame (that one is the dropped frame the counter names).
+            // older queued frame (that one is the dropped frame the counter names). The gate and
+            // quiesce state are re-read UNDER the lock: a hold_all()/drain_all()/gate-disable
+            // that landed during the wait must not be bypassed by queueing a frame after it.
             fHost.lock(fHost.ctx);
+            if (!fHost.enabled(fHost.ctx) || quiesced(e)) {
+                fHost.unlock(fHost.ctx);
+                return kSync;
+            }
             if (load32(&e.busy) && loadptr(&e.pipe) == pipe && loadptr(&e.fb) == fb) {
                 void *old = e.next_surface;
                 fHost.retain_surface(fHost.ctx, surface);
@@ -252,15 +273,19 @@ public:
             }
             fHost.unlock(fHost.ctx);
         }
-        // Start under the lock so two producers on the same head can never both claim the worker.
+        // Start under the lock so two producers on the same head can never both claim the worker,
+        // and re-check the gate/quiesce under it for the same reason as the queue branch above.
         fHost.lock(fHost.ctx);
+        if (!fHost.enabled(fHost.ctx) || quiesced(e)) {
+            fHost.unlock(fHost.ctx);
+            return kSync;
+        }
         if (load32(&e.busy)) {
             fHost.unlock(fHost.ctx);
             fHost.count(fHost.ctx, kCntDrop, 1);
             return kDroppedBusy;
         }
-        if (!e.call) e.call = fHost.alloc_call(fHost.ctx, &Engine::trampoline, &e);
-        if (!e.call) { fHost.unlock(fHost.ctx); return kSync; }   // caller keeps the synchronous path
+        if (!e.call) { fHost.unlock(fHost.ctx); return kSync; }   // allocation failed in init()
         fHost.retain_surface(fHost.ctx, surface);
         e.owner = this; e.head = head;
         __atomic_store_n(&e.pipe, pipe, __ATOMIC_RELEASE);
@@ -288,7 +313,10 @@ public:
             return kComplete;
         }
         const u64 programmed = load64(&e.program_abs_us);
-        if (programmed && now_us - programmed > 2 * frame_us) {
+        // now_us is read from a clock that can be sampled before the worker's own reading on a
+        // coarse or wrapped source; only compare when it is strictly later, so the subtraction
+        // cannot underflow into a false "late" completion.
+        if (programmed && now_us > programmed && (now_us - programmed) > 2 * frame_us) {
             fHost.count(fHost.ctx, kCntVsyncLate, 1);
             store64(&e.program_vbl_seq, 0);
             return kComplete;
@@ -304,7 +332,7 @@ public:
         if (!fReady) return false;
         for (u32 i = 0; i < fN; i++) {
             Entry &e = fE[i];
-            if (!load32(&e.busy) && !load64(&e.program_vbl_seq) && !load32(&e.draining)) continue;
+            if (!load32(&e.busy) && !load64(&e.program_vbl_seq) && !quiesced(e)) continue;
             if (loadptr(&e.pipe) == pipe) { if (head_out) *head_out = i; return true; }
         }
         return false;
@@ -317,25 +345,23 @@ public:
         return false;
     }
 
-    // True when a worker is in flight or a quiesce is pending on any head. Lock-free.
+    // True when a worker is in flight or a quiesce/latch is in force on any head. Lock-free.
     bool active() {
         if (!fReady) return false;
         for (u32 i = 0; i < fN; i++)
-            if (load32(&fE[i].busy) || load32(&fE[i].draining)) return true;
+            if (load32(&fE[i].busy) || quiesced(fE[i])) return true;
         return false;
     }
 
     // Bounded, lock-safe quiesce barrier. Drops a queued next, prevents a not-yet-programmed
-    // flip, and waits for an in-flight one. Returns true only when the entry is idle.
+    // flip, and waits for an in-flight one. Returns true only when the entry is idle. The drain's
+    // own refcount is independent of any hold: a drain never releases a hold it did not take.
     bool drain(u32 head, u64 max_us) {
         if (!fReady || head >= fN) return true;
         Entry &e = fE[head];
         void *queued = nullptr;
         fHost.lock(fHost.ctx);
-        // A hold already in force (display power, a mode switch) must survive this drain: a drain
-        // from a fallback caller may not release someone else's quiesce.
-        const bool was_draining = load32(&e.draining) != 0;
-        store32(&e.draining, 1);
+        store32(&e.drain_depth, load32(&e.drain_depth) + 1);
         queued = e.next_surface;
         e.next_surface = nullptr;
         fHost.unlock(fHost.ctx);
@@ -353,12 +379,17 @@ public:
         }
         const bool idle = !load32(&e.busy);
         fHost.lock(fHost.ctx);
-        if (idle && !was_draining) store32(&e.draining, 0);
+        if (idle) {
+            const s32 d = load32(&e.drain_depth) - 1;
+            store32(&e.drain_depth, d > 0 ? d : 0);
+        } else {
+            // Fail-closed: the drain refcount stays raised so no later worker can program, and
+            // the latch is set. Only an explicit debug.phxfb_zc_async=1 clears it.
+            store32(&e.fault_latched, 1);
+        }
         fHost.unlock(fHost.ctx);
         fHost.count(fHost.ctx, kCntDrain, 1);
         if (!idle) {
-            // Fail-closed: the draining mark stays set so no later worker can program, and the
-            // asynchronous path is demoted to the proven synchronous path.
             fHost.demote(fHost.ctx);
             fHost.count(fHost.ctx, kCntDemote, 1);
         }
@@ -373,14 +404,14 @@ public:
 
     // Non-blocking quiesce for callers that already hold a lock the worker needs (display power
     // under fZcLock). An in-flight zcFlip is serialised by that lock; a worker that has not
-    // programmed yet sees draining and aborts.
+    // programmed yet aborts. Refcounted: each hold_all() needs exactly one resume_all().
     void hold_all() {
         if (!fReady) return;
         for (u32 i = 0; i < fN; i++) {
             Entry &e = fE[i];
             void *queued = nullptr;
             fHost.lock(fHost.ctx);
-            store32(&e.draining, 1);
+            store32(&e.hold_depth, load32(&e.hold_depth) + 1);
             queued = e.next_surface;
             e.next_surface = nullptr;
             fHost.unlock(fHost.ctx);
@@ -388,11 +419,28 @@ public:
         }
     }
 
+    // Releases exactly one hold per call, clamped at zero. It never touches a drain's refcount or
+    // the fail-closed latch: a nested or duplicate power-on cannot un-quiesce another caller.
     void resume_all() {
         if (!fReady) return;
         for (u32 i = 0; i < fN; i++) {
             fHost.lock(fHost.ctx);
-            store32(&fE[i].draining, 0);
+            const s32 h = load32(&fE[i].hold_depth) - 1;
+            store32(&fE[i].hold_depth, h > 0 ? h : 0);
+            fHost.unlock(fHost.ctx);
+        }
+    }
+
+    // Explicit operator override (debug.phxfb_zc_async=1). Clears a fail-closed drain latch and
+    // the drain refcount it stranded; it does NOT release a live hold.
+    void clear_fault_latch() {
+        if (!fReady) return;
+        for (u32 i = 0; i < fN; i++) {
+            fHost.lock(fHost.ctx);
+            if (load32(&fE[i].fault_latched)) {
+                store32(&fE[i].fault_latched, 0);
+                store32(&fE[i].drain_depth, 0);
+            }
             fHost.unlock(fHost.ctx);
         }
     }
@@ -407,7 +455,7 @@ public:
         void *fb = loadptr(&e.fb);
         for (;;) {
             bool drop = false;
-            if (!fHost.enabled(fHost.ctx) || load32(&e.draining)) {
+            if (!fHost.enabled(fHost.ctx) || quiesced(e)) {
                 drop = true;
             } else if (!fHost.wait_ready(fHost.ctx, fHost.surface_id(fHost.ctx, s))) {
                 // A composite that never became ready is a hung GPU, not a bad frame. Count it,
@@ -422,7 +470,7 @@ public:
                 // Resolve THIS transaction's present version now, after the GPU wait, exactly in
                 // the order the synchronous path used (wait, then resolve, then program).
                 fHost.resolve_present(fHost.ctx, s, &e.req);
-                if (!fHost.enabled(fHost.ctx) || load32(&e.draining)) drop = true;
+                if (!fHost.enabled(fHost.ctx) || quiesced(e)) drop = true;
             }
             if (!drop) {
                 const bool had_front = fHost.front(fHost.ctx, head);
@@ -512,6 +560,11 @@ private:
     static u64 load64(volatile u64 *p) { return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
     static void store64(volatile u64 *p, u64 v) { __atomic_store_n(p, v, __ATOMIC_RELEASE); }
     static void *loadptr(void *volatile *p) { return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
+    // A hold, a drain in progress or a fail-closed latch all forbid a new worker from starting
+    // and a not-yet-programmed worker from programming.
+    static bool quiesced(Entry &e) {
+        return load32(&e.hold_depth) > 0 || load32(&e.drain_depth) > 0 || load32(&e.fault_latched) != 0;
+    }
 };
 
 }   // namespace zcasync

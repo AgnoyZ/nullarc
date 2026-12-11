@@ -17,15 +17,16 @@
 
 using namespace phx::zcasync;
 
-static unsigned gChecks;
-static unsigned gFailures;
+// CHECK can run from the mock worker threads (drain barriers, stress), so the tallies are atomic.
+static std::atomic<unsigned> gChecks;
+static std::atomic<unsigned> gFailures;
 
 #define CHECK(cond)                                                                       \
     do {                                                                                  \
-        ++gChecks;                                                                        \
+        gChecks.fetch_add(1);                                                             \
         if (!(cond)) {                                                                    \
             std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);          \
-            ++gFailures;                                                                  \
+            gFailures.fetch_add(1);                                                       \
         }                                                                                 \
     } while (0)
 
@@ -62,6 +63,15 @@ struct Mock {
 
     std::atomic<int> flips{0}, homes{0}, signals{0}, programs{0}, wakes{0};
     std::atomic<int> live{0}, retains{0}, releases{0};
+    // Lock/alloc instrumentation: alloc_call() may allocate kernel memory and sleep, so it must
+    // never run while the queue lock is held.
+    std::atomic<int> lock_depth{0};
+    std::atomic<int> alloc_calls{0};
+    std::atomic<int> alloc_under_lock{0};
+    // Runs once on the first virtual-clock sleep inside submit()'s bounded wait. It executes
+    // while submit holds the queue lock, so it may only touch atomics (used to flip a gate).
+    void (*sleep_hook)(void *ctx) = nullptr;
+    std::atomic<int> sleep_hook_fired{0};
     std::atomic<long long> cnt[kCounterCount];
     std::atomic<long long> max_wait{0};
     std::atomic<u64> last_program_seq{0};
@@ -95,8 +105,16 @@ static bool h_enabled(void *ctx) {
            m->g_zerocopy.load() == 1;
 }
 static bool h_zero_copy_on(void *ctx) { return ((Mock *)ctx)->g_zerocopy.load() != 0; }
-static void h_lock(void *ctx) { ((Mock *)ctx)->q.lock(); }
-static void h_unlock(void *ctx) { ((Mock *)ctx)->q.unlock(); }
+static void h_lock(void *ctx) {
+    Mock *m = (Mock *)ctx;
+    m->lock_depth.fetch_add(1);
+    m->q.lock();
+}
+static void h_unlock(void *ctx) {
+    Mock *m = (Mock *)ctx;
+    m->q.unlock();
+    m->lock_depth.fetch_sub(1);
+}
 static void h_wake(void *ctx, const void *) {
     Mock *m = (Mock *)ctx;
     m->wakes.fetch_add(1);
@@ -113,6 +131,7 @@ static void h_sleep_us(void *ctx, const void *, u64 us) {
     Mock *m = (Mock *)ctx;
     if (!m->real_time) {
         m->clock_us.fetch_add(us);
+        if (m->sleep_hook && m->sleep_hook_fired.exchange(1) == 0) m->sleep_hook(m);
         return;
     }
     m->qcv.wait_for(m->q, std::chrono::microseconds(us));
@@ -136,7 +155,7 @@ static void h_release(void *ctx, void *s) {
     Surface *sf = (Surface *)s;
     if (sf->refs <= 0) {
         std::fprintf(stderr, "FAIL: surface %u over-released\n", sf->id);
-        ++gFailures;
+        gFailures.fetch_add(1);
         return;
     }
     --sf->refs;
@@ -224,6 +243,8 @@ static Host make_host(Mock *m) {
 // thread, exactly as the kext adapter's thread_call_allocate/thread_call_enter pair does.
 static void *h_alloc_call2(void *ctx, void (*fn)(void *, void *), void *arg) {
     Mock *m = (Mock *)ctx;
+    m->alloc_calls.fetch_add(1);
+    if (m->lock_depth.load() != 0) m->alloc_under_lock.fetch_add(1);
     CallToken *t = new CallToken{fn, arg};
     m->allocated.push_back(t);
     return t;
@@ -637,6 +658,159 @@ static void test_threaded_stress() {
     CHECK(!r.e.active());
 }
 
+// Bug 2 regression: thread_call_allocate() can sleep, so every call is allocated in init(),
+// before the engine is published and outside the queue lock; submit() never allocates.
+static void test_alloc_preallocated_outside_lock() {
+    Rig r(2);
+    CHECK(r.m.alloc_calls.load() == 2);
+    CHECK(r.m.alloc_under_lock.load() == 0);
+    Surface s{1, 0};
+    CHECK(r.submit(0, s) == Engine::kStarted);
+    CHECK(r.submit(1, s) == Engine::kStarted);
+    CHECK(r.m.alloc_calls.load() == 2);   // no hot-path allocation
+    CHECK(r.m.alloc_under_lock.load() == 0);
+    CHECK(r.m.live.load() == 0);
+}
+
+// Bug 1 regression: a gate that turns off during submit()'s bounded wait must be seen under the
+// lock; the frame must not be queued and no worker may start for it.
+static void test_submit_rechecks_gate_after_wait() {
+    Rig r(1, kCallDeferred);
+    Surface s1{1, 0}, s2{2, 0};
+    CHECK(r.submit(0, s1) == Engine::kStarted);
+    r.m.sleep_hook = [](void *ctx) { ((Mock *)ctx)->g_async.store(0); };
+    CHECK(r.submit(0, s2, (void *)0x1000, (void *)0x2000, 10416) == Engine::kSync);
+    CHECK(r.m.sleep_hook_fired.load() == 1);
+    CHECK(r.m.retains.load() == 1);          // s2 was never retained or queued
+    CHECK(r.m.counter(kCntDrop) == 0);
+    r.m.run_deferred();                      // s1 sees the gate off and drops
+    CHECK(r.m.flips.load() == 0);
+    CHECK(r.m.live.load() == 0);
+}
+
+// Bug 1 regression, kQueued branch: hold_all() lands while submit() waits with the worker still
+// busy; the locked re-check must return kSync instead of queueing a frame behind the hold.
+static void test_submit_quiesce_after_wait_busy() {
+    Rig r(1, kCallDeferred);
+    r.m.real_time = true;
+    Surface s1{1, 0}, s2{2, 0};
+    CHECK(r.submit(0, s1) == Engine::kStarted);
+    Engine::SubmitResult result = Engine::kStarted;
+    std::thread waiter([&] {
+        result = r.submit(0, s2, (void *)0x1000, (void *)0x2000, 50000);
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    r.e.hold_all();
+    waiter.join();
+    CHECK(result == Engine::kSync);
+    CHECK(r.m.retains.load() == 1);          // s2 was not queued
+    CHECK(r.m.counter(kCntDrop) == 0);
+    r.m.run_deferred();                      // s1 aborts under the hold
+    CHECK(r.m.flips.load() == 0);
+    CHECK(r.m.live.load() == 0);
+    r.e.resume_all();
+}
+
+// Bug 1 regression, kStarted branch: the hold is set during the wait and the worker then clears
+// busy; the locked re-check must still refuse to launch a new worker.
+static void test_submit_quiesce_after_wait_idle() {
+    Rig r(1, kCallDeferred);
+    r.m.real_time = true;
+    Surface s1{1, 0}, s2{2, 0};
+    CHECK(r.submit(0, s1) == Engine::kStarted);
+    Engine::SubmitResult result = Engine::kStarted;
+    std::thread waiter([&] {
+        result = r.submit(0, s2, (void *)0x1000, (void *)0x2000, 200000);
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    r.e.hold_all();
+    r.m.run_deferred();                      // clears busy, wakes the waiter
+    waiter.join();
+    CHECK(result == Engine::kSync);
+    CHECK(r.m.retains.load() == 1);
+    CHECK(r.m.flips.load() == 0);
+    r.e.resume_all();
+    CHECK(r.m.live.load() == 0);
+}
+
+// Bug 4 regression: holds are refcounted; one resume releases exactly one hold and a duplicate
+// resume is clamped at zero instead of un-quiescing someone else's hold.
+static void test_nested_holds_refcount() {
+    Rig r(1, kCallDeferred);
+    Surface s{1, 0};
+    r.e.hold_all();
+    r.e.hold_all();
+    r.e.resume_all();
+    CHECK(r.e.active());                     // one hold remains
+    CHECK(r.submit(0, s) == Engine::kSync);
+    r.e.resume_all();
+    CHECK(!r.e.active());
+    CHECK(r.submit(0, s) == Engine::kStarted);
+    r.m.run_deferred();
+    CHECK(r.m.flips.load() == 1);
+    r.e.resume_all();                        // duplicate: clamped at zero
+    CHECK(!r.e.active());
+    CHECK(r.submit(0, s) == Engine::kStarted);
+    r.m.run_deferred();
+    CHECK(r.m.flips.load() == 2);
+    CHECK(r.m.live.load() == 0);
+}
+
+// Bug 4 regression: a fail-closed drain timeout latches; resume_all() must not clear it, and only
+// the explicit clear_fault_latch() (debug.phxfb_zc_async=1) restores async eligibility.
+static void test_fault_latch_requires_explicit_clear() {
+    Rig r(1, kCallDeferred);
+    Surface s{1, 0};
+    CHECK(r.submit(0, s) == Engine::kStarted);
+    CHECK(!r.e.drain(0, 1000));              // timeout: fail-closed
+    CHECK(r.m.demoted.load());
+    CHECK(r.e.active());
+    r.m.run_deferred();                      // the abandoned worker sees the latch and drops
+    CHECK(r.m.flips.load() == 0);
+    CHECK(r.m.live.load() == 0);
+    r.e.resume_all();                        // must NOT release the latch
+    CHECK(r.e.active());
+    r.m.g_async.store(1);                    // simulate the operator re-opening the gate
+    CHECK(r.submit(0, s) == Engine::kSync);  // still latched
+    r.e.clear_fault_latch();
+    CHECK(!r.e.active());
+    CHECK(r.submit(0, s) == Engine::kStarted);
+    r.m.run_deferred();
+    CHECK(r.m.flips.load() == 1);
+    CHECK(r.m.live.load() == 0);
+}
+
+// Bug 3 regression: a mode switch holds even when the engine is idle between frames, and a
+// concurrent submit cannot start or queue until resume_all().
+static void test_mode_switch_quiesce_when_idle() {
+    Rig r(1, kCallDeferred);
+    Surface s{1, 0};
+    CHECK(!r.e.active());
+    r.e.hold_all();                          // setDisplayMode: hold FIRST
+    CHECK(r.e.active());
+    CHECK(r.e.drain(0, 1000));               // clean drain under the hold
+    CHECK(r.e.active());
+    CHECK(r.submit(0, s) == Engine::kSync);
+    r.e.resume_all();
+    CHECK(!r.e.active());
+    CHECK(r.submit(0, s) == Engine::kStarted);
+    r.m.run_deferred();
+    CHECK(r.m.flips.load() == 1);
+    CHECK(r.m.live.load() == 0);
+}
+
+// Bug 4 regression: the late-completion subtraction must not underflow when the caller's clock
+// reading is earlier than the worker's.
+static void test_completion_no_clock_underflow() {
+    Rig r;
+    Surface s{1, 0};
+    r.m.vbl.store(100);
+    CHECK(r.submit(0, s) == Engine::kStarted);
+    CHECK(r.e.completion(0, true, true, 8333, 0, 100) == Engine::kWaitTick);
+    CHECK(r.m.counter(kCntVsyncLate) == 0);
+    CHECK(r.e.completion(0, true, true, 8333, r.m.clock_us.load(), 101) == Engine::kComplete);
+}
+
 int main() {
     test_default_off_and_gate_and();
     test_rejects_bad_head_and_pipe();
@@ -657,8 +831,17 @@ int main() {
     test_hold_resume_gates_the_worker();
     test_drain_preserves_existing_hold();
     test_drain_all_heads();
+    test_alloc_preallocated_outside_lock();
+    test_submit_rechecks_gate_after_wait();
+    test_submit_quiesce_after_wait_busy();
+    test_submit_quiesce_after_wait_idle();
+    test_nested_holds_refcount();
+    test_fault_latch_requires_explicit_clear();
+    test_mode_switch_quiesce_when_idle();
+    test_completion_no_clock_underflow();
     test_threaded_stress();
 
-    std::printf("phx_zc_async: %u checks, %u failures\n", gChecks, gFailures);
-    return gFailures ? 1 : 0;
+    const unsigned checks = gChecks.load(), failures = gFailures.load();
+    std::printf("phx_zc_async: %u checks, %u failures\n", checks, failures);
+    return failures ? 1 : 0;
 }
