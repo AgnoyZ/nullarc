@@ -20,6 +20,7 @@
 #include <vulkan/vulkan.h>
 #include "nvmtl_vk.h"
 #include "nvmtl_cache_version.h"
+#include "nvmtl_cache_rec.h"
 #include "nvmtl_tex_upload.h"
 #include "nvmtl_upload_ring.h"
 #include "nvmtl_cmd_refusal.h"
@@ -122,6 +123,10 @@ static inline const char *nvmtl_icd_lib_path(void) {
 static void *g_lib;
 static int g_sample_loader_unwrapped;
 static VkInstance g_inst; static VkPhysicalDevice g_pdev; static VkDevice g_dev; static VkQueue g_queue;
+/* Persistent VkPipelineCache: created after the device, passed to every
+ * pipeline compile, flushed to disk when new pipelines arrive (debounced). */
+static VkPipelineCache g_vk_pipe_cache;
+static void nvmtl_pipe_cache_note_pipeline(void);
 static int g_host_query_reset, g_occlusion_precise;
 static int g_atomic64_buffer, g_atomic64_shared;
 static int g_coop_matrix, g_float16, g_vulkan_memory_model, g_vulkan_memory_device_scope, g_storage16, g_uniform_storage16;
@@ -421,7 +426,7 @@ static VkResult nvmtl_opaque_CreateGraphicsPipelines(VkDevice dev, VkPipelineCac
     VkGraphicsPipelineCreateInfo pinfo;
     if (g_pstat) { pinfo = *info; pinfo.flags |= VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR; info = &pinfo; }
     VkResult result = pvkCreateGraphicsPipelines(dev, cache, count, info, allocator, &handle);
-    if (result == VK_SUCCESS) *out = handle;
+    if (result == VK_SUCCESS) { *out = handle; nvmtl_pipe_cache_note_pipeline(); }
     else if (handle) pvkDestroyPipeline(dev, handle, allocator);
     return result;
 }
@@ -459,7 +464,7 @@ static VkResult nvmtl_opaque_CreateComputePipelines(VkDevice dev, VkPipelineCach
     if (count != 1) return VK_ERROR_INITIALIZATION_FAILED;
     VkPipeline handle = VK_NULL_HANDLE;
     VkResult result = pvkCreateComputePipelines(dev, cache, count, info, allocator, &handle);
-    if (result == VK_SUCCESS) *out = handle;
+    if (result == VK_SUCCESS) { *out = handle; nvmtl_pipe_cache_note_pipeline(); }
     else if (handle) pvkDestroyPipeline(dev, handle, allocator);
     return result;
 }
@@ -705,6 +710,149 @@ static void nvmtl_set_mesa_cache_version(void)
     snprintf(tag, sizeof tag, "nvmtl-%s-%.16s", NVMTL_CACHE_CONTRACT_VERSION, ident);
     setenv("MESA_SHADER_CACHE_VERSION", tag, 1);
     nvlog("vk: Mesa shader disk cache version %s", tag);
+}
+
+/* ---- Persistent VkPipelineCache ------------------------------------------
+ *
+ * NVK/RADV serialize their compiled pipelines into a VkPipelineCache blob.
+ * Passing VK_NULL_HANDLE threw that work away and recompiled every pipeline on
+ * every cold start.  The blob is keyed by device identity (vendor, device,
+ * driver version, VkPhysicalDeviceProperties::pipelineCacheUUID) and the cache
+ * contract version, stored as an NVC1 kind-PIPELINE record beside the shader
+ * cache, and loaded before the first pipeline.  Flushes are debounced (at least
+ * 16 new pipelines and 5 s since the last flush), never hold the submit lock,
+ * and a process-exit flush is best effort.
+ */
+static PFN_vkCreatePipelineCache pvkCreatePipelineCache;
+static PFN_vkDestroyPipelineCache pvkDestroyPipelineCache;
+static PFN_vkGetPipelineCacheData pvkGetPipelineCacheData;
+static pthread_mutex_t g_pipe_cache_lk = PTHREAD_MUTEX_INITIALIZER;
+static char g_pipe_cache_path[PATH_MAX];
+static int g_pipe_cache_path_ok;
+static _Atomic unsigned g_pipe_cache_new;
+static _Atomic long long g_pipe_cache_last_flush_ns;
+static _Atomic int g_pipe_cache_dirty;
+static _Atomic int g_pipe_cache_exit_armed;
+
+static long long nvmtl_vk_now_ns(void) { return (long long)clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW); }
+
+/* caller holds g_pipe_cache_lk */
+static void nvmtl_pipe_cache_flush_locked(const char *why) {
+    if (!g_vk_pipe_cache || !pvkGetPipelineCacheData || !g_pipe_cache_path_ok) return;
+    if (!atomic_load_explicit(&g_pipe_cache_dirty, memory_order_relaxed)) return;
+    size_t sz = 0;
+    if (pvkGetPipelineCacheData(g_dev, g_vk_pipe_cache, &sz, NULL) != VK_SUCCESS || sz == 0) return;
+    if (sz > NVMTL_CACHE_PIPELINE_MAX_BYTES) {
+        static _Atomic unsigned said;
+        if (atomic_fetch_add(&said, 1) < 4)
+            nvlog("vk pipeline cache: NOT flushed, %zu B over the %u B bound", sz, NVMTL_CACHE_PIPELINE_MAX_BYTES);
+        return;
+    }
+    NSMutableData *blob = [NSMutableData dataWithLength:sz];
+    if (!blob) return;
+    size_t got = sz;
+    if (pvkGetPipelineCacheData(g_dev, g_vk_pipe_cache, &got, blob.mutableBytes) != VK_SUCCESS) return;
+    if (got == 0 || got > NVMTL_CACHE_PIPELINE_MAX_BYTES) return;
+    blob.length = got;
+    if (!nvmtl_cache_store_record(blob, @(g_pipe_cache_path), NVMTL_CACHE_KIND_PIPELINE)) {
+        static _Atomic unsigned said;
+        if (atomic_fetch_add(&said, 1) < 4) nvlog("vk pipeline cache: store failed for %s", g_pipe_cache_path);
+        return;
+    }
+    atomic_store(&g_pipe_cache_dirty, 0);
+    atomic_store(&g_pipe_cache_new, 0);
+    atomic_store(&g_pipe_cache_last_flush_ns, nvmtl_vk_now_ns());
+    nvlog("vk pipeline cache: flushed %lu B (%s)", (unsigned long)got, why);
+}
+
+static void nvmtl_pipe_cache_flush_exit(void) {
+    if (!g_vk_pipe_cache || !atomic_load_explicit(&g_pipe_cache_dirty, memory_order_relaxed)) return;
+    if (pthread_mutex_trylock(&g_pipe_cache_lk) != 0) return;   /* never stall shutdown */
+    nvmtl_pipe_cache_flush_locked("exit");
+    pthread_mutex_unlock(&g_pipe_cache_lk);
+}
+
+/* Called after every successful pipeline compile.  The counter and the clock
+ * gate the flush; a burst of compiles costs one serialization, not one per
+ * pipeline. */
+static void nvmtl_pipe_cache_note_pipeline(void) {
+    if (!g_vk_pipe_cache) return;
+    atomic_store(&g_pipe_cache_dirty, 1);
+    const unsigned n = atomic_fetch_add(&g_pipe_cache_new, 1) + 1;
+    if (n < 16) return;
+    const long long now = nvmtl_vk_now_ns();
+    const long long last = atomic_load_explicit(&g_pipe_cache_last_flush_ns, memory_order_relaxed);
+    if (last && now - last < 5LL * 1000 * 1000 * 1000) return;
+    if (pthread_mutex_trylock(&g_pipe_cache_lk) != 0) return;
+    if (atomic_load_explicit(&g_pipe_cache_new, memory_order_relaxed) >= 16)
+        nvmtl_pipe_cache_flush_locked("debounced");
+    pthread_mutex_unlock(&g_pipe_cache_lk);
+}
+
+static void nvmtl_pipe_cache_open(const VkPhysicalDeviceProperties *pp) {
+    if (!pp) return;
+    const char *off = getenv("NVMTL_DISABLE_VK_PIPELINE_CACHE");
+    if (off && off[0] == '1') {
+        nvlog("vk pipeline cache: DISABLED by NVMTL_DISABLE_VK_PIPELINE_CACHE=1");
+        return;
+    }
+    pvkCreatePipelineCache = (PFN_vkCreatePipelineCache)pvkGetDeviceProcAddr(g_dev, "vkCreatePipelineCache");
+    pvkDestroyPipelineCache = (PFN_vkDestroyPipelineCache)pvkGetDeviceProcAddr(g_dev, "vkDestroyPipelineCache");
+    pvkGetPipelineCacheData = (PFN_vkGetPipelineCacheData)pvkGetDeviceProcAddr(g_dev, "vkGetPipelineCacheData");
+    if (!pvkCreatePipelineCache || !pvkGetPipelineCacheData) {
+        nvlog("vk pipeline cache: entry points missing (create %s, getData %s) - pipeline caches stay disabled",
+              pvkCreatePipelineCache ? "present" : "ABSENT", pvkGetPipelineCacheData ? "present" : "ABSENT");
+        pvkCreatePipelineCache = NULL; pvkDestroyPipelineCache = NULL; pvkGetPipelineCacheData = NULL;
+        return;
+    }
+    nvmtl_pipeline_cache_key_inputs in;
+    memset(&in, 0, sizeof in);
+    in.vendor_id = pp->vendorID;
+    in.device_id = pp->deviceID;
+    in.driver_version = pp->driverVersion;
+    memcpy(in.pipeline_cache_uuid, pp->pipelineCacheUUID, sizeof in.pipeline_cache_uuid);
+    uint8_t key[CC_SHA256_DIGEST_LENGTH];
+    if (nvmtl_pipeline_cache_key(&in, key) != 0) return;
+    NSString *path = nvmtl_lowcache_path("vkpipe1", key, NULL, "nvc1");
+    if (!path || ![path getFileSystemRepresentation:g_pipe_cache_path maxLength:sizeof g_pipe_cache_path]) {
+        nvlog("vk pipeline cache: no writable cache folder - not persisted");
+        return;
+    }
+    g_pipe_cache_path_ok = 1;
+
+    NSData *blob = nil;
+    size_t rawlen = 0;
+    uint8_t *raw = nvmtl_cache_read_file(g_pipe_cache_path,
+                                         NVMTL_CACHE_PIPELINE_MAX_BYTES + NVMTL_CACHE_HEADER_BYTES, &rawlen);
+    if (raw) {
+        const uint8_t *payload = NULL; size_t payload_len = 0;
+        const int rc = nvmtl_cache_decode(raw, rawlen, NVMTL_CACHE_PIPELINE_MAX_BYTES,
+                                          NVMTL_CACHE_KIND_PIPELINE, &payload, &payload_len);
+        if (rc == NVMTL_CACHE_OK) blob = [NSData dataWithBytes:payload length:payload_len];
+        else nvlog("vk pipeline cache: rejected %s: %s", path.lastPathComponent.UTF8String, nvmtl_cache_errstr(rc));
+        free(raw);
+    }
+
+    VkPipelineCacheCreateInfo ci = { VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO, NULL, 0,
+                                     blob.length, blob.length ? blob.bytes : NULL };
+    g_vk_pipe_cache = VK_NULL_HANDLE;
+    VkResult r = pvkCreatePipelineCache(g_dev, &ci, NULL, &g_vk_pipe_cache);
+    if (r != VK_SUCCESS && blob.length) {
+        nvlog("vk pipeline cache: create with %lu B from disk -> %d; retrying fresh (never fails device init)",
+              (unsigned long)blob.length, (int)r);
+        ci.initialDataSize = 0; ci.pInitialData = NULL;
+        g_vk_pipe_cache = VK_NULL_HANDLE;
+        r = pvkCreatePipelineCache(g_dev, &ci, NULL, &g_vk_pipe_cache);
+    }
+    if (r != VK_SUCCESS || !g_vk_pipe_cache) {
+        nvlog("vk pipeline cache: vkCreatePipelineCache -> %d; pipelines compile without a cache", (int)r);
+        g_vk_pipe_cache = VK_NULL_HANDLE;
+        return;
+    }
+    if (!atomic_exchange(&g_pipe_cache_exit_armed, 1)) (void)atexit(nvmtl_pipe_cache_flush_exit);
+    atomic_store(&g_pipe_cache_last_flush_ns, nvmtl_vk_now_ns());
+    if (blob.length) nvlog("vk pipeline cache: loaded %lu B from %s", (unsigned long)blob.length, g_pipe_cache_path);
+    else nvlog("vk pipeline cache: created fresh at %s", g_pipe_cache_path);
 }
 
 static int nvmtl_vk_initialize(void)
@@ -1012,6 +1160,7 @@ static int nvmtl_vk_initialize(void)
                                1, &qci, 0, NULL, next, next ? exts : NULL, &enabled };
     VKCK(pvkCreateDevice(g_pdev, &dci, NULL, &g_dev), "vkCreateDevice");
     DEVICE_FNS(LOAD_D)
+    nvmtl_pipe_cache_open(&pp);
     if (g_pstat) { p_pstat_props = (PFN_vkGetPipelineExecutablePropertiesKHR)pvkGetDeviceProcAddr(g_dev, "vkGetPipelineExecutablePropertiesKHR");
                    p_pstat_stats = (PFN_vkGetPipelineExecutableStatisticsKHR)pvkGetDeviceProcAddr(g_dev, "vkGetPipelineExecutableStatisticsKHR");
                    if (!p_pstat_props || !p_pstat_stats) g_pstat = 0;
@@ -3458,26 +3607,41 @@ static int nvmtl_spirv_ssbo_table(const void *spv, size_t n)
     return 0;
 }
 static _Atomic unsigned long long g_g1_refused;
+static _Atomic unsigned long long g_ag_cache_hit, g_ag_cache_miss, g_ag_cache_stored, g_ag_cache_bad;
 static NSData *nvmtl_address_shader_g0(const void *data, size_t len, uint32_t flags, uint32_t *info);
 static NSData *nvmtl_address_shader_g_uncached(const void *data, size_t len, uint32_t flags, uint32_t *info);
-static NSData *nvmtl_address_shader_g(const void *data, size_t len, uint32_t flags, uint32_t *info) {
-    static NSMutableDictionary *cache; static pthread_mutex_t lk = PTHREAD_MUTEX_INITIALIZER;
+
+/* In-process memo shared by every address-lowering caller, keyed by pass flags
+ * and raw SPIR-V.  It keeps a warm reconfiguration at the cost of two dictionary
+ * lookups instead of a lowering pass, and a nil result is memoized too. */
+static NSMutableDictionary *g_ag_memo;
+static pthread_mutex_t g_ag_memo_lk = PTHREAD_MUTEX_INITIALIZER;
+static int nvmtl_ag_memo_lookup(const void *data, size_t len, uint32_t flags, uint32_t *info, NSData **out) {
     NSMutableData *key = [NSMutableData dataWithBytes:&flags length:sizeof flags];
     [key appendBytes:data length:len];
-    pthread_mutex_lock(&lk);
-    NSArray *hit = cache[key];
-    pthread_mutex_unlock(&lk);
-    if (hit) {
-        if (info) memcpy(info, [hit[1] bytes], 4 * sizeof *info);
-        return hit[0] == (id)[NSNull null] ? nil : hit[0];
-    }
+    pthread_mutex_lock(&g_ag_memo_lk);
+    NSArray *hit = g_ag_memo[key];
+    pthread_mutex_unlock(&g_ag_memo_lk);
+    if (!hit) return 0;
+    if (info) memcpy(info, [hit[1] bytes], 4 * sizeof *info);
+    if (out) *out = hit[0] == (id)[NSNull null] ? nil : hit[0];
+    return 1;
+}
+static void nvmtl_ag_memo_store(const void *data, size_t len, uint32_t flags, const uint32_t info[4], NSData *d) {
+    NSMutableData *key = [NSMutableData dataWithBytes:&flags length:sizeof flags];
+    [key appendBytes:data length:len];
+    pthread_mutex_lock(&g_ag_memo_lk);
+    if (!g_ag_memo || g_ag_memo.count >= 4096) g_ag_memo = [NSMutableDictionary new];
+    g_ag_memo[key] = @[d ?: (id)[NSNull null], [NSData dataWithBytes:info length:4 * sizeof *info]];
+    pthread_mutex_unlock(&g_ag_memo_lk);
+}
+static NSData *nvmtl_address_shader_g(const void *data, size_t len, uint32_t flags, uint32_t *info) {
+    NSData *hit = nil;
+    if (nvmtl_ag_memo_lookup(data, len, flags, info, &hit)) return hit;
     uint32_t got[4] = {0};
     NSData *d = nvmtl_address_shader_g_uncached(data, len, flags, got);
     if (info) memcpy(info, got, sizeof got);
-    pthread_mutex_lock(&lk);
-    if (!cache || cache.count >= 4096) cache = [NSMutableDictionary new];
-    cache[key] = @[d ?: (id)[NSNull null], [NSData dataWithBytes:got length:sizeof got]];
-    pthread_mutex_unlock(&lk);
+    nvmtl_ag_memo_store(data, len, flags, got, d);
     return d;
 }
 static NSData *nvmtl_address_shader_g_uncached(const void *data, size_t len, uint32_t flags, uint32_t *info) {
@@ -3509,15 +3673,198 @@ static NSData *nvmtl_address_shader_g0(const void *data, size_t len, uint32_t fl
     if (info && !nvmtl_align_guard_on()) memset(info, 0, 4 * sizeof *info);
     NSData *result = nvmtl_safe_physical_shader(out, n); xlate_free(out, n); return result;
 }
+
+/* ---- Persistent align-guard (lowered) cache -------------------------------
+ *
+ * The dominant cold-boot cost is nvmtl_lower_buffer_addresses_ex over every
+ * render module.  Its result is deterministic for a given raw module, pass
+ * flags and translator build, so it is stored beside the SPIR-V stage cache as
+ * an NVC1 record (kind LOWERED: 16-byte align diagnostic header + final
+ * SPIR-V).  A hit costs one bounded file read, a SHA-256, the structural
+ * SPIR-V walk and the G1 check - no lowering call.  The render path stores the
+ * single combined result (pass 0, plus pass 1 when the module was built SAFE)
+ * under "ag_render_v1"; direct callers such as compute use "ag_g_v1" + flags.
+ */
+static int nvmtl_lower_cache_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("NVMTL_DISABLE_LOWER_CACHE");
+        on = !(e && e[0] == '1');
+        if (!on) nvlog("ag cache: DISABLED by NVMTL_DISABLE_LOWER_CACHE=1");
+    }
+    return on;
+}
+static int nvmtl_lower_cache_usable(void) {
+    return nvmtl_lower_cache_on() && nvmtl_xlate_ready() && xlate_lower != NULL;
+}
+static uint32_t nvmtl_lowered_env_bits(void) {
+    uint32_t b = 0;
+    if (nvmtl_table_ubo()) b |= NVMTL_LOWERED_ENV_UBO;
+    if (nvmtl_align_guard_on()) b |= NVMTL_LOWERED_ENV_ALIGN_GUARD;
+    if (xlate_lower_ex) b |= NVMTL_LOWERED_ENV_LOWER_EX;
+    if (nvmtl_xlate_ready()) b |= NVMTL_LOWERED_ENV_XLATE_READY;
+    return b;
+}
+static NSString *nvmtl_lowered_path(const char *domain, uint32_t flags, const void *data, size_t len) {
+    nvmtl_lowered_key_inputs in;
+    memset(&in, 0, sizeof in);
+    in.flags = flags;
+    in.env_bits = nvmtl_lowered_env_bits();
+    in.domain = domain;
+    in.xlate_tag = gXlateTag;
+    in.input = data;
+    in.input_len = len;
+    uint8_t key[CC_SHA256_DIGEST_LENGTH];
+    if (nvmtl_lowered_key(&in, key) != 0) return nil;
+    return nvmtl_lowcache_path("ag1", key, gXlateTag, "nvc1");
+}
+static void nvmtl_ag_cache_miss_note(const char *why, NSString *path) {
+    const unsigned long long k = atomic_fetch_add(&g_ag_cache_miss, 1) + 1;
+    if (k <= 8 || !(k & (k - 1)))
+        nvlog("ag cache: miss %s%s [%llu hit, %llu miss, %llu stored]", why ? why : "",
+              path ? path.lastPathComponent.UTF8String : "", g_ag_cache_hit, g_ag_cache_miss, g_ag_cache_stored);
+}
+static NSData *nvmtl_lowered_load(const char *domain, uint32_t flags, const void *data, size_t len, uint32_t info[4]) {
+    if (!nvmtl_lower_cache_usable()) return nil;
+    NSString *path = nvmtl_lowered_path(domain, flags, data, len);
+    if (!path) return nil;
+    const uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+    size_t rawlen = 0;
+    uint8_t *raw = nvmtl_cache_read_file(path.fileSystemRepresentation,
+                                         NVMTL_CACHE_LOWERED_MAX_BYTES + NVMTL_CACHE_HEADER_BYTES, &rawlen);
+    if (!raw) { nvmtl_ag_cache_miss_note("absent ", path); return nil; }
+    const uint8_t *payload = NULL; size_t payload_len = 0;
+    const int rc = nvmtl_cache_decode(raw, rawlen, NVMTL_CACHE_LOWERED_MAX_BYTES,
+                                      NVMTL_CACHE_KIND_LOWERED, &payload, &payload_len);
+    if (rc != NVMTL_CACHE_OK) {
+        free(raw);
+        const unsigned long long k = atomic_fetch_add(&g_ag_cache_bad, 1) + 1;
+        if (k <= 8 || !(k & (k - 1))) nvlog("ag cache: rejected %s: %s", path.lastPathComponent.UTF8String, nvmtl_cache_errstr(rc));
+        nvmtl_ag_cache_miss_note("rejected ", path);
+        return nil;
+    }
+    const uint8_t *spv = NULL; size_t spvn = 0; uint32_t got[4] = {0};
+    if (nvmtl_lowered_payload_decode(payload, payload_len, got, &spv, &spvn) != 0) {
+        free(raw);
+        const unsigned long long k = atomic_fetch_add(&g_ag_cache_bad, 1) + 1;
+        if (k <= 8 || !(k & (k - 1))) nvlog("ag cache: rejected %s: bad align header or not a whole SPIR-V module", path.lastPathComponent.UTF8String);
+        nvmtl_ag_cache_miss_note("rejected ", path);
+        return nil;
+    }
+    if (nvmtl_table_ubo() && nvmtl_spirv_ssbo_table(spv, spvn)) {
+        free(raw);
+        const unsigned long long k = atomic_fetch_add(&g_g1_refused, 1) + 1;
+        if (k <= 16 || !(k & (k - 1))) nvlog("G1: cached module still declares a STORAGE-buffer table at 640 while the table is Uniform - REFUSED (%llu so far; NVMTL_TABLE_SSBO=1 restores it)", k);
+        nvmtl_ag_cache_miss_note("G1 ", path);
+        return nil;
+    }
+    NSData *d = [NSData dataWithBytes:spv length:spvn];
+    free(raw);
+    if (!d.length) return nil;
+    if (info) memcpy(info, got, sizeof got);
+    nvmtl_cache_touch(path.fileSystemRepresentation);
+    const unsigned long long k = atomic_fetch_add(&g_ag_cache_hit, 1) + 1;
+    if (k <= 8 || !(k & (k - 1)))
+        nvlog("ag cache: HIT %s %s %lu B %.2f ms [%llu hit, %llu miss, %llu stored]", domain,
+              path.lastPathComponent.UTF8String, (unsigned long)spvn,
+              (clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - t0) / 1e6,
+              g_ag_cache_hit, g_ag_cache_miss, g_ag_cache_stored);
+    return d;
+}
+static void nvmtl_lowered_store(const char *domain, uint32_t flags, const void *data, size_t len,
+                                const uint32_t info[4], NSData *d) {
+    if (!d || !nvmtl_lower_cache_usable()) return;
+    if (d.length > NVMTL_CACHE_LOWERED_MAX_BYTES - NVMTL_LOWERED_HEADER_BYTES) {
+        static _Atomic unsigned said;
+        if (atomic_fetch_add(&said, 1) < 4)
+            nvlog("ag cache: NOT stored, %lu B over the %u B bound", (unsigned long)d.length,
+                  NVMTL_CACHE_LOWERED_MAX_BYTES - NVMTL_LOWERED_HEADER_BYTES);
+        return;
+    }
+    NSString *path = nvmtl_lowered_path(domain, flags, data, len);
+    if (!path) return;
+    const size_t need = NVMTL_LOWERED_HEADER_BYTES + d.length;
+    NSMutableData *payload = [NSMutableData dataWithLength:need];
+    if (!payload) return;
+    if (nvmtl_lowered_payload_encode(payload.mutableBytes, need, info, d.bytes, d.length) != 0) return;
+    if (!nvmtl_lowcache_store_blob(payload, path, NVMTL_CACHE_KIND_LOWERED)) return;
+    const unsigned long long k = atomic_fetch_add(&g_ag_cache_stored, 1) + 1;
+    if (k <= 8 || !(k & (k - 1)))
+        nvlog("ag cache: stored %s %s %lu B [%llu hit, %llu miss, %llu stored]", domain,
+              path.lastPathComponent.UTF8String, (unsigned long)d.length,
+              g_ag_cache_hit, g_ag_cache_miss, g_ag_cache_stored);
+}
+static void nvmtl_ag_note_safe(const uint32_t info[4]) {
+    if (!(info[0] || info[2])) return;
+    const unsigned long long k = atomic_fetch_add(&g_ag_render_safe, 1) + 1;
+    if (!(k & (k - 1))) nvlog("align guard: %llu render module(s) built SAFE - %u access(es) rested on a promised %u-byte alignment (bindings %#x%s)",
+                              k, info[3], info[1], info[0], info[2] ? ", untraceable" : "");
+}
+/* The combined render result is pass 0's lowered module, or pass 1's SAFE
+ * module when pass 0 reported a promised alignment.  It is memoized separately
+ * from nvmtl_address_shader_g so a disk hit needs no second lowering pass. */
+static NSMutableDictionary *g_ag_render_memo;
+static pthread_mutex_t g_ag_render_lk = PTHREAD_MUTEX_INITIALIZER;
+static int nvmtl_ag_render_lookup(const void *data, size_t len, uint32_t info[4], NSData **out) {
+    NSData *key = [NSData dataWithBytes:data length:len];
+    pthread_mutex_lock(&g_ag_render_lk);
+    NSArray *hit = g_ag_render_memo[key];
+    pthread_mutex_unlock(&g_ag_render_lk);
+    if (!hit) return 0;
+    if (info) memcpy(info, [hit[1] bytes], 4 * sizeof *info);
+    if (out) *out = hit[0] == (id)[NSNull null] ? nil : hit[0];
+    return 1;
+}
+static void nvmtl_ag_render_store(const void *data, size_t len, const uint32_t info[4], NSData *d) {
+    NSData *key = [NSData dataWithBytes:data length:len];
+    pthread_mutex_lock(&g_ag_render_lk);
+    if (!g_ag_render_memo || g_ag_render_memo.count >= 4096) g_ag_render_memo = [NSMutableDictionary new];
+    g_ag_render_memo[key] = @[d ?: (id)[NSNull null], [NSData dataWithBytes:info length:4 * sizeof *info]];
+    pthread_mutex_unlock(&g_ag_render_lk);
+}
 static NSData *nvmtl_address_shader(const void *data, size_t len) {
-    uint32_t info[4];
+    uint32_t info[4] = {0};
+    NSData *memo = nil;
+    if (nvmtl_ag_render_lookup(data, len, info, &memo)) {
+        nvmtl_ag_note_safe(info);
+        return memo;
+    }
+    if (nvmtl_lower_cache_usable()) {
+        NSData *hit = nvmtl_lowered_load("ag_render_v1", 0, data, len, info);
+        if (hit) {
+            nvmtl_ag_note_safe(info);
+            nvmtl_ag_render_store(data, len, info, hit);
+            return hit;
+        }
+    }
     NSData *d = nvmtl_address_shader_g(data, len, 0, info);
     if (d && (info[0] || info[2])) {
-        const unsigned long long k = atomic_fetch_add(&g_ag_render_safe, 1) + 1;
-        if (!(k & (k - 1))) nvlog("align guard: %llu render module(s) built SAFE - %u access(es) rested on a promised %u-byte alignment (bindings %#x%s)",
-                                  k, info[3], info[1], info[0], info[2] ? ", untraceable" : "");
+        nvmtl_ag_note_safe(info);
         d = nvmtl_address_shader_g(data, len, 1, NULL);
     }
+    if (d) nvmtl_lowered_store("ag_render_v1", 0, data, len, info, d);
+    nvmtl_ag_render_store(data, len, info, d);
+    return d;
+}
+/* Direct (flag-carrying) caller path, used by compute: same on-disk guarantee
+ * under "ag_g_v1" + flags. */
+static NSData *nvmtl_address_shader_g_persist(const void *data, size_t len, uint32_t flags, uint32_t *info) {
+    NSData *memo = nil; uint32_t got[4] = {0};
+    if (nvmtl_ag_memo_lookup(data, len, flags, got, &memo)) {
+        if (info) memcpy(info, got, sizeof got);
+        return memo;
+    }
+    if (nvmtl_lower_cache_usable()) {
+        NSData *hit = nvmtl_lowered_load("ag_g_v1", flags, data, len, got);
+        if (hit) {
+            if (info) memcpy(info, got, sizeof got);
+            nvmtl_ag_memo_store(data, len, flags, got, hit);
+            return hit;
+        }
+    }
+    NSData *d = nvmtl_address_shader_g(data, len, flags, got);
+    if (info) memcpy(info, got, sizeof got);
+    if (d) nvmtl_lowered_store("ag_g_v1", flags, data, len, got, d);
     return d;
 }
 int nvmtl_vk_pipeline_create_ex2(const void *vs, size_t vn, const void *fs, size_t fn, uint32_t vkfmt, uint32_t depthfmt, nvk_pipeline *out)
@@ -4288,7 +4635,7 @@ static int nvmtl_vk_pipeline_create_impl_lifetime_body(const void *vs, size_t vn
         VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS, VK_FALSE, VK_FALSE, { 0 }, { 0 }, 0.0f, 1.0f };
     VkGraphicsPipelineCreateInfo gp = { VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, NULL, 0, nstages, stages,
         &vi, &ia, td ? &tss : NULL, &vps, &rs, &ms, hasDepth ? &ds : NULL, &cb, &dsci, out->layout, out->rp, 0, VK_NULL_HANDLE, -1 };
-    NVMTL_PIPELINE_STAGE(nvmtl_opaque_CreateGraphicsPipelines(g_dev, VK_NULL_HANDLE, 1, &gp, NULL, &out->pipe), "vkCreateGraphicsPipelines");
+    NVMTL_PIPELINE_STAGE(nvmtl_opaque_CreateGraphicsPipelines(g_dev, g_vk_pipe_cache, 1, &gp, NULL, &out->pipe), "vkCreateGraphicsPipelines");
     if (tcm) pvkDestroyShaderModule(g_dev, tcm, NULL);
     if (tvm) pvkDestroyShaderModule(g_dev, tvm, NULL);
     pvkDestroyShaderModule(g_dev, fmod, NULL);
@@ -4367,11 +4714,11 @@ static int nvmtl_vk_compute_pipeline_create_g(const void *cs, size_t n, uint32_t
 static int nvmtl_vk_compute_pipeline_create_g_lifetime_body(const void *cs, size_t n, uint32_t flags, nvk_pipeline *out)
 {
     const void *const ag_src = cs; const size_t ag_srcn = n; uint32_t ag[4];
-    NSData *data = nvmtl_address_shader_g(cs, n, flags, ag); if (!data) return -1;
+    NSData *data = nvmtl_address_shader_g_persist(cs, n, flags, ag); if (!data) return -1;
     if (!(flags & 1) && ag[2]) {
         const unsigned long long k = atomic_fetch_add(&g_ag_untraceable, 1) + 1;
         if (!(k & (k - 1))) nvlog("align guard: %llu compute module(s) built SAFE - a promised access could not be traced to a binding", k);
-        data = nvmtl_address_shader_g(cs, n, 1, NULL); if (!data) return -1;
+        data = nvmtl_address_shader_g_persist(cs, n, 1, NULL); if (!data) return -1;
         ag[0] = 0;
     }
     cs = data.bytes; n = data.length;
@@ -4403,7 +4750,7 @@ static int nvmtl_vk_compute_pipeline_create_g_lifetime_body(const void *cs, size
     VkComputePipelineCreateInfo cpi = { VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, NULL, 0,
         { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_COMPUTE_BIT, mod, "main", NULL },
         out->layout, VK_NULL_HANDLE, -1 };
-    VKCK(nvmtl_opaque_CreateComputePipelines(g_dev, VK_NULL_HANDLE, 1, &cpi, NULL, &out->pipe), "vkCreateComputePipelines");
+    VKCK(nvmtl_opaque_CreateComputePipelines(g_dev, g_vk_pipe_cache, 1, &cpi, NULL, &out->pipe), "vkCreateComputePipelines");
     out->mod = mod;
     return 0;
 }
@@ -4475,7 +4822,8 @@ static VkPipeline nvmtl_compute_variant(nvk_pipeline *p, const uint32_t l[3])
         VkComputePipelineCreateInfo cpi = { VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, NULL, 0,
             { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_COMPUTE_BIT, (VkShaderModule)p->mod, "main", &si },
             (VkPipelineLayout)p->layout, VK_NULL_HANDLE, -1 };
-        VkResult r = pvkCreateComputePipelines(g_dev, VK_NULL_HANDLE, 1, &cpi, NULL, &found);
+        VkResult r = pvkCreateComputePipelines(g_dev, g_vk_pipe_cache, 1, &cpi, NULL, &found);
+        if (r == VK_SUCCESS) nvmtl_pipe_cache_note_pipeline();
         if (r != VK_SUCCESS) {
             if (found) pvkDestroyPipeline(g_dev, found, NULL);
             nvlog("vk: compute variant %ux%ux%u -> %d — this dispatch is SKIPPED", l[0], l[1], l[2], r); found = VK_NULL_HANDLE;
@@ -7198,7 +7546,8 @@ static int nvmtl_visibility_sum_init(void)
         VkComputePipelineCreateInfo pi = { VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, NULL, 0,
                                           stage, layout, VK_NULL_HANDLE, -1 };
         VkPipeline pipeline = VK_NULL_HANDLE;
-        if (pvkCreateComputePipelines(g_dev, VK_NULL_HANDLE, 1, &pi, NULL, &pipeline) == VK_SUCCESS) {
+        if (pvkCreateComputePipelines(g_dev, g_vk_pipe_cache, 1, &pi, NULL, &pipeline) == VK_SUCCESS) {
+            nvmtl_pipe_cache_note_pipeline();
             g_visibility_sum_layout = layout; g_visibility_sum_pipeline = pipeline; rc = 0;
         } else {
             if (pipeline) pvkDestroyPipeline(g_dev, pipeline, NULL);
