@@ -30,6 +30,7 @@ TESTS = $(TEST_BIN_DIR)/test_rdna3_discovery_uma \
         $(TEST_BIN_DIR)/test_build34_dcn_page_layout \
         $(TEST_BIN_DIR)/test_build34_dcn_flip_readback \
         $(TEST_BIN_DIR)/test_nmplugin_video_decode_gate \
+        $(TEST_BIN_DIR)/test_nmplugin_packed_yuv422 \
         $(TEST_BIN_DIR)/test_nmplugin_cache_integrity \
         $(TEST_BIN_DIR)/test_nmplugin_app_profile \
         $(TEST_BIN_DIR)/test_nmplugin_desc_array \
@@ -139,6 +140,12 @@ $(TEST_BIN_DIR)/test_r3n_abi: src/uapi/r3n_user_client.cpp src/winsys/radv_r3n_w
 $(TEST_BIN_DIR)/test_nmplugin_video_decode_gate: tests/test_nmplugin_video_decode_gate.c src/nmplugin/nvmtl_video_decode_gate.h | $(TEST_BIN_DIR)
 	$(CC) -std=c11 -Wall -Wextra -Werror -O2 $< -o $@
 
+# CPU-only packed YCbCr 4:2:2 fixtures: colour bars, chroma order, frames and
+# IOSurface offsets. Never creates a Vulkan or Metal device.
+$(TEST_BIN_DIR)/test_nmplugin_packed_yuv422: tests/test_nmplugin_packed_yuv422.c src/nmplugin/nvmtl_packed_yuv422.h | $(TEST_BIN_DIR)
+	$(CC) -std=c11 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined -fno-sanitize-recover=all \
+		-Isrc/nmplugin $< -o $@
+
 $(TEST_BIN_DIR)/test_nmplugin_cache_integrity: tests/test_nmplugin_cache_integrity.c \
         src/nmplugin/nvmtl_cache_rec.h src/nmplugin/nvmtl_cache_version.h | $(TEST_BIN_DIR)
 	$(CC) -std=gnu11 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined \
@@ -192,6 +199,7 @@ test: $(TESTS)
 	python3 -B tests/test_nmplugin_ws_mark_once.py
 	python3 -B tests/test_nmplugin_device_loss.py
 	python3 -B tests/test_nmplugin_multisample_copy_guard.py
+	python3 -B tests/test_nmplugin_packed_yuv422.py
 	python3 -B tests/test_nmplugin_upload_ring.py
 	python3 -B tests/test_nmplugin_cache_wiring.py
 	python3 -B tests/test_nmplugin_app_profile_wiring.py
@@ -473,9 +481,14 @@ $(TEST_BIN_DIR)/test_nmplugin_sampler_key: tests/test_nmplugin_sampler_key.m src
 		-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer \
 		tests/test_nmplugin_sampler_key.m -framework Foundation -o $@
 
-.PHONY: test-nmplugin-sampler-key test-nmplugin-surface-key test-nmplugin-descriptor-mask test-nmplugin-refresh-surface-publish
+.PHONY: test-nmplugin-sampler-key test-nmplugin-surface-key test-nmplugin-descriptor-mask test-nmplugin-refresh-surface-publish test-nmplugin-packed-yuv422
 test-nmplugin-sampler-key: $(TEST_BIN_DIR)/test_nmplugin_sampler_key
 	./$(TEST_BIN_DIR)/test_nmplugin_sampler_key
+
+# CPU-only packed YCbCr 4:2:2 contract, production mapping audit and fixtures.
+# Never creates a Vulkan or Metal device.
+test-nmplugin-packed-yuv422:
+	python3 -B tests/test_nmplugin_packed_yuv422.py
 
 $(TEST_BIN_DIR)/test_nmplugin_desc_array: tests/test_nmplugin_desc_array.c src/nmplugin/nvmtl_spirv_desc.h Makefile | $(TEST_BIN_DIR)
 	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g \
