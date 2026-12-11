@@ -24,6 +24,11 @@ corresponding source (the `translator/` directory of NullMoth's driver, https://
 is attached to every nullarc release as `nvmtl-translator-source.tar.gz`. You may replace the library with your own
 build: the plugin loads it with `dlopen` and calls its exported C functions only.
 
+[`tools/item35-air-imageblock/0001-imageblock-per-lane-coordinate-scale.patch`](tools/item35-air-imageblock)
+applies to that source and remains under the same LGPL-3.0-or-later terms. The
+synthetic fixture, Vulkan harness and translation script in that directory are
+original nullarc code under MIT.
+
 ## LLVM and zstd — `NVMTLDriver.bundle/Contents/MacOS/air-runtime/`
 
 `libLLVM.dylib`: Apache License 2.0 with LLVM Exceptions; `libzstd.1.dylib`: BSD-3-Clause (or GPL-2.0). Their license
