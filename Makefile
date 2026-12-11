@@ -199,6 +199,7 @@ test: $(TESTS)
 	python3 -B tests/test_nmplugin_ws_mark_once.py
 	python3 -B tests/test_nmplugin_device_loss.py
 	python3 -B tests/test_nmplugin_multisample_copy_guard.py
+	python3 -B tests/test_nmplugin_metal_capabilities.py
 	python3 -B tests/test_nmplugin_packed_yuv422.py
 	python3 -B tests/test_nmplugin_upload_ring.py
 	python3 -B tests/test_nmplugin_cache_wiring.py
@@ -482,7 +483,7 @@ $(TEST_BIN_DIR)/test_nmplugin_sampler_key: tests/test_nmplugin_sampler_key.m src
 		-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer \
 		tests/test_nmplugin_sampler_key.m -framework Foundation -o $@
 
-.PHONY: test-nmplugin-sampler-key test-nmplugin-surface-key test-nmplugin-descriptor-mask test-nmplugin-refresh-surface-publish test-nmplugin-packed-yuv422
+.PHONY: test-nmplugin-sampler-key test-nmplugin-surface-key test-nmplugin-descriptor-mask test-nmplugin-refresh-surface-publish test-nmplugin-metal-capabilities test-nmplugin-packed-yuv422
 test-nmplugin-sampler-key: $(TEST_BIN_DIR)/test_nmplugin_sampler_key
 	./$(TEST_BIN_DIR)/test_nmplugin_sampler_key
 
@@ -508,6 +509,11 @@ test-nmplugin-descriptor-mask:
 
 test-nmplugin-refresh-surface-publish:
 	python3 -B tests/test_nmplugin_refresh_surface_publish.py
+
+# CPU-only conservative capability contract and RADV query-path checks.
+# Never creates a Vulkan or Metal device.
+test-nmplugin-metal-capabilities:
+	python3 -B tests/test_nmplugin_metal_capabilities.py
 
 .PHONY: test-nmplugin-video-decode
 test-nmplugin-video-decode: $(TEST_BIN_DIR)/test_nmplugin_video_decode_gate
