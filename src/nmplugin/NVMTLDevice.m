@@ -21,7 +21,9 @@
 #include <stdatomic.h>
 #include <time.h>
 #include "nvmtl_sample_positions.h"
+#include "nvmtl_capability_contract.h"
 #include "nvmtl_video_decode_gate.h"
+#include "nvmtl_wave_size.h"
 #include "nvmtl_log_failure.h"
 #include <sys/sysctl.h>
 #ifndef NVMTL_RELEASE
@@ -40,6 +42,7 @@ static inline FILE *nvmtl_rel_fopen(const char *p, const char *m) { return nvmtl
 #define fopen(p, m) nvmtl_rel_fopen(p, m)
 #endif
 int nvmtl_vk_init(void);
+int nvmtl_vk_capability_snapshot(nvmtl_capability_snapshot *out);
 void nvmtl_gl_caps_enable(void);
 uint16_t nvmtl_vk_set_accelerator(mach_port_t accelerator);
 uint16_t nvmtl_vk_vendor(void);
@@ -599,7 +602,7 @@ static void nvmtl_install_hw_resource_pools(id dev)
     {   /* one GPU per process: the plugin runs a single Vulkan device, so a second Metal device on another vendor's
            accelerator (a PC with an NVIDIA card and an AMD or Intel GPU) is refused rather than given the wrong GPU */
         uint16_t mine = nvmtl_vk_set_accelerator(port), live = nvmtl_vk_vendor();
-        if (mine && mine != live) { nvlog("  accelerator vendor %04x, but this process runs Metal on %04x: no second device", mine, live); return nil; }
+        if (!mine || mine != live) { nvlog("  accelerator vendor %04x, but this process runs Metal on %04x: no second device", mine, live); return nil; }
         nvlog("  GPU vendor %04x (%s)", live, live == 0x1002 ? "AMD, RADV" : live == 0x8086 ? "Intel, ANV" : "NVIDIA, NVK");
     }
     if (!nvmtl_process_is_allowed()) { nvlog("  not allow-listed: no device for %s", getprogname()); return nil; }
@@ -1437,10 +1440,26 @@ static void nvmtl_stitch_dump(const char *what, NSString *dag, NSArray *fns, id 
 // Apple's neural-network kernels (Espresso's convolutions, MPSNeuralNetwork) hang this GPU within seconds of starting:
 // XProtect's remediators and Photos' analysis ran them in the background and took WindowServer down with them
 // (2026-10-21, 2026-10-22). Their libraries are refused here, so those frameworks run the networks on the CPU.
-// NVMTL_ALLOW_NN=1 lets them through, for debugging the hang.
+// NVMTL_ALLOW_NN lets them through for the processes it names: "1" for every process, or a comma-separated list of
+// process names ("Preview,qlmanage,QuickLookUIService") for a process whose name is exactly one of them.
+// NVMTL_NN_PROBE=1 lets them through for ONE process only: the nnprobe diagnostic tool (tools/mtlprobe/nnprobe.m),
+// which dispatches a single kernel into buffers it allocated itself, with a bounded wait. Both conditions must hold -
+// the variable, and that this process is nnprobe - so the variable set in the environment of Preview, qlmanage or
+// any other program changes nothing for it.
+// HARD SAFETY INTERLOCK (nvmtl_nn_allow_process, nvmtl_wave_size.h): on AMD every NN kernel must be wave32, because
+// a wave64 NN kernel hangs RDNA3 within seconds and takes WindowServer down. Neither knob is honoured on AMD unless
+// NVMTL_COMPUTE_WAVE_SIZE=32 is set as well. The decision is pure logic and unit-tested under ASan/UBSan.
 static BOOL nvmtl_nn_library(NSString *path) {
     static int allow = -1;
-    if (allow < 0) { const char *e = getenv("NVMTL_ALLOW_NN"); allow = e && e[0] == '1'; }
+    if (allow < 0) {
+        int refused_no_w32 = 0;
+        allow = nvmtl_nn_allow_process(getenv("NVMTL_ALLOW_NN"), getenv("NVMTL_NN_PROBE"), getenv("NVMTL_COMPUTE_WAVE_SIZE"),
+                                       getprogname(), nvmtl_vk_vendor() == 0x1002, &refused_no_w32);
+        if (refused_no_w32)
+            nvlog("library: %s refused - NVMTL_ALLOW_NN/NVMTL_NN_PROBE ignored on AMD without NVMTL_COMPUTE_WAVE_SIZE=32 (Wave64 hangs RDNA3)", getprogname());
+        else if (allow)
+            nvlog("library: neural-network libraries allowed in %s (wave32 interlock active)", getprogname());
+    }
     if (allow || !path) return NO;
     if (![path containsString:@"/Espresso.framework/"] && ![path containsString:@"/MPSNeuralNetwork.framework/"]) return NO;
     static int said; if (!said++) nvlog("library: %s refused - neural-network kernels hang this GPU, the framework runs them on the CPU", path.UTF8String);
@@ -1589,6 +1608,20 @@ void nvmtl_gl_tag_reflection(id refl, MTLRenderPipelineDescriptor *d);
     // descriptor it passed here, so every blit missed and built a new pipeline.
     d = [d copy];
     d = nvmtl_gl_rewrite_descriptor(d, err); if (!d) return nil;
+    /* Vertex amplification: the render encoder does not implement
+     * setVertexAmplificationCount:viewMappings:, so the device answers
+     * supportsVertexAmplificationCount: NO for every count but 1 (the
+     * identity path). Refuse a descriptor asking for more here with a
+     * readable error instead of silently building the single-view pipeline
+     * that would draw once and misrender. */
+    {
+        NSUInteger vac = [d respondsToSelector:@selector(maxVertexAmplificationCount)] ? d.maxVertexAmplificationCount : 1;
+        if (vac > 1)
+            return nvmtl_fail(err, [NSString stringWithFormat:
+                @"pipeline: REFUSED - maxVertexAmplificationCount %lu is not supported: the render encoder does not carry "
+                "setVertexAmplificationCount:viewMappings: view mappings (supportsVertexAmplificationCount: answers NO for %lu)",
+                (unsigned long)vac, (unsigned long)vac]);
+    }
     if (nvmtl_vk_init()) return nvmtl_fail(err, @"pipeline: Vulkan is not up in this process");
     id<MTLFunction> vfn = d.vertexFunction, ffn = d.fragmentFunction;
     if (!vfn) return nvmtl_fail(err, @"pipeline: descriptor is missing a vertex function");
@@ -2050,7 +2083,40 @@ static void nvmtl_log_compute_descriptor(MTLComputePipelineDescriptor *d) {
     if (!s.accelerationStructureSize) { MTLSizeAndAlign r = { 0, 256 }; return r; }
     return [self heapAccelerationStructureSizeAndAlignWithSize:s.accelerationStructureSize];
 }
-- (BOOL)supportsBCTextureCompression { return YES; }
+- (BOOL)supportsBCTextureCompression {
+    nvmtl_capability_snapshot caps;
+    if (nvmtl_vk_capability_snapshot(&caps)) {
+        static int said; if (!said++) nvlog("supportsBCTextureCompression: the RADV capability snapshot is unavailable - answering NO (UNKNOWN)");
+        return NO;
+    }
+    return nvmtl_cap_supports_bc_texture_compression(&caps) ? YES : NO;
+}
+- (BOOL)supports32BitFloatFiltering {
+    nvmtl_capability_snapshot caps;
+    if (nvmtl_vk_capability_snapshot(&caps)) {
+        static int said; if (!said++) nvlog("supports32BitFloatFiltering: the RADV capability snapshot is unavailable - answering NO (UNKNOWN)");
+        return NO;
+    }
+    return nvmtl_cap_supports_32bit_float_filtering(&caps) ? YES : NO;
+}
+- (BOOL)supports32BitMSAA {
+    nvmtl_capability_snapshot caps;
+    if (nvmtl_vk_capability_snapshot(&caps)) {
+        static int said; if (!said++) nvlog("supports32BitMSAA: the RADV capability snapshot is unavailable - answering NO (UNKNOWN)");
+        return NO;
+    }
+    return nvmtl_cap_supports_32bit_msaa(&caps) ? YES : NO;
+}
+- (BOOL)supportsVertexAmplificationCount:(NSUInteger)count {
+    nvmtl_capability_snapshot caps;
+    if (nvmtl_vk_capability_snapshot(&caps)) {
+        /* Count 1 is the identity path and needs no amplification state. */
+        if (count == 1) return YES;
+        static int said; if (!said++) nvlog("supportsVertexAmplificationCount:%lu: the RADV capability snapshot is unavailable - answering NO (UNKNOWN)", (unsigned long)count);
+        return NO;
+    }
+    return nvmtl_cap_supports_vertex_amplification_count(&caps, (uint32_t)count) ? YES : NO;
+}
 - (BOOL)supportsInt64 { return YES; }
 - (BOOL)isQuadDataSharingSupported { return YES; }
 - (BOOL)supportsCounterSampling:(MTLCounterSamplingPoint)p {
@@ -2179,10 +2245,12 @@ static void nvmtl_log_compute_descriptor(MTLComputePipelineDescriptor *d) {
 - (uint64_t)dedicatedMemorySize { return nvmtl_vk_vram_bytes(); }
 
 - (BOOL)nvmtlSampleCountOK:(NSUInteger)n {
-    if (n == 0 || (n & (n - 1)) != 0 || n > 64) return NO;
-    uint32_t col = 0, dep = 0; nvmtl_vk_pubcaps(&col, &dep, NULL, NULL);
-    if (!col) { static int said; if (!said++) nvlog("supportsTextureSampleCount:%lu: NVK reported no sample-count mask (Vulkan down) - answering NO (UNKNOWN)", (unsigned long)n); return NO; }
-    return ((col & dep) & (uint32_t)n) != 0;
+    nvmtl_capability_snapshot caps;
+    if (nvmtl_vk_capability_snapshot(&caps)) {
+        static int said; if (!said++) nvlog("supportsTextureSampleCount:%lu: the RADV capability snapshot is unavailable - answering NO (UNKNOWN)", (unsigned long)n);
+        return NO;
+    }
+    return nvmtl_cap_supports_texture_sample_count(&caps, (uint32_t)n) ? YES : NO;
 }
 - (BOOL)supportsTextureSampleCount:(NSUInteger)n { return [self nvmtlSampleCountOK:n]; }
 - (BOOL)supportsSampleCount:(NSUInteger)n { return [self nvmtlSampleCountOK:n]; }

@@ -1,0 +1,195 @@
+{
+  "schema_version": 1,
+  "status": "offline-candidate-not-executed",
+  "hardware_accepted": false,
+  "executed": false,
+  "device_target": "AMD Radeon 780M (gfx1103), macOS 26.7.2",
+  "source": "docs/ITEM33-METAL-CAPABILITIES.md",
+  "probe": "tools/mtlprobe/capprobe.m --live",
+  "note": [
+    "These are the readback contracts a live 780M run must satisfy before any",
+    "capability may be called hardware-accepted. The probe creates its own",
+    "device inside its own process; it never installs or activates the driver.",
+    "This file is a design fixture. Running it is a separate, owner-approved step."
+  ],
+  "checks": [
+    {
+      "id": "msaa-4x-rgba8-clear-resolve",
+      "capability": "supportsTextureSampleCount:4",
+      "api_contract": "nvmtl_cap_supports_texture_sample_count(snapshot, 4) == 1",
+      "pipeline": {
+        "color_format": "MTLPixelFormatRGBA8Unorm",
+        "sample_count": 4,
+        "resolve_format": "MTLPixelFormatRGBA8Unorm",
+        "load_action": "clear",
+        "clear_color": [1.0, 0.0, 0.0, 1.0],
+        "store_action": "multisample-resolve"
+      },
+      "readback": {
+        "storage": "shared buffer copied from the resolve texture",
+        "width": 4,
+        "height": 4,
+        "bytes": [255, 0, 0, 255]
+      }
+    },
+    {
+      "id": "float32-linear-filter-midpoint",
+      "capability": "supports32BitFloatFiltering",
+      "api_contract": "nvmtl_cap_supports_32bit_float_filtering(snapshot) == 1",
+      "pipeline": {
+        "texture_format": "MTLPixelFormatR32Float",
+        "width": 2,
+        "height": 1,
+        "texels": [0.0, 1.0],
+        "sampler": {"min_filter": "linear", "mag_filter": "linear", "normalized": true},
+        "sample_uv": [0.5, 0.5]
+      },
+      "readback": {
+        "type": "float32",
+        "expected": 0.5,
+        "tolerance": 0.0005
+      }
+    },
+    {
+      "id": "msaa-4x-rgba32float-resolve",
+      "capability": "supports32BitMSAA",
+      "api_contract": "nvmtl_cap_supports_32bit_msaa(snapshot) == 1",
+      "pipeline": {
+        "color_format": "MTLPixelFormatRGBA32Float",
+        "sample_count": 4,
+        "resolve_format": "MTLPixelFormatRGBA32Float",
+        "load_action": "clear",
+        "clear_color": [0.25, 0.5, 0.75, 1.0],
+        "store_action": "multisample-resolve"
+      },
+      "readback": {
+        "type": "float32x4",
+        "expected": [0.25, 0.5, 0.75, 1.0],
+        "tolerance": 0.0001
+      }
+    },
+    {
+      "id": "msaa-4x-r32uint-allocation",
+      "capability": "supports32BitMSAA",
+      "api_contract": "the 32-bit integer half of nvmtl_cap_supports_32bit_msaa(snapshot)",
+      "pipeline": {
+        "color_format": "MTLPixelFormatR32Uint",
+        "sample_count": 4,
+        "texture_type": "MTLTextureType2DMultisample",
+        "width": 4,
+        "height": 4
+      },
+      "readback": {
+        "type": "texture_created",
+        "expected": true
+      }
+    },
+    {
+      "id": "bc1-constant-red-sample",
+      "capability": "supportsBCTextureCompression",
+      "api_contract": "nvmtl_cap_supports_bc_texture_compression(snapshot) == 1",
+      "pipeline": {
+        "texture_format": "MTLPixelFormatBC1_RGBA",
+        "width": 4,
+        "height": 4,
+        "compressed_bytes": [0, 248, 0, 0, 0, 0, 0, 0],
+        "sampler": {"min_filter": "nearest", "mag_filter": "nearest"}
+      },
+      "readback": {
+        "type": "rgba8",
+        "expected": [255, 0, 0, 255]
+      }
+    },
+    {
+      "id": "msaa-16x-refused",
+      "capability": "supportsTextureSampleCount:16",
+      "api_contract": "nvmtl_cap_supports_texture_sample_count(snapshot, 16) == 0 even when RADV reports VK_SAMPLE_COUNT_16_BIT; the plugin carries only 2, 4 and 8",
+      "pipeline": {
+        "color_format": "MTLPixelFormatRGBA8Unorm",
+        "sample_count": 16
+      },
+      "readback": {
+        "type": "texture_created",
+        "expected": false
+      }
+    },
+    {
+      "id": "vertex-amplification-count-2-two-slices",
+      "capability": "supportsVertexAmplificationCount:2",
+      "api_contract": "nvmtl_cap_supports_vertex_amplification_count(snapshot, 2) == 1 only when the encoder implements setVertexAmplificationCount:viewMappings: and RADV reports multiview",
+      "expected_api": false,
+      "blocked_on": "The render encoder forwards setVertexAmplificationCount:viewMappings: as a no-op; the driver does not carry the view mappings, so it must answer NO.",
+      "pipeline": {
+        "color_format": "MTLPixelFormatRGBA8Unorm",
+        "texture_type": "MTLTextureType2DArray",
+        "array_length": 2,
+        "amplification_count": 2,
+        "view_mappings": [
+          {"render_target_array_index_offset": 0},
+          {"render_target_array_index_offset": 1}
+        ]
+      },
+      "readback": {
+        "slice_0_rgba8": [255, 0, 0, 255],
+        "slice_1_rgba8": [0, 255, 0, 255]
+      }
+    },
+    {
+      "id": "vertex-amplification-count-1-identity",
+      "capability": "supportsVertexAmplificationCount:1",
+      "api_contract": "nvmtl_cap_supports_vertex_amplification_count(snapshot, 1) == 1 unconditionally: count 1 is the identity path and needs no amplification state",
+      "expected_api": true,
+      "pipeline": {
+        "color_format": "MTLPixelFormatRGBA8Unorm",
+        "texture_type": "MTLTextureType2DArray",
+        "array_length": 2,
+        "amplification_count": 1,
+        "target_preclear": {
+          "render_target_array_length": 2,
+          "load_action": "clear",
+          "clear_color": [1.0, 0.0, 0.0, 1.0],
+          "store_action": "store"
+        },
+        "draw": {
+          "render_target_array_length": 2,
+          "load_action": "load",
+          "clear_color": [0.0, 1.0, 0.0, 1.0],
+          "store_action": "store"
+        }
+      },
+      "readback": {
+        "slice_0_rgba8": [0, 255, 0, 255],
+        "slice_1_rgba8": [255, 0, 0, 255],
+        "note": "The layered preclear clears BOTH slices to red (renderTargetArrayLength 2), then the count-1 draw loads the pass and reaches slice 0 only. A clear-load draw pass would clear both layers green and hide a slice-1 leak."
+      }
+    },
+    {
+      "id": "vertex-amplification-count-2-pipeline-refused",
+      "capability": "supportsVertexAmplificationCount:2",
+      "api_contract": "pipeline creation must fail when maxVertexAmplificationCount > 1 and the encoder does not carry view mappings; the error names the amplification refusal",
+      "expected_api": false,
+      "pipeline": {
+        "color_format": "MTLPixelFormatRGBA8Unorm",
+        "amplification_count": 2
+      },
+      "readback": {
+        "type": "pipeline_created",
+        "expected": false,
+        "error_contains": ["Amplification", "REFUSED"],
+        "note": "Probes the builder directly, independently of the selector: a descriptor asking for an unsupported count must fail with a readable pipeline error instead of silently building the single-view pipeline."
+      }
+    }
+  ],
+  "live_checks_remaining": [
+    "Run tools/mtlprobe/capprobe.m --api on the live 780M and record every selector answer.",
+    "Run capprobe --live: 4x RGBA8 clear+resolve must read back 255,0,0,255.",
+    "Run capprobe --live: linear filtering of R32Float must read back 0.5 within 0.0005.",
+    "Run capprobe --live: 4x RGBA32Float clear+resolve must read back 0.25,0.5,0.75,1.0.",
+    "Run capprobe --live: 4x R32Uint allocation must succeed when supports32BitMSAA is YES.",
+    "Run capprobe --live: BC1 constant-red sampling must read back 255,0,0,255 when BC is YES.",
+    "Confirm supportsTextureSampleCount:16 answers NO on a 780M whose RADV mask advertises 16x.",
+    "Run capprobe --live: a count-1 amplification pipeline must build and draw slice 0 only.",
+    "Run capprobe --live: a count-2 amplification pipeline must be refused with the readable amplification error.",
+    "Vertex amplification count 2 rendering has no live check yet: the encoder path must be implemented first."
+  ]
+}

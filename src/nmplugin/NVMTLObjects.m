@@ -9,6 +9,7 @@
 #import <Metal/Metal.h>
 
 void nvlog(const char *fmt, ...);
+static int nvmtl_phoenix_color_gtt(uint32_t format, uint32_t type);
 
 #import "NVMTLObjects.h"
 #import "nvmtl_sampler_key.h"
@@ -976,11 +977,25 @@ static BOOL nvmtl_function_writes_texture(NVMTLFunction *fn, NSUInteger index) {
     NSArray *bindings = fn ? nvmtl_function_reflection(fn)[@"bindings"] : nil;
     if (![bindings isKindOfClass:[NSArray class]]) return NO;
     for (NSDictionary *b in bindings) {
-        if (![b isKindOfClass:[NSDictionary class]] || [b[@"metal_index"] unsignedLongValue] != index) continue;
+        if (![b isKindOfClass:[NSDictionary class]]) continue;
         NSString *kind = b[@"kind"], *access = b[@"access"];
         if (![kind isKindOfClass:[NSString class]] || [kind hasPrefix:@"Embedded"] || [kind isEqualToString:@"Buffer"] || [kind isEqualToString:@"Sampler"]
             || [kind isEqualToString:@"StaticSampler"]) continue;
-        if ([kind isEqualToString:@"StorageImage"] || ([access isKindOfClass:[NSString class]] && ([access isEqualToString:@"Storage"] || [access isEqualToString:@"ReadWrite"] || [access isEqualToString:@"WriteOnly"]))) return YES;
+        // A TextureArray is an MPSImageBatch-style descriptor array: it covers
+        // [metal_index, metal_index + descriptor.count), not just its base
+        // index. StorageImageArray is its writable sibling. Scalar bindings
+        // keep the exact-index match.
+        const BOOL array = [kind isEqualToString:@"TextureArray"] || [kind isEqualToString:@"StorageImageArray"];
+        const NSUInteger base = [b[@"metal_index"] unsignedLongValue];
+        if (array) {
+            id desc = b[@"descriptor"];
+            const NSUInteger count = [desc isKindOfClass:[NSDictionary class]] && [desc[@"count"] isKindOfClass:[NSNumber class]]
+                                   ? [desc[@"count"] unsignedLongValue] : 0;
+            if (count) { if (index < base || index - base >= count) continue; }
+            else if (index < base || index >= 128) continue;   /* one texture band, no count in the reflection */
+        } else if (base != index) continue;
+        if ([kind isEqualToString:@"StorageImage"] || [kind isEqualToString:@"StorageImageArray"]
+            || ([access isKindOfClass:[NSString class]] && ([access isEqualToString:@"Storage"] || [access isEqualToString:@"ReadWrite"] || [access isEqualToString:@"WriteOnly"]))) return YES;
     }
     return NO;
 }
@@ -3963,6 +3978,8 @@ void nvmtl_heap_back(NVMTLHeap *h, NSUInteger size, int shared) {
     if (nvmtl_depthfmt_public(d.pixelFormat, &dvk, &dasp) == 0 || nvmtl_pixfmt_public(d.pixelFormat, &vkf, &bpp, &a8)) return nil;
     const uint32_t w = (uint32_t)d.width, hh = (uint32_t)d.height, mips = (uint32_t)(d.mipmapLevelCount ? d.mipmapLevelCount : 1);
     const uint32_t type = (uint32_t)d.textureType, layers = nvmtl_vk_layers_for_desc(type, (uint32_t)d.arrayLength, (uint32_t)d.depth);
+    // Automatic heaps can use a standalone image when their backing would bypass the Phoenix workaround.
+    if (nvmtl_phoenix_color_gtt(vkf, type)) return nil;
     const int wantStex = (d.usage & MTLTextureUsageShaderWrite) != 0;
     const uint32_t key[12] = { 1, w, hh, vkf, bpp, (uint32_t)a8, mips, (uint32_t)wantStex, type, layers, 0, 0 };
     NVMTLTexture *t = [NVMTLTexture new];
@@ -5013,7 +5030,38 @@ destinationBytesPerImage:(NSUInteger)img options:(MTLBlitOption)opt {
 - (void)nvmtlReleaseCapacity {
     if (__atomic_exchange_n(&_capacityHeld, NO, __ATOMIC_ACQ_REL)) dispatch_semaphore_signal(_queue->_capacity);
 }
-- (void)nvmtlRecordEncodingError:(NSError *)error { if (!_cbError) _cbError = error; }
+- (void)nvmtlRecordEncodingError:(NSError *)error {
+    if (!error) return;
+    [_completionCondition lock];
+    BOOL first = _cbError == nil;
+    [_completionCondition unlock];
+    if (!first) return;
+    // A fault that loses this serialization point (another fault recorded first, or completion already
+    // happened) must not publish its NSError over the retained cause.
+    if (![self nvmtlNoteFault:NVMTL_CB_FAULT_ENCODING vkResult:0 detail:error.localizedDescription]) return;
+    [_completionCondition lock];
+    if (!_cbError) _cbError = error;
+    [_completionCondition unlock];
+}
+- (BOOL)nvmtlNoteFault:(int)fault vkResult:(int)vk_result detail:(NSString *)detail {
+    if (!nvmtl_cb_note_fault(&_fault, fault, vk_result, detail.UTF8String)) return NO;
+    char cause[320];
+    nvmtl_cb_cause(&_fault, cause, sizeof cause);
+    nvlog("vk: command buffer %p%s first failure: %s", (__bridge void *)self,
+          _label.length ? [NSString stringWithFormat:@" (%@)", _label].UTF8String : "", cause);
+    return YES;
+}
+- (NSError *)nvmtlErrorFromFirstFault {
+    char cause[320];
+    nvmtl_cb_cause(&_fault, cause, sizeof cause);
+    NSDictionary *info = @{ NSLocalizedDescriptionKey: [NSString stringWithUTF8String:cause],
+                            NSLocalizedFailureReasonErrorKey: [NSString stringWithUTF8String:cause] };
+    return [NSError errorWithDomain:MTLCommandBufferErrorDomain code:nvmtl_cb_metal_code(&_fault) userInfo:info];
+}
+- (NSError *)nvmtlErrorForFault:(int)fault vkResult:(int)vk_result detail:(NSString *)detail {
+    (void)[self nvmtlNoteFault:fault vkResult:vk_result detail:detail];
+    return [self nvmtlErrorFromFirstFault];
+}
 - (void)setProtectionOptions:(unsigned long long)o { if (o) { static int said; if (!said++) nvlog("setProtectionOptions: 0x%llx asked - no protected-content path; protectionOptions stays 0 (said once)", o); } }
 - (unsigned long long)globalTraceObjectID { return nvmtl_global_trace_id(self); }
 - (BOOL)retainedReferences { return YES; }
@@ -5022,6 +5070,7 @@ destinationBytesPerImage:(NSUInteger)img options:(MTLBlitOption)opt {
 - (unsigned long long)protectionOptions { return 0; }
 - (instancetype)init {
     if ((self = [super init])) {
+        nvmtl_cb_state_init(&_fault);
         _completionCondition = [NSCondition new];
         // Made here, never lazily: two threads encoding into one command buffer could each find it nil and store
         // their own set, and the set that lost was freed with the resources only it held (and under the other
@@ -5208,17 +5257,27 @@ static BOOL nvmtl_cb_writes_surfaces(NVMTLCommandBuffer *cb) {
 - (id<MTLAccelerationStructureCommandEncoder>)accelerationStructureCommandEncoderWithDescriptor:(MTLAccelerationStructurePassDescriptor *)d { return [self accelerationStructureCommandEncoder]; }
 - (void)addCompletedHandler:(MTLCommandBufferHandler)h {
     if (!h) return;
+    MTLCommandBufferHandler copy = [h copy];
+    BOOL late;
     [_completionCondition lock];
     if (!_handlers) _handlers = [NSMutableArray new];
-    [_handlers addObject:[h copy]]; _nHandlers++;
+    late = nvmtl_cb_late_handler(&_fault, _completionReady) != 0;
+    if (!late) [_handlers addObject:copy]; else _nHandlers++;
     [_completionCondition unlock];
+    // Apple's contract: a handler added after completion is called anyway. It runs on the same ordered callback
+    // queue as the handlers of the completion transition, so ordering within one command buffer is preserved.
+    if (late) [self nvmtlDispatchHandlers:@[copy] scheduled:NO];
 }
 - (void)addScheduledHandler:(MTLCommandBufferHandler)h {
     if (!h) return;
+    MTLCommandBufferHandler copy = [h copy];
+    BOOL late;
     [_completionCondition lock];
     if (!_scheduledHandlers) _scheduledHandlers = [NSMutableArray new];
-    [_scheduledHandlers addObject:[h copy]];
+    late = _wasScheduled;
+    if (!late) [_scheduledHandlers addObject:copy];
     [_completionCondition unlock];
+    if (late) [self nvmtlDispatchHandlers:@[copy] scheduled:YES];
 }
 - (void)enqueue {
     @synchronized ([NVMTLCommandBuffer class]) {
