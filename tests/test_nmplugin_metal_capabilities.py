@@ -124,6 +124,8 @@ def check_radv_paths():
           "VK_SAMPLE_COUNT_2_BIT | VK_SAMPLE_COUNT_4_BIT | VK_SAMPLE_COUNT_8_BIT" in VK)
     check("BC capability reads textureCompressionBC", "textureCompressionBC" in VK)
     check("vertex amplification reads Vulkan multiview", "q11.multiview" in VK)
+    check("render passes never enable a multiview viewMask (count-1 stays one layer per draw)",
+          "viewMask" not in VK)
     check("vertex amplification encoder path is reported as not carried",
           "out->vertex_amplification_carried = 0;" in VK)
     snapshot = function_body(VK, "int nvmtl_vk_capability_snapshot(")
@@ -163,6 +165,13 @@ def check_readback_fixture():
     va1 = next(c for c in data["checks"] if c["id"] == "vertex-amplification-count-1-identity")
     check("readback fixture expects count-1 amplification to answer YES",
           va1.get("expected_api") is True)
+    va1p = va1.get("pipeline", {})
+    preclear = va1p.get("target_preclear", {})
+    draw = va1p.get("draw", {})
+    check("count-1 fixture preclears a layered target (both slices red)",
+          preclear.get("render_target_array_length") == va1p.get("array_length") == 2)
+    check("count-1 fixture draws with a load pass, not a clear pass",
+          draw.get("load_action") == "load")
     va2 = next(c for c in data["checks"] if c["id"] == "vertex-amplification-count-2-pipeline-refused")
     check("readback fixture expects count-2 pipeline creation to fail",
           va2["readback"].get("expected") is False and va2["readback"].get("type") == "pipeline_created")
@@ -185,6 +194,49 @@ def check_pipeline_refusal():
           "checkAmplificationCount2Refused" in probe and "vertex-amplification-count-2-pipeline-refused" in probe)
 
 
+def simulate_layered_identity(array_length, preclear_layers, draw_load_action, draw_layers, draw_layer=0):
+    """Model load-op scope on a layered attachment view.
+
+    A clear load covers every layer of the attachment view; a load keeps what is
+    there; a draw reaches only the layer the shader selects (0 by default).
+    """
+    red, green = (255, 0, 0, 255), (0, 255, 0, 255)
+    slices = [None] * array_length
+    for i in range(min(preclear_layers, array_length)):
+        slices[i] = red
+    if draw_load_action == "clear":
+        for i in range(min(draw_layers, array_length)):
+            slices[i] = green
+    slices[draw_layer] = green
+    return slices
+
+
+def check_amplification_identity_path():
+    probe = PROBE.read_text()
+    body = function_body(probe, "static int checkAmplificationCount1(")
+    dc = function_body(probe, "static int drawConstant(")
+    draw_calls = [line for line in body.splitlines() if "drawConstant(" in line]
+    check("count-1 probe has exactly one constant draw", len(draw_calls) == 1)
+    call = draw_calls[0] if draw_calls else ""
+    check("count-1 preclear sets renderTargetArrayLength (clears every slice)",
+          "rp.renderTargetArrayLength = target.arrayLength;" in body)
+    check("count-1 draw passes MTLLoadActionLoad (does not clear slice 1 green)",
+          "MTLLoadActionLoad" in call and "MTLLoadActionClear" not in call)
+    check("drawConstant applies the caller's load action",
+          "rp.colorAttachments[0].loadAction = loadAction;" in dc)
+    check("drawConstant still makes array draws layered",
+          "rp.renderTargetArrayLength = target.arrayLength;" in dc)
+    # The old sequence: a one-slice red preclear, then a clear-load green draw
+    # over both layers. That is what read 0,255,0,255 from both slices live.
+    old = simulate_layered_identity(2, preclear_layers=1, draw_load_action="clear", draw_layers=2)
+    check("pre-fix sequence reproduces both slices green (root cause)",
+          old == [(0, 255, 0, 255), (0, 255, 0, 255)], str(old))
+    # The fixed sequence: clear both slices red, then load and draw slice 0.
+    new = simulate_layered_identity(2, preclear_layers=2, draw_load_action="load", draw_layers=2)
+    check("fixed sequence reads slice 0 green and slice 1 red",
+          new == [(0, 255, 0, 255), (255, 0, 0, 255)], str(new))
+
+
 def main():
     check("capability contract test source exists", CONTRACT_TEST.is_file())
     check("probe source exists", PROBE.is_file())
@@ -195,6 +247,7 @@ def main():
     check_device_selectors()
     check_radv_paths()
     check_pipeline_refusal()
+    check_amplification_identity_path()
     check_readback_fixture()
     subprocess.run([
         "xcrun", "clang", "-fobjc-arc", "-Wall", "-Wextra", "-Werror",

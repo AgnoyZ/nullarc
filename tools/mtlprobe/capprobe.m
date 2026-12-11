@@ -110,14 +110,15 @@ static id<MTLTexture> makeTexture(id<MTLDevice> dev, MTLPixelFormat fmt, NSUInte
 static int drawConstant(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLTexture> target,
                         id<MTLTexture> resolve, MTLPixelFormat fmt, NSUInteger samples,
                         const float color[4], NSUInteger amplification,
-                        const MTLVertexAmplificationViewMapping *mappings, NSError **error)
+                        const MTLVertexAmplificationViewMapping *mappings,
+                        MTLLoadAction loadAction, NSError **error)
 {
     id<MTLRenderPipelineState> ps = renderPipeline(dev, fmt, samples, amplification, error);
     if (!ps) return -1;
     MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
     rp.colorAttachments[0].texture = target;
     rp.colorAttachments[0].resolveTexture = resolve;
-    rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+    rp.colorAttachments[0].loadAction = loadAction;
     rp.colorAttachments[0].clearColor = MTLClearColorMake(color[0], color[1], color[2], color[3]);
     rp.colorAttachments[0].storeAction = resolve ? MTLStoreActionMultisampleResolve : MTLStoreActionStore;
     if (target.textureType == MTLTextureType2DArray) rp.renderTargetArrayLength = target.arrayLength;
@@ -173,7 +174,7 @@ static int checkMSAA4x(id<MTLDevice> dev, id<MTLCommandQueue> q)
     if (!ms || !resolve) { report("FAIL", name, @"texture creation returned nil"); return 1; }
     const float red[4] = {1.0f, 0.0f, 0.0f, 1.0f};
     NSError *error = nil;
-    if (drawConstant(dev, q, ms, resolve, MTLPixelFormatRGBA8Unorm, 4, red, 1, NULL, &error)) {
+    if (drawConstant(dev, q, ms, resolve, MTLPixelFormatRGBA8Unorm, 4, red, 1, NULL, MTLLoadActionClear, &error)) {
         report("FAIL", name, [NSString stringWithFormat:@"pipeline or draw failed: %@", describeError(error)]);
         return 1;
     }
@@ -208,7 +209,7 @@ static int checkMSAA32(id<MTLDevice> dev, id<MTLCommandQueue> q)
     if (!ms || !resolve) { report("FAIL", name, @"RGBA32Float multisample texture creation returned nil"); return 1; }
     const float color[4] = {0.25f, 0.5f, 0.75f, 1.0f};
     NSError *error = nil;
-    if (drawConstant(dev, q, ms, resolve, MTLPixelFormatRGBA32Float, 4, color, 1, NULL, &error)) {
+    if (drawConstant(dev, q, ms, resolve, MTLPixelFormatRGBA32Float, 4, color, 1, NULL, MTLLoadActionClear, &error)) {
         report("FAIL", name, [NSString stringWithFormat:@"pipeline or draw failed: %@", describeError(error)]);
         return 1;
     }
@@ -346,9 +347,9 @@ static int checkAmplificationCount1(id<MTLDevice> dev, id<MTLCommandQueue> q)
     id<MTLTexture> target = makeTexture(dev, MTLPixelFormatRGBA8Unorm, 4, 4, 1,
                                         MTLTextureType2DArray, 2);
     if (!target) { report("FAIL", name, @"2D array target creation returned nil"); return 1; }
-    // Clear to red, draw green with an explicit count-1 pipeline: only slice 0
-    // may turn green and slice 1 must stay red. A count-1 draw must not leak
-    // into the second slice.
+    // Clear to red with a layered pass: renderTargetArrayLength must cover both
+    // slices, or slice 1 is never red and cannot prove the identity contract.
+    // A non-layered pass clears only the attachment's own slice (slice 0).
     NSError *setup = nil;
     {
         MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -356,6 +357,7 @@ static int checkAmplificationCount1(id<MTLDevice> dev, id<MTLCommandQueue> q)
         rp.colorAttachments[0].loadAction = MTLLoadActionClear;
         rp.colorAttachments[0].clearColor = MTLClearColorMake(1, 0, 0, 1);
         rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+        rp.renderTargetArrayLength = target.arrayLength;
         id<MTLCommandBuffer> cb = [q commandBuffer];
         id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:rp];
         [re endEncoding];
@@ -367,7 +369,7 @@ static int checkAmplificationCount1(id<MTLDevice> dev, id<MTLCommandQueue> q)
         }
     }
     const float green[4] = {0.0f, 1.0f, 0.0f, 1.0f};
-    if (drawConstant(dev, q, target, nil, MTLPixelFormatRGBA8Unorm, 1, green, 1, NULL, &setup)) {
+    if (drawConstant(dev, q, target, nil, MTLPixelFormatRGBA8Unorm, 1, green, 1, NULL, MTLLoadActionLoad, &setup)) {
         report("FAIL", name, [NSString stringWithFormat:@"count-1 pipeline or draw failed: %@", describeError(setup)]);
         return 1;
     }
@@ -438,7 +440,7 @@ static int checkVertexAmplification(id<MTLDevice> dev, id<MTLCommandQueue> q)
     // per-amplification colour, which the current encoder cannot carry.
     const float red[4] = {1.0f, 0.0f, 0.0f, 1.0f};
     NSError *error = nil;
-    if (drawConstant(dev, q, target, nil, MTLPixelFormatRGBA8Unorm, 1, red, 2, maps, &error)) {
+    if (drawConstant(dev, q, target, nil, MTLPixelFormatRGBA8Unorm, 1, red, 2, maps, MTLLoadActionClear, &error)) {
         report("FAIL", name, [NSString stringWithFormat:@"pipeline or draw failed: %@", describeError(error)]);
         return 1;
     }
