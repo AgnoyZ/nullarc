@@ -724,8 +724,10 @@ static void nvmtl_set_mesa_cache_version(void)
     if (getenv("MESA_SHADER_CACHE_VERSION")) return;
     char ident[600] = "unknown";
     nvmtl_image_ident((const void *)&nvmtl_set_mesa_cache_version, ident, sizeof ident);
-    char tag[96];
-    snprintf(tag, sizeof tag, "nvmtl-%s-%.16s", NVMTL_CACHE_CONTRACT_VERSION, ident);
+    const char *profile = nvmtl_app_profile_cache_tag();
+    char tag[128];
+    snprintf(tag, sizeof tag, "nvmtl-%s%s%s-%.16s", NVMTL_CACHE_CONTRACT_VERSION,
+             (profile && *profile) ? "-" : "", (profile && *profile) ? profile : "", ident);
     setenv("MESA_SHADER_CACHE_VERSION", tag, 1);
     nvlog("vk: Mesa shader disk cache version %s", tag);
 }
