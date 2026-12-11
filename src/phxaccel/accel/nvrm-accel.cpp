@@ -28,6 +28,7 @@
 #include "IOAccelAllocationInfo.h"
 #include "IOAccelSubmitter2.h"
 #include "PhxTelemetry.h"
+#include "phx_iop_copy.h"
 #endif
 #include "../nvrm_gpuva_abi.h"
 class NVMemoryMap;
@@ -47,6 +48,8 @@ static void               nvAccelWriteStamp(int index, unsigned int value);
 #define ALOG(fmt, ...) do { kprintf(NV_LOG_TAG fmt "\n", ##__VA_ARGS__); IOLog(NV_LOG_TAG fmt "\n", ##__VA_ARGS__); } while (0)
 #include <libkern/c++/OSSymbol.h>
 #include "nvrm_vram_abi.h"
+#include "phx_dcn_zerocopy.h"   // PhxSurfResolveEsc / PhxSurfPresentEsc: the kernel-to-kernel latch contract
+#include "phx_dcn_handoff.h"    // isScaledHidpiBacking / scaledAsleepNoOp: the scaled layout rule
 #include <IOKit/IODeviceMemory.h>
 #include "tahoe_fwd.h"   // macOS 26: inherited slots Apple no longer exports, forwarded through its vtables
 #include "nvaccel_stubs.h"
@@ -1251,6 +1254,7 @@ public:
 
 static int    gNvIop = 0;
 static SInt64 gCntIopOk, gCntIopFail, gCntIopEmpty, gCntIopSrcRes, gCntIopSrcSurf, gCntIopBlank;
+static SInt64 gCntIopNoPresentEvidence;   // the transaction carried no composited version: scanout still runs
 static SInt64 gCntIopOkHead[kNvMaxFB];
 #define NVIOP_LOG_MAX 40
 static unsigned gIopLogs = 0;
@@ -1299,6 +1303,10 @@ IOReturn NVDisplayPipe::validateTransaction(IOAccelDisplayPipeTransaction2 *)
 static bool nvAccelIopAsyncBusy(const void *pipe);
 static int gIopBench;   // debug.nvaccel_iop_bench: 1 = time a read-only pass over the next copied frame's source
 static SInt64 gIopReadUs, gIopCopyUs, gIopCopyUsMax, gIopCopyUsSum;
+// Dedicated completed-CPU-copy accounting for head 0.  The older source/ok counters also count
+// zero-copy flips and suppressed frames, so they cannot prove copies resumed; these two are
+// incremented only after the CPU copy loop completed a frame for head 0.
+static SInt64 gCntIopCopyH0, gIopCopyH0UsSum;
 // The present cadence against the panel's (PhxFB's VBL tick, phxfb.cpp): gaps between copied frames of about one
 // refresh, two, three, or more (idle), and the summed delay from the last tick to each present.
 extern uint64_t gPhxVblLastAbs, gPhxFrameAbs;
@@ -1381,7 +1389,10 @@ bool NVDisplayPipe::isTransactionComplete(IOAccelDisplayPipeTransaction2 *)
 
 static void nvAccelSurfScanoutSync(IOSurface *s);
 static bool nvAccelSurfCopyReady(IOSurface *s, unsigned head);
-static bool nvAccelIopFlip(IOService *fb, unsigned head, IOSurface *s, void *pipe);
+static bool nvAccelIopFlip(IOService *fb, unsigned head, IOSurface *s, void *pipe, bool &deferred);
+// The display transaction's OWN version handoff. performTransaction selected this exact IOSurface for plane 0;
+// resolving it here (once, before any programming) is what lets zcFlip report that frame and not a newer one.
+static bool nvAccelResolvePresent(IOSurface *s, unsigned *backingRefOut, unsigned long long *seqOut);
 static bool nvSurfWaitReady(unsigned int id);
 static bool nvAccelIopHome(IOService *fb, unsigned head);
 IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
@@ -1398,6 +1409,7 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
     if (!s && !ro) { OSAddAtomic64(1, &gCntIopEmpty); return kIOReturnSuccess; }
 
     const volatile unsigned int *src = nullptr; unsigned w = 0, h = 0, pitch = 0; bool fromRes = false, l10r = false;
+    bool deferred = false;
     NVResource *res = OSDynamicCast(NVResource, ro);
     NVVidMemory *vm = res ? nvres_vidmem(res) : nullptr;
     static SInt32 gIopK6Logs;
@@ -1420,7 +1432,8 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
         if ((unsigned long long)pitch < 4ull * w) NVIOP_FAIL(kIOReturnBadArgument, "resource %ux%u: +0xb8 reads %u, which is not a row pitch (need >= %u) — not a surface buffer", w, h, pitch, 4u * w);
         if ((unsigned long long)h * pitch > vm->fBytes) NVIOP_FAIL(kIOReturnOverrun, "resource %ux%u pitch %u exceeds its %llu bytes", w, h, pitch, (unsigned long long)vm->fBytes);
         src = (const volatile unsigned int *)vm->fKva; fromRes = true;
-    } else if (s && nvAccelIopFlip(fb, head, s, this)) {
+    } else if (s && nvAccelIopFlip(fb, head, s, this, deferred)) {
+        if (deferred) return kIOReturnSuccess;
         gIopLastAbs = mach_absolute_time();
         fIopVblSeq = __atomic_load_n(&gPhxVblSeq, __ATOMIC_ACQUIRE);
         OSAddAtomic64(1, &gCntIopSrcSurf); OSAddAtomic64(1, &gCntIopOk); OSAddAtomic64(1, &gCntIopOkHead[head]);
@@ -1528,6 +1541,8 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
         uint64_t ns; absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
         const SInt64 us = (SInt64)(ns / 1000);
         gIopCopyUs = us; OSAddAtomic64(us, &gIopCopyUsSum);
+        phx::iopcopy::noteCompletedCopy(head, us, &gCntIopCopyH0, &gIopCopyH0UsSum,
+                                       [](int64_t *p, int64_t v) { OSAddAtomic64(v, p); });
         if (us > gIopCopyUsMax) gIopCopyUsMax = us;
     }
     OSAddAtomic64(1, fromRes ? &gCntIopSrcRes : &gCntIopSrcSurf);
@@ -1628,6 +1643,8 @@ NVACCEL_CNT(nvaccel_iop_read_us,      gIopReadUs,         "the last bench: micro
 NVACCEL_CNT(nvaccel_iop_copy_us,      gIopCopyUs,         "microseconds the last copied frame took");
 NVACCEL_CNT(nvaccel_iop_copy_us_max,  gIopCopyUsMax,      "the slowest copied frame, microseconds");
 NVACCEL_CNT(nvaccel_iop_copy_us_sum,  gIopCopyUsSum,      "microseconds spent copying frames (over nvaccel_iop_src_surf + nvaccel_iop_src_res frames)");
+NVACCEL_CNT(nvaccel_iop_copy_h0,      gCntIopCopyH0,      "head 0: completed CPU scanout copies (incremented only after the copy loop finished)");
+NVACCEL_CNT(nvaccel_iop_copy_h0_us_sum, gIopCopyH0UsSum,   "head 0: cumulative microseconds in the completed CPU scanout copy loop");
 NVACCEL_CNT(nvaccel_iop_gap1,         gCntIopGap[0],      "copied frames about one panel refresh after the previous one");
 NVACCEL_CNT(nvaccel_iop_gap2,         gCntIopGap[1],      "copied frames about two refreshes after the previous one (one refresh skipped)");
 NVACCEL_CNT(nvaccel_iop_gap3,         gCntIopGap[2],      "copied frames about three refreshes after the previous one");
@@ -1785,6 +1802,8 @@ static void nvaccelInstallSysctl(void)
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_sse);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_us);    sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_us_max);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_us_sum);
+    sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_h0);
+    sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_h0_us_sum);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_gap1);       sysctl_register_oid(&sysctl__debug_nvaccel_iop_gap2);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_gap3);       sysctl_register_oid(&sysctl__debug_nvaccel_iop_gap4);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_phase_us_sum);
@@ -2388,7 +2407,34 @@ static bool nvAccelIopAsyncStart(void *pipe, IOService *fb, unsigned head, IOSur
     thread_call_enter(e->call);
     return true;
 }
-static bool nvAccelIopFlip(IOService *fb, unsigned head, IOSurface *s, void *pipe)
+static bool nvAccelResolvePresent(IOSurface *s, unsigned *backingRefOut, unsigned long long *seqOut)
+{
+    if (backingRefOut) *backingRefOut = 0;
+    if (seqOut) *seqOut = 0;
+    if (!s) return false;
+#ifdef NMX_ACCEL
+    NVAccel *a = NVAccel::gAccel;
+    if (!a || !a->ensureNativeService() || !a->fNative) return false;
+    phx::dcnzc::PhxSurfResolveEsc e{};
+    e.version = phx::dcnzc::kPhxSurfResolveVersion;
+    e.surfaceID = s->getSurfaceID();
+    e.plane = 0;
+    e.identity = s;
+    const OSSymbol *sym = OSSymbol::withCStringNoCopy(phx::dcnzc::kPhxSurfResolveFn);
+    if (!sym) return false;
+    const IOReturn r = a->fNative->callPlatformFunction(sym, false, &e, nullptr, nullptr, nullptr);
+    sym->release();
+    if (r != kIOReturnSuccess || e.status != 0u || !e.backingRef || !e.seq) return false;
+    *backingRefOut = e.backingRef;
+    *seqOut = e.seq;
+    return true;
+#else
+    (void)s;
+    return false;
+#endif
+}
+
+static bool nvAccelIopFlip(IOService *fb, unsigned head, IOSurface *s, void *pipe, bool &deferred)
 {
     if (!fb || !s || head >= kNvMaxFB) return false;
     if (fb->metaCast("PhxAMDFB")) {
@@ -2412,10 +2458,36 @@ static bool nvAccelIopFlip(IOService *fb, unsigned head, IOSurface *s, void *pip
         request.pitch = static_cast<unsigned int>(pitch);
         request.surface = s;
         request.memoryDescriptor = s->getMemoryDescriptor();
+        request.head = head;   // v2: the latch-confirmed Presented report names this head
+        request.plane = 0;
+        // v3: THIS transaction's version, resolved now while the display pipe is holding the surface it selected.
+        // zcFlip consumes exactly these numbers; it never re-resolves a "newest composited" version at flip time.
+        unsigned presentRef = 0;
+        unsigned long long presentSeq = 0;
+        if (nvAccelResolvePresent(s, &presentRef, &presentSeq)) {
+            request.presentValid = 1;
+            request.presentBackingRef = presentRef;
+            request.presentSeq = presentSeq;
+        } else {
+            OSAddAtomic64(1, &gCntIopNoPresentEvidence);
+        }
         const OSSymbol *symbol = OSSymbol::withCStringNoCopy(PHX_FB_FN_ZEROCOPY_FLIP);
         IOReturn result = symbol ? fb->callPlatformFunction(symbol, false, &request, nullptr, nullptr, nullptr) : kIOReturnNoMemory;
         if (symbol) symbol->release();
         if (result != kIOReturnSuccess) {
+            if (result == kIOReturnNotReady && request.status == phx::dcnzc::kScaledWakeDeferred) {
+                deferred = true;
+                return true;
+            }
+            // The scaled HiDPI backing (2880x1800 over the 2560x1600 raster) can never be
+            // CPU-copied: the fallback below rejects its geometry as kIOReturnBadArgument
+            // (0xe00002c2) on every frame. When the display path declined it because the panel
+            // is asleep, the frame is intentionally dropped (the display is dark), so report the
+            // transaction handled instead of falling into an impossible copy. A genuine scaled
+            // refusal while awake is not folded in here; it still reaches the error path.
+            if (phx::dcnzc::scaledAsleepNoOp(request.status, request.width, request.height,
+                                             request.pitch, request.pixelFormat))
+                return true;
             if (hadZeroCopyFront) {
                 if (!nvAccelIopHome(fb, head)) return true;
             }
