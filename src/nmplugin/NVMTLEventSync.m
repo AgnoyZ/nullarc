@@ -407,8 +407,8 @@ static BOOL nvmtl_surface_commit_wait(NVMTLCommandBuffer *cb) {
     // nvk_UpdateDescriptorSets: mediaanalysisd, Safari, wallpapers).
     if (restart) for (id o in (NVMTLResSet *)part->resources) [(NVMTLResSet *)_resources addObject:o];
     if (restart && nvmtl_vk_cmd_begin(&_queue->_q, &_c)) {
-        _cbError = [NSError errorWithDomain:MTLCommandBufferErrorDomain code:MTLCommandBufferErrorOutOfMemory
-            userInfo:@{NSLocalizedDescriptionKey:@"Could not allocate recording after event boundary"}];
+        [self nvmtlRecordEncodingError:[NSError errorWithDomain:MTLCommandBufferErrorDomain code:MTLCommandBufferErrorOutOfMemory
+            userInfo:@{NSLocalizedDescriptionKey:@"Could not allocate recording after event boundary"}]];
     }
 }
 - (void)nvmtlRecordWait:(id)event value:(uint64_t)value {
@@ -500,6 +500,39 @@ static void nvmtl_ws_gputime(double submitted, double start, double end, double 
     q = run = done = runMax = 0; n = 0;
 }
 - (void)nvmtlFinishExecution:(NSError *)error {
+    // First error wins. An encoding refusal recorded earlier is the cause even when the queue submit that follows
+    // reports a lost device; a device loss recorded first is not replaced by a later publication failure.
+    if (error && !_cbError) {
+        (void)[self nvmtlNoteFault:(error.code == MTLCommandBufferErrorOutOfMemory ? NVMTL_CB_FAULT_ENCODING : NVMTL_CB_FAULT_SUBMIT)
+                          vkResult:0 detail:error.localizedDescription];
+    }
+    if (!_cbError && nvmtl_cb_recorded(&_fault)) {
+        [_completionCondition lock];
+        if (!_cbError) _cbError = [self nvmtlErrorFromFirstFault];
+        [_completionCondition unlock];
+    }
+    error = _cbError;
+    // Exactly once: the synchronous pump and the asynchronous execution worker can both reach a finished command
+    // buffer, and a device loss can race both. Only the winner releases parts, publishes surfaces and fires handlers.
+    // nvmtl_cb_finalize and nvmtl_cb_note_fault share one serialization point: a fault accepted before this call
+    // turns the outcome into ERROR even when the local error was still nil, and a fault accepted after it is
+    // refused. So COMPLETED is published only if no fault was accepted at or before the transition.
+    int finalized = nvmtl_cb_finalize(&_fault, error ? NVMTL_CB_OUTCOME_ERROR : NVMTL_CB_OUTCOME_COMPLETED);
+    if (finalized == NVMTL_CB_FINALIZE_DUPLICATE) {
+        nvtrace("COMPLETE cb %p already finalized - duplicate completion ignored", (__bridge void *)self);
+        return;
+    }
+    if (finalized == NVMTL_CB_FINALIZE_ERROR && !error) {
+        [_completionCondition lock];
+        if (!_cbError) _cbError = [self nvmtlErrorFromFirstFault];
+        error = _cbError;
+        [_completionCondition unlock];
+    }
+    if (error)
+        nvlog("vk: command buffer %p%s finished with error %ld: %s (first cause retained; %u late handler%s)",
+              (__bridge void *)self, _label.length ? [NSString stringWithFormat:@" (%@)", _label].UTF8String : "",
+              (long)error.code, error.localizedDescription.UTF8String,
+              atomic_load(&_fault.late_callbacks), atomic_load(&_fault.late_callbacks) == 1 ? "" : "s");
     if (_scheduleAfterPublish) { _scheduleAfterPublish = NO; [self nvmtlMarkScheduled]; }
     for (NSUInteger i = _nextPart; i < _parts.count; i++) {
         NVMTLSubmissionPart *p = _parts[i];
@@ -541,6 +574,8 @@ static void nvmtl_ws_gputime(double submitted, double start, double end, double 
     [self nvmtlReleaseCapacity];
 }
 - (void)nvmtlFinishCallbacks {
+    // A second completion path must not run the handler list again.
+    if (!nvmtl_cb_take_callbacks(&_fault)) return;
     [_completionCondition lock];
     NSArray *handlers = [_handlers copy]; [_handlers removeAllObjects];
     [self nvmtlDispatchHandlers:handlers scheduled:NO];
@@ -703,8 +738,8 @@ static void nvmtl_gsub_ahead_pass1(void) {
     @synchronized ([NVMTLCommandBuffer class]) { ahead = part->inflight || part->aheadFailed; part->claimed = YES; }
     if (part->waitEvent && !ahead && !part->waitFolded) {
         if (![part->waitEvent respondsToSelector:@selector(signaledValue)]) {
-            [self nvmtlFinishExecution:[NSError errorWithDomain:MTLCommandBufferErrorDomain code:MTLCommandBufferErrorInternal
-                userInfo:@{NSLocalizedDescriptionKey:@"Cannot wait on an event from another backend"}]];
+            [self nvmtlFinishExecution:[self nvmtlErrorForFault:NVMTL_CB_FAULT_EVENT vkResult:0
+                detail:@"Cannot wait on an event from another backend"]];
             return YES;
         }
         uint64_t have = ((uint64_t(*)(id,SEL))objc_msgSend)(part->waitEvent,@selector(signaledValue));
@@ -743,15 +778,24 @@ static void nvmtl_gsub_ahead_pass1(void) {
             for (NVMTLBuffer *buffer in nvmtl_submission_copies(part->resources, YES)) nvmtl_buffer_sync_out(buffer);
         }
         if (!published) {
-            [self nvmtlFinishExecution:[NSError errorWithDomain:MTLCommandBufferErrorDomain code:MTLCommandBufferErrorInternal
-                userInfo:@{NSLocalizedDescriptionKey:result ? @"GPU event segment submission failed" : @"Could not publish event segment writes"}]];
+            // Carry the backend's first failure into the Metal error. -2 is the backend's device-loss answer
+            // (nvmtl_vk_submit_begin/finish); a later command buffer that reaches the disabled backend gets the
+            // same first cause, not a fresh generic message.
+            int fault = result == -2 ? NVMTL_CB_FAULT_LOST : (result ? NVMTL_CB_FAULT_SUBMIT : NVMTL_CB_FAULT_PUBLISH);
+            int vk = 0;
+            const char *stage = result == -2 ? "vkQueueSubmit" : NULL;
+            if (result == -2) (void)nvmtl_vk_first_fault(&vk, &stage);
+            NSString *detail = result == -2 ? [NSString stringWithFormat:@"%s", stage ?: "vkQueueSubmit"]
+                             : result       ? @"command buffer submission failed"
+                                            : @"surface write not published";
+            [self nvmtlFinishExecution:[self nvmtlErrorForFault:fault vkResult:vk detail:detail]];
             return YES;
         }
     }
     if (part->signalEvent) {
         if (![part->signalEvent respondsToSelector:@selector(setSignaledValue:)]) {
-            [self nvmtlFinishExecution:[NSError errorWithDomain:MTLCommandBufferErrorDomain code:MTLCommandBufferErrorInternal
-                userInfo:@{NSLocalizedDescriptionKey:@"Cannot signal an event from another backend"}]];
+            [self nvmtlFinishExecution:[self nvmtlErrorForFault:NVMTL_CB_FAULT_EVENT vkResult:0
+                detail:@"Cannot signal an event from another backend"]];
             return YES;
         }
         ((void(*)(id,SEL,uint64_t))objc_msgSend)(part->signalEvent,@selector(setSignaledValue:),part->value);
@@ -759,8 +803,8 @@ static void nvmtl_gsub_ahead_pass1(void) {
     for (NSArray *s in part->signals) {
         id event = s[0];
         if (![event respondsToSelector:@selector(setSignaledValue:)]) {
-            [self nvmtlFinishExecution:[NSError errorWithDomain:MTLCommandBufferErrorDomain code:MTLCommandBufferErrorInternal
-                userInfo:@{NSLocalizedDescriptionKey:@"Cannot signal an event from another backend"}]];
+            [self nvmtlFinishExecution:[self nvmtlErrorForFault:NVMTL_CB_FAULT_EVENT vkResult:0
+                detail:@"Cannot signal an event from another backend"]];
             return YES;
         }
         ((void(*)(id,SEL,uint64_t))objc_msgSend)(event, @selector(setSignaledValue:), [s[1] unsignedLongLongValue]);
