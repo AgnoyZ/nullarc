@@ -43,8 +43,19 @@ else say "  ✓ System Integrity Protection relaxed"; fi
 # read the registry once: grep -q on a pipe would stop ioreg early, and pipefail counts that as a failure
 IOR=$(ioreg -l -w0)
 build=$(grep -m1 '"phx-build"' <<<"$IOR" | grep -oE '[0-9]+$' || true)
-if [ -n "$build" ]; then say "  ✓ PhxBringup.kext is loaded (build $build)"
-else fail "PhxBringup.kext is not loaded: add EFI/OC/Kexts/PhxBringup.kext to OpenCore and reboot first"; fi
+if [ -n "$build" ]; then say "  ✓ PhxBringup attached and started (build $build)"
+else
+    fail "PhxBringup has no attached service (phx-build is absent)"
+    # only trust a listing kmutil completed: a failed one may still have printed part of it
+    loaded=$(kmutil showloaded 2>/dev/null) || loaded=""
+    if grep -q 'org.drip.PhxBringup' <<<"$loaded"; then
+        say "    The binary is loaded, but no attached service started on the GPU."
+    else
+        say "    Check EFI/OC/Kexts/PhxBringup.kext and OpenCore Kernel -> Add, then reboot."
+    fi
+    say "    OpenCore injection Success confirms binary inclusion, not PCI attachment."
+    say "    Inspect the GPU PCI/subsystem IDs, kext IOPCIMatch and Console kernel PhxBringup messages."
+fi
 if grep -qE '"compatible" = <[^>]*"pci1002,(15bf|15c8|1900|1901)"' <<<"$IOR"; then say "  ✓ Radeon 780M/760M found"
 else say "  ! no Radeon 780M/760M (1002:15bf/15c8/1900/1901) found: other GPUs are not supported"; fi
 for f in EFI/OC/Kexts/PhxBringup.kext Library/Extensions/PhxAccel.kext PhxGPU/NVMTLDriver.bundle PhxGPU/nvmtl/libvulkan_radeon.dylib \
@@ -85,6 +96,8 @@ done
 chown -R root:wheel "$H"
 codesign --force --sign - "$H/NVMTLDriver.bundle" >/dev/null 2>&1
 codesign --verify --strict "$H/NVMTLDriver.bundle" && say "  plugin signature ok"
+# a macOS update deletes $H; phxboot puts it back from this copy (and refreshes it after every good boot)
+tar -C "$(dirname "$H")" --exclude aircache --exclude spvcache -czf "$G/backup/PhxGPU.tgz" PhxGPU && say "  copy for macOS updates: $G/backup/PhxGPU.tgz"
 mkdir -p "$L"
 for n in NVMTLDriver.bundle nvmtl; do
     if [ -e "$L/$n" ] && [ ! -L "$L/$n" ]; then mkdir -p "/Library/GPUBundles-backup/$TS"; mv "$L/$n" "/Library/GPUBundles-backup/$TS/"; fi

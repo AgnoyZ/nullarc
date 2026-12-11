@@ -219,10 +219,19 @@ clean-room MIT/GPL-2.0 allocator and staging pipeline live in:
   and fault latch.
 - `tools/build34_uma_stage.py`: stages Phase 1 + Phase 2 onto exact build34
   `PhxBringup.cpp` and builds a signed `PhxBringup.kext` in a fresh
-  `build/*-private` directory using `MacKernelSDK`.
-- `tests/test_phx_uma_pool.cpp` and `tests/test_build34_uma_stage.py`: ASan/UBSan
-  unit tests (`7562` checks) and staging invariant tests, wired into `make test`
-  and `make test-build34-uma-vram`.
+  `build/*-private` directory using `MacKernelSDK`. Opt-in deltas compose on the
+  staged driver and are off by default (every recipe without them stages
+  byte-for-byte as before): `--with-vcn-power`,
+  `--with-uma-local-nc`, `--with-uma-zero-clflush`, and
+  `--with-bo-fence-retire` (upstream PR #18: a BO freed while the GPU may still
+  run the client's work is unmapped at once and its backing released only once
+  the GPU retires that sequence; UMA-aware, reaped outside the client lock;
+  `debug.phx_bo_deferred` / `debug.phx_bo_close_busy` count it). Not yet
+  hardware-verified: offline compile and unit tests only.
+- `tests/test_phx_uma_pool.cpp`, `tests/test_build34_uma_stage.py` and
+  `tests/test_build34_bo_fence_retire.py`: ASan/UBSan
+  unit tests (`7562` checks), staging invariant tests and the BO fence-retire
+  reaper, wired into `make test` and `make test-build34-uma-vram`.
 
 ### Phase 1 (Read-Only Probe on Start)
 
