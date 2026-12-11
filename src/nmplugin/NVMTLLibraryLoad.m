@@ -510,6 +510,9 @@ static void nvmtl_spvcache_drop_stale(const char *dirc) {
         nvlog("spvcache: stale-tag sweep SKIPPED - the translator has no cache tag yet; nothing was deleted");
         return;
     }
+    char agsuffix[128];
+    snprintf(agsuffix, sizeof agsuffix, ".%s.nvc1", gXlateTag);
+    const size_t agn = strlen(agsuffix);
     DIR *eh = opendir(dirc);
     if (!eh) {
         nvlog("spvcache: stale-tag sweep CANNOT READ %s: %s - entries from older drivers are left in place",
@@ -520,11 +523,22 @@ static void nvmtl_spvcache_drop_stale(const char *dirc) {
     unsigned long long freed = 0;
     const struct dirent *de;
     while ((de = readdir(eh)) != NULL) {
-        /* Keep this translator's entries and every profile from the current
-         * schema; drop entries from another driver build and profile tags
-         * from an older schema.  Another live app's current-schema profile is
-         * kept - deleting it would only make that app recompile. */
-        if (nvmtl_profile_spv_keep(de->d_name, gXlateTag)) { kept++; continue; }
+        const size_t n = strlen(de->d_name);
+        /* SPIR-V entries end in .c3.spv; the lowered align-guard entries are
+         * ag1.<hex>.<tag>.nvc1 and carry the same translator tag.  Anything
+         * else (including vkpipe1.*.nvc1) is left to the size trimmer. */
+        const int is_spv = n >= 7 && strcmp(de->d_name + n - 7, ".c3.spv") == 0;
+        const int is_ag  = n > 5 && strncmp(de->d_name, "ag1.", 4) == 0 &&
+                           strcmp(de->d_name + n - 5, ".nvc1") == 0;
+        if (is_spv) {
+            /* Keep this translator's entries and every profile from the current
+             * schema; drop entries from another driver build and profile tags
+             * from an older schema.  Another live app's current-schema profile is
+             * kept - deleting it would only make that app recompile. */
+            if (nvmtl_profile_spv_keep(de->d_name, gXlateTag)) { kept++; continue; }
+        } else if (is_ag) {
+            if (n >= agn && strcmp(de->d_name + n - agn, agsuffix) == 0) { kept++; continue; }
+        } else continue;
         char full[1200];
         if (snprintf(full, sizeof full, "%s/%s", dirc, de->d_name) >= (int)sizeof full) continue;
         struct stat st;
@@ -547,21 +561,55 @@ static NSString *nvmtl_spvcache_dir(void) {
     });
     return dir;
 }
-static NSString *nvmtl_spvcache_path_digest(const unsigned char h[CC_SHA256_DIGEST_LENGTH], NSString *stage) {
-    NSString *d = nvmtl_spvcache_dir();
-    if (!d) return nil;
-    // Sweep the folder clear of other builds' entries once, here rather than where the folder is chosen: a process
-    // that picks its folder before the translator is open does not know the build yet and would skip the sweep for
-    // good. The window server does exactly that, so its cache kept seven builds' entries. By the time a path is
-    // being built the build tag is real, because the name below is made from it.
+// Sweep the folder clear of other builds' entries once, here rather than where the folder is chosen: a process
+// that picks its folder before the translator is open does not know the build yet and would skip the sweep for
+// good. The window server does exactly that, so its cache kept seven builds' entries. By the time a path is
+// being built the build tag is real, because the name below is made from it.
+static void nvmtl_spvcache_sweep_hint(NSString *d) {
     static dispatch_once_t sweepOnce;
-    if (!getenv("NVMTL_SPVCACHE_KEEP_STALE")) dispatch_once(&sweepOnce, ^{
+    if (!d || getenv("NVMTL_SPVCACHE_KEEP_STALE")) return;
+    /* The pipeline-cache path can be built during device init, before the
+     * translator is open.  Sweeping then would compare every entry against the
+     * "untagged" placeholder and delete the cache the running driver can use.
+     * The guard leaves sweepOnce unset, so the first real (tagged) path sweeps. */
+    if (!strcmp(gXlateTag, "untagged")) return;
+    dispatch_once(&sweepOnce, ^{
         NSString *chosen = d;
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
             char dirc[1024];
             if ([chosen getFileSystemRepresentation:dirc maxLength:sizeof dirc]) nvmtl_spvcache_drop_stale(dirc);
         });
     });
+}
+
+// Name for the caches that are not AIR/SPIR-V stages: the lowered align-guard
+// record (prefix "ag1", tag in the name so the stale-tag sweep covers it) and
+// the VkPipelineCache blob (prefix "vkpipe1", no tag; the key already carries
+// the device/driver/contract identity).  They live beside fc1/refl1 so the
+// size trimmer counts them; the trimmer walks every regular file in the
+// folder and does not filter by suffix.
+static NSString *nvmtl_lowcache_path(const char *prefix, const unsigned char key[CC_SHA256_DIGEST_LENGTH],
+                                     const char *tag, const char *ext) {
+    NSString *d = nvmtl_spvcache_dir();
+    if (!d || !prefix || !ext) return nil;
+    nvmtl_spvcache_sweep_hint(d);
+    char hex[2 * CC_SHA256_DIGEST_LENGTH + 1];
+    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) snprintf(hex + 2 * i, 3, "%02x", key[i]);
+    NSString *leaf = (tag && tag[0])
+        ? [NSString stringWithFormat:@"%s.%s.%s.%s", prefix, hex, tag, ext]
+        : [NSString stringWithFormat:@"%s.%s.%s", prefix, hex, ext];
+    return [d stringByAppendingPathComponent:leaf];
+}
+static BOOL nvmtl_lowcache_store_blob(NSData *payload, NSString *path, uint16_t kind) {
+    const BOOL ok = nvmtl_cache_store_record(payload, path, kind);
+    if (ok) { NSString *d = nvmtl_spvcache_dir(); if (d) nvmtl_spvcache_trim_async(d); }
+    return ok;
+}
+
+static NSString *nvmtl_spvcache_path_digest(const unsigned char h[CC_SHA256_DIGEST_LENGTH], NSString *stage) {
+    NSString *d = nvmtl_spvcache_dir();
+    if (!d) return nil;
+    nvmtl_spvcache_sweep_hint(d);
     char hex[2 * CC_SHA256_DIGEST_LENGTH + 1];
     for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) snprintf(hex + 2 * i, 3, "%02x", h[i]);
     char leaf[512];

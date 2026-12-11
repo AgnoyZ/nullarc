@@ -31,7 +31,10 @@ TESTS = $(TEST_BIN_DIR)/test_rdna3_discovery_uma \
         $(TEST_BIN_DIR)/test_build34_dcn_flip_readback \
         $(TEST_BIN_DIR)/test_nmplugin_video_decode_gate \
         $(TEST_BIN_DIR)/test_nmplugin_cache_integrity \
-        $(TEST_BIN_DIR)/test_nmplugin_app_profile
+        $(TEST_BIN_DIR)/test_nmplugin_app_profile \
+        $(TEST_BIN_DIR)/test_nmplugin_desc_array \
+        $(TEST_BIN_DIR)/test_phx_smu_pm \
+        $(TEST_BIN_DIR)/test_build34_bo_handle_dup
 
 .PHONY: all test clean kext fixtures
 
@@ -42,6 +45,9 @@ $(TEST_BIN_DIR):
 
 $(TEST_BIN_DIR)/test_phx_topology: tests/test_phx_topology.cpp | $(TEST_BIN_DIR)
 	$(CXX) $(CXXFLAGS) $(INCLUDES) $^ -o $@
+
+$(TEST_BIN_DIR)/test_phx_smu_pm: tests/test_phx_smu_pm.cpp src/amd/phx_smu_pm.h | $(TEST_BIN_DIR)
+	$(CXX) $(CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all -Isrc/amd $< -o $@
 
 $(TEST_BIN_DIR)/test_phx_dcn_zerocopy: tests/test_phx_dcn_zerocopy.cpp src/phxaccel/accel/phx_dcn_zerocopy.h | $(TEST_BIN_DIR)
 	$(CXX) $(CXXFLAGS) $< -o $@
@@ -143,17 +149,55 @@ $(TEST_BIN_DIR)/test_nmplugin_app_profile: tests/test_nmplugin_app_profile.c \
 	$(CC) -std=gnu11 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined \
 	    -fno-sanitize-recover=all -Isrc/nmplugin $< -o $@
 
+# radv-darwin BO handle returned twice (mesa-patches-build34/0009): the shim's bos[] table
+# against a fake kext with PhxBringup's exact lowest-free-slot scan and a park hook inside
+# BO_FREE. Self-contained (no Mesa checkout), CPU only. The suite build asserts the FIXED
+# order (clear-then-free + dup-branch free); the counterexample targets below assert the
+# unpatched order reproduces the TOCTOU and the kernel BO leak.
+BO_DUP_TEST = tests/test_build34_bo_handle_dup.c
+BO_DUP_SAN_FLAGS = -O1 -g -Wall -Wextra -Werror -fno-omit-frame-pointer -fno-sanitize-recover=all
+$(TEST_BIN_DIR)/test_build34_bo_handle_dup: $(BO_DUP_TEST) | $(TEST_BIN_DIR)
+	$(CC) -std=gnu11 $(BO_DUP_SAN_FLAGS) -fsanitize=address,undefined -DBO_TABLE_EXPECT_PATCHED=1 $< -o $@
+
+.PHONY: test-build34-bo-handle-dup test-build34-bo-handle-dup-tsan \
+        test-build34-bo-handle-dup-before test-build34-bo-handle-dup-patch
+test-build34-bo-handle-dup: $(TEST_BIN_DIR)/test_build34_bo_handle_dup
+	$(TEST_BIN_DIR)/test_build34_bo_handle_dup
+	python3 -B tests/test_build34_bo_handle_dup_patch.py
+
+test-build34-bo-handle-dup-tsan:
+	@mkdir -p $(TEST_BIN_DIR)
+	$(CC) -std=gnu11 -O1 -g -Wall -Wextra -Werror -fno-omit-frame-pointer -fno-sanitize-recover=all \
+	    -fsanitize=thread -DBO_TABLE_EXPECT_PATCHED=1 $(BO_DUP_TEST) -o $(TEST_BIN_DIR)/test_build34_bo_handle_dup_tsan
+	$(TEST_BIN_DIR)/test_build34_bo_handle_dup_tsan
+
+# The before-half: the same test compiled in the unpatched order must reproduce the dup,
+# the -EIO and the orphaned kernel BO (deterministically in test 1/2, under load in test 3).
+test-build34-bo-handle-dup-before:
+	@mkdir -p $(TEST_BIN_DIR)
+	$(CC) -std=gnu11 $(BO_DUP_SAN_FLAGS) -fsanitize=address,undefined -DBO_TABLE_EXPECT_PATCHED=0 \
+	    $(BO_DUP_TEST) -o $(TEST_BIN_DIR)/test_build34_bo_handle_dup_before
+	$(TEST_BIN_DIR)/test_build34_bo_handle_dup_before 2>/tmp/bo-handle-dup-before.stderr
+	@grep -q "kext returned BO handle .* twice" /tmp/bo-handle-dup-before.stderr && \
+	    echo "counterexample: unpatched order prints 'kext returned BO handle N twice' (expected)"
+
+test-build34-bo-handle-dup-patch:
+	python3 -B tests/test_build34_bo_handle_dup_patch.py
+
 test: $(TESTS)
 	python3 -B tests/test_release_pci_matches.py
 	python3 -B tests/test_render_surface_clear.py
 	python3 -B tests/test_nmplugin_render_pass_integrity.py
 	python3 -B tests/test_nmplugin_release_logging.py
 	python3 -B tests/test_nmplugin_ws_mark_once.py
+	python3 -B tests/test_nmplugin_device_loss.py
 	python3 -B tests/test_nmplugin_multisample_copy_guard.py
 	python3 -B tests/test_nmplugin_upload_ring.py
 	python3 -B tests/test_nmplugin_cache_wiring.py
 	python3 -B tests/test_nmplugin_app_profile_wiring.py
 	python3 -B tests/test_nmplugin_nmxvt_registration.py
+	python3 -B tests/test_nmplugin_wave_size.py
+	python3 -B tests/test_nmplugin_cswave32_mock.py
 	python3 -B tests/test_build34_wait_deadline.py
 	python3 -B tests/test_build34_ring_backpressure.py
 	python3 -B tests/test_build34_startup_recovery.py
@@ -179,6 +223,16 @@ test: $(TESTS)
 	python3 -B tests/test_build34_dcn_route_observation.py
 	python3 -B tests/test_build34_uma_observation.py
 	python3 -B tests/test_build34_uma_stage.py
+	python3 -B tests/test_build34_bo_fence_retire.py
+	python3 -B tests/test_build34_smu_pm.py
+	python3 -B tests/test_build34_apu_mem_budgets.py
+	python3 -B tests/test_bringup_failures.py
+	python3 -B tests/test_phxctl_cli.py
+	python3 -B tests/test_phxctl_mesboot_idle.py
+	python3 -B tests/test_phxcppc.py
+	python3 -B tests/test_install_safety.py
+	python3 -B tests/test_phxgpu_restore.py
+	python3 -B tests/test_accelerator_selection.py
 	python3 -B tests/test_build34_dcn_firmware_observation.py
 	python3 -B tests/test_build34_dcn_firmware_observer_candidate.py
 	python3 -B tests/test_build34_pci_irq_observation.py
@@ -240,6 +294,10 @@ test-build34-uma-vram: $(TEST_BIN_DIR)/test_build34_uma_vram $(TEST_BIN_DIR)/tes
 	python3 -B tests/test_build34_uma_observation.py
 	python3 -B tests/test_build34_uma_host_map.py
 	python3 -B tests/test_build34_uma_stage.py
+	python3 -B tests/test_build34_bo_fence_retire.py
+	python3 -B tests/test_build34_smu_pm.py
+	python3 -B tests/test_build34_apu_mem_budgets.py
+	python3 -B tests/test_build34_combo_plan_a.py
 
 $(TEST_BIN_DIR)/test_build34_uma_vram: tests/test_build34_uma_vram.cpp tools/build34_uma_vram.h | $(TEST_BIN_DIR)
 	$(CXX) $(CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all $< -o $@
@@ -418,6 +476,15 @@ $(TEST_BIN_DIR)/test_nmplugin_sampler_key: tests/test_nmplugin_sampler_key.m src
 .PHONY: test-nmplugin-sampler-key test-nmplugin-surface-key test-nmplugin-descriptor-mask test-nmplugin-refresh-surface-publish
 test-nmplugin-sampler-key: $(TEST_BIN_DIR)/test_nmplugin_sampler_key
 	./$(TEST_BIN_DIR)/test_nmplugin_sampler_key
+
+$(TEST_BIN_DIR)/test_nmplugin_desc_array: tests/test_nmplugin_desc_array.c src/nmplugin/nvmtl_spirv_desc.h Makefile | $(TEST_BIN_DIR)
+	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g \
+		-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer \
+		-Isrc/nmplugin tests/test_nmplugin_desc_array.c -o $@
+
+.PHONY: test-nmplugin-desc-array
+test-nmplugin-desc-array: $(TEST_BIN_DIR)/test_nmplugin_desc_array
+	./$(TEST_BIN_DIR)/test_nmplugin_desc_array
 
 test-nmplugin-surface-key:
 	python3 tests/test_nmplugin_surface_key.py

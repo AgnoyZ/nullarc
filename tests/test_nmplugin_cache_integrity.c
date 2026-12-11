@@ -18,13 +18,16 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include "nvmtl_cache_rec.h"
 
 static int g_failures;
+static _Atomic int g_checks;
 
 #define CHECK(cond) do { \
+    atomic_fetch_add(&g_checks, 1); \
     if (!(cond)) { \
         fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
         g_failures++; \
@@ -77,7 +80,8 @@ static void test_roundtrip(void)
     const uint16_t kinds[] = { NVMTL_CACHE_KIND_SPIRV, NVMTL_CACHE_KIND_FN_CONST,
                                NVMTL_CACHE_KIND_AIR_TEXT, NVMTL_CACHE_KIND_INDEX,
                                NVMTL_CACHE_KIND_REFLECT, NVMTL_CACHE_KIND_LINK,
-                               NVMTL_CACHE_KIND_VARIANT };
+                               NVMTL_CACHE_KIND_VARIANT, NVMTL_CACHE_KIND_LOWERED,
+                               NVMTL_CACHE_KIND_PIPELINE };
     for (size_t i = 0; i < sizeof kinds / sizeof kinds[0]; i++) {
         CHECK(nvmtl_cache_encode(rec, sizeof rec, payload, sizeof payload, kinds[i]) == 0);
         CHECK(nvmtl_cache_decode(rec, sizeof rec, sizeof payload, kinds[i], &body, &n) == NVMTL_CACHE_OK);
@@ -454,6 +458,291 @@ static void test_cross_version_entries(void)
     CHECK(nvmtl_spirv_is_whole(spv, spv_n - 4) == 0);
 }
 
+/* ---- Address-lowered (align guard) records ------------------------------- */
+
+static void lowered_key_for(uint8_t out[CC_SHA256_DIGEST_LENGTH], uint32_t flags, uint32_t env,
+                            const char *domain, const char *tag, const char *contract,
+                            const void *input, size_t len)
+{
+    nvmtl_lowered_key_inputs in;
+    memset(&in, 0, sizeof in);
+    in.flags = flags;
+    in.env_bits = env;
+    in.domain = domain;
+    in.xlate_tag = tag;
+    in.contract = contract;
+    in.input = input;
+    in.input_len = len;
+    CHECK(nvmtl_lowered_key(&in, out) == 0);
+}
+
+static void test_lowered_roundtrip(void)
+{
+    uint8_t spv[64];
+    const size_t spvn = make_spirv(spv, sizeof spv);
+    const uint32_t info[4] = { 0x5u, 16u, 0u, 7u };
+
+    uint8_t payload[NVMTL_LOWERED_HEADER_BYTES + sizeof spv];
+    const size_t payload_len = NVMTL_LOWERED_HEADER_BYTES + spvn;
+    CHECK(nvmtl_lowered_payload_encode(payload, sizeof payload, info, spv, spvn) == 0);
+    CHECK(nvmtl_cache_get32(payload + 0) == 0x5u);
+    CHECK(nvmtl_cache_get32(payload + 4) == 16u);
+    CHECK(nvmtl_cache_get32(payload + 8) == 0u);
+    CHECK(nvmtl_cache_get32(payload + 12) == 7u);
+
+    uint8_t rec[NVMTL_CACHE_HEADER_BYTES + sizeof payload];
+    const size_t rec_len = nvmtl_cache_encoded_size(payload_len);
+    CHECK(nvmtl_cache_encode(rec, sizeof rec, payload, payload_len, NVMTL_CACHE_KIND_LOWERED) == 0);
+    const uint8_t *pl = NULL;
+    size_t pln = 0;
+    CHECK(nvmtl_cache_decode(rec, rec_len, NVMTL_CACHE_LOWERED_MAX_BYTES,
+                             NVMTL_CACHE_KIND_LOWERED, &pl, &pln) == NVMTL_CACHE_OK);
+    uint32_t got[4] = { 0 };
+    const uint8_t *out = NULL;
+    size_t outn = 0;
+    CHECK(nvmtl_lowered_payload_decode(pl, pln, got, &out, &outn) == 0);
+    CHECK(got[0] == 0x5u && got[1] == 16u && got[2] == 0u && got[3] == 7u);
+    CHECK(outn == spvn && out == pl + NVMTL_LOWERED_HEADER_BYTES);
+    CHECK(memcmp(out, spv, spvn) == 0);
+
+    /* The kind tag is part of the contract: another kind is a miss. */
+    CHECK(nvmtl_cache_decode(rec, rec_len, NVMTL_CACHE_LOWERED_MAX_BYTES,
+                             NVMTL_CACHE_KIND_PIPELINE, &pl, &pln) == NVMTL_CACHE_ERR_KIND);
+
+    /* A zeroed info header is representable (encode with NULL info). */
+    uint8_t zero[NVMTL_LOWERED_HEADER_BYTES + sizeof spv];
+    CHECK(nvmtl_lowered_payload_encode(zero, sizeof zero, NULL, spv, spvn) == 0);
+    CHECK(nvmtl_lowered_payload_decode(zero, payload_len, got, &out, &outn) == 0);
+    CHECK(got[0] == 0 && got[3] == 0 && outn == spvn);
+}
+
+static void test_lowered_rejections(void)
+{
+    uint8_t spv[64];
+    const size_t spvn = make_spirv(spv, sizeof spv);
+    const uint32_t info[4] = { 1u, 8u, 1u, 2u };
+    uint8_t payload[NVMTL_LOWERED_HEADER_BYTES + sizeof spv];
+    const size_t payload_len = NVMTL_LOWERED_HEADER_BYTES + spvn;
+    CHECK(nvmtl_lowered_payload_encode(payload, sizeof payload, info, spv, spvn) == 0);
+
+    uint32_t got[4];
+    const uint8_t *out = NULL;
+    size_t outn = 0;
+
+    /* A short header (a torn 16-byte diagnostic prefix) is a miss. */
+    CHECK(nvmtl_lowered_payload_decode(payload, 0, got, &out, &outn) != 0);
+    CHECK(nvmtl_lowered_payload_decode(payload, NVMTL_LOWERED_HEADER_BYTES - 1, got, &out, &outn) != 0);
+    CHECK(nvmtl_lowered_payload_decode(payload, NVMTL_LOWERED_HEADER_BYTES, got, &out, &outn) != 0);
+
+    /* Truncated SPIR-V tail: drop the last instruction word. */
+    CHECK(nvmtl_lowered_payload_decode(payload, payload_len - 4, got, &out, &outn) != 0);
+    CHECK(nvmtl_lowered_payload_decode(payload, payload_len - 1, got, &out, &outn) != 0);
+
+    /* Bad magic / zero id bound in the tail. */
+    uint8_t bad[NVMTL_LOWERED_HEADER_BYTES + sizeof spv];
+    memcpy(bad, payload, payload_len);
+    nvmtl_cache_put32(bad + NVMTL_LOWERED_HEADER_BYTES, 0xdeadbeefu);
+    CHECK(nvmtl_lowered_payload_decode(bad, payload_len, got, &out, &outn) != 0);
+    memcpy(bad, payload, payload_len);
+    nvmtl_cache_put32(bad + NVMTL_LOWERED_HEADER_BYTES + 12, 0u);
+    CHECK(nvmtl_lowered_payload_decode(bad, payload_len, got, &out, &outn) != 0);
+
+    /* Oversize payloads are refused before any copy. */
+    CHECK(nvmtl_lowered_payload_encode(payload, sizeof payload, info, spv,
+                                       NVMTL_CACHE_LOWERED_MAX_BYTES) == -1);
+    CHECK(nvmtl_lowered_payload_encode(payload, NVMTL_LOWERED_HEADER_BYTES - 1, info, spv, 1) == -1);
+    CHECK(nvmtl_lowered_payload_encode(NULL, sizeof payload, info, spv, spvn) == -1);
+
+    /* Record-level rejection: wrong kind, wrong format version, one-bit flip,
+     * truncated record, claimed length over the bound. */
+    uint8_t rec[NVMTL_CACHE_HEADER_BYTES + sizeof payload];
+    const size_t rec_len = nvmtl_cache_encoded_size(payload_len);
+    CHECK(nvmtl_cache_encode(rec, sizeof rec, payload, payload_len, NVMTL_CACHE_KIND_LOWERED) == 0);
+    const uint8_t *pl = NULL;
+    size_t pln = 0;
+    CHECK(nvmtl_cache_decode(rec, rec_len, NVMTL_CACHE_LOWERED_MAX_BYTES,
+                             NVMTL_CACHE_KIND_PIPELINE, &pl, &pln) == NVMTL_CACHE_ERR_KIND);
+    nvmtl_cache_put16(rec + 4, (uint16_t)(NVMTL_CACHE_FORMAT_VERSION + 1u));
+    CHECK(nvmtl_cache_decode(rec, rec_len, NVMTL_CACHE_LOWERED_MAX_BYTES,
+                             NVMTL_CACHE_KIND_LOWERED, &pl, &pln) == NVMTL_CACHE_ERR_VERSION);
+    CHECK(nvmtl_cache_encode(rec, sizeof rec, payload, payload_len, NVMTL_CACHE_KIND_LOWERED) == 0);
+    rec[NVMTL_CACHE_HEADER_BYTES + NVMTL_LOWERED_HEADER_BYTES + 21] ^= 0x01u;
+    CHECK(nvmtl_cache_decode(rec, rec_len, NVMTL_CACHE_LOWERED_MAX_BYTES,
+                             NVMTL_CACHE_KIND_LOWERED, &pl, &pln) == NVMTL_CACHE_ERR_CHECKSUM);
+    CHECK(nvmtl_cache_encode(rec, sizeof rec, payload, payload_len, NVMTL_CACHE_KIND_LOWERED) == 0);
+    CHECK(nvmtl_cache_decode(rec, rec_len - 1, NVMTL_CACHE_LOWERED_MAX_BYTES,
+                             NVMTL_CACHE_KIND_LOWERED, &pl, &pln) == NVMTL_CACHE_ERR_LENGTH);
+    nvmtl_cache_put64(rec + 8, (uint64_t)NVMTL_CACHE_LOWERED_MAX_BYTES + 1u);
+    CHECK(nvmtl_cache_decode(rec, rec_len, NVMTL_CACHE_LOWERED_MAX_BYTES,
+                             NVMTL_CACHE_KIND_LOWERED, &pl, &pln) == NVMTL_CACHE_ERR_OVERSIZE);
+}
+
+static void test_lowered_key_sensitivity(void)
+{
+    uint8_t input[32];
+    for (size_t i = 0; i < sizeof input; i++) input[i] = (uint8_t)(i * 3u + 1u);
+    uint8_t base[CC_SHA256_DIGEST_LENGTH], other[CC_SHA256_DIGEST_LENGTH];
+
+    lowered_key_for(base, 0, NVMTL_LOWERED_ENV_UBO | NVMTL_LOWERED_ENV_ALIGN_GUARD,
+                    "ag_render_v1", "tag-a1-u2", "a1", input, sizeof input);
+    /* Same inputs -> same key. */
+    lowered_key_for(other, 0, NVMTL_LOWERED_ENV_UBO | NVMTL_LOWERED_ENV_ALIGN_GUARD,
+                    "ag_render_v1", "tag-a1-u2", "a1", input, sizeof input);
+    CHECK(memcmp(base, other, sizeof base) == 0);
+
+    /* Every field that changes the lowered output changes the key. */
+    lowered_key_for(other, 1, NVMTL_LOWERED_ENV_UBO | NVMTL_LOWERED_ENV_ALIGN_GUARD,
+                    "ag_render_v1", "tag-a1-u2", "a1", input, sizeof input);
+    CHECK(memcmp(base, other, sizeof base) != 0);                 /* flags */
+    lowered_key_for(other, 0, NVMTL_LOWERED_ENV_UBO,
+                    "ag_render_v1", "tag-a1-u2", "a1", input, sizeof input);
+    CHECK(memcmp(base, other, sizeof base) != 0);                 /* align guard bit */
+    lowered_key_for(other, 0, NVMTL_LOWERED_ENV_UBO | NVMTL_LOWERED_ENV_ALIGN_GUARD | NVMTL_LOWERED_ENV_LOWER_EX,
+                    "ag_render_v1", "tag-a1-u2", "a1", input, sizeof input);
+    CHECK(memcmp(base, other, sizeof base) != 0);                 /* lower_ex availability */
+    lowered_key_for(other, 0, NVMTL_LOWERED_ENV_UBO | NVMTL_LOWERED_ENV_ALIGN_GUARD,
+                    "ag_g_v1", "tag-a1-u2", "a1", input, sizeof input);
+    CHECK(memcmp(base, other, sizeof base) != 0);                 /* domain */
+    lowered_key_for(other, 0, NVMTL_LOWERED_ENV_UBO | NVMTL_LOWERED_ENV_ALIGN_GUARD,
+                    "ag_render_v1", "tag-b2-u2", "a1", input, sizeof input);
+    CHECK(memcmp(base, other, sizeof base) != 0);                 /* translator tag */
+    lowered_key_for(other, 0, NVMTL_LOWERED_ENV_UBO | NVMTL_LOWERED_ENV_ALIGN_GUARD,
+                    "ag_render_v1", "tag-a1-u2", "a2", input, sizeof input);
+    CHECK(memcmp(base, other, sizeof base) != 0);                 /* contract version */
+    input[sizeof input - 1] ^= 0x80u;
+    lowered_key_for(other, 0, NVMTL_LOWERED_ENV_UBO | NVMTL_LOWERED_ENV_ALIGN_GUARD,
+                    "ag_render_v1", "tag-a1-u2", "a1", input, sizeof input);
+    CHECK(memcmp(base, other, sizeof base) != 0);                 /* one input byte */
+
+    /* A shorter input is not the same input. */
+    lowered_key_for(other, 0, NVMTL_LOWERED_ENV_UBO | NVMTL_LOWERED_ENV_ALIGN_GUARD,
+                    "ag_render_v1", "tag-a1-u2", "a1", input, sizeof input - 1);
+    CHECK(memcmp(base, other, sizeof base) != 0);
+}
+
+static void test_pipeline_key_sensitivity(void)
+{
+    nvmtl_pipeline_cache_key_inputs in;
+    memset(&in, 0, sizeof in);
+    in.vendor_id = 0x1002u;
+    in.device_id = 0x15bfu;
+    in.driver_version = 1u;
+    for (int i = 0; i < 16; i++) in.pipeline_cache_uuid[i] = (uint8_t)(0x40 + i);
+
+    uint8_t base[CC_SHA256_DIGEST_LENGTH], other[CC_SHA256_DIGEST_LENGTH];
+    CHECK(nvmtl_pipeline_cache_key(&in, base) == 0);
+    CHECK(nvmtl_pipeline_cache_key(&in, other) == 0);
+    CHECK(memcmp(base, other, sizeof base) == 0);
+
+    in.vendor_id ^= 1u;   CHECK(nvmtl_pipeline_cache_key(&in, other) == 0); CHECK(memcmp(base, other, sizeof base) != 0);
+    in.vendor_id ^= 1u;
+    in.device_id ^= 1u;   CHECK(nvmtl_pipeline_cache_key(&in, other) == 0); CHECK(memcmp(base, other, sizeof base) != 0);
+    in.device_id ^= 1u;
+    in.driver_version ^= 1u; CHECK(nvmtl_pipeline_cache_key(&in, other) == 0); CHECK(memcmp(base, other, sizeof base) != 0);
+    in.driver_version ^= 1u;
+    in.pipeline_cache_uuid[15] ^= 0x01u;
+    CHECK(nvmtl_pipeline_cache_key(&in, other) == 0);
+    CHECK(memcmp(base, other, sizeof base) != 0);
+    in.pipeline_cache_uuid[15] ^= 0x01u;
+    in.contract = "a2";
+    CHECK(nvmtl_pipeline_cache_key(&in, other) == 0);
+    CHECK(memcmp(base, other, sizeof base) != 0);
+    CHECK(nvmtl_pipeline_cache_key(NULL, other) == -1);
+}
+
+/* Multiple processes replace one lowered record concurrently while this
+ * process reads it.  Atomic rename means every read sees one whole record,
+ * never a mixture, and no temp file is left behind. */
+#define PROCESS_WRITERS 4
+#define PROCESS_LOOPS   60
+
+static void test_lowered_concurrent_processes(void)
+{
+    char dir[] = "/tmp/nvmtl-cache-test-XXXXXX";
+    CHECK(mkdtemp(dir) != NULL);
+    char path[PATH_MAX];
+    CHECK(path_join(path, sizeof path, dir, "ag1.shared.nvc1"));
+
+    uint8_t spv[64];
+    const size_t spvn = make_spirv(spv, sizeof spv);
+    const uint32_t info[4] = { 0, 0, 0, 0 };
+    uint8_t payload[NVMTL_LOWERED_HEADER_BYTES + sizeof spv];
+    CHECK(nvmtl_lowered_payload_encode(payload, sizeof payload, info, spv, spvn) == 0);
+    const size_t payload_len = NVMTL_LOWERED_HEADER_BYTES + spvn;
+    const size_t rec_size = nvmtl_cache_encoded_size(payload_len);
+
+    pid_t kids[PROCESS_WRITERS];
+    for (int p = 0; p < PROCESS_WRITERS; p++) {
+        pid_t pid = fork();
+        CHECK(pid >= 0);
+        if (pid == 0) {
+            int errors = 0;
+            uint8_t mine[NVMTL_LOWERED_HEADER_BYTES + sizeof spv];
+            const uint32_t tag_info[4] = { (uint32_t)(p + 1), 0, 0, 0 };
+            if (nvmtl_lowered_payload_encode(mine, sizeof mine, tag_info, spv, spvn) != 0) _exit(2);
+            for (int i = 0; i < PROCESS_LOOPS; i++) {
+                uint8_t *rec = malloc(rec_size);
+                if (!rec || nvmtl_cache_encode(rec, rec_size, mine, payload_len,
+                                               NVMTL_CACHE_KIND_LOWERED) != 0) {
+                    free(rec); errors++; break;
+                }
+                const char *step = NULL;
+                if (nvmtl_cache_write_atomic(path, rec, rec_size, &step) != 0) errors++;
+                free(rec);
+            }
+            _exit(errors ? 1 : 0);
+        }
+        kids[p] = pid;
+    }
+
+    /* Let the writers get past fork and start replacing the record. */
+    usleep(2000);
+    int live = PROCESS_WRITERS, reads = 0, errors = 0;
+    while (live > 0) {
+        for (int j = 0; j < 64; j++) {
+            size_t n = 0;
+            uint8_t *buf = nvmtl_cache_read_file(path, rec_size, &n);
+            if (!buf) continue;
+            const uint8_t *pl = NULL; size_t pln = 0;
+            uint32_t got[4]; const uint8_t *spv_out = NULL; size_t spv_n = 0;
+            if (nvmtl_cache_decode(buf, n, NVMTL_CACHE_LOWERED_MAX_BYTES,
+                                   NVMTL_CACHE_KIND_LOWERED, &pl, &pln) != NVMTL_CACHE_OK ||
+                nvmtl_lowered_payload_decode(pl, pln, got, &spv_out, &spv_n) != 0 ||
+                got[0] < 1 || got[0] > PROCESS_WRITERS ||
+                spv_n != spvn || memcmp(spv_out, spv, spvn) != 0) {
+                errors++;
+            } else {
+                reads++;
+            }
+            free(buf);
+        }
+        int status = 0;
+        pid_t w;
+        while ((w = waitpid(-1, &status, WNOHANG)) > 0) {
+            CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+            live--;
+        }
+        if (w < 0 && errno == ECHILD) break;
+    }
+    for (int p = 0; p < PROCESS_WRITERS; p++) { int st; (void)waitpid(kids[p], &st, 0); }
+
+    CHECK(errors == 0);
+    CHECK(reads > 0);
+    CHECK(count_temp_files(dir) == 0);
+
+    size_t n = 0;
+    uint8_t *buf = nvmtl_cache_read_file(path, rec_size, &n);
+    CHECK(buf != NULL);
+    if (buf) {
+        const uint8_t *pl = NULL; size_t pln = 0;
+        CHECK(nvmtl_cache_decode(buf, n, NVMTL_CACHE_LOWERED_MAX_BYTES,
+                                 NVMTL_CACHE_KIND_LOWERED, &pl, &pln) == NVMTL_CACHE_OK);
+        free(buf);
+    }
+    unlink(path);
+    rmdir(dir);
+}
+
 int main(void)
 {
     test_roundtrip();
@@ -465,11 +754,16 @@ int main(void)
     test_atomic_write();
     test_concurrent_writers();
     test_cross_version_entries();
+    test_lowered_roundtrip();
+    test_lowered_rejections();
+    test_lowered_key_sensitivity();
+    test_pipeline_key_sensitivity();
+    test_lowered_concurrent_processes();
 
     if (g_failures) {
         fprintf(stderr, "%d cache integrity check(s) failed\n", g_failures);
         return 1;
     }
-    printf("cache integrity: all checks passed\n");
+    printf("cache integrity: all %d checks passed\n", atomic_load(&g_checks));
     return 0;
 }
