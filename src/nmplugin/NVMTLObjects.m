@@ -9,6 +9,7 @@
 #import <Metal/Metal.h>
 
 void nvlog(const char *fmt, ...);
+static int nvmtl_phoenix_color_gtt(uint32_t format, uint32_t type);
 
 #import "NVMTLObjects.h"
 #import "nvmtl_sampler_key.h"
@@ -976,11 +977,25 @@ static BOOL nvmtl_function_writes_texture(NVMTLFunction *fn, NSUInteger index) {
     NSArray *bindings = fn ? nvmtl_function_reflection(fn)[@"bindings"] : nil;
     if (![bindings isKindOfClass:[NSArray class]]) return NO;
     for (NSDictionary *b in bindings) {
-        if (![b isKindOfClass:[NSDictionary class]] || [b[@"metal_index"] unsignedLongValue] != index) continue;
+        if (![b isKindOfClass:[NSDictionary class]]) continue;
         NSString *kind = b[@"kind"], *access = b[@"access"];
         if (![kind isKindOfClass:[NSString class]] || [kind hasPrefix:@"Embedded"] || [kind isEqualToString:@"Buffer"] || [kind isEqualToString:@"Sampler"]
             || [kind isEqualToString:@"StaticSampler"]) continue;
-        if ([kind isEqualToString:@"StorageImage"] || ([access isKindOfClass:[NSString class]] && ([access isEqualToString:@"Storage"] || [access isEqualToString:@"ReadWrite"] || [access isEqualToString:@"WriteOnly"]))) return YES;
+        // A TextureArray is an MPSImageBatch-style descriptor array: it covers
+        // [metal_index, metal_index + descriptor.count), not just its base
+        // index. StorageImageArray is its writable sibling. Scalar bindings
+        // keep the exact-index match.
+        const BOOL array = [kind isEqualToString:@"TextureArray"] || [kind isEqualToString:@"StorageImageArray"];
+        const NSUInteger base = [b[@"metal_index"] unsignedLongValue];
+        if (array) {
+            id desc = b[@"descriptor"];
+            const NSUInteger count = [desc isKindOfClass:[NSDictionary class]] && [desc[@"count"] isKindOfClass:[NSNumber class]]
+                                   ? [desc[@"count"] unsignedLongValue] : 0;
+            if (count) { if (index < base || index - base >= count) continue; }
+            else if (index < base || index >= 128) continue;   /* one texture band, no count in the reflection */
+        } else if (base != index) continue;
+        if ([kind isEqualToString:@"StorageImage"] || [kind isEqualToString:@"StorageImageArray"]
+            || ([access isKindOfClass:[NSString class]] && ([access isEqualToString:@"Storage"] || [access isEqualToString:@"ReadWrite"] || [access isEqualToString:@"WriteOnly"]))) return YES;
     }
     return NO;
 }
@@ -3963,6 +3978,8 @@ void nvmtl_heap_back(NVMTLHeap *h, NSUInteger size, int shared) {
     if (nvmtl_depthfmt_public(d.pixelFormat, &dvk, &dasp) == 0 || nvmtl_pixfmt_public(d.pixelFormat, &vkf, &bpp, &a8)) return nil;
     const uint32_t w = (uint32_t)d.width, hh = (uint32_t)d.height, mips = (uint32_t)(d.mipmapLevelCount ? d.mipmapLevelCount : 1);
     const uint32_t type = (uint32_t)d.textureType, layers = nvmtl_vk_layers_for_desc(type, (uint32_t)d.arrayLength, (uint32_t)d.depth);
+    // Automatic heaps can use a standalone image when their backing would bypass the Phoenix workaround.
+    if (nvmtl_phoenix_color_gtt(vkf, type)) return nil;
     const int wantStex = (d.usage & MTLTextureUsageShaderWrite) != 0;
     const uint32_t key[12] = { 1, w, hh, vkf, bpp, (uint32_t)a8, mips, (uint32_t)wantStex, type, layers, 0, 0 };
     NVMTLTexture *t = [NVMTLTexture new];
