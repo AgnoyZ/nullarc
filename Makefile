@@ -30,6 +30,7 @@ TESTS = $(TEST_BIN_DIR)/test_rdna3_discovery_uma \
         $(TEST_BIN_DIR)/test_build34_dcn_page_layout \
         $(TEST_BIN_DIR)/test_build34_dcn_flip_readback \
         $(TEST_BIN_DIR)/test_nmplugin_video_decode_gate \
+        $(TEST_BIN_DIR)/test_nmplugin_cache_integrity \
         $(TEST_BIN_DIR)/test_nmplugin_desc_array \
         $(TEST_BIN_DIR)/test_phx_smu_pm \
         $(TEST_BIN_DIR)/test_build34_bo_handle_dup
@@ -137,6 +138,11 @@ $(TEST_BIN_DIR)/test_r3n_abi: src/uapi/r3n_user_client.cpp src/winsys/radv_r3n_w
 $(TEST_BIN_DIR)/test_nmplugin_video_decode_gate: tests/test_nmplugin_video_decode_gate.c src/nmplugin/nvmtl_video_decode_gate.h | $(TEST_BIN_DIR)
 	$(CC) -std=c11 -Wall -Wextra -Werror -O2 $< -o $@
 
+$(TEST_BIN_DIR)/test_nmplugin_cache_integrity: tests/test_nmplugin_cache_integrity.c \
+        src/nmplugin/nvmtl_cache_rec.h src/nmplugin/nvmtl_cache_version.h | $(TEST_BIN_DIR)
+	$(CC) -std=gnu11 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined \
+	    -fno-sanitize-recover=all -Isrc/nmplugin $< -o $@
+
 # radv-darwin BO handle returned twice (mesa-patches-build34/0009): the shim's bos[] table
 # against a fake kext with PhxBringup's exact lowest-free-slot scan and a park hook inside
 # BO_FREE. Self-contained (no Mesa checkout), CPU only. The suite build asserts the FIXED
@@ -180,6 +186,7 @@ test: $(TESTS)
 	python3 -B tests/test_nmplugin_ws_mark_once.py
 	python3 -B tests/test_nmplugin_multisample_copy_guard.py
 	python3 -B tests/test_nmplugin_upload_ring.py
+	python3 -B tests/test_nmplugin_cache_wiring.py
 	python3 -B tests/test_nmplugin_nmxvt_registration.py
 	python3 -B tests/test_nmplugin_wave_size.py
 	python3 -B tests/test_nmplugin_cswave32_mock.py
