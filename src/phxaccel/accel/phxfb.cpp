@@ -42,10 +42,26 @@ void phxHoldInit(IOService *fb, unsigned bootHoldSec);   // phxagdc.cpp: debug.p
 
 #define PFBLOG(fmt, ...) IOLog("PhxFB: " fmt "\n", ##__VA_ARGS__)
 
+// Layer 3 quiesce barrier, implemented in nvrm-accel.cpp (same kext, separate translation unit).
+// They are no-ops until the asynchronous engine has been initialised by the first gated flip.
+extern "C" int  phxAccelIopAsyncDrainAll(void);
+extern "C" int  phxAccelIopAsyncActive(void);
+extern "C" void phxAccelIopAsyncHoldAll(void);
+extern "C" void phxAccelIopAsyncResumeAll(void);
+
 static int gAlias = 1;
 SYSCTL_INT(_debug, OID_AUTO, phxfb_alias, CTLFLAG_RW | CTLFLAG_LOCKED, &gAlias, 0,
            "1 = frames are copied into the scan-out through its system-RAM address (the carve-out), 0 = through the GPU's BAR");
 int gPhxZeroCopy = 0;
+// Layer 3: the asynchronous zero-copy flip gate. DEFAULT OFF. The asynchronous path is used only
+// when this AND debug.nvaccel_iop_async AND debug.nvaccel_iop_flip AND debug.phxfb_zerocopy are 1;
+// with this 0 the framebuffer behaves exactly like the proven synchronous 658A4E03 build.
+int gPhxZcAsync = 0;
+static int phxfb_zc_async_sysctl SYSCTL_HANDLER_ARGS;
+SYSCTL_PROC(_debug, OID_AUTO, phxfb_zc_async, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            nullptr, 0, phxfb_zc_async_sysctl, "I",
+            "1 = run PhxAMDFB zero-copy flips on the asynchronous thread_call worker (also needs "
+            "debug.nvaccel_iop_async, debug.nvaccel_iop_flip and debug.phxfb_zerocopy); 0 = proven synchronous path (default)");
 static SInt64 gZcFlips, gZcFaults, gZcFallbacks, gZcReuses, gZcTlbFlushes, gZcPendingWaits;
 static SInt64 gZcNotReadyAperture, gZcNotReadyGeometry, gZcNotReadyPeer;
 static SInt64 gZcScaledWakeDeferred;
@@ -298,6 +314,7 @@ static constexpr uint32_t kBlMax = 1024;   // the brightness parameter's range
 static IOService *phxBacklightCreate(PhxAMDFB *fb);
 
 static struct sysctl_oid *const kFbOids[] = { &sysctl__debug_phxfb_alias, &sysctl__debug_phxfb_zerocopy,
+                                              &sysctl__debug_phxfb_zc_async,
                                               &sysctl__debug_phxfb_zc_flips, &sysctl__debug_phxfb_zc_faults,
                                               &sysctl__debug_phxfb_zc_fallbacks, &sysctl__debug_phxfb_zc_reuses,
                                               &sysctl__debug_phxfb_zc_tlb_flushes, &sysctl__debug_phxfb_zc_pending_waits,
@@ -2769,6 +2786,14 @@ public:
     void publishCurrentMode() {
         const phx::hidpi::ModeEntry *e = fModes.count ? &fModes.mode[fModes.current] : nullptr;
         updateAperture();
+        // Layer 3: the bound WindowServer's next present may wait for an asynchronous flip. One
+        // refresh period and a quarter: a flip in flight lands at the next vblank, so a longer
+        // wait would only hold the compositor's thread (the frame is dropped instead). Republished
+        // from the measured mode so a 60 Hz fallback never inherits a 120 Hz bound.
+        {
+            const uint64_t frameUs = fFrameNs / 1000;
+            setProperty("NVRMFlipWaitUs", (unsigned long long)(frameUs + frameUs / 4), 64);
+        }
         // The one scaled geometry the DCN transaction has a generated plan for. Only this mode may
         // advertise its backing through AGDC; every other scaled candidate stays on the
         // compositor path (PhxAGDC reads this property on each 0x921/0x711 query).
@@ -2945,12 +2970,21 @@ public:
             PFBLOG("setDisplayMode 0x%x: depth %u is not offered", (unsigned)mode, (unsigned)depth);
             return kIOReturnUnsupported;
         }
+        // Layer 3: a mode switch reprograms the scanout the asynchronous worker also touches.
+        // Drain it here, before taking fZcLock (the worker's zcFlip takes that lock itself, so a
+        // blocking drain while holding it would deadlock). Then hold the entries draining across
+        // the switch: a straggling worker that has not programmed yet aborts instead of latching
+        // a surface against the old mode. A drain timeout demotes the gate, and fZcLock still
+        // serialises whatever was already programming.
+        const bool held = phxAccelIopAsyncActive();
+        if (held) { (void)phxAccelIopAsyncDrainAll(); phxAccelIopAsyncHoldAll(); }
         // External IOKit entry: take the single domain unconditionally so a mode change can
         // never overlap the producer or another lifecycle caller. No shared thread-owner state.
-        if (!fZcLock) return kIOReturnUnsupported;
+        if (!fZcLock) { if (held) phxAccelIopAsyncResumeAll(); return kIOReturnUnsupported; }
         IOLockLock(fZcLock);
         const IOReturn rc = setDisplayModeLocked(mode, depth);
         IOLockUnlock(fZcLock);
+        if (held) phxAccelIopAsyncResumeAll();
         return rc;
     }
 
@@ -3137,6 +3171,11 @@ public:
     // power and connection answers as NullMoth's NMIntelFB/NVRMFB give them: acknowledge at once, never queue on the
     // controller thread (a base-class power change waited 45 s for an acknowledge and froze WindowServer restarts)
     IOReturn setPowerState(unsigned long ordinal, IOService *) override {
+        // Layer 3: no asynchronous flip may program while HOME is taken for sleep. Hold the
+        // entries draining and drain them BEFORE fZcLock (the worker's zcFlip takes that lock;
+        // a blocking drain under it would deadlock). Wake resumes the worker after HOME restore.
+        const bool held = ordinal == 0 && phxAccelIopAsyncActive();
+        if (held) { phxAccelIopAsyncHoldAll(); (void)phxAccelIopAsyncDrainAll(); }
         // System sleep is display sleep for the frame path: recorded before HOME under the
         // same domain the producer uses, so a frame racing the transition is dropped under
         // the asleep counter rather than as a latch failure.
@@ -3155,6 +3194,7 @@ public:
             (void)zcHomeLocked(true, phx::dcnzc::kHomeReasonSleep);
         }
         if (fZcLock) IOLockUnlock(fZcLock);
+        if (!held && ordinal != 0) phxAccelIopAsyncResumeAll();
         handleEvent(ordinal ? kIOFBNotifyDidPowerOn : kIOFBNotifyWillPowerOff);
         return kIOPMAckImplied;
     }
@@ -3169,12 +3209,19 @@ public:
         }
         if (attribute == kIOWindowServerActiveAttribute) return kIOReturnSuccess;
         if (attribute == kIOPowerAttribute) {
+            // Layer 3: display power-off takes HOME under fZcLock, so quiesce the asynchronous
+            // worker without blocking first (a blocking drain here would wait on the very lock
+            // the worker's zcFlip needs). The in-flight flip is serialised by fZcLock below; a
+            // worker that has not programmed yet sees draining and aborts. Power-on resumes.
+            const bool held = value == 0 && phxAccelIopAsyncActive();
+            if (held) phxAccelIopAsyncHoldAll();
             // One non-recursive domain covers Adapter power, cursor disable and HOME. The
             // inner entries are already-owned variants; re-locking here would deadlock.
             if (fZcLock) IOLockLock(fZcLock);
             hiDpiPower(value != 0);
             displayPower(value != 0);
             if (fZcLock) IOLockUnlock(fZcLock);
+            if (!held && value != 0) phxAccelIopAsyncResumeAll();
             if (value) { IOReturn r = IOFramebuffer::setAttribute(attribute, value); handleEvent(kIOFBNotifyDidPowerOn);
                          return r == kIOReturnUnsupported ? kIOReturnSuccess : r; }
             handleEvent(kIOFBNotifyWillPowerOff);
@@ -3776,6 +3823,10 @@ bool PhxAMDFB::start(IOService *provider)
 void PhxAMDFB::stop(IOService *provider)
 {
     __atomic_store_n(&fStopping, true, __ATOMIC_RELEASE);
+    // Layer 3: prove no asynchronous flip is in flight or can program before the scanout and
+    // page tables below are torn down. No fZcLock is held here, so a bounded blocking drain is
+    // safe; a timeout demotes the gate and leaves the entries fail-closed.
+    if (phxAccelIopAsyncActive()) { phxAccelIopAsyncHoldAll(); (void)phxAccelIopAsyncDrainAll(); }
     if (phx::dcnzc::scaledRelease == &zcScaledReleaseThunk) phx::dcnzc::scaledRelease = nullptr;
     __atomic_store_n(&gPhxFbInstance, nullptr, __ATOMIC_RELEASE);
     gZcObs.enable(false);
@@ -3954,11 +4005,36 @@ static int phxfb_zerocopy_sysctl SYSCTL_HANDLER_ARGS
         if (fb) fb->zcEnableZeroCopy();
         else __atomic_store_n(&gPhxZeroCopy, 1, __ATOMIC_RELEASE);
     } else {
+        // Layer 3: close the asynchronous gate first, then prove no worker can program a flip
+        // before the zero-copy gate turns off and HOME is proven. Re-enabling zero-copy does not
+        // silently re-enable the asynchronous path; that stays an explicit second opt-in.
+        __atomic_store_n(&gPhxZcAsync, 0, __ATOMIC_RELEASE);
+        (void)phxAccelIopAsyncDrainAll();
         if (fb) (void)fb->zcDisableRequest();
         else __atomic_store_n(&gPhxZeroCopy, 0, __ATOMIC_RELEASE);
     }
     // With no framebuffer there is no HOME proof to publish; stop() already
     // invalidated the instance that owned the previous one.
+    return 0;
+}
+
+// Layer 3: debug.phxfb_zc_async. Closing the gate drains the worker before the write returns, so
+// no asynchronous flip can be programmed after the disable. Enabling is a plain store; the worker
+// re-reads all four gates before it programs anything.
+static int phxfb_zc_async_sysctl SYSCTL_HANDLER_ARGS
+{
+    int value = __atomic_load_n(&gPhxZcAsync, __ATOMIC_ACQUIRE);
+    const int error = sysctl_handle_int(oidp, &value, 0, req);
+    if (error || !req->newptr) return error;
+    if (value) {
+        phxAccelIopAsyncResumeAll();
+        __atomic_store_n(&gPhxZcAsync, 1, __ATOMIC_RELEASE);
+        PFBLOG("debug.phxfb_zc_async=1 -- PhxAMDFB zero-copy flips on the asynchronous worker (needs iop_async, iop_flip, phxfb_zerocopy)");
+    } else {
+        __atomic_store_n(&gPhxZcAsync, 0, __ATOMIC_RELEASE);
+        (void)phxAccelIopAsyncDrainAll();
+        PFBLOG("debug.phxfb_zc_async=0 -- proven synchronous zero-copy path");
+    }
     return 0;
 }
 
