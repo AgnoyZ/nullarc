@@ -1,0 +1,183 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Offline tests for PhxCPPC.kext (src/phxcppc): MSR layout, opt-in defaults, bundle metadata.
+
+The kext changes nothing until told to: start() only reads CPUID/MSRs and raises sysctls; every write path is behind
+an explicit `sysctl -w debug.phx_cppc_enable=1` / `phx_cppc_apply=1`. The request-register bitfield work
+(MSR_AMD_CPPC_REQ: max [7:0], min [15:8], desired [23:16], EPP [31:24]) is compiled from the real writeOne() body
+against a fake MSR file and run under ASan/UBSan, including the "per-CPU own limits" path that prevents a
+preferred-core cap and the enable seed that keeps an all-zero request from pinning cores at their lowest clock.
+"""
+from pathlib import Path
+import plistlib
+import re
+import subprocess
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+SRC = ROOT / 'src/phxcppc'
+CPP = SRC / 'PhxCPPC.cpp'
+TEXT = CPP.read_text()
+
+
+def function(source: str, signature: str) -> str:
+    """The function whose line starts with `signature`, through its matching closing brace."""
+    start = source.index(signature)
+    brace = source.index('{', start)
+    depth = 0
+    for i in range(brace, len(source)):
+        if source[i] == '{':
+            depth += 1
+        elif source[i] == '}':
+            depth -= 1
+            if depth == 0:
+                return source[start:i + 1] + '\n'
+    raise ValueError(signature)
+
+
+class PhxCPPCTests(unittest.TestCase):
+    def test_msr_layout_matches_amd_apm(self):
+        # AMD64 APM vol 2 / Linux msr-index.h
+        self.assertIn('kMsrCppcCap1 = 0xC00102B0', TEXT)          # MSR_AMD_CPPC_CAP1
+        self.assertIn('kMsrCppcEnable = 0xC00102B1', TEXT)        # MSR_AMD_CPPC_ENABLE
+        self.assertIn('kMsrCppcReq = 0xC00102B3', TEXT)           # MSR_AMD_CPPC_REQ
+        self.assertIn('kMsrHwcr = 0xC0010015', TEXT)             # MSR_K7_HWCR
+        self.assertIn('kMsrPStateStat = 0xC0010063', TEXT)        # MSR_K7_PSTATE_STAT (PstateId [2:0])
+        # EffFreqRO (CPUID 0x80000007 EDX[10]) switches to the read-only APerf/MPerf mirrors
+        self.assertIn('kMsrMperfRo = 0xC00000E7, kMsrAperfRo = 0xC00000E8, kMsrMperf = 0xE7, kMsrAperf = 0xE8', TEXT)
+        self.assertIn('(r[3] >> 10) & 1', TEXT)
+        self.assertIn('gSupported = (r[1] >> 27) & 1;', TEXT)    # CPUID Fn8000_0008 EBX[27]
+        self.assertIn('if (amd && maxExt >= 0x80000008)', TEXT)  # nothing read on a non-AMD CPU
+        self.assertIn('kHwcrCpbDis = 1ull << 25', TEXT)           # HWCR.CpbDis
+
+    def test_opt_in_defaults_and_guards(self):
+        # every tunable starts at "keep"; nothing is applied or enabled on load
+        self.assertIn('static int gSupported = 0, gEpp = -1, gMin = -1, gMax = -1, gApplied = 0, gEnabled = 0;', TEXT)
+        self.assertNotIn('PE_parse_boot_argn', TEXT)              # no boot-arg turns it on
+        for handler, guard in (('handleEnable', 'if (v != 1 || !gSupported)'),
+                                ('handleApply', 'if (v != 1 || !gSupported)'),
+                                ('handleBoost', 'if (v != 0 && v != 1)')):
+            body = function(TEXT, f'static int {handler}(')
+            self.assertIn(guard, body)
+            self.assertIn('if (err || !req->newptr)', body)        # a plain read never writes MSRs
+        # a CPU without MSR CPPC never starts: no lock, no sysctls, no service
+        start = function(TEXT, 'bool PhxCPPC::start(')
+        self.assertLess(start.index('if (!gSupported)'), start.index('gLock = IOLockAlloc();'))
+        self.assertIn('return false;', start[start.index('if (!gSupported)'):start.index('gLock = IOLockAlloc();')])
+        # out-of-range tunables are refused before anything is written
+        apply_ = function(TEXT, 'static int handleApply(')
+        self.assertIn('if (gEpp > 255) { IOLockUnlock(gLock); return EINVAL; }', apply_)
+        self.assertIn('if (gMax < lowest || gMax > highest) { IOLockUnlock(gLock); return EINVAL; }', apply_)
+        self.assertIn('if (gMin < lowest || gMin > highest || (gMax >= 0 && gMin > gMax)) { IOLockUnlock(gLock); return EINVAL; }',
+                      apply_)
+        # desired performance 0 = autonomous selection (EPP mode), never a fixed request
+        self.assertIn('keep &= ~0xff0000ull;', apply_)
+
+    def test_sysctls_registered_late_and_removed_on_stop(self):
+        oids = re.search(r'static struct sysctl_oid \*const kOids\[\] = \{(.*?)\};', TEXT, re.S).group(1)
+        names = re.findall(r'sysctl__debug_(phx_cppc_\w+)', oids)
+        self.assertEqual(names, ['phx_cppc_supported', 'phx_cppc_dump', 'phx_cppc_enable', 'phx_cppc_epp',
+                                 'phx_cppc_min', 'phx_cppc_max', 'phx_cppc_apply', 'phx_cppc_boost'])
+        for name in names:
+            self.assertEqual(TEXT.count(f'OID_AUTO, {name},'), 1, name)
+            self.assertEqual(TEXT.count(f'&sysctl__debug_{name}'), 1, name)
+        # injected by the bootloader, started before BSD: the oids go up from a deferred thread call
+        late = function(TEXT, 'void PhxCPPC::late(')
+        self.assertIn('for (struct sysctl_oid *o : kOids)\n        sysctl_register_oid(o);', late)
+        self.assertIn('thread_call_enter_delayed(regCall, d);', function(TEXT, 'bool PhxCPPC::start('))
+        stop = function(TEXT, 'void PhxCPPC::stop(')
+        self.assertIn('if (registered)\n        for (struct sysctl_oid *o : kOids)\n            sysctl_unregister_oid(o);', stop)
+        self.assertLess(stop.index('thread_call_cancel_wait(regCall);'), stop.index('sysctl_unregister_oid'))
+
+    def test_info_plist_metadata(self):
+        with open(SRC / 'Info.plist', 'rb') as f:
+            info = plistlib.load(f)
+        self.assertEqual(info['CFBundleIdentifier'], 'org.drip.PhxCPPC')
+        self.assertEqual(info['CFBundleExecutable'], 'PhxCPPC')
+        self.assertEqual(info['CFBundlePackageType'], 'KEXT')
+        self.assertEqual(info['CFBundleVersion'], info['CFBundleShortVersionString'])
+        # the kernel reports the kmod version: it must agree with the bundle
+        self.assertIn(f'KMOD_EXPLICIT_DECL(org.drip.PhxCPPC, "{info["CFBundleVersion"]}", _start, _stop)',
+                      (SRC / 'kmod_info.c').read_text())
+        personality = info['IOKitPersonalities']['PhxCPPC']
+        self.assertEqual(personality['IOClass'], 'PhxCPPC')
+        self.assertEqual(personality['IOProviderClass'], 'IOResources')
+        self.assertEqual(personality['IOMatchCategory'], 'PhxCPPC')
+        self.assertEqual(set(info['OSBundleLibraries']),
+                         {'com.apple.kpi.bsd', 'com.apple.kpi.iokit', 'com.apple.kpi.libkern',
+                          'com.apple.kpi.mach', 'com.apple.kpi.unsupported'})
+        # the only external KPI it needs beyond libkern: mp_rendezvous_no_intrs and cpu_number
+        self.assertIn('void mp_rendezvous_no_intrs(void (*action)(void *), void *arg);', TEXT)
+        self.assertIn('int cpu_number(void);', TEXT)
+        self.assertIn('com.apple.kpi.bsd', (SRC / 'Info.plist').read_text())   # proc_selfname/proc_selfpid
+
+    def test_request_bitfield_semantics_under_sanitizers(self):
+        """writeOne() compiled from the real source against a fake MSR file."""
+        body = function(TEXT, 'static void writeOne(')
+        struct = TEXT[TEXT.index('struct WriteOp {'):TEXT.index('static void writeOne(')]
+        # only the constants: the slice stops before the real rdmsr/wrmsr/cpuid instructions
+        consts = TEXT[TEXT.index('static constexpr uint32_t kMsrCppcCap1'):TEXT.index('static inline uint64_t rdmsr')]
+        harness = r'''
+#include <cstdint>
+#include <cstdio>
+#include <cassert>
+#include <cstring>
+''' + consts + struct + r'''
+static uint64_t msr[0x10000]; static int writes = 0;
+static inline uint64_t &M(uint32_t m) { return msr[m & 0xffff]; }   // as rdmsr/wrmsr index it
+static inline uint64_t rdmsr(uint32_t m) { return msr[m & 0xffff]; }
+static inline void wrmsr(uint32_t m, uint64_t v) { msr[m & 0xffff] = v; writes++; }
+''' + body + r'''
+static uint64_t cap1_for(int c) { return (uint64_t)(200 + c) | ((uint64_t)(64 + c) << 8) | ((uint64_t)(150 + c) << 16) | ((uint64_t)(230 + c) << 24); }
+int main() {
+    // enable (what 1) on a CPU whose firmware left REQ at 0: seed max = highest, min = lowest nonlinear, keep EPP
+    M(0xC00102B1) = 0; M(0xC00102B3) = 0x42ull << 24; M(0xC00102B0) = 0x2b | (0x40ull << 8) | (0x96ull << 16) | (0xe8ull << 24);
+    WriteOp en = {1, 0, 0}; writeOne(&en);
+    assert(M(0xC00102B1) == 1);
+    assert(M(0xC00102B3) == (0xe8 | (0x40ull << 8) | (0x42ull << 24)));   // max=232, min=64, des=0, epp kept
+    // enable again with a non-zero max: the request is left alone (no reseed), and enable is idempotent
+    uint64_t before = M(0xC00102B3); int w = writes; writeOne(&en); assert(M(0xC00102B3) == before && writes == w);
+    // request (what 2): epp only -> keep max/min, write epp, desired 0
+    M(0xC00102B3) = 0xe8 | (0x40ull << 8) | (0x11ull << 16) | (0x42ull << 24);
+    WriteOp epp = {2, (uint64_t)0x80 << 24, ~(0xffull << 24) & ~0xff0000ull, false, false};
+    writeOne(&epp);
+    assert(M(0xC00102B3) == (0xe8 | (0x40ull << 8) | (0x80ull << 24)));
+    // explicit max/min values are written as given
+    WriteOp lim = {2, 150 | ((uint64_t)70 << 8), ~0xffffull & ~0xff0000ull, false, false};
+    writeOne(&lim);
+    assert(M(0xC00102B3) == (150 | (70ull << 8) | (0x80ull << 24)));
+    // ownMax/ownMin: each CPU's CAP1 limits, so preferred cores keep their higher ceiling
+    for (int c = 0; c < 4; c++) { M(0xC00102B0) = cap1_for(c); WriteOp own = {2, 0, ~0xffffull & ~0xff0000ull, true, true}; writeOne(&own);
+        assert((M(0xC00102B3) & 0xff) == 230 + c); assert(((M(0xC00102B3) >> 8) & 0xff) == 64 + c); }
+    assert(M(0xC00102B3) >> 24 == 0x80);   // epp untouched by keepMask
+    // boost (what 3): HWCR.CpbDis set/cleared, other bits kept
+    M(0xC0010015) = 0x1000000; WriteOp boff = {3, 0, 0}; writeOne(&boff);
+    assert(M(0xC0010015) == (0x1000000 | (1ull << 25)));
+    WriteOp bon = {3, 1, 0}; writeOne(&bon);
+    assert(M(0xC0010015) == 0x1000000);
+    printf("ok\n");
+}
+'''
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / 'test.cpp'
+            path.write_text(harness)
+            binary = Path(temp) / 'test'
+            subprocess.run(['clang++', '-std=c++17', '-O1', '-g', '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
+                            str(path), '-o', str(binary)], check=True, capture_output=True)
+            result = subprocess.run([str(binary)], check=True, capture_output=True, timeout=20)
+            self.assertEqual(result.stdout, b'ok\n')
+
+    def test_dump_accumulator_is_signed_safe(self):
+        dump = function(TEXT, 'static int handleDump(')
+        # snprintf returns int: a negative return must not wrap the size_t offset, and IOMalloc may fail
+        self.assertIn('int n = snprintf(buf + o, cap - o,', dump)
+        self.assertIn('o += n > 0 ? static_cast<size_t>(n) : 0;', dump)
+        self.assertIn('for (int i = 0; n > 0 && o < cap - 160 && i < kMaxCpus; i++)', dump)
+        self.assertIn('if (o > cap)\n        o = cap;', dump)
+        self.assertIn('if (!buf) {\n        IOLockUnlock(gLock);\n        return ENOMEM;\n    }', dump)
+        self.assertNotRegex(dump, r'o \+= snprintf')
+
+
+if __name__ == '__main__':
+    unittest.main()
