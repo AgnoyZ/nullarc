@@ -30,6 +30,26 @@ connects that cache to the staged build34 submit/wait/ACK handlers. Its
 adapter requires a connection-bound owner and an independent prefix operation.
 See [Mesa transport pairing](../docs/BUILD34-SUBMIT-RECEIPT.md#mesa-transport-pairing).
 
+Patch 0009 fixes the Darwin BO table in `src/amd/common/darwin/ac_darwin_drm.c`
+(the Cobalt64 base, unchanged by 0001-0008): `acd_bo_free()` cleared
+`core->bos[handle]` only *after* the kernel `BO_FREE` ioctl, and PhxBringup reuses
+the lowest free slot at once, so a concurrent `acd_bo_alloc()` on another thread
+could receive the same handle inside that window and find the stale entry —
+`radv-darwin: kext returned BO handle 308 twice`, `-EIO` reported by RADV as
+`VK_ERROR_OUT_OF_DEVICE_MEMORY`, and a kernel BO leaked by the dup branch
+(observed 2026-12-01 in `qlmanage` and `Preview` on the 780M). The patch clears
+the entry under `bo_lock` (with the `N48N_MAX_BOS` bound) *before* the ioctl and
+makes the dup branch release the kernel BO, as `acd_create_bo_from_user_mem()`
+already did. It is userspace-only: `PhxBringup.cpp` is untouched. Reproduce and
+verify offline, no Mesa checkout needed:
+
+```sh
+make test-build34-bo-handle-dup         # fixed order, ASan+UBSan, + patch parse check
+make test-build34-bo-handle-dup-tsan    # fixed order, TSan
+make test-build34-bo-handle-dup-before  # unpatched order: reproduces the dup and the leak
+python3 -B tests/test_build34_bo_handle_dup_patch.py --mesa-source /path/to/mesa  # git apply --check, fwd and -R
+```
+
 `0001-radv-original34-immutable-ib-tail.patch` modifies exactly three MIT Mesa
 Darwin transport files. The input hashes and the 30-file build/test dependency
 closure are pinned by `tools/upstream34_layout/radv_ib_tail_sources.json`.
