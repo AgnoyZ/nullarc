@@ -35,8 +35,9 @@ static_assert(sizeof(PhxAGDCVendorInfo) == 0x2c, "AGDCVendorInfo_t is 0x2c");
 static_assert(sizeof(PhxAGDCGPUCapability) == 0xdc, "AGDCGPUCapability_t is 0xdc");
 
 static IOService *gPci = nullptr, *gFB = nullptr;   // held while the service is up
-static SInt64 gCmds = 0, gRefused = 0, gFbReplies = 0, gK5 = 0;
+static SInt64 gCmds = 0, gRefused = 0, gFbReplies = 0, gK5 = 0, gScaledK5 = 0;
 static int gLastRefused = 0, gLogged = 0;
+static int gLogged711 = 0;   // 0x711 type/result trace, independent of the generic command log
 
 // The header sizes the base as 0x110 (15.7.9); the padding keeps a larger Tahoe base inside this object, and
 // create() refuses when the running base says it is larger still.
@@ -50,27 +51,60 @@ public:
 };
 OSDefineMetaClassAndStructors(PhxDeviceControl, AppleGraphicsDeviceControl)
 
-// CVT reduced-blanking timing for the panel's mode (PhxFB's IOFBConfig), in nvrm-agdc-k5.h's word layout.
-static void panelTiming(uint32_t t[NVK5_TIMING_WORDS])
+static uint32_t fbU32(const char *key, uint32_t dflt)
 {
-    uint32_t w = 2560, h = 1600, mhz = 60000, ht = 0, vt = 0;
-    if (gFB) {
-        const char *keys[5] = { "PhxFBWidth", "PhxFBHeight", "PhxFBRefreshMilliHz", "PhxFBHTotal", "PhxFBVTotal" };
-        uint32_t *dst[5] = { &w, &h, &mhz, &ht, &vt };
-        for (int k = 0; k < 5; k++) {
-            OSObject *o = gFB->copyProperty(keys[k]);
-            if (OSNumber *n = OSDynamicCast(OSNumber, o)) *dst[k] = n->unsigned32BitValue();
-            OSSafeReleaseNULL(o);
-        }
+    OSObject *o = gFB ? gFB->copyProperty(key) : nullptr;
+    OSNumber *n = OSDynamicCast(OSNumber, o);
+    const uint32_t v = n ? n->unsigned32BitValue() : dflt;
+    OSSafeReleaseNULL(o);
+    return v;
+}
+
+static const char *capName(uint32_t type)
+{
+    switch (type) {
+    case NVK5_CAP_CSC: return "CSC";
+    case NVK5_CAP_GAMMA: return "gamma";
+    case NVK5_CAP_LINEARIZATION: return "linearization";
+    case NVK5_CAP_PLANESCALER: return "plane scaler";
+    case NVK5_CAP_CURSOR: return "cursor";
     }
+    return "capability";
+}
+
+// The panel timing plus the mode PhxFB is showing. Read on every 0x921/0x711 query, so a mode
+// change is reflected in the very next reply with nothing cached here.
+struct PanelMode {
+    uint32_t t[NVK5_TIMING_WORDS];
+    uint32_t rasterW = 2560, rasterH = 1600;    // PhxFBWidth/Height: the timing active area
+    uint32_t backingW = 2560, backingH = 1600;  // PhxFBModeBackingWidth/Height: what WS renders
+    uint32_t refreshMilliHz = 60000;
+    bool scaled = false;                        // PhxFB publishes only the verified DCN geometry
+};
+
+// CVT reduced-blanking timing for the panel's mode (PhxFB's IOFBConfig), in nvrm-agdc-k5.h's word layout.
+static void panelMode(PanelMode &pm)
+{
+    uint32_t w = fbU32("PhxFBWidth", 2560), h = fbU32("PhxFBHeight", 1600);
+    const uint32_t mhz = fbU32("PhxFBRefreshMilliHz", 60000), ht = fbU32("PhxFBHTotal", 0),
+                   vt = fbU32("PhxFBVTotal", 0);
+    pm.rasterW = w; pm.rasterH = h; pm.refreshMilliHz = mhz;
+    pm.backingW = fbU32("PhxFBModeBackingWidth", w);
+    pm.backingH = fbU32("PhxFBModeBackingHeight", h);
+    if (!pm.backingW || !pm.backingH) { pm.backingW = w; pm.backingH = h; }
+    // Only the geometry PhxFB marked verified may reach CoreDisplay as a scaled endpoint; any
+    // other registered candidate keeps the raster endpoint and stays on the compositor path.
+    pm.scaled = fbU32("PhxFBModeScaledVerified", 0) != 0 &&
+                (pm.backingW != w || pm.backingH != h) &&
+                pm.backingW <= 16384 && pm.backingH <= 16384;
     // the totals and refresh PhxAMDFB read off the display engine; CVT-RB (48/32/80 horizontal, 3/6/37 vertical) otherwise
     const uint32_t htot = ht > w ? ht : w + 160, vtot = vt > h ? vt : h + 46;
-    bzero(t, NVK5_TIMING_WORDS * sizeof(uint32_t));
-    t[NVK5_T_TAG] = NVK5_TIMING_TAG;
-    t[NVK5_T_HVIS] = w; t[NVK5_T_HSS] = w + 48; t[NVK5_T_HSE] = w + 80; t[NVK5_T_HTOT] = htot;
-    t[NVK5_T_VVIS] = h; t[NVK5_T_VSS] = h + 3; t[NVK5_T_VSE] = h + 9; t[NVK5_T_VTOT] = vtot;
-    t[NVK5_T_PCLK] = (uint32_t)((uint64_t)htot * vtot * mhz / 1000);
-    t[NVK5_T_REFRESH_MHZ] = mhz; t[NVK5_T_HSYNCPOS] = 1; t[NVK5_T_VSYNCPOS] = 0;
+    bzero(pm.t, NVK5_TIMING_WORDS * sizeof(uint32_t));
+    pm.t[NVK5_T_TAG] = NVK5_TIMING_TAG;
+    pm.t[NVK5_T_HVIS] = w; pm.t[NVK5_T_HSS] = w + 48; pm.t[NVK5_T_HSE] = w + 80; pm.t[NVK5_T_HTOT] = htot;
+    pm.t[NVK5_T_VVIS] = h; pm.t[NVK5_T_VSS] = h + 3; pm.t[NVK5_T_VSE] = h + 9; pm.t[NVK5_T_VTOT] = vtot;
+    pm.t[NVK5_T_PCLK] = (uint32_t)((uint64_t)htot * vtot * mhz / 1000);
+    pm.t[NVK5_T_REFRESH_MHZ] = mhz; pm.t[NVK5_T_HSYNCPOS] = 1; pm.t[NVK5_T_VSYNCPOS] = 0;
 }
 
 IOReturn PhxDeviceControl::vendor_doDeviceAttribute(unsigned int cmd, unsigned long *in, unsigned long inSize,
@@ -99,12 +133,35 @@ IOReturn PhxDeviceControl::vendor_doDeviceAttribute(unsigned int cmd, unsigned l
     // in software. The firmware lit the panel without telling its timing, so the answer carries the CVT reduced-blanking
     // timing of the mode (NullMoth's K5 replies, nvrm-agdc-k5.h).
     if (cmd == NVK5_CMD_LINKCONFIG || cmd == NVK5_CMD_FBCAPEX) {
-        uint32_t t[NVK5_TIMING_WORDS];
-        panelTiming(t);
+        PanelMode pm{}; panelMode(pm);
         int why = 0;
-        const int r = nvk5_answer(cmd, in, inSize, out, outSize ? *outSize : 0, t, sizeof t, &why);
+        const bool caps = cmd == NVK5_CMD_FBCAPEX;
+        uint32_t capType = 0;
+        if (caps && in && inSize == sizeof(struct NVAGDCFBExtCap))
+            capType = ((const struct NVAGDCFBExtCap *)in)->type;
+        const nvk5_head head = {pm.t, sizeof pm.t, pm.scaled};
+        int32_t selectedHead;
+        const int r = nvk5_answer_heads(cmd, in, inSize, out, outSize ? *outSize : 0,
+                                        &head, 1, &why, &selectedHead);
+        if (caps && gLogged711 < 40) { gLogged711++; AGLOG("0x711 type %#x -> r=%d why=%#x", capType, r, why); }
+        if (r == NVK5_R_LINK) {
+            if (pm.scaled) {
+                nvk5_link_apply_scaled((struct NVAGDCLinkConfig *)out, pm.backingW, pm.backingH);
+                if (OSAddAtomic64(1, &gScaledK5) < 4)
+                    AGLOG("0x921 scaled: backing %ux%u over raster %ux%u", pm.backingW, pm.backingH,
+                          pm.rasterW, pm.rasterH);
+            }
+        } else if (r == NVK5_R_CAPS && pm.scaled && capType == NVK5_CAP_PLANESCALER) {
+            // Only the plane-scaler record has the min/max descriptor pairs; the CSC/gamma/
+            // linearization/cursor records carry no geometry and must be left byte-exact.
+            nvk5_planescaler_apply_scaled((struct NVAGDCFBExtCap *)out, pm.backingW, pm.backingH,
+                                          pm.rasterW, pm.rasterH, pm.refreshMilliHz);
+            if (OSAddAtomic64(1, &gScaledK5) < 4)
+                AGLOG("0x711 scaled: %ux%u -> %ux%u, %u ms period", pm.backingW, pm.backingH,
+                      pm.rasterW, pm.rasterH, pm.refreshMilliHz ? 1000000u / pm.refreshMilliHz : 0u);
+        }
         if (r == NVK5_R_LINK || r == NVK5_R_CAPS) {
-            if (OSAddAtomic64(1, &gK5) < 8) AGLOG("command %#x answered (%s)", cmd, r == NVK5_R_LINK ? "link config" : "plane scaler");
+            if (OSAddAtomic64(1, &gK5) < 8) AGLOG("command %#x answered (%s)", cmd, r == NVK5_R_LINK ? "link config" : capName(capType));
             return kIOReturnSuccess;
         }
         if (gLogged < 40) { gLogged++; AGLOG("command %#x not answered (result %d, why %#x)", cmd, r, why); }
