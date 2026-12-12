@@ -524,6 +524,32 @@ static void testV2SurfaceReadyContract() {
     CHECK(has(arm, "owner_->surfaceReady().advance(now);"));
 }
 
+// ---- 5. the Stage 3B live-bringup fixes, asserted against the kernel-only source -------------------------------
+// Selector 125 op=2/op=3 must accept a zero-size, NON-NULL structureInput: IOKit points structureInput into the
+// Mach IPC buffer even when structureInputSize == 0, so the old `|| a->structureInput` term rejected every call
+// with kIOReturnBadArgument. VCN_CTX CREATE must not read the GCVM VmidLender identity (sp->hw), which is always 0
+// for a VCN-only client; the Device assigns its own MMHUB VMID 8..15 instead.
+static void testVcnStage3BFixes() {
+    const std::string cl = repoFile("src/phxbringup/v2/PhxNativeClient.cpp");
+    CHECK(!cl.empty());
+
+    const std::string stage = functionBody(cl, "IOReturn IOAccelPhxNativeClient::doVcnStageFw(");
+    CHECK(!stage.empty());
+    CHECK(has(stage, "if (a->structureInputDescriptor) return kIOReturnBadArgument;"));
+    CHECK(has(stage, "else if (a->structureInputSize != 0)"));
+    CHECK(!has(stage, "a->structureInputSize != 0 || a->structureInput"));
+    CHECK(!has(stage, "structureInputSize != 0 ||"));
+
+    const std::string ctx = functionBody(cl, "IOReturn IOAccelPhxNativeClient::doVcnCtx(");
+    CHECK(!ctx.empty());
+    CHECK(has(ctx, "ensureVmid()"));
+    CHECK(has(ctx, "info.vmid = 0"));
+    CHECK(!has(ctx, "info.vmid = sp->hw"));
+    CHECK(!has(ctx, "sp->hw <"));
+    CHECK(!has(ctx, "sp->hw >="));
+    CHECK(has(ctx, "sp->rootPhys"));
+}
+
 int main() {
     testNvrmEscape();
     testStatusMapping();
@@ -538,6 +564,7 @@ int main() {
     testCacheMaintAudit();
     testV2SurfaceShareRenegotiation();
     testV2SurfaceReadyContract();
+    testVcnStage3BFixes();
     fprintf(stderr, "test_v2_abi_parity: OK\n");
     return 0;
 }

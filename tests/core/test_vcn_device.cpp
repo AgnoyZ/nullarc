@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <atomic>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "os_sim_harness.h"
@@ -48,6 +49,7 @@ struct FakeBackend final : public vcn::Backend {
     uint32_t powerUps = 0, powerDowns = 0, programs = 0;
     uint32_t lastVmid = 0;
     uint64_t lastPt = 0;
+    std::vector<std::pair<uint32_t, uint64_t>> progCalls;   // every programVmid, in order
 
     Status powerUp() override {
         powerUps++;
@@ -84,6 +86,7 @@ struct FakeBackend final : public vcn::Backend {
         programs++;
         lastVmid = vmid;
         lastPt = pageTableBase;
+        progCalls.push_back({vmid, pageTableBase});
         return failProgram ? Status::Faulted : Status::Ok;
     }
     uint32_t fenceValue() override { return fence.load(std::memory_order_acquire); }
@@ -622,6 +625,69 @@ static void testConcurrentContexts() {
     CHECK_EQ(d.dev.errors(), 0ull);
 }
 
+// A VCN-only client has no GCVM VmidLender identity (sp->hw == 0), so the shell passes vmid 0 and the Device
+// must assign a dedicated MMHUB VMID 8..15 itself and program it before the first submission.
+static void testDeviceAssignedVmid() {
+    Dev d;
+    phxn_vcn_ctx_out out{};
+    uint32_t h = 0;
+    vcn::CtxInfo info{};
+    info.vmid = 0;                    // "let the Device choose" — the VCN-only-client path
+    info.pageTableBase = 0x100000ull;
+    info.pid = 4242;
+    CHECK(d.dev.create(1, mkCtx(), info, false, false, &h, &out) == Status::Ok);
+    CHECK_EQ(out.vmid, 8u);           // device slot 0 -> MMHUB VMID 8
+    CHECK_EQ(d.be.programs, 1u);      // programmed at create, without any sp->hw to copy
+    CHECK_EQ(d.be.lastVmid, 8u);
+    CHECK_EQ(d.be.lastPt, 0x100000ull);
+
+    // The first submit finds the cached base current: no redundant out-of-band program.
+    phxn_vcn_submit_out so{};
+    CHECK(d.dev.submit(1, mkSubmit(h), true, true, &so) == Status::Ok);
+    CHECK_EQ(d.be.programs, 1u);
+}
+
+// Two contexts whose device slots map to the same MMHUB VMID (slot & 7) have different page tables. Every create
+// and submit that switches the VMID must reprogram programMmhubVmid with the calling context's own base.
+static void testSharedMmhubVmidReprograms() {
+    Dev d;
+    phxn_vcn_ctx_out out{};
+    uint32_t hs[9] = {};
+    for (uint32_t i = 0; i < 8; i++) {
+        vcn::CtxInfo info{};
+        info.vmid = 0;
+        info.pageTableBase = 0x100000ull + (uint64_t(i) << 20);   // distinct 4 KiB-aligned roots
+        info.pid = 4242;
+        CHECK(d.dev.create(1, mkSmall(), info, false, false, &hs[i], &out) == Status::Ok);
+        CHECK_EQ(out.vmid, 8u + i);   // slots 0..7 -> VMIDs 8..15
+    }
+    // The ninth live context lands on device slot 8 -> MMHUB VMID 8, sharing with hs[0] (slot 0).
+    vcn::CtxInfo shared{};
+    shared.vmid = 0;
+    shared.pageTableBase = 0x200000ull;
+    shared.pid = 4242;
+    CHECK(d.dev.create(2, mkSmall(), shared, false, false, &hs[8], &out) == Status::Ok);
+    CHECK_EQ(out.vmid, 8u);
+
+    d.be.progCalls.clear();
+    phxn_vcn_submit_out so{};
+    // hs[0]'s base was displaced by the shared create's program; submitting it restores its own base.
+    CHECK(d.dev.submit(1, mkSubmit(hs[0]), true, true, &so) == Status::Ok);
+    CHECK_EQ(d.be.progCalls.size(), 1u);
+    CHECK_EQ(d.be.progCalls[0].first, 8u);
+    CHECK_EQ(d.be.progCalls[0].second, 0x100000ull);
+
+    // The shared context flips VMID 8 back to its base on its own submission.
+    CHECK(d.dev.submit(2, mkSubmit(hs[8]), true, true, &so) == Status::Ok);
+    CHECK_EQ(d.be.progCalls.size(), 2u);
+    CHECK_EQ(d.be.progCalls[1].first, 8u);
+    CHECK_EQ(d.be.progCalls[1].second, 0x200000ull);
+
+    // Repeating a submit for the same context is free: the cached base already matches.
+    CHECK(d.dev.submit(2, mkSubmit(hs[8]), true, true, &so) == Status::Ok);
+    CHECK_EQ(d.be.progCalls.size(), 2u);
+}
+
 int main() {
     testGateAndFirmware();
     testCreateAndQuotas();
@@ -631,6 +697,8 @@ int main() {
     testSuspendResume();
     testMultiContextSequence();
     testRingFullBusy();
+    testDeviceAssignedVmid();
+    testSharedMmhubVmidReprograms();
     testConcurrentContexts();
     printf("test_vcn_device: OK\n");
     return 0;
