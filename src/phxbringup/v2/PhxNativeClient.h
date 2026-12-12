@@ -37,6 +37,20 @@ private:
     IOReturn doSurfGpuMark(IOExternalMethodArguments *a);
     IOReturn doSurfShare(IOExternalMethodArguments *a);   // selector 23: export/import/release + arm/ready/present/cancel
 
+    // selectors 120..125: the non-root VCN 4.0.2 decode path (present in every build; runtime-gated by
+    // debug.phx_vcn_vt, except the root-only firmware stage, which is independent of that gate).
+    IOReturn doVcnCtx(IOExternalMethodArguments *a);
+    IOReturn doVcnCtxRelease(IOExternalMethodArguments *a);
+    IOReturn doVcnSubmit(IOExternalMethodArguments *a);
+    IOReturn doVcnWait(IOExternalMethodArguments *a);
+    IOReturn doVcnStats(IOExternalMethodArguments *a);
+    IOReturn doVcnStageFw(IOExternalMethodArguments *a);
+    // The ABI handle is CONNECTION-LOCAL (1..8): the Device's 1..64 handle is never exposed, so one client cannot
+    // name another connection's context.
+    uint32_t vcnLocalAlloc(uint32_t devHandle);
+    uint32_t vcnDevOf(uint32_t localHandle) const;
+    void     vcnLocalFree(uint32_t devHandle);
+
     // selectors 100..113 (compiled out with -DPHX_DEBUG_SELECTORS=0)
     IOReturn doDbgSmu(IOExternalMethodArguments *a);
     IOReturn doDbgPspRing(IOExternalMethodArguments *a);
@@ -80,6 +94,7 @@ private:
     uint32_t     pendFenceHandle_ = 0, pendFenceOffset_ = 0;
     uint64_t     pendFenceSeq_ = 0;
     bool         ctx_[PHXN_MAX_CTX + 1] = {};
+    uint32_t     vcnHandles_[PHXN_VCN_MAX_CTX + 1] = {};   // local 1..8 -> Device handle 1..64 (0 = free)
     phx_os_mutex *prepareLock_ = nullptr;
     volatile int32_t preparing_ = 0;
     phx::mm::BoTable table_;             // ~460 KiB: one per client, as the live bos[]/maps[] were

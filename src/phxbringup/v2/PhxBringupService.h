@@ -34,6 +34,7 @@
 #include "../core/mm/surface_share.h"
 #include "../core/mm/wired_budget.h"
 #include "../core/sched/surface_ready.h"
+#include "../core/vcn/vcn_device.h"
 #include "PhxV2Tables.h"
 
 class IOAccelPhxNativeClient;
@@ -154,6 +155,17 @@ public:
     phx::vm::VmidLender  &lender() { return lender_; }
     phx::sched::Scheduler &sched() { return sched_; }
 
+    // ---- VCN 4.0.2 non-root decode (selectors 120..125) -------------------------------------------------------
+    // `vcnEnabled` is debug.phx_vcn_vt: it latches the Device's gate from the sysctl on every call (so a runtime
+    // write takes effect on the next selector) and is false while the service is stopping. Ring/fence/stack live
+    // in kernel-private VMID 0, owned by this service; the client only ever submits its own GPUVM IB.
+    bool vcnEnabled();
+    phx::vcn::Device &vcn() { return vcn_; }
+    // Root-only firmware staging (selector 125): op 1 stages a <=4 KiB chunk of the payload at fw_buf+offset, op 2
+    // issues LOAD_IP_FW type 13 and latches the PSP's answer, op 3 reports the latch. No phxdebug needed.
+    IOReturn vcnStageFw(uint32_t op, uint32_t offset, uint32_t size, const void *bytes, uint64_t out[4]);
+    void publishVcnProps();
+
     // A client's context handle is bound to its BoTable; BoTable's mapper resolves the Space by handle.
     bool mapSys(uint32_t ctx, uint64_t va, phx_os_mem *mem, uint64_t off, uint64_t size);
     // A Shared BO's grant decides the PTE: never executable; writable only when the Bo holds ShareWrite.
@@ -188,6 +200,7 @@ public:
 
     // Registers the 65-row table once, on the first client (the live kext's lazy point).
     void registerSysctlsOnce();
+    void registerVcnSysctls();
 
 private:
     // The adapters that hand core/ the device's GPU view. Separate objects: IOService keeps single inheritance.
@@ -230,6 +243,42 @@ private:
             return d->sched_.resultLockFree(t);
         }
     } surfaceRetire_;
+
+    // The VCN hardware backend the shell owns: the kernel-private VMID-0 windows, SMU PowerUpVcn/PowerDownVcn, the
+    // VCN 4.0.2 DPG SRAM boot, WPTR kick and the fence page. It implements phx::vcn::Backend; every method is
+    // called by the Device with NO Device lock held. Nested, so it can reach the shell's private register/VRAM/PSP
+    // primitives. No client VA ever reaches it: the Device owns the client's vmid/page-table base.
+    struct VcnHw final : public phx::vcn::Backend {
+        PhxBringup *d = nullptr;
+        phx::Status powerUp() override;
+        phx::Status powerDown() override;
+        phx::Status kernelRing(uint32_t **ringKvaOut, uint32_t *ringDwordsOut, uint64_t *ringMcOut,
+                               uint64_t *fenceGpuVaOut, uint32_t *fenceDwordsOut) override;
+        phx::Status kick(uint64_t wptrDw) override;
+        uint32_t    fenceValue() override;
+
+        // ---- private helpers (no lock held by any caller) ----
+        bool     windows(uint64_t *endOut);
+        bool     rd(uint32_t reg, uint32_t *out);
+        bool     wr(uint32_t reg, uint32_t value);
+        bool     rmw(uint32_t reg, uint32_t clear, uint32_t set);
+        bool     pollReg(uint32_t reg, uint32_t mask, uint32_t expected, uint32_t timeoutUs, uint32_t *last);
+        void     zeroWindows();
+        bool     fwSharedInit();
+        bool     dpgBoot();
+        bool     dpgStop();
+        bool     sramPair(uint32_t seg1Offset, uint32_t value);
+        bool     smuPower(bool up);
+
+        // The fixed bring-up layout (mirrors tools/phxctl/vcnboot.cpp): 4 MiB above the 4 GiB UMA carve-out's TMR.
+        uint64_t stackOff_ = 0, contextOff_ = 0, fwSharedOff_ = 0, ringOff_ = 0, fenceOff_ = 0, windowsEnd_ = 0;
+        uint32_t ringDwords_ = PHXN_VCN_DEFAULT_RING_DW;
+        uint32_t sram_[128] = {};      // DPG SRAM (reg,value) pairs, staged through fwStage
+        uint32_t sramDwords_ = 0;
+        bool     up_ = false;
+        bool     dpgMode_ = false;
+        uint32_t powerUps_ = 0, powerDowns_ = 0;
+    } vcnHw_;
 
     static void watchdogTick(void *arg);
     static phx::Status bindBlocks(phx::ip::Device *dev, void *ctx);
@@ -330,6 +379,13 @@ private:
     phx::sched::SurfaceReady surfaces_;
     phx::ip::Device         ipDev_;
     phx::telemetry::PhxTelemetryTracker telemetry_;
+    phx::vcn::Device        vcn_;
+
+    // debug.phx_vcn_vt (its own row, outside the pinned 66) and the read-only VCN observables. The sysctl points at
+    // vcnGate_ directly; the Device gate is latched from it on every VCN selector, so a runtime write is honoured.
+    int32_t  vcnGate_ = 0;
+    volatile int64_t vcnDecodesSys_ = 0, vcnErrorsSys_ = 0;
+    volatile int32_t vcnCtxSys_ = 0, vcnPowerRefSys_ = 0, vcnResetsSys_ = 0;
 
     void         *watchdogTimer_ = nullptr;
     void         *pmTimer_ = nullptr;

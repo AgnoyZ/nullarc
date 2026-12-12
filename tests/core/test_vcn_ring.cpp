@@ -1,0 +1,113 @@
+// SPDX-License-Identifier: MIT
+// test_vcn_ring.cpp — the MMHUB VM-flush prefix and the single-IB decode packet placement.
+#include "os_sim_harness.h"
+
+#include "PhxVcnABI.h"
+#include "PhxVcnQueue.h"
+#include "vcn/vcn_ring.h"
+
+using namespace phx;
+using namespace phx::vcn;
+
+static constexpr uint32_t kPtBaseLo = 0x12345000u;
+static constexpr uint32_t kPtBaseHi = 0x00000001u;
+static constexpr uint64_t kPtBase = (uint64_t(kPtBaseHi) << 32) | kPtBaseLo;
+
+static void testVmFlush() {
+    uint32_t out[kVmFlushDwords];
+    uint32_t n = 0;
+    CHECK(encodeVmFlush(out, kVmFlushDwords, 9, kPtBase, &n));
+    CHECK_EQ(n, kVmFlushDwords);
+    // reg_wait(SEM, 1, 1)
+    CHECK_EQ(out[0], phx_vcn::kUnifiedRegWait);
+    CHECK_EQ(out[1], kMmhubInvEng0Sem << 2);
+    CHECK_EQ(out[2], 1u);
+    CHECK_EQ(out[3], 1u);
+    // reg_write(PT_BASE_LO, lo) where the index is 0x1A700 + 2*vmid
+    CHECK_EQ(out[4], phx_vcn::kUnifiedRegWrite);
+    CHECK_EQ(out[5], (kMmhubPtBaseLo0 + 18u) << 2);
+    CHECK_EQ(out[6], kPtBaseLo);
+    // reg_write(PT_BASE_HI, hi)
+    CHECK_EQ(out[7], phx_vcn::kUnifiedRegWrite);
+    CHECK_EQ(out[8], (kMmhubPtBaseHi0 + 18u) << 2);
+    CHECK_EQ(out[9], kPtBaseHi);
+    // reg_write_reg_wait(REQ=0x00F80000|(1<<vmid), ACK, mask 1<<vmid)
+    CHECK_EQ(out[10], phx_vcn::kUnifiedRegWrite);
+    CHECK_EQ(out[11], kMmhubInvEng0Req << 2);
+    CHECK_EQ(out[12], kMmhubInvReqBase | (1u << 9));
+    CHECK_EQ(out[13], phx_vcn::kUnifiedRegWait);
+    CHECK_EQ(out[14], kMmhubInvEng0Ack << 2);
+    CHECK_EQ(out[15], 1u << 9);
+    CHECK_EQ(out[16], 1u << 9);
+    // clear the semaphore, then wait for the low base to read back
+    CHECK_EQ(out[17], phx_vcn::kUnifiedRegWrite);
+    CHECK_EQ(out[18], kMmhubInvEng0Sem << 2);
+    CHECK_EQ(out[19], 0u);
+    CHECK_EQ(out[23], kPtBaseLo);
+
+    // Refusals: vmid 0/7/16, misaligned page table, capacity too small.
+    uint32_t dw = 0;
+    CHECK(!encodeVmFlush(out, kVmFlushDwords, 0, kPtBase, &dw));
+    CHECK(!encodeVmFlush(out, kVmFlushDwords, 7, kPtBase, &dw));
+    CHECK(!encodeVmFlush(out, kVmFlushDwords, 16, kPtBase, &dw));
+    CHECK(!encodeVmFlush(out, kVmFlushDwords, 8, kPtBase + 0x800, &dw));
+    CHECK(!encodeVmFlush(out, kVmFlushDwords - 1, 8, kPtBase, &dw));
+    CHECK(!encodeVmFlush(nullptr, kVmFlushDwords, 8, kPtBase, &dw));
+}
+
+static void testPlacement() {
+    CHECK(minimumRingDwords() >= 256u);
+    CHECK(minimumRingDwords() == (minimumRingDwords() & ~(minimumRingDwords() - 1u)));
+    CHECK(minimumRingDwords() <= PHXN_VCN_MAX_RING_DW);
+
+    uint32_t ring[1024];
+    for (uint32_t i = 0; i < 1024; i++) ring[i] = 0xDEADBEEFu;
+    RingPlacement p{};
+    CHECK(placeDecodeSubmission(ring, 1024, 0, 8, kPtBase, 0x20000, 4, 0x900000, 1, &p));
+    CHECK_EQ(p.vmFlushDwords, kVmFlushDwords);
+    // One INDIRECT_BUFFER command (5) + FENCE/TRAP/END (6) = 11 dwords starting at 24, padded to the 64-dword
+    // boundary: (24 + 11) % 64 = 35, so 29 NOOPs and a 40-dword body ending at 64.
+    CHECK_EQ(p.bodyDwords, 40u);
+    CHECK_EQ(p.nextWptrDw, 64u);
+    // Prefix is intact, then INDIRECT_BUFFER(vmid 8, va, dwords).
+    CHECK_EQ(ring[0], phx_vcn::kUnifiedRegWait);
+    CHECK_EQ(ring[kVmFlushDwords + 0], phx_vcn::kUnifiedIndirectBuffer);
+    CHECK_EQ(ring[kVmFlushDwords + 1], 8u);
+    CHECK_EQ(ring[kVmFlushDwords + 2], 0x20000u);
+    CHECK_EQ(ring[kVmFlushDwords + 3], 0u);
+    CHECK_EQ(ring[kVmFlushDwords + 4], 4u);
+    // FENCE, TRAP, END follow; the rest of the packet is NOOP padding.
+    CHECK_EQ(ring[kVmFlushDwords + 5], phx_vcn::kUnifiedFence);
+    CHECK_EQ(ring[kVmFlushDwords + 6], 0x900000u);
+    CHECK_EQ(ring[kVmFlushDwords + 7], 0u);
+    CHECK_EQ(ring[kVmFlushDwords + 8], 1u);
+    CHECK_EQ(ring[kVmFlushDwords + 9], phx_vcn::kUnifiedTrap);
+    CHECK_EQ(ring[kVmFlushDwords + 10], phx_vcn::kUnifiedEnd);
+    for (uint32_t i = kVmFlushDwords + 11; i < p.nextWptrDw; i++) CHECK_EQ(ring[i], phx_vcn::kUnifiedNoop);
+
+    // Wrap: place at a position whose 74-dword body crosses the end of the ring.
+    for (uint32_t i = 0; i < 1024; i++) ring[i] = 0xDEADBEEFu;
+    RingPlacement w{};
+    CHECK(placeDecodeSubmission(ring, 1024, 1000, 15, kPtBase, 0x30000, 8, 0x900000, 7, &w));
+    CHECK_EQ(ring[1000], phx_vcn::kUnifiedRegWait);          // prefix wraps at the end
+    CHECK(w.nextWptrDw > 1000u);
+    // Every dword of [1000, 1024) and [0, next-1024) was overwritten by the packet (no sentinel left in range).
+    for (uint32_t i = 1000; i < 1024; i++) CHECK(ring[i] != 0xDEADBEEFu);
+
+    // Refusals leave the ring untouched.
+    uint32_t before[1024];
+    for (uint32_t i = 0; i < 1024; i++) before[i] = ring[i];
+    CHECK(!placeDecodeSubmission(ring, 1024, 0, 7, kPtBase, 0x20000, 4, 0x900000, 1, &p));
+    CHECK(!placeDecodeSubmission(ring, 1024, 0, 8, kPtBase, 0x20002, 4, 0x900000, 1, &p));
+    CHECK(!placeDecodeSubmission(ring, 1024, 0, 8, kPtBase, 0x20000, 0, 0x900000, 1, &p));
+    CHECK(!placeDecodeSubmission(ring, 1000, 0, 8, kPtBase, 0x20000, 4, 0x900000, 1, &p));   // not pow2
+    CHECK(!placeDecodeSubmission(nullptr, 1024, 0, 8, kPtBase, 0x20000, 4, 0x900000, 1, &p));
+    for (uint32_t i = 0; i < 1024; i++) CHECK_EQ(ring[i], before[i]);
+}
+
+int main() {
+    testVmFlush();
+    testPlacement();
+    printf("test_vcn_ring: OK\n");
+    return 0;
+}

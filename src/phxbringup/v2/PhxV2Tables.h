@@ -270,9 +270,14 @@ static constexpr SelectorSpec kSelectors[] = {
     {PHXN_SEL_DBG_DOORBELL, "DBG_DOORBELL"}, {PHXN_SEL_DBG_SYSMEM, "DBG_SYSMEM"},
     {PHXN_SEL_DBG_ADOPTQ, "DBG_ADOPTQ"}, {PHXN_SEL_DBG_CLAIM, "DBG_CLAIM"},
     {PHXN_SEL_DBG_FAULT, "DBG_FAULT"},
+    // additive VCN 4.0.2 non-root decode selectors (Item #36 M2); they exist in every build, not behind
+    // PHX_DEBUG_SELECTORS, and are gated at runtime by debug.phx_vcn_vt (0 = kIOReturnUnsupported).
+    {PHXN_SEL_VCN_CTX, "VCN_CTX"}, {PHXN_SEL_VCN_CTX_RELEASE, "VCN_CTX_RELEASE"},
+    {PHXN_SEL_VCN_SUBMIT, "VCN_SUBMIT"}, {PHXN_SEL_VCN_WAIT, "VCN_WAIT"},
+    {PHXN_SEL_VCN_STATS, "VCN_STATS"}, {PHXN_SEL_VCN_STAGE_FW, "VCN_STAGE_FW"},
 };
 static constexpr uint32_t kSelectorCount = sizeof(kSelectors) / sizeof(kSelectors[0]);
-static_assert(kSelectorCount == 28, "0..8, 21, 22, 23 (additive), 30 and 100..114");
+static_assert(kSelectorCount == 34, "0..8, 21, 22, 23 (additive), 30, 100..114 and 120..125 (VCN)");
 
 // The one debug-selector gate: root AND the boot-arg phxdebug=1 (the live kext's rule). Compiled in unless a build
 // sets -DPHX_DEBUG_SELECTORS=0, so a release kext can drop the whole selector block.

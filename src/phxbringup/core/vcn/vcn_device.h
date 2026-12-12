@@ -1,0 +1,171 @@
+// SPDX-License-Identifier: MIT
+// vcn_device.h — the OS-agnostic VCN 4.0.2 decode engine of Item #36 Milestone 2.
+//
+// One Device per PhxBringup. It owns exactly the state machine the non-root ABI promises and nothing hardware-
+// specific: validation, per-connection quotas, the power reference count, the single kernel-owned ring bookkeeping,
+// per-submit serialization, the timeout / one-shot recovery policy, and the quarantine latch. The hardware work
+// (SMU PowerUpVcn/PowerDownVcn, the DPG SRAM boot, ring memory, WPTR, the fence page) is a Backend the shell
+// implements; it never sees a client VA and the Device never sees an IOReturn.
+//
+// D1 (locked): the ring, fence page and every kernel window live in kernel-private VMID 0 and are never mapped into
+// a client's GPUVM Space. A client's IB and buffers live in that client's own Space; a submission is executed under
+// the client's hardware VMID (8..15) after the MMHUB VM-flush prefix points that VMID at the client's page-table
+// base. An unprivileged ctx_out therefore carries ring_va = wb_va = doorbell_offset = 0.
+//
+// D2 (locked): no firmware blob is embedded or read here. The shell latches firmware into the PSP TMR (root
+// selector 125 or the debug LOAD_IP_FW path) and calls noteFirmwareLoaded(); an unprivileged create fails closed
+// with NotReady until that happened.
+//
+// Concurrency: one mutex (rank NONE). Every blocking Backend call (powerUp/powerDown/recovery) runs with NO lock
+// held, coordinated by the transition latch; a submit/kick and a fence read run under the lock (they never sleep).
+#pragma once
+
+#include "../os_iface.h"
+#include "../phx_err.h"
+#include "../../PhxVcnABI.h"
+
+namespace phx {
+namespace vcn {
+
+// What the shell implements. It owns the kernel-private VMID-0 windows and the SMU/PSP/MMIO sequences.
+class Backend {
+public:
+    virtual ~Backend() {}
+    // Exact sequence: Smu13::smuPowerVcn(true) + the VCN 4.0.2 DPG SRAM boot + unified-ring init. May sleep.
+    virtual Status powerUp() = 0;
+    // Drain + stop plan + Smu13::smuPowerVcn(false). May sleep.
+    virtual Status powerDown() = 0;
+    // Hands the Device the kernel-private ring (kva + dword count + MC address) and the fence page's GPU address.
+    // Called once, with no lock held; may allocate. Ok / NotReady.
+    virtual Status kernelRing(uint32_t **ringKvaOut, uint32_t *ringDwordsOut, uint64_t *ringMcOut,
+                              uint64_t *fenceGpuVaOut, uint32_t *fenceDwordsOut) = 0;
+    // HDP/cache drain, then UVD_RB_WPTR = wptrDw (and its doorbell if the platform needs one). Never sleeps.
+    virtual Status kick(uint64_t wptrDw) = 0;
+    // The newest FENCE value the engine wrote to the kernel fence page (0 when none). Never sleeps.
+    virtual uint32_t fenceValue() = 0;
+};
+
+// What the shell supplies for one context: the client's GPUVM identity.
+struct CtxInfo {
+    uint32_t vmid = 0;            // 8..15 (the connection's lent hardware VMID)
+    uint64_t pageTableBase = 0;   // that Space's root physical address (MMHUB VM_CONTEXT<vmid>)
+    uint32_t pid = 0;
+};
+
+class Device {
+public:
+    Status init(phx_os_ctx *os, Backend *backend);
+    void   destroy();
+
+    // debug.phx_vcn_vt: the fail-closed gate. When off every mutating call returns Unsupported.
+    void   setGate(bool on);
+    bool   gateOn() const { return __atomic_load_n(&gate_, __ATOMIC_ACQUIRE) != 0; }
+
+    // Latch the PSP's LOAD_IP_FW answer (type 13). Called from both the debug path and root selector 125.
+    void   noteFirmwareLoaded(uint64_t fwMc, uint32_t fwBytes);
+    bool   firmwareLoaded() const { return __atomic_load_n(&fwLoaded_, __ATOMIC_ACQUIRE) != 0; }
+    uint64_t firmwareMc() const { return fwMc_; }
+    uint32_t firmwareBytes() const { return fwBytes_; }
+
+    bool     faulted() const { return __atomic_load_n(&deviceFaulted_, __ATOMIC_ACQUIRE) != 0; }
+    bool     powered() const { return __atomic_load_n(&powered_, __ATOMIC_ACQUIRE) != 0; }
+    uint32_t ctxActive() const { return __atomic_load_n(&ctxActive_, __ATOMIC_ACQUIRE); }
+    uint32_t powerRef() const { return __atomic_load_n(&powerRef_, __ATOMIC_ACQUIRE); }
+    uint64_t decodes() const { return __atomic_load_n(&decodes_, __ATOMIC_ACQUIRE); }
+    uint64_t errors() const { return __atomic_load_n(&errors_, __ATOMIC_ACQUIRE); }
+    uint32_t resets() const { return __atomic_load_n(&resets_, __ATOMIC_ACQUIRE); }
+
+    // ---- selectors 120..124 -----------------------------------------------------------------------------------
+    // `handleOut` is the DEVICE handle (1..64); the shell maps it to a per-connection local handle 1..8.
+    Status create(uint32_t connId, const phxn_vcn_ctx_in &in, const CtxInfo &info, bool privileged,
+                  bool debugAllowed, uint32_t *handleOut, phxn_vcn_ctx_out *out);
+    Status release(uint32_t connId, uint32_t handle);
+    Status submit(uint32_t connId, const phxn_vcn_submit_in &in, bool covered, bool awake,
+                  phxn_vcn_submit_out *out);
+    Status wait(uint32_t connId, const phxn_vcn_wait_in &in, bool awake, phxn_vcn_wait_out *out);
+    void   stats(uint32_t connId, uint32_t handle, phxn_vcn_stats_out *out);
+
+    // ---- lifecycle ----------------------------------------------------------------------------------------------
+    // Every context of one connection (clientClose/free). Idempotent.
+    void   clientClose(uint32_t connId);
+    // Sleep: fail active contexts and power the block down. Resume: mark the block needing a re-boot.
+    void   suspendAll();
+    void   resumeAll();
+
+    // Pure validation, exposed so the tests and the shell agree on one rule set.
+    static Status validateCtxIn(const phxn_vcn_ctx_in &in, bool privileged, bool debugAllowed);
+    static Status validateSubmitIn(const phxn_vcn_submit_in &in);
+    static Status validateWaitIn(const phxn_vcn_wait_in &in);
+    // The arena a context would charge: stack + context + fw-shared + ring + fence + dpb frames + output frame.
+    static uint64_t ctxArenaBytes(const phxn_vcn_ctx_in &in, uint32_t ringDwords);
+
+private:
+    static constexpr uint32_t kMaxCtx = PHXN_VCN_MAX_TOTAL_CTX;
+    static constexpr uint32_t kRecentSeqs = 16;
+    static constexpr uintptr_t kEvent = 0x56434E31u;   // 'VCN1' condition event
+
+    struct Ctx {
+        bool     used = false;
+        uint32_t handle = 0;
+        uint32_t connId = 0;
+        uint32_t pid = 0;
+        uint32_t vmid = 0;
+        uint64_t pageTableBase = 0;
+        uint32_t codec = 0, width = 0, height = 0, bitDepth = 0, dpbSlots = 0, flags = 0;
+        uint64_t arenaBytes = 0;
+        uint32_t nextSeq = 1;                 // this context's newest issued + 1 (device-wide sequence space)
+        uint32_t retiredSeq = 0;
+        uint32_t recent[kRecentSeqs] = {};    // the last issued sequence numbers, so wait() can reject a foreign one
+        uint32_t recentPos = 0;
+        uint64_t decodes = 0, errors = 0;
+        bool     faulted = false;
+        bool     quarantined = false;
+    };
+
+    Ctx     *find(uint32_t connId, uint32_t handle);
+    Ctx     *findAny(uint32_t handle);
+    uint32_t freeSlot();
+    uint32_t liveForConn(uint32_t connId) const;
+    void     refreshRetired(Ctx &c, uint32_t fence);
+    void     failAllLocked();
+    // Serialization helpers. They may sleep and must be called with NO lock held.
+    Status   ensureRing();
+    Status   ensurePowered();
+    void     dropPower();
+    void     dropPowerBy(uint32_t n);
+    void     recover();
+
+    phx_os_ctx   *os_ = nullptr;
+    Backend      *backend_ = nullptr;
+    phx_os_mutex *lock_ = nullptr;
+
+    uint32_t *ringKva_ = nullptr;
+    uint32_t  ringDwords_ = 0;
+    uint64_t  ringMc_ = 0;
+    uint64_t  fenceGpuVa_ = 0;
+    uint32_t  fenceDwords_ = 0;
+    uint64_t  ringWptr_ = 0;          // monotonic dword position of the next packet
+    uint32_t  nextSeq_ = 1;           // device-wide dense FENCE sequence (never reset while the Device lives)
+
+    volatile int32_t  gate_ = 0;
+    volatile int32_t  fwLoaded_ = 0;
+    volatile int32_t  powered_ = 0;
+    volatile int32_t  deviceFaulted_ = 0;
+    volatile int32_t  suspended_ = 0;
+    volatile uint32_t powerRef_ = 0;
+    volatile uint32_t ctxActive_ = 0;
+    volatile uint32_t resets_ = 0;
+    volatile uint64_t decodes_ = 0;
+    volatile uint64_t errors_ = 0;
+    uint64_t fwMc_ = 0;
+    uint32_t fwBytes_ = 0;
+
+    uint32_t transition_ = 0;         // 1 while a blocking Backend power op runs (under lock_)
+    bool     ringReady_ = false;      // both guarded by lock_
+    bool     ringIniting_ = false;
+
+    Ctx      ctx_[kMaxCtx]{};
+};
+
+} // namespace vcn
+} // namespace phx
