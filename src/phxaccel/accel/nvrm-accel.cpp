@@ -28,6 +28,7 @@
 #include "IOAccelAllocationInfo.h"
 #include "IOAccelSubmitter2.h"
 #include "PhxTelemetry.h"
+#include "phx_iop_copy.h"
 #endif
 #include "../nvrm_gpuva_abi.h"
 class NVMemoryMap;
@@ -47,6 +48,9 @@ static void               nvAccelWriteStamp(int index, unsigned int value);
 #define ALOG(fmt, ...) do { kprintf(NV_LOG_TAG fmt "\n", ##__VA_ARGS__); IOLog(NV_LOG_TAG fmt "\n", ##__VA_ARGS__); } while (0)
 #include <libkern/c++/OSSymbol.h>
 #include "nvrm_vram_abi.h"
+#include "phx_dcn_zerocopy.h"   // PhxSurfResolveEsc / PhxSurfPresentEsc: the kernel-to-kernel latch contract
+#include "phx_dcn_handoff.h"    // isScaledHidpiBacking / scaledAsleepNoOp: the scaled layout rule
+#include "phx_zc_async.h"       // Layer 3: the host-testable PhxAMDFB asynchronous flip state machine
 #include <IOKit/IODeviceMemory.h>
 #include "tahoe_fwd.h"   // macOS 26: inherited slots Apple no longer exports, forwarded through its vtables
 #include "nvaccel_stubs.h"
@@ -56,6 +60,7 @@ static void               nvAccelWriteStamp(int index, unsigned int value);
 #include <sys/sysctl.h>
 #include <libkern/OSAtomic.h>
 extern int gPhxZeroCopy;
+extern int gPhxZcAsync;   // phxfb.cpp: debug.phxfb_zc_async, default 0
 extern "C" {   // kern/thread_call.h and kern/clock.h clash with the family headers here, so the KPIs are declared by hand
 struct thread_call *thread_call_allocate(void (*func)(void *, void *), void *param0);
 int thread_call_enter_delayed(struct thread_call *call, uint64_t deadline);
@@ -66,6 +71,14 @@ uint64_t mach_absolute_time(void);
 void absolutetime_to_nanoseconds(uint64_t abstime, uint64_t *result);
 void proc_selfname(char *buf, int size);
 }
+// Layer 3 quiesce barrier, exported to phxfb.cpp (same kext, separate translation unit). These are
+// no-ops until the asynchronous engine has been initialised by the first gated flip.
+extern "C" int  phxAccelIopAsyncDrainAll(void);
+extern "C" int  phxAccelIopAsyncActive(void);
+extern "C" int  phxAccelIopAsyncReady(void);
+extern "C" void phxAccelIopAsyncClearFaultLatch(void);
+extern "C" void phxAccelIopAsyncHoldAll(void);
+extern "C" void phxAccelIopAsyncResumeAll(void);
 static volatile SInt64 gCntVmAlloc, gCntVmAllocBytes, gCntVmDealloc, gCntVmDeallocBytes, gCntVmRefused,
                        gCntResNew, gCntResFree, gCntMapCommit, gCntMapRelease, gCntMapFree;
 static void nvaccelInstallSysctl(void);
@@ -1251,6 +1264,7 @@ public:
 
 static int    gNvIop = 0;
 static SInt64 gCntIopOk, gCntIopFail, gCntIopEmpty, gCntIopSrcRes, gCntIopSrcSurf, gCntIopBlank;
+static SInt64 gCntIopNoPresentEvidence;   // the transaction carried no composited version: scanout still runs
 static SInt64 gCntIopOkHead[kNvMaxFB];
 #define NVIOP_LOG_MAX 40
 static unsigned gIopLogs = 0;
@@ -1297,8 +1311,16 @@ IOReturn NVDisplayPipe::validateTransaction(IOAccelDisplayPipeTransaction2 *)
 }
 
 static bool nvAccelIopAsyncBusy(const void *pipe);
+// Layer 3: returns 1 when the asynchronous engine owns this pipe, and sets *complete to the
+// engine's completion verdict (busy or awaiting its latch tick => false). Returns 0 for a pipe
+// with no outstanding asynchronous work, so the proven synchronous completion logic runs unchanged.
+static int nvAccelPhxAsyncCompletion(const void *pipe, bool *complete);
 static int gIopBench;   // debug.nvaccel_iop_bench: 1 = time a read-only pass over the next copied frame's source
 static SInt64 gIopReadUs, gIopCopyUs, gIopCopyUsMax, gIopCopyUsSum;
+// Dedicated completed-CPU-copy accounting for head 0.  The older source/ok counters also count
+// zero-copy flips and suppressed frames, so they cannot prove copies resumed; these two are
+// incremented only after the CPU copy loop completed a frame for head 0.
+static SInt64 gCntIopCopyH0, gIopCopyH0UsSum;
 // The present cadence against the panel's (PhxFB's VBL tick, phxfb.cpp): gaps between copied frames of about one
 // refresh, two, three, or more (idle), and the summed delay from the last tick to each present.
 extern uint64_t gPhxVblLastAbs, gPhxFrameAbs;
@@ -1371,7 +1393,13 @@ static int gIopVsync = 0;   // phxboot turns it on once the panel is armed
 static SInt64 gCntIopVsyncWaits, gCntIopVsyncLate;
 bool NVDisplayPipe::isTransactionComplete(IOAccelDisplayPipeTransaction2 *)
 {
-    if (gNvIop == 0 || nvAccelIopAsyncBusy(this)) return false;
+    if (gNvIop == 0) return false;
+    // Layer 3: an asynchronous PhxAMDFB frame completes on its own programmed VBL sequence,
+    // captured by the worker AFTER zcFlip returned. A pipe with no outstanding async work falls
+    // through to the unchanged synchronous logic below.
+    bool phxComplete = false;
+    if (nvAccelPhxAsyncCompletion(this, &phxComplete)) return phxComplete;
+    if (nvAccelIopAsyncBusy(this)) return false;
     if (!gIopVsync || !gPhxFrameAbs || !fIopVblSeq) return true;
     if (__atomic_load_n(&gPhxVblSeq, __ATOMIC_ACQUIRE) != fIopVblSeq) { fIopVblSeq = 0; return true; }
     if (mach_absolute_time() - gIopLastAbs > 2 * gPhxFrameAbs) { OSAddAtomic64(1, &gCntIopVsyncLate); fIopVblSeq = 0; return true; }
@@ -1381,7 +1409,10 @@ bool NVDisplayPipe::isTransactionComplete(IOAccelDisplayPipeTransaction2 *)
 
 static void nvAccelSurfScanoutSync(IOSurface *s);
 static bool nvAccelSurfCopyReady(IOSurface *s, unsigned head);
-static bool nvAccelIopFlip(IOService *fb, unsigned head, IOSurface *s, void *pipe);
+static bool nvAccelIopFlip(IOService *fb, unsigned head, IOSurface *s, void *pipe, bool &deferred);
+// The display transaction's OWN version handoff. performTransaction selected this exact IOSurface for plane 0;
+// resolving it here (once, before any programming) is what lets zcFlip report that frame and not a newer one.
+static bool nvAccelResolvePresent(IOSurface *s, unsigned *backingRefOut, unsigned long long *seqOut);
 static bool nvSurfWaitReady(unsigned int id);
 static bool nvAccelIopHome(IOService *fb, unsigned head);
 IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
@@ -1398,6 +1429,7 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
     if (!s && !ro) { OSAddAtomic64(1, &gCntIopEmpty); return kIOReturnSuccess; }
 
     const volatile unsigned int *src = nullptr; unsigned w = 0, h = 0, pitch = 0; bool fromRes = false, l10r = false;
+    bool deferred = false;
     NVResource *res = OSDynamicCast(NVResource, ro);
     NVVidMemory *vm = res ? nvres_vidmem(res) : nullptr;
     static SInt32 gIopK6Logs;
@@ -1420,7 +1452,8 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
         if ((unsigned long long)pitch < 4ull * w) NVIOP_FAIL(kIOReturnBadArgument, "resource %ux%u: +0xb8 reads %u, which is not a row pitch (need >= %u) — not a surface buffer", w, h, pitch, 4u * w);
         if ((unsigned long long)h * pitch > vm->fBytes) NVIOP_FAIL(kIOReturnOverrun, "resource %ux%u pitch %u exceeds its %llu bytes", w, h, pitch, (unsigned long long)vm->fBytes);
         src = (const volatile unsigned int *)vm->fKva; fromRes = true;
-    } else if (s && nvAccelIopFlip(fb, head, s, this)) {
+    } else if (s && nvAccelIopFlip(fb, head, s, this, deferred)) {
+        if (deferred) return kIOReturnSuccess;
         gIopLastAbs = mach_absolute_time();
         fIopVblSeq = __atomic_load_n(&gPhxVblSeq, __ATOMIC_ACQUIRE);
         OSAddAtomic64(1, &gCntIopSrcSurf); OSAddAtomic64(1, &gCntIopOk); OSAddAtomic64(1, &gCntIopOkHead[head]);
@@ -1457,6 +1490,10 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
     if (ret != kIOReturnSuccess || !q.kva || q.pitch < 4 || !q.height) NVIOP_FAIL(kIOReturnNotReady, "framebuffer would not describe its scanout (0x%x kva %p pitch %u)", (unsigned)ret, q.kva, q.pitch);
     if (w != q.width || h != q.height) NVIOP_FAIL(kIOReturnBadArgument, "source %ux%u is not the scanout's %ux%u", w, h, q.width, q.height);
 
+    // Layer 3: a copied frame must never race an in-flight asynchronous flip on this head. Drain
+    // first (bounded, fail-closed) so returning the panel to HOME cannot be undone by a worker
+    // that had not programmed yet. Idle async state makes this a no-op.
+    if (phxAccelIopAsyncReady()) (void)phxAccelIopAsyncDrainAll();
     if (!nvAccelIopHome(fb, head)) return kIOReturnSuccess;
     const unsigned words = (((pitch < q.pitch) ? pitch : q.pitch) & ~3u) / 4;
     const unsigned spr = pitch / 4, dpr = q.pitch / 4;
@@ -1528,6 +1565,8 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
         uint64_t ns; absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
         const SInt64 us = (SInt64)(ns / 1000);
         gIopCopyUs = us; OSAddAtomic64(us, &gIopCopyUsSum);
+        phx::iopcopy::noteCompletedCopy(head, us, &gCntIopCopyH0, &gIopCopyH0UsSum,
+                                       [](int64_t *p, int64_t v) { OSAddAtomic64(v, p); });
         if (us > gIopCopyUsMax) gIopCopyUsMax = us;
     }
     OSAddAtomic64(1, fromRes ? &gCntIopSrcRes : &gCntIopSrcSurf);
@@ -1628,6 +1667,8 @@ NVACCEL_CNT(nvaccel_iop_read_us,      gIopReadUs,         "the last bench: micro
 NVACCEL_CNT(nvaccel_iop_copy_us,      gIopCopyUs,         "microseconds the last copied frame took");
 NVACCEL_CNT(nvaccel_iop_copy_us_max,  gIopCopyUsMax,      "the slowest copied frame, microseconds");
 NVACCEL_CNT(nvaccel_iop_copy_us_sum,  gIopCopyUsSum,      "microseconds spent copying frames (over nvaccel_iop_src_surf + nvaccel_iop_src_res frames)");
+NVACCEL_CNT(nvaccel_iop_copy_h0,      gCntIopCopyH0,      "head 0: completed CPU scanout copies (incremented only after the copy loop finished)");
+NVACCEL_CNT(nvaccel_iop_copy_h0_us_sum, gIopCopyH0UsSum,   "head 0: cumulative microseconds in the completed CPU scanout copy loop");
 NVACCEL_CNT(nvaccel_iop_gap1,         gCntIopGap[0],      "copied frames about one panel refresh after the previous one");
 NVACCEL_CNT(nvaccel_iop_gap2,         gCntIopGap[1],      "copied frames about two refreshes after the previous one (one refresh skipped)");
 NVACCEL_CNT(nvaccel_iop_gap3,         gCntIopGap[2],      "copied frames about three refreshes after the previous one");
@@ -1638,7 +1679,23 @@ NVACCEL_CNT(nvaccel_iop_vsync_waits,  gCntIopVsyncWaits,  "completion checks ans
 NVACCEL_CNT(nvaccel_iop_vsync_late,   gCntIopVsyncLate,   "frames completed past two refreshes without a tick");
 static int    gIopFlip = 0;
 static SInt64 gCntIopFlip, gCntIopFlipHome, gCntIopFlipNo[8];
-SYSCTL_INT(_debug, OID_AUTO, nvaccel_iop_flip, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &gIopFlip, 0, "1 = scan the composited IOSurface out of its own VRAM (no copy)");
+// Layer 3: closing a gate drains the asynchronous worker before the gate value changes, so no
+// flip can be programmed after the disable returns. Enabling is a plain store.
+static int nvacceliopflip_sysctl SYSCTL_HANDLER_ARGS
+{
+    int v = __atomic_load_n(&gIopFlip, __ATOMIC_ACQUIRE);
+    int err = sysctl_handle_int(oidp, &v, 0, req);
+    if (err || req->newptr == 0) return err;
+    const int next = v ? 1 : 0;
+    // Close the gate first (no worker can pass the four-gate check any more), then wait for any
+    // flip that already passed it. A worker that had not programmed yet re-reads the gate and drops.
+    __atomic_store_n(&gIopFlip, next, __ATOMIC_RELEASE);
+    if (!next) (void)phxAccelIopAsyncDrainAll();
+    return 0;
+}
+SYSCTL_PROC(_debug, OID_AUTO, nvaccel_iop_flip, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN,
+            NULL, 0, nvacceliopflip_sysctl, "I",
+            "1 = scan the composited IOSurface out of its own VRAM (no copy)");
 NVACCEL_CNT(nvaccel_iop_flips,        gCntIopFlip,        "frames scanned out of the surface's own VRAM (zero copy)");
 NVACCEL_CNT(nvaccel_iop_flip_home,    gCntIopFlipHome,    "flips back to the boot scanout before a copied frame");
 NVACCEL_CNT(nvaccel_iop_flip_lock,    gCntIopFlipNo[3],   "copied because the accelerator lock was busy");
@@ -1740,7 +1797,19 @@ NVACCEL_CNT(nvaccel_surface_gpu_waits,    gCntSurfWaits,    "swaps that waited h
 NVACCEL_CNT(nvaccel_surface_gpu_timeouts, gCntSurfTimeouts, "swaps whose composite did not finish within 100 ms");
 SYSCTL_INT(_debug, OID_AUTO, nvaccel_surface_gpu_wait_max_us, CTLFLAG_RD | CTLFLAG_LOCKED, &gSurfWaitMaxUs, 0, "longest swap wait for a composite, us");
 static SInt64 gCntIopAsync, gCntIopAsyncRefused, gCntIopAsyncDrop;
-SYSCTL_INT(_debug, OID_AUTO, nvaccel_iop_async, CTLFLAG_RW | CTLFLAG_LOCKED, &gIopAsync, 0, "1 = the swap runs on a thread call and completes through signalTransactionInterrupt (Apple's shape); 0 = the earlier synchronous flip");
+static int nvacceliopasync_sysctl SYSCTL_HANDLER_ARGS
+{
+    int v = __atomic_load_n(&gIopAsync, __ATOMIC_ACQUIRE);
+    int err = sysctl_handle_int(oidp, &v, 0, req);
+    if (err || req->newptr == 0) return err;
+    const int next = v ? 1 : 0;
+    __atomic_store_n(&gIopAsync, next, __ATOMIC_RELEASE);
+    if (!next) (void)phxAccelIopAsyncDrainAll();
+    return 0;
+}
+SYSCTL_PROC(_debug, OID_AUTO, nvaccel_iop_async, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            NULL, 0, nvacceliopasync_sysctl, "I",
+            "1 = the swap runs on a thread call and completes through signalTransactionInterrupt (Apple's shape); 0 = the earlier synchronous flip");
 NVACCEL_CNT(nvaccel_iop_async_flips,   gCntIopAsync,        "swaps completed asynchronously");
 NVACCEL_CNT(nvaccel_iop_async_refused, gCntIopAsyncRefused, "async swaps NVKMS refused (that frame stayed off the panel)");
 NVACCEL_CNT(nvaccel_iop_async_drop,    gCntIopAsyncDrop,    "frames dropped because a flip was still in flight past a refresh period");
@@ -1785,6 +1854,8 @@ static void nvaccelInstallSysctl(void)
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_sse);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_us);    sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_us_max);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_us_sum);
+    sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_h0);
+    sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_h0_us_sum);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_gap1);       sysctl_register_oid(&sysctl__debug_nvaccel_iop_gap2);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_gap3);       sysctl_register_oid(&sysctl__debug_nvaccel_iop_gap4);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_phase_us_sum);
@@ -1804,6 +1875,15 @@ static void nvaccelInstallSysctl(void)
     sysctl_register_oid(&sysctl__debug_nvaccel_surface_gpu_timeouts); sysctl_register_oid(&sysctl__debug_nvaccel_surface_gpu_wait_max_us);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_async_refused); sysctl_register_oid(&sysctl__debug_nvaccel_iop_async_drop);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_late);
+    // Layer 3 diagnostics (the gate itself, debug.phxfb_zc_async, is registered by phxfb.cpp).
+    { extern struct sysctl_oid sysctl__debug_phxfb_zc_async_drains;
+      extern struct sysctl_oid sysctl__debug_phxfb_zc_async_demotes;
+      extern struct sysctl_oid sysctl__debug_phxfb_zc_async_deferred;
+      extern struct sysctl_oid sysctl__debug_phxfb_zc_async_wait_us_max;
+      sysctl_register_oid(&sysctl__debug_phxfb_zc_async_drains);
+      sysctl_register_oid(&sysctl__debug_phxfb_zc_async_demotes);
+      sysctl_register_oid(&sysctl__debug_phxfb_zc_async_deferred);
+      sysctl_register_oid(&sysctl__debug_phxfb_zc_async_wait_us_max); }
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_ok_h0);      sysctl_register_oid(&sysctl__debug_nvaccel_iop_ok_h1);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_ok_h2);      sysctl_register_oid(&sysctl__debug_nvaccel_iop_ok_h3);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_ok_h4);      sysctl_register_oid(&sysctl__debug_nvaccel_igpu);
@@ -2283,7 +2363,17 @@ static uint64_t nvAccelFlipWaitUs(IOService *fb)
     OSNumber *n = OSDynamicCast(OSNumber, o);
     const uint64_t us = n ? n->unsigned64BitValue() : 0;
     if (o) o->release();
-    return us ? us : 50000;   // before the framebuffer has a mode, the old 50 ms
+    if (us) return us;
+    // PhxAMDFB publishes NVRMFlipWaitUs from its measured refresh. Until it has (or on a framebuffer
+    // that never does), derive one refresh period and a quarter from the panel tick PhxFB already
+    // publishes, so a late flip can never hold WindowServer for the old 50 ms on a 120 Hz panel.
+    if (gPhxFrameAbs) {
+        uint64_t ns = 0;
+        absolutetime_to_nanoseconds(gPhxFrameAbs, &ns);
+        const uint64_t frameUs = ns / 1000;
+        if (frameUs) return frameUs + frameUs / 4;   // 1.25 * frame, e.g. 10416 us at 120 Hz
+    }
+    return 50000;   // before the framebuffer has a mode, the old 50 ms
 }
 // What the framebuffer's answer to a flip means for the frame: on the panel, kept (busy: the flip before it is still
 // landing, the next present follows it), or refused (copied, and three in a row turn the asynchronous swap off).
@@ -2388,11 +2478,288 @@ static bool nvAccelIopAsyncStart(void *pipe, IOService *fb, unsigned head, IOSur
     thread_call_enter(e->call);
     return true;
 }
-static bool nvAccelIopFlip(IOService *fb, unsigned head, IOSurface *s, void *pipe)
+static bool nvAccelResolvePresent(IOSurface *s, unsigned *backingRefOut, unsigned long long *seqOut)
+{
+    if (backingRefOut) *backingRefOut = 0;
+    if (seqOut) *seqOut = 0;
+    if (!s) return false;
+#ifdef NMX_ACCEL
+    NVAccel *a = NVAccel::gAccel;
+    if (!a || !a->ensureNativeService() || !a->fNative) return false;
+    phx::dcnzc::PhxSurfResolveEsc e{};
+    e.version = phx::dcnzc::kPhxSurfResolveVersion;
+    e.surfaceID = s->getSurfaceID();
+    e.plane = 0;
+    e.identity = s;
+    const OSSymbol *sym = OSSymbol::withCStringNoCopy(phx::dcnzc::kPhxSurfResolveFn);
+    if (!sym) return false;
+    const IOReturn r = a->fNative->callPlatformFunction(sym, false, &e, nullptr, nullptr, nullptr);
+    sym->release();
+    if (r != kIOReturnSuccess || e.status != 0u || !e.backingRef || !e.seq) return false;
+    *backingRefOut = e.backingRef;
+    *seqOut = e.seq;
+    return true;
+#else
+    (void)s;
+    return false;
+#endif
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Layer 3: PhxAMDFB asynchronous zero-copy flip.
+//
+// The state machine itself lives in phx_zc_async.h and is compiled unchanged into the host
+// ASan/UBSan/TSan tests. This adapter supplies the kernel mechanism. Lock hierarchy: the queue lock
+// (gIopAsLock) is taken only for short state transitions and is NEVER held across nvSurfWaitReady,
+// nvAccelResolvePresent, the PHX_FB_FN_ZEROCOPY_FLIP call or signalTransactionInterrupt. The
+// framebuffer's own fZcLock is taken inside zcFlip/zcHome and is never taken here, so the worker
+// can block on it while a mode switch or DPMS transition proceeds on its own thread.
+// ---------------------------------------------------------------------------------------------------------------
+static phx::zcasync::Engine gPhxZcAsyncEngine;
+static volatile SInt32 gPhxZcAsyncInitState;
+static SInt64 gCntPhxAsyncDrains, gCntPhxAsyncDemotes, gCntPhxAsyncDeferred;
+static SInt32 gPhxAsyncWaitUsMax;
+SYSCTL_QUAD(_debug, OID_AUTO, phxfb_zc_async_drains, CTLFLAG_RD | CTLFLAG_LOCKED, &gCntPhxAsyncDrains,
+            "bounded drain barriers completed (queued next dropped, in-flight flip waited out)");
+SYSCTL_QUAD(_debug, OID_AUTO, phxfb_zc_async_demotes, CTLFLAG_RD | CTLFLAG_LOCKED, &gCntPhxAsyncDemotes,
+            "times the asynchronous zero-copy path demoted itself to the proven synchronous path");
+SYSCTL_QUAD(_debug, OID_AUTO, phxfb_zc_async_deferred, CTLFLAG_RD | CTLFLAG_LOCKED, &gCntPhxAsyncDeferred,
+            "scaled wake frames intentionally deferred by the asynchronous path (not refusals)");
+SYSCTL_INT(_debug, OID_AUTO, phxfb_zc_async_wait_us_max, CTLFLAG_RD | CTLFLAG_LOCKED, &gPhxAsyncWaitUsMax, 0,
+            "longest wait on WindowServer's thread for the previous asynchronous flip, microseconds");
+
+// The queue lock is shared with the NVIDIA asynchronous path. Allocate it once.
+static IOLock *nvAccelIopAsLock(void)
+{
+    if (!gIopAsLock) {
+        IOLock *l = IOLockAlloc();
+        if (l && !OSCompareAndSwapPtr(nullptr, l, (void *volatile *)&gIopAsLock)) IOLockFree(l);
+    }
+    return gIopAsLock;
+}
+
+static bool phxZcAsyncGatesOn(void)
+{
+    phx::zcasync::Gates g;
+    g.phxfb_zc_async     = __atomic_load_n(&gPhxZcAsync, __ATOMIC_ACQUIRE);
+    g.nvaccel_iop_async  = __atomic_load_n(&gIopAsync, __ATOMIC_ACQUIRE);
+    g.nvaccel_iop_flip   = __atomic_load_n(&gIopFlip, __ATOMIC_ACQUIRE);
+    g.phxfb_zerocopy     = __atomic_load_n(&gPhxZeroCopy, __ATOMIC_ACQUIRE);
+    return phx::zcasync::enabled(g);
+}
+
+static bool phxAsyncHostEnabled(void *) { return phxZcAsyncGatesOn(); }
+static bool phxAsyncHostZeroCopy(void *) { return __atomic_load_n(&gPhxZeroCopy, __ATOMIC_ACQUIRE) != 0; }
+static void phxAsyncHostLock(void *) { IOLock *l = nvAccelIopAsLock(); if (l) IOLockLock(l); }
+static void phxAsyncHostUnlock(void *) { if (gIopAsLock) IOLockUnlock(gIopAsLock); }
+static void phxAsyncHostWake(void *, const void *ev) { if (gIopAsLock) IOLockWakeup(gIopAsLock, (event_t)ev, false); }
+static uint64_t phxAsyncHostNowUs(void *)
+{
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return ns / 1000;
+}
+static void phxAsyncHostSleepUs(void *, const void *ev, uint64_t us)
+{
+    if (!gIopAsLock) return;
+    uint64_t deadline = 0;
+    clock_interval_to_deadline((uint32_t)us, kMicrosecondScale, &deadline);
+    IOLockSleepDeadline(gIopAsLock, (event_t)ev, deadline, THREAD_UNINT);
+}
+static void *phxAsyncHostAllocCall(void *, void (*fn)(void *, void *), void *arg)
+{
+    return thread_call_allocate(fn, arg);
+}
+static void phxAsyncHostEnterCall(void *, void *call)
+{
+    thread_call_enter((struct thread_call *)call);
+}
+static void phxAsyncHostRetain(void *, void *s) { if (s) ((OSObject *)s)->retain(); }
+static void phxAsyncHostRelease(void *, void *s) { if (s) ((OSObject *)s)->release(); }
+static unsigned phxAsyncHostSurfaceID(void *, void *s)
+{
+    return s ? ((IOSurface *)s)->getSurfaceID() : 0u;
+}
+static bool phxAsyncHostWaitReady(void *, unsigned id) { return nvSurfWaitReady(id); }
+static void phxAsyncHostResolve(void *, void *s, PhxZeroCopyFlipRequest *req)
+{
+    unsigned ref = 0;
+    unsigned long long seq = 0;
+    if (nvAccelResolvePresent((IOSurface *)s, &ref, &seq)) {
+        req->presentValid = 1;
+        req->presentBackingRef = ref;
+        req->presentSeq = seq;
+    }
+}
+static int phxAsyncHostFlip(void *, void *fb, PhxZeroCopyFlipRequest *req)
+{
+    const OSSymbol *sym = OSSymbol::withCStringNoCopy(PHX_FB_FN_ZEROCOPY_FLIP);
+    const IOReturn r = sym ? ((IOService *)fb)->callPlatformFunction(sym, false, req, nullptr, nullptr, nullptr)
+                           : kIOReturnNoMemory;
+    if (sym) sym->release();
+    return (int)r;
+}
+static int phxAsyncHostHome(void *, void *fb, unsigned head)
+{
+    return (int)nvAccelIopHome((IOService *)fb, head);
+}
+static bool phxAsyncHostFront(void *, unsigned head) { return head < kNvMaxFB && gIopFlipped[head]; }
+static void phxAsyncHostProgrammed(void *, unsigned head, uint64_t, uint64_t)
+{
+    if (head < kNvMaxFB) gIopFlipped[head] = true;
+    gIopLastAbs = mach_absolute_time();
+}
+static void phxAsyncHostSignal(void *, void *pipe)
+{
+    _ZN18IOAccelDisplayPipe26signalTransactionInterruptEPv(pipe, nullptr);
+}
+static void phxAsyncHostDemote(void *)
+{
+    if (__atomic_exchange_n(&gPhxZcAsync, 0, __ATOMIC_ACQ_REL) != 0)
+        ALOG("iop: async zero-copy demoted -- debug.phxfb_zc_async=0 (proven synchronous path takes over)");
+}
+static void phxAsyncHostCount(void *, int counter, SInt64 delta)
+{
+    switch (counter) {
+    case phx::zcasync::kCntFlip:       OSAddAtomic64(delta, &gCntIopFlip); break;
+    case phx::zcasync::kCntAsyncFlip:  OSAddAtomic64(delta, &gCntIopAsync); break;
+    case phx::zcasync::kCntRefused:    OSAddAtomic64(delta, &gCntIopAsyncRefused);
+                                       OSAddAtomic64(delta, &gCntIopFlipNo[7]); break;
+    case phx::zcasync::kCntDrop:       OSAddAtomic64(delta, &gCntIopAsyncDrop); break;
+    case phx::zcasync::kCntLate:       OSAddAtomic64(delta, &gCntIopLate); break;
+    case phx::zcasync::kCntDrain:      OSAddAtomic64(delta, &gCntPhxAsyncDrains); break;
+    case phx::zcasync::kCntDemote:     OSAddAtomic64(delta, &gCntPhxAsyncDemotes); break;
+    case phx::zcasync::kCntDeferred:   OSAddAtomic64(delta, &gCntPhxAsyncDeferred); break;
+    case phx::zcasync::kCntVsyncWait:  OSAddAtomic64(delta, &gCntIopVsyncWaits); break;
+    case phx::zcasync::kCntVsyncLate:  OSAddAtomic64(delta, &gCntIopVsyncLate); break;
+    case phx::zcasync::kCntWaitUsMax: {
+        const SInt32 v = (SInt32)delta;
+        if (v > gPhxAsyncWaitUsMax) gPhxAsyncWaitUsMax = v;
+        break;
+    }
+    default: break;
+    }
+}
+static uint64_t phxAsyncHostVblSeq(void *) { return __atomic_load_n(&gPhxVblSeq, __ATOMIC_ACQUIRE); }
+
+static void nvAccelPhxAsyncInit(void)
+{
+    if (__atomic_load_n(&gPhxZcAsyncInitState, __ATOMIC_ACQUIRE) == 2) return;
+    if (OSCompareAndSwap(0, 1, &gPhxZcAsyncInitState)) {
+        (void)nvAccelIopAsLock();
+        phx::zcasync::Host h{};
+        h.ctx = nullptr;
+        h.enabled = &phxAsyncHostEnabled;
+        h.zero_copy_on = &phxAsyncHostZeroCopy;
+        h.lock = &phxAsyncHostLock;
+        h.unlock = &phxAsyncHostUnlock;
+        h.wake = &phxAsyncHostWake;
+        h.now_us = &phxAsyncHostNowUs;
+        h.sleep_us = &phxAsyncHostSleepUs;
+        h.alloc_call = &phxAsyncHostAllocCall;
+        h.enter_call = &phxAsyncHostEnterCall;
+        h.retain_surface = &phxAsyncHostRetain;
+        h.release_surface = &phxAsyncHostRelease;
+        h.surface_id = &phxAsyncHostSurfaceID;
+        h.wait_ready = &phxAsyncHostWaitReady;
+        h.resolve_present = &phxAsyncHostResolve;
+        h.flip = &phxAsyncHostFlip;
+        h.home = &phxAsyncHostHome;
+        h.front = &phxAsyncHostFront;
+        h.programmed = &phxAsyncHostProgrammed;
+        h.signal = &phxAsyncHostSignal;
+        h.demote = &phxAsyncHostDemote;
+        h.count = &phxAsyncHostCount;
+        h.vbl_seq = &phxAsyncHostVblSeq;
+        gPhxZcAsyncEngine.init(h, kNvMaxFB);
+        ALOG("iop: async zero-copy engine ready (%u heads, default OFF until debug.phxfb_zc_async=1)",
+             (unsigned)kNvMaxFB);
+        __atomic_store_n(&gPhxZcAsyncInitState, 2, __ATOMIC_RELEASE);
+    } else {
+        while (__atomic_load_n(&gPhxZcAsyncInitState, __ATOMIC_ACQUIRE) != 2) IOSleep(1);
+    }
+}
+
+static int nvAccelPhxAsyncCompletion(const void *pipe, bool *complete)
+{
+    if (!gPhxZcAsyncEngine.ready()) return 0;
+    unsigned head = 0;
+    if (!gPhxZcAsyncEngine.owns_pipe(pipe, &head)) return 0;
+    uint64_t frameUs = 0;
+    if (gPhxFrameAbs) {
+        uint64_t ns = 0;
+        absolutetime_to_nanoseconds(gPhxFrameAbs, &ns);
+        frameUs = ns / 1000;
+    }
+    const bool vsync = __atomic_load_n(&gIopVsync, __ATOMIC_ACQUIRE) != 0;
+    const uint64_t seq = __atomic_load_n(&gPhxVblSeq, __ATOMIC_ACQUIRE);
+    *complete = gPhxZcAsyncEngine.completion(head, vsync, gPhxFrameAbs != 0, frameUs,
+                                             phxAsyncHostNowUs(nullptr), seq)
+                == phx::zcasync::Engine::kComplete;
+    return 1;
+}
+
+extern "C" int phxAccelIopAsyncDrainAll(void)
+{
+    if (!gPhxZcAsyncEngine.ready()) return 1;
+    return gPhxZcAsyncEngine.drain_all(phx::zcasync::kDrainMaxUs) ? 1 : 0;
+}
+extern "C" int phxAccelIopAsyncActive(void)
+{
+    return gPhxZcAsyncEngine.ready() && gPhxZcAsyncEngine.active() ? 1 : 0;
+}
+extern "C" void phxAccelIopAsyncHoldAll(void)
+{
+    if (gPhxZcAsyncEngine.ready()) gPhxZcAsyncEngine.hold_all();
+}
+extern "C" void phxAccelIopAsyncResumeAll(void)
+{
+    if (gPhxZcAsyncEngine.ready()) gPhxZcAsyncEngine.resume_all();
+}
+extern "C" int phxAccelIopAsyncReady(void)
+{
+    return gPhxZcAsyncEngine.ready() ? 1 : 0;
+}
+extern "C" void phxAccelIopAsyncClearFaultLatch(void)
+{
+    if (gPhxZcAsyncEngine.ready()) gPhxZcAsyncEngine.clear_fault_latch();
+}
+
+static bool nvAccelIopFlip(IOService *fb, unsigned head, IOSurface *s, void *pipe, bool &deferred)
 {
     if (!fb || !s || head >= kNvMaxFB) return false;
     if (fb->metaCast("PhxAMDFB")) {
         const bool hadZeroCopyFront = gIopFlipped[head];
+        // Layer 3: with all four gates on, hand this frame to the thread_call worker. The worker
+        // performs nvSurfWaitReady -> nvAccelResolvePresent -> zcFlip off WindowServer's thread, so
+        // the compositor never waits for its own GPU work or the previous HUBP latch here.
+        if (pipe && phxZcAsyncGatesOn()) {
+            const unsigned long long aw = s->getWidth(), ah = s->getHeight(), ap = s->getBytesPerRow();
+            if (aw <= UINT32_MAX && ah <= UINT32_MAX && ap <= UINT32_MAX) {
+                struct PhxZeroCopyFlipRequest ar; nvSVZero(&ar, sizeof ar);
+                ar.version = PHX_FB_ABI_ZEROCOPY_VERSION;
+                ar.surfaceID = s->getSurfaceID();
+                ar.pixelFormat = s->getPixelFormat();
+                ar.width = static_cast<unsigned int>(aw);
+                ar.height = static_cast<unsigned int>(ah);
+                ar.pitch = static_cast<unsigned int>(ap);
+                ar.surface = s;
+                ar.memoryDescriptor = s->getMemoryDescriptor();
+                ar.head = head;
+                ar.plane = 0;
+                nvAccelPhxAsyncInit();
+                const phx::zcasync::Engine::SubmitResult sr =
+                    gPhxZcAsyncEngine.submit(head, pipe, fb, s, ar, nvAccelFlipWaitUs(fb));
+                if (sr != phx::zcasync::Engine::kSync) {
+                    deferred = true;   // performTransaction returns at once; the worker completes it
+                    return true;
+                }
+                // No worker could be created (or a quiesce is in progress): use the proven
+                // synchronous path, but let an in-flight async flip land first so the two
+                // programming orders can never invert.
+                if (phxAccelIopAsyncReady()) (void)phxAccelIopAsyncDrainAll();
+            }
+        }
         if (!gIopFlip || !gPhxZeroCopy || !nvSurfWaitReady(s->getSurfaceID())) {
             if (hadZeroCopyFront) {
                 if (!nvAccelIopHome(fb, head)) return true;
@@ -2412,10 +2779,36 @@ static bool nvAccelIopFlip(IOService *fb, unsigned head, IOSurface *s, void *pip
         request.pitch = static_cast<unsigned int>(pitch);
         request.surface = s;
         request.memoryDescriptor = s->getMemoryDescriptor();
+        request.head = head;   // v2: the latch-confirmed Presented report names this head
+        request.plane = 0;
+        // v3: THIS transaction's version, resolved now while the display pipe is holding the surface it selected.
+        // zcFlip consumes exactly these numbers; it never re-resolves a "newest composited" version at flip time.
+        unsigned presentRef = 0;
+        unsigned long long presentSeq = 0;
+        if (nvAccelResolvePresent(s, &presentRef, &presentSeq)) {
+            request.presentValid = 1;
+            request.presentBackingRef = presentRef;
+            request.presentSeq = presentSeq;
+        } else {
+            OSAddAtomic64(1, &gCntIopNoPresentEvidence);
+        }
         const OSSymbol *symbol = OSSymbol::withCStringNoCopy(PHX_FB_FN_ZEROCOPY_FLIP);
         IOReturn result = symbol ? fb->callPlatformFunction(symbol, false, &request, nullptr, nullptr, nullptr) : kIOReturnNoMemory;
         if (symbol) symbol->release();
         if (result != kIOReturnSuccess) {
+            if (result == kIOReturnNotReady && request.status == phx::dcnzc::kScaledWakeDeferred) {
+                deferred = true;
+                return true;
+            }
+            // The scaled HiDPI backing (2880x1800 over the 2560x1600 raster) can never be
+            // CPU-copied: the fallback below rejects its geometry as kIOReturnBadArgument
+            // (0xe00002c2) on every frame. When the display path declined it because the panel
+            // is asleep, the frame is intentionally dropped (the display is dark), so report the
+            // transaction handled instead of falling into an impossible copy. A genuine scaled
+            // refusal while awake is not folded in here; it still reaches the error path.
+            if (phx::dcnzc::scaledAsleepNoOp(request.status, request.width, request.height,
+                                             request.pitch, request.pixelFormat))
+                return true;
             if (hadZeroCopyFront) {
                 if (!nvAccelIopHome(fb, head)) return true;
             }
