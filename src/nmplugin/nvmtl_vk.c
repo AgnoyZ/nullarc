@@ -28,6 +28,7 @@
 #include "nvmtl_wave_size.h"
 #include "nvmtl_sampler_state.h"
 #include "nvmtl_spirv_desc.h"
+#include "nvmtl_surf_share.h"   /* selector 23, opt-in: bind/arm only, never a pixel path */
 static int g_sampler_anisotropy, g_sampler_mirror_clamp;
 static int g_scalar_layout;
 
@@ -933,6 +934,10 @@ static int nvmtl_vk_initialize(void)
             }
             if (nvmtl_vk_vendor() == 0x10de) { int rb = nvmtl_rebind_import((const void *)pvkGetInstanceProcAddr, "_open", (void *)nvmtl_icd_open);
               if (rb <= 0) nvlog("vk: owned handle fallback missing: _open not rebound in %s (%d)", NVMTL_ICD_LIB, rb); }
+            /* RADV's Darwin winsys can hand us its N48N connection (the one
+             * that receives submit tickets). A missing/older ABI keeps the old
+             * path; the provider is opt-in through NVMTL_PHX_SURFSHARE. */
+            nvmtl_surf_share_register_provider(g_lib);
             pnvk_stage_import = (void (*)(const nvmtl_vram_rec *))dlsym(g_lib, "nvmtl_nvk_stage_import");
             pnvk_surface_dirty = (uint32_t (*)(VkDevice, uint32_t, uint32_t))dlsym(g_lib, "nvmtl_nvk_surface_dirty");
             pnvk_sample_depth_contract = (VkResult (*)(VkDevice, uint32_t *, uint32_t *))dlsym(g_lib, "nvmtl_nvk_sample_depth_contract_v1");
@@ -2342,6 +2347,10 @@ uint32_t nvmtl_vk_surface_gpu_mark(uint32_t surfaceID, int pending)
     if (!g_phx_mark_conn) return 0x80000002u;
     uint64_t in[2] = { surfaceID, pending ? 1u : 0u }, out = 0x80000002u; uint32_t n = 1;
     if (IOConnectCallScalarMethod(g_phx_mark_conn, 22, in, 2, &out, &n) != KERN_SUCCESS) return 0x80000002u;
+    /* The kernel took the completion mark for a real surface: the GPU's writes to it are done. Hand the produced
+     * version to the shared service, naming the RADV submit this process actually made. A refusal is silent and
+     * changes nothing -- the mark (the old path) has already been delivered. surfaceID 0 is the probe call. */
+    if (surfaceID && !pending && (uint32_t)out == 0) nvmtl_surf_share_arm(surfaceID);
     return (uint32_t)out;
 }
 /* 1 when NVAccel publishes NVAccelSurfaceWait: its page-off waits for a surface WindowServer's GPU is still writing */
@@ -6339,7 +6348,7 @@ static void nvmtl_pre_drop(nvmtl_prologue *p)
     for (unsigned i = 0; i < p->nhold; i++) if (p->hold[i] && nvmtl_pre_release_hook) nvmtl_pre_release_hook(p->hold[i]);
     p->nhold = 0;
 }
-struct nvmtl_inflight { nvk_cmdbuf *c; VkFence fence; nvmtl_prologue pre; uint64_t pt[8]; };
+struct nvmtl_inflight { nvk_cmdbuf *c; VkFence fence; nvmtl_prologue pre; uint64_t pt[8]; nvmtl_ss_receipt ssReceipt; };
 nvmtl_inflight *nvmtl_vk_inflight_new(void) { return calloc(1, sizeof(nvmtl_inflight)); }
 void nvmtl_vk_inflight_free(nvmtl_inflight *f) { free(f); }
 
@@ -6365,6 +6374,13 @@ int nvmtl_vk_first_fault(int *vk_result, const char **stage)
     nvmtl_cb_unlock(&g_vk_first_fault);
     return recorded;
 }
+void nvmtl_ss_inflight_receipt(const nvmtl_inflight *f, nvmtl_ss_receipt *out)
+{
+    if (out) *out = f ? f->ssReceipt : (nvmtl_ss_receipt){0};
+}
+/* A targeted submit carries its exact identity into the submit call. The winsys declaration is established only
+ * inside nvmtl_vk_submit_begin_at, immediately before QueueSubmit under the same mutex, and revoked on every exit
+ * after that point. No earlier preparation step can leave a declaration behind for the next ordinary submit. */
 void nvmtl_vk_gsub_nvk_stats(uint64_t *out, unsigned n)
 {
     static void (*fn)(uint64_t *, unsigned); static int looked;
@@ -6400,10 +6416,12 @@ static void nvmtl_subwho_note(const char *who, uint64_t ns)
 int nvmtl_vk_submit_wait_at(nvk_cmdbuf *c, const char *who)
 {
     nvmtl_inflight f;
-    const int r = nvmtl_vk_submit_begin_at(c, &f, who);
+    const int r = nvmtl_vk_submit_begin_at(c, &f, 0, 0, 0, who);
     return r ? r : nvmtl_vk_submit_finish(&f);
 }
-int nvmtl_vk_submit_begin_at(nvk_cmdbuf *c, nvmtl_inflight *f, const char *who)
+int nvmtl_vk_submit_begin_at(nvk_cmdbuf *c, nvmtl_inflight *f,
+                             uint32_t targetSurfaceID, uint32_t targetPlane, uint32_t targetGeneration,
+                             const char *who)
 {
     nvmtl_subwho_note(who, 0);
     memset(f, 0, sizeof *f); f->c = c;
@@ -6475,7 +6493,27 @@ int nvmtl_vk_submit_begin_at(nvk_cmdbuf *c, nvmtl_inflight *f, const char *who)
     nvmtl_wit_control(wseq);
     const uint64_t sE = nvmtl_perf_now();
     if (pt[0]) { pt[1] = pt[0] + (sA - pt[0]) + (sD - sC); pt[2] = pt[1] + (sB - sA) + (sE - sD); pt[3] = pt[2] + (sC - sB); }
+    // The target enters with THIS submit call. It is declared only now, after every preparation step has succeeded,
+    // immediately before the final QueueSubmit and under the same mutex that captures the one-shot receipt. Every
+    // exit below revokes it, so a zero kernel submit, preparation failure or QueueSubmit error cannot leak a target
+    // into the next ordinary submit on this thread/connection.
+    const uint64_t connection = nvmtl_ss_connection();
+    const int targeted = connection && nvmtl_ss_declare_target && nvmtl_ss_clear_target && nvmtl_ss_submit_receipt &&
+                         targetSurfaceID && targetGeneration && targetPlane == 0;
+    if (targeted) nvmtl_ss_declare_target(connection, targetSurfaceID, targetPlane, targetGeneration);
     result = g_state == 1 ? pvkQueueSubmit(g_queue, 1, &si, fence) : VK_ERROR_DEVICE_LOST;
+    if (targeted) {
+        if (result == VK_SUCCESS) {
+            nvmtl_ss_submit_receipt(connection, &f->ssReceipt.surfaceID, &f->ssReceipt.plane,
+                                    &f->ssReceipt.generation, &f->ssReceipt.seq);
+            f->ssReceipt.connection = connection;
+            f->ssReceipt.epoch = nvmtl_ss_epoch();
+        }
+        nvmtl_ss_clear_target(connection);
+        if (result != VK_SUCCESS || !f->ssReceipt.seq || f->ssReceipt.surfaceID != targetSurfaceID ||
+            f->ssReceipt.plane != targetPlane || f->ssReceipt.generation != targetGeneration)
+            f->ssReceipt = (nvmtl_ss_receipt){0};
+    }
     pthread_mutex_unlock(&nvmtl_submit_mutex);
     pt[4] = nvmtl_perf_now();
     g_cmd_submitted++;
@@ -6614,7 +6652,11 @@ static void nvmtl_vk_buffer_destroy_body(nvk_buffer *b)
     if (b->pool) pool_buffer_release(b);
     if (!b->placed && !b->imported && b->mem && b->map && pvkUnmapMemory) { pvkUnmapMemory(g_dev, (VkDeviceMemory)b->mem); b->map = NULL; }
     if (b->bar1) g_bar1_bytes -= b->alloc;
+    const nvmtl_ss_grant sharedGrant = b->sharedGrant;
     if (!b->placed && b->mem) { pvkFreeMemory(g_dev, (VkDeviceMemory)b->mem, NULL); g_alloc_bytes -= b->alloc; }
+    /* The VkDeviceMemory above wrapped a selector-23 canonical Shared Bo (Mesa skipped BO_FREE for it). Retire
+     * that exact grant, with the registration that exported it, never through BOFREE. */
+    if (sharedGrant.bo) (void)nvmtl_surf_share_retire_grant(&sharedGrant);
     memset(b, 0, sizeof *b);
 }
 
@@ -7367,7 +7409,7 @@ int nvmtl_vk_image_write_region_level_layer(nvk_queue *q, nvk_image *img, const 
     if (au) {
         // submit without waiting; queue order + the SHADER_READ barrier above order the copy before any later
         // draw that samples this image, and the handle is finished before a readback, destroy or re-upload.
-        if (nvmtl_vk_submit_begin_at(c, &au->infl, "tex upload async")) {
+        if (nvmtl_vk_submit_begin_at(c, &au->infl, 0, 0, 0, "tex upload async")) {
             if (au->from_ring) {
                 pthread_mutex_lock(&g_asyncup_mutex);
                 nvmtl_upring_mark_done(&g_upring, au->ring_slot, au->ring_seq);
