@@ -26,6 +26,9 @@ memory/
 # Firmware test fixtures (downloaded by `make fixtures`, not committed)
 tests/fixtures/*
 !tests/fixtures/upstream34_fake_iokit.c
+!tests/fixtures/metal_capability_api_cases.tsv
+!tests/fixtures/metal_capability_readback.json
+!tests/fixtures/packed_yuv422_support.tsv
 
 # Reference dumps and vendor assets if downloaded locally
 reference/
