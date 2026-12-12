@@ -8,6 +8,7 @@
 #include "PhxBringupService.h"
 #include "PhxV2Backend.h"
 #include "PhxNativeClient.h"
+#include "../amd/phx_vcn40.h"
 
 #include <pexpert/pexpert.h>
 #include <kern/clock.h>
@@ -364,6 +365,18 @@ bool PhxBringup::start(IOService *provider) {
 
     watchdogTimer_ = nullptr;
     pmTimer_ = nullptr;
+    // DPG gating, i.e. release the VCN before the SMU goes away
+    vcnHw_.d = this;
+    if (vcn_.init(os_, &vcnHw_) != phx::Status::Ok) {
+        IOLog("PhxBringup: v2 VCN device init failed\n");
+        teardown();
+        return false;
+    }
+    // debug.phx_vcn_vt is DEFAULT OFF, and this boot arg only seeds the default: a root script may still write it.
+    // The gate is latched into the Device on every VCN selector, so a later write is honoured without a reload.
+    int32_t vcnVt = 0;
+    if (PE_parse_boot_argn("phxvcnvt", &vcnVt, sizeof(vcnVt)) && vcnVt != 0) vcnGate_ = 1;
+    vcn_.setGate(vcnGate_ != 0);
     if (phx_os_timer_periodic(os_, 500, &PhxBringup::watchdogTick, this, &watchdogTimer_) != 0) {
         watchdogTimer_ = nullptr;
     }
@@ -394,6 +407,9 @@ void PhxBringup::teardown() {
         phx_os_timer_periodic(os_, 0, nullptr, nullptr, &pmTimer_);
         pmTimer_ = nullptr;
     }
+    // The VCN is powered down first, while the SMU/PSP block it depends on is still alive; destroy() fails the
+    // remaining contexts and drops the kernel ring.
+    vcn_.destroy();
     ipDev_.hwFiniAll();
     ipDev_.destroy();
     for (uint32_t i = 0; i < phx::vm::kMaxCtx; i++) spaces_[i].releaseChunks();
@@ -476,6 +492,9 @@ IOReturn PhxBringup::setPowerState(unsigned long ordinal, IOService *whichDevice
         uint32_t fenced = 0;
         // The drain published Asleep above; this is the accepted sleep's device work.
         surfaces_.deviceSlept(&fenced);
+        // Fail every live VCN context and power the block down BEFORE the IP DAG's own suspend order runs, so the
+        // VCN never tries to use the SMU after the SMU has been parked.
+        vcn_.suspendAll();
         sleepOutcome_.suspendOk = ipDev_.suspendAll() == phx::Status::Ok;
         sleepOutcome_.saveOk = s4_.save() == phx::Status::Ok;
         restoreFailedClosed_ = false;
@@ -522,6 +541,9 @@ IOReturn PhxBringup::setPowerState(unsigned long ordinal, IOService *whichDevice
             // Clear the fence's asleep admission BEFORE the stage turns Awake and the gate releases a blocked
             // submitter, so the first frame after the wake is armed against an awake device. Presented untouched.
             surfaces_.deviceWoke();
+            // Contexts that existed across the sleep stay faulted: their GPU state has to be re-created, and the
+            // next VCN_CTX create re-runs the SMU power-up + DPG boot.
+            vcn_.resumeAll();
             __atomic_store_n(&powerStage_, static_cast<uint32_t>(mm::PowerStage::Awake), __ATOMIC_RELEASE);
             pmGate_.resume_complete();
             sleeping_ = false;
@@ -887,6 +909,13 @@ IOReturn PhxBringup::loadIpFw(uint32_t fwType, uint32_t fwBufOffset, uint32_t si
         r = pspRunCmd(PHX_PSP_GFX_CMD_LOAD_IP_FW, u, 4, out);
     }
     phx_os_mutex_unlock(pspLock_);
+    // D2: one latch, both entry points. A successful LOAD_IP_FW for GFX_FW_TYPE_VCN (13) — the debug selector 105
+    // path and the root-only selector 125 path both land here — is what lets an unprivileged VCN_CTX create run.
+    // The DPG SRAM load (type 49) is not this: it boots the VCPU, it is not the firmware image.
+    if (r == kIOReturnSuccess && fwType == phx_vcn40::kPspFwTypeVcn && out[0] == 0) {
+        const uint64_t mc = (out[3] << 32) | out[2];
+        if (mc) vcn_.noteFirmwareLoaded(mc, size);
+    }
     return r;
 }
 
@@ -1259,6 +1288,13 @@ void PhxBringup::refreshSysctls() {
     quads_[static_cast<uint32_t>(Var::VramUsedBytes)] = static_cast<int64_t>(telemetry_.vramUsedBytes());
     ints_[static_cast<uint32_t>(Var::GpuUtil)] = static_cast<int32_t>(telemetry_.cachedUtilPct());
     ints_[static_cast<uint32_t>(Var::GpuTs)] = sched_.tsEnable;
+    // VCN observables (their own sysctl rows) and the matching IORegistry keys.
+    vcnDecodesSys_ = static_cast<int64_t>(vcn_.decodes());
+    vcnErrorsSys_ = static_cast<int64_t>(vcn_.errors());
+    vcnCtxSys_ = static_cast<int32_t>(vcn_.ctxActive());
+    vcnPowerRefSys_ = static_cast<int32_t>(vcn_.powerRef());
+    vcnResetsSys_ = static_cast<int32_t>(vcn_.resets());
+    publishVcnProps();
     // PM readiness is a RANGE over BOTH ADOPTED QUEUES, not the state latch. The live build-36 acceptance measured
     // state=1 with dpm_min=dpm_max=0 before GFX IMU (setup() ran before the PMFW had a valid DpmClocks table) and
     // 800..2700 after the first adoptQueue's hwInitAll re-ran setup(). Neither is a PM policy input on its own: a
@@ -1405,12 +1441,37 @@ void PhxBringup::registerSysctlsOnce() {
             const int pnr = phx_os_sysctl_register(os_, pn, 19);
             if (pnr != 0)
                 phx_os_log(os_, PHX_OS_LOG_ERROR, "v2: power-notify sysctls register failed (%d)", pnr);
+            // The VCN gate and its read-only observables are their own rows (the pinned 66-row table stays
+            // byte-identical). Kept in a separate function so this one's stack frame stays under the kernel cap.
+            registerVcnSysctls();
             __atomic_store_n(&sysctlUp_, 1u, __ATOMIC_RELEASE);
         } else {
             phx_os_log(os_, PHX_OS_LOG_ERROR, "v2: sysctl table register failed (%d)", r);
         }
     }
     phx_os_mutex_unlock(sysctlLock_);
+}
+
+// phx_vcn_vt is RW and DEFAULT 0 (kIOReturnUnsupported until a root write or the phxvcnvt=1 boot arg turns it
+// on); the counters are CTLFLAG_RD and are refreshed from the Device on the PM tick. Its own function, so the
+// six-row array does not inflate registerSysctlsOnce's kernel stack frame.
+void PhxBringup::registerVcnSysctls() {
+    struct phx_os_sysctl_def vn[6];
+    memset(vn, 0, sizeof(vn));
+    vn[0] = {"phx_vcn_vt", PHX_OS_SYSCTL_TYPE_INT, &vcnGate_,
+             "PhxBringup VCN 4.0.2 non-root decode gate (0 off, default)", 0};
+    vn[1] = {"phx_vcn_decodes", PHX_OS_SYSCTL_TYPE_QUAD, const_cast<int64_t *>(&vcnDecodesSys_),
+             "VCN accepted decode submissions", PHX_OS_SYSCTL_RD};
+    vn[2] = {"phx_vcn_errors", PHX_OS_SYSCTL_TYPE_QUAD, const_cast<int64_t *>(&vcnErrorsSys_),
+             "VCN rejected/timed-out/recovered submissions", PHX_OS_SYSCTL_RD};
+    vn[3] = {"phx_vcn_ctx_active", PHX_OS_SYSCTL_TYPE_INT, const_cast<int32_t *>(&vcnCtxSys_),
+             "VCN live contexts", PHX_OS_SYSCTL_RD};
+    vn[4] = {"phx_vcn_power_ref", PHX_OS_SYSCTL_TYPE_INT, const_cast<int32_t *>(&vcnPowerRefSys_),
+             "VCN power reference count", PHX_OS_SYSCTL_RD};
+    vn[5] = {"phx_vcn_resets", PHX_OS_SYSCTL_TYPE_INT, const_cast<int32_t *>(&vcnResetsSys_),
+             "VCN recovery resets", PHX_OS_SYSCTL_RD};
+    const int vnr = phx_os_sysctl_register(os_, vn, 6);
+    if (vnr != 0) phx_os_log(os_, PHX_OS_LOG_ERROR, "v2: VCN sysctls register failed (%d)", vnr);
 }
 
 // ---- telemetry ---------------------------------------------------------------------------------------------------
@@ -1504,6 +1565,366 @@ IOReturn PhxBringup::callPlatformFunction(const OSSymbol *fn, bool wait, void *p
         return kIOReturnSuccess;
     }
     return IOService::callPlatformFunction(fn, wait, p1, p2, p3, p4);
+}
+
+// ---- VCN 4.0.2 non-root decode (selectors 120..125) ---------------------------------------------------------------
+// The hardware half of phx::vcn::Device. It owns the kernel-private windows (stack, context, fw_shared, the single
+// unified ring, the fence page) in VMID 0 at the same offsets tools/phxctl/vcnboot.cpp proved on the 780M, runs
+// SMU PowerUpVcn/PowerDownVcn through the one mailbox, and executes the VCN 4.0.2 DPG SRAM boot. Every entry point
+// here runs with NO Device lock held (the Device's transition latch guarantees it), so blocking SMU/PSP calls and
+// the per-iteration delay in a poll are legal.
+namespace {
+constexpr uint64_t kVcnWindowsOff      = 0x0C400000ull;   // 4 MiB above the 4 GiB carve-out's TMR
+constexpr uint64_t kVcnFencePageBytes  = 4096ull;
+constexpr uint32_t kVcnDpgSramSlot     = 0x980000u;       // inside fw_buf, above the VCN firmware image slot
+constexpr uint32_t kVcnPgfsmAllTilesOn = 0x15155555u;
+constexpr uint32_t kVcnPgfsmMask       = 0x3F3FFFFFu;
+
+// Linux vcn_v4_0_dpg_mode's indirection: an SRAM (register,value) pair addresses VCN VID/AON SRAM, not MMIO.
+bool vcnDpgInternalOffset(uint32_t seg1Offset, uint32_t *out) {
+    const uint32_t byteAddr = ((phx_vcn40::kSeg1 + seg1Offset) << 2) & 0xFFFFFu;
+    constexpr uint32_t kVidSoc = 0x1fb00u;
+    constexpr uint32_t kAonSoc = 0x1f800u;
+    if (byteAddr >= kVidSoc && byteAddr < kVidSoc + 0x2600u) {
+        *out = (byteAddr - kVidSoc) >> 2;
+        return true;
+    }
+    if (byteAddr >= kAonSoc && byteAddr < kAonSoc + 0x600u) {
+        *out = ((byteAddr - kAonSoc) + 0x30000u) >> 2;
+        return true;
+    }
+    return false;
+}
+} // namespace
+
+bool PhxBringup::vcnEnabled() {
+    if (stopped_ || !os_) return false;
+    const bool on = __atomic_load_n(&vcnGate_, __ATOMIC_ACQUIRE) != 0;
+    // The Device reads its gate on every mutating selector, so a runtime sysctl write takes effect on the next call.
+    vcn_.setGate(on);
+    return on;
+}
+
+void PhxBringup::publishVcnProps() {
+    setProperty("phx-vcn-decodes", static_cast<unsigned long long>(vcn_.decodes()), 64);
+    setProperty("phx-vcn-power", static_cast<unsigned long long>(vcn_.powered() ? 1u : 0u), 32);
+    setProperty("phx-vcn-fw-loaded", vcn_.firmwareLoaded());
+}
+
+IOReturn PhxBringup::vcnStageFw(uint32_t op, uint32_t offset, uint32_t size, const void *bytes, uint64_t out[4]) {
+    out[0] = out[1] = out[2] = out[3] = 0;
+    if (!os_ || !fbAper_) return kIOReturnNotReady;
+    if (op == 1) {
+        if (!bytes || size == 0 || size > 4096u) return kIOReturnBadArgument;
+        const IOReturn r = fwStage(offset, bytes, size);
+        out[0] = r == kIOReturnSuccess ? 0u : 1u;
+        return r;
+    }
+    if (op == 2) {
+        if (size == 0) return kIOReturnBadArgument;
+        uint64_t w[4] = {0, 0, 0, 0};
+        const IOReturn r = loadIpFw(phx_vcn40::kPspFwTypeVcn, offset, size, w);
+        for (int i = 0; i < 4; i++) out[i] = w[i];
+        return r;   // loadIpFw latches a successful type-13 placement for the unprivileged path
+    }
+    if (op == 3) {
+        out[0] = vcn_.firmwareLoaded() ? 1u : 0u;
+        out[1] = vcn_.firmwareMc();
+        out[2] = vcn_.firmwareBytes();
+        return kIOReturnSuccess;
+    }
+    return kIOReturnBadArgument;
+}
+
+bool PhxBringup::VcnHw::windows(uint64_t *endOut) {
+    if (!d || !d->aperture_.fb || !d->fbAperLen_ || !d->fbMcBase_) return false;
+    if (ringDwords_ < PHXN_VCN_MIN_RING_DW || ringDwords_ > PHXN_VCN_MAX_RING_DW ||
+        (ringDwords_ & (ringDwords_ - 1u)))
+        return false;
+    stackOff_ = kVcnWindowsOff;
+    contextOff_ = stackOff_ + phx_vcn40::kStackBytes;
+    fwSharedOff_ = contextOff_ + phx_vcn40::kContextBytes;
+    ringOff_ = fwSharedOff_ + phx_vcn40::kFwSharedBytes;
+    fenceOff_ = ringOff_ + static_cast<uint64_t>(ringDwords_) * 4u;
+    windowsEnd_ = fenceOff_ + kVcnFencePageBytes;
+    // The CPU aperture must cover the whole window, and the window must lie inside the MC carve-out the firmware
+    // addresses; both are checked before a single register is written.
+    if (windowsEnd_ > d->fbAperLen_) return false;
+    if (d->fbSize_ && windowsEnd_ > d->fbSize_) return false;
+    if (endOut) *endOut = windowsEnd_;
+    return true;
+}
+
+bool PhxBringup::VcnHw::rd(uint32_t reg, uint32_t *out) {
+    return d && out && d->readRegs(reg, 1, out) == kIOReturnSuccess;
+}
+
+bool PhxBringup::VcnHw::wr(uint32_t reg, uint32_t value) {
+    uint32_t rb = 0;
+    return d && d->writeReg(reg, value, &rb) == kIOReturnSuccess;
+}
+
+bool PhxBringup::VcnHw::rmw(uint32_t reg, uint32_t clear, uint32_t set) {
+    uint32_t v = 0;
+    if (!rd(reg, &v)) return false;
+    return wr(reg, (v & ~clear) | set);
+}
+
+bool PhxBringup::VcnHw::pollReg(uint32_t reg, uint32_t mask, uint32_t expected, uint32_t timeoutUs,
+                                uint32_t *last) {
+    for (uint32_t waited = 0;; waited += 100) {
+        uint32_t v = 0;
+        if (!rd(reg, &v)) {
+            if (last) *last = 0;
+            return false;
+        }
+        if ((v & mask) == expected) {
+            if (last) *last = v;
+            return true;
+        }
+        if (waited >= timeoutUs) {
+            if (last) *last = v;
+            return false;
+        }
+        if (d && d->os_) phx_os_delay_us(d->os_, 100);
+    }
+}
+
+bool PhxBringup::VcnHw::sramPair(uint32_t seg1Offset, uint32_t value) {
+    uint32_t internal = 0;
+    if (!vcnDpgInternalOffset(seg1Offset, &internal)) return false;
+    if (sramDwords_ + 2 > sizeof(sram_) / sizeof(sram_[0])) return false;
+    sram_[sramDwords_++] = internal;
+    sram_[sramDwords_++] = value;
+    return true;
+}
+
+bool PhxBringup::VcnHw::smuPower(bool up) {
+    if (!d) return false;
+    const phx::ip::Block *smu = d->ipDev_.find(phx::ip::IdSmu);
+    if (!smu || !smu->ctx) return false;
+    return phx::ip::smuPowerVcn(smu->ctx, up, 0) == phx::Status::Ok;
+}
+
+void PhxBringup::VcnHw::zeroWindows() {
+    if (!d || !d->aperture_.fb || windowsEnd_ <= stackOff_) return;
+    volatile uint32_t *w = reinterpret_cast<volatile uint32_t *>(d->aperture_.fb + stackOff_);
+    const uint64_t dwords = (windowsEnd_ - stackOff_) / 4u;
+    for (uint64_t i = 0; i < dwords; i++) w[i] = 0;
+    __asm__ __volatile__("sfence" ::: "memory");
+    d->hdpFlush();
+}
+
+bool PhxBringup::VcnHw::fwSharedInit() {
+    if (!d) return false;
+    const uint32_t off = static_cast<uint32_t>(fwSharedOff_);
+    const uint32_t flags = (1u << 2) | (1u << 4) | (1u << 11);   // unified queue, DRM key inject, SMU DPM
+    if (d->vramWrite(off, flags) != kIOReturnSuccess) return false;
+    if (d->vramWrite(off + 16u, 1u) != kIOReturnSuccess) return false;      // unified_queue.is_enabled
+    if (d->vramWrite(off + 120u, 1u) != kIOReturnSuccess) return false;     // smu_interface_type = APU
+    if (d->vramWrite(off + 124u, 2u) != kIOReturnSuccess) return false;     // drm_key_wa = ASD_HANDSHAKING
+    d->hdpFlush();
+    uint32_t rb[2] = {0, 0};
+    if (d->vramRead(off, 2, rb) != kIOReturnSuccess || rb[0] != flags) return false;
+    if (d->vramRead(off + 16u, 1, rb) != kIOReturnSuccess || rb[0] != 1u) return false;
+    return true;
+}
+
+bool PhxBringup::VcnHw::dpgBoot() {
+    if (!d || !d->os_) return false;
+    sramDwords_ = 0;
+    // vcn_v4_0_disable_clock_gating_dpg_mode
+    if (!sramPair(phx_vcn40::kUvdCgcCtrl, (1u << 2) | (4u << 6))) return false;
+    if (!sramPair(phx_vcn40::kUvdCgcGate, 0)) return false;
+    if (!sramPair(phx_vcn40::kUvdSuvdCgcGate, 1u)) return false;
+    if (!sramPair(phx_vcn40::kUvdSuvdCgcCtrl, 0)) return false;
+    // enable the VCPU clock while holding BLK_RST
+    if (!sramPair(phx_vcn40::kUvdVcpuCntl,
+                  (0xFFu << 20) | phx_vcn40::kVcpuCntlClkEn | phx_vcn40::kVcpuCntlBlkRst))
+        return false;
+    if (!sramPair(phx_vcn40::kUvdMastintEn, 0)) return false;
+    if (!sramPair(phx_vcn40::kUvdLmiCtrl,
+                  phx_vcn40::kLmiCtrlWriteCleanTimerEn | 0x00000200u | 0x00004000u |
+                      phx_vcn40::kLmiCtrlMaskMcUrgent | phx_vcn40::kLmiCtrlDataCoherencyEn |
+                      phx_vcn40::kLmiCtrlVcpuDataCoherencyEn | 8u | 0x00100000u))
+        return false;
+    if (!sramPair(phx_vcn40::kUvdMpcCntl, 2u << 3)) return false;
+    if (!sramPair(phx_vcn40::kUvdMpcSetMuxa0, (1u << 6) | (2u << 12) | (3u << 18) | (4u << 24))) return false;
+    if (!sramPair(phx_vcn40::kUvdMpcSetMuxb0, (1u << 6) | (2u << 12) | (3u << 18) | (4u << 24))) return false;
+    if (!sramPair(phx_vcn40::kUvdMpcSetMux, (0u << 0) | (1u << 3) | (2u << 6))) return false;
+
+    // vcn_v4_0_mc_resume_dpg_mode: the PSP filled CACHE0/CACHE1; we hand it CACHE2 (context) and NC0 (fw_shared).
+    if (!sramPair(phx_vcn40::kUvdLmiVcpuCacheBarLo, 0)) return false;
+    if (!sramPair(phx_vcn40::kUvdLmiVcpuCacheBarHi, 0)) return false;
+    if (!sramPair(phx_vcn40::kUvdVcpuCacheOffset0, 0)) return false;
+    if (!sramPair(phx_vcn40::kUvdVcpuCacheSize0, 0)) return false;
+    if (!sramPair(phx_vcn40::kUvdLmiVcpuCache1BarLo, 0)) return false;
+    if (!sramPair(phx_vcn40::kUvdLmiVcpuCache1BarHi, 0)) return false;
+    if (!sramPair(phx_vcn40::kUvdVcpuCacheOffset1, 0)) return false;
+    if (!sramPair(phx_vcn40::kUvdVcpuCacheSize1, phx_vcn40::kStackBytes)) return false;
+    const uint64_t ctxMc = d->fbMcBase_ + contextOff_;
+    if (!sramPair(phx_vcn40::kUvdLmiVcpuCache2BarLo, static_cast<uint32_t>(ctxMc))) return false;
+    if (!sramPair(phx_vcn40::kUvdLmiVcpuCache2BarHi, static_cast<uint32_t>(ctxMc >> 32))) return false;
+    if (!sramPair(phx_vcn40::kUvdVcpuCacheOffset2, 0)) return false;
+    if (!sramPair(phx_vcn40::kUvdVcpuCacheSize2, phx_vcn40::kContextBytes)) return false;
+    const uint64_t shMc = d->fbMcBase_ + fwSharedOff_;
+    if (!sramPair(phx_vcn40::kUvdLmiVcpuNc0BarLo, static_cast<uint32_t>(shMc))) return false;
+    if (!sramPair(phx_vcn40::kUvdLmiVcpuNc0BarHi, static_cast<uint32_t>(shMc >> 32))) return false;
+    if (!sramPair(phx_vcn40::kUvdVcpuNoncacheOffset0, 0)) return false;
+    if (!sramPair(phx_vcn40::kUvdVcpuNoncacheSize0, phx_vcn40::kFwSharedBytes)) return false;
+    if (!sramPair(phx_vcn40::kUvdGfx10AddrConfig, 0x00000242u)) return false;
+
+    // release VCPU BLK_RST, enable LMI UMC, enable the master interrupt
+    if (!sramPair(phx_vcn40::kUvdVcpuCntl, (0xFFu << 20) | phx_vcn40::kVcpuCntlClkEn)) return false;
+    if (!sramPair(phx_vcn40::kUvdLmiCtrl2, 0x1fu << 17)) return false;
+    if (!sramPair(phx_vcn40::kUvdMastintEn, phx_vcn40::kMastintEnVcpuEn)) return false;
+
+    const uint32_t bytes = sramDwords_ * 4u;
+    if (d->fwStage(kVcnDpgSramSlot, sram_, bytes) != kIOReturnSuccess) return false;
+    uint64_t lo[4] = {0, 0, 0, 0};
+    // kPspFwTypeVcn0Ram: psp_gfx_if.h GFX_FW_TYPE_VCN0_RAM (49). The PSP runs the indirection, not us.
+    if (d->loadIpFw(49u, kVcnDpgSramSlot, bytes, lo) != kIOReturnSuccess || lo[0] != 0) return false;
+
+    // Unified ring (ring_enc[0]): RB base/size, then the FW_QUEUE_RING_RESET handshake with VCN_RB_ENABLE bit 2.
+    const uint64_t ringMc = d->fbMcBase_ + ringOff_;
+    if (!wr(phx_vcn40::reg1(phx_vcn40::kUvdRbBaseLo), static_cast<uint32_t>(ringMc))) return false;
+    if (!wr(phx_vcn40::reg1(phx_vcn40::kUvdRbBaseHi), static_cast<uint32_t>(ringMc >> 32))) return false;
+    if (!wr(phx_vcn40::reg1(phx_vcn40::kUvdRbSize), ringDwords_)) return false;
+    const uint32_t rbEnReg = phx_vcn40::reg1(phx_vcn40::kVcnRbEnable);
+    const uint32_t rptrReg = phx_vcn40::reg1(phx_vcn40::kUvdRbRptr);
+    const uint32_t wptrReg = phx_vcn40::reg1(phx_vcn40::kUvdRbWptr);
+    uint32_t rbEn = 0;
+    if (!rd(rbEnReg, &rbEn)) return false;
+    if (!wr(rbEnReg, rbEn & ~0x4u)) return false;
+    if (d->vramWrite(static_cast<uint32_t>(fwSharedOff_) + 16u, 1u | (1u << 8)) != kIOReturnSuccess) return false;
+    d->hdpFlush();
+    if (!wr(rptrReg, 0)) return false;
+    if (!wr(wptrReg, 0)) return false;
+    if (!wr(rbEnReg, rbEn | 0x4u)) return false;
+    if (d->vramWrite(static_cast<uint32_t>(fwSharedOff_) + 16u, 1u) != kIOReturnSuccess) return false;
+    d->hdpFlush();
+    return true;
+}
+
+bool PhxBringup::VcnHw::dpgStop() {
+    if (!d) return false;
+    bool ok = true;
+    uint32_t last = 0;
+    // Linux vcn_v4_0_stop(), unrolled: wait for clean LMI, stall UMC, hold and reset the VCPU, then re-gate clocks.
+    ok = ok && pollReg(phx_vcn40::reg1(phx_vcn40::kUvdLmiStatus), phx_vcn40::kLmiStatusCleanAll,
+                       phx_vcn40::kLmiStatusCleanAll, 1000000u, &last);
+    ok = ok && rmw(phx_vcn40::reg1(phx_vcn40::kUvdLmiCtrl2), 0, phx_vcn40::kLmiCtrl2StallArbUmc);
+    ok = ok && pollReg(phx_vcn40::reg1(phx_vcn40::kUvdLmiStatus), phx_vcn40::kLmiStatusUmcClean,
+                       phx_vcn40::kLmiStatusUmcClean, 1000000u, &last);
+    ok = ok && rmw(phx_vcn40::reg1(phx_vcn40::kUvdRbArbCtrl), 0, phx_vcn40::kRbArbCtrlVcpuDis);
+    ok = ok && rmw(phx_vcn40::reg1(phx_vcn40::kUvdVcpuCntl), 0, phx_vcn40::kVcpuCntlBlkRst);
+    ok = ok && rmw(phx_vcn40::reg1(phx_vcn40::kUvdVcpuCntl), phx_vcn40::kVcpuCntlClkEn, 0);
+    ok = ok && rmw(phx_vcn40::reg1(phx_vcn40::kUvdSoftReset), 0, phx_vcn40::kSoftResetLmiUmc);
+    ok = ok && rmw(phx_vcn40::reg1(phx_vcn40::kUvdSoftReset), 0, phx_vcn40::kSoftResetLmi);
+    ok = ok && wr(phx_vcn40::reg1(phx_vcn40::kUvdStatus), 0);
+    ok = ok && rmw(phx_vcn40::reg1(phx_vcn40::kUvdCgcCtrl), 0, (1u << 2) | (4u << 6));
+    ok = ok && rmw(phx_vcn40::reg1(phx_vcn40::kUvdCgcCtrl), 0, phx_vcn40::kCgcCtrlModes);
+    ok = ok && rmw(phx_vcn40::reg1(phx_vcn40::kUvdSuvdCgcCtrl), 0, phx_vcn40::kSuvdCgcCtrlModes);
+    return ok;
+}
+
+phx::Status PhxBringup::VcnHw::powerUp() {
+    if (!d || !d->os_) return phx::Status::NotReady;
+    if (!d->vcn_.firmwareLoaded()) return phx::Status::NotReady;   // D2: fail closed, never touch a file here
+    if (up_) return phx::Status::Ok;
+    if (!windows(nullptr)) return phx::Status::NoResources;
+
+    const auto fail = [this]() -> phx::Status {
+        (void)dpgStop();
+        (void)smuPower(false);
+        return phx::Status::Faulted;
+    };
+    if (!smuPower(true)) return phx::Status::Faulted;
+
+    // The block only answers after it leaves its gated state; poll read-only for up to 100 ms.
+    bool answered = false;
+    for (uint32_t waited = 0; waited <= 100000u; waited += 1000u) {
+        uint32_t st = 0;
+        if (rd(phx_vcn40::reg1(0x0002), &st) && st != 0xFFFFFFFFu) {
+            answered = true;
+            break;
+        }
+        phx_os_delay_us(d->os_, 1000);
+    }
+    if (!answered) {
+        (void)smuPower(false);
+        return phx::Status::Faulted;
+    }
+
+    // vcn_v4_0_disable_static_power_gating(): power up all the tiles, then clear UVD_POWER_STATUS[8,1:0].
+    uint32_t st = 0;
+    if (rd(phx_vcn40::reg1(0x0001), &st) && (st & kVcnPgfsmMask)) {
+        if (!wr(phx_vcn40::reg1(0x0000), kVcnPgfsmAllTilesOn)) return fail();
+        uint32_t last = 0;
+        if (!pollReg(phx_vcn40::reg1(0x0001), kVcnPgfsmMask, 0, 200000u, &last)) return fail();
+    }
+    uint32_t pwr = 0;
+    if (!rd(phx_vcn40::reg1(0x0002), &pwr)) return fail();
+    if (!wr(phx_vcn40::reg1(0x0002), pwr & ~0x103u)) return fail();
+
+    zeroWindows();
+    if (!fwSharedInit()) return fail();
+    if (!dpgBoot()) return fail();
+    up_ = true;
+    dpgMode_ = true;
+    powerUps_++;
+    return phx::Status::Ok;
+}
+
+phx::Status PhxBringup::VcnHw::powerDown() {
+    if (!d) return phx::Status::NotReady;
+    if (!up_) return phx::Status::Ok;
+    uint32_t sq = 0;
+    if (d->vramRead(static_cast<uint32_t>(fwSharedOff_) + 16u, 1, &sq) == kIOReturnSuccess)
+        (void)d->vramWrite(static_cast<uint32_t>(fwSharedOff_) + 16u, sq | 2u);   // FW_QUEUE_DPG_HOLD_OFF
+    d->hdpFlush();
+    const bool stopped = dpgStop();
+    up_ = false;
+    dpgMode_ = false;
+    const bool off = smuPower(false);
+    powerDowns_++;
+    return (stopped && off) ? phx::Status::Ok : phx::Status::Faulted;
+}
+
+phx::Status PhxBringup::VcnHw::kernelRing(uint32_t **ringKvaOut, uint32_t *ringDwordsOut, uint64_t *ringMcOut,
+                                          uint64_t *fenceGpuVaOut, uint32_t *fenceDwordsOut) {
+    if (!ringKvaOut || !ringDwordsOut || !ringMcOut || !fenceGpuVaOut || !fenceDwordsOut)
+        return phx::Status::BadArgument;
+    uint64_t end = 0;
+    if (!windows(&end)) return phx::Status::NoResources;
+    *ringKvaOut = reinterpret_cast<uint32_t *>(d->aperture_.fb + ringOff_);
+    *ringDwordsOut = ringDwords_;
+    *ringMcOut = d->fbMcBase_ + ringOff_;
+    *fenceGpuVaOut = d->fbMcBase_ + fenceOff_;
+    *fenceDwordsOut = static_cast<uint32_t>(kVcnFencePageBytes / 4u);
+    return phx::Status::Ok;
+}
+
+phx::Status PhxBringup::VcnHw::kick(uint64_t wptrDw) {
+    if (!d || !d->aperture_.fb || !up_) return phx::Status::NotReady;
+    const uint32_t mask = ringDwords_ - 1u;
+    const uint32_t idx = static_cast<uint32_t>(wptrDw) & mask;
+    uint32_t rptr = 0;
+    if (!rd(phx_vcn40::reg1(phx_vcn40::kUvdRbRptr), &rptr)) return phx::Status::NotReady;
+    // The ring is full when the engine has not consumed at least one whole packet's worth of dwords. The CPU never
+    // writes past `rptr + ringDwords - 128`; Busy is retryable, so the Device does not stage the packet either.
+    const uint32_t used = (idx + ringDwords_ - (rptr & mask)) & mask;
+    if (used > ringDwords_ - 128u) return phx::Status::Busy;
+    d->hdpFlush();   // make the CPU's ring writes visible to the VCPU before the write pointer moves
+    if (!wr(phx_vcn40::reg1(phx_vcn40::kUvdRbWptr), idx)) return phx::Status::NotReady;
+    return phx::Status::Ok;
+}
+
+uint32_t PhxBringup::VcnHw::fenceValue() {
+    if (!d || !d->aperture_.fb || !fenceOff_ || !up_) return 0;
+    const volatile uint32_t *p = reinterpret_cast<const volatile uint32_t *>(d->aperture_.fb + fenceOff_);
+    __asm__ __volatile__("" ::: "memory");
+    return *p;
 }
 
 // ---- newUserClient -----------------------------------------------------------------------------------------------

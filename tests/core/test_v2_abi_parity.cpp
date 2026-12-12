@@ -226,12 +226,14 @@ static void testPropTable() {
 }
 
 static void testSelectorTable() {
-    CHECK_EQ(kSelectorCount, 28u);
+    CHECK_EQ(kSelectorCount, 34u);
     std::set<uint32_t> sels;
     for (uint32_t i = 0; i < kSelectorCount; i++) CHECK(sels.insert(kSelectors[i].sel).second);
     for (uint32_t s = 0; s <= 8; s++) CHECK(sels.count(s) == 1);
     CHECK(sels.count(21) && sels.count(22) && sels.count(23) && sels.count(30));
     for (uint32_t s = 100; s <= 114; s++) CHECK(sels.count(s) == 1);
+    // Additive VCN 4.0.2 decode selectors: present in every build, runtime-gated (125 is root-only, not gated).
+    for (uint32_t s = 120; s <= 125; s++) CHECK(sels.count(s) == 1);
 }
 
 // ---- 3. the audited backend fixes ------------------------------------------------------------------------------------

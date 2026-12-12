@@ -69,6 +69,9 @@ bool IOAccelPhxNativeClient::start(IOService *provider) {
 
 IOReturn IOAccelPhxNativeClient::clientClose() {
     const int32_t pid = proc_selfpid();
+    // VCN contexts first: they hold the client's GPUVM identity, and vmidFree tears those page tables down.
+    if (owner_ && connId_) owner_->vcn().clientClose(connId_);
+    for (uint32_t i = 0; i <= PHXN_VCN_MAX_CTX; i++) vcnHandles_[i] = 0;
     if (vmid_) {
         owner_->vmidFree(vmid_, table_.lastSeq());   // waits for the GPU, then tears the page tables down
         table_.setVmid(0);
@@ -88,6 +91,10 @@ IOReturn IOAccelPhxNativeClient::clientClose() {
 }
 
 void IOAccelPhxNativeClient::free() {
+    if (owner_ && connId_) {
+        owner_->vcn().clientClose(connId_);   // idempotent if clientClose ran; keeps the Device quota exact
+        for (uint32_t i = 0; i <= PHXN_VCN_MAX_CTX; i++) vcnHandles_[i] = 0;
+    }
     if (vmid_ && owner_) {
         owner_->vmidFree(vmid_, table_.lastSeq());
         table_.setVmid(0);
@@ -144,6 +151,12 @@ IOReturn IOAccelPhxNativeClient::externalMethod(uint32_t selector, IOExternalMet
     case PHXN_SEL_CTX: return doCtx(a);
     case PHXN_SEL_SUBMIT: return doSubmit(a);
     case PHXN_SEL_SURF_SHARE: return doSurfShare(a);
+    case PHXN_SEL_VCN_CTX: return doVcnCtx(a);
+    case PHXN_SEL_VCN_CTX_RELEASE: return doVcnCtxRelease(a);
+    case PHXN_SEL_VCN_SUBMIT: return doVcnSubmit(a);
+    case PHXN_SEL_VCN_WAIT: return doVcnWait(a);
+    case PHXN_SEL_VCN_STATS: return doVcnStats(a);
+    case PHXN_SEL_VCN_STAGE_FW: return doVcnStageFw(a);
     case PHXN_SEL_DBG_SMU: return doDbgSmu(a);
     case PHXN_SEL_DBG_PSP_RING: return doDbgPspRing(a);
     case PHXN_SEL_DBG_VRAM_READ: return doDbgVramRead(a);
@@ -170,7 +183,8 @@ IOReturn IOAccelPhxNativeClient::doHello(IOExternalMethodArguments *a) {
     // that wants selector 23 also sets SURFSHARE. Anything else is a flag this kext does not speak -- refuse it,
     // never silently mask it.
     const uint64_t want = a->scalarInput[1];
-    if (want & ~static_cast<uint64_t>(PHXN_HELLO_F_MINOR | PHXN_HELLO_F_SURFSHARE | PHXN_HELLO_F_LIVEDIAG))
+    if (want & ~static_cast<uint64_t>(PHXN_HELLO_F_MINOR | PHXN_HELLO_F_SURFSHARE | PHXN_HELLO_F_LIVEDIAG |
+                                      PHXN_HELLO_F_VCN))
         return kIOReturnBadArgument;
     if (a->scalarInput[0] != PHXN_ABI_VERSION) return kIOReturnUnsupported;
     hello_ = true;
@@ -185,8 +199,11 @@ IOReturn IOAccelPhxNativeClient::doHello(IOExternalMethodArguments *a) {
     const uint64_t liveDiag = surfShare && (want & PHXN_HELLO_F_LIVEDIAG)
                                   ? static_cast<uint64_t>(PHXN_HELLO_F_LIVEDIAG)
                                   : 0;
+    // VCN is granted only while debug.phx_vcn_vt is on, exactly like SURFSHARE: the bit means "usable now".
+    const uint64_t vcn = (want & PHXN_HELLO_F_VCN) && owner_->vcnEnabled() ? static_cast<uint64_t>(PHXN_HELLO_F_VCN)
+                                                                          : 0;
     a->scalarOutput[0] = PHXN_ABI_VERSION | ((want & PHXN_HELLO_F_MINOR) ? static_cast<uint64_t>(PHXN_ABI_MINOR) << 16 : 0) |
-                         surfShare | liveDiag;
+                         surfShare | liveDiag | vcn;
     a->scalarOutput[1] = kKextBuild;
     a->scalarOutput[2] = PHXN_MAX_IBS;
     a->scalarOutput[3] = PHXN_VMID;
@@ -211,8 +228,12 @@ IOReturn IOAccelPhxNativeClient::doQueryInfo(IOExternalMethodArguments *a) {
     // SURFSHARE is reported only while debug.phx_surfshare is on, matching what HELLO would grant right now. The
     // version is advertised with it; a client that reads 0 falls back to the copy path without probing selector 23.
     inf.flags = PHXN_INFO_S1B_POSITIVE | PHXN_INFO_NATIVE_BOOT |
-                (owner_->surfShareEnabled() ? PHXN_INFO_SURFSHARE : 0u);
-    inf.reserved[3] = owner_->surfShareEnabled() ? PHXN_SURF_SHARE_VERSION : 0u;
+                (owner_->surfShareEnabled() ? PHXN_INFO_SURFSHARE : 0u) |
+                (owner_->vcnEnabled() ? PHXN_INFO_VCN : 0u);
+    // reserved[3] carries the version of whichever additive feature is on. Both SURFSHARE and VCN are version 1,
+    // so one word serves both; a client only reads it after the matching PHXN_INFO_* bit.
+    inf.reserved[3] = owner_->vcnEnabled() ? PHXN_VCN_ABI
+                                           : (owner_->surfShareEnabled() ? PHXN_SURF_SHARE_VERSION : 0u);
     inf.vmid = PHXN_VMID;
     inf.gb_addr_config = 0x00000242u;
     inf.gc_version = (11u << 16) | 1u;
@@ -545,6 +566,185 @@ IOReturn IOAccelPhxNativeClient::doWaitSeq(IOExternalMethodArguments *a) {
     a->scalarOutput[1] = em;
     a->scalarOutput[2] = em;
     return kIOReturnSuccess;
+}
+
+// ---- selectors 120..125: the non-root VCN 4.0.2 decode path ------------------------------------------------------
+// The client never learns the Device's handle, a ring address or an opcode: it names a connection-local handle, and
+// the kernel wraps its own GPUVM IB in the MMHUB VM-flush + INDIRECT_BUFFER + FENCE packets. The kernel ring, the
+// fence page, the stack/context/fw_shared and the VCN context live in VMID 0 and are never mapped into this client.
+uint32_t IOAccelPhxNativeClient::vcnDevOf(uint32_t localHandle) const {
+    return (localHandle >= 1 && localHandle <= PHXN_VCN_MAX_CTX) ? vcnHandles_[localHandle] : 0;
+}
+
+uint32_t IOAccelPhxNativeClient::vcnLocalAlloc(uint32_t devHandle) {
+    if (!devHandle) return 0;
+    for (uint32_t i = 1; i <= PHXN_VCN_MAX_CTX; i++) {
+        if (vcnHandles_[i] == 0) {
+            vcnHandles_[i] = devHandle;
+            return i;
+        }
+    }
+    return 0;
+}
+
+void IOAccelPhxNativeClient::vcnLocalFree(uint32_t devHandle) {
+    for (uint32_t i = 1; i <= PHXN_VCN_MAX_CTX; i++)
+        if (vcnHandles_[i] == devHandle) vcnHandles_[i] = 0;
+}
+
+IOReturn IOAccelPhxNativeClient::doVcnCtx(IOExternalMethodArguments *a) {
+    if (!owner_->vcnEnabled()) return kIOReturnUnsupported;
+    if (!shape(a, 0, 0, sizeof(phxn_vcn_ctx_in), sizeof(phxn_vcn_ctx_out))) return kIOReturnBadArgument;
+    phxn_vcn_ctx_in in;
+    bzero(&in, sizeof(in));
+    bcopy(a->structureInput, &in, sizeof(in));
+    phxn_vcn_ctx_out out;
+    bzero(&out, sizeof(out));
+
+    if (in.op == PHXN_VCN_OP_RELEASE) {
+        const uint32_t local = in.handle;
+        const uint32_t dev = vcnDevOf(local);
+        if (!dev) return kIOReturnNotFound;
+        in.handle = dev;
+        phx::vcn::CtxInfo none{};
+        const phx::Status r = owner_->vcn().create(connId_, in, none, privileged_, debugAllowed(), nullptr, &out);
+        if (r == phx::Status::Ok) vcnLocalFree(dev);
+        out.handle = local;
+        bcopy(&out, a->structureOutput, sizeof(out));
+        return statusToIor(r);
+    }
+
+    // CREATE needs this connection's GPUVM identity: a VMID and a live page-directory base. That is the same
+    // allocation path GEMVA uses, so a VCN context can only exist for a client whose buffers the GPU can see.
+    if (!owner_->powerAwake()) return kIOReturnNotReady;
+    if (!ensureVmid()) return kIOReturnNotReady;
+    phx::vm::Space *sp = owner_->space(vmid_);
+    if (!sp) return kIOReturnNoResources;
+    if (!sp->rootPhys) {
+        const phx::Status pr = owner_->spacePrepare(vmid_, 0x10000ull, phx::vm::kPageBytes);
+        if (pr != phx::Status::Ok) return statusToIor(pr);
+    }
+    if (!sp->rootPhys || sp->hw < phx::vm::kFirstHwVmid || sp->hw >= phx::vm::kFirstHwVmid + phx::vm::kNumHwVmids)
+        return kIOReturnNoResources;
+
+    phx::vcn::CtxInfo info{};
+    info.vmid = sp->hw;
+    info.pageTableBase = sp->rootPhys;
+    info.pid = static_cast<uint32_t>(proc_selfpid());
+
+    // Powering the VCN up (SMU + DPG boot) is device work a suspend must drain, not race.
+    GateGuard gate;
+    if (!gate.enter(owner_->pmGate(), kAdmissionWaitNs)) return kIOReturnNotReady;
+    uint32_t dev = 0;
+    const phx::Status r = owner_->vcn().create(connId_, in, info, privileged_, debugAllowed(), &dev, &out);
+    if (r != phx::Status::Ok) {
+        bcopy(&out, a->structureOutput, sizeof(out));
+        return statusToIor(r);
+    }
+    const uint32_t local = vcnLocalAlloc(dev);
+    if (!local) {
+        (void)owner_->vcn().release(connId_, dev);   // the Device's per-connection cap is 8; never leak the slot
+        return kIOReturnNoResources;
+    }
+    out.handle = local;
+    bcopy(&out, a->structureOutput, sizeof(out));
+    return kIOReturnSuccess;
+}
+
+IOReturn IOAccelPhxNativeClient::doVcnCtxRelease(IOExternalMethodArguments *a) {
+    if (!owner_->vcnEnabled()) return kIOReturnUnsupported;
+    if (!shape(a, 1, 1, 0, 0) || a->scalarInput[0] > 0xFFFFFFFFull) return kIOReturnBadArgument;
+    const uint32_t local = static_cast<uint32_t>(a->scalarInput[0]);
+    const uint32_t dev = vcnDevOf(local);
+    if (!dev) return kIOReturnNotFound;
+    const phx::Status r = owner_->vcn().release(connId_, dev);
+    if (r == phx::Status::Ok) vcnLocalFree(dev);
+    a->scalarOutput[0] = static_cast<uint64_t>(static_cast<uint32_t>(r));
+    return statusToIor(r);
+}
+
+IOReturn IOAccelPhxNativeClient::doVcnSubmit(IOExternalMethodArguments *a) {
+    if (!owner_->vcnEnabled()) return kIOReturnUnsupported;
+    if (!shape(a, 0, 0, sizeof(phxn_vcn_submit_in), sizeof(phxn_vcn_submit_out))) return kIOReturnBadArgument;
+    phxn_vcn_submit_in in;
+    bzero(&in, sizeof(in));
+    bcopy(a->structureInput, &in, sizeof(in));
+    const uint32_t dev = vcnDevOf(in.handle);
+    if (!dev) return kIOReturnNotFound;
+    in.handle = dev;
+    if (!owner_->powerAwake()) return kIOReturnNotReady;
+    // The IB must be inside an EXEC mapping this connection recorded, exactly like doSubmit. The canonical form is
+    // validated by the Device; the covered check uses the 48-bit masked VA the page tables actually hold.
+    table_.lock();
+    const bool covered = table_.ibCovered(in.ib_va & phx::vm::kVaMask, static_cast<uint64_t>(in.ib_dwords) * 4u);
+    table_.unlock();
+    GateGuard gate;
+    if (!gate.enter(owner_->pmGate(), kAdmissionWaitNs)) return kIOReturnNotReady;
+    phxn_vcn_submit_out out;
+    bzero(&out, sizeof(out));
+    const phx::Status r = owner_->vcn().submit(connId_, in, covered, owner_->powerAwake(), &out);
+    bcopy(&out, a->structureOutput, sizeof(out));
+    return statusToIor(r);
+}
+
+IOReturn IOAccelPhxNativeClient::doVcnWait(IOExternalMethodArguments *a) {
+    if (!owner_->vcnEnabled()) return kIOReturnUnsupported;
+    if (!shape(a, 0, 0, sizeof(phxn_vcn_wait_in), sizeof(phxn_vcn_wait_out))) return kIOReturnBadArgument;
+    phxn_vcn_wait_in in;
+    bzero(&in, sizeof(in));
+    bcopy(a->structureInput, &in, sizeof(in));
+    const uint32_t dev = vcnDevOf(in.handle);
+    if (!dev) return kIOReturnNotFound;
+    in.handle = dev;
+    phxn_vcn_wait_out out;
+    bzero(&out, sizeof(out));
+    const phx::Status r = owner_->vcn().wait(connId_, in, owner_->powerAwake(), &out);
+    bcopy(&out, a->structureOutput, sizeof(out));
+    return statusToIor(r);
+}
+
+IOReturn IOAccelPhxNativeClient::doVcnStats(IOExternalMethodArguments *a) {
+    if (!owner_->vcnEnabled()) return kIOReturnUnsupported;
+    if (!shape(a, 1, 0, 0, sizeof(phxn_vcn_stats_out)) || a->scalarInput[0] > 0xFFFFFFFFull)
+        return kIOReturnBadArgument;
+    const uint32_t local = static_cast<uint32_t>(a->scalarInput[0]);
+    uint32_t dev = 0;
+    if (local) {
+        dev = vcnDevOf(local);
+        if (!dev) return kIOReturnNotFound;
+    }
+    phxn_vcn_stats_out out;
+    bzero(&out, sizeof(out));
+    owner_->vcn().stats(connId_, dev, &out);
+    bcopy(&out, a->structureOutput, sizeof(out));
+    return kIOReturnSuccess;
+}
+
+// Root only, and deliberately NOT behind phxdebug: a boot script has to be able to stage vcn_4_0_2.bin before an
+// unprivileged client arrives. op 1 stages one <=4 KiB chunk at fw_buf+offset; op 2 issues LOAD_IP_FW type 13 and
+// latches the PSP's answer; op 3 reports the latch. Nothing here reads a file or maps a client's memory.
+IOReturn IOAccelPhxNativeClient::doVcnStageFw(IOExternalMethodArguments *a) {
+    if (!privileged_) return kIOReturnNotPrivileged;
+    if (a->scalarInputCount != 3 || a->scalarOutputCount != 4 || a->structureOutputSize != 0)
+        return kIOReturnBadArgument;
+    if (a->scalarInput[0] > 0xFFFFFFFFull || a->scalarInput[1] > 0xFFFFFFFFull ||
+        a->scalarInput[2] > 0xFFFFFFFFull)
+        return kIOReturnBadArgument;
+    const uint32_t op = static_cast<uint32_t>(a->scalarInput[0]);
+    const uint32_t offset = static_cast<uint32_t>(a->scalarInput[1]);
+    const uint32_t size = static_cast<uint32_t>(a->scalarInput[2]);
+    if (a->structureInputDescriptor) return kIOReturnBadArgument;
+    if (op == 1) {
+        if (!a->structureInput || a->structureInputSize == 0 || a->structureInputSize != size ||
+            a->structureInputSize > 4096u)
+            return kIOReturnBadArgument;
+    } else if (a->structureInputSize != 0 || a->structureInput) {
+        return kIOReturnBadArgument;
+    }
+    uint64_t out[4] = {0, 0, 0, 0};
+    const IOReturn r = owner_->vcnStageFw(op, offset, size, a->structureInput, out);
+    for (int i = 0; i < 4; i++) a->scalarOutput[i] = out[i];
+    return r;
 }
 
 void IOAccelPhxNativeClient::flushBos() {

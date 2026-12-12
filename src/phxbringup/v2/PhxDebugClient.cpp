@@ -10,6 +10,8 @@
 
 using namespace phx::v2;
 
+#if PHX_DEBUG_SELECTORS
+
 // The SMU driver table page (smu13's kSmuTableVramOff): a PSP ring over it would corrupt the PMFW table.
 static constexpr uint64_t kSmuTableOff = 0x1200000ull;
 static constexpr uint64_t kSmuTableLen = 0x1000ull;
@@ -18,8 +20,6 @@ static bool shape(const IOExternalMethodArguments *a, uint32_t sin, uint32_t sou
     return a->scalarInputCount == sin && a->scalarOutputCount == sout && a->structureInputSize == stin &&
            a->structureOutputSize == stout && !a->structureInputDescriptor && !a->structureOutputDescriptor;
 }
-
-#if PHX_DEBUG_SELECTORS
 
 IOReturn IOAccelPhxNativeClient::doDbgSmu(IOExternalMethodArguments *a) {
     if (!debugAllowed()) return owner_->debugEnabled() ? kIOReturnNotPrivileged : kIOReturnUnsupported;

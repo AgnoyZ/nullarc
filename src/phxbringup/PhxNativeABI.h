@@ -317,4 +317,9 @@ static_assert(sizeof(struct phxn_cs_ib) == 32, "cs_ib is 32 B");
 static_assert(sizeof(struct phxn_cs_in) == 32, "cs_in is 32 B");
 static_assert(sizeof(struct phxn_info) == 192, "info is 192 B");
 
+/* The non-root VCN 4.0.2 decode ABI (Item #36 Milestone 2) is additive on 1.12: selectors 120..125, the
+ * PHXN_HELLO_F_VCN / PHXN_INFO_VCN capability bits and the phxn_vcn_* wire structs. Kept in its own header so the
+ * surface-share/RADV contract above is untouched; the sizes are static_asserted there as well. */
+#include "PhxVcnABI.h"
+
 #endif /* PHX_NATIVE_ABI_H */
