@@ -43,7 +43,7 @@ enum {
 #define PHXN_VCN_DEFAULT_RING_DW  1024u
 #define PHXN_VCN_MAX_DPB          32u
 #define PHXN_VCN_MAX_WAIT_MS      3000u
-#define PHXN_VCN_MAX_ARENA        (64ull << 20)   /* one context's charged arena */
+#define PHXN_VCN_MAX_ARENA        (512ull << 20)  /* one context's charged arena (1080p/4K Main10 fit; abuse does not) */
 #define PHXN_VCN_MAX_INFLIGHT     8u
 #define PHXN_VCN_MAX_DIM          8192u
 

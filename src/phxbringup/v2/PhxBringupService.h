@@ -255,7 +255,13 @@ private:
         phx::Status kernelRing(uint32_t **ringKvaOut, uint32_t *ringDwordsOut, uint64_t *ringMcOut,
                                uint64_t *fenceGpuVaOut, uint32_t *fenceDwordsOut) override;
         phx::Status kick(uint64_t wptrDw) override;
+        phx::Status ringRptr(uint32_t *rptrDw) override;
+        phx::Status programVmid(uint32_t vmid, uint64_t pageTableBase) override;
         uint32_t    fenceValue() override;
+
+        // The MMHUB 3.0.1 seven-register context program (base |3, CNTL, start, end) + ENG0 invalidation. Mirrors
+        // core/vm/tlb.cpp's GCVM vmidProgram; never touches ENG16, the display zero-copy engine.
+        phx::Status programMmhubVmid(uint32_t vmid, uint64_t rootPhys);
 
         // ---- private helpers (no lock held by any caller) ----
         bool     windows(uint64_t *endOut);

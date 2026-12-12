@@ -27,6 +27,8 @@ struct Sim {
 struct FakeBackend final : public vcn::Backend {
     uint32_t ring[1024] = {};
     uint32_t kicks = 0;
+    uint32_t programs = 0;
+    uint32_t rptr = 0;
     Status kernelRing(uint32_t **kva, uint32_t *dw, uint64_t *mc, uint64_t *va, uint32_t *fd) override {
         *kva = ring;
         *dw = 1024;
@@ -36,8 +38,10 @@ struct FakeBackend final : public vcn::Backend {
         return Status::Ok;
     }
     Status kick(uint64_t) override { kicks++; return Status::Ok; }
+    Status ringRptr(uint32_t *out) override { *out = rptr; return Status::Ok; }
+    Status programVmid(uint32_t, uint64_t) override { programs++; return Status::Ok; }
     Status powerUp() override { return Status::Ok; }
-    Status powerDown() override { return Status::Ok; }
+    Status powerDown() override { rptr = 0; return Status::Ok; }
     uint32_t fenceValue() override { return 0; }
 };
 
@@ -219,10 +223,58 @@ static void testWaitPollBoundaries() {
     dev.destroy();
 }
 
+static phxn_vcn_ctx_in arenaCtx(uint32_t w, uint32_t h, uint32_t depth, uint32_t dpb) {
+    phxn_vcn_ctx_in in{};
+    in.abi = PHXN_VCN_ABI;
+    in.op = PHXN_VCN_OP_CREATE;
+    in.codec = 0x68766331u;
+    in.coded_width = w;
+    in.coded_height = h;
+    in.bit_depth = depth;
+    in.dpb_slots = dpb;
+    in.flags = PHXN_VCN_F_GPUVM;
+    return in;
+}
+
+static void testArenaBoundaries() {
+    // 1080p and 4K HEVC Main10 with a 16-frame DPB fit the raised 512 MiB arena; both were refused at 64 MiB.
+    const uint32_t dims[2][2] = {{1920, 1080}, {3840, 2160}};
+    for (const auto &d : dims) {
+        const phxn_vcn_ctx_in in = arenaCtx(d[0], d[1], 10, 16);
+        CHECK(vcn::Device::validateCtxIn(in, false, false) == Status::Ok);
+        const uint64_t arena = vcn::Device::ctxArenaBytes(in, PHXN_VCN_DEFAULT_RING_DW);
+        CHECK(arena > (64ull << 20));   // the old ceiling would have refused it
+        CHECK(arena <= PHXN_VCN_MAX_ARENA);
+    }
+
+    // End to end through create(): the 4K Main10 context is admitted, while the largest legal geometry at 10 bits
+    // with a 32-frame DPB is refused by the arena gate; a width past PHXN_VCN_MAX_DIM is refused by validation.
+    Sim sim;
+    FakeBackend be;
+    vcn::Device dev;
+    CHECK(dev.init(sim.os, &be) == Status::Ok);
+    dev.setGate(true);
+    dev.noteFirmwareLoaded(0x81000000ull, 403600);
+    uint32_t h = 0;
+    phxn_vcn_ctx_out co{};
+    vcn::CtxInfo info{};
+    info.vmid = 8;
+    info.pageTableBase = 0x100000;
+    CHECK(dev.create(1, arenaCtx(3840, 2160, 10, 16), info, false, false, &h, &co) == Status::Ok);
+    CHECK_EQ(co.arena_bytes, 0u);   // the client owns its buffers; no arena is charged to the kernel
+    CHECK_EQ(be.programs, 1u);
+    CHECK(dev.create(2, arenaCtx(8192, 8192, 10, PHXN_VCN_MAX_DPB), info, false, false, &h, &co) == Status::NoResources);
+    CHECK_EQ(co.status, static_cast<uint32_t>(Status::NoResources));
+    phxn_vcn_ctx_in over = arenaCtx(8194, 2160, 10, 16);
+    CHECK(vcn::Device::validateCtxIn(over, false, false) == Status::BadArgument);
+    dev.destroy();
+}
+
 int main() {
     testAddressBoundaries();
     testNoMutationOnRefusal();
     testWaitPollBoundaries();
+    testArenaBoundaries();
     printf("test_vcn_bounds: OK\n");
     return 0;
 }

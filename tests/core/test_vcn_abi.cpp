@@ -163,14 +163,35 @@ static void testWaitValidation() {
 }
 
 static void testArena() {
+    CHECK_EQ(uint64_t(PHXN_VCN_MAX_ARENA), uint64_t(512) << 20);
     phxn_vcn_ctx_in in = ctxIn(PHXN_VCN_OP_CREATE);
     const uint64_t small = vcn::Device::ctxArenaBytes(in, PHXN_VCN_DEFAULT_RING_DW);
     CHECK(small > (128u << 10) + (512u << 10));
     CHECK(small < PHXN_VCN_MAX_ARENA);
+
+    // 1080p HEVC Main10 with a full DPB must fit (about 106 MiB with NV12-sized P010 frames).
+    in = ctxIn(PHXN_VCN_OP_CREATE);
+    in.codec = 0x68766331u;
+    in.bit_depth = 10;
+    in.coded_width = 1920;
+    in.coded_height = 1080;
+    in.dpb_slots = 16;
+    const uint64_t hd10 = vcn::Device::ctxArenaBytes(in, PHXN_VCN_DEFAULT_RING_DW);
+    CHECK(hd10 > (100ull << 20));
+    CHECK(hd10 < PHXN_VCN_MAX_ARENA);
+
+    // 4K HEVC Main10 with a 16-frame DPB must fit too (about 423 MiB), which 64 MiB never did.
+    in.coded_width = 3840;
+    in.coded_height = 2160;
+    const uint64_t uhd10 = vcn::Device::ctxArenaBytes(in, PHXN_VCN_DEFAULT_RING_DW);
+    CHECK(uhd10 > (400ull << 20));
+    CHECK(uhd10 < PHXN_VCN_MAX_ARENA);
+
+    // Abuse still fails: a 32-frame 4K Main10 DPB, and the maximum geometry at 10 bits with 32 slots.
+    in.dpb_slots = PHXN_VCN_MAX_DPB;
+    CHECK(vcn::Device::ctxArenaBytes(in, PHXN_VCN_DEFAULT_RING_DW) > PHXN_VCN_MAX_ARENA);
     in.coded_width = 8192;
     in.coded_height = 8192;
-    in.bit_depth = 10;
-    in.dpb_slots = PHXN_VCN_MAX_DPB;
     const uint64_t huge = vcn::Device::ctxArenaBytes(in, PHXN_VCN_MAX_RING_DW);
     CHECK(huge > PHXN_VCN_MAX_ARENA);   // refused by create() before any allocation or power-up
 }

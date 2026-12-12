@@ -23,10 +23,21 @@ constexpr int kLoops = 3000;
 
 struct FakeBackend final : public vcn::Backend {
     uint32_t ring[1024] = {};
-    std::atomic<uint32_t> ups{0}, downs{0}, kicks{0};
+    std::atomic<uint32_t> ups{0}, downs{0}, kicks{0}, programs{0};
+    // The engine consumes each 64-dword packet as it is kicked, so the read pointer tracks the Device's write pointer
+    // (both reset to 0 whenever the block boots).
+    std::atomic<uint32_t> rptr{0};
 
-    Status powerUp() override { ups.fetch_add(1, std::memory_order_relaxed); return Status::Ok; }
-    Status powerDown() override { downs.fetch_add(1, std::memory_order_relaxed); return Status::Ok; }
+    Status powerUp() override {
+        ups.fetch_add(1, std::memory_order_relaxed);
+        rptr.store(0, std::memory_order_relaxed);
+        return Status::Ok;
+    }
+    Status powerDown() override {
+        downs.fetch_add(1, std::memory_order_relaxed);
+        rptr.store(0, std::memory_order_relaxed);
+        return Status::Ok;
+    }
     Status kernelRing(uint32_t **kva, uint32_t *dw, uint64_t *mc, uint64_t *va, uint32_t *fd) override {
         *kva = ring;
         *dw = 1024;
@@ -35,7 +46,19 @@ struct FakeBackend final : public vcn::Backend {
         *fd = 1024;
         return Status::Ok;
     }
-    Status kick(uint64_t) override { kicks.fetch_add(1, std::memory_order_release); return Status::Ok; }
+    Status kick(uint64_t) override {
+        kicks.fetch_add(1, std::memory_order_release);
+        rptr.fetch_add(64, std::memory_order_relaxed);
+        return Status::Ok;
+    }
+    Status ringRptr(uint32_t *out) override {
+        *out = rptr.load(std::memory_order_relaxed);
+        return Status::Ok;
+    }
+    Status programVmid(uint32_t, uint64_t) override {
+        programs.fetch_add(1, std::memory_order_relaxed);
+        return Status::Ok;
+    }
     // Every accepted submission is kicked exactly once, so the fired count is the newest completed sequence.
     uint32_t fenceValue() override { return kicks.load(std::memory_order_acquire); }
 };

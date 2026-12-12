@@ -95,6 +95,7 @@ private:
     uint64_t     pendFenceSeq_ = 0;
     bool         ctx_[PHXN_MAX_CTX + 1] = {};
     uint32_t     vcnHandles_[PHXN_VCN_MAX_CTX + 1] = {};   // local 1..8 -> Device handle 1..64 (0 = free)
+    bool         vcnGranted_ = false;                      // HELLO granted PHXN_HELLO_F_VCN to THIS connection
     phx_os_mutex *prepareLock_ = nullptr;
     volatile int32_t preparing_ = 0;
     phx::mm::BoTable table_;             // ~460 KiB: one per client, as the live bos[]/maps[] were

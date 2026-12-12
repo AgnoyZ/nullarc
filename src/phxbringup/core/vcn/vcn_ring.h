@@ -7,12 +7,20 @@
 // TRAP, END and 64-dword alignment padding. The client never writes a ring opcode, a REG_WRITE or a register.
 //
 // This file is pure data + arithmetic (no OS, no IOKit, no STL): the encoders it composes live in
-// src/phxbringup/PhxVcnQueue.h and are the same ones the hardware-proven userspace path uses. The register indices
-// are the MMHUB 3.0.1 dword offsets (segment 1 = 0x1A000, as PhxNativeABI.h's FB-location comment records):
-//   VM_CONTEXT0_PAGE_TABLE_BASE_ADDR_LO32 = 0x0700, each context +2  -> 0x1A700 + 2*vmid
-//   VM_INVALIDATE_ENG0_SEM                = 0x0761                    -> 0x1A761
-//   VM_INVALIDATE_ENG0_REQ                = 0x0773                    -> 0x1A773
-//   VM_INVALIDATE_ENG0_ACK                = 0x0785                    -> 0x1A785
+// src/phxbringup/PhxVcnQueue.h and are the same ones the hardware-proven userspace path uses.
+//
+// The register indices are the MMHUB 3.0.1 dword offsets, verified against Linux
+// drivers/gpu/drm/amd/include/asic_reg/mmhub/mmhub_3_0_1_offset.h (all BASE_IDX 1; segment 1 = 0x1A000):
+//   MMVM_CONTEXT0_CNTL                            = 0x0740 (+vmid)
+//   MMVM_CONTEXT0_PAGE_TABLE_BASE_ADDR_LO32/HI32  = 0x07AB/0x07AC (+2*vmid)
+//   MMVM_CONTEXT0_PAGE_TABLE_START_ADDR_LO32/HI32 = 0x07CB/0x07CC (+2*vmid)
+//   MMVM_CONTEXT0_PAGE_TABLE_END_ADDR_LO32/HI32   = 0x07EB/0x07EC (+2*vmid)
+//   MMVM_INVALIDATE_ENG0_SEM/REQ/ACK              = 0x0751/0x0763/0x0775
+// The earlier draft used 0x0700 + 2*vmid for the base and 0x0761/0x0773/0x0785 for the invalidation. Both were
+// wrong: 0x0700 is not the base register, and 0x0761/0x0773/0x0785 are MMHUB **ENG16**, which the display
+// zero-copy path (src/phxaccel/accel/phx_dcn_zerocopy.h) uses on every frame flip. VCN uses ENG0 and never touches
+// ENG16. The page-table base is written VALID | SYSTEM (| 3) because rootPhys is host system RAM, exactly as
+// core/vm/tlb.cpp's GCVM vmidProgram() writes it; raw 4 KiB-aligned rootPhys would mark the directory invalid.
 //   request value = 0x00F80000 | (1 << vmid)  (Linux mmhub_v3_0_1_get_invalidate_req)
 #pragma once
 
@@ -23,16 +31,34 @@ namespace phx {
 namespace vcn {
 
 static constexpr uint32_t kMmhubSeg1             = 0x1A000u;
-static constexpr uint32_t kMmhubPtBaseLo0        = kMmhubSeg1 + 0x0700u;
-static constexpr uint32_t kMmhubPtBaseHi0        = kMmhubSeg1 + 0x0701u;
-static constexpr uint32_t kMmhubInvEng0Sem       = kMmhubSeg1 + 0x0761u;
-static constexpr uint32_t kMmhubInvEng0Req       = kMmhubSeg1 + 0x0773u;
-static constexpr uint32_t kMmhubInvEng0Ack       = kMmhubSeg1 + 0x0785u;
+static constexpr uint32_t kMmhubCtx0Cntl         = kMmhubSeg1 + 0x0740u;
+static constexpr uint32_t kMmhubPtBaseLo0        = kMmhubSeg1 + 0x07ABu;
+static constexpr uint32_t kMmhubPtBaseHi0        = kMmhubSeg1 + 0x07ACu;
+static constexpr uint32_t kMmhubPtStartLo0       = kMmhubSeg1 + 0x07CBu;
+static constexpr uint32_t kMmhubPtStartHi0       = kMmhubSeg1 + 0x07CCu;
+static constexpr uint32_t kMmhubPtEndLo0         = kMmhubSeg1 + 0x07EBu;
+static constexpr uint32_t kMmhubPtEndHi0         = kMmhubSeg1 + 0x07ECu;
+static constexpr uint32_t kMmhubInvEng0Sem       = kMmhubSeg1 + 0x0751u;
+static constexpr uint32_t kMmhubInvEng0Req       = kMmhubSeg1 + 0x0763u;
+static constexpr uint32_t kMmhubInvEng0Ack       = kMmhubSeg1 + 0x0775u;
+// ENG16 for reference only: the display zero-copy owner. VCN must never write these.
+static constexpr uint32_t kMmhubInvEng16Sem      = kMmhubSeg1 + 0x0761u;
+static constexpr uint32_t kMmhubInvEng16Req      = kMmhubSeg1 + 0x0773u;
+static constexpr uint32_t kMmhubInvEng16Ack      = kMmhubSeg1 + 0x0785u;
 static constexpr uint32_t kMmhubInvReqBase       = 0x00F80000u;
+// CNTL: ENABLE_CONTEXT (bit 0), PAGE_TABLE_DEPTH = 3 (the core's four-level walk), 4 KiB blocks (field 0),
+// no retry of permission/invalid faults. Start 0 / end 0xFFFFFFFF:0xF is the full 48-bit page range (max_pfn-1),
+// the same values core/vm/tlb.cpp programs for a client VMID.
+static constexpr uint32_t kMmhubCtxCntlValue     = 0x00000007u;
+static constexpr uint32_t kMmhubCtxEndLoValue    = 0xFFFFFFFFu;
+static constexpr uint32_t kMmhubCtxEndHiValue    = 0x0000000Fu;
 static constexpr uint32_t kVmFlushDwords         = 24u;
 static constexpr uint32_t kClientVmidFirst       = 8u;    // the eight GPUVM VMIDs lent to client contexts
 static constexpr uint32_t kClientVmidLast        = 15u;
 static constexpr uint32_t kIbAlignment           = 4u;    // the IB VA contract (4-byte aligned)
+// One worst-case packet from any start position: the 24-dword prefix + the 74-dword single-IB body + up to 63
+// dwords of alignment padding. Used by the Device's pre-write ring-space check so a full ring is a clean Busy.
+static constexpr uint32_t kMaxSubmissionDwords   = kVmFlushDwords + 74u + 63u;
 
 struct RingPlacement {
     uint32_t vmFlushDwords = 0;

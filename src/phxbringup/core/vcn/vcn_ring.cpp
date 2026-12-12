@@ -5,6 +5,12 @@
 #include "../../PhxVcnQueue.h"
 #include "../../PhxVcnABI.h"
 
+// The Device's pre-write space check budgets exactly the worst case placement() can consume.
+static_assert(phx::vcn::kMaxSubmissionDwords ==
+                  phx::vcn::kVmFlushDwords + 5u + phx_vcn::kUnifiedControlDwords +
+                      phx_vcn::kUnifiedMaxSuffixDwords + phx_vcn::kUnifiedAlignDwords - 1u,
+              "ring packet bound = prefix + max single-IB body + alignment skew");
+
 namespace phx {
 namespace vcn {
 
@@ -17,11 +23,28 @@ bool encodeVmFlush(uint32_t *out, uint32_t cap, uint32_t clientVmid, uint64_t pa
     const uint32_t hi = kMmhubPtBaseHi0 + 2u * clientVmid;
     const uint32_t req = kMmhubInvReqBase | (1u << clientVmid);
     uint32_t n = 0;
-    // The encoder itself checks vmid range, page-table alignment, and that every register index is in range.
+    // The shared encoder validates a 4 KiB-aligned page-table base and writes it verbatim; the MMHUB register
+    // itself also needs VALID | SYSTEM (rootPhys is a host-RAM page directory, and a context with both bits clear
+    // is invalid — core/vm/tlb.cpp's GCVM vmidProgram() writes its base the same way). The alignment contract
+    // above stays on the raw address, and the two dwords that carry the low base are patched after encoding.
     if (!phx_vcn::encode_mmhub_vm_flush_core_sequence(out, cap, clientVmid, pageTableBase, sem, lo, hi,
                                                      kMmhubInvEng0Req, kMmhubInvEng0Ack, req, &n))
         return false;
     if (n != kVmFlushDwords) return false;
+    const uint32_t loReg = lo << 2;
+    uint32_t patched = 0;
+    for (uint32_t i = 1; i + 2 < n; i++) {
+        if (out[i] != loReg) continue;
+        // reg_write: (cmd, register, value); reg_wait: (cmd, register, mask, reference).
+        if (out[i - 1] == phx_vcn::kUnifiedRegWrite) {
+            out[i + 1] |= 3u;
+            patched++;
+        } else if (out[i - 1] == phx_vcn::kUnifiedRegWait) {
+            out[i + 2] |= 3u;
+            patched++;
+        }
+    }
+    if (patched != 2) return false;   // the PT_BASE_LO write and the read-back compare must both carry VALID|SYSTEM
     *dwordsOut = n;
     return true;
 }

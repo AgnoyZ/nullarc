@@ -153,14 +153,61 @@ uint32_t Device::liveForConn(uint32_t connId) const {
 }
 
 void Device::refreshRetired(Ctx &c, uint32_t fence) {
-    const uint32_t newest = c.nextSeq - 1u;
-    uint32_t r = fence < newest ? fence : newest;
-    if (r > c.retiredSeq) c.retiredSeq = r;
+    // The Device has one dense sequence space. A context retires exactly the sequences it issued that the engine's
+    // fence has now passed; anything else (including every sequence another context issued) is none of its business.
+    uint32_t kept = 0;
+    for (uint32_t i = 0; i < c.inflightCount; i++) {
+        const uint32_t s = c.inflightSeqs[i];
+        if (s <= fence) {
+            if (s > c.retiredSeq) c.retiredSeq = s;
+        } else {
+            c.inflightSeqs[kept++] = s;
+        }
+    }
+    c.inflightCount = kept;
 }
 
 void Device::failAllLocked() {
     for (uint32_t i = 0; i < kMaxCtx; i++)
         if (ctx_[i].used) ctx_[i].faulted = true;
+}
+
+void Device::markUnprogrammedLocked() {
+    for (uint32_t i = 0; i < kMaxCtx; i++)
+        if (ctx_[i].used) ctx_[i].vmidProgrammed = false;
+}
+
+void Device::reprogramLive() {
+    if (!lock_ || !backend_) return;
+    struct Vmid { uint32_t vmid; uint64_t pt; };
+    Vmid list[kClientVmidLast - kClientVmidFirst + 1];
+    uint32_t n = 0;
+    phx_os_mutex_lock(lock_);
+    for (uint32_t i = 0; i < kMaxCtx && n < sizeof(list) / sizeof(list[0]); i++) {
+        if (!ctx_[i].used) continue;
+        bool dup = false;
+        for (uint32_t j = 0; j < n; j++)
+            if (list[j].vmid == ctx_[i].vmid) dup = true;
+        if (dup) continue;
+        list[n].vmid = ctx_[i].vmid;
+        list[n].pt = ctx_[i].pageTableBase;
+        n++;
+    }
+    phx_os_mutex_unlock(lock_);
+
+    bool ok[sizeof(list) / sizeof(list[0])] = {};
+    for (uint32_t i = 0; i < n; i++) ok[i] = backend_->programVmid(list[i].vmid, list[i].pt) == Status::Ok;
+
+    // Only the VMIDs whose programming actually succeeded are marked ready; a failed one is retried by the first
+    // submit that names its context.
+    phx_os_mutex_lock(lock_);
+    for (uint32_t i = 0; i < kMaxCtx; i++) {
+        if (!ctx_[i].used) continue;
+        for (uint32_t j = 0; j < n; j++)
+            if (ok[j] && list[j].vmid == ctx_[i].vmid && list[j].pt == ctx_[i].pageTableBase)
+                ctx_[i].vmidProgrammed = true;
+    }
+    phx_os_mutex_unlock(lock_);
 }
 
 Status Device::ensureRing() {
@@ -224,6 +271,8 @@ Status Device::ensurePowered() {
     phx_os_mutex_unlock(lock_);
 
     Status r = backend_ ? backend_->powerUp() : Status::NotReady;
+    // A fresh power-up invalidates every MMHUB context view; program the live VMIDs again before anyone submits.
+    if (r == Status::Ok) reprogramLive();
 
     phx_os_mutex_lock(lock_);
     if (r == Status::Ok) {
@@ -258,6 +307,8 @@ void Device::dropPower() {
         (void)(backend_ ? backend_->powerDown() : Status::NotReady);
         phx_os_mutex_lock(lock_);
         __atomic_store_n(&powered_, 0, __ATOMIC_RELEASE);
+        // The block is off, so no MMHUB context view survives: the next submit reprograms its VMID.
+        markUnprogrammedLocked();
         transition_ = 0;
         (void)phx_os_mutex_wake(lock_, reinterpret_cast<void *>(kEvent));
         phx_os_mutex_unlock(lock_);
@@ -274,7 +325,13 @@ void Device::recover() {
     phx_os_mutex_lock(lock_);
     if (!__atomic_load_n(&deviceFaulted_, __ATOMIC_ACQUIRE)) {
         for (;;) {
-            if (!transition_) { transition_ = 1; doIt = true; break; }
+            if (!transition_) {
+                transition_ = 1;
+                doIt = true;
+                // The power cycle below drops every MMHUB context view.
+                markUnprogrammedLocked();
+                break;
+            }
             (void)phx_os_mutex_sleep(lock_, reinterpret_cast<void *>(kEvent), 0);
         }
     }
@@ -283,6 +340,7 @@ void Device::recover() {
 
     Status d = backend_ ? backend_->powerDown() : Status::NotReady;
     Status u = backend_ ? backend_->powerUp() : Status::NotReady;
+    if (u == Status::Ok) reprogramLive();
 
     phx_os_mutex_lock(lock_);
     __atomic_add_fetch(&resets_, 1, __ATOMIC_RELAXED);
@@ -386,7 +444,26 @@ Status Device::create(uint32_t connId, const phxn_vcn_ctx_in &in, const CtxInfo 
         return pr;
     }
 
+    // Program this client's MMHUB VM_CONTEXT<vmid> before the context can be submitted to. ensurePowered() already
+    // did it when it had to power the block up; on the already-powered fast path it was never done for this VMID.
+    bool needProgram = false;
     phx_os_mutex_lock(lock_);
+    needProgram = !ctx_[slot].vmidProgrammed;
+    phx_os_mutex_unlock(lock_);
+    if (needProgram) {
+        const Status pv = backend_->programVmid(info.vmid, info.pageTableBase);
+        if (pv != Status::Ok) {
+            phx_os_mutex_lock(lock_);
+            ctx_[slot] = Ctx{};
+            phx_os_mutex_unlock(lock_);
+            dropPower();
+            if (out) out->status = static_cast<uint32_t>(pv);
+            return pv;
+        }
+    }
+
+    phx_os_mutex_lock(lock_);
+    ctx_[slot].vmidProgrammed = true;
     __atomic_add_fetch(&ctxActive_, 1, __ATOMIC_RELAXED);
     const bool showKernel = privileged && (in.flags & PHXN_VCN_F_MC);
     if (out) {
@@ -458,19 +535,66 @@ Status Device::submit(uint32_t connId, const phxn_vcn_submit_in &in, bool covere
         if (out) out->status = static_cast<uint32_t>(Status::NotFound);
         return Status::NotFound;
     }
-    if (c->faulted || !__atomic_load_n(&powered_, __ATOMIC_ACQUIRE)) {
+    if (c->faulted || !__atomic_load_n(&powered_, __ATOMIC_ACQUIRE) || transition_) {
+        // `transition_` covers a power cycle in flight (suspend, a release that drops the last reference, recover):
+        // the ring and every MMHUB context view may be changing, so a submit waits for the next call.
         phx_os_mutex_unlock(lock_);
         if (out) out->status = static_cast<uint32_t>(Status::NotReady);
         return Status::NotReady;
     }
+
+    // MMHUB VM_CONTEXT<vmid> must be live before the first packet that names it. Program it with no Device lock
+    // held (the ACK poll delays); the context is re-found because another thread may have released it meanwhile.
+    if (!c->vmidProgrammed) {
+        const uint32_t vmid = c->vmid;
+        const uint64_t pt = c->pageTableBase;
+        phx_os_mutex_unlock(lock_);
+        const Status pv = backend_->programVmid(vmid, pt);
+        if (pv != Status::Ok) {
+            if (out) out->status = static_cast<uint32_t>(pv);
+            return pv;
+        }
+        phx_os_mutex_lock(lock_);
+        c = find(connId, in.handle);
+        if (!c) {
+            phx_os_mutex_unlock(lock_);
+            if (out) out->status = static_cast<uint32_t>(Status::NotFound);
+            return Status::NotFound;
+        }
+        c->vmidProgrammed = true;
+        if (c->faulted || !__atomic_load_n(&powered_, __ATOMIC_ACQUIRE) || transition_) {
+            phx_os_mutex_unlock(lock_);
+            if (out) out->status = static_cast<uint32_t>(Status::NotReady);
+            return Status::NotReady;
+        }
+    }
+
     const uint32_t fence = backend_->fenceValue();
     refreshRetired(*c, fence);
-    const uint32_t inflight = (c->nextSeq - 1u) - c->retiredSeq;
-    if (inflight >= PHXN_VCN_MAX_INFLIGHT) {
+    if (c->inflightCount >= PHXN_VCN_MAX_INFLIGHT) {
         phx_os_mutex_unlock(lock_);
         if (out) out->status = static_cast<uint32_t>(Status::Busy);
         return Status::Busy;
     }
+
+    // Ring space is checked BEFORE anything is written. A full ring is a retryable Busy: no packet bytes, no
+    // error counter, no context fault, no power-cycle recovery. The bound is the worst-case packet size from any
+    // start position, and 128 dwords are kept clear for the engine's own progress.
+    uint32_t rptr = 0;
+    if (backend_->ringRptr(&rptr) != Status::Ok) {
+        phx_os_mutex_unlock(lock_);
+        if (out) out->status = static_cast<uint32_t>(Status::NotReady);
+        return Status::NotReady;
+    }
+    const uint32_t mask = ringDwords_ - 1u;
+    const uint32_t idx = static_cast<uint32_t>(ringWptr_) & mask;
+    const uint32_t used = (idx + ringDwords_ - (rptr & mask)) & mask;
+    if (used + kMaxSubmissionDwords > ringDwords_ - 128u) {
+        phx_os_mutex_unlock(lock_);
+        if (out) out->status = static_cast<uint32_t>(Status::Busy);
+        return Status::Busy;
+    }
+
     const uint32_t seq = nextSeq_;
     RingPlacement p{};
     if (!placeDecodeSubmission(ringKva_, ringDwords_, ringWptr_, c->vmid, c->pageTableBase, in.ib_va, in.ib_dwords,
@@ -482,6 +606,13 @@ Status Device::submit(uint32_t connId, const phxn_vcn_submit_in &in, bool covere
         return Status::NoResources;
     }
     Status k = backend_->kick(p.nextWptrDw);
+    if (k == Status::Busy) {
+        // The engine's pointer moved between our check and the kick. The staged bytes are simply overwritten by
+        // the next submission: the write pointer (and the sequence) never advanced, so this is not an error.
+        phx_os_mutex_unlock(lock_);
+        if (out) out->status = static_cast<uint32_t>(Status::Busy);
+        return Status::Busy;
+    }
     if (k != Status::Ok) {
         // The packet is in the ring; the engine may or may not consume it. Fail closed: fault the context and run
         // the one bounded recovery (the ring position is not reused until the block is re-booted).
@@ -495,7 +626,7 @@ Status Device::submit(uint32_t connId, const phxn_vcn_submit_in &in, bool covere
     }
     ringWptr_ = p.nextWptrDw;
     nextSeq_++;
-    c->nextSeq++;
+    c->inflightSeqs[c->inflightCount++] = seq;
     c->recent[c->recentPos % kRecentSeqs] = seq;
     c->recentPos++;
     c->decodes++;
@@ -669,6 +800,7 @@ void Device::suspendAll() {
         (void)(backend_ ? backend_->powerDown() : Status::NotReady);
         phx_os_mutex_lock(lock_);
         __atomic_store_n(&powered_, 0, __ATOMIC_RELEASE);
+        markUnprogrammedLocked();
         transition_ = 0;
         (void)phx_os_mutex_wake(lock_, reinterpret_cast<void *>(kEvent));
         phx_os_mutex_unlock(lock_);
