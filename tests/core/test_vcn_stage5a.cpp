@@ -69,7 +69,12 @@ int main() {
     CHECK(!up.empty());
     CHECK(has(up, "const uint32_t target = (start + 64u) & mask;"));
     CHECK(has(up, "const uint32_t start = rptr0 & mask;"));
-    CHECK(has(up, "vcpuCntl == 0xFFFFFFFFu || rptr0 >= ringDwords_"));
+    // DPG mode power-gates the VCN core tile until wptrReg = target wakes it, so a pre-kick UVD_VCPU_CNTL read of
+    // 0xFFFFFFFF is EXPECTED on a healthy boot. Only RPTR validity may fail the boot before the kick; the relative
+    // ringtest is the authoritative VCPU liveness proof and vcpuCntl is logged as diagnostics only.
+    CHECK(has(up, "if (rptr0 >= ringDwords_)"));
+    CHECK(!has(up, "vcpuCntl == 0xFFFFFFFFu"));
+    CHECK(has(up, "vcpu=0x%08x"));              // still logged, before and after the ringtest
     CHECK(has(up, "bootWptr_ = target;"));
     CHECK(!has(up, ", 64u, 1000000u"));         // the stale-rptr false positive
     CHECK(has(up, "initMmhubOnce()"));          // Fix 4 is wired into the power-up path
@@ -94,6 +99,12 @@ int main() {
     CHECK(has(init, "wrRaw(kMmhubInvEng0Sem, 0)"));
     CHECK(has(init, "mmhubInited_"));
     CHECK(!has(init, "kMmhubInvEng16"));        // never touches the display zero-copy engine
+    // MMHUB survives a normal VCN idle power-down: keep the flag, but still release ENG0_SEM on every powerUp().
+    CHECK(has(init, "if (mmhubInited_) return wrRaw(kMmhubInvEng0Sem, 0);"));
+    const std::string down = bodyOf(src, "PhxBringup::VcnHw::powerDown");
+    CHECK(!down.empty());
+    CHECK(!has(down, "mmhubInited_ = false"));
+    CHECK(has(src, "vcnHw_.onSystemSuspend();"));   // only the system suspend path re-arms the full init
 
     // Device::wait() calls logTimeoutDiag before recover(), and the Backend hook exists.
     const std::string dev = readAll(sourcePath("src/phxbringup/core/vcn/vcn_device.cpp"));
