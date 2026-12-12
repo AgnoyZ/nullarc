@@ -45,6 +45,9 @@ public:
     // The engine's read pointer (dword index) of the kernel ring. The Device checks free space from it BEFORE it
     // writes a packet, so a full ring is a clean Busy and never a fault. Never sleeps.
     virtual Status ringRptr(uint32_t *rptrDw) = 0;
+    // The ring dword the next client packet must begin at. The DPG boot leaves the engine at RPTR = WPTR = 64
+    // (its 64-dword VCPU ringtest), so the Device starts there instead of at 0 and never overwrites consumed SRAM.
+    virtual uint64_t initialWptr() const { return 0; }
     // Programs MMHUB 3.0.1 VM_CONTEXT<vmid>: page-table base (VALID | SYSTEM), CNTL, start/end and the ENG0
     // invalidation, mirroring core/vm/tlb.cpp's GCVM vmidProgram(). Bounded poll of the ACK; the Device calls it
     // with the Device lock held only around the register program (the ACK poll's 100 us delay is within the OS

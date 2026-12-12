@@ -258,6 +258,8 @@ private:
         phx::Status ringRptr(uint32_t *rptrDw) override;
         phx::Status programVmid(uint32_t vmid, uint64_t pageTableBase) override;
         uint32_t    fenceValue() override;
+        // 64 after a successful DPG boot ringtest; the Device starts the client ring exactly where the engine is.
+        uint64_t    initialWptr() const override { return bootWptr_; }
 
         // The MMHUB 3.0.1 seven-register context program (base |3, CNTL, start, end) + ENG0 invalidation. Mirrors
         // core/vm/tlb.cpp's GCVM vmidProgram; never touches ENG16, the display zero-copy engine.
@@ -281,6 +283,7 @@ private:
         uint32_t ringDwords_ = PHXN_VCN_DEFAULT_RING_DW;
         uint32_t sram_[128] = {};      // DPG SRAM (reg,value) pairs, staged through fwStage
         uint32_t sramDwords_ = 0;
+        uint64_t bootWptr_ = 0;        // where the post-boot VCPU ringtest left UVD_RB_RPTR/WPTR (64 after a boot)
         bool     up_ = false;
         bool     dpgMode_ = false;
         uint32_t powerUps_ = 0, powerDowns_ = 0;
