@@ -268,8 +268,11 @@ private:
         // The MMHUB 3.0.1 seven-register context program (base |3, CNTL, start, end) + ENG0 invalidation. Mirrors
         // core/vm/tlb.cpp's GCVM vmidProgram; never touches ENG16, the display zero-copy engine.
         phx::Status programMmhubVmid(uint32_t vmid, uint64_t rootPhys);
-        // Linux mmhub_v3_0_1_gart_enable(): the MMHUB-global apertures/L2/TLB. Idempotent per power cycle.
+        // Linux mmhub_v3_0_1_gart_enable(): the MMHUB-global apertures/L2/TLB. Idempotent across VCN idle
+        // power cycles; the ENG0 semaphore is still released with zero readback on every powerUp().
         bool     initMmhubOnce();
+        // A SYSTEM suspend/resume invalidates the MMHUB global state (unlike a VCN idle power-down).
+        void     onSystemSuspend() { mmhubInited_ = false; }
 
         // ---- private helpers (no lock held by any caller) ----
         bool     windows(uint64_t *endOut);
@@ -293,7 +296,7 @@ private:
         uint64_t bootWptr_ = 0;        // where the post-boot VCPU ringtest left UVD_RB_RPTR/WPTR (64 after a boot)
         bool     up_ = false;
         bool     dpgMode_ = false;
-        bool     mmhubInited_ = false;   // re-armed in powerDown() so a resume re-runs initMmhubOnce()
+        bool     mmhubInited_ = false;   // cleared only by onSystemSuspend(); survives normal VCN idle power-down
         uint32_t powerUps_ = 0, powerDowns_ = 0;
     } vcnHw_;
 

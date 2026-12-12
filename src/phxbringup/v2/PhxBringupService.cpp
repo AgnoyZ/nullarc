@@ -494,8 +494,10 @@ IOReturn PhxBringup::setPowerState(unsigned long ordinal, IOService *whichDevice
         // The drain published Asleep above; this is the accepted sleep's device work.
         surfaces_.deviceSlept(&fenced);
         // Fail every live VCN context and power the block down BEFORE the IP DAG's own suspend order runs, so the
-        // VCN never tries to use the SMU after the SMU has been parked.
+        // VCN never tries to use the SMU after the SMU has been parked. A system suspend also invalidates the
+        // MMHUB global programming (unlike a VCN idle power-down), so the next power-up re-runs initMmhubOnce().
         vcn_.suspendAll();
+        vcnHw_.onSystemSuspend();
         sleepOutcome_.suspendOk = ipDev_.suspendAll() == phx::Status::Ok;
         sleepOutcome_.saveOk = s4_.save() == phx::Status::Ok;
         restoreFailedClosed_ = false;
@@ -1972,7 +1974,12 @@ phx::Status PhxBringup::VcnHw::powerUp() {
     const uint32_t mask = ringDwords_ - 1u;
     const uint32_t start = rptr0 & mask;
     const uint32_t target = (start + 64u) & mask;   // ringDwords_ >= 256, so target != start
-    if (vcpuCntl == 0xFFFFFFFFu || rptr0 >= ringDwords_) {
+    // DPG mode dynamically power-gates the VCN core tile until wptrReg = target wakes it, so a direct MMIO read of
+    // UVD_VCPU_CNTL here legitimately returns 0xFFFFFFFF on a healthy boot. It is a DIAGNOSTIC only: the relative
+    // ringtest below is the authoritative VCPU wake/liveness proof. The sole pre-kick guard is RPTR validity.
+    IOLog("PhxBringup: vcn: dpg pre-kick rptr=%u wptr=%u vcpu=0x%08x (DPG tile may still be gated)\n", rptr0,
+          wptr0, vcpuCntl);
+    if (rptr0 >= ringDwords_) {
         uint32_t statusNow = 0, pwrNow = 0;
         (void)rd(phx_vcn40::reg1(phx_vcn40::kUvdStatus), &statusNow);
         (void)rd(pwrReg, &pwrNow);
@@ -2022,8 +2029,9 @@ phx::Status PhxBringup::VcnHw::powerDown() {
     const bool stopped = dpgStop();
     up_ = false;
     dpgMode_ = false;
-    // The next powerUp() (including the one after a system resume) re-runs the MMHUB global init.
-    mmhubInited_ = false;
+    // MMHUB is NOT gated by SMU PowerDownVcn: keep mmhubInited_ true across a normal VCN idle cycle so a video
+    // open/close does not re-run the global L1+L2 invalidation (MMVM_L2_CNTL2 = 3). Only a system suspend/resume
+    // clears it (PhxBringup::setPowerState -> onSystemSuspend), where the MMHUB state genuinely has to be re-proven.
     // Always power the SMU side down, even when the forced teardown reported a dirty stop: the block must not be
     // left powered with a halted VCPU.
     const bool off = smuPower(false);
@@ -2112,7 +2120,9 @@ phx::Status PhxBringup::VcnHw::programMmhubVmid(uint32_t vmid, uint64_t rootPhys
 bool PhxBringup::VcnHw::initMmhubOnce() {
     using namespace phx::vcn;
     if (!d) return false;
-    if (mmhubInited_) return true;
+    // The global register set survives a normal VCN idle power-down, but the ENG0 semaphore is still released with
+    // ZERO readback on EVERY power-up (0x1A751 is read-to-acquire), even when the full init is skipped.
+    if (mmhubInited_) return wrRaw(kMmhubInvEng0Sem, 0);
     bool ok = true;
     // 1. AGP aperture (mmhub_v3_0_1_gart_enable order: base, top, bot).
     if (!wr(kMmhubAgpBase, 0)) ok = false;
