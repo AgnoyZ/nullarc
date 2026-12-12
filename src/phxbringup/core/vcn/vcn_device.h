@@ -41,6 +41,13 @@ public:
                               uint64_t *fenceGpuVaOut, uint32_t *fenceDwordsOut) = 0;
     // HDP/cache drain, then UVD_RB_WPTR = wptrDw (and its doorbell if the platform needs one). Never sleeps.
     virtual Status kick(uint64_t wptrDw) = 0;
+    // The engine's read pointer (dword index) of the kernel ring. The Device checks free space from it BEFORE it
+    // writes a packet, so a full ring is a clean Busy and never a fault. Never sleeps.
+    virtual Status ringRptr(uint32_t *rptrDw) = 0;
+    // Programs MMHUB 3.0.1 VM_CONTEXT<vmid>: page-table base (VALID | SYSTEM), CNTL, start/end and the ENG0
+    // invalidation, mirroring core/vm/tlb.cpp's GCVM vmidProgram(). Bounded poll of the ACK; may delay, so the
+    // Device calls it with NO lock held. Ok / BadArgument / NotReady / Timeout.
+    virtual Status programVmid(uint32_t vmid, uint64_t pageTableBase) = 0;
     // The newest FENCE value the engine wrote to the kernel fence page (0 when none). Never sleeps.
     virtual uint32_t fenceValue() = 0;
 };
@@ -113,10 +120,14 @@ private:
         uint64_t pageTableBase = 0;
         uint32_t codec = 0, width = 0, height = 0, bitDepth = 0, dpbSlots = 0, flags = 0;
         uint64_t arenaBytes = 0;
-        uint32_t nextSeq = 1;                 // this context's newest issued + 1 (device-wide sequence space)
-        uint32_t retiredSeq = 0;
+        // Device-global FENCE sequences this context has issued and not yet seen retired. The Device has ONE
+        // monotonic sequence space, so a context never compares its own counter against another's global fence.
+        uint32_t inflightSeqs[PHXN_VCN_MAX_INFLIGHT] = {};
+        uint32_t inflightCount = 0;
+        uint32_t retiredSeq = 0;              // newest device-global sequence this context saw retire
         uint32_t recent[kRecentSeqs] = {};    // the last issued sequence numbers, so wait() can reject a foreign one
         uint32_t recentPos = 0;
+        bool     vmidProgrammed = false;      // MMHUB VM_CONTEXT<vmid> is programmed for pageTableBase
         uint64_t decodes = 0, errors = 0;
         bool     faulted = false;
         bool     quarantined = false;
@@ -128,6 +139,10 @@ private:
     uint32_t liveForConn(uint32_t connId) const;
     void     refreshRetired(Ctx &c, uint32_t fence);
     void     failAllLocked();
+    void     markUnprogrammedLocked();
+    // Reprograms the MMHUB context of every live VMID after a power-up. No lock held; best effort (a submit
+    // reprograms its own VMID if this failed).
+    void     reprogramLive();
     // Serialization helpers. They may sleep and must be called with NO lock held.
     Status   ensureRing();
     Status   ensurePowered();

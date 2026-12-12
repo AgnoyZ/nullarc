@@ -14,6 +14,21 @@ static constexpr uint32_t kPtBaseHi = 0x00000001u;
 static constexpr uint64_t kPtBase = (uint64_t(kPtBaseHi) << 32) | kPtBaseLo;
 
 static void testVmFlush() {
+    // The verified Linux mmhub_3_0_1_offset.h offsets (BASE_IDX 1 -> segment 0x1A000) and the ENG0 (never ENG16)
+    // invalidation engine. ENG16 is the display zero-copy engine and must not appear anywhere in the prefix.
+    CHECK_EQ(kMmhubCtx0Cntl, 0x1A740u);
+    CHECK_EQ(kMmhubPtBaseLo0, 0x1A7ABu);
+    CHECK_EQ(kMmhubPtBaseHi0, 0x1A7ACu);
+    CHECK_EQ(kMmhubPtStartLo0, 0x1A7CBu);
+    CHECK_EQ(kMmhubPtEndLo0, 0x1A7EBu);
+    CHECK_EQ(kMmhubInvEng0Sem, 0x1A751u);
+    CHECK_EQ(kMmhubInvEng0Req, 0x1A763u);
+    CHECK_EQ(kMmhubInvEng0Ack, 0x1A775u);
+    CHECK(kMmhubInvEng0Sem != kMmhubInvEng16Sem);
+    CHECK(kMmhubInvEng0Req != kMmhubInvEng16Req);
+    CHECK(kMmhubInvEng0Ack != kMmhubInvEng16Ack);
+    CHECK_EQ(kMaxSubmissionDwords, 161u);
+
     uint32_t out[kVmFlushDwords];
     uint32_t n = 0;
     CHECK(encodeVmFlush(out, kVmFlushDwords, 9, kPtBase, &n));
@@ -23,10 +38,10 @@ static void testVmFlush() {
     CHECK_EQ(out[1], kMmhubInvEng0Sem << 2);
     CHECK_EQ(out[2], 1u);
     CHECK_EQ(out[3], 1u);
-    // reg_write(PT_BASE_LO, lo) where the index is 0x1A700 + 2*vmid
+    // reg_write(PT_BASE_LO, lo | VALID | SYSTEM): index 0x1A7AB + 2*vmid
     CHECK_EQ(out[4], phx_vcn::kUnifiedRegWrite);
     CHECK_EQ(out[5], (kMmhubPtBaseLo0 + 18u) << 2);
-    CHECK_EQ(out[6], kPtBaseLo);
+    CHECK_EQ(out[6], kPtBaseLo | 3u);
     // reg_write(PT_BASE_HI, hi)
     CHECK_EQ(out[7], phx_vcn::kUnifiedRegWrite);
     CHECK_EQ(out[8], (kMmhubPtBaseHi0 + 18u) << 2);
@@ -39,11 +54,15 @@ static void testVmFlush() {
     CHECK_EQ(out[14], kMmhubInvEng0Ack << 2);
     CHECK_EQ(out[15], 1u << 9);
     CHECK_EQ(out[16], 1u << 9);
-    // clear the semaphore, then wait for the low base to read back
+    // clear the semaphore, then wait for the low base (including VALID | SYSTEM) to read back
     CHECK_EQ(out[17], phx_vcn::kUnifiedRegWrite);
     CHECK_EQ(out[18], kMmhubInvEng0Sem << 2);
     CHECK_EQ(out[19], 0u);
-    CHECK_EQ(out[23], kPtBaseLo);
+    CHECK_EQ(out[23], kPtBaseLo | 3u);
+    // No register index in the whole packet is an ENG16 one.
+    const uint32_t regs[] = {out[1] >> 2, out[5] >> 2, out[8] >> 2, out[11] >> 2, out[14] >> 2, out[18] >> 2};
+    for (uint32_t reg : regs)
+        CHECK(reg != kMmhubInvEng16Sem && reg != kMmhubInvEng16Req && reg != kMmhubInvEng16Ack);
 
     // Refusals: vmid 0/7/16, misaligned page table, capacity too small.
     uint32_t dw = 0;

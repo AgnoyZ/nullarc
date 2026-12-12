@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: MIT
 // test_vcn_device.cpp — the VCN state machine over a fake backend: gate, firmware latch, quotas, the power
 // reference count, submit/wait, inflight, recovery, suspend/resume and idempotent cleanup.
+#include <algorithm>
+#include <atomic>
+#include <thread>
+#include <vector>
+
 #include "os_sim_harness.h"
 
 #include "vcn/vcn_device.h"
@@ -27,21 +32,34 @@ struct Sim {
     ~Sim() { phx_os_ctx_destroy(os); }
 };
 
+// Every unified decode packet occupies 24 (VM-flush prefix) + 40 (one INDIRECT_BUFFER body, FENCE/TRAP/END and
+// alignment padding) dwords, so a successful kick retires exactly 64 dwords of ring.
+constexpr uint32_t kPacketDwords = 64;
+
 struct FakeBackend final : public vcn::Backend {
     uint32_t ring[1024] = {};
-    uint32_t fence = 0;
+    std::atomic<uint32_t> fence{0};
     uint64_t ringMc = 0x8000000000ull;
     uint64_t fenceVa = 0x900000ull;
-    bool failUp = false, failDown = false, failKick = false;
-    uint32_t powerUps = 0, powerDowns = 0, kicks = 0;
+    bool failUp = false, failDown = false, failKick = false, busyKick = false, failProgram = false;
+    bool autoConsume = true;   // a successful kick retires its packet, so rptr catches up with wptr
+    uint32_t rptr = 0;
+    std::atomic<uint32_t> kicks{0};
+    uint32_t powerUps = 0, powerDowns = 0, programs = 0;
+    uint32_t lastVmid = 0;
+    uint64_t lastPt = 0;
 
     Status powerUp() override {
         powerUps++;
-        return failUp ? Status::Faulted : Status::Ok;
+        if (failUp) return Status::Faulted;
+        rptr = 0;   // the Device restarts the ring at dword 0 on every boot
+        return Status::Ok;
     }
     Status powerDown() override {
         powerDowns++;
-        return failDown ? Status::Faulted : Status::Ok;
+        if (failDown) return Status::Faulted;
+        rptr = 0;
+        return Status::Ok;
     }
     Status kernelRing(uint32_t **kva, uint32_t *dw, uint64_t *mc, uint64_t *va, uint32_t *fenceDw) override {
         *kva = ring;
@@ -52,10 +70,23 @@ struct FakeBackend final : public vcn::Backend {
         return Status::Ok;
     }
     Status kick(uint64_t) override {
+        if (busyKick) return Status::Busy;
         kicks++;
-        return failKick ? Status::NotReady : Status::Ok;
+        if (failKick) return Status::NotReady;
+        if (autoConsume) rptr = (rptr + kPacketDwords) & 1023u;
+        return Status::Ok;
     }
-    uint32_t fenceValue() override { return fence; }
+    Status ringRptr(uint32_t *out) override {
+        *out = rptr;
+        return Status::Ok;
+    }
+    Status programVmid(uint32_t vmid, uint64_t pageTableBase) override {
+        programs++;
+        lastVmid = vmid;
+        lastPt = pageTableBase;
+        return failProgram ? Status::Faulted : Status::Ok;
+    }
+    uint32_t fenceValue() override { return fence.load(std::memory_order_acquire); }
 };
 
 phxn_vcn_ctx_in mkCtx(uint32_t flags = PHXN_VCN_F_GPUVM, uint32_t op = PHXN_VCN_OP_CREATE) {
@@ -234,7 +265,7 @@ static void testSubmitWait() {
     phxn_vcn_submit_out so{};
     CHECK(d.dev.submit(1, mkSubmit(h, 16, 0x20000, 1000), true, true, &so) == Status::Ok);
     CHECK_EQ(so.fence_seq, 1u);
-    CHECK_EQ(d.be.kicks, 1u);
+    CHECK_EQ(d.be.kicks.load(), 1u);
     CHECK_EQ(d.dev.decodes(), 1u);
 
     // Wait succeeds only once the engine's fence reaches the sequence.
@@ -253,9 +284,9 @@ static void testSubmitWait() {
     CHECK(d.dev.wait(1, wi, true, &wo) == Status::BadArgument);
 
     // Not covered by an EXEC map: BadArgument and the error counter moves, but nothing is staged or kicked.
-    const uint32_t kicksBefore = d.be.kicks;
+    const uint32_t kicksBefore = d.be.kicks.load();
     CHECK(d.dev.submit(1, mkSubmit(h), false, true, &so) == Status::BadArgument);
-    CHECK_EQ(d.be.kicks, kicksBefore);
+    CHECK_EQ(d.be.kicks.load(), kicksBefore);
     CHECK(d.dev.errors() >= 1u);
 
     // Wrong connection cannot name the handle.
@@ -369,6 +400,228 @@ static void testSuspendResume() {
     CHECK_EQ(d.be.powerDowns, 2u);
 }
 
+static void waitOk(vcn::Device &dev, uint32_t conn, uint32_t h, uint32_t seq, uint64_t *retired) {
+    phxn_vcn_wait_in wi{};
+    wi.handle = h;
+    wi.fence_seq = seq;
+    wi.timeout_ms = 10;
+    phxn_vcn_wait_out wo{};
+    CHECK(dev.wait(conn, wi, true, &wo) == Status::Ok);
+    CHECK_EQ(wo.state, 0u);
+    if (retired) *retired = wo.retired_seq;
+}
+
+// The sequence is device-wide, not per context: a second context created while the first is live continues the same
+// counter, and its inflight accounting only counts its own submissions.
+static void testMultiContextSequence() {
+    Dev d;
+    phxn_vcn_ctx_out out{};
+    uint32_t a = 0, b = 0;
+    CHECK(d.dev.create(1, mkCtx(), mkInfo(8), false, false, &a, &out) == Status::Ok);
+
+    phxn_vcn_submit_out so{};
+    for (uint32_t i = 1; i <= PHXN_VCN_MAX_INFLIGHT; i++) {
+        CHECK(d.dev.submit(1, mkSubmit(a), true, true, &so) == Status::Ok);
+        CHECK_EQ(so.fence_seq, i);
+    }
+    d.be.fence.store(PHXN_VCN_MAX_INFLIGHT);
+    uint64_t retired = 0;
+    waitOk(d.dev, 1, a, PHXN_VCN_MAX_INFLIGHT, &retired);
+    CHECK_EQ(retired, uint64_t(PHXN_VCN_MAX_INFLIGHT));
+    for (uint32_t seq = 9; seq <= 10; seq++) {
+        CHECK(d.dev.submit(1, mkSubmit(a), true, true, &so) == Status::Ok);
+        CHECK_EQ(so.fence_seq, seq);
+        CHECK_EQ(so.retired_seq, uint64_t(PHXN_VCN_MAX_INFLIGHT));
+    }
+
+    // B is created while A is live and its first submission continues the device-wide count at 11.
+    CHECK(d.dev.create(2, mkCtx(), mkInfo(9), false, false, &b, &out) == Status::Ok);
+    CHECK(d.dev.submit(2, mkSubmit(b), true, true, &so) == Status::Ok);
+    CHECK_EQ(so.fence_seq, 11u);
+    CHECK_EQ(so.retired_seq, 0u);   // B has retired nothing: A's sequences are not B's
+
+    phxn_vcn_stats_out st{};
+    d.dev.stats(2, b, &st);
+    CHECK_EQ(st.decodes, 1ull);
+    CHECK_EQ(st.retired_seq, 0ull);
+
+    // With the fence still at 10, B's one submission stays in flight and a zero-timeout poll reports exactly that.
+    phxn_vcn_wait_in wi{};
+    wi.handle = b;
+    wi.fence_seq = 11;
+    wi.timeout_ms = 0;
+    phxn_vcn_wait_out wo{};
+    CHECK(d.dev.wait(2, wi, true, &wo) == Status::Ok);
+    CHECK_EQ(wo.state, 1u);
+    CHECK_EQ(wo.retired_seq, 0ull);
+
+    // B is one of eight in flight: seven more fit, the ninth is Busy (inflight is per context).
+    for (uint32_t seq = 12; seq <= 18; seq++) {
+        CHECK(d.dev.submit(2, mkSubmit(b), true, true, &so) == Status::Ok);
+        CHECK_EQ(so.fence_seq, seq);
+    }
+    CHECK(d.dev.submit(2, mkSubmit(b), true, true, &so) == Status::Busy);
+    CHECK_EQ(d.dev.errors(), 0ull);
+
+    // Fence 11 retires B's first sequence, and only that one, with the exact value.
+    d.be.fence.store(11);
+    waitOk(d.dev, 2, b, 11, &retired);
+    CHECK_EQ(retired, 11ull);
+
+    // Fence 18 retires the rest of B; A's two outstanding sequences (9, 10) are unaffected.
+    d.be.fence.store(18);
+    waitOk(d.dev, 2, b, 18, &retired);
+    CHECK_EQ(retired, 18ull);
+    d.dev.stats(2, b, &st);
+    CHECK_EQ(st.retired_seq, 18ull);
+    CHECK_EQ(st.decodes, 8ull);
+
+    waitOk(d.dev, 1, a, 10, &retired);
+    CHECK_EQ(retired, 10ull);
+    d.dev.stats(1, a, &st);
+    CHECK_EQ(st.retired_seq, 10ull);
+    CHECK_EQ(st.decodes, 10ull);
+
+    // A cannot wait on a sequence issued to B.
+    wi.handle = a;
+    wi.fence_seq = 11;
+    wi.timeout_ms = 0;
+    CHECK(d.dev.wait(1, wi, true, &wo) == Status::BadArgument);
+}
+
+// A ring that is genuinely out of space is a retryable Busy: no packet bytes, no error, no fault, no recovery.
+static void testRingFullBusy() {
+    Dev d;
+    phxn_vcn_ctx_out out{};
+    uint32_t a = 0;
+    CHECK(d.dev.create(1, mkCtx(), mkInfo(8), false, false, &a, &out) == Status::Ok);
+    phxn_vcn_submit_out so{};
+    d.be.autoConsume = false;   // the engine stops consuming: 12 packets fill the ring to wptr 768
+
+    for (uint32_t seq = 1; seq <= 12; seq++) {
+        CHECK(d.dev.submit(1, mkSubmit(a), true, true, &so) == Status::Ok);
+        CHECK_EQ(so.fence_seq, seq);
+        if (seq == 8) {
+            d.be.fence.store(8);   // retire the first batch so the inflight cap is not what refuses
+            uint64_t retired = 0;
+            waitOk(d.dev, 1, a, 8, &retired);
+            CHECK_EQ(retired, 8ull);
+        }
+    }
+
+    const uint64_t errors = d.dev.errors();
+    const uint32_t kicks = d.be.kicks.load();
+    const uint32_t rptr = d.be.rptr;   // 0: the engine consumed nothing
+    uint32_t ringCopy[1024];
+    memcpy(ringCopy, d.be.ring, sizeof(ringCopy));
+    d.be.fence.store(12);
+    // Inflight is 4, so only the ring-space check can refuse: clean Busy, and the ring is not written at all.
+    CHECK(d.dev.submit(1, mkSubmit(a), true, true, &so) == Status::Busy);
+    CHECK_EQ(so.status, static_cast<uint32_t>(Status::Busy));
+    CHECK(memcmp(d.be.ring, ringCopy, sizeof(ringCopy)) == 0);
+    CHECK_EQ(d.be.kicks.load(), kicks);
+    CHECK_EQ(d.be.rptr, rptr);
+    CHECK_EQ(d.dev.errors(), errors);
+    CHECK_EQ(d.dev.resets(), 0u);
+    CHECK(!d.dev.faulted());
+    phxn_vcn_stats_out st{};
+    d.dev.stats(1, a, &st);
+    CHECK_EQ(st.errors, 0ull);
+
+    // The engine catches up, free space returns, and the same context continues at sequence 13.
+    d.be.rptr = (d.be.rptr + 768u) & 1023u;
+    d.be.autoConsume = true;
+    CHECK(d.dev.submit(1, mkSubmit(a), true, true, &so) == Status::Ok);
+    CHECK_EQ(so.fence_seq, 13u);
+    CHECK_EQ(d.dev.errors(), errors);
+
+    // A kick that loses the race with the consumer is equally non-fatal: no error, no recovery, no sequence burned.
+    d.be.busyKick = true;
+    const uint32_t resets = d.dev.resets();
+    const uint32_t downs = d.be.powerDowns;
+    CHECK(d.dev.submit(1, mkSubmit(a), true, true, &so) == Status::Busy);
+    CHECK_EQ(d.dev.errors(), errors);
+    CHECK_EQ(d.dev.resets(), resets);
+    CHECK_EQ(d.be.powerDowns, downs);
+    CHECK(!d.dev.faulted());
+    d.be.busyKick = false;
+    CHECK(d.dev.submit(1, mkSubmit(a), true, true, &so) == Status::Ok);
+    CHECK_EQ(so.fence_seq, 14u);
+
+    d.be.fence.store(14);
+    uint64_t retired = 0;
+    waitOk(d.dev, 1, a, 14, &retired);
+    CHECK_EQ(retired, 14ull);
+}
+
+// Two contexts submitting from two threads: every sequence handed out is unique and the device-wide count is dense,
+// while each context retires exactly its own newest sequence.
+static void testConcurrentContexts() {
+    Dev d;
+    phxn_vcn_ctx_out out{};
+    uint32_t a = 0, b = 0;
+    CHECK(d.dev.create(1, mkCtx(), mkInfo(8), false, false, &a, &out) == Status::Ok);
+    CHECK(d.dev.create(2, mkCtx(), mkInfo(9), false, false, &b, &out) == Status::Ok);
+
+    constexpr uint32_t kPerThread = 64;
+    std::atomic<uint32_t> accepted{0};
+    std::atomic<uint32_t> failures{0};
+    std::vector<uint32_t> seqA, seqB;
+
+    auto worker = [&](uint32_t conn, uint32_t h, std::vector<uint32_t> *sink) {
+        uint32_t last = 0;
+        for (uint32_t i = 0; i < kPerThread; i++) {
+            phxn_vcn_submit_out so{};
+            Status s = d.dev.submit(conn, mkSubmit(h), true, true, &so);
+            while (s == Status::Busy) {
+                if (last) {
+                    phxn_vcn_wait_in wi{};
+                    wi.handle = h;
+                    wi.fence_seq = last;
+                    wi.timeout_ms = 1000;
+                    phxn_vcn_wait_out wo{};
+                    if (d.dev.wait(conn, wi, true, &wo) != Status::Ok) break;
+                }
+                s = d.dev.submit(conn, mkSubmit(h), true, true, &so);
+            }
+            if (s != Status::Ok) {
+                failures.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
+            last = so.fence_seq;
+            sink->push_back(last);
+            accepted.fetch_add(1, std::memory_order_release);
+        }
+    };
+
+    std::thread ta([&] { worker(1, a, &seqA); });
+    std::thread tb([&] { worker(2, b, &seqB); });
+    // The engine retires everything it is kicked, so the fence is always the newest device-wide sequence.
+    while (accepted.load(std::memory_order_acquire) < 2 * kPerThread) {
+        d.be.fence.store(d.be.kicks.load());
+        std::this_thread::yield();
+    }
+    ta.join();
+    tb.join();
+    d.be.fence.store(d.be.kicks.load());
+
+    CHECK_EQ(failures.load(), 0u);
+    const uint32_t newestA = *std::max_element(seqA.begin(), seqA.end());
+    const uint32_t newestB = *std::max_element(seqB.begin(), seqB.end());
+    seqA.insert(seqA.end(), seqB.begin(), seqB.end());
+    std::sort(seqA.begin(), seqA.end());
+    CHECK_EQ(seqA.size(), size_t(2 * kPerThread));
+    for (uint32_t i = 0; i < seqA.size(); i++) CHECK_EQ(seqA[i], i + 1u);
+
+    phxn_vcn_stats_out st{};
+    d.dev.stats(1, a, &st);
+    CHECK_EQ(st.retired_seq, uint64_t(newestA));
+    d.dev.stats(2, b, &st);
+    CHECK_EQ(st.retired_seq, uint64_t(newestB));
+    CHECK_EQ(d.dev.resets(), 0u);
+    CHECK_EQ(d.dev.errors(), 0ull);
+}
+
 int main() {
     testGateAndFirmware();
     testCreateAndQuotas();
@@ -376,6 +629,9 @@ int main() {
     testInflightAndRecovery();
     testKickFailureAndStickyFault();
     testSuspendResume();
+    testMultiContextSequence();
+    testRingFullBusy();
+    testConcurrentContexts();
     printf("test_vcn_device: OK\n");
     return 0;
 }

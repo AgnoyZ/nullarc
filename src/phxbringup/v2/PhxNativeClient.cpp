@@ -202,6 +202,7 @@ IOReturn IOAccelPhxNativeClient::doHello(IOExternalMethodArguments *a) {
     // VCN is granted only while debug.phx_vcn_vt is on, exactly like SURFSHARE: the bit means "usable now".
     const uint64_t vcn = (want & PHXN_HELLO_F_VCN) && owner_->vcnEnabled() ? static_cast<uint64_t>(PHXN_HELLO_F_VCN)
                                                                           : 0;
+    vcnGranted_ = vcn != 0;
     a->scalarOutput[0] = PHXN_ABI_VERSION | ((want & PHXN_HELLO_F_MINOR) ? static_cast<uint64_t>(PHXN_ABI_MINOR) << 16 : 0) |
                          surfShare | liveDiag | vcn;
     a->scalarOutput[1] = kKextBuild;
@@ -593,7 +594,7 @@ void IOAccelPhxNativeClient::vcnLocalFree(uint32_t devHandle) {
 }
 
 IOReturn IOAccelPhxNativeClient::doVcnCtx(IOExternalMethodArguments *a) {
-    if (!owner_->vcnEnabled()) return kIOReturnUnsupported;
+    if (!hello_ || !vcnGranted_ || !owner_->vcnEnabled()) return kIOReturnUnsupported;
     if (!shape(a, 0, 0, sizeof(phxn_vcn_ctx_in), sizeof(phxn_vcn_ctx_out))) return kIOReturnBadArgument;
     phxn_vcn_ctx_in in;
     bzero(&in, sizeof(in));
@@ -652,7 +653,7 @@ IOReturn IOAccelPhxNativeClient::doVcnCtx(IOExternalMethodArguments *a) {
 }
 
 IOReturn IOAccelPhxNativeClient::doVcnCtxRelease(IOExternalMethodArguments *a) {
-    if (!owner_->vcnEnabled()) return kIOReturnUnsupported;
+    if (!hello_ || !vcnGranted_ || !owner_->vcnEnabled()) return kIOReturnUnsupported;
     if (!shape(a, 1, 1, 0, 0) || a->scalarInput[0] > 0xFFFFFFFFull) return kIOReturnBadArgument;
     const uint32_t local = static_cast<uint32_t>(a->scalarInput[0]);
     const uint32_t dev = vcnDevOf(local);
@@ -664,7 +665,7 @@ IOReturn IOAccelPhxNativeClient::doVcnCtxRelease(IOExternalMethodArguments *a) {
 }
 
 IOReturn IOAccelPhxNativeClient::doVcnSubmit(IOExternalMethodArguments *a) {
-    if (!owner_->vcnEnabled()) return kIOReturnUnsupported;
+    if (!hello_ || !vcnGranted_ || !owner_->vcnEnabled()) return kIOReturnUnsupported;
     if (!shape(a, 0, 0, sizeof(phxn_vcn_submit_in), sizeof(phxn_vcn_submit_out))) return kIOReturnBadArgument;
     phxn_vcn_submit_in in;
     bzero(&in, sizeof(in));
@@ -688,7 +689,7 @@ IOReturn IOAccelPhxNativeClient::doVcnSubmit(IOExternalMethodArguments *a) {
 }
 
 IOReturn IOAccelPhxNativeClient::doVcnWait(IOExternalMethodArguments *a) {
-    if (!owner_->vcnEnabled()) return kIOReturnUnsupported;
+    if (!hello_ || !vcnGranted_ || !owner_->vcnEnabled()) return kIOReturnUnsupported;
     if (!shape(a, 0, 0, sizeof(phxn_vcn_wait_in), sizeof(phxn_vcn_wait_out))) return kIOReturnBadArgument;
     phxn_vcn_wait_in in;
     bzero(&in, sizeof(in));
@@ -704,7 +705,7 @@ IOReturn IOAccelPhxNativeClient::doVcnWait(IOExternalMethodArguments *a) {
 }
 
 IOReturn IOAccelPhxNativeClient::doVcnStats(IOExternalMethodArguments *a) {
-    if (!owner_->vcnEnabled()) return kIOReturnUnsupported;
+    if (!hello_ || !vcnGranted_ || !owner_->vcnEnabled()) return kIOReturnUnsupported;
     if (!shape(a, 1, 0, 0, sizeof(phxn_vcn_stats_out)) || a->scalarInput[0] > 0xFFFFFFFFull)
         return kIOReturnBadArgument;
     const uint32_t local = static_cast<uint32_t>(a->scalarInput[0]);

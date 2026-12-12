@@ -9,6 +9,7 @@
 #include "PhxV2Backend.h"
 #include "PhxNativeClient.h"
 #include "../amd/phx_vcn40.h"
+#include "../core/vcn/vcn_ring.h"
 
 #include <pexpert/pexpert.h>
 #include <kern/clock.h>
@@ -1918,6 +1919,44 @@ phx::Status PhxBringup::VcnHw::kick(uint64_t wptrDw) {
     d->hdpFlush();   // make the CPU's ring writes visible to the VCPU before the write pointer moves
     if (!wr(phx_vcn40::reg1(phx_vcn40::kUvdRbWptr), idx)) return phx::Status::NotReady;
     return phx::Status::Ok;
+}
+
+phx::Status PhxBringup::VcnHw::ringRptr(uint32_t *rptrDw) {
+    if (!d || !rptrDw || !up_) return phx::Status::NotReady;
+    uint32_t rptr = 0;
+    if (!rd(phx_vcn40::reg1(phx_vcn40::kUvdRbRptr), &rptr)) return phx::Status::NotReady;
+    *rptrDw = rptr;
+    return phx::Status::Ok;
+}
+
+// MMHUB 3.0.1 context programming for one client VMID. Offsets are the Linux mmhub_3_0_1_offset.h values recorded
+// in core/vcn/vcn_ring.h (BASE_IDX 1 -> segment 0x1A000). Order mirrors core/vm/tlb.cpp's GCVM vmidProgram:
+// base, CNTL, start, end, then a drain. The base is written VALID | SYSTEM because the page directory is host RAM.
+phx::Status PhxBringup::VcnHw::programMmhubVmid(uint32_t vmid, uint64_t rootPhys) {
+    using namespace phx::vcn;
+    if (!d) return phx::Status::NotReady;
+    if (vmid < kClientVmidFirst || vmid > kClientVmidLast) return phx::Status::BadArgument;
+    if (!rootPhys || (rootPhys & 4095ull)) return phx::Status::BadArgument;
+    const uint64_t base = rootPhys | 3ull;   // VALID | SYSTEM, exactly as the GCVM path writes it
+    if (!wr(kMmhubPtBaseLo0 + 2u * vmid, static_cast<uint32_t>(base))) return phx::Status::NotReady;
+    if (!wr(kMmhubPtBaseHi0 + 2u * vmid, static_cast<uint32_t>(base >> 32))) return phx::Status::NotReady;
+    if (!wr(kMmhubCtx0Cntl + vmid, kMmhubCtxCntlValue)) return phx::Status::NotReady;
+    if (!wr(kMmhubPtStartLo0 + 2u * vmid, 0)) return phx::Status::NotReady;
+    if (!wr(kMmhubPtStartHi0 + 2u * vmid, 0)) return phx::Status::NotReady;
+    if (!wr(kMmhubPtEndLo0 + 2u * vmid, kMmhubCtxEndLoValue)) return phx::Status::NotReady;
+    if (!wr(kMmhubPtEndHi0 + 2u * vmid, kMmhubCtxEndHiValue)) return phx::Status::NotReady;
+    // Invalidate on MMHUB ENG0. ENG16 (0x1A761/0x1A773/0x1A785) belongs to PhxAMDFB zero-copy and must never be
+    // touched from here: a VCN invalidation on it would race every display flip.
+    if (!wr(kMmhubInvEng0Sem, 1)) return phx::Status::NotReady;
+    if (!wr(kMmhubInvEng0Req, kMmhubInvReqBase | (1u << vmid))) return phx::Status::NotReady;
+    uint32_t last = 0;
+    if (!pollReg(kMmhubInvEng0Ack, 1u << vmid, 1u << vmid, 100000u, &last)) return phx::Status::Timeout;
+    if (!wr(kMmhubInvEng0Sem, 0)) return phx::Status::NotReady;
+    return phx::Status::Ok;
+}
+
+phx::Status PhxBringup::VcnHw::programVmid(uint32_t vmid, uint64_t pageTableBase) {
+    return programMmhubVmid(vmid, pageTableBase);
 }
 
 uint32_t PhxBringup::VcnHw::fenceValue() {
