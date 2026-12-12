@@ -282,7 +282,8 @@ Status Device::ensurePowered() {
     phx_os_mutex_lock(lock_);
     if (r == Status::Ok) {
         __atomic_store_n(&powered_, 1, __ATOMIC_RELEASE);
-        ringWptr_ = 0;
+        // The backend's boot ringtest left the engine's RPTR/WPTR at initialWptr(), so the ring stays in sync.
+        ringWptr_ = backend_->initialWptr();
     } else {
         if (__atomic_load_n(&powerRef_, __ATOMIC_RELAXED)) __atomic_sub_fetch(&powerRef_, 1, __ATOMIC_RELAXED);
     }
@@ -353,7 +354,7 @@ void Device::recover() {
         __atomic_store_n(&deviceFaulted_, 1, __ATOMIC_RELEASE);
     } else {
         __atomic_store_n(&powered_, 1, __ATOMIC_RELEASE);
-        ringWptr_ = 0;
+        ringWptr_ = backend_->initialWptr();
     }
     failAllLocked();
     transition_ = 0;

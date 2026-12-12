@@ -550,6 +550,37 @@ static void testVcnStage3BFixes() {
     CHECK(has(ctx, "sp->rootPhys"));
 }
 
+// Stage 3E D3: the DPG boot must select DPG mode in UVD_POWER_STATUS (0x105) and then prove the VCPU woke up with
+// a 64-dword ringtest before reporting Ok. The old non-DPG path (`pwr & ~0x103u`) and a boot that returned Ok
+// without consuming the ring both fail this test, so a revert is caught offline.
+static void testVcnDpgBootContract() {
+    const std::string svc = repoFile("src/phxbringup/v2/PhxBringupService.cpp");
+    CHECK(!svc.empty());
+    const std::string pu = functionBody(svc, "phx::Status PhxBringup::VcnHw::powerUp(");
+    CHECK(!pu.empty());
+    // vcn_v4_0_start_dpg_mode(): STALL_DPG | UVD_PG_MODE | UVD_PG_EN, never the non-DPG clear that left 0x0.
+    CHECK(!has(pu, "pwr & ~0x103u"));
+    CHECK(has(pu, "if (!wr(pwrReg, (pwr & ~0x3u) | 1u)) return fail();"));
+    CHECK(has(pu, "pwr |= (1u << 2) | (1u << 8);"));
+    // The post-boot VCPU ringtest: a 64-dword END/NO_OP frame, WPTR = 64, then a bounded RPTR poll, then fail().
+    CHECK(has(pu, "ring[i] = i == 0 ? 0x1u : 0x0u;"));
+    CHECK(has(pu, "if (!wr(wptrReg, 64u)) return fail();"));
+    CHECK(has(pu, "pollReg(rptrReg, 0xFFFFFFFFu, 64u, 1000000u"));
+    CHECK(has(pu, "bootWptr_ = 64u;"));
+    CHECK(pu.find("kUvdRbRptr") < pu.rfind("return phx::Status::Ok;"));
+    CHECK(pu.find("bootWptr_ = 64u;") < pu.rfind("return phx::Status::Ok;"));
+    CHECK(pu.find("return fail();") < pu.rfind("return phx::Status::Ok;"));
+
+    // A clean DPG stop drops the mode bits so the next 0 -> 1 cycle starts from a fresh UVD_POWER_STATUS.
+    const std::string ds = functionBody(svc, "bool PhxBringup::VcnHw::dpgStop(");
+    CHECK(!ds.empty());
+    CHECK(has(ds, "rmw(phx_vcn40::reg1(0x0002), 0x105u, 0)"));
+    const std::string pd = functionBody(svc, "phx::Status PhxBringup::VcnHw::powerDown(");
+    CHECK(!pd.empty());
+    CHECK(has(pd, "sq | 2u"));   // FW_QUEUE_DPG_HOLD_OFF
+    CHECK(pd.find("sq | 2u") < pd.find("dpgStop()"));
+}
+
 int main() {
     testNvrmEscape();
     testStatusMapping();
@@ -565,6 +596,7 @@ int main() {
     testV2SurfaceShareRenegotiation();
     testV2SurfaceReadyContract();
     testVcnStage3BFixes();
+    testVcnDpgBootContract();
     fprintf(stderr, "test_v2_abi_parity: OK\n");
     return 0;
 }

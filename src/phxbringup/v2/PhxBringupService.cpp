@@ -1800,7 +1800,10 @@ bool PhxBringup::VcnHw::dpgBoot() {
     if (d->vramWrite(static_cast<uint32_t>(fwSharedOff_) + 16u, 1u | (1u << 8)) != kIOReturnSuccess) return false;
     d->hdpFlush();
     if (!wr(rptrReg, 0)) return false;
-    if (!wr(wptrReg, 0)) return false;
+    // vcnboot.cpp:699: the WPTR must be written with the RPTR readback, not a blind 0, so the engine sees an idle ring.
+    uint32_t rptr = 0;
+    if (!rd(rptrReg, &rptr)) return false;
+    if (!wr(wptrReg, rptr)) return false;
     if (!wr(rbEnReg, rbEn | 0x4u)) return false;
     if (d->vramWrite(static_cast<uint32_t>(fwSharedOff_) + 16u, 1u) != kIOReturnSuccess) return false;
     d->hdpFlush();
@@ -1826,6 +1829,9 @@ bool PhxBringup::VcnHw::dpgStop() {
     ok = ok && rmw(phx_vcn40::reg1(phx_vcn40::kUvdCgcCtrl), 0, (1u << 2) | (4u << 6));
     ok = ok && rmw(phx_vcn40::reg1(phx_vcn40::kUvdCgcCtrl), 0, phx_vcn40::kCgcCtrlModes);
     ok = ok && rmw(phx_vcn40::reg1(phx_vcn40::kUvdSuvdCgcCtrl), 0, phx_vcn40::kSuvdCgcCtrlModes);
+    // vcn_v4_0_stop_dpg_mode(): drop the DPG selection bits (STALL_DPG | UVD_PG_MODE | UVD_PG_EN) so the next
+    // powerUp() starts from a clean UVD_POWER_STATUS instead of inheriting 0x105 across a 0 -> 1 cycle.
+    ok = ok && rmw(phx_vcn40::reg1(0x0002), 0x105u, 0);
     return ok;
 }
 
@@ -1864,16 +1870,49 @@ phx::Status PhxBringup::VcnHw::powerUp() {
         uint32_t last = 0;
         if (!pollReg(phx_vcn40::reg1(0x0001), kVcnPgfsmMask, 0, 200000u, &last)) return fail();
     }
-    uint32_t pwr = 0;
-    if (!rd(phx_vcn40::reg1(0x0002), &pwr)) return fail();
-    if (!wr(phx_vcn40::reg1(0x0002), pwr & ~0x103u)) return fail();
 
     zeroWindows();
     if (!fwSharedInit()) return fail();
+
+    // vcn_v4_0_start_dpg_mode(adev, 0, indirect = true): the PSP-loaded VCN0_RAM table only executes while
+    // UVD_POWER_STATUS selects DPG mode. Clearing 0x103 (the old non-DPG path) left the block at 0x0, so the DPG
+    // SRAM boot never ran and the VCPU stayed down. Set STALL_DPG | UVD_PG_MODE | UVD_PG_EN = 0x105.
+    const uint32_t pwrReg = phx_vcn40::reg1(0x0002);
+    uint32_t pwr = 0;
+    if (!rd(pwrReg, &pwr)) return fail();
+    if (!wr(pwrReg, (pwr & ~0x3u) | 1u)) return fail();
+    if (!rd(pwrReg, &pwr)) return fail();
+    pwr |= (1u << 2) | (1u << 8);   // UVD_PG_MODE | UVD_PG_EN -> 0x105
+    if (!wr(pwrReg, pwr)) return fail();
+
     if (!dpgBoot()) return fail();
+
+    // Post-boot VCPU ringtest (amdgpu_vcn_enc_ring_test_ring, vcnboot.cpp:747-758): one VCN_ENC_CMD_END padded to a
+    // 64-dword frame. If the engine does not consume it, the VCPU never woke up and the boot must FAIL CLOSED.
+    const uint32_t rptrReg = phx_vcn40::reg1(phx_vcn40::kUvdRbRptr);
+    const uint32_t wptrReg = phx_vcn40::reg1(phx_vcn40::kUvdRbWptr);
+    volatile uint32_t *ring = reinterpret_cast<volatile uint32_t *>(d->aperture_.fb + ringOff_);
+    for (uint32_t i = 0; i < 64u; i++) ring[i] = i == 0 ? 0x1u : 0x0u;   // VCN_ENC_CMD_END, then NO_OP
+    __asm__ __volatile__("sfence" ::: "memory");
+    d->hdpFlush();
+    if (!wr(wptrReg, 64u)) return fail();
+    uint32_t lastRptr = 0;
+    uint32_t statusNow = 0;
+    if (!pollReg(rptrReg, 0xFFFFFFFFu, 64u, 1000000u, &lastRptr)) {
+        (void)rd(phx_vcn40::reg1(phx_vcn40::kUvdStatus), &statusNow);
+        IOLog("PhxBringup: vcn: dpg ringtest FAILED (rptr=%u, pwr=0x%08x, status=0x%08x)\n", lastRptr, pwr,
+              statusNow);
+        return fail();
+    }
+    // The engine's RPTR and WPTR are both 64 now: the Device starts its first client packet there, not at 0.
+    bootWptr_ = 64u;
     up_ = true;
     dpgMode_ = true;
     powerUps_++;
+    uint32_t pwrNow = 0;
+    (void)rd(pwrReg, &pwrNow);
+    (void)rd(phx_vcn40::reg1(phx_vcn40::kUvdStatus), &statusNow);
+    IOLog("PhxBringup: vcn: dpg ringtest OK (rptr=64, pwr=0x%08x, status=0x%08x)\n", pwrNow, statusNow);
     return phx::Status::Ok;
 }
 

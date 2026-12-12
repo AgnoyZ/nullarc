@@ -49,12 +49,13 @@ struct FakeBackend final : public vcn::Backend {
     uint32_t powerUps = 0, powerDowns = 0, programs = 0;
     uint32_t lastVmid = 0;
     uint64_t lastPt = 0;
+    uint64_t bootWptr = 0;   // VcnHw's post-boot ringtest leaves the engine at RPTR = WPTR = 64
     std::vector<std::pair<uint32_t, uint64_t>> progCalls;   // every programVmid, in order
 
     Status powerUp() override {
         powerUps++;
         if (failUp) return Status::Faulted;
-        rptr = 0;   // the Device restarts the ring at dword 0 on every boot
+        rptr = static_cast<uint32_t>(bootWptr);   // the Device restarts the ring where the boot ringtest ended
         return Status::Ok;
     }
     Status powerDown() override {
@@ -90,6 +91,7 @@ struct FakeBackend final : public vcn::Backend {
         return failProgram ? Status::Faulted : Status::Ok;
     }
     uint32_t fenceValue() override { return fence.load(std::memory_order_acquire); }
+    uint64_t initialWptr() const override { return bootWptr; }
 };
 
 phxn_vcn_ctx_in mkCtx(uint32_t flags = PHXN_VCN_F_GPUVM, uint32_t op = PHXN_VCN_OP_CREATE) {
@@ -688,6 +690,46 @@ static void testSharedMmhubVmidReprograms() {
     CHECK_EQ(d.be.progCalls.size(), 2u);
 }
 
+// The DPG boot ringtest consumes 64 dwords, so the engine's RPTR and WPTR are both 64 when the block comes up. The
+// Device must start the client ring there — writing packet 0 at dword 0 would overwrite the consumed boot frame and
+// desynchronise every later RPTR check. Asserted after ensurePowered() AND after recover() re-boots the block.
+static void testInitialWptrFromBootRingtest() {
+    Dev d;
+    d.be.bootWptr = 64;   // VcnHw::powerUp()'s 64-dword VCN_ENC_CMD_END ringtest
+    CHECK_EQ(d.be.initialWptr(), 64ull);
+    phxn_vcn_ctx_out out{};
+    uint32_t h = 0;
+    CHECK(d.dev.create(1, mkSmall(), mkInfo(8), false, false, &h, &out) == Status::Ok);
+    CHECK_EQ(d.be.powerUps, 1u);
+    CHECK_EQ(d.be.rptr, 64u);
+    for (uint32_t i = 0; i < 64u; i++) CHECK_EQ(d.be.ring[i], 0u);
+
+    // The first client packet lands at dword 64, never at 0.
+    phxn_vcn_submit_out so{};
+    CHECK(d.dev.submit(1, mkSubmit(h), true, true, &so) == Status::Ok);
+    CHECK_EQ(d.be.kicks.load(), 1u);
+    for (uint32_t i = 0; i < 64u; i++) CHECK_EQ(d.be.ring[i], 0u);
+    CHECK(d.be.ring[64] != 0u);
+    CHECK_EQ(d.be.rptr, 128u);   // one 64-dword packet consumed from 64
+
+    // A kick failure runs exactly one bounded recovery: the block is re-booted and the next packet must again start
+    // at the backend's initialWptr() (64), not at whatever position the failed packet had reached.
+    d.be.failKick = true;
+    CHECK(d.dev.submit(1, mkSubmit(h), true, true, &so) == Status::NotReady);
+    CHECK_EQ(d.be.powerDowns, 1u);
+    CHECK_EQ(d.be.powerUps, 2u);
+    CHECK_EQ(d.be.rptr, 64u);
+    d.be.failKick = false;
+    memset(d.be.ring, 0, sizeof(d.be.ring));
+
+    CHECK(d.dev.release(1, h) == Status::Ok);
+    uint32_t h2 = 0;
+    CHECK(d.dev.create(1, mkSmall(), mkInfo(8), false, false, &h2, &out) == Status::Ok);
+    CHECK(d.dev.submit(1, mkSubmit(h2), true, true, &so) == Status::Ok);
+    for (uint32_t i = 0; i < 64u; i++) CHECK_EQ(d.be.ring[i], 0u);
+    CHECK(d.be.ring[64] != 0u);
+}
+
 int main() {
     testGateAndFirmware();
     testCreateAndQuotas();
@@ -699,6 +741,7 @@ int main() {
     testRingFullBusy();
     testDeviceAssignedVmid();
     testSharedMmhubVmidReprograms();
+    testInitialWptrFromBootRingtest();
     testConcurrentContexts();
     printf("test_vcn_device: OK\n");
     return 0;
