@@ -23,6 +23,7 @@
 #include "../os_iface.h"
 #include "../phx_err.h"
 #include "../../PhxVcnABI.h"
+#include "vcn_ring.h"
 
 namespace phx {
 namespace vcn {
@@ -45,8 +46,10 @@ public:
     // writes a packet, so a full ring is a clean Busy and never a fault. Never sleeps.
     virtual Status ringRptr(uint32_t *rptrDw) = 0;
     // Programs MMHUB 3.0.1 VM_CONTEXT<vmid>: page-table base (VALID | SYSTEM), CNTL, start/end and the ENG0
-    // invalidation, mirroring core/vm/tlb.cpp's GCVM vmidProgram(). Bounded poll of the ACK; may delay, so the
-    // Device calls it with NO lock held. Ok / BadArgument / NotReady / Timeout.
+    // invalidation, mirroring core/vm/tlb.cpp's GCVM vmidProgram(). Bounded poll of the ACK; the Device calls it
+    // with the Device lock held only around the register program (the ACK poll's 100 us delay is within the OS
+    // under-lock delay cap), so two VMIDs can never be programmed concurrently. Ok / BadArgument / NotReady /
+    // Timeout.
     virtual Status programVmid(uint32_t vmid, uint64_t pageTableBase) = 0;
     // The newest FENCE value the engine wrote to the kernel fence page (0 when none). Never sleeps.
     virtual uint32_t fenceValue() = 0;
@@ -54,7 +57,7 @@ public:
 
 // What the shell supplies for one context: the client's GPUVM identity.
 struct CtxInfo {
-    uint32_t vmid = 0;            // 8..15 (the connection's lent hardware VMID)
+    uint32_t vmid = 0;            // 0 = the Device assigns an MMHUB VMID 8..15; otherwise 8..15 (tests/root)
     uint64_t pageTableBase = 0;   // that Space's root physical address (MMHUB VM_CONTEXT<vmid>)
     uint32_t pid = 0;
 };
@@ -127,7 +130,6 @@ private:
         uint32_t retiredSeq = 0;              // newest device-global sequence this context saw retire
         uint32_t recent[kRecentSeqs] = {};    // the last issued sequence numbers, so wait() can reject a foreign one
         uint32_t recentPos = 0;
-        bool     vmidProgrammed = false;      // MMHUB VM_CONTEXT<vmid> is programmed for pageTableBase
         uint64_t decodes = 0, errors = 0;
         bool     faulted = false;
         bool     quarantined = false;
@@ -140,6 +142,8 @@ private:
     void     refreshRetired(Ctx &c, uint32_t fence);
     void     failAllLocked();
     void     markUnprogrammedLocked();
+    // True when MMHUB VM_CONTEXT<vmid> is not known to hold pageTableBase. Caller holds lock_.
+    bool     mmhubStaleLocked(uint32_t vmid, uint64_t pageTableBase) const;
     // Reprograms the MMHUB context of every live VMID after a power-up. No lock held; best effort (a submit
     // reprograms its own VMID if this failed).
     void     reprogramLive();
@@ -178,6 +182,12 @@ private:
     uint32_t transition_ = 0;         // 1 while a blocking Backend power op runs (under lock_)
     bool     ringReady_ = false;      // both guarded by lock_
     bool     ringIniting_ = false;
+
+    // The page-table base last programmed into each MMHUB VMID 8..15, guarded by lock_. This is DEVICE state,
+    // not per-context: two contexts whose device slots map to the same MMHUB VMID (slot & 7) can share a VMID
+    // with different Spaces, so a per-context "programmed" bool would let the second context run under the
+    // first's page tables. Zero means "unknown/unprogrammed"; every power-down/suspend/recover zeroes it.
+    uint64_t mmhubRoot_[kClientVmidLast - kClientVmidFirst + 1]{};
 
     Ctx      ctx_[kMaxCtx]{};
 };

@@ -96,6 +96,7 @@ Status Device::init(phx_os_ctx *os, Backend *backend) {
     ringWptr_ = 0;
     nextSeq_ = 1;
     for (uint32_t i = 0; i < kMaxCtx; i++) ctx_[i] = Ctx{};
+    for (uint32_t i = 0; i < kClientVmidLast - kClientVmidFirst + 1; i++) mmhubRoot_[i] = 0;
     return Status::Ok;
 }
 
@@ -104,6 +105,7 @@ void Device::destroy() {
     if (lock_) {
         phx_os_mutex_lock(lock_);
         for (uint32_t i = 0; i < kMaxCtx; i++) ctx_[i] = Ctx{};
+        for (uint32_t i = 0; i < kClientVmidLast - kClientVmidFirst + 1; i++) mmhubRoot_[i] = 0;
         __atomic_store_n(&ctxActive_, 0, __ATOMIC_RELEASE);
         wasPowered = __atomic_load_n(&powered_, __ATOMIC_ACQUIRE) != 0;
         __atomic_store_n(&powered_, 0, __ATOMIC_RELEASE);
@@ -173,8 +175,14 @@ void Device::failAllLocked() {
 }
 
 void Device::markUnprogrammedLocked() {
-    for (uint32_t i = 0; i < kMaxCtx; i++)
-        if (ctx_[i].used) ctx_[i].vmidProgrammed = false;
+    // Every MMHUB context view is gone after a power cycle: forget the cached bases so the next create/submit
+    // programs its VMID again.
+    for (uint32_t i = 0; i < kClientVmidLast - kClientVmidFirst + 1; i++) mmhubRoot_[i] = 0;
+}
+
+bool Device::mmhubStaleLocked(uint32_t vmid, uint64_t pageTableBase) const {
+    if (vmid < kClientVmidFirst || vmid > kClientVmidLast) return true;
+    return mmhubRoot_[vmid - kClientVmidFirst] != pageTableBase;
 }
 
 void Device::reprogramLive() {
@@ -198,15 +206,12 @@ void Device::reprogramLive() {
     bool ok[sizeof(list) / sizeof(list[0])] = {};
     for (uint32_t i = 0; i < n; i++) ok[i] = backend_->programVmid(list[i].vmid, list[i].pt) == Status::Ok;
 
-    // Only the VMIDs whose programming actually succeeded are marked ready; a failed one is retried by the first
-    // submit that names its context.
+    // Only the VMIDs whose programming actually succeeded are recorded; a failed one is retried by the first
+    // create/submit that names its context.
     phx_os_mutex_lock(lock_);
-    for (uint32_t i = 0; i < kMaxCtx; i++) {
-        if (!ctx_[i].used) continue;
-        for (uint32_t j = 0; j < n; j++)
-            if (ok[j] && list[j].vmid == ctx_[i].vmid && list[j].pt == ctx_[i].pageTableBase)
-                ctx_[i].vmidProgrammed = true;
-    }
+    for (uint32_t i = 0; i < n; i++)
+        if (ok[i] && list[i].vmid >= kClientVmidFirst && list[i].vmid <= kClientVmidLast)
+            mmhubRoot_[list[i].vmid - kClientVmidFirst] = list[i].pt;
     phx_os_mutex_unlock(lock_);
 }
 
@@ -382,8 +387,10 @@ Status Device::create(uint32_t connId, const phxn_vcn_ctx_in &in, const CtxInfo 
         // The linear-MC mode cannot be isolated and is never offered to a client; the ring is still kernel-owned.
         if (!privileged || !debugAllowed) { if (out) out->status = static_cast<uint32_t>(Status::Unsupported); return Status::Unsupported; }
     }
-    if (info.vmid < kClientVmidFirst || info.vmid > kClientVmidLast ||
-        (info.pageTableBase & 4095ull)) {
+    // vmid 0 means "assign one": the shell no longer has a GCVM VmidLender identity for a VCN-only client, so
+    // the Device hands the context a dedicated MMHUB VMID. An explicit 8..15 stays accepted for tests/root.
+    if ((info.vmid != 0 && (info.vmid < kClientVmidFirst || info.vmid > kClientVmidLast)) ||
+        !info.pageTableBase || (info.pageTableBase & 4095ull)) {
         if (out) out->status = static_cast<uint32_t>(Status::BadArgument);
         return Status::BadArgument;
     }
@@ -418,13 +425,18 @@ Status Device::create(uint32_t connId, const phxn_vcn_ctx_in &in, const CtxInfo 
         return Status::NoResources;
     }
     handle = slot + 1u;
+    // Deterministic MMHUB VMID assignment: device slots 0..63 map onto VMIDs 8..15 (slot & 7). Two contexts can
+    // therefore share a VMID, which is safe because every submission re-emits the VM-flush prefix (base |3 +
+    // ENG0 invalidation) immediately before its IB, and the Device reprograms the out-of-band context whenever
+    // the cached base differs (below and in submit).
+    const uint32_t vmid = info.vmid ? info.vmid : kClientVmidFirst + (slot & 7u);
     Ctx &c = ctx_[slot];
     c = Ctx{};
     c.used = true;
     c.handle = handle;
     c.connId = connId;
     c.pid = info.pid;
-    c.vmid = info.vmid;
+    c.vmid = vmid;
     c.pageTableBase = info.pageTableBase;
     c.codec = in.codec;
     c.width = in.coded_width;
@@ -445,30 +457,26 @@ Status Device::create(uint32_t connId, const phxn_vcn_ctx_in &in, const CtxInfo 
     }
 
     // Program this client's MMHUB VM_CONTEXT<vmid> before the context can be submitted to. ensurePowered() already
-    // did it when it had to power the block up; on the already-powered fast path it was never done for this VMID.
-    bool needProgram = false;
+    // did it when it had to power the block up; on the already-powered fast path (or when another context shares
+    // this VMID with a different page table) it is still stale. The check and the program both run under lock_ so
+    // two concurrent creates/submits cannot interleave a program for the same VMID.
     phx_os_mutex_lock(lock_);
-    needProgram = !ctx_[slot].vmidProgrammed;
-    phx_os_mutex_unlock(lock_);
-    if (needProgram) {
-        const Status pv = backend_->programVmid(info.vmid, info.pageTableBase);
+    if (mmhubStaleLocked(vmid, info.pageTableBase)) {
+        const Status pv = backend_->programVmid(vmid, info.pageTableBase);
         if (pv != Status::Ok) {
-            phx_os_mutex_lock(lock_);
             ctx_[slot] = Ctx{};
             phx_os_mutex_unlock(lock_);
             dropPower();
             if (out) out->status = static_cast<uint32_t>(pv);
             return pv;
         }
+        mmhubRoot_[vmid - kClientVmidFirst] = info.pageTableBase;
     }
-
-    phx_os_mutex_lock(lock_);
-    ctx_[slot].vmidProgrammed = true;
     __atomic_add_fetch(&ctxActive_, 1, __ATOMIC_RELAXED);
     const bool showKernel = privileged && (in.flags & PHXN_VCN_F_MC);
     if (out) {
         out->handle = handle;
-        out->vmid = info.vmid;
+        out->vmid = vmid;
         out->ring_dwords = ringDwords_;
         out->wb_dwords = fenceDwords_;
         out->ring_va = showKernel ? ringMc_ : 0;
@@ -543,30 +551,19 @@ Status Device::submit(uint32_t connId, const phxn_vcn_submit_in &in, bool covere
         return Status::NotReady;
     }
 
-    // MMHUB VM_CONTEXT<vmid> must be live before the first packet that names it. Program it with no Device lock
-    // held (the ACK poll delays); the context is re-found because another thread may have released it meanwhile.
-    if (!c->vmidProgrammed) {
-        const uint32_t vmid = c->vmid;
-        const uint64_t pt = c->pageTableBase;
-        phx_os_mutex_unlock(lock_);
-        const Status pv = backend_->programVmid(vmid, pt);
+    // MMHUB VM_CONTEXT<vmid> must hold THIS context's page table before the packet that names it is placed. The
+    // check and program run under lock_ (the ACK poll's 100 us delay is under the OS under-lock cap), so two
+    // contexts that share a VMID (slot & 7) can never program it concurrently. placeDecodeSubmission() then emits
+    // the same base |3 and ENG0 invalidation in the ring immediately before the IB, which is what actually makes
+    // each individual submission run under the right page table.
+    if (mmhubStaleLocked(c->vmid, c->pageTableBase)) {
+        const Status pv = backend_->programVmid(c->vmid, c->pageTableBase);
         if (pv != Status::Ok) {
+            phx_os_mutex_unlock(lock_);
             if (out) out->status = static_cast<uint32_t>(pv);
             return pv;
         }
-        phx_os_mutex_lock(lock_);
-        c = find(connId, in.handle);
-        if (!c) {
-            phx_os_mutex_unlock(lock_);
-            if (out) out->status = static_cast<uint32_t>(Status::NotFound);
-            return Status::NotFound;
-        }
-        c->vmidProgrammed = true;
-        if (c->faulted || !__atomic_load_n(&powered_, __ATOMIC_ACQUIRE) || transition_) {
-            phx_os_mutex_unlock(lock_);
-            if (out) out->status = static_cast<uint32_t>(Status::NotReady);
-            return Status::NotReady;
-        }
+        mmhubRoot_[c->vmid - kClientVmidFirst] = c->pageTableBase;
     }
 
     const uint32_t fence = backend_->fenceValue();

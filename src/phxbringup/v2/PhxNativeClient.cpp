@@ -615,8 +615,14 @@ IOReturn IOAccelPhxNativeClient::doVcnCtx(IOExternalMethodArguments *a) {
         return statusToIor(r);
     }
 
-    // CREATE needs this connection's GPUVM identity: a VMID and a live page-directory base. That is the same
-    // allocation path GEMVA uses, so a VCN context can only exist for a client whose buffers the GPU can see.
+    // CREATE needs this connection's GPUVM page-directory base: the same Space allocation path GEMVA uses, so a
+    // VCN context can only exist for a client whose buffers the GPU can see.
+    //
+    // The MMHUB 3.0.1 VMIDs 8..15 the VCN engine translates through are a SEPARATE hardware hub from the GCVM
+    // VMIDs 8..15 that VmidLender::bind() lends in doSubmit; PhxAMDFB zero-copy uses MMHUB VMIDs 1..4 only and
+    // nobody else owns 8..15. A VCN-only client never submits GFX/Compute work, so sp->hw is 0 forever and the old
+    // `sp->hw` check made every VCN_CTX CREATE fail with kIOReturnNoResources (0xe00002be). Do not read sp->hw:
+    // pass vmid 0 and let the Device assign the context its own MMHUB VMID 8..15.
     if (!owner_->powerAwake()) return kIOReturnNotReady;
     if (!ensureVmid()) return kIOReturnNotReady;
     phx::vm::Space *sp = owner_->space(vmid_);
@@ -625,11 +631,10 @@ IOReturn IOAccelPhxNativeClient::doVcnCtx(IOExternalMethodArguments *a) {
         const phx::Status pr = owner_->spacePrepare(vmid_, 0x10000ull, phx::vm::kPageBytes);
         if (pr != phx::Status::Ok) return statusToIor(pr);
     }
-    if (!sp->rootPhys || sp->hw < phx::vm::kFirstHwVmid || sp->hw >= phx::vm::kFirstHwVmid + phx::vm::kNumHwVmids)
-        return kIOReturnNoResources;
+    if (!sp->rootPhys) return kIOReturnNoResources;
 
     phx::vcn::CtxInfo info{};
-    info.vmid = sp->hw;
+    info.vmid = 0;   // Device-assigned MMHUB VMID 8..15, independent of the GCVM VmidLender identity
     info.pageTableBase = sp->rootPhys;
     info.pid = static_cast<uint32_t>(proc_selfpid());
 
@@ -739,7 +744,10 @@ IOReturn IOAccelPhxNativeClient::doVcnStageFw(IOExternalMethodArguments *a) {
         if (!a->structureInput || a->structureInputSize == 0 || a->structureInputSize != size ||
             a->structureInputSize > 4096u)
             return kIOReturnBadArgument;
-    } else if (a->structureInputSize != 0 || a->structureInput) {
+    } else if (a->structureInputSize != 0) {
+        // Only the SIZE is the contract for op != 1. IOKit fills IOExternalMethodArguments::structureInput with a
+        // non-NULL pointer into the Mach IPC buffer even when structureInputSize is 0, so requiring it to be NULL
+        // made op 2 (LOAD_IP_FW) and op 3 (latch query) fail every call with kIOReturnBadArgument (0xe00002c2).
         return kIOReturnBadArgument;
     }
     uint64_t out[4] = {0, 0, 0, 0};
