@@ -797,7 +797,7 @@ CORE_UNIT_TESTS := test_os_iface_sim test_bo_table test_uma_pool test_zombie_ret
                    test_submit_golden test_watchdog test_softreset test_ip_lifecycle test_pm_gate \
                    test_fault_capture test_v2_abi_parity test_smu13_dpm test_smu13_dpm_san \
                    test_surface_share test_surface_ready test_surface_binding \
-                   test_vcn_abi test_vcn_ring test_vcn_device test_vcn_bounds
+                   test_vcn_abi test_vcn_ring test_vcn_device test_vcn_bounds test_vcn_stage5a
 CORE_TSAN_TESTS := tsan_bo_churn tsan_uma_churn tsan_sched_vm_churn tsan_fault_churn tsan_pm_gate_churn \
                    tsan_gpuvm_prepare tsan_vcn_churn
 

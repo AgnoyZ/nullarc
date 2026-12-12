@@ -562,19 +562,26 @@ static void testVcnDpgBootContract() {
     CHECK(!has(pu, "pwr & ~0x103u"));
     CHECK(has(pu, "if (!wr(pwrReg, (pwr & ~0x3u) | 1u)) return fail();"));
     CHECK(has(pu, "pwr |= (1u << 2) | (1u << 8);"));
-    // The post-boot VCPU ringtest: a 64-dword END/NO_OP frame, WPTR = 64, then a bounded RPTR poll, then fail().
-    CHECK(has(pu, "ring[i] = i == 0 ? 0x1u : 0x0u;"));
-    CHECK(has(pu, "if (!wr(wptrReg, 64u)) return fail();"));
-    CHECK(has(pu, "pollReg(rptrReg, 0xFFFFFFFFu, 64u, 1000000u"));
-    CHECK(has(pu, "bootWptr_ = 64u;"));
+    // The post-boot VCPU ringtest (Stage 5A): a 64-dword END/NO_OP frame placed RELATIVE to the live RPTR,
+    // WPTR = (start + 64) & mask, then a bounded poll for that target. A hardcoded rptr==64 poll is a false
+    // positive when a previous wedged run already left RPTR at 64 with the VCPU halted.
+    CHECK(has(pu, "ring[(start + i) & mask] = i == 0 ? 0x1u : 0x0u;"));
+    CHECK(has(pu, "const uint32_t target = (start + 64u) & mask;"));
+    CHECK(has(pu, "if (!wr(wptrReg, target)) return fail();"));
+    CHECK(has(pu, "pollReg(rptrReg, 0xFFFFFFFFu, target, 1000000u"));
+    CHECK(!has(pu, "pollReg(rptrReg, 0xFFFFFFFFu, 64u, 1000000u"));
+    CHECK(has(pu, "bootWptr_ = target;"));
     CHECK(pu.find("kUvdRbRptr") < pu.rfind("return phx::Status::Ok;"));
-    CHECK(pu.find("bootWptr_ = 64u;") < pu.rfind("return phx::Status::Ok;"));
+    CHECK(pu.find("bootWptr_ = target;") < pu.rfind("return phx::Status::Ok;"));
     CHECK(pu.find("return fail();") < pu.rfind("return phx::Status::Ok;"));
 
-    // A clean DPG stop drops the mode bits so the next 0 -> 1 cycle starts from a fresh UVD_POWER_STATUS.
+    // A clean DPG stop drops the mode bits so the next 0 -> 1 cycle starts from a fresh UVD_POWER_STATUS, and
+    // Stage 5A forces the teardown without a short-circuit chain.
     const std::string ds = functionBody(svc, "bool PhxBringup::VcnHw::dpgStop(");
     CHECK(!ds.empty());
-    CHECK(has(ds, "rmw(phx_vcn40::reg1(0x0002), 0x105u, 0)"));
+    CHECK(has(ds, "pwr & ~0x105u"));
+    CHECK(has(ds, "if (!cleanIdle)"));
+    CHECK(!has(ds, "ok = ok &&"));
     const std::string pd = functionBody(svc, "phx::Status PhxBringup::VcnHw::powerDown(");
     CHECK(!pd.empty());
     CHECK(has(pd, "sq | 2u"));   // FW_QUEUE_DPG_HOLD_OFF

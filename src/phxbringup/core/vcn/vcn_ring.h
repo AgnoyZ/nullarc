@@ -47,9 +47,35 @@ static constexpr uint32_t kMmhubInvEng16Req      = kMmhubSeg1 + 0x0773u;
 static constexpr uint32_t kMmhubInvEng16Ack      = kMmhubSeg1 + 0x0785u;
 static constexpr uint32_t kMmhubInvReqBase       = 0x00F80000u;
 // CNTL: ENABLE_CONTEXT (bit 0), PAGE_TABLE_DEPTH = 3 (the core's four-level walk), 4 KiB blocks (field 0),
-// no retry of permission/invalid faults. Start 0 / end 0xFFFFFFFF:0xF is the full 48-bit page range (max_pfn-1),
-// the same values core/vm/tlb.cpp programs for a client VMID.
-static constexpr uint32_t kMmhubCtxCntlValue     = 0x00000007u;
+// RETRY_PERMISSION_OR_INVALID_PAGE_FAULT = 1, and every protection-fault reporting bit set. This is the exact
+// value Linux mmhub_v3_0_1_setup_vmid_config() programs (and the value the GCVM path uses, 0x01FFFE07); the old
+// 0x00000007 silently disabled protection-fault reporting. Start 0 / end 0xFFFFFFFF:0xF is the full 48-bit page
+// range (max_pfn-1), the same values core/vm/tlb.cpp programs for a client VMID.
+static constexpr uint32_t kMmhubCtxCntlValue     = 0x01FFFE07u;
+// ---- Linux mmhub_v3_0_1_gart_enable() registers (all segment 1 = 0x1A000; offsets from mmhub_3_0_1_offset.h) ----
+// These were verified live in Stage 4F. They are MMHUB-global apertures and L2/TLB controls, distinct from the
+// per-VMID context registers above. The VCN init programs exactly these (see initMmhubOnce) and must NEVER touch
+// MMVM_CONTEXT0_*, MMVM_CONTEXT1..4_*, MMVM_INVALIDATE_ENG16_*, MMMC_VM_FB_LOCATION_*, MMMC_VM_FB_OFFSET or
+// 0x1A8DC..0x1A8E0 (the display/GMC-owned registers).
+static constexpr uint32_t kMmhubL2Cntl           = kMmhubSeg1 + 0x0700u;   // 0x00080E01
+static constexpr uint32_t kMmhubL2Cntl2          = kMmhubSeg1 + 0x0701u;   // 0x00000003
+static constexpr uint32_t kMmhubFaultStatus      = kMmhubSeg1 + 0x070Cu;
+static constexpr uint32_t kMmhubFaultAddrLo      = kMmhubSeg1 + 0x070Du;
+static constexpr uint32_t kMmhubFaultAddrHi      = kMmhubSeg1 + 0x070Eu;
+static constexpr uint32_t kMmhubIdentAperLowLo   = kMmhubSeg1 + 0x0712u;   // 0xFFFFFFFF
+static constexpr uint32_t kMmhubIdentAperLowHi   = kMmhubSeg1 + 0x0713u;   // 0x0000000F
+static constexpr uint32_t kMmhubIdentAperHighLo  = kMmhubSeg1 + 0x0714u;   // 0
+static constexpr uint32_t kMmhubIdentAperHighHi  = kMmhubSeg1 + 0x0715u;   // 0
+static constexpr uint32_t kMmhubIdentAperPhysLo  = kMmhubSeg1 + 0x0716u;   // 0
+static constexpr uint32_t kMmhubIdentAperPhysHi  = kMmhubSeg1 + 0x0717u;   // 0
+static constexpr uint32_t kMmhubInvEng0RangeLo   = kMmhubSeg1 + 0x0787u;   // 0xFFFFFFFF
+static constexpr uint32_t kMmhubInvEng0RangeHi   = kMmhubSeg1 + 0x0788u;   // 0x0000001F
+static constexpr uint32_t kMmhubAgpTop           = kMmhubSeg1 + 0x08EEu;   // 0
+static constexpr uint32_t kMmhubAgpBot           = kMmhubSeg1 + 0x08EFu;   // 0x00FFFFFF
+static constexpr uint32_t kMmhubAgpBase          = kMmhubSeg1 + 0x08F0u;   // 0
+static constexpr uint32_t kMmhubSysAperLow       = kMmhubSeg1 + 0x08F1u;   // fbMcBase >> 18
+static constexpr uint32_t kMmhubSysAperHigh      = kMmhubSeg1 + 0x08F2u;   // (fbMcBase + fbSize - 1) >> 18
+static constexpr uint32_t kMmhubMxL1TlbCntl      = kMmhubSeg1 + 0x08F3u;   // 0x00001859
 static constexpr uint32_t kMmhubCtxEndLoValue    = 0xFFFFFFFFu;
 static constexpr uint32_t kMmhubCtxEndHiValue    = 0x0000000Fu;
 static constexpr uint32_t kVmFlushDwords         = 24u;

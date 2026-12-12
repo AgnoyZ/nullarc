@@ -676,6 +676,17 @@ IOReturn PhxBringup::writeReg(uint32_t reg, uint32_t value, uint32_t *readback) 
     return kIOReturnSuccess;
 }
 
+// No readback, by construction. Only the MMHUB ENG0 semaphore release needs this: on MMHUB 3.0.1 a read of
+// MMVM_INVALIDATE_ENG0_SEM while it holds 1 ACQUIRES the lock, so the old write-then-read release re-locked it
+// immediately before the VCN ring's REG_WAIT(0x1A751, 1, 1) -- a self-deadlock. The mfence orders the write.
+IOReturn PhxBringup::writeRegRaw(uint32_t reg, uint32_t value) {
+    if (!os_) return kIOReturnNotReady;
+    if ((static_cast<uint64_t>(reg) + 1) * 4 > mmio_->getLength()) return kIOReturnBadArgument;
+    phx_os_mmio_write(os_, reg, value);
+    __asm__ __volatile__("mfence" ::: "memory");
+    return kIOReturnSuccess;
+}
+
 IOReturn PhxBringup::vramRead(uint32_t byteOff, uint32_t count, uint32_t *out) {
     if (!fbAper_) return kIOReturnNotReady;
     if ((byteOff & 3) || static_cast<uint64_t>(byteOff) + static_cast<uint64_t>(count) * 4 > fbAperLen_)
@@ -1665,6 +1676,11 @@ bool PhxBringup::VcnHw::wr(uint32_t reg, uint32_t value) {
     return d && d->writeReg(reg, value, &rb) == kIOReturnSuccess;
 }
 
+// ZERO readback. Used for the ENG0 semaphore release: a read of 0x1A751 would re-acquire the hardware lock.
+bool PhxBringup::VcnHw::wrRaw(uint32_t reg, uint32_t value) {
+    return d && d->writeRegRaw(reg, value) == kIOReturnSuccess;
+}
+
 bool PhxBringup::VcnHw::rmw(uint32_t reg, uint32_t clear, uint32_t set) {
     uint32_t v = 0;
     if (!rd(reg, &v)) return false;
@@ -1812,26 +1828,78 @@ bool PhxBringup::VcnHw::dpgBoot() {
 
 bool PhxBringup::VcnHw::dpgStop() {
     if (!d) return false;
+    // Linux vcn_v4_0_stop_dpg_mode(), with a forced (non-short-circuiting) teardown. The old code folded every
+    // step into one short-circuit accumulator, so one timed-out poll after a killed client skipped the VCPU reset,
+    // the soft reset and the POWER_STATUS clear entirely -- leaving the exact wedge Stage 4F captured
+    // (UVD_VCPU_CNTL=0xFFFFFFFF, UVD_RB_CNTL RB_NO_FETCH=1, UVD_STATUS=0x46).
+    const uint32_t rptrReg = phx_vcn40::reg1(phx_vcn40::kUvdRbRptr);
+    const uint32_t wptrReg = phx_vcn40::reg1(phx_vcn40::kUvdRbWptr);
+    const uint32_t pwrReg = phx_vcn40::reg1(0x0002);           // UVD_POWER_STATUS
+    const uint32_t statusReg = phx_vcn40::reg1(phx_vcn40::kUvdStatus);
     bool ok = true;
-    uint32_t last = 0;
-    // Linux vcn_v4_0_stop(), unrolled: wait for clean LMI, stall UMC, hold and reset the VCPU, then re-gate clocks.
-    ok = ok && pollReg(phx_vcn40::reg1(phx_vcn40::kUvdLmiStatus), phx_vcn40::kLmiStatusCleanAll,
-                       phx_vcn40::kLmiStatusCleanAll, 1000000u, &last);
-    ok = ok && rmw(phx_vcn40::reg1(phx_vcn40::kUvdLmiCtrl2), 0, phx_vcn40::kLmiCtrl2StallArbUmc);
-    ok = ok && pollReg(phx_vcn40::reg1(phx_vcn40::kUvdLmiStatus), phx_vcn40::kLmiStatusUmcClean,
-                       phx_vcn40::kLmiStatusUmcClean, 1000000u, &last);
-    ok = ok && rmw(phx_vcn40::reg1(phx_vcn40::kUvdRbArbCtrl), 0, phx_vcn40::kRbArbCtrlVcpuDis);
-    ok = ok && rmw(phx_vcn40::reg1(phx_vcn40::kUvdVcpuCntl), 0, phx_vcn40::kVcpuCntlBlkRst);
-    ok = ok && rmw(phx_vcn40::reg1(phx_vcn40::kUvdVcpuCntl), phx_vcn40::kVcpuCntlClkEn, 0);
-    ok = ok && rmw(phx_vcn40::reg1(phx_vcn40::kUvdSoftReset), 0, phx_vcn40::kSoftResetLmiUmc);
-    ok = ok && rmw(phx_vcn40::reg1(phx_vcn40::kUvdSoftReset), 0, phx_vcn40::kSoftResetLmi);
-    ok = ok && wr(phx_vcn40::reg1(phx_vcn40::kUvdStatus), 0);
-    ok = ok && rmw(phx_vcn40::reg1(phx_vcn40::kUvdCgcCtrl), 0, (1u << 2) | (4u << 6));
-    ok = ok && rmw(phx_vcn40::reg1(phx_vcn40::kUvdCgcCtrl), 0, phx_vcn40::kCgcCtrlModes);
-    ok = ok && rmw(phx_vcn40::reg1(phx_vcn40::kUvdSuvdCgcCtrl), 0, phx_vcn40::kSuvdCgcCtrlModes);
-    // vcn_v4_0_stop_dpg_mode(): drop the DPG selection bits (STALL_DPG | UVD_PG_MODE | UVD_PG_EN) so the next
-    // powerUp() starts from a clean UVD_POWER_STATUS instead of inheriting 0x105 across a 0 -> 1 cycle.
-    ok = ok && rmw(phx_vcn40::reg1(0x0002), 0x105u, 0);
+
+    // 1. Bounded clean-idle observation: POWER_STATUS bit 0 set and RPTR == WPTR. Observation only; a dirty
+    //    engine makes cleanIdle false, never aborts the teardown below.
+    bool cleanIdle = false;
+    {
+        uint32_t wptr0 = 0;
+        const bool wptrOk = rd(wptrReg, &wptr0);
+        for (uint32_t waited = 0;; waited += 100) {
+            uint32_t pwr = 0, rptr = 0;
+            if (wptrOk && rd(pwrReg, &pwr) && rd(rptrReg, &rptr) && (pwr & 0x1u) == 0x1u && rptr == wptr0) {
+                cleanIdle = true;
+                break;
+            }
+            if (waited >= 200000u) break;
+            phx_os_delay_us(d->os_, 100);
+        }
+    }
+
+    // 2a. UNCONDITIONAL: drop the DPG selection bits (STALL_DPG | UVD_PG_MODE | UVD_PG_EN) and read UVD_STATUS
+    //     back, exactly as vcn_v4_0_stop_dpg_mode() does. Never skip this on a failed observation.
+    {
+        uint32_t pwr = 0;
+        if (!rd(pwrReg, &pwr)) ok = false;
+        else if (!wr(pwrReg, pwr & ~0x105u)) ok = false;
+    }
+    uint32_t statusNow = 0;
+    if (!rd(statusReg, &statusNow)) ok = false;
+
+    // 2b. Forced VCPU/LMI halt and soft reset when the engine was NOT cleanly idle (stalled submit, killed
+    //     client, recovery). Every step runs even if an earlier one failed: separate calls, no `ok &&` chain.
+    if (!cleanIdle) {
+        uint32_t last = 0;
+        if (!pollReg(phx_vcn40::reg1(phx_vcn40::kUvdLmiStatus), phx_vcn40::kLmiStatusCleanAll,
+                     phx_vcn40::kLmiStatusCleanAll, 100000u, &last))
+            ok = false;   // timeout ignored: keep forcing
+        if (!rmw(phx_vcn40::reg1(phx_vcn40::kUvdLmiCtrl2), 0, phx_vcn40::kLmiCtrl2StallArbUmc)) ok = false;
+        if (!pollReg(phx_vcn40::reg1(phx_vcn40::kUvdLmiStatus), phx_vcn40::kLmiStatusUmcClean,
+                     phx_vcn40::kLmiStatusUmcClean, 100000u, &last))
+            ok = false;
+        if (!rmw(phx_vcn40::reg1(phx_vcn40::kUvdRbArbCtrl), 0, phx_vcn40::kRbArbCtrlVcpuDis)) ok = false;
+        if (!rmw(phx_vcn40::reg1(phx_vcn40::kUvdVcpuCntl), 0, phx_vcn40::kVcpuCntlBlkRst)) ok = false;
+        if (!rmw(phx_vcn40::reg1(phx_vcn40::kUvdVcpuCntl), phx_vcn40::kVcpuCntlClkEn, 0)) ok = false;
+        if (!rmw(phx_vcn40::reg1(phx_vcn40::kUvdSoftReset), 0, phx_vcn40::kSoftResetLmiUmc)) ok = false;
+        if (!rmw(phx_vcn40::reg1(phx_vcn40::kUvdSoftReset), 0, phx_vcn40::kSoftResetLmi)) ok = false;
+        if (!wr(phx_vcn40::reg1(phx_vcn40::kUvdStatus), 0)) ok = false;
+        if (!rmw(phx_vcn40::reg1(phx_vcn40::kUvdCgcCtrl), 0, (1u << 2) | (4u << 6))) ok = false;
+        if (!rmw(phx_vcn40::reg1(phx_vcn40::kUvdCgcCtrl), 0, phx_vcn40::kCgcCtrlModes)) ok = false;
+        if (!rmw(phx_vcn40::reg1(phx_vcn40::kUvdSuvdCgcCtrl), 0, phx_vcn40::kSuvdCgcCtrlModes)) ok = false;
+        // Linux clears the DPG selection bits last as well, after the reset; do it again unconditionally.
+        uint32_t pwr = 0;
+        if (!rd(pwrReg, &pwr)) ok = false;
+        else if (!wr(pwrReg, pwr & ~0x105u)) ok = false;
+        if (!rd(statusReg, &statusNow)) ok = false;
+    }
+
+    // 3. Always publish the post-teardown state (read-only), so the next boot names a wedge instead of guessing.
+    uint32_t rptr = 0, wptr = 0, pwr = 0, status = 0;
+    (void)rd(rptrReg, &rptr);
+    (void)rd(wptrReg, &wptr);
+    (void)rd(statusReg, &status);
+    (void)rd(pwrReg, &pwr);
+    IOLog("PhxBringup: vcn: dpgStop clean=%d rptr=%u wptr=%u status=0x%08x pwr=0x%08x\n", cleanIdle ? 1 : 0, rptr,
+          wptr, status, pwr);
     return ok;
 }
 
@@ -1871,6 +1939,10 @@ phx::Status PhxBringup::VcnHw::powerUp() {
         if (!pollReg(phx_vcn40::reg1(0x0001), kVcnPgfsmMask, 0, 200000u, &last)) return fail();
     }
 
+    // MMHUB 3.0.1 global init (Linux mmhub_v3_0_1_gart_enable). UEFI leaves these at defaults that disable L2
+    // caching and the system aperture; UEFI is also the only prior owner on APUs. Idempotent per power cycle.
+    if (!initMmhubOnce()) return fail();
+
     zeroWindows();
     if (!fwSharedInit()) return fail();
 
@@ -1887,32 +1959,56 @@ phx::Status PhxBringup::VcnHw::powerUp() {
 
     if (!dpgBoot()) return fail();
 
-    // Post-boot VCPU ringtest (amdgpu_vcn_enc_ring_test_ring, vcnboot.cpp:747-758): one VCN_ENC_CMD_END padded to a
-    // 64-dword frame. If the engine does not consume it, the VCPU never woke up and the boot must FAIL CLOSED.
+    // Post-boot VCPU ringtest (amdgpu_vcn_enc_ring_test_ring, vcnboot.cpp:740-758): one VCN_ENC_CMD_END + 63 NO_OP,
+    // a 64-dword frame, placed RELATIVE to the engine's live RPTR. Polling a hardcoded rptr==64 is a false positive
+    // when a previous wedged run already left RPTR at 64 while the VCPU is halted. If the engine does not consume
+    // the frame at (start + 64) & mask, the VCPU never woke up and the boot must FAIL CLOSED.
     const uint32_t rptrReg = phx_vcn40::reg1(phx_vcn40::kUvdRbRptr);
     const uint32_t wptrReg = phx_vcn40::reg1(phx_vcn40::kUvdRbWptr);
-    volatile uint32_t *ring = reinterpret_cast<volatile uint32_t *>(d->aperture_.fb + ringOff_);
-    for (uint32_t i = 0; i < 64u; i++) ring[i] = i == 0 ? 0x1u : 0x0u;   // VCN_ENC_CMD_END, then NO_OP
-    __asm__ __volatile__("sfence" ::: "memory");
-    d->hdpFlush();
-    if (!wr(wptrReg, 64u)) return fail();
-    uint32_t lastRptr = 0;
-    uint32_t statusNow = 0;
-    if (!pollReg(rptrReg, 0xFFFFFFFFu, 64u, 1000000u, &lastRptr)) {
+    uint32_t rptr0 = 0, wptr0 = 0, vcpuCntl = 0;
+    if (!rd(rptrReg, &rptr0) || !rd(wptrReg, &wptr0) || !rd(phx_vcn40::reg1(phx_vcn40::kUvdVcpuCntl), &vcpuCntl))
+        return fail();
+    (void)wptr0;   // observed for the record; the frame is placed relative to RPTR, and WPTR is written below
+    const uint32_t mask = ringDwords_ - 1u;
+    const uint32_t start = rptr0 & mask;
+    const uint32_t target = (start + 64u) & mask;   // ringDwords_ >= 256, so target != start
+    if (vcpuCntl == 0xFFFFFFFFu || rptr0 >= ringDwords_) {
+        uint32_t statusNow = 0, pwrNow = 0;
         (void)rd(phx_vcn40::reg1(phx_vcn40::kUvdStatus), &statusNow);
-        IOLog("PhxBringup: vcn: dpg ringtest FAILED (rptr=%u, pwr=0x%08x, status=0x%08x)\n", lastRptr, pwr,
-              statusNow);
+        (void)rd(pwrReg, &pwrNow);
+        IOLog("PhxBringup: vcn: dpg ringtest FAILED (start=%u target=%u rptr=%u pwr=0x%08x status=0x%08x "
+              "vcpu=0x%08x)\n",
+              start, target, rptr0, pwrNow, statusNow, vcpuCntl);
         return fail();
     }
-    // The engine's RPTR and WPTR are both 64 now: the Device starts its first client packet there, not at 0.
-    bootWptr_ = 64u;
+    volatile uint32_t *ring = reinterpret_cast<volatile uint32_t *>(d->aperture_.fb + ringOff_);
+    for (uint32_t i = 0; i < 64u; i++) ring[(start + i) & mask] = i == 0 ? 0x1u : 0x0u;
+    __asm__ __volatile__("sfence" ::: "memory");
+    d->hdpFlush();
+    if (!wr(wptrReg, target)) return fail();
+    uint32_t lastRptr = 0;
+    uint32_t statusNow = 0;
+    if (!pollReg(rptrReg, 0xFFFFFFFFu, target, 1000000u, &lastRptr)) {
+        uint32_t pwrNow = 0, vcpuNow = 0;
+        (void)rd(phx_vcn40::reg1(phx_vcn40::kUvdStatus), &statusNow);
+        (void)rd(pwrReg, &pwrNow);
+        (void)rd(phx_vcn40::reg1(phx_vcn40::kUvdVcpuCntl), &vcpuNow);
+        IOLog("PhxBringup: vcn: dpg ringtest FAILED (start=%u target=%u rptr=%u pwr=0x%08x status=0x%08x "
+              "vcpu=0x%08x)\n",
+              start, target, lastRptr, pwrNow, statusNow, vcpuNow);
+        return fail();
+    }
+    // The engine's RPTR and WPTR are both at `target` now: the Device starts its first client packet there.
+    bootWptr_ = target;
     up_ = true;
     dpgMode_ = true;
     powerUps_++;
-    uint32_t pwrNow = 0;
+    uint32_t pwrNow = 0, vcpuNow = 0;
     (void)rd(pwrReg, &pwrNow);
     (void)rd(phx_vcn40::reg1(phx_vcn40::kUvdStatus), &statusNow);
-    IOLog("PhxBringup: vcn: dpg ringtest OK (rptr=64, pwr=0x%08x, status=0x%08x)\n", pwrNow, statusNow);
+    (void)rd(phx_vcn40::reg1(phx_vcn40::kUvdVcpuCntl), &vcpuNow);
+    IOLog("PhxBringup: vcn: dpg ringtest OK (%u -> %u, pwr=0x%08x, status=0x%08x, vcpu=0x%08x)\n", start, target,
+          pwrNow, statusNow, vcpuNow);
     return phx::Status::Ok;
 }
 
@@ -1926,6 +2022,10 @@ phx::Status PhxBringup::VcnHw::powerDown() {
     const bool stopped = dpgStop();
     up_ = false;
     dpgMode_ = false;
+    // The next powerUp() (including the one after a system resume) re-runs the MMHUB global init.
+    mmhubInited_ = false;
+    // Always power the SMU side down, even when the forced teardown reported a dirty stop: the block must not be
+    // left powered with a halted VCPU.
     const bool off = smuPower(false);
     powerDowns_++;
     return (stopped && off) ? phx::Status::Ok : phx::Status::Faulted;
@@ -1986,12 +2086,84 @@ phx::Status PhxBringup::VcnHw::programMmhubVmid(uint32_t vmid, uint64_t rootPhys
     if (!wr(kMmhubPtEndHi0 + 2u * vmid, kMmhubCtxEndHiValue)) return phx::Status::NotReady;
     // Invalidate on MMHUB ENG0. ENG16 (0x1A761/0x1A773/0x1A785) belongs to PhxAMDFB zero-copy and must never be
     // touched from here: a VCN invalidation on it would race every display flip.
-    if (!wr(kMmhubInvEng0Sem, 1)) return phx::Status::NotReady;
-    if (!wr(kMmhubInvEng0Req, kMmhubInvReqBase | (1u << vmid))) return phx::Status::NotReady;
+    //
+    // 0x1A751 is a READ-TO-ACQUIRE semaphore: a read returning 1 takes the lock, and a later read returns 0 until
+    // 0 is written -- with NO subsequent read (a read after the release would re-acquire it). `wr()` here would
+    // read the register back and self-deadlock the VCN ring's REG_WAIT(0x1A751, 1, 1). Acquire by polling, and
+    // release with wrRaw() (zero readback) on EVERY path.
     uint32_t last = 0;
-    if (!pollReg(kMmhubInvEng0Ack, 1u << vmid, 1u << vmid, 100000u, &last)) return phx::Status::Timeout;
-    if (!wr(kMmhubInvEng0Sem, 0)) return phx::Status::NotReady;
-    return phx::Status::Ok;
+    if (!pollReg(kMmhubInvEng0Sem, 1u, 1u, 10000u, &last)) {
+        // Possibly left locked before our init (a previous wedged run): release once and retry the acquire.
+        (void)wrRaw(kMmhubInvEng0Sem, 0);
+        if (!pollReg(kMmhubInvEng0Sem, 1u, 1u, 10000u, &last)) return phx::Status::Timeout;
+    }
+    phx::Status rc = phx::Status::Ok;
+    if (!wr(kMmhubInvEng0Req, kMmhubInvReqBase | (1u << vmid))) rc = phx::Status::NotReady;
+    else if (!pollReg(kMmhubInvEng0Ack, 1u << vmid, 1u << vmid, 100000u, &last)) rc = phx::Status::Timeout;
+    // ALWAYS release, including after an ACK timeout or a failed REQ write.
+    (void)wrRaw(kMmhubInvEng0Sem, 0);
+    return rc;
+}
+
+// Linux mmhub_v3_0_1_gart_enable(): the MMHUB-global apertures and L2/TLB controls UEFI leaves at unusable
+// defaults (system aperture 0, IDENT_APERTURE 0, L2 caching off, AGP_BOT 0). Stage 4F verified every offset and
+// verified live that programming them causes no desktop/DCN/zero-copy fault. NEVER touches MMVM_CONTEXT0_*,
+// MMVM_CONTEXT1..4_*, MMVM_INVALIDATE_ENG16_*, MMMC_VM_FB_LOCATION_*, MMMC_VM_FB_OFFSET or 0x1A8DC..0x1A8E0.
+bool PhxBringup::VcnHw::initMmhubOnce() {
+    using namespace phx::vcn;
+    if (!d) return false;
+    if (mmhubInited_) return true;
+    bool ok = true;
+    // 1. AGP aperture (mmhub_v3_0_1_gart_enable order: base, top, bot).
+    if (!wr(kMmhubAgpBase, 0)) ok = false;
+    if (!wr(kMmhubAgpTop, 0)) ok = false;
+    if (!wr(kMmhubAgpBot, 0x00FFFFFFu)) ok = false;
+    // 2. System aperture from the framebuffer MC range (readFbLayout). Without one, leave it alone.
+    if (d->fbMcBase_ && d->fbSize_) {
+        if (!wr(kMmhubSysAperLow, static_cast<uint32_t>(d->fbMcBase_ >> 18))) ok = false;
+        if (!wr(kMmhubSysAperHigh, static_cast<uint32_t>((d->fbMcBase_ + d->fbSize_ - 1ull) >> 18))) ok = false;
+    }
+    // 3. ENG0 invalidation window (full 48-bit range).
+    if (!wr(kMmhubInvEng0RangeLo, 0xFFFFFFFFu)) ok = false;
+    if (!wr(kMmhubInvEng0RangeHi, 0x0000001Fu)) ok = false;
+    // 4. Identity aperture: low/high bounds and the physical offset.
+    if (!wr(kMmhubIdentAperLowLo, 0xFFFFFFFFu)) ok = false;
+    if (!wr(kMmhubIdentAperLowHi, 0x0000000Fu)) ok = false;
+    if (!wr(kMmhubIdentAperHighLo, 0)) ok = false;
+    if (!wr(kMmhubIdentAperHighHi, 0)) ok = false;
+    if (!wr(kMmhubIdentAperPhysLo, 0)) ok = false;
+    if (!wr(kMmhubIdentAperPhysHi, 0)) ok = false;
+    // 5. MX L1 TLB control.
+    if (!wr(kMmhubMxL1TlbCntl, 0x00001859u)) ok = false;
+    // 6. L2 cache controls.
+    if (!wr(kMmhubL2Cntl, 0x00080E01u)) ok = false;
+    if (!wr(kMmhubL2Cntl2, 0x00000003u)) ok = false;
+    // 7. Release the ENG0 semaphore with ZERO readback (0x1A751 is read-to-acquire).
+    if (!wrRaw(kMmhubInvEng0Sem, 0)) ok = false;
+    mmhubInited_ = ok;
+    IOLog("PhxBringup: vcn: mmhub v3_0_1 init %s (fbMc=0x%llx fbSize=0x%llx)\n", ok ? "ok" : "FAILED",
+          static_cast<unsigned long long>(d->fbMcBase_), static_cast<unsigned long long>(d->fbSize_));
+    return ok;
+}
+
+// Called by Device::wait() on a timeout, before recover(). Reads the wedged engine's state and the MMHUB fault
+// registers. Deliberately never reads 0x1A751 (reading it would take the ENG0 lock).
+void PhxBringup::VcnHw::logTimeoutDiag(uint32_t seq) {
+    if (!d) return;
+    using namespace phx::vcn;
+    uint32_t rptr = 0, wptr = 0, status = 0, vcpu = 0, pwr = 0;
+    uint32_t fault = 0, faultLo = 0, faultHi = 0;
+    (void)rd(phx_vcn40::reg1(phx_vcn40::kUvdRbRptr), &rptr);
+    (void)rd(phx_vcn40::reg1(phx_vcn40::kUvdRbWptr), &wptr);
+    (void)rd(phx_vcn40::reg1(phx_vcn40::kUvdStatus), &status);
+    (void)rd(phx_vcn40::reg1(phx_vcn40::kUvdVcpuCntl), &vcpu);
+    (void)rd(phx_vcn40::reg1(0x0002), &pwr);
+    (void)rd(kMmhubFaultStatus, &fault);
+    (void)rd(kMmhubFaultAddrLo, &faultLo);
+    (void)rd(kMmhubFaultAddrHi, &faultHi);
+    IOLog("PhxBringup: vcn: wait timeout seq=%u rptr=%u wptr=%u status=0x%08x vcpu=0x%08x pwr=0x%08x "
+          "mmhub_fault=0x%08x addr=0x%08x%08x\n",
+          seq, rptr, wptr, status, vcpu, pwr, fault, faultHi, faultLo);
 }
 
 phx::Status PhxBringup::VcnHw::programVmid(uint32_t vmid, uint64_t pageTableBase) {
