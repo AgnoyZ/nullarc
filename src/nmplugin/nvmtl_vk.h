@@ -7,6 +7,7 @@
 #pragma once
 #include <stdint.h>
 #include <stddef.h>
+#include "nvmtl_capability_contract.h"
 const char *nvmtl_image_ident(const void *addr, char *out, size_t n);
 typedef struct { void *buf; void *mem; void *map; size_t size; size_t alloc; int placed; void *pool; size_t poff; int imported; int bar1; size_t moff; int sparse, sysmem; int htype; /* its memory type + 1 when known (0 = unknown) */ } nvk_buffer;
 #include "nvmtl_sample_positions.h"
@@ -100,6 +101,9 @@ uint16_t nvmtl_vk_vendor(void);
 void nvmtl_vk_limits(uint32_t *layers, uint32_t *shared_bytes, uint32_t wg[3], uint32_t *wg_inv, uint32_t *sm);
 int nvmtl_vk_tg_reject(const uint32_t l[3], const uint32_t *t, const char *kernel, uint32_t lin);
 void nvmtl_vk_pubcaps(uint32_t *color_samples, uint32_t *depth_samples, uint64_t *max_storage_range, uint64_t *linear_align);
+/* Fills the conservative Metal capability snapshot from the live RADV device.
+ * Returns 0 when it was filled, -1 (and zeroes the snapshot) when Vulkan is down. */
+int nvmtl_vk_capability_snapshot(nvmtl_capability_snapshot *out);
 int  nvmtl_vk_buffer_create(size_t size, int host_visible, nvk_buffer *out);
 enum { NVP_BEGIN, NVP_BUFNEW, NVP_BUFPOOL, NVP_BUFDEL, NVP_HEAP, NVP_SYNCIN, NVP_SYNCOUT, NVP_COPY, NVP_N };
 uint64_t nvmtl_perf_now(void);
@@ -206,6 +210,10 @@ int  nvmtl_vk_submit_begin_at(nvk_cmdbuf *c, nvmtl_inflight *f, const char *who)
 #define nvmtl_vk_submit_wait(c) nvmtl_vk_submit_wait_at((c), __func__)
 #define nvmtl_vk_submit_begin(c, f) nvmtl_vk_submit_begin_at((c), (f), __func__)
 int  nvmtl_vk_submit_finish(nvmtl_inflight *f);
+/* The first backend failure this process saw: the VkResult and the stage that reported it. A command buffer that
+   reaches the disabled backend asks for this cause instead of inventing a new error. Returns 0 when none is
+   recorded yet. */
+int  nvmtl_vk_first_fault(int *vk_result, const char **stage);
 void nvmtl_vk_gsub_nvk_stats(uint64_t *out, unsigned n);
 int nvmtl_vk_pre_open(void);
 int nvmtl_vk_pre_copy(nvk_buffer *src, size_t srcOff, nvk_buffer *dst, size_t dstOff, size_t size);

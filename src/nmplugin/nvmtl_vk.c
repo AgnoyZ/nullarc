@@ -24,6 +24,7 @@
 #include "nvmtl_tex_upload.h"
 #include "nvmtl_upload_ring.h"
 #include "nvmtl_cmd_refusal.h"
+#include "nvmtl_completion.h"
 #include "nvmtl_wave_size.h"
 #include "nvmtl_sampler_state.h"
 #include "nvmtl_spirv_desc.h"
@@ -155,6 +156,7 @@ static PFN_vkGetCalibratedTimestampsEXT pvkGetCalibratedTimestampsEXT;
 static nvmtl_gpu_clock g_gpu_clock;
 static char g_name[256];
 static VkPhysicalDeviceLimits g_lim;
+static int g_feat_bc, g_feat_multiview;   /* textureCompressionBC / Vulkan11 multiview */
 static uint32_t g_sm_count;
 static _Atomic int g_state;
 static _Atomic long g_slow_submit_ms;
@@ -723,8 +725,10 @@ static void nvmtl_set_mesa_cache_version(void)
     if (getenv("MESA_SHADER_CACHE_VERSION")) return;
     char ident[600] = "unknown";
     nvmtl_image_ident((const void *)&nvmtl_set_mesa_cache_version, ident, sizeof ident);
-    char tag[96];
-    snprintf(tag, sizeof tag, "nvmtl-%s-%.16s", NVMTL_CACHE_CONTRACT_VERSION, ident);
+    const char *profile = nvmtl_app_profile_cache_tag();
+    char tag[128];
+    snprintf(tag, sizeof tag, "nvmtl-%s%s%s-%.16s", NVMTL_CACHE_CONTRACT_VERSION,
+             (profile && *profile) ? "-" : "", (profile && *profile) ? profile : "", ident);
     setenv("MESA_SHADER_CACHE_VERSION", tag, 1);
     nvlog("vk: Mesa shader disk cache version %s", tag);
 }
@@ -1117,6 +1121,7 @@ static int nvmtl_vk_initialize(void)
         v11.storageBuffer16BitAccess = q11.storageBuffer16BitAccess;
         v11.uniformAndStorageBuffer16BitAccess = q11.uniformAndStorageBuffer16BitAccess;
         v11.shaderDrawParameters = q11.shaderDrawParameters;  /* [[base_vertex]] / [[base_instance]] (Blender 4.2) */
+        g_feat_multiview = q11.multiview == VK_TRUE;
         g_float16 = q12.shaderFloat16 == VK_TRUE;
         g_vulkan_memory_model = q12.vulkanMemoryModel == VK_TRUE;
         g_vulkan_memory_device_scope = q12.vulkanMemoryModelDeviceScope == VK_TRUE;
@@ -1206,6 +1211,8 @@ static int nvmtl_vk_initialize(void)
         }
     }
     VkPhysicalDeviceFeatures supported; pvkGetPhysicalDeviceFeatures(g_pdev, &supported);
+    g_feat_bc = supported.textureCompressionBC == VK_TRUE;
+    nvlog("vk: caps — textureCompressionBC %d, multiview %d", g_feat_bc, g_feat_multiview);
     if (!supported.shaderInt64) { nvlog("vk: 64-bit shader addresses unavailable"); return -1; }
     VkPhysicalDeviceFeatures enabled = {0}; enabled.shaderInt64 = VK_TRUE;
     enabled.sampleRateShading = supported.sampleRateShading;
@@ -1357,6 +1364,109 @@ void nvmtl_vk_limits(uint32_t *layers, uint32_t *shared_bytes, uint32_t wg[3], u
     if (wg) { wg[0] = up ? g_lim.maxComputeWorkGroupSize[0] : 0; wg[1] = up ? g_lim.maxComputeWorkGroupSize[1] : 0; wg[2] = up ? g_lim.maxComputeWorkGroupSize[2] : 0; }
     if (wg_inv) *wg_inv = up ? g_lim.maxComputeWorkGroupInvocations : 0;
     if (sm) *sm = up ? g_sm_count : 0;
+}
+
+static PFN_vkGetPhysicalDeviceFormatProperties nvmtl_cap_format_props_fn(void)
+{
+    static PFN_vkGetPhysicalDeviceFormatProperties fp;
+    if (!fp && pvkGetInstanceProcAddr && g_inst != VK_NULL_HANDLE)
+        fp = (PFN_vkGetPhysicalDeviceFormatProperties)pvkGetInstanceProcAddr(g_inst, "vkGetPhysicalDeviceFormatProperties");
+    return fp;
+}
+
+static PFN_vkGetPhysicalDeviceImageFormatProperties nvmtl_cap_image_format_fn(void)
+{
+    static PFN_vkGetPhysicalDeviceImageFormatProperties fp;
+    if (!fp && pvkGetInstanceProcAddr && g_inst != VK_NULL_HANDLE)
+        fp = (PFN_vkGetPhysicalDeviceImageFormatProperties)pvkGetInstanceProcAddr(g_inst, "vkGetPhysicalDeviceImageFormatProperties");
+    return fp;
+}
+
+static int nvmtl_cap_format_has(VkFormat fmt, VkFormatFeatureFlags want)
+{
+    PFN_vkGetPhysicalDeviceFormatProperties fp = nvmtl_cap_format_props_fn();
+    if (!fp) return 0;
+    VkFormatProperties props;
+    memset(&props, 0, sizeof props);
+    fp(g_pdev, fmt, &props);
+    return (props.optimalTilingFeatures & want) == want;
+}
+
+/* supports32BitFloatFiltering is about R32Float, RG32Float and RGBA32Float
+ * sampling through a linear filter. RADV reports that as the linear-filter
+ * format feature on optimal tiling; the plugin maps all three formats. */
+static uint32_t nvmtl_cap_probe_float32_linear(void)
+{
+    static const VkFormat fmts[3] = {
+        VK_FORMAT_R32_SFLOAT, VK_FORMAT_R32G32_SFLOAT, VK_FORMAT_R32G32B32A32_SFLOAT
+    };
+    const VkFormatFeatureFlags want =
+        VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+    uint32_t mask = 0;
+    for (unsigned i = 0; i < 3; i++)
+        if (nvmtl_cap_format_has(fmts[i], want)) mask |= 1u << i;
+    return mask;
+}
+
+/* supports32BitMSAA names six 32-bit integer formats for allocation and three
+ * 32-bit float formats for resolve. Mirror the exact create call the plugin
+ * makes (2D, optimal tiling, mutable format, colour attachment + transfer +
+ * sampled) and require every carried MSAA size to be available for each. */
+static uint32_t nvmtl_cap_probe_msaa32(void)
+{
+    static const VkFormat fmts[9] = {
+        VK_FORMAT_R32_SFLOAT,       VK_FORMAT_R32G32_SFLOAT,   VK_FORMAT_R32G32B32A32_SFLOAT,
+        VK_FORMAT_R32_UINT,         VK_FORMAT_R32_SINT,
+        VK_FORMAT_R32G32_UINT,      VK_FORMAT_R32G32_SINT,
+        VK_FORMAT_R32G32B32A32_UINT, VK_FORMAT_R32G32B32A32_SINT,
+    };
+    PFN_vkGetPhysicalDeviceImageFormatProperties gifp = nvmtl_cap_image_format_fn();
+    if (!gifp) return 0;
+    const VkImageUsageFlags usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                    VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    const VkSampleCountFlags carried = VK_SAMPLE_COUNT_2_BIT | VK_SAMPLE_COUNT_4_BIT | VK_SAMPLE_COUNT_8_BIT;
+    uint32_t mask = 0;
+    for (unsigned i = 0; i < 9; i++) {
+        VkImageFormatProperties props;
+        memset(&props, 0, sizeof props);
+        if (gifp(g_pdev, fmts[i], VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, usage,
+                 VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT, &props) != VK_SUCCESS) continue;
+        if ((props.sampleCounts & carried) == carried) mask |= 1u << i;
+    }
+    return mask;
+}
+
+static uint32_t g_cap_float32_linear, g_cap_msaa32;
+static pthread_once_t g_cap_once = PTHREAD_ONCE_INIT;
+static void nvmtl_cap_probe_once(void)
+{
+    g_cap_float32_linear = nvmtl_cap_probe_float32_linear();
+    g_cap_msaa32 = nvmtl_cap_probe_msaa32();
+}
+
+int nvmtl_vk_capability_snapshot(nvmtl_capability_snapshot *out)
+{
+    if (!out) return -1;
+    memset(out, 0, sizeof *out);
+    if (g_state != 1) return -1;
+    out->framebuffer_color_samples =
+        (uint32_t)(g_lim.framebufferColorSampleCounts & g_lim.sampledImageColorSampleCounts);
+    out->framebuffer_depth_samples =
+        (uint32_t)(g_lim.framebufferDepthSampleCounts & g_lim.sampledImageDepthSampleCounts);
+    pthread_once(&g_cap_once, nvmtl_cap_probe_once);
+    out->float32_linear_filter_formats = g_cap_float32_linear;
+    out->msaa32_formats = g_cap_msaa32;
+    out->bc_texture_compression = g_feat_bc ? 1u : 0u;
+    out->multiview = g_feat_multiview ? 1u : 0u;
+    /* setVertexAmplificationCount:viewMappings: is forwarded, not implemented:
+     * the plugin cannot route two amplified views, so it must not claim it. */
+    out->vertex_amplification_carried = 0;
+    static int said;
+    if (!said++)
+        nvlog("caps: samples colour 0x%x depth 0x%x, 32-bit float linear 0x%x, 32-bit MSAA 0x%x, BC %d, multiview %d",
+              out->framebuffer_color_samples, out->framebuffer_depth_samples, g_cap_float32_linear, g_cap_msaa32,
+              g_feat_bc, g_feat_multiview);
+    return 0;
 }
 
 void nvmtl_vk_pubcaps(uint32_t *color_samples, uint32_t *depth_samples, uint64_t *max_storage_range, uint64_t *linear_align) {
@@ -6232,6 +6342,29 @@ static void nvmtl_pre_drop(nvmtl_prologue *p)
 struct nvmtl_inflight { nvk_cmdbuf *c; VkFence fence; nvmtl_prologue pre; uint64_t pt[8]; };
 nvmtl_inflight *nvmtl_vk_inflight_new(void) { return calloc(1, sizeof(nvmtl_inflight)); }
 void nvmtl_vk_inflight_free(nvmtl_inflight *f) { free(f); }
+
+/* The process's first backend failure. RADV reports VK_ERROR_DEVICE_LOST from vkQueueSubmit or vkWaitForFences;
+   once that happens g_state is disabled and every later submit returns -2. Keeping the first VkResult and the
+   stage here lets each command buffer handed that -2 report the real cause instead of a generic refusal. */
+static nvmtl_cb_state g_vk_first_fault;
+static void nvmtl_vk_note_fault(int fault, int vk_result, const char *stage)
+{
+    if (!nvmtl_cb_note_fault(&g_vk_first_fault, fault, vk_result, stage)) return;
+    nvlog("vk: first backend failure retained: %s -> %s (VkResult %d)", stage,
+          nvmtl_vk_result_name(vk_result), vk_result);
+}
+int nvmtl_vk_first_fault(int *vk_result, const char **stage)
+{
+    int recorded;
+    nvmtl_cb_lock(&g_vk_first_fault);
+    recorded = g_vk_first_fault.recorded;
+    if (recorded) {
+        if (vk_result) *vk_result = g_vk_first_fault.vk_result;
+        if (stage) *stage = g_vk_first_fault.detail;
+    }
+    nvmtl_cb_unlock(&g_vk_first_fault);
+    return recorded;
+}
 void nvmtl_vk_gsub_nvk_stats(uint64_t *out, unsigned n)
 {
     static void (*fn)(uint64_t *, unsigned); static int looked;
@@ -6275,7 +6408,15 @@ int nvmtl_vk_submit_begin_at(nvk_cmdbuf *c, nvmtl_inflight *f, const char *who)
     nvmtl_subwho_note(who, 0);
     memset(f, 0, sizeof *f); f->c = c;
     uint64_t *const pt = f->pt;
-    if (g_state != 1 || !c || !c->cb) return -2;
+    if (g_state != 1 || !c || !c->cb) {
+        if (g_state != 1) {
+            if (!nvmtl_cb_recorded(&g_vk_first_fault))
+                nvmtl_vk_note_fault(NVMTL_CB_FAULT_LOST, 0, "backend disabled before command-buffer submission");
+        } else {
+            nvmtl_vk_note_fault(NVMTL_CB_FAULT_SUBMIT, 0, "command buffer is not recordable");
+        }
+        return -2;
+    }
     if (c->encoding_error || nvmtl_counter_flush(c)) { nvmtl_cmd_retire(c); return -1; }
     VkCommandBuffer counter_reset = VK_NULL_HANDLE;
     if (nvmtl_counter_reset_finish(c, &counter_reset)) { nvmtl_cmd_retire(c); return -1; }
@@ -6300,11 +6441,11 @@ int nvmtl_vk_submit_begin_at(nvk_cmdbuf *c, nvmtl_inflight *f, const char *who)
     }
     VkResult result = pvkEndCommandBuffer(c->cb);
     const uint64_t sB = nvmtl_perf_now();
-    if (result != VK_SUCCESS) { nvmtl_cmd_retire(c); return -1; }
+    if (result != VK_SUCCESS) { nvmtl_vk_note_fault(NVMTL_CB_FAULT_SUBMIT, result, "vkEndCommandBuffer"); nvmtl_cmd_retire(c); return -1; }
     VkFenceCreateInfo fci = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO }; VkFence fence;
     result = pvkCreateFence(g_dev, &fci, NULL, &fence);
     const uint64_t sC = nvmtl_perf_now();
-    if (result != VK_SUCCESS) { nvmtl_cmd_retire(c); return -1; }
+    if (result != VK_SUCCESS) { nvmtl_vk_note_fault(NVMTL_CB_FAULT_SUBMIT, result, "vkCreateFence"); nvmtl_cmd_retire(c); return -1; }
     nvmtl_prologue *const pre = &f->pre;
     pthread_mutex_lock(&nvmtl_submit_mutex);
     if (pro && nvmtl_pre_submit_hook) {
@@ -6340,6 +6481,8 @@ int nvmtl_vk_submit_begin_at(nvk_cmdbuf *c, nvmtl_inflight *f, const char *who)
     g_cmd_submitted++;
     if (result != VK_SUCCESS) {
         g_state = -1;
+        nvmtl_vk_note_fault(result == VK_ERROR_DEVICE_LOST ? NVMTL_CB_FAULT_LOST : NVMTL_CB_FAULT_SUBMIT,
+                            (int)result, "vkQueueSubmit");
         nvlog("vk: queue submit -> %d; disabling backend and retaining uncertain in-flight resources", result);
         return -2;
     }
@@ -6369,6 +6512,11 @@ int nvmtl_vk_submit_finish(nvmtl_inflight *f)
         if (g_state != 1) break;
         if (waited_ms >= give_up_ms) {
             nvlog("vk: fence still pending after %ld ms in %s with no error from the device; giving it up as lost", waited_ms, getprogname());
+            {
+                char detail[96];
+                snprintf(detail, sizeof detail, "fence never signalled (waited %ld ms)", waited_ms);
+                nvmtl_vk_note_fault(NVMTL_CB_FAULT_LOST, 0, detail);
+            }
             break;
         }
         if (waited_ms >= budget_ms && waited_ms - said_ms >= budget_ms) {
@@ -6386,12 +6534,19 @@ int nvmtl_vk_submit_finish(nvmtl_inflight *f)
     }
     if (wr != VK_SUCCESS || g_state != 1) {
         g_state = -1;
+        if (wr != VK_SUCCESS && wr != VK_TIMEOUT)
+            nvmtl_vk_note_fault(wr == VK_ERROR_DEVICE_LOST ? NVMTL_CB_FAULT_LOST : NVMTL_CB_FAULT_WAIT,
+                                (int)wr, "vkWaitForFences");
+        else if (!nvmtl_cb_recorded(&g_vk_first_fault))
+            nvmtl_vk_note_fault(NVMTL_CB_FAULT_LOST, 0, wr == VK_TIMEOUT
+                                ? "fence timed out without a device error" : "backend disabled while waiting for a fence");
         nvlog("vk: fence wait -> %d after %ld ms (budget %ld ms); the device is lost, disabling backend without retiring in-flight resources", wr, waited_ms, budget_ms);
         return -2;
     }
     if (c->wseq && c->wseq != NVMTL_WSEQ_BLIND) {
         if (nvmtl_keep_verdict(c->wseq) < 0) {
             g_state = -1;
+            nvmtl_vk_note_fault(NVMTL_CB_FAULT_LOST, 0, "completion witness missing");
             nvlog("vk: completion witness missing; disabling backend and retaining all in-flight resources");
             return -2;
         }
