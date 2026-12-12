@@ -25,6 +25,8 @@
 #include "nvmtl_video_decode_gate.h"
 #include "nvmtl_wave_size.h"
 #include "nvmtl_log_failure.h"
+#include "nvmtl_surf_share.h"   /* selector 23: bind/arm only, opt-in, never a pixel path */
+#include "../uapi/phx_surf_span.h"   /* ONE export/import span rule, shared with the Phase 1 probe */
 #include <sys/sysctl.h>
 #ifndef NVMTL_RELEASE
 #define NVMTL_RELEASE 0
@@ -951,6 +953,39 @@ static void nvmtl_vram_tag_set(IOSurfaceRef surf, NSUInteger plane, uint32_t see
     CFDataRef d = CFDataCreate(NULL, (const UInt8 *)&t, sizeof t); CFStringRef k = nvmtl_vram_tag_key(plane);
     IOSurfaceSetValue(surf, k, d); CFRelease(k); CFRelease(d);
 }
+/* Opt-in selector 23: publish this plane's canonical backing once, with the surface's OWN geometry (the kernel
+ * checks it against the IOSurface and refuses a mismatch). The format is the surface's pixel fourcc, not the
+ * requested view's, because the registry keys one entry per surface. Failure is silent by design: every branch that
+ * calls this has already carried the pixels on the old path. */
+static void nvmtl_surf_share_bind_surface(IOSurfaceRef surf, NVMTLTexture *t)
+{
+    if (!surf) return;
+    const uint32_t sid = (uint32_t)IOSurfaceGetID(surf);
+    /* The canonical Bo must cover the exact host range RADV imports and GemVa-maps (the page-aligned span), not
+     * merely the visible rows: RADV maps the imported buffer at its real render VA, and the kernel refuses a map
+     * that runs past the Bo. `span` is the same value the host import uses below. */
+    const uint64_t row = IOSurfaceGetBytesPerRow(surf);
+    const size_t al = nvmtl_vk_host_import_align();
+    const size_t alloc = IOSurfaceGetAllocSize(surf);
+    uint64_t len = 0;
+    if (phx_surface_export_span(row * IOSurfaceGetHeight(surf), alloc, al, &len) == 0 &&
+        nvmtl_surf_share_bind(sid, 0, nvmtl_surf_share_fourcc(IOSurfaceGetPixelFormat(surf)),
+                              (uint32_t)IOSurfaceGetWidth(surf), (uint32_t)IOSurfaceGetHeight(surf),
+                              (uint32_t)row, len) == 0) {
+        // The registry generation is not exposed to userspace in v1 (the cookie is an opaque token); the
+        // IOSurface's NVMTL VRAM tag increments on every committed write and is the producer's generation
+        // witness. It is never authority: the kernel still re-checks the ticket's writable BO binding and
+        // the backing generation when ARM/COMPOSITE run.
+        if (t && !t->_ssGeneration) t->_ssGeneration = nvmtl_vram_tag_bump(surf, 0, IOSurfaceGetSeed(surf));
+        // Record the epoch whose live binding this backing now holds. A wrapper created directly in the capable
+        // epoch must not be re-imported by the lazy ensure path merely because it never ran an upgrade.
+        if (t) t->_ssBindEpoch = nvmtl_ss_epoch();
+    }
+}
+static int nvmtl_host_import_cb(void *ctx, const void *base, uint64_t span)
+{
+    return nvmtl_vk_buffer_import_host((void *)base, (size_t)span, (nvk_buffer *)ctx);
+}
 static int nvmtl_surface_image_create(NVMTLTexture *t, IOSurfaceRef surf, NSUInteger plane, uint32_t w, uint32_t h,
                                       uint32_t vkf, uint32_t bpp, int a8, int stex)
 {
@@ -965,13 +1000,28 @@ static int nvmtl_surface_image_create(NVMTLTexture *t, IOSurfaceRef surf, NSUInt
         void *base = IOSurfaceGetBaseAddress(surf);
         const size_t row = IOSurfaceGetBytesPerRow(surf), sh = IOSurfaceGetHeight(surf), al = nvmtl_vk_host_import_align();
         // the surface is mapped in whole pages: its allocation rounded up to the import alignment is still its own
-        const size_t alloc = IOSurfaceGetAllocSize(surf), span = al ? (alloc + al - 1) & ~(al - 1) : 0;
-        if (base && al && !((uintptr_t)base & (al - 1)) && alloc && (size_t)w * (bpp ? bpp : 4) <= row
+        const size_t alloc = IOSurfaceGetAllocSize(surf);
+        uint64_t span64 = 0;
+        const int spanOk = phx_surface_export_span(row * sh, alloc, al, &span64);
+        const size_t span = spanOk == 0 ? (size_t)span64 : 0;
+        if (base && al && !((uintptr_t)base & (al - 1)) && alloc && span && (size_t)w * (bpp ? bpp : 4) <= row
             && h <= sh && row % 32 == 0 && row * (h - 1) + (size_t)w * (bpp ? bpp : 4) <= alloc) {
+            /* Export FIRST so the canonical Shared Bo exists, then run the host import through the nomination
+             * sequence: RADV wraps that Bo only when this exact import consumed the nomination, and the grant is
+             * attached to the buffer ONLY when that wrap is reported. A missing symbol, a superseded nomination, a
+             * duplicate view or an ordinary fallback leaves the buffer a Host Bo over the same pages, and the
+             * cached binding is not retired when it dies. */
+            nvmtl_surf_share_bind_surface(surf, t);
+            const uint32_t ssid = (uint32_t)IOSurfaceGetID(surf);
             nvk_buffer hb;
-            if (!nvmtl_vk_buffer_import_host(base, span, &hb)) {
+            nvmtl_ss_grant grant;
+            int owns = 0;
+            int imported = nvmtl_surf_share_import_host(ssid, base, span, nvmtl_host_import_cb, &hb, &grant, &owns);
+            if (!imported) {
+                if (owns) hb.sharedGrant = grant;   /* the successful import really wrapped THIS grant */
                 if (!nvmtl_vk_image_create_buffer_alias(w, h, vkf, bpp, a8, stex, 1, &hb, 0, row, &t->_i)) {
-                    t->_hostBuf = hb; t->_hostOn = YES; t->_surfSeed = IOSurfaceGetSeed(surf); t->_surfSynced = YES;
+                    t->_hostBuf = hb; t->_hostOn = YES;
+                    t->_surfSeed = IOSurfaceGetSeed(surf); t->_surfSynced = YES;
                     static unsigned long long nh; static unsigned said;
                     if (said++ < 8 || ++nh % 2000 == 0)
                         nvlog("surface %u %ux%u pitch %zu -> its own pages (host import, no copies)", (unsigned)IOSurfaceGetID(surf), w, h, row);
@@ -989,6 +1039,7 @@ static int nvmtl_surface_image_create(NVMTLTexture *t, IOSurfaceRef surf, NSUInt
                 if (!nvmtl_vk_image_create_buffer_alias(w, h, vkf, bpp, a8, stex, 1, &vb, 0, row, &t->_i)) {
                     if (copyBuf.buf) nvmtl_vk_buffer_destroy(&copyBuf);
                     t->_vramBuf = vb; t->_vramOn = YES; g_surf_vram++;
+                    nvmtl_surf_share_bind_surface(surf, t);
                     uint32_t seed = IOSurfaceGetSeed(surf);
                     int current = nvmtl_vram_tag_current(surf, 0, seed);
                     if (current) { t->_surfSeed = seed; t->_surfSynced = YES; }
@@ -1021,7 +1072,7 @@ static int nvmtl_surface_image_create(NVMTLTexture *t, IOSurfaceRef surf, NSUInt
     return rc;
 }
 
-static char nvmtl_surface_cache_key, nvmtl_surface_keep_key;
+static char nvmtl_surface_cache_key, nvmtl_surface_keep_key, nvmtl_surface_epoch_key;
 // A surface's backing (a private image, or the surface's own pages imported for the GPU) lives as long as the application
 // keeps the surface, not just as long as one of its wrappers: CoreImage makes a new MTLTexture for every pass over a
 // pooled IOSurface and lets the previous one go first, and with only the weak cache entry the next pass would get a fresh
@@ -1030,6 +1081,25 @@ static char nvmtl_surface_cache_key, nvmtl_surface_keep_key;
 // frame, a sixth of WindowServer's frame time, 2026-10-21). The backing holds the surface, so its ID cannot be reused
 // while the entry stands; entries whose surface only the backing still holds are dropped at the next insert.
 // Called under @synchronized(device).
+// Cached backings belong to one registration epoch. A surface imported while the share gate was still off has no
+// selector-23 binding and keeps _ssGeneration == 0, and nvmtl_surface_image_create never runs for it again while
+// its cache entry stands, so the first capable epoch would go on reusing a backing that can never publish. Retire
+// every cached entry once per nvmtl_ss_epoch() change: the next wrapper re-imports and re-binds the surface in the
+// new lifetime, seeding _ssGeneration. Called under @synchronized(device).
+static void nvmtl_surface_cache_epoch_sync(id dev, NSMapTable *cache) {
+    NSNumber *seen = objc_getAssociatedObject(dev, &nvmtl_surface_epoch_key);
+    const uint64_t epoch = nvmtl_ss_epoch();
+    if (seen && seen.unsignedLongLongValue == epoch) return;
+    if (seen) {
+        NSMutableDictionary *keep = objc_getAssociatedObject(dev, &nvmtl_surface_keep_key);
+        [keep removeAllObjects];                       // wrappers still alive keep their own references
+        NSArray *keys = [[cache keyEnumerator] allObjects];
+        for (id k in keys) [cache removeObjectForKey:k];
+        nvlog("surface backing cache: registration epoch %llu -> %llu, retired %lu backing(s)",
+              (unsigned long long)seen.unsignedLongLongValue, (unsigned long long)epoch, (unsigned long)keys.count);
+    }
+    objc_setAssociatedObject(dev, &nvmtl_surface_epoch_key, @(epoch), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
 static void nvmtl_surface_keep(id dev, NSString *key, NVMTLTexture *t) {
     NSMutableDictionary *keep = objc_getAssociatedObject(dev, &nvmtl_surface_keep_key);
     if (!keep) { keep = [NSMutableDictionary new]; objc_setAssociatedObject(dev, &nvmtl_surface_keep_key, keep, OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
@@ -1038,6 +1108,170 @@ static void nvmtl_surface_keep(id dev, NSString *key, NVMTLTexture *t) {
         if (!b->_surf || CFGetRetainCount(b->_surf) <= 1) [keep removeObjectForKey:k];
     }
     keep[key] = t;
+}
+
+/* ---- lazy epoch-change backing upgrade (long-lived wrappers) ----
+ * WindowServer's display swapchain surfaces are imported at boot, before debug.phx_surfshare opens, and
+ * WindowServer keeps strong references to those NVMTLTexture wrappers forever: nvmtlNewSurfaceTexture never runs
+ * for them again, so the epoch cache retirement alone never re-binds them and they stay pre-grant
+ * (_ssGeneration == 0) permanently — every part then reports no-share-target. Instead of waiting for a new
+ * wrapper, the root backing is upgraded IN PLACE, once per registration epoch, on the first use of the old
+ * wrapper: nvmtl_surface_image_create's host-import path re-run against the same IOSurface, with the previous
+ * image kept alive in _retiredBackings until the root dies so in-flight command buffers that retained the
+ * wrapper keep valid handles. Views rebuild against the new image the same way, through their _viewGen marker. */
+static int nvmtl_host_import_cb(void *ctx, const void *base, uint64_t span);
+// Rebuild one view's cached handles against the root's CURRENT image (called under @synchronized(view), with the
+// root's generation already read). `gen` is the root's _iGen the new handles must be tagged with. Retires the old
+// handles; the root's own identity view is image-owned and is not rebuilt. The view's descriptor fields
+// (_fmt/_baseLevel/_mips/_baseSlice/_viewSlices/_viewType/_swz) carry everything nvmtlViewWithFormat created the
+// handles from.
+static void nvmtl_surface_view_resync_locked(NVMTLTexture *t, nvk_image *img, uint64_t gen) {
+    if (!t || t->_parent) return;
+    void *ownView = NULL, *swzView = NULL;
+    uint32_t vkf = 0, bpp = 0; int a8 = 0;
+    if (nvmtl_pixfmt_public(t->_fmt, &vkf, &bpp, &a8)) return;
+    if (t->_ownView &&
+        nvmtl_vk_image_view_create_range(img, vkf, a8, t->_baseLevel, t->_mips, t->_baseSlice, t->_viewSlices,
+                                         t->_viewType, &ownView)) {
+        nvlog("surface backing upgrade: view rebuild FAILED (ownView) — the view keeps its old handles");
+        return;
+    }
+    if (t->_hasSwz && t->_swzView) {
+        const uint8_t s4[4] = { (uint8_t)t->_swz.red, (uint8_t)t->_swz.green, (uint8_t)t->_swz.blue, (uint8_t)t->_swz.alpha };
+        if (nvmtl_vk_image_view_create_range_swz(img, vkf, a8, t->_baseLevel, t->_mips, t->_baseSlice,
+                                                 t->_viewSlices, t->_viewType, s4, &swzView)) {
+            swzView = NULL;   // sampling keeps the identity mapping, as nvmtl_texture_desc_swizzle does
+        }
+    }
+    NVMTLRetiredBacking *old = [NVMTLRetiredBacking new];
+    old->_view = t->_ownView; old->_swzView = t->_swzView;
+    if (t->_retiredBackings) [t->_retiredBackings addObject:old];
+    t->_ownView = ownView;
+    t->_swzView = swzView;
+    t->_viewGen = gen;
+}
+static void nvmtl_surface_upgrade_root_locked(NVMTLTexture *r) {
+    IOSurfaceRef surf = r->_surf;
+    const uint32_t vkf = r->_i.fmt, bpp = r->_i.bpp;
+    const int a8 = 0;   // an A8 surface never takes the host-import path (nvmtl_surface_image_create guards bpp)
+    const uint32_t w = r->_i.w, h = r->_i.h;
+    const void *base = IOSurfaceGetBaseAddress(surf);
+    const size_t row = IOSurfaceGetBytesPerRow(surf), sh = IOSurfaceGetHeight(surf), al = nvmtl_vk_host_import_align();
+    const size_t alloc = IOSurfaceGetAllocSize(surf);
+    uint64_t span64 = 0;
+    const int spanOk = phx_surface_export_span(row * sh, alloc, al, &span64);
+    const size_t span = spanOk == 0 ? (size_t)span64 : 0;
+    if (!base || !al || ((uintptr_t)base & (al - 1)) || !alloc || !span
+        || (size_t)w * (bpp ? bpp : 4) > row || h > sh || row % 32 || row * (h - 1) + (size_t)w * (bpp ? bpp : 4) > alloc)
+        return;   // the same guards nvmtl_surface_image_create applies; the old backing keeps carrying the pixels
+    nvmtl_surf_share_bind_surface(surf, r);
+    if (r->_ssGeneration == 0) return;   // the bind never landed (gate moved again, refusal, wrong format): stop cleanly
+    const uint32_t ssid = (uint32_t)IOSurfaceGetID(surf);
+    nvk_buffer hb;
+    nvmtl_ss_grant grant;
+    int owns = 0;
+    const int imported = nvmtl_surf_share_import_host(ssid, base, span, nvmtl_host_import_cb, &hb, &grant, &owns);
+    nvk_image newImg;
+    int aliasOk = 0;
+    // ONLY a grant-carrying import (the successful import really wrapped THIS grant) may become the backing: a
+    // plain Host Bo wrapped nothing and would break the one-canonical-grant contract.
+    if (imported == 0 && owns) {
+        hb.sharedGrant = grant;
+        aliasOk = nvmtl_vk_image_create_buffer_alias(w, h, vkf, bpp, a8, r->_stex, 1, &hb, 0, row, &newImg) == 0;
+    } else if (imported == 0) {
+        memset(&hb, 0, sizeof hb);   // the unowned import's plain Host Bo is dropped (its grant, if any, with it)
+    } else {
+        memset(&hb, 0, sizeof hb);   // a failed import owns nothing: never destroy a buffer it did not fill
+    }
+    if (imported == 0 && owns && aliasOk) {
+        NVMTLRetiredBacking *old = [NVMTLRetiredBacking new];
+        old->_img = r->_i; old->_buf = r->_hostBuf;
+        if (!r->_retiredBackings) r->_retiredBackings = [NSMutableArray new];
+        [r->_retiredBackings addObject:old];   // freed only when the root itself dies: zero UAF for in-flight CBs
+        r->_i = newImg; r->_hostBuf = hb; r->_hostOn = YES; r->_iGen++;
+        r->_surfSeed = IOSurfaceGetSeed(surf); r->_surfSynced = YES;
+        // Views built against the old image resync lazily through their _viewGen marker (nvview/nvsampleview);
+        // no child list is kept, so nothing here can race a concurrent view creation.
+        // Re-register the upgraded root in the device caches, so the next newTextureWithDescriptor hits it
+        // instead of creating a competing wrapper that would fight for the same sharedGrant.
+        id dev = r->_surfCacheDev; NSMapTable *cache = r->_surfCache;
+        if (dev && cache && r->_surfKey) {
+            @synchronized (dev) {
+                if ([cache objectForKey:r->_surfKey]) [cache setObject:r forKey:r->_surfKey];
+                NSMutableDictionary *keep = objc_getAssociatedObject(dev, &nvmtl_surface_keep_key);
+                if (keep && keep[r->_surfKey]) keep[r->_surfKey] = r;
+            }
+        }
+        static unsigned long long nu; static unsigned said;
+        if (said++ < 8 || ++nu % 500 == 0)
+            nvlog("surface backing upgrade: surface %u (%ux%u) epoch %llu -> gen=%u (retired backing kept until the wrapper dies)",
+                  (unsigned)ssid, w, h, (unsigned long long)r->_ssBindEpoch, r->_ssGeneration);
+        return;
+    }
+    // No upgrade: keep the original backing exactly as it was. A buffer the import DID create (the alias failed)
+    // goes away; the grant is retired with it (nvmtl_vk_buffer_destroy), so a later attempt can re-export cleanly.
+    if (imported != 0 || !owns) {
+        memset(&hb, 0, sizeof hb);   // a failed or unowned import owns nothing to destroy
+    }
+    if (!aliasOk) {
+        if (hb.buf) nvmtl_vk_buffer_destroy(&hb);
+        r->_ssGeneration = 0;   // the bind's tag promised an upgrade that never happened: roll it back
+    }
+}
+/* 1 only when this root's host buffer still holds the LIVE selector-23 grant of the current registration.
+ * nvmtl_surf_share_grant() already requires the current connection and epoch; requiring the exact bo/connection/
+ * epoch the buffer wrapped as well means a binding retired and re-exported under a new handle is not mistaken for
+ * this backing's grant. A plain Host Bo (no shared grant) is never "live" and must be allowed to upgrade. */
+static int nvmtl_surface_grant_live(NVMTLTexture *r) {
+    if (!r || !r->_surf || !r->_hostBuf.sharedGrant.bo) return 0;
+    nvmtl_ss_grant live;
+    if (nvmtl_surf_share_grant((uint32_t)IOSurfaceGetID(r->_surf), &live) != 0) return 0;
+    return live.bo == r->_hostBuf.sharedGrant.bo &&
+           live.connection == r->_hostBuf.sharedGrant.connection &&
+           live.epoch == r->_hostBuf.sharedGrant.epoch;
+}
+void nvmtl_surface_ensure_shared(NVMTLTexture *t) {
+    if (!t || t->_parent) return;
+    NVMTLTexture *r = t->_viewParent ?: t;
+    const uint64_t curEpoch = nvmtl_ss_epoch();
+    if (curEpoch == 0 || !r->_surf || !r->_hostOn || r->_plane != 0) return;
+    /* Fast path: upgraded in THIS epoch AND the grant it wrapped is still the live binding. Only a view whose
+     * handles predate the root's current image needs work. A generation from an earlier epoch, or one whose
+     * binding was retired underneath a long-lived wrapper, must NOT short-circuit the upgrade: publishing it asks
+     * the kernel to ARM a backing this registration no longer holds (publish-refused with op=arm=op=export=0
+     * forever). */
+    if (r->_ssGeneration && r->_ssBindEpoch == curEpoch && nvmtl_surface_grant_live(r)) {
+        if (t != r && __atomic_load_n(&r->_iGen, __ATOMIC_ACQUIRE) != t->_viewGen) {
+            @synchronized (t) {   // the root moved to a new image: rebuild this view's handles once
+                if (r->_iGen != t->_viewGen) nvmtl_surface_view_resync_locked(t, &r->_i, r->_iGen);
+            }
+        }
+        return;
+    }
+    /* A failed attempt already consumed this epoch's one retry: never spin re-importing a refused backing. */
+    if (r->_ssAttemptEpoch == curEpoch) return;
+    @synchronized (r) {   // double-check under the monitor: the upgrade and a concurrent use cannot interleave
+        const uint64_t ep = nvmtl_ss_epoch();
+        if (ep == 0 || r->_ssAttemptEpoch == ep) return;
+        if (r->_ssGeneration && r->_ssBindEpoch == ep && nvmtl_surface_grant_live(r)) return;
+        /* A shut gate or an unmapped surface is not a failed upgrade: leave this epoch's attempt open so a later
+         * call (once the gate opens) can still bind. */
+        if (!nvmtl_surf_share_on()) return;
+        if (!IOSurfaceGetBaseAddress(r->_surf)) return;
+        const uint64_t prevEpoch = r->_ssBindEpoch;
+        r->_ssAttemptEpoch = ep;   // one attempt per epoch, recorded before it runs
+        nvmtl_surface_upgrade_root_locked(r);
+        if (r->_ssGeneration && nvmtl_surface_grant_live(r)) {
+            r->_ssBindEpoch = ep;    // this epoch now owns the live binding (the upgrade also bumped _iGen)
+            r->_ssAttemptEpoch = 0;  // success: no failure stands for this epoch
+        } else {
+            /* bind/import/alias failed: clear the stale generation so NVMTLEventSync reports no-share-target
+             * instead of handing a target this registration cannot ARM to the publisher. The old backing is kept
+             * exactly as it was. */
+            r->_ssGeneration = 0;
+            r->_ssBindEpoch = prevEpoch;   // last SUCCESSFUL bind epoch stays distinct from the failed attempt
+        }
+    }
 }
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d iosurface:(IOSurfaceRef)surf plane:(NSUInteger)plane {
     @synchronized(self) {
@@ -1093,6 +1327,7 @@ static void nvmtl_surface_keep(id dev, NSString *key, NVMTLTexture *t) {
         for (NSString *k in cache) if (![cache objectForKey:k]) [dead addObject:k];
         for (NSString *k in dead) [cache removeObjectForKey:k];
     }
+    if (surf) nvmtl_surface_cache_epoch_sync(self, cache);
     NVMTLTexture *backing = key ? [cache objectForKey:key] : nil;
     // Failed BAR imports use a private image. Repeated wrappers of the same
     // surface must share that image, just as successful family imports do,
@@ -1103,6 +1338,12 @@ static void nvmtl_surface_keep(id dev, NSString *key, NVMTLTexture *t) {
         if (alias) {
             alias->_viewParent = nil; alias->_usage = d.usage; alias->_ropt = t->_ropt; alias->_fbo = t->_fbo; alias->_drawable = t->_drawable;
             nvmtl_texture_desc_swizzle(alias, d);
+            // The alias views the root's image through cached handles: it must start in sync with the root's
+            // current image generation, and it shares the root's upgrade cache coordinates so a later in-place
+            // upgrade re-registers the same cached entry the next wrapper will find.
+            alias->_viewGen = backing->_iGen;
+            alias->_surfCacheDev = self; alias->_surfCache = cache; alias->_surfKey = key;
+            nvmtl_surface_ensure_shared(alias);
             return alias;
         }
     }
@@ -1115,6 +1356,9 @@ static void nvmtl_surface_keep(id dev, NSString *key, NVMTLTexture *t) {
     t->_stex = t->_i.storage != 0;
     t->_usage = d.usage;
     nvmtl_texture_desc_swizzle(t, d);
+    // Remember where this wrapper is cached, so nvmtl_surface_ensure_shared can re-register an upgraded root
+    // (weak references: the cache and the device keep their own lifetime; _surfKey is the wrapper's own copy).
+    t->_surfCacheDev = self; t->_surfCache = cache; t->_surfKey = key;
     if (key && !t->_vramOn) [cache setObject:t forKey:key];   // host-backed ones too: one image per surface
     if (key && !t->_vramOn) nvmtl_surface_keep(self, key, t);
     nvlog("newTextureWithDescriptor:iosurface:%p plane:%lu -> %p (%zux%zu fmt %lu)",
