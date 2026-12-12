@@ -29,6 +29,38 @@ static void testVmFlush() {
     CHECK(kMmhubInvEng0Ack != kMmhubInvEng16Ack);
     CHECK_EQ(kMaxSubmissionDwords, 161u);
 
+    // Linux mmhub_v3_0_1_setup_vmid_config's CNTL value: protection-fault reporting on, DEPTH=3.
+    CHECK_EQ(kMmhubCtxCntlValue, 0x01FFFE07u);
+
+    // Linux mmhub_v3_0_1_gart_enable() registers, verified against mmhub_3_0_1_offset.h (segment 1 = 0x1A000).
+    CHECK_EQ(kMmhubL2Cntl, 0x1A700u);
+    CHECK_EQ(kMmhubL2Cntl2, 0x1A701u);
+    CHECK_EQ(kMmhubFaultStatus, 0x1A70Cu);
+    CHECK_EQ(kMmhubFaultAddrLo, 0x1A70Du);
+    CHECK_EQ(kMmhubFaultAddrHi, 0x1A70Eu);
+    CHECK_EQ(kMmhubIdentAperLowLo, 0x1A712u);
+    CHECK_EQ(kMmhubIdentAperLowHi, 0x1A713u);
+    CHECK_EQ(kMmhubIdentAperHighLo, 0x1A714u);
+    CHECK_EQ(kMmhubIdentAperHighHi, 0x1A715u);
+    CHECK_EQ(kMmhubIdentAperPhysLo, 0x1A716u);
+    CHECK_EQ(kMmhubIdentAperPhysHi, 0x1A717u);
+    CHECK_EQ(kMmhubInvEng0RangeLo, 0x1A787u);
+    CHECK_EQ(kMmhubInvEng0RangeHi, 0x1A788u);
+    CHECK_EQ(kMmhubAgpTop, 0x1A8EEu);
+    CHECK_EQ(kMmhubAgpBot, 0x1A8EFu);
+    CHECK_EQ(kMmhubAgpBase, 0x1A8F0u);
+    CHECK_EQ(kMmhubSysAperLow, 0x1A8F1u);
+    CHECK_EQ(kMmhubSysAperHigh, 0x1A8F2u);
+    CHECK_EQ(kMmhubMxL1TlbCntl, 0x1A8F3u);
+    // The global-init set must never overlap the display/GMC-owned 0x1A8DC..0x1A8E0 window or an ENG16 register.
+    const uint32_t initRegs[] = {kMmhubL2Cntl, kMmhubL2Cntl2, kMmhubFaultStatus, kMmhubIdentAperLowLo,
+                                 kMmhubInvEng0RangeLo, kMmhubAgpTop, kMmhubAgpBot, kMmhubAgpBase, kMmhubSysAperLow,
+                                 kMmhubSysAperHigh, kMmhubMxL1TlbCntl};
+    for (uint32_t reg : initRegs) {
+        CHECK(!(reg >= 0x1A8DCu && reg <= 0x1A8E0u));
+        CHECK(reg != kMmhubInvEng16Sem && reg != kMmhubInvEng16Req && reg != kMmhubInvEng16Ack);
+    }
+
     uint32_t out[kVmFlushDwords];
     uint32_t n = 0;
     CHECK(encodeVmFlush(out, kVmFlushDwords, 9, kPtBase, &n));

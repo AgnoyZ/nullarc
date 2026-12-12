@@ -725,6 +725,8 @@ Status Device::wait(uint32_t connId, const phxn_vcn_wait_in &in, bool awake, phx
     }
     __atomic_add_fetch(&errors_, 1, __ATOMIC_RELAXED);
     phx_os_mutex_unlock(lock_);
+    // Capture the wedged engine state BEFORE recover() power-cycles the block and destroys the evidence.
+    backend_->logTimeoutDiag(static_cast<uint32_t>(in.fence_seq));
     recover();
     if (out) {
         out->state = 2;

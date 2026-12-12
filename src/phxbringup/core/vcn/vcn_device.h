@@ -56,6 +56,10 @@ public:
     virtual Status programVmid(uint32_t vmid, uint64_t pageTableBase) = 0;
     // The newest FENCE value the engine wrote to the kernel fence page (0 when none). Never sleeps.
     virtual uint32_t fenceValue() = 0;
+    // Diagnostic hook: the Device calls this with the sequence that timed out, immediately BEFORE recover(),
+    // so the backend can log the engine's post-wedge state (RPTR/WPTR/STATUS/VCPU_CNTL/POWER_STATUS and the
+    // MMHUB protection-fault registers). Default is a no-op; it must never touch the ENG0 semaphore. Never sleeps.
+    virtual void logTimeoutDiag(uint32_t seq) { (void)seq; }
 };
 
 // What the shell supplies for one context: the client's GPUVM identity.

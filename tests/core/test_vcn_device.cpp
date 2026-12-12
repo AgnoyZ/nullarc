@@ -47,6 +47,7 @@ struct FakeBackend final : public vcn::Backend {
     uint32_t rptr = 0;
     std::atomic<uint32_t> kicks{0};
     uint32_t powerUps = 0, powerDowns = 0, programs = 0;
+    uint32_t diagCalls = 0, lastDiagSeq = 0;
     uint32_t lastVmid = 0;
     uint64_t lastPt = 0;
     uint64_t bootWptr = 0;   // VcnHw's post-boot ringtest leaves the engine at RPTR = WPTR = 64
@@ -92,6 +93,11 @@ struct FakeBackend final : public vcn::Backend {
     }
     uint32_t fenceValue() override { return fence.load(std::memory_order_acquire); }
     uint64_t initialWptr() const override { return bootWptr; }
+    // The Device must call this with the timed-out sequence BEFORE recover() destroys the evidence.
+    void logTimeoutDiag(uint32_t seq) override {
+        diagCalls++;
+        lastDiagSeq = seq;
+    }
 };
 
 phxn_vcn_ctx_in mkCtx(uint32_t flags = PHXN_VCN_F_GPUVM, uint32_t op = PHXN_VCN_OP_CREATE) {
@@ -334,6 +340,8 @@ static void testInflightAndRecovery() {
     phxn_vcn_wait_out wo{};
     CHECK(d.dev.wait(1, wi, true, &wo) == Status::Timeout);
     CHECK_EQ(wo.state, 2u);
+    CHECK_EQ(d.be.diagCalls, 1u);       // the timeout diagnosis ran once, before recovery
+    CHECK_EQ(d.be.lastDiagSeq, 1u);
     CHECK_EQ(d.dev.resets(), 1u);
     CHECK_EQ(d.be.powerDowns, 1u);
     CHECK_EQ(d.be.powerUps, 2u);   // create + the one recovery
@@ -349,6 +357,8 @@ static void testInflightAndRecovery() {
     CHECK(d.dev.submit(1, mkSubmit(h2), true, true, &so) == Status::Ok);
     wi.fence_seq = so.fence_seq;
     CHECK(d.dev.wait(1, wi, true, &wo) == Status::Timeout);
+    CHECK_EQ(d.be.diagCalls, 2u);
+    CHECK_EQ(d.be.lastDiagSeq, wi.fence_seq);
     CHECK_EQ(d.dev.resets(), 2u);
 }
 
