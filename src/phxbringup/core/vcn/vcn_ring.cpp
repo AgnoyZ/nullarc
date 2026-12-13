@@ -106,7 +106,8 @@ bool placeDecodeSubmissionMc(uint32_t *ring, uint32_t ringDwords, uint64_t wptrD
                              uint32_t fenceSeq, RingPlacement *out) {
     if (!ring || !out) return false;
     if (ringDwords < 256u || (ringDwords & (ringDwords - 1u)) != 0) return false;
-    // A coherent submission runs under a programmed client VMID 8..15 whose identity table maps the arena VA==MC.
+    // A coherent submission runs under a programmed client VMID 8..15 whose coherent table maps the MC VA to the
+    // frame-buffer PA.
     // vmid 0 has no MMHUB context on the v2 shell (Stage 8A), so it is refused rather than silently stalling.
     if (clientVmid < kClientVmidFirst || clientVmid > kClientVmidLast) return false;
     if (ibDwords == 0 || ibDwords > PHXN_VCN_MAX_IB_DW) return false;
@@ -117,7 +118,7 @@ bool placeDecodeSubmissionMc(uint32_t *ring, uint32_t ringDwords, uint64_t wptrD
     if (wptrDw < rptrDw) return false;
 
     // Body: INDIRECT_BUFFER(clientVmid, ibMcAddr) + FENCE(fenceMcAddr, seq) + TRAP + END, padded to the ring's
-    // 64-dword alignment. No VM-flush prefix: the coherent identity table is device-global and stable, and submit()
+    // 64-dword alignment. No VM-flush prefix: the coherent page table is device-global and stable, and submit()
     // re-programs the VMID whenever its cached base differs, so this operand names a context the driver owns.
     constexpr uint32_t kMcBodyBase = 5u + phx_vcn::kUnifiedControlDwords;   // 11
     static_assert(kMcBodyBase == 11u, "coherent-MC body is one IB + fence/trap/end");

@@ -12,9 +12,11 @@ namespace {
 constexpr uint64_t kVaMask = (1ull << 48) - 1;
 
 bool spanOk(const CoherentPageTable::Span &s) {
-    if (!s.bytes || (s.va & (CoherentPageTable::kPageBytes - 1)) || (s.bytes & (CoherentPageTable::kPageBytes - 1)))
+    if (!s.bytes || (s.va & (CoherentPageTable::kPageBytes - 1)) ||
+        (s.phys & (CoherentPageTable::kPageBytes - 1)) || (s.bytes & (CoherentPageTable::kPageBytes - 1)))
         return false;
-    return s.va <= kVaMask && s.bytes - 1 <= kVaMask - s.va;   // inside 48 bits, no wrap
+    if (s.va > kVaMask || s.bytes - 1 > kVaMask - s.va) return false;       // VA inside 48 bits, no wrap
+    return s.phys <= kVaMask && s.bytes - 1 <= kVaMask - s.phys;           // PA inside 48 bits, no wrap
 }
 } // namespace
 
@@ -68,8 +70,10 @@ bool CoherentPageTable::ensureTable(uint32_t index) {
 }
 
 // Walks to `va`'s leaf, taking a fresh table out of the budget for every absent directory. The directory entry and
-// its line are flushed before the GPU can ever see it (a stale PDE is the live 6CDF4F65 RC1 failure mode).
-Status CoherentPageTable::walkAlloc(uint64_t va) {
+// its line are flushed before the GPU can ever see it (a stale PDE is the live 6CDF4F65 RC1 failure mode). The leaf's
+// address field is `phys` -- the frame-buffer physical page -- not `va`: the VCN names the buffer by MC address
+// (0x80_0C60_0000) but the walk must resolve to real RAM (0x78_0C60_0000), exactly as PhxUmaPool's encoder writes it.
+Status CoherentPageTable::walkAlloc(uint64_t va, uint64_t phys) {
     uint64_t *t = tableKva(0);
     if (!t) return Status::NoMemory;
     for (int shift = phx::vm::kTopShift; shift >= 21; shift -= 9) {
@@ -88,7 +92,7 @@ Status CoherentPageTable::walkAlloc(uint64_t va) {
         if (!t) return Status::NoMemory;
     }
     uint64_t *leaf = t + ((va >> 12) & 511);
-    *leaf = phx::vm::encode(va, phx::vm::kLocalRw);   // VA == PA: the arena's MC address is the physical address
+    *leaf = phx::vm::encode(phys, phx::vm::kLocalRw);   // leaf address field = frame-buffer PA, NOT the MC VA
     return Status::Ok;
 }
 
@@ -107,7 +111,7 @@ Status CoherentPageTable::build(phx_os_ctx *os, const Span *spans, uint32_t n) {
     for (uint32_t i = 0; i < n; i++) {
         const uint64_t end = spans[i].va + spans[i].bytes;
         for (uint64_t p = spans[i].va; p < end; p += kPageBytes) {
-            const Status s = walkAlloc(p);
+            const Status s = walkAlloc(p, spans[i].phys + (p - spans[i].va));
             if (s != Status::Ok) {
                 destroy();
                 return s;

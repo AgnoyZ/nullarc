@@ -209,8 +209,8 @@ void Device::reprogramLive() {
     for (uint32_t i = 0; i < kMaxCtx && n < sizeof(list) / sizeof(list[0]); i++) {
         if (!ctx_[i].used) continue;
         // Both modes run under a programmed VMID 8..15: a GPUVM context points at its Space root, a coherent-MC
-        // context at the shared kernel identity table (which maps its arena VA == MC). Either way the MMHUB
-        // context must be re-programmed after a power cycle.
+        // context at the shared kernel coherent table (which maps its arena MC VA to the frame-buffer PA). Either
+        // way the MMHUB context must be re-programmed after a power cycle.
         bool dup = false;
         for (uint32_t j = 0; j < n; j++)
             if (list[j].vmid == ctx_[i].vmid) dup = true;
@@ -464,13 +464,13 @@ Status Device::create(uint32_t connId, const phxn_vcn_ctx_in &in, const CtxInfo 
     // therefore share a VMID, which is safe because a GPUVM submission re-emits the VM-flush prefix (base |3 +
     // ENG0 invalidation) immediately before its IB, and every create/submit reprograms the out-of-band context
     // whenever the cached base differs. A coherent-MC context uses the same VMIDs 8..15 but points at the shared
-    // kernel identity table, so its pageTableBase is the backend's coherent root, not a client Space.
+    // kernel coherent table, so its pageTableBase is the backend's coherent root, not a client Space.
     const uint32_t vmid = info.vmid ? info.vmid : kClientVmidFirst + (slot & 7u);
     // Allocate the coherent-MC arena while the slot is reserved. Backend::arenaAlloc is pure bookkeeping (a
     // free-list walk); it never sleeps, so holding lock_ is legal. A failure releases the slot and nothing else.
     uint32_t arenaId = 0;
     uint64_t arenaMcBase = 0, arenaMcBytes = 0;
-    // The coherent identity page table is built before the first create (the backend's kernelRing() builds it off
+    // The coherent page table is built before the first create (the backend's kernelRing() builds it off
     // the Device lock). Refuse the create if it is missing rather than stage an IB into an unprogrammed VMID.
     uint64_t coherentRoot = 0;
     if (coherent) {
@@ -669,7 +669,7 @@ Status Device::submit(uint32_t connId, const phxn_vcn_submit_in &in, bool covere
     // check and program run under lock_ (the ACK poll's 100 us delay is under the OS under-lock cap), so two
     // contexts that share a VMID (slot & 7) can never program it concurrently. A GPUVM submission then emits the
     // same base |3 and ENG0 invalidation in the ring prefix immediately before the IB; a coherent-MC submission
-    // relies on this in-lock program only, because its identity table is device-global and never changes.
+    // relies on this in-lock program only, because its coherent table is device-global and never changes.
     if (mmhubStaleLocked(c->vmid, c->pageTableBase)) {
         const Status pv = backend_->programVmid(c->vmid, c->pageTableBase);
         if (pv != Status::Ok) {
@@ -712,7 +712,8 @@ Status Device::submit(uint32_t connId, const phxn_vcn_submit_in &in, bool covere
     bool placed;
     if (c->coherentMc) {
         // Coherent all-MC: the IB's MC address under the context's programmed VMID 8..15, and NO VM-flush prefix --
-        // the kernel identity table maps VA == MC and submit() has just ensured the VMID points at it.
+        // the kernel coherent table maps the MC VA to the frame-buffer PA and submit() has just ensured the VMID
+        // points at it.
         placed = placeDecodeSubmissionMc(ringKva_, ringDwords_, ringWptr_, rptr, c->vmid, in.ib_va, in.ib_dwords,
                                          fenceGpuVa_, seq, &p);
     } else {
