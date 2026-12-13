@@ -10,6 +10,7 @@
 #include "PhxNativeClient.h"
 #include "../amd/phx_vcn40.h"
 #include "../core/vcn/vcn_ring.h"
+#include "../core/vcn/vcn_arena.h"
 
 #include <pexpert/pexpert.h>
 #include <kern/clock.h>
@@ -1577,7 +1578,6 @@ IOReturn PhxBringup::callPlatformFunction(const OSSymbol *fn, bool wait, void *p
 namespace {
 constexpr uint64_t kVcnWindowsOff      = 0x0C400000ull;   // 4 MiB above the 4 GiB carve-out's TMR
 constexpr uint64_t kVcnFencePageBytes  = 4096ull;
-constexpr uint64_t kVcnArenaAlign      = 2ull * 1024ull * 1024ull;   // coherent-MC pool starts 2 MiB-aligned
 constexpr uint32_t kVcnDpgSramSlot     = 0x980000u;       // inside fw_buf, above the VCN firmware image slot
 constexpr uint32_t kVcnPgfsmAllTilesOn = 0x15155555u;
 constexpr uint32_t kVcnPgfsmMask       = 0x3F3FFFFFu;
@@ -1611,6 +1611,27 @@ void PhxBringup::publishVcnProps() {
     setProperty("phx-vcn-decodes", static_cast<unsigned long long>(vcn_.decodes()), 64);
     setProperty("phx-vcn-power", static_cast<unsigned long long>(vcn_.powered() ? 1u : 0u), 32);
     setProperty("phx-vcn-fw-loaded", vcn_.firmwareLoaded());
+    // Coherent-MC arena outcome. initArenaRegion runs under the Device lock and only records the result, so report
+    // it once here (unlocked): 1 = pool ready (off/bytes/mc published), 2 = refused on this geometry.
+    if (!vcnHw_.arenaReported_ && (vcnHw_.arenasInit_ || vcnHw_.arenaRefused_)) {
+        vcnHw_.arenaReported_ = true;
+        const uint32_t state = vcnHw_.arenasInit_ ? 1u : 2u;
+        setProperty("phx-vcn-arena-state", static_cast<unsigned long long>(state), 32);
+        if (state == 1u) {
+            const uint64_t mc = (fbMcBase_ ? fbMcBase_ : 0ull) + vcnHw_.arenaRegionOff_;
+            setProperty("phx-vcn-arena-off", static_cast<unsigned long long>(vcnHw_.arenaRegionOff_), 64);
+            setProperty("phx-vcn-arena-bytes", static_cast<unsigned long long>(vcnHw_.arenaRegionBytes_), 64);
+            setProperty("phx-vcn-arena-mc", static_cast<unsigned long long>(mc), 64);
+            IOLog("PhxBringup: vcn: coherent arena pool off=0x%llx bytes=0x%llx (mc=0x%llx)\n",
+                  (unsigned long long)vcnHw_.arenaRegionOff_, (unsigned long long)vcnHw_.arenaRegionBytes_,
+                  (unsigned long long)mc);
+        } else {
+            setProperty("phx-vcn-arena-reason", static_cast<unsigned long long>(vcnHw_.arenaRefuseWindowsEnd_), 64);
+            IOLog("PhxBringup: vcn: coherent arena unavailable (windowsEnd=0x%llx aper=0x%llx fb=0x%llx cap=0x%llx)\n",
+                  (unsigned long long)vcnHw_.arenaRefuseWindowsEnd_, (unsigned long long)fbAperLen_,
+                  (unsigned long long)fbSize_, (unsigned long long)PHXN_VCN_MAX_MC_ARENA);
+        }
+    }
 }
 
 IOReturn PhxBringup::vcnStageFw(uint32_t op, uint32_t offset, uint32_t size, const void *bytes, uint64_t out[4]) {
@@ -2107,21 +2128,30 @@ phx::Status PhxBringup::VcnHw::programVmid(uint32_t vmid, uint64_t pageTableBase
 // ---- coherent all-MC arena --------------------------------------------------------------------------------------
 // A bounded VRAM pool immediately above the kernel windows, addressed as fbMcBase + offset and CPU-visible through
 // the BAR0 aperture (the same mapping the DPG ringtest writes the kernel ring through, so the VCN can fetch it
-// untranslated). Every entry point runs under the Device lock and never sleeps: the allocator is a small first-fit
-// over a fixed 2 x 64 MiB pool and arenaCopy is a bounded memcpy plus an HDP drain.
+// untranslated). The pool is sized to the aperture by core/vcn/vcn_arena.h; on the live 780M (256 MiB BAR0, windows
+// ending near 197 MiB) that is the ~58 MiB left above the windows -- enough for a 1080p/16-DPB context, not 4K.
+// Every entry point runs under the Device lock and never sleeps: the allocator is a small first-fit over that pool
+// and arenaCopy is a bounded memcpy plus an HDP drain.
 bool PhxBringup::VcnHw::initArenaRegion() {
     if (arenasInit_) return true;
     if (!d || !d->aperture_.fb || !d->fbAperLen_ || !d->fbMcBase_) return false;
     uint64_t end = 0;
     if (!windows(&end)) return false;
-    uint64_t base = (end + kVcnArenaAlign - 1ull) & ~(kVcnArenaAlign - 1ull);
-    const uint64_t pool = 2ull * PHXN_VCN_MAX_MC_ARENA;
-    // Both the CPU aperture and the MC carve-out must cover the pool: a range the firmware does not address as VRAM
-    // would hand the client an MC base the VCN cannot fetch.
-    if (base < end || base > d->fbAperLen_ || pool > d->fbAperLen_ - base) return false;
-    if (d->fbSize_ && (base > d->fbSize_ || pool > d->fbSize_ - base)) return false;
-    arenaRegionOff_ = base;
-    arenaRegionBytes_ = pool;
+    // The proven `vcndecode` arena starts just above the windows; the pool is sized to what the CPU-visible BAR0
+    // aperture actually leaves there, NOT to 2 x the per-context cap. Stage 6H failed every coherent create because
+    // the old code demanded 2 x 128 MiB above a windows end near 197 MiB in a 256 MiB aperture. The planner keeps
+    // the invariant the arena copy relies on: off + bytes stays inside the mapped aperture.
+    const phx::vcn::ArenaRegion region =
+        phx::vcn::planArenaRegion(end, d->fbAperLen_, d->fbSize_, PHXN_VCN_MAX_MC_ARENA);
+    if (!region.ok) {
+        // Fail closed. This runs under the Device lock, where the Backend contract forbids sleeping, so record the
+        // geometry and let publishVcnProps surface it instead of calling IOLog here.
+        arenaRefused_ = true;
+        arenaRefuseWindowsEnd_ = end;
+        return false;
+    }
+    arenaRegionOff_ = region.off;
+    arenaRegionBytes_ = region.bytes;
     for (uint32_t i = 0; i < kMaxArenas; i++) arenas_[i] = Arena{};
     nextArenaId_ = 1;
     arenasInit_ = true;

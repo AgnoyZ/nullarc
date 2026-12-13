@@ -28,9 +28,12 @@ unchanged; `placeDecodeSubmissionMc()` emits the second shape with `vmid 0` and 
 
 ## Design
 
-* **Arena owner**: `PhxBringup::VcnHw` reserves a fixed pool of `2 × PHXN_VCN_MAX_MC_ARENA` (2 × 128 MiB) in
-  the BAR0 aperture, starting at the next 2 MiB boundary after the VCN kernel windows. Both the aperture
-  and the MC carve-out must cover it. Each allocation is page-rounded.
+* **Arena owner**: `PhxBringup::VcnHw` reserves a pool above the VCN kernel windows, starting at the next 2 MiB
+  boundary. The pool is sized to what the **CPU-visible BAR0 aperture actually leaves there**
+  (`core/vcn/vcn_arena.h`), capped at `2 × PHXN_VCN_MAX_MC_ARENA`; both the aperture and the MC carve-out must
+  cover it. On the live 780M (`phx-fb-aper-len` = 256 MiB, windows end ≈ 197 MiB) that is ≈ 58 MiB, enough for a
+  1080p/16-DPB context but not 4K. (Stage 7A: the original fixed 2 × 128 MiB pool could never fit a 256 MiB
+  aperture, so every coherent create failed and the transport fell back to GPUVM in Stage 6H.)
 * **MC address**: `mc = fbMcBase + offset`; `ctx_out.arena_va` returns it and `ctx_out.arena_bytes` the
   length. `ctx_out.vmid` is 0 and `ctx_out.reserved` has `PHXN_VCN_CTX_F_MC_ARENA` (output-only flag).
   Existing fields did not move; the struct stays 64 bytes.
