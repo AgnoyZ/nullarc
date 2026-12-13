@@ -98,7 +98,20 @@ struct Bo {
     uint32_t    sharePerm = 0;       // Shared: the grant this Bo holds (ShareRead | ShareWrite), enforced at map
     uint32_t    shareSurfaceID = 0;  // Shared: the plane this Bo was created for (selector-23 checks)
     uint32_t    sharePlane = 0;
+    uint32_t    pins    = 0;         // bulk-copy pins (pinSys/unpin); free() answers Busy while non-zero
     bool live() const { return backing != Backing::None; }
+};
+
+// A bulk-copy pin over one of THIS client's Sys BOs (selector 127). The shell resolves it here, under the table
+// lock, and then copies with no table lock held: a Client-rank lock must never nest with the Device's unranked
+// lock. The pin keeps the pages alive across that window -- releaseCommon() refuses to free a pinned BO -- so a
+// second thread of the same client cannot release the backing under the copy.
+struct BoPin {
+    uint32_t handle = 0;    // the userspace handle (table slot)
+    uint32_t gen = 0;
+    uint8_t *kva = nullptr; // the kernel's view of the whole Sys BO
+    uint64_t size = 0;      // the BO's size
+    uint64_t off = 0;       // the validated start of the requested range
 };
 
 struct Map {
@@ -204,6 +217,11 @@ public:
     // The ONLY release path for a Shared Bo (selector 23 RELEASE). Refuses every other backing, so an ordinary
     // BOFREE cannot drop a shared grant out from under the other client or the display.
     Status releaseShared(uint32_t userspaceHandle, uint64_t lastSeq);
+    // Bulk-copy pin (selector 127). Validates that `userspaceHandle` is this client's live Sys BO with a kernel
+    // mapping and that [off, off+bytes) lies inside it, then records one pin and hands back the kernel view. free()
+    // of a pinned BO answers Busy, so the backing cannot be released while the shell copies without the table lock.
+    Status pinSys      (uint32_t userspaceHandle, uint64_t off, uint64_t bytes, BoPin *out);
+    void   unpin       (const BoPin &pin);
     Status map         (uint32_t userspaceHandle, uint64_t vaCanon, uint64_t off, uint64_t size, uint32_t flags, uint32_t op);
     // EXEC-flagged map coverage over [va, va+bytes); a range mapped from a high-UMA BO is refused (live CP fault,
     // 2026-11-28). Caller holds lock_.

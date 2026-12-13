@@ -40,6 +40,7 @@ enum {
     PHXN_SEL_VCN_STATS       = 124,  /* scalar in [0] handle -> struct out phxn_vcn_stats_out (48) */
     PHXN_SEL_VCN_STAGE_FW    = 125,  /* root only: stage/load vcn_4_0_2.bin into the PSP TMR (no phxdebug needed) */
     PHXN_SEL_VCN_ARENA_IO    = 126,  /* coherent-MC contexts only: bounded CPU copy to/from the arena (unprivileged) */
+    PHXN_SEL_VCN_BULK_IO     = 127,  /* coherent-MC: one bulk BO <-> arena copy with a single cache drain */
 };
 
 /* ---- bounds (checked before any allocation or state change) -------------------------------------------------- */
@@ -164,6 +165,37 @@ struct phxn_vcn_arena_io {
     uint8_t  data[PHXN_VCN_ARENA_IO_MAX];   /* write payload; read result */
 };
 static_assert(sizeof(struct phxn_vcn_arena_io) == 1056, "phxn_vcn_arena_io is 1056 B");
+
+/* ---- bulk BO <-> arena transfer (selector 127, PHXN_SEL_VCN_BULK_IO) ---------------------------------------- */
+/* One copy of up to PHXN_VCN_BULK_IO_MAX bytes between a Sys BO this same connection created (selector 3) and one
+ * coherent-MC context's VRAM arena. It is the bulk form of selector 126: instead of one IOKit round trip and one
+ * HDP drain per 1024 bytes, the whole range moves with ONE drain. A 1080p NV12 readback (3,110,400 bytes) becomes
+ * one call instead of ~3,038.
+ *
+ *   op 1 (BO_TO_ARENA): copy bo[bo_offset .. +bytes) into arena[arena_offset .. +bytes)
+ *   op 2 (ARENA_TO_BO): copy arena[arena_offset .. +bytes) into bo[bo_offset .. +bytes)
+ *
+ * `bo_handle` is a userspace BO handle of THIS connection; the kernel resolves it through the connection's own
+ * BoTable, so a handle belonging to another client is simply not found. The BO must be a kernel-backed Sys BO
+ * (Backing::Sys with a kernel mapping); Host/Uma/Shared BOs have no kernel view and answer Unsupported. Both
+ * offsets must be 4-byte aligned and the range must lie entirely inside the BO and inside the arena. `status`
+ * carries the phx::Status value and `copied` the number of bytes moved (0 on failure).
+ *
+ * Selector 126 stays exactly as it was: small inline writes keep working against an older kernel, and this op is
+ * refused with Unsupported by a kernel that predates it. */
+#define PHXN_VCN_BULK_IO_MAX      (32u << 20)   /* one call moves at most 32 MiB; the arena itself is <= 128 MiB */
+enum { PHXN_VCN_BULK_BO_TO_ARENA = 1, PHXN_VCN_BULK_ARENA_TO_BO = 2 };
+struct phxn_vcn_bulk_io {
+    uint32_t handle;         /* the VCN_CTX local handle (1..PHXN_VCN_MAX_CTX) */
+    uint32_t op;             /* PHXN_VCN_BULK_BO_TO_ARENA | PHXN_VCN_BULK_ARENA_TO_BO */
+    uint32_t bo_handle;      /* this connection's Sys BO (selector 3) */
+    uint32_t bytes;          /* 1..PHXN_VCN_BULK_IO_MAX */
+    uint64_t arena_offset;   /* byte offset inside the arena, 4-byte aligned */
+    uint64_t bo_offset;      /* byte offset inside the BO, 4-byte aligned */
+    uint32_t status;         /* out: phx::Status of the copy */
+    uint32_t copied;         /* out: bytes copied (0 on failure) */
+};
+static_assert(sizeof(struct phxn_vcn_bulk_io) == 40, "phxn_vcn_bulk_io is 40 B");
 
 /* VCN_CTX_RELEASE scalar status values mirror phx::Status (0 Ok, ...); the IOReturn maps it in one place. */
 

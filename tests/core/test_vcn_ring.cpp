@@ -203,6 +203,25 @@ static void testPlacementMc() {
     CHECK_EQ(w.nextWptrDw, 960u);
     for (uint32_t i = 900; i < w.nextWptrDw; i++) CHECK(ring[i] != 0xDEADBEEFu);
 
+    // Stage 9A: the free-space check is in RING SLOTS, not absolute dwords. Once the engine has consumed a whole
+    // ring its RPTR is back at 0 while the Device's monotonic cursor is at 1024; an absolute comparison would see
+    // 1024+64 > 1023 and refuse every later placement forever (the 16th.. submission of a 16-frame run). Both
+    // shapes of the same state -- a wrapped register RPTR of 0, and a non-wrapping one of 1024 -- must place.
+    for (uint32_t i = 0; i < 1024; i++) ring[i] = 0xDEADBEEFu;
+    RingPlacement rw{};
+    CHECK(placeDecodeSubmissionMc(ring, 1024, 1024, 0, 8, ibMc, 4, 0x8000090000ull, 21, &rw));
+    CHECK_EQ(rw.nextWptrDw, 1088u);
+    CHECK_EQ(ring[0], phx_vcn::kUnifiedIndirectBuffer);          // the packet wrapped to the ring start
+    CHECK_EQ(ring[10], phx_vcn::kUnifiedEnd);
+    CHECK(placeDecodeSubmissionMc(ring, 1024, 1024, 1024, 8, ibMc, 4, 0x8000090000ull, 21, &rw));
+    CHECK_EQ(rw.nextWptrDw, 1088u);
+    // Mid-ring after a wrap: wptr 1088 (slot 64), rptr 64 -> empty, and 1088 with rptr 0 -> 64 slots in use.
+    CHECK(placeDecodeSubmissionMc(ring, 1024, 1088, 64, 8, ibMc, 4, 0x8000090000ull, 22, &rw));
+    CHECK_EQ(rw.nextWptrDw, 1152u);
+    CHECK(placeDecodeSubmissionMc(ring, 1024, 1088, 0, 8, ibMc, 4, 0x8000090000ull, 22, &rw));
+    // ... but a genuinely full ring is still refused (1000 slots used + 64 > 1023).
+    CHECK(!placeDecodeSubmissionMc(ring, 1024, 1088, 88, 8, ibMc, 4, 0x8000090000ull, 23, &rw));
+
     // Refusals leave the ring untouched and fail closed. vmid 0 (no MMHUB context) and 7/16 are refused.
     uint32_t before[1024];
     for (uint32_t i = 0; i < 1024; i++) before[i] = ring[i];

@@ -150,6 +150,15 @@ struct GeometryBackend final : public vcn::Backend {
         else std::memcpy(buf, shadow.data() + (a->off - regionOff) + off, bytes);
         return Status::Ok;
     }
+    // Selector 127: the real backend moves the whole range and drains the HDP exactly once. The model counts the
+    // drains so a test can assert "1 per bulk call", which is the defect this op removes from selector 126.
+    uint32_t bulkCopies = 0, bulkDrains = 0;
+    Status arenaCopyBulk(uint32_t id, uint64_t off, void *buf, uint32_t bytes, bool toArena) override {
+        bulkCopies++;
+        const Status s = arenaCopy(id, off, buf, bytes, toArena);
+        if (s == Status::Ok) bulkDrains++;
+        return s;
+    }
 };
 
 phxn_vcn_ctx_in mkCoherent(uint32_t w, uint32_t h, uint32_t dpb) {
@@ -284,6 +293,38 @@ void testCoherentCreateAndLifecycle() {
     CHECK(dev.arenaIo(1, handle, 0, ib, sizeof(ib), true, &done) == Status::Ok);
     CHECK_EQ(done, uint32_t(sizeof(ib)));
 
+    // Selector 127 (Stage 9A): a multi-page upload and readback at a non-zero arena offset, each with exactly ONE
+    // backend copy and ONE cache drain. The selector-126 loop this replaces drained once per <=1024 bytes, so a
+    // 1080p NV12 readback (3,110,400 B) cost ~3,038 drains and ~1.5 s of serialized IOKit round trips.
+    std::vector<uint8_t> up(16u * 1024u), down(16u * 1024u, 0);
+    for (size_t i = 0; i < up.size(); i++) up[i] = static_cast<uint8_t>((i * 7u + 3u) & 0xffu);
+    const uint64_t bulkOff = 4096;
+    uint32_t copied = 7;
+    CHECK(dev.arenaBulk(1, handle, bulkOff, up.data(), static_cast<uint32_t>(up.size()), true, &copied) ==
+          Status::Ok);
+    CHECK_EQ(copied, static_cast<uint32_t>(up.size()));
+    CHECK_EQ(be.bulkCopies, 1u);
+    CHECK_EQ(be.bulkDrains, 1u);   // ONE drain for the whole 16 KiB
+    copied = 0;
+    CHECK(dev.arenaBulk(1, handle, bulkOff, down.data(), static_cast<uint32_t>(down.size()), false, &copied) ==
+          Status::Ok);
+    CHECK_EQ(copied, static_cast<uint32_t>(down.size()));
+    CHECK_EQ(be.bulkCopies, 2u);
+    CHECK_EQ(be.bulkDrains, 2u);
+    CHECK(std::memcmp(up.data(), down.data(), up.size()) == 0);
+
+    // Refusals change nothing and copy nothing: end-of-arena, one byte past it, a misaligned offset, zero bytes and
+    // the 32 MiB cap. (A non-coherent or released context answers Unsupported, checked after release below.)
+    CHECK(dev.arenaBulk(1, handle, out.arena_bytes, up.data(), 4096, true, &copied) == Status::BadArgument);
+    CHECK(dev.arenaBulk(1, handle, out.arena_bytes - 4095u, up.data(), 4096, true, &copied) == Status::BadArgument);
+    CHECK(dev.arenaBulk(1, handle, bulkOff + 1u, up.data(), 4096, true, &copied) == Status::BadArgument);
+    CHECK(dev.arenaBulk(1, handle, bulkOff, up.data(), 0, true, &copied) == Status::BadArgument);
+    CHECK(dev.arenaBulk(1, handle, bulkOff, up.data(), PHXN_VCN_BULK_IO_MAX + 1u, true, &copied) ==
+          Status::BadArgument);
+    CHECK_EQ(copied, 0u);
+    CHECK_EQ(be.bulkCopies, 2u);   // no backend copy for any refusal
+    CHECK_EQ(be.bulkDrains, 2u);
+
     // SUBMIT: the IB is named by its arena MC address under the programmed VMID 8, no VM-flush prefix.
     phxn_vcn_submit_out so{};
     CHECK(dev.submit(1, mkSubmit(handle, 8, out.arena_va), false, true, &so) == Status::Ok);
@@ -314,15 +355,49 @@ void testCoherentCreateAndLifecycle() {
     CHECK(dev.submit(1, mkSubmit(handle, 8, out.arena_va - 4ull), false, true, &so) == Status::BadArgument);
     CHECK_EQ(be.kicks, kicks);
 
-    // DESTROY: release returns the arena and drops the power reference.
+    // DESTROY: release returns the arena and drops the power reference. A bulk copy against the released (or a
+    // non-coherent) handle is Unsupported and moves nothing.
     CHECK(dev.release(1, handle) == Status::Ok);
+    CHECK(dev.arenaBulk(1, handle, 0, up.data(), 4096, true, &copied) == Status::Unsupported);
+    CHECK_EQ(copied, 0u);
     CHECK_EQ(be.arenaFrees, 1u);
     CHECK_EQ(be.powerDowns, 1u);
     CHECK_EQ(dev.ctxActive(), 0u);
     dev.destroy();
 }
 
-// ---- 3. two contexts share the aperture pool; the third is refused by pool exhaustion ---------------------------
+// ---- 3. Stage 9A: a coherent stream crosses the ring's first wrap (a 16-frame VT run does) ----------------------
+void testCoherentRingWrap() {
+    Sim sim;
+    GeometryBackend be;
+    vcn::Device dev;
+    CHECK(dev.init(sim.os, &be) == Status::Ok);
+    dev.setGate(true);
+    dev.noteFirmwareLoaded(0x80000000ull, 403600);
+
+    const phxn_vcn_ctx_in small = mkCoherent(320, 240, 2);
+    const vcn::CtxInfo none{};
+    be.plan();
+    phxn_vcn_ctx_out out{};
+    uint32_t handle = 0;
+    CHECK(dev.create(1, small, none, false, false, &handle, &out) == Status::Ok);
+
+    // One 64-dword packet per submission (11 + NOOP padding) on the 1024-dword ring, boot cursor 0. Submission 17
+    // begins at absolute dword 1024 -- ring slot 0 -- while the engine's wrapped RPTR is 0. The pre-Stage-9A check
+    // compared 1024 + 64 - 0 against ringDwords-1 and refused it; the Device's own masked occupancy said "empty".
+    // The 16-frame acceptance stream reaches exactly this state (CREATE + 16 decodes = 17 submissions).
+    phxn_vcn_submit_out so{};
+    for (uint32_t i = 1; i <= 20; i++) {
+        CHECK(dev.submit(1, mkSubmit(handle, 8, out.arena_va), false, true, &so) == Status::Ok);
+        CHECK(so.fence_seq != 0u);
+        be.fence.store(so.fence_seq, std::memory_order_release);   // the engine retires before the next submit
+    }
+    CHECK_EQ(be.kicks, 20u);
+    CHECK(dev.release(1, handle) == Status::Ok);
+    dev.destroy();
+}
+
+// ---- 4. two contexts share the aperture pool; the third is refused by pool exhaustion ---------------------------
 void testAperturePoolExhaustion() {
     Sim sim;
     GeometryBackend be;
@@ -354,6 +429,7 @@ void testAperturePoolExhaustion() {
 int main() {
     testPlanStage6hGeometry();
     testCoherentCreateAndLifecycle();
+    testCoherentRingWrap();
     testAperturePoolExhaustion();
     printf("test_vcn_arena: OK\n");
     return 0;

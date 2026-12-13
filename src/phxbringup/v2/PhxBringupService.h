@@ -264,11 +264,14 @@ private:
         // kernel windows and is sized to what the CPU-visible BAR0 aperture leaves there (at most
         // 2 x PHXN_VCN_MAX_MC_ARENA). Every byte is addressed as fbMcBase + offset and CPU-visible through BAR0;
         // the planner fails closed when the aperture cannot hold a useful pool. Every method is called under the
-        // Device lock and never sleeps; arenaCopy is a bounded memcpy plus an HDP drain. See
-        // core/vcn/vcn_arena.h and Device::create/arenaIo.
+        // Device lock and never sleeps; arenaCopy is a bounded memcpy plus an HDP drain, and arenaCopyBulk moves a
+        // whole BO range with a single drain. See core/vcn/vcn_arena.h and Device::create/arenaIo/arenaBulk.
         phx::Status arenaAlloc(uint64_t bytes, uint32_t *idOut, uint64_t *mcBaseOut, uint64_t *bytesOut) override;
         phx::Status arenaFree(uint32_t id) override;
         phx::Status arenaCopy(uint32_t id, uint64_t offset, void *buf, uint32_t bytes, bool toArena) override;
+        // Selector 127: the whole range with ONE sfence + ONE HDP drain (upload) or ONE HDP drain (readback),
+        // instead of selector 126's drain per <=1024 bytes. Still a bounded, non-sleeping copy under the Device lock.
+        phx::Status arenaCopyBulk(uint32_t id, uint64_t offset, void *buf, uint32_t bytes, bool toArena) override;
         // The kernel-owned 4-level page table (maps each arena/fence MC VA to its frame-buffer PA), built once off
         // the Device lock by initCoherentIdentity() and shared by every coherent context.
         uint64_t    coherentPtRoot() const override { return coherentPt_.rootPhys(); }
