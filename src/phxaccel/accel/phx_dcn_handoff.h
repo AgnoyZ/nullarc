@@ -59,8 +59,11 @@ inline LayoutKind classifyLayout(uint32_t width, uint32_t height, uint32_t pitch
         return LayoutKind::Native;
     if (width == fbWidth && height == fbHeight && pitchBytes == fbPitchBytes && pixelFormat == kPixelFormatL10r)
         return LayoutKind::Native;
-    if (scaledPlanVerified && pixelFormat == kPixelFormatBgra && width == kHidpiBackingW &&
-        height == kHidpiBackingH && pitchBytes == kHidpiPitchBytes)
+    // Item #47: the same 2880x1800 backing may be packed BGRA (8-bit) or l10r (ARGB2101010).
+    // Both are 32 bpp and have the same pitch, so the generated DML plan is identical; the
+    // scanout transaction maps the fourcc through dcnPixelFormatFor().
+    if (scaledPlanVerified && (pixelFormat == kPixelFormatBgra || pixelFormat == kPixelFormatL10r) &&
+        width == kHidpiBackingW && height == kHidpiBackingH && pitchBytes == kHidpiPitchBytes)
         return LayoutKind::ScaledExact;
     return LayoutKind::None;
 }
@@ -69,8 +72,8 @@ inline LayoutKind classifyLayout(uint32_t width, uint32_t height, uint32_t pitch
 // path uses this to NAME a scaled desktop it must hand to #29 (rather than reporting it as a geometry mismatch and
 // letting it reach a CPU scale); it never admits it.
 inline bool isScaledHidpiBacking(uint32_t width, uint32_t height, uint32_t pitchBytes, uint32_t pixelFormat) {
-    return pixelFormat == kPixelFormatBgra && width == kHidpiBackingW && height == kHidpiBackingH &&
-           pitchBytes == kHidpiPitchBytes;
+    return (pixelFormat == kPixelFormatBgra || pixelFormat == kPixelFormatL10r) &&
+           width == kHidpiBackingW && height == kHidpiBackingH && pitchBytes == kHidpiPitchBytes;
 }
 
 // A scaled HiDPI backing can never be CPU-copied onto the native raster: its geometry is
