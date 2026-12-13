@@ -676,17 +676,6 @@ IOReturn PhxBringup::writeReg(uint32_t reg, uint32_t value, uint32_t *readback) 
     return kIOReturnSuccess;
 }
 
-// No readback, by construction. Only the MMHUB ENG0 semaphore release needs this: on MMHUB 3.0.1 a read of
-// MMVM_INVALIDATE_ENG0_SEM while it holds 1 ACQUIRES the lock, so the old write-then-read release re-locked it
-// immediately before the VCN ring's REG_WAIT(0x1A751, 1, 1) -- a self-deadlock. The mfence orders the write.
-IOReturn PhxBringup::writeRegRaw(uint32_t reg, uint32_t value) {
-    if (!os_) return kIOReturnNotReady;
-    if ((static_cast<uint64_t>(reg) + 1) * 4 > mmio_->getLength()) return kIOReturnBadArgument;
-    phx_os_mmio_write(os_, reg, value);
-    __asm__ __volatile__("mfence" ::: "memory");
-    return kIOReturnSuccess;
-}
-
 IOReturn PhxBringup::vramRead(uint32_t byteOff, uint32_t count, uint32_t *out) {
     if (!fbAper_) return kIOReturnNotReady;
     if ((byteOff & 3) || static_cast<uint64_t>(byteOff) + static_cast<uint64_t>(count) * 4 > fbAperLen_)
@@ -1676,11 +1665,6 @@ bool PhxBringup::VcnHw::wr(uint32_t reg, uint32_t value) {
     return d && d->writeReg(reg, value, &rb) == kIOReturnSuccess;
 }
 
-// ZERO readback. Used for the ENG0 semaphore release: a read of 0x1A751 would re-acquire the hardware lock.
-bool PhxBringup::VcnHw::wrRaw(uint32_t reg, uint32_t value) {
-    return d && d->writeRegRaw(reg, value) == kIOReturnSuccess;
-}
-
 bool PhxBringup::VcnHw::rmw(uint32_t reg, uint32_t clear, uint32_t set) {
     uint32_t v = 0;
     if (!rd(reg, &v)) return false;
@@ -1955,10 +1939,6 @@ phx::Status PhxBringup::VcnHw::powerUp() {
     pwr |= (1u << 2) | (1u << 8);   // UVD_PG_MODE | UVD_PG_EN -> 0x105
     if (!wr(pwrReg, pwr)) return fail();
 
-    // 0x1A751 is READ-TO-ACQUIRE: leave it released with ZERO readback (a readback would re-acquire it) before the
-    // DPG boot's own ENG0 usage.
-    (void)wrRaw(phx::vcn::kMmhubInvEng0Sem, 0);
-
     if (!dpgBoot()) return fail();
 
     // Post-boot VCPU ringtest (amdgpu_vcn_enc_ring_test_ring, vcnboot.cpp:740-758): one VCN_ENC_CMD_END + 63 NO_OP,
@@ -2091,23 +2071,12 @@ phx::Status PhxBringup::VcnHw::programMmhubVmid(uint32_t vmid, uint64_t rootPhys
     if (!wr(kMmhubPtEndHi0 + 2u * vmid, kMmhubCtxEndHiValue)) return phx::Status::NotReady;
     // Invalidate on MMHUB ENG0. ENG16 (0x1A761/0x1A773/0x1A785) belongs to PhxAMDFB zero-copy and must never be
     // touched from here: a VCN invalidation on it would race every display flip.
-    //
-    // 0x1A751 is a READ-TO-ACQUIRE semaphore: a read returning 1 takes the lock, and a later read returns 0 until
-    // 0 is written -- with NO subsequent read (a read after the release would re-acquire it). `wr()` here would
-    // read the register back and self-deadlock the VCN ring's REG_WAIT(0x1A751, 1, 1). Acquire by polling, and
-    // release with wrRaw() (zero readback) on EVERY path.
+    if (!wr(kMmhubInvEng0Sem, 1)) return phx::Status::NotReady;
+    if (!wr(kMmhubInvEng0Req, kMmhubInvReqBase | (1u << vmid))) return phx::Status::NotReady;
     uint32_t last = 0;
-    if (!pollReg(kMmhubInvEng0Sem, 1u, 1u, 10000u, &last)) {
-        // Possibly left locked before our init (a previous wedged run): release once and retry the acquire.
-        (void)wrRaw(kMmhubInvEng0Sem, 0);
-        if (!pollReg(kMmhubInvEng0Sem, 1u, 1u, 10000u, &last)) return phx::Status::Timeout;
-    }
-    phx::Status rc = phx::Status::Ok;
-    if (!wr(kMmhubInvEng0Req, kMmhubInvReqBase | (1u << vmid))) rc = phx::Status::NotReady;
-    else if (!pollReg(kMmhubInvEng0Ack, 1u << vmid, 1u << vmid, 100000u, &last)) rc = phx::Status::Timeout;
-    // ALWAYS release, including after an ACK timeout or a failed REQ write.
-    (void)wrRaw(kMmhubInvEng0Sem, 0);
-    return rc;
+    if (!pollReg(kMmhubInvEng0Ack, 1u << vmid, 1u << vmid, 100000u, &last)) return phx::Status::Timeout;
+    if (!wr(kMmhubInvEng0Sem, 0)) return phx::Status::NotReady;
+    return phx::Status::Ok;
 }
 
 // Called by Device::wait() on a timeout, before recover(). Reads the wedged engine's state and the MMHUB fault

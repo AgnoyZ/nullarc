@@ -29,8 +29,8 @@ static void testVmFlush() {
     CHECK(kMmhubInvEng0Ack != kMmhubInvEng16Ack);
     CHECK_EQ(kMaxSubmissionDwords, 161u);
 
-    // Linux mmhub_v3_0_1_setup_vmid_config's CNTL value: protection-fault reporting on, DEPTH=3.
-    CHECK_EQ(kMmhubCtxCntlValue, 0x01FFFE07u);
+    // Safe MMHUB baseline (117a83b): ENABLE_CONTEXT | PAGE_TABLE_DEPTH=3, no fault-interrupt retry/report bits.
+    CHECK_EQ(kMmhubCtxCntlValue, 0x00000007u);
 
     // Linux mmhub_v3_0_1_gart_enable() registers, verified against mmhub_3_0_1_offset.h (segment 1 = 0x1A000).
     CHECK_EQ(kMmhubL2Cntl, 0x1A700u);

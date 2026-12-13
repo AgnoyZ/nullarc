@@ -67,9 +67,6 @@ public:
     IOReturn readRegs(uint32_t first, uint32_t count, uint32_t *out);
     IOReturn vramRead(uint32_t byteOff, uint32_t count, uint32_t *out);
     IOReturn writeReg(uint32_t reg, uint32_t value, uint32_t *readback);
-    // Write WITHOUT readback. The MMHUB ENG0 semaphore (0x1A751) is a read-to-acquire hardware lock: reading it
-    // after a release re-acquires it, so release must never be followed by any read of that register.
-    IOReturn writeRegRaw(uint32_t reg, uint32_t value);
     IOReturn vramWrite(uint32_t byteOff, uint32_t value);
     IOReturn doorbellWrite(uint64_t byteOff, uint64_t value);
     IOReturn sysMem(uint64_t op, uint64_t a, uint64_t b, uint64_t *out0, uint64_t *out1);
@@ -273,7 +270,6 @@ private:
         bool     windows(uint64_t *endOut);
         bool     rd(uint32_t reg, uint32_t *out);
         bool     wr(uint32_t reg, uint32_t value);
-        bool     wrRaw(uint32_t reg, uint32_t value);   // ZERO readback (see writeRegRaw)
         bool     rmw(uint32_t reg, uint32_t clear, uint32_t set);
         bool     pollReg(uint32_t reg, uint32_t mask, uint32_t expected, uint32_t timeoutUs, uint32_t *last);
         void     zeroWindows();

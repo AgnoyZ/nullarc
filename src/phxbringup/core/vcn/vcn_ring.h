@@ -47,11 +47,9 @@ static constexpr uint32_t kMmhubInvEng16Req      = kMmhubSeg1 + 0x0773u;
 static constexpr uint32_t kMmhubInvEng16Ack      = kMmhubSeg1 + 0x0785u;
 static constexpr uint32_t kMmhubInvReqBase       = 0x00F80000u;
 // CNTL: ENABLE_CONTEXT (bit 0), PAGE_TABLE_DEPTH = 3 (the core's four-level walk), 4 KiB blocks (field 0),
-// RETRY_PERMISSION_OR_INVALID_PAGE_FAULT = 1, and every protection-fault reporting bit set. This is the exact
-// value Linux mmhub_v3_0_1_setup_vmid_config() programs (and the value the GCVM path uses, 0x01FFFE07); the old
-// 0x00000007 silently disabled protection-fault reporting. Start 0 / end 0xFFFFFFFF:0xF is the full 48-bit page
-// range (max_pfn-1), the same values core/vm/tlb.cpp programs for a client VMID.
-static constexpr uint32_t kMmhubCtxCntlValue     = 0x01FFFE07u;
+// no retry of permission/invalid faults. Start 0 / end 0xFFFFFFFF:0xF is the full 48-bit page range (max_pfn-1),
+// the same values core/vm/tlb.cpp programs for a client VMID.
+static constexpr uint32_t kMmhubCtxCntlValue     = 0x00000007u;
 // ---- Linux mmhub_v3_0_1_gart_enable() registers (all segment 1 = 0x1A000; offsets from mmhub_3_0_1_offset.h) ----
 // Offsets verified in Stage 4F and kept as reference/test constants. Stage 5F proved that WRITING these MMHUB-global
 // apertures/L2/TLB registers on this platform hard-resets the machine during VCN power-up, so the kernel no longer

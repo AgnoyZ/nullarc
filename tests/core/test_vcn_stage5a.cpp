@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT
-// test_vcn_stage5a.cpp — Stage 5A/5F source-level invariants for the offline kernel fixes:
+// test_vcn_stage5a.cpp — Stage 5A/5F/5K source-level invariants for the offline kernel fixes:
 //   1. VcnHw::dpgStop() must force the whole VCPU/LMI teardown without `ok = ok && ...` short-circuiting.
 //   2. VcnHw::powerUp()'s post-boot ringtest must be relative to the live RPTR, never a hardcoded rptr==64 poll.
-//   3. VcnHw::programMmhubVmid() must release ENG0_SEM (0x1A751) with wrRaw (zero readback); powerUp() also
-//      releases it once with zero readback before dpgBoot().
+//   3. Stage 5K safe-MMHUB baseline (revert of Suspects A & B): programMmhubVmid() uses the classic readback-write
+//      ENG0_SEM acquire/release; powerUp() performs NO ENG0_SEM write; kMmhubCtxCntlValue is 0x00000007.
 //   4. The MMHUB-global init (initMmhubOnce / mmhubInited_) must be GONE: Stage 5F proved those global register
 //      writes hard-reset the machine on VCN power-up. Only the per-VMID context program and logTimeoutDiag remain.
 // These are text assertions on the shipped shell because VcnHw is nested in the IOKit service and cannot be
@@ -80,14 +80,27 @@ int main() {
     CHECK(has(up, "bootWptr_ = target;"));
     CHECK(!has(up, ", 64u, 1000000u"));         // the stale-rptr false positive
     CHECK(!has(up, "initMmhubOnce"));           // no MMHUB-global init in the power-up path
-    CHECK(has(up, "wrRaw(phx::vcn::kMmhubInvEng0Sem, 0);"));   // Fix 3: zero-readback release before dpgBoot
+    CHECK(!has(up, "kMmhubInvEng0Sem"));        // Stage 5K: powerUp() performs no ENG0_SEM write at all
 
-    // Fix 3: ENG0_SEM is acquired by polling and released only with wrRaw (zero readback).
+    // Stage 5K (Suspect A revert): the safe baseline acquires/releases ENG0_SEM with the readback write, exactly as
+    // 117a83b did. No zero-readback helper exists anywhere in the shipped service.
     const std::string prog = bodyOf(src, "PhxBringup::VcnHw::programMmhubVmid");
     CHECK(!prog.empty());
-    CHECK(has(prog, "pollReg(kMmhubInvEng0Sem, 1u, 1u, 10000u, &last)"));
-    CHECK(has(prog, "wrRaw(kMmhubInvEng0Sem, 0)"));
-    CHECK(!has(prog, "wr(kMmhubInvEng0Sem"));   // any readback write would re-acquire the semaphore
+    CHECK(has(prog, "wr(kMmhubInvEng0Sem, 1)"));
+    CHECK(has(prog, "wr(kMmhubInvEng0Req, kMmhubInvReqBase | (1u << vmid))"));
+    CHECK(has(prog, "pollReg(kMmhubInvEng0Ack, 1u << vmid, 1u << vmid, 100000u, &last)"));
+    CHECK(has(prog, "wr(kMmhubInvEng0Sem, 0)"));
+    CHECK(!has(src, "wrRaw"));                  // the raw helper and its callers are gone
+    CHECK(!has(src, "writeRegRaw"));
+
+    // Stage 5K (Suspect B revert): the per-VMID CNTL is the never-resetting safe baseline 0x00000007.
+    const std::string ring = readAll(sourcePath("src/phxbringup/core/vcn/vcn_ring.h"));
+    CHECK(!ring.empty());
+    const size_t cntl = ring.find("kMmhubCtxCntlValue");
+    CHECK(cntl != std::string::npos);
+    const std::string cntlLine = ring.substr(cntl, ring.find(';', cntl) - cntl);
+    CHECK(has(cntlLine, "0x00000007u"));
+    CHECK(!has(cntlLine, "0x01FFFE07u"));
 
     // Fix 4 (Stage 5F): the MMHUB-global init is removed completely. Stage 5F proved that writing these registers
     // during VCN power-up hard-resets the platform (3/3 with the Stage 5A candidate, 0/3 on the pre-5A baseline).
@@ -101,7 +114,7 @@ int main() {
         "kMmhubIdentAperPhysHi", "kMmhubMxL1TlbCntl",    "kMmhubL2Cntl",         "kMmhubL2Cntl2",
     };
     for (const char *reg : kGlobalRegs) CHECK(!has(src, reg));   // no global MMHUB register is even named
-    // The per-VMID context program stays: kMmhubCtxCntlValue = 0x01FFFE07 is still written for VMIDs 8..15 only.
+    // The per-VMID context program stays: kMmhubCtxCntlValue = 0x00000007 is still written for VMIDs 8..15 only.
     CHECK(has(prog, "kMmhubCtxCntlValue"));
     CHECK(!has(prog, "kMmhubInvEng16"));        // never touches the display zero-copy engine
     // Keep the timeout diagnostics hook (Fix 4 of Stage 5A): defined here and called by Device::wait().
