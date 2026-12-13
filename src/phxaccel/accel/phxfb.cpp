@@ -761,11 +761,65 @@ class PhxAMDFB : public IOFramebuffer {
         fCurHwEnabled = false;
     }
 
+    // DCHUB reference clock (hubbub31_get_dchub_ref_freq): 24 MHz, or 12 MHz when the global timer
+    // runs with REFDIV 2. CURSOR0_DST_OFFSET is expressed in these cycles, so the hardcoded 100 MHz
+    // the first implementation passed was wrong for every mode.
+    uint32_t cursorRefClkKhz() const {
+        if (fMmio &&
+            fMmio->getLength() >= (phx::hidpi::scanout::kRegDchubbubGlobalTimerCntl + 1) * sizeof(uint32_t)) {
+            const volatile uint32_t *r = (const volatile uint32_t *)fMmio->getVirtualAddress();
+            return phx::hidpi::scanout::refKhzFromTimer(r[phx::hidpi::scanout::kRegDchubbubGlobalTimerCntl]);
+        }
+        return 24000u;
+    }
+
+    // The cursor lives in the mode's backing coordinate space; the display engine scans the fixed
+    // panel raster. In a scaled mode (e.g. 2880x1800 backing onto 2560x1600) those differ, and using
+    // the raster for both hid the cursor near the right/bottom edges and skipped the DST offset ratio.
+    phx::dcncur::CursorMapping cursorMapping() const {
+        const phx::hidpi::ModeEntry *e = fModes.count ? &fModes.mode[fModes.current] : nullptr;
+        phx::dcncur::CursorMapping m{};
+        m.backingWidth = e && e->backingW ? e->backingW : fWidth;
+        m.backingHeight = e && e->backingH ? e->backingH : fHeight;
+        m.rasterWidth = fWidth;
+        m.rasterHeight = fHeight;
+        m.refClkKhz = cursorRefClkKhz();
+        m.pixelClkKhz = fPanelTimingValid ? static_cast<uint32_t>(fPanelTiming.pixelClock / 1000ull) : 0u;
+        return m;
+    }
+
+    phx::dcncur::CursorEligibility cursorEligibility(bool gate) const {
+        phx::dcncur::CursorEligibility e{};
+        e.gate = gate;
+        e.bufReady = fCurBufReady;
+        e.hasImage = fCurHasImage;
+        e.armed = fZcArmed;
+        e.frontSlotOk = fZcFrontSlot >= 0 && fZcFrontSlot < static_cast<int>(phx::dcnzc::kSlotCount);
+        e.tripped = fCurTripped;
+        e.stopping = fStopping;
+        return e;
+    }
+
+    // Program the cached image/position under the caller's fZcLock, taking the OTG update lock for the
+    // register write window. Shared by the image/state updates and the runtime gate enable.
+    bool curProgramLocked() {
+        if (!zcLockOtg(true)) {
+            OSAddAtomic64(1, &gCurErrors);
+            return false;
+        }
+        curProgramActiveInLock(static_cast<uint32_t>(fZcFrontSlot), fCurBufIdx);
+        const bool unlocked = zcLockOtg(false);
+        if (!unlocked) {
+            OSAddAtomic64(1, &gCurErrors);
+            curWriteDisabledInLock();
+        }
+        return unlocked && !fCurTripped;
+    }
+
     void curProgramActiveInLock(uint32_t slotIndex, uint32_t bufIdx) {
         using namespace phx::dcncur;
-        const uint32_t pixelClkKhz = fPanelTimingValid ? static_cast<uint32_t>(fPanelTiming.pixelClock / 1000ull) : 0u;
         const PositionRegs pos = computeCursorPosition(
-            fCurX, fCurY, fCurVisible, fCurWidth, fCurHeight, fWidth, fHeight, 100000u, pixelClkKhz);
+            fCurX, fCurY, fCurVisible, fCurWidth, fCurHeight, cursorMapping());
         const uint32_t pwr = zcRead(kRegCursorMemPwrCtrl);
         if (pwr != UINT32_MAX && (pwr & kCurMemPwrForceMask))
             (void)zcWrite(kRegCursorMemPwrCtrl, pwr & ~kCurMemPwrForceMask);
@@ -789,9 +843,9 @@ class PhxAMDFB : public IOFramebuffer {
             ok &= zcWrite(kRegCursorDstOffset, pos.dstOffsetReg);
         }
         ok &= zcWrite(kRegCursorControl, encodeCursorControl(
-            priorCtl, pos.visible, kCursorModeColorUnPreMultAlpha, fCurHwPitch, fCurLpc));
+            priorCtl, pos.visible, kCursorModeDefault, fCurHwPitch, fCurLpc));
         ok &= zcWrite(kRegCnvcCur0Control, encodeCnvcCursorControl(
-            priorCnvc, pos.visible, kCursorModeColorUnPreMultAlpha));
+            priorCnvc, pos.visible, kCursorModeDefault));
         if (!ok) {
             fCurTripped = true;
             OSAddAtomic64(1, &gCurErrors);
@@ -834,6 +888,14 @@ class PhxAMDFB : public IOFramebuffer {
 
     // The caller owns fZcLock and must have cleared fCurHasImage if the image is going away.
     void curDisableOwned() { curDisableLocked(); }
+
+    // A successful mode switch changes the backing/raster the cursor was positioned for. Stop the
+    // hardware cursor (keeping the cached image) so no pixel is placed with the old geometry; the
+    // cached image lets the next latch or the OS's next setCursorState restore it.
+    void curModeChangedLocked() {
+        fCurVisible = false;   // never re-show at a stale backing coordinate
+        curDisableLocked();
+    }
 
     void curDisableImmediate() {
         if (!fZcLock) return;
@@ -2610,7 +2672,10 @@ public:
         // fZcLock, so use the already-owned invalidation entry.
         zcNotePowerTransitionLocked();
         if (!on) {
-            fCurHasImage = false;
+            // Keep the converted image cached across the transition; only hide the cursor. Wake
+            // then reprograms from the same image instead of dropping it until WindowServer
+            // happens to resend one, and the OS's next setCursorState re-shows it.
+            fCurVisible = false;
             curDisableOwned();
             (void)zcHomeLocked(true, phx::dcnzc::kHomeReasonSleep);
         }
@@ -2750,7 +2815,20 @@ public:
     void zcNotePowerTransitionLocked() { zcInvalidateDisableProofLocked(); }
 
     IOReturn zcDisableImmediate() { return zcDisableRequest(); }
-    void hwCursorDisableImmediate() { curDisableImmediate(); }
+    // Runtime gate (debug.phxfb_hwcursor). Off: clear the DCN enable bits but retain the cached image,
+    // so a subsequent enable restores the cursor immediately instead of waiting for WindowServer to
+    // resend it. On: reprogram now when the frame path can fetch the cursor; otherwise the next
+    // image/state update arms it. The caller has already stored the new gate value.
+    void hwCursorGateSet(bool enable) {
+        if (!fZcLock) return;
+        IOLockLock(fZcLock);
+        switch (phx::dcncur::cursorToggleAction(enable, cursorEligibility(enable))) {
+        case phx::dcncur::CursorAction::kProgram: curProgramLocked(); break;
+        case phx::dcncur::CursorAction::kDisable: curDisableLocked(); break;
+        case phx::dcncur::CursorAction::kNone: break;
+        }
+        IOLockUnlock(fZcLock);
+    }
     IOReturn enableController() override { return kIOReturnSuccess; }
     bool isConsoleDevice() override { return !fBeside; }
     uint64_t rasterApertureBytes() const { return (uint64_t)fRowBytes * fHeight; }
@@ -3045,6 +3123,9 @@ private:
         // republish it so the property never describes a mode that is no longer pending.
         publishHiDpiResume();
         publishCurrentMode();
+        // The backing/raster geometry just changed; a cursor programmed for the old one must not
+        // survive the switch (wrong coordinates and DST offset). fZcLock is held.
+        curModeChangedLocked();
         return kIOReturnSuccess;
     }
 
@@ -3202,8 +3283,9 @@ public:
         hiDpiPower(ordinal != 0);
         if (ordinal == 0) {
             // curDisableImmediate() takes fZcLock itself: call the already-owned variant
-            // instead, or system sleep deadlocks on the non-recursive lock.
-            fCurHasImage = false;
+            // instead, or system sleep deadlocks on the non-recursive lock. The converted image
+            // survives sleep; only visibility is cleared, so wake can reprogram immediately.
+            fCurVisible = false;
             curDisableOwned();
             (void)zcHomeLocked(true, phx::dcnzc::kHomeReasonSleep);
         }
@@ -3304,13 +3386,6 @@ public:
             IOLockUnlock(fZcLock);
             return kIOReturnUnsupported;
         }
-        if (!__atomic_load_n(&gPhxHwCursor, __ATOMIC_ACQUIRE)) {
-            IOLockLock(fZcLock);
-            fCurHasImage = false;
-            curDisableLocked();
-            IOLockUnlock(fZcLock);
-            return kIOReturnUnsupported;
-        }
         uint32_t pitchPixels = 0, hwPitch = 0, lpc = 0;
         if (!phx::dcncur::selectCursorPitch(info.cursorWidth, pitchPixels, hwPitch) ||
             !phx::dcncur::selectLinesPerChunk32bpp(info.cursorWidth, lpc) ||
@@ -3324,9 +3399,7 @@ public:
         }
 
         IOLockLock(fZcLock);
-        if (!__atomic_load_n(&gPhxHwCursor, __ATOMIC_ACQUIRE) || fCurTripped || fStopping ||
-            !fCurBufReady || !fZcArmed || fZcTripped || fZcFrontSlot < 0 ||
-            fZcFrontSlot >= static_cast<int>(phx::dcnzc::kSlotCount)) {
+        if (fCurTripped || fStopping || !fCurBufReady || !fCurKva || !fCurScratch) {
             fCurHasImage = false;
             curDisableLocked();
             IOLockUnlock(fZcLock);
@@ -3352,25 +3425,26 @@ public:
         fCurHwPitch = hwPitch;
         fCurLpc = lpc;
         fCurHasImage = true;
-        if (!zcLockOtg(true)) {
-            OSAddAtomic64(1, &gCurErrors);
-            fCurHasImage = false;
+        // Cache the converted image even while the gate is off or zero-copy is not armed yet.
+        // The caller gets kIOReturnUnsupported so IOFramebuffer keeps its software cursor, but a
+        // later gate enable or zero-copy latch programs this image without waiting for
+        // WindowServer to send it again.
+        using namespace phx::dcncur;
+        const bool gate = __atomic_load_n(&gPhxHwCursor, __ATOMIC_ACQUIRE);
+        CursorEligibility eligible = cursorEligibility(gate);
+        eligible.armed = eligible.armed && !fZcTripped;
+        if (cursorUpdateAction(eligible) != CursorAction::kProgram) {
             curDisableLocked();
             IOLockUnlock(fZcLock);
             return kIOReturnUnsupported;
         }
-        curProgramActiveInLock(static_cast<uint32_t>(fZcFrontSlot), fCurBufIdx);
-        const bool unlocked = zcLockOtg(false);
-        const bool ok = unlocked && !fCurTripped;
+        const bool ok = curProgramLocked();
         if (!ok) {
             fCurHasImage = false;
             curDisableLocked();
         }
         IOLockUnlock(fZcLock);
-        if (!ok) {
-            OSAddAtomic64(1, &gCurErrors);
-            return kIOReturnUnsupported;
-        }
+        if (!ok) return kIOReturnUnsupported;
         OSAddAtomic64(1, &gCurImages);
         return kIOReturnSuccess;
     }
@@ -3380,17 +3454,17 @@ public:
         fCurX = x;
         fCurY = y;
         fCurVisible = visible;
-        if (!__atomic_load_n(&gPhxHwCursor, __ATOMIC_ACQUIRE) || fCurTripped || fStopping ||
-            !fCurBufReady || !fCurHasImage || !fZcArmed || fZcTripped || fZcFrontSlot < 0 ||
-            fZcFrontSlot >= static_cast<int>(phx::dcnzc::kSlotCount)) {
+        using namespace phx::dcncur;
+        const bool gate = __atomic_load_n(&gPhxHwCursor, __ATOMIC_ACQUIRE);
+        CursorEligibility eligible = cursorEligibility(gate);
+        eligible.armed = eligible.armed && !fZcTripped;
+        if (cursorUpdateAction(eligible) != CursorAction::kProgram) {
             curDisableLocked();
             IOLockUnlock(fZcLock);
             return kIOReturnSuccess;
         }
-        using namespace phx::dcncur;
-        const uint32_t pixelClkKhz = fPanelTimingValid ? static_cast<uint32_t>(fPanelTiming.pixelClock / 1000ull) : 0u;
         const PositionRegs pos = computeCursorPosition(
-            fCurX, fCurY, fCurVisible, fCurWidth, fCurHeight, fWidth, fHeight, 100000u, pixelClkKhz);
+            fCurX, fCurY, fCurVisible, fCurWidth, fCurHeight, cursorMapping());
         if (!zcLockOtg(true)) {
             OSAddAtomic64(1, &gCurErrors);
             IOLockUnlock(fZcLock);
@@ -3406,9 +3480,9 @@ public:
         }
         if (ok) {
             ok &= zcWrite(kRegCursorControl, encodeCursorControl(
-                priorCtl, pos.visible, kCursorModeColorUnPreMultAlpha, fCurHwPitch, fCurLpc));
+                priorCtl, pos.visible, kCursorModeDefault, fCurHwPitch, fCurLpc));
             ok &= zcWrite(kRegCnvcCur0Control, encodeCnvcCursorControl(
-                priorCnvc, pos.visible, kCursorModeColorUnPreMultAlpha));
+                priorCnvc, pos.visible, kCursorModeDefault));
         }
         if (ok) {
             fCurHwEnabled = pos.visible;
@@ -4072,9 +4146,12 @@ static int phxfb_hwcursor_sysctl SYSCTL_HANDLER_ARGS
     if (error || !req->newptr) return error;
     const int normalized = value ? 1 : 0;
     __atomic_store_n(&gPhxHwCursor, normalized, __ATOMIC_RELEASE);
-    if (!normalized) {
-        if (PhxAMDFB *fb = __atomic_load_n(&gPhxFbInstance, __ATOMIC_ACQUIRE))
-            fb->hwCursorDisableImmediate();
-    }
+    // Retain the cached image on 1->0 and reprogram from it on 0->1, so the toggle is lossless
+    // without waiting for WindowServer to resend the cursor. The gate itself is stored first;
+    // hwCursorGateSet only acts on the hardware under fZcLock.
+    if (PhxAMDFB *fb = __atomic_load_n(&gPhxFbInstance, __ATOMIC_ACQUIRE))
+        fb->hwCursorGateSet(normalized != 0);
+    PFBLOG("debug.phxfb_hwcursor=%d -- DCN hardware cursor %s", normalized,
+           normalized ? "on (cached image programmed when zero-copy is armed)" : "off (image retained)");
     return 0;
 }

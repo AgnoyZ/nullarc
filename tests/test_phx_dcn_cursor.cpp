@@ -51,6 +51,7 @@ static void testPitchAndLinesPerChunk() {
     assert(selectCursorPitch(32, pitch, hwPitch) && pitch == 64u && hwPitch == kCursorPitch64);
     assert(selectCursorPitch(64, pitch, hwPitch) && pitch == 64u && hwPitch == kCursorPitch64);
     assert(selectCursorPitch(65, pitch, hwPitch) && pitch == 128u && hwPitch == kCursorPitch128);
+    assert(selectCursorPitch(96, pitch, hwPitch) && pitch == 128u && hwPitch == kCursorPitch128);
     assert(selectCursorPitch(128, pitch, hwPitch) && pitch == 128u && hwPitch == kCursorPitch128);
 
     assert(!selectLinesPerChunk32bpp(0, lpc));
@@ -60,16 +61,36 @@ static void testPitchAndLinesPerChunk() {
     assert(selectLinesPerChunk32bpp(33, lpc) && lpc == kCursorLpc8);
     assert(selectLinesPerChunk32bpp(64, lpc) && lpc == kCursorLpc8);
     assert(selectLinesPerChunk32bpp(65, lpc) && lpc == kCursorLpc4);
+    assert(selectLinesPerChunk32bpp(96, lpc) && lpc == kCursorLpc4);
     assert(selectLinesPerChunk32bpp(128, lpc) && lpc == kCursorLpc4);
+
+    // Every supported width has a pitch that covers it and fits the 128x128 buffer.
+    for (uint32_t w = 1; w <= kMaxCursorDim; ++w) {
+        uint32_t p = 0, code = 0, c = 0;
+        assert(selectCursorPitch(w, p, code));
+        assert(selectLinesPerChunk32bpp(w, c));
+        assert(p >= w);
+        assert(static_cast<uint64_t>(p) * kMaxCursorDim <= kCursorSlotBytes / sizeof(uint32_t));
+        assert(p == (w <= 64u ? 64u : 128u));
+        assert(code == (w <= 64u ? kCursorPitch64 : kCursorPitch128));
+        assert(c == (w <= 32u ? kCursorLpc16 : w <= 64u ? kCursorLpc8 : kCursorLpc4));
+    }
+    // 256-wide cursors are intentionally outside kMaxCursorDim: the descriptor advertises 128.
+    assert(!selectCursorPitch(256, pitch, hwPitch));
+    assert(selectLinesPerChunk32bpp(256, lpc) && lpc == kCursorLpc2);
 }
 
 static void testRegisterEncodings() {
     assert(encodeCursorSize(64, 64) == ((64u << 16) | 64u));
     assert(encodeCursorSize(32, 48) == ((32u << 16) | 48u));
 
+    // IOFramebuffer::convertCursorImage() hands us unpremultiplied pixels.
+    assert(kCursorModeDefault == kCursorModeColorUnPreMultAlpha);
+    assert(kCursorModeDefault == 3u);
+
     const uint32_t priorCtl = 0x80000000u | kCurCtlMagnify2x;
     const uint32_t enabledCtl = encodeCursorControl(
-        priorCtl, true, kCursorModeColorUnPreMultAlpha, kCursorPitch64, kCursorLpc8);
+        priorCtl, true, kCursorModeDefault, kCursorPitch64, kCursorLpc8);
     assert((enabledCtl & 0x80000000u) == 0x80000000u);
     assert((enabledCtl & kCurCtlEnable) == kCurCtlEnable);
     assert((enabledCtl & kCurCtlReqMode) == kCurCtlReqMode);
@@ -79,85 +100,271 @@ static void testRegisterEncodings() {
     assert(((enabledCtl & kCurCtlLinesPerChunkMask) >> kCurCtlLinesPerChunkShift) == kCursorLpc8);
 
     const uint32_t disabledCtl = encodeCursorControl(
-        enabledCtl, false, kCursorModeColorUnPreMultAlpha, kCursorPitch128, kCursorLpc4);
+        enabledCtl, false, kCursorModeDefault, kCursorPitch128, kCursorLpc4);
     assert((disabledCtl & kCurCtlEnable) == 0u);
     assert(((disabledCtl & kCurCtlPitchMask) >> kCurCtlPitchShift) == kCursorPitch128);
     assert(((disabledCtl & kCurCtlLinesPerChunkMask) >> kCurCtlLinesPerChunkShift) == kCursorLpc4);
 
     const uint32_t priorCnvc = 0x0000ff00u | kCnvcCur0ExpansionMask | kCnvcCur0RomEnMask;
-    const uint32_t enabledCnvc = encodeCnvcCursorControl(priorCnvc, true, kCursorModeColorUnPreMultAlpha);
+    const uint32_t enabledCnvc = encodeCnvcCursorControl(priorCnvc, true, kCursorModeDefault);
     assert((enabledCnvc & 0x0000ff00u) == 0x0000ff00u);
     assert((enabledCnvc & kCnvcCur0Enable) == kCnvcCur0Enable);
     assert((enabledCnvc & kCnvcCur0ExpansionMask) == 0u);
     assert((enabledCnvc & kCnvcCur0RomEnMask) == 0u);
     assert(((enabledCnvc & kCnvcCur0ModeMask) >> kCnvcCur0ModeShift) == kCursorModeColorUnPreMultAlpha);
 
-    const uint32_t disabledCnvc = encodeCnvcCursorControl(enabledCnvc, false, kCursorModeColorUnPreMultAlpha);
+    const uint32_t disabledCnvc = encodeCnvcCursorControl(enabledCnvc, false, kCursorModeDefault);
     assert((disabledCnvc & kCnvcCur0Enable) == 0u);
 }
 
-static void testCursorPositionAndOffscreen() {
-    const PositionRegs normal = computeCursorPosition(320, 240, true, 64, 64, 2560, 1600, 100000, 500000);
-    assert(normal.visible);
-    assert(normal.positionReg == ((320u << 16) | 240u));
-    assert(normal.hotSpotReg == 0u);
-    assert(normal.dstOffsetReg == 64u);
+// Native panel (2560x1600): backing and raster are the same space. DST offset uses the real DCHUB
+// reference clock (24 MHz), not the old hardcoded 100 MHz.
+static void testNativeCursorMapping() {
+    const CursorMapping native{2560, 1600, 2560, 1600, 24000u, 500000u};
 
-    // Negative top-left shifts into hotspot while clamping position to 0.
-    const PositionRegs neg = computeCursorPosition(-12, -5, true, 64, 64, 2560, 1600, 100000, 500000);
+    const PositionRegs p = computeCursorPosition(320, 240, true, 64, 64, native);
+    assert(p.visible);
+    assert(p.positionReg == ((320u << 16) | 240u));
+    assert(p.hotSpotReg == 0u);
+    assert(p.dstOffsetReg == (320u * 24000u) / 500000u);   // 15
+    assert(p.dstOffsetReg == 15u);
+
+    // Top-left origin has no source offset.
+    const PositionRegs origin = computeCursorPosition(0, 0, true, 64, 64, native);
+    assert(origin.visible && origin.positionReg == 0u && origin.dstOffsetReg == 0u);
+
+    // 12 MHz reference-divided DCHUB halves the offset (hubbub31_get_dchub_ref_freq).
+    const CursorMapping native12{2560, 1600, 2560, 1600, 12000u, 500000u};
+    const PositionRegs half = computeCursorPosition(320, 240, true, 64, 64, native12);
+    assert(half.dstOffsetReg == 7u);   // floor(320 * 12000 / 500000) = 7
+
+    // WindowServer may legally place a 128x128 cursor at the last pixel; it stays visible.
+    const PositionRegs corner = computeCursorPosition(2559, 1599, true, 128, 128, native);
+    assert(corner.visible);
+    assert(corner.positionReg == ((2559u << 16) | 1599u));
+    assert(corner.dstOffsetReg == (2559u * 24000u) / 500000u);
+}
+
+// 1440x900 @2x on the 2560x1600 panel: WindowServer places the cursor in 2880x1800 backing
+// coordinates while the display engine scans 2560x1600 and scales. The old helper used the raster
+// for the visibility bound, which hid the cursor over the right/bottom ~11% of the desktop.
+static void testHiDpiScaledCursorMapping() {
+    const CursorMapping scaled{2880, 1800, 2560, 1600, 24000u, 24000u};
+
+    // Coordinates beyond the raster but inside the backing must remain visible.
+    const PositionRegs farRight = computeCursorPosition(2879, 1799, true, 64, 64, scaled);
+    assert(farRight.visible);
+    assert(farRight.positionReg == ((2879u << 16) | 1799u));
+    assert(farRight.hotSpotReg == 0u);
+
+    const PositionRegs pastRaster = computeCursorPosition(2700, 1700, true, 64, 64, scaled);
+    assert(pastRaster.visible);
+    assert(pastRaster.positionReg == ((2700u << 16) | 1700u));
+
+    // With ref == pixel clock the DST offset is x * rasterWidth / backingWidth (the scaler's
+    // h_scale_ratio division in hubp1_cursor_set_position).
+    const PositionRegs mid = computeCursorPosition(1800, 900, true, 64, 64, scaled);
+    assert(mid.visible);
+    assert(mid.dstOffsetReg == 1600u);   // 1800 * 2560 / 2880
+
+    assert(computeCursorPosition(2559, 100, true, 64, 64, scaled).dstOffsetReg ==
+           (2559u * 2560u) / 2880u);
+    assert(computeCursorPosition(2880, 100, true, 64, 64, scaled).visible == false);
+    assert(computeCursorPosition(100, 1800, true, 64, 64, scaled).visible == false);
+
+    // The native mapping of the same backing coordinate differs: without scaling x passes through.
+    const CursorMapping native{2880, 1800, 2880, 1800, 24000u, 24000u};
+    assert(computeCursorPosition(1800, 900, true, 64, 64, native).dstOffsetReg == 1800u);
+    assert(computeCursorPosition(2700, 1700, true, 64, 64, native).visible);
+}
+
+static void testEdgeAndNegativeCoordinates() {
+    const CursorMapping m{2560, 1600, 2560, 1600, 24000u, 500000u};
+
+    // Negative top-left shifts into the hotspot while position clamps to 0.
+    const PositionRegs neg = computeCursorPosition(-12, -5, true, 64, 64, m);
     assert(neg.visible);
     assert(neg.positionReg == 0u);
     assert(neg.hotSpotReg == ((12u << 16) | 5u));
     assert(neg.dstOffsetReg == 0u);
 
+    // One pixel before fully offscreen uses the maximum in-range hotspot.
+    const PositionRegs almost = computeCursorPosition(-63, -63, true, 64, 64, m);
+    assert(almost.visible);
+    assert(almost.hotSpotReg == ((63u << 16) | 63u));
+
     // Partial offscreen at right/bottom edge stays visible.
-    const PositionRegs edge = computeCursorPosition(2559, 1599, true, 64, 64, 2560, 1600, 0, 0);
+    const PositionRegs edge = computeCursorPosition(2559, 1599, true, 64, 64, m);
     assert(edge.visible);
     assert(edge.positionReg == ((2559u << 16) | 1599u));
     assert(edge.hotSpotReg == 0u);
-    assert(edge.dstOffsetReg == 0u);
 
     // Completely offscreen left/top/right/bottom or hidden -> not visible.
-    assert(!computeCursorPosition(-64, 100, true, 64, 64, 2560, 1600).visible);
-    assert(!computeCursorPosition(100, -64, true, 64, 64, 2560, 1600).visible);
-    assert(!computeCursorPosition(2560, 100, true, 64, 64, 2560, 1600).visible);
-    assert(!computeCursorPosition(100, 1600, true, 64, 64, 2560, 1600).visible);
-    assert(!computeCursorPosition(100, 100, false, 64, 64, 2560, 1600).visible);
-    assert(!computeCursorPosition(100, 100, true, 0, 64, 2560, 1600).visible);
+    assert(!computeCursorPosition(-64, 100, true, 64, 64, m).visible);
+    assert(!computeCursorPosition(100, -64, true, 64, 64, m).visible);
+    assert(!computeCursorPosition(-100, -100, true, 64, 64, m).visible);
+    assert(!computeCursorPosition(2560, 100, true, 64, 64, m).visible);
+    assert(!computeCursorPosition(100, 1600, true, 64, 64, m).visible);
+    assert(!computeCursorPosition(2560, 1600, true, 64, 64, m).visible);
+    assert(!computeCursorPosition(100, 100, false, 64, 64, m).visible);
+
+    // Invalid sizes and mappings never program a cursor.
+    assert(!computeCursorPosition(100, 100, true, 0, 64, m).visible);
+    assert(!computeCursorPosition(100, 100, true, 64, 0, m).visible);
+    assert(!computeCursorPosition(100, 100, true, kMaxCursorDim + 1u, 64, m).visible);
+    assert(!computeCursorPosition(100, 100, true, 64, kMaxCursorDim + 1u, m).visible);
+    const CursorMapping empty{};
+    assert(!computeCursorPosition(100, 100, true, 64, 64, empty).visible);
+    assert(!computeCursorPosition(100, 100, true, 64, 64, CursorMapping{2560, 1600, 0, 1600, 24000u, 500000u}).visible);
+    assert(!computeCursorPosition(100, 100, true, 64, 64, CursorMapping{0, 1600, 2560, 1600, 24000u, 500000u}).visible);
 
     // dst_x_offset clamps at 0x1fff.
-    const PositionRegs clamped = computeCursorPosition(2500, 10, true, 32, 32, 2560, 1600, 1000000, 1000);
-    assert(clamped.visible && clamped.dstOffsetReg == 0x1fffu);
+    const CursorMapping huge{2560, 1600, 2560, 1600, 1000000u, 1000u};
+    const PositionRegs clamped = computeCursorPosition(2500, 10, true, 32, 32, huge);
+    assert(clamped.visible && clamped.dstOffsetReg == kCursorDstOffsetMax);
+
+    // Unknown pixel clock: position/hotspot still valid, no DST offset (0).
+    const CursorMapping noClock{2560, 1600, 2560, 1600, 24000u, 0u};
+    const PositionRegs noOffset = computeCursorPosition(320, 240, true, 64, 64, noClock);
+    assert(noOffset.visible && noOffset.dstOffsetReg == 0u);
+}
+
+static void testEligibilityAndToggleStateMachine() {
+    CursorEligibility ok{true, true, true, true, true, false, false};
+    assert(cursorEligible(ok));
+    assert(cursorUpdateAction(ok) == CursorAction::kProgram);
+    assert(cursorToggleAction(true, ok) == CursorAction::kProgram);
+    assert(cursorToggleAction(false, ok) == CursorAction::kDisable);
+
+    // Any single missing precondition disables the hardware on an image/state update.
+    CursorEligibility e = ok;
+    e.gate = false;       assert(!cursorEligible(e) && cursorUpdateAction(e) == CursorAction::kDisable);
+    e = ok; e.bufReady = false;
+                          assert(!cursorEligible(e) && cursorUpdateAction(e) == CursorAction::kDisable);
+    e = ok; e.hasImage = false;
+                          assert(!cursorEligible(e) && cursorUpdateAction(e) == CursorAction::kDisable);
+    e = ok; e.armed = false;
+                          assert(!cursorEligible(e) && cursorUpdateAction(e) == CursorAction::kDisable);
+    e = ok; e.frontSlotOk = false;
+                          assert(!cursorEligible(e) && cursorUpdateAction(e) == CursorAction::kDisable);
+    e = ok; e.tripped = true;
+                          assert(!cursorEligible(e) && cursorUpdateAction(e) == CursorAction::kDisable);
+    e = ok; e.stopping = true;
+                          assert(!cursorEligible(e) && cursorUpdateAction(e) == CursorAction::kDisable);
+
+    // Enabling never programs an ineligible image; it leaves the cache for the next update.
+    // Disabling is unconditional so a ghost cursor can never survive.
+    for (CursorEligibility x : {CursorEligibility{false, true, true, true, true, false, false},
+                                CursorEligibility{true, false, true, true, true, false, false},
+                                CursorEligibility{true, true, false, true, true, false, false},
+                                CursorEligibility{true, true, true, false, true, false, false},
+                                CursorEligibility{true, true, true, true, false, false, false},
+                                CursorEligibility{true, true, true, true, true, true, false},
+                                CursorEligibility{true, true, true, true, true, false, true}}) {
+        assert(cursorToggleAction(true, x) == CursorAction::kNone);
+        assert(cursorToggleAction(false, x) == CursorAction::kDisable);
+    }
+    assert(cursorTransitionDisables(true));
+    assert(!cursorTransitionDisables(false));
+}
+
+// 0 -> 1 -> 0 runtime toggle: the image and position cache must survive the off period, so enabling
+// reprograms immediately (kProgram) instead of waiting for WindowServer to resend, and disabling
+// always clears the enable bits (kDisable) so no ghost frame is left on screen.
+static void testRuntimeToggleRetainsImage() {
+    CursorEligibility e{true, true, true, true, true, false, false};
+    assert(cursorToggleAction(true, e) == CursorAction::kProgram);
+
+    // Gate off: hardware disabled, image retained (hasImage stays true in the kext).
+    assert(cursorToggleAction(false, e) == CursorAction::kDisable);
+    e.gate = false;
+    assert(cursorUpdateAction(e) == CursorAction::kDisable);
+
+    // Gate back on with the retained image and a live zero-copy front slot.
+    e.gate = true;
+    assert(cursorUpdateAction(e) == CursorAction::kProgram);
+    assert(cursorToggleAction(true, e) == CursorAction::kProgram);
+
+    // Mode switch / DPMS off: visibility is cleared, cache kept. Re-enabling still programs; the
+    // cursor stays hidden because computeCursorPosition takes `visible`, not the stale position.
+    const CursorMapping m{2560, 1600, 2560, 1600, 24000u, 500000u};
+    assert(!computeCursorPosition(320, 240, false, 64, 64, m).visible);
+    assert(e.hasImage && cursorToggleAction(true, e) == CursorAction::kProgram);
 }
 
 static void testRepackCursorImage32() {
-    const uint32_t width = 36u, height = 20u, pitch = 64u;
-    std::vector<uint32_t> src(width * height);
-    for (uint32_t row = 0; row < height; ++row)
-        for (uint32_t col = 0; col < width; ++col)
-            src[row * width + col] = 0xff000000u | (row << 8) | col;
+    {
+        const uint32_t width = 36u, height = 20u, pitch = 64u;
+        std::vector<uint32_t> src(width * height);
+        for (uint32_t row = 0; row < height; ++row)
+            for (uint32_t col = 0; col < width; ++col)
+                src[row * width + col] = 0xff000000u | (row << 8) | col;
 
-    std::vector<uint32_t> dst(kCursorSlotBytes / sizeof(uint32_t), 0xdeadbeefu);
-    assert(repackCursorImage32(src.data(), width, height, dst.data(), pitch, static_cast<uint32_t>(dst.size())));
-    for (uint32_t row = 0; row < height; ++row) {
-        for (uint32_t col = 0; col < width; ++col)
-            assert(dst[row * pitch + col] == src[row * width + col]);
-        for (uint32_t col = width; col < pitch; ++col)
-            assert(dst[row * pitch + col] == 0u);
+        std::vector<uint32_t> dst(kCursorSlotBytes / sizeof(uint32_t), 0xdeadbeefu);
+        assert(repackCursorImage32(src.data(), width, height, dst.data(), pitch, static_cast<uint32_t>(dst.size())));
+        for (uint32_t row = 0; row < height; ++row) {
+            for (uint32_t col = 0; col < width; ++col)
+                assert(dst[row * pitch + col] == src[row * width + col]);
+            for (uint32_t col = width; col < pitch; ++col)
+                assert(dst[row * pitch + col] == 0u);
+        }
+        // Rows after `height` are untouched.
+        for (uint32_t i = height * pitch; i < 1000u; ++i) assert(dst[i] == 0xdeadbeefu);
     }
 
-    assert(!repackCursorImage32(nullptr, width, height, dst.data(), pitch, static_cast<uint32_t>(dst.size())));
-    assert(!repackCursorImage32(src.data(), 0, height, dst.data(), pitch, static_cast<uint32_t>(dst.size())));
-    assert(!repackCursorImage32(src.data(), 65, height, dst.data(), 64, static_cast<uint32_t>(dst.size())));
-    assert(!repackCursorImage32(src.data(), width, height, dst.data(), 96, static_cast<uint32_t>(dst.size())));
-    assert(!repackCursorImage32(src.data(), width, height, dst.data(), pitch, pitch * height - 1u));
+    // Full 128x128 image exactly fills the slot, bit for bit.
+    {
+        std::vector<uint32_t> src(kMaxCursorDim * kMaxCursorDim);
+        for (uint32_t i = 0; i < src.size(); ++i) src[i] = 0x01020304u * (i + 1u);
+        std::vector<uint32_t> dst(kCursorSlotBytes / sizeof(uint32_t), 0u);
+        assert(repackCursorImage32(src.data(), kMaxCursorDim, kMaxCursorDim, dst.data(),
+                                   kMaxCursorDim, static_cast<uint32_t>(dst.size())));
+        for (uint32_t i = 0; i < src.size(); ++i) assert(dst[i] == src[i]);
+    }
+
+    // 64-wide image at the 128 pitch: every other 64-pixel run is zero padding.
+    {
+        const uint32_t width = 64u, height = 4u, pitch = 128u;
+        std::vector<uint32_t> src(width * height, 0xaabbccddu);
+        std::vector<uint32_t> dst(kCursorSlotBytes / sizeof(uint32_t), 0x11111111u);
+        assert(repackCursorImage32(src.data(), width, height, dst.data(), pitch, static_cast<uint32_t>(dst.size())));
+        for (uint32_t row = 0; row < height; ++row) {
+            for (uint32_t col = 0; col < width; ++col) assert(dst[row * pitch + col] == 0xaabbccddu);
+            for (uint32_t col = width; col < pitch; ++col) assert(dst[row * pitch + col] == 0u);
+        }
+    }
+
+    // Capacity is measured in pixels, not bytes: exact fit succeeds, one pixel short fails.
+    {
+        const uint32_t width = 64u, height = 64u, pitch = 64u;
+        std::vector<uint32_t> src(width * height, 0xffffffffu);
+        std::vector<uint32_t> dst(width * height, 0u);
+        assert(repackCursorImage32(src.data(), width, height, dst.data(), pitch, width * height));
+        assert(!repackCursorImage32(src.data(), width, height, dst.data(), pitch, width * height - 1u));
+    }
+
+    std::vector<uint32_t> dst(kCursorSlotBytes / sizeof(uint32_t), 0u);
+    std::vector<uint32_t> src(64u * 64u, 0u);
+    assert(!repackCursorImage32(nullptr, 64, 64, dst.data(), 64, static_cast<uint32_t>(dst.size())));
+    assert(!repackCursorImage32(src.data(), 64, 64, nullptr, 64, static_cast<uint32_t>(dst.size())));
+    assert(!repackCursorImage32(src.data(), 0, 64, dst.data(), 64, static_cast<uint32_t>(dst.size())));
+    assert(!repackCursorImage32(src.data(), 64, 0, dst.data(), 64, static_cast<uint32_t>(dst.size())));
+    assert(!repackCursorImage32(src.data(), kMaxCursorDim + 1u, 1, dst.data(), 128, static_cast<uint32_t>(dst.size())));
+    assert(!repackCursorImage32(src.data(), 65, 64, dst.data(), 64, static_cast<uint32_t>(dst.size())));
+    assert(!repackCursorImage32(src.data(), 33, 64, dst.data(), 32, static_cast<uint32_t>(dst.size())));
+    assert(!repackCursorImage32(src.data(), 33, 64, dst.data(), 96, static_cast<uint32_t>(dst.size())));
+    assert(!repackCursorImage32(src.data(), 33, 64, dst.data(), 256, static_cast<uint32_t>(dst.size())));
 }
 
 int main() {
     testRegisterOffsetsAndLayout();
     testPitchAndLinesPerChunk();
     testRegisterEncodings();
-    testCursorPositionAndOffscreen();
+    testNativeCursorMapping();
+    testHiDpiScaledCursorMapping();
+    testEdgeAndNegativeCoordinates();
+    testEligibilityAndToggleStateMachine();
+    testRuntimeToggleRetainsImage();
     testRepackCursorImage32();
     return 0;
 }
