@@ -46,6 +46,7 @@ private:
     IOReturn doVcnStats(IOExternalMethodArguments *a);
     IOReturn doVcnStageFw(IOExternalMethodArguments *a);
     IOReturn doVcnArena(IOExternalMethodArguments *a);
+    IOReturn doVcnBulk(IOExternalMethodArguments *a);   // selector 127: one BO <-> arena copy, one cache drain
     // The ABI handle is CONNECTION-LOCAL (1..8): the Device's 1..64 handle is never exposed, so one client cannot
     // name another connection's context.
     uint32_t vcnLocalAlloc(uint32_t devHandle, bool coherent = false);

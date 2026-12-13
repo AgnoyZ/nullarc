@@ -180,6 +180,43 @@ int main() {
         dev2.expectNoLeaks();
     }
 
+    // ---- selector 127: the bulk-copy pin (ownership, backing, bounds, and Busy while pinned) --------------------
+    {
+        SimDev dev3;
+        mm::BoTable *p = dev3.newTable();
+        mm::BoHandle h{}; uint64_t sz = 0; uint32_t d = 0, b = 0;
+        CHECK_EQ(p->create(mm::BoCreateIn{8192, 0, mm::kDomainGtt, 0}, &h, &sz, &d, &b), Status::Ok);
+        const uint32_t uh = mm::toUserspace(h);
+        CHECK_EQ(sz, 8192ull);
+        mm::BoPin pin{};
+        // Unknown/foreign handle, misaligned offset, zero bytes, and one byte past the end are all refused and
+        // record no pin.
+        CHECK_EQ(p->pinSys(0, 0, 4096, &pin), Status::BadArgument);
+        CHECK_EQ(p->pinSys(999999, 0, 4096, &pin), Status::NotFound);
+        CHECK_EQ(p->pinSys(uh, 2, 4096, &pin), Status::BadArgument);
+        CHECK_EQ(p->pinSys(uh, 0, 0, &pin), Status::BadArgument);
+        CHECK_EQ(p->pinSys(uh, 4096, 4097, &pin), Status::BadArgument);   // [4096, 8193) is one byte past the end
+        CHECK_EQ(p->free(uh, 0), Status::Ok);                              // still free: nothing was pinned
+        CHECK_EQ(p->create(mm::BoCreateIn{8192, 0, mm::kDomainGtt, 0}, &h, &sz, &d, &b), Status::Ok);
+        CHECK_EQ(mm::toUserspace(h), uh);                                  // lowest free slot, as live
+        // A valid pin hands back the kernel view and the validated range.
+        CHECK_EQ(p->pinSys(uh, 4096, 4096, &pin), Status::Ok);
+        CHECK(pin.kva != nullptr);
+        CHECK_EQ(pin.off, 4096ull);
+        CHECK_EQ(pin.size, 8192ull);
+        CHECK_EQ(pin.kva[pin.off], 0);                                     // a Sys BO is zeroed on create
+        pin.kva[pin.off] = 0xAB;
+        // The backing must outlive the copy the shell makes with no table lock held: free answers Busy.
+        CHECK_EQ(p->free(uh, 0), Status::Busy);
+        CHECK_EQ(p->stats().liveBos, 1u);
+        p->unpin(pin);
+        CHECK_EQ(p->free(uh, 0), Status::Ok);
+        p->unpin(pin);   // idempotent after the free: the slot/generation no longer names a live Bo
+        p->closeAll();
+        dev3.deleteTable(p);
+        dev3.expectNoLeaks();
+    }
+
     printf("test_bo_table: OK (%d ops)\n", kOps);
     return 0;
 }

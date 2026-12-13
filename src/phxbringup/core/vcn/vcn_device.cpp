@@ -588,6 +588,30 @@ Status Device::arenaIo(uint32_t connId, uint32_t handle, uint64_t offset, void *
     return r;
 }
 
+Status Device::arenaBulk(uint32_t connId, uint32_t handle, uint64_t offset, void *buf, uint32_t bytes, bool toArena,
+                         uint32_t *copiedOut) {
+    if (copiedOut) *copiedOut = 0;
+    if (!buf || bytes == 0 || bytes > PHXN_VCN_BULK_IO_MAX || (offset & 3ull)) return Status::BadArgument;
+    if (!lock_ || !backend_) return Status::NotReady;
+    // Same contract as arenaIo, for a range up to 32 MiB: the backend's implementation is one bounded copy plus ONE
+    // cache drain (never a per-page drain), so holding the Device lock keeps the arena id from being released
+    // mid-copy without blocking the engine for long. It never sleeps.
+    phx_os_mutex_lock(lock_);
+    Ctx *c = find(connId, handle);
+    if (!c || !c->coherentMc || !c->arenaId) {
+        phx_os_mutex_unlock(lock_);
+        return Status::Unsupported;
+    }
+    if (offset > c->arenaMcBytes || bytes > c->arenaMcBytes - offset) {
+        phx_os_mutex_unlock(lock_);
+        return Status::BadArgument;
+    }
+    const Status r = backend_->arenaCopyBulk(c->arenaId, offset, buf, bytes, toArena);
+    if (r == Status::Ok && copiedOut) *copiedOut = bytes;
+    phx_os_mutex_unlock(lock_);
+    return r;
+}
+
 Status Device::release(uint32_t connId, uint32_t handle) {
     if (!gateOn()) return Status::Unsupported;
     if (!lock_) return Status::NotReady;

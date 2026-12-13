@@ -79,6 +79,13 @@ public:
         (void)id; (void)offset; (void)buf; (void)bytes; (void)toArena;
         return Status::Unsupported;
     }
+    // The bulk form (selector 127): the same copy for a range up to PHXN_VCN_BULK_IO_MAX bytes, with exactly ONE
+    // cache drain for the whole range. Bounds were checked by the Device; MUST NOT SLEEP. The default refuses it
+    // rather than looping arenaCopy(), because a loop would repeat the per-chunk drain this op exists to remove.
+    virtual Status arenaCopyBulk(uint32_t id, uint64_t offset, void *buf, uint32_t bytes, bool toArena) {
+        (void)id; (void)offset; (void)buf; (void)bytes; (void)toArena;
+        return Status::Unsupported;
+    }
     // The host physical address of the kernel-owned 4-level coherent page table that maps each arena MC VA to its
     // frame-buffer PA (and the fence page), 4 KiB aligned; 0 when the backend has no coherent mode. It is built once,
     // off the Device lock, and is stable for the device's life; every coherent context shares it. The Device programs
@@ -132,6 +139,11 @@ public:
     // staging buffer. BadArgument / NotSupported for a non-coherent context, or an out-of-arena range.
     Status arenaIo(uint32_t connId, uint32_t handle, uint64_t offset, void *buf, uint32_t bytes, bool toArena,
                    uint32_t *doneOut);
+    // Selector 127: the bulk form of the same copy. `buf` is the caller's pinned BO range (the shell resolved and
+    // pinned it, under the BoTable lock only, BEFORE this call -- the Device lock is never nested with it). One
+    // backend call and one cache drain move the whole range under the Device lock, exactly like arenaIo.
+    Status arenaBulk(uint32_t connId, uint32_t handle, uint64_t offset, void *buf, uint32_t bytes, bool toArena,
+                     uint32_t *copiedOut);
     Status wait(uint32_t connId, const phxn_vcn_wait_in &in, bool awake, phxn_vcn_wait_out *out);
     void   stats(uint32_t connId, uint32_t handle, phxn_vcn_stats_out *out);
 

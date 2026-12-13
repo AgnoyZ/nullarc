@@ -158,6 +158,7 @@ IOReturn IOAccelPhxNativeClient::externalMethod(uint32_t selector, IOExternalMet
     case PHXN_SEL_VCN_STATS: return doVcnStats(a);
     case PHXN_SEL_VCN_STAGE_FW: return doVcnStageFw(a);
     case PHXN_SEL_VCN_ARENA_IO: return doVcnArena(a);
+    case PHXN_SEL_VCN_BULK_IO: return doVcnBulk(a);
     case PHXN_SEL_DBG_SMU: return doDbgSmu(a);
     case PHXN_SEL_DBG_PSP_RING: return doDbgPspRing(a);
     case PHXN_SEL_DBG_VRAM_READ: return doDbgVramRead(a);
@@ -780,6 +781,46 @@ IOReturn IOAccelPhxNativeClient::doVcnArena(IOExternalMethodArguments *a) {
     out->bytes = done;
     out->reserved[0] = static_cast<uint32_t>(r);
     return statusToIor(r);
+}
+
+// Selector 127: one bulk copy between this connection's own Sys BO and one coherent-MC context's VRAM arena. The BO
+// is resolved and PINNED under the BoTable lock only and the lock is dropped before the Device is entered: the
+// BoTable lock (rank Client) must never nest with the Device's unranked lock. While pinned the BO cannot be freed,
+// so the copy cannot outlive its backing even if another thread of this connection calls BOFREE (it answers Busy).
+IOReturn IOAccelPhxNativeClient::doVcnBulk(IOExternalMethodArguments *a) {
+    if (!hello_ || !vcnGranted_ || !owner_->vcnEnabled()) return kIOReturnUnsupported;
+    if (!shape(a, 0, 0, sizeof(phxn_vcn_bulk_io), sizeof(phxn_vcn_bulk_io))) return kIOReturnBadArgument;
+    phxn_vcn_bulk_io in;
+    bzero(&in, sizeof(in));
+    bcopy(a->structureInput, &in, sizeof(in));
+    phxn_vcn_bulk_io out;
+    bzero(&out, sizeof(out));
+    out.handle = in.handle;
+    out.op = in.op;
+    out.bo_handle = in.bo_handle;
+    out.bytes = in.bytes;
+    out.arena_offset = in.arena_offset;
+    out.bo_offset = in.bo_offset;
+    const auto reply = [&](phx::Status s, uint32_t copied, IOReturn ior) {
+        out.status = static_cast<uint32_t>(s);
+        out.copied = copied;
+        bcopy(&out, a->structureOutput, sizeof(out));
+        return ior;
+    };
+    if ((in.op != PHXN_VCN_BULK_BO_TO_ARENA && in.op != PHXN_VCN_BULK_ARENA_TO_BO) || in.bytes == 0 ||
+        in.bytes > PHXN_VCN_BULK_IO_MAX || (in.arena_offset & 3ull) || (in.bo_offset & 3ull))
+        return reply(phx::Status::BadArgument, 0, kIOReturnBadArgument);
+    const uint32_t dev = vcnDevOf(in.handle);
+    if (!dev) return kIOReturnNotFound;
+    if (!owner_->powerAwake()) return kIOReturnNotReady;
+    phx::mm::BoPin pin{};
+    const phx::Status ps = table_.pinSys(in.bo_handle, in.bo_offset, in.bytes, &pin);
+    if (ps != phx::Status::Ok) return reply(ps, 0, statusToIor(ps));
+    uint32_t copied = 0;
+    const phx::Status r = owner_->vcn().arenaBulk(connId_, dev, in.arena_offset, pin.kva + pin.off, in.bytes,
+                                                  in.op == PHXN_VCN_BULK_BO_TO_ARENA, &copied);
+    table_.unpin(pin);   // the copy has returned: the BO may be freed again
+    return reply(r, copied, statusToIor(r));
 }
 
 // Root only, and deliberately NOT behind phxdebug: a boot script has to be able to stage vcn_4_0_2.bin before an

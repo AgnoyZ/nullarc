@@ -131,7 +131,16 @@ bool placeDecodeSubmissionMc(uint32_t *ring, uint32_t ringDwords, uint64_t wptrD
     const uint32_t totalDw = commandDw + suffixDw;
     if (totalDw > kMaxSubmissionDwordsMc || wptrDw > UINT64_MAX - totalDw) return false;
     const uint64_t finalWptr = wptrDw + totalDw;
-    if (finalWptr - rptrDw > static_cast<uint64_t>(ringDwords) - 1u) return false;
+    // The free-space check compares RING SLOTS, not absolute dwords: wptrDw is the Device's monotonic cursor while
+    // rptrDw is the engine's RPTR, a ring index in [0, ringDwords). Their absolute difference crosses the ring at the
+    // first wrap (after the engine consumed a full ring: wptr 1024 with rptr 0 gives 1024+64 > 1023) and would refuse
+    // every later submission forever. Masking both first is correct at every wrap, and matches the Device's own
+    // occupancy arithmetic in submit().
+    const uint32_t ringMask = ringDwords - 1u;
+    const uint32_t wIdx = static_cast<uint32_t>(wptrDw) & ringMask;
+    const uint32_t rIdx = static_cast<uint32_t>(rptrDw) & ringMask;
+    const uint32_t usedBefore = wIdx >= rIdx ? wIdx - rIdx : wIdx + ringDwords - rIdx;
+    if (static_cast<uint64_t>(usedBefore) + totalDw > static_cast<uint64_t>(ringDwords) - 1u) return false;
 
     uint32_t encoded[kMaxSubmissionDwordsMc];
     uint32_t cursor = 0;

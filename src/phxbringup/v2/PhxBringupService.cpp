@@ -2279,6 +2279,37 @@ phx::Status PhxBringup::VcnHw::arenaCopy(uint32_t id, uint64_t offset, void *buf
     return phx::Status::Ok;
 }
 
+// Selector 127: the bulk form. A whole BO range (up to 32 MiB) moves with ONE sfence + ONE HDP drain on upload, or
+// ONE HDP drain on readback, where the selector-126 loop drained once per 1024 bytes. The copy is page-stepped so
+// each burst into the write-combined BAR0 aperture stays bounded, but nothing in the inner loop talks to the HDP.
+phx::Status PhxBringup::VcnHw::arenaCopyBulk(uint32_t id, uint64_t offset, void *buf, uint32_t bytes, bool toArena) {
+    if (!buf || bytes == 0 || (offset & 3ull)) return phx::Status::BadArgument;
+    Arena *a = findArena(id);
+    if (!a) return phx::Status::NotFound;
+    if (offset > a->bytes || bytes > a->bytes - offset) return phx::Status::BadArgument;
+    if (!d || !d->aperture_.fb) return phx::Status::NotReady;
+    uint8_t *dst = d->aperture_.fb + a->off + offset;
+    uint8_t *const src = static_cast<uint8_t *>(buf);
+    if (toArena) {
+        for (uint32_t done = 0; done < bytes;) {
+            const uint32_t n = (bytes - done) < 4096u ? (bytes - done) : 4096u;
+            memcpy(dst + done, src + done, n);
+            done += n;
+        }
+        __asm__ __volatile__("sfence" ::: "memory");
+        d->hdpFlush();   // the VCPU must see the whole range before the next WPTR kick
+    } else {
+        d->hdpFlush();   // the GPU's writes must reach memory before the CPU reads them
+        __asm__ __volatile__("" ::: "memory");
+        for (uint32_t done = 0; done < bytes;) {
+            const uint32_t n = (bytes - done) < 4096u ? (bytes - done) : 4096u;
+            memcpy(src + done, dst + done, n);
+            done += n;
+        }
+    }
+    return phx::Status::Ok;
+}
+
 uint32_t PhxBringup::VcnHw::fenceValue() {
     if (!d || !d->aperture_.fb || !fenceOff_ || !up_) return 0;
     const volatile uint32_t *p = reinterpret_cast<const volatile uint32_t *>(d->aperture_.fb + fenceOff_);

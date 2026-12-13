@@ -374,6 +374,37 @@ Status BoTable::free(uint32_t userspaceHandle, uint64_t lastSeq) {
 Status BoTable::releaseShared(uint32_t userspaceHandle, uint64_t lastSeq) {
     return releaseCommon(userspaceHandle, lastSeq, true);
 }
+
+// ---- bulk-copy pin (selector 127) ------------------------------------------------------------------------
+Status BoTable::pinSys(uint32_t userspaceHandle, uint64_t off, uint64_t bytes, BoPin *out) {
+    if (!out) return Status::BadArgument;
+    *out = BoPin{};
+    if (!userspaceHandle || bytes == 0 || (off & 3ull)) return Status::BadArgument;
+    lock();
+    Bo *b = lookupUserspace(userspaceHandle);
+    if (!b) { unlock(); return Status::NotFound; }
+    // Only a kernel-backed Sys BO has a kernel view; Host/Uma/Shared BOs have none and cannot be copied here.
+    if (b->backing != Backing::Sys || !b->kva || b->size == 0) { unlock(); return Status::Unsupported; }
+    if (off > b->size || bytes > b->size - off) { unlock(); return Status::BadArgument; }
+    b->pins++;
+    out->handle = userspaceHandle;
+    out->gen = b->gen;
+    out->kva = b->kva;
+    out->size = b->size;
+    out->off = off;
+    unlock();
+    return Status::Ok;
+}
+
+void BoTable::unpin(const BoPin &pin) {
+    if (!pin.handle) return;
+    lock();
+    // releaseCommon() refuses to free a pinned BO, so the slot still names the same generation here.
+    Bo *b = lookup(makeHandle(pin.handle, pin.gen));
+    if (b && b->backing == Backing::Sys && b->gen == pin.gen && b->pins) b->pins--;
+    unlock();
+}
+
 Status BoTable::releaseCommon(uint32_t userspaceHandle, uint64_t lastSeq, bool requireShared) {
     lock();
     Bo *b = lookupUserspace(userspaceHandle);
@@ -382,6 +413,9 @@ Status BoTable::releaseCommon(uint32_t userspaceHandle, uint64_t lastSeq, bool r
     // drop it, and that path may drop nothing else. closeAll() bypasses both (it is the connection teardown).
     const bool shared = b->backing == Backing::Shared;
     if (requireShared != shared) { unlock(); return requireShared ? Status::BadArgument : Status::Unsupported; }
+    // A selector-127 bulk copy is reading or writing this BO's kernel mapping with no table lock held. The backing
+    // must outlive that copy, so the free is refused (retryable) until unpin() -- never a use-after-free.
+    if (b->pins) { unlock(); return Status::Busy; }
     reapLocked(false);
     unmapAllLocked(userspaceHandle, b);
     dropSharedWritesLocked(makeHandle(userspaceHandle, b->gen).raw);   // a released grant can no longer arm

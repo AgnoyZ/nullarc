@@ -2,6 +2,8 @@
 // test_vcn_abi.cpp — the canonical VCN 4.0.2 ABI and the pure validation rules (no Device, no OS).
 #include "os_sim_harness.h"
 
+#include <stddef.h>
+
 #include "PhxVcnABI.h"
 #include "vcn/vcn_device.h"
 
@@ -29,6 +31,7 @@ static void testWire() {
     CHECK_EQ(sizeof(phxn_vcn_wait_out), 16u);
     CHECK_EQ(sizeof(phxn_vcn_stats_out), 48u);
     CHECK_EQ(sizeof(phxn_vcn_arena_io), 1056u);
+    CHECK_EQ(sizeof(phxn_vcn_bulk_io), 40u);
     CHECK_EQ(uint32_t(PHXN_SEL_VCN_CTX), 120u);
     CHECK_EQ(uint32_t(PHXN_SEL_VCN_CTX_RELEASE), 121u);
     CHECK_EQ(uint32_t(PHXN_SEL_VCN_SUBMIT), 122u);
@@ -45,6 +48,16 @@ static void testWire() {
     CHECK_EQ(uint64_t(PHXN_VCN_MAX_MC_ARENA), 128ull << 20);
     CHECK_EQ(uint32_t(PHXN_VCN_F_COHERENT_MC), 4u);
     CHECK_EQ(uint32_t(PHXN_VCN_CTX_F_MC_ARENA), 1u);
+    // Stage 9A bulk transfer: a new selector and struct, with selector 126 untouched.
+    CHECK_EQ(uint32_t(PHXN_SEL_VCN_BULK_IO), 127u);
+    CHECK_EQ(uint32_t(PHXN_VCN_BULK_IO_MAX), 32u << 20);
+    CHECK_EQ(uint32_t(PHXN_VCN_BULK_BO_TO_ARENA), 1u);
+    CHECK_EQ(uint32_t(PHXN_VCN_BULK_ARENA_TO_BO), 2u);
+    CHECK_EQ(offsetof(phxn_vcn_bulk_io, bytes), 12u);
+    CHECK_EQ(offsetof(phxn_vcn_bulk_io, arena_offset), 16u);   // 8-byte aligned on the wire
+    CHECK_EQ(offsetof(phxn_vcn_bulk_io, bo_offset), 24u);
+    CHECK_EQ(offsetof(phxn_vcn_bulk_io, status), 32u);
+    CHECK_EQ(offsetof(phxn_vcn_bulk_io, copied), 36u);
 }
 
 static void testCtxValidation() {
