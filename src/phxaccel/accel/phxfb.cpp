@@ -686,6 +686,7 @@ class PhxAMDFB : public IOFramebuffer {
 
     void curInitBuffer() {
         if (fCurBuf || !fMmio || fMmio->getLength() < phx::dcnzc::kMinMmioBytes) return;
+        fHiDpi.setCursorPtes(nullptr, 0, 0);   // until every PTE is resident
         IOBufferMemoryDescriptor *buffer = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
             kernel_task, kIODirectionInOut | kIOMemoryPhysicallyContiguous,
             phx::dcncur::kCursorTotalBytes, phx::dcnzc::kPhysPageMask);
@@ -731,12 +732,16 @@ class PhxAMDFB : public IOFramebuffer {
         curFlushSlot(0);
         curFlushSlot(1);
         fCurBufReady = true;
+        // The scaled transaction maps these in every slot's flat table and extends the VM context
+        // over the whole table, so the cursor fetch is translated through the live HUBP VMID.
+        fHiDpi.setCursorPtes(fCurPtes, phx::dcncur::kCursorPageStart, phx::dcncur::kCursorTotalPages);
     }
 
     void curFreeBuffer() {
         fCurBufReady = false;
         fCurHasImage = false;
         fCurHwEnabled = false;
+        fHiDpi.setCursorPtes(nullptr, 0, 0);
         if (fCurScratch) {
             IOFree(fCurScratch, phx::dcncur::kCursorSlotBytes);
             fCurScratch = nullptr;
@@ -788,6 +793,29 @@ class PhxAMDFB : public IOFramebuffer {
         return m;
     }
 
+    // #29's scaled HiDPI session owns scanout once its transaction has latched (the native HOME
+    // in zcHandOffScaledLocked clears fZcArmed). A bound, armed session whose active slot page
+    // table carries the cursor BO PTEs (installed by fillPageTable for every frame) is a valid
+    // cursor frame path. Suspended (display asleep) or non-scaled modes stay fail-closed.
+    bool scaledCursorActive() const {
+        return fHiDpiTrial && kDcnScalerPathVerified && fHiDpi.ready() &&
+            fHiDpi.boundLease() != 0 && fScanout.armed() && !fHiDpi.suspended() &&
+            !fDisplayAsleep && fModes.count && fModes.mode[fModes.current].scaled;
+    }
+
+    // The slot whose VA/VMID HUBP is scanning, and therefore the slot whose cursor-BO PTEs the
+    // cursor fetch will be translated through. -1 means neither path currently owns scanout.
+    int cursorActiveSlot() const {
+        const bool frontOk = fZcFrontSlot >= 0 &&
+            fZcFrontSlot < static_cast<int>(phx::dcnzc::kSlotCount);
+        switch (phx::dcncur::cursorFramePath(fZcArmed, frontOk, scaledCursorActive())) {
+        case phx::dcncur::CursorFramePath::kNative: return fZcFrontSlot;
+        case phx::dcncur::CursorFramePath::kScaled: return static_cast<int>(fScanout.snapshot().slot);
+        case phx::dcncur::CursorFramePath::kNone:
+        default: return -1;
+        }
+    }
+
     phx::dcncur::CursorEligibility cursorEligibility(bool gate) const {
         phx::dcncur::CursorEligibility e{};
         e.gate = gate;
@@ -795,25 +823,49 @@ class PhxAMDFB : public IOFramebuffer {
         e.hasImage = fCurHasImage;
         e.armed = fZcArmed;
         e.frontSlotOk = fZcFrontSlot >= 0 && fZcFrontSlot < static_cast<int>(phx::dcnzc::kSlotCount);
+        e.scaledActive = scaledCursorActive();
+        e.powered = !fDisplayAsleep;
         e.tripped = fCurTripped;
         e.stopping = fStopping;
         return e;
     }
 
     // Program the cached image/position under the caller's fZcLock, taking the OTG update lock for the
-    // register write window. Shared by the image/state updates and the runtime gate enable.
+    // register write window. Shared by the image/state updates and the runtime gate enable. The
+    // slot follows whichever frame path owns scanout (native front slot or the scaled session's
+    // live slot); no path means nothing to point the cursor at, so this is a no-op.
     bool curProgramLocked() {
+        const int slot = cursorActiveSlot();
+        if (slot < 0) return false;
         if (!zcLockOtg(true)) {
             OSAddAtomic64(1, &gCurErrors);
             return false;
         }
-        curProgramActiveInLock(static_cast<uint32_t>(fZcFrontSlot), fCurBufIdx);
+        curProgramActiveInLock(static_cast<uint32_t>(slot), fCurBufIdx);
         const bool unlocked = zcLockOtg(false);
         if (!unlocked) {
             OSAddAtomic64(1, &gCurErrors);
             curWriteDisabledInLock();
         }
         return unlocked && !fCurTripped;
+    }
+
+    // Installed in the scaled session. It runs with that session's OTG update lock held and HUBP
+    // either just moved to `slot` (>= 0) or about to leave our slots (< 0). The cursor BO is not
+    // mapped in the firmware VMID, so a leaving pipe must have the enable bits cleared first.
+    static bool curScaledProgramThunk(void *ctx, int32_t slot) {
+        PhxAMDFB *fb = static_cast<PhxAMDFB *>(ctx);
+        return fb ? fb->curScaledProgramInOtgLock(slot) : false;
+    }
+    bool curScaledProgramInOtgLock(int32_t slot) {
+        const bool gate = __atomic_load_n(&gPhxHwCursor, __ATOMIC_ACQUIRE);
+        if (slot < 0 || slot >= static_cast<int32_t>(phx::dcnzc::kSlotCount) ||
+            !gate || !fCurBufReady || !fCurHasImage || fCurTripped || fStopping || fDisplayAsleep) {
+            curWriteDisabledInLock();   // fail-closed: never leave an address this VMID cannot map
+            return false;
+        }
+        curProgramActiveInLock(static_cast<uint32_t>(slot), fCurBufIdx);
+        return fCurHwEnabled;
     }
 
     void curProgramActiveInLock(uint32_t slotIndex, uint32_t bufIdx) {
@@ -1873,6 +1925,7 @@ public:
         if (phx::dcnzc::scaledHandoff == phxHiDpiHandoff) phx::dcnzc::scaledHandoff = nullptr;
         if (phx::dcnzc::scaledResult == &PhxAMDFB::hiDpiResult) phx::dcnzc::scaledResult = nullptr;
         if (gHiDpiFb == this) gHiDpiFb = nullptr;
+        fScanout.setCursorProgram(nullptr, nullptr);
         // The instance is going away: close the trial explicitly. end() no longer does it (a
         // clean native return must keep the operator's opt-in armed for the next scaled switch).
         fHiDpi.endTrial();
@@ -3432,7 +3485,6 @@ public:
         using namespace phx::dcncur;
         const bool gate = __atomic_load_n(&gPhxHwCursor, __ATOMIC_ACQUIRE);
         CursorEligibility eligible = cursorEligibility(gate);
-        eligible.armed = eligible.armed && !fZcTripped;
         if (cursorUpdateAction(eligible) != CursorAction::kProgram) {
             curDisableLocked();
             IOLockUnlock(fZcLock);
@@ -3457,7 +3509,6 @@ public:
         using namespace phx::dcncur;
         const bool gate = __atomic_load_n(&gPhxHwCursor, __ATOMIC_ACQUIRE);
         CursorEligibility eligible = cursorEligibility(gate);
-        eligible.armed = eligible.armed && !fZcTripped;
         if (cursorUpdateAction(eligible) != CursorAction::kProgram) {
             curDisableLocked();
             IOLockUnlock(fZcLock);
@@ -3882,6 +3933,9 @@ bool PhxAMDFB::start(IOService *provider)
     if (fMmio) fScanout.wire(phx::hidpi::MmioOps{dcnMmioRead, dcnMmioWrite, fMmio},
                              phx::hidpi::scanout::Timing{dcnDelayUs, nullptr, 10000, 50000});
     fHiDpi.wire(&fScanout, &PhxAMDFB::hiDpiClock);
+    // The scaled transaction re-points the cursor inside its own OTG-locked address switch (and
+    // clears it before the native HOME), so no fetch ever sees a VA the live VMID cannot map.
+    fScanout.setCursorProgram(&PhxAMDFB::curScaledProgramThunk, this);
     hiDpiTableInit();
     IOLockLock(fZcLock);
     if (fHiDpiTrial && kDcnScalerPathVerified && fHiDpi.ready()) {
