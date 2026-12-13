@@ -28,6 +28,19 @@ pure-C++17 register/layout helpers in `src/phxaccel/accel/phx_dcn_cursor.h`.
   `PRIMARY_SURFACE_ADDRESS`, `PhxAMDFB` updates `CURSOR_SURFACE_ADDRESS` for
   the target zero-copy VMID slot (or disables the hardware cursor on return to
   VMID 0 / HOME).
+- **Scaled HiDPI coexistence**: the `#29` scaled session explicitly HOMEs the
+  native zero-copy path (`fZcArmed = false`) and owns HUBP through its own
+  four-slot transaction. `cursorEligibility()` therefore accepts a second frame
+  path: a bound, armed scaled session (`fScanout.armed()`,
+  `fHiDpi.boundLease()`) whose active slot's page table carries the same cursor
+  BO PTEs. `fillPageTable()` maps the cursor PTEs at the top of every scaled
+  slot and `programContext()` spans the whole 8192-entry table. The session
+  calls back into the framebuffer while its OTG update lock is held: it
+  disables the cursor before the VMID/address switch, re-points it at the new
+  slot after the switch, and disables it again before the HOME on rollback, so
+  no cursor fetch is ever translated through a VMID that does not map its BO.
+  The cursor VA, hotspot and DST offset follow the scaled
+  backing(`2880x1800`)->raster(`2560x1600`) mapping.
 - **`IOFramebuffer` integration**:
   - `getAttribute(kIOHardwareCursorAttribute)` reports capability when the
     cursor buffer and full DCN MMIO window are available and un-tripped.
@@ -124,6 +137,48 @@ test binaries pass; see
 for the candidate hashes and the two pre-existing test failures
 (`test_build34_*` ABI pins and the nmplugin mock link) reproduced on pristine
 `origin/main`.
+
+## Stage 2B offline fix — scaled HiDPI eligibility, December 13, 2026
+
+Live Stage 2 showed native `2560x1600` hardware cursor working (0.37-0.60
+flips/move, `hwcur_errors=0`, DPMS recovery and teardown clean) while scaled
+HiDPI `1440x900 @2x` (`2880x1800` backing) stayed on the software cursor
+(`hwcur_moves=0`, 1.22 flips/move). The scaled zero-copy/async path itself was
+healthy (`scaled_attempts == scaled_handed`, 0 faults).
+
+Root cause and fix:
+
+1. **Eligibility was native-only.** `cursorEligibility()` required
+   `fZcArmed`/`fZcFrontSlot`, but the scaled handoff takes the native HOME
+   first (`phxfb.cpp` `zcHomeLocked`, `fZcArmed = false`). Eligibility now
+   accepts `cursorFramePath() == kScaled` when the scaled session is bound,
+   armed, powered and in a scaled mode; every other precondition still fails
+   closed (gate, BO, cached image, fault, teardown, DPMS).
+2. **Cursor BO was not reachable through the scaled VMID.** The scaled
+   transaction zeroed the slot table above the plane and programmed a
+   plane-sized VM context, so the cursor VA at the top of the table would have
+   faulted. `Backing` now carries the cursor PTEs; `fillPageTable()` installs
+   them at `8160..8191` and `programContext()` spans `kMaxPages`. The
+   pure predicates `cursorPteRangeValid()` / `cursorContextPages()` are shared
+   with the host tests.
+3. **Slot rotation.** Each scaled frame swaps to another slot (own VA/VMID).
+   The session calls a cursor hook under its OTG update lock: disable before
+   the VMID/address write, re-point at the new slot after it, disable before
+   the HOME on rollback. `cursorActiveSlot()` selects the native front slot or
+   `fScanout.snapshot().slot` for the image/position/toggle paths.
+4. **Mode switch / DPMS.** `setDisplayMode()` still disables at the old
+   geometry; the first scaled frame that latches re-programs from the cached
+   image at the new backing->raster mapping. DPMS off clears visibility and
+   disables; wake restores from cache. The runtime `0 -> 1` toggle re-programs
+   immediately when a frame path is active; as with native, a WindowServer that
+   booted on the software cursor still needs a display/cursor re-probe to hand
+   the cursor over (IOFramebuffer capability is per display-online event).
+
+New host coverage in `tests/test_phx_dcn_cursor.cpp`: the frame-path selector,
+scaled eligibility with `fZcArmed == false`, the fail-closed matrix around
+scaled activation, cursor-PTE placement/context-range rules and per-slot VA
+reachability, and scaled mode-switch/DPMS transitions with the
+`2880x1800 -> 2560x1600` DST mapping.
 
 ## Live Radeon 780M hardware test, November 27, 2026
 

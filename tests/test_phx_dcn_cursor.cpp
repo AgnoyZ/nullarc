@@ -356,6 +356,128 @@ static void testRepackCursorImage32() {
     assert(!repackCursorImage32(src.data(), 33, 64, dst.data(), 256, static_cast<uint32_t>(dst.size())));
 }
 
+// The scaled HiDPI path owns scanout while the native zero-copy path is explicitly homed
+// (fZcArmed == false). Eligibility must accept that as a second, equal frame path: the cursor
+// BO PTEs travel with every scaled slot table and are fetched through the live HUBP VMID.
+// Everything else (gate off, no image/BO, fault, teardown, DPMS off) still fails closed.
+static void testScaledEligibilityAndFramePath() {
+    using FP = CursorFramePath;
+    assert(cursorFramePath(false, false, false) == FP::kNone);
+    assert(cursorFramePath(false, true, false) == FP::kNone);
+    assert(cursorFramePath(true, true, false) == FP::kNative);
+    assert(cursorFramePath(true, false, false) == FP::kNone);   // armed but no slot: fail closed
+    assert(cursorFramePath(false, false, true) == FP::kScaled);
+    assert(cursorFramePath(false, true, true) == FP::kScaled);
+    assert(cursorFramePath(true, true, true) == FP::kNative);   // native wins when fully valid
+
+    // Native-shaped literal (7 fields) is still a native, powered cursor.
+    CursorEligibility native{true, true, true, true, true, false, false};
+    assert(native.scaledActive == false && native.powered == true);
+    assert(cursorEligible(native));
+    assert(cursorToggleAction(true, native) == CursorAction::kProgram);
+
+    // Scaled mode: armed/frontSlotOk are false exactly as the live Stage 2 failure showed.
+    CursorEligibility scaled{true, true, true, false, false, false, false};
+    scaled.scaledActive = true;
+    assert(cursorEligible(scaled));
+    assert(cursorUpdateAction(scaled) == CursorAction::kProgram);
+    assert(cursorToggleAction(true, scaled) == CursorAction::kProgram);
+    assert(cursorFramePath(scaled.armed, scaled.frontSlotOk, scaled.scaledActive) == FP::kScaled);
+
+    // Scaled active does not rescue any other precondition.
+    struct Case { bool gate, buf, image, tripped, stopping, powered; };
+    for (Case c : {Case{false, true, true, false, false, true},
+                   Case{true, false, true, false, false, true},
+                   Case{true, true, false, false, false, true},
+                   Case{true, true, true, true, false, true},
+                   Case{true, true, true, false, true, true},
+                   Case{true, true, true, false, false, false}}) {
+        CursorEligibility e{};
+        e.gate = c.gate; e.bufReady = c.buf; e.hasImage = c.image;
+        e.tripped = c.tripped; e.stopping = c.stopping; e.powered = c.powered;
+        e.armed = false; e.frontSlotOk = false; e.scaledActive = true;
+        assert(!cursorEligible(e));
+        assert(cursorUpdateAction(e) == CursorAction::kDisable);
+        assert(cursorToggleAction(true, e) == CursorAction::kNone);
+    }
+
+    // Neither frame path owns scanout: not eligible even with a cached image.
+    CursorEligibility idle{true, true, true, false, false, false, false};
+    assert(!cursorEligible(idle));
+    assert(cursorUpdateAction(idle) == CursorAction::kDisable);
+
+    // Native armed but the front slot is stale: scaledActive must not be required to be false,
+    // but an invalid native path alone is not enough.
+    CursorEligibility staleNative{true, true, true, true, false, false, false};
+    assert(!cursorEligible(staleNative));
+    staleNative.scaledActive = true;   // the scaled session is the live owner
+    assert(cursorEligible(staleNative));
+}
+
+// The cursor BO occupies the top 32 entries of every scanout slot's 8192-entry flat table. The
+// plane fill must not overlap it, and HUBP's VM context must span the whole table or the fetch
+// at cursorVaForSlot() lands outside the translated range.
+static void testScaledCursorPtePlacement() {
+    // 2880x1800x4 = 5063 pages of plane in front of the cursor range.
+    assert(cursorPteRangeValid(5063u, kCursorPageStart, kCursorTotalPages));
+    assert(cursorPteRangeValid(phx::dcnzc::kMaxScanoutPages, kCursorPageStart, kCursorTotalPages));
+    assert(!cursorPteRangeValid(0u, kCursorPageStart, kCursorTotalPages));
+    assert(!cursorPteRangeValid(5063u, 0u, kCursorTotalPages));               // overlaps the plane
+    assert(!cursorPteRangeValid(5063u, 5062u, kCursorTotalPages));            // one page too low
+    assert(!cursorPteRangeValid(5063u, kCursorPageStart, 0u));                // nothing to map
+    assert(!cursorPteRangeValid(5063u, kCursorPageStart, kCursorTotalPages + 1u));
+    assert(!cursorPteRangeValid(5063u, kCursorPageStart + 1u, kCursorTotalPages));
+    assert(!cursorPteRangeValid(phx::dcnzc::kMaxScanoutPages + 1u, kCursorPageStart, kCursorTotalPages));
+
+    // Context range: kMaxPages when the BO is resident, otherwise only the plane.
+    assert(cursorContextPages(true, 5063u) == phx::dcnzc::kMaxPages);
+    assert(cursorContextPages(false, 5063u) == 5063u);
+    assert(cursorContextPages(true, phx::dcnzc::kMaxScanoutPages) == phx::dcnzc::kMaxPages);
+
+    // The cursor VA of every slot is exactly inside the extended context range.
+    for (uint32_t slot = 0; slot < phx::dcnzc::kSlotCount; ++slot) {
+        const uint64_t base = phx::dcnzc::slotVa(slot);
+        for (uint32_t buf = 0; buf < kCursorBufferCount; ++buf) {
+            const uint64_t va = cursorVaForSlot(slot, buf);
+            assert(va >= base && va + kCursorSlotBytes <= base + phx::dcnzc::kPageBytes * phx::dcnzc::kMaxPages);
+        }
+    }
+}
+
+// A mode switch and a DPMS power-down must both fail closed; the cached image survives so the
+// next eligible update (new scaled frame / wake) restores the cursor without a resend.
+static void testScaledModeAndPowerTransitions() {
+    CursorEligibility e{true, true, true, false, false, false, false};
+    e.scaledActive = true;
+    assert(cursorEligible(e));
+
+    // DPMS off: powered false, visibility cleared, hardware disabled, image kept.
+    e.powered = false;
+    assert(!cursorEligible(e));
+    assert(cursorUpdateAction(e) == CursorAction::kDisable);
+    const CursorMapping scaled{2880, 1800, 2560, 1600, 24000u, 24000u};
+    assert(!computeCursorPosition(1800, 900, false, 64, 64, scaled).visible);
+
+    // Wake: powered true, same cached image and the still-bound scaled session -> program again.
+    e.powered = true;
+    assert(cursorUpdateAction(e) == CursorAction::kProgram);
+
+    // Mode switch: curModeChangedLocked clears visibility and disables; the scaled session is
+    // not armed yet, so the cursor stays off until the first frame latches.
+    e.scaledActive = false;
+    assert(!cursorEligible(e));
+    assert(cursorTransitionDisables(true));
+    assert(!cursorTransitionDisables(false));
+
+    // The first scaled frame latches: the session hook installed the cursor BO PTEs and the
+    // cursor can be restored at the new backing->raster mapping.
+    e.scaledActive = true;
+    assert(cursorEligible(e));
+    const CursorMapping switched{2880, 1800, 2560, 1600, 24000u, 24000u};
+    const PositionRegs pos = computeCursorPosition(1800, 900, true, 64, 64, switched);
+    assert(pos.visible && pos.dstOffsetReg == 1600u);
+}
+
 int main() {
     testRegisterOffsetsAndLayout();
     testPitchAndLinesPerChunk();
@@ -365,6 +487,9 @@ int main() {
     testEdgeAndNegativeCoordinates();
     testEligibilityAndToggleStateMachine();
     testRuntimeToggleRetainsImage();
+    testScaledEligibilityAndFramePath();
+    testScaledCursorPtePlacement();
+    testScaledModeAndPowerTransitions();
     testRepackCursorImage32();
     return 0;
 }

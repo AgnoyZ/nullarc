@@ -87,6 +87,25 @@ inline constexpr uint64_t cursorVaForSlot(uint32_t zcSlotIndex, uint32_t bufferI
         static_cast<uint64_t>(bufferIndex % kCursorBufferCount) * kCursorSlotBytes;
 }
 
+// A scanout slot's flat page table has kMaxPages entries. The plane fills [0, scanoutPages) and
+// the cursor BO lives at the top [kCursorPageStart, kMaxPages). The plane fill zeroes every entry
+// above the plane, so the two ranges must not overlap or the cursor would silently disappear.
+inline constexpr bool cursorPteRangeValid(uint32_t scanoutPages, uint32_t reservedStart,
+                                          uint32_t reservedCount) {
+    if (!scanoutPages || scanoutPages > phx::dcnzc::kMaxScanoutPages) return false;
+    if (!reservedCount || reservedCount > phx::dcnzc::kMaxPages) return false;
+    if (reservedStart < scanoutPages) return false;
+    return static_cast<uint64_t>(reservedStart) + reservedCount <= phx::dcnzc::kMaxPages;
+}
+
+// HUBP's VM context covers [slotVa, slotVa + pages * kPageBytes). A cursor BO mapped at the top
+// of the table is only reachable when the context spans the whole flat table; otherwise the
+// fetch at cursorVaForSlot() would be outside the translated range (and fault). The native path
+// already does this (contextPages = kMaxPages once the cursor BO is resident).
+inline constexpr uint32_t cursorContextPages(bool cursorResident, uint32_t scanoutPages) {
+    return cursorResident ? phx::dcnzc::kMaxPages : scanoutPages;
+}
+
 inline constexpr bool selectCursorPitch(uint32_t width, uint32_t &pitchPixelsOut, uint32_t &hwPitchOut) {
     if (width == 0 || width > kMaxCursorDim) return false;
     if (width <= 64u) {
@@ -227,18 +246,46 @@ inline constexpr PositionRegs computeCursorPosition(int32_t topLeftX, int32_t to
 // image/state updates, the zero-copy latch hook, the runtime gate toggle and the DPMS/mode-switch
 // teardowns cannot drift apart, and the host tests can exercise every transition without MMIO.
 
+// Which display path currently owns HUBP's scanout (and therefore which slot's VA the cursor BO
+// must be fetched through). The two paths are mutually exclusive: #29's scaled session performs
+// the native HOME before its first frame (fZcArmed = false), and end() restores the firmware
+// surface before native zero-copy can re-arm.
+enum class CursorFramePath : uint8_t {
+    kNone,
+    kNative,   // #30 native zero-copy owns a VMID slot named by fZcFrontSlot
+    kScaled,   // #29 scaled HiDPI session owns the slot in fScanout.snapshot()
+};
+
+// Native wins only when both its arming bit AND a valid front slot agree. An armed #30 with no
+// usable front slot is fail-closed: there is no slot VA to point the cursor at. The scaled path
+// is accepted only when the caller has independently verified the bound session, the live slot,
+// the cursor BO PTEs in that slot's table and a powered display (see scaledCursorActive()).
+inline constexpr CursorFramePath cursorFramePath(bool armed, bool frontSlotOk, bool scaledActive) {
+    if (armed && frontSlotOk) return CursorFramePath::kNative;
+    if (scaledActive) return CursorFramePath::kScaled;
+    return CursorFramePath::kNone;
+}
+
 struct CursorEligibility {
     bool gate;         // debug.phxfb_hwcursor
     bool bufReady;     // the cursor BO and its PTEs are resident
     bool hasImage;     // a converted image is cached in the cursor BO
-    bool armed;        // DCN owns scanout through a zero-copy VMID slot
+    bool armed;        // DCN owns native scanout through a zero-copy VMID slot
     bool frontSlotOk;  // fZcFrontSlot names one of those slots
     bool tripped;      // a prior MMIO error latched the cursor off
     bool stopping;
+    // #29's scaled HiDPI session owns scanout (native HOME already taken), the session is bound
+    // to a scaled mode and the cursor BO PTEs travel with its active slot's page table. Defaults
+    // false so the native-only struct literals keep their meaning.
+    bool scaledActive = false;
+    // Display is on (DPMS). A slept panel must never program a cursor; the cached image is kept
+    // for the wake path. Defaults true so pre-existing native literals stay "powered on".
+    bool powered = true;
 };
 
 inline constexpr bool cursorEligible(const CursorEligibility &e) {
-    return e.gate && e.bufReady && e.hasImage && e.armed && e.frontSlotOk && !e.tripped && !e.stopping;
+    return e.gate && e.bufReady && e.hasImage && e.powered && !e.tripped && !e.stopping &&
+        cursorFramePath(e.armed, e.frontSlotOk, e.scaledActive) != CursorFramePath::kNone;
 }
 
 enum class CursorAction { kNone, kProgram, kDisable };

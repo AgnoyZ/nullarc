@@ -51,6 +51,10 @@
 // slot VAs, the aperture rule -- are #30's and are NOT re-declared here (b8facd1). This file
 // adds only what the scaled transaction needs: the DSCL/DLG/OTG half and the rollback.
 #include "phx_dcn_zerocopy.h"
+// The double-buffered hardware cursor BO shares each scanout slot's flat page table (top 32
+// PTEs). Its placement/context predicates live in the cursor header so the transaction and the
+// host tests use exactly the same rule.
+#include "phx_dcn_cursor.h"
 
 namespace phx {
 namespace hidpi {
@@ -325,6 +329,13 @@ struct Backing {
     const TableSet *tables = nullptr;
     bool (*physPage)(void *ctx, uint32_t pageIndex, uint64_t &phys) = nullptr;
     void *physCtx = nullptr;
+    // Optional reserved PTEs (the hardware cursor BO) mapped at the top of every slot's flat
+    // table. The caller owns the array; fillPageTable() copies it synchronously. When present,
+    // the VM context spans the whole table so the cursor fetch at cursorVaForSlot() translates.
+    // Zero means a cursor-less transaction (the existing scaled path).
+    const uint64_t *reservedPtes = nullptr;
+    uint32_t reservedPageStart = 0;
+    uint32_t reservedPageCount = 0;
 };
 
 inline constexpr uint32_t vmidForSlot(uint32_t slot) { return kFirstVmid + slot; }
@@ -588,6 +599,15 @@ public:
     void setPanel(const PanelGeometry &g) { fPanel = g; }
     void setDppClock(const DppClock &d) { fDpp = d; }
     void setScalerVerified(bool verified) { fScalerVerified = verified; }
+    // Hardware-cursor follow hook. Called while this session holds the OTG update lock:
+    //   slot >= 0: HUBP was just moved to `slot`'s VMID/VA; (re)program the cursor for that VA.
+    //   slot <  0: HUBP is about to leave our slots (HOME/rollback); disable the cursor first so
+    //              a fetch can never be translated through a VMID that does not map its BO.
+    // The callback returns true when a cursor is (still) enabled; the transaction ignores the
+    // value -- the frame flip must not fail because of the cursor -- but the callback itself is
+    // responsible for writing the disable bits on every failure path (fail-closed).
+    using CursorProgramFn = bool (*)(void *ctx, int32_t slot);
+    void setCursorProgram(CursorProgramFn fn, void *ctx) { fCursorProgram = fn; fCursorCtx = ctx; }
     bool scalerVerified() const { return fScalerVerified; }
     const PanelGeometry &panel() const { return fPanel; }
     const Snapshot &snapshot() const { return fSnap; }
@@ -690,18 +710,25 @@ public:
         const uint32_t priorSurfCfg = fSnap.value[indexOf(kRegHubpSurfaceConfig)];
         const uint32_t priorCnvc = fSnap.value[indexOf(kRegCnvcPixelFormat)];
         r.stage = kStageContext;
+        const uint32_t ctxPages = phx::dcncur::cursorContextPages(b.reservedPageCount != 0, pages);
         bool ok = mmioWrite(kRegHubpSysAperLow, fSnap.apertureLow) &&
                   mmioWrite(kRegHubpSysAperHigh, fSnap.apertureHigh) &&
                   mmioWrite(kRegHubpL1TlbCntl, kL1TlbEnableSysMode3) &&
-                  programContext(vmidForSlot(slot), slotVa(slot), pages, b.tables->slot[slot].phys);
+                  programContext(vmidForSlot(slot), slotVa(slot), ctxPages, b.tables->slot[slot].phys);
         r.stage = kStageAddress;
         ok = ok && peersIdle() &&
              mmioWrite(kRegHubpPitch, (pitchPixels - 1u) & kStrideMask) &&
              rmw(kRegHubpSurfaceConfig, kFormatMask | kOrientationMask, dcnFormat) &&
-             rmw(kRegCnvcPixelFormat, kFormatMask, dcnFormat) &&
+             rmw(kRegCnvcPixelFormat, kFormatMask, dcnFormat);
+        // The cursor BO is translated through HUBP's VMID: disable it before the VMID/address
+        // change and re-point it at the new slot inside the same OTG-locked window, so no fetch
+        // can ever see a VA that the new context does not map.
+        if (ok && fCursorProgram) (void)fCursorProgram(fCursorCtx, -1);
+        ok = ok &&
              mmioWrite(kRegHubpVmid0, (priorVmid & ~0xfu) | vmidForSlot(slot)) &&
              mmioWrite(kRegHubpPrimHi, static_cast<uint32_t>(slotVa(slot) >> 32) & kSurfaceHiMask) &&
              mmioWrite(kRegHubpPrimLo, static_cast<uint32_t>(slotVa(slot)));
+        if (ok && fCursorProgram) (void)fCursorProgram(fCursorCtx, static_cast<int32_t>(slot));
         (void)lock(false);
         if (!ok) {
             const bool locked = lock(true);
@@ -1160,6 +1187,17 @@ private:
 
     bool fillPageTable(const Backing &b, const TableSlot &dst, uint32_t pageCount) const {
         if (!dst.table || !b.physPage || pageCount > kMaxPages) return false;
+        // Validate the reserved (cursor BO) range and every entry before touching the table:
+        // an invalid mapping must leave the whole transaction refused, never half-written.
+        if (b.reservedPageCount) {
+            if (!b.reservedPtes ||
+                !phx::dcncur::cursorPteRangeValid(pageCount, b.reservedPageStart, b.reservedPageCount))
+                return false;
+            for (uint32_t i = 0; i < b.reservedPageCount; ++i) {
+                const uint64_t page = b.reservedPtes[i] & kPhysPageMask;
+                if (b.reservedPtes[i] != (page | kPteLeafFlags) || !validPhysPage(page)) return false;
+            }
+        }
         for (uint32_t page = 0; page < kMaxPages; ++page) dst.table[page] = 0;
         for (uint32_t page = 0; page < pageCount; ++page) {
             uint64_t phys = 0;
@@ -1168,6 +1206,10 @@ private:
             if (!encodeLeaf(phys, pte)) return false;
             dst.table[page] = pte;
         }
+        // The cursor BO the plane fill just zeroed. It is mapped at a fixed top-of-table offset
+        // in every slot, so the same VA offset stays valid as swap() rotates frames.
+        for (uint32_t i = 0; i < b.reservedPageCount; ++i)
+            dst.table[b.reservedPageStart + i] = b.reservedPtes[i];
 #if defined(__x86_64__) && defined(KERNEL)
         // DCN/MMHUB walks this root through its own cache. Write back every 64-byte line of the
         // 64 KiB table and fence before the context can point at it, so a stale cached line can
@@ -1383,7 +1425,8 @@ private:
             r.failDetail = 0x102u;
         } else if (!(ctxOk = mmioWrite(kRegHubpL1TlbCntl, kL1TlbEnableSysMode3))) {
             r.failDetail = 0x103u;
-        } else if (!(ctxOk = programContext(kFirstVmid, slotVa(0), pages,
+        } else if (!(ctxOk = programContext(kFirstVmid, slotVa(0),
+                                            phx::dcncur::cursorContextPages(b.reservedPageCount != 0, pages),
                                             b.tables->slot[0].phys, &ctxStep))) {
             r.failDetail = ctxStep;
         }
@@ -1399,9 +1442,14 @@ private:
             (void)lock(false);
             return recover(r, kTxMmio);
         }
+        // The cursor BO is translated through HUBP's VMID: disable it before the VMID/address
+        // change and re-point it at slot 0 inside the same OTG-locked window.
+        if (fCursorProgram) (void)fCursorProgram(fCursorCtx, -1);
         ok = mmioWrite(kRegHubpVmid0, (vmidReg & ~0xfu) | kFirstVmid) &&
              mmioWrite(kRegHubpPrimHi, static_cast<uint32_t>(slotVa(0) >> 32) & kSurfaceHiMask) &&
-             mmioWrite(kRegHubpPrimLo, static_cast<uint32_t>(slotVa(0))) && lock(false);
+             mmioWrite(kRegHubpPrimLo, static_cast<uint32_t>(slotVa(0)));
+        if (ok && fCursorProgram) (void)fCursorProgram(fCursorCtx, 0);
+        ok = ok && lock(false);
         if (!ok) {
             r.failDetail = 2;
             (void)lock(false);
@@ -1464,6 +1512,10 @@ private:
         const uint32_t homeVmid = fSnap.value[indexOf(kRegHubpVmid0)] & 0xfu;
         r.stage = kStageHome;
         if (!lock(true)) { r.status = kTxHomeFailed; return r; }
+        // The pipe is about to leave this session's slots: the cursor BO is not mapped in the
+        // firmware VMID, so its enable bits must be cleared before the address changes. Done
+        // under the same OTG lock that performs the HOME.
+        if (fCursorProgram) (void)fCursorProgram(fCursorCtx, -1);
         const bool wrote = mmioWrite(kRegHubpVmid0, (fSnap.value[indexOf(kRegHubpVmid0)] & ~0xfu) | homeVmid) &&
                            mmioWrite(kRegHubpPrimHi, homeHi) &&
                            mmioWrite(kRegHubpPrimLo, homeLo);
@@ -1541,6 +1593,8 @@ private:
     bool fOwned[kSlotCount] = {};
     uint32_t fOwnedContext[kSlotCount][kContextFields] = {};
     Snapshot fSnap{};
+    CursorProgramFn fCursorProgram = nullptr;
+    void *fCursorCtx = nullptr;
 };
 
 }  // namespace scanout
