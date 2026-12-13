@@ -360,6 +360,7 @@ static void testSubmitWait() {
 
 static void testInflightAndRecovery() {
     Dev d;
+    d.dev.setAutoRecover(1);   // this test covers the OPT-IN power-cycle recovery path
     phxn_vcn_ctx_out out{};
     uint32_t h = 0;
     CHECK(d.dev.create(1, mkCtx(), mkInfo(8), false, false, &h, &out) == Status::Ok);
@@ -378,6 +379,7 @@ static void testInflightAndRecovery() {
     CHECK_EQ(wo.state, 2u);
     CHECK_EQ(d.be.diagCalls, 1u);       // the timeout diagnosis ran once, before recovery
     CHECK_EQ(d.be.lastDiagSeq, 1u);
+    CHECK_EQ(d.dev.lastStep(), 30u);   // wait timeout breadcrumb
     CHECK_EQ(d.dev.resets(), 1u);
     CHECK_EQ(d.be.powerDowns, 1u);
     CHECK_EQ(d.be.powerUps, 2u);   // create + the one recovery
@@ -400,6 +402,7 @@ static void testInflightAndRecovery() {
 
 static void testKickFailureAndStickyFault() {
     Dev d;
+    d.dev.setAutoRecover(1);   // this test covers the OPT-IN power-cycle recovery path
     phxn_vcn_ctx_out out{};
     uint32_t h = 0;
     CHECK(d.dev.create(1, mkCtx(), mkInfo(8), false, false, &h, &out) == Status::Ok);
@@ -407,6 +410,7 @@ static void testKickFailureAndStickyFault() {
     phxn_vcn_submit_out so{};
     CHECK(d.dev.submit(1, mkSubmit(h), true, true, &so) == Status::NotReady);
     CHECK_EQ(d.dev.decodes(), 0ull);
+    CHECK_EQ(d.dev.lastStep(), 31u);   // kick-failure breadcrumb
     CHECK_EQ(d.dev.resets(), 1u);
     CHECK(d.dev.submit(1, mkSubmit(h), true, true, &so) == Status::NotReady);
 
@@ -426,6 +430,48 @@ static void testKickFailureAndStickyFault() {
     uint32_t h3 = 0;
     CHECK(d.dev.create(1, mkCtx(), mkInfo(8), false, false, &h3, &out) == Status::NotReady);
     CHECK_EQ(out.status, static_cast<uint32_t>(Status::NotReady));
+}
+
+// Stage 10F: the DEFAULT recovery policy (debug.phx_vcn_auto_recover = 0). A timeout or a failed kick faults the
+// context, records the step and still runs the diagnostic capture, but does NOT power-cycle the block: the old
+// unconditional recover() re-booted DPG/SMU on every wedge, which is the 8D/9D dual-reset wake storm.
+static void testNoAutoRecoverByDefault() {
+    Dev d;
+    CHECK(!d.dev.autoRecover());   // default 0
+    phxn_vcn_ctx_out out{};
+    uint32_t h = 0;
+    CHECK(d.dev.create(1, mkCtx(), mkInfo(8), false, false, &h, &out) == Status::Ok);
+    const uint32_t ups = d.be.powerUps;
+    phxn_vcn_submit_out so{};
+    CHECK(d.dev.submit(1, mkSubmit(h), true, true, &so) == Status::Ok);
+    phxn_vcn_wait_in wi{};
+    wi.handle = h;
+    wi.fence_seq = so.fence_seq;
+    wi.timeout_ms = 1;
+    phxn_vcn_wait_out wo{};
+    CHECK(d.dev.wait(1, wi, true, &wo) == Status::Timeout);
+    CHECK_EQ(wo.state, 2u);
+    CHECK_EQ(d.be.diagCalls, 1u);             // the wedged-state capture still runs
+    CHECK_EQ(d.be.lastDiagSeq, so.fence_seq);
+    CHECK_EQ(d.dev.lastStep(), 30u);          // ... and the breadcrumb says where
+    CHECK_EQ(d.dev.resets(), 0u);             // but nothing was power-cycled
+    CHECK_EQ(d.be.powerDowns, 0u);
+    CHECK_EQ(d.be.powerUps, ups);
+    CHECK(!d.dev.faulted());                  // the device-level latch is untouched
+    CHECK(d.dev.powered());
+    CHECK(d.dev.submit(1, mkSubmit(h), true, true, &so) == Status::NotReady);   // the context is faulted
+
+    // Same policy on the kick-failure path.
+    uint32_t h2 = 0;
+    CHECK(d.dev.create(1, mkCtx(), mkInfo(8), false, false, &h2, &out) == Status::Ok);
+    d.be.failKick = true;
+    CHECK(d.dev.submit(1, mkSubmit(h2), true, true, &so) == Status::NotReady);
+    d.be.failKick = false;
+    CHECK_EQ(d.be.diagCalls, 2u);
+    CHECK_EQ(d.dev.lastStep(), 31u);
+    CHECK_EQ(d.dev.resets(), 0u);
+    CHECK_EQ(d.be.powerDowns, 0u);
+    CHECK(!d.dev.autoRecover());
 }
 
 static void testSuspendResume() {
@@ -741,6 +787,7 @@ static void testSharedMmhubVmidReprograms() {
 // desynchronise every later RPTR check. Asserted after ensurePowered() AND after recover() re-boots the block.
 static void testInitialWptrFromBootRingtest() {
     Dev d;
+    d.dev.setAutoRecover(1);   // the kick-failure section exercises the opt-in recovery re-boot
     d.be.bootWptr = 64;   // VcnHw::powerUp()'s 64-dword VCN_ENC_CMD_END ringtest
     CHECK_EQ(d.be.initialWptr(), 64ull);
     phxn_vcn_ctx_out out{};
@@ -1000,8 +1047,9 @@ static void testCoherentVmidSharesAndReprograms() {
     CHECK_EQ(d.be.ring[1], 8u);
 
     // A kick failure runs recover() -> powerUp() -> reprogramLive(), which now includes coherent contexts and points
-    // every VMID at the identity root (slot 0 wins the shared VMID 8).
+    // every VMID at the identity root (slot 0 wins the shared VMID 8). Recovery is opt-in, so enable it here.
     d.be.progCalls.clear();
+    d.dev.setAutoRecover(1);
     d.be.failKick = true;
     CHECK(d.dev.submit(2, mkSubmit(gh), true, true, &so) == Status::NotReady);
     d.be.failKick = false;
@@ -1027,6 +1075,7 @@ int main() {
     testSubmitWait();
     testInflightAndRecovery();
     testKickFailureAndStickyFault();
+    testNoAutoRecoverByDefault();
     testSuspendResume();
     testMultiContextSequence();
     testRingFullBusy();

@@ -420,6 +420,32 @@ void testFourKCap() {
     dev.destroy();
 }
 
+// ---- 6. the Stage 10F BAR0-aperture fallback planner ------------------------------------------------------------
+// When the high-UMA pool is off or cannot serve the slice, the arena is the remaining CPU-visible BAR0 aperture:
+// on the live geometry (256 MiB BAR0, windows ending at 0x0C4A3000) that is the proven 58 MiB at 0x0C600000.
+void testBar0FallbackPlanner() {
+    constexpr uint64_t kAperLen = 0x10000000ull;   // 256 MiB BAR0
+    const vcn::ArenaRegion r = vcn::planArenaRegion(kWindowsEnd, kAperLen, kLiveFbSize, PHXN_VCN_MAX_MC_ARENA);
+    CHECK(r.ok);
+    CHECK_EQ(r.off, kExpectedOff);                 // 0x0C600000
+    CHECK_EQ(r.bytes, 58ull << 20);                // aperLen - 0x0C600000 = 58 MiB
+    CHECK_EQ(r.bytes & ((2ull << 20) - 1ull), 0ull);
+
+    // A smaller aperture that still fits a useful pool is bounded by it, not by 2 x the per-context cap.
+    const vcn::ArenaRegion small = vcn::planArenaRegion(kWindowsEnd, kExpectedOff + (32ull << 20), kLiveFbSize,
+                                                        PHXN_VCN_MAX_MC_ARENA);
+    CHECK(small.ok);
+    CHECK_EQ(small.bytes, 32ull << 20);
+
+    // Fail closed: no aperture room, no windows end, zero cap, and a carve-out that starts at/below the base.
+    CHECK(!vcn::planArenaRegion(kWindowsEnd, kExpectedOff, kLiveFbSize, PHXN_VCN_MAX_MC_ARENA).ok);
+    CHECK(!vcn::planArenaRegion(0, kAperLen, kLiveFbSize, PHXN_VCN_MAX_MC_ARENA).ok);
+    CHECK(!vcn::planArenaRegion(kWindowsEnd, 0, kLiveFbSize, PHXN_VCN_MAX_MC_ARENA).ok);
+    CHECK(!vcn::planArenaRegion(kWindowsEnd, kAperLen, kLiveFbSize, 0).ok);
+    CHECK(!vcn::planArenaRegion(kExpectedOff, kAperLen, kExpectedOff, PHXN_VCN_MAX_MC_ARENA).ok);
+    CHECK(!vcn::planArenaRegion(~0ull - 4ull, kAperLen, 0, PHXN_VCN_MAX_MC_ARENA).ok);
+}
+
 } // namespace
 
 int main() {
@@ -428,6 +454,7 @@ int main() {
     testCoherentRingWrap();
     testHostPoolExhaustion();
     testFourKCap();
+    testBar0FallbackPlanner();
     printf("test_vcn_arena: OK\n");
     return 0;
 }

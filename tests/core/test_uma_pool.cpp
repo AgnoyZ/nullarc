@@ -6,6 +6,9 @@
 // encoding, and leak-freedom.
 #include "harness.h"
 
+#include "phx_vm.h"
+#include "vcn/vcn_coherent_pt.h"
+
 using namespace phx;
 using namespace phx::test;
 
@@ -216,12 +219,66 @@ static void testAliasReverifyAdmits() {
     dev.pool.setAliasVerifier(nullptr);
 }
 
+// Stage 10F: the exact backing the shell builds for the VCN coherent arena. A 128 MiB slice of the high-UMA pool
+// (mode 2, full high window reserved) is allocated under the dedicated owner id, zeroed by the pool, then mapped as
+// ONE contiguous kLocalRw span (SYSTEM=0, SNOOPED=0, MTYPE=4) whose leaves carry physBase + off. Releasing it at
+// teardown returns the bytes and leaves nothing allocated.
+static void testVcnArenaUmaSlice() {
+    SimDev dev;
+    // The full high window must be ReservedTypeOnly for mode 2, and the dirty-cache/carve model must cover the
+    // 128 MiB slice the allocation will zero (the pilot window is exactly its start).
+    phx_os_sim_carveout_set(dev.os, SimDev::kFbPhys + SimDev::kPilotOff, 128ull << 20);
+    dev.installReservedEfiMap(SimDev::kFbPhys + SimDev::kPilotOff, SimDev::kFbBytes - SimDev::kPilotOff);
+    mm::FbGeometry fb{SimDev::kFbPhys, SimDev::kMcBase, SimDev::kFbBytes, SimDev::kBar0, true};
+    mm::UmaPool::Probe p{};
+    CHECK(dev.pool.probe(fb, &p));
+    CHECK(p.fullHostStatus == uma::HostExclusionStatus::ReservedTypeOnly);
+    dev.pool.setMode(2);
+
+    const uint64_t kOwner = 0x56434E41ull;   // VcnHw::kVcnUmaOwnerId ('VCNA')
+    phx::uma::HighUmaAllocator::Allocation a{};
+    CHECK(dev.pool.alloc(kOwner, 128ull << 20, 2ull << 20, &a) == Status::Ok);
+    CHECK_EQ(a.bytes, 128ull << 20);          // one contiguous slice, not 8 chunks
+    CHECK_EQ(a.vramOffset & ((2ull << 20) - 1ull), 0ull);
+    CHECK_EQ(a.physBase, SimDev::kFbPhys + a.vramOffset);
+    CHECK_EQ(a.mcBase, SimDev::kMcBase + a.vramOffset);
+    const uint64_t freeAfterAlloc = dev.pool.freeBytes();
+
+    vcn::CoherentPageTable::Span spans[2];
+    spans[0].va = a.mcBase;
+    spans[0].bytes = a.bytes;
+    spans[0].mem = nullptr;
+    spans[0].phys = a.physBase;
+    spans[1].va = SimDev::kMcBase + 0x0C4A2000ull;   // the VRAM fence page
+    spans[1].bytes = 4096;
+    spans[1].mem = nullptr;
+    spans[1].phys = SimDev::kFbPhys + 0x0C4A2000ull;
+    vcn::CoherentPageTable pt;
+    CHECK(pt.build(dev.os, spans, 2) == Status::Ok);
+    for (uint64_t off = 0; off < a.bytes; off += (2ull << 20)) {
+        const uint64_t va = a.mcBase + off;
+        const uint64_t leaf = pt.readEntry(va, 3);
+        const vm::PteInfo li = vm::decode(leaf);
+        CHECK_EQ(leaf, vm::encode(a.physBase + off, vm::kLocalRw));
+        CHECK_EQ(li.phys, a.physBase + off);
+        CHECK(!li.flags.sys && !li.flags.snooped);   // kLocalRw: the UMA pool's own leaf policy
+        CHECK(li.flags.mtype == vm::Mtype::M4);
+    }
+    pt.destroy();
+
+    CHECK(dev.pool.free(kOwner, a.slot, a.serial, 0) == Status::Ok);
+    CHECK(dev.pool.free(kOwner, a.slot, a.serial, 0) == Status::NotFound);   // a second release is clean
+    CHECK_EQ(dev.pool.freeBytes(), freeAfterAlloc + (128ull << 20));
+    dev.expectNoLeaks();
+}
+
 int main() {
     testProbeClassification();
     testAllocZeroFree();
     testDirtyCacheNegative();
     testObserverAndSuspended();
     testAliasReverifyAdmits();
+    testVcnArenaUmaSlice();
     printf("test_uma_pool: OK\n");
     return 0;
 }

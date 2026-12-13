@@ -246,6 +246,75 @@ static void testEfiMapConsumingCopy() {
     phx_os_ctx_destroy(os);
 }
 
+// Stage 10F: PHX_OS_MEM_WB_ALIAS, the VCN arena's long-lived write-back mapping. It is a CPU mapping of GPU-visible
+// memory, so the SAME dirty-cache model applies as for WC_ALIAS: an upload is not GPU-visible until WB_INV, and a
+// readback must clflush (write back + invalidate) before the load or it returns the pre-window snapshot.
+static void testWbAliasDirtyModel() {
+    struct phx_os_pci_info info{};
+    phx_os_ctx *os = phx_os_ctx_create(&info);
+    struct phx_os_sim_config cfg{};
+    cfg.dirty_cache = 1; cfg.mmio_dwords = 0; cfg.strict_lock_order = 1; cfg.log_to_stderr = 0;
+    phx_os_sim_configure(os, &cfg);
+    const uint64_t kCarve = 0x400000000ull, kBytes = 64ull << 10;
+    phx_os_sim_carveout_set(os, kCarve, kBytes);
+    CHECK_EQ(phx_os_sim_carveout_gpu_view(os)[0], 0u);
+
+    // (1) an upload with NO WB_INV leaves every covered line dirty and the GPU still reads the old bytes.
+    phx_os_mem *win = nullptr;
+    CHECK_EQ(phx_os_mem_alloc(os, PHX_OS_MEM_WB_ALIAS, 4096, kCarve, &win), 0);
+    CHECK_EQ(phx_os_sim_dirty_lines(os), 64u);   // opening a WB window marks its lines dirty, like a WC window
+    struct phx_os_mem_info wi{};
+    CHECK_EQ(phx_os_mem_info(os, win, 0, &wi), 0);
+    CHECK(wi.kva != nullptr);
+    CHECK_EQ(wi.phys, kCarve);                   // kind-aware: the range's physical base
+    volatile uint8_t *va = static_cast<volatile uint8_t *>(wi.kva);
+    va[0] = 0xA5; va[4095] = 0x5A;
+    CHECK_EQ(phx_os_sim_carveout_gpu_view(os)[0], 0u);       // still hidden
+    phx_os_mem_free(os, win);
+    CHECK_EQ(phx_os_sim_wc_closed_dirty_lines(os), 64u);     // the missing publish is caught
+
+    // (2) upload WITH WB_INV: zero dirty lines, every byte GPU-visible, a clean close.
+    phx_os_sim_reset_wc_closed_dirty_lines(os);
+    CHECK_EQ(phx_os_mem_alloc(os, PHX_OS_MEM_WB_ALIAS, 4096, kCarve, &win), 0);
+    CHECK_EQ(phx_os_mem_info(os, win, 0, &wi), 0);
+    va = static_cast<volatile uint8_t *>(wi.kva);
+    va[0] = 0x11; va[64] = 0x22; va[4095] = 0x33;
+    CHECK_EQ(phx_os_cache_maint(os, PHX_OS_CACHE_WB_INV, wi.kva, 4096), 0);
+    CHECK_EQ(phx_os_sim_dirty_lines(os), 0u);
+    CHECK_EQ(phx_os_sim_carveout_gpu_view(os)[0], 0x11u);
+    CHECK_EQ(phx_os_sim_carveout_gpu_view(os)[64], 0x22u);
+    CHECK_EQ(phx_os_sim_carveout_gpu_view(os)[4095], 0x33u);
+
+    // (3) readback: the GPU writes into the arena AFTER the long-lived window was opened. A plain load still sees
+    // the snapshot; FLUSH_LINE (clflush: write back + invalidate) makes the next load fetch the GPU's bytes.
+    const uint8_t gpu[8] = {0xDE, 0xAD, 0xBE, 0xEF, 1, 2, 3, 4};
+    phx_os_sim_carveout_gpu_write(os, 128, gpu, sizeof(gpu));
+    CHECK_EQ(static_cast<uint8_t>(va[128]), 0u);             // stale snapshot, as a cached load would be
+    CHECK_EQ(phx_os_cache_maint(os, PHX_OS_CACHE_FLUSH_LINE, static_cast<uint8_t *>(wi.kva) + 128, sizeof(gpu)), 0);
+    CHECK_EQ(static_cast<uint8_t>(va[128]), 0xDEu);         // fresh, now that the line was invalidated
+    CHECK_EQ(static_cast<uint8_t>(va[131]), 0xEFu);
+    CHECK_EQ(static_cast<uint8_t>(va[132]), 1u);
+    phx_os_mem_free(os, win);
+    CHECK_EQ(phx_os_sim_wc_closed_dirty_lines(os), 0u);
+
+    // (4) the same range checks as WC_ALIAS: page multiples only, and only inside the carve-out.
+    phx_os_mem *odd = nullptr;
+    CHECK_EQ(phx_os_mem_alloc(os, PHX_OS_MEM_WB_ALIAS, 128, kCarve, &odd), 1);
+    phx_os_mem *bad = nullptr;
+    CHECK_EQ(phx_os_mem_alloc(os, PHX_OS_MEM_WB_ALIAS, 4096, kCarve + kBytes, &bad), 1);
+    // mem_info reports the page containing a non-zero offset for this contiguous kind.
+    phx_os_mem *win2 = nullptr;
+    CHECK_EQ(phx_os_mem_alloc(os, PHX_OS_MEM_WB_ALIAS, 8192, kCarve, &win2), 0);
+    struct phx_os_mem_info wi2{};
+    CHECK_EQ(phx_os_mem_info(os, win2, 4096, &wi2), 0);
+    CHECK_EQ(wi2.phys, kCarve + 4096);
+    phx_os_mem_free(os, win2);
+    uint32_t obj; uint64_t bytes;
+    phx_os_sim_leaks(os, &obj, &bytes);
+    CHECK_EQ(obj, 0u);
+    phx_os_ctx_destroy(os);
+}
+
 int main() {
     testMmioAndWriteLog();
     testAllocator();
@@ -253,6 +322,7 @@ int main() {
     testClockAndLog();
     testSysctlRegistry();
     testDirtyCacheModel();
+    testWbAliasDirtyModel();
     testHdpFlush();
     testHdpBeforeDoorbell();
     testEfiMapConsumingCopy();

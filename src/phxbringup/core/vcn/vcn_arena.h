@@ -1,15 +1,14 @@
 // SPDX-License-Identifier: MIT
 // vcn_arena.h — pure geometry for the coherent all-MC arena pool.
 //
-// Stage 10A moved the coherent arena's backing off the uncached PCIe BAR0 aperture and into cacheable host system
-// RAM. The pool is a run of PHX_OS_MEM_SYS_PAGES chunks (16 MiB each, up to 8 = 128 MiB, the per-context cap
-// PHXN_VCN_MAX_MC_ARENA). The kernel coherent page table maps each chunk's MC VA (`fbMcBase + offset`) to its host
-// physical pages, so the VCN fetches at `fbMcBase + offset` while the CPU fills and reads the *same* cacheable host
-// memory directly -- no BAR0 write-combining read storm, no per-call HDP drain.
-//
-// The MC VA must still lie inside the firmware's framebuffer carve-out (the MC address the VCN names), so the base
-// stays 2 MiB-aligned just above the VCN kernel windows and the pool is bounded by the carve-out when its size is
-// known. It is NO LONGER bounded by the 256 MiB BAR0 aperture: the backing is host RAM, not the aperture.
+// Stage 10F: the arena is ONE contiguous physical range, mapped into the kernel coherent page table as a single
+// kLocalRw span (SYSTEM=0, SNOOPED=0, MTYPE=4) instead of a run of kSysPage host windows. Two plan sources:
+//   * primary: a 128 MiB (else 64 MiB) slice of the high-UMA carve-out (d->uma_), 2 MiB aligned, CPU-accessed
+//     through a long-lived PHX_OS_MEM_WB_ALIAS mapping;
+//   * fallback: the remaining BAR0 aperture (planArenaRegion), when the UMA pool is off or cannot serve the slice.
+// The MC VA still has to lie inside the firmware's framebuffer carve-out (the MC address the VCN names), so the
+// BAR0 plan is bounded by both the aperture and the carve-out. The host-RAM planner stays below for the geometry
+// tests and for reference.
 //
 // Pure C++ (no OS, no IOKit, no STL) so it compiles into the kext and into the host tests unchanged.
 #pragma once
@@ -34,6 +33,41 @@ struct ArenaRegion {
     uint64_t bytes = 0;   // pool length: a whole number of 16 MiB chunks, <= kMaxArenaChunks * kArenaChunkBytes
     bool     ok = false;  // false: no usable pool; the caller must fail closed
 };
+
+// Plan the coherent-MC arena pool inside the CPU-visible BAR0 aperture (the Stage 10F fallback backing).
+//   windowsEnd      first byte after the VCN kernel windows (a BAR0 offset)
+//   aperLen         length of the BAR0 (framebuffer) aperture, the CPU-visible window
+//   fbSize          whole framebuffer carve-out in bytes (0 = unknown, do not bound by it)
+//   maxArenaBytes   per-context cap; the device pool is at most 2 x this
+// Returns ok=false for any geometry that cannot hold a useful pool. All arithmetic is overflow-checked.
+// On the live 780M geometry (aperLen 256 MiB, windowsEnd ~197 MiB) this plans the proven 58 MiB pool at 0x0C600000.
+inline ArenaRegion planArenaRegion(uint64_t windowsEnd, uint64_t aperLen, uint64_t fbSize,
+                                   uint64_t maxArenaBytes) {
+    ArenaRegion r;
+    if (windowsEnd == 0 || aperLen == 0 || maxArenaBytes == 0) return r;
+    // Round the base up to the pool alignment without wrapping.
+    if (windowsEnd > UINT64_MAX - (kArenaAlign - 1ull)) return r;
+    const uint64_t base = (windowsEnd + (kArenaAlign - 1ull)) & ~(kArenaAlign - 1ull);
+    if (base < windowsEnd || base >= aperLen) return r;
+
+    uint64_t avail = aperLen - base;
+    if (fbSize) {
+        if (base >= fbSize) return r;                 // the pool would start outside the carve-out
+        const uint64_t fbAvail = fbSize - base;
+        if (fbAvail < avail) avail = fbAvail;
+    }
+
+    if (maxArenaBytes > (UINT64_MAX / 2ull)) return r;   // 2 * maxArenaBytes would overflow
+    uint64_t pool = 2ull * maxArenaBytes;                // two contexts' worth, when the aperture allows it
+    if (pool > avail) pool = avail;
+    pool &= ~(kArenaAlign - 1ull);                       // whole alignment units
+    if (pool < kArenaMinPool) return r;
+
+    r.off = base;
+    r.bytes = pool;
+    r.ok = true;
+    return r;
+}
 
 // Plan the coherent-MC arena pool that lives in host system RAM.
 //   windowsEnd      first byte after the VCN kernel windows (a framebuffer-carve-out offset)
