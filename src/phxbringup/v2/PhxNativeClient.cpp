@@ -681,14 +681,23 @@ IOReturn IOAccelPhxNativeClient::doVcnSubmit(IOExternalMethodArguments *a) {
     if (!owner_->powerAwake()) return kIOReturnNotReady;
     // The IB must be inside an EXEC mapping this connection recorded, exactly like doSubmit. The canonical form is
     // validated by the Device; the covered check uses the 48-bit masked VA the page tables actually hold.
+    //
+    // VCN 4.0.2's unified INDIRECT_BUFFER consumes an MC/physical address, not this client's GPU VA (the packet's
+    // vmid only translates the job's data). Resolve [ib_va, ib_va + ib_dwords*4) through this connection's GEMVA/VM
+    // mappings to the BO's MC address; the resolver fails closed (unmapped, unaligned, past the map, not EXEC, not
+    // MC-contiguous, or a backing the engine cannot fetch from) and then `covered` is false, so the Device refuses
+    // before it writes a packet.
+    uint64_t ibMcAddr = 0;
     table_.lock();
-    const bool covered = table_.ibCovered(in.ib_va & phx::vm::kVaMask, static_cast<uint64_t>(in.ib_dwords) * 4u);
+    const phx::Status mc = table_.ibMcAddress(in.ib_va & phx::vm::kVaMask,
+                                              static_cast<uint64_t>(in.ib_dwords) * 4u, &ibMcAddr);
     table_.unlock();
+    const bool covered = mc == phx::Status::Ok;
     GateGuard gate;
     if (!gate.enter(owner_->pmGate(), kAdmissionWaitNs)) return kIOReturnNotReady;
     phxn_vcn_submit_out out;
     bzero(&out, sizeof(out));
-    const phx::Status r = owner_->vcn().submit(connId_, in, covered, owner_->powerAwake(), &out);
+    const phx::Status r = owner_->vcn().submit(connId_, in, covered, owner_->powerAwake(), ibMcAddr, &out);
     bcopy(&out, a->structureOutput, sizeof(out));
     return statusToIor(r);
 }

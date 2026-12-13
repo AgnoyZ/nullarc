@@ -208,6 +208,17 @@ public:
     // EXEC-flagged map coverage over [va, va+bytes); a range mapped from a high-UMA BO is refused (live CP fault,
     // 2026-11-28). Caller holds lock_.
     bool   ibCovered   (uint64_t vaCanon, uint64_t bytes) const;
+    // Resolves the EXEC-mapped IB range [vaCanon, vaCanon+bytes) to the buffer's MC/physical address. The VCN 4.0.2
+    // unified INDIRECT_BUFFER packet names an MC address and a vmid (the vmid only translates the job's data), so
+    // the client's GPU VA must be translated before it reaches the ring. Caller holds lock_. Fail-closed, and
+    // *mcOut is untouched unless the whole range resolves:
+    //   * not canonical / not 4-byte aligned / zero length / overflows the 48-bit GPUVM space;
+    //   * any page in the range unmapped, or mapped without kVmPageExecutable;
+    //   * a backing other than Sys/Host (a high-UMA carve-out page is not a valid code fetch, and Shared is data);
+    //   * the range is not physically contiguous (the packet carries one MC base for the whole IB).
+    // For a Sys/Host BO the MC address is the physical address of the backing page plus the in-page offset
+    // (LIVE-VCN-VT-ACCEPTANCE-3C56A797: the VCN fetches the IB with an MC/physical address on this APU).
+    Status ibMcAddress (uint64_t vaCanon, uint64_t bytes, uint64_t *mcOut) const;
     // Releases the zombies the GPU is done with (bo_fence_retire.cpp). Takes lock_ itself and drops it around the
     // releases. Called from create/free and from the retire path / WAITSEQ; closeAll drains with all = true.
     void   reap        (bool all);

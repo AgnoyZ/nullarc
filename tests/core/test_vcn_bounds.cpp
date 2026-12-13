@@ -7,6 +7,10 @@
 
 using namespace phx;
 
+// The shell's BoTable::ibMcAddress() result for a submission the tests expect to be admitted; the address-field
+// boundary tests are about the VA contract, so this is just a 4-byte-aligned MC value.
+static constexpr uint64_t kIbMc = 0x0000000080000000ull;
+
 namespace {
 
 struct Sim {
@@ -144,24 +148,24 @@ static void testNoMutationOnRefusal() {
     };
     phxn_vcn_submit_out so{};
     for (uint64_t va : badVas) {
-        CHECK(dev.submit(1, submitAt(va), true, true, &so) == Status::BadArgument);
+        CHECK(dev.submit(1, submitAt(va), true, true, kIbMc, &so) == Status::BadArgument);
         CHECK_EQ(so.status, static_cast<uint32_t>(Status::BadArgument));
     }
     phxn_vcn_submit_in in = submitAt(0x10000);
     in.ib_dwords = 0;
-    CHECK(dev.submit(1, in, true, true, &so) == Status::BadArgument);
+    CHECK(dev.submit(1, in, true, true, kIbMc, &so) == Status::BadArgument);
     in = submitAt(0x10000);
     in.ib_dwords = PHXN_VCN_MAX_IB_DW + 1;
-    CHECK(dev.submit(1, in, true, true, &so) == Status::BadArgument);
+    CHECK(dev.submit(1, in, true, true, kIbMc, &so) == Status::BadArgument);
     in = submitAt(0x10000);
     in.timeout_ms = 0;
-    CHECK(dev.submit(1, in, true, true, &so) == Status::BadArgument);
+    CHECK(dev.submit(1, in, true, true, kIbMc, &so) == Status::BadArgument);
     in = submitAt(0x10000);
     in.flags = 1;
-    CHECK(dev.submit(1, in, true, true, &so) == Status::BadArgument);
+    CHECK(dev.submit(1, in, true, true, kIbMc, &so) == Status::BadArgument);
     in = submitAt(0x10000);
     in.reserved = 1;
-    CHECK(dev.submit(1, in, true, true, &so) == Status::BadArgument);
+    CHECK(dev.submit(1, in, true, true, kIbMc, &so) == Status::BadArgument);
 
     CHECK_EQ(be.kicks, kicks);
     CHECK_EQ(dev.decodes(), decodes);
@@ -170,7 +174,7 @@ static void testNoMutationOnRefusal() {
     CHECK_EQ(dev.errors(), errors + 12u);
 
     // A well-formed submit now succeeds and writes the ring: proof the refusals above wrote nothing.
-    CHECK(dev.submit(1, submitAt(0x10000), true, true, &so) == Status::Ok);
+    CHECK(dev.submit(1, submitAt(0x10000), true, true, kIbMc, &so) == Status::Ok);
     CHECK_EQ(be.kicks, kicks + 1);
     CHECK_EQ(dev.decodes(), decodes + 1);
     CHECK(memcmp(be.ring, ringCopy, sizeof(ringCopy)) != 0);
@@ -192,7 +196,7 @@ static void testWaitPollBoundaries() {
     CHECK(dev.create(1, smallCtx(), info, false, false, &h, &co) == Status::Ok);
 
     phxn_vcn_submit_out so{};
-    CHECK(dev.submit(1, submitAt(0x10000), true, true, &so) == Status::Ok);
+    CHECK(dev.submit(1, submitAt(0x10000), true, true, kIbMc, &so) == Status::Ok);
 
     // timeout 0 is a legal non-blocking poll: pending (state 1) while the fence is behind.
     phxn_vcn_wait_in wi{};
