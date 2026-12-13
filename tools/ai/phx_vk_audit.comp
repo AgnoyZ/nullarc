@@ -1,0 +1,32 @@
+#version 450
+// SPDX-License-Identifier: MIT
+// Runtime Wave32 interlock probe for the 780M (RDNA3, gfx1103).
+//
+// RADV reports subgroupSize=64 as the physical maximum even when
+// RADV_PERFTEST=cswave32 is active, so the physical property alone cannot
+// prove the effective wave width.  This shader records how a 64-invocation
+// workgroup is actually split: with cswave32 the driver runs two 32-lane
+// subgroups (max gl_SubgroupID=1, max gl_SubgroupInvocationID=31); without it
+// a single 64-lane wave runs (max gl_SubgroupID=0, max lane=63).
+#extension GL_KHR_shader_subgroup_basic : require
+
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) buffer Out {
+    uint subgroup_id[64];
+    uint lane_id[64];
+    uint reported_size;
+    uint reported_count;
+    uint marker;
+};
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    subgroup_id[i] = gl_SubgroupID;
+    lane_id[i] = gl_SubgroupInvocationID;
+    if (i == 0u) {
+        reported_size = gl_SubgroupSize;
+        reported_count = gl_NumSubgroups;
+        marker = 0xC0FFEEu;
+    }
+}
