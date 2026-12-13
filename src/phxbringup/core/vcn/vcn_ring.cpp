@@ -102,10 +102,13 @@ bool placeDecodeSubmission(uint32_t *ring, uint32_t ringDwords, uint64_t wptrDw,
 }
 
 bool placeDecodeSubmissionMc(uint32_t *ring, uint32_t ringDwords, uint64_t wptrDw, uint64_t rptrDw,
-                             uint64_t ibMcAddr, uint32_t ibDwords, uint64_t fenceMcAddr, uint32_t fenceSeq,
-                             RingPlacement *out) {
+                             uint32_t clientVmid, uint64_t ibMcAddr, uint32_t ibDwords, uint64_t fenceMcAddr,
+                             uint32_t fenceSeq, RingPlacement *out) {
     if (!ring || !out) return false;
     if (ringDwords < 256u || (ringDwords & (ringDwords - 1u)) != 0) return false;
+    // A coherent submission runs under a programmed client VMID 8..15 whose identity table maps the arena VA==MC.
+    // vmid 0 has no MMHUB context on the v2 shell (Stage 8A), so it is refused rather than silently stalling.
+    if (clientVmid < kClientVmidFirst || clientVmid > kClientVmidLast) return false;
     if (ibDwords == 0 || ibDwords > PHXN_VCN_MAX_IB_DW) return false;
     if ((ibMcAddr & (kIbAlignment - 1u)) != 0 || (fenceMcAddr & 3ull) != 0) return false;
     if (fenceMcAddr > UINT64_MAX - 3ull) return false;
@@ -113,8 +116,9 @@ bool placeDecodeSubmissionMc(uint32_t *ring, uint32_t ringDwords, uint64_t wptrD
     if (static_cast<uint64_t>(ibDwords) > (UINT64_MAX - ibMcAddr) / 4u) return false;
     if (wptrDw < rptrDw) return false;
 
-    // Body: INDIRECT_BUFFER(vmid 0, ibMcAddr) + FENCE(fenceMcAddr, seq) + TRAP + END, padded to the ring's
-    // 64-dword alignment. This is the same shape the proven userspace vmid-0 path places (no VM-flush prefix).
+    // Body: INDIRECT_BUFFER(clientVmid, ibMcAddr) + FENCE(fenceMcAddr, seq) + TRAP + END, padded to the ring's
+    // 64-dword alignment. No VM-flush prefix: the coherent identity table is device-global and stable, and submit()
+    // re-programs the VMID whenever its cached base differs, so this operand names a context the driver owns.
     constexpr uint32_t kMcBodyBase = 5u + phx_vcn::kUnifiedControlDwords;   // 11
     static_assert(kMcBodyBase == 11u, "coherent-MC body is one IB + fence/trap/end");
     const uint32_t commandDw = kMcBodyBase;
@@ -131,7 +135,7 @@ bool placeDecodeSubmissionMc(uint32_t *ring, uint32_t ringDwords, uint64_t wptrD
     uint32_t encoded[kMaxSubmissionDwordsMc];
     uint32_t cursor = 0;
     encoded[cursor++] = phx_vcn::kUnifiedIndirectBuffer;
-    encoded[cursor++] = 0u;                                   // vmid 0: untranslated MC fetch
+    encoded[cursor++] = clientVmid;                           // the programmed identity-table VMID (8..15)
     encoded[cursor++] = static_cast<uint32_t>(ibMcAddr);
     encoded[cursor++] = static_cast<uint32_t>(ibMcAddr >> 32);
     encoded[cursor++] = ibDwords;

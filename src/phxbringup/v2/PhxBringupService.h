@@ -35,6 +35,7 @@
 #include "../core/mm/wired_budget.h"
 #include "../core/sched/surface_ready.h"
 #include "../core/vcn/vcn_device.h"
+#include "../core/vcn/vcn_coherent_pt.h"
 #include "PhxV2Tables.h"
 
 class IOAccelPhxNativeClient;
@@ -268,6 +269,9 @@ private:
         phx::Status arenaAlloc(uint64_t bytes, uint32_t *idOut, uint64_t *mcBaseOut, uint64_t *bytesOut) override;
         phx::Status arenaFree(uint32_t id) override;
         phx::Status arenaCopy(uint32_t id, uint64_t offset, void *buf, uint32_t bytes, bool toArena) override;
+        // The kernel-owned 4-level identity page table (VA == MC over the arena pool + fence page), built once off
+        // the Device lock by initCoherentIdentity() and shared by every coherent context.
+        uint64_t    coherentPtRoot() const override { return coherentPt_.rootPhys(); }
         // 64 after a successful DPG boot ringtest; the Device starts the client ring exactly where the engine is.
         uint64_t    initialWptr() const override { return bootWptr_; }
 
@@ -291,6 +295,10 @@ private:
         struct Arena { bool used = false; uint32_t id = 0; uint64_t off = 0; uint64_t bytes = 0; };
         static constexpr uint32_t kMaxArenas = 4;
         bool     initArenaRegion();
+        // Plans the arena pool and builds the identity page table over it and the fence page. May allocate (sleep),
+        // so it is called from kernelRing() with NO Device lock held; arenaAlloc() only carves the planned region.
+        phx::Status initCoherentIdentity();
+        void     destroyCoherentPt();
         Arena    *findArena(uint32_t id);
 
         // The fixed bring-up layout (mirrors tools/phxctl/vcnboot.cpp): 4 MiB above the 4 GiB UMA carve-out's TMR.
@@ -309,6 +317,8 @@ private:
         uint64_t arenaRefuseWindowsEnd_ = 0;
         uint32_t nextArenaId_ = 1;
         Arena    arenas_[kMaxArenas] = {};
+        // The 1:1 identity page table the kernel programs into a coherent context's MMHUB VMID. Freed in teardown().
+        phx::vcn::CoherentPageTable coherentPt_;
         bool     up_ = false;
         bool     dpgMode_ = false;
         uint32_t powerUps_ = 0, powerDowns_ = 0;
