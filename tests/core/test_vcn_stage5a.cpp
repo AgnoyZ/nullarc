@@ -131,22 +131,29 @@ int main() {
     CHECK(diag != std::string::npos);
     CHECK(rec != std::string::npos && diag < rec);
 
-    // VCN IB address: the INDIRECT_BUFFER carries the resolved MC address, never the client VA. Device::submit()
-    // must thread ibMcAddr into placeDecodeSubmission, and the shell must resolve through BoTable::ibMcAddress().
-    CHECK(has(dev, "placeDecodeSubmission(ringKva_, ringDwords_, ringWptr_, c->vmid, c->pageTableBase, ibMcAddr,"));
-    CHECK(!has(dev, "c->pageTableBase, in.ib_va,"));
+    // Stage 6E: the partial VA->MC IB translation is reverted. The default GPUVM path names the IB by the client
+    // VA under the client's vmid; the coherent all-MC path is a SEPARATE placement (vmid 0, no VM-flush prefix)
+    // fed from the kernel arena. No BoTable::ibMcAddress resolver remains.
+    CHECK(has(dev, "placeDecodeSubmission(ringKva_, ringDwords_, ringWptr_, c->vmid, c->pageTableBase, in.ib_va,"));
+    CHECK(!has(dev, "ibMcAddress"));
+    CHECK(has(dev, "placeDecodeSubmissionMc(ringKva_, ringDwords_, ringWptr_, rptr, in.ib_va,"));
+    CHECK(has(dev, "c->coherentMc"));
+    CHECK(has(dev, "PHXN_VCN_F_COHERENT_MC"));
     const std::string client = readAll(sourcePath("src/phxbringup/v2/PhxNativeClient.cpp"));
     CHECK(!client.empty());
-    CHECK(has(client, "table_.ibMcAddress("));
-    CHECK(has(client, "owner_->vcn().submit(connId_, in, covered, owner_->powerAwake(), ibMcAddr, &out)"));
-    CHECK(!has(client, "owner_->vcn().submit(connId_, in, covered, owner_->powerAwake(), &out)"));
+    CHECK(!has(client, "table_.ibMcAddress("));
+    CHECK(has(client, "table_.ibCovered("));
+    CHECK(has(client, "owner_->vcn().submit(connId_, in, covered, owner_->powerAwake(), &out)"));
+    CHECK(has(client, "vcnCoherent_"));
+    CHECK(has(client, "PHXN_SEL_VCN_ARENA_IO"));
     const std::string botable = readAll(sourcePath("src/phxbringup/core/mm/bo_table.cpp"));
     CHECK(!botable.empty());
-    CHECK(has(botable, "Status BoTable::ibMcAddress"));
-    CHECK(has(botable, "b->backing != Backing::Sys && b->backing != Backing::Host"));
+    CHECK(!has(botable, "Status BoTable::ibMcAddress"));
     const std::string ringSrc = readAll(sourcePath("src/phxbringup/core/vcn/vcn_ring.cpp"));
     CHECK(!ringSrc.empty());
-    CHECK(has(ringSrc, "uint64_t ibMcAddr"));
+    CHECK(has(ringSrc, "bool placeDecodeSubmissionMc"));
+    CHECK(has(ringSrc, "uint64_t ibGpuVa, uint32_t ibDwords"));   // default path: client VA, vmid 8..15
+    CHECK(has(ringSrc, "uint64_t ibMcAddr, uint32_t ibDwords"));   // coherent path: MC address, vmid 0
 
     printf("test_vcn_stage5a: OK\n");
     return 0;

@@ -3,6 +3,7 @@
 // reference count, submit/wait, inflight, recovery, suspend/resume and idempotent cleanup.
 #include <algorithm>
 #include <atomic>
+#include <cstring>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -14,9 +15,6 @@
 #include "vcn/vcn_device.h"
 
 using namespace phx;
-
-// The shell's BoTable::ibMcAddress() result for a valid submission: the IB's MC address, distinct from its VA.
-static constexpr uint64_t kIbMc = 0x0000000080000000ull;
 
 namespace {
 
@@ -102,6 +100,36 @@ struct FakeBackend final : public vcn::Backend {
     void logTimeoutDiag(uint32_t seq) override {
         diagCalls++;
         lastDiagSeq = seq;
+    }
+
+    // ---- coherent all-MC arena --------------------------------------------------------------------------------
+    bool arenaOn = false;                 // a backend that does not implement the mode leaves it false (Unsupported)
+    bool arenaFail = false;
+    uint64_t arenaMc = 0x8000000000ull;   // fbMcBase of the fake pool
+    uint64_t arenaBytes = 0;
+    uint32_t arenaIdSeq = 1;
+    uint32_t arenaAllocs = 0, arenaFrees = 0, arenaCopies = 0;
+    std::vector<uint8_t> arena;
+
+    Status arenaAlloc(uint64_t bytes, uint32_t *idOut, uint64_t *mcBaseOut, uint64_t *bytesOut) override {
+        arenaAllocs++;
+        if (!arenaOn) return Status::Unsupported;
+        if (arenaFail) return Status::NoResources;
+        arenaBytes = (bytes + 4095ull) & ~4095ull;
+        arena.assign(static_cast<size_t>(arenaBytes), 0xCD);
+        *idOut = arenaIdSeq++;
+        *mcBaseOut = arenaMc;
+        *bytesOut = arenaBytes;
+        return Status::Ok;
+    }
+    Status arenaFree(uint32_t id) override { (void)id; arenaFrees++; return Status::Ok; }
+    Status arenaCopy(uint32_t id, uint64_t off, void *buf, uint32_t bytes, bool toArena) override {
+        (void)id;
+        arenaCopies++;
+        if (!arenaOn || off > arena.size() || bytes > arena.size() - off) return Status::BadArgument;
+        if (toArena) std::memcpy(arena.data() + off, buf, bytes);
+        else std::memcpy(buf, arena.data() + off, bytes);
+        return Status::Ok;
     }
 };
 
@@ -279,7 +307,7 @@ static void testSubmitWait() {
     CHECK(d.dev.create(1, mkCtx(), mkInfo(8), false, false, &h, &out) == Status::Ok);
 
     phxn_vcn_submit_out so{};
-    CHECK(d.dev.submit(1, mkSubmit(h, 16, 0x20000, 1000), true, true, kIbMc, &so) == Status::Ok);
+    CHECK(d.dev.submit(1, mkSubmit(h, 16, 0x20000, 1000), true, true, &so) == Status::Ok);
     CHECK_EQ(so.fence_seq, 1u);
     CHECK_EQ(d.be.kicks.load(), 1u);
     CHECK_EQ(d.dev.decodes(), 1u);
@@ -301,15 +329,15 @@ static void testSubmitWait() {
 
     // Not covered by an EXEC map: BadArgument and the error counter moves, but nothing is staged or kicked.
     const uint32_t kicksBefore = d.be.kicks.load();
-    CHECK(d.dev.submit(1, mkSubmit(h), false, true, kIbMc, &so) == Status::BadArgument);
+    CHECK(d.dev.submit(1, mkSubmit(h), false, true, &so) == Status::BadArgument);
     CHECK_EQ(d.be.kicks.load(), kicksBefore);
     CHECK(d.dev.errors() >= 1u);
 
     // Wrong connection cannot name the handle.
-    CHECK(d.dev.submit(2, mkSubmit(h), true, true, kIbMc, &so) == Status::NotFound);
+    CHECK(d.dev.submit(2, mkSubmit(h), true, true, &so) == Status::NotFound);
     // Malformed shape is refused before the context is consulted.
-    CHECK(d.dev.submit(1, mkSubmit(h, 0), true, true, kIbMc, &so) == Status::BadArgument);
-    CHECK(d.dev.submit(1, mkSubmit(h, 16, 0x20002), true, true, kIbMc, &so) == Status::BadArgument);
+    CHECK(d.dev.submit(1, mkSubmit(h, 0), true, true, &so) == Status::BadArgument);
+    CHECK(d.dev.submit(1, mkSubmit(h, 16, 0x20002), true, true, &so) == Status::BadArgument);
 
     // Per-context stats carry the context's own counters; the refused submissions only moved the device-wide ones.
     phxn_vcn_stats_out st{};
@@ -323,7 +351,7 @@ static void testSubmitWait() {
     CHECK_EQ(st.errors, 3ull);
 
     // Asleep / suspended admission.
-    CHECK(d.dev.submit(1, mkSubmit(h), true, false, kIbMc, &so) == Status::NotReady);
+    CHECK(d.dev.submit(1, mkSubmit(h), true, false, &so) == Status::NotReady);
     CHECK(d.dev.wait(1, wi, false, &wo) == Status::NotReady);
 }
 
@@ -334,8 +362,8 @@ static void testInflightAndRecovery() {
     CHECK(d.dev.create(1, mkCtx(), mkInfo(8), false, false, &h, &out) == Status::Ok);
     phxn_vcn_submit_out so{};
     for (uint32_t i = 0; i < PHXN_VCN_MAX_INFLIGHT; i++)
-        CHECK(d.dev.submit(1, mkSubmit(h, 16, 0x20000 + i * 0x1000), true, true, kIbMc, &so) == Status::Ok);
-    CHECK(d.dev.submit(1, mkSubmit(h), true, true, kIbMc, &so) == Status::Busy);
+        CHECK(d.dev.submit(1, mkSubmit(h, 16, 0x20000 + i * 0x1000), true, true, &so) == Status::Ok);
+    CHECK(d.dev.submit(1, mkSubmit(h), true, true, &so) == Status::Busy);
 
     // A wait that never retires faults the context stickily and runs exactly one bounded recovery.
     phxn_vcn_wait_in wi{};
@@ -352,14 +380,14 @@ static void testInflightAndRecovery() {
     CHECK_EQ(d.be.powerUps, 2u);   // create + the one recovery
     CHECK(!d.dev.faulted());
     // The faulted context refuses further work until it is released and re-created.
-    CHECK(d.dev.submit(1, mkSubmit(h), true, true, kIbMc, &so) == Status::NotReady);
+    CHECK(d.dev.submit(1, mkSubmit(h), true, true, &so) == Status::NotReady);
     CHECK(d.dev.release(1, h) == Status::Ok);
     uint32_t h2 = 0;
     CHECK(d.dev.create(1, mkCtx(), mkInfo(8), false, false, &h2, &out) == Status::Ok);
 
     // A second timeout after the recovery is bounded the same way (no unbounded retry loop).
     wi.handle = h2;
-    CHECK(d.dev.submit(1, mkSubmit(h2), true, true, kIbMc, &so) == Status::Ok);
+    CHECK(d.dev.submit(1, mkSubmit(h2), true, true, &so) == Status::Ok);
     wi.fence_seq = so.fence_seq;
     CHECK(d.dev.wait(1, wi, true, &wo) == Status::Timeout);
     CHECK_EQ(d.be.diagCalls, 2u);
@@ -374,10 +402,10 @@ static void testKickFailureAndStickyFault() {
     CHECK(d.dev.create(1, mkCtx(), mkInfo(8), false, false, &h, &out) == Status::Ok);
     d.be.failKick = true;
     phxn_vcn_submit_out so{};
-    CHECK(d.dev.submit(1, mkSubmit(h), true, true, kIbMc, &so) == Status::NotReady);
+    CHECK(d.dev.submit(1, mkSubmit(h), true, true, &so) == Status::NotReady);
     CHECK_EQ(d.dev.decodes(), 0ull);
     CHECK_EQ(d.dev.resets(), 1u);
-    CHECK(d.dev.submit(1, mkSubmit(h), true, true, kIbMc, &so) == Status::NotReady);
+    CHECK(d.dev.submit(1, mkSubmit(h), true, true, &so) == Status::NotReady);
 
     // The recovery re-boots the block, so a fresh context still works.
     d.be.failKick = false;
@@ -388,10 +416,10 @@ static void testKickFailureAndStickyFault() {
     // Now the recovery itself fails (power-up refuses): the device latches Faulted for the rest of its life.
     d.be.failKick = true;
     d.be.failUp = true;
-    CHECK(d.dev.submit(1, mkSubmit(h2), true, true, kIbMc, &so) == Status::NotReady);
+    CHECK(d.dev.submit(1, mkSubmit(h2), true, true, &so) == Status::NotReady);
     CHECK_EQ(d.dev.resets(), 2u);
     CHECK(d.dev.faulted());
-    CHECK(d.dev.submit(1, mkSubmit(h2), true, true, kIbMc, &so) == Status::NotReady);
+    CHECK(d.dev.submit(1, mkSubmit(h2), true, true, &so) == Status::NotReady);
     uint32_t h3 = 0;
     CHECK(d.dev.create(1, mkCtx(), mkInfo(8), false, false, &h3, &out) == Status::NotReady);
     CHECK_EQ(out.status, static_cast<uint32_t>(Status::NotReady));
@@ -407,7 +435,7 @@ static void testSuspendResume() {
     CHECK(!d.dev.powered());
     CHECK_EQ(d.be.powerDowns, 1u);
     phxn_vcn_submit_out so{};
-    CHECK(d.dev.submit(1, mkSubmit(h), true, true, kIbMc, &so) == Status::NotReady);
+    CHECK(d.dev.submit(1, mkSubmit(h), true, true, &so) == Status::NotReady);
     // Resume does not silently trust the old context; a new create re-boots the block.
     d.dev.resumeAll();
     CHECK(!d.dev.powered());
@@ -441,7 +469,7 @@ static void testMultiContextSequence() {
 
     phxn_vcn_submit_out so{};
     for (uint32_t i = 1; i <= PHXN_VCN_MAX_INFLIGHT; i++) {
-        CHECK(d.dev.submit(1, mkSubmit(a), true, true, kIbMc, &so) == Status::Ok);
+        CHECK(d.dev.submit(1, mkSubmit(a), true, true, &so) == Status::Ok);
         CHECK_EQ(so.fence_seq, i);
     }
     d.be.fence.store(PHXN_VCN_MAX_INFLIGHT);
@@ -449,14 +477,14 @@ static void testMultiContextSequence() {
     waitOk(d.dev, 1, a, PHXN_VCN_MAX_INFLIGHT, &retired);
     CHECK_EQ(retired, uint64_t(PHXN_VCN_MAX_INFLIGHT));
     for (uint32_t seq = 9; seq <= 10; seq++) {
-        CHECK(d.dev.submit(1, mkSubmit(a), true, true, kIbMc, &so) == Status::Ok);
+        CHECK(d.dev.submit(1, mkSubmit(a), true, true, &so) == Status::Ok);
         CHECK_EQ(so.fence_seq, seq);
         CHECK_EQ(so.retired_seq, uint64_t(PHXN_VCN_MAX_INFLIGHT));
     }
 
     // B is created while A is live and its first submission continues the device-wide count at 11.
     CHECK(d.dev.create(2, mkCtx(), mkInfo(9), false, false, &b, &out) == Status::Ok);
-    CHECK(d.dev.submit(2, mkSubmit(b), true, true, kIbMc, &so) == Status::Ok);
+    CHECK(d.dev.submit(2, mkSubmit(b), true, true, &so) == Status::Ok);
     CHECK_EQ(so.fence_seq, 11u);
     CHECK_EQ(so.retired_seq, 0u);   // B has retired nothing: A's sequences are not B's
 
@@ -477,10 +505,10 @@ static void testMultiContextSequence() {
 
     // B is one of eight in flight: seven more fit, the ninth is Busy (inflight is per context).
     for (uint32_t seq = 12; seq <= 18; seq++) {
-        CHECK(d.dev.submit(2, mkSubmit(b), true, true, kIbMc, &so) == Status::Ok);
+        CHECK(d.dev.submit(2, mkSubmit(b), true, true, &so) == Status::Ok);
         CHECK_EQ(so.fence_seq, seq);
     }
-    CHECK(d.dev.submit(2, mkSubmit(b), true, true, kIbMc, &so) == Status::Busy);
+    CHECK(d.dev.submit(2, mkSubmit(b), true, true, &so) == Status::Busy);
     CHECK_EQ(d.dev.errors(), 0ull);
 
     // Fence 11 retires B's first sequence, and only that one, with the exact value.
@@ -519,7 +547,7 @@ static void testRingFullBusy() {
     d.be.autoConsume = false;   // the engine stops consuming: 12 packets fill the ring to wptr 768
 
     for (uint32_t seq = 1; seq <= 12; seq++) {
-        CHECK(d.dev.submit(1, mkSubmit(a), true, true, kIbMc, &so) == Status::Ok);
+        CHECK(d.dev.submit(1, mkSubmit(a), true, true, &so) == Status::Ok);
         CHECK_EQ(so.fence_seq, seq);
         if (seq == 8) {
             d.be.fence.store(8);   // retire the first batch so the inflight cap is not what refuses
@@ -536,7 +564,7 @@ static void testRingFullBusy() {
     memcpy(ringCopy, d.be.ring, sizeof(ringCopy));
     d.be.fence.store(12);
     // Inflight is 4, so only the ring-space check can refuse: clean Busy, and the ring is not written at all.
-    CHECK(d.dev.submit(1, mkSubmit(a), true, true, kIbMc, &so) == Status::Busy);
+    CHECK(d.dev.submit(1, mkSubmit(a), true, true, &so) == Status::Busy);
     CHECK_EQ(so.status, static_cast<uint32_t>(Status::Busy));
     CHECK(memcmp(d.be.ring, ringCopy, sizeof(ringCopy)) == 0);
     CHECK_EQ(d.be.kicks.load(), kicks);
@@ -551,7 +579,7 @@ static void testRingFullBusy() {
     // The engine catches up, free space returns, and the same context continues at sequence 13.
     d.be.rptr = (d.be.rptr + 768u) & 1023u;
     d.be.autoConsume = true;
-    CHECK(d.dev.submit(1, mkSubmit(a), true, true, kIbMc, &so) == Status::Ok);
+    CHECK(d.dev.submit(1, mkSubmit(a), true, true, &so) == Status::Ok);
     CHECK_EQ(so.fence_seq, 13u);
     CHECK_EQ(d.dev.errors(), errors);
 
@@ -559,13 +587,13 @@ static void testRingFullBusy() {
     d.be.busyKick = true;
     const uint32_t resets = d.dev.resets();
     const uint32_t downs = d.be.powerDowns;
-    CHECK(d.dev.submit(1, mkSubmit(a), true, true, kIbMc, &so) == Status::Busy);
+    CHECK(d.dev.submit(1, mkSubmit(a), true, true, &so) == Status::Busy);
     CHECK_EQ(d.dev.errors(), errors);
     CHECK_EQ(d.dev.resets(), resets);
     CHECK_EQ(d.be.powerDowns, downs);
     CHECK(!d.dev.faulted());
     d.be.busyKick = false;
-    CHECK(d.dev.submit(1, mkSubmit(a), true, true, kIbMc, &so) == Status::Ok);
+    CHECK(d.dev.submit(1, mkSubmit(a), true, true, &so) == Status::Ok);
     CHECK_EQ(so.fence_seq, 14u);
 
     d.be.fence.store(14);
@@ -592,7 +620,7 @@ static void testConcurrentContexts() {
         uint32_t last = 0;
         for (uint32_t i = 0; i < kPerThread; i++) {
             phxn_vcn_submit_out so{};
-            Status s = d.dev.submit(conn, mkSubmit(h), true, true, kIbMc, &so);
+            Status s = d.dev.submit(conn, mkSubmit(h), true, true, &so);
             while (s == Status::Busy) {
                 if (last) {
                     phxn_vcn_wait_in wi{};
@@ -602,7 +630,7 @@ static void testConcurrentContexts() {
                     phxn_vcn_wait_out wo{};
                     if (d.dev.wait(conn, wi, true, &wo) != Status::Ok) break;
                 }
-                s = d.dev.submit(conn, mkSubmit(h), true, true, kIbMc, &so);
+                s = d.dev.submit(conn, mkSubmit(h), true, true, &so);
             }
             if (s != Status::Ok) {
                 failures.fetch_add(1, std::memory_order_relaxed);
@@ -660,7 +688,7 @@ static void testDeviceAssignedVmid() {
 
     // The first submit finds the cached base current: no redundant out-of-band program.
     phxn_vcn_submit_out so{};
-    CHECK(d.dev.submit(1, mkSubmit(h), true, true, kIbMc, &so) == Status::Ok);
+    CHECK(d.dev.submit(1, mkSubmit(h), true, true, &so) == Status::Ok);
     CHECK_EQ(d.be.programs, 1u);
 }
 
@@ -689,19 +717,19 @@ static void testSharedMmhubVmidReprograms() {
     d.be.progCalls.clear();
     phxn_vcn_submit_out so{};
     // hs[0]'s base was displaced by the shared create's program; submitting it restores its own base.
-    CHECK(d.dev.submit(1, mkSubmit(hs[0]), true, true, kIbMc, &so) == Status::Ok);
+    CHECK(d.dev.submit(1, mkSubmit(hs[0]), true, true, &so) == Status::Ok);
     CHECK_EQ(d.be.progCalls.size(), 1u);
     CHECK_EQ(d.be.progCalls[0].first, 8u);
     CHECK_EQ(d.be.progCalls[0].second, 0x100000ull);
 
     // The shared context flips VMID 8 back to its base on its own submission.
-    CHECK(d.dev.submit(2, mkSubmit(hs[8]), true, true, kIbMc, &so) == Status::Ok);
+    CHECK(d.dev.submit(2, mkSubmit(hs[8]), true, true, &so) == Status::Ok);
     CHECK_EQ(d.be.progCalls.size(), 2u);
     CHECK_EQ(d.be.progCalls[1].first, 8u);
     CHECK_EQ(d.be.progCalls[1].second, 0x200000ull);
 
     // Repeating a submit for the same context is free: the cached base already matches.
-    CHECK(d.dev.submit(2, mkSubmit(hs[8]), true, true, kIbMc, &so) == Status::Ok);
+    CHECK(d.dev.submit(2, mkSubmit(hs[8]), true, true, &so) == Status::Ok);
     CHECK_EQ(d.be.progCalls.size(), 2u);
 }
 
@@ -721,7 +749,7 @@ static void testInitialWptrFromBootRingtest() {
 
     // The first client packet lands at dword 64, never at 0.
     phxn_vcn_submit_out so{};
-    CHECK(d.dev.submit(1, mkSubmit(h), true, true, kIbMc, &so) == Status::Ok);
+    CHECK(d.dev.submit(1, mkSubmit(h), true, true, &so) == Status::Ok);
     CHECK_EQ(d.be.kicks.load(), 1u);
     for (uint32_t i = 0; i < 64u; i++) CHECK_EQ(d.be.ring[i], 0u);
     CHECK(d.be.ring[64] != 0u);
@@ -730,7 +758,7 @@ static void testInitialWptrFromBootRingtest() {
     // A kick failure runs exactly one bounded recovery: the block is re-booted and the next packet must again start
     // at the backend's initialWptr() (64), not at whatever position the failed packet had reached.
     d.be.failKick = true;
-    CHECK(d.dev.submit(1, mkSubmit(h), true, true, kIbMc, &so) == Status::NotReady);
+    CHECK(d.dev.submit(1, mkSubmit(h), true, true, &so) == Status::NotReady);
     CHECK_EQ(d.be.powerDowns, 1u);
     CHECK_EQ(d.be.powerUps, 2u);
     CHECK_EQ(d.be.rptr, 64u);
@@ -740,7 +768,7 @@ static void testInitialWptrFromBootRingtest() {
     CHECK(d.dev.release(1, h) == Status::Ok);
     uint32_t h2 = 0;
     CHECK(d.dev.create(1, mkSmall(), mkInfo(8), false, false, &h2, &out) == Status::Ok);
-    CHECK(d.dev.submit(1, mkSubmit(h2), true, true, kIbMc, &so) == Status::Ok);
+    CHECK(d.dev.submit(1, mkSubmit(h2), true, true, &so) == Status::Ok);
     for (uint32_t i = 0; i < 64u; i++) CHECK_EQ(d.be.ring[i], 0u);
     CHECK(d.be.ring[64] != 0u);
 }
@@ -748,97 +776,149 @@ static void testInitialWptrFromBootRingtest() {
 // The unified INDIRECT_BUFFER carries the IB's MC/physical address, never the client GPU VA: the shell resolves
 // the VA before submit(), and the Device writes the resolved address verbatim while the packet's vmid stays the
 // job's data translation.
-static void testIndirectBufferCarriesMc() {
+static void testIndirectBufferCarriesClientVa() {
     Dev d;
     phxn_vcn_ctx_out co{};
     uint32_t h = 0;
     CHECK(d.dev.create(1, mkCtx(), mkInfo(8), false, false, &h, &co) == Status::Ok);
 
-    const uint64_t ibVa = 0x1000000000ull;            // the VT transport's client GPU VA (64 GiB arena)
-    const uint64_t ibMc = 0x0000000200003000ull;      // the resolved MC address of the IB's first byte
+    // Default GPUVM mode: the INDIRECT_BUFFER operand is the client VA, under the context's vmid, after the
+    // VM-flush prefix -- the non-resetting Stage 5M control shape (the Stage 6E revert of 363d9d5).
+    const uint64_t ibVa = 0x1000000000ull;
     phxn_vcn_submit_out so{};
-    CHECK(d.dev.submit(1, mkSubmit(h, 8, ibVa), true, true, ibMc, &so) == Status::Ok);
+    CHECK(d.dev.submit(1, mkSubmit(h, 8, ibVa), true, true, &so) == Status::Ok);
     const uint32_t at = vcn::kVmFlushDwords;
     CHECK_EQ(d.be.ring[at + 0], phx_vcn::kUnifiedIndirectBuffer);
-    CHECK_EQ(d.be.ring[at + 1], 8u);                                  // vmid: job data only
-    CHECK_EQ(d.be.ring[at + 2], static_cast<uint32_t>(ibMc));
-    CHECK_EQ(d.be.ring[at + 3], static_cast<uint32_t>(ibMc >> 32));
-    CHECK_EQ(d.be.ring[at + 4], 8u);                                  // ib_dwords
-    // Neither half of the VA appears in the address field.
-    CHECK(d.be.ring[at + 2] != static_cast<uint32_t>(ibVa) ||
-          d.be.ring[at + 3] != static_cast<uint32_t>(ibVa >> 32));
+    CHECK_EQ(d.be.ring[at + 1], 8u);                                  // vmid
+    CHECK_EQ(d.be.ring[at + 2], static_cast<uint32_t>(ibVa));
+    CHECK_EQ(d.be.ring[at + 3], static_cast<uint32_t>(ibVa >> 32));
+    CHECK_EQ(d.be.ring[at + 4], 8u);
 
-    // A misaligned MC address is refused before a packet is staged (the ring is left untouched).
+    // `covered == false` (an unmapped VA) is refused before a packet is staged.
     const uint32_t kicks = d.be.kicks.load();
     uint32_t ringCopy[1024];
     memcpy(ringCopy, d.be.ring, sizeof(ringCopy));
-    CHECK(d.dev.submit(1, mkSubmit(h, 8, 0x30000000ull), true, true, ibMc | 2ull, &so) == Status::BadArgument);
+    CHECK(d.dev.submit(1, mkSubmit(h, 8, 0x30000000ull), false, true, &so) == Status::BadArgument);
     CHECK_EQ(d.be.kicks.load(), kicks);
     CHECK(memcmp(d.be.ring, ringCopy, sizeof(ringCopy)) == 0);
 }
 
-// The shell's exact composition: BoTable::ibMcAddress() -> `covered`/`ibMcAddr` -> Device::submit(). A resolve
-// failure must reach the Device as covered=false, so no packet is written, no kick is issued and no sequence is
-// consumed; a valid neighbour still submits and carries the resolved MC address.
-static void testResolveFailureWritesNoRing() {
-    Sim boSim;
-    mm::BoTable *table = new mm::BoTable();
-    CHECK(table->init(boSim.os, 7, nullptr, nullptr, nullptr, 0) == Status::Ok);
-
+static void testCoherentMcArena() {
     Dev d;
+    d.be.arenaOn = true;
+    d.be.bootWptr = 0;
     phxn_vcn_ctx_out co{};
     uint32_t h = 0;
-    CHECK(d.dev.create(1, mkCtx(), mkInfo(8), false, false, &h, &co) == Status::Ok);
+    vcn::CtxInfo none{};   // coherent mode names no page table
+    phxn_vcn_ctx_in in = mkCtx(PHXN_VCN_F_COHERENT_MC);
+    in.coded_width = 1920; in.coded_height = 1080; in.dpb_slots = 16;
+    CHECK(d.dev.create(1, in, none, false, false, &h, &co) == Status::Ok);
+    CHECK_EQ(h, 1u);
+    CHECK_EQ(co.vmid, 0u);
+    CHECK(co.arena_va != 0);
+    CHECK_EQ(co.arena_va, d.be.arenaMc);
+    CHECK(co.arena_bytes != 0 && co.arena_bytes <= PHXN_VCN_MAX_MC_ARENA);
+    CHECK_EQ(co.arena_bytes, d.be.arenaBytes);
+    CHECK_EQ(co.reserved, uint32_t(PHXN_VCN_CTX_F_MC_ARENA));
+    CHECK_EQ(d.be.programs, 0u);            // no MMHUB context programmed for a vmid-0 job
+    CHECK_EQ(d.be.arenaAllocs, 1u);
+    CHECK_EQ(d.be.powerUps, 1u);
 
-    // A GTT/Sys BO with a single 4 KiB EXEC mapping.
-    mm::BoHandle bo{};
-    uint64_t sz = 0;
-    uint32_t dom = 0, bits = 0;
-    CHECK(table->create(mm::BoCreateIn{8192, 0, mm::kDomainGtt, 0}, &bo, &sz, &dom, &bits) == Status::Ok);
-    const uint64_t va = 0x40000000ull;
-    CHECK(table->map(mm::toUserspace(bo), va, 0, 4096, mm::kVmPageExecutable, mm::kVaOpMap) == Status::Ok);
-
-    uint64_t mc = 0;
-    table->lock();
-    CHECK(table->ibMcAddress(va, 4096, &mc) == Status::Ok);
-    table->unlock();
-    CHECK(mc != 0);
-
-    auto shellSubmit = [&](uint64_t ibVa, uint32_t dwords, phxn_vcn_submit_out *so) -> Status {
-        uint64_t m = 0;
-        table->lock();
-        const Status mr = table->ibMcAddress(ibVa & ((1ull << 48) - 1), static_cast<uint64_t>(dwords) * 4u, &m);
-        table->unlock();
-        return d.dev.submit(1, mkSubmit(h, dwords, ibVa), mr == Status::Ok, true, m, so);
-    };
-
+    // Submit inside the arena: vmid 0, the MC address verbatim, NO VM-flush prefix.
+    const uint64_t ibMc = co.arena_va + 0x4000ull;
     phxn_vcn_submit_out so{};
-    CHECK(shellSubmit(va, 4, &so) == Status::Ok);
-    CHECK_EQ(d.be.ring[vcn::kVmFlushDwords + 2], static_cast<uint32_t>(mc));
-    CHECK_EQ(d.be.ring[vcn::kVmFlushDwords + 3], static_cast<uint32_t>(mc >> 32));
+    CHECK(d.dev.submit(1, mkSubmit(h, 8, ibMc), false, true, &so) == Status::Ok);   // covered is ignored in MC mode
+    CHECK_EQ(d.be.ring[0], phx_vcn::kUnifiedIndirectBuffer);
+    CHECK_EQ(d.be.ring[1], 0u);
+    CHECK_EQ(d.be.ring[2], static_cast<uint32_t>(ibMc));
+    CHECK_EQ(d.be.ring[3], static_cast<uint32_t>(ibMc >> 32));
+    CHECK_EQ(d.be.ring[4], 8u);
+    CHECK_EQ(d.be.ring[5], phx_vcn::kUnifiedFence);
+    for (uint32_t i = 0; i < 11u; i++)   // one IB + fence/trap/end: no register traffic
+        CHECK(d.be.ring[i] != phx_vcn::kUnifiedRegWrite && d.be.ring[i] != phx_vcn::kUnifiedRegWait);
+    CHECK_EQ(d.be.kicks.load(), 1u);
+    CHECK_EQ(so.fence_seq, 1u);
 
+    // Out-of-arena IB: refused with no packet and no kick.
     const uint32_t kicks = d.be.kicks.load();
     uint32_t ringCopy[1024];
     memcpy(ringCopy, d.be.ring, sizeof(ringCopy));
-
-    CHECK(shellSubmit(0x50000000ull, 4, &so) == Status::BadArgument);     // unmapped VA
-    CHECK(shellSubmit(va, 2048, &so) == Status::BadArgument);              // 8192 B over a 4 KiB EXEC map
-    CHECK(shellSubmit(va, 0, &so) == Status::BadArgument);                 // zero length
-    CHECK(memcmp(d.be.ring, ringCopy, sizeof(ringCopy)) == 0);
+    CHECK(d.dev.submit(1, mkSubmit(h, 8, co.arena_va - 4ull), false, true, &so) == Status::BadArgument);
+    CHECK(d.dev.submit(1, mkSubmit(h, 8, co.arena_va + co.arena_bytes - 4ull), false, true, &so) ==
+          Status::BadArgument);   // 8 dwords = 32 B, overruns the last 4 bytes
     CHECK_EQ(d.be.kicks.load(), kicks);
+    CHECK(memcmp(d.be.ring, ringCopy, sizeof(ringCopy)) == 0);
 
-    // The refused calls did not consume a sequence: the next valid submit is still sequence 2.
-    CHECK(shellSubmit(va, 4, &so) == Status::Ok);
-    CHECK_EQ(so.fence_seq, 2u);
+    // Bounded arena I/O: write then read the same bytes; bad ranges and wrong contexts refuse.
+    uint32_t word = 0x1234ABCDu, back = 0;
+    CHECK(d.dev.arenaIo(1, h, 0x100, &word, sizeof(word), true, nullptr) == Status::Ok);
+    CHECK(d.dev.arenaIo(1, h, 0x100, &back, sizeof(back), false, nullptr) == Status::Ok);
+    CHECK_EQ(back, word);
+    uint32_t done = 99;
+    CHECK(d.dev.arenaIo(1, h, 0x100, &word, sizeof(word), true, &done) == Status::Ok);
+    CHECK_EQ(done, uint32_t(sizeof(word)));
+    CHECK(d.dev.arenaIo(1, h, co.arena_bytes - 2u, &word, sizeof(word), true, nullptr) == Status::BadArgument);
+    CHECK(d.dev.arenaIo(1, h, 0x102, &word, sizeof(word), true, nullptr) == Status::BadArgument);   // unaligned
+    CHECK(d.dev.arenaIo(2, h, 0, &word, sizeof(word), true, nullptr) == Status::Unsupported);       // wrong conn
+    CHECK(d.dev.arenaIo(1, 0, 0, &word, sizeof(word), true, nullptr) == Status::Unsupported);       // no handle
 
-    table->closeAll();
-    table->destroy();
-    delete table;
+    // Release returns the arena exactly once.
+    CHECK(d.dev.release(1, h) == Status::Ok);
+    CHECK_EQ(d.be.arenaFrees, 1u);
+    CHECK_EQ(d.be.powerDowns, 1u);
+}
+
+static void testCoherentMcBoundaries() {
+    // A coherent create must name no page table, must fail closed when the backend has no arena, and the per-context
+    // and per-connection caps must refuse before the backend is asked to allocate.
+    Sim sim;
+    FakeBackend be;
+    vcn::Device dev;
+    CHECK(dev.init(sim.os, &be) == Status::Ok);
+    dev.setGate(true);
+    dev.noteFirmwareLoaded(0x81000000ull, 403600);
+    phxn_vcn_ctx_out out{};
+    vcn::CtxInfo info{};
+    info.pageTableBase = 0x100000ull;   // coherent mode must not carry one
+    phxn_vcn_ctx_in in = mkCtx(PHXN_VCN_F_COHERENT_MC);
+    CHECK(dev.create(1, in, info, false, false, nullptr, &out) == Status::BadArgument);
+    info.pageTableBase = 0;
+    info.vmid = 8;
+    CHECK(dev.create(1, in, info, false, false, nullptr, &out) == Status::BadArgument);
+    info.vmid = 0;
+
+    // No arena support in the backend: fail closed, nothing powered, no context active.
+    CHECK(dev.create(1, in, info, false, false, nullptr, &out) == Status::NoResources);
+    CHECK_EQ(be.arenaAllocs, 1u);
+    CHECK_EQ(dev.ctxActive(), 0u);
+    CHECK_EQ(be.powerUps, 0u);
+
+    // Supported: per-context cap 64 MiB; 4K NV12 with 16 DPBs is over it and refused before the arena call.
+    be.arenaOn = true;
+    phxn_vcn_ctx_in big = mkCtx(PHXN_VCN_F_COHERENT_MC);
+    big.coded_width = 3840; big.coded_height = 2160; big.dpb_slots = 16;
+    CHECK(dev.create(1, big, info, false, false, nullptr, &out) == Status::NoResources);
+    CHECK_EQ(be.arenaAllocs, 1u);
+
+    // Per-connection 2 x 64 MiB: three 1080p (16-DPB ~ 50 MiB) arenas exceed 128 MiB; the third is refused.
+    phxn_vcn_ctx_in hd = mkCtx(PHXN_VCN_F_COHERENT_MC);
+    hd.coded_width = 1920; hd.coded_height = 1080; hd.dpb_slots = 16;
+    uint32_t a = 0, b = 0;
+    CHECK(dev.create(1, hd, info, false, false, &a, &out) == Status::Ok);
+    CHECK(dev.create(1, hd, info, false, false, &b, &out) == Status::Ok);
+    CHECK(dev.create(1, hd, info, false, false, nullptr, &out) == Status::NoResources);
+    CHECK_EQ(be.arenaAllocs, 3u);
+    CHECK_EQ(dev.ctxActive(), 2u);
+    CHECK(dev.release(1, a) == Status::Ok);
+    CHECK(dev.release(1, b) == Status::Ok);
+    CHECK_EQ(be.arenaFrees, 2u);
+    dev.destroy();
 }
 
 int main() {
-    testIndirectBufferCarriesMc();
-    testResolveFailureWritesNoRing();
+    testIndirectBufferCarriesClientVa();
+    testCoherentMcArena();
+    testCoherentMcBoundaries();
     testGateAndFirmware();
     testCreateAndQuotas();
     testSubmitWait();

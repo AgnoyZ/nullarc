@@ -8,8 +8,15 @@
  * carries no ring/wb/doorbell address (all zero).
  *
  * The client's buffers are the existing, RADV-proven allocation path: PHXN_SEL_BOCREATE (3) allocates, PHXN_SEL_GEMVA
- * (5) maps into the connection's GPUVM context (the same vmid VCN_CTX answers), IOConnectMapMemory64 gives the CPU
- * map. VCN_SUBMIT is validated exactly like doSubmit: ib_va canonical, 4-byte aligned, covered by an EXEC map.
+ * (5) maps into the connection's GPUVM context (the same vmid VCN_CTX answers) and the memory-type
+ * mapping (clientMemoryForType) gives the CPU map. VCN_SUBMIT is validated exactly like doSubmit: ib_va
+ * canonical, 4-byte aligned, covered by an EXEC map.
+ *
+ * Additive coherent all-MC mode (PHXN_VCN_F_COHERENT_MC): instead of a GPUVM Space, VCN_CTX CREATE allocates a
+ * bounded kernel-owned VRAM arena and returns its MC base/size (vmid 0). The client builds every pointer in the IB
+ * as an arena MC address and fills the arena through selector 126; the kernel emits INDIRECT_BUFFER with vmid 0 and
+ * no VM-flush prefix, which is exactly the hardware-proven vcndecode --live scheme. The GPUVM path above is
+ * unchanged when the flag is absent.
  *
  * Cross-references: docs/BUILD34-VIDEO-DECODE.md, the VCN 4.0.2 unified-queue register/plan data in
  * src/amd/phx_vcn40.h, and the ring packet encoders in src/phxbringup/PhxVcnQueue.h.
@@ -32,6 +39,7 @@ enum {
     PHXN_SEL_VCN_WAIT        = 123,  /* struct in phxn_vcn_wait_in (16) -> struct out phxn_vcn_wait_out (16) */
     PHXN_SEL_VCN_STATS       = 124,  /* scalar in [0] handle -> struct out phxn_vcn_stats_out (48) */
     PHXN_SEL_VCN_STAGE_FW    = 125,  /* root only: stage/load vcn_4_0_2.bin into the PSP TMR (no phxdebug needed) */
+    PHXN_SEL_VCN_ARENA_IO    = 126,  /* coherent-MC contexts only: bounded CPU copy to/from the arena (unprivileged) */
 };
 
 /* ---- bounds (checked before any allocation or state change) -------------------------------------------------- */
@@ -44,11 +52,22 @@ enum {
 #define PHXN_VCN_MAX_DPB          32u
 #define PHXN_VCN_MAX_WAIT_MS      3000u
 #define PHXN_VCN_MAX_ARENA        (512ull << 20)  /* one context's charged arena (1080p/4K Main10 fit; abuse does not) */
+#define PHXN_VCN_MAX_MC_ARENA     (64ull << 20)   /* one coherent-MC VRAM arena; the device pool is 2 x this */
 #define PHXN_VCN_MAX_INFLIGHT     8u
 #define PHXN_VCN_MAX_DIM          8192u
 
-#define PHXN_VCN_F_GPUVM          (1u << 0)   /* required for an unprivileged caller */
+#define PHXN_VCN_F_GPUVM          (1u << 0)   /* isolated GPUVM mode; one of the two client-visible modes */
 #define PHXN_VCN_F_MC             (1u << 1)   /* debug-only linear mode: root AND phxdebug=1 */
+/* Coherent all-MC arena mode (additive, allowed for an unprivileged caller). VCN_CTX CREATE allocates a bounded,
+ * kernel-owned, physically-contiguous VRAM arena and returns its MC base in ctx_out.arena_va and its size in
+ * ctx_out.arena_bytes (vmid 0). The client lays the IB, message, bitstream, DPB and output out at offsets inside
+ * that arena, so every address the IB carries is `fbMcBase + vramOffset` -- exactly the proven vcndecode --live
+ * scheme. The arena is not a GPUVM Space: no MMHUB page tables are involved and the packet is emitted with vmid 0
+ * and no VM-flush prefix. Bind the mode with selectors 120 (create) and 126 (arena I/O). */
+#define PHXN_VCN_F_COHERENT_MC    (1u << 2)
+/* ctx_out.reserved bit (an OUTPUT-only flag; the input `reserved` words must stay zero): the context is coherent
+ * all-MC, `arena_va` is an MC address (not a GPU VA), `arena_bytes` is the arena's length, and `vmid` is 0. */
+#define PHXN_VCN_CTX_F_MC_ARENA   (1u << 0)
 
 enum { PHXN_VCN_OP_CREATE = 1, PHXN_VCN_OP_RELEASE = 2 };
 
@@ -75,12 +94,12 @@ struct phxn_vcn_ctx_out {
     uint32_t wb_dwords;      /* the kernel fence page geometry (diagnostic) */
     uint64_t ring_va;        /* diagnostic; 0 for an unprivileged caller (kernel-private VMID 0) */
     uint64_t wb_va;          /* diagnostic; 0 for an unprivileged caller (kernel-private VMID 0) */
-    uint64_t arena_bytes;    /* bytes charged to this context (0: the client owns its BOs) */
-    uint64_t arena_va;       /* base GPU VA of a kernel arena (unused: 0) */
+    uint64_t arena_bytes;    /* coherent-MC: the arena length in bytes (else 0: the client owns its BOs) */
+    uint64_t arena_va;       /* coherent-MC: the arena's MC base address, for building in-IB pointers (else 0) */
     uint32_t doorbell_offset;/* diagnostic; 0 for an unprivileged caller */
     uint32_t power_state;    /* 1 = the VCN is powered */
     uint32_t status;         /* 0 = Ok, else a phx::Status value */
-    uint32_t reserved;
+    uint32_t reserved;       /* output flags: PHXN_VCN_CTX_F_MC_ARENA when this is a coherent all-MC context */
 };
 static_assert(sizeof(struct phxn_vcn_ctx_out) == 64, "phxn_vcn_ctx_out is 64 B");
 
@@ -127,6 +146,24 @@ struct phxn_vcn_stats_out {
     uint64_t reserved;
 };
 static_assert(sizeof(struct phxn_vcn_stats_out) == 48, "phxn_vcn_stats_out is 48 B");
+
+/* ---- coherent all-MC arena I/O (selector 126, PHXN_SEL_VCN_ARENA_IO) ---------------------------------------- */
+/* A bounded CPU copy into/out of one coherent-MC context's arena. The same struct is the input and the output:
+ *   direction 1 (write): the kernel copies in.data[0..bytes) to arena[offset .. offset+bytes);
+ *   direction 0 (read):  the kernel copies arena[offset .. offset+bytes) into out.data[0..bytes).
+ * `out.reserved[0]` carries the phx::Status value and `out.bytes` the number of bytes copied (0 on failure). A caller
+ * with a larger buffer issues consecutive calls. The copy is bounded to one page so it never blocks the Device
+ * for long and every offset is checked against the arena the handle owns. Only a coherent-MC context accepts it. */
+#define PHXN_VCN_ARENA_IO_MAX     1024u
+struct phxn_vcn_arena_io {
+    uint32_t handle;         /* the VCN_CTX handle (local, 1..PHXN_VCN_MAX_CTX) */
+    uint32_t direction;      /* 0 = read (arena -> data), 1 = write (data -> arena) */
+    uint32_t offset;         /* byte offset inside the arena, 4-byte aligned */
+    uint32_t bytes;          /* 1..PHXN_VCN_ARENA_IO_MAX */
+    uint32_t reserved[4];    /* input: MUST be zero; output: [0] = phx::Status of the copy */
+    uint8_t  data[PHXN_VCN_ARENA_IO_MAX];   /* write payload; read result */
+};
+static_assert(sizeof(struct phxn_vcn_arena_io) == 1056, "phxn_vcn_arena_io is 1056 B");
 
 /* VCN_CTX_RELEASE scalar status values mirror phx::Status (0 Ok, ...); the IOReturn maps it in one place. */
 

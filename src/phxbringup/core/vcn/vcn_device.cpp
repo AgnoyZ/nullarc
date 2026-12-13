@@ -54,15 +54,19 @@ Status Device::validateCtxIn(const phxn_vcn_ctx_in &in, bool privileged, bool de
     if (in.ring_dwords != 0 && (in.ring_dwords < PHXN_VCN_MIN_RING_DW || in.ring_dwords > PHXN_VCN_MAX_RING_DW ||
                                 !isPow2(in.ring_dwords)))
         return Status::BadArgument;
-    const uint32_t allowed = PHXN_VCN_F_GPUVM | PHXN_VCN_F_MC;
+    const uint32_t allowed = PHXN_VCN_F_GPUVM | PHXN_VCN_F_MC | PHXN_VCN_F_COHERENT_MC;
     if (in.flags & ~allowed) return Status::BadArgument;
+    // The two linear modes are different contracts: F_MC is the debug-only root path, F_COHERENT_MC is the
+    // client-visible arena path. A request that names both is ambiguous, so refuse it.
+    if ((in.flags & PHXN_VCN_F_MC) && (in.flags & PHXN_VCN_F_COHERENT_MC)) return Status::BadArgument;
     if (!privileged) {
-        // An unprivileged caller must use the isolated GPUVM mode; the linear-MC mode is root+phxdebug only.
+        // An unprivileged caller uses either the isolated GPUVM mode or the coherent all-MC arena. The debug-only
+        // linear-MC mode (F_MC) is never offered to it.
         if (in.flags & PHXN_VCN_F_MC) return Status::Unsupported;
-        if (!(in.flags & PHXN_VCN_F_GPUVM)) return Status::BadArgument;
+        if (!(in.flags & (PHXN_VCN_F_GPUVM | PHXN_VCN_F_COHERENT_MC))) return Status::BadArgument;
     } else {
         if ((in.flags & PHXN_VCN_F_MC) && !debugAllowed) return Status::Unsupported;
-        if (!(in.flags & (PHXN_VCN_F_GPUVM | PHXN_VCN_F_MC))) return Status::BadArgument;
+        if (!(in.flags & (PHXN_VCN_F_GPUVM | PHXN_VCN_F_MC | PHXN_VCN_F_COHERENT_MC))) return Status::BadArgument;
     }
     return Status::Ok;
 }
@@ -104,7 +108,10 @@ void Device::destroy() {
     bool wasPowered = false;
     if (lock_) {
         phx_os_mutex_lock(lock_);
-        for (uint32_t i = 0; i < kMaxCtx; i++) ctx_[i] = Ctx{};
+        for (uint32_t i = 0; i < kMaxCtx; i++) {
+            freeArenaLocked(ctx_[i]);
+            ctx_[i] = Ctx{};
+        }
         for (uint32_t i = 0; i < kClientVmidLast - kClientVmidFirst + 1; i++) mmhubRoot_[i] = 0;
         __atomic_store_n(&ctxActive_, 0, __ATOMIC_RELEASE);
         wasPowered = __atomic_load_n(&powered_, __ATOMIC_ACQUIRE) != 0;
@@ -180,6 +187,14 @@ void Device::markUnprogrammedLocked() {
     for (uint32_t i = 0; i < kClientVmidLast - kClientVmidFirst + 1; i++) mmhubRoot_[i] = 0;
 }
 
+void Device::freeArenaLocked(Ctx &c) {
+    if (c.arenaId && backend_) (void)backend_->arenaFree(c.arenaId);
+    c.arenaId = 0;
+    c.arenaMcBase = 0;
+    c.arenaMcBytes = 0;
+    c.coherentMc = false;
+}
+
 bool Device::mmhubStaleLocked(uint32_t vmid, uint64_t pageTableBase) const {
     if (vmid < kClientVmidFirst || vmid > kClientVmidLast) return true;
     return mmhubRoot_[vmid - kClientVmidFirst] != pageTableBase;
@@ -193,6 +208,8 @@ void Device::reprogramLive() {
     phx_os_mutex_lock(lock_);
     for (uint32_t i = 0; i < kMaxCtx && n < sizeof(list) / sizeof(list[0]); i++) {
         if (!ctx_[i].used) continue;
+        // A coherent all-MC context runs untranslated (vmid 0): there is no page table to (re)program.
+        if (ctx_[i].coherentMc) continue;
         bool dup = false;
         for (uint32_t j = 0; j < n; j++)
             if (list[j].vmid == ctx_[i].vmid) dup = true;
@@ -388,10 +405,18 @@ Status Device::create(uint32_t connId, const phxn_vcn_ctx_in &in, const CtxInfo 
         // The linear-MC mode cannot be isolated and is never offered to a client; the ring is still kernel-owned.
         if (!privileged || !debugAllowed) { if (out) out->status = static_cast<uint32_t>(Status::Unsupported); return Status::Unsupported; }
     }
+    // Coherent all-MC arena mode: the job runs as vmid 0 in a kernel-owned VRAM arena, so there is no client GPUVM
+    // page table to name. The default GPUVM mode keeps its vmid/page-table contract exactly as before.
+    const bool coherent = (in.flags & PHXN_VCN_F_COHERENT_MC) != 0;
     // vmid 0 means "assign one": the shell no longer has a GCVM VmidLender identity for a VCN-only client, so
     // the Device hands the context a dedicated MMHUB VMID. An explicit 8..15 stays accepted for tests/root.
-    if ((info.vmid != 0 && (info.vmid < kClientVmidFirst || info.vmid > kClientVmidLast)) ||
-        !info.pageTableBase || (info.pageTableBase & 4095ull)) {
+    if (coherent) {
+        if (info.vmid != 0 || info.pageTableBase != 0) {
+            if (out) out->status = static_cast<uint32_t>(Status::BadArgument);
+            return Status::BadArgument;
+        }
+    } else if ((info.vmid != 0 && (info.vmid < kClientVmidFirst || info.vmid > kClientVmidLast)) ||
+               !info.pageTableBase || (info.pageTableBase & 4095ull)) {
         if (out) out->status = static_cast<uint32_t>(Status::BadArgument);
         return Status::BadArgument;
     }
@@ -400,7 +425,12 @@ Status Device::create(uint32_t connId, const phxn_vcn_ctx_in &in, const CtxInfo 
 
     const uint32_t ringDwords = in.ring_dwords ? in.ring_dwords : ringDwords_;
     const uint64_t arena = ctxArenaBytes(in, ringDwords);
-    if (arena > PHXN_VCN_MAX_ARENA) { if (out) out->status = static_cast<uint32_t>(Status::NoResources); return Status::NoResources; }
+    // The GPUVM path only *accounts* the client's own BOs against a generous bound. The coherent-MC path really
+    // allocates the arena from the bounded VRAM pool, so it has the smaller per-context cap.
+    if (coherent ? (arena > PHXN_VCN_MAX_MC_ARENA) : (arena > PHXN_VCN_MAX_ARENA)) {
+        if (out) out->status = static_cast<uint32_t>(Status::NoResources);
+        return Status::NoResources;
+    }
 
     // Reserve a slot and enforce the per-connection and connection-total quotas before powering anything up.
     uint32_t slot = kMaxCtx;
@@ -414,7 +444,8 @@ Status Device::create(uint32_t connId, const phxn_vcn_ctx_in &in, const CtxInfo 
     uint64_t connArena = 0;
     for (uint32_t i = 0; i < kMaxCtx; i++)
         if (ctx_[i].used && ctx_[i].connId == connId) connArena += ctx_[i].arenaBytes;
-    if (connArena + arena > 2ull * PHXN_VCN_MAX_ARENA) {
+    const uint64_t connCap = coherent ? 2ull * PHXN_VCN_MAX_MC_ARENA : 2ull * PHXN_VCN_MAX_ARENA;
+    if (connArena + arena > connCap) {
         phx_os_mutex_unlock(lock_);
         if (out) out->status = static_cast<uint32_t>(Status::NoResources);
         return Status::NoResources;
@@ -429,8 +460,22 @@ Status Device::create(uint32_t connId, const phxn_vcn_ctx_in &in, const CtxInfo 
     // Deterministic MMHUB VMID assignment: device slots 0..63 map onto VMIDs 8..15 (slot & 7). Two contexts can
     // therefore share a VMID, which is safe because every submission re-emits the VM-flush prefix (base |3 +
     // ENG0 invalidation) immediately before its IB, and the Device reprograms the out-of-band context whenever
-    // the cached base differs (below and in submit).
-    const uint32_t vmid = info.vmid ? info.vmid : kClientVmidFirst + (slot & 7u);
+    // the cached base differs (below and in submit). Coherent-MC contexts never use a vmid: they run as 0.
+    const uint32_t vmid = coherent ? 0u : (info.vmid ? info.vmid : kClientVmidFirst + (slot & 7u));
+    // Allocate the coherent-MC arena while the slot is reserved. Backend::arenaAlloc is pure bookkeeping (a
+    // free-list walk); it never sleeps, so holding lock_ is legal. A failure releases the slot and nothing else.
+    uint32_t arenaId = 0;
+    uint64_t arenaMcBase = 0, arenaMcBytes = 0;
+    if (coherent) {
+        const Status ar = backend_->arenaAlloc(arena, &arenaId, &arenaMcBase, &arenaMcBytes);
+        if (ar != Status::Ok || !arenaId || !arenaMcBase || arenaMcBytes < arena) {
+            if (arenaId) (void)backend_->arenaFree(arenaId);
+            ctx_[slot] = Ctx{};
+            phx_os_mutex_unlock(lock_);
+            if (out) out->status = static_cast<uint32_t>(Status::NoResources);
+            return Status::NoResources;
+        }
+    }
     Ctx &c = ctx_[slot];
     c = Ctx{};
     c.used = true;
@@ -446,15 +491,41 @@ Status Device::create(uint32_t connId, const phxn_vcn_ctx_in &in, const CtxInfo 
     c.dpbSlots = in.dpb_slots;
     c.flags = in.flags;
     c.arenaBytes = arena;
+    c.coherentMc = coherent;
+    c.arenaId = arenaId;
+    c.arenaMcBase = arenaMcBase;
+    c.arenaMcBytes = arenaMcBytes;
     phx_os_mutex_unlock(lock_);
 
     Status pr = ensurePowered();
     if (pr != Status::Ok) {
         phx_os_mutex_lock(lock_);
+        freeArenaLocked(ctx_[slot]);
         ctx_[slot] = Ctx{};
         phx_os_mutex_unlock(lock_);
         if (out) out->status = static_cast<uint32_t>(pr);
         return pr;
+    }
+
+    // A coherent-MC context has no MMHUB page table to program: it runs in the VCN's untranslated (vmid 0) space.
+    if (coherent) {
+        __atomic_add_fetch(&ctxActive_, 1, __ATOMIC_RELAXED);
+        if (out) {
+            out->handle = handle;
+            out->vmid = 0;
+            out->ring_dwords = ringDwords_;
+            out->wb_dwords = fenceDwords_;
+            out->ring_va = 0;
+            out->wb_va = 0;
+            out->arena_bytes = arenaMcBytes;
+            out->arena_va = arenaMcBase;
+            out->doorbell_offset = 0;
+            out->power_state = __atomic_load_n(&powered_, __ATOMIC_ACQUIRE) ? 1u : 0u;
+            out->status = static_cast<uint32_t>(Status::Ok);
+            out->reserved = PHXN_VCN_CTX_F_MC_ARENA;
+        }
+        if (handleOut) *handleOut = handle;
+        return Status::Ok;
     }
 
     // Program this client's MMHUB VM_CONTEXT<vmid> before the context can be submitted to. ensurePowered() already
@@ -494,6 +565,29 @@ Status Device::create(uint32_t connId, const phxn_vcn_ctx_in &in, const CtxInfo 
     return Status::Ok;
 }
 
+Status Device::arenaIo(uint32_t connId, uint32_t handle, uint64_t offset, void *buf, uint32_t bytes, bool toArena,
+                       uint32_t *doneOut) {
+    if (doneOut) *doneOut = 0;
+    if (!buf || bytes == 0 || bytes > PHXN_VCN_ARENA_IO_MAX || (offset & 3ull)) return Status::BadArgument;
+    if (!lock_ || !backend_) return Status::NotReady;
+    // The copy is bounded (<= one page) and the backend's implementation is a plain memcpy plus an HDP drain, so it
+    // is safe under the Device lock; holding it keeps the arena id from being released mid-copy. It never sleeps.
+    phx_os_mutex_lock(lock_);
+    Ctx *c = find(connId, handle);
+    if (!c || !c->coherentMc || !c->arenaId) {
+        phx_os_mutex_unlock(lock_);
+        return Status::Unsupported;
+    }
+    if (offset > c->arenaMcBytes || bytes > c->arenaMcBytes - offset) {
+        phx_os_mutex_unlock(lock_);
+        return Status::BadArgument;
+    }
+    const Status r = backend_->arenaCopy(c->arenaId, offset, buf, bytes, toArena);
+    if (r == Status::Ok && doneOut) *doneOut = bytes;
+    phx_os_mutex_unlock(lock_);
+    return r;
+}
+
 Status Device::release(uint32_t connId, uint32_t handle) {
     if (!gateOn()) return Status::Unsupported;
     if (!lock_) return Status::NotReady;
@@ -503,6 +597,7 @@ Status Device::release(uint32_t connId, uint32_t handle) {
     if (c && c->used) {
         found = true;
         c->quarantined = c->faulted;   // a faulted context's GPU state is only dropped at close
+        freeArenaLocked(*c);
         c->used = false;
         c->handle = 0;
         if (__atomic_load_n(&ctxActive_, __ATOMIC_RELAXED)) __atomic_sub_fetch(&ctxActive_, 1, __ATOMIC_RELAXED);
@@ -513,7 +608,7 @@ Status Device::release(uint32_t connId, uint32_t handle) {
     return Status::Ok;
 }
 
-Status Device::submit(uint32_t connId, const phxn_vcn_submit_in &in, bool covered, bool awake, uint64_t ibMcAddr,
+Status Device::submit(uint32_t connId, const phxn_vcn_submit_in &in, bool covered, bool awake,
                       phxn_vcn_submit_out *out) {
     if (out) {
         phxn_vcn_submit_out zero{};
@@ -531,18 +626,6 @@ Status Device::submit(uint32_t connId, const phxn_vcn_submit_in &in, bool covere
         if (out) out->status = static_cast<uint32_t>(Status::NotReady);
         return Status::NotReady;
     }
-    if (!covered) {
-        __atomic_add_fetch(&errors_, 1, __ATOMIC_RELAXED);
-        if (out) out->status = static_cast<uint32_t>(Status::BadArgument);
-        return Status::BadArgument;
-    }
-    // The resolved IB address is written verbatim into INDIRECT_BUFFER, which requires a 4-byte-aligned MC address
-    // exactly like the VA contract the packet used to carry. The shell only produces one for a resolved range.
-    if (ibMcAddr & 3ull) {
-        __atomic_add_fetch(&errors_, 1, __ATOMIC_RELAXED);
-        if (out) out->status = static_cast<uint32_t>(Status::BadArgument);
-        return Status::BadArgument;
-    }
 
     phx_os_mutex_lock(lock_);
     Ctx *c = find(connId, in.handle);
@@ -559,12 +642,35 @@ Status Device::submit(uint32_t connId, const phxn_vcn_submit_in &in, bool covere
         return Status::NotReady;
     }
 
+    // The IB address is the packet's INDIRECT_BUFFER operand in both modes, so it is validated here, under the lock
+    // that also protects the context it belongs to.
+    //   * GPUVM mode: `covered` is the shell's EXEC-map check on the client VA. Without it the VCPU would fetch an
+    //     untranslated range; refuse before a packet byte is written.
+    //   * Coherent-MC mode: the VA is an MC address inside this context's arena. There is no GPUVM to consult; the
+    //     range is bounds-checked against [arenaMcBase, arenaMcBase + arenaMcBytes) and fails closed.
+    if (c->coherentMc) {
+        const uint64_t ibBytes = static_cast<uint64_t>(in.ib_dwords) * 4u;
+        const uint64_t rel = in.ib_va - c->arenaMcBase;   // in.ib_va >= base is checked first
+        if (!c->arenaMcBase || !c->arenaMcBytes || in.ib_va < c->arenaMcBase || rel > c->arenaMcBytes ||
+            ibBytes > c->arenaMcBytes - rel) {
+            __atomic_add_fetch(&errors_, 1, __ATOMIC_RELAXED);
+            phx_os_mutex_unlock(lock_);
+            if (out) out->status = static_cast<uint32_t>(Status::BadArgument);
+            return Status::BadArgument;
+        }
+    } else if (!covered) {
+        __atomic_add_fetch(&errors_, 1, __ATOMIC_RELAXED);
+        phx_os_mutex_unlock(lock_);
+        if (out) out->status = static_cast<uint32_t>(Status::BadArgument);
+        return Status::BadArgument;
+    }
+
     // MMHUB VM_CONTEXT<vmid> must hold THIS context's page table before the packet that names it is placed. The
     // check and program run under lock_ (the ACK poll's 100 us delay is under the OS under-lock cap), so two
     // contexts that share a VMID (slot & 7) can never program it concurrently. placeDecodeSubmission() then emits
     // the same base |3 and ENG0 invalidation in the ring immediately before the IB, which is what actually makes
-    // each individual submission run under the right page table.
-    if (mmhubStaleLocked(c->vmid, c->pageTableBase)) {
+    // each individual submission run under the right page table. A coherent-MC context has no page table (vmid 0).
+    if (!c->coherentMc && mmhubStaleLocked(c->vmid, c->pageTableBase)) {
         const Status pv = backend_->programVmid(c->vmid, c->pageTableBase);
         if (pv != Status::Ok) {
             phx_os_mutex_unlock(lock_);
@@ -594,7 +700,8 @@ Status Device::submit(uint32_t connId, const phxn_vcn_submit_in &in, bool covere
     const uint32_t mask = ringDwords_ - 1u;
     const uint32_t idx = static_cast<uint32_t>(ringWptr_) & mask;
     const uint32_t used = (idx + ringDwords_ - (rptr & mask)) & mask;
-    if (used + kMaxSubmissionDwords > ringDwords_ - 128u) {
+    const uint32_t maxPacket = c->coherentMc ? kMaxSubmissionDwordsMc : kMaxSubmissionDwords;
+    if (used + maxPacket > ringDwords_ - 128u) {
         phx_os_mutex_unlock(lock_);
         if (out) out->status = static_cast<uint32_t>(Status::Busy);
         return Status::Busy;
@@ -602,11 +709,19 @@ Status Device::submit(uint32_t connId, const phxn_vcn_submit_in &in, bool covere
 
     const uint32_t seq = nextSeq_;
     RingPlacement p{};
-    // INDIRECT_BUFFER carries the IB's MC/physical address (ibMcAddr), NEVER the client's GPU VA (in.ib_va): the
-    // VCN VCPU fetches the IB with an MC address, while the packet's vmid translates only the job's data. The shell
-    // resolved in.ib_va through the connection's mappings and failed closed (covered == false) when it could not.
-    if (!placeDecodeSubmission(ringKva_, ringDwords_, ringWptr_, c->vmid, c->pageTableBase, ibMcAddr, in.ib_dwords,
-                               fenceGpuVa_, seq, &p)) {
+    bool placed;
+    if (c->coherentMc) {
+        // Coherent all-MC: the IB's MC address, vmid 0, and NO MMHUB VM-flush prefix -- exactly the proven
+        // vcndecode --live placement. `in.ib_va` is already the MC address inside the arena (validated above).
+        placed = placeDecodeSubmissionMc(ringKva_, ringDwords_, ringWptr_, rptr, in.ib_va, in.ib_dwords, fenceGpuVa_,
+                                         seq, &p);
+    } else {
+        // Default GPUVM mode: the client VA, the client's vmid, and the VM-flush prefix that points that vmid at
+        // the Space the shell prepared. This is the non-resetting Stage 5M control shape.
+        placed = placeDecodeSubmission(ringKva_, ringDwords_, ringWptr_, c->vmid, c->pageTableBase, in.ib_va,
+                                       in.ib_dwords, fenceGpuVa_, seq, &p);
+    }
+    if (!placed) {
         c->errors++;
         __atomic_add_fetch(&errors_, 1, __ATOMIC_RELAXED);
         phx_os_mutex_unlock(lock_);
@@ -782,6 +897,7 @@ void Device::clientClose(uint32_t connId) {
     for (uint32_t i = 0; i < kMaxCtx; i++) {
         if (ctx_[i].used && ctx_[i].connId == connId) {
             ctx_[i].quarantined = ctx_[i].faulted;
+            freeArenaLocked(ctx_[i]);
             ctx_[i].used = false;
             ctx_[i].handle = 0;
             released++;

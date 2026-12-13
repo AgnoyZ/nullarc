@@ -136,11 +136,11 @@ static void testPlacement() {
     CHECK_EQ(ring[kVmFlushDwords + 10], phx_vcn::kUnifiedEnd);
     for (uint32_t i = kVmFlushDwords + 11; i < p.nextWptrDw; i++) CHECK_EQ(ring[i], phx_vcn::kUnifiedNoop);
 
-    // The INDIRECT_BUFFER address is the IB's MC/physical address, written verbatim (both halves). The client GPU VA
-    // never reaches the ring: the shell resolved it through the connection's mappings before this point.
+    // The INDIRECT_BUFFER operand is the IB GPU VA, written verbatim (both halves) and translated by the vmid the
+    // prefix programmed. The coherent-MC placement below is the only shape that carries an MC address.
     for (uint32_t i = 0; i < 1024; i++) ring[i] = 0;
-    const uint64_t ibMc = 0x0000000123456000ull;
-    CHECK(placeDecodeSubmission(ring, 1024, 0, 8, kPtBase, ibMc, 4, 0x900000, 1, &p));
+    const uint64_t ibVa = 0x0000000123456000ull;
+    CHECK(placeDecodeSubmission(ring, 1024, 0, 8, kPtBase, ibVa, 4, 0x900000, 1, &p));
     CHECK_EQ(ring[kVmFlushDwords + 2], 0x23456000u);
     CHECK_EQ(ring[kVmFlushDwords + 3], 0x00000001u);
     CHECK_EQ(ring[kVmFlushDwords + 4], 4u);
@@ -165,9 +165,61 @@ static void testPlacement() {
     for (uint32_t i = 0; i < 1024; i++) CHECK_EQ(ring[i], before[i]);
 }
 
+static void testPlacementMc() {
+    // Coherent all-MC: INDIRECT_BUFFER(vmid 0, MC address) + FENCE + TRAP + END, NO VM-flush prefix. This is the
+    // proven vcndecode --live shape; the packet must contain no MMHUB register write or invalidation at all.
+    CHECK_EQ(kMaxSubmissionDwordsMc, 74u);
+    uint32_t ring[1024];
+    for (uint32_t i = 0; i < 1024; i++) ring[i] = 0xDEADBEEFu;
+    const uint64_t ibMc = 0x8000000000ull + 0x00100000ull;   // fbMcBase + 1 MiB
+    RingPlacement p{};
+    CHECK(placeDecodeSubmissionMc(ring, 1024, 0, 0, ibMc, 4, 0x8000090000ull, 1, &p));
+    CHECK_EQ(p.vmFlushDwords, 0u);                 // no prefix
+    CHECK_EQ(p.bodyDwords, 64u);                   // 11 + 53 NOOPs to the 64-dword boundary
+    CHECK_EQ(p.nextWptrDw, 64u);
+    CHECK_EQ(ring[0], phx_vcn::kUnifiedIndirectBuffer);
+    CHECK_EQ(ring[1], 0u);                          // vmid 0
+    CHECK_EQ(ring[2], static_cast<uint32_t>(ibMc));
+    CHECK_EQ(ring[3], static_cast<uint32_t>(ibMc >> 32));
+    CHECK_EQ(ring[4], 4u);
+    CHECK_EQ(ring[5], phx_vcn::kUnifiedFence);
+    CHECK_EQ(ring[6], 0x00090000u);
+    CHECK_EQ(ring[7], 0x00000080u);
+    CHECK_EQ(ring[8], 1u);
+    CHECK_EQ(ring[9], phx_vcn::kUnifiedTrap);
+    CHECK_EQ(ring[10], phx_vcn::kUnifiedEnd);
+    for (uint32_t i = 11; i < p.nextWptrDw; i++) CHECK_EQ(ring[i], phx_vcn::kUnifiedNoop);
+    // No dword in the packet is a REG_WRITE/REG_WAIT (0xb/0xc): nothing programs an MMHUB context.
+    for (uint32_t i = 0; i < p.nextWptrDw; i++)
+        CHECK(ring[i] != phx_vcn::kUnifiedRegWrite && ring[i] != phx_vcn::kUnifiedRegWait);
+
+    // Wrap across the end of the ring: wptr 900 + 60 dwords lands at 960, still inside the usable space.
+    for (uint32_t i = 0; i < 1024; i++) ring[i] = 0xDEADBEEFu;
+    RingPlacement w{};
+    CHECK(placeDecodeSubmissionMc(ring, 1024, 900, 0, ibMc, 8, 0x8000090000ull, 7, &w));
+    CHECK_EQ(ring[900], phx_vcn::kUnifiedIndirectBuffer);
+    CHECK_EQ(w.nextWptrDw, 960u);
+    for (uint32_t i = 900; i < w.nextWptrDw; i++) CHECK(ring[i] != 0xDEADBEEFu);
+
+    // Refusals leave the ring untouched and fail closed.
+    uint32_t before[1024];
+    for (uint32_t i = 0; i < 1024; i++) before[i] = ring[i];
+    RingPlacement r{};
+    CHECK(!placeDecodeSubmissionMc(ring, 1024, 0, 0, ibMc | 2u, 4, 0x8000090000ull, 1, &r));     // misaligned IB
+    CHECK(!placeDecodeSubmissionMc(ring, 1024, 0, 0, ibMc, 0, 0x8000090000ull, 1, &r));          // zero dwords
+    CHECK(!placeDecodeSubmissionMc(ring, 1024, 0, 0, ibMc, PHXN_VCN_MAX_IB_DW + 1, 0x8000090000ull, 1, &r));
+    CHECK(!placeDecodeSubmissionMc(ring, 1024, 0, 0, ibMc, 4, 0x8000090002ull, 1, &r));         // misaligned fence
+    CHECK(!placeDecodeSubmissionMc(ring, 1000, 0, 0, ibMc, 4, 0x8000090000ull, 1, &r));         // ring not pow2
+    CHECK(!placeDecodeSubmissionMc(ring, 1024, 8, 100, ibMc, 4, 0x8000090000ull, 1, &r));       // wptr < rptr
+    CHECK(!placeDecodeSubmissionMc(ring, 1024, 1000, 0, ibMc, 4, 0x8000090000ull, 1, &r));      // would lap
+    CHECK(!placeDecodeSubmissionMc(nullptr, 1024, 0, 0, ibMc, 4, 0x8000090000ull, 1, &r));
+    for (uint32_t i = 0; i < 1024; i++) CHECK_EQ(ring[i], before[i]);
+}
+
 int main() {
     testVmFlush();
     testPlacement();
+    testPlacementMc();
     printf("test_vcn_ring: OK\n");
     return 0;
 }

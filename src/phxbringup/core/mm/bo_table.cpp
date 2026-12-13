@@ -176,6 +176,18 @@ Status BoTable::create(const BoCreateIn &in, BoHandle *out, uint64_t *outSize, u
         lock(); putFreeSlotLocked(h); unlock();
         return Status::NoMemory;
     }
+    // No OS call under lock_ (os_iface.h's rule): resolve the kernel mapping and the memory info, and zero the fresh
+    // allocation, all BEFORE the table lock is taken. phx_os_mem_info() is an os_iface call and is not assumed to be
+    // non-blocking; the Stage 6D audit flagged it under lock_ (latent, unverified contract). Nothing is published
+    // yet, so the lock buys nothing here.
+    struct phx_os_mem_info info;
+    if (phx_os_mem_info(os_, mem, 0, &info) != 0 || !info.kva) {
+        phx_os_mem_free(os_, mem);
+        if (budget_) budget_->uncharge(size);
+        lock(); putFreeSlotLocked(h); unlock();
+        return Status::NoMemory;
+    }
+    zeroBytes(static_cast<volatile uint8_t *>(info.kva), size);
     lock();
     if (*pool + size > poolCap) {
         unlock();
@@ -184,15 +196,6 @@ Status BoTable::create(const BoCreateIn &in, BoHandle *out, uint64_t *outSize, u
         lock(); putFreeSlotLocked(h); unlock();
         return Status::NoMemory;
     }
-    struct phx_os_mem_info info;
-    if (phx_os_mem_info(os_, mem, 0, &info) != 0 || !info.kva) {
-        unlock();
-        phx_os_mem_free(os_, mem);
-        if (budget_) budget_->uncharge(size);
-        lock(); putFreeSlotLocked(h); unlock();
-        return Status::NoMemory;
-    }
-    zeroBytes(static_cast<volatile uint8_t *>(info.kva), size);
     *pool += size;
     Bo &b = bos_[h];
     b = Bo{};
@@ -511,54 +514,6 @@ bool BoTable::ibCovered(uint64_t vaCanon, uint64_t bytes) const {
         if (!ok) return false;
     }
     return true;
-}
-
-// The VCN 4.0.2 unified INDIRECT_BUFFER carries the IB's MC/physical address, not the client GPU VA (the packet's
-// vmid only translates the job's data; LIVE-VCN-VT-ACCEPTANCE-3C56A797 proved the IB fetch is untranslated). The
-// packet names one address for the whole IB, so the run has to be physically contiguous. Cf. ibCovered(), which
-// stays the VA-side gate; this is the VA -> MC translation the shell passes to the Device.
-Status BoTable::ibMcAddress(uint64_t vaCanon, uint64_t bytes, uint64_t *mcOut) const {
-    if (!mcOut || bytes == 0) return Status::BadArgument;
-    if (!vaCanonical(vaCanon)) return Status::BadArgument;
-    const uint64_t va = vaCanon & kVaMask;
-    if ((va & 3ull) != 0) return Status::BadArgument;                    // the packet contract: 4-byte aligned IB
-    if (bytes > (1ull << 48) - va) return Status::BadArgument;          // stay inside the 48-bit GPUVM space
-    const uint64_t end = va + bytes;
-    const uint64_t firstPage = va & ~4095ull;
-
-    bool haveFirst = false;
-    uint64_t firstPhys = 0, wantPhys = 0;
-    for (uint64_t page = firstPage; page < end; page += 4096ull) {
-        // The page must be covered by an EXEC mapping. Maps are page-aligned (map() rejects unaligned va/off/size),
-        // so a page is either wholly inside a map or wholly outside it.
-        const Map *mp = nullptr;
-        for (uint32_t i = 0; i < kMaxMaps; i++) {
-            const Map &m = maps_[i];
-            if (m.used && (m.flags & kVmPageExecutable) && page >= m.va && page < m.va + m.size) { mp = &m; break; }
-        }
-        if (!mp) return Status::BadArgument;
-        const Bo *b = lookupUserspace(mp->bo.slot());
-        if (!b || b->gen != mp->bo.gen()) return Status::BadArgument;   // a stale Map never vouches for a reused slot
-        // Sys and Host are host RAM the VCN can fetch from; a high-UMA carve-out page is not executable from the
-        // engine (the same live CP/VCN fault ibCovered() guards), and a Shared plane is data by contract.
-        if (b->backing != Backing::Sys && b->backing != Backing::Host) return Status::BadArgument;
-        const uint64_t inBo = mp->off + (page - mp->va);
-        if (inBo >= b->size || b->size - inBo < 4096ull) return Status::BadArgument;
-        struct phx_os_mem_info info;
-        if (phx_os_mem_info(os_, b->mem, inBo, &info) != 0 || !info.phys) return Status::BadArgument;
-        const uint64_t phys = info.phys & ~4095ull;   // the physical page; the in-page offset is added below
-        if (!haveFirst) {
-            haveFirst = true;
-            firstPhys = phys;
-            wantPhys = phys + 4096ull;
-        } else {
-            if (phys != wantPhys) return Status::BadArgument;   // not MC-contiguous: one packet cannot name it
-            wantPhys += 4096ull;
-        }
-    }
-    if (!haveFirst) return Status::BadArgument;
-    *mcOut = firstPhys + (va & 4095ull);
-    return Status::Ok;
 }
 
 Stats BoTable::stats() { lock(); Stats s = statsLocked(); unlock(); return s; }

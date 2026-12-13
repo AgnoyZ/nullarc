@@ -71,7 +71,7 @@ IOReturn IOAccelPhxNativeClient::clientClose() {
     const int32_t pid = proc_selfpid();
     // VCN contexts first: they hold the client's GPUVM identity, and vmidFree tears those page tables down.
     if (owner_ && connId_) owner_->vcn().clientClose(connId_);
-    for (uint32_t i = 0; i <= PHXN_VCN_MAX_CTX; i++) vcnHandles_[i] = 0;
+    for (uint32_t i = 0; i <= PHXN_VCN_MAX_CTX; i++) { vcnHandles_[i] = 0; vcnCoherent_[i] = false; }
     if (vmid_) {
         owner_->vmidFree(vmid_, table_.lastSeq());   // waits for the GPU, then tears the page tables down
         table_.setVmid(0);
@@ -93,7 +93,7 @@ IOReturn IOAccelPhxNativeClient::clientClose() {
 void IOAccelPhxNativeClient::free() {
     if (owner_ && connId_) {
         owner_->vcn().clientClose(connId_);   // idempotent if clientClose ran; keeps the Device quota exact
-        for (uint32_t i = 0; i <= PHXN_VCN_MAX_CTX; i++) vcnHandles_[i] = 0;
+        for (uint32_t i = 0; i <= PHXN_VCN_MAX_CTX; i++) { vcnHandles_[i] = 0; vcnCoherent_[i] = false; }
     }
     if (vmid_ && owner_) {
         owner_->vmidFree(vmid_, table_.lastSeq());
@@ -157,6 +157,7 @@ IOReturn IOAccelPhxNativeClient::externalMethod(uint32_t selector, IOExternalMet
     case PHXN_SEL_VCN_WAIT: return doVcnWait(a);
     case PHXN_SEL_VCN_STATS: return doVcnStats(a);
     case PHXN_SEL_VCN_STAGE_FW: return doVcnStageFw(a);
+    case PHXN_SEL_VCN_ARENA_IO: return doVcnArena(a);
     case PHXN_SEL_DBG_SMU: return doDbgSmu(a);
     case PHXN_SEL_DBG_PSP_RING: return doDbgPspRing(a);
     case PHXN_SEL_DBG_VRAM_READ: return doDbgVramRead(a);
@@ -577,11 +578,12 @@ uint32_t IOAccelPhxNativeClient::vcnDevOf(uint32_t localHandle) const {
     return (localHandle >= 1 && localHandle <= PHXN_VCN_MAX_CTX) ? vcnHandles_[localHandle] : 0;
 }
 
-uint32_t IOAccelPhxNativeClient::vcnLocalAlloc(uint32_t devHandle) {
+uint32_t IOAccelPhxNativeClient::vcnLocalAlloc(uint32_t devHandle, bool coherent) {
     if (!devHandle) return 0;
     for (uint32_t i = 1; i <= PHXN_VCN_MAX_CTX; i++) {
         if (vcnHandles_[i] == 0) {
             vcnHandles_[i] = devHandle;
+            vcnCoherent_[i] = coherent;
             return i;
         }
     }
@@ -590,7 +592,10 @@ uint32_t IOAccelPhxNativeClient::vcnLocalAlloc(uint32_t devHandle) {
 
 void IOAccelPhxNativeClient::vcnLocalFree(uint32_t devHandle) {
     for (uint32_t i = 1; i <= PHXN_VCN_MAX_CTX; i++)
-        if (vcnHandles_[i] == devHandle) vcnHandles_[i] = 0;
+        if (vcnHandles_[i] == devHandle) {
+            vcnHandles_[i] = 0;
+            vcnCoherent_[i] = false;
+        }
 }
 
 IOReturn IOAccelPhxNativeClient::doVcnCtx(IOExternalMethodArguments *a) {
@@ -647,7 +652,10 @@ IOReturn IOAccelPhxNativeClient::doVcnCtx(IOExternalMethodArguments *a) {
         bcopy(&out, a->structureOutput, sizeof(out));
         return statusToIor(r);
     }
-    const uint32_t local = vcnLocalAlloc(dev);
+    // The Device reports which address-space mode it actually created. A coherent all-MC context has no GPUVM
+    // Space, so doVcnSubmit must skip the VA-side covered check; latch the mode with the local handle.
+    const bool coherent = (out.reserved & PHXN_VCN_CTX_F_MC_ARENA) != 0;
+    const uint32_t local = vcnLocalAlloc(dev, coherent);
     if (!local) {
         (void)owner_->vcn().release(connId_, dev);   // the Device's per-connection cap is 8; never leak the slot
         return kIOReturnNoResources;
@@ -677,27 +685,24 @@ IOReturn IOAccelPhxNativeClient::doVcnSubmit(IOExternalMethodArguments *a) {
     bcopy(a->structureInput, &in, sizeof(in));
     const uint32_t dev = vcnDevOf(in.handle);
     if (!dev) return kIOReturnNotFound;
+    const bool coherent = vcnCoherent_[in.handle];
     in.handle = dev;
     if (!owner_->powerAwake()) return kIOReturnNotReady;
-    // The IB must be inside an EXEC mapping this connection recorded, exactly like doSubmit. The canonical form is
-    // validated by the Device; the covered check uses the 48-bit masked VA the page tables actually hold.
-    //
-    // VCN 4.0.2's unified INDIRECT_BUFFER consumes an MC/physical address, not this client's GPU VA (the packet's
-    // vmid only translates the job's data). Resolve [ib_va, ib_va + ib_dwords*4) through this connection's GEMVA/VM
-    // mappings to the BO's MC address; the resolver fails closed (unmapped, unaligned, past the map, not EXEC, not
-    // MC-contiguous, or a backing the engine cannot fetch from) and then `covered` is false, so the Device refuses
-    // before it writes a packet.
-    uint64_t ibMcAddr = 0;
-    table_.lock();
-    const phx::Status mc = table_.ibMcAddress(in.ib_va & phx::vm::kVaMask,
-                                              static_cast<uint64_t>(in.ib_dwords) * 4u, &ibMcAddr);
-    table_.unlock();
-    const bool covered = mc == phx::Status::Ok;
+    // Default GPUVM mode: the IB must be inside an EXEC mapping this connection recorded, exactly like doSubmit.
+    // The Device then emits the VM-flush prefix + INDIRECT_BUFFER(vmid, in.ib_va). A coherent all-MC context owns no
+    // GPUVM Space: skip the VA-side check and let the Device bounds-check the MC address against its arena; the
+    // packet is emitted with vmid 0 and no prefix, the proven vcndecode --live shape.
+    bool covered = true;
+    if (!coherent) {
+        table_.lock();
+        covered = table_.ibCovered(in.ib_va & phx::vm::kVaMask, static_cast<uint64_t>(in.ib_dwords) * 4u);
+        table_.unlock();
+    }
     GateGuard gate;
     if (!gate.enter(owner_->pmGate(), kAdmissionWaitNs)) return kIOReturnNotReady;
     phxn_vcn_submit_out out;
     bzero(&out, sizeof(out));
-    const phx::Status r = owner_->vcn().submit(connId_, in, covered, owner_->powerAwake(), ibMcAddr, &out);
+    const phx::Status r = owner_->vcn().submit(connId_, in, covered, owner_->powerAwake(), &out);
     bcopy(&out, a->structureOutput, sizeof(out));
     return statusToIor(r);
 }
@@ -733,6 +738,40 @@ IOReturn IOAccelPhxNativeClient::doVcnStats(IOExternalMethodArguments *a) {
     owner_->vcn().stats(connId_, dev, &out);
     bcopy(&out, a->structureOutput, sizeof(out));
     return kIOReturnSuccess;
+}
+
+// Selector 126: fill or read one coherent all-MC context's VRAM arena. The kernel copies at most one page per call;
+// the client issues consecutive offsets. Only a coherent-MC context accepts it (the Device decides), the handle is
+// the connection-local one exactly like the other VCN selectors, and no kernel address is exposed. This is the
+// unprivileged replacement for the root-only debug VRAM read/write the vcndecode --live tool uses.
+IOReturn IOAccelPhxNativeClient::doVcnArena(IOExternalMethodArguments *a) {
+    if (!hello_ || !vcnGranted_ || !owner_->vcnEnabled()) return kIOReturnUnsupported;
+    if (!shape(a, 0, 0, sizeof(phxn_vcn_arena_io), sizeof(phxn_vcn_arena_io))) return kIOReturnBadArgument;
+    // Work in place: a 1056-byte struct cannot sit on a kext stack (-Wframe-larger-than=1024), and the shape check
+    // above already guarantees both buffers are a whole struct. Reading the client's input and writing the reply
+    // into the caller's structureOutput keeps the copy bounded with no kernel address exposed.
+    const phxn_vcn_arena_io *in = static_cast<const phxn_vcn_arena_io *>(a->structureInput);
+    phxn_vcn_arena_io *out = static_cast<phxn_vcn_arena_io *>(a->structureOutput);
+    for (uint32_t i = 0; i < 4; i++)
+        if (in->reserved[i] != 0) return kIOReturnBadArgument;
+    if (in->direction > 1 || in->bytes == 0 || in->bytes > PHXN_VCN_ARENA_IO_MAX || (in->offset & 3u))
+        return kIOReturnBadArgument;
+    const uint32_t dev = vcnDevOf(in->handle);
+    if (!dev) return kIOReturnNotFound;
+    if (!owner_->powerAwake()) return kIOReturnNotReady;
+    const uint32_t handle = in->handle, direction = in->direction, offset = in->offset, bytes = in->bytes;
+    const bool toArena = direction != 0;
+    bzero(out, sizeof(*out));   // never hand back stale kernel bytes, including for a write-only call
+    uint32_t done = 0;
+    const phx::Status r =
+        owner_->vcn().arenaIo(connId_, dev, offset, toArena ? const_cast<uint8_t *>(in->data) : out->data, bytes,
+                              toArena, &done);
+    out->handle = handle;
+    out->direction = direction;
+    out->offset = offset;
+    out->bytes = done;
+    out->reserved[0] = static_cast<uint32_t>(r);
+    return statusToIor(r);
 }
 
 // Root only, and deliberately NOT behind phxdebug: a boot script has to be able to stage vcn_4_0_2.bin before an
