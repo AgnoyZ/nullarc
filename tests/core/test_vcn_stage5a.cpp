@@ -131,6 +131,23 @@ int main() {
     CHECK(diag != std::string::npos);
     CHECK(rec != std::string::npos && diag < rec);
 
+    // VCN IB address: the INDIRECT_BUFFER carries the resolved MC address, never the client VA. Device::submit()
+    // must thread ibMcAddr into placeDecodeSubmission, and the shell must resolve through BoTable::ibMcAddress().
+    CHECK(has(dev, "placeDecodeSubmission(ringKva_, ringDwords_, ringWptr_, c->vmid, c->pageTableBase, ibMcAddr,"));
+    CHECK(!has(dev, "c->pageTableBase, in.ib_va,"));
+    const std::string client = readAll(sourcePath("src/phxbringup/v2/PhxNativeClient.cpp"));
+    CHECK(!client.empty());
+    CHECK(has(client, "table_.ibMcAddress("));
+    CHECK(has(client, "owner_->vcn().submit(connId_, in, covered, owner_->powerAwake(), ibMcAddr, &out)"));
+    CHECK(!has(client, "owner_->vcn().submit(connId_, in, covered, owner_->powerAwake(), &out)"));
+    const std::string botable = readAll(sourcePath("src/phxbringup/core/mm/bo_table.cpp"));
+    CHECK(!botable.empty());
+    CHECK(has(botable, "Status BoTable::ibMcAddress"));
+    CHECK(has(botable, "b->backing != Backing::Sys && b->backing != Backing::Host"));
+    const std::string ringSrc = readAll(sourcePath("src/phxbringup/core/vcn/vcn_ring.cpp"));
+    CHECK(!ringSrc.empty());
+    CHECK(has(ringSrc, "uint64_t ibMcAddr"));
+
     printf("test_vcn_stage5a: OK\n");
     return 0;
 }

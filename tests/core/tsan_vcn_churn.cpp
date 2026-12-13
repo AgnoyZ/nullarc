@@ -16,6 +16,9 @@
 
 using namespace phx;
 
+// The shell resolves the client VA to an MC address before the Device; every admitted submit here carries one.
+constexpr uint64_t kIbMc = 0x0000000080000000ull;
+
 namespace {
 
 constexpr int kConns = 6;
@@ -123,7 +126,7 @@ int main() {
                 uint32_t last = 0;
                 for (uint32_t k = 0; k < 4; k++) {
                     phxn_vcn_submit_out so{};
-                    Status s = dev.submit(conn, submitIn(h, uint64_t(i) * 4 + k), true, true, &so);
+                    Status s = dev.submit(conn, submitIn(h, uint64_t(i) * 4 + k), true, true, kIbMc, &so);
                     while (s == Status::Busy) {   // never expected with 4 in flight, but a Busy is a legal refusal
                         phxn_vcn_wait_in wi{};
                         wi.handle = h;
@@ -131,7 +134,7 @@ int main() {
                         wi.timeout_ms = 1000;
                         phxn_vcn_wait_out wo{};
                         CHECK(dev.wait(conn, wi, true, &wo) == Status::Ok);
-                        s = dev.submit(conn, submitIn(h, uint64_t(i) * 4 + k), true, true, &so);
+                        s = dev.submit(conn, submitIn(h, uint64_t(i) * 4 + k), true, true, kIbMc, &so);
                     }
                     CHECK(s == Status::Ok);
                     last = so.fence_seq;

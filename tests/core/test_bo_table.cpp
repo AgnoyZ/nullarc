@@ -26,6 +26,108 @@ struct Model {
 
 static constexpr uint64_t kVisTotal = 256ull << 20, kHiTotal = 1536ull << 20, kGttCap = 512ull << 20, kGttMaxBo = 256ull << 20;
 
+// The VCN 4.0.2 INDIRECT_BUFFER carries an MC address, not the client GPU VA. ibMcAddress() is the one translation:
+// it must return the BO's physical page + in-BO offset for a valid EXEC range, and fail closed (leaving *mcOut
+// untouched) for unmapped / overrunning / non-EXEC / non-contiguous ranges and for a backing the engine cannot
+// fetch from. This is the unit proof the shell's doVcnSubmit relies on.
+static void testIbMcAddress() {
+    SimDev dev;
+    mm::BoTable *t = new mm::BoTable();
+    CHECK(t->init(dev.os, 7, nullptr, &dev.pool, &dev.gpu, 1) == Status::Ok);
+
+    auto physicalAt = [&](uint32_t handle, uint64_t off) -> uint64_t {
+        struct phx_os_mem_info info{};
+        t->lock();
+        const mm::Bo *b = t->lookupUserspace(handle);
+        const bool ok = b && phx_os_mem_info(dev.os, b->mem, off, &info) == 0;
+        t->unlock();
+        CHECK(ok);
+        return info.phys & ~4095ull;
+    };
+
+    // A 3-page GTT/Sys BO. Page 0 and page 1 are mapped EXEC contiguously in the VA; page 2 is left unmapped.
+    mm::BoHandle h{};
+    uint64_t sz = 0;
+    uint32_t dom = 0, bits = 0;
+    CHECK(t->create(mm::BoCreateIn{12288, 0, mm::kDomainGtt, 0}, &h, &sz, &dom, &bits) == Status::Ok);
+    const uint32_t handle = mm::toUserspace(h);
+    const uint64_t va = 0x40000000ull;
+    CHECK(t->map(handle, va, 0, 4096, mm::kVmPageExecutable, mm::kVaOpMap) == Status::Ok);
+    CHECK(t->map(handle, va + 4096, 4096, 4096, mm::kVmPageExecutable, mm::kVaOpMap) == Status::Ok);
+
+    const uint64_t p0 = physicalAt(handle, 0);
+    CHECK(p0 != 0);
+
+    uint64_t mc = 0;
+    t->lock();
+    // Contiguous two-page IB (the sim backs a Sys BO with contiguous physical pages).
+    CHECK(t->ibMcAddress(va, 8192, &mc) == Status::Ok);
+    CHECK_EQ(mc, p0);
+    // A non-zero offset within the mapped BO: page physical + in-page offset, and the same answer across pages.
+    CHECK(t->ibMcAddress(va + 0x100, 0x100, &mc) == Status::Ok);
+    CHECK_EQ(mc, p0 + 0x100);
+    CHECK(t->ibMcAddress(va + 4096 + 0x80, 4, &mc) == Status::Ok);
+    CHECK_EQ(mc, p0 + 4096 + 0x80);
+
+    // Fail closed, *mcOut untouched:
+    const uint64_t sentinel = 0xDEADBEEFCAFEull;
+    auto fails = [&](uint64_t v, uint64_t bytes) {
+        mc = sentinel;
+        CHECK(t->ibMcAddress(v, bytes, &mc) == Status::BadArgument);
+        CHECK_EQ(mc, sentinel);
+    };
+    fails(0x50000000ull, 4);            // unmapped VA
+    fails(va, 12288);                   // overruns the 2-page mapping (page 2 unmapped)
+    fails(va, 0);                       // zero length
+    fails(va + 1, 4);                   // not 4-byte aligned
+    fails(0x0000800000000000ull, 4);    // non-canonical
+    fails(va, (1ull << 48));            // cannot overflow the 48-bit GPUVM space
+    t->unlock();
+
+    // A mapped page without EXECUTABLE does not resolve.
+    const uint64_t vaNoExec = 0x50000000ull;
+    CHECK(t->map(handle, vaNoExec, 0, 4096, 0, mm::kVaOpMap) == Status::Ok);
+    t->lock();
+    mc = sentinel;
+    CHECK(t->ibMcAddress(vaNoExec, 4096, &mc) == Status::BadArgument);
+    CHECK_EQ(mc, sentinel);
+    t->unlock();
+
+    // Non-contiguous multi-page IB: page 0 at BO offset 0 and page 2 at BO offset 8192 mapped next to each other in
+    // the VA. The physical pages are p0 and p0+8192: one packet cannot name that run, so the translation refuses it.
+    const uint64_t vaGap = 0x60000000ull;
+    CHECK(t->map(handle, vaGap, 0, 4096, mm::kVmPageExecutable, mm::kVaOpMap) == Status::Ok);
+    CHECK(t->map(handle, vaGap + 4096, 8192, 4096, mm::kVmPageExecutable, mm::kVaOpMap) == Status::Ok);
+    t->lock();
+    mc = sentinel;
+    CHECK(t->ibMcAddress(vaGap, 8192, &mc) == Status::BadArgument);
+    CHECK_EQ(mc, sentinel);
+    t->unlock();
+
+    // A high-UMA backing is not a valid code fetch even when EXEC-mapped. Admit the pool first so create() really
+    // takes the UMA path (mode 0 makes uma_->alloc refuse and the BO quietly becomes a visible Sys BO).
+    dev.pool.setMode(1);
+    mm::BoHandle u{};
+    CHECK(t->create(mm::BoCreateIn{8192, 0, mm::kDomainVram, mm::kCreateNoCpuAccess}, &u, &sz, &dom, &bits) ==
+          Status::Ok);
+    CHECK_EQ(dom, 4u);
+    t->lock();
+    const mm::Bo *ubo = t->lookupUserspace(mm::toUserspace(u));
+    CHECK(ubo && ubo->backing == mm::Backing::Uma);
+    t->unlock();
+    const uint64_t vaUma = 0x70000000ull;
+    CHECK(t->map(mm::toUserspace(u), vaUma, 0, 4096, mm::kVmPageExecutable, mm::kVaOpMap) == Status::Ok);
+    t->lock();
+    mc = sentinel;
+    CHECK(t->ibMcAddress(vaUma, 4096, &mc) == Status::BadArgument);
+    CHECK_EQ(mc, sentinel);
+    t->unlock();
+
+    t->closeAll();
+    dev.deleteTable(t);
+    dev.expectNoLeaks();
+}
+
 // The create decision of the live doBoCreate, in the model (no UMA: uma_ is NULL in this test so every VRAM BO
 // is wired and the pools are the only thing that decides).
 static Status modelCreate(Model &m, uint64_t boSize, uint64_t domains, uint64_t flags, uint32_t *handle) {
@@ -52,6 +154,8 @@ static Status modelCreate(Model &m, uint64_t boSize, uint64_t domains, uint64_t 
 }
 
 int main() {
+    testIbMcAddress();
+
     // no UMA pool and no GPU (gpu == NULL): the pure table + pools + maps
     SimDev dev;
     mm::BoTable *t = new mm::BoTable();

@@ -120,7 +120,7 @@ static void testPlacement() {
     // boundary: (24 + 11) % 64 = 35, so 29 NOOPs and a 40-dword body ending at 64.
     CHECK_EQ(p.bodyDwords, 40u);
     CHECK_EQ(p.nextWptrDw, 64u);
-    // Prefix is intact, then INDIRECT_BUFFER(vmid 8, va, dwords).
+    // Prefix is intact, then INDIRECT_BUFFER(vmid 8, MC address, dwords).
     CHECK_EQ(ring[0], phx_vcn::kUnifiedRegWait);
     CHECK_EQ(ring[kVmFlushDwords + 0], phx_vcn::kUnifiedIndirectBuffer);
     CHECK_EQ(ring[kVmFlushDwords + 1], 8u);
@@ -135,6 +135,15 @@ static void testPlacement() {
     CHECK_EQ(ring[kVmFlushDwords + 9], phx_vcn::kUnifiedTrap);
     CHECK_EQ(ring[kVmFlushDwords + 10], phx_vcn::kUnifiedEnd);
     for (uint32_t i = kVmFlushDwords + 11; i < p.nextWptrDw; i++) CHECK_EQ(ring[i], phx_vcn::kUnifiedNoop);
+
+    // The INDIRECT_BUFFER address is the IB's MC/physical address, written verbatim (both halves). The client GPU VA
+    // never reaches the ring: the shell resolved it through the connection's mappings before this point.
+    for (uint32_t i = 0; i < 1024; i++) ring[i] = 0;
+    const uint64_t ibMc = 0x0000000123456000ull;
+    CHECK(placeDecodeSubmission(ring, 1024, 0, 8, kPtBase, ibMc, 4, 0x900000, 1, &p));
+    CHECK_EQ(ring[kVmFlushDwords + 2], 0x23456000u);
+    CHECK_EQ(ring[kVmFlushDwords + 3], 0x00000001u);
+    CHECK_EQ(ring[kVmFlushDwords + 4], 4u);
 
     // Wrap: place at a position whose 74-dword body crosses the end of the ring.
     for (uint32_t i = 0; i < 1024; i++) ring[i] = 0xDEADBEEFu;

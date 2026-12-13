@@ -513,7 +513,7 @@ Status Device::release(uint32_t connId, uint32_t handle) {
     return Status::Ok;
 }
 
-Status Device::submit(uint32_t connId, const phxn_vcn_submit_in &in, bool covered, bool awake,
+Status Device::submit(uint32_t connId, const phxn_vcn_submit_in &in, bool covered, bool awake, uint64_t ibMcAddr,
                       phxn_vcn_submit_out *out) {
     if (out) {
         phxn_vcn_submit_out zero{};
@@ -532,6 +532,13 @@ Status Device::submit(uint32_t connId, const phxn_vcn_submit_in &in, bool covere
         return Status::NotReady;
     }
     if (!covered) {
+        __atomic_add_fetch(&errors_, 1, __ATOMIC_RELAXED);
+        if (out) out->status = static_cast<uint32_t>(Status::BadArgument);
+        return Status::BadArgument;
+    }
+    // The resolved IB address is written verbatim into INDIRECT_BUFFER, which requires a 4-byte-aligned MC address
+    // exactly like the VA contract the packet used to carry. The shell only produces one for a resolved range.
+    if (ibMcAddr & 3ull) {
         __atomic_add_fetch(&errors_, 1, __ATOMIC_RELAXED);
         if (out) out->status = static_cast<uint32_t>(Status::BadArgument);
         return Status::BadArgument;
@@ -595,7 +602,10 @@ Status Device::submit(uint32_t connId, const phxn_vcn_submit_in &in, bool covere
 
     const uint32_t seq = nextSeq_;
     RingPlacement p{};
-    if (!placeDecodeSubmission(ringKva_, ringDwords_, ringWptr_, c->vmid, c->pageTableBase, in.ib_va, in.ib_dwords,
+    // INDIRECT_BUFFER carries the IB's MC/physical address (ibMcAddr), NEVER the client's GPU VA (in.ib_va): the
+    // VCN VCPU fetches the IB with an MC address, while the packet's vmid translates only the job's data. The shell
+    // resolved in.ib_va through the connection's mappings and failed closed (covered == false) when it could not.
+    if (!placeDecodeSubmission(ringKva_, ringDwords_, ringWptr_, c->vmid, c->pageTableBase, ibMcAddr, in.ib_dwords,
                                fenceGpuVa_, seq, &p)) {
         c->errors++;
         __atomic_add_fetch(&errors_, 1, __ATOMIC_RELAXED);

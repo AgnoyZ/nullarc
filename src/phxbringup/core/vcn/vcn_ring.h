@@ -3,8 +3,13 @@
 //
 // The client supplies only an RDECODE command buffer (an IB) mapped in its own GPUVM Space. The kernel wraps it
 // in ring packets: an MMHUB VM-flush prefix that points the client's hardware VMID at that Space's page-table base
-// and invalidates it, then INDIRECT_BUFFER(vmid, ib_va, ib_dwords), then FENCE to the kernel-private fence page,
+// and invalidates it, then INDIRECT_BUFFER(vmid, ib_mc, ib_dwords), then FENCE to the kernel-private fence page,
 // TRAP, END and 64-dword alignment padding. The client never writes a ring opcode, a REG_WRITE or a register.
+//
+// The INDIRECT_BUFFER address is the IB's MC/physical address, not the client GPU VA: on VCN 4.0.2 the VCPU fetches
+// the IB untranslated, and the packet's vmid only translates the job's data (Linux vcn_v4_0_unified_ring_emit_ib
+// writes ib->gpu_addr; LIVE-VCN-VT-ACCEPTANCE-3C56A797 proved the same on Phoenix 780M). The shell translates the
+// client VA through its GEMVA/VM mappings (BoTable::ibMcAddress) and fails the submit closed when it cannot.
 //
 // This file is pure data + arithmetic (no OS, no IOKit, no STL): the encoders it composes live in
 // src/phxbringup/PhxVcnQueue.h and are the same ones the hardware-proven userspace path uses.
@@ -95,10 +100,11 @@ struct RingPlacement {
 bool encodeVmFlush(uint32_t *out, uint32_t cap, uint32_t clientVmid, uint64_t pageTableBase, uint32_t *dwordsOut);
 
 // Places one decode submission into `ring` (a ringDwords power-of-two dword buffer) at monotonic dword position
-// `wptrDw`: the VM-flush prefix, then the client's IB, FENCE, TRAP, END and alignment padding. Writes wrap around
-// the ring. Ok / BadArgument; on failure NOTHING was written.
+// `wptrDw`: the VM-flush prefix, then the client's IB, FENCE, TRAP, END and alignment padding. `ibMcAddr` is the
+// IB's MC/physical address (already translated from the client VA), written verbatim into INDIRECT_BUFFER. Writes
+// wrap around the ring. Ok / BadArgument; on failure NOTHING was written.
 bool placeDecodeSubmission(uint32_t *ring, uint32_t ringDwords, uint64_t wptrDw, uint32_t clientVmid,
-                           uint64_t pageTableBase, uint64_t ibGpuVa, uint32_t ibDwords, uint64_t fenceGpuVa,
+                           uint64_t pageTableBase, uint64_t ibMcAddr, uint32_t ibDwords, uint64_t fenceGpuVa,
                            uint32_t fenceSeq, RingPlacement *out);
 
 // The smallest ring that holds one worst-case submission (prefix + one-IB body), for the backend's allocation.

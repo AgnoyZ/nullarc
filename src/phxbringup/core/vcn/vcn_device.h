@@ -97,7 +97,9 @@ public:
     Status create(uint32_t connId, const phxn_vcn_ctx_in &in, const CtxInfo &info, bool privileged,
                   bool debugAllowed, uint32_t *handleOut, phxn_vcn_ctx_out *out);
     Status release(uint32_t connId, uint32_t handle);
-    Status submit(uint32_t connId, const phxn_vcn_submit_in &in, bool covered, bool awake,
+    // `ibMcAddr` is the shell's VA->MC translation of `in.ib_va` (BoTable::ibMcAddress). The unified ring's
+    // INDIRECT_BUFFER consumes an MC/physical address; the packet's vmid is used only for the job's data accesses.
+    Status submit(uint32_t connId, const phxn_vcn_submit_in &in, bool covered, bool awake, uint64_t ibMcAddr,
                   phxn_vcn_submit_out *out);
     Status wait(uint32_t connId, const phxn_vcn_wait_in &in, bool awake, phxn_vcn_wait_out *out);
     void   stats(uint32_t connId, uint32_t handle, phxn_vcn_stats_out *out);

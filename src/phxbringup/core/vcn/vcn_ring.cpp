@@ -59,15 +59,15 @@ uint32_t minimumRingDwords() {
 }
 
 bool placeDecodeSubmission(uint32_t *ring, uint32_t ringDwords, uint64_t wptrDw, uint32_t clientVmid,
-                           uint64_t pageTableBase, uint64_t ibGpuVa, uint32_t ibDwords, uint64_t fenceGpuVa,
+                           uint64_t pageTableBase, uint64_t ibMcAddr, uint32_t ibDwords, uint64_t fenceGpuVa,
                            uint32_t fenceSeq, RingPlacement *out) {
     if (!ring || !out) return false;
     if (ringDwords < 256u || (ringDwords & (ringDwords - 1u)) != 0) return false;
     if (clientVmid < kClientVmidFirst || clientVmid > kClientVmidLast) return false;
     if (ibDwords == 0 || ibDwords > PHXN_VCN_MAX_IB_DW) return false;
-    if ((ibGpuVa & (kIbAlignment - 1u)) != 0 || (fenceGpuVa & 3ull) != 0) return false;
+    if ((ibMcAddr & (kIbAlignment - 1u)) != 0 || (fenceGpuVa & 3ull) != 0) return false;
     // 4 * ibDwords cannot overflow once ibDwords <= 256 Ki, but keep the contract explicit and FAIL CLOSED.
-    if (static_cast<uint64_t>(ibDwords) > (UINT64_MAX - ibGpuVa) / 4u) return false;
+    if (static_cast<uint64_t>(ibDwords) > (UINT64_MAX - ibMcAddr) / 4u) return false;
     if (wptrDw > UINT64_MAX - kVmFlushDwords) return false;
 
     uint32_t flush[kVmFlushDwords];
@@ -82,7 +82,7 @@ bool placeDecodeSubmission(uint32_t *ring, uint32_t ringDwords, uint64_t wptrDw,
     uint32_t bodyDw = 0;
     uint64_t nextWptr = 0;
     if (!phx_vcn::encode_unified_submission(body, kOneIbMaxDwords, wptrDw + kVmFlushDwords, ringDwords, clientVmid,
-                                            ibGpuVa, ibDwords, kIbAlignment, fenceGpuVa, fenceSeq, &bodyDw,
+                                            ibMcAddr, ibDwords, kIbAlignment, fenceGpuVa, fenceSeq, &bodyDw,
                                             &nextWptr))
         return false;
     // One packet must never lap the ring: it has to fit in the usable space.
