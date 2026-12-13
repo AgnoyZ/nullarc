@@ -129,6 +129,23 @@ public:
     uint64_t bulkOps() const { return __atomic_load_n(&bulkOps_, __ATOMIC_ACQUIRE); }
     uint64_t arenaOps() const { return __atomic_load_n(&arenaOps_, __ATOMIC_ACQUIRE); }
 
+    // ---- Stage 10F diagnostics -------------------------------------------------------------------------------
+    // The last step the state machine reached, for a post-mortem after a wedge (debug.phx_vcn_last_step,
+    // phx-vcn-last-step). Steps: 1 initCoherentIdentity enter; 2 pool + WB alias mapped; 3 coherent table built;
+    // 4 create -> powerUp done; 5 create -> arenaAlloc done; 6 create -> programVmid done; 7 create complete;
+    // 10/11 arenaBulk enter/exit; 12/13 arenaIo enter/exit; 20/21 submit enter/kick done; 30 wait timeout;
+    // 31 kick failed. Written by the Device and (for 1..3) by the shell's backend through setLastStep().
+    void     setLastStep(uint32_t step) { __atomic_store_n(&lastStep_, step, __ATOMIC_RELEASE); }
+    uint32_t lastStep() const { return __atomic_load_n(&lastStep_, __ATOMIC_ACQUIRE); }
+    // The sysctl rows point straight at these words (INT, 4 bytes); the accessors hand out a plain pointer.
+    uint32_t *lastStepPtr() const { return const_cast<uint32_t *>(&lastStep_); }
+    uint32_t *autoRecoverPtr() const { return const_cast<uint32_t *>(&autoRecover_); }
+    // debug.phx_vcn_auto_recover, DEFAULT 0: a timeout or a failed kick faults the context and returns, WITHOUT
+    // power-cycling the block. The old unconditional recover() power-cycled DPG/SMU on every timeout, which is the
+    // 8D/9D dual-reset wake storm. Non-zero restores the one-shot power-cycle recovery.
+    void setAutoRecover(uint32_t on) { __atomic_store_n(&autoRecover_, on, __ATOMIC_RELEASE); }
+    bool autoRecover() const { return __atomic_load_n(&autoRecover_, __ATOMIC_ACQUIRE) != 0; }
+
     // ---- selectors 120..124 -----------------------------------------------------------------------------------
     // `handleOut` is the DEVICE handle (1..64); the shell maps it to a per-connection local handle 1..8.
     Status create(uint32_t connId, const phxn_vcn_ctx_in &in, const CtxInfo &info, bool privileged,
@@ -246,6 +263,8 @@ private:
     volatile uint64_t errors_ = 0;
     volatile uint64_t bulkOps_ = 0;    // selector 127 successful copies
     volatile uint64_t arenaOps_ = 0;   // selector 126 successful copies
+    volatile uint32_t lastStep_ = 0;   // Stage 10F breadcrumb (see setLastStep)
+    volatile uint32_t autoRecover_ = 0;   // debug.phx_vcn_auto_recover, default 0 (fault, do not power-cycle)
     uint64_t fwMc_ = 0;
     uint32_t fwBytes_ = 0;
 

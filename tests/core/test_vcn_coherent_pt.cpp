@@ -208,9 +208,51 @@ static void testFailures(phx_os_ctx *os) {
     phx_os_mem_free(os, mem);
 }
 
+// ---- 2. Stage 10F: ONE contiguous pool span with the kLocalRw policy ---------------------------------------------
+// The single 128 MiB arena slice (high-UMA or BAR0 fallback) maps as one physically contiguous span: every leaf
+// carries fbPhys + off with SYSTEM=0 / SNOOPED=0 / MTYPE=4, never the kSysPage policy. The VRAM fence page keeps the
+// same policy, and nothing outside the two spans is mapped.
+static void testSingleContiguousArena(phx_os_ctx *os) {
+    constexpr uint64_t kPool = 128ull << 20;
+    vcn::CoherentPageTable::Span spans[2];
+    spans[0].va = kArenaVa;
+    spans[0].bytes = kPool;
+    spans[0].mem = nullptr;
+    spans[0].phys = kFbPhys + kArenaOff;
+    spans[1].va = kFenceVa;
+    spans[1].bytes = 4096;
+    spans[1].mem = nullptr;
+    spans[1].phys = kFencePa;
+
+    vcn::CoherentPageTable pt;
+    CHECK(pt.build(os, spans, 2) == Status::Ok);
+    CHECK(pt.ready());
+    // 64 arena leaf tables (128 MiB / 2 MiB) + the fence's own leaf window + root + PDB1 + PDB0.
+    CHECK_EQ(pt.tableCount(), 68u);
+
+    // Every 2 MiB window boundary and the page after it: contiguous PA, kLocalRw (sys == false).
+    for (uint64_t off = 0; off < kPool; off += (2ull << 20)) {
+        const uint64_t va = kArenaVa + off;
+        const uint64_t pa = kFbPhys + kArenaOff + off;
+        checkLeaf(pt.readEntry(va, 3), va, pa, false);
+        checkLeaf(pt.readEntry(va + 0x1000ull, 3), va + 0x1000ull, pa + 0x1000ull, false);
+    }
+    const uint64_t lastVa = kArenaVa + kPool - 4096ull;
+    checkLeaf(pt.readEntry(lastVa, 3), lastVa, kFbPhys + kArenaOff + kPool - 4096ull, false);
+    checkLeaf(pt.readEntry(kFenceVa, 3), kFenceVa, kFencePa, false);
+
+    // Nothing outside the spans: the 2 MiB window just below the pool was never allocated a table, and one byte
+    // past the pool is unmapped.
+    CHECK_EQ(pt.readEntry(kArenaVa - 4096ull, 3), 0ull);
+    CHECK_EQ(pt.readEntry(kArenaVa + kPool, 3), 0ull);
+    pt.destroy();
+    CHECK_EQ(pt.tableCount(), 0u);
+}
+
 int main() {
     phx_os_ctx *os = makeOs();
     testLiveGeometry(os);
+    testSingleContiguousArena(os);
     testFailures(os);
     phx_os_ctx_destroy(os);   // aborts if any object leaked
     printf("test_vcn_coherent_pt: OK\n");

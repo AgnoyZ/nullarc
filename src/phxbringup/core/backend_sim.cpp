@@ -371,9 +371,11 @@ extern "C" int phx_os_mem_alloc(phx_os_ctx *c, int kind, uint64_t bytes, uint64_
     if (!checkBlocking(c, "mem_alloc")) return 1;
     if (!out || !bytes) return 1;
     *out = nullptr;
-    if (kind == PHX_OS_MEM_WC_ALIAS) {
-        // the live zeroUmaRange / umaCopyRange mapping: a WC window over the carve-out at physical address
-        // `align` (page aligned). The dirty-cache model applies for as long as the object lives.
+    if (kind == PHX_OS_MEM_WC_ALIAS || kind == PHX_OS_MEM_WB_ALIAS) {
+        // the live zeroUmaRange / umaCopyRange mapping (WC) and the VCN coherent arena mapping (WB): a window over
+        // the carve-out at physical address `align` (page aligned). Both are CPU mappings of GPU-visible memory, so
+        // the same dirty-cache model applies for as long as the object lives: a store marks its line dirty and the
+        // GPU does not see it until WB_INV, exactly as a cacheable (WB) or buffered (WC) store behaves.
         if (!c->carve_host || (align & (PHX_OS_PAGE_BYTES - 1)) || (bytes & (PHX_OS_PAGE_BYTES - 1))) return 1;
         if (align < c->carve_phys || align - c->carve_phys + bytes > c->carve_bytes) return 1;
         uint8_t *kva = phx_os_sim_wc_window(c, align - c->carve_phys, bytes);
@@ -418,7 +420,7 @@ extern "C" void phx_os_mem_free(phx_os_ctx *c, phx_os_mem *m) {
     if (!m) return;
     if (m->magic != kMemMagic) { fprintf(stderr, "phx_os_sim: mem_free of a foreign or already-freed object (%.8x)\n", m->magic); abort(); }
     m->magic = 0;   // a second free of this object is caught by the check above
-    if (m->kind == PHX_OS_MEM_WC_ALIAS) {
+    if (m->kind == PHX_OS_MEM_WC_ALIAS || m->kind == PHX_OS_MEM_WB_ALIAS) {
         if (m->wc_readonly) {   // never stored to: unmark its lines (they hold a snapshot equal to memory)
             pthread_mutex_lock(&c->ctx_lock);
             if (c->dirty) for (uint64_t l = m->wc_off & ~(kCacheLine - 1); l < m->wc_off + m->bytes; l += kCacheLine) {
@@ -496,6 +498,13 @@ extern "C" int phx_os_cache_maint(phx_os_ctx *c, int op, const void *kva, uint64
         rec.kva = kva; rec.bytes = bytes; c->flush_rec_head++;
         if (c->carve_host && lo >= reinterpret_cast<uintptr_t>(c->carve_host) && hi <= reinterpret_cast<uintptr_t>(c->carve_host) + c->carve_bytes) {
             wbInv(c, lo - reinterpret_cast<uintptr_t>(c->carve_host), bytes);
+            if (op == PHX_OS_CACHE_FLUSH_LINE && c->dirty) {
+                // clflush also INVALIDATES: the next load of a line reloads it from memory (carve_gpu). That is what
+                // makes a readback through a long-lived WB mapping see bytes the GPU wrote after the window opened.
+                const uint64_t base = lo - reinterpret_cast<uintptr_t>(c->carve_host);
+                for (uint64_t l = base; l < base + bytes; l += kCacheLine)
+                    memcpy(c->carve_host + l, c->carve_gpu + l, kCacheLine);
+            }
         }
         pthread_mutex_unlock(&c->ctx_lock);
         if (op == PHX_OS_CACHE_FLUSH_LINE) {

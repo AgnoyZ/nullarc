@@ -42,7 +42,8 @@ struct phx_os_mem {
     IOBufferMemoryDescriptor *bufMd;    // SYS_PAGES / CONTIG
     IOMemoryDescriptor       *hostMd;   // host import / shared surface window (retained, prepared)
     uint64_t                 hostOff;   // hostMd's byte offset that this mem's offset 0 names
-    IOMemoryMap              *wcMap;    // WC_ALIAS (a write-combining map of a physical range)
+    IOMemoryMap              *wcMap;    // WC_ALIAS / WB_ALIAS (a map of a physical range)
+    int                       mapMode;  // 0 none, 1 write-back (kIOMapDefaultCache), 2 write-combining
     uint64_t                 phys;
     uint8_t                 *kva;       // SYS_PAGES / CONTIG: the buffer; WC_ALIAS: the mapping
 };
@@ -203,8 +204,30 @@ extern "C" int phx_os_mem_alloc(phx_os_ctx *c, int kind, uint64_t bytes, uint64_
         m->wcMap = dm->map(kIOMapWriteCombineCache);
         dm->release();
         if (!m->wcMap) { IOFree(m, sizeof(*m)); return 1; }
+        m->mapMode = 2;
         m->kva = reinterpret_cast<uint8_t *>(m->wcMap->getVirtualAddress());
         m->phys = align;
+        *out = m;
+        return 0;
+    } else if (kind == PHX_OS_MEM_WB_ALIAS) {
+        // The VCN coherent arena: a LONG-LIVED alias of a physical (frame-buffer / host-DRAM) range, mapped
+        // write-back so the CPU copy path is a cacheable memcpy instead of a WC store storm. Write-back mapping of
+        // an EFI-reserved / framebuffer range is not guaranteed to be cacheable on every platform, so try it and
+        // fall back to write-combining: correctness is unchanged (the caller runs PHX_OS_CACHE_WB_INV after an
+        // upload and PHX_OS_CACHE_FLUSH_LINE before a readback, both harmless on a WC map), and the mode actually
+        // obtained is recorded in mapMode and logged.
+        IODeviceMemory *dm = IODeviceMemory::withRange(align, bytes);
+        if (!dm) { IOFree(m, sizeof(*m)); return 1; }
+        m->wcMap = dm->map(kIOMapDefaultCache);   // write-back, cacheable
+        m->mapMode = m->wcMap ? 1 : 2;
+        if (!m->wcMap) m->wcMap = dm->map(kIOMapWriteCombineCache);   // fall back; never fail purely on cache mode
+        dm->release();
+        if (!m->wcMap) { IOFree(m, sizeof(*m)); return 1; }
+        m->kva = reinterpret_cast<uint8_t *>(m->wcMap->getVirtualAddress());
+        m->phys = align;
+        IOLog("PhxBringup: phx_os WB_ALIAS phys=0x%llx bytes=0x%llx mapped %s\n",
+              (unsigned long long)align, (unsigned long long)bytes,
+              m->mapMode == 1 ? "write-back" : "write-combining (write-back unavailable)");
         *out = m;
         return 0;
     } else {
@@ -243,6 +266,9 @@ extern "C" int phx_os_mem_info(phx_os_ctx *c, const phx_os_mem *m, uint64_t offs
             IOByteCount segLen = 0;
             // never dereferenced by the kernel; hostOff makes a surface plane window start at its own offset
             out->phys = m->hostMd->getPhysicalSegment(m->hostOff + offset, &segLen, kIOMemoryMapperNone);
+        } else if (m->kind == PHX_OS_MEM_WB_ALIAS) {
+            // a contiguous mapping: the page containing `offset`
+            out->phys = m->phys + (offset & ~(PHX_OS_PAGE_BYTES - 1));
         }
     }
     return 0;

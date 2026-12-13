@@ -491,6 +491,7 @@ Status Device::create(uint32_t connId, const phxn_vcn_ctx_in &in, const CtxInfo 
             if (out) out->status = static_cast<uint32_t>(Status::NotReady);
             return Status::NotReady;
         }
+        setLastStep(5);   // create -> arenaAlloc done
     }
     Ctx &c = ctx_[slot];
     c = Ctx{};
@@ -522,6 +523,7 @@ Status Device::create(uint32_t connId, const phxn_vcn_ctx_in &in, const CtxInfo 
         if (out) out->status = static_cast<uint32_t>(pr);
         return pr;
     }
+    setLastStep(4);   // create -> powerUp done
 
     // Program this context's MMHUB VM_CONTEXT<vmid> before it can be submitted to. ensurePowered() already did it
     // when it had to power the block up; on the already-powered fast path (or when another context shares this
@@ -542,7 +544,9 @@ Status Device::create(uint32_t connId, const phxn_vcn_ctx_in &in, const CtxInfo 
         }
         mmhubRoot_[cc.vmid - kClientVmidFirst] = cc.pageTableBase;
     }
+    setLastStep(6);   // create -> programVmid done
     __atomic_add_fetch(&ctxActive_, 1, __ATOMIC_RELAXED);
+    setLastStep(7);   // create complete
     const bool showKernel = privileged && (in.flags & PHXN_VCN_F_MC);
     if (out) {
         out->handle = handle;
@@ -583,7 +587,9 @@ Status Device::arenaIo(uint32_t connId, uint32_t handle, uint64_t offset, void *
         phx_os_mutex_unlock(lock_);
         return Status::BadArgument;
     }
+    setLastStep(12);   // arenaIo enter
     const Status r = backend_->arenaCopy(c->arenaId, offset, buf, bytes, toArena);
+    setLastStep(13);   // arenaIo exit
     if (r == Status::Ok) {
         __atomic_add_fetch(&arenaOps_, 1, __ATOMIC_RELAXED);
         if (doneOut) *doneOut = bytes;
@@ -610,7 +616,9 @@ Status Device::arenaBulk(uint32_t connId, uint32_t handle, uint64_t offset, void
         phx_os_mutex_unlock(lock_);
         return Status::BadArgument;
     }
+    setLastStep(10);   // arenaBulk enter
     const Status r = backend_->arenaCopyBulk(c->arenaId, offset, buf, bytes, toArena);
+    setLastStep(11);   // arenaBulk exit
     if (r == Status::Ok) {
         __atomic_add_fetch(&bulkOps_, 1, __ATOMIC_RELAXED);
         if (copiedOut) *copiedOut = bytes;
@@ -657,6 +665,7 @@ Status Device::submit(uint32_t connId, const phxn_vcn_submit_in &in, bool covere
         if (out) out->status = static_cast<uint32_t>(Status::NotReady);
         return Status::NotReady;
     }
+    setLastStep(20);   // submit enter
 
     phx_os_mutex_lock(lock_);
     Ctx *c = find(connId, in.handle);
@@ -769,17 +778,21 @@ Status Device::submit(uint32_t connId, const phxn_vcn_submit_in &in, bool covere
         return Status::Busy;
     }
     if (k != Status::Ok) {
-        // The packet is in the ring; the engine may or may not consume it. Fail closed: fault the context and run
-        // the one bounded recovery (the ring position is not reused until the block is re-booted).
+        // The packet is in the ring; the engine may or may not consume it. Fail closed: fault the context. The
+        // recovery below is OPT-IN (debug.phx_vcn_auto_recover): the default is to leave the block alone and let
+        // the caller see the failure, instead of power-cycling DPG/SMU on every wedge.
         c->errors++;
         __atomic_add_fetch(&errors_, 1, __ATOMIC_RELAXED);
         c->faulted = true;
+        setLastStep(31);   // kick failed
         phx_os_mutex_unlock(lock_);
-        recover();
+        backend_->logTimeoutDiag(seq);
+        if (autoRecover()) recover();
         if (out) out->status = static_cast<uint32_t>(k);
         return k;
     }
     ringWptr_ = p.nextWptrDw;
+    setLastStep(21);   // kick done
     nextSeq_++;
     c->inflightSeqs[c->inflightCount++] = seq;
     c->recent[c->recentPos % kRecentSeqs] = seq;
@@ -872,7 +885,9 @@ Status Device::wait(uint32_t connId, const phxn_vcn_wait_in &in, bool awake, phx
         return Status::Ok;
     }
 
-    // Deadline reached: count it, fault the context stickily, and run exactly one bounded recovery.
+    // Deadline reached: count it and fault the context stickily. Capture the wedged engine state BEFORE any
+    // recovery power-cycles the block and destroys the evidence. The power cycle itself is OPT-IN
+    // (debug.phx_vcn_auto_recover, default 0): without it this returns Timeout and leaves the block powered.
     phx_os_mutex_lock(lock_);
     Ctx *cur = find(connId, in.handle);
     if (cur) {
@@ -882,9 +897,9 @@ Status Device::wait(uint32_t connId, const phxn_vcn_wait_in &in, bool awake, phx
     }
     __atomic_add_fetch(&errors_, 1, __ATOMIC_RELAXED);
     phx_os_mutex_unlock(lock_);
-    // Capture the wedged engine state BEFORE recover() power-cycles the block and destroys the evidence.
+    setLastStep(30);   // wait timeout
     backend_->logTimeoutDiag(static_cast<uint32_t>(in.fence_seq));
-    recover();
+    if (autoRecover()) recover();
     if (out) {
         out->state = 2;
         out->status = static_cast<uint32_t>(Status::Timeout);

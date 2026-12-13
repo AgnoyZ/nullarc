@@ -34,6 +34,11 @@ enum {
     PHX_OS_MEM_CONTIG    = 2,   // physically contiguous, address-masked (page-table chunks; small)
     PHX_OS_MEM_WC_ALIAS  = 3,   // transient write-combining map of a physical range (zero a UMA range, S4 copy);
                                  //   mem_alloc takes the PHYSICAL address in `align` (a mapping has no alignment)
+    PHX_OS_MEM_WB_ALIAS  = 4,   // long-lived write-BACK cacheable map of a physical range (the VCN coherent arena);
+                                 //   mem_alloc takes the PHYSICAL address in `align` (a mapping has no alignment).
+                                 //   The map is cacheable host DRAM: a store is not GPU-visible until
+                                 //   PHX_OS_CACHE_WB_INV over the written range, and a GPU store is not CPU-visible
+                                 //   until PHX_OS_CACHE_FLUSH_LINE over the read range.
 };
 #define PHX_OS_CONTIG_MAX_BYTES   (64ull * 1024ull)    // one page-table chunk; never larger
 #define PHX_OS_CONTIG_ADDR_MASK   0x0000FFFFFFFFF000ull   // the GPUVM physical-address mask (kPtAddrMask)
