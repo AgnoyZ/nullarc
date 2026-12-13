@@ -10,6 +10,9 @@ static_assert(phx::vcn::kMaxSubmissionDwords ==
                   phx::vcn::kVmFlushDwords + 5u + phx_vcn::kUnifiedControlDwords +
                       phx_vcn::kUnifiedMaxSuffixDwords + phx_vcn::kUnifiedAlignDwords - 1u,
               "ring packet bound = prefix + max single-IB body + alignment skew");
+static_assert(phx::vcn::kMaxSubmissionDwordsMc ==
+                  5u + phx_vcn::kUnifiedControlDwords + phx_vcn::kUnifiedMaxSuffixDwords,
+              "coherent-MC packet bound = max single-IB body (no prefix)");
 
 namespace phx {
 namespace vcn {
@@ -59,15 +62,15 @@ uint32_t minimumRingDwords() {
 }
 
 bool placeDecodeSubmission(uint32_t *ring, uint32_t ringDwords, uint64_t wptrDw, uint32_t clientVmid,
-                           uint64_t pageTableBase, uint64_t ibMcAddr, uint32_t ibDwords, uint64_t fenceGpuVa,
+                           uint64_t pageTableBase, uint64_t ibGpuVa, uint32_t ibDwords, uint64_t fenceGpuVa,
                            uint32_t fenceSeq, RingPlacement *out) {
     if (!ring || !out) return false;
     if (ringDwords < 256u || (ringDwords & (ringDwords - 1u)) != 0) return false;
     if (clientVmid < kClientVmidFirst || clientVmid > kClientVmidLast) return false;
     if (ibDwords == 0 || ibDwords > PHXN_VCN_MAX_IB_DW) return false;
-    if ((ibMcAddr & (kIbAlignment - 1u)) != 0 || (fenceGpuVa & 3ull) != 0) return false;
+    if ((ibGpuVa & (kIbAlignment - 1u)) != 0 || (fenceGpuVa & 3ull) != 0) return false;
     // 4 * ibDwords cannot overflow once ibDwords <= 256 Ki, but keep the contract explicit and FAIL CLOSED.
-    if (static_cast<uint64_t>(ibDwords) > (UINT64_MAX - ibMcAddr) / 4u) return false;
+    if (static_cast<uint64_t>(ibDwords) > (UINT64_MAX - ibGpuVa) / 4u) return false;
     if (wptrDw > UINT64_MAX - kVmFlushDwords) return false;
 
     uint32_t flush[kVmFlushDwords];
@@ -82,7 +85,7 @@ bool placeDecodeSubmission(uint32_t *ring, uint32_t ringDwords, uint64_t wptrDw,
     uint32_t bodyDw = 0;
     uint64_t nextWptr = 0;
     if (!phx_vcn::encode_unified_submission(body, kOneIbMaxDwords, wptrDw + kVmFlushDwords, ringDwords, clientVmid,
-                                            ibMcAddr, ibDwords, kIbAlignment, fenceGpuVa, fenceSeq, &bodyDw,
+                                            ibGpuVa, ibDwords, kIbAlignment, fenceGpuVa, fenceSeq, &bodyDw,
                                             &nextWptr))
         return false;
     // One packet must never lap the ring: it has to fit in the usable space.
@@ -95,6 +98,57 @@ bool placeDecodeSubmission(uint32_t *ring, uint32_t ringDwords, uint64_t wptrDw,
     out->vmFlushDwords = flushDw;
     out->bodyDwords = bodyDw;
     out->nextWptrDw = nextWptr;
+    return true;
+}
+
+bool placeDecodeSubmissionMc(uint32_t *ring, uint32_t ringDwords, uint64_t wptrDw, uint64_t rptrDw,
+                             uint64_t ibMcAddr, uint32_t ibDwords, uint64_t fenceMcAddr, uint32_t fenceSeq,
+                             RingPlacement *out) {
+    if (!ring || !out) return false;
+    if (ringDwords < 256u || (ringDwords & (ringDwords - 1u)) != 0) return false;
+    if (ibDwords == 0 || ibDwords > PHXN_VCN_MAX_IB_DW) return false;
+    if ((ibMcAddr & (kIbAlignment - 1u)) != 0 || (fenceMcAddr & 3ull) != 0) return false;
+    if (fenceMcAddr > UINT64_MAX - 3ull) return false;
+    // 4 * ibDwords cannot overflow once ibDwords <= 256 Ki, but keep the contract explicit and FAIL CLOSED.
+    if (static_cast<uint64_t>(ibDwords) > (UINT64_MAX - ibMcAddr) / 4u) return false;
+    if (wptrDw < rptrDw) return false;
+
+    // Body: INDIRECT_BUFFER(vmid 0, ibMcAddr) + FENCE(fenceMcAddr, seq) + TRAP + END, padded to the ring's
+    // 64-dword alignment. This is the same shape the proven userspace vmid-0 path places (no VM-flush prefix).
+    constexpr uint32_t kMcBodyBase = 5u + phx_vcn::kUnifiedControlDwords;   // 11
+    static_assert(kMcBodyBase == 11u, "coherent-MC body is one IB + fence/trap/end");
+    const uint32_t commandDw = kMcBodyBase;
+    if (wptrDw > UINT64_MAX - commandDw) return false;
+    const uint32_t suffixDw = static_cast<uint32_t>(
+        (phx_vcn::kUnifiedAlignDwords -
+         ((wptrDw & (phx_vcn::kUnifiedAlignDwords - 1u)) + commandDw) % phx_vcn::kUnifiedAlignDwords) &
+        (phx_vcn::kUnifiedAlignDwords - 1u));
+    const uint32_t totalDw = commandDw + suffixDw;
+    if (totalDw > kMaxSubmissionDwordsMc || wptrDw > UINT64_MAX - totalDw) return false;
+    const uint64_t finalWptr = wptrDw + totalDw;
+    if (finalWptr - rptrDw > static_cast<uint64_t>(ringDwords) - 1u) return false;
+
+    uint32_t encoded[kMaxSubmissionDwordsMc];
+    uint32_t cursor = 0;
+    encoded[cursor++] = phx_vcn::kUnifiedIndirectBuffer;
+    encoded[cursor++] = 0u;                                   // vmid 0: untranslated MC fetch
+    encoded[cursor++] = static_cast<uint32_t>(ibMcAddr);
+    encoded[cursor++] = static_cast<uint32_t>(ibMcAddr >> 32);
+    encoded[cursor++] = ibDwords;
+    encoded[cursor++] = phx_vcn::kUnifiedFence;
+    encoded[cursor++] = static_cast<uint32_t>(fenceMcAddr);
+    encoded[cursor++] = static_cast<uint32_t>(fenceMcAddr >> 32);
+    encoded[cursor++] = fenceSeq;
+    encoded[cursor++] = phx_vcn::kUnifiedTrap;
+    encoded[cursor++] = phx_vcn::kUnifiedEnd;
+    for (uint32_t i = 0; i < suffixDw; i++) encoded[cursor++] = phx_vcn::kUnifiedNoop;
+
+    const uint32_t mask = ringDwords - 1u;
+    for (uint32_t i = 0; i < cursor; i++) ring[(wptrDw + i) & mask] = encoded[i];
+
+    out->vmFlushDwords = 0;
+    out->bodyDwords = cursor;
+    out->nextWptrDw = finalWptr;
     return true;
 }
 

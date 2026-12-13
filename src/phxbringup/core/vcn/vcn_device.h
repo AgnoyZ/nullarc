@@ -60,6 +60,24 @@ public:
     // so the backend can log the engine's post-wedge state (RPTR/WPTR/STATUS/VCPU_CNTL/POWER_STATUS and the
     // MMHUB protection-fault registers). Default is a no-op; it must never touch the ENG0 semaphore. Never sleeps.
     virtual void logTimeoutDiag(uint32_t seq) { (void)seq; }
+
+    // ---- coherent all-MC arena (PHXN_VCN_F_COHERENT_MC) ------------------------------------------------------
+    // Allocates a bounded, physically-contiguous VRAM window and returns its MC base (`fbMcBase + vramOffset`) plus
+    // a Device-unique id > 0. The window is NOT a GPUVM allocation: the client's whole job lives in it at MC
+    // addresses and the packet is emitted with vmid 0. MUST NOT SLEEP: the Device calls it under its own lock.
+    // Defaults fail closed so a backend that does not implement the mode refuses the create instead of pretending.
+    virtual Status arenaAlloc(uint64_t bytes, uint32_t *idOut, uint64_t *mcBaseOut, uint64_t *bytesOut) {
+        (void)bytes; (void)idOut; (void)mcBaseOut; (void)bytesOut;
+        return Status::Unsupported;
+    }
+    // Releases an arena from arenaAlloc(). Pure bookkeeping; MUST NOT SLEEP. Ok for an unknown id.
+    virtual Status arenaFree(uint32_t id) { (void)id; return Status::Unsupported; }
+    // Copies `bytes` CPU<->arena at `offset`. `toArena` true writes, false reads. Bounds were already checked by
+    // the Device; the backend re-checks. MUST NOT SLEEP (a plain copy plus the HDP drain).
+    virtual Status arenaCopy(uint32_t id, uint64_t offset, void *buf, uint32_t bytes, bool toArena) {
+        (void)id; (void)offset; (void)buf; (void)bytes; (void)toArena;
+        return Status::Unsupported;
+    }
 };
 
 // What the shell supplies for one context: the client's GPUVM identity.
@@ -97,10 +115,16 @@ public:
     Status create(uint32_t connId, const phxn_vcn_ctx_in &in, const CtxInfo &info, bool privileged,
                   bool debugAllowed, uint32_t *handleOut, phxn_vcn_ctx_out *out);
     Status release(uint32_t connId, uint32_t handle);
-    // `ibMcAddr` is the shell's VA->MC translation of `in.ib_va` (BoTable::ibMcAddress). The unified ring's
-    // INDIRECT_BUFFER consumes an MC/physical address; the packet's vmid is used only for the job's data accesses.
-    Status submit(uint32_t connId, const phxn_vcn_submit_in &in, bool covered, bool awake, uint64_t ibMcAddr,
+    // The unified ring's INDIRECT_BUFFER consumes `in.ib_va` verbatim. In the default GPUVM mode that is the
+    // client VA and the packet names it under the client's vmid (after the VM-flush prefix). In coherent-MC mode
+    // it is the arena's MC address, emitted with vmid 0 and no prefix. The shell's `covered` gate is the VA-side
+    // check for the default mode; coherent-MC submissions are validated against the arena below.
+    Status submit(uint32_t connId, const phxn_vcn_submit_in &in, bool covered, bool awake,
                   phxn_vcn_submit_out *out);
+    // Selector 126: a bounded CPU copy into/out of a coherent-MC context's arena. `buf` is the caller's kernel
+    // staging buffer. BadArgument / NotSupported for a non-coherent context, or an out-of-arena range.
+    Status arenaIo(uint32_t connId, uint32_t handle, uint64_t offset, void *buf, uint32_t bytes, bool toArena,
+                   uint32_t *doneOut);
     Status wait(uint32_t connId, const phxn_vcn_wait_in &in, bool awake, phxn_vcn_wait_out *out);
     void   stats(uint32_t connId, uint32_t handle, phxn_vcn_stats_out *out);
 
@@ -132,6 +156,12 @@ private:
         uint64_t pageTableBase = 0;
         uint32_t codec = 0, width = 0, height = 0, bitDepth = 0, dpbSlots = 0, flags = 0;
         uint64_t arenaBytes = 0;
+        // Coherent all-MC mode (PHXN_VCN_F_COHERENT_MC): the client owns no GPUVM Space; the job lives in this
+        // kernel-allocated VRAM arena at MC addresses and runs as vmid 0.
+        bool     coherentMc = false;
+        uint32_t arenaId = 0;
+        uint64_t arenaMcBase = 0;
+        uint64_t arenaMcBytes = 0;
         // Device-global FENCE sequences this context has issued and not yet seen retired. The Device has ONE
         // monotonic sequence space, so a context never compares its own counter against another's global fence.
         uint32_t inflightSeqs[PHXN_VCN_MAX_INFLIGHT] = {};
@@ -151,6 +181,9 @@ private:
     void     refreshRetired(Ctx &c, uint32_t fence);
     void     failAllLocked();
     void     markUnprogrammedLocked();
+    // Returns the coherent-MC arena to the backend (if any) and clears the context's arena state. Caller holds
+    // lock_; Backend::arenaFree is pure bookkeeping and never sleeps.
+    void     freeArenaLocked(Ctx &c);
     // True when MMHUB VM_CONTEXT<vmid> is not known to hold pageTableBase. Caller holds lock_.
     bool     mmhubStaleLocked(uint32_t vmid, uint64_t pageTableBase) const;
     // Reprograms the MMHUB context of every live VMID after a power-up. No lock held; best effort (a submit

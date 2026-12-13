@@ -1577,6 +1577,7 @@ IOReturn PhxBringup::callPlatformFunction(const OSSymbol *fn, bool wait, void *p
 namespace {
 constexpr uint64_t kVcnWindowsOff      = 0x0C400000ull;   // 4 MiB above the 4 GiB carve-out's TMR
 constexpr uint64_t kVcnFencePageBytes  = 4096ull;
+constexpr uint64_t kVcnArenaAlign      = 2ull * 1024ull * 1024ull;   // coherent-MC pool starts 2 MiB-aligned
 constexpr uint32_t kVcnDpgSramSlot     = 0x980000u;       // inside fw_buf, above the VCN firmware image slot
 constexpr uint32_t kVcnPgfsmAllTilesOn = 0x15155555u;
 constexpr uint32_t kVcnPgfsmMask       = 0x3F3FFFFFu;
@@ -2101,6 +2102,104 @@ void PhxBringup::VcnHw::logTimeoutDiag(uint32_t seq) {
 
 phx::Status PhxBringup::VcnHw::programVmid(uint32_t vmid, uint64_t pageTableBase) {
     return programMmhubVmid(vmid, pageTableBase);
+}
+
+// ---- coherent all-MC arena --------------------------------------------------------------------------------------
+// A bounded VRAM pool immediately above the kernel windows, addressed as fbMcBase + offset and CPU-visible through
+// the BAR0 aperture (the same mapping the DPG ringtest writes the kernel ring through, so the VCN can fetch it
+// untranslated). Every entry point runs under the Device lock and never sleeps: the allocator is a small first-fit
+// over a fixed 2 x 64 MiB pool and arenaCopy is a bounded memcpy plus an HDP drain.
+bool PhxBringup::VcnHw::initArenaRegion() {
+    if (arenasInit_) return true;
+    if (!d || !d->aperture_.fb || !d->fbAperLen_ || !d->fbMcBase_) return false;
+    uint64_t end = 0;
+    if (!windows(&end)) return false;
+    uint64_t base = (end + kVcnArenaAlign - 1ull) & ~(kVcnArenaAlign - 1ull);
+    const uint64_t pool = 2ull * PHXN_VCN_MAX_MC_ARENA;
+    // Both the CPU aperture and the MC carve-out must cover the pool: a range the firmware does not address as VRAM
+    // would hand the client an MC base the VCN cannot fetch.
+    if (base < end || base > d->fbAperLen_ || pool > d->fbAperLen_ - base) return false;
+    if (d->fbSize_ && (base > d->fbSize_ || pool > d->fbSize_ - base)) return false;
+    arenaRegionOff_ = base;
+    arenaRegionBytes_ = pool;
+    for (uint32_t i = 0; i < kMaxArenas; i++) arenas_[i] = Arena{};
+    nextArenaId_ = 1;
+    arenasInit_ = true;
+    return true;
+}
+
+PhxBringup::VcnHw::Arena *PhxBringup::VcnHw::findArena(uint32_t id) {
+    if (!id) return nullptr;
+    for (uint32_t i = 0; i < kMaxArenas; i++)
+        if (arenas_[i].used && arenas_[i].id == id) return &arenas_[i];
+    return nullptr;
+}
+
+phx::Status PhxBringup::VcnHw::arenaAlloc(uint64_t bytes, uint32_t *idOut, uint64_t *mcBaseOut,
+                                          uint64_t *bytesOut) {
+    if (!idOut || !mcBaseOut || !bytesOut || bytes == 0 || bytes > PHXN_VCN_MAX_MC_ARENA)
+        return phx::Status::BadArgument;
+    if (!initArenaRegion()) return phx::Status::NoResources;
+    const uint64_t need = (bytes + 4095ull) & ~4095ull;
+    if (need > arenaRegionBytes_) return phx::Status::NoResources;
+    struct Range { uint64_t off, end; };
+    Range used[kMaxArenas];
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < kMaxArenas; i++)
+        if (arenas_[i].used) used[n++] = Range{arenas_[i].off, arenas_[i].off + arenas_[i].bytes};
+    for (uint32_t i = 1; i < n; i++) {   // insertion sort by offset; kMaxArenas is tiny
+        const Range r = used[i];
+        uint32_t j = i;
+        while (j > 0 && used[j - 1].off > r.off) { used[j] = used[j - 1]; j--; }
+        used[j] = r;
+    }
+    uint64_t cursor = arenaRegionOff_;
+    const uint64_t poolEnd = arenaRegionOff_ + arenaRegionBytes_;
+    for (uint32_t i = 0; i < n; i++) {
+        if (used[i].off >= cursor && cursor + need <= used[i].off) break;
+        if (used[i].end > cursor) cursor = used[i].end;
+    }
+    if (cursor > poolEnd || need > poolEnd - cursor) return phx::Status::NoResources;
+    Arena *slot = nullptr;
+    for (uint32_t i = 0; i < kMaxArenas; i++)
+        if (!arenas_[i].used) { slot = &arenas_[i]; break; }
+    if (!slot) return phx::Status::NoResources;
+    const uint32_t id = nextArenaId_++;
+    if (nextArenaId_ == 0) nextArenaId_ = 1;
+    *slot = Arena{};
+    slot->used = true;
+    slot->id = id;
+    slot->off = cursor;
+    slot->bytes = need;
+    *idOut = id;
+    *mcBaseOut = d->fbMcBase_ + cursor;
+    *bytesOut = need;
+    return phx::Status::Ok;
+}
+
+phx::Status PhxBringup::VcnHw::arenaFree(uint32_t id) {
+    Arena *a = findArena(id);
+    if (a) *a = Arena{};
+    return phx::Status::Ok;
+}
+
+phx::Status PhxBringup::VcnHw::arenaCopy(uint32_t id, uint64_t offset, void *buf, uint32_t bytes, bool toArena) {
+    if (!buf || bytes == 0 || (offset & 3ull)) return phx::Status::BadArgument;
+    Arena *a = findArena(id);
+    if (!a) return phx::Status::NotFound;
+    if (offset > a->bytes || bytes > a->bytes - offset) return phx::Status::BadArgument;
+    if (!d || !d->aperture_.fb) return phx::Status::NotReady;
+    uint8_t *dst = d->aperture_.fb + a->off + offset;
+    if (toArena) {
+        memcpy(dst, buf, bytes);
+        __asm__ __volatile__("sfence" ::: "memory");
+        d->hdpFlush();   // the VCPU must see the writes before the next WPTR kick
+    } else {
+        d->hdpFlush();   // the GPU's writes must reach memory before the CPU reads them
+        __asm__ __volatile__("" ::: "memory");
+        memcpy(buf, dst, bytes);
+    }
+    return phx::Status::Ok;
 }
 
 uint32_t PhxBringup::VcnHw::fenceValue() {

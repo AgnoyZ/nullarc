@@ -45,9 +45,10 @@ private:
     IOReturn doVcnWait(IOExternalMethodArguments *a);
     IOReturn doVcnStats(IOExternalMethodArguments *a);
     IOReturn doVcnStageFw(IOExternalMethodArguments *a);
+    IOReturn doVcnArena(IOExternalMethodArguments *a);
     // The ABI handle is CONNECTION-LOCAL (1..8): the Device's 1..64 handle is never exposed, so one client cannot
     // name another connection's context.
-    uint32_t vcnLocalAlloc(uint32_t devHandle);
+    uint32_t vcnLocalAlloc(uint32_t devHandle, bool coherent = false);
     uint32_t vcnDevOf(uint32_t localHandle) const;
     void     vcnLocalFree(uint32_t devHandle);
 
@@ -95,6 +96,10 @@ private:
     uint64_t     pendFenceSeq_ = 0;
     bool         ctx_[PHXN_MAX_CTX + 1] = {};
     uint32_t     vcnHandles_[PHXN_VCN_MAX_CTX + 1] = {};   // local 1..8 -> Device handle 1..64 (0 = free)
+    // Per-local-handle mode latch: true when the context was created in the coherent all-MC arena mode
+    // (PHXN_VCN_F_COHERENT_MC). Such a context has no GPUVM Space, so doVcnSubmit must not run the VA-side
+    // ibCovered() check -- the Device bounds-checks the MC address against its arena instead.
+    bool         vcnCoherent_[PHXN_VCN_MAX_CTX + 1] = {};
     bool         vcnGranted_ = false;                      // HELLO granted PHXN_HELLO_F_VCN to THIS connection
     phx_os_mutex *prepareLock_ = nullptr;
     volatile int32_t preparing_ = 0;

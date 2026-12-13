@@ -3,13 +3,16 @@
 //
 // The client supplies only an RDECODE command buffer (an IB) mapped in its own GPUVM Space. The kernel wraps it
 // in ring packets: an MMHUB VM-flush prefix that points the client's hardware VMID at that Space's page-table base
-// and invalidates it, then INDIRECT_BUFFER(vmid, ib_mc, ib_dwords), then FENCE to the kernel-private fence page,
+// and invalidates it, then INDIRECT_BUFFER(vmid, ib_va, ib_dwords), then FENCE to the kernel-private fence page,
 // TRAP, END and 64-dword alignment padding. The client never writes a ring opcode, a REG_WRITE or a register.
 //
-// The INDIRECT_BUFFER address is the IB's MC/physical address, not the client GPU VA: on VCN 4.0.2 the VCPU fetches
-// the IB untranslated, and the packet's vmid only translates the job's data (Linux vcn_v4_0_unified_ring_emit_ib
-// writes ib->gpu_addr; LIVE-VCN-VT-ACCEPTANCE-3C56A797 proved the same on Phoenix 780M). The shell translates the
-// client VA through its GEMVA/VM mappings (BoTable::ibMcAddress) and fails the submit closed when it cannot.
+// There are two placement shapes, matching the two context modes:
+//   * placeDecodeSubmission() (default GPUVM mode): the VM-flush prefix + INDIRECT_BUFFER(vmid 8..15, client VA).
+//     The IB address is the client's GPU VA, translated by the MMHUB context the prefix programs.
+//   * placeDecodeSubmissionMc() (coherent all-MC mode, PHXN_VCN_F_COHERENT_MC): INDIRECT_BUFFER(vmid 0, MC address)
+//     with NO prefix -- exactly the hardware-proven vcndecode --live placement. The IB and every buffer it points
+//     at live in one kernel-owned VRAM arena at `fbMcBase + offset`, so no VM is involved and the VCPU fetches
+//     untranslated. (Stage 6D: a mixed MC-IB/VA-data packet is the one configuration that has never decoded.)
 //
 // This file is pure data + arithmetic (no OS, no IOKit, no STL): the encoders it composes live in
 // src/phxbringup/PhxVcnQueue.h and are the same ones the hardware-proven userspace path uses.
@@ -89,6 +92,9 @@ static constexpr uint32_t kIbAlignment           = 4u;    // the IB VA contract 
 // One worst-case packet from any start position: the 24-dword prefix + the 74-dword single-IB body + up to 63
 // dwords of alignment padding. Used by the Device's pre-write ring-space check so a full ring is a clean Busy.
 static constexpr uint32_t kMaxSubmissionDwords   = kVmFlushDwords + 74u + 63u;
+// Coherent-MC packets have no prefix and no VM flush: the 11-dword INDIRECT_BUFFER/FENCE/TRAP/END body plus up to
+// 63 dwords of 64-dword alignment padding (the same body the proven userspace vmid-0 path places).
+static constexpr uint32_t kMaxSubmissionDwordsMc = 74u;
 
 struct RingPlacement {
     uint32_t vmFlushDwords = 0;
@@ -100,12 +106,19 @@ struct RingPlacement {
 bool encodeVmFlush(uint32_t *out, uint32_t cap, uint32_t clientVmid, uint64_t pageTableBase, uint32_t *dwordsOut);
 
 // Places one decode submission into `ring` (a ringDwords power-of-two dword buffer) at monotonic dword position
-// `wptrDw`: the VM-flush prefix, then the client's IB, FENCE, TRAP, END and alignment padding. `ibMcAddr` is the
-// IB's MC/physical address (already translated from the client VA), written verbatim into INDIRECT_BUFFER. Writes
+// `wptrDw`: the VM-flush prefix, then the client's IB (a GPU VA), FENCE, TRAP, END and alignment padding. Writes
 // wrap around the ring. Ok / BadArgument; on failure NOTHING was written.
 bool placeDecodeSubmission(uint32_t *ring, uint32_t ringDwords, uint64_t wptrDw, uint32_t clientVmid,
-                           uint64_t pageTableBase, uint64_t ibMcAddr, uint32_t ibDwords, uint64_t fenceGpuVa,
+                           uint64_t pageTableBase, uint64_t ibGpuVa, uint32_t ibDwords, uint64_t fenceGpuVa,
                            uint32_t fenceSeq, RingPlacement *out);
+
+// Places one coherent all-MC decode submission at `wptrDw`: INDIRECT_BUFFER(vmid 0, ibMcAddr), FENCE to the
+// kernel fence page, TRAP, END and alignment padding -- NO VM-flush prefix (`out->vmFlushDwords` is 0). `rptrDw`
+// is the engine's current read pointer, used for the one-packet capacity check. `ibMcAddr` is `fbMcBase + offset`
+// inside the context's arena. Ok / BadArgument; on failure NOTHING was written.
+bool placeDecodeSubmissionMc(uint32_t *ring, uint32_t ringDwords, uint64_t wptrDw, uint64_t rptrDw,
+                             uint64_t ibMcAddr, uint32_t ibDwords, uint64_t fenceMcAddr, uint32_t fenceSeq,
+                             RingPlacement *out);
 
 // The smallest ring that holds one worst-case submission (prefix + one-IB body), for the backend's allocation.
 uint32_t minimumRingDwords();

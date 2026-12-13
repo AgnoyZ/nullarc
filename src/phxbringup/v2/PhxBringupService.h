@@ -259,6 +259,13 @@ private:
         phx::Status programVmid(uint32_t vmid, uint64_t pageTableBase) override;
         uint32_t    fenceValue() override;
         void        logTimeoutDiag(uint32_t seq) override;
+        // Coherent all-MC arena (PHXN_VCN_F_COHERENT_MC). The pool is 2 x PHXN_VCN_MAX_MC_ARENA bytes of VRAM
+        // immediately above the VCN kernel windows, addressed as fbMcBase + offset and CPU-visible through the
+        // BAR0 aperture. Every method is called under the Device lock and never sleeps; arenaCopy is a bounded
+        // memcpy plus an HDP drain. See Device::create/arenaIo.
+        phx::Status arenaAlloc(uint64_t bytes, uint32_t *idOut, uint64_t *mcBaseOut, uint64_t *bytesOut) override;
+        phx::Status arenaFree(uint32_t id) override;
+        phx::Status arenaCopy(uint32_t id, uint64_t offset, void *buf, uint32_t bytes, bool toArena) override;
         // 64 after a successful DPG boot ringtest; the Device starts the client ring exactly where the engine is.
         uint64_t    initialWptr() const override { return bootWptr_; }
 
@@ -278,6 +285,11 @@ private:
         bool     dpgStop();
         bool     sramPair(uint32_t seg1Offset, uint32_t value);
         bool     smuPower(bool up);
+        // One coherent-MC arena, a byte range inside the device pool. Ids are unique while live (never 0).
+        struct Arena { bool used = false; uint32_t id = 0; uint64_t off = 0; uint64_t bytes = 0; };
+        static constexpr uint32_t kMaxArenas = 4;
+        bool     initArenaRegion();
+        Arena    *findArena(uint32_t id);
 
         // The fixed bring-up layout (mirrors tools/phxctl/vcnboot.cpp): 4 MiB above the 4 GiB UMA carve-out's TMR.
         uint64_t stackOff_ = 0, contextOff_ = 0, fwSharedOff_ = 0, ringOff_ = 0, fenceOff_ = 0, windowsEnd_ = 0;
@@ -285,6 +297,11 @@ private:
         uint32_t sram_[128] = {};      // DPG SRAM (reg,value) pairs, staged through fwStage
         uint32_t sramDwords_ = 0;
         uint64_t bootWptr_ = 0;        // where the post-boot VCPU ringtest left UVD_RB_RPTR/WPTR (64 after a boot)
+        // Coherent-MC arena pool: a fixed 2 x PHXN_VCN_MAX_MC_ARENA region above the kernel windows.
+        bool     arenasInit_ = false;
+        uint64_t arenaRegionOff_ = 0, arenaRegionBytes_ = 0;
+        uint32_t nextArenaId_ = 1;
+        Arena    arenas_[kMaxArenas] = {};
         bool     up_ = false;
         bool     dpgMode_ = false;
         uint32_t powerUps_ = 0, powerDowns_ = 0;

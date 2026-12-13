@@ -28,6 +28,7 @@ static void testWire() {
     CHECK_EQ(sizeof(phxn_vcn_wait_in), 16u);
     CHECK_EQ(sizeof(phxn_vcn_wait_out), 16u);
     CHECK_EQ(sizeof(phxn_vcn_stats_out), 48u);
+    CHECK_EQ(sizeof(phxn_vcn_arena_io), 1056u);
     CHECK_EQ(uint32_t(PHXN_SEL_VCN_CTX), 120u);
     CHECK_EQ(uint32_t(PHXN_SEL_VCN_CTX_RELEASE), 121u);
     CHECK_EQ(uint32_t(PHXN_SEL_VCN_SUBMIT), 122u);
@@ -39,6 +40,11 @@ static void testWire() {
     CHECK_EQ(uint32_t(PHXN_VCN_ABI), 1u);
     CHECK_EQ(uint32_t(PHXN_VCN_OP_CREATE), 1u);
     CHECK_EQ(uint32_t(PHXN_VCN_OP_RELEASE), 2u);
+    // Stage 6E coherent all-MC arena: added without moving a single existing field.
+    CHECK_EQ(uint32_t(PHXN_SEL_VCN_ARENA_IO), 126u);
+    CHECK_EQ(uint64_t(PHXN_VCN_MAX_MC_ARENA), 64ull << 20);
+    CHECK_EQ(uint32_t(PHXN_VCN_F_COHERENT_MC), 4u);
+    CHECK_EQ(uint32_t(PHXN_VCN_CTX_F_MC_ARENA), 1u);
 }
 
 static void testCtxValidation() {
@@ -102,7 +108,20 @@ static void testCtxValidation() {
     CHECK(vcn::Device::validateCtxIn(in, root, false) == Status::Unsupported);   // root but not phxdebug
     CHECK(vcn::Device::validateCtxIn(in, root, true) == Status::Ok);
     in = ctxIn(PHXN_VCN_OP_CREATE);
-    in.flags = 4;
+    in.flags = 8;   // no such mode bit
+    CHECK(vcn::Device::validateCtxIn(in, root, true) == Status::BadArgument);
+
+    // Coherent all-MC arena (Stage 6E): client-visible, so unprivileged is fine; it is a distinct linear mode and
+    // therefore exclusive with the debug-only F_MC. The flag alone (no GPUVM bit) is a complete request.
+    in = ctxIn(PHXN_VCN_OP_CREATE);
+    in.flags = PHXN_VCN_F_COHERENT_MC;
+    CHECK(vcn::Device::validateCtxIn(in, user, false) == Status::Ok);
+    CHECK(vcn::Device::validateCtxIn(in, root, false) == Status::Ok);
+    in.flags = PHXN_VCN_F_MC | PHXN_VCN_F_COHERENT_MC;
+    CHECK(vcn::Device::validateCtxIn(in, user, false) == Status::BadArgument);
+    CHECK(vcn::Device::validateCtxIn(in, root, true) == Status::BadArgument);
+    in.flags = 0;
+    CHECK(vcn::Device::validateCtxIn(in, user, false) == Status::BadArgument);
     CHECK(vcn::Device::validateCtxIn(in, root, true) == Status::BadArgument);
 }
 
