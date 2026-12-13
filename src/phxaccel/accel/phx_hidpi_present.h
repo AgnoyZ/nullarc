@@ -119,6 +119,14 @@ public:
     void setTableSet(const TableSetBuffer &t) { fTables = t; fTables.refreshView(); }
     const TableSetBuffer &tableSet() const { return fTables; }
 
+    // The hardware cursor BO's PTEs, installed into every scaled slot's flat table (top 32
+    // entries) and reachable only when the VM context spans the whole table. The array belongs
+    // to the framebuffer and is copied synchronously by the transaction; pass {nullptr, 0, 0}
+    // to advertise a cursor-less session. Must be set before handoff().
+    void setCursorPtes(const uint64_t *ptes, uint32_t pageStart, uint32_t pageCount) {
+        fCursorPtes = ptes; fCursorStart = pageStart; fCursorCount = pageCount;
+    }
+
     bool wired() const { return fSession != nullptr; }
     bool ready() const { return fSession && fTables.tables && fTables.phys &&
                                fTables.capacity == scanout::kMaxPages &&
@@ -424,6 +432,9 @@ private:
         s.tables = &fTables.view;
         s.physPage = &Adapter::physPage;
         s.physCtx = this;
+        s.reservedPtes = fCursorPtes;
+        s.reservedPageStart = fCursorStart;
+        s.reservedPageCount = fCursorCount;
         return s;
     }
 
@@ -480,6 +491,9 @@ private:
     TableSetBuffer fTables{};
     const uint64_t *fSrc = nullptr;   // #30's table for the duration of one handoff call
     uint32_t fSrcCount = 0;
+    const uint64_t *fCursorPtes = nullptr;
+    uint32_t fCursorStart = 0;
+    uint32_t fCursorCount = 0;
     Outcome fLast{};
     phx::dcnzc::HandoffResult fLastResult = phx::dcnzc::HandoffResult::None;
     ModeEntry fPendingMode{}, fBoundMode{};
