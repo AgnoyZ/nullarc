@@ -51,6 +51,11 @@ inline constexpr uint32_t kCursorModeMono = 0u;
 inline constexpr uint32_t kCursorModeColor1BitAnd = 1u;
 inline constexpr uint32_t kCursorModeColorPreMultAlpha = 2u;
 inline constexpr uint32_t kCursorModeColorUnPreMultAlpha = 3u;
+// IOFramebuffer::convertCursorImage() unpremultiplies the compositor's premultiplied 32bpp cursor
+// (IOGraphics' convertCursorImage divides red/green/blue by alpha before it fills hardwareCursorData).
+// The pixels handed to the DCN fetch are therefore UNPREMULTIPLIED, so the cursor's color mode must be
+// UN_PRE_MULT: PRE_MULT would multiply by alpha a second time and darken antialiased edges.
+inline constexpr uint32_t kCursorModeDefault = kCursorModeColorUnPreMultAlpha;
 
 // DCN cursor pitch codes (enum cursor_pitch)
 inline constexpr uint32_t kCursorPitch64 = 0u;
@@ -80,6 +85,25 @@ static_assert(kCursorPageStart + kCursorTotalPages == phx::dcnzc::kMaxPages, "cu
 inline constexpr uint64_t cursorVaForSlot(uint32_t zcSlotIndex, uint32_t bufferIndex) {
     return phx::dcnzc::slotVa(zcSlotIndex) + kCursorVaOffset +
         static_cast<uint64_t>(bufferIndex % kCursorBufferCount) * kCursorSlotBytes;
+}
+
+// A scanout slot's flat page table has kMaxPages entries. The plane fills [0, scanoutPages) and
+// the cursor BO lives at the top [kCursorPageStart, kMaxPages). The plane fill zeroes every entry
+// above the plane, so the two ranges must not overlap or the cursor would silently disappear.
+inline constexpr bool cursorPteRangeValid(uint32_t scanoutPages, uint32_t reservedStart,
+                                          uint32_t reservedCount) {
+    if (!scanoutPages || scanoutPages > phx::dcnzc::kMaxScanoutPages) return false;
+    if (!reservedCount || reservedCount > phx::dcnzc::kMaxPages) return false;
+    if (reservedStart < scanoutPages) return false;
+    return static_cast<uint64_t>(reservedStart) + reservedCount <= phx::dcnzc::kMaxPages;
+}
+
+// HUBP's VM context covers [slotVa, slotVa + pages * kPageBytes). A cursor BO mapped at the top
+// of the table is only reachable when the context spans the whole flat table; otherwise the
+// fetch at cursorVaForSlot() would be outside the translated range (and fault). The native path
+// already does this (contextPages = kMaxPages once the cursor BO is resident).
+inline constexpr uint32_t cursorContextPages(bool cursorResident, uint32_t scanoutPages) {
+    return cursorResident ? phx::dcnzc::kMaxPages : scanoutPages;
 }
 
 inline constexpr bool selectCursorPitch(uint32_t width, uint32_t &pitchPixelsOut, uint32_t &hwPitchOut) {
@@ -135,17 +159,49 @@ struct PositionRegs {
     uint32_t dstOffsetReg;
 };
 
-// Compute DCN cursor position, hotspot, and dst_x_offset from IOFramebuffer top-left (x, y).
-// IOFramebuffer::setCursorState(x, y, visible) already subtracts the cursor hotspot from the
-// pointer position, so (x, y) is the signed top-left corner of the cursor bitmap.
+// Register field limits (dcn_3_1_4_sh_mask.h): CURSOR_X/Y_POSITION are 14 bits, the hotspot is
+// 8 bits, and CURSOR_DST_X_OFFSET is 13 bits.
+inline constexpr uint32_t kCursorPositionMax = 0x3fffu;
+inline constexpr uint32_t kCursorHotSpotMax = 0xffu;
+inline constexpr uint32_t kCursorDstOffsetMax = 0x1fffu;
+
+// The coordinate spaces of one cursor update. Three sizes must not be conflated (see
+// phx_hidpi_modes.h): WindowServer renders and places the cursor in desktop *backing* pixels, while
+// the display engine scans the fixed *raster* timing and scales the backing onto it.
+//
+//  backingWidth/Height  coordinate space of IOFramebuffer::setCursorState's top-left x/y
+//  rasterWidth/Height   DCN output size: what CURSOR0_POSITION's visibility window is measured against
+//  refClkKhz            DCHUB reference clock (24 MHz or 12 MHz on DCN 3.1.4)
+//  pixelClkKhz          stream pixel clock (0 = unknown: no scaled DST offset can be computed)
+struct CursorMapping {
+    uint32_t backingWidth = 0, backingHeight = 0;
+    uint32_t rasterWidth = 0, rasterHeight = 0;
+    uint32_t refClkKhz = 0, pixelClkKhz = 0;
+};
+
+// Compute CURSOR0_POSITION, CURSOR0_HOT_SPOT and CURSOR0_DST_OFFSET from IOFramebuffer's top-left
+// (x, y). IOFramebuffer::setCursorState(x, y, visible) already subtracts the cursor hotspot, so
+// (x, y) is the signed top-left corner of the cursor bitmap.
+//
+// Unlike the first version of this helper, visibility and clamping use the mode's *backing* size,
+// not the raster: in a scaled HiDPI mode (e.g. 1440x900 @2x -> 2880x1800 backing on the 2560x1600
+// panel) WindowServer legally places the cursor at x up to 2879, which the old raster bound would
+// have hidden for the rightmost/bottom ~11 % of the desktop.
+//
+// CURSOR0_DST_OFFSET follows Linux' hubp1_cursor_set_position (v6.17): the source-pixel offset is
+// converted to DCHUB reference-clock cycles with ref_clk/pixel_clk and then divided by the scaler's
+// h_scale_ratio (backingWidth/rasterWidth), i.e. multiplied by rasterWidth/backingWidth. The old
+// code passed a hardcoded 100 MHz reference and skipped the ratio, so scaled modes got a wrong
+// offset.
 inline constexpr PositionRegs computeCursorPosition(int32_t topLeftX, int32_t topLeftY, bool visible,
                                                     uint32_t cursorWidth, uint32_t cursorHeight,
-                                                    uint32_t fbWidth, uint32_t fbHeight,
-                                                    uint32_t refClkKhz = 0, uint32_t pixelClkKhz = 0) {
+                                                    const CursorMapping &m) {
     PositionRegs out{false, 0u, 0u, 0u};
-    if (!visible || !cursorWidth || !cursorHeight || !fbWidth || !fbHeight) return out;
+    if (!visible || !cursorWidth || !cursorHeight ||
+        !m.backingWidth || !m.backingHeight || !m.rasterWidth || !m.rasterHeight) return out;
     if (cursorWidth > kMaxCursorDim || cursorHeight > kMaxCursorDim) return out;
-    if (topLeftX >= static_cast<int32_t>(fbWidth) || topLeftY >= static_cast<int32_t>(fbHeight)) return out;
+    if (topLeftX >= static_cast<int32_t>(m.backingWidth) ||
+        topLeftY >= static_cast<int32_t>(m.backingHeight)) return out;
     if (topLeftX + static_cast<int32_t>(cursorWidth) <= 0 ||
         topLeftY + static_cast<int32_t>(cursorHeight) <= 0) return out;
 
@@ -167,17 +223,91 @@ inline constexpr PositionRegs computeCursorPosition(int32_t topLeftX, int32_t to
     }
 
     uint32_t dstXOffset = 0u;
-    if (posX > 0u && refClkKhz > 0u && pixelClkKhz > 0u) {
-        const uint64_t scaled = (static_cast<uint64_t>(posX) * refClkKhz) / pixelClkKhz;
-        dstXOffset = scaled > 0x1fffu ? 0x1fffu : static_cast<uint32_t>(scaled);
+    if (posX > 0u && m.refClkKhz > 0u && m.pixelClkKhz > 0u) {
+        // Reference-clock cycles for the source-pixel offset, then / h_scale_ratio, where the
+        // scaler ratio is backingWidth/rasterWidth.
+        uint64_t scaled = (static_cast<uint64_t>(posX) * m.refClkKhz) / m.pixelClkKhz;
+        if (m.backingWidth != m.rasterWidth)
+            scaled = (scaled * m.rasterWidth) / m.backingWidth;
+        dstXOffset = scaled > kCursorDstOffsetMax ? kCursorDstOffsetMax : static_cast<uint32_t>(scaled);
     }
 
     out.visible = true;
-    out.positionReg = ((posX & 0x3fffu) << 16) | (posY & 0x3fffu);
-    out.hotSpotReg = ((hotX & 0xffu) << 16) | (hotY & 0xffu);
-    out.dstOffsetReg = dstXOffset & 0x1fffu;
+    out.positionReg = ((posX & kCursorPositionMax) << 16) | (posY & kCursorPositionMax);
+    out.hotSpotReg = ((hotX & kCursorHotSpotMax) << 16) | (hotY & kCursorHotSpotMax);
+    out.dstOffsetReg = dstXOffset & kCursorDstOffsetMax;
     return out;
 }
+
+// ---------------------------------------------------------------------------------------------
+// Cursor eligibility and transition policy.
+//
+// These are the decisions the kext's I/O paths share. Keeping them here (pure, constexpr) means the
+// image/state updates, the zero-copy latch hook, the runtime gate toggle and the DPMS/mode-switch
+// teardowns cannot drift apart, and the host tests can exercise every transition without MMIO.
+
+// Which display path currently owns HUBP's scanout (and therefore which slot's VA the cursor BO
+// must be fetched through). The two paths are mutually exclusive: #29's scaled session performs
+// the native HOME before its first frame (fZcArmed = false), and end() restores the firmware
+// surface before native zero-copy can re-arm.
+enum class CursorFramePath : uint8_t {
+    kNone,
+    kNative,   // #30 native zero-copy owns a VMID slot named by fZcFrontSlot
+    kScaled,   // #29 scaled HiDPI session owns the slot in fScanout.snapshot()
+};
+
+// Native wins only when both its arming bit AND a valid front slot agree. An armed #30 with no
+// usable front slot is fail-closed: there is no slot VA to point the cursor at. The scaled path
+// is accepted only when the caller has independently verified the bound session, the live slot,
+// the cursor BO PTEs in that slot's table and a powered display (see scaledCursorActive()).
+inline constexpr CursorFramePath cursorFramePath(bool armed, bool frontSlotOk, bool scaledActive) {
+    if (armed && frontSlotOk) return CursorFramePath::kNative;
+    if (scaledActive) return CursorFramePath::kScaled;
+    return CursorFramePath::kNone;
+}
+
+struct CursorEligibility {
+    bool gate;         // debug.phxfb_hwcursor
+    bool bufReady;     // the cursor BO and its PTEs are resident
+    bool hasImage;     // a converted image is cached in the cursor BO
+    bool armed;        // DCN owns native scanout through a zero-copy VMID slot
+    bool frontSlotOk;  // fZcFrontSlot names one of those slots
+    bool tripped;      // a prior MMIO error latched the cursor off
+    bool stopping;
+    // #29's scaled HiDPI session owns scanout (native HOME already taken), the session is bound
+    // to a scaled mode and the cursor BO PTEs travel with its active slot's page table. Defaults
+    // false so the native-only struct literals keep their meaning.
+    bool scaledActive = false;
+    // Display is on (DPMS). A slept panel must never program a cursor; the cached image is kept
+    // for the wake path. Defaults true so pre-existing native literals stay "powered on".
+    bool powered = true;
+};
+
+inline constexpr bool cursorEligible(const CursorEligibility &e) {
+    return e.gate && e.bufReady && e.hasImage && e.powered && !e.tripped && !e.stopping &&
+        cursorFramePath(e.armed, e.frontSlotOk, e.scaledActive) != CursorFramePath::kNone;
+}
+
+enum class CursorAction { kNone, kProgram, kDisable };
+
+// An image or position update: program when the frame path can fetch the cursor, otherwise force the
+// hardware enable bits off (so a stale image cannot linger after a failure).
+inline constexpr CursorAction cursorUpdateAction(const CursorEligibility &e) {
+    return cursorEligible(e) ? CursorAction::kProgram : CursorAction::kDisable;
+}
+
+// Runtime gate toggle. Turning the gate off always clears the hardware enable bits but keeps the
+// cached image, so enabling again restores the cursor immediately instead of waiting for the next
+// image update. Enabling with no image / no zero-copy front flips to kNone: the next update arms it.
+inline constexpr CursorAction cursorToggleAction(bool enable, const CursorEligibility &e) {
+    if (!enable) return CursorAction::kDisable;
+    return cursorEligible(e) ? CursorAction::kProgram : CursorAction::kNone;
+}
+
+// A mode switch must remove a cursor programmed for the old backing/raster; the cached image is kept
+// so the next zero-copy latch (or the OS's next cursor update) reprograms it against the new mode.
+// Power-off likewise disables, but also hides the cursor before the pipe is torn down.
+inline constexpr bool cursorTransitionDisables(bool hwEnabled) { return hwEnabled; }
 
 // Repack tightly-packed width*height 32bpp pixels (from IOFramebuffer::convertCursorImage)
 // into a DCN cursor buffer with row stride `pitchPixels`, zero-filling padding pixels.
