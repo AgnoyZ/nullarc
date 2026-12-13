@@ -2164,24 +2164,27 @@ bool PhxBringup::VcnHw::initArenaRegion() {
     return true;
 }
 
-// Plans the arena (initArenaRegion) and builds the kernel-owned 1:1 identity page table over the whole pool and the
-// fence page. This is the table a coherent context's MMHUB VMID points at (Stage 8B Option A: VA == MC), so the VCN
-// can fetch the IB at its MC address under a VMID the driver actually programmed. NO Device lock held (it allocates);
-// called from kernelRing() before any create. Idempotent; a failure leaves the table unbuilt and coherent creates
-// fail closed while GPUVM keeps working.
+// Plans the arena (initArenaRegion) and builds the kernel-owned 4-level page table that maps each coherent buffer's
+// MC-address VA (fbMcBase_ + off) to its real frame-buffer physical page (fbPhys_ + off), the same VA->PA translation
+// the live VRAM encoder writes. This is the table a coherent context's MMHUB VMID points at (Stage 8B Option A), so
+// the VCN can fetch the IB at its MC address under a VMID the driver actually programmed. NO Device lock held (it
+// allocates); called from kernelRing() before any create. Idempotent; a failure leaves the table unbuilt and coherent
+// creates fail closed while GPUVM keeps working.
 phx::Status PhxBringup::VcnHw::initCoherentIdentity() {
     if (coherentPt_.ready()) return phx::Status::Ok;
-    if (!d || !d->os_ || !d->fbMcBase_) return phx::Status::NotReady;
+    if (!d || !d->os_ || !d->fbMcBase_ || !d->fbPhys_) return phx::Status::NotReady;
     if (!initArenaRegion()) return phx::Status::NoResources;
     phx::vcn::CoherentPageTable::Span spans[2];
     uint32_t n = 0;
     spans[n].va = d->fbMcBase_ + arenaRegionOff_;
+    spans[n].phys = d->fbPhys_ + arenaRegionOff_;
     spans[n].bytes = arenaRegionBytes_;
     n++;
     if (fenceOff_) {
         // The FENCE packet writes the kernel fence page; map it too in case the VCN resolves that write through the
         // submission VMID rather than a raw MC address.
         spans[n].va = d->fbMcBase_ + fenceOff_;
+        spans[n].phys = d->fbPhys_ + fenceOff_;
         spans[n].bytes = kVcnFencePageBytes;
         n++;
     }
@@ -2190,10 +2193,11 @@ phx::Status PhxBringup::VcnHw::initCoherentIdentity() {
         coherentPt_.destroy();
         return s;
     }
-    IOLog("PhxBringup: vcn: coherent identity table root=0x%llx tables=%u (arena va=0x%llx..0x%llx fence=0x%llx)\n",
+    IOLog("PhxBringup: vcn: coherent table root=0x%llx tables=%u (arena va=0x%llx..0x%llx pa=0x%llx fence va=0x%llx pa=0x%llx)\n",
           (unsigned long long)coherentPt_.rootPhys(), coherentPt_.tableCount(),
           (unsigned long long)spans[0].va, (unsigned long long)(spans[0].va + spans[0].bytes),
-          (unsigned long long)(d->fbMcBase_ + fenceOff_));
+          (unsigned long long)spans[0].phys,
+          (unsigned long long)(d->fbMcBase_ + fenceOff_), (unsigned long long)(d->fbPhys_ + fenceOff_));
     return phx::Status::Ok;
 }
 

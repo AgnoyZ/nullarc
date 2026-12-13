@@ -11,10 +11,11 @@
 //     The IB address is the client's GPU VA, translated by the MMHUB context the prefix programs.
 //   * placeDecodeSubmissionMc() (coherent all-MC mode, PHXN_VCN_F_COHERENT_MC): INDIRECT_BUFFER(vmid 8..15, MC
 //     address) with NO prefix. Stage 8B (Option A) runs the arena under a programmed client VMID whose kernel-owned
-//     page table identity-maps the arena (VA == MC), so the VCPU still fetches the IB at its MC address but through
-//     a context the driver has really programmed -- the one configuration the v2 shell ever retired (vmid 8). The
-//     MMHUB context is stable for the device's life and submit() re-programs it whenever the cached base differs,
-//     so the per-packet prefix the GPUVM path emits is not needed. Data pointers stay MC addresses (VA == MC).
+//     page table maps each MC VA to its real frame-buffer PA, so the VCPU still fetches the IB at its MC address but
+//     through a context the driver has really programmed -- the one configuration the v2 shell ever retired (vmid 8).
+//     The MMHUB context is stable for the device's life and submit() re-programs it whenever the cached base differs,
+//     so the per-packet prefix the GPUVM path emits is not needed. Data pointers stay MC addresses (walked through
+//     the same table).
 //
 // This file is pure data + arithmetic (no OS, no IOKit, no STL): the encoders it composes live in
 // src/phxbringup/PhxVcnQueue.h and are the same ones the hardware-proven userspace path uses.
@@ -117,8 +118,8 @@ bool placeDecodeSubmission(uint32_t *ring, uint32_t ringDwords, uint64_t wptrDw,
 // Places one coherent all-MC decode submission at `wptrDw`: INDIRECT_BUFFER(clientVmid 8..15, MC address), FENCE to
 // the kernel fence page, TRAP, END and alignment padding -- NO VM-flush prefix (`out->vmFlushDwords` is 0). `rptrDw`
 // is the engine's current read pointer, used for the one-packet capacity check. `ibMcAddr` is `fbMcBase + offset`
-// inside the context's arena, a VM address the coherent identity table maps to itself. `clientVmid` must be the
-// programmed MMHUB VMID 8..15 that points at that identity table; vmid 0 has no context on the v2 shell and is
+// inside the context's arena, an MC VA the coherent table maps to its frame-buffer PA. `clientVmid` must be the
+// programmed MMHUB VMID 8..15 that points at that table; vmid 0 has no context on the v2 shell and is
 // refused. Ok / BadArgument; on failure NOTHING was written.
 bool placeDecodeSubmissionMc(uint32_t *ring, uint32_t ringDwords, uint64_t wptrDw, uint64_t rptrDw,
                              uint32_t clientVmid, uint64_t ibMcAddr, uint32_t ibDwords, uint64_t fenceMcAddr,
