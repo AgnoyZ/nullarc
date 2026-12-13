@@ -412,6 +412,8 @@ void PhxBringup::teardown() {
     // The VCN is powered down first, while the SMU/PSP block it depends on is still alive; destroy() fails the
     // remaining contexts and drops the kernel ring.
     vcn_.destroy();
+    // With every client gone and the Device torn down, free the coherent identity table before the os context goes.
+    vcnHw_.destroyCoherentPt();
     ipDev_.hwFiniAll();
     ipDev_.destroy();
     for (uint32_t i = 0; i < phx::vm::kMaxCtx; i++) spaces_[i].releaseChunks();
@@ -2044,6 +2046,10 @@ phx::Status PhxBringup::VcnHw::kernelRing(uint32_t **ringKvaOut, uint32_t *ringD
         return phx::Status::BadArgument;
     uint64_t end = 0;
     if (!windows(&end)) return phx::Status::NoResources;
+    // Build the coherent identity table now, while this runs with NO Device lock held (it allocates, and
+    // phx_os_mem_alloc may sleep). A failure is not fatal: the GPUVM mode never touches it and a coherent create
+    // fails closed because coherentPtRoot() stays 0.
+    (void)initCoherentIdentity();
     *ringKvaOut = reinterpret_cast<uint32_t *>(d->aperture_.fb + ringOff_);
     *ringDwordsOut = ringDwords_;
     *ringMcOut = d->fbMcBase_ + ringOff_;
@@ -2158,6 +2164,41 @@ bool PhxBringup::VcnHw::initArenaRegion() {
     return true;
 }
 
+// Plans the arena (initArenaRegion) and builds the kernel-owned 1:1 identity page table over the whole pool and the
+// fence page. This is the table a coherent context's MMHUB VMID points at (Stage 8B Option A: VA == MC), so the VCN
+// can fetch the IB at its MC address under a VMID the driver actually programmed. NO Device lock held (it allocates);
+// called from kernelRing() before any create. Idempotent; a failure leaves the table unbuilt and coherent creates
+// fail closed while GPUVM keeps working.
+phx::Status PhxBringup::VcnHw::initCoherentIdentity() {
+    if (coherentPt_.ready()) return phx::Status::Ok;
+    if (!d || !d->os_ || !d->fbMcBase_) return phx::Status::NotReady;
+    if (!initArenaRegion()) return phx::Status::NoResources;
+    phx::vcn::CoherentPageTable::Span spans[2];
+    uint32_t n = 0;
+    spans[n].va = d->fbMcBase_ + arenaRegionOff_;
+    spans[n].bytes = arenaRegionBytes_;
+    n++;
+    if (fenceOff_) {
+        // The FENCE packet writes the kernel fence page; map it too in case the VCN resolves that write through the
+        // submission VMID rather than a raw MC address.
+        spans[n].va = d->fbMcBase_ + fenceOff_;
+        spans[n].bytes = kVcnFencePageBytes;
+        n++;
+    }
+    const phx::Status s = coherentPt_.build(d->os_, spans, n);
+    if (s != phx::Status::Ok) {
+        coherentPt_.destroy();
+        return s;
+    }
+    IOLog("PhxBringup: vcn: coherent identity table root=0x%llx tables=%u (arena va=0x%llx..0x%llx fence=0x%llx)\n",
+          (unsigned long long)coherentPt_.rootPhys(), coherentPt_.tableCount(),
+          (unsigned long long)spans[0].va, (unsigned long long)(spans[0].va + spans[0].bytes),
+          (unsigned long long)(d->fbMcBase_ + fenceOff_));
+    return phx::Status::Ok;
+}
+
+void PhxBringup::VcnHw::destroyCoherentPt() { coherentPt_.destroy(); }
+
 PhxBringup::VcnHw::Arena *PhxBringup::VcnHw::findArena(uint32_t id) {
     if (!id) return nullptr;
     for (uint32_t i = 0; i < kMaxArenas; i++)
@@ -2169,7 +2210,9 @@ phx::Status PhxBringup::VcnHw::arenaAlloc(uint64_t bytes, uint32_t *idOut, uint6
                                           uint64_t *bytesOut) {
     if (!idOut || !mcBaseOut || !bytesOut || bytes == 0 || bytes > PHXN_VCN_MAX_MC_ARENA)
         return phx::Status::BadArgument;
-    if (!initArenaRegion()) return phx::Status::NoResources;
+    // initArenaRegion() and the identity table were built off the Device lock by kernelRing(); this call only
+    // carves a range out of the already-planned pool (it must not allocate, which is why it never builds here).
+    if (!initArenaRegion() || !coherentPt_.ready()) return phx::Status::NoResources;
     const uint64_t need = (bytes + 4095ull) & ~4095ull;
     if (need > arenaRegionBytes_) return phx::Status::NoResources;
     struct Range { uint64_t off, end; };

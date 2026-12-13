@@ -109,7 +109,10 @@ struct FakeBackend final : public vcn::Backend {
     uint64_t arenaBytes = 0;
     uint32_t arenaIdSeq = 1;
     uint32_t arenaAllocs = 0, arenaFrees = 0, arenaCopies = 0;
+    uint64_t coherentRoot = 0x300000ull;  // the fake kernel identity-table root (4 KiB aligned)
     std::vector<uint8_t> arena;
+
+    uint64_t coherentPtRoot() const override { return arenaOn ? coherentRoot : 0; }
 
     Status arenaAlloc(uint64_t bytes, uint32_t *idOut, uint64_t *mcBaseOut, uint64_t *bytesOut) override {
         arenaAllocs++;
@@ -809,35 +812,43 @@ static void testCoherentMcArena() {
     d.be.bootWptr = 0;
     phxn_vcn_ctx_out co{};
     uint32_t h = 0;
-    vcn::CtxInfo none{};   // coherent mode names no page table
+    vcn::CtxInfo none{};   // coherent mode names no page table; the Device supplies the kernel identity one
     phxn_vcn_ctx_in in = mkCtx(PHXN_VCN_F_COHERENT_MC);
     in.coded_width = 1920; in.coded_height = 1080; in.dpb_slots = 16;
     CHECK(d.dev.create(1, in, none, false, false, &h, &co) == Status::Ok);
     CHECK_EQ(h, 1u);
+    // The ABI keeps out.vmid == 0 for a coherent context (PHXN_VCN_CTX_F_MC_ARENA); the programmed MMHUB VMID
+    // 8..15 is kernel-internal and libphxvcnvt AB9B7365 never reads the field.
     CHECK_EQ(co.vmid, 0u);
     CHECK(co.arena_va != 0);
     CHECK_EQ(co.arena_va, d.be.arenaMc);
     CHECK(co.arena_bytes != 0 && co.arena_bytes <= PHXN_VCN_MAX_MC_ARENA);
     CHECK_EQ(co.arena_bytes, d.be.arenaBytes);
     CHECK_EQ(co.reserved, uint32_t(PHXN_VCN_CTX_F_MC_ARENA));
-    CHECK_EQ(d.be.programs, 0u);            // no MMHUB context programmed for a vmid-0 job
+    // Stage 8B: the coherent context runs under a programmed VMID 8..15 pointed at the kernel identity table
+    // (slot 0 -> VMID 8), *not* at the never-programmed vmid 0.
+    CHECK_EQ(d.be.programs, 1u);
+    CHECK_EQ(d.be.lastVmid, 8u);
+    CHECK_EQ(d.be.lastPt, d.be.coherentRoot);
     CHECK_EQ(d.be.arenaAllocs, 1u);
     CHECK_EQ(d.be.powerUps, 1u);
 
-    // Submit inside the arena: vmid 0, the MC address verbatim, NO VM-flush prefix.
+    // Submit inside the arena: INDIRECT_BUFFER(vmid 8, MC address), NO VM-flush prefix, no register traffic.
     const uint64_t ibMc = co.arena_va + 0x4000ull;
     phxn_vcn_submit_out so{};
     CHECK(d.dev.submit(1, mkSubmit(h, 8, ibMc), false, true, &so) == Status::Ok);   // covered is ignored in MC mode
     CHECK_EQ(d.be.ring[0], phx_vcn::kUnifiedIndirectBuffer);
-    CHECK_EQ(d.be.ring[1], 0u);
+    CHECK_EQ(d.be.ring[1], 8u);                       // the programmed VMID, never vmid 0
     CHECK_EQ(d.be.ring[2], static_cast<uint32_t>(ibMc));
     CHECK_EQ(d.be.ring[3], static_cast<uint32_t>(ibMc >> 32));
     CHECK_EQ(d.be.ring[4], 8u);
     CHECK_EQ(d.be.ring[5], phx_vcn::kUnifiedFence);
-    for (uint32_t i = 0; i < 11u; i++)   // one IB + fence/trap/end: no register traffic
+    for (uint32_t i = 0; i < 11u; i++)   // one IB + fence/trap/end: no register traffic at all
         CHECK(d.be.ring[i] != phx_vcn::kUnifiedRegWrite && d.be.ring[i] != phx_vcn::kUnifiedRegWait);
     CHECK_EQ(d.be.kicks.load(), 1u);
     CHECK_EQ(so.fence_seq, 1u);
+    // The VMID is already current, so the submit does not redundantly re-program it.
+    CHECK_EQ(d.be.programs, 1u);
 
     // Out-of-arena IB: refused with no packet and no kick.
     const uint32_t kicks = d.be.kicks.load();
@@ -947,10 +958,70 @@ static void testCoherentMcBoundaries() {
     dev.destroy();
 }
 
+// Stage 8B: a coherent context runs under a programmed VMID 8..15 pointed at the kernel identity root, exactly like
+// a GPUVM context points at its Space root. When a GPUVM context shares that VMID, the next coherent submit must
+// re-program it back to the identity root; after a power cycle reprogramLive programs every live coherent VMID.
+static void testCoherentVmidSharesAndReprograms() {
+    Dev d;
+    d.be.arenaOn = true;
+    phxn_vcn_ctx_in ci = mkSmall();
+    ci.flags = PHXN_VCN_F_COHERENT_MC;
+    vcn::CtxInfo none{};   // coherent: no client page table
+    phxn_vcn_ctx_out out{};
+    uint32_t hs[8] = {};
+    d.be.progCalls.clear();
+    for (uint32_t i = 0; i < 8; i++)
+        CHECK(d.dev.create(1, ci, none, false, false, &hs[i], &out) == Status::Ok);
+    CHECK_EQ(d.be.programs, 8u);
+    for (uint32_t i = 0; i < 8; i++) {
+        CHECK_EQ(d.be.progCalls[i].first, 8u + i);            // slots 0..7 -> VMIDs 8..15
+        CHECK_EQ(d.be.progCalls[i].second, d.be.coherentRoot);
+    }
+
+    // A GPUVM context on device slot 8 shares VMID 8 and re-programs it with its own Space root.
+    d.be.progCalls.clear();
+    vcn::CtxInfo gi{};
+    gi.vmid = 0;
+    gi.pageTableBase = 0x200000ull;
+    uint32_t gh = 0;
+    CHECK(d.dev.create(2, mkCtx(), gi, false, false, &gh, &out) == Status::Ok);
+    CHECK_EQ(out.vmid, 8u);
+    CHECK_EQ(d.be.progCalls.size(), 1u);
+    CHECK_EQ(d.be.progCalls[0].first, 8u);
+    CHECK_EQ(d.be.progCalls[0].second, 0x200000ull);
+
+    // Submitting the coherent context restores VMID 8 to the identity root, and the IB names VMID 8.
+    d.be.progCalls.clear();
+    phxn_vcn_submit_out so{};
+    CHECK(d.dev.submit(1, mkSubmit(hs[0], 8, d.be.arenaMc + 0x1000ull), false, true, &so) == Status::Ok);
+    CHECK_EQ(d.be.progCalls.size(), 1u);
+    CHECK_EQ(d.be.progCalls[0].first, 8u);
+    CHECK_EQ(d.be.progCalls[0].second, d.be.coherentRoot);
+    CHECK_EQ(d.be.ring[1], 8u);
+
+    // A kick failure runs recover() -> powerUp() -> reprogramLive(), which now includes coherent contexts and points
+    // every VMID at the identity root (slot 0 wins the shared VMID 8).
+    d.be.progCalls.clear();
+    d.be.failKick = true;
+    CHECK(d.dev.submit(2, mkSubmit(gh), true, true, &so) == Status::NotReady);
+    d.be.failKick = false;
+    // The GPUVM submit first re-programs VMID 8 to its own root (it was stale), then the failed kick runs recover()
+    // -> powerUp() -> reprogramLive(), which points every live VMID at the identity root (slot 0 wins VMID 8).
+    size_t start = 0;
+    if (!d.be.progCalls.empty() && d.be.progCalls[0].second == 0x200000ull) start = 1;
+    CHECK(d.be.progCalls.size() - start >= 8u);
+    for (size_t i = start; i < d.be.progCalls.size(); i++) {
+        CHECK(d.be.progCalls[i].first >= 8u && d.be.progCalls[i].first <= 15u);
+        CHECK_EQ(d.be.progCalls[i].second, d.be.coherentRoot);
+    }
+    d.dev.destroy();
+}
+
 int main() {
     testIndirectBufferCarriesClientVa();
     testCoherentMcArena();
     testCoherentMcBoundaries();
+    testCoherentVmidSharesAndReprograms();
     testGateAndFirmware();
     testCreateAndQuotas();
     testSubmitWait();

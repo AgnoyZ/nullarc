@@ -64,8 +64,9 @@ public:
     // ---- coherent all-MC arena (PHXN_VCN_F_COHERENT_MC) ------------------------------------------------------
     // Allocates a bounded, physically-contiguous VRAM window and returns its MC base (`fbMcBase + vramOffset`) plus
     // a Device-unique id > 0. The window is NOT a GPUVM allocation: the client's whole job lives in it at MC
-    // addresses and the packet is emitted with vmid 0. MUST NOT SLEEP: the Device calls it under its own lock.
-    // Defaults fail closed so a backend that does not implement the mode refuses the create instead of pretending.
+    // addresses. Stage 8B (Option A): the packet names a device-assigned MMHUB VMID 8..15 whose kernel-owned page
+    // table identity-maps the arena (VA == MC); the fence page is mapped too. MUST NOT SLEEP: the Device calls it
+    // under its own lock. Defaults fail closed so a backend that does not implement the mode refuses the create.
     virtual Status arenaAlloc(uint64_t bytes, uint32_t *idOut, uint64_t *mcBaseOut, uint64_t *bytesOut) {
         (void)bytes; (void)idOut; (void)mcBaseOut; (void)bytesOut;
         return Status::Unsupported;
@@ -78,6 +79,11 @@ public:
         (void)id; (void)offset; (void)buf; (void)bytes; (void)toArena;
         return Status::Unsupported;
     }
+    // The host physical address of the kernel-owned 4-level identity page table (VA == MC) that maps the arena pool
+    // and fence page, 4 KiB aligned; 0 when the backend has no coherent mode. It is built once, off the Device lock,
+    // and is stable for the device's life; every coherent context shares it. The Device programs it into the
+    // context's MMHUB VMID exactly as it programs a GPUVM Space root.
+    virtual uint64_t coherentPtRoot() const { return 0; }
 };
 
 // What the shell supplies for one context: the client's GPUVM identity.
@@ -117,8 +123,9 @@ public:
     Status release(uint32_t connId, uint32_t handle);
     // The unified ring's INDIRECT_BUFFER consumes `in.ib_va` verbatim. In the default GPUVM mode that is the
     // client VA and the packet names it under the client's vmid (after the VM-flush prefix). In coherent-MC mode
-    // it is the arena's MC address, emitted with vmid 0 and no prefix. The shell's `covered` gate is the VA-side
-    // check for the default mode; coherent-MC submissions are validated against the arena below.
+    // it is the arena's MC address, emitted under the context's programmed vmid 8..15 (the kernel identity page
+    // table maps VA == MC) with no prefix. The shell's `covered` gate is the VA-side check for the default mode;
+    // coherent-MC submissions are validated against the arena below.
     Status submit(uint32_t connId, const phxn_vcn_submit_in &in, bool covered, bool awake,
                   phxn_vcn_submit_out *out);
     // Selector 126: a bounded CPU copy into/out of a coherent-MC context's arena. `buf` is the caller's kernel
@@ -157,7 +164,8 @@ private:
         uint32_t codec = 0, width = 0, height = 0, bitDepth = 0, dpbSlots = 0, flags = 0;
         uint64_t arenaBytes = 0;
         // Coherent all-MC mode (PHXN_VCN_F_COHERENT_MC): the client owns no GPUVM Space; the job lives in this
-        // kernel-allocated VRAM arena at MC addresses and runs as vmid 0.
+        // kernel-allocated VRAM arena at MC addresses and runs under a device-assigned MMHUB VMID 8..15 whose
+        // page table (pageTableBase = the backend's coherent identity root) maps VA == MC.
         bool     coherentMc = false;
         uint32_t arenaId = 0;
         uint64_t arenaMcBase = 0;

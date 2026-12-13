@@ -131,12 +131,12 @@ int main() {
     CHECK(diag != std::string::npos);
     CHECK(rec != std::string::npos && diag < rec);
 
-    // Stage 6E: the partial VA->MC IB translation is reverted. The default GPUVM path names the IB by the client
-    // VA under the client's vmid; the coherent all-MC path is a SEPARATE placement (vmid 0, no VM-flush prefix)
-    // fed from the kernel arena. No BoTable::ibMcAddress resolver remains.
+    // Stage 6E/8B: the default GPUVM path names the IB by the client VA under the client's vmid; the coherent
+    // all-MC path is a SEPARATE placement fed from the kernel arena and now runs under the context's PROGRAMMED
+    // vmid 8..15 (the kernel identity table maps VA == MC), never the unprogrammed vmid 0. No BoTable resolver.
     CHECK(has(dev, "placeDecodeSubmission(ringKva_, ringDwords_, ringWptr_, c->vmid, c->pageTableBase, in.ib_va,"));
     CHECK(!has(dev, "ibMcAddress"));
-    CHECK(has(dev, "placeDecodeSubmissionMc(ringKva_, ringDwords_, ringWptr_, rptr, in.ib_va,"));
+    CHECK(has(dev, "placeDecodeSubmissionMc(ringKva_, ringDwords_, ringWptr_, rptr, c->vmid, in.ib_va,"));
     CHECK(has(dev, "c->coherentMc"));
     CHECK(has(dev, "PHXN_VCN_F_COHERENT_MC"));
     const std::string client = readAll(sourcePath("src/phxbringup/v2/PhxNativeClient.cpp"));
@@ -159,7 +159,9 @@ int main() {
     CHECK(!ringSrc.empty());
     CHECK(has(ringSrc, "bool placeDecodeSubmissionMc"));
     CHECK(has(ringSrc, "uint64_t ibGpuVa, uint32_t ibDwords"));   // default path: client VA, vmid 8..15
-    CHECK(has(ringSrc, "uint64_t ibMcAddr, uint32_t ibDwords"));   // coherent path: MC address, vmid 0
+    CHECK(has(ringSrc, "uint64_t ibMcAddr, uint32_t ibDwords"));   // coherent path: MC address, vmid 8..15
+    CHECK(has(ringSrc, "encoded[cursor++] = clientVmid;"));        // never vmid 0: the programmed identity-table VMID
+    CHECK(has(ringSrc, "clientVmid < kClientVmidFirst || clientVmid > kClientVmidLast"));
 
     printf("test_vcn_stage5a: OK\n");
     return 0;

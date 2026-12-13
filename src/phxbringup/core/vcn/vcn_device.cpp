@@ -208,8 +208,9 @@ void Device::reprogramLive() {
     phx_os_mutex_lock(lock_);
     for (uint32_t i = 0; i < kMaxCtx && n < sizeof(list) / sizeof(list[0]); i++) {
         if (!ctx_[i].used) continue;
-        // A coherent all-MC context runs untranslated (vmid 0): there is no page table to (re)program.
-        if (ctx_[i].coherentMc) continue;
+        // Both modes run under a programmed VMID 8..15: a GPUVM context points at its Space root, a coherent-MC
+        // context at the shared kernel identity table (which maps its arena VA == MC). Either way the MMHUB
+        // context must be re-programmed after a power cycle.
         bool dup = false;
         for (uint32_t j = 0; j < n; j++)
             if (list[j].vmid == ctx_[i].vmid) dup = true;
@@ -460,14 +461,18 @@ Status Device::create(uint32_t connId, const phxn_vcn_ctx_in &in, const CtxInfo 
     }
     handle = slot + 1u;
     // Deterministic MMHUB VMID assignment: device slots 0..63 map onto VMIDs 8..15 (slot & 7). Two contexts can
-    // therefore share a VMID, which is safe because every submission re-emits the VM-flush prefix (base |3 +
-    // ENG0 invalidation) immediately before its IB, and the Device reprograms the out-of-band context whenever
-    // the cached base differs (below and in submit). Coherent-MC contexts never use a vmid: they run as 0.
-    const uint32_t vmid = coherent ? 0u : (info.vmid ? info.vmid : kClientVmidFirst + (slot & 7u));
+    // therefore share a VMID, which is safe because a GPUVM submission re-emits the VM-flush prefix (base |3 +
+    // ENG0 invalidation) immediately before its IB, and every create/submit reprograms the out-of-band context
+    // whenever the cached base differs. A coherent-MC context uses the same VMIDs 8..15 but points at the shared
+    // kernel identity table, so its pageTableBase is the backend's coherent root, not a client Space.
+    const uint32_t vmid = info.vmid ? info.vmid : kClientVmidFirst + (slot & 7u);
     // Allocate the coherent-MC arena while the slot is reserved. Backend::arenaAlloc is pure bookkeeping (a
     // free-list walk); it never sleeps, so holding lock_ is legal. A failure releases the slot and nothing else.
     uint32_t arenaId = 0;
     uint64_t arenaMcBase = 0, arenaMcBytes = 0;
+    // The coherent identity page table is built before the first create (the backend's kernelRing() builds it off
+    // the Device lock). Refuse the create if it is missing rather than stage an IB into an unprogrammed VMID.
+    uint64_t coherentRoot = 0;
     if (coherent) {
         const Status ar = backend_->arenaAlloc(arena, &arenaId, &arenaMcBase, &arenaMcBytes);
         if (ar != Status::Ok || !arenaId || !arenaMcBase || arenaMcBytes < arena) {
@@ -477,6 +482,14 @@ Status Device::create(uint32_t connId, const phxn_vcn_ctx_in &in, const CtxInfo 
             if (out) out->status = static_cast<uint32_t>(Status::NoResources);
             return Status::NoResources;
         }
+        coherentRoot = backend_->coherentPtRoot();
+        if (!coherentRoot || (coherentRoot & 4095ull)) {
+            (void)backend_->arenaFree(arenaId);
+            ctx_[slot] = Ctx{};
+            phx_os_mutex_unlock(lock_);
+            if (out) out->status = static_cast<uint32_t>(Status::NotReady);
+            return Status::NotReady;
+        }
     }
     Ctx &c = ctx_[slot];
     c = Ctx{};
@@ -485,7 +498,7 @@ Status Device::create(uint32_t connId, const phxn_vcn_ctx_in &in, const CtxInfo 
     c.connId = connId;
     c.pid = info.pid;
     c.vmid = vmid;
-    c.pageTableBase = info.pageTableBase;
+    c.pageTableBase = coherent ? coherentRoot : info.pageTableBase;
     c.codec = in.codec;
     c.width = in.coded_width;
     c.height = in.coded_height;
@@ -509,58 +522,43 @@ Status Device::create(uint32_t connId, const phxn_vcn_ctx_in &in, const CtxInfo 
         return pr;
     }
 
-    // A coherent-MC context has no MMHUB page table to program: it runs in the VCN's untranslated (vmid 0) space.
-    if (coherent) {
-        __atomic_add_fetch(&ctxActive_, 1, __ATOMIC_RELAXED);
-        if (out) {
-            out->handle = handle;
-            out->vmid = 0;
-            out->ring_dwords = ringDwords_;
-            out->wb_dwords = fenceDwords_;
-            out->ring_va = 0;
-            out->wb_va = 0;
-            out->arena_bytes = arenaMcBytes;
-            out->arena_va = arenaMcBase;
-            out->doorbell_offset = 0;
-            out->power_state = __atomic_load_n(&powered_, __ATOMIC_ACQUIRE) ? 1u : 0u;
-            out->status = static_cast<uint32_t>(Status::Ok);
-            out->reserved = PHXN_VCN_CTX_F_MC_ARENA;
-        }
-        if (handleOut) *handleOut = handle;
-        return Status::Ok;
-    }
-
-    // Program this client's MMHUB VM_CONTEXT<vmid> before the context can be submitted to. ensurePowered() already
-    // did it when it had to power the block up; on the already-powered fast path (or when another context shares
-    // this VMID with a different page table) it is still stale. The check and the program both run under lock_ so
-    // two concurrent creates/submits cannot interleave a program for the same VMID.
+    // Program this context's MMHUB VM_CONTEXT<vmid> before it can be submitted to. ensurePowered() already did it
+    // when it had to power the block up; on the already-powered fast path (or when another context shares this
+    // VMID with a different page table) it is still stale. A coherent-MC context programs the backend's identity
+    // root here; a GPUVM context programs its Space root. The check and the program both run under lock_ so two
+    // concurrent creates/submits cannot interleave a program for the same VMID.
     phx_os_mutex_lock(lock_);
-    if (mmhubStaleLocked(vmid, info.pageTableBase)) {
-        const Status pv = backend_->programVmid(vmid, info.pageTableBase);
+    Ctx &cc = ctx_[slot];
+    if (mmhubStaleLocked(cc.vmid, cc.pageTableBase)) {
+        const Status pv = backend_->programVmid(cc.vmid, cc.pageTableBase);
         if (pv != Status::Ok) {
+            freeArenaLocked(cc);
             ctx_[slot] = Ctx{};
             phx_os_mutex_unlock(lock_);
             dropPower();
             if (out) out->status = static_cast<uint32_t>(pv);
             return pv;
         }
-        mmhubRoot_[vmid - kClientVmidFirst] = info.pageTableBase;
+        mmhubRoot_[cc.vmid - kClientVmidFirst] = cc.pageTableBase;
     }
     __atomic_add_fetch(&ctxActive_, 1, __ATOMIC_RELAXED);
     const bool showKernel = privileged && (in.flags & PHXN_VCN_F_MC);
     if (out) {
         out->handle = handle;
-        out->vmid = vmid;
+        // The ABI documents vmid 0 for a coherent-MC context (PHXN_VCN_CTX_F_MC_ARENA): userspace never uses the
+        // field, and keeping it 0 keeps libphxvcnvt AB9B7365 forward/backward compatible without a rebuild. The
+        // programmed MMHUB VMID (8..15) is kernel-internal.
+        out->vmid = coherent ? 0u : vmid;
         out->ring_dwords = ringDwords_;
         out->wb_dwords = fenceDwords_;
         out->ring_va = showKernel ? ringMc_ : 0;
         out->wb_va = showKernel ? fenceGpuVa_ : 0;
-        out->arena_bytes = 0;     // the client owns and accounts its own BOs
-        out->arena_va = 0;
+        out->arena_bytes = coherent ? arenaMcBytes : 0;   // GPUVM: the client owns and accounts its own BOs
+        out->arena_va = coherent ? arenaMcBase : 0;
         out->doorbell_offset = 0;
         out->power_state = __atomic_load_n(&powered_, __ATOMIC_ACQUIRE) ? 1u : 0u;
         out->status = static_cast<uint32_t>(Status::Ok);
-        out->reserved = 0;
+        out->reserved = coherent ? PHXN_VCN_CTX_F_MC_ARENA : 0;
     }
     phx_os_mutex_unlock(lock_);
     if (handleOut) *handleOut = handle;
@@ -669,10 +667,10 @@ Status Device::submit(uint32_t connId, const phxn_vcn_submit_in &in, bool covere
 
     // MMHUB VM_CONTEXT<vmid> must hold THIS context's page table before the packet that names it is placed. The
     // check and program run under lock_ (the ACK poll's 100 us delay is under the OS under-lock cap), so two
-    // contexts that share a VMID (slot & 7) can never program it concurrently. placeDecodeSubmission() then emits
-    // the same base |3 and ENG0 invalidation in the ring immediately before the IB, which is what actually makes
-    // each individual submission run under the right page table. A coherent-MC context has no page table (vmid 0).
-    if (!c->coherentMc && mmhubStaleLocked(c->vmid, c->pageTableBase)) {
+    // contexts that share a VMID (slot & 7) can never program it concurrently. A GPUVM submission then emits the
+    // same base |3 and ENG0 invalidation in the ring prefix immediately before the IB; a coherent-MC submission
+    // relies on this in-lock program only, because its identity table is device-global and never changes.
+    if (mmhubStaleLocked(c->vmid, c->pageTableBase)) {
         const Status pv = backend_->programVmid(c->vmid, c->pageTableBase);
         if (pv != Status::Ok) {
             phx_os_mutex_unlock(lock_);
@@ -713,10 +711,10 @@ Status Device::submit(uint32_t connId, const phxn_vcn_submit_in &in, bool covere
     RingPlacement p{};
     bool placed;
     if (c->coherentMc) {
-        // Coherent all-MC: the IB's MC address, vmid 0, and NO MMHUB VM-flush prefix -- exactly the proven
-        // vcndecode --live placement. `in.ib_va` is already the MC address inside the arena (validated above).
-        placed = placeDecodeSubmissionMc(ringKva_, ringDwords_, ringWptr_, rptr, in.ib_va, in.ib_dwords, fenceGpuVa_,
-                                         seq, &p);
+        // Coherent all-MC: the IB's MC address under the context's programmed VMID 8..15, and NO VM-flush prefix --
+        // the kernel identity table maps VA == MC and submit() has just ensured the VMID points at it.
+        placed = placeDecodeSubmissionMc(ringKva_, ringDwords_, ringWptr_, rptr, c->vmid, in.ib_va, in.ib_dwords,
+                                         fenceGpuVa_, seq, &p);
     } else {
         // Default GPUVM mode: the client VA, the client's vmid, and the VM-flush prefix that points that vmid at
         // the Space the shell prepared. This is the non-resetting Stage 5M control shape.

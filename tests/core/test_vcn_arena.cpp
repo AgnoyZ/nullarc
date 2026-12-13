@@ -6,8 +6,8 @@
 // ABI: the shell reserved 2 x PHXN_VCN_MAX_MC_ARENA (2 x 128 MiB) above VCN windows ending near 197 MiB in a 256 MiB
 // BAR0 aperture, which can never fit. This test pins the live geometry, reproduces the refusal through a backend
 // that enforces the old rule, and then proves the fixed planner lets the whole coherent lifecycle run:
-//   CREATE -> ARENA_IO(write/read) -> SUBMIT(vmid 0, MC address) -> WAIT -> DESTROY
-// with no GPUVM fallback (no vmid, no MMHUB program, no VM-flush prefix).
+//   CREATE -> ARENA_IO(write/read) -> SUBMIT(programmed VMID 8..15, MC address) -> WAIT -> DESTROY
+// with no GPUVM Space (the kernel identity table maps VA == MC; no VM-flush prefix).
 #include <atomic>
 #include <cstring>
 #include <vector>
@@ -71,6 +71,9 @@ struct GeometryBackend final : public vcn::Backend {
     uint32_t powerUps = 0, powerDowns = 0, programs = 0, arenaAllocs = 0, arenaFrees = 0;
     uint32_t kicks = 0;
     uint32_t rptr = 0;
+    uint64_t ptRoot = 0x400000ull;   // the fake kernel identity-table root (4 KiB aligned)
+    uint32_t lastVmid = 0;
+    uint64_t lastPt = 0;
 
     Status powerUp() override { powerUps++; rptr = 0; return Status::Ok; }
     Status powerDown() override { powerDowns++; rptr = 0; return Status::Ok; }
@@ -80,9 +83,10 @@ struct GeometryBackend final : public vcn::Backend {
     }
     Status kick(uint64_t) override { kicks++; rptr = (rptr + 64u) & 1023u; return Status::Ok; }
     Status ringRptr(uint32_t *out) override { *out = rptr; return Status::Ok; }
-    Status programVmid(uint32_t, uint64_t) override { programs++; return Status::Ok; }
+    Status programVmid(uint32_t vmid, uint64_t pt) override { programs++; lastVmid = vmid; lastPt = pt; return Status::Ok; }
     uint32_t fenceValue() override { return fence.load(std::memory_order_acquire); }
     uint64_t initialWptr() const override { return 0; }
+    uint64_t coherentPtRoot() const override { return regionOk ? ptRoot : 0; }
 
     void plan() {
         if (legacyFixedPool) {
@@ -261,7 +265,11 @@ void testCoherentCreateAndLifecycle() {
     CHECK_EQ(out.arena_va, kLiveFbMcBase + kExpectedOff);
     CHECK(out.arena_bytes >= vcn::Device::ctxArenaBytes(small, PHXN_VCN_DEFAULT_RING_DW));
     CHECK(out.arena_bytes <= be.regionBytes);
-    CHECK_EQ(be.programs, 0u);        // never a GPUVM identity
+    // Stage 8B: coherent mode now runs under a programmed VMID 8..15 pointed at the kernel identity table.
+    CHECK_EQ(out.vmid, 0u);            // the ABI field stays 0 (PHXN_VCN_CTX_F_MC_ARENA)
+    CHECK_EQ(be.programs, 1u);
+    CHECK_EQ(be.lastVmid, 8u);         // device slot 0 -> MMHUB VMID 8
+    CHECK_EQ(be.lastPt, be.ptRoot);
     CHECK_EQ(be.powerUps, 1u);
     active = dev.ctxActive();
     CHECK_EQ(active, 1u);
@@ -276,11 +284,11 @@ void testCoherentCreateAndLifecycle() {
     CHECK(dev.arenaIo(1, handle, 0, ib, sizeof(ib), true, &done) == Status::Ok);
     CHECK_EQ(done, uint32_t(sizeof(ib)));
 
-    // SUBMIT: the IB is named by its arena MC address, vmid 0, no VM-flush prefix.
+    // SUBMIT: the IB is named by its arena MC address under the programmed VMID 8, no VM-flush prefix.
     phxn_vcn_submit_out so{};
     CHECK(dev.submit(1, mkSubmit(handle, 8, out.arena_va), false, true, &so) == Status::Ok);
     CHECK_EQ(be.ring[0], phx_vcn::kUnifiedIndirectBuffer);
-    CHECK_EQ(be.ring[1], 0u);                                    // vmid 0
+    CHECK_EQ(be.ring[1], 8u);                                    // the programmed VMID, never 0
     CHECK_EQ(be.ring[2], static_cast<uint32_t>(out.arena_va));
     CHECK_EQ(be.ring[3], static_cast<uint32_t>(out.arena_va >> 32));
     CHECK_EQ(be.ring[4], 8u);
@@ -290,7 +298,7 @@ void testCoherentCreateAndLifecycle() {
     CHECK_EQ(be.kicks, 1u);
     CHECK(so.fence_seq != 0u);
 
-    // WAIT: the engine retires the submitted sequence (a vmid-0 MC fetch is fetchable by construction).
+    // WAIT: the engine retires the submitted sequence (the identity table makes the MC fetch translatable).
     be.fence.store(so.fence_seq, std::memory_order_release);
     phxn_vcn_wait_in win{};
     win.handle = handle;

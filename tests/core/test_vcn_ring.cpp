@@ -166,19 +166,20 @@ static void testPlacement() {
 }
 
 static void testPlacementMc() {
-    // Coherent all-MC: INDIRECT_BUFFER(vmid 0, MC address) + FENCE + TRAP + END, NO VM-flush prefix. This is the
-    // proven vcndecode --live shape; the packet must contain no MMHUB register write or invalidation at all.
+    // Coherent all-MC: INDIRECT_BUFFER(vmid 8..15, MC address) + FENCE + TRAP + END, NO VM-flush prefix. The IB
+    // address is the arena's MC address, fetched through the kernel identity page table the programmed VMID names.
+    // The packet must contain no MMHUB register write or invalidation at all.
     CHECK_EQ(kMaxSubmissionDwordsMc, 74u);
     uint32_t ring[1024];
     for (uint32_t i = 0; i < 1024; i++) ring[i] = 0xDEADBEEFu;
     const uint64_t ibMc = 0x8000000000ull + 0x00100000ull;   // fbMcBase + 1 MiB
     RingPlacement p{};
-    CHECK(placeDecodeSubmissionMc(ring, 1024, 0, 0, ibMc, 4, 0x8000090000ull, 1, &p));
+    CHECK(placeDecodeSubmissionMc(ring, 1024, 0, 0, 8, ibMc, 4, 0x8000090000ull, 1, &p));
     CHECK_EQ(p.vmFlushDwords, 0u);                 // no prefix
     CHECK_EQ(p.bodyDwords, 64u);                   // 11 + 53 NOOPs to the 64-dword boundary
     CHECK_EQ(p.nextWptrDw, 64u);
     CHECK_EQ(ring[0], phx_vcn::kUnifiedIndirectBuffer);
-    CHECK_EQ(ring[1], 0u);                          // vmid 0
+    CHECK_EQ(ring[1], 8u);                          // the programmed VMID, never 0
     CHECK_EQ(ring[2], static_cast<uint32_t>(ibMc));
     CHECK_EQ(ring[3], static_cast<uint32_t>(ibMc >> 32));
     CHECK_EQ(ring[4], 4u);
@@ -196,24 +197,34 @@ static void testPlacementMc() {
     // Wrap across the end of the ring: wptr 900 + 60 dwords lands at 960, still inside the usable space.
     for (uint32_t i = 0; i < 1024; i++) ring[i] = 0xDEADBEEFu;
     RingPlacement w{};
-    CHECK(placeDecodeSubmissionMc(ring, 1024, 900, 0, ibMc, 8, 0x8000090000ull, 7, &w));
+    CHECK(placeDecodeSubmissionMc(ring, 1024, 900, 0, 15, ibMc, 8, 0x8000090000ull, 7, &w));
     CHECK_EQ(ring[900], phx_vcn::kUnifiedIndirectBuffer);
+    CHECK_EQ(ring[901], 15u);
     CHECK_EQ(w.nextWptrDw, 960u);
     for (uint32_t i = 900; i < w.nextWptrDw; i++) CHECK(ring[i] != 0xDEADBEEFu);
 
-    // Refusals leave the ring untouched and fail closed.
+    // Refusals leave the ring untouched and fail closed. vmid 0 (no MMHUB context) and 7/16 are refused.
     uint32_t before[1024];
     for (uint32_t i = 0; i < 1024; i++) before[i] = ring[i];
     RingPlacement r{};
-    CHECK(!placeDecodeSubmissionMc(ring, 1024, 0, 0, ibMc | 2u, 4, 0x8000090000ull, 1, &r));     // misaligned IB
-    CHECK(!placeDecodeSubmissionMc(ring, 1024, 0, 0, ibMc, 0, 0x8000090000ull, 1, &r));          // zero dwords
-    CHECK(!placeDecodeSubmissionMc(ring, 1024, 0, 0, ibMc, PHXN_VCN_MAX_IB_DW + 1, 0x8000090000ull, 1, &r));
-    CHECK(!placeDecodeSubmissionMc(ring, 1024, 0, 0, ibMc, 4, 0x8000090002ull, 1, &r));         // misaligned fence
-    CHECK(!placeDecodeSubmissionMc(ring, 1000, 0, 0, ibMc, 4, 0x8000090000ull, 1, &r));         // ring not pow2
-    CHECK(!placeDecodeSubmissionMc(ring, 1024, 8, 100, ibMc, 4, 0x8000090000ull, 1, &r));       // wptr < rptr
-    CHECK(!placeDecodeSubmissionMc(ring, 1024, 1000, 0, ibMc, 4, 0x8000090000ull, 1, &r));      // would lap
-    CHECK(!placeDecodeSubmissionMc(nullptr, 1024, 0, 0, ibMc, 4, 0x8000090000ull, 1, &r));
+    CHECK(!placeDecodeSubmissionMc(ring, 1024, 0, 0, 0, ibMc, 4, 0x8000090000ull, 1, &r));       // vmid 0 has no context
+    CHECK(!placeDecodeSubmissionMc(ring, 1024, 0, 0, 7, ibMc, 4, 0x8000090000ull, 1, &r));       // reserved
+    CHECK(!placeDecodeSubmissionMc(ring, 1024, 0, 0, 16, ibMc, 4, 0x8000090000ull, 1, &r));      // out of range
+    CHECK(!placeDecodeSubmissionMc(ring, 1024, 0, 0, 8, ibMc | 2u, 4, 0x8000090000ull, 1, &r));  // misaligned IB
+    CHECK(!placeDecodeSubmissionMc(ring, 1024, 0, 0, 8, ibMc, 0, 0x8000090000ull, 1, &r));       // zero dwords
+    CHECK(!placeDecodeSubmissionMc(ring, 1024, 0, 0, 8, ibMc, PHXN_VCN_MAX_IB_DW + 1, 0x8000090000ull, 1, &r));
+    CHECK(!placeDecodeSubmissionMc(ring, 1024, 0, 0, 8, ibMc, 4, 0x8000090002ull, 1, &r));       // misaligned fence
+    CHECK(!placeDecodeSubmissionMc(ring, 1000, 0, 0, 8, ibMc, 4, 0x8000090000ull, 1, &r));       // ring not pow2
+    CHECK(!placeDecodeSubmissionMc(ring, 1024, 8, 100, 8, ibMc, 4, 0x8000090000ull, 1, &r));     // wptr < rptr
+    CHECK(!placeDecodeSubmissionMc(ring, 1024, 1000, 0, 8, ibMc, 4, 0x8000090000ull, 1, &r));    // would lap
+    CHECK(!placeDecodeSubmissionMc(nullptr, 1024, 0, 0, 8, ibMc, 4, 0x8000090000ull, 1, &r));
     for (uint32_t i = 0; i < 1024; i++) CHECK_EQ(ring[i], before[i]);
+
+    // The MMHUB END_ADDR every coherent submission runs under is the full 48-bit page range and therefore covers
+    // the arena's top page (0x8010000000 >> 12 = 0x8010000). 0x8010000000 is 512 GiB + 256 MiB, bit 39 set.
+    const uint64_t endPages = (uint64_t(kMmhubCtxEndHiValue) << 32) | uint64_t(kMmhubCtxEndLoValue);
+    CHECK(endPages >= (0x8010000000ull >> 12));
+    CHECK_EQ(kMmhubCtxCntlValue, 0x00000007u);   // ENABLE_CONTEXT | depth 3 (4-level walk), unchanged Stage 5K
 }
 
 int main() {
