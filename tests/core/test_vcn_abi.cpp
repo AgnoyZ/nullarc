@@ -42,7 +42,7 @@ static void testWire() {
     CHECK_EQ(uint32_t(PHXN_VCN_OP_RELEASE), 2u);
     // Stage 6E coherent all-MC arena: added without moving a single existing field.
     CHECK_EQ(uint32_t(PHXN_SEL_VCN_ARENA_IO), 126u);
-    CHECK_EQ(uint64_t(PHXN_VCN_MAX_MC_ARENA), 64ull << 20);
+    CHECK_EQ(uint64_t(PHXN_VCN_MAX_MC_ARENA), 128ull << 20);
     CHECK_EQ(uint32_t(PHXN_VCN_F_COHERENT_MC), 4u);
     CHECK_EQ(uint32_t(PHXN_VCN_CTX_F_MC_ARENA), 1u);
 }

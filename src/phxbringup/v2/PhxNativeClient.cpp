@@ -628,20 +628,28 @@ IOReturn IOAccelPhxNativeClient::doVcnCtx(IOExternalMethodArguments *a) {
     // nobody else owns 8..15. A VCN-only client never submits GFX/Compute work, so sp->hw is 0 forever and the old
     // `sp->hw` check made every VCN_CTX CREATE fail with kIOReturnNoResources (0xe00002be). Do not read sp->hw:
     // pass vmid 0 and let the Device assign the context its own MMHUB VMID 8..15.
+    //
+    // A coherent all-MC context (PHXN_VCN_F_COHERENT_MC) is different: it runs as vmid 0 inside a kernel-owned
+    // VRAM arena and has no GPUVM Space at all. It must not bind this connection's GCVM identity or prepare a page
+    // table, and CtxInfo stays all-zero -- Device::create() rejects a non-zero pageTableBase in this mode.
     if (!owner_->powerAwake()) return kIOReturnNotReady;
-    if (!ensureVmid()) return kIOReturnNotReady;
-    phx::vm::Space *sp = owner_->space(vmid_);
-    if (!sp) return kIOReturnNoResources;
-    if (!sp->rootPhys) {
-        const phx::Status pr = owner_->spacePrepare(vmid_, 0x10000ull, phx::vm::kPageBytes);
-        if (pr != phx::Status::Ok) return statusToIor(pr);
-    }
-    if (!sp->rootPhys) return kIOReturnNoResources;
-
+    const bool coherentCtx = (in.flags & PHXN_VCN_F_COHERENT_MC) != 0;
     phx::vcn::CtxInfo info{};
-    info.vmid = 0;   // Device-assigned MMHUB VMID 8..15, independent of the GCVM VmidLender identity
-    info.pageTableBase = sp->rootPhys;
+    info.vmid = 0;   // GPUVM mode: Device-assigned MMHUB VMID 8..15; coherent mode: vmid 0
     info.pid = static_cast<uint32_t>(proc_selfpid());
+    if (!coherentCtx) {
+        if (!ensureVmid()) return kIOReturnNotReady;
+        phx::vm::Space *sp = owner_->space(vmid_);
+        if (!sp) return kIOReturnNoResources;
+        if (!sp->rootPhys) {
+            const phx::Status pr = owner_->spacePrepare(vmid_, 0x10000ull, phx::vm::kPageBytes);
+            if (pr != phx::Status::Ok) return statusToIor(pr);
+        }
+        if (!sp->rootPhys) return kIOReturnNoResources;
+        info.pageTableBase = sp->rootPhys;
+    } else {
+        info.pageTableBase = 0;   // coherent all-MC: no page table (the Device rejects a non-zero base)
+    }
 
     // Powering the VCN up (SMU + DPG boot) is device work a suspend must drain, not race.
     GateGuard gate;

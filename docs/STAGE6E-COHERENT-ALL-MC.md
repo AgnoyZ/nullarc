@@ -28,13 +28,15 @@ unchanged; `placeDecodeSubmissionMc()` emits the second shape with `vmid 0` and 
 
 ## Design
 
-* **Arena owner**: `PhxBringup::VcnHw` reserves a fixed pool of `2 × PHXN_VCN_MAX_MC_ARENA` (2 × 64 MiB) in
+* **Arena owner**: `PhxBringup::VcnHw` reserves a fixed pool of `2 × PHXN_VCN_MAX_MC_ARENA` (2 × 128 MiB) in
   the BAR0 aperture, starting at the next 2 MiB boundary after the VCN kernel windows. Both the aperture
   and the MC carve-out must cover it. Each allocation is page-rounded.
 * **MC address**: `mc = fbMcBase + offset`; `ctx_out.arena_va` returns it and `ctx_out.arena_bytes` the
   length. `ctx_out.vmid` is 0 and `ctx_out.reserved` has `PHXN_VCN_CTX_F_MC_ARENA` (output-only flag).
   Existing fields did not move; the struct stays 64 bytes.
-* **Quotas**: one context ≤ 64 MiB (`PHXN_VCN_MAX_MC_ARENA`), one connection ≤ 128 MiB, device ≤ 128 MiB.
+* **Quotas**: one context ≤ 128 MiB (`PHXN_VCN_MAX_MC_ARENA`), one connection ≤ 128 MiB (one full
+  arena), device pool 256 MiB. Stage 6F raised the per-context cap from 64 MiB so a high-reference 1080p
+  stream (32 DPBs) or a 4K stream (9 DPBs) fits; 4K with 10 DPBs is the first size over the bound.
   `Device::ctxArenaBytes()` charges stack + context + fw_shared + ring + fence + DPB frames + output frame.
   1080p NV12 with 16 DPBs is ≈ 51 MiB (fits); 4K with 16 DPBs is > 190 MiB (refused).
 * **I/O**: selector 126 (`PHXN_SEL_VCN_ARENA_IO`, input/output `phxn_vcn_arena_io`, 1056 B) performs a
@@ -70,7 +72,8 @@ gets from the Stage 5K control build.
 * `make test-core` — 26 tests, ASan + UBSan, all pass. New coverage: coherent create reports `vmid 0`,
   arena base/size and the output flag; no `programVmid`; MC packet emission with no register traffic;
   out-of-arena IB and ring-space refusals with no kick and no packet bytes; bounded arena I/O read/write;
-  per-context 64 MiB and per-connection 128 MiB caps; clean `arenaFree` on release/destroy.
+  per-context and per-connection 128 MiB caps (including a 1080p 32-DPB and a 4K 9-DPB accept, and
+  a 4K 10-DPB refusal); clean `arenaFree` on release/destroy.
 * `make test-core-tsan` — 7 tests, 0 races.
 * `placeDecodeSubmissionMc()` unit test: `kMaxSubmissionDwordsMc == 74`, vmid 0, both address halves,
   wrap at wptr 900→960, and every refusal path leaves the ring untouched.

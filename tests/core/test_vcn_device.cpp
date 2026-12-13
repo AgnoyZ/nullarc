@@ -893,14 +893,19 @@ static void testCoherentMcBoundaries() {
     CHECK_EQ(dev.ctxActive(), 0u);
     CHECK_EQ(be.powerUps, 0u);
 
-    // Supported: per-context cap 64 MiB; 4K NV12 with 16 DPBs is over it and refused before the arena call.
+    // Supported: per-context cap is 128 MiB. 4K NV12 with 16 DPBs (~202 MiB) is over it and refused before the
+    // arena call; a 4K stream with 10 DPBs (~131 MiB) is also over it.
     be.arenaOn = true;
     phxn_vcn_ctx_in big = mkCtx(PHXN_VCN_F_COHERENT_MC);
     big.coded_width = 3840; big.coded_height = 2160; big.dpb_slots = 16;
     CHECK(dev.create(1, big, info, false, false, nullptr, &out) == Status::NoResources);
     CHECK_EQ(be.arenaAllocs, 1u);
+    big.dpb_slots = 10;
+    CHECK(dev.create(4, big, info, false, false, nullptr, &out) == Status::NoResources);
+    CHECK_EQ(be.arenaAllocs, 1u);
 
-    // Per-connection 2 x 64 MiB: three 1080p (16-DPB ~ 50 MiB) arenas exceed 128 MiB; the third is refused.
+    // Per-connection quota is one full arena (128 MiB): three 1080p 16-DPB contexts (~52 MiB each) exceed it, so
+    // the third is refused before the backend is asked.
     phxn_vcn_ctx_in hd = mkCtx(PHXN_VCN_F_COHERENT_MC);
     hd.coded_width = 1920; hd.coded_height = 1080; hd.dpb_slots = 16;
     uint32_t a = 0, b = 0;
@@ -912,6 +917,33 @@ static void testCoherentMcBoundaries() {
     CHECK(dev.release(1, a) == Status::Ok);
     CHECK(dev.release(1, b) == Status::Ok);
     CHECK_EQ(be.arenaFrees, 2u);
+
+    // Stage 6F regression: a high-reference 1080p stream (32 DPBs, ~99 MiB of frames) used to exceed the old
+    // 64 MiB cap. It now fits, and it fills the connection's 128 MiB quota so a second context is refused.
+    phxn_vcn_ctx_in hd32 = hd;
+    hd32.dpb_slots = 32;
+    uint32_t c = 0;
+    CHECK(dev.create(2, hd32, info, false, false, &c, &out) == Status::Ok);
+    CHECK_EQ(be.arenaAllocs, 4u);
+    CHECK(out.arena_bytes > (96ull << 20) && out.arena_bytes <= PHXN_VCN_MAX_MC_ARENA);
+    CHECK(dev.create(2, hd, info, false, false, nullptr, &out) == Status::NoResources);
+    CHECK_EQ(be.arenaAllocs, 4u);
+    CHECK(dev.release(2, c) == Status::Ok);
+    CHECK_EQ(be.arenaFrees, 3u);
+
+    // A 4K NV12 stream with 9 DPBs (~119 MiB of frames) also fits 128 MiB (the old cap refused every 4K arena);
+    // 10 DPBs (~131 MiB) is the first size over the bound.
+    phxn_vcn_ctx_in uhd = mkCtx(PHXN_VCN_F_COHERENT_MC);
+    uhd.coded_width = 3840; uhd.coded_height = 2160; uhd.dpb_slots = 9;
+    uint32_t d = 0;
+    CHECK(dev.create(3, uhd, info, false, false, &d, &out) == Status::Ok);
+    CHECK_EQ(be.arenaAllocs, 5u);
+    CHECK(out.arena_bytes > (118ull << 20) && out.arena_bytes <= PHXN_VCN_MAX_MC_ARENA);
+    CHECK(dev.create(3, hd, info, false, false, nullptr, &out) == Status::NoResources);
+    CHECK_EQ(be.arenaAllocs, 5u);
+    CHECK(dev.release(3, d) == Status::Ok);
+    CHECK_EQ(be.arenaFrees, 4u);
+    CHECK_EQ(dev.ctxActive(), 0u);
     dev.destroy();
 }
 

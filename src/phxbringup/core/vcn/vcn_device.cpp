@@ -444,7 +444,9 @@ Status Device::create(uint32_t connId, const phxn_vcn_ctx_in &in, const CtxInfo 
     uint64_t connArena = 0;
     for (uint32_t i = 0; i < kMaxCtx; i++)
         if (ctx_[i].used && ctx_[i].connId == connId) connArena += ctx_[i].arenaBytes;
-    const uint64_t connCap = coherent ? 2ull * PHXN_VCN_MAX_MC_ARENA : 2ull * PHXN_VCN_MAX_ARENA;
+    // A coherent context may consume the whole per-connection quota (one 128 MiB arena), so a high-reference
+    // 1080p or 4K stream fits without raising the connection's bound. The device-wide bound stays the 2-arena pool.
+    const uint64_t connCap = coherent ? PHXN_VCN_MAX_MC_ARENA : 2ull * PHXN_VCN_MAX_ARENA;
     if (connArena + arena > connCap) {
         phx_os_mutex_unlock(lock_);
         if (out) out->status = static_cast<uint32_t>(Status::NoResources);

@@ -146,6 +146,12 @@ int main() {
     CHECK(has(client, "owner_->vcn().submit(connId_, in, covered, owner_->powerAwake(), &out)"));
     CHECK(has(client, "vcnCoherent_"));
     CHECK(has(client, "PHXN_SEL_VCN_ARENA_IO"));
+    // Stage 6F regression: a coherent all-MC create must pass pageTableBase = 0 and must not run the GPUVM
+    // ensureVmid/spacePrepare path (pr4-vcn-decode 0604d06f hit the rejection this guards).
+    CHECK(has(client, "const bool coherentCtx = (in.flags & PHXN_VCN_F_COHERENT_MC) != 0;"));
+    CHECK(has(client, "if (!coherentCtx) {"));
+    CHECK(has(client, "info.pageTableBase = 0;"));
+    CHECK(has(client, "info.pageTableBase = sp->rootPhys;"));
     const std::string botable = readAll(sourcePath("src/phxbringup/core/mm/bo_table.cpp"));
     CHECK(!botable.empty());
     CHECK(!has(botable, "Status BoTable::ibMcAddress"));
