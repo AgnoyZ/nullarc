@@ -259,10 +259,12 @@ private:
         phx::Status programVmid(uint32_t vmid, uint64_t pageTableBase) override;
         uint32_t    fenceValue() override;
         void        logTimeoutDiag(uint32_t seq) override;
-        // Coherent all-MC arena (PHXN_VCN_F_COHERENT_MC). The pool is 2 x PHXN_VCN_MAX_MC_ARENA bytes of VRAM
-        // immediately above the VCN kernel windows, addressed as fbMcBase + offset and CPU-visible through the
-        // BAR0 aperture. Every method is called under the Device lock and never sleeps; arenaCopy is a bounded
-        // memcpy plus an HDP drain. See Device::create/arenaIo.
+        // Coherent all-MC arena (PHXN_VCN_F_COHERENT_MC). The pool starts at the first 2 MiB boundary above the VCN
+        // kernel windows and is sized to what the CPU-visible BAR0 aperture leaves there (at most
+        // 2 x PHXN_VCN_MAX_MC_ARENA). Every byte is addressed as fbMcBase + offset and CPU-visible through BAR0;
+        // the planner fails closed when the aperture cannot hold a useful pool. Every method is called under the
+        // Device lock and never sleeps; arenaCopy is a bounded memcpy plus an HDP drain. See
+        // core/vcn/vcn_arena.h and Device::create/arenaIo.
         phx::Status arenaAlloc(uint64_t bytes, uint32_t *idOut, uint64_t *mcBaseOut, uint64_t *bytesOut) override;
         phx::Status arenaFree(uint32_t id) override;
         phx::Status arenaCopy(uint32_t id, uint64_t offset, void *buf, uint32_t bytes, bool toArena) override;
@@ -297,9 +299,14 @@ private:
         uint32_t sram_[128] = {};      // DPG SRAM (reg,value) pairs, staged through fwStage
         uint32_t sramDwords_ = 0;
         uint64_t bootWptr_ = 0;        // where the post-boot VCPU ringtest left UVD_RB_RPTR/WPTR (64 after a boot)
-        // Coherent-MC arena pool: a fixed 2 x PHXN_VCN_MAX_MC_ARENA region above the kernel windows.
+        // Coherent-MC arena pool: a fixed region above the kernel windows, bounded by the BAR0 aperture.
+        // arenasInit_ / arenaRefused_ are written under the Device lock by initArenaRegion (which never logs or
+        // blocks there); publishVcnProps reports the outcome from its unlocked timer context.
         bool     arenasInit_ = false;
+        bool     arenaRefused_ = false;
+        bool     arenaReported_ = false;   // timer-owned: the outcome has been logged / published
         uint64_t arenaRegionOff_ = 0, arenaRegionBytes_ = 0;
+        uint64_t arenaRefuseWindowsEnd_ = 0;
         uint32_t nextArenaId_ = 1;
         Arena    arenas_[kMaxArenas] = {};
         bool     up_ = false;
