@@ -494,10 +494,8 @@ IOReturn PhxBringup::setPowerState(unsigned long ordinal, IOService *whichDevice
         // The drain published Asleep above; this is the accepted sleep's device work.
         surfaces_.deviceSlept(&fenced);
         // Fail every live VCN context and power the block down BEFORE the IP DAG's own suspend order runs, so the
-        // VCN never tries to use the SMU after the SMU has been parked. A system suspend also invalidates the
-        // MMHUB global programming (unlike a VCN idle power-down), so the next power-up re-runs initMmhubOnce().
+        // VCN never tries to use the SMU after the SMU has been parked.
         vcn_.suspendAll();
-        vcnHw_.onSystemSuspend();
         sleepOutcome_.suspendOk = ipDev_.suspendAll() == phx::Status::Ok;
         sleepOutcome_.saveOk = s4_.save() == phx::Status::Ok;
         restoreFailedClosed_ = false;
@@ -1941,10 +1939,8 @@ phx::Status PhxBringup::VcnHw::powerUp() {
         if (!pollReg(phx_vcn40::reg1(0x0001), kVcnPgfsmMask, 0, 200000u, &last)) return fail();
     }
 
-    // MMHUB 3.0.1 global init (Linux mmhub_v3_0_1_gart_enable). UEFI leaves these at defaults that disable L2
-    // caching and the system aperture; UEFI is also the only prior owner on APUs. Idempotent per power cycle.
-    if (!initMmhubOnce()) return fail();
-
+    // No MMHUB-global register programming here: only the per-VMID context set below (programMmhubVmid) is safe on
+    // this platform. The MMHUB L2/aperture/TLB globals live at UEFI defaults and are deliberately left alone.
     zeroWindows();
     if (!fwSharedInit()) return fail();
 
@@ -1958,6 +1954,10 @@ phx::Status PhxBringup::VcnHw::powerUp() {
     if (!rd(pwrReg, &pwr)) return fail();
     pwr |= (1u << 2) | (1u << 8);   // UVD_PG_MODE | UVD_PG_EN -> 0x105
     if (!wr(pwrReg, pwr)) return fail();
+
+    // 0x1A751 is READ-TO-ACQUIRE: leave it released with ZERO readback (a readback would re-acquire it) before the
+    // DPG boot's own ENG0 usage.
+    (void)wrRaw(phx::vcn::kMmhubInvEng0Sem, 0);
 
     if (!dpgBoot()) return fail();
 
@@ -2029,9 +2029,6 @@ phx::Status PhxBringup::VcnHw::powerDown() {
     const bool stopped = dpgStop();
     up_ = false;
     dpgMode_ = false;
-    // MMHUB is NOT gated by SMU PowerDownVcn: keep mmhubInited_ true across a normal VCN idle cycle so a video
-    // open/close does not re-run the global L1+L2 invalidation (MMVM_L2_CNTL2 = 3). Only a system suspend/resume
-    // clears it (PhxBringup::setPowerState -> onSystemSuspend), where the MMHUB state genuinely has to be re-proven.
     // Always power the SMU side down, even when the forced teardown reported a dirty stop: the block must not be
     // left powered with a halted VCPU.
     const bool off = smuPower(false);
@@ -2111,49 +2108,6 @@ phx::Status PhxBringup::VcnHw::programMmhubVmid(uint32_t vmid, uint64_t rootPhys
     // ALWAYS release, including after an ACK timeout or a failed REQ write.
     (void)wrRaw(kMmhubInvEng0Sem, 0);
     return rc;
-}
-
-// Linux mmhub_v3_0_1_gart_enable(): the MMHUB-global apertures and L2/TLB controls UEFI leaves at unusable
-// defaults (system aperture 0, IDENT_APERTURE 0, L2 caching off, AGP_BOT 0). Stage 4F verified every offset and
-// verified live that programming them causes no desktop/DCN/zero-copy fault. NEVER touches MMVM_CONTEXT0_*,
-// MMVM_CONTEXT1..4_*, MMVM_INVALIDATE_ENG16_*, MMMC_VM_FB_LOCATION_*, MMMC_VM_FB_OFFSET or 0x1A8DC..0x1A8E0.
-bool PhxBringup::VcnHw::initMmhubOnce() {
-    using namespace phx::vcn;
-    if (!d) return false;
-    // The global register set survives a normal VCN idle power-down, but the ENG0 semaphore is still released with
-    // ZERO readback on EVERY power-up (0x1A751 is read-to-acquire), even when the full init is skipped.
-    if (mmhubInited_) return wrRaw(kMmhubInvEng0Sem, 0);
-    bool ok = true;
-    // 1. AGP aperture (mmhub_v3_0_1_gart_enable order: base, top, bot).
-    if (!wr(kMmhubAgpBase, 0)) ok = false;
-    if (!wr(kMmhubAgpTop, 0)) ok = false;
-    if (!wr(kMmhubAgpBot, 0x00FFFFFFu)) ok = false;
-    // 2. System aperture from the framebuffer MC range (readFbLayout). Without one, leave it alone.
-    if (d->fbMcBase_ && d->fbSize_) {
-        if (!wr(kMmhubSysAperLow, static_cast<uint32_t>(d->fbMcBase_ >> 18))) ok = false;
-        if (!wr(kMmhubSysAperHigh, static_cast<uint32_t>((d->fbMcBase_ + d->fbSize_ - 1ull) >> 18))) ok = false;
-    }
-    // 3. ENG0 invalidation window (full 48-bit range).
-    if (!wr(kMmhubInvEng0RangeLo, 0xFFFFFFFFu)) ok = false;
-    if (!wr(kMmhubInvEng0RangeHi, 0x0000001Fu)) ok = false;
-    // 4. Identity aperture: low/high bounds and the physical offset.
-    if (!wr(kMmhubIdentAperLowLo, 0xFFFFFFFFu)) ok = false;
-    if (!wr(kMmhubIdentAperLowHi, 0x0000000Fu)) ok = false;
-    if (!wr(kMmhubIdentAperHighLo, 0)) ok = false;
-    if (!wr(kMmhubIdentAperHighHi, 0)) ok = false;
-    if (!wr(kMmhubIdentAperPhysLo, 0)) ok = false;
-    if (!wr(kMmhubIdentAperPhysHi, 0)) ok = false;
-    // 5. MX L1 TLB control.
-    if (!wr(kMmhubMxL1TlbCntl, 0x00001859u)) ok = false;
-    // 6. L2 cache controls.
-    if (!wr(kMmhubL2Cntl, 0x00080E01u)) ok = false;
-    if (!wr(kMmhubL2Cntl2, 0x00000003u)) ok = false;
-    // 7. Release the ENG0 semaphore with ZERO readback (0x1A751 is read-to-acquire).
-    if (!wrRaw(kMmhubInvEng0Sem, 0)) ok = false;
-    mmhubInited_ = ok;
-    IOLog("PhxBringup: vcn: mmhub v3_0_1 init %s (fbMc=0x%llx fbSize=0x%llx)\n", ok ? "ok" : "FAILED",
-          static_cast<unsigned long long>(d->fbMcBase_), static_cast<unsigned long long>(d->fbSize_));
-    return ok;
 }
 
 // Called by Device::wait() on a timeout, before recover(). Reads the wedged engine's state and the MMHUB fault

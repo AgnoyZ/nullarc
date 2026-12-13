@@ -53,8 +53,9 @@ static constexpr uint32_t kMmhubInvReqBase       = 0x00F80000u;
 // range (max_pfn-1), the same values core/vm/tlb.cpp programs for a client VMID.
 static constexpr uint32_t kMmhubCtxCntlValue     = 0x01FFFE07u;
 // ---- Linux mmhub_v3_0_1_gart_enable() registers (all segment 1 = 0x1A000; offsets from mmhub_3_0_1_offset.h) ----
-// These were verified live in Stage 4F. They are MMHUB-global apertures and L2/TLB controls, distinct from the
-// per-VMID context registers above. The VCN init programs exactly these (see initMmhubOnce) and must NEVER touch
+// Offsets verified in Stage 4F and kept as reference/test constants. Stage 5F proved that WRITING these MMHUB-global
+// apertures/L2/TLB registers on this platform hard-resets the machine during VCN power-up, so the kernel no longer
+// programs them: only the per-VMID context registers above are written. They must NEVER be confused with
 // MMVM_CONTEXT0_*, MMVM_CONTEXT1..4_*, MMVM_INVALIDATE_ENG16_*, MMMC_VM_FB_LOCATION_*, MMMC_VM_FB_OFFSET or
 // 0x1A8DC..0x1A8E0 (the display/GMC-owned registers).
 static constexpr uint32_t kMmhubL2Cntl           = kMmhubSeg1 + 0x0700u;   // 0x00080E01
