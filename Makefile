@@ -357,6 +357,14 @@ test: $(TESTS)
 fixtures:
 	bash tools/fetch_test_firmware.sh tests/fixtures/phoenix
 
+# Item #52: unified install / audit / upgrade / uninstall / rollback toolkit.
+# Fully offline: a temporary fake root plus mocked kmutil/codesign/csrutil/
+# diskutil/ocvalidate/launchctl/plutil, including mid-install rollback faults.
+.PHONY: test-installer
+test-installer:
+	bash -n tools/nullarc-ctl.sh
+	python3 -B tests/test_nullarc_installer.py -v
+
 R3_PREBOOT_PCI_OUT ?= $(TEST_BIN_DIR)/r3-preboot-pci
 
 .PHONY: test-build34-r3-preboot-pci
