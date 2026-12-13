@@ -194,6 +194,10 @@ struct phx_os_sim_config {
     int  log_to_stderr;        // 1: also print log lines
     uint64_t mmio_dwords;      // FakeMMIO size in dwords (default 64 Ki = 256 KiB)
     uint64_t efi_map_count;    // descriptors injected as the boot-args map (0 = unavailable)
+    // 1: PHX_OS_MEM_SYS_PAGES pages report non-contiguous physical addresses (page i is spread by an extra i*4 KiB
+    // stride), so a test can prove a scatter-gather mapper resolves each page through phx_os_mem_info instead of
+    // assuming a contiguous run. 0 keeps the historical contiguous model.
+    int      sys_page_scatter;
 };
 void phx_os_sim_configure(phx_os_ctx *ctx, const struct phx_os_sim_config *cfg);
 void phx_os_sim_mmio_hook(phx_os_ctx *ctx, uint32_t reg, uint32_t (*read)(void *), void (*write)(void *, uint32_t), void *user);

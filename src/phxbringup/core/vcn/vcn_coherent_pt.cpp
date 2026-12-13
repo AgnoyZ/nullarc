@@ -11,12 +11,16 @@ namespace vcn {
 namespace {
 constexpr uint64_t kVaMask = (1ull << 48) - 1;
 
+// A span's geometry is valid independent of its backing. The backing-specific checks (mem has a valid per-page
+// physical address; a contiguous phys is non-zero) run in build(), where the os context is available.
 bool spanOk(const CoherentPageTable::Span &s) {
     if (!s.bytes || (s.va & (CoherentPageTable::kPageBytes - 1)) ||
-        (s.phys & (CoherentPageTable::kPageBytes - 1)) || (s.bytes & (CoherentPageTable::kPageBytes - 1)))
+        (s.bytes & (CoherentPageTable::kPageBytes - 1)))
         return false;
     if (s.va > kVaMask || s.bytes - 1 > kVaMask - s.va) return false;       // VA inside 48 bits, no wrap
-    return s.phys <= kVaMask && s.bytes - 1 <= kVaMask - s.phys;           // PA inside 48 bits, no wrap
+    if (s.mem) return s.phys == 0;                                          // scatter-gather: phys must be unset
+    if (!s.phys || (s.phys & (CoherentPageTable::kPageBytes - 1))) return false;
+    return s.phys <= kVaMask && s.bytes - 1 <= kVaMask - s.phys;            // PA inside 48 bits, no wrap
 }
 } // namespace
 
@@ -70,10 +74,10 @@ bool CoherentPageTable::ensureTable(uint32_t index) {
 }
 
 // Walks to `va`'s leaf, taking a fresh table out of the budget for every absent directory. The directory entry and
-// its line are flushed before the GPU can ever see it (a stale PDE is the live 6CDF4F65 RC1 failure mode). The leaf's
-// address field is `phys` -- the frame-buffer physical page -- not `va`: the VCN names the buffer by MC address
-// (0x80_0C60_0000) but the walk must resolve to real RAM (0x78_0C60_0000), exactly as PhxUmaPool's encoder writes it.
-Status CoherentPageTable::walkAlloc(uint64_t va, uint64_t phys) {
+// its line are flushed before the GPU can ever see it (a stale PDE is the live 6CDF4F65 RC1 failure mode). The leaf
+// carries `phys` -- the resolved backing physical page -- not `va`, with the caller's PTE policy: kSysPage for a
+// host-RAM page, kLocalRw for the VRAM fence page.
+Status CoherentPageTable::walkAlloc(uint64_t va, uint64_t phys, uint64_t pteFlags) {
     uint64_t *t = tableKva(0);
     if (!t) return Status::NoMemory;
     for (int shift = phx::vm::kTopShift; shift >= 21; shift -= 9) {
@@ -92,7 +96,7 @@ Status CoherentPageTable::walkAlloc(uint64_t va, uint64_t phys) {
         if (!t) return Status::NoMemory;
     }
     uint64_t *leaf = t + ((va >> 12) & 511);
-    *leaf = phx::vm::encode(phys, phx::vm::kLocalRw);   // leaf address field = frame-buffer PA, NOT the MC VA
+    *leaf = (phys & phx::vm::kPtAddrMask) | pteFlags;
     return Status::Ok;
 }
 
@@ -108,13 +112,39 @@ Status CoherentPageTable::build(phx_os_ctx *os, const Span *spans, uint32_t n) {
     rootPhys_ = tablePhys(0);
     if (!rootPhys_) { destroy(); return Status::NoMemory; }
 
+    const uint64_t sysFlags = phx::vm::encodeBits(phx::vm::kSysPage);
+    const uint64_t vramFlags = phx::vm::encodeBits(phx::vm::kLocalRw);
     for (uint32_t i = 0; i < n; i++) {
-        const uint64_t end = spans[i].va + spans[i].bytes;
-        for (uint64_t p = spans[i].va; p < end; p += kPageBytes) {
-            const Status s = walkAlloc(p, spans[i].phys + (p - spans[i].va));
-            if (s != Status::Ok) {
+        const Span &s = spans[i];
+        if (s.mem) {
+            // A system-page span must describe a real allocation of at least `bytes` bytes.
+            struct phx_os_mem_info head;
+            if (phx_os_mem_info(os_, s.mem, 0, &head) != 0 || head.bytes < s.bytes) {
                 destroy();
-                return s;
+                return Status::BadArgument;
+            }
+        }
+        const uint64_t end = s.va + s.bytes;
+        for (uint64_t p = s.va; p < end; p += kPageBytes) {
+            const uint64_t pageOff = p - s.va;
+            uint64_t phys = 0;
+            uint64_t flags = vramFlags;
+            if (s.mem) {
+                struct phx_os_mem_info info;
+                if (phx_os_mem_info(os_, s.mem, pageOff, &info) != 0 || !info.phys ||
+                    (info.phys & (kPageBytes - 1)) || info.phys > kVaMask) {
+                    destroy();
+                    return Status::BadArgument;
+                }
+                phys = info.phys;
+                flags = sysFlags;
+            } else {
+                phys = s.phys + pageOff;
+            }
+            const Status st = walkAlloc(p, phys, flags);
+            if (st != Status::Ok) {
+                destroy();
+                return st;
             }
         }
     }

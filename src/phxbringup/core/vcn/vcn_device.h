@@ -62,11 +62,12 @@ public:
     virtual void logTimeoutDiag(uint32_t seq) { (void)seq; }
 
     // ---- coherent all-MC arena (PHXN_VCN_F_COHERENT_MC) ------------------------------------------------------
-    // Allocates a bounded, physically-contiguous VRAM window and returns its MC base (`fbMcBase + vramOffset`) plus
-    // a Device-unique id > 0. The window is NOT a GPUVM allocation: the client's whole job lives in it at MC
-    // addresses. Stage 8B (Option A): the packet names a device-assigned MMHUB VMID 8..15 whose kernel-owned page
-    // table maps each arena MC VA to its frame-buffer PA; the fence page is mapped too. MUST NOT SLEEP: the Device
-    // calls it under its own lock. Defaults fail closed so a backend that does not implement the mode refuses it.
+    // Allocates a bounded range from the kernel coherent pool and returns its MC base (`fbMcBase + poolOffset`) plus
+    // a Device-unique id > 0. The range is NOT a GPUVM allocation: the client's whole job lives in it at MC
+    // addresses. The backing is cacheable host RAM (PHX_OS_MEM_SYS_PAGES, Stage 10A), mapped under a device-assigned
+    // MMHUB VMID 8..15 whose kernel-owned page table maps each arena MC VA to its host physical page; the VRAM fence
+    // page is mapped too. MUST NOT SLEEP: the Device calls it under its own lock. Defaults fail closed so a backend
+    // that does not implement the mode refuses it.
     virtual Status arenaAlloc(uint64_t bytes, uint32_t *idOut, uint64_t *mcBaseOut, uint64_t *bytesOut) {
         (void)bytes; (void)idOut; (void)mcBaseOut; (void)bytesOut;
         return Status::Unsupported;
@@ -74,20 +75,22 @@ public:
     // Releases an arena from arenaAlloc(). Pure bookkeeping; MUST NOT SLEEP. Ok for an unknown id.
     virtual Status arenaFree(uint32_t id) { (void)id; return Status::Unsupported; }
     // Copies `bytes` CPU<->arena at `offset`. `toArena` true writes, false reads. Bounds were already checked by
-    // the Device; the backend re-checks. MUST NOT SLEEP (a plain copy plus the HDP drain).
+    // the Device; the backend re-checks. MUST NOT SLEEP (a plain copy between the caller's buffer and cacheable host
+    // RAM, ordered by an mfence -- no BAR0 access and no HDP drain).
     virtual Status arenaCopy(uint32_t id, uint64_t offset, void *buf, uint32_t bytes, bool toArena) {
         (void)id; (void)offset; (void)buf; (void)bytes; (void)toArena;
         return Status::Unsupported;
     }
-    // The bulk form (selector 127): the same copy for a range up to PHXN_VCN_BULK_IO_MAX bytes, with exactly ONE
-    // cache drain for the whole range. Bounds were checked by the Device; MUST NOT SLEEP. The default refuses it
-    // rather than looping arenaCopy(), because a loop would repeat the per-chunk drain this op exists to remove.
+    // The bulk form (selector 127): the same copy for a range up to PHXN_VCN_BULK_IO_MAX bytes. Bounds were checked
+    // by the Device; MUST NOT SLEEP. The default refuses it rather than looping arenaCopy(), because the loop's
+    // per-call overhead is what this op exists to remove.
     virtual Status arenaCopyBulk(uint32_t id, uint64_t offset, void *buf, uint32_t bytes, bool toArena) {
         (void)id; (void)offset; (void)buf; (void)bytes; (void)toArena;
         return Status::Unsupported;
     }
     // The host physical address of the kernel-owned 4-level coherent page table that maps each arena MC VA to its
-    // frame-buffer PA (and the fence page), 4 KiB aligned; 0 when the backend has no coherent mode. It is built once,
+    // backing physical page (host RAM for the arena, frame-buffer PA for the fence page), 4 KiB aligned; 0 when the
+    // backend has no coherent mode. It is built once,
     // off the Device lock, and is stable for the device's life; every coherent context shares it. The Device programs
     // it into the context's MMHUB VMID exactly as it programs a GPUVM Space root.
     virtual uint64_t coherentPtRoot() const { return 0; }
@@ -122,6 +125,9 @@ public:
     uint64_t decodes() const { return __atomic_load_n(&decodes_, __ATOMIC_ACQUIRE); }
     uint64_t errors() const { return __atomic_load_n(&errors_, __ATOMIC_ACQUIRE); }
     uint32_t resets() const { return __atomic_load_n(&resets_, __ATOMIC_ACQUIRE); }
+    // Diagnostic counters: selector 127 bulk copies and selector 126 arena copies that completed successfully.
+    uint64_t bulkOps() const { return __atomic_load_n(&bulkOps_, __ATOMIC_ACQUIRE); }
+    uint64_t arenaOps() const { return __atomic_load_n(&arenaOps_, __ATOMIC_ACQUIRE); }
 
     // ---- selectors 120..124 -----------------------------------------------------------------------------------
     // `handleOut` is the DEVICE handle (1..64); the shell maps it to a per-connection local handle 1..8.
@@ -238,6 +244,8 @@ private:
     volatile uint32_t resets_ = 0;
     volatile uint64_t decodes_ = 0;
     volatile uint64_t errors_ = 0;
+    volatile uint64_t bulkOps_ = 0;    // selector 127 successful copies
+    volatile uint64_t arenaOps_ = 0;   // selector 126 successful copies
     uint64_t fwMc_ = 0;
     uint32_t fwBytes_ = 0;
 

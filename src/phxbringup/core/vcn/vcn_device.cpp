@@ -406,8 +406,9 @@ Status Device::create(uint32_t connId, const phxn_vcn_ctx_in &in, const CtxInfo 
         // The linear-MC mode cannot be isolated and is never offered to a client; the ring is still kernel-owned.
         if (!privileged || !debugAllowed) { if (out) out->status = static_cast<uint32_t>(Status::Unsupported); return Status::Unsupported; }
     }
-    // Coherent all-MC arena mode: the job runs as vmid 0 in a kernel-owned VRAM arena, so there is no client GPUVM
-    // page table to name. The default GPUVM mode keeps its vmid/page-table contract exactly as before.
+    // Coherent all-MC arena mode: the job runs under a device-assigned MMHUB VMID 8..15 in a kernel-owned host-RAM
+    // arena, so there is no client GPUVM page table to name. The default GPUVM mode keeps its vmid/page-table
+    // contract exactly as before.
     const bool coherent = (in.flags & PHXN_VCN_F_COHERENT_MC) != 0;
     // vmid 0 means "assign one": the shell no longer has a GCVM VmidLender identity for a VCN-only client, so
     // the Device hands the context a dedicated MMHUB VMID. An explicit 8..15 stays accepted for tests/root.
@@ -583,7 +584,10 @@ Status Device::arenaIo(uint32_t connId, uint32_t handle, uint64_t offset, void *
         return Status::BadArgument;
     }
     const Status r = backend_->arenaCopy(c->arenaId, offset, buf, bytes, toArena);
-    if (r == Status::Ok && doneOut) *doneOut = bytes;
+    if (r == Status::Ok) {
+        __atomic_add_fetch(&arenaOps_, 1, __ATOMIC_RELAXED);
+        if (doneOut) *doneOut = bytes;
+    }
     phx_os_mutex_unlock(lock_);
     return r;
 }
@@ -607,7 +611,10 @@ Status Device::arenaBulk(uint32_t connId, uint32_t handle, uint64_t offset, void
         return Status::BadArgument;
     }
     const Status r = backend_->arenaCopyBulk(c->arenaId, offset, buf, bytes, toArena);
-    if (r == Status::Ok && copiedOut) *copiedOut = bytes;
+    if (r == Status::Ok) {
+        __atomic_add_fetch(&bulkOps_, 1, __ATOMIC_RELAXED);
+        if (copiedOut) *copiedOut = bytes;
+    }
     phx_os_mutex_unlock(lock_);
     return r;
 }

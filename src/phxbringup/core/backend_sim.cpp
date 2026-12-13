@@ -216,7 +216,7 @@ extern "C" phx_os_ctx *phx_os_ctx_create(const struct phx_os_pci_info *info) {
     if (!c) return nullptr;
     phx_os_pci_info zero{}; c->info = info ? *info : zero;
     c->cfg.dirty_cache = 0; c->cfg.strict_lock_order = 1; c->cfg.log_to_stderr = 0;
-    c->cfg.mmio_dwords = 64u << 10; c->cfg.efi_map_count = 0;
+    c->cfg.mmio_dwords = 64u << 10; c->cfg.efi_map_count = 0; c->cfg.sys_page_scatter = 0;
     c->mmio_dwords = c->cfg.mmio_dwords;
     c->mmio = (uint32_t *)calloc(c->mmio_dwords, sizeof(uint32_t));
     c->hooks = (Hook *)calloc(c->mmio_dwords, sizeof(Hook));
@@ -249,6 +249,7 @@ extern "C" void phx_os_sim_configure(phx_os_ctx *c, const struct phx_os_sim_conf
     struct phx_os_sim_config m = c->cfg;
     if (cfg->mmio_dwords) m.mmio_dwords = cfg->mmio_dwords;
     m.efi_map_count = cfg->efi_map_count;
+    m.sys_page_scatter = cfg->sys_page_scatter;
     m.dirty_cache = cfg->dirty_cache; m.strict_lock_order = cfg->strict_lock_order; m.log_to_stderr = cfg->log_to_stderr;
     c->cfg = m;
     // The FakeMMIO is sized at ctx_create; a configure() that names a larger BAR5 (the kext's is 16 MiB of dwords,
@@ -389,7 +390,10 @@ extern "C" int phx_os_mem_alloc(phx_os_ctx *c, int kind, uint64_t bytes, uint64_
     if (kind != PHX_OS_MEM_SYS_PAGES && kind != PHX_OS_MEM_CONTIG) return 1;
     if (kind == PHX_OS_MEM_CONTIG && (bytes > PHX_OS_CONTIG_MAX_BYTES || align < PHX_OS_PAGE_BYTES || (align & (align - 1)))) return 1;
     pthread_mutex_lock(&c->ctx_lock);
-    if (c->fail_alloc_after) { c->fail_alloc_after--; pthread_mutex_unlock(&c->ctx_lock); return 1; }
+    if (c->fail_alloc_after) {
+        c->fail_alloc_after--;
+        if (c->fail_alloc_after == 0) { pthread_mutex_unlock(&c->ctx_lock); return 1; }   // the Nth alloc from now
+    }
     pthread_mutex_unlock(&c->ctx_lock);
     const uint64_t a = align ? align : PHX_OS_PAGE_BYTES;
     void *p = aligned_alloc(a, (bytes + a - 1) & ~(a - 1));
@@ -434,12 +438,19 @@ extern "C" void phx_os_mem_free(phx_os_ctx *c, phx_os_mem *m) {
 }
 
 extern "C" int phx_os_mem_info(phx_os_ctx *c, const phx_os_mem *m, uint64_t offset, struct phx_os_mem_info *out) {
-    (void)c;
     if (!m || m->magic != kMemMagic || offset >= m->bytes) return 1;
     if (out) {
         out->bytes = m->bytes; out->kind = m->kind; out->kva = m->kva;
         const uint64_t off = offset & ~(PHX_OS_PAGE_BYTES - 1);
-        out->phys = m->imported ? (kPhysBase + ((m->user_va + off) & 0xFFFFFFFFFFFFF000ull)) : (m->phys + off);
+        if (m->imported) {
+            out->phys = kPhysBase + ((m->user_va + off) & 0xFFFFFFFFFFFFF000ull);
+        } else if (c && c->cfg.sys_page_scatter && m->kind == PHX_OS_MEM_SYS_PAGES) {
+            // Scatter-gather model: page i sits one extra page above a contiguous run, so consecutive pages are not
+            // adjacent. A mapper that assumes contiguity produces the wrong PTE and the test catches it.
+            out->phys = m->phys + off + (off / PHX_OS_PAGE_BYTES) * PHX_OS_PAGE_BYTES;
+        } else {
+            out->phys = m->phys + off;
+        }
     }
     return 0;
 }
