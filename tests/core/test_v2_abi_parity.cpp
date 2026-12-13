@@ -55,7 +55,7 @@ static_assert(PHXN_SEL_DBG_SMU == 100 && PHXN_SEL_DBG_PSP_RING == 101 && PHXN_SE
               PHXN_SEL_DBG_ADOPTQ == 112 && PHXN_SEL_DBG_CLAIM == 113 && PHXN_SEL_DBG_FAULT == 114,
               "debug selectors 100..114");
 static_assert(PHXN_ABI_VERSION == 1 && PHXN_ABI_MINOR == 12, "ABI 1.12");
-static_assert(kKextBuild == 37, "phx-build 37");
+static_assert(kKextBuild == 36, "phx-build 36");
 static_assert(PHXN_MAX_BOS == 4096 && PHXN_MAX_IBS == 64 && PHXN_MAX_CTX == 64 && PHXN_FENCE_SLOTS == 16,
               "ABI capacity");
 

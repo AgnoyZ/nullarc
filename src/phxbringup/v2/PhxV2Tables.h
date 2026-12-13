@@ -20,9 +20,10 @@ namespace phx {
 namespace v2 {
 
 // ---- identity ------------------------------------------------------------------------------------------------------
-// phx-build / phx-stage are what the live stack's scripts and ioreg checks read. v2 is build 37, stage "V2": a
-// different build number on purpose -- "is this the rewrite or the old driver?" must be answerable from ioreg alone.
-static constexpr uint32_t kKextBuild = 37;
+// phx-build / phx-stage are what the live stack's scripts and ioreg checks read. v2 is stage "V2" and MUST stay
+// build 36: phx_v2_startup.py and phx-m2-rearm admit only builds 34 and 36 (expected_build = 36) and refuse v2
+// identity otherwise ("identity-refused"), leaving GPU acceleration safely unarmed. Do NOT bump this past 36.
+static constexpr uint32_t kKextBuild = 36;
 static constexpr const char *kStage = "V2";
 static constexpr uint32_t kAbiVersion = PHXN_ABI_VERSION;
 static constexpr uint32_t kAbiMinor = PHXN_ABI_MINOR;
