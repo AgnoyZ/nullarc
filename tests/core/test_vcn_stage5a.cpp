@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: MIT
-// test_vcn_stage5a.cpp — Stage 5A source-level invariants for the four offline kernel fixes:
+// test_vcn_stage5a.cpp — Stage 5A/5F source-level invariants for the offline kernel fixes:
 //   1. VcnHw::dpgStop() must force the whole VCPU/LMI teardown without `ok = ok && ...` short-circuiting.
 //   2. VcnHw::powerUp()'s post-boot ringtest must be relative to the live RPTR, never a hardcoded rptr==64 poll.
-//   3. VcnHw::programMmhubVmid() must release ENG0_SEM (0x1A751) with wrRaw (zero readback).
-//   4. VcnHw::initMmhubOnce() must program the full Linux mmhub_v3_0_1_gart_enable register set.
+//   3. VcnHw::programMmhubVmid() must release ENG0_SEM (0x1A751) with wrRaw (zero readback); powerUp() also
+//      releases it once with zero readback before dpgBoot().
+//   4. The MMHUB-global init (initMmhubOnce / mmhubInited_) must be GONE: Stage 5F proved those global register
+//      writes hard-reset the machine on VCN power-up. Only the per-VMID context program and logTimeoutDiag remain.
 // These are text assertions on the shipped shell because VcnHw is nested in the IOKit service and cannot be
 // instantiated in a host test; the numeric register contracts are covered by test_vcn_ring.
 #include <cstdio>
@@ -77,7 +79,8 @@ int main() {
     CHECK(has(up, "vcpu=0x%08x"));              // still logged, before and after the ringtest
     CHECK(has(up, "bootWptr_ = target;"));
     CHECK(!has(up, ", 64u, 1000000u"));         // the stale-rptr false positive
-    CHECK(has(up, "initMmhubOnce()"));          // Fix 4 is wired into the power-up path
+    CHECK(!has(up, "initMmhubOnce"));           // no MMHUB-global init in the power-up path
+    CHECK(has(up, "wrRaw(phx::vcn::kMmhubInvEng0Sem, 0);"));   // Fix 3: zero-readback release before dpgBoot
 
     // Fix 3: ENG0_SEM is acquired by polling and released only with wrRaw (zero readback).
     const std::string prog = bodyOf(src, "PhxBringup::VcnHw::programMmhubVmid");
@@ -86,25 +89,26 @@ int main() {
     CHECK(has(prog, "wrRaw(kMmhubInvEng0Sem, 0)"));
     CHECK(!has(prog, "wr(kMmhubInvEng0Sem"));   // any readback write would re-acquire the semaphore
 
-    // Fix 4: initMmhubOnce programs the complete Linux mmhub_v3_0_1_gart_enable set.
-    const std::string init = bodyOf(src, "PhxBringup::VcnHw::initMmhubOnce");
-    CHECK(!init.empty());
-    static const char *const kRegs[] = {
+    // Fix 4 (Stage 5F): the MMHUB-global init is removed completely. Stage 5F proved that writing these registers
+    // during VCN power-up hard-resets the platform (3/3 with the Stage 5A candidate, 0/3 on the pre-5A baseline).
+    CHECK(!has(src, "initMmhubOnce"));
+    CHECK(!has(src, "mmhubInited_"));
+    CHECK(!has(src, "onSystemSuspend"));
+    static const char *const kGlobalRegs[] = {
         "kMmhubAgpBase",       "kMmhubAgpTop",          "kMmhubAgpBot",         "kMmhubSysAperLow",
         "kMmhubSysAperHigh",   "kMmhubInvEng0RangeLo",  "kMmhubInvEng0RangeHi", "kMmhubIdentAperLowLo",
         "kMmhubIdentAperLowHi", "kMmhubIdentAperHighLo", "kMmhubIdentAperHighHi", "kMmhubIdentAperPhysLo",
         "kMmhubIdentAperPhysHi", "kMmhubMxL1TlbCntl",    "kMmhubL2Cntl",         "kMmhubL2Cntl2",
     };
-    for (const char *reg : kRegs) CHECK(has(init, reg));
-    CHECK(has(init, "wrRaw(kMmhubInvEng0Sem, 0)"));
-    CHECK(has(init, "mmhubInited_"));
-    CHECK(!has(init, "kMmhubInvEng16"));        // never touches the display zero-copy engine
-    // MMHUB survives a normal VCN idle power-down: keep the flag, but still release ENG0_SEM on every powerUp().
-    CHECK(has(init, "if (mmhubInited_) return wrRaw(kMmhubInvEng0Sem, 0);"));
+    for (const char *reg : kGlobalRegs) CHECK(!has(src, reg));   // no global MMHUB register is even named
+    // The per-VMID context program stays: kMmhubCtxCntlValue = 0x01FFFE07 is still written for VMIDs 8..15 only.
+    CHECK(has(prog, "kMmhubCtxCntlValue"));
+    CHECK(!has(prog, "kMmhubInvEng16"));        // never touches the display zero-copy engine
+    // Keep the timeout diagnostics hook (Fix 4 of Stage 5A): defined here and called by Device::wait().
+    CHECK(has(src, "PhxBringup::VcnHw::logTimeoutDiag"));
     const std::string down = bodyOf(src, "PhxBringup::VcnHw::powerDown");
     CHECK(!down.empty());
-    CHECK(!has(down, "mmhubInited_ = false"));
-    CHECK(has(src, "vcnHw_.onSystemSuspend();"));   // only the system suspend path re-arms the full init
+    CHECK(has(down, "smuPower(false)"));        // power-down still always reaches the SMU
 
     // Device::wait() calls logTimeoutDiag before recover(), and the Backend hook exists.
     const std::string dev = readAll(sourcePath("src/phxbringup/core/vcn/vcn_device.cpp"));
