@@ -327,7 +327,9 @@ static constexpr uint32_t kBlSeqs[] = { 0, 0x2f85 - 0x2f19 };
 static constexpr uint32_t kBlMax = 1024;   // the brightness parameter's range
 static IOService *phxBacklightCreate(PhxAMDFB *fb);
 
-static struct sysctl_oid *const kFbOids[] = { &sysctl__debug_phxfb_alias, &sysctl__debug_phxfb_zerocopy,
+static struct sysctl_oid *const kFbOids[] = { &sysctl__debug_phxfb_alias,
+                                              &sysctl__debug_phxfb_10bit,
+                                              &sysctl__debug_phxfb_zerocopy,
                                               &sysctl__debug_phxfb_zc_async,
                                               &sysctl__debug_phxfb_zc_flips, &sysctl__debug_phxfb_zc_faults,
                                               &sysctl__debug_phxfb_zc_fallbacks, &sysctl__debug_phxfb_zc_reuses,
