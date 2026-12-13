@@ -34,6 +34,7 @@ TESTS = $(TEST_BIN_DIR)/test_rdna3_discovery_uma \
         $(TEST_BIN_DIR)/test_surf_export_span \
         $(TEST_BIN_DIR)/test_phx_topology \
         $(TEST_BIN_DIR)/test_phx_dcn_zerocopy \
+        $(TEST_BIN_DIR)/test_phx_10bit_sdr \
         $(TEST_BIN_DIR)/test_phx_zc_async \
         $(TEST_BIN_DIR)/test_phx_zc_async_tsan \
         $(TEST_BIN_DIR)/test_phx_dcn_cursor \
@@ -64,6 +65,12 @@ $(TEST_BIN_DIR)/test_phx_smu_pm: tests/test_phx_smu_pm.cpp src/amd/phx_smu_pm.h 
 
 $(TEST_BIN_DIR)/test_phx_dcn_zerocopy: tests/test_phx_dcn_zerocopy.cpp src/phxaccel/accel/phx_dcn_zerocopy.h | $(TEST_BIN_DIR)
 	$(CXX) $(CXXFLAGS) $< -o $@
+
+$(TEST_BIN_DIR)/test_phx_10bit_sdr: tests/test_phx_10bit_sdr.cpp \
+        src/amd/phx_dcn314_deepcolor.h src/phxaccel/accel/phxfb_10bit.h \
+        src/phxaccel/accel/nvrm-agdc-k5.h src/phxaccel/accel/phx_dcn_zerocopy.h \
+        src/phxaccel/accel/phx_dcn_handoff.h | $(TEST_BIN_DIR)
+	$(CXX) $(CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all -Isrc -Isrc/amd $< -o $@
 
 $(TEST_BIN_DIR)/test_phx_zc_async: tests/test_phx_zc_async.cpp src/phxaccel/accel/phx_zc_async.h src/phxaccel/nvrm_vram_abi.h | $(TEST_BIN_DIR)
 	$(CXX) $(CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all -Isrc $< -o $@

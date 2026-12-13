@@ -80,6 +80,7 @@ struct PanelMode {
     uint32_t backingW = 2560, backingH = 1600;  // PhxFBModeBackingWidth/Height: what WS renders
     uint32_t refreshMilliHz = 60000;
     bool scaled = false;                        // PhxFB publishes only the verified DCN geometry
+    uint16_t bpc = NVK5_BPC_8;                  // Item #47: PhxFB30BitActive selects 10 bpc
 };
 
 // CVT reduced-blanking timing for the panel's mode (PhxFB's IOFBConfig), in nvrm-agdc-k5.h's word layout.
@@ -97,6 +98,9 @@ static void panelMode(PanelMode &pm)
     pm.scaled = fbU32("PhxFBModeScaledVerified", 0) != 0 &&
                 (pm.backingW != w || pm.backingH != h) &&
                 pm.backingW <= 16384 && pm.backingH <= 16384;
+    // Item #47: advertise the depth the framebuffer is actually scanning, never more. HDR is
+    // not claimed by this panel; dynamicRange/colorimetry stay SDR (0x0001) in nvk5_fill_link.
+    pm.bpc = fbU32("PhxFB30BitActive", 0) != 0 ? NVK5_BPC_10 : NVK5_BPC_8;
     // the totals and refresh PhxAMDFB read off the display engine; CVT-RB (48/32/80 horizontal, 3/6/37 vertical) otherwise
     const uint32_t htot = ht > w ? ht : w + 160, vtot = vt > h ? vt : h + 46;
     bzero(pm.t, NVK5_TIMING_WORDS * sizeof(uint32_t));
@@ -139,7 +143,7 @@ IOReturn PhxDeviceControl::vendor_doDeviceAttribute(unsigned int cmd, unsigned l
         uint32_t capType = 0;
         if (caps && in && inSize == sizeof(struct NVAGDCFBExtCap))
             capType = ((const struct NVAGDCFBExtCap *)in)->type;
-        const nvk5_head head = {pm.t, sizeof pm.t, pm.scaled};
+        const nvk5_head head = {pm.t, sizeof pm.t, pm.scaled, pm.bpc};
         int32_t selectedHead;
         const int r = nvk5_answer_heads(cmd, in, inSize, out, outSize ? *outSize : 0,
                                         &head, 1, &why, &selectedHead);

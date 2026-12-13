@@ -69,11 +69,12 @@ enum : u32 {
     kHidpiBackingH = 1800u,
     kHidpiPitchBytes = 2880u * 4u,
     kPixelFormatBgra = 0x42475241u,
+    kPixelFormatL10r = 0x6c313072u,
 };
 
 inline bool isScaledHidpiBacking(u32 width, u32 height, u32 pitch, u32 format) {
-    return format == kPixelFormatBgra && width == kHidpiBackingW && height == kHidpiBackingH &&
-           pitch == kHidpiPitchBytes;
+    return (format == kPixelFormatBgra || format == kPixelFormatL10r) && width == kHidpiBackingW &&
+           height == kHidpiBackingH && pitch == kHidpiPitchBytes;
 }
 
 // A scaled frame declined because the panel is asleep is a deliberate no-op, never a copy fallback.

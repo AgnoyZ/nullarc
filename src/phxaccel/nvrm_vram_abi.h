@@ -36,6 +36,10 @@ struct NVRMVramRequest {
     unsigned long long mappedTotal;
     unsigned int width, height, pitch;
     unsigned long long allocationCookie;
+    /* Item #47: the depth the framebuffer is scanning the aperture with (8 or 10 bits per
+     * component). The CPU-copy fallback must match it: narrow l10r for 8, preserve/expand for 10.
+     * Zero on paths that do not fill it is read as 8 (the origin/main behaviour). */
+    unsigned int       bitsPerComponent;
 };
 
 struct PhxZeroCopyFlipRequest {
