@@ -70,6 +70,22 @@ phx_os_ctx *makeOs() {
     return os;
 }
 
+// Deterministic entropy seam: the registry only requires a source that fills the buffer (and rejects an all-zero
+// draw). A xorshift stream is enough to prove that two "boots" with identical geometry mint unrelated cookies;
+// the fail-closed cases are covered by test_v2_security.cpp.
+static uint64_t g_entropyState = 0x9E3779B97F4A7C15ull;
+bool testEntropy(void *, void *buf, size_t len) {
+    if (!buf || len == 0) return false;
+    uint8_t *p = static_cast<uint8_t *>(buf);
+    for (size_t i = 0; i < len; i++) {
+        uint64_t x = g_entropyState;
+        x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+        g_entropyState = x;
+        p[i] = static_cast<uint8_t>(x >> 24);
+    }
+    return true;
+}
+
 // 64x64 BGRA8, pitch 256 = 64*4, 4 pages.
 mm::SurfaceLayout bgra64(uint32_t plane = 0) {
     mm::SurfaceLayout l{};
@@ -147,7 +163,7 @@ void testExportImport() {
     phx_os_ctx *os = makeOs();
     mm::SurfaceShare sh;
     IdentityUser ids;
-    CHECK(sh.init(os, nullptr, 0x19001002ull, &releaseIdentity, &ids) == Status::Ok);
+    CHECK(sh.init(os, nullptr, 0x19001002ull, &releaseIdentity, &ids, testEntropy, nullptr) == Status::Ok);
 
     FakeSurface surf{0x1111};
     const uint64_t len = bgra64().length;
@@ -243,7 +259,7 @@ void testTwoClients() {
     FakeMap gpu; gpu.os = os;
     mm::SurfaceShare sh;
     IdentityUser ids;
-    CHECK(sh.init(os, nullptr, 0x19001002ull, &releaseIdentity, &ids) == Status::Ok);
+    CHECK(sh.init(os, nullptr, 0x19001002ull, &releaseIdentity, &ids, testEntropy, nullptr) == Status::Ok);
 
     mm::BoTable a, b;
     CHECK(a.init(os, 0xA, nullptr, nullptr, &gpu, 1, mm::Budgets{}, nullptr, &sh) == Status::Ok);
@@ -333,7 +349,7 @@ void testScanoutRef() {
     phx_os_ctx *os = makeOs();
     FakeMap gpu; gpu.os = os;
     mm::SurfaceShare sh;
-    CHECK(sh.init(os, nullptr, 0x19001002ull) == Status::Ok);
+    CHECK(sh.init(os, nullptr, 0x19001002ull, nullptr, nullptr, testEntropy, nullptr) == Status::Ok);
     mm::BoTable a;
     CHECK(a.init(os, 0xA, nullptr, nullptr, &gpu, 1, mm::Budgets{}, nullptr, &sh) == Status::Ok);
 
@@ -366,7 +382,7 @@ void testScanoutRef() {
 void testInvalidate() {
     phx_os_ctx *os = makeOs();
     mm::SurfaceShare sh;
-    CHECK(sh.init(os, nullptr, 0x19001002ull) == Status::Ok);
+    CHECK(sh.init(os, nullptr, 0x19001002ull, nullptr, nullptr, testEntropy, nullptr) == Status::Ok);
     FakeSurface surf{0x6060};
     phx_os_mem *mem = allocMem(os, bgra64().length);
     mm::SharedRef r{}; uint64_t cookie = 0; phx_os_mem *canon = nullptr;
@@ -410,7 +426,7 @@ void testBounds() {
     phx_os_ctx *os = makeOs();
     {
         mm::SurfaceShare sh;
-        CHECK(sh.init(os, nullptr, 0x19001002ull) == Status::Ok);
+        CHECK(sh.init(os, nullptr, 0x19001002ull, nullptr, nullptr, testEntropy, nullptr) == Status::Ok);
         FakeSurface surf{0x7000};
         phx_os_mem *mem = allocMem(os, bgra64().length);
         mm::SharedRef first{}; uint64_t cookie = 0; phx_os_mem *canon = nullptr;
@@ -440,7 +456,7 @@ void testBounds() {
     {
         // entries per device: 64 distinct planes, the 65th is refused
         mm::SurfaceShare sh;
-        CHECK(sh.init(os, nullptr, 0x19001002ull) == Status::Ok);
+        CHECK(sh.init(os, nullptr, 0x19001002ull, nullptr, nullptr, testEntropy, nullptr) == Status::Ok);
         phx_os_mem *mems[mm::kShareMaxEntries + 1];
         mm::SharedRef refs[mm::kShareMaxEntries + 1];
         FakeSurface surfs[mm::kShareMaxEntries + 1];
@@ -477,7 +493,7 @@ void testEntryRefusalLiveVsRevoked() {
     phx_os_ctx *os = makeOs();
     {
         mm::SurfaceShare sh;
-        CHECK(sh.init(os, nullptr, 0x19001003ull) == Status::Ok);
+        CHECK(sh.init(os, nullptr, 0x19001003ull, nullptr, nullptr, testEntropy, nullptr) == Status::Ok);
         phx_os_mem *mems[mm::kShareMaxEntries + 1];
         mm::SharedRef refs[mm::kShareMaxEntries + 1];
         FakeSurface surfs[mm::kShareMaxEntries + 1];
@@ -563,7 +579,7 @@ void testDestroyDrains() {
     IdentityUser ids;
     {
         mm::SurfaceShare sh;
-        CHECK(sh.init(os, nullptr, 0x19001002ull, &releaseIdentity, &ids) == Status::Ok);
+        CHECK(sh.init(os, nullptr, 0x19001002ull, &releaseIdentity, &ids, testEntropy, nullptr) == Status::Ok);
         FakeSurface s1{0x9001}, s2{0x9002};
         phx_os_mem *m1 = allocMem(os, bgra64().length);
         phx_os_mem *m2 = allocMem(os, bgra64().length);
@@ -583,7 +599,7 @@ void testLiveSnapshot() {
     phx_os_ctx *os = makeOs();
     IdentityUser ids;
     mm::SurfaceShare sh;
-    CHECK(sh.init(os, nullptr, 0x19001002ull, &releaseIdentity, &ids) == Status::Ok);
+    CHECK(sh.init(os, nullptr, 0x19001002ull, &releaseIdentity, &ids, testEntropy, nullptr) == Status::Ok);
     FakeSurface s1{0xA001}, s2{0xA002}, s3{0xA001};
     const uint64_t len = bgra64().length;
     mm::SharedRef r1{}, r2{};

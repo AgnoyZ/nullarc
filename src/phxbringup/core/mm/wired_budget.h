@@ -46,6 +46,12 @@ public:
     // says no, in which case nothing is reserved. The bytes are taken first and given back if that passes the cap,
     // so two clients allocating at once cannot both be told yes against a total the other has not added to yet.
     bool charge(uint64_t size) {
+        // The counters are int64: a size above INT64_MAX would become negative after the cast and turn the
+        // reservation (and the later -bytes release) into wrap-around. Refuse it before touching the counters.
+        if (size > static_cast<uint64_t>(INT64_MAX)) {
+            refused(Refusal::Cap, "phx_mem_cap_mb", size);
+            return false;
+        }
         const int capMb = phx::atomic_load_i32(&capMb_);
         const int64_t bytes = static_cast<int64_t>(size);
         const int64_t now = phx::atomic_fetch_add_i64(&bytes_, bytes) + bytes;

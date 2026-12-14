@@ -163,11 +163,15 @@ typedef void (*IdentityReleaseFn)(void *user, void *identity);
 // The registry. One per device, owned by the shell; shared by every client's BoTable.
 class SurfaceShare {
 public:
-    // `deviceId` seeds the cookie check (the shell passes the device's PCI identity or a boot-unique value).
+    // `deviceId` is retained for the shell's identity/telemetry; it is NOT the cookie secret. The secret is a
+    // 64-bit draw from `randomBytes` (the shell passes read_random; tests inject a deterministic seam), so it is
+    // unpredictable across boots and processes rather than derivable from framebuffer geometry. A null or failing
+    // source fails closed (Status::NotReady): no entropy, no registry.
     // `os` and `lock` are not owned. Idempotent for a repeated init on the same object. `releaseIdentity` is
     // called (outside every lock) for each identity the registry still holds when an entry dies.
     Status init(phx_os_ctx *os, phx_os_mutex *lock, uint64_t deviceId,
-                IdentityReleaseFn releaseIdentity = nullptr, void *identityUser = nullptr);
+                IdentityReleaseFn releaseIdentity = nullptr, void *identityUser = nullptr,
+                phx_random_bytes_fn randomBytes = nullptr, void *randomUser = nullptr);
     void   destroy();                      // frees every backing and identity a holder left behind (service stop)
 
     // Export a plane the SHELL has already authorized for `exporterPid` (IOSurfaceRoot lookup under that task).
@@ -256,7 +260,7 @@ private:
     phx_os_mutex *lock_ = nullptr;
     bool         ownsLock_ = false;
     uint64_t     epoch_ = 0;
-    uint32_t     secret32_ = 0;
+    uint64_t     secret64_ = 0;         // CSPRNG-drawn cookie key (never the geometry-derived deviceId)
     uint32_t     usedCount_ = 0;
     IdentityReleaseFn identRelease_ = nullptr;
     void        *identUser_ = nullptr;

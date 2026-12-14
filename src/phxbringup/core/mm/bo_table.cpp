@@ -13,6 +13,7 @@
 // the live code called owner->; they take their own locks in the DAG's order. No blocking os call under lock_:
 // memory is allocated before the table is locked, freed after it is unlocked (the dance doBoFree() did by hand).
 #include "phx_mm.h"
+#include "../PhxSecurityLimits.h"
 #include "mm/wired_budget.h"
 #include "mm/uma_pool.h"
 
@@ -30,7 +31,6 @@ inline bool vaCanonical(uint64_t va) {
     const uint64_t top = va >> 47;
     return top == 0 || top == 0x1FFFF;
 }
-inline uint64_t alignUp4k(uint64_t v) { return (v + 4095) & ~4095ull; }
 inline void zeroBytes(volatile uint8_t *p, uint64_t n) { for (uint64_t i = 0; i < n; i++) p[i] = 0; }   // bzero
 inline uint64_t min64(uint64_t a, uint64_t b) { return a < b ? a : b; }
 } // namespace
@@ -91,7 +91,9 @@ Bo *BoTable::lookupUserspace(uint32_t userspaceHandle) {
 Status BoTable::create(const BoCreateIn &in, BoHandle *out, uint64_t *outSize, uint32_t *outDomain, uint32_t *outBits) {
     uint64_t size = in.boSize;
     if (size == 0) return Status::BadArgument;
-    size = alignUp4k(size);
+    // (size + 4095) & ~4095 wrapped to 0 for a near-UINT64_MAX request, which then reached the allocator and the
+    // quota as a zero-byte BO. roundUpPage rejects zero and any rounding that would wrap.
+    if (!phx::roundUpPage(size, &size)) return Status::BadArgument;
     uint64_t align = in.alignment;
     if (align && ((align & (align - 1)) || align > (2ull << 20))) return Status::BadArgument;
     if (align < 4096) align = 4096;
@@ -136,9 +138,9 @@ Status BoTable::create(const BoCreateIn &in, BoHandle *out, uint64_t *outSize, u
     uint64_t poolCap;                 // the cap the chosen pool is settled against after the allocation
     uint64_t effectiveGttCap = budgets_.gttCap;
     if (d & kDomainVram) {
-        if (visUsed_ + size <= budgets_.visTotal) {
+        if (phx::quotaAllows(visUsed_, size, budgets_.visTotal)) {
             domain = 4; bits = kPlacedCpuMappable | kPlacedZeroed; pool = &visUsed_; poolCap = budgets_.visTotal;
-        } else if (wantsHiUma && hiUsed_ + size <= budgets_.hiTotal) {
+        } else if (wantsHiUma && phx::quotaAllows(hiUsed_, size, budgets_.hiTotal)) {
             domain = 4; bits = kPlacedHiPool | kPlacedZeroed; pool = &hiUsed_; poolCap = budgets_.hiTotal;
         } else {
             if (budget_) budget_->refused(wantsHiUma ? Refusal::Hi : Refusal::Vis,
@@ -151,7 +153,7 @@ Status BoTable::create(const BoCreateIn &in, BoHandle *out, uint64_t *outSize, u
         uint64_t umaHiTotal = 0, umaHiFree = 0;
         int umaMode = 0;
         if (uma_ && uma_->queryHiPool(&umaHiTotal, &umaHiFree, &umaMode) && umaMode >= 2) effectiveGttCap = budgets_.umaFullGttCap;
-        if (size > budgets_.gttMaxBo || gttUsed_ + size > effectiveGttCap) {
+        if (size > budgets_.gttMaxBo || !phx::quotaAllows(gttUsed_, size, effectiveGttCap)) {
             if (budget_) budget_->refused(Refusal::Gtt, "GTT", size);
             putFreeSlotLocked(h);
             unlock();
@@ -189,7 +191,7 @@ Status BoTable::create(const BoCreateIn &in, BoHandle *out, uint64_t *outSize, u
     }
     zeroBytes(static_cast<volatile uint8_t *>(info.kva), size);
     lock();
-    if (*pool + size > poolCap) {
+    if (!phx::quotaAllows(*pool, size, poolCap)) {
         unlock();
         phx_os_mem_free(os_, mem);
         if (budget_) budget_->uncharge(size);
@@ -211,7 +213,7 @@ Status BoTable::create(const BoCreateIn &in, BoHandle *out, uint64_t *outSize, u
 Status BoTable::importHost(uint64_t userVa, uint64_t bytes, void *task, BoHandle *out) {
     if (!userVa || !bytes || (userVa & 4095) || (bytes & 4095) || !task) return Status::BadArgument;
     lock();
-    if (bytes > budgets_.hostMaxBo || hostUsed_ + bytes > budgets_.hostCap) {
+    if (bytes > budgets_.hostMaxBo || !phx::quotaAllows(hostUsed_, bytes, budgets_.hostCap)) {
         if (budget_) budget_->refused(Refusal::Host, "host import", bytes);
         unlock();
         return Status::NoMemory;
@@ -473,8 +475,8 @@ Status BoTable::map(uint32_t userspaceHandle, uint64_t vaCanon, uint64_t off, ui
     if (!vaCanonical(vaCanon)) { unlock(); return Status::BadArgument; }
     const uint64_t va = vaCanon & kVaMask;
     if (((vaCanon | off | size) & 4095) || size == 0) { unlock(); return Status::BadArgument; }
-    if (va < 0x10000 || va + size > (1ull << 48)) { unlock(); return Status::BadArgument; }
-    if (off + size > b->size) { unlock(); return Status::BadArgument; }
+    if (va < 0x10000 || !phx::rangeWithin(va, size, (1ull << 48))) { unlock(); return Status::BadArgument; }
+    if (!phx::rangeWithin(off, size, b->size)) { unlock(); return Status::BadArgument; }
 
     if (op == kVaOpMap) {
         // RC3, the core-side guarantee: a MAP with a GPU that is not ready cannot be recorded. The record is what
@@ -490,7 +492,7 @@ Status BoTable::map(uint32_t userspaceHandle, uint64_t vaCanon, uint64_t off, ui
                 if (freei < 0) freei = static_cast<int>(i);
                 continue;
             }
-            if (va < maps_[i].va + maps_[i].size && maps_[i].va < va + size) { unlock(); return Status::BadArgument; }
+            if (phx::rangesOverlap(va, size, maps_[i].va, maps_[i].size)) { unlock(); return Status::BadArgument; }
         }
         if (freei < 0) {
             if (budget_) budget_->refused(Refusal::Maps, "GPU map slot", size);
@@ -531,12 +533,13 @@ Status BoTable::map(uint32_t userspaceHandle, uint64_t vaCanon, uint64_t off, ui
 
 bool BoTable::ibCovered(uint64_t vaCanon, uint64_t bytes) const {
     uint64_t cur = vaCanon & kVaMask;
-    const uint64_t end = cur + bytes;
+    uint64_t end = 0;
+    if (phx::addOverflow(cur, bytes, &end)) return false;
     while (cur < end) {
         bool ok = false;
         for (uint32_t i = 0; i < kMaxMaps; i++) {
             const Map &mp = maps_[i];
-            if (mp.used && (mp.flags & kVmPageExecutable) && cur >= mp.va && cur < mp.va + mp.size) {
+            if (mp.used && (mp.flags & kVmPageExecutable) && cur >= mp.va && cur - mp.va < mp.size) {
                 // CP instruction fetch from the high UMA carve-out faults on Phoenix (live 2026-11-28): refuse it
                 const Bo *mapped = lookupUserspace(mp.bo.slot());
                 if (mapped && mapped->backing == Backing::Uma) return false;
