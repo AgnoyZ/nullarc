@@ -34,6 +34,7 @@ TESTS = $(TEST_BIN_DIR)/test_rdna3_discovery_uma \
         $(TEST_BIN_DIR)/test_surf_export_span \
         $(TEST_BIN_DIR)/test_phx_topology \
         $(TEST_BIN_DIR)/test_phx_dcn_zerocopy \
+        $(TEST_BIN_DIR)/test_phx_10bit_sdr \
         $(TEST_BIN_DIR)/test_phx_zc_async \
         $(TEST_BIN_DIR)/test_phx_zc_async_tsan \
         $(TEST_BIN_DIR)/test_phx_dcn_cursor \
@@ -64,6 +65,12 @@ $(TEST_BIN_DIR)/test_phx_smu_pm: tests/test_phx_smu_pm.cpp src/amd/phx_smu_pm.h 
 
 $(TEST_BIN_DIR)/test_phx_dcn_zerocopy: tests/test_phx_dcn_zerocopy.cpp src/phxaccel/accel/phx_dcn_zerocopy.h | $(TEST_BIN_DIR)
 	$(CXX) $(CXXFLAGS) $< -o $@
+
+$(TEST_BIN_DIR)/test_phx_10bit_sdr: tests/test_phx_10bit_sdr.cpp \
+        src/amd/phx_dcn314_deepcolor.h src/phxaccel/accel/phxfb_10bit.h \
+        src/phxaccel/accel/nvrm-agdc-k5.h src/phxaccel/accel/phx_dcn_zerocopy.h \
+        src/phxaccel/accel/phx_dcn_handoff.h | $(TEST_BIN_DIR)
+	$(CXX) $(CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all -Isrc -Isrc/amd $< -o $@
 
 $(TEST_BIN_DIR)/test_phx_zc_async: tests/test_phx_zc_async.cpp src/phxaccel/accel/phx_zc_async.h src/phxaccel/nvrm_vram_abi.h | $(TEST_BIN_DIR)
 	$(CXX) $(CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all -Isrc $< -o $@
@@ -346,6 +353,7 @@ test: $(TESTS)
 	python3 -B tests/test_build34_exact_bootstrap_launcher.py
 	python3 -B tests/test_build34_exact_bootstrap_once.py
 	python3 -B tests/test_phx_vcndecode_tool.py
+	python3 -B tests/test_phxfb_sysctl_registration.py
 	python3 -B tests/test_build34_vcn_uma_power_trial.py
 	@echo "=== Running RDNA 3 Driver Unit Tests ==="
 	@for t in $(TESTS); do \
@@ -861,3 +869,13 @@ build-build34-map-candidate:
 	python3 -B tests/test_phx_vcn40_tool.py
 	python3 -B tests/test_upstream34_vcn_power.py
 	python3 -B tests/test_build34_vcn_power_trial.py
+
+# Local AI safety wrapper: offline interlock/report tests, no GPU dependency.
+.PHONY: test-ai
+test-ai:
+	python3 -B -m unittest discover -s tests/ai -p 'test_*.py' -v
+
+# Live 780M device audit and runtime Wave32 proof (requires the Build34 stack).
+.PHONY: audit-ai
+audit-ai:
+	tools/ai/nullarc-ai.sh audit
