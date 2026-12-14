@@ -9,7 +9,10 @@ from test_build34_exact_ownership import method
 DRIVER = "src/phxbringup/PhxBringup.cpp"
 DRIVER_SHA256 = "81f45aa2e8166bc6ebed4106129bebebfd70f9b4bbea6dbe389be46263e3c699"
 ABI = "src/phxbringup/PhxNativeABI.h"
-ABI_SHA256 = "cb37e93dcab4faf8c9e672ad04793f2e363ae1e815c9913251cebcff5cd42c90"
+# Selector 23 (PHXN_SEL_SURF_SHARE) was reserved additively in 51c48c2; ABI 1.12 itself is unchanged. This stage
+# hashes the ABI but never parses it, so the pin moves with that additive block. The e754 hardening comment on
+# phxn_surf_share.reserved[4] (refusal-only counts, still 96 B) is the same kind of comment-only move.
+ABI_SHA256 = "c4dd93ed161a31a14c7d9b0477a7398a54fc992410868086737840dd35bd09a7"
 
 
 def stage(driver, abi):

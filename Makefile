@@ -34,6 +34,8 @@ TESTS = $(TEST_BIN_DIR)/test_rdna3_discovery_uma \
         $(TEST_BIN_DIR)/test_surf_export_span \
         $(TEST_BIN_DIR)/test_phx_topology \
         $(TEST_BIN_DIR)/test_phx_dcn_zerocopy \
+        $(TEST_BIN_DIR)/test_phx_dcn_home \
+        $(TEST_BIN_DIR)/test_phx_dcn_handoff \
         $(TEST_BIN_DIR)/test_phx_10bit_sdr \
         $(TEST_BIN_DIR)/test_phx_zc_async \
         $(TEST_BIN_DIR)/test_phx_zc_async_tsan \
@@ -65,6 +67,12 @@ $(TEST_BIN_DIR)/test_phx_smu_pm: tests/test_phx_smu_pm.cpp src/amd/phx_smu_pm.h 
 
 $(TEST_BIN_DIR)/test_phx_dcn_zerocopy: tests/test_phx_dcn_zerocopy.cpp src/phxaccel/accel/phx_dcn_zerocopy.h | $(TEST_BIN_DIR)
 	$(CXX) $(CXXFLAGS) $< -o $@
+
+$(TEST_BIN_DIR)/test_phx_dcn_handoff: tests/test_phx_dcn_handoff.cpp src/phxaccel/accel/phx_dcn_handoff.h src/phxaccel/accel/phx_dcn_zerocopy.h | $(TEST_BIN_DIR)
+	$(CXX) $(CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all $< -o $@
+
+$(TEST_BIN_DIR)/test_phx_dcn_home: tests/test_phx_dcn_home.cpp src/phxaccel/accel/phx_dcn_home.h src/phxaccel/accel/phx_dcn_zerocopy.h src/phxaccel/accel/phx_iop_copy.h | $(TEST_BIN_DIR)
+	$(CXX) $(CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all $< -o $@
 
 $(TEST_BIN_DIR)/test_phx_10bit_sdr: tests/test_phx_10bit_sdr.cpp \
         src/amd/phx_dcn314_deepcolor.h src/phxaccel/accel/phxfb_10bit.h \
@@ -138,6 +146,57 @@ build/vcnboot: tools/phxctl/vcnboot.cpp src/amd/phx_vcn40.h src/amd/rdna3_vcn_fi
 build/vcndecode: tools/phxctl/vcndecode.cpp src/vcn/phx_vcn_vram_device.cpp src/vcn/phx_vcn_vram_device.h src/vcn/phx_video_decoder.cpp src/vcn/phx_video_decoder.h src/vcn/phx_h264_decoder.cpp src/vcn/phx_h264_decoder.h src/vcn/phx_h264_vcn.cpp src/vcn/phx_h264_vcn.h src/vcn/phx_h264_parser.cpp src/vcn/phx_h264_parser.h src/vcn/phx_hevc_decoder.cpp src/vcn/phx_hevc_decoder.h src/vcn/phx_hevc_vcn.cpp src/vcn/phx_hevc_vcn.h src/vcn/phx_hevc_parser.cpp src/vcn/phx_hevc_parser.h src/vcn/phx_vcn_session.cpp src/vcn/phx_vcn_session.h src/vcn/phx_vcn_ring_transport.cpp src/vcn/phx_vcn_ring_transport.h src/vcn/phx_bitstream.h src/phxbringup/PhxVcnQueue.h src/amd/phx_vcn40.h src/amd/phx_vcn_msg.h
 	mkdir -p build
 	$(CXX) $(CXXFLAGS) $(INCLUDES) tools/phxctl/vcndecode.cpp src/vcn/phx_vcn_vram_device.cpp src/vcn/phx_video_decoder.cpp src/vcn/phx_h264_decoder.cpp src/vcn/phx_h264_vcn.cpp src/vcn/phx_h264_parser.cpp src/vcn/phx_hevc_decoder.cpp src/vcn/phx_hevc_vcn.cpp src/vcn/phx_hevc_parser.cpp src/vcn/phx_vcn_session.cpp src/vcn/phx_vcn_ring_transport.cpp -framework IOKit -framework CoreFoundation -o $@
+
+# Phase 1 selector-23 acceptance workload: ObjC++/Metal + the production selector-23 C client. Its GPU/driver path
+# is opt-in (`--live`); `make test-surface-accept` and tests/test_phx_surface_accept.py only run `--self-check`
+# (pure logic + a CPU-fixture two-process Mach-port/IOSurface plumbing run), which needs no GPU and no kext.
+build/phx_surface_accept: tools/phx_surface_accept.mm tools/phx_publish_evidence.h tools/phx_warmup.h src/uapi/phx_surf_share_c.cpp src/uapi/phx_surf_share_client.cpp \
+        src/uapi/phx_surf_share_c.h src/uapi/phx_surf_share_client.h src/uapi/phx_surf_span.h src/phxbringup/PhxNativeABI.h
+	mkdir -p build
+	$(CXX) -std=c++17 -O2 $(INCLUDES) -c src/uapi/phx_surf_share_c.cpp -o build/phx_ss_c.o
+	$(CXX) -std=c++17 -O2 $(INCLUDES) -c src/uapi/phx_surf_share_client.cpp -o build/phx_ss_client.o
+	$(CXX) -std=c++17 -O2 -Wall -Wextra -Wno-deprecated-declarations -fobjc-arc $(INCLUDES) \
+	    -c tools/phx_surface_accept.mm -o build/phx_surface_accept.o
+	$(CXX) -framework Metal -framework Foundation -framework IOSurface -framework IOKit -framework CoreFoundation \
+	    build/phx_surface_accept.o build/phx_ss_c.o build/phx_ss_client.o -o $@
+	codesign --force --sign - $@
+
+build/phx_publish_verdict: tools/phx_publish_verdict.cpp tools/phx_publish_evidence.h
+	mkdir -p build
+	$(CXX) -std=c++17 -O2 -Wall -Wextra -o $@ tools/phx_publish_verdict.cpp
+
+build/phx_evidence_test: tools/phx_evidence_test.cpp tools/phx_publish_evidence.h tools/phx_warmup.h
+	mkdir -p build
+	$(CXX) -std=c++17 -O2 -Wall -Wextra -o $@ tools/phx_evidence_test.cpp
+
+build/phx_roi_pattern: tools/phx_roi_pattern.mm
+	mkdir -p build
+	$(CXX) -std=c++17 -O2 -Wall -Wextra -fobjc-arc -framework Foundation -framework ImageIO -framework CoreGraphics \
+	    -o $@ tools/phx_roi_pattern.mm
+
+.PHONY: test-publish-evidence
+test-publish-evidence: build/phx_evidence_test build/phx_publish_verdict build/phx_roi_pattern
+	./build/phx_evidence_test
+	./build/phx_publish_verdict --help >/dev/null
+
+.PHONY: test-surface-accept
+test-surface-accept: build/phx_surface_accept
+	./build/phx_surface_accept --self-check
+	python3 -B tests/test_phx_surface_accept.py
+
+# The real-hardware two-phase producer: one PID/device/queue, gate-0 old texture retained, external gate-open
+# handshake, gate-1 new texture with two generations. `--live` is opt-in and needs a GPU + the live gate; the
+# default target and `make test-two-phase-producer` run only `--self-check` (pure CPU orchestration logic).
+build/phx_two_phase_producer: tools/phx_two_phase_producer.mm
+	mkdir -p build
+	$(CXX) -std=c++17 -O2 -Wall -Wextra -fobjc-arc \
+	    -framework Metal -framework Foundation -framework IOSurface -framework IOKit -framework CoreFoundation \
+	    $< -o $@
+	codesign --force --sign - $@
+
+.PHONY: test-two-phase-producer
+test-two-phase-producer: build/phx_two_phase_producer
+	./build/phx_two_phase_producer --self-check
 
 $(TEST_BIN_DIR)/test_rdna3_ip_dcn: src/amd/rdna3_ip_blocks.cpp src/amd/rdna3_dcn314_scanout.cpp src/amd/rdna3_rebar_uma.cpp tests/test_rdna3_ip_dcn.cpp | $(TEST_BIN_DIR)
 	$(CXX) $(CXXFLAGS) $(INCLUDES) $^ -o $@
@@ -226,7 +285,6 @@ $(TEST_BIN_DIR)/test_phx_surf_provider: tests/test_phx_surf_provider.cpp tests/f
 	    $(TEST_BIN_DIR)/nvmtl_surf_share_provider.o \
 	    $(TEST_BIN_DIR)/phx_surf_share_c_real.o \
 	    src/uapi/phx_surf_share_client.cpp -framework IOKit -framework CoreFoundation -o $@
-
 $(TEST_BIN_DIR)/test_mesa_nominate: tests/test_mesa_nominate.cpp src/nmplugin/ac_darwin_nominate.h | $(TEST_BIN_DIR)
 	$(CXX) $(CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all $< -o $@
 
@@ -290,7 +348,7 @@ test-build34-bo-handle-dup-before:
 test-build34-bo-handle-dup-patch:
 	python3 -B tests/test_build34_bo_handle_dup_patch.py
 
-test: $(TESTS)
+test: $(TESTS) build/phx_surface_accept
 	python3 -B tests/test_release_pci_matches.py
 	python3 -B tests/test_render_surface_clear.py
 	python3 -B tests/test_nmplugin_render_pass_integrity.py
@@ -325,6 +383,8 @@ test: $(TESTS)
 	CXX="$(CXX)" python3 -B tests/test_build34_dcn_render_map.py
 	CXX="$(CXX)" python3 -B tests/test_build34_dcn_exact_writer.py
 	python3 -B tests/test_build34_dcn_render_write.py
+	python3 -B tests/test_mesa_nominate_patch.py
+	python3 -B tests/test_surface_span_and_noexec.py
 	python3 -B tests/test_build34_dcn_radv_binding.py
 	python3 -B tests/test_build34_present_copy_host.py
 	python3 -B tests/test_build34_map_observation.py
@@ -339,6 +399,10 @@ test: $(TESTS)
 	python3 -B tests/test_bringup_failures.py
 	python3 -B tests/test_phxctl_cli.py
 	python3 -B tests/test_phxctl_mesboot_idle.py
+	python3 -B tests/test_phx_v2_startup.py
+	python3 -B tests/test_v2_startup_stage.py
+	python3 -B tests/test_v2_startup_cutover.py
+	python3 -B tests/test_phx_power_tune.py
 	python3 -B tests/test_phxcppc.py
 	python3 -B tests/test_install_safety.py
 	python3 -B tests/test_phxgpu_restore.py
@@ -353,14 +417,25 @@ test: $(TESTS)
 	python3 -B tests/test_build34_exact_bootstrap_launcher.py
 	python3 -B tests/test_build34_exact_bootstrap_once.py
 	python3 -B tests/test_phx_vcndecode_tool.py
+	python3 -B tests/test_phx_home_snapshot.py
+	python3 -B tests/test_phx_surface_accept.py
 	python3 -B tests/test_phxfb_sysctl_registration.py
 	python3 -B tests/test_build34_vcn_uma_power_trial.py
+	python3 -B tests/test_phx_frameflow.py
+	python3 -B tests/test_a2_preflight_parse.py
+	python3 -B tests/test_hello_pairing.py
 	@echo "=== Running RDNA 3 Driver Unit Tests ==="
 	@for t in $(TESTS); do \
 		echo "Running $$t..."; \
 		$$t || exit 1; \
 	done
 	@echo "All unit tests passed successfully!"
+
+.PHONY: test-surface-pair
+SURFACE_PAIR_PACKAGE ?= build/surface-pair-fix-a6b1496
+
+test-surface-pair:
+	PHX_TRIAL_PACKAGE="$(abspath $(SURFACE_PAIR_PACKAGE))" python3 -B tests/test_surface_trial_stage.py
 
 fixtures:
 	bash tools/fetch_test_firmware.sh tests/fixtures/phoenix
@@ -592,7 +667,7 @@ $(TEST_BIN_DIR)/test_nmplugin_sampler_key: tests/test_nmplugin_sampler_key.m src
 		-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer \
 		tests/test_nmplugin_sampler_key.m -framework Foundation -o $@
 
-.PHONY: test-nmplugin-sampler-key test-nmplugin-surface-key test-nmplugin-descriptor-mask test-nmplugin-refresh-surface-publish test-nmplugin-metal-capabilities test-nmplugin-packed-yuv422
+.PHONY: test-nmplugin-sampler-key test-nmplugin-surface-key test-nmplugin-surface-epoch test-nmplugin-descriptor-mask test-nmplugin-refresh-surface-publish test-nmplugin-metal-capabilities test-nmplugin-packed-yuv422
 test-nmplugin-sampler-key: $(TEST_BIN_DIR)/test_nmplugin_sampler_key
 	./$(TEST_BIN_DIR)/test_nmplugin_sampler_key
 
@@ -869,6 +944,172 @@ build-build34-map-candidate:
 	python3 -B tests/test_phx_vcn40_tool.py
 	python3 -B tests/test_upstream34_vcn_power.py
 	python3 -B tests/test_build34_vcn_power_trial.py
+
+# ---- phx_core: the NVRM-style core over the phx_os_* contract (gate targets; append-only) --------------------------
+# src/phxbringup/core is pure C++17 with no IOKit outside backend_iokit.cpp. The pinned PhxBringup.cpp is never
+# touched: the core is built and tested beside it. The targets below are offline (no kext is loaded, nothing is
+# installed) and are NOT part of `all` / `test`.
+#
+#   make check-arch         G1: the architecture rules (tools/check_core_arch.py) -- needs KERNEL_SDK for R7 / R8
+#   make test-core          G2: tests/core under ASan + UBSan (leaks: the sim's own counter; LSan is unsupported on macOS)
+#   make test-core-tsan     G3: tests/core/tsan_* under ThreadSanitizer (0 races)
+#   make kext-v2-compile    G4: core/{mm,vm,sched,ip} + backend_iokit under build.sh's kernel flags, linked as a kext;
+#                           imports audited against the LIVE kext's import table (380 symbols) AND against the live
+#                           /System/Library/KernelCollections/BootKernelExtensions.kc export table, frames measured,
+#                           no C++ runtime / STL
+#
+# KERNEL_SDK is the reviewed kernel SDK checkout (the same variable build.sh and the staging tools take).
+
+CORE_DIR       := src/phxbringup/core
+CORE_TEST_DIR  := tests/core
+CORE_BIN_DIR   := build/core
+SDKROOT_PATH   := $(shell xcrun --show-sdk-path 2>/dev/null)
+CORE_LIBCXX    := $(SDKROOT_PATH)/usr/include/c++/v1
+
+# G2 / G3: no RTTI, no exceptions, the sim backend, and the SDK's libc++ headers by -isystem so the core's own
+# -nostdinc++ discipline is not confused with the tests' (the tests are ordinary C++ and may use std::).
+CORE_CXXFLAGS := -std=c++17 -fno-rtti -fno-exceptions -Wall -Wextra -Werror -DPHX_OS_SIM \
+                 -isystem $(CORE_LIBCXX) -I$(CORE_TEST_DIR) -I$(CORE_DIR) -Isrc/phxbringup \
+                 -Isrc/phxbringup/v2
+CORE_SIM       := $(CORE_DIR)/backend_sim.cpp $(wildcard $(CORE_DIR)/mm/*.cpp) \
+                  $(wildcard $(CORE_DIR)/vm/*.cpp) $(wildcard $(CORE_DIR)/sched/*.cpp) \
+                  $(wildcard $(CORE_DIR)/ip/*.cpp) $(wildcard $(CORE_DIR)/vcn/*.cpp)
+
+CORE_UNIT_TESTS := test_os_iface_sim test_bo_table test_uma_pool test_zombie_retire \
+                   test_s4_save_restore test_budgets test_lock_order test_pinned_parity test_gpuvm \
+                   test_submit_golden test_watchdog test_softreset test_ip_lifecycle test_pm_gate \
+                   test_fault_capture test_v2_abi_parity test_smu13_dpm test_smu13_dpm_san \
+                   test_surface_share test_surface_ready test_surface_binding \
+                   test_vcn_abi test_vcn_ring test_vcn_device test_vcn_bounds test_vcn_stage5a test_vcn_arena \
+                   test_vcn_coherent_pt
+CORE_TSAN_TESTS := tsan_bo_churn tsan_uma_churn tsan_sched_vm_churn tsan_fault_churn tsan_pm_gate_churn \
+                   tsan_gpuvm_prepare tsan_vcn_churn
+
+# G6: the pinned driver's doBoCreate / doBoFree / doGemVa, sliced verbatim from the UMA-STAGED source (what the
+# live kext runs, made by tools/build34_uma_stage.py from the pinned file), for test_pinned_parity.
+# The slice is written by tools/check_core_arch.py --write-pinned-slice.
+$(CORE_BIN_DIR)/pinned_slice_body.inc: src/phxbringup/PhxBringup.cpp tools/build34_uma_stage.py \
+                                              tools/check_core_arch.py | $(CORE_BIN_DIR)
+	python3 -B tools/check_core_arch.py --write-pinned-slice $@
+
+# ... and its ring scheduler's queue code for test_submit_golden (the same refusal of a PhxBringup.cpp that is
+# not the pinned file).
+$(CORE_BIN_DIR)/pinned_sched_body.inc: src/phxbringup/PhxBringup.cpp tools/build34_uma_stage.py \
+                                       tools/check_core_arch.py | $(CORE_BIN_DIR)
+	python3 -B tools/check_core_arch.py --slice sched --write-pinned-slice $@
+
+$(CORE_BIN_DIR)/test_submit_golden: tests/core/test_submit_golden.cpp $(CORE_SIM) $(wildcard tests/core/*.h) \
+                                    $(wildcard $(CORE_DIR)/*.h) $(CORE_BIN_DIR)/pinned_sched_body.inc | $(CORE_BIN_DIR)
+	$(CXX) $(CORE_CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all -O1 -g $< $(CORE_SIM) -lpthread -o $@
+
+$(CORE_BIN_DIR)/test_pinned_parity: tests/core/test_pinned_parity.cpp $(CORE_SIM) $(wildcard tests/core/*.h) \
+                                    $(wildcard $(CORE_DIR)/*.h) $(CORE_BIN_DIR)/pinned_slice_body.inc | $(CORE_BIN_DIR)
+	$(CXX) $(CORE_CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all -O1 -g $< $(CORE_SIM) -lpthread -o $@
+
+CORE_TEST_DEPS := $(CORE_SIM) $(wildcard tests/core/*.h) $(wildcard $(CORE_DIR)/*.h) $(wildcard $(CORE_DIR)/mm/*.h) \
+                  $(wildcard $(CORE_DIR)/sched/*.h) $(wildcard $(CORE_DIR)/vcn/*.h) \
+                  $(wildcard src/phxbringup/*.h)
+
+# The strict-aliasing regression (live 6CDF4F65): built at -O2 with the compiler's default -fstrict-aliasing and
+# deliberately WITHOUT the kernel's -fno-strict-aliasing, so a transfer() that stores through `uint32_t *` into
+# SmuMetrics_t constant-folds its uint16_t fields to the zero from `Metrics m{}` and this test fails. It is the same
+# optimizer decision the live -Os kext made; -O2 makes it deterministic on the host toolchain.
+# No sanitizer here, on purpose: ASan/UBSan instrumentation suppresses that TBAA decision (verified: the old
+# type-punning transfer passes under both and fails only clean), and the gate exists to see the optimizer's choice.
+# test_smu13_dpm_san below builds the same source WITH ASan+UBSan for memory-safety coverage.
+$(CORE_BIN_DIR)/test_smu13_dpm: tests/core/test_smu13_dpm.cpp $(CORE_TEST_DEPS) | $(CORE_BIN_DIR)
+	$(CXX) $(CORE_CXXFLAGS) -O2 -fstrict-aliasing -g $< $(CORE_SIM) -lpthread -o $@
+
+$(CORE_BIN_DIR)/test_smu13_dpm_san: tests/core/test_smu13_dpm.cpp $(CORE_TEST_DEPS) | $(CORE_BIN_DIR)
+	$(CXX) $(CORE_CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all -O2 -fstrict-aliasing -g $< $(CORE_SIM) -lpthread -o $@
+
+$(CORE_BIN_DIR)/test_%: tests/core/test_%.cpp $(CORE_TEST_DEPS) | $(CORE_BIN_DIR)
+	$(CXX) $(CORE_CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all -O1 -g $< $(CORE_SIM) -lpthread -o $@
+
+$(CORE_BIN_DIR)/tsan_%: tests/core/tsan_%.cpp $(CORE_TEST_DEPS) | $(CORE_BIN_DIR)
+	$(CXX) $(CORE_CXXFLAGS) -fsanitize=thread -O1 -g $< $(CORE_SIM) -lpthread -o $@
+
+$(CORE_BIN_DIR):
+	mkdir -p $@
+
+.PHONY: check-arch
+check-arch:
+	@test -n "$(KERNEL_SDK)" || (echo "Set KERNEL_SDK to the reviewed SDK checkout"; exit 2)
+	python3 -B tools/check_core_arch.py --kernel-sdk "$(KERNEL_SDK)"
+
+.PHONY: test-core
+test-core: $(addprefix $(CORE_BIN_DIR)/,$(CORE_UNIT_TESTS))
+	@for t in $(CORE_UNIT_TESTS); do ASAN_OPTIONS=detect_leaks=0 $(CORE_BIN_DIR)/$$t || exit 1; done
+	@echo "test-core: OK ($(words $(CORE_UNIT_TESTS)) tests, ASan + UBSan; test_smu13_dpm is the -O2 TBAA gate)"
+
+.PHONY: test-core-tsan
+test-core-tsan: $(addprefix $(CORE_BIN_DIR)/,$(CORE_TSAN_TESTS))
+	@for t in $(CORE_TSAN_TESTS); do $(CORE_BIN_DIR)/$$t || exit 1; done
+	@echo "test-core-tsan: OK ($(words $(CORE_TSAN_TESTS)) tests, ThreadSanitizer, 0 races)"
+
+# G4: build.sh's kernel flags plus the core's frame cap, then a real kext link and the undefined-symbol audit.
+# Every translation unit of core/{backend_iokit,mm,vm,sched,ip}: the pure layers in dependency order, the one
+# backend last. (backend_iokit.cpp is the only file here that includes an OS header.)
+# -fno-strict-aliasing is XNU/Linux kernel build hygiene, defence in depth: the typed table copies in the core are
+# TBAA-clean by construction and the -O2 test_smu13_dpm gate proves it with strict aliasing enabled.
+CORE_KERNEL_SRCS := $(sort $(wildcard $(CORE_DIR)/mm/*.cpp) $(wildcard $(CORE_DIR)/vm/*.cpp) \
+                           $(wildcard $(CORE_DIR)/sched/*.cpp) $(wildcard $(CORE_DIR)/ip/*.cpp) \
+                           $(wildcard $(CORE_DIR)/vcn/*.cpp)) $(CORE_DIR)/backend_iokit.cpp
+CORE_KERNEL_OBJS := $(CORE_KERNEL_SRCS)
+CORE_KEXT_DIR    := build/core-kext
+CORE_KEXT_CXXFLAGS := -arch x86_64 -mmacosx-version-min=11.0 -mkernel -fno-builtin -fno-common -nostdinc \
+    -I$(KERNEL_SDK)/Headers -I$(CORE_DIR) -DKERNEL -DKERNEL_PRIVATE -DDRIVER_PRIVATE -DAPPLE -DNeXT -Os \
+    -Wall -std=c++17 -fapple-kext -fno-rtti -fno-exceptions -fno-strict-aliasing -Wextra -Werror \
+    -Wframe-larger-than=1024 -Werror=atomic-memory-ordering
+
+.PHONY: kext-v2-compile
+kext-v2-compile:
+	@test -n "$(KERNEL_SDK)" || (echo "Set KERNEL_SDK to the reviewed SDK checkout"; exit 2)
+	rm -rf $(CORE_KEXT_DIR) && mkdir -p $(CORE_KEXT_DIR)
+	clang -x c -arch x86_64 -mmacosx-version-min=11.0 -mkernel -fno-builtin -fno-common -nostdinc \
+    -I$(KERNEL_SDK)/Headers -DKERNEL -DKERNEL_PRIVATE -DDRIVER_PRIVATE -DAPPLE -DNeXT -Os -Wall \
+    -c src/phxbringup/kmod_info.c -o $(CORE_KEXT_DIR)/kmod_info.o
+	set -e; for src in $(CORE_KERNEL_OBJS); do \
+    obj=$(CORE_KEXT_DIR)/$$(basename $$src .cpp).o; \
+    echo "CC  $$src"; \
+    clang++ $(CORE_KEXT_CXXFLAGS) -c $$src -o $$obj; \
+  done
+	clang++ -arch x86_64 -mmacosx-version-min=11.0 -nostdlib -Xlinker -kext \
+    -L$(KERNEL_SDK)/Library/x86_64 -lkmod -lcc_kext $(CORE_KEXT_DIR)/kmod_info.o \
+    $(addprefix $(CORE_KEXT_DIR)/,$(notdir $(CORE_KERNEL_OBJS:.cpp=.o))) -o $(CORE_KEXT_DIR)/core_v2
+	@echo "---- audit: the pure core reaches the OS only through phx_os_*; every backend import is one the live kext imports (or is named and justified); no C++ runtime / STL; every frame <= 1024 B"
+	@python3 -B tools/check_core_arch.py --audit-kext $(CORE_KEXT_DIR) --kernel-sdk "$(KERNEL_SDK)"
+	@echo "kext-v2-compile: OK ($(CORE_KEXT_DIR)/core_v2)"
+
+# G4b: the v2 shell as a signed kext bundle, then K1-K5 over the bundle itself (frames, no C++ runtime, the three
+# bundle files and a valid signature, the instruction invariants, and every import exported by the live KC).
+# macOS only (plutil): the offline test of the phx-power-tune LaunchDaemon and its v2 startup gate.
+.PHONY: test-phx-power-tune
+test-phx-power-tune:
+	python3 -B tests/test_phx_power_tune.py
+
+# Offline: the launchd cutover across two boots with a fake launchctl and a temporary root.
+.PHONY: test-v2-startup-cutover
+test-v2-startup-cutover:
+	python3 -B tests/test_v2_startup_cutover.py
+
+.PHONY: kext-v2-bundle
+kext-v2-bundle:
+	@test -n "$(KERNEL_SDK)" || (echo "Set KERNEL_SDK to the reviewed SDK checkout"; exit 2)
+	sh src/phxbringup/v2/build.sh "$(KERNEL_SDK)"
+	python3 -B tools/check_core_arch.py --audit-kext-bundle src/phxbringup/build/v2-private/PhxBringup.kext \
+	  --kernel-sdk "$(KERNEL_SDK)"
+	@echo "kext-v2-bundle: OK (build/v2-private/PhxBringup.kext)"
+
+# The build36 v2 surface packages: rebuilds the loaded-B20053A6 control from d182b769, the DCN candidate
+# (zc set 62b959f..2334d73 + latch patch 4f18e1f), the v2 shell and its 1027188 control; verifies every pinned
+# SHA-256/UUID and the import delta, then writes build/phx30/{manifest.json,README.txt}. Offline: it writes only
+# under build/ and never installs, loads, reboots or changes EFI/AuxKC/NVRAM/launchd.
+.PHONY: build36-surface-package
+build36-surface-package:
+	@test -n "$(KERNEL_SDK_REPO)" || (echo "Set KERNEL_SDK_REPO to the MacKernelSDK checkout"; exit 2)
+	python3 -B tools/build36_surface_package.py --sdk-repo "$(KERNEL_SDK_REPO)"
+	@echo "build36-surface-package: OK (build/phx30)"
 
 # Local AI safety wrapper: offline interlock/report tests, no GPU dependency.
 .PHONY: test-ai

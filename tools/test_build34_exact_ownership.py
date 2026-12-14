@@ -20,7 +20,11 @@ FIXTURE = 'tests/test_build34_exact_ownership.cpp'
 NATIVE = 'tests/test_build34_exact_native_contract.cpp'
 PINNED = {
     DRIVER: '81f45aa2e8166bc6ebed4106129bebebfd70f9b4bbea6dbe389be46263e3c699',
-    'src/phxbringup/PhxNativeABI.h': 'cb37e93dcab4faf8c9e672ad04793f2e363ae1e815c9913251cebcff5cd42c90',
+    # Additive selector-23 reservation from 51c48c2; ABI 1.12 and every existing selector are byte-identical.
+    # The e754 hardening comment on reserved[4] is refusal-only prose; the 96 B layout is unchanged. The
+    # PHXN_HELLO_F_LIVEDIAG (bit 10) request/grant is additive capability negotiation: reserved[4] stays 16 B
+    # and the 96 B struct is unchanged, so this revision is admission-only, not a layout change.
+    'src/phxbringup/PhxNativeABI.h': 'bef2b9bf611d0e832d8cc133482af3cf990133d833fd9173c9730014949520e6',
     'src/amd/phx_topology.h': '28445bee8fc0f13a08aa52f114e4570ab6d6b8c068421dd10cf16023c06014d5',
 }
 

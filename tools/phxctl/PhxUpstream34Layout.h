@@ -1,5 +1,10 @@
 /* SPDX-License-Identifier: MIT OR GPL-2.0-only
- * Narrow user-tool correction for pinned upstream build 34. No kernel ABI additions.
+ * Narrow user-tool correction for the pinned upstream layout. No kernel ABI additions.
+ *
+ * The same geometry contract admits the stable build-34 entry path and the v2 shell (build 36, stage "V2"): the
+ * VRAM layout is the one tools/phxctl proved on the 780M, and neither build may change it. Build identity is still
+ * checked twice (the phx-build property before opening the client, the HELLO build after), and the reserved
+ * regions are the same constants phx34_plan validates.
  */
 #ifndef PHX_UPSTREAM34_LAYOUT_H
 #define PHX_UPSTREAM34_LAYOUT_H
@@ -46,6 +51,8 @@ static inline int phx34_plan(const struct Phx34Geometry *g, struct Phx34Plan *p)
 #include <CoreFoundation/CoreFoundation.h>
 static struct Phx34Plan phx34_live;
 static int phx34_ready;
+static uint64_t phx34_build;          /* the admitted build: 34 (stable) or 36 (v2) */
+static char phx34_stage[16] = "B34";  /* the stage string of a build-36 service, "B34" when absent */
 
 static int phx34_number(io_service_t service, CFStringRef name, uint64_t *out)
 {
@@ -59,19 +66,48 @@ static int phx34_number(io_service_t service, CFStringRef name, uint64_t *out)
    return ok;
 }
 
+static int phx34_string(io_service_t service, CFStringRef name, char *out, size_t cap)
+{
+   CFTypeRef value = IORegistryEntryCreateCFProperty(service, name, kCFAllocatorDefault, 0);
+   if (!value) return 0;
+   int ok = cap && CFGetTypeID(value) == CFStringGetTypeID() &&
+      CFStringGetCString((CFStringRef)value, out, (CFIndex)cap, kCFStringEncodingUTF8);
+   CFRelease(value);
+   return ok;
+}
+
 static int phx34_geometry(io_service_t service)
 {
    struct Phx34Geometry g = {0}; uint64_t build = 0;
    phx34_ready = 0;
-   if (!phx34_number(service, CFSTR("phx-build"), &build) || build != 34 ||
-       !phx34_number(service, CFSTR("phx-fb-mc-base"), &g.mc) ||
+   phx34_build = 0;
+   memcpy(phx34_stage, "B34", 4);
+   if (!phx34_number(service, CFSTR("phx-build"), &build)) {
+      fprintf(stderr, "upstream34-layout: phx-build is absent\n");
+      return 0;
+   }
+   /* Build 34 is the stable entry path; build 36 is the v2 shell and must also say so (phx-stage "V2"), so a
+    * binary with a mismatched stage can never pass as either. */
+   if (build == 36) {
+      if (!phx34_string(service, CFSTR("phx-stage"), phx34_stage, sizeof(phx34_stage)) ||
+          strcmp(phx34_stage, "V2") != 0) {
+         fprintf(stderr, "upstream34-layout: build 36 requires phx-stage \"V2\"\n");
+         return 0;
+      }
+   } else if (build != 34) {
+      fprintf(stderr, "upstream34-layout: admitted builds are 34 and 36 (found %llu)\n",
+              (unsigned long long)build);
+      return 0;
+   }
+   if (!phx34_number(service, CFSTR("phx-fb-mc-base"), &g.mc) ||
        !phx34_number(service, CFSTR("phx-fb-phys"), &g.physical) ||
        !phx34_number(service, CFSTR("phx-fb-size"), &g.bytes) ||
        !phx34_number(service, CFSTR("phx-fb-aper-len"), &g.aperture) ||
        !phx34_plan(&g, &phx34_live)) {
-      fprintf(stderr, "upstream34-layout: valid original build-34 geometry required\n");
+      fprintf(stderr, "upstream34-layout: valid build-34/build-36 geometry required\n");
       return 0;
    }
+   phx34_build = build;
    phx34_ready = 1;
    return 1;
 }
@@ -106,7 +142,7 @@ static kern_return_t phx34_scalar(io_connect_t connection, uint32_t selector,
       fprintf(stderr, "upstream34-layout: selector %u transport/size failure: kr 0x%08x, scalar outputs %u/%u\n",
               selector, (unsigned)kr, no ? *no : 0, expected); exit(74);
    }
-   if ((selector == 0 && (!out || expected != 4 || out[0] != (1u | (12u << 16)) || out[1] != 34)) ||
+   if ((selector == 0 && (!out || expected != 4 || out[0] != (1u | (12u << 16)) || out[1] != phx34_build)) ||
        ((selector == 103 || selector == 105 || selector == 106 || selector == 107) &&
         (!out || expected != 4 || out[0] != 0)) ||
        (selector == 100 && (!out || expected != 2 || out[0] != 1))) {

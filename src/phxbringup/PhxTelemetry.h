@@ -227,6 +227,20 @@ public:
     uint64_t hwTsCount() const { return hwTsCount_; }
     uint64_t fallbackTsCount() const { return fallbackTsCount_; }
     uint32_t cachedUtilPct() const { return cachedUtilPct_; }
+    // The retained name for a pid, copied without allocating: the first-fault snapshot resolves it once at
+    // capture time (the process may be gone by the time the snapshot is read). Caller holds the telemetry lock.
+    bool procName(int32_t pid, char out[PHX_TELEMETRY_NAME_LEN]) const {
+        if (pid <= 0) {
+            return false;
+        }
+        for (uint32_t idx = 0; idx < PHX_TELEMETRY_MAX_PIDS; ++idx) {
+            if (entries_[idx].used && entries_[idx].pid == pid) {
+                copyProcName(out, entries_[idx].procName);
+                return true;
+            }
+        }
+        return false;
+    }
 
 private:
     struct Entry {
