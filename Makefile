@@ -688,9 +688,6 @@ test-nmplugin-desc-array: $(TEST_BIN_DIR)/test_nmplugin_desc_array
 test-nmplugin-surface-key:
 	python3 tests/test_nmplugin_surface_key.py
 
-test-nmplugin-surface-epoch:
-	python3 tests/test_nmplugin_surface_epoch.py
-
 test-nmplugin-descriptor-mask:
 	python3 tests/test_nmplugin_descriptor_mask.py
 
