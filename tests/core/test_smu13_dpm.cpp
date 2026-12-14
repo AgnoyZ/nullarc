@@ -81,6 +81,7 @@ struct Fixture {
     uint32_t dpmLo = 800, dpmHi = 2700;
     uint32_t activity = 4321;                          // GfxActivity, centi-%: 43 %
     int mode = 1;
+    int cg = 0;
     int tickMs = 250;
     uint16_t deviceId = 0x1900;
 
@@ -181,6 +182,7 @@ struct Fixture {
         p.aperture = &f->aper;
         p.mcBase = 0x8000000000ull;
         p.pm.mode = f->mode;
+        p.pm.cg = f->cg;
         p.pm.periodMs = 0;                              // the shell owns the PM timer
         p.pm.tickMs = f->tickMs;
         p.pm.pciDeviceId = f->deviceId;
@@ -351,6 +353,30 @@ int main() {
         CHECK_EQ(ip::smu13State().state, -1);
         CHECK_EQ(f.msgs.size(), 0u);                    // refused before any mailbox traffic
         CHECK_EQ(ip::smu13Tick(), Status::NotReady);    // dead: no further attempts
+        f.destroy();
+    }
+
+    // ---- 7. GFXOFF-parked ticks keep cgPolicy off raw GC registers (no 16-tick override poll), and wake restores it ----
+    {
+        Fixture f;
+        f.mode = 0;                                     // telemetry only: isolate the CG register access
+        f.cg = 1;                                       // clock gating on (live phx_pm_cg = 1)
+        f.init();
+        CHECK_EQ(ip::smu13Tick(), Status::Ok);          // setup + first cgPolicy applies the overrides
+        CHECK_EQ(ip::smu13State().cgState, 1);
+        CHECK_EQ(ip::smu13State().cgApplies, 1u);
+        const uint32_t readsBefore = phx_os_sim_mmio_read_count(f.os, 0xEC48u);
+        CHECK(readsBefore >= 1u);
+        // 40 parked ticks cover more than two 16-tick poll windows: not one GC read may occur, yet telemetry runs.
+        ip::smu13SetGfxParked(true);
+        const uint32_t updatesBefore = ip::smu13State().updates;
+        for (int i = 0; i < 40; i++) CHECK_EQ(ip::smu13Tick(), Status::Ok);
+        CHECK_EQ(phx_os_sim_mmio_read_count(f.os, 0xEC48u), readsBefore);
+        CHECK_EQ(ip::smu13State().updates, updatesBefore + 40u);
+        // Wake: the parked flag clears and the next 16-tick poll re-reads the override register.
+        ip::smu13SetGfxParked(false);
+        for (int i = 0; i < 20; i++) CHECK_EQ(ip::smu13Tick(), Status::Ok);
+        CHECK(phx_os_sim_mmio_read_count(f.os, 0xEC48u) > readsBefore);
         f.destroy();
     }
 

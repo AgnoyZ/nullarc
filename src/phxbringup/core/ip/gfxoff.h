@@ -36,10 +36,20 @@ static constexpr uint32_t kGfxoffRlcPgDelay3Gc1101 = 0x00001388;  // RLC_PG_DELA
 static constexpr uint32_t kGfxoffRegRlcSafeMode   = 0x0A000 + 0x0980;   // the live kRegRlcSafeMode (0xA980)
 static constexpr uint32_t kGfxoffRlcSafeModeEnter = 0x3;
 static constexpr uint32_t kGfxoffRlcSafeModeExit  = 0x1;
-static constexpr uint32_t kGfxoffRegGrbmStatus    = 0x0DE3;   // reads 0 while GFX is powered down
-// SDMA0_F32_CNTL, SEG1(0x589a) = 0xA000 + 0x589a: bit 0 HALT (tools/phxctl/mesboot.c's sdma_unhalt).
-static constexpr uint32_t kGfxoffRegSdma0F32Cntl  = 0x0A000 + 0x589A;   // 0xF89A
+// GC 11.0.1 GRBM_STATUS is segment 0 (0x1260) + mmGRBM_STATUS (0x0DA4) = 0x2004 (phxctl.c gc_regs, mesboot.c):
+// it reads 0 while the GC power domain is off and non-zero (0x302c / 0xA800302C) once GFX is powered. 0x0DE3 is
+// NOT GRBM_STATUS: it is the HDP flush read-back barrier (backend_iokit.cpp kGrbmStatus, vcnboot.cpp).
+static constexpr uint32_t kGfxoffRegGrbmStatus    = 0x1260 + 0x0DA4;   // 0x2004
+// SDMA0 (GC segment 0; absolute dword indexes, as tools/phxctl/mesboot.c and phxctl.c use them).
+static constexpr uint32_t kGfxoffRegSdma0F32Cntl  = 0x0A000 + 0x589A;   // 0xF89A, bit 0 HALT (SEG1(0x589a))
 static constexpr uint32_t kGfxoffSdmaHaltBit      = 1u << 0;
+static constexpr uint32_t kGfxoffRegSdma0Cntl     = 0x1260 + 0x001C;   // 0x127C; bit 28 is Linux's init value
+static constexpr uint32_t kGfxoffSdmaCntlCgcg     = 1u << 28;          // 0x10002440 after sdma_v6_0_gfx_resume
+static constexpr uint32_t kGfxoffRegSdma0RlcCgcg  = 0x1260 + 0x005C;   // 0x12BC; bit 1 CGCG_INT_ENABLE
+static constexpr uint32_t kGfxoffSdmaCgcgIntEn    = 1u << 1;
+static constexpr uint32_t kGfxoffRegSdma0Status   = 0x1260 + 0x0025;   // 0x1285; bit 11 CGCG_FENCE
+static constexpr uint32_t kGfxoffSdmaCgcgFence    = 1u << 11;
+static constexpr uint32_t kGfxoffRegSdma0RbCntl   = 0x1260 + 0x0080;   // 0x12E0 (mesboot sdma_write RB_CNTL)
 // PPSMC message ids (smu_v13_0_4_ppsmc.h, the live PhxNativeABI.h names).
 static constexpr uint32_t kGfxoffMsgAllowGfxOff   = 0x19;    // PHX_PPSMC_AllowGfxOff
 static constexpr uint32_t kGfxoffMsgDisallowGfxOff = 0x1A;   // PHX_PPSMC_DisallowGfxOff
@@ -75,6 +85,27 @@ public:
     // What disallow() did: NotNeeded = gate off, no hold taken; Held = GFX proven up; Failed = a hold was taken
     // (the caller must still allow()) but GFX could not be proven up.
     enum class Hold : uint8_t { NotNeeded = 0, Held = 1, Failed = 2 };
+    // The last refusal/success reason (debug.phx_gfxoff_reason). Stable numbers for diagnostics and the Stage 2
+    // harness. None = no refusal since init / last successful arm.
+    enum class Refusal : int32_t {
+        None = 0,
+        SdmaHalted = 1,          // SDMA0_F32_CNTL.HALT still set: RLC CGCG gate cannot be answered
+        SdmaCgcgNotReady = 2,    // F32 unhalted, but SDMA0_CNTL bit 28 / RLC_CGCG_CTRL bit 1 missing
+        SmuDisallowFailed = 3,   // DisallowGfxOff (0x1A) refused / mailbox failed
+        GfxWakeTimeout = 4,      // GRBM_STATUS never became a plausible powered value
+        SmuAllowFailed = 5,      // AllowGfxOff (0x19) refused / mailbox failed
+        RlcArmUnverified = 6,    // RLC safe mode did not enter, or PG_CNTL/PG_DELAY_3 readback mismatch
+    };
+    // The SDMA0 state last sampled by tick() (gate on only; valid=false until first sample). Read-only telemetry;
+    // only F32 HALT and the two CGCG control bits gate arming, the rest is published for preflight/audit.
+    struct SdmaDiag {
+        bool     sampled = false;
+        uint32_t f32 = 0;      // SDMA0_F32_CNTL (0xF89A)
+        uint32_t cntl = 0;     // SDMA0_CNTL (0x127C)
+        uint32_t cgcg = 0;     // SDMA0_RLC_CGCG_CTRL (0x12BC)
+        uint32_t status = 0;   // SDMA0_STATUS_REG (0x1285)
+        uint32_t rbCntl = 0;   // SDMA0_GFX_RB_CNTL (0x12E0)
+    };
 
     Status init(phx_os_ctx *os, GfxoffIo *io, bool enabled, uint32_t idleMs);
     void   destroy();
@@ -93,16 +124,24 @@ public:
     // Read-only diagnostics (debug.phx_gfxoff_*).
     bool     enabled();
     bool     allowed();
+    // Lock-free, no MMIO/SMU: true while AllowGfxOff is outstanding and GFX may be parked. The shell's PM tick
+    // uses this to keep the SMU clock-gating path (cgPolicy, raw GC register reads/writes) off a parked GFX.
+    bool     parked();
     int32_t  state();
     int32_t  refcount();
     uint32_t entries();   // AllowGfxOff sent
     uint32_t errors();    // refused gates / failed SMU messages
     uint32_t wakes();     // DisallowGfxOff sent
     int32_t  sdmaOk();    // 1 unhalted, 0 halted, -1 not read yet
+    int32_t  refusalReason();   // Refusal, last refusal/success
+    int32_t  lastEntryUs();     // most recent arm+AllowGfxOff latency, microseconds (0 until first entry)
+    SdmaDiag sdmaDiag();        // last SDMA0 register snapshot (sampled=false when never read)
 
 private:
     Status  powerUpLocked();             // DisallowGfxOff + wait for GRBM_STATUS (lock_ held)
     Status  armAndAllowLocked(uint64_t nowNs);   // RLC_PG arm + AllowGfxOff (lock_ held)
+    void    sampleSdmaLocked();          // read the SDMA0 diagnostic snapshot (lock_ held)
+    void    noteRefusalLocked(Refusal r, bool count);   // latch the reason, optionally count an error (lock_ held)
 
     phx_os_ctx   *os_ = nullptr;
     GfxoffIo     *io_ = nullptr;
@@ -113,8 +152,11 @@ private:
     uint64_t      lastUseNs_ = 0;        // under lock_
     int32_t       state_ = 0;            // State, under lock_
     int32_t       sdmaOk_ = -1;          // under lock_
+    int32_t       refusal_ = 0;          // Refusal, under lock_
+    int32_t       entryUs_ = 0;          // last arm latency, under lock_
+    SdmaDiag      sdma_{};               // under lock_
     uint32_t      entries_ = 0, errors_ = 0, wakes_ = 0;   // under lock_
-    bool          allowed_ = false;      // under lock_: AllowGfxOff is outstanding
+    volatile int32_t allowed_ = 0;       // atomic: AllowGfxOff is outstanding (0/1); lock_ guards transitions
 };
 
 } // namespace phx::ip

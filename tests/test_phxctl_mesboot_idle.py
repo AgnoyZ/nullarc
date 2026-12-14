@@ -70,9 +70,14 @@ class MesbootIdleTests(unittest.TestCase):
         body = function(TEXT, 'static void sdma_unhalt(')
         self.assertTrue(body[body.index('{'):].lstrip('{').lstrip().startswith('if (!env_on("MESBOOT_SDMA")) return;'),
                         'the very first statement must be the opt-in check')
-        self.assertIn('wr(SEG1(0x589a), rd(SEG1(0x589a)) & ~1u);', body)              # SDMA0_F32_CNTL.HALT
-        self.assertIn('wr(SEG0(0x001c), rd(SEG0(0x001c)) | (1u << 28));', body)       # SDMA0_CNTL
-        self.assertIn('wr(SEG0(0x005c), rd(SEG0(0x005c)) | 2u);', body)               # SDMA0_RLC_CGCG_CTRL
+        self.assertIn('const uint32_t f32_orig = rd(SEG1(0x589a));', body)            # saved for fail-closed re-halt
+        self.assertIn('wr(SEG1(0x589a), f32_orig & ~1u);', body)                      # SDMA0_F32_CNTL.HALT
+        self.assertIn('wr(SEG0(0x001c), cntl_orig | (1u << 28));', body)              # SDMA0_CNTL
+        self.assertIn('wr(SEG0(0x005c), cgcg_orig | 2u);', body)                      # SDMA0_RLC_CGCG_CTRL
+        # Every write is verified; a mismatch re-halts SDMA0 and never reports success.
+        self.assertIn('if ((f32 & 1u) || !(cntl & (1u << 28)) || !(cgcg & 2u)) {', body)
+        self.assertIn('wr(SEG1(0x589a), f32_orig | 1u);', body)
+        self.assertIn('sdma0: unhalt verify failed', body)
         self.assertEqual(TEXT.count('env_on("MESBOOT_SDMA")'), 1)   # nothing else enables it
 
     def test_grbm_log_is_opt_in_and_adds_no_delay_when_off(self):
@@ -121,8 +126,9 @@ static int (*const real_fclose)(FILE *) = fclose;
 #define SEG1(o) (0xA000u + (o))
 // registers are dword indexes end to end (PhxBringup::readRegs: r[first + i])
 static uint32_t regs[0x10000]; static int reads, writes, sleeps, opens;
+static uint32_t drop_write_reg;
 static uint32_t rd(uint32_t r) { reads++; return regs[r & 0xffff]; }
-static uint32_t wr(uint32_t r, uint32_t v) { writes++; regs[r & 0xffff] = v; return v; }
+static uint32_t wr(uint32_t r, uint32_t v) { writes++; if ((r & 0xffff) != drop_write_reg) regs[r & 0xffff] = v; return v; }
 static int env_on(const char *n) { const char *v = getenv(n); return v && *v == '1'; }
 static unsigned sleep_ms;
 static int fake_usleep(useconds_t us) { (void)us; sleeps++; sleep_ms += 20; return 0; }
@@ -135,7 +141,7 @@ static FILE *fake_fopen(const char *path, const char *mode) {
    return open_memstream(&logbuf, &loglen);
 }
 ''' + bodies + r'''
-static void reset(void) { memset(regs, 0, sizeof(regs)); reads = writes = sleeps = opens = 0; sleep_ms = 0; free(logbuf); logbuf = NULL; loglen = 0; }
+static void reset(void) { memset(regs, 0, sizeof(regs)); reads = writes = sleeps = opens = 0; sleep_ms = 0; drop_write_reg = 0xffffffffu; free(logbuf); logbuf = NULL; loglen = 0; }
 int main() {
     // linux_cp_init: four registers, exactly as Linux's gfx_v11_0_cp_gfx_start / set_doorbell_range
     reset(); linux_cp_init();
@@ -158,6 +164,11 @@ int main() {
     assert(writes == 3); unsetenv("MESBOOT_SDMA");
     // "0" is not opt-in
     reset(); setenv("MESBOOT_SDMA", "0", 1); sdma_unhalt(); assert(writes == 0); unsetenv("MESBOOT_SDMA");
+    // a dropped unhalt write fails the read-back verification and puts SDMA0 back in halt (fail closed)
+    reset(); regs[(SEG1(0x589a)) & 0xffff] = 0x80000001u; drop_write_reg = SEG1(0x589a) & 0xffff;
+    setenv("MESBOOT_SDMA", "1", 1); sdma_unhalt(); unsetenv("MESBOOT_SDMA");
+    assert(writes == 4);   // 3 attempts + the fail-closed re-halt write
+    assert(regs[(SEG1(0x589a)) & 0xffff] == 0x80000001u);   // HALT still set
     // gnote/gpause with the log off: no read, no file, no sleep
     reset(); gnote("x"); gpause();
     assert(reads == 0 && opens == 0 && sleeps == 0 && sleep_ms == 0);
