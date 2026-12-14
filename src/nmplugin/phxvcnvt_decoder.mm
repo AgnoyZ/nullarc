@@ -40,6 +40,7 @@
 
 #include "vcn/phx_h264_parser.h"
 #include "vcn/phx_hevc_parser.h"
+#include "vcn/phx_vcn_coherent_arena.h"
 #include "vcn/phx_vcn_transport.h"
 #include "vcn/phx_vcn_userclient_transport.h"
 #include "vcn/phx_vcn_vt_backend.h"
@@ -55,6 +56,20 @@ std::atomic<VcnTransport *> gInjectedTransport{nullptr};
 // A test-injected real-mode opener. null in production; then the kernel user client is probed.
 std::atomic<vt::RealTransportOpener *> gInjectedRealOpener{nullptr};
 std::atomic<int> gLiveDecoders{0};
+
+int envSwitchSet(const char *name) {
+    const char *value = getenv(name);
+    return value && *value && strcmp(value, "0") != 0;
+}
+
+} // namespace
+
+// Optional codec kill switches (shared with phxvcnvt.m): PHXVCNVT_NO_VP9=1 / PHXVCNVT_NO_AV1=1
+// make the plug-in decline those codecs without affecting the live H.264/HEVC registrations.
+extern "C" int PhxVcnVtVp9Disabled(void) { return envSwitchSet("PHXVCNVT_NO_VP9"); }
+extern "C" int PhxVcnVtAv1Disabled(void) { return envSwitchSet("PHXVCNVT_NO_AV1"); }
+
+namespace {
 
 // Production real-mode opener: builds PhxBringupVcnTransport over IOKit on demand.
 class ProductionRealOpener final : public vt::RealTransportOpener {
@@ -270,6 +285,151 @@ bool hevcDescription(CMVideoFormatDescriptionRef fmt, vt::FormatDescription &out
     return out.valid();
 }
 
+// Sample-description extension atoms (vpcC / av1C). CoreMedia stores them as a dictionary of
+// four-character-code string -> CFData (or an array of CFData for multiple sample entries).
+CFDataRef formatAtomData(CMVideoFormatDescriptionRef fmt, CFStringRef atomKey) {
+    CFTypeRef value =
+        CMFormatDescriptionGetExtension(fmt, kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms);
+    if (value && CFGetTypeID(value) == CFDictionaryGetTypeID()) {
+        CFTypeRef candidate = CFDictionaryGetValue(static_cast<CFDictionaryRef>(value), atomKey);
+        if (candidate && CFGetTypeID(candidate) == CFArrayGetTypeID()) {
+            CFArrayRef array = static_cast<CFArrayRef>(candidate);
+            candidate = CFArrayGetCount(array) > 0 ? CFArrayGetValueAtIndex(array, 0) : nullptr;
+        }
+        if (candidate && CFGetTypeID(candidate) == CFDataGetTypeID())
+            return static_cast<CFDataRef>(candidate);
+    }
+    // Some producers place the atom directly at the top level.
+    value = CMFormatDescriptionGetExtension(fmt, atomKey);
+    if (value && CFGetTypeID(value) == CFDataGetTypeID())
+        return static_cast<CFDataRef>(value);
+    return nullptr;
+}
+
+bool dimensionsFromFormat(CMVideoFormatDescriptionRef fmt, vt::FormatDescription &out) {
+    const CMVideoDimensions dims = CMVideoFormatDescriptionGetDimensions(fmt);
+    if (dims.width <= 0 || dims.height <= 0)
+        return false;
+    if ((dims.width & 1) != 0 || (dims.height & 1) != 0)
+        return false;
+    out.codedWidth = static_cast<uint32_t>(dims.width);
+    out.codedHeight = static_cast<uint32_t>(dims.height);
+    out.displayWidth = out.codedWidth;
+    out.displayHeight = out.codedHeight;
+    out.cropLeft = 0;
+    out.cropTop = 0;
+    out.chromaFormat = 1;
+    out.maxRefFrames = 8;
+    out.nalLengthSize = 0;
+    return true;
+}
+
+// vpcC VPCodecConfigurationBox (ISO/IEC 14496-15): FullBox header, then profile, level, packed
+// bitDepth/chromaSubsampling/videoFullRangeFlag, colour info, and codec initialization data.
+bool vp9Description(CMVideoFormatDescriptionRef fmt, vt::FormatDescription &out) {
+    CFDataRef atom = formatAtomData(fmt, CFSTR("vpcC"));
+    if (!atom)
+        return false;
+    const CFIndex length = CFDataGetLength(atom);
+    if (length < 12)
+        return false;
+    const uint8_t *bytes = CFDataGetBytePtr(atom);
+    if (!bytes)
+        return false;
+    const uint8_t *body = bytes + 4;  // skip version + flags
+    const CFIndex bodyLength = length - 4;
+    if (bodyLength < 8)
+        return false;
+    const uint8_t profile = body[0];
+    const uint8_t bitDepth = static_cast<uint8_t>(body[2] >> 4);
+    const uint8_t chromaSubsampling = static_cast<uint8_t>((body[2] >> 1) & 0x7u);
+    const bool fullRange = (body[2] & 1u) != 0;
+    const uint16_t initSize = static_cast<uint16_t>((static_cast<uint16_t>(body[6]) << 8) | body[7]);
+    if (static_cast<CFIndex>(initSize) > bodyLength - 8)
+        return false;
+    // VCN 4.0.2 decodes VP9 Profile 0 (8-bit 4:2:0) and Profile 2 (10-bit 4:2:0).
+    if (profile == 0 && bitDepth == 8)
+        out.profile = vt::Profile::Vp9Profile0;
+    else if (profile == 2 && bitDepth == 10)
+        out.profile = vt::Profile::Vp9Profile2;
+    else
+        return false;
+    if (chromaSubsampling > 1)
+        return false;
+    vt::FormatDescription dims{};
+    if (!dimensionsFromFormat(fmt, dims))
+        return false;
+    out.codec = vt::Codec::Vp9;
+    out.codedWidth = dims.codedWidth;
+    out.codedHeight = dims.codedHeight;
+    out.displayWidth = dims.displayWidth;
+    out.displayHeight = dims.displayHeight;
+    out.cropLeft = 0;
+    out.cropTop = 0;
+    out.bitDepth = bitDepth;
+    out.chromaFormat = 1;
+    out.maxRefFrames = 8;
+    out.nalLengthSize = 0;
+    out.fullRange = fullRange;
+    return out.valid();
+}
+
+// av1C AV1CodecConfigurationRecord: marker/version, seq_profile/level, packed bit-depth/mono/
+// subsampling/chroma-sample-position, and presentation-delay flags.
+bool av1Description(CMVideoFormatDescriptionRef fmt, vt::FormatDescription &out) {
+    CFDataRef atom = formatAtomData(fmt, CFSTR("av1C"));
+    if (!atom)
+        return false;
+    if (CFDataGetLength(atom) < 4)
+        return false;
+    const uint8_t *bytes = CFDataGetBytePtr(atom);
+    if (!bytes)
+        return false;
+    if (bytes[0] != 0x81u)  // marker=1, version=1
+        return false;
+    const uint8_t seqProfile = static_cast<uint8_t>(bytes[1] >> 5);
+    if (seqProfile != 0)
+        return false;  // Main profile only (8-bit / 10-bit 4:2:0)
+    const uint8_t flags = bytes[2];
+    const bool highBitDepth = (flags & 0x40u) != 0;
+    const bool twelveBit = (flags & 0x20u) != 0;
+    const bool monochrome = (flags & 0x10u) != 0;
+    const bool subsamplingX = (flags & 0x08u) != 0;
+    const bool subsamplingY = (flags & 0x04u) != 0;
+    const uint8_t chromaSamplePosition = static_cast<uint8_t>(flags & 0x03u);
+    if (monochrome || !subsamplingX || !subsamplingY)
+        return false;
+    if (chromaSamplePosition == 3)
+        return false;
+    uint8_t bitDepth = 8;
+    if (highBitDepth) {
+        if (twelveBit)
+            return false;
+        bitDepth = 10;
+    }
+    vt::FormatDescription dims{};
+    if (!dimensionsFromFormat(fmt, dims))
+        return false;
+    out.codec = vt::Codec::Av1;
+    out.profile = vt::Profile::Av1Main;
+    out.codedWidth = dims.codedWidth;
+    out.codedHeight = dims.codedHeight;
+    out.displayWidth = dims.displayWidth;
+    out.displayHeight = dims.displayHeight;
+    out.cropLeft = 0;
+    out.cropTop = 0;
+    out.bitDepth = bitDepth;
+    out.chromaFormat = 1;
+    out.maxRefFrames = 8;
+    out.nalLengthSize = 0;
+    out.fullRange = false;
+    CFTypeRef fullRange =
+        CMFormatDescriptionGetExtension(fmt, kCMFormatDescriptionExtension_FullRangeVideo);
+    if (fullRange && CFGetTypeID(fullRange) == CFBooleanGetTypeID())
+        out.fullRange = CFBooleanGetValue(static_cast<CFBooleanRef>(fullRange));
+    return out.valid();
+}
+
 bool descriptionFromFormat(CMVideoFormatDescriptionRef fmt, FourCharCode codec,
                            vt::FormatDescription &out) {
     if (!fmt || CFGetTypeID(fmt) != CMFormatDescriptionGetTypeID())
@@ -278,7 +438,24 @@ bool descriptionFromFormat(CMVideoFormatDescriptionRef fmt, FourCharCode codec,
         return h264Description(fmt, out);
     if (codec == kCMVideoCodecType_HEVC)
         return hevcDescription(fmt, out);
+    if (codec == kCMVideoCodecType_VP9)
+        return vp9Description(fmt, out);
+    if (codec == kCMVideoCodecType_AV1)
+        return av1Description(fmt, out);
     return false;
+}
+
+// Shared with phxvcnvt.m's PhxVcnVtProfileSupported: validates a VP9/AV1 format description.
+extern "C" int PhxVcnVtVp9Av1FormatSupported(CMFormatDescriptionRef fmt) {
+    if (!fmt || CFGetTypeID(fmt) != CMFormatDescriptionGetTypeID())
+        return 0;
+    vt::FormatDescription parsed{};
+    const FourCharCode subtype = CMFormatDescriptionGetMediaSubType(fmt);
+    if (subtype == kCMVideoCodecType_VP9)
+        return vp9Description(fmt, parsed) ? 1 : 0;
+    if (subtype == kCMVideoCodecType_AV1)
+        return av1Description(fmt, parsed) ? 1 : 0;
+    return 0;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -471,6 +648,33 @@ OSStatus decoderStartSession(VTVideoDecoderRef object, VTVideoDecoderSession ses
     vt::FormatDescription description{};
     if (!descriptionFromFormat(fmt, state->codec, description))
         return kVTVideoDecoderUnsupportedDataFormatErr;
+
+    // Fail closed before touching the previous session when the stream cannot fit the coherent
+    // pool: VideoToolbox can then fall back to software instead of seeing a create failure on the
+    // first frame. Production reads the live pool from the kernel; tests with an injected opener
+    // use its reported budget, and mock transport mode plans against the max 128 MiB arena.
+    {
+        uint32_t codecFourcc = PHXN_VCN_CODEC_AVC1;
+        if (state->codec == kCMVideoCodecType_HEVC)
+            codecFourcc = PHXN_VCN_CODEC_HVC1;
+        else if (state->codec == kCMVideoCodecType_VP9)
+            codecFourcc = PHXN_VCN_CODEC_VP9;
+        else if (state->codec == kCMVideoCodecType_AV1)
+            codecFourcc = PHXN_VCN_CODEC_AV1;
+        uint64_t poolBytes = state->realOpener ? state->realOpener->coherentPoolBytes()
+                                               : static_cast<uint64_t>(PHXN_VCN_MAX_MC_ARENA);
+        if (poolBytes < (1ull << 20) || poolBytes > PHXN_VCN_MAX_MC_ARENA)
+            poolBytes = PHXN_VCN_MAX_MC_ARENA;
+        uint32_t refs = description.maxRefFrames ? description.maxRefFrames : 1u;
+        if (state->codec == kCMVideoCodecType_VP9 || state->codec == kCMVideoCodecType_AV1)
+            refs = 8u;
+        if (refs > phx_vcn::kCoherentMaxRefs)
+            refs = phx_vcn::kCoherentMaxRefs;
+        if (phx_vcn::coherentDpbSlotsForStream(codecFourcc, description.codedWidth,
+                                               description.codedHeight, description.bitDepth,
+                                               refs, poolBytes) == 0)
+            return kVTVideoDecoderUnsupportedDataFormatErr;
+    }
 
     // A reconfigure must not strand a token accepted by the previous generation.
     failPendingFramesLocked(state, kVTVideoDecoderMalfunctionErr);
@@ -679,12 +883,19 @@ OSStatus decoderDecodeFrame(VTVideoDecoderRef object, VTVideoDecoderFrame frame,
         raw = owned.data();
     }
 
-    // VideoToolbox keeps SPS/PPS in the format description; the VCN decoders need them in-band.
+    // VideoToolbox keeps SPS/PPS in the format description; the H.264/HEVC decoders need them
+    // in-band. VP9 frames and AV1 temporal units are raw bitstreams and pass through unchanged.
     std::vector<uint8_t> bytes;
-    bytes.reserve(length + 256);
-    (void)appendParameterSets(state->format, state->codec, bytes);
-    appendSampleNals(bytes, raw, length, state->description.nalLengthSize);
-    if (bytes.empty())
+    const uint8_t *payload = raw;
+    size_t payloadSize = length;
+    if (state->codec == kCMVideoCodecType_H264 || state->codec == kCMVideoCodecType_HEVC) {
+        bytes.reserve(length + 256);
+        (void)appendParameterSets(state->format, state->codec, bytes);
+        appendSampleNals(bytes, raw, length, state->description.nalLengthSize);
+        payload = bytes.data();
+        payloadSize = bytes.size();
+    }
+    if (!payload || payloadSize == 0)
         return fail(kVTVideoDecoderBadDataErr);
 
     // Acquire and lock the destination CVPixelBuffer before decoding so real-mode backends write
@@ -713,7 +924,7 @@ OSStatus decoderDecodeFrame(VTVideoDecoderRef object, VTVideoDecoderFrame frame,
 
     // A backend fault (submit error, wait timeout, malformed access unit) is sticky in vt::Session;
     // report it as a malfunction and let teardown release the context.
-    const int rc = state->session->decodeTo(bytes.data(), bytes.size(),
+    const int rc = state->session->decodeTo(payload, payloadSize,
                                             samplePresentationTime(sampleBuffer),
                                             sampleIsKeyframe(sampleBuffer), sink);
     CVPixelBufferUnlockBaseAddress(pixelBuffer, 0);
@@ -945,8 +1156,15 @@ extern "C" OSStatus PhxVcnVtCreateInstance(FourCharCode codecType, CFAllocatorRe
         codec = kCMVideoCodecType_H264;
     else if (codec == 0x68657631u)  // 'hev1'
         codec = kCMVideoCodecType_HEVC;
-    if (codec != kCMVideoCodecType_H264 && codec != kCMVideoCodecType_HEVC)
+    if (codec == kCMVideoCodecType_VP9) {
+        if (PhxVcnVtVp9Disabled())
+            return kVTCouldNotFindVideoDecoderErr;
+    } else if (codec == kCMVideoCodecType_AV1) {
+        if (PhxVcnVtAv1Disabled())
+            return kVTCouldNotFindVideoDecoderErr;
+    } else if (codec != kCMVideoCodecType_H264 && codec != kCMVideoCodecType_HEVC) {
         return kVTCouldNotFindVideoDecoderErr;
+    }
 
     VcnTransport *transport = gInjectedTransport.load(std::memory_order_acquire);
     vt::RealTransportOpener *realOpener = gInjectedRealOpener.load(std::memory_order_acquire);

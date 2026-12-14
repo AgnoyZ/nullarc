@@ -10,15 +10,18 @@ namespace {
 
 constexpr uint32_t kAvc1 = 0x61766331u;
 constexpr uint32_t kHvc1 = 0x68766331u;
+constexpr uint32_t kVp09 = 0x76703039u;
+constexpr uint32_t kAv01 = 0x61763031u;
 
 bool validCreate(const VcnCreateContext &r) {
-    if (r.codecFourcc != kAvc1 && r.codecFourcc != kHvc1)
+    if (r.codecFourcc != kAvc1 && r.codecFourcc != kHvc1 && r.codecFourcc != kVp09 &&
+        r.codecFourcc != kAv01)
         return false;
     if (r.codedWidth == 0 || r.codedHeight == 0 || r.codedWidth > 8192 || r.codedHeight > 8192)
         return false;
     if (r.bitDepth != 8 && r.bitDepth != 10)
         return false;
-    if (r.bitDepth == 10 && r.codecFourcc != kHvc1)
+    if (r.bitDepth == 10 && r.codecFourcc == kAvc1)
         return false;
     if (r.dpbSlots == 0 || r.dpbSlots > 32)
         return false;

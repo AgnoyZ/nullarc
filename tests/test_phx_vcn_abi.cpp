@@ -151,6 +151,8 @@ void testValueContracts() {
     assert((PHXN_VCN_F_COHERENT_MC & (PHXN_VCN_F_GPUVM | PHXN_VCN_F_MC)) == 0u);
     assert(PHXN_VCN_CODEC_AVC1 == 0x61766331u);
     assert(PHXN_VCN_CODEC_HVC1 == 0x68766331u);
+    assert(PHXN_VCN_CODEC_VP9 == 0x76703039u);
+    assert(PHXN_VCN_CODEC_AV1 == 0x61763031u);
     assert(PHXN_VCN_WAIT_RETIRED == 0u && PHXN_VCN_WAIT_PENDING == 1u &&
            PHXN_VCN_WAIT_FAULTED == 2u);
     assert(PHXN_VCN_MAX_WAIT_MS == 3000u);

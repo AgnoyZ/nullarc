@@ -64,8 +64,23 @@ void testCreateValidation() {
     MockVcnTransport t;
     VcnContextInfo info{};
 
+    // VP9 and AV1 are first-class VCN 4.0.2 decode formats now, including 10-bit.
     VcnCreateContext r = avcRequest();
+    r.codecFourcc = 0x76703039u;  // 'vp09'
+    assert(t.createContext(r, info) == 0);
+    assert(t.releaseContext(info.handle) == 0);
+    r.bitDepth = 10;
+    assert(t.createContext(r, info) == 0);
+    assert(t.releaseContext(info.handle) == 0);
+    r = avcRequest();
     r.codecFourcc = 0x61763031u;  // 'av01'
+    assert(t.createContext(r, info) == 0);
+    assert(t.releaseContext(info.handle) == 0);
+    r.bitDepth = 10;
+    assert(t.createContext(r, info) == 0);
+    assert(t.releaseContext(info.handle) == 0);
+    r = avcRequest();
+    r.codecFourcc = 0x76703038u;  // 'vp08' is not a VCN 4.0.2 decode format
     assert(t.createContext(r, info) == -EINVAL);
 
     r = avcRequest();
