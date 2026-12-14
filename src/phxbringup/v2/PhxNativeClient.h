@@ -92,6 +92,8 @@ private:
     bool         hello_ = false;
     bool         sessionClaimed_ = false;
     uint32_t     vmid_ = 0;              // the GPUVM context handle (1..96)
+    int32_t      pid_ = 0;               // the opening process (telemetry owner)
+    bool         telemetryOpened_ = false;
     uint64_t     emitted_ = 0;           // newest sequence handed to this client
     uint32_t     pendFenceHandle_ = 0, pendFenceOffset_ = 0;
     uint64_t     pendFenceSeq_ = 0;

@@ -46,7 +46,10 @@ Status Space::prepare(uint32_t pages) {
 
 Status Space::prepareRange(uint64_t va, uint64_t bytes, uint32_t usedNow) {
     if (!os) return Status::NotReady;
-    if (bytes == 0 || (va & (kPageBytes - 1)) || (bytes & (kPageBytes - 1)) || va + bytes > (1ull << 48))
+    // Validate the range without forming va + bytes: an aligned high va (or bytes) can wrap uint64_t and pass
+    // the old sum check, while the loop below would then spend up to 2^48/2MiB iterations before rejecting.
+    if (bytes == 0 || (va & (kPageBytes - 1)) || (bytes & (kPageBytes - 1)) || va >= (1ull << 48) ||
+        bytes > (1ull << 48) - va)
         return Status::BadArgument;
     // Count the tables walk() will hand out for this exact range. Table indexes are handed out in increasing
     // order, so reserving this many is what makes the walk allocation-free: the root, each new directory level,
@@ -60,6 +63,9 @@ Status Space::prepareRange(uint64_t va, uint64_t bytes, uint32_t usedNow) {
         if (l2 != lastL2) { need++; lastL2 = l2; lastL1 = ~0u; }
         if (l1 != lastL1) { need++; lastL1 = l1; }
         need++;                              // this window's leaf table
+        // Stop as soon as the table budget is exceeded: a huge page-aligned range would otherwise walk every
+        // 2 MiB window (up to 134M iterations) before the check below rejects it.
+        if (need > kMaxTables) return Status::NoResources;
         cur = (cur & ~((1ull << 21) - 1)) + (1ull << 21);
     }
     if (need > kMaxTables) return Status::NoResources;
@@ -168,13 +174,17 @@ uint64_t *Space::walk(uint64_t va, bool alloc) {
 }
 
 void Space::markLeaf(uint64_t tblPhys) {
-    // the table's index from its physical address
-    for (uint32_t k = 0; k < kPtChunks && chunk[k]; k++)
-        if (tblPhys - chunkPhys[k] < kPtChunkBytes) {
-            const uint32_t idx = k * kPtChunkPages + static_cast<uint32_t>(tblPhys - chunkPhys[k]) / kPageBytes;
+    // The table's index from its physical address. As in chunkTable(), acquire on chunk[k] publishes the
+    // chunk's phys mapping; reading chunk[k]/chunkPhys[k] plainly here would race prepareRange's publish.
+    for (uint32_t k = 0; k < kPtChunks; k++) {
+        if (!__atomic_load_n(&chunk[k], __ATOMIC_ACQUIRE)) break;
+        const uint64_t cphys = __atomic_load_n(&chunkPhys[k], __ATOMIC_RELAXED);
+        if (tblPhys - cphys < kPtChunkBytes) {
+            const uint32_t idx = k * kPtChunkPages + static_cast<uint32_t>(tblPhys - cphys) / kPageBytes;
             if (idx < kMaxTables) leafBitmap_[idx / 32] |= 1u << (idx % 32);
             return;
         }
+    }
 }
 
 // ---- mapping ------------------------------------------------------------------------------------------------------
@@ -215,6 +225,11 @@ static uint64_t encodeSysPage(void *ctx, uint64_t off) {
 
 Status Space::mapPages(uint64_t va, const phx_os_mem *mem, uint64_t off, uint64_t bytes, const PteFlags &flags) {
     if (!mem) return Status::BadArgument;
+    // mapEncoded validates va and bytes; mapPages owns the BO-side offset contract: page aligned and
+    // off + bytes must not wrap uint64_t (otherwise the encoder would receive a wrapped small offset and
+    // silently map the wrong physical page).
+    if (!bytes || (bytes & (kPageBytes - 1)) || (off & (kPageBytes - 1)) || off > ~0ull - (bytes - 1))
+        return Status::BadArgument;
     SysEncoder enc{mem, os, flags};
     return mapEncoded(va, off, bytes, encodeSysPage, &enc);
 }

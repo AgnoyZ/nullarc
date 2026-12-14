@@ -393,8 +393,13 @@ phx_os_mem *SurfaceShare::backingMem(SharedRef ref) const {
 // ---- generation change ---------------------------------------------------------------------------------------
 Status SurfaceShare::invalidate(uint64_t newEpoch) {
     if (!lock_) return Status::NotReady;
-    if (newEpoch <= epoch_) return Status::BadArgument;
+    // epoch_ is written under lock_: the monotonic check must happen under the same lock, or two concurrent
+    // invalidations can both observe the old epoch and regress/lose one generation transition.
     phx_os_mutex_lock(lock_);
+    if (newEpoch <= epoch_) {
+        phx_os_mutex_unlock(lock_);
+        return Status::BadArgument;
+    }
     epoch_ = newEpoch;
     uint32_t revoked = 0;
     for (uint32_t i = 0; i < kShareMaxEntries; i++) {
@@ -455,9 +460,11 @@ uint32_t SurfaceShare::liveSnapshot(uint32_t queryRaw, uint64_t *livesOut, uint3
         const Entry &e = e_[i];
         if (!e.used || e.revoked) continue;
         const uint32_t raw = makeSharedRef(i, e.gen).raw;
+        // Keep scanning after the output array is full: the queried entry may lie beyond max, and queryLifeOut
+        // must still be resolved even when the snapshot is truncated (completeness is reported separately).
         if (queryRaw && raw == queryRaw && queryLifeOut) *queryLifeOut = e.serial;
-        if (n >= max) { truncated = true; break; }   // a live entry did not fit: the sample is inconclusive
-        livesOut[n++] = e.serial;
+        if (n < max) livesOut[n++] = e.serial;
+        else truncated = true;
     }
     phx_os_mutex_unlock(lock_);
     if (completeOut) *completeOut = !truncated;

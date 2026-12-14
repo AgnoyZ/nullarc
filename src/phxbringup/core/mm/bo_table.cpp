@@ -235,6 +235,16 @@ Status BoTable::importHost(uint64_t userVa, uint64_t bytes, void *task, BoHandle
         return Status::NoMemory;
     }
     lock();
+    // The quota check above ran before lock_ was dropped for the budget charge and phx_os_mem_import(); another
+    // thread of this client may have imported meanwhile. Re-check under the lock before publishing this BO, or two
+    // concurrent imports can both pass the stale check and together exceed hostCap.
+    if (bytes > budgets_.hostMaxBo || !phx::quotaAllows(hostUsed_, bytes, budgets_.hostCap)) {
+        putFreeSlotLocked(h);
+        unlock();
+        phx_os_mem_free(os_, mem);
+        if (budget_) { budget_->uncharge(bytes); budget_->refused(Refusal::Host, "host import", bytes); }
+        return Status::NoMemory;
+    }
     hostUsed_ += bytes;
     Bo &b = bos_[h];
     b = Bo{};
@@ -384,8 +394,9 @@ void BoTable::releaseBacking(Bo &b) {
 }
 
 void BoTable::unmapAllLocked(uint32_t userspaceHandle, Bo *b) {
+    const uint32_t gen = b ? b->gen : 0;
     for (uint32_t i = 0; i < kMaxMaps; i++) {
-        if (maps_[i].used && maps_[i].bo.slot() == userspaceHandle) {
+        if (maps_[i].used && maps_[i].bo.slot() == userspaceHandle && maps_[i].bo.gen() == gen) {
             // the live code: a UMA Bo's PTEs go only when the client has a VMID; an ordinary Bo's go always
             if ((b && b->backing == Backing::Uma && vmid_ && gpu_) || (vmid_ && gpu_)) gpu_->unmap(vmid_, maps_[i].va, maps_[i].size);
             maps_[i].used = false; liveMaps_--;
@@ -433,6 +444,9 @@ void BoTable::unpin(const BoPin &pin) {
 
 Status BoTable::releaseCommon(uint32_t userspaceHandle, uint64_t lastSeq, bool requireShared) {
     lock();
+    // Reap BEFORE resolving `b`: reapLocked() drops lock_ while it releases a batch outside the lock, and another
+    // thread could free and reuse this slot meanwhile, leaving `b` dangling or pointing at an unrelated BO.
+    reapLocked(false);
     Bo *b = lookupUserspace(userspaceHandle);
     if (!b) { unlock(); return Status::NotFound; }
     // A Shared Bo is a grant over another client's (or the display's) backing: only the selector-23 RELEASE may
@@ -442,7 +456,6 @@ Status BoTable::releaseCommon(uint32_t userspaceHandle, uint64_t lastSeq, bool r
     // A selector-127 bulk copy is reading or writing this BO's kernel mapping with no table lock held. The backing
     // must outlive that copy, so the free is refused (retryable) until unpin() -- never a use-after-free.
     if (b->pins) { unlock(); return Status::Busy; }
-    reapLocked(false);
     unmapAllLocked(userspaceHandle, b);
     dropSharedWritesLocked(makeHandle(userspaceHandle, b->gen).raw);   // a released grant can no longer arm
     if (b->backing == Backing::Uma) {
@@ -467,14 +480,16 @@ Status BoTable::releaseCommon(uint32_t userspaceHandle, uint64_t lastSeq, bool r
         if (uma_) uma_->free(freed.uma.ownerId, freed.uma.slot, freed.uma.serial, lastSeq);
         return Status::Ok;
     }
-    if (b->backing == Backing::Host) hostUsed_ -= b->size;
+    // Saturating subtraction: a double-release/unwind bug must never wrap a pool counter to a huge value that
+    // then refuses every later allocation or makes stats/telemetry negative.
+    if (b->backing == Backing::Host) hostUsed_ = hostUsed_ >= b->size ? hostUsed_ - b->size : 0;
     else if (b->backing == Backing::Shared) {
         sharedUsed_ = sharedUsed_ >= b->size ? sharedUsed_ - b->size : 0;
         if (sharedBos_) sharedBos_--;
     }
-    else if (b->domain == 2) gttUsed_ -= b->size;
-    else if (b->bits & kPlacedHiPool) hiUsed_ -= b->size;
-    else visUsed_ -= b->size;
+    else if (b->domain == 2) gttUsed_ = gttUsed_ >= b->size ? gttUsed_ - b->size : 0;
+    else if (b->bits & kPlacedHiPool) hiUsed_ = hiUsed_ >= b->size ? hiUsed_ - b->size : 0;
+    else visUsed_ = visUsed_ >= b->size ? visUsed_ - b->size : 0;
     const Bo freed = *b;
     *b = Bo{}; liveBos_--; putFreeSlotLocked(userspaceHandle);
     if (gpuBusy(lastSeq)) {
@@ -543,7 +558,8 @@ Status BoTable::map(uint32_t userspaceHandle, uint64_t vaCanon, uint64_t off, ui
         return Status::Ok;
     }
     for (uint32_t i = 0; i < kMaxMaps; i++) {
-        if (maps_[i].used && maps_[i].bo.slot() == userspaceHandle && maps_[i].va == va && maps_[i].size == size) {
+        if (maps_[i].used && maps_[i].bo.slot() == userspaceHandle && maps_[i].bo.gen() == b->gen &&
+            maps_[i].va == va && maps_[i].size == size) {
             const uint32_t boRaw = maps_[i].bo.raw;
             maps_[i].used = false; liveMaps_--;
             dropSharedWritesLocked(boRaw);   // the PTE this binding relied on is gone
@@ -565,8 +581,15 @@ bool BoTable::ibCovered(uint64_t vaCanon, uint64_t bytes) const {
         for (uint32_t i = 0; i < kMaxMaps; i++) {
             const Map &mp = maps_[i];
             if (mp.used && (mp.flags & kVmPageExecutable) && cur >= mp.va && cur - mp.va < mp.size) {
+                // Resolve through the map's generation, not just its slot: after a slot reuse, the old map entry
+                // (if any survived a race) must not vouch for, or be classified by, the new occupant.
+                const Bo *mapped = nullptr;
+                const uint32_t mslot = mp.bo.slot();
+                if (mslot < kMaxBos) {
+                    const Bo &mb = bos_[mslot];
+                    if (mb.live() && mb.gen == mp.bo.gen()) mapped = &mb;
+                }
                 // CP instruction fetch from the high UMA carve-out faults on Phoenix (live 2026-11-28): refuse it
-                const Bo *mapped = lookupUserspace(mp.bo.slot());
                 if (mapped && mapped->backing == Backing::Uma) return false;
                 cur = min64(mp.va + mp.size, end);
                 ok = true;

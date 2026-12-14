@@ -61,6 +61,7 @@ bool IOAccelPhxNativeClient::start(IOService *provider) {
         return false;
     }
     const int32_t pid = proc_selfpid();
+    pid_ = pid;
     char procName[32] = {};
     proc_name(pid, procName, sizeof(procName));
     // Every BO backing this connection creates or destroys is accounted into the device telemetry for `pid`.
@@ -68,28 +69,32 @@ bool IOAccelPhxNativeClient::start(IOService *provider) {
     memObs_.pid = pid;
     table_.setMemoryObserver(&memObs_);
     owner_->telemetryOpen(pid, procName);
+    telemetryOpened_ = true;
     return IOUserClient::start(provider);
 }
 
 IOReturn IOAccelPhxNativeClient::clientClose() {
-    const int32_t pid = proc_selfpid();
+    const int32_t pid = pid_ ? pid_ : proc_selfpid();
     // VCN contexts first: they hold the client's GPUVM identity, and vmidFree tears those page tables down.
     if (owner_ && connId_) owner_->vcn().clientClose(connId_);
     for (uint32_t i = 0; i <= PHXN_VCN_MAX_CTX; i++) { vcnHandles_[i] = 0; vcnCoherent_[i] = false; }
-    if (vmid_) {
+    if (vmid_ && owner_) {
         owner_->vmidFree(vmid_, table_.lastSeq());   // waits for the GPU, then tears the page tables down
         table_.setVmid(0);
         vmid_ = 0;
     }
-    table_.closeAll();                                // drains every BO / zombie / budget outside the table lock
+    if (table_.ready()) table_.closeAll();            // drains every BO / zombie / budget outside the table lock
     // This connection can never COMPOSITE or CANCEL again, and its id is monotonic and never reused: fail the
     // Producing/Ready versions it produced (keeps Composited for a late display present, and Presented on screen).
     if (owner_ && connId_) owner_->surfaceReady().producerClosed(connId_);
-    if (sessionClaimed_) {
+    if (sessionClaimed_ && owner_) {
         owner_->sessionRelease();
         sessionClaimed_ = false;
     }
-    owner_->telemetryClose(pid);
+    if (telemetryOpened_ && owner_) {
+        owner_->telemetryClose(pid);
+        telemetryOpened_ = false;
+    }
     terminate();
     return kIOReturnSuccess;
 }
@@ -104,10 +109,19 @@ void IOAccelPhxNativeClient::free() {
         table_.setVmid(0);
         vmid_ = 0;
     }
+    // An abrupt close (start() failed after telemetryOpen, or the connection was torn down without clientClose)
+    // reaches free() directly: release the table's BOs before destroying its lock and close the telemetry entry
+    // so no backing, pinned page, budget charge or per-PID telemetry record is leaked. Both calls are idempotent
+    // after clientClose().
+    if (table_.ready()) table_.closeAll();
     table_.destroy();
     if (owner_ && connId_) owner_->surfaceReady().producerClosed(connId_);   // idempotent if clientClose ran
     if (prepareLock_) { phx_os_mutex_free(prepareLock_); prepareLock_ = nullptr; }
-    if (sessionClaimed_ && owner_) owner_->sessionRelease();
+    if (sessionClaimed_ && owner_) { owner_->sessionRelease(); sessionClaimed_ = false; }
+    if (telemetryOpened_ && owner_) {
+        owner_->telemetryClose(pid_ ? pid_ : proc_selfpid());
+        telemetryOpened_ = false;
+    }
     IOUserClient::free();
 }
 

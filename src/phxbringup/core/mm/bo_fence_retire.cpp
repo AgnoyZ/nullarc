@@ -106,17 +106,17 @@ void BoTable::closeAll() {
         if (b.backing == Backing::Uma)
             umaUsed_ = umaUsed_ >= b.size ? umaUsed_ - b.size : 0;
         else if (b.backing == Backing::Host)
-            hostUsed_ -= b.size;
+            hostUsed_ = hostUsed_ >= b.size ? hostUsed_ - b.size : 0;
         else if (b.backing == Backing::Shared) {
             sharedUsed_ = sharedUsed_ >= b.size ? sharedUsed_ - b.size : 0;
             if (sharedBos_) sharedBos_--;
         }
         else if (b.domain == 2)
-            gttUsed_ -= b.size;
+            gttUsed_ = gttUsed_ >= b.size ? gttUsed_ - b.size : 0;
         else if (b.bits & kPlacedHiPool)
-            hiUsed_ -= b.size;
+            hiUsed_ = hiUsed_ >= b.size ? hiUsed_ - b.size : 0;
         else
-            visUsed_ -= b.size;
+            visUsed_ = visUsed_ >= b.size ? visUsed_ - b.size : 0;
         pending[n++] = b;
         b = Bo{}; liveBos_--; putFreeSlotLocked(h);
         if (n == kZombieBatch) {
