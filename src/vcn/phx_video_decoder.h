@@ -48,6 +48,11 @@ public:
     VideoDecoder(Transport &transport, const Config &cfg, FrameCallback onFrame = {});
     ~VideoDecoder();
 
+    // Queues the PTS of the next access unit, in decode order; frames come back in display
+    // order carrying their own PTS (see H264Decoder::queuePts).
+    void queuePts(int64_t pts);
+    size_t pendingPts() const;
+
     int feedNal(const uint8_t *nal, size_t size);
     int feedAnnexB(const uint8_t *data, size_t size);
     int feedLengthPrefixed(const uint8_t *data, size_t size, uint32_t lengthSize);

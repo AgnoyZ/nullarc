@@ -772,6 +772,9 @@ H264Parser::Result H264Parser::parseNal(const uint8_t *nal, size_t size) {
         currentPps_ = &p;
         haveCurrent_ = true;
         slices_ = 1;
+        // r may already carry completedPicture from finishPicture() above: both are true when
+        // this NAL closes the previous picture and opens the next one.
+        r.startedPicture = true;
     } else {
         slices_++;
     }

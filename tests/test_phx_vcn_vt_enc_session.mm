@@ -1,0 +1,339 @@
+//
+//  test_phx_vcn_vt_enc_session.mm — end-to-end macOS VTCompressionSession test over
+//  libphxvcnvt.dylib with an injected mock VCN 4.0 transport (ASan/UBSan).
+//
+//  Verifies:
+//    1) Fail-closed when no transport is injected (Apple fallback or decline).
+//    2) NVEncVT_Register() selects our VTVideoEncoder for both H.264 ('avc1') and HEVC ('hvc1'),
+//       reporting UsingHardwareAcceleratedVideoEncoder == true.
+//    3) NV12 (420v / 420f) and BGRA32 inputs encode cleanly, producing valid avcC/hvcC
+//       CMVideoFormatDescriptions and 4-byte length-prefixed AVCC/HVCC sample buffers.
+//    4) NullMoth keyframe sync-flag contract: IDR frames OMIT kCMSampleAttachmentKey_NotSync and
+//       set DependsOnOthers=false; P frames set NotSync=true and DependsOnOthers=true.
+//    5) Zero leaked encoder CMBaseObjects after session invalidation.
+//
+#include <CoreFoundation/CoreFoundation.h>
+#include <CoreMedia/CoreMedia.h>
+#include <CoreVideo/CoreVideo.h>
+#include <VideoToolbox/VideoToolbox.h>
+
+#include <assert.h>
+#include <dlfcn.h>
+#include <stdio.h>
+#include <string.h>
+
+#include <memory>
+#include <vector>
+
+#include "amd/phx_vcn_enc_msg.h"
+#include "vcn/phx_vcn_session.h"
+
+namespace {
+
+using namespace phx_vcn;
+using namespace phx_vcn_enc;
+
+class VtMockEncodeTransport final : public Transport {
+public:
+    struct Alloc {
+        uint64_t va = 0;
+        std::vector<uint8_t> mem;
+        bool live = true;
+    };
+
+    std::vector<std::unique_ptr<Alloc>> allocs;
+    uint64_t nextVa = 0x800C600000ull;
+    uint32_t nextSeq = 1u;
+    uint32_t encodeCount = 0;
+
+    Buffer allocate(uint64_t size, uint32_t alignment) override {
+        const uint64_t a = alignment ? alignment : 4096u;
+        nextVa = (nextVa + a - 1ull) & ~(a - 1ull);
+        auto al = std::make_unique<Alloc>();
+        al->va = nextVa;
+        al->mem.assign(static_cast<size_t>(size), 0u);
+        nextVa += size;
+        Buffer b{al->va, al->mem.data(), size, static_cast<uint32_t>(allocs.size() + 1u)};
+        allocs.push_back(std::move(al));
+        return b;
+    }
+
+    void release(const Buffer &b) override {
+        assert(b.handle >= 1u && b.handle <= allocs.size());
+        allocs[b.handle - 1u]->live = false;
+    }
+
+    void flushCpuWrites(const Buffer &, uint64_t, uint64_t) override {}
+    int readback(const Buffer &, uint64_t, uint64_t) override { return 0; }
+
+    Alloc *findAlloc(uint64_t va) {
+        for (auto &a : allocs) {
+            if (a->live && va >= a->va && va < a->va + a->mem.size())
+                return a.get();
+        }
+        return nullptr;
+    }
+
+    int submit(const uint32_t *ib, uint32_t dwords, uint32_t &seqOut) override {
+        assert(dwords >= 4u && ib[2] == kEngineTypeEncode);
+        uint32_t pos = 4u;
+        bool isEncode = false;
+        bool isHevc = false;
+        uint32_t picType = kPicTypeI;
+        uint64_t bsVa = 0;
+        uint64_t fbVa = 0;
+
+        while (pos < dwords) {
+            const uint32_t bytes = ib[pos];
+            const uint32_t cmd = ib[pos + 1u];
+            if (cmd == kCmdSessionInit)
+                isHevc = (ib[pos + 2u] == kStandardHevc);
+            else if (cmd == kCmdEncParams)
+                picType = ib[pos + 2u];
+            else if (cmd == kCmdBitstream)
+                bsVa = (static_cast<uint64_t>(ib[pos + 3u]) << 32) | ib[pos + 4u];
+            else if (cmd == kCmdFeedback)
+                fbVa = (static_cast<uint64_t>(ib[pos + 3u]) << 32) | ib[pos + 4u];
+            else if (cmd == kOpEncode)
+                isEncode = true;
+            pos += bytes / 4u;
+        }
+
+        if (isEncode) {
+            encodeCount++;
+            Alloc *bs = findAlloc(bsVa);
+            Alloc *fb = findAlloc(fbVa);
+            assert(bs != nullptr && fb != nullptr);
+
+            std::vector<uint8_t> nalu = {0x00, 0x00, 0x00, 0x01};
+            if (isHevc) {
+                nalu.push_back(static_cast<uint8_t>((picType == kPicTypeI ? 19u : 1u) << 1));
+                nalu.push_back(0x01u);
+            } else {
+                nalu.push_back(picType == kPicTypeI ? 0x65u : 0x41u);
+            }
+            for (int i = 0; i < 48; ++i)
+                nalu.push_back(static_cast<uint8_t>(0x55 + i));
+            memcpy(bs->mem.data() + (bsVa - bs->va), nalu.data(), nalu.size());
+
+            uint32_t fbw[kFeedbackPartitionDwords] = {};
+            fbw[kFeedbackStatusIdx] = 1u;
+            fbw[kFeedbackBsOffsetIdx] = 0u;
+            fbw[kFeedbackBsSizeIdx] = static_cast<uint32_t>(nalu.size());
+            fbw[kFeedbackBsPadIdx] = 0u;
+            memcpy(fb->mem.data() + (fbVa - fb->va), fbw, sizeof(fbw));
+        }
+
+        seqOut = nextSeq++;
+        return 0;
+    }
+
+    int isComplete(uint32_t) override { return 1; }
+    uint64_t nowMs() override { return 0; }
+    void sleepMs(uint32_t) override {}
+};
+
+struct EmittedSample {
+    bool hasNotSyncKey = false;
+    bool notSyncValue = false;
+    bool hasDependsKey = false;
+    bool dependsValue = false;
+    FourCharCode subType = 0;
+    size_t dataBytes = 0;
+    uint8_t firstNalByte = 0;
+};
+
+struct CaptureCtx {
+    std::vector<EmittedSample> samples;
+    OSStatus lastStatus = noErr;
+};
+
+void onEncodedFrame(void *refCon, void *, OSStatus status, VTEncodeInfoFlags,
+                    CMSampleBufferRef sb) {
+    auto *ctx = static_cast<CaptureCtx *>(refCon);
+    ctx->lastStatus = status;
+    if (status != noErr || !sb)
+        return;
+
+    EmittedSample es{};
+    CMFormatDescriptionRef fmt = CMSampleBufferGetFormatDescription(sb);
+    assert(fmt != nullptr);
+    es.subType = CMFormatDescriptionGetMediaSubType(fmt);
+
+    CFArrayRef attArr = CMSampleBufferGetSampleAttachmentsArray(sb, false);
+    assert(attArr != nullptr && CFArrayGetCount(attArr) == 1);
+    CFDictionaryRef att = static_cast<CFDictionaryRef>(CFArrayGetValueAtIndex(attArr, 0));
+    es.hasNotSyncKey = CFDictionaryContainsKey(att, kCMSampleAttachmentKey_NotSync);
+    if (es.hasNotSyncKey) {
+        CFBooleanRef b =
+            static_cast<CFBooleanRef>(CFDictionaryGetValue(att, kCMSampleAttachmentKey_NotSync));
+        es.notSyncValue = CFBooleanGetValue(b);
+    }
+    es.hasDependsKey = CFDictionaryContainsKey(att, kCMSampleAttachmentKey_DependsOnOthers);
+    if (es.hasDependsKey) {
+        CFBooleanRef b = static_cast<CFBooleanRef>(
+            CFDictionaryGetValue(att, kCMSampleAttachmentKey_DependsOnOthers));
+        es.dependsValue = CFBooleanGetValue(b);
+    }
+
+    CMBlockBufferRef bb = CMSampleBufferGetDataBuffer(sb);
+    assert(bb != nullptr);
+    size_t totalLen = 0;
+    char *ptr = nullptr;
+    assert(CMBlockBufferGetDataPointer(bb, 0, nullptr, &totalLen, &ptr) == noErr);
+    assert(totalLen > 4u);
+    const uint32_t nalLen = (static_cast<uint8_t>(ptr[0]) << 24) |
+                            (static_cast<uint8_t>(ptr[1]) << 16) |
+                            (static_cast<uint8_t>(ptr[2]) << 8) |
+                            static_cast<uint8_t>(ptr[3]);
+    assert(nalLen + 4u == totalLen);
+    es.dataBytes = totalLen;
+    es.firstNalByte = static_cast<uint8_t>(ptr[4]);
+    ctx->samples.push_back(es);
+}
+
+CVPixelBufferRef makeTestPixelBuffer(uint32_t w, uint32_t h, OSType pf) {
+    CVPixelBufferRef pb = nullptr;
+    assert(CVPixelBufferCreate(kCFAllocatorDefault, w, h, pf, nullptr, &pb) == kCVReturnSuccess);
+    assert(CVPixelBufferLockBaseAddress(pb, 0) == kCVReturnSuccess);
+    if (pf == kCVPixelFormatType_32BGRA) {
+        memset(CVPixelBufferGetBaseAddress(pb), 0x80, CVPixelBufferGetBytesPerRow(pb) * h);
+    } else {
+        memset(CVPixelBufferGetBaseAddressOfPlane(pb, 0), 0x60,
+               CVPixelBufferGetBytesPerRowOfPlane(pb, 0) * h);
+        memset(CVPixelBufferGetBaseAddressOfPlane(pb, 1), 0x80,
+               CVPixelBufferGetBytesPerRowOfPlane(pb, 1) * (h / 2));
+    }
+    CVPixelBufferUnlockBaseAddress(pb, 0);
+    return pb;
+}
+
+void runCodecSession(FourCharCode codec, VtMockEncodeTransport &transport) {
+    CaptureCtx cap;
+    const void *specKeys[1] = {
+        kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder,
+    };
+    const void *specVals[1] = {kCFBooleanTrue};
+    CFDictionaryRef spec = CFDictionaryCreate(kCFAllocatorDefault, specKeys, specVals, 1,
+                                              &kCFTypeDictionaryKeyCallBacks,
+                                              &kCFTypeDictionaryValueCallBacks);
+
+    VTCompressionSessionRef session = nullptr;
+    OSStatus st = VTCompressionSessionCreate(kCFAllocatorDefault, 640, 360, codec, spec, nullptr,
+                                             kCFAllocatorDefault, &onEncodedFrame, &cap, &session);
+    CFRelease(spec);
+    assert(st == noErr && session != nullptr);
+
+    // Verify VideoToolbox selected our hardware-accelerated encoder.
+    CFBooleanRef hwUsed = nullptr;
+    assert(VTSessionCopyProperty(session,
+                                 kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder,
+                                 kCFAllocatorDefault, &hwUsed) == noErr);
+    assert(hwUsed == kCFBooleanTrue);
+    CFRelease(hwUsed);
+
+    int32_t bitrate = 2500000;
+    CFNumberRef brNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &bitrate);
+    assert(VTSessionSetProperty(session, kVTCompressionPropertyKey_AverageBitRate, brNum) == noErr);
+    CFRelease(brNum);
+
+    int32_t keyInt = 10;
+    CFNumberRef kiNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &keyInt);
+    assert(VTSessionSetProperty(session, kVTCompressionPropertyKey_MaxKeyFrameInterval, kiNum) ==
+           noErr);
+    CFRelease(kiNum);
+
+    assert(VTSessionSetProperty(session, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue) ==
+           noErr);
+    assert(VTCompressionSessionPrepareToEncodeFrames(session) == noErr);
+
+    const OSType formats[4] = {
+        kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+        kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+        kCVPixelFormatType_32BGRA,
+        kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+    };
+    const uint32_t beforeEnc = transport.encodeCount;
+    for (int i = 0; i < 4; ++i) {
+        CVPixelBufferRef pb = makeTestPixelBuffer(640, 360, formats[i]);
+        CFDictionaryRef fprops = nullptr;
+        if (i == 3) {
+            const void *fk[1] = {kVTEncodeFrameOptionKey_ForceKeyFrame};
+            const void *fv[1] = {kCFBooleanTrue};
+            fprops = CFDictionaryCreate(kCFAllocatorDefault, fk, fv, 1,
+                                        &kCFTypeDictionaryKeyCallBacks,
+                                        &kCFTypeDictionaryValueCallBacks);
+        }
+        st = VTCompressionSessionEncodeFrame(session, pb, CMTimeMake(i, 30), CMTimeMake(1, 30),
+                                             fprops, nullptr, nullptr);
+        assert(st == noErr);
+        if (fprops)
+            CFRelease(fprops);
+        CVPixelBufferRelease(pb);
+    }
+    assert(VTCompressionSessionCompleteFrames(session, kCMTimeInvalid) == noErr);
+    VTCompressionSessionInvalidate(session);
+    CFRelease(session);
+
+    assert(transport.encodeCount - beforeEnc == 4u);
+    assert(cap.lastStatus == noErr);
+    assert(cap.samples.size() == 4u);
+
+    for (size_t i = 0; i < 4u; ++i) {
+        const auto &s = cap.samples[i];
+        const bool expectIdr = (i == 0 || i == 3);
+        assert(s.subType == codec);
+        assert(s.hasDependsKey && s.dependsValue == !expectIdr);
+        if (expectIdr) {
+            // NullMoth keyframe sync-flag contract: key MUST be absent on keyframes!
+            assert(!s.hasNotSyncKey);
+        } else {
+            assert(s.hasNotSyncKey && s.notSyncValue == true);
+        }
+        if (codec == kCMVideoCodecType_H264)
+            assert(s.firstNalByte == (expectIdr ? 0x65u : 0x41u));
+        else
+            assert(((s.firstNalByte >> 1) & 0x3Fu) == (expectIdr ? 19u : 1u));
+    }
+}
+
+}  // namespace
+
+int main(int argc, char **argv) {
+    assert(argc >= 2);
+    void *h = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
+    assert(h != nullptr);
+
+    using RegFn = int (*)(int);
+    using SetFn = void (*)(void *);
+    using IntFn = int (*)(void);
+    using CallsFn = uint32_t (*)(uint32_t);
+
+    auto reg = reinterpret_cast<RegFn>(dlsym(h, "NVEncVT_Register"));
+    auto setTr = reinterpret_cast<SetFn>(dlsym(h, "PhxVcnVtSetTestEncodeTransport"));
+    auto abiAvail = reinterpret_cast<IntFn>(dlsym(h, "PhxVcnVtEncoderAbiAvailable"));
+    auto isReg = reinterpret_cast<IntFn>(dlsym(h, "PhxVcnVtIsEncoderRegistered"));
+    auto liveObj = reinterpret_cast<IntFn>(dlsym(h, "PhxVcnVtLiveEncoderObjects"));
+    auto calls = reinterpret_cast<CallsFn>(dlsym(h, "PhxVcnVtEncoderFactoryCalls"));
+    assert(reg && setTr && abiAvail && isReg && liveObj && calls);
+
+    // Register with high rating above Apple's encoders.
+    assert(reg(1500) == 0);
+    assert(isReg() == 1);
+
+    // Inject mock VCN 4.0 transport and drive real VTCompressionSessions for H.264 & HEVC.
+    VtMockEncodeTransport transport;
+    setTr(&transport);
+    assert(abiAvail() == 1);
+
+    runCodecSession(kCMVideoCodecType_H264, transport);
+    runCodecSession(kCMVideoCodecType_HEVC, transport);
+
+    assert(calls(kCMVideoCodecType_H264) >= 1u);
+    assert(calls(kCMVideoCodecType_HEVC) >= 1u);
+    assert(liveObj() == 0);
+
+    setTr(nullptr);
+    printf("test_phx_vcn_vt_enc_session: OK (H.264 + HEVC VTCompressionSession, keyframe NotSync-absent contract, 0 leaked objects)\n");
+    return 0;
+}

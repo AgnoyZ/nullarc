@@ -58,6 +58,16 @@ public:
     // Flushes CPU writes in [buf + off, buf + off + len) so the next submit sees them.
     virtual void flushCpuWrites(const Buffer &buf, uint64_t off, uint64_t len) = 0;
 
+    // Copies bytes the device wrote (typically the decoded target surface) back into buf.cpu
+    // [off, off + len). Transports whose CPU pointer aliases the device memory need nothing and keep
+    // the default no-op; a coherent all-MC arena transport issues the kernel's bounded read side.
+    virtual int readback(const Buffer &buf, uint64_t off, uint64_t len) {
+        (void)buf;
+        (void)off;
+        (void)len;
+        return 0;
+    }
+
     // Submits the IB (little-endian dwords) to the decode ring. On success returns 0 and stores a
     // sequence number the transport will report complete exactly when this IB has retired.
     virtual int submit(const uint32_t *ib, uint32_t dwords, uint32_t &seqOut) = 0;
@@ -65,6 +75,15 @@ public:
     // 1 when `seq` has retired, 0 when not yet, negative on a device error. A sequence number that
     // was never returned by submit() is refused.
     virtual int isComplete(uint32_t seq) = 0;
+
+    // One last bounded wait, attempted only after the session's polling budget is spent, so a
+    // wedged engine is captured by the kernel's own timeout diagnostics (register/ring dump and one
+    // bounded recovery) instead of the client giving up silently. Transports without a kernel-side
+    // wait keep the default: one more non-blocking poll. timeoutMs > 0.
+    virtual int waitBounded(uint32_t seq, uint32_t timeoutMs) {
+        (void)timeoutMs;
+        return isComplete(seq);
+    }
 
     // Monotonic milliseconds and a yield of (at least) `ms`. The session's wait budget is measured
     // with nowMs() across both, so polling time counts against it.
