@@ -26,6 +26,7 @@
 #include "../core/phx_vm.h"
 #include "../core/phx_sched.h"
 #include "../core/phx_ip.h"
+#include "../core/ip/gfxoff.h"
 #include "../core/pm_gate.h"
 #include "../core/power_transition.h"
 #include "../core/power_notify.h"
@@ -87,6 +88,21 @@ public:
 
     IOReturn adoptQueue(const uint64_t in[6]);
     IOReturn claimAccel();
+
+    // ---- opt-in idle GFXOFF (debug.phx_gfxoff, DEFAULT 0) ------------------------------------------------
+    // A refcounted active hold. ok = GFX is proven powered and the caller may touch GC registers; !ok = the wake
+    // failed (fail closed). With the gate off ok stays true and nothing was taken (taken == false). taken = a hold
+    // exists and is released by the destructor; it is true even for the Failed case, as the controller documents.
+    struct GfxoffGuard final {
+        PhxBringup *o = nullptr;
+        bool taken = false;
+        bool ok = true;
+        explicit GfxoffGuard(PhxBringup *owner);
+        ~GfxoffGuard();
+        GfxoffGuard(const GfxoffGuard &) = delete;
+        GfxoffGuard &operator=(const GfxoffGuard &) = delete;
+    };
+    static constexpr uint32_t kGfxoffIdleMs = phx::ip::kGfxoffDefaultIdleMs;
     // The client's wait for `seq` timed out: let the scheduler retain it as the first fault (capture-once).
     void     noteWaitTimeout(uint64_t seq, int32_t pid);
     // Read-only copy of the retained first-fault snapshot (debug selector 114).
@@ -205,6 +221,7 @@ public:
     // Registers the 65-row table once, on the first client (the live kext's lazy point).
     void registerSysctlsOnce();
     void registerVcnSysctls();
+    void registerGfxoffSysctls();
 
 private:
     // The adapters that hand core/ the device's GPU view. Separate objects: IOService keeps single inheritance.
@@ -247,6 +264,19 @@ private:
             return d->sched_.resultLockFree(t);
         }
     } surfaceRetire_;
+
+    // The GFXOFF controller's device view: the ONE SMU mailbox (under the Device's smuLock, a leaf, from a
+    // rank-Client caller), raw BAR0 dwords, a bounded spin, and the readiness predicate. Ready means the SMU
+    // has proven its table/mailbox (PmState::state == 1), the SMU/GFX/MES blocks are Ready and BOTH scheduler
+    // queues are adopted. Called by ip::Gfxoff with its own lock held (rank Client: ascending to the SMU leaf).
+    struct GfxoffHw final : public phx::ip::GfxoffIo {
+        PhxBringup *d = nullptr;
+        bool     smu(uint32_t msg, uint32_t arg) override;
+        uint32_t rd(uint32_t reg) override { return d && d->os_ ? phx_os_mmio_read(d->os_, reg) : 0; }
+        void     wr(uint32_t reg, uint32_t val) override { if (d && d->os_) phx_os_mmio_write(d->os_, reg, val); }
+        void     delayUs(uint32_t us) override { if (d && d->os_) phx_os_delay_us(d->os_, us); }
+        bool     ready() override;
+    } gfxoffHw_;
 
     // The VCN hardware backend the shell owns: the kernel-private VMID-0 windows, SMU PowerUpVcn/PowerDownVcn, the
     // VCN 4.0.2 DPG SRAM boot, WPTR kick and the fence page. It implements phx::vcn::Backend; every method is
@@ -377,6 +407,7 @@ private:
 
     void readFbLayout();
     void clearRingState();
+    void gfxoffTick();       // the PM tick's idle evaluation (a no-op unless debug.phx_gfxoff = 1)
     uint32_t smuPoll() const;
     bool pspWaitTos(uint32_t timeoutMs) const;
     IOReturn pspRunCmd(uint32_t cmdId, const uint32_t *unionWords, uint32_t nWords, uint64_t out[4]);
@@ -465,6 +496,15 @@ private:
     phx::mm::SurfaceShare   share_;
     phx::sched::SurfaceReady surfaces_;
     phx::ip::Device         ipDev_;
+    // debug.phx_gfxoff (RW, DEFAULT 0) and its read-only observables. Gate off = the controller is inert: no lock,
+    // no MMIO, no SMU, so boot/runtime register traffic is byte-identical to v0.4.0. The state/ref/counters are
+    // copied here by refreshSysctls so the rows stay plain int32 cells.
+    phx::ip::Gfxoff        gfxoff_;
+    int32_t                gfxoffGate_ = 0;
+    volatile int32_t       gfxoffMs_ = static_cast<int32_t>(kGfxoffIdleMs);
+    volatile int32_t       gfxoffStateSys_ = 0, gfxoffRefSys_ = 0, gfxoffEntriesSys_ = 0;
+    volatile int32_t       gfxoffErrorsSys_ = 0, gfxoffSdmaSys_ = -1, gfxoffWakesSys_ = 0;
+    uint32_t               gfxoffSeenResets_ = 0;
     phx::telemetry::PhxTelemetryTracker telemetry_;
     phx::vcn::Device        vcn_;
 

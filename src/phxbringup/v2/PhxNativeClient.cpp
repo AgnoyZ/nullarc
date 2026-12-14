@@ -300,6 +300,9 @@ IOReturn IOAccelPhxNativeClient::doReadRegs(IOExternalMethodArguments *a) {
     const uint64_t first = a->scalarInput[0];
     const bool tsc = first >= 0x16a2d && first + count <= 0x16a2d + 2;   // SMUIO GOLDEN_TSC: every client
     if (!privileged_ && !tsc) return kIOReturnNotPrivileged;
+    // A BAR0 read behind a parked GFX must wake it first (default off: no lock, no traffic).
+    PhxBringup::GfxoffGuard hold(owner_);
+    if (!hold.ok) return kIOReturnBusy;
     return owner_->readRegs(static_cast<uint32_t>(first), static_cast<uint32_t>(count),
                             static_cast<uint32_t *>(a->structureOutput));
 }
@@ -478,8 +481,15 @@ IOReturn IOAccelPhxNativeClient::doSubmit(IOExternalMethodArguments *a) {
     flushBos();
     if (owner_->gpuReady()) {
         if (!ensureVmid()) return kIOReturnNoResources;
+        // GFXOFF hold for the ring submission only: the scheduler takes gpuLock (rank Gpu) under it. Released
+        // before the BoTable bookkeeping below, whose lock is rank Client (same rank as the controller's).
         phx::sched::Ticket t{};
-        const phx::Status r = owner_->sched().submit(vmid_, gfx, va, dw, h.num_ibs, &t, proc_selfpid());
+        phx::Status r = phx::Status::NotReady;
+        {
+            PhxBringup::GfxoffGuard hold(owner_);
+            if (!hold.ok) return kIOReturnBusy;   // fail closed: never emit into a ring behind a parked GFX
+            r = owner_->sched().submit(vmid_, gfx, va, dw, h.num_ibs, &t, proc_selfpid());
+        }
         if (r != phx::Status::Ok) return statusToIor(r);
         emitted_ = t.seq;
         noteTicket(t.seq, t.generation);
