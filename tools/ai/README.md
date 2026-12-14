@@ -95,6 +95,31 @@ export NULLARC_AI_LLAMA_BENCH=/tmp/nullarc-ai-build/llama.cpp/build-vulkan/bin/l
 Reports are written under `build/ai/runs/<UTC>/` unless `--report-dir` is given.
 `build/` is ignored, so benchmark logs and model metadata never enter git.
 
+## Bounded Metal / MPS sanity probe (`phx_mtl_audit`)
+
+`tools/ai/phx_mtl_audit.m` is the opt-in Metal-side companion to `phx_vk_audit`.
+It never runs as part of `make test` and it refuses to dispatch unless the same
+Wave32 interlock holds (`RADV_PERFTEST` contains `cswave32` **and**
+`NVMTL_COMPUTE_WAVE_SIZE=32`) and all five Phx health counters are zero.
+
+```sh
+make phx-mtl-audit
+# device identity only, no pipeline and no GPU work:
+build/ai/phx_mtl_audit --api
+
+# bounded GPU checks, only after the interlock and a clean counter baseline:
+RADV_PERFTEST=cswave32 NVMTL_COMPUTE_WAVE_SIZE=32 \
+  build/ai/phx_mtl_audit --wave --mps
+```
+
+`--wave` dispatches one 64-lane workgroup and reads
+`[[thread_index_in_simdgroup]]`. The translator lowers that to SPIR-V
+`SubgroupLocalInvocationId`, so the observed maximum lane is the driver's real
+value: 31 means Wave32 (two subgroups), 63 means Wave64 (STOP). `--mps` runs a
+16x16 `MPSMatrixMultiplication` and compares the readback with the CPU.
+Neither mode implies that Apple NN/CoreML kernels are safe; see
+`docs/ITEM70-RT-VA-AI-MATRIX.md` for the audited boundaries.
+
 ## Offline tests
 
 ```sh

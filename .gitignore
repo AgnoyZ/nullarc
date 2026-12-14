@@ -3,6 +3,10 @@ build/
 # The Metal plugin's built bundle and its per-file objects (src/nmplugin/build.sh)
 src/nmplugin/NVMTLDriver.new
 src/nmplugin/build/
+# tools/rtprobe build outputs (tools/rtprobe/build.sh)
+tools/rtprobe/rtprobe
+tools/rtprobe/mtl_rt_probe
+tools/rtprobe/rayquery.spv
 dist/
 release/
 *.o
