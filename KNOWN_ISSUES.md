@@ -1,147 +1,69 @@
-# Known Issues — nullarc (RDNA3 on macOS)
+# Known Issues & Current Boundaries (`v0.4.0`)
 
-Эталонная платформа: Firebat U6C (AMD Ryzen 7 7840HS / H 255, Radeon 780M / RDNA3 gfx1103, macOS Sequoia / Tahoe 26.6.2).
-Репозиторий: `luuumi-dev/nullarc` (локально: `rdna3-driver`).
-
----
-
-## 1. Критические проблемы (S1)
-
-### [B-32] Падение приложений из-за исчерпания памяти (UMA reserve / VRAM buffer sprawl)
-- **Симптомы**: Приложения (Telegram, UserNotificationCenter) падают с `SIGBUS: FS pagein error: 94 Bad message` при обращении к общим библиотекам (например, `liblangid.dylib`). Своп забит (8.9 / 9.2 ГБ), `kernel_task` раздут до 14+ ГБ.
-- **Причина**:
-  1. 6.4 ГБ системной RAM наглухо зарезервировано под UMA GPU в BIOS, хотя драйвер использует первые ~128 МБ (PSP ring, TMR 20 МБ, firmware 64 МБ).
-  2. Буферы Metal в `PhxBringup` удерживают по 70–80 МБ wired memory на каждый процесс (50 клиентов = ~4 ГБ).
-  3. `nvmtl_desc_pool_open` открывал сразу по 32–36 МБ пула дескрипторов на процесс с первого draw call.
-- **Статус**: В работе / частичный обход.
-  - В `nvmtl_vk.c`: динамический рост пулов (256 сетов -> удвоение до 4096), staging buffer ограничен 4 МБ вне WindowServer.
-  - Требуется: уменьшить UMA в BIOS до 1 ГБ (через меню или NVRAM/ACPI).
-
-### [B-30] Зависание GPU при OpenCL / Compute вычислениях (Geekbench 6 Feature Matching)
-- **Симптомы**: Сложные compute-ядра вешают очередь GPU. Без аппаратного GPU reset зависание одной очереди подвешивает весь WindowServer, срабатывает сторожевой таймер macOS, система падает в ребут.
-- **Причина**: Отсутствие soft-recovery и изоляции очередей в `PhxBringup`.
-- **Статус**: Нужна проверка на железе.
-  - В `PhxBringup` (build 34) добавлен watchdog: если очередь не продвигает fence дольше `debug.phx_hang_ms` (3000 мс), через RLC safe mode в `SQ_CMD` посылается broadcast kill волн зависшего VMID. `hangprobe` успешно сбрасывает зависшие волны без падения WindowServer.
+Verified baseline platform: **ThinkBook 16 G6 AHP** (AMD Ryzen 7 8845H, Radeon 780M / RDNA 3 `gfx1103`, 2560×1600 120 Hz eDP, macOS Tahoe 26.7.2 `25G332`, strict AMFI enabled via `NMTrust.kext` + `NMTrustList.kext`).
+Repository: `AgnoyZ/nullarc` (forked from `luuumi-dev/nullarc`).
 
 ---
 
-## 2. Серьёзные функциональные дефекты (S2)
+## 1. Active Technical Gaps & Tracked Optimizations
 
-### [B-08] Сон и поведение при закрытии крышки (Sleep / Clamshell / DarkWake)
-- **Симптомы**: Ноутбук не уходит в полноценный сон при закрытии крышки или через меню Apple. Экран гаснет, но система остаётся в DarkWake (кулеры крутятся, процессор греется). При форсировании S3 через DSDT зависает намертво при пробуждении.
-- **Причина**:
-  1. В BIOS Firebat U6C отсутствует рабочий S3 (`_S3` переименован в `XS3`, переменная `SS3 = 0`). Платформа поддерживает только Modern Standby (S0ix) / S4 (Hibernation).
-  2. Без DSDT-патча `AppleACPIPlatform` блокирует переход в сон ошибкой `kPMPCIUnsupported`.
-  3. Драйверы `PhxBringup` и `PhxAMDFB` не зарегистрированы в Power Management (`IOService::PMinit`, `registerPowerDriver`), не обрабатывают смену питания (`setPowerState`). При выходе из сна BAR0, кольца MES/KIQ и регистры GPU сброшены, что приводит к Kernel Panic или зависанию без сети.
-- **Статус**: В работе (детальный план см. в архитектурном разделе ниже).
+### [KI-01] `tools/installer/` lags behind `v0.4.0` strict-AMFI & VCN layout
+- **Status**: In progress (P0).
+- **Detail**: The PR #11 unified installer (`tools/installer/`) predates PR #17–#21. Its `kmutil_create_aux()` does not yet preserve `/Library/Extensions/NMTrustList.kext`, `step_nvmtl()` does not automatically regenerate CDHashes into `NMTrustList.kext`, its daemon list still references retired `local.phxboot.plist` instead of `local.phxv2startup.plist` / `local.nullarc.phx-vcn.plist`, and it lacks automatic macOS OTA `PhxGPU` restore.
+- **Mitigation**: Until the installer upgrade lands, always pass `NMTrustList.kext` explicitly when rebuilding AuxKC and run `tools/security/gen-cdhash-manifest.py --emit-trust-list-kext` after any `NVMTLDriver.bundle` or GPU dylib rebuild.
 
-### [B-02] Белые вспышки и артефакты при системных алертах
-- **Симптомы**: Белое свечение или мусор в верхней строке при нажатии Ctrl+C, попытке клика по неактивному окну.
-- **Причина**: При отсутствии аудиовыхода macOS визуализирует алерты морганием экрана через CoreDisplay. На DCN-плоскости без аппаратного LUT это вызывало артефакты.
-- **Статус**: Нужна проверка (звук поднят в B-03, алерт перестал дергать экран).
+### [KI-02] v2 `PhxBringup` VRAM telemetry (`debug.phx_vram_used_bytes`) reports `0`
+- **Status**: In progress (P0).
+- **Detail**: `PhxBringupService` wires `clientOpen`/`clientClose`/`noteSubmit`/`addGpuTime` into `PhxTelemetryTracker` (`src/phxbringup/v2/PhxBringupService.cpp`), but does not forward `BoTable`/`UmaPool` allocation/free byte deltas. `debug.phx_uma_vram_bytes` and `debug.phx_mem_bytes` reflect real usage while `debug.phx_vram_used_bytes` stays `0`.
 
-### [B-24] Низкий FPS в 3D / OpenGL приложениях (Шахматы и др.)
-- **Симптомы**: OpenGL-игры и утилиты выдают 30–60 FPS с высоким потреблением CPU.
-- **Причина**: `IOSurface` OpenGL имеет шаг строки 9600 байт (не кратно 256), из-за чего кадрирование шло через CPU копирование 14 МБ. Кроме того, 43% времени OpenGL ждёт синхронного `SLSFlushSurface` от WindowServer.
-- **Статус**: В работе. Копирование переведено на GPU blit через страницы поверхности (падение времени с 13 мс до 0.45 мс). Ожидается устранение задержек очереди.
+### [KI-03] Idle GFXOFF not yet implemented in v2 `PhxBringup`
+- **Status**: In progress (P1).
+- **Detail**: `src/phxbringup/core/ip/sdma6.cpp` is currently a placeholder and v2 only exposes debug SMU `AllowGfxOff`/`DisallowGfxOff` opcodes. Without automatic idle GFXOFF, GFX clock sits at its 800 MHz DPM floor during desktop idle. Opt-in `debug.phx_gfxoff` (default off, with submit/VCN/reset interlocks) is planned based on upstream PR #25.
 
-### [B-25] Высокая нагрузка UE200 USB-Ethernet
-- **Симптомы**: USB-сетевая карта RTL8153 потребляет 1.5 ядра CPU (`AppleUserECM` ~79%, `kernel_task` ~67%, ~14k прерываний/с на XHC0).
-- **Причина**: Постоянный polling / активный трансфер драйвера ECM в macOS Sequoia/Tahoe.
-- **Статус**: Открыт. Обход — отключение адаптера при стабильном Wi-Fi.
+### [KI-04] VCN 4.0.2 currently covers H.264 / HEVC only (no AV1 / VP9 yet; extra decode CPU copy)
+- **Status**: In progress (P2).
+- **Detail**: `libphxvcnvt.dylib` implements H.264, HEVC Main, and HEVC Main10 (P010) hardware decode plus 8-bit H.264 / HEVC hardware encode. VCN 4.0.2 silicon natively supports AV1 (8/10-bit) and VP9 decode, as well as 10-bit HEVC Main10 encode and B-frames, which are not yet wired. Additionally, decoded frames currently copy through an intermediate `std::vector<uint8_t>` before copying into locked `CVPixelBuffer` planes.
 
-### [B-29] Сбои трансляции Metal2Vulkan в Geekbench 6 Metal (MPSGraph)
-- **Симптомы**: Geekbench 6 Metal падает на тесте Background Blur (`depthwiseConv_3x3`).
-- **Причина**: Closed-source транслятор `metal2vulkan` (NullMoth) не поддерживает объединение указателей Function vs Private storage в LLVM IR (`pointer merge storage mismatch`).
-- **Статус**: Открыт. Требуется либо доработка самого транслятора, либо трансляция через SPIR-V LLVM translation layer.
+### [KI-05] `phxdebug=1` boot-arg still required by boot-time `mesboot`
+- **Status**: Open architectural constraint.
+- **Detail**: Even with strict AMFI enabled via `NMTrust.kext`, userspace `mesboot` initializes KIQ/MES at boot via `PhxDebugClient` selectors (`102`, `108–112`), which require both UID 0 and `phxdebug=1`. Do **not** remove `phxdebug=1` from OpenCore `boot-args` until MES bring-up moves in-kernel or uses a dedicated one-shot boot selector.
 
----
+### [KI-06] Metal Vertex Amplification `count=2` & Metal-layer Ray Tracing end-to-end validation
+- **Status**: Tracked (P2).
+- **Detail**:
+  - RADV exposes `VK_KHR_multiview` (`maxMultiviewViewCount=8`), and `nvmtl_vertex_amplification.h` is in place, but the prebuilt `libnvmtl_translate.dylib` lacks `[[amplification_id]] → ViewIndex` lowering; `supportsVertexAmplificationCount:2` therefore stays safely `NO` ([docs/ITEM33-METAL-CAPABILITIES.md](docs/ITEM33-METAL-CAPABILITIES.md)).
+  - RDNA 3 hardware ray tracing (`VK_KHR_acceleration_structure` + `VK_KHR_ray_query`) is proven bit-exact on live 780M via `tools/rtprobe/`, while end-to-end Metal API (`MTLAccelerationStructure` + AIR→SPIR-V `ray_query`) readback validation is still queued.
 
-## 3. Средние и косметические проблемы (S3 / S4)
+### [KI-07] RDNA 3 Wave32 constraint for Apple Neural Network / MPS kernels
+- **Status**: Mitigated by hard interlock.
+- **Detail**: Apple `MPSNeuralNetwork` / `Espresso` shaders assume 32-lane simdgroup barriers and hard-lock RDNA 3 (`gfx1103`) under Wave64. `NVMTL_COMPUTE_WAVE_SIZE=32` (which auto-injects `RADV_PERFTEST=cswave32`) and scoped `NVMTL_ALLOW_NN` prevent Wave64 hangs. Some closed-source `metal2vulkan` AIR translation edge cases (such as Geekbench 6 Metal `MPSGraph` `depthwiseConv_3x3` pointer-storage merges) remain upstream translator limitations.
 
-### [B-01] Подключение USB-C устройств
-- **Симптомы**: При физическом подключении кабеля USB-C (iPhone и др.) система подвисает на 20–30 секунд.
-- **Причина**: EC шлет ACPI-событие, вызывая метод `\_SB.ALIB(0x0C)`. В DSDT метод падал с ошибкой `AE_AML_NO_RETURN_VALUE` (5 раз подряд), после чего macOS параллельно запускает сервисы синхронизации устройств.
-- **Статус**: Исправлено в `hardware/acpi/SSDT-ALIB.dsl` (.aml) — метод 0x0C возвращает Zero под Darwin.
+### [KI-08] System Integrity Protection (SIP) remains disabled
+- **Status**: Platform constraint.
+- **Detail**: While AMFI / Library Validation is now strictly enforced via `NMTrust.kext`, AuxKC management and `/System/Library/CoreServices/CoreTypes.bundle/Contents/Library/PhxGPU` still require `csr-active-config = 7F080000`.
 
-### [B-07] Отображение статуса Wi-Fi
-- **Симптомы**: Wi-Fi работает стабильно через `AirportItlwm 2.4.0`, но сетевой апплет пишет «Network Service Inactive» / «Ethernet». AirDrop и Handoff недоступны из-за ограничений Intel AX210 на версиях macOS 26.5+.
-
-### [B-28] Рывки курсора при включении Night Shift
-- **Симптомы**: При плавном включении/выключении Night Shift курсор подергивается в течение 2–3 секунд.
-- **Причина**: Отсутствие аппаратного LUT гаммы в `PhxAMDFB`. `CoreDisplay` программно просчитывал LUT для плоскости через `dispatch_apply` на всех ядрах CPU.
-- **Статус**: Исправлено в `src/phxaccel/accel/phxfb.cpp` (`getGammaTableCapabilities` и `getGammaTable`).
-
-### [B-10] Отсутствие аппаратного ускорения видео (VCN)
-- **Симптомы**: YouTube 4K / декодирование h.264/HEVC/AV1 полностью ложится на CPU.
-- **Причина**: Блок VCN 4.0.2 не инициализирован в `PhxBringup` и не связан с Apple VideoToolbox.
-- **Что есть (2026-11-28)**: последовательности запуска и остановки унифицированной очереди VCN 4.0 без DPG,
-  переписанные с Linux `vcn_v4_0_3_start()` / `_stop()` в `src/amd/phx_vcn40.h`; все 76 констант сверены со
-  значениями из заголовков Linux (`tests/test_phx_vcn40.cpp`). Инструмент `tools/phxctl/vcnboot.cpp` выполняет их
-  через уже существующие отладочные селекторы `PhxBringup`, без изменения кext. Прошивка `vcn_4_0_2.bin`
-  идентифицирована (linux-firmware, sha256 `5633a521…053c`, CRC-32 payload совпадает с заголовком).
-- **Измерено на железе (2026-11-28, с разрешения пользователя)**: PSP `LOAD_IP_FW` для VCN вернул статус 0 и
-  `fw_addr 0x8008a10000`; до и после этого 14 читаемых VCN-регистров обоих сегментов (включая PGFSM и power status)
-  читаются как `0xffffffff`. Путь чтения исправен (GOLDEN_TSC, GRBM_STATUS, ответ SMU), включённые функции SMU
-  совпадают с трассой Linux на этом же APU. В Linux первое же чтение `UVD_POWER_STATUS` даёт `0x101` без записи
-  в VCN и без сообщения SMU. Причина не установлена.
-- **Чего нет**: записи в VCN-регистры, `boot`, `ringtest`, `stop` не выполнялись.
-  DPG, прерывания, VM-flush, владение декодированными поверхностями и провайдер VideoToolbox не реализованы.
-  Очередь не регистрируется в `PhxBringup`, Mesa не отдаёт VCN-очередь.
-- **Вероятная причина (2026-11-28, по исходникам Linux, не измерено)**: `smu_v13_0_4_ppsmc.h` прямо говорит о
-  сообщении `0x07`: «Power up VCN; VCN is power gated by default». Linux шлёт `PowerUpVcn` в `smu_hw_init()` (`amdgpu_smu.c`) на пути APU безусловно,
-  строкой сразу после `EnableGfxImu` (0x16), который `bringup5.sh` уже шлёт; `0x07` и `0x22` на Маке не отправлялись. В ftrace этого нет, потому что он пишет только
-  `amdgpu_device_rreg/wreg`, а сообщения SMU идут мимо них; более ранний вывод «без сообщения SMU» был неверным.
-  На Маке это сообщение никогда не отправлялось: белый список отладочного SMU-селектора `PhxBringup` его не содержал.
-  Исправление — кандидат `tools/upstream34_layout/vcn_power.py` (базовый драйвер build34 не меняется),
-  `vcnboot powerup` / `powerdown`. Кандидат собран (`tools/build34_vcn_power_candidate.py`, бинарь `a352ae4e…`): контрольная сборка из базового
-  исходника побайтово равна принятому образу R1b `0414c221…`, импорты 375 = 375, в машинном коде отличается
-  один байт — битовая карта белого списка в `doDbgSmu` (установлены биты 6 и 7). Установка и откат —
-  `tools/vcn_power_trial.py` (проверен на поддельном EFI с настоящими образами). Не установлен и не загружен:
-  это замена инжектируемого при загрузке ядра, нужен отдельный приказ и перезагрузка. Подтверждением будет одно
-  `PowerUpVcn` и `UVD_POWER_STATUS = 0x101`.
-
-### [B-11] Внешние дисплеи (HDMI / Type-C DP)
-- **Симптомы**: Внешние мониторы не выводят изображение.
-- **Причина**: `PhxAMDFB` настроен только на встроенную eDP-панель. Дополнительные DCN-пайплайны и PHY не сконфигурированы.
-- **Статус**: В работе. Интегрированы модули DCN 3.1.4 и DMUB от Kreytus (`src/amd/phx_dcn314_*`, `phx_dmub_*`).
-
-### [B-33] Крэш обоев симулятора iOS (MercuryPosterExtension)
-- **Симптомы**: Симулятор каждые несколько минут выдает SIGFPE в `MTLSimDriver` (деление на 0 в `copyFromBuffer:sourceBytesPerRow:`).
-- **Причина**: Отсутствовал метод `-minimumTextureBufferAlignmentForPixelFormat:`.
-- **Статус**: Исправлено в `src/nmplugin/NVMTLDevice.m` (возвращает выравнивание 256), собрано и установлено на эталонный Mac.
+### [KI-09] macOS OTA updates can wipe `PhxGPU`
+- **Status**: Mitigation queued in P0 (`tools/installer/`).
+- **Detail**: macOS point updates (e.g. `26.7.2 → 26.7.3`) rebuild `/System/Library/CoreServices/CoreTypes.bundle/Contents/Library/`, deleting `PhxGPU` and causing `WindowServer` to fall back to the firmware framebuffer until restored (cf. upstream PR #43).
 
 ---
 
-## 4. Архитектурный план: Починка сна (B-08)
+## 2. Intentionally Deferred / Out of Scope on Current Hardware
 
-### Диагностика ограничений платформы Phoenix / Firebat
-1. **Отсутствие S3 (Suspend-to-RAM)**:
-   - В ACPI таблицах Phoenix firmware переведено на современный S0ix (Modern Standby). Классический S3 выключен производителем ноутбука. При попытке включить `_S3` через OpenCore ACPI rename контроллер питания не может корректно пробудить процессорные ядра и чипсет.
-2. **Путь решения: S4 Hibernation (Suspend-to-Disk / Safe Sleep)**:
-   - macOS переводит память в образ `sleepimage` и выключает питание.
-   - При старте OpenCore читает образ и восстанавливает контекст ядра.
+- **External displays (HDMI / USB-C DP)**: DCN 3.1.4 / DMUB headers exist in `src/amd/`, but multi-head / hotplug bring-up is deferred until external monitor test hardware is available.
+- **System Sleep / S4 Hibernation**: Phoenix laptops disable legacy S3 (`XS3`) in favor of S0ix; full S4 hibernate/wake validation with zero-copy is currently deferred.
+- **HDR10 on ThinkBook eDP**: The built-in CSOT `MNG007DA1-J` panel supports 10-bit SDR (`ARGB2101010`) @ 120 Hz natively, but has no HDR10 static metadata EDID block ([docs/ITEM47-10BIT-HDR10-BOUNDARY.md](docs/ITEM47-10BIT-HDR10-BOUNDARY.md)).
 
-### Необходимые шаги для реализации:
-1. **Перехват политики сна в macOS**:
-   - По умолчанию `X86PlatformPlugin` выбирает Sleep Type 7 (DeepIdle / S3 без сброса на диск).
-   - Необходимо зарегистрировать собственный `IOPMSystemSleepPolicyHandler` через:
-     ```cpp
-     IOPMrootDomain::callPlatformFunction(kIOPMInstallSystemSleepPolicyHandlerKey, ...);
-     ```
-     (встраивается в Lilu-плагин, например `PhxHDA` или отдельный модуль сна), принудительно возвращая `kIOPMSleepTypeHibernate` (S4).
-2. **Жизненный цикл GPU в `PhxBringup`**:
-   - `PhxBringup` должен реализовать интерфейс управления питанием:
-     - `PMinit()` / `registerPowerDriver()`.
-     - `setPowerState(ordinal, whichDevice)`:
-       - **Перед сном (Power State 0)**:
-         1. Приостановка диспетчеризации новых очередей (gate submit queue).
-         2. Дождаться завершения активных fence или принудительно остановить KIQ/MES.
-         3. Зафиксировать последний completed sequence number.
-       - **После пробуждения (Power State 1)**:
-         1. Повторить инициализацию контроллера: `bringup5` -> переинициализация GART -> загрузка прошивок MES -> подъем kiqsched.
-         2. Сохранить все существующие виртуальные буферы и маппинги таблиц страниц (они сохраняются в системной памяти в `sleepimage`).
-         3. Перепривязать контексты очередей (adopt) и разморозить submit.
-3. **Восстановление дисплея в `PhxAMDFB`**:
-   - Реализовать восстановление таймингов eDP и ШИМ-контроллера подсветки после восстановления питания DCN.
-   - Переинициализация DCN plane и возврат фреймбуфера без черного экрана.
+---
+
+## 3. Major Historical Issues Resolved in `v0.4.0`
+
+| Legacy ID | Issue | Resolution in `AgnoyZ/nullarc:main` |
+|---|---|---|
+| **B-10** | No hardware video decode/encode | Fixed in PR #17, #18, #20: VCN 4.0.2 coherent-MC kernel transport, Linux `vcn_v4_0_stop_dpg_mode` fix, `libphxvcnvt.dylib` H.264/HEVC decode & encode, zero-`dlopen` GUI auto-injection. |
+| **B-32** | UMA memory sprawl / 4 GiB UMA zero-corruption | Fixed via 4 GiB UMA pool + `clflush+mfence` in `zeroUmaRange()`, v2 `WiredBudget` (`6144 MiB` global cap) & overflow-safe quotas (PR #21). |
+| **B-15** | Apple NN / Preview PDF GPU hangs | Mitigated via dual-layer Wave32 + `RADV_PERFTEST=cswave32` hard interlock, scoped `NVMTL_ALLOW_NN`, and `nmplugin` set-0 descriptor array fix. |
+| **HW Cursor** | Hardware cursor rendered as solid white square | Fixed in PR #12 & PR #16: dedicated BAR0 128 KiB physical VRAM double-buffer (`0x80_00FC_0000` / `0x80_00FD_0000`), CNVC/HUBP gamut-bit clearing, and HUBP cursor TTU programming. |
+| **Brightness** | eDP brightness reset/clamped after display sleep or mode rebind | Fixed in PR #19: independent `phx::backlight::PowerState` + `fBlLock` separating user brightness from transient zero/dimming. |
+| **AMFI** | System-wide AMFI disabled (`amfi=0x80`, `AMFIPass`) | Fixed in PR #21: `NMTrust.kext` + AuxKC `NMTrustList.kext` per-CDHash + root-directory allow-list; strict AMFI restored system-wide. |
+| **B-07** | Intel AX210 Wi-Fi status / no AirDrop | Resolved on ThinkBook EFI (`AgnoyZ/thinkbook-16-g6-ahp-hackintosh` PR #3) via `ForbiddenItlwm 0.7.0` + `BTLEAdvFixup 0.9.13` + `-btleadv`. |
