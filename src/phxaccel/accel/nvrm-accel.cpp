@@ -51,6 +51,7 @@ static void               nvAccelWriteStamp(int index, unsigned int value);
 #include "phx_dcn_zerocopy.h"   // PhxSurfResolveEsc / PhxSurfPresentEsc: the kernel-to-kernel latch contract
 #include "phx_dcn_handoff.h"    // isScaledHidpiBacking / scaledAsleepNoOp: the scaled layout rule
 #include "phx_zc_async.h"       // Layer 3: the host-testable PhxAMDFB asynchronous flip state machine
+#include "phxfb_10bit.h"        // Item #47: CPU-copy modes for the 8/10-bit scanout depth
 #include <IOKit/IODeviceMemory.h>
 #include "tahoe_fwd.h"   // macOS 26: inherited slots Apple no longer exports, forwarded through its vtables
 #include "nvaccel_stubs.h"
@@ -1337,8 +1338,10 @@ static int gIopSse = 0;   // debug.nvaccel_iop_sse
 // user thread in a system call (WindowServer's), whose XMM registers the kernel does not save on entry, so the ten
 // used here are saved first and put back after (WindowServer hung four times in a row while the first version, without
 // this, was on; not proven to be the cause).
-// bytes: a non-zero multiple of 64; src and dst 16-byte aligned. l10r narrows ARGB2101010 to XRGB8888 on the way.
-static void nvIopRowSSE(const void *src, void *dst, unsigned long bytes, bool l10r)
+// bytes: a non-zero multiple of 64; src and dst 16-byte aligned. mode narrows ARGB2101010 to
+// XRGB8888 (kNarrow10To8) or copies 32-bit words unchanged (kCopyAsIs). kExpand8To10 must never
+// reach this function: the caller disables the SSE path for it and uses the scalar transform.
+static void nvIopRowSSE(const void *src, void *dst, unsigned long bytes, phx::fb10::CopyMode mode)
 {
     static const uint32_t kMask[16] __attribute__((aligned(16))) = {
         0x00ff0000u, 0x00ff0000u, 0x00ff0000u, 0x00ff0000u, 0x0000ff00u, 0x0000ff00u, 0x0000ff00u, 0x0000ff00u,
@@ -1350,7 +1353,7 @@ static void nvIopRowSSE(const void *src, void *dst, unsigned long bytes, bool l1
         "movdqa %%xmm4, 64(%0)\n\t" "movdqa %%xmm5, 80(%0)\n\t" "movdqa %%xmm6, 96(%0)\n\t" "movdqa %%xmm7, 112(%0)\n\t"
         "movdqa %%xmm8, 128(%0)\n\t" "movdqa %%xmm9, 144(%0)\n\t"
         : : "r"(save) : "memory");
-    if (l10r) {
+    if (mode == phx::fb10::kNarrow10To8) {
 #define NV_L10R_LANE(r) \
         "movdqa %%" r ", %%xmm8\n\t" "movdqa %%" r ", %%xmm9\n\t" \
         "psrld $6, %%" r "\n\t" "psrld $4, %%xmm8\n\t" "psrld $2, %%xmm9\n\t" \
@@ -1490,6 +1493,17 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
     if (ret != kIOReturnSuccess || !q.kva || q.pitch < 4 || !q.height) NVIOP_FAIL(kIOReturnNotReady, "framebuffer would not describe its scanout (0x%x kva %p pitch %u)", (unsigned)ret, q.kva, q.pitch);
     if (w != q.width || h != q.height) NVIOP_FAIL(kIOReturnBadArgument, "source %ux%u is not the scanout's %ux%u", w, h, q.width, q.height);
 
+    // Item #47: the aperture's ACTIVE depth decides the transform, not just the source fourcc.
+    // q.bitsPerComponent is 0 on a framebuffer that predates the field; that is the origin/main
+    // 8-bit rule. Depth 10 preserves l10r and expands BGRA; depth 8 keeps today's narrowing.
+    const phx::fb10::CopyMode copyMode = phx::fb10::copyModeFor(
+        q.bitsPerComponent == 10,
+        l10r ? phx::fb10::kPixelFormatL10r : phx::fb10::kPixelFormatBgra);
+    if (copyMode == phx::fb10::kRefuse)
+        NVIOP_FAIL(kIOReturnUnsupported, "scanout depth %u with source format 0x%x",
+                   q.bitsPerComponent, l10r ? phx::fb10::kPixelFormatL10r : phx::fb10::kPixelFormatBgra);
+    const bool expanding = copyMode == phx::fb10::kExpand8To10;
+
     // Layer 3: a copied frame must never race an in-flight asynchronous flip on this head. Drain
     // first (bounded, fail-closed) so returning the panel to HOME cannot be undone by a worker
     // that had not programmed yet. Idle async state makes this a no-op.
@@ -1522,26 +1536,26 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
     // Non-temporal stores (movnti, general registers only): the scan-out's system-RAM view (PhxFB) maps write-back
     // whatever cache mode it asks for, and plain stores left the frame in the CPU cache while the panel scanned the stale
     // DRAM under it, in stripes (2026-10-20). Through the BAR (uncached) they behave as plain stores.
-    const bool wide = ((((uintptr_t)src | (uintptr_t)d) & 7) == 0) && !(spr & 1) && !(dpr & 1);
-    const bool sse = gIopSse && ((((uintptr_t)src | (uintptr_t)d) & 15) == 0) && !(spr & 3) && !(dpr & 3);
+    const bool wide = !expanding && ((((uintptr_t)src | (uintptr_t)d) & 7) == 0) && !(spr & 1) && !(dpr & 1);
+    const bool sse = !expanding && gIopSse && ((((uintptr_t)src | (uintptr_t)d) & 15) == 0) && !(spr & 3) && !(dpr & 3);
     // Equal packed strides are one continuous copy. Save/restore XMM state
     // once for that frame, retaining the row path for padding, tails or
     // unequal pitches. No source ownership or completion boundary changes.
     if (h && sse && words >= 16 && !(words & 15u) && words == spr && words == dpr) {
-        nvIopRowSSE((const void *)src, (void *)(uintptr_t)d, (unsigned long)h * words * 4, l10r);
+        nvIopRowSSE((const void *)src, (void *)(uintptr_t)d, (unsigned long)h * words * 4, copyMode);
     } else for (unsigned y = 0; y < h; y++) {
         const volatile unsigned int *sp = src + (unsigned long)y * spr;
         volatile unsigned int *dp = d + (unsigned long)y * dpr;
         unsigned x = 0;
         if (sse && words >= 16) {
             x = words & ~15u;   // 64-byte steps; the rest of the row takes the paths below
-            nvIopRowSSE((const void *)sp, (void *)(uintptr_t)dp, (unsigned long)x * 4, l10r);
+            nvIopRowSSE((const void *)sp, (void *)(uintptr_t)dp, (unsigned long)x * 4, copyMode);
         }
         if (wide) {
             const volatile uint64_t *sq = (const volatile uint64_t *)sp;
             uint64_t *dq = (uint64_t *)(uintptr_t)dp;
             const unsigned pairs = words / 2;
-            if (l10r) {
+            if (copyMode == phx::fb10::kNarrow10To8) {
                 for (unsigned i = x / 2; i < pairs; i++) {
                     const uint64_t v = sq[i];
                     const uint64_t px = ((v >> 6) & 0x00ff000000ff0000ull) | ((v >> 4) & 0x0000ff000000ff00ull) | ((v >> 2) & 0x000000ff000000ffull);
@@ -1555,7 +1569,7 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
         unsigned int *dw = (unsigned int *)(uintptr_t)dp;
         for (; x < words; x++) {
             const unsigned v = sp[x];
-            const unsigned px = l10r ? 0xff000000u | ((v >> 6) & 0xff0000u) | ((v >> 4) & 0xff00u) | ((v >> 2) & 0xffu) : v;
+            const unsigned px = phx::fb10::transformPixel(copyMode, v);
             __asm__ __volatile__("movnti %1, %0" : "=m"(dw[x]) : "r"(px));
         }
     }
@@ -3207,10 +3221,17 @@ static bool nvAccelCopyToScanout(IOAccelResource2 *res)
     const unsigned spr = pitch / 4, dpr = q.pitch / 4;
     const volatile unsigned int *s = (const volatile unsigned int *)vm->fKva;
     volatile unsigned int *d = (volatile unsigned int *)q.kva;
+    // Item #47: an NVResource is an 8-bit surface. When the framebuffer is scanning 10-bit,
+    // expand instead of copying raw BGRA into an ARGB2101010 aperture.
+    const bool expand = q.bitsPerComponent == 10;
     for (unsigned y = 0; y < rows; y++) {
         const volatile unsigned int *sp = s + (unsigned long)y * spr;
         volatile unsigned int *dp = d + (unsigned long)y * dpr;
-        for (unsigned x = 0; x < words; x++) dp[x] = sp[x];
+        if (expand)
+            for (unsigned x = 0; x < words; x++)
+                dp[x] = phx::fb10::transformPixel(phx::fb10::kExpand8To10, sp[x]);
+        else
+            for (unsigned x = 0; x < words; x++) dp[x] = sp[x];
     }
     nvScanoutCopies++;
     if (nvScanoutCopies <= 3 || nvScanoutCopies == NVSCANOUT_COPY_MAX)
