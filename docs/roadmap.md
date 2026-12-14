@@ -1,80 +1,59 @@
-# Дорожная карта разработки драйвера RDNA 3 (Roadmap)
+# NullArc Roadmap (`AgnoyZ/nullarc`)
 
-**Принцип:** Поэтапная разработка в порядке возрастания сложности с обязательным тестированием и доказательством каждого шага. Никаких обещаний полного 3D-ускорения до завершения базовых фаз инициализации.
-
----
-
-## Этап 0. Идентификация оборудования и настройка тестового стенда
-- **Техническая цель:** Получить исчерпывающий аппаратный паспорт целевого ноутбука (PCI ID, ревизии IP-блоков, версия VBIOS, топология видеовыходов), настроить двусторонний защищенный канал управления между `drip-pc` и ноутбуком, подготовить механизм безопасной аварийной загрузки.
-- **Необходимые исходники и документация:** Утилиты `lspci`, `dmidecode`, `dmesg`, спецификации PCI-SIG, таблица устройств AMD.
-- **Предполагаемые изменения:** Создание скриптов диагностики и тестовых окружений на ноутбуке (USB-flash с A/B загрузкой или отдельный SSD раздел).
-- **Тесты:** Проверка связи по сети/SSH, сбор полных дампов ACPI, VBIOS (через sysfs/rom), проверка работы скрипта отката без физического вмешательства.
-- **Критерии завершения:** Полный отчет о целевом GPU сохранен в `docs/environment.md`; тестовый канал верифицирован.
-- **Риски:** Ноутбук зависает намертво при тестировании; риск потери связи.
-- **Зависимости:** Нет.
+**Engineering principle**: Staged, evidence-driven bring-up and optimization. Every kernel, display, video, and security milestone ships with offline regression tests (ASan/UBSan or Python harness), a reversible backup/rollback script, and live Radeon 780M (`gfx1103`, macOS Tahoe 26.7.2) acceptance with zero GPU/display faults.
 
 ---
 
-## Этап 1. Хостовые юнит-тесты и чистая архитектурная модель (Host Pure Logic)
-- **Техническая цель:** Создать изолированные C/C++ структуры данных и логику без привязки к оборудованию, собираемые и проверяемые на основном ПК (`drip-pc`) под ASan/UBSan.
-- **Необходимые исходники и документация:** `rebar_pure.h`, `amdgpu_ucode_extract.h` из Cobalt64, заголовки регистров RDNA 3 из Linux ядра (`amdgpu_discovery.h`, `soc15_hw_ip.h`).
-- **Предполагаемые изменения:** Реализация калькулятора BAR0/ReBAR для RDNA 3, парсера бинарных структур IP Discovery (таблицы v1/v2 из VBIOS), парсера заголовков микрокодов RDNA 3.
-- **Тесты:** Набор автоматических тестов `test_rebar`, `test_ip_discovery`, `test_fw_extract` на `drip-pc`.
-- **Критерии завершения:** 100% прохождение юнит-тестов под Clang AddressSanitizer и UndefinedBehaviorSanitizer на `drip-pc`.
-- **Риски:** Нулевые для оборудования (код выполняется исключительно в пользовательском пространстве хоста).
-- **Зависимости:** Этап 0 (нужны дампы структур реального GPU).
+## Completed Milestones (Shipped in `v0.4.0`, PR #1–#22)
+
+### Phase 1 — RDNA 3 Core Bring-Up, Memory Coherence & Power Management
+- PSP v13 firmware staging, SMU/IMU bring-up, MES v11 queue scheduling, and per-process GPUVM in `PhxBringup.kext` v2 (`kKextBuild=36`).
+- Full 4 GiB UMA VRAM heap (`phx_uma_vram=2`) with `clflush+mfence` coherence fix and global `WiredBudget` (`6144 MiB` cap).
+- Dual-layer Wave32 + auto-injected `RADV_PERFTEST=cswave32` safety interlock, scoped `NVMTL_ALLOW_NN`, and `nmplugin` set-0 descriptor array fix.
+- Persistent SMU GPU power management (`cg=1`, `mode=1`) and Zen 4 `PhxCPPC.kext` (`EPP=128`), plus cold-boot desktop load optimization (~15–16 s faster zero-copy/VCN readiness).
+
+### Phase 2 — DCN 3.1.4 Zero-Copy Display Pipeline
+- Layer-3 asynchronous zero-copy flip thread (`debug.phxfb_zerocopy=1`, `debug.phxfb_zc_async=1`, PR #9) and scaled HiDPI `NVMTL_PHX_SURFSHARE` zero-copy (PR #10).
+- Dedicated BAR0 128 KiB physical VRAM double-buffered DCN 3.1.4 hardware cursor with CNVC/HUBP gamut-bit clearing and TTU programming (`debug.phxfb_hwcursor=1`, PR #12 & #16).
+- Opt-in 10-bit SDR (`ARGB2101010`, `debug.phxfb_10bit`, PR #13) with dynamic 11↔22 mode-table refresh and `EBUSY` sysctl gate.
+- Independent eDP backlight state machine (`phx::backlight::PowerState` + `fBlLock`, PR #19) preserving exact user brightness across display sleep/wake and mode rebinds.
+
+### Phase 3 — Metal Compatibility, Shader Caches & Local AI
+- Persistent verified `NVC1` / `ag1` / `vkpipe1` shader caches (PR #1), Metal device-loss recovery (PR #2), per-app compile profiles (PR #3), packed YUV 4:2:2 (PR #4), event-wait benchmark harness (PR #5), RADV-probed Metal capabilities (PR #6), and AIR imageblock fixes (PR #7).
+- Wave32-interlocked local AI inference wrapper on RADV Vulkan (`tools/ai/nullarc-ai.sh`, PR #14) and live 780M Vulkan hardware ray-tracing verification (`tools/rtprobe/`, PR #15).
+
+### Phase 4 — VCN 4.0.2 VideoToolbox Hardware Decode & Encode
+- v2 `PhxBringup` coherent all-MC VCN 4.0.2 transport with Linux-aligned `vcn_v4_0_stop_dpg_mode` power-down contract (PR #17).
+- `libphxvcnvt.dylib` VideoToolbox plugin for H.264 / HEVC Main / HEVC Main10 (P010) decode and H.264 / HEVC encode (PR #18).
+- Signed `NVMTLDriver.bundle` repack with embedded `libnmxvt.dylib` / `libnvencvt.dylib` and `NVMTL_VCNVT=1` automatic zero-`dlopen` GUI injection (PR #20).
+
+### Phase 5 — Kernel/Userspace Security Hardening & Strict AMFI
+- v2 CSPRNG 64-bit `SurfaceShare` cookie with constant-time compare, overflow-safe `BoTable`/`WiredBudget` arithmetic, WindowServer selector-22 guard, and `nvmtl_safe_fopen` (`O_NOFOLLOW | O_CLOEXEC`, regular single-link owner checks) (PR #21).
+- `NMTrust.kext` 1.0.0 (Lilu plugin) + AuxKC `NMTrustList.kext` per-CDHash + root-directory allow-list, removing `AMFIPass.kext` and `amfi=0x80` / `amfi_get_out_of_my_way=0x1` system-wide.
 
 ---
 
-## Этап 2. Микрокод и базовая инициализация шины (PCIe Discovery & Firmware Loading)
-- **Техническая цель:** Инициализация устройства на шине PCIe, чтение BAR-регистров, таблиц IP Discovery реального GPU, загрузка микрокодов в системную память и их передача процессору безопасности PSP v13.
-- **Необходимые исходники и документация:** Linux kernel `drivers/gpu/drm/amd/amdgpu/psp_v13_0.c`, `amdgpu_ucode.c`, микрокоды `linux-firmware` для целевого GPU (`gc_11_*`, `psp_13_*`).
-- **Предполагаемые изменения:** Портирование подсистемы PSP v13.0, настройка буфера TMR (Trusted Memory Region), отправка команды загрузки FW через кольцевой буфер PSP.
-- **Тесты:** Проверка статуса регистров PSP (чтение `MP0_SMN_C2PMSG_*`), подтверждение успешной загрузки микрокода PSP/SMU в системном журнале.
-- **Критерии завершения:** PSP отвечает статусом готовности, микрокод успешно валидирован контроллером безопасности AMD.
-- **Риски:** Ошибка в инициализации PSP приводит к зависанию шины PCIe или сбросу хоста (требуется автоматический сторожевой таймер / watchdog).
-- **Зависимости:** Этап 1.
+## Active Roadmap (`v0.5.0` Track)
+
+### P0 — Deployment Safety & Telemetry Correctness
+- **Unified Installer `v0.4.0` Upgrade**: Preserve & auto-regenerate `NMTrustList.kext` in AuxKC on driver updates, track all v2/VCN/zerocopy/PM LaunchDaemons and scripts in-repo, and add macOS OTA `PhxGPU` self-heal recovery (inspired by upstream PR #43).
+- **v2 VRAM Telemetry Fix**: Wire `BoTable`/`UmaPool` alloc/free deltas into `PhxTelemetryTracker` so `debug.phx_vram_used_bytes` and per-process VRAM telemetry report real values.
+
+### P1 — Idle Power Efficiency & 120 Hz Frame Latency
+- **Opt-In Idle GFXOFF (`PhxBringup` v2)**: Implement fail-closed, refcount-interlocked `debug.phx_gfxoff` (default `0`, verifying SDMA0 unhalt before enabling and disallowing across submits/VCN/resets; cf. upstream PR #25) while keeping `kKextBuild=36`.
+- **Per-App Runtime Sync Profiles & 120 Hz Profiling**: Extend `nvmtl_app_profile.h` with cache-invariant runtime sync overrides so heavy surface-commit waits (`NVMTL_SURFACE_COMMIT_WAIT`, etc.) can be scoped to camera/conferencing apps, and unify `NVMTL_VCNVT` / `NVMTL_VCN_VT`.
+
+### P2 — VCN 4.0.2 Codec Expansion & Metal/AI Closure
+- **VCN 4.0.2 AV1 / VP9 Decode, Zero-Redundant-Copy & Encoder Enhancements**: Remove the intermediate `std::vector` decode copy (direct-to-`CVPixelBuffer` plane readback), add VCN 4.0.2 VP9 & AV1 (8/10-bit) hardware decode pipelines, and add HEVC Main10 10-bit hardware encode + B-frame assessment/support.
+- **Metal Ray Tracing End-to-End & Wave32 AI Matrix**: Validate Metal API `MTLAccelerationStructure` + `ray_query` readback on live 780M, track `libnvmtl_translate` `[[amplification_id]]` lowering for Vertex Amplification `count=2`, and expand audited Wave32 local AI coverage.
+
+### P3 — Ongoing Security & Architecture Hygiene
+- Trim `NMTrustList.kext` to the minimal live 7-CDHash set and keep repo/docs/worktrees aligned with releases.
+- Long-term: eliminate the remaining `phxdebug=1` requirement by moving MES boot initialization in-kernel or behind a one-shot boot-latch selector.
 
 ---
 
-## Этап 3. Инициализация контроллера памяти и адресного пространства (GMC v11.0 & GART)
-- **Техническая цель:** Конфигурация контроллера памяти GMC v11.0, настройка таблиц страниц GART (Graphics Address Remapping Table) и виртуальной памяти GPU (GPU VM).
-- **Необходимые исходники и документация:** Linux `gmc_v11_0.c`, спецификация AMD RDNA 3 Memory Hub.
-- **Предполагаемые изменения:** Инициализация VRAM-апертуры, FB-локации, системной апертуры, выделение корневой таблицы страниц VM, маппинг страниц системной памяти (GTT) и видеопамяти (VRAM).
-- **Тесты:** Тестовая запись через CPU в GART и проверка чтения контроллером GPU (проверка сходимости физических и виртуальных адресов).
-- **Критерии завершения:** Корректный доступ к VRAM без Page Fault в контроллере GMC.
-- **Риски:** Ошибочный маппинг может вызвать повреждение системной памяти хоста через DMA (IOMMU на тестовой машине должен быть обязательно включен для изоляции!).
-- **Зависимости:** Этап 2.
+## Deferred (Pending Hardware / Scope Priority)
 
----
-
-## Этап 4. Движок DMA и кольцевой буфер команд (SDMA v6.0 & GFX Ring Buffer)
-- **Техническая цель:** Запуск очередей DMA (SDMA v6.0) и графического кольцевого буфера GFX11 CP (Command Processor) для исполнения команд GPU.
-- **Необходимые исходники и документация:** Linux `sdma_v6_0.c`, `gfx_v11_0.c`, спецификация AMD PM4 Packet Architecture.
-- **Предполагаемые изменения:** Выделение кольцевых буферов (ring buffers), инициализация дверных звонков (doorbells), настройка указателей чтения/записи (RPTR/WPTR).
-- **Тесты:** Отправка тестового пакета `PACKET3(PKT3_NOP, ...)` и пакета записи забора (`PACKET3(PKT3_WRITE_DATA, ...)`) с проверкой инкремента счетчика завершения (fence).
-- **Критерии завершения:** GPU успешно выполняет NOP и запись забора в память, прерывание IH (Interrupt Handler) фиксирует завершение задачи.
-- **Риски:** Зависание кольцевого буфера (Ring Hang), требуется алгоритм программного сброса движка (soft-reset).
-- **Зависимости:** Этап 3.
-
----
-
-## Этап 5. Базовый вывод изображения (Display Controller DCN 3.x Scanout)
-- **Техническая цель:** Установка базового видеорежима (Scanout) на встроенном экране ноутбука (eDP) или внешнем HDMI/DisplayPort без аппаратного 3D.
-- **Необходимые исходники и документация:** Исходники Linux DC (`drivers/gpu/drm/amd/display/dc/dcn32` или `dcn314`), спецификация VESA EDID/DisplayID.
-- **Предполагаемые изменения:** Настройка тактовых генераторов дисплея (DISPCLK/DPPCLK), конфигурация HUBP, DPP и OTG на считывание кадрового буфера из VRAM.
-- **Тесты:** Вывод тестового статического паттерна (цветные полосы, градиент) в кадровый буфер и фиксация стабильного изображения на экране.
-- **Критерии завершения:** Стабильный вывод кадрового буфера без срывов синхронизации и артефактов мерцания.
-- **Риски:** Неверные тайминги могут вызвать отключение экрана или некорректную подачу питания на панель eDP.
-- **Зависимости:** Этап 4.
-
----
-
-## Этап 6. Пользовательский интерфейс и стек ускорения (UserClient / Mesa RADV / Metal)
-- **Техническая цель:** Подключение пространства пользователя: аллокация буферов через UserClient, запуск Vulkan через Mesa RADV (нативный GFX11) и трансляция Metal/SPIR-V.
-- **Необходимые исходники и документация:** Mesa RADV (`src/amd/vulkan`), Cobalt64 `mesa-patches`, `tools/native/navi48metal`.
-- **Предполагаемые изменения:** Адаптация Winsys бэкенда RADV под клиент RDNA 3, компиляция тестовых графических пайплайнов под `gfx110x`.
-- **Тесты:** Запуск тестовых треугольников (`tri`), синтетических тестов вычислений и рендеринга вне экрана (offscreen rendering).
-- **Критерии завершения:** Успешный рендеринг тестовой сцены с аппаратным ускорением и чтение верифицированных пикселей обратно в память.
-- **Риски:** Сложные зависания контекста при параллельном исполнении команд.
-- **Зависимости:** Этап 5.
+- External display support (HDMI / USB-C DP hotplug and multi-pipe DCN 3.1.4).
+- Full system S4 hibernation/wake validation with zero-copy enabled.
