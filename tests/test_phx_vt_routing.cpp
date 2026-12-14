@@ -137,7 +137,7 @@ DecoderRegistration makeRegistration(const std::string &id, Codec codec, uint32_
 void testRegistrationSelectionAndFallback() {
     auto state = std::make_shared<MockState>();
     Registry registry = makeRegistry(state);
-    assert(registry.count() == 3u);
+    assert(registry.count() == 7u);
 
     const FormatDescription avcHigh = makeFormat(Codec::Avc1, Profile::AvcHigh, 1920, 1080, 8);
     RouteResult route = registry.route(avcHigh);
@@ -155,6 +155,26 @@ void testRegistrationSelectionAndFallback() {
     const FormatDescription hevcMain10 = makeFormat(Codec::Hvc1, Profile::HevcMain10, 3840, 2160, 10);
     route = registry.route(hevcMain10);
     assert(route.selected && route.index == 2);
+    assert(registry.at(route.index)->outputFormat == PixelFormat::P010);
+
+    const FormatDescription vp9Profile0 = makeFormat(Codec::Vp9, Profile::Vp9Profile0, 1920, 1080, 8);
+    route = registry.route(vp9Profile0);
+    assert(route.selected && route.index == 3);
+    assert(registry.at(route.index)->outputFormat == PixelFormat::Nv12);
+
+    const FormatDescription vp9Profile2 = makeFormat(Codec::Vp9, Profile::Vp9Profile2, 1920, 1080, 10);
+    route = registry.route(vp9Profile2);
+    assert(route.selected && route.index == 4);
+    assert(registry.at(route.index)->outputFormat == PixelFormat::P010);
+
+    const FormatDescription av1Main8 = makeFormat(Codec::Av1, Profile::Av1Main, 1920, 1080, 8);
+    route = registry.route(av1Main8);
+    assert(route.selected && route.index == 5);
+    assert(registry.at(route.index)->outputFormat == PixelFormat::Nv12);
+
+    const FormatDescription av1Main10 = makeFormat(Codec::Av1, Profile::Av1Main, 1920, 1080, 10);
+    route = registry.route(av1Main10);
+    assert(route.selected && route.index == 6);
     assert(registry.at(route.index)->outputFormat == PixelFormat::P010);
 
     // H.264 High 10 is a real profile this candidate does not support.

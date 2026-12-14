@@ -52,6 +52,8 @@ constexpr uint32_t kCoherentArenaRingDwords = 1024u;               // kernel def
 // The client-side pieces that live inside that same arena.
 constexpr uint64_t kCoherentSessionContextBytes = 128ull * 1024ull;  // RDECODE_SESSION_CONTEXT_SIZE
 constexpr uint64_t kCoherentEmbeddedBytes = 4ull * 1024ull;          // messages + IT tables (< 2 KiB)
+constexpr uint64_t kCoherentVp9EmbeddedBytes = 3584ull;              // align256(844 + 120) + 2560
+constexpr uint64_t kCoherentAv1EmbeddedBytes = 25344ull;             // align256(844 + 3584) + 20736
 constexpr uint64_t kCoherentBitstreamFloorBytes = 64ull * 1024ull;   // decoder kMinBitstreamBytes
 constexpr uint64_t kCoherentIbBytes = 4ull * 1024ull;                // kIbBufferBytes
 constexpr uint64_t kCoherentIoMarginBytes = 64ull * 1024ull;         // page rounding + allocator slack
@@ -81,12 +83,66 @@ inline uint64_t coherentSurfaceBytes(uint32_t width, uint32_t height, uint32_t b
     return coherentAlignUp(luma + chroma, 256ull);
 }
 
+inline uint64_t coherentVp9HwContextBytes(uint32_t bitDepth) {
+    if (bitDepth != 8 && bitDepth != 10)
+        return 0;
+    uint64_t bytes = 2304ull * 5ull + 32ull * 2ull * 128ull * 68ull +
+                     9ull * 64ull * 2ull * 128ull * 68ull + 8ull * 2ull * 2ull * 8192ull;
+    if (bitDepth == 10)
+        bytes += 8ull * 2ull * 4096ull;
+    return bytes;
+}
+
+inline uint64_t coherentAv1HwContextBytes(uint32_t av1Version, uint32_t bitDepth = 8) {
+    if ((bitDepth != 8 && bitDepth != 10) ||
+        (av1Version != 0u && av1Version != 1u && av1Version != 2u))
+        return 0;
+    const uint64_t frameCtx = av1Version == 0u ? 22528ull : 20480ull;
+    uint64_t ctx = 13ull * frameCtx + 9ull * 64ull * 34ull * 512ull +
+                   9ull * 64ull * 34ull * 256ull * 5ull;
+    const uint64_t pitch64 = coherentAlignUp(32ull * 68ull, 256ull) * 2ull;
+    const uint64_t pitch128 = coherentAlignUp(32ull * 34ull, 256ull) * 2ull;
+    const uint64_t lf64 = pitch64 * (coherentAlignUp(1728ull, 64ull) / 64ull);
+    const uint64_t lf128 = pitch128 * (coherentAlignUp(3008ull, 64ull) / 64ull);
+    const uint64_t maxLf = lf64 > lf128 ? lf64 : lf128;
+    if (av1Version == 2u) {
+        const uint64_t alignedHeight = coherentAlignUp(4352ull, 64ull) / 64ull;
+        const uint64_t superres = alignedHeight * coherentAlignUp((78ull + 2ull) * 3ull * 32ull, 256ull);
+        ctx += (maxLf + superres) * 2ull + 68ull * 512ull;
+        return ctx;
+    }
+    const uint64_t superres64 = pitch64 * (coherentAlignUp(3232ull, 64ull) / 64ull);
+    const uint64_t superres128 = pitch128 * (coherentAlignUp(6208ull, 64ull) / 64ull);
+    const uint64_t output64 = pitch64 * (coherentAlignUp(1312ull, 64ull) / 64ull);
+    const uint64_t output128 = pitch128 * (coherentAlignUp(2336ull, 64ull) / 64ull);
+    const uint64_t fg64 = pitch64 * (coherentAlignUp(384ull, 64ull) / 64ull);
+    const uint64_t fg128 = pitch128 * (coherentAlignUp(640ull, 64ull) / 64ull);
+    const uint64_t maxSr = superres64 > superres128 ? superres64 : superres128;
+    const uint64_t maxOut = output64 > output128 ? output64 : output128;
+    const uint64_t maxFg = fg64 > fg128 ? fg64 : fg128;
+    ctx += (maxLf + maxSr + maxOut + maxFg) * 2ull + 68ull * 512ull;
+    return ctx;
+}
+
+inline uint64_t coherentEmbeddedBytesForCodec(uint32_t codecFourcc) {
+    if (codecFourcc == PHXN_VCN_CODEC_VP9)
+        return kCoherentVp9EmbeddedBytes;
+    if (codecFourcc == PHXN_VCN_CODEC_AV1)
+        return kCoherentAv1EmbeddedBytes;
+    return kCoherentEmbeddedBytes;
+}
+
 // Mesa calc_ctx_size_avc / calc_ctx_size_hevc, byte-for-byte what DecodeSession::open allocates for
-// the hardware context. `codecFourcc` is PHXN_VCN_CODEC_AVC1 / PHXN_VCN_CODEC_HVC1.
+// the hardware context. `codecFourcc` is one of PHXN_VCN_CODEC_{AVC1,HVC1,VP9,AV1}.
 inline uint64_t coherentHwContextBytes(uint32_t codecFourcc, uint32_t width, uint32_t height,
-                                       uint32_t bitDepth, uint32_t refs) {
+                                       uint32_t bitDepth, uint32_t refs,
+                                       uint32_t av1Version = 1u) {
     if (width == 0 || height == 0 || refs == 0)
         return 0;
+    if (codecFourcc == PHXN_VCN_CODEC_VP9)
+        return coherentVp9HwContextBytes(bitDepth);
+    if (codecFourcc == PHXN_VCN_CODEC_AV1)
+        return coherentAv1HwContextBytes(av1Version, bitDepth);
     const uint64_t alignedWidth = coherentAlignUp(width, 16ull);
     const uint64_t alignedHeight = coherentAlignUp(height, 16ull);
     if (alignedWidth == 0 || alignedHeight == 0)
@@ -115,6 +171,8 @@ inline uint64_t coherentHwContextBytes(uint32_t codecFourcc, uint32_t width, uin
 }
 
 inline uint32_t coherentDpbAlignment(uint32_t codecFourcc, uint32_t bitDepth) {
+    if (codecFourcc == PHXN_VCN_CODEC_VP9 || codecFourcc == PHXN_VCN_CODEC_AV1)
+        return 64u;
     if (codecFourcc == PHXN_VCN_CODEC_HVC1 && bitDepth == 10)
         return 64u;
     return 32u;
@@ -147,12 +205,15 @@ inline uint64_t coherentClientArenaBytes(uint32_t codecFourcc, uint32_t width, u
                                          uint32_t ringDwords = kCoherentArenaRingDwords) {
     if (refs == 0 || refs > kCoherentMaxRefs)
         return 0;
+    if ((codecFourcc == PHXN_VCN_CODEC_VP9 || codecFourcc == PHXN_VCN_CODEC_AV1) && refs > 8u)
+        return 0;   // VP9/AV1 carry an eight-slot reference frame map
     const uint32_t align = coherentDpbAlignment(codecFourcc, bitDepth);
     const uint64_t surface = coherentSurfaceBytes(width, height, bitDepth, align);
     const uint64_t hwCtx = coherentHwContextBytes(codecFourcc, width, height, bitDepth, refs);
     if (surface == 0 || hwCtx == 0)
         return 0;
-    const uint64_t buffers = kCoherentSessionContextBytes + hwCtx + kCoherentEmbeddedBytes +
+    const uint64_t buffers = kCoherentSessionContextBytes + hwCtx +
+                             coherentEmbeddedBytesForCodec(codecFourcc) +
                              kCoherentBitstreamFloorBytes + kCoherentIbBytes +
                              static_cast<uint64_t>(refs + 1ull) * surface + surface +
                              kCoherentIoMarginBytes;

@@ -11,6 +11,8 @@ namespace {
 
 constexpr uint32_t kCodecAvc1 = 0x61766331u;   // 'avc1'
 constexpr uint32_t kCodecHvc1 = 0x68766331u;   // 'hvc1'
+constexpr uint32_t kCodecVp9 = 0x76703039u;    // 'vp09'
+constexpr uint32_t kCodecAv1 = 0x61763031u;    // 'av01'
 constexpr uint32_t kStackBytes = 128u * 1024u;
 constexpr uint32_t kContextBytes = 512u * 1024u;
 constexpr uint32_t kFwSharedBytes = 4096u;
@@ -45,11 +47,12 @@ Status Device::validateCtxIn(const phxn_vcn_ctx_in &in, bool privileged, bool de
         return Status::Ok;
     }
     if (in.handle != 0) return Status::BadArgument;
-    if (in.codec != kCodecAvc1 && in.codec != kCodecHvc1) return Status::BadArgument;
+    if (in.codec != kCodecAvc1 && in.codec != kCodecHvc1 &&
+        in.codec != kCodecVp9 && in.codec != kCodecAv1) return Status::BadArgument;
     if (in.coded_width < 16 || in.coded_width > PHXN_VCN_MAX_DIM || (in.coded_width & 1u)) return Status::BadArgument;
     if (in.coded_height < 16 || in.coded_height > PHXN_VCN_MAX_DIM || (in.coded_height & 1u)) return Status::BadArgument;
     if (in.bit_depth != 8 && in.bit_depth != 10) return Status::BadArgument;
-    if (in.bit_depth == 10 && in.codec != kCodecHvc1) return Status::BadArgument;
+    if (in.bit_depth == 10 && in.codec == kCodecAvc1) return Status::BadArgument;
     if (in.dpb_slots < 1 || in.dpb_slots > PHXN_VCN_MAX_DPB) return Status::BadArgument;
     if (in.ring_dwords != 0 && (in.ring_dwords < PHXN_VCN_MIN_RING_DW || in.ring_dwords > PHXN_VCN_MAX_RING_DW ||
                                 !isPow2(in.ring_dwords)))

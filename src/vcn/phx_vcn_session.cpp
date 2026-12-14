@@ -15,6 +15,9 @@
 #include <errno.h>
 #include <string.h>
 
+#include "phx_av1_probs.h"
+#include "phx_vp9_probs.h"
+
 namespace phx_vcn {
 
 using namespace phx_vcn_msg;
@@ -45,6 +48,7 @@ void sendCmd(DecodeBuffer *db, uint32_t cmd, uint64_t va) {
     case kCmdSessionContext:    hi = &db->sessionContexBufferAddressHi; lo = &db->sessionContexBufferAddressLo; flag = kFlagSessionContext; break;
     case kCmdBitstream:         hi = &db->bitstreamBufferAddressHi;     lo = &db->bitstreamBufferAddressLo;     flag = kFlagBitstream;      break;
     case kCmdItScalingTable:    hi = &db->itSclrTableBufferAddressHi;  lo = &db->itSclrTableBufferAddressLo;  flag = kFlagItScaling;     break;
+    case kCmdProbTable:         hi = &db->probTblBufferAddressHi;       lo = &db->probTblBufferAddressLo;      flag = kFlagProbTable;     break;
     case kCmdContextBuffer:     hi = &db->contextBufferAddressHi;      lo = &db->contextBufferAddressLo;      flag = kFlagContext;       break;
     default: return;
     }
@@ -90,9 +94,57 @@ struct IbWriter {
 };
 
 bool validParams(const SessionParams &p) {
-    return p.maxWidth != 0 && p.maxHeight != 0 && p.maxNumRef != 0 && p.maxNumRef <= kMaxDpbSlots &&
-           (p.codec == Codec::H264 || p.codec == Codec::Hevc) &&
-           (p.maxBitDepth == 8 || (p.codec == Codec::Hevc && p.maxBitDepth == 10));
+    if (p.maxWidth == 0 || p.maxHeight == 0 || p.maxNumRef == 0 || p.maxNumRef > kMaxDpbSlots)
+        return false;
+    switch (p.codec) {
+    case Codec::H264:
+        return p.maxBitDepth == 8;
+    case Codec::Hevc:
+    case Codec::Vp9:
+    case Codec::Av1:
+        return p.maxBitDepth == 8 || p.maxBitDepth == 10;
+    }
+    return false;
+}
+
+uint32_t codecMessageId(Codec codec) {
+    switch (codec) {
+    case Codec::H264: return kMessageAvc;
+    case Codec::Hevc: return kMessageHevc;
+    case Codec::Vp9:  return kMessageVp9;
+    case Codec::Av1:  return kMessageAv1;
+    }
+    return 0;
+}
+
+uint32_t codecStreamType(Codec codec) {
+    switch (codec) {
+    case Codec::H264: return kCodecH264Perf;
+    case Codec::Hevc: return kCodecH265;
+    case Codec::Vp9:  return kCodecVp9;
+    case Codec::Av1:  return kCodecAv1;
+    }
+    return 0;
+}
+
+uint32_t codecMessageSize(Codec codec) {
+    switch (codec) {
+    case Codec::H264: return sizeof(MessageAvc);
+    case Codec::Hevc: return sizeof(MessageHevc);
+    case Codec::Vp9:  return sizeof(MessageVp9);
+    case Codec::Av1:  return sizeof(MessageAv1);
+    }
+    return 0;
+}
+
+uint32_t codecProbSize(Codec codec) {
+    switch (codec) {
+    case Codec::H264: return sizeof(AvcIts);
+    case Codec::Hevc: return sizeof(HevcIts);
+    case Codec::Vp9:  return sizeof(Vp9ProbsSegment);
+    case Codec::Av1:  return sizeof(Av1SegmentFg);
+    }
+    return 0;
 }
 
 bool putMessage(uint8_t *embedded, uint32_t embeddedBytes, uint32_t off, const void *msg, size_t bytes) {
@@ -119,6 +171,10 @@ uint32_t hwContextSize(const SessionParams &p) {
         const uint64_t widthInMb = width / 16;
         const uint64_t heightInMb = (height / 16 + 1) & ~1ull;   // align(height_in_mb, 2)
         bytes = static_cast<uint64_t>(p.maxNumRef) * align256(static_cast<uint32_t>(widthInMb * heightInMb * 192));
+    } else if (p.codec == Codec::Vp9) {
+        return vp9HwContextSize(p.maxBitDepth);
+    } else if (p.codec == Codec::Av1) {
+        return av1HwContextSize(p.av1Version);
     } else if (p.maxBitDepth == 10) {
         // Mesa calc_ctx_size_hevc, max_bit_depth == 10 (64x64 max CTB size)
         const uint64_t widthInCtb = (static_cast<uint64_t>(width) + 63u) >> 6;
@@ -159,7 +215,7 @@ BuildResult buildCreateCommand(const SessionParams &p, uint64_t sessionVa, uint6
     header.index[0].messageId = kMessageCreate;
     header.index[0].offset = sizeof(MessageHeader);
     header.index[0].size = sizeof(MessageCreate);
-    create.streamType = (p.codec == Codec::H264) ? kCodecH264Perf : kCodecH265;
+    create.streamType = codecStreamType(p.codec);
     create.widthInSamples = p.maxWidth;
     create.heightInSamples = p.maxHeight;
     if (!putMessage(embedded, embeddedBytes, 0, &header, sizeof(header)) ||
@@ -183,13 +239,37 @@ namespace {
 // slot id appears in the codec message's ref_id_list[0..dpbArraySize), and identifies the current
 // picture surface (the reference whose id equals curId, else the decode target).
 bool resolveDpb(const SessionParams &p, const Picture &pic, const Surface *&cur, MessageDynamicDpb &dpb) {
-    const uint32_t maxArray = (p.codec == Codec::H264) ? kH264MaxRefPics : kH265MaxRefPics;
+    const bool isH264 = p.codec == Codec::H264;
+    const bool isHevc = p.codec == Codec::Hevc;
+    const bool isVp9 = p.codec == Codec::Vp9;
+    const bool isAv1 = p.codec == Codec::Av1;
+    const uint32_t maxArray = isH264 ? kH264MaxRefPics
+                                     : (isHevc ? kH265MaxRefPics
+                                               : (isVp9 || isAv1 ? kVp9NumRefFrames : 0u));
     if (pic.curId >= kMaxDpbSlots || pic.numRefs > kMaxDpbSlots || pic.dpbArraySize > maxArray)
         return false;
     if (pic.numRefs > 0 && (!pic.refs || !pic.refIds))
         return false;
-    const uint8_t *refIdList = (p.codec == Codec::H264) ? pic.avc->refFrameList : pic.hevc->refPicList;
-    const uint8_t unusedSentinel = (p.codec == Codec::H264) ? 0xffu : 0x7fu;
+    const uint8_t *refIdList = nullptr;
+    uint8_t unusedSentinel = 0xffu;
+    uint8_t slotMask = 0xffu;
+    if (isH264) {
+        refIdList = pic.avc->refFrameList;
+        unusedSentinel = 0xffu;
+        slotMask = 0x7fu;
+    } else if (isHevc) {
+        refIdList = pic.hevc->refPicList;
+        unusedSentinel = 0x7fu;
+    } else if (isVp9) {
+        refIdList = pic.vp9->refFrameMap;
+        unusedSentinel = 0x7fu;   // same unused marker radv uses for VP9/AV1 reference lists
+    } else if (isAv1) {
+        refIdList = pic.av1->refFrameMap;
+        unusedSentinel = 0x7fu;
+    } else {
+        return false;
+    }
+    const bool requireEverySlotAddress = isH264 || isHevc;
     dpb = MessageDynamicDpb{};
     bool seen[kMaxDpbSlots] = {};
     cur = nullptr;
@@ -203,7 +283,7 @@ bool resolveDpb(const SessionParams &p, const Picture &pic, const Surface *&cur,
             const uint8_t raw = refIdList[j];
             if (raw == unusedSentinel)
                 continue;
-            const uint32_t slotId = (p.codec == Codec::H264) ? (raw & 0x7fu) : raw;
+            const uint32_t slotId = raw & slotMask;
             if (id != slotId)
                 continue;
             dpb.dpbAddrLo[j] = static_cast<uint32_t>(pic.refs[i].lumaVa);
@@ -215,15 +295,16 @@ bool resolveDpb(const SessionParams &p, const Picture &pic, const Surface *&cur,
         else if (!found)
             return false;
     }
-    for (uint32_t j = 0; j < pic.dpbArraySize; j++) {
-        if (refIdList[j] != unusedSentinel && dpb.dpbAddrLo[j] == 0 && dpb.dpbAddrHi[j] == 0)
-            return false;
+    if (requireEverySlotAddress) {
+        for (uint32_t j = 0; j < pic.dpbArraySize; j++) {
+            if (refIdList[j] != unusedSentinel && dpb.dpbAddrLo[j] == 0 && dpb.dpbAddrHi[j] == 0)
+                return false;
+        }
     }
     if (!cur)
         cur = &pic.target;
     return cur->lumaVa != 0 && cur->alignedHeight != 0 && cur->chromaAlignedHeight != 0;
 }
-
 } // namespace
 
 BuildResult buildDecodeCommand(const SessionParams &p, const Picture &pic, uint64_t sessionVa,
@@ -236,11 +317,18 @@ BuildResult buildDecodeCommand(const SessionParams &p, const Picture &pic, uint6
         return r.status = -EINVAL, r;
     if (pic.bitstreamSize == 0 || (pic.bitstreamVa & 3) != 0)
         return r.status = -EINVAL, r;
-    if ((p.codec == Codec::H264) != (pic.avc != nullptr) || (p.codec == Codec::Hevc) != (pic.hevc != nullptr))
+    if ((p.codec == Codec::H264) != (pic.avc != nullptr) ||
+        (p.codec == Codec::Hevc) != (pic.hevc != nullptr) ||
+        (p.codec == Codec::Vp9) != (pic.vp9 != nullptr) ||
+        (p.codec == Codec::Av1) != (pic.av1 != nullptr))
         return r.status = -EINVAL, r;
     if (pic.bitstreamVa == 0 || pic.target.lumaVa == 0 || pic.target.lumaVa == pic.target.chromaVa)
         return r.status = -EINVAL, r;
-    if ((p.codec == Codec::H264) != (pic.avcIts != nullptr) || (p.codec == Codec::Hevc) != (pic.hevcIts != nullptr))
+    if ((p.codec == Codec::H264) != (pic.avcIts != nullptr) ||
+        (p.codec == Codec::Hevc) != (pic.hevcIts != nullptr))
+        return r.status = -EINVAL, r;
+    if ((p.codec != Codec::Vp9 && pic.vp9Probs != nullptr) ||
+        (p.codec != Codec::Av1 && pic.av1SegmentFg != nullptr))
         return r.status = -EINVAL, r;
     if (pic.lowLatency > 1)
         return r.status = -EINVAL, r;
@@ -248,7 +336,9 @@ BuildResult buildDecodeCommand(const SessionParams &p, const Picture &pic, uint6
     MessageDynamicDpb dpb{};
     if (!resolveDpb(p, pic, cur, dpb))
         return r.status = -EINVAL, r;
-    const bool isP010 = (p.codec == Codec::Hevc && pic.hevc && pic.hevc->p010Mode != 0);
+    const bool isP010 = (p.codec == Codec::Hevc && pic.hevc && pic.hevc->p010Mode != 0) ||
+                        (p.codec == Codec::Vp9 && pic.vp9 && pic.vp9->p010Mode != 0) ||
+                        (p.codec == Codec::Av1 && pic.av1 && pic.av1->p010Mode != 0);
     const uint32_t lumaBpe = isP010 ? 2u : 1u;
     const uint32_t chromaBpe = isP010 ? 4u : 2u;
     if (cur->lumaPitch < lumaBpe || (cur->lumaPitch % lumaBpe) != 0 ||
@@ -262,18 +352,17 @@ BuildResult buildDecodeCommand(const SessionParams &p, const Picture &pic, uint6
     const uint32_t offDecode = embeddedDecodeOffset();
     const uint32_t offDpb = embeddedDpbOffset();
     const uint32_t offCodec = embeddedCodecOffset();
-    const uint32_t codecBytes = (p.codec == Codec::H264) ? sizeof(MessageAvc) : sizeof(MessageHevc);
+    const uint32_t codecBytes = codecMessageSize(p.codec);
     const uint32_t total = offCodec + codecBytes;
-    if (embeddedBytes < total)
+    const uint32_t probOffset = embeddedItOffset(p);
+    const uint32_t probBytes = embeddedProbSize(p);
+    if (embeddedBytes < total || embeddedBytes < probOffset + probBytes)
         return r.status = -ENOSPC, r;
     if (ibCapacityDwords < kMaxDecodeCmdDwords)
         return r.status = -ENOSPC, r;
 
     memset(embedded, 0, total);   // Mesa: memset(emb, 0, size) before filling
-    const uint32_t itsBytes = (p.codec == Codec::H264) ? sizeof(AvcIts) : sizeof(HevcIts);
-    if (embeddedBytes < embeddedItOffset(p) + itsBytes)
-        return r.status = -ENOSPC, r;
-    memset(embedded + embeddedItOffset(p), 0, itsBytes);
+    memset(embedded + probOffset, 0, probBytes);
 
     MessageHeader header{};
     header.headerSize = sizeof(MessageHeader);
@@ -286,7 +375,7 @@ BuildResult buildDecodeCommand(const SessionParams &p, const Picture &pic, uint6
     header.index[0].size = sizeof(MessageDecode);
 
     MessageIndex indexCodec{};
-    indexCodec.messageId = (p.codec == Codec::H264) ? kMessageAvc : kMessageHevc;
+    indexCodec.messageId = codecMessageId(p.codec);
     indexCodec.offset = offCodec;
     indexCodec.size = codecBytes;
 
@@ -296,7 +385,7 @@ BuildResult buildDecodeCommand(const SessionParams &p, const Picture &pic, uint6
     indexDpb.size = sizeof(MessageDynamicDpb);
 
     MessageDecode decode{};
-    decode.streamType = (p.codec == Codec::H264) ? kCodecH264Perf : kCodecH265;
+    decode.streamType = codecStreamType(p.codec);
     decode.widthInSamples = pic.width;
     decode.heightInSamples = pic.height;
     decode.bsdSize = pic.bitstreamSize;
@@ -336,7 +425,10 @@ BuildResult buildDecodeCommand(const SessionParams &p, const Picture &pic, uint6
     sendCmd(db, kCmdSessionContext, sessionVa);
     sendCmd(db, kCmdMsgBuffer, embeddedVa);
     sendCmd(db, kCmdContextBuffer, sessionVa + kSessionContextSize);
-    sendCmd(db, kCmdItScalingTable, embeddedVa + embeddedItOffset(p));
+    if (p.codec == Codec::Vp9 || p.codec == Codec::Av1)
+        sendCmd(db, kCmdProbTable, embeddedVa + probOffset);
+    else
+        sendCmd(db, kCmdItScalingTable, embeddedVa + probOffset);
     sendCmd(db, kCmdBitstream, pic.bitstreamVa);
     sendCmd(db, kCmdDecodingTarget, pic.target.lumaVa);
 
@@ -344,17 +436,23 @@ BuildResult buildDecodeCommand(const SessionParams &p, const Picture &pic, uint6
     // decode_buffer->valid_buf_flag keeps every flag.
     decode.decodeBufferFlags = db->validBufFlag & ~kFlagSessionContext;
 
+    const void *codecPtr = pic.avc;
+    if (p.codec == Codec::Hevc) codecPtr = pic.hevc;
+    else if (p.codec == Codec::Vp9) codecPtr = pic.vp9;
+    else if (p.codec == Codec::Av1) codecPtr = pic.av1;
+    void *probPtr = nullptr;
+    if (p.codec == Codec::H264) probPtr = const_cast<AvcIts *>(pic.avcIts);
+    else if (p.codec == Codec::Hevc) probPtr = const_cast<HevcIts *>(pic.hevcIts);
+    else if (p.codec == Codec::Vp9) probPtr = const_cast<Vp9ProbsSegment *>(pic.vp9Probs);
+    else if (p.codec == Codec::Av1) probPtr = const_cast<Av1SegmentFg *>(pic.av1SegmentFg);
     if (!putMessage(embedded, embeddedBytes, 0, &header, sizeof(header)) ||
         !putMessage(embedded, embeddedBytes, sizeof(MessageHeader), &indexCodec, sizeof(indexCodec)) ||
         !putMessage(embedded, embeddedBytes, sizeof(MessageHeader) + sizeof(MessageIndex), &indexDpb, sizeof(indexDpb)) ||
         !putMessage(embedded, embeddedBytes, offDecode, &decode, sizeof(decode)) ||
         !putMessage(embedded, embeddedBytes, offDpb, &dpb, sizeof(dpb)) ||
-        !putMessage(embedded, embeddedBytes, offCodec,
-                    pic.avc ? static_cast<const void *>(pic.avc) : static_cast<const void *>(pic.hevc), codecBytes))
+        !putMessage(embedded, embeddedBytes, offCodec, codecPtr, codecBytes))
         return r.status = -ENOSPC, r;
-    // IT scaling table: build_avc_msg / build_hevc_msg memcpy the parser's lists into it_probs_ptr.
-    if (!putMessage(embedded, embeddedBytes, embeddedItOffset(p),
-                    pic.avcIts ? static_cast<const void *>(pic.avcIts) : static_cast<const void *>(pic.hevcIts), itsBytes))
+    if (probPtr && !putMessage(embedded, embeddedBytes, probOffset, probPtr, probBytes))
         return r.status = -ENOSPC, r;
 
     w.tail();
@@ -380,12 +478,16 @@ uint32_t embeddedItOffset(const SessionParams &p) {
     size += sizeof(MessageDecode);        // 188
     size += sizeof(MessageDynamicDpb);   // 168
     size += kDrmMessagesBytes;           // 232
-    size += (p.codec == Codec::H264) ? sizeof(MessageAvc) : sizeof(MessageHevc);
+    size += codecMessageSize(p.codec);
     return align256(size);
 }
 
+uint32_t embeddedProbSize(const SessionParams &p) {
+    return codecProbSize(p.codec);
+}
+
 uint32_t embeddedSize(const SessionParams &p) {
-    return embeddedItOffset(p) + ((p.codec == Codec::H264) ? sizeof(AvcIts) : sizeof(HevcIts));
+    return embeddedItOffset(p) + embeddedProbSize(p);
 }
 
 // ---- the session ----
@@ -453,7 +555,14 @@ int DecodeSession::open(const SessionParams &p) {
     session_ = transport_.allocate(sessionContextSize() + hwContextSize(p), 4096);
     if (session_.handle == 0)
         return fail(-ENOMEM);
-    transport_.flushCpuWrites(session_, 0, sessionContextSize());
+    if (session_.cpu) {
+        void *hwContext = session_.cpu + sessionContextSize();
+        if (p.codec == Codec::Vp9)
+            initVp9HwContext(hwContext);
+        else if (p.codec == Codec::Av1)
+            initAv1HwContext(p.av1Version, hwContext);
+    }
+    transport_.flushCpuWrites(session_, 0, sessionContextSize() + hwContextSize(p));
     embedded_ = transport_.allocate(embeddedSize(p), kEmbeddedAlign);
     if (embedded_.handle == 0) {
         releaseAll();
@@ -498,8 +607,7 @@ int DecodeSession::decode(const Picture &pic) {
     if (r.status != 0)
         return fail(r.status);
     transport_.flushCpuWrites(embedded_, 0, r.msgBytes);
-    transport_.flushCpuWrites(embedded_, embeddedItOffset(params_),
-                              (params_.codec == Codec::H264) ? sizeof(AvcIts) : sizeof(HevcIts));
+    transport_.flushCpuWrites(embedded_, embeddedItOffset(params_), embeddedProbSize(params_));
     uint32_t seq = 0;
     int rc = transport_.submit(ib, r.ibDwords, seq);
     if (rc != 0)

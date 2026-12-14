@@ -335,22 +335,83 @@ static CMFormatDescriptionRef makeHevcFormat(uint8_t profileIdc, bool tenBit) {
     return fmt;
 }
 
+// ---- VP9 / AV1 format-description builders ------------------------------------------------
+
+static CMFormatDescriptionRef makeAtomFormat(FourCharCode codec, uint32_t width, uint32_t height,
+                                             CFStringRef atomKey, const uint8_t *atomBytes,
+                                             size_t atomSize) {
+    CMFormatDescriptionRef fmt = NULL;
+    CFDataRef atom = NULL;
+    CFDictionaryRef atoms = NULL;
+    CFDictionaryRef extensions = NULL;
+    if (atomBytes) {
+        atom = CFDataCreate(kCFAllocatorDefault, atomBytes, (CFIndex)atomSize);
+        const void *atomKeys[] = {atomKey};
+        const void *atomValues[] = {atom};
+        atoms = CFDictionaryCreate(kCFAllocatorDefault, atomKeys, atomValues, 1,
+                                   &kCFTypeDictionaryKeyCallBacks,
+                                   &kCFTypeDictionaryValueCallBacks);
+        const void *extKeys[] = {kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms};
+        const void *extValues[] = {atoms};
+        extensions = CFDictionaryCreate(kCFAllocatorDefault, extKeys, extValues, 1,
+                                        &kCFTypeDictionaryKeyCallBacks,
+                                        &kCFTypeDictionaryValueCallBacks);
+    }
+    const OSStatus rc = CMVideoFormatDescriptionCreate(kCFAllocatorDefault, codec, (int32_t)width,
+                                                       (int32_t)height, extensions, &fmt);
+    assert(rc == noErr && fmt != NULL);
+    if (extensions)
+        CFRelease(extensions);
+    if (atoms)
+        CFRelease(atoms);
+    if (atom)
+        CFRelease(atom);
+    return fmt;
+}
+
+static CMFormatDescriptionRef makeVp9Format(uint8_t profile, uint8_t bitDepth, uint8_t chroma,
+                                            uint32_t width, uint32_t height) {
+    // vpcC v1 FullBox: version/flags, profile, level, packed depth/chroma/range, colour, init size.
+    const uint8_t vpcC[12] = {
+        1, 0, 0, 0,
+        profile, 41,
+        (uint8_t)((bitDepth << 4) | ((chroma & 0x7u) << 1)),
+        1, 1, 1,
+        0, 0,
+    };
+    return makeAtomFormat(0x76703039u, width, height, CFSTR("vpcC"), vpcC, sizeof(vpcC));
+}
+
+static CMFormatDescriptionRef makeAv1Format(uint8_t seqProfile, uint8_t flags,
+                                            uint32_t width, uint32_t height) {
+    // av1C: marker=1/version=1, seq_profile/seq_level_idx_0, packed feature flags, reserved.
+    const uint8_t av1C[4] = {
+        0x81,
+        (uint8_t)((seqProfile << 5) | 8),
+        flags,
+        0x0f,
+    };
+    return makeAtomFormat(0x61763031u, width, height, CFSTR("av1C"), av1C, sizeof(av1C));
+}
+
 // ---- tests ---------------------------------------------------------------------------------
 
 static void testRegistrationMetadata(void) {
     resetShim();
     PhxVcnVtResetDiagnostics();
     assert(NMXVT_Register(0) == 0);
-    assert(gCallCount == 2);
+    assert(gCallCount == 4);
     expectRegisteredInfo(0, 0x61766331u, "org.nullarc.phxvcnvt.avc", 1000);
     expectRegisteredInfo(1, 0x68766331u, "org.nullarc.phxvcnvt.hevc", 1000);
+    expectRegisteredInfo(2, 0x76703039u, "org.nullarc.phxvcnvt.vp9", 1000);
+    expectRegisteredInfo(3, 0x61763031u, "org.nullarc.phxvcnvt.av1", 1000);
     assert(PhxVcnVtIsRegistered() == 1);
 
     resetShim();
     assert(NMXVT_Register(1500) == 0);
-    assert(gCallCount == 2);
-    assert(dictionaryInt(gInfos[0], CFSTR("VTRating")) == 1500);
-    assert(dictionaryInt(gInfos[1], CFSTR("VTRating")) == 1500);
+    assert(gCallCount == 4);
+    for (int i = 0; i < 4; i++)
+        assert(dictionaryInt(gInfos[i], CFSTR("VTRating")) == 1500);
 }
 
 static void testRegistrationFailure(void) {
@@ -358,7 +419,14 @@ static void testRegistrationFailure(void) {
     gFailCodec = 0x68766331u;
     gFailStatus = -12345;
     assert(NMXVT_Register(1000) == -12345);
-    assert(gCallCount == 2);
+    assert(gCallCount == 4);
+    assert(PhxVcnVtIsRegistered() == 0);
+
+    resetShim();
+    gFailCodec = 0x61763031u;
+    gFailStatus = -23456;
+    assert(NMXVT_Register(1000) == -23456);
+    assert(gCallCount == 4);
     assert(PhxVcnVtIsRegistered() == 0);
 
     resetShim();
@@ -366,12 +434,33 @@ static void testRegistrationFailure(void) {
     assert(PhxVcnVtIsRegistered() == 1);
 }
 
+static void testEnvDisableSwitches(void) {
+    unsetenv("PHXVCNVT_NO_VP9");
+    unsetenv("PHXVCNVT_NO_AV1");
+
+    setenv("PHXVCNVT_NO_VP9", "1", 1);
+    resetShim();
+    assert(NMXVT_Register(1000) == 0);
+    assert(gCallCount == 3);
+    assert(gCodecs[0] == 0x61766331u && gCodecs[1] == 0x68766331u && gCodecs[2] == 0x61763031u);
+    unsetenv("PHXVCNVT_NO_VP9");
+
+    setenv("PHXVCNVT_NO_AV1", "1", 1);
+    resetShim();
+    assert(NMXVT_Register(1000) == 0);
+    assert(gCallCount == 3);
+    assert(gCodecs[0] == 0x61766331u && gCodecs[1] == 0x68766331u && gCodecs[2] == 0x76703039u);
+    unsetenv("PHXVCNVT_NO_AV1");
+}
+
 static void testFactoriesDecline(void) {
     resetShim();
     assert(NMXVT_Register(1000) == 0);
     void *avcFactory = gFactories[0];
     void *hevcFactory = gFactories[1];
-    assert(avcFactory && hevcFactory);
+    void *vp9Factory = gFactories[2];
+    void *av1Factory = gFactories[3];
+    assert(avcFactory && hevcFactory && vp9Factory && av1Factory);
 
     typedef int32_t (*CreateInstanceFn)(uint32_t, CFAllocatorRef, void **);
     PhxVcnVtResetDiagnostics();
@@ -393,14 +482,28 @@ static void testFactoriesDecline(void) {
     assert(PhxVcnVtFactoryCalls(0x68766331u) == 1);
     assert(PhxVcnVtSupportedCodecCalls() == 2);
 
+    instance = (void *)0x1;
+    rc = ((CreateInstanceFn)vp9Factory)(0x76703039u, kCFAllocatorDefault, &instance);
+    assert(rc == kVTCouldNotFindVideoDecoderErr);
+    assert(instance == NULL);
+    assert(PhxVcnVtFactoryCalls(0x76703039u) == 1);
+    assert(PhxVcnVtSupportedCodecCalls() == 3);
+
+    instance = (void *)0x1;
+    rc = ((CreateInstanceFn)av1Factory)(0x61763031u, kCFAllocatorDefault, &instance);
+    assert(rc == kVTCouldNotFindVideoDecoderErr);
+    assert(instance == NULL);
+    assert(PhxVcnVtFactoryCalls(0x61763031u) == 1);
+    assert(PhxVcnVtSupportedCodecCalls() == 4);
+
     // A codec this plug-in does not implement is refused by the decoder object itself.
     instance = (void *)0x1;
-    rc = ((CreateInstanceFn)avcFactory)(0x61763031u, kCFAllocatorDefault, &instance);  // 'av01'
+    rc = ((CreateInstanceFn)avcFactory)(0x76703038u, kCFAllocatorDefault, &instance);  // 'vp08'
     assert(rc == kVTCouldNotFindVideoDecoderErr);
     assert(instance == NULL);
     assert(strcmp(PhxVcnVtLastDeclineReason(), "unsupported-codec") == 0);
-    assert(PhxVcnVtFactoryCalls(0) == 3);
-    assert(PhxVcnVtSupportedCodecCalls() == 3);
+    assert(PhxVcnVtFactoryCalls(0) == 5);
+    assert(PhxVcnVtSupportedCodecCalls() == 5);
 }
 
 static void testH264Profiles(void) {
@@ -439,6 +542,89 @@ static void testHevcProfiles(void) {
     CFRelease(rext);
 }
 
+static void testVp9Profiles(void) {
+    CMFormatDescriptionRef profile0 = makeVp9Format(0, 8, 1, 1920, 1080);
+    CMFormatDescriptionRef profile2 = makeVp9Format(2, 10, 1, 1920, 1080);
+    CMFormatDescriptionRef badDepth0 = makeVp9Format(0, 10, 1, 1920, 1080);
+    CMFormatDescriptionRef badDepth2 = makeVp9Format(2, 8, 1, 1920, 1080);
+    CMFormatDescriptionRef profile1 = makeVp9Format(1, 8, 1, 1920, 1080);
+    CMFormatDescriptionRef profile3 = makeVp9Format(3, 10, 3, 1920, 1080);
+    CMFormatDescriptionRef badChroma = makeVp9Format(0, 8, 2, 1920, 1080);
+    CMFormatDescriptionRef oddDims = makeVp9Format(0, 8, 1, 1919, 1080);
+    assert(PhxVcnVtProfileSupported(profile0) == 1);
+    assert(PhxVcnVtProfileSupported(profile2) == 1);
+    assert(PhxVcnVtProfileSupported(badDepth0) == 0);
+    assert(PhxVcnVtProfileSupported(badDepth2) == 0);
+    assert(PhxVcnVtProfileSupported(profile1) == 0);
+    assert(PhxVcnVtProfileSupported(profile3) == 0);
+    assert(PhxVcnVtProfileSupported(badChroma) == 0);
+    assert(PhxVcnVtProfileSupported(oddDims) == 0);
+
+    // A vpcC with a codec initialization size past the end of the atom is rejected.
+    const uint8_t badInit[12] = {1, 0, 0, 0, 0, 41, 0x81, 1, 1, 1, 0x10, 0x00};
+    CMFormatDescriptionRef badInitFmt =
+        makeAtomFormat(0x76703039u, 1920, 1080, CFSTR("vpcC"), badInit, sizeof(badInit));
+    assert(PhxVcnVtProfileSupported(badInitFmt) == 0);
+
+    setenv("PHXVCNVT_NO_VP9", "1", 1);
+    assert(PhxVcnVtProfileSupported(profile0) == 0);
+    unsetenv("PHXVCNVT_NO_VP9");
+
+    CFRelease(profile0);
+    CFRelease(profile2);
+    CFRelease(badDepth0);
+    CFRelease(badDepth2);
+    CFRelease(profile1);
+    CFRelease(profile3);
+    CFRelease(badChroma);
+    CFRelease(oddDims);
+    CFRelease(badInitFmt);
+}
+
+static void testAv1Profiles(void) {
+    CMFormatDescriptionRef main8 = makeAv1Format(0, 0x0c, 1920, 1080);
+    CMFormatDescriptionRef main10 = makeAv1Format(0, 0x4c, 1920, 1080);
+    CMFormatDescriptionRef profile1 = makeAv1Format(1, 0x0c, 1920, 1080);
+    CMFormatDescriptionRef profile2 = makeAv1Format(2, 0x0c, 1920, 1080);
+    CMFormatDescriptionRef twelveBit = makeAv1Format(0, 0x6c, 1920, 1080);
+    CMFormatDescriptionRef monochrome = makeAv1Format(0, 0x1c, 1920, 1080);
+    CMFormatDescriptionRef subsampled422 = makeAv1Format(0, 0x08, 1920, 1080);
+    CMFormatDescriptionRef badPosition = makeAv1Format(0, 0x0f, 1920, 1080);
+    assert(PhxVcnVtProfileSupported(main8) == 1);
+    assert(PhxVcnVtProfileSupported(main10) == 1);
+    assert(PhxVcnVtProfileSupported(profile1) == 0);
+    assert(PhxVcnVtProfileSupported(profile2) == 0);
+    assert(PhxVcnVtProfileSupported(twelveBit) == 0);
+    assert(PhxVcnVtProfileSupported(monochrome) == 0);
+    assert(PhxVcnVtProfileSupported(subsampled422) == 0);
+    assert(PhxVcnVtProfileSupported(badPosition) == 0);
+
+    // Bad marker/version byte and truncated av1C are rejected.
+    const uint8_t badMarker[4] = {0x80, 0x08, 0x0c, 0x0f};
+    CMFormatDescriptionRef badMarkerFmt =
+        makeAtomFormat(0x61763031u, 1920, 1080, CFSTR("av1C"), badMarker, sizeof(badMarker));
+    assert(PhxVcnVtProfileSupported(badMarkerFmt) == 0);
+    const uint8_t truncated[3] = {0x81, 0x08, 0x0c};
+    CMFormatDescriptionRef truncatedFmt =
+        makeAtomFormat(0x61763031u, 1920, 1080, CFSTR("av1C"), truncated, sizeof(truncated));
+    assert(PhxVcnVtProfileSupported(truncatedFmt) == 0);
+
+    setenv("PHXVCNVT_NO_AV1", "1", 1);
+    assert(PhxVcnVtProfileSupported(main8) == 0);
+    unsetenv("PHXVCNVT_NO_AV1");
+
+    CFRelease(main8);
+    CFRelease(main10);
+    CFRelease(profile1);
+    CFRelease(profile2);
+    CFRelease(twelveBit);
+    CFRelease(monochrome);
+    CFRelease(subsampled422);
+    CFRelease(badPosition);
+    CFRelease(badMarkerFmt);
+    CFRelease(truncatedFmt);
+}
+
 static void testUnsupportedFormats(void) {
     assert(PhxVcnVtProfileSupported(NULL) == 0);
 
@@ -459,14 +645,27 @@ static void testUnsupportedFormats(void) {
                                           &av1) == noErr);
     assert(PhxVcnVtProfileSupported(av1) == 0);
     CFRelease(av1);
+
+    CMFormatDescriptionRef vp9 = NULL;
+    assert(CMVideoFormatDescriptionCreate(kCFAllocatorDefault, 0x76703039u, 640, 480, NULL,
+                                          &vp9) == noErr);
+    assert(PhxVcnVtProfileSupported(vp9) == 0);
+    CFRelease(vp9);
 }
 
 int main(void) {
+    unsetenv("NVMTL_VCN_VT");
+    unsetenv("PHXVCNVT_REAL");
+    unsetenv("PHXVCNVT_NO_VP9");
+    unsetenv("PHXVCNVT_NO_AV1");
     testRegistrationMetadata();
     testRegistrationFailure();
+    testEnvDisableSwitches();
     testFactoriesDecline();
     testH264Profiles();
     testHevcProfiles();
+    testVp9Profiles();
+    testAv1Profiles();
     testUnsupportedFormats();
     fprintf(stderr, "test_phx_vcn_vt_registration: all checks passed\n");
     return 0;

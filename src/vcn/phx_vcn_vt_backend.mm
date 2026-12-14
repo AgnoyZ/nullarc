@@ -120,6 +120,8 @@ bool planMatches(const FormatDescription &format, const PixelBufferPlan &plan) {
 // manually built FormatDescription that did not come through the SPS parser keeps the historical
 // single-reference assumption (and is then sized conservatively by the planner).
 uint32_t coherentRefsFor(const FormatDescription &format) {
+    if (format.codec == Codec::Vp9 || format.codec == Codec::Av1)
+        return 8u;
     uint32_t refs = format.maxRefFrames ? format.maxRefFrames : 1u;
     if (refs > phx_vcn::kCoherentMaxRefs)
         refs = phx_vcn::kCoherentMaxRefs;
@@ -139,7 +141,8 @@ CvPixelBufferBackend::~CvPixelBufferBackend() { release(); }
 int CvPixelBufferBackend::configure(const FormatDescription &format, const PixelBufferPlan &plan) {
     if (!planMatches(format, plan))
         return -EINVAL;
-    if (plan.format == PixelFormat::P010 && !(format.codec == Codec::Hvc1 && format.bitDepth >= 10))
+    if (plan.format == PixelFormat::P010 &&
+        (format.codec == Codec::Avc1 || format.bitDepth < 10))
         return -EINVAL;
 
     release();
@@ -214,9 +217,22 @@ int CvPixelBufferBackend::configureReal(const FormatDescription &format,
         return -ENOTCONN;
 
     VideoDecoder::Config decoderConfig{};
-    decoderConfig.codec = format.codec == Codec::Avc1 ? phx_vcn::Codec::H264 : phx_vcn::Codec::Hevc;
+    switch (format.codec) {
+    case Codec::Avc1:
+        decoderConfig.codec = phx_vcn::Codec::H264;
+        break;
+    case Codec::Hvc1:
+        decoderConfig.codec = phx_vcn::Codec::Hevc;
+        break;
+    case Codec::Vp9:
+        decoderConfig.codec = phx_vcn::Codec::Vp9;
+        break;
+    case Codec::Av1:
+        decoderConfig.codec = phx_vcn::Codec::Av1;
+        break;
+    }
     decoderConfig.waitTimeoutMs = waitTimeoutMs_;
-    decoderConfig.dpbAlignment = 0;      // 32 for H.264 / 64 for HEVC Main10
+    decoderConfig.dpbAlignment = 0;      // 32 for H.264 / 64 for HEVC Main10, VP9, AV1
     decoderConfig.maxReorderFrames = 0;  // low latency: one picture in, one picture out
     decoderConfig.lowLatency = true;
     decoderConfig.preferP010For10Bit = true;
@@ -339,11 +355,16 @@ int CvPixelBufferBackend::decodeRealInternal(const EncodedFrame &frame, OutputFr
     OutputFrame &output = *outputPtr;
 
     videoDecoder_->queuePts(static_cast<int64_t>(frame.pts));
-    const uint32_t lengthSize = format_.nalLengthSize == 1 || format_.nalLengthSize == 2 ||
-                                        format_.nalLengthSize == 4
-                                    ? format_.nalLengthSize
-                                    : 4u;
-    int rc = videoDecoder_->feedLengthPrefixed(frame.data, frame.size, lengthSize);
+    int rc = 0;
+    if (format_.codec == Codec::Vp9 || format_.codec == Codec::Av1) {
+        rc = videoDecoder_->feedFrame(frame.data, frame.size);
+    } else {
+        const uint32_t lengthSize = format_.nalLengthSize == 1 || format_.nalLengthSize == 2 ||
+                                            format_.nalLengthSize == 4
+                                        ? format_.nalLengthSize
+                                        : 4u;
+        rc = videoDecoder_->feedLengthPrefixed(frame.data, frame.size, lengthSize);
+    }
     if (rc != 0) {
         fault_ = rc;
         return rc;

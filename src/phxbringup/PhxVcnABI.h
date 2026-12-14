@@ -205,6 +205,8 @@ static_assert(sizeof(struct phxn_vcn_bulk_io) == 40, "phxn_vcn_bulk_io is 40 B")
 /* Codec four-character codes and wait states shared with userspace transports. */
 #define PHXN_VCN_CODEC_AVC1   0x61766331u  /* 'avc1' */
 #define PHXN_VCN_CODEC_HVC1   0x68766331u  /* 'hvc1' */
+#define PHXN_VCN_CODEC_VP9    0x76703039u  /* 'vp09' */
+#define PHXN_VCN_CODEC_AV1    0x61763031u  /* 'av01' */
 #define PHXN_VCN_WAIT_RETIRED 0u
 #define PHXN_VCN_WAIT_PENDING 1u
 #define PHXN_VCN_WAIT_FAULTED 2u

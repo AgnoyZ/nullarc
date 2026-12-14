@@ -1,6 +1,7 @@
 //
 //  phx_vt_routing.h — bounded, offline model of VideoToolbox decoder registration and session
-//  routing over the VCN 4.0.2 decode outputs (H.264 8-bit, HEVC Main 8-bit, HEVC Main10 10-bit).
+//  routing over the VCN 4.0.2 decode outputs (H.264 8-bit, HEVC Main/Main10, VP9 Profile 0/2,
+//  AV1 Main 8/10-bit).
 //
 //  There is no VideoToolbox, CoreVideo or IOKit dependency here, and nothing in this file touches
 //  hardware. It models the parts of a VT decoder plug-in that can be checked without macOS:
@@ -36,6 +37,8 @@ class Backend;
 enum class Codec : uint32_t {
     Avc1 = 0x61766331u,  // 'avc1'
     Hvc1 = 0x68766331u,  // 'hvc1'
+    Vp9  = 0x76703039u,  // 'vp09'
+    Av1  = 0x61763031u,  // 'av01'
 };
 
 // The profiles the VCN 4.0.2 stack currently parses and decodes. Unsupported is never registered;
@@ -46,7 +49,10 @@ enum class Profile : uint32_t {
     AvcHigh = 2,
     HevcMain = 3,
     HevcMain10 = 4,
-    Unsupported = 5,
+    Vp9Profile0 = 5,
+    Vp9Profile2 = 6,
+    Av1Main = 7,
+    Unsupported = 8,
 };
 
 enum class PixelFormat : uint32_t {
@@ -59,6 +65,8 @@ const char *codecName(Codec codec);
 const char *profileName(Profile profile);
 bool isH264Profile(Profile profile);
 bool isHevcProfile(Profile profile);
+bool isVp9Profile(Profile profile);
+bool isAv1Profile(Profile profile);
 const char *pixelFormatName(PixelFormat format);
 // '420v' or 'x420'; 0 when the format has no CoreVideo equivalent.
 uint32_t cvPixelFormatType(PixelFormat format);
@@ -125,13 +133,14 @@ private:
     std::vector<DecoderRegistration> entries_;
 };
 
-// Adds the three decoders the VCN 4.0.2 stack can back today (H.264 Baseline/Main/High,
-// HEVC Main, HEVC Main10), all using `factory`. Returns false if any registration is refused.
+// Adds the decoders the VCN 4.0.2 stack can back today (H.264 Baseline/Main/High, HEVC Main,
+// HEVC Main10, VP9 Profile 0 8-bit, VP9 Profile 2 10-bit, AV1 Main 8-bit, AV1 Main 10-bit), all
+// using `factory`. Returns false if any registration is refused.
 bool addVcnDecoderSet(Registry &registry, const BackendFactory &factory);
 
 // The linear layout the existing decoders allocate: width*bytes-per-sample rounded up to 256,
-// coded height rounded up to 32 (8-bit) or 64 (10-bit HEVC), chroma plane immediately after luma,
-// total rounded up to 256. P010 is accepted only for HEVC at 10 bits.
+// coded height rounded up to 32 (8-bit) or 64 (10-bit HEVC / every VP9 / every AV1), chroma plane
+// immediately after luma, total rounded up to 256. P010 is accepted for HEVC/VP9/AV1 at 10 bits.
 struct PixelBufferPlan {
     PixelFormat format = PixelFormat::Nv12;
     uint32_t codedWidth = 0;
