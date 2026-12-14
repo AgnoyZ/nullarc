@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "amd/phx_vcn_enc_msg.h"
+#include "vcn/phx_hevc_parser.h"
 #include "vcn/phx_vcn_session.h"
 
 namespace {
@@ -45,6 +46,10 @@ public:
     uint64_t nextVa = 0x800C600000ull;
     uint32_t nextSeq = 1u;
     uint32_t encodeCount = 0;
+    uint32_t lastInputBitDepth = 0;
+    uint32_t lastInputPacking = 0;
+    uint32_t lastOutputBitDepth = 0;
+    uint32_t lastCtxSwizzle = 0;
 
     Buffer allocate(uint64_t size, uint32_t alignment) override {
         const uint64_t a = alignment ? alignment : 4096u;
@@ -94,7 +99,14 @@ public:
                 bsVa = (static_cast<uint64_t>(ib[pos + 3u]) << 32) | ib[pos + 4u];
             else if (cmd == kCmdFeedback)
                 fbVa = (static_cast<uint64_t>(ib[pos + 3u]) << 32) | ib[pos + 4u];
-            else if (cmd == kOpEncode)
+            else if (cmd == kCmdInputFormat) {
+                lastInputBitDepth = ib[pos + 2u + 5u];
+                lastInputPacking = ib[pos + 2u + 6u];
+            } else if (cmd == kCmdOutputFormat) {
+                lastOutputBitDepth = ib[pos + 2u + 3u];
+            } else if (cmd == kCmdCtx) {
+                lastCtxSwizzle = ib[pos + 2u + 2u];
+            } else if (cmd == kOpEncode)
                 isEncode = true;
             pos += bytes / 4u;
         }
@@ -146,6 +158,7 @@ struct EmittedSample {
 struct CaptureCtx {
     std::vector<EmittedSample> samples;
     OSStatus lastStatus = noErr;
+    std::vector<uint8_t> hevcSps;
 };
 
 void onEncodedFrame(void *refCon, void *, OSStatus status, VTEncodeInfoFlags,
@@ -159,6 +172,16 @@ void onEncodedFrame(void *refCon, void *, OSStatus status, VTEncodeInfoFlags,
     CMFormatDescriptionRef fmt = CMSampleBufferGetFormatDescription(sb);
     assert(fmt != nullptr);
     es.subType = CMFormatDescriptionGetMediaSubType(fmt);
+    if (es.subType == kCMVideoCodecType_HEVC) {
+        const uint8_t *sps = nullptr;
+        size_t spsSize = 0;
+        size_t count = 0;
+        int32_t idx = 0;
+        if (CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(fmt, 1, &sps, &spsSize, &count,
+                                                               &idx) == noErr && sps && spsSize) {
+            ctx->hevcSps.assign(sps, sps + spsSize);
+        }
+    }
 
     CFArrayRef attArr = CMSampleBufferGetSampleAttachmentsArray(sb, false);
     assert(attArr != nullptr && CFArrayGetCount(attArr) == 1);
@@ -295,6 +318,85 @@ void runCodecSession(FourCharCode codec, VtMockEncodeTransport &transport) {
         else
             assert(((s.firstNalByte >> 1) & 0x3Fu) == (expectIdr ? 19u : 1u));
     }
+
+    // 8-bit sessions must stay on the NV12 / 256B_D swizzle path.
+    assert(transport.lastInputBitDepth == kColorBitDepth8);
+    assert(transport.lastInputPacking == kColorPackingNv12);
+    assert(transport.lastOutputBitDepth == kColorBitDepth8);
+    assert(transport.lastCtxSwizzle == kRecSwizzle256BD);
+}
+
+void runHevcMain10Session(VtMockEncodeTransport &transport) {
+    CaptureCtx cap;
+    const void *specKeys[1] = {
+        kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder,
+    };
+    const void *specVals[1] = {kCFBooleanTrue};
+    CFDictionaryRef spec = CFDictionaryCreate(kCFAllocatorDefault, specKeys, specVals, 1,
+                                              &kCFTypeDictionaryKeyCallBacks,
+                                              &kCFTypeDictionaryValueCallBacks);
+
+    VTCompressionSessionRef session = nullptr;
+    OSStatus st = VTCompressionSessionCreate(kCFAllocatorDefault, 640, 360,
+                                             kCMVideoCodecType_HEVC, spec, nullptr,
+                                             kCFAllocatorDefault, &onEncodedFrame, &cap, &session);
+    CFRelease(spec);
+    assert(st == noErr && session != nullptr);
+
+    assert(VTSessionSetProperty(session, kVTCompressionPropertyKey_ProfileLevel,
+                                kVTProfileLevel_HEVC_Main10_AutoLevel) == noErr);
+    CFTypeRef prof = nullptr;
+    assert(VTSessionCopyProperty(session, kVTCompressionPropertyKey_ProfileLevel,
+                                 kCFAllocatorDefault, &prof) == noErr);
+    assert(prof && CFEqual(prof, kVTProfileLevel_HEVC_Main10_AutoLevel));
+    CFRelease(prof);
+
+    int32_t bitrate = 2500000;
+    CFNumberRef brNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &bitrate);
+    assert(VTSessionSetProperty(session, kVTCompressionPropertyKey_AverageBitRate, brNum) == noErr);
+    CFRelease(brNum);
+    assert(VTSessionSetProperty(session, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue) ==
+           noErr);
+    assert(VTCompressionSessionPrepareToEncodeFrames(session) == noErr);
+
+    const uint32_t beforeEnc = transport.encodeCount;
+    for (int i = 0; i < 2; ++i) {
+        CVPixelBufferRef pb =
+            makeTestPixelBuffer(640, 360, kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange);
+        assert(pb != nullptr);
+        assert(VTCompressionSessionEncodeFrame(session, pb, CMTimeMake(i, 30), CMTimeMake(1, 30),
+                                               nullptr, nullptr, nullptr) == noErr);
+        CVPixelBufferRelease(pb);
+    }
+    assert(VTCompressionSessionCompleteFrames(session, kCMTimeInvalid) == noErr);
+    VTCompressionSessionInvalidate(session);
+    CFRelease(session);
+
+    assert(transport.encodeCount - beforeEnc == 2u);
+    assert(cap.lastStatus == noErr);
+    assert(cap.samples.size() == 2u);
+    assert(cap.samples[0].subType == kCMVideoCodecType_HEVC);
+    assert(cap.samples[0].hasNotSyncKey == false);
+    assert(cap.samples[1].hasNotSyncKey && cap.samples[1].notSyncValue);
+    assert(((cap.samples[0].firstNalByte >> 1) & 0x3Fu) == 19u);
+    assert(((cap.samples[1].firstNalByte >> 1) & 0x3Fu) == 1u);
+
+    // hvcC / SPS must describe HEVC Main10 (profile_idc 2, 10-bit luma/chroma).
+    assert(!cap.hevcSps.empty());
+    phx_vcn::HevcParser parser;
+    assert(parser.parseNal(cap.hevcSps.data(), cap.hevcSps.size()).ok);
+    const phx_vcn::HevcSps &sps = parser.sps(0);
+    assert(sps.valid);
+    assert(sps.generalProfileIdc == 2u);
+    assert(sps.bitDepthLumaMinus8 == 2u && sps.bitDepthChromaMinus8 == 2u);
+    assert(sps.maxBitDepth() == 10u);
+    assert(sps.picWidthInLumaSamples == 640u && sps.picHeightInLumaSamples == 368u);
+
+    // VCN 4.0.2 IB must use P010 input, 10-bit output and the 10-bit reconstruct swizzle.
+    assert(transport.lastInputBitDepth == kColorBitDepth10);
+    assert(transport.lastInputPacking == kColorPackingP010);
+    assert(transport.lastOutputBitDepth == kColorBitDepth10);
+    assert(transport.lastCtxSwizzle == kRecSwizzle10BitVcn4);
 }
 
 }  // namespace
@@ -328,12 +430,13 @@ int main(int argc, char **argv) {
 
     runCodecSession(kCMVideoCodecType_H264, transport);
     runCodecSession(kCMVideoCodecType_HEVC, transport);
+    runHevcMain10Session(transport);
 
     assert(calls(kCMVideoCodecType_H264) >= 1u);
     assert(calls(kCMVideoCodecType_HEVC) >= 1u);
     assert(liveObj() == 0);
 
     setTr(nullptr);
-    printf("test_phx_vcn_vt_enc_session: OK (H.264 + HEVC VTCompressionSession, keyframe NotSync-absent contract, 0 leaked objects)\n");
+    printf("test_phx_vcn_vt_enc_session: OK (H.264 + HEVC 8-bit + HEVC Main10 P010 VTCompressionSession, keyframe NotSync-absent contract, 0 leaked objects)\n");
     return 0;
 }

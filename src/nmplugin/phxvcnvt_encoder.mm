@@ -64,6 +64,8 @@ struct EncoderState {
 
     uint32_t width = 0;
     uint32_t height = 0;
+    uint32_t bitDepth = 8;           // 8-bit (NV12/BGRA) or 10-bit HEVC Main10 (P010)
+    bool bitDepthExplicit = false;   // set by ProfileLevel selection (Main / Main10)
 
     // VideoToolbox properties
     uint32_t bitrateBps = 0;
@@ -192,6 +194,7 @@ CFArrayRef supportedProfiles(bool hevc) {
         CFMutableArrayRef h265 =
             CFArrayCreateMutable(kCFAllocatorDefault, 0, &kCFTypeArrayCallBacks);
         CFArrayAppendValue(h265, kVTProfileLevel_HEVC_Main_AutoLevel);
+        CFArrayAppendValue(h265, kVTProfileLevel_HEVC_Main10_AutoLevel);
 
         lists[0] = h264;
         lists[1] = h265;
@@ -272,14 +275,17 @@ uint32_t defaultBitrateFor(uint32_t w, uint32_t h, uint32_t fps, bool isHevc) {
 OSStatus setAcceptedPixelFormats(EncoderState *s) {
     if (!s || !s->vtSession)
         return noErr;
-    const OSType fmts[3] = {
+    const OSType fmts[4] = {
         kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
         kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
         kCVPixelFormatType_32BGRA,
+        kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,  // 'x420' (HEVC Main10 P010)
     };
-    CFMutableArrayRef arr = CFArrayCreateMutable(kCFAllocatorDefault, 3, &kCFTypeArrayCallBacks);
-    for (OSType f : fmts) {
-        int32_t v = static_cast<int32_t>(f);
+    const size_t nfmts = s->isHevc ? 4u : 3u;  // H.264 hardware encode is 8-bit only
+    CFMutableArrayRef arr = CFArrayCreateMutable(kCFAllocatorDefault, nfmts,
+                                                 &kCFTypeArrayCallBacks);
+    for (size_t i = 0; i < nfmts; ++i) {
+        int32_t v = static_cast<int32_t>(fmts[i]);
         CFNumberRef n = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &v);
         CFArrayAppendValue(arr, n);
         CFRelease(n);
@@ -346,6 +352,7 @@ OSStatus openEncoderLocked(EncoderState *s) {
     cfg.codec = s->isHevc ? phx_vcn::Codec::Hevc : phx_vcn::Codec::H264;
     cfg.width = s->width;
     cfg.height = s->height;
+    cfg.bitDepth = s->bitDepth;
     cfg.fpsNum = s->fps ? s->fps : 30u;
     cfg.fpsDen = 1u;
     cfg.bitrateBps =
@@ -383,13 +390,16 @@ OSStatus openEncoderLocked(EncoderState *s) {
         uc.codecFourcc = s->isHevc ? PHXN_VCN_CODEC_HVC1 : PHXN_VCN_CODEC_AVC1;
         uc.codedWidth = plan.alignedWidth;
         uc.codedHeight = plan.alignedHeight;
-        uc.bitDepth = 8u;
+        uc.bitDepth = s->bitDepth;
         // Size kernel ctxArenaBytes() to cover plan.totalBytes (sessionCtx + 2 DPB + input +
         // bitstream + feedback) plus 2 MiB headroom for per-frame IBs and 4K alignment.
-        // Kernel formula: fixed(656 KiB) + (dpb_slots + 1) * nv12_frame_bytes.
-        const uint64_t frameBytes =
-            (((static_cast<uint64_t>(plan.alignedWidth) * plan.alignedHeight * 3u) / 2u) + 4095u) &
-            ~4095ull;
+        // Kernel formula: fixed(656 KiB) + (dpb_slots + 1) * frame_bytes, where frame_bytes is
+        // NV12 (w*h*3/2) for 8-bit and P010 (w*h*3) for 10-bit (vcn_device.cpp).
+        const uint64_t frameBytesRaw =
+            (s->bitDepth == 10u)
+                ? (static_cast<uint64_t>(plan.alignedWidth) * plan.alignedHeight * 3u)
+                : ((static_cast<uint64_t>(plan.alignedWidth) * plan.alignedHeight * 3u) / 2u);
+        const uint64_t frameBytes = (frameBytesRaw + 4095u) & ~4095ull;
         const uint64_t needBytes = plan.totalBytes + (2ull << 20);
         const uint64_t reqFrames = (needBytes + frameBytes - 1u) / frameBytes;
         const uint64_t slots = std::max<uint64_t>(plan.dpbSlots, reqFrames);
@@ -506,6 +516,13 @@ OSStatus encSetProperty(CMBaseObjectRef o, CFStringRef key, CFTypeRef value) {
                 s->h264ProfileIdc = 77u;
             else
                 s->h264ProfileIdc = 100u;
+        } else {
+            const bool main10 = CFEqual(static_cast<CFStringRef>(value),
+                                        kVTProfileLevel_HEVC_Main10_AutoLevel);
+            if (s->opened && ((main10 ? 10u : 8u) != s->bitDepth))
+                return kVTPropertyNotSupportedErr;
+            s->bitDepth = main10 ? 10u : 8u;
+            s->bitDepthExplicit = true;
         }
     } else if (CFEqual(key, kVTCompressionPropertyKey_H264EntropyMode)) {
         if (value && CFGetTypeID(value) == CFStringGetTypeID()) {
@@ -566,6 +583,12 @@ OSStatus encCopyProperty(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allo
     }
     if (CFEqual(key, kVTCompressionPropertyKey_RealTime)) {
         *static_cast<CFTypeRef *>(out) = CFRetain(s->realTime ? kCFBooleanTrue : kCFBooleanFalse);
+        return noErr;
+    }
+    if (CFEqual(key, kVTCompressionPropertyKey_ProfileLevel) && s->isHevc) {
+        *static_cast<CFTypeRef *>(out) = CFRetain(
+            s->bitDepth == 10u ? kVTProfileLevel_HEVC_Main10_AutoLevel
+                               : kVTProfileLevel_HEVC_Main_AutoLevel);
         return noErr;
     }
     if (CFEqual(key, kVTCompressionPropertyKey_AllowFrameReordering)) {
@@ -645,8 +668,14 @@ OSStatus encEncodeFrame(VTVideoEncoderRef e, VTEncoderFrameRef frame, CVImageBuf
     const bool isNv12Video = (pf == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
     const bool isNv12Full = (pf == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange);
     const bool isBgra = (pf == kCVPixelFormatType_32BGRA);
+    const bool isP010 = (pf == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange);
 
-    if (!isNv12Video && !isNv12Full && !isBgra) {
+    if (!isNv12Video && !isNv12Full && !isBgra && !isP010) {
+        VTEncoderSessionEmitEncodedFrame(s->vtSession, frame, kVTPixelTransferNotSupportedErr, 0,
+                                         nullptr);
+        return noErr;
+    }
+    if (isP010 && !s->isHevc) {
         VTEncoderSessionEmitEncodedFrame(s->vtSession, frame, kVTPixelTransferNotSupportedErr, 0,
                                          nullptr);
         return noErr;
@@ -656,7 +685,20 @@ OSStatus encEncodeFrame(VTVideoEncoderRef e, VTEncoderFrameRef frame, CVImageBuf
         return noErr;
     }
 
+    const uint32_t inputDepth = isP010 ? 10u : 8u;
+    if (s->bitDepthExplicit && s->bitDepth != inputDepth) {
+        VTEncoderSessionEmitEncodedFrame(s->vtSession, frame, kVTPixelTransferNotSupportedErr, 0,
+                                         nullptr);
+        return noErr;
+    }
+    if (s->opened && s->bitDepth != inputDepth) {
+        VTEncoderSessionEmitEncodedFrame(s->vtSession, frame, kVTPixelTransferNotSupportedErr, 0,
+                                         nullptr);
+        return noErr;
+    }
+
     if (!s->opened && !s->failed) {
+        s->bitDepth = inputDepth;
         s->fullRange = isNv12Full;
         if (!s->fpsKnown && CMTIME_IS_NUMERIC(dur)) {
             const double sec = CMTimeGetSeconds(dur);
@@ -717,6 +759,12 @@ OSStatus encEncodeFrame(VTVideoEncoderRef e, VTEncoderFrameRef frame, CVImageBuf
         in.format = phx_vcn::EncodePixelFormat::Bgra32;
         in.plane0 = static_cast<const uint8_t *>(CVPixelBufferGetBaseAddress(img));
         in.stride0 = static_cast<uint32_t>(CVPixelBufferGetBytesPerRow(img));
+    } else if (isP010) {
+        in.format = phx_vcn::EncodePixelFormat::P010;
+        in.plane0 = static_cast<const uint8_t *>(CVPixelBufferGetBaseAddressOfPlane(img, 0));
+        in.stride0 = static_cast<uint32_t>(CVPixelBufferGetBytesPerRowOfPlane(img, 0));
+        in.plane1 = static_cast<const uint8_t *>(CVPixelBufferGetBaseAddressOfPlane(img, 1));
+        in.stride1 = static_cast<uint32_t>(CVPixelBufferGetBytesPerRowOfPlane(img, 1));
     } else {
         in.format = phx_vcn::EncodePixelFormat::Nv12;
         in.plane0 = static_cast<const uint8_t *>(CVPixelBufferGetBaseAddressOfPlane(img, 0));
