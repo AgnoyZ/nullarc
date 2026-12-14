@@ -4,11 +4,13 @@ import hashlib
 
 
 INPUTS = {
-    "NVMTLDevice.m": "5cc8292a4f3b335393317ca413c67e723dfd4591c3e9d8d75b77d9a40163b1df",
-    "NVMTLObjects.m": "38dc8070cddb8368115ad41aec365a3463f59b27323b5b277238e74a5de50b34",
-    "NVMTLEventSync.m": "6b73c8cbf06d84499398355d3d776a0413340d8d49950265420612e9cbe1a95b",
-    "nvmtl_vk.c": "1736bad53b20796c33e495fc0a3d46c214a4a94b55ed4528571781bbfca21b1a",
-    "nvmtl_vk.h": "bc1eaebd516784f165c580d66780689cb7cbb5c1e5d0be572eeadfb635ee2cb0",
+    # re-pinned after the selector-23 export/import span helper (src/uapi/phx_surf_span.h) replaced the inline
+    # pitch*height length; the DCN attachment anchors below are unchanged.
+    "NVMTLDevice.m": "d94d8c848b621f4c6b9dab77db3dd7d6c983697579683570e50eb7d38cd384f7",
+    "NVMTLObjects.m": "0456902b2e085ac51aaf93e2ad04a66f965236c47e5a5832226d86a22c78e867",
+    "NVMTLEventSync.m": "68c6cd55d5a8199c8499d46aabe5aae5c475ba5b787b475fc0f0d2aee9814430",
+    "nvmtl_vk.c": "9fd039b9f940083411db82ebbbf31fa7fe9dda074f84af5e1b812b637e3ace80",
+    "nvmtl_vk.h": "d1960f9f9cc05deafd3ba0de1b099f7e96097d26d37caab3a96a03f07204e6a8",
 }
 
 
@@ -28,8 +30,8 @@ def stage(inputs):
     header = "nvmtl_vk.h"
     replace(header, '#include "nvmtl_sample_positions.h"\n',
             '#include "nvmtl_sample_positions.h"\n#include "build34_dcn_render_write.h"\n')
-    replace(header, "htype; /* its memory type + 1 when known (0 = unknown) */ } nvk_buffer;",
-            "htype; /* its memory type + 1 when known (0 = unknown) */ unsigned dcn_host_allocation; } nvk_buffer;")
+    replace(header, "nvmtl_ss_grant sharedGrant; /* selector-23 grant this buffer actually wrapped (zero = none): retire it, never assume it */ } nvk_buffer;",
+            "nvmtl_ss_grant sharedGrant; /* selector-23 grant this buffer actually wrapped (zero = none): retire it, never assume it */ unsigned dcn_host_allocation; } nvk_buffer;")
     replace(header, "uint64_t up_token; } nvk_image;",
             "uint64_t up_token; nvmtl_dcn_attachment dcn_attachment; } nvk_image;")
     replace(header, "               } nvk_cmdbuf;",
@@ -98,7 +100,7 @@ def stage(inputs):
             "static void nvmtl_cmd_retire(nvk_cmdbuf *c)\n{\n"
             "    c->dcn_recording = (nvmtl_dcn_recording){0};\n"
             "    c->dcn_completed = (nvmtl_dcn_observation){0};\n")
-    replace(vk, "struct nvmtl_inflight { nvk_cmdbuf *c; VkFence fence; nvmtl_prologue pre; uint64_t pt[8]; };",
+    replace(vk, "struct nvmtl_inflight { nvk_cmdbuf *c; VkFence fence; nvmtl_prologue pre; uint64_t pt[8]; nvmtl_ss_receipt ssReceipt; };",
             """struct nvmtl_inflight { nvk_cmdbuf *c; VkFence fence; nvmtl_prologue pre; uint64_t pt[8];
     nvmtl_dcn_observation dcn_submitted;
 };
@@ -106,6 +108,11 @@ static uint64_t nvmtl_dcn_submit_serial;""")
     replace(vk, "    memset(f, 0, sizeof *f); f->c = c;\n",
             "    memset(f, 0, sizeof *f); f->c = c;\n"
             "    if (c) c->dcn_completed = (nvmtl_dcn_observation){0};\n")
+    # The DCN harness compiles only the actual QueueSubmit/DCN observation window; the selector-23 target
+    # declaration/receipt lives outside that window and is stripped with it so the staging stays CPU-only.
+    replace(vk, """    // The target enters with THIS submit call. It is declared only now, after every preparation step has succeeded,\n    // immediately before the final QueueSubmit and under the same mutex that captures the one-shot receipt. Every\n    // exit below revokes it, so a zero kernel submit, preparation failure or QueueSubmit error cannot leak a target\n    // into the next ordinary submit on this thread/connection.\n    const uint64_t connection = nvmtl_ss_connection();\n    const int targeted = connection && nvmtl_ss_declare_target && nvmtl_ss_clear_target && nvmtl_ss_submit_receipt &&\n                         targetSurfaceID && targetGeneration && targetPlane == 0;\n    if (targeted) nvmtl_ss_declare_target(connection, targetSurfaceID, targetPlane, targetGeneration);\n    result = g_state == 1 ? pvkQueueSubmit(g_queue, 1, &si, fence) : VK_ERROR_DEVICE_LOST;\n    if (targeted) {\n        if (result == VK_SUCCESS) {\n            nvmtl_ss_submit_receipt(connection, &f->ssReceipt.surfaceID, &f->ssReceipt.plane,\n                                    &f->ssReceipt.generation, &f->ssReceipt.seq);\n            f->ssReceipt.connection = connection;\n            f->ssReceipt.epoch = nvmtl_ss_epoch();\n        }\n        nvmtl_ss_clear_target(connection);\n        if (result != VK_SUCCESS || !f->ssReceipt.seq || f->ssReceipt.surfaceID != targetSurfaceID ||\n            f->ssReceipt.plane != targetPlane || f->ssReceipt.generation != targetGeneration)\n            f->ssReceipt = (nvmtl_ss_receipt){0};\n    }\n    pthread_mutex_unlock(&nvmtl_submit_mutex);\n""",
+            "    result = g_state == 1 ? pvkQueueSubmit(g_queue, 1, &si, fence) : VK_ERROR_DEVICE_LOST;\n"
+            "    pthread_mutex_unlock(&nvmtl_submit_mutex);\n")
     replace(vk, "    result = g_state == 1 ? pvkQueueSubmit(g_queue, 1, &si, fence) : VK_ERROR_DEVICE_LOST;\n",
             """    result = g_state == 1 ? pvkQueueSubmit(g_queue, 1, &si, fence) : VK_ERROR_DEVICE_LOST;
     if (result == VK_SUCCESS && !c->in_rp && !c->encoding_error && !c->skipped)

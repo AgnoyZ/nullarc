@@ -1,0 +1,921 @@
+Selector-23 registration/authorization split: register a gate-off connection, authorize through the live gate.
+
+e730 showed the end-to-end gap: WindowServer (and any process already running) opened its N48N connection while
+debug.phx_surfshare was 0, so its HELLO never carried PHXN_HELLO_F_SURFSHARE. The plugin could retain that
+connection and re-send HELLO on it once the gate opened, but Mesa had thrown the connection away: provider
+adoption ran only in the capable branch of IOServiceOpen's call site, and a host import compared the nomination
+with one process-global io_connect_t. A gate-off boot connection therefore never wrapped a nomination, and a
+numeric io_connect_t reused by a later context was indistinguishable from the earlier lifetime.
+
+This separates the two questions the previous code conflated.
+
+  * REGISTRATION happens at connection creation. The provider is asked to admit the exact lifetime -- the
+    concrete io_connect_t AND RADV's per-context registration ordinal, assigned once when iokit_ctx is created.
+    A HELLO that recognizes the ABI is admitted with capable == 0 when the runtime gate withholds SURFSHARE; that
+    is a registered, unauthorized lifetime, not a failed connection. An unknown/older ABI, a null client or a dead
+    port admits nothing and keeps the old path.
+  * AUTHORIZATION is the live gate. EXPORT/ARM/COMPOSITE still re-check it in the kernel on every call. Mesa's
+    wrap predicate now asks the provider again at the import point (acd_surf_share_nomination_authorized) instead
+    of trusting the capability snapshot from connection creation, so the plugin's same-connection renegotiation
+    is visible without reopening anything. A gate-off registration, a superseded registration epoch, a closed
+    connection and a reused numeric connection all answer 0 and the import stays an ordinary Host BO.
+
+The provider ABI moves to version 3: adopt_connection() and clear_registration() take (connection, registration),
+and the struct adds registration_epoch()/authorized(), which are lock-only, no-I/O reads of the plugin's CURRENT
+registration. A v2 or absent provider is not used at all (available() != 3), so an older dylib/plugin pair keeps
+the old path. Mesa's slot table, declarations, receipts and teardown are keyed by (connection, registration), and
+the registration record is cleared only by the lifetime that owns it. Two live contexts can interleave A/B, a
+later context can reuse a numeric io_connect_t, and a close can only clear its own lifetime.
+
+The plugin side waits out the one in-flight same-connection HELLO before the owner's clear returns
+(acd_kext_destroy calls clear_registration before IOServiceClose), so the close cannot overtake a call on a port
+name that is about to be reused; its post-check still requires the same client, connection and epoch. Capability
+flags in the C client and the fake transport are atomic because the plugin's live reads run concurrently with a
+renegotiating Hello.
+
+No kernel ABI, sysctl value, deployment, default log or presentation path changes, and no new IOKit call is made.
+The offline host tests drive the real ac_darwin_kext.c with a fake transport for close, numeric reuse, A/B
+interleaving and parallel publication; the plugin renegotiation drills cover the replacement-lifetime and
+close-waits-for-Hello cases.
+
+Applies after 0008..0012 with patch -p1 on the exact source that produced the sealed candidate
+libvulkan_radeon.dylib d4362dd7 (Mesa baseline b66b7e4b + candidate patches 01..19 + 0008..0012).
+
+--- a/src/amd/common/darwin/ac_darwin_kext.h
++++ b/src/amd/common/darwin/ac_darwin_kext.h
+@@ -108,6 +108,10 @@
+ /* Takes ownership of ctx (ops->close is called at destroy). */
+ struct acd_kext *acd_kext_create(const struct acd_kext_ops *ops, void *ctx);
+ void acd_kext_destroy(struct acd_kext *k);
++/* Record the (connection, lifetime ordinal) this transport actually uses, so submit receipts and teardown are
++ * per-lifetime. Two contexts that interleave (or reuse one numeric io_connect_t) cannot address each other's
++ * one-shot frame slots or clear each other's registration. */
++void acd_kext_set_identity(struct acd_kext *k, uint64_t connection, uint64_t registration);
+ 
+ /* ---- opt-in selector-23 provider (NVMTLDriver) ----
+  *
+@@ -121,17 +125,37 @@
+  * no pixel path. The version lets a newer plugin and an older dylib (or vice
+  * versa) keep the old path.
+  */
+-#define ACD_SURF_SHARE_PROVIDER_VERSION 2
++#define ACD_SURF_SHARE_PROVIDER_VERSION 3
+ 
++/* A connection's registration and its authorization are separate things.
++ *
++ * Registration happens when RADV opens the N48N connection: the provider is asked to admit that exact lifetime
++ * (connection + RADV's per-context ordinal) and, if it recognizes the HELLO ABI, it does so even while the runtime
++ * gate withholds SURFSHARE. A registered lifetime may later be renegotiated on the SAME connection. Authorization
++ * is the live gate: EXPORT/ARM/COMPOSITE re-read it in the kernel on every call, and Mesa's wrap predicate asks the
++ * provider again rather than caching the answer from connection creation.
++ *
++ * The ordinal makes an io_connect_t number insufficient identity: a closed connection whose numeric name is
++ * reused by a later context is a different lifetime, so its slots, receipts and nominations do not carry over.
++ */
+ struct acd_surf_share_provider {
+    uint32_t version;
+-   /* Exports the process's one selector-23 C client over the live IOKit
+-    * connection. Returns non-NULL when the ABI/capability is present, else NULL. */
+-   void *(*adopt_connection)(uint64_t connection, int *capable_out);
+-   void (*clear_registration)(uint64_t connection);
++   /* Admit this exact (connection, registration) lifetime and export the process's one selector-23 C client over
++    * it. Returns non-NULL when the HELLO ABI is recognized; `*capable_out` says whether SURFSHARE is granted NOW
++    * (0 is a registered but unauthorized lifetime, not a failed connection). NULL means a null/dead connection or
++    * an unknown/older ABI: nothing is registered and nothing is retried. */
++   void *(*adopt_connection)(uint64_t connection, uint64_t registration, int *capable_out);
++   /* Clear exactly that lifetime before RADV closes it. A close for a replaced lifetime must not clear a newer
++    * registration that happens to use the same numeric io_connect_t. */
++   void (*clear_registration)(uint64_t connection, uint64_t registration);
+    /* One-shot exact-frame transaction: called once per successful targeted submit.
+     * A zero surfaceID/generation records nothing. */
+    void (*note_submit_targeted)(uint64_t seq, uint32_t surfaceID, uint32_t plane, uint32_t generation);
++   /* Live, no-I/O reads of the plugin's CURRENT registration for exactly (connection, registration). A numeric
++    * reuse or a cleared registration answers 0. `authorized` is the live SURFSHARE answer of the last HELLO on
++    * that lifetime; it can change only through the plugin's same-connection renegotiation. */
++   uint64_t (*registration_epoch)(uint64_t connection, uint64_t registration);
++   int (*authorized)(uint64_t connection, uint64_t registration);
+ };
+ 
+ /* Plugin -> RADV: install (or clear with NULL) the provider. */
+@@ -140,11 +164,24 @@
+  * registration before IOServiceClose. The pointer is published with release
+  * semantics and read with acquire semantics by the snapshotting callers. */
+ const struct acd_surf_share_provider *acd_surf_share_provider(void);
+-/* Remember the exact io_connect_t adopted by IOKit for this kext instance. */
+-void acd_surf_share_adopt_connection(uint64_t connection);
+-/* The connection currently backing the process-wide core (0 when none). A host import compares a nomination's
+- * claimed connection with this before it wraps the nominated handle. */
++/* Remember the exact (io_connect_t, lifetime ordinal) adopted by IOKit for this kext instance. Called after the
++ * provider recognized the connection; it registers the lifetime even when SURFSHARE is withheld. */
++void acd_surf_share_adopt_connection(uint64_t connection, uint64_t registration);
++/* Drop the record only while it still names exactly this lifetime (a later context may already own it). */
++void acd_surf_share_forget_connection(uint64_t connection, uint64_t registration);
++/* The read-only lifetime snapshot a host import uses. Returns 1 when a provider-registered lifetime is current
++ * (capable may be 0); 0 when nothing is registered. */
++struct acd_surf_share_registration {
++   uint64_t connection;
++   uint64_t registration;
++};
++int acd_surf_share_current_registration(struct acd_surf_share_registration *out);
++/* The connection currently backing the process-wide core (0 when none). */
+ uint64_t acd_surf_share_current_connection(void);
++/* The wrap predicate for a nomination: exactly this lifetime must still be the current registration AND the
++ * provider must answer SURFSHARE as granted right now. A gate-off registration, a superseded epoch, a reused
++ * numeric connection and a closed lifetime all answer 0, so the import stays an ordinary Host BO. */
++int acd_surf_share_nomination_authorized(uint64_t connection, uint64_t epoch);
+ /* One-shot frame identity declared by NVMTL immediately before QueueSubmit. It
+  * is consumed and cleared by the next successful submit on this connection. */
+ void acd_surf_share_declare_target(uint64_t connection, uint32_t surfaceID, uint32_t plane, uint32_t generation);
+--- a/src/amd/common/darwin/ac_darwin_kext.c
++++ b/src/amd/common/darwin/ac_darwin_kext.c
+@@ -74,6 +74,10 @@
+ struct acd_kext {
+    struct acd_kext_ops ops;
+    void *ctx;
++   /* This context's own connection lifetime: its submit slots and teardown are keyed by both fields, so a stale
++    * context cannot address or clear a newer one that reused the same numeric io_connect_t. */
++   uint64_t connection;
++   uint64_t registration;
+ };
+ 
+ /* One process-wide producer registration, installed by the Metal plugin. No
+@@ -83,12 +87,14 @@
+  * once under the submit lock; no global newest seq is ever treated as a target. */
+ static const struct acd_surf_share_provider *volatile acd_surf_provider;
+ 
+-/* Target/receipt state is PER CONNECTION. A ticket belongs to the io_connect_t
+- * that submitted it: another connection's close, submit or re-registration must
+- * never consume, publish or clear this connection's one-shot frame identity. */
++/* Target/receipt state is PER LIFETIME, not per numeric io_connect_t. A ticket belongs to the connection that
++ * submitted it; a later context may reuse the same number, so slots are keyed by (connection, registration).
++ * Another lifetime's close, submit or re-registration must never consume, publish or clear this one's one-shot
++ * frame identity. */
+ #define ACD_SS_CONNECTIONS 8
+ struct acd_surf_share_slot {
+    uint64_t connection;
++   uint64_t registration;
+    uint32_t declared;
+    uint32_t target_surface, target_plane, target_generation;
+    pthread_t target_thread;
+@@ -99,10 +105,21 @@
+    uint32_t failed;    /* a split or failed submit disqualifies this targeted transaction */
+ };
+ static struct acd_surf_share_slot acd_ss_slots[ACD_SS_CONNECTIONS];
+-/* The connection the IOKit transport just adopted; recorded before the kext is created so a targeted submit can
+- * find its slot without a second handle being passed through the DRM layer. */
+-static uint64_t acd_ss_adopted_connection;
++static pthread_mutex_t acd_ss_slot_lock = PTHREAD_MUTEX_INITIALIZER;
+ 
++/* The registered lifetime: the native connection RADV opened and the provider admitted, plus the provider's live
++ * registration epoch and SURFSHARE answer. Registration is recorded even while the gate is off; authorization is
++ * always re-read from the provider, never inferred from the presence of a registration. */
++struct acd_ss_registration_state {
++   uint64_t connection;
++   uint64_t registration;
++   uint64_t epoch;
++   int active;
++   int capable;
++};
++static struct acd_ss_registration_state acd_ss_registration;
++static pthread_mutex_t acd_ss_registration_lock = PTHREAD_MUTEX_INITIALIZER;
++
+ const struct acd_surf_share_provider *
+ acd_surf_share_provider(void)
+ {
+@@ -115,34 +132,152 @@
+    __atomic_store_n(&acd_surf_provider, provider, __ATOMIC_RELEASE);
+ }
+ 
++/* A provider older/newer than this build cannot be asked for the live epoch/authorization, so its connection is not
++ * registered at all: the host import then keeps the ordinary Host BO path. */
++static int
++acd_ss_provider_v3(const struct acd_surf_share_provider *p)
++{
++   return p && p->version == ACD_SURF_SHARE_PROVIDER_VERSION && p->registration_epoch && p->authorized;
++}
++
+ void
+-acd_surf_share_adopt_connection(uint64_t connection)
++acd_surf_share_adopt_connection(uint64_t connection, uint64_t registration)
+ {
+-   __atomic_store_n(&acd_ss_adopted_connection, connection, __ATOMIC_RELEASE);
++   const struct acd_surf_share_provider *p = acd_surf_share_provider();
++   if (!connection || !registration || !acd_ss_provider_v3(p))
++      return;
++
++   /* A stale context's late adopt must not replace a newer lifetime. Registration ordinals are assigned in open
++    * order, so the newer one wins. */
++   pthread_mutex_lock(&acd_ss_registration_lock);
++   if (acd_ss_registration.active && acd_ss_registration.registration > registration) {
++      pthread_mutex_unlock(&acd_ss_registration_lock);
++      return;
++   }
++   acd_ss_registration.connection = connection;
++   acd_ss_registration.registration = registration;
++   acd_ss_registration.active = 1;
++   acd_ss_registration.epoch = 0;
++   acd_ss_registration.capable = 0;
++   pthread_mutex_unlock(&acd_ss_registration_lock);
++
++   /* Ask the provider (no lock held across the callback) for the live gate state of exactly this lifetime. A
++    * gate-off HELLO registers with capable == 0; the same lifetime can become capable later through renegotiation,
++    * and every predicate below re-reads the provider rather than trusting this snapshot. */
++   const uint64_t epoch = p->registration_epoch(connection, registration);
++   const int capable = p->authorized(connection, registration) ? 1 : 0;
++   pthread_mutex_lock(&acd_ss_registration_lock);
++   if (acd_ss_registration.active && acd_ss_registration.connection == connection &&
++       acd_ss_registration.registration == registration) {
++      acd_ss_registration.epoch = epoch;
++      acd_ss_registration.capable = capable;
++   }
++   pthread_mutex_unlock(&acd_ss_registration_lock);
+ }
+ 
+-/* The process's live native kext connection (0 when none is adopted). acd_create_bo_from_user_mem compares a
+- * nomination's claimed connection with this before wrapping: a nomination from a closed or replaced connection must
+- * fall back to an ordinary Host BO rather than install a wrapper for a handle that belongs to another connection. */
++void
++acd_surf_share_forget_connection(uint64_t connection, uint64_t registration)
++{
++   pthread_mutex_lock(&acd_ss_registration_lock);
++   if (acd_ss_registration.active && acd_ss_registration.connection == connection &&
++       acd_ss_registration.registration == registration)
++      memset(&acd_ss_registration, 0, sizeof(acd_ss_registration));
++   pthread_mutex_unlock(&acd_ss_registration_lock);
++
++   pthread_mutex_lock(&acd_ss_slot_lock);
++   for (unsigned i = 0; i < ACD_SS_CONNECTIONS; i++) {
++      struct acd_surf_share_slot *s = &acd_ss_slots[i];
++      if (s->connection == connection && s->registration == registration)
++         memset(s, 0, sizeof(*s));
++   }
++   pthread_mutex_unlock(&acd_ss_slot_lock);
++}
++
+ uint64_t
+ acd_surf_share_current_connection(void)
+ {
+-   return __atomic_load_n(&acd_ss_adopted_connection, __ATOMIC_ACQUIRE);
++   pthread_mutex_lock(&acd_ss_registration_lock);
++   const uint64_t connection = acd_ss_registration.active ? acd_ss_registration.connection : 0;
++   pthread_mutex_unlock(&acd_ss_registration_lock);
++   return connection;
+ }
+ 
++int
++acd_surf_share_current_registration(struct acd_surf_share_registration *out)
++{
++   if (out) memset(out, 0, sizeof(*out));
++   pthread_mutex_lock(&acd_ss_registration_lock);
++   const int active = acd_ss_registration.active;
++   if (active && out) {
++      out->connection = acd_ss_registration.connection;
++      out->registration = acd_ss_registration.registration;
++   }
++   pthread_mutex_unlock(&acd_ss_registration_lock);
++   return active;
++}
++
++/* The single predicate a host import uses before wrapping a nominated handle: the nomination must belong to the
++ * current lifetime AND that lifetime must be authorized RIGHT NOW. Both identity parts are required, so a numeric
++ * io_connect_t reused by a new context (new ordinal, new plugin epoch) can never inherit an old nomination. */
++int
++acd_surf_share_nomination_authorized(uint64_t connection, uint64_t epoch)
++{
++   const struct acd_surf_share_provider *p = acd_surf_share_provider();
++   if (!connection || !epoch || !acd_ss_provider_v3(p))
++      return 0;
++   pthread_mutex_lock(&acd_ss_registration_lock);
++   const int active = acd_ss_registration.active && acd_ss_registration.connection == connection;
++   const uint64_t registration = acd_ss_registration.registration;
++   pthread_mutex_unlock(&acd_ss_registration_lock);
++   if (!active)
++      return 0;
++
++   /* Live reads, no lock held: the plugin's same-connection renegotiation can change these at any time. */
++   const uint64_t live_epoch = p->registration_epoch(connection, registration);
++   const int live_capable = p->authorized(connection, registration) ? 1 : 0;
++   if (!live_epoch || live_epoch != epoch || !live_capable)
++      return 0;
++
++   /* A close/re-adopt between the queries and the wrap must invalidate the answer. */
++   pthread_mutex_lock(&acd_ss_registration_lock);
++   const int still = acd_ss_registration.active && acd_ss_registration.connection == connection &&
++                     acd_ss_registration.registration == registration;
++   pthread_mutex_unlock(&acd_ss_registration_lock);
++   return still;
++}
++
++/* The registration ordinal of the CURRENT lifetime for this connection (0 when there is none). A declaration or
++ * receipt that arrives for a numeric connection no longer (or not yet) registered gets 0 and cannot address a
++ * lifetime-keyed slot. */
++static uint64_t
++acd_surf_share_registration_for_connection(uint64_t connection)
++{
++   uint64_t registration = 0;
++   pthread_mutex_lock(&acd_ss_registration_lock);
++   if (acd_ss_registration.active && acd_ss_registration.connection == connection)
++      registration = acd_ss_registration.registration;
++   pthread_mutex_unlock(&acd_ss_registration_lock);
++   return registration;
++}
++
+ static struct acd_surf_share_slot *
+-acd_surf_share_slot(uint64_t connection, int create)
++acd_surf_share_slot(uint64_t connection, uint64_t registration, int create)
+ {
+    if (!connection) return NULL;
+-   for (unsigned i = 0; i < ACD_SS_CONNECTIONS; i++)
+-      if (acd_ss_slots[i].connection == connection)
+-         return &acd_ss_slots[i];
++   for (unsigned i = 0; i < ACD_SS_CONNECTIONS; i++) {
++      struct acd_surf_share_slot *s = &acd_ss_slots[i];
++      /* A zero ordinal is the legacy caller that declared without a registered lifetime: it matches by connection
++       * only, as before. A real ordinal must match exactly. */
++      if (s->connection == connection && (!registration || s->registration == registration))
++         return s;
++   }
+    if (!create) return NULL;
+    for (unsigned i = 0; i < ACD_SS_CONNECTIONS; i++) {
+       struct acd_surf_share_slot *s = &acd_ss_slots[i];
+       if (s->connection) continue;
+       memset(s, 0, sizeof(*s));
+       s->connection = connection;
++      s->registration = registration;
+       return s;
+    }
+    return NULL;
+@@ -151,45 +286,58 @@
+ void
+ acd_surf_share_declare_target(uint64_t connection, uint32_t surfaceID, uint32_t plane, uint32_t generation)
+ {
+-   struct acd_surf_share_slot *s = acd_surf_share_slot(connection, 1);
+-   if (!s) return;
+-   /* Only one producer declares at a time on this connection; the declaration is consumed by exactly the next
+-    * successful ACD_SEL_SUBMIT on this same connection and thread. */
+-   s->target_surface = surfaceID;
+-   s->target_plane = plane;
+-   s->target_generation = generation;
+-   s->target_thread = pthread_self();
+-   s->receipt_ready = 0;
+-   s->receipt_seq = 0;
+-   s->submits = 0;
+-   s->failed = 0;
+-   __atomic_store_n(&s->declared, surfaceID && generation ? 1u : 0u, __ATOMIC_RELEASE);
++   const uint64_t registration = acd_surf_share_registration_for_connection(connection);
++   pthread_mutex_lock(&acd_ss_slot_lock);
++   struct acd_surf_share_slot *s = acd_surf_share_slot(connection, registration, 1);
++   if (s) {
++      /* Only one producer declares at a time on this lifetime; the declaration is consumed by exactly the next
++       * successful ACD_SEL_SUBMIT on this same connection and thread. */
++      s->target_surface = surfaceID;
++      s->target_plane = plane;
++      s->target_generation = generation;
++      s->target_thread = pthread_self();
++      s->receipt_ready = 0;
++      s->receipt_seq = 0;
++      s->submits = 0;
++      s->failed = 0;
++      __atomic_store_n(&s->declared, surfaceID && generation ? 1u : 0u, __ATOMIC_RELEASE);
++   }
++   pthread_mutex_unlock(&acd_ss_slot_lock);
+ }
+ 
+ void
+ acd_surf_share_clear_target(uint64_t connection)
+ {
+-   struct acd_surf_share_slot *s = acd_surf_share_slot(connection, 0);
+-   if (!s) return;
+-   __atomic_store_n(&s->declared, 0u, __ATOMIC_RELEASE);
+-   s->receipt_ready = 0;
+-   s->receipt_seq = 0;
+-   s->submits = 0;
+-   s->failed = 1;   /* revocation after the submit invalidates any late receipt */
++   const uint64_t registration = acd_surf_share_registration_for_connection(connection);
++   pthread_mutex_lock(&acd_ss_slot_lock);
++   struct acd_surf_share_slot *s = acd_surf_share_slot(connection, registration, 0);
++   if (s) {
++      __atomic_store_n(&s->declared, 0u, __ATOMIC_RELEASE);
++      s->receipt_ready = 0;
++      s->receipt_seq = 0;
++      s->submits = 0;
++      s->failed = 1;   /* revocation after the submit invalidates any late receipt */
++   }
++   pthread_mutex_unlock(&acd_ss_slot_lock);
+ }
+ 
+ int
+ acd_surf_share_submit_receipt(uint64_t connection, uint32_t *surfaceID, uint32_t *plane, uint32_t *generation,
+                               uint64_t *seq)
+ {
+-   struct acd_surf_share_slot *s = acd_surf_share_slot(connection, 0);
+-   if (!s || !__atomic_exchange_n(&s->receipt_ready, 0u, __ATOMIC_ACQ_REL))
++   const uint64_t registration = acd_surf_share_registration_for_connection(connection);
++   pthread_mutex_lock(&acd_ss_slot_lock);
++   struct acd_surf_share_slot *s = acd_surf_share_slot(connection, registration, 0);
++   if (!s || !__atomic_exchange_n(&s->receipt_ready, 0u, __ATOMIC_ACQ_REL)) {
++      pthread_mutex_unlock(&acd_ss_slot_lock);
+       return 0;
++   }
+    /* Exactly one successful kernel submit and no split/failure may have produced this receipt. */
+    const int valid = s->submits == 1 && !s->failed && s->receipt_surface && s->receipt_generation && s->receipt_seq;
+    const uint32_t sr = s->receipt_surface, pr = s->receipt_plane, gr = s->receipt_generation;
+    const uint64_t q = s->receipt_seq;
+    s->receipt_seq = 0;
++   pthread_mutex_unlock(&acd_ss_slot_lock);
+    if (!valid) return 0;
+    if (surfaceID) *surfaceID = sr;
+    if (plane) *plane = pr;
+@@ -198,27 +346,32 @@
+    return 1;
+ }
+ 
+-/* Called after each successful ACD_SEL_SUBMIT. Registration and publication use the same seq from this one kcall. */
++/* Called after each successful ACD_SEL_SUBMIT. Registration and publication use the same seq from this one kcall.
++ * The provider callback is invoked under the slot lock so a concurrent declare/clear cannot retarget the receipt
++ * between the decision and the provider's ticket record; the callback records a ticket and does not re-enter. */
+ static void
+-acd_surf_share_note_targeted(uint64_t connection, uint64_t seq)
++acd_surf_share_note_targeted(uint64_t connection, uint64_t registration, uint64_t seq)
+ {
+    const struct acd_surf_share_provider *p = acd_surf_share_provider();
+-   struct acd_surf_share_slot *s = acd_surf_share_slot(connection, 0);
+-   if (!seq || !s || !p || p->version != ACD_SURF_SHARE_PROVIDER_VERSION || !p->note_submit_targeted)
++   pthread_mutex_lock(&acd_ss_slot_lock);
++   struct acd_surf_share_slot *s = acd_surf_share_slot(connection, registration, 0);
++   if (!seq || !s || !p || p->version != ACD_SURF_SHARE_PROVIDER_VERSION || !p->note_submit_targeted ||
++       !__atomic_exchange_n(&s->declared, 0u, __ATOMIC_ACQ_REL) || !pthread_equal(s->target_thread, pthread_self())) {
++      pthread_mutex_unlock(&acd_ss_slot_lock);
+       return;
+-   if (!__atomic_exchange_n(&s->declared, 0u, __ATOMIC_ACQ_REL))
+-      return;   // a normal submit has no frame target: it is never published
+-   if (!pthread_equal(s->target_thread, pthread_self()))
+-      return;   // another thread/queue's submit cannot inherit this thread's frame identity
++   }
+    s->submits++;
+-   if (s->submits != 1 || s->failed || s->target_surface == 0 || s->target_generation == 0)
++   if (s->submits != 1 || s->failed || s->target_surface == 0 || s->target_generation == 0) {
++      pthread_mutex_unlock(&acd_ss_slot_lock);
+       return;
++   }
+    p->note_submit_targeted(seq, s->target_surface, s->target_plane, s->target_generation);
+    s->receipt_surface = s->target_surface;
+    s->receipt_plane = s->target_plane;
+    s->receipt_generation = s->target_generation;
+    s->receipt_seq = seq;
+    s->receipt_ready = 1;
++   pthread_mutex_unlock(&acd_ss_slot_lock);
+ }
+ 
+ /* G6: the service class of the N48N open. A pointer to one of the two string literals below (never to the caller's buffer). */
+@@ -254,19 +407,28 @@
+ }
+ 
+ void
++acd_kext_set_identity(struct acd_kext *k, uint64_t connection, uint64_t registration)
++{
++   if (!k) return;
++   k->connection = connection;
++   k->registration = registration;
++}
++
++void
+ acd_kext_destroy(struct acd_kext *k)
+ {
+    if (!k)
+       return;
+-   /* Registration cleanup MUST precede IOServiceClose: after close the borrowed
+-    * connection is gone and any ticket held by the plugin would be stale. */
+-   const uint64_t connection = __atomic_load_n(&acd_ss_adopted_connection, __ATOMIC_ACQUIRE);
+-   struct acd_surf_share_slot *s = acd_surf_share_slot(connection, 0);
+-   if (s) memset(s, 0, sizeof(*s));
+-   const struct acd_surf_share_provider *p = acd_surf_share_provider();
+-   if (p && p->version == ACD_SURF_SHARE_PROVIDER_VERSION && p->clear_registration)
+-      p->clear_registration(connection);
+-   __atomic_store_n(&acd_ss_adopted_connection, 0, __ATOMIC_RELEASE);
++   /* Registration cleanup MUST precede IOServiceClose: after close the borrowed connection is gone and any ticket
++    * held by the plugin would be stale. Both operations name THIS context's lifetime, so a newer context that
++    * interleaved with this one (or reused its numeric io_connect_t) keeps its own record, slots and provider
++    * registration. */
++   if (k->registration) {
++      acd_surf_share_forget_connection(k->connection, k->registration);
++      const struct acd_surf_share_provider *p = acd_surf_share_provider();
++      if (p && p->version == ACD_SURF_SHARE_PROVIDER_VERSION && p->clear_registration)
++         p->clear_registration(k->connection, k->registration);
++   }
+    if (k->ops.close)
+       k->ops.close(k->ctx);
+    free(k);
+@@ -696,12 +858,18 @@
+ 
+    if (plan->n_ibs == 0)
+       return -EINVAL;
+-   const uint64_t connection = __atomic_load_n(&acd_ss_adopted_connection, __ATOMIC_ACQUIRE);
+-   struct acd_surf_share_slot *target = acd_surf_share_slot(connection, 0);
++   /* Key this submit by THIS transport's lifetime. A context that has no identity (legacy host test, or a mock)
++    * falls back to the registered connection with ordinal 0, matching the legacy declare path. */
++   const uint64_t connection = k->connection ? k->connection : acd_surf_share_current_connection();
++   const uint64_t registration = k->registration;
+    /* plan->n_ibs only splits ONE acd_kext_submit call. A target fences exactly ONE kernel
+     * ACD_SEL_SUBMIT: a second kcall in this loop, a failed kcall or a zero seq disqualifies it. */
++   pthread_mutex_lock(&acd_ss_slot_lock);
++   struct acd_surf_share_slot *target = acd_surf_share_slot(connection, registration, 0);
+    if (target && target->declared && plan->n_ibs > N48N_MAX_IBS)
+       target->failed = 1;
++   const int had_target = target && target->declared;
++   pthread_mutex_unlock(&acd_ss_slot_lock);
+ 
+    for (uint32_t off = 0; off < plan->n_ibs; off += N48N_MAX_IBS) {
+       uint32_t n = plan->n_ibs - off;
+@@ -727,18 +895,40 @@
+       acd_sfence();
+       int r = kcall(k, ACD_SEL_SUBMIT, NULL, 0, buf, sizeof(hdr) + n * sizeof(struct n48n_cs_ib), sout, &nout,
+                     NULL, NULL);
+-      if (r)
++      if (r) {
++         if (had_target) {
++            pthread_mutex_lock(&acd_ss_slot_lock);
++            struct acd_surf_share_slot *s = acd_surf_share_slot(connection, registration, 0);
++            if (s) s->failed = 1;
++            pthread_mutex_unlock(&acd_ss_slot_lock);
++         }
+          return r;
+-      if (nout != 1)
++      }
++      if (nout != 1) {
++         if (had_target) {
++            pthread_mutex_lock(&acd_ss_slot_lock);
++            struct acd_surf_share_slot *s = acd_surf_share_slot(connection, registration, 0);
++            if (s) s->failed = 1;
++            pthread_mutex_unlock(&acd_ss_slot_lock);
++         }
+          return -EIO;
++      }
+       seq = sout[0];
+       if (seq)
+-         acd_surf_share_note_targeted(connection, seq);
+-      else if (target)
+-         target->failed = 1;
++         acd_surf_share_note_targeted(connection, registration, seq);
++      else if (had_target) {
++         pthread_mutex_lock(&acd_ss_slot_lock);
++         struct acd_surf_share_slot *s = acd_surf_share_slot(connection, registration, 0);
++         if (s) s->failed = 1;
++         pthread_mutex_unlock(&acd_ss_slot_lock);
++      }
+    }
+-   if (!seq && target)
+-      target->failed = 1;   /* no kernel submit succeeded; no one-shot receipt may survive */
++   if (!seq && had_target) {
++      pthread_mutex_lock(&acd_ss_slot_lock);
++      struct acd_surf_share_slot *s = acd_surf_share_slot(connection, registration, 0);
++      if (s) s->failed = 1;   /* no kernel submit succeeded; no one-shot receipt may survive */
++      pthread_mutex_unlock(&acd_ss_slot_lock);
++   }
+    *last_seqno = seq;
+    return 0;
+ }
+--- a/src/amd/common/darwin/ac_darwin_iokit.c
++++ b/src/amd/common/darwin/ac_darwin_iokit.c
+@@ -212,17 +212,6 @@
+    c->conn = conn;
+    c->proxy = proxy;
+    c->registration = __atomic_add_fetch(&acd_iokit_registration, 1u, __ATOMIC_RELAXED);
+-   /* The kernel records submit tickets on THIS io_connect_t. Hand it to the
+-    * installed provider so the plugin negotiates selector 23 on the same
+-    * connection instead of opening a second one that never saw the ticket. */
+-   const struct acd_surf_share_provider *p = acd_surf_share_provider();
+-   if (p && p->version == ACD_SURF_SHARE_PROVIDER_VERSION && p->adopt_connection) {
+-      int capable = 0;
+-      if (!p->adopt_connection((uint64_t)conn, &capable) || !capable)
+-         fprintf(stderr, "radv-darwin: selector-23 capability absent; shared-surface path off\n");
+-      else
+-         acd_surf_share_adopt_connection((uint64_t)conn);
+-   }
+    const struct acd_kext_ops ops = {
+       .call = iokit_call,
+       .map = iokit_map,
+@@ -230,6 +219,32 @@
+       .close = iokit_close,
+       .identity = iokit_identity,
+    };
++   /* Create the transport before asking the provider to admit it, so a later allocation failure cannot leave a
++    * provider registration behind a connection that create's failure path already closed. */
+    *out = acd_kext_create(&ops, c);
+-   return *out ? 0 : -ENOMEM;
++   if (!*out)
++      return -ENOMEM;
++
++   /* The kernel records submit tickets on THIS io_connect_t. Hand it to the installed provider so the plugin
++    * negotiates selector 23 on the same connection instead of opening a second one that never saw the ticket.
++    *
++    * Registration and authorization are separate. A gate-off (or withheld) HELLO is a REGISTERED lifetime: the
++    * provider admits it with capable == 0, Mesa records (connection, registration) so a later same-connection
++    * renegotiation can authorize NEW surfaces, and every wrap predicate still re-reads the provider's live gate.
++    * An unknown/older provider ABI, a null client or a dead connection registers nothing and leaves the old path. */
++   const struct acd_surf_share_provider *p = acd_surf_share_provider();
++   if (p && p->version == ACD_SURF_SHARE_PROVIDER_VERSION && p->adopt_connection) {
++      int capable = 0;
++      if (p->adopt_connection((uint64_t)conn, c->registration, &capable)) {
++         acd_kext_set_identity(*out, (uint64_t)conn, c->registration);
++         acd_surf_share_adopt_connection((uint64_t)conn, c->registration);
++         if (!capable)
++            fprintf(stderr, "radv-darwin: selector-23 registered without SURFSHARE (gate off); new surfaces may "
++                            "share after a same-connection renegotiation\n");
++      } else {
++         fprintf(stderr, "radv-darwin: selector-23 connection not admitted (unknown ABI or dead connection); "
++                         "shared-surface path off\n");
++      }
++   }
++   return 0;
+ }
+--- a/src/amd/common/darwin/ac_darwin_drm.c
++++ b/src/amd/common/darwin/ac_darwin_drm.c
+@@ -1049,10 +1049,11 @@
+    uint64_t nominated_connection = 0, nominated_epoch = 0;
+    acd_nominate_consume(&acd_nominate, cpu, size, &token, &nominated, &nominated_connection, &nominated_epoch);
+ 
+-   /* The nomination names the connection that authorized the export; wrap only while the process's live kext
+-    * connection is still that one. After a close/reopen the handle number belongs to a different connection, so a
+-    * stale nomination reports a fallback and this import stays an ordinary Host BO. */
+-   if (nominated && nominated_connection != acd_surf_share_current_connection()) {
++   /* The nomination names the lifetime that authorized the export. Wrap only while that exact lifetime is still the
++    * process's registered connection AND the provider answers SURFSHARE as granted right now. A gate-off
++    * registration (no authorization yet), a superseded registration epoch, a closed connection, or a later context
++    * that reuses the same numeric io_connect_t all report a fallback; the handle is not trusted across lifetimes. */
++   if (nominated && !acd_surf_share_nomination_authorized(nominated_connection, nominated_epoch)) {
+       acd_nominate_report(&acd_nominate, token, nominated, nominated_connection, nominated_epoch, 0);
+       nominated = 0;
+    }
+--- /dev/null
++++ b/src/amd/common/darwin/test/acd_kext_registration_test.c
+@@ -0,0 +1,269 @@
++/*
++ * Host test for the selector-23 registration/authorization split (provider ABI v3).
++ *
++ * Registration is per (io_connect_t, per-context registration ordinal); authorization is the provider's LIVE
++ * gate answer. This drives the real ac_darwin_kext.c with a fake provider and a fake N48N call table:
++ *
++ *   - a gate-off registration is recorded and is NOT authorized;
++ *   - the same lifetime becomes authorized only when the provider's live answer changes (renegotiation);
++ *   - a stale context's late adopt cannot replace a newer lifetime;
++ *   - A/B interleaving and a numeric io_connect_t reuse cannot inherit an old registration, nomination or
++ *     declaration;
++ *   - a submit on another lifetime cannot consume the registered lifetime's one-shot target, and an old
++ *     lifetime's submit cannot fill the current submission;
++ *   - destroy clears only the lifetime it owns.
++ *
++ * Build and run (from the Mesa source root):
++ *   clang -std=gnu11 -I include -I include/darwin -I src/amd/common/darwin \
++ *     src/amd/common/darwin/test/acd_kext_registration_test.c \
++ *     src/amd/common/darwin/ac_darwin_kext.c -o acd_kext_registration_test -lpthread
++ *   ./acd_kext_registration_test
++ */
++#include "ac_darwin_kext.h"
++
++#include <errno.h>
++#include <stdbool.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <string.h>
++
++int acd_mock_open(struct acd_kext **out) { (void)out; return -ENODEV; }
++int acd_kext_open_iokit(struct acd_kext **out) { (void)out; return -ENODEV; }
++
++static int failures, checks;
++#define CHECK(c)                                                                                   \
++   do {                                                                                            \
++      checks++;                                                                                    \
++      if (!(c)) {                                                                                  \
++         failures++;                                                                               \
++         printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c);                                       \
++      }                                                                                            \
++   } while (0)
++
++/* ---- the provider the plugin installs, modelled with its live answers ---------------------------------------- */
++static struct {
++   uint64_t connection, registration, epoch;
++   int active, capable;
++} live;
++
++static int adopt_calls, clear_calls;
++static uint64_t cleared_connection, cleared_registration;
++static int note_count;
++static uint64_t note_seq, note_surface, note_generation;
++
++static void *
++fake_adopt(uint64_t connection, uint64_t registration, int *capable_out)
++{
++   adopt_calls++;
++   if (capable_out) *capable_out = live.capable;
++   return (void *)(uintptr_t)(connection && registration ? 1 : 0);
++}
++
++static void
++fake_clear(uint64_t connection, uint64_t registration)
++{
++   clear_calls++;
++   cleared_connection = connection;
++   cleared_registration = registration;
++}
++
++static uint64_t
++fake_epoch(uint64_t connection, uint64_t registration)
++{
++   return live.active && live.connection == connection && live.registration == registration ? live.epoch : 0;
++}
++
++static int
++fake_authorized(uint64_t connection, uint64_t registration)
++{
++   return fake_epoch(connection, registration) && live.capable;
++}
++
++static void
++fake_note(uint64_t seq, uint32_t surfaceID, uint32_t plane, uint32_t generation)
++{
++   (void)plane;
++   note_count++;
++   note_seq = seq;
++   note_surface = surfaceID;
++   note_generation = generation;
++}
++
++static const struct acd_surf_share_provider fake_provider = {
++   .version = 3,
++   .adopt_connection = fake_adopt,
++   .clear_registration = fake_clear,
++   .note_submit_targeted = fake_note,
++   .registration_epoch = fake_epoch,
++   .authorized = fake_authorized,
++};
++
++static void
++register_lifetime(uint64_t connection, uint64_t registration, int capable)
++{
++   live.connection = connection;
++   live.registration = registration;
++   live.epoch = registration * 10;   /* an epoch the fake provider can distinguish */
++   live.active = 1;
++   live.capable = capable;
++}
++
++/* ---- the transport call table: one successful Submit, everything else is unused --------------------------------- */
++static uint64_t next_seq = 100;
++
++static int
++fake_call(void *ctx, uint32_t sel, const uint64_t *scalar_in, uint32_t n_scalar_in, const void *struct_in,
++          size_t struct_in_size, uint64_t *scalar_out, uint32_t *n_scalar_out, void *struct_out,
++          size_t *struct_out_size)
++{
++   (void)ctx; (void)scalar_in; (void)n_scalar_in; (void)struct_in; (void)struct_in_size; (void)struct_out;
++   (void)struct_out_size;
++   if (sel != ACD_SEL_SUBMIT) return -EINVAL;
++   if (scalar_out && n_scalar_out) {
++      scalar_out[0] = next_seq++;
++      *n_scalar_out = 1;
++   }
++   return 0;
++}
++
++static void fake_close(void *ctx) { (void)ctx; }
++
++static const struct acd_kext_ops fake_ops = {
++   .call = fake_call,
++   .close = fake_close,
++};
++
++static struct acd_kext *
++open_fake(uint64_t connection, uint64_t registration)
++{
++   struct acd_kext *k = acd_kext_create(&fake_ops, NULL);
++   if (k) acd_kext_set_identity(k, connection, registration);
++   return k;
++}
++
++static uint64_t
++submit_once(struct acd_kext *k)
++{
++   struct n48n_cs_ib ib;
++   memset(&ib, 0, sizeof(ib));
++   struct acd_cs_plan plan = {.ctx_id = 1, .ibs = &ib, .n_ibs = 1};
++   uint64_t seq = 0;
++   const int r = acd_kext_submit(k, &plan, &seq);
++   CHECK(r == 0);
++   return seq;
++}
++
++int
++main(void)
++{
++   acd_surf_share_set_provider(&fake_provider);
++
++   const uint64_t connA = 0x700, connB = 0x800;
++
++   /* ---- 1. Gate-off registration: recorded, not authorized ---------------------------------------------------- */
++   register_lifetime(connA, 17, /*capable=*/0);
++   acd_surf_share_adopt_connection(connA, 17);
++   struct acd_surf_share_registration reg;
++   CHECK(acd_surf_share_current_registration(&reg) == 1);
++   CHECK(reg.connection == connA && reg.registration == 17);
++   CHECK(acd_surf_share_current_connection() == connA);
++   CHECK(acd_surf_share_nomination_authorized(connA, live.epoch) == 0);   /* gate off */
++   CHECK(acd_surf_share_nomination_authorized(connA, 0) == 0);
++   CHECK(acd_surf_share_nomination_authorized(0, live.epoch) == 0);
++
++   /* ---- 2. The SAME lifetime is authorized when the live answer changes (renegotiation) ----------------------- */
++   live.capable = 1;
++   CHECK(acd_surf_share_nomination_authorized(connA, live.epoch) == 1);
++   CHECK(acd_surf_share_nomination_authorized(connA, live.epoch + 1) == 0);   /* superseded epoch */
++   live.capable = 0;
++   CHECK(acd_surf_share_nomination_authorized(connA, live.epoch) == 0);       /* gate closed again */
++
++   /* ---- 3. A/B interleaving: B is current; A's nomination is refused ------------------------------------------ */
++   register_lifetime(connB, 18, /*capable=*/1);
++   acd_surf_share_adopt_connection(connB, 18);
++   CHECK(acd_surf_share_current_registration(&reg) == 1 && reg.connection == connB);
++   CHECK(acd_surf_share_nomination_authorized(connA, 170) == 0);
++   CHECK(acd_surf_share_nomination_authorized(connB, 180) == 1);
++
++   /* A stale context's late adopt (ordinal 17) must not replace B (ordinal 18). */
++   register_lifetime(connA, 17, /*capable=*/1);
++   acd_surf_share_adopt_connection(connA, 17);
++   CHECK(acd_surf_share_current_registration(&reg) == 1 && reg.connection == connB);
++   CHECK(acd_surf_share_nomination_authorized(connA, 170) == 0);
++
++   /* ---- 4. Numeric reuse of A's io_connect_t is a NEW lifetime ------------------------------------------------ */
++   register_lifetime(connA, 19, /*capable=*/1);
++   acd_surf_share_adopt_connection(connA, 19);
++   CHECK(acd_surf_share_current_registration(&reg) == 1 && reg.connection == connA && reg.registration == 19);
++   CHECK(acd_surf_share_nomination_authorized(connA, 170) == 0);   /* the OLD lifetime's epoch */
++   CHECK(acd_surf_share_nomination_authorized(connA, 190) == 1);
++
++   /* ---- 5. Forget clears only the exact lifetime -------------------------------------------------------------- */
++   acd_surf_share_forget_connection(connA, 17);
++   CHECK(acd_surf_share_current_registration(&reg) == 1 && reg.registration == 19);
++   acd_surf_share_forget_connection(connA, 19);
++   CHECK(acd_surf_share_current_registration(&reg) == 0);
++   CHECK(acd_surf_share_current_connection() == 0);
++   CHECK(acd_surf_share_nomination_authorized(connA, 190) == 0);
++
++   /* ---- 6. One-shot receipts are keyed by lifetime, not by the numeric connection ----------------------------- */
++   register_lifetime(connA, 19, /*capable=*/1);
++   acd_surf_share_adopt_connection(connA, 19);
++   struct acd_kext *kNew = open_fake(connA, 19);
++   struct acd_kext *kOld = open_fake(connA, 17);   /* a stale context reusing the same numeric handle */
++   CHECK(kNew && kOld);
++
++   acd_surf_share_declare_target(connA, 0x1111, 0, 5);
++   uint32_t surface = 0, plane = 0, generation = 0;
++   uint64_t seq = 0;
++
++   /* The stale lifetime submits first. It must neither consume the declaration nor produce a receipt. */
++   submit_once(kOld);
++   CHECK(note_count == 0);
++   CHECK(acd_surf_share_submit_receipt(connA, &surface, &plane, &generation, &seq) == 0);
++
++   /* The registered lifetime's submit consumes the declaration and mints exactly one receipt. */
++   const uint64_t good = submit_once(kNew);
++   CHECK(note_count == 1 && note_seq == good && note_surface == 0x1111 && note_generation == 5);
++   CHECK(acd_surf_share_submit_receipt(connA, &surface, &plane, &generation, &seq) == 1);
++   CHECK(seq == good && surface == 0x1111 && generation == 5);
++   CHECK(acd_surf_share_submit_receipt(connA, &surface, &plane, &generation, &seq) == 0);   /* one-shot */
++
++   /* A declaration revoked on the current lifetime invalidates the late receipt even after its submit. */
++   acd_surf_share_declare_target(connA, 0x2222, 0, 6);
++   acd_surf_share_clear_target(connA);
++   submit_once(kNew);
++   CHECK(acd_surf_share_submit_receipt(connA, &surface, &plane, &generation, &seq) == 0);
++
++   /* A declaration on the OTHER connection (B, not the registered lifetime) cannot be consumed by A's submit. */
++   acd_surf_share_declare_target(connB, 0x3333, 0, 7);
++   submit_once(kNew);
++   CHECK(acd_surf_share_submit_receipt(connA, &surface, &plane, &generation, &seq) == 0);
++
++   /* ---- 7. Destroy clears only its own lifetime --------------------------------------------------------------- */
++   const int clears_before = clear_calls;
++   acd_kext_destroy(kOld);   /* ordinal 17: not the live registration */
++   CHECK(clear_calls == clears_before + 1);
++   CHECK(cleared_connection == connA && cleared_registration == 17);
++   CHECK(acd_surf_share_current_registration(&reg) == 1 && reg.registration == 19);
++
++   acd_kext_destroy(kNew);
++   CHECK(cleared_connection == connA && cleared_registration == 19);
++   CHECK(acd_surf_share_current_registration(&reg) == 0);
++
++   /* An unknown provider version registers nothing and leaves the old path untouched. */
++   const struct acd_surf_share_provider v2 = {
++      .version = 2,
++      .adopt_connection = fake_adopt,
++      .clear_registration = fake_clear,
++      .note_submit_targeted = fake_note,
++   };
++   acd_surf_share_set_provider(&v2);
++   acd_surf_share_adopt_connection(connA, 20);
++   CHECK(acd_surf_share_current_registration(&reg) == 0);
++
++   acd_surf_share_set_provider(NULL);
++
++   printf("%d checks, %d failures\n", checks, failures);
++   return failures ? 1 : 0;
++}

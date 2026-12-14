@@ -1,0 +1,211 @@
+Selector-23 canonical backing: nominate an existing kext Shared BO for RADV's next host import.
+
+This is the Mesa half of the "production backing" fix. NVMTLDriver's ordinary IOSurface
+host path (VK_EXT_external_memory_host) imported the surface's pages through
+acd_create_bo_from_user_mem, which minted a Host BO; the selector-23 canonical Shared BO
+created by EXPORT was never wrapped or mapped, so BoTable::noteSubmitShared() could never
+record it and ARM always refused. With this delta the plugin nominates the canonical BO
+(pointer, size) right before the import; the same input creates one amdgpu_bo that wraps
+the EXISTING kext handle (external=true) instead of a new Host BO, so RADV's own VA map of
+the render resource is the writable Shared BO the kernel binds a submitted ticket to.
+
+Base: the pinned Mesa candidate tree that produced the paired libvulkan_radeon.dylib
+SHA-256 9937129714db35d95d242346a525e2d6729e8e16dfbe033d7cac3204b8368067
+(Mesa baseline b66b7e4b8a5a6a9049e0266209f6f719895777932f2cbcd5eeb7bcbbfd47767d +
+patches 1..19 + the candidate 0008 provider patch). This patch adds only the four files
+below and applies on top of that tree with `patch -p1`; it was verified to reproduce the
+candidate tree's four files byte-for-byte. Nothing else in the tree changes.
+
+Kernel ABI, provider ABI v2, the default gate and the copy/mark fallback are unchanged.
+A nomination grants no authority: the BO exists only because selector-23 EXPORT already
+authorized the plane for this task, and ARM still proves ticket/backing/VMID. An ICD
+without the two new exports simply keeps the old path.
+
+Generated for the offline verification record; not applied by `make`.
+
+--- a/src/amd/common/darwin/ac_darwin_drm.c
++++ b/src/amd/common/darwin/ac_darwin_drm.c
+@@ -48,6 +48,8 @@
+    uint32_t cpu_refs;
+    bool host; /* HOST_BO stand-in memory */
+    bool userptr; /* ABI 1.9 import of the caller's own memory: cpu is the caller's pointer (never unmapped through the kext) */
++   bool external; /* wrapped an EXISTING kext BO nominated by the Metal plugin (selector-23 Shared BO): the kext frees
++                     it through selector 23 RELEASE, not BO_FREE, so acd_bo_free only drops this wrapper */
+    uint64_t meta_flags, meta_tiling;
+    uint32_t meta_size;
+    uint8_t meta[ACD_METADATA_MAX];
+@@ -919,7 +921,9 @@
+       r = acd_kext_bo_unmap(dev->core->kext, bo->handle, bo->cpu);
+       bo->cpu = NULL;
+    }
+-   int r2 = acd_kext_bo_free(dev->core->kext, bo->handle);
++   /* A nominated selector-23 Shared BO is retired by the plugin's selector-23 RELEASE (releaseShared), never by
++    * BO_FREE -- the kernel refuses BOFREE on a Shared BO. Dropping the wrapper here is the whole userspace side. */
++   int r2 = bo->external ? 0 : acd_kext_bo_free(dev->core->kext, bo->handle);
+    pthread_mutex_lock(&dev->core->bo_lock);
+    if (dev->core->bos[bo->handle] == bo)
+       dev->core->bos[bo->handle] = NULL;
+@@ -973,8 +977,64 @@
+ acd_device_has_userptr(acd_device_handle dev)
+ {
+    return !dev->host_bo && dev->core->kext && dev->core->minor >= ACD_ABI_MINOR_IMPORT_HOST;
++}
++
++/* ---- selector-23 canonical backing: nominate an EXISTING kext BO for a host import ----
++ *
++ * The Metal plugin EXPORTs an IOSurface plane before it imports that surface's own pages, and nominates the
++ * returned Shared BO for the host pointer. When VK_EXT_external_memory_host then imports the same pointer, this
++ * layer wraps the already-authorized kernel BO instead of minting a fresh Host BO. RADV's normal winsys path then
++ * maps THAT BO at the VA the render resource really uses, so the kernel's noteSubmitShared() sees a mapped writable
++ * Shared BO and ARM can bind the ticket to it. Nomination grants no authority on its own: the BO exists only
++ * because selector-23 EXPORT already authorized the plane for this task. The pairing is consumed by one import and
++ * is process-wide but only for the exact (pointer, size); a miss falls back to the ordinary Host BO unchanged.
++ */
++static pthread_mutex_t acd_nominate_lock = PTHREAD_MUTEX_INITIALIZER;
++static const void *acd_nominate_ptr;
++static uint64_t acd_nominate_size;
++static uint32_t acd_nominate_handle;
++
++int
++acd_surf_share_nominate_host_bo(const void *ptr, uint64_t size, uint32_t handle)
++{
++   if (!ptr || !size || !handle)
++      return -EINVAL;
++   pthread_mutex_lock(&acd_nominate_lock);
++   acd_nominate_ptr = ptr;
++   acd_nominate_size = size;
++   acd_nominate_handle = handle;
++   pthread_mutex_unlock(&acd_nominate_lock);
++   return 0;
++}
++
++void
++acd_surf_share_clear_host_bo(const void *ptr)
++{
++   pthread_mutex_lock(&acd_nominate_lock);
++   if (!ptr || acd_nominate_ptr == ptr) {
++      acd_nominate_ptr = NULL;
++      acd_nominate_size = 0;
++      acd_nominate_handle = 0;
++   }
++   pthread_mutex_unlock(&acd_nominate_lock);
+ }
+ 
++/* Consume the nomination exactly once, and only for the identical pointer and size. */
++static uint32_t
++acd_take_nominated_bo(const void *ptr, uint64_t size)
++{
++   uint32_t handle = 0;
++   pthread_mutex_lock(&acd_nominate_lock);
++   if (acd_nominate_ptr == ptr && acd_nominate_size == size) {
++      handle = acd_nominate_handle;
++      acd_nominate_ptr = NULL;
++      acd_nominate_size = 0;
++      acd_nominate_handle = 0;
++   }
++   pthread_mutex_unlock(&acd_nominate_lock);
++   return handle;
++}
++
+ int
+ acd_create_bo_from_user_mem(acd_device_handle dev, void *cpu, uint64_t size, amdgpu_bo_handle *bo)
+ {
+@@ -984,6 +1044,34 @@
+    if (!cpu || !size)
+       return -EINVAL;
+ 
++   /* A nominated selector-23 Shared BO is the real render resource: wrap it (the kext already authorized it and
++    * RADV will GemVa-map it at the resource's VA). If the handle is already wrapped by this core, fall through to the
++    * ordinary host import so a second view cannot alias one wrapper. */
++   const uint32_t nominated = acd_take_nominated_bo(cpu, size);
++   if (nominated) {
++      struct amdgpu_bo *nb = calloc(1, sizeof(*nb));
++      if (!nb)
++         return -ENOMEM;
++      nb->handle = nominated;
++      nb->size = size;
++      nb->placed_domain = AMDGPU_GEM_DOMAIN_GTT;
++      nb->userptr = true;
++      nb->external = true;
++      nb->cpu = cpu;
++      nb->cpu_size = (size_t)size;
++      pthread_mutex_lock(&dev->core->bo_lock);
++      const bool taken = dev->core->bos[nominated] != NULL;
++      if (!taken)
++         dev->core->bos[nominated] = nb;
++      pthread_mutex_unlock(&dev->core->bo_lock);
++      if (!taken) {
++         *bo = nb;
++         return 0;
++      }
++      free(nb);
++      /* fall through: a normal Host BO keeps the old path working for a duplicate view */
++   }
++
+    struct amdgpu_bo *b = calloc(1, sizeof(*b));
+    if (!b)
+       return -ENOMEM;
+--- a/src/amd/common/darwin/ac_darwin_drm.h
++++ b/src/amd/common/darwin/ac_darwin_drm.h
+@@ -64,6 +64,13 @@
+ int acd_bo_cpu_unmap(acd_device_handle dev, amdgpu_bo_handle bo);
+ int acd_create_bo_from_user_mem(acd_device_handle dev, void *cpu, uint64_t size,
+                                 amdgpu_bo_handle *bo);
++/* Selector-23 canonical backing: before the plugin imports an IOSurface's own pages as host memory, it EXPORTs the
++ * plane and nominates the returned Shared BO for that exact (pointer, size). The next matching
++ * acd_create_bo_from_user_mem wraps that existing kext BO (no new Host BO) so RADV's own GemVa map of the render
++ * resource is a writable Shared BO the kernel can bind a submitted ticket to. Returns 0, or -EINVAL for a bad pair.
++ * The nomination is consumed by one import and is harmless when unused. */
++int acd_surf_share_nominate_host_bo(const void *ptr, uint64_t size, uint32_t handle);
++void acd_surf_share_clear_host_bo(const void *ptr);
+ /* True when the kernel reported ABI >= 1.9 (BoImportHost); RADV's has_userptr / EXT_external_memory_host follow it. */
+ bool acd_device_has_userptr(acd_device_handle dev);
+ 
+--- a/src/amd/vulkan/winsys/amdgpu/radv_darwin_scanout.c
++++ b/src/amd/vulkan/winsys/amdgpu/radv_darwin_scanout.c
+@@ -8,6 +8,7 @@
+ 
+ #include <errno.h>
+ 
++#include "common/darwin/ac_darwin_drm.h"
+ #include "common/darwin/ac_darwin_kext.h"
+ #include "radv_amdgpu_bo.h"
+ #include "radv_amdgpu_winsys.h"
+@@ -108,7 +109,23 @@
+    return acd_surf_share_submit_receipt(connection, surfaceID, plane, generation, seq);
+ }
+ 
++/* Selector-23 canonical backing: NVMTLDriver EXPORTs a plane first, then nominates the returned Shared BO for the
++ * exact host (pointer, size) it is about to import. RADV's ordinary VK_EXT_external_memory_host import then wraps
++ * that kernel BO instead of creating a fresh Host BO, and its normal GemVa map places the Shared BO at the VA the
++ * render resource really uses. The kernel still proves the ticket/backing binding in ARM. */
+ API int
++radv_darwin_surf_share_nominate_host_bo(const void *ptr, uint64_t size, uint32_t handle)
++{
++   return acd_surf_share_nominate_host_bo(ptr, size, handle);
++}
++
++API void
++radv_darwin_surf_share_clear_host_bo(const void *ptr)
++{
++   acd_surf_share_clear_host_bo(ptr);
++}
++
++API int
+ radv_darwin_set_service_class(const char *cls)
+ {
+    return acd_kext_set_service_class(cls);
+--- a/src/amd/vulkan/winsys/amdgpu/radv_darwin_scanout.h
++++ b/src/amd/vulkan/winsys/amdgpu/radv_darwin_scanout.h
+@@ -49,6 +49,11 @@
+ void radv_darwin_surf_share_clear_target(uint64_t connection);
+ int radv_darwin_surf_share_submit_receipt(uint64_t connection, uint32_t *surfaceID, uint32_t *plane,
+                                           uint32_t *generation, uint64_t *seq);
++/* Nominate the selector-23 canonical Shared BO (from EXPORT) for the next host import of exactly (ptr, size), so
++ * RADV wraps that BO as the render resource instead of creating a Host BO. Additive: an uninstalled/old dylib
++ * simply has no such symbol and the plugin keeps the old path. */
++int radv_darwin_surf_share_nominate_host_bo(const void *ptr, uint64_t size, uint32_t handle);
++void radv_darwin_surf_share_clear_host_bo(const void *ptr);
+ 
+ /* G6 (sandboxed applications): choose the IOService the 'N48N' connection is opened on. cls is "Navi48Bringup" (the default: WindowServer, root tools,
+  * command-line programs) or "Navi48Accelerator" (the aux kext's IOAccelerator, the only service a sandboxed application's profile lets it open a user client

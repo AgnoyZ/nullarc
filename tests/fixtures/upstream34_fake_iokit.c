@@ -31,7 +31,15 @@ CFTypeRef IORegistryEntryCreateCFProperty(io_registry_entry_t entry, CFStringRef
                                          CFAllocatorRef allocator, IOOptionBits options) {
    (void)entry; (void)allocator; (void)options;
    int64_t value = 0;
-   if (CFEqual(key, CFSTR("phx-build"))) value = is("build39") ? 39 : 34;
+   if (CFEqual(key, CFSTR("phx-build")))
+      value = is("build39") ? 39
+            : (is("build36") || is("build36-no-stage") || is("build36-wrong-stage") || is("build36-hello34")) ? 36
+            : 34;
+   if (CFEqual(key, CFSTR("phx-stage"))) {
+      if (is("build36") || is("build36-hello34")) return CFRetain(CFSTR("V2"));
+      if (is("build36-wrong-stage")) return CFRetain(CFSTR("V1"));
+      return NULL;   /* build 34 publishes no stage: the stable path stays admissible */
+   }
    if (CFEqual(key, CFSTR("phx-fb-mc-base"))) value = is("wrong-mc") ? 0x8100000000ll : 0x8000000000ll;
    if (CFEqual(key, CFSTR("phx-fb-phys"))) {
       if (is("missing")) return NULL;
@@ -62,7 +70,9 @@ kern_return_t IOConnectCallScalarMethod(mach_port_t connection, uint32_t selecto
    if (out && no) memset(out, 0, *no * sizeof(uint64_t));
    if (selector == 0) {
       assert(ni == 2); out[0] = in[1] ? 1 | (12u << 16) : 1; out[1] = 34;
-      if (is("hello")) out[1] = 39;
+      if (is("build36")) out[1] = 36;          /* the v2 shell's HELLO */
+      if (is("hello")) out[1] = 39;            /* property says 34, HELLO says 39 */
+      if (is("build36-hello34")) out[1] = 34;  /* property says 36/V2, HELLO says 34 */
       if (is("hello-size")) *no = 3;
       return 0;
    }
@@ -96,7 +106,9 @@ kern_return_t IOConnectCallScalarMethod(mach_port_t connection, uint32_t selecto
    } else if (selector == 100) {
       ++writes; out[0] = is("SMU-status") ? 0xff : 1;
    } else if (selector == 101 || selector == 113) ++writes;
-   else assert(!"unexpected scalar selector");
+   else if (selector == 114) {   /* DBG_FAULT: a read-only diagnostics snapshot, never a write */
+      assert(ni == 1 && in[0] == 0); out[0] = 0x50484631u;
+   } else assert(!"unexpected scalar selector");
    return 0;
 }
 

@@ -132,6 +132,33 @@ static void testHubpPeerRoute() {
     assert(hubpPeersIdle(read));
 }
 
+// The Presented predicate: only "the frame this driver programmed is the frame HUBP is scanning" passes. Every
+// near-miss a "mark presented on VBL/submit" path would accept is pinned as a refusal here.
+static void testLatchEvidence() {
+    const uint64_t address = slotVa(0);
+    const uint32_t vmid = kFirstVmid;
+    assert(address != 0);
+    assert(latchConfirmed(0, vmid, address, address, vmid));
+    assert(latchConfirmed(kFlipImmediate, vmid, address, address, vmid));   // unrelated bits do not matter
+    assert(!latchConfirmed(kFlipPending, vmid, address, address, vmid));    // the flip has not reached the pipe yet
+    assert(!latchConfirmed(kFlipUpdateLocked, vmid, address, address, vmid));
+    assert(!latchConfirmed(0, kFirstVmid + 1, address, address, vmid));     // another slot's VMID
+    assert(!latchConfirmed(0, vmid, address, address + kPageBytes, vmid));  // programmed != EARLIEST_INUSE
+    assert(!latchConfirmed(0, vmid, address + kPageBytes, address, vmid));  // a different frame than this one
+    assert(!latchConfirmed(0, vmid, 0, 0, vmid));                           // unknown address is not evidence
+    assert(!latchConfirmed(UINT32_MAX, vmid, address, address, vmid));      // a failed register read
+    assert(!latchConfirmed(0, UINT32_MAX, address, address, vmid));
+    // The report structs are the byte layout both kexts must agree on.
+    static_assert(sizeof(PhxSurfPresentEsc) == 48, "present esc v1 must stay 48 B");
+    static_assert(sizeof(PhxSurfResolveEsc) == 40, "resolve esc v1 must stay 40 B");
+    PhxSurfPresentEsc present{};
+    present.seq = 1;
+    present.backingRef = 0x123;
+    present.latchToken = 1;
+    present.identity = reinterpret_cast<void *>(0x1000);
+    assert(present.backingRef && present.seq && present.latchToken && present.identity);
+}
+
 int main() {
     testPhysicalEntries();
     testApertures();
@@ -139,5 +166,6 @@ int main() {
     testContextOwnershipChecks();
     testHubpGeometry();
     testHubpPeerRoute();
+    testLatchEvidence();
     return 0;
 }
