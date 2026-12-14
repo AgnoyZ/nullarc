@@ -1465,7 +1465,7 @@ void PhxBringup::registerSysctlsOnce() {
 // on); the counters are CTLFLAG_RD and are refreshed from the Device on the PM tick. Its own function, so the
 // six-row array does not inflate registerSysctlsOnce's kernel stack frame.
 void PhxBringup::registerVcnSysctls() {
-    struct phx_os_sysctl_def vn[14];
+    struct phx_os_sysctl_def vn[15];
     memset(vn, 0, sizeof(vn));
     vn[0] = {"phx_vcn_vt", PHX_OS_SYSCTL_TYPE_INT, &vcnGate_,
              "PhxBringup VCN 4.0.2 non-root decode gate (0 off, default)", 0};
@@ -1496,7 +1496,9 @@ void PhxBringup::registerVcnSysctls() {
               "VCN coherent arena source (0=58MiB BAR0 carve-out default, 1=128MiB high-UMA)", 0};
     vn[13] = {"phx_vcn_copy_mode", PHX_OS_SYSCTL_TYPE_INT, vcnHw_.copyModePtr(),
               "VCN arena copy mode (0=4MiB WB copyback chunk default, 1=4MiB WC chunk, 2=BAR0 aper)", 0};
-    const int vnr = phx_os_sysctl_register(os_, vn, 14);
+    vn[14] = {"phx_vcn_powerdown_mode", PHX_OS_SYSCTL_TYPE_INT, vcnHw_.powerDownModePtr(),
+              "VCN powerDown mode (0=Linux DPG stop+SMU default, 1=DPG stop only, 2=keep powered)", 0};
+    const int vnr = phx_os_sysctl_register(os_, vn, 15);
     if (vnr != 0) phx_os_log(os_, PHX_OS_LOG_ERROR, "v2: VCN sysctls register failed (%d)", vnr);
 }
 
@@ -1883,85 +1885,74 @@ bool PhxBringup::VcnHw::dpgBoot() {
 
 bool PhxBringup::VcnHw::dpgStop() {
     if (!d) return false;
-    // Linux vcn_v4_0_stop_dpg_mode(), with a forced (non-short-circuiting) teardown. The old code folded every
-    // step into one short-circuit accumulator, so one timed-out poll after a killed client skipped the VCPU reset,
-    // the soft reset and the POWER_STATUS clear entirely -- leaving the exact wedge Stage 4F captured
-    // (UVD_VCPU_CNTL=0xFFFFFFFF, UVD_RB_CNTL RB_NO_FETCH=1, UVD_STATUS=0x46).
+    // Exact upstream Linux vcn_v4_0_stop_dpg_mode() (drivers/gpu/drm/amd/amdgpu/vcn_v4_0.c):
+    //   1. Unpause DPG if paused (regUVD_DPG_PAUSE NJ_PAUSE_DPG_REQ_MASK = bit 2).
+    //   2. Wait for UVD_POWER_STATUS[1:0] == 1 (UVD_POWER_STATUS__UVD_POWER_STATUS_MASK = 0x3, NOT 0x1).
+    //   3. Wait for UVD_RB_RPTR == UVD_RB_WPTR.
+    //   4. Re-confirm UVD_POWER_STATUS[1:0] == 1.
+    //   5. Clear ONLY UVD_POWER_STATUS__UVD_PG_MODE_MASK (bit 2, 0x4u) -- preserve bit 0 (1) and bit 8 (UVD_PG_EN,
+    //      0x100u). Clearing 0x105u wiped UVD_POWER_STATUS & UVD_PG_EN before SMU PowerDownVcn and triggered an
+    //      immediate SoC hard reset on Phoenix 780M.
+    //   6. Read UVD_STATUS back to flush posted writes.
+    // Linux vcn_v4_0_stop() jumps straight to `done:` (amdgpu_dpm_enable_vcn(false)) in DPG mode and NEVER executes
+    // non-DPG soft-reset/CGC RMW writes against DPG-gated tiles (which read back 0xFFFFFFFF).
+    const uint32_t dpgPauseReg = phx_vcn40::reg1(0x0014);      // regUVD_DPG_PAUSE
     const uint32_t rptrReg = phx_vcn40::reg1(phx_vcn40::kUvdRbRptr);
     const uint32_t wptrReg = phx_vcn40::reg1(phx_vcn40::kUvdRbWptr);
-    const uint32_t pwrReg = phx_vcn40::reg1(0x0002);           // UVD_POWER_STATUS
+    const uint32_t pwrReg = phx_vcn40::reg1(0x0002);           // regUVD_POWER_STATUS
     const uint32_t statusReg = phx_vcn40::reg1(phx_vcn40::kUvdStatus);
     bool ok = true;
 
-    // 1. Bounded clean-idle observation: POWER_STATUS bit 0 set and RPTR == WPTR. Observation only; a dirty
-    //    engine makes cleanIdle false, never aborts the teardown below.
-    bool cleanIdle = false;
+    // 1. Unpause DPG (vcn_v4_0_pause_dpg_mode UNPAUSE): only write if NJ_PAUSE_DPG_REQ (bit 2) is set.
     {
-        uint32_t wptr0 = 0;
-        const bool wptrOk = rd(wptrReg, &wptr0);
-        for (uint32_t waited = 0;; waited += 100) {
-            uint32_t pwr = 0, rptr = 0;
-            if (wptrOk && rd(pwrReg, &pwr) && rd(rptrReg, &rptr) && (pwr & 0x1u) == 0x1u && rptr == wptr0) {
-                cleanIdle = true;
-                break;
-            }
-            if (waited >= 200000u) break;
-            phx_os_delay_us(d->os_, 100);
+        uint32_t pauseVal = 0;
+        if (rd(dpgPauseReg, &pauseVal) && pauseVal != 0xFFFFFFFFu && (pauseVal & 0x4u)) {
+            if (!wr(dpgPauseReg, pauseVal & ~0xCu)) ok = false;
         }
     }
 
-    // 2a. UNCONDITIONAL: drop the DPG selection bits (STALL_DPG | UVD_PG_MODE | UVD_PG_EN) and read UVD_STATUS
-    //     back, exactly as vcn_v4_0_stop_dpg_mode() does. Never skip this on a failed observation.
-    {
-        uint32_t pwr = 0;
-        if (!rd(pwrReg, &pwr)) ok = false;
-        else if (!wr(pwrReg, pwr & ~0x105u)) ok = false;
-    }
+    // 2. Wait for UVD_POWER_STATUS[1:0] == 1 (tiles off / DPG idle).
+    uint32_t pwr1 = 0;
+    const bool idle1 = pollReg(pwrReg, 0x3u, 0x1u, 200000u, &pwr1);
+
+    // 3. Wait for UVD_RB_RPTR == UVD_RB_WPTR.
+    uint32_t wptr0 = 0, rptr0 = 0;
+    const bool wptrOk = rd(wptrReg, &wptr0);
+    const bool ringIdle = wptrOk && pollReg(rptrReg, 0xFFFFFFFFu, wptr0, 200000u, &rptr0);
+
+    // 4. Re-confirm UVD_POWER_STATUS[1:0] == 1.
+    uint32_t pwr2 = 0;
+    const bool idle2 = pollReg(pwrReg, 0x3u, 0x1u, 200000u, &pwr2);
+    const bool cleanIdle = idle1 && ringIdle && idle2;
+
+    // 5. UNCONDITIONAL: clear ONLY UVD_PG_MODE (bit 2, 0x4u), leaving bit 0 and UVD_PG_EN (bit 8) intact.
+    uint32_t pwrBefore = 0;
+    if (!rd(pwrReg, &pwrBefore)) ok = false;
+    else if (!wr(pwrReg, pwrBefore & ~0x4u)) ok = false;
+
+    // 6. Read UVD_STATUS back to flush all posted register writes before SMU PowerDownVcn.
     uint32_t statusNow = 0;
     if (!rd(statusReg, &statusNow)) ok = false;
 
-    // 2b. Forced VCPU/LMI halt and soft reset when the engine was NOT cleanly idle (stalled submit, killed
-    //     client, recovery). Every step runs even if an earlier one failed: separate calls, no `ok &&` chain.
-    if (!cleanIdle) {
-        uint32_t last = 0;
-        if (!pollReg(phx_vcn40::reg1(phx_vcn40::kUvdLmiStatus), phx_vcn40::kLmiStatusCleanAll,
-                     phx_vcn40::kLmiStatusCleanAll, 100000u, &last))
-            ok = false;   // timeout ignored: keep forcing
-        if (!rmw(phx_vcn40::reg1(phx_vcn40::kUvdLmiCtrl2), 0, phx_vcn40::kLmiCtrl2StallArbUmc)) ok = false;
-        if (!pollReg(phx_vcn40::reg1(phx_vcn40::kUvdLmiStatus), phx_vcn40::kLmiStatusUmcClean,
-                     phx_vcn40::kLmiStatusUmcClean, 100000u, &last))
-            ok = false;
-        if (!rmw(phx_vcn40::reg1(phx_vcn40::kUvdRbArbCtrl), 0, phx_vcn40::kRbArbCtrlVcpuDis)) ok = false;
-        if (!rmw(phx_vcn40::reg1(phx_vcn40::kUvdVcpuCntl), 0, phx_vcn40::kVcpuCntlBlkRst)) ok = false;
-        if (!rmw(phx_vcn40::reg1(phx_vcn40::kUvdVcpuCntl), phx_vcn40::kVcpuCntlClkEn, 0)) ok = false;
-        if (!rmw(phx_vcn40::reg1(phx_vcn40::kUvdSoftReset), 0, phx_vcn40::kSoftResetLmiUmc)) ok = false;
-        if (!rmw(phx_vcn40::reg1(phx_vcn40::kUvdSoftReset), 0, phx_vcn40::kSoftResetLmi)) ok = false;
-        if (!wr(phx_vcn40::reg1(phx_vcn40::kUvdStatus), 0)) ok = false;
-        if (!rmw(phx_vcn40::reg1(phx_vcn40::kUvdCgcCtrl), 0, (1u << 2) | (4u << 6))) ok = false;
-        if (!rmw(phx_vcn40::reg1(phx_vcn40::kUvdCgcCtrl), 0, phx_vcn40::kCgcCtrlModes)) ok = false;
-        if (!rmw(phx_vcn40::reg1(phx_vcn40::kUvdSuvdCgcCtrl), 0, phx_vcn40::kSuvdCgcCtrlModes)) ok = false;
-        // Linux clears the DPG selection bits last as well, after the reset; do it again unconditionally.
-        uint32_t pwr = 0;
-        if (!rd(pwrReg, &pwr)) ok = false;
-        else if (!wr(pwrReg, pwr & ~0x105u)) ok = false;
-        if (!rd(statusReg, &statusNow)) ok = false;
-    }
-
-    // 3. Always publish the post-teardown state (read-only), so the next boot names a wedge instead of guessing.
     uint32_t rptr = 0, wptr = 0, pwr = 0, status = 0;
     (void)rd(rptrReg, &rptr);
     (void)rd(wptrReg, &wptr);
     (void)rd(statusReg, &status);
     (void)rd(pwrReg, &pwr);
-    IOLog("PhxBringup: vcn: dpgStop clean=%d rptr=%u wptr=%u status=0x%08x pwr=0x%08x\n", cleanIdle ? 1 : 0, rptr,
-          wptr, status, pwr);
-    return ok;
+    IOLog("PhxBringup: vcn: dpgStop clean=%d (i1=%d r=%d i2=%d) rptr=%u wptr=%u status=0x%08x pwr=0x%08x->0x%08x\n",
+          cleanIdle ? 1 : 0, idle1 ? 1 : 0, ringIdle ? 1 : 0, idle2 ? 1 : 0, rptr, wptr, status, pwrBefore, pwr);
+    return cleanIdle && ok;
 }
 
 phx::Status PhxBringup::VcnHw::powerUp() {
     if (!d || !d->os_) return phx::Status::NotReady;
     if (!d->vcn_.firmwareLoaded()) return phx::Status::NotReady;   // D2: fail closed, never touch a file here
-    if (up_) return phx::Status::Ok;
+    if (up_) {
+        uint32_t rptr = 0;
+        if (rd(phx_vcn40::reg1(phx_vcn40::kUvdRbRptr), &rptr) && rptr < ringDwords_)
+            bootWptr_ = rptr & (ringDwords_ - 1u);
+        return phx::Status::Ok;
+    }
     if (!windows(nullptr)) return phx::Status::NoResources;
 
     const auto fail = [this]() -> phx::Status {
@@ -2073,16 +2064,31 @@ phx::Status PhxBringup::VcnHw::powerUp() {
 phx::Status PhxBringup::VcnHw::powerDown() {
     if (!d) return phx::Status::NotReady;
     if (!up_) return phx::Status::Ok;
+    const int32_t mode = __atomic_load_n(&powerDownMode_, __ATOMIC_ACQUIRE);
+    if (mode == 2) {
+        uint32_t rptr = 0;
+        if (rd(phx_vcn40::reg1(phx_vcn40::kUvdRbRptr), &rptr) && rptr < ringDwords_)
+            bootWptr_ = rptr & (ringDwords_ - 1u);
+        IOLog("PhxBringup: vcn: powerDown skipped (mode=2 keep-powered, rptr=%llu)\n",
+              (unsigned long long)bootWptr_);
+        return phx::Status::Ok;
+    }
+    // Linux vcn_v4_0_stop(): fw_shared->sq.queue_mode |= FW_QUEUE_DPG_HOLD_OFF (2).
+    // struct amdgpu_fw_shared_unified_queue_struct { uint8_t is_enabled; uint8_t queue_mode; ... }
+    // -> queue_mode lives at byte 1 (bits 15:8), so FW_QUEUE_DPG_HOLD_OFF is (2u << 8), never 2u.
     uint32_t sq = 0;
     if (d->vramRead(static_cast<uint32_t>(fwSharedOff_) + 16u, 1, &sq) == kIOReturnSuccess)
-        (void)d->vramWrite(static_cast<uint32_t>(fwSharedOff_) + 16u, sq | 2u);   // FW_QUEUE_DPG_HOLD_OFF
+        (void)d->vramWrite(static_cast<uint32_t>(fwSharedOff_) + 16u, sq | (2u << 8));
     d->hdpFlush();
     const bool stopped = dpgStop();
     up_ = false;
     dpgMode_ = false;
-    // Always power the SMU side down, even when the forced teardown reported a dirty stop: the block must not be
-    // left powered with a halted VCPU.
-    const bool off = smuPower(false);
+    bool off = true;
+    if (mode != 1) {
+        off = smuPower(false);
+    } else {
+        IOLog("PhxBringup: vcn: powerDown mode=1 skipped smuPower(false)\n");
+    }
     powerDowns_++;
     return (stopped && off) ? phx::Status::Ok : phx::Status::Faulted;
 }

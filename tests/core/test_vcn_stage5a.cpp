@@ -54,17 +54,18 @@ int main() {
     const std::string src = readAll(sourcePath("src/phxbringup/v2/PhxBringupService.cpp"));
     CHECK(!src.empty());
 
-    // Fix 1: dpgStop forces teardown unconditionally; the log line is always emitted.
+    // Fix 1 (updated Stage 11B): dpgStop matches Linux vcn_v4_0_stop_dpg_mode() verbatim without short-circuiting.
+    // Clears ONLY UVD_PG_MODE (bit 2, 0x4u), preserving bit 0 & UVD_PG_EN (bit 8), and never touches non-DPG
+    // soft-reset registers while DPG is active.
     const std::string stop = bodyOf(src, "PhxBringup::VcnHw::dpgStop");
     CHECK(!stop.empty());
-    CHECK(!has(stop, "ok = ok &&"));            // the wedge bug: no short-circuit chain
+    CHECK(!has(stop, "ok = ok &&"));            // no short-circuit chain
     CHECK(!has(stop, "ok && "));
-    CHECK(has(stop, "if (!cleanIdle)"));        // forced branch exists
-    CHECK(has(stop, "pwr & ~0x105u"));          // DPG selection bits cleared
-    CHECK(has(stop, "pollReg(phx_vcn40::reg1(phx_vcn40::kUvdLmiStatus)"));
-    CHECK(has(stop, "phx_vcn40::kSoftResetLmiUmc"));
-    CHECK(has(stop, "phx_vcn40::kSoftResetLmi)"));
-    CHECK(has(stop, "dpgStop clean=%d rptr=%u wptr=%u status=0x%08x pwr=0x%08x"));
+    CHECK(has(stop, "pollReg(pwrReg, 0x3u, 0x1u"));
+    CHECK(has(stop, "pwrBefore & ~0x4u"));      // ONLY UVD_PG_MODE_MASK cleared
+    CHECK(!has(stop, "pwr & ~0x105u"));         // NEVER wipe bit 0 / UVD_PG_EN
+    CHECK(!has(stop, "kSoftResetLmi"));         // NEVER run non-DPG soft-reset RMW on gated DPG tiles
+    CHECK(has(stop, "dpgStop clean=%d"));
 
     // Fix 2: the ringtest is relative to the live RPTR; no hardcoded 64-dword poll target.
     const std::string up = bodyOf(src, "PhxBringup::VcnHw::powerUp");
