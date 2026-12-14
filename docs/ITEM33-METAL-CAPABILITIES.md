@@ -71,6 +71,11 @@ A capability is only exposed where a small test defines what YES means:
   clear load over a two-layer attachment view; that was a probe defect, not a
   plugin one. The offline checks in `tests/test_nmplugin_metal_capabilities.py`
   pin the preclear, the load action and the layered clear scope.
+* 2026-12-14 translator audit (read-only): a vertex shader with
+  `[[amplification_id]]` and `[[amplification_count]]` compiles, but the
+  translated SPIR-V has no `ViewIndex` builtin and substitutes the constants 0
+  and 1 for the two inputs. The translator therefore cannot carry two distinct
+  amplified views yet. See `docs/ITEM70-RT-VA-AI-MATRIX.md` Part B.
 
 ## Offline artifacts
 
