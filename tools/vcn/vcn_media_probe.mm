@@ -1453,22 +1453,28 @@ MovieDecodeResult decodeMovie(const std::string &path, bool requireHardware, boo
         CMSampleBufferRef sb = [output copyNextSampleBuffer];
         if (!sb)
             break;
-        if (!fmt)
-            fmt = CMSampleBufferGetFormatDescription(sb);
-        if (!fmt) {
+        // CoreMedia's file-backed AVAssetReader may surface zero-sample marker buffers around
+        // real track samples (empty edit/padding markers with no format description or data
+        // buffer); skip those rather than treating the first marker as the whole track.
+        CMFormatDescriptionRef sampleFmt = CMSampleBufferGetFormatDescription(sb);
+        CMBlockBufferRef sampleData = CMSampleBufferGetDataBuffer(sb);
+        if (!sampleFmt || CMSampleBufferGetNumSamples(sb) == 0 || !sampleData) {
             CFRelease(sb);
-            out.detail = "sample has no format description";
-            break;
+            continue;
         }
-        codec = CMFormatDescriptionGetMediaSubType(fmt);
+        if (!fmt)
+            fmt = sampleFmt;
+        codec = CMFormatDescriptionGetMediaSubType(sampleFmt);
         samples.push_back(sb);
     }
     if (samples.empty()) {
         out.detail = "AVAssetReader produced no compressed samples";
         if (reader.status != AVAssetReaderStatusCompleted)
             out.detail += " (status " + std::to_string(static_cast<int>(reader.status)) + ")";
-        for (CMSampleBufferRef sb : samples)
-            CFRelease(sb);
+        if (reader.error) {
+            const char *desc = [[reader.error localizedDescription] UTF8String];
+            out.detail += std::string(": ") + (desc ? desc : "unknown");
+        }
         return out;
     }
     const uint32_t cvFormat = expectedDepth == 10
@@ -1501,13 +1507,28 @@ MovieDecodeResult decodeMovie(const std::string &path, bool requireHardware, boo
                         out.readerPixFmt = CVPixelBufferGetPixelFormatType(pb);
                         out.readerWidth = CVPixelBufferGetWidth(pb);
                         out.readerHeight = CVPixelBufferGetHeight(pb);
-                    } else {
+                    } else if (CMSampleBufferGetNumSamples(sb) > 0 ||
+                               CMSampleBufferGetFormatDescription(sb) != nullptr) {
+                        // Zero-sample marker buffers (no format, no data) are emitted by
+                        // AVAssetReader around real samples; ignore only those.
                         out.readerErrors++;
                     }
                     CFRelease(sb);
                 }
             }
+            if (reader2.status == AVAssetReaderStatusFailed && out.readerErrors == 0) {
+                out.readerErrors++;
+                out.detail += "AVAssetReader decoded pass failed";
+                if (reader2.error) {
+                    const char *desc = [[reader2.error localizedDescription] UTF8String];
+                    out.detail += std::string(": ") + (desc ? desc : "unknown");
+                }
+            }
+        } else {
+            out.detail += "AVAssetReader cannot add decoded output";
         }
+    } else {
+        out.detail += "AVAssetReader decoded-pass init failed";
     }
     out.ok = out.vt.created && out.vt.errorFrames == 0 && out.vt.frames > 0 &&
              out.vt.contentOk && out.readerFrames == out.vt.frames && out.readerErrors == 0 &&
@@ -1657,6 +1678,8 @@ int runLive(const Options &opts) {
                        dec.readerHeight);
             if (!dec.vt.detail.empty())
                 printf("[INFO] decode %s: %s\n", c.name, dec.vt.detail.c_str());
+            if (!dec.detail.empty())
+                printf("[INFO] decode %s: %s\n", c.name, dec.detail.c_str());
             hardwareDecodeSeen = hardwareDecodeSeen || dec.vt.hardware;
         }
         if (ownClipDir && !opts.keepClips)
@@ -1737,7 +1760,20 @@ int runLive(const Options &opts) {
             }
             pre.pluginCalls = plugin.decCalls(c.codec) - callsBefore;
             pre.pluginSelected = pre.pluginCalls > 0;
-            if (!opts.syntheticVp9Av1) {
+            const bool vp9BrokerQuirk =
+                !c.av1 && !VTIsHardwareDecodeSupported(c.codec) &&
+                pre.createStatus == kVTCouldNotFindVideoDecoderErr;
+            if (vp9BrokerQuirk) {
+                // macOS x86_64: the system VT broker advertises no VP9 hardware decode support
+                // (VTIsHardwareDecodeSupported(vp09) == false) and returns -12906 before invoking
+                // the registered libphxvcnvt vp09 factory (Item #69). Keep this visible as INFO;
+                // AV1 remains a strict assertion because it does reach the plugin.
+                printf("[INFO] %s %s: known macOS x86_64 VT broker quirk "
+                       "(VTIsHardwareDecodeSupported=0, create status=%d kVTCouldNotFindVideoDecoderErr, "
+                       "plugin factory calls=%u); not asserting hardware preflight\n",
+                       opts.syntheticVp9Av1 ? "synthetic decode" : "preflight", c.name,
+                       static_cast<int>(pre.createStatus), pre.pluginCalls);
+            } else if (!opts.syntheticVp9Av1) {
                 // Preflight only: the create path runs decoderStartSession and the coherent arena
                 // planner/context-create for the 1080p stream without submitting synthetic corrupt
                 // payload bytes to VCN firmware.
