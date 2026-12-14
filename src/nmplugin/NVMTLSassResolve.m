@@ -19,9 +19,17 @@
 #import "NVMTLObjects.h"
 #import "nvmtl_sass_params.h"
 #import "nvmtl_vk.h"
+#include "nvmtl_file_safety.h"
 
 #import <Foundation/Foundation.h>
 #include <dlfcn.h>
+
+/* The SASS table log is opt-in through the environment, but its path is still opened with O_NOFOLLOW and verified
+ * as a single-link regular file owned by this process or root: a predictable /tmp path is otherwise a symlink target. */
+static FILE *nvmtl_sass_tablelog_fopen(void) {
+    const char *p = getenv("NVMTL_SASS_TABLELOG");
+    return (p && *p) ? nvmtl_safe_fopen(p, "a") : NULL;
+}
 
 /* A REFUSAL MUST BE READABLE. Every error return below goes through this, so a dispatch that does
  *    not run says why and where. A silent refusal looks exactly like a GPU fault with no cause.
@@ -336,7 +344,7 @@ BOOL nvmtl_sass_resolve_block(NVMTLComputeCommandEncoder *encoder,
                 for (uint32_t k = 0; k < 10 && k * 4 < *block_bytes; k++)
                     [line appendFormat:@" %u", ((const uint32_t *)block)[k]];
                 [line appendString:@"\n"];
-                FILE *f = fopen(getenv("NVMTL_SASS_TABLELOG"), "a");
+                FILE *f = nvmtl_sass_tablelog_fopen();
                 if (f) { fputs(line.UTF8String, f); fclose(f); }
             }
             uint64_t self_address = nvmtl_vk_buffer_address(&table->_b);
@@ -391,7 +399,7 @@ BOOL nvmtl_sass_resolve_block(NVMTLComputeCommandEncoder *encoder,
                 (unsigned long long)addresses[k], (unsigned long long)handles[k]];
         }
         [line appendString:@"\n"];
-        FILE *f = fopen(getenv("NVMTL_SASS_TABLELOG"), "a");
+        FILE *f = nvmtl_sass_tablelog_fopen();
         if (f) { fputs(line.UTF8String, f); fclose(f); }
     }
     return YES;

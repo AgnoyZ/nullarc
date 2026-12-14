@@ -51,7 +51,8 @@ TESTS = $(TEST_BIN_DIR)/test_rdna3_discovery_uma \
         $(TEST_BIN_DIR)/test_nmplugin_app_profile \
         $(TEST_BIN_DIR)/test_nmplugin_desc_array \
         $(TEST_BIN_DIR)/test_phx_smu_pm \
-        $(TEST_BIN_DIR)/test_build34_bo_handle_dup
+        $(TEST_BIN_DIR)/test_build34_bo_handle_dup \
+        $(TEST_BIN_DIR)/test_security_hardening
 
 .PHONY: all test clean kext fixtures
 
@@ -352,6 +353,24 @@ test-build34-bo-handle-dup-before:
 
 test-build34-bo-handle-dup-patch:
 	python3 -B tests/test_build34_bo_handle_dup_patch.py
+
+$(TEST_BIN_DIR)/test_security_hardening: tests/security/test_security_hardening.cpp \
+        src/phxbringup/PhxSecurityLimits.h src/phxbringup/PhxSecureToken.h | $(TEST_BIN_DIR)
+	$(CXX) $(CXXFLAGS) -Isrc/phxbringup -fsanitize=address,undefined -fno-sanitize-recover=all $< -o $@
+
+$(TEST_BIN_DIR)/test_nmtrust_policy: tests/security/test_nmtrust_policy.cpp \
+        src/nmtrust/nmtrust_policy.h | $(TEST_BIN_DIR)
+	$(CXX) $(CXXFLAGS) -Isrc/nmtrust -fsanitize=address,undefined -fno-sanitize-recover=all $< -o $@
+
+# Item #48: offline security regression suite. CPU only; no device, no live system. The v2 cases run against the
+# core's simulator backend exactly as make test-core does.
+.PHONY: test-security
+test-security: $(TEST_BIN_DIR)/test_security_hardening $(TEST_BIN_DIR)/test_nmtrust_policy \
+               build/core/test_v2_security
+	$(TEST_BIN_DIR)/test_security_hardening
+	$(TEST_BIN_DIR)/test_nmtrust_policy
+	ASAN_OPTIONS=detect_leaks=0 build/core/test_v2_security
+	python3 -B tests/security/test_file_safety.py
 
 test: $(TESTS) build/phx_surface_accept
 	python3 -B tests/test_release_pci_matches.py
@@ -984,7 +1003,7 @@ CORE_UNIT_TESTS := test_os_iface_sim test_bo_table test_uma_pool test_zombie_ret
                    test_s4_save_restore test_budgets test_lock_order test_pinned_parity test_gpuvm \
                    test_submit_golden test_watchdog test_softreset test_ip_lifecycle test_pm_gate \
                    test_fault_capture test_v2_abi_parity test_smu13_dpm test_smu13_dpm_san \
-                   test_surface_share test_surface_ready test_surface_binding \
+                   test_surface_share test_surface_ready test_surface_binding test_v2_security \
                    test_vcn_abi test_vcn_ring test_vcn_device test_vcn_bounds test_vcn_stage5a test_vcn_arena \
                    test_vcn_coherent_pt
 CORE_TSAN_TESTS := tsan_bo_churn tsan_uma_churn tsan_sched_vm_churn tsan_fault_churn tsan_pm_gate_churn \

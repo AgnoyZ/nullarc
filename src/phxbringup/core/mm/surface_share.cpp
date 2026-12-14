@@ -10,19 +10,12 @@
 //     generation, so a reset (invalidate) or a slot reuse makes every old cookie stale rather than aliasing a
 //     new occupant.
 #include "mm/surface_share.h"
+#include "../PhxSecureToken.h"
 
 namespace phx {
 namespace mm {
 
 namespace {
-inline uint32_t mix32(uint32_t x) {
-    x ^= x >> 16;
-    x *= 0x7feb352du;
-    x ^= x >> 15;
-    x *= 0x846ca68bu;
-    x ^= x >> 16;
-    return x;
-}
 inline uint32_t genMask() { return (1u << kShareGenBits) - 1u; }
 inline uint32_t slotMask() { return (1u << kShareSlotBits) - 1u; }
 } // namespace
@@ -55,9 +48,15 @@ bool layoutEqual(const SurfaceLayout &a, const SurfaceLayout &b) {
 
 // ---- lifecycle ------------------------------------------------------------------------------------------------
 Status SurfaceShare::init(phx_os_ctx *os, phx_os_mutex *lock, uint64_t deviceId,
-                          IdentityReleaseFn releaseIdentity, void *identityUser) {
+                          IdentityReleaseFn releaseIdentity, void *identityUser,
+                          phx_random_bytes_fn randomBytes, void *randomUser) {
+    (void)deviceId;   // kept for the shell's identity only; the cookie key must not be geometry-derived
     if (!os) return Status::BadArgument;
     if (lock_) { os_ = os; return Status::Ok; }   // already initialised
+    // Draw the cookie key BEFORE taking any resource, and fail closed: a null/failing/zero source means the
+    // registry cannot mint tokens that are unpredictable, so it does not come up at all.
+    uint64_t secret = 0;
+    if (!phx::secureU64(randomBytes, randomUser, &secret)) return Status::NotReady;
     os_ = os;
     lock_ = lock;
     ownsLock_ = false;
@@ -68,8 +67,7 @@ Status SurfaceShare::init(phx_os_ctx *os, phx_os_mutex *lock, uint64_t deviceId,
         if (!lock_) return Status::NoMemory;
         ownsLock_ = true;
     }
-    secret32_ = mix32(static_cast<uint32_t>(deviceId) ^ 0x50485353u /* 'PHSS' */);
-    if (!secret32_) secret32_ = 97531u;   // mix32 is not zero-biased, but keep the check total
+    secret64_ = secret;
     epoch_ = 1;
     return Status::Ok;
 }
@@ -145,10 +143,12 @@ uint32_t SurfaceShare::takeSlotLocked() {
 }
 
 uint64_t SurfaceShare::cookieForLocked(uint32_t slot, uint32_t gen) const {
+    // Wire compatibility: the high half stays the historical (generation << 8 | slot) so every existing
+    // cookieForLocked/parseCookieLocked consumer keeps the same slot/gen lookup. The low half is now a keyed
+    // tag over a 64-bit CSPRNG secret (SplitMix64), not a 32-bit unkeyed mix of public geometry.
     const uint32_t hi = ((gen & genMask()) << kShareSlotBits) | (slot & slotMask());
-    const uint32_t epochMix = static_cast<uint32_t>(epoch_ * 0x9E3779B1ull);
-    const uint32_t chk = mix32(hi ^ epochMix ^ secret32_);
-    return (static_cast<uint64_t>(hi) << 32) | chk;
+    const uint32_t tag = static_cast<uint32_t>(phx::mix64(secret64_ ^ epoch_ ^ static_cast<uint64_t>(hi)));
+    return (static_cast<uint64_t>(hi) << 32) | tag;
 }
 
 bool SurfaceShare::parseCookieLocked(uint64_t cookie, uint32_t *slot, uint32_t *gen) const {
@@ -157,8 +157,9 @@ bool SurfaceShare::parseCookieLocked(uint64_t cookie, uint32_t *slot, uint32_t *
     const uint32_t s = hi & slotMask();
     const uint32_t g = (hi >> kShareSlotBits) & genMask();
     if (s >= kShareMaxEntries || g == 0) return false;
-    const uint32_t epochMix = static_cast<uint32_t>(epoch_ * 0x9E3779B1ull);
-    if (chk != mix32(hi ^ epochMix ^ secret32_)) return false;
+    const uint32_t expected = static_cast<uint32_t>(phx::mix64(secret64_ ^ epoch_ ^ static_cast<uint64_t>(hi)));
+    // Constant-time: a forged cookie's tag is compared without an early exit on the first different byte.
+    if (!phx::ctEqualU64(chk, expected)) return false;
     if (slot) *slot = s;
     if (gen) *gen = g;
     return true;
