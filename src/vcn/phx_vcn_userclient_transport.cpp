@@ -13,6 +13,7 @@
 
 #include "../amd/phx_vcn_msg.h"
 #include "../phxbringup/PhxNativeABI.h"  // phxn_info, phxn_gem_create_in, phxn_gem_va
+#include "nmplugin/nvmtl_video_decode_gate.h"  // unified NVMTL_VCNVT/NVMTL_VCN_VT/NMXVT/PHXVCNVT_REAL gate
 
 #if defined(__APPLE__)
 #include <CoreFoundation/CoreFoundation.h>
@@ -261,10 +262,10 @@ uint64_t queryCoherentPoolBytes() {
 
 bool realModeEnabled() {
     static const bool enabled = [] {
-        const char *value = getenv("NVMTL_VCN_VT");
-        if (!value || value[0] == '\0')
-            value = getenv("PHXVCNVT_REAL");
-        return value && value[0] == '1' && value[1] == '\0';
+        return nvmtl_vcnvt_enabled(getenv("NVMTL_VCNVT"),
+                                   getenv("NVMTL_VCN_VT"),
+                                   getenv("NMXVT"),
+                                   getenv("PHXVCNVT_REAL")) != nullptr;
     }();
     return enabled;
 }

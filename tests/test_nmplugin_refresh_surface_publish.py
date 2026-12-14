@@ -17,8 +17,8 @@ ROOT = Path(__file__).resolve().parents[1]
 BUILD = ROOT / "build/tests/refresh_surface_publish"
 PATCH = ROOT / "tools/build34_refresh_surface_publish.patch"
 BASELINES = {
-    Path("src/nmplugin/NVMTLEventSync.m"): "3660a2b0196254f0b2ec0335cc129423f3bb72cf5f3b81ad01547d63ab6eef30",
-    Path("src/nmplugin/NVMTLObjects.m"): "09dd57a7efa6ac4f9f6c43857ed96a7fc174a4bea938a9aec3abe40178a39046",
+    Path("src/nmplugin/NVMTLEventSync.m"): "f64ff6d787e9d0f378719af79793a66a03fa5c0eb1d693494f50469d1098ca35",
+    Path("src/nmplugin/NVMTLObjects.m"): "26db0fc5c0eb2d675a9bc7098d9c16ec808e15e868a5780d60a127ddc9e231e8",
 }
 
 
@@ -53,6 +53,7 @@ def apply_candidate():
 
 HARNESS_PREFIX = r"""
 #import <Foundation/Foundation.h>
+#include "nvmtl_app_profile.h"
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -78,6 +79,10 @@ typedef struct FakeSurface {
     int lockResult;
     int unlockResult;
 } FakeSurface;
+
+/* Refresh-publish harness exercises the legacy env paths; runtime profiles are
+ * covered by test_nmplugin_app_profile and the surface-commit-wait suites. */
+static const nvmtl_app_profile *nvmtl_app_profile_this_process(void) { return NULL; }
 
 static const char *gProgramName = "ZenApp";
 static const char *fake_getprogname(void) { return gProgramName; }
@@ -292,7 +297,7 @@ class RefreshSurfacePublishTests(unittest.TestCase):
             "xcrun", "clang", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
             "-Wno-unused-parameter", "-fobjc-arc", "-fblocks",
             "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
-            "-fno-omit-frame-pointer", str(src_path), "-framework", "Foundation",
+            "-fno-omit-frame-pointer", "-I", str(ROOT / "src/nmplugin"), str(src_path), "-framework", "Foundation",
             "-o", str(cls.binary),
         ], check=True, timeout=60)
 

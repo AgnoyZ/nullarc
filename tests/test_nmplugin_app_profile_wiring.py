@@ -14,6 +14,11 @@ VK = ROOT / "src/nmplugin/nvmtl_vk.c"
 PROFILE = ROOT / "src/nmplugin/nvmtl_app_profile.h"
 REC = ROOT / "src/nmplugin/nvmtl_cache_rec.h"
 VER = ROOT / "src/nmplugin/nvmtl_cache_version.h"
+EVENTS = ROOT / "src/nmplugin/NVMTLEventSync.m"
+OBJECTS = ROOT / "src/nmplugin/NVMTLObjects.m"
+TRANSPORT = ROOT / "src/vcn/phx_vcn_userclient_transport.cpp"
+TRANSPORT_H = ROOT / "src/vcn/phx_vcn_userclient_transport.h"
+DECODER = ROOT / "src/nmplugin/phxvcnvt_decoder.mm"
 
 
 class AppProfileWiringTests(unittest.TestCase):
@@ -24,6 +29,11 @@ class AppProfileWiringTests(unittest.TestCase):
         cls.profile = PROFILE.read_text()
         cls.rec = REC.read_text()
         cls.ver = VER.read_text()
+        cls.events = EVENTS.read_text()
+        cls.objects = OBJECTS.read_text()
+        cls.transport = TRANSPORT.read_text()
+        cls.transport_h = TRANSPORT_H.read_text()
+        cls.decoder = DECODER.read_text()
 
     def test_profile_header_has_one_evidenced_option(self):
         self.assertIn('#define NVMTL_APP_PROFILE_SCHEMA "p1"', self.profile)
@@ -69,6 +79,44 @@ class AppProfileWiringTests(unittest.TestCase):
         self.assertIn("nvmtl_app_profile_cache_tag()", self.vk)
         self.assertIn("MESA_SHADER_CACHE_VERSION", self.vk)
         self.assertIn('(profile && *profile) ? "-"', self.vk)
+
+
+    def test_runtime_options_are_separate_from_shader_cache_tags(self):
+        self.assertIn("typedef struct nvmtl_runtime_options {", self.profile)
+        self.assertIn("int surface_commit_wait;", self.profile)
+        self.assertIn("int schedule_after_surface_writes;", self.profile)
+        self.assertIn("int ws_wait_internal;", self.profile)
+        self.assertIn("int surface_commit_wait_ms;", self.profile)
+        self.assertIn("int runtime_only;", self.profile)
+        self.assertIn("if (!p || !p->matched || p->runtime_only) return;", self.profile)
+        # Runtime fields must not leak into the compile-option struct or the tag.
+        compile_struct = self.profile.split("typedef struct nvmtl_compile_options {", 1)[1].split("}", 1)[0]
+        for field in ("surface_commit_wait", "schedule_after_surface_writes", "ws_wait_internal"):
+            self.assertNotIn(field, compile_struct)
+        tag_fn = self.profile.split("static inline void nvmtl_profile_tag(", 1)[1]
+        tag_canon = tag_fn.split('snprintf(canon', 1)[1].split("\n", 1)[0] if 'snprintf(canon' in tag_fn else tag_fn[:900]
+        for field in ("surface_commit_wait", "schedule_after_surface_writes", "ws_wait_internal"):
+            self.assertNotIn(field, tag_canon)
+
+    def test_driver_wires_runtime_sync_options_without_hot_path_io(self):
+        self.assertIn("static const nvmtl_app_profile *nvmtl_app_profile_this_process(void)", self.lib)
+        self.assertIn('#import "nvmtl_app_profile.h"', self.events)
+        # Each sync consumer resolves once per process and never reads a file itself.
+        self.assertIn("nvmtl_surface_commit_wait_effective(profileOn", self.events)
+        self.assertIn("nvmtl_runtime_wait_ms_resolve(profileMs", self.events)
+        self.assertIn("nvmtl_runtime_flag_resolve(profileAfter", self.events)
+        self.assertIn("const nvmtl_app_profile *profile = nvmtl_app_profile_this_process();", self.events)
+        self.assertIn("nvmtl_runtime_flag_resolve(profileInternal", self.objects)
+        self.assertIn("const nvmtl_app_profile *profile = nvmtl_app_profile_this_process();", self.objects)
+        self.assertNotIn("nvmtl_app_profile_read", self.events.split("@implementation NVMTLCommandBuffer", 1)[0])
+
+    def test_vcn_gate_is_unified_across_registration_and_transport(self):
+        self.assertIn("nvmtl_vcnvt_enabled(getenv(\"NVMTL_VCNVT\")", self.transport)
+        for spelling in ("NVMTL_VCNVT", "NVMTL_VCN_VT", "NMXVT", "PHXVCNVT_REAL"):
+            self.assertIn(spelling, self.transport.split("bool realModeEnabled()", 1)[1].split("}", 1)[0])
+            self.assertIn(spelling, self.transport_h)
+        self.assertIn("nvmtl_video_decode_gate.h", self.transport)
+        self.assertIn("NVMTL_VCNVT=1", self.decoder)
 
     def test_item32_contract_is_preserved(self):
         # Default profile must keep Item #32 file names and record format.
