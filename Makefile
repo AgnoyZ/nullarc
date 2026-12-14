@@ -709,6 +709,18 @@ $(TEST_BIN_DIR)/test_nmplugin_desc_array: tests/test_nmplugin_desc_array.c src/n
 test-nmplugin-desc-array: $(TEST_BIN_DIR)/test_nmplugin_desc_array
 	./$(TEST_BIN_DIR)/test_nmplugin_desc_array
 
+# CPU-only acceleration-structure descriptor binding and fail-closed capability
+# contract (Item #70 Stage 1B). No Vulkan instance, device or GPU work.
+$(TEST_BIN_DIR)/test_nmplugin_rt_descriptors: tests/test_nmplugin_rt_descriptors.c \
+        src/nmplugin/nvmtl_rt_desc.h src/nmplugin/nvmtl_spirv_desc.h Makefile | $(TEST_BIN_DIR)
+	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -DVK_NO_PROTOTYPES \
+		-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer \
+		-I"$(RTPROBE_VULKAN_INCLUDE)" -Isrc/nmplugin tests/test_nmplugin_rt_descriptors.c -o $@
+
+.PHONY: test-nmplugin-rt-descriptors
+test-nmplugin-rt-descriptors: $(TEST_BIN_DIR)/test_nmplugin_rt_descriptors
+	./$(TEST_BIN_DIR)/test_nmplugin_rt_descriptors
+
 test-nmplugin-surface-key:
 	python3 tests/test_nmplugin_surface_key.py
 
