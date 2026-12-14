@@ -530,6 +530,19 @@ class PhxAMDFB : public IOFramebuffer {
     uint32_t fCurBufIdx = 0;
     uint32_t fCurWidth = 0, fCurHeight = 0;
     uint32_t fCurPitchPixels = 0, fCurHwPitch = 0, fCurLpc = 0;
+    // Read-only live diagnostics ("PhxFBHwCurDiag"). The image statistics are captured when a new
+    // cursor image is installed; the register fields are plain stores recorded by the programming
+    // path. The property is refreshed only from setCursorImage()/hwCursorGateSet(), never from
+    // setCursorState()'s move hot path.
+    phx::dcncur::CursorImageStats fCurDiagStats{};
+    bool fCurDiagValid = false;
+    uint32_t fCurDiagPitch = 0;
+    uint32_t fCurDiagPriorCnvc = 0;
+    uint32_t fCurDiagWroteCnvc = 0;
+    uint32_t fCurDiagWroteHubp = 0;
+    uint32_t fCurDiagSlot = 0;
+    uint32_t fCurDiagBuf = 0;
+    uint64_t fCurDiagVa = 0;
     int32_t fCurX = 0, fCurY = 0;
     bool fCurBufReady = false;
     bool fCurVisible = false, fCurHasImage = false, fCurHwEnabled = false, fCurTripped = false;
@@ -918,6 +931,23 @@ class PhxAMDFB : public IOFramebuffer {
         return fCurHwEnabled;
     }
 
+    // Republish the read-only cursor diagnostics. Cold paths only (a new image, a gate toggle):
+    // the move hot path records the register values, but never allocates an IORegistry property.
+    void publishCursorDiag() {
+        if (!fCurDiagValid) return;
+        const phx::dcncur::CursorImageStats &s = fCurDiagStats;
+        char diag[256];
+        snprintf(diag, sizeof diag,
+                 "w=%u h=%u pitch=%u c0=0x%08x mid=0x%08x last=0x%08x nz=%u a0=%u a255=%u "
+                 "amid=%u white=%u slot=%u buf=%u va=0x%llx priorCnvc=0x%08x wroteCnvc=0x%08x "
+                 "wroteHubp=0x%08x",
+                 fCurWidth, fCurHeight, fCurDiagPitch, s.first, s.center, s.last, s.nonZero,
+                 s.alphaZero, s.alphaOpaque, s.alphaPartial, s.opaqueWhite,
+                 fCurDiagSlot, fCurDiagBuf, static_cast<unsigned long long>(fCurDiagVa),
+                 fCurDiagPriorCnvc, fCurDiagWroteCnvc, fCurDiagWroteHubp);
+        setProperty("PhxFBHwCurDiag", diag);
+    }
+
     void curProgramActiveInLock(uint32_t slotIndex, uint32_t bufIdx) {
         using namespace phx::dcncur;
         const PositionRegs pos = computeCursorPosition(
@@ -934,6 +964,17 @@ class PhxAMDFB : public IOFramebuffer {
             curWriteDisabledInLock();
             return;
         }
+        const uint32_t wroteHubp = encodeCursorControl(
+            priorCtl, pos.visible, kCursorModeDefault, fCurHwPitch, fCurLpc);
+        const uint32_t wroteCnvc = encodeCnvcCursorControl(
+            priorCnvc, pos.visible, kCursorModeDefault);
+        // Record what this program actually composed (plain stores; published later from a cold path).
+        fCurDiagPriorCnvc = priorCnvc;
+        fCurDiagWroteCnvc = wroteCnvc;
+        fCurDiagWroteHubp = wroteHubp;
+        fCurDiagSlot = slotIndex;
+        fCurDiagBuf = bufIdx % kCursorBufferCount;
+        fCurDiagVa = va;
         bool ok = true;
         ok &= zcWrite(kRegCursorSurfAddrHi, static_cast<uint32_t>(va >> 32));
         ok &= zcWrite(kRegCursorSurfAddrLo, static_cast<uint32_t>(va));
@@ -944,10 +985,8 @@ class PhxAMDFB : public IOFramebuffer {
             ok &= zcWrite(kRegCursorHotSpot, pos.hotSpotReg);
             ok &= zcWrite(kRegCursorDstOffset, pos.dstOffsetReg);
         }
-        ok &= zcWrite(kRegCursorControl, encodeCursorControl(
-            priorCtl, pos.visible, kCursorModeDefault, fCurHwPitch, fCurLpc));
-        ok &= zcWrite(kRegCnvcCur0Control, encodeCnvcCursorControl(
-            priorCnvc, pos.visible, kCursorModeDefault));
+        ok &= zcWrite(kRegCursorControl, wroteHubp);
+        ok &= zcWrite(kRegCnvcCur0Control, wroteCnvc);
         if (!ok) {
             fCurTripped = true;
             OSAddAtomic64(1, &gCurErrors);
@@ -2941,6 +2980,7 @@ public:
         case phx::dcncur::CursorAction::kNone: break;
         }
         IOLockUnlock(fZcLock);
+        publishCursorDiag();
     }
     IOReturn enableController() override { return kIOReturnSuccess; }
     bool isConsoleDevice() override { return !fBeside; }
@@ -3802,6 +3842,12 @@ public:
         fCurHwPitch = hwPitch;
         fCurLpc = lpc;
         fCurHasImage = true;
+        // Snapshot what the DCN fetch will read from this BO (width x height at the hardware pitch).
+        fCurDiagStats = phx::dcncur::CursorImageStats{};
+        fCurDiagValid = phx::dcncur::computeCursorImageStats(
+            dst, info.cursorWidth, info.cursorHeight, pitchPixels,
+            phx::dcncur::kCursorSlotBytes / sizeof(uint32_t), fCurDiagStats);
+        fCurDiagPitch = pitchPixels;
         // Cache the converted image even while the gate is off or zero-copy is not armed yet.
         // The caller gets kIOReturnUnsupported so IOFramebuffer keeps its software cursor, but a
         // later gate enable or zero-copy latch programs this image without waiting for
@@ -3812,6 +3858,7 @@ public:
         if (cursorUpdateAction(eligible) != CursorAction::kProgram) {
             curDisableLocked();
             IOLockUnlock(fZcLock);
+            publishCursorDiag();
             return kIOReturnUnsupported;
         }
         const bool ok = curProgramLocked();
@@ -3820,6 +3867,7 @@ public:
             curDisableLocked();
         }
         IOLockUnlock(fZcLock);
+        publishCursorDiag();
         if (!ok) return kIOReturnUnsupported;
         OSAddAtomic64(1, &gCurImages);
         return kIOReturnSuccess;

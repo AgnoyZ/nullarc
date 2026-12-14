@@ -117,6 +117,110 @@ static void testRegisterEncodings() {
     assert((disabledCnvc & kCnvcCur0Enable) == 0u);
 }
 
+// The CNVC color stage must be programmed from this driver's own contract, not from the value the
+// firmware/GOP left in CUR0_PIX_INV_MODE (bit 2) and CUR0_PIXEL_ALPHA_MOD_EN (bit 7). The Linux
+// amdgpu trace on this exact 780M reads/writes 0x00010084 on 0x041b1 (both bits plus the hardware
+// UPDATE_PENDING status) and amdgpu's DPP cursor RMW preserves them; the live macOS sample while
+// the gate was on was 0x000000b5. Neither may leave a color-semantics bit behind.
+static void testCursorColorSemanticsOwned() {
+    assert(kCnvcCur0PixInvMask == 0x00000004u);
+    assert(kCnvcCur0PixelAlphaModMask == 0x00000080u);
+    assert(kCnvcCur0UpdatePending == 0x00010000u);
+    assert(kCurCtlTmz == 0x00001000u);
+    assert(kCurCtlXyPositionRotationMirroringBypass == 0x00100000u);
+
+    const uint32_t firmwareCnvc = 0x00010084u;
+    assert(firmwareCnvc == (kCnvcCur0PixInvMask | kCnvcCur0PixelAlphaModMask | kCnvcCur0UpdatePending));
+    const uint32_t cleaned = encodeCnvcCursorControl(firmwareCnvc, true, kCursorModeDefault);
+    assert((cleaned & kCnvcCur0PixInvMask) == 0u);
+    assert((cleaned & kCnvcCur0PixelAlphaModMask) == 0u);
+    assert((cleaned & kCnvcCur0UpdatePending) == kCnvcCur0UpdatePending);   // status: preserved
+    assert(cleaned == (kCnvcCur0UpdatePending | kCnvcCur0Enable |
+                       (kCursorModeDefault << kCnvcCur0ModeShift)));
+    assert(cleaned == 0x00010031u);
+
+    // Live pre-fix sample: ENABLE=1, PIX_INV=1, MODE=3, ALPHA_MOD=1.
+    const uint32_t liveOn = 0x000000b5u;
+    const uint32_t liveOnClean = encodeCnvcCursorControl(liveOn, true, kCursorModeDefault);
+    assert(liveOnClean == 0x00000031u);
+    // Mitigated sample: ENABLE cleared, the inherited bits still there before the fix.
+    const uint32_t liveOffClean = encodeCnvcCursorControl(0x000000b4u, false, kCursorModeDefault);
+    assert(liveOffClean == 0x00000030u);   // MODE kept, ENABLE and both inherited bits gone
+
+    // Unrelated/reserved bits still survive the RMW.
+    const uint32_t reserved = 0x00ff0000u;
+    assert((encodeCnvcCursorControl(reserved | 0x000000ffu, true, kCursorModeDefault) & reserved) == reserved);
+
+    // HUBP: Trusted Memory Zone and the position/rotation/mirroring bypass are never ours to inherit.
+    const uint32_t dirtyHubp = 0x80000000u | kCurCtlTmz | kCurCtlXyPositionRotationMirroringBypass;
+    const uint32_t hubp = encodeCursorControl(
+        dirtyHubp, true, kCursorModeDefault, kCursorPitch64, kCursorLpc8);
+    assert((hubp & kCurCtlTmz) == 0u);
+    assert((hubp & kCurCtlXyPositionRotationMirroringBypass) == 0u);
+    assert((hubp & 0x80000000u) == 0x80000000u);
+    assert((hubp & kCurCtlReqMode) == kCurCtlReqMode);
+}
+
+// The diagnostic statistics are what the live A/B reads back from "PhxFBHwCurDiag": they must cover
+// the exact width x height rectangle at the hardware pitch and nothing in the padding.
+static void testCursorImageStats() {
+    constexpr uint32_t W = 4, H = 3, P = 64;
+    std::vector<uint32_t> px(P * H, 0xdeadbeefu);   // padding: opaque-ish garbage, must be ignored
+    px[0 * P + 0] = 0x00000000u;   // transparent
+    px[0 * P + 1] = 0xffffffffu;   // opaque white (the white-square signature)
+    px[0 * P + 2] = 0x00000000u;   // transparent
+    px[0 * P + 3] = 0x80ff0000u;   // semi-transparent red
+    px[1 * P + 0] = 0xff000000u;   // opaque black
+    px[1 * P + 1] = 0xff000000u;
+    px[1 * P + 2] = 0xff000000u;
+    px[1 * P + 3] = 0xff000000u;
+    // Row 2 stays fully transparent (0).
+    for (uint32_t col = 0; col < W; ++col) px[2 * P + col] = 0u;
+
+    CursorImageStats s{};
+    assert(computeCursorImageStats(px.data(), W, H, P, static_cast<uint32_t>(px.size()), s));
+    assert(s.pixels == 12u);
+    assert(s.alphaZero == 6u);
+    assert(s.alphaOpaque == 5u);
+    assert(s.alphaPartial == 1u);
+    assert(s.nonZero == 6u);
+    assert(s.opaqueWhite == 1u);
+    assert(s.first == 0x00000000u);
+    assert(s.center == 0xff000000u);
+    assert(s.last == 0x00000000u);
+
+    // All transparent: the normal 64x64 padded macOS cursor with an empty arrow area.
+    std::vector<uint32_t> clear(64 * 64, 0u);
+    assert(computeCursorImageStats(clear.data(), 64, 64, 64, static_cast<uint32_t>(clear.size()), s));
+    assert(s.pixels == 4096u && s.alphaZero == 4096u && s.nonZero == 0u && s.opaqueWhite == 0u);
+
+    // All opaque white: what a fully broken color stage would fetch/emit.
+    std::vector<uint32_t> white(64 * 64, 0xffffffffu);
+    assert(computeCursorImageStats(white.data(), 64, 64, 64, static_cast<uint32_t>(white.size()), s));
+    assert(s.alphaOpaque == 4096u && s.opaqueWhite == 4096u && s.nonZero == 4096u);
+
+    // Semi-transparent only.
+    std::vector<uint32_t> semi(64 * 32, 0x7f102030u);
+    assert(computeCursorImageStats(semi.data(), 32, 32, 64, static_cast<uint32_t>(semi.size()), s));
+    assert(s.alphaPartial == 1024u && s.alphaZero == 0u && s.alphaOpaque == 0u);
+
+    // 128-wide HiDPI image at the 128-pixel pitch.
+    std::vector<uint32_t> wide(128 * 128, 0xffffffffu);
+    assert(computeCursorImageStats(wide.data(), 128, 128, 128, static_cast<uint32_t>(wide.size()), s));
+    assert(s.pixels == 16384u && s.alphaOpaque == 16384u);
+
+    // Rejected inputs: no image, empty, oversized, or a pitch that cannot cover the width.
+    assert(!computeCursorImageStats(nullptr, W, H, P, 4096u, s));
+    assert(!computeCursorImageStats(px.data(), 0, H, P, 4096u, s));
+    assert(!computeCursorImageStats(px.data(), W, 0, P, 4096u, s));
+    assert(!computeCursorImageStats(px.data(), kMaxCursorDim + 1u, H, 128u, 1u << 20, s));
+    assert(!computeCursorImageStats(px.data(), W, kMaxCursorDim + 1u, P, 1u << 20, s));
+    assert(!computeCursorImageStats(px.data(), 65u, H, 64u, 4096u, s));
+    assert(!computeCursorImageStats(px.data(), W, H, 32u, 4096u, s));
+    // A buffer smaller than pitch * height must be refused, not read past.
+    assert(!computeCursorImageStats(px.data(), W, H, P, P * H - 1u, s));
+}
+
 // Native panel (2560x1600): backing and raster are the same space. DST offset uses the real DCHUB
 // reference clock (24 MHz), not the old hardcoded 100 MHz.
 static void testNativeCursorMapping() {
@@ -482,6 +586,8 @@ int main() {
     testRegisterOffsetsAndLayout();
     testPitchAndLinesPerChunk();
     testRegisterEncodings();
+    testCursorColorSemanticsOwned();
+    testCursorImageStats();
     testNativeCursorMapping();
     testHiDpiScaledCursorMapping();
     testEdgeAndNegativeCoordinates();
