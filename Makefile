@@ -624,6 +624,46 @@ test-nmplugin-refresh-surface-publish:
 test-nmplugin-metal-capabilities:
 	python3 -B tests/test_nmplugin_metal_capabilities.py
 
+# RDNA3 hardware ray tracing probe (tools/rtprobe): CPU-only analytic tests and
+# shader/header asset checks. The live probe itself needs the 780M and is run by
+# `make rtprobe` plus the documented environment; it is never part of `make test`.
+$(TEST_BIN_DIR)/test_rtprobe_analytic: tests/test_rtprobe_analytic.c tools/rtprobe/rtprobe_analytic.h Makefile | $(TEST_BIN_DIR)
+	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
+		-fno-sanitize-recover=all -fno-omit-frame-pointer $< -o $@
+
+.PHONY: test-rtprobe-analytic test-rtprobe-assets
+test-rtprobe-analytic: $(TEST_BIN_DIR)/test_rtprobe_analytic
+	./$(TEST_BIN_DIR)/test_rtprobe_analytic
+
+test-rtprobe-assets:
+	python3 -B tests/test_rtprobe_assets.py
+
+RTPROBE_VULKAN_INCLUDE ?= $(HOME)/gpu/Vulkan-Headers/include
+RTPROBE_VULKAN_LIB ?= /Library/GPUBundles/nvmtl/libvulkan.1.4.362.dylib
+
+.PHONY: rtprobe
+rtprobe:
+	tools/rtprobe/build.sh "$(RTPROBE_VULKAN_INCLUDE)" "$(RTPROBE_VULKAN_LIB)"
+
+# CPU-only Metal vertex-amplification -> Vulkan multiview mapping contract.
+# Never creates a Vulkan or Metal device.
+$(TEST_BIN_DIR)/test_nmplugin_vertex_amplification: tests/test_nmplugin_vertex_amplification.c src/nmplugin/nvmtl_vertex_amplification.h Makefile | $(TEST_BIN_DIR)
+	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
+		-fno-sanitize-recover=all -fno-omit-frame-pointer $< -o $@
+
+.PHONY: test-nmplugin-vertex-amplification
+test-nmplugin-vertex-amplification: $(TEST_BIN_DIR)/test_nmplugin_vertex_amplification
+	./$(TEST_BIN_DIR)/test_nmplugin_vertex_amplification
+
+# Live OpenGL (GL-over-Metal -> NVMTL -> RADV) offscreen probe: shader, texture,
+# depth test, MSAA resolve, sRGB and a legacy 2.1 context. Needs a live GPU.
+GLFBO_PROBE_OUT ?= build/glfbo_probe
+$(GLFBO_PROBE_OUT): tools/mtlprobe/glfbo_probe.c Makefile | $(TEST_BIN_DIR)
+	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g $< -framework OpenGL -o $@
+
+.PHONY: glfbo-probe
+glfbo-probe: $(GLFBO_PROBE_OUT)
+
 .PHONY: test-nmplugin-video-decode
 test-nmplugin-video-decode: $(TEST_BIN_DIR)/test_nmplugin_video_decode_gate
 	./$(TEST_BIN_DIR)/test_nmplugin_video_decode_gate
@@ -829,3 +869,13 @@ build-build34-map-candidate:
 	python3 -B tests/test_phx_vcn40_tool.py
 	python3 -B tests/test_upstream34_vcn_power.py
 	python3 -B tests/test_build34_vcn_power_trial.py
+
+# Local AI safety wrapper: offline interlock/report tests, no GPU dependency.
+.PHONY: test-ai
+test-ai:
+	python3 -B -m unittest discover -s tests/ai -p 'test_*.py' -v
+
+# Live 780M device audit and runtime Wave32 proof (requires the Build34 stack).
+.PHONY: audit-ai
+audit-ai:
+	tools/ai/nullarc-ai.sh audit
