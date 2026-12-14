@@ -1,5 +1,5 @@
 //
-//  phx_video_decoder.h — unified hardware-independent video decoder facade for H.264 and HEVC
+//  phx_video_decoder.h — unified hardware-independent video decoder facade for H.264, HEVC, VP9 and AV1
 //  over DecodeSession / Transport.
 //
 //  Presents a single codec-agnostic interface suitable for CLI harnesses, playback tests, and a
@@ -13,8 +13,10 @@
 #include <functional>
 #include <memory>
 
+#include "phx_av1_decoder.h"
 #include "phx_h264_decoder.h"
 #include "phx_hevc_decoder.h"
+#include "phx_vp9_decoder.h"
 
 namespace phx_vcn {
 
@@ -35,7 +37,7 @@ public:
         Codec codec = Codec::H264;
         uint32_t streamHandle = 1;
         uint32_t waitTimeoutMs = 2000;
-        // 0 = codec/bit-depth default (32 for H.264 / HEVC Main, 64 for HEVC Main10).
+        // 0 = codec/bit-depth default (32 for H.264 / HEVC Main, 64 for HEVC Main10 / VP9 / AV1).
         uint32_t dpbAlignment = 0;
         // 0 = derive from SPS reorder limit (or 0 when lowLatency is true).
         uint32_t maxReorderFrames = 0;
@@ -54,6 +56,7 @@ public:
     size_t pendingPts() const;
 
     int feedNal(const uint8_t *nal, size_t size);
+    int feedFrame(const uint8_t *data, size_t size);
     int feedAnnexB(const uint8_t *data, size_t size);
     int feedLengthPrefixed(const uint8_t *data, size_t size, uint32_t lengthSize);
     int flush();
@@ -77,6 +80,8 @@ private:
     FrameCallback onFrame_{};
     std::unique_ptr<H264Decoder> h264_;
     std::unique_ptr<HevcDecoder> hevc_;
+    std::unique_ptr<Vp9Decoder> vp9_;
+    std::unique_ptr<Av1Decoder> av1_;
 };
 
 } // namespace phx_vcn

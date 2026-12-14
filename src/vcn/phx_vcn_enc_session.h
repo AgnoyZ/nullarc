@@ -34,6 +34,7 @@ struct EncodeConfig {
     Codec codec = Codec::H264;
     uint32_t width = 0;
     uint32_t height = 0;
+    uint32_t bitDepth = 8u;             // 8 (NV12/BGRA) or 10 (HEVC Main10 + P010)
     uint32_t fpsNum = 30;
     uint32_t fpsDen = 1;
     uint32_t bitrateBps = 4000000;      // average target bitrate in bits/sec
@@ -56,13 +57,14 @@ struct EncodeConfig {
 enum class EncodePixelFormat : uint8_t {
     Nv12 = 0,
     Bgra32 = 1,
+    P010 = 2,   // 10-bit 4:2:0 semi-planar (16-bit little-endian samples, HEVC Main10)
 };
 
 struct EncodeFrameInput {
     EncodePixelFormat format = EncodePixelFormat::Nv12;
-    const uint8_t *plane0 = nullptr;    // Y plane (NV12) or BGRA plane
-    uint32_t stride0 = 0;
-    const uint8_t *plane1 = nullptr;    // interleaved UV plane (NV12)
+    const uint8_t *plane0 = nullptr;    // Y plane (NV12/P010) or BGRA plane
+    uint32_t stride0 = 0;               // bytes per row (luma plane or BGRA)
+    const uint8_t *plane1 = nullptr;    // interleaved UV plane (NV12/P010), bytes
     uint32_t stride1 = 0;
     bool forceKeyFrame = false;
 };
@@ -79,7 +81,8 @@ struct EncodeFrameOutput {
 struct EncodeMemoryPlan {
     uint32_t alignedWidth = 0;
     uint32_t alignedHeight = 0;
-    uint32_t inputPitch = 0;
+    uint32_t inputPitch = 0;            // VCN element pitch (samples per row)
+    uint32_t inputRowBytes = 0;         // buffer stride in bytes (pitch * bytes/sample)
     uint32_t inputLumaSize = 0;
     uint32_t inputChromaSize = 0;
     uint32_t dpbPitch = 0;

@@ -2,9 +2,9 @@
 //  phx_vcn_enc_session.cpp — VCN 4.0.2 unified-queue H.264 / HEVC hardware encoder.
 //
 //  Builds Mesa-verified VCN 4.0 RENCODE IBs (radv_video_enc.c / ac_vcn_enc.c, MIT licensed) over
-//  phx_vcn::Transport. Supports NV12 and BGRA32 input, H.264 Baseline/Main/High and HEVC Main
-//  8-bit IPPP encoding, CBR / VBR / ConstantQP rate control, dynamic bitrate reconfiguration, and
-//  clean close.
+//  phx_vcn::Transport. Supports NV12/BGRA32 (8-bit) and P010 (10-bit HEVC Main10), H.264
+//  Baseline/Main/High and HEVC Main/Main10 IPPP encoding, CBR / VBR / ConstantQP rate control,
+//  dynamic bitrate reconfiguration, and clean close.
 //
 #include "vcn/phx_vcn_enc_session.h"
 
@@ -470,11 +470,12 @@ public:
         endPkg(s);
     }
 
-    void emitCtxV4(uint64_t dpbVa, const EncodeMemoryPlan &plan, bool isH264) {
+    void emitCtxV4(uint64_t dpbVa, const EncodeMemoryPlan &plan, bool isH264, bool tenBit) {
         const size_t s = beginPkg(kCmdCtx);
         push(static_cast<uint32_t>(dpbVa >> 32));
         push(static_cast<uint32_t>(dpbVa & 0xFFFFFFFFu));
-        push(kRecSwizzle256BD);
+        // Mesa radv_enc_ctx: VCN4 Main10 reconstruction uses the 10-bit thin 8x8 1D swizzle.
+        push(tenBit ? kRecSwizzle10BitVcn4 : kRecSwizzle256BD);
         push(plan.dpbPitch);
         push(plan.dpbPitch);
         push(plan.dpbSlots);
@@ -542,24 +543,24 @@ public:
         endPkg(s);
     }
 
-    void emitInputFormatNv12() {
+    void emitInputFormat(bool tenBit) {
         const size_t s = beginPkg(kCmdInputFormat);
         push(kColorVolumeBt709);
         push(kColorSpaceYuv);
-        push(0u);
+        push(0u);  // input color range (ignored by VCN)
         push(kChromaSubsampling420);
         push(kChromaLocationInterstitial);
-        push(kColorBitDepth8);
-        push(kColorPackingNv12);
+        push(tenBit ? kColorBitDepth10 : kColorBitDepth8);
+        push(tenBit ? kColorPackingP010 : kColorPackingNv12);
         endPkg(s);
     }
 
-    void emitOutputFormatV4(bool fullRange) {
+    void emitOutputFormatV4(bool fullRange, bool tenBit) {
         const size_t s = beginPkg(kCmdOutputFormat);
         push(kColorVolumeBt709);
         push(fullRange ? kColorRangeFull : kColorRangeStudio);
         push(kChromaLocationInterstitial);
-        push(kColorBitDepth8);
+        push(tenBit ? kColorBitDepth10 : kColorBitDepth8);
         endPkg(s);
     }
 
@@ -577,26 +578,38 @@ private:
 bool planEncodeMemory(const EncodeConfig &cfg, EncodeMemoryPlan &plan) {
     if (cfg.codec != Codec::H264 && cfg.codec != Codec::Hevc)
         return false;
+    if (cfg.bitDepth != 8u && cfg.bitDepth != 10u)
+        return false;
+    if (cfg.bitDepth == 10u && cfg.codec != Codec::Hevc)
+        return false;  // VCN 4.0.2 hardware encode is 10-bit only for HEVC Main10
     if (cfg.width < kMinEncodeDim || cfg.height < kMinEncodeDim ||
         cfg.width > kMaxEncodeWidth || cfg.height > kMaxEncodeHeight ||
         (cfg.width & 1u) != 0 || (cfg.height & 1u) != 0)
         return false;
 
     const bool isHevc = (cfg.codec == Codec::Hevc);
+    const bool tenBit = (cfg.bitDepth == 10u);
     plan = {};
     plan.alignedWidth = alignUp(cfg.width, isHevc ? 64u : 16u);
     plan.alignedHeight = alignUp(cfg.height, 16u);
+    // VCN encode pitch is an element/sample pitch (Mesa radv_video_enc passes surf_pitch);
+    // P010 rows carry 16-bit samples so the byte stride is twice the element pitch.
     plan.inputPitch = alignUp(plan.alignedWidth, kEncAlignment);
-    plan.inputLumaSize = alignUp(plan.inputPitch * plan.alignedHeight, kEncAlignment);
-    plan.inputChromaSize = alignUp(plan.inputPitch * (plan.alignedHeight / 2u), kEncAlignment);
+    plan.inputRowBytes = plan.inputPitch * (tenBit ? 2u : 1u);
+    plan.inputLumaSize = alignUp(plan.inputRowBytes * plan.alignedHeight, kEncAlignment);
+    plan.inputChromaSize = alignUp(plan.inputRowBytes * (plan.alignedHeight / 2u), kEncAlignment);
 
-    // Match radv_video_enc.c dpb_image_sizes() verbatim.
+    // Match radv_video_enc.c dpb_image_sizes() verbatim, including the 10-bit x2 scaling.
     const uint32_t dpbAlignedW = alignUp(cfg.width, 64u);
     const uint32_t dpbAlignedH = alignUp(cfg.height, 64u);
     const uint32_t dpbH = std::max(256u, dpbAlignedH);
     plan.dpbPitch = alignUp(dpbAlignedW, kEncAlignment);
     plan.dpbLumaSize = alignUp(plan.dpbPitch * dpbH, kEncAlignment);
     plan.dpbChromaSize = alignUp(plan.dpbLumaSize / 2u, kEncAlignment);
+    if (tenBit) {
+        plan.dpbLumaSize *= 2u;
+        plan.dpbChromaSize *= 2u;
+    }
     plan.collocBytes = isHevc ? 0u : ((alignUp(dpbAlignedW / 16u, 64u) / 2u) * (dpbAlignedH / 16u));
     plan.dpbSlot0Offset = alignUp(plan.collocBytes, kEncAlignment);
     plan.dpbSlots = 2u;
@@ -797,6 +810,7 @@ int EncodeSession::open(Transport &transport, const EncodeConfig &config) {
     ParamSetConfig psc{};
     psc.width = cfg_.width;
     psc.height = cfg_.height;
+    psc.bitDepth = cfg_.bitDepth;
     psc.fpsNum = cfg_.fpsNum;
     psc.fpsDen = cfg_.fpsDen;
     psc.h264ProfileIdc = cfg_.h264ProfileIdc;
@@ -887,24 +901,68 @@ void EncodeSession::copyInputFrame(const EncodeFrameInput &in) {
         return;
     }
 
+    if (in.format == EncodePixelFormat::P010) {
+        // P010: 16-bit little-endian samples. Luma is width samples (width*2 bytes),
+        // chroma is width interleaved U/V samples (width*2 bytes) over height/2 rows.
+        const uint32_t lumaRowBytes = cfg_.width * 2u;
+        const uint32_t lumaAlignedRowBytes = plan_.inputRowBytes;
+        for (uint32_t y = 0; y < cfg_.height; ++y) {
+            const uint8_t *src = in.plane0 + static_cast<size_t>(y) * in.stride0;
+            uint8_t *dst = dstY + static_cast<size_t>(y) * lumaAlignedRowBytes;
+            memcpy(dst, src, lumaRowBytes);
+            for (uint32_t bx = lumaRowBytes; bx < lumaAlignedRowBytes; bx += 2u) {
+                dst[bx + 0u] = dst[lumaRowBytes - 2u];
+                dst[bx + 1u] = dst[lumaRowBytes - 1u];
+            }
+        }
+        for (uint32_t y = cfg_.height; y < plan_.alignedHeight; ++y) {
+            memcpy(dstY + static_cast<size_t>(y) * lumaAlignedRowBytes,
+                   dstY + static_cast<size_t>(cfg_.height - 1u) * lumaAlignedRowBytes,
+                   lumaAlignedRowBytes);
+        }
+
+        const uint32_t uvH = cfg_.height / 2u;
+        const uint32_t alignedUvH = plan_.alignedHeight / 2u;
+        for (uint32_t cy = 0; cy < uvH; ++cy) {
+            const uint8_t *src = in.plane1 + static_cast<size_t>(cy) * in.stride1;
+            uint8_t *dst = dstUV + static_cast<size_t>(cy) * lumaAlignedRowBytes;
+            memcpy(dst, src, lumaRowBytes);
+            for (uint32_t bx = lumaRowBytes; bx < lumaAlignedRowBytes; bx += 4u) {
+                // Replicate the last U/V sample pair (4 bytes) into the aligned right margin.
+                dst[bx + 0u] = dst[lumaRowBytes - 4u];
+                dst[bx + 1u] = dst[lumaRowBytes - 3u];
+                dst[bx + 2u] = dst[lumaRowBytes - 2u];
+                dst[bx + 3u] = dst[lumaRowBytes - 1u];
+            }
+        }
+        for (uint32_t cy = uvH; cy < alignedUvH; ++cy) {
+            memcpy(dstUV + static_cast<size_t>(cy) * lumaAlignedRowBytes,
+                   dstUV + static_cast<size_t>(uvH - 1u) * lumaAlignedRowBytes,
+                   lumaAlignedRowBytes);
+        }
+        return;
+    }
+
     // NV12 linear copy with right/bottom edge replication into the aligned margin.
+    const uint32_t rowBytes = plan_.inputRowBytes;
     for (uint32_t y = 0; y < cfg_.height; ++y) {
         const uint8_t *src = in.plane0 + static_cast<size_t>(y) * in.stride0;
-        uint8_t *dst = dstY + static_cast<size_t>(y) * plan_.inputPitch;
+        uint8_t *dst = dstY + static_cast<size_t>(y) * rowBytes;
         memcpy(dst, src, cfg_.width);
         if (plan_.alignedWidth > cfg_.width)
             memset(dst + cfg_.width, dst[cfg_.width - 1u], plan_.alignedWidth - cfg_.width);
     }
     for (uint32_t y = cfg_.height; y < plan_.alignedHeight; ++y) {
-        memcpy(dstY + static_cast<size_t>(y) * plan_.inputPitch,
-               dstY + static_cast<size_t>(cfg_.height - 1u) * plan_.inputPitch, plan_.alignedWidth);
+        memcpy(dstY + static_cast<size_t>(y) * rowBytes,
+               dstY + static_cast<size_t>(cfg_.height - 1u) * rowBytes,
+               plan_.alignedWidth);
     }
 
     const uint32_t uvH = cfg_.height / 2u;
     const uint32_t alignedUvH = plan_.alignedHeight / 2u;
     for (uint32_t cy = 0; cy < uvH; ++cy) {
         const uint8_t *src = in.plane1 + static_cast<size_t>(cy) * in.stride1;
-        uint8_t *dst = dstUV + static_cast<size_t>(cy) * plan_.inputPitch;
+        uint8_t *dst = dstUV + static_cast<size_t>(cy) * rowBytes;
         memcpy(dst, src, cfg_.width);
         for (uint32_t cx = cfg_.width; cx < plan_.alignedWidth; cx += 2u) {
             dst[cx + 0u] = dst[cfg_.width - 2u];
@@ -912,8 +970,8 @@ void EncodeSession::copyInputFrame(const EncodeFrameInput &in) {
         }
     }
     for (uint32_t cy = uvH; cy < alignedUvH; ++cy) {
-        memcpy(dstUV + static_cast<size_t>(cy) * plan_.inputPitch,
-               dstUV + static_cast<size_t>(uvH - 1u) * plan_.inputPitch, plan_.alignedWidth);
+        memcpy(dstUV + static_cast<size_t>(cy) * rowBytes,
+               dstUV + static_cast<size_t>(uvH - 1u) * rowBytes, plan_.alignedWidth);
     }
 }
 
@@ -931,8 +989,15 @@ int EncodeSession::encodeFrame(const EncodeFrameInput &in, EncodeFrameOutput &ou
     out = {};
     if (!open_ || faulted_ || !in.plane0)
         return -EINVAL;
-    if (in.format == EncodePixelFormat::Nv12 && !in.plane1)
-        return -EINVAL;
+    if (cfg_.bitDepth == 10u) {
+        if (in.format != EncodePixelFormat::P010 || !in.plane1)
+            return -EINVAL;
+    } else {
+        if (in.format == EncodePixelFormat::P010)
+            return -EINVAL;
+        if (in.format == EncodePixelFormat::Nv12 && !in.plane1)
+            return -EINVAL;
+    }
 
     copyInputFrame(in);
     transport_->flushCpuWrites(input_, 0, plan_.inputLumaSize + plan_.inputChromaSize);
@@ -991,13 +1056,14 @@ int EncodeSession::encodeFrame(const EncodeFrameInput &in, EncodeFrameOutput &ou
                          recIdx);
     }
 
-    ib.emitCtxV4(dpb_.va, plan_, cfg_.codec == Codec::H264);
+    const bool tenBit = (cfg_.bitDepth == 10u);
+    ib.emitCtxV4(dpb_.va, plan_, cfg_.codec == Codec::H264, tenBit);
     ib.emitBitstream(bitstream_.va, plan_.bitstreamBytes);
     ib.emitFeedback(feedback_.va);
     ib.emitIntraRefreshOff();
     ib.emitQpMapOff();
-    ib.emitInputFormatNv12();
-    ib.emitOutputFormatV4(cfg_.fullRange);
+    ib.emitInputFormat(tenBit);
+    ib.emitOutputFormatV4(cfg_.fullRange, tenBit);
     ib.emitOp(kOpEncode);
     ib.finishTask();
     ib.endSq();

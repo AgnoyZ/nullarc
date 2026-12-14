@@ -90,6 +90,10 @@ const char *codecName(Codec codec) {
         return "avc1";
     case Codec::Hvc1:
         return "hvc1";
+    case Codec::Vp9:
+        return "vp09";
+    case Codec::Av1:
+        return "av01";
     }
     return "unknown";
 }
@@ -106,6 +110,12 @@ const char *profileName(Profile profile) {
         return "hevc-main";
     case Profile::HevcMain10:
         return "hevc-main10";
+    case Profile::Vp9Profile0:
+        return "vp9-profile0";
+    case Profile::Vp9Profile2:
+        return "vp9-profile2";
+    case Profile::Av1Main:
+        return "av1-main";
     case Profile::Unsupported:
         return "unsupported";
     }
@@ -118,6 +128,14 @@ bool isH264Profile(Profile profile) {
 
 bool isHevcProfile(Profile profile) {
     return profile == Profile::HevcMain || profile == Profile::HevcMain10;
+}
+
+bool isVp9Profile(Profile profile) {
+    return profile == Profile::Vp9Profile0 || profile == Profile::Vp9Profile2;
+}
+
+bool isAv1Profile(Profile profile) {
+    return profile == Profile::Av1Main;
 }
 
 const char *pixelFormatName(PixelFormat format) {
@@ -163,6 +181,10 @@ bool FormatDescription::valid() const {
         return codec == Codec::Avc1;
     if (isHevcProfile(profile))
         return codec == Codec::Hvc1;
+    if (isVp9Profile(profile))
+        return codec == Codec::Vp9;
+    if (isAv1Profile(profile))
+        return codec == Codec::Av1;
     return false;
 }
 
@@ -171,7 +193,8 @@ int Registry::add(const DecoderRegistration &registration) {
         registration.maxBitDepth == 0 || registration.maxWidth == 0 || registration.maxHeight == 0 ||
         registration.rating < 0)
         return -EINVAL;
-    if (registration.codec != Codec::Avc1 && registration.codec != Codec::Hvc1)
+    if (registration.codec != Codec::Avc1 && registration.codec != Codec::Hvc1 &&
+        registration.codec != Codec::Vp9 && registration.codec != Codec::Av1)
         return -EINVAL;
     for (const DecoderRegistration &entry : entries_) {
         if (entry.codec == registration.codec &&
@@ -200,7 +223,7 @@ RouteResult Registry::route(const FormatDescription &format) const {
         if (format.codedWidth > entry.maxWidth || format.codedHeight > entry.maxHeight)
             continue;
         if (entry.outputFormat == PixelFormat::P010 &&
-            !(format.codec == Codec::Hvc1 && format.bitDepth >= 10))
+            (format.codec == Codec::Avc1 || format.bitDepth < 10))
             continue;
         if (entry.outputFormat == PixelFormat::Nv12 && format.bitDepth > 10)
             continue;
@@ -246,6 +269,14 @@ bool addVcnDecoderSet(Registry &registry, const BackendFactory &factory) {
            add("org.nullarc.vt.vcn.hevc", Codec::Hvc1, profileBit(Profile::HevcMain), 8, 8192, 8192,
                PixelFormat::Nv12) &&
            add("org.nullarc.vt.vcn.hevc.main10", Codec::Hvc1, profileBit(Profile::HevcMain10), 10,
+               8192, 8192, PixelFormat::P010) &&
+           add("org.nullarc.vt.vcn.vp9.profile0", Codec::Vp9, profileBit(Profile::Vp9Profile0), 8,
+               8192, 8192, PixelFormat::Nv12) &&
+           add("org.nullarc.vt.vcn.vp9.profile2", Codec::Vp9, profileBit(Profile::Vp9Profile2), 10,
+               8192, 8192, PixelFormat::P010) &&
+           add("org.nullarc.vt.vcn.av1.main8", Codec::Av1, profileBit(Profile::Av1Main), 8,
+               8192, 8192, PixelFormat::Nv12) &&
+           add("org.nullarc.vt.vcn.av1.main10", Codec::Av1, profileBit(Profile::Av1Main), 10,
                8192, 8192, PixelFormat::P010);
 }
 
@@ -254,7 +285,8 @@ bool computePixelBufferPlan(const FormatDescription &format, PixelFormat pixelFo
     planOut = PixelBufferPlan{};
     if (!format.valid())
         return false;
-    if (pixelFormat == PixelFormat::P010 && !(format.codec == Codec::Hvc1 && format.bitDepth >= 10))
+    if (pixelFormat == PixelFormat::P010 &&
+        (format.codec == Codec::Avc1 || format.bitDepth < 10))
         return false;
     if (pixelFormat == PixelFormat::Nv12 && format.bitDepth > 10)
         return false;
@@ -266,9 +298,13 @@ bool computePixelBufferPlan(const FormatDescription &format, PixelFormat pixelFo
     if (pitch == 0 || pitch > UINT32_MAX)
         return false;
 
-    // Existing decoders align the coded height to 32 for 8-bit and to 64 for 10-bit HEVC, whether
-    // the 10-bit picture is kept as P010 or dithered into NV12.
-    const uint32_t heightAlignment = (format.codec == Codec::Hvc1 && format.bitDepth == 10) ? 64u : 32u;
+    // Decoders align the coded height to 32 for H.264/8-bit HEVC and to 64 for 10-bit HEVC, VP9 and
+    // AV1 (Mesa ac_vcn_dec_dpb_alignment), whether 10-bit is kept as P010 or dithered into NV12.
+    const uint32_t heightAlignment =
+        ((format.codec == Codec::Hvc1 && format.bitDepth == 10) || format.codec == Codec::Vp9 ||
+         format.codec == Codec::Av1)
+            ? 64u
+            : 32u;
     uint64_t alignedHeight = 0;
     if (!alignUp64(format.codedHeight, heightAlignment, alignedHeight))
         return false;
@@ -408,6 +444,55 @@ bool fillPixelBufferPattern(std::vector<uint8_t> &storage, const PixelBufferPlan
     return true;
 }
 
+namespace {
+
+bool copyLinearPlanes(const uint8_t *luma, uint32_t lumaStride, uint32_t lumaRows,
+                      const uint8_t *chroma, uint32_t chromaStride, uint32_t chromaRows,
+                      const PixelBufferPlan &plan, const OutputSink &sink) {
+    if (!plan.valid() || !sink.valid() || !luma || !chroma)
+        return false;
+    if (lumaStride == 0 || chromaStride == 0)
+        return false;
+    const uint32_t lumaCopyRows = std::min({plan.alignedHeight, lumaRows,
+                                            static_cast<uint32_t>(sink.lumaRows)});
+    const uint32_t chromaCopyRows = std::min({plan.alignedHeight / 2u, chromaRows,
+                                              static_cast<uint32_t>(sink.chromaRows)});
+    const size_t lumaBytes = std::min({static_cast<size_t>(plan.lumaStride),
+                                       static_cast<size_t>(lumaStride), sink.lumaStride});
+    const size_t chromaBytes = std::min({static_cast<size_t>(plan.chromaStride),
+                                         static_cast<size_t>(chromaStride), sink.chromaStride});
+    if (lumaBytes == 0 || chromaBytes == 0)
+        return false;
+    for (uint32_t y = 0; y < lumaCopyRows; ++y) {
+        memcpy(sink.luma + static_cast<size_t>(y) * sink.lumaStride,
+               luma + static_cast<size_t>(y) * lumaStride, lumaBytes);
+    }
+    for (uint32_t y = 0; y < chromaCopyRows; ++y) {
+        memcpy(sink.chroma + static_cast<size_t>(y) * sink.chromaStride,
+               chroma + static_cast<size_t>(y) * chromaStride, chromaBytes);
+    }
+    return true;
+}
+
+} // namespace
+
+bool copyPlanesToOutputSink(const uint8_t *luma, uint32_t lumaStride, uint32_t lumaRows,
+                            const uint8_t *chroma, uint32_t chromaStride, uint32_t chromaRows,
+                            const PixelBufferPlan &plan, const OutputSink &sink) {
+    return copyLinearPlanes(luma, lumaStride, lumaRows, chroma, chromaStride, chromaRows, plan,
+                            sink);
+}
+
+bool copyStorageToOutputSink(const std::vector<uint8_t> &storage, const PixelBufferPlan &plan,
+                             const OutputSink &sink) {
+    if (!plan.valid() || !sink.valid() || storage.size() < plan.totalSize)
+        return false;
+    const uint8_t *luma = storage.data();
+    const uint8_t *chroma = storage.data() + plan.chromaOffset;
+    return copyLinearPlanes(luma, plan.lumaStride, plan.alignedHeight, chroma, plan.chromaStride,
+                            plan.alignedHeight / 2u, plan, sink);
+}
+
 Session::Session(const Registry &registry, uint32_t maxQueuedFrames)
     : registry_(registry), maxQueuedFrames_(maxQueuedFrames == 0 ? 1u : maxQueuedFrames) {}
 
@@ -482,6 +567,23 @@ int Session::decode(const uint8_t *data, size_t size, uint64_t pts, bool keyfram
 
 int Session::decodeAtGeneration(uint64_t generation, const uint8_t *data, size_t size, uint64_t pts,
                                 bool keyframe) {
+    return decodeInternal(generation, data, size, pts, keyframe, nullptr);
+}
+
+int Session::decodeTo(const uint8_t *data, size_t size, uint64_t pts, bool keyframe,
+                      const OutputSink &sink) {
+    return decodeToAtGeneration(generation_, data, size, pts, keyframe, sink);
+}
+
+int Session::decodeToAtGeneration(uint64_t generation, const uint8_t *data, size_t size,
+                                  uint64_t pts, bool keyframe, const OutputSink &sink) {
+    if (!sink.valid())
+        return -EINVAL;
+    return decodeInternal(generation, data, size, pts, keyframe, &sink);
+}
+
+int Session::decodeInternal(uint64_t generation, const uint8_t *data, size_t size, uint64_t pts,
+                            bool keyframe, const OutputSink *sink) {
     if (state_ != SessionState::Ready || !backend_) {
         fault_ = -EINVAL;
         return -EINVAL;
@@ -503,7 +605,8 @@ int Session::decodeAtGeneration(uint64_t generation, const uint8_t *data, size_t
     input.generation = generation;
 
     OutputFrame output{};
-    const int rc = backend_->decode(input, output);
+    const int rc = sink ? backend_->decodeTo(input, *sink, output)
+                        : backend_->decode(input, output);
     if (rc != 0)
         return fail(rc);
     ++submittedFrames_;

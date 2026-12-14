@@ -329,6 +329,7 @@ struct ParamSetConfig {
     uint32_t height = 0;
     uint32_t fpsNum = 30;
     uint32_t fpsDen = 1;
+    uint32_t bitDepth = 8u;          // HEVC Main (8) or Main10 (10)
     uint32_t h264ProfileIdc = 100u;  // 66 Baseline, 77 Main, 100 High
     uint32_t h264LevelIdc = 41u;     // 41 = 4.1, 51 = 5.1
     bool cabac = true;
@@ -484,12 +485,19 @@ inline std::vector<uint8_t> buildH264Pps(const ParamSetConfig &cfg) {
     return bw.finishNalu(hdr, 1);
 }
 
-inline void writeHevcProfileTierLevel(RbspBitWriter &bw, uint32_t levelIdc) {
+inline void writeHevcProfileTierLevel(RbspBitWriter &bw, uint32_t levelIdc,
+                                         uint32_t bitDepth = 8u) {
+    const bool main10 = (bitDepth == 10u);
+    const uint32_t profileIdc = main10 ? 2u : 1u;  // 2 = Main 10, 1 = Main
     bw.writeBits(0u, 2);  // general_profile_space
     bw.writeBit(0u);      // general_tier_flag (Main tier)
-    bw.writeBits(1u, 5);  // general_profile_idc = 1 (Main, 8-bit)
-    for (uint32_t i = 0; i < 32u; ++i)
-        bw.writeBit((i == 1u) ? 1u : 0u);  // general_profile_compatibility_flag[1] = 1
+    bw.writeBits(profileIdc, 5);
+    for (uint32_t i = 0; i < 32u; ++i) {
+        // Main10 signals Main10 compatibility (bit 2) and Main compatibility (bit 1);
+        // Main signals bit 1 only (matches radv/x265 Main + Main10 hvcC PTL flags).
+        const bool compat = (i == profileIdc) || (main10 && i == 1u);
+        bw.writeBit(compat ? 1u : 0u);
+    }
     bw.writeBit(1u);      // general_progressive_source_flag
     bw.writeBit(0u);      // general_interlaced_source_flag
     bw.writeBit(1u);      // general_non_packed_constraint_flag
@@ -512,7 +520,7 @@ inline std::vector<uint8_t> buildHevcVps(const ParamSetConfig &cfg) {
     bw.writeBits(0u, 3);    // vps_max_sub_layers_minus1 = 0
     bw.writeBit(1u);        // vps_temporal_id_nesting_flag
     bw.writeBits(0xFFFFu, 16);  // vps_reserved_0xffff_16bits
-    writeHevcProfileTierLevel(bw, levelIdc);
+    writeHevcProfileTierLevel(bw, levelIdc, cfg.bitDepth);
     bw.writeBit(0u);        // vps_sub_layer_ordering_info_present_flag
     bw.writeUe(1u);         // vps_max_dec_pic_buffering_minus1[0] = 1 (2 DPB pics)
     bw.writeUe(0u);         // vps_max_num_reorder_pics[0] = 0
@@ -543,7 +551,7 @@ inline std::vector<uint8_t> buildHevcSps(const ParamSetConfig &cfg) {
     bw.writeBits(0u, 4);    // sps_video_parameter_set_id
     bw.writeBits(0u, 3);    // sps_max_sub_layers_minus1 = 0
     bw.writeBit(1u);        // sps_temporal_id_nesting_flag
-    writeHevcProfileTierLevel(bw, levelIdc);
+    writeHevcProfileTierLevel(bw, levelIdc, cfg.bitDepth);
     bw.writeUe(0u);         // sps_seq_parameter_set_id
     bw.writeUe(1u);         // chroma_format_idc = 1 (4:2:0)
     bw.writeUe(alignedW);   // pic_width_in_luma_samples
@@ -557,8 +565,9 @@ inline std::vector<uint8_t> buildHevcSps(const ParamSetConfig &cfg) {
     } else {
         bw.writeBit(0u);
     }
-    bw.writeUe(0u);         // bit_depth_luma_minus8 = 0
-    bw.writeUe(0u);         // bit_depth_chroma_minus8 = 0
+    const uint32_t bitDepthMinus8 = (cfg.bitDepth == 10u) ? 2u : 0u;
+    bw.writeUe(bitDepthMinus8);  // bit_depth_luma_minus8 (0 = 8-bit, 2 = 10-bit)
+    bw.writeUe(bitDepthMinus8);  // bit_depth_chroma_minus8
     bw.writeUe(4u);         // log2_max_pic_order_cnt_lsb_minus4 = 4 (8-bit POC)
     bw.writeBit(0u);        // sps_sub_layer_ordering_info_present_flag
     bw.writeUe(1u);         // sps_max_dec_pic_buffering_minus1[0] = 1
