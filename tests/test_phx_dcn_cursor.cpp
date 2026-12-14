@@ -879,62 +879,24 @@ static void testTtuProgramAndRestoreOrder() {
     assert(ttuRegister(TtuReg::kHubpCntl) == kRegHubpCntl);
 }
 
-static void testCursorExpHelpers() {
-    // Dedicated 128 KiB VRAM cursor window must stay strictly clear of every firmware/ring/TMR range.
+static void testCursorVramBacking() {
+    // Dedicated 128 KiB VRAM cursor window must stay strictly clear of every firmware/ring/TMR
+    // range and disjoint from the scaled aperture slice.
     assert((kCursorVramOffset & 0xffffull) == 0ull);
     assert(phx::hidpi::apertureClear(kCursorVramOffset, kCursorTotalBytes));
+    assert(kCursorVramOffset + kCursorTotalBytes <= phx::hidpi::kScaledApertureOffset);
 
-    // Register offsets verified against dcn_3_1_4_offset.h (segment 2 = 0x34c0).
-    assert(kRegDcnExpansionMode == 0x03ae9u);
-    assert(kRegBlankOffset0 == 0x03b04u);
-    assert(kRegBlankOffset1 == 0x03b05u);
-    assert(kRegDstDimensions == 0x03b06u);
-    assert(kRegDstAfterScaler == 0x03b07u);
-    assert(kRegNomParams0 == 0x03b12u);
-    assert(kRegNomParams1 == 0x03b13u);
-    assert(kRegPerLineDelivPre == 0x03b1au);
-    assert(kRegPerLineDeliv == 0x03b1bu);
-    assert(kRegRefFreqToPixFreq == 0x03b1du);
-    assert(kRegCnvcFormatControl == 0x04190u);
-
-    // Native 24 MHz and 12 MHz DML DLG plans match phx_hidpi_dml_panel.h.
-    const NativeDlgValues d24 = nativeDlgValuesForRefClk(24000u);
-    assert(d24.val[0] == ((91u << 16) | 4u));
-    assert(d24.val[1] == 6768u);
-    assert(d24.val[2] == 30224u);
-    assert(d24.val[3] == 9u);
-    assert(d24.val[4] == 512u);
-    assert(d24.val[5] == 7556u);
-    assert(d24.val[6] == 111u && d24.val[7] == 111u);
-    assert(d24.val[8] == 22757u);
-    assert(d24.val[9] == 0x56u);
-
-    const NativeDlgValues d12 = nativeDlgValuesForRefClk(12000u);
-    assert(d12.val[2] == 15112u && d12.val[8] == 11378u && d12.val[9] == 0x56u);
-
-    // encodeCursorControlEx toggles REQ_MODE cleanly while keeping other fields intact.
-    const uint32_t req1 = encodeCursorControlEx(0x01000000u, true, kCursorModeColorUnPreMultAlpha,
-                                                kCursorPitch64, kCursorLpc8, true);
-    const uint32_t req0 = encodeCursorControlEx(0x01000000u, true, kCursorModeColorUnPreMultAlpha,
-                                                kCursorPitch64, kCursorLpc8, false);
-    assert(req1 == 0x03000305u);
-    assert(req0 == 0x03000301u);
-    assert(cursorReqModeForExp(0u) == true);
-    assert(cursorReqModeForExp(kExpReqMode0AndPwrDis) == false);
-    assert(cursorColorModeForExp(0u) == kCursorModeColorUnPreMultAlpha);
-    assert(cursorColorModeForExp(kExpPreMultAlpha) == kCursorModeColorPreMultAlpha);
-
-    // Address routing for every experiment bit.
     constexpr uint64_t kHome = 0x8000000000ull;
-    assert(cursorAddressForExp(0u, 1u, 0u, kHome, true) == cursorVaForSlot(1u, 0u));
-    assert(cursorAddressForExp(kExpAddrPrimaryVa, 1u, 0u, kHome, true) == phx::dcnzc::slotVa(1u));
-    assert(cursorAddressForExp(kExpAddrVramHome, 1u, 0u, kHome, true) == kHome);
-    assert(cursorAddressForExp(kExpVramCursorBuf, 1u, 0u, kHome, true) == kHome + kCursorVramOffset);
-    assert(cursorAddressForExp(kExpVramCursorBuf, 1u, 1u, kHome, true) ==
-           kHome + kCursorVramOffset + kCursorSlotBytes);
-    // Fail closed back to slotVa when VRAM is unavailable.
-    assert(cursorAddressForExp(kExpVramCursorBuf, 1u, 0u, kHome, false) == cursorVaForSlot(1u, 0u));
-    assert(cursorAddressForExp(kExpVramCursorBuf, 1u, 0u, 0ull, true) == cursorVaForSlot(1u, 0u));
+    // When VRAM backing is available, both buffers resolve inside DCN_VM_FB_LOCATION regardless of
+    // which zero-copy VMID slot owns the primary plane.
+    assert(cursorSurfaceAddress(0u, 0u, kHome, true) == kHome + kCursorVramOffset);
+    assert(cursorSurfaceAddress(1u, 0u, kHome, true) == kHome + kCursorVramOffset);
+    assert(cursorSurfaceAddress(2u, 1u, kHome, true) == kHome + kCursorVramOffset + kCursorSlotBytes);
+    assert(cursorSurfaceAddress(3u, 2u, kHome, true) == kHome + kCursorVramOffset);
+
+    // Fail closed back to slotVa when VRAM mapping or home MC address is unavailable.
+    assert(cursorSurfaceAddress(1u, 0u, kHome, false) == cursorVaForSlot(1u, 0u));
+    assert(cursorSurfaceAddress(1u, 1u, 0ull, true) == cursorVaForSlot(1u, 1u));
 }
 
 int main() {
@@ -959,6 +921,6 @@ int main() {
     testTtuPlanScaledHiDpi();
     testTtuPlanFailClosed();
     testTtuProgramAndRestoreOrder();
-    testCursorExpHelpers();
+    testCursorVramBacking();
     return 0;
 }
