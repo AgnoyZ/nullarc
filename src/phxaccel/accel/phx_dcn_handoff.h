@@ -59,8 +59,11 @@ inline LayoutKind classifyLayout(uint32_t width, uint32_t height, uint32_t pitch
         return LayoutKind::Native;
     if (width == fbWidth && height == fbHeight && pitchBytes == fbPitchBytes && pixelFormat == kPixelFormatL10r)
         return LayoutKind::Native;
-    if (scaledPlanVerified && pixelFormat == kPixelFormatBgra && width == kHidpiBackingW &&
-        height == kHidpiBackingH && pitchBytes == kHidpiPitchBytes)
+    // Item #47: the same 2880x1800 backing may be packed BGRA (8-bit) or l10r (ARGB2101010).
+    // Both are 32 bpp and have the same pitch, so the generated DML plan is identical; the
+    // scanout transaction maps the fourcc through dcnPixelFormatFor().
+    if (scaledPlanVerified && (pixelFormat == kPixelFormatBgra || pixelFormat == kPixelFormatL10r) &&
+        width == kHidpiBackingW && height == kHidpiBackingH && pitchBytes == kHidpiPitchBytes)
         return LayoutKind::ScaledExact;
     return LayoutKind::None;
 }
@@ -69,8 +72,21 @@ inline LayoutKind classifyLayout(uint32_t width, uint32_t height, uint32_t pitch
 // path uses this to NAME a scaled desktop it must hand to #29 (rather than reporting it as a geometry mismatch and
 // letting it reach a CPU scale); it never admits it.
 inline bool isScaledHidpiBacking(uint32_t width, uint32_t height, uint32_t pitchBytes, uint32_t pixelFormat) {
-    return pixelFormat == kPixelFormatBgra && width == kHidpiBackingW && height == kHidpiBackingH &&
-           pitchBytes == kHidpiPitchBytes;
+    return (pixelFormat == kPixelFormatBgra || pixelFormat == kPixelFormatL10r) &&
+           width == kHidpiBackingW && height == kHidpiBackingH && pitchBytes == kHidpiPitchBytes;
+}
+
+// A scaled HiDPI backing can never be CPU-copied onto the native raster: its geometry is
+// deliberately different (2880x1800 over 2560x1600), so the IOAccelerator copy fallback would
+// reject it as kIOReturnBadArgument (0xe00002c2) on every frame. When the display path declined
+// such a frame because the panel is asleep (`kDisabled`), that is a deliberate no-op -- the frame
+// is dark, not broken -- so the caller must treat it as handled and never run the copy fallback.
+// Any other status (a genuine scaled refusal while awake) is NOT folded in here: it must still
+// surface through the normal error path, so real bugs stay visible.
+inline bool scaledAsleepNoOp(int status, uint32_t width, uint32_t height, uint32_t pitchBytes,
+                             uint32_t pixelFormat) {
+    return status == static_cast<int>(kDisabled) &&
+           isScaledHidpiBacking(width, height, pitchBytes, pixelFormat);
 }
 
 inline uint32_t spanPages(uint64_t spanBytes) {
@@ -142,6 +158,14 @@ enum class HandoffRefusal : uint8_t {
 // observed (an exact ticket is retired iff seq <= retiredThrough and seq != 0); the fence only names versions whose
 // own ticket the scheduler reported Ok, so a named seq is retired -- this re-check makes that explicit and refuses
 // a caller that hands over an un-retired or foreign ticket.
+//
+// A backing with NO version at all (seq, watermark and expected seq all zero) is a SCAN-ONLY admission: the display
+// may scan the registry's pinned pages, but the frame carries no Presented evidence. That is the state the
+// registry's acquire already answers for an already-latched frame re-flipped by the compositor (or a surface with no
+// newer Composited version): the native path has always scanned such a frame, and the scaled path must too, or a
+// static desktop's repeated presents are refused while the pipe is healthy. It is NOT a version waver: every
+// layout/span/pin/backing check below still applies, and any nonzero version input keeps the strict retired-ticket
+// rule. A caller that names a seq the acquire could not confirm refuses as before.
 inline HandoffRefusal checkHandoff(const VerifiedBacking &b, uint64_t retiredThrough, uint32_t expectedBackingRef,
                                    uint64_t expectedSeq, uint32_t fbWidth, uint32_t fbHeight, uint32_t fbPitchBytes,
                                    bool scaledPlanVerified) {
@@ -153,7 +177,8 @@ inline HandoffRefusal checkHandoff(const VerifiedBacking &b, uint64_t retiredThr
     if (kind == LayoutKind::ScaledExact &&
         (b.width != kHidpiBackingW || b.height != kHidpiBackingH || b.pitch != kHidpiPitchBytes))
         return HandoffRefusal::Layout;
-    if (!b.seq || !retiredThrough || b.seq > retiredThrough) return HandoffRefusal::Version;
+    const bool scanOnly = b.seq == 0 && retiredThrough == 0 && expectedSeq == 0;
+    if (!scanOnly && (!b.seq || !retiredThrough || b.seq > retiredThrough)) return HandoffRefusal::Version;
     if (expectedBackingRef && b.backingRef != expectedBackingRef) return HandoffRefusal::Backing;
     if (expectedSeq && b.seq != expectedSeq) return HandoffRefusal::Version;
     if (!b.backingRef || !b.lease) return HandoffRefusal::Lease;

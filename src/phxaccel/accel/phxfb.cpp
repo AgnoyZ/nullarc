@@ -23,15 +23,21 @@
 #include <libkern/locks.h>
 #include <libkern/c++/OSData.h>
 #include <sys/sysctl.h>
+#include <sys/errno.h>
 #include "nvrm_vram_abi.h"
 #include "nvrm_gpuva_abi.h"
 #include "../PhxHardwarePolicy.hpp"
 #include "phx_panel_timing.h"
 #include "phx_dcn_zerocopy.h"
+#include "phxfb_10bit.h"
+#include "../../amd/phx_dcn314_deepcolor.h"
 #include "phx_dcn_handoff.h"   // the #30 -> #29 versioned handoff: layout admission, page table, release points
 #include "phx_dcn_cursor.h"
 #include "phx_dcn_home.h"   // read-only HOME evidence: epoch, outcome, VMID, address-match
 #include "phx_zc_obs.h"     // bounded, opt-in old-front replace/release observation (opaque ids only)
+#include "phx_hidpi_modes.h"
+#include "phx_hidpi_scanout.h"
+#include "phx_hidpi_present.h"
 
 void phxAgdcInstall();   // phxagdc.cpp: the AppleGraphicsDeviceControl that reports this panel (debug.phxagdc)
 void phxAgdcRemove();
@@ -39,11 +45,56 @@ void phxHoldInit(IOService *fb, unsigned bootHoldSec);   // phxagdc.cpp: debug.p
 
 #define PFBLOG(fmt, ...) IOLog("PhxFB: " fmt "\n", ##__VA_ARGS__)
 
+// Layer 3 quiesce barrier, implemented in nvrm-accel.cpp (same kext, separate translation unit).
+// They are no-ops until the asynchronous engine has been initialised by the first gated flip.
+extern "C" int  phxAccelIopAsyncDrainAll(void);
+extern "C" int  phxAccelIopAsyncActive(void);
+extern "C" int  phxAccelIopAsyncReady(void);
+extern "C" void phxAccelIopAsyncHoldAll(void);
+extern "C" void phxAccelIopAsyncResumeAll(void);
+extern "C" void phxAccelIopAsyncClearFaultLatch(void);
+
 static int gAlias = 1;
 SYSCTL_INT(_debug, OID_AUTO, phxfb_alias, CTLFLAG_RW | CTLFLAG_LOCKED, &gAlias, 0,
            "1 = frames are copied into the scan-out through its system-RAM address (the carve-out), 0 = through the GPU's BAR");
 int gPhxZeroCopy = 0;
+// Item #47: opt-in 30-bit SDR (ARGB2101010). DEFAULT OFF. With this 0 the framebuffer
+// advertises exactly the origin/main depth table and every present path keeps narrowing l10r,
+// so the proven 8-bit stack is unchanged. Turn it on with -phxfb10bit / phxfb10bit=1 or
+// debug.phxfb_10bit=1; it is additionally gated on the live DP stream already being 10bpc RGB.
+int gPhx10Bit = 0;
+// Where the current gate value came from (off / nvram / boot-arg / sysctl), published as
+// PhxFB10BitGateSource. Kept apart from gPhx10Bit so a reader can still tell boot precedence
+// from a runtime toggle.
+static int gPhx10BitSource = (int)phx::fb10::kGateOff;
+// Count of depth-table refresh notifications actually delivered to WindowServer/CoreDisplay.
+static uint32_t gPhx10BitNotifyCount = 0;
+static int phxfb_10bit_sysctl SYSCTL_HANDLER_ARGS;
+SYSCTL_PROC(_debug, OID_AUTO, phxfb_10bit, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0,
+            phxfb_10bit_sysctl, "I",
+            "1 = advertise the opt-in 30-bit (ARGB2101010) SDR depth when the live eDP stream is 10bpc; 0 = 8-bit only (default)");
+static int phxfb_10bit_notifies_sysctl SYSCTL_HANDLER_ARGS;
+SYSCTL_PROC(_debug, OID_AUTO, phxfb_10bit_notifies, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
+            phxfb_10bit_notifies_sysctl, "I",
+            "count of 10-bit depth-table refresh notifications delivered (read-only)");
+// Layer 3: the asynchronous zero-copy flip gate. DEFAULT OFF. The asynchronous path is used only
+// when this AND debug.nvaccel_iop_async AND debug.nvaccel_iop_flip AND debug.phxfb_zerocopy are 1;
+// with this 0 the framebuffer behaves exactly like the proven synchronous 658A4E03 build.
+int gPhxZcAsync = 0;
+static int phxfb_zc_async_sysctl SYSCTL_HANDLER_ARGS;
+SYSCTL_PROC(_debug, OID_AUTO, phxfb_zc_async, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            nullptr, 0, phxfb_zc_async_sysctl, "I",
+            "1 = run PhxAMDFB zero-copy flips on the asynchronous thread_call worker (also needs "
+            "debug.nvaccel_iop_async, debug.nvaccel_iop_flip and debug.phxfb_zerocopy); 0 = proven synchronous path (default)");
 static SInt64 gZcFlips, gZcFaults, gZcFallbacks, gZcReuses, gZcTlbFlushes, gZcPendingWaits;
+static SInt64 gZcNotReadyAperture, gZcNotReadyGeometry, gZcNotReadyPeer;
+static SInt64 gZcScaledWakeDeferred;
+static SInt64 gZcNotReadyFlipRead, gZcNotReadyPending, gZcNotReadyScaledHome;
+static SInt64 gZcHomePendingConfirmed, gZcHomePendingUnconfirmed;
+// F3 read-only probe: the geometry of the most recent zcFlip surface and how many flips arrived with a
+// surface size other than the panel raster. The latter is the direct evidence that WindowServer is
+// handing the pipe the HiDPI backing (2880x1800) rather than the downscaled endpoint (2560x1600).
+static SInt64 gZcLastW, gZcLastH, gZcLastPitch, gZcScaledAttempts;
 // The Presented handoff (build 36 v2): a frame is counted here only after its OWN HUBP latch was confirmed and
 // the PhxBringup fence accepted the exact (object, version, backing, head, latch token). The unconfirmed counter
 // is the fail-closed side: a programmed flip displaced before it latched, or a latch the service refused.
@@ -86,6 +137,26 @@ static SInt64 gZcScaledReleaseDeferred;
 // now and no lease is retained. Distinct from the deferred counter so an operator can tell a clean refusal from an
 // unproven one.
 static SInt64 gZcScaledReleaseUntouched;
+// #29 scaled handoff diagnostics. gZcLeaseLastErr says why zcAcquireBackingLocked refused
+// (0 ok, e.status, 100 call failed, 101 no lease, 102 no backingRef, 103 page-count mismatch,
+// 104 backingRef mismatch, 105 precondition). The page pair is the span this framebuffer asked
+// for vs the page count the registry answered; the scaled pair mirrors fHiDpi.last() after each
+// handoff. Read-only and opaque: no identity, lease or address is exposed.
+static int gZcLeaseLastErr = 0;
+static SInt64 gZcLeaseReqPages = 0, gZcLeaseAcqPages = 0;
+static SInt64 gZcScaledNoPresent = 0;
+// Scaled frames handed with NO pending composited version: the compositor re-presented the frame already on the
+// pipe (or the surface had no newer Composited version). The registry pin and every page are still verified; the
+// frame is scanned without Presented evidence, exactly as the native path scans the same kind of transaction.
+static SInt64 gZcScaledScanOnly = 0;
+static int gZcScaledLastAdm = 0, gZcScaledLastTx = 0;
+// First-failure snapshot for the scaled handoff. gZcScaledLastAdm/LastTx are refreshed on every
+// call, so the very next frame (often kAdmissionNoFrame while the producer catches up) would
+// overwrite the one transaction that actually refused. These four are written only for a real
+// transaction failure and preserve it until the next one; they never expose addresses.
+static int gZcScaledFailAdm = 0, gZcScaledFailTx = 0, gZcScaledFailStage = 0;
+static unsigned int gZcScaledFailDetail = 0;
+static int gZcScaledFailLogged = 0;
 // The scaled leases this framebuffer handed to #29, with the head each was pinned for. #29 never names a head;
 // this ring is how a release (HOME, or a newer frame's own confirmed latch) reaches the right one.
 static void zcScaledReleaseThunk(uint64_t lease);
@@ -114,6 +185,12 @@ int gPhxHwCursor = 0;
 static SInt64 gCurImages, gCurMoves, gCurErrors;
 class PhxAMDFB;
 static PhxAMDFB *gPhxFbInstance = nullptr;
+// #29's scaled entry is called from zcHandOffScaledLocked WITH fZcLock already held. There is
+// no extra entry lock: fZcLock is the one shared admission/teardown domain owned by this
+// object. The trampoline forwards to the member adapter without taking any lock.
+static PhxAMDFB *gHiDpiFb = nullptr;
+static bool phxHiDpiHandoff(const phx::dcnzc::VerifiedBacking *backing, const uint64_t *pageTable,
+                            uint32_t pageCount, uint32_t rasterW, uint32_t rasterH, bool planVerified);
 static int phxfb_zerocopy_sysctl SYSCTL_HANDLER_ARGS;
 static int phxfb_hwcursor_sysctl SYSCTL_HANDLER_ARGS;
 static int phxfb_zc_home_snapshot_sysctl SYSCTL_HANDLER_ARGS;
@@ -146,8 +223,21 @@ SYSCTL_PROC(_debug, OID_AUTO, phxfb_zerocopy, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG
             phxfb_zerocopy_sysctl, "I",
             "1 = allow opt-in DCN VMID flat-page-table scanout; 0 = immediate HOME return and CPU-copy fallback");
 SYSCTL_QUAD(_debug, OID_AUTO, phxfb_zc_flips, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcFlips, "DCN zero-copy scanout flips issued");
+SYSCTL_QUAD(_debug, OID_AUTO, phxfb_zc_last_w, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcLastW, "width of the most recent zero-copy flip surface");
+SYSCTL_QUAD(_debug, OID_AUTO, phxfb_zc_last_h, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcLastH, "height of the most recent zero-copy flip surface");
+SYSCTL_QUAD(_debug, OID_AUTO, phxfb_zc_last_pitch, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcLastPitch, "row bytes of the most recent zero-copy flip surface");
+SYSCTL_QUAD(_debug, OID_AUTO, phxfb_zc_scaled_attempts, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcScaledAttempts, "zero-copy flips whose surface width/height differed from the panel raster");
 SYSCTL_QUAD(_debug, OID_AUTO, phxfb_zc_faults, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcFaults, "DCN VM faults observed by zero-copy scanout");
 SYSCTL_QUAD(_debug, OID_AUTO, phxfb_zc_fallbacks, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcFallbacks, "zero-copy scanout requests refused");
+SYSCTL_QUAD(_debug, OID_AUTO, phxfb_zc_not_ready_aperture, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcNotReadyAperture, "native requests refused after aperture changed");
+SYSCTL_QUAD(_debug, OID_AUTO, phxfb_zc_not_ready_geometry, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcNotReadyGeometry, "native requests refused by HUBP geometry checks");
+SYSCTL_QUAD(_debug, OID_AUTO, phxfb_zc_scaled_wake_deferred, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcScaledWakeDeferred, "native wake frames skipped while an owned scaled front remains latched");
+SYSCTL_QUAD(_debug, OID_AUTO, phxfb_zc_not_ready_peer, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcNotReadyPeer, "native requests refused by HUBP peer checks");
+SYSCTL_QUAD(_debug, OID_AUTO, phxfb_zc_not_ready_flip_read, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcNotReadyFlipRead, "native requests refused after an invalid flip control read");
+SYSCTL_QUAD(_debug, OID_AUTO, phxfb_zc_not_ready_pending, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcNotReadyPending, "native requests refused after an unsuccessful current latch wait");
+SYSCTL_QUAD(_debug, OID_AUTO, phxfb_zc_not_ready_scaled_home, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcNotReadyScaledHome, "scaled requests refused when native HOME failed");
+SYSCTL_QUAD(_debug, OID_AUTO, phxfb_zc_home_pending_confirmed, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcHomePendingConfirmed, "pending native latches observed by the current latch wait during HOME");
+SYSCTL_QUAD(_debug, OID_AUTO, phxfb_zc_home_pending_unconfirmed, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcHomePendingUnconfirmed, "pending native frames displaced without latch evidence by confirmed HOME");
 SYSCTL_QUAD(_debug, OID_AUTO, phxfb_zc_reuses, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcReuses, "DCN zero-copy VMID slots safely recycled via MMHUB TLB flush");
 SYSCTL_QUAD(_debug, OID_AUTO, phxfb_zc_tlb_flushes, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcTlbFlushes, "MMHUB ENG16 TLB invalidations completed for DCN zero-copy");
 SYSCTL_QUAD(_debug, OID_AUTO, phxfb_zc_pending_waits, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcPendingWaits, "DCN zero-copy flips that waited for a prior flip to latch");
@@ -159,6 +249,31 @@ SYSCTL_QUAD(_debug, OID_AUTO, phxfb_zc_lease_acquired, CTLFLAG_RD | CTLFLAG_LOCK
 SYSCTL_QUAD(_debug, OID_AUTO, phxfb_zc_lease_refused, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcLeaseRefused, "DCN flips whose registry pin was refused (flip carries no Presented evidence)");
 SYSCTL_QUAD(_debug, OID_AUTO, phxfb_zc_page_mismatch, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcPageMismatch, "registry pages that differed from the display descriptor's (flip refused)");
 SYSCTL_QUAD(_debug, OID_AUTO, phxfb_zc_lease_released, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcLeaseReleased, "backing pins released after a confirmed latch or HOME");
+SYSCTL_INT(_debug, OID_AUTO, phxfb_zc_lease_last_err, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcLeaseLastErr, 0,
+           "last backing-lease refusal: 0 ok, e.status, 100 call failed, 101 no lease, 102 no backingRef, 103 page mismatch, 104 backingRef mismatch, 105 precondition");
+SYSCTL_QUAD(_debug, OID_AUTO, phxfb_zc_lease_req_pages, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcLeaseReqPages,
+            "scanout pages this framebuffer asked the registry to pin (last acquire)");
+SYSCTL_QUAD(_debug, OID_AUTO, phxfb_zc_lease_acq_pages, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcLeaseAcqPages,
+            "scanout pages the registry answered for the last acquire");
+SYSCTL_QUAD(_debug, OID_AUTO, phxfb_zc_scaled_no_present, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcScaledNoPresent,
+            "scaled frames refused because the transaction carried no Present (backingRef/seq) evidence");
+SYSCTL_QUAD(_debug, OID_AUTO, phxfb_zc_scaled_scan_only, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcScaledScanOnly,
+            "scaled frames handed with no pending composited version (repeat/already-presented frame; scanned without Presented evidence)");
+SYSCTL_INT(_debug, OID_AUTO, phxfb_zc_scaled_last_adm, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcScaledLastAdm, 0,
+           "last scaled handoff admission (phx::hidpi::present::Admission)");
+SYSCTL_INT(_debug, OID_AUTO, phxfb_zc_scaled_last_tx, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcScaledLastTx, 0,
+           "last scaled handoff transaction status (phx::hidpi::scanout::Tx)");
+// First-failure diagnostics: only a real transaction failure (not NoFrame/Off) writes these, so
+// the failing admission, Tx, stage and detail survive the retry that would otherwise overwrite
+// the Last* pair. failedStage is the stage recover() preserved before moving to home.
+SYSCTL_INT(_debug, OID_AUTO, phxfb_zc_scaled_fail_adm, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcScaledFailAdm, 0,
+           "first scaled handoff failure: admission code (phx::hidpi::present::Admission)");
+SYSCTL_INT(_debug, OID_AUTO, phxfb_zc_scaled_fail_tx, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcScaledFailTx, 0,
+           "first scaled handoff failure: transaction status (phx::hidpi::scanout::Tx)");
+SYSCTL_INT(_debug, OID_AUTO, phxfb_zc_scaled_fail_stage, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcScaledFailStage, 0,
+           "first scaled handoff failure: failed stage (failedStage, or stage when none was recorded)");
+SYSCTL_UINT(_debug, OID_AUTO, phxfb_zc_scaled_fail_detail, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcScaledFailDetail, 0,
+            "first scaled handoff failure: stage-specific detail (register words or sub-step)");
 // Opt-in old-front observation. RW 0/1 starts/stops a bounded window; the RO mirrors and the opaque dump are
 // read-only. The dump is struct phx::zcobs::Dump (40-byte header + 64*56-byte events, little-endian).
 SYSCTL_PROC(_debug, OID_AUTO, phxfb_zc_obs, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0,
@@ -222,10 +337,23 @@ static constexpr uint32_t kBlSeqs[] = { 0, 0x2f85 - 0x2f19 };
 static constexpr uint32_t kBlMax = 1024;   // the brightness parameter's range
 static IOService *phxBacklightCreate(PhxAMDFB *fb);
 
-static struct sysctl_oid *const kFbOids[] = { &sysctl__debug_phxfb_alias, &sysctl__debug_phxfb_zerocopy,
+static struct sysctl_oid *const kFbOids[] = { &sysctl__debug_phxfb_alias,
+                                              &sysctl__debug_phxfb_10bit,
+                                              &sysctl__debug_phxfb_10bit_notifies,
+                                              &sysctl__debug_phxfb_zerocopy,
+                                              &sysctl__debug_phxfb_zc_async,
                                               &sysctl__debug_phxfb_zc_flips, &sysctl__debug_phxfb_zc_faults,
                                               &sysctl__debug_phxfb_zc_fallbacks, &sysctl__debug_phxfb_zc_reuses,
                                               &sysctl__debug_phxfb_zc_tlb_flushes, &sysctl__debug_phxfb_zc_pending_waits,
+                                              &sysctl__debug_phxfb_zc_not_ready_aperture,
+                                              &sysctl__debug_phxfb_zc_not_ready_geometry,
+                                              &sysctl__debug_phxfb_zc_scaled_wake_deferred,
+                                              &sysctl__debug_phxfb_zc_not_ready_peer,
+                                              &sysctl__debug_phxfb_zc_not_ready_flip_read,
+                                              &sysctl__debug_phxfb_zc_not_ready_pending,
+                                              &sysctl__debug_phxfb_zc_not_ready_scaled_home,
+                                              &sysctl__debug_phxfb_zc_home_pending_confirmed,
+                                              &sysctl__debug_phxfb_zc_home_pending_unconfirmed,
                                               &sysctl__debug_phxfb_zc_presented,
                                               &sysctl__debug_phxfb_zc_present_unconfirmed,
                                               &sysctl__debug_phxfb_zc_present_refused,
@@ -234,6 +362,20 @@ static struct sysctl_oid *const kFbOids[] = { &sysctl__debug_phxfb_alias, &sysct
                                               &sysctl__debug_phxfb_zc_lease_refused,
                                               &sysctl__debug_phxfb_zc_page_mismatch,
                                               &sysctl__debug_phxfb_zc_lease_released,
+                                              &sysctl__debug_phxfb_zc_lease_last_err,
+                                              &sysctl__debug_phxfb_zc_lease_req_pages,
+                                              &sysctl__debug_phxfb_zc_lease_acq_pages,
+                                              &sysctl__debug_phxfb_zc_scaled_no_present,
+                                              &sysctl__debug_phxfb_zc_scaled_scan_only,
+                                              &sysctl__debug_phxfb_zc_scaled_last_adm,
+                                              &sysctl__debug_phxfb_zc_scaled_last_tx,
+                                              &sysctl__debug_phxfb_zc_scaled_fail_adm,
+                                              &sysctl__debug_phxfb_zc_scaled_fail_tx,
+                                              &sysctl__debug_phxfb_zc_scaled_fail_stage,
+                                              &sysctl__debug_phxfb_zc_scaled_fail_detail,
+                                              &sysctl__debug_phxfb_zc_last_w, &sysctl__debug_phxfb_zc_last_h,
+                                              &sysctl__debug_phxfb_zc_last_pitch,
+                                              &sysctl__debug_phxfb_zc_scaled_attempts,
                                               &sysctl__debug_phxfb_zc_obs,
                                               &sysctl__debug_phxfb_zc_obs_dump,
                                               &sysctl__debug_phxfb_zc_obs_session,
@@ -271,6 +413,13 @@ static bool gFbSysctl;
 // The class name carries "AMD": CoreDisplay tells the GPU vendor from the framebuffer's class name (Intel, AMD, NVDA,
 // AppleParavirt), and for any other name it turns IOPresentment off, which left the panel on the software compositor
 // with the Metal compositor up for the accelerator (GetGPUVendorForFramebufferService -> 1, 2026-10-20).
+// MMIO trampolines for the DCN transaction: it is IOKit-free, so the framebuffer supplies
+// the register access. A read or write outside the mapped window fails rather than faults.
+static bool dcnMmioRead(void *ctx, uint32_t reg, uint32_t &value);
+static bool dcnMmioWrite(void *ctx, uint32_t reg, uint32_t value);
+static void dcnDelayUs(void *, uint32_t us);
+static bool hiDpiTrialRequested();
+
 class PhxAMDFB : public IOFramebuffer {
     OSDeclareDefaultStructors(PhxAMDFB)
     IOPCIDevice *fPCI = nullptr;
@@ -297,6 +446,15 @@ class PhxAMDFB : public IOFramebuffer {
     bool fBeside = false;   // another framebuffer (the firmware's IONDRV one) already drives this GPU: not the console
     IOPhysicalAddress fBase = 0;
     uint32_t fWidth = 0, fHeight = 0, fRowBytes = 0;
+    // The BAR that holds the console pixels. A scaled backing is handed out as a disjoint slice
+    // high in this same BAR (phx_hidpi_modes.h), so its length is the hard bound on the aperture.
+    uint64_t fConsoleBarBytes = 0;
+    // The system aperture published to IOFramebuffer. Native/raster-bound modes keep offset 0 and
+    // the console span byte for byte; a scaled mode moves both getApertureRange and getVRAMRange
+    // to the disjoint slice so IOGraphicsFamily::doSetup() sees apertureVA - vramVA == 0.
+    uint64_t fApertureOffset = 0;
+    uint64_t fApertureBytes = 0;   // 0 until start() publishes the first span
+    bool fApertureScaled = false;
     struct ZcSlot {
         OSObject *surface = nullptr;
         IOMemoryDescriptor *memory = nullptr;
@@ -367,15 +525,59 @@ class PhxAMDFB : public IOFramebuffer {
     uint64_t fZcLatchToken = 0;
     IOBufferMemoryDescriptor *fCurBuf = nullptr;
     uint32_t *fCurKva = nullptr;
+    IOMemoryMap *fCurVramMap = nullptr;
+    volatile uint32_t *fCurVramKva = nullptr;
+    bool fCurVramReady = false;
     uint64_t fCurPtes[phx::dcncur::kCursorTotalPages]{};
     uint32_t *fCurScratch = nullptr;
     uint32_t fCurBufIdx = 0;
     uint32_t fCurWidth = 0, fCurHeight = 0;
     uint32_t fCurPitchPixels = 0, fCurHwPitch = 0, fCurLpc = 0;
+    // Read-only live diagnostics ("PhxFBHwCurDiag"). The image statistics are captured when a new
+    // cursor image is installed; the register fields are plain stores recorded by the programming
+    // path. The property is refreshed only from setCursorImage()/hwCursorGateSet(), never from
+    // setCursorState()'s move hot path.
+    phx::dcncur::CursorImageStats fCurDiagStats{};
+    bool fCurDiagValid = false;
+    uint32_t fCurDiagPitch = 0;
+    uint32_t fCurDiagPriorCnvc = 0;
+    uint32_t fCurDiagWroteCnvc = 0;
+    uint32_t fCurDiagWroteHubp = 0;
+    uint32_t fCurDiagPriorHubpCntl = 0;
+    uint32_t fCurDiagWroteHubpCntl = 0;
+    uint32_t fCurDiagCur0Ttu0 = 0;
+    uint32_t fCurDiagCur0Ttu1 = 0;
+    bool fCurDiagTtuRepair = false;
+    uint32_t fCurDiagSlot = 0;
+    uint32_t fCurDiagBuf = 0;
+    uint64_t fCurDiagVa = 0;
     int32_t fCurX = 0, fCurY = 0;
     bool fCurBufReady = false;
     bool fCurVisible = false, fCurHasImage = false, fCurHwEnabled = false, fCurTripped = false;
+    // HUBP cursor-requestor (TTU) repair state, under fZcLock. fCurTtuSaved keeps the first
+    // GOP/firmware values of the six deadline registers so every disable can restore them
+    // bit-for-bit; fCurTtuApplied means those values have been overwritten and still need
+    // restoring. See phx_dcn_cursor.h's TTU block for the full rationale.
+    phx::dcncur::TtuValues fCurTtuSaved{};
+    bool fCurTtuSavedValid = false;
+    bool fCurTtuApplied = false;
     bool fHiRes = false;
+    // HiDPI mode catalogue (default off). The scaled mode is registered only with a verified
+    // scaler path and a producer; the native and 2x modes are always published.
+    static constexpr bool kDcnScalerPathVerified = true;
+    phx::hidpi::scanout::Session fScanout;
+    phx::hidpi::present::Adapter fHiDpi;
+    IOBufferMemoryDescriptor *fHiDpiTable = nullptr;
+    bool fHiDpiTrial = false;
+    // Last PhxFBHiDpiResumePending value published to IORegistry. The property is a live view
+    // of fHiDpi.resumed(): that bit clears on the first admitted post-wake frame and on end(),
+    // not only on a power transition, so it is refreshed wherever it can change.
+    bool fHiDpiResumePub = false;
+    uint64_t fHiDpiWakeDeadline = 0;
+    phx::hidpi::PanelInfo fPanelInfo{};
+    phx::hidpi::Limits fModeLimits{};
+    phx::hidpi::ModeSet fModes{};
+    bool fModesReady = false, fPanelMeasured = false;
     static constexpr uint64_t kFrameNs = 16666667ull;   // 60 Hz, when the refresh cannot be measured
     uint64_t fFrameNs = kFrameNs;
     uint32_t fRefreshMilliHz = 60000, fHTotal = 0, fVTotal = 0;
@@ -383,6 +585,22 @@ class PhxAMDFB : public IOFramebuffer {
     bool fPanelTimingValid = false;
     uint16_t fPanelWidthMm = 0, fPanelHeightMm = 0;
     uintptr_t fGammaScale[3] = { 0x10000, 0x10000, 0x10000 };
+    // Item #47: the active IOFramebuffer depth index. 0 is the origin/main ARGB8888 path; 1 is
+    // the opt-in 30-bit ARGB2101010 mode. Guarded by fZcLock on writes, atomic on reads.
+    IOIndex fActiveDepth = phx::fb10::kDepth8;
+    phx::dc314::DeepColorState fTenBitSnap{};
+    bool fTenBitApplied = false;
+    uint32_t fTenBitRefusal = phx::dc314::kOk;
+    // Item #47 Stage 5A: the last DCN register snapshot, captured under fZcLock (start and every
+    // setDisplayMode) and published lock-free from publishTenBitState(). Keeping the values cached
+    // means the sysctl thread never touches MMIO to answer a telemetry read.
+    volatile uint32_t fDcnHubpFmt = 0, fDcnCnvcFmt = 0, fDcnFmtCtl = 0;
+    volatile uint32_t fDcnDpPixFmt = 0, fDcnDpMsa = 0, fDcnDpVidStream = 0, fDcnPixclkResync = 0;
+    volatile uint32_t fDcnDpLink = 0;   // DP0_DP_LINK_CNTL (all eight captured registers)
+    volatile bool fDcnSnapValid = false;
+    // Set once enableController-equivalent startup completed (start() published the mode); the
+    // refresh notification is only ever delivered for a started, not-stopping framebuffer.
+    volatile bool fStarted = false;
     static constexpr unsigned kBootHoldSec = 120;   // the boot daemon releases it sooner (debug.phxfb_hold=0)
     // The accelerator is NullMoth's, written against an NVIDIA RM: it backs each IOAccel surface with "VRAM" from the
     // framebuffer (nvAllocVram) and a GPU address from the RM (nvGpuVaAlloc/Map). On the 780M nothing on the GPU reads
@@ -524,6 +742,15 @@ class PhxAMDFB : public IOFramebuffer {
             zcWrite(phx::dcnzc::kRegHubpPrimLo, static_cast<uint32_t>(address));
         if (ok) curSyncInOtgLock(vmid);
         const bool unlocked = zcLockOtg(false);
+        if (fmtOk) {
+            // Keep the cached telemetry in step with what this flip actually programmed. Both
+            // registers were composed above (a no-op when the format already matched), so the
+            // cached values track the pipe even on a HOME return. The republish inside the
+            // helper happens only on a real format transition, never on a steady frame stream.
+            noteProgrammedSurfaceFormatLocked(
+                (surfCfg & ~phx::dcnzc::kFormatMask) | dcnFormat,
+                (cnvcFmt & ~phx::dcnzc::kFormatMask) | dcnFormat);
+        }
         return ok && unlocked;
     }
 
@@ -537,6 +764,7 @@ class PhxAMDFB : public IOFramebuffer {
 
     void curInitBuffer() {
         if (fCurBuf || !fMmio || fMmio->getLength() < phx::dcnzc::kMinMmioBytes) return;
+        fHiDpi.setCursorPtes(nullptr, 0, 0);   // until every PTE is resident
         IOBufferMemoryDescriptor *buffer = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
             kernel_task, kIODirectionInOut | kIOMemoryPhysicallyContiguous,
             phx::dcncur::kCursorTotalBytes, phx::dcnzc::kPhysPageMask);
@@ -582,12 +810,41 @@ class PhxAMDFB : public IOFramebuffer {
         curFlushSlot(0);
         curFlushSlot(1);
         fCurBufReady = true;
+        // Dedicated 128 KiB VRAM cursor backing inside BAR0 [0x0FC0000, 0x0FE0000), strictly
+        // verified clear of every firmware/ring/TMR/VCN/scaled window.
+        if (fBase && fConsoleBarBytes >= phx::dcncur::kCursorVramOffset + phx::dcncur::kCursorTotalBytes &&
+            phx::hidpi::apertureClear(phx::dcncur::kCursorVramOffset, phx::dcncur::kCursorTotalBytes)) {
+            if (IODeviceMemory *vm = IODeviceMemory::withRange(
+                    fBase + static_cast<IOPhysicalAddress>(phx::dcncur::kCursorVramOffset),
+                    static_cast<IOPhysicalLength>(phx::dcncur::kCursorTotalBytes))) {
+                IOMemoryMap *vmap = vm->map(kIOMapWriteCombineCache);
+                vm->release();
+                if (vmap && vmap->getVirtualAddress() &&
+                    vmap->getLength() >= phx::dcncur::kCursorTotalBytes) {
+                    fCurVramMap = vmap;
+                    fCurVramKva = reinterpret_cast<volatile uint32_t *>(vmap->getVirtualAddress());
+                    const uint64_t totalDwords = phx::dcncur::kCursorTotalBytes / sizeof(uint32_t);
+                    for (uint64_t i = 0; i < totalDwords; ++i) fCurVramKva[i] = 0u;
+                    __asm__ __volatile__("sfence" ::: "memory");
+                    fCurVramReady = true;
+                } else {
+                    OSSafeReleaseNULL(vmap);
+                }
+            }
+        }
+        // The scaled transaction maps these in every slot's flat table and extends the VM context
+        // over the whole table, so the cursor fetch is translated through the live HUBP VMID.
+        fHiDpi.setCursorPtes(fCurPtes, phx::dcncur::kCursorPageStart, phx::dcncur::kCursorTotalPages);
     }
 
     void curFreeBuffer() {
         fCurBufReady = false;
+        fCurVramReady = false;
         fCurHasImage = false;
         fCurHwEnabled = false;
+        fHiDpi.setCursorPtes(nullptr, 0, 0);
+        fCurVramKva = nullptr;
+        OSSafeReleaseNULL(fCurVramMap);
         if (fCurScratch) {
             IOFree(fCurScratch, phx::dcncur::kCursorSlotBytes);
             fCurScratch = nullptr;
@@ -603,6 +860,8 @@ class PhxAMDFB : public IOFramebuffer {
 
     void curWriteDisabledInLock() {
         using namespace phx::dcncur;
+        // Disable the cursor planes before anything else: the restore below removes the fetch
+        // deadline the enabled cursor depends on.
         const uint32_t ctl = zcRead(kRegCursorControl);
         if (ctl != UINT32_MAX && (ctl & kCurCtlEnable))
             (void)zcWrite(kRegCursorControl, ctl & ~kCurCtlEnable);
@@ -610,25 +869,282 @@ class PhxAMDFB : public IOFramebuffer {
         if (cnvc != UINT32_MAX && (cnvc & kCnvcCur0Enable))
             (void)zcWrite(kRegCnvcCur0Control, cnvc & ~kCnvcCur0Enable);
         fCurHwEnabled = false;
+        // Reverse-order atomic restore of the GOP/firmware deadline state. DCHUBP_CNTL goes back
+        // first (HUBP_TTU_DISABLE=1), then the deadlines and watermarks, so the inherited pipe is
+        // bit-for-bit what it was before the first repair. A failed write leaves fCurTtuApplied
+        // set so a later disable retries instead of pretending the baseline is back.
+        if (fCurTtuApplied && fCurTtuSavedValid) {
+            bool restored = true;
+            for (TtuReg reg : kTtuRestoreOrder)
+                restored = zcWrite(ttuRegister(reg), ttuValue(fCurTtuSaved, reg)) && restored;
+            if (restored) fCurTtuApplied = false;
+            else OSAddAtomic64(1, &gCurErrors);
+        }
+    }
+
+    // DCHUB reference clock (hubbub31_get_dchub_ref_freq): 24 MHz, or 12 MHz when the global timer
+    // runs with REFDIV 2. CURSOR0_DST_OFFSET is expressed in these cycles, so the hardcoded 100 MHz
+    // the first implementation passed was wrong for every mode.
+    uint32_t cursorRefClkKhz() const {
+        if (fMmio &&
+            fMmio->getLength() >= (phx::hidpi::scanout::kRegDchubbubGlobalTimerCntl + 1) * sizeof(uint32_t)) {
+            const volatile uint32_t *r = (const volatile uint32_t *)fMmio->getVirtualAddress();
+            return phx::hidpi::scanout::refKhzFromTimer(r[phx::hidpi::scanout::kRegDchubbubGlobalTimerCntl]);
+        }
+        return 24000u;
+    }
+
+    // The cursor lives in the mode's backing coordinate space; the display engine scans the fixed
+    // panel raster. In a scaled mode (e.g. 2880x1800 backing onto 2560x1600) those differ, and using
+    // the raster for both hid the cursor near the right/bottom edges and skipped the DST offset ratio.
+    phx::dcncur::CursorMapping cursorMapping() const {
+        const phx::hidpi::ModeEntry *e = fModes.count ? &fModes.mode[fModes.current] : nullptr;
+        phx::dcncur::CursorMapping m{};
+        m.backingWidth = e && e->backingW ? e->backingW : fWidth;
+        m.backingHeight = e && e->backingH ? e->backingH : fHeight;
+        m.rasterWidth = fWidth;
+        m.rasterHeight = fHeight;
+        m.refClkKhz = cursorRefClkKhz();
+        m.pixelClkKhz = fPanelTimingValid ? static_cast<uint32_t>(fPanelTiming.pixelClock / 1000ull) : 0u;
+        return m;
+    }
+
+    // #29's scaled HiDPI session owns scanout once its transaction has latched (the native HOME
+    // in zcHandOffScaledLocked clears fZcArmed). A bound, armed session whose active slot page
+    // table carries the cursor BO PTEs (installed by fillPageTable for every frame) is a valid
+    // cursor frame path. Suspended (display asleep) or non-scaled modes stay fail-closed.
+    bool scaledCursorActive() const {
+        return fHiDpiTrial && kDcnScalerPathVerified && fHiDpi.ready() &&
+            fHiDpi.boundLease() != 0 && fScanout.armed() && !fHiDpi.suspended() &&
+            !fDisplayAsleep && fModes.count && fModes.mode[fModes.current].scaled;
+    }
+
+    // The slot whose VA/VMID HUBP is scanning, and therefore the slot whose cursor-BO PTEs the
+    // cursor fetch will be translated through. -1 means neither path currently owns scanout.
+    int cursorActiveSlot() const {
+        const bool frontOk = fZcFrontSlot >= 0 &&
+            fZcFrontSlot < static_cast<int>(phx::dcnzc::kSlotCount);
+        switch (phx::dcncur::cursorFramePath(fZcArmed, frontOk, scaledCursorActive())) {
+        case phx::dcncur::CursorFramePath::kNative: return fZcFrontSlot;
+        case phx::dcncur::CursorFramePath::kScaled: return static_cast<int>(fScanout.snapshot().slot);
+        case phx::dcncur::CursorFramePath::kNone:
+        default: return -1;
+        }
+    }
+
+    phx::dcncur::CursorEligibility cursorEligibility(bool gate) const {
+        phx::dcncur::CursorEligibility e{};
+        e.gate = gate;
+        e.bufReady = fCurBufReady;
+        e.hasImage = fCurHasImage;
+        e.armed = fZcArmed;
+        e.frontSlotOk = fZcFrontSlot >= 0 && fZcFrontSlot < static_cast<int>(phx::dcnzc::kSlotCount);
+        e.scaledActive = scaledCursorActive();
+        e.powered = !fDisplayAsleep;
+        e.tripped = fCurTripped;
+        e.stopping = fStopping;
+        return e;
+    }
+
+    // Program the cached image/position under the caller's fZcLock, taking the OTG update lock for the
+    // register write window. Shared by the image/state updates and the runtime gate enable. The
+    // slot follows whichever frame path owns scanout (native front slot or the scaled session's
+    // live slot); no path means nothing to point the cursor at, so this is a no-op.
+    bool curProgramLocked() {
+        const int slot = cursorActiveSlot();
+        if (slot < 0) return false;
+        if (!zcLockOtg(true)) {
+            OSAddAtomic64(1, &gCurErrors);
+            return false;
+        }
+        curProgramActiveInLock(static_cast<uint32_t>(slot), fCurBufIdx);
+        const bool unlocked = zcLockOtg(false);
+        if (!unlocked) {
+            OSAddAtomic64(1, &gCurErrors);
+            curWriteDisabledInLock();
+        }
+        return unlocked && !fCurTripped;
+    }
+
+    // Installed in the scaled session. It runs with that session's OTG update lock held and HUBP
+    // either just moved to `slot` (>= 0) or about to leave our slots (< 0). The cursor BO is not
+    // mapped in the firmware VMID, so a leaving pipe must have the enable bits cleared first.
+    static bool curScaledProgramThunk(void *ctx, int32_t slot) {
+        PhxAMDFB *fb = static_cast<PhxAMDFB *>(ctx);
+        return fb ? fb->curScaledProgramInOtgLock(slot) : false;
+    }
+    bool curScaledProgramInOtgLock(int32_t slot) {
+        const bool gate = __atomic_load_n(&gPhxHwCursor, __ATOMIC_ACQUIRE);
+        if (slot < 0 || slot >= static_cast<int32_t>(phx::dcnzc::kSlotCount) ||
+            !gate || !fCurBufReady || !fCurHasImage || fCurTripped || fStopping || fDisplayAsleep) {
+            curWriteDisabledInLock();   // fail-closed: never leave an address this VMID cannot map
+            return false;
+        }
+        curProgramActiveInLock(static_cast<uint32_t>(slot), fCurBufIdx);
+        return fCurHwEnabled;
+    }
+
+    // A locked snapshot of the cursor diagnostics. The flip thread (zcFlipTo ->
+    // curProgramActiveInLock) and setCursorImage() both mutate the live fields under fZcLock, while
+    // publishCursorDiag() runs after the lock is released because setProperty() may allocate. Pass
+    // a copy so the publication can never race a writer or tear the 64-bit VA / mix a new image
+    // with old register values.
+    struct CursorDiagSnapshot {
+        bool valid = false;
+        uint32_t width = 0, height = 0, pitch = 0;
+        phx::dcncur::CursorImageStats stats{};
+        uint32_t slot = 0, buf = 0;
+        uint64_t va = 0;
+        uint32_t priorCnvc = 0, wroteCnvc = 0, wroteHubp = 0;
+        uint32_t priorHubpCntl = 0, wroteHubpCntl = 0;
+        uint32_t cur0Ttu0 = 0, cur0Ttu1 = 0;
+        bool vramReady = false;
+        bool ttuRepair = false;
+    };
+
+    // Caller must hold fZcLock.
+    CursorDiagSnapshot snapshotCursorDiagLocked() const {
+        CursorDiagSnapshot snap;
+        snap.valid = fCurDiagValid;
+        snap.width = fCurWidth;
+        snap.height = fCurHeight;
+        snap.pitch = fCurDiagPitch;
+        snap.stats = fCurDiagStats;
+        snap.slot = fCurDiagSlot;
+        snap.buf = fCurDiagBuf;
+        snap.va = fCurDiagVa;
+        snap.priorCnvc = fCurDiagPriorCnvc;
+        snap.wroteCnvc = fCurDiagWroteCnvc;
+        snap.wroteHubp = fCurDiagWroteHubp;
+        snap.priorHubpCntl = fCurDiagPriorHubpCntl;
+        snap.wroteHubpCntl = fCurDiagWroteHubpCntl;
+        snap.cur0Ttu0 = fCurDiagCur0Ttu0;
+        snap.cur0Ttu1 = fCurDiagCur0Ttu1;
+        snap.vramReady = fCurVramReady;
+        snap.ttuRepair = fCurDiagTtuRepair;
+        return snap;
+    }
+
+    // Republish the read-only cursor diagnostics from a locked snapshot. Cold paths only (a new
+    // image, a gate toggle): the move hot path records the register values, but never allocates an
+    // IORegistry property. Never reads the live members, so it is safe after the lock is dropped.
+    void publishCursorDiag(const CursorDiagSnapshot &snap) {
+        if (!snap.valid) return;
+        const phx::dcncur::CursorImageStats &s = snap.stats;
+        char diag[352];
+        snprintf(diag, sizeof diag,
+                 "w=%u h=%u pitch=%u c0=0x%08x mid=0x%08x last=0x%08x nz=%u a0=%u a255=%u "
+                 "amid=%u white=%u slot=%u buf=%u va=0x%llx priorCnvc=0x%08x wroteCnvc=0x%08x "
+                 "wroteHubp=0x%08x hubpCntl=0x%08x wroteHubpCntl=0x%08x "
+                 "cur0Ttu=0x%08x/0x%08x ttuRepair=%u vram=%u",
+                 snap.width, snap.height, snap.pitch, s.first, s.center, s.last, s.nonZero,
+                 s.alphaZero, s.alphaOpaque, s.alphaPartial, s.opaqueWhite,
+                 snap.slot, snap.buf, static_cast<unsigned long long>(snap.va),
+                 snap.priorCnvc, snap.wroteCnvc, snap.wroteHubp,
+                 snap.priorHubpCntl, snap.wroteHubpCntl, snap.cur0Ttu0, snap.cur0Ttu1,
+                 snap.ttuRepair ? 1u : 0u, snap.vramReady ? 1u : 0u);
+        setProperty("PhxFBHwCurDiag", diag);
     }
 
     void curProgramActiveInLock(uint32_t slotIndex, uint32_t bufIdx) {
         using namespace phx::dcncur;
-        const uint32_t pixelClkKhz = fPanelTimingValid ? static_cast<uint32_t>(fPanelTiming.pixelClock / 1000ull) : 0u;
         const PositionRegs pos = computeCursorPosition(
-            fCurX, fCurY, fCurVisible, fCurWidth, fCurHeight, fWidth, fHeight, 100000u, pixelClkKhz);
+            fCurX, fCurY, fCurVisible, fCurWidth, fCurHeight, cursorMapping());
         const uint32_t pwr = zcRead(kRegCursorMemPwrCtrl);
         if (pwr != UINT32_MAX && (pwr & kCurMemPwrForceMask))
             (void)zcWrite(kRegCursorMemPwrCtrl, pwr & ~kCurMemPwrForceMask);
-        const uint64_t va = cursorVaForSlot(slotIndex, bufIdx);
+        const bool vramAddrOk = fCurVramReady && fZcHomeAddr &&
+            phx::dcnzc::addressInFbAperture(fZcHomeAddr + kCursorVramOffset, kCursorTotalBytes, fZcAperture);
+        const uint64_t va = cursorSurfaceAddress(slotIndex, bufIdx, fZcHomeAddr, vramAddrOk);
         const uint32_t priorCtl = zcRead(kRegCursorControl);
         const uint32_t priorCnvc = zcRead(kRegCnvcCur0Control);
-        if (priorCtl == UINT32_MAX || priorCnvc == UINT32_MAX) {
+        const uint32_t priorHubpCntl = zcRead(kRegHubpCntl);
+        const uint32_t priorQosWm = zcRead(kRegTtuQosWm);
+        const uint32_t priorSurf0Ttu0 = zcRead(kRegSurf0TtuCntl0);
+        const uint32_t priorSurf0Ttu1 = zcRead(kRegSurf0TtuCntl1);
+        const uint32_t priorCur0Ttu0 = zcRead(kRegCur0TtuCntl0);
+        const uint32_t priorCur0Ttu1 = zcRead(kRegCur0TtuCntl1);
+        if (priorCtl == UINT32_MAX || priorCnvc == UINT32_MAX || priorHubpCntl == UINT32_MAX ||
+            priorQosWm == UINT32_MAX || priorSurf0Ttu0 == UINT32_MAX ||
+            priorSurf0Ttu1 == UINT32_MAX || priorCur0Ttu0 == UINT32_MAX ||
+            priorCur0Ttu1 == UINT32_MAX) {
             fCurTripped = true;
             OSAddAtomic64(1, &gCurErrors);
             curWriteDisabledInLock();
             return;
         }
+        fCurDiagPriorHubpCntl = priorHubpCntl;
+        // The cursor requestor's deadline setup is repaired exactly once, before the enable that
+        // needs it, and only when the inherited pipe lacks it. The saved originals are the GOP
+        // baseline curWriteDisabledInLock() restores on every later disable.
+        if (pos.visible && !fCurTtuApplied) {
+            const CursorMapping mapping = cursorMapping();
+            CursorTtuInputs ttuIn{};
+            ttuIn.priorHubpCntl = priorHubpCntl;
+            ttuIn.priorQosWm = priorQosWm;
+            ttuIn.priorSurf0Cntl0 = priorSurf0Ttu0;
+            ttuIn.priorSurf0Cntl1 = priorSurf0Ttu1;
+            ttuIn.priorCur0Cntl0 = priorCur0Ttu0;
+            ttuIn.priorCur0Cntl1 = priorCur0Ttu1;
+            ttuIn.refClkKhz = mapping.refClkKhz;
+            ttuIn.pixelClkKhz = mapping.pixelClkKhz;
+            ttuIn.backingWidth = mapping.backingWidth;
+            ttuIn.rasterWidth = mapping.rasterWidth;
+            ttuIn.htotal = fHTotal ? fHTotal : mapping.rasterWidth;
+            ttuIn.cursorWidth = fCurWidth;
+            const CursorTtuPlan ttu = computeCursorTtuPlan(ttuIn);
+            bool ttuOk = ttu.valid;
+            if (ttuOk && ttu.repairNeeded) {
+                if (!fCurTtuSavedValid) {
+                    fCurTtuSaved.hubpCntl = priorHubpCntl;
+                    fCurTtuSaved.qosWm = priorQosWm;
+                    fCurTtuSaved.surf0Cntl0 = priorSurf0Ttu0;
+                    fCurTtuSaved.surf0Cntl1 = priorSurf0Ttu1;
+                    fCurTtuSaved.cur0Cntl0 = priorCur0Ttu0;
+                    fCurTtuSaved.cur0Cntl1 = priorCur0Ttu1;
+                    fCurTtuSavedValid = true;
+                }
+                // Mark applied before the first write: if a later write fails, the trip path's
+                // curWriteDisabledInLock() still restores whatever was already overwritten.
+                fCurTtuApplied = true;
+                for (TtuReg reg : kTtuRepairProgramOrder) {
+                    if (reg == TtuReg::kQosWm && !ttu.writeQosWm) continue;
+                    if ((reg == TtuReg::kSurf0Cntl0 || reg == TtuReg::kSurf0Cntl1) &&
+                        !ttu.writeSurf0) continue;
+                    if (!zcWrite(ttuRegister(reg), ttuValue(ttu.values, reg))) {
+                        ttuOk = false;
+                        break;
+                    }
+                }
+            }
+            fCurDiagTtuRepair = ttu.valid && ttu.repairNeeded;
+            fCurDiagWroteHubpCntl =
+                ttuOk && ttu.repairNeeded ? ttu.values.hubpCntl : priorHubpCntl;
+            fCurDiagCur0Ttu0 = ttuOk && ttu.repairNeeded ? ttu.values.cur0Cntl0 : priorCur0Ttu0;
+            fCurDiagCur0Ttu1 = ttuOk && ttu.repairNeeded ? ttu.values.cur0Cntl1 : priorCur0Ttu1;
+            if (!ttuOk) {
+                fCurTripped = true;
+                OSAddAtomic64(1, &gCurErrors);
+                curWriteDisabledInLock();
+                return;
+            }
+        } else if (!pos.visible) {
+            fCurDiagTtuRepair = false;
+            fCurDiagWroteHubpCntl = priorHubpCntl;
+            fCurDiagCur0Ttu0 = priorCur0Ttu0;
+            fCurDiagCur0Ttu1 = priorCur0Ttu1;
+        }
+        const uint32_t wroteHubp = encodeCursorControl(
+            priorCtl, pos.visible, kCursorModeDefault, fCurHwPitch, fCurLpc);
+        const uint32_t wroteCnvc = encodeCnvcCursorControl(
+            priorCnvc, pos.visible, kCursorModeDefault);
+        // Record what this program actually composed (plain stores; published later from a cold path).
+        fCurDiagPriorCnvc = priorCnvc;
+        fCurDiagWroteCnvc = wroteCnvc;
+        fCurDiagWroteHubp = wroteHubp;
+        fCurDiagSlot = slotIndex;
+        fCurDiagBuf = bufIdx % kCursorBufferCount;
+        fCurDiagVa = va;
         bool ok = true;
         ok &= zcWrite(kRegCursorSurfAddrHi, static_cast<uint32_t>(va >> 32));
         ok &= zcWrite(kRegCursorSurfAddrLo, static_cast<uint32_t>(va));
@@ -639,10 +1155,8 @@ class PhxAMDFB : public IOFramebuffer {
             ok &= zcWrite(kRegCursorHotSpot, pos.hotSpotReg);
             ok &= zcWrite(kRegCursorDstOffset, pos.dstOffsetReg);
         }
-        ok &= zcWrite(kRegCursorControl, encodeCursorControl(
-            priorCtl, pos.visible, kCursorModeColorUnPreMultAlpha, fCurHwPitch, fCurLpc));
-        ok &= zcWrite(kRegCnvcCur0Control, encodeCnvcCursorControl(
-            priorCnvc, pos.visible, kCursorModeColorUnPreMultAlpha));
+        ok &= zcWrite(kRegCursorControl, wroteHubp);
+        ok &= zcWrite(kRegCnvcCur0Control, wroteCnvc);
         if (!ok) {
             fCurTripped = true;
             OSAddAtomic64(1, &gCurErrors);
@@ -668,7 +1182,7 @@ class PhxAMDFB : public IOFramebuffer {
             fCurHwEnabled = false;
             return;
         }
-        if (!fCurHwEnabled) {
+        if (!fCurHwEnabled && !fCurTtuApplied) {
             const uint32_t ctl = zcRead(phx::dcncur::kRegCursorControl);
             const uint32_t cnvc = zcRead(phx::dcncur::kRegCnvcCur0Control);
             if ((ctl == UINT32_MAX || !(ctl & phx::dcncur::kCurCtlEnable)) &&
@@ -681,6 +1195,17 @@ class PhxAMDFB : public IOFramebuffer {
         } else {
             curWriteDisabledInLock();
         }
+    }
+
+    // The caller owns fZcLock and must have cleared fCurHasImage if the image is going away.
+    void curDisableOwned() { curDisableLocked(); }
+
+    // A successful mode switch changes the backing/raster the cursor was positioned for. Stop the
+    // hardware cursor (keeping the cached image) so no pixel is placed with the old geometry; the
+    // cached image lets the next latch or the OS's next setCursorState restore it.
+    void curModeChangedLocked() {
+        fCurVisible = false;   // never re-show at a stale backing coordinate
+        curDisableLocked();
     }
 
     void curDisableImmediate() {
@@ -864,13 +1389,28 @@ class PhxAMDFB : public IOFramebuffer {
     // service answers is a COMPOSITED one, and the fence only reaches Composited after the producer's exact ticket
     // was armed (scheduler result Ok) and released through Ready, so `seq` here is already a retired ticket; the
     // handoff contract is told so explicitly below.
+    // `requireTicket` says whether the transaction MUST carry the exact composited version (`presentValid` plus the
+    // request's own backingRef). The native path always does. The scaled path may not: the compositor re-presents a
+    // frame it has already latched, and the registry answers that with no pending version (seq 0). Such a request
+    // is still pinned and verified against the live entry -- `request->surface` is the exact IOSurface object, the
+    // registry page list is compared with its descriptor page by page -- it just carries no Presented evidence.
     bool zcAcquireBackingLocked(const PhxZeroCopyFlipRequest *request, IOMemoryDescriptor *memory,
                                 uint32_t pageCount, uint32_t *backingRefOut, uint64_t *leaseOut,
-                                phx::dcnzc::VerifiedBacking *verifiedOut = nullptr) {
+                                phx::dcnzc::VerifiedBacking *verifiedOut = nullptr, bool requireTicket = true) {
         *backingRefOut = 0;
         *leaseOut = 0;
         if (verifiedOut) *verifiedOut = phx::dcnzc::VerifiedBacking{};
-        if (!request || !request->presentValid || !memory || !pageCount || !zcEnsurePhysBuf()) return false;
+        if (!request || (requireTicket && !request->presentValid) || !memory || !pageCount || !zcEnsurePhysBuf()) {
+            gZcLeaseLastErr = 105;
+            return false;
+        }
+        // The descriptor must cover the active plane span the caller will index. IOSurface pads its
+        // row count to 16 (1800 -> 1808 rows), so the descriptor may be LONGER than pitch*height,
+        // but never shorter: a short one would read past the last physical segment below.
+        if (memory->getLength() < static_cast<uint64_t>(request->pitch) * request->height) {
+            gZcLeaseLastErr = 105;
+            return false;
+        }
         phx::dcnzc::PhxSurfDcnAcquireEsc e{};
         e.version = phx::dcnzc::kPhxSurfDcnAcquireVersion;
         e.surfaceID = request->surfaceID;
@@ -883,11 +1423,35 @@ class PhxAMDFB : public IOFramebuffer {
         e.maxPages = phx::dcnzc::kMaxScanoutPages;
         e.identity = request->surface;
         e.pages = fZcPhysPages;
-        if (zcCallBringup(phx::dcnzc::kPhxSurfDcnAcquireFn, &e) != kIOReturnSuccess || e.status != 0u ||
-            !e.lease || !e.backingRef || e.pageCount != pageCount || e.backingRef != request->presentBackingRef) {
+        const IOReturn kr = zcCallBringup(phx::dcnzc::kPhxSurfDcnAcquireFn, &e);
+        gZcLeaseReqPages = static_cast<SInt64>(pageCount);
+        gZcLeaseAcqPages = static_cast<SInt64>(e.pageCount);
+        if (kr != kIOReturnSuccess || e.status != 0u) {
+            gZcLeaseLastErr = kr != kIOReturnSuccess ? 100 : static_cast<int>(e.status);
             OSAddAtomic64(1, &gZcLeaseRefused);
             return false;
         }
+        // From here the service handed back a live lease. Any post-acquire rejection must give
+        // that lease back: 16 unreturned leases exhaust PhxBringup's DcnLease slots and fail
+        // every subsequent acquire on every surface id, permanently. The page pin is only ever
+        // returned here before anything was programmed with it.
+        const auto refuseLease = [&](int why) {
+            gZcLeaseLastErr = why;
+            OSAddAtomic64(1, &gZcLeaseRefused);
+            if (e.lease) zcReleasePin(e.lease, request->head);
+            return false;
+        };
+        if (!e.lease) return refuseLease(101);
+        if (!e.backingRef) return refuseLease(102);
+        // macOS IOSurface rounds the backing's row count up to 16 (1800 -> 1808 rows =
+        // 20,828,160 B), so the registry's span can hold up to one padded row block more pages
+        // than the active plane span (5085 vs. 5063 here). Require only that the answered span
+        // COVERS the active pages and fits the scanout table: the page-by-page verification loop
+        // below still pins exactly pages 0..pageCount-1, and `verified.length` stays pitch*height,
+        // so checkHandoff/buildPageTable map only the 5063-page active plane.
+        if (e.pageCount < pageCount || e.pageCount > phx::dcnzc::kMaxScanoutPages) return refuseLease(103);
+        if (requireTicket && e.backingRef != request->presentBackingRef) return refuseLease(104);
+        gZcLeaseLastErr = 0;
         for (uint32_t page = 0; page < pageCount; page++) {
             IOByteCount segmentLength = 0;
             const uint64_t mdPhys = memory->getPhysicalSegment(static_cast<uint64_t>(page) * phx::dcnzc::kPageBytes,
@@ -938,8 +1502,41 @@ class PhxAMDFB : public IOFramebuffer {
         uint32_t presentRef = 0;
         uint64_t presentSeq = 0, lease = 0;
         VerifiedBacking verified{};
-        if (!zcTransactionPresent(request, &presentRef, &presentSeq) ||
-            !zcAcquireBackingLocked(request, memory, pageCount, &presentRef, &lease, &verified)) {
+        // A transaction that resolved no *pending* composited version is not a refusal. The compositor re-presents
+        // an already-latched frame (and a surface with no newer Composited version answers the same way); the native
+        // path has always scanned such a frame without Presented evidence, and the registry's acquire documents the
+        // same contract for the scaled path. Refusing here is what turned a static 0x100 desktop into a ~50%
+        // refusal stream (every other flip re-presented the frame that was already on the pipe) and drove the
+        // IOAccelerator copy fallback into 0xe00002c2 on a 2880x1800 surface the 2560x1600 raster cannot copy.
+        // The pin, the live-entry identity and every page are still verified below; only Presented evidence is absent.
+        const bool havePresent = zcTransactionPresent(request, &presentRef, &presentSeq);
+        // Scan-only is a STEADY-STATE re-present only: the scaled session is already bound and this transaction
+        // names the live backing again. The first frame of a mode still needs a completed composite (it is what
+        // puts the mode on the glass), so a ticket-less transaction before the session is bound stays a refusal.
+        const bool steadyState = fHiDpi.boundLease() != 0 && !fHiDpi.framePending();
+        if (!havePresent && !steadyState) {
+            OSAddAtomic64(1, &gZcScaledNoPresent);
+            OSAddAtomic64(1, &gZcScaledRefused);
+            request->status = kGeometryMismatch;
+            gZcLastStatus = request->status;
+            return kIOReturnUnsupported;
+        }
+        if (!havePresent) OSAddAtomic64(1, &gZcScaledScanOnly);
+        // #30 -> #29 HOME transition. The native transaction arms VMID0 scanning a slot VA
+        // (fZcArmed, HUBP_VMID 1..4, VMID1..4 contexts non-zero). #29's Session::execute
+        // preflight requires OTG/HUBP to be scanning the firmware surface in [fbBase, fbTop]
+        // with HUBP_VMID 0 and VMID1 context 0. Take #30 HOME first, and only after a
+        // transaction that names a live backing can justify it (a new composited version or
+        // a repeat present); the HOME also releases every older scaled lease, which is why it
+        // must run before zcAcquireBackingLocked pins the new one.
+        if (fZcArmed && zcHomeLocked(true, phx::dcnzc::kHomeReasonRefusal) != kIOReturnSuccess) {
+            OSAddAtomic64(1, &gZcNotReadyScaledHome);
+            OSAddAtomic64(1, &gZcScaledRefused);
+            request->status = kHwNotReady;
+            gZcLastStatus = request->status;
+            return kIOReturnUnsupported;
+        }
+        if (!zcAcquireBackingLocked(request, memory, pageCount, &presentRef, &lease, &verified, havePresent)) {
             OSAddAtomic64(1, &gZcScaledRefused);
             request->status = kGeometryMismatch;
             gZcLastStatus = request->status;
@@ -947,7 +1544,8 @@ class PhxAMDFB : public IOFramebuffer {
         }
         // The registry answered a composited version; the fence reaches Composited only after the producer's
         // ticket was armed with the scheduler's own Ok, so the ticket is retired. State it, and let the contract
-        // re-check every identity/span/version link before a page is read.
+        // re-check every identity/span/version link before a page is read. With no pending version the acquire
+        // answers seq 0, and checkHandoff admits it as scan-only: exact pages, no Presented evidence.
         const uint64_t retiredThrough = verified.seq;
         const HandoffRefusal refusal = checkHandoff(verified, retiredThrough, request->presentBackingRef,
                                                     request->presentSeq, fWidth, fHeight, fRowBytes, true);
@@ -1002,12 +1600,12 @@ class PhxAMDFB : public IOFramebuffer {
     // Confirm the pending frame's OWN latch and report it. The predicate is the shared pure helper: pending and
     // update-locked clear, programmed address == EARLIEST_INUSE, programmed VMID agrees. The address must also be
     // the exact address this driver programmed -- a later flip to another slot is NOT this frame's latch.
-    void zcConfirmPresentedLocked() {
+    void zcConfirmPresentedLocked(const phx::dcnzc::HomeReadback *waited = nullptr) {
         if (!fZcPending.valid) return;
-        const uint32_t flip = zcRead(phx::dcnzc::kRegHubpFlipCtl);
-        const uint32_t vmidReg = zcRead(phx::dcnzc::kRegHubpVmid0);
-        const uint64_t programmed = zcAddress(phx::dcnzc::kRegHubpPrimLo, phx::dcnzc::kRegHubpPrimHi);
-        const uint64_t earliest = zcAddress(phx::dcnzc::kRegHubpEarliestLo, phx::dcnzc::kRegHubpEarliestHi);
+        const uint32_t flip = waited ? waited->flip : zcRead(phx::dcnzc::kRegHubpFlipCtl);
+        const uint32_t vmidReg = waited ? waited->vmid : zcRead(phx::dcnzc::kRegHubpVmid0);
+        const uint64_t programmed = waited ? waited->programmed : zcAddress(phx::dcnzc::kRegHubpPrimLo, phx::dcnzc::kRegHubpPrimHi);
+        const uint64_t earliest = waited ? waited->earliest : zcAddress(phx::dcnzc::kRegHubpEarliestLo, phx::dcnzc::kRegHubpEarliestHi);
         if (programmed != fZcPending.address ||
             !phx::dcnzc::latchConfirmed(flip, vmidReg, programmed, earliest, fZcPending.vmid))
             return;
@@ -1298,10 +1896,9 @@ class PhxAMDFB : public IOFramebuffer {
             publish(readNow(), false, false, false, false, false);
             return kIOReturnSuccess;
         }
-        // The frame being replaced gets one last chance to be recognized as latched; if it never latched, its
-        // evidence is dropped BEFORE the HOME flip overwrites the registers. Nothing is reported on trust.
+        // Keep pending evidence through the current latch wait. Its successful readback may be
+        // the first proof that the pending frame reached the pipe.
         zcConfirmPresentedLocked();
-        zcDropPendingLocked();
         curDisableLocked();
         const uint32_t fault = zcRead(phx::dcnzc::kRegVmFaultStatus);
         if ((fault == UINT32_MAX || (fault & 0xffffu) != 0) && !fZcTripped) {
@@ -1321,6 +1918,10 @@ class PhxAMDFB : public IOFramebuffer {
                 publish(sample, false, false, false, false, false);
                 return kIOReturnBusy;
             }
+            if (fZcPending.valid) {
+                zcConfirmPresentedLocked(&sample);
+                if (!fZcPending.valid) OSAddAtomic64(1, &gZcHomePendingConfirmed);
+            }
             if (!zcFlipTo(0, fZcHomeAddr, homeFmt)) {
                 publish(sample, false, false, false, false, false);
                 return kIOReturnBusy;
@@ -1339,6 +1940,10 @@ class PhxAMDFB : public IOFramebuffer {
         // must not erase the latch proof, and no later ad hoc read can turn a
         // failed wait into a success.
         const phx::dcnzc::HomeReadback confirmed = sample;
+        if (fZcPending.valid) {
+            OSAddAtomic64(1, &gZcHomePendingUnconfirmed);
+            zcDropPendingLocked();
+        }
         fZcFrontSlot = -1;
         // HOME is latched: no slot frame is on the pipe any more, so every pin of ours can go. This is also what
         // the orphan list waited for; before this point a dropped frame's pages are never freed.
@@ -1388,21 +1993,223 @@ class PhxAMDFB : public IOFramebuffer {
         return result;
     }
 
-    // The one release channel #29 calls (installed as phx::dcnzc::scaledRelease at start). It names a lease, never a
-    // head; the ring records which head that lease was pinned for. A lease the ring does not hold was already
-    // retired (HOME or a newer latch), so this is a no-op rather than a second release.
+    // The one release channel used by #30's global thunk and #29's HOME hook. It names a
+    // lease, never a head; the ring records which head that lease was pinned for. A lease the
+    // ring does not hold was already retired, so this is a no-op rather than a second release.
     void zcReleaseScaledLease(uint64_t lease) {
         if (!lease || !fZcLock) return;
-        // The thunk is reachable from inside handoff(), where fZcLock is already held and IOLockLock is not
-        // recursive. A failed try-lock therefore leaves the lease in the ring (a later confirmed HOME releases it)
-        // instead of deadlocking or releasing under a pipe we cannot prove has moved on.
+        // The global thunk is reachable from inside handoff(), where fZcLock is already held and
+        // IOLockLock is not recursive. A failed try-lock therefore leaves the lease in the ring
+        // (a later confirmed HOME releases it) instead of deadlocking or releasing under a pipe we
+        // cannot prove has moved on. Callers already inside the domain use the explicit owned entry.
         if (!IOLockTryLock(fZcLock)) { OSAddAtomic64(1, &gZcScaledReleaseDeferred); return; }
-        uint32_t head = 0;
-        if (fZcScaledLeases.take(lease, &head)) zcReleasePin(lease, head);
+        zcReleaseScaledLeaseLocked(lease);
         IOLockUnlock(fZcLock);
     }
-
+    void zcReleaseScaledLeaseLocked(uint64_t lease) {
+        uint32_t head = 0;
+        if (fZcScaledLeases.take(lease, &head)) zcReleasePin(lease, head);
+    }
 public:
+    static uint64_t hiDpiClock(void *) { uint64_t ns=0; absolutetime_to_nanoseconds(mach_absolute_time(), &ns); return ns; }
+    bool hiDpiTableInit() {
+        if (fHiDpiTable) return true;
+        if (!kDcnScalerPathVerified && !fHiDpiTrial) return false;
+        const size_t bytes = phx::hidpi::scanout::kSlotCount * phx::hidpi::scanout::kPageTableBytes;
+        IOBufferMemoryDescriptor *b = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+            kIODirectionInOut | kIOMemoryPhysicallyContiguous, bytes, phx::hidpi::scanout::kPhysPageMask);
+        if (!b || b->prepare() != kIOReturnSuccess) { OSSafeReleaseNULL(b); return false; }
+        phx::hidpi::present::TableSetBuffer t;
+        t.tables = static_cast<uint64_t *>(b->getBytesNoCopy());
+        t.phys = b->getPhysicalSegment(0, nullptr, kIOMemoryMapperNone);
+        t.capacity = phx::hidpi::scanout::kMaxPages;
+        if (!t.tables || !phx::hidpi::scanout::validPhysPage(t.phys) ||
+            t.phys > phx::hidpi::scanout::kAddressLimit - bytes) { b->complete(); OSSafeReleaseNULL(b); return false; }
+        bzero(t.tables, bytes);
+        // The DCN/MMHUB walks this root through its own cache: write back every line and fence
+        // before any context can point at it, exactly as zcFlushTable does for #42's table.
+        for (size_t offset = 0; offset < bytes; offset += 64)
+            __asm__ __volatile__("clflush (%0)" ::
+                                 "r"(reinterpret_cast<uint8_t *>(t.tables) + offset) : "memory");
+        __asm__ __volatile__("mfence" ::: "memory");
+        fHiDpiTable = b;
+        fHiDpi.setTableSet(t);
+        return true;
+    }
+    void hiDpiTableFree() {
+        if (!fHiDpiTable) return;
+        fHiDpiTable->complete(); OSSafeReleaseNULL(fHiDpiTable);
+        fHiDpi.setTableSet(phx::hidpi::present::TableSetBuffer{});
+    }
+    static void hiDpiResult(phx::dcnzc::HandoffResult) { /* Adapter::handoff writes lastHandoffResult */ }
+    static void hiDpiRelease(void *ctx, uint64_t lease) {
+        PhxAMDFB *fb = static_cast<PhxAMDFB *>(ctx);
+        // Adapter::end() runs inside the producer's locked domain: release the confirmed
+        // pin through the explicit locked entry, never re-lock IOLock.
+        if (fb) fb->zcReleaseScaledLeaseLocked(lease);
+    }
+    // DPPCLK readback from the DCCG block. Session::execute refuses a scaled transaction unless
+    // the pipe's DPP clock is verified at the plan's rate; this is the only writer of
+    // fScanout.setDppClock. Read-only unless the live DTO divides the global DPPCLK below the
+    // plan while the global is already high enough, in which case only DPPCLK0_DTO_PARAM.PHASE
+    // is raised (never the SMU mailbox).
+    bool syncHardwareDppClock(bool allowDtoBump) {
+        if (!fMmio) return false;
+        const uint64_t last = static_cast<uint64_t>(phx::hidpi::scanout::kRegDppClkDtoCtrl) + 1u;
+        if (fMmio->getLength() < last * 4u) return false;
+        phx::hidpi::MmioOps ops{ dcnMmioRead, dcnMmioWrite, fMmio };
+        uint32_t planDppKhz = 0;
+        const uint32_t refKhz = fScanout.panel().refKhz;
+        if (!phx::hidpi::panelDmlGet(
+                phx::hidpi::scanout::panelPlan(phx::hidpi::scanout::kPlanScaled, refKhz),
+                "clk.dppclk_khz", &planDppKhz))
+            planDppKhz = 0;
+        const phx::hidpi::scanout::DccgReadback c =
+            phx::hidpi::scanout::readDccgClock(ops, planDppKhz, allowDtoBump);
+        fScanout.setDppClock(c.dppClock());
+        setProperty("PhxFBHwDispClkKhz", (unsigned long long)c.dispKhz, 32);
+        setProperty("PhxFBHwDppClkKhz", (unsigned long long)c.pipeDppKhz, 32);
+        setProperty("PhxFBDentistRaw", (unsigned long long)c.dentistRaw, 32);
+        setProperty("PhxFBDtoCtrlRaw", (unsigned long long)c.dtoCtrlRaw, 32);
+        setProperty("PhxFBDtoParamRaw", (unsigned long long)c.dtoParamRaw, 32);
+        return c.verified;
+    }
+    // Publish a real transaction failure (never NoFrame/Off; those are the ordinary
+    // retry-until-the-producer-catches-up states) so the one failure survives the retry that
+    // would overwrite Last*. Shared by the frame handoff AND the scaled-session teardown, so
+    // "restore to the firmware surface failed" is as diagnosable as an admission failure: the
+    // exact stage, the rollback sub-step, and the register/expected/got words.
+    void publishHiDpiFailure(const phx::hidpi::present::Outcome &o, const char *where) {
+        const int stage = (int)(o.tx.failedStage != phx::hidpi::scanout::kStageNone
+                                    ? o.tx.failedStage : o.tx.stage);
+        gZcScaledFailAdm = (int)o.admission;
+        gZcScaledFailTx = (int)o.tx.status;
+        gZcScaledFailStage = stage;
+        gZcScaledFailDetail = o.tx.failDetail;
+        setProperty("PhxFBHiDpiFailAdm", (unsigned long long)gZcScaledFailAdm, 32);
+        setProperty("PhxFBHiDpiFailTx", (unsigned long long)gZcScaledFailTx, 32);
+        setProperty("PhxFBHiDpiFailStage", (unsigned long long)gZcScaledFailStage, 32);
+        setProperty("PhxFBHiDpiFailDetail", (unsigned long long)gZcScaledFailDetail, 32);
+        setProperty("PhxFBHiDpiFailReg", (unsigned long long)o.tx.failReg, 32);
+        setProperty("PhxFBHiDpiFailExpected", (unsigned long long)o.tx.failExpected, 32);
+        setProperty("PhxFBHiDpiFailGot", (unsigned long long)o.tx.failGot, 32);
+        if (gZcScaledFailLogged < 8) {
+            ++gZcScaledFailLogged;
+            PFBLOG("%s fail #%d: adm=%d back=%d tx=%d stage=%d failedStage=%d detail=0x%x "
+                   "reg=0x%x expected=0x%x got=0x%x started=%d latched=%d home=%d rolled=%d "
+                   "ctx=%d regs=%d",
+                   where, gZcScaledFailLogged, (int)o.admission, (int)o.backingRefusal,
+                   (int)o.tx.status, (int)o.tx.stage, (int)o.tx.failedStage,
+                   o.tx.failDetail, o.tx.failReg, o.tx.failExpected, o.tx.failGot,
+                   (int)o.tx.started, (int)o.tx.surfaceLatched, (int)o.tx.homeConfirmed,
+                   (int)o.tx.rolledBack, (int)o.tx.contextReleased, (int)o.tx.registersRestored);
+            // A latch timeout used to report one opaque word (0x110000). Decode each tested
+            // field so the next one names exactly which word disagreed and whether the
+            // high address word carried the non-address [31:16] status bits.
+            if (o.tx.failedStage == phx::hidpi::scanout::kStageLatch) {
+                const uint32_t d = o.tx.failDetail;
+                PFBLOG("hidpi latch detail: flip=0x%x vmid=%u primLoOk=%d primHiOk=%d "
+                       "earLoOk=%d earHiOk=%d primHiUpper=%d earHiUpper=%d readFailed=%d",
+                       d & 0xffffu, (d >> 16) & 0xfu,
+                       (d & phx::hidpi::scanout::kLatchPrimLoMatch) ? 1 : 0,
+                       (d & phx::hidpi::scanout::kLatchPrimHiMatch) ? 1 : 0,
+                       (d & phx::hidpi::scanout::kLatchEarLoMatch) ? 1 : 0,
+                       (d & phx::hidpi::scanout::kLatchEarHiMatch) ? 1 : 0,
+                       (d & phx::hidpi::scanout::kLatchPrimHiUpper) ? 1 : 0,
+                       (d & phx::hidpi::scanout::kLatchEarHiUpper) ? 1 : 0,
+                       (d & phx::hidpi::scanout::kLatchReadFailed) ? 1 : 0);
+            }
+        }
+    }
+    bool hiDpiHandoff(const phx::dcnzc::VerifiedBacking *backing, const uint64_t *pageTable,
+                      uint32_t pageCount, uint32_t rasterW, uint32_t rasterH, bool planVerified) {
+        // The transaction's DPPCLK gate reads what this file last measured. Refresh it at the
+        // moment a frame is about to be admitted (first frame after a mode publish or wake).
+        if (fHiDpi.framePending() || fHiDpi.resumed()) (void)syncHardwareDppClock(true);
+        const bool ok = fHiDpi.handoff(backing, pageTable, pageCount, rasterW, rasterH, planVerified);
+        // The scaled transaction programmed HUBP/CNVC through the #29 scanout session (this
+        // file holds fZcLock here). Mirror the live format into the cached telemetry; the
+        // helper republishes only on an actual transition, so this costs two MMIO reads on the
+        // handoff and nothing on a steady scaled frame stream.
+        if (ok) {
+            const uint32_t surf = zcRead(phx::dcnzc::kRegHubpSurfaceConfig);
+            const uint32_t cnvc = zcRead(phx::dcnzc::kRegCnvcPixelFormat);
+            if (surf != UINT32_MAX && cnvc != UINT32_MAX)
+                noteProgrammedSurfaceFormatLocked(surf, cnvc);
+        }
+        const auto &o = fHiDpi.last();
+        // A successful admission is where fResumePending clears (the pipe has re-accepted the
+        // mode), so the published property must follow it back to false; otherwise a live
+        // "Yes" survives the whole session (the P0 Step 4 R3 residual).
+        publishHiDpiResume();
+        gZcScaledLastAdm = (int)o.admission;
+        gZcScaledLastTx = (int)o.tx.status;
+        // Only a real transaction failure is a first failure. kAdmissionNoFrame is the ordinary
+        // retry-until-the-producer-catches-up admission and kAdmissionOff is the trial being off;
+        // letting either overwrite the Fail* variables would hide the one frame that refused.
+        if (!ok && o.admission != phx::hidpi::present::kAdmissionNoFrame &&
+            o.admission != phx::hidpi::present::kAdmissionOff)
+            publishHiDpiFailure(o, "hidpi handoff");
+        setProperty("PhxFBHiDpiLastAdmission", (unsigned long long)(int)o.admission, 32);
+        setProperty("PhxFBHiDpiFramesLatched", (unsigned long long)(o.admission == phx::hidpi::present::kAdmissionOk), 32);
+        setProperty("PhxFBHiDpiLeasesHeld", (unsigned long long)fHiDpi.leasesHeld(), 32);
+        return ok;
+    }
+    // Publish the live resume-pending state. Cached so a steady frame stream costs one compare,
+    // never an IORegistry write; a value change (wake arms it, the first admitted frame or end()
+    // clears it) is written exactly once.
+    void publishHiDpiResume() {
+        const bool pending = fHiDpi.resumed();
+        if (pending == fHiDpiResumePub) return;
+        fHiDpiResumePub = pending;
+        setProperty("PhxFBHiDpiResumePending", pending ? kOSBooleanTrue : kOSBooleanFalse);
+    }
+    // Display power. A display-engine reset clears the VM context this kext programmed, so
+    // the next completed frame after wake must be re-admitted. No pin is returned on the
+    // power transition itself; the new latch is the only proof that it is safe.
+    void hiDpiPower(bool on) {
+        // A display-engine reset loses the DPP DTO and may re-clock the block: measure again on
+        // wake before the next frame's admission consults the DPPCLK gate.
+        if (on) (void)syncHardwareDppClock(true);
+        if (!fHiDpi.wired()) return;
+        if (on) {
+            const bool wasSuspended = fHiDpi.suspended();
+            fHiDpi.resume();
+            // The observed compositor wake settled in 0.5 s. Repeated power-on
+            // notifications must not extend the 750 ms window.
+            if (wasSuspended && fHiDpi.resumed())
+                clock_interval_to_deadline(750, kMillisecondScale, &fHiDpiWakeDeadline);
+            publishHiDpiResume();
+        } else {
+            fHiDpiWakeDeadline = 0;
+            fHiDpi.suspend();
+        }
+    }
+    // Called with fZcLock held (the shared domain). Closes admission and retires HOME while
+    // the same domain excludes a producer already inside zcHandOffScaledLocked.
+    void hiDpiQuiesceLocked() {
+        // Undo the gate that was set in start(), so a later sysctl disable cannot call back
+        // into an instance whose shared domain is already being torn down.
+        if (phx::dcnzc::scaledRelease == &zcScaledReleaseThunk) phx::dcnzc::scaledRelease = nullptr;
+        if (phx::dcnzc::scaledHandoff == phxHiDpiHandoff) phx::dcnzc::scaledHandoff = nullptr;
+        if (phx::dcnzc::scaledResult == &PhxAMDFB::hiDpiResult) phx::dcnzc::scaledResult = nullptr;
+        if (gHiDpiFb == this) gHiDpiFb = nullptr;
+        fScanout.setCursorProgram(nullptr, nullptr);
+        // The instance is going away: close the trial explicitly. end() no longer does it (a
+        // clean native return must keep the operator's opt-in armed for the next scaled switch).
+        fHiDpi.endTrial();
+        fHiDpi.setRelease(nullptr, nullptr);
+        if (fHiDpi.boundLease() || fScanout.armed()) {
+            fHiDpi.setRelease(&PhxAMDFB::hiDpiRelease, this);
+            const auto o = fHiDpi.end();
+            if (!o.modePublishable || fScanout.armed()) {
+                setProperty("PhxFBHiDpiQuiesceSafe", kOSBooleanFalse);
+                return;   // keep roots and #30's pin: HOME unproven
+            }
+        }
+        setProperty("PhxFBHiDpiQuiesceSafe", kOSBooleanTrue);
+        hiDpiTableFree();
+    }
     // Installed as phx::dcnzc::scaledRelease. A plain function pointer carries no instance, so the process-wide
     // framebuffer is the one that owns the ring; after stop() the pointer is cleared before the instance dies.
     void releaseScaledLease(uint64_t lease) { zcReleaseScaledLease(lease); }
@@ -1594,6 +2401,27 @@ private:
         return selected;
     }
 
+    // Called under fZcLock after validating the native request and VM fault state.
+    // A native-sized compositor wake frame cannot replace a live scaled front.
+    bool zcDeferNativeWakeLocked(const PhxZeroCopyFlipRequest &request, uint64_t bytes,
+                                 uint32_t refusalReg) {
+        using namespace phx::dcnzc;
+        if (refusalReg != kRegHubpViewportDim || request.head != 0 || !request.surfaceID ||
+            request.pixelFormat != kPixelFormatBgra || fZcArmed || !fHiDpi.resumed() ||
+            mach_absolute_time() >= fHiDpiWakeDeadline || !fModes.count ||
+            static_cast<IOMemoryDescriptor *>(request.memoryDescriptor)->getLength() < bytes)
+            return false;
+        const auto &bound = fHiDpi.boundMode();
+        const auto &current = fModes.mode[fModes.current];
+        uint32_t leaseHead = 0;
+        if (!current.scaled || bound.id != current.id ||
+            !fZcScaledLeases.find(fHiDpi.boundLease(), &leaseHead) || leaseHead != request.head)
+            return false;
+        const auto read = [this](uint32_t reg) { return zcRead(reg); };
+        return hubpGeometryReady(current.backingW, current.backingH, current.pitch, read) &&
+               zcHubpPeersIdle() && fScanout.frontStillLatched();
+    }
+
     IOReturn zcFlip(PhxZeroCopyFlipRequest *request) {
         if (!fZcLock) return kIOReturnNotReady;
         IOLockLock(fZcLock);
@@ -1627,6 +2455,12 @@ private:
             return result == kIOReturnSuccess ? kIOReturnNotOpen : result;
         }
         gZcLastFmt = request->pixelFormat;
+        // F3 probe only: record what the compositor actually handed over. This never feeds admission --
+        // validSurfaceRequest and the scaled hand-off below decide exactly as before.
+        if (request->width && request->height && request->pitch) {
+            gZcLastW = request->width; gZcLastH = request->height; gZcLastPitch = request->pitch;
+        }
+        if (request->width != fWidth || request->height != fHeight) OSAddAtomic64(1, &gZcScaledAttempts);
         request->status = phx::dcnzc::kBadArgs;
         uint64_t bytes = 0;
         uint32_t pageCount = 0;
@@ -1674,6 +2508,7 @@ private:
             return home == kIOReturnSuccess ? kIOReturnError : home;
         }
         if (fZcArmed && !zcApertureCurrent()) {
+            OSAddAtomic64(1, &gZcNotReadyAperture);
             request->status = phx::dcnzc::kHwNotReady;
             gZcLastStatus = request->status;
             IOReturn home = zcHomeLocked(true, phx::dcnzc::kHomeReasonRefusal);
@@ -1681,17 +2516,56 @@ private:
             OSAddAtomic64(1, &gZcFallbacks);
             return home == kIOReturnSuccess ? kIOReturnNotReady : home;
         }
-        if (!phx::dcnzc::hubpGeometryReady(fWidth, fHeight, fRowBytes,
-                [this](uint32_t reg) { return zcRead(reg); }, false, true) || !zcHubpPeersIdle()) {
+        // The predicate returns immediately on a failure. Remember its existing
+        // last read so the diagnostic cannot mistake a later read for the refusal.
+        uint32_t lastGeometryReg = 0, lastGeometryValue = 0;
+        const bool geometryReady = phx::dcnzc::hubpGeometryReady(fWidth, fHeight, fRowBytes,
+                [this, &lastGeometryReg, &lastGeometryValue](uint32_t reg) {
+                    lastGeometryReg = reg;
+                    lastGeometryValue = zcRead(reg);
+                    return lastGeometryValue;
+                }, false, true);
+        if (!geometryReady && zcDeferNativeWakeLocked(*request, bytes, lastGeometryReg)) {
+            request->status = phx::dcnzc::kScaledWakeDeferred;
+            gZcLastStatus = request->status;
+            OSAddAtomic64(1, &gZcScaledWakeDeferred);
+            IOLockUnlock(fZcLock);
+            return kIOReturnNotReady;
+        }
+        if (!geometryReady || !zcHubpPeersIdle()) {
+            const bool reportGeometry = !geometryReady && gZcNotReadyGeometry < 8;
+            const unsigned mode = fModes.count ? fModes.mode[fModes.current].id : 0u;
+            const bool resumePending = fHiDpi.resumed();
+            const bool scaledArmed = fScanout.armed();
+            const bool scaledPending = fHiDpi.framePending();
+            const bool scaledLease = fHiDpi.boundLease() != 0;
+            const unsigned width = request->width, height = request->height, pitch = request->pitch;
+            const unsigned rasterW = fWidth, rasterH = fHeight, rasterPitch = fRowBytes;
+            const unsigned format = request->pixelFormat;
+            const SInt64 refusal = gZcNotReadyGeometry + 1;
+            OSAddAtomic64(1, geometryReady ? &gZcNotReadyPeer : &gZcNotReadyGeometry);
             request->status = phx::dcnzc::kHwNotReady;
             gZcLastStatus = request->status;
             IOReturn home = zcHomeLocked(true, phx::dcnzc::kHomeReasonRefusal);
             IOLockUnlock(fZcLock);
             OSAddAtomic64(1, &gZcFallbacks);
+            if (reportGeometry) {
+                char key[40], record[208];
+                snprintf(key, sizeof key, "PhxFBHUBPGeometryRefusal%lld", (long long)refusal);
+                snprintf(record, sizeof record,
+                         "reg=0x%x got=0x%x mode=0x%x resume=%u armed=%u pending=%u lease=%u "
+                         "request=%ux%u/%u format=0x%x raster=%ux%u/%u",
+                         lastGeometryReg, lastGeometryValue, mode, (unsigned)resumePending,
+                         (unsigned)scaledArmed, (unsigned)scaledPending, (unsigned)scaledLease,
+                         width, height, pitch, format, rasterW, rasterH, rasterPitch);
+                setProperty(key, record);
+                PFBLOG("HUBP geometry refusal #%lld %s", (long long)refusal, record);
+            }
             return home == kIOReturnSuccess ? kIOReturnNotReady : home;
         }
         const uint32_t entryFlip = zcRead(phx::dcnzc::kRegHubpFlipCtl);
         if (entryFlip == UINT32_MAX) {
+            OSAddAtomic64(1, &gZcNotReadyFlipRead);
             request->status = phx::dcnzc::kHwNotReady;
             gZcLastStatus = request->status;
             IOReturn home = zcHomeLocked(true, phx::dcnzc::kHomeReasonRefusal);
@@ -1702,6 +2576,7 @@ private:
         if (entryFlip & phx::dcnzc::kFlipPending) {
             OSAddAtomic64(1, &gZcPendingWaits);
             if (!zcWaitCurrentLatched(25)) {
+                OSAddAtomic64(1, &gZcNotReadyPending);
                 zcDropPendingLocked();
                 request->status = phx::dcnzc::kHwNotReady;
                 gZcLastStatus = request->status;
@@ -2092,6 +2967,10 @@ public:
     // Display sleep is a display state, not a fault: a dark panel drops frames under its own counter instead of
     // reaching the latch-timeout or fallback totals. Set from both the display-power and system-power paths.
     bool fDisplayAsleep = false;
+    // Layer 3: one hold per power source, so duplicate or nested power transitions resume exactly
+    // the hold they took and never decrement another caller's quiesce.
+    bool fPowerStateAsyncHeld = false;
+    bool fAttrPowerAsyncHeld = false;
     // Display sleep left the backlight lit over a black or torn frame (2026-10-25). Besides brightness 0, a connection
     // powered down goes dark and gets its level back on power-up; a brightness set while dark waits.
     bool fBlDark = false;
@@ -2103,17 +2982,24 @@ public:
     void displayPower(bool on) {
         // The display state is recorded even when there is no backlight to drive: the frame path classifies a dark
         // panel under its own counter instead of reporting an unsupported frame or a latch timeout.
+        // Called with fZcLock held: use the already-owned cursor/HOME entries and never
+        // re-lock the non-recursive domain.
         fDisplayAsleep = !on;
         // Sleep and wake are both power transitions.  The exported disable
         // proof belongs to the gate-off period before this transition, and
         // Phase 3 verifies with the gate off, so revoke it unconditionally:
         // a proof that straddles sleep/wake (or a repeated/cancelled wake)
         // must never answer the copy window.  This touches only the proof;
-        // arming, leases and scanout are unchanged.
-        zcNotePowerTransition();
+        // arming, leases and scanout are unchanged.  The caller holds
+        // fZcLock, so use the already-owned invalidation entry.
+        zcNotePowerTransitionLocked();
         if (!on) {
-            curDisableImmediate();
-            (void)zcHome(true, phx::dcnzc::kHomeReasonSleep);
+            // Keep the converted image cached across the transition; only hide the cursor. Wake
+            // then reprograms from the same image instead of dropping it until WindowServer
+            // happens to resend one, and the OS's next setCursorState re-shows it.
+            fCurVisible = false;
+            curDisableOwned();
+            (void)zcHomeLocked(true, phx::dcnzc::kHomeReasonSleep);
         }
         if (!fBacklight || on != fBlDark) return;
         if (!on && !(backlightRead(&fBlSaved) && backlightWrite(0))) return;
@@ -2180,6 +3066,10 @@ public:
         const int64_t request = fZcHomeCoordinator.beginDisableRequest(gateWasOff);
         zcPublishHomeRequest(fZcHomeCoordinator.request());
         __atomic_store_n(&gPhxZeroCopy, 0, __ATOMIC_RELEASE);
+        // The #29 scaled session (a bound lease or a live scanout) does NOT arm #30's gate, so
+        // zcHomeLocked() alone would leave it scanning and holding its lease after an explicit
+        // disable. Take it HOME first: end() releases the lease only on a confirmed HOME.
+        if (fHiDpi.boundLease() || fScanout.armed()) (void)fHiDpi.end();
         const IOReturn result = zcHomeLocked(true, phx::dcnzc::kHomeReasonDisable, request);
         IOLockUnlock(fZcLock);
         return result;
@@ -2212,6 +3102,18 @@ public:
         IOLockUnlock(fZcLock);
     }
 
+    // Revoke the exported disable proof.  The caller holds fZcLock: the
+    // generation bump, the retained-HOME clear and its publication belong to
+    // the same critical section as the transition that follows them.  Taking
+    // the non-recursive domain again here would deadlock first-boot
+    // setPowerState(1) on every power entry that already owns it.
+    void zcInvalidateDisableProofLocked() {
+        fZcHomeCoordinator.invalidate();
+        fZcRetainedHomeAddr = 0;
+        fZcRetainedHomeFmt = 0;
+        zcPublishHomeRequest(fZcHomeCoordinator.request());
+    }
+
     void zcInvalidateDisableProof() {
         if (!fZcLock) {
             phx::dcnzc::HomeRequestSnapshot invalid{};
@@ -2221,10 +3123,7 @@ public:
             return;
         }
         IOLockLock(fZcLock);
-        fZcHomeCoordinator.invalidate();
-        fZcRetainedHomeAddr = 0;
-        fZcRetainedHomeFmt = 0;
-        zcPublishHomeRequest(fZcHomeCoordinator.request());
+        zcInvalidateDisableProofLocked();
         IOLockUnlock(fZcLock);
     }
 
@@ -2233,49 +3132,592 @@ public:
     // the gate off, so an old terminal result must not survive sleep/wake (or
     // a repeated/cancelled wake) through the copy window.  This advances the
     // gate-off generation and clears the retained HOME address, but leaves
-    // arming, leases and scanout untouched.
-    void zcNotePowerTransition() { zcInvalidateDisableProof(); }
+    // arming, leases and scanout untouched.  Callers (displayPower,
+    // setPowerState) already hold fZcLock, so this must not re-lock it.
+    void zcNotePowerTransitionLocked() { zcInvalidateDisableProofLocked(); }
 
     IOReturn zcDisableImmediate() { return zcDisableRequest(); }
-    void hwCursorDisableImmediate() { curDisableImmediate(); }
+    // Runtime gate (debug.phxfb_hwcursor). Off: clear the DCN enable bits but retain the cached image,
+    // so a subsequent enable restores the cursor immediately instead of waiting for WindowServer to
+    // resend it. On: reprogram now when the frame path can fetch the cursor; otherwise the next
+    // image/state update arms it. The caller has already stored the new gate value.
+    void hwCursorGateSet(bool enable) {
+        if (!fZcLock) return;
+        CursorDiagSnapshot snap;
+        IOLockLock(fZcLock);
+        switch (phx::dcncur::cursorToggleAction(enable, cursorEligibility(enable))) {
+        case phx::dcncur::CursorAction::kProgram: curProgramLocked(); break;
+        case phx::dcncur::CursorAction::kDisable: curDisableLocked(); break;
+        case phx::dcncur::CursorAction::kNone: break;
+        }
+        snap = snapshotCursorDiagLocked();
+        IOLockUnlock(fZcLock);
+        publishCursorDiag(snap);
+    }
     IOReturn enableController() override { return kIOReturnSuccess; }
     bool isConsoleDevice() override { return !fBeside; }
+    uint64_t rasterApertureBytes() const { return (uint64_t)fRowBytes * fHeight; }
+    uint64_t currentBackingBytes() const {
+        const phx::hidpi::ModeEntry *e = fModes.count ? &fModes.mode[fModes.current] : nullptr;
+        return e ? phx::hidpi::mulSat(e->pitch, e->backingH) : rasterApertureBytes();
+    }
+    bool scaledApertureArmed() const { return fHiDpiTrial && kDcnScalerPathVerified && fHiDpi.ready(); }
+    // Recompute the aperture for the mode on the head. Called under fZcLock on a modeset and at
+    // start(); the IOGraphics setup thread reads it through getApertureRange/getVRAMRange right
+    // after the mode change that produced it.
+    void updateAperture() {
+        const phx::hidpi::ApertureSpan s = phx::hidpi::apertureSpan(
+            rasterApertureBytes(), currentBackingBytes(), scaledApertureArmed(), fConsoleBarBytes);
+        const bool changed = s.offset != fApertureOffset || s.bytes != fApertureBytes ||
+                             s.scaled != fApertureScaled;
+        fApertureOffset = s.offset; fApertureBytes = s.bytes; fApertureScaled = s.scaled;
+        const phx::hidpi::ModeEntry *e = fModes.count ? &fModes.mode[fModes.current] : nullptr;
+        if (changed) {
+            PFBLOG("aperture: offset 0x%llx bytes %llu%s%s (mode 0x%x backing %ux%u raster %ux%u, BAR %llu)",
+                   (unsigned long long)fApertureOffset, (unsigned long long)fApertureBytes,
+                   fApertureScaled ? " scaled-slice" : "", s.refused ? " refused->raster" : "",
+                   e ? (unsigned)e->id : 0u, e ? e->backingW : 0u, e ? e->backingH : 0u,
+                   fWidth, fHeight, (unsigned long long)fConsoleBarBytes);
+        }
+        setProperty("PhxFBApertureOffset", (unsigned long long)fApertureOffset, 64);
+        setProperty("PhxFBApertureBytes", (unsigned long long)fApertureBytes, 64);
+        setProperty("PhxFBApertureScaled", (unsigned long long)(fApertureScaled ? 1u : 0u), 32);
+    }
     IODeviceMemory *getApertureRange(IOPixelAperture aperture) override {
         if (aperture != kIOFBSystemAperture) return nullptr;
-        return IODeviceMemory::withRange(fBase, (IOPhysicalLength)fRowBytes * fHeight);
+        const uint64_t bytes = fApertureBytes ? fApertureBytes : rasterApertureBytes();
+        const IOPhysicalAddress phys = fBase + (IOPhysicalAddress)fApertureOffset;
+        if (!bytes || phys < fBase) return nullptr;
+        return IODeviceMemory::withRange(phys, (IOPhysicalLength)bytes);
     }
     IODeviceMemory *getVRAMRange() override { return getApertureRange(kIOFBSystemAperture); }
-    const char *getPixelFormats() override { return IO32BitDirectPixels "\0"; }
-    IOItemCount getDisplayModeCount() override { return 1; }
-    IOReturn getDisplayModes(IODisplayModeID *modes) override { modes[0] = 1; return kIOReturnSuccess; }
+    const char *getPixelFormats() override {
+        // Gate off (or a stream that is not already 10bpc) is the exact origin/main answer.
+        return tenBitEligible() ? (IO32BitDirectPixels "\0" kIO30BitDirectPixels "\0")
+                                : (IO32BitDirectPixels "\0");
+    }
+    void publishCurrentMode() {
+        const phx::hidpi::ModeEntry *e = fModes.count ? &fModes.mode[fModes.current] : nullptr;
+        updateAperture();
+        // Layer 3: the bound WindowServer's next present may wait for an asynchronous flip. One
+        // refresh period and a quarter: a flip in flight lands at the next vblank, so a longer
+        // wait would only hold the compositor's thread (the frame is dropped instead). Republished
+        // from the measured mode so a 60 Hz fallback never inherits a 120 Hz bound.
+        {
+            const uint64_t frameUs = fFrameNs / 1000;
+            setProperty("NVRMFlipWaitUs", (unsigned long long)(frameUs + frameUs / 4), 64);
+        }
+        // The one scaled geometry the DCN transaction has a generated plan for. Only this mode may
+        // advertise its backing through AGDC; every other scaled candidate stays on the
+        // compositor path (PhxAGDC reads this property on each 0x921/0x711 query).
+        const bool verifiedScaled = e && e->scaled && scaledApertureArmed() &&
+            e->backingW == fModeLimits.provenScaledW && e->backingH == fModeLimits.provenScaledH;
+        setProperty("PhxFBModeScaledVerified", (unsigned long long)(verifiedScaled ? 1u : 0u), 32);
+        setProperty("PhxFBModeCurrent", (unsigned long long)(e ? (unsigned)e->id : 0u), 32);
+        setProperty("PhxFBModeBackingWidth", (unsigned long long)(e ? e->backingW : 0u), 32);
+        setProperty("PhxFBModeBackingHeight", (unsigned long long)(e ? e->backingH : 0u), 32);
+        setProperty("PhxFBModeRasterWidth", (unsigned long long)(e ? e->rasterW : 0u), 32);
+        setProperty("PhxFBModeRasterHeight", (unsigned long long)(e ? e->rasterH : 0u), 32);
+        setProperty("PhxFBModePitch", (unsigned long long)(e ? e->pitch : 0u), 32);
+    }
+
+    void ensureModes() {
+        if (fModesReady) return;
+        // fPanelMeasured stays false, so this rebuilds on every query. build() resets the set to
+        // its startup default, which used to lose the selected mode: getCurrentDisplayMode()
+        // then answered 0x2 (the exact-2x default) after a switch to 0x1 or 0x100, and
+        // setDisplayMode() captured that stale index as `priorMode` (CoreDisplay's
+        // "ioModeIDreadback 0x2" and its post-wake forced modeset). Carry the selection over
+        // by mode id; the first build keeps build()'s own startup choice.
+        const int32_t priorCurrent = fModes.count && fModes.current < fModes.count ? fModes.mode[fModes.current].id : 0;
+        const int32_t priorStartup = fModes.count && fModes.startup < fModes.count ? fModes.mode[fModes.startup].id : 0;
+        fPanelInfo = phx::hidpi::PanelInfo{};
+        fPanelInfo.rasterW = fWidth; fPanelInfo.rasterH = fHeight;
+        fPanelInfo.rowBytes = fRowBytes;
+        fPanelInfo.refreshMilliHz = fRefreshMilliHz;
+        fPanelInfo.pixelClock = fPanelTimingValid ? fPanelTiming.pixelClock : 0;
+        fPanelInfo.detailedTiming = fPanelTimingValid;
+        {
+            // The plan boundary: only the panel's own timing may reach the transaction.
+            phx::hidpi::scanout::PanelGeometry g;
+            if (fPanelTimingValid) {
+                g.rasterW = fWidth; g.rasterH = fHeight; g.rowBytes = fRowBytes;
+                g.hTotal = fPanelTiming.hTotal; g.vTotal = fPanelTiming.vTotal;
+                g.pixelClockHz = fPanelTiming.pixelClock;
+                // The DCHUB reference the timer actually runs at; unreadable keeps 24 MHz,
+                // and the transaction refuses any clock it has no generated plan for.
+                g.refKhz = 24000;
+                if (fMmio && fMmio->getLength() >= (phx::hidpi::scanout::kRegDchubbubGlobalTimerCntl + 1) * 4) {
+                    const volatile uint32_t *r = (const volatile uint32_t *)fMmio->getVirtualAddress();
+                    g.refKhz = phx::hidpi::scanout::refKhzFromTimer(r[phx::hidpi::scanout::kRegDchubbubGlobalTimerCntl]);
+                }
+            }
+            fScanout.setPanel(g);
+            fScanout.setScalerVerified(kDcnScalerPathVerified);
+            // The DPPCLK gate Session::execute applies is fed by the live DCCG block, not a
+            // default. Read it now (and publish what it says) so a scaled mode cannot be
+            // published against an unmeasured clock; hiDpiPower/hiDpiHandoff refresh it later.
+            if (fMmio) (void)syncHardwareDppClock(true);
+        }
+        // The trial's wiring: the adapter gets the transaction and a monotonic clock. The
+        // page-table buffer and the lease-release hook are installed in start(), before the
+        // handoff can ever be called (a call before then finds the adapter not ready and
+        // refuses, so no register is touched).
+        fHiDpi.wire(&fScanout, &PhxAMDFB::hiDpiClock);
+        fPanelInfo.hTotal = fPanelTimingValid ? fPanelTiming.hTotal : fHTotal;
+        fPanelInfo.vTotal = fPanelTimingValid ? fPanelTiming.vTotal : fVTotal;
+        if (fPanelTimingValid) {
+            fPanelInfo.hSyncOffset = fPanelTiming.hSyncOffset; fPanelInfo.hSyncWidth = fPanelTiming.hSyncWidth;
+            fPanelInfo.vSyncOffset = fPanelTiming.vSyncOffset; fPanelInfo.vSyncWidth = fPanelTiming.vSyncWidth;
+            fPanelInfo.hPositive = fPanelTiming.hPositive; fPanelInfo.vPositive = fPanelTiming.vPositive;
+        }
+        fModeLimits = phx::hidpi::Limits{};
+        fModeLimits.maxDimension = phx::hidpi::kMaxDimension;
+        fModeLimits.maxPitchBytes = phx::hidpi::kMaxDimension * 4u;
+        fModeLimits.maxBackingBytes = kVramCap;   // the accelerator's VRAM budget bounds a backing surface
+        // A scaled mode may be registered only when the whole path can present it: a verified
+        // DSCL transaction, an attached zero-copy producer, and the operator's trial opt-in.
+        fModeLimits.scalerAvailable = kDcnScalerPathVerified && fHiDpi.ready() && fHiDpiTrial;
+        // The only scaled geometry the DCN plan is verified for (#30's backing). Detailed
+        // timings for any other scaled size are refused by validateTiming, so the OS keeps
+        // compositor scaling for modes 0x101..0x103 instead of handing the display pipe a
+        // surface neither the #29 transaction nor the #30 handoff can scan.
+        if (kDcnScalerPathVerified) {
+            fModeLimits.provenScaledW = phx::dcnzc::kHidpiBackingW;
+            fModeLimits.provenScaledH = phx::dcnzc::kHidpiBackingH;
+        }
+        if (phx::hidpi::build(fPanelInfo, fModeLimits, fHiRes, fModes)) {
+            PFBLOG("hidpi: %u mode(s)%s, %u candidate(s) refused (last reason %d), scaler %s",
+                   fModes.count, fHiRes ? " (HiDPI opt-in)" : "", fModes.refused, (int)fModes.lastRefusal,
+                   fModeLimits.scalerAvailable ? "available" : "not programmed");
+            for (uint32_t i = 0; i < fModes.count; ++i)
+                PFBLOG("hidpi: mode 0x%x backing %ux%u raster %ux%u pitch %u%s%s", fModes.mode[i].id,
+                       fModes.mode[i].backingW, fModes.mode[i].backingH, fModes.mode[i].rasterW, fModes.mode[i].rasterH,
+                       fModes.mode[i].pitch, fModes.mode[i].hiRes ? " HiRes" : "", fModes.mode[i].scaled ? " scaled" : "");
+        } else {
+            // Deterministic fallback: the native raster only, with the opt-in HiRes flag intact.
+            fModes = phx::hidpi::ModeSet{};
+            phx::hidpi::ModeEntry &m = fModes.mode[0];
+            m.id = phx::hidpi::kNativeModeId;
+            m.backingW = m.rasterW = fWidth; m.backingH = m.rasterH = fHeight;
+            m.pitch = fRowBytes; m.native = m.preferred = true; m.presentable = true;
+            m.hiRes = fHiRes;
+            fModes.count = 1;
+            PFBLOG("hidpi: no validated mode set (raster %ux%u row %u); native fallback only", fWidth, fHeight, fRowBytes);
+        }
+        // Re-select the mode that was current before this rebuild, when the new set still
+        // offers it; an unavailable id falls back to build()'s startup default.
+        if (priorCurrent) {
+            const int index = phx::hidpi::indexOf(fModes, priorCurrent);
+            if (index >= 0) fModes.current = static_cast<uint32_t>(index);
+        }
+        if (priorStartup) {
+            const int index = phx::hidpi::indexOf(fModes, priorStartup);
+            if (index >= 0) fModes.startup = static_cast<uint32_t>(index);
+        }
+        fModesReady = fPanelMeasured;   // a pre-measure set is rebuilt once the panel is measured
+    }
+
+    // ---- Item #47: opt-in 30-bit SDR ------------------------------------------------
+private:
+    bool tenBitGate() const { return __atomic_load_n(&gPhx10Bit, __ATOMIC_ACQUIRE) != 0; }
+
+    // The live stream encoder is the authority. It was trained by the GOP before macOS took
+    // over, so "already 10bpc RGB with the stream enabled" is direct evidence that the link
+    // carries 10bpc at this timing; it needs no DPCD/AUX transaction and no register write.
+    bool tenBitStreamVerified() const {
+        using namespace phx::dc314;
+        if (!fMmio || fMmio->getLength() < phx::dcnzc::kMinMmioBytes) return false;
+        const volatile uint32_t *regs = zcRegs();
+        if (!regs) return false;
+        const uint32_t pf = regs[kRegDp0PixelFormat];
+        const uint32_t msa = regs[kRegDp0MsaColorimetry];
+        const uint32_t vs = regs[kRegDp0VidStreamCntl];
+        if (pf == UINT32_MAX || msa == UINT32_MAX || vs == UINT32_MAX) return false;
+        return dpComponentDepthIsTenBit(pf) && dpEncodingIsRgb(pf) &&
+               msaMisc0IsTenBit(msa) && dpStreamEnabled(vs);
+    }
+
+    // Offering depth 1 is always conditional: the panel timing must be validated and the live
+    // encoder must already be at 10bpc. getPixelInformation re-checks it, so a stream that
+    // changed underneath us can never be advertised as 30-bit.
+    bool tenBitEligible() const {
+        return tenBitGate() && fPanelTimingValid && fWidth && fHeight && tenBitStreamVerified();
+    }
+
+    void publishGamma(bool tenBit) {
+        setProperty("IOFBGammaWidth", tenBit ? 10ull : 8ull, 32);
+        setProperty("IOFBGammaCount", 256ull, 32);
+        setProperty("DisplayGammaChannels", 3ull, 32);
+        setProperty("DisplayGammaEntryCount", 256ull, 32);
+        setProperty("DisplayGammaEntrySize", tenBit ? 2ull : 1ull, 32);
+    }
+
+    // Called under fZcLock. The DP stream is verified, not written; FMT/DCCG and (when no
+    // zero-copy frame owns them) HUBP/CNVC are written, and the exact prior values are kept
+    // for tenBitRestoreLocked().
+    bool tenBitApplyLocked() {
+        using namespace phx::dc314;
+        const auto read = [this](uint32_t reg) { return zcRead(reg); };
+        const DeepColorState snap = captureState(read);
+        ApplyPlan plan{};
+        const uint32_t why = planTenBit(snap, 10, plan, !fZcArmed);
+        if (why != kOk) { fTenBitRefusal = why; return false; }
+        const auto write = [this](uint32_t reg, uint32_t value) { return zcWrite(reg, value); };
+        if (!applyPlan(plan, write) || !stateMatchesPlan(snap, plan, read, !fZcArmed)) {
+            fTenBitRefusal = kUnreadable;
+            (void)restoreState(snap, write, !fZcArmed);
+            return false;
+        }
+        fTenBitSnap = snap;
+        fTenBitApplied = true;
+        fTenBitRefusal = kOk;
+        // A zero-copy frame owns HUBP/CNVC until its latch/HOME. The next HOME must restore the
+        // depth this framebuffer now advertises, so carry it in the captured home format; the
+        // flip that returns to HOME programs the format itself.
+        if (fZcArmed) {
+            fZcOrigSurfCfg = withField(fZcOrigSurfCfg, kSurfaceFormatMask, 0,
+                                       kDcnFormatArgb2101010);
+            fZcOrigCnvcFmt = withField(fZcOrigCnvcFmt, kSurfaceFormatMask, 0,
+                                       kDcnFormatArgb2101010);
+        }
+        publishGamma(true);
+        return true;
+    }
+
+    // Called under fZcLock. Restores the four written registers bit-for-bit. The surface
+    // format is skipped while a zero-copy frame owns it; the next flip programs 8-bit again.
+    bool tenBitRestoreLocked() {
+        using namespace phx::dc314;
+        if (!fTenBitApplied) { publishGamma(false); return true; }
+        const auto write = [this](uint32_t reg, uint32_t value) { return zcWrite(reg, value); };
+        const bool ok = restoreState(fTenBitSnap, write, !fZcArmed);
+        if (fZcArmed) {
+            const uint32_t homeFmt = fTenBitSnap.hubpSurfaceConfig & kSurfaceFormatMask;
+            const uint32_t homeCnvc = fTenBitSnap.cnvcSurfacePixelFormat & kSurfaceFormatMask;
+            fZcOrigSurfCfg = withField(fZcOrigSurfCfg, kSurfaceFormatMask, 0, homeFmt);
+            fZcOrigCnvcFmt = withField(fZcOrigCnvcFmt, kSurfaceFormatMask, 0, homeCnvc);
+        }
+        fTenBitApplied = false;
+        fTenBitRefusal = kOk;
+        publishGamma(false);
+        return ok;
+    }
+
+    // Called under fZcLock. Cache the eight registers that decide the stream so the sysctl
+    // thread can publish them without touching MMIO (stop() may free fMmio concurrently).
+    void captureTenBitDcnLocked() {
+        using namespace phx::dc314;
+        const auto read = [this](uint32_t reg) { return zcRead(reg); };
+        const DeepColorState snap = captureState(read);
+        fDcnHubpFmt = snap.hubpSurfaceConfig;
+        fDcnCnvcFmt = snap.cnvcSurfacePixelFormat;
+        fDcnFmtCtl = snap.fmtBitDepthControl;
+        fDcnDpPixFmt = snap.dpPixelFormat;
+        fDcnDpMsa = snap.dpMsaColorimetry;
+        fDcnDpVidStream = snap.dpVidStreamCntl;
+        fDcnPixclkResync = snap.pixclkResync;
+        fDcnDpLink = snap.dpLinkCntl;
+        fDcnSnapValid = snap.valid;
+    }
+
+    // Called under fZcLock from a flip or scaled-handoff path after HUBP0/CNVC were programmed.
+    // Keeping the two cached scalars current is two stores; the allocation-bearing IORegistry
+    // republish happens only when a format actually changed, so a steady 120 Hz stream pays a
+    // compare and never a property write. Context: zcFlipTo()/hiDpiHandoff() run on the display
+    // pipe's transaction thread (not an interrupt or spin context) and already call
+    // setProperty() for their own counters, so publishing here is safe.
+    void noteProgrammedSurfaceFormatLocked(uint32_t surfCfg, uint32_t cnvcFmt) {
+        const uint32_t priorHubp = fDcnHubpFmt;
+        const uint32_t priorCnvc = fDcnCnvcFmt;
+        fDcnHubpFmt = surfCfg;
+        fDcnCnvcFmt = cnvcFmt;
+        if (surfCfg != priorHubp || cnvcFmt != priorCnvc) publishTenBitState();
+    }
+
+    // Runs on fVblWorkLoop, never under fZcLock. Firing the connect interrupt is what makes
+    // WindowServer/CoreDisplay re-sense the display and re-read getPixelFormats() and
+    // maxDepthIndex; the dimension-change notification is what IODisplay watches for a mode
+    // re-enumeration. Because no framebuffer lock is held here, a callback that synchronously
+    // re-enters setDisplayMode()/getPixelInformation() cannot deadlock on fZcLock.
+    static IOReturn tenBitNotifyThunk(OSObject *owner, void *, void *, void *, void *) {
+        ((PhxAMDFB *)owner)->deliverTenBitRefresh();
+        return kIOReturnSuccess;
+    }
+    void deliverTenBitRefresh() {
+        if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) return;
+        // Publish target/ref before the release-store of proc in registerForInterruptType();
+        // loading proc with acquire here gives a consistent triple.
+        IOFBInterruptProc proc = __atomic_load_n(&fConnect.proc, __ATOMIC_ACQUIRE);
+        OSObject *target = fConnect.target;
+        void *ref = fConnect.ref;
+        if (proc) proc(target, ref);
+        (void)deliverFramebufferNotification(kIOFBNotifyDisplayDimsChange);
+        const uint32_t count = __atomic_add_fetch(&gPhx10BitNotifyCount, 1, __ATOMIC_RELEASE);
+        setProperty("PhxFB10BitNotifyCount", (unsigned long long)count, 32);
+        PFBLOG("debug.phxfb_10bit: depth-table refresh delivered (count %u)", count);
+    }
+    // Deferred off the sysctl thread onto the framebuffer's own workloop. runAction is called
+    // with no fZcLock held; it sleeps only until the workloop gate opens for a client action.
+    void scheduleTenBitNotify() {
+        if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) || !fVblWorkLoop) return;
+        const IOReturn rc = fVblWorkLoop->runAction(tenBitNotifyThunk, this, nullptr, nullptr, nullptr, nullptr);
+        if (rc != kIOReturnSuccess) PFBLOG("debug.phxfb_10bit: refresh notification not scheduled (%d)", rc);
+    }
+
+public:
+    bool tenBitActive() const {
+        return __atomic_load_n(&fActiveDepth, __ATOMIC_ACQUIRE) == phx::fb10::kDepth10;
+    }
+
+    // Runtime write of debug.phxfb_10bit. Called from the sysctl thread with no framebuffer
+    // lock held. Returns EBUSY when disabling while depth 1 is committed (the OS still owns a
+    // 30-bit surface, so the display mode must be switched first). EBUSY, never EAGAIN: XNU's
+    // sysctl_root() treats EAGAIN as its internal "retry the handler" sentinel
+    // (bsd/kern/kern_sysctl.c: `if (error == EAGAIN) goto retry;`), so returning it here spins
+    // __sysctl at 100% in kernel space until the display leaves depth 1. Every SYSCTL_PROC
+    // handler in this file must stay clear of EAGAIN for the same reason. On success the gate
+    // is stored, eligibility is re-evaluated, and the depth-table refresh is edge-triggered
+    // only when tenBitEligible() actually changed sign.
+    int tenBitGateSet(bool enable) {
+        if (!enable && tenBitActive()) {
+            PFBLOG("debug.phxfb_10bit=0 refused: depth 1 is active; switch the display mode first");
+            return EBUSY;
+        }
+        const bool wasEligible = tenBitEligible();
+        __atomic_store_n(&gPhx10Bit, enable ? 1 : 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&gPhx10BitSource, (int)phx::fb10::kGateSysctl, __ATOMIC_RELEASE);
+        const bool nowEligible = tenBitEligible();
+        publishTenBitState();
+        const bool started = __atomic_load_n(&fStarted, __ATOMIC_ACQUIRE);
+        if (phx::fb10::transitionNeedsNotify(started, wasEligible, nowEligible))
+            scheduleTenBitNotify();
+        return 0;
+    }
+
+    // IORegistry view: gate, live eligibility, committed depth, source, notification count,
+    // the last refusal reason, and the driver's own DCN register snapshot. Safe from the sysctl
+    // handler: every field is an atomic read or a cached scalar, no MMIO is touched here.
+    void publishTenBitState() {
+        const bool gate = tenBitGate();
+        const bool eligible = tenBitEligible();
+        const bool active = tenBitActive();
+        setProperty("PhxFB10BitGate", (unsigned long long)(gate ? 1u : 0u), 32);
+        setProperty("PhxFB10BitEligible", (unsigned long long)(eligible ? 1u : 0u), 32);
+        setProperty("PhxFB30BitActive", (unsigned long long)(active ? 1u : 0u), 32);
+        setProperty("PhxFB10BitRefusal", (unsigned long long)fTenBitRefusal, 32);
+        const auto source = (phx::fb10::GateSource)__atomic_load_n(&gPhx10BitSource, __ATOMIC_ACQUIRE);
+        setProperty("PhxFB10BitGateSource", phx::fb10::gateSourceName(source));
+        setProperty("PhxFB10BitNotifyCount",
+                    (unsigned long long)__atomic_load_n(&gPhx10BitNotifyCount, __ATOMIC_ACQUIRE), 32);
+        // Read-only hardware proof for live acceptance, straight from the driver's own MMIO view.
+        phx::dc314::DeepColorState snap{};
+        snap.hubpSurfaceConfig = fDcnHubpFmt;
+        snap.cnvcSurfacePixelFormat = fDcnCnvcFmt;
+        snap.fmtBitDepthControl = fDcnFmtCtl;
+        snap.dpPixelFormat = fDcnDpPixFmt;
+        snap.dpMsaColorimetry = fDcnDpMsa;
+        snap.dpVidStreamCntl = fDcnDpVidStream;
+        snap.pixclkResync = fDcnPixclkResync;
+        snap.dpLinkCntl = fDcnDpLink;
+        snap.valid = fDcnSnapValid;
+        setProperty("PhxFB10BitDcnValid", (unsigned long long)(snap.valid ? 1u : 0u), 32);
+        setProperty("PhxFB10BitHubpFmt", (unsigned long long)snap.hubpSurfaceConfig, 32);
+        setProperty("PhxFB10BitCnvcFmt", (unsigned long long)snap.cnvcSurfacePixelFormat, 32);
+        setProperty("PhxFB10BitFmtCtl", (unsigned long long)snap.fmtBitDepthControl, 32);
+        setProperty("PhxFB10BitDpPixFmt", (unsigned long long)snap.dpPixelFormat, 32);
+        setProperty("PhxFB10BitDpMsa", (unsigned long long)snap.dpMsaColorimetry, 32);
+        setProperty("PhxFB10BitDpVidStream", (unsigned long long)snap.dpVidStreamCntl, 32);
+        setProperty("PhxFB10BitDpLink", (unsigned long long)snap.dpLinkCntl, 32);
+        char snapshot[192];
+        (void)phx::fb10::formatDcnSnapshot(snapshot, sizeof snapshot, snap);
+        setProperty("PhxFB10BitDcnRegs", snapshot);
+    }
+
+    IOItemCount getDisplayModeCount() override { ensureModes(); return fModes.count; }
+
+    IOReturn getDisplayModes(IODisplayModeID *modes) override {
+        ensureModes();
+        if (!modes) return kIOReturnBadArgument;
+        for (uint32_t i = 0; i < fModes.count; ++i) modes[i] = fModes.mode[i].id;
+        return kIOReturnSuccess;
+    }
+
     IOReturn getInformationForDisplayMode(IODisplayModeID mode, IODisplayModeInformation *info) override {
-        if (mode != 1 || !info) return kIOReturnBadArgument;
+        ensureModes();
+        const phx::hidpi::ModeEntry *e = phx::hidpi::find(fModes, mode);
+        if (!e || !info) return kIOReturnBadArgument;
         bzero(info, sizeof(*info));
-        refreshPanelSizeFromEdid();
-        info->maxDepthIndex = 0; info->nominalWidth = fWidth; info->nominalHeight = fHeight;
+        info->maxDepthIndex = static_cast<IOIndex>(phx::fb10::maxDepthIndex(tenBitEligible()));
+        // nominalWidth/Height carry the backing, as NullMoth reports horizontalScaled/horizontalActive.
+        // With kDisplayModeValidForHiResFlag macOS shows the mode at density 2.0 (half the backing).
+        info->nominalWidth = e->backingW; info->nominalHeight = e->backingH;
+        // Physical panel size comes from the same EDID path as a444df4; dropping it made
+        // System Settings lose the panel dimensions even though timing stayed correct.
         info->imageWidth = fPanelWidthMm; info->imageHeight = fPanelHeightMm;
         info->refreshRate = (IOFixed1616)(((uint64_t)fRefreshMilliHz << 16) / 1000);
-        info->flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | kDisplayModeDefaultFlag |
-            kFramebufferSupportsGammaCorrection | kDisplayModeAcceleratorBackedFlag;
-        if (fHiRes) info->flags |= kDisplayModeValidForHiResFlag;
+        info->flags = kDisplayModeValidFlag | kDisplayModeSafeFlag |
+                      kFramebufferSupportsGammaCorrection | kDisplayModeAcceleratorBackedFlag;
+        if (e->native) info->flags |= kDisplayModeNativeFlag;
+        if (e->preferred) info->flags |= kDisplayModeDefaultFlag;
+        if (e->hiRes) info->flags |= kDisplayModeValidForHiResFlag;
         return kIOReturnSuccess;
     }
+
     UInt64 getPixelFormatsForDisplayMode(IODisplayModeID, IOIndex) override { return 0; }
+
     IOReturn getPixelInformation(IODisplayModeID mode, IOIndex depth, IOPixelAperture aperture, IOPixelInformation *pi) override {
-        if (mode != 1 || depth != 0 || aperture != kIOFBSystemAperture || !pi) return kIOReturnUnsupportedMode;
+        ensureModes();
+        const phx::hidpi::ModeEntry *e = phx::hidpi::find(fModes, mode);
+        const bool tenBit = tenBitEligible();
+        if (!e || !phx::fb10::depthValid(static_cast<unsigned>(depth), tenBit) || aperture != kIOFBSystemAperture || !pi)
+            return kIOReturnUnsupportedMode;
         bzero(pi, sizeof(*pi));
-        pi->bytesPerRow = fRowBytes; pi->bitsPerPixel = 32; pi->pixelType = kIORGBDirectPixels;
-        pi->componentCount = 3; pi->bitsPerComponent = 8;
-        pi->componentMasks[0] = 0x00FF0000; pi->componentMasks[1] = 0x0000FF00; pi->componentMasks[2] = 0x000000FF;
-        strlcpy(pi->pixelFormat, IO32BitDirectPixels, sizeof(pi->pixelFormat));
-        pi->activeWidth = fWidth; pi->activeHeight = fHeight;
+        const phx::fb10::PixelInfo info = phx::fb10::pixelInfoForDepth(static_cast<unsigned>(depth));
+        pi->bytesPerRow = e->pitch; pi->bitsPerPixel = info.bitsPerPixel; pi->pixelType = kIORGBDirectPixels;
+        pi->componentCount = info.componentCount; pi->bitsPerComponent = info.bitsPerComponent;
+        for (unsigned i = 0; i < 3; ++i) pi->componentMasks[i] = info.componentMasks[i];
+        strlcpy(pi->pixelFormat,
+                depth == phx::fb10::kDepth10 ? kIO30BitDirectPixels : IO32BitDirectPixels,
+                sizeof(pi->pixelFormat));
+        pi->activeWidth = e->backingW; pi->activeHeight = e->backingH;
         return kIOReturnSuccess;
     }
-    IOReturn getCurrentDisplayMode(IODisplayModeID *mode, IOIndex *depth) override { *mode = 1; *depth = 0; return kIOReturnSuccess; }
-    IOReturn getStartupDisplayMode(IODisplayModeID *mode, IOIndex *depth) override { return getCurrentDisplayMode(mode, depth); }
-    IOReturn setDisplayMode(IODisplayModeID mode, IOIndex depth) override { return (mode == 1 && depth == 0) ? kIOReturnSuccess : kIOReturnUnsupported; }
+
+    IOReturn getCurrentDisplayMode(IODisplayModeID *mode, IOIndex *depth) override {
+        ensureModes();
+        if (!mode || !depth || !fModes.count) return kIOReturnBadArgument;
+        *mode = fModes.mode[fModes.current].id;
+        *depth = __atomic_load_n(&fActiveDepth, __ATOMIC_ACQUIRE);
+        return kIOReturnSuccess;
+    }
+
+    IOReturn getStartupDisplayMode(IODisplayModeID *mode, IOIndex *depth) override {
+        ensureModes();
+        if (!mode || !depth || !fModes.count) return kIOReturnBadArgument;
+        *mode = fModes.mode[fModes.startup].id; *depth = 0;
+        return kIOReturnSuccess;
+    }
+
+    IOReturn setDisplayMode(IODisplayModeID mode, IOIndex depth) override {
+        ensureModes();
+        // Gate off: only depth 0 exists, exactly as origin/main. Gate on: depth 1 is accepted
+        // only while the live encoder verifies 10bpc (tenBitApplyLocked re-checks under fZcLock).
+        if (!phx::fb10::depthValid(static_cast<unsigned>(depth), tenBitEligible())) {
+            PFBLOG("setDisplayMode 0x%x: depth %u is not offered (10-bit gate %d, eligible %d)",
+                   (unsigned)mode, (unsigned)depth, tenBitGate() ? 1 : 0, tenBitEligible() ? 1 : 0);
+            return kIOReturnUnsupported;
+        }
+        // Layer 3: a mode switch reprograms the scanout the asynchronous worker also touches.
+        // Hold FIRST (closing the gap where the engine is idle between frames and active() would
+        // be false), then drain before taking fZcLock (the worker's zcFlip takes that lock
+        // itself, so a blocking drain while holding it would deadlock). The hold stays for the
+        // whole switch: a straggling worker that has not programmed yet aborts instead of
+        // latching a surface against the old mode. A drain timeout demotes the gate and latches
+        // fail-closed, and fZcLock still serialises whatever was already programming. Gating on
+        // readiness (not activity) means an idle engine is quiesced too.
+        const bool held = phxAccelIopAsyncReady();
+        if (held) { phxAccelIopAsyncHoldAll(); (void)phxAccelIopAsyncDrainAll(); }
+        // External IOKit entry: take the single domain unconditionally so a mode change can
+        // never overlap the producer or another lifecycle caller. No shared thread-owner state.
+        if (!fZcLock) { if (held) phxAccelIopAsyncResumeAll(); return kIOReturnUnsupported; }
+        IOLockLock(fZcLock);
+        const IOReturn rc = setDisplayModeLocked(mode, depth);
+        IOLockUnlock(fZcLock);
+        if (held) phxAccelIopAsyncResumeAll();
+        return rc;
+    }
+
+private:
+    IOReturn setDisplayModeLocked(IODisplayModeID mode, IOIndex depth) {
+        phx::hidpi::Refusal why = phx::hidpi::kNone;
+        const uint32_t priorMode = fModes.current;
+        const IOIndex priorDepth = __atomic_load_n(&fActiveDepth, __ATOMIC_ACQUIRE);
+        const bool enablingTenBit = depth == phx::fb10::kDepth10 &&
+                                    priorDepth != phx::fb10::kDepth10;
+        // Program the pixel-depth state before any geometry change. tenBitApplyLocked()
+        // VERIFIES the live DP stream (it never rewrites an enabled link) and writes
+        // FMT/DCCG plus HUBP/CNVC when no zero-copy frame owns them. A refusal leaves the
+        // framebuffer at its current depth and the mode untouched.
+        if (enablingTenBit && !tenBitApplyLocked()) {
+            PFBLOG("setDisplayMode 0x%x: 30-bit refused (%u); depth %u stays",
+                   (unsigned)mode, fTenBitRefusal, (unsigned)priorDepth);
+            return kIOReturnUnsupported;
+        }
+        const auto undoTenBit = [&]() { if (enablingTenBit) (void)tenBitRestoreLocked(); };
+        if (!phx::hidpi::select(fModes, mode, fModeLimits, why)) {
+            undoTenBit();
+            PFBLOG("setDisplayMode 0x%x refused (reason %d); mode 0x%x stays", (unsigned)mode, (int)why,
+                   fModes.count ? (unsigned)fModes.mode[fModes.current].id : 0u);
+            return kIOReturnUnsupported;
+        }
+        const phx::hidpi::ModeEntry &e = fModes.mode[fModes.current];
+        // Only THE verified DCN scaled geometry (0x100) is handled by #29's transaction. A
+        // compositor-scaled mode (0x101..0x103) must end any scaled session first: leaving it
+        // bound and calling requestMode with a different backing would refuse the new mode
+        // instead of returning to the firmware surface.
+        const bool dcnScaled = e.scaled && scaledApertureArmed() &&
+            e.backingW == fModeLimits.provenScaledW && e.backingH == fModeLimits.provenScaledH;
+        if (dcnScaled) {
+            const phx::hidpi::present::Outcome o = fHiDpi.requestMode(e);
+            if (!o.modePublishable) {
+                fModes.current = priorMode;
+                undoTenBit();
+                PFBLOG("setDisplayMode 0x%x: scaled admission refused (%d, backing %d); mode 0x%x stays",
+                       (unsigned)mode, (int)o.admission, (int)o.backingRefusal, fModes.mode[priorMode].id);
+                return kIOReturnUnsupported;
+            }
+        } else if (fHiDpi.framePending() || fHiDpi.boundLease()) {
+            const phx::hidpi::present::Outcome o = fHiDpi.end();
+            if (!o.modePublishable) {
+                fModes.current = priorMode;
+                undoTenBit();
+                // Teardown fails exactly like an admission failure must be diagnosable: the
+                // stage alone ("12 at stage 13") named nothing. Publish the first teardown
+                // failure (it would otherwise vanish behind the next handoff's Fail*) and log
+                // every rollback verdict plus the exact register that disagreed.
+                publishHiDpiFailure(o, "hidpi teardown");
+                PFBLOG("setDisplayMode 0x%x: restore to the firmware surface failed (%d at stage %d) "
+                       "detail=0x%x failedStage=%d home=%d ctx=%d regs=%d reg=0x%x expected=0x%x got=0x%x; "
+                       "mode 0x%x stays",
+                       (unsigned)mode, (int)o.tx.status, (int)o.tx.stage, o.tx.failDetail,
+                       (int)o.tx.failedStage, (int)o.tx.homeConfirmed, (int)o.tx.contextReleased,
+                       (int)o.tx.registersRestored, o.tx.failReg, o.tx.failExpected, o.tx.failGot,
+                       fModes.mode[priorMode].id);
+                return kIOReturnUnsupported;
+            }
+        }
+        PFBLOG("setDisplayMode 0x%x: backing %ux%u raster %ux%u%s", (unsigned)mode, e.backingW, e.backingH,
+               e.rasterW, e.rasterH, e.scaled ? " (scaled)" : "");
+        // A native return (end()) or a fresh scaled publish both move the resume-pending bit;
+        // republish it so the property never describes a mode that is no longer pending.
+        publishHiDpiResume();
+        publishCurrentMode();
+        // The backing/raster geometry just changed; a cursor programmed for the old one must not
+        // survive the switch (wrong coordinates and DST offset). fZcLock is held.
+        curModeChangedLocked();
+        if (depth != priorDepth) {
+            if (depth == phx::fb10::kDepth8) (void)tenBitRestoreLocked();
+            __atomic_store_n(&fActiveDepth, depth, __ATOMIC_RELEASE);
+            PFBLOG("setDisplayMode 0x%x: depth %u -> %u (30-bit %s)", (unsigned)mode,
+                   (unsigned)priorDepth, (unsigned)depth, depth == phx::fb10::kDepth10 ? "on" : "off");
+        }
+        // Refresh the driver's own register snapshot and its read-only IORegistry view after
+        // every modeset, so live acceptance reads the exact state the pipe is scanning.
+        captureTenBitDcnLocked();
+        publishTenBitState();
+        return kIOReturnSuccess;
+    }
+
+public:
+
+    // Every enumerated mode uses the SAME fixed panel raster. A scaled mode only adds the
+    // backing dimensions through the scaling fields; macOS derives the logical size from the
+    // backing and the HiRes flag. Timing itself is read-only and never reprograms the pipe.
     IOReturn getTimingInfoForDisplayMode(IODisplayModeID mode, IOTimingInformation *info) override {
-        if (mode != 1 || !info) return kIOReturnUnsupportedMode;
+        ensureModes();
+        const phx::hidpi::ModeEntry *e = phx::hidpi::find(fModes, mode);
+        if (!e || !info) return kIOReturnUnsupportedMode;
         bzero(info, sizeof(*info));
         info->appleTimingID = kIOTimingIDInvalid;
         if (fPanelTimingValid) {
@@ -2290,8 +3732,84 @@ public:
             t.signalConfig = kIODigitalSignal;
             t.horizontalSyncConfig = p.hPositive ? kIOSyncPositivePolarity : 0;
             t.verticalSyncConfig = p.vPositive ? kIOSyncPositivePolarity : 0;
-            info->flags = kIODetailedTimingValid;
+            if (e->scaled) {
+                t.horizontalScaled = e->backingW; t.verticalScaled = e->backingH;
+                // The DCN scaler fills the fixed raster exactly; it has no border/letterbox
+                // mode, so stretch-to-fit is the only truthful scaling description.
+                t.scalerFlags = phx::hidpi::kScaleStretchToFit;
+            }
+            info->flags = kIODetailedTimingValid | (e->scaled ? kIOScalingInfoValid : 0);
         }
+        return kIOReturnSuccess;
+    }
+    // macOS asks whether a detailed timing it derived from the EDID can be programmed. This
+    // framebuffer never reprograms the pipe, so only the firmware's own timing is accepted;
+    // anything else is refused with a logged reason. Insets, borders, rotation and a single
+    // scaled axis are refused explicitly (see phx_hidpi_modes.h).
+    IOReturn validateDetailedTiming(void *description, IOByteCount descripSize) override {
+        ensureModes();
+        if (!description) return kIOReturnBadArgument;
+        IODetailedTimingInformationV2 *d = nullptr;
+        if (descripSize == sizeof(IOFBDisplayModeDescription))
+            d = &((IOFBDisplayModeDescription *)description)->timingInfo.detailedInfo.v2;
+        else if (descripSize == sizeof(IODetailedTimingInformationV2))
+            d = (IODetailedTimingInformationV2 *)description;
+        if (!d) return kIOReturnBadArgument;
+        phx::hidpi::TimingDescriptor t{};
+        t.hActive = d->horizontalActive; t.vActive = d->verticalActive;
+        t.hBlank = d->horizontalBlanking; t.vBlank = d->verticalBlanking;
+        t.hSyncOffset = d->horizontalSyncOffset; t.hSyncWidth = d->horizontalSyncPulseWidth;
+        t.vSyncOffset = d->verticalSyncOffset; t.vSyncWidth = d->verticalSyncPulseWidth;
+        t.hScaled = d->horizontalScaled; t.vScaled = d->verticalScaled;
+        t.hScaledInset = d->horizontalScaledInset; t.vScaledInset = d->verticalScaledInset;
+        t.hBorder = d->horizontalBorderLeft > d->horizontalBorderRight ? d->horizontalBorderLeft : d->horizontalBorderRight;
+        t.vBorder = d->verticalBorderTop > d->verticalBorderBottom ? d->verticalBorderTop : d->verticalBorderBottom;
+        t.scalerFlags = d->scalerFlags;
+        t.signalConfig = d->signalConfig;
+        t.hSyncConfig = d->horizontalSyncConfig; t.vSyncConfig = d->verticalSyncConfig;
+        t.pixelClock = d->pixelClock;
+        phx::hidpi::Refusal why = phx::hidpi::kNone;
+        if (!phx::hidpi::validateTiming(t, fPanelInfo, fModeLimits, why)) {
+            PFBLOG("validateDetailedTiming: %ux%u+%u+%u (backing %ux%u, flags 0x%x) refused (reason %d)",
+                   t.hActive, t.vActive, t.hBlank, t.vBlank, t.hScaled ? t.hScaled : t.hActive,
+                   t.vScaled ? t.vScaled : t.vActive, (unsigned)t.scalerFlags, (int)why);
+            return kIOReturnUnsupportedMode;
+        }
+        if (descripSize == sizeof(IOFBDisplayModeDescription)) {
+            IODisplayModeInformation *info = &((IOFBDisplayModeDescription *)description)->info;
+            info->maxDepthIndex = static_cast<IOIndex>(phx::fb10::maxDepthIndex(tenBitEligible()));
+            info->nominalWidth = t.hScaled ? t.hScaled : t.hActive;
+            info->nominalHeight = t.vScaled ? t.vScaled : t.vActive;
+        }
+        return kIOReturnSuccess;
+    }
+    IOReturn setDetailedTimings(OSArray *array) override {
+        ensureModes();
+        unsigned total = array ? (unsigned)array->getCount() : 0u, valid = 0, malformed = 0;
+        for (unsigned i = 0; i < total; ++i) {
+            OSData *data = OSDynamicCast(OSData, array->getObject(i));
+            if (!data || data->getLength() < sizeof(IODetailedTimingInformationV2)) { ++malformed; continue; }
+            const auto *d = (const IODetailedTimingInformationV2 *)data->getBytesNoCopy();
+            phx::hidpi::TimingDescriptor t{};
+            t.hActive = d->horizontalActive; t.vActive = d->verticalActive;
+            t.hBlank = d->horizontalBlanking; t.vBlank = d->verticalBlanking;
+            t.hSyncOffset = d->horizontalSyncOffset; t.hSyncWidth = d->horizontalSyncPulseWidth;
+            t.vSyncOffset = d->verticalSyncOffset; t.vSyncWidth = d->verticalSyncPulseWidth;
+            t.hScaled = d->horizontalScaled; t.vScaled = d->verticalScaled;
+            t.hScaledInset = d->horizontalScaledInset; t.vScaledInset = d->verticalScaledInset;
+            t.hBorder = d->horizontalBorderLeft > d->horizontalBorderRight ? d->horizontalBorderLeft : d->horizontalBorderRight;
+            t.vBorder = d->verticalBorderTop > d->verticalBorderBottom ? d->verticalBorderTop : d->verticalBorderBottom;
+            t.scalerFlags = d->scalerFlags;
+            t.signalConfig = d->signalConfig;
+            t.hSyncConfig = d->horizontalSyncConfig; t.vSyncConfig = d->verticalSyncConfig;
+            t.pixelClock = d->pixelClock;
+            phx::hidpi::Refusal why = phx::hidpi::kNone;
+            (void)phx::hidpi::validateTiming(t, fPanelInfo, fModeLimits, why);
+            valid += why == phx::hidpi::kNone;
+        }
+        PFBLOG("setDetailedTimings: %u timing(s) offered (%u match the panel, %u malformed); the fixed %u-mode set stays authoritative",
+               total, valid, malformed, fModes.count);
+        publishCurrentMode();
         return kIOReturnSuccess;
     }
     IOItemCount getConnectionCount() override { return 1; }
@@ -2306,11 +3824,20 @@ public:
             PFBLOG("VBL handler refused: all %u taken", (unsigned)(sizeof fVbl / sizeof fVbl[0]));
             return kIOReturnNoResources;
         }
-        if (type == kIOFBConnectInterruptType) { fConnect = { proc, target, ref }; if (iref) *iref = &fConnect; return kIOReturnSuccess; }
+        if (type == kIOFBConnectInterruptType) {
+            // Publish target/ref before the proc: the notify path loads proc with acquire and
+            // then reads the triple, so a half-written slot is never observed.
+            fConnect.target = target;
+            fConnect.ref = ref;
+            __atomic_store_n(&fConnect.proc, proc, __ATOMIC_RELEASE);
+            if (iref) *iref = &fConnect;
+            return kIOReturnSuccess;
+        }
         return kIOReturnUnsupported;
     }
     IOReturn unregisterInterrupt(void *iref) override {
         for (Irq &q : fVbl) if (iref == &q) __atomic_store_n(&q.proc, (IOFBInterruptProc)nullptr, __ATOMIC_RELEASE);
+        if (iref == &fConnect) __atomic_store_n(&fConnect.proc, (IOFBInterruptProc)nullptr, __ATOMIC_RELEASE);
         return kIOReturnSuccess;
     }
     IOReturn setInterruptState(void *, UInt32) override { return kIOReturnSuccess; }
@@ -2322,15 +3849,39 @@ public:
     // power and connection answers as NullMoth's NMIntelFB/NVRMFB give them: acknowledge at once, never queue on the
     // controller thread (a base-class power change waited 45 s for an acknowledge and froze WindowServer restarts)
     IOReturn setPowerState(unsigned long ordinal, IOService *) override {
-        // System sleep is display sleep for the frame path: recorded before HOME, so a frame racing the transition
-        // is dropped under the asleep counter rather than as a latch failure.
+        // Layer 3: no asynchronous flip may program while HOME is taken for sleep. Hold FIRST
+        // (an idle engine between frames must be quiesced too), then drain BEFORE fZcLock (the
+        // worker's zcFlip takes that lock; a blocking drain under it would deadlock). The hold is
+        // recorded so exactly one wake resumes it; a duplicate sleep does not hold twice.
+        if (ordinal == 0) {
+            if (phxAccelIopAsyncReady() && !fPowerStateAsyncHeld) {
+                phxAccelIopAsyncHoldAll();
+                fPowerStateAsyncHeld = true;
+            }
+            if (phxAccelIopAsyncReady()) (void)phxAccelIopAsyncDrainAll();
+        }
+        // System sleep is display sleep for the frame path: recorded before HOME under the
+        // same domain the producer uses, so a frame racing the transition is dropped under
+        // the asleep counter rather than as a latch failure.
+        if (fZcLock) IOLockLock(fZcLock);
         fDisplayAsleep = ordinal == 0;
         // A system sleep or wake revokes the exported disable proof for the
-        // same reason as displayPower(), including while the gate is off.
-        zcNotePowerTransition();
+        // same reason as displayPower(), including while the gate is off.  The
+        // domain is already held here, so take the locked entry.
+        zcNotePowerTransitionLocked();
+        hiDpiPower(ordinal != 0);
         if (ordinal == 0) {
-            curDisableImmediate();
-            (void)zcHome(true, phx::dcnzc::kHomeReasonSleep);
+            // curDisableImmediate() takes fZcLock itself: call the already-owned variant
+            // instead, or system sleep deadlocks on the non-recursive lock. The converted image
+            // survives sleep; only visibility is cleared, so wake can reprogram immediately.
+            fCurVisible = false;
+            curDisableOwned();
+            (void)zcHomeLocked(true, phx::dcnzc::kHomeReasonSleep);
+        }
+        if (fZcLock) IOLockUnlock(fZcLock);
+        if (ordinal != 0 && fPowerStateAsyncHeld) {
+            phxAccelIopAsyncResumeAll();
+            fPowerStateAsyncHeld = false;
         }
         handleEvent(ordinal ? kIOFBNotifyDidPowerOn : kIOFBNotifyWillPowerOff);
         return kIOPMAckImplied;
@@ -2346,7 +3897,24 @@ public:
         }
         if (attribute == kIOWindowServerActiveAttribute) return kIOReturnSuccess;
         if (attribute == kIOPowerAttribute) {
+            // Layer 3: display power-off takes HOME under fZcLock, so quiesce the asynchronous
+            // worker without blocking first (a blocking drain here would wait on the very lock
+            // the worker's zcFlip needs). Readiness, not activity: an idle engine between frames
+            // must be held too. One hold per source; power-on resumes only that hold.
+            if (value == 0 && phxAccelIopAsyncReady() && !fAttrPowerAsyncHeld) {
+                phxAccelIopAsyncHoldAll();
+                fAttrPowerAsyncHeld = true;
+            }
+            // One non-recursive domain covers Adapter power, cursor disable and HOME. The
+            // inner entries are already-owned variants; re-locking here would deadlock.
+            if (fZcLock) IOLockLock(fZcLock);
+            hiDpiPower(value != 0);
             displayPower(value != 0);
+            if (fZcLock) IOLockUnlock(fZcLock);
+            if (value != 0 && fAttrPowerAsyncHeld) {
+                phxAccelIopAsyncResumeAll();
+                fAttrPowerAsyncHeld = false;
+            }
             if (value) { IOReturn r = IOFramebuffer::setAttribute(attribute, value); handleEvent(kIOFBNotifyDidPowerOn);
                          return r == kIOReturnUnsupported ? kIOReturnSuccess : r; }
             handleEvent(kIOFBNotifyWillPowerOff);
@@ -2407,13 +3975,6 @@ public:
             IOLockUnlock(fZcLock);
             return kIOReturnUnsupported;
         }
-        if (!__atomic_load_n(&gPhxHwCursor, __ATOMIC_ACQUIRE)) {
-            IOLockLock(fZcLock);
-            fCurHasImage = false;
-            curDisableLocked();
-            IOLockUnlock(fZcLock);
-            return kIOReturnUnsupported;
-        }
         uint32_t pitchPixels = 0, hwPitch = 0, lpc = 0;
         if (!phx::dcncur::selectCursorPitch(info.cursorWidth, pitchPixels, hwPitch) ||
             !phx::dcncur::selectLinesPerChunk32bpp(info.cursorWidth, lpc) ||
@@ -2427,9 +3988,7 @@ public:
         }
 
         IOLockLock(fZcLock);
-        if (!__atomic_load_n(&gPhxHwCursor, __ATOMIC_ACQUIRE) || fCurTripped || fStopping ||
-            !fCurBufReady || !fZcArmed || fZcTripped || fZcFrontSlot < 0 ||
-            fZcFrontSlot >= static_cast<int>(phx::dcnzc::kSlotCount)) {
+        if (fCurTripped || fStopping || !fCurBufReady || !fCurKva || !fCurScratch) {
             fCurHasImage = false;
             curDisableLocked();
             IOLockUnlock(fZcLock);
@@ -2448,6 +4007,12 @@ public:
             return kIOReturnUnsupported;
         }
         curFlushSlot(nextBuf);
+        if (fCurVramReady && fCurVramKva) {
+            const uint64_t slotDwords = phx::dcncur::kCursorSlotBytes / sizeof(uint32_t);
+            volatile uint32_t *vramDst = fCurVramKva + static_cast<uint64_t>(nextBuf) * slotDwords;
+            for (uint64_t i = 0; i < slotDwords; ++i) vramDst[i] = dst[i];
+            __asm__ __volatile__("sfence" ::: "memory");
+        }
         fCurBufIdx = nextBuf;
         fCurWidth = info.cursorWidth;
         fCurHeight = info.cursorHeight;
@@ -2455,25 +4020,35 @@ public:
         fCurHwPitch = hwPitch;
         fCurLpc = lpc;
         fCurHasImage = true;
-        if (!zcLockOtg(true)) {
-            OSAddAtomic64(1, &gCurErrors);
-            fCurHasImage = false;
+        // Snapshot what the DCN fetch will read from this BO (width x height at the hardware pitch).
+        fCurDiagStats = phx::dcncur::CursorImageStats{};
+        fCurDiagValid = phx::dcncur::computeCursorImageStats(
+            dst, info.cursorWidth, info.cursorHeight, pitchPixels,
+            phx::dcncur::kCursorSlotBytes / sizeof(uint32_t), fCurDiagStats);
+        fCurDiagPitch = pitchPixels;
+        // Cache the converted image even while the gate is off or zero-copy is not armed yet.
+        // The caller gets kIOReturnUnsupported so IOFramebuffer keeps its software cursor, but a
+        // later gate enable or zero-copy latch programs this image without waiting for
+        // WindowServer to send it again.
+        using namespace phx::dcncur;
+        const bool gate = __atomic_load_n(&gPhxHwCursor, __ATOMIC_ACQUIRE);
+        CursorEligibility eligible = cursorEligibility(gate);
+        if (cursorUpdateAction(eligible) != CursorAction::kProgram) {
             curDisableLocked();
+            const CursorDiagSnapshot snap = snapshotCursorDiagLocked();
             IOLockUnlock(fZcLock);
+            publishCursorDiag(snap);
             return kIOReturnUnsupported;
         }
-        curProgramActiveInLock(static_cast<uint32_t>(fZcFrontSlot), fCurBufIdx);
-        const bool unlocked = zcLockOtg(false);
-        const bool ok = unlocked && !fCurTripped;
+        const bool ok = curProgramLocked();
         if (!ok) {
             fCurHasImage = false;
             curDisableLocked();
         }
+        const CursorDiagSnapshot snap = snapshotCursorDiagLocked();
         IOLockUnlock(fZcLock);
-        if (!ok) {
-            OSAddAtomic64(1, &gCurErrors);
-            return kIOReturnUnsupported;
-        }
+        publishCursorDiag(snap);
+        if (!ok) return kIOReturnUnsupported;
         OSAddAtomic64(1, &gCurImages);
         return kIOReturnSuccess;
     }
@@ -2483,17 +4058,24 @@ public:
         fCurX = x;
         fCurY = y;
         fCurVisible = visible;
-        if (!__atomic_load_n(&gPhxHwCursor, __ATOMIC_ACQUIRE) || fCurTripped || fStopping ||
-            !fCurBufReady || !fCurHasImage || !fZcArmed || fZcTripped || fZcFrontSlot < 0 ||
-            fZcFrontSlot >= static_cast<int>(phx::dcnzc::kSlotCount)) {
+        using namespace phx::dcncur;
+        const bool gate = __atomic_load_n(&gPhxHwCursor, __ATOMIC_ACQUIRE);
+        CursorEligibility eligible = cursorEligibility(gate);
+        if (cursorUpdateAction(eligible) != CursorAction::kProgram) {
             curDisableLocked();
             IOLockUnlock(fZcLock);
             return kIOReturnSuccess;
         }
-        using namespace phx::dcncur;
-        const uint32_t pixelClkKhz = fPanelTimingValid ? static_cast<uint32_t>(fPanelTiming.pixelClock / 1000ull) : 0u;
         const PositionRegs pos = computeCursorPosition(
-            fCurX, fCurY, fCurVisible, fCurWidth, fCurHeight, fWidth, fHeight, 100000u, pixelClkKhz);
+            fCurX, fCurY, fCurVisible, fCurWidth, fCurHeight, cursorMapping());
+        // Cold hidden -> visible transition: program the full cursor attribute + VRAM address +
+        // TTU repair batch so the first visible frame never enables stale attributes.
+        if (!fCurHwEnabled && pos.visible) {
+            const bool ok = curProgramLocked();
+            IOLockUnlock(fZcLock);
+            if (ok) OSAddAtomic64(1, &gCurMoves);
+            return kIOReturnSuccess;
+        }
         if (!zcLockOtg(true)) {
             OSAddAtomic64(1, &gCurErrors);
             IOLockUnlock(fZcLock);
@@ -2509,9 +4091,9 @@ public:
         }
         if (ok) {
             ok &= zcWrite(kRegCursorControl, encodeCursorControl(
-                priorCtl, pos.visible, kCursorModeColorUnPreMultAlpha, fCurHwPitch, fCurLpc));
+                priorCtl, pos.visible, kCursorModeDefault, fCurHwPitch, fCurLpc));
             ok &= zcWrite(kRegCnvcCur0Control, encodeCnvcCursorControl(
-                priorCnvc, pos.visible, kCursorModeColorUnPreMultAlpha));
+                priorCnvc, pos.visible, kCursorModeDefault));
         }
         if (ok) {
             fCurHwEnabled = pos.visible;
@@ -2529,7 +4111,13 @@ public:
         trace("conn", attribute, value);
         switch (attribute) {
         case kConnectionPower:
+            // The connection sleep entry uses the same domain as system sleep and the
+            // kIOPower attribute: Adapter power, cursor and HOME belong to one
+            // acquisition, and Adapter suspend/resume must not be omitted here.
+            if (fZcLock) IOLockLock(fZcLock);
+            hiDpiPower(value != 0);
             displayPower(value != 0);
+            if (fZcLock) IOLockUnlock(fZcLock);
             return kIOReturnSuccess;
         case kConnectionColorModesSupported: case kConnectionColorDepthsSupported:
         case kConnectionControllerColorDepth: case kConnectionControllerDepthsSupported: case kConnectionColorMode:
@@ -2620,6 +4208,8 @@ public:
             r->kva = (void *)(alias ? alias : fSurfMap)->getVirtualAddress();
             r->phys = fBase; r->actualSize = round_page_64((uint64_t)fRowBytes * fHeight);
             r->width = fWidth; r->height = fHeight; r->pitch = fRowBytes;
+            // Item #47: the CPU-copy fallback must write the pixels the pipe is interpreting.
+            r->bitsPerComponent = tenBitActive() ? 10u : 8u;
             return kIOReturnSuccess;
         }
         if (fn && fn->isEqualTo(NVRM_VRAM_FN_ALLOC)) return vramAlloc((NVRMVramRequest *)p1);
@@ -2748,6 +4338,24 @@ static bool hiResRequested()
     return enabled;
 }
 
+// Item #47: the independent early boot gate. OpenCore's config.plist deletes boot-args on every
+// boot, but an independent NVRAM variable is preserved, so `nvram phxfb-10bit=1` is the only
+// reboot-persistent opt-in that needs no EFI edit. Read with the exact /options pattern that
+// takeBootArming() and hiResRequested() already use (IODeviceTree, gIODTPlane); the value is
+// parsed fail-closed by phx::fb10::nvramValueEnables().
+static bool nvramTenBitGate()
+{
+    IORegistryEntry *opts = IORegistryEntry::fromPath("/options", gIODTPlane);
+    if (!opts) return false;
+    OSObject *property = opts->copyProperty("phxfb-10bit");
+    opts->release();
+    const auto *data = OSDynamicCast(OSData, property);
+    const bool enabled = data && phx::fb10::nvramValueEnables(
+        static_cast<const uint8_t *>(data->getBytesNoCopy()), data->getLength());
+    OSSafeReleaseNULL(property);
+    return enabled;
+}
+
 bool PhxAMDFB::start(IOService *provider)
 {
     char arg[8];
@@ -2806,6 +4414,17 @@ bool PhxAMDFB::start(IOService *provider)
     base &= ~(uint64_t)PAGE_MASK;
     fBase = (IOPhysicalAddress)base;
     PFBLOG("console: %ux%u row %u depth %lu at physical 0x%llx", fWidth, fHeight, fRowBytes, v.v_depth, (unsigned long long)fBase);
+    // The BAR holding the console bounds every system aperture we may publish: the scaled slice
+    // (phx_hidpi_modes.h) must end inside it, and the helper refuses the slice otherwise.
+    fConsoleBarBytes = 0;
+    for (uint32_t i = 0; i < fPCI->getDeviceMemoryCount() && !fConsoleBarBytes; i++) {
+        IODeviceMemory *dm = fPCI->getDeviceMemoryWithIndex(i);
+        if (dm && fBase >= dm->getPhysicalAddress() && fBase - dm->getPhysicalAddress() < dm->getLength())
+            fConsoleBarBytes = dm->getLength();
+    }
+    PFBLOG("console BAR: %llu bytes (scaled aperture would be offset 0x%llx + %llu)",
+           (unsigned long long)fConsoleBarBytes, (unsigned long long)phx::hidpi::kScaledApertureOffset,
+           (unsigned long long)phx::hidpi::kScaledApertureBytes);
     if (IODeviceMemory *sm = IODeviceMemory::withRange(fBase, (IOPhysicalLength)fRowBytes * fHeight)) {
         fSurfMap = sm->map(kIOMapWriteCombineCache); sm->release();
     }
@@ -2844,22 +4463,47 @@ bool PhxAMDFB::start(IOService *provider)
     uint32_t hwCurArg = 0;
     if (PE_parse_boot_argn("phxfbhwcursor", &hwCurArg, sizeof hwCurArg) && hwCurArg == 1)
         __atomic_store_n(&gPhxHwCursor, 1, __ATOMIC_RELEASE);
+    // Item #47: resolve the initial 30-bit gate BEFORE IOFramebuffer::start queries the depth
+    // table (getPixelFormats / maxDepthIndex). Precedence: an explicit boot-arg disable, then a
+    // boot-arg enable, then the independent NVRAM variable phxfb-10bit. Fail closed to OFF.
+    char tenBitFlag[8];
+    uint32_t tenBitArg = 0;
+    bool tenBitBootArgEnable = false, tenBitBootArgDisable = false;
+    if (PE_parse_boot_argn("-phxfb10bit", tenBitFlag, sizeof tenBitFlag)) tenBitBootArgEnable = true;
+    if (PE_parse_boot_argn("phxfb10bit", &tenBitArg, sizeof tenBitArg)) {
+        // =1 enables. =0 is an explicit disable; a bare `phxfb10bit` (which parses as 0) also
+        // fails closed here rather than being guessed on.
+        if (tenBitArg == 1) tenBitBootArgEnable = true;
+        else tenBitBootArgDisable = true;
+    }
+    const phx::fb10::GateDecision tenBitGate = phx::fb10::resolveBootGate(
+        tenBitBootArgDisable, tenBitBootArgEnable, nvramTenBitGate());
+    __atomic_store_n(&gPhx10Bit, tenBitGate.enabled ? 1 : 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&gPhx10BitSource, (int)tenBitGate.source, __ATOMIC_RELEASE);
+    if (tenBitGate.enabled)
+        PFBLOG("phxfb10bit: 30-bit SDR requested via %s (verified against the live DP stream before it is offered)",
+               phx::fb10::gateSourceName(tenBitGate.source));
+    // CRITICAL ORDER: measureRefresh() validates the detailed panel timing and is the ONLY
+    // writer of fPanelTimingValid, which tenBitEligible() requires. IOFramebuffer::start()
+    // queries getPixelFormats()/getInformationForDisplayMode() before returning, so measuring
+    // afterwards would leave depth 1 ineligible for the whole first registration -- defeating a
+    // boot-arg/NVRAM opt-in. It uses only fPCI/fWidth/fHeight (all live here) and releases its
+    // temporary IOMemoryMap before returning, so running before IOFramebuffer::start() leaks
+    // nothing even if the start later fails.
+    measureRefresh();
     curInitBuffer();
     if (!IOFramebuffer::start(provider)) {
         curFreeBuffer();
+        if (fZcLock) { IOLockLock(fZcLock); hiDpiQuiesceLocked(); IOLockUnlock(fZcLock); }
         if (fBacklight) { fBacklight->detach(this); OSSafeReleaseNULL(fBacklight); }
         IOLockFree(fZcLock); fZcLock = nullptr;
         OSSafeReleaseNULL(fMmio); OSSafeReleaseNULL(fSurfMap); return false; }
     fVa = IORangeAllocator::withRange(kVaSize - 1, PAGE_SIZE, 0, IORangeAllocator::kLocking);
     poolInit();
     setProperty("built-in", kOSBooleanTrue);
-    setProperty("IOFBGammaWidth", 8ull, 32);
-    setProperty("IOFBGammaCount", 256ull, 32);
-    setProperty("DisplayGammaChannels", 3ull, 32);
-    setProperty("DisplayGammaEntryCount", 256ull, 32);
-    setProperty("DisplayGammaEntrySize", 1ull, 32);
+    publishGamma(false);   // gate off: IOFBGammaWidth 8 / count 256 / entry 1, exactly origin/main
     setProperty("PhxFBWidth", fWidth, 32); setProperty("PhxFBHeight", fHeight, 32);   // the AGDC's panel timing reads these
-    measureRefresh();
+    // measureRefresh() already ran before IOFramebuffer::start(); publish what it measured.
     setProperty("PhxFBDetailedTimingValid", fPanelTimingValid ? kOSBooleanTrue : kOSBooleanFalse);
     if (fPanelTimingValid) setProperty("PhxFBEstimatedPixelClock", fPanelTiming.pixelClock, 64);
     setProperty("PhxFBRefreshMilliHz", fRefreshMilliHz, 32);
@@ -2889,7 +4533,52 @@ bool PhxAMDFB::start(IOService *provider)
     // ring this framebuffer kept at handoff time names the head. Installed before the instance is published, so a
     // producer can never see an accepted lease with no way to give it back.
     phx::dcnzc::scaledRelease = &zcScaledReleaseThunk;
+    fHiDpiTrial = hiDpiTrialRequested();
+    if (fMmio) fScanout.wire(phx::hidpi::MmioOps{dcnMmioRead, dcnMmioWrite, fMmio},
+                             phx::hidpi::scanout::Timing{dcnDelayUs, nullptr, 10000, 50000});
+    fHiDpi.wire(&fScanout, &PhxAMDFB::hiDpiClock);
+    // The scaled transaction re-points the cursor inside its own OTG-locked address switch (and
+    // clears it before the native HOME), so no fetch ever sees a VA the live VMID cannot map.
+    fScanout.setCursorProgram(&PhxAMDFB::curScaledProgramThunk, this);
+    hiDpiTableInit();
+    IOLockLock(fZcLock);
+    if (fHiDpiTrial && kDcnScalerPathVerified && fHiDpi.ready()) {
+        gHiDpiFb = this;
+        phx::dcnzc::scaledResult = &PhxAMDFB::hiDpiResult;
+        phx::dcnzc::scaledHandoff = phxHiDpiHandoff;
+        fHiDpi.beginTrial();
+        // The OS programs framebuffer-scaled detailed timings only for a framebuffer that
+        // publishes kIOFBScalerInfoKey (IOGraphicsTypes.h: "will allow the OS to program
+        // detailed timings that are scaled to a displays native resolution"). Without it
+        // CoreDisplay composites at the raster, WindowServer keeps flipping raster-sized
+        // IOSurfaces and the #29 scaled handoff never sees a frame. Advertise exactly the
+        // proven backing (the DCN plan exists only for it); validateDetailedTiming refuses
+        // every other scaled geometry so those modes stay on the compositor path.
+        IODisplayScalerInformation scalerInfo{};
+        scalerInfo.scalerFeatures = kIOScaleCanUpSamplePixels | kIOScaleCanDownSamplePixels |
+                                    kIOScaleCanScaleInterlaced;   // 0xe
+        scalerInfo.maxHorizontalPixels = phx::dcnzc::kHidpiBackingW;
+        scalerInfo.maxVerticalPixels = phx::dcnzc::kHidpiBackingH;
+        setProperty(kIOFBScalerInfoKey, &scalerInfo, sizeof(scalerInfo));
+    }
+    fHiDpi.setRelease(&PhxAMDFB::hiDpiRelease, this);
+    IOLockUnlock(fZcLock);
+    // Publish the startup mode (and the aperture it implies) before WindowServer's first query:
+    // PhxAGDC reads these properties on every 0x921/0x711 call, and IOFramebuffer may fetch the
+    // aperture before the first setDisplayMode.
+    ensureModes();
+    publishCurrentMode();
+    // Cache the DCN register snapshot under fZcLock for the lock-free telemetry publication.
+    IOLockLock(fZcLock);
+    captureTenBitDcnLocked();
+    IOLockUnlock(fZcLock);
     __atomic_store_n(&gPhxFbInstance, this, __ATOMIC_RELEASE);
+    __atomic_store_n(&fStarted, true, __ATOMIC_RELEASE);
+    publishTenBitState();
+    // Layer 3: pair the teardown hold taken by stop(). On the first boot the engine is not
+    // initialised yet (a no-op); after a stop/restart of the same kext instance it releases the
+    // hold that kept the torn-down scanout safe. A fresh instance must not inherit it.
+    if (phxAccelIopAsyncReady()) phxAccelIopAsyncResumeAll();
     PFBLOG("panel published: %ux%u row %u at 0x%llx (vbl timer %s)", fWidth, fHeight, fRowBytes,
            (unsigned long long)fBase, fVblTimer ? "running" : "MISSING");
     return true;
@@ -2898,11 +4587,24 @@ bool PhxAMDFB::start(IOService *provider)
 void PhxAMDFB::stop(IOService *provider)
 {
     __atomic_store_n(&fStopping, true, __ATOMIC_RELEASE);
+    __atomic_store_n(&fStarted, false, __ATOMIC_RELEASE);
+    // Layer 3: prove no asynchronous flip is in flight or can program before the scanout and
+    // page tables below are torn down. No fZcLock is held here, so a bounded blocking drain is
+    // safe; a timeout demotes the gate and leaves the entries fail-closed.
+    if (phxAccelIopAsyncReady()) { phxAccelIopAsyncHoldAll(); (void)phxAccelIopAsyncDrainAll(); }
     if (phx::dcnzc::scaledRelease == &zcScaledReleaseThunk) phx::dcnzc::scaledRelease = nullptr;
     __atomic_store_n(&gPhxFbInstance, nullptr, __ATOMIC_RELEASE);
     gZcObs.enable(false);
     zcObsPublish();
     curDisableImmediate();
+    // Close #29 admission while MMIO is still valid and fZcLock still serialises the whole
+    // #30 producer domain. This drains an in-flight handoff: no callback can be inside the
+    // adapter once quiesce returns, and HOME is confirmed before any root is freed.
+    if (fZcLock) {
+        IOLockLock(fZcLock);
+        hiDpiQuiesceLocked();
+        IOLockUnlock(fZcLock);
+    }
     const IOReturn zcHomeResult = zcHome(true, phx::dcnzc::kHomeReasonStop);
     // The instance is going away: a terminal disable proof from it must not be
     // read as evidence for a later instance or a recovered rollback.
@@ -3009,6 +4711,54 @@ static int phxfb_zc_obs_dump_sysctl SYSCTL_HANDLER_ARGS
     return rc;
 }
 
+static bool dcnMmioRead(void *ctx, uint32_t reg, uint32_t &value)
+{
+    IOMemoryMap *map = (IOMemoryMap *)ctx;
+    if (!map || (uint64_t)(reg + 1) * 4 > map->getLength()) return false;
+    const volatile uint32_t *r = (const volatile uint32_t *)map->getVirtualAddress();
+    value = r[reg];
+    return true;
+}
+static bool dcnMmioWrite(void *ctx, uint32_t reg, uint32_t value)
+{
+    IOMemoryMap *map = (IOMemoryMap *)ctx;
+    if (!map || (uint64_t)(reg + 1) * 4 > map->getLength()) return false;
+    volatile uint32_t *r = (volatile uint32_t *)map->getVirtualAddress();
+    r[reg] = value;
+    // Serialize the posted MMIO write before the next register read (matching zcWrite), so a
+    // poll of a status bit never observes an earlier write still in flight.
+    __asm__ __volatile__("mfence" ::: "memory");
+    return true;
+}
+static void dcnDelayUs(void *, uint32_t us) { IODelay(us); }
+
+// The supervised trial's opt-in, default off. Separate from mode publication: this admits a
+// scaled frame onto the pipe, so it stays behind its own switch and a producer that exists.
+static bool hiDpiTrialRequested()
+{
+    uint32_t bootArg = 0;
+    if (PE_parse_boot_argn("phxfbhidpitrial", &bootArg, sizeof bootArg) && bootArg == 1) return true;
+    IORegistryEntry *opts = IORegistryEntry::fromPath("/options", gIODTPlane);
+    if (!opts) return false;
+    OSObject *property = opts->copyProperty("phxfb-hidpitrial");
+    opts->release();
+    const auto *data = OSDynamicCast(OSData, property);
+    const bool enabled = data && data->getLength() == 1 &&
+        *static_cast<const uint8_t *>(data->getBytesNoCopy()) == '1';
+    OSSafeReleaseNULL(property);
+    return enabled;
+}
+
+// #30 calls this from zcHandOffScaledLocked with fZcLock held; teardown takes fZcLock
+// exclusively around unpublishing and quiesce, so there is no separate entry lock and no
+// lock inversion. The instance pointer is only read/written under that same domain.
+static bool phxHiDpiHandoff(const phx::dcnzc::VerifiedBacking *backing, const uint64_t *pageTable,
+                            uint32_t pageCount, uint32_t rasterW, uint32_t rasterH, bool planVerified)
+{
+    PhxAMDFB *fb = gHiDpiFb;
+    return fb ? fb->hiDpiHandoff(backing, pageTable, pageCount, rasterW, rasterH, planVerified) : false;
+}
+
 static int phxfb_zerocopy_sysctl SYSCTL_HANDLER_ARGS
 {
     int value = __atomic_load_n(&gPhxZeroCopy, __ATOMIC_ACQUIRE);
@@ -3020,11 +4770,72 @@ static int phxfb_zerocopy_sysctl SYSCTL_HANDLER_ARGS
         if (fb) fb->zcEnableZeroCopy();
         else __atomic_store_n(&gPhxZeroCopy, 1, __ATOMIC_RELEASE);
     } else {
+        // Layer 3: close the asynchronous gate first, then prove no worker can program a flip
+        // before the zero-copy gate turns off and HOME is proven. Re-enabling zero-copy does not
+        // silently re-enable the asynchronous path; that stays an explicit second opt-in.
+        __atomic_store_n(&gPhxZcAsync, 0, __ATOMIC_RELEASE);
+        if (phxAccelIopAsyncReady()) (void)phxAccelIopAsyncDrainAll();
         if (fb) (void)fb->zcDisableRequest();
         else __atomic_store_n(&gPhxZeroCopy, 0, __ATOMIC_RELEASE);
     }
     // With no framebuffer there is no HOME proof to publish; stop() already
     // invalidated the instance that owned the previous one.
+    return 0;
+}
+
+// Item #47: debug.phxfb_10bit. The initial value is resolved at boot from the boot-arg /
+// independent NVRAM gate (see start()), but the sysctl is live: enabling re-evaluates
+// eligibility immediately and asks WindowServer to re-enumerate the depth table; disabling is
+// refused with EBUSY while depth 1 is committed (the next setDisplayMode restores the pipe).
+// EBUSY and never EAGAIN: XNU's sysctl_root() retries any handler that returns EAGAIN forever.
+static int phxfb_10bit_sysctl SYSCTL_HANDLER_ARGS
+{
+    int value = __atomic_load_n(&gPhx10Bit, __ATOMIC_ACQUIRE);
+    const int error = sysctl_handle_int(oidp, &value, 0, req);
+    if (error || !req->newptr) return error;
+    const int normalized = value ? 1 : 0;
+    PhxAMDFB *fb = __atomic_load_n(&gPhxFbInstance, __ATOMIC_ACQUIRE);
+    if (fb) {
+        const int rc = fb->tenBitGateSet(normalized != 0);
+        if (rc) return rc;
+    } else {
+        // No live framebuffer: keep the value for the next start to honour/observe.
+        __atomic_store_n(&gPhx10Bit, normalized, __ATOMIC_RELEASE);
+        __atomic_store_n(&gPhx10BitSource, (int)phx::fb10::kGateSysctl, __ATOMIC_RELEASE);
+    }
+    if (normalized)
+        PFBLOG("debug.phxfb_10bit=1 -- 30-bit SDR offered when the live DP stream verifies 10bpc");
+    else
+        PFBLOG("debug.phxfb_10bit=0 -- 8-bit only");
+    return 0;
+}
+
+// Item #47: read-only count of delivered depth-table refresh notifications. Proves in one
+// command whether the driver actually reached WindowServer after a runtime gate toggle.
+static int phxfb_10bit_notifies_sysctl SYSCTL_HANDLER_ARGS
+{
+    int value = (int)__atomic_load_n(&gPhx10BitNotifyCount, __ATOMIC_ACQUIRE);
+    return sysctl_handle_int(oidp, &value, 0, req);
+}
+
+// Layer 3: debug.phxfb_zc_async. Closing the gate drains the worker before the write returns, so
+// no asynchronous flip can be programmed after the disable. Enabling is the explicit operator
+// override: it clears a fail-closed drain latch (and the drain refcount that latch stranded) but
+// never releases a live power/mode hold. The worker re-reads all four gates before programming.
+static int phxfb_zc_async_sysctl SYSCTL_HANDLER_ARGS
+{
+    int value = __atomic_load_n(&gPhxZcAsync, __ATOMIC_ACQUIRE);
+    const int error = sysctl_handle_int(oidp, &value, 0, req);
+    if (error || !req->newptr) return error;
+    if (value) {
+        phxAccelIopAsyncClearFaultLatch();
+        __atomic_store_n(&gPhxZcAsync, 1, __ATOMIC_RELEASE);
+        PFBLOG("debug.phxfb_zc_async=1 -- PhxAMDFB zero-copy flips on the asynchronous worker (needs iop_async, iop_flip, phxfb_zerocopy)");
+    } else {
+        __atomic_store_n(&gPhxZcAsync, 0, __ATOMIC_RELEASE);
+        if (phxAccelIopAsyncReady()) (void)phxAccelIopAsyncDrainAll();
+        PFBLOG("debug.phxfb_zc_async=0 -- proven synchronous zero-copy path");
+    }
     return 0;
 }
 
@@ -3035,9 +4846,12 @@ static int phxfb_hwcursor_sysctl SYSCTL_HANDLER_ARGS
     if (error || !req->newptr) return error;
     const int normalized = value ? 1 : 0;
     __atomic_store_n(&gPhxHwCursor, normalized, __ATOMIC_RELEASE);
-    if (!normalized) {
-        if (PhxAMDFB *fb = __atomic_load_n(&gPhxFbInstance, __ATOMIC_ACQUIRE))
-            fb->hwCursorDisableImmediate();
-    }
+    // Retain the cached image on 1->0 and reprogram from it on 0->1, so the toggle is lossless
+    // without waiting for WindowServer to resend the cursor. The gate itself is stored first;
+    // hwCursorGateSet only acts on the hardware under fZcLock.
+    if (PhxAMDFB *fb = __atomic_load_n(&gPhxFbInstance, __ATOMIC_ACQUIRE))
+        fb->hwCursorGateSet(normalized != 0);
+    PFBLOG("debug.phxfb_hwcursor=%d -- DCN hardware cursor %s", normalized,
+           normalized ? "on (cached image programmed when zero-copy is armed)" : "off (image retained)");
     return 0;
 }

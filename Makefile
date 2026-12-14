@@ -36,13 +36,21 @@ TESTS = $(TEST_BIN_DIR)/test_rdna3_discovery_uma \
         $(TEST_BIN_DIR)/test_phx_dcn_zerocopy \
         $(TEST_BIN_DIR)/test_phx_dcn_home \
         $(TEST_BIN_DIR)/test_phx_dcn_handoff \
+        $(TEST_BIN_DIR)/test_phx_10bit_sdr \
+        $(TEST_BIN_DIR)/test_phx_zc_async \
+        $(TEST_BIN_DIR)/test_phx_zc_async_tsan \
         $(TEST_BIN_DIR)/test_phx_dcn_cursor \
         $(TEST_BIN_DIR)/test_phx_uma_pool \
         $(TEST_BIN_DIR)/test_phx_telemetry \
         $(TEST_BIN_DIR)/test_build34_dcn_page_layout \
         $(TEST_BIN_DIR)/test_build34_dcn_flip_readback \
         $(TEST_BIN_DIR)/test_nmplugin_video_decode_gate \
-        $(TEST_BIN_DIR)/test_phx_smu_pm
+        $(TEST_BIN_DIR)/test_nmplugin_packed_yuv422 \
+        $(TEST_BIN_DIR)/test_nmplugin_cache_integrity \
+        $(TEST_BIN_DIR)/test_nmplugin_app_profile \
+        $(TEST_BIN_DIR)/test_nmplugin_desc_array \
+        $(TEST_BIN_DIR)/test_phx_smu_pm \
+        $(TEST_BIN_DIR)/test_build34_bo_handle_dup
 
 .PHONY: all test clean kext fixtures
 
@@ -65,6 +73,18 @@ $(TEST_BIN_DIR)/test_phx_dcn_handoff: tests/test_phx_dcn_handoff.cpp src/phxacce
 
 $(TEST_BIN_DIR)/test_phx_dcn_home: tests/test_phx_dcn_home.cpp src/phxaccel/accel/phx_dcn_home.h src/phxaccel/accel/phx_dcn_zerocopy.h src/phxaccel/accel/phx_iop_copy.h | $(TEST_BIN_DIR)
 	$(CXX) $(CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all $< -o $@
+
+$(TEST_BIN_DIR)/test_phx_10bit_sdr: tests/test_phx_10bit_sdr.cpp \
+        src/amd/phx_dcn314_deepcolor.h src/phxaccel/accel/phxfb_10bit.h \
+        src/phxaccel/accel/nvrm-agdc-k5.h src/phxaccel/accel/phx_dcn_zerocopy.h \
+        src/phxaccel/accel/phx_dcn_handoff.h | $(TEST_BIN_DIR)
+	$(CXX) $(CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all -Isrc -Isrc/amd $< -o $@
+
+$(TEST_BIN_DIR)/test_phx_zc_async: tests/test_phx_zc_async.cpp src/phxaccel/accel/phx_zc_async.h src/phxaccel/nvrm_vram_abi.h | $(TEST_BIN_DIR)
+	$(CXX) $(CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all -Isrc $< -o $@
+
+$(TEST_BIN_DIR)/test_phx_zc_async_tsan: tests/test_phx_zc_async.cpp src/phxaccel/accel/phx_zc_async.h src/phxaccel/nvrm_vram_abi.h | $(TEST_BIN_DIR)
+	$(CXX) $(CXXFLAGS) -fsanitize=thread -Isrc $< -o $@
 
 $(TEST_BIN_DIR)/test_phx_dcn_cursor: tests/test_phx_dcn_cursor.cpp src/phxaccel/accel/phx_dcn_cursor.h src/phxaccel/accel/phx_dcn_zerocopy.h | $(TEST_BIN_DIR)
 	$(CXX) $(CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all $< -o $@
@@ -265,19 +285,68 @@ $(TEST_BIN_DIR)/test_phx_surf_provider: tests/test_phx_surf_provider.cpp tests/f
 	    $(TEST_BIN_DIR)/nvmtl_surf_share_provider.o \
 	    $(TEST_BIN_DIR)/phx_surf_share_c_real.o \
 	    src/uapi/phx_surf_share_client.cpp -framework IOKit -framework CoreFoundation -o $@
-
-$(TEST_BIN_DIR)/test_nmplugin_video_decode_gate: tests/test_nmplugin_video_decode_gate.c src/nmplugin/nvmtl_video_decode_gate.h | $(TEST_BIN_DIR)
-	$(CC) -std=c11 -Wall -Wextra -Werror -O2 $< -o $@
-
 $(TEST_BIN_DIR)/test_mesa_nominate: tests/test_mesa_nominate.cpp src/nmplugin/ac_darwin_nominate.h | $(TEST_BIN_DIR)
-	$(CXX) $(CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all $< -o $@
-
-# The one selector-23 export/import span rule (probe + NVMTLDriver) and the Shared-BO non-exec map policy.
-$(TEST_BIN_DIR)/test_surf_export_span: tests/test_surf_export_span.cpp src/uapi/phx_surf_span.h | $(TEST_BIN_DIR)
 	$(CXX) $(CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all $< -o $@
 
 $(TEST_BIN_DIR)/test_mesa_shared_noexec: tests/test_mesa_shared_noexec.cpp | $(TEST_BIN_DIR)
 	$(CXX) $(CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all $< -o $@
+
+$(TEST_BIN_DIR)/test_surf_export_span: tests/test_surf_export_span.cpp src/uapi/phx_surf_span.h | $(TEST_BIN_DIR)
+	$(CXX) $(CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all $< -o $@
+
+$(TEST_BIN_DIR)/test_nmplugin_video_decode_gate: tests/test_nmplugin_video_decode_gate.c src/nmplugin/nvmtl_video_decode_gate.h | $(TEST_BIN_DIR)
+	$(CC) -std=c11 -Wall -Wextra -Werror -O2 $< -o $@
+
+# CPU-only packed YCbCr 4:2:2 fixtures: colour bars, chroma order, frames and
+# IOSurface offsets. Never creates a Vulkan or Metal device.
+$(TEST_BIN_DIR)/test_nmplugin_packed_yuv422: tests/test_nmplugin_packed_yuv422.c src/nmplugin/nvmtl_packed_yuv422.h | $(TEST_BIN_DIR)
+	$(CC) -std=c11 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined -fno-sanitize-recover=all \
+		-Isrc/nmplugin $< -o $@
+
+$(TEST_BIN_DIR)/test_nmplugin_cache_integrity: tests/test_nmplugin_cache_integrity.c \
+        src/nmplugin/nvmtl_cache_rec.h src/nmplugin/nvmtl_cache_version.h | $(TEST_BIN_DIR)
+	$(CC) -std=gnu11 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined \
+	    -fno-sanitize-recover=all -Isrc/nmplugin $< -o $@
+
+$(TEST_BIN_DIR)/test_nmplugin_app_profile: tests/test_nmplugin_app_profile.c \
+        src/nmplugin/nvmtl_app_profile.h | $(TEST_BIN_DIR)
+	$(CC) -std=gnu11 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined \
+	    -fno-sanitize-recover=all -Isrc/nmplugin $< -o $@
+
+# radv-darwin BO handle returned twice (mesa-patches-build34/0009): the shim's bos[] table
+# against a fake kext with PhxBringup's exact lowest-free-slot scan and a park hook inside
+# BO_FREE. Self-contained (no Mesa checkout), CPU only. The suite build asserts the FIXED
+# order (clear-then-free + dup-branch free); the counterexample targets below assert the
+# unpatched order reproduces the TOCTOU and the kernel BO leak.
+BO_DUP_TEST = tests/test_build34_bo_handle_dup.c
+BO_DUP_SAN_FLAGS = -O1 -g -Wall -Wextra -Werror -fno-omit-frame-pointer -fno-sanitize-recover=all
+$(TEST_BIN_DIR)/test_build34_bo_handle_dup: $(BO_DUP_TEST) | $(TEST_BIN_DIR)
+	$(CC) -std=gnu11 $(BO_DUP_SAN_FLAGS) -fsanitize=address,undefined -DBO_TABLE_EXPECT_PATCHED=1 $< -o $@
+
+.PHONY: test-build34-bo-handle-dup test-build34-bo-handle-dup-tsan \
+        test-build34-bo-handle-dup-before test-build34-bo-handle-dup-patch
+test-build34-bo-handle-dup: $(TEST_BIN_DIR)/test_build34_bo_handle_dup
+	$(TEST_BIN_DIR)/test_build34_bo_handle_dup
+	python3 -B tests/test_build34_bo_handle_dup_patch.py
+
+test-build34-bo-handle-dup-tsan:
+	@mkdir -p $(TEST_BIN_DIR)
+	$(CC) -std=gnu11 -O1 -g -Wall -Wextra -Werror -fno-omit-frame-pointer -fno-sanitize-recover=all \
+	    -fsanitize=thread -DBO_TABLE_EXPECT_PATCHED=1 $(BO_DUP_TEST) -o $(TEST_BIN_DIR)/test_build34_bo_handle_dup_tsan
+	$(TEST_BIN_DIR)/test_build34_bo_handle_dup_tsan
+
+# The before-half: the same test compiled in the unpatched order must reproduce the dup,
+# the -EIO and the orphaned kernel BO (deterministically in test 1/2, under load in test 3).
+test-build34-bo-handle-dup-before:
+	@mkdir -p $(TEST_BIN_DIR)
+	$(CC) -std=gnu11 $(BO_DUP_SAN_FLAGS) -fsanitize=address,undefined -DBO_TABLE_EXPECT_PATCHED=0 \
+	    $(BO_DUP_TEST) -o $(TEST_BIN_DIR)/test_build34_bo_handle_dup_before
+	$(TEST_BIN_DIR)/test_build34_bo_handle_dup_before 2>/tmp/bo-handle-dup-before.stderr
+	@grep -q "kext returned BO handle .* twice" /tmp/bo-handle-dup-before.stderr && \
+	    echo "counterexample: unpatched order prints 'kext returned BO handle N twice' (expected)"
+
+test-build34-bo-handle-dup-patch:
+	python3 -B tests/test_build34_bo_handle_dup_patch.py
 
 test: $(TESTS) build/phx_surface_accept
 	python3 -B tests/test_release_pci_matches.py
@@ -286,9 +355,16 @@ test: $(TESTS) build/phx_surface_accept
 	python3 -B tests/test_nmplugin_release_logging.py
 	python3 -B tests/test_nmplugin_ws_mark_once.py
 	python3 -B tests/test_nmplugin_surface_epoch.py
+	python3 -B tests/test_nmplugin_device_loss.py
 	python3 -B tests/test_nmplugin_multisample_copy_guard.py
+	python3 -B tests/test_nmplugin_metal_capabilities.py
+	python3 -B tests/test_nmplugin_packed_yuv422.py
 	python3 -B tests/test_nmplugin_upload_ring.py
+	python3 -B tests/test_nmplugin_cache_wiring.py
+	python3 -B tests/test_nmplugin_app_profile_wiring.py
 	python3 -B tests/test_nmplugin_nmxvt_registration.py
+	python3 -B tests/test_nmplugin_wave_size.py
+	python3 -B tests/test_nmplugin_cswave32_mock.py
 	python3 -B tests/test_build34_wait_deadline.py
 	python3 -B tests/test_build34_ring_backpressure.py
 	python3 -B tests/test_build34_startup_recovery.py
@@ -302,6 +378,7 @@ test: $(TESTS) build/phx_surface_accept
 	python3 -B tests/test_build34_r3_eop_evidence.py
 	python3 -B tests/test_build34_r3_writeback_layout.py
 	python3 -B tests/test_build34_present_profile.py
+	python3 -B tests/test_build34_event_wait_benchmark.py
 	python3 -B tests/test_build34_present_copy.py
 	CXX="$(CXX)" python3 -B tests/test_build34_dcn_render_map.py
 	CXX="$(CXX)" python3 -B tests/test_build34_dcn_exact_writer.py
@@ -342,6 +419,7 @@ test: $(TESTS) build/phx_surface_accept
 	python3 -B tests/test_phx_vcndecode_tool.py
 	python3 -B tests/test_phx_home_snapshot.py
 	python3 -B tests/test_phx_surface_accept.py
+	python3 -B tests/test_phxfb_sysctl_registration.py
 	python3 -B tests/test_build34_vcn_uma_power_trial.py
 	python3 -B tests/test_phx_frameflow.py
 	python3 -B tests/test_a2_preflight_parse.py
@@ -361,6 +439,14 @@ test-surface-pair:
 
 fixtures:
 	bash tools/fetch_test_firmware.sh tests/fixtures/phoenix
+
+# Item #52: unified install / audit / upgrade / uninstall / rollback toolkit.
+# Fully offline: a temporary fake root plus mocked kmutil/codesign/csrutil/
+# diskutil/ocvalidate/launchctl/plutil, including mid-install rollback faults.
+.PHONY: test-installer
+test-installer:
+	bash -n tools/nullarc-ctl.sh
+	python3 -B tests/test_nullarc_installer.py -v
 
 R3_PREBOOT_PCI_OUT ?= $(TEST_BIN_DIR)/r3-preboot-pci
 
@@ -405,6 +491,7 @@ test-build34-uma-vram: $(TEST_BIN_DIR)/test_build34_uma_vram $(TEST_BIN_DIR)/tes
 	python3 -B tests/test_build34_bo_fence_retire.py
 	python3 -B tests/test_build34_smu_pm.py
 	python3 -B tests/test_build34_apu_mem_budgets.py
+	python3 -B tests/test_build34_combo_plan_a.py
 
 $(TEST_BIN_DIR)/test_build34_uma_vram: tests/test_build34_uma_vram.cpp tools/build34_uma_vram.h | $(TEST_BIN_DIR)
 	$(CXX) $(CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all $< -o $@
@@ -580,9 +667,23 @@ $(TEST_BIN_DIR)/test_nmplugin_sampler_key: tests/test_nmplugin_sampler_key.m src
 		-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer \
 		tests/test_nmplugin_sampler_key.m -framework Foundation -o $@
 
-.PHONY: test-nmplugin-sampler-key test-nmplugin-surface-key test-nmplugin-surface-epoch test-nmplugin-descriptor-mask test-nmplugin-refresh-surface-publish
+.PHONY: test-nmplugin-sampler-key test-nmplugin-surface-key test-nmplugin-surface-epoch test-nmplugin-descriptor-mask test-nmplugin-refresh-surface-publish test-nmplugin-metal-capabilities test-nmplugin-packed-yuv422
 test-nmplugin-sampler-key: $(TEST_BIN_DIR)/test_nmplugin_sampler_key
 	./$(TEST_BIN_DIR)/test_nmplugin_sampler_key
+
+# CPU-only packed YCbCr 4:2:2 contract, production mapping audit and fixtures.
+# Never creates a Vulkan or Metal device.
+test-nmplugin-packed-yuv422:
+	python3 -B tests/test_nmplugin_packed_yuv422.py
+
+$(TEST_BIN_DIR)/test_nmplugin_desc_array: tests/test_nmplugin_desc_array.c src/nmplugin/nvmtl_spirv_desc.h Makefile | $(TEST_BIN_DIR)
+	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g \
+		-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer \
+		-Isrc/nmplugin tests/test_nmplugin_desc_array.c -o $@
+
+.PHONY: test-nmplugin-desc-array
+test-nmplugin-desc-array: $(TEST_BIN_DIR)/test_nmplugin_desc_array
+	./$(TEST_BIN_DIR)/test_nmplugin_desc_array
 
 test-nmplugin-surface-key:
 	python3 tests/test_nmplugin_surface_key.py
@@ -596,10 +697,95 @@ test-nmplugin-descriptor-mask:
 test-nmplugin-refresh-surface-publish:
 	python3 -B tests/test_nmplugin_refresh_surface_publish.py
 
+# CPU-only conservative capability contract and RADV query-path checks.
+# Never creates a Vulkan or Metal device.
+test-nmplugin-metal-capabilities:
+	python3 -B tests/test_nmplugin_metal_capabilities.py
+
+# RDNA3 hardware ray tracing probe (tools/rtprobe): CPU-only analytic tests and
+# shader/header asset checks. The live probe itself needs the 780M and is run by
+# `make rtprobe` plus the documented environment; it is never part of `make test`.
+$(TEST_BIN_DIR)/test_rtprobe_analytic: tests/test_rtprobe_analytic.c tools/rtprobe/rtprobe_analytic.h Makefile | $(TEST_BIN_DIR)
+	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
+		-fno-sanitize-recover=all -fno-omit-frame-pointer $< -o $@
+
+.PHONY: test-rtprobe-analytic test-rtprobe-assets
+test-rtprobe-analytic: $(TEST_BIN_DIR)/test_rtprobe_analytic
+	./$(TEST_BIN_DIR)/test_rtprobe_analytic
+
+test-rtprobe-assets:
+	python3 -B tests/test_rtprobe_assets.py
+
+RTPROBE_VULKAN_INCLUDE ?= $(HOME)/gpu/Vulkan-Headers/include
+RTPROBE_VULKAN_LIB ?= /Library/GPUBundles/nvmtl/libvulkan.1.4.362.dylib
+
+.PHONY: rtprobe
+rtprobe:
+	tools/rtprobe/build.sh "$(RTPROBE_VULKAN_INCLUDE)" "$(RTPROBE_VULKAN_LIB)"
+
+# CPU-only Metal vertex-amplification -> Vulkan multiview mapping contract.
+# Never creates a Vulkan or Metal device.
+$(TEST_BIN_DIR)/test_nmplugin_vertex_amplification: tests/test_nmplugin_vertex_amplification.c src/nmplugin/nvmtl_vertex_amplification.h Makefile | $(TEST_BIN_DIR)
+	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
+		-fno-sanitize-recover=all -fno-omit-frame-pointer $< -o $@
+
+.PHONY: test-nmplugin-vertex-amplification
+test-nmplugin-vertex-amplification: $(TEST_BIN_DIR)/test_nmplugin_vertex_amplification
+	./$(TEST_BIN_DIR)/test_nmplugin_vertex_amplification
+
+# Live OpenGL (GL-over-Metal -> NVMTL -> RADV) offscreen probe: shader, texture,
+# depth test, MSAA resolve, sRGB and a legacy 2.1 context. Needs a live GPU.
+GLFBO_PROBE_OUT ?= build/glfbo_probe
+$(GLFBO_PROBE_OUT): tools/mtlprobe/glfbo_probe.c Makefile | $(TEST_BIN_DIR)
+	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g $< -framework OpenGL -o $@
+
+.PHONY: glfbo-probe
+glfbo-probe: $(GLFBO_PROBE_OUT)
+
 .PHONY: test-nmplugin-video-decode
 test-nmplugin-video-decode: $(TEST_BIN_DIR)/test_nmplugin_video_decode_gate
 	./$(TEST_BIN_DIR)/test_nmplugin_video_decode_gate
 	python3 -B tests/test_nmplugin_nmxvt_registration.py
+
+# Selector 23 surface-share suites: the client state machine, Hello decode, production publish chain, the plugin
+# glue's provider/two-phase/grant-refcounting paths, the nomination seam, the export/import span rule and the
+# Shared-BO non-exec policy. All offline (fake kernel / CPU fixtures; no device, kext or Metal/Vulkan object).
+SURFSHARE_TESTS = test_surf_share_client test_surf_share_hello_decode test_surf_share_publish \
+                  test_nvmtl_publish test_surf_share_renegotiate test_surf_share_two_phase \
+                  test_phx_surf_provider test_mesa_nominate test_mesa_shared_noexec test_surf_export_span
+
+.PHONY: test-nmplugin-surfshare
+test-nmplugin-surfshare: $(addprefix $(TEST_BIN_DIR)/,$(SURFSHARE_TESTS))
+	@for t in $(SURFSHARE_TESTS); do echo "Running $(TEST_BIN_DIR)/$$t..."; ./$(TEST_BIN_DIR)/$$t || exit 1; done
+	@echo "test-nmplugin-surfshare: OK ($(words $(SURFSHARE_TESTS)) suites)"
+
+.PHONY: test-nmplugin-surface-epoch
+test-nmplugin-surface-epoch:
+	python3 -B tests/test_nmplugin_surface_epoch.py
+
+.PHONY: test-nmplugin-cache-integrity
+test-nmplugin-cache-integrity: $(TEST_BIN_DIR)/test_nmplugin_cache_integrity
+	./$(TEST_BIN_DIR)/test_nmplugin_cache_integrity
+
+.PHONY: test-nmplugin-cache-wiring
+test-nmplugin-cache-wiring:
+	python3 -B tests/test_nmplugin_cache_wiring.py
+
+.PHONY: test-nmplugin-wave-size
+test-nmplugin-wave-size:
+	python3 -B tests/test_nmplugin_wave_size.py
+
+.PHONY: test-nmplugin-descriptor-array
+test-nmplugin-descriptor-array: $(TEST_BIN_DIR)/test_nmplugin_desc_array
+	./$(TEST_BIN_DIR)/test_nmplugin_desc_array
+
+.PHONY: test-nmplugin-device-loss
+test-nmplugin-device-loss:
+	python3 -B tests/test_nmplugin_device_loss.py
+
+.PHONY: test-nmplugin-app-profile-wiring
+test-nmplugin-app-profile-wiring:
+	python3 -B tests/test_nmplugin_app_profile_wiring.py
 
 # Narrow plugin PR backports: Foundation/POSIX only, no Metal device creation.
 .PHONY: test-upstream34-plugin-prs
@@ -927,3 +1113,13 @@ build36-surface-package:
 	@test -n "$(KERNEL_SDK_REPO)" || (echo "Set KERNEL_SDK_REPO to the MacKernelSDK checkout"; exit 2)
 	python3 -B tools/build36_surface_package.py --sdk-repo "$(KERNEL_SDK_REPO)"
 	@echo "build36-surface-package: OK (build/phx30)"
+
+# Local AI safety wrapper: offline interlock/report tests, no GPU dependency.
+.PHONY: test-ai
+test-ai:
+	python3 -B -m unittest discover -s tests/ai -p 'test_*.py' -v
+
+# Live 780M device audit and runtime Wave32 proof (requires the Build34 stack).
+.PHONY: audit-ai
+audit-ai:
+	tools/ai/nullarc-ai.sh audit
