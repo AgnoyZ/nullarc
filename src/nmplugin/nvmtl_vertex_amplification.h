@@ -16,10 +16,13 @@
  * (VK_KHR_multiview, maxMultiviewViewCount=8 on RADV gfx1103), but the
  * deployed libnvmtl_translate.dylib does not lower Metal's
  * [[amplification_id]] to SPIR-V BuiltIn ViewIndex (its 2.4.1/native wrapper
- * ABI has no vertex-amplification option). Enabling multiview without that
- * lowering would draw both views with identical geometry, so the plugin keeps
- * supportsVertexAmplificationCount:2 NO until the translator carries it. This
- * planner is the tested core the render encoder will use once it does.
+ * ABI has no vertex-amplification option). A shader carrying the attribute
+ * compiles, but the translated SPIR-V substitutes constants 0 for
+ * amplification_id and 1 for amplification_count and declares no ViewIndex
+ * builtin, so both amplified views would draw identical geometry. The plugin
+ * therefore keeps supportsVertexAmplificationCount:2 NO until the translator
+ * carries it. This planner is the tested core the render encoder will use
+ * once it does.
  */
 
 #define NVMTL_VA_MAX_VIEWS 2u /* Metal documents at most two amplified views. */

@@ -737,6 +737,18 @@ test-rtprobe-analytic: $(TEST_BIN_DIR)/test_rtprobe_analytic
 test-rtprobe-assets:
 	python3 -B tests/test_rtprobe_assets.py
 
+# Metal end-to-end ray-tracing probe (tools/rtprobe/mtl_rt_probe.m). This target
+# only compiles it against the macOS SDK; the live run is a separate, Wave32-
+# interlocked step (`make mtl-rtprobe` plus the documented environment).
+$(TEST_BIN_DIR)/mtl_rt_probe: tools/rtprobe/mtl_rt_probe.m tools/rtprobe/rtprobe_analytic.h Makefile | $(TEST_BIN_DIR)
+	xcrun clang -O1 -g -fobjc-arc -Wall -Wextra -Werror -Itools/rtprobe \
+		tools/rtprobe/mtl_rt_probe.m -framework Foundation -framework Metal -o $@
+
+.PHONY: mtl-rtprobe test-mtl-rtprobe-assets
+mtl-rtprobe: $(TEST_BIN_DIR)/mtl_rt_probe
+test-mtl-rtprobe-assets:
+	python3 -B tests/test_mtl_rtprobe_assets.py
+
 RTPROBE_VULKAN_INCLUDE ?= $(HOME)/gpu/Vulkan-Headers/include
 RTPROBE_VULKAN_LIB ?= /Library/GPUBundles/nvmtl/libvulkan.1.4.362.dylib
 
@@ -1144,6 +1156,21 @@ test-ai:
 .PHONY: audit-ai
 audit-ai:
 	tools/ai/nullarc-ai.sh audit
+
+# Bounded, Wave32-interlocked Metal/MPS sanity probe (tools/ai/phx_mtl_audit.m).
+# Compiling needs only the macOS SDK; --wave/--mps refuse to dispatch unless the
+# Wave32 interlock and clean Phx counters are present.
+PHX_MTL_AUDIT_OUT ?= build/ai/phx_mtl_audit
+$(PHX_MTL_AUDIT_OUT): tools/ai/phx_mtl_audit.m Makefile
+	mkdir -p $(dir $@)
+	xcrun clang -O1 -g -fobjc-arc -Wall -Wextra -Werror \
+		tools/ai/phx_mtl_audit.m -framework Foundation -framework Metal \
+		-framework MetalPerformanceShaders -o $@
+
+.PHONY: phx-mtl-audit test-phx-mtl-audit-assets
+phx-mtl-audit: $(PHX_MTL_AUDIT_OUT)
+test-phx-mtl-audit-assets:
+	python3 -B tests/test_phx_mtl_audit_assets.py
 
 # ---- VCN 4.0.2 VideoToolbox hardware decode + encode plugin (libphxvcnvt.dylib) ----
 VCN_SAN = -fsanitize=address,undefined -fno-sanitize-recover=all
