@@ -322,6 +322,7 @@ private:
         uint32_t *maxCopyUsPtr() const { return const_cast<uint32_t *>(&maxCopyUs_); }
         int32_t  *arenaSourcePtr() const { return const_cast<int32_t *>(&arenaSource_); }
         int32_t  *copyModePtr() const { return const_cast<int32_t *>(&copyMode_); }
+        int32_t  *powerDownModePtr() const { return const_cast<int32_t *>(&powerDownMode_); }
 
         // The fixed bring-up layout (mirrors tools/phxctl/vcnboot.cpp): 4 MiB above the 4 GiB UMA carve-out's TMR.
         uint64_t stackOff_ = 0, contextOff_ = 0, fwSharedOff_ = 0, ringOff_ = 0, fenceOff_ = 0, windowsEnd_ = 0;
@@ -352,6 +353,9 @@ private:
         volatile int32_t  arenaSource_ = 0;
         // debug.phx_vcn_copy_mode: 0 (default) = <= 4 MiB WB copyback chunk over fbPhys_; 1 = WC chunk; 2 = BAR0 aper.
         volatile int32_t  copyMode_ = 0;
+        // debug.phx_vcn_powerdown_mode: 0 (default) = Linux vcn_v4_0_stop_dpg_mode + SMU PowerDownVcn;
+        // 1 = dpgStop only (skip SMU PowerDownVcn); 2 = keep-powered (skip dpgStop and SMU PowerDownVcn).
+        volatile int32_t  powerDownMode_ = 0;
         phx_os_mutex *arenaLock_ = nullptr;
         // The MC-VA -> frame-buffer-PA page table the kernel programs into a coherent context's MMHUB VMID. Freed in
         // teardown().

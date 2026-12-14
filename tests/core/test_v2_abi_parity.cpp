@@ -575,17 +575,20 @@ static void testVcnDpgBootContract() {
     CHECK(pu.find("bootWptr_ = target;") < pu.rfind("return phx::Status::Ok;"));
     CHECK(pu.find("return fail();") < pu.rfind("return phx::Status::Ok;"));
 
-    // A clean DPG stop drops the mode bits so the next 0 -> 1 cycle starts from a fresh UVD_POWER_STATUS, and
-    // Stage 5A forces the teardown without a short-circuit chain.
+    // A clean DPG stop matches Linux vcn_v4_0_stop_dpg_mode() verbatim: set FW_QUEUE_DPG_HOLD_OFF in
+    // fw_shared->sq.queue_mode (byte 1 = 2u << 8), clear ONLY UVD_PG_MODE_MASK (bit 2, 0x4u) while preserving
+    // bit 0 and UVD_PG_EN (bit 8), and never execute non-DPG soft-reset RMW on gated DPG tiles.
     const std::string ds = functionBody(svc, "bool PhxBringup::VcnHw::dpgStop(");
     CHECK(!ds.empty());
-    CHECK(has(ds, "pwr & ~0x105u"));
-    CHECK(has(ds, "if (!cleanIdle)"));
+    CHECK(has(ds, "pwrBefore & ~0x4u"));
+    CHECK(!has(ds, "pwr & ~0x105u"));
+    CHECK(!has(ds, "kSoftResetLmi"));
     CHECK(!has(ds, "ok = ok &&"));
     const std::string pd = functionBody(svc, "phx::Status PhxBringup::VcnHw::powerDown(");
     CHECK(!pd.empty());
-    CHECK(has(pd, "sq | 2u"));   // FW_QUEUE_DPG_HOLD_OFF
-    CHECK(pd.find("sq | 2u") < pd.find("dpgStop()"));
+    CHECK(has(pd, "sq | (2u << 8)"));   // FW_QUEUE_DPG_HOLD_OFF in queue_mode (byte 1)
+    CHECK(!has(pd, "sq | 2u)"));
+    CHECK(pd.find("sq | (2u << 8)") < pd.find("dpgStop()"));
 }
 
 int main() {
