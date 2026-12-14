@@ -45,8 +45,25 @@ static int read_counters(long long v[5])
 {
     int all = 1;
     for (int i = 0; i < 5; i++) {
-        size_t n = sizeof v[i];
-        if (sysctlbyname(kCounters[i], &v[i], &n, NULL, 0) != 0) { v[i] = -1; all = 0; }
+        /* The Phx counters are int32_t in the kernel, but sysctlbyname() reports
+           the actual value width through n. Read into a zeroed uint64_t so the
+           bytes past n are never stale, then widen the int32_t cleanly. */
+        uint64_t raw = 0;
+        size_t n = sizeof raw;
+        v[i] = 0;
+        if (sysctlbyname(kCounters[i], &raw, &n, NULL, 0) != 0) { v[i] = -1; all = 0; continue; }
+        if (n == sizeof(int32_t)) {
+            int32_t v32 = 0;
+            memcpy(&v32, &raw, sizeof v32);
+            v[i] = (long long)v32;
+        } else if (n == sizeof(int64_t)) {
+            int64_t v64 = 0;
+            memcpy(&v64, &raw, sizeof v64);
+            v[i] = (long long)v64;
+        } else {
+            v[i] = -1;
+            all = 0;
+        }
     }
     return all;
 }
