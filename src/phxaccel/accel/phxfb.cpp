@@ -568,6 +568,7 @@ class PhxAMDFB : public IOFramebuffer {
     // means the sysctl thread never touches MMIO to answer a telemetry read.
     volatile uint32_t fDcnHubpFmt = 0, fDcnCnvcFmt = 0, fDcnFmtCtl = 0;
     volatile uint32_t fDcnDpPixFmt = 0, fDcnDpMsa = 0, fDcnDpVidStream = 0, fDcnPixclkResync = 0;
+    volatile uint32_t fDcnDpLink = 0;   // DP0_DP_LINK_CNTL (all eight captured registers)
     volatile bool fDcnSnapValid = false;
     // Set once enableController-equivalent startup completed (start() published the mode); the
     // refresh notification is only ever delivered for a started, not-stopping framebuffer.
@@ -3185,6 +3186,7 @@ private:
         fDcnDpMsa = snap.dpMsaColorimetry;
         fDcnDpVidStream = snap.dpVidStreamCntl;
         fDcnPixclkResync = snap.pixclkResync;
+        fDcnDpLink = snap.dpLinkCntl;
         fDcnSnapValid = snap.valid;
     }
 
@@ -3268,6 +3270,7 @@ public:
         snap.dpMsaColorimetry = fDcnDpMsa;
         snap.dpVidStreamCntl = fDcnDpVidStream;
         snap.pixclkResync = fDcnPixclkResync;
+        snap.dpLinkCntl = fDcnDpLink;
         snap.valid = fDcnSnapValid;
         setProperty("PhxFB10BitDcnValid", (unsigned long long)(snap.valid ? 1u : 0u), 32);
         setProperty("PhxFB10BitHubpFmt", (unsigned long long)snap.hubpSurfaceConfig, 32);
@@ -3276,6 +3279,7 @@ public:
         setProperty("PhxFB10BitDpPixFmt", (unsigned long long)snap.dpPixelFormat, 32);
         setProperty("PhxFB10BitDpMsa", (unsigned long long)snap.dpMsaColorimetry, 32);
         setProperty("PhxFB10BitDpVidStream", (unsigned long long)snap.dpVidStreamCntl, 32);
+        setProperty("PhxFB10BitDpLink", (unsigned long long)snap.dpLinkCntl, 32);
         char snapshot[192];
         (void)phx::fb10::formatDcnSnapshot(snapshot, sizeof snapshot, snap);
         setProperty("PhxFB10BitDcnRegs", snapshot);
@@ -4206,6 +4210,14 @@ bool PhxAMDFB::start(IOService *provider)
     if (tenBitGate.enabled)
         PFBLOG("phxfb10bit: 30-bit SDR requested via %s (verified against the live DP stream before it is offered)",
                phx::fb10::gateSourceName(tenBitGate.source));
+    // CRITICAL ORDER: measureRefresh() validates the detailed panel timing and is the ONLY
+    // writer of fPanelTimingValid, which tenBitEligible() requires. IOFramebuffer::start()
+    // queries getPixelFormats()/getInformationForDisplayMode() before returning, so measuring
+    // afterwards would leave depth 1 ineligible for the whole first registration -- defeating a
+    // boot-arg/NVRAM opt-in. It uses only fPCI/fWidth/fHeight (all live here) and releases its
+    // temporary IOMemoryMap before returning, so running before IOFramebuffer::start() leaks
+    // nothing even if the start later fails.
+    measureRefresh();
     curInitBuffer();
     if (!IOFramebuffer::start(provider)) {
         curFreeBuffer();
@@ -4218,7 +4230,7 @@ bool PhxAMDFB::start(IOService *provider)
     setProperty("built-in", kOSBooleanTrue);
     publishGamma(false);   // gate off: IOFBGammaWidth 8 / count 256 / entry 1, exactly origin/main
     setProperty("PhxFBWidth", fWidth, 32); setProperty("PhxFBHeight", fHeight, 32);   // the AGDC's panel timing reads these
-    measureRefresh();
+    // measureRefresh() already ran before IOFramebuffer::start(); publish what it measured.
     setProperty("PhxFBDetailedTimingValid", fPanelTimingValid ? kOSBooleanTrue : kOSBooleanFalse);
     if (fPanelTimingValid) setProperty("PhxFBEstimatedPixelClock", fPanelTiming.pixelClock, 64);
     setProperty("PhxFBRefreshMilliHz", fRefreshMilliHz, 32);

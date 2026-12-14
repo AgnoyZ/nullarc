@@ -51,5 +51,69 @@ class SysctlRegistrationTests(unittest.TestCase):
         self.assertIn("phxfb_10bit", self.registered)
 
 
+# Item #47 Stage 5A review fix: ordering inside PhxAMDFB::start() is correctness-critical.
+# measureRefresh() is the only writer of fPanelTimingValid, which tenBitEligible() requires.
+# If it runs after IOFramebuffer::start(provider), IOFramebuffer's first getPixelFormats()/
+# maxDepthIndex queries see depth 1 as ineligible, defeating both -phxfb10bit and
+# nvram phxfb-10bit=1 at boot. The NVRAM gate read must also precede that call.
+START_BODY = re.compile(
+    r"bool\s+PhxAMDFB::start\s*\(\s*IOService\s*\*\s*provider\s*\)\s*\{(.*?)\n\}",
+    re.S,
+)
+CAPTURE_BODY = re.compile(
+    r"void\s+captureTenBitDcnLocked\s*\(\s*\)\s*\{(.*?)\n    \}", re.S
+)
+PUBLISH_BODY = re.compile(
+    r"void\s+publishTenBitState\s*\(\s*\)\s*\{(.*?)\n    \}", re.S
+)
+
+
+class StartupOrderTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.src = SOURCE.read_text()
+        match = START_BODY.search(cls.src)
+        if match is None:
+            raise AssertionError("PhxAMDFB::start body not found in phxfb.cpp")
+        cls.start = match.group(1)
+        if "IOFramebuffer::start(provider)" not in cls.start:
+            raise AssertionError("IOFramebuffer::start(provider) not found in start()")
+
+    def test_measure_refresh_precedes_framebuffer_start(self):
+        self.assertIn("measureRefresh();", self.start)
+        self.assertLess(
+            self.start.index("measureRefresh();"),
+            self.start.index("IOFramebuffer::start(provider)"),
+            "measureRefresh() must run before IOFramebuffer::start(provider): "
+            "otherwise fPanelTimingValid is false during the first depth-table query",
+        )
+
+    def test_nvram_gate_precedes_framebuffer_start(self):
+        self.assertIn("nvramTenBitGate()", self.start)
+        self.assertLess(
+            self.start.index("nvramTenBitGate()"),
+            self.start.index("IOFramebuffer::start(provider)"),
+            "the phxfb-10bit NVRAM gate must be resolved before IOFramebuffer::start()",
+        )
+
+
+class DcnTelemetryTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.src = SOURCE.read_text()
+
+    def test_dp_link_is_captured(self):
+        match = CAPTURE_BODY.search(self.src)
+        self.assertIsNotNone(match, "captureTenBitDcnLocked() body not found")
+        self.assertIn("fDcnDpLink = snap.dpLinkCntl;", match.group(1))
+
+    def test_dp_link_is_restored_and_published(self):
+        match = PUBLISH_BODY.search(self.src)
+        self.assertIsNotNone(match, "publishTenBitState() body not found")
+        body = match.group(1)
+        self.assertIn("snap.dpLinkCntl = fDcnDpLink;", body)
+        self.assertIn('setProperty("PhxFB10BitDpLink"', body)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
