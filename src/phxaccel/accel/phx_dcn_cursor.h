@@ -31,13 +31,22 @@ inline constexpr uint32_t kCurCtlPitchShift = 16u;
 inline constexpr uint32_t kCurCtlPitchMask = 0x3u << kCurCtlPitchShift;
 inline constexpr uint32_t kCurCtlLinesPerChunkShift = 24u;
 inline constexpr uint32_t kCurCtlLinesPerChunkMask = 0x1fu << kCurCtlLinesPerChunkShift;
+// Trusted Memory Zone and the position/rotation/mirroring bypass are not part of any cursor format
+// this driver produces: the cursor BO is ordinary write-back system memory, and IOFramebuffer always
+// hands over an axis-aligned top-left pixel rectangle. Both bits must be owned and cleared instead
+// of inheriting a boot/firmware value (a set TMZ makes the fetch read the BO as protected memory).
+inline constexpr uint32_t kCurCtlTmz = 1u << 12;
+inline constexpr uint32_t kCurCtlXyPositionRotationMirroringBypass = 1u << 20;
 
-// CNVC_CUR0_CURSOR0_CONTROL fields
+// CNVC_CUR0_CURSOR0_CONTROL fields (dcn_3_1_4_sh_mask.h:21237-21250)
 inline constexpr uint32_t kCnvcCur0Enable = 1u << 0;
 inline constexpr uint32_t kCnvcCur0ExpansionMask = 1u << 1;
+inline constexpr uint32_t kCnvcCur0PixInvMask = 1u << 2;         // CUR0_PIX_INV_MODE
 inline constexpr uint32_t kCnvcCur0RomEnMask = 1u << 3;
 inline constexpr uint32_t kCnvcCur0ModeShift = 4u;
 inline constexpr uint32_t kCnvcCur0ModeMask = 0x7u << kCnvcCur0ModeShift;
+inline constexpr uint32_t kCnvcCur0PixelAlphaModMask = 1u << 7;  // CUR0_PIXEL_ALPHA_MOD_EN
+inline constexpr uint32_t kCnvcCur0UpdatePending = 1u << 16;     // status; left to the hardware
 
 // HUBPREQ0_CURSOR_SETTINGS fields
 inline constexpr uint32_t kCurSettingsChunkHdlAdjust = 3u << 8;
@@ -134,6 +143,7 @@ inline constexpr uint32_t encodeCursorSize(uint32_t width, uint32_t height) {
 inline constexpr uint32_t encodeCursorControl(uint32_t prior, bool enable, uint32_t mode,
                                               uint32_t hwPitch, uint32_t lpc) {
     constexpr uint32_t kClearMask = kCurCtlEnable | kCurCtlReqMode | kCurCtlMagnify2x |
+        kCurCtlTmz | kCurCtlXyPositionRotationMirroringBypass |
         kCurCtlModeMask | kCurCtlPitchMask | kCurCtlLinesPerChunkMask;
     uint32_t value = (prior & ~kClearMask) | kCurCtlReqMode;
     if (enable) value |= kCurCtlEnable;
@@ -143,9 +153,18 @@ inline constexpr uint32_t encodeCursorControl(uint32_t prior, bool enable, uint3
     return value;
 }
 
+// The CNVC cursor block is the color stage of the cursor: it must be programmed from the driver's
+// own format contract, never from whatever the firmware/GOP left behind. The inherited value on
+// this ASIC has CUR0_PIX_INV_MODE (bit 2) and CUR0_PIXEL_ALPHA_MOD_EN (bit 7) set -- the Linux
+// amdgpu trace of this exact machine reads/writes 0x00010084 on 0x041b1 -- and amdgpu's DPP cursor
+// code only read-modify-writes MODE/EXPANSION_MODE/ROM_EN, so it preserves both bits. This driver
+// feeds convertCursorImage()'s unpremultiplied ARGB (transparent padding 0x00000000) and owns the
+// whole color path, so it clears both bits and every mode/enable bit it writes. Bit 16
+// (CUR0_UPDATE_PENDING) is a hardware status bit and is deliberately preserved by the RMW.
 inline constexpr uint32_t encodeCnvcCursorControl(uint32_t prior, bool enable, uint32_t mode) {
     constexpr uint32_t kClearMask = kCnvcCur0Enable | kCnvcCur0ExpansionMask |
-        kCnvcCur0RomEnMask | kCnvcCur0ModeMask;
+        kCnvcCur0PixInvMask | kCnvcCur0RomEnMask | kCnvcCur0ModeMask |
+        kCnvcCur0PixelAlphaModMask;
     uint32_t value = prior & ~kClearMask;
     if (enable) value |= kCnvcCur0Enable;
     value |= (mode & 0x7u) << kCnvcCur0ModeShift;
@@ -322,6 +341,50 @@ inline bool repackCursorImage32(const uint32_t *src, uint32_t width, uint32_t he
         for (uint32_t col = 0; col < width; ++col) dstRow[col] = srcRow[col];
         for (uint32_t col = width; col < pitchPixels; ++col) dstRow[col] = 0u;
     }
+    return true;
+}
+
+// Read-only diagnostics for the live cursor A/B. The published form is the IORegistry property
+// "PhxFBHwCurDiag", refreshed only when a new cursor image is installed (or the runtime gate is
+// toggled), never from setCursorState()'s move path. The counts describe exactly the pixels the DCN
+// cursor fetch will read from the BO: width x height at pitchPixels, alpha in bits 31:24 of each
+// little-endian ARGB word. `opaqueWhite` is the white-square signature: a fully opaque white pixel
+// is what a broken inversion/alpha-modifier stage turns transparent padding into.
+struct CursorImageStats {
+    uint32_t pixels = 0;
+    uint32_t alphaZero = 0;     // alpha == 0x00: transparent padding
+    uint32_t alphaOpaque = 0;   // alpha == 0xff
+    uint32_t alphaPartial = 0;  // 0 < alpha < 0xff: antialiased edges
+    uint32_t nonZero = 0;       // any channel non-zero
+    uint32_t opaqueWhite = 0;   // 0xffffffff
+    uint32_t first = 0;         // pixel (0, 0)
+    uint32_t center = 0;        // pixel (height / 2, width / 2)
+    uint32_t last = 0;          // pixel (height - 1, width - 1)
+};
+
+inline bool computeCursorImageStats(const uint32_t *pixels, uint32_t width, uint32_t height,
+                                    uint32_t pitchPixels, uint32_t capacityPixels,
+                                    CursorImageStats &out) {
+    out = CursorImageStats{};
+    if (!pixels || !width || !height || width > kMaxCursorDim || height > kMaxCursorDim) return false;
+    if (pitchPixels < width || (pitchPixels != 64u && pitchPixels != 128u)) return false;
+    if (static_cast<uint64_t>(pitchPixels) * height > capacityPixels) return false;
+    out.pixels = width * height;
+    for (uint32_t row = 0; row < height; ++row) {
+        const uint32_t *srcRow = pixels + static_cast<uint64_t>(row) * pitchPixels;
+        for (uint32_t col = 0; col < width; ++col) {
+            const uint32_t px = srcRow[col];
+            const uint32_t alpha = px >> 24;
+            if (alpha == 0u) ++out.alphaZero;
+            else if (alpha == 0xffu) ++out.alphaOpaque;
+            else ++out.alphaPartial;
+            if (px != 0u) ++out.nonZero;
+            if (px == 0xffffffffu) ++out.opaqueWhite;
+        }
+    }
+    out.first = pixels[0];
+    out.center = pixels[static_cast<uint64_t>(height / 2u) * pitchPixels + (width / 2u)];
+    out.last = pixels[static_cast<uint64_t>(height - 1u) * pitchPixels + (width - 1u)];
     return true;
 }
 
