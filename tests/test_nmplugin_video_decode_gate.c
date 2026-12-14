@@ -25,6 +25,28 @@ int main(void)
     expect("Intel excluded from AMD fork", nvmtl_nmxvt_registration_allowed(0x8086, "Zen", "1"), 0);
     expect("missing process refused", nvmtl_nmxvt_registration_allowed(0x1002, NULL, "1"), 0);
 
+    /* Both opt-in spellings resolve through nvmtl_vcnvt_opt_in: NVMTL_VCNVT (conf) and NMXVT (env). */
+    expect("conf spelling accepted", nvmtl_vcnvt_opt_in("1", NULL) != NULL, 1);
+    expect("legacy env spelling accepted", nvmtl_vcnvt_opt_in(NULL, "1") != NULL, 1);
+    expect("conf spelling beats an off env spelling", nvmtl_vcnvt_opt_in("1", "0") != NULL, 1);
+    expect("legacy spelling survives an off conf spelling", nvmtl_vcnvt_opt_in("0", "1") != NULL, 1);
+    expect("unset is off", nvmtl_vcnvt_opt_in(NULL, NULL) == NULL, 1);
+    expect("zero conf is off", nvmtl_vcnvt_opt_in("0", NULL) == NULL, 1);
+    expect("noncanonical conf refused", nvmtl_vcnvt_opt_in("true", NULL) == NULL, 1);
+    expect("noncanonical legacy refused", nvmtl_vcnvt_opt_in(NULL, "yes") == NULL, 1);
+    expect("empty strings refused", nvmtl_vcnvt_opt_in("", "") == NULL, 1);
+
+    /* The conf spelling reaches the same registration gate, including the WindowServer exclusion. */
+    expect("conf spelling enables AMD registration",
+           nvmtl_nmxvt_registration_allowed(0x1002, "QuickTime Player",
+                                            nvmtl_vcnvt_opt_in("1", NULL)), 1);
+    expect("conf spelling still excludes WindowServer",
+           nvmtl_nmxvt_registration_allowed(0x1002, "WindowServer",
+                                            nvmtl_vcnvt_opt_in("1", NULL)), 0);
+    expect("legacy spelling enables AMD registration",
+           nvmtl_nmxvt_registration_allowed(0x1002, "Zen",
+                                            nvmtl_vcnvt_opt_in(NULL, "1")), 1);
+
     if (failures) return 1;
     puts("video decode registration gate: all cases passed");
     return 0;
