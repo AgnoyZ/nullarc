@@ -24,7 +24,12 @@ build, distribute, or claim any functionality from that library.
 `NVMTLDevice.m` can load a locally supplied `libnmxvt.dylib` beside the plugin
 only when all of these conditions hold:
 
-- `NMXVT=1` is present in the process environment; it is off by default.
+- The unified VCN opt-in gate is on: canonical `NVMTL_VCNVT=1` in
+  `nvrm610.conf` or the environment, or a legacy `NVMTL_VCN_VT=1`,
+  `NMXVT=1`, or `PHXVCNVT_REAL=1` spelling. The first non-empty spelling in
+  that order decides; an explicit `0` disables it. It is off by default.
+  The same gate enables the production VCN UserClient transport in
+  `src/vcn/phx_vcn_userclient_transport.cpp`.
 - The selected Vulkan vendor is AMD (`1002`), and the process is not
   `WindowServer`.
 - The library is a regular file owned by root, in a root-owned directory that

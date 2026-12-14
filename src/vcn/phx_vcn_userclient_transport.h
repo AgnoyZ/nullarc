@@ -203,7 +203,8 @@ private:
     Buffer ib_{};
 };
 
-// NVMTL_VCN_VT=1 (or PHXVCNVT_REAL=1) enables the production path. Reads the environment once.
+// NVMTL_VCNVT=1 (canonical) or legacy NVMTL_VCN_VT=1 / NMXVT=1 / PHXVCNVT_REAL=1 enables the
+// production path; an explicit 0 at the highest-priority set spelling disables it. Reads the environment once.
 bool realModeEnabled();
 
 // Opens, negotiates HELLO + QUERYINFO and closes immediately; never creates a VCN context. True
