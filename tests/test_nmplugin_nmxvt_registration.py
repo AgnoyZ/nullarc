@@ -4,6 +4,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = (ROOT / "src/nmplugin/NVMTLDevice.m").read_text()
+GATE = (ROOT / "src/nmplugin/nvmtl_video_decode_gate.h").read_text()
 
 
 def check(name, condition):
@@ -24,7 +25,19 @@ def main():
 
     checks = [
         ("provider registration is implemented", bool(registration)),
-        ("registration requires the exact NMXVT=1 opt-in gate", "nvmtl_nmxvt_registration_allowed" in registration),
+        ("both opt-in spellings are carried into the gate",
+         'nvmtl_vcnvt_opt_in(getenv("NVMTL_VCNVT"), getenv("NMXVT"))' in registration),
+        ("registration requires the exact opt-in gate", "nvmtl_nmxvt_registration_allowed" in registration),
+        ("conf spelling NVMTL_VCNVT is documented as accepted", "NVMTL_VCNVT" in GATE),
+        ("legacy env spelling NMXVT is documented as accepted", "NMXVT" in GATE),
+        ("opt-in helper only accepts the exact string 1",
+         'strcmp(conf_value, "1") == 0' in GATE and 'strcmp(legacy_value, "1") == 0' in GATE),
+        ("unset or non-1 falls through to off",
+         'if (legacy_value && strcmp(legacy_value, "1") == 0) return legacy_value;' in GATE
+         and "return 0;" in GATE),
+        ("WindowServer is excluded from registration",
+         'strcmp(process_name, "WindowServer") != 0' in GATE),
+        ("only the AMD vendor id is accepted", "vendor_id == 0x1002" in GATE),
         ("provider library path is derived from the plugin image", "dladdr" in registration and "libnmxvt.dylib" in registration),
         ("provider library must pass the root-owned path check", "nvmtl_loadable_root_only(path)" in registration),
         ("library trust check rejects symlinks and non-regular files", "lstat(path, &st)" in trust_check and "S_ISREG(st.st_mode)" in trust_check),
