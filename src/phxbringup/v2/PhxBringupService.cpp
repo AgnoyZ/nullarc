@@ -369,7 +369,8 @@ bool PhxBringup::start(IOService *provider) {
     pmTimer_ = nullptr;
     // DPG gating, i.e. release the VCN before the SMU goes away
     vcnHw_.d = this;
-    if (vcn_.init(os_, &vcnHw_) != phx::Status::Ok) {
+    vcnHw_.arenaLock_ = phx_os_mutex_alloc(os_, "v2-vcn-arena", PHX_OS_RANK_NONE);
+    if (!vcnHw_.arenaLock_ || vcn_.init(os_, &vcnHw_) != phx::Status::Ok) {
         IOLog("PhxBringup: v2 VCN device init failed\n");
         teardown();
         return false;
@@ -414,6 +415,7 @@ void PhxBringup::teardown() {
     vcn_.destroy();
     // With every client gone and the Device torn down, free the coherent identity table before the os context goes.
     vcnHw_.destroyCoherentPt();
+    if (vcnHw_.arenaLock_) { phx_os_mutex_free(vcnHw_.arenaLock_); vcnHw_.arenaLock_ = nullptr; }
     ipDev_.hwFiniAll();
     ipDev_.destroy();
     for (uint32_t i = 0; i < phx::vm::kMaxCtx; i++) spaces_[i].releaseChunks();
@@ -1294,6 +1296,7 @@ void PhxBringup::refreshSysctls() {
     ints_[static_cast<uint32_t>(Var::GpuTs)] = sched_.tsEnable;
     // VCN observables (their own sysctl rows) and the matching IORegistry keys.
     vcnDecodesSys_ = static_cast<int64_t>(vcn_.decodes());
+    vcnEncodesSys_ = static_cast<int64_t>(vcn_.encodes());
     vcnErrorsSys_ = static_cast<int64_t>(vcn_.errors());
     vcnBulkOpsSys_ = static_cast<int64_t>(vcn_.bulkOps());
     vcnArenaOpsSys_ = static_cast<int64_t>(vcn_.arenaOps());
@@ -1462,7 +1465,7 @@ void PhxBringup::registerSysctlsOnce() {
 // on); the counters are CTLFLAG_RD and are refreshed from the Device on the PM tick. Its own function, so the
 // six-row array does not inflate registerSysctlsOnce's kernel stack frame.
 void PhxBringup::registerVcnSysctls() {
-    struct phx_os_sysctl_def vn[11];
+    struct phx_os_sysctl_def vn[14];
     memset(vn, 0, sizeof(vn));
     vn[0] = {"phx_vcn_vt", PHX_OS_SYSCTL_TYPE_INT, &vcnGate_,
              "PhxBringup VCN 4.0.2 non-root decode gate (0 off, default)", 0};
@@ -1487,7 +1490,13 @@ void PhxBringup::registerVcnSysctls() {
              "VCN largest selector-126/127 arena copy, microseconds", PHX_OS_SYSCTL_RD};
     vn[10] = {"phx_vcn_auto_recover", PHX_OS_SYSCTL_TYPE_INT, vcn_.autoRecoverPtr(),
               "VCN power-cycle on timeout/failed kick (0 off, default: fault and return)", 0};
-    const int vnr = phx_os_sysctl_register(os_, vn, 11);
+    vn[11] = {"phx_vcn_encodes", PHX_OS_SYSCTL_TYPE_QUAD, const_cast<int64_t *>(&vcnEncodesSys_),
+              "VCN accepted encode submissions", PHX_OS_SYSCTL_RD};
+    vn[12] = {"phx_vcn_arena_source", PHX_OS_SYSCTL_TYPE_INT, vcnHw_.arenaSourcePtr(),
+              "VCN coherent arena source (0=58MiB BAR0 carve-out default, 1=128MiB high-UMA)", 0};
+    vn[13] = {"phx_vcn_copy_mode", PHX_OS_SYSCTL_TYPE_INT, vcnHw_.copyModePtr(),
+              "VCN arena copy mode (0=4MiB WB copyback chunk default, 1=4MiB WC chunk, 2=BAR0 aper)", 0};
+    const int vnr = phx_os_sysctl_register(os_, vn, 14);
     if (vnr != 0) phx_os_log(os_, PHX_OS_LOG_ERROR, "v2: VCN sysctls register failed (%d)", vnr);
 }
 
@@ -1624,16 +1633,16 @@ bool PhxBringup::vcnEnabled() {
 
 void PhxBringup::publishVcnProps() {
     setProperty("phx-vcn-decodes", static_cast<unsigned long long>(vcn_.decodes()), 64);
+    setProperty("phx-vcn-encodes", static_cast<unsigned long long>(vcn_.encodes()), 64);
     setProperty("phx-vcn-power", static_cast<unsigned long long>(vcn_.powered() ? 1u : 0u), 32);
     setProperty("phx-vcn-fw-loaded", vcn_.firmwareLoaded());
-    // Stage 10F: the coherent arena is ONE contiguous pool -- a high-UMA slice mapped write-back ("uma-wb"), or the
-    // BAR0 aperture ("bar0-wb", or "bar0-wc" when even the WB map is refused). Publish the backing kind, the pool
-    // size and the MC VA base every tick. Before the first bringup allocates anything, report what the CURRENT mode
-    // would plan: 128 MiB when the high-UMA pool is on, else the BAR0 planner's 58 MiB -- never an active number.
     const char *backing = vcnHw_.arenaBackingName();
     uint64_t poolBytes = vcnHw_.arenaPoolBytes_;
     uint64_t vaBase = 0;
-    if (!backing) backing = (uma_.mode() >= 1) ? "pending-uma-wb" : "bar0-wb";
+    if (!backing) {
+        const int32_t src = __atomic_load_n(&vcnHw_.arenaSource_, __ATOMIC_ACQUIRE);
+        backing = (src != 0 && uma_.mode() >= 1) ? "pending-uma-chunk" : "pending-bar0-chunk";
+    }
     if (vcnHw_.arenaRegionOff_ && fbMcBase_) vaBase = fbMcBase_ + vcnHw_.arenaRegionOff_;
     if (!poolBytes) {
         uint64_t plannedOff = 0, plannedBytes = 0;
@@ -2170,18 +2179,16 @@ phx::Status PhxBringup::VcnHw::programVmid(uint32_t vmid, uint64_t pageTableBase
 }
 
 // ---- coherent all-MC arena --------------------------------------------------------------------------------------
-// Stage 10F: ONE contiguous pool instead of 8 x 16 MiB host chunks. The pool is a 128 MiB (else 64 MiB) slice of
-// the high-UMA carve-out when the pool is on, or the remaining BAR0 aperture otherwise. Either way the MC VA base
-// is the slice's own offset inside the framebuffer carve-out, the kernel coherent table maps it as a single
-// kLocalRw span (never kSysPage), and the CPU reaches it through ONE long-lived write-back alias. The pool is
-// allocated and mapped off the Device lock by initCoherentIdentity(); every entry point below runs under the Device
-// lock and never sleeps: arenaAlloc is first-fit bookkeeping over the already-allocated pool, and arenaCopy is a
-// plain memcpy plus one cache maintenance op (no BAR0 storm and no per-call HDP drain).
+// Stage 11: ONE contiguous physical pool with ZERO permanent large IODeviceMemory kernel VA mapping.
+//   * Default (debug.phx_vcn_arena_source=0): the hardware-proven 58 MiB BAR0 carve-out (off 0x0C600000,
+//     phys = fbPhys_ + 0x0C600000, mc = fbMcBase_ + 0x0C600000) -- zero UmaPool interaction.
+//   * Opt-in (debug.phx_vcn_arena_source=1): a 128 MiB (else 64 MiB) high-UMA slice owned by kVcnUmaOwnerId.
+// Either way the coherent table maps it as ONE kLocalRw span (never kSysPage), and CPU transfers (selectors 126/127)
+// run off Device::lock_ via short-lived bounded <= 4 MiB kIOMapCopybackCache (WB) chunk windows over direct host
+// DDR5 (fbPhys_ + off) with explicit 64B-aligned clflush + mfence/sfence and immediate unmap.
 bool PhxBringup::VcnHw::initArenaRegion() {
     if (arenasInit_) return true;
-    // Pure bookkeeping, called under the Device lock by arenaAlloc(): the pool itself (and its one WB alias) was
-    // allocated off the lock by initCoherentIdentity(). Never plans, allocates, logs or sleeps here.
-    if (!coherentPt_.ready() || !arenaPoolBytes_ || !arenaAliasKva_) return false;
+    if (!coherentPt_.ready() || !arenaPoolBytes_) return false;
     for (uint32_t i = 0; i < kMaxArenas; i++) arenas_[i] = Arena{};
     nextArenaId_ = 1;
     arenasInit_ = true;
@@ -2189,20 +2196,22 @@ bool PhxBringup::VcnHw::initArenaRegion() {
 }
 
 const char *PhxBringup::VcnHw::arenaBackingName() const {
+    const int32_t cm = __atomic_load_n(&copyMode_, __ATOMIC_ACQUIRE);
     switch (arenaBacking_) {
-    case kBackingUmaWb:  return "uma-wb";
-    case kBackingBar0Wb: return "bar0-wb";
-    case kBackingBar0Wc: return "bar0-wc";
-    default:             return nullptr;
+    case kBackingBar0Chunk:
+        if (cm == 2) return "bar0-aper";
+        return cm == 1 ? "bar0-wc-chunk" : "bar0-wb-chunk";
+    case kBackingUmaChunk:
+        return cm == 1 ? "uma-wc-chunk" : "uma-wb-chunk";
+    default:
+        return nullptr;
     }
 }
 
-// Pure prediction of the planned pool (same geometry windows() produces), for publishVcnProps before the first VCN
-// bringup allocates anything. Allocation-free and does not mutate any window offset. The high-UMA slice's length
-// is known but its offset is the allocator's to choose, so offOut stays 0 in that case.
 bool PhxBringup::VcnHw::plannedArena(uint64_t *offOut, uint64_t *bytesOut) const {
     if (!d || !d->fbMcBase_) return false;
-    if (d->uma_.mode() >= 1) {
+    const int32_t src = __atomic_load_n(&arenaSource_, __ATOMIC_ACQUIRE);
+    if (src != 0 && d->uma_.mode() >= 1) {
         if (offOut) *offOut = 0;
         if (bytesOut) *bytesOut = PHXN_VCN_MAX_MC_ARENA;
         return true;
@@ -2221,13 +2230,6 @@ bool PhxBringup::VcnHw::plannedArena(uint64_t *offOut, uint64_t *bytesOut) const
     return true;
 }
 
-// Allocates the one contiguous arena pool and builds the kernel-owned 4-level page table that maps its MC-address
-// VA (fbMcBase_ + off) to its backing physical page (fbPhys_ + off) as ONE kLocalRw span (SYSTEM=0, SNOOPED=0,
-// MTYPE=4 -- the UMA pool's own leaf policy), plus the VRAM fence page. Nothing is mapped through kSysPage here.
-// Priority: (1) a 128 MiB, then 64 MiB, high-UMA slice owned by kVcnUmaOwnerId, CPU-mapped through one long-lived
-// PHX_OS_MEM_WB_ALIAS; (2) the BAR0 aperture (58 MiB on the live geometry). NO Device lock held (it allocates);
-// called from vcnStageFw(LOAD_IP_FW) and kernelRing() before any create. Idempotent; a failure frees everything and
-// leaves the table unbuilt, so coherent creates fail closed while GPUVM keeps working.
 phx::Status PhxBringup::VcnHw::initCoherentIdentity() {
     if (coherentPt_.ready()) return phx::Status::Ok;
     if (!d || !d->os_ || !d->fbMcBase_ || !d->fbPhys_) return phx::Status::NotReady;
@@ -2235,36 +2237,26 @@ phx::Status PhxBringup::VcnHw::initCoherentIdentity() {
     uint64_t end = 0;
     if (!windows(&end)) return phx::Status::NoResources;
 
-    bool mapped = false;
-    // (1) Primary: one contiguous slice of the high-UMA pool, 128 MiB or (under pressure) 64 MiB.
-    if (d->uma_.mode() >= 1) {
+    bool reserved = false;
+    const int32_t src = __atomic_load_n(&arenaSource_, __ATOMIC_ACQUIRE);
+    // Opt-in high-UMA slice (128 MiB / 64 MiB): zeroed in bounded <= 4 MiB chunks, NO permanent alias map.
+    if (src != 0 && d->uma_.mode() >= 1) {
         phx::uma::HighUmaAllocator::Allocation a{};
         phx::Status as = d->uma_.alloc(kVcnUmaOwnerId, PHXN_VCN_MAX_MC_ARENA, phx::vcn::kArenaAlign, &a);
         if (as != phx::Status::Ok)
             as = d->uma_.alloc(kVcnUmaOwnerId, PHXN_VCN_MAX_MC_ARENA / 2ull, phx::vcn::kArenaAlign, &a);
         if (as == phx::Status::Ok) {
-            phx_os_mem *m = nullptr;
-            struct phx_os_mem_info info;
-            if (phx_os_mem_alloc(d->os_, PHX_OS_MEM_WB_ALIAS, a.bytes, a.physBase, &m) == 0 && m &&
-                phx_os_mem_info(d->os_, m, 0, &info) == 0 && info.kva) {
-                umaAlloc_ = a;
-                umaHeld_ = true;
-                arenaAliasMem_ = m;
-                arenaAliasKva_ = static_cast<uint8_t *>(info.kva);
-                arenaRegionOff_ = a.vramOffset;   // fbMcBase + off = a.mcBase, fbPhys + off = a.physBase
-                arenaPoolBytes_ = a.bytes;
-                arenaRegionBytes_ = a.bytes;
-                arenaBacking_ = kBackingUmaWb;
-                mapped = true;
-            } else {
-                if (m) phx_os_mem_free(d->os_, m);
-                (void)d->uma_.free(kVcnUmaOwnerId, a.slot, a.serial, 0);
-            }
+            umaAlloc_ = a;
+            umaHeld_ = true;
+            arenaRegionOff_ = a.vramOffset;
+            arenaPoolBytes_ = a.bytes;
+            arenaRegionBytes_ = a.bytes;
+            arenaBacking_ = kBackingUmaChunk;
+            reserved = true;
         }
     }
-    // (2) Fallback: the remaining BAR0 aperture. WB alias first; the aperture's own (write-combining) kernel VA is
-    // the last resort, so a platform that refuses the WB map still has a working coherent arena.
-    if (!mapped) {
+    // Default (or fallback): the hardware-proven 58 MiB BAR0 carve-out (off 0x0C600000), NO permanent alias map.
+    if (!reserved) {
         const phx::vcn::ArenaRegion r =
             phx::vcn::planArenaRegion(end, d->fbAperLen_, d->fbSize_, PHXN_VCN_MAX_MC_ARENA);
         if (!r.ok) {
@@ -2275,34 +2267,18 @@ phx::Status PhxBringup::VcnHw::initCoherentIdentity() {
         arenaRegionOff_ = r.off;
         arenaPoolBytes_ = r.bytes;
         arenaRegionBytes_ = r.bytes;
-        phx_os_mem *m = nullptr;
-        struct phx_os_mem_info info;
-        if (phx_os_mem_alloc(d->os_, PHX_OS_MEM_WB_ALIAS, r.bytes, d->fbPhys_ + r.off, &m) == 0 && m &&
-            phx_os_mem_info(d->os_, m, 0, &info) == 0 && info.kva) {
-            arenaAliasMem_ = m;
-            arenaAliasKva_ = static_cast<uint8_t *>(info.kva);
-            arenaBacking_ = kBackingBar0Wb;
-        } else {
-            if (m) phx_os_mem_free(d->os_, m);
-            arenaAliasMem_ = nullptr;
-            arenaAliasKva_ = d->aperture_.fb + r.off;   // the shell's existing BAR0 mapping (write-combining)
-            arenaBacking_ = kBackingBar0Wc;
-        }
+        arenaBacking_ = kBackingBar0Chunk;
     }
-    if (!arenaAliasKva_) { destroyCoherentPt(); return phx::Status::NoResources; }
-    d->vcn_.setLastStep(2);   // pool + WB alias mapped
+    d->vcn_.setLastStep(2);   // pool physical slice reserved (no permanent VA alias)
 
     phx::vcn::CoherentPageTable::Span spans[2];
     uint32_t n = 0;
-    // One physically contiguous, non-snooped range: the same leaf the UMA pool writes for its own pages.
     spans[n].va = d->fbMcBase_ + arenaRegionOff_;
     spans[n].phys = d->fbPhys_ + arenaRegionOff_;
     spans[n].bytes = arenaPoolBytes_;
     spans[n].mem = nullptr;   // kLocalRw (contiguous phys)
     n++;
     if (fenceOff_) {
-        // The FENCE packet writes the kernel fence page (still in VRAM); map it too in case the VCN resolves that
-        // write through the submission VMID rather than a raw MC address.
         spans[n].va = d->fbMcBase_ + fenceOff_;
         spans[n].bytes = kVcnFencePageBytes;
         spans[n].mem = nullptr;
@@ -2315,25 +2291,23 @@ phx::Status PhxBringup::VcnHw::initCoherentIdentity() {
         return s;
     }
     d->vcn_.setLastStep(3);   // coherent table built
+    if (arenaLock_) phx_os_mutex_lock(arenaLock_);
     arenasInit_ = false;
     (void)initArenaRegion();
-    IOLog("PhxBringup: vcn: coherent arena pool=0x%llx (%llu MiB, %s) va=0x%llx..0x%llx root=0x%llx tables=%u\n",
+    if (arenaLock_) phx_os_mutex_unlock(arenaLock_);
+    IOLog("PhxBringup: vcn: coherent arena pool=0x%llx (%llu MiB, %s) va=0x%llx..0x%llx phys=0x%llx root=0x%llx tables=%u\n",
           (unsigned long long)arenaRegionOff_, (unsigned long long)(arenaPoolBytes_ >> 20),
           arenaBackingName() ? arenaBackingName() : "?",
           (unsigned long long)(d->fbMcBase_ + arenaRegionOff_),
           (unsigned long long)(d->fbMcBase_ + arenaRegionOff_ + arenaPoolBytes_),
+          (unsigned long long)(d->fbPhys_ + arenaRegionOff_),
           (unsigned long long)coherentPt_.rootPhys(), coherentPt_.tableCount());
     return phx::Status::Ok;
 }
 
 void PhxBringup::VcnHw::destroyCoherentPt() {
     coherentPt_.destroy();
-    if (d && d->os_ && arenaAliasMem_) phx_os_mem_free(d->os_, arenaAliasMem_);
-    arenaAliasMem_ = nullptr;
-    arenaAliasKva_ = nullptr;
     if (umaHeld_) {
-        // lastSeq 0: no VCN submission references a sequence in the graphics retire space, so release now. A Busy
-        // answer means an S4 hold is active (the slot stays the pool's); keep the handle so a later destroy retries.
         const phx::Status st = d ? d->uma_.free(kVcnUmaOwnerId, umaAlloc_.slot, umaAlloc_.serial, 0)
                                  : phx::Status::Ok;
         if (st == phx::Status::Ok || st == phx::Status::NotFound) {
@@ -2341,6 +2315,7 @@ void PhxBringup::VcnHw::destroyCoherentPt() {
             umaAlloc_ = phx::uma::HighUmaAllocator::Allocation{};
         }
     }
+    if (arenaLock_) phx_os_mutex_lock(arenaLock_);
     arenaBacking_ = kBackingPending;
     arenaPoolBytes_ = 0;
     arenaRegionOff_ = 0;
@@ -2348,6 +2323,7 @@ void PhxBringup::VcnHw::destroyCoherentPt() {
     arenasInit_ = false;
     arenaRefused_ = false;
     for (uint32_t i = 0; i < kMaxArenas; i++) arenas_[i] = Arena{};
+    if (arenaLock_) phx_os_mutex_unlock(arenaLock_);
 }
 
 PhxBringup::VcnHw::Arena *PhxBringup::VcnHw::findArena(uint32_t id) {
@@ -2361,18 +2337,22 @@ phx::Status PhxBringup::VcnHw::arenaAlloc(uint64_t bytes, uint32_t *idOut, uint6
                                           uint64_t *bytesOut) {
     if (!idOut || !mcBaseOut || !bytesOut || bytes == 0 || bytes > PHXN_VCN_MAX_MC_ARENA)
         return phx::Status::BadArgument;
-    // The pool (and its one WB alias) was allocated and mapped off the Device lock by initCoherentIdentity();
-    // this call only carves a range out of that already-allocated pool (it must not allocate or sleep).
-    if (!initArenaRegion() || !coherentPt_.ready() || !arenaPoolBytes_ || !arenaAliasKva_)
+    if (arenaLock_) phx_os_mutex_lock(arenaLock_);
+    if (!initArenaRegion() || !coherentPt_.ready() || !arenaPoolBytes_) {
+        if (arenaLock_) phx_os_mutex_unlock(arenaLock_);
         return phx::Status::NoResources;
+    }
     const uint64_t need = (bytes + 4095ull) & ~4095ull;
-    if (need > arenaPoolBytes_) return phx::Status::NoResources;
+    if (need > arenaPoolBytes_) {
+        if (arenaLock_) phx_os_mutex_unlock(arenaLock_);
+        return phx::Status::NoResources;
+    }
     struct Range { uint64_t off, end; };
     Range used[kMaxArenas];
     uint32_t n = 0;
     for (uint32_t i = 0; i < kMaxArenas; i++)
         if (arenas_[i].used) used[n++] = Range{arenas_[i].poolOff, arenas_[i].poolOff + arenas_[i].bytes};
-    for (uint32_t i = 1; i < n; i++) {   // insertion sort by offset; kMaxArenas is tiny
+    for (uint32_t i = 1; i < n; i++) {
         const Range r = used[i];
         uint32_t j = i;
         while (j > 0 && used[j - 1].off > r.off) { used[j] = used[j - 1]; j--; }
@@ -2384,11 +2364,17 @@ phx::Status PhxBringup::VcnHw::arenaAlloc(uint64_t bytes, uint32_t *idOut, uint6
         if (used[i].off >= cursor && cursor + need <= used[i].off) break;
         if (used[i].end > cursor) cursor = used[i].end;
     }
-    if (cursor > poolEnd || need > poolEnd - cursor) return phx::Status::NoResources;
+    if (cursor > poolEnd || need > poolEnd - cursor) {
+        if (arenaLock_) phx_os_mutex_unlock(arenaLock_);
+        return phx::Status::NoResources;
+    }
     Arena *slot = nullptr;
     for (uint32_t i = 0; i < kMaxArenas; i++)
         if (!arenas_[i].used) { slot = &arenas_[i]; break; }
-    if (!slot) return phx::Status::NoResources;
+    if (!slot) {
+        if (arenaLock_) phx_os_mutex_unlock(arenaLock_);
+        return phx::Status::NoResources;
+    }
     const uint32_t id = nextArenaId_++;
     if (nextArenaId_ == 0) nextArenaId_ = 1;
     *slot = Arena{};
@@ -2397,45 +2383,84 @@ phx::Status PhxBringup::VcnHw::arenaAlloc(uint64_t bytes, uint32_t *idOut, uint6
     slot->poolOff = cursor;
     slot->bytes = need;
     *idOut = id;
-    *mcBaseOut = d->fbMcBase_ + arenaRegionOff_ + cursor;   // MC VA the VCN names (host-backed)
+    *mcBaseOut = d->fbMcBase_ + arenaRegionOff_ + cursor;
     *bytesOut = need;
+    if (arenaLock_) phx_os_mutex_unlock(arenaLock_);
     return phx::Status::Ok;
 }
 
 phx::Status PhxBringup::VcnHw::arenaFree(uint32_t id) {
+    if (arenaLock_) phx_os_mutex_lock(arenaLock_);
     Arena *a = findArena(id);
     if (a) *a = Arena{};
+    if (arenaLock_) phx_os_mutex_unlock(arenaLock_);
     return phx::Status::Ok;
 }
 
-// The one copy path (selectors 126 and 127). Copies between the caller's buffer and the single contiguous pool
-// through its long-lived alias. Upload: memcpy then PHX_OS_CACHE_WB_INV over the written range (a WB store is not
-// GPU-visible until it is written back; on the BAR0 WC fallback an sfence orders it). Readback: PHX_OS_CACHE_FLUSH_LINE
-// over the source range BEFORE the memcpy (clflush both writes back and invalidates, so the load sees what the GPU
-// wrote), then memcpy. There is NO hdpFlush here: kick() already drains the HDP once before moving UVD_RB_WPTR, and
-// the per-1024-byte selector-126 loop that drained per call was the 1.47 s/frame BAR0 read storm. Runs under the
-// Device lock; every op is bounded and non-blocking.
+// The one copy path (selectors 126 and 127), called with NO locks held (Device::copyPins pins the arena).
+// Maps at most 4 MiB of physical host DRAM (fbPhys_ + arenaRegionOff_ + rel) per iteration using a short-lived
+// PHX_OS_MEM_WB_ALIAS (kIOMapCopybackCache) or WC_ALIAS window, performs explicit 64B-aligned cache maintenance
+// (upload: WB_INV after write; readback: FLUSH_LINE before and after read so zero CPU cache lines linger over
+// non-snooped VRAM), and immediately unmaps the window.
 phx::Status PhxBringup::VcnHw::arenaCopySys(const Arena &a, uint64_t offset, void *buf, uint32_t bytes,
                                             bool toArena) {
-    if (!buf || !d || bytes == 0) return phx::Status::BadArgument;
+    if (!buf || !d || !d->os_ || !d->fbPhys_ || bytes == 0) return phx::Status::BadArgument;
     if (offset > a.bytes || bytes > a.bytes - offset) return phx::Status::BadArgument;
     const uint64_t rel = a.poolOff + offset;
     if (rel < a.poolOff || rel > arenaPoolBytes_ || bytes > arenaPoolBytes_ - rel)
         return phx::Status::BadArgument;
-    uint8_t *const base = arenaAliasKva_;
-    if (!base) return phx::Status::NotReady;
-    uint8_t *const arena = base + rel;
     uint8_t *const p = static_cast<uint8_t *>(buf);
+    const int32_t cm = __atomic_load_n(&copyMode_, __ATOMIC_ACQUIRE);
     const uint64_t t0 = phx_os_time_ns(d->os_);
-    if (toArena) {
-        memcpy(arena, p, bytes);
-        if (arenaAliasMem_) phx_os_cache_maint(d->os_, PHX_OS_CACHE_WB_INV, arena, bytes);
-        else                __asm__ __volatile__("sfence" ::: "memory");   // the BAR0 WC mapping: no dirty lines
+
+    if (cm == 2 && arenaBacking_ == kBackingBar0Chunk && d->aperture_.fb &&
+        arenaRegionOff_ + rel + bytes <= d->fbAperLen_) {
+        uint8_t *const aper = d->aperture_.fb + arenaRegionOff_ + rel;
+        if (toArena) {
+            memcpy(aper, p, bytes);
+            __asm__ __volatile__("sfence" ::: "memory");
+        } else {
+            __asm__ __volatile__("mfence" ::: "memory");
+            memcpy(p, aper, bytes);
+        }
     } else {
-        if (arenaAliasMem_) phx_os_cache_maint(d->os_, PHX_OS_CACHE_FLUSH_LINE, arena, bytes);
-        else                __asm__ __volatile__("mfence" ::: "memory");
-        memcpy(p, arena, bytes);
+        static constexpr uint64_t kCopyChunkBytes = 4ull << 20;
+        const int kind = (cm == 1) ? PHX_OS_MEM_WC_ALIAS : PHX_OS_MEM_WB_ALIAS;
+        const uint64_t basePhys = d->fbPhys_ + arenaRegionOff_ + rel;
+        uint32_t done = 0;
+        while (done < bytes) {
+            const uint64_t curPhys = basePhys + done;
+            const uint64_t pagePhys = curPhys & ~4095ull;
+            const uint64_t headOff = curPhys - pagePhys;
+            uint32_t n = bytes - done;
+            if (headOff + n > kCopyChunkBytes) n = static_cast<uint32_t>(kCopyChunkBytes - headOff);
+            const uint64_t mapLen = ((headOff + n) + 4095ull) & ~4095ull;
+
+            phx_os_mem *win = nullptr;
+            struct phx_os_mem_info info;
+            if (phx_os_mem_alloc(d->os_, kind, mapLen, pagePhys, &win) != 0 || !win)
+                return phx::Status::NoMemory;
+            if (phx_os_mem_info(d->os_, win, 0, &info) != 0 || !info.kva) {
+                phx_os_mem_free(d->os_, win);
+                return phx::Status::NoMemory;
+            }
+            uint8_t *const kva = static_cast<uint8_t *>(info.kva);
+            const uint64_t flushStart = headOff & ~63ull;
+            const uint64_t flushEnd = ((headOff + n) + 63ull) & ~63ull;
+            const uint64_t flushLen = flushEnd - flushStart;
+            if (toArena) {
+                memcpy(kva + headOff, p + done, n);
+                phx_os_cache_maint(d->os_, PHX_OS_CACHE_WB_INV, kva + flushStart, flushLen);
+            } else {
+                phx_os_cache_maint(d->os_, PHX_OS_CACHE_FLUSH_LINE, kva + flushStart, flushLen);
+                memcpy(p + done, kva + headOff, n);
+                phx_os_cache_maint(d->os_, PHX_OS_CACHE_FLUSH_LINE, kva + flushStart, flushLen);
+            }
+            phx_os_mem_free(d->os_, win);
+            done += n;
+        }
     }
+
     const uint64_t dt = phx_os_time_ns(d->os_) - t0;
     const uint32_t us = dt / 1000ull > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(dt / 1000ull);
     uint32_t prev = __atomic_load_n(&maxCopyUs_, __ATOMIC_RELAXED);
@@ -2447,18 +2472,24 @@ phx::Status PhxBringup::VcnHw::arenaCopySys(const Arena &a, uint64_t offset, voi
 
 phx::Status PhxBringup::VcnHw::arenaCopy(uint32_t id, uint64_t offset, void *buf, uint32_t bytes, bool toArena) {
     if (!buf || bytes == 0 || (offset & 3ull)) return phx::Status::BadArgument;
-    Arena *a = findArena(id);
-    if (!a) return phx::Status::NotFound;
-    return arenaCopySys(*a, offset, buf, bytes, toArena);
+    Arena snap{};
+    bool found = false;
+    if (arenaLock_) phx_os_mutex_lock(arenaLock_);
+    if (Arena *a = findArena(id)) { snap = *a; found = true; }
+    if (arenaLock_) phx_os_mutex_unlock(arenaLock_);
+    if (!found) return phx::Status::NotFound;
+    return arenaCopySys(snap, offset, buf, bytes, toArena);
 }
 
-// Selector 127: the same host-RAM copy for a whole BO range (up to 32 MiB) in one call. Kept as a distinct entry
-// point because the Device counts it separately, but it shares arenaCopySys so there is exactly one copy path.
 phx::Status PhxBringup::VcnHw::arenaCopyBulk(uint32_t id, uint64_t offset, void *buf, uint32_t bytes, bool toArena) {
     if (!buf || bytes == 0 || (offset & 3ull)) return phx::Status::BadArgument;
-    Arena *a = findArena(id);
-    if (!a) return phx::Status::NotFound;
-    return arenaCopySys(*a, offset, buf, bytes, toArena);
+    Arena snap{};
+    bool found = false;
+    if (arenaLock_) phx_os_mutex_lock(arenaLock_);
+    if (Arena *a = findArena(id)) { snap = *a; found = true; }
+    if (arenaLock_) phx_os_mutex_unlock(arenaLock_);
+    if (!found) return phx::Status::NotFound;
+    return arenaCopySys(snap, offset, buf, bytes, toArena);
 }
 
 uint32_t PhxBringup::VcnHw::fenceValue() {

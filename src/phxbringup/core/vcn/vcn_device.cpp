@@ -54,7 +54,7 @@ Status Device::validateCtxIn(const phxn_vcn_ctx_in &in, bool privileged, bool de
     if (in.ring_dwords != 0 && (in.ring_dwords < PHXN_VCN_MIN_RING_DW || in.ring_dwords > PHXN_VCN_MAX_RING_DW ||
                                 !isPow2(in.ring_dwords)))
         return Status::BadArgument;
-    const uint32_t allowed = PHXN_VCN_F_GPUVM | PHXN_VCN_F_MC | PHXN_VCN_F_COHERENT_MC;
+    const uint32_t allowed = PHXN_VCN_F_GPUVM | PHXN_VCN_F_MC | PHXN_VCN_F_COHERENT_MC | PHXN_VCN_F_ENCODE;
     if (in.flags & ~allowed) return Status::BadArgument;
     // The two linear modes are different contracts: F_MC is the debug-only root path, F_COHERENT_MC is the
     // client-visible arena path. A request that names both is ambiguous, so refuse it.
@@ -509,7 +509,9 @@ Status Device::create(uint32_t connId, const phxn_vcn_ctx_in &in, const CtxInfo 
     c.flags = in.flags;
     c.arenaBytes = arena;
     c.coherentMc = coherent;
+    c.isEncode = (in.flags & PHXN_VCN_F_ENCODE) != 0;
     c.arenaId = arenaId;
+    c.copyPins = 0;
     c.arenaMcBase = arenaMcBase;
     c.arenaMcBytes = arenaMcBytes;
     phx_os_mutex_unlock(lock_);
@@ -575,8 +577,9 @@ Status Device::arenaIo(uint32_t connId, uint32_t handle, uint64_t offset, void *
     if (doneOut) *doneOut = 0;
     if (!buf || bytes == 0 || bytes > PHXN_VCN_ARENA_IO_MAX || (offset & 3ull)) return Status::BadArgument;
     if (!lock_ || !backend_) return Status::NotReady;
-    // The copy is bounded (<= one page) and the backend's implementation is a plain memcpy plus an HDP drain, so it
-    // is safe under the Device lock; holding it keeps the arena id from being released mid-copy. It never sleeps.
+    // Pin the context under lock_ and drop lock_ before calling backend_->arenaCopy() so the backend may map a
+    // short-lived <= 4 MiB chunk window without ever holding an IOLock across a blocking OS call.
+    uint32_t arenaId = 0;
     phx_os_mutex_lock(lock_);
     Ctx *c = find(connId, handle);
     if (!c || !c->coherentMc || !c->arenaId) {
@@ -587,9 +590,20 @@ Status Device::arenaIo(uint32_t connId, uint32_t handle, uint64_t offset, void *
         phx_os_mutex_unlock(lock_);
         return Status::BadArgument;
     }
+    arenaId = c->arenaId;
+    c->copyPins++;
+    phx_os_mutex_unlock(lock_);
+
     setLastStep(12);   // arenaIo enter
-    const Status r = backend_->arenaCopy(c->arenaId, offset, buf, bytes, toArena);
+    const Status r = backend_->arenaCopy(arenaId, offset, buf, bytes, toArena);
     setLastStep(13);   // arenaIo exit
+
+    phx_os_mutex_lock(lock_);
+    Ctx *after = find(connId, handle);
+    if (after && after->copyPins) {
+        after->copyPins--;
+        if (after->copyPins == 0) (void)phx_os_mutex_wake(lock_, reinterpret_cast<void *>(kEvent));
+    }
     if (r == Status::Ok) {
         __atomic_add_fetch(&arenaOps_, 1, __ATOMIC_RELAXED);
         if (doneOut) *doneOut = bytes;
@@ -603,9 +617,9 @@ Status Device::arenaBulk(uint32_t connId, uint32_t handle, uint64_t offset, void
     if (copiedOut) *copiedOut = 0;
     if (!buf || bytes == 0 || bytes > PHXN_VCN_BULK_IO_MAX || (offset & 3ull)) return Status::BadArgument;
     if (!lock_ || !backend_) return Status::NotReady;
-    // Same contract as arenaIo, for a range up to 32 MiB: the backend's implementation is one bounded copy plus ONE
-    // cache drain (never a per-page drain), so holding the Device lock keeps the arena id from being released
-    // mid-copy without blocking the engine for long. It never sleeps.
+    // Pin the context under lock_ and drop lock_ before calling backend_->arenaCopyBulk() so short-lived chunk
+    // mappings run lock-free without stalling stats/wait/other contexts or violating no-blocking-under-lock.
+    uint32_t arenaId = 0;
     phx_os_mutex_lock(lock_);
     Ctx *c = find(connId, handle);
     if (!c || !c->coherentMc || !c->arenaId) {
@@ -616,9 +630,20 @@ Status Device::arenaBulk(uint32_t connId, uint32_t handle, uint64_t offset, void
         phx_os_mutex_unlock(lock_);
         return Status::BadArgument;
     }
+    arenaId = c->arenaId;
+    c->copyPins++;
+    phx_os_mutex_unlock(lock_);
+
     setLastStep(10);   // arenaBulk enter
-    const Status r = backend_->arenaCopyBulk(c->arenaId, offset, buf, bytes, toArena);
+    const Status r = backend_->arenaCopyBulk(arenaId, offset, buf, bytes, toArena);
     setLastStep(11);   // arenaBulk exit
+
+    phx_os_mutex_lock(lock_);
+    Ctx *after = find(connId, handle);
+    if (after && after->copyPins) {
+        after->copyPins--;
+        if (after->copyPins == 0) (void)phx_os_mutex_wake(lock_, reinterpret_cast<void *>(kEvent));
+    }
     if (r == Status::Ok) {
         __atomic_add_fetch(&bulkOps_, 1, __ATOMIC_RELAXED);
         if (copiedOut) *copiedOut = bytes;
@@ -632,14 +657,20 @@ Status Device::release(uint32_t connId, uint32_t handle) {
     if (!lock_) return Status::NotReady;
     bool found = false;
     phx_os_mutex_lock(lock_);
-    Ctx *c = find(connId, handle);
-    if (c && c->used) {
+    for (;;) {
+        Ctx *c = find(connId, handle);
+        if (!c || !c->used) break;
+        if (c->copyPins > 0) {
+            (void)phx_os_mutex_sleep(lock_, reinterpret_cast<void *>(kEvent), 0);
+            continue;
+        }
         found = true;
         c->quarantined = c->faulted;   // a faulted context's GPU state is only dropped at close
         freeArenaLocked(*c);
         c->used = false;
         c->handle = 0;
         if (__atomic_load_n(&ctxActive_, __ATOMIC_RELAXED)) __atomic_sub_fetch(&ctxActive_, 1, __ATOMIC_RELAXED);
+        break;
     }
     phx_os_mutex_unlock(lock_);
     if (!found) return Status::NotFound;
@@ -798,7 +829,8 @@ Status Device::submit(uint32_t connId, const phxn_vcn_submit_in &in, bool covere
     c->recent[c->recentPos % kRecentSeqs] = seq;
     c->recentPos++;
     c->decodes++;
-    __atomic_add_fetch(&decodes_, 1, __ATOMIC_RELAXED);
+    if (c->isEncode) __atomic_add_fetch(&encodes_, 1, __ATOMIC_RELAXED);
+    else             __atomic_add_fetch(&decodes_, 1, __ATOMIC_RELAXED);
     if (out) {
         out->fence_seq = seq;
         out->status = static_cast<uint32_t>(Status::Ok);
@@ -941,6 +973,17 @@ void Device::clientClose(uint32_t connId) {
     if (!lock_) return;
     uint32_t released = 0;
     phx_os_mutex_lock(lock_);
+    for (;;) {
+        bool pinned = false;
+        for (uint32_t i = 0; i < kMaxCtx; i++) {
+            if (ctx_[i].used && ctx_[i].connId == connId && ctx_[i].copyPins > 0) {
+                pinned = true;
+                break;
+            }
+        }
+        if (!pinned) break;
+        (void)phx_os_mutex_sleep(lock_, reinterpret_cast<void *>(kEvent), 0);
+    }
     for (uint32_t i = 0; i < kMaxCtx; i++) {
         if (ctx_[i].used && ctx_[i].connId == connId) {
             ctx_[i].quarantined = ctx_[i].faulted;

@@ -123,6 +123,7 @@ public:
     uint32_t ctxActive() const { return __atomic_load_n(&ctxActive_, __ATOMIC_ACQUIRE); }
     uint32_t powerRef() const { return __atomic_load_n(&powerRef_, __ATOMIC_ACQUIRE); }
     uint64_t decodes() const { return __atomic_load_n(&decodes_, __ATOMIC_ACQUIRE); }
+    uint64_t encodes() const { return __atomic_load_n(&encodes_, __ATOMIC_ACQUIRE); }
     uint64_t errors() const { return __atomic_load_n(&errors_, __ATOMIC_ACQUIRE); }
     uint32_t resets() const { return __atomic_load_n(&resets_, __ATOMIC_ACQUIRE); }
     // Diagnostic counters: selector 127 bulk copies and selector 126 arena copies that completed successfully.
@@ -202,7 +203,9 @@ private:
         // kernel-allocated VRAM arena at MC addresses and runs under a device-assigned MMHUB VMID 8..15 whose
         // page table (pageTableBase = the backend's coherent root) maps each MC VA to its frame-buffer PA.
         bool     coherentMc = false;
+        bool     isEncode = false;
         uint32_t arenaId = 0;
+        uint32_t copyPins = 0;                // active lock-free arenaIo/arenaBulk transfers; release/close waits
         uint64_t arenaMcBase = 0;
         uint64_t arenaMcBytes = 0;
         // Device-global FENCE sequences this context has issued and not yet seen retired. The Device has ONE
@@ -260,6 +263,7 @@ private:
     volatile uint32_t ctxActive_ = 0;
     volatile uint32_t resets_ = 0;
     volatile uint64_t decodes_ = 0;
+    volatile uint64_t encodes_ = 0;
     volatile uint64_t errors_ = 0;
     volatile uint64_t bulkOps_ = 0;    // selector 127 successful copies
     volatile uint64_t arenaOps_ = 0;   // selector 126 successful copies

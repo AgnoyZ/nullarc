@@ -1065,11 +1065,30 @@ static void testCoherentVmidSharesAndReprograms() {
     d.dev.destroy();
 }
 
+static void testEncodeFlagAndCounters() {
+    Dev d;
+    d.be.arenaOn = true;
+    phxn_vcn_ctx_in in = mkSmall();
+    in.flags = PHXN_VCN_F_COHERENT_MC | PHXN_VCN_F_ENCODE;
+    vcn::CtxInfo none{};
+    phxn_vcn_ctx_out out{};
+    uint32_t h = 0;
+    CHECK(d.dev.create(1, in, none, false, false, &h, &out) == Status::Ok);
+    CHECK_EQ(out.reserved, uint32_t(PHXN_VCN_CTX_F_MC_ARENA));
+    phxn_vcn_submit_out so{};
+    CHECK(d.dev.submit(1, mkSubmit(h, 8, out.arena_va + 0x1000ull), false, true, &so) == Status::Ok);
+    CHECK_EQ(d.dev.encodes(), 1ull);
+    CHECK_EQ(d.dev.decodes(), 0ull);
+    CHECK(d.dev.release(1, h) == Status::Ok);
+    d.dev.destroy();
+}
+
 int main() {
     testIndirectBufferCarriesClientVa();
     testCoherentMcArena();
     testCoherentMcBoundaries();
     testCoherentVmidSharesAndReprograms();
+    testEncodeFlagAndCounters();
     testGateAndFirmware();
     testCreateAndQuotas();
     testSubmitWait();

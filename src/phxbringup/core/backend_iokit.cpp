@@ -210,24 +210,25 @@ extern "C" int phx_os_mem_alloc(phx_os_ctx *c, int kind, uint64_t bytes, uint64_
         *out = m;
         return 0;
     } else if (kind == PHX_OS_MEM_WB_ALIAS) {
-        // The VCN coherent arena: a LONG-LIVED alias of a physical (frame-buffer / host-DRAM) range, mapped
-        // write-back so the CPU copy path is a cacheable memcpy instead of a WC store storm. Write-back mapping of
-        // an EFI-reserved / framebuffer range is not guaranteed to be cacheable on every platform, so try it and
-        // fall back to write-combining: correctness is unchanged (the caller runs PHX_OS_CACHE_WB_INV after an
-        // upload and PHX_OS_CACHE_FLUSH_LINE before a readback, both harmless on a WC map), and the mode actually
-        // obtained is recorded in mapMode and logged.
+        // Short-lived write-back cacheable alias of a physical host-DRAM carve-out range (e.g. VCN arena chunks,
+        // <= 4 MiB per window). IODeviceMemory's kIOMapDefaultCache maps uncacheable (kIOMapInhibitCache) on XNU,
+        // so request kIOMapCopybackCache explicitly for true WB DDR5 speed, falling back to write-combining only
+        // if copyback is refused. Caller performs explicit clflush + mfence/sfence around every transfer.
         IODeviceMemory *dm = IODeviceMemory::withRange(align, bytes);
         if (!dm) { IOFree(m, sizeof(*m)); return 1; }
-        m->wcMap = dm->map(kIOMapDefaultCache);   // write-back, cacheable
+        m->wcMap = dm->map(kIOMapCopybackCache);   // true write-back, cacheable
         m->mapMode = m->wcMap ? 1 : 2;
         if (!m->wcMap) m->wcMap = dm->map(kIOMapWriteCombineCache);   // fall back; never fail purely on cache mode
         dm->release();
         if (!m->wcMap) { IOFree(m, sizeof(*m)); return 1; }
         m->kva = reinterpret_cast<uint8_t *>(m->wcMap->getVirtualAddress());
         m->phys = align;
-        IOLog("PhxBringup: phx_os WB_ALIAS phys=0x%llx bytes=0x%llx mapped %s\n",
-              (unsigned long long)align, (unsigned long long)bytes,
-              m->mapMode == 1 ? "write-back" : "write-combining (write-back unavailable)");
+        static volatile UInt32 gWbAliasLogged = 0;
+        if (OSCompareAndSwap(0, 1, &gWbAliasLogged)) {
+            IOLog("PhxBringup: phx_os WB_ALIAS first map phys=0x%llx bytes=0x%llx mode=%s\n",
+                  (unsigned long long)align, (unsigned long long)bytes,
+                  m->mapMode == 1 ? "copyback (WB)" : "write-combining (copyback unavailable)");
+        }
         *out = m;
         return 0;
     } else {
