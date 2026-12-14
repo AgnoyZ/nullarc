@@ -54,6 +54,15 @@ typedef enum {
     NVMTL_CB_OUTCOME_ERROR
 } nvmtl_cb_outcome;
 
+/* Classify an NSError/MTLCommandBufferError code arriving on a completion path. A DeviceRemoved error is a
+ * device loss and must retain NVMTL_CB_FAULT_LOST (so -error keeps MTLCommandBufferErrorDeviceRemoved) instead
+ * of being downgraded to an internal submit error; OutOfMemory keeps the existing encoding classification. */
+static inline int nvmtl_cb_fault_from_metal_error(int code)
+{
+    if (code == NVMTL_CB_METAL_DEVICE_REMOVED) return NVMTL_CB_FAULT_LOST;
+    return code == NVMTL_CB_METAL_OUT_OF_MEMORY ? NVMTL_CB_FAULT_ENCODING : NVMTL_CB_FAULT_SUBMIT;
+}
+
 /* Return values of nvmtl_cb_finalize. */
 #define NVMTL_CB_FINALIZE_DUPLICATE 0
 #define NVMTL_CB_FINALIZE_COMPLETED 1
