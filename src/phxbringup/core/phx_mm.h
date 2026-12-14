@@ -166,6 +166,22 @@ public:
     virtual bool unmap  (uint32_t vmid, uint64_t va, uint64_t size) = 0;
 };
 
+// ---- BO memory accounting ---------------------------------------------------------------------------------
+// One observer per client BoTable, told every time a BO's backing is CREATED or DESTROYED. Deltas are bytes:
+//   vram: a CPU-visible VRAM BO and a high-UMA BO (both are the framebuffer carve-out / visible pool),
+//   gtt:  a GTT/system-pages BO (host memory the GPU reaches through the GMMU),
+//   host: a host import (the caller's own pages, prepared).
+// A Shared BO moves no delta: its backing belongs to another client (the exporter) and is accounted there, so
+// importing it adds a mapping, not an allocation (see createShared). Exactly one positive delta is reported per
+// BO and exactly one negative delta per backing, on whichever path releases it -- selector free, deferred fence
+// retirement, or client teardown (BoTable::closeAll). Account under lock_ on create and without it on release;
+// an implementation must therefore be non-blocking in both cases.
+class MemoryObserver {
+public:
+    virtual ~MemoryObserver() {}
+    virtual void onMemory(int64_t vramDelta, int64_t gttDelta, int64_t hostDelta) = 0;
+};
+
 // ---- BoTable -------------------------------------------------------------------------------------------
 // Capacity: BoTable is allocated once per client by the shell (phx_os_mem_alloc is not used: it is a fixed-size
 // object the shell embeds, as the live kext does bos/maps with IOMallocZero). Every public method takes lock_
@@ -187,6 +203,8 @@ public:
                   SurfaceShare *share = nullptr);
     void   destroy();
     bool   ready() const { return lock_ != nullptr; }
+    // Per-client memory accounting (the shell's telemetry). Set before the first create; must outlive the table.
+    void   setMemoryObserver(MemoryObserver *o) { memObserver_ = o; }
 
     Status create     (const BoCreateIn &in, BoHandle *out, uint64_t *outSize, uint32_t *outDomain, uint32_t *outBits);
     Status importHost (uint64_t userVa, uint64_t bytes, void *task, BoHandle *out);
@@ -255,6 +273,9 @@ public:
 
 private:
     void   releaseBacking  (Bo &b);              // NO lock held: frees memory / returns UMA slot (may block)
+    // Reports one BO's backing to memObserver_ (add = created, !add = destroyed). The classification is the one
+    // the pools use: Uma/visible/high-pool -> vram, GTT -> gtt, Host -> host, Shared -> nothing (see MemoryObserver).
+    void   accountMemory   (const Bo &b, bool add);
     // The body of free()/releaseShared(): one lock hold, so the backing check and the release cannot race a
     // second free of the same userspace handle. requireShared: only Backing::Shared; !requireShared: never Shared.
     Status releaseCommon   (uint32_t userspaceHandle, uint64_t lastSeq, bool requireShared);
@@ -274,6 +295,7 @@ private:
     GpuMapper    *gpu_    = nullptr;
     BoCounters   *counters_ = nullptr;
     SurfaceShare *share_  = nullptr;   // the device-wide shared-backing registry (NULL: no sharing this client)
+    MemoryObserver *memObserver_ = nullptr;   // optional per-client BO memory accounting (telemetry)
     Budgets       budgets_{};
 
     Bo   bos_[kMaxBos];

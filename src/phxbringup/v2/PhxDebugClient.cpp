@@ -48,6 +48,10 @@ IOReturn IOAccelPhxNativeClient::doDbgSmu(IOExternalMethodArguments *a) {
     }
     uint32_t resp = 0, after = 0;
     phx::ip::Device &dev = owner_->ipDevice();
+    // Wake GFX before the mailbox: the SMU may power the block back up as part of the message's effect. Rank
+    // order is Client (controller) -> SMU leaf, exactly the debug path's documented order.
+    PhxBringup::GfxoffGuard hold(owner_);
+    if (!hold.ok) return kIOReturnBusy;
     phx_os_mutex_lock(dev.smuLock);
     const IOReturn r = owner_->smuMessage(static_cast<uint32_t>(a->scalarInput[0]),
                                           static_cast<uint32_t>(a->scalarInput[1]), &resp, &after);
@@ -140,6 +144,9 @@ IOReturn IOAccelPhxNativeClient::doDbgWriteReg(IOExternalMethodArguments *a) {
     if (!shape(a, 2, 1, 0, 0) || a->scalarInput[0] > 0xFFFFFFFFull || a->scalarInput[1] > 0xFFFFFFFFull)
         return kIOReturnBadArgument;
     uint32_t rb = 0;
+    // The write targets BAR0: wake GFX first, and refuse (EBUSY) if it cannot be proven powered.
+    PhxBringup::GfxoffGuard hold(owner_);
+    if (!hold.ok) return kIOReturnBusy;
     const IOReturn r = owner_->writeReg(static_cast<uint32_t>(a->scalarInput[0]), static_cast<uint32_t>(a->scalarInput[1]), &rb);
     a->scalarOutput[0] = rb;
     return r;
