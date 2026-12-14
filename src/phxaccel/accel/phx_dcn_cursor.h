@@ -24,11 +24,45 @@ inline constexpr uint32_t kRegCnvcCur0Control = kDcnSeg2Base + 0x0cf1u;   // 0x0
 // HUBP0 / HUBPREQ0 deadline (TTU) registers (dcn_3_1_4_offset.h:3432,3514,3518,3520,3526,3528;
 // segment 2, so the file's segment-relative offsets gain kDcnSeg2Base 0x034c0).
 inline constexpr uint32_t kRegHubpCntl = kDcnSeg2Base + 0x05f3u;          // 0x03ab3 DCHUBP_CNTL
+inline constexpr uint32_t kRegDcnExpansionMode = kDcnSeg2Base + 0x0629u;  // 0x03ae9 DCN_EXPANSION_MODE
 inline constexpr uint32_t kRegTtuQosWm = kDcnSeg2Base + 0x062au;          // 0x03aea DCN_TTU_QOS_WM
 inline constexpr uint32_t kRegSurf0TtuCntl0 = kDcnSeg2Base + 0x062cu;     // 0x03aec DCN_SURF0_TTU_CNTL0
 inline constexpr uint32_t kRegSurf0TtuCntl1 = kDcnSeg2Base + 0x062du;     // 0x03aed DCN_SURF0_TTU_CNTL1
 inline constexpr uint32_t kRegCur0TtuCntl0 = kDcnSeg2Base + 0x0630u;      // 0x03af0 DCN_CUR0_TTU_CNTL0
 inline constexpr uint32_t kRegCur0TtuCntl1 = kDcnSeg2Base + 0x0631u;      // 0x03af1 DCN_CUR0_TTU_CNTL1
+
+// HUBPREQ0 DLG registers (segment 2, dcn_3_1_4_offset.h) and CNVC_CFG0_FORMAT_CONTROL
+inline constexpr uint32_t kRegBlankOffset0 = kDcnSeg2Base + 0x0644u;      // 0x03b04
+inline constexpr uint32_t kRegBlankOffset1 = kDcnSeg2Base + 0x0645u;      // 0x03b05
+inline constexpr uint32_t kRegDstDimensions = kDcnSeg2Base + 0x0646u;     // 0x03b06
+inline constexpr uint32_t kRegDstAfterScaler = kDcnSeg2Base + 0x0647u;    // 0x03b07
+inline constexpr uint32_t kRegNomParams0 = kDcnSeg2Base + 0x0652u;        // 0x03b12
+inline constexpr uint32_t kRegNomParams1 = kDcnSeg2Base + 0x0653u;        // 0x03b13
+inline constexpr uint32_t kRegPerLineDelivPre = kDcnSeg2Base + 0x065au;   // 0x03b1a
+inline constexpr uint32_t kRegPerLineDeliv = kDcnSeg2Base + 0x065bu;      // 0x03b1b
+inline constexpr uint32_t kRegRefFreqToPixFreq = kDcnSeg2Base + 0x065du;  // 0x03b1d
+inline constexpr uint32_t kRegCnvcFormatControl = kDcnSeg2Base + 0x0cd0u; // 0x04190
+
+// Dedicated 128 KiB VRAM cursor window in BAR0: strictly between console FB [0, 0xFA0000)
+// and PSP ring [0x1100000, ...), 64 KiB aligned, clear of every range in phx_hidpi_modes.h.
+inline constexpr uint64_t kCursorVramOffset = 0x00FC0000ull;
+
+// Runtime A/B experiment bitmask (debug.phxfb_hwcur_exp, default 0). Every extra register write
+// is saved once and restored atomically to the exact GOP baseline when cleared or disabled.
+inline constexpr uint32_t kExpDlgNative          = 1u << 0; // 0x01: program native DML DLG + expansion
+inline constexpr uint32_t kExpReqMode0AndPwrDis  = 1u << 1; // 0x02: CURSOR_REQ_MODE=0 + CROB_MEM_PWR_DIS=1
+inline constexpr uint32_t kExpCnvcAlphaEn        = 1u << 2; // 0x04: CNVC_CFG0_FORMAT_CONTROL.ALPHA_EN=1
+inline constexpr uint32_t kExpHubpVreadyUnbound  = 1u << 3; // 0x08: DCHUBP_CNTL VREADY + UNBOUNDED_REQ_MODE
+inline constexpr uint32_t kExpPreMultAlpha       = 1u << 4; // 0x10: CURSOR_MODE/CUR0_MODE = 2 (premult)
+inline constexpr uint32_t kExpAddrPrimaryVa      = 1u << 5; // 0x20: probe cursor VA = primary surface slotVa
+inline constexpr uint32_t kExpAddrVramHome       = 1u << 6; // 0x40: probe cursor addr = fZcHomeAddr (VRAM FB)
+inline constexpr uint32_t kExpVramCursorBuf      = 1u << 7; // 0x80: use dedicated VRAM cursor buffer at +0xFC0000
+inline constexpr uint32_t kExpValidMask          = 0xffu;
+
+inline constexpr uint32_t kHubpVreadyAtOrAfterVsync = 1u << 8;  // 0x00000100
+inline constexpr uint32_t kHubpUnboundedReqMode     = 1u << 10; // 0x00000400
+inline constexpr uint32_t kCnvcFormatAlphaEn        = 1u << 8;  // 0x00000100
+inline constexpr uint32_t kDcnExpansionNative       = 0x00000056u; // drq=2, crq=1, mrq=1, prq=1
 
 // CURSOR0_0_CURSOR_CONTROL fields
 inline constexpr uint32_t kCurCtlEnable = 1u << 0;
@@ -149,17 +183,76 @@ inline constexpr uint32_t encodeCursorSize(uint32_t width, uint32_t height) {
     return ((width & 0x1ffu) << 16) | (height & 0x1ffu);
 }
 
-inline constexpr uint32_t encodeCursorControl(uint32_t prior, bool enable, uint32_t mode,
-                                              uint32_t hwPitch, uint32_t lpc) {
+inline constexpr uint32_t encodeCursorControlEx(uint32_t prior, bool enable, uint32_t mode,
+                                                uint32_t hwPitch, uint32_t lpc, bool reqMode) {
     constexpr uint32_t kClearMask = kCurCtlEnable | kCurCtlReqMode | kCurCtlMagnify2x |
         kCurCtlTmz | kCurCtlXyPositionRotationMirroringBypass |
         kCurCtlModeMask | kCurCtlPitchMask | kCurCtlLinesPerChunkMask;
-    uint32_t value = (prior & ~kClearMask) | kCurCtlReqMode;
+    uint32_t value = (prior & ~kClearMask) | (reqMode ? kCurCtlReqMode : 0u);
     if (enable) value |= kCurCtlEnable;
     value |= (mode & 0x7u) << kCurCtlModeShift;
     value |= (hwPitch & 0x3u) << kCurCtlPitchShift;
     value |= (lpc & 0x1fu) << kCurCtlLinesPerChunkShift;
     return value;
+}
+
+inline constexpr uint32_t encodeCursorControl(uint32_t prior, bool enable, uint32_t mode,
+                                              uint32_t hwPitch, uint32_t lpc) {
+    return encodeCursorControlEx(prior, enable, mode, hwPitch, lpc, true);
+}
+
+inline constexpr uint32_t cursorColorModeForExp(uint32_t expMask) {
+    return (expMask & kExpPreMultAlpha) ? kCursorModeColorPreMultAlpha : kCursorModeDefault;
+}
+
+inline constexpr bool cursorReqModeForExp(uint32_t expMask) {
+    return (expMask & kExpReqMode0AndPwrDis) == 0u;
+}
+
+inline constexpr uint64_t cursorAddressForExp(uint32_t expMask, uint32_t slotIndex, uint32_t bufIdx,
+                                              uint64_t homeVramMcAddr, bool vramReady) {
+    if ((expMask & kExpVramCursorBuf) && vramReady && homeVramMcAddr) {
+        return homeVramMcAddr + kCursorVramOffset +
+            static_cast<uint64_t>(bufIdx % kCursorBufferCount) * kCursorSlotBytes;
+    }
+    if ((expMask & kExpAddrVramHome) && homeVramMcAddr) return homeVramMcAddr;
+    if (expMask & kExpAddrPrimaryVa) return phx::dcnzc::slotVa(slotIndex);
+    return cursorVaForSlot(slotIndex, bufIdx);
+}
+
+// Native 2560x1600@120Hz DLG + expansion values from Linux v6.17 DML (phx_hidpi_dml_panel.h).
+inline constexpr uint32_t kNativeDlgRegCount = 10u;
+inline constexpr uint32_t kNativeDlgRegs[kNativeDlgRegCount] = {
+    kRegBlankOffset0,
+    kRegBlankOffset1,
+    kRegDstDimensions,
+    kRegDstAfterScaler,
+    kRegNomParams0,
+    kRegNomParams1,
+    kRegPerLineDelivPre,
+    kRegPerLineDeliv,
+    kRegRefFreqToPixFreq,
+    kRegDcnExpansionMode,
+};
+
+struct NativeDlgValues {
+    uint32_t val[kNativeDlgRegCount]{};
+};
+
+inline constexpr NativeDlgValues nativeDlgValuesForRefClk(uint32_t refClkKhz) {
+    const bool div2 = (refClkKhz == 12000u);
+    NativeDlgValues out{};
+    out.val[0] = (91u << 16) | (div2 ? 2u : 4u);          // BLANK_OFFSET_0
+    out.val[1] = 6768u;                                   // BLANK_OFFSET_1 (MIN_DST_Y_NEXT_START)
+    out.val[2] = div2 ? 15112u : 30224u;                  // DST_DIMENSIONS (REFCYC_PER_HTOTAL)
+    out.val[3] = div2 ? 4u : 9u;                          // DST_AFTER_SCALER
+    out.val[4] = 512u;                                    // NOM_PARAMETERS_0
+    out.val[5] = div2 ? 3778u : 7556u;                    // NOM_PARAMETERS_1
+    out.val[6] = div2 ? 55u : 111u;                       // PER_LINE_DELIVERY_PRE
+    out.val[7] = div2 ? 55u : 111u;                       // PER_LINE_DELIVERY
+    out.val[8] = div2 ? 11378u : 22757u;                  // REF_FREQ_TO_PIX_FREQ
+    out.val[9] = kDcnExpansionNative;                     // DCN_EXPANSION_MODE
+    return out;
 }
 
 // The CNVC cursor block is the color stage of the cursor: it must be programmed from the driver's

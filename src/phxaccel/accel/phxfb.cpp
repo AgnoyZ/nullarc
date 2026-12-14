@@ -182,6 +182,7 @@ static int gZcHomeObservedPub = 0;
 static int gZcHomeTerminalPub = 0;
 static int gZcHomeFlagsPub = 0;
 int gPhxHwCursor = 0;
+uint32_t gPhxHwCurExp = 0;
 static SInt64 gCurImages, gCurMoves, gCurErrors;
 class PhxAMDFB;
 static PhxAMDFB *gPhxFbInstance = nullptr;
@@ -193,6 +194,7 @@ static bool phxHiDpiHandoff(const phx::dcnzc::VerifiedBacking *backing, const ui
                             uint32_t pageCount, uint32_t rasterW, uint32_t rasterH, bool planVerified);
 static int phxfb_zerocopy_sysctl SYSCTL_HANDLER_ARGS;
 static int phxfb_hwcursor_sysctl SYSCTL_HANDLER_ARGS;
+static int phxfb_hwcur_exp_sysctl SYSCTL_HANDLER_ARGS;
 static int phxfb_zc_home_snapshot_sysctl SYSCTL_HANDLER_ARGS;
 // The coherent HOME snapshot (opaque, authoritative) plus scalar mirrors.  The scalar reads are
 // only valid when the epoch is the same before and after them; the opaque snapshot needs no retry.
@@ -307,6 +309,9 @@ SYSCTL_UINT(_debug, OID_AUTO, phxfb_zc_last_fmt, CTLFLAG_RD | CTLFLAG_LOCKED, &g
 SYSCTL_PROC(_debug, OID_AUTO, phxfb_hwcursor, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0,
             phxfb_hwcursor_sysctl, "I",
             "1 = enable opt-in DCN 3.1.4 hardware cursor while zero-copy is active; 0 = disable HW cursor (SW fallback)");
+SYSCTL_PROC(_debug, OID_AUTO, phxfb_hwcur_exp, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0,
+            phxfb_hwcur_exp_sysctl, "IU",
+            "bitmask for live DCN hardware cursor A/B probes (0x01 DLG, 0x02 reqMode0+pwrDis, 0x04 cnvcAlphaEn, 0x08 vready+unbounded, 0x10 premult, 0x20 primaryVA, 0x40 vramHome, 0x80 vramBuf)");
 SYSCTL_QUAD(_debug, OID_AUTO, phxfb_hwcur_images, CTLFLAG_RD | CTLFLAG_LOCKED, &gCurImages, "DCN hardware cursor images programmed");
 SYSCTL_QUAD(_debug, OID_AUTO, phxfb_hwcur_moves, CTLFLAG_RD | CTLFLAG_LOCKED, &gCurMoves, "DCN hardware cursor state updates");
 SYSCTL_QUAD(_debug, OID_AUTO, phxfb_hwcur_errors, CTLFLAG_RD | CTLFLAG_LOCKED, &gCurErrors, "DCN hardware cursor fallback or programming errors");
@@ -392,7 +397,7 @@ static struct sysctl_oid *const kFbOids[] = { &sysctl__debug_phxfb_alias,
                                               &sysctl__debug_phxfb_zc_scaled_release_deferred,
                                               &sysctl__debug_phxfb_zc_scaled_release_untouched,
                                               &sysctl__debug_phxfb_zc_last_status, &sysctl__debug_phxfb_zc_last_fmt,
-                                              &sysctl__debug_phxfb_hwcursor, &sysctl__debug_phxfb_hwcur_images,
+                                              &sysctl__debug_phxfb_hwcursor, &sysctl__debug_phxfb_hwcur_exp, &sysctl__debug_phxfb_hwcur_images,
                                               &sysctl__debug_phxfb_zc_home_snapshot,
                                               &sysctl__debug_phxfb_zc_home_request,
                                               &sysctl__debug_phxfb_zc_home_state,
@@ -525,6 +530,9 @@ class PhxAMDFB : public IOFramebuffer {
     uint64_t fZcLatchToken = 0;
     IOBufferMemoryDescriptor *fCurBuf = nullptr;
     uint32_t *fCurKva = nullptr;
+    IOMemoryMap *fCurVramMap = nullptr;
+    volatile uint32_t *fCurVramKva = nullptr;
+    bool fCurVramReady = false;
     uint64_t fCurPtes[phx::dcncur::kCursorTotalPages]{};
     uint32_t *fCurScratch = nullptr;
     uint32_t fCurBufIdx = 0;
@@ -544,6 +552,7 @@ class PhxAMDFB : public IOFramebuffer {
     uint32_t fCurDiagWroteHubpCntl = 0;
     uint32_t fCurDiagCur0Ttu0 = 0;
     uint32_t fCurDiagCur0Ttu1 = 0;
+    uint32_t fCurDiagExp = 0;
     bool fCurDiagTtuRepair = false;
     uint32_t fCurDiagSlot = 0;
     uint32_t fCurDiagBuf = 0;
@@ -558,6 +567,16 @@ class PhxAMDFB : public IOFramebuffer {
     phx::dcncur::TtuValues fCurTtuSaved{};
     bool fCurTtuSavedValid = false;
     bool fCurTtuApplied = false;
+    // Saved GOP baselines for runtime A/B probes (debug.phxfb_hwcur_exp), under fZcLock.
+    phx::dcncur::NativeDlgValues fCurDlgSaved{};
+    bool fCurDlgSavedValid = false;
+    bool fCurDlgApplied = false;
+    uint32_t fCurPwrSaved = 0;
+    bool fCurPwrSavedValid = false;
+    bool fCurPwrApplied = false;
+    uint32_t fCurCnvcFmtSaved = 0;
+    bool fCurCnvcFmtSavedValid = false;
+    bool fCurCnvcFmtApplied = false;
     bool fHiRes = false;
     // HiDPI mode catalogue (default off). The scaled mode is registered only with a verified
     // scaler path and a producer; the native and 2x modes are always published.
@@ -807,6 +826,28 @@ class PhxAMDFB : public IOFramebuffer {
         curFlushSlot(0);
         curFlushSlot(1);
         fCurBufReady = true;
+        // Dedicated 128 KiB VRAM cursor backing inside BAR0 [0x0FC0000, 0x0FE0000), strictly
+        // verified clear of every firmware/ring/TMR/VCN/scaled window.
+        if (fBase && fConsoleBarBytes >= phx::dcncur::kCursorVramOffset + phx::dcncur::kCursorTotalBytes &&
+            phx::hidpi::apertureClear(phx::dcncur::kCursorVramOffset, phx::dcncur::kCursorTotalBytes)) {
+            if (IODeviceMemory *vm = IODeviceMemory::withRange(
+                    fBase + static_cast<IOPhysicalAddress>(phx::dcncur::kCursorVramOffset),
+                    static_cast<IOPhysicalLength>(phx::dcncur::kCursorTotalBytes))) {
+                IOMemoryMap *vmap = vm->map(kIOMapWriteCombineCache);
+                vm->release();
+                if (vmap && vmap->getVirtualAddress() &&
+                    vmap->getLength() >= phx::dcncur::kCursorTotalBytes) {
+                    fCurVramMap = vmap;
+                    fCurVramKva = reinterpret_cast<volatile uint32_t *>(vmap->getVirtualAddress());
+                    const uint64_t totalDwords = phx::dcncur::kCursorTotalBytes / sizeof(uint32_t);
+                    for (uint64_t i = 0; i < totalDwords; ++i) fCurVramKva[i] = 0u;
+                    __asm__ __volatile__("sfence" ::: "memory");
+                    fCurVramReady = true;
+                } else {
+                    OSSafeReleaseNULL(vmap);
+                }
+            }
+        }
         // The scaled transaction maps these in every slot's flat table and extends the VM context
         // over the whole table, so the cursor fetch is translated through the live HUBP VMID.
         fHiDpi.setCursorPtes(fCurPtes, phx::dcncur::kCursorPageStart, phx::dcncur::kCursorTotalPages);
@@ -814,9 +855,12 @@ class PhxAMDFB : public IOFramebuffer {
 
     void curFreeBuffer() {
         fCurBufReady = false;
+        fCurVramReady = false;
         fCurHasImage = false;
         fCurHwEnabled = false;
         fHiDpi.setCursorPtes(nullptr, 0, 0);
+        fCurVramKva = nullptr;
+        OSSafeReleaseNULL(fCurVramMap);
         if (fCurScratch) {
             IOFree(fCurScratch, phx::dcncur::kCursorSlotBytes);
             fCurScratch = nullptr;
@@ -850,6 +894,21 @@ class PhxAMDFB : public IOFramebuffer {
             for (TtuReg reg : kTtuRestoreOrder)
                 restored = zcWrite(ttuRegister(reg), ttuValue(fCurTtuSaved, reg)) && restored;
             if (restored) fCurTtuApplied = false;
+            else OSAddAtomic64(1, &gCurErrors);
+        }
+        if (fCurDlgApplied && fCurDlgSavedValid) {
+            bool restored = true;
+            for (int i = static_cast<int>(kNativeDlgRegCount) - 1; i >= 0; --i)
+                restored = zcWrite(kNativeDlgRegs[i], fCurDlgSaved.val[i]) && restored;
+            if (restored) fCurDlgApplied = false;
+            else OSAddAtomic64(1, &gCurErrors);
+        }
+        if (fCurPwrApplied && fCurPwrSavedValid) {
+            if (zcWrite(kRegCursorMemPwrCtrl, fCurPwrSaved)) fCurPwrApplied = false;
+            else OSAddAtomic64(1, &gCurErrors);
+        }
+        if (fCurCnvcFmtApplied && fCurCnvcFmtSavedValid) {
+            if (zcWrite(kRegCnvcFormatControl, fCurCnvcFmtSaved)) fCurCnvcFmtApplied = false;
             else OSAddAtomic64(1, &gCurErrors);
         }
     }
@@ -970,6 +1029,8 @@ class PhxAMDFB : public IOFramebuffer {
         uint32_t priorCnvc = 0, wroteCnvc = 0, wroteHubp = 0;
         uint32_t priorHubpCntl = 0, wroteHubpCntl = 0;
         uint32_t cur0Ttu0 = 0, cur0Ttu1 = 0;
+        uint32_t expMask = 0;
+        bool vramReady = false;
         bool ttuRepair = false;
     };
 
@@ -991,6 +1052,8 @@ class PhxAMDFB : public IOFramebuffer {
         snap.wroteHubpCntl = fCurDiagWroteHubpCntl;
         snap.cur0Ttu0 = fCurDiagCur0Ttu0;
         snap.cur0Ttu1 = fCurDiagCur0Ttu1;
+        snap.expMask = fCurDiagExp;
+        snap.vramReady = fCurVramReady;
         snap.ttuRepair = fCurDiagTtuRepair;
         return snap;
     }
@@ -1001,29 +1064,60 @@ class PhxAMDFB : public IOFramebuffer {
     void publishCursorDiag(const CursorDiagSnapshot &snap) {
         if (!snap.valid) return;
         const phx::dcncur::CursorImageStats &s = snap.stats;
-        char diag[320];
+        char diag[384];
         snprintf(diag, sizeof diag,
                  "w=%u h=%u pitch=%u c0=0x%08x mid=0x%08x last=0x%08x nz=%u a0=%u a255=%u "
                  "amid=%u white=%u slot=%u buf=%u va=0x%llx priorCnvc=0x%08x wroteCnvc=0x%08x "
                  "wroteHubp=0x%08x hubpCntl=0x%08x wroteHubpCntl=0x%08x "
-                 "cur0Ttu=0x%08x/0x%08x ttuRepair=%u",
+                 "cur0Ttu=0x%08x/0x%08x ttuRepair=%u exp=0x%x vram=%u",
                  snap.width, snap.height, snap.pitch, s.first, s.center, s.last, s.nonZero,
                  s.alphaZero, s.alphaOpaque, s.alphaPartial, s.opaqueWhite,
                  snap.slot, snap.buf, static_cast<unsigned long long>(snap.va),
                  snap.priorCnvc, snap.wroteCnvc, snap.wroteHubp,
                  snap.priorHubpCntl, snap.wroteHubpCntl, snap.cur0Ttu0, snap.cur0Ttu1,
-                 snap.ttuRepair ? 1u : 0u);
+                 snap.ttuRepair ? 1u : 0u, snap.expMask, snap.vramReady ? 1u : 0u);
         setProperty("PhxFBHwCurDiag", diag);
     }
 
     void curProgramActiveInLock(uint32_t slotIndex, uint32_t bufIdx) {
         using namespace phx::dcncur;
+        const uint32_t exp = __atomic_load_n(&gPhxHwCurExp, __ATOMIC_ACQUIRE) & kExpValidMask;
         const PositionRegs pos = computeCursorPosition(
             fCurX, fCurY, fCurVisible, fCurWidth, fCurHeight, cursorMapping());
         const uint32_t pwr = zcRead(kRegCursorMemPwrCtrl);
-        if (pwr != UINT32_MAX && (pwr & kCurMemPwrForceMask))
+        if (pos.visible && (exp & kExpReqMode0AndPwrDis) && !fCurPwrApplied && pwr != UINT32_MAX) {
+            if (!fCurPwrSavedValid) { fCurPwrSaved = pwr; fCurPwrSavedValid = true; }
+            fCurPwrApplied = true;
+            (void)zcWrite(kRegCursorMemPwrCtrl, (pwr & ~kCurMemPwrForceMask) | kCurMemPwrDis);
+        } else if (pwr != UINT32_MAX && (pwr & kCurMemPwrForceMask)) {
             (void)zcWrite(kRegCursorMemPwrCtrl, pwr & ~kCurMemPwrForceMask);
-        const uint64_t va = cursorVaForSlot(slotIndex, bufIdx);
+        }
+        if (pos.visible && (exp & kExpCnvcAlphaEn) && !fCurCnvcFmtApplied) {
+            const uint32_t fmtCtl = zcRead(kRegCnvcFormatControl);
+            if (fmtCtl != UINT32_MAX) {
+                if (!fCurCnvcFmtSavedValid) { fCurCnvcFmtSaved = fmtCtl; fCurCnvcFmtSavedValid = true; }
+                fCurCnvcFmtApplied = true;
+                (void)zcWrite(kRegCnvcFormatControl, fmtCtl | kCnvcFormatAlphaEn);
+            }
+        }
+        if (pos.visible && (exp & kExpDlgNative) && !fCurDlgApplied && !scaledCursorActive()) {
+            NativeDlgValues orig{};
+            bool readsOk = true;
+            for (uint32_t i = 0; i < kNativeDlgRegCount; ++i) {
+                orig.val[i] = zcRead(kNativeDlgRegs[i]);
+                if (orig.val[i] == UINT32_MAX) { readsOk = false; break; }
+            }
+            if (readsOk) {
+                if (!fCurDlgSavedValid) { fCurDlgSaved = orig; fCurDlgSavedValid = true; }
+                fCurDlgApplied = true;
+                const NativeDlgValues target = nativeDlgValuesForRefClk(cursorRefClkKhz());
+                for (uint32_t i = 0; i < kNativeDlgRegCount; ++i)
+                    (void)zcWrite(kNativeDlgRegs[i], target.val[i]);
+            }
+        }
+        const bool vramAddrOk = fCurVramReady && fZcHomeAddr &&
+            phx::dcnzc::addressInFbAperture(fZcHomeAddr + kCursorVramOffset, kCursorTotalBytes, fZcAperture);
+        const uint64_t va = cursorAddressForExp(exp, slotIndex, bufIdx, fZcHomeAddr, vramAddrOk);
         const uint32_t priorCtl = zcRead(kRegCursorControl);
         const uint32_t priorCnvc = zcRead(kRegCnvcCur0Control);
         const uint32_t priorHubpCntl = zcRead(kRegHubpCntl);
@@ -1060,9 +1154,10 @@ class PhxAMDFB : public IOFramebuffer {
             ttuIn.rasterWidth = mapping.rasterWidth;
             ttuIn.htotal = fHTotal ? fHTotal : mapping.rasterWidth;
             ttuIn.cursorWidth = fCurWidth;
-            const CursorTtuPlan ttu = computeCursorTtuPlan(ttuIn);
+            CursorTtuPlan ttu = computeCursorTtuPlan(ttuIn);
+            const bool wantExtraHubpBits = (exp & kExpHubpVreadyUnbound) != 0u;
             bool ttuOk = ttu.valid;
-            if (ttuOk && ttu.repairNeeded) {
+            if (ttuOk && (ttu.repairNeeded || wantExtraHubpBits)) {
                 if (!fCurTtuSavedValid) {
                     fCurTtuSaved.hubpCntl = priorHubpCntl;
                     fCurTtuSaved.qosWm = priorQosWm;
@@ -1072,6 +1167,11 @@ class PhxAMDFB : public IOFramebuffer {
                     fCurTtuSaved.cur0Cntl1 = priorCur0Ttu1;
                     fCurTtuSavedValid = true;
                 }
+                if (wantExtraHubpBits) {
+                    const uint32_t baseCntl = ttu.repairNeeded ? ttu.values.hubpCntl : priorHubpCntl;
+                    ttu.values.hubpCntl = baseCntl | kHubpVreadyAtOrAfterVsync | kHubpUnboundedReqMode;
+                    ttu.writeHubpCntl = true;
+                }
                 // Mark applied before the first write: if a later write fails, the trip path's
                 // curWriteDisabledInLock() still restores whatever was already overwritten.
                 fCurTtuApplied = true;
@@ -1079,17 +1179,20 @@ class PhxAMDFB : public IOFramebuffer {
                     if (reg == TtuReg::kQosWm && !ttu.writeQosWm) continue;
                     if ((reg == TtuReg::kSurf0Cntl0 || reg == TtuReg::kSurf0Cntl1) &&
                         !ttu.writeSurf0) continue;
+                    if ((reg == TtuReg::kCur0Cntl0 || reg == TtuReg::kCur0Cntl1) &&
+                        !ttu.writeCur0) continue;
+                    if (reg == TtuReg::kHubpCntl && !ttu.writeHubpCntl) continue;
                     if (!zcWrite(ttuRegister(reg), ttuValue(ttu.values, reg))) {
                         ttuOk = false;
                         break;
                     }
                 }
             }
-            fCurDiagTtuRepair = ttu.valid && ttu.repairNeeded;
+            fCurDiagTtuRepair = ttu.valid && (ttu.repairNeeded || wantExtraHubpBits);
             fCurDiagWroteHubpCntl =
-                ttuOk && ttu.repairNeeded ? ttu.values.hubpCntl : priorHubpCntl;
-            fCurDiagCur0Ttu0 = ttuOk && ttu.repairNeeded ? ttu.values.cur0Cntl0 : priorCur0Ttu0;
-            fCurDiagCur0Ttu1 = ttuOk && ttu.repairNeeded ? ttu.values.cur0Cntl1 : priorCur0Ttu1;
+                ttuOk && (ttu.repairNeeded || wantExtraHubpBits) ? ttu.values.hubpCntl : priorHubpCntl;
+            fCurDiagCur0Ttu0 = ttuOk && ttu.writeCur0 ? ttu.values.cur0Cntl0 : priorCur0Ttu0;
+            fCurDiagCur0Ttu1 = ttuOk && ttu.writeCur0 ? ttu.values.cur0Cntl1 : priorCur0Ttu1;
             if (!ttuOk) {
                 fCurTripped = true;
                 OSAddAtomic64(1, &gCurErrors);
@@ -1102,14 +1205,17 @@ class PhxAMDFB : public IOFramebuffer {
             fCurDiagCur0Ttu0 = priorCur0Ttu0;
             fCurDiagCur0Ttu1 = priorCur0Ttu1;
         }
-        const uint32_t wroteHubp = encodeCursorControl(
-            priorCtl, pos.visible, kCursorModeDefault, fCurHwPitch, fCurLpc);
+        const uint32_t curMode = cursorColorModeForExp(exp);
+        const bool reqMode = cursorReqModeForExp(exp);
+        const uint32_t wroteHubp = encodeCursorControlEx(
+            priorCtl, pos.visible, curMode, fCurHwPitch, fCurLpc, reqMode);
         const uint32_t wroteCnvc = encodeCnvcCursorControl(
-            priorCnvc, pos.visible, kCursorModeDefault);
+            priorCnvc, pos.visible, curMode);
         // Record what this program actually composed (plain stores; published later from a cold path).
         fCurDiagPriorCnvc = priorCnvc;
         fCurDiagWroteCnvc = wroteCnvc;
         fCurDiagWroteHubp = wroteHubp;
+        fCurDiagExp = exp;
         fCurDiagSlot = slotIndex;
         fCurDiagBuf = bufIdx % kCursorBufferCount;
         fCurDiagVa = va;
@@ -1150,7 +1256,7 @@ class PhxAMDFB : public IOFramebuffer {
             fCurHwEnabled = false;
             return;
         }
-        if (!fCurHwEnabled && !fCurTtuApplied) {
+        if (!fCurHwEnabled && !fCurTtuApplied && !fCurDlgApplied && !fCurPwrApplied && !fCurCnvcFmtApplied) {
             const uint32_t ctl = zcRead(phx::dcncur::kRegCursorControl);
             const uint32_t cnvc = zcRead(phx::dcncur::kRegCnvcCur0Control);
             if ((ctl == UINT32_MAX || !(ctl & phx::dcncur::kCurCtlEnable)) &&
@@ -3122,6 +3228,24 @@ public:
         IOLockUnlock(fZcLock);
         publishCursorDiag(snap);
     }
+    void hwCursorExpSet(uint32_t expMask) {
+        if (!fZcLock) return;
+        CursorDiagSnapshot snap;
+        IOLockLock(fZcLock);
+        __atomic_store_n(&gPhxHwCurExp, expMask & phx::dcncur::kExpValidMask, __ATOMIC_RELEASE);
+        fCurDiagExp = expMask & phx::dcncur::kExpValidMask;
+        const bool gate = __atomic_load_n(&gPhxHwCursor, __ATOMIC_ACQUIRE) != 0;
+        // Always restore all previously touched GOP registers first so each A/B mask starts
+        // from a pristine baseline with zero cross-experiment state leakage.
+        curDisableLocked();
+        if (phx::dcncur::cursorToggleAction(gate, cursorEligibility(gate)) ==
+            phx::dcncur::CursorAction::kProgram) {
+            curProgramLocked();
+        }
+        snap = snapshotCursorDiagLocked();
+        IOLockUnlock(fZcLock);
+        publishCursorDiag(snap);
+    }
     IOReturn enableController() override { return kIOReturnSuccess; }
     bool isConsoleDevice() override { return !fBeside; }
     uint64_t rasterApertureBytes() const { return (uint64_t)fRowBytes * fHeight; }
@@ -3975,6 +4099,12 @@ public:
             return kIOReturnUnsupported;
         }
         curFlushSlot(nextBuf);
+        if (fCurVramReady && fCurVramKva) {
+            const uint64_t slotDwords = phx::dcncur::kCursorSlotBytes / sizeof(uint32_t);
+            volatile uint32_t *vramDst = fCurVramKva + static_cast<uint64_t>(nextBuf) * slotDwords;
+            for (uint64_t i = 0; i < slotDwords; ++i) vramDst[i] = dst[i];
+            __asm__ __volatile__("sfence" ::: "memory");
+        }
         fCurBufIdx = nextBuf;
         fCurWidth = info.cursorWidth;
         fCurHeight = info.cursorHeight;
@@ -4044,10 +4174,13 @@ public:
             ok &= zcWrite(kRegCursorDstOffset, pos.dstOffsetReg);
         }
         if (ok) {
-            ok &= zcWrite(kRegCursorControl, encodeCursorControl(
-                priorCtl, pos.visible, kCursorModeDefault, fCurHwPitch, fCurLpc));
+            const uint32_t exp = __atomic_load_n(&gPhxHwCurExp, __ATOMIC_ACQUIRE) & kExpValidMask;
+            const uint32_t curMode = cursorColorModeForExp(exp);
+            const bool reqMode = cursorReqModeForExp(exp);
+            ok &= zcWrite(kRegCursorControl, encodeCursorControlEx(
+                priorCtl, pos.visible, curMode, fCurHwPitch, fCurLpc, reqMode));
             ok &= zcWrite(kRegCnvcCur0Control, encodeCnvcCursorControl(
-                priorCnvc, pos.visible, kCursorModeDefault));
+                priorCnvc, pos.visible, curMode));
         }
         if (ok) {
             fCurHwEnabled = pos.visible;
@@ -4807,5 +4940,19 @@ static int phxfb_hwcursor_sysctl SYSCTL_HANDLER_ARGS
         fb->hwCursorGateSet(normalized != 0);
     PFBLOG("debug.phxfb_hwcursor=%d -- DCN hardware cursor %s", normalized,
            normalized ? "on (cached image programmed when zero-copy is armed)" : "off (image retained)");
+    return 0;
+}
+
+static int phxfb_hwcur_exp_sysctl SYSCTL_HANDLER_ARGS
+{
+    uint32_t value = __atomic_load_n(&gPhxHwCurExp, __ATOMIC_ACQUIRE);
+    const int error = sysctl_handle_int(oidp, &value, 0, req);
+    if (error || !req->newptr) return error;
+    const uint32_t masked = value & phx::dcncur::kExpValidMask;
+    if (PhxAMDFB *fb = __atomic_load_n(&gPhxFbInstance, __ATOMIC_ACQUIRE))
+        fb->hwCursorExpSet(masked);
+    else
+        __atomic_store_n(&gPhxHwCurExp, masked, __ATOMIC_RELEASE);
+    PFBLOG("debug.phxfb_hwcur_exp=0x%x -- DCN hardware cursor experiment mask updated", masked);
     return 0;
 }
