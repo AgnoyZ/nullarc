@@ -1294,7 +1294,7 @@ static int nvmtl_vk_initialize(void)
         if (!pvkCreateAccelerationStructureKHR || !pvkGetAccelerationStructureBuildSizesKHR || !pvkCmdBuildAccelerationStructuresKHR ||
             !pvkGetAccelerationStructureDeviceAddressKHR) { nvlog("vk: ray tracing entry points missing — ray tracing OFF"); g_rt = 0; }
     }
-    nvlog("vk: ray tracing %s", g_rt ? "AVAILABLE (acceleration structures + ray queries on NVK's software BVH)" : "ABSENT on this NVK");
+    nvlog("vk: ray tracing %s", g_rt ? "AVAILABLE (acceleration structures + ray queries)" : "ABSENT");
     if (g_host_import) {
         pvkGetMemoryHostPointerPropertiesEXT = (PFN_vkGetMemoryHostPointerPropertiesEXT)
             pvkGetDeviceProcAddr(g_dev, "vkGetMemoryHostPointerPropertiesEXT");
