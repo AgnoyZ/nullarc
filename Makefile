@@ -40,6 +40,7 @@ TESTS = $(TEST_BIN_DIR)/test_rdna3_discovery_uma \
         $(TEST_BIN_DIR)/test_phx_zc_async \
         $(TEST_BIN_DIR)/test_phx_zc_async_tsan \
         $(TEST_BIN_DIR)/test_phx_dcn_cursor \
+        $(TEST_BIN_DIR)/test_phx_backlight_power \
         $(TEST_BIN_DIR)/test_phx_uma_pool \
         $(TEST_BIN_DIR)/test_phx_telemetry \
         $(TEST_BIN_DIR)/test_build34_dcn_page_layout \
@@ -88,6 +89,10 @@ $(TEST_BIN_DIR)/test_phx_zc_async_tsan: tests/test_phx_zc_async.cpp src/phxaccel
 
 $(TEST_BIN_DIR)/test_phx_dcn_cursor: tests/test_phx_dcn_cursor.cpp src/phxaccel/accel/phx_dcn_cursor.h src/phxaccel/accel/phx_dcn_zerocopy.h | $(TEST_BIN_DIR)
 	$(CXX) $(CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all $< -o $@
+
+$(TEST_BIN_DIR)/test_phx_backlight_power: tests/test_phx_backlight_power.cpp src/phxaccel/accel/phx_backlight_power.h | $(TEST_BIN_DIR)
+	$(CXX) $(CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all \
+	        -DPHX_BACKLIGHT_PHXFB_SOURCE=\"$(CURDIR)/src/phxaccel/accel/phxfb.cpp\" $< -o $@
 
 $(TEST_BIN_DIR)/test_phx_uma_pool: tests/test_phx_uma_pool.cpp src/phxbringup/PhxUmaPool.h | $(TEST_BIN_DIR)
 	$(CXX) $(CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all -Isrc/phxbringup $< -o $@
