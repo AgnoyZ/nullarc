@@ -13,6 +13,12 @@
 // change to either must be read here.
 #include "PhxNativeClient.h"
 
+#include <string.h>
+
+// Process name of the calling task, as the accelerator's own gate already uses (kern/proc.h via the kext SDK;
+// declared by hand here, exactly as nvrm-accel.cpp does).
+extern "C" void proc_selfname(char *buf, int size);
+
 using namespace phx::v2;
 
 static bool markShape(const IOExternalMethodArguments *a) {
@@ -22,6 +28,12 @@ static bool markShape(const IOExternalMethodArguments *a) {
 
 IOReturn IOAccelPhxNativeClient::doSurfGpuMark(IOExternalMethodArguments *a) {
     if (!markShape(a)) return kIOReturnBadArgument;
+    // Selector 22 is not a debug selector, but it is a WindowServer-only composite mark. The accelerator repeats
+    // this check (nvSurfGpuEscape); doing it here as well keeps a sandboxed process from using PhxBringup as a
+    // relay, and costs the legitimate caller one strcmp. proc_selfname is the same weak identity PhxAccel trusts.
+    char caller[32] = {0};
+    proc_selfname(caller, sizeof caller);
+    if (strcmp(caller, "WindowServer") != 0) return kIOReturnNotPrivileged;
     static IOService *accel;
     static OSSymbol *fn;
     if (!accel) {

@@ -1,0 +1,226 @@
+diff --git a/src/phxbringup/PhxBringup.cpp b/src/phxbringup/PhxBringup.cpp
+index d7c1c64..979a3f0 100644
+--- a/src/phxbringup/PhxBringup.cpp
++++ b/src/phxbringup/PhxBringup.cpp
+@@ -23,6 +23,11 @@
+ #include <kern/clock.h>
+ 
+ #include "PhxNativeABI.h"
++#include "PhxSecurityLimits.h"
++
++// Process name of the calling task, as the accelerator's own gate already uses (kern/proc.h via the kext SDK;
++// declared by hand here, exactly as nvrm-accel.cpp does).
++extern "C" void proc_selfname(char *buf, int size);
+ 
+ #define PHX_KEXT_BUILD 34u
+ 
+@@ -75,6 +80,41 @@ static constexpr uint64_t kHostCap = 4096ull << 20, kHostMaxBo = 1024ull << 20;
+ static constexpr uint64_t kVaMask = (1ull << 48) - 1;
+ static constexpr int kMaxMaps = 4096;
+ 
++// Device-wide ceilings. The per-client budgets above are checked against totals the kernel reports, but each
++// client holds its own copy of visUsed/hiUsed/gttUsed/hostUsed, so N connections could otherwise commit N x the
++// budget and pin N x 4 GiB of host RAM (a local OOM/DoS). These aggregate caps bound every client together while
++// staying well above the documented UMA carve-out (6 GiB) and any single legitimate RADV/WindowServer workload.
++static constexpr uint64_t kHostPinGlobalCap = 6ull << 30;    // wired host pages, all clients
++static constexpr uint64_t kGpuCommitGlobalCap = 8ull << 30;  // BO backing (vis + hi + gtt), all clients
++static volatile SInt64 gHostPinnedBytes;
++static volatile SInt64 gGpuCommittedBytes;
++
++// Reserve `add` bytes against a device-wide ceiling. CAS loop so concurrent clients cannot both pass the check;
++// returns false (fail closed) on overflow, a negative counter, or a full ceiling.
++static bool quotaReserve(volatile SInt64 *used, uint64_t add, uint64_t cap) {
++    UInt64 cur = (UInt64)*used;
++    for (;;) {
++        if ((SInt64)cur < 0 || !phx::quotaAllows(cur, add, cap))
++            return false;
++        const UInt64 next = cur + add;
++        if (OSCompareAndSwap64(cur, next, (volatile UInt64 *)used))
++            return true;
++        cur = (UInt64)*used;
++    }
++}
++
++// Release a reservation made above. Balances exactly with quotaReserve; if a caller bug ever drove the counter
++// negative it is clamped to zero rather than allowed to wrap into a huge "free" budget.
++static void quotaRelease(volatile SInt64 *used, uint64_t sub) {
++    OSAddAtomic64(-(SInt64)sub, used);
++    SInt64 cur = *used;
++    while (cur < 0) {
++        if (OSCompareAndSwap64((UInt64)cur, 0, (volatile UInt64 *)used))
++            break;
++        cur = *used;
++    }
++}
++
+ static bool vaCanonical(uint64_t va) {
+     uint64_t top = va >> 47;
+     return top == 0 || top == 0x1FFFF;
+@@ -1574,10 +1614,10 @@ IOReturn IOAccelPhxNativeClient::doBoCreate(IOExternalMethodArguments *a) {
+     if (!shape(a, 0, 4, sizeof(phxn_gem_create_in), 0))
+         return kIOReturnBadArgument;
+     const phxn_gem_create_in *in = static_cast<const phxn_gem_create_in *>(a->structureInput);
+-    uint64_t size = in->bo_size;
+-    if (size == 0)
++    uint64_t size = 0;
++    // Round up without wrapping: bo_size near UINT64_MAX used to become 0 and reach the allocator.
++    if (!phx::roundUpPage(in->bo_size, &size))
+         return kIOReturnBadArgument;
+-    size = (size + 4095) & ~4095ull;
+     uint64_t align = in->alignment;
+     if (align && ((align & (align - 1)) || align > (2ull << 20)))
+         return kIOReturnBadArgument;
+@@ -1592,12 +1632,12 @@ IOReturn IOAccelPhxNativeClient::doBoCreate(IOExternalMethodArguments *a) {
+     uint32_t domain, bits;
+     uint64_t *pool;
+     if (d & PHX_AMDGPU_GEM_DOMAIN_VRAM) {
+-        if (visUsed + size <= kVisTotal) {
++        if (phx::quotaAllows(visUsed, size, kVisTotal)) {
+             domain = 4;
+             bits = PHXN_PLACED_CPU_MAPPABLE | PHXN_PLACED_ZEROED;
+             pool = &visUsed;
+         } else if ((f & PHX_AMDGPU_GEM_CREATE_NO_CPU_ACCESS) && !(f & PHX_AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED) &&
+-                   hiUsed + size <= kHiTotal) {
++                   phx::quotaAllows(hiUsed, size, kHiTotal)) {
+             domain = 4;
+             bits = PHXN_PLACED_HI_POOL | PHXN_PLACED_ZEROED;
+             pool = &hiUsed;
+@@ -1605,7 +1645,7 @@ IOReturn IOAccelPhxNativeClient::doBoCreate(IOExternalMethodArguments *a) {
+             return kIOReturnNoMemory;
+         }
+     } else {
+-        if (size > kGttMaxBo || gttUsed + size > kGttCap)
++        if (size > kGttMaxBo || !phx::quotaAllows(gttUsed, size, kGttCap))
+             return kIOReturnNoMemory;
+         domain = 2;
+         bits = PHXN_PLACED_ZEROED;
+@@ -1617,6 +1657,10 @@ IOReturn IOAccelPhxNativeClient::doBoCreate(IOExternalMethodArguments *a) {
+         h++;
+     if (h >= PHXN_MAX_BOS)
+         return kIOReturnNoResources;
++    // The device-wide ceiling is checked under the same lock as the per-client budget, but the counter is atomic:
++    // another connection's allocation must not slip between this check and the reservation.
++    if (!quotaReserve(&gGpuCommittedBytes, size, kGpuCommitGlobalCap))
++        return kIOReturnNoMemory;
+ 
+     // Page alignment only: the GPU maps BOs page by page, and the client picks the VA (GEMVA) with its own alignment.
+     // Handed to IOBufferMemoryDescriptor, RADV's 64 KiB..2 MiB alignment made every allocation PHYSICALLY CONTIGUOUS
+@@ -1625,8 +1669,10 @@ IOReturn IOAccelPhxNativeClient::doBoCreate(IOExternalMethodArguments *a) {
+     (void)align;
+     IOBufferMemoryDescriptor *md = IOBufferMemoryDescriptor::inTaskWithOptions(
+         kernel_task, kIODirectionInOut | kIOMemoryKernelUserShared, size, PAGE_SIZE);
+-    if (!md)
++    if (!md) {
++        quotaRelease(&gGpuCommittedBytes, size);
+         return kIOReturnNoMemory;
++    }
+     bzero(md->getBytesNoCopy(), size);
+     *pool += size;
+     bos[h] = Bo{md, size, domain, bits, static_cast<uint8_t *>(md->getBytesNoCopy()), false};
+@@ -1660,8 +1706,13 @@ IOReturn IOAccelPhxNativeClient::doBoFree(IOExternalMethodArguments *a) {
+ }
+ 
+ void IOAccelPhxNativeClient::boRelease(Bo &b) {
+-    if (b.host)
++    if (!b.md)
++        return;
++    if (b.host) {
+         b.md->complete();
++        quotaRelease(&gHostPinnedBytes, b.size);
++    }
++    quotaRelease(&gGpuCommittedBytes, b.size);
+     b.md->release();
+     b = Bo{};
+ }
+@@ -1677,19 +1728,32 @@ IOReturn IOAccelPhxNativeClient::doBoImportHost(IOExternalMethodArguments *a) {
+     const uint64_t va = a->scalarInput[0], size = a->scalarInput[1];
+     if (!va || !size || (va & 4095) || (size & 4095) || a->scalarInput[2] || a->scalarInput[3] || !task)
+         return kIOReturnBadArgument;
+-    if (size > kHostMaxBo || hostUsed + size > kHostCap)
++    if (size > kHostMaxBo || !phx::quotaAllows(hostUsed, size, kHostCap))
+         return kIOReturnNoMemory;
+     uint32_t h = 1;
+     while (h < PHXN_MAX_BOS && bos[h].md)
+         h++;
+     if (h >= PHXN_MAX_BOS)
+         return kIOReturnNoResources;
++    // Bound the victim's wired page count across all connections. The per-client budget alone let N clients each pin
++    // 4 GiB, which is a local OOM/DoS with no privilege required.
++    if (!quotaReserve(&gHostPinnedBytes, size, kHostPinGlobalCap))
++        return kIOReturnNoMemory;
++    if (!quotaReserve(&gGpuCommittedBytes, size, kGpuCommitGlobalCap)) {
++        quotaRelease(&gHostPinnedBytes, size);
++        return kIOReturnNoMemory;
++    }
+     IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRange(va, size, kIODirectionInOut, task);
+-    if (!md)
++    if (!md) {
++        quotaRelease(&gGpuCommittedBytes, size);
++        quotaRelease(&gHostPinnedBytes, size);
+         return kIOReturnNoMemory;
++    }
+     const IOReturn r = md->prepare();
+     if (r != kIOReturnSuccess) {
+         md->release();
++        quotaRelease(&gGpuCommittedBytes, size);
++        quotaRelease(&gHostPinnedBytes, size);
+         return r;
+     }
+     hostUsed += size;
+@@ -1722,9 +1786,11 @@ IOReturn IOAccelPhxNativeClient::doGemVa(IOExternalMethodArguments *a) {
+     const uint64_t va = v->va_address & kVaMask;
+     if (((v->va_address | v->offset_in_bo | v->map_size) & 4095) || v->map_size == 0)
+         return kIOReturnBadArgument;
+-    if (va < 0x10000 || va + v->map_size > (1ull << 48))
++    if (va < 0x10000 || !phx::rangeWithin(va, v->map_size, 1ull << 48))
+         return kIOReturnBadArgument;
+-    if (v->offset_in_bo + v->map_size > b->size)
++    // offset_in_bo is caller-controlled and was added to map_size unchecked: a value near UINT64_MAX wrapped and
++    // passed the "inside the BO" test. Check the subtraction form instead.
++    if (v->offset_in_bo > b->size || v->map_size > b->size - v->offset_in_bo)
+         return kIOReturnBadArgument;
+ 
+     if (v->operation == PHX_AMDGPU_VA_OP_MAP) {
+@@ -1735,7 +1801,7 @@ IOReturn IOAccelPhxNativeClient::doGemVa(IOExternalMethodArguments *a) {
+                     freei = i;
+                 continue;
+             }
+-            if (va < maps[i].va + maps[i].size && maps[i].va < va + v->map_size)
++            if (phx::rangesOverlap(va, v->map_size, maps[i].va, maps[i].size))
+                 return kIOReturnBadArgument;
+         }
+         if (freei < 0)
+@@ -1788,13 +1854,16 @@ IOReturn IOAccelPhxNativeClient::doCtx(IOExternalMethodArguments *a) {
+ 
+ bool IOAccelPhxNativeClient::ibCovered(uint64_t vaCanon, uint64_t bytes) {
+     uint64_t cur = vaCanon & kVaMask;
+-    const uint64_t end = cur + bytes;
++    uint64_t end = 0;
++    if (phx::addOverflow(cur, bytes, &end))
++        return false;
+     while (cur < end) {
+         bool ok = false;
+         for (int i = 0; i < kMaxMaps; i++) {
+             const Map &mp = maps[i];
+-            if (mp.used && (mp.flags & PHX_AMDGPU_VM_PAGE_EXECUTABLE) && cur >= mp.va && cur < mp.va + mp.size) {
+-                cur = mp.va + mp.size < end ? mp.va + mp.size : end;
++            if (mp.used && (mp.flags & PHX_AMDGPU_VM_PAGE_EXECUTABLE) && cur >= mp.va && cur - mp.va < mp.size) {
++                const uint64_t mapEnd = mp.va + mp.size;   // both < 2^48: cannot wrap
++                cur = mapEnd < end ? mapEnd : end;
+                 ok = true;
+                 break;
+             }
+@@ -2146,6 +2215,13 @@ static_assert(sizeof(PhxSurfShareEsc) == 40, "NVRMSurfShareEsc layout");
+ IOReturn IOAccelPhxNativeClient::doSurfGpuMark(IOExternalMethodArguments *a) {
+     if (!shape(a, 2, 1, 0, 0))
+         return kIOReturnBadArgument;
++    // Selector 22 is not a debug selector, but it is a WindowServer-only composite mark. The accelerator repeats this
++    // check (nvSurfGpuEscape); doing it here as well keeps a sandboxed process from using PhxBringup as a relay, and
++    // costs the legitimate caller one strcmp. proc_selfname is the same weak identity the accelerator already trusts.
++    char caller[32] = {0};
++    proc_selfname(caller, sizeof caller);
++    if (strcmp(caller, "WindowServer") != 0)
++        return kIOReturnNotPrivileged;
+     static IOService *accel;
+     static const OSSymbol *fn;
+     if (!accel) {

@@ -73,6 +73,14 @@ typedef struct phx_os_ctx     phx_os_ctx;
 typedef struct phx_os_mem     phx_os_mem;
 typedef struct phx_os_mutex   phx_os_mutex;
 
+// ---- kernel entropy hook -----------------------------------------------------------------------------------
+// Fills `buf` with `len` bytes from the platform CSPRNG and returns true only after a full fill. This is a
+// callback, not a phx_os_* primitive: gate G1 (tools/check_core_arch.py R4) closes the contract at 20 names, so
+// entropy is injected by the shell (read_random in PhxBringupService.cpp) and by host tests through
+// SurfaceShare::init(). Keeping it a function pointer also lets a test prove fail-closed behaviour with a
+// source that cannot fill (and never requires a live CSPRNG for a deterministic test).
+typedef bool (*phx_random_bytes_fn)(void *ctx, void *buf, size_t len);
+
 // ---- context -----------------------------------------------------------------------------------------------
 struct phx_os_pci_info {
     uint16_t vendor, device, revision, subsys_v, subsys_d;

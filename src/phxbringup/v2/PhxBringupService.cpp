@@ -15,6 +15,7 @@
 #include <pexpert/pexpert.h>
 #include <kern/clock.h>
 #include <mach/mach_time.h>
+#include <sys/random.h>
 #include <IOKit/IODeviceMemory.h>
 #include <libkern/OSAtomic.h>
 #include <string.h>
@@ -50,6 +51,16 @@ OSDefineMetaClassAndStructors(PhxBringup, IOService)
 
 // The schema row is a variable-backed sysctl; 1 names the layout p0_snapshot.py/p0_verdict.py parse.
 static int32_t gPmNotifySchema = static_cast<int32_t>(phx::pmnotify::kVersion);
+
+// The one entropy source the surface registry's cookie key is allowed to use. read_random() is the kernel CSPRNG
+// (sys/random.h); it fills exactly `len` bytes, and a zero draw is still rejected by phx::secureU64. The callback
+// shape (phx_random_bytes_fn) exists so the same registry is testable on the host with an injected source.
+static bool phxKernelRandomBytes(void *ctx, void *buf, size_t len) {
+    (void)ctx;
+    if (!buf || len == 0 || len > static_cast<size_t>(UINT32_MAX)) return false;
+    read_random(buf, static_cast<u_int>(len));
+    return true;
+}
 
 // ---- the adapters ----------------------------------------------------------------------------------------------
 bool PhxBringup::GpuMapper::gpuReady() const { return d->gpuReady(); }
@@ -295,18 +306,21 @@ bool PhxBringup::start(IOService *provider) {
     sched_.tsEnable = ints_[static_cast<uint32_t>(Var::GpuTs)];
 
     // Surface sharing (selector 23) and the async version fence: one device-wide registry and one state machine,
-    // shared by every client's BoTable. The cookie secret is bound to the framebuffer geometry; the registry's
-    // epoch is moved by surfaceTick() whenever the scheduler's GENERATION changes (a GPU soft reset), so a cookie
-    // minted before a reset never imports after it. An accepted system sleep is a separate event: it fails the
-    // async versions through SurfaceReady::deviceSlept() (see setPowerState) and deliberately leaves the cookie
-    // epoch alone, because an IOSurface backing is system memory that the sleep preserves. Existing references
-    // are NOT yanked: a client that is still draining keeps its mapping until it releases.
+    // shared by every client's BoTable. The cookie KEY is drawn from the kernel CSPRNG (read_random) at start, not
+    // derived from framebuffer geometry: geometry is stable across boots and visible to every local process, which
+    // made the old 32-bit tag forgeable. A failed entropy draw fails closed (the registry does not initialise, so
+    // selector 23 reports NotReady). The registry's epoch is moved by surfaceTick() whenever the scheduler's
+    // GENERATION changes (a GPU soft reset), so a cookie minted before a reset never imports after it. An accepted
+    // system sleep is a separate event: it fails the async versions through SurfaceReady::deviceSlept() (see
+    // setPowerState) and deliberately leaves the cookie epoch alone, because an IOSurface backing is system memory
+    // that the sleep preserves. Existing references are NOT yanked: a client that is still draining keeps its
+    // mapping until it releases.
     surfaceRetire_.d = this;
     shareGen_ = __atomic_load_n(&sched_.generation, __ATOMIC_ACQUIRE);
     // The identity-release callback gives the registry a way to hand every retained IOSurface reference back when
     // an entry is released, joined redundantly, or drained at service stop. The registry never dereferences it.
     if (share_.init(os_, nullptr, fbPhys_ ^ (fbSize_ >> 12) ^ 0x50485353ull, &PhxBringup::releaseSurfaceIdentity,
-                    nullptr) != phx::Status::Ok ||
+                    nullptr, &phxKernelRandomBytes, nullptr) != phx::Status::Ok ||
         surfaces_.init(os_, nullptr, &surfaceRetire_, phx::sched::kSrMaxWaitNs) != phx::Status::Ok) {
         IOLog("PhxBringup: v2 surface registry init failed\n");
         teardown();

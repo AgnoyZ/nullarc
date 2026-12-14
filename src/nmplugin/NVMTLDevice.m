@@ -25,6 +25,7 @@
 #include "nvmtl_video_decode_gate.h"
 #include "nvmtl_wave_size.h"
 #include "nvmtl_log_failure.h"
+#include "nvmtl_file_safety.h"   /* O_NOFOLLOW + fstat(S_ISREG, nlink==1, owner) for every log/config file */
 #include "nvmtl_surf_share.h"   /* selector 23: bind/arm only, opt-in, never a pixel path */
 #include "../uapi/phx_surf_span.h"   /* ONE export/import span rule, shared with the Phase 1 probe */
 #include <sys/sysctl.h>
@@ -97,7 +98,7 @@ const char *nvmtl_log_path(void) {
     static char path[1024]; static int decided;
     if (!decided) {
         decided = 1;
-        FILE *f = fopen("/tmp/nvmtl.log", "a");
+        FILE *f = nvmtl_safe_fopen("/tmp/nvmtl.log", "a");
         if (f) { fclose(f); snprintf(path, sizeof path, "/tmp/nvmtl.log"); }
         else { const char *t = getenv("TMPDIR"); snprintf(path, sizeof path, "%s/nvmtl.log", (t && *t) ? t : "/private/tmp"); }
     }
@@ -113,7 +114,7 @@ void nvlog(const char *fmt, ...) {
     if (nvmtl_log_failure(t)) syslog(LOG_ERR, "NullMoth: %s", t);
 #else
     syslog(LOG_NOTICE, "NVMTL: %s", t);
-    FILE *f = fopen(nvmtl_log_path(), "a"); if (f) { fprintf(f, "pid %d NVMTL: %s\n", getpid(), t); fclose(f); }
+    FILE *f = nvmtl_safe_fopen(nvmtl_log_path(), "a"); if (f) { fprintf(f, "pid %d NVMTL: %s\n", getpid(), t); fclose(f); }
 #endif
 }
 
@@ -543,8 +544,8 @@ static bool nvmtl_process_is_allowed(void)
           nvlog("  headless GPU: no device for WindowServer (it composites on the GPU that owns the display)"); return false; } }
     if (getenv("NVMTL_ENABLE")) return true;
     if (!strcmp(me, "mtlprobe") || !strcmp(me, "nvmtltest") || !strcmp(me, "nvmtlrender")) return true;
-    FILE *f = fopen("/Library/GPUBundles/nvmtl-allow.txt", "r");
-    if (!f) f = fopen("/Library/Extensions/nvmtl-allow.txt", "r");
+    FILE *f = nvmtl_safe_fopen("/Library/GPUBundles/nvmtl-allow.txt", "r");
+    if (!f) f = nvmtl_safe_fopen("/Library/Extensions/nvmtl-allow.txt", "r");
     if (!f) { nvlog("  no allow-list readable from this process: no device for %s (cannot read nvmtl-allow.txt)", me); return false; }
     char line[256]; bool ok = false;
     while (fgets(line, sizeof line, f)) {
