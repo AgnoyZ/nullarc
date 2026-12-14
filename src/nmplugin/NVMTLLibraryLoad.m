@@ -25,8 +25,124 @@ void nvlog(const char *fmt, ...);
 
 #import <CommonCrypto/CommonDigest.h>
 #include "nvmtl_cache_rec.h"
+#include "nvmtl_app_profile.h"
 #define NVMTL_AIR_OPT   "/Library/GPUBundles/nvmtl/air-opt"
 #include <unistd.h>
+
+/* Per-app compile profiles.
+ *
+ * The plugin already selects per-process behaviour from getprogname() (the
+ * allow-list, the WindowServer exclusions, the Chrome-family ANGLE default,
+ * the NVMTL_NVENCVT list).  This is the same identity and the same config
+ * discipline as nvrm610.conf, extended to one executable at a time so a
+ * compile-affecting switch can apply to one app instead of every process.
+ *
+ * The file is read once, lazily.  nvrm610.conf and constructors have already
+ * run, so an operator's environment or global conf still wins: a profile only
+ * fills a switch that is still unset.  The system file must be root-owned and
+ * not group/world writable; an explicitly named NVMTL_APP_PROFILES file may be
+ * owned by the invoking user or root, but nobody else may write it. */
+#define NVMTL_APP_PROFILE_PATH      "/Library/GPUBundles/nvmtl/app-profiles.conf"
+#define NVMTL_APP_PROFILE_MAX_BYTES (64u * 1024u)
+
+static nvmtl_app_profile gAppProfile;
+
+static int nvmtl_app_profile_read(const char *path, char **out, size_t *out_len)
+{
+    if (out) *out = NULL;
+    if (out_len) *out_len = 0;
+    if (!path || !*path) return -1;
+    const int explicitPath = getenv("NVMTL_APP_PROFILES") != NULL;
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return -1;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 ||
+        (uint64_t)st.st_size > NVMTL_APP_PROFILE_MAX_BYTES) { close(fd); errno = EINVAL; return -1; }
+    const uid_t allowedOwner = explicitPath ? geteuid() : 0;
+    if ((st.st_uid != 0 && st.st_uid != allowedOwner) || (st.st_mode & (S_IWGRP | S_IWOTH))) {
+        close(fd); errno = EACCES; return -1;
+    }
+    const size_t want = (size_t)st.st_size;
+    char *buf = malloc(want ? want : 1);
+    if (!buf) { close(fd); return -1; }
+    size_t got = 0;
+    while (got < want) {
+        ssize_t r = read(fd, buf + got, want - got);
+        if (r > 0) { got += (size_t)r; continue; }
+        if (r < 0 && errno == EINTR) continue;
+        free(buf); close(fd); return -1;
+    }
+    char extra;
+    for (;;) {
+        ssize_t r = read(fd, &extra, 1);
+        if (r == 0) break;
+        if (r < 0 && errno == EINTR) continue;
+        free(buf); close(fd); errno = EINVAL; return -1;
+    }
+    close(fd);
+    if (out) *out = buf; else free(buf);
+    if (out_len) *out_len = got;
+    return 0;
+}
+
+static void nvmtl_app_profile_init(void)
+{
+    nvmtl_profile_default(&gAppProfile);
+    const char *explicitPath = getenv("NVMTL_APP_PROFILES");
+    const char *path = (explicitPath && *explicitPath) ? explicitPath : NVMTL_APP_PROFILE_PATH;
+    const char *me = nvmtl_app_identity(getprogname());
+    char *text = NULL;
+    size_t len = 0;
+    if (nvmtl_app_profile_read(path, &text, &len) != 0) {
+        /* An absent system file is the ordinary case, not a failure. */
+        if (explicitPath || errno != ENOENT)
+            nvlog("app profile: cannot use %s: %s - default compile options for %s", path, strerror(errno), me);
+        free(text);
+        return;
+    }
+    const int rc = nvmtl_profile_parse(text, len, me, &gAppProfile);
+    free(text);
+    if (rc != 0) {
+        nvmtl_profile_default(&gAppProfile);
+        nvlog("app profile: %s is malformed - default compile options for %s", path, me);
+        return;
+    }
+    if (!gAppProfile.matched) {
+        nvlog("app profile: %s has no profile - default compile options, default cache namespace", me);
+        return;
+    }
+    int applied = 0;
+    if (!gAppProfile.options.unroll && !getenv("NVMTL_NO_AIR_UNROLL")) {
+        if (setenv("NVMTL_NO_AIR_UNROLL", "1", 1) == 0) applied = 1;
+    }
+    /* The tag describes the options in effect, not the profile's intent: an
+     * environment or nvrm610.conf switch already set for this process must be
+     * reflected in the cache key. */
+    gAppProfile.options.unroll = getenv("NVMTL_NO_AIR_UNROLL") ? 0 : 1;
+    char tag[NVMTL_APP_PROFILE_TAG_MAX];
+    nvmtl_profile_tag(&gAppProfile, tag, sizeof tag);
+    nvlog("app profile: %s -> %s (unroll=%d%s, cache %s)", me, gAppProfile.name,
+          gAppProfile.options.unroll, applied ? ", applied" : ", environment wins", tag);
+}
+
+static const nvmtl_app_profile *nvmtl_app_profile_for_this_process(void)
+{
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ nvmtl_app_profile_init(); });
+    return &gAppProfile;
+}
+
+/* The profile component of every shader cache name, or "" for the default
+ * profile.  Empty keeps the Item #32 file names byte for byte. */
+static const char *nvmtl_app_profile_cache_tag(void)
+{
+    static char tag[NVMTL_APP_PROFILE_TAG_MAX];
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        nvmtl_profile_tag(nvmtl_app_profile_for_this_process(), tag, sizeof tag);
+    });
+    return tag;
+}
 static inline const char *nvmtl_pick_ll(const char *staged, const char *dev) {
     return access(staged, R_OK) == 0 ? staged : dev;
 }
@@ -102,6 +218,9 @@ static char kNVMTLTableFns;
 static int nvmtl_xlate_ready(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
+        /* The profile must be applied before the translator tag is built: an
+         * unroll profile changes the "-u2" suffix. */
+        (void)nvmtl_app_profile_for_this_process();
         Dl_info info; NSString *bundled = nil;
         if (dladdr((const void *)&nvmtl_xlate_ready, &info) && info.dli_fname)
             bundled = [[@(info.dli_fname) stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"libnvmtl_translate.dylib"];
@@ -391,10 +510,9 @@ static void nvmtl_spvcache_drop_stale(const char *dirc) {
         nvlog("spvcache: stale-tag sweep SKIPPED - the translator has no cache tag yet; nothing was deleted");
         return;
     }
-    char suffix[128], agsuffix[128];
-    snprintf(suffix, sizeof suffix, ".%s.c3.spv", gXlateTag);
+    char agsuffix[128];
     snprintf(agsuffix, sizeof agsuffix, ".%s.nvc1", gXlateTag);
-    const size_t sn = strlen(suffix), agn = strlen(agsuffix);
+    const size_t agn = strlen(agsuffix);
     DIR *eh = opendir(dirc);
     if (!eh) {
         nvlog("spvcache: stale-tag sweep CANNOT READ %s: %s - entries from older drivers are left in place",
@@ -412,10 +530,15 @@ static void nvmtl_spvcache_drop_stale(const char *dirc) {
         const int is_spv = n >= 7 && strcmp(de->d_name + n - 7, ".c3.spv") == 0;
         const int is_ag  = n > 5 && strncmp(de->d_name, "ag1.", 4) == 0 &&
                            strcmp(de->d_name + n - 5, ".nvc1") == 0;
-        if (!is_spv && !is_ag) continue;
-        const int keep = is_spv ? (n >= sn && strcmp(de->d_name + n - sn, suffix) == 0)
-                                : (n >= agn && strcmp(de->d_name + n - agn, agsuffix) == 0);
-        if (keep) { kept++; continue; }
+        if (is_spv) {
+            /* Keep this translator's entries and every profile from the current
+             * schema; drop entries from another driver build and profile tags
+             * from an older schema.  Another live app's current-schema profile is
+             * kept - deleting it would only make that app recompile. */
+            if (nvmtl_profile_spv_keep(de->d_name, gXlateTag)) { kept++; continue; }
+        } else if (is_ag) {
+            if (n >= agn && strcmp(de->d_name + n - agn, agsuffix) == 0) { kept++; continue; }
+        } else continue;
         char full[1200];
         if (snprintf(full, sizeof full, "%s/%s", dirc, de->d_name) >= (int)sizeof full) continue;
         struct stat st;
@@ -489,8 +612,11 @@ static NSString *nvmtl_spvcache_path_digest(const unsigned char h[CC_SHA256_DIGE
     nvmtl_spvcache_sweep_hint(d);
     char hex[2 * CC_SHA256_DIGEST_LENGTH + 1];
     for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) snprintf(hex + 2 * i, 3, "%02x", h[i]);
+    char leaf[512];
+    if (nvmtl_profile_spv_leaf(leaf, sizeof leaf, hex, stage.UTF8String, gXlateTag,
+                               nvmtl_app_profile_cache_tag()) != 0) return nil;
     nvmtl_spvcache_trim_async(d);
-    return [d stringByAppendingPathComponent:[NSString stringWithFormat:@"%s.%@.%s.c3.spv", hex, stage, gXlateTag]];
+    return [d stringByAppendingPathComponent:@(leaf)];
 }
 static NSString *nvmtl_spvcache_path(NSData *air, NSString *stage) {
     unsigned char h[CC_SHA256_DIGEST_LENGTH];
@@ -554,9 +680,12 @@ static NSString *nvmtl_aircache_path(NSData *air) {
     // pipeline change what text they produce for the same bitcode, so a text
     // entry written by an older build must not be found again by a newer one.
     // Older entries are left for the size trimmer instead of being read.
-    NSString *leaf = [NSString stringWithFormat:@"%s.%s.%s.cll", hex,
-                      nvmtl_air_unroll_wanted(air) ? "u2" : "u0", NVMTL_CACHE_CONTRACT_VERSION];
-    return [nvmtl_aircache_dir() stringByAppendingPathComponent:leaf];
+    // A matched app profile adds its own component; the default profile
+    // produces exactly the Item #32 name.
+    char leaf[512];
+    if (nvmtl_profile_air_leaf(leaf, sizeof leaf, hex, nvmtl_air_unroll_wanted(air) ? 1 : 0,
+                               NVMTL_CACHE_CONTRACT_VERSION, nvmtl_app_profile_cache_tag()) != 0) return nil;
+    return [nvmtl_aircache_dir() stringByAppendingPathComponent:@(leaf)];
 }
 
 static BOOL nvmtl_run_air_opt(const char *input, const char *output) {
@@ -710,6 +839,7 @@ static BOOL nvmtl_bitcode_reader_ready(void) {
 }
 #define NVMTL_AIR_UNROLL_PIPELINE "function(sroa,loop(loop-rotate),indvars,loop-unroll<O3>,sroa,simplifycfg,early-cse)"
 static BOOL nvmtl_air_unroll_wanted(NSData *air) {
+    (void)nvmtl_app_profile_for_this_process();   /* apply a profile's unroll switch first */
     static int off = -1; if (off < 0) off = getenv("NVMTL_NO_AIR_UNROLL") != NULL;
     static const char needle[] = "air.simdgroup_matrix_8x8";
     return !off && air.length && memmem(air.bytes, air.length, needle, sizeof needle - 1) != NULL;

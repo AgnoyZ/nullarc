@@ -1,0 +1,25 @@
+# Offline support fixture for nvmtl_packed_yuv422.h (Item #37).
+# Synthetic VkFormatFeatureFlags -> whether a direct VkImage may be made.
+# TAB-separated columns:
+#   name  mtl_format  vk_format  bytes_per_pixel  bytes_per_element
+#         linear_features  optimal_features  want_linear_alias  want_optimal  want_direct
+#
+# Required alias bits are SAMPLED_IMAGE (0x1) | TRANSFER_SRC (0x4000) |
+# TRANSFER_DST (0x8000); the driver's IOSurface path asks for exactly those.
+#
+# live_radv_780m_* is the measured state recorded in
+# docs/BUILD34-PRESENT-COPY.md (2026-11-27): RADV reports 0x00000000 for both
+# packed 422 formats, so no VkImage can be made and the plugin must refuse.
+# generic_profile_* is the older imported 780M profile dump, where both tilings
+# advertise the format; it is not the live Darwin RADV result and is kept only
+# to exercise the supporting branch. No device is created here.
+live_radv_780m_gbgr422	240	1000156000	2	4	0x00000000	0x00000000	0	0	0
+live_radv_780m_bgrg422	241	1000156001	2	4	0x00000000	0x00000000	0	0	0
+generic_profile_gbgr422	240	1000156000	2	4	0x00c6d001	0x00c6d001	1	1	1
+generic_profile_bgrg422	241	1000156001	2	4	0x00c6d001	0x00c6d001	1	1	1
+linear_missing_transfer_dst	240	1000156000	2	4	0x00004001	0x00c6d001	0	1	0
+linear_missing_transfer_src	240	1000156000	2	4	0x00008001	0x00c6d001	0	1	0
+linear_missing_sampled	240	1000156000	2	4	0x0000c000	0x00c6d001	0	1	0
+optimal_missing_transfer_dst	241	1000156001	2	4	0x00c6d001	0x00004001	1	0	0
+optimal_missing_sampled	241	1000156001	2	4	0x00c6d001	0x0000c000	1	0	0
+minimal_alias_bits	240	1000156000	2	4	0x0000c001	0x0000c001	1	1	1

@@ -23,6 +23,7 @@ def main():
     generated.write_text(template)
     binary = build / 'test'
     subprocess.run(['clang++', '-std=c++17', '-O1', '-g', '-Wall', '-Wextra', '-Werror',
+                    f'-I{ROOT / "src/phxaccel/accel"}',
                     '-fno-vectorize', '-fno-slp-vectorize', '-fsanitize=address,undefined',
                     '-fno-sanitize-recover=all', '-fno-omit-frame-pointer', str(generated),
                     '-o', str(binary)], check=True)
