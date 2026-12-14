@@ -157,7 +157,7 @@ class VcnbootTool(unittest.TestCase):
         boot = source[source.index("static int cmd_boot("):source.index("static int cmd_ringtest(")]
         gate = boot.index("if (!vcn_domain_answers(NULL))")
         self.assertLess(gate, boot.index("run_plan(plan"), "the gate precedes the start plan")
-        self.assertLess(gate, boot.index("vram_write32(kFwSharedOff, 1u << 2)"), "the gate precedes the shared page")
+        self.assertLess(gate, boot.index("vram_write32(kFwSharedOff, sharedFlags)"), "the gate precedes the shared page")
 
     def test_the_candidate_kext_allows_the_vcn_power_messages(self):
         # PhxBringup's debug SMU selector is an allow-list, and the build34 baseline does not name the two VCN power

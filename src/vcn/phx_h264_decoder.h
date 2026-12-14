@@ -19,6 +19,10 @@
 
 namespace phx_vcn {
 
+// Presentation timestamp value meaning "unknown". Any other int64_t is a real PTS and is carried
+// verbatim through decode order -> display order.
+static constexpr int64_t kNoPts = INT64_MIN;
+
 struct DecodedFrame {
     uint8_t slotIndex = 0xff;
     uint32_t bufferHandle = 0;
@@ -28,6 +32,7 @@ struct DecodedFrame {
     CropRect crop{};
     int32_t poc = 0;
     uint32_t decodeOrder = 0;
+    int64_t pts = kNoPts;
     bool idr = false;
     bool isReference = false;
 };
@@ -50,6 +55,12 @@ public:
     H264Decoder(Transport &transport, const Config &cfg, FrameCallback onFrame = {});
     explicit H264Decoder(Transport &transport);
     ~H264Decoder();
+
+    // Queues the PTS of the next access unit, in decode order: each picture that starts consumes
+    // one value (kNoPts when the queue is empty). Frames delivered in display order carry the PTS
+    // of the picture they were decoded from, so B-frame reordering preserves it exactly.
+    void queuePts(int64_t pts);
+    size_t pendingPts() const { return pendingPts_.size(); }
 
     // Feeds one complete NAL unit (without start code or length prefix). Returns 0 or -errno.
     int feedNal(const uint8_t *nal, size_t size);
@@ -128,6 +139,8 @@ private:
     std::vector<uint8_t> pendingAuBytes_;
     std::vector<DecodedFrame> reorderQueue_;
     std::deque<DecodedFrame> readyFrames_;
+    std::deque<int64_t> pendingPts_;
+    int64_t currentPicturePts_ = kNoPts;
 };
 
 } // namespace phx_vcn

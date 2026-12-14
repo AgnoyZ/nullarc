@@ -242,6 +242,8 @@ public:
     struct Result {
         bool ok = false;
         bool completedPicture = false;
+        bool startedPicture = false;     // this NAL starts a new picture (completedPicture may
+                                         // also be set: the PREVIOUS picture completed)
         HevcPicture picture{};
     };
 

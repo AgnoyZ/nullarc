@@ -1,0 +1,1012 @@
+//
+//  phx_vcn_userclient_transport.cpp — real VCN decode transport over PhxBringup's user client.
+//
+#include "phx_vcn_userclient_transport.h"
+
+#include <errno.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include <atomic>
+#include <chrono>
+#include <thread>
+
+#include "../amd/phx_vcn_msg.h"
+#include "../phxbringup/PhxNativeABI.h"  // phxn_info, phxn_gem_create_in, phxn_gem_va
+
+#if defined(__APPLE__)
+#include <CoreFoundation/CoreFoundation.h>
+#include <IOKit/IOKitLib.h>
+#include <mach/mach.h>
+#endif
+
+namespace phx_vcn {
+namespace {
+
+constexpr uint32_t kUserClientType = 0x4E34384Eu;  // 'N48N'
+constexpr uint32_t kVmPageSize = 4096u;
+constexpr uint64_t kDefaultArenaVa = 0x1000000000ull;  // 64 GiB, canonical, page aligned
+constexpr uint32_t kIbBufferBytes = 4096u;             // >= maxDecodeCmdDwords (512 dw = 2048 B)
+// The coherent bulk path's one staging BO. Created lazily at the first transfer larger than the
+// selector-126 inline cap, at least this big so a stream's bitstream/message pushes reuse it, and
+// grown up to PHXN_VCN_BULK_IO_MAX when one transfer needs more. A larger logical transfer is split
+// at the staging BO size, still one selector-127 call per chunk.
+constexpr uint64_t kStagingBoInitialBytes = 4u << 20;
+// Internal result of bulkChunk(): the kernel does not implement selector 127 (pre-Stage-9A kext).
+// Distinct from every errno the I/O helpers can return.
+constexpr int kBulkUnsupported = -ENOSYS;
+// The VCN 4.0.2 unified-queue IB signature package (RADEON_VCN_SIGNATURE_SIZE, RADEON_VCN_SIGNATURE,
+// checksum, payload_dw) always precedes the decode IB.
+constexpr uint32_t kSignatureDwords = 4u;
+
+// IOReturn values we map without including IOKit on every platform.
+constexpr int kIokitSuccess = 0;
+constexpr int kIokitBadArgument = static_cast<int>(0xe00002c2u);   // kIOReturnBadArgument
+constexpr int kIokitNotPermitted = static_cast<int>(0xe00002e2u);  // kIOReturnNotPermitted
+constexpr int kIokitUnsupported = static_cast<int>(0xe00002c7u);   // kIOReturnUnsupported
+constexpr int kIokitNoResources = static_cast<int>(0xe00002beu);   // kIOReturnNoResources
+constexpr int kIokitNoMemory = static_cast<int>(0xe00002bdu);      // kIOReturnNoMemory
+constexpr int kIokitNotFound = static_cast<int>(0xe00002f0u);      // kIOReturnNotFound
+constexpr int kIokitBusy = static_cast<int>(0xe00002d5u);          // kIOReturnBusy
+constexpr int kIokitTimeout = static_cast<int>(0xe00002d6u);       // kIOReturnTimeout
+constexpr int kIokitNotReady = static_cast<int>(0xe00002d8u);      // kIOReturnNotReady
+
+// phx::Status values as carried in phxn_vcn_ctx_out.status (kernel core/phx_err.h). Only the two
+// "this kernel does not know the additive flag" results permit the GPUVM fallback.
+constexpr uint32_t kPhxStatusOk = 0u;
+constexpr uint32_t kPhxStatusBadArgument = 3u;
+constexpr uint32_t kPhxStatusUnsupported = 7u;
+
+int errnoFor(int ioreturn) {
+    if (ioreturn == kIokitSuccess)
+        return 0;
+    switch (ioreturn) {
+    case kIokitBadArgument:
+        return -EINVAL;
+    case kIokitNotPermitted:
+        return -EACCES;
+    case kIokitUnsupported:
+        return -ENOTSUP;
+    case kIokitNoMemory:
+        return -ENOMEM;
+    case kIokitNoResources:
+        return -ENOMEM;
+    case kIokitNotFound:
+        return -ENOENT;
+    case kIokitBusy:
+        return -EBUSY;
+    case kIokitTimeout:
+        return -ETIMEDOUT;
+    case kIokitNotReady:
+        return -EAGAIN;
+    default:
+        return -EIO;
+    }
+}
+
+bool validConfig(const UserClientConfig &c) {
+    if (c.codecFourcc != PHXN_VCN_CODEC_AVC1 && c.codecFourcc != PHXN_VCN_CODEC_HVC1)
+        return false;
+    if (c.codedWidth < 16 || c.codedWidth > 8192 || c.codedHeight < 16 || c.codedHeight > 8192)
+        return false;
+    if ((c.codedWidth & 1u) || (c.codedHeight & 1u))
+        return false;
+    if (c.bitDepth != 8 && c.bitDepth != 10)
+        return false;
+    if (c.bitDepth == 10 && c.codecFourcc != PHXN_VCN_CODEC_HVC1)
+        return false;
+    if (c.dpbSlots == 0 || c.dpbSlots > PHXN_VCN_MAX_DPB)
+        return false;
+    if (c.ringDwords != 0 &&
+        (c.ringDwords < PHXN_VCN_MIN_RING_DW || c.ringDwords > PHXN_VCN_MAX_RING_DW))
+        return false;
+    if (c.waitTimeoutMs == 0 || c.waitTimeoutMs > PHXN_VCN_MAX_WAIT_MS)
+        return false;
+    // Exactly one client-visible address-space mode: the isolated GPUVM Space or the coherent
+    // all-MC VRAM arena. F_MC is the debug-only root linear mode and is never requested here.
+    const uint32_t knownFlags = PHXN_VCN_F_GPUVM | PHXN_VCN_F_COHERENT_MC | PHXN_VCN_F_ENCODE;
+    if ((c.flags & ~knownFlags) != 0)
+        return false;
+    const bool coherent = (c.flags & PHXN_VCN_F_COHERENT_MC) != 0;
+    const bool gpuvm = (c.flags & PHXN_VCN_F_GPUVM) != 0;
+    if (coherent == gpuvm)
+        return false;   // neither mode, or both at once
+    return true;
+}
+
+bool openFirstService(UserClientOps &ops) {
+    // Sandbox-safe order: NMXAccel first (VTDecoderXPCService may only open an IOAccelerator).
+    static const char *const kCandidates[] = {"NMXAccel", "PhxBringup"};
+    for (const char *name : kCandidates) {
+        if (ops.openService(name, kUserClientType) == kIokitSuccess)
+            return true;
+    }
+    return false;
+}
+
+uint64_t alignUp(uint64_t value, uint64_t alignment) {
+    return (value + alignment - 1u) & ~(alignment - 1u);
+}
+
+#if defined(__APPLE__)
+
+class IOKitUserClientOps final : public UserClientOps {
+public:
+    ~IOKitUserClientOps() override { closeService(); }
+
+    int openService(const char *serviceName, uint32_t userClientType) override {
+        closeService();
+        io_service_t service = IOServiceGetMatchingService(
+            kIOMainPortDefault, IOServiceMatching(serviceName));
+        if (!service)
+            return kIokitNotFound;
+        io_connect_t conn = IO_OBJECT_NULL;
+        const kern_return_t kr = IOServiceOpen(service, mach_task_self(), userClientType, &conn);
+        IOObjectRelease(service);
+        if (kr != KERN_SUCCESS)
+            return static_cast<int>(kr);
+        connection_ = conn;
+        return kIokitSuccess;
+    }
+
+    void closeService() override {
+        if (connection_ != IO_OBJECT_NULL) {
+            IOServiceClose(connection_);
+            connection_ = IO_OBJECT_NULL;
+        }
+    }
+
+    int callScalar(uint32_t selector, const uint64_t *in, uint32_t inCount, uint64_t *out,
+                   uint32_t *outCount) override {
+        if (connection_ == IO_OBJECT_NULL)
+            return kIokitNotReady;
+        uint64_t local[8] = {0};
+        uint32_t n = outCount ? *outCount : 0;
+        if (n > 8)
+            n = 8;
+        const kern_return_t kr = IOConnectCallScalarMethod(connection_, selector, in, inCount,
+                                                           n ? local : nullptr, n ? &n : nullptr);
+        if (kr == KERN_SUCCESS && out && outCount) {
+            for (uint32_t i = 0; i < n; i++)
+                out[i] = local[i];
+            *outCount = n;
+        }
+        return static_cast<int>(kr);
+    }
+
+    int callStruct(uint32_t selector, const void *in, size_t inSize, void *out, size_t outSize,
+                   uint64_t *scalarOut, uint32_t *scalarOutCount) override {
+        if (connection_ == IO_OBJECT_NULL)
+            return kIokitNotReady;
+        uint64_t scalars[8] = {0};
+        uint32_t scalarN = scalarOutCount ? *scalarOutCount : 0;
+        if (scalarN > 8)
+            scalarN = 8;
+        size_t outSizeValue = outSize;
+        const kern_return_t kr = IOConnectCallMethod(
+            connection_, selector, nullptr, 0, in, inSize, scalarN ? scalars : nullptr,
+            scalarN ? &scalarN : nullptr, outSize ? out : nullptr,
+            outSize ? &outSizeValue : nullptr);
+        if (kr == KERN_SUCCESS && scalarOut && scalarOutCount) {
+            for (uint32_t i = 0; i < scalarN; i++)
+                scalarOut[i] = scalars[i];
+            *scalarOutCount = scalarN;
+        }
+        return static_cast<int>(kr);
+    }
+
+    int mapMemory(uint32_t handle, uint64_t size, void **address) override {
+        if (connection_ == IO_OBJECT_NULL)
+            return kIokitNotReady;
+        mach_vm_address_t addr = 0;
+        mach_vm_size_t sz = size;
+        const kern_return_t kr = IOConnectMapMemory64(connection_, handle, mach_task_self(), &addr,
+                                                      &sz, kIOMapAnywhere);
+        if (kr != KERN_SUCCESS)
+            return static_cast<int>(kr);
+        *address = reinterpret_cast<void *>(static_cast<uintptr_t>(addr));
+        return kIokitSuccess;
+    }
+
+    void unmapMemory(uint32_t handle, void *address, uint64_t size) override {
+        if (connection_ == IO_OBJECT_NULL || !address)
+            return;
+        IOConnectUnmapMemory64(connection_, handle, mach_task_self(),
+                               static_cast<mach_vm_address_t>(reinterpret_cast<uintptr_t>(address)));
+        (void)size;
+    }
+
+    uint64_t queryCoherentPoolBytes() override {
+        // Independent of the open connection: the property lives on the PhxBringup service node, so
+        // read it even when the sandbox admitted us through NMXAccel. A missing property or service
+        // is not an error; the caller falls back to PHXN_VCN_MAX_MC_ARENA.
+        io_service_t service =
+            IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PhxBringup"));
+        if (!service)
+            return 0;
+        uint64_t bytes = 0;
+        CFTypeRef value = IORegistryEntryCreateCFProperty(
+            service, CFSTR("phx-vcn-arena-pool-bytes"), kCFAllocatorDefault, 0);
+        if (value) {
+            if (CFGetTypeID(value) == CFNumberGetTypeID())
+                (void)CFNumberGetValue(static_cast<CFNumberRef>(value), kCFNumberSInt64Type, &bytes);
+            CFRelease(value);
+        }
+        IOObjectRelease(service);
+        return bytes;
+    }
+
+private:
+    io_connect_t connection_ = IO_OBJECT_NULL;
+};
+
+#endif // __APPLE__
+
+} // namespace
+
+std::unique_ptr<UserClientOps> makeIOKitUserClientOps() {
+#if defined(__APPLE__)
+    return std::make_unique<IOKitUserClientOps>();
+#else
+    return nullptr;
+#endif
+}
+
+uint64_t queryCoherentPoolBytesWith(UserClientOps &ops) { return ops.queryCoherentPoolBytes(); }
+
+uint64_t queryCoherentPoolBytes() {
+    std::unique_ptr<UserClientOps> ops = makeIOKitUserClientOps();
+    return ops ? ops->queryCoherentPoolBytes() : 0;
+}
+
+bool realModeEnabled() {
+    static const bool enabled = [] {
+        const char *value = getenv("NVMTL_VCN_VT");
+        if (!value || value[0] == '\0')
+            value = getenv("PHXVCNVT_REAL");
+        return value && value[0] == '1' && value[1] == '\0';
+    }();
+    return enabled;
+}
+
+PhxBringupVcnTransport::PhxBringupVcnTransport(std::unique_ptr<UserClientOps> ops)
+    : ops_(std::move(ops)) {}
+
+PhxBringupVcnTransport::~PhxBringupVcnTransport() { close(); }
+
+bool PhxBringupVcnTransport::open(const UserClientConfig &config) {
+    close();
+    if (!ops_ || !validConfig(config))
+        return false;
+
+    // Sandbox-safe order: NMXAccel first (VTDecoderXPCService may only open an IOAccelerator).
+    if (!openFirstService(*ops_))
+        return false;
+
+    // HELLO: request the 1.12 minor and the VCN capability together, and require the grant.
+    const uint64_t helloIn[2] = {PHXN_ABI_VERSION, PHXN_HELLO_F_MINOR | PHXN_HELLO_F_VCN};
+    uint64_t helloOut[4] = {0};
+    uint32_t helloCount = 4;
+    if (ops_->callScalar(PHXN_SEL_HELLO, helloIn, 2, helloOut, &helloCount) != kIokitSuccess ||
+        helloCount < 1 || (helloOut[0] & PHXN_HELLO_F_VCN) == 0) {
+        ops_->closeService();
+        return false;
+    }
+
+    // QUERYINFO: require the kernel to advertise VCN and the exact ABI version.
+    phxn_info info{};
+    if (ops_->callStruct(PHXN_SEL_QUERYINFO, nullptr, 0, &info, sizeof(info), nullptr, nullptr) !=
+        kIokitSuccess) {
+        ops_->closeService();
+        return false;
+    }
+    if ((info.flags & PHXN_INFO_VCN) == 0 || info.reserved[3] != PHXN_VCN_ABI) {
+        ops_->closeService();
+        return false;
+    }
+
+    // VCN_CTX create. The coherent all-MC arena is the preferred mode. The GPUVM fallback exists for
+    // exactly one reason: a kernel that predates the additive flag answers BadArgument/Unsupported
+    // (the flag is unknown to it), and the GPUVM shape is then used as before. Every other failure —
+    // above all NoResources from a kernel that DOES know the flag (pool exhausted, geometry refused)
+    // — must fail closed. The GPUVM IB path is the known-unfetchable one on this bring-up (the VCN
+    // fetches the IB untranslated, so a GPU VA IB never retires), and silently entering it is what
+    // masked Stage 6H's resource refusal and led to the unretirable submit.
+    struct CreateAttempt {
+        int ioReturn = kIokitNotReady;
+        phxn_vcn_ctx_out out{};
+        bool ok = false;
+    };
+    const auto createOnce = [&](uint32_t flags, CreateAttempt &attempt) -> bool {
+        phxn_vcn_ctx_in create{};
+        create.abi = PHXN_VCN_ABI;
+        create.op = PHXN_VCN_OP_CREATE;
+        create.codec = config.codecFourcc;
+        create.coded_width = config.codedWidth;
+        create.coded_height = config.codedHeight;
+        create.bit_depth = config.bitDepth;
+        create.dpb_slots = config.dpbSlots;
+        create.ring_dwords = config.ringDwords;
+        create.flags = flags;
+        attempt = CreateAttempt{};
+        attempt.ioReturn = ops_->callStruct(PHXN_SEL_VCN_CTX, &create, sizeof(create), &attempt.out,
+                                            sizeof(attempt.out), nullptr, nullptr);
+        attempt.ok = attempt.ioReturn == kIokitSuccess &&
+                     attempt.out.status == kPhxStatusOk && attempt.out.handle != 0;
+        return attempt.ok;
+    };
+    const auto coherentFlagUnknown = [](const CreateAttempt &attempt) {
+        // A pre-flag kernel either rejects the selector call outright with an argument/unsupported
+        // IOReturn, or returns the core Status in ctx_out without a handle. NoResources, NoMemory,
+        // Busy, NotReady, a timeout, a permission error or a malformed successful reply are all
+        // resource/runtime failures and MUST NOT be retried as GPUVM.
+        if (attempt.ioReturn == kIokitBadArgument || attempt.ioReturn == kIokitUnsupported)
+            return true;
+        return attempt.ioReturn == kIokitSuccess && attempt.out.handle == 0 &&
+               (attempt.out.status == kPhxStatusBadArgument ||
+                attempt.out.status == kPhxStatusUnsupported);
+    };
+
+    phxn_vcn_ctx_out created{};
+    const bool wantCoherent = (config.flags & PHXN_VCN_F_COHERENT_MC) != 0;
+    const bool wantEncode = (config.flags & PHXN_VCN_F_ENCODE) != 0;
+    CreateAttempt first{};
+    if (!createOnce(config.flags, first)) {
+        if (!wantCoherent || wantEncode || !coherentFlagUnknown(first)) {
+            ops_->closeService();
+            return false;
+        }
+        CreateAttempt fallback{};
+        if (!createOnce(PHXN_VCN_F_GPUVM, fallback)) {
+            ops_->closeService();
+            return false;
+        }
+        created = fallback.out;
+    } else {
+        created = first.out;
+    }
+
+    // The Device reports the mode it actually created through the output-only flag and the arena.
+    const bool coherent = (created.reserved & PHXN_VCN_CTX_F_MC_ARENA) != 0;
+    if (coherent &&
+        (created.arena_va == 0 || created.arena_bytes == 0 ||
+         created.arena_bytes > PHXN_VCN_MAX_MC_ARENA || created.vmid != 0)) {
+        uint64_t in = created.handle;
+        (void)ops_->callScalar(PHXN_SEL_VCN_CTX_RELEASE, &in, 1, nullptr, nullptr);
+        ops_->closeService();
+        return false;
+    }
+
+    config_ = config;
+    config_.flags = (coherent ? PHXN_VCN_F_COHERENT_MC : PHXN_VCN_F_GPUVM) |
+                    (config.flags & PHXN_VCN_F_ENCODE);
+    contextHandle_ = created.handle;
+    vmid_ = created.vmid;
+    coherentMc_ = coherent;
+    if (coherent) {
+        arenaVa_ = created.arena_va;
+        arenaBytes_ = created.arena_bytes;
+        arenaCursor_ = 0;
+        nextVa_ = 0;
+    } else {
+        arenaBytes_ = created.arena_bytes;
+        arenaVa_ = created.arena_va != 0 ? created.arena_va : kDefaultArenaVa;
+        nextVa_ = alignUp(arenaVa_, kVmPageSize);
+        arenaCursor_ = 0;
+    }
+    contextOpen_ = true;
+    open_ = true;
+    fault_ = 0;
+    return true;
+}
+
+void PhxBringupVcnTransport::close() {
+    if (!ops_)
+        return;
+    // The staging BO holds no decode state and is never referenced by an IB; free it first, even
+    // after a fault, so no BO is leaked.
+    freeStaging();
+    bulkDisabled_ = false;
+    for (LiveBuffer &b : buffers_) {
+        if (b.handle != 0)
+            freeLive(b);
+    }
+    buffers_.clear();
+    releaseContext();
+    ops_->closeService();
+    open_ = false;
+    fault_ = 0;
+    coherentMc_ = false;
+    arenaVa_ = 0;
+    arenaBytes_ = 0;
+    arenaCursor_ = 0;
+    nextVa_ = 0;
+    nextSyntheticHandle_ = 0x40000000u;
+    ib_ = Buffer{};
+}
+
+void PhxBringupVcnTransport::releaseContext() {
+    if (!contextOpen_ || !ops_)
+        return;
+    uint64_t in = contextHandle_;
+    uint64_t out = 0;
+    uint32_t outCount = 1;
+    (void)ops_->callScalar(PHXN_SEL_VCN_CTX_RELEASE, &in, 1, &out, &outCount);
+    contextOpen_ = false;
+    contextHandle_ = 0;
+}
+
+void PhxBringupVcnTransport::freeLive(LiveBuffer &b) {
+    if (!ops_)
+        return;
+    if (coherentMc_) {
+        // No kernel BO and no mmap in coherent mode: the arena belongs to the context and is
+        // returned by VCN_CTX_RELEASE; only the CPU staging shadow is ours.
+        free(b.cpu);
+        b.cpu = nullptr;
+    } else {
+        if (b.cpu) {
+            ops_->unmapMemory(b.handle, b.cpu, b.size);
+            b.cpu = nullptr;
+        }
+        // BOFREE is scalar-in only (shape(a, 1, 0, 0, 0)): a scalar-output tail is rejected by the
+        // kernel, which would leak the BO. Ignore its status during teardown.
+        uint64_t in = b.handle;
+        (void)ops_->callScalar(PHXN_SEL_BOFREE, &in, 1, nullptr, nullptr);
+    }
+    b.handle = 0;
+    b.size = 0;
+    b.va = 0;
+    b.arenaOffset = 0;
+}
+
+PhxBringupVcnTransport::LiveBuffer *PhxBringupVcnTransport::find(uint32_t handle) {
+    if (handle == 0)
+        return nullptr;
+    for (LiveBuffer &b : buffers_) {
+        if (b.handle == handle)
+            return &b;
+    }
+    return nullptr;
+}
+
+Transport::Buffer PhxBringupVcnTransport::allocate(uint64_t size, uint32_t alignment) {
+    Buffer result{};
+    if (!open_ || fault_ != 0 || !ops_)
+        return result;
+    if (size == 0 || size > PHXN_VCN_MAX_ARENA)
+        return result;
+    if (alignment == 0)
+        alignment = kVmPageSize;
+    if ((alignment & (alignment - 1u)) != 0 || alignment > (2u << 20))
+        return result;
+
+    const uint64_t limitedSize = alignUp(size, kVmPageSize);
+
+    if (coherentMc_) {
+        // Sequential sub-allocation inside [arenaVa_, arenaVa_ + arenaBytes_). Every buffer keeps a
+        // zeroed CPU staging shadow; selector 126 carries it to/from the arena. The returned va is an
+        // MC address (arena base + offset), which is what every in-IB pointer must be.
+        if (limitedSize == 0 || limitedSize > arenaBytes_)
+            return result;
+        const uint64_t offset = alignUp(arenaCursor_, alignment);
+        if (offset > arenaBytes_ || limitedSize > arenaBytes_ - offset)
+            return result;
+        uint8_t *cpu = static_cast<uint8_t *>(calloc(1, static_cast<size_t>(limitedSize)));
+        if (!cpu)
+            return result;
+        LiveBuffer live{};
+        live.va = arenaVa_ + offset;
+        live.cpu = cpu;
+        live.size = limitedSize;
+        live.handle = nextSyntheticHandle_++;
+        live.arenaOffset = offset;
+        if (live.handle == 0) {   // synthetic handle space exhausted; never wrap onto a live buffer
+            free(cpu);
+            return result;
+        }
+        buffers_.push_back(live);
+        arenaCursor_ = offset + limitedSize;
+
+        result.va = live.va;
+        result.cpu = live.cpu;
+        result.size = live.size;
+        result.handle = live.handle;
+        return result;
+    }
+
+    phxn_gem_create_in create{};
+    create.bo_size = size;
+    create.alignment = alignment;
+    create.domains = PHX_AMDGPU_GEM_DOMAIN_GTT | PHX_AMDGPU_GEM_DOMAIN_VRAM;
+    create.domain_flags = PHX_AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED;
+
+    uint64_t scalarOut[4] = {0};
+    uint32_t scalarCount = 4;
+    if (ops_->callStruct(PHXN_SEL_BOCREATE, &create, sizeof(create), nullptr, 0, scalarOut,
+                         &scalarCount) != kIokitSuccess)
+        return result;
+    if (scalarCount < 2 || scalarOut[0] == 0)
+        return result;
+    const uint32_t handle = static_cast<uint32_t>(scalarOut[0]);
+    const uint64_t actualSize = scalarOut[1] != 0 ? scalarOut[1] : limitedSize;
+    if (actualSize == 0 || actualSize > PHXN_VCN_MAX_ARENA) {
+        uint64_t in = handle;
+        (void)ops_->callScalar(PHXN_SEL_BOFREE, &in, 1, nullptr, nullptr);
+        return result;
+    }
+
+    const uint64_t va = alignUp(nextVa_, kVmPageSize);
+    phxn_gem_va map{};
+    map.handle = handle;
+    map.operation = PHX_AMDGPU_VA_OP_MAP;
+    // The kernel's doVcnSubmit rejects every IB whose GPUVM mapping is not readable, writable and
+    // executable; the IB itself must be executable for the VCN to fetch it.
+    map.flags = PHX_AMDGPU_VM_PAGE_READABLE | PHX_AMDGPU_VM_PAGE_WRITEABLE |
+                PHX_AMDGPU_VM_PAGE_EXECUTABLE;
+    map.va_address = va;
+    map.offset_in_bo = 0;
+    map.map_size = actualSize;
+    if (ops_->callStruct(PHXN_SEL_GEMVA, &map, sizeof(map), nullptr, 0, nullptr, nullptr) !=
+        kIokitSuccess) {
+        uint64_t in = handle;
+        (void)ops_->callScalar(PHXN_SEL_BOFREE, &in, 1, nullptr, nullptr);
+        return result;
+    }
+
+    void *cpu = nullptr;
+    if (ops_->mapMemory(handle, actualSize, &cpu) != kIokitSuccess || !cpu) {
+        uint64_t in = handle;
+        (void)ops_->callScalar(PHXN_SEL_BOFREE, &in, 1, nullptr, nullptr);
+        return result;
+    }
+
+    LiveBuffer live{};
+    live.va = va;
+    live.cpu = static_cast<uint8_t *>(cpu);
+    live.size = actualSize;
+    live.handle = handle;
+    buffers_.push_back(live);
+    nextVa_ = va + actualSize;
+
+    result.va = va;
+    result.cpu = live.cpu;
+    result.size = actualSize;
+    result.handle = handle;
+    return result;
+}
+
+void PhxBringupVcnTransport::release(const Buffer &b) {
+    LiveBuffer *live = find(b.handle);
+    if (!live)
+        return;
+    // A faulted device may still be reading the buffer; keep it mapped and let close() reclaim it.
+    if (live->quarantined || fault_ != 0) {
+        live->quarantined = true;
+        return;
+    }
+    // LIFO rewind of the coherent arena cursor, so a buffer that grows (bitstream) can take the
+    // space its predecessor just returned instead of exhausting the arena.
+    const uint64_t releasedStart = live->arenaOffset;
+    const uint64_t releasedEnd = releasedStart + live->size;
+    freeLive(*live);
+    if (coherentMc_ && releasedEnd == arenaCursor_)
+        arenaCursor_ = releasedStart;
+    for (size_t i = 0; i < buffers_.size(); i++) {
+        if (buffers_[i].handle == 0) {
+            buffers_.erase(buffers_.begin() + static_cast<ptrdiff_t>(i));
+            break;
+        }
+    }
+}
+
+void PhxBringupVcnTransport::flushCpuWrites(const Buffer &buf, uint64_t off, uint64_t len) {
+    if (coherentMc_) {
+        if (len == 0)
+            return;
+        LiveBuffer *live = find(buf.handle);
+        if (!live) {
+            fault_ = -EINVAL;
+            return;
+        }
+        const int rc = arenaIo(*live, off, len, true);
+        if (rc != 0) {
+            fault_ = rc;
+            quarantineAll();
+        }
+        return;
+    }
+    (void)buf;
+    (void)off;
+    (void)len;
+    // x86-64 has coherent CPU/GPU writes through the shared BO; the fence guarantees ordering.
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+}
+
+int PhxBringupVcnTransport::readback(const Buffer &buf, uint64_t off, uint64_t len) {
+    if (!open_ || !ops_)
+        return -ENOTCONN;
+    if (fault_ != 0)
+        return fault_;
+    // The GPUVM BO's CPU mapping aliases the device memory, so there is nothing to copy.
+    if (!coherentMc_ || len == 0)
+        return 0;
+    LiveBuffer *live = find(buf.handle);
+    if (!live || live->quarantined)
+        return -EINVAL;
+    const int rc = arenaIo(*live, off, len, false);
+    if (rc != 0) {
+        fault_ = rc;
+        quarantineAll();
+    }
+    return rc;
+}
+
+int PhxBringupVcnTransport::arenaIo(LiveBuffer &b, uint64_t off, uint64_t len, bool toArena) {
+    if (!ops_ || len == 0)
+        return 0;
+    if (off > b.size || len > b.size - off)
+        return -EINVAL;
+    // Selector 127 moves a whole range with one IOKit round trip and ONE HDP drain; selector 126 is
+    // one call and one drain per 1024 bytes. Tiny writes stay inline on 126 (no staging BO needed).
+    if (len > PHXN_VCN_ARENA_IO_MAX && !bulkDisabled_) {
+        const int rc = arenaBulk(b, off, len, toArena);
+        if (rc != kBulkUnsupported)
+            return rc;
+        // A kernel that predates selector 127. The connection stays usable: keep the 126 loop.
+        bulkDisabled_ = true;
+    }
+    return arenaIoLoop(b, off, len, toArena);
+}
+
+int PhxBringupVcnTransport::arenaIoLoop(LiveBuffer &b, uint64_t off, uint64_t len, bool toArena) {
+    // Selector 126 requires a 4-byte-aligned arena offset; bytes may be any length. Rounding the
+    // start down stays inside this buffer, so a readback can never touch a neighbour's bytes.
+    uint64_t cur = off & ~3ull;
+    const uint64_t end = off + len;
+    while (cur < end) {
+        const uint64_t remain = end - cur;
+        const uint32_t chunk =
+            static_cast<uint32_t>(remain < PHXN_VCN_ARENA_IO_MAX ? remain : PHXN_VCN_ARENA_IO_MAX);
+        const int rc = arenaIoChunk(b.arenaOffset + cur, b.cpu + cur, chunk, toArena);
+        if (rc != 0)
+            return rc;
+        cur += chunk;
+    }
+    return 0;
+}
+
+int PhxBringupVcnTransport::arenaBulk(LiveBuffer &b, uint64_t off, uint64_t len, bool toArena) {
+    if (!ops_ || len == 0)
+        return 0;
+    if (off > b.size || len > b.size - off)
+        return -EINVAL;
+    // Selector 127 requires a 4-byte-aligned arena offset. Start at the 4-byte boundary at or below
+    // `off`, exactly like the 126 loop; that head stays inside this buffer, never a neighbour's. Size
+    // the staging BO for the head-rounded range so a single call still covers a transfer that begins
+    // unaligned, and keep every non-final chunk a whole staging-BO multiple so the next offset stays
+    // 4-byte aligned. The final chunk may carry a non-multiple-of-4 tail: the ABI bounds `bytes` but
+    // does not require it to be aligned.
+    const uint64_t cur0 = off & ~3ull;
+    const uint64_t end = off + len;
+    if (!ensureStaging(end - cur0))
+        return kBulkUnsupported;   // 126 is still correct; the dispatcher just stops trying 127
+    uint64_t cur = cur0;
+    while (cur < end) {
+        uint64_t chunk = end - cur;
+        if (chunk > staging_.size)
+            chunk = staging_.size;   // a >32 MiB transfer is split at the staging BO size
+        if (chunk == 0 || chunk > PHXN_VCN_BULK_IO_MAX)
+            return -EINVAL;
+        const int rc =
+            bulkChunk(b.arenaOffset + cur, b.cpu + cur, static_cast<uint32_t>(chunk), toArena);
+        if (rc != 0)
+            return rc;
+        cur += chunk;
+    }
+    return 0;
+}
+
+bool PhxBringupVcnTransport::ensureStaging(uint64_t needBytes) {
+    if (!ops_ || needBytes == 0)
+        return false;
+    if (staging_.handle != 0 && staging_.size >= needBytes)
+        return true;
+    uint64_t target = needBytes;
+    if (target < kStagingBoInitialBytes)
+        target = kStagingBoInitialBytes;
+    if (target > PHXN_VCN_BULK_IO_MAX)
+        target = PHXN_VCN_BULK_IO_MAX;
+    target = alignUp(target, kVmPageSize);
+    if (target > PHXN_VCN_BULK_IO_MAX)
+        target = PHXN_VCN_BULK_IO_MAX;
+    freeStaging();
+
+    phxn_gem_create_in create{};
+    create.bo_size = target;
+    create.alignment = kVmPageSize;
+    create.domains = PHX_AMDGPU_GEM_DOMAIN_GTT | PHX_AMDGPU_GEM_DOMAIN_VRAM;
+    create.domain_flags = PHX_AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED;
+
+    uint64_t scalarOut[4] = {0};
+    uint32_t scalarCount = 4;
+    int kr = ops_->callStruct(PHXN_SEL_BOCREATE, &create, sizeof(create), nullptr, 0, scalarOut,
+                              &scalarCount);
+    if (kr == kIokitNotPermitted) {
+        // Sandboxed IOAccelerator connections (e.g. WebKit/VT XPC) filter selector 3; IOAccelNMXNativeProxy
+        // exposes BO_CREATE on selector 15 as well.
+        scalarCount = 4;
+        kr = ops_->callStruct(15u, &create, sizeof(create), nullptr, 0, scalarOut, &scalarCount);
+    }
+    if (kr != kIokitSuccess)
+        return false;
+    if (scalarCount < 2 || scalarOut[0] == 0)
+        return false;
+    const uint32_t handle = static_cast<uint32_t>(scalarOut[0]);
+    const uint64_t actual = scalarOut[1] != 0 ? scalarOut[1] : target;
+    if (actual < needBytes || actual > PHXN_VCN_BULK_IO_MAX) {
+        uint64_t in = handle;
+        (void)ops_->callScalar(PHXN_SEL_BOFREE, &in, 1, nullptr, nullptr);
+        return false;
+    }
+    void *cpu = nullptr;
+    if (ops_->mapMemory(handle, actual, &cpu) != kIokitSuccess || !cpu) {
+        uint64_t in = handle;
+        (void)ops_->callScalar(PHXN_SEL_BOFREE, &in, 1, nullptr, nullptr);
+        return false;
+    }
+    staging_.handle = handle;
+    staging_.cpu = static_cast<uint8_t *>(cpu);
+    staging_.size = actual;
+    return true;
+}
+
+void PhxBringupVcnTransport::freeStaging() {
+    if (staging_.handle != 0 && ops_) {
+        if (staging_.cpu)
+            ops_->unmapMemory(staging_.handle, staging_.cpu, staging_.size);
+        // BOFREE is scalar-in only (shape(a, 1, 0, 0, 0)); ignore its status during teardown.
+        uint64_t in = staging_.handle;
+        (void)ops_->callScalar(PHXN_SEL_BOFREE, &in, 1, nullptr, nullptr);
+    }
+    staging_ = StagingBo{};
+}
+
+int PhxBringupVcnTransport::bulkChunk(uint64_t arenaOffset, uint8_t *data, uint32_t bytes,
+                                      bool toArena) {
+    if (!ops_ || !data || bytes == 0 || bytes > PHXN_VCN_BULK_IO_MAX)
+        return -EINVAL;
+    if (staging_.handle == 0 || !staging_.cpu || bytes > staging_.size)
+        return -EBUSY;
+    phxn_vcn_bulk_io io{};
+    io.handle = contextHandle_;
+    io.op = toArena ? PHXN_VCN_BULK_BO_TO_ARENA : PHXN_VCN_BULK_ARENA_TO_BO;
+    io.bo_handle = staging_.handle;
+    io.bytes = bytes;
+    io.arena_offset = arenaOffset;
+    io.bo_offset = 0;
+    if (toArena)
+        memcpy(staging_.cpu, data, bytes);
+    phxn_vcn_bulk_io reply{};
+    const int kr = ops_->callStruct(PHXN_SEL_VCN_BULK_IO, &io, sizeof(io), &reply, sizeof(reply),
+                                    nullptr, nullptr);
+    if (kr == kIokitBadArgument || kr == kIokitUnsupported)
+        return kBulkUnsupported;
+    if (kr != kIokitSuccess)
+        return errnoFor(kr);
+    if (reply.status == kPhxStatusBadArgument || reply.status == kPhxStatusUnsupported)
+        return kBulkUnsupported;
+    if (reply.status != kPhxStatusOk || reply.copied != bytes)
+        return -EIO;
+    if (!toArena)
+        memcpy(data, staging_.cpu, bytes);
+    return 0;
+}
+
+int PhxBringupVcnTransport::arenaIoChunk(uint64_t arenaOffset, uint8_t *data, uint32_t bytes,
+                                         bool toArena) {
+    if (!ops_ || !data || bytes == 0 || bytes > PHXN_VCN_ARENA_IO_MAX)
+        return -EINVAL;
+    if (arenaOffset > 0xffffffffull)
+        return -EINVAL;
+    phxn_vcn_arena_io io{};
+    io.handle = contextHandle_;
+    io.direction = toArena ? 1u : 0u;
+    io.offset = static_cast<uint32_t>(arenaOffset);
+    io.bytes = bytes;
+    if (toArena)
+        memcpy(io.data, data, bytes);
+    phxn_vcn_arena_io reply{};
+    const int kr = ops_->callStruct(PHXN_SEL_VCN_ARENA_IO, &io, sizeof(io), &reply, sizeof(reply),
+                                    nullptr, nullptr);
+    if (kr != kIokitSuccess)
+        return errnoFor(kr);
+    if (reply.reserved[0] != 0 || reply.bytes != bytes)
+        return -EIO;
+    if (!toArena)
+        memcpy(data, reply.data, bytes);
+    return 0;
+}
+
+bool PhxBringupVcnTransport::ensureIbBuffer(uint32_t bytes) {
+    if (ib_.handle != 0 && ib_.size >= bytes)
+        return true;
+    if (ib_.handle != 0) {
+        release(ib_);
+        ib_ = Buffer{};
+    }
+    if (bytes > kIbBufferBytes)
+        return false;
+    ib_ = allocate(kIbBufferBytes, kVmPageSize);
+    return ib_.handle != 0;
+}
+
+int PhxBringupVcnTransport::submit(const uint32_t *ib, uint32_t dwords, uint32_t &seqOut) {
+    seqOut = 0;
+    if (!open_ || !ops_)
+        return -ENOTCONN;
+    if (fault_ != 0)
+        return fault_;
+    if (!ib || dwords == 0 || dwords > PHXN_VCN_MAX_IB_DW - kSignatureDwords)
+        return -EINVAL;
+    const uint64_t bytes = (static_cast<uint64_t>(dwords) + kSignatureDwords) * 4ull;
+    if (!ensureIbBuffer(static_cast<uint32_t>(bytes)) || ib_.size < bytes)
+        return -ENOMEM;
+
+    // VCN 4.0.2 unified queue: the ring fetches the 4-dword RADEON_VCN_SIGNATURE package first.
+    // Checksum and payload_dw describe the IB payload that follows (Linux
+    // amdgpu_vcn_unified_ring_ib_header / _checksum).
+    uint32_t checksum = 0;
+    for (uint32_t idx = 0; idx < dwords; idx++)
+        checksum += ib[idx];
+    uint32_t *dst = reinterpret_cast<uint32_t *>(ib_.cpu);
+    dst[0] = phx_vcn_msg::kSignatureSize;
+    dst[1] = phx_vcn_msg::kSignature;
+    dst[2] = checksum;
+    dst[3] = dwords;
+    memcpy(dst + kSignatureDwords, ib, static_cast<size_t>(dwords) * 4u);
+    flushCpuWrites(ib_, 0, bytes);
+    if (fault_ != 0)
+        return fault_;   // the arena upload failed, so the IB the kernel would fetch is stale
+
+    phxn_vcn_submit_in in{};
+    in.handle = contextHandle_;
+    in.ib_dwords = dwords + kSignatureDwords;
+    in.timeout_ms = config_.waitTimeoutMs;
+    in.flags = 0;
+    in.ib_va = ib_.va;
+    in.reserved = 0;
+
+    phxn_vcn_submit_out out{};
+    const int kr = ops_->callStruct(PHXN_SEL_VCN_SUBMIT, &in, sizeof(in), &out, sizeof(out), nullptr,
+                                    nullptr);
+    if (kr != kIokitSuccess) {
+        const int err = errnoFor(kr);
+        if (err == -ETIMEDOUT || err == -EIO) {
+            fault_ = err;
+            quarantineAll();
+        }
+        return err;
+    }
+    if (out.status != 0)
+        return out.status > 0 ? -EIO : static_cast<int>(out.status);
+    if (out.fence_seq == 0)
+        return -EIO;
+    seqOut = out.fence_seq;
+    return 0;
+}
+
+int PhxBringupVcnTransport::isComplete(uint32_t seq) {
+    // Non-blocking poll; DecodeSession owns the bounded wait loop. On a real hang the session then
+    // calls waitBounded() once, which lets the kernel capture the wedged engine state.
+    return waitOnce(seq, 0);
+}
+
+int PhxBringupVcnTransport::waitBounded(uint32_t seq, uint32_t timeoutMs) {
+    if (timeoutMs == 0) {
+        // A bounded wait must actually bound; 0 would turn it into another poll.
+        return -EINVAL;
+    }
+    if (timeoutMs > PHXN_VCN_MAX_WAIT_MS)
+        timeoutMs = PHXN_VCN_MAX_WAIT_MS;
+    return waitOnce(seq, timeoutMs);
+}
+
+int PhxBringupVcnTransport::waitOnce(uint32_t seq, uint32_t timeoutMs) {
+    if (!open_ || !ops_)
+        return -ENOTCONN;
+    if (fault_ != 0)
+        return fault_;
+    if (seq == 0)
+        return -EINVAL;
+
+    phxn_vcn_wait_in in{};
+    in.handle = contextHandle_;
+    in.timeout_ms = timeoutMs;   // 0 = poll; > 0 = the kernel's bounded wait + timeout diagnostics
+    in.fence_seq = seq;
+
+    phxn_vcn_wait_out out{};
+    const int kr = ops_->callStruct(PHXN_SEL_VCN_WAIT, &in, sizeof(in), &out, sizeof(out), nullptr,
+                                    nullptr);
+    if (kr != kIokitSuccess) {
+        const int err = errnoFor(kr);
+        if (err == -EIO || err == -ETIMEDOUT) {
+            // The kernel has already faulted the context and run its one bounded recovery.
+            fault_ = err;
+            quarantineAll();
+        }
+        return err;
+    }
+    if (out.status != 0)
+        return out.status > 0 ? -EIO : static_cast<int>(out.status);
+    switch (out.state) {
+    case PHXN_VCN_WAIT_RETIRED:
+        return 1;
+    case PHXN_VCN_WAIT_PENDING:
+        return 0;
+    case PHXN_VCN_WAIT_FAULTED:
+        fault_ = -EIO;
+        quarantineAll();
+        return -EIO;
+    default:
+        return -EIO;
+    }
+}
+
+void PhxBringupVcnTransport::quarantineAll() {
+    for (LiveBuffer &b : buffers_)
+        b.quarantined = true;
+}
+
+uint64_t PhxBringupVcnTransport::nowMs() {
+    using namespace std::chrono;
+    return static_cast<uint64_t>(
+        duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count());
+}
+
+void PhxBringupVcnTransport::sleepMs(uint32_t ms) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+}
+
+bool probeUserClientAbiWith(UserClientOps &ops) {
+    // Lightweight: negotiate HELLO + QUERYINFO only. Never create a VCN context from the probe —
+    // VT calls this at decoder-factory time, and a context has real bandwidth/power cost.
+    if (!openFirstService(ops))
+        return false;
+
+    bool ok = false;
+    const uint64_t helloIn[2] = {PHXN_ABI_VERSION, PHXN_HELLO_F_MINOR | PHXN_HELLO_F_VCN};
+    uint64_t helloOut[4] = {0};
+    uint32_t helloCount = 4;
+    if (ops.callScalar(PHXN_SEL_HELLO, helloIn, 2, helloOut, &helloCount) == kIokitSuccess &&
+        helloCount >= 1 && (helloOut[0] & PHXN_HELLO_F_VCN) != 0) {
+        phxn_info info{};
+        if (ops.callStruct(PHXN_SEL_QUERYINFO, nullptr, 0, &info, sizeof(info), nullptr,
+                           nullptr) == kIokitSuccess &&
+            (info.flags & PHXN_INFO_VCN) != 0 && info.reserved[3] == PHXN_VCN_ABI)
+            ok = true;
+    }
+    ops.closeService();
+    return ok;
+}
+
+bool probeUserClientAbi() {
+    if (!realModeEnabled())
+        return false;
+    std::unique_ptr<UserClientOps> ops = makeIOKitUserClientOps();
+    return ops && probeUserClientAbiWith(*ops);
+}
+
+std::unique_ptr<Transport> openRealTransport(const UserClientConfig &config) {
+    if (!realModeEnabled())
+        return nullptr;
+    std::unique_ptr<UserClientOps> ops = makeIOKitUserClientOps();
+    if (!ops)
+        return nullptr;
+    auto transport = std::make_unique<PhxBringupVcnTransport>(std::move(ops));
+    if (!transport->open(config))
+        return nullptr;
+    return transport;
+}
+
+} // namespace phx_vcn
