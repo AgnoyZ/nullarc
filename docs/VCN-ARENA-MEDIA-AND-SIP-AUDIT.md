@@ -169,12 +169,17 @@ or `ffmpeg` are required.
   plugin decoder factory calls, frame count/errors, dimensions/pixel format, and luma content
   integrity (mean/min/max/hash and expected pattern range for 8-bit NV12 / 10-bit P010). A second
   `AVAssetReader` pass with pixel-format output settings verifies the direct AVFoundation decode
-  path and frame count.
+  path and frame count. Zero-sample marker buffers emitted by file-backed `AVAssetReader` around
+  real track samples are skipped in both passes.
 - **1080p VP9/AV1**: default is preflight session creation (Require/Enable hardware) to exercise
   the plugin's `decoderStartSession` + coherent-arena pool planning/context-create without
   submitting synthetic bytes to VCN firmware; `--synthetic-vp9av1` opts into submitting the
   synthetic key samples. `--input <file.ivf|.mp4|.mov>` decodes supplied real clips; IVF supports
-  VP9/AV1 with `--input-bit-depth 8|10` and optional `--input-width/--input-height`.
+  VP9/AV1 with `--input-bit-depth 8|10` and optional `--input-width/--input-height`. On macOS
+  x86_64, `VTIsHardwareDecodeSupported(vp09) == false` and the VT broker returns
+  `-12906` (`kVTCouldNotFindVideoDecoderErr`) before calling the registered `vp09` factory; the
+  probe logs that as `[INFO]` for VP9 (Item #69), while AV1 preflight remains a strict assertion
+  because AV1 still reaches `libphxvcnvt`.
 - **Fallback**: an unsupported HEVC Range-Extension (`profile_idc=4`) format description is offered
   to VideoToolbox to verify the plugin declines cleanly and VCN errors do not change; `--no-plugin`
   and `--allow-software` verify the software-fallback path.
