@@ -61,6 +61,7 @@ public:
 
     int configure(const FormatDescription &format, const PixelBufferPlan &plan) override;
     int decode(const EncodedFrame &frame, OutputFrame &output) override;
+    int decodeTo(const EncodedFrame &frame, const OutputSink &sink, OutputFrame &output) override;
     int flush() override;
     int release() override;
 
@@ -71,12 +72,20 @@ public:
     uint32_t decodedFrames() const { return frameIndex_; }
     bool isRealMode() const { return realMode_; }
     int fault() const { return fault_; }
+    // Diagnostics for the zero-redundant-copy contract: the real decoder path allocates an
+    // intermediate OutputFrame::storage buffer only when decoding through decode(), never when
+    // writing straight into a caller's locked OutputSink via decodeTo().
+    uint64_t intermediateFrameAllocations() const { return intermediateFrameAllocations_; }
+    uint64_t intermediateFrameBytes() const { return intermediateFrameBytes_; }
 
 private:
     int configureMock(const FormatDescription &format, const PixelBufferPlan &plan);
     int configureReal(const FormatDescription &format, const PixelBufferPlan &plan);
     int decodeMock(const EncodedFrame &frame, OutputFrame &output);
     int decodeReal(const EncodedFrame &frame, OutputFrame &output);
+    int decodeRealToSink(const EncodedFrame &frame, const OutputSink &sink, OutputFrame &output);
+    int decodeRealInternal(const EncodedFrame &frame, OutputFrame *output,
+                           const OutputSink *sink);
 
     VcnTransport *mockTransport_ = nullptr;  // mock mode (borrowed)
     RealTransportOpener *opener_ = nullptr;  // real mode (borrowed)
@@ -92,6 +101,8 @@ private:
     CVPixelBufferRef pixelBuffer_ = nullptr;
     VcnStats stats_{};
     uint32_t frameIndex_ = 0;
+    uint64_t intermediateFrameAllocations_ = 0;
+    uint64_t intermediateFrameBytes_ = 0;
 };
 
 } // namespace vt

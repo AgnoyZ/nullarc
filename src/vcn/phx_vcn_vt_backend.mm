@@ -296,10 +296,47 @@ int CvPixelBufferBackend::decodeMock(const EncodedFrame &frame, OutputFrame &out
 }
 
 int CvPixelBufferBackend::decodeReal(const EncodedFrame &frame, OutputFrame &output) {
+    return decodeRealInternal(frame, &output, nullptr);
+}
+
+int CvPixelBufferBackend::decodeTo(const EncodedFrame &frame, const OutputSink &sink,
+                                   OutputFrame &output) {
+    if (!configured_ || !pixelBuffer_)
+        return -EINVAL;
+    if (!frame.data || frame.size == 0)
+        return -EINVAL;
+    if (!sink.valid())
+        return -EINVAL;
+    if (!realMode_) {
+        const int rc = decodeMock(frame, output);
+        if (rc != 0)
+            return rc;
+        if (!output.direct) {
+            if (!copyStorageToOutputSink(output.storage, output.plan, sink))
+                return -EBADMSG;
+            output.direct = true;
+            output.storage.clear();
+            output.storage.shrink_to_fit();
+        }
+        return 0;
+    }
+    return decodeRealInternal(frame, &output, &sink);
+}
+
+int CvPixelBufferBackend::decodeRealToSink(const EncodedFrame &frame, const OutputSink &sink,
+                                           OutputFrame &output) {
+    return decodeRealInternal(frame, &output, &sink);
+}
+
+int CvPixelBufferBackend::decodeRealInternal(const EncodedFrame &frame, OutputFrame *outputPtr,
+                                             const OutputSink *sink) {
     if (!videoDecoder_ || !realTransport_)
         return -ENOTCONN;
     if (fault_ != 0)
         return fault_;
+    if (!outputPtr)
+        return -EINVAL;
+    OutputFrame &output = *outputPtr;
 
     videoDecoder_->queuePts(static_cast<int64_t>(frame.pts));
     const uint32_t lengthSize = format_.nalLengthSize == 1 || format_.nalLengthSize == 2 ||
@@ -329,18 +366,36 @@ int CvPixelBufferBackend::decodeReal(const EncodedFrame &frame, OutputFrame &out
     output.frameIndex = frameIndex_ + 1u;
     output.keyframe = frame.keyframe;
     output.plan = plan_;
-    output.storage.assign(static_cast<size_t>(plan_.totalSize), 0);
 
     // The decoder produces a linear NV12/P010 surface: luma at cpu, chroma immediately after
-    // surface.totalSize. Copy both planes into the plan's layout.
+    // surface.totalSize. On the direct VT path (sink != null) copy straight from the decoded
+    // surface into the caller's locked destination planes: no intermediate frame allocation and
+    // no second full-frame memcpy. The legacy decode() path still materialises storage for tests
+    // and callers that inspect OutputFrame::storage.
     const uint8_t *luma = decoded.frame.cpu;
     const uint8_t *chroma = decoded.frame.cpu ? decoded.frame.cpu + decoded.frame.surface.totalSize
                                               : nullptr;
-    copyLinearPlane(luma, decoded.frame.surface.lumaPitch, decoded.frame.surface.alignedHeight,
-                    output.storage, 0, plan_.lumaStride, plan_.alignedHeight);
-    copyLinearPlane(chroma, decoded.frame.surface.chromaPitch,
-                    decoded.frame.surface.chromaAlignedHeight, output.storage, plan_.chromaOffset,
-                    plan_.chromaStride, plan_.alignedHeight / 2u);
+    if (sink) {
+        if (!copyPlanesToOutputSink(luma, decoded.frame.surface.lumaPitch,
+                                    decoded.frame.surface.alignedHeight, chroma,
+                                    decoded.frame.surface.chromaPitch,
+                                    decoded.frame.surface.chromaAlignedHeight, plan_, *sink)) {
+            (void)videoDecoder_->releaseFrame(decoded.frame.slotIndex);
+            fault_ = -EINVAL;
+            return fault_;
+        }
+        output.direct = true;
+    } else {
+        output.storage.assign(static_cast<size_t>(plan_.totalSize), 0);
+        intermediateFrameAllocations_++;
+        intermediateFrameBytes_ += plan_.totalSize;
+        copyLinearPlane(luma, decoded.frame.surface.lumaPitch,
+                        decoded.frame.surface.alignedHeight, output.storage, 0, plan_.lumaStride,
+                        plan_.alignedHeight);
+        copyLinearPlane(chroma, decoded.frame.surface.chromaPitch,
+                        decoded.frame.surface.chromaAlignedHeight, output.storage,
+                        plan_.chromaOffset, plan_.chromaStride, plan_.alignedHeight / 2u);
+    }
 
     (void)videoDecoder_->releaseFrame(decoded.frame.slotIndex);
 
@@ -348,11 +403,13 @@ int CvPixelBufferBackend::decodeReal(const EncodedFrame &frame, OutputFrame &out
     stats_.decodedFrames = frameIndex_;
     stats_.powerState = kVcnPowerOn;
 
-    CVPixelBufferLockBaseAddress(pixelBuffer_, 0);
-    copyPlane(output.storage, 0, plan_.lumaStride, pixelBuffer_, 0, plan_.alignedHeight);
-    copyPlane(output.storage, plan_.chromaOffset, plan_.chromaStride, pixelBuffer_, 1,
-              plan_.alignedHeight / 2u);
-    CVPixelBufferUnlockBaseAddress(pixelBuffer_, 0);
+    if (!sink) {
+        CVPixelBufferLockBaseAddress(pixelBuffer_, 0);
+        copyPlane(output.storage, 0, plan_.lumaStride, pixelBuffer_, 0, plan_.alignedHeight);
+        copyPlane(output.storage, plan_.chromaOffset, plan_.chromaStride, pixelBuffer_, 1,
+                  plan_.alignedHeight / 2u);
+        CVPixelBufferUnlockBaseAddress(pixelBuffer_, 0);
+    }
     return 0;
 }
 
@@ -387,6 +444,8 @@ int CvPixelBufferBackend::release() {
     frameIndex_ = 0;
     stats_ = VcnStats{};
     fault_ = 0;
+    intermediateFrameAllocations_ = 0;
+    intermediateFrameBytes_ = 0;
     return 0;
 }
 
