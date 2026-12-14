@@ -394,6 +394,21 @@ bool PhxBringup::start(IOService *provider) {
     int32_t vcnVt = 0;
     if (PE_parse_boot_argn("phxvcnvt", &vcnVt, sizeof(vcnVt)) && vcnVt != 0) vcnGate_ = 1;
     vcn_.setGate(vcnGate_ != 0);
+    // Opt-in idle GFXOFF (Item #67). DEFAULT 0 and the boot arg only seeds the default, exactly like phxvcnvt; a
+    // root script may still turn it on at runtime. init() allocates one rank-Client mutex and touches nothing.
+    int32_t gfxOff = 0;
+    if (PE_parse_boot_argn("phxgfxoff", &gfxOff, sizeof(gfxOff)) && gfxOff != 0) gfxoffGate_ = 1;
+    gfxoffHw_.d = this;
+    {
+        const phx::Status gr = gfxoff_.init(os_, &gfxoffHw_, gfxoffGate_ != 0,
+                                            static_cast<uint32_t>(gfxoffMs_));
+        if (gr != phx::Status::Ok) {
+            // Optional feature: a failed init leaves the controller inert (tick answers NotReady, holds fail
+            // closed). It must not fail the service that the live baseline depends on.
+            phx_os_log(os_, PHX_OS_LOG_ERROR, "v2: gfxoff init failed (%d); GFXOFF stays inert",
+                       static_cast<int>(gr));
+        }
+    }
     if (phx_os_timer_periodic(os_, 500, &PhxBringup::watchdogTick, this, &watchdogTimer_) != 0) {
         watchdogTimer_ = nullptr;
     }
@@ -430,6 +445,10 @@ void PhxBringup::teardown() {
     // With every client gone and the Device torn down, free the coherent identity table before the os context goes.
     vcnHw_.destroyCoherentPt();
     if (vcnHw_.arenaLock_) { phx_os_mutex_free(vcnHw_.arenaLock_); vcnHw_.arenaLock_ = nullptr; }
+    // GFX must never be left parked behind a torn-down driver: shutdown() sends DisallowGfxOff while the SMU/PSP
+    // are still alive, then the controller's lock is released. Runs after the VCN (whose power-down may wake GFX).
+    gfxoff_.shutdown();
+    gfxoff_.destroy();
     ipDev_.hwFiniAll();
     ipDev_.destroy();
     for (uint32_t i = 0; i < phx::vm::kMaxCtx; i++) spaces_[i].releaseChunks();
@@ -510,6 +529,9 @@ IOReturn PhxBringup::setPowerState(unsigned long ordinal, IOService *whichDevice
         // The sleep is accepted whether or not our own quiesce succeeds: the platform is not asking permission.
         // A failed suspend or save is recorded, not hidden -- it keeps a later wake from claiming Awake.
         uint32_t fenced = 0;
+        // Wake GFX before any block is parked or any register is touched. The sysctl gate keeps its value, so the
+        // PM tick re-arms GFXOFF after the wake once the device is quiet again (the idle window restarts).
+        gfxoff_.shutdown();
         // The drain published Asleep above; this is the accepted sleep's device work.
         surfaces_.deviceSlept(&fenced);
         // Fail every live VCN context and power the block down BEFORE the IP DAG's own suspend order runs, so the
@@ -623,7 +645,59 @@ void PhxBringup::pmTick(void *arg) {
     if (d->ints_[static_cast<uint32_t>(Var::PmMs)] > 0) ip::smu13Tick();
     d->refreshSysctls();
     d->surfaceTick();
+    d->gfxoffTick();   // default off: returns before it takes any lock or reads the clock
     d->pmGate_.exit();
+}
+
+// The idle evaluation for opt-in GFXOFF. Default off: enabled() is a lock-free atomic read, so with
+// debug.phx_gfxoff = 0 this returns before it reads the clock or the scheduler. When on, GFXOFF is offered to the
+// controller only if BOTH queues are adopted and every published sequence has retired; VCN activity (powerRef)
+// and a just-seen soft reset restart the idle window instead. A hold (submission, reset, debug MMIO) wins over
+// this tick because the controller refuses to arm while its refcount is non-zero.
+void PhxBringup::gfxoffTick() {
+    if (!gfxoff_.enabled() || !os_) return;
+    const uint32_t resets = static_cast<uint32_t>(__atomic_load_n(&sched_.softResets, __ATOMIC_ACQUIRE));
+    const bool resetting = resets != gfxoffSeenResets_;
+    gfxoffSeenResets_ = resets;
+    const bool both = phx::sched::isReady(sched_.q[0]) && phx::sched::isReady(sched_.q[1]);
+    // retired() is the monotonic "everything up to here finished" watermark: at the newest published sequence both
+    // rings are drained. A queue adopted empty (gSeq 0) is idle by definition.
+    const bool idle = both && sched_.retired() >= __atomic_load_n(&sched_.gSeq, __ATOMIC_ACQUIRE);
+    (void)gfxoff_.tick(phx_os_time_ns(os_), idle, vcn_.powerRef() > 0, resetting);
+}
+
+// The GFXOFF device view. smu() runs under the Gfxoff lock (rank Client) and takes the SMU leaf alone, exactly as
+// the debug selector does; PMFW answers 0x01 on success. ready() is the fail-closed readiness gate: power awake,
+// both queues adopted, the SMU's own table/mailbox view at state 1, and the SMU/GFX/MES blocks Ready.
+bool PhxBringup::GfxoffHw::smu(uint32_t msg, uint32_t arg) {
+    if (!d || !d->os_ || !d->ipDev_.smuLock) return false;
+    uint32_t resp = 0, after = 0;
+    phx_os_mutex_lock(d->ipDev_.smuLock);
+    const IOReturn r = d->smuMessage(msg, arg, &resp, &after);
+    phx_os_mutex_unlock(d->ipDev_.smuLock);
+    return r == kIOReturnSuccess && resp == phx::ip::kGfxoffSmuResultOk;
+}
+
+bool PhxBringup::GfxoffHw::ready() {
+    if (!d || !d->os_ || !d->powerAwake()) return false;
+    if (!phx::sched::isReady(d->sched_.q[0]) || !phx::sched::isReady(d->sched_.q[1])) return false;
+    if (phx::ip::smu13State().state != 1) return false;
+    const phx::ip::Block *smu = d->ipDev_.find(phx::ip::IdSmu);
+    const phx::ip::Block *gfx = d->ipDev_.find(phx::ip::IdGfx);
+    const phx::ip::Block *mes = d->ipDev_.find(phx::ip::IdMes);
+    return smu && gfx && mes && smu->state == phx::ip::State::Ready && gfx->state == phx::ip::State::Ready &&
+           mes->state == phx::ip::State::Ready;
+}
+
+PhxBringup::GfxoffGuard::GfxoffGuard(PhxBringup *owner) : o(owner) {
+    if (!o) { ok = false; return; }
+    const phx::ip::Gfxoff::Hold h = o->gfxoff_.disallow();
+    taken = h != phx::ip::Gfxoff::Hold::NotNeeded;   // Failed still took the hold: it must be released
+    ok = h != phx::ip::Gfxoff::Hold::Failed;         // fail closed: the caller must not touch GC registers
+}
+
+PhxBringup::GfxoffGuard::~GfxoffGuard() {
+    if (taken && o) o->gfxoff_.allow();
 }
 
 // The async version fence's device-level transitions. A scheduler GENERATION change (a GPU soft reset) revokes
@@ -1040,14 +1114,19 @@ uint32_t PhxBringup::vmidAlloc() {
 void PhxBringup::vmidFree(uint32_t ctxHandle, uint64_t lastSeq) {
     if (ctxHandle == 0 || ctxHandle > phx::vm::kMaxCtx) return;
     for (uint32_t i = 0; i < 2000 && gpuRetired() < lastSeq; i++) phx_os_sleep_us(os_, 1000);
-    phx_os_mutex_lock(gpuLock_);
-    // RC2: the hardware VMID must be invalidated BEFORE its tables are cleared (release() drops c.hw, so it is
-    // captured first). The live vmidFree's vmFlushTlb(c.hw) is the same order.
-    const uint32_t hw = spaces_[ctxHandle - 1].hw;
-    lender_.release(ctxHandle);
-    if (hw) (void)phx::vm::tlbFlush(os_, hw);
-    spaces_[ctxHandle - 1].resetTables();
-    phx_os_mutex_unlock(gpuLock_);
+    {
+        // The TLB flush below writes GC registers: wake GFX for it. Scoped so the guard is gone before the
+        // unranked state lock (a rank-Client lock may not be held across it).
+        GfxoffGuard gfx(this);
+        phx_os_mutex_lock(gpuLock_);
+        // RC2: the hardware VMID must be invalidated BEFORE its tables are cleared (release() drops c.hw, so it is
+        // captured first). The live vmidFree's vmFlushTlb(c.hw) is the same order.
+        const uint32_t hw = spaces_[ctxHandle - 1].hw;
+        lender_.release(ctxHandle);
+        if (hw) (void)phx::vm::tlbFlush(os_, hw);
+        spaces_[ctxHandle - 1].resetTables();
+        phx_os_mutex_unlock(gpuLock_);
+    }
     phx_os_mutex_lock(stateLock_);
     ctxInUse_[ctxHandle - 1] = false;
     phx_os_mutex_unlock(stateLock_);
@@ -1122,6 +1201,8 @@ bool PhxBringup::unmapRange(uint32_t ctx, uint64_t va, uint64_t size) {
 }
 
 void PhxBringup::revokeWindow(uint64_t physLo, uint64_t physHi) {
+    // A revoked window rewrites live page tables and flushes the TLB (GC registers): wake GFX for the duration.
+    GfxoffGuard gfx(this);
     phx_os_mutex_lock(gpuLock_);
     for (uint32_t i = 0; i < phx::vm::kMaxCtx; i++) {
         if (!spaces_[i].busy) continue;
@@ -1156,9 +1237,17 @@ IOReturn PhxBringup::adoptQueue(const uint64_t in[6]) {
     // device: the caller retries and the next DidWake either completes or leaves the device fenced.
     if (!powerAwake()) return kIOReturnNotReady;
     if (!fbAper_ || !doorbellMap_ || !os_) return kIOReturnNotReady;
-    if (!lazyBringup()) return kIOReturnNotReady;
+    // Adoption runs hwInitAll and programs a ring: GFX must be proven powered first. EBUSY (never a retry loop) if
+    // the wake failed; with the gate off this is a no-op that takes no lock. Scoped so the guard (rank Client) is
+    // released before publishStartup takes the unranked state lock.
     const uint32_t qi = static_cast<uint32_t>(in[5] & 1);
-    const phx::Status r = sched_.adopt(qi, in[0], in[1], in[2], in[3], in[4], in[5] & ~1ull);
+    phx::Status r = phx::Status::NotReady;
+    {
+        GfxoffGuard gfx(this);
+        if (!gfx.ok) return kIOReturnBusy;
+        if (!lazyBringup()) return kIOReturnNotReady;
+        r = sched_.adopt(qi, in[0], in[1], in[2], in[3], in[4], in[5] & ~1ull);
+    }
     if (r == phx::Status::Busy) {
         // Adoption is once per boot per queue: a retry that names a different geometry must never reinitialize a
         // queue the GPU may already be driving (Scheduler::adopt keeps the first geometry and refuses this one).
@@ -1196,10 +1285,16 @@ void PhxBringup::noteWaitTimeout(uint64_t seq, int32_t pid) { sched_.noteWaitTim
 bool PhxBringup::faultSnapshot(phx::sched::Fault *out) { return sched_.faultSnapshot(out); }
 
 void PhxBringup::schedKillWaves(uint32_t vmid, bool all) {
+    // Recovery path: wake GFX, but proceed even if the wake failed. The kill is the watchdog's stage 1/2 and the
+    // next stage (a full soft reset) is the escalation, not a refusal to act.
+    GfxoffGuard gfx(this);
     phx::ip::Block *b = ipDev_.find(phx::ip::IdGfx);
     if (b && b->ctx) ip::gfxKillWavesLocked(b->ctx, vmid, all);
 }
 void PhxBringup::schedSoftReset() {
+    // Last-resort reset: same rule -- it takes the hold so a parked GFX is powered first, and it must run even if
+    // DisallowGfxOff did not answer, because nothing else can free a wedged ring.
+    GfxoffGuard gfx(this);
     ipDev_.softReset();
     phx::atomic_fetch_add_i32(&softResets_, 1);
 }
@@ -1243,6 +1338,11 @@ void PhxBringup::applyTuningInputs() {
     pm.periodMs = 0;
     const int tickMs = ints_[static_cast<uint32_t>(Var::PmMs)];
     pm.tickMs = tickMs > 50 ? tickMs : 50;   // mode 1's re-assert cadence follows the shell's timer
+    // The GFXOFF gate and idle window are re-latched every tick, so a runtime sysctl write takes effect without a
+    // reload. With the gate at 0 setEnabled is the no-op fast path (the controller does nothing at all).
+    const int32_t offMs = __atomic_load_n(&gfxoffMs_, __ATOMIC_RELAXED);
+    gfxoff_.setIdleMs(offMs > 0 ? static_cast<uint32_t>(offMs) : 0u);
+    gfxoff_.setEnabled(__atomic_load_n(&gfxoffGate_, __ATOMIC_RELAXED) != 0);
 }
 
 void PhxBringup::refreshSysctls() {
@@ -1305,8 +1405,18 @@ void PhxBringup::refreshSysctls() {
     quads_[static_cast<uint32_t>(Var::S4Saves)] = s4_.counters().savedBos;
     quads_[static_cast<uint32_t>(Var::S4Restores)] = s4_.counters().restoredBos;
     ints_[static_cast<uint32_t>(Var::PmGateSuspended)] = pmGate_.suspended() ? 1 : 0;
-    quads_[static_cast<uint32_t>(Var::VramUsedBytes)] = static_cast<int64_t>(telemetry_.vramUsedBytes());
-    ints_[static_cast<uint32_t>(Var::GpuUtil)] = static_cast<int32_t>(telemetry_.cachedUtilPct());
+    // Read under the telemetry lock: every writer (submit accounting, the clients' BO observers) holds it, and a
+    // plain load here raced them on the PM timer thread.
+    uint64_t telemetryVram = 0;
+    uint32_t telemetryUtil = 0;
+    if (telemetryLock_) {
+        phx_os_mutex_lock(telemetryLock_);
+        telemetryVram = telemetry_.vramUsedBytes();
+        telemetryUtil = telemetry_.cachedUtilPct();
+        phx_os_mutex_unlock(telemetryLock_);
+    }
+    quads_[static_cast<uint32_t>(Var::VramUsedBytes)] = static_cast<int64_t>(telemetryVram);
+    ints_[static_cast<uint32_t>(Var::GpuUtil)] = static_cast<int32_t>(telemetryUtil);
     ints_[static_cast<uint32_t>(Var::GpuTs)] = sched_.tsEnable;
     // VCN observables (their own sysctl rows) and the matching IORegistry keys.
     vcnDecodesSys_ = static_cast<int64_t>(vcn_.decodes());
@@ -1317,6 +1427,20 @@ void PhxBringup::refreshSysctls() {
     vcnCtxSys_ = static_cast<int32_t>(vcn_.ctxActive());
     vcnPowerRefSys_ = static_cast<int32_t>(vcn_.powerRef());
     vcnResetsSys_ = static_cast<int32_t>(vcn_.resets());
+    // GFXOFF observables. Read only while the gate is on: with debug.phx_gfxoff = 0 the controller takes no lock
+    // and reports state 0, so the default-off path issues no MMIO beyond the counters published above.
+    if (gfxoff_.enabled()) {
+        gfxoffStateSys_ = gfxoff_.state();
+        gfxoffRefSys_ = gfxoff_.refcount();
+        gfxoffEntriesSys_ = static_cast<int32_t>(gfxoff_.entries());
+        gfxoffErrorsSys_ = static_cast<int32_t>(gfxoff_.errors());
+        gfxoffSdmaSys_ = gfxoff_.sdmaOk();
+        gfxoffWakesSys_ = static_cast<int32_t>(gfxoff_.wakes());
+    } else {
+        gfxoffStateSys_ = 0;
+        gfxoffRefSys_ = 0;
+        gfxoffSdmaSys_ = -1;
+    }
     publishVcnProps();
     // PM readiness is a RANGE over BOTH ADOPTED QUEUES, not the state latch. The live build-36 acceptance measured
     // state=1 with dpm_min=dpm_max=0 before GFX IMU (setup() ran before the PMFW had a valid DpmClocks table) and
@@ -1467,6 +1591,7 @@ void PhxBringup::registerSysctlsOnce() {
             // The VCN gate and its read-only observables are their own rows (the pinned 66-row table stays
             // byte-identical). Kept in a separate function so this one's stack frame stays under the kernel cap.
             registerVcnSysctls();
+            registerGfxoffSysctls();
             __atomic_store_n(&sysctlUp_, 1u, __ATOMIC_RELEASE);
         } else {
             phx_os_log(os_, PHX_OS_LOG_ERROR, "v2: sysctl table register failed (%d)", r);
@@ -1516,6 +1641,33 @@ void PhxBringup::registerVcnSysctls() {
     if (vnr != 0) phx_os_log(os_, PHX_OS_LOG_ERROR, "v2: VCN sysctls register failed (%d)", vnr);
 }
 
+// debug.phx_gfxoff and its read-only observables, as their own rows: the pinned 66-row live table stays
+// byte-identical and the gate is DEFAULT 0, so a service that never turns it on emits exactly the v0.4.0 traffic.
+// phx_gfxoff_ms is the idle window in milliseconds (0 = arm on the first quiet tick); phx_gfxoff_state is
+// 0 Disabled, 1 Armed (waiting/holding), 2 Allowed (PMFW may power GFX down), 3 Refused (a safety gate tripped).
+void PhxBringup::registerGfxoffSysctls() {
+    struct phx_os_sysctl_def gf[8];
+    memset(gf, 0, sizeof(gf));
+    gf[0] = {"phx_gfxoff", PHX_OS_SYSCTL_TYPE_INT, &gfxoffGate_,
+             "PhxBringup idle GFXOFF gate (0 off, default); writes latch on the next PM tick", 0};
+    gf[1] = {"phx_gfxoff_ms", PHX_OS_SYSCTL_TYPE_INT, const_cast<int32_t *>(&gfxoffMs_),
+             "GFXOFF idle window before arming, milliseconds (0 = first quiet tick)", 0};
+    gf[2] = {"phx_gfxoff_state", PHX_OS_SYSCTL_TYPE_INT, const_cast<int32_t *>(&gfxoffStateSys_),
+             "GFXOFF state (0 disabled, 1 armed, 2 allowed, 3 refused)", PHX_OS_SYSCTL_RD};
+    gf[3] = {"phx_gfxoff_refcount", PHX_OS_SYSCTL_TYPE_INT, const_cast<int32_t *>(&gfxoffRefSys_),
+             "GFXOFF active holds (submission/reset/debug/VCN)", PHX_OS_SYSCTL_RD};
+    gf[4] = {"phx_gfxoff_entries", PHX_OS_SYSCTL_TYPE_INT, const_cast<int32_t *>(&gfxoffEntriesSys_),
+             "AllowGfxOff messages accepted", PHX_OS_SYSCTL_RD};
+    gf[5] = {"phx_gfxoff_errors", PHX_OS_SYSCTL_TYPE_INT, const_cast<int32_t *>(&gfxoffErrorsSys_),
+             "GFXOFF refusals (SDMA halted, SMU/wake failure)", PHX_OS_SYSCTL_RD};
+    gf[6] = {"phx_gfxoff_sdma_ok", PHX_OS_SYSCTL_TYPE_INT, const_cast<int32_t *>(&gfxoffSdmaSys_),
+             "SDMA0_F32_CNTL.HALT (1 unhalted, 0 halted, -1 not read)", PHX_OS_SYSCTL_RD};
+    gf[7] = {"phx_gfxoff_wakes", PHX_OS_SYSCTL_TYPE_INT, const_cast<int32_t *>(&gfxoffWakesSys_),
+             "DisallowGfxOff messages sent", PHX_OS_SYSCTL_RD};
+    const int r = phx_os_sysctl_register(os_, gf, 8);
+    if (r != 0) phx_os_log(os_, PHX_OS_LOG_ERROR, "v2: GFXOFF sysctls register failed (%d)", r);
+}
+
 // ---- telemetry ---------------------------------------------------------------------------------------------------
 void PhxBringup::telemetryOpen(int32_t pid, const char *name) {
     if (telemetryLock_) { phx_os_mutex_lock(telemetryLock_); telemetry_.clientOpen(pid, name); phx_os_mutex_unlock(telemetryLock_); }
@@ -1528,6 +1680,14 @@ void PhxBringup::telemetrySubmit(int32_t pid, uint64_t submitNs) {
 }
 void PhxBringup::telemetryGpuTime(int32_t pid, uint64_t gpuNs, bool hw) {
     if (telemetryLock_) { phx_os_mutex_lock(telemetryLock_); telemetry_.addGpuTime(pid, gpuNs, hw); phx_os_mutex_unlock(telemetryLock_); }
+}
+// BO backing deltas from the client's BoTable (core/mm/MemoryObserver). Called under the client lock on create
+// (rank Client -> Telemetry is ascending) and with no lock on release: the observer itself never blocks.
+void PhxBringup::telemetryMemory(int32_t pid, int64_t vramDelta, int64_t gttDelta, int64_t hostDelta) {
+    if (!telemetryLock_) return;
+    phx_os_mutex_lock(telemetryLock_);
+    telemetry_.addMemory(pid, vramDelta, gttDelta, hostDelta);
+    phx_os_mutex_unlock(telemetryLock_);
 }
 void PhxBringup::telemetrySnapshot(PhxGpuTelemetrySnapshot *out) {
     if (!out) return;
@@ -1960,6 +2120,10 @@ bool PhxBringup::VcnHw::dpgStop() {
 
 phx::Status PhxBringup::VcnHw::powerUp() {
     if (!d || !d->os_) return phx::Status::NotReady;
+    // The VCN's registers and its DPG boot sit behind the same SMU/GFX power domain: take a GFXOFF hold for the
+    // whole sequence. Fail closed (Busy) if GFX could not be proven powered -- never touch a parked block.
+    PhxBringup::GfxoffGuard gfx(d);
+    if (!gfx.ok) return phx::Status::Busy;
     if (!d->vcn_.firmwareLoaded()) return phx::Status::NotReady;   // D2: fail closed, never touch a file here
     if (up_) {
         uint32_t rptr = 0;
@@ -2077,6 +2241,9 @@ phx::Status PhxBringup::VcnHw::powerUp() {
 
 phx::Status PhxBringup::VcnHw::powerDown() {
     if (!d) return phx::Status::NotReady;
+    // Powering down touches VCN registers; wake GFX first. This runs even if the wake did not answer: the block
+    // must still be stopped (the caller is dropping the last reference or tearing the driver down).
+    PhxBringup::GfxoffGuard gfx(d);
     if (!up_) return phx::Status::Ok;
     const int32_t mode = __atomic_load_n(&powerDownMode_, __ATOMIC_ACQUIRE);
     if (mode == 2) {

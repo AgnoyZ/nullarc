@@ -104,5 +104,15 @@ private:
     bool         vcnGranted_ = false;                      // HELLO granted PHXN_HELLO_F_VCN to THIS connection
     phx_os_mutex *prepareLock_ = nullptr;
     volatile int32_t preparing_ = 0;
+    // This connection's BO memory accounting: every backing create/release in table_ becomes a global and per-PID
+    // VRAM/GTT/host delta (debug.phx_vram_used_bytes, phxGpuTelemetry). Declared BEFORE table_ so the table (which
+    // only holds its raw pointer) is destroyed before this observer.
+    struct TelemetryMemory final : public phx::mm::MemoryObserver {
+        PhxBringup *owner = nullptr;
+        int32_t pid = 0;
+        void onMemory(int64_t vramDelta, int64_t gttDelta, int64_t hostDelta) override {
+            if (owner) owner->telemetryMemory(pid, vramDelta, gttDelta, hostDelta);
+        }
+    } memObs_;
     phx::mm::BoTable table_;             // ~460 KiB: one per client, as the live bos[]/maps[] were
 };
