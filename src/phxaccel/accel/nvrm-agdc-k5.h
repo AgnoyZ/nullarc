@@ -19,6 +19,9 @@
 #define NVK5_CSC_FORMAT_MASK  0x70007u // the format set this driver's plane already advertises
 #define NVK5_GAMMA_MAX_SIZE   1u
 #define NVK5_GAMMA_SCALED_TYPE 0x10u
+// AGDC link depth encoding in NVAGDCTiming.bitsPerColorComponent (Item #47).
+#define NVK5_BPC_8            0x0002u
+#define NVK5_BPC_10           0x0004u
 #define NVK5_TIMING_TAG       0x4b350001u
 #define NVK5_TIMING_WORDS     13
 
@@ -71,7 +74,8 @@ static inline int nvk5_timing_bad(const uint32_t *t, unsigned long bytes)
     return 0;
 }
 
-static inline void nvk5_fill_link(struct NVAGDCLinkConfig *l, const uint32_t *t)
+static inline void nvk5_fill_link(struct NVAGDCLinkConfig *l, const uint32_t *t,
+                                  uint16_t bpcEncoded)
 {
     int32_t id = l->id; nvk5_zero(l, sizeof *l); l->id = id;
     l->groupID = -1;
@@ -85,15 +89,16 @@ static inline void nvk5_fill_link(struct NVAGDCLinkConfig *l, const uint32_t *t)
     g->hSyncConfig = t[NVK5_T_HSYNCPOS] ? 1 : 0; g->vSyncConfig = t[NVK5_T_VSYNCPOS] ? 1 : 0;
     g->numLinks = 1;
     g->pixelEncoding = 0x0001;
-    g->bitsPerColorComponent = 0x0002;
+    g->bitsPerColorComponent = bpcEncoded;
     g->colorimetry = 0x0001;
     g->dynamicRange = 0x0001;
     l->port = 1; l->stream = 0;
     l->state = 1;
 }
-static inline void nvk5_fill_link_port(struct NVAGDCLinkConfig *l, const uint32_t *t, uint32_t port)
+static inline void nvk5_fill_link_port(struct NVAGDCLinkConfig *l, const uint32_t *t,
+                                       uint32_t port, uint16_t bpcEncoded)
 {
-    nvk5_fill_link(l, t); l->port = port;
+    nvk5_fill_link(l, t, bpcEncoded); l->port = port;
 }
 
 static inline void nvk5_fill_planescaler(struct NVAGDCFBExtCap *c, const uint32_t *t)
@@ -263,7 +268,7 @@ static inline void nvk5_planescaler_apply_scaled(struct NVAGDCFBExtCap *c,
 #define NVK5_R_CAPS         2
 #define NVK5_R_BADARG     (-1)
 #define NVK5_R_NOTFOUND   (-2)
-struct nvk5_head { const uint32_t *t; unsigned long tBytes; int verifiedScaledMode; };
+struct nvk5_head { const uint32_t *t; unsigned long tBytes; int verifiedScaledMode; uint16_t bitsPerColorComponent; };
 static inline int nvk5_answer_heads(unsigned cmd, const void *in, unsigned long inSize, void *out, unsigned long outSize,
                                     const struct nvk5_head *h, unsigned nh, int *why, int32_t *idxOut)
 {
@@ -286,7 +291,9 @@ static inline int nvk5_answer_heads(unsigned cmd, const void *in, unsigned long 
     const uint32_t *t = h[idx].t;
     int bad = t ? nvk5_timing_bad(t, h[idx].tBytes) : 0x31;
     if (bad) { *why = bad; return NVK5_R_NOTFOUND; }
-    if (link) { nvk5_fill_link_port((struct NVAGDCLinkConfig *)out, t, 1u + idx); return NVK5_R_LINK; }
+    if (link) { nvk5_fill_link_port((struct NVAGDCLinkConfig *)out, t, 1u + idx,
+                                    h[idx].bitsPerColorComponent ? h[idx].bitsPerColorComponent : NVK5_BPC_8);
+                return NVK5_R_LINK; }
     struct NVAGDCFBExtCap *c = (struct NVAGDCFBExtCap *)out;
     switch (capType) {
     case NVK5_CAP_GAMMA:         nvk5_fill_gamma(c, h[idx].verifiedScaledMode); break;
@@ -297,7 +304,7 @@ static inline int nvk5_answer_heads(unsigned cmd, const void *in, unsigned long 
 static inline int nvk5_answer(unsigned cmd, const void *in, unsigned long inSize, void *out, unsigned long outSize,
                               const uint32_t *t, unsigned long tBytes, int *why)
 {
-    struct nvk5_head h0 = { t, tBytes, 0 }; int32_t idx;
+    struct nvk5_head h0 = { t, tBytes, 0, NVK5_BPC_8 }; int32_t idx;
     return nvk5_answer_heads(cmd, in, inSize, out, outSize, &h0, 1, why, &idx);
 }
 #endif
