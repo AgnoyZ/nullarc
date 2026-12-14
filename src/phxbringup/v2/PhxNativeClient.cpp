@@ -63,6 +63,10 @@ bool IOAccelPhxNativeClient::start(IOService *provider) {
     const int32_t pid = proc_selfpid();
     char procName[32] = {};
     proc_name(pid, procName, sizeof(procName));
+    // Every BO backing this connection creates or destroys is accounted into the device telemetry for `pid`.
+    memObs_.owner = owner_;
+    memObs_.pid = pid;
+    table_.setMemoryObserver(&memObs_);
     owner_->telemetryOpen(pid, procName);
     return IOUserClient::start(provider);
 }

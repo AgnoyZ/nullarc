@@ -127,6 +127,7 @@ Status BoTable::create(const BoCreateIn &in, BoHandle *out, uint64_t *outSize, u
             b.uma.ownerId = ownerId_; b.uma.serial = a.serial; b.uma.offset = a.vramOffset; b.uma.slot = a.slot;
             liveBos_++;
             umaUsed_ += a.bytes;
+            accountMemory(b, true);
             *out = makeHandle(h, b.gen); *outSize = a.bytes; *outDomain = 4; *outBits = b.bits;
             unlock();
             return Status::Ok;
@@ -204,6 +205,7 @@ Status BoTable::create(const BoCreateIn &in, BoHandle *out, uint64_t *outSize, u
     b.backing = Backing::Sys; b.gen = gen_[h]; b.size = size; b.domain = domain; b.bits = bits;
     b.mem = mem; b.kva = static_cast<uint8_t *>(info.kva);
     liveBos_++;
+    accountMemory(b, true);
     *out = makeHandle(h, b.gen); *outSize = size; *outDomain = domain; *outBits = bits;
     unlock();
     return Status::Ok;
@@ -238,6 +240,7 @@ Status BoTable::importHost(uint64_t userVa, uint64_t bytes, void *task, BoHandle
     b = Bo{};
     b.backing = Backing::Host; b.gen = gen_[h]; b.size = bytes; b.domain = 2; b.bits = 0; b.mem = mem;
     liveBos_++;
+    accountMemory(b, true);
     *out = makeHandle(h, b.gen);
     unlock();
     return Status::Ok;
@@ -345,8 +348,29 @@ void BoTable::dropSharedWritesLocked(uint32_t boRaw) {
 }
 
 // ---- release helpers ------------------------------------------------------------------------------------
+// The ONE place a backing becomes memory again, so it is also the ONE place the telemetry sees it go. Called with
+// lock_ NOT held; the observer must not block. Shared backings move no delta (their exporter accounted them once).
+void BoTable::accountMemory(const Bo &b, bool add) {
+    if (!memObserver_ || !b.live()) return;
+    const int64_t sign = add ? 1 : -1;
+    const int64_t delta = sign * static_cast<int64_t>(b.size);
+    int64_t vram = 0, gtt = 0, host = 0;
+    switch (b.backing) {
+    case Backing::Uma:  vram = delta; break;               // high-UMA carve-out: VRAM, never wired system RAM
+    case Backing::Host: host = delta; break;               // the caller's pages, prepared
+    case Backing::Sys:
+        if (b.domain == 2) gtt = delta;                    // GTT/system pages
+        else vram = delta;                                 // CPU-visible or high-pool VRAM
+        break;
+    case Backing::Shared: break;                           // another client's IOSurface: mapped, not allocated
+    case Backing::None: return;
+    }
+    if (vram || gtt || host) memObserver_->onMemory(vram, gtt, host);
+}
+
 // NO lock held: frees memory / returns a UMA slot (umaFree may wait for the GPU).
 void BoTable::releaseBacking(Bo &b) {
+    accountMemory(b, false);
     if (b.backing == Backing::Uma) {
         if (uma_) uma_->free(b.uma.ownerId, b.uma.slot, b.uma.serial, 0);
     } else if (b.backing == Backing::Shared) {
@@ -439,6 +463,7 @@ Status BoTable::releaseCommon(uint32_t userspaceHandle, uint64_t lastSeq, bool r
             return Status::Ok;
         }
         unlock();
+        accountMemory(freed, false);   // this path releases the UMA slot directly, not through releaseBacking()
         if (uma_) uma_->free(freed.uma.ownerId, freed.uma.slot, freed.uma.serial, lastSeq);
         return Status::Ok;
     }
