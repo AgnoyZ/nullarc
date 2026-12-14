@@ -162,6 +162,10 @@ IOReturn IOAccelPhxNativeClient::doDbgVramWrite(IOExternalMethodArguments *a) {
 IOReturn IOAccelPhxNativeClient::doDbgDoorbell(IOExternalMethodArguments *a) {
     if (!debugAllowed()) return owner_->debugEnabled() ? kIOReturnNotPrivileged : kIOReturnUnsupported;
     if (!shape(a, 3, 0, 0, 0)) return kIOReturnBadArgument;
+    // A doorbell write can wake a ring whose CP sits behind a parked GFX: fail closed (EBUSY) unless GFX is up.
+    // Default off: disallow() is the lock-free NotNeeded fast path and takes no MMIO/SMU.
+    PhxBringup::GfxoffGuard hold(owner_);
+    if (!hold.ok) return kIOReturnBusy;
     return owner_->doorbellWrite(a->scalarInput[0], a->scalarInput[1] | (a->scalarInput[2] << 32));
 }
 
