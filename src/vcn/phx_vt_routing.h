@@ -167,6 +167,22 @@ struct EncodedFrame {
     uint64_t generation = 0;  // stamped by Session; a frame from an older generation is refused
 };
 
+// A caller-owned destination for a decoded frame. When a backend can write the decoded planes
+// directly into a locked CVPixelBuffer (or any other caller buffer), Session::decodeTo passes this
+// sink instead of materialising the intermediate std::vector<uint8_t> in OutputFrame::storage.
+struct OutputSink {
+    uint8_t *luma = nullptr;
+    size_t lumaStride = 0;  // bytes
+    size_t lumaRows = 0;
+    uint8_t *chroma = nullptr;
+    size_t chromaStride = 0;  // bytes
+    size_t chromaRows = 0;
+
+    bool valid() const {
+        return luma && lumaStride > 0 && lumaRows > 0 && chroma && chromaStride > 0 && chromaRows > 0;
+    }
+};
+
 struct OutputFrame {
     uint64_t generation = 0;
     uint64_t pts = 0;
@@ -174,9 +190,25 @@ struct OutputFrame {
     bool keyframe = false;
     PixelBufferPlan plan{};
     std::vector<uint8_t> storage;
+    // True when decodeTo filled the caller's OutputSink directly and storage was intentionally
+    // left empty (no redundant full-frame allocation or copy).
+    bool direct = false;
 
-    bool valid() const { return generation != 0 && plan.valid() && storage.size() >= plan.totalSize; }
+    bool valid() const {
+        return generation != 0 && plan.valid() &&
+               (direct || storage.size() >= plan.totalSize);
+    }
 };
+
+// Copy linear source planes (pitch may differ from the plan) into a caller-owned sink. Copies the
+// full planned coded/padded frame, bounded by the source and sink row counts and byte widths. Crop
+// is carried as clean-aperture metadata, so the cropped pixels are preserved at their offsets.
+bool copyPlanesToOutputSink(const uint8_t *luma, uint32_t lumaStride, uint32_t lumaRows,
+                            const uint8_t *chroma, uint32_t chromaStride, uint32_t chromaRows,
+                            const PixelBufferPlan &plan, const OutputSink &sink);
+// Same copy, sourcing from an already-materialised OutputFrame::storage plan layout.
+bool copyStorageToOutputSink(const std::vector<uint8_t> &storage, const PixelBufferPlan &plan,
+                             const OutputSink &sink);
 
 // The real VT plug-in / VCN adapter surface. All calls are synchronous and bounded; `release` must
 // tolerate being called after a failed configure and must be safe to call twice.
@@ -185,6 +217,23 @@ public:
     virtual ~Backend() = default;
     virtual int configure(const FormatDescription &format, const PixelBufferPlan &plan) = 0;
     virtual int decode(const EncodedFrame &frame, OutputFrame &output) = 0;
+    // Direct-to-sink decode. The default implementation decodes into storage and copies once into
+    // the sink; backends that can write straight into a locked destination override it.
+    virtual int decodeTo(const EncodedFrame &frame, const OutputSink &sink, OutputFrame &output) {
+        const int rc = decode(frame, output);
+        if (rc != 0)
+            return rc;
+        if (!output.valid())
+            return -EBADMSG;
+        if (output.direct)
+            return 0;
+        if (!copyStorageToOutputSink(output.storage, output.plan, sink))
+            return -EBADMSG;
+        output.direct = true;
+        output.storage.clear();
+        output.storage.shrink_to_fit();
+        return 0;
+    }
     virtual int flush() = 0;
     virtual int release() = 0;
 };
@@ -214,6 +263,13 @@ public:
     int decode(const uint8_t *data, size_t size, uint64_t pts, bool keyframe);
     int decodeAtGeneration(uint64_t generation, const uint8_t *data, size_t size, uint64_t pts,
                            bool keyframe);
+    // Direct-to-sink variants: the backend writes the decoded frame into `sink` and the queued
+    // OutputFrame carries no intermediate storage. On branches whose backend lacks a direct
+    // implementation, the default Backend::decodeTo copies once from storage.
+    int decodeTo(const uint8_t *data, size_t size, uint64_t pts, bool keyframe,
+                 const OutputSink &sink);
+    int decodeToAtGeneration(uint64_t generation, const uint8_t *data, size_t size, uint64_t pts,
+                             bool keyframe, const OutputSink &sink);
     int seek();
     int reconfigure(const FormatDescription &format);
     bool popFrame(OutputFrame &out);
@@ -236,6 +292,8 @@ public:
 
 private:
     int routeAndStart(const FormatDescription &format);
+    int decodeInternal(uint64_t generation, const uint8_t *data, size_t size, uint64_t pts,
+                       bool keyframe, const OutputSink *sink);
     int fail(int err);
     void discardQueued();
     void shutDown(bool releaseBackend);

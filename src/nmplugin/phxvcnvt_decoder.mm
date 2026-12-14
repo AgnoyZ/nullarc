@@ -285,18 +285,6 @@ bool descriptionFromFormat(CMVideoFormatDescriptionRef fmt, FourCharCode codec,
 // Output buffers
 // ---------------------------------------------------------------------------------------------
 
-void copyPlane(const std::vector<uint8_t> &storage, size_t storageOffset, uint32_t storageStride,
-               CVPixelBufferRef pixelBuffer, size_t plane, uint32_t plannedRows) {
-    uint8_t *dst = static_cast<uint8_t *>(CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, plane));
-    const size_t dstStride = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, plane);
-    const size_t dstHeight = CVPixelBufferGetHeightOfPlane(pixelBuffer, plane);
-    if (!dst || dstStride == 0 || dstHeight == 0)
-        return;
-    const size_t rows = plannedRows < dstHeight ? plannedRows : dstHeight;
-    const size_t bytes = storageStride < dstStride ? storageStride : dstStride;
-    for (size_t y = 0; y < rows; y++)
-        memcpy(dst + y * dstStride, storage.data() + storageOffset + y * storageStride, bytes);
-}
 
 CVPixelBufferRef createPixelBufferForOutput(const vt::PixelBufferPlan &plan) {
     const uint32_t cvFormat = vt::cvPixelFormatType(plan.format);
@@ -368,10 +356,12 @@ void attachCleanAperture(CVPixelBufferRef pixelBuffer, const vt::PixelBufferPlan
 }
 
 // A buffer VT can hand to the client: the session's pool when its geometry fits, otherwise a
-// fresh buffer with the planned layout. The routing backend's own buffer is reused per decode, so
-// it cannot be emitted (VideoToolbox keeps what it is given).
-CVPixelBufferRef makeOutputBuffer(DecoderState *state, const vt::OutputFrame &output) {
-    const uint32_t cvFormat = vt::cvPixelFormatType(output.plan.format);
+// fresh buffer with the planned layout. The routing backend no longer reuses one buffer per decode:
+// the plugin acquires the destination first, decodes straight into its locked planes via
+// Session::decodeTo, then publishes the clean aperture and emits it. That removes the intermediate
+// full-frame OutputFrame::storage copy from the VT path.
+CVPixelBufferRef acquireOutputBuffer(DecoderState *state, const vt::PixelBufferPlan &plan) {
+    const uint32_t cvFormat = vt::cvPixelFormatType(plan.format);
     CVPixelBufferRef pixelBuffer = nullptr;
 
     CVPixelBufferPoolRef pool = VTDecoderSessionGetPixelBufferPool(state->vtSession);
@@ -383,24 +373,24 @@ CVPixelBufferRef makeOutputBuffer(DecoderState *state, const vt::OutputFrame &ou
             pixelBuffer = nullptr;
         if (pixelBuffer &&
             (CVPixelBufferGetPixelFormatType(pixelBuffer) != cvFormat ||
-             CVPixelBufferGetWidth(pixelBuffer) < output.plan.codedWidth ||
-             CVPixelBufferGetHeight(pixelBuffer) < output.plan.codedHeight)) {
+             CVPixelBufferGetWidth(pixelBuffer) < plan.codedWidth ||
+             CVPixelBufferGetHeight(pixelBuffer) < plan.codedHeight)) {
             CVPixelBufferRelease(pixelBuffer);
             pixelBuffer = nullptr;
         }
     }
     if (!pixelBuffer)
-        pixelBuffer = createPixelBufferForOutput(output.plan);
-    if (!pixelBuffer)
-        return nullptr;
+        pixelBuffer = createPixelBufferForOutput(plan);
+    if (pixelBuffer && getenv("PHXVCNVT_DEBUG")) {
+        fprintf(stderr, "acquire buffer %p pool=%d coded=%ux%u display=%ux%u\n", (void *)pixelBuffer,
+                fromPool, plan.codedWidth, plan.codedHeight, plan.displayWidth, plan.displayHeight);
+    }
+    return pixelBuffer;
+}
 
-    CVPixelBufferLockBaseAddress(pixelBuffer, 0);
-    copyPlane(output.storage, 0, output.plan.lumaStride, pixelBuffer, 0,
-              output.plan.alignedHeight);
-    copyPlane(output.storage, output.plan.chromaOffset, output.plan.chromaStride, pixelBuffer, 1,
-              output.plan.alignedHeight / 2u);
-    CVPixelBufferUnlockBaseAddress(pixelBuffer, 0);
-    attachCleanAperture(pixelBuffer, output.plan);
+void finishOutputBuffer(DecoderState *state, CVPixelBufferRef pixelBuffer,
+                        const vt::PixelBufferPlan &plan) {
+    attachCleanAperture(pixelBuffer, plan);
     if (getenv("PHXVCNVT_DEBUG")) {
         CFDictionaryRef aperture = (CFDictionaryRef)CVBufferCopyAttachment(
             pixelBuffer, kCVImageBufferCleanApertureKey, NULL);
@@ -421,16 +411,14 @@ CVPixelBufferRef makeOutputBuffer(DecoderState *state, const vt::OutputFrame &ou
             if (*c == '\n')
                 *c = ' ';
         fprintf(stderr,
-                "emit buffer %p pool=%d aperture=%p coded=%ux%u display=%ux%u requested=0x%08x "
+                "emit buffer %p aperture=%p coded=%ux%u display=%ux%u requested=0x%08x "
                 "compatible=%d surface=%p attrs: %s\n",
-                (void *)pixelBuffer, fromPool, (void *)aperture, output.plan.codedWidth,
-                output.plan.codedHeight, output.plan.displayWidth, output.plan.displayHeight,
-                state->requestedPixelFormat, (int)compatible,
+                (void *)pixelBuffer, (void *)aperture, plan.codedWidth, plan.codedHeight,
+                plan.displayWidth, plan.displayHeight, state->requestedPixelFormat, (int)compatible,
                 (void *)CVPixelBufferGetIOSurface(pixelBuffer), text);
         if (aperture)
             CFRelease(aperture);
     }
-    return pixelBuffer;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -699,24 +687,50 @@ OSStatus decoderDecodeFrame(VTVideoDecoderRef object, VTVideoDecoderFrame frame,
     if (bytes.empty())
         return fail(kVTVideoDecoderBadDataErr);
 
+    // Acquire and lock the destination CVPixelBuffer before decoding so real-mode backends write
+    // the VCN surface planes directly into it (zero intermediate frame allocation/copy).
+    const vt::PixelBufferPlan &plan = state->session->plan();
+    CVPixelBufferRef pixelBuffer = acquireOutputBuffer(state, plan);
+    if (!pixelBuffer)
+        return fail(kVTVideoDecoderMalfunctionErr);
+
+    if (CVPixelBufferLockBaseAddress(pixelBuffer, 0) != kCVReturnSuccess) {
+        CVPixelBufferRelease(pixelBuffer);
+        return fail(kVTVideoDecoderMalfunctionErr);
+    }
+    vt::OutputSink sink{};
+    sink.luma = static_cast<uint8_t *>(CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 0));
+    sink.lumaStride = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 0);
+    sink.lumaRows = CVPixelBufferGetHeightOfPlane(pixelBuffer, 0);
+    sink.chroma = static_cast<uint8_t *>(CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 1));
+    sink.chromaStride = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 1);
+    sink.chromaRows = CVPixelBufferGetHeightOfPlane(pixelBuffer, 1);
+    if (!sink.valid()) {
+        CVPixelBufferUnlockBaseAddress(pixelBuffer, 0);
+        CVPixelBufferRelease(pixelBuffer);
+        return fail(kVTVideoDecoderMalfunctionErr);
+    }
+
     // A backend fault (submit error, wait timeout, malformed access unit) is sticky in vt::Session;
     // report it as a malfunction and let teardown release the context.
-    const int rc = state->session->decode(bytes.data(), bytes.size(),
-                                          samplePresentationTime(sampleBuffer),
-                                          sampleIsKeyframe(sampleBuffer));
-    if (rc != 0)
+    const int rc = state->session->decodeTo(bytes.data(), bytes.size(),
+                                            samplePresentationTime(sampleBuffer),
+                                            sampleIsKeyframe(sampleBuffer), sink);
+    CVPixelBufferUnlockBaseAddress(pixelBuffer, 0);
+    if (rc != 0) {
+        CVPixelBufferRelease(pixelBuffer);
         return fail(kVTVideoDecoderMalfunctionErr);
+    }
 
     vt::OutputFrame output;
     if (!state->session->popFrame(output)) {
         // A decoder may legally produce nothing for one input; VT's contract is an explicit drop.
+        CVPixelBufferRelease(pixelBuffer);
         emitFrameLocked(state, frame, noErr, kVTDecodeInfo_FrameDropped, nullptr);
         return noErr;
     }
 
-    CVPixelBufferRef pixelBuffer = makeOutputBuffer(state, output);
-    if (!pixelBuffer)
-        return fail(kVTVideoDecoderMalfunctionErr);
+    finishOutputBuffer(state, pixelBuffer, output.plan);
     emitFrameLocked(state, frame, noErr, 0, pixelBuffer);
     CVPixelBufferRelease(pixelBuffer);
     return noErr;

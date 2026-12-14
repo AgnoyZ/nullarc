@@ -408,6 +408,55 @@ bool fillPixelBufferPattern(std::vector<uint8_t> &storage, const PixelBufferPlan
     return true;
 }
 
+namespace {
+
+bool copyLinearPlanes(const uint8_t *luma, uint32_t lumaStride, uint32_t lumaRows,
+                      const uint8_t *chroma, uint32_t chromaStride, uint32_t chromaRows,
+                      const PixelBufferPlan &plan, const OutputSink &sink) {
+    if (!plan.valid() || !sink.valid() || !luma || !chroma)
+        return false;
+    if (lumaStride == 0 || chromaStride == 0)
+        return false;
+    const uint32_t lumaCopyRows = std::min({plan.alignedHeight, lumaRows,
+                                            static_cast<uint32_t>(sink.lumaRows)});
+    const uint32_t chromaCopyRows = std::min({plan.alignedHeight / 2u, chromaRows,
+                                              static_cast<uint32_t>(sink.chromaRows)});
+    const size_t lumaBytes = std::min({static_cast<size_t>(plan.lumaStride),
+                                       static_cast<size_t>(lumaStride), sink.lumaStride});
+    const size_t chromaBytes = std::min({static_cast<size_t>(plan.chromaStride),
+                                         static_cast<size_t>(chromaStride), sink.chromaStride});
+    if (lumaBytes == 0 || chromaBytes == 0)
+        return false;
+    for (uint32_t y = 0; y < lumaCopyRows; ++y) {
+        memcpy(sink.luma + static_cast<size_t>(y) * sink.lumaStride,
+               luma + static_cast<size_t>(y) * lumaStride, lumaBytes);
+    }
+    for (uint32_t y = 0; y < chromaCopyRows; ++y) {
+        memcpy(sink.chroma + static_cast<size_t>(y) * sink.chromaStride,
+               chroma + static_cast<size_t>(y) * chromaStride, chromaBytes);
+    }
+    return true;
+}
+
+} // namespace
+
+bool copyPlanesToOutputSink(const uint8_t *luma, uint32_t lumaStride, uint32_t lumaRows,
+                            const uint8_t *chroma, uint32_t chromaStride, uint32_t chromaRows,
+                            const PixelBufferPlan &plan, const OutputSink &sink) {
+    return copyLinearPlanes(luma, lumaStride, lumaRows, chroma, chromaStride, chromaRows, plan,
+                            sink);
+}
+
+bool copyStorageToOutputSink(const std::vector<uint8_t> &storage, const PixelBufferPlan &plan,
+                             const OutputSink &sink) {
+    if (!plan.valid() || !sink.valid() || storage.size() < plan.totalSize)
+        return false;
+    const uint8_t *luma = storage.data();
+    const uint8_t *chroma = storage.data() + plan.chromaOffset;
+    return copyLinearPlanes(luma, plan.lumaStride, plan.alignedHeight, chroma, plan.chromaStride,
+                            plan.alignedHeight / 2u, plan, sink);
+}
+
 Session::Session(const Registry &registry, uint32_t maxQueuedFrames)
     : registry_(registry), maxQueuedFrames_(maxQueuedFrames == 0 ? 1u : maxQueuedFrames) {}
 
@@ -482,6 +531,23 @@ int Session::decode(const uint8_t *data, size_t size, uint64_t pts, bool keyfram
 
 int Session::decodeAtGeneration(uint64_t generation, const uint8_t *data, size_t size, uint64_t pts,
                                 bool keyframe) {
+    return decodeInternal(generation, data, size, pts, keyframe, nullptr);
+}
+
+int Session::decodeTo(const uint8_t *data, size_t size, uint64_t pts, bool keyframe,
+                      const OutputSink &sink) {
+    return decodeToAtGeneration(generation_, data, size, pts, keyframe, sink);
+}
+
+int Session::decodeToAtGeneration(uint64_t generation, const uint8_t *data, size_t size,
+                                  uint64_t pts, bool keyframe, const OutputSink &sink) {
+    if (!sink.valid())
+        return -EINVAL;
+    return decodeInternal(generation, data, size, pts, keyframe, &sink);
+}
+
+int Session::decodeInternal(uint64_t generation, const uint8_t *data, size_t size, uint64_t pts,
+                            bool keyframe, const OutputSink *sink) {
     if (state_ != SessionState::Ready || !backend_) {
         fault_ = -EINVAL;
         return -EINVAL;
@@ -503,7 +569,8 @@ int Session::decodeAtGeneration(uint64_t generation, const uint8_t *data, size_t
     input.generation = generation;
 
     OutputFrame output{};
-    const int rc = backend_->decode(input, output);
+    const int rc = sink ? backend_->decodeTo(input, *sink, output)
+                        : backend_->decode(input, output);
     if (rc != 0)
         return fail(rc);
     ++submittedFrames_;

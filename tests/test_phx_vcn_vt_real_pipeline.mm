@@ -885,8 +885,119 @@ void testNoResourcesIsCleanVtError() {
 
 } // namespace
 
+// Commit 1 regression: the VT direct-sink path decodes straight from the VCN surface into the
+// caller's destination planes with zero intermediate OutputFrame::storage allocation, and the
+// copied pixels are bit-identical to the legacy storage-backed decode path.
+void testDirectSinkZeroIntermediateAllocation() {
+    const std::vector<uint8_t> sps = makeSpsNal(20, 15, 2);  // 320x240
+    const std::vector<uint8_t> pps = makePpsNal();
+    std::vector<uint8_t> au;
+    appendAvcc4(au, sps);
+    appendAvcc4(au, pps);
+    appendAvcc4(au, makeIdrSlice(0x99));
+
+    vt::FormatDescription format{};
+    format.codec = vt::Codec::Avc1;
+    format.profile = vt::Profile::AvcHigh;
+    format.codedWidth = 320;
+    format.codedHeight = 240;
+    format.displayWidth = 320;
+    format.displayHeight = 240;
+    format.bitDepth = 8;
+    format.chromaFormat = 1;
+    format.nalLengthSize = 4;
+    format.maxRefFrames = 2;
+    assert(format.valid());
+
+    std::vector<uint8_t> legacyLuma, legacyChroma;
+    {
+        FakeKernel kernel;
+        kernel.paintOnSubmit = true;
+        kernel.paintByte = kPaint;
+        FakeKernelOpener opener(kernel);
+        vt::Registry registry;
+        vt::CvPixelBufferBackend *backend = nullptr;
+        vt::BackendFactory factory = [&]() -> std::unique_ptr<vt::Backend> {
+            auto created = std::make_unique<vt::CvPixelBufferBackend>(opener);
+            backend = created.get();
+            return created;
+        };
+        assert(vt::addVcnDecoderSet(registry, factory));
+        vt::Session session(registry);
+        assert(session.create(format) == 0);
+        assert(session.decode(au.data(), au.size(), 42, true) == 0);
+        vt::OutputFrame out;
+        assert(session.popFrame(out));
+        assert(out.valid() && !out.direct);
+        assert(backend->intermediateFrameAllocations() == 1);
+        assert(backend->intermediateFrameBytes() == out.plan.totalSize);
+        const size_t lumaRows = out.plan.alignedHeight;
+        const size_t chromaRows = out.plan.alignedHeight / 2u;
+        legacyLuma.assign(out.storage.begin(), out.storage.begin() + lumaRows * out.plan.lumaStride);
+        legacyChroma.assign(out.storage.begin() + out.plan.chromaOffset,
+                            out.storage.begin() + out.plan.chromaOffset +
+                                chromaRows * out.plan.chromaStride);
+        assert(session.close() == 0);
+        freeKernel(kernel);
+    }
+
+    {
+        FakeKernel kernel;
+        kernel.paintOnSubmit = true;
+        kernel.paintByte = kPaint;
+        FakeKernelOpener opener(kernel);
+        vt::Registry registry;
+        vt::CvPixelBufferBackend *backend = nullptr;
+        vt::BackendFactory factory = [&]() -> std::unique_ptr<vt::Backend> {
+            auto created = std::make_unique<vt::CvPixelBufferBackend>(opener);
+            backend = created.get();
+            return created;
+        };
+        assert(vt::addVcnDecoderSet(registry, factory));
+        vt::Session session(registry);
+        assert(session.create(format) == 0);
+        const vt::PixelBufferPlan &plan = session.plan();
+
+        // A destination with a wider row pitch than the plan, like a padded CVPixelBuffer plane.
+        const size_t sinkStride = plan.lumaStride + 256u;
+        std::vector<uint8_t> sinkLuma(sinkStride * plan.alignedHeight, 0x11);
+        std::vector<uint8_t> sinkChroma(sinkStride * (plan.alignedHeight / 2u), 0x11);
+        vt::OutputSink sink{};
+        sink.luma = sinkLuma.data();
+        sink.lumaStride = sinkStride;
+        sink.lumaRows = plan.alignedHeight;
+        sink.chroma = sinkChroma.data();
+        sink.chromaStride = sinkStride;
+        sink.chromaRows = plan.alignedHeight / 2u;
+        assert(session.decodeTo(au.data(), au.size(), 42, true, sink) == 0);
+
+        vt::OutputFrame out;
+        assert(session.popFrame(out));
+        assert(out.valid() && out.direct);
+        assert(out.storage.empty());  // no intermediate frame buffer
+        assert(backend->intermediateFrameAllocations() == 0);
+        assert(backend->intermediateFrameBytes() == 0);
+
+        for (uint32_t y = 0; y < plan.alignedHeight; y++) {
+            assert(memcmp(sinkLuma.data() + y * sinkStride,
+                          legacyLuma.data() + y * plan.lumaStride, plan.lumaStride) == 0);
+            for (size_t x = plan.lumaStride; x < sinkStride; x++)
+                assert(sinkLuma[y * sinkStride + x] == 0x11);
+            assert(sinkLuma[y * sinkStride] == kPaint);
+        }
+        for (uint32_t y = 0; y < plan.alignedHeight / 2u; y++) {
+            assert(memcmp(sinkChroma.data() + y * sinkStride,
+                          legacyChroma.data() + y * plan.chromaStride, plan.chromaStride) == 0);
+            assert(sinkChroma[y * sinkStride] == kPaint);
+        }
+        assert(session.close() == 0);
+        freeKernel(kernel);
+    }
+}
+
 int main() {
     testRealPipeline();
+    testDirectSinkZeroIntermediateAllocation();
     testMultiGopH264Pipeline();
     testHevcRealPipeline(false);
     testHevcRealPipeline(true);
