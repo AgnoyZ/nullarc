@@ -931,20 +931,52 @@ class PhxAMDFB : public IOFramebuffer {
         return fCurHwEnabled;
     }
 
-    // Republish the read-only cursor diagnostics. Cold paths only (a new image, a gate toggle):
-    // the move hot path records the register values, but never allocates an IORegistry property.
-    void publishCursorDiag() {
-        if (!fCurDiagValid) return;
-        const phx::dcncur::CursorImageStats &s = fCurDiagStats;
+    // A locked snapshot of the cursor diagnostics. The flip thread (zcFlipTo ->
+    // curProgramActiveInLock) and setCursorImage() both mutate the live fields under fZcLock, while
+    // publishCursorDiag() runs after the lock is released because setProperty() may allocate. Pass
+    // a copy so the publication can never race a writer or tear the 64-bit VA / mix a new image
+    // with old register values.
+    struct CursorDiagSnapshot {
+        bool valid = false;
+        uint32_t width = 0, height = 0, pitch = 0;
+        phx::dcncur::CursorImageStats stats{};
+        uint32_t slot = 0, buf = 0;
+        uint64_t va = 0;
+        uint32_t priorCnvc = 0, wroteCnvc = 0, wroteHubp = 0;
+    };
+
+    // Caller must hold fZcLock.
+    CursorDiagSnapshot snapshotCursorDiagLocked() const {
+        CursorDiagSnapshot snap;
+        snap.valid = fCurDiagValid;
+        snap.width = fCurWidth;
+        snap.height = fCurHeight;
+        snap.pitch = fCurDiagPitch;
+        snap.stats = fCurDiagStats;
+        snap.slot = fCurDiagSlot;
+        snap.buf = fCurDiagBuf;
+        snap.va = fCurDiagVa;
+        snap.priorCnvc = fCurDiagPriorCnvc;
+        snap.wroteCnvc = fCurDiagWroteCnvc;
+        snap.wroteHubp = fCurDiagWroteHubp;
+        return snap;
+    }
+
+    // Republish the read-only cursor diagnostics from a locked snapshot. Cold paths only (a new
+    // image, a gate toggle): the move hot path records the register values, but never allocates an
+    // IORegistry property. Never reads the live members, so it is safe after the lock is dropped.
+    void publishCursorDiag(const CursorDiagSnapshot &snap) {
+        if (!snap.valid) return;
+        const phx::dcncur::CursorImageStats &s = snap.stats;
         char diag[256];
         snprintf(diag, sizeof diag,
                  "w=%u h=%u pitch=%u c0=0x%08x mid=0x%08x last=0x%08x nz=%u a0=%u a255=%u "
                  "amid=%u white=%u slot=%u buf=%u va=0x%llx priorCnvc=0x%08x wroteCnvc=0x%08x "
                  "wroteHubp=0x%08x",
-                 fCurWidth, fCurHeight, fCurDiagPitch, s.first, s.center, s.last, s.nonZero,
+                 snap.width, snap.height, snap.pitch, s.first, s.center, s.last, s.nonZero,
                  s.alphaZero, s.alphaOpaque, s.alphaPartial, s.opaqueWhite,
-                 fCurDiagSlot, fCurDiagBuf, static_cast<unsigned long long>(fCurDiagVa),
-                 fCurDiagPriorCnvc, fCurDiagWroteCnvc, fCurDiagWroteHubp);
+                 snap.slot, snap.buf, static_cast<unsigned long long>(snap.va),
+                 snap.priorCnvc, snap.wroteCnvc, snap.wroteHubp);
         setProperty("PhxFBHwCurDiag", diag);
     }
 
@@ -2973,14 +3005,16 @@ public:
     // image/state update arms it. The caller has already stored the new gate value.
     void hwCursorGateSet(bool enable) {
         if (!fZcLock) return;
+        CursorDiagSnapshot snap;
         IOLockLock(fZcLock);
         switch (phx::dcncur::cursorToggleAction(enable, cursorEligibility(enable))) {
         case phx::dcncur::CursorAction::kProgram: curProgramLocked(); break;
         case phx::dcncur::CursorAction::kDisable: curDisableLocked(); break;
         case phx::dcncur::CursorAction::kNone: break;
         }
+        snap = snapshotCursorDiagLocked();
         IOLockUnlock(fZcLock);
-        publishCursorDiag();
+        publishCursorDiag(snap);
     }
     IOReturn enableController() override { return kIOReturnSuccess; }
     bool isConsoleDevice() override { return !fBeside; }
@@ -3857,8 +3891,9 @@ public:
         CursorEligibility eligible = cursorEligibility(gate);
         if (cursorUpdateAction(eligible) != CursorAction::kProgram) {
             curDisableLocked();
+            const CursorDiagSnapshot snap = snapshotCursorDiagLocked();
             IOLockUnlock(fZcLock);
-            publishCursorDiag();
+            publishCursorDiag(snap);
             return kIOReturnUnsupported;
         }
         const bool ok = curProgramLocked();
@@ -3866,8 +3901,9 @@ public:
             fCurHasImage = false;
             curDisableLocked();
         }
+        const CursorDiagSnapshot snap = snapshotCursorDiagLocked();
         IOLockUnlock(fZcLock);
-        publishCursorDiag();
+        publishCursorDiag(snap);
         if (!ok) return kIOReturnUnsupported;
         OSAddAtomic64(1, &gCurImages);
         return kIOReturnSuccess;
