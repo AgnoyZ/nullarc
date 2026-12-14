@@ -1,5 +1,6 @@
 static NVMTLCommandBuffer *makeBuffer(BOOL surface) {
     NVMTLCommandBuffer *cb = [NVMTLCommandBuffer new];
+    nvmtl_cb_state_init(&cb->_fault);
     NVMTLTexture *t = [NVMTLTexture new]; t->_surf = surface ? (void *)1 : NULL;
     NVMTLSubmissionPart *part = [NVMTLSubmissionPart new]; part->surfaces = [NSSet setWithObject:t];
     cb->_parts = [NSMutableArray arrayWithObjects:[NSNull null], part, nil];

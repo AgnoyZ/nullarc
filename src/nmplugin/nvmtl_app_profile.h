@@ -18,15 +18,26 @@
  * whether the AIR->LLVM-IR reader runs the loop-unroll pipeline and it also
  * marks the translator cache tag.  The other switches change runtime and
  * pipeline state, which Mesa keys itself.  A profile therefore exposes only
- * unroll; compile-affecting options are added here only with that kind of
- * evidence, and every field added to nvmtl_compile_options must also be part
- * of the canonical string in nvmtl_profile_tag() so it can never be omitted
- * from a cache key.
+ * unroll as a compile-affecting option; compile-affecting options are added
+ * here only with that kind of evidence, and every field added to
+ * nvmtl_compile_options must also be part of the canonical string in
+ * nvmtl_profile_tag() so it can never be omitted from a cache key.
+ *
+ * Runtime sync options (surface_commit_wait, schedule_after_surface_writes,
+ * ws_wait_internal and surface_commit_wait_ms) live in the separate
+ * nvmtl_runtime_options struct and are deliberately NOT part of
+ * nvmtl_profile_tag(): they never change generated SPIR-V or shader binaries,
+ * so a profile that sets only runtime options produces the same empty cache
+ * tag and the exact Item #32 cache file names as an unprofiled process.
  *
  * Config format (root-owned, see NVMTL_APP_PROFILES / app-profiles.conf):
  *
  *     # comment
- *     profile <name> [unroll=0|1]...
+ *     profile <name> [unroll=0|1]
+ *                    [surface_commit_wait=0|1|inherit]
+ *                    [schedule_after_surface_writes=0|1|inherit]
+ *                    [ws_wait_internal=0|1|inherit]
+ *                    [surface_commit_wait_ms=1..2000|inherit]...
  *     app <executable-or-*> <profile-name>
  *     deny <executable-or-*>
  *
@@ -35,7 +46,14 @@
  * matches no line (or a deny line) keeps the default compile options and the
  * unchanged Item #32 cache namespace, so unprofiled apps never lose their
  * existing cache.  A matched profile gets an extra cache-name component
- * derived from the profile name and its effective compile options.
+ * derived from the profile name and its effective compile options -- unless
+ * the profile sets only runtime options, in which case the tag stays empty.
+ *
+ * Runtime-option precedence: an explicit profile value (0 or 1) wins over the
+ * global nvrm610.conf / environment default for that process; inherit (-1)
+ * leaves the flag on today's exact environment behavior.  The
+ * NVMTL_NO_SURFACE_COMMIT_WAIT kill switch and the WindowServer exclusion are
+ * unconditional.  See nvmtl_runtime_flag_resolve().
  *
  * Invariant that keeps the Item #32 contract: for the default profile the
  * tag is empty and every file name is byte-for-byte the one Item #32 writes.
@@ -66,24 +84,51 @@
 #define NVMTL_APP_PROFILE_MAX_PROFILES 16
 #define NVMTL_APP_PROFILE_MAX_RULES    32
 
+#define NVMTL_RUNTIME_INHERIT          (-1)
+#define NVMTL_SURFACE_COMMIT_WAIT_MS_DEFAULT 250
+#define NVMTL_SURFACE_COMMIT_WAIT_MS_MIN     1
+#define NVMTL_SURFACE_COMMIT_WAIT_MS_MAX     2000
+
 /* Only fields with evidence that they change generated shader code belong
  * here.  See the file comment. */
 typedef struct nvmtl_compile_options {
     int unroll;                 /* NVMTL_NO_AIR_UNROLL absent => 1 */
 } nvmtl_compile_options;
 
+/* Runtime-only sync options.  They never alter generated shader code and are
+ * never hashed into nvmtl_profile_tag().  Each tristate is -1 = inherit
+ * (today's environment/nvrm610.conf behavior), 0 = off, 1 = on. */
+typedef struct nvmtl_runtime_options {
+    int surface_commit_wait;          /* NVMTL_SURFACE_COMMIT_WAIT */
+    int schedule_after_surface_writes;/* NVMTL_SCHEDULE_AFTER_SURFACE_WRITES */
+    int ws_wait_internal;             /* NVMTL_WS_WAIT_INTERNAL */
+    int surface_commit_wait_ms;       /* NVMTL_SURFACE_COMMIT_WAIT_MS, or inherit */
+} nvmtl_runtime_options;
+
 typedef struct nvmtl_app_profile {
     int matched;                /* a profile line selected this process */
     int denied;                 /* a deny line matched before any app line */
+    int runtime_only;           /* matched with only runtime options: empty tag */
     char name[NVMTL_APP_PROFILE_NAME_MAX];
     nvmtl_compile_options options;
+    nvmtl_runtime_options runtime;
 } nvmtl_app_profile;
+
+static inline void nvmtl_runtime_default(nvmtl_runtime_options *r)
+{
+    if (!r) return;
+    r->surface_commit_wait = NVMTL_RUNTIME_INHERIT;
+    r->schedule_after_surface_writes = NVMTL_RUNTIME_INHERIT;
+    r->ws_wait_internal = NVMTL_RUNTIME_INHERIT;
+    r->surface_commit_wait_ms = NVMTL_RUNTIME_INHERIT;
+}
 
 static inline void nvmtl_profile_default(nvmtl_app_profile *p)
 {
     if (!p) return;
     memset(p, 0, sizeof *p);
     p->options.unroll = 1;
+    nvmtl_runtime_default(&p->runtime);
 }
 
 /* The executable name, not a path.  getprogname() already returns the base
@@ -127,6 +172,39 @@ static inline int nvmtl_profile_parse_bool(const char *v, int *out)
     return -1;
 }
 
+static inline int nvmtl_profile_parse_tristate(const char *v, int *out)
+{
+    if (!v || !out) return -1;
+    if (!strcmp(v, "inherit") || !strcmp(v, "unset") || !strcmp(v, "default") || !strcmp(v, "-1")) {
+        *out = NVMTL_RUNTIME_INHERIT;
+        return 0;
+    }
+    return nvmtl_profile_parse_bool(v, out);
+}
+
+/* Decimal 1..2000 ms.  Out-of-range decimal values are clamped to the safe
+ * bound (0 -> 1, >2000 -> 2000); non-numeric, signed or empty values are a
+ * malformed file.  "inherit"/"unset"/"default"/"-1" resets to inherit. */
+static inline int nvmtl_profile_parse_ms(const char *v, int *out)
+{
+    if (!v || !out) return -1;
+    if (!strcmp(v, "inherit") || !strcmp(v, "unset") || !strcmp(v, "default") || !strcmp(v, "-1")) {
+        *out = NVMTL_RUNTIME_INHERIT;
+        return 0;
+    }
+    if (!*v) return -1;
+    unsigned long n = 0;
+    for (const char *p = v; *p; p++) {
+        if (*p < '0' || *p > '9') return -1;
+        if (n <= NVMTL_SURFACE_COMMIT_WAIT_MS_MAX)
+            n = n * 10 + (unsigned long)(*p - '0');
+        if (n > NVMTL_SURFACE_COMMIT_WAIT_MS_MAX) n = NVMTL_SURFACE_COMMIT_WAIT_MS_MAX;
+    }
+    if (n < NVMTL_SURFACE_COMMIT_WAIT_MS_MIN) n = NVMTL_SURFACE_COMMIT_WAIT_MS_MIN;
+    *out = (int)n;
+    return 0;
+}
+
 /* Parse the profile file text for one process identity.  Returns 0 on a well
  * formed file (whether or not anything matched), -1 on a malformed file.  The
  * caller falls back to the default profile on -1.  No allocation and no I/O:
@@ -134,7 +212,7 @@ static inline int nvmtl_profile_parse_bool(const char *v, int *out)
 static inline int nvmtl_profile_parse(const char *text, size_t len,
                                       const char *identity, nvmtl_app_profile *out)
 {
-    struct prof { char name[NVMTL_APP_PROFILE_NAME_MAX]; nvmtl_compile_options o; };
+    struct prof { char name[NVMTL_APP_PROFILE_NAME_MAX]; nvmtl_compile_options o; nvmtl_runtime_options r; int has_compile, has_runtime; };
     struct rule { char app[NVMTL_APP_PROFILE_NAME_MAX]; char prof[NVMTL_APP_PROFILE_NAME_MAX]; int deny; };
     static const struct prof empty_prof;
     static const struct rule empty_rule;
@@ -181,12 +259,28 @@ static inline int nvmtl_profile_parse(const char *text, size_t len,
             profs[nprof].name[0] = 0;
             strncat(profs[nprof].name, tok[1], sizeof profs[nprof].name - 1);
             profs[nprof].o.unroll = 1;
+            nvmtl_runtime_default(&profs[nprof].r);
+            profs[nprof].has_compile = 0;
+            profs[nprof].has_runtime = 0;
             for (int i = 2; i < nt; i++) {
                 char *eq = strchr(tok[i], '=');
                 if (!eq) return -1;                     /* unknown bare option */
                 *eq = 0;
                 if (!strcmp(tok[i], "unroll")) {
                     if (nvmtl_profile_parse_bool(eq + 1, &profs[nprof].o.unroll) != 0) return -1;
+                    profs[nprof].has_compile = 1;
+                } else if (!strcmp(tok[i], "surface_commit_wait")) {
+                    if (nvmtl_profile_parse_tristate(eq + 1, &profs[nprof].r.surface_commit_wait) != 0) return -1;
+                    profs[nprof].has_runtime = 1;
+                } else if (!strcmp(tok[i], "schedule_after_surface_writes")) {
+                    if (nvmtl_profile_parse_tristate(eq + 1, &profs[nprof].r.schedule_after_surface_writes) != 0) return -1;
+                    profs[nprof].has_runtime = 1;
+                } else if (!strcmp(tok[i], "ws_wait_internal")) {
+                    if (nvmtl_profile_parse_tristate(eq + 1, &profs[nprof].r.ws_wait_internal) != 0) return -1;
+                    profs[nprof].has_runtime = 1;
+                } else if (!strcmp(tok[i], "surface_commit_wait_ms")) {
+                    if (nvmtl_profile_parse_ms(eq + 1, &profs[nprof].r.surface_commit_wait_ms) != 0) return -1;
+                    profs[nprof].has_runtime = 1;
                 } else {
                     return -1;                          /* unknown option: refuse, never ignore */
                 }
@@ -230,6 +324,8 @@ static inline int nvmtl_profile_parse(const char *text, size_t len,
             if (strcmp(profs[p].name, rules[r].prof)) continue;
             out->matched = 1;
             out->options = profs[p].o;
+            out->runtime = profs[p].r;
+            out->runtime_only = (!profs[p].has_compile && profs[p].has_runtime) ? 1 : 0;
             strncat(out->name, profs[p].name, sizeof out->name - 1);
             return 0;
         }
@@ -242,12 +338,14 @@ static inline int nvmtl_profile_parse(const char *text, size_t len,
  * The profile name and EVERY compile-affecting option are hashed together
  * with the schema, so two profiles that compile differently can never share a
  * cache entry, and changing a profile's options makes its old entries
- * unreachable. */
+ * unreachable.  A profile that sets ONLY runtime sync options has
+ * runtime_only set and keeps the empty tag (identical to the default
+ * profile), so runtime configuration never causes shader cache churn. */
 static inline void nvmtl_profile_tag(const nvmtl_app_profile *p, char *out, size_t cap)
 {
     if (!out || !cap) return;
     out[0] = 0;
-    if (!p || !p->matched) return;
+    if (!p || !p->matched || p->runtime_only) return;
     char canon[192];
     int n = snprintf(canon, sizeof canon, "%s|%s|unroll=%d",
                      NVMTL_APP_PROFILE_SCHEMA, p->name, p->options.unroll ? 1 : 0);
@@ -329,5 +427,43 @@ static inline int nvmtl_profile_spv_keep(const char *name, const char *xlate)
                                sizeof NVMTL_APP_PROFILE_TAG_PREFIX - 1) != 0) return 0;
     return 1;
 }
+
+/* Runtime sync option precedence, evaluated once per process by the driver.
+ * An explicit profile value (0 or 1) overrides the global nvrm610.conf /
+ * environment default for that process.  inherit (-1) leaves the legacy
+ * environment behavior untouched.  For surface_commit_wait the kill switch
+ * (NVMTL_NO_SURFACE_COMMIT_WAIT) and the WindowServer exclusion remain
+ * unconditional regardless of the profile. */
+static inline int nvmtl_runtime_flag_resolve(int profile_value, int legacy_value)
+{
+    if (profile_value == 0 || profile_value == 1) return profile_value;
+    return legacy_value ? 1 : 0;
+}
+
+static inline int nvmtl_surface_commit_wait_effective(int profile_value, int legacy_on,
+                                                      int kill_switch, int is_window_server)
+{
+    const int on = nvmtl_runtime_flag_resolve(profile_value, legacy_on);
+    return on && !kill_switch && !is_window_server;
+}
+
+static inline int nvmtl_runtime_wait_ms_resolve(int profile_ms, int env_valid, unsigned env_ms)
+{
+    if (profile_ms >= NVMTL_SURFACE_COMMIT_WAIT_MS_MIN &&
+        profile_ms <= NVMTL_SURFACE_COMMIT_WAIT_MS_MAX) return profile_ms;
+    if (env_valid && env_ms >= NVMTL_SURFACE_COMMIT_WAIT_MS_MIN &&
+        env_ms <= NVMTL_SURFACE_COMMIT_WAIT_MS_MAX) return (int)env_ms;
+    return NVMTL_SURFACE_COMMIT_WAIT_MS_DEFAULT;
+}
+
+/* Driver-side accessor (implemented in NVMTLLibraryLoad.m, same translation
+ * unit); returns the cached per-process profile.  It stays static so the
+ * plugin's export table is unchanged.  Header-only tests never call it. */
+#if defined(__GNUC__) || defined(__clang__)
+#define NVMTL_APP_PROFILE_UNUSED __attribute__((unused))
+#else
+#define NVMTL_APP_PROFILE_UNUSED
+#endif
+static const nvmtl_app_profile *nvmtl_app_profile_this_process(void) NVMTL_APP_PROFILE_UNUSED;
 
 #endif /* NVMTL_APP_PROFILE_H */

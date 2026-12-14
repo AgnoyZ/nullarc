@@ -259,6 +259,154 @@ static void test_bool_spellings(void)
     CHECK(p.matched == 1 && p.options.unroll == 1);
 }
 
+static void test_runtime_options_parse(void)
+{
+    static const char cfg[] =
+        "profile sync surface_commit_wait=1 schedule_after_surface_writes=on "
+        "ws_wait_internal=0 surface_commit_wait_ms=120\n"
+        "profile inherit surface_commit_wait=inherit\n"
+        "profile clamped surface_commit_wait=0 schedule_after_surface_writes=off "
+        "ws_wait_internal=1 surface_commit_wait_ms=999999\n"
+        "app SyncApp sync\n"
+        "app InheritApp inherit\n"
+        "app ClampedApp clamped\n";
+
+    nvmtl_app_profile p;
+    CHECK(nvmtl_profile_parse(cfg, strlen(cfg), "SyncApp", &p) == 0);
+    CHECK(p.matched == 1);
+    CHECK(p.options.unroll == 1);
+    CHECK(p.runtime.surface_commit_wait == 1);
+    CHECK(p.runtime.schedule_after_surface_writes == 1);
+    CHECK(p.runtime.ws_wait_internal == 0);
+    CHECK(p.runtime.surface_commit_wait_ms == 120);
+
+    CHECK(nvmtl_profile_parse(cfg, strlen(cfg), "InheritApp", &p) == 0);
+    CHECK(p.matched == 1);
+    CHECK(p.runtime.surface_commit_wait == NVMTL_RUNTIME_INHERIT);
+    CHECK(p.runtime.schedule_after_surface_writes == NVMTL_RUNTIME_INHERIT);
+    CHECK(p.runtime.ws_wait_internal == NVMTL_RUNTIME_INHERIT);
+    CHECK(p.runtime.surface_commit_wait_ms == NVMTL_RUNTIME_INHERIT);
+
+    CHECK(nvmtl_profile_parse(cfg, strlen(cfg), "ClampedApp", &p) == 0);
+    CHECK(p.matched == 1);
+    CHECK(p.runtime.surface_commit_wait == 0);
+    CHECK(p.runtime.schedule_after_surface_writes == 0);
+    CHECK(p.runtime.ws_wait_internal == 1);
+    CHECK(p.runtime.surface_commit_wait_ms == NVMTL_SURFACE_COMMIT_WAIT_MS_MAX);
+
+    /* Runtime option malformed values are refused, never silently ignored. */
+    static const char *bad[] = {
+        "profile x surface_commit_wait=maybe\n",
+        "profile x schedule_after_surface_writes=2\n",
+        "profile x ws_wait_internal=yes-please\n",
+        "profile x surface_commit_wait_ms=abc\n",
+        "profile x surface_commit_wait_ms=-5\n",
+        "profile x surface_commit_wait_ms=+5\n",
+        "profile x surface_commit_wait_ms=\n",
+        "profile x runtime_only_option=1\n",
+    };
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++)
+        CHECK(nvmtl_profile_parse(bad[i], strlen(bad[i]), "App", &p) == -1);
+
+    /* Out-of-range decimal budgets clamp to the safe 1..2000 window. */
+    static const char low[] = "profile x surface_commit_wait_ms=0\napp A x\n";
+    CHECK(nvmtl_profile_parse(low, strlen(low), "A", &p) == 0);
+    CHECK(p.runtime.surface_commit_wait_ms == NVMTL_SURFACE_COMMIT_WAIT_MS_MIN);
+}
+
+static void test_runtime_only_profile_keeps_cache_tag(void)
+{
+    static const char cfg[] =
+        "profile sync surface_commit_wait=1 schedule_after_surface_writes=1 "
+        "ws_wait_internal=1 surface_commit_wait_ms=80\n"
+        "app CameraApp sync\n";
+
+    nvmtl_app_profile runtimeOnly, unprofiled;
+    CHECK(nvmtl_profile_parse(cfg, strlen(cfg), "CameraApp", &runtimeOnly) == 0);
+    CHECK(runtimeOnly.matched == 1 && runtimeOnly.runtime_only == 1);
+    CHECK(nvmtl_profile_parse(cfg, strlen(cfg), "OtherApp", &unprofiled) == 0);
+    CHECK(unprofiled.matched == 0);
+
+    char tr[NVMTL_APP_PROFILE_TAG_MAX], tu[NVMTL_APP_PROFILE_TAG_MAX];
+    nvmtl_profile_tag(&runtimeOnly, tr, sizeof tr);
+    nvmtl_profile_tag(&unprofiled, tu, sizeof tu);
+    CHECK(tr[0] == 0 && tu[0] == 0);
+
+    /* Runtime-only profile yields the exact default/Item #32 cache file names. */
+    char lr[256], lu[256], ar[256], au[256];
+    CHECK(nvmtl_profile_spv_leaf(lr, sizeof lr, "0011", "vertex", "sha256-aa", tr) == 0);
+    CHECK(nvmtl_profile_spv_leaf(lu, sizeof lu, "0011", "vertex", "sha256-aa", tu) == 0);
+    CHECK(strcmp(lr, lu) == 0);
+    CHECK(!strcmp(lr, "0011.vertex.sha256-aa.c3.spv"));
+    CHECK(nvmtl_profile_air_leaf(ar, sizeof ar, "0011", runtimeOnly.options.unroll, "a1", tr) == 0);
+    CHECK(nvmtl_profile_air_leaf(au, sizeof au, "0011", unprofiled.options.unroll, "a1", tu) == 0);
+    CHECK(strcmp(ar, au) == 0);
+
+    /* Runtime options also cannot perturb a compile-affecting profile's tag:
+     * adding runtime knobs keeps the same cache key as the same compile profile. */
+    static const char compileOnly[] =
+        "profile tuned unroll=0\n"
+        "app A tuned\n";
+    static const char compileAndRuntime[] =
+        "profile tuned unroll=0 surface_commit_wait=1 ws_wait_internal=1\n"
+        "app A tuned\n";
+    nvmtl_app_profile a, b;
+    CHECK(nvmtl_profile_parse(compileOnly, strlen(compileOnly), "A", &a) == 0);
+    CHECK(nvmtl_profile_parse(compileAndRuntime, strlen(compileAndRuntime), "A", &b) == 0);
+    CHECK(a.runtime_only == 0 && b.runtime_only == 0);
+    char ta[NVMTL_APP_PROFILE_TAG_MAX], tb[NVMTL_APP_PROFILE_TAG_MAX];
+    nvmtl_profile_tag(&a, ta, sizeof ta);
+    nvmtl_profile_tag(&b, tb, sizeof tb);
+    CHECK(ta[0] != 0);
+    CHECK(strcmp(ta, tb) == 0);
+}
+
+static void test_runtime_precedence_matrix(void)
+{
+    /* Explicit profile value wins over env/global default in both directions. */
+    for (int profile = -1; profile <= 1; profile++) {
+        for (int env = 0; env <= 1; env++) {
+            const int expected = (profile == -1) ? env : profile;
+            CHECK(nvmtl_runtime_flag_resolve(profile, env) == expected);
+        }
+    }
+    CHECK(nvmtl_runtime_flag_resolve(NVMTL_RUNTIME_INHERIT, 0) == 0);
+    CHECK(nvmtl_runtime_flag_resolve(NVMTL_RUNTIME_INHERIT, 1) == 1);
+
+    /* Surface-commit wait keeps the absolute kill switch and WindowServer exclusion. */
+    for (int profile = -1; profile <= 1; profile++) {
+        for (int env = 0; env <= 1; env++) {
+            const int legacy = (profile == -1) ? env : profile;
+            CHECK(nvmtl_surface_commit_wait_effective(profile, env, 0, 0) == legacy);
+            CHECK(nvmtl_surface_commit_wait_effective(profile, env, 1, 0) == 0);
+            CHECK(nvmtl_surface_commit_wait_effective(profile, env, 0, 1) == 0);
+        }
+    }
+    CHECK(nvmtl_surface_commit_wait_effective(1, 0, 0, 0) == 1);
+    CHECK(nvmtl_surface_commit_wait_effective(0, 1, 0, 0) == 0);
+
+    /* Budget precedence: valid profile > valid env > default 250; invalid env keeps default. */
+    CHECK(nvmtl_runtime_wait_ms_resolve(NVMTL_RUNTIME_INHERIT, 0, 0) == 250);
+    CHECK(nvmtl_runtime_wait_ms_resolve(NVMTL_RUNTIME_INHERIT, 1, 120) == 120);
+    CHECK(nvmtl_runtime_wait_ms_resolve(75, 1, 120) == 75);
+    CHECK(nvmtl_runtime_wait_ms_resolve(NVMTL_RUNTIME_INHERIT, 0, 120) == 250);
+    CHECK(nvmtl_runtime_wait_ms_resolve(NVMTL_RUNTIME_INHERIT, 1, 0) == 250);
+    CHECK(nvmtl_runtime_wait_ms_resolve(NVMTL_RUNTIME_INHERIT, 1, 2001) == 250);
+
+    /* Denied/unmatched processes keep runtime inherit defaults and empty tags. */
+    static const char cfg[] =
+        "deny DeniedApp\n"
+        "profile sync surface_commit_wait=0\n"
+        "app SyncApp sync\n";
+    nvmtl_app_profile p;
+    CHECK(nvmtl_profile_parse(cfg, strlen(cfg), "DeniedApp", &p) == 0);
+    CHECK(p.denied == 1 && p.matched == 0);
+    CHECK(p.runtime.surface_commit_wait == NVMTL_RUNTIME_INHERIT);
+    char tag[NVMTL_APP_PROFILE_TAG_MAX];
+    nvmtl_profile_tag(&p, tag, sizeof tag);
+    CHECK(tag[0] == 0);
+}
+
 int main(void)
 {
     test_identity();
@@ -271,6 +419,9 @@ int main(void)
     test_stale_profile_invalidation();
     test_malformed_files_are_refused();
     test_bool_spellings();
+    test_runtime_options_parse();
+    test_runtime_only_profile_keeps_cache_tag();
+    test_runtime_precedence_matrix();
 
     if (g_failures) {
         fprintf(stderr, "app profile: %d check(s) FAILED\n", g_failures);
