@@ -525,14 +525,42 @@ class PhxAMDFB : public IOFramebuffer {
     uint64_t fZcLatchToken = 0;
     IOBufferMemoryDescriptor *fCurBuf = nullptr;
     uint32_t *fCurKva = nullptr;
+    IOMemoryMap *fCurVramMap = nullptr;
+    volatile uint32_t *fCurVramKva = nullptr;
+    bool fCurVramReady = false;
     uint64_t fCurPtes[phx::dcncur::kCursorTotalPages]{};
     uint32_t *fCurScratch = nullptr;
     uint32_t fCurBufIdx = 0;
     uint32_t fCurWidth = 0, fCurHeight = 0;
     uint32_t fCurPitchPixels = 0, fCurHwPitch = 0, fCurLpc = 0;
+    // Read-only live diagnostics ("PhxFBHwCurDiag"). The image statistics are captured when a new
+    // cursor image is installed; the register fields are plain stores recorded by the programming
+    // path. The property is refreshed only from setCursorImage()/hwCursorGateSet(), never from
+    // setCursorState()'s move hot path.
+    phx::dcncur::CursorImageStats fCurDiagStats{};
+    bool fCurDiagValid = false;
+    uint32_t fCurDiagPitch = 0;
+    uint32_t fCurDiagPriorCnvc = 0;
+    uint32_t fCurDiagWroteCnvc = 0;
+    uint32_t fCurDiagWroteHubp = 0;
+    uint32_t fCurDiagPriorHubpCntl = 0;
+    uint32_t fCurDiagWroteHubpCntl = 0;
+    uint32_t fCurDiagCur0Ttu0 = 0;
+    uint32_t fCurDiagCur0Ttu1 = 0;
+    bool fCurDiagTtuRepair = false;
+    uint32_t fCurDiagSlot = 0;
+    uint32_t fCurDiagBuf = 0;
+    uint64_t fCurDiagVa = 0;
     int32_t fCurX = 0, fCurY = 0;
     bool fCurBufReady = false;
     bool fCurVisible = false, fCurHasImage = false, fCurHwEnabled = false, fCurTripped = false;
+    // HUBP cursor-requestor (TTU) repair state, under fZcLock. fCurTtuSaved keeps the first
+    // GOP/firmware values of the six deadline registers so every disable can restore them
+    // bit-for-bit; fCurTtuApplied means those values have been overwritten and still need
+    // restoring. See phx_dcn_cursor.h's TTU block for the full rationale.
+    phx::dcncur::TtuValues fCurTtuSaved{};
+    bool fCurTtuSavedValid = false;
+    bool fCurTtuApplied = false;
     bool fHiRes = false;
     // HiDPI mode catalogue (default off). The scaled mode is registered only with a verified
     // scaler path and a producer; the native and 2x modes are always published.
@@ -782,6 +810,28 @@ class PhxAMDFB : public IOFramebuffer {
         curFlushSlot(0);
         curFlushSlot(1);
         fCurBufReady = true;
+        // Dedicated 128 KiB VRAM cursor backing inside BAR0 [0x0FC0000, 0x0FE0000), strictly
+        // verified clear of every firmware/ring/TMR/VCN/scaled window.
+        if (fBase && fConsoleBarBytes >= phx::dcncur::kCursorVramOffset + phx::dcncur::kCursorTotalBytes &&
+            phx::hidpi::apertureClear(phx::dcncur::kCursorVramOffset, phx::dcncur::kCursorTotalBytes)) {
+            if (IODeviceMemory *vm = IODeviceMemory::withRange(
+                    fBase + static_cast<IOPhysicalAddress>(phx::dcncur::kCursorVramOffset),
+                    static_cast<IOPhysicalLength>(phx::dcncur::kCursorTotalBytes))) {
+                IOMemoryMap *vmap = vm->map(kIOMapWriteCombineCache);
+                vm->release();
+                if (vmap && vmap->getVirtualAddress() &&
+                    vmap->getLength() >= phx::dcncur::kCursorTotalBytes) {
+                    fCurVramMap = vmap;
+                    fCurVramKva = reinterpret_cast<volatile uint32_t *>(vmap->getVirtualAddress());
+                    const uint64_t totalDwords = phx::dcncur::kCursorTotalBytes / sizeof(uint32_t);
+                    for (uint64_t i = 0; i < totalDwords; ++i) fCurVramKva[i] = 0u;
+                    __asm__ __volatile__("sfence" ::: "memory");
+                    fCurVramReady = true;
+                } else {
+                    OSSafeReleaseNULL(vmap);
+                }
+            }
+        }
         // The scaled transaction maps these in every slot's flat table and extends the VM context
         // over the whole table, so the cursor fetch is translated through the live HUBP VMID.
         fHiDpi.setCursorPtes(fCurPtes, phx::dcncur::kCursorPageStart, phx::dcncur::kCursorTotalPages);
@@ -789,9 +839,12 @@ class PhxAMDFB : public IOFramebuffer {
 
     void curFreeBuffer() {
         fCurBufReady = false;
+        fCurVramReady = false;
         fCurHasImage = false;
         fCurHwEnabled = false;
         fHiDpi.setCursorPtes(nullptr, 0, 0);
+        fCurVramKva = nullptr;
+        OSSafeReleaseNULL(fCurVramMap);
         if (fCurScratch) {
             IOFree(fCurScratch, phx::dcncur::kCursorSlotBytes);
             fCurScratch = nullptr;
@@ -807,6 +860,8 @@ class PhxAMDFB : public IOFramebuffer {
 
     void curWriteDisabledInLock() {
         using namespace phx::dcncur;
+        // Disable the cursor planes before anything else: the restore below removes the fetch
+        // deadline the enabled cursor depends on.
         const uint32_t ctl = zcRead(kRegCursorControl);
         if (ctl != UINT32_MAX && (ctl & kCurCtlEnable))
             (void)zcWrite(kRegCursorControl, ctl & ~kCurCtlEnable);
@@ -814,6 +869,17 @@ class PhxAMDFB : public IOFramebuffer {
         if (cnvc != UINT32_MAX && (cnvc & kCnvcCur0Enable))
             (void)zcWrite(kRegCnvcCur0Control, cnvc & ~kCnvcCur0Enable);
         fCurHwEnabled = false;
+        // Reverse-order atomic restore of the GOP/firmware deadline state. DCHUBP_CNTL goes back
+        // first (HUBP_TTU_DISABLE=1), then the deadlines and watermarks, so the inherited pipe is
+        // bit-for-bit what it was before the first repair. A failed write leaves fCurTtuApplied
+        // set so a later disable retries instead of pretending the baseline is back.
+        if (fCurTtuApplied && fCurTtuSavedValid) {
+            bool restored = true;
+            for (TtuReg reg : kTtuRestoreOrder)
+                restored = zcWrite(ttuRegister(reg), ttuValue(fCurTtuSaved, reg)) && restored;
+            if (restored) fCurTtuApplied = false;
+            else OSAddAtomic64(1, &gCurErrors);
+        }
     }
 
     // DCHUB reference clock (hubbub31_get_dchub_ref_freq): 24 MHz, or 12 MHz when the global timer
@@ -918,6 +984,68 @@ class PhxAMDFB : public IOFramebuffer {
         return fCurHwEnabled;
     }
 
+    // A locked snapshot of the cursor diagnostics. The flip thread (zcFlipTo ->
+    // curProgramActiveInLock) and setCursorImage() both mutate the live fields under fZcLock, while
+    // publishCursorDiag() runs after the lock is released because setProperty() may allocate. Pass
+    // a copy so the publication can never race a writer or tear the 64-bit VA / mix a new image
+    // with old register values.
+    struct CursorDiagSnapshot {
+        bool valid = false;
+        uint32_t width = 0, height = 0, pitch = 0;
+        phx::dcncur::CursorImageStats stats{};
+        uint32_t slot = 0, buf = 0;
+        uint64_t va = 0;
+        uint32_t priorCnvc = 0, wroteCnvc = 0, wroteHubp = 0;
+        uint32_t priorHubpCntl = 0, wroteHubpCntl = 0;
+        uint32_t cur0Ttu0 = 0, cur0Ttu1 = 0;
+        bool vramReady = false;
+        bool ttuRepair = false;
+    };
+
+    // Caller must hold fZcLock.
+    CursorDiagSnapshot snapshotCursorDiagLocked() const {
+        CursorDiagSnapshot snap;
+        snap.valid = fCurDiagValid;
+        snap.width = fCurWidth;
+        snap.height = fCurHeight;
+        snap.pitch = fCurDiagPitch;
+        snap.stats = fCurDiagStats;
+        snap.slot = fCurDiagSlot;
+        snap.buf = fCurDiagBuf;
+        snap.va = fCurDiagVa;
+        snap.priorCnvc = fCurDiagPriorCnvc;
+        snap.wroteCnvc = fCurDiagWroteCnvc;
+        snap.wroteHubp = fCurDiagWroteHubp;
+        snap.priorHubpCntl = fCurDiagPriorHubpCntl;
+        snap.wroteHubpCntl = fCurDiagWroteHubpCntl;
+        snap.cur0Ttu0 = fCurDiagCur0Ttu0;
+        snap.cur0Ttu1 = fCurDiagCur0Ttu1;
+        snap.vramReady = fCurVramReady;
+        snap.ttuRepair = fCurDiagTtuRepair;
+        return snap;
+    }
+
+    // Republish the read-only cursor diagnostics from a locked snapshot. Cold paths only (a new
+    // image, a gate toggle): the move hot path records the register values, but never allocates an
+    // IORegistry property. Never reads the live members, so it is safe after the lock is dropped.
+    void publishCursorDiag(const CursorDiagSnapshot &snap) {
+        if (!snap.valid) return;
+        const phx::dcncur::CursorImageStats &s = snap.stats;
+        char diag[352];
+        snprintf(diag, sizeof diag,
+                 "w=%u h=%u pitch=%u c0=0x%08x mid=0x%08x last=0x%08x nz=%u a0=%u a255=%u "
+                 "amid=%u white=%u slot=%u buf=%u va=0x%llx priorCnvc=0x%08x wroteCnvc=0x%08x "
+                 "wroteHubp=0x%08x hubpCntl=0x%08x wroteHubpCntl=0x%08x "
+                 "cur0Ttu=0x%08x/0x%08x ttuRepair=%u vram=%u",
+                 snap.width, snap.height, snap.pitch, s.first, s.center, s.last, s.nonZero,
+                 s.alphaZero, s.alphaOpaque, s.alphaPartial, s.opaqueWhite,
+                 snap.slot, snap.buf, static_cast<unsigned long long>(snap.va),
+                 snap.priorCnvc, snap.wroteCnvc, snap.wroteHubp,
+                 snap.priorHubpCntl, snap.wroteHubpCntl, snap.cur0Ttu0, snap.cur0Ttu1,
+                 snap.ttuRepair ? 1u : 0u, snap.vramReady ? 1u : 0u);
+        setProperty("PhxFBHwCurDiag", diag);
+    }
+
     void curProgramActiveInLock(uint32_t slotIndex, uint32_t bufIdx) {
         using namespace phx::dcncur;
         const PositionRegs pos = computeCursorPosition(
@@ -925,15 +1053,98 @@ class PhxAMDFB : public IOFramebuffer {
         const uint32_t pwr = zcRead(kRegCursorMemPwrCtrl);
         if (pwr != UINT32_MAX && (pwr & kCurMemPwrForceMask))
             (void)zcWrite(kRegCursorMemPwrCtrl, pwr & ~kCurMemPwrForceMask);
-        const uint64_t va = cursorVaForSlot(slotIndex, bufIdx);
+        const bool vramAddrOk = fCurVramReady && fZcHomeAddr &&
+            phx::dcnzc::addressInFbAperture(fZcHomeAddr + kCursorVramOffset, kCursorTotalBytes, fZcAperture);
+        const uint64_t va = cursorSurfaceAddress(slotIndex, bufIdx, fZcHomeAddr, vramAddrOk);
         const uint32_t priorCtl = zcRead(kRegCursorControl);
         const uint32_t priorCnvc = zcRead(kRegCnvcCur0Control);
-        if (priorCtl == UINT32_MAX || priorCnvc == UINT32_MAX) {
+        const uint32_t priorHubpCntl = zcRead(kRegHubpCntl);
+        const uint32_t priorQosWm = zcRead(kRegTtuQosWm);
+        const uint32_t priorSurf0Ttu0 = zcRead(kRegSurf0TtuCntl0);
+        const uint32_t priorSurf0Ttu1 = zcRead(kRegSurf0TtuCntl1);
+        const uint32_t priorCur0Ttu0 = zcRead(kRegCur0TtuCntl0);
+        const uint32_t priorCur0Ttu1 = zcRead(kRegCur0TtuCntl1);
+        if (priorCtl == UINT32_MAX || priorCnvc == UINT32_MAX || priorHubpCntl == UINT32_MAX ||
+            priorQosWm == UINT32_MAX || priorSurf0Ttu0 == UINT32_MAX ||
+            priorSurf0Ttu1 == UINT32_MAX || priorCur0Ttu0 == UINT32_MAX ||
+            priorCur0Ttu1 == UINT32_MAX) {
             fCurTripped = true;
             OSAddAtomic64(1, &gCurErrors);
             curWriteDisabledInLock();
             return;
         }
+        fCurDiagPriorHubpCntl = priorHubpCntl;
+        // The cursor requestor's deadline setup is repaired exactly once, before the enable that
+        // needs it, and only when the inherited pipe lacks it. The saved originals are the GOP
+        // baseline curWriteDisabledInLock() restores on every later disable.
+        if (pos.visible && !fCurTtuApplied) {
+            const CursorMapping mapping = cursorMapping();
+            CursorTtuInputs ttuIn{};
+            ttuIn.priorHubpCntl = priorHubpCntl;
+            ttuIn.priorQosWm = priorQosWm;
+            ttuIn.priorSurf0Cntl0 = priorSurf0Ttu0;
+            ttuIn.priorSurf0Cntl1 = priorSurf0Ttu1;
+            ttuIn.priorCur0Cntl0 = priorCur0Ttu0;
+            ttuIn.priorCur0Cntl1 = priorCur0Ttu1;
+            ttuIn.refClkKhz = mapping.refClkKhz;
+            ttuIn.pixelClkKhz = mapping.pixelClkKhz;
+            ttuIn.backingWidth = mapping.backingWidth;
+            ttuIn.rasterWidth = mapping.rasterWidth;
+            ttuIn.htotal = fHTotal ? fHTotal : mapping.rasterWidth;
+            ttuIn.cursorWidth = fCurWidth;
+            const CursorTtuPlan ttu = computeCursorTtuPlan(ttuIn);
+            bool ttuOk = ttu.valid;
+            if (ttuOk && ttu.repairNeeded) {
+                if (!fCurTtuSavedValid) {
+                    fCurTtuSaved.hubpCntl = priorHubpCntl;
+                    fCurTtuSaved.qosWm = priorQosWm;
+                    fCurTtuSaved.surf0Cntl0 = priorSurf0Ttu0;
+                    fCurTtuSaved.surf0Cntl1 = priorSurf0Ttu1;
+                    fCurTtuSaved.cur0Cntl0 = priorCur0Ttu0;
+                    fCurTtuSaved.cur0Cntl1 = priorCur0Ttu1;
+                    fCurTtuSavedValid = true;
+                }
+                // Mark applied before the first write: if a later write fails, the trip path's
+                // curWriteDisabledInLock() still restores whatever was already overwritten.
+                fCurTtuApplied = true;
+                for (TtuReg reg : kTtuRepairProgramOrder) {
+                    if (reg == TtuReg::kQosWm && !ttu.writeQosWm) continue;
+                    if ((reg == TtuReg::kSurf0Cntl0 || reg == TtuReg::kSurf0Cntl1) &&
+                        !ttu.writeSurf0) continue;
+                    if (!zcWrite(ttuRegister(reg), ttuValue(ttu.values, reg))) {
+                        ttuOk = false;
+                        break;
+                    }
+                }
+            }
+            fCurDiagTtuRepair = ttu.valid && ttu.repairNeeded;
+            fCurDiagWroteHubpCntl =
+                ttuOk && ttu.repairNeeded ? ttu.values.hubpCntl : priorHubpCntl;
+            fCurDiagCur0Ttu0 = ttuOk && ttu.repairNeeded ? ttu.values.cur0Cntl0 : priorCur0Ttu0;
+            fCurDiagCur0Ttu1 = ttuOk && ttu.repairNeeded ? ttu.values.cur0Cntl1 : priorCur0Ttu1;
+            if (!ttuOk) {
+                fCurTripped = true;
+                OSAddAtomic64(1, &gCurErrors);
+                curWriteDisabledInLock();
+                return;
+            }
+        } else if (!pos.visible) {
+            fCurDiagTtuRepair = false;
+            fCurDiagWroteHubpCntl = priorHubpCntl;
+            fCurDiagCur0Ttu0 = priorCur0Ttu0;
+            fCurDiagCur0Ttu1 = priorCur0Ttu1;
+        }
+        const uint32_t wroteHubp = encodeCursorControl(
+            priorCtl, pos.visible, kCursorModeDefault, fCurHwPitch, fCurLpc);
+        const uint32_t wroteCnvc = encodeCnvcCursorControl(
+            priorCnvc, pos.visible, kCursorModeDefault);
+        // Record what this program actually composed (plain stores; published later from a cold path).
+        fCurDiagPriorCnvc = priorCnvc;
+        fCurDiagWroteCnvc = wroteCnvc;
+        fCurDiagWroteHubp = wroteHubp;
+        fCurDiagSlot = slotIndex;
+        fCurDiagBuf = bufIdx % kCursorBufferCount;
+        fCurDiagVa = va;
         bool ok = true;
         ok &= zcWrite(kRegCursorSurfAddrHi, static_cast<uint32_t>(va >> 32));
         ok &= zcWrite(kRegCursorSurfAddrLo, static_cast<uint32_t>(va));
@@ -944,10 +1155,8 @@ class PhxAMDFB : public IOFramebuffer {
             ok &= zcWrite(kRegCursorHotSpot, pos.hotSpotReg);
             ok &= zcWrite(kRegCursorDstOffset, pos.dstOffsetReg);
         }
-        ok &= zcWrite(kRegCursorControl, encodeCursorControl(
-            priorCtl, pos.visible, kCursorModeDefault, fCurHwPitch, fCurLpc));
-        ok &= zcWrite(kRegCnvcCur0Control, encodeCnvcCursorControl(
-            priorCnvc, pos.visible, kCursorModeDefault));
+        ok &= zcWrite(kRegCursorControl, wroteHubp);
+        ok &= zcWrite(kRegCnvcCur0Control, wroteCnvc);
         if (!ok) {
             fCurTripped = true;
             OSAddAtomic64(1, &gCurErrors);
@@ -973,7 +1182,7 @@ class PhxAMDFB : public IOFramebuffer {
             fCurHwEnabled = false;
             return;
         }
-        if (!fCurHwEnabled) {
+        if (!fCurHwEnabled && !fCurTtuApplied) {
             const uint32_t ctl = zcRead(phx::dcncur::kRegCursorControl);
             const uint32_t cnvc = zcRead(phx::dcncur::kRegCnvcCur0Control);
             if ((ctl == UINT32_MAX || !(ctl & phx::dcncur::kCurCtlEnable)) &&
@@ -2934,13 +3143,16 @@ public:
     // image/state update arms it. The caller has already stored the new gate value.
     void hwCursorGateSet(bool enable) {
         if (!fZcLock) return;
+        CursorDiagSnapshot snap;
         IOLockLock(fZcLock);
         switch (phx::dcncur::cursorToggleAction(enable, cursorEligibility(enable))) {
         case phx::dcncur::CursorAction::kProgram: curProgramLocked(); break;
         case phx::dcncur::CursorAction::kDisable: curDisableLocked(); break;
         case phx::dcncur::CursorAction::kNone: break;
         }
+        snap = snapshotCursorDiagLocked();
         IOLockUnlock(fZcLock);
+        publishCursorDiag(snap);
     }
     IOReturn enableController() override { return kIOReturnSuccess; }
     bool isConsoleDevice() override { return !fBeside; }
@@ -3795,6 +4007,12 @@ public:
             return kIOReturnUnsupported;
         }
         curFlushSlot(nextBuf);
+        if (fCurVramReady && fCurVramKva) {
+            const uint64_t slotDwords = phx::dcncur::kCursorSlotBytes / sizeof(uint32_t);
+            volatile uint32_t *vramDst = fCurVramKva + static_cast<uint64_t>(nextBuf) * slotDwords;
+            for (uint64_t i = 0; i < slotDwords; ++i) vramDst[i] = dst[i];
+            __asm__ __volatile__("sfence" ::: "memory");
+        }
         fCurBufIdx = nextBuf;
         fCurWidth = info.cursorWidth;
         fCurHeight = info.cursorHeight;
@@ -3802,6 +4020,12 @@ public:
         fCurHwPitch = hwPitch;
         fCurLpc = lpc;
         fCurHasImage = true;
+        // Snapshot what the DCN fetch will read from this BO (width x height at the hardware pitch).
+        fCurDiagStats = phx::dcncur::CursorImageStats{};
+        fCurDiagValid = phx::dcncur::computeCursorImageStats(
+            dst, info.cursorWidth, info.cursorHeight, pitchPixels,
+            phx::dcncur::kCursorSlotBytes / sizeof(uint32_t), fCurDiagStats);
+        fCurDiagPitch = pitchPixels;
         // Cache the converted image even while the gate is off or zero-copy is not armed yet.
         // The caller gets kIOReturnUnsupported so IOFramebuffer keeps its software cursor, but a
         // later gate enable or zero-copy latch programs this image without waiting for
@@ -3811,7 +4035,9 @@ public:
         CursorEligibility eligible = cursorEligibility(gate);
         if (cursorUpdateAction(eligible) != CursorAction::kProgram) {
             curDisableLocked();
+            const CursorDiagSnapshot snap = snapshotCursorDiagLocked();
             IOLockUnlock(fZcLock);
+            publishCursorDiag(snap);
             return kIOReturnUnsupported;
         }
         const bool ok = curProgramLocked();
@@ -3819,7 +4045,9 @@ public:
             fCurHasImage = false;
             curDisableLocked();
         }
+        const CursorDiagSnapshot snap = snapshotCursorDiagLocked();
         IOLockUnlock(fZcLock);
+        publishCursorDiag(snap);
         if (!ok) return kIOReturnUnsupported;
         OSAddAtomic64(1, &gCurImages);
         return kIOReturnSuccess;
@@ -3840,6 +4068,14 @@ public:
         }
         const PositionRegs pos = computeCursorPosition(
             fCurX, fCurY, fCurVisible, fCurWidth, fCurHeight, cursorMapping());
+        // Cold hidden -> visible transition: program the full cursor attribute + VRAM address +
+        // TTU repair batch so the first visible frame never enables stale attributes.
+        if (!fCurHwEnabled && pos.visible) {
+            const bool ok = curProgramLocked();
+            IOLockUnlock(fZcLock);
+            if (ok) OSAddAtomic64(1, &gCurMoves);
+            return kIOReturnSuccess;
+        }
         if (!zcLockOtg(true)) {
             OSAddAtomic64(1, &gCurErrors);
             IOLockUnlock(fZcLock);
