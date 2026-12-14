@@ -23,11 +23,14 @@
 #include <libkern/locks.h>
 #include <libkern/c++/OSData.h>
 #include <sys/sysctl.h>
+#include <sys/errno.h>
 #include "nvrm_vram_abi.h"
 #include "nvrm_gpuva_abi.h"
 #include "../PhxHardwarePolicy.hpp"
 #include "phx_panel_timing.h"
 #include "phx_dcn_zerocopy.h"
+#include "phxfb_10bit.h"
+#include "../../amd/phx_dcn314_deepcolor.h"
 #include "phx_dcn_handoff.h"   // the #30 -> #29 versioned handoff: layout admission, page table, release points
 #include "phx_dcn_cursor.h"
 #include "phx_dcn_home.h"   // read-only HOME evidence: epoch, outcome, VMID, address-match
@@ -55,6 +58,25 @@ static int gAlias = 1;
 SYSCTL_INT(_debug, OID_AUTO, phxfb_alias, CTLFLAG_RW | CTLFLAG_LOCKED, &gAlias, 0,
            "1 = frames are copied into the scan-out through its system-RAM address (the carve-out), 0 = through the GPU's BAR");
 int gPhxZeroCopy = 0;
+// Item #47: opt-in 30-bit SDR (ARGB2101010). DEFAULT OFF. With this 0 the framebuffer
+// advertises exactly the origin/main depth table and every present path keeps narrowing l10r,
+// so the proven 8-bit stack is unchanged. Turn it on with -phxfb10bit / phxfb10bit=1 or
+// debug.phxfb_10bit=1; it is additionally gated on the live DP stream already being 10bpc RGB.
+int gPhx10Bit = 0;
+// Where the current gate value came from (off / nvram / boot-arg / sysctl), published as
+// PhxFB10BitGateSource. Kept apart from gPhx10Bit so a reader can still tell boot precedence
+// from a runtime toggle.
+static int gPhx10BitSource = (int)phx::fb10::kGateOff;
+// Count of depth-table refresh notifications actually delivered to WindowServer/CoreDisplay.
+static uint32_t gPhx10BitNotifyCount = 0;
+static int phxfb_10bit_sysctl SYSCTL_HANDLER_ARGS;
+SYSCTL_PROC(_debug, OID_AUTO, phxfb_10bit, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0,
+            phxfb_10bit_sysctl, "I",
+            "1 = advertise the opt-in 30-bit (ARGB2101010) SDR depth when the live eDP stream is 10bpc; 0 = 8-bit only (default)");
+static int phxfb_10bit_notifies_sysctl SYSCTL_HANDLER_ARGS;
+SYSCTL_PROC(_debug, OID_AUTO, phxfb_10bit_notifies, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
+            phxfb_10bit_notifies_sysctl, "I",
+            "count of 10-bit depth-table refresh notifications delivered (read-only)");
 // Layer 3: the asynchronous zero-copy flip gate. DEFAULT OFF. The asynchronous path is used only
 // when this AND debug.nvaccel_iop_async AND debug.nvaccel_iop_flip AND debug.phxfb_zerocopy are 1;
 // with this 0 the framebuffer behaves exactly like the proven synchronous 658A4E03 build.
@@ -315,7 +337,10 @@ static constexpr uint32_t kBlSeqs[] = { 0, 0x2f85 - 0x2f19 };
 static constexpr uint32_t kBlMax = 1024;   // the brightness parameter's range
 static IOService *phxBacklightCreate(PhxAMDFB *fb);
 
-static struct sysctl_oid *const kFbOids[] = { &sysctl__debug_phxfb_alias, &sysctl__debug_phxfb_zerocopy,
+static struct sysctl_oid *const kFbOids[] = { &sysctl__debug_phxfb_alias,
+                                              &sysctl__debug_phxfb_10bit,
+                                              &sysctl__debug_phxfb_10bit_notifies,
+                                              &sysctl__debug_phxfb_zerocopy,
                                               &sysctl__debug_phxfb_zc_async,
                                               &sysctl__debug_phxfb_zc_flips, &sysctl__debug_phxfb_zc_faults,
                                               &sysctl__debug_phxfb_zc_fallbacks, &sysctl__debug_phxfb_zc_reuses,
@@ -532,6 +557,22 @@ class PhxAMDFB : public IOFramebuffer {
     bool fPanelTimingValid = false;
     uint16_t fPanelWidthMm = 0, fPanelHeightMm = 0;
     uintptr_t fGammaScale[3] = { 0x10000, 0x10000, 0x10000 };
+    // Item #47: the active IOFramebuffer depth index. 0 is the origin/main ARGB8888 path; 1 is
+    // the opt-in 30-bit ARGB2101010 mode. Guarded by fZcLock on writes, atomic on reads.
+    IOIndex fActiveDepth = phx::fb10::kDepth8;
+    phx::dc314::DeepColorState fTenBitSnap{};
+    bool fTenBitApplied = false;
+    uint32_t fTenBitRefusal = phx::dc314::kOk;
+    // Item #47 Stage 5A: the last DCN register snapshot, captured under fZcLock (start and every
+    // setDisplayMode) and published lock-free from publishTenBitState(). Keeping the values cached
+    // means the sysctl thread never touches MMIO to answer a telemetry read.
+    volatile uint32_t fDcnHubpFmt = 0, fDcnCnvcFmt = 0, fDcnFmtCtl = 0;
+    volatile uint32_t fDcnDpPixFmt = 0, fDcnDpMsa = 0, fDcnDpVidStream = 0, fDcnPixclkResync = 0;
+    volatile uint32_t fDcnDpLink = 0;   // DP0_DP_LINK_CNTL (all eight captured registers)
+    volatile bool fDcnSnapValid = false;
+    // Set once enableController-equivalent startup completed (start() published the mode); the
+    // refresh notification is only ever delivered for a started, not-stopping framebuffer.
+    volatile bool fStarted = false;
     static constexpr unsigned kBootHoldSec = 120;   // the boot daemon releases it sooner (debug.phxfb_hold=0)
     // The accelerator is NullMoth's, written against an NVIDIA RM: it backs each IOAccel surface with "VRAM" from the
     // framebuffer (nvAllocVram) and a GPU address from the RM (nvGpuVaAlloc/Map). On the 780M nothing on the GPU reads
@@ -673,6 +714,15 @@ class PhxAMDFB : public IOFramebuffer {
             zcWrite(phx::dcnzc::kRegHubpPrimLo, static_cast<uint32_t>(address));
         if (ok) curSyncInOtgLock(vmid);
         const bool unlocked = zcLockOtg(false);
+        if (fmtOk) {
+            // Keep the cached telemetry in step with what this flip actually programmed. Both
+            // registers were composed above (a no-op when the format already matched), so the
+            // cached values track the pipe even on a HOME return. The republish inside the
+            // helper happens only on a real format transition, never on a steady frame stream.
+            noteProgrammedSurfaceFormatLocked(
+                (surfCfg & ~phx::dcnzc::kFormatMask) | dcnFormat,
+                (cnvcFmt & ~phx::dcnzc::kFormatMask) | dcnFormat);
+        }
         return ok && unlocked;
     }
 
@@ -1868,6 +1918,16 @@ public:
         // moment a frame is about to be admitted (first frame after a mode publish or wake).
         if (fHiDpi.framePending() || fHiDpi.resumed()) (void)syncHardwareDppClock(true);
         const bool ok = fHiDpi.handoff(backing, pageTable, pageCount, rasterW, rasterH, planVerified);
+        // The scaled transaction programmed HUBP/CNVC through the #29 scanout session (this
+        // file holds fZcLock here). Mirror the live format into the cached telemetry; the
+        // helper republishes only on an actual transition, so this costs two MMIO reads on the
+        // handoff and nothing on a steady scaled frame stream.
+        if (ok) {
+            const uint32_t surf = zcRead(phx::dcnzc::kRegHubpSurfaceConfig);
+            const uint32_t cnvc = zcRead(phx::dcnzc::kRegCnvcPixelFormat);
+            if (surf != UINT32_MAX && cnvc != UINT32_MAX)
+                noteProgrammedSurfaceFormatLocked(surf, cnvc);
+        }
         const auto &o = fHiDpi.last();
         // A successful admission is where fResumePending clears (the pipe has re-accepted the
         // mode), so the published property must follow it back to false; otherwise a live
@@ -2919,7 +2979,11 @@ public:
         return IODeviceMemory::withRange(phys, (IOPhysicalLength)bytes);
     }
     IODeviceMemory *getVRAMRange() override { return getApertureRange(kIOFBSystemAperture); }
-    const char *getPixelFormats() override { return IO32BitDirectPixels "\0"; }
+    const char *getPixelFormats() override {
+        // Gate off (or a stream that is not already 10bpc) is the exact origin/main answer.
+        return tenBitEligible() ? (IO32BitDirectPixels "\0" kIO30BitDirectPixels "\0")
+                                : (IO32BitDirectPixels "\0");
+    }
     void publishCurrentMode() {
         const phx::hidpi::ModeEntry *e = fModes.count ? &fModes.mode[fModes.current] : nullptr;
         updateAperture();
@@ -3042,6 +3106,222 @@ public:
         fModesReady = fPanelMeasured;   // a pre-measure set is rebuilt once the panel is measured
     }
 
+    // ---- Item #47: opt-in 30-bit SDR ------------------------------------------------
+private:
+    bool tenBitGate() const { return __atomic_load_n(&gPhx10Bit, __ATOMIC_ACQUIRE) != 0; }
+
+    // The live stream encoder is the authority. It was trained by the GOP before macOS took
+    // over, so "already 10bpc RGB with the stream enabled" is direct evidence that the link
+    // carries 10bpc at this timing; it needs no DPCD/AUX transaction and no register write.
+    bool tenBitStreamVerified() const {
+        using namespace phx::dc314;
+        if (!fMmio || fMmio->getLength() < phx::dcnzc::kMinMmioBytes) return false;
+        const volatile uint32_t *regs = zcRegs();
+        if (!regs) return false;
+        const uint32_t pf = regs[kRegDp0PixelFormat];
+        const uint32_t msa = regs[kRegDp0MsaColorimetry];
+        const uint32_t vs = regs[kRegDp0VidStreamCntl];
+        if (pf == UINT32_MAX || msa == UINT32_MAX || vs == UINT32_MAX) return false;
+        return dpComponentDepthIsTenBit(pf) && dpEncodingIsRgb(pf) &&
+               msaMisc0IsTenBit(msa) && dpStreamEnabled(vs);
+    }
+
+    // Offering depth 1 is always conditional: the panel timing must be validated and the live
+    // encoder must already be at 10bpc. getPixelInformation re-checks it, so a stream that
+    // changed underneath us can never be advertised as 30-bit.
+    bool tenBitEligible() const {
+        return tenBitGate() && fPanelTimingValid && fWidth && fHeight && tenBitStreamVerified();
+    }
+
+    void publishGamma(bool tenBit) {
+        setProperty("IOFBGammaWidth", tenBit ? 10ull : 8ull, 32);
+        setProperty("IOFBGammaCount", 256ull, 32);
+        setProperty("DisplayGammaChannels", 3ull, 32);
+        setProperty("DisplayGammaEntryCount", 256ull, 32);
+        setProperty("DisplayGammaEntrySize", tenBit ? 2ull : 1ull, 32);
+    }
+
+    // Called under fZcLock. The DP stream is verified, not written; FMT/DCCG and (when no
+    // zero-copy frame owns them) HUBP/CNVC are written, and the exact prior values are kept
+    // for tenBitRestoreLocked().
+    bool tenBitApplyLocked() {
+        using namespace phx::dc314;
+        const auto read = [this](uint32_t reg) { return zcRead(reg); };
+        const DeepColorState snap = captureState(read);
+        ApplyPlan plan{};
+        const uint32_t why = planTenBit(snap, 10, plan, !fZcArmed);
+        if (why != kOk) { fTenBitRefusal = why; return false; }
+        const auto write = [this](uint32_t reg, uint32_t value) { return zcWrite(reg, value); };
+        if (!applyPlan(plan, write) || !stateMatchesPlan(snap, plan, read, !fZcArmed)) {
+            fTenBitRefusal = kUnreadable;
+            (void)restoreState(snap, write, !fZcArmed);
+            return false;
+        }
+        fTenBitSnap = snap;
+        fTenBitApplied = true;
+        fTenBitRefusal = kOk;
+        // A zero-copy frame owns HUBP/CNVC until its latch/HOME. The next HOME must restore the
+        // depth this framebuffer now advertises, so carry it in the captured home format; the
+        // flip that returns to HOME programs the format itself.
+        if (fZcArmed) {
+            fZcOrigSurfCfg = withField(fZcOrigSurfCfg, kSurfaceFormatMask, 0,
+                                       kDcnFormatArgb2101010);
+            fZcOrigCnvcFmt = withField(fZcOrigCnvcFmt, kSurfaceFormatMask, 0,
+                                       kDcnFormatArgb2101010);
+        }
+        publishGamma(true);
+        return true;
+    }
+
+    // Called under fZcLock. Restores the four written registers bit-for-bit. The surface
+    // format is skipped while a zero-copy frame owns it; the next flip programs 8-bit again.
+    bool tenBitRestoreLocked() {
+        using namespace phx::dc314;
+        if (!fTenBitApplied) { publishGamma(false); return true; }
+        const auto write = [this](uint32_t reg, uint32_t value) { return zcWrite(reg, value); };
+        const bool ok = restoreState(fTenBitSnap, write, !fZcArmed);
+        if (fZcArmed) {
+            const uint32_t homeFmt = fTenBitSnap.hubpSurfaceConfig & kSurfaceFormatMask;
+            const uint32_t homeCnvc = fTenBitSnap.cnvcSurfacePixelFormat & kSurfaceFormatMask;
+            fZcOrigSurfCfg = withField(fZcOrigSurfCfg, kSurfaceFormatMask, 0, homeFmt);
+            fZcOrigCnvcFmt = withField(fZcOrigCnvcFmt, kSurfaceFormatMask, 0, homeCnvc);
+        }
+        fTenBitApplied = false;
+        fTenBitRefusal = kOk;
+        publishGamma(false);
+        return ok;
+    }
+
+    // Called under fZcLock. Cache the eight registers that decide the stream so the sysctl
+    // thread can publish them without touching MMIO (stop() may free fMmio concurrently).
+    void captureTenBitDcnLocked() {
+        using namespace phx::dc314;
+        const auto read = [this](uint32_t reg) { return zcRead(reg); };
+        const DeepColorState snap = captureState(read);
+        fDcnHubpFmt = snap.hubpSurfaceConfig;
+        fDcnCnvcFmt = snap.cnvcSurfacePixelFormat;
+        fDcnFmtCtl = snap.fmtBitDepthControl;
+        fDcnDpPixFmt = snap.dpPixelFormat;
+        fDcnDpMsa = snap.dpMsaColorimetry;
+        fDcnDpVidStream = snap.dpVidStreamCntl;
+        fDcnPixclkResync = snap.pixclkResync;
+        fDcnDpLink = snap.dpLinkCntl;
+        fDcnSnapValid = snap.valid;
+    }
+
+    // Called under fZcLock from a flip or scaled-handoff path after HUBP0/CNVC were programmed.
+    // Keeping the two cached scalars current is two stores; the allocation-bearing IORegistry
+    // republish happens only when a format actually changed, so a steady 120 Hz stream pays a
+    // compare and never a property write. Context: zcFlipTo()/hiDpiHandoff() run on the display
+    // pipe's transaction thread (not an interrupt or spin context) and already call
+    // setProperty() for their own counters, so publishing here is safe.
+    void noteProgrammedSurfaceFormatLocked(uint32_t surfCfg, uint32_t cnvcFmt) {
+        const uint32_t priorHubp = fDcnHubpFmt;
+        const uint32_t priorCnvc = fDcnCnvcFmt;
+        fDcnHubpFmt = surfCfg;
+        fDcnCnvcFmt = cnvcFmt;
+        if (surfCfg != priorHubp || cnvcFmt != priorCnvc) publishTenBitState();
+    }
+
+    // Runs on fVblWorkLoop, never under fZcLock. Firing the connect interrupt is what makes
+    // WindowServer/CoreDisplay re-sense the display and re-read getPixelFormats() and
+    // maxDepthIndex; the dimension-change notification is what IODisplay watches for a mode
+    // re-enumeration. Because no framebuffer lock is held here, a callback that synchronously
+    // re-enters setDisplayMode()/getPixelInformation() cannot deadlock on fZcLock.
+    static IOReturn tenBitNotifyThunk(OSObject *owner, void *, void *, void *, void *) {
+        ((PhxAMDFB *)owner)->deliverTenBitRefresh();
+        return kIOReturnSuccess;
+    }
+    void deliverTenBitRefresh() {
+        if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) return;
+        // Publish target/ref before the release-store of proc in registerForInterruptType();
+        // loading proc with acquire here gives a consistent triple.
+        IOFBInterruptProc proc = __atomic_load_n(&fConnect.proc, __ATOMIC_ACQUIRE);
+        OSObject *target = fConnect.target;
+        void *ref = fConnect.ref;
+        if (proc) proc(target, ref);
+        (void)deliverFramebufferNotification(kIOFBNotifyDisplayDimsChange);
+        const uint32_t count = __atomic_add_fetch(&gPhx10BitNotifyCount, 1, __ATOMIC_RELEASE);
+        setProperty("PhxFB10BitNotifyCount", (unsigned long long)count, 32);
+        PFBLOG("debug.phxfb_10bit: depth-table refresh delivered (count %u)", count);
+    }
+    // Deferred off the sysctl thread onto the framebuffer's own workloop. runAction is called
+    // with no fZcLock held; it sleeps only until the workloop gate opens for a client action.
+    void scheduleTenBitNotify() {
+        if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) || !fVblWorkLoop) return;
+        const IOReturn rc = fVblWorkLoop->runAction(tenBitNotifyThunk, this, nullptr, nullptr, nullptr, nullptr);
+        if (rc != kIOReturnSuccess) PFBLOG("debug.phxfb_10bit: refresh notification not scheduled (%d)", rc);
+    }
+
+public:
+    bool tenBitActive() const {
+        return __atomic_load_n(&fActiveDepth, __ATOMIC_ACQUIRE) == phx::fb10::kDepth10;
+    }
+
+    // Runtime write of debug.phxfb_10bit. Called from the sysctl thread with no framebuffer
+    // lock held. Returns EBUSY when disabling while depth 1 is committed (the OS still owns a
+    // 30-bit surface, so the display mode must be switched first). EBUSY, never EAGAIN: XNU's
+    // sysctl_root() treats EAGAIN as its internal "retry the handler" sentinel
+    // (bsd/kern/kern_sysctl.c: `if (error == EAGAIN) goto retry;`), so returning it here spins
+    // __sysctl at 100% in kernel space until the display leaves depth 1. Every SYSCTL_PROC
+    // handler in this file must stay clear of EAGAIN for the same reason. On success the gate
+    // is stored, eligibility is re-evaluated, and the depth-table refresh is edge-triggered
+    // only when tenBitEligible() actually changed sign.
+    int tenBitGateSet(bool enable) {
+        if (!enable && tenBitActive()) {
+            PFBLOG("debug.phxfb_10bit=0 refused: depth 1 is active; switch the display mode first");
+            return EBUSY;
+        }
+        const bool wasEligible = tenBitEligible();
+        __atomic_store_n(&gPhx10Bit, enable ? 1 : 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&gPhx10BitSource, (int)phx::fb10::kGateSysctl, __ATOMIC_RELEASE);
+        const bool nowEligible = tenBitEligible();
+        publishTenBitState();
+        const bool started = __atomic_load_n(&fStarted, __ATOMIC_ACQUIRE);
+        if (phx::fb10::transitionNeedsNotify(started, wasEligible, nowEligible))
+            scheduleTenBitNotify();
+        return 0;
+    }
+
+    // IORegistry view: gate, live eligibility, committed depth, source, notification count,
+    // the last refusal reason, and the driver's own DCN register snapshot. Safe from the sysctl
+    // handler: every field is an atomic read or a cached scalar, no MMIO is touched here.
+    void publishTenBitState() {
+        const bool gate = tenBitGate();
+        const bool eligible = tenBitEligible();
+        const bool active = tenBitActive();
+        setProperty("PhxFB10BitGate", (unsigned long long)(gate ? 1u : 0u), 32);
+        setProperty("PhxFB10BitEligible", (unsigned long long)(eligible ? 1u : 0u), 32);
+        setProperty("PhxFB30BitActive", (unsigned long long)(active ? 1u : 0u), 32);
+        setProperty("PhxFB10BitRefusal", (unsigned long long)fTenBitRefusal, 32);
+        const auto source = (phx::fb10::GateSource)__atomic_load_n(&gPhx10BitSource, __ATOMIC_ACQUIRE);
+        setProperty("PhxFB10BitGateSource", phx::fb10::gateSourceName(source));
+        setProperty("PhxFB10BitNotifyCount",
+                    (unsigned long long)__atomic_load_n(&gPhx10BitNotifyCount, __ATOMIC_ACQUIRE), 32);
+        // Read-only hardware proof for live acceptance, straight from the driver's own MMIO view.
+        phx::dc314::DeepColorState snap{};
+        snap.hubpSurfaceConfig = fDcnHubpFmt;
+        snap.cnvcSurfacePixelFormat = fDcnCnvcFmt;
+        snap.fmtBitDepthControl = fDcnFmtCtl;
+        snap.dpPixelFormat = fDcnDpPixFmt;
+        snap.dpMsaColorimetry = fDcnDpMsa;
+        snap.dpVidStreamCntl = fDcnDpVidStream;
+        snap.pixclkResync = fDcnPixclkResync;
+        snap.dpLinkCntl = fDcnDpLink;
+        snap.valid = fDcnSnapValid;
+        setProperty("PhxFB10BitDcnValid", (unsigned long long)(snap.valid ? 1u : 0u), 32);
+        setProperty("PhxFB10BitHubpFmt", (unsigned long long)snap.hubpSurfaceConfig, 32);
+        setProperty("PhxFB10BitCnvcFmt", (unsigned long long)snap.cnvcSurfacePixelFormat, 32);
+        setProperty("PhxFB10BitFmtCtl", (unsigned long long)snap.fmtBitDepthControl, 32);
+        setProperty("PhxFB10BitDpPixFmt", (unsigned long long)snap.dpPixelFormat, 32);
+        setProperty("PhxFB10BitDpMsa", (unsigned long long)snap.dpMsaColorimetry, 32);
+        setProperty("PhxFB10BitDpVidStream", (unsigned long long)snap.dpVidStreamCntl, 32);
+        setProperty("PhxFB10BitDpLink", (unsigned long long)snap.dpLinkCntl, 32);
+        char snapshot[192];
+        (void)phx::fb10::formatDcnSnapshot(snapshot, sizeof snapshot, snap);
+        setProperty("PhxFB10BitDcnRegs", snapshot);
+    }
+
     IOItemCount getDisplayModeCount() override { ensureModes(); return fModes.count; }
 
     IOReturn getDisplayModes(IODisplayModeID *modes) override {
@@ -3056,7 +3336,7 @@ public:
         const phx::hidpi::ModeEntry *e = phx::hidpi::find(fModes, mode);
         if (!e || !info) return kIOReturnBadArgument;
         bzero(info, sizeof(*info));
-        info->maxDepthIndex = 0;
+        info->maxDepthIndex = static_cast<IOIndex>(phx::fb10::maxDepthIndex(tenBitEligible()));
         // nominalWidth/Height carry the backing, as NullMoth reports horizontalScaled/horizontalActive.
         // With kDisplayModeValidForHiResFlag macOS shows the mode at density 2.0 (half the backing).
         info->nominalWidth = e->backingW; info->nominalHeight = e->backingH;
@@ -3077,12 +3357,17 @@ public:
     IOReturn getPixelInformation(IODisplayModeID mode, IOIndex depth, IOPixelAperture aperture, IOPixelInformation *pi) override {
         ensureModes();
         const phx::hidpi::ModeEntry *e = phx::hidpi::find(fModes, mode);
-        if (!e || depth != 0 || aperture != kIOFBSystemAperture || !pi) return kIOReturnUnsupportedMode;
+        const bool tenBit = tenBitEligible();
+        if (!e || !phx::fb10::depthValid(static_cast<unsigned>(depth), tenBit) || aperture != kIOFBSystemAperture || !pi)
+            return kIOReturnUnsupportedMode;
         bzero(pi, sizeof(*pi));
-        pi->bytesPerRow = e->pitch; pi->bitsPerPixel = 32; pi->pixelType = kIORGBDirectPixels;
-        pi->componentCount = 3; pi->bitsPerComponent = 8;
-        pi->componentMasks[0] = 0x00FF0000; pi->componentMasks[1] = 0x0000FF00; pi->componentMasks[2] = 0x000000FF;
-        strlcpy(pi->pixelFormat, IO32BitDirectPixels, sizeof(pi->pixelFormat));
+        const phx::fb10::PixelInfo info = phx::fb10::pixelInfoForDepth(static_cast<unsigned>(depth));
+        pi->bytesPerRow = e->pitch; pi->bitsPerPixel = info.bitsPerPixel; pi->pixelType = kIORGBDirectPixels;
+        pi->componentCount = info.componentCount; pi->bitsPerComponent = info.bitsPerComponent;
+        for (unsigned i = 0; i < 3; ++i) pi->componentMasks[i] = info.componentMasks[i];
+        strlcpy(pi->pixelFormat,
+                depth == phx::fb10::kDepth10 ? kIO30BitDirectPixels : IO32BitDirectPixels,
+                sizeof(pi->pixelFormat));
         pi->activeWidth = e->backingW; pi->activeHeight = e->backingH;
         return kIOReturnSuccess;
     }
@@ -3090,7 +3375,8 @@ public:
     IOReturn getCurrentDisplayMode(IODisplayModeID *mode, IOIndex *depth) override {
         ensureModes();
         if (!mode || !depth || !fModes.count) return kIOReturnBadArgument;
-        *mode = fModes.mode[fModes.current].id; *depth = 0;
+        *mode = fModes.mode[fModes.current].id;
+        *depth = __atomic_load_n(&fActiveDepth, __ATOMIC_ACQUIRE);
         return kIOReturnSuccess;
     }
 
@@ -3103,8 +3389,11 @@ public:
 
     IOReturn setDisplayMode(IODisplayModeID mode, IOIndex depth) override {
         ensureModes();
-        if (depth != 0) {
-            PFBLOG("setDisplayMode 0x%x: depth %u is not offered", (unsigned)mode, (unsigned)depth);
+        // Gate off: only depth 0 exists, exactly as origin/main. Gate on: depth 1 is accepted
+        // only while the live encoder verifies 10bpc (tenBitApplyLocked re-checks under fZcLock).
+        if (!phx::fb10::depthValid(static_cast<unsigned>(depth), tenBitEligible())) {
+            PFBLOG("setDisplayMode 0x%x: depth %u is not offered (10-bit gate %d, eligible %d)",
+                   (unsigned)mode, (unsigned)depth, tenBitGate() ? 1 : 0, tenBitEligible() ? 1 : 0);
             return kIOReturnUnsupported;
         }
         // Layer 3: a mode switch reprograms the scanout the asynchronous worker also touches.
@@ -3131,7 +3420,21 @@ private:
     IOReturn setDisplayModeLocked(IODisplayModeID mode, IOIndex depth) {
         phx::hidpi::Refusal why = phx::hidpi::kNone;
         const uint32_t priorMode = fModes.current;
+        const IOIndex priorDepth = __atomic_load_n(&fActiveDepth, __ATOMIC_ACQUIRE);
+        const bool enablingTenBit = depth == phx::fb10::kDepth10 &&
+                                    priorDepth != phx::fb10::kDepth10;
+        // Program the pixel-depth state before any geometry change. tenBitApplyLocked()
+        // VERIFIES the live DP stream (it never rewrites an enabled link) and writes
+        // FMT/DCCG plus HUBP/CNVC when no zero-copy frame owns them. A refusal leaves the
+        // framebuffer at its current depth and the mode untouched.
+        if (enablingTenBit && !tenBitApplyLocked()) {
+            PFBLOG("setDisplayMode 0x%x: 30-bit refused (%u); depth %u stays",
+                   (unsigned)mode, fTenBitRefusal, (unsigned)priorDepth);
+            return kIOReturnUnsupported;
+        }
+        const auto undoTenBit = [&]() { if (enablingTenBit) (void)tenBitRestoreLocked(); };
         if (!phx::hidpi::select(fModes, mode, fModeLimits, why)) {
+            undoTenBit();
             PFBLOG("setDisplayMode 0x%x refused (reason %d); mode 0x%x stays", (unsigned)mode, (int)why,
                    fModes.count ? (unsigned)fModes.mode[fModes.current].id : 0u);
             return kIOReturnUnsupported;
@@ -3147,6 +3450,7 @@ private:
             const phx::hidpi::present::Outcome o = fHiDpi.requestMode(e);
             if (!o.modePublishable) {
                 fModes.current = priorMode;
+                undoTenBit();
                 PFBLOG("setDisplayMode 0x%x: scaled admission refused (%d, backing %d); mode 0x%x stays",
                        (unsigned)mode, (int)o.admission, (int)o.backingRefusal, fModes.mode[priorMode].id);
                 return kIOReturnUnsupported;
@@ -3155,6 +3459,7 @@ private:
             const phx::hidpi::present::Outcome o = fHiDpi.end();
             if (!o.modePublishable) {
                 fModes.current = priorMode;
+                undoTenBit();
                 // Teardown fails exactly like an admission failure must be diagnosable: the
                 // stage alone ("12 at stage 13") named nothing. Publish the first teardown
                 // failure (it would otherwise vanish behind the next handoff's Fail*) and log
@@ -3179,6 +3484,16 @@ private:
         // The backing/raster geometry just changed; a cursor programmed for the old one must not
         // survive the switch (wrong coordinates and DST offset). fZcLock is held.
         curModeChangedLocked();
+        if (depth != priorDepth) {
+            if (depth == phx::fb10::kDepth8) (void)tenBitRestoreLocked();
+            __atomic_store_n(&fActiveDepth, depth, __ATOMIC_RELEASE);
+            PFBLOG("setDisplayMode 0x%x: depth %u -> %u (30-bit %s)", (unsigned)mode,
+                   (unsigned)priorDepth, (unsigned)depth, depth == phx::fb10::kDepth10 ? "on" : "off");
+        }
+        // Refresh the driver's own register snapshot and its read-only IORegistry view after
+        // every modeset, so live acceptance reads the exact state the pipe is scanning.
+        captureTenBitDcnLocked();
+        publishTenBitState();
         return kIOReturnSuccess;
     }
 
@@ -3250,7 +3565,7 @@ public:
         }
         if (descripSize == sizeof(IOFBDisplayModeDescription)) {
             IODisplayModeInformation *info = &((IOFBDisplayModeDescription *)description)->info;
-            info->maxDepthIndex = 0;
+            info->maxDepthIndex = static_cast<IOIndex>(phx::fb10::maxDepthIndex(tenBitEligible()));
             info->nominalWidth = t.hScaled ? t.hScaled : t.hActive;
             info->nominalHeight = t.vScaled ? t.vScaled : t.vActive;
         }
@@ -3297,11 +3612,20 @@ public:
             PFBLOG("VBL handler refused: all %u taken", (unsigned)(sizeof fVbl / sizeof fVbl[0]));
             return kIOReturnNoResources;
         }
-        if (type == kIOFBConnectInterruptType) { fConnect = { proc, target, ref }; if (iref) *iref = &fConnect; return kIOReturnSuccess; }
+        if (type == kIOFBConnectInterruptType) {
+            // Publish target/ref before the proc: the notify path loads proc with acquire and
+            // then reads the triple, so a half-written slot is never observed.
+            fConnect.target = target;
+            fConnect.ref = ref;
+            __atomic_store_n(&fConnect.proc, proc, __ATOMIC_RELEASE);
+            if (iref) *iref = &fConnect;
+            return kIOReturnSuccess;
+        }
         return kIOReturnUnsupported;
     }
     IOReturn unregisterInterrupt(void *iref) override {
         for (Irq &q : fVbl) if (iref == &q) __atomic_store_n(&q.proc, (IOFBInterruptProc)nullptr, __ATOMIC_RELEASE);
+        if (iref == &fConnect) __atomic_store_n(&fConnect.proc, (IOFBInterruptProc)nullptr, __ATOMIC_RELEASE);
         return kIOReturnSuccess;
     }
     IOReturn setInterruptState(void *, UInt32) override { return kIOReturnSuccess; }
@@ -3648,6 +3972,8 @@ public:
             r->kva = (void *)(alias ? alias : fSurfMap)->getVirtualAddress();
             r->phys = fBase; r->actualSize = round_page_64((uint64_t)fRowBytes * fHeight);
             r->width = fWidth; r->height = fHeight; r->pitch = fRowBytes;
+            // Item #47: the CPU-copy fallback must write the pixels the pipe is interpreting.
+            r->bitsPerComponent = tenBitActive() ? 10u : 8u;
             return kIOReturnSuccess;
         }
         if (fn && fn->isEqualTo(NVRM_VRAM_FN_ALLOC)) return vramAlloc((NVRMVramRequest *)p1);
@@ -3776,6 +4102,24 @@ static bool hiResRequested()
     return enabled;
 }
 
+// Item #47: the independent early boot gate. OpenCore's config.plist deletes boot-args on every
+// boot, but an independent NVRAM variable is preserved, so `nvram phxfb-10bit=1` is the only
+// reboot-persistent opt-in that needs no EFI edit. Read with the exact /options pattern that
+// takeBootArming() and hiResRequested() already use (IODeviceTree, gIODTPlane); the value is
+// parsed fail-closed by phx::fb10::nvramValueEnables().
+static bool nvramTenBitGate()
+{
+    IORegistryEntry *opts = IORegistryEntry::fromPath("/options", gIODTPlane);
+    if (!opts) return false;
+    OSObject *property = opts->copyProperty("phxfb-10bit");
+    opts->release();
+    const auto *data = OSDynamicCast(OSData, property);
+    const bool enabled = data && phx::fb10::nvramValueEnables(
+        static_cast<const uint8_t *>(data->getBytesNoCopy()), data->getLength());
+    OSSafeReleaseNULL(property);
+    return enabled;
+}
+
 bool PhxAMDFB::start(IOService *provider)
 {
     char arg[8];
@@ -3883,6 +4227,34 @@ bool PhxAMDFB::start(IOService *provider)
     uint32_t hwCurArg = 0;
     if (PE_parse_boot_argn("phxfbhwcursor", &hwCurArg, sizeof hwCurArg) && hwCurArg == 1)
         __atomic_store_n(&gPhxHwCursor, 1, __ATOMIC_RELEASE);
+    // Item #47: resolve the initial 30-bit gate BEFORE IOFramebuffer::start queries the depth
+    // table (getPixelFormats / maxDepthIndex). Precedence: an explicit boot-arg disable, then a
+    // boot-arg enable, then the independent NVRAM variable phxfb-10bit. Fail closed to OFF.
+    char tenBitFlag[8];
+    uint32_t tenBitArg = 0;
+    bool tenBitBootArgEnable = false, tenBitBootArgDisable = false;
+    if (PE_parse_boot_argn("-phxfb10bit", tenBitFlag, sizeof tenBitFlag)) tenBitBootArgEnable = true;
+    if (PE_parse_boot_argn("phxfb10bit", &tenBitArg, sizeof tenBitArg)) {
+        // =1 enables. =0 is an explicit disable; a bare `phxfb10bit` (which parses as 0) also
+        // fails closed here rather than being guessed on.
+        if (tenBitArg == 1) tenBitBootArgEnable = true;
+        else tenBitBootArgDisable = true;
+    }
+    const phx::fb10::GateDecision tenBitGate = phx::fb10::resolveBootGate(
+        tenBitBootArgDisable, tenBitBootArgEnable, nvramTenBitGate());
+    __atomic_store_n(&gPhx10Bit, tenBitGate.enabled ? 1 : 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&gPhx10BitSource, (int)tenBitGate.source, __ATOMIC_RELEASE);
+    if (tenBitGate.enabled)
+        PFBLOG("phxfb10bit: 30-bit SDR requested via %s (verified against the live DP stream before it is offered)",
+               phx::fb10::gateSourceName(tenBitGate.source));
+    // CRITICAL ORDER: measureRefresh() validates the detailed panel timing and is the ONLY
+    // writer of fPanelTimingValid, which tenBitEligible() requires. IOFramebuffer::start()
+    // queries getPixelFormats()/getInformationForDisplayMode() before returning, so measuring
+    // afterwards would leave depth 1 ineligible for the whole first registration -- defeating a
+    // boot-arg/NVRAM opt-in. It uses only fPCI/fWidth/fHeight (all live here) and releases its
+    // temporary IOMemoryMap before returning, so running before IOFramebuffer::start() leaks
+    // nothing even if the start later fails.
+    measureRefresh();
     curInitBuffer();
     if (!IOFramebuffer::start(provider)) {
         curFreeBuffer();
@@ -3893,13 +4265,9 @@ bool PhxAMDFB::start(IOService *provider)
     fVa = IORangeAllocator::withRange(kVaSize - 1, PAGE_SIZE, 0, IORangeAllocator::kLocking);
     poolInit();
     setProperty("built-in", kOSBooleanTrue);
-    setProperty("IOFBGammaWidth", 8ull, 32);
-    setProperty("IOFBGammaCount", 256ull, 32);
-    setProperty("DisplayGammaChannels", 3ull, 32);
-    setProperty("DisplayGammaEntryCount", 256ull, 32);
-    setProperty("DisplayGammaEntrySize", 1ull, 32);
+    publishGamma(false);   // gate off: IOFBGammaWidth 8 / count 256 / entry 1, exactly origin/main
     setProperty("PhxFBWidth", fWidth, 32); setProperty("PhxFBHeight", fHeight, 32);   // the AGDC's panel timing reads these
-    measureRefresh();
+    // measureRefresh() already ran before IOFramebuffer::start(); publish what it measured.
     setProperty("PhxFBDetailedTimingValid", fPanelTimingValid ? kOSBooleanTrue : kOSBooleanFalse);
     if (fPanelTimingValid) setProperty("PhxFBEstimatedPixelClock", fPanelTiming.pixelClock, 64);
     setProperty("PhxFBRefreshMilliHz", fRefreshMilliHz, 32);
@@ -3964,7 +4332,13 @@ bool PhxAMDFB::start(IOService *provider)
     // aperture before the first setDisplayMode.
     ensureModes();
     publishCurrentMode();
+    // Cache the DCN register snapshot under fZcLock for the lock-free telemetry publication.
+    IOLockLock(fZcLock);
+    captureTenBitDcnLocked();
+    IOLockUnlock(fZcLock);
     __atomic_store_n(&gPhxFbInstance, this, __ATOMIC_RELEASE);
+    __atomic_store_n(&fStarted, true, __ATOMIC_RELEASE);
+    publishTenBitState();
     // Layer 3: pair the teardown hold taken by stop(). On the first boot the engine is not
     // initialised yet (a no-op); after a stop/restart of the same kext instance it releases the
     // hold that kept the torn-down scanout safe. A fresh instance must not inherit it.
@@ -3977,6 +4351,7 @@ bool PhxAMDFB::start(IOService *provider)
 void PhxAMDFB::stop(IOService *provider)
 {
     __atomic_store_n(&fStopping, true, __ATOMIC_RELEASE);
+    __atomic_store_n(&fStarted, false, __ATOMIC_RELEASE);
     // Layer 3: prove no asynchronous flip is in flight or can program before the scanout and
     // page tables below are torn down. No fZcLock is held here, so a bounded blocking drain is
     // safe; a timeout demotes the gate and leaves the entries fail-closed.
@@ -4170,6 +4545,41 @@ static int phxfb_zerocopy_sysctl SYSCTL_HANDLER_ARGS
     // With no framebuffer there is no HOME proof to publish; stop() already
     // invalidated the instance that owned the previous one.
     return 0;
+}
+
+// Item #47: debug.phxfb_10bit. The initial value is resolved at boot from the boot-arg /
+// independent NVRAM gate (see start()), but the sysctl is live: enabling re-evaluates
+// eligibility immediately and asks WindowServer to re-enumerate the depth table; disabling is
+// refused with EBUSY while depth 1 is committed (the next setDisplayMode restores the pipe).
+// EBUSY and never EAGAIN: XNU's sysctl_root() retries any handler that returns EAGAIN forever.
+static int phxfb_10bit_sysctl SYSCTL_HANDLER_ARGS
+{
+    int value = __atomic_load_n(&gPhx10Bit, __ATOMIC_ACQUIRE);
+    const int error = sysctl_handle_int(oidp, &value, 0, req);
+    if (error || !req->newptr) return error;
+    const int normalized = value ? 1 : 0;
+    PhxAMDFB *fb = __atomic_load_n(&gPhxFbInstance, __ATOMIC_ACQUIRE);
+    if (fb) {
+        const int rc = fb->tenBitGateSet(normalized != 0);
+        if (rc) return rc;
+    } else {
+        // No live framebuffer: keep the value for the next start to honour/observe.
+        __atomic_store_n(&gPhx10Bit, normalized, __ATOMIC_RELEASE);
+        __atomic_store_n(&gPhx10BitSource, (int)phx::fb10::kGateSysctl, __ATOMIC_RELEASE);
+    }
+    if (normalized)
+        PFBLOG("debug.phxfb_10bit=1 -- 30-bit SDR offered when the live DP stream verifies 10bpc");
+    else
+        PFBLOG("debug.phxfb_10bit=0 -- 8-bit only");
+    return 0;
+}
+
+// Item #47: read-only count of delivered depth-table refresh notifications. Proves in one
+// command whether the driver actually reached WindowServer after a runtime gate toggle.
+static int phxfb_10bit_notifies_sysctl SYSCTL_HANDLER_ARGS
+{
+    int value = (int)__atomic_load_n(&gPhx10BitNotifyCount, __ATOMIC_ACQUIRE);
+    return sysctl_handle_int(oidp, &value, 0, req);
 }
 
 // Layer 3: debug.phxfb_zc_async. Closing the gate drains the worker before the write returns, so
