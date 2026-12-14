@@ -97,7 +97,8 @@ touching anything.
 `phx-vcnstage` + `vcn_4_0_2.bin` assets. `local.phxboot.plist` is in
 `LEGACY_DAEMONS`: it is warned about in `audit`, never freshly installed from
 a stage, and removed by `uninstall`/migration. The kill switches are
-`phxpm-off`, `phxzc-off`, `phxzc-async-off`, `phxvcn-off`, `phxhwcursor-off`.
+`phxpm-off`, `phxzc-off`, `phxzc-async-off`, `phxvcn-off`, `phxvcn-arena-bar0`,
+`phxhwcursor-off`.
 
 ## Backups
 

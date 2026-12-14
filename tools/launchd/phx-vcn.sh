@@ -4,11 +4,14 @@
 # Never modifies EFI, kexts, NVRAM, SIP, or NVMTLDriver.bundle.
 #
 # Kill switch: touch /Users/Shared/gpu/phxvcn-off
+# Arena fallback switch: touch /Users/Shared/gpu/phxvcn-arena-bar0 (forces the legacy 58 MiB BAR0 arena)
 # Crash-loop marker: /var/db/phxvcn.pending (fail closed if a prior boot crashed mid-stage)
 # PHX_VCN_DRY_RUN=1 logs actions without mutating hardware; PHX_VCN_* override paths for tests.
 set -u
 
 KILL_SWITCH="${PHX_VCN_OFF:-/Users/Shared/gpu/phxvcn-off}"
+ARENA_BAR0_SWITCH="${PHX_VCN_ARENA_BAR0_SWITCH:-/Users/Shared/gpu/phxvcn-arena-bar0}"
+ARENA_SOURCE="${PHX_VCN_ARENA_SOURCE:-1}"
 VCN_MARK="${PHX_VCN_MARK:-/var/db/phxvcn.pending}"
 PHXBOOT_MARK="${PHX_VCN_PHXBOOT_MARK:-/var/db/phxboot.pending}"
 LOG="${PHX_VCN_LOG:-/var/log/phx-vcn.log}"
@@ -190,6 +193,35 @@ if [ "$got_sha" != "$FW_WANT_SHA" ]; then
     exit 1
 fi
 
+# 6b. Select the coherent arena source BEFORE firmware staging, because loading the VCN firmware
+# initializes the one-shot coherent pool (debug.phx_vcn_arena_source=1 -> 128 MiB high-UMA, with
+# kernel fallback to 64 MiB UMA then the 58 MiB BAR0 carve-out; 0 -> legacy 58 MiB BAR0 only).
+case "$ARENA_SOURCE" in
+    0|1) ;;
+    *)
+        log "WARN: invalid PHX_VCN_ARENA_SOURCE=$ARENA_SOURCE (expected 0 or 1); using legacy 0"
+        ARENA_SOURCE=0
+        ;;
+esac
+if [ -e "$ARENA_BAR0_SWITCH" ]; then
+    log "arena BAR0 fallback switch present ($ARENA_BAR0_SWITCH): using legacy 58 MiB BAR0"
+    ARENA_SOURCE=0
+fi
+arena_src_cur="$(sget debug.phx_vcn_arena_source)"
+if [ -z "$arena_src_cur" ]; then
+    log "WARN: debug.phx_vcn_arena_source absent (older PhxBringup); keeping kernel default (58 MiB BAR0)"
+else
+    if [ "$arena_src_cur" != "$ARENA_SOURCE" ]; then
+        if sset debug.phx_vcn_arena_source "$ARENA_SOURCE"; then
+            log "arena source requested: $ARENA_SOURCE (was $arena_src_cur)"
+        else
+            log "WARN: failed setting debug.phx_vcn_arena_source=$ARENA_SOURCE (keeping $arena_src_cur)"
+        fi
+    else
+        log "arena source already: $ARENA_SOURCE"
+    fi
+fi
+
 # 7. Write pending marker, stage firmware (idempotent), enable gate
 if [ "$DRY_RUN" != "1" ]; then
     printf '%s\n' "$(/usr/sbin/sysctl -n kern.bootsessionuuid 2>/dev/null || echo unknown)" >"$VCN_MARK"
@@ -199,6 +231,13 @@ fi
 fw_loaded="$(/usr/sbin/ioreg -r -c PhxBringup -d 1 2>/dev/null | /usr/bin/awk -F'= ' '/"phx-vcn-fw-loaded"/{print $2; exit}')"
 if [ "$fw_loaded" = "Yes" ]; then
     log "VCN firmware already loaded (phx-vcn-fw-loaded=Yes); skipping re-stage"
+    if [ "$ARENA_SOURCE" = "1" ] && [ "$DRY_RUN" != "1" ]; then
+        early_backing="$(/usr/sbin/ioreg -r -c PhxBringup -d 1 2>/dev/null | /usr/bin/awk -F'= ' '/"phx-vcn-arena-backing"/{print $2; exit}')"
+        case "${early_backing:-}" in
+            uma-*) ;;
+            *) log "WARN: arena pool was already initialized (backing=${early_backing:-unknown}, pool=$(/usr/sbin/ioreg -r -c PhxBringup -d 1 2>/dev/null | /usr/bin/awk -F'= ' '/"phx-vcn-arena-pool-bytes"/{print $2; exit}')); arena source change takes effect on next boot/teardown" ;;
+        esac
+    fi
 else
     if [ "$DRY_RUN" = "1" ]; then
         log "DRY_RUN: $STAGE_BIN stage $FW_PATH"
@@ -243,5 +282,17 @@ fi
 
 backing="$(/usr/sbin/ioreg -r -c PhxBringup -d 1 2>/dev/null | /usr/bin/awk -F'= ' '/"phx-vcn-arena-backing"/{print $2; exit}')"
 pool="$(/usr/sbin/ioreg -r -c PhxBringup -d 1 2>/dev/null | /usr/bin/awk -F'= ' '/"phx-vcn-arena-pool-bytes"/{print $2; exit}')"
-log "VCN OK: gate=$(sget debug.phx_vcn_vt) powerdown_mode=$(sget debug.phx_vcn_powerdown_mode) fw_loaded=$(/usr/sbin/ioreg -r -c PhxBringup -d 1 2>/dev/null | /usr/bin/awk -F'= ' '/"phx-vcn-fw-loaded"/{print $2; exit}') backing=${backing:-unknown} pool=${pool:-0} ws=$ws_after"
+if [ "$ARENA_SOURCE" = "1" ] && [ "$DRY_RUN" != "1" ]; then
+    case "${backing:-}" in
+        uma-*)
+            if [ "${pool:-0}" != "134217728" ]; then
+                log "WARN: high-UMA arena degraded to ${pool:-0} bytes (backing=${backing}); 128 MiB slice unavailable"
+            fi
+            ;;
+        *)
+            log "WARN: high-UMA arena unavailable; kernel fell back to ${backing:-unknown} pool=${pool:-0} (graceful 58 MiB BAR0)"
+            ;;
+    esac
+fi
+log "VCN OK: gate=$(sget debug.phx_vcn_vt) powerdown_mode=$(sget debug.phx_vcn_powerdown_mode) fw_loaded=$(/usr/sbin/ioreg -r -c PhxBringup -d 1 2>/dev/null | /usr/bin/awk -F'= ' '/"phx-vcn-fw-loaded"/{print $2; exit}') arena_source=$(sget debug.phx_vcn_arena_source) backing=${backing:-unknown} pool=${pool:-0} ws=$ws_after"
 exit 0
