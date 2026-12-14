@@ -470,7 +470,10 @@ fixtures:
 .PHONY: test-installer
 test-installer:
 	bash -n tools/nullarc-ctl.sh
+	@for f in tools/launchd/*.sh; do bash -n "$$f" || exit 1; done
+	@for f in tools/launchd/*.plist; do plutil -lint "$$f" >/dev/null || exit 1; done
 	python3 -B tests/test_nullarc_installer.py -v
+	python3 -B tests/test_installer_v040.py -v
 
 R3_PREBOOT_PCI_OUT ?= $(TEST_BIN_DIR)/r3-preboot-pci
 
