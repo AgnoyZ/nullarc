@@ -829,3 +829,13 @@ build-build34-map-candidate:
 	python3 -B tests/test_phx_vcn40_tool.py
 	python3 -B tests/test_upstream34_vcn_power.py
 	python3 -B tests/test_build34_vcn_power_trial.py
+
+# Local AI safety wrapper: offline interlock/report tests, no GPU dependency.
+.PHONY: test-ai
+test-ai:
+	python3 -B -m unittest discover -s tests/ai -p 'test_*.py' -v
+
+# Live 780M device audit and runtime Wave32 proof (requires the Build34 stack).
+.PHONY: audit-ai
+audit-ai:
+	tools/ai/nullarc-ai.sh audit
