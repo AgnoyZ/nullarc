@@ -1,7 +1,7 @@
 > **默认分支 `main`（`AgnoyZ/nullarc:main`）：本项目当前所有已合并工作的主线，现已发布 [`v0.4.0`](https://github.com/AgnoyZ/nullarc/releases/tag/v0.4.0) 正式版。**
 > 分支拓扑：`main` 已取代 `upstream34/vram-layout-fix` 成为默认分支；`upstream-main` 镜像上游 `luuumi-dev/nullarc:main`（`e1bbe9d0`），`upstream34/vram-layout-fix` 作为过渡引用保留（`a6228f96`）。已实机验收的预编译驱动包与 `SHA256SUMS.txt` 发布在 GitHub Releases；实机验证基线与硬件准入规则见 [AGENTS.md](AGENTS.md)。
 >
-> **`main` 上已合并的核心里程碑（PR #1–#21）：**
+> **`main` 上已合并的核心里程碑（PR #1–#22）：**
 > - **RDNA 3（Radeon 780M / `gfx1103`）稳定性、电源与渲染兼容**：高 UMA `clflush+mfence` 一致性修复与 4 GiB UMA 显存池（[docs/BUILD34-UMA-VRAM.md](docs/BUILD34-UMA-VRAM.md)）；双层 Wave32 与自动注入 `RADV_PERFTEST` 硬互锁及受作用域约束的 `NVMTL_ALLOW_NN`；`nmplugin` set-0 描述符数组修复；SMU GPU 活动电源管理（`cg=1`、`mode=1`）与 `PhxCPPC.kext`；着色器缓存完整性与冷启动提速（[PR #1](https://github.com/AgnoyZ/nullarc/pull/1)）；NullMoth P1/P2 对齐（[PR #2](https://github.com/AgnoyZ/nullarc/pull/2)–[PR #7](https://github.com/AgnoyZ/nullarc/pull/7)）；本地 AI Wave32 推理封装（[PR #14](https://github.com/AgnoyZ/nullarc/pull/14)）；RDNA3 硬件光追/OpenGL/多视图兼容探针（[PR #15](https://github.com/AgnoyZ/nullarc/pull/15)）。
 > - **DCN 3.1.4 显示管线（零拷贝、硬件光标、10-bit SDR、内屏亮度恢复）**：第 3 层异步零拷贝翻转（[PR #9](https://github.com/AgnoyZ/nullarc/pull/9)）；HiDPI 缩放零拷贝 `NVMTL_PHX_SURFSHARE`（[PR #10](https://github.com/AgnoyZ/nullarc/pull/10)）；统一安装/审计/卸载/回滚工具链（[PR #11](https://github.com/AgnoyZ/nullarc/pull/11)）；原生 2560×1600 与缩放 HiDPI 硬件光标及 BAR0 128 KiB 物理 VRAM 双缓冲根因修复（[PR #12](https://github.com/AgnoyZ/nullarc/pull/12)、[PR #16](https://github.com/AgnoyZ/nullarc/pull/16)）；可选 10-bit SDR (`ARGB2101010`) 动态模式表刷新与 `EBUSY` 门禁（[PR #13](https://github.com/AgnoyZ/nullarc/pull/13)）；内屏用户亮度与瞬态 0/息屏分离及唤醒/切模式精确恢复（[PR #19](https://github.com/AgnoyZ/nullarc/pull/19)）。
 > - **VCN 4.0.2 VideoToolbox 全链路硬件解码与编码**：v2 `PhxBringup` 全 MC 预分配与 Linux `vcn_v4_0_stop_dpg_mode` 对齐（[PR #17](https://github.com/AgnoyZ/nullarc/pull/17)）；`libphxvcnvt.dylib` H.264 / HEVC Main / HEVC Main10 (P010) 硬解与 H.264 / HEVC 硬编插件（[PR #18](https://github.com/AgnoyZ/nullarc/pull/18)）；`NVMTLDriver.bundle` 重打包签名与 `nvrm610.conf` (`NVMTL_VCNVT=1`) 无 `dlopen` 系统 GUI 自动注入（[PR #20](https://github.com/AgnoyZ/nullarc/pull/20)）。
@@ -12,21 +12,6 @@
 > - `PhxAccel.kext` 0.3（`96594E77-4593-3299-862E-FE6DF3455F6F`）— HiDPI 缩放异步零拷贝 + VRAM 硬件光标 + 10-bit SDR 开关 + 内屏亮度精确恢复
 > - `NMTrust.kext` 1.0.0（`E5E800F4-1D9D-3636-95B5-68C2C8EA5672`）+ AuxKC `NMTrustList.kext` — 保留 macOS 严格 AMFI / Library Validation
 > - `NVMTLDriver.bundle`（`38562569-86B1-357D-88D4-FDC5FCF1FDBE`）+ `libphxvcnvt.dylib`（`1751256A-26C8-3996-8C76-C36410873BC2`）— `NVC1`/`ag1`/`vkpipe1` 缓存 + `nvmtl_safe_fopen` + 系统 GUI 无感自动 VCN 4.0.2 注入
->
-> **Default branch `main` (`AgnoyZ/nullarc:main`), the trunk for all merged work here — now released as [`v0.4.0`](https://github.com/AgnoyZ/nullarc/releases/tag/v0.4.0).**
-> Branch topology: `main` has replaced `upstream34/vram-layout-fix` as the default branch; `upstream-main` mirrors upstream `luuumi-dev/nullarc:main` (`e1bbe9d0`) and `upstream34/vram-layout-fix` is retained as a transition ref (`a6228f96`). Live-verified prebuilt archives and `SHA256SUMS.txt` are published on GitHub Releases; see [AGENTS.md](AGENTS.md) for live-baseline and hardware-validation rules.
->
-> **Merged highlights on `main` (PR #1–#21):**
-> - **RDNA 3 (Radeon 780M / `gfx1103`) stability, power & graphics compatibility**: high-UMA `clflush+mfence` coherence fix and 4 GiB UMA VRAM pool ([docs/BUILD34-UMA-VRAM.md](docs/BUILD34-UMA-VRAM.md)); dual-layer Wave32 + auto-injected `RADV_PERFTEST` interlock and scoped `NVMTL_ALLOW_NN`; `nmplugin` set-0 descriptor array fix; SMU GPU active PM (`cg=1`, `mode=1`) and `PhxCPPC.kext`; `NVC1`/`ag1`/`vkpipe1` persistent shader caches ([PR #1](https://github.com/AgnoyZ/nullarc/pull/1)); NullMoth P1/P2 alignment ([PR #2](https://github.com/AgnoyZ/nullarc/pull/2)–[PR #7](https://github.com/AgnoyZ/nullarc/pull/7)); local AI Wave32 Vulkan wrapper ([PR #14](https://github.com/AgnoyZ/nullarc/pull/14)); RDNA3 HWRT/OpenGL/multiview compatibility probes ([PR #15](https://github.com/AgnoyZ/nullarc/pull/15)).
-> - **DCN 3.1.4 display pipeline (zero-copy, HW cursor, 10-bit SDR, brightness restore)**: Layer-3 async zero-copy flip ([PR #9](https://github.com/AgnoyZ/nullarc/pull/9)); scaled HiDPI zero-copy via `NVMTL_PHX_SURFSHARE` ([PR #10](https://github.com/AgnoyZ/nullarc/pull/10)); unified install/audit/uninstall/rollback toolkit ([PR #11](https://github.com/AgnoyZ/nullarc/pull/11)); native & scaled HiDPI hardware cursor with dedicated BAR0 128 KiB VRAM double-buffer ([PR #12](https://github.com/AgnoyZ/nullarc/pull/12), [PR #16](https://github.com/AgnoyZ/nullarc/pull/16)); opt-in 10-bit SDR (`ARGB2101010`) live mode refresh with `EBUSY` sysctl gate ([PR #13](https://github.com/AgnoyZ/nullarc/pull/13)); persistent eDP user-brightness separation and exact wake/rebind restore ([PR #19](https://github.com/AgnoyZ/nullarc/pull/19)).
-> - **VCN 4.0.2 VideoToolbox hardware decode & encode**: v2 `PhxBringup` all-MC arena and Linux `vcn_v4_0_stop_dpg_mode` fix ([PR #17](https://github.com/AgnoyZ/nullarc/pull/17)); `libphxvcnvt.dylib` H.264 / HEVC Main / HEVC Main10 (P010) HW decode and H.264 / HEVC HW encode ([PR #18](https://github.com/AgnoyZ/nullarc/pull/18)); signed `NVMTLDriver.bundle` repack with `nvrm610.conf` (`NVMTL_VCNVT=1`) zero-`dlopen` automatic GUI VideoToolbox injection ([PR #20](https://github.com/AgnoyZ/nullarc/pull/20)).
-> - **Kernel/userspace security hardening & strict AMFI code-signing retention ([PR #21](https://github.com/AgnoyZ/nullarc/pull/21))**: CSPRNG 64-bit `SurfaceShare` cookie with constant-time validation, overflow-safe `BoTable`/`WiredBudget` quotas, `nvmtl_safe_fopen` symlink/hardlink guards, and `NMTrust.kext` (Lilu plugin) + AuxKC `NMTrustList.kext` per-CDHash + root-only-folder allow-listing — running the full 780M graphics & VCN stack with `AMFIPass` disabled and zero `amfi_get_out_of_my_way=0x1` / `amfi=0x80` bypasses.
->
-> **Current verified live hardware baseline (`v0.4.0`)** (ThinkBook 16 G6 AHP, Ryzen 7 8845H, Radeon 780M, 2560×1600 120 Hz eDP, macOS Tahoe 26.7.2, strict AMFI enabled):
-> - `PhxBringup.kext` v2 build 36 (`D5FDA1EF-DB5E-325D-BD8F-1011F3675485`) — hardened MM/CSPRNG + VCN 4.0.2 decode/encode
-> - `PhxAccel.kext` 0.3 (`96594E77-4593-3299-862E-FE6DF3455F6F`) — scaled HiDPI async zero-copy + VRAM HW cursor + opt-in 10-bit SDR + exact brightness restore
-> - `NMTrust.kext` 1.0.0 (`E5E800F4-1D9D-3636-95B5-68C2C8EA5672`) + AuxKC `NMTrustList.kext` — strict macOS AMFI / Library Validation preserved
-> - `NVMTLDriver.bundle` (`38562569-86B1-357D-88D4-FDC5FCF1FDBE`) + `libphxvcnvt.dylib` (`1751256A-26C8-3996-8C76-C36410873BC2`) — `NVC1`/`ag1`/`vkpipe1` caches + `nvmtl_safe_fopen` + automatic GUI VCN 4.0.2 injection
 
 <p align="center">
   <picture>
@@ -36,102 +21,97 @@
 </p>
 
 <p align="center">
-  <b>Metal on AMD Radeon 780M (soon also Radeon 740M and 760M) for macOS Tahoe.</b><br>
-  GPU bring-up, a display driver WindowServer composites on, and Metal over Vulkan (Mesa RADV)<br>
-  for Phoenix / Hawk Point APUs (RDNA 3, GC 11.0.1, gfx1103).
+  <b>Metal, DCN 3.1.4 Zero-Copy Display &amp; VCN 4.0.2 VideoToolbox on AMD Radeon 780M for macOS Tahoe.</b><br>
+  v2 GPU bring-up, WindowServer compositing, Metal over Vulkan (Mesa RADV), hardware video decode/encode,<br>
+  and strict macOS AMFI / Library Validation retention for Phoenix / Hawk Point APUs (RDNA 3, GC 11.0.1, gfx1103).
 </p>
 
 <p align="center">
-  <img alt="macOS Tahoe 26" src="https://img.shields.io/badge/macOS-Tahoe%2026-0B0D12?logo=apple&logoColor=white">
+  <img alt="macOS Tahoe 26" src="https://img.shields.io/badge/macOS-Tahoe%2026.7.2-0B0D12?logo=apple&logoColor=white">
   <img alt="Radeon 780M gfx1103" src="https://img.shields.io/badge/GPU-Radeon%20780M%20%C2%B7%20gfx1103-FF3D2E?logo=amd&logoColor=white">
   <img alt="Metal over Vulkan" src="https://img.shields.io/badge/Metal-over%20Vulkan%20(RADV)-7C5CFF">
-  <a href="https://github.com/luuumi-dev/nullarc/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/luuumi-dev/nullarc/actions/workflows/ci.yml/badge.svg"></a>
+  <a href="https://github.com/AgnoyZ/nullarc/releases/tag/v0.4.0"><img alt="Release v0.4.0" src="https://img.shields.io/badge/release-v0.4.0-00B894"></a>
   <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/license-multi-FF2D87"></a>
 </p>
 
-<p align="center"><b>English</b> · <a href="README_RU.md">Русский</a></p>
+<p align="center"><b>English / 中文</b> · <a href="README_RU.md">Русский (upstream)</a></p>
 
 ---
 
-## Status
+## Status (`v0.4.0`)
 
-Measured on the reference machine — Firebat U6C, Ryzen 7 H 255, Radeon 780M, 2560×1600 120 Hz eDP, macOS Tahoe 26.6.2 —
-in October 2026:
+Verified on **ThinkBook 16 G6 AHP** (AMD Ryzen 7 8845H, Radeon 780M `gfx1103`, 2560×1600 120 Hz eDP, macOS Tahoe 26.7.2 `25G332`) with strict macOS AMFI enabled:
 
-| | |
+| Area | `v0.4.0` Status |
 |---|---|
-| **Desktop** | WindowServer composites on the 780M at the panel's 120 Hz. CoreAnimation runs at 119–120 fps; dragging a window, 116 fps. |
-| **Liquid Glass** | Dock, widgets, Control Center and in-app glass are drawn by the GPU with Apple's own compositor shaders (translated). |
-| **Metal in apps** | Every process gets the Metal device, sandboxed WebKit GPU processes included. About 46 apps checked with no crashes, Safari, Chess and Spotify among them. |
-| **Display sleep / wake** | Works. |
-| **First use of a new effect** | A one-time pause of about 1–3 s while its shader is translated and compiled. After that it comes from the disk cache. |
-| **Not yet** | External displays (HDMI, USB-C), hardware video decode/encode, backlight control. |
+| **Desktop & HiDPI** | WindowServer composites on the 780M at 120 Hz with Layer-3 asynchronous zero-copy scan-out (`debug.phxfb_zerocopy=1`, `debug.phxfb_zc_async=1`) and scaled HiDPI `NVMTL_PHX_SURFSHARE` zero-copy. |
+| **Hardware Cursor & Backlight** | Dedicated BAR0 128 KiB physical VRAM double-buffered DCN 3.1.4 hardware cursor (`debug.phxfb_hwcursor=1`) across native and HiDPI modes; exact eDP user-brightness restoration across display sleep/wake and mode rebinds. |
+| **10-bit SDR** | Opt-in 30-bit SDR (`ARGB2101010`, default `debug.phxfb_10bit=0`) with live 11↔22 mode-table refresh and `EBUSY` sysctl gate ([docs/ITEM47-10BIT-HDR10-BOUNDARY.md](docs/ITEM47-10BIT-HDR10-BOUNDARY.md)). |
+| **VideoToolbox (VCN 4.0.2)** | Full hardware H.264 / HEVC Main / HEVC Main10 (P010) decode and H.264 / HEVC encode via `libphxvcnvt.dylib` + `NVMTLDriver.bundle` (`NVMTL_VCNVT=1` automatic zero-`dlopen` GUI injection, WindowServer excluded). |
+| **Strict AMFI / Security** | `NMTrust.kext` (Lilu plugin) + AuxKC `NMTrustList.kext` CDHash + root-directory allow-list; runs without `AMFIPass.kext` or `amfi=0x80` / `amfi_get_out_of_my_way=0x1` ([docs/ITEM48-SECURITY-AUDIT-AND-NMTRUST.md](docs/ITEM48-SECURITY-AUDIT-AND-NMTRUST.md)). |
+| **Metal / Shader Cache / Local AI** | Persistent verified `NVC1` / `ag1` / `vkpipe1` shader caches (0.70–0.79 s warm WindowServer reconfig); Wave32 + `RADV_PERFTEST=cswave32` hard interlock; RADV Vulkan HWRT verified (`tools/rtprobe/`); local AI wrapper (`tools/ai/`). |
+| **Open / Next** | v2 `debug.phx_vram_used_bytes` accounting, opt-in idle GFXOFF, AV1/VP9 VCN 4.0.2 decode, Metal-layer RT end-to-end probe, installer v0.4.0 strict-AMFI/OTA sync. External displays and S4 sleep/wake remain deferred on this branch. |
 
-Other Radeon 780M / 760M machines (Phoenix, Hawk Point) are untested.
-
-Known bugs and gaps, ranked by severity, are tracked in [BUGS.md](BUGS.md) (in Russian).
+Active boundaries and defect history are tracked in [KNOWN_ISSUES.md](KNOWN_ISSUES.md), [BUGS.md](BUGS.md), and [docs/roadmap.md](docs/roadmap.md).
 
 ## How it works
 
 ```mermaid
 flowchart TD
-  apps["Apps · WindowServer"] -->|Metal| plugin["NVMTLDriver.bundle<br/>Metal objects on Vulkan"]
+  apps["Apps · WindowServer · VideoToolbox"] -->|Metal| plugin["NVMTLDriver.bundle<br/>Metal on Vulkan + auto VCNVT"]
   plugin -->|"AIR → SPIR-V"| xlate["libnvmtl_translate"]
   plugin -->|Vulkan| radv["Mesa RADV<br/>libvulkan_radeon.dylib"]
+  apps -->|VideoToolbox| vcnvt["libphxvcnvt.dylib<br/>H.264 / HEVC decode & encode"]
   plugin -->|IOAccelerator| accel["PhxAccel.kext<br/>NMXAccel · PhxAMDFB · PhxAGDC"]
-  radv -->|"IOKit user client"| bringup["PhxBringup.kext<br/>PSP · MES · GPUVM"]
-  bringup --> gpu[("Radeon 780M")]
-  accel -->|scan-out| panel["eDP panel · DCN 3.1.4"]
+  radv -->|"IOKit user client"| bringup["PhxBringup.kext (v2 build 36)<br/>PSP · MES · GPUVM · VCN 4.0.2"]
+  vcnvt -->|"Coherent-MC VCN"| bringup
+  bringup --> gpu[("Radeon 780M (gfx1103)")]
+  accel -->|"Async zero-copy + VRAM cursor"| panel["eDP panel · DCN 3.1.4"]
+  nmtrust["NMTrust.kext + NMTrustList.kext"] -.->|"CDHash + path allow-list"| plugin
 ```
 
 | Component | Installed in | Source | Role |
 |---|---|---|---|
-| `PhxBringup.kext` | OpenCore `EFI/OC/Kexts` | [`src/phxbringup`](src/phxbringup) | Loads firmware through the PSP, powers up GFX (SMU/IMU), starts the MES scheduler and the compute and graphics queues, gives every process its own GPUVM address space, implements the BO/submit ABI RADV uses. |
-| `PhxAccel.kext` | Auxiliary kernel collection | [`src/phxaccel`](src/phxaccel) | `NMXAccel` IOAccelerator, the `PhxAMDFB` framebuffer (VRAM pool, 120 Hz vblank, frame copy to scan-out) and `PhxAGDC` display control. |
-| `NVMTLDriver.bundle` | `/System/Library/CoreServices/CoreTypes.bundle/Contents/Library/PhxGPU`, linked from `/Library/GPUBundles` | [`src/nmplugin`](src/nmplugin) | The Metal driver plugin: Metal on Vulkan, zero-copy IOSurfaces, shader caches. |
-| `libvulkan_radeon.dylib` | `PhxGPU/nvmtl` | Mesa + [`mesa-patches-phoenix`](mesa-patches-phoenix) | RADV for gfx1103 with a Darwin winsys. |
-| `phxboot` | LaunchDaemon `local.phxboot` | [`tools/phxctl/phxboot.sh`](tools/phxctl/phxboot.sh) | Brings the GPU up at boot before WindowServer opens the panel, with fail-safes that fall back to the firmware framebuffer. |
+| `PhxBringup.kext` (v2) | OpenCore `EFI/OC/Kexts` | [`src/phxbringup/v2`](src/phxbringup/v2), [`src/phxbringup/core`](src/phxbringup/core) | PSP firmware bring-up, SMU/PM, MES queues, per-process GPUVM, 4 GiB UMA VRAM pool, CSPRNG `SurfaceShare`, and coherent-MC VCN 4.0.2 engine (`kKextBuild=36`). |
+| `PhxAccel.kext` | Auxiliary Kernel Collection (`/Library/Extensions`) | [`src/phxaccel`](src/phxaccel) | `NMXAccel` IOAccelerator, `PhxAMDFB` Layer-3 async zero-copy display pipeline, BAR0 VRAM hardware cursor, opt-in 10-bit SDR, exact eDP brightness restore, and `PhxAGDC`. |
+| `NMTrust.kext` + `NMTrustList.kext` | OpenCore `EFI/OC/Kexts` + AuxKC (`/Library/Extensions`) | [`src/nmtrust`](src/nmtrust) | Lilu plugin hooking `mac_file_check_library_validation` / `mac_file_check_mmap` to allow-list only verified driver CDHashes inside root-owned driver directories while keeping strict AMFI active system-wide. |
+| `NVMTLDriver.bundle` | `/System/Library/CoreServices/CoreTypes.bundle/Contents/Library/PhxGPU`, symlinked from `/Library/GPUBundles` | [`src/nmplugin`](src/nmplugin) | Metal-over-Vulkan plugin, zero-copy IOSurfaces, verified shader caches, `nvmtl_safe_fopen`, Wave32 NN interlock, and embedded `libnmxvt`/`libnvencvt` auto-registration (`NVMTL_VCNVT=1`). |
+| `libphxvcnvt.dylib` | `PhxGPU/nvmtl` (and embedded in `NVMTLDriver.bundle`) | [`src/vcn`](src/vcn), [`src/nmplugin/phxvcnvt*`](src/nmplugin) | VideoToolbox H.264 / HEVC Main / HEVC Main10 hardware decoder and H.264 / HEVC hardware encoder for VCN 4.0.2. |
+| `libvulkan_radeon.dylib` | `PhxGPU/nvmtl` | Mesa + [`mesa-patches-phoenix`](mesa-patches-phoenix) | RADV for `gfx1103` with Darwin winsys. |
+| v2 Boot & Feature Daemons | `/Library/LaunchDaemons/local.phxv2startup.plist`, `local.nullarc.phx-{zerocopy,power-tune,vcn,m2-rearm}.plist` | [`docs/V2-STARTUP.md`](docs/V2-STARTUP.md), [`tools/installer`](tools/installer) | Sealed `boot_args_sha256` GPU bring-up, zero-copy/hwcursor arming, SMU/CPPC power tuning, and VCN 4.0.2 firmware staging with per-feature kill switches. |
 
-`libnvmtl_translate.dylib` (Metal AIR → SPIR-V, LGPL-3.0, based on metal2vulkan) ships prebuilt with NullMoth's
-plugin; its source is attached to every release. The `NVMTL` prefix is NullMoth's too: none of this is an NVIDIA driver.
+`libnvmtl_translate.dylib` (Metal AIR → SPIR-V, LGPL-3.0, based on `metal2vulkan`) ships prebuilt with NullMoth's plugin. The `NVMTL` prefix comes from NullMoth as well: none of this is an NVIDIA driver.
 
 ## Installing
 
-Download `nullarc-<version>.zip` from the [releases page](https://github.com/luuumi-dev/nullarc/releases) and follow
-**[docs/INSTALL.md](docs/INSTALL.md)**. In short: add `PhxBringup.kext` and the boot-args to OpenCore, reboot, run
-`sudo ./install.sh --windowserver` from the release folder, reboot twice.
+Download `nullarc-v0.4.0-macos26-x86_64.tar.gz` and `SHA256SUMS.txt` from the **[AgnoyZ/nullarc Releases page](https://github.com/AgnoyZ/nullarc/releases)** and follow **[docs/INSTALL.md](docs/INSTALL.md)**.
 
-> [!WARNING]
-> WindowServer only loads an ad-hoc signed driver with AMFI relaxed (`amfi=0x80`, `amfi_get_out_of_my_way=0x1`).
-> That turns library validation off system-wide and FairPlay playback (Apple TV+, Netflix in Safari) stops working.
-> `uninstall.sh` and the guide's last section undo everything.
+> [!IMPORTANT]
+> - With `NMTrust.kext` + AuxKC `NMTrustList.kext`, **do not** enable `AMFIPass.kext` or `amfi=0x80` / `amfi_get_out_of_my_way=0x1`: strict macOS AMFI and Library Validation stay enabled.
+> - Whenever you rebuild or re-sign `NVMTLDriver.bundle` or GPU dylibs, regenerate `/Library/Extensions/NMTrustList.kext` with `tools/security/gen-cdhash-manifest.py --emit-trust-list-kext` and rebuild AuxKC before rebooting.
+> - Never overwrite or `codesign` a live `/System/.../NVMTLDriver.bundle` in place (causes WindowServer `SIGBUS`); stage, sign, and atomically swap via `renamex_np(RENAME_SWAP)`. Always edit `nvrm610.conf` in place to preserve its hardlink inode.
+> - `phxdebug=1` must remain in `boot-args` while userspace `mesboot` bootstraps KIQ/MES via root-gated debug selectors; any `boot-args` edit on a v2-sealed host requires updating `boot_args_sha256` in `/Users/Shared/phx-v2/startup/startup-config.{m2,trial}.json`.
 
-## Building
+## Building & Testing
 
-On the Mac (Command Line Tools, [MacKernelSDK](https://github.com/acidanthera/MacKernelSDK)):
+On macOS (Xcode Command Line Tools + [MacKernelSDK](https://github.com/acidanthera/MacKernelSDK)):
 
 ```sh
-sh src/phxbringup/build.sh /path/to/MacKernelSDK      # PhxBringup.kext
-sh src/phxaccel/build.sh /path/to/MacKernelSDK        # PhxAccel.kext
+sh src/phxbringup/v2/build.sh /path/to/MacKernelSDK   # PhxBringup.kext (v2, kKextBuild=36)
+sh src/phxaccel/build.sh /path/to/MacKernelSDK        # PhxAccel.kext (0.3)
+sh src/nmtrust/build.sh /path/to/MacKernelSDK         # NMTrust.kext (1.0.0, Lilu plugin)
+sh src/nmplugin/build.sh                              # NVMTLDriver.bundle
+sh src/nmplugin/build-phxvcnvt.sh                     # libphxvcnvt.dylib
 ```
 
-The plugin builds from `src/nmplugin/NVMTLDevice.m`, which includes the rest of `src/nmplugin`. RADV: Mesa
-`f5cb8ee0` + Cobalt64's Darwin patches + [`mesa-patches-phoenix`](mesa-patches-phoenix/README.txt).
-
-Unit tests (firmware parsing, IP discovery) run on Linux or macOS and in CI:
+Unit and offline regression suites run without touching the live system:
 
 ```sh
-make fixtures   # Phoenix firmware from linux-firmware
 make test
+make test-security
 ```
 
-## Notable fixes
-
-- **Zero-copy IOSurfaces** — textures are linear images over the surface's own pages; WindowServer CPU 77 % → 36 %.
-- **Surface keep cache** — CoreAnimation re-wraps the same IOSurfaces every frame; keeping their imports took a dragged window from 64–69 to 116 fps.
-- **VRAM pool** — per-allocation contiguous memory fragmented after hours and display wake froze; one 512 MB pool now.
-- **RADV mutable descriptor lists** — indexed by the sorted binding order instead of the original one; broke CoreImage blurs and Tahoe's layered icons.
-- **Nested loop unrolling (Mesa 0006)** — a new compositor shader variant compiled ~2 s in RADV, one loop level per optimisation round; now ~1 s with identical code.
+See [tools/installer/README.md](tools/installer/README.md) for the offline-tested installer/audit CLI and [tools/ai/README.md](tools/ai/README.md) for Wave32-interlocked local AI inference on RADV Vulkan.
 
 ## The name
 
@@ -142,9 +122,8 @@ See the [brand guide](assets/brand/README.md).
 
 Several licenses apply; see [LICENSE](LICENSE), [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and [LICENSES/](LICENSES).
 
-- Code written for nullarc (`src/phxbringup`, `tools/phxctl`, …): MIT, or GPL-2.0-only at your option.
+- Code written for nullarc (`src/phxbringup`, `src/nmtrust`, `src/vcn`, `tools/phxctl`, `tools/installer`, …): MIT, or GPL-2.0-only at your option.
 - `src/phxaccel`, `src/nmplugin`, `tools/nvmtl-patches`: derived from NullMoth's macOS driver, **PolyForm Noncommercial 1.0.0** — no commercial use.
 - `mesa-patches-phoenix`: MIT, as Mesa. Release packages also carry LGPL-3.0 (shader translator), LLVM and AMD firmware; see the notices.
 
-Built on the work of the Linux `amdgpu` team, Mesa, NullMoth, [Cobalt64](https://cobalt64.com),
-[Acidanthera](https://github.com/acidanthera) and the AMD-OSX community.
+Forked from and built on the work of **[luuumi-dev/nullarc](https://github.com/luuumi-dev/nullarc)**, the Linux `amdgpu` team, Mesa, NullMoth, [Cobalt64](https://cobalt64.com), [Acidanthera](https://github.com/acidanthera), and the AMD-OSX community.
