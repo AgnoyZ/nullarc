@@ -248,7 +248,13 @@ class Env:
 
     def backup_dirs(self) -> list[Path]:
         base = self.root / "private/var/db/nullarc-installer"
-        return sorted(p for p in base.iterdir() if p.is_dir()) if base.is_dir() else []
+        if not base.is_dir():
+            return []
+        # The OTA PhxGPU snapshot also lives here; only transaction
+        # directories (those carrying a manifest) are install backups.
+        return sorted(p for p in base.iterdir()
+                      if p.is_dir() and p.name != "ota-phxgpu"
+                      and (p / "manifest.json").is_file())
 
 
 # --------------------------------------------------------------------------- #
@@ -326,14 +332,16 @@ def make_root(root: Path) -> None:
 
     daemons = root / "Library/LaunchDaemons"
     daemons.mkdir(parents=True)
-    for name in ("local.phxboot.plist", "local.nullarc.phx-power-tune.plist",
+    # v0.4.0 daemons plus the legacy phxboot plist (present on upgraded machines).
+    for name in ("local.phxboot.plist", "local.phxv2startup.plist",
+                 "local.nullarc.phx-vcn.plist", "local.nullarc.phx-power-tune.plist",
                  "local.nullarc.phx-m2-rearm.plist", "local.nullarc.phx-zerocopy.plist"):
         _write_plist(daemons / name, {"Label": name[:-6], "RunAtLoad": True})
     _write_plist(daemons / "com.example.unrelated.plist", {"Label": "com.example.unrelated"})
 
     support = root / "Library/Application Support/NullArc"
     support.mkdir(parents=True)
-    for name in ("phx-power-tune.sh", "phx-m2-rearm.sh", "phx-zerocopy.sh"):
+    for name in ("phx-power-tune.sh", "phx-m2-rearm.sh", "phx-zerocopy.sh", "phx-vcn.sh"):
         (support / name).write_text("#!/bin/bash\n# old\n")
 
     shared = root / "Users/Shared/gpu"
@@ -369,11 +377,16 @@ def make_stage(stage: Path) -> None:
     _kext(stage / "PhxAccel.kext", "com.luuumi.PhxAccel", "9.9",
           "PhxAccel", b"new-kext")
 
-    for name in ("local.phxboot.plist", "local.nullarc.phx-power-tune.plist",
-                 "local.nullarc.phx-m2-rearm.plist", "local.nullarc.phx-zerocopy.plist"):
+    for name in ("local.phxv2startup.plist", "local.nullarc.phx-vcn.plist",
+                 "local.nullarc.phx-power-tune.plist", "local.nullarc.phx-m2-rearm.plist",
+                 "local.nullarc.phx-zerocopy.plist"):
         _write_plist(stage / "LaunchDaemons" / name, {"Label": name[:-6], "RunAtLoad": True})
+    # A v0.4.0 release may still carry the legacy plist; the installer must
+    # ignore it rather than freshly install it.
+    _write_plist(stage / "LaunchDaemons/local.phxboot.plist",
+                 {"Label": "local.phxboot", "RunAtLoad": True})
     (stage / "NullArc").mkdir()
-    for name in ("phx-power-tune.sh", "phx-m2-rearm.sh", "phx-zerocopy.sh"):
+    for name in ("phx-power-tune.sh", "phx-m2-rearm.sh", "phx-zerocopy.sh", "phx-vcn.sh"):
         (stage / "NullArc" / name).write_text("#!/bin/bash\n# new\n")
 
     _kext(stage / "EFI/OC/Kexts/PhxBringup.kext", "org.drip.PhxBringup", "2.0.0",
@@ -452,6 +465,8 @@ class AuditTest(InstallerTestCase):
         self.assertIn("com.apple.driver.AppleMobileDevice", ids)
         self.assertIn("com.luuumi.PhxAccel", {r["bundle_id"] for r in data["auxkc"]["nullarc"]})
         self.assertTrue(any(k == "phxzc-off" and v for k, v in data["kill_switches"].items()))
+        self.assertIn("local.phxboot.plist", data["daemons"]["legacy_present"])
+        self.assertTrue(any("legacy daemon" in w for w in data["warnings"]))
         self.assertTrue(data["components"]["phxbringup-efi"]["mounted"])
         self.assertEqual(len(data["backups"]), 1)
         self.assertEqual(data["backups"][0]["rollback_scripts"][0]["bash_n"], "PASS")
@@ -540,11 +555,13 @@ class InstallHappyPathTest(InstallerTestCase):
         manifest = json.loads((backup / "manifest.json").read_text())
         self.assertIn("com.highpoint-tech.kext.HighPointIOP", manifest["preserved_auxkc"])
 
-        # 5. Daemons and EFI.
+        # 5. Daemons and EFI.  The live legacy plist survives untouched (an
+        # upgrade must not delete it); the five v0.4.0 plists are installed.
         self.assertEqual(
             model_list(self.env.root / "Library/LaunchDaemons"),
             sorted(["com.example.unrelated.plist", "local.phxboot.plist",
-                    "local.nullarc.phx-m2-rearm.plist", "local.nullarc.phx-power-tune.plist",
+                    "local.phxv2startup.plist", "local.nullarc.phx-m2-rearm.plist",
+                    "local.nullarc.phx-power-tune.plist", "local.nullarc.phx-vcn.plist",
                     "local.nullarc.phx-zerocopy.plist"]))
         self.assertEqual((self.efi_kext / "Contents/MacOS/PhxBringup").read_text(), "new-bringup")
 
@@ -631,8 +648,9 @@ class RollbackTest(InstallerTestCase):
                           "PhxAccel").read_text(), "old-kext")
         self.assertEqual(model_list(root / "Library/LaunchDaemons"),
                          sorted(["com.example.unrelated.plist", "local.phxboot.plist",
-                                 "local.nullarc.phx-m2-rearm.plist",
+                                 "local.phxv2startup.plist", "local.nullarc.phx-m2-rearm.plist",
                                  "local.nullarc.phx-power-tune.plist",
+                                 "local.nullarc.phx-vcn.plist",
                                  "local.nullarc.phx-zerocopy.plist"]))
 
 
@@ -661,7 +679,9 @@ class UninstallTest(InstallerTestCase):
         daemons = model_list(root / "Library/LaunchDaemons")
         self.assertIn("com.example.unrelated.plist", daemons)
         self.assertNotIn("local.phxboot.plist", daemons)
+        self.assertNotIn("local.phxv2startup.plist", daemons)
         self.assertNotIn("local.nullarc.phx-power-tune.plist", daemons)
+        self.assertNotIn("local.nullarc.phx-vcn.plist", daemons)
 
         # The EFI kext is deliberately opt-in for uninstall: it must survive.
         self.assertTrue((root / "Volumes/EFI/EFI/OC/Kexts/PhxBringup.kext").is_dir())
