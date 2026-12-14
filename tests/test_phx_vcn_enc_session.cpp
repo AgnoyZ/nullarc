@@ -280,6 +280,31 @@ void testMemoryPlan() {
     assert(plan.alignedWidth == 3840 && plan.alignedHeight == 2160);
     assert(plan.collocBytes == 0);
     assert(plan.totalBytes < (58ull << 20));
+
+    // 10-bit is HEVC Main10 only (H.264 10-bit and other depths fail closed).
+    cfg.bitDepth = 10;
+    cfg.codec = Codec::H264;
+    assert(!planEncodeMemory(cfg, plan));
+    cfg.bitDepth = 12;
+    cfg.codec = Codec::Hevc;
+    assert(!planEncodeMemory(cfg, plan));
+
+    // 1080p HEVC Main10 P010 doubles input/DPB plane sizes (radv dpb_image_sizes x2).
+    cfg.bitDepth = 10;
+    cfg.codec = Codec::Hevc;
+    cfg.width = 1920;
+    cfg.height = 1080;
+    assert(planEncodeMemory(cfg, plan));
+    assert(plan.alignedWidth == 1920 && plan.alignedHeight == 1088);
+    assert(plan.inputPitch == 2048u);       // element/sample pitch
+    assert(plan.inputRowBytes == 4096u);    // P010: 2 bytes per sample
+    assert(plan.inputLumaSize == 4456448u); // 4096 * 1088
+    assert(plan.inputChromaSize == 2228224u);  // 4096 * 544
+    assert(plan.dpbPitch == 2048u);
+    assert(plan.dpbLumaSize == 4456448u);   // 2048 * 1088 * 2
+    assert(plan.dpbChromaSize == 2228224u); // (2048 * 1088 / 2) * 2
+    assert(plan.dpbTotalBytes == 2ull * (plan.dpbLumaSize + plan.dpbChromaSize));
+    assert(plan.totalBytes < (58ull << 20));
 }
 
 void testParameterSetsWithExistingParsers() {
@@ -324,11 +349,35 @@ void testParameterSetsWithExistingParsers() {
     const HevcSps &pHevcSps = hevc.sps(0);
     const HevcPps &pHevcPps = hevc.pps(0);
     assert(pHevcSps.valid && pHevcPps.valid);
+    assert(pHevcSps.generalProfileIdc == 1u);  // Main
+    assert(pHevcSps.bitDepthLumaMinus8 == 0u && pHevcSps.bitDepthChromaMinus8 == 0u);
+    assert(pHevcSps.maxBitDepth() == 8u);
     assert(pHevcSps.picWidthInLumaSamples == 1920u);
     assert(pHevcSps.picHeightInLumaSamples == 1088u);
     assert(pHevcSps.sampleAdaptiveOffsetEnabledFlag == false);
     assert(pHevcSps.ampEnabledFlag == false);
     assert(pHevcPps.cuQpDeltaEnabledFlag == true);
+
+    // HEVC Main10 VPS/SPS/PPS: profile_idc=2, bit_depth_luma/chroma_minus8=2.
+    cfg.bitDepth = 10;
+    const auto vps10 = buildHevcVps(cfg);
+    const auto sps10 = buildHevcSps(cfg);
+    const auto pps10 = buildHevcPps();
+    HevcParser hevc10;
+    assert(hevc10.parseNal(vps10.data(), vps10.size()).ok);
+    assert(hevc10.parseNal(sps10.data(), sps10.size()).ok);
+    assert(hevc10.parseNal(pps10.data(), pps10.size()).ok);
+    const HevcVps &pVps10 = hevc10.vps(0);
+    const HevcSps &pSps10 = hevc10.sps(0);
+    const HevcPps &pPps10 = hevc10.pps(0);
+    assert(pVps10.valid && pSps10.valid && pPps10.valid);
+    assert(pVps10.generalProfileIdc == 2u);  // Main 10
+    assert(pSps10.generalProfileIdc == 2u);
+    assert(pSps10.bitDepthLumaMinus8 == 2u && pSps10.bitDepthChromaMinus8 == 2u);
+    assert(pSps10.maxBitDepth() == 10u);
+    assert(pSps10.picWidthInLumaSamples == 1920u);
+    assert(pSps10.picHeightInLumaSamples == 1088u);
+    assert(pPps10.cuQpDeltaEnabledFlag == true);
 }
 
 void testAnnexBAndBgraConversion() {
@@ -428,6 +477,24 @@ void testEncodeSessionFlow(Codec codec) {
         }
         assert(foundEncParams);
 
+        // 8-bit IPPP path must keep Mesa's 256B_D swizzle and 8-bit NV12/P010-off formats.
+        bool foundCtx = false, foundInputFmt = false, foundOutputFmt = false;
+        for (const auto &pkg : sub.pkgs) {
+            if (pkg.cmd == kCmdCtx) {
+                foundCtx = true;
+                assert(pkg.payload[2] == kRecSwizzle256BD);
+            } else if (pkg.cmd == kCmdInputFormat) {
+                foundInputFmt = true;
+                assert(pkg.payload.size() == 7u);
+                assert(pkg.payload[5] == kColorBitDepth8);
+                assert(pkg.payload[6] == kColorPackingNv12);
+            } else if (pkg.cmd == kCmdOutputFormat) {
+                foundOutputFmt = true;
+                assert(pkg.payload[3] == kColorBitDepth8);
+            }
+        }
+        assert(foundCtx && foundInputFmt && foundOutputFmt);
+
         if (i == 2u) {
             // Dynamic CBR rate-control reconfiguration mid-stream
             assert(session.reconfigureRateControl(3000000u, 3000000u, RateControlMode::Cbr) == 0);
@@ -446,6 +513,157 @@ void testEncodeSessionFlow(Codec codec) {
         if (pkg.cmd == kOpCloseSession)
             sawClose = true;
     assert(sawClose);
+}
+
+void testHevcMain10P010Flow() {
+    MockEncodeTransport transport;
+    EncodeSession session;
+    EncodeConfig cfg{};
+    cfg.codec = Codec::Hevc;
+    cfg.bitDepth = 10;
+    cfg.width = 640;
+    cfg.height = 360;
+    cfg.fpsNum = 30;
+    cfg.fpsDen = 1;
+    cfg.gopLength = 2;
+
+    assert(session.open(transport, cfg) == 0);
+    assert(transport.liveAllocs() == 5u);
+    const EncodeMemoryPlan &plan = session.memoryPlan();
+    assert(plan.inputPitch == 768u);
+    assert(plan.inputRowBytes == 1536u);
+    assert(plan.inputLumaSize == 565248u);   // 1536 * 368
+    assert(plan.inputChromaSize == 282624u); // 1536 * 184
+
+    // Allocation order in open(): sessionCtx, dpb, input, bitstream, feedback.
+    assert(transport.allocs.size() == 5u);
+    auto &inputAlloc = transport.allocs[2];
+    assert(inputAlloc->mem.size() == plan.inputLumaSize + plan.inputChromaSize);
+
+    const uint32_t srcStrideY = cfg.width * 2u + 8u;  // extra row padding on source
+    const uint32_t srcStrideUV = cfg.width * 2u + 4u;
+    std::vector<uint8_t> yPlane(static_cast<size_t>(srcStrideY) * cfg.height, 0u);
+    std::vector<uint8_t> uvPlane(static_cast<size_t>(srcStrideUV) * (cfg.height / 2u), 0u);
+    for (uint32_t y = 0; y < cfg.height; ++y) {
+        for (uint32_t x = 0; x < cfg.width; ++x) {
+            const uint16_t v = static_cast<uint16_t>(64u + ((x + y * 3u) & 0x3FFu));
+            yPlane[static_cast<size_t>(y) * srcStrideY + x * 2u + 0u] =
+                static_cast<uint8_t>(v & 0xFFu);
+            yPlane[static_cast<size_t>(y) * srcStrideY + x * 2u + 1u] =
+                static_cast<uint8_t>(v >> 8);
+        }
+    }
+    for (uint32_t cy = 0; cy < cfg.height / 2u; ++cy) {
+        for (uint32_t cx = 0; cx < cfg.width; ++cx) {
+            const uint16_t v = static_cast<uint16_t>(256u + ((cx + cy) & 0xFFu));
+            uvPlane[static_cast<size_t>(cy) * srcStrideUV + cx * 2u + 0u] =
+                static_cast<uint8_t>(v & 0xFFu);
+            uvPlane[static_cast<size_t>(cy) * srcStrideUV + cx * 2u + 1u] =
+                static_cast<uint8_t>(v >> 8);
+        }
+    }
+
+    EncodeFrameInput in{};
+    in.format = EncodePixelFormat::P010;
+    in.plane0 = yPlane.data();
+    in.stride0 = srcStrideY;
+    in.plane1 = uvPlane.data();
+    in.stride1 = srcStrideUV;
+    EncodeFrameOutput out{};
+
+    // Format/depth mismatches fail closed without submitting an encode.
+    EncodeFrameInput bad{};
+    bad.format = EncodePixelFormat::Nv12;
+    bad.plane0 = yPlane.data();
+    bad.stride0 = srcStrideY;
+    bad.plane1 = uvPlane.data();
+    bad.stride1 = srcStrideUV;
+    assert(session.encodeFrame(bad, out) == -EINVAL);
+    EncodeFrameInput badP1 = in;
+    badP1.plane1 = nullptr;
+    assert(session.encodeFrame(badP1, out) == -EINVAL);
+
+    assert(session.encodeFrame(in, out) == 0);
+    assert(out.isIdr && out.frameIndex == 0u && out.poc == 0u);
+    assert(out.annexB.size() > 64u);
+
+    // P010 copy verification: active rows, right edge replication, and bottom replication.
+    const uint8_t *dstY = inputAlloc->mem.data();
+    const uint8_t *dstUV = inputAlloc->mem.data() + plan.inputLumaSize;
+    const uint32_t lumaRowBytes = cfg.width * 2u;
+    for (uint32_t y = 0; y < cfg.height; ++y) {
+        const uint8_t *srcRow = yPlane.data() + static_cast<size_t>(y) * srcStrideY;
+        const uint8_t *dstRow = dstY + static_cast<size_t>(y) * plan.inputRowBytes;
+        assert(memcmp(dstRow, srcRow, lumaRowBytes) == 0);
+        for (uint32_t x = lumaRowBytes; x < plan.inputRowBytes; x += 2u) {
+            assert(dstRow[x + 0u] == dstRow[lumaRowBytes - 2u]);
+            assert(dstRow[x + 1u] == dstRow[lumaRowBytes - 1u]);
+        }
+    }
+    for (uint32_t y = cfg.height; y < plan.alignedHeight; ++y) {
+        assert(memcmp(dstY + static_cast<size_t>(y) * plan.inputRowBytes,
+                      dstY + static_cast<size_t>(cfg.height - 1u) * plan.inputRowBytes,
+                      plan.inputRowBytes) == 0);
+    }
+    for (uint32_t cy = 0; cy < cfg.height / 2u; ++cy) {
+        const uint8_t *srcRow = uvPlane.data() + static_cast<size_t>(cy) * srcStrideUV;
+        const uint8_t *dstRow = dstUV + static_cast<size_t>(cy) * plan.inputRowBytes;
+        assert(memcmp(dstRow, srcRow, lumaRowBytes) == 0);
+        for (uint32_t x = lumaRowBytes; x < plan.inputRowBytes; x += 4u) {
+            assert(memcmp(dstRow + x, dstRow + lumaRowBytes - 4u, 4u) == 0);
+        }
+    }
+    for (uint32_t cy = cfg.height / 2u; cy < plan.alignedHeight / 2u; ++cy) {
+        assert(memcmp(dstUV + static_cast<size_t>(cy) * plan.inputRowBytes,
+                      dstUV + static_cast<size_t>(cfg.height / 2u - 1u) * plan.inputRowBytes,
+                      plan.inputRowBytes) == 0);
+    }
+
+    // Verify VCN 4.0 Main10 message fields in the submitted IB.
+    const auto &sub = transport.submissions.back();
+    bool sawInput = false, sawOutput = false, sawCtx = false, sawParams = false;
+    for (const auto &pkg : sub.pkgs) {
+        if (pkg.cmd == kCmdInputFormat) {
+            sawInput = true;
+            assert(pkg.payload.size() == 7u);
+            assert(pkg.payload[0] == kColorVolumeBt709);
+            assert(pkg.payload[1] == kColorSpaceYuv);
+            assert(pkg.payload[2] == 0u);
+            assert(pkg.payload[3] == kChromaSubsampling420);
+            assert(pkg.payload[4] == kChromaLocationInterstitial);
+            assert(pkg.payload[5] == kColorBitDepth10);
+            assert(pkg.payload[6] == kColorPackingP010);
+        } else if (pkg.cmd == kCmdOutputFormat) {
+            sawOutput = true;
+            assert(pkg.payload.size() == 4u);
+            assert(pkg.payload[2] == kChromaLocationInterstitial);
+            assert(pkg.payload[3] == kColorBitDepth10);
+        } else if (pkg.cmd == kCmdCtx) {
+            sawCtx = true;
+            assert(pkg.payload.size() == 6u + kMaxReconstructedPictures * 4u + 2u +
+                                           kMaxReconstructedPictures * 4u + 5u);
+            assert(pkg.payload[2] == kRecSwizzle10BitVcn4);
+            assert(pkg.payload[3] == plan.dpbPitch);
+            assert(pkg.payload[4] == plan.dpbPitch);
+            assert(pkg.payload[5] == plan.dpbSlots);
+        } else if (pkg.cmd == kCmdEncParams) {
+            sawParams = true;
+            assert(pkg.payload.size() == 11u);
+            assert(pkg.payload[6] == plan.inputPitch);
+            assert(pkg.payload[7] == plan.inputPitch);
+            assert(pkg.payload[8] == kInputSwizzleLinear);
+        }
+    }
+    assert(sawInput && sawOutput && sawCtx && sawParams);
+
+    // Second frame is a P frame using the same P010 path.
+    assert(session.encodeFrame(in, out) == 0);
+    assert(!out.isIdr && out.frameIndex == 1u);
+    assert(session.framesEncoded() == 2u);
+
+    session.close();
+    assert(!session.isOpen());
+    assert(transport.liveAllocs() == 0u);
 }
 
 void testFaultPaths() {
@@ -480,7 +698,8 @@ int main() {
     testAnnexBAndBgraConversion();
     testEncodeSessionFlow(Codec::H264);
     testEncodeSessionFlow(Codec::Hevc);
+    testHevcMain10P010Flow();
     testFaultPaths();
-    printf("test_phx_vcn_enc_session: OK (H.264 + HEVC + parser cross-check + DPB ping-pong + RC reconfig + faults)\n");
+    printf("test_phx_vcn_enc_session: OK (H.264 + HEVC + HEVC Main10 P010 + parser cross-check + DPB ping-pong + RC reconfig + faults)\n");
     return 0;
 }

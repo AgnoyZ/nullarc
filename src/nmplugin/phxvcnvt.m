@@ -34,6 +34,8 @@
 
 static _Atomic(uint32_t) gFactoryCallsAvc;
 static _Atomic(uint32_t) gFactoryCallsHevc;
+static _Atomic(uint32_t) gFactoryCallsVp9;
+static _Atomic(uint32_t) gFactoryCallsAv1;
 static _Atomic(uint32_t) gFactoryCallsOther;
 static _Atomic(uint32_t) gSupportedCodecCalls;
 static _Atomic(int) gLastDecline;
@@ -50,8 +52,13 @@ uint32_t PhxVcnVtFactoryCalls(uint32_t codec) {
         return atomic_load(&gFactoryCallsAvc);
     if (codec == 0x68766331u)  // 'hvc1'
         return atomic_load(&gFactoryCallsHevc);
+    if (codec == 0x76703039u)  // 'vp09'
+        return atomic_load(&gFactoryCallsVp9);
+    if (codec == 0x61763031u)  // 'av01'
+        return atomic_load(&gFactoryCallsAv1);
     if (codec == 0)
         return atomic_load(&gFactoryCallsAvc) + atomic_load(&gFactoryCallsHevc) +
+               atomic_load(&gFactoryCallsVp9) + atomic_load(&gFactoryCallsAv1) +
                atomic_load(&gFactoryCallsOther);
     return atomic_load(&gFactoryCallsOther);
 }
@@ -78,6 +85,8 @@ const char *PhxVcnVtLastDeclineReason(void) {
 void PhxVcnVtResetDiagnostics(void) {
     atomic_store(&gFactoryCallsAvc, 0u);
     atomic_store(&gFactoryCallsHevc, 0u);
+    atomic_store(&gFactoryCallsVp9, 0u);
+    atomic_store(&gFactoryCallsAv1, 0u);
     atomic_store(&gFactoryCallsOther, 0u);
     atomic_store(&gSupportedCodecCalls, 0u);
     atomic_store(&gLastDecline, kDeclineNone);
@@ -278,6 +287,10 @@ int PhxVcnVtProfileSupported(CMFormatDescriptionRef fmt) {
         return h264FormatSupported(fmt);
     if (subType == 0x68766331u)  // 'hvc1'
         return hevcFormatSupported(fmt);
+    if (subType == 0x76703039u)  // 'vp09'
+        return PhxVcnVtVp9Disabled() ? 0 : PhxVcnVtVp9Av1FormatSupported(fmt);
+    if (subType == 0x61763031u)  // 'av01'
+        return PhxVcnVtAv1Disabled() ? 0 : PhxVcnVtVp9Av1FormatSupported(fmt);
     return 0;
 }
 
@@ -289,10 +302,16 @@ int PhxVcnVtProfileSupported(CMFormatDescriptionRef fmt) {
 // argument and calls it as (codec, allocator, instanceOut). These trampolines only count and
 // classify; phxvcnvt_decoder.mm creates the object.
 static int phxvcnvtIsSupportedCodec(uint32_t codec) {
-    return codec == 0x61766331u ||  // 'avc1'
-           codec == 0x61766333u ||  // 'avc3'
-           codec == 0x68766331u ||  // 'hvc1'
-           codec == 0x68657631u;    // 'hev1'
+    if (codec == 0x61766331u ||  // 'avc1'
+        codec == 0x61766333u ||  // 'avc3'
+        codec == 0x68766331u ||  // 'hvc1'
+        codec == 0x68657631u)    // 'hev1'
+        return 1;
+    if (codec == 0x76703039u)  // 'vp09'
+        return !PhxVcnVtVp9Disabled();
+    if (codec == 0x61763031u)  // 'av01'
+        return !PhxVcnVtAv1Disabled();
+    return 0;
 }
 
 static void phxvcnvtNoteResult(uint32_t codec, int32_t status) {
@@ -316,6 +335,22 @@ static int32_t phxvcnvtCreateAvc(FourCharCode codec, CFAllocatorRef allocator, v
 
 static int32_t phxvcnvtCreateHevc(FourCharCode codec, CFAllocatorRef allocator, void **out) {
     atomic_fetch_add(&gFactoryCallsHevc, 1u);
+    atomic_fetch_add(&gSupportedCodecCalls, 1u);
+    const int32_t status = PhxVcnVtCreateInstance((uint32_t)codec, allocator, out);
+    phxvcnvtNoteResult((uint32_t)codec, status);
+    return status;
+}
+
+static int32_t phxvcnvtCreateVp9(FourCharCode codec, CFAllocatorRef allocator, void **out) {
+    atomic_fetch_add(&gFactoryCallsVp9, 1u);
+    atomic_fetch_add(&gSupportedCodecCalls, 1u);
+    const int32_t status = PhxVcnVtCreateInstance((uint32_t)codec, allocator, out);
+    phxvcnvtNoteResult((uint32_t)codec, status);
+    return status;
+}
+
+static int32_t phxvcnvtCreateAv1(FourCharCode codec, CFAllocatorRef allocator, void **out) {
+    atomic_fetch_add(&gFactoryCallsAv1, 1u);
     atomic_fetch_add(&gSupportedCodecCalls, 1u);
     const int32_t status = PhxVcnVtCreateInstance((uint32_t)codec, allocator, out);
     phxvcnvtNoteResult((uint32_t)codec, status);
@@ -354,12 +389,28 @@ int NMXVT_Register(int rating) {
         @"VTRating" : @(effectiveRating),
         @"VTIsHardwareAccelerated" : @YES,
     };
+    NSDictionary *vp9Info = @{
+        @"CMClassImplementationID" : @"org.nullarc.phxvcnvt.vp9",
+        @"VTRating" : @(effectiveRating),
+        @"VTIsHardwareAccelerated" : @YES,
+    };
+    NSDictionary *av1Info = @{
+        @"CMClassImplementationID" : @"org.nullarc.phxvcnvt.av1",
+        @"VTRating" : @(effectiveRating),
+        @"VTIsHardwareAccelerated" : @YES,
+    };
 
     const int32_t avcRc =
         reg(0x61766331u, (__bridge CFDictionaryRef)avcInfo, (void *)&phxvcnvtCreateAvc);
     const int32_t hevcRc =
         reg(0x68766331u, (__bridge CFDictionaryRef)hevcInfo, (void *)&phxvcnvtCreateHevc);
-    const int ok = avcRc == 0 && hevcRc == 0;
+    int32_t vp9Rc = 0;
+    if (!PhxVcnVtVp9Disabled())
+        vp9Rc = reg(0x76703039u, (__bridge CFDictionaryRef)vp9Info, (void *)&phxvcnvtCreateVp9);
+    int32_t av1Rc = 0;
+    if (!PhxVcnVtAv1Disabled())
+        av1Rc = reg(0x61763031u, (__bridge CFDictionaryRef)av1Info, (void *)&phxvcnvtCreateAv1);
+    const int ok = avcRc == 0 && hevcRc == 0 && vp9Rc == 0 && av1Rc == 0;
     atomic_store(&gRegistered, ok ? 1 : 0);
 #if !defined(PHXVCNVT_TEST_REGISTER)
     if (ok) {
@@ -370,7 +421,13 @@ int NMXVT_Register(int rating) {
 #endif
     if (ok)
         return 0;
-    return avcRc != 0 ? avcRc : hevcRc;
+    if (avcRc != 0)
+        return avcRc;
+    if (hevcRc != 0)
+        return hevcRc;
+    if (vp9Rc != 0)
+        return vp9Rc;
+    return av1Rc;
 }
 
 // -------------------------------------------------------------------------------------------------

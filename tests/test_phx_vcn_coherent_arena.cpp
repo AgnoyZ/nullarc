@@ -14,10 +14,12 @@
 #include <stdint.h>
 #include <stdio.h>
 
+#include "vcn/phx_av1_probs.h"
 #include "vcn/phx_h264_vcn.h"
 #include "vcn/phx_hevc_vcn.h"
 #include "vcn/phx_vcn_coherent_arena.h"
 #include "vcn/phx_vcn_session.h"
+#include "vcn/phx_vp9_probs.h"
 
 using namespace phx_vcn;
 
@@ -41,6 +43,16 @@ void testSurfaceSizingMatchesDecoders() {
         {PHXN_VCN_CODEC_HVC1, 1920, 1080, 10, 64},
         {PHXN_VCN_CODEC_HVC1, 3840, 2160, 8, 32},
         {PHXN_VCN_CODEC_HVC1, 3840, 2160, 10, 64},
+        {PHXN_VCN_CODEC_VP9, 320, 240, 8, 64},
+        {PHXN_VCN_CODEC_VP9, 1920, 1080, 8, 64},
+        {PHXN_VCN_CODEC_VP9, 1920, 1080, 10, 64},
+        {PHXN_VCN_CODEC_VP9, 3840, 2160, 8, 64},
+        {PHXN_VCN_CODEC_VP9, 3840, 2160, 10, 64},
+        {PHXN_VCN_CODEC_AV1, 320, 240, 8, 64},
+        {PHXN_VCN_CODEC_AV1, 1920, 1080, 8, 64},
+        {PHXN_VCN_CODEC_AV1, 1920, 1080, 10, 64},
+        {PHXN_VCN_CODEC_AV1, 3840, 2160, 8, 64},
+        {PHXN_VCN_CODEC_AV1, 3840, 2160, 10, 64},
     };
     for (const Geometry &g : cases) {
         const uint64_t planned = coherentSurfaceBytes(g.width, g.height, g.bitDepth, g.align);
@@ -68,10 +80,17 @@ void testHwContextSizingMatchesSession() {
         {PHXN_VCN_CODEC_HVC1, 1920, 1080, 8, 4},
         {PHXN_VCN_CODEC_HVC1, 1920, 1080, 10, 2},
         {PHXN_VCN_CODEC_HVC1, 3840, 2160, 10, 1},
+        {PHXN_VCN_CODEC_VP9, 1920, 1080, 8, 8},
+        {PHXN_VCN_CODEC_VP9, 1920, 1080, 10, 8},
+        {PHXN_VCN_CODEC_AV1, 1920, 1080, 8, 8},
+        {PHXN_VCN_CODEC_AV1, 1920, 1080, 10, 8},
     };
     for (const RefCase &g : cases) {
         SessionParams params{};
-        params.codec = (g.codec == PHXN_VCN_CODEC_AVC1) ? Codec::H264 : Codec::Hevc;
+        params.codec = (g.codec == PHXN_VCN_CODEC_AVC1)
+                           ? Codec::H264
+                           : (g.codec == PHXN_VCN_CODEC_HVC1 ? Codec::Hevc
+                              : (g.codec == PHXN_VCN_CODEC_VP9 ? Codec::Vp9 : Codec::Av1));
         params.maxWidth = g.width;
         params.maxHeight = g.height;
         params.maxNumRef = g.refs;
@@ -80,7 +99,21 @@ void testHwContextSizingMatchesSession() {
             coherentHwContextBytes(g.codec, g.width, g.height, g.bitDepth, g.refs);
         assert(planned != 0);
         assert(planned == hwContextSize(params));
+        if (g.codec == PHXN_VCN_CODEC_VP9)
+            assert(planned == vp9HwContextSize(g.bitDepth));
+        if (g.codec == PHXN_VCN_CODEC_AV1)
+            assert(planned == av1HwContextSize(1));
     }
+    assert(coherentVp9HwContextBytes(8) == 10857728ull);
+    assert(coherentVp9HwContextBytes(10) == 10923264ull);
+    assert(coherentAv1HwContextBytes(1) == 36389888ull);
+    assert(coherentAv1HwContextBytes(0) == 36416512ull);
+    assert(coherentAv1HwContextBytes(2) == 36688896ull);
+    assert(coherentVp9HwContextBytes(7) == 0);
+    assert(coherentAv1HwContextBytes(3) == 0);
+    assert(coherentEmbeddedBytesForCodec(PHXN_VCN_CODEC_VP9) == 3584ull);
+    assert(coherentEmbeddedBytesForCodec(PHXN_VCN_CODEC_AV1) == 25344ull);
+    assert(coherentEmbeddedBytesForCodec(PHXN_VCN_CODEC_HVC1) == 4096ull);
 }
 
 void testKernelChargeMatchesDeviceFormula() {
@@ -191,6 +224,100 @@ void testMaxPoolRefusesOversized() {
     assert(coherentDpbSlotsForStream(PHXN_VCN_CODEC_AVC1, 320, 240, 8, 2, 1ull << 40) != 0);
 }
 
+// Audit of the VP9/AV1 arena budgets against the live 58 MiB BAR0 residual and the 128 MiB Stage
+// 10A system-page pool. Geometry matches the decoders: Mesa ac_vcn_dec_dpb_alignment is 64 for
+// VP9/AV1 at both depths, and the hardware context is fixed per codec/depth (AV1 VER_1 on 4.0.2).
+void testVp9Av1ArenaBudgets() {
+    const uint64_t legacy = kLegacyBar0CoherentPoolBytes;
+    const uint64_t maxPool = kMaxCoherentPoolBytes;
+    assert(legacy == 60817408ull);
+    assert(maxPool == 134217728ull);
+
+    struct BudgetCase {
+        uint32_t codec;
+        uint32_t width;
+        uint32_t height;
+        uint32_t bitDepth;
+        uint32_t refs;
+        uint32_t slots58;
+        uint32_t slots128;
+    };
+    const BudgetCase cases[] = {
+        // 1080p VP9 (Mesa hardware context 10.36 / 10.42 MiB).
+        {PHXN_VCN_CODEC_VP9, 1920, 1080, 8, 8, 14, 14},
+        {PHXN_VCN_CODEC_VP9, 1920, 1080, 10, 8, 0, 11},
+        {PHXN_VCN_CODEC_VP9, 1920, 1080, 10, 4, 7, 7},
+        {PHXN_VCN_CODEC_VP9, 1920, 1080, 8, 2, 7, 7},
+        // 1080p AV1 (Mesa VCN 4.0.2 VER_1 hardware context 36,389,888 bytes ~34.70 MiB).
+        {PHXN_VCN_CODEC_AV1, 1920, 1080, 8, 8, 0, 22},
+        {PHXN_VCN_CODEC_AV1, 1920, 1080, 10, 8, 0, 15},
+        {PHXN_VCN_CODEC_AV1, 1920, 1080, 8, 4, 18, 18},
+        {PHXN_VCN_CODEC_AV1, 1920, 1080, 8, 2, 15, 15},
+        {PHXN_VCN_CODEC_AV1, 1920, 1080, 10, 2, 0, 9},
+        // 4K VP9 / AV1: some low-reference-depth 8-bit streams fit 128 MiB, none fit 58 MiB.
+        {PHXN_VCN_CODEC_VP9, 3840, 2160, 8, 2, 0, 4},
+        {PHXN_VCN_CODEC_VP9, 3840, 2160, 8, 4, 0, 6},
+        {PHXN_VCN_CODEC_VP9, 3840, 2160, 10, 2, 0, 4},
+        {PHXN_VCN_CODEC_AV1, 3840, 2160, 8, 2, 0, 6},
+        {PHXN_VCN_CODEC_AV1, 3840, 2160, 8, 4, 0, 8},
+        {PHXN_VCN_CODEC_VP9, 3840, 2160, 8, 8, 0, 0},
+        {PHXN_VCN_CODEC_VP9, 3840, 2160, 10, 4, 0, 0},
+        {PHXN_VCN_CODEC_VP9, 3840, 2160, 10, 8, 0, 0},
+        {PHXN_VCN_CODEC_AV1, 3840, 2160, 10, 2, 0, 0},
+        {PHXN_VCN_CODEC_AV1, 3840, 2160, 10, 4, 0, 0},
+        {PHXN_VCN_CODEC_AV1, 3840, 2160, 10, 8, 0, 0},
+    };
+    for (const BudgetCase &c : cases) {
+        const uint32_t s58 = coherentDpbSlotsForStream(c.codec, c.width, c.height, c.bitDepth,
+                                                       c.refs, legacy);
+        const uint32_t s128 = coherentDpbSlotsForStream(c.codec, c.width, c.height, c.bitDepth,
+                                                        c.refs, maxPool);
+        assert(s58 == c.slots58);
+        assert(s128 == c.slots128);
+        if (s128 != 0) {
+            assert(s128 >= c.refs + 1u && s128 <= PHXN_VCN_MAX_DPB);
+            const uint64_t charge128 =
+                coherentKernelArenaBytes(c.width, c.height, c.bitDepth, s128);
+            const uint64_t need =
+                coherentClientArenaBytes(c.codec, c.width, c.height, c.bitDepth, c.refs);
+            assert(charge128 <= maxPool && charge128 >= need);
+        }
+        if (s58 != 0) {
+            assert(s58 >= c.refs + 1u && s58 <= PHXN_VCN_MAX_DPB);
+            const uint64_t charge58 =
+                coherentKernelArenaBytes(c.width, c.height, c.bitDepth, s58);
+            const uint64_t need =
+                coherentClientArenaBytes(c.codec, c.width, c.height, c.bitDepth, c.refs);
+            assert(charge58 <= legacy && charge58 >= need);
+        }
+    }
+
+    // Exact client high-water marks for the 1080p VP9/AV1 audit (session + hw ctx + embedded +
+    // 64 KiB bitstream + 4 KiB IB + (refs+2) linear surfaces + 64 KiB margin).
+    assert(coherentClientArenaBytes(PHXN_VCN_CODEC_VP9, 1920, 1080, 8, 8) == 44550912ull);
+    assert(coherentClientArenaBytes(PHXN_VCN_CODEC_VP9, 1920, 1080, 10, 8) == 73861888ull);
+    assert(coherentClientArenaBytes(PHXN_VCN_CODEC_AV1, 1920, 1080, 8, 8) == 70104832ull);
+    assert(coherentClientArenaBytes(PHXN_VCN_CODEC_AV1, 1920, 1080, 10, 8) == 99350272ull);
+    assert(coherentClientArenaBytes(PHXN_VCN_CODEC_VP9, 3840, 2160, 8, 8) == 136465152ull);
+    assert(coherentClientArenaBytes(PHXN_VCN_CODEC_AV1, 3840, 2160, 8, 8) == 162019072ull);
+
+    // Refuse a ninth reference slot on the VP9/AV1 eight-slot path rather than mis-planning it.
+    assert(coherentClientArenaBytes(PHXN_VCN_CODEC_VP9, 1920, 1080, 8, 9) == 0);
+    assert(coherentClientArenaBytes(PHXN_VCN_CODEC_AV1, 1920, 1080, 8, 9) == 0);
+    assert(coherentDpbSlotsForStream(PHXN_VCN_CODEC_AV1, 1920, 1080, 8, 9, maxPool) == 0);
+    assert(coherentDpbSlotsForStream(PHXN_VCN_CODEC_VP9, 1920, 1080, 8, 9, maxPool) == 0);
+
+    // A 58 MiB pool refuses an AV1 1080p stream that needs 66.86 MiB for 8 refs (fallback), while
+    // the same stream fits the 128 MiB live pool; 4K VP9/AV1 with the full 8-reference map need
+    // ~130/155 MiB and are refused on both pools, so VT fails closed to software before CREATE.
+    assert(coherentDpbSlotsForStream(PHXN_VCN_CODEC_AV1, 1920, 1080, 8, 8, legacy) == 0);
+    assert(coherentDpbSlotsForStream(PHXN_VCN_CODEC_AV1, 1920, 1080, 8, 8, maxPool) != 0);
+    assert(coherentDpbSlotsForStream(PHXN_VCN_CODEC_VP9, 3840, 2160, 8, 8, maxPool) == 0);
+    assert(coherentDpbSlotsForStream(PHXN_VCN_CODEC_AV1, 3840, 2160, 8, 8, maxPool) == 0);
+    assert(coherentDpbSlotsForStream(PHXN_VCN_CODEC_VP9, 3840, 2160, 10, 8, maxPool) == 0);
+    assert(coherentDpbSlotsForStream(PHXN_VCN_CODEC_AV1, 3840, 2160, 10, 8, maxPool) == 0);
+}
+
 } // namespace
 
 int main() {
@@ -200,6 +327,7 @@ int main() {
     testLegacyBar0PoolBoundary();
     testMaxPoolFits4KMain();
     testMaxPoolRefusesOversized();
+    testVp9Av1ArenaBudgets();
     printf("test_phx_vcn_coherent_arena: all checks passed\n");
     return 0;
 }

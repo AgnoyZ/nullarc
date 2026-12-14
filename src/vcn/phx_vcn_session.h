@@ -20,7 +20,7 @@
 
 namespace phx_vcn {
 
-enum class Codec : uint32_t { H264, Hevc };
+enum class Codec : uint32_t { H264, Hevc, Vp9, Av1 };
 
 // A decode surface (NV12: luma plane followed by UV) as the caller laid it out.
 struct Surface {
@@ -98,7 +98,8 @@ struct SessionParams {
     uint32_t maxHeight = 0;
     uint32_t maxNumRef = 0;
     uint32_t streamHandle = 0;
-    uint8_t maxBitDepth = 8;   // 8 for H.264 / HEVC Main; 10 for HEVC Main10
+    uint8_t maxBitDepth = 8;   // 8 or 10 (H.264 is 8 only)
+    uint32_t av1Version = 1;   // RDECODE_AV1_VER_1 for VCN 4.0.2 (RDECODE_AV1_VER_1)
 };
 
 uint32_t sessionContextSize();               // RDECODE_SESSION_CONTEXT_SIZE
@@ -123,10 +124,16 @@ struct Picture {
     // Codec message, already filled by the caller (from the bitstream parser).
     const phx_vcn_msg::MessageAvc *avc = nullptr;   // when codec == H264
     const phx_vcn_msg::MessageHevc *hevc = nullptr; // when codec == Hevc
+    const phx_vcn_msg::MessageVp9 *vp9 = nullptr;   // when codec == Vp9
+    const phx_vcn_msg::MessageAv1 *av1 = nullptr;   // when codec == Av1
     // IT scaling tables of this picture (rvcn_dec_avc_its_t / rvcn_dec_hevc_its_t), copied into the
     // embedded buffer. Required: Mesa copies the parser's lists here on every decode.
     const phx_vcn_msg::AvcIts *avcIts = nullptr;     // when codec == H264
     const phx_vcn_msg::HevcIts *hevcIts = nullptr;   // when codec == Hevc
+    // VP9/AV1 replace the IT scaling table with a probability/segmentation buffer at the same
+    // embedded offset. Absent means all-zero (Mesa zeroes the embedded buffer before building).
+    const phx_vcn_msg::Vp9ProbsSegment *vp9Probs = nullptr;  // when codec == Vp9
+    const phx_vcn_msg::Av1SegmentFg *av1SegmentFg = nullptr; // when codec == Av1
     uint32_t dpbArraySize = 0;   // ref_id_size: number of entries the DPB table holds (0..16 for AVC, 0..15 for HEVC)
     uint32_t lowLatency = 0;
 };
@@ -159,6 +166,7 @@ uint32_t embeddedDecodeOffset();                                   // 256
 uint32_t embeddedDpbOffset();                                      // 256 + 188 + 232
 uint32_t embeddedCodecOffset();                                    // + 168
 uint32_t embeddedItOffset(const SessionParams &p);                // align256(after the codec message)
+uint32_t embeddedProbSize(const SessionParams &p);                // IT scaling / VP9 segment / AV1 segment+fg
 uint32_t embeddedSize(const SessionParams &p);
 
 // ---- the session ----

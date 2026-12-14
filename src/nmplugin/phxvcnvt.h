@@ -22,15 +22,16 @@ extern "C" {
 #define PHXVCNVT_EXPORT
 #endif
 
-// Registers this decoder for 'avc1' and 'hvc1'. rating <= 0 means the default 1000. Returns 0 when
-// both registrations succeeded, -ENOSYS when the private VT entry point is absent, or the first
+// Registers this decoder for 'avc1', 'hvc1', 'vp09' and 'av01' (VP9/AV1 can be disabled with
+// PHXVCNVT_NO_VP9=1 / PHXVCNVT_NO_AV1=1). rating <= 0 means the default 1000. Returns 0 when every
+// attempted registration succeeded, -ENOSYS when the private VT entry point is absent, or the first
 // non-zero VT status. Calling it more than once re-registers with the same metadata.
 PHXVCNVT_EXPORT int NMXVT_Register(int rating);
 
 // 1 when the format description is a profile this decoder handles: H.264 Baseline/Main/High at
-// 8-bit 4:2:0, HEVC Main/Main10. Unsupported profiles (4:2:2, 4:4:4, 10/12-bit H.264, Range
-// Extensions) return 0, and startSession declines so VideoToolbox can fall back. The factories
-// cannot see the format; this runs in the decoder-init path instead.
+// 8-bit 4:2:0, HEVC Main/Main10, VP9 Profile 0/2 (8/10-bit 4:2:0) and AV1 Main (8/10-bit 4:2:0).
+// Unsupported profiles return 0, and startSession declines so VideoToolbox can fall back. The
+// factories cannot see the format; this runs in the decoder-init path instead.
 PHXVCNVT_EXPORT int PhxVcnVtProfileSupported(CMFormatDescriptionRef fmt);
 
 // 1 when a decode transport is available: one injected with PhxVcnVtSetTestTransport, or the
@@ -42,6 +43,12 @@ PHXVCNVT_EXPORT int PhxVcnVtDecoderAbiAvailable(void);
 // real CMBaseObject; VTVideoDecoderRef is an opaque CMBaseObjectRef in the C surface. Internal to
 // the dylib: VideoToolbox only ever receives the pointer.
 int32_t PhxVcnVtCreateInstance(uint32_t codec, CFAllocatorRef allocator, void **instanceOut);
+
+// Internal (not exported): optional codec kill switches and VP9/AV1 format-description parser
+// shared between phxvcnvt.m and phxvcnvt_decoder.mm.
+int PhxVcnVtVp9Disabled(void);
+int PhxVcnVtAv1Disabled(void);
+int PhxVcnVtVp9Av1FormatSupported(CMFormatDescriptionRef fmt);
 
 // Tests only: inject a phx_vcn::VcnTransport implementation (null clears it). The decoder borrows
 // it; the caller keeps it alive until every session created while it was injected is invalidated.

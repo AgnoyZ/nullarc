@@ -51,6 +51,25 @@ FormatDescription hevcMain10Small() {
     return makeFormat(Codec::Hvc1, Profile::HevcMain10, 320, 256, 320, 240, 0, 8, 10);
 }
 
+FormatDescription vp9Profile0Small() {
+    FormatDescription f = makeFormat(Codec::Vp9, Profile::Vp9Profile0, 320, 240, 320, 240, 0, 0, 8);
+    f.maxRefFrames = 8;
+    return f;
+}
+
+FormatDescription vp9Profile2Small() {
+    FormatDescription f = makeFormat(Codec::Vp9, Profile::Vp9Profile2, 320, 240, 320, 240, 0, 0, 10);
+    f.maxRefFrames = 8;
+    return f;
+}
+
+FormatDescription av1MainSmall(uint8_t bitDepth) {
+    FormatDescription f =
+        makeFormat(Codec::Av1, Profile::Av1Main, 320, 240, 320, 240, 0, 0, bitDepth);
+    f.maxRefFrames = 8;
+    return f;
+}
+
 double attachmentNumber(CVPixelBufferRef pb, CFStringRef key, bool &ok) {
     CFDictionaryRef ca = static_cast<CFDictionaryRef>(
         CVBufferCopyAttachment(pb, kCVImageBufferCleanApertureKey, nullptr));
@@ -129,7 +148,7 @@ void testNv12SessionAndReconfigure() {
         return created;
     };
     assert(addVcnDecoderSet(registry, factory));
-    assert(registry.count() == 3);
+    assert(registry.count() == 7);
 
     Session session(registry);
     assert(session.create(avcSmall()) == 0);
@@ -301,12 +320,250 @@ void testInvalidAndIdempotentLifecycle() {
     }
 }
 
+void testDirectOutputSinkCopyHelpers() {
+    // NV12 with a non-trivial padded source stride, a destination stride larger than the plan, and
+    // a conformance crop offset. Padding outside the display rectangle must travel unchanged.
+    {
+        FormatDescription fmt = makeFormat(Codec::Avc1, Profile::AvcHigh, 100, 80, 92, 72, 4, 2, 8);
+        PixelBufferPlan plan{};
+        assert(computePixelBufferPlan(fmt, PixelFormat::Nv12, plan));
+        assert(plan.lumaStride == 256 && plan.alignedHeight == 96);
+
+        const uint32_t srcLumaStride = 384, srcChromaStride = 320;
+        const uint32_t srcLumaRows = plan.alignedHeight;
+        const uint32_t srcChromaRows = plan.alignedHeight / 2;
+        std::vector<uint8_t> srcLuma(static_cast<size_t>(srcLumaStride) * srcLumaRows);
+        std::vector<uint8_t> srcChroma(static_cast<size_t>(srcChromaStride) * srcChromaRows);
+        for (size_t i = 0; i < srcLuma.size(); i++)
+            srcLuma[i] = static_cast<uint8_t>((i * 37u + 11u) & 0xffu);
+        for (size_t i = 0; i < srcChroma.size(); i++)
+            srcChroma[i] = static_cast<uint8_t>((i * 53u + 7u) & 0xffu);
+
+        const size_t dstLumaStride = 512, dstChromaStride = 512;
+        const size_t dstLumaRows = 100, dstChromaRows = 60;
+        std::vector<uint8_t> dstLuma(dstLumaStride * dstLumaRows, 0xEE);
+        std::vector<uint8_t> dstChroma(dstChromaStride * dstChromaRows, 0xEE);
+        OutputSink sink{};
+        sink.luma = dstLuma.data();
+        sink.lumaStride = dstLumaStride;
+        sink.lumaRows = dstLumaRows;
+        sink.chroma = dstChroma.data();
+        sink.chromaStride = dstChromaStride;
+        sink.chromaRows = dstChromaRows;
+        assert(copyPlanesToOutputSink(srcLuma.data(), srcLumaStride, srcLumaRows,
+                                      srcChroma.data(), srcChromaStride, srcChromaRows, plan,
+                                      sink));
+
+        for (uint32_t y = 0; y < plan.alignedHeight; y++) {
+            assert(memcmp(dstLuma.data() + y * dstLumaStride, srcLuma.data() + y * srcLumaStride,
+                          plan.lumaStride) == 0);
+            // Destination columns beyond the planned row width are untouched.
+            for (size_t x = plan.lumaStride; x < dstLumaStride; x++)
+                assert(dstLuma[y * dstLumaStride + x] == 0xEE);
+        }
+        for (uint32_t y = plan.alignedHeight; y < dstLumaRows; y++)
+            for (size_t x = 0; x < dstLumaStride; x++)
+                assert(dstLuma[y * dstLumaStride + x] == 0xEE);
+        for (uint32_t y = 0; y < plan.alignedHeight / 2; y++) {
+            assert(memcmp(dstChroma.data() + y * dstChromaStride,
+                          srcChroma.data() + y * srcChromaStride, plan.chromaStride) == 0);
+            for (size_t x = plan.chromaStride; x < dstChromaStride; x++)
+                assert(dstChroma[y * dstChromaStride + x] == 0xEE);
+        }
+        // The crop rectangle's samples are bit-exact inside the sink at their original offsets.
+        for (uint32_t y = 0; y < plan.displayHeight; y++) {
+            const uint8_t *src = srcLuma.data() +
+                                 static_cast<size_t>(plan.cropTop + y) * srcLumaStride +
+                                 plan.cropLeft;
+            const uint8_t *dst = dstLuma.data() +
+                                 static_cast<size_t>(plan.cropTop + y) * dstLumaStride +
+                                 plan.cropLeft;
+            assert(memcmp(dst, src, plan.displayWidth) == 0);
+        }
+    }
+
+    // P010 10-bit with a conformance crop and differing source/destination pitches: both planes
+    // (16-bit little-endian samples) copy bit-exactly, including crop offsets.
+    {
+        FormatDescription fmt = makeFormat(Codec::Hvc1, Profile::HevcMain10, 320, 256, 320, 240, 0,
+                                           8, 10);
+        PixelBufferPlan plan{};
+        assert(computePixelBufferPlan(fmt, PixelFormat::P010, plan));
+        assert(plan.lumaStride == 768 && plan.alignedHeight == 256);
+
+        const uint32_t srcLumaStride = 896, srcChromaStride = 1024;
+        const uint32_t srcLumaRows = plan.alignedHeight;
+        const uint32_t srcChromaRows = plan.alignedHeight / 2;
+        std::vector<uint8_t> srcLuma(static_cast<size_t>(srcLumaStride) * srcLumaRows);
+        std::vector<uint8_t> srcChroma(static_cast<size_t>(srcChromaStride) * srcChromaRows);
+        for (size_t i = 0; i < srcLuma.size(); i++)
+            srcLuma[i] = static_cast<uint8_t>((i * 19u + 3u) & 0xffu);
+        for (size_t i = 0; i < srcChroma.size(); i++)
+            srcChroma[i] = static_cast<uint8_t>((i * 29u + 5u) & 0xffu);
+
+        std::vector<uint8_t> dstLuma(static_cast<size_t>(plan.lumaStride) * plan.alignedHeight,
+                                     0xCC);
+        std::vector<uint8_t> dstChroma(static_cast<size_t>(plan.chromaStride) *
+                                           (plan.alignedHeight / 2u),
+                                       0xCC);
+        OutputSink sink{};
+        sink.luma = dstLuma.data();
+        sink.lumaStride = plan.lumaStride;
+        sink.lumaRows = plan.alignedHeight;
+        sink.chroma = dstChroma.data();
+        sink.chromaStride = plan.chromaStride;
+        sink.chromaRows = plan.alignedHeight / 2u;
+        assert(copyPlanesToOutputSink(srcLuma.data(), srcLumaStride, srcLumaRows,
+                                      srcChroma.data(), srcChromaStride, srcChromaRows, plan,
+                                      sink));
+        for (uint32_t y = 0; y < plan.alignedHeight; y++)
+            assert(memcmp(dstLuma.data() + y * sink.lumaStride,
+                          srcLuma.data() + y * srcLumaStride, plan.lumaStride) == 0);
+        for (uint32_t y = 0; y < plan.alignedHeight / 2; y++)
+            assert(memcmp(dstChroma.data() + y * sink.chromaStride,
+                          srcChroma.data() + y * srcChromaStride, plan.chromaStride) == 0);
+        for (uint32_t y = 0; y < plan.displayHeight; y++) {
+            const uint8_t *src = srcLuma.data() +
+                                 static_cast<size_t>(plan.cropTop + y) * srcLumaStride +
+                                 static_cast<size_t>(plan.cropLeft) * 2u;
+            const uint8_t *dst = dstLuma.data() +
+                                 static_cast<size_t>(plan.cropTop + y) * sink.lumaStride +
+                                 static_cast<size_t>(plan.cropLeft) * 2u;
+            assert(memcmp(dst, src, static_cast<size_t>(plan.displayWidth) * 2u) == 0);
+        }
+    }
+
+    // Storage -> sink uses the same bounded copy as the direct path (used by fallback backends).
+    {
+        FormatDescription fmt = avcSmall();
+        PixelBufferPlan plan{};
+        assert(computePixelBufferPlan(fmt, PixelFormat::Nv12, plan));
+        std::vector<uint8_t> storage(plan.totalSize);
+        assert(fillPixelBufferPattern(storage, plan, 7));
+        const size_t sinkStride = plan.lumaStride + 256;
+        std::vector<uint8_t> luma(sinkStride * plan.alignedHeight, 0xAA);
+        std::vector<uint8_t> chroma(sinkStride * (plan.alignedHeight / 2u), 0xAA);
+        OutputSink sink{};
+        sink.luma = luma.data();
+        sink.lumaStride = sinkStride;
+        sink.lumaRows = plan.alignedHeight;
+        sink.chroma = chroma.data();
+        sink.chromaStride = sinkStride;
+        sink.chromaRows = plan.alignedHeight / 2u;
+        assert(copyStorageToOutputSink(storage, plan, sink));
+        for (uint32_t y = 0; y < plan.alignedHeight; y++)
+            assert(memcmp(luma.data() + y * sinkStride, storage.data() + y * plan.lumaStride,
+                          plan.lumaStride) == 0);
+        for (uint32_t y = 0; y < plan.alignedHeight / 2u; y++)
+            assert(memcmp(chroma.data() + y * sinkStride,
+                          storage.data() + plan.chromaOffset + y * plan.chromaStride,
+                          plan.chromaStride) == 0);
+    }
+}
+
+// VP9 Profile 0/2 and AV1 Main 8/10-bit route to the four new hardware registrations, plan on the
+// 64-row VP9/AV1 alignment, produce NV12/P010, and decode end-to-end through the mock transport.
+void testVp9Av1Session() {
+    struct Case {
+        FormatDescription format;
+        int registrationIndex;
+        PixelFormat pixelFormat;
+        uint32_t cvFormat;
+        uint32_t lumaStride;
+    };
+    const Case cases[] = {
+        {vp9Profile0Small(), 3, PixelFormat::Nv12, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+         512},
+        {vp9Profile2Small(), 4, PixelFormat::P010, kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
+         768},
+        {av1MainSmall(8), 5, PixelFormat::Nv12, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, 512},
+        {av1MainSmall(10), 6, PixelFormat::P010, kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
+         768},
+    };
+    for (const Case &c : cases) {
+        MockVcnTransport transport;
+        Registry registry;
+        CvPixelBufferBackend *backend = nullptr;
+        const BackendFactory factory = [&]() -> std::unique_ptr<Backend> {
+            auto created = std::make_unique<CvPixelBufferBackend>(transport);
+            backend = created.get();
+            return created;
+        };
+        assert(addVcnDecoderSet(registry, factory));
+        assert(registry.count() == 7);
+
+        Session session(registry);
+        assert(session.create(c.format) == 0);
+        assert(session.registrationIndex() == c.registrationIndex);
+        assert(session.plan().format == c.pixelFormat);
+        assert(session.plan().alignedHeight == 256);  // 240 rounded to the 64-row VP9/AV1 alignment
+        assert(session.plan().lumaStride == c.lumaStride);
+        assert(session.plan().chromaOffset == c.lumaStride * 256u);
+
+        CVPixelBufferRef pb = backend->pixelBuffer();
+        assert(pb != nullptr);
+        assert(CVPixelBufferGetPixelFormatType(pb) == c.cvFormat);
+        expectPlaneGeometry(pb, 320, 240, c.lumaStride);
+
+        const uint8_t sample[] = {0x00, 0x11, 0x22, 0x33, 0x44};
+        assert(session.decode(sample, sizeof(sample), 77, true) == 0);
+        OutputFrame out;
+        assert(session.popFrame(out));
+        assert(out.pts == 77 && out.frameIndex == 1);
+        assert(out.plan.format == c.pixelFormat);
+        assert(out.storage.size() == session.plan().totalSize);
+        expectBufferMatches(out, pb);
+
+        // Direct sink decode for the new codecs: the mock writes the same pattern straight into the
+        // caller planes and never retains a storage copy.
+        const uint32_t sinkStride = session.plan().lumaStride + 256u;
+        std::vector<uint8_t> luma(static_cast<size_t>(sinkStride) * session.plan().alignedHeight,
+                                  0xE1);
+        std::vector<uint8_t> chroma(
+            static_cast<size_t>(sinkStride) * (session.plan().alignedHeight / 2u), 0xE2);
+        OutputSink sink{};
+        sink.luma = luma.data();
+        sink.lumaStride = sinkStride;
+        sink.lumaRows = session.plan().alignedHeight;
+        sink.chroma = chroma.data();
+        sink.chromaStride = sinkStride;
+        sink.chromaRows = session.plan().alignedHeight / 2u;
+        assert(session.decodeTo(sample, sizeof(sample), 78, false, sink) == 0);
+        OutputFrame direct;
+        assert(session.popFrame(direct));
+        assert(direct.pts == 78 && direct.direct && direct.storage.empty());
+        assert(backend->intermediateFrameBytes() == 0);
+        // Planned row extents hold the decoded pattern; columns past the plan stay untouched.
+        std::vector<uint8_t> expected(session.plan().totalSize);
+        assert(fillPixelBufferPattern(expected, session.plan(), 2));
+        for (uint32_t y = 0; y < session.plan().alignedHeight; y++) {
+            assert(memcmp(luma.data() + y * sinkStride, expected.data() + y * session.plan().lumaStride,
+                          session.plan().lumaStride) == 0);
+            for (size_t x = session.plan().lumaStride; x < sinkStride; x++)
+                assert(luma[y * sinkStride + x] == 0xE1);
+        }
+        for (uint32_t y = 0; y < session.plan().alignedHeight / 2u; y++) {
+            assert(memcmp(chroma.data() + y * sinkStride,
+                          expected.data() + session.plan().chromaOffset +
+                              y * session.plan().chromaStride,
+                          session.plan().chromaStride) == 0);
+            for (size_t x = session.plan().chromaStride; x < sinkStride; x++)
+                assert(chroma[y * sinkStride + x] == 0xE2);
+        }
+
+        assert(session.close() == 0);
+        assert(transport.openContexts() == 0);
+    }
+}
+
 } // namespace
 
 int main() {
     testNv12SessionAndReconfigure();
     testP010Session();
     testInvalidAndIdempotentLifecycle();
+    testDirectOutputSinkCopyHelpers();
+    testVp9Av1Session();
     fprintf(stderr, "test_phx_vcn_vt_backend: all checks passed\n");
     return 0;
 }

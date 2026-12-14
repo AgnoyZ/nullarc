@@ -1,6 +1,7 @@
 //
 //  phx_vt_routing.h — bounded, offline model of VideoToolbox decoder registration and session
-//  routing over the VCN 4.0.2 decode outputs (H.264 8-bit, HEVC Main 8-bit, HEVC Main10 10-bit).
+//  routing over the VCN 4.0.2 decode outputs (H.264 8-bit, HEVC Main/Main10, VP9 Profile 0/2,
+//  AV1 Main 8/10-bit).
 //
 //  There is no VideoToolbox, CoreVideo or IOKit dependency here, and nothing in this file touches
 //  hardware. It models the parts of a VT decoder plug-in that can be checked without macOS:
@@ -36,6 +37,8 @@ class Backend;
 enum class Codec : uint32_t {
     Avc1 = 0x61766331u,  // 'avc1'
     Hvc1 = 0x68766331u,  // 'hvc1'
+    Vp9  = 0x76703039u,  // 'vp09'
+    Av1  = 0x61763031u,  // 'av01'
 };
 
 // The profiles the VCN 4.0.2 stack currently parses and decodes. Unsupported is never registered;
@@ -46,7 +49,10 @@ enum class Profile : uint32_t {
     AvcHigh = 2,
     HevcMain = 3,
     HevcMain10 = 4,
-    Unsupported = 5,
+    Vp9Profile0 = 5,
+    Vp9Profile2 = 6,
+    Av1Main = 7,
+    Unsupported = 8,
 };
 
 enum class PixelFormat : uint32_t {
@@ -59,6 +65,8 @@ const char *codecName(Codec codec);
 const char *profileName(Profile profile);
 bool isH264Profile(Profile profile);
 bool isHevcProfile(Profile profile);
+bool isVp9Profile(Profile profile);
+bool isAv1Profile(Profile profile);
 const char *pixelFormatName(PixelFormat format);
 // '420v' or 'x420'; 0 when the format has no CoreVideo equivalent.
 uint32_t cvPixelFormatType(PixelFormat format);
@@ -125,13 +133,14 @@ private:
     std::vector<DecoderRegistration> entries_;
 };
 
-// Adds the three decoders the VCN 4.0.2 stack can back today (H.264 Baseline/Main/High,
-// HEVC Main, HEVC Main10), all using `factory`. Returns false if any registration is refused.
+// Adds the decoders the VCN 4.0.2 stack can back today (H.264 Baseline/Main/High, HEVC Main,
+// HEVC Main10, VP9 Profile 0 8-bit, VP9 Profile 2 10-bit, AV1 Main 8-bit, AV1 Main 10-bit), all
+// using `factory`. Returns false if any registration is refused.
 bool addVcnDecoderSet(Registry &registry, const BackendFactory &factory);
 
 // The linear layout the existing decoders allocate: width*bytes-per-sample rounded up to 256,
-// coded height rounded up to 32 (8-bit) or 64 (10-bit HEVC), chroma plane immediately after luma,
-// total rounded up to 256. P010 is accepted only for HEVC at 10 bits.
+// coded height rounded up to 32 (8-bit) or 64 (10-bit HEVC / every VP9 / every AV1), chroma plane
+// immediately after luma, total rounded up to 256. P010 is accepted for HEVC/VP9/AV1 at 10 bits.
 struct PixelBufferPlan {
     PixelFormat format = PixelFormat::Nv12;
     uint32_t codedWidth = 0;
@@ -167,6 +176,22 @@ struct EncodedFrame {
     uint64_t generation = 0;  // stamped by Session; a frame from an older generation is refused
 };
 
+// A caller-owned destination for a decoded frame. When a backend can write the decoded planes
+// directly into a locked CVPixelBuffer (or any other caller buffer), Session::decodeTo passes this
+// sink instead of materialising the intermediate std::vector<uint8_t> in OutputFrame::storage.
+struct OutputSink {
+    uint8_t *luma = nullptr;
+    size_t lumaStride = 0;  // bytes
+    size_t lumaRows = 0;
+    uint8_t *chroma = nullptr;
+    size_t chromaStride = 0;  // bytes
+    size_t chromaRows = 0;
+
+    bool valid() const {
+        return luma && lumaStride > 0 && lumaRows > 0 && chroma && chromaStride > 0 && chromaRows > 0;
+    }
+};
+
 struct OutputFrame {
     uint64_t generation = 0;
     uint64_t pts = 0;
@@ -174,9 +199,25 @@ struct OutputFrame {
     bool keyframe = false;
     PixelBufferPlan plan{};
     std::vector<uint8_t> storage;
+    // True when decodeTo filled the caller's OutputSink directly and storage was intentionally
+    // left empty (no redundant full-frame allocation or copy).
+    bool direct = false;
 
-    bool valid() const { return generation != 0 && plan.valid() && storage.size() >= plan.totalSize; }
+    bool valid() const {
+        return generation != 0 && plan.valid() &&
+               (direct || storage.size() >= plan.totalSize);
+    }
 };
+
+// Copy linear source planes (pitch may differ from the plan) into a caller-owned sink. Copies the
+// full planned coded/padded frame, bounded by the source and sink row counts and byte widths. Crop
+// is carried as clean-aperture metadata, so the cropped pixels are preserved at their offsets.
+bool copyPlanesToOutputSink(const uint8_t *luma, uint32_t lumaStride, uint32_t lumaRows,
+                            const uint8_t *chroma, uint32_t chromaStride, uint32_t chromaRows,
+                            const PixelBufferPlan &plan, const OutputSink &sink);
+// Same copy, sourcing from an already-materialised OutputFrame::storage plan layout.
+bool copyStorageToOutputSink(const std::vector<uint8_t> &storage, const PixelBufferPlan &plan,
+                             const OutputSink &sink);
 
 // The real VT plug-in / VCN adapter surface. All calls are synchronous and bounded; `release` must
 // tolerate being called after a failed configure and must be safe to call twice.
@@ -185,6 +226,23 @@ public:
     virtual ~Backend() = default;
     virtual int configure(const FormatDescription &format, const PixelBufferPlan &plan) = 0;
     virtual int decode(const EncodedFrame &frame, OutputFrame &output) = 0;
+    // Direct-to-sink decode. The default implementation decodes into storage and copies once into
+    // the sink; backends that can write straight into a locked destination override it.
+    virtual int decodeTo(const EncodedFrame &frame, const OutputSink &sink, OutputFrame &output) {
+        const int rc = decode(frame, output);
+        if (rc != 0)
+            return rc;
+        if (!output.valid())
+            return -EBADMSG;
+        if (output.direct)
+            return 0;
+        if (!copyStorageToOutputSink(output.storage, output.plan, sink))
+            return -EBADMSG;
+        output.direct = true;
+        output.storage.clear();
+        output.storage.shrink_to_fit();
+        return 0;
+    }
     virtual int flush() = 0;
     virtual int release() = 0;
 };
@@ -214,6 +272,13 @@ public:
     int decode(const uint8_t *data, size_t size, uint64_t pts, bool keyframe);
     int decodeAtGeneration(uint64_t generation, const uint8_t *data, size_t size, uint64_t pts,
                            bool keyframe);
+    // Direct-to-sink variants: the backend writes the decoded frame into `sink` and the queued
+    // OutputFrame carries no intermediate storage. On branches whose backend lacks a direct
+    // implementation, the default Backend::decodeTo copies once from storage.
+    int decodeTo(const uint8_t *data, size_t size, uint64_t pts, bool keyframe,
+                 const OutputSink &sink);
+    int decodeToAtGeneration(uint64_t generation, const uint8_t *data, size_t size, uint64_t pts,
+                             bool keyframe, const OutputSink &sink);
     int seek();
     int reconfigure(const FormatDescription &format);
     bool popFrame(OutputFrame &out);
@@ -236,6 +301,8 @@ public:
 
 private:
     int routeAndStart(const FormatDescription &format);
+    int decodeInternal(uint64_t generation, const uint8_t *data, size_t size, uint64_t pts,
+                       bool keyframe, const OutputSink *sink);
     int fail(int err);
     void discardQueued();
     void shutDown(bool releaseBackend);

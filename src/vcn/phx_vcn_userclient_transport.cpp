@@ -86,7 +86,8 @@ int errnoFor(int ioreturn) {
 }
 
 bool validConfig(const UserClientConfig &c) {
-    if (c.codecFourcc != PHXN_VCN_CODEC_AVC1 && c.codecFourcc != PHXN_VCN_CODEC_HVC1)
+    if (c.codecFourcc != PHXN_VCN_CODEC_AVC1 && c.codecFourcc != PHXN_VCN_CODEC_HVC1 &&
+        c.codecFourcc != PHXN_VCN_CODEC_VP9 && c.codecFourcc != PHXN_VCN_CODEC_AV1)
         return false;
     if (c.codedWidth < 16 || c.codedWidth > 8192 || c.codedHeight < 16 || c.codedHeight > 8192)
         return false;
@@ -94,7 +95,7 @@ bool validConfig(const UserClientConfig &c) {
         return false;
     if (c.bitDepth != 8 && c.bitDepth != 10)
         return false;
-    if (c.bitDepth == 10 && c.codecFourcc != PHXN_VCN_CODEC_HVC1)
+    if (c.bitDepth == 10 && c.codecFourcc == PHXN_VCN_CODEC_AVC1)
         return false;
     if (c.dpbSlots == 0 || c.dpbSlots > PHXN_VCN_MAX_DPB)
         return false;

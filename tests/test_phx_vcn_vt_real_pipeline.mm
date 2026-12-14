@@ -79,6 +79,10 @@ struct BitWriter {
         while (bits != 0)
             bit(0);
     }
+    void byteAlign() {
+        while (bits != 0)
+            bit(0);
+    }
     std::vector<uint8_t> ebsp() const {
         std::vector<uint8_t> out;
         uint32_t zeros = 0;
@@ -406,6 +410,188 @@ CMFormatDescriptionRef makeFormat(const std::vector<uint8_t> &sps,
         kCFAllocatorDefault, 2, params, sizes, 4, &fmt);
     assert(rc == noErr && fmt);
     return fmt;
+}
+
+// ---- VP9 / AV1 synthetic bitstreams and sample-description format builders ----
+
+CMFormatDescriptionRef makeAtomFormat(FourCharCode codec, uint32_t width, uint32_t height,
+                                      CFStringRef atomKey, const uint8_t *atomBytes,
+                                      size_t atomSize) {
+    CMFormatDescriptionRef fmt = nullptr;
+    CFDataRef atom = CFDataCreate(kCFAllocatorDefault, atomBytes, static_cast<CFIndex>(atomSize));
+    const void *atomKeys[] = {atomKey};
+    const void *atomValues[] = {atom};
+    CFDictionaryRef atoms = CFDictionaryCreate(kCFAllocatorDefault, atomKeys, atomValues, 1,
+                                               &kCFTypeDictionaryKeyCallBacks,
+                                               &kCFTypeDictionaryValueCallBacks);
+    const void *extKeys[] = {kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms};
+    const void *extValues[] = {atoms};
+    CFDictionaryRef extensions = CFDictionaryCreate(kCFAllocatorDefault, extKeys, extValues, 1,
+                                                    &kCFTypeDictionaryKeyCallBacks,
+                                                    &kCFTypeDictionaryValueCallBacks);
+    const OSStatus rc = CMVideoFormatDescriptionCreate(kCFAllocatorDefault, codec,
+                                                       static_cast<int32_t>(width),
+                                                       static_cast<int32_t>(height), extensions,
+                                                       &fmt);
+    assert(rc == noErr && fmt);
+    CFRelease(extensions);
+    CFRelease(atoms);
+    CFRelease(atom);
+    return fmt;
+}
+
+CMFormatDescriptionRef makeVp9Format(uint8_t profile, uint8_t bitDepth, uint32_t width,
+                                     uint32_t height) {
+    // vpcC v1 FullBox: version/flags, profile, level, depth/chroma/range, colour, init size.
+    const uint8_t vpcC[12] = {
+        1, 0, 0, 0,
+        profile, 41,
+        static_cast<uint8_t>((bitDepth << 4) | (1u << 1)),
+        1, 1, 1,
+        0, 0,
+    };
+    return makeAtomFormat(0x76703039u, width, height, CFSTR("vpcC"), vpcC, sizeof(vpcC));
+}
+
+CMFormatDescriptionRef makeAv1Format(uint8_t bitDepth, uint32_t width, uint32_t height) {
+    // av1C: marker=1/version=1, seq_profile=0/level=8, flags (high bitdepth when 10-bit),
+    // subsampling X/Y = 1, reserved 0x0f.
+    const uint8_t flags = static_cast<uint8_t>((bitDepth == 10 ? 0x40u : 0u) | 0x0cu);
+    const uint8_t av1C[4] = {0x81, 0x08, flags, 0x0f};
+    return makeAtomFormat(0x61763031u, width, height, CFSTR("av1C"), av1C, sizeof(av1C));
+}
+
+// Minimal VP9 key frame: uncompressed header, zero-length compressed header, 16 tile bytes.
+std::vector<uint8_t> makeVp9KeySample(uint8_t profile, uint8_t bitDepth, uint32_t width,
+                                      uint32_t height) {
+    BitWriter w;
+    w.u(2, 2);  // frame_marker
+    w.bit(profile & 1u);
+    w.bit((profile >> 1) & 1u);
+    w.bit(0);  // show_existing_frame
+    w.bit(0);  // frame_type = KEY
+    w.bit(1);  // show_frame
+    w.bit(0);  // error_resilient_mode
+    w.u(0x498342u, 24);  // sync code
+    if (profile >= 2)
+        w.bit(bitDepth == 12 ? 1u : 0u);
+    w.u(2, 3);  // color_space = BT.709
+    w.bit(0);  // full_range
+    w.u(width - 1u, 16);
+    w.u(height - 1u, 16);
+    w.bit(0);  // render size different
+    w.bit(0);  // refresh_frame_context
+    w.bit(0);  // frame_parallel_decoding_mode
+    w.u(0, 2);  // frame_context_idx
+    w.u(20, 6);  // loop filter level
+    w.u(0, 3);  // sharpness
+    w.bit(0);  // mode_ref_delta_enabled
+    w.u(100, 8);  // base_q
+    w.bit(0);  // y_dc delta
+    w.bit(0);  // uv_dc delta
+    w.bit(0);  // uv_ac delta
+    w.bit(0);  // segmentation disabled
+    // 320x240 has 5 sb columns; tile columns/rows need no increment bits.
+    assert(((width + 63u) / 64u) <= 64u);
+    w.bit(0);  // tile rows log2 = 0
+    w.u(0, 16);  // compressed header size
+    w.byteAlign();
+    for (int i = 0; i < 16; i++)
+        w.bytes.push_back(static_cast<uint8_t>(0xa0 + i));
+    return w.bytes;
+}
+
+std::vector<uint8_t> makeAv1Obu(uint8_t type, const std::vector<uint8_t> &payload) {
+    std::vector<uint8_t> out;
+    out.push_back(static_cast<uint8_t>((type << 3) | 0x02u));
+    size_t n = payload.size();
+    do {
+        uint8_t b = static_cast<uint8_t>(n & 0x7fu);
+        n >>= 7;
+        if (n)
+            b |= 0x80u;
+        out.push_back(b);
+    } while (n);
+    out.insert(out.end(), payload.begin(), payload.end());
+    return out;
+}
+
+// Minimal AV1 Main key temporal unit (sequence header + frame OBU), 320x240 8/10-bit.
+std::vector<uint8_t> makeAv1KeySample(bool highBitdepth, uint32_t width, uint32_t height) {
+    BitWriter seq;
+    seq.u(0, 3);    // seq_profile = 0 (Main)
+    seq.bit(0);     // still_picture
+    seq.bit(0);     // reduced_still_picture_header
+    seq.bit(0);     // timing_info_present_flag
+    seq.bit(0);     // initial_display_delay_present_flag
+    seq.u(0, 5);    // operating_points_cnt_minus_1
+    seq.u(0, 12);   // operating_point_idc[0]
+    seq.u(5, 5);    // seq_level_idx[0]
+    seq.u(15, 4);   // frame_width_bits_minus_1
+    seq.u(15, 4);   // frame_height_bits_minus_1
+    seq.u(width - 1u, 16);
+    seq.u(height - 1u, 16);
+    seq.bit(0);     // frame_id_numbers_present_flag
+    seq.bit(0);     // use_128x128_superblock
+    seq.bit(0);     // enable_filter_intra
+    seq.bit(0);     // enable_intra_edge_filter
+    seq.bit(0);     // enable_interintra_compound
+    seq.bit(0);     // enable_masked_compound
+    seq.bit(0);     // enable_warped_motion
+    seq.bit(0);     // enable_dual_filter
+    seq.bit(1);     // enable_order_hint
+    seq.bit(0);     // enable_jnt_comp
+    seq.bit(0);     // enable_ref_frame_mvs
+    seq.bit(0);     // choose_screen_content_tools
+    seq.bit(0);     // seq_force_screen_content_tools = 0
+    seq.u(2, 3);    // order_hint_bits_minus_1 = 2 -> 3 bits
+    seq.bit(0);     // enable_superres
+    seq.bit(0);     // enable_cdef
+    seq.bit(0);     // enable_restoration
+    seq.bit(highBitdepth ? 1u : 0u);
+    seq.bit(0);     // mono_chrome
+    seq.bit(0);     // color_description_present_flag
+    seq.bit(0);     // color_range
+    seq.u(0, 2);    // chroma_sample_position
+    seq.bit(0);     // separate_uv_delta_q
+    seq.bit(0);     // film_grain_params_present
+    seq.byteAlign();
+
+    BitWriter fr;
+    fr.bit(0);       // show_existing_frame
+    fr.u(0, 2);      // frame_type = KEY
+    fr.bit(1);       // show_frame
+    fr.bit(0);       // disable_cdf_update
+    fr.bit(0);       // frame_size_override_flag
+    fr.u(0, 3);      // order_hint
+    fr.bit(0);       // render_and_frame_size_different
+    fr.bit(0);       // disable_frame_end_update_cdf
+    fr.bit(1);       // tile_info: uniform spacing
+    fr.bit(0);       // log2 tile cols
+    fr.bit(0);       // log2 tile rows
+    fr.u(100, 8);    // base_q_idx
+    fr.bit(0);       // delta_q_y_dc present
+    fr.bit(0);       // delta_q_u_dc present
+    fr.bit(0);       // delta_q_u_ac present
+    fr.bit(0);       // using_qmatrix
+    fr.bit(0);       // segmentation_params enabled
+    fr.bit(0);       // delta_q_present (base_q > 0)
+    fr.u(10, 6);     // loop_filter level 0
+    fr.u(10, 6);     // loop_filter level 1
+    fr.u(10, 6);     // loop_filter level 2
+    fr.u(10, 6);     // loop_filter level 3
+    fr.u(0, 3);      // sharpness
+    fr.bit(0);       // loop_filter_delta_enabled
+    fr.bit(0);       // tx_mode increment -> LARGEST
+    fr.bit(0);       // reduced_tx_set
+    fr.byteAlign();
+    for (int i = 0; i < 16; i++)
+        fr.bytes.push_back(static_cast<uint8_t>(0x50 + i));
+
+    std::vector<uint8_t> sample = makeAv1Obu(1, seq.bytes);
+    std::vector<uint8_t> frame = makeAv1Obu(6, fr.bytes);
+    sample.insert(sample.end(), frame.begin(), frame.end());
+    return sample;
 }
 
 OSStatus decodeOne(VTDecompressionSessionRef session, CMFormatDescriptionRef fmt,
@@ -885,8 +1071,305 @@ void testNoResourcesIsCleanVtError() {
 
 } // namespace
 
+// Commit 1 regression: the VT direct-sink path decodes straight from the VCN surface into the
+// caller's destination planes with zero intermediate OutputFrame::storage allocation, and the
+// copied pixels are bit-identical to the legacy storage-backed decode path.
+void testDirectSinkZeroIntermediateAllocation() {
+    const std::vector<uint8_t> sps = makeSpsNal(20, 15, 2);  // 320x240
+    const std::vector<uint8_t> pps = makePpsNal();
+    std::vector<uint8_t> au;
+    appendAvcc4(au, sps);
+    appendAvcc4(au, pps);
+    appendAvcc4(au, makeIdrSlice(0x99));
+
+    vt::FormatDescription format{};
+    format.codec = vt::Codec::Avc1;
+    format.profile = vt::Profile::AvcHigh;
+    format.codedWidth = 320;
+    format.codedHeight = 240;
+    format.displayWidth = 320;
+    format.displayHeight = 240;
+    format.bitDepth = 8;
+    format.chromaFormat = 1;
+    format.nalLengthSize = 4;
+    format.maxRefFrames = 2;
+    assert(format.valid());
+
+    std::vector<uint8_t> legacyLuma, legacyChroma;
+    {
+        FakeKernel kernel;
+        kernel.paintOnSubmit = true;
+        kernel.paintByte = kPaint;
+        FakeKernelOpener opener(kernel);
+        vt::Registry registry;
+        vt::CvPixelBufferBackend *backend = nullptr;
+        vt::BackendFactory factory = [&]() -> std::unique_ptr<vt::Backend> {
+            auto created = std::make_unique<vt::CvPixelBufferBackend>(opener);
+            backend = created.get();
+            return created;
+        };
+        assert(vt::addVcnDecoderSet(registry, factory));
+        vt::Session session(registry);
+        assert(session.create(format) == 0);
+        assert(session.decode(au.data(), au.size(), 42, true) == 0);
+        vt::OutputFrame out;
+        assert(session.popFrame(out));
+        assert(out.valid() && !out.direct);
+        assert(backend->intermediateFrameAllocations() == 1);
+        assert(backend->intermediateFrameBytes() == out.plan.totalSize);
+        const size_t lumaRows = out.plan.alignedHeight;
+        const size_t chromaRows = out.plan.alignedHeight / 2u;
+        legacyLuma.assign(out.storage.begin(), out.storage.begin() + lumaRows * out.plan.lumaStride);
+        legacyChroma.assign(out.storage.begin() + out.plan.chromaOffset,
+                            out.storage.begin() + out.plan.chromaOffset +
+                                chromaRows * out.plan.chromaStride);
+        assert(session.close() == 0);
+        freeKernel(kernel);
+    }
+
+    {
+        FakeKernel kernel;
+        kernel.paintOnSubmit = true;
+        kernel.paintByte = kPaint;
+        FakeKernelOpener opener(kernel);
+        vt::Registry registry;
+        vt::CvPixelBufferBackend *backend = nullptr;
+        vt::BackendFactory factory = [&]() -> std::unique_ptr<vt::Backend> {
+            auto created = std::make_unique<vt::CvPixelBufferBackend>(opener);
+            backend = created.get();
+            return created;
+        };
+        assert(vt::addVcnDecoderSet(registry, factory));
+        vt::Session session(registry);
+        assert(session.create(format) == 0);
+        const vt::PixelBufferPlan &plan = session.plan();
+
+        // A destination with a wider row pitch than the plan, like a padded CVPixelBuffer plane.
+        const size_t sinkStride = plan.lumaStride + 256u;
+        std::vector<uint8_t> sinkLuma(sinkStride * plan.alignedHeight, 0x11);
+        std::vector<uint8_t> sinkChroma(sinkStride * (plan.alignedHeight / 2u), 0x11);
+        vt::OutputSink sink{};
+        sink.luma = sinkLuma.data();
+        sink.lumaStride = sinkStride;
+        sink.lumaRows = plan.alignedHeight;
+        sink.chroma = sinkChroma.data();
+        sink.chromaStride = sinkStride;
+        sink.chromaRows = plan.alignedHeight / 2u;
+        assert(session.decodeTo(au.data(), au.size(), 42, true, sink) == 0);
+
+        vt::OutputFrame out;
+        assert(session.popFrame(out));
+        assert(out.valid() && out.direct);
+        assert(out.storage.empty());  // no intermediate frame buffer
+        assert(backend->intermediateFrameAllocations() == 0);
+        assert(backend->intermediateFrameBytes() == 0);
+
+        for (uint32_t y = 0; y < plan.alignedHeight; y++) {
+            assert(memcmp(sinkLuma.data() + y * sinkStride,
+                          legacyLuma.data() + y * plan.lumaStride, plan.lumaStride) == 0);
+            for (size_t x = plan.lumaStride; x < sinkStride; x++)
+                assert(sinkLuma[y * sinkStride + x] == 0x11);
+            assert(sinkLuma[y * sinkStride] == kPaint);
+        }
+        for (uint32_t y = 0; y < plan.alignedHeight / 2u; y++) {
+            assert(memcmp(sinkChroma.data() + y * sinkStride,
+                          legacyChroma.data() + y * plan.chromaStride, plan.chromaStride) == 0);
+            assert(sinkChroma[y * sinkStride] == kPaint);
+        }
+        assert(session.close() == 0);
+        freeKernel(kernel);
+    }
+}
+
+// VP9 Profile 0/2 and AV1 Main 8/10-bit through the real VTDecompressionSession -> libphxvcnvt ->
+// Vp9Decoder/Av1Decoder -> coherent transport -> fake kernel. The synthetic bitstreams exercise the
+// parsers and message builders in the real plug-in object; the fake kernel paints the output.
+// VP9 Profile 0/2 and AV1 Main 8/10-bit through the real offline decode pipeline:
+// vt::Session -> CvPixelBufferBackend (real mode) -> Vp9Decoder/Av1Decoder -> coherent
+// PhxBringupVcnTransport -> fake kernel, with the arena planner sizing the real pool. 1080p is the
+// smallest geometry where the fixed 10.36 MiB VP9 / 34.70 MiB AV1 hardware context can be covered by
+// the kernel's dpb-slot-charged arena, so it doubles as the end-to-end arena fit regression.
+void testVp9Av1RealPipeline() {
+    struct Case {
+        const char *name;
+        vt::Codec codec;
+        vt::Profile profile;
+        bool av1;
+        uint8_t bitDepth;
+        vt::PixelFormat pixelFormat;
+        uint32_t cvFormat;
+    };
+    const Case cases[] = {
+        {"vp9-8", vt::Codec::Vp9, vt::Profile::Vp9Profile0, false, 8, vt::PixelFormat::Nv12,
+         kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange},
+        {"vp9-10", vt::Codec::Vp9, vt::Profile::Vp9Profile2, false, 10, vt::PixelFormat::P010,
+         kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange},
+        {"av1-8", vt::Codec::Av1, vt::Profile::Av1Main, true, 8, vt::PixelFormat::Nv12,
+         kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange},
+        {"av1-10", vt::Codec::Av1, vt::Profile::Av1Main, true, 10, vt::PixelFormat::P010,
+         kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange},
+    };
+    const uint32_t width = 1920, height = 1080;
+    (void)cases[0].name;
+    int64_t pts = 4100;
+    for (const Case &c : cases) {
+        FakeKernel kernel;
+        kernel.paintOnSubmit = true;
+        kernel.paintByte = kPaint;
+        FakeKernelOpener opener(kernel);
+        vt::Registry registry;
+        vt::CvPixelBufferBackend *backend = nullptr;
+        const vt::BackendFactory factory = [&]() -> std::unique_ptr<vt::Backend> {
+            auto created = std::make_unique<vt::CvPixelBufferBackend>(opener, 3000);
+            backend = created.get();
+            return created;
+        };
+        assert(vt::addVcnDecoderSet(registry, factory));
+
+        vt::FormatDescription format{};
+        format.codec = c.codec;
+        format.profile = c.profile;
+        format.codedWidth = width;
+        format.codedHeight = height;
+        format.displayWidth = width;
+        format.displayHeight = height;
+        format.bitDepth = c.bitDepth;
+        format.chromaFormat = 1;
+        format.maxRefFrames = 8;
+        assert(format.valid());
+
+        vt::Session session(registry);
+        assert(session.create(format) == 0);
+        assert(session.isOpen());
+        assert(backend != nullptr && backend->pixelBuffer() != nullptr);
+        assert(session.plan().format == c.pixelFormat);
+        assert(session.plan().alignedHeight == 1088);  // 1080 rounded to VP9/AV1 64-row alignment
+        CVPixelBufferRef pb = backend->pixelBuffer();
+        assert(CVPixelBufferGetPixelFormatType(pb) == c.cvFormat);
+        assert(CVPixelBufferGetWidth(pb) == width && CVPixelBufferGetHeight(pb) == height);
+        assert(CVPixelBufferGetPlaneCount(pb) == 2);
+        assert(CVPixelBufferGetBytesPerRowOfPlane(pb, 0) >= session.plan().lumaStride);
+
+        const std::vector<uint8_t> sample =
+            c.av1 ? makeAv1KeySample(c.bitDepth == 10, width, height)
+                  : makeVp9KeySample(c.bitDepth == 10 ? 2 : 0, c.bitDepth, width, height);
+
+        const vt::PixelBufferPlan &plan = session.plan();
+        const uint32_t sinkStride = plan.lumaStride + 256u;
+        std::vector<uint8_t> luma(static_cast<size_t>(sinkStride) * plan.alignedHeight, 0xE1);
+        std::vector<uint8_t> chroma(static_cast<size_t>(sinkStride) * (plan.alignedHeight / 2u), 0xE2);
+        vt::OutputSink sink{};
+        sink.luma = luma.data();
+        sink.lumaStride = sinkStride;
+        sink.lumaRows = plan.alignedHeight;
+        sink.chroma = chroma.data();
+        sink.chromaStride = sinkStride;
+        sink.chromaRows = plan.alignedHeight / 2u;
+
+        assert(session.decodeTo(sample.data(), sample.size(), static_cast<uint64_t>(pts++), true,
+                                sink) == 0);
+        vt::OutputFrame out;
+        assert(session.popFrame(out));
+        assert(out.valid() && out.direct && out.storage.empty());
+        assert(out.plan.format == c.pixelFormat);
+        assert(backend->intermediateFrameBytes() == 0);
+        assert(backend->stats().decodedFrames == 1);
+        for (uint32_t y = 0; y < plan.alignedHeight; y++) {
+            for (uint32_t x = 0; x < plan.lumaStride; x++)
+                assert(luma[static_cast<size_t>(y) * sinkStride + x] == kPaint);
+            for (size_t x = plan.lumaStride; x < sinkStride; x++)
+                assert(luma[static_cast<size_t>(y) * sinkStride + x] == 0xE1);
+        }
+        for (uint32_t y = 0; y < plan.alignedHeight / 2u; y++) {
+            for (uint32_t x = 0; x < plan.chromaStride; x++)
+                assert(chroma[static_cast<size_t>(y) * sinkStride + x] == kPaint);
+            for (size_t x = plan.chromaStride; x < sinkStride; x++)
+                assert(chroma[static_cast<size_t>(y) * sinkStride + x] == 0xE2);
+        }
+        const auto has = [&](uint32_t selector) {
+            return std::find(kernel.selectors.begin(), kernel.selectors.end(), selector) !=
+                   kernel.selectors.end();
+        };
+        assert(has(PHXN_SEL_VCN_CTX));
+        assert(has(PHXN_SEL_VCN_BULK_IO) || has(PHXN_SEL_VCN_ARENA_IO));
+        assert(has(PHXN_SEL_VCN_SUBMIT));
+        assert(has(PHXN_SEL_VCN_WAIT));
+        assert(!has(PHXN_SEL_GEMVA));
+        for (uint32_t flags : kernel.ctxCreateFlags)
+            assert(flags == PHXN_VCN_F_COHERENT_MC);
+        assert(session.close() == 0);
+        assert(kernel.liveContexts == 0);
+        freeKernel(kernel);
+    }
+}
+
+// The plug-in declines a VP9/AV1 stream that cannot fit the live coherent pool during startSession,
+// before any VCN_CTX call, so VideoToolbox can fall back to software cleanly. AV1 1080p 8-bit with
+// the full eight-reference map needs ~66.9 MiB > 58 MiB; 4K VP9/AV1 8-bit needs ~130/155 MiB >128.
+void testVp9Av1ArenaPreflight() {
+    struct Case {
+        bool av1;
+        uint8_t bitDepth;
+        uint32_t width;
+        uint32_t height;
+        uint64_t poolBytes;
+    };
+    const Case cases[] = {
+        {true, 8, 1920, 1080, phx_vcn::kLegacyBar0CoherentPoolBytes},
+        {true, 8, 3840, 2160, phx_vcn::kMaxCoherentPoolBytes},
+        {false, 8, 3840, 2160, phx_vcn::kMaxCoherentPoolBytes},
+    };
+    for (const Case &c : cases) {
+        FakeKernel kernel;
+        kernel.arenaPoolBytes = c.poolBytes;
+        FakeKernelOpener opener(kernel);
+        PhxVcnVtSetTestRealOpener(&opener);
+        assert(PhxVcnVtDecoderAbiAvailable() == 1);
+        assert(NMXVT_Register(0) == 0);
+
+        CMFormatDescriptionRef fmt =
+            c.av1 ? makeAv1Format(c.bitDepth, c.width, c.height)
+                  : makeVp9Format(0, c.bitDepth, c.width, c.height);
+        NSDictionary *spec = @{
+            (__bridge NSString *)
+            kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder : @YES,
+        };
+        NSDictionary *attrs = @{
+            (__bridge NSString *)kCVPixelBufferPixelFormatTypeKey :
+                @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
+        };
+        Recorder recorder;
+        VTDecompressionOutputCallbackRecord callback = {outputCallback, &recorder};
+        VTDecompressionSessionRef session = nullptr;
+        const auto start = std::chrono::steady_clock::now();
+        (void)VTDecompressionSessionCreate(kCFAllocatorDefault, fmt,
+                                           (__bridge CFDictionaryRef)spec,
+                                           (__bridge CFDictionaryRef)attrs, &callback, &session);
+        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                 std::chrono::steady_clock::now() - start)
+                                 .count();
+        assert(elapsed < 2000);
+        assert(kernel.ctxCreateFlags.empty());
+        const auto has = [&](uint32_t selector) {
+            return std::find(kernel.selectors.begin(), kernel.selectors.end(), selector) !=
+                   kernel.selectors.end();
+        };
+        assert(!has(PHXN_SEL_VCN_CTX));
+        assert(!has(PHXN_SEL_BOCREATE));
+        assert(!has(PHXN_SEL_GEMVA));
+        if (session) {
+            VTDecompressionSessionInvalidate(session);
+            CFRelease(session);
+        }
+        CFRelease(fmt);
+        PhxVcnVtSetTestRealOpener(nullptr);
+        freeKernel(kernel);
+    }
+}
+
 int main() {
     testRealPipeline();
+    testDirectSinkZeroIntermediateAllocation();
     testMultiGopH264Pipeline();
     testHevcRealPipeline(false);
     testHevcRealPipeline(true);
@@ -894,6 +1377,8 @@ int main() {
     testOversizedStreamRefusedBeforeCreate();
     testLegacy58MiBPoolRefuses4K();
     testNoResourcesIsCleanVtError();
+    testVp9Av1RealPipeline();
+    testVp9Av1ArenaPreflight();
     printf("test_phx_vcn_vt_real_pipeline: all checks passed\n");
     return 0;
 }
