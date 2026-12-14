@@ -9,12 +9,19 @@
 #include <memory>
 #include <vector>
 
+#include "phxfb_10bit.h"
+
 // ACTUAL_SSE
 
 static int gIopSse;
 static void production(const volatile unsigned int *src, volatile unsigned int *d,
                        unsigned words, unsigned spr, unsigned dpr, unsigned h, bool l10r)
 {
+    // The harness models the 8-bit active depth (the origin/main default): an l10r source is
+    // narrowed to XRGB8888, a BGRA source is copied as-is. Item #47's 10-bit path (preserve
+    // l10r / expand BGRA) is covered by test_phx_10bit_sdr.
+    const phx::fb10::CopyMode copyMode = l10r ? phx::fb10::kNarrow10To8 : phx::fb10::kCopyAsIs;
+    const bool expanding = copyMode == phx::fb10::kExpand8To10;
 // ACTUAL_COPY
 }
 

@@ -7,8 +7,10 @@
 #pragma once
 #include <stdint.h>
 #include <stddef.h>
+#include "nvmtl_capability_contract.h"
+#include "nvmtl_surf_share.h"
 const char *nvmtl_image_ident(const void *addr, char *out, size_t n);
-typedef struct { void *buf; void *mem; void *map; size_t size; size_t alloc; int placed; void *pool; size_t poff; int imported; int bar1; size_t moff; int sparse, sysmem; int htype; /* its memory type + 1 when known (0 = unknown) */ } nvk_buffer;
+typedef struct { void *buf; void *mem; void *map; size_t size; size_t alloc; int placed; void *pool; size_t poff; int imported; int bar1; size_t moff; int sparse, sysmem; int htype; /* its memory type + 1 when known (0 = unknown) */ nvmtl_ss_grant sharedGrant; /* selector-23 grant this buffer actually wrapped (zero = none): retire it, never assume it */ } nvk_buffer;
 #include "nvmtl_sample_positions.h"
 typedef struct { void *img; void *mem; void *view; uint32_t w, h; size_t alloc; uint32_t layout; uint32_t mips; uint32_t fmt, bpp; uint32_t storage, mtl_type, layers; int placed; uint32_t bw, bh; uint32_t samples; uint32_t sysmem; uint32_t vkflags, usage;  uint32_t vpair;  uint64_t up_token; } nvk_image;
 #define NVMTL_NVAR 16
@@ -95,11 +97,15 @@ int  nvmtl_vk_cmd_abandon(nvk_cmdbuf *c);
 void nvmtl_vk_cmd_counts(uint64_t *begun, uint64_t *submitted, uint64_t *abandoned);
 const char *nvmtl_vk_device_name(void);
 /* the GPU vendor (0x10de, 0x1002, 0x8086) of this process's Metal device; set from the accelerator it was made on */
-uint16_t nvmtl_vk_set_accelerator(mach_port_t accelerator);
+typedef unsigned int nvmtl_mach_port_t;
+uint16_t nvmtl_vk_set_accelerator(nvmtl_mach_port_t accelerator);
 uint16_t nvmtl_vk_vendor(void);
 void nvmtl_vk_limits(uint32_t *layers, uint32_t *shared_bytes, uint32_t wg[3], uint32_t *wg_inv, uint32_t *sm);
 int nvmtl_vk_tg_reject(const uint32_t l[3], const uint32_t *t, const char *kernel, uint32_t lin);
 void nvmtl_vk_pubcaps(uint32_t *color_samples, uint32_t *depth_samples, uint64_t *max_storage_range, uint64_t *linear_align);
+/* Fills the conservative Metal capability snapshot from the live RADV device.
+ * Returns 0 when it was filled, -1 (and zeroes the snapshot) when Vulkan is down. */
+int nvmtl_vk_capability_snapshot(nvmtl_capability_snapshot *out);
 int  nvmtl_vk_buffer_create(size_t size, int host_visible, nvk_buffer *out);
 enum { NVP_BEGIN, NVP_BUFNEW, NVP_BUFPOOL, NVP_BUFDEL, NVP_HEAP, NVP_SYNCIN, NVP_SYNCOUT, NVP_COPY, NVP_N };
 uint64_t nvmtl_perf_now(void);
@@ -188,7 +194,30 @@ void nvmtl_vk_cmd_dispatch_threads(nvk_cmdbuf *c, nvk_pipeline *p, const uint32_
 void nvmtl_vk_cmd_dispatch_indirect_tg(nvk_cmdbuf *c, nvk_pipeline *p, nvk_buffer *b, size_t off, const uint32_t tg[3]);
 void nvmtl_vk_cmd_end_render(nvk_cmdbuf *c);
 int  nvmtl_vk_submit_wait_at(nvk_cmdbuf *c, const char *who);
+/* The RADV/Darwin winsys declares one exact frame target immediately before QueueSubmit and returns the one-shot
+ * receipt only after that exact submit succeeds. Declaration, submit, receipt and revocation all happen under
+ * nvmtl_submit_mutex on the borrowed connection; a normal submit, a failed/early-returned submit, or another
+ * connection produces no receipt. `nvmtl_inflight` stays opaque to Objective-C. */
+typedef void (*nvmtl_ss_declare_target_fn)(uint64_t connection, uint32_t surfaceID, uint32_t plane, uint32_t generation);
+typedef void (*nvmtl_ss_clear_target_fn)(uint64_t connection);
+typedef int (*nvmtl_ss_submit_receipt_fn)(uint64_t connection, uint32_t *surfaceID, uint32_t *plane,
+                                          uint32_t *generation, uint64_t *seq);
+extern nvmtl_ss_declare_target_fn nvmtl_ss_declare_target;
+extern nvmtl_ss_clear_target_fn nvmtl_ss_clear_target;
+extern nvmtl_ss_submit_receipt_fn nvmtl_ss_submit_receipt;
+/* The borrowed connection whose submit tickets this process may publish; 0 on the old path. */
+uint64_t nvmtl_ss_connection(void);
+/* Ticket identity for one exact successful submit, copied out of the winsys under the submit mutex. `epoch`
+ * identifies the provider registration that received the ticket: io_connect_t names can be reused after close, so
+ * a matching numeric connection alone can never prove that a receipt belongs to the current registration. */
+typedef struct {
+    uint64_t connection;
+    uint64_t epoch;
+    uint64_t seq;
+    uint32_t surfaceID, plane, generation;
+} nvmtl_ss_receipt;
 typedef struct nvmtl_inflight nvmtl_inflight;
+void nvmtl_ss_inflight_receipt(const nvmtl_inflight *f, nvmtl_ss_receipt *out);
 nvmtl_inflight *nvmtl_vk_inflight_new(void);
 void nvmtl_vk_inflight_free(nvmtl_inflight *f);
 int nvmtl_vk_image_reback(nvk_image *i, int to_sysmem, int a8);
@@ -202,10 +231,16 @@ void nvmtl_vk_bindless_rewrite(uint32_t slot, void *view);
 void nvmtl_vk_res2_stats(uint64_t out[5]);
 int nvmtl_vk_buffer_migrate(nvk_buffer *b, int to_sysmem);
 void nvmtl_vk_res3_stats(uint64_t out[6]);
-int  nvmtl_vk_submit_begin_at(nvk_cmdbuf *c, nvmtl_inflight *f, const char *who);
+int  nvmtl_vk_submit_begin_at(nvk_cmdbuf *c, nvmtl_inflight *f,
+                              uint32_t targetSurfaceID, uint32_t targetPlane, uint32_t targetGeneration,
+                              const char *who);
 #define nvmtl_vk_submit_wait(c) nvmtl_vk_submit_wait_at((c), __func__)
-#define nvmtl_vk_submit_begin(c, f) nvmtl_vk_submit_begin_at((c), (f), __func__)
+#define nvmtl_vk_submit_begin(c, f, s, p, g) nvmtl_vk_submit_begin_at((c), (f), (s), (p), (g), __func__)
 int  nvmtl_vk_submit_finish(nvmtl_inflight *f);
+/* The first backend failure this process saw: the VkResult and the stage that reported it. A command buffer that
+   reaches the disabled backend asks for this cause instead of inventing a new error. Returns 0 when none is
+   recorded yet. */
+int  nvmtl_vk_first_fault(int *vk_result, const char **stage);
 void nvmtl_vk_gsub_nvk_stats(uint64_t *out, unsigned n);
 int nvmtl_vk_pre_open(void);
 int nvmtl_vk_pre_copy(nvk_buffer *src, size_t srcOff, nvk_buffer *dst, size_t dstOff, size_t size);

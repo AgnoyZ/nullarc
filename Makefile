@@ -22,15 +22,30 @@ TESTS = $(TEST_BIN_DIR)/test_rdna3_discovery_uma \
         $(TEST_BIN_DIR)/test_rdna3_ip_dcn \
         $(TEST_BIN_DIR)/test_rdna3_ucode \
         $(TEST_BIN_DIR)/test_r3n_abi \
+        $(TEST_BIN_DIR)/test_surf_share_client \
+        $(TEST_BIN_DIR)/test_surf_share_hello_decode \
+        $(TEST_BIN_DIR)/test_surf_share_publish \
+        $(TEST_BIN_DIR)/test_nvmtl_publish \
+        $(TEST_BIN_DIR)/test_surf_share_renegotiate \
+        $(TEST_BIN_DIR)/test_surf_share_two_phase \
+        $(TEST_BIN_DIR)/test_phx_surf_provider \
+        $(TEST_BIN_DIR)/test_mesa_nominate \
+        $(TEST_BIN_DIR)/test_mesa_shared_noexec \
+        $(TEST_BIN_DIR)/test_surf_export_span \
         $(TEST_BIN_DIR)/test_phx_topology \
         $(TEST_BIN_DIR)/test_phx_dcn_zerocopy \
+        $(TEST_BIN_DIR)/test_phx_10bit_sdr \
+        $(TEST_BIN_DIR)/test_phx_zc_async \
+        $(TEST_BIN_DIR)/test_phx_zc_async_tsan \
         $(TEST_BIN_DIR)/test_phx_dcn_cursor \
         $(TEST_BIN_DIR)/test_phx_uma_pool \
         $(TEST_BIN_DIR)/test_phx_telemetry \
         $(TEST_BIN_DIR)/test_build34_dcn_page_layout \
         $(TEST_BIN_DIR)/test_build34_dcn_flip_readback \
         $(TEST_BIN_DIR)/test_nmplugin_video_decode_gate \
+        $(TEST_BIN_DIR)/test_nmplugin_packed_yuv422 \
         $(TEST_BIN_DIR)/test_nmplugin_cache_integrity \
+        $(TEST_BIN_DIR)/test_nmplugin_app_profile \
         $(TEST_BIN_DIR)/test_nmplugin_desc_array \
         $(TEST_BIN_DIR)/test_phx_smu_pm \
         $(TEST_BIN_DIR)/test_build34_bo_handle_dup
@@ -50,6 +65,18 @@ $(TEST_BIN_DIR)/test_phx_smu_pm: tests/test_phx_smu_pm.cpp src/amd/phx_smu_pm.h 
 
 $(TEST_BIN_DIR)/test_phx_dcn_zerocopy: tests/test_phx_dcn_zerocopy.cpp src/phxaccel/accel/phx_dcn_zerocopy.h | $(TEST_BIN_DIR)
 	$(CXX) $(CXXFLAGS) $< -o $@
+
+$(TEST_BIN_DIR)/test_phx_10bit_sdr: tests/test_phx_10bit_sdr.cpp \
+        src/amd/phx_dcn314_deepcolor.h src/phxaccel/accel/phxfb_10bit.h \
+        src/phxaccel/accel/nvrm-agdc-k5.h src/phxaccel/accel/phx_dcn_zerocopy.h \
+        src/phxaccel/accel/phx_dcn_handoff.h | $(TEST_BIN_DIR)
+	$(CXX) $(CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all -Isrc -Isrc/amd $< -o $@
+
+$(TEST_BIN_DIR)/test_phx_zc_async: tests/test_phx_zc_async.cpp src/phxaccel/accel/phx_zc_async.h src/phxaccel/nvrm_vram_abi.h | $(TEST_BIN_DIR)
+	$(CXX) $(CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all -Isrc $< -o $@
+
+$(TEST_BIN_DIR)/test_phx_zc_async_tsan: tests/test_phx_zc_async.cpp src/phxaccel/accel/phx_zc_async.h src/phxaccel/nvrm_vram_abi.h | $(TEST_BIN_DIR)
+	$(CXX) $(CXXFLAGS) -fsanitize=thread -Isrc $< -o $@
 
 $(TEST_BIN_DIR)/test_phx_dcn_cursor: tests/test_phx_dcn_cursor.cpp src/phxaccel/accel/phx_dcn_cursor.h src/phxaccel/accel/phx_dcn_zerocopy.h | $(TEST_BIN_DIR)
 	$(CXX) $(CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all $< -o $@
@@ -132,14 +159,99 @@ $(TEST_BIN_DIR)/test_build34_dcn_flip_readback: tests/test_build34_dcn_flip_read
 $(TEST_BIN_DIR)/test_rdna3_ucode: src/amd/rdna3_ucode_extract.cpp tests/test_rdna3_ucode.cpp | $(TEST_BIN_DIR)
 	$(CXX) $(CXXFLAGS) $(INCLUDES) $^ -o $@
 
-$(TEST_BIN_DIR)/test_r3n_abi: src/uapi/r3n_user_client.cpp src/winsys/radv_r3n_winsys.cpp tests/test_r3n_abi.cpp | $(TEST_BIN_DIR)
-	$(CXX) $(CXXFLAGS) $(INCLUDES) $^ -o $@
+$(TEST_BIN_DIR)/test_r3n_abi: src/uapi/r3n_user_client.cpp src/winsys/radv_r3n_winsys.cpp \
+        src/uapi/phx_surf_share_client.cpp tests/test_r3n_abi.cpp | $(TEST_BIN_DIR)
+	$(CXX) $(CXXFLAGS) $(INCLUDES) $^ -framework IOKit -framework CoreFoundation -o $@
+
+# Selector 23 client state machine (offline; the RADV winsys + the plugin glue are the clients under test). It
+# links the real client and winsys and the fake kernel in tests/fake_surf_share.h. No device is opened.
+$(TEST_BIN_DIR)/test_surf_share_client: tests/test_surf_share_client.cpp tests/fake_surf_share.h \
+        src/uapi/phx_surf_share_client.cpp src/uapi/phx_surf_share_client.h \
+        src/winsys/radv_r3n_winsys.cpp src/winsys/radv_r3n_winsys.h src/uapi/r3n_user_client.cpp | $(TEST_BIN_DIR)
+	$(CXX) $(CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all $(INCLUDES) \
+	    tests/test_surf_share_client.cpp src/uapi/phx_surf_share_client.cpp src/uapi/r3n_user_client.cpp \
+	    src/winsys/radv_r3n_winsys.cpp -framework IOKit -framework CoreFoundation -o $@
+
+# The production Hello reply decode, including the live gate-on value 0xC0201 that the old low16 check rejected.
+$(TEST_BIN_DIR)/test_surf_share_hello_decode: tests/test_surf_share_hello_decode.cpp \
+        src/uapi/phx_surf_share_client.cpp src/uapi/phx_surf_share_client.h | $(TEST_BIN_DIR)
+	$(CXX) $(CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all $(INCLUDES) \
+	    tests/test_surf_share_hello_decode.cpp src/uapi/phx_surf_share_client.cpp \
+	    -framework IOKit -framework CoreFoundation -o $@
+
+# Production publish chain through the real C ABI (phx_surf_share_c.cpp) with a link-time fake transport.
+$(TEST_BIN_DIR)/test_surf_share_publish: tests/test_surf_share_publish.cpp tests/fake_surf_share.h \
+        src/uapi/phx_surf_share_c.cpp src/uapi/phx_surf_share_c.h \
+        src/uapi/phx_surf_share_client.cpp src/uapi/phx_surf_share_client.h | $(TEST_BIN_DIR)
+	$(CXX) $(CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all $(INCLUDES) \
+	    tests/test_surf_share_publish.cpp src/uapi/phx_surf_share_c.cpp src/uapi/phx_surf_share_client.cpp \
+	    -framework IOKit -framework CoreFoundation -o $@
+
+$(TEST_BIN_DIR)/test_nvmtl_publish: tests/test_nvmtl_publish.cpp tests/fake_surf_share.h \
+        src/nmplugin/nvmtl_surf_share.c src/nmplugin/nvmtl_surf_share.h \
+        src/uapi/phx_surf_share_c.cpp src/uapi/phx_surf_share_c.h \
+        src/uapi/phx_surf_share_client.cpp src/uapi/phx_surf_share_client.h | $(TEST_BIN_DIR)
+	$(CC) -std=c11 -DNVMTL_SS_TEST -Wall -Wextra -O1 -Isrc -Isrc/uapi -c src/nmplugin/nvmtl_surf_share.c -o $(TEST_BIN_DIR)/nvmtl_surf_share_pub.o
+	$(CXX) $(CXXFLAGS) -DNVMTL_SS_TEST -fsanitize=address,undefined -fno-sanitize-recover=all $(INCLUDES) \
+	    tests/test_nvmtl_publish.cpp $(TEST_BIN_DIR)/nvmtl_surf_share_pub.o src/uapi/phx_surf_share_c.cpp \
+	    src/uapi/phx_surf_share_client.cpp -framework IOKit -framework CoreFoundation -o $@
+
+$(TEST_BIN_DIR)/test_surf_share_renegotiate: tests/test_surf_share_renegotiate.cpp tests/fake_surf_share.h \
+        src/nmplugin/nvmtl_surf_share.c src/nmplugin/nvmtl_surf_share.h \
+        src/uapi/phx_surf_share_c.cpp src/uapi/phx_surf_share_c.h \
+        src/uapi/phx_surf_share_client.cpp src/uapi/phx_surf_share_client.h | $(TEST_BIN_DIR)
+	$(CC) -std=c11 -DNVMTL_SS_TEST -Wall -Wextra -O1 -Isrc -Isrc/uapi -c src/nmplugin/nvmtl_surf_share.c -o $(TEST_BIN_DIR)/nvmtl_surf_share_reneg.o
+	$(CXX) $(CXXFLAGS) -DNVMTL_SS_TEST -fsanitize=address,undefined -fno-sanitize-recover=all $(INCLUDES) \
+	    tests/test_surf_share_renegotiate.cpp $(TEST_BIN_DIR)/nvmtl_surf_share_reneg.o src/uapi/phx_surf_share_c.cpp \
+	    src/uapi/phx_surf_share_client.cpp -framework IOKit -framework CoreFoundation -o $@
+
+$(TEST_BIN_DIR)/test_surf_share_two_phase: tests/test_surf_share_two_phase.cpp tests/fake_surf_share.h \
+        src/nmplugin/nvmtl_surf_share.c src/nmplugin/nvmtl_surf_share.h \
+        src/uapi/phx_surf_share_c.cpp src/uapi/phx_surf_share_c.h \
+        src/uapi/phx_surf_share_client.cpp src/uapi/phx_surf_share_client.h | $(TEST_BIN_DIR)
+	$(CC) -std=c11 -DNVMTL_SS_TEST -Wall -Wextra -O1 -Isrc -Isrc/uapi -c src/nmplugin/nvmtl_surf_share.c -o $(TEST_BIN_DIR)/nvmtl_surf_share_two_phase.o
+	$(CXX) $(CXXFLAGS) -DNVMTL_SS_TEST -fsanitize=address,undefined -fno-sanitize-recover=all $(INCLUDES) \
+	    tests/test_surf_share_two_phase.cpp $(TEST_BIN_DIR)/nvmtl_surf_share_two_phase.o src/uapi/phx_surf_share_c.cpp \
+	    src/uapi/phx_surf_share_client.cpp -framework IOKit -framework CoreFoundation -o $@
+
+$(TEST_BIN_DIR)/test_phx_surf_provider: tests/test_phx_surf_provider.cpp tests/fake_surf_share.h \
+        tests/test_phx_surf_provider_interpose.cpp \
+        src/nmplugin/nvmtl_surf_share.c src/nmplugin/nvmtl_surf_share.h \
+        src/uapi/phx_surf_share_c.cpp src/uapi/phx_surf_share_c.h \
+        src/uapi/phx_surf_share_client.cpp src/uapi/phx_surf_share_client.h | $(TEST_BIN_DIR)
+	$(CC) -std=c11 -Wall -Wextra -O1 -Isrc -Isrc/uapi -c src/nmplugin/nvmtl_surf_share.c -o $(TEST_BIN_DIR)/nvmtl_surf_share_provider.o
+	$(CXX) -std=c++17 -Wall -Wextra -Werror -O2 -DPHX_SS_REAL_ALIAS $(INCLUDES) -c src/uapi/phx_surf_share_c.cpp -o $(TEST_BIN_DIR)/phx_surf_share_c_real.o
+	$(CXX) $(CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all $(INCLUDES) \
+	    tests/test_phx_surf_provider.cpp tests/test_phx_surf_provider_interpose.cpp \
+	    $(TEST_BIN_DIR)/nvmtl_surf_share_provider.o \
+	    $(TEST_BIN_DIR)/phx_surf_share_c_real.o \
+	    src/uapi/phx_surf_share_client.cpp -framework IOKit -framework CoreFoundation -o $@
+
+$(TEST_BIN_DIR)/test_mesa_nominate: tests/test_mesa_nominate.cpp src/nmplugin/ac_darwin_nominate.h | $(TEST_BIN_DIR)
+	$(CXX) $(CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all $< -o $@
+
+$(TEST_BIN_DIR)/test_mesa_shared_noexec: tests/test_mesa_shared_noexec.cpp | $(TEST_BIN_DIR)
+	$(CXX) $(CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all $< -o $@
+
+$(TEST_BIN_DIR)/test_surf_export_span: tests/test_surf_export_span.cpp src/uapi/phx_surf_span.h | $(TEST_BIN_DIR)
+	$(CXX) $(CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all $< -o $@
 
 $(TEST_BIN_DIR)/test_nmplugin_video_decode_gate: tests/test_nmplugin_video_decode_gate.c src/nmplugin/nvmtl_video_decode_gate.h | $(TEST_BIN_DIR)
 	$(CC) -std=c11 -Wall -Wextra -Werror -O2 $< -o $@
 
+# CPU-only packed YCbCr 4:2:2 fixtures: colour bars, chroma order, frames and
+# IOSurface offsets. Never creates a Vulkan or Metal device.
+$(TEST_BIN_DIR)/test_nmplugin_packed_yuv422: tests/test_nmplugin_packed_yuv422.c src/nmplugin/nvmtl_packed_yuv422.h | $(TEST_BIN_DIR)
+	$(CC) -std=c11 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined -fno-sanitize-recover=all \
+		-Isrc/nmplugin $< -o $@
+
 $(TEST_BIN_DIR)/test_nmplugin_cache_integrity: tests/test_nmplugin_cache_integrity.c \
         src/nmplugin/nvmtl_cache_rec.h src/nmplugin/nvmtl_cache_version.h | $(TEST_BIN_DIR)
+	$(CC) -std=gnu11 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined \
+	    -fno-sanitize-recover=all -Isrc/nmplugin $< -o $@
+
+$(TEST_BIN_DIR)/test_nmplugin_app_profile: tests/test_nmplugin_app_profile.c \
+        src/nmplugin/nvmtl_app_profile.h | $(TEST_BIN_DIR)
 	$(CC) -std=gnu11 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined \
 	    -fno-sanitize-recover=all -Isrc/nmplugin $< -o $@
 
@@ -184,9 +296,14 @@ test: $(TESTS)
 	python3 -B tests/test_nmplugin_render_pass_integrity.py
 	python3 -B tests/test_nmplugin_release_logging.py
 	python3 -B tests/test_nmplugin_ws_mark_once.py
+	python3 -B tests/test_nmplugin_surface_epoch.py
+	python3 -B tests/test_nmplugin_device_loss.py
 	python3 -B tests/test_nmplugin_multisample_copy_guard.py
+	python3 -B tests/test_nmplugin_metal_capabilities.py
+	python3 -B tests/test_nmplugin_packed_yuv422.py
 	python3 -B tests/test_nmplugin_upload_ring.py
 	python3 -B tests/test_nmplugin_cache_wiring.py
+	python3 -B tests/test_nmplugin_app_profile_wiring.py
 	python3 -B tests/test_nmplugin_nmxvt_registration.py
 	python3 -B tests/test_nmplugin_wave_size.py
 	python3 -B tests/test_nmplugin_cswave32_mock.py
@@ -203,6 +320,7 @@ test: $(TESTS)
 	python3 -B tests/test_build34_r3_eop_evidence.py
 	python3 -B tests/test_build34_r3_writeback_layout.py
 	python3 -B tests/test_build34_present_profile.py
+	python3 -B tests/test_build34_event_wait_benchmark.py
 	python3 -B tests/test_build34_present_copy.py
 	CXX="$(CXX)" python3 -B tests/test_build34_dcn_render_map.py
 	CXX="$(CXX)" python3 -B tests/test_build34_dcn_exact_writer.py
@@ -235,6 +353,7 @@ test: $(TESTS)
 	python3 -B tests/test_build34_exact_bootstrap_launcher.py
 	python3 -B tests/test_build34_exact_bootstrap_once.py
 	python3 -B tests/test_phx_vcndecode_tool.py
+	python3 -B tests/test_phxfb_sysctl_registration.py
 	python3 -B tests/test_build34_vcn_uma_power_trial.py
 	@echo "=== Running RDNA 3 Driver Unit Tests ==="
 	@for t in $(TESTS); do \
@@ -245,6 +364,14 @@ test: $(TESTS)
 
 fixtures:
 	bash tools/fetch_test_firmware.sh tests/fixtures/phoenix
+
+# Item #52: unified install / audit / upgrade / uninstall / rollback toolkit.
+# Fully offline: a temporary fake root plus mocked kmutil/codesign/csrutil/
+# diskutil/ocvalidate/launchctl/plutil, including mid-install rollback faults.
+.PHONY: test-installer
+test-installer:
+	bash -n tools/nullarc-ctl.sh
+	python3 -B tests/test_nullarc_installer.py -v
 
 R3_PREBOOT_PCI_OUT ?= $(TEST_BIN_DIR)/r3-preboot-pci
 
@@ -465,9 +592,14 @@ $(TEST_BIN_DIR)/test_nmplugin_sampler_key: tests/test_nmplugin_sampler_key.m src
 		-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer \
 		tests/test_nmplugin_sampler_key.m -framework Foundation -o $@
 
-.PHONY: test-nmplugin-sampler-key test-nmplugin-surface-key test-nmplugin-descriptor-mask test-nmplugin-refresh-surface-publish
+.PHONY: test-nmplugin-sampler-key test-nmplugin-surface-key test-nmplugin-descriptor-mask test-nmplugin-refresh-surface-publish test-nmplugin-metal-capabilities test-nmplugin-packed-yuv422
 test-nmplugin-sampler-key: $(TEST_BIN_DIR)/test_nmplugin_sampler_key
 	./$(TEST_BIN_DIR)/test_nmplugin_sampler_key
+
+# CPU-only packed YCbCr 4:2:2 contract, production mapping audit and fixtures.
+# Never creates a Vulkan or Metal device.
+test-nmplugin-packed-yuv422:
+	python3 -B tests/test_nmplugin_packed_yuv422.py
 
 $(TEST_BIN_DIR)/test_nmplugin_desc_array: tests/test_nmplugin_desc_array.c src/nmplugin/nvmtl_spirv_desc.h Makefile | $(TEST_BIN_DIR)
 	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g \
@@ -487,10 +619,55 @@ test-nmplugin-descriptor-mask:
 test-nmplugin-refresh-surface-publish:
 	python3 -B tests/test_nmplugin_refresh_surface_publish.py
 
+# CPU-only conservative capability contract and RADV query-path checks.
+# Never creates a Vulkan or Metal device.
+test-nmplugin-metal-capabilities:
+	python3 -B tests/test_nmplugin_metal_capabilities.py
+
 .PHONY: test-nmplugin-video-decode
 test-nmplugin-video-decode: $(TEST_BIN_DIR)/test_nmplugin_video_decode_gate
 	./$(TEST_BIN_DIR)/test_nmplugin_video_decode_gate
 	python3 -B tests/test_nmplugin_nmxvt_registration.py
+
+# Selector 23 surface-share suites: the client state machine, Hello decode, production publish chain, the plugin
+# glue's provider/two-phase/grant-refcounting paths, the nomination seam, the export/import span rule and the
+# Shared-BO non-exec policy. All offline (fake kernel / CPU fixtures; no device, kext or Metal/Vulkan object).
+SURFSHARE_TESTS = test_surf_share_client test_surf_share_hello_decode test_surf_share_publish \
+                  test_nvmtl_publish test_surf_share_renegotiate test_surf_share_two_phase \
+                  test_phx_surf_provider test_mesa_nominate test_mesa_shared_noexec test_surf_export_span
+
+.PHONY: test-nmplugin-surfshare
+test-nmplugin-surfshare: $(addprefix $(TEST_BIN_DIR)/,$(SURFSHARE_TESTS))
+	@for t in $(SURFSHARE_TESTS); do echo "Running $(TEST_BIN_DIR)/$$t..."; ./$(TEST_BIN_DIR)/$$t || exit 1; done
+	@echo "test-nmplugin-surfshare: OK ($(words $(SURFSHARE_TESTS)) suites)"
+
+.PHONY: test-nmplugin-surface-epoch
+test-nmplugin-surface-epoch:
+	python3 -B tests/test_nmplugin_surface_epoch.py
+
+.PHONY: test-nmplugin-cache-integrity
+test-nmplugin-cache-integrity: $(TEST_BIN_DIR)/test_nmplugin_cache_integrity
+	./$(TEST_BIN_DIR)/test_nmplugin_cache_integrity
+
+.PHONY: test-nmplugin-cache-wiring
+test-nmplugin-cache-wiring:
+	python3 -B tests/test_nmplugin_cache_wiring.py
+
+.PHONY: test-nmplugin-wave-size
+test-nmplugin-wave-size:
+	python3 -B tests/test_nmplugin_wave_size.py
+
+.PHONY: test-nmplugin-descriptor-array
+test-nmplugin-descriptor-array: $(TEST_BIN_DIR)/test_nmplugin_desc_array
+	./$(TEST_BIN_DIR)/test_nmplugin_desc_array
+
+.PHONY: test-nmplugin-device-loss
+test-nmplugin-device-loss:
+	python3 -B tests/test_nmplugin_device_loss.py
+
+.PHONY: test-nmplugin-app-profile-wiring
+test-nmplugin-app-profile-wiring:
+	python3 -B tests/test_nmplugin_app_profile_wiring.py
 
 # Narrow plugin PR backports: Foundation/POSIX only, no Metal device creation.
 .PHONY: test-upstream34-plugin-prs

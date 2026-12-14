@@ -1,19 +1,30 @@
-> **默认分支 `upstream34/vram-layout-fix`：以当前实机验证的 build34 栈为唯一开发基线。**
-> 每次开发与候选镜像构建都在当前实机已验证并运行的版本上增量叠加，不回退旧基线（见 [AGENTS.md](AGENTS.md)）：
-> - **`PhxBringup`**（实机 UUID `9A5954A6-46FA-34E3-A2EC-4A6A51C8CC44`）：Build34 4 GiB 高 UMA 显存池 + GPU Telemetry + VCN SMU 电源白名单（`debug.phx_uma_vram=2`、`debug.phx_gpu_ts=1`）· [docs/BUILD34-UMA-VRAM.md](docs/BUILD34-UMA-VRAM.md)
-> - **`PhxAccel`**（实机 UUID `43D52C94-0A22-3F33-A99A-0B7A999BA110`）：DCN 3.1.4 平坦页表零拷贝显示 + 可选硬件光标 · [docs/BUILD34-PRESENT-COPY.md](docs/BUILD34-PRESENT-COPY.md) · [docs/BUILD34-HWCURSOR.md](docs/BUILD34-HWCURSOR.md)
-> - **`NVMTLDriver`**（实机 UUID `D41A9465-5446-3156-916C-C7CC41994EE5`）：Metal over Vulkan (RADV) 与异步上传环
-> - **当前活跃开发（VCN 4.0.2 硬件视频解码，已实机跑通至 4K 位精确解码）**：已在 Radeon 780M 真机完成 SMU 上电 → PSP 固件加载 → 间接 DPG SRAM 启动 → 统一环解码，H.264（最高 1080p）、HEVC Main（最高 4K 3840×2160）及 HEVC Main10 10-bit P010 均达到 0 字节差异位精确解码，1080p 60 帧实机解码吞吐达 170.5 fps（HEVC）/ 84.4 fps（H.264） · [docs/BUILD34-VIDEO-DECODE.md](docs/BUILD34-VIDEO-DECODE.md)
+> **默认分支 `main`（`AgnoyZ/nullarc:main`）：本项目当前所有已合并工作的主线。**
+> 分支拓扑：`main` 已取代 `upstream34/vram-layout-fix` 成为默认分支；`upstream-main` 镜像上游 `luuumi-dev/nullarc:main`（`e1bbe9d0`），`upstream34/vram-layout-fix` 作为过渡引用保留（`a6228f96`）。本仓库不发布二进制；实机验证基线与硬件准入规则见 [AGENTS.md](AGENTS.md)。
 >
-> **Default branch `upstream34/vram-layout-fix` (live-verified build34 baseline).**
-> All new work composes directly on top of the currently live hardware-verified
-> macOS 26.7.2 / Radeon 780M (`gfx1103`) stack:
-> - [4 GiB UMA VRAM & GPU Telemetry](docs/BUILD34-UMA-VRAM.md) (`PhxBringup`, `tools/build34_uma_stage.py`)
-> - [DCN 3.1.4 Zero-Copy Present](docs/BUILD34-PRESENT-COPY.md) & [Hardware Cursor](docs/BUILD34-HWCURSOR.md) (`PhxAccel`)
-> - [VCN 4.0.2 Hardware Video Decode](docs/BUILD34-VIDEO-DECODE.md) (`vcnboot`, `vcndecode`, `tools/vcn_uma_power_trial.py`)
+> **`main` 上已合并的能力：**
+> - **RDNA 3（Radeon 780M / `gfx1103`）稳定性与电源**：高 UMA `clflush+mfence` 一致性修复与 4 GiB UMA 显存池（[docs/BUILD34-UMA-VRAM.md](docs/BUILD34-UMA-VRAM.md)、[tools/build34_uma_stage.py](tools/build34_uma_stage.py)）；双层 Wave32 与自动注入的 `RADV_PERFTEST` 硬互锁及受作用域约束的 `NVMTL_ALLOW_NN`（避免 RDNA3 Wave64 NN/MPS 挂死）；`nmplugin` set-0 描述符数组修复（`OpTypeArray(OpTypeImage, 128)` / 6-word bindtable mask）；SMU GPU 活动电源管理（`cg=1`、`mode=1`）、Zen 4 `PhxCPPC.kext` CPU 电源驱动，以及 RADV BO handle dup 修复。
+> - **着色器缓存完整性与冷启动加速（[PR #1](https://github.com/AgnoyZ/nullarc/pull/1)）**：`NVC1` 有界、带校验、原子、版本化的缓存记录（[docs/NVMTL-CACHE-CONTRACT.md](docs/NVMTL-CACHE-CONTRACT.md)）；持久化的降位对齐守卫 SPIR-V 缓存（`ag1.*.nvc1`）与持久化 `VkPipelineCache`（`vkpipe1.*.nvc1`），在 Radeon 780M 上将冷启动 `WindowServer` 显示重配置从 `3.92–5.22 s`（冷填充 `2.18 s`）降至热路径 **`0.70 s` / `0.79 s`**。
+> - **NullMoth P1/P2 对齐工作已合并到 `main`**：Metal 设备丢失与恢复（[PR #2](https://github.com/AgnoyZ/nullarc/pull/2)）；按应用配置与隔离着色器缓存（[PR #3](https://github.com/AgnoyZ/nullarc/pull/3)、[docs/NVMTL-APP-PROFILES.md](docs/NVMTL-APP-PROFILES.md)）；相机/视频 packed YUV 4:2:2（[PR #4](https://github.com/AgnoyZ/nullarc/pull/4)、[docs/ITEM37-PACKED-YUV422.md](docs/ITEM37-PACKED-YUV422.md)）；Phx 事件等待与电源 A/B 基准（[PR #5](https://github.com/AgnoyZ/nullarc/pull/5)、[docs/EVENT-WAIT.md](docs/EVENT-WAIT.md)）；基于 RADV 的 Metal 能力上报与 `capprobe` 实机验证（`8/8` 项通过、0 失败）（[PR #6](https://github.com/AgnoyZ/nullarc/pull/6)、[docs/ITEM33-METAL-CAPABILITIES.md](docs/ITEM33-METAL-CAPABILITIES.md)）；AIR 翻译器 imageblock 每 lane 坐标缩放修复与隔离 780M Wave32 对比（`72/72` PASS）（[PR #7](https://github.com/AgnoyZ/nullarc/pull/7)、[tools/item35-air-imageblock](tools/item35-air-imageblock)）。
+> - **VCN 4.0.2 硬件视频解码（[docs/BUILD34-VIDEO-DECODE.md](docs/BUILD34-VIDEO-DECODE.md)）**：H.264（最高 1080p）、HEVC Main（最高 4K 3840×2160）与 HEVC Main10 10-bit P010 位精确解码（`vcnboot`、`vcndecode`；1080p 60 帧实机吞吐 170.5 fps HEVC / 84.4 fps H.264）；VideoToolbox 集成正在独立分支推进。
 >
-> This branch publishes no binaries. See [AGENTS.md](AGENTS.md) for live-baseline
-> and hardware-validation rules.
+> **实机已验证的当前硬件基线**（ThinkBook 16 G6 AHP，Ryzen 7 8845H，Radeon 780M，2560×1600 120 Hz eDP，macOS Tahoe 26.7.2）：本机当前运行的实机栈（在适用处与 `main` 的 build34 kext 源码相互区分）：
+> - `PhxBringup` v2 build 36（`5CCE2F74-5433-3732-AB6C-F36AC932A255`）
+> - `PhxAccel` M2 桌面 + HiDPI（`1440×900 @2x` / `2560×1600`）+ DPMS 唤醒 + DCN 零拷贝（`658A4E03-14F0-3FA0-AD27-3006D0EF0948`）
+> - `NVMTLDriver`，含 `NVC1` + `ag1` + `vkpipe1` 持久缓存（`ae10c8f`、`AC1DC1F2-1DE1-3143-8CF3-C627E1031E81`）
+>
+> **Default branch `main` (`AgnoyZ/nullarc:main`), the trunk for all merged work here.**
+> Branch topology: `main` has replaced `upstream34/vram-layout-fix` as the default branch; `upstream-main` mirrors upstream `luuumi-dev/nullarc:main` (`e1bbe9d0`) and `upstream34/vram-layout-fix` is retained as a transition ref (`a6228f96`). This repository publishes no binaries; see [AGENTS.md](AGENTS.md) for live-baseline and hardware-validation rules.
+>
+> **Merged on `main`:**
+> - **RDNA 3 (Radeon 780M / `gfx1103`) stability & power**: high-UMA `clflush+mfence` coherence fix and the 4 GiB UMA VRAM pool ([docs/BUILD34-UMA-VRAM.md](docs/BUILD34-UMA-VRAM.md), [tools/build34_uma_stage.py](tools/build34_uma_stage.py)); dual-layer Wave32 with the auto-injected `RADV_PERFTEST` hard interlock and scoped `NVMTL_ALLOW_NN` (prevents RDNA3 Wave64 NN/MPS hangs); the `nmplugin` set-0 descriptor array fix (`OpTypeArray(OpTypeImage, 128)` / 6-word bindtable mask); SMU GPU active power management (`cg=1`, `mode=1`), the Zen 4 `PhxCPPC.kext` CPU power driver, and the RADV BO handle dup fix.
+> - **Shader cache integrity & cold-boot acceleration ([PR #1](https://github.com/AgnoyZ/nullarc/pull/1))**: `NVC1` bounded, checksummed, atomic, versioned cache records ([docs/NVMTL-CACHE-CONTRACT.md](docs/NVMTL-CACHE-CONTRACT.md)); the persistent lowered align-guard SPIR-V cache (`ag1.*.nvc1`) and persistent `VkPipelineCache` (`vkpipe1.*.nvc1`), cutting cold-boot `WindowServer` display reconfigure on the Radeon 780M from `3.92–5.22 s` (cold populate `2.18 s`) to **`0.70 s` / `0.79 s`** warm.
+> - **NullMoth P1/P2 alignment merged on `main`**: Metal device loss & recovery ([PR #2](https://github.com/AgnoyZ/nullarc/pull/2)); per-app profiles & isolated shader caches ([PR #3](https://github.com/AgnoyZ/nullarc/pull/3), [docs/NVMTL-APP-PROFILES.md](docs/NVMTL-APP-PROFILES.md)); camera/video packed YUV 4:2:2 ([PR #4](https://github.com/AgnoyZ/nullarc/pull/4), [docs/ITEM37-PACKED-YUV422.md](docs/ITEM37-PACKED-YUV422.md)); Phx event-wait & power A/B benchmark ([PR #5](https://github.com/AgnoyZ/nullarc/pull/5), [docs/EVENT-WAIT.md](docs/EVENT-WAIT.md)); RADV-backed Metal capability reporting and `capprobe` live verification (`8/8` checks, 0 failed) ([PR #6](https://github.com/AgnoyZ/nullarc/pull/6), [docs/ITEM33-METAL-CAPABILITIES.md](docs/ITEM33-METAL-CAPABILITIES.md)); the AIR translator per-lane imageblock coordinate scale fix and isolated 780M Wave32 comparison (`72/72` PASS) ([PR #7](https://github.com/AgnoyZ/nullarc/pull/7), [tools/item35-air-imageblock](tools/item35-air-imageblock)).
+> - **VCN 4.0.2 hardware video decode ([docs/BUILD34-VIDEO-DECODE.md](docs/BUILD34-VIDEO-DECODE.md))**: bit-exact H.264 (up to 1080p), HEVC Main (up to 4K 3840×2160) and HEVC Main10 10-bit P010 decode (`vcnboot`, `vcndecode`; 170.5 fps HEVC / 84.4 fps H.264 at 1080p); VideoToolbox integration is progressing on a separate branch.
+>
+> **Current verified live hardware baseline** (ThinkBook 16 G6 AHP, Ryzen 7 8845H, Radeon 780M, 2560×1600 120 Hz eDP, macOS Tahoe 26.7.2): the stack currently running on this machine (distinct from `main`'s build34 kext sources where applicable):
+> - `PhxBringup` v2 build 36 (`5CCE2F74-5433-3732-AB6C-F36AC932A255`)
+> - `PhxAccel` M2 desktop + HiDPI (`1440×900 @2x` / `2560×1600`), DPMS wake, DCN zero-copy (`658A4E03-14F0-3FA0-AD27-3006D0EF0948`)
+> - `NVMTLDriver` with the `NVC1` + `ag1` + `vkpipe1` persistent caches (`ae10c8f`, `AC1DC1F2-1DE1-3143-8CF3-C627E1031E81`)
 
 <p align="center">
   <picture>
