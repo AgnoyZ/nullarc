@@ -33,6 +33,7 @@
 #include "../../amd/phx_dcn314_deepcolor.h"
 #include "phx_dcn_handoff.h"   // the #30 -> #29 versioned handoff: layout admission, page table, release points
 #include "phx_dcn_cursor.h"
+#include "phx_backlight_power.h"   // Item #38: user brightness vs transient dim/sleep state machine
 #include "phx_dcn_home.h"   // read-only HOME evidence: epoch, outcome, VMID, address-match
 #include "phx_zc_obs.h"     // bounded, opt-in old-front replace/release observation (opaque ids only)
 #include "phx_hidpi_modes.h"
@@ -335,6 +336,11 @@ enum : uint32_t { kBlCntl = 0x34c0 + 0x2f19, kBlPeriod = 0x34c0 + 0x2f1b, kBlLoc
 // brightness as it was (2026-10-25: eDP DPCD 0x721 says the panel follows its PWM pin): both get the level.
 static constexpr uint32_t kBlSeqs[] = { 0, 0x2f85 - 0x2f19 };
 static constexpr uint32_t kBlMax = 1024;   // the brightness parameter's range
+// Item #38: the state machine's bounds. A user target is never 0 (0 is the
+// transient blank/sleep level); adoption of an unreadable/dark PWM falls back
+// to a safe non-zero level instead of propagating black.
+static constexpr uint32_t kBlMinUser = 1;
+static constexpr uint32_t kBlDefaultUser = kBlMax / 2;
 static IOService *phxBacklightCreate(PhxAMDFB *fb);
 
 static struct sysctl_oid *const kFbOids[] = { &sysctl__debug_phxfb_alias,
@@ -432,6 +438,13 @@ class PhxAMDFB : public IOFramebuffer {
     IOMemoryMap *fMmio = nullptr;      // BAR5, for the backlight PWM
     IOLock *fZcLock = nullptr;
     IOService *fBacklight = nullptr;   // the brightness parameter handler, named "backlight"
+    // Item #38: the persistent user brightness lives only in fBlPower. fBlLock
+    // guards it and the snapshot handed to publishBacklightDiag(); it is a
+    // separate, non-recursive lock because displayPower() is called with
+    // fZcLock held (lock order is always fZcLock -> fBlLock, never the reverse).
+    // setProperty() is never called while fBlLock is held.
+    IOLock *fBlLock = nullptr;
+    phx::backlight::PowerState fBlPower{kBlMinUser, kBlMax, kBlDefaultUser};
     unsigned fAliasTries = 0;    // mapping/pixel verification attempts
     unsigned fAliasWaits = 0;    // metadata waits do not spend verification attempts
     static constexpr unsigned kAliasVerifyLimit = phx780m::kAliasVerifyLimit;
@@ -2971,14 +2984,52 @@ public:
     // the hold they took and never decrement another caller's quiesce.
     bool fPowerStateAsyncHeld = false;
     bool fAttrPowerAsyncHeld = false;
-    // Display sleep left the backlight lit over a black or torn frame (2026-10-25). Besides brightness 0, a connection
-    // powered down goes dark and gets its level back on power-up; a brightness set while dark waits.
-    bool fBlDark = false;
-    uint32_t fBlSaved = kBlMax;
-    bool backlightSet(uint32_t level) {
-        if (fBlDark) { fBlSaved = level > kBlMax ? kBlMax : level; return true; }
-        return backlightWrite(level);
+    // Display sleep left the backlight lit over a black or torn frame (2026-10-25). Item #38 separates the
+    // persistent user brightness from every transient level: fBlPower.userBrightness() is the only saved target,
+    // while a brightness 0 / powered-down connection dims the panel without touching it.
+    //
+    // The diagnostic is published from a locked snapshot only after fBlLock is dropped, exactly like
+    // PhxFBHwCurDiag: setProperty() may allocate, and a reader must never see a half-updated pair.
+    phx::backlight::Diag snapshotBacklightLocked() const { return fBlPower.snapshot(); }
+    void publishBacklightDiag(const phx::backlight::Diag &d) {
+        char diag[192];
+        phx::backlight::formatDiag(d, diag, static_cast<unsigned>(sizeof diag));
+        setProperty("PhxFBBacklightDiag", diag);
     }
+    // Perform a state-machine request against the existing AMD eDP PWM path. Caller holds fBlLock.
+    bool applyBacklightLocked(const phx::backlight::Request &r) {
+        switch (r.action) {
+        case phx::backlight::Action::kWrite: return backlightWrite(r.level);
+        case phx::backlight::Action::kWriteZero: return backlightWrite(0);
+        case phx::backlight::Action::kNone: return true;
+        }
+        return true;
+    }
+    bool backlightSet(uint32_t level) {
+        if (!fBlLock) return false;
+        IOLockLock(fBlLock);
+        const phx::backlight::Request r = fBlPower.userSet(level);
+        const bool ok = applyBacklightLocked(r);
+        const phx::backlight::Diag d = snapshotBacklightLocked();
+        IOLockUnlock(fBlLock);
+        publishBacklightDiag(d);
+        return ok;
+    }
+    // Controller enable / mode-set / display rebind: re-program the saved user target. Returns the persistent
+    // target so the parameter handler can publish it even when a transient dim last moved the active level.
+    uint32_t backlightRestoreUser(const char *why) {
+        // -phxbloff and "PWM not running" leave no handler: never write the panel in that state.
+        if (!fBlLock || !fBacklight) return fBlPower.userBrightness();
+        IOLockLock(fBlLock);
+        const phx::backlight::Request r = fBlPower.restore();
+        (void)applyBacklightLocked(r);
+        const phx::backlight::Diag d = snapshotBacklightLocked();
+        IOLockUnlock(fBlLock);
+        publishBacklightDiag(d);
+        PFBLOG("backlight: restore on %s, user %u active %u", why ? why : "?", d.userBrightness, d.activeBrightness);
+        return d.userBrightness;
+    }
+    uint32_t backlightUserLevel() const { return fBlPower.userBrightness(); }
     void displayPower(bool on) {
         // The display state is recorded even when there is no backlight to drive: the frame path classifies a dark
         // panel under its own counter instead of reporting an unsupported frame or a latch timeout.
@@ -3001,14 +3052,19 @@ public:
             curDisableOwned();
             (void)zcHomeLocked(true, phx::dcnzc::kHomeReasonSleep);
         }
-        if (!fBacklight || on != fBlDark) return;
-        if (!on && !(backlightRead(&fBlSaved) && backlightWrite(0))) return;
-        fBlDark = !on;
-        if (on) backlightWrite(fBlSaved);
-        fBacklight->setProperty("PhxDark", fBlDark);
-        PFBLOG("backlight: display power %s, level %u", on ? "on" : "off", fBlSaved);
+        if (!fBacklight || !fBlLock) return;
+        IOLockLock(fBlLock);
+        if (on == fBlPower.powered()) { IOLockUnlock(fBlLock); return; }   // idempotent on/off
+        const phx::backlight::Request r = fBlPower.power(on);
+        (void)applyBacklightLocked(r);
+        const phx::backlight::Diag d = snapshotBacklightLocked();
+        IOLockUnlock(fBlLock);
+        fBacklight->setProperty("PhxDark", !on);
+        publishBacklightDiag(d);
+        PFBLOG("backlight: display power %s, user %u active %u restores %u",
+               on ? "on" : "off", d.userBrightness, d.activeBrightness, d.restoreCount);
     }
-    bool backlightDark() const { return fBlDark; }
+    bool backlightDark() const { return !fBlPower.powered(); }
     bool displayAsleep() const { return fDisplayAsleep; }
     // which calls reach the panel, newest first, as the registry property PhxTrace (the brightness slider moved and no
     // brightness parameter arrived, 2026-10-25); the log does not reach the unified log
@@ -3154,7 +3210,11 @@ public:
         IOLockUnlock(fZcLock);
         publishCursorDiag(snap);
     }
-    IOReturn enableController() override { return kIOReturnSuccess; }
+    IOReturn enableController() override {
+        // Item #38: a controller (re)enable is a rebind of the panel's user brightness.
+        (void)backlightRestoreUser("enable-controller");
+        return kIOReturnSuccess;
+    }
     bool isConsoleDevice() override { return !fBeside; }
     uint64_t rasterApertureBytes() const { return (uint64_t)fRowBytes * fHeight; }
     uint64_t currentBackingBytes() const {
@@ -3706,6 +3766,9 @@ private:
         // every modeset, so live acceptance reads the exact state the pipe is scanning.
         captureTenBitDcnLocked();
         publishTenBitState();
+        // Item #38: the mode switch rebinds the display; re-program the user brightness exactly
+        // (a pre-transition transient dim must not survive the rebind). fBlLock nests under fZcLock.
+        (void)backlightRestoreUser("mode-set");
         return kIOReturnSuccess;
     }
 
@@ -4242,7 +4305,9 @@ public:
     static PhxBacklight *withFramebuffer(PhxAMDFB *fb) {
         PhxBacklight *b = new PhxBacklight;
         if (b && !b->init()) OSSafeReleaseNULL(b);
-        if (b) { b->fFB = fb; fb->backlightRead(&b->fLevel); }
+        // Item #38: the handler starts on the persistent user target adopted by start(), never on a raw
+        // hardware/PWM reading (which may be a transient dim step or the quantised 1 % floor).
+        if (b) { b->fFB = fb; b->fLevel = fb->backlightUserLevel(); }
         return b;
     }
     bool setDisplay(IODisplay *display) override {
@@ -4252,7 +4317,9 @@ public:
         OSDictionary *params = cur ? OSDictionary::withDictionary(cur) : OSDictionary::withCapacity(2);
         OSSafeReleaseNULL(p);
         if (!params) return false;
-        fFB->backlightRead(&fLevel);
+        // Item #38: a display rebind republishes the user target even if a temporary power request last
+        // dimmed the panel, and re-programs it on the eDP path. Never re-read the PWM into the parameter.
+        fLevel = fFB->backlightRestoreUser("display-rebind");
         IODisplay::addParameter(params, gIODisplayBrightnessKey, 0, kBlMax);
         IODisplay::setParameter(params, gIODisplayBrightnessKey, (SInt32)fLevel);
         // CoreBrightness sets the linear ones, as an Intel MacBook's framebuffer offers them: with "brightness" alone
@@ -4273,7 +4340,8 @@ public:
         if (paramName != gIODisplayBrightnessKey && paramName != gIODisplayLinearBrightnessKey
             && paramName != gIODisplayUsableLinearBrightnessKey) return false;
         if (!fFB->backlightSet(value)) return false;
-        fLevel = value > kBlMax ? kBlMax : value;
+        // fLevel is the persistent user target: a transient 0 dims the panel but does not change it.
+        fLevel = fFB->backlightUserLevel();
         return true;
     }
     bool doDataSet(const OSSymbol *, OSData *) override { return false; }
@@ -4438,8 +4506,28 @@ bool PhxAMDFB::start(IOService *provider)
     fMmio = fPCI->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress5);
     if (fMmio && fMmio->getLength() < (kBlLock + kBlSeqs[1] + 1) * 4) OSSafeReleaseNULL(fMmio);
     uint32_t bl = 0;
-    if (PE_parse_boot_argn("-phxbloff", arg, sizeof arg)) PFBLOG("backlight: -phxbloff, no brightness control");
-    else if (!backlightRead(&bl)) PFBLOG("backlight: the PWM is not running (no MMIO view, or off), no brightness control");
+    const bool blReadable = backlightRead(&bl);
+    const bool blDisabled = PE_parse_boot_argn("-phxbloff", arg, sizeof arg);
+    // Item #38: adopt the live PWM level into the user target before the handler exists, so every later
+    // transition restores the user's level rather than a quantised/dim reading. An unreadable or dark PWM
+    // adopts the safe non-zero default; the write that reconciles a clamped/dark reading is suppressed
+    // under -phxbloff. The diagnostic snapshot is copied here and published after fBlLock is dropped.
+    fBlLock = IOLockAlloc();
+    if (!fBlLock) PFBLOG("backlight: state lock unavailable, no brightness control");
+    if (fBlLock) {
+        IOLockLock(fBlLock);
+        phx::backlight::Request adoptReq = fBlPower.adopt(bl, blReadable);
+        if (blDisabled) adoptReq = phx::backlight::Request{};
+        (void)applyBacklightLocked(adoptReq);
+        const phx::backlight::Diag d = snapshotBacklightLocked();
+        IOLockUnlock(fBlLock);
+        publishBacklightDiag(d);
+        PFBLOG("backlight: adopted user %u (readable %d, fallback %u)", d.userBrightness,
+               blReadable ? 1 : 0, d.fallbackAdoptionCount);
+    }
+    if (blDisabled) PFBLOG("backlight: -phxbloff, no brightness control");
+    else if (!fBlLock) PFBLOG("backlight: state lock unavailable, no brightness control");
+    else if (!blReadable) PFBLOG("backlight: the PWM is not running (no MMIO view, or off), no brightness control");
     else if (!(fBacklight = phxBacklightCreate(this))) PFBLOG("backlight: the handler would not attach");
     else PFBLOG("backlight: PWM at %u of %u", bl, kBlMax);
     fHiRes = !((fWidth | fHeight) & 1) && !(fRowBytes & 3) && fRowBytes == v.v_rowBytes
@@ -4448,7 +4536,9 @@ bool PhxAMDFB::start(IOService *provider)
     fZcLock = IOLockAlloc();
     if (!fZcLock) {
         if (fBacklight) { fBacklight->detach(this); OSSafeReleaseNULL(fBacklight); }
-        OSSafeReleaseNULL(fMmio); OSSafeReleaseNULL(fSurfMap); return false;
+        OSSafeReleaseNULL(fMmio); OSSafeReleaseNULL(fSurfMap);
+        if (fBlLock) { IOLockFree(fBlLock); fBlLock = nullptr; }
+        return false;
     }
     // A new instance never inherits a previous instance's disable proof.
     fZcHomeCoordinator.invalidate();
@@ -4497,6 +4587,7 @@ bool PhxAMDFB::start(IOService *provider)
         if (fZcLock) { IOLockLock(fZcLock); hiDpiQuiesceLocked(); IOLockUnlock(fZcLock); }
         if (fBacklight) { fBacklight->detach(this); OSSafeReleaseNULL(fBacklight); }
         IOLockFree(fZcLock); fZcLock = nullptr;
+        if (fBlLock) { IOLockFree(fBlLock); fBlLock = nullptr; }
         OSSafeReleaseNULL(fMmio); OSSafeReleaseNULL(fSurfMap); return false; }
     fVa = IORangeAllocator::withRange(kVaSize - 1, PAGE_SIZE, 0, IORangeAllocator::kLocking);
     poolInit();
@@ -4633,6 +4724,8 @@ void PhxAMDFB::stop(IOService *provider)
     gPhxFrameAbs = 0;
     if (fBacklight) { fBacklight->terminate(); OSSafeReleaseNULL(fBacklight); }
     OSSafeReleaseNULL(fMmio);
+    // Item #38: no transition can race teardown after the state lock is freed (the handler and MMIO are gone).
+    if (fBlLock) { IOLockFree(fBlLock); fBlLock = nullptr; }
     OSSafeReleaseNULL(fAliasMap);
     OSSafeReleaseNULL(fSurfMap);
     OSSafeReleaseNULL(fVa);
