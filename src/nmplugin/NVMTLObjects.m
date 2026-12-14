@@ -5296,7 +5296,12 @@ static BOOL nvmtl_cb_writes_surfaces(NVMTLCommandBuffer *cb) {
 - (BOOL)commitAndWaitUntilSubmitted {
     static int ws = -1, internalWait = -1;
     if (ws < 0) ws = (getprogname() && !strcmp(getprogname(), "WindowServer")) ? 1 : 0;
-    if (internalWait < 0) { const char *e = getenv("NVMTL_WS_WAIT_INTERNAL"); internalWait = e && e[0] == '1'; }
+    if (internalWait < 0) {
+        const char *e = getenv("NVMTL_WS_WAIT_INTERNAL");
+        const nvmtl_app_profile *profile = nvmtl_app_profile_this_process();
+        const int profileInternal = profile ? profile->runtime.ws_wait_internal : NVMTL_RUNTIME_INHERIT;
+        internalWait = nvmtl_runtime_flag_resolve(profileInternal, e && e[0] == '1');
+    }
     [self commit];
     // nvmtl_ws_kernel_waits: the swap waits for this composite in NVAccel instead (nvmtl_ws_mark_pending at commit).
     // Without it WindowServer still waits here only for a command buffer that wrote an IOSurface. CoreAnimation's

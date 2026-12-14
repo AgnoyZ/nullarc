@@ -6,9 +6,12 @@
 #include <stdarg.h>
 #include <time.h>
 #include <stdio.h>
+#include "nvmtl_app_profile.h"
+#include "nvmtl_completion.h"
 static const char *programName;
 static const char *test_program_name(void) { return programName; }
 #define getprogname test_program_name
+static const nvmtl_app_profile *nvmtl_app_profile_this_process(void) { return NULL; }
 static _Atomic unsigned waitCalls, clockCalls;
 static _Atomic unsigned long long lastElapsed;
 static BOOL injectedClock;
@@ -44,6 +47,7 @@ static long test_group_wait(dispatch_group_t group, dispatch_time_t deadline) {
     BOOL _completionReady;
     id resources, reservation, error;
     int status;
+    nvmtl_cb_state _fault;
 }
 - (void)nvmtlFinishCallbacks;
 - (void)nvmtlDispatchHandlers:(NSArray *)handlers scheduled:(BOOL)scheduled;

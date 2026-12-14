@@ -5,6 +5,7 @@
  */
 
 #import "nvmtl_surface_key.h"
+#import "nvmtl_app_profile.h"
 #import <os/log.h>
 
 @interface NVMTLQueueReservation : NSObject { @public __weak NVMTLCommandBuffer *buffer; } @end
@@ -413,8 +414,11 @@ static BOOL nvmtl_surface_commit_wait_on(void) {
     static BOOL on; static dispatch_once_t once;
     dispatch_once(&once, ^{
         const char *e = getenv("NVMTL_SURFACE_COMMIT_WAIT"), *me = getprogname();
-        on = e && !strcmp(e, "1") && !getenv("NVMTL_NO_SURFACE_COMMIT_WAIT")
-            && !(me && !strcmp(me, "WindowServer"));
+        const nvmtl_app_profile *profile = nvmtl_app_profile_this_process();
+        const int profileOn = profile ? profile->runtime.surface_commit_wait : NVMTL_RUNTIME_INHERIT;
+        const int killSwitch = getenv("NVMTL_NO_SURFACE_COMMIT_WAIT") != NULL;
+        const int isWindowServer = me && !strcmp(me, "WindowServer");
+        on = nvmtl_surface_commit_wait_effective(profileOn, e && !strcmp(e, "1"), killSwitch, isWindowServer);
     });
     return on;
 }
@@ -422,10 +426,15 @@ static unsigned nvmtl_surface_commit_wait_ms(void) {
     static unsigned ms = 250; static dispatch_once_t once;
     dispatch_once(&once, ^{
         const char *e = getenv("NVMTL_SURFACE_COMMIT_WAIT_MS");
-        if (!e) return;
-        char *end; unsigned long n = strtoul(e, &end, 10);
-        if (*e >= '0' && *e <= '9' && !*end && n >= 1 && n <= 2000) ms = (unsigned)n;
-        else nvlog("surface commit wait: invalid budget; using 250 ms (allowed 1..2000)");
+        int envValid = 0; unsigned long envMs = 0;
+        if (e) {
+            char *end; unsigned long n = strtoul(e, &end, 10);
+            if (*e >= '0' && *e <= '9' && !*end && n >= 1 && n <= 2000) { envValid = 1; envMs = n; }
+            else nvlog("surface commit wait: invalid budget; using 250 ms (allowed 1..2000)");
+        }
+        const nvmtl_app_profile *profile = nvmtl_app_profile_this_process();
+        const int profileMs = profile ? profile->runtime.surface_commit_wait_ms : NVMTL_RUNTIME_INHERIT;
+        ms = (unsigned)nvmtl_runtime_wait_ms_resolve(profileMs, envValid, envMs);
     });
     return ms;
 }
@@ -491,7 +500,12 @@ static BOOL nvmtl_surface_commit_wait(NVMTLCommandBuffer *cb) {
     }
     part->ssReceipt = (nvmtl_ss_receipt){0};
     // Another process may read an IOSurface once its writer is scheduled, and nothing orders its queue after ours.
-    static int after = -1; if (after < 0) { const char *e = getenv("NVMTL_SCHEDULE_AFTER_SURFACE_WRITES"); after = e && e[0] == '1'; }
+    static int after = -1; if (after < 0) {
+        const char *e = getenv("NVMTL_SCHEDULE_AFTER_SURFACE_WRITES");
+        const nvmtl_app_profile *profile = nvmtl_app_profile_this_process();
+        const int profileAfter = profile ? profile->runtime.schedule_after_surface_writes : NVMTL_RUNTIME_INHERIT;
+        after = nvmtl_runtime_flag_resolve(profileAfter, e && e[0] == '1');
+    }
     NVMTLTexture *drawable = _present ? (_present->_parent ?: _present) : nil;
     for (NVMTLTexture *s in part->surfaces) if (after && s != drawable) _scheduleAfterPublish = YES;
     part->scratch = [_scratch copy]; part->signalEvent = event; part->value = value;

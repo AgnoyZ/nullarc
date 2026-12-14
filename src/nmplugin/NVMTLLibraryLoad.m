@@ -132,6 +132,16 @@ static const nvmtl_app_profile *nvmtl_app_profile_for_this_process(void)
     return &gAppProfile;
 }
 
+/* Static in this translation unit so the command-buffer sync paths
+ * (NVMTLEventSync.m, included earlier in the same translation unit) can
+ * resolve per-process runtime sync options from the same once-initialised
+ * profile: zero per-command-buffer file I/O or string parsing on the hot
+ * path, and no new symbol in the plugin export table. */
+static const nvmtl_app_profile *nvmtl_app_profile_this_process(void)
+{
+    return nvmtl_app_profile_for_this_process();
+}
+
 /* The profile component of every shader cache name, or "" for the default
  * profile.  Empty keeps the Item #32 file names byte for byte. */
 static const char *nvmtl_app_profile_cache_tag(void)

@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>local.phxv2startup</string>
+	<key>UserName</key>
+	<string>root</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/usr/bin/python3</string>
+		<string>/Users/Shared/phx-v2/startup/phx_v2_startup.py</string>
+		<string>--config</string>
+		<string>/Users/Shared/phx-v2/startup/startup-config.m2.json</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>LaunchOnlyOnce</key>
+	<true/>
+	<key>StandardOutPath</key>
+	<string>/var/log/phxv2startup.log</string>
+	<key>StandardErrorPath</key>
+	<string>/var/log/phxv2startup.log</string>
+</dict>
+</plist>
