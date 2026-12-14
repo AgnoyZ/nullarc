@@ -190,6 +190,8 @@ public:
     void telemetryClose(int32_t pid);
     void telemetrySubmit(int32_t pid, uint64_t submitNs);
     void telemetryGpuTime(int32_t pid, uint64_t gpuNs, bool fromHw);
+    // A client BoTable's BO create/release delta (core/mm/MemoryObserver): global and per-PID VRAM/GTT/host bytes.
+    void telemetryMemory(int32_t pid, int64_t vramDelta, int64_t gttDelta, int64_t hostDelta);
     void telemetrySnapshot(PhxGpuTelemetrySnapshot *out);
     // The retained proc_name for a pid, for the scheduler's first-fault capture (takes telemetryLock_).
     uint32_t telemetryName(int32_t pid, char *out, uint32_t cap);

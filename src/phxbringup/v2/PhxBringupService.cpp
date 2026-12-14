@@ -1305,8 +1305,18 @@ void PhxBringup::refreshSysctls() {
     quads_[static_cast<uint32_t>(Var::S4Saves)] = s4_.counters().savedBos;
     quads_[static_cast<uint32_t>(Var::S4Restores)] = s4_.counters().restoredBos;
     ints_[static_cast<uint32_t>(Var::PmGateSuspended)] = pmGate_.suspended() ? 1 : 0;
-    quads_[static_cast<uint32_t>(Var::VramUsedBytes)] = static_cast<int64_t>(telemetry_.vramUsedBytes());
-    ints_[static_cast<uint32_t>(Var::GpuUtil)] = static_cast<int32_t>(telemetry_.cachedUtilPct());
+    // Read under the telemetry lock: every writer (submit accounting, the clients' BO observers) holds it, and a
+    // plain load here raced them on the PM timer thread.
+    uint64_t telemetryVram = 0;
+    uint32_t telemetryUtil = 0;
+    if (telemetryLock_) {
+        phx_os_mutex_lock(telemetryLock_);
+        telemetryVram = telemetry_.vramUsedBytes();
+        telemetryUtil = telemetry_.cachedUtilPct();
+        phx_os_mutex_unlock(telemetryLock_);
+    }
+    quads_[static_cast<uint32_t>(Var::VramUsedBytes)] = static_cast<int64_t>(telemetryVram);
+    ints_[static_cast<uint32_t>(Var::GpuUtil)] = static_cast<int32_t>(telemetryUtil);
     ints_[static_cast<uint32_t>(Var::GpuTs)] = sched_.tsEnable;
     // VCN observables (their own sysctl rows) and the matching IORegistry keys.
     vcnDecodesSys_ = static_cast<int64_t>(vcn_.decodes());
@@ -1528,6 +1538,14 @@ void PhxBringup::telemetrySubmit(int32_t pid, uint64_t submitNs) {
 }
 void PhxBringup::telemetryGpuTime(int32_t pid, uint64_t gpuNs, bool hw) {
     if (telemetryLock_) { phx_os_mutex_lock(telemetryLock_); telemetry_.addGpuTime(pid, gpuNs, hw); phx_os_mutex_unlock(telemetryLock_); }
+}
+// BO backing deltas from the client's BoTable (core/mm/MemoryObserver). Called under the client lock on create
+// (rank Client -> Telemetry is ascending) and with no lock on release: the observer itself never blocks.
+void PhxBringup::telemetryMemory(int32_t pid, int64_t vramDelta, int64_t gttDelta, int64_t hostDelta) {
+    if (!telemetryLock_) return;
+    phx_os_mutex_lock(telemetryLock_);
+    telemetry_.addMemory(pid, vramDelta, gttDelta, hostDelta);
+    phx_os_mutex_unlock(telemetryLock_);
 }
 void PhxBringup::telemetrySnapshot(PhxGpuTelemetrySnapshot *out) {
     if (!out) return;
