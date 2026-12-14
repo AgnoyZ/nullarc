@@ -12,7 +12,9 @@ ABI = "src/phxbringup/PhxNativeABI.h"
 # Selector 23 (PHXN_SEL_SURF_SHARE) was reserved additively in 51c48c2; ABI 1.12 itself is unchanged. This stage
 # hashes the ABI but never parses it, so the pin moves with that additive block. The e754 hardening comment on
 # phxn_surf_share.reserved[4] (refusal-only counts, still 96 B) is the same kind of comment-only move.
-ABI_SHA256 = "c4dd93ed161a31a14c7d9b0477a7398a54fc992410868086737840dd35bd09a7"
+# VCN 4.0.2 added additive VM page-permission #defines (PHX_AMDGPU_VM_PAGE_READABLE/WRITEABLE); ABI 1.12
+# structures and existing selectors are unchanged, and this stage never parses the header, only pins it.
+ABI_SHA256 = "7b80de97346e8d327a010445cc46cbe6fcaeb3ea09360fb1d06b827e2e7117cf"
 
 
 def stage(driver, abi):

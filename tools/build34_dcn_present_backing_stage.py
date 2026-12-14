@@ -8,7 +8,9 @@ ACCEL = "src/phxaccel/accel/nvrm-accel.cpp"
 # head-0 completed-copy counters after this observation was pinned; the anchors
 # this stage rewrites are unchanged, so the staged copy still observes the same
 # build34 descriptor.
-ACCEL_SHA256 = "2fcea9386592f1c8a57f00bf70d74ab59b9ccb417e4d0ec5c3c7d0c1a67acf0b"
+# Item #47 introduced phx::fb10::CopyMode in the same performTransaction body; the copy/flip
+# anchors this stage observes are unchanged.
+ACCEL_SHA256 = "264d59a190b6776342c9f0ee77faf7b070d7e06715c166554b1139d84c07b026"
 
 
 def stage(accelerator):

@@ -1,38 +1,75 @@
 diff --git a/src/nmplugin/nvmtl_vk.c b/src/nmplugin/nvmtl_vk.c
 --- a/src/nmplugin/nvmtl_vk.c
 +++ b/src/nmplugin/nvmtl_vk.c
-@@ -2327 +2327 @@ static VkDescriptorType binding_type(uint32_t i)
+@@ -2721,11 +2721,11 @@
+     return VK_DESCRIPTOR_TYPE_SAMPLER;
+ }
+
 -static int nvmtl_desc_pool_open(void)
 +static VkResult nvmtl_desc_pool_open(void)
-@@ -2331 +2331 @@ static int nvmtl_desc_pool_open(void)
+ {
+     if (g_ndescPools == NVMTL_MAX_POOLS) {
+         nvlog("vk: descriptor pool CEILING: %u pools (up to %d sets each) all live in one frame — draws are being skipped", g_ndescPools, NVMTL_MAX_SETS);
 -        return -1;
 +        return VK_ERROR_OUT_OF_POOL_MEMORY;
-@@ -2351 +2351,5 @@ static int nvmtl_desc_pool_open(void)
+     }
+     // A pool is a wired, CPU-mapped buffer of ~9 KB a set: 4096 sets made every Metal process hold 36 MiB from its first
+     // draw, Finder included (10-26, the Mac out of memory). The first pool takes 256 sets and each next one twice the
+@@ -2748,11 +2748,15 @@
+     if (g_mutable_layout) { sizes[2].type = VK_DESCRIPTOR_TYPE_MUTABLE_EXT; pci.pNext = &pmi; }
+     if (g_mutable_stex) sizes[4].type = VK_DESCRIPTOR_TYPE_MUTABLE_EXT; else plists[4] = (VkMutableDescriptorTypeListEXT){ 0, NULL };
+     if (g_mutable_buf) { sizes[1].type = VK_DESCRIPTOR_TYPE_MUTABLE_EXT; plists[1] = (VkMutableDescriptorTypeListEXT){ 2, bufTypes }; }
 -    VKCK(pvkCreateDescriptorPool(g_dev, &pci, NULL, &g_descPools[g_ndescPools]), "vkCreateDescriptorPool");
 +    VkResult result = pvkCreateDescriptorPool(g_dev, &pci, NULL, &g_descPools[g_ndescPools]);
 +    if (result != VK_SUCCESS) {
 +        nvlog("vk: vkCreateDescriptorPool -> %d", result);
 +        return result;
 +    }
-@@ -2355 +2359 @@ static int nvmtl_desc_pool_open(void)
+     g_ndescPools++;
+     if (g_ndescPools > 1)
+         nvlog("vk: descriptor pool %u opened (%u sets) — the open ones were full", g_ndescPools, sets);
 -    return 0;
 +    return VK_SUCCESS;
-@@ -2834,0 +2839,4 @@ static int nvmtl_spirv_uses_set(const void *code, size_t words, uint32_t set)
+ }
+
+ static int g_descriptor_state;
+@@ -3232,6 +3236,10 @@
+     return 0;
+ }
+
 +static int nvmtl_desc_pool_exhausted(VkResult result)
 +{
 +    return result == VK_ERROR_OUT_OF_POOL_MEMORY || result == VK_ERROR_FRAGMENTED_POOL;
 +}
-@@ -2865,0 +2874 @@ static VkDescriptorSet nvmtl_snapshot_set_md(nvk_cmdbuf *c, uint32_t which, uint
+ #define NVMTL_DESC_BATCH_MAX 32
+ static unsigned nvmtl_desc_batch(void)
+ {
+@@ -3264,6 +3272,7 @@
+ {
+     VkDescriptorSet set = VK_NULL_HANDLE; VkDescriptorPool pool = VK_NULL_HANDLE;
+     VkResult r = VK_ERROR_OUT_OF_POOL_MEMORY;
 +    unsigned pools = 0;
-@@ -2879 +2888,2 @@ static VkDescriptorSet nvmtl_snapshot_set_md(nvk_cmdbuf *c, uint32_t which, uint
+     if (c->ndcache) {
+         set = (VkDescriptorSet)c->dcache[--c->ndcache];
+         pool = (VkDescriptorPool)c->dcachepool;
+@@ -3277,22 +3286,28 @@
+     } else {
+         pthread_mutex_lock(&g_desc_lock);
+         if (ensure_descriptors_locked()) { pthread_mutex_unlock(&g_desc_lock); c->skipped++; return VK_NULL_HANDLE; }
 -        unsigned n = nvmtl_desc_batch();
 +        const unsigned batch = nvmtl_desc_batch();
 +        unsigned n = batch;
-@@ -2885 +2895,2 @@ static VkDescriptorSet nvmtl_snapshot_set_md(nvk_cmdbuf *c, uint32_t which, uint
+         VkDescriptorSetLayout ls[NVMTL_DESC_BATCH_MAX];
+         VkDescriptorSet got[NVMTL_DESC_BATCH_MAX];
+         for (unsigned k = 0; k < NVMTL_DESC_BATCH_MAX; k++) ls[k] = g_setLayout;
+         for (;;) {
+             r = VK_ERROR_OUT_OF_POOL_MEMORY;
 -            for (unsigned k = g_ndescPools; k-- > 0 && r != VK_SUCCESS;) {
 +            for (unsigned k = g_ndescPools; k > 0 && nvmtl_desc_pool_exhausted(r);) {
 +                --k;
-@@ -2889 +2900,7 @@ static VkDescriptorSet nvmtl_snapshot_set_md(nvk_cmdbuf *c, uint32_t which, uint
+                 VkDescriptorSetAllocateInfo ai = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, NULL, g_descPools[k], n, ls };
+                 pool = g_descPools[k]; r = pvkAllocateDescriptorSets(g_dev, &ai, got);
+             }
 -            if (r != VK_SUCCESS && nvmtl_desc_pool_open() == 0) {
 +            if (!nvmtl_desc_pool_exhausted(r) || n == 1) break;
 +            n = 1;
@@ -41,11 +78,24 @@ diff --git a/src/nmplugin/nvmtl_vk.c b/src/nmplugin/nvmtl_vk.c
 +            r = nvmtl_desc_pool_open();
 +            if (r == VK_SUCCESS) {
 +                n = batch;
-@@ -2893,2 +2909,0 @@ static VkDescriptorSet nvmtl_snapshot_set_md(nvk_cmdbuf *c, uint32_t which, uint
+                 VkDescriptorSetAllocateInfo ai = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, NULL, g_descPools[g_ndescPools - 1], n, ls };
+                 pool = g_descPools[g_ndescPools - 1]; r = pvkAllocateDescriptorSets(g_dev, &ai, got);
+             }
 -            if (r == VK_SUCCESS || n == 1) break;
 -            n = 1;
-@@ -2915,0 +2931 @@ static VkDescriptorSet nvmtl_snapshot_set_md(nvk_cmdbuf *c, uint32_t which, uint
+         }
+         if (r == VK_SUCCESS) {
+             set = got[0];
+@@ -3314,10 +3329,11 @@
+                 r = VK_ERROR_OUT_OF_HOST_MEMORY;
+             }
+         }
 +        pools = g_ndescPools;
-@@ -2919 +2935 @@ static VkDescriptorSet nvmtl_snapshot_set_md(nvk_cmdbuf *c, uint32_t which, uint
+         pthread_mutex_unlock(&g_desc_lock);
+     }
+     if (r != VK_SUCCESS) {
 -        nvlog("vk: descriptor set allocation FAILED (%d) with %u pools — this draw is SKIPPED, not recorded blind", r, g_ndescPools);
 +        nvlog("vk: descriptor set allocation FAILED (%d) with %u pools — this draw is SKIPPED, not recorded blind", r, pools);
+         c->skipped++; return VK_NULL_HANDLE;
+     }
+     c->sets[c->nsets++] = (nvk_setref){ pool, set };

@@ -10,7 +10,7 @@ static nvk_buffer g_dummyBuf;
 static nvk_image g_dummyImg, g_dummyStex = { .view = (void *)(uintptr_t)0x222 };
 static VkSampler g_dummySampler;
 static void *g_dummyTexView;
-static int g_mutable = 1, g_mutable_layout = 1, g_mutable_stex = 1;
+static int g_mutable = 1, g_mutable_layout = 1, g_mutable_stex = 1, g_mutable_buf = 1;
 enum { NVMTL_E78_H3 = 1, E78C_WRITES, E78C_SETNEW, E78C_SETREUSE };
 typedef struct nvmtl_address_page { nvk_buffer buffer; struct nvmtl_address_page *next; } nvmtl_address_page;
 static unsigned calls, writes, copies, allocated;
