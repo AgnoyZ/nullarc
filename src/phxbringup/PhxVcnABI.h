@@ -66,6 +66,9 @@ enum {
  * scheme. The arena is not a GPUVM Space: no MMHUB page tables are involved and the packet is emitted with vmid 0
  * and no VM-flush prefix. Bind the mode with selectors 120 (create) and 126 (arena I/O). */
 #define PHXN_VCN_F_COHERENT_MC    (1u << 2)
+/* Optional encode-context marker (additive, combinable with PHXN_VCN_F_COHERENT_MC or PHXN_VCN_F_GPUVM):
+ * runs on the same VCN 4.0.2 unified ring and accounts submissions in debug.phx_vcn_encodes / phx-vcn-encodes. */
+#define PHXN_VCN_F_ENCODE         (1u << 3)
 /* ctx_out.reserved bit (an OUTPUT-only flag; the input `reserved` words must stay zero): the context is coherent
  * all-MC, `arena_va` is an MC address (not a GPU VA), `arena_bytes` is the arena's length, and `vmid` is 0. */
 #define PHXN_VCN_CTX_F_MC_ARENA   (1u << 0)

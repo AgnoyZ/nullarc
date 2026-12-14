@@ -196,16 +196,22 @@ bool UmaPool::ensureAdmittedLocked(int requestedMode, bool sleeping) {
 // negative test does exactly that.
 bool UmaPool::zeroRange(uint64_t physBase, uint64_t bytes) {
     if (!bytes || (physBase & 4095ull) || (bytes & 4095ull)) return false;
-    phx_os_mem *win = nullptr;
-    if (phx_os_mem_alloc(os_, PHX_OS_MEM_WC_ALIAS, bytes, physBase, &win) != 0) return false;
-    struct phx_os_mem_info info;
-    if (phx_os_mem_info(os_, win, 0, &info) != 0 || !info.kva) { phx_os_mem_free(os_, win); return false; }
-    uint8_t *const va = static_cast<uint8_t *>(info.kva);
-    for (uint64_t i = 0; i < bytes; i++) va[i] = 0;
-    phx::atomic_sfence();
-    const bool flushed = phx_os_cache_maint(os_, PHX_OS_CACHE_WB_INV, va, bytes) == 0;   // MANDATORY, before close
-    phx_os_mem_free(os_, win);       // closes the window (the sim counts lines left dirty here)
-    if (!flushed) return false;
+    // Map in bounded <= 4 MiB chunks (matching S4SaveRestore::copyRange) so large allocations (e.g. 64-128 MiB)
+    // never demand a multi-hundred-MiB contiguous kernel virtual range in one IODeviceMemory::map().
+    static constexpr uint64_t kZeroChunkBytes = 4ull << 20;
+    for (uint64_t off = 0; off < bytes; off += kZeroChunkBytes) {
+        const uint64_t n = (bytes - off < kZeroChunkBytes) ? (bytes - off) : kZeroChunkBytes;
+        phx_os_mem *win = nullptr;
+        if (phx_os_mem_alloc(os_, PHX_OS_MEM_WC_ALIAS, n, physBase + off, &win) != 0) return false;
+        struct phx_os_mem_info info;
+        if (phx_os_mem_info(os_, win, 0, &info) != 0 || !info.kva) { phx_os_mem_free(os_, win); return false; }
+        uint8_t *const va = static_cast<uint8_t *>(info.kva);
+        for (uint64_t i = 0; i < n; i++) va[i] = 0;
+        phx::atomic_sfence();
+        const bool flushed = phx_os_cache_maint(os_, PHX_OS_CACHE_WB_INV, va, n) == 0;   // MANDATORY, before close
+        phx_os_mem_free(os_, win);       // closes the window (the sim counts lines left dirty here)
+        if (!flushed) return false;
+    }
     phx_os_cache_maint(os_, PHX_OS_CACHE_WC_DRAIN, nullptr, 0);   // hdpFlush(): the backend writes the HDP dword
     return true;
 }

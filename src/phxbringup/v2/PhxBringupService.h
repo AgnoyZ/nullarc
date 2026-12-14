@@ -303,24 +303,25 @@ private:
         // The high-UMA pool owner id this device registers for its one arena slice ('VCNA'). It is dedicated: no
         // client BO can own it, so destroyCoherentPt() releases exactly this allocation and nothing else.
         static constexpr uint64_t kVcnUmaOwnerId = 0x56434E41ull;
-        enum ArenaBacking { kBackingPending = 0, kBackingUmaWb = 1, kBackingBar0Wb = 2, kBackingBar0Wc = 3 };
+        enum ArenaBacking { kBackingPending = 0, kBackingBar0Chunk = 1, kBackingUmaChunk = 2 };
         bool     initArenaRegion();
         // Pure, allocation-free prediction of the planned pool (used by publishVcnProps before the first bringup).
         bool     plannedArena(uint64_t *offOut, uint64_t *bytesOut) const;
-        // The backing the pool ended up with: "uma-wb", "bar0-wb", "bar0-wc", or nullptr while pending.
+        // The backing the pool ended up with: "bar0-wb-chunk" / "bar0-wc-chunk" / "bar0-aper" / "uma-wb-chunk" / "uma-wc-chunk".
         const char *arenaBackingName() const;
-        // Allocates the ONE contiguous pool slice (high-UMA first, BAR0 aperture fallback), maps it once through a
-        // long-lived WB alias and builds the coherent page table over it plus the VRAM fence page. May allocate
-        // (sleep): called from vcnStageFw(LOAD_IP_FW) and kernelRing() with NO Device lock held; arenaAlloc() only
-        // carves the already-allocated pool. Idempotent; a failure frees everything and leaves nothing allocated.
+        // Reserves the ONE contiguous pool slice (default: proven 58 MiB BAR0 carve-out off 0x0C600000; opt-in
+        // debug.phx_vcn_arena_source=1: 128 MiB / 64 MiB high-UMA slice) and builds the coherent page table over it
+        // plus the VRAM fence page. NEVER holds a permanent large IODeviceMemory kernel VA mapping.
         phx::Status initCoherentIdentity();
         void     destroyCoherentPt();
         Arena    *findArena(uint32_t id);
-        // The one copy path shared by selectors 126 and 127: a plain memcpy through the WB alias plus one cache
-        // maintenance op. NO BAR0 read storm and NO hdpFlush (kick() drains once before moving UVD_RB_WPTR).
+        // The one copy path shared by selectors 126 and 127: bounded <= 4 MiB short-lived kIOMapCopybackCache (WB)
+        // or WC chunk maps over fbPhys_ (zero permanent VA map, runs off Device::lock_, explicit pre/post clflush).
         phx::Status arenaCopySys(const Arena &a, uint64_t offset, void *buf, uint32_t bytes, bool toArena);
         // Largest selector-126/127 copy seen so far, microseconds (read-only debug.phx_vcn_copy_us).
         uint32_t *maxCopyUsPtr() const { return const_cast<uint32_t *>(&maxCopyUs_); }
+        int32_t  *arenaSourcePtr() const { return const_cast<int32_t *>(&arenaSource_); }
+        int32_t  *copyModePtr() const { return const_cast<int32_t *>(&copyMode_); }
 
         // The fixed bring-up layout (mirrors tools/phxctl/vcnboot.cpp): 4 MiB above the 4 GiB UMA carve-out's TMR.
         uint64_t stackOff_ = 0, contextOff_ = 0, fwSharedOff_ = 0, ringOff_ = 0, fenceOff_ = 0, windowsEnd_ = 0;
@@ -340,16 +341,18 @@ private:
         uint64_t arenaRefuseWindowsEnd_ = 0;
         uint32_t nextArenaId_ = 1;
         Arena    arenas_[kMaxArenas] = {};
-        // The backing: one contiguous range, CPU-mapped once (WB alias) and never re-mapped while the device lives.
-        // Allocated off the Device lock by initCoherentIdentity(), freed by destroyCoherentPt(). Zero allocations
-        // while debug.phx_vcn_vt is off and no firmware has been staged.
-        phx_os_mem *arenaAliasMem_ = nullptr;   // the WB alias map (null: the BAR0 aperture VA below)
-        uint8_t    *arenaAliasKva_ = nullptr;   // CPU pointer into the pool at arenaRegionOff_
+        // The backing: one contiguous physical range inside fbPhys_ (ZERO permanent IODeviceMemory VA mapping;
+        // CPU copies map short-lived <= 4 MiB chunks and unmap immediately).
         phx::uma::HighUmaAllocator::Allocation umaAlloc_{};
         bool        umaHeld_ = false;
         uint32_t    arenaBacking_ = kBackingPending;
         uint64_t    arenaPoolBytes_ = 0;   // active pool length; 0 until the pool exists
         volatile uint32_t maxCopyUs_ = 0;
+        // debug.phx_vcn_arena_source: 0 (default) = proven 58 MiB BAR0 carve-out (0x0C600000); 1 = high-UMA 128 MiB.
+        volatile int32_t  arenaSource_ = 0;
+        // debug.phx_vcn_copy_mode: 0 (default) = <= 4 MiB WB copyback chunk over fbPhys_; 1 = WC chunk; 2 = BAR0 aper.
+        volatile int32_t  copyMode_ = 0;
+        phx_os_mutex *arenaLock_ = nullptr;
         // The MC-VA -> frame-buffer-PA page table the kernel programs into a coherent context's MMHUB VMID. Freed in
         // teardown().
         phx::vcn::CoherentPageTable coherentPt_;
@@ -462,7 +465,7 @@ private:
     // debug.phx_vcn_vt (its own row, outside the pinned 66) and the read-only VCN observables. The sysctl points at
     // vcnGate_ directly; the Device gate is latched from it on every VCN selector, so a runtime write is honoured.
     int32_t  vcnGate_ = 0;
-    volatile int64_t vcnDecodesSys_ = 0, vcnErrorsSys_ = 0;
+    volatile int64_t vcnDecodesSys_ = 0, vcnEncodesSys_ = 0, vcnErrorsSys_ = 0;
     volatile int64_t vcnBulkOpsSys_ = 0, vcnArenaOpsSys_ = 0;   // selector 127 / 126 successful copies
     volatile int32_t vcnCtxSys_ = 0, vcnPowerRefSys_ = 0, vcnResetsSys_ = 0;
 
