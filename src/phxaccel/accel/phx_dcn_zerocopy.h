@@ -129,6 +129,7 @@ enum Status : int {
     kBadPhysPage = 12,
     kCtxTimeout = 13,
     kLockTimeout = 14,
+    kScaledWakeDeferred = 15,
 };
 
 struct ApertureSnapshot {

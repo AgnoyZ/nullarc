@@ -1,0 +1,281 @@
+/*
+ * Offline regressions for NVMTL per-app compile profiles.
+ *
+ * These run on the CPU only and exercise the exact parser, tag and cache-name
+ * builders the driver compiles in:
+ *
+ *   - app identity and profile matching (target vs control process scoping);
+ *   - compile-affecting option coverage in cache names;
+ *   - invalidation of caches written under an older profile or schema;
+ *   - bounded, strict parsing (no silent fallback for a malformed file).
+ *
+ * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+ */
+#define _DARWIN_C_SOURCE 1
+
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "nvmtl_app_profile.h"
+
+static int g_failures;
+
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        g_failures++; \
+    } \
+} while (0)
+
+static void test_identity(void)
+{
+    CHECK(!strcmp(nvmtl_app_identity("Safari"), "Safari"));
+    CHECK(!strcmp(nvmtl_app_identity("/Applications/Safari.app/Contents/MacOS/Safari"), "Safari"));
+    CHECK(!strcmp(nvmtl_app_identity(""), ""));
+    CHECK(!strcmp(nvmtl_app_identity(NULL), ""));
+    CHECK(!strcmp(nvmtl_app_identity("WindowServer"), "WindowServer"));
+}
+
+static void test_target_vs_control(void)
+{
+    static const char cfg[] =
+        "# app profiles\n"
+        "\n"
+        "profile tuned unroll=0\n"
+        "app TargetApp tuned\n";
+
+    nvmtl_app_profile target, control;
+    CHECK(nvmtl_profile_parse(cfg, strlen(cfg), "TargetApp", &target) == 0);
+    CHECK(target.matched == 1);
+    CHECK(!strcmp(target.name, "tuned"));
+    CHECK(target.options.unroll == 0);
+
+    char target_tag[NVMTL_APP_PROFILE_TAG_MAX];
+    nvmtl_profile_tag(&target, target_tag, sizeof target_tag);
+    CHECK(target_tag[0] != 0);
+    CHECK(!strncmp(target_tag, NVMTL_APP_PROFILE_TAG_PREFIX, sizeof NVMTL_APP_PROFILE_TAG_PREFIX - 1));
+
+    /* The control process runs the same driver but is not named by the
+     * config: it must keep the default options and the unchanged Item #32
+     * cache namespace. */
+    CHECK(nvmtl_profile_parse(cfg, strlen(cfg), "ControlApp", &control) == 0);
+    CHECK(control.matched == 0);
+    CHECK(control.options.unroll == 1);
+    char control_tag[NVMTL_APP_PROFILE_TAG_MAX];
+    nvmtl_profile_tag(&control, control_tag, sizeof control_tag);
+    CHECK(control_tag[0] == 0);
+
+    /* Target and control therefore cannot share an entry. */
+    char target_leaf[256], control_leaf[256];
+    CHECK(nvmtl_profile_spv_leaf(target_leaf, sizeof target_leaf, "0011", "vertex", "sha256-aa", target_tag) == 0);
+    CHECK(nvmtl_profile_spv_leaf(control_leaf, sizeof control_leaf, "0011", "vertex", "sha256-aa", control_tag) == 0);
+    CHECK(strcmp(target_leaf, control_leaf) != 0);
+}
+
+static void test_quoted_executable_name(void)
+{
+    /* getprogname() for Chrome is "Google Chrome"; the existing ANGLE rule
+     * matches that literal name, so a profile must be able to name it. */
+    static const char cfg[] =
+        "profile tuned unroll=0\n"
+        "app \"Google Chrome\" tuned\n";
+
+    nvmtl_app_profile chrome, notChrome;
+    CHECK(nvmtl_profile_parse(cfg, strlen(cfg), "Google Chrome", &chrome) == 0);
+    CHECK(chrome.matched == 1);
+    CHECK(!strcmp(chrome.name, "tuned"));
+    CHECK(chrome.options.unroll == 0);
+    CHECK(nvmtl_profile_parse(cfg, strlen(cfg), "Google", &notChrome) == 0);
+    CHECK(notChrome.matched == 0);
+}
+
+static void test_wildcard_and_deny(void)
+{
+    static const char cfg[] =
+        "deny TargetApp\n"
+        "profile fast unroll=1\n"
+        "app * fast\n";
+
+    nvmtl_app_profile target, other;
+    CHECK(nvmtl_profile_parse(cfg, strlen(cfg), "TargetApp", &target) == 0);
+    CHECK(target.matched == 0);
+    CHECK(target.denied == 1);
+    CHECK(target.options.unroll == 1);
+
+    CHECK(nvmtl_profile_parse(cfg, strlen(cfg), "OtherApp", &other) == 0);
+    CHECK(other.matched == 1);
+    CHECK(!strcmp(other.name, "fast"));
+    CHECK(other.options.unroll == 1);
+}
+
+static void test_first_match_wins(void)
+{
+    /* Specific line before the wildcard, as the allow-list documents. */
+    static const char cfg[] =
+        "profile tuned unroll=0\n"
+        "profile fast unroll=1\n"
+        "app TargetApp tuned\n"
+        "app * fast\n";
+
+    nvmtl_app_profile p;
+    CHECK(nvmtl_profile_parse(cfg, strlen(cfg), "TargetApp", &p) == 0);
+    CHECK(p.matched == 1);
+    CHECK(!strcmp(p.name, "tuned"));
+    CHECK(p.options.unroll == 0);
+}
+
+static void test_compile_affecting_option_changes_tag(void)
+{
+    nvmtl_app_profile a, b, renamed;
+    nvmtl_profile_default(&a);
+    nvmtl_profile_default(&b);
+    nvmtl_profile_default(&renamed);
+
+    a.matched = 1; strcpy(a.name, "tuned"); a.options.unroll = 0;
+    b.matched = 1; strcpy(b.name, "tuned"); b.options.unroll = 1;
+    renamed.matched = 1; strcpy(renamed.name, "other"); renamed.options.unroll = 0;
+
+    char ta[NVMTL_APP_PROFILE_TAG_MAX], tb[NVMTL_APP_PROFILE_TAG_MAX], tr[NVMTL_APP_PROFILE_TAG_MAX];
+    nvmtl_profile_tag(&a, ta, sizeof ta);
+    nvmtl_profile_tag(&b, tb, sizeof tb);
+    nvmtl_profile_tag(&renamed, tr, sizeof tr);
+
+    /* The unroll switch is in the key: same name, different option => tag differs. */
+    CHECK(ta[0] != 0 && tb[0] != 0);
+    CHECK(strcmp(ta, tb) != 0);
+    /* The profile identity is in the key too, so two profiles never collide. */
+    CHECK(strcmp(ta, tr) != 0);
+
+    /* ... and the actual file names differ, so a lookup cannot cross. */
+    char la[256], lb[256];
+    CHECK(nvmtl_profile_spv_leaf(la, sizeof la, "0011", "fragment", "sha256-aa", ta) == 0);
+    CHECK(nvmtl_profile_spv_leaf(lb, sizeof lb, "0011", "fragment", "sha256-aa", tb) == 0);
+    CHECK(strcmp(la, lb) != 0);
+
+    char fa[256], fb[256];
+    CHECK(nvmtl_profile_air_leaf(fa, sizeof fa, "0011", a.options.unroll, "a1", ta) == 0);
+    CHECK(nvmtl_profile_air_leaf(fb, sizeof fb, "0011", b.options.unroll, "a1", tb) == 0);
+    CHECK(strcmp(fa, fb) != 0);
+}
+
+static void test_default_names_are_item32(void)
+{
+    char leaf[256];
+    /* Empty tag must reproduce the Item #32 SPIR-V and AIR names exactly. */
+    CHECK(nvmtl_profile_spv_leaf(leaf, sizeof leaf, "abcdef", "vertex", "sha256-0123", "") == 0);
+    CHECK(!strcmp(leaf, "abcdef.vertex.sha256-0123.c3.spv"));
+    CHECK(nvmtl_profile_air_leaf(leaf, sizeof leaf, "abcdef", 1, "a1", "") == 0);
+    CHECK(!strcmp(leaf, "abcdef.u2.a1.cll"));
+    CHECK(nvmtl_profile_air_leaf(leaf, sizeof leaf, "abcdef", 0, "a1", NULL) == 0);
+    CHECK(!strcmp(leaf, "abcdef.u0.a1.cll"));
+}
+
+static void test_stale_profile_invalidation(void)
+{
+    const char *xlate = "sha256-aa";
+    /* Current translator, default profile: keep. */
+    CHECK(nvmtl_profile_spv_keep("0011.vertex.sha256-aa.c3.spv", xlate) == 1);
+    /* Current translator and current schema: keep even for another profile. */
+    CHECK(nvmtl_profile_spv_keep("0011.vertex.sha256-aa.p1-0123456789abcdef.c3.spv", xlate) == 1);
+    /* Profile tag from an older schema: drop. */
+    CHECK(nvmtl_profile_spv_keep("0011.vertex.sha256-aa.p0-0123456789abcdef.c3.spv", xlate) == 0);
+    /* A different translator build: drop. */
+    CHECK(nvmtl_profile_spv_keep("0011.vertex.sha256-bb.c3.spv", xlate) == 0);
+    CHECK(nvmtl_profile_spv_keep("0011.vertex.sha256-bb.p1-0123456789abcdef.c3.spv", xlate) == 0);
+    /* Not a SPIR-V entry: never the sweep's business. */
+    CHECK(nvmtl_profile_spv_keep("idx2-0011.plist", xlate) == 1);
+    CHECK(nvmtl_profile_spv_keep("0011.u0.a1.cll", xlate) == 1);
+    CHECK(nvmtl_profile_spv_keep("lk1-001122334455.bin", xlate) == 1);
+
+    /* Old options under the same profile produce a different name; the new
+     * lookup cannot find the old entry, which is the invalidation that
+     * matters for correctness. */
+    nvmtl_app_profile oldp, newp;
+    nvmtl_profile_default(&oldp);
+    nvmtl_profile_default(&newp);
+    oldp.matched = newp.matched = 1;
+    strcpy(oldp.name, "tuned"); oldp.options.unroll = 0;
+    strcpy(newp.name, "tuned"); newp.options.unroll = 1;
+    char told[NVMTL_APP_PROFILE_TAG_MAX], tnew[NVMTL_APP_PROFILE_TAG_MAX];
+    nvmtl_profile_tag(&oldp, told, sizeof told);
+    nvmtl_profile_tag(&newp, tnew, sizeof tnew);
+    char lold[256], lnew[256];
+    CHECK(nvmtl_profile_spv_leaf(lold, sizeof lold, "0011", "kernel", "sha256-aa", told) == 0);
+    CHECK(nvmtl_profile_spv_leaf(lnew, sizeof lnew, "0011", "kernel", "sha256-aa", tnew) == 0);
+    CHECK(strcmp(lold, lnew) != 0);
+}
+
+static void test_malformed_files_are_refused(void)
+{
+    nvmtl_app_profile p;
+
+    static const char *bad[] = {
+        "bogus directive\n",
+        "profile x turbo=1\n",
+        "profile x unroll=maybe\n",
+        "app App missing\n",
+        "profile x unroll=1 extra\n",
+        "app App\n",
+        "app \"Google Chrome tuned\n",
+        "app \"Google Chrome\"tuned\n",
+        "profile \"\" unroll=0\n",
+        "app \"\" x\n",
+    };
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++)
+        CHECK(nvmtl_profile_parse(bad[i], strlen(bad[i]), "App", &p) == -1);
+
+    /* An over-long comment is skipped; an over-long directive is an error. */
+    char line[400];
+    memset(line, 'x', sizeof line);
+    line[sizeof line - 1] = 0;
+    CHECK(nvmtl_profile_parse(line, strlen(line), "App", &p) == -1);
+
+    char comment[400];
+    comment[0] = '#';
+    memset(comment + 1, 'x', sizeof comment - 2);
+    comment[sizeof comment - 1] = 0;
+    CHECK(nvmtl_profile_parse(comment, strlen(comment), "App", &p) == 0);
+    CHECK(p.matched == 0);
+
+    /* Empty input is a well-formed file with no rules. */
+    CHECK(nvmtl_profile_parse("", 0, "App", &p) == 0);
+    CHECK(p.matched == 0);
+    CHECK(p.options.unroll == 1);
+}
+
+static void test_bool_spellings(void)
+{
+    static const char cfg[] =
+        "profile off unroll=off\n"
+        "profile on unroll=on\n"
+        "app A off\n"
+        "app B on\n";
+    nvmtl_app_profile p;
+    CHECK(nvmtl_profile_parse(cfg, strlen(cfg), "A", &p) == 0);
+    CHECK(p.matched == 1 && p.options.unroll == 0);
+    CHECK(nvmtl_profile_parse(cfg, strlen(cfg), "B", &p) == 0);
+    CHECK(p.matched == 1 && p.options.unroll == 1);
+}
+
+int main(void)
+{
+    test_identity();
+    test_target_vs_control();
+    test_quoted_executable_name();
+    test_wildcard_and_deny();
+    test_first_match_wins();
+    test_compile_affecting_option_changes_tag();
+    test_default_names_are_item32();
+    test_stale_profile_invalidation();
+    test_malformed_files_are_refused();
+    test_bool_spellings();
+
+    if (g_failures) {
+        fprintf(stderr, "app profile: %d check(s) FAILED\n", g_failures);
+        return 1;
+    }
+    printf("app profile: all checks passed\n");
+    return 0;
+}

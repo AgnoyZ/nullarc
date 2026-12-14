@@ -171,11 +171,15 @@ BOFREE_INSERT = '''    reapZombies(false);
         const Bo freed = *b;
         *b = Bo{};
         if (owner && gpuBusy(seq)) {
-            if (!deferZombie(freed, seq)) {
-                // the list is full and the GPU is stuck: the tables no longer reach these pages (boUnmapAll)
+            bool deferred = deferZombie(freed, seq);
+            if (!deferred) {
+                // the list is full and the GPU is stuck: the tables no longer reach these pages (boUnmapAll), so
+                // the held ones are released now (outside the lock) and this one goes back to the pool like an
+                // idle free: nothing of it is left behind, neither the slot nor its bytes
                 reapZombies(true);
             }
-            return kIOReturnSuccess;
+            if (deferred)
+                return kIOReturnSuccess;
         }
         if (owner) {
             owner->telemetryAddMemory(clientPid, -static_cast<int64_t>(freedBytes), 0, 0);
@@ -200,8 +204,13 @@ BOFREE_TAIL_INSERT = '''        visUsed -= b->size;
     if (owner && gpuBusy(lastSeq)) {
         const Bo freed = *b;
         *b = Bo{};
-        if (!deferZombie(freed, lastSeq))
-            reapZombies(true);   // the list is full and the GPU is stuck: its tables no longer reach these pages
+        if (!deferZombie(freed, lastSeq)) {
+            // the list is full and the GPU is stuck: the tables no longer reach these pages (boUnmapAll), so
+            // the held ones are released now and this one is released like an idle free (its charge goes back)
+            reapZombies(true);
+            Bo held = freed;
+            boRelease(held);
+        }
         return kIOReturnSuccess;
     }
     boRelease(*b);

@@ -17,8 +17,8 @@ ROOT = Path(__file__).resolve().parents[1]
 BUILD = ROOT / "build/tests/refresh_surface_publish"
 PATCH = ROOT / "tools/build34_refresh_surface_publish.patch"
 BASELINES = {
-    Path("src/nmplugin/NVMTLEventSync.m"): "6b73c8cbf06d84499398355d3d776a0413340d8d49950265420612e9cbe1a95b",
-    Path("src/nmplugin/NVMTLObjects.m"): "38dc8070cddb8368115ad41aec365a3463f59b27323b5b277238e74a5de50b34",
+    Path("src/nmplugin/NVMTLEventSync.m"): "3660a2b0196254f0b2ec0335cc129423f3bb72cf5f3b81ad01547d63ab6eef30",
+    Path("src/nmplugin/NVMTLObjects.m"): "09dd57a7efa6ac4f9f6c43857ed96a7fc174a4bea938a9aec3abe40178a39046",
 }
 
 
