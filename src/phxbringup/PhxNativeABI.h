@@ -261,6 +261,8 @@ static_assert(sizeof(struct phxn_surf_share) == 96, "phxn_surf_share is 96 B");
 #define PHX_AMDGPU_VA_OP_UNMAP   2u
 #define PHX_AMDGPU_VA_OP_CLEAR   3u
 #define PHX_AMDGPU_VA_OP_REPLACE 4u
+#define PHX_AMDGPU_VM_PAGE_READABLE   (1u << 0)
+#define PHX_AMDGPU_VM_PAGE_WRITEABLE  (1u << 1)
 #define PHX_AMDGPU_VM_PAGE_EXECUTABLE (1u << 3)
 #define PHX_AMDGPU_VM_PAGE_PRT        (1u << 4)
 #define PHX_AMDGPU_CTX_OP_ALLOC_CTX    1u

@@ -162,6 +162,8 @@ public:
     struct Result {
         bool ok = false;
         bool completedPicture = false;   // `picture` is valid
+        bool startedPicture = false;     // this NAL starts a new picture (completedPicture may
+                                         // also be set: the PREVIOUS picture completed)
         H264Picture picture;             // valid for completedPicture; its sps/pps point into
                                          // this parser and stay valid until it is destroyed
     };

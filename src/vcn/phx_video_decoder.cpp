@@ -54,6 +54,21 @@ VideoDecoder::VideoDecoder(Transport &transport, const Config &cfg, FrameCallbac
 
 VideoDecoder::~VideoDecoder() = default;
 
+void VideoDecoder::queuePts(int64_t pts) {
+    if (h264_)
+        h264_->queuePts(pts);
+    else if (hevc_)
+        hevc_->queuePts(pts);
+}
+
+size_t VideoDecoder::pendingPts() const {
+    if (h264_)
+        return h264_->pendingPts();
+    if (hevc_)
+        return hevc_->pendingPts();
+    return 0;
+}
+
 int VideoDecoder::feedNal(const uint8_t *nal, size_t size) {
     if (h264_)
         return h264_->feedNal(nal, size);

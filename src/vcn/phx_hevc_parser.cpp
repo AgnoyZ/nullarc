@@ -1222,6 +1222,9 @@ HevcParser::Result HevcParser::parseNal(const uint8_t *nal, size_t size) {
         currentSps_ = &sps_[currentPps_->spsId];
         haveCurrent_ = true;
         slices_ = 1u;
+        // res may already carry completedPicture from finishPicture() above: both are true when
+        // this NAL closes the previous picture and opens the next one.
+        res.startedPicture = true;
     } else {
         if (!haveCurrent_)
             return fail();

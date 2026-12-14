@@ -362,6 +362,15 @@ int HevcDecoder::decodePicture(const HevcPicture &pic, const std::vector<uint8_t
         return 0;
     }
 
+    // The decoded picture lives in device memory; pull it into the buffer's CPU staging before the
+    // caller reads frame.cpu. Transports with a direct mapping (GPUVM BOs) make this a no-op.
+    const Transport::Buffer &target = slots_[pic.slotIndex].buffer;
+    const int rb = transport_.readback(target, 0, target.size);
+    if (rb != 0) {
+        fault_ = rb;
+        return rb;
+    }
+
     DecodedFrame frame{};
     frame.slotIndex = pic.slotIndex;
     frame.bufferHandle = slots_[pic.slotIndex].buffer.handle;
@@ -371,6 +380,7 @@ int HevcDecoder::decodePicture(const HevcPicture &pic, const std::vector<uint8_t
     frame.crop = crop;
     frame.poc = pic.picOrderCntVal;
     frame.decodeOrder = picturesDecoded_;
+    frame.pts = currentPicturePts_;
     frame.idr = pic.idr;
     frame.isReference = pic.isReference;
 
@@ -386,6 +396,10 @@ int HevcDecoder::decodePicture(const HevcPicture &pic, const std::vector<uint8_t
         drainReorderToWindow(window);
     }
     return 0;
+}
+
+void HevcDecoder::queuePts(int64_t pts) {
+    pendingPts_.push_back(pts);
 }
 
 int HevcDecoder::feedNal(const uint8_t *nal, size_t size) {
@@ -404,11 +418,18 @@ int HevcDecoder::feedNal(const uint8_t *nal, size_t size) {
     if (!res.ok)
         return -EINVAL;
 
+    // The completed picture still owns currentPicturePts_; decode it before the new picture
+    // consumes the next queued value.
     if (res.completedPicture) {
         const int rc = decodePicture(res.picture, pendingAuBytes_);
         pendingAuBytes_.clear();
         if (rc != 0)
             return rc;
+    }
+    if (res.startedPicture) {
+        currentPicturePts_ = pendingPts_.empty() ? kNoPts : pendingPts_.front();
+        if (!pendingPts_.empty())
+            pendingPts_.pop_front();
     }
     if (isSlice)
         appendSliceNal(nal, size);
@@ -459,6 +480,10 @@ int HevcDecoder::flush() {
         if (rc != 0)
             return rc;
     }
+    // End of stream or seek: the last picture has been decoded with its PTS; any values queued
+    // beyond it (and the current one) belong to a stream that is over.
+    currentPicturePts_ = kNoPts;
+    pendingPts_.clear();
     drainReorderAll();
     return 0;
 }

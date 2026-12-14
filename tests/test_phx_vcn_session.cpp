@@ -14,6 +14,7 @@
 #include <string.h>
 #include <vector>
 
+#include "phxbringup/PhxVcnABI.h"
 #include "vcn/phx_vcn_session.h"
 
 using namespace phx_vcn;
@@ -38,6 +39,14 @@ struct FakeTransport final : Transport {
     size_t failAllocateAfter = SIZE_MAX;
     size_t allocations = 0;
     size_t releases = 0;
+    // The one bounded kernel wait DecodeSession issues after its polling budget is spent.
+    size_t boundedWaits = 0;
+    uint32_t lastBoundedTimeout = 0;
+    int waitBounded(uint32_t seq, uint32_t timeoutMs) override {
+        boundedWaits++;
+        lastBoundedTimeout = timeoutMs;
+        return isComplete(seq);
+    }
 
     Buffer allocate(uint64_t size, uint32_t alignment) override {
         if (allocations++ >= failAllocateAfter)
@@ -441,6 +450,10 @@ static void testSession() {
     t.setDelay(3, 1000000);
     const int rc = s.decode(avcPicture());
     assert(rc == -ETIMEDOUT);
+    // Exactly one bounded kernel wait (never a resubmit), with a non-zero bounded timeout.
+    assert(t.boundedWaits == 1);
+    assert(t.lastBoundedTimeout > 0 && t.lastBoundedTimeout <= PHXN_VCN_MAX_WAIT_MS);
+    assert(t.submitted.size() == 3);   // the timed-out IB was never resubmitted
     assert(s.sessionState() == SessionState::Faulted && s.fault() == -ETIMEDOUT);
     assert(s.picturesDecoded() == 1);
     // faulted: no more pictures, and close() cannot release the buffers the device may still read

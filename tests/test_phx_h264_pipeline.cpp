@@ -432,6 +432,7 @@ static void testFullPipelineReorderAndRingWrap() {
     std::vector<int32_t> outPocs;
     std::vector<bool> outIdrs;
     std::vector<uint8_t> outSlots;
+    std::vector<int64_t> outPts;
 
     H264Decoder::Config dcfg{};
     dcfg.streamHandle = 0x55aa;
@@ -447,6 +448,7 @@ static void testFullPipelineReorderAndRingWrap() {
         outPocs.push_back(f.poc);
         outIdrs.push_back(f.idr);
         outSlots.push_back(f.slotIndex);
+        outPts.push_back(f.pts);
     });
 
     std::vector<uint8_t> annexB;
@@ -476,11 +478,35 @@ static void testFullPipelineReorderAndRingWrap() {
         }
     }
 
+    // One PTS per access unit, in decode order. Display output must carry each picture's own PTS.
+    const int64_t ptsBase = 4000;
+    for (uint32_t i = 0; i < 41; i++)
+        decoder.queuePts(ptsBase + static_cast<int64_t>(i));
+    assert(decoder.pendingPts() == 41);
+
     assert(decoder.feedAnnexB(annexB.data(), annexB.size()) == 0);
     assert(decoder.flush() == 0);
     assert(decoder.picturesDecoded() == 41);
     assert(decoder.framesOutput() == 41);
     assert(outPocs.size() == 41);
+    assert(outPts.size() == 41);
+    assert(decoder.pendingPts() == 0);
+
+    // Decode order -> display order: IDR(0), B(1), P(2), B(3), P(4)... within each GOP.
+    std::vector<uint32_t> displayDecodeIndex{0, 2, 1, 4, 3};
+    for (uint32_t gop = 0; gop < 4; gop++) {
+        const uint32_t base = 5 + gop * 9;
+        const uint32_t order[9] = {0, 2, 1, 4, 3, 6, 5, 8, 7};
+        for (uint32_t k = 0; k < 9; k++)
+            displayDecodeIndex.push_back(base + order[k]);
+    }
+    assert(displayDecodeIndex.size() == 41);
+    for (size_t i = 0; i < 41; i++)
+        assert(outPts[i] == ptsBase + static_cast<int64_t>(displayDecodeIndex[i]));
+    for (size_t i = 0; i < 41; i++) {
+        for (size_t j = i + 1; j < 41; j++)
+            assert(outPts[i] != outPts[j]);
+    }
 
     // Check GOP 1 display order: 0, 2, 4, 6, 8.
     assert(outIdrs[0] && outPocs[0] == 0);
