@@ -714,6 +714,15 @@ class PhxAMDFB : public IOFramebuffer {
             zcWrite(phx::dcnzc::kRegHubpPrimLo, static_cast<uint32_t>(address));
         if (ok) curSyncInOtgLock(vmid);
         const bool unlocked = zcLockOtg(false);
+        if (fmtOk) {
+            // Keep the cached telemetry in step with what this flip actually programmed. Both
+            // registers were composed above (a no-op when the format already matched), so the
+            // cached values track the pipe even on a HOME return. The republish inside the
+            // helper happens only on a real format transition, never on a steady frame stream.
+            noteProgrammedSurfaceFormatLocked(
+                (surfCfg & ~phx::dcnzc::kFormatMask) | dcnFormat,
+                (cnvcFmt & ~phx::dcnzc::kFormatMask) | dcnFormat);
+        }
         return ok && unlocked;
     }
 
@@ -1909,6 +1918,16 @@ public:
         // moment a frame is about to be admitted (first frame after a mode publish or wake).
         if (fHiDpi.framePending() || fHiDpi.resumed()) (void)syncHardwareDppClock(true);
         const bool ok = fHiDpi.handoff(backing, pageTable, pageCount, rasterW, rasterH, planVerified);
+        // The scaled transaction programmed HUBP/CNVC through the #29 scanout session (this
+        // file holds fZcLock here). Mirror the live format into the cached telemetry; the
+        // helper republishes only on an actual transition, so this costs two MMIO reads on the
+        // handoff and nothing on a steady scaled frame stream.
+        if (ok) {
+            const uint32_t surf = zcRead(phx::dcnzc::kRegHubpSurfaceConfig);
+            const uint32_t cnvc = zcRead(phx::dcnzc::kRegCnvcPixelFormat);
+            if (surf != UINT32_MAX && cnvc != UINT32_MAX)
+                noteProgrammedSurfaceFormatLocked(surf, cnvc);
+        }
         const auto &o = fHiDpi.last();
         // A successful admission is where fResumePending clears (the pipe has re-accepted the
         // mode), so the published property must follow it back to false; otherwise a live
@@ -3190,6 +3209,20 @@ private:
         fDcnSnapValid = snap.valid;
     }
 
+    // Called under fZcLock from a flip or scaled-handoff path after HUBP0/CNVC were programmed.
+    // Keeping the two cached scalars current is two stores; the allocation-bearing IORegistry
+    // republish happens only when a format actually changed, so a steady 120 Hz stream pays a
+    // compare and never a property write. Context: zcFlipTo()/hiDpiHandoff() run on the display
+    // pipe's transaction thread (not an interrupt or spin context) and already call
+    // setProperty() for their own counters, so publishing here is safe.
+    void noteProgrammedSurfaceFormatLocked(uint32_t surfCfg, uint32_t cnvcFmt) {
+        const uint32_t priorHubp = fDcnHubpFmt;
+        const uint32_t priorCnvc = fDcnCnvcFmt;
+        fDcnHubpFmt = surfCfg;
+        fDcnCnvcFmt = cnvcFmt;
+        if (surfCfg != priorHubp || cnvcFmt != priorCnvc) publishTenBitState();
+    }
+
     // Runs on fVblWorkLoop, never under fZcLock. Firing the connect interrupt is what makes
     // WindowServer/CoreDisplay re-sense the display and re-read getPixelFormats() and
     // maxDepthIndex; the dimension-change notification is what IODisplay watches for a mode
@@ -3226,14 +3259,18 @@ public:
     }
 
     // Runtime write of debug.phxfb_10bit. Called from the sysctl thread with no framebuffer
-    // lock held. Returns EAGAIN when disabling while depth 1 is committed (the OS still owns a
-    // 30-bit surface, so the display mode must be switched first). On success the gate is
-    // stored, eligibility is re-evaluated, and the depth-table refresh is edge-triggered only
-    // when tenBitEligible() actually changed sign.
+    // lock held. Returns EBUSY when disabling while depth 1 is committed (the OS still owns a
+    // 30-bit surface, so the display mode must be switched first). EBUSY, never EAGAIN: XNU's
+    // sysctl_root() treats EAGAIN as its internal "retry the handler" sentinel
+    // (bsd/kern/kern_sysctl.c: `if (error == EAGAIN) goto retry;`), so returning it here spins
+    // __sysctl at 100% in kernel space until the display leaves depth 1. Every SYSCTL_PROC
+    // handler in this file must stay clear of EAGAIN for the same reason. On success the gate
+    // is stored, eligibility is re-evaluated, and the depth-table refresh is edge-triggered
+    // only when tenBitEligible() actually changed sign.
     int tenBitGateSet(bool enable) {
         if (!enable && tenBitActive()) {
             PFBLOG("debug.phxfb_10bit=0 refused: depth 1 is active; switch the display mode first");
-            return EAGAIN;
+            return EBUSY;
         }
         const bool wasEligible = tenBitEligible();
         __atomic_store_n(&gPhx10Bit, enable ? 1 : 0, __ATOMIC_RELEASE);
@@ -4513,7 +4550,8 @@ static int phxfb_zerocopy_sysctl SYSCTL_HANDLER_ARGS
 // Item #47: debug.phxfb_10bit. The initial value is resolved at boot from the boot-arg /
 // independent NVRAM gate (see start()), but the sysctl is live: enabling re-evaluates
 // eligibility immediately and asks WindowServer to re-enumerate the depth table; disabling is
-// refused with EAGAIN while depth 1 is committed (the next setDisplayMode restores the pipe).
+// refused with EBUSY while depth 1 is committed (the next setDisplayMode restores the pipe).
+// EBUSY and never EAGAIN: XNU's sysctl_root() retries any handler that returns EAGAIN forever.
 static int phxfb_10bit_sysctl SYSCTL_HANDLER_ARGS
 {
     int value = __atomic_load_n(&gPhx10Bit, __ATOMIC_ACQUIRE);

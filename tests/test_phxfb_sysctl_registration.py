@@ -66,6 +66,9 @@ CAPTURE_BODY = re.compile(
 PUBLISH_BODY = re.compile(
     r"void\s+publishTenBitState\s*\(\s*\)\s*\{(.*?)\n    \}", re.S
 )
+NOTE_FORMAT_BODY = re.compile(
+    r"void\s+noteProgrammedSurfaceFormatLocked\s*\([^)]*\)\s*\{(.*?)\n    \}", re.S
+)
 
 
 class StartupOrderTests(unittest.TestCase):
@@ -113,6 +116,55 @@ class DcnTelemetryTests(unittest.TestCase):
         body = match.group(1)
         self.assertIn("snap.dpLinkCntl = fDcnDpLink;", body)
         self.assertIn('setProperty("PhxFB10BitDpLink"', body)
+
+    def test_flip_paths_refresh_the_cached_formats(self):
+        # Stage 5C stale-telemetry fix: a zero-copy or scaled handoff programs HUBP/CNVC
+        # directly, so both paths must feed the cached scalars (and republish only on change).
+        self.assertGreaterEqual(self.src.count("noteProgrammedSurfaceFormatLocked("), 3)
+        helper = NOTE_FORMAT_BODY.search(self.src)
+        self.assertIsNotNone(helper, "noteProgrammedSurfaceFormatLocked() body not found")
+        body = helper.group(1)
+        self.assertIn("fDcnHubpFmt = surfCfg;", body)
+        self.assertIn("fDcnCnvcFmt = cnvcFmt;", body)
+        self.assertIn("publishTenBitState();", body)
+
+
+# XNU's sysctl_root() (bsd/kern/kern_sysctl.c) treats EAGAIN as its internal retry sentinel:
+#     if (error == EAGAIN) goto retry;
+# A SYSCTL_PROC handler that returns EAGAIN therefore spins __sysctl at 100% in kernel space,
+# unkillable, until the condition clears. Stage 5C proved this with debug.phxfb_10bit=0 while
+# depth 1 was active. Every handler here must use EBUSY for a transient refusal.
+SYSCTL_FN = re.compile(
+    r"static int\s+(phxfb_[A-Za-z0-9_]+_sysctl)\s+SYSCTL_HANDLER_ARGS\s*\{(.*?)\n\}", re.S
+)
+TENBIT_GATE_SET = re.compile(
+    r"int\s+tenBitGateSet\s*\(\s*bool\s+enable\s*\)\s*\{(.*?)\n    \}", re.S
+)
+
+
+class SysctlEagainTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.src = SOURCE.read_text()
+        cls.handlers = SYSCTL_FN.findall(cls.src)
+        if len(cls.handlers) < 6:
+            raise AssertionError(f"expected several phxfb_*_sysctl handlers, found {len(cls.handlers)}")
+
+    def test_no_sysctl_handler_returns_eagain(self):
+        offenders = [name for name, body in self.handlers if "EAGAIN" in body]
+        self.assertEqual([], offenders, f"handlers returning EAGAIN would spin XNU sysctl: {offenders}")
+
+    def test_ten_bit_gate_set_does_not_return_eagain(self):
+        match = TENBIT_GATE_SET.search(self.src)
+        self.assertIsNotNone(match, "tenBitGateSet() body not found")
+        self.assertNotIn("EAGAIN", match.group(1))
+
+    def test_ten_bit_depth_active_refusal_is_ebusy(self):
+        match = TENBIT_GATE_SET.search(self.src)
+        self.assertIsNotNone(match, "tenBitGateSet() body not found")
+        body = match.group(1)
+        self.assertIn("tenBitActive()", body)
+        self.assertIn("return EBUSY;", body)
 
 
 if __name__ == "__main__":
