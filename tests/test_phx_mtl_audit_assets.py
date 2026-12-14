@@ -42,6 +42,15 @@ def main():
     check("probe refuses a dirty counter", "REFUSED - %s is %lld" in text)
     check("probe fails on an increment", "increased %lld -> %lld" in text)
     check("probe keeps --api GPU-free", "API-ONLY (no pipeline created, no GPU work)" in text)
+    check("probe zero-fills sysctl output before writing", "uint64_t raw = 0;" in text
+          and "v[i] = 0;" in text)
+    check("probe narrows 32-bit int counters", "n == sizeof(int32_t)" in text
+          and "memcpy(&v32, &raw, sizeof v32)" in text
+          and "(long long)v32" in text)
+    check("probe decodes 64-bit int counters", "n == sizeof(int64_t)" in text
+          and "memcpy(&v64, &raw, sizeof v64)" in text)
+    check("probe treats unexpected counter widths as errors", "n == sizeof(int32_t)" in text
+          and "n == sizeof(int64_t)" in text and "all = 0;" in text)
 
     check("Makefile builds phx_mtl_audit", "phx_mtl_audit.m" in makefile
           and "framework MetalPerformanceShaders" in makefile)
