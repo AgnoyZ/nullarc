@@ -28,6 +28,7 @@
 #include "nvmtl_wave_size.h"
 #include "nvmtl_sampler_state.h"
 #include "nvmtl_spirv_desc.h"
+#include "nvmtl_rt_desc.h"
 #include "nvmtl_surf_share.h"   /* selector 23, opt-in: bind/arm only, never a pixel path */
 static int g_sampler_anisotropy, g_sampler_mirror_clamp;
 static int g_scalar_layout;
@@ -192,6 +193,8 @@ static void nvmtl_vk_budget_charge(uint64_t bytes)
 static uint64_t g_vram_bytes, g_sys_bytes, g_spilled;
 static int g_budget_ext;
 static int g_rt;
+static int g_rt_desc;   /* AS descriptors active: mutable buffer band accepted by the device */
+static PFN_vkGetDescriptorSetLayoutSupport pvkGetDescriptorSetLayoutSupport;
 #define NVMTL_RT_BUFFER_USAGE (g_rt ? (VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR) : 0)
 static PFN_vkCreateAccelerationStructureKHR pvkCreateAccelerationStructureKHR;
 static PFN_vkDestroyAccelerationStructureKHR pvkDestroyAccelerationStructureKHR;
@@ -250,7 +253,7 @@ static int g_pstat;
 static PFN_vkGetPipelineExecutablePropertiesKHR p_pstat_props;
 static PFN_vkGetPipelineExecutableStatisticsKHR p_pstat_stats;
 static int g_mutable;
-static int g_mutable_layout, g_mutable_stex;
+static int g_mutable_layout, g_mutable_stex, g_mutable_buf;
 static PFN_vkCreateBufferView pvkCreateBufferView; static PFN_vkDestroyBufferView pvkDestroyBufferView;
 static void *g_dummyTexAlias, *g_dummyTexView;
 static void nvmtl_spirv_texel_mask(const void *p, size_t n, uint64_t out[4]);
@@ -1293,6 +1296,32 @@ static int nvmtl_vk_initialize(void)
         LOAD_RT(vkCmdBuildAccelerationStructuresKHR) LOAD_RT(vkGetAccelerationStructureDeviceAddressKHR) LOAD_RT(vkCmdCopyAccelerationStructureKHR)
         if (!pvkCreateAccelerationStructureKHR || !pvkGetAccelerationStructureBuildSizesKHR || !pvkCmdBuildAccelerationStructuresKHR ||
             !pvkGetAccelerationStructureDeviceAddressKHR) { nvlog("vk: ray tracing entry points missing — ray tracing OFF"); g_rt = 0; }
+    }
+    g_rt_desc = 0;
+    if (g_rt) {
+        const char *noas = getenv("NVMTL_MUT_NOAS");
+        pvkGetDescriptorSetLayoutSupport =
+            (PFN_vkGetDescriptorSetLayoutSupport)pvkGetDeviceProcAddr(g_dev, "vkGetDescriptorSetLayoutSupport");
+        if (!g_mutable) {
+            nvlog("vk: ray tracing acceleration-structure descriptors UNAVAILABLE — the mutable descriptor band is OFF");
+        } else if (!nvmtl_rt_as_descriptor_allowed(noas)) {
+            nvlog("vk: ray tracing acceleration-structure descriptors DISABLED by NVMTL_MUT_NOAS=%s", noas);
+        } else if (!pvkGetDescriptorSetLayoutSupport) {
+            nvlog("vk: ray tracing acceleration-structure descriptors UNAVAILABLE — vkGetDescriptorSetLayoutSupport missing");
+        } else {
+            /* CPU-only capability query: asks whether RADV accepts an AS inside a mutable descriptor.
+               Zero command buffers, zero queue submissions. */
+            static const VkDescriptorType asTypes[2] = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR };
+            VkMutableDescriptorTypeListEXT asList = { 2, asTypes };
+            VkMutableDescriptorTypeCreateInfoEXT asMci = { VK_STRUCTURE_TYPE_MUTABLE_DESCRIPTOR_TYPE_CREATE_INFO_EXT, NULL, 1, &asList };
+            VkDescriptorSetLayoutBinding asBinding = { 0, VK_DESCRIPTOR_TYPE_MUTABLE_EXT, 1, VK_SHADER_STAGE_ALL, NULL };
+            VkDescriptorSetLayoutCreateInfo asLci = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, &asMci, 0, 1, &asBinding };
+            VkDescriptorSetLayoutSupport asSup = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_SUPPORT };
+            pvkGetDescriptorSetLayoutSupport(g_dev, &asLci, &asSup);
+            g_rt_desc = asSup.supported == VK_TRUE;
+            nvlog("vk: ray tracing acceleration-structure descriptor band %s (MUTABLE_EXT {STORAGE_BUFFER, ACCELERATION_STRUCTURE_KHR} supported=%d)",
+                  g_rt_desc ? "ACTIVE" : "REFUSED — ray tracing API will fail closed", asSup.supported == VK_TRUE ? 1 : 0);
+        }
     }
     nvlog("vk: ray tracing %s", g_rt ? "AVAILABLE (acceleration structures + ray queries)" : "ABSENT");
     if (g_host_import) {
@@ -2495,8 +2524,6 @@ static int nvmtl_spirv_bmask_x(const void *p, size_t n, uint64_t out[4], int ski
 {
     return nvmtl_spirv_bmask_x_impl(p, n, out, skip_fetch);
 }
-enum { NVMTL_SLOT_NONE = 0, NVMTL_SLOT_BUF, NVMTL_SLOT_TEX, NVMTL_SLOT_SAMP, NVMTL_SLOT_TEXBUF  };
-typedef struct { uint8_t kind; void *h; size_t off; size_t size; uint64_t address; } nvmtl_slot;
 #define NVMTL_EMB_KEYMAX 480
 static int nvmtl_dirty_only_on(void)
 {
@@ -2704,20 +2731,23 @@ static int nvmtl_desc_pool_open(void)
     // draw, Finder included (10-26, the Mac out of memory). The first pool takes 256 sets and each next one twice the
     // last, up to 4096; allocation tries every open pool before opening another.
     const uint32_t sets = g_ndescPools < 4 ? 256u << g_ndescPools : NVMTL_MAX_SETS;
-    VkDescriptorPoolSize sizes[5] = {
+    VkDescriptorPoolSize sizes[6] = {
         { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, sets },
-        { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, (NVMTL_NBUF + 1) * sets },
+        { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, NVMTL_NBUF * sets },
         { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  NVMTL_NTEX  * sets },
         { VK_DESCRIPTOR_TYPE_SAMPLER,        NVMTL_NSAMP * sets },
-        { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,  NVMTL_NSTEX * sets } };
+        { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,  NVMTL_NSTEX * sets },
+        { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, sets } };   /* address table at binding 640 */
     VkDescriptorPoolCreateInfo pci = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, NULL,
-        VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT, sets, 5, sizes };
+        VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT, sets, 6, sizes };
     static const VkDescriptorType mut4[4] = { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
                                               VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER };
-    VkMutableDescriptorTypeListEXT plists[5] = { { 0, NULL }, { 0, NULL }, { 4, mut4 }, { 0, NULL }, { 4, mut4 } };
-    VkMutableDescriptorTypeCreateInfoEXT pmi = { VK_STRUCTURE_TYPE_MUTABLE_DESCRIPTOR_TYPE_CREATE_INFO_EXT, NULL, 5, plists };
+    static const VkDescriptorType bufTypes[2] = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR };
+    VkMutableDescriptorTypeListEXT plists[6] = { { 0, NULL }, { 0, NULL }, { 4, mut4 }, { 0, NULL }, { 4, mut4 }, { 0, NULL } };
+    VkMutableDescriptorTypeCreateInfoEXT pmi = { VK_STRUCTURE_TYPE_MUTABLE_DESCRIPTOR_TYPE_CREATE_INFO_EXT, NULL, 6, plists };
     if (g_mutable_layout) { sizes[2].type = VK_DESCRIPTOR_TYPE_MUTABLE_EXT; pci.pNext = &pmi; }
     if (g_mutable_stex) sizes[4].type = VK_DESCRIPTOR_TYPE_MUTABLE_EXT; else plists[4] = (VkMutableDescriptorTypeListEXT){ 0, NULL };
+    if (g_mutable_buf) { sizes[1].type = VK_DESCRIPTOR_TYPE_MUTABLE_EXT; plists[1] = (VkMutableDescriptorTypeListEXT){ 2, bufTypes }; }
     VKCK(pvkCreateDescriptorPool(g_dev, &pci, NULL, &g_descPools[g_ndescPools]), "vkCreateDescriptorPool");
     g_ndescPools++;
     if (g_ndescPools > 1)
@@ -2747,14 +2777,17 @@ static int ensure_descriptors_locked(void)
     VkDescriptorSetLayoutCreateInfo lci = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, NULL, 0, NVMTL_NBIND, b };
     static const VkDescriptorType texTypes[2] = { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER };
     static const VkDescriptorType stexTypes[2] = { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER };
+    static const VkDescriptorType bufTypes[2] = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR };
     static VkMutableDescriptorTypeListEXT mlists[NVMTL_NBIND];
     VkMutableDescriptorTypeCreateInfoEXT mci = { VK_STRUCTURE_TYPE_MUTABLE_DESCRIPTOR_TYPE_CREATE_INFO_EXT, NULL, NVMTL_NBIND, mlists };
     g_mutable_layout = g_mutable;
     g_mutable_stex = g_mutable_layout && !getenv("NVMTL_MUT_NOSTEX");
+    g_mutable_buf = g_mutable_layout && g_rt_desc;
     if (g_mutable_layout) {
         for (uint32_t i = 0; i < NVMTL_NBIND; i++) {
             mlists[i] = (VkMutableDescriptorTypeListEXT){ 0, NULL };
             if (b[i].descriptorType == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE) { b[i].descriptorType = VK_DESCRIPTOR_TYPE_MUTABLE_EXT; mlists[i] = (VkMutableDescriptorTypeListEXT){ 2, texTypes }; }
+            else if (g_mutable_buf && b[i].binding < NVMTL_NBUF) { b[i].descriptorType = VK_DESCRIPTOR_TYPE_MUTABLE_EXT; mlists[i] = (VkMutableDescriptorTypeListEXT){ 2, bufTypes }; }
             else if (g_mutable_stex && b[i].descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) { b[i].descriptorType = VK_DESCRIPTOR_TYPE_MUTABLE_EXT; mlists[i] = (VkMutableDescriptorTypeListEXT){ 2, stexTypes }; }
         }
         lci.pNext = &mci;
@@ -2944,22 +2977,18 @@ int nvmtl_vk_bind_buffer_offset(nvk_cmdbuf *c, uint32_t set, uint32_t index, siz
 
 static int nvmtl_bind_slot(nvk_cmdbuf *c, uint32_t set, uint32_t binding, uint8_t kind, void *h, size_t off)
 {
+    if (!c) return -1;
     /* binding < NVMTL_NBIND (321) and NVMTL_BIND_WORDS == ceil(321/64) == 6,
-     * so (binding >> 6) <= 5: the chg word index below is always in bounds. */
-    if (set > 1 || binding >= NVMTL_NBIND || (binding >> 6) >= NVMTL_BIND_WORDS) return -1;
+     * so (binding >> 6) <= 5: the chg word index is always in bounds. The
+     * slot update (mutual exclusion between buffers and acceleration
+     * structures, dirty/chg masks) lives in nvmtl_rt_desc.h so the offline
+     * test exercises the production logic. */
     if (!c->table) {
         c->table = calloc(1, sizeof(nvmtl_bindtable));
         if (!c->table) { nvlog("vk: out of memory for the binding table"); return -1; }
     }
     nvmtl_bindtable *t = (nvmtl_bindtable *)c->table;
-    nvmtl_slot *sl = &t->s[set][binding];
-    if (sl->kind != kind || sl->h != h || sl->off != off) {
-        t->dirty[set] = 1;
-        t->chg[set][binding >> 6] |= 1ull << (binding & 63);
-        if (kind != NVMTL_SLOT_BUF || sl->kind != NVMTL_SLOT_BUF) t->texgen[set]++;
-    }
-    sl->kind = kind; sl->h = h; sl->off = off;
-    return 0;
+    return nvmtl_rt_slot_bind(t->s, t->dirty, t->chg, t->texgen, set, binding, kind, h, off);
 }
 
 int nvmtl_vk_emb_same(nvk_cmdbuf *c, uint32_t set, const void *fn, const uint64_t *key, uint32_t n)
@@ -3298,6 +3327,8 @@ static VkDescriptorSet nvmtl_snapshot_set_md(nvk_cmdbuf *c, uint32_t which, uint
     VkDescriptorBufferInfo bi[NVMTL_NBIND];
     VkDescriptorImageInfo  ii[NVMTL_NBIND];
     VkBufferView tv[NVMTL_NBIND];
+    VkAccelerationStructureKHR ash[NVMTL_NBUF];
+    VkWriteDescriptorSetAccelerationStructureKHR asinfo[NVMTL_NBUF];
     VkDescriptorBufferInfo addressInfo;
     if (!g_mutable) tb = NULL;
     uint32_t dyn = 0; void *tab = NULL;
@@ -3325,6 +3356,17 @@ static VkDescriptorSet nvmtl_snapshot_set_md(nvk_cmdbuf *c, uint32_t which, uint
             } else {
                 if (sl && sl->kind == NVMTL_SLOT_BUF) { static int said; if (!said++) nvlog("vk: buffer slot %u is bound at offset %zu, not a multiple of %d — reachable only through the address table", i, sl->off, NVMTL_SSBO_ALIGN); }
                 pb = &dummyB;
+            }
+            if (i < NVMTL_NBUF && ty == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER && g_mutable_buf) {
+                const VkAccelerationStructureKHR *ah = NULL;
+                if (sl && sl->kind == NVMTL_SLOT_AS && sl->h) {
+                    ash[i] = (VkAccelerationStructureKHR)sl->h;
+                    ah = &ash[i];
+                }
+                nvmtl_rt_build_buffer_write(&w[nw], &asinfo[i], set, NVMTL_BINDING_NUMBER(i),
+                                            sl ? sl->kind : NVMTL_SLOT_NONE, ah, pb, 1);
+                nw++;
+                continue;
             }
         } else if (ty == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE) {
             const uint32_t k = i - NVMTL_NBUF; const int wantT = tb && ((tb[k >> 6] >> (k & 63)) & 1);
@@ -3450,6 +3492,18 @@ int nvmtl_vk_bind_buffer(nvk_cmdbuf *c, uint32_t set, uint32_t index, nvk_buffer
               if (sl->size != b->size || sl->address != a) t->dirty[set] = 1;
               sl->size = b->size; sl->address = a; }
     return r;
+}
+static int nvmtl_vk_bind_as(nvk_cmdbuf *c, uint32_t set, uint32_t index, const nvk_accel *as)
+{
+    if (!c) return -1;
+    if (index >= NVMTL_NBUF) { nvlog("bind acceleration structure: index %u is outside [0,%d)", index, NVMTL_NBUF); return -1; }
+    if (nvmtl_vk_init() || !g_rt_desc) {
+        nvlog("bind acceleration structure: ray-tracing acceleration-structure descriptor band is not active");
+        return -1;
+    }
+    if (!as) return nvmtl_bind_slot(c, set, index, NVMTL_SLOT_NONE, NULL, 0);
+    if (!as->as) { nvlog("bind acceleration structure: slot %u has no VkAccelerationStructureKHR (not built?)", index); return -1; }
+    return nvmtl_bind_slot(c, set, index, NVMTL_SLOT_AS, as->as, 0);
 }
 int nvmtl_vk_trace_buffers(nvk_cmdbuf *c, char *out, size_t cap)
 {
@@ -7545,6 +7599,11 @@ void nvmtl_vk_cmd_barrier_c2c(nvk_cmdbuf *c)
 }
 
 int nvmtl_vk_rt_available(void) { return nvmtl_vk_init() ? 0 : g_rt; }
+static int nvmtl_vk_rt_descriptor_ready(void) { return nvmtl_vk_init() ? 0 : g_rt_desc; }
+static int nvmtl_vk_supports_raytracing(void)
+{
+    return nvmtl_rt_supports_raytracing(nvmtl_vk_rt_available(), nvmtl_vk_rt_descriptor_ready());
+}
 
 static uint32_t nvmtl_fill_geometries(const nvmtl_geom *g, uint32_t n, uint64_t instances_addr, uint32_t instance_count, int instance,
                                       VkAccelerationStructureGeometryKHR *out, uint32_t *counts)

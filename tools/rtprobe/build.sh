@@ -35,4 +35,12 @@ EOF
 xcrun clang -std=c11 -O1 -g -Wall -Wextra -Werror -I"$VK_INC" -I. \
     rtprobe.c "$VK_LIB" -Wl,-rpath,/Library/GPUBundles/nvmtl -lm -o "$OUT"
 rm -f rayquery.spv
+
+# The Metal end-to-end probe needs only the macOS SDK (Metal + Foundation);
+# it does not use the Vulkan loader. It is refused at run time unless the
+# Wave32 interlock is set (see the file header).
+xcrun clang -O1 -g -fobjc-arc -Wall -Wextra -Werror -I. \
+    mtl_rt_probe.m -framework Foundation -framework Metal -o mtl_rt_probe
+
 echo "built $(pwd)/$OUT"
+echo "built $(pwd)/mtl_rt_probe"

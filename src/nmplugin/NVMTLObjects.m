@@ -2354,7 +2354,23 @@ NSDictionary *nvmtl_index_argument_fields(NSArray *fields) {
     if (at + 8 > _dst->_b.size) { nvlog("argument encoder: field at %lu is past the argument buffer (%zu bytes)", (unsigned long)at, _dst->_b.size); return; }
     memcpy((uint8_t *)nvmtl_buf_cpu(_dst) + at, &addr, 8);
 }
-- (void)setAccelerationStructure:(id<MTLAccelerationStructure>)as atIndex:(NSUInteger)index { [self setBuffer:(id<MTLBuffer>)as offset:0 atIndex:index]; }
+- (void)setAccelerationStructure:(id<MTLAccelerationStructure>)as atIndex:(NSUInteger)index {
+    NVMTLAccelerationStructure *a = [(id)as isKindOfClass:[NVMTLAccelerationStructure class]] ? (NVMTLAccelerationStructure *)as : nil;
+    if (!a) { if (!as) return; [self setBuffer:(id<MTLBuffer>)as offset:0 atIndex:index]; return; }
+    if (!_dst || !nvmtl_buf_cpu(_dst)) { nvlog("argument encoder: no argument buffer set (or it is not host-visible)"); return; }
+    NSDictionary *f = [self nvmtlFieldAt:index];
+    if (!f) { nvlog("argument encoder: this function has no [[id(%lu)]] field — REFUSED", (unsigned long)index); return; }
+    /* An acceleration structure's field is its AS device address (what gpuResourceID reports),
+       not the backing VkBuffer address the generic buffer path would write. */
+    uint64_t addr = a->_as.addr ? a->_as.addr : nvmtl_vk_buffer_address(&a->_b);
+    const NSUInteger fieldOffset = [f[@"field_offset"] unsignedLongValue];
+    const size_t size = _dst->_b.size;
+    if (_dstOffset > size || fieldOffset > size - _dstOffset || 8 > size - _dstOffset - fieldOffset) {
+        nvlog("argument encoder: acceleration structure field offset %lu+%lu does not fit %zu bytes — REFUSED", (unsigned long)_dstOffset, (unsigned long)fieldOffset, size); return;
+    }
+    NSUInteger at = _dstOffset + fieldOffset;
+    memcpy((uint8_t *)nvmtl_buf_cpu(_dst) + at, &addr, 8);
+}
 - (void)setBuffers:(const id<MTLBuffer> __unsafe_unretained [])bs offsets:(const NSUInteger *)offs withRange:(NSRange)r {
     for (NSUInteger k = 0; k < r.length; k++) [self setBuffer:bs[k] offset:offs ? offs[k] : 0 atIndex:r.location + k];
 }
@@ -3152,12 +3168,34 @@ static BOOL nvmtl_pixel_sampler_update(NSMutableDictionary *states, NSString *in
     nvtrace_floats("VB", (unsigned long)i, (unsigned long)off, nb->_b.map, 24);
     if (nvmtl_vk_bind_buffer(&_cb->_c, NVMTL_SET_VERTEX, (uint32_t)i, &nb->_b, off)) nvlog("setVertexBuffer: bind FAILED");
 }
-- (void)setVertexAccelerationStructure:(id<MTLAccelerationStructure>)as atBufferIndex:(NSUInteger)i { [self setVertexBuffer:(id<MTLBuffer>)as offset:0 atIndex:i];
+- (void)setVertexAccelerationStructure:(id<MTLAccelerationStructure>)as atBufferIndex:(NSUInteger)i {
+    if (!_cb) return;
     NVMTLAccelerationStructure *a = (NVMTLAccelerationStructure *)as;
-    if (a && [(id)a isKindOfClass:[NVMTLAccelerationStructure class]] && a->_uid.buf && _cb) nvmtl_vk_bind_buffer(&_cb->_c, NVMTL_SET_VERTEX, 31, &a->_uid, 0); }
-- (void)setFragmentAccelerationStructure:(id<MTLAccelerationStructure>)as atBufferIndex:(NSUInteger)i { [self setFragmentBuffer:(id<MTLBuffer>)as offset:0 atIndex:i];
+    if (!a) {
+        nvmtl_vk_bind_as(&_cb->_c, NVMTL_SET_VERTEX, (uint32_t)i, NULL);
+        if (i < NVMTL_NBUFAT) { _vbufAt[i] = nil; _vbufOff[i] = 0; }
+        return;
+    }
+    if (![(id)a isKindOfClass:[NVMTLAccelerationStructure class]]) { nvlog("setVertexAccelerationStructure: buffer index %lu is not an acceleration structure", (unsigned long)i); return; }
+    nvmtl_retain_resource(_cb, a);
+    if (i < NVMTL_NBUFAT) { _vbufAt[i] = a; _vbufOff[i] = 0; }
+    if (nvmtl_vk_bind_as(&_cb->_c, NVMTL_SET_VERTEX, (uint32_t)i, &a->_as)) nvlog("setVertexAccelerationStructure: bind FAILED");
+    if (a->_uid.buf) nvmtl_vk_bind_buffer(&_cb->_c, NVMTL_SET_VERTEX, 31, &a->_uid, 0);
+}
+- (void)setFragmentAccelerationStructure:(id<MTLAccelerationStructure>)as atBufferIndex:(NSUInteger)i {
+    if (!_cb) return;
     NVMTLAccelerationStructure *a = (NVMTLAccelerationStructure *)as;
-    if (a && [(id)a isKindOfClass:[NVMTLAccelerationStructure class]] && a->_uid.buf && _cb) nvmtl_vk_bind_buffer(&_cb->_c, NVMTL_SET_FRAGMENT, 31, &a->_uid, 0); }
+    if (!a) {
+        nvmtl_vk_bind_as(&_cb->_c, NVMTL_SET_FRAGMENT, (uint32_t)i, NULL);
+        if (i < NVMTL_NBUFAT) { _fbufAt[i] = nil; _fbufOff[i] = 0; }
+        return;
+    }
+    if (![(id)a isKindOfClass:[NVMTLAccelerationStructure class]]) { nvlog("setFragmentAccelerationStructure: buffer index %lu is not an acceleration structure", (unsigned long)i); return; }
+    nvmtl_retain_resource(_cb, a);
+    if (i < NVMTL_NBUFAT) { _fbufAt[i] = a; _fbufOff[i] = 0; }
+    if (nvmtl_vk_bind_as(&_cb->_c, NVMTL_SET_FRAGMENT, (uint32_t)i, &a->_as)) nvlog("setFragmentAccelerationStructure: bind FAILED");
+    if (a->_uid.buf) nvmtl_vk_bind_buffer(&_cb->_c, NVMTL_SET_FRAGMENT, 31, &a->_uid, 0);
+}
 - (void)setFragmentBuffer:(id<MTLBuffer>)b offset:(NSUInteger)off atIndex:(NSUInteger)i {
     NVMTLBuffer *nb = (NVMTLBuffer *)b;
     if (!nb) { nvlog("setFragmentBuffer: nil at index %lu", (unsigned long)i); return; }
@@ -4547,10 +4585,19 @@ static int nvmtl_zprobe_on(void);
     }
 }
 - (void)setAccelerationStructure:(id<MTLAccelerationStructure>)as atBufferIndex:(NSUInteger)i {
-    [self setBuffer:(id<MTLBuffer>)as offset:0 atIndex:i];
+    if (!_cb) return;
     NVMTLAccelerationStructure *a = (NVMTLAccelerationStructure *)as;
-    if (a && [(id)a isKindOfClass:[NVMTLAccelerationStructure class]] && a->_uid.buf && _cb)
-        nvmtl_vk_bind_buffer(&_cb->_c, NVMTL_SET_VERTEX, 31, &a->_uid, 0);
+    if (!a) {
+        nvmtl_vk_bind_as(&_cb->_c, NVMTL_SET_VERTEX, (uint32_t)i, NULL);
+        if (_bufAt) [_bufAt removeObjectForKey:@(i)];
+        return;
+    }
+    if (![(id)a isKindOfClass:[NVMTLAccelerationStructure class]]) { nvlog("compute setAccelerationStructure: buffer index %lu is not an acceleration structure", (unsigned long)i); return; }
+    nvmtl_retain_resource(_cb, a);
+    if (!_bufAt) _bufAt = [NSMutableDictionary new];
+    _bufAt[@(i)] = @[a, @0];
+    if (nvmtl_vk_bind_as(&_cb->_c, NVMTL_SET_VERTEX, (uint32_t)i, &a->_as)) nvlog("compute setAccelerationStructure: bind FAILED");
+    if (a->_uid.buf) nvmtl_vk_bind_buffer(&_cb->_c, NVMTL_SET_VERTEX, 31, &a->_uid, 0);
 }
 - (void)setBytes:(const void *)bytes length:(NSUInteger)len atIndex:(NSUInteger)i {
     if (i == 23 && len <= sizeof _nvcKP && bytes) { memcpy(_nvcKP, bytes, len); _nvcKPLen = (uint32_t)len; }

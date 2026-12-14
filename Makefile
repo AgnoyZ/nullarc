@@ -712,6 +712,18 @@ $(TEST_BIN_DIR)/test_nmplugin_desc_array: tests/test_nmplugin_desc_array.c src/n
 test-nmplugin-desc-array: $(TEST_BIN_DIR)/test_nmplugin_desc_array
 	./$(TEST_BIN_DIR)/test_nmplugin_desc_array
 
+# CPU-only acceleration-structure descriptor binding and fail-closed capability
+# contract (Item #70 Stage 1B). No Vulkan instance, device or GPU work.
+$(TEST_BIN_DIR)/test_nmplugin_rt_descriptors: tests/test_nmplugin_rt_descriptors.c \
+        src/nmplugin/nvmtl_rt_desc.h src/nmplugin/nvmtl_spirv_desc.h Makefile | $(TEST_BIN_DIR)
+	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -DVK_NO_PROTOTYPES \
+		-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer \
+		-I"$(RTPROBE_VULKAN_INCLUDE)" -Isrc/nmplugin tests/test_nmplugin_rt_descriptors.c -o $@
+
+.PHONY: test-nmplugin-rt-descriptors
+test-nmplugin-rt-descriptors: $(TEST_BIN_DIR)/test_nmplugin_rt_descriptors
+	./$(TEST_BIN_DIR)/test_nmplugin_rt_descriptors
+
 test-nmplugin-surface-key:
 	python3 tests/test_nmplugin_surface_key.py
 
@@ -739,6 +751,18 @@ test-rtprobe-analytic: $(TEST_BIN_DIR)/test_rtprobe_analytic
 
 test-rtprobe-assets:
 	python3 -B tests/test_rtprobe_assets.py
+
+# Metal end-to-end ray-tracing probe (tools/rtprobe/mtl_rt_probe.m). This target
+# only compiles it against the macOS SDK; the live run is a separate, Wave32-
+# interlocked step (`make mtl-rtprobe` plus the documented environment).
+$(TEST_BIN_DIR)/mtl_rt_probe: tools/rtprobe/mtl_rt_probe.m tools/rtprobe/rtprobe_analytic.h Makefile | $(TEST_BIN_DIR)
+	xcrun clang -O1 -g -fobjc-arc -Wall -Wextra -Werror -Itools/rtprobe \
+		tools/rtprobe/mtl_rt_probe.m -framework Foundation -framework Metal -o $@
+
+.PHONY: mtl-rtprobe test-mtl-rtprobe-assets
+mtl-rtprobe: $(TEST_BIN_DIR)/mtl_rt_probe
+test-mtl-rtprobe-assets:
+	python3 -B tests/test_mtl_rtprobe_assets.py
 
 RTPROBE_VULKAN_INCLUDE ?= $(HOME)/gpu/Vulkan-Headers/include
 RTPROBE_VULKAN_LIB ?= /Library/GPUBundles/nvmtl/libvulkan.1.4.362.dylib
@@ -1147,6 +1171,21 @@ test-ai:
 .PHONY: audit-ai
 audit-ai:
 	tools/ai/nullarc-ai.sh audit
+
+# Bounded, Wave32-interlocked Metal/MPS sanity probe (tools/ai/phx_mtl_audit.m).
+# Compiling needs only the macOS SDK; --wave/--mps refuse to dispatch unless the
+# Wave32 interlock and clean Phx counters are present.
+PHX_MTL_AUDIT_OUT ?= build/ai/phx_mtl_audit
+$(PHX_MTL_AUDIT_OUT): tools/ai/phx_mtl_audit.m Makefile
+	mkdir -p $(dir $@)
+	xcrun clang -O1 -g -fobjc-arc -Wall -Wextra -Werror \
+		tools/ai/phx_mtl_audit.m -framework Foundation -framework Metal \
+		-framework MetalPerformanceShaders -o $@
+
+.PHONY: phx-mtl-audit test-phx-mtl-audit-assets
+phx-mtl-audit: $(PHX_MTL_AUDIT_OUT)
+test-phx-mtl-audit-assets:
+	python3 -B tests/test_phx_mtl_audit_assets.py
 
 # ---- VCN 4.0.2 VideoToolbox hardware decode + encode plugin (libphxvcnvt.dylib) ----
 VCN_SAN = -fsanitize=address,undefined -fno-sanitize-recover=all
