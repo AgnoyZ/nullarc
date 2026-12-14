@@ -428,8 +428,17 @@ int DecodeSession::waitSeq(uint32_t seq) {
         if (rc < 0)
             return rc;
         const uint64_t elapsed = transport_.nowMs() - start;
-        if (elapsed >= waitTimeoutMs_)
+        if (elapsed >= waitTimeoutMs_) {
+            // The userspace budget is spent. Give the kernel exactly one bounded wait so its own
+            // timeout path (logTimeoutDiag + one bounded recovery) runs instead of a silent give-up;
+            // never resubmit the IB.
+            const int last = transport_.waitBounded(seq, waitTimeoutMs_);
+            if (last == 1)
+                return 0;
+            if (last < 0)
+                return last;
             return -ETIMEDOUT;
+        }
         transport_.sleepMs(1);
     }
 }

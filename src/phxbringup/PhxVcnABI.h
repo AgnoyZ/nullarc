@@ -202,4 +202,29 @@ static_assert(sizeof(struct phxn_vcn_bulk_io) == 40, "phxn_vcn_bulk_io is 40 B")
 
 /* VCN_CTX_RELEASE scalar status values mirror phx::Status (0 Ok, ...); the IOReturn maps it in one place. */
 
+/* Codec four-character codes and wait states shared with userspace transports. */
+#define PHXN_VCN_CODEC_AVC1   0x61766331u  /* 'avc1' */
+#define PHXN_VCN_CODEC_HVC1   0x68766331u  /* 'hvc1' */
+#define PHXN_VCN_WAIT_RETIRED 0u
+#define PHXN_VCN_WAIT_PENDING 1u
+#define PHXN_VCN_WAIT_FAULTED 2u
+
+struct phxn_vcn_stage_fw_in {
+    uint32_t abi;           /* PHXN_VCN_ABI */
+    uint32_t fw_type;       /* 13 = VCN, 49 = VCN0 RAM (DPG) */
+    uint32_t offset;        /* byte offset into the kernel fw staging buffer */
+    uint32_t size;          /* bytes; 0 = query the staging capacity */
+    uint32_t flags;         /* 0 */
+    uint32_t reserved[3];
+    uint64_t data_va;       /* root-owned source VA, or 0 when using struct-in bytes */
+};
+struct phxn_vcn_stage_fw_out {
+    uint32_t status;
+    uint32_t staged_bytes;
+    uint64_t fw_addr;       /* PSP-returned firmware address, 0 when not submitted */
+    uint64_t reserved;
+};
+static_assert(sizeof(struct phxn_vcn_stage_fw_in) == 40, "phxn_vcn_stage_fw_in is 40 B");
+static_assert(sizeof(struct phxn_vcn_stage_fw_out) == 24, "phxn_vcn_stage_fw_out is 24 B");
+
 #endif /* PHX_VCN_ABI_H */

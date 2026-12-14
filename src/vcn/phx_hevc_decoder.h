@@ -40,6 +40,12 @@ public:
     explicit HevcDecoder(Transport &transport);
     ~HevcDecoder();
 
+    // Queues the PTS of the next access unit, in decode order: each picture that starts consumes
+    // one value (kNoPts when the queue is empty). Frames delivered in display order carry the PTS
+    // of the picture they were decoded from, so B-frame reordering preserves it exactly.
+    void queuePts(int64_t pts);
+    size_t pendingPts() const { return pendingPts_.size(); }
+
     // Feeds one complete HEVC NAL unit (starting with the 2-byte NAL header, no start code).
     int feedNal(const uint8_t *nal, size_t size);
 
@@ -122,6 +128,8 @@ private:
     std::vector<uint8_t> pendingAuBytes_;
     std::vector<DecodedFrame> reorderQueue_;
     std::deque<DecodedFrame> readyFrames_;
+    std::deque<int64_t> pendingPts_;
+    int64_t currentPicturePts_ = kNoPts;
 };
 
 } // namespace phx_vcn

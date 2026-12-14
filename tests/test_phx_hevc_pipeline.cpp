@@ -449,27 +449,44 @@ void testMain8BitAnnexBMultiGopAndRingWrap() {
     cfg.streamHandle = 0x55;
 
     std::vector<int32_t> displayPocs;
+    std::vector<int64_t> displayPts;
     HevcDecoder dec(transport, cfg, [&](const DecodedFrame &f) {
         assert(f.crop.width == 1920 && f.crop.height == 1080);
         assert(f.surface.lumaPitch == 2048);
         assert(f.surface.alignedHeight == 1088);
         assert(f.surface.chromaAlignedHeight == 544);
         displayPocs.push_back(f.poc);
+        displayPts.push_back(f.pts);
     });
 
     const auto stream = buildMultiGopStream(false, false);
+    const int64_t ptsBase = 9000;
+    for (uint32_t i = 0; i < 27; i++)
+        dec.queuePts(ptsBase + static_cast<int64_t>(i));
+    assert(dec.pendingPts() == 27);
+
     assert(dec.feedAnnexB(stream.data(), stream.size()) == 0);
     assert(dec.flush() == 0);
     assert(dec.picturesDecoded() == 27);
     assert(dec.framesOutput() == 27);
     assert(dec.outputFormat() == HevcOutputFormat::Nv12);
     assert(dec.dpbAlignment() == 32);
+    assert(dec.pendingPts() == 0);
 
     // Each GOP must output POCs 0..8 strictly in display order.
     assert(displayPocs.size() == 27);
     for (int gop = 0; gop < 3; gop++) {
         for (int k = 0; k < 9; k++)
             assert(displayPocs[gop * 9 + k] == k);
+    }
+
+    // PTS follows decode order 0..8, delivered in display order 0,2,1,4,3,6,5,8,7 per GOP.
+    assert(displayPts.size() == 27);
+    for (int gop = 0; gop < 3; gop++) {
+        const uint32_t base = static_cast<uint32_t>(gop) * 9u;
+        const uint32_t order[9] = {0, 2, 1, 4, 3, 6, 5, 8, 7};
+        for (uint32_t k = 0; k < 9; k++)
+            assert(displayPts[base + k] == ptsBase + static_cast<int64_t>(base + order[k]));
     }
 
     // 1 Create + 27 Decodes = 28 ring submissions (multiple wraps on 256-dw ring).

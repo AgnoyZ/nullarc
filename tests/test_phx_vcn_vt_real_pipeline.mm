@@ -1,0 +1,899 @@
+//
+//  test_phx_vcn_vt_real_pipeline.mm — end-to-end real-mode pipeline, offline.
+//
+//  Real macOS VideoToolbox -> libphxvcnvt decoder object -> phx_vcn::vt::Session ->
+//  CvPixelBufferBackend (real) -> H264Decoder -> PhxBringupVcnTransport -> fake kernel.
+//
+//  The fake kernel speaks the wire selectors (VCN_CTX, BOCREATE, GEMVA, VCN_SUBMIT, VCN_WAIT, the
+//  selector-126 arena I/O and the selector-127 bulk BO<->arena copy) and paints a known byte into
+//  every live surface on submit, standing in for the GPU's decoded output.
+//  The test asserts VideoToolbox selected the hardware decoder, delivered NV12 pixels of exactly
+//  that value, and carried the sample's PTS through decode-order reordering.
+//
+//  Built source-linked (not via dlopen) so it can call the non-exported
+//  PhxVcnVtSetTestRealOpener; the decoder object and registration code are the real ones.
+//
+#include <CoreFoundation/CoreFoundation.h>
+#include <CoreMedia/CoreMedia.h>
+#include <CoreVideo/CoreVideo.h>
+#include <VideoToolbox/VideoToolbox.h>
+
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#include <algorithm>
+#include <chrono>
+#include <memory>
+#include <mutex>
+#include <vector>
+
+#include "nmplugin/phxvcnvt.h"
+#include "phx_vcn_fake_kernel.h"
+#include "vcn/phx_vcn_coherent_arena.h"
+#include "vcn/phx_vcn_userclient_transport.h"
+#include "vcn/phx_vcn_vt_backend.h"
+
+using namespace phx_vcn;
+using namespace phx_vcn_fake;
+namespace vt = phx_vcn::vt;
+
+namespace {
+
+constexpr uint8_t kPaint = 0x5A;
+
+// ---- minimal H.264 bitstream writer (synthetic High-profile stream) ----
+struct BitWriter {
+    std::vector<uint8_t> bytes;
+    uint8_t cur = 0;
+    uint32_t bits = 0;
+
+    void bit(uint32_t v) {
+        cur = static_cast<uint8_t>((cur << 1) | (v & 1u));
+        if (++bits == 8) {
+            bytes.push_back(cur);
+            cur = 0;
+            bits = 0;
+        }
+    }
+    void u(uint32_t v, uint32_t n) {
+        for (uint32_t i = n; i-- > 0;)
+            bit((v >> i) & 1u);
+    }
+    void ue(uint32_t v) {
+        const uint32_t code = v + 1;
+        uint32_t len = 0;
+        for (uint32_t tmp = code; tmp > 1; tmp >>= 1)
+            len++;
+        for (uint32_t i = 0; i < len; i++)
+            bit(0);
+        u(code, len + 1);
+    }
+    void se(int32_t v) {
+        const uint32_t mapped = v <= 0 ? static_cast<uint32_t>(-2 * v) : static_cast<uint32_t>(2 * v - 1);
+        ue(mapped);
+    }
+    void trailingBits() {
+        bit(1);
+        while (bits != 0)
+            bit(0);
+    }
+    std::vector<uint8_t> ebsp() const {
+        std::vector<uint8_t> out;
+        uint32_t zeros = 0;
+        for (uint8_t b : bytes) {
+            if (zeros == 2 && b <= 3) {
+                out.push_back(0x03);
+                zeros = 0;
+            }
+            out.push_back(b);
+            zeros = (b == 0) ? (zeros + 1) : 0;
+        }
+        return out;
+    }
+};
+
+std::vector<uint8_t> makeNal(uint8_t refIdc, uint8_t type, const std::vector<uint8_t> &payload) {
+    std::vector<uint8_t> out;
+    out.reserve(1 + payload.size());
+    out.push_back(static_cast<uint8_t>(((refIdc & 3u) << 5) | (type & 0x1fu)));
+    out.insert(out.end(), payload.begin(), payload.end());
+    return out;
+}
+
+std::vector<uint8_t> makeSpsNal(uint32_t widthMbs, uint32_t heightMbs, uint32_t maxNumRef) {
+    BitWriter w;
+    w.u(100, 8);  // High
+    w.u(0, 8);
+    w.u(41, 8);
+    w.ue(0);
+    w.ue(1);
+    w.ue(0);
+    w.ue(0);
+    w.bit(0);
+    w.bit(0);
+    w.ue(2);  // log2_max_frame_num_minus4 -> 6 bits
+    w.ue(0);
+    w.ue(4);  // log2_max_pic_order_cnt_lsb_minus4 -> 8 bits
+    w.ue(maxNumRef);
+    w.bit(0);
+    w.ue(widthMbs - 1);
+    w.ue(heightMbs - 1);
+    w.bit(1);  // frame_mbs_only_flag
+    w.bit(1);  // direct_8x8_inference_flag
+    w.bit(0);  // no cropping
+    w.bit(0);  // no VUI
+    w.trailingBits();
+    return makeNal(3, 7, w.ebsp());
+}
+
+std::vector<uint8_t> makePpsNal() {
+    BitWriter w;
+    w.ue(0);
+    w.ue(0);
+    w.bit(1);  // CABAC
+    w.bit(0);
+    w.ue(0);
+    w.ue(1);
+    w.ue(0);
+    w.bit(0);
+    w.u(0, 2);
+    w.se(0);
+    w.se(0);
+    w.se(0);
+    w.bit(1);
+    w.bit(0);
+    w.bit(0);
+    w.trailingBits();
+    return makeNal(3, 8, w.ebsp());
+}
+
+std::vector<uint8_t> makeIdrSlice(uint8_t payloadTag) {
+    BitWriter w;
+    w.ue(0);          // first_mb_in_slice
+    w.ue(2);          // slice_type = I
+    w.ue(0);          // pps_id
+    w.u(0, 6);        // frame_num
+    w.ue(0);          // idr_pic_id
+    w.u(0, 8);        // pic_order_cnt_lsb
+    w.bit(0);         // no_output_of_prior_pics_flag
+    w.bit(0);         // long_term_reference_flag
+    w.u(payloadTag, 8);
+    w.trailingBits();
+    return makeNal(3, 5, w.ebsp());
+}
+
+// A reference P slice: the first P after the second IDR (Stage 8D's PTS 9) is exactly this shape.
+std::vector<uint8_t> makePSlice(uint32_t frameNum, uint32_t pocLsb, uint8_t payloadTag) {
+    BitWriter w;
+    w.ue(0);          // first_mb_in_slice
+    w.ue(0);          // slice_type = P
+    w.ue(0);          // pps_id
+    w.u(frameNum, 6); // frame_num
+    w.u(pocLsb, 8);   // pic_order_cnt_lsb
+    w.bit(0);         // num_ref_idx_active_override_flag
+    w.bit(0);         // ref_pic_list_modification_flag_l0
+    w.bit(0);         // adaptive_ref_pic_marking_mode_flag (sliding window)
+    w.u(payloadTag, 8);
+    w.trailingBits();
+    return makeNal(2, 1, w.ebsp());
+}
+
+void appendAvcc4(std::vector<uint8_t> &stream, const std::vector<uint8_t> &nal) {
+    const uint32_t len = static_cast<uint32_t>(nal.size());
+    stream.push_back(static_cast<uint8_t>(len >> 24));
+    stream.push_back(static_cast<uint8_t>(len >> 16));
+    stream.push_back(static_cast<uint8_t>(len >> 8));
+    stream.push_back(static_cast<uint8_t>(len));
+    stream.insert(stream.end(), nal.begin(), nal.end());
+}
+
+// ---- minimal HEVC bitstream writer (synthetic Main / Main10 stream) ----
+// Mirrors tests/test_phx_hevc_pipeline.cpp so the VCN HEVC parser accepts the parameter sets.
+
+std::vector<uint8_t> makeHevcNal(uint8_t type, const BitWriter &w, uint8_t temporalIdPlus1 = 1) {
+    std::vector<uint8_t> out;
+    out.push_back(static_cast<uint8_t>((type & 0x3fu) << 1));
+    out.push_back(static_cast<uint8_t>(temporalIdPlus1 & 0x07u));
+    const std::vector<uint8_t> rbsp = w.ebsp();
+    out.insert(out.end(), rbsp.begin(), rbsp.end());
+    return out;
+}
+
+void writeHevcProfileTierLevel(BitWriter &w, uint8_t profileIdc, uint8_t levelIdc) {
+    w.u(0, 2);
+    w.bit(0);
+    w.u(profileIdc, 5);
+    w.u(0x60000000u, 32);
+    w.u(0, 32);
+    w.u(0, 16);
+    w.u(levelIdc, 8);
+}
+
+std::vector<uint8_t> makeHevcVps(bool tenBit) {
+    BitWriter w;
+    w.u(0, 4);
+    w.u(3, 2);
+    w.u(0, 6);
+    w.u(0, 3);
+    w.bit(1);
+    w.u(0xffffu, 16);
+    writeHevcProfileTierLevel(w, tenBit ? 2u : 1u, 120);
+    w.bit(0);
+    w.ue(4);
+    w.ue(2);
+    w.ue(0);
+    w.u(0, 6);
+    w.ue(0);
+    w.bit(0);
+    w.bit(0);
+    w.trailingBits();
+    return makeHevcNal(32, w);
+}
+
+std::vector<uint8_t> makeHevcSps(uint32_t width, uint32_t height, bool tenBit) {
+    BitWriter w;
+    w.u(0, 4);
+    w.u(0, 3);
+    w.bit(1);
+    writeHevcProfileTierLevel(w, tenBit ? 2u : 1u, 120);
+    w.ue(0);  // sps_id
+    w.ue(1);  // 4:2:0
+    w.ue(width);
+    w.ue(height);
+    w.bit(0);  // conformance window off
+    w.ue(tenBit ? 2u : 0u);  // bit_depth_luma_minus8
+    w.ue(tenBit ? 2u : 0u);  // bit_depth_chroma_minus8
+    w.ue(4);                 // log2_max_poc_lsb_minus4
+    w.bit(0);                // no sub-layer ordering info
+    w.ue(4);                 // max_dec_pic_buffering_minus1
+    w.ue(2);                 // max_num_reorder_pics
+    w.ue(0);
+    w.ue(0);
+    w.ue(3);  // min CB 8, CTB 64
+    w.ue(0);
+    w.ue(3);  // min TB 4, max TB 32
+    w.ue(2);
+    w.ue(2);
+    w.bit(1);
+    w.bit(0);  // scaling_list_enabled=1, data not present
+    w.bit(1);
+    w.bit(1);
+    w.bit(0);
+    w.ue(0);  // 0 short-term RPS (IDR only)
+    w.bit(0); // long_term_ref_pics_present_flag
+    w.bit(1);
+    w.bit(1);
+    w.bit(0);
+    w.bit(0);
+    w.trailingBits();
+    return makeHevcNal(33, w);
+}
+
+std::vector<uint8_t> makeHevcPps() {
+    BitWriter w;
+    w.ue(0);
+    w.ue(0);
+    w.bit(1);
+    w.bit(0);
+    w.u(0, 3);
+    w.bit(1);
+    w.bit(0);
+    w.ue(2);
+    w.ue(1);
+    w.se(-2);
+    w.bit(0);
+    w.bit(1);
+    w.bit(1);
+    w.ue(1);
+    w.se(-1);
+    w.se(1);
+    w.bit(0);
+    w.bit(0);
+    w.bit(0);
+    w.bit(0);
+    w.bit(0);
+    w.bit(0);  // tiles off, WPP off
+    w.bit(1);
+    w.bit(1);
+    w.bit(0);
+    w.bit(0);
+    w.se(0);
+    w.se(0);
+    w.bit(0);
+    w.bit(0);
+    w.ue(0);
+    w.bit(0);
+    w.bit(0);
+    w.trailingBits();
+    return makeHevcNal(34, w);
+}
+
+std::vector<uint8_t> makeHevcIdrSlice() {
+    BitWriter w;
+    w.bit(1);  // first_slice_segment_in_pic_flag
+    w.bit(0);  // no_output_of_prior_pics_flag
+    w.ue(0);   // pps_id
+    w.ue(2);   // slice_type = I
+    w.trailingBits();
+    return makeHevcNal(19, w);  // IDR_W_RADL
+}
+
+// ---- fake kernel opener ---------------------------------------------------------------------
+
+class FakeKernelOpener final : public vt::RealTransportOpener {
+public:
+    explicit FakeKernelOpener(FakeKernel &kernel) : kernel_(kernel) {}
+
+    std::unique_ptr<phx_vcn::Transport> open(const UserClientConfig &config) override {
+        auto transport = std::make_unique<PhxBringupVcnTransport>(std::make_unique<FakeOps>(kernel_));
+        if (!transport->open(config))
+            return nullptr;
+        return transport;
+    }
+
+    // Report the fake kernel's budget so the backend plans against the same pool the create will be
+    // charged to. 0 keeps the production default (PHXN_VCN_MAX_MC_ARENA).
+    uint64_t coherentPoolBytes() override { return kernel_.arenaPoolBytes; }
+
+private:
+    FakeKernel &kernel_;
+};
+
+// ---- VT output recorder ---------------------------------------------------------------------
+
+struct FrameRecord {
+    OSStatus status = 0;
+    uint32_t pixelFormat = 0;
+    size_t width = 0;
+    size_t height = 0;
+    uint64_t ptsMs = 0;
+    std::vector<uint8_t> luma;
+    std::vector<uint8_t> chroma;
+    size_t lumaStride = 0;
+};
+
+struct Recorder {
+    std::mutex lock;
+    std::vector<FrameRecord> frames;
+};
+
+uint64_t cmTimeMilliseconds(CMTime t) {
+    if (!CMTIME_IS_VALID(t) || t.timescale <= 0)
+        return 0;
+    return static_cast<uint64_t>(t.value * 1000 / t.timescale);
+}
+
+void outputCallback(void *refcon, void *, OSStatus status, VTDecodeInfoFlags, CVImageBufferRef image,
+                    CMTime pts, CMTime) {
+    auto *recorder = static_cast<Recorder *>(refcon);
+    FrameRecord record;
+    record.status = status;
+    record.ptsMs = cmTimeMilliseconds(pts);
+    if (image) {
+        CVPixelBufferRef pixelBuffer = (CVPixelBufferRef)image;
+        record.pixelFormat = CVPixelBufferGetPixelFormatType(pixelBuffer);
+        record.width = CVPixelBufferGetWidth(pixelBuffer);
+        record.height = CVPixelBufferGetHeight(pixelBuffer);
+        CVPixelBufferLockBaseAddress(pixelBuffer, kCVPixelBufferLock_ReadOnly);
+        if (CVPixelBufferGetPlaneCount(pixelBuffer) >= 2) {
+            record.lumaStride = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 0);
+            const size_t lumaRows = CVPixelBufferGetHeightOfPlane(pixelBuffer, 0);
+            const uint8_t *luma =
+                static_cast<const uint8_t *>(CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 0));
+            if (luma && record.lumaStride)
+                record.luma.assign(luma, luma + record.lumaStride * lumaRows);
+            const size_t chromaStride = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 1);
+            const size_t chromaRows = CVPixelBufferGetHeightOfPlane(pixelBuffer, 1);
+            const uint8_t *chroma =
+                static_cast<const uint8_t *>(CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 1));
+            if (chroma && chromaStride)
+                record.chroma.assign(chroma, chroma + chromaStride * chromaRows);
+        }
+        CVPixelBufferUnlockBaseAddress(pixelBuffer, kCVPixelBufferLock_ReadOnly);
+    }
+    std::lock_guard<std::mutex> guard(recorder->lock);
+    recorder->frames.push_back(std::move(record));
+}
+
+CMFormatDescriptionRef makeFormat(const std::vector<uint8_t> &sps,
+                                  const std::vector<uint8_t> &pps) {
+    const uint8_t *params[2] = {sps.data(), pps.data()};
+    const size_t sizes[2] = {sps.size(), pps.size()};
+    CMFormatDescriptionRef fmt = nullptr;
+    const OSStatus rc = CMVideoFormatDescriptionCreateFromH264ParameterSets(
+        kCFAllocatorDefault, 2, params, sizes, 4, &fmt);
+    assert(rc == noErr && fmt);
+    return fmt;
+}
+
+OSStatus decodeOne(VTDecompressionSessionRef session, CMFormatDescriptionRef fmt,
+                   const uint8_t *data, size_t size, int64_t pts) {
+    CMBlockBufferRef block = nullptr;
+    OSStatus rc = CMBlockBufferCreateWithMemoryBlock(kCFAllocatorDefault, nullptr, size,
+                                                     kCFAllocatorDefault, nullptr, 0, size, 0,
+                                                     &block);
+    if (rc != noErr || !block)
+        return rc;
+    rc = CMBlockBufferReplaceDataBytes(data, block, 0, size);
+    if (rc != noErr) {
+        CFRelease(block);
+        return rc;
+    }
+    CMSampleTimingInfo timing = {CMTimeMake(1, 1000), CMTimeMake(pts, 1000), kCMTimeInvalid};
+    CMSampleBufferRef sample = nullptr;
+    rc = CMSampleBufferCreateReady(kCFAllocatorDefault, block, fmt, 1, 1, &timing, 1, &size,
+                                   &sample);
+    CFRelease(block);
+    if (rc != noErr || !sample)
+        return rc;
+    VTDecodeInfoFlags infoFlags = 0;
+    rc = VTDecompressionSessionDecodeFrame(session, sample, 0, nullptr, &infoFlags);
+    CFRelease(sample);
+    (void)VTDecompressionSessionWaitForAsynchronousFrames(session);
+    return rc;
+}
+
+bool hasHardwareProperty(VTDecompressionSessionRef session) {
+    CFBooleanRef value = nullptr;
+    const OSStatus rc = VTSessionCopyProperty(
+        session, kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder,
+        kCFAllocatorDefault, &value);
+    const bool hardware = rc == noErr && value == kCFBooleanTrue;
+    if (value)
+        CFRelease(value);
+    return hardware;
+}
+
+void testRealPipeline() {
+    FakeKernel kernel;
+    kernel.paintOnSubmit = true;
+    kernel.paintByte = kPaint;
+    FakeKernelOpener opener(kernel);
+    PhxVcnVtSetTestRealOpener(&opener);
+    assert(PhxVcnVtDecoderAbiAvailable() == 1);
+
+    const int registerStatus = NMXVT_Register(0);
+    assert(registerStatus == 0);
+    assert(PhxVcnVtIsRegistered() == 1);
+
+    const std::vector<uint8_t> sps = makeSpsNal(20, 15, 2);  // 320x240
+    const std::vector<uint8_t> pps = makePpsNal();
+    CMFormatDescriptionRef fmt = makeFormat(sps, pps);
+
+    NSDictionary *spec = @{
+        (__bridge NSString *)
+        kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder : @YES,
+    };
+    NSDictionary *attrs = @{
+        (__bridge NSString *)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
+    };
+    Recorder recorder;
+    VTDecompressionOutputCallbackRecord callback = {outputCallback, &recorder};
+    VTDecompressionSessionRef session = nullptr;
+    OSStatus rc = VTDecompressionSessionCreate(kCFAllocatorDefault, fmt,
+                                               (__bridge CFDictionaryRef)spec,
+                                               (__bridge CFDictionaryRef)attrs, &callback,
+                                               &session);
+    assert(rc == noErr && session);
+    assert(hasHardwareProperty(session));
+
+    std::vector<uint8_t> sample;
+    appendAvcc4(sample, makeIdrSlice(0x99));
+    const int64_t pts = 1234;
+    rc = decodeOne(session, fmt, sample.data(), sample.size(), pts);
+    assert(rc == noErr);
+
+    {
+        std::lock_guard<std::mutex> guard(recorder.lock);
+        assert(recorder.frames.size() == 1);
+        const FrameRecord &frame = recorder.frames[0];
+        assert(frame.status == noErr);
+        assert(frame.pixelFormat == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
+        assert(frame.width == 320 && frame.height == 240);
+        assert(frame.ptsMs == static_cast<uint64_t>(pts));
+        assert(!frame.luma.empty() && !frame.chroma.empty());
+        // The fake kernel painted every surface; the emitted buffer must carry exactly that value.
+        for (size_t i = 0; i < frame.luma.size(); i++)
+            assert(frame.luma[i] == kPaint);
+        for (size_t i = 0; i < frame.chroma.size(); i++)
+            assert(frame.chroma[i] == kPaint);
+    }
+
+    // Invalidating the session releases the decoder object, backend, decoder and transport.
+    VTDecompressionSessionInvalidate(session);
+    CFRelease(session);
+    CFRelease(fmt);
+
+    // The transport ran the coherent all-MC path: one arena context, the ONE selector-127 staging
+    // Sys BO (no GPU VA mapping), the bulk BO<->arena copies, and every pointer inside the arena.
+    const auto has = [&](uint32_t selector) {
+        return std::find(kernel.selectors.begin(), kernel.selectors.end(), selector) !=
+               kernel.selectors.end();
+    };
+    assert(has(PHXN_SEL_VCN_CTX));
+    assert(has(PHXN_SEL_VCN_ARENA_IO) || has(PHXN_SEL_VCN_BULK_IO));
+    assert(has(PHXN_SEL_VCN_BULK_IO));
+    assert(has(PHXN_SEL_BOCREATE));
+    assert(!has(PHXN_SEL_GEMVA));
+    assert(has(PHXN_SEL_VCN_SUBMIT));
+    assert(has(PHXN_SEL_VCN_WAIT));
+    assert(has(PHXN_SEL_VCN_CTX_RELEASE));
+    for (uint32_t bytes : kernel.arenaIoChunks)
+        assert(bytes <= PHXN_VCN_ARENA_IO_MAX);
+    assert(!kernel.bulkIos.empty());
+    for (const FakeKernel::BulkIo &bulk : kernel.bulkIos) {
+        assert(bulk.bytes > 0 && bulk.bytes <= PHXN_VCN_BULK_IO_MAX);
+        assert((bulk.arenaOffset & 3ull) == 0 && (bulk.boOffset & 3ull) == 0);
+    }
+
+    PhxVcnVtSetTestRealOpener(nullptr);
+    freeKernel(kernel);
+}
+
+// Stage 9B: a two-GOP H.264 stream (IDR at PTS 0, seven P pictures, a second IDR at PTS 8 and seven
+// more P pictures) through the REAL VTDecompressionSession and the real decoder, over the coherent
+// arena + selector-127 bulk path. This is the Stage 8D shape: the second IDR and, crucially, the
+// first P after it (PTS 9) used to wedge the box at ~PTS 9. Every frame must be delivered, in PTS
+// order, carrying the fake kernel's paint value.
+void testMultiGopH264Pipeline() {
+    FakeKernel kernel;
+    kernel.paintOnSubmit = true;
+    kernel.paintByte = kPaint;
+    FakeKernelOpener opener(kernel);
+    PhxVcnVtSetTestRealOpener(&opener);
+    assert(PhxVcnVtDecoderAbiAvailable() == 1);
+    assert(NMXVT_Register(0) == 0);
+
+    const std::vector<uint8_t> sps = makeSpsNal(20, 15, 2);  // 320x240, 2 refs
+    const std::vector<uint8_t> pps = makePpsNal();
+    CMFormatDescriptionRef fmt = makeFormat(sps, pps);
+
+    NSDictionary *spec = @{
+        (__bridge NSString *)
+        kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder : @YES,
+    };
+    NSDictionary *attrs = @{
+        (__bridge NSString *)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
+    };
+    Recorder recorder;
+    VTDecompressionOutputCallbackRecord callback = {outputCallback, &recorder};
+    VTDecompressionSessionRef session = nullptr;
+    OSStatus rc = VTDecompressionSessionCreate(kCFAllocatorDefault, fmt,
+                                               (__bridge CFDictionaryRef)spec,
+                                               (__bridge CFDictionaryRef)attrs, &callback,
+                                               &session);
+    assert(rc == noErr && session);
+    assert(hasHardwareProperty(session));
+
+    constexpr int kFrames = 16;
+    const int64_t kBasePts = 5000;
+    for (int i = 0; i < kFrames; i++) {
+        std::vector<uint8_t> sample;
+        if (i == 0 || i == 8) {
+            sample.clear();
+            appendAvcc4(sample, makeIdrSlice(static_cast<uint8_t>(0x91 + i)));
+        } else {
+            // frame_num restarts at every IDR, POC counts up from it.
+            const uint32_t gopFrame = static_cast<uint32_t>(i % 8);
+            sample.clear();
+            appendAvcc4(sample, makePSlice(gopFrame, 2u * gopFrame,
+                                           static_cast<uint8_t>(0x11 + i)));
+        }
+        rc = decodeOne(session, fmt, sample.data(), sample.size(), kBasePts + i);
+        assert(rc == noErr);
+    }
+
+    {
+        std::lock_guard<std::mutex> guard(recorder.lock);
+        assert(recorder.frames.size() == static_cast<size_t>(kFrames));
+        // No B pictures, so output order is decode order: PTS 0..15 all arrive, once each.
+        for (size_t i = 0; i < recorder.frames.size(); i++) {
+            const FrameRecord &frame = recorder.frames[i];
+            assert(frame.status == noErr);
+            assert(frame.ptsMs == static_cast<uint64_t>(kBasePts + static_cast<int64_t>(i)));
+            assert(frame.pixelFormat == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
+            assert(frame.width == 320 && frame.height == 240);
+            assert(!frame.luma.empty() && !frame.chroma.empty());
+            for (size_t j = 0; j < frame.luma.size(); j++)
+                assert(frame.luma[j] == kPaint);
+            for (size_t j = 0; j < frame.chroma.size(); j++)
+                assert(frame.chroma[j] == kPaint);
+        }
+        // The second IDR (PTS 8) and the first P after it (PTS 9) are both present and successful.
+        assert(recorder.frames[8].ptsMs == static_cast<uint64_t>(kBasePts + 8));
+        assert(recorder.frames[9].ptsMs == static_cast<uint64_t>(kBasePts + 9));
+    }
+
+    VTDecompressionSessionInvalidate(session);
+    CFRelease(session);
+    CFRelease(fmt);
+
+    // 16 decode submissions + the session-create IB, all through the coherent bulk transport.
+    const auto submitCalls = std::count(kernel.selectors.begin(), kernel.selectors.end(),
+                                        PHXN_SEL_VCN_SUBMIT);
+    assert(submitCalls >= kFrames + 1);
+    assert(std::count(kernel.selectors.begin(), kernel.selectors.end(),
+                      PHXN_SEL_VCN_BULK_IO) > 0);
+    assert(kernel.bulkIos.size() >= static_cast<size_t>(kFrames));
+
+    PhxVcnVtSetTestRealOpener(nullptr);
+    freeKernel(kernel);
+}
+
+// HEVC Main ('420v') and Main10 ('x420') through the same real path: VTDecompressionSession ->
+// libphxvcnvt -> HevcDecoder -> PhxBringupVcnTransport -> fake kernel.
+void testHevcRealPipeline(bool tenBit) {
+    const uint32_t pixelFormat = tenBit ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+                                        : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+
+    FakeKernel kernel;
+    kernel.paintOnSubmit = true;
+    kernel.paintByte = kPaint;
+    FakeKernelOpener opener(kernel);
+    PhxVcnVtSetTestRealOpener(&opener);
+    assert(PhxVcnVtDecoderAbiAvailable() == 1);
+    assert(NMXVT_Register(0) == 0);
+
+    const std::vector<uint8_t> vps = makeHevcVps(tenBit);
+    const std::vector<uint8_t> sps = makeHevcSps(320, 240, tenBit);
+    const std::vector<uint8_t> pps = makeHevcPps();
+    const uint8_t *params[3] = {vps.data(), sps.data(), pps.data()};
+    const size_t sizes[3] = {vps.size(), sps.size(), pps.size()};
+    CMFormatDescriptionRef fmt = nullptr;
+    assert(CMVideoFormatDescriptionCreateFromHEVCParameterSets(kCFAllocatorDefault, 3, params, sizes,
+                                                               4, nullptr, &fmt) == noErr &&
+           fmt);
+
+    NSDictionary *spec = @{
+        (__bridge NSString *)
+        kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder : @YES,
+    };
+    NSDictionary *attrs = @{
+        (__bridge NSString *)kCVPixelBufferPixelFormatTypeKey : @(pixelFormat),
+    };
+    Recorder recorder;
+    VTDecompressionOutputCallbackRecord callback = {outputCallback, &recorder};
+    VTDecompressionSessionRef session = nullptr;
+    OSStatus rc = VTDecompressionSessionCreate(kCFAllocatorDefault, fmt,
+                                               (__bridge CFDictionaryRef)spec,
+                                               (__bridge CFDictionaryRef)attrs, &callback,
+                                               &session);
+    assert(rc == noErr && session);
+    assert(hasHardwareProperty(session));
+
+    std::vector<uint8_t> sample;
+    appendAvcc4(sample, makeHevcIdrSlice());
+    const int64_t pts = tenBit ? 2202 : 2101;
+    rc = decodeOne(session, fmt, sample.data(), sample.size(), pts);
+    assert(rc == noErr);
+
+    {
+        std::lock_guard<std::mutex> guard(recorder.lock);
+        assert(recorder.frames.size() == 1);
+        const FrameRecord &frame = recorder.frames[0];
+        assert(frame.status == noErr);
+        assert(frame.pixelFormat == pixelFormat);
+        assert(frame.width == 320 && frame.height == 240);
+        assert(frame.ptsMs == static_cast<uint64_t>(pts));
+        assert(!frame.luma.empty() && !frame.chroma.empty());
+        for (size_t i = 0; i < frame.luma.size(); i++)
+            assert(frame.luma[i] == kPaint);
+        for (size_t i = 0; i < frame.chroma.size(); i++)
+            assert(frame.chroma[i] == kPaint);
+    }
+
+    VTDecompressionSessionInvalidate(session);
+    CFRelease(session);
+    CFRelease(fmt);
+
+    const auto has = [&](uint32_t selector) {
+        return std::find(kernel.selectors.begin(), kernel.selectors.end(), selector) !=
+               kernel.selectors.end();
+    };
+    assert(has(PHXN_SEL_VCN_CTX));
+    assert(has(PHXN_SEL_VCN_ARENA_IO) || has(PHXN_SEL_VCN_BULK_IO));
+    assert(has(PHXN_SEL_VCN_BULK_IO));
+    assert(has(PHXN_SEL_BOCREATE));
+    assert(!has(PHXN_SEL_GEMVA));
+    assert(has(PHXN_SEL_VCN_SUBMIT));
+    assert(has(PHXN_SEL_VCN_WAIT));
+    assert(has(PHXN_SEL_VCN_CTX_RELEASE));
+    for (uint32_t bytes : kernel.arenaIoChunks)
+        assert(bytes <= PHXN_VCN_ARENA_IO_MAX);
+    for (const FakeKernel::BulkIo &bulk : kernel.bulkIos)
+        assert(bulk.bytes > 0 && bulk.bytes <= PHXN_VCN_BULK_IO_MAX);
+
+    PhxVcnVtSetTestRealOpener(nullptr);
+    freeKernel(kernel);
+}
+
+// D4 regression over the coherent all-MC path: a failing submit must still make VideoToolbox deliver
+// exactly one error completion, bounded in time, never wedge and never emit a frame.
+void testCoherentErrorFrame() {
+    FakeKernel kernel;
+    kernel.submitFails = true;
+    FakeKernelOpener opener(kernel);
+    PhxVcnVtSetTestRealOpener(&opener);
+    assert(PhxVcnVtDecoderAbiAvailable() == 1);
+    assert(NMXVT_Register(0) == 0);
+
+    const std::vector<uint8_t> sps = makeSpsNal(20, 15, 2);  // 320x240
+    const std::vector<uint8_t> pps = makePpsNal();
+    CMFormatDescriptionRef fmt = makeFormat(sps, pps);
+
+    NSDictionary *spec = @{
+        (__bridge NSString *)
+        kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder : @YES,
+    };
+    NSDictionary *attrs = @{
+        (__bridge NSString *)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
+    };
+    Recorder recorder;
+    VTDecompressionOutputCallbackRecord callback = {outputCallback, &recorder};
+    VTDecompressionSessionRef session = nullptr;
+    OSStatus rc = VTDecompressionSessionCreate(kCFAllocatorDefault, fmt,
+                                               (__bridge CFDictionaryRef)spec,
+                                               (__bridge CFDictionaryRef)attrs, &callback,
+                                               &session);
+    assert(rc == noErr && session);
+
+    std::vector<uint8_t> sample;
+    appendAvcc4(sample, makeIdrSlice(0x99));
+    const auto start = std::chrono::steady_clock::now();
+    rc = decodeOne(session, fmt, sample.data(), sample.size(), 1000);
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now() - start)
+                             .count();
+    assert(rc == noErr);
+    assert(elapsed < 2000);
+
+    {
+        std::lock_guard<std::mutex> guard(recorder.lock);
+        assert(recorder.frames.size() == 1);   // one completion, never zero and never two
+        assert(recorder.frames[0].status != noErr);
+        assert(recorder.frames[0].pixelFormat == 0);   // an error frame carries no image
+    }
+
+    VTDecompressionSessionInvalidate(session);
+    CFRelease(session);
+    CFRelease(fmt);
+
+    const auto has = [&](uint32_t selector) {
+        return std::find(kernel.selectors.begin(), kernel.selectors.end(), selector) !=
+               kernel.selectors.end();
+    };
+    assert(has(PHXN_SEL_VCN_BULK_IO));
+    assert(!has(PHXN_SEL_GEMVA));
+
+    PhxVcnVtSetTestRealOpener(nullptr);
+    freeKernel(kernel);
+}
+
+// A truly oversized stream (8K with one reference needs ~166 MiB) must be refused by the planner
+// before any VCN_CTX call. The backend returns a clean error and the fake kernel is never touched:
+// no create, no GPUVM fallback.
+void testOversizedStreamRefusedBeforeCreate() {
+    FakeKernel kernel;
+    FakeKernelOpener opener(kernel);
+    vt::CvPixelBufferBackend backend(opener, 2000);
+
+    vt::FormatDescription format{};
+    format.codec = vt::Codec::Avc1;
+    format.profile = vt::Profile::AvcHigh;
+    format.codedWidth = 7680;
+    format.codedHeight = 4320;
+    format.displayWidth = 7680;
+    format.displayHeight = 4320;
+    format.bitDepth = 8;
+    format.maxRefFrames = 1;
+    vt::PixelBufferPlan plan{};
+    assert(vt::computePixelBufferPlan(format, vt::PixelFormat::Nv12, plan));
+
+    assert(backend.configure(format, plan) != 0);
+    assert(kernel.selectors.empty());
+    assert(kernel.ctxCreateFlags.empty());
+    (void)backend.release();
+    freeKernel(kernel);
+}
+
+// A kernel that still reports the legacy 58 MiB BAR0 pool must cap the planner there: 4K H.264 with
+// four references (~96 MiB of client buffers) is refused before any VCN_CTX call even though the
+// default Stage 10A budget is 128 MiB.
+void testLegacy58MiBPoolRefuses4K() {
+    FakeKernel kernel;
+    kernel.arenaPoolBytes = phx_vcn::kLegacyBar0CoherentPoolBytes;
+    FakeKernelOpener opener(kernel);
+    vt::CvPixelBufferBackend backend(opener, 2000);
+
+    vt::FormatDescription format{};
+    format.codec = vt::Codec::Avc1;
+    format.profile = vt::Profile::AvcHigh;
+    format.codedWidth = 3840;
+    format.codedHeight = 2160;
+    format.displayWidth = 3840;
+    format.displayHeight = 2160;
+    format.bitDepth = 8;
+    format.maxRefFrames = 4;
+    vt::PixelBufferPlan plan{};
+    assert(vt::computePixelBufferPlan(format, vt::PixelFormat::Nv12, plan));
+
+    assert(backend.configure(format, plan) != 0);
+    assert(kernel.selectors.empty());
+    assert(kernel.ctxCreateFlags.empty());
+    (void)backend.release();
+    freeKernel(kernel);
+}
+
+// A kernel that knows the coherent flag and refuses the create with NoResources must surface as a
+// clean VideoToolbox error: no hang, one coherent CREATE attempt, and no silent GPUVM retry.
+void testNoResourcesIsCleanVtError() {
+    FakeKernel kernel;
+    kernel.arenaCreateNoResources = true;
+    FakeKernelOpener opener(kernel);
+    PhxVcnVtSetTestRealOpener(&opener);
+    assert(PhxVcnVtDecoderAbiAvailable() == 1);
+    assert(NMXVT_Register(0) == 0);
+
+    const std::vector<uint8_t> sps = makeSpsNal(20, 15, 2);   // 320x240, 2 refs
+    const std::vector<uint8_t> pps = makePpsNal();
+    CMFormatDescriptionRef fmt = makeFormat(sps, pps);
+
+    NSDictionary *spec = @{
+        (__bridge NSString *)
+        kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder : @YES,
+    };
+    NSDictionary *attrs = @{
+        (__bridge NSString *)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
+    };
+    Recorder recorder;
+    VTDecompressionOutputCallbackRecord callback = {outputCallback, &recorder};
+
+    const auto start = std::chrono::steady_clock::now();
+    VTDecompressionSessionRef session = nullptr;
+    const OSStatus createStatus = VTDecompressionSessionCreate(
+        kCFAllocatorDefault, fmt, (__bridge CFDictionaryRef)spec,
+        (__bridge CFDictionaryRef)attrs, &callback, &session);
+    // VideoToolbox may fall back to its own decoder after startSession refuses; either an error or
+    // a usable session is acceptable, but it must return promptly and never enter the GPUVM path.
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now() - start)
+                             .count();
+    assert(elapsed < 2000);
+    (void)createStatus;
+
+    const auto has = [&](uint32_t selector) {
+        return std::find(kernel.selectors.begin(), kernel.selectors.end(), selector) !=
+               kernel.selectors.end();
+    };
+    assert(kernel.ctxCreateFlags.size() >= 1);
+    for (uint32_t flags : kernel.ctxCreateFlags)
+        assert(flags == PHXN_VCN_F_COHERENT_MC);
+    assert(!has(PHXN_SEL_BOCREATE));
+    assert(!has(PHXN_SEL_GEMVA));
+    assert(kernel.contextHandle == 0 && kernel.liveContexts == 0);
+
+    if (session) {
+        VTDecompressionSessionInvalidate(session);
+        CFRelease(session);
+    }
+    CFRelease(fmt);
+    PhxVcnVtSetTestRealOpener(nullptr);
+    freeKernel(kernel);
+}
+
+} // namespace
+
+int main() {
+    testRealPipeline();
+    testMultiGopH264Pipeline();
+    testHevcRealPipeline(false);
+    testHevcRealPipeline(true);
+    testCoherentErrorFrame();
+    testOversizedStreamRefusedBeforeCreate();
+    testLegacy58MiBPoolRefuses4K();
+    testNoResourcesIsCleanVtError();
+    printf("test_phx_vcn_vt_real_pipeline: all checks passed\n");
+    return 0;
+}
