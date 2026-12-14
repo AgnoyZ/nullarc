@@ -7,7 +7,9 @@
 //   * the AGDC K5 link reply at 8 and 10 bpc (SDR preserved, HDR never claimed);
 //   * the PhxAMDFB depth table (depth 0/1 masks, gate-off identity);
 //   * l10r -> DCN ARGB2101010 zero-copy and the scaled-HiDPI backing;
-//   * the CPU-copy transform matrix (narrow / preserve / expand / refuse).
+//   * the CPU-copy transform matrix (narrow / preserve / expand / refuse);
+//   * the independent NVRAM phxfb-10bit parser, boot precedence and refresh edge trigger;
+//   * the read-only DCN register-snapshot decoder/formatter (Stage 5A).
 #include "../src/amd/phx_dcn314_deepcolor.h"
 #include "../src/phxaccel/accel/phxfb_10bit.h"
 #include "../src/phxaccel/accel/nvrm-agdc-k5.h"
@@ -17,6 +19,7 @@
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <unordered_map>
 
 namespace dc = phx::dc314;
@@ -386,6 +389,121 @@ static void testCpuCopyModes() {
     assert(fb::transformPixel(fb::kExpand8To10, pixel8) == pixel10);
 }
 
+// ---- independent NVRAM early boot gate (Stage 5A) --------------------------------------------------
+static void testNvramParser() {
+    // Enabled: ASCII '1' (optionally NUL/whitespace padded) or one raw 0x01.
+    const uint8_t one[] = {'1'};
+    const uint8_t oneNul[] = {'1', '\0'};
+    const uint8_t oneSpace[] = {'1', ' ', '\t', '\r', '\n', '\0'};
+    const uint8_t byteOne[] = {0x01};
+    assert(fb::nvramValueEnables(one, sizeof one));
+    assert(fb::nvramValueEnables(oneNul, sizeof oneNul));
+    assert(fb::nvramValueEnables(oneSpace, sizeof oneSpace));
+    assert(fb::nvramValueEnables(byteOne, sizeof byteOne));
+
+    // Everything else is strictly OFF (fail closed).
+    const uint8_t zero[] = {'0'};
+    const uint8_t byteZero[] = {0x00};
+    const uint8_t empty[] = "";
+    const uint8_t twoByteOne[] = {0x01, 0x00};
+    const uint8_t ten[] = {'1', '0'};
+    const uint8_t leadingSpace[] = {' ', '1'};
+    const uint8_t oneJunk[] = {'1', 'x'};
+    const uint8_t byteTwo[] = {0x02};
+    assert(!fb::nvramValueEnables(nullptr, 0));
+    assert(!fb::nvramValueEnables(empty, 0));
+    assert(!fb::nvramValueEnables(zero, sizeof zero));
+    assert(!fb::nvramValueEnables(byteZero, sizeof byteZero));
+    assert(!fb::nvramValueEnables(twoByteOne, sizeof twoByteOne));
+    assert(!fb::nvramValueEnables(ten, sizeof ten));
+    assert(!fb::nvramValueEnables(leadingSpace, sizeof leadingSpace));
+    assert(!fb::nvramValueEnables(oneJunk, sizeof oneJunk));
+    assert(!fb::nvramValueEnables(byteTwo, sizeof byteTwo));
+}
+
+static void testGatePrecedence() {
+    // Boot-arg disable beats boot-arg enable and NVRAM; boot-arg enable beats NVRAM.
+    fb::GateDecision d = fb::resolveBootGate(false, false, false);
+    assert(!d.enabled && d.source == fb::kGateOff);
+    d = fb::resolveBootGate(false, false, true);
+    assert(d.enabled && d.source == fb::kGateNvram);
+    d = fb::resolveBootGate(false, true, false);
+    assert(d.enabled && d.source == fb::kGateBootArg);
+    d = fb::resolveBootGate(false, true, true);
+    assert(d.enabled && d.source == fb::kGateBootArg);
+    d = fb::resolveBootGate(true, false, true);
+    assert(!d.enabled && d.source == fb::kGateOff);
+    d = fb::resolveBootGate(true, true, true);
+    assert(!d.enabled && d.source == fb::kGateOff);
+
+    assert(std::strcmp(fb::gateSourceName(fb::kGateOff), "off") == 0);
+    assert(std::strcmp(fb::gateSourceName(fb::kGateNvram), "nvram") == 0);
+    assert(std::strcmp(fb::gateSourceName(fb::kGateBootArg), "boot-arg") == 0);
+    assert(std::strcmp(fb::gateSourceName(fb::kGateSysctl), "sysctl") == 0);
+}
+
+static void testTransitionEdge() {
+    // Never for an unstarted framebuffer or an unchanged eligibility answer.
+    assert(!fb::transitionNeedsNotify(false, false, true));
+    assert(!fb::transitionNeedsNotify(false, true, false));
+    assert(!fb::transitionNeedsNotify(true, false, false));
+    assert(!fb::transitionNeedsNotify(true, true, true));
+    // Exactly the two sign changes.
+    assert(fb::transitionNeedsNotify(true, false, true));
+    assert(fb::transitionNeedsNotify(true, true, false));
+}
+
+static void testDcnSnapshot() {
+    dc::DeepColorState s{};
+    s.dpPixelFormat = dc::withField(0, dc::kDpComponentDepthMask, dc::kDpComponentDepthShift, 2u);
+    s.dpMsaColorimetry = dc::withField(0, dc::kDpMsaMisc0Mask, dc::kDpMsaMisc0Shift, dc::msaMisc0ForBpc(10));
+    s.dpVidStreamCntl = dc::kDpVidStreamEnable | dc::kDpVidStreamStatus;
+    s.fmtBitDepthControl = 0;
+    s.hubpSurfaceConfig = dc::kDcnFormatArgb2101010;
+    s.cnvcSurfacePixelFormat = dc::kDcnFormatArgb2101010;
+    s.valid = true;
+
+    const fb::DcnDecoded ten = fb::decodeDcn(s);
+    assert(ten.valid && ten.dpRgb && ten.dpTenBit && ten.msaTenBit && ten.streamEnabled && !ten.fmtNarrowing);
+    assert(ten.hubpFormat == 10u && ten.cnvcFormat == 10u);
+    assert(ten.dpComponentDepth == 2u && ten.msaColorDepth == 2u);
+
+    dc::DeepColorState e{};
+    e.dpPixelFormat = dc::withField(0, dc::kDpComponentDepthMask, dc::kDpComponentDepthShift, 1u);
+    e.dpMsaColorimetry = dc::withField(0, dc::kDpMsaMisc0Mask, dc::kDpMsaMisc0Shift, dc::msaMisc0ForBpc(8));
+    e.dpVidStreamCntl = 0;
+    e.fmtBitDepthControl = dc::kFmtTruncateEn | dc::kFmtSpatialDitherEn;
+    e.hubpSurfaceConfig = dc::kDcnFormatArgb8888;
+    e.cnvcSurfacePixelFormat = dc::kDcnFormatArgb8888;
+    e.valid = true;
+
+    const fb::DcnDecoded eight = fb::decodeDcn(e);
+    assert(eight.valid && eight.dpRgb && !eight.dpTenBit && !eight.msaTenBit && !eight.streamEnabled && eight.fmtNarrowing);
+    assert(eight.hubpFormat == 8u && eight.cnvcFormat == 8u);
+    assert(eight.dpComponentDepth == 1u && eight.msaColorDepth == 1u);
+
+    // Exact textual fields, and the size contract.
+    char buf[192];
+    const size_t n = fb::formatDcnSnapshot(buf, sizeof buf, s);
+    assert(n == std::strlen(buf));
+    assert(std::strstr(buf, "valid=1") != nullptr);
+    assert(std::strstr(buf, "hubp=0xa") != nullptr);
+    assert(std::strstr(buf, "cnvc=0xa") != nullptr);
+    assert(std::strstr(buf, "dpPix=0x2000000") != nullptr);
+
+    // Truncation is bounds-safe (ASan) and keeps the string terminated.
+    char tiny[8];
+    std::memset(tiny, 0x7f, sizeof tiny);
+    const size_t m = fb::formatDcnSnapshot(tiny, sizeof tiny, s);
+    assert(m < sizeof tiny);
+    assert(tiny[sizeof tiny - 1] == '\0');
+
+    dc::DeepColorState bad{};
+    char buf2[64];
+    (void)fb::formatDcnSnapshot(buf2, sizeof buf2, bad);
+    assert(std::strstr(buf2, "valid=0") != nullptr);
+}
+
 int main() {
     testBandwidth();
     testFieldEncodings();
@@ -397,6 +515,10 @@ int main() {
     testDepthTable();
     testZeroCopyAndScaled();
     testCpuCopyModes();
+    testNvramParser();
+    testGatePrecedence();
+    testTransitionEdge();
+    testDcnSnapshot();
     std::puts("test_phx_10bit_sdr: all checks passed");
     return 0;
 }
