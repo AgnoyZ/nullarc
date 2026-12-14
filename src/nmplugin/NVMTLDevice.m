@@ -2296,8 +2296,8 @@ static void nvmtl_log_compute_descriptor(MTLComputePipelineDescriptor *d) {
     { id apple = nvmtl_vendor_apple_pipeline(self, f); if (apple) return apple; }
     return ps; }
 
-- (BOOL)supportsRaytracing { return nvmtl_vk_rt_available() != 0; }
-- (BOOL)supportsRaytracingFromRender { return nvmtl_vk_rt_available() != 0; }
+- (BOOL)supportsRaytracing { return nvmtl_vk_supports_raytracing() != 0; }
+- (BOOL)supportsRaytracingFromRender { return nvmtl_vk_supports_raytracing() != 0; }
 - (MTLAccelerationStructureSizes)accelerationStructureSizesWithDescriptor:(MTLAccelerationStructureDescriptor *)desc {
     MTLAccelerationStructureSizes s = { 0, 0, 0 };
     static nvmtl_geom geoms[NVMTL_MAX_GEOMS]; int instance = 0; uint32_t icount = 0;

@@ -1,11 +1,12 @@
-# Item #70 — Metal RT, vertex amplification and Wave32 AI matrix (Stage 1)
+# Item #70 — Metal RT, vertex amplification and Wave32 AI matrix (Stages 1 + 1B)
 
-Status: **offline + live-probe stage complete; the live Metal RT probe exercised
-the 780M and failed at the plugin descriptor boundary, and it raised
-`debug.phx_hang_kills` from 0 to 1.** All further live GPU work in this session
-was aborted under the Wave32/fault-counter safety rule. Nothing was installed,
-replaced or loaded; no kext, EFI, AuxKC, NVRAM, WindowServer or live bundle was
-touched.
+Status: **Stage 1 offline + live-probe baseline complete; Stage 1B plugin fix
+implemented and offline-verified only.** The Stage 1 live Metal RT probe
+exercised the 780M and failed at the plugin descriptor boundary, raising
+`debug.phx_hang_kills` from 0 to 1. All further live GPU work in this session
+was aborted under the Wave32/fault-counter safety rule. Stage 1B changes only
+`src/nmplugin/`, tests and docs; nothing was installed, replaced or loaded, and
+no kext, EFI, AuxKC, NVRAM, WindowServer or live bundle was touched.
 
 ## Environment
 
@@ -129,6 +130,99 @@ change was landed.
 Minimal reproducer: `tools/rtprobe/mtl_rt_probe.m`. The Vulkan-side
 `tools/rtprobe/rtprobe.c` still passes and is unaffected.
 
+### Stage 1B — plugin acceleration-structure descriptor fix (offline only)
+
+The cached probe SPIR-V was decoded to pin the exact binding contract before
+changing `src/nmplugin/`:
+
+```
+binding 0  %40  StorageBuffer   (output)
+binding 1  %51  UniformConstant %38 = OpTypeAccelerationStructureKHR
+binding 2  %45  StorageBuffer   (width)
+binding 31 %62  StorageBuffer NonWritable (_uid user_instance_id side table)
+```
+
+Binding 1 is the acceleration structure read by `OpRayQueryInitializeKHR`;
+binding 31 is a plugin-internal `_uid` side table and remains bound by the
+encoder. A second ray-query kernel cache entry shows the same layout
+(binding 0 output, binding 1 AS, binding 31 `_uid`).
+
+#### Path 1 selected: mutable AS descriptor band
+
+A CPU-only RADV capability probe (`vkCreateInstance` / `vkCreateDevice` +
+`vkGetDescriptorSetLayoutSupport`, zero queues, zero command buffers, zero
+submissions) was run against the live `/Library/GPUBundles/nvmtl/libvulkan_radeon.dylib`.
+RADV reports `accelerationStructure`, `rayQuery`, `mutableDescriptorType` and
+`bufferDeviceAddress` enabled, and every queried mutable-AS layout is
+`VK_TRUE`:
+
+| Case | Layout | Supported |
+|---|---|---|
+| 1 | single `MUTABLE_EXT{STORAGE_BUFFER, ACCELERATION_STRUCTURE_KHR}` | `VK_TRUE` |
+| 2 | plain `ACCELERATION_STRUCTURE_KHR` | `VK_TRUE` |
+| 3 | 32 × `MUTABLE_EXT{STORAGE_BUFFER, AS}` + 1 storage buffer | `VK_TRUE` |
+| 4 | 32 × `MUTABLE_EXT{STORAGE_BUFFER}` + 1 storage buffer | `VK_TRUE` |
+| 5 | single `MUTABLE_EXT{AS, STORAGE_BUFFER}` (reversed list) | `VK_TRUE` |
+
+Path 2 (a separate per-pipeline RT layout parsed from SPIR-V) was therefore not
+needed. Phx counters stayed `1 0 0 0 0` and WindowServer stayed PID 204 around
+the probe.
+
+#### Implementation
+
+* **`src/nmplugin/nvmtl_rt_desc.h`** (new, pure C): slot kinds
+  (`NONE/BUF/TEX/SAMP/TEXBUF/AS`), `nvmtl_slot`, the shared slot-bind helper
+  with bounds checks, AS-vs-buffer mutual exclusion per slot (binding a buffer
+  clears an AS slot and vice versa; any non-buffer transition bumps `texgen`),
+  dirty-set and per-binding change-mask stamping, the fail-closed helpers
+  `nvmtl_rt_as_descriptor_allowed` (`NVMTL_MUT_NOAS=1` escape hatch) and
+  `nvmtl_rt_supports_raytracing` (conjunction of RT availability and AS
+  descriptor readiness), and the descriptor-write planner
+  `nvmtl_rt_build_buffer_write`. A disabled/empty/nil AS slot is always
+  written as the legal fallback `STORAGE_BUFFER` dummy, never as a NULL AS.
+* **`src/nmplugin/nvmtl_vk.c`**:
+  * `g_rt_desc` is enabled only when `g_rt`, `g_mutable` (mutable descriptor
+    feature), `NVMTL_MUT_NOAS` is not set, and the CPU-only
+    `vkGetDescriptorSetLayoutSupport` query accepts the mutable-AS binding.
+  * `g_mutable_buf` is enabled when `g_mutable_layout && g_rt_desc`; in that
+    mode buffer-band bindings `0..NVMTL_NBUF-1` in `g_setLayout` become
+    `VK_DESCRIPTOR_TYPE_MUTABLE_EXT` with
+    `{STORAGE_BUFFER, ACCELERATION_STRUCTURE_KHR}`. The binding order is
+    unchanged (RADV sorts bindings before indexing the parallel type lists).
+  * `nvmtl_desc_pool_open()` mirrors the mutable buffer band with a sixth pool
+    size (`STORAGE_BUFFER, sets`) for the `_uid`/non-mutable storage-buffer
+    traffic, so the mutable band does not inflate the pool footprint.
+  * `nvmtl_vk_bind_as(c, set, index, as)` is static (no new exports); it
+    refuses when `g_rt_desc` is off, clears on NULL AS and binds an
+    `NVMTL_SLOT_AS` otherwise.
+  * `nvmtl_snapshot_set_md()` emits `VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR`
+    writes with `VkWriteDescriptorSetAccelerationStructureKHR` chained through
+    `pNext` for AS slots and plain `STORAGE_BUFFER` writes for buffer/dummy
+    slots, preserving the dirty-only descriptor-copy mask.
+  * `nvmtl_vk_supports_raytracing()` returns
+    `nvmtl_rt_supports_raytracing(nvmtl_vk_rt_available(), nvmtl_vk_rt_descriptor_ready())`.
+* **`src/nmplugin/nvmtl_vk.h`**: static prototypes for
+  `nvmtl_vk_rt_descriptor_ready`, `nvmtl_vk_supports_raytracing` and
+  `nvmtl_vk_bind_as` (keeps the export table at exactly 1103 symbols).
+* **`src/nmplugin/NVMTLDevice.m`**: `supportsRaytracing` and
+  `supportsRaytracingFromRender` now call `nvmtl_vk_supports_raytracing()`, so
+  either an unavailable RT path or a refused mutable-AS descriptor layout
+  fails closed to NO.
+* **`src/nmplugin/NVMTLObjects.m`**: compute, render (vertex and fragment) and
+  argument-encoder `setAccelerationStructure:` paths now bind the real
+  `VkAccelerationStructureKHR` through `nvmtl_vk_bind_as`, retain the
+  `NVMTLAccelerationStructure` in the command-buffer resource list, and keep
+  the `_uid` side table bound at slot 31. The argument encoder writes the AS
+  device address (matching `gpuResourceID`) into `[[id(n)]]` fields rather
+  than the backing buffer address.
+
+Offline unit coverage: `tests/test_nmplugin_rt_descriptors.c` (`make
+test-nmplugin-rt-descriptors`, 115 checks, ASan+UBSan) exercises slot mutual
+exclusion, dirty/change masks, bounds/set/kind clamping, descriptor-write
+construction (`VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR` +
+`VkWriteDescriptorSetAccelerationStructureKHR` pNext, cleared fallback data),
+the fail-closed `supportsRaytracing` conjunction and the `NVMTL_MUT_NOAS` gate.
+
 ## Part B — Vertex amplification `count=2`
 
 ### Translator evidence (read-only)
@@ -218,7 +312,7 @@ no model was downloaded.
 | `MPSMatrixMultiplication` (16×16 probe) | implemented, live run pending clean baseline | Wave32 interlock; bounded size |
 | `MPSNeuralNetwork` / Espresso (depthwiseConv_3x3 etc.) | blocked by default | only with `NVMTL_ALLOW_NN=<exact process>` **and** `NVMTL_COMPUTE_WAVE_SIZE=32`; kernels remain translation-dependent and unverified |
 | CoreML / MPSGraph GPU path | unverified | CoreML may run out-of-process; the plugin's NN gate is keyed on the process name |
-| Metal ray query | **unsafe on this stack** | plugin has no AS descriptor support; probe caused a hang kill |
+| Metal ray query | **fixed offline in Stage 1B; live verification pending clean baseline** | plugin now binds mutable AS descriptors; run `mtl_rt_probe` only post-reboot with clean counters and Wave32 interlock |
 | `[[amplification_id]]` / count 2 | blocked | translator substitutes constants; no `ViewIndex` |
 
 `NVMTL_ALLOW_NN` candidates: only short-lived, bounded, exact-named helper
@@ -235,21 +329,45 @@ make test-rtprobe-analytic            # test_rtprobe_analytic: OK
 make test-rtprobe-assets              # test_rtprobe_assets: OK
 make test-nmplugin-vertex-amplification  # OK
 make test-nmplugin-metal-capabilities    # 87/87 checks passed
-make test-ai                          # OK
+make test-nmplugin-rt-descriptors        # 115 checks passed (ASan+UBSan)
+make test-nmplugin-desc-array            # 2423 checks passed
+make test-nmplugin-video-decode          # OK
+make test-nmplugin-packed-yuv422         # 29 ok, 0 failed
+make test-nmplugin-cache-integrity       # 1722 checks passed
+make test-nmplugin-app-profile-wiring    # 6 tests OK
+make test-ai                          # 23 tests OK
 make test-phx-mtl-audit-assets        # test_phx_mtl_audit_assets: OK
 make mtl-rtprobe                      # compiles tools/rtprobe/mtl_rt_probe.m
 make phx-mtl-audit                    # compiles tools/ai/phx_mtl_audit.m
-OUT=… sh src/nmplugin/build.sh        # plugin bundle builds offline
+OUT=/tmp/item70-offline-build sh src/nmplugin/build.sh  # bundle builds offline,
+                                      # 334 warnings (= baseline), 1103 exports (= baseline)
 ```
 
-## Remaining work (owner-gated)
+Known pre-existing offline quirks, unrelated to Stage 1B: `make
+test-nmplugin-app-profile` has no rule (the binary target is
+`build/tests/test_nmplugin_app_profile`, which passes), and
+`tests/test_nmplugin_descriptor_mask.py` fails on a hardcoded `nvmtl_vk.c`
+slice SHA-256 that already did not match at `d89d9d0`.
 
-1. Reboot (or otherwise return the five Phx counters to 0) before any further
-   GPU experiment; this session must not run more work from a dirty baseline.
-2. Add acceleration-structure descriptors to the plugin (per-pipeline layout or
-   mutable descriptor plus an AS slot kind and `VkWriteDescriptorSetAccelerationStructureKHR`),
-   rebuild, and only then retry `mtl_rt_probe`.
-3. Re-run the live `phx_vk_audit` and `phx_mtl_audit --wave --mps` after a clean
-   baseline.
-4. Vertex amplification stays NO until the translator lowers
+## Stage 2 — post-reboot live verification (owner-gated, not run)
+
+1. Reboot to reset the five Phx counters to 0, verify
+   `sysctl debug.phx_hang_kills debug.phx_soft_resets debug.phx_uma_vram_faults
+   debug.phx_fb_zc_faults debug.phx_pm_errors` all read 0, and confirm
+   WindowServer PID. If any probe trips a counter, change one variable per
+   trial and stop.
+2. Stage the Stage 1B `NVMTLDriver.bundle` for the live Metal path (owner
+   install only; keep a rollback copy) and rebuild `tools/rtprobe/mtl_rt_probe`.
+3. Under the Wave32 interlock (`RADV_PERFTEST` containing `cswave32`,
+   `NVMTL_COMPUTE_WAVE_SIZE=32`), run
+   `build/tests/mtl_rt_probe --size 64`. Acceptance: `supportsRaytracing: YES`,
+   the RADV log line shows the mutable AS descriptor band active,
+   `gpu hits: 512`, zero hit/miss mismatches, zero counter increments, and
+   WindowServer PID unchanged. If RADV refuses the mutable AS layout,
+   `g_rt_desc` stays 0 and `supportsRaytracing` must print `NO` (fail-closed),
+   not dispatch.
+4. Also verify `NVMTL_MUT_NOAS=1` forces `supportsRaytracing: NO`.
+5. Re-run the live `phx_vk_audit` and `phx_mtl_audit --wave --mps` only with
+   all counters at 0 and the same Wave32 interlock.
+6. Keep `supportsVertexAmplificationCount:2` = NO until the translator lowers
    `[[amplification_id]]` to `ViewIndex`.
