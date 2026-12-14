@@ -22,7 +22,11 @@ from typing import Iterable, Mapping
 # Components and canonical paths
 # --------------------------------------------------------------------------- #
 
-COMPONENTS = ("nvmtl", "nvrm-conf", "phxaccel", "phxbringup-efi", "daemons")
+COMPONENTS = ("nvmtl", "nvrm-conf", "nmtrust-list", "phxaccel", "daemons",
+              "phxbringup-efi", "nmtrust-efi")
+# Components that are deliberately opt-in for uninstall: they live in EFI and
+# the historical uninstaller leaves them there unless explicitly asked.
+UNINSTALL_OPT_IN = frozenset({"phxbringup-efi", "nmtrust-efi"})
 COMPONENT_ALIASES = {
     "nvrm-conf": "nvrm-conf",
     "nvrm_conf": "nvrm-conf",
@@ -33,6 +37,10 @@ COMPONENT_ALIASES = {
     "bringup": "phxbringup-efi",
     "launchdaemons": "daemons",
     "daemon": "daemons",
+    "nmtrust": "nmtrust-list",
+    "nmtrustlist": "nmtrust-list",
+    "trust-list": "nmtrust-list",
+    "nmtrust-efi": "nmtrust-efi",
 }
 
 # Unrooted canonical layout.
@@ -49,6 +57,12 @@ NVRM_CONF_ALIAS = NVMTL_ALIAS + "/nvrm610.conf"
 PHXVCNVT = NVMTL_DIR + "/libphxvcnvt.dylib"
 EXTENSIONS = "/Library/Extensions"
 PHXACCEL_KEXT = EXTENSIONS + "/PhxAccel.kext"
+# Strict AMFI support.  NMTrust.kext enforces a per-image allow-list read from
+# NMTrustList.kext, so the list kext is part of the installed stack: it is a
+# kext in /Library/Extensions and therefore an AuxKC member.
+NMTRUST_KEXT = EXTENSIONS + "/NMTrust.kext"
+NMTRUST_LIST_KEXT = EXTENSIONS + "/NMTrustList.kext"
+NMTRUST_EFI_KEXT = "/Volumes/EFI/EFI/OC/Kexts/NMTrust.kext"
 AUXKC = "/Library/KernelCollections/AuxiliaryKernelExtensions.kc"
 LAUNCHDAEMONS = "/Library/LaunchDaemons"
 # The live support directory is spelled "NullArc" (APFS is case-insensitive,
@@ -57,28 +71,45 @@ LAUNCHDAEMONS = "/Library/LaunchDaemons"
 NULLARC_SUPPORT = "/Library/Application Support/NullArc"
 GPU_SHARED = "/Users/Shared/gpu"
 PKG_ROOT = "/private/var/db/nullarc-installer"
+# Offline copy of PhxGPU for macOS-OTA wipe recovery (see ota.py).
+OTA_BACKUP = PKG_ROOT + "/ota-phxgpu"
 
-# Daemons that belong to nullarc.  Anything else in /Library/LaunchDaemons is
-# never touched, including other nullarc-prefixed workstream daemons.
+# Daemons that belong to nullarc v0.4.0.  Anything else in
+# /Library/LaunchDaemons is never touched, including other nullarc-prefixed
+# workstream daemons.
 NULLARC_DAEMONS = (
-    "local.phxboot.plist",
+    "local.phxv2startup.plist",
+    "local.nullarc.phx-vcn.plist",
+    "local.nullarc.phx-zerocopy.plist",
     "local.nullarc.phx-power-tune.plist",
     "local.nullarc.phx-m2-rearm.plist",
-    "local.nullarc.phx-zerocopy.plist",
 )
+# v0.4.0 replaced the monolithic phxboot.sh daemon with the v2 startup plus
+# four focused runtime daemons.  The legacy plist is audited and safely
+# removable, but is never freshly installed.
+LEGACY_DAEMONS = ("local.phxboot.plist",)
 NULLARC_DAEMON_SCRIPTS = (
-    "phx-power-tune.sh",
-    "phx-m2-rearm.sh",
     "phx-zerocopy.sh",
+    "phx-power-tune.sh",
+    "phx-vcn.sh",
+    "phx-m2-rearm.sh",
 )
+# Non-script runtime assets: staged only when the release ships them.
+NULLARC_DAEMON_ASSETS = {
+    "phx-vcnstage": 0o755,
+    "vcn_4_0_2.bin": 0o644,
+}
 KILL_SWITCHES = (
     GPU_SHARED + "/phxpm-off",
     GPU_SHARED + "/phxzc-off",
     GPU_SHARED + "/phxzc-async-off",
+    GPU_SHARED + "/phxvcn-off",
+    GPU_SHARED + "/phxhwcursor-off",
 )
 
-NULLARC_BUNDLE_IDS = frozenset({"com.luuumi.PhxAccel"})
-NULLARC_BUNDLE_PREFIXES = ("org.drip.", "com.luuumi.")
+NULLARC_BUNDLE_IDS = frozenset({"com.luuumi.PhxAccel", "com.nullarc.NMTrustList",
+                                "com.nullarc.NMTrust"})
+NULLARC_BUNDLE_PREFIXES = ("org.drip.", "com.luuumi.", "com.nullarc.")
 
 
 def is_nullarc_bundle_id(bundle_id: str) -> bool:
@@ -92,18 +123,20 @@ def parse_components(value: str | Iterable[str] | None, *, for_uninstall: bool =
     if isinstance(value, str):
         raw = [p.strip() for p in value.split(",") if p.strip()]
     else:
-        raw = [p.strip() for p in value if p.strip()]
+        # ``--component a,b --component c`` yields ["a,b", "c"]; split each.
+        raw = [p.strip() for item in value for p in str(item).split(",") if p.strip()]
     if not raw or "all" in raw:
         selected = list(COMPONENTS)
         if for_uninstall:
-            # Removing the OpenCore kext is deliberately opt-in: it lives in
-            # EFI and the historical uninstaller leaves it there on purpose.
-            selected.remove("phxbringup-efi")
+            # Removing EFI kexts is deliberately opt-in.
+            selected = [c for c in selected if c not in UNINSTALL_OPT_IN]
         return selected
     out: list[str] = []
     for item in raw:
         if item == "all":
-            for c in (COMPONENTS if not for_uninstall else COMPONENTS[:-1]):
+            for c in COMPONENTS:
+                if for_uninstall and c in UNINSTALL_OPT_IN:
+                    continue
                 if c not in out:
                     out.append(c)
             continue
@@ -296,6 +329,35 @@ def link_or_replace(src: str, dst: str) -> None:
     os.replace(tmp, dst)
 
 
+# renamex_np(2) RENAME_SWAP: atomically exchange two paths on the same volume.
+RENAME_SWAP = 0x00000002
+
+
+def rename_swap(first: str, second: str) -> bool:
+    """Atomically exchange ``first`` and ``second`` (macOS ``renamex_np``).
+
+    Returns False (never raises) when the platform or filesystem does not
+    support it, so callers fall back to the two-rename sequence.
+    """
+    if sys.platform != "darwin":
+        return False
+    try:
+        import ctypes
+        import ctypes.util
+        libc_name = ctypes.util.find_library("c") or "/usr/lib/libSystem.B.dylib"
+        libc = ctypes.CDLL(libc_name, use_errno=True)
+        renamex_np = libc.renamex_np
+    except (OSError, AttributeError):
+        return False
+    renamex_np.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
+    renamex_np.restype = ctypes.c_int
+    try:
+        rc = renamex_np(os.fsencode(first), os.fsencode(second), RENAME_SWAP)
+    except (OSError, ValueError):
+        return False
+    return rc == 0
+
+
 def apply_owner(path: str, uid: int, gid: int) -> None:
     if os.geteuid() == 0:
         try:
@@ -452,8 +514,15 @@ def preserved_kexts(entries: Mapping[str, Mapping[str, str]]) -> dict[str, dict[
     return {bid: dict(info) for bid, info in entries.items() if not is_nullarc_bundle_id(bid)}
 
 
-def kmutil_create_aux(runner: Runner, root: str, new_kc: str, *, include_phxaccel: bool) -> Result:
-    """Build a new AuxKC in ``new_kc`` (never publishes it)."""
+def kmutil_create_aux(runner: Runner, root: str, new_kc: str, *, include_phxaccel: bool,
+                      extra_bundles: Iterable[str] = ()) -> Result:
+    """Build a new AuxKC in ``new_kc`` (never publishes it).
+
+    Strict-AMFI kexts are always passed explicitly with ``--bundle-path``.
+    In particular NMTrustList.kext must never be silently stripped from a
+    rebuild that keeps PhxAccel: the installed stack would then load a plugin
+    whose CDHash the allow-list does not cover.
+    """
     args = [
         "create", "-n", "aux",
         "--volume-root", root or "/",
@@ -464,8 +533,21 @@ def kmutil_create_aux(runner: Runner, root: str, new_kc: str, *, include_phxacce
         "--repository", rooted(root, "/Library/Extensions"),
         "--repository", rooted(root, "/Library/Apple/System/Library/Extensions"),
     ]
+    explicit: list[str] = []
     if include_phxaccel:
-        args += ["--bundle-path", rooted(root, PHXACCEL_KEXT)]
+        explicit.append(rooted(root, PHXACCEL_KEXT))
+    # NMTrust.kext and NMTrustList.kext are part of the strict-AMFI stack and
+    # are always preserved when present, whether or not PhxAccel is included.
+    for live_path in (NMTRUST_KEXT, NMTRUST_LIST_KEXT):
+        explicit.append(rooted(root, live_path))
+    for live_path in extra_bundles:
+        explicit.append(rooted(root, live_path) if live_path.startswith("/") else live_path)
+    seen: set[str] = set()
+    for path in explicit:
+        if path in seen or not os.path.isdir(path):
+            continue
+        seen.add(path)
+        args += ["--bundle-path", path]
     # AppleHDA is restored by OCLP on Tahoe and must survive an AuxKC rebuild.
     hda = rooted(root, "/Library/Extensions/AppleHDA.kext")
     if os.path.isdir(hda):

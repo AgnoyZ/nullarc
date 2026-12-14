@@ -24,18 +24,26 @@ from dataclasses import dataclass, field
 from typing import Any, Iterable
 
 from . import model
+from . import ota
+from . import trust
 from .manifest import Entry, Manifest, RollbackError, Transaction, restore_manifest
 
 # Execution order.  nvrm-conf and nvmtl are applied before the AuxKC rebuild
-# so a kmutil failure exercises the automatic rollback of both.
-INSTALL_ORDER = ("nvrm-conf", "nvmtl", "phxaccel", "daemons", "phxbringup-efi")
-UNINSTALL_ORDER = ("daemons", "nvrm-conf", "nvmtl", "phxaccel", "phxbringup-efi")
+# so a kmutil failure exercises the automatic rollback of both.  nmtrust-list
+# runs before phxaccel: the allow-list is regenerated first, then a single
+# AuxKC rebuild publishes PhxAccel + NMTrustList together.
+INSTALL_ORDER = ("nvrm-conf", "nvmtl", "nmtrust-list", "phxaccel", "daemons",
+                 "phxbringup-efi", "nmtrust-efi")
+UNINSTALL_ORDER = ("daemons", "nvrm-conf", "nvmtl", "nmtrust-list", "phxaccel",
+                   "phxbringup-efi", "nmtrust-efi")
 COMPONENT_LABEL = {
     "nvrm-conf": "nvrm610.conf (in place, same inode)",
     "nvmtl": "NVMTLDriver.bundle + /Library/GPUBundles aliases",
+    "nmtrust-list": "NMTrust.kext + regenerated NMTrustList.kext (strict AMFI)",
     "phxaccel": "PhxAccel.kext + Auxiliary kernel collection",
     "daemons": "LaunchDaemons + NullArc support scripts",
     "phxbringup-efi": "EFI/OC/Kexts/PhxBringup.kext",
+    "nmtrust-efi": "EFI/OC/Kexts/NMTrust.kext (opt-in)",
 }
 
 
@@ -54,6 +62,7 @@ class Context:
     efi_device: str = "disk0s1"
     efi_mount: str | None = None
     require_ocvalidate: bool = True
+    components: list[str] = field(default_factory=list)
 
     def r(self, live_path: str) -> str:
         return model.rooted(self.root, live_path)
@@ -95,12 +104,24 @@ def stage_efi_kext(ctx: Context) -> str | None:
     return _first(ctx, ("EFI/OC/Kexts/PhxBringup.kext", "PhxBringup.kext"))
 
 
+def stage_nmtrust_kext(ctx: Context) -> str | None:
+    return _first(ctx, ("NMTrust.kext", "Library/Extensions/NMTrust.kext"))
+
+
+def stage_nmtrust_list(ctx: Context) -> str | None:
+    return _first(ctx, ("NMTrustList.kext", "Library/Extensions/NMTrustList.kext"))
+
+
+def stage_nmtrust_efi(ctx: Context) -> str | None:
+    return _first(ctx, ("EFI/OC/Kexts/NMTrust.kext",))
+
+
 def stage_daemon(ctx: Context, name: str) -> str | None:
     return _first(ctx, ("LaunchDaemons/" + name, name, "gpu/" + name))
 
 
 def stage_script(ctx: Context, name: str) -> str | None:
-    return _first(ctx, ("NullArc/" + name, "scripts/" + name,
+    return _first(ctx, ("NullArc/" + name, "scripts/" + name, "assets/" + name,
                         "Library/Application Support/NullArc/" + name, name))
 
 
@@ -109,7 +130,12 @@ def stage_script(ctx: Context, name: str) -> str | None:
 # --------------------------------------------------------------------------- #
 
 def _swap_dir(src: str, target: str) -> int:
-    """Replace ``target`` with a fresh copy of ``src``; return the new inode."""
+    """Replace ``target`` with a fresh copy of ``src``; return the new inode.
+
+    Prefers an atomic ``renamex_np(RENAME_SWAP)`` exchange on the target's
+    volume; falls back to the two-rename sequence on filesystems that do not
+    support it.  Either way the published tree is a new inode.
+    """
     parent = os.path.dirname(target)
     model.ensure_dir(parent)
     pid = os.getpid()
@@ -118,6 +144,10 @@ def _swap_dir(src: str, target: str) -> int:
     model.remove_path(tmp)
     model.remove_path(old)
     model.copy_tree(src, tmp)
+    if os.path.lexists(target) and model.rename_swap(tmp, target):
+        # tmp now holds the previous tree.
+        model.remove_path(tmp)
+        return os.stat(target).st_ino
     if os.path.lexists(target):
         os.rename(target, old)
     try:
@@ -229,10 +259,20 @@ def preflight(ctx: Context, components: Iterable[str]) -> None:
             if not res.ok:
                 raise InstallError("staged plist fails plutil -lint: %s (%s)" % (
                     src, (res.stderr or res.stdout).strip()))
+    # NMTrustList.kext is a plain plist-carrying kext (ad-hoc signatures are
+    # not required by its reader), but its Info.plist must parse.
+    staged_list = stage_nmtrust_list(ctx)
+    if staged_list:
+        res = model.plutil_lint(ctx.runner, os.path.join(staged_list, "Contents/Info.plist"))
+        if not res.ok:
+            raise InstallError("staged NMTrustList.kext Info.plist fails plutil -lint: %s" % (
+                (res.stderr or res.stdout).strip()))
     for component, path, label in (
             ("nvmtl", stage_plugin(ctx), "NVMTLDriver.bundle"),
+            ("nmtrust-list", stage_nmtrust_kext(ctx), "NMTrust.kext"),
             ("phxaccel", stage_phxaccel(ctx), "PhxAccel.kext"),
-            ("phxbringup-efi", stage_efi_kext(ctx), "PhxBringup.kext")):
+            ("phxbringup-efi", stage_efi_kext(ctx), "PhxBringup.kext"),
+            ("nmtrust-efi", stage_nmtrust_efi(ctx), "NMTrust.kext")):
         if component in components and path:
             res = model.codesign_verify(ctx.runner, path, deep=True)
             if not res.ok:
@@ -241,7 +281,7 @@ def preflight(ctx: Context, components: Iterable[str]) -> None:
 
     # SIP is checked before the transaction creates a single file.  A dry run
     # never mutates, so it is allowed to report the plan regardless.
-    if "phxaccel" in components:
+    if "phxaccel" in components or "nmtrust-list" in components:
         model.require_sip_relaxed(ctx.runner, "modify the Auxiliary kernel collection")
 
 
@@ -303,10 +343,17 @@ def step_nvmtl(ctx: Context, txn: Transaction) -> dict[str, Any]:
     target = ctx.r(model.PLUGIN_BUNDLE)
     alias = ctx.r(model.PLUGIN_ALIAS)
     if ctx.dry_run:
-        ctx.say("  [plan] nvmtl: sign a private copy, verify in stage, swap %s "
-                "with rename(2) (new inode), ensure alias %s" % (model.PLUGIN_BUNDLE,
-                                                                 model.PLUGIN_ALIAS))
+        ctx.say("  [plan] nvmtl: verify embedded images, sign a private copy, verify "
+                "in stage, atomically swap %s (new inode), ensure alias %s" %
+                (model.PLUGIN_BUNDLE, model.PLUGIN_ALIAS))
+        if _nmtrust_active(ctx):
+            ctx.say("  [plan] nvmtl: regenerate NMTrustList.kext from the installed PhxGPU "
+                    "tree (strict AMFI)")
         return {"step": "nvmtl", "planned": True}
+    layout = _verify_plugin_layout(src)
+    # Strict in-place invariant: nvmtl must never disturb nvrm610.conf's inode.
+    conf = ctx.r(model.NVRM_CONF)
+    conf_inode = os.stat(conf).st_ino if os.path.exists(conf) else 0
     work = _sign_stage_plugin(ctx, txn, src)
     before_inode = os.stat(target).st_ino if os.path.exists(target) else 0
     txn.snapshot("nvmtl", model.PLUGIN_BUNDLE)
@@ -337,9 +384,25 @@ def step_nvmtl(ctx: Context, txn: Transaction) -> dict[str, Any]:
         _install_file(vcnvt, vtarget, 0o755)
         vcnvt_report = {"path": model.PHXVCNVT, "sha256": _sha(vtarget)}
         ctx.say("  [ok] libphxvcnvt.dylib installed")
+
+    if conf_inode and os.stat(conf).st_ino != conf_inode:
+        raise InstallError("nvrm610.conf inode changed during the nvmtl step")
+
+    trust_report = None
+    auxkc_report = None
+    if _nmtrust_active(ctx):
+        trust_report = _regenerate_trust_list(ctx, txn)
+        if not any(c in ctx.components for c in ("nmtrust-list", "phxaccel")):
+            preserved_ids = sorted(_preserved_before_auxkc(ctx))
+            # A nvmtl-only update must not drop an installed PhxAccel.kext.
+            auxkc_report = _publish_auxkc(
+                ctx, txn, include_phxaccel=os.path.isdir(ctx.r(model.PHXACCEL_KEXT)),
+                preserved_ids=preserved_ids)
+            ctx.say("  [ok] AuxKC republished so the new NMTrustList.kext takes effect")
     ctx.say("  [ok] NVMTLDriver.bundle swapped (inode %d -> %d)" % (before_inode, after_inode))
     return {"step": "nvmtl", "before_inode": before_inode, "inode": after_inode,
-            "alias": model.PLUGIN_ALIAS, "vcnvt": vcnvt_report}
+            "alias": model.PLUGIN_ALIAS, "vcnvt": vcnvt_report, "layout": layout,
+            "nmtrust_list": trust_report, "auxkc": auxkc_report}
 
 
 def _repo_bundle_ids(ctx: Context) -> dict[str, dict[str, str]]:
@@ -378,6 +441,128 @@ def _preserved_before_auxkc(ctx: Context) -> dict[str, dict[str, str]]:
     return model.preserved_kexts(_repo_bundle_ids(ctx))
 
 
+# --------------------------------------------------------------------------- #
+# Strict AMFI: NMTrustList regeneration
+# --------------------------------------------------------------------------- #
+
+def _nmtrust_active(ctx: Context) -> bool:
+    """Whether this machine runs the strict-AMFI stack and needs a fresh list."""
+    return (os.path.lexists(ctx.r(model.NMTRUST_KEXT)) or
+            os.path.lexists(ctx.r(model.NMTRUST_LIST_KEXT)))
+
+
+def _verify_plugin_layout(src: str) -> dict[str, Any]:
+    """Reject symlinks inside the bundle and confirm the embedded images.
+
+    NMTrust matches exact CDHashes of regular files; a symlink inside the
+    bundle would make the installed tree differ from the staged one (and the
+    generated allow-list would describe the wrong vnode).
+    """
+    macos = os.path.join(src, "Contents/MacOS")
+    if not os.path.isdir(macos):
+        raise InstallError("staged NVMTLDriver.bundle has no Contents/MacOS")
+    symlinks: list[str] = []
+    regular: list[str] = []
+    for dirpath, dirnames, filenames in os.walk(src, followlinks=False):
+        for name in dirnames + filenames:
+            path = os.path.join(dirpath, name)
+            if os.path.islink(path):
+                symlinks.append(os.path.relpath(path, src))
+            elif os.path.isfile(path):
+                regular.append(os.path.relpath(path, src))
+    if symlinks:
+        raise InstallError("NVMTLDriver.bundle contains symlinks, which NMTrust cannot "
+                           "allow-list: %s" % ", ".join(sorted(symlinks)))
+    main = os.path.join(macos, "NVMTLDriver")
+    if model.kind_of(main) != "file":
+        raise InstallError("NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver is not a regular file")
+    embedded = []
+    for name in ("libnmxvt.dylib", "libnvencvt.dylib"):
+        path = os.path.join(macos, name)
+        if os.path.lexists(path):
+            if model.kind_of(path) != "file" or os.path.getsize(path) == 0:
+                raise InstallError("embedded %s is not a non-empty regular file" % name)
+            embedded.append(name)
+    return {"regular_files": len(regular), "embedded": embedded}
+
+
+def _install_kext_dir(ctx: Context, txn: Transaction, component: str, rel: str, src: str) -> int:
+    """Install a kext bundle with a new inode (atomic swap where supported)."""
+    if not os.path.isdir(src):
+        raise InstallError("staged %s is not a directory" % src)
+    info = os.path.join(src, "Contents/Info.plist")
+    res = model.plutil_lint(ctx.runner, info)
+    if not res.ok:
+        raise InstallError("staged %s Info.plist fails plutil -lint" % src)
+    txn.snapshot(component, rel)
+    return _swap_dir(src, ctx.r(rel))
+
+
+def _regenerate_trust_list(ctx: Context, txn: Transaction,
+                           extra_binaries: Iterable[str] = ()) -> dict[str, Any]:
+    """Regenerate and atomically install NMTrustList.kext from the live tree."""
+    work = os.path.join(txn.backup_dir, "staged", "NMTrustList.kext")
+    model.remove_path(work)
+    try:
+        result = trust.emit_trust_list(ctx.root, work, list(extra_binaries))
+    except trust.TrustError as exc:
+        raise InstallError("cannot regenerate NMTrustList.kext from the installed PhxGPU "
+                           "tree (strict AMFI would be left stale): %s" % exc) from exc
+    info = os.path.join(work, "Contents", "Info.plist")
+    res = model.plutil_lint(ctx.runner, info)
+    if not res.ok:
+        raise InstallError("regenerated NMTrustList.kext Info.plist fails plutil -lint")
+    if trust.list_bundle_id(info) != "com.nullarc.NMTrustList":
+        raise InstallError("regenerated NMTrustList.kext has the wrong CFBundleIdentifier")
+    txn.snapshot("nmtrust-list", model.NMTRUST_LIST_KEXT)
+    inode = _swap_dir(work, ctx.r(model.NMTRUST_LIST_KEXT))
+    ctx.say("  [ok] NMTrustList.kext regenerated from the installed PhxGPU tree (inode %d)" % inode)
+    return {"path": model.NMTRUST_LIST_KEXT, "inode": inode,
+            "cdhashes": trust.read_trust_cdhashes(info),
+            "generator": result.get("stdout", "")}
+
+
+def _required_auxkc_ids(ctx: Context, *, include_phxaccel: bool) -> list[str]:
+    required: list[str] = []
+    if include_phxaccel:
+        required.append("com.luuumi.PhxAccel")
+    for live_path, bundle_id in ((model.NMTRUST_LIST_KEXT, "com.nullarc.NMTrustList"),
+                                 (model.NMTRUST_KEXT, "com.nullarc.NMTrust")):
+        if os.path.isdir(ctx.r(live_path)):
+            required.append(bundle_id)
+    return required
+
+
+def _publish_auxkc(ctx: Context, txn: Transaction, *, include_phxaccel: bool,
+                   preserved_ids: list[str]) -> dict[str, Any]:
+    """Build, verify and publish a new AuxKC; refuse to drop required kexts."""
+    model.require_sip_relaxed(ctx.runner, "rebuild the Auxiliary kernel collection")
+    txn.snapshot("phxaccel", model.AUXKC)
+    new_kc = ctx.r(model.AUXKC) + ".nullarc-new.%d" % os.getpid()
+    model.remove_path(new_kc)
+    try:
+        result = model.kmutil_create_aux(ctx.runner, ctx.root, new_kc,
+                                         include_phxaccel=include_phxaccel)
+        if not result.ok:
+            raise InstallError("kmutil create failed: %s" % (
+                (result.stderr or result.stdout).strip()))
+        if not os.path.exists(new_kc):
+            raise InstallError("kmutil create reported success but produced no collection")
+        entries = model.kmutil_inspect(ctx.runner, new_kc)
+        missing = [bid for bid in preserved_ids if bid not in entries]
+        for bid in _required_auxkc_ids(ctx, include_phxaccel=include_phxaccel):
+            if bid not in entries and bid not in missing:
+                missing.append(bid)
+        if missing:
+            raise InstallError("AuxKC rebuild dropped required kext(s): %s -- refusing to publish" %
+                               ", ".join(missing))
+        os.replace(new_kc, ctx.r(model.AUXKC))
+    finally:
+        model.remove_path(new_kc)
+    return {"path": model.AUXKC, "preserved": sorted(preserved_ids),
+            "required": _required_auxkc_ids(ctx, include_phxaccel=include_phxaccel)}
+
+
 def step_phxaccel(ctx: Context, txn: Transaction) -> dict[str, Any]:
     src = stage_phxaccel(ctx)
     assert src is not None
@@ -411,27 +596,10 @@ def step_phxaccel(ctx: Context, txn: Transaction) -> dict[str, Any]:
     os.rename(staged, target)
     model.apply_owner(target, 0, 0)
 
-    new_kc = ctx.r(model.AUXKC) + ".nullarc-new.%d" % os.getpid()
-    model.remove_path(new_kc)
-    try:
-        result = model.kmutil_create_aux(ctx.runner, ctx.root, new_kc, include_phxaccel=True)
-        if not result.ok:
-            raise InstallError("kmutil create failed: %s" % (
-                (result.stderr or result.stdout).strip()))
-        if not os.path.exists(new_kc):
-            raise InstallError("kmutil create reported success but produced no collection")
-        entries = model.kmutil_inspect(ctx.runner, new_kc)
-        missing = [bid for bid in preserved_ids if bid not in entries]
-        if "com.luuumi.PhxAccel" not in entries:
-            missing.append("com.luuumi.PhxAccel")
-        if missing:
-            raise InstallError("AuxKC rebuild dropped required kext(s): %s -- refusing to publish" %
-                               ", ".join(missing))
-        os.replace(new_kc, ctx.r(model.AUXKC))
-    finally:
-        model.remove_path(new_kc)
+    aux = _publish_auxkc(ctx, txn, include_phxaccel=True, preserved_ids=preserved_ids)
     ctx.say("  [ok] AuxKC rebuilt, preserved: %s" % (", ".join(preserved_ids) or "(none)"))
-    return {"step": "phxaccel", "preserved": preserved_ids, "path": model.AUXKC}
+    return {"step": "phxaccel", "preserved": preserved_ids, "path": model.AUXKC,
+            "required": aux["required"]}
 
 
 def step_daemons(ctx: Context, txn: Transaction) -> dict[str, Any]:
@@ -463,6 +631,25 @@ def step_daemons(ctx: Context, txn: Transaction) -> dict[str, Any]:
         _install_file(src, dest, 0o755)
         scripts.append(name)
 
+    assets: list[str] = []
+    for name, mode in model.NULLARC_DAEMON_ASSETS.items():
+        src = stage_script(ctx, name)
+        if not src:
+            continue
+        if ctx.dry_run:
+            ctx.say("  [plan] runner asset %s -> %s/%s" % (src, model.NULLARC_SUPPORT, name))
+            continue
+        txn.snapshot("daemons", model.NULLARC_SUPPORT)
+        dest = ctx.r(model.NULLARC_SUPPORT + "/" + name)
+        _install_file(src, dest, mode)
+        assets.append(name)
+
+    # A staged legacy phxboot plist is never freshly installed.
+    for name in model.LEGACY_DAEMONS:
+        if stage_daemon(ctx, name):
+            ctx.say("  [--] ignoring staged legacy daemon %s (v0.4.0 uses local.phxv2startup)" %
+                    name)
+
     if not ctx.dry_run and not ctx.root:
         # Only on a real root; offline roots have no launchd.
         for name in installed_plists:
@@ -473,10 +660,52 @@ def step_daemons(ctx: Context, txn: Transaction) -> dict[str, Any]:
                                             ctx.r(model.LAUNCHDAEMONS + "/" + name)],
                            check=False, mutating=True)
     if not ctx.dry_run:
-        ctx.say("  [ok] daemons installed: %s; scripts: %s; skipped: %s" % (
+        ctx.say("  [ok] daemons installed: %s; scripts: %s; assets: %s; skipped: %s" % (
             ", ".join(installed_plists) or "(none)", ", ".join(scripts) or "(none)",
-            ", ".join(skipped) or "(none)"))
-    return {"step": "daemons", "plists": installed_plists, "scripts": scripts, "skipped": skipped}
+            ", ".join(assets) or "(none)", ", ".join(skipped) or "(none)"))
+    return {"step": "daemons", "plists": installed_plists, "scripts": scripts,
+            "assets": assets, "skipped": skipped}
+
+
+def step_nmtrust_list(ctx: Context, txn: Transaction) -> dict[str, Any]:
+    """Install NMTrust.kext and (re)generate NMTrustList.kext for strict AMFI."""
+    staged_kext = stage_nmtrust_kext(ctx)
+    staged_list = stage_nmtrust_list(ctx)
+    active = _nmtrust_active(ctx) or bool(staged_kext) or bool(staged_list)
+    if not active:
+        if ctx.dry_run:
+            ctx.say("  [plan] nmtrust-list: no staged or installed NMTrust assets; skipped")
+        return {"step": "nmtrust-list", "skipped": True}
+
+    if ctx.dry_run:
+        if staged_kext:
+            ctx.say("  [plan] nmtrust-list: install %s -> %s" %
+                    (staged_kext, model.NMTRUST_KEXT))
+        ctx.say("  [plan] nmtrust-list: regenerate NMTrustList.kext from the installed "
+                "PhxGPU tree, rebuild AuxKC%s" %
+                ("" if "phxaccel" in ctx.components else " (PhxAccel preserved)"))
+        return {"step": "nmtrust-list", "planned": True}
+
+    installed_kext = None
+    inode = None
+    if staged_kext:
+        verify = model.codesign_verify(ctx.runner, staged_kext, deep=True)
+        if not verify.ok:
+            raise InstallError("staged NMTrust.kext failed codesign verification")
+        inode = _install_kext_dir(ctx, txn, "nmtrust-list", model.NMTRUST_KEXT, staged_kext)
+        installed_kext = {"path": model.NMTRUST_KEXT, "inode": inode}
+        ctx.say("  [ok] NMTrust.kext installed (inode %d)" % inode)
+
+    # Always regenerate from the exact installed PhxGPU bytes; a bundled
+    # NMTrustList.kext can be stale the moment nvmtl was updated.
+    list_report = _regenerate_trust_list(ctx, txn)
+
+    if "phxaccel" not in ctx.components:
+        preserved_ids = sorted(_preserved_before_auxkc(ctx))
+        _publish_auxkc(ctx, txn, include_phxaccel=os.path.isdir(ctx.r(model.PHXACCEL_KEXT)),
+                       preserved_ids=preserved_ids)
+        ctx.say("  [ok] AuxKC republished for the strict-AMFI stack")
+    return {"step": "nmtrust-list", "kext": installed_kext, "list": list_report}
 
 
 class _EfiMount:
@@ -593,12 +822,59 @@ def step_efi(ctx: Context, txn: Transaction) -> dict[str, Any]:
                 "cdhash": ident.get("CDHash", ""), "mounted_by_us": efi.mounted_by_us}
 
 
+def step_nmtrust_efi(ctx: Context, txn: Transaction) -> dict[str, Any]:
+    """Opt-in: install NMTrust.kext into the OpenCore ESP."""
+    src = stage_nmtrust_efi(ctx)
+    if not src:
+        if ctx.dry_run:
+            ctx.say("  [plan] nmtrust-efi: no staged EFI/OC/Kexts/NMTrust.kext; skipped")
+        return {"step": "nmtrust-efi", "skipped": True}
+    if ctx.dry_run:
+        ctx.say("  [plan] nmtrust-efi: mount %s, install EFI/OC/Kexts/NMTrust.kext, "
+                "verify codesign, unmount" % ctx.efi_device)
+        return {"step": "nmtrust-efi", "planned": True}
+
+    lint = model.plutil_lint(ctx.runner, os.path.join(src, "Contents/Info.plist"))
+    if not lint.ok:
+        raise InstallError("staged NMTrust.kext Info.plist fails plutil -lint")
+    verify = model.codesign_verify(ctx.runner, src, deep=True)
+    if not verify.ok:
+        raise InstallError("staged EFI NMTrust.kext failed codesign verification")
+    with _EfiMount(ctx) as efi:
+        target = os.path.join(efi.path, "EFI/OC/Kexts/NMTrust.kext")
+        rel = "/" + os.path.relpath(target, ctx.root) if ctx.root else target
+        txn.snapshot("nmtrust-efi", rel)
+        temp = target + ".nullarc-new.%d" % os.getpid()
+        model.remove_path(temp)
+        _copy_bundle(ctx, src, temp)
+        if model.kind_of(target) == "dir":
+            old = target + ".nullarc-old.%d" % os.getpid()
+            model.remove_path(old)
+            os.rename(target, old)
+            os.rename(temp, target)
+            model.remove_path(old)
+        else:
+            model.remove_path(target)
+            os.rename(temp, target)
+        verify = model.codesign_verify(ctx.runner, target, deep=True)
+        if not verify.ok:
+            raise InstallError("installed EFI NMTrust.kext fails codesign verification")
+        if efi.mounted_by_us:
+            efi.remount()
+            if model.codesign_verify(ctx.runner, target, deep=True).ok is False:
+                raise InstallError("cold-remount NMTrust.kext verification failed")
+    ctx.say("  [ok] NMTrust.kext installed in EFI")
+    return {"step": "nmtrust-efi", "path": model.NMTRUST_EFI_KEXT}
+
+
 STEPS = {
     "nvrm-conf": step_nvrm,
     "nvmtl": step_nvmtl,
+    "nmtrust-list": step_nmtrust_list,
     "phxaccel": step_phxaccel,
     "daemons": step_daemons,
     "phxbringup-efi": step_efi,
+    "nmtrust-efi": step_nmtrust_efi,
 }
 
 
@@ -613,6 +889,7 @@ def _ordered(components: Iterable[str], order: tuple[str, ...]) -> list[str]:
 
 def install(ctx: Context, components: Iterable[str]) -> dict[str, Any]:
     selected = _ordered(components, INSTALL_ORDER)
+    ctx.components = list(selected)
     preflight(ctx, selected)
     report: dict[str, Any] = {"tool": "nullarc-installer", "command": "install",
                               "root": ctx.root or "/", "dry_run": ctx.dry_run,
@@ -650,6 +927,14 @@ def install(ctx: Context, components: Iterable[str]) -> dict[str, Any]:
                 raise InstallError("%s; automatic rollback also failed: %s" % (exc, rollback_exc))
         txn.cleanup()
         raise InstallError(str(exc)) from exc
+    # Keep an offline copy of PhxGPU for macOS-OTA wipe recovery.  A snapshot
+    # failure does not undo a good install; it is reported so the operator can
+    # re-run restore-phxgpu's prerequisite explicitly.
+    try:
+        report["ota_snapshot"] = ota.create_snapshot(ctx.root)
+    except (OSError, ota.OtaError) as exc:
+        report["ota_snapshot"] = {"error": str(exc)}
+        ctx.say("WARNING: could not capture the PhxGPU OTA snapshot: %s" % exc)
     report["backup_dir"] = txn.backup_dir
     report["manifest"] = os.path.join(txn.backup_dir, "manifest.json")
     report["rollback_script"] = os.path.join(txn.backup_dir, "rollback.sh")
@@ -670,13 +955,16 @@ def report_preserved(report: dict[str, Any]) -> list[str]:
 
 def _uninstall_daemons(ctx: Context, txn: Transaction) -> dict[str, Any]:
     removed: list[str] = []
-    for name in model.NULLARC_DAEMONS:
+    # Managed v0.4.0 daemons plus the deprecated phxboot plist: removing the
+    # legacy file is the safe migration path.
+    for name in tuple(model.NULLARC_DAEMONS) + tuple(model.LEGACY_DAEMONS):
         rel = model.LAUNCHDAEMONS + "/" + name
         path = ctx.r(rel)
         if not os.path.lexists(path):
             continue
         if ctx.dry_run:
-            ctx.say("  [plan] remove %s" % rel)
+            ctx.say("  [plan] remove %s%s" % (
+                rel, " (legacy)" if name in model.LEGACY_DAEMONS else ""))
             continue
         label = name[:-len(".plist")]
         if not ctx.root:
@@ -786,6 +1074,48 @@ def _rebuild_auxkc_without_phxaccel(ctx: Context, txn: Transaction) -> dict[str,
     return {"step": "phxaccel", "preserved": preserved_ids}
 
 
+def _uninstall_nmtrust_list(ctx: Context, txn: Transaction) -> dict[str, Any]:
+    removed: list[str] = []
+    for rel in (model.NMTRUST_LIST_KEXT, model.NMTRUST_KEXT):
+        path = ctx.r(rel)
+        if not os.path.lexists(path):
+            continue
+        if ctx.dry_run:
+            ctx.say("  [plan] remove %s" % rel)
+            continue
+        txn.snapshot("nmtrust-list", rel)
+        model.remove_path(path)
+        removed.append(rel)
+    if ctx.dry_run:
+        if "phxaccel" not in ctx.components:
+            ctx.say("  [plan] rebuild AuxKC without the removed NMTrust kexts")
+        return {"step": "nmtrust-list", "planned": True, "removed": removed}
+    if "phxaccel" not in ctx.components and removed:
+        preserved_ids = sorted(_preserved_before_auxkc(ctx))
+        _publish_auxkc(ctx, txn, include_phxaccel=os.path.isdir(ctx.r(model.PHXACCEL_KEXT)),
+                       preserved_ids=preserved_ids)
+        ctx.say("  [ok] AuxKC rebuilt without the removed NMTrust kexts")
+    if not ctx.dry_run:
+        ctx.say("  [ok] removed %d NMTrust path(s)" % len(removed))
+    return {"step": "nmtrust-list", "removed": removed}
+
+
+def _uninstall_nmtrust_efi(ctx: Context, txn: Transaction) -> dict[str, Any]:
+    with _EfiMount(ctx) as efi:
+        target = os.path.join(efi.path, "EFI/OC/Kexts/NMTrust.kext")
+        if not os.path.lexists(target):
+            ctx.say("  [--] EFI NMTrust.kext not present")
+            return {"step": "nmtrust-efi", "removed": []}
+        if ctx.dry_run:
+            ctx.say("  [plan] remove %s" % target)
+            return {"step": "nmtrust-efi", "planned": True}
+        rel = "/" + os.path.relpath(target, ctx.root) if ctx.root else target
+        txn.snapshot("nmtrust-efi", rel)
+        model.remove_path(target)
+    ctx.say("  [ok] EFI NMTrust.kext removed")
+    return {"step": "nmtrust-efi", "removed": [target]}
+
+
 def _uninstall_efi(ctx: Context, txn: Transaction) -> dict[str, Any]:
     with _EfiMount(ctx) as efi:
         target = os.path.join(efi.path, "EFI/OC/Kexts/PhxBringup.kext")
@@ -806,17 +1136,20 @@ UNINSTALL_STEPS = {
     "daemons": _uninstall_daemons,
     "nvmtl": _uninstall_nvmtl,
     "nvrm-conf": _uninstall_nvrm,
+    "nmtrust-list": _uninstall_nmtrust_list,
     "phxaccel": _rebuild_auxkc_without_phxaccel,
     "phxbringup-efi": _uninstall_efi,
+    "nmtrust-efi": _uninstall_nmtrust_efi,
 }
 
 
 def uninstall(ctx: Context, components: Iterable[str]) -> dict[str, Any]:
     selected = _ordered(components, UNINSTALL_ORDER)
+    ctx.components = list(selected)
     report: dict[str, Any] = {"tool": "nullarc-installer", "command": "uninstall",
                               "root": ctx.root or "/", "dry_run": ctx.dry_run,
                               "components": selected, "steps": []}
-    if "phxaccel" in selected and not ctx.dry_run:
+    if ("phxaccel" in selected or "nmtrust-list" in selected) and not ctx.dry_run:
         model.require_sip_relaxed(ctx.runner, "rebuild the Auxiliary kernel collection")
     if ctx.dry_run:
         ctx.say("== uninstall --dry-run (no filesystem changes)")

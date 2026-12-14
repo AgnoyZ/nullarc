@@ -18,6 +18,7 @@ from typing import Any
 
 from . import __version__
 from . import model
+from . import trust
 
 _LOADED_RE = re.compile(
     r"^\s*\d+\s+\d+\s+\S+\s+\S+\s+\S+\s+(?P<id>\S+)\s+\((?P<version>[^)]*)\)\s+"
@@ -109,7 +110,8 @@ def _scan_backups(root: str) -> list[dict[str, Any]]:
         for pattern, bucket in (("rollback*.sh", scripts), ("manifest.json", manifests),
                                 ("manifest.tsv", manifests)):
             bucket.extend(sorted(glob.glob(os.path.join(entry.path, pattern))))
-            bucket.extend(sorted(glob.glob(os.path.join(entry.path, "*", pattern))))
+            bucket.extend(sorted(p for p in glob.glob(os.path.join(entry.path, "*", pattern))
+                                 if os.path.basename(os.path.dirname(p)) != "ota-phxgpu"))
         row: dict[str, Any] = {"dir": entry.path, "rollback_scripts": [], "manifests": manifests}
         for script in scripts:
             try:
@@ -157,6 +159,7 @@ def collect_audit(root: str, runner: model.Runner) -> dict[str, Any]:
         "kill_switches": {},
         "backups": _scan_backups(root),
         "issues": [],
+        "warnings": [],
     }
 
     # -- Metal plugin ------------------------------------------------------
@@ -212,6 +215,52 @@ def collect_audit(root: str, runner: model.Runner) -> dict[str, Any]:
         phxaccel["binary_sha256"] = model.sha256_file(binary)
     data["components"]["phxaccel"] = phxaccel
 
+    # -- strict AMFI: NMTrust + NMTrustList ---------------------------------
+    nmtrust_list = model.rooted(root, model.NMTRUST_LIST_KEXT)
+    nmtrust_kext = model.rooted(root, model.NMTRUST_KEXT)
+    list_info = os.path.join(nmtrust_list, "Contents/Info.plist")
+    nmtrust: dict[str, Any] = {
+        "list_kext": _file_report(nmtrust_list),
+        "kext": _file_report(nmtrust_kext),
+        "list_info": _file_report(list_info),
+        "bundle_id": trust.list_bundle_id(list_info) if os.path.isfile(list_info) else "",
+        "auxkc_membership": {},
+    }
+    ota_manifest = os.path.join(model.rooted(root, model.OTA_BACKUP), "manifest.json")
+    nmtrust["trust"] = trust.trust_status(root, ota_manifest=ota_manifest)
+    nullarc_ids = {row["bundle_id"] for row in data["auxkc"].get("nullarc", [])}
+    for bundle_id in ("com.nullarc.NMTrustList", "com.nullarc.NMTrust"):
+        nmtrust["auxkc_membership"][bundle_id] = bundle_id in nullarc_ids
+    status = nmtrust["trust"]
+    if status.get("present"):
+        if nmtrust["bundle_id"] != "com.nullarc.NMTrustList":
+            data["issues"].append(
+                "NMTrustList.kext has the wrong CFBundleIdentifier %r" % nmtrust["bundle_id"])
+        if status.get("missing"):
+            data["issues"].append(
+                "NMTrustList.kext is missing CDHashes for %d installed image(s)" %
+                len(status["missing"]))
+        if status.get("extra"):
+            data["issues"].append(
+                "NMTrustList.kext lists %d CDHash(es) that match no installed image" %
+                len(status["extra"]))
+        if status.get("stale"):
+            data["issues"].append(
+                "NMTrustList.kext carries %d stale CDHash(es) from an older PhxGPU snapshot" %
+                len(status["stale"]))
+        if status.get("unreadable"):
+            data["issues"].append(
+                "NMTrustList.kext cannot be verified: %d image(s) are unsigned/unreadable" %
+                len(status["unreadable"]))
+    elif os.path.isdir(nmtrust_kext):
+        data["issues"].append(
+            "NMTrust.kext is installed but NMTrustList.kext is missing (strict AMFI would "
+            "reject every driver image)")
+    if os.path.isdir(nmtrust_kext) and not nmtrust["auxkc_membership"]["com.nullarc.NMTrust"]:
+        data["warnings"].append(
+            "NMTrust.kext is present in /Library/Extensions but is not an AuxKC member")
+    data["components"]["nmtrust-list"] = nmtrust
+
     # -- EFI ---------------------------------------------------------------
     efi: dict[str, Any] = {
         "mount_point": efi_mount,
@@ -221,7 +270,9 @@ def collect_audit(root: str, runner: model.Runner) -> dict[str, Any]:
                     (bool(root) or os.path.ismount(efi_mount))),
         "kext_path": efi_kext,
         "kext_exists": os.path.exists(efi_kext),
+        "nmtrust_kext_path": os.path.join(efi_mount, "EFI/OC/Kexts/NMTrust.kext"),
     }
+    efi["nmtrust_kext_exists"] = os.path.exists(efi["nmtrust_kext_path"])
     efibin = os.path.join(efi_kext, "Contents/MacOS/PhxBringup")
     if os.path.exists(efibin):
         efi["binary_sha256"] = model.sha256_file(efibin)
@@ -233,6 +284,7 @@ def collect_audit(root: str, runner: model.Runner) -> dict[str, Any]:
     # -- daemons -----------------------------------------------------------
     launch = model.rooted(root, model.LAUNCHDAEMONS)
     present = []
+    legacy_present = []
     unmanaged = []
     try:
         names = sorted(n for n in os.listdir(launch) if n.endswith(".plist"))
@@ -241,14 +293,24 @@ def collect_audit(root: str, runner: model.Runner) -> dict[str, Any]:
     for name in names:
         if name in model.NULLARC_DAEMONS:
             present.append(name)
+        elif name in model.LEGACY_DAEMONS:
+            legacy_present.append(name)
         elif name.startswith("local.nullarc.") or name == "local.phxboot.plist":
             unmanaged.append(name)
+    if legacy_present:
+        data["warnings"].append(
+            "legacy daemon %s is present; v0.4.0 uses local.phxv2startup.plist "
+            "(uninstall or migrate removes it safely)" % ", ".join(legacy_present))
     support = model.rooted(root, model.NULLARC_SUPPORT)
     scripts = {}
     for name in model.NULLARC_DAEMON_SCRIPTS:
         scripts[name] = os.path.exists(os.path.join(support, name))
-    data["daemons"] = {"managed_present": present, "unmanaged_nullarc": unmanaged,
-                       "support_dir": support, "support_scripts": scripts}
+    assets = {}
+    for name in model.NULLARC_DAEMON_ASSETS:
+        assets[name] = os.path.exists(os.path.join(support, name))
+    data["daemons"] = {"managed_present": present, "legacy_present": legacy_present,
+                       "unmanaged_nullarc": unmanaged, "support_dir": support,
+                       "support_scripts": scripts, "support_assets": assets}
 
     # -- kill switches -----------------------------------------------------
     for path in model.KILL_SWITCHES:
@@ -319,10 +381,27 @@ def render_text(data: dict[str, Any]) -> str:
     else:
         add("  [--] PhxAccel.kext missing")
 
+    nmtrust = data["components"]["nmtrust-list"]
+    status = nmtrust.get("trust") or {}
+    if status.get("present"):
+        add("  %s NMTrustList.kext cdhashes=%d missing=%d extra=%d stale=%d" % (
+            _mark(status.get("ok")),
+            len(status.get("cdhashes", [])), len(status.get("missing", [])),
+            len(status.get("extra", [])), len(status.get("stale", []))))
+    elif nmtrust["list_kext"]["exists"]:
+        add("  [!!] NMTrustList.kext present but unreadable")
+    else:
+        add("  [--] NMTrustList.kext absent (strict AMFI inactive or not installed)")
+    if nmtrust["kext"]["exists"]:
+        add("       NMTrust.kext present, AuxKC member=%s" %
+            nmtrust["auxkc_membership"].get("com.nullarc.NMTrust"))
+
     efi = data["components"]["phxbringup-efi"]
     if efi["mounted"]:
         add("  %s PhxBringup.kext in EFI sha256=%s" % (
             _mark(efi.get("kext_exists")), efi.get("binary_sha256", "absent")[:16]))
+        if efi.get("nmtrust_kext_exists"):
+            add("       NMTrust.kext also in EFI")
     else:
         add("  [--] EFI volume not mounted (audit is read-only; install --dry-run never mounts)")
 
@@ -343,7 +422,12 @@ def render_text(data: dict[str, Any]) -> str:
 
     add("== daemons")
     add("  managed present : %s" % (", ".join(data["daemons"]["managed_present"]) or "(none)"))
+    add("  legacy present  : %s" % (", ".join(data["daemons"].get("legacy_present") or []) or "(none)"))
     add("  unmanaged nullarc: %s" % (", ".join(data["daemons"]["unmanaged_nullarc"]) or "(none)"))
+    missing_assets = [name for name, present in
+                      data["daemons"].get("support_assets", {}).items() if not present]
+    if missing_assets:
+        add("  optional assets : %s" % ", ".join(missing_assets))
 
     add("== kill switches")
     for name, present in data["kill_switches"].items():
@@ -364,6 +448,10 @@ def render_text(data: dict[str, Any]) -> str:
         elif row["manifests"]:
             add("  [--] %s manifests=%d (no rollback script)" %
                 (row["dir"], len(row["manifests"])))
+    if data.get("warnings"):
+        add("== warnings")
+        for warning in data["warnings"]:
+            add("  [--] %s" % warning)
     if data["issues"]:
         add("== issues")
         for issue in data["issues"]:

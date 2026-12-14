@@ -333,17 +333,23 @@ def host_state():
     }
 
 
-def build_manifest(extra_paths):
+def build_manifest(extra_paths, root=""):
     entries = []
     seen = set()
+
+    def _rooted(live_path):
+        if root in (None, "", "/"):
+            return live_path
+        return os.path.join(root.rstrip("/"), live_path.lstrip("/"))
+
     for bundle in DEFAULT_BUNDLES:
-        for exe in bundle_executables(bundle):
+        for exe in bundle_executables(_rooted(bundle)):
             real = safe_realpath(exe)
             if real not in seen:
                 seen.add(real)
                 entries.append(image_entry(exe))
     for directory in DEFAULT_DYLIB_DIRS:
-        for lib in dylibs_in(directory):
+        for lib in dylibs_in(_rooted(directory)):
             real = safe_realpath(lib)
             if real not in seen:
                 seen.add(real)
@@ -421,14 +427,18 @@ def verify(manifest_path):
     return 0 if drift == 0 else 1
 
 
-def emit_trust_list_kext(extra_paths, out_dir):
-    """Write <out_dir>/NMTrustList.kext/Contents/Info.plist from the live GPU tree plus --extra-binary.
+def emit_trust_list_kext(extra_paths, out_dir, gpu_root=None):
+    """Write <out_dir>/Contents/Info.plist from the live GPU tree plus --extra-binary.
 
-    Every image must be signed and this tool's parsed cdhash must match `codesign -dvvv` exactly: NMTrust is
-    fail-closed, so an image with no CodeDirectory cannot be allow-listed and is a hard error, not a warning.
+    ``gpu_root`` remaps the PhxGPU tree into a fake root (``--root``); the
+    installer uses exactly this entry point so the list always describes the
+    bytes that were just installed.  Every image must be signed and this
+    tool's parsed cdhash must match `codesign -dvvv` exactly: NMTrust is
+    fail-closed, so an image with no CodeDirectory cannot be allow-listed and
+    is a hard error, not a warning.
     Duplicate 20-byte cdhashes (the live tree ships several identical dylibs) are stored once.
     """
-    paths = [os.path.join(GPU_ROOT, rel) for rel in TRUST_IMAGES]
+    paths = [os.path.join(gpu_root or GPU_ROOT, rel) for rel in TRUST_IMAGES]
     paths.extend(extra_paths)
 
     rows = []
@@ -489,6 +499,8 @@ def emit_trust_list_kext(extra_paths, out_dir):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Compute/verify NMTrust CDHash manifests (offline).")
+    ap.add_argument("--root", default="", metavar="DIR",
+                    help="map every live system path under DIR (offline/fake-root testing)")
     ap.add_argument("--json", metavar="PATH", help="write the manifest JSON here")
     ap.add_argument("--verify", metavar="MANIFEST", help="verify a previously written manifest")
     ap.add_argument("--extra", action="append", default=[], metavar="PATH",
@@ -499,16 +511,23 @@ def main(argv=None):
     ap.add_argument("--emit-trust-list-kext", metavar="DIR",
                     help="write DIR/Contents/Info.plist (pass the NMTrustList.kext directory) from the live GPU "
                          "tree + --extra-binary")
+    ap.add_argument("--gpu-root", metavar="DIR",
+                    help="explicit PhxGPU tree (default: GPU_ROOT, remapped by --root)")
     ap.add_argument("--quiet", action="store_true", help="only print the JSON")
     args = ap.parse_args(argv)
 
+    root = "" if args.root in (None, "", "/") else args.root
+    gpu_root = args.gpu_root
+    if gpu_root is None and root:
+        gpu_root = os.path.join(root.rstrip("/"), GPU_ROOT.lstrip("/"))
+
     if args.emit_trust_list_kext:
-        return emit_trust_list_kext(args.extra_binary, args.emit_trust_list_kext)
+        return emit_trust_list_kext(args.extra_binary, args.emit_trust_list_kext, gpu_root=gpu_root)
 
     if args.verify:
         return verify(args.verify)
 
-    manifest = build_manifest(args.extra)
+    manifest = build_manifest(args.extra, root=root)
     if args.json:
         with open(args.json, "w", encoding="utf-8") as fh:
             json.dump(manifest, fh, indent=2, sort_keys=True)
