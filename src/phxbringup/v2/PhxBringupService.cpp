@@ -2396,24 +2396,21 @@ const char *PhxBringup::VcnHw::arenaBackingName() const {
 }
 
 bool PhxBringup::VcnHw::plannedArena(uint64_t *offOut, uint64_t *bytesOut) const {
-    if (!d || !d->fbMcBase_) return false;
-    const int32_t src = __atomic_load_n(&arenaSource_, __ATOMIC_ACQUIRE);
-    if (src != 0 && d->uma_.mode() >= 1) {
-        if (offOut) *offOut = 0;
-        if (bytesOut) *bytesOut = PHXN_VCN_MAX_MC_ARENA;
-        return true;
-    }
-    if (!d->fbPhys_) return false;
+    if (!d || !d->fbMcBase_ || !d->fbPhys_) return false;
     uint32_t ringDwords = ringDwords_;
     if (ringDwords < PHXN_VCN_MIN_RING_DW || ringDwords > PHXN_VCN_MAX_RING_DW ||
         (ringDwords & (ringDwords - 1u)))
         ringDwords = PHXN_VCN_DEFAULT_RING_DW;
     const uint64_t end = kVcnWindowsOff + phx_vcn40::kStackBytes + phx_vcn40::kContextBytes +
                          phx_vcn40::kFwSharedBytes + static_cast<uint64_t>(ringDwords) * 4u + kVcnFencePageBytes;
-    const phx::vcn::ArenaRegion r = phx::vcn::planArenaRegion(end, d->fbAperLen_, d->fbSize_, PHXN_VCN_MAX_MC_ARENA);
-    if (!r.ok) return false;
-    if (offOut) *offOut = r.off;
-    if (bytesOut) *bytesOut = r.bytes;
+    phx::vcn::CoherentArenaCandidate cands[phx::vcn::kMaxCoherentArenaCandidates];
+    const int32_t src = __atomic_load_n(&arenaSource_, __ATOMIC_ACQUIRE);
+    const uint32_t n = phx::vcn::planCoherentArenaCandidates(
+        src != 0, d->uma_.mode() >= 1, end, d->fbAperLen_, d->fbSize_, PHXN_VCN_MAX_MC_ARENA, cands,
+        phx::vcn::kMaxCoherentArenaCandidates);
+    if (n == 0) return false;
+    if (offOut) *offOut = cands[0].backing == phx::vcn::CoherentArenaCandidate::BackingBar0 ? cands[0].off : 0;
+    if (bytesOut) *bytesOut = cands[0].bytes;
     return true;
 }
 
@@ -2426,35 +2423,39 @@ phx::Status PhxBringup::VcnHw::initCoherentIdentity() {
 
     bool reserved = false;
     const int32_t src = __atomic_load_n(&arenaSource_, __ATOMIC_ACQUIRE);
-    // Opt-in high-UMA slice (128 MiB / 64 MiB): zeroed in bounded <= 4 MiB chunks, NO permanent alias map.
-    if (src != 0 && d->uma_.mode() >= 1) {
-        phx::uma::HighUmaAllocator::Allocation a{};
-        phx::Status as = d->uma_.alloc(kVcnUmaOwnerId, PHXN_VCN_MAX_MC_ARENA, phx::vcn::kArenaAlign, &a);
-        if (as != phx::Status::Ok)
-            as = d->uma_.alloc(kVcnUmaOwnerId, PHXN_VCN_MAX_MC_ARENA / 2ull, phx::vcn::kArenaAlign, &a);
-        if (as == phx::Status::Ok) {
-            umaAlloc_ = a;
-            umaHeld_ = true;
-            arenaRegionOff_ = a.vramOffset;
-            arenaPoolBytes_ = a.bytes;
-            arenaRegionBytes_ = a.bytes;
-            arenaBacking_ = kBackingUmaChunk;
+    // Ordered candidates: opt-in high-UMA 128 MiB -> 64 MiB, then the hardware-proven 58 MiB BAR0
+    // carve-out. Legacy debug.phx_vcn_arena_source=0 selects only the BAR0 candidate. UMA slices are
+    // zeroed in bounded <= 4 MiB chunks and keep NO permanent alias map.
+    phx::vcn::CoherentArenaCandidate cands[phx::vcn::kMaxCoherentArenaCandidates];
+    const uint32_t ncand = phx::vcn::planCoherentArenaCandidates(
+        src != 0, d->uma_.mode() >= 1, end, d->fbAperLen_, d->fbSize_, PHXN_VCN_MAX_MC_ARENA, cands,
+        phx::vcn::kMaxCoherentArenaCandidates);
+    for (uint32_t i = 0; i < ncand && !reserved; i++) {
+        if (cands[i].backing == phx::vcn::CoherentArenaCandidate::BackingUma) {
+            phx::uma::HighUmaAllocator::Allocation a{};
+            const phx::Status as =
+                d->uma_.alloc(kVcnUmaOwnerId, cands[i].bytes, phx::vcn::kArenaAlign, &a);
+            if (as == phx::Status::Ok) {
+                umaAlloc_ = a;
+                umaHeld_ = true;
+                arenaRegionOff_ = a.vramOffset;
+                arenaPoolBytes_ = a.bytes;
+                arenaRegionBytes_ = a.bytes;
+                arenaBacking_ = kBackingUmaChunk;
+                reserved = true;
+            }
+        } else if (cands[i].backing == phx::vcn::CoherentArenaCandidate::BackingBar0) {
+            arenaRegionOff_ = cands[i].off;
+            arenaPoolBytes_ = cands[i].bytes;
+            arenaRegionBytes_ = cands[i].bytes;
+            arenaBacking_ = kBackingBar0Chunk;
             reserved = true;
         }
     }
-    // Default (or fallback): the hardware-proven 58 MiB BAR0 carve-out (off 0x0C600000), NO permanent alias map.
     if (!reserved) {
-        const phx::vcn::ArenaRegion r =
-            phx::vcn::planArenaRegion(end, d->fbAperLen_, d->fbSize_, PHXN_VCN_MAX_MC_ARENA);
-        if (!r.ok) {
-            arenaRefused_ = true;
-            arenaRefuseWindowsEnd_ = end;
-            return phx::Status::NoResources;
-        }
-        arenaRegionOff_ = r.off;
-        arenaPoolBytes_ = r.bytes;
-        arenaRegionBytes_ = r.bytes;
-        arenaBacking_ = kBackingBar0Chunk;
+        arenaRefused_ = true;
+        arenaRefuseWindowsEnd_ = end;
+        return phx::Status::NoResources;
     }
     d->vcn_.setLastStep(2);   // pool physical slice reserved (no permanent VA alias)
 

@@ -69,6 +69,42 @@ inline ArenaRegion planArenaRegion(uint64_t windowsEnd, uint64_t aperLen, uint64
     return r;
 }
 
+// Ordered coherent-arena candidates for initCoherentIdentity(). The kernel tries one backing per entry
+// until one succeeds; an empty list means fail closed.
+//   * high-UMA requested and admitted: the full 128 MiB high-UMA slice, then a 64 MiB retry for a
+//     fragmented/degraded UMA pool, then the hardware-proven BAR0 carve-out;
+//   * legacy (debug.phx_vcn_arena_source=0) or UMA unavailable: only the BAR0 carve-out.
+// The 128 -> 64 -> 58 MiB order is pure policy so tests can pin the exact fallback chain without
+// touching a real UMA pool. UMA candidates carry only the allocation request; the allocator assigns
+// off (vramOffset). BAR0 candidates carry the planned geometry from planArenaRegion().
+struct CoherentArenaCandidate {
+    enum Backing : uint32_t { BackingNone = 0, BackingUma = 1, BackingBar0 = 2 };
+    uint32_t backing = BackingNone;
+    uint64_t bytes = 0;
+    uint64_t off = 0;
+};
+
+constexpr uint32_t kMaxCoherentArenaCandidates = 3;
+
+inline uint32_t planCoherentArenaCandidates(bool highUmaRequested, bool umaAvailable,
+                                            uint64_t windowsEnd, uint64_t aperLen, uint64_t fbSize,
+                                            uint64_t maxArenaBytes,
+                                            CoherentArenaCandidate *out, uint32_t maxCandidates) {
+    if (!out || maxCandidates == 0 || maxArenaBytes == 0) return 0;
+    uint32_t n = 0;
+    if (highUmaRequested && umaAvailable) {
+        if (maxArenaBytes >= kArenaMinPool && n < maxCandidates)
+            out[n++] = CoherentArenaCandidate{CoherentArenaCandidate::BackingUma, maxArenaBytes, 0};
+        const uint64_t half = maxArenaBytes / 2ull;
+        if (half >= kArenaMinPool && half < maxArenaBytes && n < maxCandidates)
+            out[n++] = CoherentArenaCandidate{CoherentArenaCandidate::BackingUma, half, 0};
+    }
+    const ArenaRegion r = planArenaRegion(windowsEnd, aperLen, fbSize, maxArenaBytes);
+    if (r.ok && n < maxCandidates)
+        out[n++] = CoherentArenaCandidate{CoherentArenaCandidate::BackingBar0, r.bytes, r.off};
+    return n;
+}
+
 // Plan the coherent-MC arena pool that lives in host system RAM.
 //   windowsEnd      first byte after the VCN kernel windows (a framebuffer-carve-out offset)
 //   fbSize          whole framebuffer carve-out in bytes (0 = unknown, do not bound by it)
