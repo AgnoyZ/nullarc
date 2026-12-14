@@ -2,43 +2,116 @@ name: CI
 
 on:
   push:
-    branches: [ "main", "upstream34/vram-layout-fix" ]
+    branches: [ "main" ]
   pull_request:
-    branches: [ "main", "upstream34/vram-layout-fix" ]
+    branches: [ "main" ]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  build-and-test:
-    runs-on: ubuntu-latest
-
+  offline-matrix:
+    # The Apple framework, Objective-C/Objective-C++ and VideoToolbox suites need
+    # the macOS SDK; libphxvcnvt.dylib is built for x86_64, so use the Intel image.
+    runs-on: macos-15-intel
+    timeout-minutes: 90
     steps:
     - name: Checkout repository
       uses: actions/checkout@v4
 
-    - name: Install dependencies
-      run: |
-        sudo apt-get update
-        sudo apt-get install -y clang make
-
-    - name: Fetch Phoenix firmware fixtures (linux-firmware)
-      run: make fixtures
-
-    - name: Build and run unit tests
-      env:
-        REQUIRE_FIXTURES: "1"
+    - name: Install pinned Vulkan headers
       shell: bash
       run: |
+        set -euo pipefail
+        url="https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/v1.4.362.tar.gz"
+        sha="8ec03e69ddb7281570823509c9d78124d2f4b27f77f5097c99191aa6e2191b1d"
+        curl -fsSL --retry 3 -o "$RUNNER_TEMP/vulkan-headers.tar.gz" "$url"
+        echo "$sha  $RUNNER_TEMP/vulkan-headers.tar.gz" | shasum -a 256 -c -
+        mkdir -p build/ci
+        tar -xzf "$RUNNER_TEMP/vulkan-headers.tar.gz" -C build/ci
+        echo "RTPROBE_VULKAN_INCLUDE=$PWD/build/ci/Vulkan-Headers-1.4.362/include" >> "$GITHUB_ENV"
+
+    - name: Fetch Phoenix firmware fixtures
+      run: make fixtures
+
+    - name: Run core, VCN, VideoToolbox, installer, security and asset suites
+      shell: bash
+      env:
+        REQUIRE_FIXTURES: "1"
+      run: |
+        set -euo pipefail
+        for target in \
+          test-core \
+          test-vcn \
+          test-vt \
+          test-installer \
+          test-security \
+          test-ai \
+          test-mtl-rtprobe-assets \
+          test-phx-mtl-audit-assets
+        do
+          echo "::group::$target"
+          env -u NVMTL_VCN_VT -u NVMTL_VCNVT make "$target"
+          echo "::endgroup::"
+        done
+
+    - name: Run every nmplugin CPU/offline suite
+      shell: bash
+      env:
+        REQUIRE_FIXTURES: "1"
+      run: |
+        set -euo pipefail
+        for target in \
+          test-nmplugin-app-profile-wiring \
+          test-nmplugin-cache-integrity \
+          test-nmplugin-cache-wiring \
+          test-nmplugin-desc-array \
+          test-nmplugin-descriptor-array \
+          test-nmplugin-descriptor-mask \
+          test-nmplugin-device-loss \
+          test-nmplugin-metal-capabilities \
+          test-nmplugin-packed-yuv422 \
+          test-nmplugin-refresh-surface-publish \
+          test-nmplugin-release-logging \
+          test-nmplugin-render-pass-integrity \
+          test-nmplugin-render-surface-clear \
+          test-nmplugin-rt-descriptors \
+          test-nmplugin-sampler-key \
+          test-nmplugin-surface-commit-wait \
+          test-nmplugin-surface-epoch \
+          test-nmplugin-surface-key \
+          test-nmplugin-surfshare \
+          test-nmplugin-vertex-amplification \
+          test-nmplugin-video-decode \
+          test-nmplugin-wave-size
+        do
+          echo "::group::$target"
+          env -u NVMTL_VCN_VT -u NVMTL_VCNVT make "$target"
+          echo "::endgroup::"
+        done
+
+    - name: Run full offline regression suite
+      shell: bash
+      env:
+        REQUIRE_FIXTURES: "1"
+      run: |
         set +e
-        make test CXX=clang++ 2>&1 | tee test.log
+        env -u NVMTL_VCN_VT -u NVMTL_VCNVT make -j4 test 2>&1 | tee test.log
         status=${PIPESTATUS[0]}
         if [ "$status" -ne 0 ]; then
-          # Surface the failing output as an annotation on the PR.
           msg=$(tail -n 25 test.log | sed -e 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
           echo "::error title=Unit tests failed::${msg}"
         fi
         exit "$status"
 
   upstream34-layout:
+    # Transition/reference-branch helpers stay covered by the default branch too.
     runs-on: macos-15-intel
+    timeout-minutes: 30
     steps:
     - name: Checkout complete source history for the pinned upstream baseline
       uses: actions/checkout@v4

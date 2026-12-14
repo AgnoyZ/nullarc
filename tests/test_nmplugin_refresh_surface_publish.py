@@ -18,7 +18,7 @@ BUILD = ROOT / "build/tests/refresh_surface_publish"
 PATCH = ROOT / "tools/build34_refresh_surface_publish.patch"
 BASELINES = {
     Path("src/nmplugin/NVMTLEventSync.m"): "f64ff6d787e9d0f378719af79793a66a03fa5c0eb1d693494f50469d1098ca35",
-    Path("src/nmplugin/NVMTLObjects.m"): "26db0fc5c0eb2d675a9bc7098d9c16ec808e15e868a5780d60a127ddc9e231e8",
+    Path("src/nmplugin/NVMTLObjects.m"): "a2ca1689243d27408a06b946ae12afb0053fc83d5a64b70c99a20537e98bc614",
 }
 
 
