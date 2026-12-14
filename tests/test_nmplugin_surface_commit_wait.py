@@ -53,7 +53,7 @@ class SurfaceCommitWait(unittest.TestCase):
             "xcrun", "clang", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
             "-Wno-unused-parameter", "-fobjc-arc", "-fblocks",
             "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
-            "-fno-omit-frame-pointer", str(path), "-framework", "Foundation",
+            "-fno-omit-frame-pointer", "-I", str(ROOT / "src/nmplugin"), str(path), "-framework", "Foundation",
             "-o", str(cls.binary),
         ], check=True, timeout=60)
 

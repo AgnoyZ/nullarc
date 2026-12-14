@@ -25,16 +25,22 @@ def main():
 
     checks = [
         ("provider registration is implemented", bool(registration)),
-        ("both opt-in spellings are carried into the gate",
-         'nvmtl_vcnvt_opt_in(getenv("NVMTL_VCNVT"), getenv("NMXVT"))' in registration),
+        ("all canonical and legacy spellings are carried into the gate",
+         'nvmtl_vcnvt_enabled(getenv("NVMTL_VCNVT"), getenv("NVMTL_VCN_VT"),' in registration
+         and 'getenv("NMXVT"), getenv("PHXVCNVT_REAL"))' in registration),
         ("registration requires the exact opt-in gate", "nvmtl_nmxvt_registration_allowed" in registration),
         ("conf spelling NVMTL_VCNVT is documented as accepted", "NVMTL_VCNVT" in GATE),
         ("legacy env spelling NMXVT is documented as accepted", "NMXVT" in GATE),
+        ("legacy transport spellings are documented as accepted",
+         "NVMTL_VCN_VT" in GATE and "PHXVCNVT_REAL" in GATE),
         ("opt-in helper only accepts the exact string 1",
          'strcmp(conf_value, "1") == 0' in GATE and 'strcmp(legacy_value, "1") == 0' in GATE),
         ("unset or non-1 falls through to off",
          'if (legacy_value && strcmp(legacy_value, "1") == 0) return legacy_value;' in GATE
          and "return 0;" in GATE),
+        ("unified gate checks all four spellings in precedence order",
+         'const char *const values[] = { canonical, legacy_vcn_vt, legacy_nmxvt, legacy_phx };' in GATE
+         and 'strcmp(value, "1") == 0 ? value : 0;' in GATE),
         ("WindowServer is excluded from registration",
          'strcmp(process_name, "WindowServer") != 0' in GATE),
         ("only the AMD vendor id is accepted", "vendor_id == 0x1002" in GATE),

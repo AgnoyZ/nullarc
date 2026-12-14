@@ -373,10 +373,11 @@ static void nvmtl_nmxvt_register(void)
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         const char *me = getprogname();
-        // Two opt-in spellings: NVMTL_VCNVT=1 in nvrm610.conf (the loader only accepts NVMTL_/NVK_/NVRM_
-        // keys) and the older NMXVT=1 environment spelling. Neither is set, or either is not exactly "1",
-        // means off.
-        const char *enable = nvmtl_vcnvt_opt_in(getenv("NVMTL_VCNVT"), getenv("NMXVT"));
+        // One canonical gate shared with the production VCN UserClient transport: NVMTL_VCNVT=1,
+        // with NVMTL_VCN_VT=1, NMXVT=1 and PHXVCNVT_REAL=1 kept as legacy spellings. The first
+        // non-empty value decides; an explicit "0" disables its lower-priority spellings. Unset is off.
+        const char *enable = nvmtl_vcnvt_enabled(getenv("NVMTL_VCNVT"), getenv("NVMTL_VCN_VT"),
+                                                 getenv("NMXVT"), getenv("PHXVCNVT_REAL"));
         if (!nvmtl_nmxvt_registration_allowed(nvmtl_vk_vendor(), me, enable)) return;
         Dl_info di;
         if (!dladdr((const void *)nvmtl_nmxvt_register, &di) || !di.dli_fname) {

@@ -8,7 +8,8 @@
 //  and hands the resulting CVPixelBuffer back through VTDecoderSessionEmitDecodedFrame.
 //
 //  Fail-closed: no transport means no decoder. Production probes the kernel user client with
-//  phx_vcn::probeUserClientAbi() (NMXAccel first) only when NVMTL_VCN_VT=1 and the kext advertises
+//  phx_vcn::probeUserClientAbi() (NMXAccel first) only when NVMTL_VCNVT=1 (or legacy
+//  NVMTL_VCN_VT=1 / NMXVT=1 / PHXVCNVT_REAL=1) and the kext advertises
 //  PHXN_INFO_VCN; otherwise the factory declines and VideoToolbox falls back. Tests inject either a
 //  MockVcnTransport (PhxVcnVtSetTestTransport) or a real-mode opener (PhxVcnVtSetTestRealOpener).
 //
