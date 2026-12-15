@@ -14,6 +14,7 @@
 
 #include "harness.h"
 #include "mm/surface_share.h"
+#include "ip/mes11_bootstrap.h"
 
 using namespace phx;
 using namespace phx::test;
@@ -145,6 +146,51 @@ void testWiredBudgetInt64Guard(phx_os_ctx *os) {
     CHECK_EQ(b.bytes(), 0ll);
 }
 
+// ---- Item #77: the in-kernel boot bring-up's access contract --------------------------------------------------
+// Selector 128 is root-only, one-shot and takes no address: a non-root caller, an unknown flag bit and a geometry
+// the live registers could not have produced are refused before the first hardware write. The predicate is pure,
+// so it is pinned here as well as in test_mes11_bootstrap.
+struct CountingIo final : phx::ip::BootIo {
+    uint32_t calls = 0;
+    uint32_t rd(uint32_t) override { calls++; return 0; }
+    void wr(uint32_t, uint32_t) override { calls++; }
+    void vramWr(uint64_t, uint32_t) override { calls++; }
+    uint32_t vramRd(uint64_t) override { calls++; return 0; }
+    void doorbell(uint64_t, uint64_t) override { calls++; }
+    void delayUs(uint32_t) override { calls++; }
+    void sleepUs(uint32_t) override { calls++; }
+};
+
+void testBootBringupAccess() {
+    using phx::ip::BootAccess;
+    CHECK(phx::ip::bootAccess(false, false, 0) == BootAccess::NotRoot);
+    CHECK(phx::ip::bootAccess(false, true, 0) == BootAccess::NotRoot);
+    CHECK(phx::ip::bootAccess(true, true, 0) == BootAccess::AlreadyLatched);
+    CHECK(phx::ip::bootAccess(true, false, 0x80000000u) == BootAccess::BadFlags);
+    CHECK(phx::ip::bootAccess(true, false, phx::ip::kBootFlagUnhaltSdma) == BootAccess::Ok);
+
+    CountingIo io;
+    phx::ip::MesBootstrap m;
+    phx::ip::BootGeometry live{};
+    live.mcBase = 0x8000000000ull;
+    live.fbPhys = 0x780000000ull;
+    live.fbBytes = 0x100000000ull;
+    live.apertureBytes = 0x10000000ull;
+    CHECK(m.init(&io, phx::ip::MesBootstrap::derive(live)) == phx::Status::Ok);
+    CHECK(m.bootstrap(0, false) == phx::Status::Unsupported);
+    CHECK(m.bootstrap(0x40000000u, true) == phx::Status::BadArgument);
+    CHECK_EQ(io.calls, 0u);   // neither refusal touched the seam
+    CHECK(!m.latched());
+
+    phx::ip::BootGeometry bad = phx::ip::MesBootstrap::derive(live);
+    bad.mcBase = 0;
+    phx::ip::MesBootstrap b;
+    CHECK(b.init(&io, bad) == phx::Status::BadArgument);
+    CHECK(b.bootstrap(0, true) == phx::Status::NotReady);
+    CHECK_EQ(io.calls, 0u);
+    CHECK(!b.latched());
+}
+
 } // namespace
 
 int main() {
@@ -164,6 +210,7 @@ int main() {
     phx_os_ctx_destroy(os);
 
     testBoTableOverflow(nullptr);   // SimDev owns its own context
+    testBootBringupAccess();
 
     std::printf("v2 security: OK\n");
     return 0;

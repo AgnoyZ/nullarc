@@ -177,6 +177,7 @@ IOReturn IOAccelPhxNativeClient::externalMethod(uint32_t selector, IOExternalMet
     case PHXN_SEL_VCN_STAGE_FW: return doVcnStageFw(a);
     case PHXN_SEL_VCN_ARENA_IO: return doVcnArena(a);
     case PHXN_SEL_VCN_BULK_IO: return doVcnBulk(a);
+    case PHXN_SEL_BOOT_BRINGUP: return doBootBringup(a);
     case PHXN_SEL_DBG_SMU: return doDbgSmu(a);
     case PHXN_SEL_DBG_PSP_RING: return doDbgPspRing(a);
     case PHXN_SEL_DBG_VRAM_READ: return doDbgVramRead(a);
@@ -878,6 +879,20 @@ IOReturn IOAccelPhxNativeClient::doVcnStageFw(IOExternalMethodArguments *a) {
     uint64_t out[4] = {0, 0, 0, 0};
     const IOReturn r = owner_->vcnStageFw(op, offset, size, a->structureInput, out);
     for (int i = 0; i < 4; i++) a->scalarOutput[i] = out[i];
+    return r;
+}
+
+// Selector 128 (Item #77): root-only, one-shot in-kernel boot bring-up. The shape is fixed at two scalars in and
+// eight out with no structure in either direction, so there is no channel for a caller to name an address, an
+// offset, an opcode or a payload. Root is checked first, before any shape or op inspection.
+IOReturn IOAccelPhxNativeClient::doBootBringup(IOExternalMethodArguments *a) {
+    if (!privileged_) return kIOReturnNotPrivileged;
+    if (!shape(a, 2, 8, 0, 0)) return kIOReturnBadArgument;
+    if (a->scalarInput[0] > 0xFFFFFFFFull || a->scalarInput[1] > 0xFFFFFFFFull) return kIOReturnBadArgument;
+    uint64_t out[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    const IOReturn r = owner_->bootBringup(static_cast<uint32_t>(a->scalarInput[0]),
+                                           static_cast<uint32_t>(a->scalarInput[1]), out);
+    for (int i = 0; i < 8; i++) a->scalarOutput[i] = out[i];
     return r;
 }
 

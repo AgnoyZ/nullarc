@@ -22,8 +22,10 @@ Repository: `AgnoyZ/nullarc` (forked from `luuumi-dev/nullarc`).
   - B-frame encode is audited and deferred; the encoder remains IPPP-only until the Mesa/VCN 4.0.2 deltas and VT reorder queue semantics can be verified on hardware ([docs/VCN-402-AV1-VP9-ENC-ENHANCEMENTS.md](docs/VCN-402-AV1-VP9-ENC-ENHANCEMENTS.md)).
 
 ### [KI-05] `phxdebug=1` boot-arg still required by boot-time `mesboot`
-- **Status**: Open architectural constraint.
+- **Status**: In progress (Item #77 Stage 1 offline complete; Stage 2 live pending).
 - **Detail**: Even with strict AMFI enabled via `NMTrust.kext`, userspace `mesboot` initializes KIQ/MES at boot via `PhxDebugClient` selectors (`102`, `108–112`), which require both UID 0 and `phxdebug=1`. Do **not** remove `phxdebug=1` from OpenCore `boot-args` until MES bring-up moves in-kernel or uses a dedicated one-shot boot selector. Any `boot-args` edit on a v2-sealed host requires updating `boot_args_sha256` in both startup configs (see [docs/INSTALL.md](docs/INSTALL.md)).
+- **Stage 1 (offline, done)**: selector 128 `PHXN_SEL_BOOT_BRINGUP` (`PhxNativeABI.h`, `PhxV2Tables.h`, `PhxNativeClient`, `PhxBringupService`) is root-only, boot-latched and independent of `phxdebug=1`; it runs the exact `mesboot.c` sequence from pure core/ code (`src/phxbringup/core/ip/mes11_bootstrap.{h,cpp}`) and adopts both queues. `tools/phxctl/phx_boot_bringup.c` and `tools/phx_v2_startup.py --in-kernel-boot` drive it; `--no-phxdebug-plan` prints the boot-args + reseal edit. See [docs/INKERNEL-MESBOOT-NO-PHXDEBUG.md](docs/INKERNEL-MESBOOT-NO-PHXDEBUG.md).
+- **Still required before removing `phxdebug=1`**: `bringup5.sh` firmware staging uses debug selectors `100`, `101`, `104–107`, and no in-kernel path issues GC `LOAD_IP_FW`. Stage 2 adds a bounded, root-only staging selector (proposed 129, modeled on 125), then applies the resealed boot-args change under owner approval.
 
 ### [KI-06] Upstream translator-blocked Metal paths (Vertex Amplification & MPSGraph)
 - **Status**: `BLOCKED_BY_UPSTREAM_TRANSLATOR` (P2).

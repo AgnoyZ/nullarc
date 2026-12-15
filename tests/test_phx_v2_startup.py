@@ -106,6 +106,8 @@ class FakeIO:
         self.window_calls = 0
         self.bringup_calls = 0
         self.claim_calls = 0
+        self.boot_bringup_calls = 0
+        self.boot_claim_calls = 0
 
     def boot_session(self):
         return self.boot
@@ -205,6 +207,27 @@ class FakeIO:
                 self._bits |= STARTUP.STARTUP_CLAIMED
         return self.claim_rc
 
+    # -- Item #77: selector 128 in place of mesboot/full.sh ------------------------------------------------
+    def boot_bringup(self):
+        self.boot_bringup_calls += 1
+        if self.bringup_rc == 0:
+            if self.post_pm is not None:
+                self.pm_value = dict(self.post_pm) if isinstance(self.post_pm, dict) else self.post_pm
+            if self._bits is not None and self.queues_on_bringup:
+                self._bits |= STARTUP.STARTUP_QUEUES
+        return {"rc": self.bringup_rc, "output": self.bringup_output}
+
+    def boot_claim(self):
+        self.boot_claim_calls += 1
+        if self.claim_rc == 0:
+            if self.drop_contract_on_claim:
+                self._bits = None
+            if self.claim_visible_after_claim:
+                self.claim_visible = True
+            if self._bits is not None:
+                self._bits |= STARTUP.STARTUP_CLAIMED
+        return self.claim_rc
+
 
 class StartupTest(unittest.TestCase):
     def setUp(self):
@@ -238,6 +261,48 @@ class StartupTest(unittest.TestCase):
 
     def journal_record(self, journal):
         return STARTUP.BootJournal(str(journal)).status()
+
+    # -- Item #77: the in-kernel boot path -----------------------------------------------------------------------
+    def test_in_kernel_boot_uses_selector_128(self):
+        io = FakeIO()
+        result, journal = self.run_startup(io, in_kernel_boot=True)
+        self.assertEqual("started", result["status"], result)
+        self.assertEqual(1, io.boot_bringup_calls)
+        self.assertEqual(0, io.bringup_calls)        # mesboot/full.sh never ran
+        self.assertEqual(1, io.boot_claim_calls)
+        self.assertEqual(0, io.claim_calls)
+        self.assertIn({"phase": "queues", "outcome": "adopted", "detail": "in-kernel"}, result["phases"])
+
+    def test_in_kernel_boot_requires_the_contract(self):
+        result, journal = self.run_startup(FakeIO(bits=None), in_kernel_boot=True)
+        self.assertEqual("failed", result["status"], result)
+        self.assertEqual("contract-missing-for-in-kernel-boot", result["reason"])
+
+    def test_in_kernel_boot_refuses_a_failed_selector(self):
+        result, journal = self.run_startup(FakeIO(bringup_rc=74), in_kernel_boot=True)
+        self.assertEqual("failed", result["status"], result)
+        self.assertEqual("boot-bringup-failed", result["reason"])
+
+    def test_no_phxdebug_plan_is_pure_and_complete(self):
+        config = self.config()
+        debug_arg = STARTUP.NO_PHXDEBUG_DEBUG_ARG
+        plan = STARTUP.no_phxdebug_plan(config, "amfi=0x80 " + debug_arg + " phx_uma_vram=2")
+        self.assertTrue(plan["had_debug_arg"])
+        self.assertEqual("amfi=0x80 phx_uma_vram=2", plan["boot_args_after"])
+        self.assertEqual([], plan["changes_by_tool"])
+        self.assertFalse(plan["writes_nvram_or_efi"])
+        self.assertEqual(128, plan["selector"])
+        self.assertEqual([config["install_root"] + "/startup/startup-config.m2.json",
+                          config["install_root"] + "/startup/startup-config.trial.json"],
+                         plan["sealed_configs"])
+        self.assertIn("reseal", " ".join(plan["steps"]))
+        clean = STARTUP.no_phxdebug_plan(config, "amfi=0x80")
+        self.assertFalse(clean["had_debug_arg"])
+        self.assertEqual("amfi=0x80", clean["boot_args_after"])
+
+    def test_in_kernel_boot_config_type(self):
+        with self.assertRaises(ValueError):
+            self.config(in_kernel_boot="yes")
 
     # -- the measured order ------------------------------------------------------------------------------------------
     def test_measured_startup_order_and_dpm_readiness(self):

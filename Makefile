@@ -423,6 +423,7 @@ test: $(TESTS) build/phx_surface_accept
 	python3 -B tests/test_bringup_failures.py
 	python3 -B tests/test_phxctl_cli.py
 	python3 -B tests/test_phxctl_mesboot_idle.py
+	python3 -B tests/test_phx_boot_bringup.py
 	python3 -B tests/test_phx_v2_startup.py
 	python3 -B tests/test_v2_startup_stage.py
 	python3 -B tests/test_v2_startup_cutover.py
@@ -1033,7 +1034,8 @@ CORE_UNIT_TESTS := test_os_iface_sim test_bo_table test_uma_pool test_zombie_ret
                    test_surface_share test_surface_ready test_surface_binding test_v2_security \
                    test_vcn_abi test_vcn_ring test_vcn_device test_vcn_bounds test_vcn_stage5a test_vcn_arena \
                    test_vcn_coherent_pt test_v2_vram_telemetry test_v2_gfxoff \
-                   test_item74_uma_bo_stress test_item74_gpuvm_isolation test_item74_hang_recovery
+                   test_item74_uma_bo_stress test_item74_gpuvm_isolation test_item74_hang_recovery \
+                   test_mes11_bootstrap
 CORE_TSAN_TESTS := tsan_bo_churn tsan_uma_churn tsan_sched_vm_churn tsan_fault_churn tsan_pm_gate_churn \
                    tsan_gpuvm_prepare tsan_vcn_churn
 
@@ -1059,7 +1061,7 @@ $(CORE_BIN_DIR)/test_pinned_parity: tests/core/test_pinned_parity.cpp $(CORE_SIM
 	$(CXX) $(CORE_CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all -O1 -g $< $(CORE_SIM) -lpthread -o $@
 
 CORE_TEST_DEPS := $(CORE_SIM) $(wildcard tests/core/*.h) $(wildcard $(CORE_DIR)/*.h) $(wildcard $(CORE_DIR)/mm/*.h) \
-                  $(wildcard $(CORE_DIR)/sched/*.h) $(wildcard $(CORE_DIR)/vcn/*.h) \
+                  $(wildcard $(CORE_DIR)/sched/*.h) $(wildcard $(CORE_DIR)/ip/*.h) $(wildcard $(CORE_DIR)/vcn/*.h) \
                   $(wildcard src/phxbringup/*.h)
 
 # The strict-aliasing regression (live 6CDF4F65): built at -O2 with the compiler's default -fstrict-aliasing and
