@@ -1,132 +1,175 @@
-# Item #77 — In-kernel MES/KIQ bring-up without `phxdebug=1` (B-35 / KI-05)
+# Item #77 — In-kernel firmware staging and MES/KIQ bring-up without `phxdebug=1` (B-35 / KI-05)
 
-**Status: Stage 1 (offline) complete; Stage 2 (live) pending owner approval.**
-`kKextBuild` stays `36`; legacy `src/phxbringup/PhxBringup.cpp` is untouched.
+**Status: Stage 1 + Stage 2 offline complete; live acceptance and boot-args removal pending owner approval.**
+`kKextBuild` stays `36`; legacy `src/phxbringup/PhxBringup.cpp` is untouched. Offline tests do not authorize a
+hardware acceptance claim.
 
 ## Why
 
-The GPU's queues were brought up at boot by userspace `tools/phxctl/mesboot` + `tools/phxctl/full.sh`, which
-speak the **root-only debug selectors** (`100..114`) of `PhxBringup`. Those selectors are compiled behind the
-boot-arg `phxdebug=1`, so `phxdebug=1` had to stay in `boot-args` for the whole uptime — exposing arbitrary root
-MMIO/VRAM/doorbell writes (selector `108`, `109`, `110`) and queue adoption (`112`) for the life of the machine.
+The GPU's queues and PSP firmware were brought up at boot by userspace `tools/phxctl/bringup5.sh`,
+`tools/phxctl/full.sh` and `tools/phxctl/mesboot`, which speak the **root-only debug selectors** (`100..114`) of
+`PhxBringup`. Those selectors are compiled behind the boot-arg `phxdebug=1`, so `phxdebug=1` had to stay in
+`boot-args` for the whole uptime — exposing arbitrary root MMIO/VRAM/doorbell writes (selectors `108`, `109`, `110`)
+and queue adoption (`112`) for the life of the machine.
 
-Item #77 moves the queue bring-up into the kernel behind one additive, root-only, **boot-latched** selector that
-does not depend on `phxdebug=1`.
+Item #77 moves both halves into the kernel behind additive, root-only, **boot-latched** selectors that do not
+depend on `phxdebug=1`:
 
-## Audit: who depends on `phxdebug=1`
+* **selector 129** `PHXN_SEL_BOOT_FW_STAGE` — bounded PSP firmware staging (TOC, PSP create/TMR, the fixed 17
+  `LOAD_IP_FW` entries, `AUTOLOAD_RLC` and SMU `0x3 / 0x2 / 0x16`), replacing `bringup5.sh` (`100/101/104–107`).
+* **selector 128** `PHXN_SEL_BOOT_BRINGUP` — one-shot MES/KIQ/GART/queue bring-up and claim, replacing `mesboot`
+  (`102/108–113`) and `full.sh`.
 
-| Script / tool | Selectors used | What it does | In-kernel replacement |
+## Boot-path audit: `phxdebug=1` (phxdebug) dependencies
+
+Audit scope: every default boot-path component in the tree, read from source. `phxdebug` is the boot-arg
+`phxdebug=1`; debug selectors `100..114` are refused unless the kext has both `debugEnabled()` and root
+(`PhxNativeClient::debugAllowed()` / `PhxV2Tables.h`). Selectors `125`, `126`, `127`, `128` and `129` are **not**
+behind `phxdebug`.
+
+| Component | Selectors / kernel interface used | `phxdebug=1` required? | Notes / replacement |
 |---|---|---|---|
-| `phxctl wreg 0xDE0/0xA802/0xA803` (`full.sh`) | `108` | three fixed registers (prelude) | selector 128 phase `prelude` |
-| `mesboot gart` | `109`, `108` | GART PT (32768 PTEs), GCVM L2, invalidation, per-VMID SH_MEM | selector 128 phase `gart` |
-| `mesboot mes` | `108` | CP_MES_CNTL ucode base + pipe reset/active | selector 128 phase `mes` |
-| `mesboot kiqsched` | `109`, `108`, `110` | KIQ MQD/HQD (me3 pipe1 q0), B-34 CP init, scheduler MQD/HQD, MES `SET_HW_RESOURCES`, `ADD_QUEUE` compute/gfx | selector 128 phases `kiq`…`gfx` |
-| `mesboot gfx` | `109`, `108`, `110` | gfx clear-state preamble, RLC_CSIB, gfx MQD, `ADD_QUEUE(gfx)` | selector 128 phase `gfx` |
-| `mesboot claim` | `113` | `nmxgpu-claimed`, re-run matching | selector 128 op `CLAIM` |
-| `mesboot ... ADOPT/ADOPT_GFX` | `112` | hand the working ring to `Scheduler::adopt` | selector 128 adopts both rings itself |
-| `full.sh` (`mesboot "$1"`) | `102`, `109`, `110`, `112` | smoke tests + adoption | not needed for bring-up |
-| **`bringup5.sh`** | **`100`, `101`, `104`, `105`, `106`, `107`** | **PSP ring/TOC/TMR, 17 `LOAD_IP_FW` blobs, `AUTOLOAD_RLC`, SMU `0x3/0x2/0x16`** | **NOT YET REPLACED** — see below |
+| `tools/phx_v2_startup.py` (legacy default, `in_kernel_boot=false`) | `mesboot layout` (geometry), `phxctl hello` (selector 0), `phxctl fault` (selector 114), `full.sh` via `bash` -> `bringup5.sh` + debug selectors, `mesboot claim` (selector 113) | **Yes** for bring-up/fault/claim (`full.sh`, `bringup5.sh`, `mesboot`, `phxctl`) | Legacy fallback is unchanged. |
+| `tools/phx_v2_startup.py` (`--in-kernel-boot` / `--in-kernel-fw-stage` / `in_kernel_boot=true`) | `phx_boot_bringup layout`, `stage-fw --fw-dir <install_root>/gpu/fw` (129), `boot` (128), `claim` (128), plus `ioreg`/`sysctl`/`nvram`/`stat` | **No** | No `mesboot`, `phxctl`, `full.sh` or `bringup5.sh` call remains on this path; `fault()` returns `None` instead of selector 114. |
+| `tools/phxctl/bringup5.sh` | debug `100/101/104/105/106/107` (`psp destroy/create`, TOC/TMR, 17 `LOAD_IP_FW`, `AUTOLOAD_RLC`, SMU) | **Yes** | Replaced by selector 129 + `phx_boot_bringup stage-fw`. Not called in-kernel. |
+| `tools/phxctl/full.sh` | always `bash ~/gpu/bringup5.sh`, then `phxctl wreg` (108), `mesboot gart/gfx/kiqsched/claim` (108/109/110/112/113) | **Yes** | Legacy only; never invoked by the in-kernel startup. |
+| `tools/phxctl/mesboot.c` | debug `102/108/109/110/111/112/113`; `layout`/`claim` helpers | **Yes** | Replaced by selector 128 + `phx_boot_bringup`. |
+| `tools/phxctl/phxctl.c` | debug `100..109`, `114`; selector 0 for `hello`/`layout` | **Yes** for debug commands | Legacy only; in-kernel service identity now uses `phx_boot_bringup layout` + `ioreg`. |
+| `tools/launchd/phx-vcn.sh` | invokes installed `/Library/Application Support/Nullarc/phx-vcnstage stage <fw>`; sysctls `debug.phx_vcn_*`; `phx_v2_startup.py --boot-state/--pm-ready` gate | **No** (script itself) | No debug selector or debug token in the script. `phx-vcnstage` source (`tools/vcn/phx_vcnstage.c`) is **not tracked** in this repository; the installed binary is an owner-supplied asset. Per `PhxVcnABI.h`/`PhxV2Tables.h`: selector `125 VCN_STAGE_FW` is root-only and not phxdebug-gated; selectors `126 VCN_ARENA_IO` and `127 VCN_BULK_IO` are bounded arena copy selectors (126/127 unprivileged) and are also not phxdebug-gated. No `phxdebug=1` dependency is declared by the kernel ABI or the script. |
+| `tools/launchd/phx-zerocopy.sh` | writes/reads only sysctls (`debug.phx_surfshare`, `debug.nvaccel_iop_flip`, `debug.phxfb_zerocopy`, `debug.phxfb_hwcursor`); v2 startup gate | **No** | No user-client selector call; no debug token dependency. |
+| `tools/launchd/phx-power-tune.sh` | writes/reads only sysctls (`debug.phx_pm_*`, `debug.phx_cppc_*`); v2 startup gate | **No** | No user-client selector call. Default `PHX_SDMA_UNHALT=0` (SDMA0 halted) needs no debug selectors; selector 128 defaults to halted (flags `0`). **Note:** `PHX_SDMA_UNHALT` is not defined anywhere in this tree; the historical opt-in is `MESBOOT_SDMA=1` in `tools/phxctl/mesboot.c`, which runs through legacy debug selectors `108/109/110/112` and **does** require `phxdebug=1`. The in-kernel equivalent is selector 128 `boot --sdma` (`PHXN_BOOT_F_UNHALT_SDMA`, flags bit 0), root-only and not phxdebug-gated. An opt-in `PHX_SDMA_UNHALT=1` through the legacy path needs debug selectors; treat any external config setting it as requiring debug until migrated. |
+| `tools/launchd/phx-m2-rearm.sh` | sysctls/ioreg/pgrep; `nvram phxfb-boot=1` and `IONVRAM-FORCESYNCNOW-PROPERTY`; v2 startup gate | **No** | No user-client selectors or debug token dependency. |
+| `tools/launchd/phx-bootguard.sh`, `phx-lastgood.sh`, `phx-ota-finish.sh` | sysctls / files / logs only | **No** | No user-client selectors. |
 
-**Key finding:** `bringup5.sh` is still a hard `phxdebug=1` dependency. The kernel's `psp13` block records the TOS
-flag but **never issues `LOAD_IP_FW`** (verified: the only callers of `loadIpFw` are debug selector `105` and the
-VCN-only selector `125`). The MES cannot run until the PSP has loaded the GC/MES/RLC/SDMA/IMU blobs, so
-`phxdebug=1` **cannot be removed from `boot-args` yet**. Stage 1 removes the *queue-bring-up* half of the
-dependency and leaves a single, precisely scoped staging dependency for Stage 2.
+**Stage 2 result:** every default boot path that used `phxdebug=1` (`bringup5.sh`, `full.sh`, `mesboot`,
+`phxctl` debug) now has an in-kernel selector-129 / selector-128 replacement. The only remaining references are the
+legacy fallback and operator diagnostics; they do not run when the startup config has `in_kernel_boot: true`.
 
-## What Stage 1 adds
+## Selector 129 — `PHXN_SEL_BOOT_FW_STAGE`
 
-### `src/phxbringup/core/ip/mes11_bootstrap.{h,cpp}` (+ `csb_gfx11.h`)
-Pure, STL-free, `phx_os_*`-free C++ (the `GfxoffIo` seam pattern): the program owns the full hardware sequence and
-talks to four primitives through `BootIo` (`rd`, `wr`, `vramWr`, `vramRd`, `doorbell`, `delayUs`, `sleepUs`). The
-shell implements the seam over BAR0/BAR2; the ASan+UBSan tests implement it over a recording fake. The clear-state
-preamble (`csb_gfx11.h`, 960 dwords, AMD MIT) is the same table the tools use.
+Pure core state machine: `src/phxbringup/core/ip/fw_stage_bootstrap.{h,cpp}` (OS-agnostic C++17, no STL/OS calls,
+injected `FwStageIo` seam). Shell adapter: `PhxBringupService::{bootFwStage, FwStageHw}`,
+`PhxNativeClient::doBootFwStage`, ABI in `PhxNativeABI.h`, table in `PhxV2Tables.h` (`kSelectorCount == 36`).
 
-Parity with `tools/phxctl/mesboot.c` (all pinned by `tests/core/test_mes11_bootstrap.cpp`):
+### ABI
 
-| Step | mesboot | core |
-|---|---|---|
-| prelude | `0x0DE0=1`, `0xA802=0`, `0xA803=0x01000000` | same |
-| GART | PT at `0x2400000`, 32768 × `(fbPhys + i*4K) \| 0x71`; VA window `0x7FFF00000000`; GCVM_L2 `0x00080e01/3/0x80130009/1/0x3fe0`; invalidation engines 0..17; VMIDs 1..15 | same |
-| MES start | `CP_MES_CNTL` pipe reset/active, ucode base `0xFFFFFFFFF0005000 >> 2` | same |
-| KIQ | MQD `0x2502000`, HQD me3 pipe1 q0, pq `0xd8308011`, doorbell `0x18` | same |
-| **B-34** | `CP_MEC_DOORBELL_RANGE 0x0..0x450`, `CP_MAX_CONTEXT 7`, `CP_DEVICE_ID 1` **before** any queue | same (phase `CpInit` precedes `Sched`) |
-| SDMA0 | halted unless `MESBOOT_SDMA=1`; read-back, restore halt on mismatch | halted unless flag bit 0; same read-back and restore; `sdmaVerified()` reports the outcome |
-| scheduler | MQD `0x2512000`, HQD me3 pipe0 q0, shared ring pq `0xD8308909`, doorbell `0x16` | same |
-| `SET_HW_RESOURCES` | 64-dw frame at `SCH_RING` + 64-dw `QUERY`, status at `SCH_WB+64`, fence at `SCH_WB+32`, masks `0xff00/0xff00/0xc/2/0xfc`, flags `0x447`, bases `0x1260/0xA000/0x2402c00`, `0x13200/0x1a000/0x2408800`, `0x10a0/0x240a000` | same |
-| `ADD_QUEUE` compute | doorbell 6, MQD `0x2542000`, wptr VA `CMP_WB+16`, `queue_type=1`, `map_legacy_kq` | same |
-| `ADD_QUEUE` gfx | doorbell `0x116`, gfx MQD at `0x2575000` (mesboot's own table, `RB_BUFSZ 2048 dw`), `CP_RB_DOORBELL_RANGE 0x458..0x7f8`, RLC_CSIB `0x2576000`/960 dw, CSB in ring, wptr/doorbell 960 | same |
-| adoption | `SEL_DBG_ADOPTQ` from userspace | `Scheduler::adopt` inside the same selector; bits `ComputeQueue\|GfxQueue` |
+`IOConnectCallMethod(selector 129)` with **exactly 3 scalar inputs, 8 scalar outputs**, plus structure input only
+for `STAGE_CHUNK` (1..4096 bytes); structure output must be 0.
 
-Documented, intentional differences from `mesboot gfx`:
-* mesboot appends two **test** packets after the clear-state preamble (wptr `969`); the kernel writes the CSB
-  only (`wptr 960`) and kicks it. It never emits an arbitrary test payload.
-* a failed SDMA read-back restores the halt bit and continues (mesboot does the same); it is reported through
-  `MesBootstrap::sdmaVerified()`, never as "SDMA0 running".
+* Input: `[0] op`, `[1] arg0`, `[2] arg1` (all <= 32 bits).
+* Output: `[0] phase` (`0 idle`, `1 busy`, `2 tmr_ready`, `3 done`, `4 failed`), `[1] loadedMask` (17 bits),
+  `[2] geometryValid`, `[3] lastStep`, `[4] lastError` (`phx::Status`), `[5] tocStagedBytes`,
+  `[6] loadedEntries`, `[7] 0`.
+* Ops:
+  * `1 STAGE_CHUNK(slot, relOffset)` + structure bytes: sequential chunk into slot 0 (TOC, 2304 B) while `Idle`,
+    or slot 1..17 (entry `slot-1`) while `TmrReady`; `relOffset` must equal the slot's staged byte count, chunk
+    <= 4096 bytes, and fit inside the fixed slot size.
+  * `2 PRELUDE`: requires slot 0 fully staged; runs `pspDestroy -> pspCreate(0x1100000) -> pspLoadToc(tocMc, 0x900)
+    -> pspSetupTmr(tmrMc, 0x4000000, tmrPa)`, then `TmrReady`.
+  * `3 LOAD_ENTRY(index)` (0..16): requires `TmrReady`, entry fully staged and not yet loaded; calls
+    `pspLoadIpFw(fwType, fwBufMc + bufOffset, size)` once; duplicate load is refused.
+  * `4 FINALIZE`: requires all 17 loaded bits; runs `pspAutoloadRlc() -> smuSend(0x3,0) -> smuSend(0x2,0) ->
+    smuSend(0x16,1)`, then `delayMs(2000)` with **no lock or GFXOFF hold**, then latches `Done`.
+  * `5 STATUS`: read-only snapshot.
+* Root only (`privileged_` checked before shape/op); **not** gated on `phxdebug=1`.
+* Geometry is derived from the kernel's live `phx-fb-*` registers and validated against the proven layout
+  (`0x8000000000` MC base, 16 MiB alignment, 256 MiB aperture, TMR/fw_buf windows); an invalid geometry returns
+  `kIOReturnUnsupported` with **zero** hardware callbacks.
+* Terminal latch: once `Done` or `Failed` is set, every mutating op returns `kIOReturnExclusiveAccess` (a step
+  already running returns `kIOReturnBusy`) with **zero** callbacks. Argument/phase refusals do not latch.
+* Shell locking: `fwStageBusy_` serializes selector calls; `writeFwBuf`, `pspRing`, `pspRaw`, `loadIpFw` and
+  `smuSend` take their existing locks (SMU send also takes the `GfxoffGuard`); `delayMs` takes none. TOC and TMR
+  are submitted via `pspRaw(0x20, ...)` and `pspRaw(0x5, ...)` with the geometry-derived addresses (the
+  `bringup5.sh` raw words), not `pspCtl`'s legacy TMR offset.
 
-### Selector 128 — `PHXN_SEL_BOOT_BRINGUP`
-`PhxNativeABI.h`, `PhxV2Tables.h` (selector table + `kSelectorCount == 35`), `PhxNativeClient.{h,cpp}`,
-`PhxBringupService.{h,cpp}`.
+### Fixed firmware table (byte-for-byte `tools/phxctl/bringup5.sh`)
 
-* Shape: **exactly 2 scalars in, 8 scalars out, no structure in or out** — there is no channel for an address,
-  offset, opcode, payload or geometry. The geometry is derived from the live framebuffer registers (`phx-fb-*`)
-  and validated against the proven layout (`0x8000000000` MC base, 16 MiB aligned physical base/size, 256 MiB
-  aperture, derived table/default/system-aperture fields).
-* Root only (`privileged_`), checked before shape or op.
-* Ops: `0 LAYOUT` (read-only), `1 BOOTSTRAP`, `2 CLAIM`, `3 STATUS` (read-only).
-* Flags (op 1 only): `0` (SDMA0 stays halted) or `0x1` `UNHALT_SDMA`; any other bit → `kIOReturnBadArgument`.
-* One-shot: the shell CASes `bootState_` (0 → 1) before the first write and the core latches in `bootstrap()`
-  before the first callback. A second call answers `kIOReturnExclusiveAccess` (`kIOReturnBusy` while the first is
-  still running) and performs **zero** writes; a geometry that is not the proven layout answers
-  `kIOReturnUnsupported` with zero writes and does not consume the one shot.
-* On success: `Scheduler::adopt` for compute then gfx, `phx-startup` gains `ComputeQueue|GfxQueue`, and
-  `phx-boot-state` = 2 (3 on failure, latched).
-* Not behind `phxdebug=1`, present in every build, like selector 125.
+Slots 0 = TOC: `psp_13_0_4_toc.bin`, file offset `256`, size `2304` (`0x900`), staged at `fw_buf + 0x0`.
+
+| Slot | Index | File | File offset | FW type | fw_buf offset | Size |
+|---:|---:|---|---:|---:|---|---:|
+| 1 | 0 | `gc_11_0_1_pfp.bin` | 256 | 2 | `0x000000` | 263168 |
+| 2 | 1 | `gc_11_0_1_me.bin` | 256 | 1 | `0x100000` | 263168 |
+| 3 | 2 | `gc_11_0_1_mec.bin` | 256 | 4 | `0x200000` | 267008 |
+| 4 | 3 | `sdma_6_0_1.bin` | 256 | 71 | `0x380000` | 17408 |
+| 5 | 4 | `sdma_6_0_1.bin` | 17664 | 72 | `0x3C0000` | 16896 |
+| 6 | 5 | `gc_11_0_1_mes_2.bin` | 256 | 33 | `0x400000` | 135648 |
+| 7 | 6 | `gc_11_0_1_mes_2.bin` | 135904 | 34 | `0x440000` | 131072 |
+| 8 | 7 | `gc_11_0_1_mes1.bin` | 256 | 81 | `0x480000` | 104272 |
+| 9 | 8 | `gc_11_0_1_mes1.bin` | 104528 | 82 | `0x4C0000` | 131072 |
+| 10 | 9 | `gc_11_0_1_imu.bin` | 256 | 68 | `0x500000` | 66048 |
+| 11 | 10 | `gc_11_0_1_imu.bin` | 66304 | 69 | `0x600000` | 66048 |
+| 12 | 11 | `gc_11_0_1_rlc.bin` | 25344 | 20 | `0x700000` | 2560 |
+| 13 | 12 | `gc_11_0_1_rlc.bin` | 27904 | 21 | `0x720000` | 21104 |
+| 14 | 13 | `gc_11_0_1_rlc.bin` | 49008 | 26 | `0x800000` | 66048 |
+| 15 | 14 | `gc_11_0_1_rlc.bin` | 115056 | 48 | `0x840000` | 33280 |
+| 16 | 15 | `gc_11_0_1_rlc.bin` | 148336 | 25 | `0x880000` | 8704 |
+| 17 | 16 | `gc_11_0_1_rlc.bin` | 256 | 8 | `0x300000` | 25088 |
+
+The CLI validates the complete Linux-firmware set before any I/O (`openat` with `O_NOFOLLOW`, `S_ISREG`, exact
+size): `psp_13_0_4_toc.bin` 2560 B, `gc_11_0_1_pfp.bin` 263424 B, `gc_11_0_1_me.bin` 263424 B,
+`gc_11_0_1_mec.bin` 267264 B, `sdma_6_0_1.bin` 34560 B, `gc_11_0_1_mes_2.bin` 266976 B,
+`gc_11_0_1_mes1.bin` 235600 B, `gc_11_0_1_imu.bin` 132352 B, `gc_11_0_1_rlc.bin` 157040 B.
 
 ### `tools/phxctl/phx_boot_bringup.c`
-CLI over selector 128: `layout | boot [--sdma] | claim | status`. Exit 0 ok, 1 usage, 74 step failed, 77 not root.
+
+Subcommands: `layout | boot [--sdma] | claim | status | stage-fw --fw-dir DIR | fw-status`.
+`stage-fw` stages the TOC, calls `PRELUDE`, stages and `LOAD_ENTRY`s each of the 17 fixed entries in table order
+(chunks <= 4096 B), then calls `FINALIZE`. Exit codes: 0 ok, 1 usage, 74 selector step failed, 75 firmware
+directory/file rejected, 77 not root. `layout` also prints `hello_abi`/`hello_build` for in-kernel identity;
+`fw-status` prints phase, mask, geometry validity, last step/error, TOC bytes and loaded entries.
 
 ### `tools/phx_v2_startup.py`
-* `--in-kernel-boot` / `--legacy-boot` select the queue path; `in_kernel_boot` is a config key (default `false`,
-  so existing configs and the legacy fallback are unchanged).
-* In-kernel mode refuses unless `phx-startup` reports both queue bits, runs `phx_boot_bringup boot`, re-checks the
-  bits, and claims with `phx_boot_bringup claim`. `mesboot`/`full.sh` are never invoked.
-* `--no-phxdebug-plan` prints the exact edit (read-only): the boot-args token list without `phxdebug=1`, the two
-  startup configs whose `sealed_contract.boot_args_sha256` must be recomputed **in the same change**, and the
-  one-line rollback.
 
-## Remaining Stage 2 gate: firmware staging
+* `--in-kernel-boot` (and alias `--in-kernel-fw-stage`) or config `in_kernel_boot: true` selects the in-kernel path;
+  default remains the legacy path unchanged.
+* Identity reads `phx_boot_bringup layout` + `ioreg` (`phx-build`, `phx-stage`), never `mesboot`/`phxctl`.
+* `_queues` runs `phx_boot_bringup stage-fw --fw-dir <install_root>/gpu/fw` **before** `phx_boot_bringup boot`,
+  then verifies queue bits and claims via `phx_boot_bringup claim`. A failed `stage-fw` refuses with reason
+  `boot-fw-stage-failed` and never runs `boot`.
+* `fault()` returns `None` on the in-kernel path (no selector 114).
+* `--no-phxdebug-plan` prints: `selector: 128`, `fw_stage_selector: 129`, `selectors: [129, 128]`, the exact
+  `boot_args_after` without `phxdebug=1`, its SHA-256, both `startup/startup-config.{m2,trial}.json`
+  reseal commands, the ordered verification steps for selectors 129 and 128, and explicit rollback steps.
 
-`bringup5.sh` cannot run without `phxdebug=1`. Stage 2 must add a bounded, root-only staging selector (proposed
-**129**, modeled on selector 125) before `phxdebug=1` can be removed:
+## Stage 1 recap: selector 128 and core MES/KIQ bring-up
 
-* `op 1 STAGE_CHUNK(offset, bytes ≤ 4 KiB)` — identical bounds to selector 125's `fwStage` (fw_buf only, no
-  addresses);
-* `op 2 LOAD_ENTRY(index)` — a fixed 17-entry table of `{fwType, bufOffset, size}` matching `bringup5.sh`, one
-  `LOAD_IP_FW` per entry, result latched (once per entry);
-* `op 3 PRELUDE` — the fixed `psp destroy/create 0x1100000`, TOC (`raw 0x20`), TMR (`raw 0x5`), `AUTOLOAD_RLC`
-  (`pspCtl 2`) and SMU `0x3/0x2/0x16`, all from the kernel's own geometry;
-* `op 4 STATUS` — latched progress, no inputs.
+`src/phxbringup/core/ip/mes11_bootstrap.{h,cpp}` (+ `csb_gfx11.h`) is the STL-free `BootIo` state machine with
+exact `mesboot.c` parity (`tests/core/test_mes11_bootstrap.cpp`): prelude, GART PT/invalidation, MES start, KIQ,
+B-34 CP init, scheduler `SET_HW_RESOURCES`/`ADD_QUEUE`, gfx clear-state (`wptr 960` only), SDMA0 halted by default
+with audited opt-in flag `0x1`, and `Scheduler::adopt` for both queues. Selector 128 is root-only, boot-latched,
+2 scalars in/8 out with no address/opcode/payload input, not behind `phxdebug=1`; layout/status are
+read-only, and a geometry mismatch returns `kIOReturnUnsupported` with zero writes.
 
-Until that lands, Stage 2 deployment keeps `phxdebug=1` in `boot-args` and may already use selector 128 for the
-queue half (`--in-kernel-boot`), with `bringup5.sh` still run first by the existing boot path.
+## Deployment (pending owner approval) and rollback
 
-## Deployment (Stage 2, pending owner approval) and rollback
+No live EFI, kext, AuxKC, NVRAM or boot-arg change is made by this work.
 
-1. Build the v2 kext (`sh src/phxbringup/v2/build.sh <MacKernelSDK>`), stage, sign, `renamex_np(RENAME_SWAP)`,
-   regenerate `NMTrustList.kext`, rebuild AuxKC — per `AGENTS.md`.
-2. Boot with build 36 and `phxdebug=1` still present; run `phx_boot_bringup layout` (expect `geometry_valid=1`)
-   and `phx_boot_bringup boot` once (do **not** also run `mesboot`/`full.sh` in the same boot).
-3. Only after the staging selector exists: apply `--no-phxdebug-plan`'s boot-args + reseal edit, reboot, run
-   `phx_v2_startup.py --in-kernel-boot`.
-4. Rollback: restore the previous boot-args token list and `boot_args_sha256` (one OpenCore edit), reseal,
-   reboot. Nothing else was changed by this tool.
+1. Build the v2 kext (`sh src/phxbringup/v2/build.sh <MacKernelSDK>`), stage, sign, atomically swap with
+   `renamex_np(RENAME_SWAP)`, regenerate `NMTrustList.kext`, rebuild AuxKC preserving existing kexts — per
+   `AGENTS.md`. Install `phx_boot_bringup` at `<install_root>/gpu/phxctl/phx_boot_bringup` and the fixed firmware
+   files at `<install_root>/gpu/fw` (owner-supplied; validated by `stage-fw`).
+2. Offline gate: `make test-core test-security`, both CLI/startup Python suites, full `make test`, offline kext
+   build, and `check_core_arch.py --audit-kext-bundle` (UUID/SHA-256/max stack frame recorded in the release
+   record; `kKextBuild == 36`).
+3. On an owner-approved boot with `phxdebug=1` still present, verify read-only:
+   `phx_boot_bringup layout` (`geometry_valid=1`, `hello_build=36`), `phx_boot_bringup fw-status`, and run
+   `phx_boot_bringup stage-fw --fw-dir <install_root>/gpu/fw` (expect `stage-fw: ok`, `phase=3(done)`), then
+   `phx_boot_bringup boot` (`state=2(succeeded)`), then `phx_boot_bringup claim`. Do **not** also run
+   `bringup5.sh`/`full.sh`/`mesboot` in that boot.
+4. Apply `--no-phxdebug-plan`: remove exactly `phxdebug=1` from OpenCore `boot-args`, set
+   `sealed_contract.boot_args_sha256` to `sha256(boot_args_after)` in both startup configs in the same change,
+   reboot, and run `phx_v2_startup.py --config ... --in-kernel-boot`.
+5. Rollback: restore the previous boot-args token list including `phxdebug=1`, reseal both startup
+   configs with the previous digest, reboot. No installed file, NVRAM variable or EFI entry was changed by the
+   plan; keep the kext/AuxKC and EFI backups intact.
 
-## Verification (Stage 1, offline)
+## Offline verification
 
 ```
 taskpolicy -b nice -n 15 make -j2 test-core test-security
-python3 -B tests/test_phx_v2_startup.py -v
 python3 -B tests/test_phx_boot_bringup.py -v
+python3 -B tests/test_phx_v2_startup.py -v
 env -u NVMTL_VCN_VT -u NVMTL_VCNVT taskpolicy -b nice -n 15 make -j2 test
 sh src/phxbringup/v2/build.sh <MacKernelSDK>   # offline kext build, kKextBuild == 36
 python3 -B tools/check_core_arch.py --audit-kext-bundle <staged>/PhxBringup.kext --kernel-sdk <MacKernelSDK>

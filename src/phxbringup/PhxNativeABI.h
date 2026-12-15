@@ -102,6 +102,28 @@ enum {
      * bits are kIOReturnBadArgument; a second bootstrap is kIOReturnExclusiveAccess (kIOReturnBusy while the first
      * is still running). */
     PHXN_SEL_BOOT_BRINGUP = 128,
+
+    /* 129: bounded in-kernel PSP firmware staging (Item #77 Stage 2). Additive on ABI 1.12 and NOT behind
+     * phxdebug=1: root only, boot-latched, with a fixed firmware table and no caller-supplied address,
+     * offset, firmware type, opcode or path. It replaces bringup5.sh's selector 100/101/104/105/106/107 sequence.
+     *
+     *   in:  [0] op  [1] arg0  [2] arg1  (+ structure input bytes for STAGE_CHUNK only, 1..4096 bytes)
+     *   out: [0] phase (0 idle, 1 busy, 2 tmr ready, 3 done, 4 failed latched)
+     *        [1] loadedMask (bits 0..16 for the 17 fixed entries)
+     *        [2] geometryValid  [3] lastStep  [4] lastError (phx::Status)
+     *        [5] tocStagedBytes [6] loadedEntries [7] 0
+     *
+     *   op 1 STAGE_CHUNK: arg0 slot (0 = TOC, 1..17 = entry+1), arg1 relative offset,
+     *                     structure input = <=4 KiB chunk; sequential coverage, bounds checked.
+     *   op 2 PRELUDE:     pspDestroy -> pspCreate(0x1100000) -> pspLoadToc -> pspSetupTmr; arg0=arg1=0.
+     *   op 3 LOAD_ENTRY:  arg0 entry index (0..16); one fixed LOAD_IP_FW; arg1=0.
+     *   op 4 FINALIZE:    all 17 loaded -> AUTOLOAD_RLC -> SMU 0x3/0/0x2/0/0x16/1 -> 2 s delay; arg0=arg1=0.
+     *   op 5 STATUS:      read-only snapshot; arg0=arg1=0.
+     *
+     * Unknown ops, non-zero unused args and malformed structure input are kIOReturnBadArgument. A geometry that is
+     * not the proven layout is kIOReturnUnsupported with zero IO. A duplicate LOAD_ENTRY and every mutating op
+     * after Done/Failed are kIOReturnExclusiveAccess with zero IO (kIOReturnBusy while a step is in progress). */
+    PHXN_SEL_BOOT_FW_STAGE = 129,
 };
 
 /* Selector 128 ops and the only flag bit. Kept as #defines so PhxV2Tables.h and the CLI can share them without a
@@ -112,6 +134,16 @@ enum {
 #define PHXN_BOOT_OP_STATUS     3u
 #define PHXN_BOOT_F_UNHALT_SDMA 0x1u   /* audited opt-in experiment: SDMA0 stays halted without it */
 #define PHXN_BOOT_F_KNOWN       PHXN_BOOT_F_UNHALT_SDMA
+
+/* Selector 129 ops (Item #77 Stage 2). */
+#define PHXN_FWSTAGE_OP_STAGE_CHUNK 1u
+#define PHXN_FWSTAGE_OP_PRELUDE     2u
+#define PHXN_FWSTAGE_OP_LOAD_ENTRY  3u
+#define PHXN_FWSTAGE_OP_FINALIZE    4u
+#define PHXN_FWSTAGE_OP_STATUS      5u
+#define PHXN_FWSTAGE_CHUNK_MAX      4096u
+#define PHXN_FWSTAGE_TOC_BYTES      2304u
+#define PHXN_FWSTAGE_ENTRY_COUNT    17u
 
 /* GPU memory layout registers (MMHUB 3.0.1 segment 1 = 0x1A000): Linux mmhub_v3_0_1_get_fb_location / get_mc_fb_offset */
 #define PHX_MMMC_VM_FB_LOCATION_BASE 0x1A8ECu

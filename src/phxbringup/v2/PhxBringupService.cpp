@@ -1323,6 +1323,169 @@ void PhxBringup::BootHw::doorbell(uint64_t byteOff, uint64_t value) {
 void PhxBringup::BootHw::delayUs(uint32_t us) { if (d && d->os_) phx_os_delay_us(d->os_, us); }
 void PhxBringup::BootHw::sleepUs(uint32_t us) { if (d && d->os_) phx_os_sleep_us(d->os_, us); }
 
+// ---- selector 129: bounded in-kernel PSP firmware staging (Item #77 Stage 2) ---------------------------------------
+//
+// The state machine and the 17-entry table live in core/ip/fw_stage_bootstrap.cpp. This adapter owns only the
+// BAR0 writes and the PSP/SMU mailbox primitives. TOC and TMR are sent with the geometry-derived addresses the
+// core validated (the bringup5.sh raw 0x20 and raw 0x5 words), never through pspCtl's legacy TMR offset. Every
+// mailbox primitive takes its own lock; the 2 s settle in finalize() runs in FwStageHw::delayMs with no lock or
+// GFXOFF hold held. fwStageBusy_ serializes mutating selector calls.
+
+static phx::Status fwIorStatus(IOReturn r) {
+    if (r == kIOReturnSuccess) return phx::Status::Ok;
+    if (r == kIOReturnTimeout) return phx::Status::Timeout;
+    if (r == kIOReturnBadArgument) return phx::Status::BadArgument;
+    if (r == kIOReturnNotReady) return phx::Status::NotReady;
+    if (r == kIOReturnUnsupported) return phx::Status::Unsupported;
+    return phx::Status::Faulted;
+}
+
+static phx::Status fwPspResp(IOReturn r, uint64_t out0) {
+    if (r != kIOReturnSuccess) return fwIorStatus(r);
+    if (out0 == 0) return phx::Status::Ok;
+    return out0 == 0xFFFFFFFFu ? phx::Status::Timeout : phx::Status::Faulted;
+}
+
+phx::Status PhxBringup::FwStageHw::writeFwBuf(uint32_t offset, const void *data, uint32_t len) {
+    if (!d || !d->os_ || !d->aperture_.fb || !d->fbAper_ || !d->pspLock_) return phx::Status::NotReady;
+    if (!data || len == 0 || len > phx::ip::kFwChunkMax) return phx::Status::BadArgument;
+    const uint64_t end = static_cast<uint64_t>(offset) + len;
+    if (end > phx::ip::kFwBufSize || phx::ip::kFwBufOffset + end > d->fbAperLen_)
+        return phx::Status::BadArgument;
+    phx_os_mutex_lock(d->pspLock_);
+    const uint8_t *src = static_cast<const uint8_t *>(data);
+    volatile uint8_t *dst = d->aperture_.fb + phx::ip::kFwBufOffset + offset;
+    uint32_t i = 0;
+    while (i < len && ((offset + i) & 3u) != 0u) { dst[i] = src[i]; i++; }
+    for (; i + 4u <= len; i += 4u) {
+        uint32_t v;
+        memcpy(&v, src + i, 4);
+        *reinterpret_cast<volatile uint32_t *>(d->aperture_.fb + phx::ip::kFwBufOffset + offset + i) = v;
+    }
+    for (; i < len; i++) dst[i] = src[i];
+    __asm__ __volatile__("sfence" ::: "memory");
+    phx_os_mutex_unlock(d->pspLock_);
+    return phx::Status::Ok;
+}
+
+phx::Status PhxBringup::FwStageHw::pspDestroy() {
+    uint64_t out[4] = {0, 0, 0, 0};
+    return fwIorStatus(d->pspRing(2u, 0, out));
+}
+
+phx::Status PhxBringup::FwStageHw::pspCreate(uint32_t ringSize) {
+    if (ringSize != phx::ip::kFwRingSize) return phx::Status::BadArgument;
+    uint64_t out[4] = {0, 0, 0, 0};
+    return fwIorStatus(d->pspRing(1u, ringSize, out));
+}
+
+phx::Status PhxBringup::FwStageHw::pspLoadToc(uint64_t tocMc, uint32_t size) {
+    if (!d || tocMc != d->fbMcBase_ + phx::ip::kFwTocOffset || size != phx::ip::kFwTocBytes)
+        return phx::Status::BadArgument;
+    const uint32_t w[6] = {static_cast<uint32_t>(tocMc), static_cast<uint32_t>(tocMc >> 32), size, 0u, 0u, 0u};
+    uint64_t out[4] = {0, 0, 0, 0};
+    const IOReturn r = d->pspRaw(0x20u, w, out);
+    return fwPspResp(r, out[0]);
+}
+
+phx::Status PhxBringup::FwStageHw::pspSetupTmr(uint64_t tmrMc, uint32_t size, uint64_t tmrPa) {
+    if (!d || tmrMc != d->fbMcBase_ + phx::ip::kFwTmrOffset || tmrPa != d->fbPhys_ + phx::ip::kFwTmrOffset ||
+        size != static_cast<uint32_t>(phx::ip::kFwTmrBytes))
+        return phx::Status::BadArgument;
+    const uint32_t w[6] = {static_cast<uint32_t>(tmrMc), static_cast<uint32_t>(tmrMc >> 32), size, 0x2u,
+                           static_cast<uint32_t>(tmrPa), static_cast<uint32_t>(tmrPa >> 32)};
+    uint64_t out[4] = {0, 0, 0, 0};
+    const IOReturn r = d->pspRaw(0x5u, w, out);
+    return fwPspResp(r, out[0]);
+}
+
+phx::Status PhxBringup::FwStageHw::pspLoadIpFw(uint32_t fwType, uint64_t mcAddr, uint32_t size) {
+    if (!d || !d->os_ || !d->fbAper_) return phx::Status::NotReady;
+    const uint64_t fwBase = d->fbMcBase_ + phx::ip::kFwBufOffset;
+    if (mcAddr < fwBase || size == 0) return phx::Status::BadArgument;
+    const uint64_t off = mcAddr - fwBase;
+    if (off > phx::ip::kFwBufSize || size > phx::ip::kFwBufSize - off) return phx::Status::BadArgument;
+    uint64_t out[4] = {0, 0, 0, 0};
+    const IOReturn r = d->loadIpFw(fwType, static_cast<uint32_t>(off), size, out);
+    return fwPspResp(r, out[0]);
+}
+
+phx::Status PhxBringup::FwStageHw::pspAutoloadRlc() {
+    uint64_t out[4] = {0, 0, 0, 0};
+    const IOReturn r = d->pspCtl(2u, 0u, out);
+    return fwPspResp(r, out[0]);
+}
+
+phx::Status PhxBringup::FwStageHw::smuSend(uint32_t msg, uint32_t param) {
+    if (!d || !d->os_ || !d->ipDev_.smuLock) return phx::Status::NotReady;
+    GfxoffGuard hold(d);
+    if (!hold.ok) return phx::Status::Busy;
+    uint32_t resp = 0, after = 0;
+    phx_os_mutex_lock(d->ipDev_.smuLock);
+    const IOReturn r = d->smuMessage(msg, param, &resp, &after);
+    phx_os_mutex_unlock(d->ipDev_.smuLock);
+    if (r != kIOReturnSuccess) return fwIorStatus(r);
+    return resp == 1u ? phx::Status::Ok : phx::Status::Faulted;   // phxctl requires response 1 for all three
+}
+
+void PhxBringup::FwStageHw::delayMs(uint32_t ms) {
+    if (!d || !d->os_) return;
+    const uint32_t us = ms > 4294967u ? 4294967295u : ms * 1000u;
+    phx_os_sleep_us(d->os_, us);
+}
+
+IOReturn PhxBringup::bootFwStage(uint32_t op, uint32_t arg0, uint32_t arg1, const void *bytes, uint32_t len,
+                                 uint64_t out[8]) {
+    for (uint32_t i = 0; i < 8; i++) out[i] = 0;
+    if (!os_ || !fbAper_ || !pspLock_) return kIOReturnNotReady;
+    if (!__atomic_load_n(&fwStageInit_, __ATOMIC_ACQUIRE)) {
+        phx_os_mutex_lock(pspLock_);
+        if (!__atomic_load_n(&fwStageInit_, __ATOMIC_ACQUIRE)) {
+            fwStageHw_.d = this;
+            phx::ip::FwStageGeometry live{};
+            live.mcBase = fbMcBase_;
+            live.fbPhys = fbPhys_;
+            live.fbBytes = fbSize_;
+            live.apertureBytes = fbAperLen_;
+            (void)fwStage_.init(&fwStageHw_, live);
+            __atomic_store_n(&fwStageInit_, 1u, __ATOMIC_RELEASE);
+        }
+        phx_os_mutex_unlock(pspLock_);
+    }
+    auto fill = [&]() {
+        out[0] = static_cast<uint64_t>(fwStage_.phase());
+        out[1] = fwStage_.loadedMask();
+        out[2] = fwStage_.geometryValid() ? 1u : 0u;
+        out[3] = fwStage_.lastStep();
+        out[4] = static_cast<uint64_t>(fwStage_.lastError());
+        out[5] = fwStage_.tocStaged();
+        out[6] = fwStage_.loadedEntries();
+        out[7] = 0;
+    };
+    if (op == PHXN_FWSTAGE_OP_STATUS) {
+        fill();
+        return kIOReturnSuccess;
+    }
+    if (!fwStage_.geometryValid()) {
+        fill();
+        return kIOReturnUnsupported;
+    }
+    if (!OSCompareAndSwap(0u, 1u, &fwStageBusy_)) {
+        fill();
+        return kIOReturnBusy;
+    }
+    phx::Status s = phx::Status::BadArgument;
+    if (op == PHXN_FWSTAGE_OP_STAGE_CHUNK) s = fwStage_.stageChunk(arg0, arg1, bytes, len);
+    else if (op == PHXN_FWSTAGE_OP_PRELUDE) s = fwStage_.prelude();
+    else if (op == PHXN_FWSTAGE_OP_LOAD_ENTRY) s = fwStage_.loadEntry(arg0);
+    else if (op == PHXN_FWSTAGE_OP_FINALIZE) s = fwStage_.finalize();
+    __atomic_store_n(&fwStageBusy_, 0u, __ATOMIC_RELEASE);
+    fill();
+    if (s == phx::Status::Ok) return kIOReturnSuccess;
+    if (s == phx::Status::Busy) return kIOReturnExclusiveAccess;   // latched or duplicate LOAD_ENTRY
+    return statusToIor(s);
+}
+
 IOReturn PhxBringup::bootBringup(uint32_t op, uint32_t flags, uint64_t out[8]) {
     for (uint32_t i = 0; i < 8; i++) out[i] = 0;
     if (!os_ || !fbAper_ || !doorbellMap_) return kIOReturnNotReady;

@@ -178,6 +178,7 @@ IOReturn IOAccelPhxNativeClient::externalMethod(uint32_t selector, IOExternalMet
     case PHXN_SEL_VCN_ARENA_IO: return doVcnArena(a);
     case PHXN_SEL_VCN_BULK_IO: return doVcnBulk(a);
     case PHXN_SEL_BOOT_BRINGUP: return doBootBringup(a);
+    case PHXN_SEL_BOOT_FW_STAGE: return doBootFwStage(a);
     case PHXN_SEL_DBG_SMU: return doDbgSmu(a);
     case PHXN_SEL_DBG_PSP_RING: return doDbgPspRing(a);
     case PHXN_SEL_DBG_VRAM_READ: return doDbgVramRead(a);
@@ -892,6 +893,44 @@ IOReturn IOAccelPhxNativeClient::doBootBringup(IOExternalMethodArguments *a) {
     uint64_t out[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     const IOReturn r = owner_->bootBringup(static_cast<uint32_t>(a->scalarInput[0]),
                                            static_cast<uint32_t>(a->scalarInput[1]), out);
+    for (int i = 0; i < 8; i++) a->scalarOutput[i] = out[i];
+    return r;
+}
+
+// Selector 129 (Item #77 Stage 2): bounded, root-only, boot-latched PSP firmware staging. Root is checked first,
+// before shape or op inspection. Three scalar inputs (op, arg0, arg1) and eight scalar outputs; only STAGE_CHUNK
+// carries a structure input (the <=4 KiB chunk). No address, firmware type or path crosses the boundary.
+IOReturn IOAccelPhxNativeClient::doBootFwStage(IOExternalMethodArguments *a) {
+    if (!privileged_) return kIOReturnNotPrivileged;
+    if (a->scalarInputCount != 3 || a->scalarOutputCount != 8 || a->structureOutputSize != 0 ||
+        a->structureInputDescriptor || a->structureOutputDescriptor)
+        return kIOReturnBadArgument;
+    if (a->scalarInput[0] > 0xFFFFFFFFull || a->scalarInput[1] > 0xFFFFFFFFull ||
+        a->scalarInput[2] > 0xFFFFFFFFull)
+        return kIOReturnBadArgument;
+    const uint32_t op = static_cast<uint32_t>(a->scalarInput[0]);
+    const uint32_t arg0 = static_cast<uint32_t>(a->scalarInput[1]);
+    const uint32_t arg1 = static_cast<uint32_t>(a->scalarInput[2]);
+    uint32_t len = 0;
+    if (op == PHXN_FWSTAGE_OP_STAGE_CHUNK) {
+        if (!a->structureInput || a->structureInputSize == 0 ||
+            a->structureInputSize > PHXN_FWSTAGE_CHUNK_MAX)
+            return kIOReturnBadArgument;
+        len = static_cast<uint32_t>(a->structureInputSize);
+    } else {
+        // Only the SIZE is the contract for non-stage ops (IOKit may hand a non-NULL pointer with size 0).
+        if (a->structureInputSize != 0) return kIOReturnBadArgument;
+        if (op == PHXN_FWSTAGE_OP_LOAD_ENTRY) {
+            if (arg0 >= PHXN_FWSTAGE_ENTRY_COUNT || arg1 != 0) return kIOReturnBadArgument;
+        } else if (op == PHXN_FWSTAGE_OP_PRELUDE || op == PHXN_FWSTAGE_OP_FINALIZE ||
+                   op == PHXN_FWSTAGE_OP_STATUS) {
+            if (arg0 != 0 || arg1 != 0) return kIOReturnBadArgument;
+        } else {
+            return kIOReturnBadArgument;
+        }
+    }
+    uint64_t out[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    const IOReturn r = owner_->bootFwStage(op, arg0, arg1, a->structureInput, len, out);
     for (int i = 0; i < 8; i++) a->scalarOutput[i] = out[i];
     return r;
 }
