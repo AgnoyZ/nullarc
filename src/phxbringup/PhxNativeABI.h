@@ -84,7 +84,34 @@ enum {
                                       All zero but the magic when valid == 0 (a healthy device). Never writes. */
     PHXN_SEL_DBG_SYSMEM = 111,     /* in: [0] op (1 alloc [1] bytes, 2 read [1] off, 3 write [1] off [2] val, 4 free)  out: [0] phys  [1] len/value */
     PHXN_SEL_DBG_DOORBELL = 110,   /* in: [0] doorbell BAR2 byte offset (8-aligned) [1] value lo [2] value hi; writes a 64-bit doorbell. */
+
+    /* 128: in-kernel one-shot MES/KIQ/GART bring-up (Item #77, B-35 / KI-05). Additive on ABI 1.12 and NOT behind
+     * phxdebug=1: root only, boot-latched, and the whole hardware sequence is the fixed one in core/ip/
+     * mes11_bootstrap.cpp (the same one tools/phxctl/mesboot.c performs through selectors 102/108/109/110/112).
+     *
+     *   in:  [0] op      [1] flags (read only by op 1)
+     *   out: op 0 LAYOUT  [0] mcBase [1] fbPhys [2] fbBytes [3] apertureBytes [4] tablePhys [5] defaultPhys
+     *                     [6] tmrPhys [7] geometry-valid (1) / refused (0, kIOReturnUnsupported)
+     *        op 1 BOOTSTRAP both queues programmed and adopted; out as op 3 after the run
+     *        op 2 CLAIM  nmxgpu-claimed + matching re-run (once per boot; a retry answers success)
+     *        op 3 STATUS [0] state (0 never, 1 running, 2 succeeded, 3 failed) [1] phase [2] register writes
+     *                     [3] VRAM writes [4] doorbells [5] phx-startup bits [6] last MES fence [7] geometry-valid
+     *
+     * There is no address, offset, opcode, payload or geometry input anywhere: a caller cannot point this at
+     * anything the kernel did not itself derive from the live framebuffer registers. Unknown ops and unknown flag
+     * bits are kIOReturnBadArgument; a second bootstrap is kIOReturnExclusiveAccess (kIOReturnBusy while the first
+     * is still running). */
+    PHXN_SEL_BOOT_BRINGUP = 128,
 };
+
+/* Selector 128 ops and the only flag bit. Kept as #defines so PhxV2Tables.h and the CLI can share them without a
+ * second enum. */
+#define PHXN_BOOT_OP_LAYOUT     0u
+#define PHXN_BOOT_OP_BOOTSTRAP  1u
+#define PHXN_BOOT_OP_CLAIM      2u
+#define PHXN_BOOT_OP_STATUS     3u
+#define PHXN_BOOT_F_UNHALT_SDMA 0x1u   /* audited opt-in experiment: SDMA0 stays halted without it */
+#define PHXN_BOOT_F_KNOWN       PHXN_BOOT_F_UNHALT_SDMA
 
 /* GPU memory layout registers (MMHUB 3.0.1 segment 1 = 0x1A000): Linux mmhub_v3_0_1_get_fb_location / get_mc_fb_offset */
 #define PHX_MMMC_VM_FB_LOCATION_BASE 0x1A8ECu

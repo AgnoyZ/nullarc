@@ -27,6 +27,7 @@
 #include "../core/phx_sched.h"
 #include "../core/phx_ip.h"
 #include "../core/ip/gfxoff.h"
+#include "../core/ip/mes11_bootstrap.h"
 #include "../core/pm_gate.h"
 #include "../core/power_transition.h"
 #include "../core/power_notify.h"
@@ -88,6 +89,11 @@ public:
 
     IOReturn adoptQueue(const uint64_t in[6]);
     IOReturn claimAccel();
+
+    // Selector 128: the in-kernel one-shot MES/KIQ/GART bring-up (Item #77). Root-only by the caller's privilege,
+    // boot-latched here and in core, and independent of phxdebug. op is one of PHXN_BOOT_OP_*; `flags` is read by
+    // BOOTSTRAP only and must contain no bit outside PHXN_BOOT_F_KNOWN. No address/offset/payload input exists.
+    IOReturn bootBringup(uint32_t op, uint32_t flags, uint64_t out[8]);
 
     // ---- opt-in idle GFXOFF (debug.phx_gfxoff, DEFAULT 0) ------------------------------------------------
     // A refcounted active hold. ok = GFX is proven powered and the caller may touch GC registers; !ok = the wake
@@ -213,6 +219,7 @@ public:
     uint32_t telemetryName(int32_t pid, char *out, uint32_t cap);
     void refreshSysctls();     // objects -> values (and the tuning inputs -> objects), the PM tick calls it
     void publishStartup();     // publishes phx-startup when a bit changed (the startup contract's sequence)
+    void publishBootState();   // publishes phx-boot-state (selector 128's latch) for the read-only observers
 
     // The scheduler's Ops: they only forward; no algorithm here.
     void schedKillWaves(uint32_t vmid, bool all);
@@ -397,6 +404,25 @@ private:
         bool     dpgMode_ = false;
         uint32_t powerUps_ = 0, powerDowns_ = 0;
     } vcnHw_;
+
+    // The boot bring-up's hardware seam (core/ip/mes11_bootstrap.h). Raw BAR0 dwords, the framebuffer aperture and
+    // BAR2 doorbells -- the same primitives mesboot reaches through the debug selectors, minus the userspace
+    // control. Every offset is the core's own fixed layout, so the adapter only bounds-checks; it never decides
+    // where to write. Called with the GFXOFF hold and NO mutex (bootBringup runs off every lock).
+    struct BootHw final : public phx::ip::BootIo {
+        PhxBringup *d = nullptr;
+        uint32_t rd(uint32_t reg) override;
+        void     wr(uint32_t reg, uint32_t value) override;
+        void     vramWr(uint64_t byteOff, uint32_t value) override;
+        uint32_t vramRd(uint64_t byteOff) override;
+        void     doorbell(uint64_t byteOff, uint64_t value) override;
+        void     delayUs(uint32_t us) override;
+        void     sleepUs(uint32_t us) override;
+    } bootHw_;
+    phx::ip::MesBootstrap mesBoot_;
+    // 0 never run, 1 running, 2 succeeded, 3 failed (latched: never a second program of a live GPU).
+    volatile UInt32 bootState_ = 0;
+    bool            bootHwBound_ = false;
 
     static void watchdogTick(void *arg);
     static phx::Status bindBlocks(phx::ip::Device *dev, void *ctx);
