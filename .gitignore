@@ -3,6 +3,8 @@ build/
 # The Metal plugin's built bundle and its per-file objects (src/nmplugin/build.sh)
 src/nmplugin/NVMTLDriver.new
 src/nmplugin/build/
+# The VirtualSMC sensor plugin's built bundle, objects and symbol audits (src/smcphx/build.sh)
+src/smcphx/build/
 # tools/rtprobe build outputs (tools/rtprobe/build.sh)
 tools/rtprobe/rtprobe
 tools/rtprobe/mtl_rt_probe
