@@ -430,6 +430,7 @@ test: $(TESTS) build/phx_surface_accept
 	python3 -B tests/test_phxcppc.py
 	python3 -B tests/test_install_safety.py
 	python3 -B tests/test_phxgpu_restore.py
+	python3 -B tests/test_seamless_upgrade.py
 	python3 -B tests/test_accelerator_selection.py
 	python3 -B tests/test_build34_dcn_firmware_observation.py
 	python3 -B tests/test_build34_dcn_firmware_observer_candidate.py
@@ -474,6 +475,7 @@ test-installer:
 	@for f in tools/launchd/*.plist; do plutil -lint "$$f" >/dev/null || exit 1; done
 	python3 -B tests/test_nullarc_installer.py -v
 	python3 -B tests/test_installer_v040.py -v
+	python3 -B tests/test_seamless_upgrade.py -v
 
 R3_PREBOOT_PCI_OUT ?= $(TEST_BIN_DIR)/r3-preboot-pci
 
