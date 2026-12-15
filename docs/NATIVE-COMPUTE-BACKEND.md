@@ -1,15 +1,19 @@
 # Native Compute Backend — Stage 0 routing and Stage 1 PM4 foundation
 
-Status: **offline design + prototype + unit tests only.** Nothing in this
-document has been run on hardware, no GPU work is submitted, no kext, bundle,
-AuxKC or `NMTrustList.kext` is touched, and `kKextBuild` stays at **36**.
+Status: **Stage 1B verified live on the 780M (2026-12-15).** The 80-dword
+proven dispatch executed on the Radeon 780M, produced a bit-exact 256/256-dword
+constant-fill readback, and retired 50 consecutive submissions with **zero**
+fault counters moving and WindowServer unchanged. The offline suites remain the
+gate; see §3B for the live evidence. No kext, bundle, AuxKC or `NMTrustList.kext`
+is touched by any of this, and `kKextBuild` stays at **36**.
 
-> **Stage 1B hang — resolved offline, not yet re-run on hardware.** The first
-> Stage 1B live probe hung the 780M (`debug.phx_hang_kills 0 -> 2`, WindowServer
-> watchdog reboot, `Kernel-2026-12-15-192608.panic`). The cause was an emitter
-> bug that wrote its addresses into packet headers, desynchronising the CP; it
-> is diagnosed and fixed offline in §3A, with byte-exact and CP-packet-walk
-> regression tests. **No hardware re-run has been authorized or performed.**
+> **Stage 1B hang — resolved offline, then verified live.** The first Stage 1B
+> live probe hung the 780M (`debug.phx_hang_kills 0 -> 2`, WindowServer watchdog
+> reboot, `Kernel-2026-12-15-192608.panic`). The cause was an emitter bug that
+> wrote its addresses into packet headers, desynchronising the CP; it is
+> diagnosed and fixed in §3A, with byte-exact and CP-packet-walk regression
+> tests. The corrected probe was then run live under owner approval and passed
+> (§3B) with no fault counters moving.
 
 Two stages are described:
 
@@ -321,31 +325,36 @@ adapter are interchangeable and the encoder never sees either.
 
 ---
 
-## 3. Stage 1B — live verification plan (NOT authorized, NOT done here)
+## 3. Stage 1B — the live probe
 
-This is the sequence for a later, separately-approved step. It requires **zero**
-`NVMTLDriver.bundle` swap: a standalone binary links the encoder and the real
-transport directly and talks to `PhxBringup` on the compute queue.
+A standalone binary links the encoder and the real `PhxBringup` transport
+directly and talks to the compute queue. It requires **zero**
+`NVMTLDriver.bundle` swap.
 
-1. **Preconditions.** Live state captured first (`kextstat`,
-   `ioreg -rn PhxBringup`, `ioreg -rn PhxAccel`, `sysctl debug.phx*`), and the
-   staged control must reproduce the live binary byte-for-byte before any
-   delta. Owner approval is required before any of the steps below.
-2. **Hello + query.** Open the service, `hello`, `query_info`; confirm
-   `ip_version_rev == 3`, `cu_count == 12`.
-3. **BOs.** Allocate 3 storage BOs (A, B, C), 1 ISA BO (256-byte aligned), and
-   1 IB BO; map all five into GPUVM.
-4. **vecadd.** Encode a 256-thread `vecadd` dispatch with a wave32 ISA, submit
-   on the compute queue, wait on the fence, and read C back on the CPU.
-5. **Wave32 reduction.** A 1024-element subgroup reduction, wave32, verified
-   against a CPU reference.
-6. **Failure containment.** Every refusal path is exercised first on the mock
-   and then, where safe, on hardware: unaligned ISA VA, LDS over 64 KiB, zero
-   dimension, wave64-on-NN.
-7. **Rollback.** The binary is a leaf process; killing it releases the BOs.
-   No kext, no bundle, no AuxKC entry is modified at any point.
+The shape of the run:
 
-Stage 1B is **not** authorized by this document and is not implemented here.
+1. **Preconditions.** Live state captured first (`ioreg -rn PhxBringup`,
+   `sysctl debug.phx*`), and the staged control must reproduce the live binary
+   byte-for-byte before any delta. Owner approval is required.
+2. **Offline gate first.** `native_compute_probe --dry-run` must encode the
+   proven 80-dword IB and pass the CP packet walk before any live submit.
+3. **BOs.** One 16 KiB arena BO (GTT, CPU-mappable), mapped into GPUVM with
+   READABLE|WRITEABLE|EXECUTABLE: the ISA at offset 0, the IB at 0x1000, the
+   1024-byte output at 0x2010.
+4. **Constant-fill clear.** The proven dispatch is submitted once, the fence is
+   waited on, and the output is compared bit-for-bit against the pattern.
+5. **Fault gate.** The five `debug.phx*` counters and the WindowServer PID are
+   re-read **after the first submit and after every later one**; any movement
+   aborts the run immediately instead of letting the remaining submissions
+   follow.
+6. **Latency.** A bounded loop of the same dispatch, reporting the median
+   submit-to-fence time.
+7. **Rollback.** The binary is a leaf process; it unmaps the CPU view and GPUVM
+   range and frees the BO. No kext, no bundle, no AuxKC entry is modified.
+
+Stage 1C (vecadd, a wave32 reduction, an assembler-produced ISA) is **not**
+implemented here: the proven shader is a constant-fill clear that takes no
+buffer inputs.
 
 ---
 
@@ -436,8 +445,77 @@ them were wrong, and three of the eight were packet headers.
   `phxGfx11DispatchCommands` beside the emitter and confirms the two produce
   identical 80-dword submissions.
 
-None of this authorizes a hardware run. The gate proves the bytes; a live
-submission still needs the preconditions in §3 and explicit owner approval.
+The gate proves the bytes; it does not authorize a hardware run. The live run
+below was performed separately, under explicit owner approval.
+
+---
+
+## 3B. Stage 1B live 780M evidence (2026-12-15)
+
+The corrected probe was run live on the Radeon 780M under owner approval
+(Option 1 on Item 89), unprivileged, after Item 90's reboot left a healthy full
+M2 desktop.
+
+### 3B.1 Conditions
+
+| | |
+| --- | --- |
+| Host state | Full M2 desktop, `kextstat` clean, `phx-build = 36` |
+| Privilege | euid **501** (unprivileged; `IOServiceOpen(PhxBringup, PHXN_UC_TYPE)` succeeds as an ordinary user) |
+| Offline gate | `native_compute_probe --dry-run` exit 0; emitter == `phxGfx11DispatchCommands` on **80/80** dwords; CP packet walk PASS (`DISPATCH_DIRECT` at dword 73, clean terminator) |
+| Arena | One 16 KiB GTT BO at `va=0x10000`, CPU-mappable, mapped READABLE\|WRITEABLE\|EXECUTABLE |
+| Dispatch | The proven 80-dword IB, initiator `0x1`, 1x1x1 grid, pattern `7800c0de 13579bdf 2468ace0 c001d00d` |
+
+### 3B.2 Results
+
+```
+before: WindowServer=204 phx_pm_errors=0 phx_hang_kills=0 phx_soft_resets=0
+        phx_uma_vram_faults=0 phxfb_zc_faults=0
+PhxBringup: opened, context=1
+arena: handle=1 va=0x10000 size=16384
+encoded: 80 dwords (80 expected: 78 packet + 2 tail), initiator=0x1
+submit: seq=72273 retired, first submit-to-fence 0.114 ms
+readback: 256/256 dwords match, 0 mismatches
+latency: 50/50 submissions, median 0.109 ms, min 0.090 ms, max 0.149 ms
+teardown: arena freed
+after : WindowServer=204 phx_pm_errors=0 phx_hang_kills=0 phx_soft_resets=0
+        phx_uma_vram_faults=0 phxfb_zc_faults=0
+RESULT: PASS - 256 dwords bit-exact, 50 submissions, median 0.109 ms, 0 faults,
+        WindowServer unchanged
+```
+
+| Check | Result |
+| --- | --- |
+| Readback, single-shot constant-fill clear | **256/256 dwords bit-exact**, 0 mismatches |
+| Submissions | **50/50** retired |
+| Submit-to-fence, median | **0.109 ms** (min 0.090, max 0.149) |
+| First submit-to-fence | 0.114 ms |
+| `debug.phx_pm_errors` | 0 → 0 |
+| `debug.phx_hang_kills` | 0 → 0 |
+| `debug.phx_soft_resets` | 0 → 0 |
+| `debug.phx_uma_vram_faults` | 0 → 0 |
+| `debug.phxfb_zc_faults` | 0 → 0 |
+| WindowServer PID | 204 → 204 (unchanged) |
+| Exit code | **0** |
+
+The fault counters were re-read after the first submission and after **every**
+later one, so a fault would have stopped the run rather than allowing the
+remaining submissions to follow it.
+
+### 3B.3 What this proves, and what it does not
+
+**Proves:** the Stage 1B emitter produces an IB the gfx1103 compute queue
+executes to completion on real hardware; the proven 80-dword packet (78 proven
+dwords plus the `0xffff1000` tail) retires a fence and writes the expected
+constant pattern bit-exactly; and the fix for the §3A desync holds under
+repetition — 50 dispatches with no hang, no soft reset and no fault counter
+movement.
+
+**Does not prove:** anything about a dispatch with buffer inputs. The verified
+shader is a constant-fill clear that reads its descriptor and pattern from
+USER_DATA and takes no buffer bindings, so vecadd and reductions remain Stage
+1C work that needs assembler-verified ISA. No driver, display or RADV path is
+claimed by this run.
 
 ---
 
@@ -447,7 +525,12 @@ submission still needs the preconditions in §3 and explicit owner approval.
   unset, the routing layer returns `radv` and the existing code path runs
   unchanged.
 - No change to `kKextBuild` (stays 36), `PhxBringup`, or any kext source.
-- No GPU submission. The `native` ops are wired to the mock transport only.
+- No GPU submission from the driver. The `native` ops are wired to the mock
+  transport only. The Stage 1B *probe* submits to the compute queue, but it is a
+  standalone leaf binary (§3B), not a path any application or `NVMTLDriver`
+  code takes.
 - No `app-profiles.conf` hook. The struct field exists for a later stage; the
   parser is not extended here.
 - No texture, sampler, indirect-dispatch, or non-buffer binding support.
+- No buffer-input dispatch on hardware. The only verified shader is the
+  constant-fill clear; vecadd and reductions are Stage 1C.
