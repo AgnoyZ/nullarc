@@ -15,8 +15,9 @@ ABI = "src/phxbringup/PhxNativeABI.h"
 # VCN 4.0.2 added additive VM page-permission #defines (PHX_AMDGPU_VM_PAGE_READABLE/WRITEABLE); ABI 1.12
 # structures and existing selectors are unchanged, and this stage never parses the header, only pins it.
 # Item #77 added selector 128 (PHXN_SEL_BOOT_BRINGUP) additively; ABI 1.12 and every existing selector are
-# unchanged, so the pin moves once more.
-ABI_SHA256 = "568cb410911a6bd740ad834f11a00a8353c89876def896547664318f35367a9e"
+# unchanged, so the pin moves once more. Item #77 stage 2 added selector 129 (PHXN_SEL_BOOT_FW_STAGE) and its
+# additive op/limit #defines; ABI 1.12 structures and every existing selector are unchanged.
+ABI_SHA256 = "941fbb7817540b9dc5530c9d50cf9f7b43697037c53894dd1654a1d7a07ff225"
 
 
 def stage(driver, abi):
