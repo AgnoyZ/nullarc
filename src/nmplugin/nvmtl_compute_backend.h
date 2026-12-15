@@ -54,6 +54,7 @@ typedef enum {
     NVMTL_NATIVE_FALLBACK_WAVE_SIZE,      /* wave64 on an NN/MPS process */
     NVMTL_NATIVE_FALLBACK_ISA_UNALIGNED,  /* ISA VA not 256-byte aligned */
     NVMTL_NATIVE_FALLBACK_NOT_INITIALISED,
+    NVMTL_NATIVE_FALLBACK_VMID_LEAK,      /* Stage 2B: a VMID A address would reach a VMID B submission */
     NVMTL_NATIVE_FALLBACK_REASON_COUNT
 } nvmtl_native_fallback;
 
@@ -178,6 +179,7 @@ static inline const char *nvmtl_native_fallback_name(nvmtl_native_fallback r)
     case NVMTL_NATIVE_FALLBACK_WAVE_SIZE:        return "wave size (NN requires wave32)";
     case NVMTL_NATIVE_FALLBACK_ISA_UNALIGNED:    return "ISA VA not 256-byte aligned";
     case NVMTL_NATIVE_FALLBACK_NOT_INITIALISED:  return "native backend not initialised";
+    case NVMTL_NATIVE_FALLBACK_VMID_LEAK:        return "VMID A address would reach the VMID B submission";
     case NVMTL_NATIVE_FALLBACK_REASON_COUNT:     break;
     }
     return "unknown";

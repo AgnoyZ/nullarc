@@ -59,17 +59,71 @@ typedef struct {
 
 /* Open a command buffer's decision. `backend` is the process-level Stage 0 answer. A process that is not on native
  * opens straight into FALLBACK with DISABLED, so a caller cannot accidentally accumulate native dispatches for a
- * process that never asked for them. */
-void nvmtl_native_cb_begin(nvmtl_native_cb *cb, nvmtl_backend backend);
+ * process that never asked for them.
+ *
+ * The state machine is `static inline` rather than out-of-line so the driver's umbrella translation unit
+ * (NVMTLDevice.m) can use it without the batch encoder's .c: Stage 2B's per-command-buffer recording runs in the
+ * bundle, while the submit path stays offline. tests/test_native_compute_backend.c exercises these same bodies. */
+static inline void nvmtl_native_cb_begin(nvmtl_native_cb *cb, nvmtl_backend backend)
+{
+    if (!cb) return;
+    memset(cb, 0, sizeof *cb);
+    cb->backend = backend;
+    cb->state = NVMTL_NATIVE_CB_ELIGIBLE;
+    cb->why = NVMTL_NATIVE_OK;
+    cb->native_dispatches = 0;
+    cb->total_dispatches = 0;
+    cb->has_ineligible_op = 0;
+
+    /* A process that never asked for native opens straight into FALLBACK, so nothing can accumulate native
+     * dispatches for it. This mirrors Stage 0's rule that `native` is never a fallback target. */
+    if (backend != NVMTL_BACKEND_NATIVE) {
+        cb->state = NVMTL_NATIVE_CB_FALLBACK;
+        cb->why = NVMTL_NATIVE_FALLBACK_DISABLED;
+    }
+}
+
+/* Latch the first reason the buffer fell back. A later reason never overwrites the cause. */
+static inline void nvmtl_native_cb_fall_back_(nvmtl_native_cb *cb, nvmtl_native_fallback reason)
+{
+    if (!cb) return;
+    if (cb->state != NVMTL_NATIVE_CB_FALLBACK) {
+        cb->state = NVMTL_NATIVE_CB_FALLBACK;
+        cb->why = reason;
+    }
+}
 
 /* Record one compute dispatch. Runs the per-dispatch gate (nvmtl_native_compute_can_handle) and folds the answer into
  * the buffer's sticky state. Returns the dispatch's own reason (NVMTL_NATIVE_OK when it is encodable) so a caller can
  * count per-dispatch outcomes; the buffer's state is updated regardless. */
-nvmtl_native_fallback nvmtl_native_cb_note_dispatch(nvmtl_native_cb *cb, const nvmtl_native_dispatch *d);
+static inline nvmtl_native_fallback nvmtl_native_cb_note_dispatch(nvmtl_native_cb *cb, const nvmtl_native_dispatch *d)
+{
+    if (!cb || !d) return NVMTL_NATIVE_FALLBACK_DISABLED;
+
+    cb->total_dispatches++;
+
+    /* A buffer that already has an ineligible op is radv, full stop: do not even ask the per-dispatch gate. */
+    if (cb->has_ineligible_op || cb->state == NVMTL_NATIVE_CB_FALLBACK) {
+        return cb->why == NVMTL_NATIVE_OK ? NVMTL_NATIVE_FALLBACK_DISABLED : cb->why;
+    }
+
+    const nvmtl_native_fallback r = nvmtl_native_compute_can_handle(cb->backend, d);
+    if (r != NVMTL_NATIVE_OK) {
+        nvmtl_native_cb_fall_back_(cb, r);
+        return r;
+    }
+    cb->native_dispatches++;
+    return NVMTL_NATIVE_OK;
+}
 
 /* Record an operation the native backend has no path for, at all. `reason` is one of the non-dispatch fallbacks
  * (TEXTURE, NON_BUFFER_BINDING, INDIRECT). The first one recorded wins. */
-void nvmtl_native_cb_note_ineligible(nvmtl_native_cb *cb, nvmtl_native_fallback reason);
+static inline void nvmtl_native_cb_note_ineligible(nvmtl_native_cb *cb, nvmtl_native_fallback reason)
+{
+    if (!cb) return;
+    cb->has_ineligible_op = 1;
+    nvmtl_native_cb_fall_back_(cb, reason);
+}
 
 /* Convenience recorders for the common ineligible ops, so a caller reads as prose. */
 static inline void nvmtl_native_cb_note_texture(nvmtl_native_cb *cb)
@@ -82,7 +136,24 @@ static inline void nvmtl_native_cb_note_non_buffer_binding(nvmtl_native_cb *cb)
 /* Close the command buffer's decision. Returns NVMTL_BACKEND_NATIVE only when the buffer is still ELIGIBLE and it
  * recorded at least one dispatch; anything else is NVMTL_BACKEND_RADV. `why` (when non-NULL) receives the reason the
  * buffer is radv (NVMTL_NATIVE_OK when it is native). */
-nvmtl_backend nvmtl_native_cb_finish(nvmtl_native_cb *cb, nvmtl_native_fallback *why);
+static inline nvmtl_backend nvmtl_native_cb_finish(nvmtl_native_cb *cb, nvmtl_native_fallback *why)
+{
+    if (!cb) { if (why) *why = NVMTL_NATIVE_FALLBACK_DISABLED; return NVMTL_BACKEND_RADV; }
+
+    /* Native only for a buffer that stayed eligible AND actually has work. An empty buffer is radv: there is nothing
+     * to submit, and a zero-dispatch native IB is not a shape the gate accepts. */
+    if (cb->state == NVMTL_NATIVE_CB_ELIGIBLE && cb->native_dispatches > 0 && cb->backend == NVMTL_BACKEND_NATIVE) {
+        if (why) *why = NVMTL_NATIVE_OK;
+        return NVMTL_BACKEND_NATIVE;
+    }
+
+    if (why) {
+        if (cb->why != NVMTL_NATIVE_OK) *why = cb->why;
+        else if (cb->backend != NVMTL_BACKEND_NATIVE) *why = NVMTL_NATIVE_FALLBACK_DISABLED;
+        else *why = NVMTL_NATIVE_FALLBACK_DISABLED;   /* eligible but empty */
+    }
+    return NVMTL_BACKEND_RADV;
+}
 
 /* ---- the batch submit path, behind a transport -------------------------------------------------------------------
  *

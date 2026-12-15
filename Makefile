@@ -347,12 +347,16 @@ $(TEST_BIN_DIR)/test_nmplugin_app_profile: tests/test_nmplugin_app_profile.c \
 $(TEST_BIN_DIR)/test_native_compute_backend: tests/test_native_compute_backend.c \
         src/nmplugin/nvmtl_compute_backend.h src/nmplugin/nvmtl_pm4_compute.h \
         src/nmplugin/nvmtl_gfx1103_vecadd_u32.h src/nmplugin/nvmtl_gfx1103_reduce_u32.h \
+        src/nmplugin/nvmtl_gfx1103_vecadd_spv.h \
         src/nmplugin/nvmtl_pm4_compute.c src/nmplugin/nvmtl_wave_size.h \
         src/nmplugin/nvmtl_radv_binary.h src/nmplugin/nvmtl_radv_binary.c \
-        src/nmplugin/nvmtl_native_compute.h src/nmplugin/nvmtl_native_compute.c Makefile | $(TEST_BIN_DIR)
+        src/nmplugin/nvmtl_native_compute.h src/nmplugin/nvmtl_native_compute.c \
+        src/nmplugin/nvmtl_native_vmid.h src/nmplugin/nvmtl_native_abi.h \
+        src/nmplugin/nvmtl_native_runtime.h src/nmplugin/nvmtl_native_runtime.c Makefile | $(TEST_BIN_DIR)
 	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
 	    -fno-sanitize-recover=all -Isrc/nmplugin $< src/nmplugin/nvmtl_pm4_compute.c \
-	    src/nmplugin/nvmtl_radv_binary.c src/nmplugin/nvmtl_native_compute.c -o $@
+	    src/nmplugin/nvmtl_radv_binary.c src/nmplugin/nvmtl_native_compute.c \
+	    src/nmplugin/nvmtl_native_runtime.c -o $@
 
 # Compile-only: the real transport adapter must type-check against src/uapi/r3n_user_client.h. It is never run by
 # any test; every test uses the in-memory mock. A UAPI mismatch is a build failure here, not a hardware surprise.
@@ -363,14 +367,15 @@ check-native-compute-r3n:
 
 # Compile-only: the Stage 2 native-compute translation units, with the same strictness the plugin build uses. No
 # link, no bundle, no install, no live swap: -fsyntax-only compiles every function and every type and produces no
-# object. This is how `make` proves nvmtl_pm4_compute.c, nvmtl_radv_binary.c and nvmtl_native_compute.c compile
-# cleanly as part of the driver, without touching /System or /Library.
+# object. This is how `make` proves nvmtl_pm4_compute.c, nvmtl_radv_binary.c, nvmtl_native_compute.c and
+# nvmtl_native_runtime.c compile cleanly as part of the driver, without touching /System or /Library.
 .PHONY: check-native-compute-compile
 check-native-compute-compile:
 	$(CC) -std=c11 -Wall -Wextra -Werror -Isrc/nmplugin -fsyntax-only src/nmplugin/nvmtl_pm4_compute.c
 	$(CC) -std=c11 -Wall -Wextra -Werror -Isrc/nmplugin -fsyntax-only src/nmplugin/nvmtl_radv_binary.c
 	$(CC) -std=c11 -Wall -Wextra -Werror -Isrc/nmplugin -fsyntax-only src/nmplugin/nvmtl_native_compute.c
-	@echo "check-native-compute-compile: OK (3 translation units, no warnings, no link, no install)"
+	$(CC) -std=c11 -Wall -Wextra -Werror -Isrc/nmplugin -fsyntax-only src/nmplugin/nvmtl_native_runtime.c
+	@echo "check-native-compute-compile: OK (4 translation units, no warnings, no link, no install)"
 
 # Compile-only: the whole Metal plugin umbrella (NVMTLDevice.m #includes nvmtl_vk.c) with the Vulkan headers the
 # real build uses. -fsyntax-only, so this never writes NVMTLDriver.new and never runs codesign: it proves the Stage 2
