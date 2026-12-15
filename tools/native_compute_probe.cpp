@@ -11,7 +11,8 @@
  *   --mode clear   (default) the Stage 1B hardware-proven constant-fill clear, 80-dword IB.
  *   --mode vecadd  the extracted gfx1103 Wave32 C[tid] = A[tid] + B[tid] kernel, 4096 elements.
  *   --mode reduce  the extracted gfx1103 Wave32 LDS tree-reduction kernel, 4096 elements -> 64 workgroups.
- *   --mode batch-vecadd  Stage 2 Phase 1: N chained vecadd dispatches in ONE IB (--dry-run only; live is Phase 2).
+ *   --mode batch-vecadd  Stage 2: N chained vecadd dispatches in ONE IB (N-1 inter-dispatch barriers). --dry-run
+ *                        encodes and gates offline; without it the probe submits the whole chain on the compute queue.
  *
  * What a Stage 1C run proves, in order:
  *   1. GPUVM BO allocation and mapping through the real ABI (one arena BO, CPU-readable for readback).
@@ -22,7 +23,8 @@
  *   6. N consecutive submissions, reporting the median submit-to-fence latency.
  *   7. The WindowServer PID and all five fault counters are unchanged across the run.
  *
- * Usage: native_compute_probe [--iters N] [--no-gpu] [--mode clear|vecadd|reduce] [--dry-run|--dump-ib]
+ * Usage: native_compute_probe [--iters N] [--no-gpu] [--mode clear|vecadd|reduce|batch-vecadd] [--batch N]
+ *                              [--dry-run|--dump-ib]
  *   --dry-run  encode and verify the IB offline; returns before the first IOKit call, so no device is opened
  *   --dump-ib  as --dry-run, and print every IB dword
  *   --no-gpu   open PhxBringup read-only; no submit
@@ -700,21 +702,270 @@ static int run_stage1c_live(Stage1cMode mode, int iters, const Snapshot &before)
     return 0;
 }
 
-/* ---- Stage 2 Phase 1: the batched dependent-chain probe -----------------------------------------------------------
+/* ---- Stage 2: the live batched dependent-chain run ----------------------------------------------------------------
  *
- * --mode batch-vecadd encodes N vecadd dispatches into ONE IB. The chain is a real dependency: dispatch 0 computes
- * C = A + B, and every later dispatch computes C = C + B, reading the C the previous dispatch wrote. After 64 steps
- * C[i] == A[i] + 64*B[i]. Every step after the first therefore needs the inter-dispatch sync (EVENT_WRITE
- * CS_PARTIAL_FLUSH + ACQUIRE_MEM) for the next step to observe the previous one's stores, which is exactly the
- * data-visibility property Phase 2 will prove bit-for-bit on hardware.
+ * One arena BO holds the ISA, the batch IB and the three data buffers. The chain is C = A + B then C += B (N-1) more
+ * times, so after N dispatches C[i] == A[i] + N*B[i]. The IB is the one nvmtl_pm4_batch_* built; the gate is the
+ * same mandatory CP packet walk (nvmtl_pm4_validate_ib) the encoder runs, re-run here on the live bytes.
  *
- * PHASE 1 IS OFFLINE ONLY. This mode is gated to --dry-run (and --dump-ib): it refuses to run without --dry-run, so
- * the chained IB cannot reach the compute queue until the coordinator approves Phase 2. The IB it builds is the same
- * bytes Phase 2 will submit, and the same CP packet-walk gate the live path uses validates it. */
+ * ABORT DISCIPLINE, identical to Stage 1B/1C. The five fault counters and the WindowServer PID are sampled before the
+ * run and again after EVERY submission. Any movement stops the run immediately with exit 9 and nothing is retried,
+ * so a fault can never be followed by more dispatches. The first submission is checked before any repeat. */
+
+/* The batch chain length default. The IB window below holds the encoder's full 256-dispatch cap. */
 static const uint32_t kBatchDefaultSteps = 64;
 
-/* Build the chained batch into `ib`. Returns the dword count, or 0 on any refusal. */
-static uint32_t encode_batch_vecadd(uint64_t arena_va, uint32_t steps, uint32_t *ib, uint32_t cap)
+/* Batch arena layout, inside one 128 KiB BO:
+ *   0x00000  ISA           (4096 bytes; the proven region)
+ *   0x01000  IB            (up to 64 KiB: 256 dispatches = 9269 dwords = 37076 bytes)
+ *   0x11000  C / output    (16384 bytes)
+ *   0x15000  A             (16384 bytes)
+ *   0x19000  B             (16384 bytes)
+ *   0x20000  (end, 128 KiB) */
+static const uint64_t kBatchIsaOffset    = 0x00000;
+static const uint64_t kBatchIbOffset     = 0x01000;
+static const uint64_t kBatchOutputOffset = 0x11000;
+static const uint64_t kBatchInputAOffset = 0x15000;
+static const uint64_t kBatchInputBOffset = 0x19000;
+static const uint64_t kBatchArenaBytes   = 0x20000;
+
+/* Defined below with the encoder; forward-declared so the live runner can call it. */
+static uint32_t encode_batch_vecadd(uint64_t isa_va, uint64_t a_va, uint64_t b_va, uint64_t out_va,
+                                    uint32_t steps, uint32_t *ib, uint32_t cap);
+
+static int run_batch_live(uint32_t steps, int iters, const Snapshot &before)
+{
+    const char *name = "batch-vecadd";
+
+    nvmtl_live::PhxnState st;
+    if (!nvmtl_live::phxn_open(&st)) { fprintf(stderr, "%s: cannot open PhxBringup\n", name); return 3; }
+    printf("%s: PhxBringup opened, context=%u\n", name, st.context);
+
+    nvmtl_pm4_transport t = nvmtl_live::phxn_transport_ops(&st);
+    uint32_t ctx = 0;
+    if (!t.ctx_create(t.ctx, &ctx)) {
+        fprintf(stderr, "%s: ctx_create failed\n", name);
+        nvmtl_live::phxn_close(&st);
+        return 5;
+    }
+
+    uint32_t arena_handle = 0;
+    uint64_t arena_va = 0, arena_size = 0;
+    if (!t.bo_alloc(t.ctx, kBatchArenaBytes, 4096, 0, &arena_handle, &arena_va, &arena_size)) {
+        fprintf(stderr, "%s: arena BO allocation/mapping failed\n", name);
+        nvmtl_live::phxn_close(&st);
+        return 5;
+    }
+    printf("%s: arena handle=%u va=0x%llx size=%llu\n", name, arena_handle, (unsigned long long)arena_va,
+           (unsigned long long)arena_size);
+
+    uint8_t *cpu = nullptr;
+    for (uint32_t i = 0; i < st.n_entries; i++)
+        if (st.entries[i].handle == arena_handle) cpu = (uint8_t *)st.entries[i].cpu;
+    if (!cpu) {
+        fprintf(stderr, "%s: arena has no CPU mapping\n", name);
+        nvmtl_live::phxn_close(&st);
+        return 5;
+    }
+
+    /* ---- stage the ISA and the inputs, then encode the whole chain ---- */
+    memset(cpu, 0, (size_t)kBatchArenaBytes);
+    memcpy(cpu + kBatchIsaOffset, nvmtl_gfx1103_vecadd_u32_isa, NVMTL_GFX1103_VECADD_U32_ISA_DWORDS * 4u);
+    {
+        uint32_t *a = (uint32_t *)(cpu + kBatchInputAOffset);
+        uint32_t *bb = (uint32_t *)(cpu + kBatchInputBOffset);
+        uint32_t *c = (uint32_t *)(cpu + kBatchOutputOffset);
+        for (uint32_t i = 0; i < kStage1cElements; i++) {
+            a[i] = i;
+            bb[i] = i * 3u;       /* so C[i] == A[i] + N*B[i] == i + N*(i*3) */
+            c[i] = 0xDEADBEEFu;   /* poison, so a no-op is caught */
+        }
+    }
+
+    static uint32_t ib[16384];
+    const uint32_t ib_dwords = encode_batch_vecadd(arena_va + kBatchIsaOffset, arena_va + kBatchInputAOffset,
+                                                   arena_va + kBatchInputBOffset, arena_va + kBatchOutputOffset,
+                                                   steps, ib, 16384);
+    if (!ib_dwords) { (void)t.bo_free(t.ctx, arena_handle); nvmtl_live::phxn_close(&st); return 6; }
+    printf("%s: encoded %u dwords (%u bytes) for %u chained dispatches\n", name, ib_dwords, ib_dwords * 4u, steps);
+
+    /* THE GATE. The whole multi-dispatch IB must decode as a clean CP packet stream before it goes near hardware. */
+    size_t bad_at = 0;
+    if (nvmtl_pm4_validate_ib(ib, ib_dwords, &bad_at) != NVMTL_PM4_OK) {
+        fprintf(stderr, "%s: REFUSING to submit: CP packet walk refused dword %zu (header 0x%08X)\n", name, bad_at,
+                ib[bad_at]);
+        (void)t.bo_free(t.ctx, arena_handle);
+        nvmtl_live::phxn_close(&st);
+        return 6;
+    }
+    /* The preamble is the proven 36 dwords, once, in the live buffer too. */
+    for (uint32_t i = 0; i < nvmtl_pm4_stage1c_preamble_dwords; i++) {
+        if (ib[i] != nvmtl_pm4_stage1c_preamble[i]) {
+            fprintf(stderr, "%s: REFUSING to submit: preamble dword %u is 0x%08X, proven 0x%08X\n", name, i, ib[i],
+                    nvmtl_pm4_stage1c_preamble[i]);
+            (void)t.bo_free(t.ctx, arena_handle);
+            nvmtl_live::phxn_close(&st);
+            return 6;
+        }
+    }
+    printf("%s: gate PASS - %u dwords, %u dispatches, %u inter-dispatch barriers\n", name, ib_dwords, steps,
+           steps > 0 ? steps - 1u : 0u);
+
+    const uint64_t ib_va = arena_va + kBatchIbOffset;
+    memcpy(cpu + kBatchIbOffset, ib, ib_dwords * sizeof(uint32_t));
+    __sync_synchronize();
+
+    /* ---- one submission of the whole chain ---- */
+    uint64_t seq = 0;
+    const double t0 = now_ms();
+    if (!t.submit_ib(t.ctx, ctx, ib_va, ib_dwords, NVMTL_PM4_IP_COMPUTE, &seq)) {
+        fprintf(stderr, "%s: submit failed\n", name);
+        (void)t.bo_free(t.ctx, arena_handle);
+        nvmtl_live::phxn_close(&st);
+        return 7;
+    }
+    int retired = 0;
+    if (!t.wait_seq(t.ctx, seq, PHXN_WAIT_CAP_NS, &retired) || !retired) {
+        fprintf(stderr, "%s: fence did not retire (seq=%llu)\n", name, (unsigned long long)seq);
+        (void)t.bo_free(t.ctx, arena_handle);
+        nvmtl_live::phxn_close(&st);
+        return 7;
+    }
+    const double t1 = now_ms();
+    printf("%s: submit seq=%llu retired, first submit-to-fence %.3f ms\n", name, (unsigned long long)seq, t1 - t0);
+
+    /* The first submission is the risky one: check the counters BEFORE any repeat. */
+    if (snapshot_drifted(&before, "after the first batch submit")) {
+        fprintf(stderr, "%s: ABORT after the first submit\n", name);
+        (void)t.bo_free(t.ctx, arena_handle);
+        nvmtl_live::phxn_close(&st);
+        return 9;
+    }
+
+    /* ---- readback: C[i] == A[i] + N*B[i] == i + steps*(i*3) ---- */
+    __sync_synchronize();
+    uint32_t first_bad = 0, first_want = 0, first_got = 0, bad = 0;
+    {
+        const uint32_t *c = (const uint32_t *)(cpu + kBatchOutputOffset);
+        for (uint32_t i = 0; i < kStage1cElements; i++) {
+            const uint32_t want = i + steps * (i * 3u);
+            if (c[i] != want) {
+                if (!bad) { first_bad = i; first_want = want; first_got = c[i]; }
+                bad++;
+            }
+        }
+    }
+    printf("%s: readback %u/%u elements match (C[i] == A[i] + %u*B[i]), %u mismatches", name,
+           kStage1cElements - bad, kStage1cElements, steps, bad);
+    if (bad) printf(" (first bad index %u: got 0x%08X, want 0x%08X)", first_bad, first_got, first_want);
+    printf("\n");
+    if (bad) {
+        (void)t.bo_free(t.ctx, arena_handle);
+        nvmtl_live::phxn_close(&st);
+        return 8;
+    }
+
+    /* ---- N iterations of submit-to-fence over the whole chain ---- */
+    double *lat = (double *)calloc((size_t)iters, sizeof(double));
+    if (!lat) { (void)t.bo_free(t.ctx, arena_handle); nvmtl_live::phxn_close(&st); return 5; }
+    int measured = 0;
+    for (int i = 0; i < iters; i++) {
+        /* Re-poison the output so every iteration runs the whole chain for real and a no-op is caught. */
+        uint32_t *c = (uint32_t *)(cpu + kBatchOutputOffset);
+        for (uint32_t k = 0; k < kStage1cElements; k++) c[k] = 0xDEADBEEFu;
+        __sync_synchronize();
+        const double a = now_ms();
+        uint64_t s2 = 0;
+        if (!t.submit_ib(t.ctx, ctx, ib_va, ib_dwords, NVMTL_PM4_IP_COMPUTE, &s2)) break;
+        int r2 = 0;
+        if (!t.wait_seq(t.ctx, s2, PHXN_WAIT_CAP_NS, &r2) || !r2) break;
+        lat[measured++] = now_ms() - a;
+        if (snapshot_drifted(&before, "during the batch latency loop")) {
+            fprintf(stderr, "%s: ABORT after %d submissions\n", name, measured);
+            free(lat);
+            (void)t.bo_free(t.ctx, arena_handle);
+            nvmtl_live::phxn_close(&st);
+            return 9;
+        }
+    }
+    if (measured == 0) {
+        free(lat);
+        fprintf(stderr, "%s: the latency loop submitted nothing\n", name);
+        (void)t.bo_free(t.ctx, arena_handle);
+        nvmtl_live::phxn_close(&st);
+        return 7;
+    }
+    qsort(lat, (size_t)measured, sizeof(double), cmp_double);
+    const double median = lat[measured / 2];
+    const double per_dispatch_us = median * 1000.0 / (double)steps;
+    printf("%s: latency %d/%d submissions, median %.3f ms, min %.3f ms, max %.3f ms (%.3f us/dispatch)\n", name,
+           measured, iters, median, lat[0], lat[measured - 1], per_dispatch_us);
+    free(lat);
+
+    /* The result must still be correct after the timing loop. */
+    __sync_synchronize();
+    {
+        const uint32_t *c = (const uint32_t *)(cpu + kBatchOutputOffset);
+        bad = 0;
+        for (uint32_t i = 0; i < kStage1cElements; i++)
+            if (c[i] != i + steps * (i * 3u)) bad++;
+    }
+    if (bad) {
+        fprintf(stderr, "%s: %u elements wrong after the timing loop\n", name, bad);
+        (void)t.bo_free(t.ctx, arena_handle);
+        nvmtl_live::phxn_close(&st);
+        return 8;
+    }
+
+    const int freed = t.bo_free(t.ctx, arena_handle);
+    nvmtl_live::phxn_close(&st);
+    printf("%s: teardown, arena %s\n", name, freed ? "freed" : "FREE FAILED");
+
+    const Snapshot after = snapshot();
+    if (!after.ok) { fprintf(stderr, "%s: cannot read the post-run snapshot\n", name); return 9; }
+    print_snapshot("after ", &after);
+    int moved = 0;
+    if (after.ws != before.ws) {
+        fprintf(stderr, "%s: WindowServer PID changed %d -> %d\n", name, (int)before.ws, (int)after.ws);
+        moved = 1;
+    }
+    for (int i = 0; i < kFaultCount; i++) {
+        if (after.fault[i] != before.fault[i]) {
+            fprintf(stderr, "%s: fault counter %s moved %llu -> %llu\n", name, kFaultSysctls[i],
+                    (unsigned long long)before.fault[i], (unsigned long long)after.fault[i]);
+            moved = 1;
+        }
+    }
+    if (moved) return 9;
+
+    printf("RESULT: PASS - %s, %u dispatches (C = A + %u*B), %u/%u bit-exact, %d submissions, median %.3f ms "
+           "(%.3f us/dispatch), 0 faults, WindowServer unchanged\n", name, steps, steps, kStage1cElements,
+           kStage1cElements, measured, median, per_dispatch_us);
+    return 0;
+}
+
+/* ---- Stage 2: the batched dependent-chain probe --------------------------------------------------------------------
+ *
+ * --mode batch-vecadd encodes N vecadd dispatches into ONE IB. The chain is a real dependency: dispatch 0 computes
+ * C = A + B, and every later dispatch computes C = C + B, reading the C the previous dispatch wrote. After N steps
+ * C[i] == A[i] + N*B[i]. Every step after the first therefore needs the inter-dispatch sync (EVENT_WRITE
+ * CS_PARTIAL_FLUSH + ACQUIRE_MEM) for the next step to observe the previous one's stores, which is exactly the
+ * data-visibility property Phase 2 proves bit-for-bit on hardware.
+ *
+ * Phase 1 was offline only. Phase 2 (owner-approved Option 1 on Item 92) enables the live path: --dry-run still
+ * encodes and gates without a device, and without --dry-run the probe submits the chained IB on the compute queue
+ * under the same abort discipline Stage 1B/1C use (the five fault counters and the WindowServer PID are sampled
+ * before the run and after EVERY submission; any movement stops the run with exit 9 and nothing is retried).
+ *
+ * BATCH ARENA LAYOUT. A 64-dispatch IB is 2357 dwords (9428 bytes), far larger than the Stage 1C IB region, so the
+ * batch path lays its own BO out differently: a 64 KiB IB window (0x1000..0x11000) holds up to 256 dispatches (the
+ * encoder's cap; 256 dispatches is 9269 dwords = 37076 bytes), and the three data buffers follow. The constants and
+ * the arena layout live beside the live runner, above. */
+
+/* Build the chained batch into `ib`. `isa_va`, `a_va`, `b_va`, `out_va` are where each region is mapped, so the same
+ * encoder serves the synthetic dry-run arena and the live BO. Returns the dword count, or 0 on any refusal. */
+static uint32_t encode_batch_vecadd(uint64_t isa_va, uint64_t a_va, uint64_t b_va, uint64_t out_va,
+                                    uint32_t steps, uint32_t *ib, uint32_t cap)
 {
     nvmtl_pm4_batch b;
     if (nvmtl_pm4_batch_begin(&b, ib, cap) != NVMTL_PM4_OK) {
@@ -727,7 +978,7 @@ static uint32_t encode_batch_vecadd(uint64_t arena_va, uint32_t steps, uint32_t 
         memset(&d, 0, sizeof d);
         d.d.isa = nvmtl_gfx1103_vecadd_u32_isa;
         d.d.isa_dwords = NVMTL_GFX1103_VECADD_U32_ISA_DWORDS;
-        d.d.isa_gpu_va = arena_va + kIsaOffset;
+        d.d.isa_gpu_va = isa_va;
         d.d.rsrc1 = NVMTL_GFX1103_VECADD_U32_RSRC1;
         d.d.rsrc2 = NVMTL_GFX1103_VECADD_U32_RSRC2;
         d.d.rsrc3 = NVMTL_GFX1103_VECADD_U32_RSRC3;
@@ -735,12 +986,13 @@ static uint32_t encode_batch_vecadd(uint64_t arena_va, uint32_t steps, uint32_t 
         d.d.wave_size = 32;
         d.d.tg_size[0] = 64; d.d.tg_size[1] = 1; d.d.tg_size[2] = 1;
 
-        /* Step 0: C = A + B. Step k > 0: C = C + B, i.e. A is the SAME buffer as C, so the kernel accumulates. */
-        const uint64_t a_va = (step == 0) ? (arena_va + kInputAOffset) : (arena_va + kOutputOffset);
+        /* Step 0: C = A + B. Step k > 0: C = C + B, i.e. the A operand is the SAME buffer as C, so the kernel
+         * accumulates into C. */
+        const uint64_t step_a = (step == 0) ? a_va : out_va;
         const nvmtl_pm4_bda bdas[3] = {
-            { .bda = a_va, .scalar = 0 },
-            { .bda = arena_va + kInputBOffset, .scalar = 0 },
-            { .bda = arena_va + kOutputOffset, .scalar = 0 },
+            { .bda = step_a, .scalar = 0 },
+            { .bda = b_va, .scalar = 0 },
+            { .bda = out_va, .scalar = 0 },
         };
         d.d.n_user_data = nvmtl_pm4_build_bda_user_data(bdas, 3, 1, kStage1cElements, d.d.user_data);
         d.d.grid[0] = kStage1cGroups; d.d.grid[1] = 1; d.d.grid[2] = 1;
@@ -831,11 +1083,13 @@ int main(int argc, char **argv)
                             "  --mode clear        the proven constant-fill clear (default, Stage 1B)\n"
                             "  --mode vecadd       the extracted gfx1103 Wave32 C[tid] = A[tid] + B[tid] kernel\n"
                             "  --mode reduce       the extracted gfx1103 Wave32 LDS tree-reduction kernel\n"
-                            "  --mode batch-vecadd N chained vecadd dispatches in ONE IB (Stage 2, --dry-run only)\n"
-                            "  --batch N           the chain length for batch-vecadd (default 64)\n"
+                            "  --mode batch-vecadd N chained vecadd dispatches in ONE IB (Stage 2; --dry-run to encode\n"
+                            "                      offline, otherwise it submits on the compute queue)\n"
+                            "  --batch N           the chain length for batch-vecadd (default 64, max %u)\n"
                             "  --dry-run           encode and verify the IB offline; no IOKit, no GPU, no sysctl\n"
                             "  --dump-ib           as --dry-run, and print every IB dword\n"
-                            "  --no-gpu            open PhxBringup read-only; no submit\n", argv[0]);
+                            "  --no-gpu            open PhxBringup read-only; no submit\n", argv[0],
+                    NVMTL_PM4_BATCH_MAX_DISPATCHES);
             return 2;
         }
     }
@@ -856,26 +1110,20 @@ int main(int argc, char **argv)
         return 2;
     }
 
-    /* PHASE 1 GATE: batch-vecadd is offline only. Without --dry-run it refuses, so the chained IB cannot reach the
-     * compute queue until Phase 2 is approved. */
-    if (batch_mode && !dry_run) {
-        fprintf(stderr, "%s: --mode batch-vecadd is OFFLINE ONLY in Phase 1; pass --dry-run (live execution needs "
-                        "explicit owner approval for Phase 2)\n", argv[0]);
-        return 2;
-    }
-
     /* The pattern the hardware-proven probe used. */
     const uint32_t pattern[4] = { 0x7800c0deu, 0x13579bdfu, 0x2468ace0u, 0xc001d00du };
 
     /* ---- --dry-run: everything the live path does to the bytes, and nothing that touches a device ---- */
     if (dry_run) {
         if (batch_mode) {
-            printf("native_compute_probe: Stage 2 Phase 1 OFFLINE dry run, mode=batch-vecadd, %u chained dispatches "
+            printf("native_compute_probe: Stage 2 OFFLINE dry run, mode=batch-vecadd, %u chained dispatches "
                    "(no IOKit, no GPU)\n", batch_steps);
             const uint64_t arena_va = 0x0000000100000000ull;
-            /* 64 dispatches at ~89 dwords each plus 63 barriers is well under 8192. */
-            static uint32_t ib[8192];
-            const uint32_t n = encode_batch_vecadd(arena_va, batch_steps, ib, 8192);
+            /* 256 dispatches is 9269 dwords; the batch arena's IB window is 64 KiB. */
+            static uint32_t ib[16384];
+            const uint32_t n = encode_batch_vecadd(arena_va + kBatchIsaOffset, arena_va + kBatchInputAOffset,
+                                                   arena_va + kBatchInputBOffset, arena_va + kBatchOutputOffset,
+                                                   batch_steps, ib, 16384);
             if (!n) return 6;
             if (dump) dump_batch_ib(ib, n, batch_steps);
             printf("encoded: %u dwords (%u bytes) for %u dispatches\n", n, n * 4u, batch_steps);
@@ -1019,6 +1267,12 @@ int main(int argc, char **argv)
 
     /* ---- Stage 1C live path: the extracted Wave32 kernels ---- */
     if (have_mode) return run_stage1c_live(stage1c, iters, before);
+
+    /* ---- Stage 2 live path: the chained single-IB batch ---- */
+    if (batch_mode) {
+        nvmtl_live::phxn_close(&st);
+        return run_batch_live(batch_steps, iters, before);
+    }
 
     nvmtl_pm4_transport t = nvmtl_live::phxn_transport_ops(&st);
     uint32_t ctx = 0;

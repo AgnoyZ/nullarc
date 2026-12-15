@@ -1,7 +1,7 @@
 # Native Compute Backend — Stage 0 routing, Stage 1 PM4 foundation, Stage 1C Wave32 compute, Stage 2 batch engine
 
-Status: **Stage 1B and Stage 1C both verified live on the 780M (2026-12-15);
-Stage 2 Phase 1 is offline only (2026-12-15).**
+Status: **Stage 1B, Stage 1C and Stage 2 Phase 2 all verified live on the 780M
+(2026-12-15).**
 The 80-dword proven dispatch executed on the Radeon 780M, produced a bit-exact
 256/256-dword constant-fill readback, and retired 50 consecutive submissions
 with **zero** fault counters moving and WindowServer unchanged (§3B). Stage 1C
@@ -799,14 +799,15 @@ WindowServer PID 204 before and after. `PhxBringup` still build 36, still
 
 ---
 
-## 6. Stage 2 Phase 1 — the multi-dispatch single-IB batch engine, and the opt-in driver wiring
+## 6. Stage 2 — the multi-dispatch single-IB batch engine, and the opt-in driver wiring
 
-Status: **offline only, 2026-12-15.** Every byte in this section is encoded,
-gated and unit-tested on the CPU. **Nothing here has run on the 780M.** The
-inter-dispatch sync packet in §6.2 is the one construct this stage introduces
-that hardware has not executed, and it is proved bit-for-bit only by a Phase 2
-hardware run, which needs explicit owner approval. No kext, bundle, AuxKC, EFI
-or `NMTrustList.kext` is touched, and `kKextBuild` stays at **36**.
+Status: **batch engine verified live on the 780M (2026-12-15).** The batch
+engine, the inter-dispatch sync and the opt-in driver wiring were built and
+gated offline in Phase 1; Phase 2 then ran the dependent chain on the 780M under
+explicit owner approval (Option 1, Item 92), proving the
+`EVENT_WRITE(CS_PARTIAL_FLUSH)` + `ACQUIRE_MEM` pair on silicon bit-for-bit
+(§6.7). No kext, bundle, AuxKC, EFI or `NMTrustList.kext` is touched, and
+`kKextBuild` stays at **36**.
 
 Stage 1C emits one dispatch per IB. A dependent chain (`C = A + B`, then
 `D = C + B`, or a reduction over `C`) would need one submit and one fence wait
@@ -936,41 +937,165 @@ path — encode, gate, submit, fence, readback of the captured dwords — runs w
 `nvmtl_vk_compute_backend_counts` exposes the routing counters so a live run can
 prove which dispatches *would* have moved and why.
 
-### 6.5 Offline verification (2026-12-15)
+### 6.5 Offline verification (2026-12-15, Phase 1; still re-run in Phase 2)
 
 | Check | Result |
 | --- | --- |
 | `tests/test_native_compute_backend` (ASan + UBSan) | **PASS — 1766 checks** |
 | `native_compute_probe --mode batch-vecadd --dry-run` | exit 0, CP walk PASS, 64 dispatches, 63 barriers, **zero IOKit** |
-| `native_compute_probe --mode batch-vecadd` (no `--dry-run`) | exit 2, refused: Phase 1 is offline only |
 | `radv_isa_extract.py --selftest` | OK (11 checks) |
 | `make test-core` | OK (37 tests, ASan + UBSan) |
 | `make test-security` | OK (26 tests) |
 | `make check-native-compute-compile` | OK, 3 units, zero warnings |
 | `make check-nmplugin-compile` | OK, `NVMTLDevice.m` + `nvmtl_vk.c` syntax only, no bundle written |
 
+(In Phase 1, `--mode batch-vecadd` without `--dry-run` was refused with exit 2
+because live execution was gated. Phase 2, under owner approval, removed that
+gate: without `--dry-run` the probe now submits the chain on the compute queue
+under the same abort discipline as Stage 1B/1C, §6.7.)
+
 The batch dry run for 64 chained dispatches encodes **2357 dwords** (9428 bytes):
 the 36-dword preamble once, 64 dispatch bodies, 63 inter-dispatch barriers, and
 the 2-dword tail. The `--batch N` chain in `tools/native_compute_probe.cpp`
 computes `C = A + B` then `C += B` 63 more times, so `C[i] == A[i] + 64*B[i]`;
-that is the exact data-visibility property Phase 2 will prove bit-for-bit.
+that is the exact data-visibility property Phase 2 proved bit-for-bit (§6.7).
 
 `tools/native_compute_radv_bench.cpp --batch 64` records the same dependent
 chain — 64 `vkCmdDispatch` with a compute-to-compute memory barrier between each
 — in **one** `VkCommandBuffer` and submits it in **one** `vkQueueSubmit`, so the
-Phase 2 comparison is apples-to-apples. It, too, submits nothing in Phase 1.
+Phase 2 comparison is apples-to-apples.
 
-### 6.6 What Stage 2 Phase 1 does *not* do
+### 6.6 What Stage 2 Phase 1 did *not* do (now closed by Phase 2, §6.7)
 
-- **No hardware submit.** The batch engine has never run on the 780M. The
-  inter-dispatch `EVENT_WRITE` + `ACQUIRE_MEM` pair is encoded and gated but
-  **unproven on silicon**; Phase 2 must run it under owner approval and check
-  the dependent-chain readback bit-for-bit before any claim is made.
+- ~~**No hardware submit.**~~ Phase 2 ran the batch engine on the 780M (§6.7):
+  the inter-dispatch `EVENT_WRITE` + `ACQUIRE_MEM` pair is now **proven on
+  silicon**, bit-for-bit, with zero fault counters moving.
 - **No change to the default `radv` path.** With `NVMTL_COMPUTE_BACKEND` unset,
   or set to anything but `native`, routing returns `radv` and the existing code
   runs unchanged. `WindowServer` and the render/video processes are pinned to
-  `radv` before the environment is read.
-- **No live native ops table.** `nvmtl_native_submit_batch` exists and is
-  unit-tested against the mock, but `nvmtl_vk_cmd_dispatch` does not call it.
+  `radv` before the environment is read. (Still true.)
+- **No live native ops table in the driver.** `nvmtl_native_submit_batch` exists
+  and is unit-tested against the mock, but `nvmtl_vk_cmd_dispatch` does not call
+  it. The live submit in Phase 2 is the standalone `native_compute_probe` leaf
+  binary (§6.7), not a driver path. (Still true.)
 - **No change to `kKextBuild`** (stays 36), `PhxBringup`, `PhxAccel` or
-  `SMCPhxSensor`.
+  `SMCPhxSensor`. (Still true.)
+
+---
+
+## 6.7 Stage 2 Phase 2 live 780M evidence (2026-12-15)
+
+Owner-approved Option 1 on Item 92. The batch engine was run live on the
+Radeon 780M, unprivileged, through the same standalone `native_compute_probe`
+leaf binary Stage 1B/1C use. No kext, bundle, AuxKC, EFI, `NMTrustList.kext` or
+`NVMTLDriver.bundle` change; `kKextBuild` stayed 36 throughout.
+
+### 6.7.1 Conditions
+
+| | |
+| --- | --- |
+| GPU | Radeon 780M (`gfx1103`), `PhxBringup` v2 build 36, ABI 1.12, VMID 8 |
+| Privilege | euid **501** (unprivileged; no sudo) |
+| Chain | `--mode batch-vecadd --batch N`: `C = A + B`, then `C += B` (N-1) more times, so `C[i] == A[i] + N*B[i]` |
+| Data | 4096 uint32 elements, `A[i] = i`, `B[i] = i*3` |
+| Gate | `nvmtl_pm4_validate_ib` (CP packet walk) re-run on the live bytes before every submit |
+| Abort | five `debug.phx*` counters + WindowServer PID sampled before the run and after **every** submission; any movement stops with exit 9, nothing retried |
+
+### 6.7.2 Safety step-up: `--batch 2` first (one sync pair on silicon)
+
+The smallest chain that exercises exactly **one** inter-dispatch
+`EVENT_WRITE(CS_PARTIAL_FLUSH)` + `ACQUIRE_MEM` pair, run before the full chain:
+
+```
+batch-vecadd: encoded 125 dwords (500 bytes) for 2 chained dispatches
+batch-vecadd: gate PASS - 125 dwords, 2 dispatches, 1 inter-dispatch barriers
+batch-vecadd: readback 4096/4096 elements match (C[i] == A[i] + 2*B[i]), 0 mismatches
+after : WindowServer=204 phx_pm_errors=0 phx_hang_kills=0 phx_soft_resets=0 phx_uma_vram_faults=0 phxfb_zc_faults=0
+RESULT: PASS - batch-vecadd, 2 dispatches (C = A + 2*B), 4096/4096 bit-exact, 0 faults, WindowServer unchanged
+```
+
+This is the direct proof that the inter-dispatch sync makes dispatch 1 observe
+dispatch 0's stores: without the `EVENT_WRITE` + `ACQUIRE_MEM` pair, dispatch 1
+would read the poison or a stale `C`, and the readback would fail. It is
+bit-exact, so the pair works on gfx1103.
+
+### 6.7.3 Full 64-dispatch dependent chain (50 submissions)
+
+```
+batch-vecadd: encoded 2357 dwords (9428 bytes) for 64 chained dispatches
+batch-vecadd: gate PASS - 2357 dwords, 64 dispatches, 63 inter-dispatch barriers
+batch-vecadd: readback 4096/4096 elements match (C[i] == A[i] + 64*B[i]), 0 mismatches
+batch-vecadd: latency 50/50 submissions, median 0.277 ms, min 0.225 ms, max 0.319 ms (4.332 us/dispatch)
+after : WindowServer=204 phx_pm_errors=0 phx_hang_kills=0 phx_soft_resets=0 phx_uma_vram_faults=0 phxfb_zc_faults=0
+RESULT: PASS - batch-vecadd, 64 dispatches (C = A + 64*B), 4096/4096 bit-exact, 50 submissions, median 0.277 ms (4.332 us/dispatch), 0 faults, WindowServer unchanged
+```
+
+**4096/4096 elements bit-exact across all 64 chained dispatches, 50/50
+submissions retired, zero fault counters moved, WindowServer PID 204
+unchanged.** One 2357-dword IB, one submit per iteration.
+
+### 6.7.4 Native PM4 vs RADV Vulkan, 64-dispatch single-submit (interleaved, 8 rounds)
+
+Both paths run the **same** `vecadd_u32` kernel on the **same** dependent chain
+(`C += B` 64 times, one compute-to-compute barrier between each step), in **one**
+submit: the native path submits one 2357-dword PM4 IB; RADV records 64
+`vkCmdDispatch` with a memory barrier between each in one `VkCommandBuffer` and
+submits it in one `vkQueueSubmit`. Each figure is the median submit-to-fence over
+50 submissions. The two paths alternate each round, so any thermal or load drift
+hits both.
+
+| round | Native PM4 median | RADV median |
+| --- | --- | --- |
+| 1 | 0.237 ms | 0.230 ms |
+| 2 | 0.291 ms | 0.198 ms |
+| 3 | 0.287 ms | 0.283 ms |
+| 4 | 0.280 ms | 0.218 ms |
+| 5 | 0.289 ms | 0.260 ms |
+| 6 | 0.290 ms | 0.287 ms |
+| 7 | 0.280 ms | 0.283 ms |
+| 8 | 0.287 ms | 0.270 ms |
+| **median of medians** | **0.287 ms** | **0.265 ms** |
+| **per-dispatch amortized** | **4.484 µs** | **4.141 µs** |
+
+All 8 rounds completed with the five fault counters at 0 and WindowServer PID
+204 unchanged after **every** native and every RADV round.
+
+Read plainly: at 64 dispatches in one submit the two paths are within about
+**8 %** of each other (0.287 ms vs 0.265 ms), and RADV was the faster path in 7
+of the 8 rounds (native won round 7 by 0.003 ms). The gap is small and both
+paths' spreads overlap — native's slowest round (0.291 ms) is only 0.004 ms
+above RADV's slowest (0.287 ms) — but the direction is consistent here: RADV
+is a little ahead. Both execute the same kernel on the same ring and pay the
+same GPU time; the interval is dominated by per-submit bookkeeping, where RADV's
+pre-recorded command buffer and winsys submit edge out the native path's
+per-iteration IB rebuild and its own sequence wait.
+
+The batching itself is the win: the same chain took ~4.3–4.5 µs per dispatch in
+one submit versus the ~0.11 ms per **single** dispatch Stage 1C measured (a
+single-dispatch submit-to-fence was ~0.12 ms, so 64 separate submits would be
+~7.7 ms; the batched chain is ~0.28 ms). That ~27× reduction in submit-to-fence
+for a 64-step chain is what the single-IB batch engine buys, and it is the same
+on both paths because both now submit once.
+
+### 6.7.5 Stage 1B/1C regression after the batch runs
+
+Re-run on the same session, after the batch work, to prove the batch path did
+not disturb the proven paths:
+
+| mode | result | faults |
+| --- | --- | --- |
+| `clear --iters 5` | 256/256 dwords bit-exact | 0 |
+| `vecadd --iters 5` | 4096/4096 elements bit-exact | 0 |
+| `reduce --iters 5` | 64/64 workgroup sums bit-exact | 0 |
+
+### 6.7.6 Post-run state
+
+```
+debug.phx_pm_errors=0  debug.phx_hang_kills=0  debug.phx_soft_resets=0
+debug.phx_uma_vram_faults=0  debug.phxfb_zc_faults=0
+```
+
+WindowServer PID 204 before and after. `PhxBringup` still build 36, still
+`kKextBuild` 36. The batch probe is a leaf process: it allocates one 128 KiB GTT
+BO, submits, reads back and frees the BO; no kext, bundle or AuxKC entry is
+modified.
