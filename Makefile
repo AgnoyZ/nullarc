@@ -357,6 +357,24 @@ check-native-compute-r3n:
 	$(CXX) -std=c++17 -Wall -Wextra -Werror $(INCLUDES) -Isrc/nmplugin -fsyntax-only \
 	    -x c++ tests/native_compute_r3n_typecheck.cpp
 
+# Stage 1B's standalone probe. It links the encoder and the live PhxBringup transport, so it can submit GPU work;
+# the ONLY target that runs it here is `native-compute-probe-dry-run`, which passes --dry-run: the probe returns
+# before the first IOKit call, so it encodes and walks the IB and opens no device. Never run the binary without
+# --dry-run (or --no-gpu) from a build target: a live submit needs explicit owner approval and the hardware gate.
+NATIVE_PROBE = build/tools/native_compute_probe
+$(NATIVE_PROBE): tools/native_compute_probe.cpp src/nmplugin/nvmtl_pm4_phxn_transport.h \
+        src/nmplugin/nvmtl_pm4_compute.h src/nmplugin/nvmtl_pm4_compute.c \
+        src/phxbringup/PhxNativeABI.h Makefile
+	@mkdir -p $(dir $@)
+	$(CC) -std=c11 -O2 -Isrc/nmplugin -c src/nmplugin/nvmtl_pm4_compute.c -o build/tools/nvmtl_pm4_compute.o
+	$(CXX) -std=c++17 -O2 -Wall -Wextra -Werror -Isrc/nmplugin -Isrc/phxbringup $< \
+	    build/tools/nvmtl_pm4_compute.o -framework IOKit -framework CoreFoundation -o $@
+
+# Offline: encode the proven dispatch and walk it with the CP's packet rules. Zero IOKit, zero GPU, zero sysctl.
+.PHONY: native-compute-probe-dry-run
+native-compute-probe-dry-run: $(NATIVE_PROBE)
+	$(NATIVE_PROBE) --dry-run
+
 # radv-darwin BO handle returned twice (mesa-patches-build34/0009): the shim's bos[] table
 # against a fake kext with PhxBringup's exact lowest-free-slot scan and a park hook inside
 # BO_FREE. Self-contained (no Mesa checkout), CPU only. The suite build asserts the FIXED

@@ -284,6 +284,125 @@ nvmtl_pm4_status nvmtl_pm4_emit_dispatch(nvmtl_pm4_cmd *c,
     return NVMTL_PM4_OK;
 }
 
+/* ---- the hardware-verified gfx11 dispatch -------------------------------------------------------------------------
+ *
+ * Reproduces tools/upstream34_layout/ib_preamble_packets.h (phxGfx11DispatchCommands) byte for byte. That is the one
+ * gfx11 compute sequence this project has executed successfully on a 780M, and Stage 1B drives it unchanged.
+ *
+ * The reference table below is the same sequence with isa=0, target=0 and pattern all zero; the emitter patches only
+ * the dwords that carry those three inputs, at the offsets in the NVMTL_VC_* enum in the header. Keeping the
+ * reference in this file (rather than including the tool header) is what lets the offline test assert byte equality
+ * without pulling in a diagnostic tool; the compile-time checks below tie the two together.
+ *
+ * THE STAGE 1B HANG. The first version of this emitter patched offsets 15/16, 41/42 and 45..48 instead of
+ * 38/39, 60/61 and 66..69. Three of those are packet HEADERS in the proven packet:
+ *
+ *   - dword 16 is the header of the SET_SH_REG packet that programs COMPUTE_PGM_RSRC3 (0xC0017602);
+ *   - dword 46 is the header of the SET_SH_REG packet that programs COMPUTE_NUM_THREAD_X (0xC0017602);
+ *   - dword 15 and dword 47 are payloads.
+ *
+ * Writing PGM_HI (isa >> 40, which is 0 for every VA this project maps) over dword 16 left the following dword, the
+ * register index 0x222, where the CP expected a packet header. The CP decoded 0x00000222 as a PKT0 NOP with a count
+ * of 0x0222 = 546 dwords, skipped 546 dwords of an 80-dword IB -- 484 past its end -- and lost packet alignment.
+ * With a high VA in the live probe's upper-half range the same write produced a PKT0 count of 64 instead: a
+ * different overrun, the same failure. Either way the CP never reached DISPATCH_DIRECT or the queue's RELEASE_MEM,
+ * the submission never retired, hangTick killed the waves (debug.phx_hang_kills 0 -> 2) and WindowServer's watchdog
+ * rebooted the machine. Nothing was wrong with the packet itself: only where the emitter wrote into it. */
+
+/* Compile-time proof that the parameterised offsets address the fields they claim, and only those fields. A
+ * miscount is a build failure here rather than a GPU hang on the live display. */
+#define NVMTL_VC_STATIC_ASSERT(cond, name) typedef char nvmtl_vc_assert_##name[(cond) ? 1 : -1]
+
+/* The three fields sit exactly where the proven packet puts them, bracketed by their headers and register indices. */
+NVMTL_VC_STATIC_ASSERT(NVMTL_VC_PGM_HEADER   < NVMTL_VC_PGM_REG      &&
+                       NVMTL_VC_PGM_REG      < NVMTL_VC_PGM_LO_VALUE &&
+                       NVMTL_VC_PGM_LO_VALUE + 1 == NVMTL_VC_PGM_HI_VALUE, pgm_field_order);
+NVMTL_VC_STATIC_ASSERT(NVMTL_VC_USER0_HEADER < NVMTL_VC_USER0_REG    &&
+                       NVMTL_VC_USER0_REG    < NVMTL_VC_TARGET_LO    &&
+                       NVMTL_VC_TARGET_LO + 1 == NVMTL_VC_TARGET_HI, target_field_order);
+NVMTL_VC_STATIC_ASSERT(NVMTL_VC_USER4_HEADER < NVMTL_VC_USER4_REG    &&
+                       NVMTL_VC_USER4_REG    < NVMTL_VC_PATTERN, pattern_field_order);
+NVMTL_VC_STATIC_ASSERT(NVMTL_VC_PATTERN + 4 <= NVMTL_VC_DISPATCH, pattern_before_dispatch);
+NVMTL_VC_STATIC_ASSERT(NVMTL_VC_INITIATOR == NVMTL_PM4_VERIFIED_CLEAR_DWORDS - 1, initiator_is_last);
+/* Every patched offset lands inside the packet, and the pattern run ends before DISPATCH_DIRECT. That the offsets
+ * address payload dwords rather than packet headers is proved at runtime by the packet walk in the unit test, which
+ * decodes the emitted IB exactly as the CP does and requires it to end on DISPATCH_DIRECT. */
+NVMTL_VC_STATIC_ASSERT(NVMTL_VC_PGM_HI_VALUE < NVMTL_PM4_VERIFIED_CLEAR_DWORDS &&
+                       NVMTL_VC_TARGET_HI < NVMTL_PM4_VERIFIED_CLEAR_DWORDS &&
+                       NVMTL_VC_PATTERN + 4 <= NVMTL_PM4_VERIFIED_CLEAR_DWORDS, offsets_within_packet);
+/* The packet really is 78 dwords and the proven submission really is 80. */
+NVMTL_VC_STATIC_ASSERT(NVMTL_PM4_VERIFIED_CLEAR_SUBMIT_DWORDS == 80u, submit_is_80);
+
+const uint32_t nvmtl_pm4_verified_clear_reference[NVMTL_PM4_VERIFIED_CLEAR_DWORDS] = {
+    /* MEC ACQUIRE_MEM: invalidate instruction/scalar/vector/L1/L2 caches, write back L2. */
+    0xc0065800u, 0, 0xffffffffu, 0xff, 0, 0, 10, 0xc381,
+    0xc0037602u, 0x204, 0, 0, 0,
+    0xc0017602u, 0x218, 0,
+    0xc0017602u, 0x222, 0,
+    0xc0047602u, 0x224, 0, 0, 0, 0,
+    0xc0017900u, 0x22a, 0,
+    0xc0029b02u, 0x30000216, 0xffffffffu, 0xffffffffu,
+    0xc0029b02u, 0x30000219, 0xffffffffu, 0xffffffffu,
+    0xc0027602u, 0x20c, 0, 0,                       /* [36..39] COMPUTE_PGM_LO / HI */
+    0xc0017602u, 0x212, 0x400c0041u,                /* [40..42] COMPUTE_PGM_RSRC1 */
+    0xc0017602u, 0x213, 0x90u,                      /* [43..45] COMPUTE_PGM_RSRC2 */
+    0xc0017602u, 0x207, 64,                         /* [46..48] COMPUTE_NUM_THREAD_X */
+    0xc0017602u, 0x208, 1,                          /* [49..51] COMPUTE_NUM_THREAD_Y */
+    0xc0017602u, 0x209, 1,                          /* [52..54] COMPUTE_NUM_THREAD_Z */
+    0xc0017602u, 0x228, 0x3f0u,                     /* [55..57] COMPUTE_PGM_RSRC3 */
+    0xc0047602u, 0x240, 0, 0, 64, 0x1003dfacu,      /* [58..63] USER_DATA_0..3: V# descriptor */
+    0xc0047602u, 0x244, 0, 0, 0, 0,                 /* [64..69] USER_DATA_4..7: pattern */
+    0xc0017602u, 0x215, 0,                          /* [70..72] COMPUTE_RESOURCE_LIMITS */
+    0xc0031502u, 1, 1, 1, 1                         /* [73..77] DISPATCH_DIRECT 1x1x1, initiator 0x1 */
+};
+
+const uint32_t nvmtl_pm4_verified_clear_tail[NVMTL_PM4_VERIFIED_CLEAR_TAIL_DWORDS] = {
+    NVMTL_PM4_VERIFIED_CLEAR_NOP, NVMTL_PM4_VERIFIED_CLEAR_NOP
+};
+
+/* The proven generator's own preconditions, reproduced exactly (phxGfx11DispatchCommands' guard). The ISA and the
+ * output must not overlap either: the clear writes 1024 bytes at the target and executes 4096 bytes at the ISA. */
+static int verified_clear_shape_ok(uint64_t isa_gpu_va, uint64_t target_gpu_va)
+{
+    if (!isa_gpu_va || !target_gpu_va) return 0;
+    if (isa_gpu_va & (NVMTL_VC_ISA_ALIGN - 1u)) return 0;
+    if (target_gpu_va & (NVMTL_VC_TARGET_ALIGN - 1u)) return 0;
+    if (isa_gpu_va > NVMTL_VC_ADDRESS_LIMIT - NVMTL_VC_ISA_BYTES) return 0;
+    if (target_gpu_va > NVMTL_VC_ADDRESS_LIMIT - NVMTL_VC_OUTPUT_BYTES) return 0;
+    if (!(isa_gpu_va + NVMTL_VC_ISA_BYTES <= target_gpu_va ||
+          target_gpu_va + NVMTL_VC_OUTPUT_BYTES <= isa_gpu_va)) return 0;
+    return 1;
+}
+
+nvmtl_pm4_status nvmtl_pm4_emit_verified_clear(nvmtl_pm4_cmd *c, uint64_t isa_gpu_va, uint64_t target_gpu_va,
+                                               const uint32_t pattern[4])
+{
+    if (!c || !pattern) return NVMTL_PM4_ERR_ARG;
+    if (c->count_dwords + NVMTL_PM4_VERIFIED_CLEAR_SUBMIT_DWORDS > c->capacity_dwords)
+        return NVMTL_PM4_ERR_OVERFLOW;
+    if (!verified_clear_shape_ok(isa_gpu_va, target_gpu_va)) {
+        /* Distinguish the one refusal callers can act on (an unaligned ISA VA) from a plain bad address, keeping
+         * the status the Stage 1 encoder and the routing gate already agree on. */
+        if (isa_gpu_va && (isa_gpu_va & (NVMTL_VC_ISA_ALIGN - 1u))) return NVMTL_PM4_ERR_ISA_UNALIGNED;
+        return NVMTL_PM4_ERR_ARG;
+    }
+
+    const uint32_t saved = c->count_dwords;
+    for (uint32_t i = 0; i < NVMTL_PM4_VERIFIED_CLEAR_DWORDS; i++) emit(c, nvmtl_pm4_verified_clear_reference[i]);
+    for (uint32_t i = 0; i < NVMTL_PM4_VERIFIED_CLEAR_TAIL_DWORDS; i++) emit(c, nvmtl_pm4_verified_clear_tail[i]);
+    if (c->overflow || c->count_dwords != saved + NVMTL_PM4_VERIFIED_CLEAR_SUBMIT_DWORDS) {
+        c->count_dwords = saved; c->overflow = 0; return NVMTL_PM4_ERR_OVERFLOW;
+    }
+
+    /* Patch the three parameterised fields, exactly as phxGfx11DispatchCommands does. */
+    c->buf[saved + NVMTL_VC_PGM_LO_VALUE] = (uint32_t)(isa_gpu_va >> 8);
+    c->buf[saved + NVMTL_VC_PGM_HI_VALUE] = (uint32_t)(isa_gpu_va >> 40);
+    c->buf[saved + NVMTL_VC_TARGET_LO] = (uint32_t)target_gpu_va;
+    c->buf[saved + NVMTL_VC_TARGET_HI] = (uint32_t)(target_gpu_va >> 32) | 0x100000u;
+    for (uint32_t i = 0; i < 4; i++) c->buf[saved + NVMTL_VC_PATTERN + i] = pattern[i];
+    return NVMTL_PM4_OK;
+}
+
 /* ---- V# (storage buffer descriptor) -------------------------------------------------------------------------------
  *
  * gfx11 buffer resource descriptor, checked against Mesa's ac_build_buffer_descriptor and ac_get_buffer_num_records

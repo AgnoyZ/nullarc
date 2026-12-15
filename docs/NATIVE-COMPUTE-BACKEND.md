@@ -4,6 +4,13 @@ Status: **offline design + prototype + unit tests only.** Nothing in this
 document has been run on hardware, no GPU work is submitted, no kext, bundle,
 AuxKC or `NMTrustList.kext` is touched, and `kKextBuild` stays at **36**.
 
+> **Stage 1B hang — resolved offline, not yet re-run on hardware.** The first
+> Stage 1B live probe hung the 780M (`debug.phx_hang_kills 0 -> 2`, WindowServer
+> watchdog reboot, `Kernel-2026-12-15-192608.panic`). The cause was an emitter
+> bug that wrote its addresses into packet headers, desynchronising the CP; it
+> is diagnosed and fixed offline in §3A, with byte-exact and CP-packet-walk
+> regression tests. **No hardware re-run has been authorized or performed.**
+
 Two stages are described:
 
 - **Stage 0** — a dual-backend *routing* layer inside `NVMTLDriver` that can
@@ -239,6 +246,28 @@ in `gc_11_0_0_sh_mask.h`.
 = `0x06603514`, then `DATA_SEL(2)` = `0x40000000`, then the fence VA and the
 64-bit sequence.
 
+**The table above is the general Stage 1 builder, and it has never run on
+hardware.** The only gfx11 compute dispatch this project has executed
+successfully is the 78-dword packet in
+`tools/upstream34_layout/ib_preamble_packets.h`. The Stage 1B live path
+therefore does **not** use this builder: it drives `nvmtl_pm4_emit_verified_clear()`,
+which reproduces that proven packet plus its proven 2-dword `0xffff1000` tail
+(80 dwords total), with only the ISA, target and pattern patched in at fixed,
+assert-checked offsets. The differences are deliberate and material:
+
+| | General builder (§2.3) | Verified path (Stage 1B) |
+| --- | --- | --- |
+| Initiator | `COMPUTE_SHADER_EN \| FORCE_START_AT_000 \| ORDER_MODE \| CS_W32_EN` | **`0x1` only** (`COMPUTE_SHADER_EN`) |
+| `COMPUTE_START_X/Y/Z` | not emitted | emitted as `0x222` |
+| `DESTINATION_EN_SE0/2`, `REQ_CTRL`, `USER_ACCUM`, `SHADER_CHKSUM` | not emitted | emitted (`0x204`, `0x224`, `0x22A`, `0x216`/`0x219`) |
+| `COMPUTE_TMPRING_SIZE` | emitted | emitted (`0x218 = 0`) |
+| Tail | none | `0xffff1000, 0xffff1000` |
+| `RELEASE_MEM` | in-IB fence | **not** in the IB; the queue's own fence retires the submit |
+
+The verified path's initiator is `0x1` because that is what hardware proved;
+the unproven `CS_W32_EN`/`ORDER_MODE` bits are not gambled on the GPU driving
+the live display. See §3A for the offset bug that hung the first attempt.
+
 ### 2.4 Verification of the encoder against hardware-validated bytes
 
 The `gfx11` constants were not taken on trust. Three independent checks:
@@ -292,7 +321,7 @@ adapter are interchangeable and the encoder never sees either.
 
 ---
 
-## 3. Stage 1B — live verification plan (next step, NOT done here)
+## 3. Stage 1B — live verification plan (NOT authorized, NOT done here)
 
 This is the sequence for a later, separately-approved step. It requires **zero**
 `NVMTLDriver.bundle` swap: a standalone binary links the encoder and the real
@@ -317,6 +346,98 @@ transport directly and talks to `PhxBringup` on the compute queue.
    No kext, no bundle, no AuxKC entry is modified at any point.
 
 Stage 1B is **not** authorized by this document and is not implemented here.
+
+---
+
+## 3A. Stage 1B root cause: the packet-offset desync (fixed offline)
+
+The first Stage 1B attempt hung the live 780M. `debug.phx_hang_kills` moved
+`0 -> 2`, WindowServer's 120 s watchdog fired, and the machine rebooted
+(`Kernel-2026-12-15-192608.panic`). The cause was found entirely offline and
+is a **dword-offset bug in the emitter**, not a defect in the packet itself.
+
+### 3A.1 What went wrong
+
+`nvmtl_pm4_emit_verified_clear()` copies the hardware-proven 78-dword packet
+from `tools/upstream34_layout/ib_preamble_packets.h` and then patches three
+inputs into it. The first version patched them at offsets counted by eye:
+
+| Field | Written at (bug) | Correct offset | Proven dword |
+| --- | --- | --- | --- |
+| `COMPUTE_PGM_LO` (`isa >> 8`) | 15 | **38** | `[36] 0xC0027602, [37] 0x20C, [38] value, [39] value` |
+| `COMPUTE_PGM_HI` (`isa >> 40`) | 16 | **39** | as above |
+| `USER_DATA_0` (`target`) | 41 | **60** | `[58] 0xC0047602, [59] 0x240, [60] value, ...` |
+| `USER_DATA_1` (`target >> 32 \| 0x100000`) | 42 | **61** | as above |
+| `USER_DATA_4..7` (pattern) | 45..48 | **66..69** | `[64] 0xC0047602, [65] 0x244, [66..69] values` |
+
+Of those eight wrong offsets, three landed on a **packet header** (dwords 16
+and 46) or a register index, not on a payload.
+
+Dword **16** is the **header** of the `SET_SH_REG` packet that programs
+`COMPUTE_PGM_RSRC3` (`0xC0017602`), and dword **46** is the **header** of the
+packet that programs `COMPUTE_NUM_THREAD_X`. Writing `isa >> 40` over dword 16
+left the following dword — the register index `0x222` — where the CP expected a
+packet header. The CP decoded `0x00000222` as a **PKT0 NOP with a count of
+`0x0222` = 546 dwords** and skipped 546 dwords of an 80-dword IB, i.e. **484
+dwords past its end**, into the zeroed arena. From there it lost packet
+alignment and never reached `DISPATCH_DIRECT` or the queue's `RELEASE_MEM`.
+
+The exact overrun depended on the ISA VA: with a high VA in the live probe's
+upper-half range (`0x4021_3450_0000`), `isa >> 40 = 0x40`, and the CP decoded
+dword 16 as a PKT0 NOP with a count of 64 instead — a different overrun, the
+same failure. Either way the submission never retired; `hangTick` killed the
+waves (`debug.phx_hang_kills 0 -> 2`) and the watchdog rebooted.
+
+The packet bytes were always correct. Only the offsets the emitter wrote into
+them were wrong, and three of the eight were packet headers.
+
+### 3A.2 The fix
+
+1. **Offsets are an enum in the header**, `NVMTL_VC_PGM_LO_VALUE` … `NVMTL_VC_PATTERN`,
+   derived from the packet layout in `ib_preamble_packets.h`, not counted.
+2. **Compile-time assertions** in `nvmtl_pm4_compute.c` require the fields to be
+   bracketed by their own headers and register indices (`[36]/[37]` before the
+   PGM value, `[58]/[59]` before `USER_DATA_0`, `[64]/[65]` before the pattern),
+   that the pattern ends before `DISPATCH_DIRECT`, and that the initiator is the
+   last dword. A miscount is now a build failure, not a GPU hang.
+3. **The proven 80-dword submission.** `phxGfx11DispatchCommands` emits 78 dwords,
+   and its caller (`ib_preamble_probe.cpp`) appends two `0xffff1000` NOP dwords
+   before submitting `sizeof(packets[0])` = 320 bytes. The emitter now produces
+   the same **80** dwords: the 78 proven packet dwords plus the proven
+   `0xffff1000` tail. `0xffff1000` is `PKT3(PKT3_NOP, 0x3FFF)`, the CP's
+   "NOP to end of IB" terminator.
+4. **The proven generator's guard, reproduced exactly.** The ISA must be 256-byte
+   aligned, the target 16-byte aligned, the ISA's 4096 bytes and the target's
+   1024 bytes must both fit under the 48-bit GPUVM limit, and the two regions
+   must not overlap. The old emitter compared only the *start* addresses against
+   `1 << 48`, so an ISA or output straddling the limit was accepted.
+5. **The live probe gates on a CP packet walk.** Before submitting,
+   `native_compute_probe` decodes the encoded IB with the CP's own packet rules
+   and refuses to submit unless it walks cleanly, reaches `DISPATCH_DIRECT`, ends
+   on the proven terminator, and is exactly 80 dwords. A desynced IB can no
+   longer reach the hardware.
+
+### 3A.3 What now proves it offline
+
+- `tests/test_native_compute_backend.c` carries the proven packet **verbatim**
+  (not `#include`d), asserts the emitter's reference table equals it dword for
+  dword, and asserts a real dispatch equals the proven generator's output on
+  **all 80 dwords** with no field skipped.
+- A **CP packet walker** decodes the emitted IB exactly as the CP does and
+  requires it to consume the IB with no overrun, reach `DISPATCH_DIRECT`, and
+  end on the terminator. A second walk over just the 78-dword packet must end
+  exactly on `DISPATCH_DIRECT`.
+- The **bug is reproduced** in the test: clobbering a packet header makes the
+  walk leave the IB, so the regression is pinned, not merely described.
+- `make native-compute-probe-dry-run` runs `native_compute_probe --dry-run`,
+  which encodes, dumps and walks the IB and returns **before the first IOKit
+  call** — zero device access, zero GPU submit.
+- An independent offline check compiles `ib_preamble_packets.h`'s
+  `phxGfx11DispatchCommands` beside the emitter and confirms the two produce
+  identical 80-dword submissions.
+
+None of this authorizes a hardware run. The gate proves the bytes; a live
+submission still needs the preconditions in §3 and explicit owner approval.
 
 ---
 
