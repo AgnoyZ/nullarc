@@ -390,6 +390,7 @@ test-security: $(TEST_BIN_DIR)/test_security_hardening $(TEST_BIN_DIR)/test_nmtr
 	$(TEST_BIN_DIR)/test_nmtrust_policy
 	ASAN_OPTIONS=detect_leaks=0 build/core/test_v2_security
 	python3 -B tests/security/test_file_safety.py
+	python3 -B tests/test_sip_and_gfxoff_soak.py -v
 
 test: $(TESTS) build/phx_surface_accept
 	python3 -B tests/test_release_pci_matches.py
@@ -448,6 +449,7 @@ test: $(TESTS) build/phx_surface_accept
 	python3 -B tests/test_v2_startup_stage.py
 	python3 -B tests/test_v2_startup_cutover.py
 	python3 -B tests/test_phx_power_tune.py
+	python3 -B tests/test_sip_and_gfxoff_soak.py -v
 	python3 -B tests/test_phxcppc.py
 	python3 -B tests/test_install_safety.py
 	python3 -B tests/test_phxgpu_restore.py
@@ -494,11 +496,12 @@ fixtures:
 .PHONY: test-installer
 test-installer:
 	bash -n tools/nullarc-ctl.sh
-	@for f in tools/launchd/*.sh; do bash -n "$$f" || exit 1; done
+	@for f in tools/launchd/*.sh tools/power/*.sh tools/security/verify_sip_trial.sh; do bash -n "$$f" || exit 1; done
 	@for f in tools/launchd/*.plist; do plutil -lint "$$f" >/dev/null || exit 1; done
 	python3 -B tests/test_nullarc_installer.py -v
 	python3 -B tests/test_installer_v040.py -v
 	python3 -B tests/test_seamless_upgrade.py -v
+	python3 -B tests/test_sip_and_gfxoff_soak.py -v
 
 R3_PREBOOT_PCI_OUT ?= $(TEST_BIN_DIR)/r3-preboot-pci
 

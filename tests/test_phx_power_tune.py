@@ -208,7 +208,7 @@ class SyntaxTest(unittest.TestCase):
                 self.assertRegex(script, r'(?m)^' + key + '=' + str(value) + r'$')
         self.assertEqual(sorted(config), sorted([
             'PM_CG', 'PM_MODE', 'PM_GFX_MAX', 'CPPC_ENABLE', 'CPPC_BOOST', 'CPPC_MIN', 'CPPC_MAX',
-            'CPPC_EPP']))
+            'CPPC_EPP', 'PHX_SDMA_UNHALT', 'PHX_GFXOFF']))
 
 
 class TuneTest(unittest.TestCase):
