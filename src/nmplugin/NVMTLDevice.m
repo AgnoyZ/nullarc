@@ -29,6 +29,8 @@
 #include "nvmtl_pm4_compute.h"       /* Stage 2: the gfx1103 compute PM4 encoder and the batch engine (offline) */
 #include "nvmtl_radv_binary.h"       /* Stage 2: the in-process radv_shader_binary_legacy decoder (offline) */
 #include "nvmtl_native_compute.h"    /* Stage 2: per-command-buffer native eligibility and the batched submit */
+#include "nvmtl_native_abi.h"        /* Stage 2B: the compute argument-ABI classifier (push-constant BDA vs metal2vulkan) */
+#include "nvmtl_native_vmid.h"       /* Stage 2B: the VMID A / VMID B isolation contract */
 #include "nvmtl_log_failure.h"
 #include "nvmtl_file_safety.h"   /* O_NOFOLLOW + fstat(S_ISREG, nlink==1, owner) for every log/config file */
 #include "nvmtl_surf_share.h"   /* selector 23: bind/arm only, opt-in, never a pixel path */

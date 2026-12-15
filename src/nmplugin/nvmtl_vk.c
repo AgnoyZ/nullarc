@@ -159,6 +159,12 @@ static nvmtl_wave g_wave;
 static int g_compute_backend_resolved;
 static nvmtl_backend g_compute_backend = NVMTL_BACKEND_RADV;
 static nvmtl_compute_backend_stats g_compute_backend_stats;
+/* Stage 2B: the per-command-buffer native record. One command buffer is recorded at a time per thread (the Metal
+ * layer never records two command buffers concurrently on one thread), so a thread-local record is enough and needs
+ * no lock. It is opened lazily on the first compute dispatch of a command buffer, only when the process resolved to
+ * native, and it is consulted once, at submit. */
+static _Thread_local nvmtl_native_cb tls_native_cb;
+static _Thread_local int tls_native_cb_open;
 static VkPhysicalDeviceMemoryProperties g_memp;
 static uint32_t g_qfam = UINT32_MAX;
 static uint32_t g_timestamp_bits;
@@ -5007,6 +5013,26 @@ static int nvmtl_vk_compute_pipeline_create_g_lifetime_body(const void *cs, size
     out->lin = nvmtl_spirv_has_specid(cs, n / 4, 3);
     out->bmask_ok = (uint32_t)nvmtl_spirv_bmask(cs, n, out->bmask);
     out->bmask2_ok = (uint32_t)nvmtl_spirv_bmask_x(cs, n, out->bmask2, 1);
+    /* Stage 2B: classify the compute argument ABI from the module itself, once, here. This is the ONLY place the
+     * native path learns what a kernel takes, and it never changes the VkPipeline: the pipeline is built below
+     * exactly as before, so a radv fallback is instant. See nvmtl_native_abi.h for the two shapes and why only the
+     * push-constant BDA shape is native-encodable. */
+    {
+        nvmtl_native_shader_facts nf;
+        if (nvmtl_native_facts_from_spirv(cs, n, &nf)) {
+            const int push_constant_bda = nvmtl_native_abi_classify(&nf) == NVMTL_NATIVE_ABI_PUSH_CONSTANT_BDA &&
+                                          nvmtl_native_abi_user_data_words(&nf) > 0;
+            out->native_bda_user_data = push_constant_bda ? nvmtl_native_abi_user_data_words(&nf) : 0;
+            out->native_textures = nf.set0_images + nf.set0_samplers;
+            /* A descriptor-set buffer is a binding the native path cannot encode. Count it as a non-buffer binding
+             * so the gate refuses it: otherwise a metal2vulkan kernel with only storage buffers would look like a
+             * kernel with no bindings at all and slip into the native path, which is the exact shape (B) mistake
+             * nvmtl_native_abi.h exists to prevent. */
+            out->native_other_bindings = nf.set0_storage_buffers + nf.set0_uniform_buffers + nf.set2_bindings +
+                                         nf.other_sets + (nf.uses_address_table ? 1u : 0u);
+            if (!push_constant_bda) out->native_other_bindings++;
+        }
+    }
     VkShaderModuleCreateInfo smi = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, n, (const uint32_t *)cs };
     VkShaderModule mod = VK_NULL_HANDLE;
     VKCK(pvkCreateShaderModule(g_dev, &smi, NULL, &mod), "vkCreateShaderModule(compute)");
@@ -5377,16 +5403,32 @@ void nvmtl_vk_cmd_dispatch(nvk_cmdbuf *c, nvk_pipeline *p, uint32_t gx, uint32_t
         nvlog("vk: raw dispatch of %ux%ux%u groups exceeds the device limit — SKIPPED", gx, gy, gz);
         c->skipped++; return;
     }
-    /* Stage 0 routing (docs/NATIVE-COMPUTE-BACKEND.md). The decision is made and counted, and then -- because the
-     * native ops table does not exist in Stage 0 -- the existing RADV dispatch below runs exactly as before. The
-     * gate is consulted so the routing is observable from the counters, not to change this path. */
+    /* Stage 0/2 routing (docs/NATIVE-COMPUTE-BACKEND.md). The decision is made and counted, and then the existing
+     * RADV dispatch below runs: Stage 2B records the command buffer for the native path but does not yet submit it
+     * (the live transport is Phase 2). What the gate buys here is an honest, observable answer per dispatch and per
+     * command buffer, and the sticky fallback that keeps a buffer with any ineligible op entirely on radv. */
     {
         nvmtl_native_dispatch nd;
         memset(&nd, 0, sizeof nd);
         nd.wave_size = g_wave.want ? g_wave.want : 64;
+        /* LDS is a property of the compiled kernel, not of this record. The native path reads it from the pipeline
+         * cache at the point it actually encodes (Stage 2B Phase 2); here it is unknown, and 0 is the value that
+         * never refuses a dispatch the gate would otherwise allow. */
         nd.lds_bytes = 0;
+        nd.isa_gpu_va = p->native_isa_gpu_va;
+        nd.n_storage_buffers = p->native_bda_user_data / 2u;
+        nd.n_textures = p->native_textures;
+        nd.n_other_bindings = p->native_other_bindings;
         nvmtl_native_fallback why = NVMTL_NATIVE_OK;
-        (void)nvmtl_compute_backend_for(&nd, &why);
+        const nvmtl_backend routed = nvmtl_compute_backend_for(&nd, &why);
+        if (routed == NVMTL_BACKEND_NATIVE) {
+            if (!tls_native_cb_open) { nvmtl_native_cb_begin(&tls_native_cb, routed); tls_native_cb_open = 1; }
+            (void)nvmtl_native_cb_note_dispatch(&tls_native_cb, &nd);
+        } else if (tls_native_cb_open) {
+            /* A buffer that already started recording falls back with the first reason that fired, which keeps the
+             * whole buffer on radv rather than mixing backends inside one submission. */
+            (void)nvmtl_native_cb_note_dispatch(&tls_native_cb, &nd);
+        }
     }
     pvkCmdDispatch(c->cb, gx, gy, gz);
 }
@@ -5515,6 +5557,11 @@ int nvmtl_vk_cmd_begin(nvk_queue *q, nvk_cmdbuf *out)
     if (nvmtl_vk_init()) return nvmtl_cmd_refused(NVMTL_REFUSE_BACKEND_DOWN, 0);
     const uint64_t b0 = nvmtl_perf_now();
     memset(out, 0, sizeof *out);
+    /* Stage 2B: a new command buffer starts a new native record. Without this reset the thread-local record would
+     * carry the previous buffer's fallback into the next one, which is the one way a sticky decision could leak
+     * across buffers. */
+    tls_native_cb_open = 0;
+    memset(&tls_native_cb, 0, sizeof tls_native_cb);
     VkCommandPool pool = nvmtl_keep_pool_pop();
     VkCommandPoolCreateInfo cpci = { VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, NULL,
         VK_COMMAND_POOL_CREATE_TRANSIENT_BIT, g_qfam };

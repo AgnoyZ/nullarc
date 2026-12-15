@@ -24,14 +24,19 @@
  */
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "nvmtl_compute_backend.h"
 #include "nvmtl_pm4_compute.h"
 #include "nvmtl_gfx1103_vecadd_u32.h"
+#include "nvmtl_gfx1103_vecadd_spv.h"
 #include "nvmtl_gfx1103_reduce_u32.h"
 #include "nvmtl_radv_binary.h"
 #include "nvmtl_native_compute.h"
+#include "nvmtl_native_vmid.h"
+#include "nvmtl_native_abi.h"
+#include "nvmtl_native_runtime.h"
 
 static int g_failures;
 static int g_checks;
@@ -2318,6 +2323,497 @@ static void test_native_submit_batch_mock(void)
     }
 }
 
+/* ---- Stage 2B: VMID isolation, the ABI classifier, and the runtime commit --------------------------------------- */
+
+/* Three host buffers whose VMID A (RADV) and VMID B (native arena) addresses are deliberately unrelated, so a leak
+ * of one into an IB is a positive match rather than a coincidence. */
+#define S2B_HOST_BYTES 4096u
+#define S2B_VMID_A_A   0x00007F0000010000ull
+#define S2B_VMID_A_B   0x00007F0000020000ull
+#define S2B_VMID_A_C   0x00007F0000030000ull
+
+typedef struct {
+    uint8_t a[S2B_HOST_BYTES], b[S2B_HOST_BYTES], c[S2B_HOST_BYTES];
+    uint32_t ib[16384];
+} s2b_fixture;
+
+/* Stage one buffer, give it a mock CPU mapping, and return the VMID B BDA the runtime assigned. */
+static uint64_t s2b_stage(nvmtl_native_rt *rt, const void *host, size_t size, uint64_t vmid_a,
+                          int input, int output, uint8_t *map)
+{
+    nvmtl_native_stage s;
+    memset(&s, 0, sizeof s);
+    s.host = host; s.size = size; s.vmid_a = vmid_a; s.input = input; s.output = output;
+    if (nvmtl_native_rt_stage(rt, &s)) return 0;
+    if (map) nvmtl_native_rt_set_stage_map(rt, host, map);
+    return nvmtl_native_rt_bda(rt, host);
+}
+
+/* Build one dispatch over three staged BDAs, in the exact Stage 1C shape: A lo/hi, B lo/hi, C lo/hi, count. */
+static void s2b_make_dispatch(nvmtl_native_dispatch_rec *r, uint64_t bda_a, uint64_t bda_b, uint64_t bda_c,
+                              uint32_t count, int barrier, int same_pipeline)
+{
+    memset(r, 0, sizeof *r);
+    make_stage1c(&r->d);
+    r->d.user_data[0] = (uint32_t)(bda_a & 0xFFFFFFFFu);
+    r->d.user_data[1] = (uint32_t)(bda_a >> 32);
+    r->d.user_data[2] = (uint32_t)(bda_b & 0xFFFFFFFFu);
+    r->d.user_data[3] = (uint32_t)(bda_b >> 32);
+    r->d.user_data[4] = (uint32_t)(bda_c & 0xFFFFFFFFu);
+    r->d.user_data[5] = (uint32_t)(bda_c >> 32);
+    r->d.user_data[6] = count;
+    r->n_bda_user_data = 6;
+    r->need_barrier = barrier;
+    r->same_pipeline = same_pipeline;
+}
+
+static void test_vmid_poison_and_arena(void)
+{
+    nvmtl_native_poison p;
+    nvmtl_native_poison_reset(&p);
+    int overflow = 0;
+    CHECK(nvmtl_native_poison_add(&p, S2B_VMID_A_A, 4096, &overflow) == 1);
+    CHECK_EQ_U32(overflow, 0u);
+    /* A zero address or size is not a range. */
+    CHECK(nvmtl_native_poison_add(&p, 0, 4096, &overflow) == 0);
+    CHECK(nvmtl_native_poison_add(&p, S2B_VMID_A_B, 0, &overflow) == 0);
+
+    /* Half-open containment. */
+    CHECK(nvmtl_native_poison_hits(&p, S2B_VMID_A_A));
+    CHECK(nvmtl_native_poison_hits(&p, S2B_VMID_A_A + 4095));
+    CHECK(!nvmtl_native_poison_hits(&p, S2B_VMID_A_A + 4096));
+    CHECK(!nvmtl_native_poison_hits(&p, S2B_VMID_A_A - 1));
+    CHECK(!nvmtl_native_poison_hits(&p, S2B_VMID_A_B));
+    CHECK(!nvmtl_native_poison_hits(NULL, S2B_VMID_A_A));
+
+    /* A full list reports overflow rather than silently dropping an entry. */
+    nvmtl_native_poison full;
+    nvmtl_native_poison_reset(&full);
+    for (uint32_t i = 0; i < NVMTL_NATIVE_POISON_MAX; i++)
+        CHECK(nvmtl_native_poison_add(&full, 0x1000ull + i * 0x10000ull, 4096, &overflow) == 1);
+    overflow = 0;
+    CHECK(nvmtl_native_poison_add(&full, 0x9000000ull, 4096, &overflow) == 0);
+    CHECK_EQ_U32(overflow, 1u);
+
+    /* The arena: an allocation outside the kernel-reported range is refused at add, so a mis-mapped BO cannot be
+     * recorded. */
+    nvmtl_native_arena a;
+    nvmtl_native_arena_init(&a, 0x0000000100000000ull, 0x00000001FFFFFFFFull);
+    CHECK(nvmtl_native_arena_add(&a, 1, 0x0000000100000000ull, 0x1000, NULL) == 1);
+    CHECK(nvmtl_native_arena_add(&a, 2, 0x0000000100001000ull, 0x2000, NULL) == 1);
+    CHECK(nvmtl_native_arena_add(&a, 3, 0x0000000300000000ull, 0x1000, NULL) == 0);   /* outside the range */
+    CHECK(nvmtl_native_arena_add(&a, 0, 0x0000000100003000ull, 0x1000, NULL) == 0);   /* no handle */
+
+    CHECK(nvmtl_native_arena_owner(&a, 0x0000000100000000ull) != NULL);
+    CHECK(nvmtl_native_arena_owner(&a, 0x0000000100001FFFull) != NULL);
+    CHECK(nvmtl_native_arena_owner(&a, 0x0000000100003000ull) == NULL);
+    CHECK(nvmtl_native_arena_owner(&a, 0) == NULL);
+    CHECK(nvmtl_native_arena_find(&a, 2) != NULL);
+    CHECK(nvmtl_native_arena_find(&a, 99) == NULL);
+
+    /* The address verdict. Poison is checked before the arena: a VMID A address that falls INSIDE the reported
+     * VMID B range is still refused, because the poison list is an explicit deny. */
+    nvmtl_native_arena inrange;
+    nvmtl_native_arena_init(&inrange, 0x0000000100000000ull, 0x00000001FFFFFFFFull);
+    CHECK(nvmtl_native_arena_add(&inrange, 1, 0x0000000100000000ull, 0x10000, NULL) == 1);
+    nvmtl_native_poison pin;
+    nvmtl_native_poison_reset(&pin);
+    CHECK(nvmtl_native_poison_add(&pin, 0x0000000100004000ull, 0x1000, &overflow) == 1);
+    CHECK(nvmtl_native_check_address(&inrange, &pin, 0x0000000100004000ull, 0) == NVMTL_NATIVE_ADDR_POISON);
+    CHECK(nvmtl_native_check_address(&inrange, &pin, 0x0000000100005000ull, 0) == NVMTL_NATIVE_ADDR_OK);
+    CHECK(nvmtl_native_check_address(&inrange, &pin, 0x0000000300000000ull, 0) == NVMTL_NATIVE_ADDR_FOREIGN);
+    CHECK(nvmtl_native_check_address(&inrange, &pin, 0, 1) == NVMTL_NATIVE_ADDR_OK);
+    CHECK(nvmtl_native_check_address(&inrange, &pin, 0, 0) == NVMTL_NATIVE_ADDR_ZERO);
+
+    /* The whole-IB scan finds a low half and a full 64-bit pair, and reports where. */
+    nvmtl_native_poison scan;
+    nvmtl_native_poison_reset(&scan);
+    CHECK(nvmtl_native_poison_add(&scan, S2B_VMID_A_B, 0x10000, &overflow) == 1);
+    uint32_t clean[8] = { 0xC0065800u, 0x00000001u, 0x00000002u, 0x00000003u, 0x00000004u, 0x00000005u, 0x00000006u, 0x00000007u };
+    size_t bad_at = 12345;
+    CHECK(nvmtl_native_ib_scan_poison(clean, 8, &scan, &bad_at) == 0);
+    CHECK_EQ_U32(bad_at, 8u);
+
+    uint32_t leaked_lo[4] = { 0x11111111u, (uint32_t)(S2B_VMID_A_B & 0xFFFFFFFFu), 0x22222222u, 0x33333333u };
+    /* A truncated address (low half only) is caught only when the poison address itself fits in 32 bits, which is
+     * why the low-half rule exists as well as the pair rule. */
+    nvmtl_native_poison lowpoison;
+    nvmtl_native_poison_reset(&lowpoison);
+    CHECK(nvmtl_native_poison_add(&lowpoison, 0x00020000ull, 0x1000, &overflow) == 1);
+    CHECK(nvmtl_native_ib_scan_poison(leaked_lo, 4, &lowpoison, &bad_at) == 1);
+    CHECK_EQ_U32(bad_at, 1u);
+    /* The pair rule catches the full 47-bit address even though neither dword alone is the address. */
+    CHECK(nvmtl_native_ib_scan_poison(leaked_lo, 4, &scan, &bad_at) == 0);
+
+    uint32_t leaked_wide[4] = { 0x11111111u,
+                                (uint32_t)(S2B_VMID_A_B & 0xFFFFFFFFu), (uint32_t)(S2B_VMID_A_B >> 32), 0x33333333u };
+    CHECK(nvmtl_native_ib_scan_poison(leaked_wide, 4, &scan, &bad_at) == 1);
+    CHECK_EQ_U32(bad_at, 1u);
+
+    /* No poison, no work: a scan with an empty poison set can never refuse. */
+    nvmtl_native_poison none;
+    nvmtl_native_poison_reset(&none);
+    CHECK(nvmtl_native_ib_scan_poison(leaked_lo, 4, &none, &bad_at) == 0);
+}
+
+static void test_abi_classifier(void)
+{
+    /* The real vecadd module: three BDAs plus one scalar, USER_SGPR 7. This is the one shape the native path
+     * serves, and the classifier must say so from the module itself. */
+    nvmtl_native_shader_facts f;
+    CHECK(nvmtl_native_facts_from_spirv(nvmtl_gfx1103_vecadd_spv, sizeof nvmtl_gfx1103_vecadd_spv, &f) == 1);
+    CHECK(f.has_push_constant);
+    CHECK(f.uses_physical_storage);
+    CHECK_EQ_U32(f.pc_bda_members, 3u);
+    CHECK_EQ_U32(f.pc_scalar_members, 1u);
+    CHECK_EQ_U32(f.pc_other_members, 0u);
+    CHECK_EQ_U32(f.set0_storage_buffers, 0u);
+    CHECK_EQ_U32(f.set0_images, 0u);
+    CHECK_EQ_U32(f.set0_samplers, 0u);
+    CHECK_EQ_U32(f.set2_bindings, 0u);
+    CHECK(!f.uses_address_table);
+    CHECK(nvmtl_native_abi_classify(&f) == NVMTL_NATIVE_ABI_PUSH_CONSTANT_BDA);
+    CHECK_EQ_U32(nvmtl_native_abi_user_data_words(&f), 7u);
+
+    /* The compiler's words make it eligible. */
+    f.wave32 = 1;
+    f.user_sgpr = 7;
+    f.isa_256_aligned = 1;
+    f.lds_bytes = 0;
+    CHECK(nvmtl_native_abi_eligible(&f) == NVMTL_NATIVE_OK);
+
+    /* A wave64 kernel is refused before anything else. */
+    nvmtl_native_shader_facts w64 = f;
+    w64.wave32 = 0;
+    CHECK(nvmtl_native_abi_eligible(&w64) == NVMTL_NATIVE_FALLBACK_WAVE_SIZE);
+
+    /* USER_SGPR that disagrees with the block is a refusal: the shader would read a register the CP never wrote. */
+    nvmtl_native_shader_facts short_sgpr = f;
+    short_sgpr.user_sgpr = 5;
+    CHECK(nvmtl_native_abi_eligible(&short_sgpr) == NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING);
+
+    /* A misaligned ISA is a refusal. */
+    nvmtl_native_shader_facts unaligned = f;
+    unaligned.isa_256_aligned = 0;
+    CHECK(nvmtl_native_abi_eligible(&unaligned) == NVMTL_NATIVE_FALLBACK_ISA_UNALIGNED);
+
+    /* LDS over 64 KiB is a refusal. */
+    nvmtl_native_shader_facts lds = f;
+    lds.lds_bytes = NVMTL_NATIVE_LDS_MAX + 1u;
+    CHECK(nvmtl_native_abi_eligible(&lds) == NVMTL_NATIVE_FALLBACK_LDS_LIMIT);
+
+    /* The metal2vulkan shapes: each is classified by name and falls back. */
+    nvmtl_native_shader_facts set0 = f;
+    set0.has_push_constant = 0; set0.pc_bda_members = 0; set0.pc_scalar_members = 0;
+    set0.set0_storage_buffers = 3;
+    CHECK(nvmtl_native_abi_classify(&set0) == NVMTL_NATIVE_ABI_DESCRIPTOR_BUFFERS);
+    CHECK(nvmtl_native_abi_eligible(&set0) == NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING);
+
+    /* The dispatch gate must refuse a descriptor-buffer kernel even when it binds NOTHING but storage buffers:
+     * with no push-constant block the user-data count is 0, and without an explicit binding count the kernel would
+     * look unbound and slip into the native path. This is the shape (B) mistake the classifier exists to prevent,
+     * so the driver's wiring counts a non-BDA shape as one other binding. */
+    {
+        nvmtl_native_dispatch d;
+        memset(&d, 0, sizeof d);
+        d.wave_size = 32;
+        d.n_storage_buffers = 0;
+        d.n_other_bindings = 1;   /* the driver's translation of "not push-constant BDA" */
+        CHECK(nvmtl_native_compute_can_handle(NVMTL_BACKEND_NATIVE, &d) == NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING);
+        /* The same dispatch without that translation would be eligible, which is exactly why the wiring adds it. */
+        nvmtl_native_dispatch unbound = d;
+        unbound.n_other_bindings = 0;
+        CHECK(nvmtl_native_compute_can_handle(NVMTL_BACKEND_NATIVE, &unbound) == NVMTL_NATIVE_OK);
+    }
+
+    nvmtl_native_shader_facts table = f;
+    table.has_push_constant = 0; table.pc_bda_members = 0; table.pc_scalar_members = 0;
+    table.uses_address_table = 1;
+    CHECK(nvmtl_native_abi_classify(&table) == NVMTL_NATIVE_ABI_ADDRESS_TABLE);
+    CHECK(nvmtl_native_abi_eligible(&table) == NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING);
+
+    nvmtl_native_shader_facts heap = f;
+    heap.has_push_constant = 0; heap.pc_bda_members = 0; heap.pc_scalar_members = 0;
+    heap.set2_bindings = 2;
+    CHECK(nvmtl_native_abi_classify(&heap) == NVMTL_NATIVE_ABI_BINDLESS_HEAP);
+
+    nvmtl_native_shader_facts tex = f;
+    tex.set0_images = 1;
+    CHECK(nvmtl_native_abi_classify(&tex) == NVMTL_NATIVE_ABI_DESCRIPTOR_BUFFERS);
+
+    /* A push-constant block with a vector member is not the Stage 1C shape. */
+    nvmtl_native_shader_facts vec = f;
+    vec.pc_other_members = 1;
+    CHECK_EQ_U32(nvmtl_native_abi_user_data_words(&vec), 0u);
+    CHECK(nvmtl_native_abi_eligible(&vec) == NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING);
+
+    /* A block with no BDA at all (only scalars) is not encodable either. */
+    nvmtl_native_shader_facts scalar_only = f;
+    scalar_only.pc_bda_members = 0;
+    CHECK(nvmtl_native_abi_eligible(&scalar_only) == NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING);
+
+    /* Two scalars is not the shape (the Stage 1C block has at most one trailing scalar). */
+    nvmtl_native_shader_facts two_scalars = f;
+    two_scalars.pc_scalar_members = 2;
+    CHECK_EQ_U32(nvmtl_native_abi_user_data_words(&two_scalars), 0u);
+
+    /* A module with no push constant at all is NONE, and NONE is a disabled fallback, not a crash. */
+    nvmtl_native_shader_facts none = f;
+    none.has_push_constant = 0; none.pc_bda_members = 0; none.pc_scalar_members = 0;
+    CHECK(nvmtl_native_abi_classify(&none) == NVMTL_NATIVE_ABI_NONE);
+    CHECK(nvmtl_native_abi_eligible(&none) == NVMTL_NATIVE_FALLBACK_DISABLED);
+
+    /* A NULL fact set is refused, never dereferenced. */
+    CHECK(nvmtl_native_abi_eligible(NULL) == NVMTL_NATIVE_FALLBACK_DISABLED);
+    CHECK(nvmtl_native_abi_classify(NULL) == NVMTL_NATIVE_ABI_NONE);
+
+    /* A module the reader cannot parse yields "no shape", which is a radv fallback rather than a guess. */
+    static const uint32_t not_spirv[5] = { 0xDEADBEEFu, 0, 0, 0, 0 };
+    nvmtl_native_shader_facts bad;
+    CHECK(nvmtl_native_facts_from_spirv(not_spirv, sizeof not_spirv, &bad) == 0);
+    CHECK(!bad.has_push_constant);
+    CHECK(nvmtl_native_abi_classify(&bad) == NVMTL_NATIVE_ABI_NONE);
+
+    /* Every kind and every verdict has a non-empty name. */
+    for (int k = NVMTL_NATIVE_ABI_PUSH_CONSTANT_BDA; k <= NVMTL_NATIVE_ABI_NONE; k++) {
+        const char *n = nvmtl_native_abi_kind_name((nvmtl_native_abi_kind)k);
+        CHECK(n && n[0]);
+    }
+    for (int v = NVMTL_NATIVE_ADDR_OK; v <= NVMTL_NATIVE_ADDR_ZERO; v++) {
+        const char *n = nvmtl_native_addr_verdict_name((nvmtl_native_addr_verdict)v);
+        CHECK(n && n[0]);
+    }
+    CHECK(nvmtl_native_abi_kind_name((nvmtl_native_abi_kind)99) != NULL);
+    CHECK(nvmtl_native_addr_verdict_name((nvmtl_native_addr_verdict)99) != NULL);
+}
+
+/* The full commit against the mock: three buffers, 64 chained dispatches, ONE submit, zero VMID A leakage. */
+static void test_runtime_commit_mock(void)
+{
+    s2b_fixture *fx = calloc(1, sizeof *fx);
+    CHECK(fx != NULL);
+    if (!fx) return;
+
+    for (uint32_t i = 0; i < S2B_HOST_BYTES / 4; i++) {
+        ((uint32_t *)fx->a)[i] = i;
+        ((uint32_t *)fx->b)[i] = i * 3u;
+        ((uint32_t *)fx->c)[i] = 0;
+    }
+
+    nvmtl_mock_transport m;
+    nvmtl_mock_init(&m);
+    nvmtl_native_rt rt;
+    CHECK(nvmtl_native_rt_open(&rt, nvmtl_mock_ops(&m), NVMTL_MOCK_VA_BASE,
+                               NVMTL_MOCK_VA_BASE + 0x10000000ull, 1000000000ull) == 0);
+    nvmtl_native_rt_set_ib(&rt, fx->ib, sizeof fx->ib / sizeof fx->ib[0]);
+
+    /* Three staged buffers. The VMID B addresses the runtime hands back must NOT be the VMID A ones. */
+    static uint8_t map_a[S2B_HOST_BYTES], map_b[S2B_HOST_BYTES], map_c[S2B_HOST_BYTES];
+    const uint64_t bda_a = s2b_stage(&rt, fx->a, S2B_HOST_BYTES, S2B_VMID_A_A, 1, 0, map_a);
+    const uint64_t bda_b = s2b_stage(&rt, fx->b, S2B_HOST_BYTES, S2B_VMID_A_B, 1, 0, map_b);
+    const uint64_t bda_c = s2b_stage(&rt, fx->c, S2B_HOST_BYTES, S2B_VMID_A_C, 0, 1, map_c);
+    CHECK(bda_a && bda_b && bda_c);
+    CHECK(bda_a != S2B_VMID_A_A && bda_b != S2B_VMID_A_B && bda_c != S2B_VMID_A_C);
+    CHECK(bda_a >= NVMTL_MOCK_VA_BASE && bda_a < NVMTL_MOCK_VA_BASE + 0x10000000ull);
+
+    /* The staging maps are attached; the copy happens at commit. */
+    memset(map_a, 0, sizeof map_a);
+    memset(map_b, 0, sizeof map_b);
+    memset(map_c, 0xFF, sizeof map_c);
+
+    /* 64 chained dispatches, all eligible. */
+    static nvmtl_native_dispatch_rec ds[NVMTL_NATIVE_RT_MAX_DISPATCH];
+    for (uint32_t i = 0; i < 64; i++)
+        s2b_make_dispatch(&ds[i], bda_a, bda_b, bda_c, 1024u, i != 0, i != 0);
+
+    size_t ib_dwords = 0;
+    CHECK(nvmtl_native_rt_commit(&rt, ds, 64, &ib_dwords) == NVMTL_PM4_OK);
+    CHECK(ib_dwords > 0);
+    CHECK_EQ_U32(m.n_submits, 1u);          /* ONE submit for the whole chain */
+    CHECK_EQ_U32(m.last_ip, NVMTL_PM4_IP_COMPUTE);
+    CHECK_EQ_U32(m.last_ib_dwords, (uint32_t)ib_dwords);
+    CHECK_EQ_U32(m.last_ib_va, rt.ib_gpu_va);
+
+    /* The emitted bytes pass the CP packet walk... */
+    CHECK(nvmtl_pm4_validate_ib(fx->ib, ib_dwords, NULL) == NVMTL_PM4_OK);
+    /* ...and contain NO VMID A address anywhere. */
+    size_t bad_at = 0;
+    CHECK(nvmtl_native_ib_scan_poison(fx->ib, ib_dwords, &rt.poison, &bad_at) == 0);
+    CHECK_EQ_U32(rt.poison.n, 3u);
+
+    /* The output drained VMID B -> host: the CPU map holds what the staging BO holds. The inputs were copied
+     * host -> VMID B at commit, so the staging maps hold the source bytes. */
+    CHECK(memcmp(map_a, fx->a, S2B_HOST_BYTES) == 0);
+    CHECK(memcmp(map_b, fx->b, S2B_HOST_BYTES) == 0);
+    CHECK(memcmp(fx->c, map_c, S2B_HOST_BYTES) == 0);
+    CHECK(rt.stats.bytes_staged_in == 2u * S2B_HOST_BYTES);
+    CHECK(rt.stats.bytes_staged_out == S2B_HOST_BYTES);
+    CHECK(rt.stats.native_submits == 1u);
+    CHECK(rt.stats.dispatches_native == 64u);
+    CHECK_EQ_U32(rt.stats.radv_fallbacks, 0u);
+
+    /* A VMID A address sneaked into a BDA is refused with the VMID-leak reason, and NOTHING is submitted. */
+    {
+        const uint32_t submits_before = m.n_submits;
+        nvmtl_native_dispatch_rec leak[1];
+        s2b_make_dispatch(&leak[0], S2B_VMID_A_A, bda_b, bda_c, 1024u, 0, 0);
+        CHECK(nvmtl_native_rt_commit(&rt, leak, 1, &ib_dwords) == NVMTL_PM4_ERR_STATE);
+        CHECK_EQ_U32(m.n_submits, submits_before);
+        CHECK_EQ_U32(rt.stats.fallback_reason[NVMTL_NATIVE_FALLBACK_VMID_LEAK], 1u);
+        CHECK_EQ_U32(rt.stats.vmid_refusals, 1u);
+    }
+
+    /* An address that is not VMID B either (foreign) is refused the same way. */
+    {
+        const uint32_t submits_before = m.n_submits;
+        nvmtl_native_dispatch_rec foreign[1];
+        s2b_make_dispatch(&foreign[0], 0x0000DEAD00000000ull, bda_b, bda_c, 1024u, 0, 0);
+        CHECK(nvmtl_native_rt_commit(&rt, foreign, 1, &ib_dwords) == NVMTL_PM4_ERR_STATE);
+        CHECK_EQ_U32(m.n_submits, submits_before);
+        CHECK_EQ_U32(rt.stats.fallback_reason[NVMTL_NATIVE_FALLBACK_VMID_LEAK], 2u);
+    }
+
+    /* A dispatch that is not encodable (wave64) is refused before any copy or submit. */
+    {
+        const uint32_t submits_before = m.n_submits;
+        const uint64_t in_before = rt.stats.bytes_staged_in;
+        nvmtl_native_dispatch_rec bad[1];
+        s2b_make_dispatch(&bad[0], bda_a, bda_b, bda_c, 1024u, 0, 0);
+        bad[0].d.wave_size = 64;
+        CHECK(nvmtl_native_rt_commit(&rt, bad, 1, &ib_dwords) == NVMTL_PM4_ERR_STATE);
+        CHECK_EQ_U32(m.n_submits, submits_before);
+        CHECK(rt.stats.bytes_staged_in == in_before);
+    }
+
+    /* Transport failures surface as TRANSPORT and never as a retired submit. */
+    {
+        m.fail_submit = 1;
+        CHECK(nvmtl_native_rt_commit(&rt, ds, 1, &ib_dwords) == NVMTL_PM4_ERR_TRANSPORT);
+        m.fail_submit = 0;
+        m.fail_wait = 1;
+        CHECK(nvmtl_native_rt_commit(&rt, ds, 1, &ib_dwords) == NVMTL_PM4_ERR_TRANSPORT);
+        m.fail_wait = 0;
+    }
+
+    nvmtl_native_rt_close(&rt);
+    CHECK(!rt.opened);
+    free(fx);
+}
+
+/* A commit over a runtime whose staging table is full refuses cleanly rather than overflowing. */
+static void test_runtime_stage_limits(void)
+{
+    s2b_fixture *fx = calloc(1, sizeof *fx);
+    CHECK(fx != NULL);
+    if (!fx) return;
+
+    nvmtl_mock_transport m;
+    nvmtl_mock_init(&m);
+    nvmtl_native_rt rt;
+    CHECK(nvmtl_native_rt_open(&rt, nvmtl_mock_ops(&m), NVMTL_MOCK_VA_BASE,
+                               NVMTL_MOCK_VA_BASE + 0x10000000ull, 1000000000ull) == 0);
+    nvmtl_native_rt_set_ib(&rt, fx->ib, sizeof fx->ib / sizeof fx->ib[0]);
+
+    /* Bad arguments are refused, not dereferenced. */
+    CHECK(nvmtl_native_rt_stage(&rt, NULL) == -1);
+    nvmtl_native_stage zero;
+    memset(&zero, 0, sizeof zero);
+    CHECK(nvmtl_native_rt_stage(&rt, &zero) == -1);
+    CHECK(nvmtl_native_rt_bda(&rt, NULL) == 0);
+    CHECK(nvmtl_native_rt_bda(&rt, fx->a) == 0);   /* not staged */
+
+    /* Re-staging the same host pointer with a different size is refused, not grown. */
+    CHECK(s2b_stage(&rt, fx->a, S2B_HOST_BYTES, S2B_VMID_A_A, 1, 0, NULL) != 0);
+    nvmtl_native_stage resized;
+    memset(&resized, 0, sizeof resized);
+    resized.host = fx->a; resized.size = S2B_HOST_BYTES * 2; resized.vmid_a = S2B_VMID_A_A;
+    CHECK(nvmtl_native_rt_stage(&rt, &resized) == -1);
+
+    /* Re-staging the same pointer at the same size is idempotent. */
+    const uint64_t before = nvmtl_native_rt_bda(&rt, fx->a);
+    CHECK(s2b_stage(&rt, fx->a, S2B_HOST_BYTES, S2B_VMID_A_A, 1, 0, NULL) == before);
+
+    nvmtl_native_rt_close(&rt);
+    free(fx);
+}
+
+/* Default env (radv) and WindowServer with NVMTL_COMPUTE_BACKEND=native: the runtime is NEVER opened. The runtime
+ * has no environment handling of its own -- this proves the contract at the layer that does: a caller that has not
+ * resolved the backend to native must not call open(), and the state machine refuses to accumulate for it. */
+static void test_runtime_never_opens_for_radv(void)
+{
+    /* WindowServer asking for native is still radv, and its command buffer opens into FALLBACK. */
+    nvmtl_native_fallback why = NVMTL_NATIVE_OK;
+    CHECK(nvmtl_compute_backend_select("WindowServer", "native", 1, &why) == NVMTL_BACKEND_RADV);
+    CHECK_EQ_U32(why, NVMTL_NATIVE_FALLBACK_EXCLUDED_PROCESS);
+
+    nvmtl_native_cb cb;
+    nvmtl_native_cb_begin(&cb, NVMTL_BACKEND_RADV);
+    nvmtl_native_dispatch good;
+    memset(&good, 0, sizeof good);
+    good.wave_size = 32;
+    (void)nvmtl_native_cb_note_dispatch(&cb, &good);
+    CHECK_EQ_U32(cb.native_dispatches, 0u);   /* nothing accumulated */
+    CHECK(nvmtl_native_cb_finish(&cb, &why) == NVMTL_BACKEND_RADV);
+
+    /* An unopened runtime refuses a commit rather than opening a device. */
+    nvmtl_native_rt rt;
+    memset(&rt, 0, sizeof rt);
+    nvmtl_native_dispatch_rec ds[1];
+    s2b_make_dispatch(&ds[0], 0x1000, 0x2000, 0x3000, 64, 0, 0);
+    size_t n = 0;
+    CHECK(nvmtl_native_rt_commit(&rt, ds, 1, &n) == NVMTL_PM4_ERR_STATE);
+    CHECK_EQ_U32(n, 0u);
+
+    /* Opening with a vtable that is missing an operation fails closed. */
+    nvmtl_pm4_transport partial;
+    memset(&partial, 0, sizeof partial);
+    CHECK(nvmtl_native_rt_open(&rt, partial, 0, 0, 0) == -1);
+}
+
+/* Mixed eligible + ineligible command buffer: the whole buffer goes to radv with the first reason counted, and the
+ * runtime is never asked to commit. */
+static void test_runtime_mixed_falls_back(void)
+{
+    nvmtl_native_cb cb;
+    nvmtl_native_cb_begin(&cb, NVMTL_BACKEND_NATIVE);
+
+    nvmtl_native_dispatch good;
+    memset(&good, 0, sizeof good);
+    good.wave_size = 32;
+    CHECK_EQ_U32(nvmtl_native_cb_note_dispatch(&cb, &good), NVMTL_NATIVE_OK);
+
+    /* A texture binding anywhere in the buffer latches the fallback. */
+    nvmtl_native_cb_note_texture(&cb);
+    CHECK_EQ_U32(cb.why, NVMTL_NATIVE_FALLBACK_TEXTURE);
+    /* A later eligible dispatch cannot resurrect it. */
+    CHECK(nvmtl_native_cb_note_dispatch(&cb, &good) != NVMTL_NATIVE_OK);
+
+    nvmtl_native_fallback why = NVMTL_NATIVE_OK;
+    CHECK(nvmtl_native_cb_finish(&cb, &why) == NVMTL_BACKEND_RADV);
+    CHECK_EQ_U32(why, NVMTL_NATIVE_FALLBACK_TEXTURE);
+
+    nvmtl_native_stats s;
+    nvmtl_native_stats_reset(&s);
+    nvmtl_native_stats_note_cb(&s, &cb, why);
+    CHECK_EQ_U32(s.cb_fallback, 1u);
+    CHECK_EQ_U32(s.cb_fallback_reason[NVMTL_NATIVE_FALLBACK_TEXTURE], 1u);
+    CHECK_EQ_U32(s.cb_native, 0u);
+
+    /* An indirect dispatch and a non-buffer binding fall back too, each with its own reason. */
+    nvmtl_native_cb cb2;
+    nvmtl_native_cb_begin(&cb2, NVMTL_BACKEND_NATIVE);
+    nvmtl_native_dispatch ind = good;
+    ind.indirect = 1;
+    CHECK_EQ_U32(nvmtl_native_cb_note_dispatch(&cb2, &ind), NVMTL_NATIVE_FALLBACK_INDIRECT);
+    CHECK_EQ_U32(cb2.why, NVMTL_NATIVE_FALLBACK_INDIRECT);
+
+    nvmtl_native_cb cb3;
+    nvmtl_native_cb_begin(&cb3, NVMTL_BACKEND_NATIVE);
+    nvmtl_native_cb_note_non_buffer_binding(&cb3);
+    CHECK_EQ_U32(cb3.why, NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING);
+}
+
 int main(void)
 {
     test_selection_default_is_radv();
@@ -2369,6 +2865,14 @@ int main(void)
     /* Stage 2 Phase 1: nvmtl_native_compute eligibility, fallback and the batched mock submit. */
     test_native_cb_state_machine();
     test_native_submit_batch_mock();
+
+    /* Stage 2B: VMID isolation, the metal2vulkan ABI classifier, and the runtime commit. */
+    test_vmid_poison_and_arena();
+    test_abi_classifier();
+    test_runtime_commit_mock();
+    test_runtime_stage_limits();
+    test_runtime_never_opens_for_radv();
+    test_runtime_mixed_falls_back();
 
     if (g_failures) {
         fprintf(stderr, "\n%d of %d checks FAILED\n", g_failures, g_checks);
