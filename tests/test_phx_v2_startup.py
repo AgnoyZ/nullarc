@@ -66,7 +66,8 @@ class FakeIO:
                  fault=None, sysctl_value=0, sysctl_after=0, claim_window=None, window_after=0,
                  window_mode="firmware", target_panel=True, bypass_panel=False, hold=None,
                  console_user="root", console_known=True, framebuffer_read_ok=True,
-                 build_identity="same", drop_contract_at_call=None, drop_contract_on_claim=False):
+                 build_identity="same", drop_contract_at_call=None, drop_contract_on_claim=False,
+                 fw_stage_rc=0):
         self.boot = boot
         self.build = build
         self.stage = stage
@@ -77,6 +78,7 @@ class FakeIO:
         self.pm_value = dict(PRE_PM) if pm is None else (None if pm == "absent" else pm)
         self.post_pm = post_pm
         self.bringup_rc = bringup_rc
+        self.fw_stage_rc = fw_stage_rc
         self.bringup_output = bringup_output
         self.queues_on_bringup = queues_on_bringup
         self.claim_rc = claim_rc
@@ -108,6 +110,8 @@ class FakeIO:
         self.claim_calls = 0
         self.boot_bringup_calls = 0
         self.boot_claim_calls = 0
+        self.boot_fw_stage_calls = 0
+        self.kernel_calls = []
 
     def boot_session(self):
         return self.boot
@@ -207,9 +211,16 @@ class FakeIO:
                 self._bits |= STARTUP.STARTUP_CLAIMED
         return self.claim_rc
 
-    # -- Item #77: selector 128 in place of mesboot/full.sh ------------------------------------------------
+    # -- Item #77: selector 129 firmware staging + selector 128 in place of mesboot/full.sh -------------------
+    def boot_fw_stage(self):
+        self.boot_fw_stage_calls += 1
+        self.kernel_calls.append("stage-fw")
+        return {"rc": self.fw_stage_rc, "output": "stage-fw: ok\n" if self.fw_stage_rc == 0 else "",
+                "stderr": "" if self.fw_stage_rc == 0 else "stage-fw failed"}
+
     def boot_bringup(self):
         self.boot_bringup_calls += 1
+        self.kernel_calls.append("boot")
         if self.bringup_rc == 0:
             if self.post_pm is not None:
                 self.pm_value = dict(self.post_pm) if isinstance(self.post_pm, dict) else self.post_pm
@@ -219,6 +230,7 @@ class FakeIO:
 
     def boot_claim(self):
         self.boot_claim_calls += 1
+        self.kernel_calls.append("claim")
         if self.claim_rc == 0:
             if self.drop_contract_on_claim:
                 self._bits = None
@@ -267,11 +279,16 @@ class StartupTest(unittest.TestCase):
         io = FakeIO()
         result, journal = self.run_startup(io, in_kernel_boot=True)
         self.assertEqual("started", result["status"], result)
+        self.assertEqual(1, io.boot_fw_stage_calls)  # selector 129 first
         self.assertEqual(1, io.boot_bringup_calls)
         self.assertEqual(0, io.bringup_calls)        # mesboot/full.sh never ran
         self.assertEqual(1, io.boot_claim_calls)
         self.assertEqual(0, io.claim_calls)
+        self.assertEqual(["stage-fw", "boot", "claim"], io.kernel_calls)
+        self.assertIn({"phase": "queues", "outcome": "in-kernel-fw-stage"}, result["phases"])
+        self.assertIn({"phase": "queues", "outcome": "in-kernel-bringup"}, result["phases"])
         self.assertIn({"phase": "queues", "outcome": "adopted", "detail": "in-kernel"}, result["phases"])
+        self.assertEqual({"rc": 0, "mode": "in-kernel"}, result["observations"]["fw_stage"])
 
     def test_in_kernel_boot_requires_the_contract(self):
         result, journal = self.run_startup(FakeIO(bits=None), in_kernel_boot=True)
@@ -279,9 +296,22 @@ class StartupTest(unittest.TestCase):
         self.assertEqual("contract-missing-for-in-kernel-boot", result["reason"])
 
     def test_in_kernel_boot_refuses_a_failed_selector(self):
-        result, journal = self.run_startup(FakeIO(bringup_rc=74), in_kernel_boot=True)
+        io = FakeIO(bringup_rc=74)
+        result, journal = self.run_startup(io, in_kernel_boot=True)
         self.assertEqual("failed", result["status"], result)
         self.assertEqual("boot-bringup-failed", result["reason"])
+        self.assertEqual(1, io.boot_fw_stage_calls)
+        self.assertEqual(1, io.boot_bringup_calls)
+        self.assertEqual(0, io.boot_claim_calls)
+
+    def test_in_kernel_boot_refuses_a_failed_firmware_stage(self):
+        io = FakeIO(fw_stage_rc=75)
+        result, journal = self.run_startup(io, in_kernel_boot=True)
+        self.assertEqual("failed", result["status"], result)
+        self.assertEqual("boot-fw-stage-failed", result["reason"])
+        self.assertEqual(1, io.boot_fw_stage_calls)
+        self.assertEqual(0, io.boot_bringup_calls)   # boot never runs after a failed stage-fw
+        self.assertEqual(0, io.boot_claim_calls)
 
     def test_no_phxdebug_plan_is_pure_and_complete(self):
         config = self.config()
@@ -292,10 +322,21 @@ class StartupTest(unittest.TestCase):
         self.assertEqual([], plan["changes_by_tool"])
         self.assertFalse(plan["writes_nvram_or_efi"])
         self.assertEqual(128, plan["selector"])
+        self.assertEqual(129, plan["fw_stage_selector"])
+        self.assertEqual([129, 128], plan["selectors"])
+        self.assertEqual(config["install_root"] + "/gpu/fw", plan["fw_dir"])
         self.assertEqual([config["install_root"] + "/startup/startup-config.m2.json",
                           config["install_root"] + "/startup/startup-config.trial.json"],
                          plan["sealed_configs"])
         self.assertIn("reseal", " ".join(plan["steps"]))
+        self.assertIn("stage-fw --fw-dir " + config["install_root"] + "/gpu/fw", " ".join(plan["steps"]))
+        self.assertEqual(STARTUP.sha256_text("amfi=0x80 phx_uma_vram=2"), plan["boot_args_sha256_after"])
+        self.assertEqual(2, len(plan["reseal_commands"]))
+        for command, path in zip(plan["reseal_commands"], plan["sealed_configs"]):
+            self.assertIn(path, command)
+            self.assertIn(plan["boot_args_sha256_after"], command)
+        self.assertEqual(3, len(plan["rollback_steps"]))
+        self.assertIn("phxdebug=1", plan["rollback"])
         clean = STARTUP.no_phxdebug_plan(config, "amfi=0x80")
         self.assertFalse(clean["had_debug_arg"])
         self.assertEqual("amfi=0x80", clean["boot_args_after"])
@@ -1296,6 +1337,49 @@ class LiveIOAdapterTest(unittest.TestCase):
         self.assertIn(commands["ioreg"], called)
         self.assertIn(commands["stat"], called)
         self.assertIn(commands["sysctl"], called)
+
+    def test_in_kernel_live_service_never_invokes_mesboot_or_phxctl(self):
+        layout = ("mc_base=0x8000000000 fb_phys=0x780000000 fb_bytes=0x100000000 "
+                  "aperture_bytes=0x10000000 table_phys=0x782400000 default_phys=0x782440000 "
+                  "tmr_phys=0x788000000 geometry_valid=1 hello_abi=0xc0001 hello_build=36\n")
+        ioreg = '  "phx-build" = 36\n  "phx-stage" = "V2"\n  "phx-startup" = 1\n'
+        def answers(argv):
+            tool = os.path.basename(argv[0])
+            if tool == "phx_boot_bringup" and argv[1:] == ["layout"]:
+                return 0, layout
+            if tool == "ioreg":
+                return 0, ioreg
+            return None
+        runner = FakeRunner(answers)
+        io = STARTUP.LiveIO(self.config(in_kernel_boot=True), runner=runner)
+        record = io.service()
+        self.assertEqual(36, record["build"])
+        self.assertEqual("V2", record["stage"])
+        self.assertEqual(STARTUP.GEOMETRY["MC_base"], record["MC_base"])
+        self.assertEqual(STARTUP.GEOMETRY["system_aperture_high"], record["system_aperture_high"])
+        self.assertEqual(0, record["GPU_commands"])
+        self.assertEqual(0xC0001, record["hello_abi"])
+        self.assertEqual(36, record["hello_build"])
+        self.assertFalse(any(os.path.basename(call[0]) in ("mesboot", "phxctl") for call in runner.calls),
+                         runner.calls)
+        self.assertTrue(any(os.path.basename(call[0]) == "phx_boot_bringup" for call in runner.calls))
+        # No phxctl fault selector on the in-kernel path either.
+        runner2 = FakeRunner(lambda argv: None)
+        io2 = STARTUP.LiveIO(self.config(in_kernel_boot=True), runner=runner2)
+        self.assertIsNone(io2.fault())
+        self.assertEqual([], runner2.calls)
+
+    def test_in_kernel_live_boot_fw_stage_uses_fixed_fw_dir(self):
+        def answers(argv):
+            if os.path.basename(argv[0]) == "phx_boot_bringup" and argv[1] == "stage-fw":
+                return 0, "stage-fw: ok\n"
+            return None
+        runner = FakeRunner(answers)
+        io = STARTUP.LiveIO(self.config(in_kernel_boot=True), runner=runner)
+        result = io.boot_fw_stage()
+        self.assertEqual(0, result["rc"], result)
+        self.assertEqual([[str(self.root / "gpu/phxctl/phx_boot_bringup"), "stage-fw", "--fw-dir",
+                           str(self.root / "gpu/fw")]], runner.calls)
 
     def test_claim_propagates_an_early_selector_failure(self):
         tools = self.root / "gpu/phxctl"

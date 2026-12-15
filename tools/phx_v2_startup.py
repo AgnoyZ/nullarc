@@ -135,6 +135,7 @@ def install_paths(root):
         "phx_boot_bringup": root + "/gpu/phxctl/phx_boot_bringup",
         "full_sh": root + "/gpu/full.sh",
         "bringup_sh": root + "/gpu/bringup5.sh",
+        "fw_dir": root + "/gpu/fw",
     }
 
 
@@ -190,33 +191,63 @@ NO_PHXDEBUG_DEBUG_ARG = "phxdebug=1"
 def no_phxdebug_plan(config, boot_args=""):
     tokens = [token for token in boot_args.split() if token != NO_PHXDEBUG_DEBUG_ARG]
     root = config["install_root"]
-    tool = install_paths(root)["phx_boot_bringup"]
+    paths = install_paths(root)
+    tool = paths["phx_boot_bringup"]
+    fw_dir = paths["fw_dir"]
+    after = " ".join(tokens)
+    digest = sha256_text(after)
+    sealed = [root + "/startup/startup-config.m2.json",
+              root + "/startup/startup-config.trial.json"]
+    reseal_commands = [
+        "python3 -c \"import json, pathlib; p=pathlib.Path('%s'); d=json.loads(p.read_text()); "
+        "d['sealed_contract']['boot_args_sha256']='%s'; p.write_text(json.dumps(d, indent=2)+'\\n')\""
+        % (path, digest) for path in sealed
+    ]
     return {
         "tool": TOOL,
         "status": "no-phxdebug-plan",
         "selector": 128,
+        "fw_stage_selector": 129,
+        "selectors": [129, 128],
         "mode": "in-kernel-boot",
+        "fw_dir": fw_dir,
+        "tool_path": tool,
         "changes_by_tool": [],
         "installs_files": False,
         "writes_nvram_or_efi": False,
         "reboots": False,
         "boot_args_before": boot_args,
-        "boot_args_after": " ".join(tokens),
+        "boot_args_after": after,
+        "boot_args_sha256_after": digest,
         "had_debug_arg": NO_PHXDEBUG_DEBUG_ARG in boot_args.split(),
-        "sealed_configs": [root + "/startup/startup-config.m2.json",
-                           root + "/startup/startup-config.trial.json"],
+        "sealed_configs": sealed,
+        "reseal_commands": reseal_commands,
         "steps": [
-            "verify build 36 and that `%s layout` reports geometry_valid=1" % tool,
+            "verify build 36 and that `%s layout` reports geometry_valid=1 hello_build=36" % tool,
+            "verify selector 129: `%s fw-status` is readable and `%s stage-fw --fw-dir %s` reports "
+            "stage-fw: ok (phase=3(done))" % (tool, tool, fw_dir),
+            "verify selector 128: `%s boot` reports state=2(succeeded) after selector 129; the startup runs "
+            "stage-fw before boot" % tool,
             "OpenCore: delete exactly the token phxdebug=1 from boot-args; change no other token",
-            "reseal: set sealed_contract.boot_args_sha256 to sha256(boot_args_after) in BOTH startup configs, "
-            "or startup fails closed",
-            "reboot, then run this tool with --in-kernel-boot",
+            "boot-args after the edit: %s" % after,
+            "reseal: set sealed_contract.boot_args_sha256 to sha256(boot_args_after)=%s in BOTH startup "
+            "configs, or startup fails closed" % digest,
+            "reseal command (run for each of %s): %s" % (" and ".join(sealed), " ; ".join(reseal_commands)),
+            "reboot, then run this tool with --in-kernel-boot (or --in-kernel-fw-stage)",
+            "startup runs `%s stage-fw --fw-dir %s`, then `%s boot`, then `%s claim`; it never runs "
+            "bringup5.sh, phxctl, mesboot or full.sh" % (tool, fw_dir, tool, tool),
             "verify phx-startup carries QUEUES|PM|CLAIMED and `%s status` reports state 2" % tool,
         ],
-        "rollback": "restore the previous boot-args token list (one OpenCore edit), reseal with the previous "
-                    "digest, reboot; nothing else was changed",
+        "rollback": "restore the previous boot-args token list (one OpenCore edit, including "
+                    "phxdebug=1), reseal sealed_contract.boot_args_sha256 in BOTH startup configs with "
+                    "the previous boot-args digest, then reboot; this plan changed no files, NVRAM or EFI",
+        "rollback_steps": [
+            "OpenCore: restore the previous boot-args value, including the token phxdebug=1",
+            "reseal sealed_contract.boot_args_sha256 in both %s to sha256(previous boot-args)"
+            % " and ".join(sealed),
+            "reboot; no installed file, NVRAM variable or EFI entry was changed by this plan",
+        ],
     }
-
 
 class StartupRefused(RuntimeError):
     """A startup refusal with a stable machine-readable reason."""
@@ -769,6 +800,14 @@ class Startup:
             if bits is None:
                 raise StartupRefused("contract-missing-for-in-kernel-boot",
                                      "phx-startup must prove both queues before the kernel boot path runs")
+            # Selector 129 first: bounded PSP firmware staging (TOC, TMR, 17 LOAD_IP_FW entries, SMU).
+            # Selector 128 then programs MES/KIQ and adopts both queues. Both are root-only, boot-latched,
+            # and never depend on the phxdebug boot-arg.
+            self._step("queues", "in-kernel-fw-stage")
+            staged = self.io.boot_fw_stage()
+            if not isinstance(staged, dict) or staged.get("rc") != 0:
+                raise StartupRefused("boot-fw-stage-failed",
+                                     None if not isinstance(staged, dict) else staged.get("rc"))
             self._step("queues", "in-kernel-bringup")
             result = self.io.boot_bringup()
             if not isinstance(result, dict) or result.get("rc") != 0:
@@ -780,6 +819,7 @@ class Startup:
             self._raise_if_faulted(after)
             if (after & STARTUP_QUEUES) != STARTUP_QUEUES:
                 raise StartupRefused("queue-adoption-missing", hex(after))
+            self.observed["fw_stage"] = {"rc": 0, "mode": "in-kernel"}
             self.observed["bringup"] = {"rc": 0, "mode": "in-kernel"}
             self._step("queues", "adopted", "in-kernel")
             return after, "contract-bits"
@@ -1121,7 +1161,64 @@ class LiveIO:
     def boot_session(self):
         return self._read([self.commands["sysctl"], "-n", "kern.bootsessionuuid"]).strip()
 
+    @staticmethod
+    def _parse_kernel_layout(text):
+        lines = [line for line in text.splitlines() if line.strip()]
+        if not lines:
+            return None
+        fields = dict(re.findall(r"([A-Za-z_][A-Za-z0-9_]*)=(0x[0-9a-fA-F]+|\d+)", lines[0]))
+        required = ("mc_base", "fb_phys", "fb_bytes", "aperture_bytes", "table_phys",
+                    "default_phys", "tmr_phys", "geometry_valid", "hello_abi", "hello_build")
+        if any(key not in fields for key in required):
+            return None
+        return {key: int(value, 0) for key, value in fields.items()}
+
+    def _kernel_service(self):
+        """In-kernel identity from phx_boot_bringup layout + ioreg: never invokes mesboot or phxctl."""
+        try:
+            layout = self._run([self._boot_tool(), "layout"])
+        except subprocess.TimeoutExpired:
+            return None
+        if layout.returncode:
+            text = layout.stderr.decode(errors="replace")
+            if "not root" in text or "geometry refused" in text or "bad shape" in text:
+                raise StartupRefused("identity-refused", text.strip()[-300:])
+            return None                                  # not registered yet: the caller keeps polling
+        fields = self._parse_kernel_layout(layout.stdout.decode(errors="replace"))
+        if fields is None:
+            raise StartupRefused("layout-unreadable")
+        if fields["geometry_valid"] != 1:
+            raise StartupRefused("identity-refused", "geometry_valid=0")
+        text = self._ioreg(["-l", "-n", "PhxBringup", "-r"])
+        build_match = re.search(r'"phx-build"\s*=\s*(\d+)', text)
+        stage_match = re.search(r'"phx-stage"\s*=\s*"([^"]*)"', text) or \
+            re.search(r'"phx-stage"\s*=\s*([^\s}]+)', text)
+        if build_match is None:
+            return None
+        build = int(build_match.group(1))
+        stage = stage_match.group(1) if stage_match else None
+        if build == 36 and stage is None:
+            return None
+        mc, fb_bytes = fields["mc_base"], fields["fb_bytes"]
+        return {
+            "MC_base": mc,
+            "physical_base": fields["fb_phys"],
+            "VRAM_bytes": fb_bytes,
+            "aperture_bytes": fields["aperture_bytes"],
+            "table_physical": fields["table_phys"],
+            "default_physical": fields["default_phys"],
+            "TMR_physical": fields["tmr_phys"],
+            "system_aperture_high": ((mc + fb_bytes - 1) >> 18) if fb_bytes else 0,
+            "GPU_commands": 0,
+            "build": build,
+            "stage": stage,
+            "hello_abi": fields["hello_abi"],
+            "hello_build": fields["hello_build"],
+        }
+
     def service(self):
+        if self.config.get("in_kernel_boot", False):
+            return self._kernel_service()
         try:
             layout = self._run([self.config["mesboot"], "layout"])
             hello = self._run([self.config["phxctl"], "hello"])
@@ -1165,6 +1262,8 @@ class LiveIO:
         return int(match.group(1)) if match else None
 
     def fault(self):
+        if self.config.get("in_kernel_boot", False):
+            return None                                  # no phxctl selector 114 on the in-kernel path
         result = self._run([self.config["phxctl"], "fault"])
         if result.returncode:
             return None
@@ -1319,6 +1418,18 @@ class LiveIO:
         # Derived from install_root exactly like the other audited tools; no config key so existing configs stay valid.
         return install_paths(self.config["install_root"])["phx_boot_bringup"]
 
+    def boot_fw_stage(self):
+        """Selector 129: bounded in-kernel PSP firmware staging from the fixed firmware directory."""
+        fw_dir = install_paths(self.config["install_root"])["fw_dir"]
+        try:
+            result = self._run([self._boot_tool(), "stage-fw", "--fw-dir", fw_dir],
+                               timeout=self.config["timeouts"]["bringup_s"])
+        except subprocess.TimeoutExpired:
+            return {"rc": "timeout"}
+        return {"rc": result.returncode,
+                "output": result.stdout.decode(errors="replace"),
+                "stderr": result.stderr.decode(errors="replace")[-300:]}
+
     def boot_bringup(self):
         """Selector 128 op BOOTSTRAP: the in-kernel MES/KIQ/GART sequence. Root only, one-shot, no phxdebug."""
         try:
@@ -1368,7 +1479,10 @@ def main(argv=None):
     parser.add_argument("--claim", dest="claim", action="store_true", default=None)
     parser.add_argument("--no-claim", dest="claim", action="store_false")
     parser.add_argument("--in-kernel-boot", dest="in_kernel_boot", action="store_true", default=None,
-                        help="bring the queues up with selector 128 (no phxdebug, no mesboot/full.sh)")
+                        help="bring the queues up with selector 129 firmware staging + selector 128 "
+                             "(no phxdebug, no mesboot/full.sh)")
+    parser.add_argument("--in-kernel-fw-stage", dest="in_kernel_boot", action="store_true", default=None,
+                        help="alias for --in-kernel-boot: selector 129 stage-fw before selector 128 boot")
     parser.add_argument("--legacy-boot", dest="in_kernel_boot", action="store_false",
                         help="keep the mesboot/full.sh path (requires the phxdebug boot-arg)")
     parser.add_argument("--no-phxdebug-plan", action="store_true",

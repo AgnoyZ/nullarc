@@ -50,6 +50,9 @@ private:
     // selector 128: the in-kernel one-shot MES/KIQ bring-up (Item #77). Root only, NOT behind phxdebug, and the
     // only inputs are a bounded op and flag word -- the geometry comes from the kernel's own live registers.
     IOReturn doBootBringup(IOExternalMethodArguments *a);
+    // selector 129: bounded root-only in-kernel PSP firmware staging (Item #77 Stage 2). Root only, NOT behind
+    // phxdebug; fixed ops/args plus a <=4 KiB chunk for STAGE_CHUNK only.
+    IOReturn doBootFwStage(IOExternalMethodArguments *a);
     // The ABI handle is CONNECTION-LOCAL (1..8): the Device's 1..64 handle is never exposed, so one client cannot
     // name another connection's context.
     uint32_t vcnLocalAlloc(uint32_t devHandle, bool coherent = false);
