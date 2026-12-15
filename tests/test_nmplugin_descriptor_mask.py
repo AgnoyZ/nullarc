@@ -16,7 +16,10 @@ ROOT = Path(__file__).resolve().parents[1]
 BUILD = ROOT / "build/tests/descriptor_mask"
 SOURCE = Path("src/nmplugin/nvmtl_vk.c")
 PATCH = ROOT / "tools/build34_refresh_descriptor.patch"
-BASELINE_SHA256 = "1736bad53b20796c33e495fc0a3d46c214a4a94b55ed4528571781bbfca21b1a"
+# Re-pinned after the Metal RT descriptor binding changes (nvmtl_vk.c gained the
+# acceleration-structure descriptor band); tools/build34_refresh_descriptor.patch
+# was regenerated with context against this source instead of line-number-only hunks.
+BASELINE_SHA256 = "5743cbdee3810d1b7df7b0ce6a233bd85e4f02059000ed3d235556625c261a5e"
 
 
 def function(text, signature):
@@ -37,7 +40,7 @@ def candidate_source():
         source = Path(directory) / SOURCE
         source.parent.mkdir(parents=True)
         source.write_bytes(baseline)
-        subprocess.run(["git", "apply", "--unidiff-zero", str(PATCH)], cwd=directory, check=True)
+        subprocess.run(["git", "apply", str(PATCH)], cwd=directory, check=True)
         return source.read_text()
 
 
@@ -60,6 +63,7 @@ typedef unsigned int mach_port_t;
 #endif
 #include <vulkan/vulkan.h>
 #include "nvmtl_vk.h"
+#include "nvmtl_rt_desc.h"
 static VkResult logged_allocation_error;
 static void nvlog(const char *format, ...) {
     if (!strstr(format, "descriptor set allocation FAILED")) return;
@@ -74,10 +78,11 @@ static void nvlog(const char *format, ...) {
         "static int nvmtl_spirv_bmask_x(const void *, size_t, uint64_t [4], int);",
         function(text, "static int nvmtl_spirv_bmask_x(const void *p, size_t n, uint64_t out[4], int skip_fetch)\n{"),
         function(text, "static int nvmtl_spirv_bmask(const void *p, size_t n, uint64_t out[4])\n{"),
-        text[text.index("enum { NVMTL_SLOT_NONE"):text.index("static VkDescriptorSetLayout g_setLayout;")],
+        text[text.index("#define NVMTL_EMB_KEYMAX"):text.index("static VkDescriptorSetLayout g_setLayout;")],
         '#include "cpu_stubs.h"',
         function(text, "static VkDescriptorType binding_type(uint32_t i)"),
         function(text, "static VkResult nvmtl_desc_pool_open(void)"),
+        function(text, "static int nvmtl_desc_pool_exhausted(VkResult result)"),
         text[text.index("#define NVMTL_DESC_BATCH_MAX"):text.index("int nvmtl_vk_bind_buffer(")],
     ]
     # Read the actual graphics/compute initialization expressions, rather than
@@ -97,11 +102,21 @@ static void nvlog(const char *format, ...) {
     generated = BUILD / "production.c"
     generated.write_text("\n".join(pieces) + "\n")
     binary = BUILD / "test"
+    vulkan_includes = []
+    for candidate in [
+        os.environ.get("RTPROBE_VULKAN_INCLUDE"),
+        str(Path.home() / "gpu/Vulkan-Headers/include"),
+        "/usr/local/include",
+        "/opt/homebrew/include",
+    ]:
+        if candidate and (Path(candidate) / "vulkan/vulkan.h").is_file():
+            vulkan_includes = ["-I" + candidate]
+            break
     command = shlex.split(os.environ.get("CC", "clang")) + [
         "-std=c11", "-O1", "-g", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
         "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-fno-omit-frame-pointer",
         "-I" + str(ROOT / "src/nmplugin"), "-I" + str(ROOT / "tests/descriptor_mask"),
-    ] + shlex.split(os.environ.get("CPPFLAGS", "")) + [str(generated), "-pthread", "-o", str(binary)]
+    ] + vulkan_includes + shlex.split(os.environ.get("CPPFLAGS", "")) + [str(generated), "-pthread", "-o", str(binary)]
     subprocess.run(command, check=True)
     for mode in [None, "0", "1"]:
         env = {k: v for k, v in os.environ.items() if not k.startswith("NVMTL_")}

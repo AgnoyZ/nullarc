@@ -33,23 +33,30 @@
 
 ---
 
+## Completed After `v0.4.0` (PR #23–#29)
+
+- **Documentation baseline (PR #23)**: README, INSTALL, KNOWN_ISSUES, BUGS and roadmap aligned with the v0.4.0 architecture and strict-AMFI baseline.
+- **Unified installer v0.4.0 (PR #24)**: strict-AMFI `NMTrustList.kext` preservation and regeneration on AuxKC rebuilds, version-controlled launchd plists/scripts, existing AuxKC kext preservation, and OTA `PhxGPU` snapshot/restore recovery (`restore-phxgpu`).
+- **Per-app runtime sync profiles & unified VCN gate (PR #25)**: runtime-only sync overrides (`surface_commit_wait`, `schedule_after_surface_writes`, `ws_wait_internal`, budget) that preserve existing cache-invariant profile keys, plus a single `NVMTL_VCNVT` / `NVMTL_VCN_VT` gate shared by GUI registration and the VCN UserClient transport ([docs/ITEM68-SYNC-AUDIT-AND-120HZ-BASELINE.md](ITEM68-SYNC-AUDIT-AND-120HZ-BASELINE.md), [docs/NVMTL-APP-PROFILES.md](NVMTL-APP-PROFILES.md)).
+- **Metal ray tracing end-to-end (PR #26 + #29)**: mutable acceleration-structure descriptors (`VK_DESCRIPTOR_TYPE_MUTABLE_EXT`, `nvmtl_rt_desc.h`, fail-closed `supportsRaytracing`, AS pool band); live verified **512/512 hits @ 0.318 ms, 0 errors**. Vertex Amplification `count=2` and Geekbench 6 `MPSGraph` `depthwiseConv_3x3` (B-29) classified `BLOCKED_BY_UPSTREAM_TRANSLATOR` in closed-source `libnvmtl_translate.dylib`, not open plugin bugs ([docs/ITEM70-RT-VA-AI-MATRIX.md](ITEM70-RT-VA-AI-MATRIX.md)).
+- **v2 VRAM telemetry & opt-in idle GFXOFF (PR #27)**: `debug.phx_vram_used_bytes` now receives live visible-VRAM/high-UMA/GTT/host BO deltas with exact retirement/teardown decrements (fixed and live verified); opt-in `debug.phx_gfxoff` (default off) with fail-closed SDMA0-halt guard and refcounted submit/VCN/reset interlock live verified; true idle GFXOFF still pending SDMA0 unhalt (`MESBOOT_SDMA=1` / `sdma6.cpp` follow-up).
+- **VCN 4.0.2 decode/encode expansion (PR #28)**: zero-redundant-copy VT output, VP9/AV1 hardware decode pipelines with VideoToolbox registration, and HEVC Main10 10-bit P010 hardware encode. Remaining boundaries: AV1 1080p requires 128 MiB coherent arena expansion; VP9 on macOS x86_64 has a VT broker `-12906` quirk; B-frame encode audited and deferred (IPPP remains default) ([docs/VCN-402-AV1-VP9-ENC-ENHANCEMENTS.md](VCN-402-AV1-VP9-ENC-ENHANCEMENTS.md)).
+
+---
+
 ## Active Roadmap (`v0.5.0` Track)
 
-### P0 — Deployment Safety & Telemetry Correctness
-- **Unified Installer `v0.4.0` Upgrade**: Preserve & auto-regenerate `NMTrustList.kext` in AuxKC on driver updates, track all v2/VCN/zerocopy/PM LaunchDaemons and scripts in-repo, and add macOS OTA `PhxGPU` self-heal recovery (inspired by upstream PR #43).
-- **v2 VRAM Telemetry Fix**: Wire `BoTable`/`UmaPool` alloc/free deltas into `PhxTelemetryTracker` so `debug.phx_vram_used_bytes` and per-process VRAM telemetry report real values.
+### P0 — Power, Video & Security Follow-ups
+- **True idle GFXOFF**: implement SDMA0 unhalt (`MESBOOT_SDMA=1` / `sdma6.cpp`) so opt-in `debug.phx_gfxoff` can enter idle; keep gate default-off/fail-closed and `kKextBuild=36`.
+- **VCN 4.0.2 remaining boundaries**: expand the coherent arena to 128 MiB for AV1 1080p; resolve or document the VP9 macOS x86_64 VT broker `-12906` quirk; keep zero-redundant-copy VT decode. B-frame encode stays deferred until Mesa/VCN 4.0.2 deltas and VT reorder timing can be verified on hardware.
+- **Security & architecture hygiene**: trim `NMTrustList.kext` to the minimal live CDHash set; keep `phxdebug=1` until `mesboot` selectors `102`/`108–112` move in-kernel or behind a one-shot boot-latch selector; keep every `boot-args` edit synchronized with sealed `boot_args_sha256`.
+- **120 Hz latency profiling**: validate per-app runtime sync presets with camera/video-call and IOSurface-sharing workloads while keeping global safe defaults.
 
-### P1 — Idle Power Efficiency & 120 Hz Frame Latency
-- **Opt-In Idle GFXOFF (`PhxBringup` v2)**: Implement fail-closed, refcount-interlocked `debug.phx_gfxoff` (default `0`, verifying SDMA0 unhalt before enabling and disallowing across submits/VCN/resets; cf. upstream PR #25) while keeping `kKextBuild=36`.
-- **Per-App Runtime Sync Profiles & 120 Hz Profiling**: Extend `nvmtl_app_profile.h` with cache-invariant runtime sync overrides so heavy surface-commit waits (`NVMTL_SURFACE_COMMIT_WAIT`, etc.) can be scoped to camera/conferencing apps, and unify `NVMTL_VCNVT` / `NVMTL_VCN_VT`.
+### P1 — Translator-Blocked Boundaries
+- Vertex Amplification `count=2` (B-36) and Geekbench 6 `MPSGraph` `depthwiseConv_3x3` (B-29) are `BLOCKED_BY_UPSTREAM_TRANSLATOR` in closed-source `libnvmtl_translate.dylib`; no speculative plugin workaround that weakens fail-closed behavior. Revisit when the translator lowers `[[amplification_id]]` to `ViewIndex` and fixes pointer-storage merging.
 
-### P2 — VCN 4.0.2 Codec Expansion & Metal/AI Closure
-- **VCN 4.0.2 AV1 / VP9 Decode, Zero-Redundant-Copy & Encoder Enhancements**: Remove the intermediate `std::vector` decode copy (direct-to-`CVPixelBuffer` plane readback), add VCN 4.0.2 VP9 & AV1 (8/10-bit) hardware decode pipelines, and add HEVC Main10 10-bit hardware encode + B-frame assessment/support.
-- **Metal Ray Tracing End-to-End & Wave32 AI Matrix**: Validate Metal API `MTLAccelerationStructure` + `ray_query` readback on live 780M, track `libnvmtl_translate` `[[amplification_id]]` lowering for Vertex Amplification `count=2`, and expand audited Wave32 local AI coverage.
-
-### P3 — Ongoing Security & Architecture Hygiene
-- Trim `NMTrustList.kext` to the minimal live 7-CDHash set and keep repo/docs/worktrees aligned with releases.
-- Long-term: eliminate the remaining `phxdebug=1` requirement by moving MES boot initialization in-kernel or behind a one-shot boot-latch selector.
+### P2 — Ongoing Coverage
+- Expand audited Wave32 local AI coverage and keep offline regression/CI coverage aligned with the live-verified baseline.
 
 ---
 
@@ -57,3 +64,4 @@
 
 - External display support (HDMI / USB-C DP hotplug and multi-pipe DCN 3.1.4).
 - Full system S4 hibernation/wake validation with zero-copy enabled.
+- VCN 4.0.2 B-frame encode (audited; IPPP-only remains default).

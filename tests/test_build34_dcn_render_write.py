@@ -146,8 +146,8 @@ class RenderWrite(unittest.TestCase):
         events = staged["NVMTLEventSync.m"]
         advance = function(events, "- (BOOL)nvmtlAdvancePart {")
         offer = advance.index("nvmtl_vk_dcn_offer_present(")
-        self.assertLess(advance.index("nvmtl_dcn_part_landed(part, published)"), advance.index("if (!published)"))
-        self.assertLess(advance.index("if (!published)"), offer)
+        self.assertLess(advance.index("nvmtl_dcn_part_landed(part, published)"), advance.index("if (!published) {"))
+        self.assertLess(advance.index("if (!published) {"), offer)
         self.assertLess(offer, advance.index("_parts[_nextPart++] = [NSNull null]"))
         self.assertIn("_parts.count == 1 && part->landedWriter.recording", advance)
         self.assertIn("_presentations.count == 0 && !drawable", advance)

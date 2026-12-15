@@ -31,7 +31,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 FRAMEFLOW = ROOT / "tools" / "stage2_frameflow" / "phx_frameflow.py"
 CAPDIAG = ROOT / "tools" / "stage2_frameflow" / "phx_capacity_diag.py"
-RUNBOOK = (ROOT / "build/p0-a2-next-qualification/userspace-package/runbook/trial_plan.sh")
+RUNBOOK = ROOT / "tools" / "stage2_frameflow" / "trial_plan.sh"
 # The environment the frozen trial is launched from: Apple /usr/bin/python3 (3.9.6), not the MacPorts 3.12.
 MINIMAL_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
 
