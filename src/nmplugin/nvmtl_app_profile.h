@@ -247,10 +247,17 @@ static inline int nvmtl_profile_parse(const char *text, size_t len,
         if (L) memcpy(line, text + start, L);
         line[L] = 0;
 
+        /* Comments are skipped BEFORE the tokenizer: a '#' line is free text, so it may carry any number of
+         * words (the recommended preset's own "# Runtime-only profiles: ..." comment has 14).  Tokenizing it
+         * first made the 8-token bound reject the whole file, silently disabling every profile. */
+        char *first = line;
+        while (*first == ' ' || *first == '\t' || *first == '\r') first++;
+        if (*first == '\0' || *first == '#') continue;
+
         char *tok[8];
         const int nt = nvmtl_profile_tokenize(line, tok, (int)(sizeof tok / sizeof tok[0]));
         if (nt < 0) return -1;
-        if (!nt || tok[0][0] == '#') continue;
+        if (!nt) continue;
 
         if (!strcmp(tok[0], "profile")) {
             if (nt < 2 || !tok[1][0] || strlen(tok[1]) >= NVMTL_APP_PROFILE_NAME_MAX ||
