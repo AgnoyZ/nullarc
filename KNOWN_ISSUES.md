@@ -15,7 +15,11 @@ Repository: `AgnoyZ/nullarc` (forked from `luuumi-dev/nullarc`).
 - **Status**: Partially implemented (P2).
 - **Detail**: PR #28 landed zero-redundant-copy VT decode (direct-to-`CVPixelBuffer` output sink), VCN 4.0.2 VP9/AV1 decode pipelines with VideoToolbox registration, and HEVC Main10 10-bit P010 hardware encode. Live H.264/HEVC/HEVC-Main10 encode/decode runs with 0 faults. Remaining boundaries:
   - AV1 1080p requires expanding the coherent arena from the legacy 58 MiB pool to the 128 MiB cap; callers currently fail closed to software fallback.
-  - VP9 on macOS x86_64 hits a VT broker `-12906` quirk; the parser/decoder/VT registration and opt-out gates are in place.
+  - VP9 on macOS x86_64 hits a VT broker `-12906` quirk. Item #79 root-caused it: the plugin's
+    `vp09` factory registers and appears in `VTCopyVideoDecoderList`, but VT's decoder selection
+    only consults registered factories for codecs in the Intel platform codec set, so no factory
+    is ever called. This is an OS framework boundary, not a plugin bug; the parser/decoder/VT
+    registration and opt-out gates stay in place ([report](docs/VCN-AV1-VP9-AND-BENCH-REPORT.md)).
   - B-frame encode is audited and deferred; the encoder remains IPPP-only until the Mesa/VCN 4.0.2 deltas and VT reorder queue semantics can be verified on hardware ([docs/VCN-402-AV1-VP9-ENC-ENHANCEMENTS.md](docs/VCN-402-AV1-VP9-ENC-ENHANCEMENTS.md)).
 
 ### [KI-05] `phxdebug=1` boot-arg still required by boot-time `mesboot`
