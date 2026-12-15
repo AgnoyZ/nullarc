@@ -226,7 +226,7 @@ static void testPropTable() {
 }
 
 static void testSelectorTable() {
-    CHECK_EQ(kSelectorCount, 34u);
+    CHECK_EQ(kSelectorCount, 35u);
     std::set<uint32_t> sels;
     for (uint32_t i = 0; i < kSelectorCount; i++) CHECK(sels.insert(kSelectors[i].sel).second);
     for (uint32_t s = 0; s <= 8; s++) CHECK(sels.count(s) == 1);
@@ -234,6 +234,10 @@ static void testSelectorTable() {
     for (uint32_t s = 100; s <= 114; s++) CHECK(sels.count(s) == 1);
     // Additive VCN 4.0.2 decode selectors: present in every build, runtime-gated (125 is root-only, not gated).
     for (uint32_t s = 120; s <= 125; s++) CHECK(sels.count(s) == 1);
+    // Item #77: the in-kernel one-shot boot bring-up. Additive, root-only, NOT behind phxdebug -- the whole point
+    // is that a boot can come up without the debug selectors above ever being compiled in or gated on.
+    CHECK(sels.count(PHXN_SEL_BOOT_BRINGUP) == 1);
+    CHECK_EQ(PHXN_SEL_BOOT_BRINGUP, 128u);
 }
 
 // ---- 3. the audited backend fixes ------------------------------------------------------------------------------------

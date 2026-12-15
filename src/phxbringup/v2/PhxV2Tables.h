@@ -276,9 +276,11 @@ static constexpr SelectorSpec kSelectors[] = {
     {PHXN_SEL_VCN_CTX, "VCN_CTX"}, {PHXN_SEL_VCN_CTX_RELEASE, "VCN_CTX_RELEASE"},
     {PHXN_SEL_VCN_SUBMIT, "VCN_SUBMIT"}, {PHXN_SEL_VCN_WAIT, "VCN_WAIT"},
     {PHXN_SEL_VCN_STATS, "VCN_STATS"}, {PHXN_SEL_VCN_STAGE_FW, "VCN_STAGE_FW"},
+    // Item #77: the in-kernel one-shot boot bring-up. Root only and NOT behind phxdebug, exactly like VCN_STAGE_FW.
+    {PHXN_SEL_BOOT_BRINGUP, "BOOT_BRINGUP"},
 };
 static constexpr uint32_t kSelectorCount = sizeof(kSelectors) / sizeof(kSelectors[0]);
-static_assert(kSelectorCount == 34, "0..8, 21, 22, 23 (additive), 30, 100..114 and 120..125 (VCN)");
+static_assert(kSelectorCount == 35, "0..8, 21, 22, 23 (additive), 30, 100..114, 120..125 (VCN) and 128 (boot)");
 
 // The one debug-selector gate: root AND the boot-arg phxdebug=1 (the live kext's rule). Compiled in unless a build
 // sets -DPHX_DEBUG_SELECTORS=0, so a release kext can drop the whole selector block.
