@@ -70,12 +70,16 @@ void testScaledNeedsTheExactPlan() {
                           kFbPitch, true) == LayoutKind::ScaledExact);
     assert(classifyLayout(kHidpiBackingW, kHidpiBackingH, kHidpiPitchBytes, 0, kPixelFormatBgra, kFbW, kFbH,
                           kFbPitch, false) == LayoutKind::None);
-    // Every near miss is refused: a padded pitch, a different height, a l10r scaled plane, a base offset.
+    // Item #47: the same 2880x1800 scaled backing is admissible as packed BGRA or l10r with a verified plan
+    // (both are 32 bpp with the same pitch and share the generated DML plan), and refused without the plan.
+    assert(classifyLayout(kHidpiBackingW, kHidpiBackingH, kHidpiPitchBytes, 0, kPixelFormatL10r, kFbW, kFbH,
+                          kFbPitch, true) == LayoutKind::ScaledExact);
+    assert(classifyLayout(kHidpiBackingW, kHidpiBackingH, kHidpiPitchBytes, 0, kPixelFormatL10r, kFbW, kFbH,
+                          kFbPitch, false) == LayoutKind::None);
+    // Every near miss is refused: a padded pitch, a different height, a base offset.
     assert(classifyLayout(kHidpiBackingW, kHidpiBackingH, 11520 + 256, 0, kPixelFormatBgra, kFbW, kFbH, kFbPitch,
                           true) == LayoutKind::None);
     assert(classifyLayout(kHidpiBackingW, kHidpiBackingH - 1, kHidpiPitchBytes, 0, kPixelFormatBgra, kFbW, kFbH,
-                          kFbPitch, true) == LayoutKind::None);
-    assert(classifyLayout(kHidpiBackingW, kHidpiBackingH, kHidpiPitchBytes, 0, kPixelFormatL10r, kFbW, kFbH,
                           kFbPitch, true) == LayoutKind::None);
     assert(classifyLayout(kHidpiBackingW, kHidpiBackingH, kHidpiPitchBytes, 4096, kPixelFormatBgra, kFbW, kFbH,
                           kFbPitch, true) == LayoutKind::None);

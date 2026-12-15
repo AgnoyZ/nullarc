@@ -14,17 +14,23 @@ Active and resolved defect ledger for `AgnoyZ/nullarc` on AMD Radeon 780M (`gfx1
 
 | ID | Sev | Area | Summary | Status | Notes |
 |---|---|---|---|---|---|
-| B-40 | S2 | Installer / AMFI | `tools/installer/` predates `v0.4.0`: `kmutil_create_aux()` omits `NMTrustList.kext`, `step_nvmtl` does not refresh CDHashes, and OTA `PhxGPU` recovery is missing. | in progress | Tracked as P0; do not run legacy installer AuxKC rebuild without preserving `NMTrustList.kext`. |
-| B-41 | S3 | Kernel Telemetry | `debug.phx_vram_used_bytes` stays `0` on v2 `PhxBringup` because `BoTable`/`UmaPool` alloc/free deltas are not forwarded to `PhxTelemetryTracker`. | in progress | Tracked as P0 (`debug.phx_uma_vram_bytes` and `debug.phx_mem_bytes` remain accurate). |
-| B-42 | S3 | Power / PM | v2 `PhxBringup` does not yet enable idle GFXOFF (`sdma6.cpp` is stubbed); GPU sits at 800 MHz DPM floor at idle. | in progress | Tracked as P1; opt-in `debug.phx_gfxoff=0` default-off implementation planned (cf. upstream PR #25). |
-| B-43 | S3 | Metal Sync | Global `NVMTL_WS_WAIT_INTERNAL` / `NVMTL_SURFACE_COMMIT_WAIT` / `NVMTL_SCHEDULE_AFTER_SURFACE_WRITES` stall non-camera apps unnecessarily. | in progress | Tracked as P1; scoping via runtime `nvmtl_app_profile` options + 120 Hz latency profiling. |
-| B-44 | S3 | Video (VCN) | VCN 4.0.2 hardware decode lacks AV1/VP9, encode lacks 10-bit Main10/B-frames, and decode performs an extra full-frame `std::vector` CPU copy before `CVPixelBuffer`. | in progress | Tracked as P2. |
-| B-29 | S2 | Metal / Translator | Geekbench 6 Metal (`MPSGraph` `depthwiseConv_3x3`) fails inside closed-source `libnvmtl_translate.dylib` (`pointer merge storage mismatch Function vs Private`). | open | Upstream translator limitation; OpenCL & RADV Vulkan compute paths work. |
+| B-42 | S3 | Power / PM | v2 `PhxBringup` has opt-in `debug.phx_gfxoff` (default `0`) and a fail-closed SDMA0-halt guard, but true idle GFXOFF still waits on SDMA0 unhalt (`MESBOOT_SDMA=1` / `sdma6.cpp` follow-up). | in progress | PR #27: gate off is a zero-traffic no-op; halted SDMA0 refuses with `EBUSY`; guard live verified; keep `kKextBuild=36`. |
+| B-44 | S3 | Video (VCN) | VCN 4.0.2 has zero-redundant-copy VT decode, VP9/AV1 decode + VT registration, and HEVC Main10 P010 encode; remaining boundaries are AV1 1080p needing 128 MiB arena expansion, a VP9 macOS x86_64 VT broker `-12906` quirk, and B-frame encode deferred after audit. | in progress | PR #28: live H.264/HEVC/HEVC-Main10 verified with 0 faults; IPPP remains the encoder default. |
+| B-29 | S2 | Metal / Translator | Geekbench 6 Metal (`MPSGraph` `depthwiseConv_3x3`) fails inside closed-source `libnvmtl_translate.dylib` (`pointer merge storage mismatch Function vs Private`). | deferred | `BLOCKED_BY_UPSTREAM_TRANSLATOR`; not an open `src/nmplugin` bug. OpenCL and RADV Vulkan compute paths work. |
 | B-35 | S3 | Security | `phxdebug=1` remains required in `boot-args` because userspace `mesboot` calls root-gated debug selectors (`102`, `108–112`) during boot. | open | Requires moving MES bootstrap in-kernel or to a one-shot boot-latch selector. |
-| B-36 | S3 | Metal | `supportsVertexAmplificationCount:2` returns `NO` until `libnvmtl_translate.dylib` lowers `[[amplification_id]]` to `ViewIndex`. | open | RADV `VK_KHR_multiview` (8 views) and `nvmtl_vertex_amplification.h` planner are ready (PR #6, #15). |
+| B-36 | S3 | Metal | `supportsVertexAmplificationCount:2` returns `NO` until `libnvmtl_translate.dylib` lowers `[[amplification_id]]` to `ViewIndex`. | deferred | `BLOCKED_BY_UPSTREAM_TRANSLATOR`; not an open plugin bug. RADV `VK_KHR_multiview` (8 views) and `nvmtl_vertex_amplification.h` planner are ready (PR #6, #15). |
 | B-11 | S3 | Display | External HDMI / USB-C DP monitors not enabled. | deferred | DCN 3.1.4 / DMUB headers present in `src/amd/`; deferred without external monitor hardware. |
 | B-08 | S3 | Power / Sleep | Full system S4 hibernation/wake under zero-copy not validated. | deferred | Phoenix firmware lacks S3 (`XS3`); S4 sleep workstream currently deferred. |
 | B-31 | S4 | Shutdown | Occasional macOS `shutdownStall` reports from Apple audio/HID/Safari daemons on reboot. | wontfix | Upstream macOS daemon shutdown behavior; outside nullarc stack. |
+
+## Fixed after `v0.4.0` (PR #24–#29)
+
+| ID | Sev | Area | What was broken | Fix |
+|---|---|---|---|---|
+| B-40 | S2 | Installer / AMFI | `tools/installer/` predated `v0.4.0`: `kmutil_create_aux()` omitted `NMTrustList.kext`, `step_nvmtl` did not refresh CDHashes, and OTA `PhxGPU` recovery was missing. | PR #24: unified installer v0.4.0 preserves and regenerates `NMTrustList.kext`, version-controls the v0.4.0 launchd plists/scripts, preserves all existing AuxKC kexts, and adds sealed-snapshot OTA `PhxGPU` recovery (`restore-phxgpu`). |
+| B-41 | S3 | Kernel Telemetry | `debug.phx_vram_used_bytes` stayed `0` on v2 `PhxBringup` because `BoTable`/`UmaPool` alloc/free deltas were not forwarded to `PhxTelemetryTracker`. | PR #27: `BoTable` exposes per-client `MemoryObserver` deltas for visible VRAM/high-UMA, GTT, and host imports, with exactly one negative on free/fence retirement/teardown and no double-count for shared IOSurface BOs; fixed and live verified. |
+| B-43 | S3 | Metal Sync | Global `NVMTL_WS_WAIT_INTERNAL` / `NVMTL_SURFACE_COMMIT_WAIT` / `NVMTL_SCHEDULE_AFTER_SURFACE_WRITES` stalled non-camera apps unnecessarily. | PR #25: per-app runtime sync profiles (`nvmtl_app_profile.h`, `nvmtl_runtime_options`) override global environment/config per process while preserving cache-invariant profile keys, and the `NVMTL_VCNVT` / `NVMTL_VCN_VT` gate is unified. |
+| B-45 | S2 | Metal / Ray Tracing | Metal ray-query dispatch bound acceleration structures as storage buffers, causing no hits and watchdog kills on traversal. | PR #26 + #29: `VK_DESCRIPTOR_TYPE_MUTABLE_EXT` acceleration-structure descriptors (`nvmtl_rt_desc.h`, fail-closed `supportsRaytracing`, mutable AS pool band); fixed and live verified 512/512 hits @ 0.318 ms with 0 errors. |
 
 ## Mitigated
 

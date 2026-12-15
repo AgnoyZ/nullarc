@@ -248,8 +248,8 @@ def stage_accelerator(accelerator):
     source = once(source, counter, 'NVACCEL_CNT(nvaccel_iop_dcn_presented, gCntIopDcnPresented, "matched DCN presents that skipped the final CPU copy");')
     before = method(source, COMPLETE)
     after = once(before, 'IOAccelDisplayPipeTransaction2 *)\n{', 'IOAccelDisplayPipeTransaction2 *txn __attribute__((unused)))\n{')
-    after = once(after, '    if (gNvIop == 0 || nvAccelIopAsyncBusy(this)) return false;\n', '''    if (gNvIop == 0 || nvAccelIopAsyncBusy(this)) return false;
-#if defined(NMX_ACCEL) && defined(PHX_FB)
+    anchor = '    if (nvAccelIopAsyncBusy(this)) return false;\n'
+    after = once(after, anchor, anchor + '''#if defined(NMX_ACCEL) && defined(PHX_FB)
     bool complete = false;
     if (fDcnPresent.check(txn, complete)) return complete;
 #endif

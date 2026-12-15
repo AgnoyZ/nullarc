@@ -118,8 +118,8 @@ typedef struct { uint64_t vertices; uint32_t stride; uint32_t count; uint32_t ve
                  uint64_t indices; uint32_t index_type; uint32_t opaque;
                  uint64_t boxes; uint32_t box_stride; uint32_t is_boxes; } nvmtl_geom;
 int  nvmtl_vk_rt_available(void);
-static int nvmtl_vk_rt_descriptor_ready(void);
-static int nvmtl_vk_supports_raytracing(void);
+static int nvmtl_vk_rt_descriptor_ready(void) __attribute__((unused));
+static int nvmtl_vk_supports_raytracing(void) __attribute__((unused));
 int  nvmtl_vk_accel_sizes(const nvmtl_geom *g, uint32_t ngeom, int instance, uint32_t instance_count, size_t *as_size, size_t *scratch_size);
 int  nvmtl_vk_accel_create(nvk_buffer *backing, size_t size, int instance, nvk_accel *out);
 void nvmtl_vk_accel_destroy(nvk_accel *a);
@@ -182,7 +182,7 @@ void nvmtl_vk_cmd_set_depth_bias(nvk_cmdbuf *c, float constant, float slope, flo
 void nvmtl_vk_cmd_set_line_width(nvk_cmdbuf *c, float w);
 int  nvmtl_vk_fill_buffer(nvk_queue *q, nvk_buffer *b, size_t offset, size_t size, uint8_t value);
 int  nvmtl_vk_bind_buffer(nvk_cmdbuf *c, uint32_t set, uint32_t index, nvk_buffer *b, size_t offset);
-static int nvmtl_vk_bind_as(nvk_cmdbuf *c, uint32_t set, uint32_t index, const nvk_accel *as);
+static int nvmtl_vk_bind_as(nvk_cmdbuf *c, uint32_t set, uint32_t index, const nvk_accel *as) __attribute__((unused));
 int  nvmtl_vk_trace_buffers(nvk_cmdbuf *c, char *out, size_t cap);
 int  nvmtl_vk_bind_buffer_offset(nvk_cmdbuf *c, uint32_t set, uint32_t index, size_t offset);
 int  nvmtl_vk_bind_texture(nvk_cmdbuf *c, uint32_t set, uint32_t index, nvk_image *img);
