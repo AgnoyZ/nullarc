@@ -93,6 +93,27 @@ RSRC1_DX10_CLAMP = 1 << 21
 RSRC1_WGP_MODE = 1 << 29
 RSRC3_INST_PREF_SHIFT = 4
 
+# ---- Stage 2C: the descriptor-set ABI -----------------------------------------------------------
+#
+# `struct radv_shader_info` carries a `radv_userdata_locations` whose first member is
+# `radv_userdata_info descriptor_sets[MAX_SETS]`, MAX_SETS == 8, each entry
+# `{ int8 sgpr_idx; uint8 num_sgprs; }`. Measured on this build: the three kernels' blobs differ only
+# at 0x70 for set 0 --
+#
+#   vecadd_u32        0x70: ff 00   sgpr_idx -1, num_sgprs 0   (no descriptor set: push-constant BDA)
+#   wave32_reduce_u32 0x70: ff 00   sgpr_idx -1, num_sgprs 0
+#   vecadd_set0_u32   0x70: 00 01   sgpr_idx  0, num_sgprs 1   (set 0 in user SGPR 0, ONE 32-bit word)
+#
+# `num_sgprs == 1` is the load-bearing fact. RADV's 32-bit descriptor-pointer mode passes only the LOW
+# half of the descriptor-set address in user data and the shader rebuilds the high half itself, which is
+# why vecadd_set0_u32's ISA carries `s_movk_i32 s1, 0x8000` (0xB0018000) and then
+# `s_load_dwordx8 s[8-15], s[0-1], 0`: the set address is (0xFFFF8000 << 32) | user_data_0.
+# `num_sgprs == 2` would be a full 64-bit pointer and needs no high-window placement.
+USERDATA_LOCATIONS_OFFSET = 0x70
+USERDATA_MAX_SETS = 8
+DESC_PTR_32BIT_HIGH = 0xFFFF8000      # the high half the shader materialises in 32-bit pointer mode
+S_MOVK_I32_0x8000 = 0xB0018000        # s_movk_i32 sN, 0x8000 -- the instruction that proves it
+
 
 class ExtractError(Exception):
     def __init__(self, code, message):
@@ -241,7 +262,52 @@ def parse_shader_binary(blob):
     config.update(layout)
     config["isa"] = isa
     config["isa_bytes"] = len(isa)
+    # Stage 2C: keep the whole blob so decode_abi can read radv_userdata_locations.descriptor_sets.
+    # It is not serialized (extract() strips it) -- only the derived ABI fields are.
+    config["binary"] = blob
     return config
+
+
+def decode_descriptor_sets(blob):
+    """Decode radv_userdata_locations.descriptor_sets[0..7] from a shader binary.
+
+    Each entry is `{ int8 sgpr_idx; uint8 num_sgprs; }` at 0x70 + 2*set. `sgpr_idx == -1` means the set is
+    not in user data at all. `num_sgprs` is 1 for RADV's 32-bit descriptor-pointer mode (the shader rebuilds
+    the high half itself) and 2 for a full 64-bit GPUVA. Returns a list of dicts, one per set.
+    """
+    sets = []
+    for s in range(USERDATA_MAX_SETS):
+        off = USERDATA_LOCATIONS_OFFSET + 2 * s
+        if off + 2 > len(blob):
+            break
+        sgpr_idx = blob[off]
+        if sgpr_idx >= 0x80:
+            sgpr_idx -= 0x100
+        num = blob[off + 1]
+        sets.append({
+            "set": s,
+            "sgpr_idx": sgpr_idx,
+            "num_sgprs": num,
+            "in_user_data": sgpr_idx >= 0 and num > 0,
+            "pointer_32bit": sgpr_idx >= 0 and num == 1,
+        })
+    return sets
+
+
+def uses_32bit_descriptor_pointer(isa):
+    """Does this ISA materialise the 0xFFFF8000 descriptor-set high half itself?
+
+    In RADV's 32-bit descriptor-pointer mode ACO emits `s_movk_i32 sN, 0x8000` and then folds it into the
+    set's user SGPR with `s_lshl`/`s_or`, forming (0xFFFF8000 << 32) | user_data. A 64-bit pointer mode has
+    no such instruction. Detecting it in the ISA is what makes the placement requirement a property of the
+    bytes rather than of a guess about the compiler.
+    """
+    if len(isa) < 4:
+        return False
+    for i in range(0, len(isa) - 3, 4):
+        if struct.unpack_from("<I", isa, i)[0] == S_MOVK_I32_0x8000:
+            return True
+    return False
 
 
 def decode_abi(config):
@@ -250,6 +316,10 @@ def decode_abi(config):
     vgprs = config["num_vgprs"]
     vgprs_field = r1 & RSRC1_VGPRS_MASK
     lds_field = (r2 >> RSRC2_LDS_SIZE_SHIFT) & 0xFF
+    desc_sets = decode_descriptor_sets(config.get("binary", b""))
+    set0 = desc_sets[0] if desc_sets else {"sgpr_idx": -1, "num_sgprs": 0, "in_user_data": False,
+                                          "pointer_32bit": False}
+    ptr32 = uses_32bit_descriptor_pointer(config.get("isa", b""))
     return {
         "user_sgpr": (r2 >> RSRC2_USER_SGPR_SHIFT) & 0x1F,
         "tgid_x_en": bool(r2 & RSRC2_TGID_X_EN),
@@ -265,7 +335,15 @@ def decode_abi(config):
         "wgp_mode": bool(r1 & RSRC1_WGP_MODE),
         "inst_pref_size": (r3 >> RSRC3_INST_PREF_SHIFT) & 0x3F,
         "shared_vgpr_cnt": r3 & 0xF,
+        # Stage 2C: where DescriptorSet 0's pointer lives, and in which width.
+        "descriptor_sets": desc_sets,
+        "set0_in_user_data": set0["in_user_data"],
+        "set0_user_sgpr": set0["sgpr_idx"],
+        "set0_num_sgprs": set0["num_sgprs"],
+        "set0_pointer_32bit": bool(ptr32 and set0["pointer_32bit"]),
+        "desc_ptr_high": DESC_PTR_32BIT_HIGH if (ptr32 and set0["pointer_32bit"]) else None,
     }
+
 
 
 # ---- the whole extraction ------------------------------------------------------------------------
@@ -321,7 +399,7 @@ def extract(cache_bytes, driver_stats, subgroup_size=32):
         "subgroup_size": subgroup_size,
         "wave_size": 32,
         "driver_stats": driver_stats,
-        "config": {k: v for k, v in config.items() if k != "isa"},
+        "config": {k: v for k, v in config.items() if k not in ("isa", "binary")},
         "abi": abi,
         "isa_dwords": ["0x%08X" % struct.unpack_from("<I", config["isa"], i)[0]
                        for i in range(0, config["isa_bytes"], 4)],
@@ -349,6 +427,13 @@ def print_report(result, label="kernel"):
     print("  registers         : %d SGPRs, %d VGPRs, LDS %d bytes, scratch %d bytes/wave"
           % (config["num_sgprs"], config["num_vgprs"], config["lds_size"],
              config["scratch_bytes_per_wave"]))
+    if abi["set0_in_user_data"]:
+        mode = "32-bit (high half fixed at 0x%08X)" % abi["desc_ptr_high"] if abi["set0_pointer_32bit"] \
+               else "64-bit GPUVA"
+        print("  DescriptorSet 0   : user SGPR %d, %d SGPR(s), %s"
+              % (abi["set0_user_sgpr"], abi["set0_num_sgprs"], mode))
+    else:
+        print("  DescriptorSet 0   : not in user data (push-constant BDA shape)")
     print("  ISA dwords        :")
     dwords = result["isa_dwords"]
     for i in range(0, len(dwords), 4):
@@ -391,6 +476,21 @@ def emit_header(result, symbol, source_note=""):
         "#define %s_RSRC2      0x%08Xu" % (guard, config["rsrc2"]),
         "#define %s_RSRC3      0x%08Xu" % (guard, config["rsrc3"]),
         "",
+    ]
+    # Stage 2C: the descriptor-set ABI, when the kernel has one. These are the numbers the PM4 emitter needs
+    # to put the descriptor-table pointer in the right COMPUTE_USER_DATA word at the right width.
+    if abi["set0_in_user_data"]:
+        lines += [
+            "/* DescriptorSet 0, decoded from radv_userdata_locations.descriptor_sets[0]. */",
+            "#define %s_SET0_USER_SGPR   %du" % (guard, abi["set0_user_sgpr"]),
+            "#define %s_SET0_NUM_SGPRS   %du" % (guard, abi["set0_num_sgprs"]),
+            "#define %s_SET0_PTR_32BIT   %du" % (guard, 1 if abi["set0_pointer_32bit"] else 0),
+        ]
+        if abi["set0_pointer_32bit"]:
+            lines += ["#define %s_DESC_PTR_HIGH    0x%08Xu   /* the high half the ISA materialises */"
+                      % (guard, abi["desc_ptr_high"])]
+        lines += [""]
+    lines += [
         "static const uint32_t %s_isa[%s_ISA_DWORDS] = {" % (symbol, guard),
     ]
     for i in range(0, len(dwords), 6):

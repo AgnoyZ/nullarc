@@ -1,0 +1,39 @@
+/*
+ * vecadd_set0_u32 - Stage 2C reference kernel (Wave32, gfx1103), the metal2vulkan Set-0 ABI.
+ *
+ * C[tid] = A[tid] + B[tid] for tid < count.
+ *
+ * WHERE THIS DIFFERS FROM vecadd_u32.comp. That kernel takes three 64-bit buffer device addresses in its
+ * push-constant block, which ACO lowers to COMPUTE_USER_DATA_0..6 (shape (A) in nvmtl_native_abi.h). This one
+ * takes them as STORAGE BUFFER DESCRIPTORS in DescriptorSet 0 at Binding 0, 1 and 2 -- the exact layout
+ * metal2vulkan emits for Metal `[[buffer(0)]]`, `[[buffer(1)]]` and `[[buffer(2)]]` (shape (B)).
+ *
+ * So the GPU does not read three addresses from user data. It reads ONE 64-bit address -- the descriptor
+ * table's base -- from the single user SGPR RADV assigns to DescriptorSet 0, then loads each buffer's
+ * 4-dword SQ_BUF_RSRC_WORD0..3 descriptor out of that table at Binding*16. That is the ABI Stage 2C has to
+ * serve, and the whole point of this kernel is to make the compiler state it in machine code we can read.
+ *
+ * `count` stays a push constant (a scalar), because that is what metal2vulkan does for small arguments and it
+ * keeps the user-SGPR block to "one set pointer + one scalar".
+ *
+ * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+ */
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer BufA { uint v[]; } a;
+layout(set = 0, binding = 1, std430) readonly buffer BufB { uint v[]; } b;
+layout(set = 0, binding = 2, std430) writeonly buffer BufC { uint v[]; } c;
+
+layout(push_constant) uniform Params {
+    uint count;
+} p;
+
+void main()
+{
+    uint i = gl_GlobalInvocationID.x;
+    if (i < p.count)
+        c.v[i] = a.v[i] + b.v[i];
+}
