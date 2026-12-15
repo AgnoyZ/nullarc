@@ -14,7 +14,9 @@ ABI = "src/phxbringup/PhxNativeABI.h"
 # phxn_surf_share.reserved[4] (refusal-only counts, still 96 B) is the same kind of comment-only move.
 # VCN 4.0.2 added additive VM page-permission #defines (PHX_AMDGPU_VM_PAGE_READABLE/WRITEABLE); ABI 1.12
 # structures and existing selectors are unchanged, and this stage never parses the header, only pins it.
-ABI_SHA256 = "7b80de97346e8d327a010445cc46cbe6fcaeb3ea09360fb1d06b827e2e7117cf"
+# Item #77 added selector 128 (PHXN_SEL_BOOT_BRINGUP) additively; ABI 1.12 and every existing selector are
+# unchanged, so the pin moves once more.
+ABI_SHA256 = "568cb410911a6bd740ad834f11a00a8353c89876def896547664318f35367a9e"
 
 
 def stage(driver, abi):
