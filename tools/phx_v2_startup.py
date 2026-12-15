@@ -132,6 +132,7 @@ def install_paths(root):
     return {
         "mesboot": root + "/gpu/phxctl/mesboot",
         "phxctl": root + "/gpu/phxctl/phxctl",
+        "phx_boot_bringup": root + "/gpu/phxctl/phx_boot_bringup",
         "full_sh": root + "/gpu/full.sh",
         "bringup_sh": root + "/gpu/bringup5.sh",
     }
@@ -144,6 +145,7 @@ DEFAULTS = {
     "hidpi": "auto",
     "sealed_contract": None,
     "claim": False,
+    "in_kernel_boot": False,
     "journal": "/var/db/phx-v2-startup",
     "mesboot": DEFAULT_ROOT + "/gpu/phxctl/mesboot",
     "phxctl": DEFAULT_ROOT + "/gpu/phxctl/phxctl",
@@ -177,6 +179,43 @@ ROLLBACK_PLAN = {
         "ioreg -rc NMXAccel -d0",
     ],
 }
+
+
+# The exact, reversible dependency Item #77 removes: with selector 128 in the kext, the GPU comes up from the
+# kernel, so phxdebug=1 (and with it every arbitrary root MMIO/VRAM/doorbell selector, for the life of the boot)
+# no longer has to be present. Pure: this computes the edit and its sealing consequence, it changes nothing.
+NO_PHXDEBUG_DEBUG_ARG = "phxdebug=1"
+
+
+def no_phxdebug_plan(config, boot_args=""):
+    tokens = [token for token in boot_args.split() if token != NO_PHXDEBUG_DEBUG_ARG]
+    root = config["install_root"]
+    tool = install_paths(root)["phx_boot_bringup"]
+    return {
+        "tool": TOOL,
+        "status": "no-phxdebug-plan",
+        "selector": 128,
+        "mode": "in-kernel-boot",
+        "changes_by_tool": [],
+        "installs_files": False,
+        "writes_nvram_or_efi": False,
+        "reboots": False,
+        "boot_args_before": boot_args,
+        "boot_args_after": " ".join(tokens),
+        "had_debug_arg": NO_PHXDEBUG_DEBUG_ARG in boot_args.split(),
+        "sealed_configs": [root + "/startup/startup-config.m2.json",
+                           root + "/startup/startup-config.trial.json"],
+        "steps": [
+            "verify build 36 and that `%s layout` reports geometry_valid=1" % tool,
+            "OpenCore: delete exactly the token phxdebug=1 from boot-args; change no other token",
+            "reseal: set sealed_contract.boot_args_sha256 to sha256(boot_args_after) in BOTH startup configs, "
+            "or startup fails closed",
+            "reboot, then run this tool with --in-kernel-boot",
+            "verify phx-startup carries QUEUES|PM|CLAIMED and `%s status` reports state 2" % tool,
+        ],
+        "rollback": "restore the previous boot-args token list (one OpenCore edit), reseal with the previous "
+                    "digest, reboot; nothing else was changed",
+    }
 
 
 class StartupRefused(RuntimeError):
@@ -240,6 +279,8 @@ def normalize_config(value):
         raise ValueError("hidpi must be auto, explicit or off")
     if type(config["claim"]) is not bool:
         raise ValueError("claim must be boolean")
+    if type(config["in_kernel_boot"]) is not bool:
+        raise ValueError("in_kernel_boot must be boolean")
     if type(config["poll_s"]) not in (int, float) or not 0 < config["poll_s"] <= 5:
         raise ValueError("poll_s must be in (0, 5]")
     timeouts = config["timeouts"]
@@ -719,6 +760,29 @@ class Startup:
 
     def _queues(self, bits):
         self.phase = "queues"
+        if self.config.get("in_kernel_boot", False):
+            # Item #77: the kernel owns the bring-up (selector 128). There is no phxdebug and no mesboot here, and
+            # the only acceptable answer is the contract's own queue bits -- never "the tool printed something".
+            if bits is not None and (bits & STARTUP_QUEUES) == STARTUP_QUEUES:
+                self._step("queues", "already-adopted", hex(bits))
+                return bits, "contract-bits"
+            if bits is None:
+                raise StartupRefused("contract-missing-for-in-kernel-boot",
+                                     "phx-startup must prove both queues before the kernel boot path runs")
+            self._step("queues", "in-kernel-bringup")
+            result = self.io.boot_bringup()
+            if not isinstance(result, dict) or result.get("rc") != 0:
+                raise StartupRefused("boot-bringup-failed",
+                                     None if not isinstance(result, dict) else result.get("rc"))
+            after = self.io.startup_bits()
+            if after is None:
+                raise StartupRefused("startup-contract-disappeared")
+            self._raise_if_faulted(after)
+            if (after & STARTUP_QUEUES) != STARTUP_QUEUES:
+                raise StartupRefused("queue-adoption-missing", hex(after))
+            self.observed["bringup"] = {"rc": 0, "mode": "in-kernel"}
+            self._step("queues", "adopted", "in-kernel")
+            return after, "contract-bits"
         if bits is not None and bits & STARTUP_QUEUES:
             if (bits & STARTUP_QUEUES) != STARTUP_QUEUES:
                 # One queue adopted and the other not: re-running bring-up would reinitialize the active ring.
@@ -848,7 +912,7 @@ class Startup:
         else:
             self._claim_window()
             had_contract = bits is not None
-            code = self.io.claim()
+            code = self.io.boot_claim() if self.config.get("in_kernel_boot", False) else self.io.claim()
             if code != 0:
                 raise StartupRefused("claim-failed", code)
             if had_contract:
@@ -1248,6 +1312,30 @@ class LiveIO:
         return {"rc": rc, "output": output, "supervised": True}
 
     def claim(self):
+        """Selector 113 (legacy) or 128 op CLAIM when the kernel owns the bring-up."""
+        return self.boot_claim() if self.config["in_kernel_boot"] else self._legacy_claim()
+
+    def _boot_tool(self):
+        # Derived from install_root exactly like the other audited tools; no config key so existing configs stay valid.
+        return install_paths(self.config["install_root"])["phx_boot_bringup"]
+
+    def boot_bringup(self):
+        """Selector 128 op BOOTSTRAP: the in-kernel MES/KIQ/GART sequence. Root only, one-shot, no phxdebug."""
+        try:
+            result = self._run([self._boot_tool(), "boot"],
+                               timeout=self.config["timeouts"]["bringup_s"])
+        except subprocess.TimeoutExpired:
+            return {"rc": "timeout"}
+        return {"rc": result.returncode,
+                "output": result.stdout.decode(errors="replace"),
+                "stderr": result.stderr.decode(errors="replace")[-300:]}
+
+    def boot_claim(self):
+        """Selector 128 op CLAIM."""
+        result = self._run([self._boot_tool(), "claim"], timeout=20)
+        return result.returncode
+
+    def _legacy_claim(self):
         try:
             result = self._run([self.config["mesboot"], "claim"], timeout=30,
                                env=dict(os.environ, HOME=self.config["install_root"]))
@@ -1279,6 +1367,12 @@ def main(argv=None):
     parser.add_argument("--rollback-dry-run", action="store_true", help="print the rollback plan and exit")
     parser.add_argument("--claim", dest="claim", action="store_true", default=None)
     parser.add_argument("--no-claim", dest="claim", action="store_false")
+    parser.add_argument("--in-kernel-boot", dest="in_kernel_boot", action="store_true", default=None,
+                        help="bring the queues up with selector 128 (no phxdebug, no mesboot/full.sh)")
+    parser.add_argument("--legacy-boot", dest="in_kernel_boot", action="store_false",
+                        help="keep the mesboot/full.sh path (requires the phxdebug boot-arg)")
+    parser.add_argument("--no-phxdebug-plan", action="store_true",
+                        help="print the exact boot-args + reseal edit that drops the phxdebug dependency, and exit")
     args = parser.parse_args(argv)
 
     if args.rollback_dry_run:
@@ -1314,7 +1408,16 @@ def main(argv=None):
         config["journal"] = str(args.journal)
     if args.claim is not None:
         config["claim"] = args.claim
+    if args.in_kernel_boot is not None:
+        config["in_kernel_boot"] = args.in_kernel_boot
     io = LiveIO(config)
+    if args.no_phxdebug_plan:
+        try:
+            boot_args = io.boot_args()
+        except Exception:
+            boot_args = ""
+        _print(no_phxdebug_plan(config, boot_args))
+        return 0
     if args.boot_state:
         try:
             report = Startup(config, BootJournal(config["journal"]), io).boot_state()
