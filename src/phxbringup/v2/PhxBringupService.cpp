@@ -1337,6 +1337,10 @@ void PhxBringup::applyTuningInputs() {
     ip::PmConfig &pm = ip::smu13Config();
     pm.mode = ints_[static_cast<uint32_t>(Var::PmMode)];
     pm.gfxMax = ints_[static_cast<uint32_t>(Var::PmGfxMax)];
+    // The opt-in floor lives outside the pinned table (see registerPmGfxMinSysctl). Negative is "unset"; the
+    // range clamp in phxpm::clampRange then keeps it inside the PMFW's own DPM range and at or below SoftMax.
+    const int32_t gfxMin = __atomic_load_n(&pmGfxMin_, __ATOMIC_RELAXED);
+    pm.gfxMin = gfxMin > 0 ? gfxMin : 0;
     pm.up = ints_[static_cast<uint32_t>(Var::PmUp)];
     pm.target = ints_[static_cast<uint32_t>(Var::PmTarget)];
     pm.stepDown = ints_[static_cast<uint32_t>(Var::PmStepDown)];
@@ -1615,6 +1619,7 @@ void PhxBringup::registerSysctlsOnce() {
             // byte-identical). Kept in a separate function so this one's stack frame stays under the kernel cap.
             registerVcnSysctls();
             registerGfxoffSysctls();
+            registerPmGfxMinSysctl();
             __atomic_store_n(&sysctlUp_, 1u, __ATOMIC_RELEASE);
         } else {
             phx_os_log(os_, PHX_OS_LOG_ERROR, "v2: sysctl table register failed (%d)", r);
@@ -1704,6 +1709,19 @@ void PhxBringup::registerGfxoffSysctls() {
               "SDMA0_GFX_RB_CNTL (0x12E0) last sampled (read-only diagnostic)", PHX_OS_SYSCTL_RD};
     const int r = phx_os_sysctl_register(os_, gf, 15);
     if (r != 0) phx_os_log(os_, PHX_OS_LOG_ERROR, "v2: GFXOFF sysctls register failed (%d)", r);
+}
+
+// debug.phx_pm_gfx_min: the opt-in floor the clock policy applies in mode 1/2. Own row (DEFAULT 0), so the pinned
+// 66-row live table stays byte-identical and the default path keeps the PMFW's own MinGfxClk. A plain int variable
+// the kernel handler writes; applyTuningInputs() latches it on the next PM tick, and phxpm::clampRange bounds it.
+void PhxBringup::registerPmGfxMinSysctl() {
+    struct phx_os_sysctl_def row{};
+    row.name = "phx_pm_gfx_min";
+    row.type = PHX_OS_SYSCTL_TYPE_INT;
+    row.var = const_cast<int32_t *>(&pmGfxMin_);
+    row.desc = "PhxBringup opt-in PM floor MHz for mode 1/2 (0 = PMFW MinGfxClk, default)";
+    const int r = phx_os_sysctl_register(os_, &row, 1);
+    if (r != 0) phx_os_log(os_, PHX_OS_LOG_ERROR, "v2: PM gfx_min sysctl register failed (%d)", r);
 }
 
 // ---- telemetry ---------------------------------------------------------------------------------------------------

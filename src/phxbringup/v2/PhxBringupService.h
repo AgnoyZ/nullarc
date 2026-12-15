@@ -222,6 +222,7 @@ public:
     void registerSysctlsOnce();
     void registerVcnSysctls();
     void registerGfxoffSysctls();
+    void registerPmGfxMinSysctl();
 
 private:
     // The adapters that hand core/ the device's GPU view. Separate objects: IOService keeps single inheritance.
@@ -508,6 +509,10 @@ private:
     volatile int64_t       gfxoffSdmaF32Sys_ = -1, gfxoffSdmaCntlSys_ = -1, gfxoffSdmaCgcgSys_ = -1;
     volatile int64_t       gfxoffSdmaStatusSys_ = -1, gfxoffSdmaRbCntlSys_ = -1;
     uint32_t               gfxoffSeenResets_ = 0;
+    // debug.phx_pm_gfx_min: the opt-in floor that debug.phx_pm_mode 1/2 applies (MHz, 0 = the PMFW's own
+    // MinGfxClk). Its own additive row, so the pinned 66-row live table stays byte-identical; applyTuningInputs()
+    // latches it into PmConfig every tick, and phxpm::clampRange keeps it inside [dpmMin, dpmMax] and <= SoftMax.
+    volatile int32_t       pmGfxMin_ = 0;
     phx::telemetry::PhxTelemetryTracker telemetry_;
     phx::vcn::Device        vcn_;
 
