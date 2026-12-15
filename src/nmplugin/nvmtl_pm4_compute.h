@@ -40,6 +40,10 @@
 
 #include "nvmtl_wave_size.h"   /* nvmtl_wave_parse: the ONE definition of a legal wave size */
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 /* ---- gfx1103 SH register indices ---------------------------------------------------------------------------------
  *
  * regCOMPUTE_* in gc_11_0_0_offset.h is an MMIO index; the packet carries
@@ -257,6 +261,104 @@ nvmtl_pm4_status nvmtl_pm4_emit_dispatch(nvmtl_pm4_cmd *c,
                                          const nvmtl_native_compute_shader *s,
                                          const nvmtl_pm4_dispatch *d);
 
+/* ---- the hardware-verified gfx11 dispatch ------------------------------------------------------------------------
+ *
+ * The Stage 1 encoder above is a general builder. It has NOT been run on hardware. The only gfx11 compute dispatch
+ * this project has ever executed successfully on a 780M is the one in
+ * tools/upstream34_layout/ib_preamble_packets.h (phxGfx11DispatchCommands), and Stage 1B therefore drives that
+ * exact sequence and nothing else.
+ *
+ * nvmtl_pm4_emit_verified_clear() reproduces that packet byte for byte -- the 78 proven dwords plus the proven
+ * 2-dword 0xffff1000 tail, an 80-dword submission -- parameterised only by the ISA address, the output address and
+ * the four pattern words, the same three inputs the verified generator takes. The offline test asserts the output
+ * equals the reference bytes on all 80 dwords, so the live probe can never drift from what hardware proved.
+ *
+ * THE PARAMETERISED DWORDS ARE AT FIXED OFFSETS AND NOTHING ELSE MAY MOVE.
+ * The first version of this emitter patched offsets 15/16, 41/42 and 45..48 -- they were counted by eye instead of
+ * read off the packet. Dword 16 is the HEADER of the SET_SH_REG packet that programs COMPUTE_PGM_RSRC3 (0xC0017602)
+ * and dword 46 is the HEADER of the COMPUTE_NUM_THREAD_X packet. Writing isa >> 40 (0 for a low VA, 0x40 for the live
+ * probe's upper-half VA) over dword 16 left the register index 0x222 where the CP expected a header: it decoded a
+ * PKT0 NOP of 546 dwords (or 64, for a high VA) and walked past the end of the IB. That is the Stage 1B hang. The
+ * offsets now live in one enum below, are derived from the packet layout, and are asserted against the reference
+ * table and the proven header at build and test time.
+ *
+ * Two properties of the verified sequence are deliberately NOT the general builder's:
+ *   - the dispatch initiator is 0x1 (COMPUTE_SHADER_EN only). No CS_W32_EN, no FORCE_START_AT_000, no ORDER_MODE.
+ *     Those bits are unproven on hardware and are not gambled on the GPU driving the live display.
+ *   - it uses COMPUTE_START_X/Y/Z, DESTINATION_EN_SE0/2, REQ_CTRL, USER_ACCUM and SHADER_CHKSUM, which the general
+ *     builder does not emit at all.
+ * The shader it drives is a constant-fill clear: it reads its descriptor and pattern from USER_DATA_0..7 and writes
+ * the pattern to the output. It takes no buffer inputs, which is why it cannot implement vecadd or a reduction --
+ * that needs verified ISA from an assembler (Stage 1C). */
+
+/* The 78 dwords the proven generator emits. */
+#define NVMTL_PM4_VERIFIED_CLEAR_DWORDS 78u
+
+/* The two NOP dwords phxGfx11DispatchCommands' caller appends (ib_preamble_probe.cpp: packets[pass][78..79] =
+ * 0xffff1000). They are NOT part of the packet: the probe writes them so the 320-byte IB ends on a 0xffff1000 NOP
+ * pair that a CP may read speculatively past the final DISPATCH_DIRECT. The proven submission length is therefore
+ * 80 dwords, and this emitter produces the same 80 -- 78 proven packet dwords plus this proven tail. */
+#define NVMTL_PM4_VERIFIED_CLEAR_TAIL_DWORDS 2u
+#define NVMTL_PM4_VERIFIED_CLEAR_NOP         0xffff1000u
+#define NVMTL_PM4_VERIFIED_CLEAR_SUBMIT_DWORDS \
+    (NVMTL_PM4_VERIFIED_CLEAR_DWORDS + NVMTL_PM4_VERIFIED_CLEAR_TAIL_DWORDS)
+
+/* Where the three inputs land inside the 78 proven dwords. Derived from the packet in
+ * tools/upstream34_layout/ib_preamble_packets.h, not counted by hand:
+ *
+ *   [36] 0xC0027602  SET_SH_REG n=3   -> [37] 0x20C PGM_LO  [38] shader>>8  [39] shader>>40
+ *   [58] 0xC0047602  SET_SH_REG n=5   -> [59] 0x240 USER_DATA_0
+ *                                        [60] target lo  [61] target hi | 0x100000  [62] 64  [63] 0x1003dfac
+ *   [64] 0xC0047602  SET_SH_REG n=5   -> [65] 0x244 USER_DATA_4
+ *                                        [66..69] pattern[0..3]
+ *
+ * The compile-time checks below make a miscounted offset a build failure rather than a GPU hang. They reference
+ * the reference table, so they also fail if the table and the offsets ever disagree. */
+enum {
+    NVMTL_VC_PGM_LO_VALUE  = 38,   /* COMPUTE_PGM_LO  = isa_gpu_va >> 8   */
+    NVMTL_VC_PGM_HI_VALUE  = 39,   /* COMPUTE_PGM_HI  = isa_gpu_va >> 40  */
+    NVMTL_VC_TARGET_LO     = 60,   /* USER_DATA_0     = target_gpu_va     */
+    NVMTL_VC_TARGET_HI     = 61,   /* USER_DATA_1     = target >> 32 | 0x100000 (V# NUM_RECORDS/DST_SEL) */
+    NVMTL_VC_PATTERN       = 66,   /* USER_DATA_4..7  = pattern[0..3]     */
+    /* The headers and register indices that bracket the parameterised fields. Asserted so an offset that drifts
+     * into a header is caught here. */
+    NVMTL_VC_PGM_HEADER    = 36,
+    NVMTL_VC_PGM_REG       = 37,
+    NVMTL_VC_USER0_HEADER  = 58,
+    NVMTL_VC_USER0_REG     = 59,
+    NVMTL_VC_USER4_HEADER  = 64,
+    NVMTL_VC_USER4_REG     = 65,
+    NVMTL_VC_DISPATCH      = 73,   /* 0xC0031502 DISPATCH_DIRECT, payload at 74..77 */
+    NVMTL_VC_INITIATOR     = 77
+};
+
+#define NVMTL_VC_PKT3_SET_SH_REG_N3  0xC0027602u
+#define NVMTL_VC_PKT3_SET_SH_REG_N5  0xC0047602u
+#define NVMTL_VC_PKT3_DISPATCH       0xC0031502u
+#define NVMTL_VC_SH_PGM_LO           0x20Cu
+#define NVMTL_VC_SH_USER_DATA_0      0x240u
+#define NVMTL_VC_SH_USER_DATA_4      0x244u
+#define NVMTL_VC_INITIATOR_PROVEN    0x1u
+
+/* The proven generator's own preconditions, so a caller cannot be handed a shape hardware never saw. */
+#define NVMTL_VC_ISA_ALIGN           256u
+#define NVMTL_VC_TARGET_ALIGN        16u
+#define NVMTL_VC_ISA_BYTES           4096u    /* the ISA region the proven arena reserves */
+#define NVMTL_VC_OUTPUT_BYTES        1024u    /* 64 records x 16 bytes, the proven V# */
+#define NVMTL_VC_ADDRESS_LIMIT       (1ull << 48)
+
+/* Emit the 80-dword proven IB (78 packet dwords + the 0xffff1000 tail). On any refusal the command buffer's count
+ * is left exactly as it was. */
+nvmtl_pm4_status nvmtl_pm4_emit_verified_clear(nvmtl_pm4_cmd *c, uint64_t isa_gpu_va, uint64_t target_gpu_va,
+                                               const uint32_t pattern[4]);
+
+/* The reference bytes the verified emitter must reproduce, so a test can compare without including the tool header.
+ * These are the 78 packet dwords with the three inputs at their zero placeholder. */
+extern const uint32_t nvmtl_pm4_verified_clear_reference[NVMTL_PM4_VERIFIED_CLEAR_DWORDS];
+
+/* The proven tail, so a test can assert the submission ends the way the hardware-proven probe ended it. */
+extern const uint32_t nvmtl_pm4_verified_clear_tail[NVMTL_PM4_VERIFIED_CLEAR_TAIL_DWORDS];
+
 /* ---- a gfx11 storage-buffer descriptor (V#) ----------------------------------------------------------------------
  *
  * Four dwords, field positions from the gfx11 buffer resource descriptor. Stage 1 binds plain storage buffers;
@@ -336,5 +438,9 @@ typedef struct {
 
 void nvmtl_mock_init(nvmtl_mock_transport *m);
 nvmtl_pm4_transport nvmtl_mock_ops(nvmtl_mock_transport *m);
+
+#ifdef __cplusplus
+} /* extern "C" */
+#endif
 
 #endif /* NVMTL_PM4_COMPUTE_H */
