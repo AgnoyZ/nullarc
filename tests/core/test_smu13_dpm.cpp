@@ -34,6 +34,11 @@ constexpr uint32_t kSmuTableOff = 0x1200000u;
 constexpr uint32_t kMsgTransferTableSmu2Dram = 0x0Fu;
 constexpr uint32_t kMsgSetSoftMaxGfxClk = 0x1Bu;
 constexpr uint32_t kMsgSetHardMinGfxClk = 0x1Cu;
+// The leveling opcodes, mirrored from ip/smu13.cpp. The fixture never expects them to be sent while the core's
+// kPowerLimitOpcodesVerified is false; section 13 asserts exactly that.
+constexpr uint32_t kMsgSetStapmLimit = 0x14u;
+constexpr uint32_t kMsgSetFastLimit  = 0x15u;
+constexpr uint32_t kMsgSetSlowLimit  = 0x16u;
 
 // SmuMetrics_t of smu13_driver_if_v13_0_4.h (DriverIf 8), byte for byte. A mirror, so the fixture can write each
 // field at its real offset; the static_asserts are the ABI (the same ones smu13.cpp pins).
@@ -446,6 +451,79 @@ int main() {
         CHECK_EQ(ip::smu13Tick(), Status::Ok);
         CHECK_EQ(ip::smu13State().hardMin, 800);
         CHECK(ip::smu13State().hardMin <= ip::smu13State().softMax);
+        f.destroy();
+    }
+
+    // ---- 10. SMU power-limit telemetry: StapmOpnLimit / StapmCurrentLimit at the verified offsets ---------------
+    // SmuMetrics_t (+88 / +90), read in step() and published as PmState::stapmOpnMw / stapmCurMw. The fixture puts
+    // 24002 / 24003 there; a wrong offset would publish another field's value (the neighbours are 86 and 92).
+    {
+        Fixture f;
+        f.mode = 0;
+        f.init();
+        CHECK_EQ(ip::smu13Tick(), Status::Ok);
+        CHECK_EQ(ip::smu13State().stapmOpnMw, 24002);
+        CHECK_EQ(ip::smu13State().stapmCurMw, 24003);
+        // ... and they are not the neighbours, which is what an off-by-one struct would report.
+        CHECK(ip::smu13State().stapmOpnMw != ip::smu13State().socketMw);   // 24002 != 25587
+        CHECK(ip::smu13State().stapmCurMw != ip::smu13State().apuMw);      // 24003 != 26244
+        f.destroy();
+    }
+
+    // ---- 11. power-limit leveling: default 0 sends NOTHING -----------------------------------------------
+    // The default path is byte-identical: no mailbox message of any kind from the leveling feature.
+    {
+        Fixture f;
+        f.mode = 0;
+        f.init();
+        CHECK_EQ(ip::smu13SetPowerLimit(0), Status::Ok);
+        CHECK_EQ(ip::smu13Tick(), Status::Ok);
+        CHECK_EQ(ip::smu13Tick(), Status::Ok);
+        CHECK_EQ(f.countMsg(kMsgSetStapmLimit, 0), 0u);
+        CHECK_EQ(ip::smu13State().powerLimitWrites, 0u);
+        CHECK_EQ(ip::smu13State().powerLimitAppliedMw, 0);
+        CHECK_EQ(ip::smu13State().powerLimitErrors, 0u);
+        f.destroy();
+    }
+
+    // ---- 12. bounds: < 15000, > 65000 and negative are refused before anything is sent --------------------
+    // BadArgument is what the shell turns into EINVAL. Never EAGAIN: XNU's sysctl_root() spins on that forever.
+    {
+        Fixture f;
+        f.mode = 0;
+        f.init();
+        CHECK_EQ(ip::smu13SetPowerLimit(14999), Status::BadArgument);
+        CHECK_EQ(ip::smu13SetPowerLimit(65001), Status::BadArgument);
+        CHECK_EQ(ip::smu13SetPowerLimit(-1), Status::BadArgument);
+        CHECK_EQ(ip::smu13SetPowerLimit(-45000), Status::BadArgument);
+        // The bounds themselves are accepted (the range is inclusive).
+        CHECK_EQ(ip::smu13SetPowerLimit(15000), Status::Unsupported);   // in range, opcodes unverified
+        CHECK_EQ(ip::smu13SetPowerLimit(65000), Status::Unsupported);
+        // Nothing reached the wire for any of them.
+        CHECK_EQ(ip::smu13State().powerLimitWrites, 0u);
+        CHECK_EQ(f.countMsg(kMsgSetStapmLimit, 0), 0u);
+        // Four refusals were counted; the two in-range ones were not errors (nothing was attempted).
+        CHECK_EQ(ip::smu13State().powerLimitErrors, 4u);
+        f.destroy();
+    }
+
+    // ---- 13. a valid request with UNVERIFIED opcodes transmits nothing -----------------------------------
+    // This is the safety gate: AMD's smu_v13_0_4_ppsmc.h defines no STAPM/fPPT/sPPT setter for this IP, so the
+    // ids are not trusted. Unsupported (not a silent success) and zero messages -- in particular 0x16, which on
+    // Phoenix is EnableGfxImu, a GFX power-up, must never carry a wattage.
+    {
+        Fixture f;
+        f.mode = 0;
+        f.init();
+        CHECK_EQ(ip::smu13SetPowerLimit(45000), Status::Unsupported);
+        CHECK_EQ(ip::smu13Tick(), Status::Ok);
+        CHECK_EQ(f.countMsg(kMsgSetStapmLimit, 45000), 0u);
+        CHECK_EQ(f.countMsg(kMsgSetFastLimit, 45000), 0u);
+        CHECK_EQ(f.countMsg(kMsgSetSlowLimit, 45000), 0u);
+        CHECK_EQ(ip::smu13State().powerLimitWrites, 0u);
+        CHECK_EQ(ip::smu13State().powerLimitAppliedMw, 0);
+        // The gate is not an error: the firmware was never asked.
+        CHECK_EQ(ip::smu13State().powerLimitErrors, 0u);
         f.destroy();
     }
 

@@ -179,6 +179,11 @@ struct PmConfig {
     int periodMs = 100;   // the block's own timer when > 0 (the shell owns the timer and passes 0)
     int tickMs  = 100;    // the period the owner calls smu13Tick() at: mode 1's ~10 s re-assert cadence
     uint16_t pciDeviceId = 0;   // the provider's device id; 0 = unknown (DriverIf handshake is then the only gate)
+    // Opt-in STAPM == sPPT == fPPT leveling (debug.phx_pm_power_limit_mw). DEFAULT 0: disabled, and the default
+    // path issues ZERO mailbox writes for it. A non-zero value must be inside [15000, 65000] mW or it is refused
+    // with BadArgument (never a write). See smu13SetPowerLimit() for the verified-opcode gate.
+    int powerLimitMw   = 0;   // the target limit in mW; 0 = disabled
+    int powerLimitHold = 0;   // 0 = one-shot write only; 1 = re-apply every ~2 s if the EC overwrites it
 };
 // ---- the one production binding of the 780M's seven blocks --------------------------------------------------------
 // Device::init refuses a block whose ctx is null. Keeping the block list here -- next to the table that registers the
@@ -211,6 +216,24 @@ struct PmState {
     int      vramWasZero = 0;  // the SMU table page was clear before first use
     int      cgState = 0;
     uint32_t cgApplies = 0;
+    // ---- the SMU power-limit telemetry the leveling feature reads back (read-only sysctls) ------------------
+    // StapmOpnLimit / StapmCurrentLimit of SmuMetrics_t (smu13_driver_if_v13_0_4.h: +88 / +90, uint16_t each).
+    // The header comments say [W], but the value this firmware reports is mW: the field is 16-bit, and Linux's
+    // own Phoenix reader divides ApuPower (mW) by StapmOpnLimit to get a percentage, which only closes in mW.
+    // Yellow Carp (same SmuMetrics_t) says [W] and divides ApuPower by 1000 first, so the two disagree; on this
+    // part the mW reading is the one the arithmetic supports and the one a 45000 mW write can be compared to.
+    // Named _mw so no caller can mistake the unit. Raw values, no scaling applied.
+    int      stapmOpnMw = 0;      // m.StapmOpnLimit: the STAPM platform limit the PMFW is holding
+    int      stapmCurMw = 0;      // m.StapmCurrentLimit: the STAPM limit currently in force
+    // ---- opt-in power-limit leveling (default 0: nothing is ever sent) --------------------------------------
+    // appliedMw is the value a completed SetStapmLimit/SetFastLimit/SetSlowLimit sequence accepted (0 = none).
+    // errors counts refused/failed sequences; holdArmed is 1 while the ~2 s re-apply is active, and it is
+    // CLEARED on the first mailbox failure so a broken firmware can never be retried in a loop.
+    // With the opcode gate closed (the shipped configuration) all four stay 0: nothing is ever applied.
+    int      powerLimitAppliedMw = 0;
+    uint32_t powerLimitErrors = 0;
+    int      powerLimitHoldArmed = 0;
+    uint32_t powerLimitWrites = 0;   // mailbox messages this feature has sent (3 per applied sequence)
 };
 
 // ---- Smu13's public face: what the shell binds, what dependents ask for ---------------------------------------------
@@ -229,6 +252,23 @@ void smu13SetGfxParked(bool parked);
 // PowerUpVcn / PowerDownVcn (the live vcn_power.py: msg 0x07 / 0x06, arg = inst << 16), through the ONE mailbox.
 // `ctx` is the Smu13 block's state. Ok / NotReady (the table is not set up) / Faulted (the SMU refused).
 Status smuPowerVcn(void *ctx, bool up, uint32_t inst);
+// ---- opt-in SMU power-limit leveling: STAPM == sPPT == fPPT, in mW ------------------------------------------------
+// debug.phx_pm_power_limit_mw writes through this. `mw` == 0 DISABLES leveling: no message is sent and the
+// firmware's current state is left untouched. A non-zero `mw` outside [kPowerLimitMinMw, kPowerLimitMaxMw] is
+// refused with BadArgument BEFORE anything is sent (the shell turns that into a logged, counted drop, never an
+// EAGAIN -- XNU's sysctl_root() spins forever on EAGAIN).
+//
+// HARD GATE, and it is currently CLOSED: a valid in-range `mw` answers Unsupported and sends nothing. AMD's
+// smu_v13_0_4_ppsmc.h -- the header for this exact IP -- defines no STAPM/fPPT/sPPT setter; its 0x14/0x15/0x16
+// are SetSoftMinFclk / SetSoftMinVcn / EnableGfxImu. RyzenAdj sends those same ids for stapm/fast/slow on
+// FAM_PHOENIX, which on this part would issue unrelated messages (0x16 would ask the PMFW to power up GFX). No
+// authoritative source for this IP agrees on an id, so none is trusted. Only when the gate is opened (with a
+// citation, see docs/SMU13-POWER-LEVELING.md) does a valid value send SetStapmLimit, SetFastLimit, SetSlowLimit
+// under the one SMU leaf lock, aborting the sequence on the first non-OK response with one error, the re-apply
+// disarmed and Faulted returned.
+static constexpr int kPowerLimitMinMw = 15000;
+static constexpr int kPowerLimitMaxMw = 65000;
+Status smu13SetPowerLimit(int mw);
 
 } // namespace phx::ip
 } // namespace phx
