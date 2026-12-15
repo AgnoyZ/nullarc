@@ -53,7 +53,7 @@
 - **120 Hz latency profiling**: validate per-app runtime sync presets with camera/video-call and IOSurface-sharing workloads while keeping global safe defaults.
 
 ### P1 — Translator-Blocked Boundaries
-- Vertex Amplification `count=2` (B-36) and Geekbench 6 `MPSGraph` `depthwiseConv_3x3` (B-29) are `BLOCKED_BY_UPSTREAM_TRANSLATOR` in closed-source `libnvmtl_translate.dylib`; no speculative plugin workaround that weakens fail-closed behavior. Revisit when the translator lowers `[[amplification_id]]` to `ViewIndex` and fixes pointer-storage merging.
+- Vertex Amplification `count=2` (B-36) and Geekbench 6 `MPSGraph` `depthwiseConv_3x3` (B-29) remain translator-bound. Item 76 added a reproducible `tools/translator` build, offline-verified `ViewIndex` emission through `nvmtl_translate_set_vertex_amplification_count`, and a read-only mixed-storage pointer-phi lowering; the plugin render path and the store-through merge lowering are still open ([docs/TRANSLATOR-PIPELINE-B29-B36.md](TRANSLATOR-PIPELINE-B29-B36.md)). Do not weaken fail-closed behavior while those land.
 
 ### P2 — Ongoing Coverage
 - Expand audited Wave32 local AI coverage and keep offline regression/CI coverage aligned with the live-verified baseline.

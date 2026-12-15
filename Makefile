@@ -382,6 +382,7 @@ test: $(TESTS) build/phx_surface_accept
 	python3 -B tests/test_nmplugin_device_loss.py
 	python3 -B tests/test_nmplugin_multisample_copy_guard.py
 	python3 -B tests/test_nmplugin_metal_capabilities.py
+	python3 -B tests/test_translator_pipeline.py
 	python3 -B tests/test_nmplugin_packed_yuv422.py
 	python3 -B tests/test_nmplugin_upload_ring.py
 	python3 -B tests/test_nmplugin_cache_wiring.py
@@ -780,6 +781,16 @@ $(TEST_BIN_DIR)/test_nmplugin_vertex_amplification: tests/test_nmplugin_vertex_a
 .PHONY: test-nmplugin-vertex-amplification
 test-nmplugin-vertex-amplification: $(TEST_BIN_DIR)/test_nmplugin_vertex_amplification
 	./$(TEST_BIN_DIR)/test_nmplugin_vertex_amplification
+
+# Item 76 translator pipeline: pinned-source build script, LGPL patch series,
+# and (when a candidate dylib is staged) CPU-only B-29/B-36 SPIR-V translation.
+# Never loads the live bundle and never submits GPU work.
+.PHONY: test-translator-pipeline test-translator-dry-run
+test-translator-pipeline:
+	python3 -B tests/test_translator_pipeline.py
+
+test-translator-dry-run:
+	tools/translator/build-translator.sh --dry-run
 
 # Live OpenGL (GL-over-Metal -> NVMTL -> RADV) offscreen probe: shader, texture,
 # depth test, MSAA resolve, sRGB and a legacy 2.1 context. Needs a live GPU.
