@@ -156,6 +156,9 @@ class FakeIO:
     def build_identity(self):
         return self.build_identity_value
 
+    def boot_elapsed_s(self):
+        return 0.0
+
     def claim_present(self):
         return self.claim_visible
 
@@ -344,6 +347,67 @@ class StartupTest(unittest.TestCase):
     def test_in_kernel_boot_config_type(self):
         with self.assertRaises(ValueError):
             self.config(in_kernel_boot="yes")
+
+    # -- the merged M2 desktop schema (live M2 contract) beside Item #77 ---------------------------------------------
+    def m2_config(self, **overrides):
+        paths = STARTUP.install_paths(str(self.tmp / "install-root"))
+        value = {"install_root": str(self.tmp / "install-root"), "journal": str(self.journal()),
+                 "claim": True, "expect_build": 36, "desktop": "m2",
+                 "m2": {"presence_s": 60.0, "hold_budget_s": 90.0, "arm_wait_s": 8.0,
+                        "panel_wait_s": 20.0, "settle_s": 30.0,
+                        "allow_file": "/Library/GPUBundles/nvmtl-allow.txt"},
+                 "phxboot_off": str(self.tmp / "phxboot-off"), "poll_s": 1.0,
+                 "mesboot": paths["mesboot"], "phxctl": paths["phxctl"], "full_sh": paths["full_sh"]}
+        value.update(overrides)
+        return STARTUP.normalize_config(value)
+
+    def test_m2_config_schema_is_accepted_and_validated(self):
+        config = self.m2_config()
+        self.assertEqual("m2", config["desktop"])
+        self.assertEqual(90.0, config["m2"]["hold_budget_s"])
+        self.assertEqual("/Library/GPUBundles/nvmtl-allow.txt", config["m2"]["allow_file"])
+        self.assertFalse(config["in_kernel_boot"])
+        # The takeover is irreversible in a boot: build 36 and claim true are mandatory.
+        with self.assertRaises(ValueError):
+            self.m2_config(expect_build=None)
+        with self.assertRaises(ValueError):
+            self.m2_config(claim=False)
+        with self.assertRaises(ValueError):
+            self.m2_config(m2={"presence_s": 1})
+        with self.assertRaises(ValueError):
+            self.m2_config(m2=dict(self.m2_config()["m2"], hold_budget_s=120))
+        with self.assertRaises(ValueError):
+            self.m2_config(desktop="m2-takeover")
+        # `auto` is still the default and never requires the m2 block to be meaningful.
+        self.assertEqual("auto", self.config()["desktop"])
+
+    def test_m2_and_in_kernel_boot_configs_compose(self):
+        config = self.m2_config(in_kernel_boot=True)
+        self.assertTrue(config["in_kernel_boot"])
+        self.assertEqual("m2", config["desktop"])
+        self.assertEqual(36, config["expect_build"])
+
+    def test_m2_window_disposition_requires_explicit_authorisation(self):
+        window = {"kill_switch": False, "framebuffer_read_ok": True, "mode": "phxamdfb",
+                  "target_present": True, "target_panel_opened": False, "hold": 1,
+                  "console_known": True, "desktop_busy": False}
+        self.assertEqual(("ready", None, None), STARTUP.window_disposition(window, allow_m2=True))
+        self.assertEqual(("refuse", "m2-supervised-path", None),
+                         STARTUP.window_disposition(window))
+        self.assertEqual(("refuse", "m2-panel-open", None),
+                         STARTUP.window_disposition(dict(window, target_panel_opened=True),
+                                                    allow_m2=True))
+
+    def test_m2_plus_in_kernel_queues_use_the_kernel_selectors(self):
+        io = FakeIO()
+        config = self.m2_config(in_kernel_boot=True)
+        runner = STARTUP.Startup(config, None, io, clock=FakeClock(), sleep=lambda seconds: None)
+        bits, source = runner._queues(io.startup_bits())
+        self.assertEqual(["stage-fw", "boot"], io.kernel_calls)
+        self.assertEqual(0, io.bringup_calls)          # full.sh never ran
+        self.assertEqual("contract-bits", source)
+        self.assertTrue(bits & STARTUP.STARTUP_QUEUES == STARTUP.STARTUP_QUEUES)
+        self.assertIn({"phase": "queues", "outcome": "in-kernel-fw-stage"}, runner.phases)
 
     # -- the measured order ------------------------------------------------------------------------------------------
     def test_measured_startup_order_and_dpm_readiness(self):
@@ -1363,11 +1427,41 @@ class LiveIOAdapterTest(unittest.TestCase):
         self.assertFalse(any(os.path.basename(call[0]) in ("mesboot", "phxctl") for call in runner.calls),
                          runner.calls)
         self.assertTrue(any(os.path.basename(call[0]) == "phx_boot_bringup" for call in runner.calls))
-        # No phxctl fault selector on the in-kernel path either.
+        # On the in-kernel path the fault record comes from the kernel's read-only counters, never
+        # from `phxctl fault`; an unreadable set of counters stays unknown (None).
         runner2 = FakeRunner(lambda argv: None)
         io2 = STARTUP.LiveIO(self.config(in_kernel_boot=True), runner=runner2)
         self.assertIsNone(io2.fault())
-        self.assertEqual([], runner2.calls)
+        self.assertEqual(1, len(runner2.calls))
+        self.assertEqual(
+            [STARTUP.DEFAULT_COMMANDS["sysctl"], "-n", "debug.phx_uma_vram_faults",
+             "debug.phx_hang_kills", "debug.phx_soft_resets", "debug.phx_pm_errors"],
+            runner2.calls[0])
+        self.assertFalse(any(os.path.basename(call[0]) in ("mesboot", "phxctl") for call in runner2.calls))
+
+    def test_in_kernel_live_fault_reads_the_kernel_counters(self):
+        def answers(argv):
+            if os.path.basename(argv[0]) == "sysctl":
+                return 0, "0\n0\n0\n0\n"
+            return None
+        runner = FakeRunner(answers)
+        io = STARTUP.LiveIO(self.config(in_kernel_boot=True), runner=runner)
+        self.assertEqual({"valid": 0, "source": "kernel-sysctls",
+                          "counters": {"phx_uma_vram_faults": 0, "phx_hang_kills": 0,
+                                       "phx_soft_resets": 0, "phx_pm_errors": 0}},
+                         io.fault())
+
+        def faulted(argv):
+            if os.path.basename(argv[0]) == "sysctl":
+                return 0, "2\n0\n0\n1\n"
+            return None
+        runner3 = FakeRunner(faulted)
+        record = STARTUP.LiveIO(self.config(in_kernel_boot=True), runner=runner3).fault()
+        self.assertEqual(1, record["valid"])
+        self.assertEqual("kernel-fault-counters", record["reason"])
+        self.assertEqual(2, record["phx_uma_vram_faults"])
+        self.assertEqual(1, record["phx_pm_errors"])
+        self.assertFalse(any(os.path.basename(call[0]) in ("mesboot", "phxctl") for call in runner3.calls))
 
     def test_in_kernel_live_boot_fw_stage_uses_fixed_fw_dir(self):
         def answers(argv):
@@ -1390,6 +1484,54 @@ class LiveIOAdapterTest(unittest.TestCase):
         self.assertEqual(74, STARTUP.LiveIO(self.config()).claim())
         mesboot.write_text("#!/bin/bash\nexit 0\n")
         self.assertEqual(0, STARTUP.LiveIO(self.config()).claim())
+
+
+class InKernelCliTest(unittest.TestCase):
+    """The CLI flags reach the normalized config: `--in-kernel-boot` enables, `--legacy-boot` reverts."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        paths = STARTUP.install_paths(str(self.tmp / "root"))
+        config = STARTUP.normalize_config({
+            "install_root": str(self.tmp / "root"), "journal": str(self.tmp / "journal"),
+            "claim": True, "phxboot_off": str(self.tmp / "phxboot-off"),
+            "mesboot": paths["mesboot"], "phxctl": paths["phxctl"], "full_sh": paths["full_sh"],
+        })
+        self.config_path = self.tmp / "config.json"
+        self.config_path.write_text(json.dumps(config))
+        self.captured = {}
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def run_flag(self, *flags):
+        captured = self.captured
+
+        class FakeLive:
+            def __init__(self, config, runner=None):
+                captured.clear()
+                captured.update(config)
+
+            def boot_args(self):
+                return ""
+
+        original = STARTUP.LiveIO
+        STARTUP.LiveIO = FakeLive
+        try:
+            with redirect_stdout(stdio.StringIO()):
+                return STARTUP.main(["--config", str(self.config_path), "--no-phxdebug-plan"] + list(flags))
+        finally:
+            STARTUP.LiveIO = original
+
+    def test_in_kernel_boot_and_legacy_boot_flags(self):
+        self.assertEqual(0, self.run_flag("--in-kernel-boot"))
+        self.assertTrue(self.captured["in_kernel_boot"])
+        self.assertEqual(0, self.run_flag("--in-kernel-fw-stage"))
+        self.assertTrue(self.captured["in_kernel_boot"])
+        self.assertEqual(0, self.run_flag("--legacy-boot"))
+        self.assertFalse(self.captured["in_kernel_boot"])
+        self.assertEqual(0, self.run_flag())
+        self.assertFalse(self.captured["in_kernel_boot"])
 
 
 if __name__ == "__main__":
