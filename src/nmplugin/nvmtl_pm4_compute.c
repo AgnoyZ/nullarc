@@ -85,6 +85,10 @@ nvmtl_pm4_status nvmtl_pm4_build_rsrc(const nvmtl_native_compute_shader *s,
 
 /* ---- command buffer ---------------------------------------------------------------------------------------------- */
 
+/* The Stage 2 batch engine's per-dispatch body. Defined with the batch engine below; the Stage 1C emitter calls it
+ * too, so one implementation writes a dispatch for both paths and the two cannot drift. */
+static uint32_t batch_dispatch_body(nvmtl_pm4_cmd *c, const nvmtl_pm4_stage1c_dispatch *d, int skip_state);
+
 nvmtl_pm4_status nvmtl_pm4_begin(nvmtl_pm4_cmd *c, uint32_t *buf, uint32_t capacity_dwords)
 {
     if (!c) return NVMTL_PM4_ERR_ARG;
@@ -547,37 +551,15 @@ nvmtl_pm4_status nvmtl_pm4_emit_compute_dispatch_bda(nvmtl_pm4_cmd *c, const nvm
     /* 1. The proven preamble, verbatim. */
     for (uint32_t i = 0; i < nvmtl_pm4_stage1c_preamble_dwords; i++) emit(c, nvmtl_pm4_stage1c_preamble[i]);
 
-    /* 2. COMPUTE_PGM_LO and PGM_HI in one packet, exactly as the proven clear writes them (0xC0027602 0x20C). */
-    emit(c, NVMTL_VC_PKT3_SET_SH_REG_N3);
-    emit(c, NVMTL_VC_SH_PGM_LO);
-    emit(c, (uint32_t)(d->isa_gpu_va >> 8));
-    emit(c, (uint32_t)(d->isa_gpu_va >> 40));
+    /* 2..5. PGM_LO/HI, the compiler's RSRC words, RESOURCE_LIMITS, the real workgroup shape, USER_DATA_0..n-1 and
+     * DISPATCH_DIRECT. This is the SAME body the Stage 2 batch engine appends, so the two encoders cannot drift. */
+    if (batch_dispatch_body(c, d, 0) == 0) {
+        c->count_dwords = saved;
+        c->overflow = 0;
+        return NVMTL_PM4_ERR_OVERFLOW;
+    }
 
-    /* 3. The compiler's own RSRC words. Each is a separate 3-dword packet, matching the proven clear's shape. */
-    emit_set_sh_reg(c, NVMTL_SH_COMPUTE_PGM_RSRC1, d->rsrc1);
-    emit_set_sh_reg(c, NVMTL_SH_COMPUTE_PGM_RSRC2, d->rsrc2);
-    emit_set_sh_reg(c, NVMTL_SH_COMPUTE_PGM_RSRC3, d->rsrc3);
-
-    /* 4. COMPUTE_RESOURCE_LIMITS, then the kernel's real workgroup shape. */
-    emit_set_sh_reg(c, NVMTL_SH_COMPUTE_RESOURCE_LIMITS, d->resource_limits);
-    emit_set_sh_reg(c, NVMTL_SH_COMPUTE_NUM_THREAD_X, d->tg_size[0]);
-    emit_set_sh_reg(c, NVMTL_SH_COMPUTE_NUM_THREAD_Y, d->tg_size[1]);
-    emit_set_sh_reg(c, NVMTL_SH_COMPUTE_NUM_THREAD_Z, d->tg_size[2]);
-
-    /* 5. COMPUTE_USER_DATA_0..n-1: the BDA push constants, verbatim. */
-    for (uint32_t i = 0; i < d->n_user_data; i++)
-        emit_set_sh_reg(c, NVMTL_SH_COMPUTE_USER_DATA_0 + i, d->user_data[i]);
-
-    /* 6. DISPATCH_DIRECT. The initiator is the proven COMPUTE_SHADER_EN plus CS_W32_EN, and nothing else: these
-     * kernels are Wave32 and CS_W32_EN is the only wave-size control on gfx11. FORCE_START_AT_000 is NOT set,
-     * because the proven preamble already programs COMPUTE_START_X/Y/Z. */
-    emit(c, NVMTL_VC_PKT3_DISPATCH);
-    emit(c, d->grid[0]);
-    emit(c, d->grid[1]);
-    emit(c, d->grid[2]);
-    emit(c, NVMTL_INIT_COMPUTE_SHADER_EN | NVMTL_INIT_CS_W32_EN);
-
-    /* 7. The proven 0xffff1000 tail, so the CP reads the same shape it read on hardware. */
+    /* 6. The proven 0xffff1000 tail, so the CP reads the same shape it read on hardware. */
     for (uint32_t i = 0; i < NVMTL_PM4_VERIFIED_CLEAR_TAIL_DWORDS; i++) emit(c, nvmtl_pm4_verified_clear_tail[i]);
 
     if (c->overflow || c->count_dwords != saved + need) {
@@ -586,6 +568,340 @@ nvmtl_pm4_status nvmtl_pm4_emit_compute_dispatch_bda(nvmtl_pm4_cmd *c, const nvm
         return NVMTL_PM4_ERR_OVERFLOW;
     }
     return NVMTL_PM4_OK;
+}
+
+/* ---- Stage 2 Phase 1: the multi-dispatch single-IB batch engine --------------------------------------------------
+ *
+ * The per-dispatch body below is shared with nvmtl_pm4_emit_compute_dispatch_bda() so the two can never drift: the
+ * Stage 1C emitter calls it with skip_state = 0 and no tail, and the batch engine calls it once per dispatch.
+ *
+ * `skip_state` drops COMPUTE_PGM_LO/HI, RSRC1/2/3, RESOURCE_LIMITS and NUM_THREAD_X/Y/Z, which the CP already holds
+ * from the previous dispatch of the SAME pipeline. USER_DATA and DISPATCH_DIRECT are always written: they are what
+ * changes between two dispatches of one pipeline.
+ *
+ * Returns the number of dwords the dispatch will write; on any refusal writes nothing and returns 0. */
+static uint32_t batch_dispatch_body(nvmtl_pm4_cmd *c, const nvmtl_pm4_stage1c_dispatch *d, int skip_state)
+{
+    /* Count first, so an overflow is refused before a dword is written. */
+    uint32_t need = 0;
+    if (!skip_state) need += 4u + 3u * 3u + 3u + 3u * 3u;   /* PGM_LO/HI, RSRC1/2/3, LIMITS, NUM_THREAD */
+    need += 3u * d->n_user_data;                            /* USER_DATA_0..n-1 */
+    need += 5u;                                             /* DISPATCH_DIRECT */
+    if (c->count_dwords + need > c->capacity_dwords) return 0;
+
+    const uint32_t saved = c->count_dwords;
+
+    if (!skip_state) {
+        /* COMPUTE_PGM_LO and PGM_HI in one n=3 packet, the proven shape. */
+        emit(c, NVMTL_VC_PKT3_SET_SH_REG_N3);
+        emit(c, NVMTL_VC_SH_PGM_LO);
+        emit(c, (uint32_t)(d->isa_gpu_va >> 8));
+        emit(c, (uint32_t)(d->isa_gpu_va >> 40));
+
+        /* The compiler's own RSRC words, each its own 3-dword packet. */
+        emit_set_sh_reg(c, NVMTL_SH_COMPUTE_PGM_RSRC1, d->rsrc1);
+        emit_set_sh_reg(c, NVMTL_SH_COMPUTE_PGM_RSRC2, d->rsrc2);
+        emit_set_sh_reg(c, NVMTL_SH_COMPUTE_PGM_RSRC3, d->rsrc3);
+
+        emit_set_sh_reg(c, NVMTL_SH_COMPUTE_RESOURCE_LIMITS, d->resource_limits);
+        emit_set_sh_reg(c, NVMTL_SH_COMPUTE_NUM_THREAD_X, d->tg_size[0]);
+        emit_set_sh_reg(c, NVMTL_SH_COMPUTE_NUM_THREAD_Y, d->tg_size[1]);
+        emit_set_sh_reg(c, NVMTL_SH_COMPUTE_NUM_THREAD_Z, d->tg_size[2]);
+    }
+
+    /* USER_DATA_0..n-1: the BDA push constants, verbatim, every dispatch. */
+    for (uint32_t i = 0; i < d->n_user_data; i++)
+        emit_set_sh_reg(c, NVMTL_SH_COMPUTE_USER_DATA_0 + i, d->user_data[i]);
+
+    /* DISPATCH_DIRECT. Initiator is the proven COMPUTE_SHADER_EN plus CS_W32_EN; CS_W32_EN is derived from the
+     * shader's wave size by the validator, never from a caller bit. */
+    emit(c, NVMTL_VC_PKT3_DISPATCH);
+    emit(c, d->grid[0]);
+    emit(c, d->grid[1]);
+    emit(c, d->grid[2]);
+    emit(c, NVMTL_INIT_COMPUTE_SHADER_EN | NVMTL_INIT_CS_W32_EN);
+
+    if (c->overflow || c->count_dwords != saved + need) {
+        c->count_dwords = saved;
+        c->overflow = 0;
+        return 0;
+    }
+    return need;
+}
+
+/* The inter-dispatch sync: EVENT_WRITE(CS_PARTIAL_FLUSH) then ACQUIRE_MEM. Two packets, ten dwords. Returns the
+ * dword count, or 0 when there is no room (writing nothing). */
+static uint32_t emit_inter_dispatch_barrier(nvmtl_pm4_cmd *c)
+{
+    const uint32_t need = NVMTL_EVENT_WRITE_DWORDS + NVMTL_ACQUIRE_MEM_DWORDS;   /* 2 + 8 */
+    if (c->count_dwords + need > c->capacity_dwords) return 0;
+    const uint32_t saved = c->count_dwords;
+
+    /* 1. Wait for every CS wave to retire. */
+    emit(c, NVMTL_PKT3_EVENT_WRITE_CS_PARTIAL_FLUSH);
+    emit(c, NVMTL_EVENT_WRITE_CS_PARTIAL_FLUSH);
+
+    /* 2. Invalidate L1/L2 and write L2 back, so the next dispatch's loads see the previous one's stores. Same
+     *    ACQUIRE_MEM the proven preamble and mesboot.c's working ring use. */
+    emit(c, NVMTL_PKT3_HEADER(NVMTL_PKT3_OP_ACQUIRE_MEM, 7));
+    emit(c, 0u);                            /* CP_COHER_CNTL */
+    emit(c, 0xFFFFFFFFu);                   /* CP_COHER_SIZE */
+    emit(c, 0x00FFFFFFu);                   /* CP_COHER_SIZE_HI */
+    emit(c, 0u);                            /* CP_COHER_BASE */
+    emit(c, 0u);                            /* CP_COHER_BASE_HI */
+    emit(c, NVMTL_ACQUIRE_POLL_INTERVAL);   /* POLL_INTERVAL */
+    emit(c, NVMTL_ACQUIRE_GCR_CNTL);        /* GCR_CNTL 0xC381 */
+
+    if (c->overflow || c->count_dwords != saved + need) {
+        c->count_dwords = saved;
+        c->overflow = 0;
+        return 0;
+    }
+    return need;
+}
+
+/* Is this dispatch's pipeline identity the batch's previous one? The identity is exactly the state skip_state would
+ * omit: the ISA VA, the three RSRC words, RESOURCE_LIMITS and the workgroup shape. */
+static int batch_same_pipeline(const nvmtl_pm4_batch *b, const nvmtl_pm4_stage1c_dispatch *d)
+{
+    if (!b->have_prev) return 0;
+    return b->prev_isa_gpu_va == d->isa_gpu_va &&
+           b->prev_rsrc1 == d->rsrc1 && b->prev_rsrc2 == d->rsrc2 && b->prev_rsrc3 == d->rsrc3 &&
+           b->prev_resource_limits == d->resource_limits &&
+           b->prev_tg[0] == d->tg_size[0] && b->prev_tg[1] == d->tg_size[1] && b->prev_tg[2] == d->tg_size[2];
+}
+
+static void batch_remember(nvmtl_pm4_batch *b, const nvmtl_pm4_stage1c_dispatch *d)
+{
+    b->have_prev = 1;
+    b->prev_isa_gpu_va = d->isa_gpu_va;
+    b->prev_rsrc1 = d->rsrc1;
+    b->prev_rsrc2 = d->rsrc2;
+    b->prev_rsrc3 = d->rsrc3;
+    b->prev_resource_limits = d->resource_limits;
+    b->prev_tg[0] = d->tg_size[0];
+    b->prev_tg[1] = d->tg_size[1];
+    b->prev_tg[2] = d->tg_size[2];
+}
+
+uint32_t nvmtl_pm4_batch_dispatch_dwords(const nvmtl_pm4_bda_dispatch *d, int need_barrier, int skip_state)
+{
+    if (!d) return 0;
+    uint32_t n = 0;
+    if (need_barrier) n += NVMTL_EVENT_WRITE_DWORDS + NVMTL_ACQUIRE_MEM_DWORDS;
+    if (!skip_state) n += 4u + 3u * 3u + 3u + 3u * 3u;
+    n += 3u * d->d.n_user_data;
+    n += 5u;
+    return n;
+}
+
+nvmtl_pm4_status nvmtl_pm4_batch_begin(nvmtl_pm4_batch *b, uint32_t *dst, size_t cap_dwords)
+{
+    if (!b) return NVMTL_PM4_ERR_ARG;
+    if (!dst && cap_dwords) return NVMTL_PM4_ERR_ARG;
+    if (cap_dwords > 0xFFFFFFFFu) return NVMTL_PM4_ERR_ARG;
+
+    memset(b, 0, sizeof *b);
+    b->state = NVMTL_BATCH_IDLE;
+
+    nvmtl_pm4_status st = nvmtl_pm4_begin(&b->cmd, dst, (uint32_t)cap_dwords);
+    if (st != NVMTL_PM4_OK) return st;
+
+    if ((size_t)b->cmd.capacity_dwords < (size_t)nvmtl_pm4_stage1c_preamble_dwords)
+        return NVMTL_PM4_ERR_OVERFLOW;
+
+    b->start_dwords = 0;
+
+    /* The proven 36-dword preamble, emitted ONCE for the whole IB. */
+    for (uint32_t i = 0; i < nvmtl_pm4_stage1c_preamble_dwords; i++) emit(&b->cmd, nvmtl_pm4_stage1c_preamble[i]);
+    if (b->cmd.overflow || b->cmd.count_dwords != nvmtl_pm4_stage1c_preamble_dwords) {
+        b->cmd.count_dwords = 0;
+        b->cmd.overflow = 0;
+        return NVMTL_PM4_ERR_OVERFLOW;
+    }
+
+    b->state = NVMTL_BATCH_OPEN;
+    b->n_dispatches = 0;
+    b->have_prev = 0;
+    return NVMTL_PM4_OK;
+}
+
+nvmtl_pm4_status nvmtl_pm4_batch_append_dispatch_bda(nvmtl_pm4_batch *b, const nvmtl_pm4_bda_dispatch *d,
+                                                     int need_barrier)
+{
+    if (!b || !d) return NVMTL_PM4_ERR_ARG;
+    if (b->state != NVMTL_BATCH_OPEN) return NVMTL_PM4_ERR_STATE;
+    if (b->n_dispatches >= NVMTL_PM4_BATCH_MAX_DISPATCHES) return NVMTL_PM4_ERR_OVERFLOW;
+
+    /* Every Stage 1C refusal applies to every dispatch in the batch, before a dword is written. */
+    nvmtl_pm4_status st = nvmtl_pm4_stage1c_validate(&d->d);
+    if (st != NVMTL_PM4_OK) return st;
+
+    /* The fast path is taken only when asked AND the identity really matches; a pipeline switch always writes the
+     * full state. On the first dispatch there is no previous pipeline, so the state is always written. */
+    const int skip_state = (d->same_pipeline != 0) && batch_same_pipeline(b, &d->d);
+
+    /* The barrier only means something before a later dispatch: there is nothing before dispatch 0. */
+    const int barrier = (b->n_dispatches > 0) && need_barrier;
+
+    /* Size the whole append before writing: barrier + dispatch. */
+    uint32_t need = 0;
+    if (barrier) need += NVMTL_EVENT_WRITE_DWORDS + NVMTL_ACQUIRE_MEM_DWORDS;
+    need += nvmtl_pm4_batch_dispatch_dwords(d, 0, skip_state);
+    if ((size_t)b->cmd.count_dwords + need > (size_t)b->cmd.capacity_dwords) return NVMTL_PM4_ERR_OVERFLOW;
+
+    const uint32_t saved = b->cmd.count_dwords;
+
+    if (barrier && emit_inter_dispatch_barrier(&b->cmd) == 0) {
+        b->cmd.count_dwords = saved;
+        b->cmd.overflow = 0;
+        return NVMTL_PM4_ERR_OVERFLOW;
+    }
+    if (batch_dispatch_body(&b->cmd, &d->d, skip_state) == 0) {
+        b->cmd.count_dwords = saved;
+        b->cmd.overflow = 0;
+        return NVMTL_PM4_ERR_OVERFLOW;
+    }
+
+    b->n_dispatches++;
+    batch_remember(b, &d->d);
+    return NVMTL_PM4_OK;
+}
+
+void nvmtl_pm4_batch_abort(nvmtl_pm4_batch *b)
+{
+    if (!b) return;
+    if (b->state == NVMTL_BATCH_OPEN) {
+        b->cmd.count_dwords = b->start_dwords;
+        b->cmd.overflow = 0;
+    }
+    b->state = NVMTL_BATCH_IDLE;
+    b->n_dispatches = 0;
+    b->have_prev = 0;
+}
+
+nvmtl_pm4_status nvmtl_pm4_batch_end(nvmtl_pm4_batch *b, size_t *out_dwords)
+{
+    if (!b) return NVMTL_PM4_ERR_ARG;
+    if (b->state != NVMTL_BATCH_OPEN) return NVMTL_PM4_ERR_STATE;
+    if (b->n_dispatches == 0) { nvmtl_pm4_batch_abort(b); return NVMTL_PM4_ERR_STATE; }
+
+    /* The proven 0xffff1000 tail, once, at the very end. */
+    if ((size_t)b->cmd.count_dwords + NVMTL_PM4_VERIFIED_CLEAR_TAIL_DWORDS > (size_t)b->cmd.capacity_dwords) {
+        nvmtl_pm4_batch_abort(b);
+        return NVMTL_PM4_ERR_OVERFLOW;
+    }
+    const uint32_t saved = b->cmd.count_dwords;
+    for (uint32_t i = 0; i < NVMTL_PM4_VERIFIED_CLEAR_TAIL_DWORDS; i++) emit(&b->cmd, nvmtl_pm4_verified_clear_tail[i]);
+    if (b->cmd.overflow || b->cmd.count_dwords != saved + NVMTL_PM4_VERIFIED_CLEAR_TAIL_DWORDS) {
+        nvmtl_pm4_batch_abort(b);
+        return NVMTL_PM4_ERR_OVERFLOW;
+    }
+
+    /* THE MANDATORY GATE: walk the whole emitted IB exactly as the CP does. A stream that does not walk cleanly is
+     * rolled back, never handed to a caller. */
+    size_t bad_at = 0;
+    nvmtl_pm4_status gate = nvmtl_pm4_validate_ib(b->cmd.buf, (size_t)b->cmd.count_dwords, &bad_at);
+    if (gate != NVMTL_PM4_OK) {
+        nvmtl_pm4_batch_abort(b);
+        return gate;
+    }
+
+    if (out_dwords) *out_dwords = (size_t)b->cmd.count_dwords;
+    b->state = NVMTL_BATCH_IDLE;
+    return NVMTL_PM4_OK;
+}
+
+/* ---- the CP packet-walk gate ------------------------------------------------------------------------------------- */
+
+/* The exact event-type/index a CS_PARTIAL_FLUSH EVENT_WRITE must carry, as derived at the top of this file. */
+#define NVMTL_EVENT_CS_PARTIAL_FLUSH_WORD \
+    (((NVMTL_EVENT_TYPE_CS_PARTIAL_FLUSH << NVMTL_EVENT_TYPE_SHIFT) & NVMTL_EVENT_TYPE_MASK) | \
+     ((NVMTL_EVENT_INDEX_PARTIAL_FLUSH << NVMTL_EVENT_INDEX_SHIFT) & NVMTL_EVENT_INDEX_MASK))
+
+nvmtl_pm4_status nvmtl_pm4_validate_ib(const uint32_t *ib, size_t dwords, size_t *bad_at)
+{
+    if (bad_at) *bad_at = 0;
+    if (!ib) return NVMTL_PM4_ERR_ARG;
+    if (dwords == 0) return NVMTL_PM4_ERR_ARG;
+
+    size_t i = 0;
+    int saw_dispatch = 0;
+
+    while (i < dwords) {
+        const uint32_t h = ib[i];
+        const uint32_t type = (h >> 30) & 3u;
+
+        if (type != 3u) {
+            /* Only the proven 0xffff1000 terminator (a type-3 PKT3 NOP with count 0x3FFF) may end an IB; any other
+             * non-type-3 header mid-stream is a desync. The terminator itself is type 3, so this branch is always a
+             * refusal. */
+            if (bad_at) *bad_at = i;
+            return NVMTL_PM4_ERR_STATE;
+        }
+
+        const uint32_t op = (h >> 8) & 0xFFu;
+        const uint32_t count = (h >> 16) & 0x3FFFu;
+        const size_t payload = (size_t)count + 1u;   /* the field is payload dwords MINUS ONE */
+
+        /* The proven terminator: PKT3 NOP with the maximum count. It must be the LAST packet and must be a PAIR of
+         * 0xffff1000 dwords, exactly as phxGfx11DispatchCommands' caller appends. */
+        if (op == NVMTL_PKT3_OP_NOP && count == 0x3FFFu) {
+            if (i + 2u != dwords) { if (bad_at) *bad_at = i; return NVMTL_PM4_ERR_STATE; }
+            if (ib[i] != 0xFFFF1000u || ib[i + 1u] != 0xFFFF1000u) { if (bad_at) *bad_at = i; return NVMTL_PM4_ERR_STATE; }
+            if (!saw_dispatch) { if (bad_at) *bad_at = i; return NVMTL_PM4_ERR_STATE; }
+            return NVMTL_PM4_OK;
+        }
+
+        if (i + 1u + payload > dwords) { if (bad_at) *bad_at = i; return NVMTL_PM4_ERR_STATE; }
+
+        switch (op) {
+        case NVMTL_PKT3_OP_DISPATCH_DIRECT:
+            /* Header + dim_x, dim_y, dim_z, initiator = 5 dwords. */
+            if (payload != 4u) { if (bad_at) *bad_at = i; return NVMTL_PM4_ERR_STATE; }
+            saw_dispatch = 1;
+            break;
+
+        case NVMTL_PKT3_OP_EVENT_WRITE: {
+            /* Header + one payload dword. The ONLY event this encoder ever emits is CS_PARTIAL_FLUSH, so the gate
+             * accepts exactly that word and refuses any other event, any other index, and any stray bit. A drifted
+             * type or index therefore fails here rather than on the ring that drives the panel. */
+            if (payload != 1u) { if (bad_at) *bad_at = i; return NVMTL_PM4_ERR_STATE; }
+            if (ib[i + 1u] != NVMTL_EVENT_CS_PARTIAL_FLUSH_WORD) { if (bad_at) *bad_at = i; return NVMTL_PM4_ERR_STATE; }
+            break;
+        }
+
+        case NVMTL_PKT3_OP_ACQUIRE_MEM:
+            /* The proven 8-dword ACQUIRE_MEM (7 payload dwords). */
+            if (payload != 7u) { if (bad_at) *bad_at = i; return NVMTL_PM4_ERR_STATE; }
+            break;
+
+        case NVMTL_PKT3_OP_SET_SH_REG:
+        case NVMTL_PKT3_OP_SET_UCONFIG_REG:
+        case NVMTL_PKT3_OP_SET_SH_REG_INDEX:
+            /* The three register-write packet forms the proven preamble uses (SET_SH_REG 0x76, SET_UCONFIG_REG
+             * 0x79, SET_SH_REG_INDEX 0x9B). Each carries its register index in the first payload dword and 0..N
+             * values after it, so a payload of at least one dword is the only shape requirement. */
+            if (payload < 1u) { if (bad_at) *bad_at = i; return NVMTL_PM4_ERR_STATE; }
+            break;
+
+        case NVMTL_PKT3_OP_NOP:
+            /* A short NOP (count != 0x3FFF) is legal padding but the proven IB does not use it mid-stream; accept it
+             * only as a well-formed packet, so a mis-decode that happens to land on one is still bounded. */
+            break;
+
+        default:
+            /* Any other opcode is not part of a proven compute IB. Refuse rather than walk past it. */
+            if (bad_at) *bad_at = i;
+            return NVMTL_PM4_ERR_STATE;
+        }
+
+        i += 1u + payload;
+    }
+
+    /* Ran off the end without the proven terminator. */
+    if (bad_at) *bad_at = dwords;
+    return NVMTL_PM4_ERR_STATE;
 }
 
 /* ---- mock transport ---------------------------------------------------------------------------------------------- */

@@ -89,9 +89,12 @@ extern "C" {
 #define NVMTL_PKT3_OP_DISPATCH_DIRECT 0x15u
 #define NVMTL_PKT3_OP_CONTEXT_CONTROL 0x28u
 #define NVMTL_PKT3_OP_INDIRECT_BUFFER 0x3Fu
+#define NVMTL_PKT3_OP_EVENT_WRITE     0x46u   /* sid.h: PKT3_EVENT_WRITE */
 #define NVMTL_PKT3_OP_RELEASE_MEM     0x49u
 #define NVMTL_PKT3_OP_ACQUIRE_MEM     0x58u
 #define NVMTL_PKT3_OP_SET_SH_REG      0x76u
+#define NVMTL_PKT3_OP_SET_UCONFIG_REG 0x79u   /* sid.h: PKT3_SET_UCONFIG_REG; the proven preamble's 0xC0017900 */
+#define NVMTL_PKT3_OP_SET_SH_REG_INDEX 0x9Bu  /* sid.h: PKT3_SET_SH_REG_INDEX; the proven preamble's 0xC0029B02 */
 
 #define NVMTL_PKT3_HEADER(op, payload_dwords) \
     ((NVMTL_PKT3_TYPE3 << 30) | (((uint32_t)(op) & 0xFFu) << 8) | ((((uint32_t)(payload_dwords) - 1u) & 0x3FFFu) << 16))
@@ -153,6 +156,42 @@ extern "C" {
  * GL2_INV(14), GL2_WB(15). 0xC381 is the word the working compute ring in tools/phxctl/mesboot.c uses. */
 #define NVMTL_ACQUIRE_GCR_CNTL       0x0000C381u
 #define NVMTL_ACQUIRE_POLL_INTERVAL  0x0000000Au
+
+/* ---- EVENT_WRITE (CS_PARTIAL_FLUSH): the compute inter-dispatch sync ----------------------------------------------
+ *
+ * A dependent dispatch k+1 must not read what dispatch k wrote until k's waves have retired AND the write has left
+ * the GPU caches. On gfx11 that is two packets, in this order (Mesa's ac_barrier.c does exactly this for
+ * AC_BARRIER_SYNC_CS: `ac_cmdbuf_event_write(V_028A90_CS_PARTIAL_FLUSH)` then `ac_emit_cp_acquire_mem`):
+ *
+ *   1. PKT3_EVENT_WRITE with EVENT_TYPE = CS_PARTIAL_FLUSH. It waits for every CS wave to finish.
+ *   2. PKT3_ACQUIRE_MEM with GCR_CNTL 0xC381. It invalidates L1/L2 and writes L2 back, so the next dispatch's
+ *      loads observe the previous dispatch's stores.
+ *
+ * The three numbers below are read from Mesa, not guessed:
+ *   - PKT3_EVENT_WRITE is opcode 0x46            (src/amd/common/sid.h: `#define PKT3_EVENT_WRITE 0x46`);
+ *   - EVENT_TYPE is bits [5:0] and EVENT_INDEX is bits [12:8]
+ *                                                 (sid.h: `EVENT_TYPE(x) ((x) << 0)`, `EVENT_INDEX(x) ((x) << 8)`);
+ *   - CS_PARTIAL_FLUSH is event type 7            (src/amd/registers/gfx11.json, VGT_EVENT_TYPE);
+ *   - the partial-flush EVENT_INDEX is 4          (ac_cmdbuf.h: `... == V_028A90_CS_PARTIAL_FLUSH ? 4 : ...`).
+ *
+ * So the single payload dword is (7 << 0) | (4 << 8) = 0x0407 and the header is PKT3(0x46, 0) = 0xC0004600. The
+ * packet is two dwords; it carries no address. Both words are asserted against these derivations in the unit tests,
+ * so a drift fails offline rather than on the ring that drives the panel. */
+#define NVMTL_EVENT_TYPE_SHIFT              0u
+#define NVMTL_EVENT_TYPE_MASK               0x0000003Fu
+#define NVMTL_EVENT_TYPE_CS_PARTIAL_FLUSH   7u
+#define NVMTL_EVENT_INDEX_SHIFT             8u
+#define NVMTL_EVENT_INDEX_MASK              0x00001F00u
+#define NVMTL_EVENT_INDEX_PARTIAL_FLUSH     4u
+
+#define NVMTL_EVENT_WRITE_CS_PARTIAL_FLUSH \
+    (((NVMTL_EVENT_TYPE_CS_PARTIAL_FLUSH << NVMTL_EVENT_TYPE_SHIFT) & NVMTL_EVENT_TYPE_MASK) | \
+     ((NVMTL_EVENT_INDEX_PARTIAL_FLUSH << NVMTL_EVENT_INDEX_SHIFT) & NVMTL_EVENT_INDEX_MASK))   /* 0x0407 */
+
+#define NVMTL_PKT3_EVENT_WRITE_CS_PARTIAL_FLUSH \
+    NVMTL_PKT3_HEADER(NVMTL_PKT3_OP_EVENT_WRITE, 1)                                            /* 0xC0004600 */
+#define NVMTL_EVENT_WRITE_DWORDS 2u
+#define NVMTL_ACQUIRE_MEM_DWORDS 8u
 
 /* RELEASE_MEM GCR, from PACKET3_RELEASE_MEM_GCR_*: GLM_WB(12), GLM_INV(13), GL2_WB(21), SEQ(22), CACHE_POLICY(25)
  * = 3 (bypass), EVENT_TYPE(0) = 0x14 (CACHE_FLUSH_AND_INV_TS), EVENT_INDEX(8) = 5. Equals kFenceGcr in submit.cpp. */
@@ -468,6 +507,116 @@ nvmtl_pm4_status nvmtl_pm4_emit_compute_dispatch_bda(nvmtl_pm4_cmd *c, const nvm
  * bytes the hardware proved. This is the ACQUIRE_MEM plus the state registers up to (not including) PGM_LO. */
 extern const uint32_t nvmtl_pm4_stage1c_preamble[];
 extern const uint32_t nvmtl_pm4_stage1c_preamble_dwords;
+
+/* ---- Stage 2 Phase 1: the multi-dispatch single-IB batch engine ---------------------------------------------------
+ *
+ * Stage 1C emits ONE dispatch per IB: a preamble, the state, one DISPATCH_DIRECT and the 0xffff1000 tail. A chain of
+ * dependent kernels (C = A + B, then D = C + B, or a reduction over C) would then need one submit and one fence
+ * wait per step. The batch engine puts N dispatches in a SINGLE IB behind ONE submit:
+ *
+ *   [proven 36-dword preamble]  emitted ONCE
+ *   dispatch 0                  state + USER_DATA + DISPATCH_DIRECT
+ *   [EVENT_WRITE CS_PARTIAL_FLUSH][ACQUIRE_MEM 0xC381]     when a barrier is requested before dispatch 1
+ *   dispatch 1                  ...
+ *   ...
+ *   [0xffff1000 NOP pair]       emitted ONCE, at the very end
+ *
+ * WHAT IS UNPROVEN. The 36-dword preamble and the per-dispatch state/DISPATCH_DIRECT shape are the bytes hardware
+ * proved in Stage 1B/1C. The inter-dispatch EVENT_WRITE + ACQUIRE_MEM pair is a NEW packet on this ring and has NOT
+ * been run on the 780M: Stage 2 Phase 1 is offline only. The pair's encoding is Mesa's, cross-checked field by field
+ * in the header comment above, and the CP packet walk gate validates it structurally. The dependent-chain data
+ * visibility it provides is proved bit-for-bit only by a Phase 2 hardware run, which needs explicit owner approval.
+ *
+ * Every dispatch is validated by nvmtl_pm4_stage1c_validate() before a dword is written, so all the Stage 1C
+ * refusals (wave32, s_endpgm, 256-byte alignment, non-zero dims, USER_SGPR agreement) apply to every dispatch in a
+ * batch. A refused append leaves the batch exactly as it was; a refused batch leaves the caller's buffer untouched.
+ *
+ * THE `same_pipeline` FAST PATH. When consecutive dispatches bind the exact same ISA VA, RSRC1/2/3 and
+ * NUM_THREAD_X/Y/Z, re-writing COMPUTE_PGM_* and RSRC1/2/3 is redundant: the CP already holds them. The encoder
+ * skips those writes and still rewrites every COMPUTE_USER_DATA_* word and the DISPATCH_DIRECT. The caller asks for
+ * it explicitly (the batch remembers the last dispatch's pipeline identity, and `same_pipeline` is checked against
+ * it, so a caller cannot silently skip a state write for a DIFFERENT pipeline). A pipeline switch always writes the
+ * full state.
+ *
+ * The batch is a small, deterministic state machine: begin -> append* -> end. `nvmtl_pm4_batch_end` is the gate: it
+ * appends the proven tail, checks the length against the capacity, and runs nvmtl_pm4_validate_ib over the WHOLE
+ * emitted region. If any of that fails the caller's buffer is left exactly as it was before begin(). */
+
+/* The batch's view of one dispatch: the Stage 1C dispatch plus the barrier and fast-path requests. */
+typedef struct {
+    nvmtl_pm4_stage1c_dispatch d;
+
+    /* Emit EVENT_WRITE(CS_PARTIAL_FLUSH) + ACQUIRE_MEM BEFORE this dispatch, so it observes the previous dispatch's
+     * stores. Meaningless (and ignored) on the first dispatch: there is nothing before it in the IB. */
+    int need_barrier;
+
+    /* Skip the redundant COMPUTE_PGM and RSRC writes when this dispatch's pipeline identity equals the previous
+     * dispatch's. The encoder verifies the identity itself; a mismatch writes the full state regardless. */
+    int same_pipeline;
+} nvmtl_pm4_bda_dispatch;
+
+#define NVMTL_PM4_BATCH_MAX_DISPATCHES 256u
+
+typedef enum {
+    NVMTL_BATCH_IDLE = 0,     /* begin() not called, or end()/abort() already ran */
+    NVMTL_BATCH_OPEN = 1      /* between begin() and end() */
+} nvmtl_pm4_batch_state;
+
+typedef struct {
+    nvmtl_pm4_cmd       cmd;                 /* the command buffer the batch appends to */
+    nvmtl_pm4_batch_state state;
+
+    uint32_t            start_dwords;        /* cmd.count_dwords when begin() ran; the rollback point */
+    uint32_t            n_dispatches;
+
+    /* The previous dispatch's pipeline identity, for the same_pipeline fast path. Valid once n_dispatches > 0. */
+    int                 have_prev;
+    uint64_t            prev_isa_gpu_va;
+    uint32_t            prev_rsrc1, prev_rsrc2, prev_rsrc3;
+    uint32_t            prev_resource_limits;
+    uint32_t            prev_tg[3];
+} nvmtl_pm4_batch;
+
+/* Open a batch over caller-owned storage. Emits the proven 36-dword preamble once. On any refusal the command
+ * buffer's count is left exactly as it was and the batch stays IDLE. */
+nvmtl_pm4_status nvmtl_pm4_batch_begin(nvmtl_pm4_batch *b, uint32_t *dst, size_t cap_dwords);
+
+/* Append one dispatch. `need_barrier` emits EVENT_WRITE(CS_PARTIAL_FLUSH) + ACQUIRE_MEM first (ignored on the first
+ * dispatch). The same_pipeline fast path is taken only when `same_pipeline` is non-zero AND the pipeline identity
+ * matches the previous dispatch's. Returns NVMTL_PM4_OK or the exact refusal; on refusal nothing is written. */
+nvmtl_pm4_status nvmtl_pm4_batch_append_dispatch_bda(nvmtl_pm4_batch *b, const nvmtl_pm4_bda_dispatch *d,
+                                                     int need_barrier);
+
+/* Close the batch: append the proven 0xffff1000 tail, verify out_dwords <= cap_dwords, and run the mandatory CP
+ * packet-walk gate (nvmtl_pm4_validate_ib) over the whole IB. On any failure the command buffer is rolled back to
+ * its state before begin() and the batch is left IDLE, so a caller can never submit a stream that failed the gate. */
+nvmtl_pm4_status nvmtl_pm4_batch_end(nvmtl_pm4_batch *b, size_t *out_dwords);
+
+/* Abandon an open batch: roll the command buffer back to its pre-begin() count. Safe on an IDLE batch (no-op). */
+void nvmtl_pm4_batch_abort(nvmtl_pm4_batch *b);
+
+/* How many dwords one appended dispatch will take, including its optional barrier. Never writes. Used to size a
+ * buffer exactly; the batch itself re-checks on every append. */
+uint32_t nvmtl_pm4_batch_dispatch_dwords(const nvmtl_pm4_bda_dispatch *d, int need_barrier, int skip_state);
+
+/* ---- the CP packet-walk gate --------------------------------------------------------------------------------------
+ *
+ * Decodes a whole IB with the CP's own packet rules and refuses anything that is not a well-formed type-3 stream
+ * ending on the proven 0xffff1000 terminator. Stage 1B hung because a mis-patched header decoded as a PKT0 NOP with
+ * a 546-dword count; this walk is the gate that makes that shape impossible to submit.
+ *
+ * It validates, structurally:
+ *   - every packet header is type 3 (a type 0/2 filler is accepted only as the proven NOP padding, never mid-IB);
+ *   - every packet's declared count fits inside the IB;
+ *   - DISPATCH_DIRECT (0x15) carries exactly 4 payload dwords and its initiator has CS_W32_EN when wave32 is asked;
+ *   - EVENT_WRITE (0x46) carries exactly 1 payload dword and, when it is a CS_PARTIAL_FLUSH, that the event type
+ *     and index are the values this file derives;
+ *   - ACQUIRE_MEM (0x58) carries exactly 7 payload dwords;
+ *   - the IB ends on the two-dword 0xffff1000 terminator.
+ *
+ * Returns NVMTL_PM4_OK when the whole stream walks cleanly, or NVMTL_PM4_ERR_STATE when it does not. `*bad_at`
+ * (when non-NULL) receives the dword index the walk refused, or the IB length when the walk ran off the end. */
+nvmtl_pm4_status nvmtl_pm4_validate_ib(const uint32_t *ib, size_t dwords, size_t *bad_at);
 
 /* ---- transport ---------------------------------------------------------------------------------------------------
  *
