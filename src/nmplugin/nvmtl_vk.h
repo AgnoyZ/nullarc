@@ -43,6 +43,13 @@ typedef struct { void *rp; void *pipe; void *layout; int has_depth; uint32_t dfm
     uint32_t fetch_zero;   /* framebuffer fetch is off but the fragment shader reads [[color(n)]]: set 3 holds the dummy image */
     uint32_t stencil_emu;  /* the fragment shader's stencil export was lowered to a per-bit discard (push constant 160) */
     uint32_t skip_draws;   /* NVMTL_SKIP_FS names this fragment shader: its draws are not recorded (hang bisection) */
+    /* Stage 2B native-compute ABI facts, filled once at compute-pipeline creation by nvmtl_native_abi.h. The
+     * dispatch path reads them without re-parsing the module. A pipeline that was never classified has all zeroes,
+     * which classifies as "no argument shape" and routes to radv. */
+    uint32_t native_bda_user_data;   /* leading 64-bit BDA user-data words the push-constant block lowers to */
+    uint32_t native_textures;        /* image/sampler bindings the module declares (any -> radv) */
+    uint32_t native_other_bindings;  /* non-buffer, non-texture bindings (any -> radv) */
+    uint64_t native_isa_gpu_va;      /* where the ISA was placed in the native arena, or 0 until it is */
 } nvk_pipeline;
 void nvmtl_vk_pipeline_destroy(nvk_pipeline *p);
 typedef struct { void *pool; nvk_buffer stage; } nvk_queue;
