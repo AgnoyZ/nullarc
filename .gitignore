@@ -36,6 +36,8 @@ tests/fixtures/*
 !tests/fixtures/metal_capability_api_cases.tsv
 !tests/fixtures/metal_capability_readback.json
 !tests/fixtures/packed_yuv422_support.tsv
+!tests/fixtures/translator/
+!tests/fixtures/translator/*.ll
 !tests/fixtures/ready-strict/
 !tests/fixtures/ready-strict/*.log
 

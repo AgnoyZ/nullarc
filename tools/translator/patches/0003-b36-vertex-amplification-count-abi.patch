@@ -1,0 +1,56 @@
+Item 76 B-36: name the vertex amplification count in the translator C ABI.
+
+SPDX-License-Identifier: LGPL-3.0-or-later
+
+Derived from the shader translator shipped in NullMoth macOS driver 2.4.1
+(translator/translator, GNU LGPL-3.0-or-later; based on the Metal AIR to SPIR-V
+translator by Anees Iqbal (steelbrain), Copyright (C) Anees Iqbal, with NullMoth
+modifications under the same license). Changes by the nullarc contributors are
+released under the same license.
+
+The 2.4.1 core already lowers [[amplification_id]] to BuiltIn ViewIndex (with
+OpCapability MultiView) and [[amplification_count]] to a constant whenever
+TransformOptions::vertex_amplification_count is greater than one, but no C ABI
+entry ever set it, so every translation took the single-view path and
+substituted the constants 0 and 1. This adds a per-thread setter, matching the
+existing raster-sample-count setter, and applies it in the shared option
+wrapper. The plugin keeps supportsVertexAmplificationCount:2 NO until its
+render pass also supplies the multiview viewMask.
+
+Apply from the extracted translator source root (the directory holding
+translator/translator):
+    git apply 0003-b36-vertex-amplification-count-abi.patch
+
+diff --git a/translator/wrapper/src/lib.rs b/translator/wrapper/src/lib.rs
+index 7b313ae..1c88559 100644
+--- a/translator/wrapper/src/lib.rs
++++ b/translator/wrapper/src/lib.rs
+@@ -49,8 +49,28 @@ fn apply_rsc(mut o: metal2vulkan::passes::TransformOptions) -> metal2vulkan::pas
+     o
+ }
+ 
++// The pipeline's vertex amplification count, for Metal's [[amplification_id]] and [[amplification_count]].
++// The 2.4.1 core already lowers [[amplification_id]] to SPIR-V's BuiltIn ViewIndex (with
++// OpCapability MultiView and SPV_KHR_multiview) and [[amplification_count]] to a constant when the
++// count is greater than one, but nothing in the C ABI ever said the count, so every translation took
++// the single-view path and substituted constant 0 and 1. 0 or 1 keeps that single-view translation.
++// This is per-thread state: the plugin calls the setter before translating a pipeline's stages.
++thread_local! { static VAC: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; }
++#[no_mangle]
++pub extern "C" fn nvmtl_translate_set_vertex_amplification_count(n: u32) {
++    VAC.with(|c| c.set(if n <= 32 { n } else { 0 }));
++}
++fn apply_vac(mut o: metal2vulkan::passes::TransformOptions) -> metal2vulkan::passes::TransformOptions {
++    let n = VAC.with(|c| c.get());
++    if n > 1 {
++        o.vertex_amplification_count = n;
++    }
++    o
++}
++
+ fn apply_tg(mut o: metal2vulkan::passes::TransformOptions) -> metal2vulkan::passes::TransformOptions {
+     o = apply_rsc(o);
++    o = apply_vac(o);
+     for (index, length) in threadgroup_lengths() {
+         match o.with_threadgroup_memory_length(index, length) {
+             Ok(next) => o = next,

@@ -1,0 +1,216 @@
+Item 76 B-29: lower a mixed-storage pointer merge when every use is a load.
+
+SPDX-License-Identifier: LGPL-3.0-or-later
+
+Derived from the shader translator shipped in NullMoth macOS driver 2.4.1
+(translator/translator, GNU LGPL-3.0-or-later; based on the Metal AIR to SPIR-V
+translator by Anees Iqbal (steelbrain), Copyright (C) Anees Iqbal, with NullMoth
+modifications under the same license). Changes by the nullarc contributors are
+released under the same license.
+
+Vulkan allows an OpPhi over pointers only in the StorageBuffer, Workgroup and
+PhysicalStorageBuffer storage classes. A Metal addrspace(0) pointer phi may
+merge a Function-storage alloca with a Private-storage pointer, which LLVM
+allows and SPIR-V cannot express. When every use of that phi is a load, this
+change loads from each arm on its own incoming edge and phis the loaded
+values, which is exact; any other use keeps the existing refusal.
+
+Apply from the extracted translator source root (the directory holding
+translator/translator):
+    git apply 0002-b29-mixed-storage-pointer-load-phi.patch
+
+diff --git a/translator/translator/src/native/emitter/body/core_inst.rs b/translator/translator/src/native/emitter/body/core_inst.rs
+index 71e139a..efbce6c 100644
+--- a/translator/translator/src/native/emitter/body/core_inst.rs
++++ b/translator/translator/src/native/emitter/body/core_inst.rs
+@@ -2067,6 +2067,13 @@ impl Emitter {
+         result_ty: LlType,
+         instructions: &mut Vec<Instruction>,
+     ) -> Result<(), String> {
++        // B-29: this load reads through a pointer phi that joined a Function
++        // and a Private pointer. It was already materialized as one load per
++        // incoming edge plus a phi of the loaded values when that phi was
++        // emitted, so the value id exists and no instruction belongs here.
++        if self.materialized_pointer_loads.contains(&name) {
++            return Ok(());
++        }
+         let constant = matches!(load.ptr.ty, LlType::Ptr(2));
+         let saved = std::mem::replace(&mut self.constant_space_load, constant);
+         let b78_hint = b78_air_access_hint(&load.ptr.ty, load.align, &result_ty);
+diff --git a/translator/translator/src/native/emitter/functions.rs b/translator/translator/src/native/emitter/functions.rs
+index ea75a49..a9b70bf 100644
+--- a/translator/translator/src/native/emitter/functions.rs
++++ b/translator/translator/src/native/emitter/functions.rs
+@@ -398,6 +398,9 @@ impl Emitter {
+         self.forward_pointer_select_conditions.clear();
+         self.pointer_storage.clear();
+         self.pointer_pointees.clear();
++        self.pointer_load_uses.clear();
++        self.pointer_nonload_uses.clear();
++        self.materialized_pointer_loads.clear();
+         self.local_alloca_pointees = self
+             .ir
+             .local_alloca_pointees
+@@ -1255,6 +1258,34 @@ impl Emitter {
+             }
+             direct_load_pointers.retain(|name| !other_pointer_uses.contains(name));
+             self.tir_direct_load_pointers = direct_load_pointers;
++            // A pointer phi whose storage classes disagree (an alloca is
++            // Function, a module-scope or generic pointer is Private) cannot
++            // be an OpPhi: Vulkan allows a pointer phi only in the
++            // StorageBuffer, Workgroup or PhysicalStorageBuffer classes. When
++            // every use of such a phi is a load, each load is instead
++            // materialized as a load on every incoming edge plus a phi of the
++            // loaded values, which is exact. Any other use keeps the refusal.
++            let mut pointer_load_uses: HashMap<String, Vec<(String, LlType)>> = HashMap::new();
++            for block in &tir.blocks {
++                for inst in &block.insts {
++                    let (Some(load), Some(result), Some(result_ty)) = (
++                        inst.load().as_deref(),
++                        inst.result.as_ref(),
++                        inst.result_ty.as_ref(),
++                    ) else {
++                        continue;
++                    };
++                    let LlValue::Local(pointer) = &load.ptr.value else {
++                        continue;
++                    };
++                    pointer_load_uses
++                        .entry(pointer.clone())
++                        .or_default()
++                        .push((result.clone(), result_ty.clone()));
++                }
++            }
++            self.pointer_load_uses = pointer_load_uses;
++            self.pointer_nonload_uses = other_pointer_uses;
+             self.byte_view_pointers = tir.byte_view_pointers.clone();
+             self.pointer_phi_values = tir.pointer_phi_results.clone();
+             self.pointer_phi_incoming_values = tir.pointer_phi_incoming.clone();
+diff --git a/translator/translator/src/native/emitter/mod.rs b/translator/translator/src/native/emitter/mod.rs
+index 65023be..4b05b19 100644
+--- a/translator/translator/src/native/emitter/mod.rs
++++ b/translator/translator/src/native/emitter/mod.rs
+@@ -98,6 +98,9 @@ pub(super) struct Emitter {
+     pointer_phi_values: HashSet<String>,
+     pointer_phi_incoming_values: HashSet<String>,
+     tir_phi_incomings: HashMap<String, Vec<(LlValue, String)>>,
++    pointer_load_uses: HashMap<String, Vec<(String, LlType)>>,
++    pointer_nonload_uses: HashSet<String>,
++    materialized_pointer_loads: HashSet<String>,
+     function_param_pointees: HashMap<(String, usize), LlType>,
+     function_param_nonnull: HashSet<(String, usize)>,
+     function_param_nullness: HashSet<(String, usize)>,
+@@ -409,6 +412,9 @@ impl Emitter {
+             pointer_phi_values: HashSet::new(),
+             pointer_phi_incoming_values: HashSet::new(),
+             tir_phi_incomings: HashMap::new(),
++            pointer_load_uses: HashMap::new(),
++            pointer_nonload_uses: HashSet::new(),
++            materialized_pointer_loads: HashSet::new(),
+             function_param_pointees: HashMap::new(),
+             function_param_nonnull: HashSet::new(),
+             function_param_nullness: HashSet::new(),
+diff --git a/translator/translator/src/native/emitter/pointers/phi_compare.rs b/translator/translator/src/native/emitter/pointers/phi_compare.rs
+index 9f1b8b5..95f462c 100644
+--- a/translator/translator/src/native/emitter/pointers/phi_compare.rs
++++ b/translator/translator/src/native/emitter/pointers/phi_compare.rs
+@@ -30,6 +30,9 @@ impl Emitter {
+         if self.emit_unmodeled_pointer_phi(&name, &incoming, &result_ty, instructions)? {
+             return Ok(());
+         }
++        if self.emit_mixed_storage_pointer_loads(&name, &incoming, &result_ty, instructions)? {
++            return Ok(());
++        }
+         let mut pointer_meta = self.pointer_merge_meta(
+             &incoming.iter().map(|(value, _)| value).collect::<Vec<_>>(),
+             &result_ty,
+diff --git a/translator/translator/src/native/emitter/pointers/phi_merge.rs b/translator/translator/src/native/emitter/pointers/phi_merge.rs
+index 505ac3f..45cd11b 100644
+--- a/translator/translator/src/native/emitter/pointers/phi_merge.rs
++++ b/translator/translator/src/native/emitter/pointers/phi_merge.rs
+@@ -277,6 +277,85 @@ impl Emitter {
+         }
+     }
+ 
++    /// B-29: a pointer phi that joins a Function-storage alloca with a
++    /// Private-storage pointer. LLVM keeps both in addrspace(0), but Vulkan
++    /// allows a pointer OpPhi only in the StorageBuffer, Workgroup and
++    /// PhysicalStorageBuffer classes, so the merged pointer has no SPIR-V
++    /// representation. When every use of the phi is a load, the merge is
++    /// instead lowered as one load per incoming edge plus a phi of the loaded
++    /// values: each arm's pointer is loaded where its own object is valid, and
++    /// the value the merge names is exactly the loaded value. Any other use
++    /// (a store, a call, a derived pointer) is left to the existing refusal,
++    /// because redirecting it would change the memory it names.
++    pub(in crate::native::emitter) fn emit_mixed_storage_pointer_loads(
++        &mut self,
++        name: &str,
++        incoming: &[(LlValue, String)],
++        result_ty: &LlType,
++        instructions: &mut Vec<Instruction>,
++    ) -> Result<bool, String> {
++        let LlType::Ptr(addrspace) = result_ty else {
++            return Ok(false);
++        };
++        let mut function_arm = false;
++        let mut private_arm = false;
++        for (value, _) in incoming {
++            let Some(meta) = self.pointer_meta_for_value(value, *addrspace)? else {
++                continue;
++            };
++            match meta.storage {
++                StorageClass::Function => function_arm = true,
++                StorageClass::Private => private_arm = true,
++                _ => {}
++            }
++        }
++        if !(function_arm && private_arm) || self.pointer_nonload_uses.contains(name) {
++            return Ok(false);
++        }
++        let Some(uses) = self.pointer_load_uses.get(name).cloned() else {
++            return Ok(false);
++        };
++        if uses.is_empty() || uses.iter().any(|(_, ty)| matches!(ty, LlType::Ptr(_))) {
++            return Ok(false);
++        }
++        let mut edges: Vec<(&LlValue, &String)> = Vec::new();
++        let mut seen: HashMap<&str, &LlValue> = HashMap::new();
++        for (value, label) in incoming {
++            match seen.get(label.as_str()) {
++                Some(existing) if *existing != value => return Ok(false),
++                Some(_) => continue,
++                None => {
++                    seen.insert(label.as_str(), value);
++                    edges.push((value, label));
++                }
++            }
++        }
++        for (load_result, loaded_ty) in uses {
++            let value_ty = self.resolve_type(&loaded_ty)?;
++            let value_type = self.type_id(&value_ty)?;
++            let value_phi = self.result_id(&load_result, &loaded_ty)?;
++            let mut ops = Vec::new();
++            for (value, label) in &edges {
++                let label_id = self.label_id(label)?;
++                let mut edge_instructions = Vec::new();
++                let pointer = self.value_id_in(value, result_ty, &mut edge_instructions)?;
++                let loaded = self.fresh();
++                edge_instructions.push(Self::inst(
++                    Op::Load,
++                    Some(value_type),
++                    Some(loaded),
++                    vec![Operand::IdRef(pointer)],
++                ));
++                self.record_phi_edge_instructions(label_id, edge_instructions);
++                ops.push(Operand::IdRef(loaded));
++                ops.push(Operand::IdRef(label_id));
++            }
++            instructions.push(Self::inst(Op::Phi, Some(value_type), Some(value_phi), ops));
++            self.materialized_pointer_loads.insert(load_result);
++        }
++        Ok(true)
++    }
++
+     pub(in crate::native::emitter) fn pointer_merge_meta(
+         &self,
+         values: &[&LlValue],
