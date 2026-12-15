@@ -37,6 +37,8 @@ TESTS = $(TEST_BIN_DIR)/test_rdna3_discovery_uma \
         $(TEST_BIN_DIR)/test_phx_dcn_home \
         $(TEST_BIN_DIR)/test_phx_dcn_handoff \
         $(TEST_BIN_DIR)/test_phx_10bit_sdr \
+        $(TEST_BIN_DIR)/test_phx_panel_size \
+        $(TEST_BIN_DIR)/test_phx_drr_refresh \
         $(TEST_BIN_DIR)/test_phx_zc_async \
         $(TEST_BIN_DIR)/test_phx_zc_async_tsan \
         $(TEST_BIN_DIR)/test_phx_dcn_cursor \
@@ -81,6 +83,23 @@ $(TEST_BIN_DIR)/test_phx_10bit_sdr: tests/test_phx_10bit_sdr.cpp \
         src/phxaccel/accel/nvrm-agdc-k5.h src/phxaccel/accel/phx_dcn_zerocopy.h \
         src/phxaccel/accel/phx_dcn_handoff.h | $(TEST_BIN_DIR)
 	$(CXX) $(CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all -Isrc -Isrc/amd $< -o $@
+
+$(TEST_BIN_DIR)/test_phx_panel_size: tests/test_phx_panel_size.cpp \
+        src/phxaccel/accel/phx_panel_size.h src/phxaccel/accel/phx_panel_timing.h | $(TEST_BIN_DIR)
+	$(CXX) $(CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all \
+	        -Isrc/phxaccel/accel $< -o $@
+
+$(TEST_BIN_DIR)/test_phx_drr_refresh: tests/test_phx_drr_refresh.cpp \
+        src/phxaccel/accel/phx_drr_refresh.h src/phxaccel/accel/phx_hidpi_modes.h | $(TEST_BIN_DIR)
+	$(CXX) $(CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all \
+	        -Isrc/phxaccel/accel $< -o $@
+
+.PHONY: test-display
+test-display: $(TEST_BIN_DIR)/test_phx_panel_size $(TEST_BIN_DIR)/test_phx_drr_refresh
+	./$(TEST_BIN_DIR)/test_phx_panel_size
+	./$(TEST_BIN_DIR)/test_phx_drr_refresh
+	python3 -B tests/test_display_override.py
+	python3 -B tests/test_phxfb_display_size_drr_wiring.py
 
 $(TEST_BIN_DIR)/test_phx_zc_async: tests/test_phx_zc_async.cpp src/phxaccel/accel/phx_zc_async.h src/phxaccel/nvrm_vram_abi.h | $(TEST_BIN_DIR)
 	$(CXX) $(CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all -Isrc $< -o $@
@@ -425,6 +444,7 @@ test: $(TESTS) build/phx_surface_accept
 	python3 -B tests/test_bringup_failures.py
 	python3 -B tests/test_phxctl_cli.py
 	python3 -B tests/test_phxctl_mesboot_idle.py
+	python3 -B tests/test_phx_boot_bringup.py
 	python3 -B tests/test_phx_v2_startup.py
 	python3 -B tests/test_v2_startup_stage.py
 	python3 -B tests/test_v2_startup_cutover.py
@@ -433,6 +453,7 @@ test: $(TESTS) build/phx_surface_accept
 	python3 -B tests/test_phxcppc.py
 	python3 -B tests/test_install_safety.py
 	python3 -B tests/test_phxgpu_restore.py
+	python3 -B tests/test_seamless_upgrade.py
 	python3 -B tests/test_accelerator_selection.py
 	python3 -B tests/test_build34_dcn_firmware_observation.py
 	python3 -B tests/test_build34_dcn_firmware_observer_candidate.py
@@ -447,6 +468,8 @@ test: $(TESTS) build/phx_surface_accept
 	python3 -B tests/test_phx_home_snapshot.py
 	python3 -B tests/test_phx_surface_accept.py
 	python3 -B tests/test_phxfb_sysctl_registration.py
+	python3 -B tests/test_display_override.py
+	python3 -B tests/test_phxfb_display_size_drr_wiring.py
 	python3 -B tests/test_build34_vcn_uma_power_trial.py
 	python3 -B tests/test_phx_frameflow.py
 	python3 -B tests/test_a2_preflight_parse.py
@@ -477,6 +500,7 @@ test-installer:
 	@for f in tools/launchd/*.plist; do plutil -lint "$$f" >/dev/null || exit 1; done
 	python3 -B tests/test_nullarc_installer.py -v
 	python3 -B tests/test_installer_v040.py -v
+	python3 -B tests/test_seamless_upgrade.py -v
 	python3 -B tests/test_sip_and_gfxoff_soak.py -v
 
 R3_PREBOOT_PCI_OUT ?= $(TEST_BIN_DIR)/r3-preboot-pci
@@ -1047,7 +1071,8 @@ CORE_UNIT_TESTS := test_os_iface_sim test_bo_table test_uma_pool test_zombie_ret
                    test_surface_share test_surface_ready test_surface_binding test_v2_security \
                    test_vcn_abi test_vcn_ring test_vcn_device test_vcn_bounds test_vcn_stage5a test_vcn_arena \
                    test_vcn_coherent_pt test_v2_vram_telemetry test_v2_gfxoff \
-                   test_item74_uma_bo_stress test_item74_gpuvm_isolation test_item74_hang_recovery
+                   test_item74_uma_bo_stress test_item74_gpuvm_isolation test_item74_hang_recovery \
+                   test_mes11_bootstrap
 CORE_TSAN_TESTS := tsan_bo_churn tsan_uma_churn tsan_sched_vm_churn tsan_fault_churn tsan_pm_gate_churn \
                    tsan_gpuvm_prepare tsan_vcn_churn
 
@@ -1073,7 +1098,7 @@ $(CORE_BIN_DIR)/test_pinned_parity: tests/core/test_pinned_parity.cpp $(CORE_SIM
 	$(CXX) $(CORE_CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all -O1 -g $< $(CORE_SIM) -lpthread -o $@
 
 CORE_TEST_DEPS := $(CORE_SIM) $(wildcard tests/core/*.h) $(wildcard $(CORE_DIR)/*.h) $(wildcard $(CORE_DIR)/mm/*.h) \
-                  $(wildcard $(CORE_DIR)/sched/*.h) $(wildcard $(CORE_DIR)/vcn/*.h) \
+                  $(wildcard $(CORE_DIR)/sched/*.h) $(wildcard $(CORE_DIR)/ip/*.h) $(wildcard $(CORE_DIR)/vcn/*.h) \
                   $(wildcard src/phxbringup/*.h)
 
 # The strict-aliasing regression (live 6CDF4F65): built at -O2 with the compiler's default -fstrict-aliasing and

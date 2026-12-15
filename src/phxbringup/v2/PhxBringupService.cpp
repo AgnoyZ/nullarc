@@ -1288,6 +1288,147 @@ IOReturn PhxBringup::claimAccel() {
 
 void PhxBringup::noteWaitTimeout(uint64_t seq, int32_t pid) { sched_.noteWaitTimeout(seq, pid); }
 
+// ---- selector 128: the in-kernel one-shot boot bring-up (Item #77, B-35 / KI-05) ------------------------------------
+//
+// The hardware sequence lives in core/ip/mes11_bootstrap.cpp (pure, unit-tested under ASan+UBSan). This section owns
+// only what core cannot: the BAR apertures behind the BootIo seam, the adopt-into-Scheduler step and the startup
+// bits. It is the in-kernel replacement for tools/phxctl/mesboot + full.sh, which could only run through the
+// root-only DEBUG selectors and therefore kept phxdebug=1 in boot-args for the life of every boot.
+//
+// No caller-supplied address, offset, opcode or payload reaches the hardware: `flags` is a bounded word (0 or the
+// audited SDMA opt-in), and the layout comes from the live framebuffer registers, checked by
+// MesBootstrap::geometryValid before the first write.
+
+uint32_t PhxBringup::BootHw::rd(uint32_t reg) { return d && d->os_ ? phx_os_mmio_read(d->os_, reg) : 0; }
+void PhxBringup::BootHw::wr(uint32_t reg, uint32_t value) {
+    if (d && d->os_) phx_os_mmio_write(d->os_, reg, value);
+}
+
+uint32_t PhxBringup::BootHw::vramRd(uint64_t byteOff) {
+    if (!d || !d->aperture_.fb || (byteOff & 3) || byteOff + 4 > d->aperture_.fbBytes) return 0xFFFFFFFFu;
+    return *reinterpret_cast<volatile uint32_t *>(d->aperture_.fb + byteOff);
+}
+
+void PhxBringup::BootHw::vramWr(uint64_t byteOff, uint32_t value) {
+    if (!d || !d->aperture_.fb || (byteOff & 3) || byteOff + 4 > d->aperture_.fbBytes) return;
+    *reinterpret_cast<volatile uint32_t *>(d->aperture_.fb + byteOff) = value;
+    __asm__ __volatile__("sfence" ::: "memory");
+}
+
+void PhxBringup::BootHw::doorbell(uint64_t byteOff, uint64_t value) {
+    if (!d || !d->aperture_.doorbell || (byteOff & 7) || byteOff + 8 > d->aperture_.doorbellBytes) return;
+    *reinterpret_cast<volatile uint64_t *>(d->aperture_.doorbell + byteOff) = value;
+}
+
+void PhxBringup::BootHw::delayUs(uint32_t us) { if (d && d->os_) phx_os_delay_us(d->os_, us); }
+void PhxBringup::BootHw::sleepUs(uint32_t us) { if (d && d->os_) phx_os_sleep_us(d->os_, us); }
+
+IOReturn PhxBringup::bootBringup(uint32_t op, uint32_t flags, uint64_t out[8]) {
+    for (uint32_t i = 0; i < 8; i++) out[i] = 0;
+    if (!os_ || !fbAper_ || !doorbellMap_) return kIOReturnNotReady;
+    if (!bootHwBound_) { bootHw_.d = this; bootHwBound_ = true; }
+
+    phx::ip::BootGeometry live{};
+    live.mcBase = fbMcBase_;
+    live.fbPhys = fbPhys_;
+    live.fbBytes = fbSize_;
+    live.apertureBytes = fbAperLen_;
+    const phx::ip::BootGeometry geom = phx::ip::MesBootstrap::derive(live);
+    const bool geomOk = phx::ip::MesBootstrap::geometryValid(geom);
+
+    // The status words shared by op 1's reply and op 3.
+    auto fill = [&](void) {
+        out[0] = __atomic_load_n(&bootState_, __ATOMIC_ACQUIRE);
+        out[1] = static_cast<uint64_t>(mesBoot_.phase());
+        out[2] = mesBoot_.writes();
+        out[3] = mesBoot_.vramWrites();
+        out[4] = mesBoot_.doorbells();
+        out[5] = __atomic_load_n(&startupFlags_, __ATOMIC_ACQUIRE);
+        out[6] = mesBoot_.mesFence();
+        out[7] = geomOk ? 1u : 0u;
+    };
+
+    if (op == PHXN_BOOT_OP_LAYOUT) {
+        out[0] = geom.mcBase; out[1] = geom.fbPhys; out[2] = geom.fbBytes; out[3] = geom.apertureBytes;
+        out[4] = geom.tablePhysical; out[5] = geom.defaultPhysical; out[6] = geom.tmrPhysical;
+        out[7] = geomOk ? 1u : 0u;
+        return geomOk ? kIOReturnSuccess : kIOReturnUnsupported;
+    }
+    if (op == PHXN_BOOT_OP_STATUS) { fill(); return kIOReturnSuccess; }
+    if (op == PHXN_BOOT_OP_CLAIM) return claimAccel();
+    if (op != PHXN_BOOT_OP_BOOTSTRAP) return kIOReturnBadArgument;
+
+    // A geometry that is not the proven layout is refused BEFORE the run is counted: nothing was written and a
+    // corrected boot can still try once.
+    if (!geomOk) return kIOReturnUnsupported;
+    if (flags & ~static_cast<uint32_t>(PHXN_BOOT_F_KNOWN)) return kIOReturnBadArgument;
+    if (!powerAwake()) return kIOReturnNotReady;
+    // One-shot, and the latch is taken here rather than in core so two clients cannot race into the sequence.
+    if (!OSCompareAndSwap(0, 1, &bootState_)) {
+        return __atomic_load_n(&bootState_, __ATOMIC_ACQUIRE) == 1 ? kIOReturnBusy : kIOReturnExclusiveAccess;
+    }
+    publishBootState();
+
+    IOReturn result = kIOReturnSuccess;
+    bool adopted[2] = {false, false};
+    {
+        GfxoffGuard gfx(this);
+        if (!gfx.ok) {
+            result = kIOReturnBusy;
+        } else {
+            // The IP DAG first (PSP TOS, SMU): the live first adoptQueue ran hwInitAll before mesboot touched a
+            // ring, and the MES needs the PSP's bring-up to have run.
+            lazyBringup();
+            const phx::Status i = mesBoot_.init(&bootHw_, geom);
+            const phx::Status b = (i == phx::Status::Ok) ? mesBoot_.bootstrap(flags, true) : i;
+            if (b != phx::Status::Ok) {
+                result = statusToIor(b);
+            } else {
+                const phx::ip::BootQueue qc = mesBoot_.computeQueue();
+                const phx::ip::BootQueue qg = mesBoot_.gfxQueue();
+                const phx::Status r0 = sched_.adopt(0, qc.ringOff, qc.ringDw, qc.wbOff, qc.dbByte, qc.wptr,
+                                                   qc.fenceOff);
+                const phx::Status r1 = sched_.adopt(1, qg.ringOff, qg.ringDw, qg.wbOff, qg.dbByte, qg.wptr,
+                                                   qg.fenceOff);
+                adopted[0] = r0 == phx::Status::Ok;
+                adopted[1] = r1 == phx::Status::Ok;
+                if (r0 != phx::Status::Ok) result = statusToIor(r0);
+                else if (r1 != phx::Status::Ok) result = statusToIor(r1);
+            }
+        }
+    }
+    // The startup bits and the publish happen outside the GFXOFF hold, exactly like adoptQueue's own path.
+    if (adopted[0]) {
+        phx_os_iokit_set_ring(os_, reinterpret_cast<volatile uint32_t *>(aperture_.fb + mesBoot_.computeQueue().ringOff));
+        __atomic_or_fetch(&startupFlags_, kStartupComputeQueue, __ATOMIC_ACQ_REL);
+    }
+    if (adopted[1]) {
+        phx_os_iokit_set_ring(os_, reinterpret_cast<volatile uint32_t *>(aperture_.fb + mesBoot_.gfxQueue().ringOff));
+        __atomic_or_fetch(&startupFlags_, kStartupGfxQueue, __ATOMIC_ACQ_REL);
+    }
+    if (adopted[0] || adopted[1]) publishStartup();
+
+    __atomic_store_n(&bootState_, result == kIOReturnSuccess ? 2u : 3u, __ATOMIC_RELEASE);
+    publishBootState();
+    if (result == kIOReturnSuccess) {
+        IOLog("PhxBringup: v2 boot bring-up complete: %u reg writes, %u VRAM writes, %u doorbells, MES fence %u\n",
+              mesBoot_.writes(), mesBoot_.vramWrites(), mesBoot_.doorbells(), mesBoot_.mesFence());
+    } else {
+        IOLog("PhxBringup: v2 boot bring-up failed at phase %u (0x%x); latched, no second attempt this boot\n",
+              static_cast<unsigned>(mesBoot_.phase()), static_cast<unsigned>(result));
+    }
+    fill();
+    return result;
+}
+
+void PhxBringup::publishBootState() {
+    if (!stateLock_) return;
+    phx_os_mutex_lock(stateLock_);
+    setProperty("phx-boot-state", static_cast<unsigned long long>(__atomic_load_n(&bootState_, __ATOMIC_ACQUIRE)), 32);
+    phx_os_mutex_unlock(stateLock_);
+}
+
+
 bool PhxBringup::faultSnapshot(phx::sched::Fault *out) { return sched_.faultSnapshot(out); }
 
 void PhxBringup::schedKillWaves(uint32_t vmid, bool all) {

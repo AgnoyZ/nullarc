@@ -290,6 +290,7 @@ def collect_audit(root: str, runner: model.Runner) -> dict[str, Any]:
     launch = model.rooted(root, model.LAUNCHDAEMONS)
     present = []
     legacy_present = []
+    guards_present = []
     unmanaged = []
     try:
         names = sorted(n for n in os.listdir(launch) if n.endswith(".plist"))
@@ -298,6 +299,8 @@ def collect_audit(root: str, runner: model.Runner) -> dict[str, Any]:
     for name in names:
         if name in model.NULLARC_DAEMONS:
             present.append(name)
+        elif name in model.GUARD_DAEMONS:
+            guards_present.append(name)
         elif name in model.LEGACY_DAEMONS:
             legacy_present.append(name)
         elif name.startswith("local.nullarc.") or name == "local.phxboot.plist":
@@ -313,9 +316,14 @@ def collect_audit(root: str, runner: model.Runner) -> dict[str, Any]:
     assets = {}
     for name in model.NULLARC_DAEMON_ASSETS:
         assets[name] = os.path.exists(os.path.join(support, name))
+    guard_scripts = {}
+    for name in model.GUARD_SCRIPTS:
+        guard_scripts[name] = os.path.exists(os.path.join(support, name))
     data["daemons"] = {"managed_present": present, "legacy_present": legacy_present,
+                       "guard_present": guards_present,
                        "unmanaged_nullarc": unmanaged, "support_dir": support,
-                       "support_scripts": scripts, "support_assets": assets}
+                       "support_scripts": scripts, "support_assets": assets,
+                       "guard_scripts": guard_scripts}
 
     # -- kill switches -----------------------------------------------------
     for path in model.KILL_SWITCHES:
