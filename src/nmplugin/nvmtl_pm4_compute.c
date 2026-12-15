@@ -318,6 +318,13 @@ nvmtl_pm4_status nvmtl_pm4_emit_dispatch(nvmtl_pm4_cmd *c,
  * miscount is a build failure here rather than a GPU hang on the live display. */
 #define NVMTL_VC_STATIC_ASSERT(cond, name) typedef char nvmtl_vc_assert_##name[(cond) ? 1 : -1]
 
+/* Stage 2C: the three GFX11 descriptor constants must compose exactly the hardware-proven V#. A field shift that
+ * drifts is a build failure here rather than a GPU fault on the ring that drives the panel. */
+NVMTL_VC_STATIC_ASSERT((NVMTL_GFX11_DST_SEL_XYZW |
+                        (NVMTL_GFX11_FORMAT_32_UINT << 12) |
+                        (NVMTL_GFX11_OOB_SELECT << 28)) == NVMTL_GFX11_WORD3_UINT_BUF,
+                       gfx11_word3_composes_the_proven_vsharp);
+
 /* The three fields sit exactly where the proven packet puts them, bracketed by their headers and register indices. */
 NVMTL_VC_STATIC_ASSERT(NVMTL_VC_PGM_HEADER   < NVMTL_VC_PGM_REG      &&
                        NVMTL_VC_PGM_REG      < NVMTL_VC_PGM_LO_VALUE &&
@@ -435,6 +442,127 @@ void nvmtl_pm4_buffer_descriptor(uint64_t gpu_va, uint32_t num_records, uint32_t
     out[3] = 0;   /* format/type: the compiler's descriptor builder fills this */
 }
 
+/* ---- Stage 2C: the GFX11 SQ_BUF_RSRC_WORD0..3 storage-buffer descriptor -------------------------------------------
+ *
+ * See nvmtl_pm4_compute.h for the three independent sources every field is pinned against. The builder below
+ * emits, for a 4-byte-element uint storage buffer, exactly the four dwords the hardware-proven clear carries:
+ *
+ *   word0 = BASE_LO                     (bits 31..0  of the GPU address)
+ *   word1 = BASE_HI | STRIDE << 16      (bits 47..32 of the address, then the element stride)
+ *   word2 = NUM_RECORDS                 (the length in elements)
+ *   word3 = DST_SEL | FORMAT | OOB_SEL  (0x1003DFAC for 32_UINT with the identity swizzle and OOB_RAW)
+ *
+ * STRIDE is in BYTES in word1 bits 16..29, which is what the proven V# carries (0x100000 = stride 16 for the
+ * clear's 16-byte records) and what `_ac_build_attr_ring_descriptor`'s `shll $0x10, %r15d; andl $0x3fff0000`
+ * writes. NUM_RECORDS is the length in ELEMENTS, not bytes, which is what makes OOB_RAW clamp correctly. */
+nvmtl_pm4_status nvmtl_pm4_write_gfx11_buf_desc(const nvmtl_pm4_buf_desc *b, uint32_t out[4])
+{
+    if (!b || !out) return NVMTL_PM4_ERR_ARG;
+    if (!b->gpu_va) return NVMTL_PM4_ERR_ARG;
+    if (!b->size_bytes) return NVMTL_PM4_ERR_ARG;
+
+    /* The descriptor carries a 48-bit GPUVM address: BASE_LO is bits 31..0 and BASE_HI is bits 47..32. A
+     * high-canonical address (0xFFFF8000_xxxxxxxx, which is what a 32-bit descriptor pointer produces and what
+     * the kernel's high window hands out) has bits 63..48 set, and the GPU's walker does not see them: it uses
+     * VA[47:12]. The kernel masks exactly the same way (PhxNativeClient.cpp: `va_address & phx::vm::kVaMask`), so
+     * masking here reproduces what the hardware will actually translate rather than refusing an address the rest
+     * of the stack accepts. */
+    const uint64_t va = b->gpu_va & NVMTL_PM4_VA_MASK;
+    if (!va) return NVMTL_PM4_ERR_ARG;
+
+    const uint32_t stride = b->stride_bytes ? b->stride_bytes : 4u;
+    if (stride > NVMTL_VS_STRIDE_MASK) return NVMTL_PM4_ERR_ARG;
+    if (stride & 3u) return NVMTL_PM4_ERR_ARG;   /* this builder describes 32-bit elements only */
+
+    const uint64_t elements = b->size_bytes / 4u;
+    if (!elements) return NVMTL_PM4_ERR_ARG;
+    if (elements > NVMTL_VS_NUM_RECORDS_LIMIT) return NVMTL_PM4_ERR_ARG;
+
+    out[0] = (uint32_t)(va & 0xFFFFFFFFu);
+    out[1] = (uint32_t)((va >> 32) & 0x0000FFFFu) |
+             (((stride & NVMTL_VS_STRIDE_MASK) << NVMTL_VS_STRIDE_SHIFT));
+    out[2] = (uint32_t)elements;
+    out[3] = NVMTL_GFX11_WORD3_UINT_BUF;
+    return NVMTL_PM4_OK;
+}
+
+/* ---- Stage 2C: the Set-0 descriptor table ------------------------------------------------------------------------ */
+
+uint32_t nvmtl_pm4_set0_table_bytes(uint32_t n_bindings)
+{
+    if (n_bindings > NVMTL_PM4_SET0_MAX_BINDINGS) return 0;
+    const uint32_t raw = n_bindings * NVMTL_PM4_SET0_DESC_BYTES;
+    return (raw + NVMTL_PM4_SET0_TABLE_ALIGN - 1u) & ~(NVMTL_PM4_SET0_TABLE_ALIGN - 1u);
+}
+
+nvmtl_pm4_status nvmtl_pm4_write_set0_table(const nvmtl_pm4_set0_table *t, void *storage,
+                                            size_t capacity_bytes)
+{
+    if (!t || !storage) return NVMTL_PM4_ERR_ARG;
+    if (t->n_bindings == 0 || t->n_bindings > NVMTL_PM4_SET0_MAX_BINDINGS) return NVMTL_PM4_ERR_ARG;
+
+    /* A 32-bit set pointer can only name the high window; a 64-bit one may live anywhere in the arena. Checking
+     * this here means a table the shader cannot address is refused before a byte is written. */
+    if (t->ptr_sgprs == 1u) {
+        if ((uint32_t)(t->table_va >> 32) != NVMTL_PM4_DESC_PTR_HIGH) return NVMTL_PM4_ERR_ARG;
+    } else if (t->ptr_sgprs == 2u) {
+        if (!t->table_va) return NVMTL_PM4_ERR_ARG;
+    } else {
+        return NVMTL_PM4_ERR_ARG;
+    }
+    if (t->table_va & (NVMTL_PM4_SET0_TABLE_ALIGN - 1u)) return NVMTL_PM4_ERR_ARG;
+
+    const uint32_t need = nvmtl_pm4_set0_table_bytes(t->n_bindings);
+    if (!need || capacity_bytes < need) return NVMTL_PM4_ERR_OVERFLOW;
+
+    /* Build every descriptor into a local first, so a refused binding leaves the caller's storage untouched. */
+    uint32_t desc[NVMTL_PM4_SET0_MAX_BINDINGS][4];
+    memset(desc, 0, sizeof desc);
+    for (uint32_t i = 0; i < t->n_bindings; i++) {
+        const nvmtl_pm4_set0_binding *b = &t->binding[i];
+        if (!b->size_bytes) continue;   /* an unbound slot stays zero */
+        if (!b->gpu_va) return NVMTL_PM4_ERR_ARG;
+        const nvmtl_pm4_buf_desc d = { b->gpu_va, b->size_bytes, b->stride_bytes ? b->stride_bytes : 4u };
+        const nvmtl_pm4_status st = nvmtl_pm4_write_gfx11_buf_desc(&d, desc[i]);
+        if (st != NVMTL_PM4_OK) return st;
+    }
+
+    /* Commit: the descriptors, then zero padding out to the aligned size. */
+    memset(storage, 0, need);
+    for (uint32_t i = 0; i < t->n_bindings; i++)
+        memcpy((uint8_t *)storage + (size_t)i * NVMTL_PM4_SET0_DESC_BYTES, desc[i], NVMTL_PM4_SET0_DESC_BYTES);
+    return NVMTL_PM4_OK;
+}
+
+uint32_t nvmtl_pm4_build_set0_user_data(uint64_t table_va, uint32_t ptr_sgprs, uint32_t set0_user_sgpr,
+                                        int has_scalar, uint32_t scalar,
+                                        uint32_t out[NVMTL_PM4_MAX_USER_DATA])
+{
+    if (!out) return 0;
+    if (!table_va) return 0;
+    if (ptr_sgprs != 1u && ptr_sgprs != 2u) return 0;
+    const uint32_t need = ptr_sgprs + (has_scalar ? 1u : 0u);
+    if (need > NVMTL_PM4_MAX_USER_DATA) return 0;
+    /* The compiler assigns the set's SGPR index; the words before it are whatever else the block lowered to. This
+     * builder writes only the set pointer (and the trailing scalar), which is the shape the Stage 2C kernels have.
+     * A module whose set sits at a non-zero index needs those preceding words supplied by its caller, so refuse
+     * rather than emit a hole. */
+    if (set0_user_sgpr != 0u) return 0;
+
+    if (ptr_sgprs == 1u) {
+        /* 32-bit pointer mode: only the LOW half travels in user data. The shader rebuilds 0xFFFF8000 itself, so a
+         * table outside that window would be silently mis-addressed; refuse it here as well as in the table writer. */
+        if ((uint32_t)(table_va >> 32) != NVMTL_PM4_DESC_PTR_HIGH) return 0;
+        out[0] = (uint32_t)(table_va & 0xFFFFFFFFu);
+    } else {
+        out[0] = (uint32_t)(table_va & 0xFFFFFFFFu);
+        out[1] = (uint32_t)(table_va >> 32);
+    }
+    if (has_scalar) out[ptr_sgprs] = scalar;
+    return need;
+}
+
+
 /* ---- Stage 1C: general multi-buffer Wave32 compute dispatch ------------------------------------------------------
  *
  * The preamble is the hardware-proven one, byte for byte, from nvmtl_pm4_verified_clear_reference[0..35]:
@@ -521,6 +649,113 @@ nvmtl_pm4_status nvmtl_pm4_stage1c_validate(const nvmtl_pm4_stage1c_dispatch *d)
 
     return NVMTL_PM4_OK;
 }
+
+/* ---- Stage 2C: the Set-0 dispatch ---------------------------------------------------------------------------------
+ *
+ * The Set-0 dispatch is the Stage 1C dispatch with a different user-data source, so this file implements it by
+ * BUILDING the Stage 1C dispatch's user_data from the descriptor table and then handing the whole thing to the
+ * Stage 1C validator and emitter. That is deliberate: it means the preamble, the RSRC words, the workgroup shape,
+ * DISPATCH_DIRECT and the tail are literally the same code the 780M has already retired, and there is no second
+ * emitter that could drift.
+ *
+ * The user data is the ONE place the two shapes differ, and it differs in a way that is easy to get wrong:
+ *
+ *   shape (A) push-constant BDA   USER_DATA_0..5 = three 64-bit addresses, USER_DATA_6 = count   (7 words)
+ *   shape (B) Set-0 descriptors   USER_DATA_0    = the descriptor table's low 32 bits,
+ *                                 USER_DATA_1    = count                                       (2 words)
+ *
+ * Shape (B)'s set pointer is 32 bits because RADV passes it in 32 bits and the shader rebuilds the high half; see
+ * nvmtl_pm4_compute.h's NVMTL_PM4_DESC_PTR_HIGH and nvmtl_native_vmid.h. A kernel whose set pointer is a full
+ * 64-bit GPUVA gets two words for it instead, and the caller says which by setting table.ptr_sgprs. */
+
+nvmtl_pm4_status nvmtl_pm4_set0_validate(const nvmtl_pm4_set0_dispatch *d)
+{
+    if (!d) return NVMTL_PM4_ERR_ARG;
+
+    /* The table's own shape first: a table the shader cannot address is a fault, not a slow path. */
+    const nvmtl_pm4_set0_table *t = &d->table;
+    if (t->n_bindings == 0 || t->n_bindings > NVMTL_PM4_SET0_MAX_BINDINGS) return NVMTL_PM4_ERR_ARG;
+    if (t->ptr_sgprs != 1u && t->ptr_sgprs != 2u) return NVMTL_PM4_ERR_ARG;
+    if (!t->table_va) return NVMTL_PM4_ERR_ARG;
+    if (t->table_va & (NVMTL_PM4_SET0_TABLE_ALIGN - 1u)) return NVMTL_PM4_ERR_ARG;
+    if (t->ptr_sgprs == 1u && (uint32_t)(t->table_va >> 32) != NVMTL_PM4_DESC_PTR_HIGH) return NVMTL_PM4_ERR_ARG;
+
+    /* Every bound slot must be encodable. An unbound slot (size 0) is legal and is written as zeros. */
+    for (uint32_t i = 0; i < t->n_bindings; i++) {
+        const nvmtl_pm4_set0_binding *b = &t->binding[i];
+        if (!b->size_bytes) continue;
+        const nvmtl_pm4_buf_desc bd = { b->gpu_va, b->size_bytes, b->stride_bytes ? b->stride_bytes : 4u };
+        uint32_t probe[4];
+        const nvmtl_pm4_status st = nvmtl_pm4_write_gfx11_buf_desc(&bd, probe);
+        if (st != NVMTL_PM4_OK) return st;
+    }
+
+    /* Now the dispatch itself. Build the user data the emitter will use, then let the Stage 1C validator judge the
+     * whole dispatch -- including the RSRC2 USER_SGPR agreement, which is what catches a set pointer built in the
+     * wrong width. */
+    nvmtl_pm4_stage1c_dispatch probe = d->d;
+    const uint32_t n = nvmtl_pm4_build_set0_user_data(t->table_va, t->ptr_sgprs, 0,
+                                                      t->has_scalar, t->scalar, probe.user_data);
+    if (!n) return NVMTL_PM4_ERR_USER_SGPR;
+    probe.n_user_data = n;
+    return nvmtl_pm4_stage1c_validate(&probe);
+}
+
+uint32_t nvmtl_pm4_set0_dwords(const nvmtl_pm4_set0_dispatch *d)
+{
+    if (!d) return 0;
+    nvmtl_pm4_stage1c_dispatch probe = d->d;
+    const uint32_t n = nvmtl_pm4_build_set0_user_data(d->table.table_va, d->table.ptr_sgprs, 0,
+                                                      d->table.has_scalar, d->table.scalar, probe.user_data);
+    if (!n) return 0;
+    probe.n_user_data = n;
+    return nvmtl_pm4_stage1c_dwords(&probe);
+}
+
+/* Fill `out` with the Stage 1C dispatch the Set-0 description denotes: the caller's fields plus the rebuilt user
+ * data. Returns NVMTL_PM4_OK or the refusal that stopped the rebuild. */
+static nvmtl_pm4_status set0_to_stage1c(const nvmtl_pm4_set0_dispatch *d, nvmtl_pm4_stage1c_dispatch *out)
+{
+    if (!d || !out) return NVMTL_PM4_ERR_ARG;
+    *out = d->d;
+    const uint32_t n = nvmtl_pm4_build_set0_user_data(d->table.table_va, d->table.ptr_sgprs, 0,
+                                                      d->table.has_scalar, d->table.scalar, out->user_data);
+    if (!n) return NVMTL_PM4_ERR_USER_SGPR;
+    out->n_user_data = n;
+    return NVMTL_PM4_OK;
+}
+
+nvmtl_pm4_status nvmtl_pm4_emit_compute_dispatch_set0(nvmtl_pm4_cmd *c, const nvmtl_pm4_set0_dispatch *d)
+{
+    if (!c) return NVMTL_PM4_ERR_ARG;
+    nvmtl_pm4_status st = nvmtl_pm4_set0_validate(d);
+    if (st != NVMTL_PM4_OK) return st;
+
+    nvmtl_pm4_stage1c_dispatch s1c;
+    st = set0_to_stage1c(d, &s1c);
+    if (st != NVMTL_PM4_OK) return st;
+    return nvmtl_pm4_emit_compute_dispatch_bda(c, &s1c);
+}
+
+nvmtl_pm4_status nvmtl_pm4_batch_append_dispatch_set0(nvmtl_pm4_batch *b, const nvmtl_pm4_set0_dispatch *d,
+                                                      int need_barrier, int same_pipeline)
+{
+    if (!b || !d) return NVMTL_PM4_ERR_ARG;
+    nvmtl_pm4_status st = nvmtl_pm4_set0_validate(d);
+    if (st != NVMTL_PM4_OK) return st;
+
+    nvmtl_pm4_stage1c_dispatch s1c;
+    st = set0_to_stage1c(d, &s1c);
+    if (st != NVMTL_PM4_OK) return st;
+
+    nvmtl_pm4_bda_dispatch bd;
+    memset(&bd, 0, sizeof bd);
+    bd.d = s1c;
+    bd.need_barrier = need_barrier;
+    bd.same_pipeline = same_pipeline;
+    return nvmtl_pm4_batch_append_dispatch_bda(b, &bd, need_barrier);
+}
+
 
 uint32_t nvmtl_pm4_stage1c_dwords(const nvmtl_pm4_stage1c_dispatch *d)
 {

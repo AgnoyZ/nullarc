@@ -45,13 +45,18 @@ extern "C" {
 #endif
 
 /* One VMID B allocation as the arena handed it out. `host` is the CPU mapping the transport returned; it is
- * where the staging copy lands, so a caller never needs a second mapping to fill or drain the BO. */
+ * where the staging copy lands, so a caller never needs a second mapping to fill or drain the BO.
+ *
+ * `owned` says whether the RUNTIME allocated this BO. The runtime frees only what it allocated: a zero-copy buffer
+ * (Stage 2C) is a VMID B allocation the caller made through the native transport, so freeing it here would be a
+ * double free when the caller releases it. */
 typedef struct {
     uint32_t handle;
     uint64_t gpu_va;
     uint64_t size;
     void    *host;
     int      live;
+    int      owned;
 } nvmtl_native_bo;
 
 /* A set of VMID A addresses the native path must never see. Small and fixed: the driver registers the handful
@@ -99,12 +104,47 @@ static inline int nvmtl_native_poison_hits(const nvmtl_native_poison *p, uint64_
 
 #define NVMTL_NATIVE_ARENA_MAX 32
 
+/* Stage 2C: the descriptor-set high window.
+ *
+ * RADV passes a DescriptorSet pointer in ONE user SGPR and the shader rebuilds the high half itself. The proof
+ * is in the compiler's own output for vecadd_set0_u32 (tools/radv_isa_extract.py decodes both halves):
+ *
+ *   radv_userdata_locations.descriptor_sets[0] = { sgpr_idx 0, num_sgprs 1 }   -- ONE 32-bit word
+ *   ISA dword 5 = 0xB0018000 = s_movk_i32 s1, 0x8000                          -- s1 = 0xFFFF8000
+ *   ACO IR:      p_create_vector %21:s[0], 0xffff8000                         -- {lo = user_data_0, hi = 0xFFFF8000}
+ *   s_load_dwordx8 s[8-15], s[0-1], 0      -- binding 0 (offset 0) and binding 1 (offset 16)
+ *   s_load_dwordx4 s[0-3],  s[0-1], 32     -- binding 2 (offset 32)
+ *
+ * So the address the shader reads is 0xFFFF8000_<user_data_0>, and a descriptor for binding N sits at N*16 in
+ * that table. The kernel's page tables are 48-bit (phx::vm::kVaMask), and gmc_v11's walker uses VA[47:12], so
+ * 0xFFFF8000_xxxxxxxx resolves through the PTE at 0x8000_xxxxxxxx -- which is exactly what doGemVa stores after
+ * `va_address & kVaMask`. Mapping the descriptor-table BO at 0xFFFF8000_xxxxxxxx therefore serves the shader
+ * with no translation step anywhere in between.
+ *
+ * A shader whose set-0 pointer is a full 64-bit GPUVA (num_sgprs == 2, no s_movk_i32) needs none of this; its
+ * table may live anywhere in the arena. The encoder checks which mode the shader declared and enforces the
+ * matching rule, so a 32-bit shader can never be handed a table outside the high window. */
+#define NVMTL_NATIVE_DESC_PTR_HIGH   0xFFFF8000u          /* the high half the ISA materialises */
+#define NVMTL_NATIVE_HIGH_BASE       0xFFFF800000000000ull
+#define NVMTL_NATIVE_HIGH_LAST       0xFFFFFFFFFFFFFFFFull
+
+/* Does `va` have the high half a 32-bit descriptor pointer can name? */
+static inline int nvmtl_native_va_in_desc_window(uint64_t va)
+{
+    return va && ((uint32_t)(va >> 32) == NVMTL_NATIVE_DESC_PTR_HIGH);
+}
+
 typedef struct {
     nvmtl_native_bo bo[NVMTL_NATIVE_ARENA_MAX];
     uint32_t       n;
-    uint64_t       va_low;    /* the range the kernel reported (PHXN_SEL_QUERYINFO), inclusive */
+    uint64_t       va_low;    /* the low range the kernel reported (PHXN_SEL_QUERYINFO), inclusive */
     uint64_t       va_high;
     int            have_range;
+    /* Stage 2C: the kernel's SECOND reported window, where a 32-bit descriptor table must be mapped. A BO in
+     * either window is a legal VMID B allocation; a BO in neither is refused at allocation, never at submit. */
+    uint64_t       high_low;
+    uint64_t       high_high;
+    int            have_high;
 } nvmtl_native_arena;
 
 static inline void nvmtl_native_arena_init(nvmtl_native_arena *a, uint64_t va_low, uint64_t va_high)
@@ -116,21 +156,48 @@ static inline void nvmtl_native_arena_init(nvmtl_native_arena *a, uint64_t va_lo
     a->have_range = va_low && va_high && va_high >= va_low;
 }
 
+/* Report the kernel's high window (PHXN_SEL_QUERYINFO va_high_first..va_high_last). Until this is called the
+ * arena refuses every high address, which is the safe default: a Set-0 32-bit kernel then falls back to radv. */
+static inline void nvmtl_native_arena_set_high(nvmtl_native_arena *a, uint64_t high_low, uint64_t high_high)
+{
+    if (!a) return;
+    a->high_low = high_low;
+    a->high_high = high_high;
+    a->have_high = high_low && high_high && high_high >= high_low;
+}
+
+/* Is `va..va+size-1` inside one of the reported windows? */
+static inline int nvmtl_native_arena_range_ok(const nvmtl_native_arena *a, uint64_t va, uint64_t size)
+{
+    if (!a || !va || !size) return 0;
+    if (a->have_range && va >= a->va_low && va + size - 1 <= a->va_high) return 1;
+    if (a->have_high && va >= a->high_low && va + size - 1 <= a->high_high) return 1;
+    return !a->have_range && !a->have_high;   /* no range reported: accept what the transport handed back */
+}
+
 /* Record an allocation. Refuses one outside the kernel-reported range, so a mis-mapped BO is caught at
- * allocation rather than at submit. Returns 1 on success. */
-static inline int nvmtl_native_arena_add(nvmtl_native_arena *a, uint32_t handle, uint64_t gpu_va,
-                                         uint64_t size, void *host)
+ * allocation rather than at submit. `owned` is 1 when the runtime allocated the BO (and must free it) and 0 for a
+ * caller-owned zero-copy buffer. Returns 1 on success. */
+static inline int nvmtl_native_arena_add_owned(nvmtl_native_arena *a, uint32_t handle, uint64_t gpu_va,
+                                               uint64_t size, void *host, int owned)
 {
     if (!a || !handle || !gpu_va || !size) return 0;
     if (a->n >= NVMTL_NATIVE_ARENA_MAX) return 0;
-    if (a->have_range && (gpu_va < a->va_low || gpu_va + size - 1 > a->va_high)) return 0;
+    if (!nvmtl_native_arena_range_ok(a, gpu_va, size)) return 0;
     nvmtl_native_bo *b = &a->bo[a->n++];
     b->handle = handle;
     b->gpu_va = gpu_va;
     b->size = size;
     b->host = host;
     b->live = 1;
+    b->owned = owned ? 1 : 0;
     return 1;
+}
+
+static inline int nvmtl_native_arena_add(nvmtl_native_arena *a, uint32_t handle, uint64_t gpu_va,
+                                         uint64_t size, void *host)
+{
+    return nvmtl_native_arena_add_owned(a, handle, gpu_va, size, host, 1);
 }
 
 static inline nvmtl_native_bo *nvmtl_native_arena_find(nvmtl_native_arena *a, uint32_t handle)
