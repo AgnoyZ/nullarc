@@ -52,6 +52,7 @@ TESTS = $(TEST_BIN_DIR)/test_rdna3_discovery_uma \
         $(TEST_BIN_DIR)/test_nmplugin_cache_integrity \
         $(TEST_BIN_DIR)/test_nmplugin_app_profile \
         $(TEST_BIN_DIR)/test_nmplugin_desc_array \
+        $(TEST_BIN_DIR)/test_native_compute_backend \
         $(TEST_BIN_DIR)/test_phx_smu_pm \
         $(TEST_BIN_DIR)/test_build34_bo_handle_dup \
         $(TEST_BIN_DIR)/test_security_hardening \
@@ -338,6 +339,23 @@ $(TEST_BIN_DIR)/test_nmplugin_app_profile: tests/test_nmplugin_app_profile.c \
         src/nmplugin/nvmtl_app_profile.h | $(TEST_BIN_DIR)
 	$(CC) -std=gnu11 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined \
 	    -fno-sanitize-recover=all -Isrc/nmplugin $< -o $@
+
+# Stage 0 compute-backend routing + Stage 1 gfx1103 compute PM4 encoder. CPU only: the encoder writes into a
+# caller-owned array and the mock transport records the bytes. No Vulkan, no Metal, no IOKit, no device, no GPU
+# submit. The suite cross-checks every gfx11 register index and packet word against the repo's hardware-validated
+# packets, so a drift fails offline. See docs/NATIVE-COMPUTE-BACKEND.md.
+$(TEST_BIN_DIR)/test_native_compute_backend: tests/test_native_compute_backend.c \
+        src/nmplugin/nvmtl_compute_backend.h src/nmplugin/nvmtl_pm4_compute.h \
+        src/nmplugin/nvmtl_pm4_compute.c src/nmplugin/nvmtl_wave_size.h Makefile | $(TEST_BIN_DIR)
+	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
+	    -fno-sanitize-recover=all -Isrc/nmplugin $< src/nmplugin/nvmtl_pm4_compute.c -o $@
+
+# Compile-only: the real transport adapter must type-check against src/uapi/r3n_user_client.h. It is never run by
+# any test; every test uses the in-memory mock. A UAPI mismatch is a build failure here, not a hardware surprise.
+.PHONY: check-native-compute-r3n
+check-native-compute-r3n:
+	$(CXX) -std=c++17 -Wall -Wextra -Werror $(INCLUDES) -Isrc/nmplugin -fsyntax-only \
+	    -x c++ tests/native_compute_r3n_typecheck.cpp
 
 # radv-darwin BO handle returned twice (mesa-patches-build34/0009): the shim's bos[] table
 # against a fake kext with PhxBringup's exact lowest-free-slot scan and a park hook inside
