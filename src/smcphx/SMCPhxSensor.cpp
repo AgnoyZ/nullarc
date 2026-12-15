@@ -14,8 +14,9 @@
 //   * no SMU/MP1 mailbox access at all (PhxBringup owns the GPU SMU13 mailbox exclusively);
 //   * the only PCI configuration write is the SMN *index latch* at 0x60, and only ever with the
 //     fixed, read-only k10temp thermal address 0x00059800. The data port 0x64 is only ever read.
-//     Index+data are one transaction under smnLock_ (an IOLock: IOPCIDevice::configWrite32 may sleep,
-//     so a spin lock could not be used here).
+//     Both use the TWO-argument IOPCIDevice accessors (the device's own bus/device/function, not a raw
+//     IOPCIAddressSpace), still one transaction under smnLock_ (an IOLock: IOPCIDevice::configWrite32
+//     may sleep, so a spin lock could not be used here).
 //   * the only MSR access is RDMSR of RAPL's power-unit and package-energy counters through
 //     rdmsr_carefully(); an unsupported MSR returns an error instead of a #GP panic.
 //
@@ -23,6 +24,12 @@
 // publishes the decoded values into two atomics. The SMC key handlers copy those atomics and never
 // touch hardware, so an SMC read can never stall in PCI configuration space — and VirtualSMC is free
 // to call readAccess() with preemption disabled, where a sleeping lock is illegal.
+//
+// Temperature keys are registered as soon as an admitted AMD Family 19h CPU is seen, NOT only after a
+// successful first sample: at start() time this plugin is attached to IOResources, before the
+// pci1022,14e8@0 root complex is published, so the SMN window is legitimately absent for the first
+// seconds of boot. sample() therefore retries findRootBridge() every second, and readAccess() answers
+// SmcNotFound until the first valid decode; it never fabricates a 0 °C reading.
 //
 // The decoders and encoders live in phx_smc_math.h and are host-tested (tests/test_smcphx.cpp).
 
@@ -62,6 +69,8 @@ static int gPhxSmcEnabled = 0;
 static int gPhxSmcTempMc = 0;
 static int gPhxSmcPkgMw = 0;
 static int gPhxSmcGpuTempMc = -1;  // no GPU sensor in stage 1; -1 means "not available"
+static int gPhxSmcRootBound = 0;   // 1 once pci1022,14e8@0 has been bound (lazy, from sample())
+static uint32_t gPhxSmcSmnRaw = 0; // last raw word read from SMN 0x00059800 (0 = not sampled yet)
 static uint64_t gPhxSmcSamples = 0;
 static uint64_t gPhxSmcErrors = 0;
 
@@ -73,6 +82,10 @@ SYSCTL_INT(_debug, OID_AUTO, phx_smc_pkg_mw, CTLFLAG_RD | CTLFLAG_LOCKED, &gPhxS
            "last decoded RAPL package power in milliwatts");
 SYSCTL_INT(_debug, OID_AUTO, phx_smc_gpu_temp_mc, CTLFLAG_RD | CTLFLAG_LOCKED, &gPhxSmcGpuTempMc, 0,
            "GPU die temperature in millidegrees Celsius (-1: no GPU sensor in stage 1)");
+SYSCTL_INT(_debug, OID_AUTO, phx_smc_root_bound, CTLFLAG_RD | CTLFLAG_LOCKED, &gPhxSmcRootBound, 0,
+           "1 once the pci1022,14e8@0 root complex is bound for SMN reads");
+SYSCTL_UINT(_debug, OID_AUTO, phx_smc_smn_raw, CTLFLAG_RD | CTLFLAG_LOCKED, &gPhxSmcSmnRaw, 0,
+            "last raw word read from k10temp SMN 0x00059800 (0: no valid read yet)");
 SYSCTL_QUAD(_debug, OID_AUTO, phx_smc_samples, CTLFLAG_RD | CTLFLAG_LOCKED, &gPhxSmcSamples,
             "successful sensor samples since load");
 SYSCTL_QUAD(_debug, OID_AUTO, phx_smc_errors, CTLFLAG_RD | CTLFLAG_LOCKED, &gPhxSmcErrors,
@@ -92,6 +105,7 @@ constexpr uint32_t kRootBridgeDevice = 0x14e8;  // Family 19h root complex, pci1
 struct sysctl_oid *const kOids[] = {
     &sysctl__debug_phx_smc_enabled, &sysctl__debug_phx_smc_temp_mc,
     &sysctl__debug_phx_smc_pkg_mw,  &sysctl__debug_phx_smc_gpu_temp_mc,
+    &sysctl__debug_phx_smc_root_bound, &sysctl__debug_phx_smc_smn_raw,
     &sysctl__debug_phx_smc_samples, &sysctl__debug_phx_smc_errors,
 };
 
@@ -168,6 +182,8 @@ public:
     // Written only by the sampling timer, read by the SMC key handlers with __atomic_load_n.
     int32_t tempMilliC {0};
     uint32_t pkgMilliW {0};
+    // 0 until the first valid k10temp decode; the temperature keys answer SmcNotFound while 0.
+    int32_t tempValid_ {0};
 
 private:
     static bool vsmcNotificationHandler(void *target, void *refCon, IOService *vsmc,
@@ -206,6 +222,10 @@ private:
 OSDefineMetaClassAndStructors(SMCPhxSensor, IOService)
 
 SMC_RESULT CpuTempValue::readAccess() {
+    // Before the root complex is published there is no reading to report. SmcNotFound is the honest
+    // answer; a fabricated 0 °C would look like a real (and impossibly cold) CPU temperature.
+    if (!__atomic_load_n(&owner_->tempValid_, __ATOMIC_ACQUIRE))
+        return SmcNotFound;
     phxsmc::encodeSp78(__atomic_load_n(&owner_->tempMilliC, __ATOMIC_RELAXED), data);
     return SmcSuccess;
 }
@@ -248,21 +268,25 @@ bool SMCPhxSensor::findRootBridge() {
     if (!found)
         return false;
     root_ = found;
+    __atomic_store_n(&gPhxSmcRootBound, 1, __ATOMIC_RELAXED);
     return true;
 }
 
 // One SMN read = latch the address at 0x60, read the data at 0x64, under one lock. There is no SMN
 // write path in this kext: `address` is always phxsmc::kK10TempSmnOffset and 0x64 is never written.
+//
+// The two-argument IOPCIDevice accessors address THIS device's own configuration space (its own
+// bus/device/function), which is exactly the pci1022,14e8@0 root complex the SMN pair lives on; the
+// raw IOPCIAddressSpace form hard-coded 0:0:0 and would silently address the wrong function if the
+// matched device ever differed. The accessor still performs one config cycle per call, so index and
+// data stay serialized under smnLock_.
 bool SMCPhxSensor::smnRead32(uint32_t address, uint32_t &value) {
     if (!root_ || !smnLock_)
         return false;
 
-    IOPCIAddressSpace space {};
-    space.bits = 0;  // bus 0, device 0, function 0 (the device's own address)
-
     IOLockLock(smnLock_);
-    root_->configWrite32(space, static_cast<UInt8>(kSmnIndexRegister), address);
-    value = root_->configRead32(space, static_cast<UInt8>(kSmnDataRegister));
+    root_->configWrite32(static_cast<UInt8>(kSmnIndexRegister), address);
+    value = root_->configRead32(static_cast<UInt8>(kSmnDataRegister));
     IOLockUnlock(smnLock_);
     return true;
 }
@@ -273,17 +297,25 @@ void SMCPhxSensor::sample() {
     uint64_t samples = 0, errors = 0;
 
     if (haveTempKeys_) {
-        uint32_t raw = 0;
-        if (smnRead32(phxsmc::kK10TempSmnOffset, raw)) {
-            const phxsmc::TempSample temp = phxsmc::decodeK10Temp(raw);
-            if (temp.valid) {
-                __atomic_store_n(&tempMilliC, temp.milliC, __ATOMIC_RELAXED);
-                samples++;
+        // Lazy bind: this plugin starts on IOResources, before PCI enumeration has necessarily
+        // published pci1022,14e8@0. Keep looking once per second instead of giving up for the boot.
+        if (!root_)
+            findRootBridge();
+        if (root_) {
+            uint32_t raw = 0;
+            if (smnRead32(phxsmc::kK10TempSmnOffset, raw)) {
+                __atomic_store_n(&gPhxSmcSmnRaw, raw, __ATOMIC_RELAXED);
+                const phxsmc::TempSample temp = phxsmc::decodeK10Temp(raw);
+                if (temp.valid) {
+                    __atomic_store_n(&tempMilliC, temp.milliC, __ATOMIC_RELAXED);
+                    __atomic_store_n(&tempValid_, 1, __ATOMIC_RELEASE);
+                    samples++;
+                } else {
+                    errors++;
+                }
             } else {
                 errors++;
             }
-        } else {
-            errors++;
         }
     }
 
@@ -311,6 +343,7 @@ void SMCPhxSensor::sample() {
 
     __atomic_store_n(&gPhxSmcTempMc, tempMilliC, __ATOMIC_RELAXED);
     __atomic_store_n(&gPhxSmcPkgMw, static_cast<int>(pkgMilliW), __ATOMIC_RELAXED);
+    __atomic_store_n(&gPhxSmcRootBound, root_ ? 1 : 0, __ATOMIC_RELAXED);
     if (samples)
         __atomic_add_fetch(&gPhxSmcSamples, samples, __ATOMIC_RELAXED);
     if (errors)
@@ -334,7 +367,9 @@ void SMCPhxSensor::addKeys() {
     // Power: PCPC/PCPT are the standard package-power keys Stats and iStat Menus list, PSTR the
     // "System Total" one; on this APU all three carry the same RAPL package counter. They are sp96
     // (scale 64), exactly what VirtualSMC's own SMCProcessor uses for these keys, and AppleSMC
-    // clients decode by the advertised type. Temperature: sp78 (scale 256) die/proximity keys.
+    // clients decode by the advertised type. Temperature: sp78 (scale 256) die/proximity keys; they
+    // are registered for every admitted Family 19h CPU, and readAccess() reports SmcNotFound until
+    // the lazy SMN sample succeeds.
     static constexpr SMC_KEY kPCPC = SMC_MAKE_IDENTIFIER('P', 'C', 'P', 'C');
     static constexpr SMC_KEY kPCPT = SMC_MAKE_IDENTIFIER('P', 'C', 'P', 'T');
     static constexpr SMC_KEY kPSTR = SMC_MAKE_IDENTIFIER('P', 'S', 'T', 'R');
@@ -419,7 +454,7 @@ bool SMCPhxSensor::start(IOService *provider) {
             anyPci->release();
         }
         if (!findRootBridge())
-            IOLog("SMCPhxSensor: pci1022,14e8@0 not found; temperature keys will be omitted\n");
+            IOLog("SMCPhxSensor: pci1022,14e8@0 not published yet; the sampling timer will keep retrying\n");
     }
 
     // RAPL units first: without a usable exponent there is no power to report.
@@ -434,15 +469,21 @@ bool SMCPhxSensor::start(IOService *provider) {
         IOLog("SMCPhxSensor: MSR 0x%X unavailable\n", phxsmc::kMsrAmdRaplPowerUnit);
     }
 
-    // One synchronous sample decides which keys exist: a key is registered only when its hardware
-    // answered once, so a Mac without the counter shows no key rather than a constant zero.
+    // Temperature keys exist as soon as an admitted Family 19h part is seen. A failed first sample (or a
+    // root complex not published yet) must NOT delete them: sample() binds lazily and readAccess()
+    // answers SmcNotFound until a valid decode, so a key is present but never lies.
+    haveTempKeys_ = true;
+
+    // One synchronous sample seeds the first reading when the root complex is already up. It no longer
+    // decides whether the keys exist.
     if (root_) {
         uint32_t raw = 0;
         if (smnRead32(phxsmc::kK10TempSmnOffset, raw)) {
+            __atomic_store_n(&gPhxSmcSmnRaw, raw, __ATOMIC_RELAXED);
             const phxsmc::TempSample temp = phxsmc::decodeK10Temp(raw);
             if (temp.valid) {
                 tempMilliC = temp.milliC;
-                haveTempKeys_ = true;
+                __atomic_store_n(&tempValid_, 1, __ATOMIC_RELEASE);
             } else {
                 IOLog("SMCPhxSensor: first k10temp sample 0x%08X is invalid\n", raw);
             }
