@@ -73,6 +73,34 @@ GPU_SHARED = "/Users/Shared/gpu"
 PKG_ROOT = "/private/var/db/nullarc-installer"
 # Offline copy of PhxGPU for macOS-OTA wipe recovery (see ota.py).
 OTA_BACKUP = PKG_ROOT + "/ota-phxgpu"
+# Installer state / single-reboot upgrade / OTA / boot-guard records (all
+# root-owned and confined to PKG_ROOT; never under /Users/Shared).
+INSTALL_LOCK = PKG_ROOT + "/install.lock"
+RESTORE_INCOMPLETE = PKG_ROOT + "/restore-incomplete"
+BOOT_OK = PKG_ROOT + "/boot-ok"
+FAIL_COUNT = PKG_ROOT + "/fail-count"
+LASTGOOD_TRIGGER = PKG_ROOT + "/lastgood-trigger"
+LASTGOOD_STATE = PKG_ROOT + "/lastgood.conf"
+LASTGOOD_RESTORED = PKG_ROOT + "/lastgood-restored.json"
+BOOTGUARD_ARMED = PKG_ROOT + "/bootguard.armed"
+BOOTGUARD_REBOOTED = PKG_ROOT + "/bootguard-rebooted"
+OTA_PENDING = PKG_ROOT + "/ota-pending.json"
+OTA_FINISHED = PKG_ROOT + "/ota-finished.json"
+PHX_V2_STARTUP_DIR = "/Users/Shared/phx-v2/startup"
+APP_PROFILES = NVMTL_DIR + "/app-profiles.conf"
+APP_PROFILES_ALIAS = NVMTL_ALIAS + "/app-profiles.conf"
+BOOTGUARD_PLIST = LAUNCHDAEMONS + "/local.nullarc.bootguard.plist"
+LASTGOOD_PLIST = LAUNCHDAEMONS + "/local.nullarc.lastgood.plist"
+OTA_FINISH_PLIST = LAUNCHDAEMONS + "/local.nullarc.ota-finish.plist"
+BOOTGUARD_SCRIPT = NULLARC_SUPPORT + "/phx-bootguard.sh"
+LASTGOOD_SCRIPT = NULLARC_SUPPORT + "/phx-lastgood.sh"
+OTA_FINISH_SCRIPT = NULLARC_SUPPORT + "/phx-ota-finish.sh"
+GUARD_DAEMONS = ("local.nullarc.bootguard.plist",
+                 "local.nullarc.lastgood.plist",
+                 "local.nullarc.ota-finish.plist")
+GUARD_SCRIPTS = ("phx-bootguard.sh", "phx-lastgood.sh", "phx-ota-finish.sh")
+PHX_OFF = GPU_SHARED + "/phx-off"
+KEXTPOLICY_DB = "/var/db/SystemPolicyConfiguration/KextPolicy"
 
 # Daemons that belong to nullarc v0.4.0.  Anything else in
 # /Library/LaunchDaemons is never touched, including other nullarc-prefixed
@@ -100,6 +128,7 @@ NULLARC_DAEMON_ASSETS = {
     "vcn_4_0_2.bin": 0o644,
 }
 KILL_SWITCHES = (
+    GPU_SHARED + "/phx-off",
     GPU_SHARED + "/phxpm-off",
     GPU_SHARED + "/phxzc-off",
     GPU_SHARED + "/phxzc-async-off",
@@ -387,6 +416,12 @@ HOOK_DEFAULTS = {
     "KEXTSTAT_BIN": ("kextstat", "/usr/sbin/kextstat"),
     "SW_VERS_BIN": ("sw_vers", "/usr/bin/sw_vers"),
     "SHASUM_BIN": ("shasum", "/usr/bin/shasum"),
+    "NVRAM_BIN": ("nvram", "/usr/sbin/nvram"),
+    "SYSCTL_BIN": ("sysctl", "/usr/sbin/sysctl"),
+    "SHUTDOWN_BIN": ("shutdown", "/sbin/shutdown"),
+    "IOREG_BIN": ("ioreg", "/usr/sbin/ioreg"),
+    "STAT_BIN": ("stat", "/usr/bin/stat"),
+    "PGREP_BIN": ("pgrep", "/usr/bin/pgrep"),
 }
 
 
