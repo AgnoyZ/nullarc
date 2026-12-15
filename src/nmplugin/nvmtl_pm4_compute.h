@@ -1,0 +1,340 @@
+/*
+ * NullMoth NVIDIA driver for macOS
+ * Copyright (c) 2026 NullMoth Systems.
+ * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+ *
+ * nvmtl_pm4_compute.h - RDNA 3 (gfx1103) compute PM4 encoder and transport abstraction.
+ *
+ * Stage 1 offline foundation. This header and nvmtl_pm4_compute.c turn a
+ * nvmtl_native_compute_shader plus a dispatch description into the exact
+ * command stream the gfx1103 compute queue expects, and hand it to a transport.
+ * In Stage 1 the only transport is the in-memory mock: the encoder never
+ * reaches a device, and no test submits GPU work.
+ *
+ * Every register index and packet constant here was verified three ways (see
+ * docs/NATIVE-COMPUTE-BACKEND.md section 2.4):
+ *
+ *   - the SH register index is (R_00Bxxx - SI_SH_REG_OFFSET) >> 2, with
+ *     SI_SH_REG_OFFSET == 0xB000, and every one of them was compared against
+ *     the hardware-validated gfx11 dispatch IB in
+ *     tools/upstream34_layout/ib_preamble_packets.h;
+ *   - the ACQUIRE_MEM GCR word 0xC381 decodes from the Linux field shifts to
+ *     the value the working compute ring uses in tools/phxctl/mesboot.c;
+ *   - the RELEASE_MEM GCR word 0x06603514 decodes to kFenceGcr in
+ *     src/phxbringup/core/sched/submit.cpp.
+ *
+ * The unit tests assert all three equalities, so drift fails offline.
+ *
+ * WAVE32 IS NOT A PGM_RSRC FIELD. On gfx1103 the hardware selects the wave
+ * size with COMPUTE_DISPATCH_INITIATOR.CS_W32_EN (bit 15). COMPUTE_PGM_RSRC1
+ * has no wave-size bit at all; writing one would set BULKY or reserved space.
+ * The interlock therefore derives CS_W32_EN from the shader's declared wave
+ * size and refuses a wave64 NN/MPS shader before emitting a single dword.
+ */
+#ifndef NVMTL_PM4_COMPUTE_H
+#define NVMTL_PM4_COMPUTE_H
+
+#include <stdint.h>
+#include <stddef.h>
+#include <string.h>
+
+#include "nvmtl_wave_size.h"   /* nvmtl_wave_parse: the ONE definition of a legal wave size */
+
+/* ---- gfx1103 SH register indices ---------------------------------------------------------------------------------
+ *
+ * regCOMPUTE_* in gc_11_0_0_offset.h is an MMIO index; the packet carries
+ * (R_00Bxxx - 0xB000) >> 2 instead. Both forms are recorded so neither can be
+ * mistaken for the other. */
+#define NVMTL_GFX11_SH_REG_OFFSET      0x0000B000u
+
+#define NVMTL_R_00B81C_COMPUTE_NUM_THREAD_X  0x0000B81Cu
+#define NVMTL_R_00B820_COMPUTE_NUM_THREAD_Y  0x0000B820u
+#define NVMTL_R_00B824_COMPUTE_NUM_THREAD_Z  0x0000B824u
+#define NVMTL_R_00B830_COMPUTE_PGM_LO        0x0000B830u
+#define NVMTL_R_00B834_COMPUTE_PGM_HI        0x0000B834u
+#define NVMTL_R_00B848_COMPUTE_PGM_RSRC1     0x0000B848u
+#define NVMTL_R_00B84C_COMPUTE_PGM_RSRC2     0x0000B84Cu
+#define NVMTL_R_00B854_COMPUTE_RESOURCE_LIMITS 0x0000B854u
+#define NVMTL_R_00B860_COMPUTE_TMPRING_SIZE  0x0000B860u
+#define NVMTL_R_00B8A0_COMPUTE_PGM_RSRC3     0x0000B8A0u
+#define NVMTL_R_00B900_COMPUTE_USER_DATA_0   0x0000B900u
+
+#define NVMTL_PM4_SH_REG_INDEX(reg)  (((reg) - NVMTL_GFX11_SH_REG_OFFSET) >> 2)
+
+#define NVMTL_SH_COMPUTE_NUM_THREAD_X  NVMTL_PM4_SH_REG_INDEX(NVMTL_R_00B81C_COMPUTE_NUM_THREAD_X) /* 0x207 */
+#define NVMTL_SH_COMPUTE_NUM_THREAD_Y  NVMTL_PM4_SH_REG_INDEX(NVMTL_R_00B820_COMPUTE_NUM_THREAD_Y) /* 0x208 */
+#define NVMTL_SH_COMPUTE_NUM_THREAD_Z  NVMTL_PM4_SH_REG_INDEX(NVMTL_R_00B824_COMPUTE_NUM_THREAD_Z) /* 0x209 */
+#define NVMTL_SH_COMPUTE_PGM_LO        NVMTL_PM4_SH_REG_INDEX(NVMTL_R_00B830_COMPUTE_PGM_LO)       /* 0x20C */
+#define NVMTL_SH_COMPUTE_PGM_HI        NVMTL_PM4_SH_REG_INDEX(NVMTL_R_00B834_COMPUTE_PGM_HI)       /* 0x20D */
+#define NVMTL_SH_COMPUTE_PGM_RSRC1     NVMTL_PM4_SH_REG_INDEX(NVMTL_R_00B848_COMPUTE_PGM_RSRC1)    /* 0x212 */
+#define NVMTL_SH_COMPUTE_PGM_RSRC2     NVMTL_PM4_SH_REG_INDEX(NVMTL_R_00B84C_COMPUTE_PGM_RSRC2)    /* 0x213 */
+#define NVMTL_SH_COMPUTE_RESOURCE_LIMITS NVMTL_PM4_SH_REG_INDEX(NVMTL_R_00B854_COMPUTE_RESOURCE_LIMITS) /* 0x215 */
+#define NVMTL_SH_COMPUTE_TMPRING_SIZE  NVMTL_PM4_SH_REG_INDEX(NVMTL_R_00B860_COMPUTE_TMPRING_SIZE) /* 0x218 */
+#define NVMTL_SH_COMPUTE_PGM_RSRC3     NVMTL_PM4_SH_REG_INDEX(NVMTL_R_00B8A0_COMPUTE_PGM_RSRC3)    /* 0x228 */
+#define NVMTL_SH_COMPUTE_USER_DATA_0   NVMTL_PM4_SH_REG_INDEX(NVMTL_R_00B900_COMPUTE_USER_DATA_0)  /* 0x240 */
+
+/* ---- packet opcodes and header construction ----------------------------------------------------------------------
+ *
+ * PKT3(op, n) = (3 << 30) | ((op & 0xFF) << 8) | ((n & 0x3FFF) << 16), where n
+ * is payload dwords MINUS ONE. Verified against Linux's soc15d.h PACKET3 and
+ * against the repo's own validated packets: e.g. INDIRECT_BUFFER with 3 payload
+ * dwords is 0xC0023F00, which is what submit.cpp emits. */
+#define NVMTL_PKT3_TYPE3              0x3u
+
+#define NVMTL_PKT3_OP_NOP             0x10u
+#define NVMTL_PKT3_OP_DISPATCH_DIRECT 0x15u
+#define NVMTL_PKT3_OP_CONTEXT_CONTROL 0x28u
+#define NVMTL_PKT3_OP_INDIRECT_BUFFER 0x3Fu
+#define NVMTL_PKT3_OP_RELEASE_MEM     0x49u
+#define NVMTL_PKT3_OP_ACQUIRE_MEM     0x58u
+#define NVMTL_PKT3_OP_SET_SH_REG      0x76u
+
+#define NVMTL_PKT3_HEADER(op, payload_dwords) \
+    ((NVMTL_PKT3_TYPE3 << 30) | (((uint32_t)(op) & 0xFFu) << 8) | ((((uint32_t)(payload_dwords) - 1u) & 0x3FFFu) << 16))
+
+/* Bit 1 of a compute-ring packet header marks the compute shader type (PKT3_SHADER_TYPE_S(1)). RADV sets it on
+ * DISPATCH_DIRECT and INDIRECT_BUFFER on the compute queue. */
+#define NVMTL_PKT3_SHADER_TYPE_BIT    0x2u
+
+/* ---- COMPUTE_DISPATCH_INITIATOR (S_00B800_*) --------------------------------------------------------------------- */
+#define NVMTL_INIT_COMPUTE_SHADER_EN     (1u << 0)
+#define NVMTL_INIT_PARTIAL_TG_EN         (1u << 1)
+#define NVMTL_INIT_FORCE_START_AT_000    (1u << 2)
+#define NVMTL_INIT_USE_THREAD_DIMENSIONS (1u << 5)
+#define NVMTL_INIT_ORDER_MODE            (1u << 6)
+#define NVMTL_INIT_TUNNEL_ENABLE         (1u << 13)
+#define NVMTL_INIT_CS_W32_EN             (1u << 15)   /* the ONLY wave-size control on gfx11 */
+
+/* ---- COMPUTE_PGM_RSRC1 (S_00B848_*) ------------------------------------------------------------------------------ */
+#define NVMTL_RSRC1_VGPRS_SHIFT      0u
+#define NVMTL_RSRC1_VGPRS_MASK       0x0000003Fu
+#define NVMTL_RSRC1_SGPRS_SHIFT      6u
+#define NVMTL_RSRC1_SGPRS_MASK       0x000003C0u
+#define NVMTL_RSRC1_PRIORITY_SHIFT   10u
+#define NVMTL_RSRC1_FLOAT_MODE_SHIFT 12u
+#define NVMTL_RSRC1_DX10_CLAMP       (1u << 21)
+#define NVMTL_RSRC1_IEEE_MODE        (1u << 23)
+#define NVMTL_RSRC1_BULKY            (1u << 24)
+#define NVMTL_RSRC1_FP16_OVFL        (1u << 26)
+#define NVMTL_RSRC1_WGP_MODE         (1u << 29)
+#define NVMTL_RSRC1_MEM_ORDERED      (1u << 30)
+#define NVMTL_RSRC1_FWD_PROGRESS     (1u << 31)
+
+/* ---- COMPUTE_PGM_RSRC2 (S_00B84C_*) ------------------------------------------------------------------------------ */
+#define NVMTL_RSRC2_SCRATCH_EN       (1u << 0)
+#define NVMTL_RSRC2_USER_SGPR_SHIFT  1u
+#define NVMTL_RSRC2_USER_SGPR_MASK   0x0000003Eu
+#define NVMTL_RSRC2_TRAP_PRESENT     (1u << 6)
+#define NVMTL_RSRC2_TGID_X_EN        (1u << 7)
+#define NVMTL_RSRC2_TGID_Y_EN        (1u << 8)
+#define NVMTL_RSRC2_TGID_Z_EN        (1u << 9)
+#define NVMTL_RSRC2_TG_SIZE_EN       (1u << 10)
+#define NVMTL_RSRC2_TIDIG_COMP_CNT_SHIFT 11u
+#define NVMTL_RSRC2_TIDIG_COMP_CNT_MASK  0x00001800u
+#define NVMTL_RSRC2_EXCP_EN_MSB_SHIFT 13u
+#define NVMTL_RSRC2_LDS_SIZE_SHIFT   15u
+#define NVMTL_RSRC2_LDS_SIZE_MASK    0x00FF8000u
+#define NVMTL_RSRC2_EXCP_EN_SHIFT    24u
+#define NVMTL_RSRC2_EXCP_EN_MASK     0x7F000000u
+
+/* ---- COMPUTE_PGM_RSRC3 (S_00B8A0_*) ------------------------------------------------------------------------------ */
+#define NVMTL_RSRC3_SHARED_VGPR_CNT_SHIFT 0u
+#define NVMTL_RSRC3_SHARED_VGPR_CNT_MASK  0x0000000Fu
+#define NVMTL_RSRC3_INST_PREF_SIZE_SHIFT  4u
+#define NVMTL_RSRC3_INST_PREF_SIZE_MASK   0x000003F0u
+
+/* ---- ACQUIRE_MEM / RELEASE_MEM field words -----------------------------------------------------------------------
+ *
+ * ACQUIRE_MEM GCR_CNTL, from PACKET3_ACQUIRE_MEM_GCR_CNTL_*: GLI_INV(0), GLK_INV(7), GLV_INV(8), GL1_INV(9),
+ * GL2_INV(14), GL2_WB(15). 0xC381 is the word the working compute ring in tools/phxctl/mesboot.c uses. */
+#define NVMTL_ACQUIRE_GCR_CNTL       0x0000C381u
+#define NVMTL_ACQUIRE_POLL_INTERVAL  0x0000000Au
+
+/* RELEASE_MEM GCR, from PACKET3_RELEASE_MEM_GCR_*: GLM_WB(12), GLM_INV(13), GL2_WB(21), SEQ(22), CACHE_POLICY(25)
+ * = 3 (bypass), EVENT_TYPE(0) = 0x14 (CACHE_FLUSH_AND_INV_TS), EVENT_INDEX(8) = 5. Equals kFenceGcr in submit.cpp. */
+#define NVMTL_RELEASE_GCR_CNTL       0x06603514u
+#define NVMTL_RELEASE_DATA_SEL_64    0x40000000u   /* DATA_SEL(2): write 64 bits */
+
+/* ---- limits ------------------------------------------------------------------------------------------------------ */
+#define NVMTL_PM4_LDS_MAX_BYTES      65536u
+#define NVMTL_PM4_ISA_ALIGN          256u
+#define NVMTL_PM4_MAX_USER_DATA      16u
+#define NVMTL_PM4_MAX_USER_SGPR      16u
+#define NVMTL_PM4_MAX_VGPRS          256u
+#define NVMTL_PM4_MAX_SGPRS          128u
+#define NVMTL_PM4_MAX_DIM            0xFFFFFFFFu
+
+/* ---- status ------------------------------------------------------------------------------------------------------ */
+
+typedef enum {
+    NVMTL_PM4_OK = 0,
+    NVMTL_PM4_ERR_ARG,            /* null pointer or a nonsensical struct */
+    NVMTL_PM4_ERR_OVERFLOW,       /* the command buffer is too small: nothing partial is left behind */
+    NVMTL_PM4_ERR_WAVE_SIZE,      /* wave_size is neither 32 nor 64 */
+    NVMTL_PM4_ERR_WAVE64_NN,      /* an NN/MPS/Espresso shader declared wave64: refused before emission */
+    NVMTL_PM4_ERR_ISA_UNALIGNED,  /* ISA GPU VA is not 256-byte aligned */
+    NVMTL_PM4_ERR_ISA_EMPTY,      /* no ISA bytes */
+    NVMTL_PM4_ERR_LDS,            /* lds_bytes > 64 KiB */
+    NVMTL_PM4_ERR_DIM,            /* a dispatch dimension is 0 */
+    NVMTL_PM4_ERR_TG_SIZE,        /* a threadgroup dimension is 0 or over the limit */
+    NVMTL_PM4_ERR_VGPRS,          /* vgpr_count outside 1..256 */
+    NVMTL_PM4_ERR_SGPRS,          /* sgpr_count outside 0..128 */
+    NVMTL_PM4_ERR_USER_SGPR,      /* user_sgpr_count outside 0..16 */
+    NVMTL_PM4_ERR_RSRC,           /* a pre-computed rsrc word contradicts the shader */
+    NVMTL_PM4_ERR_TRANSPORT,      /* the transport refused a submit or a wait */
+    NVMTL_PM4_ERR_STATE           /* an operation ran out of order (dispatch before bind, ...) */
+} nvmtl_pm4_status;
+
+const char *nvmtl_pm4_status_name(nvmtl_pm4_status s);
+
+/* ---- the shader ISA handoff boundary -----------------------------------------------------------------------------
+ *
+ * The PM4 backend knows nothing about a compiler. This struct is the only
+ * contract, so today's SPIR-V -> ACO output and a future AIR -> NIR -> ACO
+ * output both fit without touching the encoder. The encoder re-validates every
+ * field it consumes rather than trusting the producer. */
+typedef struct {
+    const void *isa;             /* ISA bytes; 256-byte aligned allocation */
+    size_t      isa_bytes;
+    uint64_t    isa_gpu_va;      /* where the ISA BO is mapped (256-byte aligned) */
+    uint32_t    vgpr_count;      /* total VGPRs; encoding is wave-size dependent */
+    uint32_t    sgpr_count;
+    uint32_t    lds_bytes;       /* 0..65536 */
+    uint32_t    wave_size;       /* 32 or 64; MUST be 32 for NN/MPS */
+    uint32_t    tg_size[3];
+    uint32_t    user_sgpr_count; /* 0..16 */
+    uint32_t    resource_limits; /* COMPUTE_RESOURCE_LIMITS, as the compiler computed it */
+    int         nn_shader;       /* an Apple NN/MPS/Espresso kernel: wave32 only */
+    /* Pre-computed RSRC words. The encoder re-validates them against the fields above; a contradiction is
+     * NVMTL_PM4_ERR_RSRC rather than a silently different dispatch. Set all three to 0 to let the encoder build
+     * them from vgpr_count/sgpr_count/lds_bytes/tg_size/user_sgpr_count. */
+    uint32_t    rsrc1;
+    uint32_t    rsrc2;
+    uint32_t    rsrc3;
+} nvmtl_native_compute_shader;
+
+/* Build the three RSRC words from a shader's scalar fields. Returns NVMTL_PM4_OK or the reason the fields cannot
+ * be encoded. This is the function the encoder uses when rsrc1/2/3 are all zero, and the function the tests use to
+ * prove the field layout. */
+nvmtl_pm4_status nvmtl_pm4_build_rsrc(const nvmtl_native_compute_shader *s,
+                                      uint32_t *rsrc1, uint32_t *rsrc2, uint32_t *rsrc3);
+
+/* ---- the dispatch description ------------------------------------------------------------------------------------ */
+
+typedef struct {
+    uint32_t grid[3];            /* workgroup counts; each must be > 0 */
+    uint64_t fence_gpu_va;       /* 8-byte-aligned EOP fence target, or 0 for no fence */
+    uint64_t fence_seq;          /* the value RELEASE_MEM writes */
+    uint32_t user_data[NVMTL_PM4_MAX_USER_DATA]; /* descriptors / BDA / push constants, verbatim */
+    uint32_t n_user_data;
+    int      acquire_before;     /* emit ACQUIRE_MEM before the dispatch (cache invalidate) */
+    int      acquire_after;      /* emit ACQUIRE_MEM after the dispatch (visibility) */
+} nvmtl_pm4_dispatch;
+
+/* ---- the command buffer ------------------------------------------------------------------------------------------ */
+
+typedef struct {
+    uint32_t *buf;
+    uint32_t  capacity_dwords;
+    uint32_t  count_dwords;
+    int       overflow;          /* sticky: once set, every further emit is refused */
+} nvmtl_pm4_cmd;
+
+/* Point a command buffer at caller-owned storage. `buf` may be NULL only with capacity 0 (a sizing pass). */
+nvmtl_pm4_status nvmtl_pm4_begin(nvmtl_pm4_cmd *c, uint32_t *buf, uint32_t capacity_dwords);
+
+/* How many dwords a full dispatch for this shader and description will take. Lets a caller size a buffer exactly;
+ * it never writes. */
+uint32_t nvmtl_pm4_dispatch_dwords(const nvmtl_native_compute_shader *s, const nvmtl_pm4_dispatch *d);
+
+/* Validate everything a dispatch would consume, without emitting. The tests use it to prove the refusal order. */
+nvmtl_pm4_status nvmtl_pm4_validate(const nvmtl_native_compute_shader *s, const nvmtl_pm4_dispatch *d);
+
+/* Emit the whole compute dispatch: ACQUIRE_MEM, the SET_SH_REG state, DISPATCH_DIRECT, the post-dispatch
+ * ACQUIRE_MEM and the RELEASE_MEM fence. On any error the buffer's count is left exactly as it was, so a refused
+ * dispatch leaves nothing partial behind. */
+nvmtl_pm4_status nvmtl_pm4_emit_dispatch(nvmtl_pm4_cmd *c,
+                                         const nvmtl_native_compute_shader *s,
+                                         const nvmtl_pm4_dispatch *d);
+
+/* ---- a gfx11 storage-buffer descriptor (V#) ----------------------------------------------------------------------
+ *
+ * Four dwords, field positions from the gfx11 buffer resource descriptor. Stage 1 binds plain storage buffers;
+ * this is the only descriptor kind it builds. Tests decode the fields back out. */
+#define NVMTL_VS_NUM_RECORDS_LIMIT 0xFFFFFFFFu
+
+void nvmtl_pm4_buffer_descriptor(uint64_t gpu_va, uint32_t num_records, uint32_t stride_bytes,
+                                 uint32_t out[4]);
+
+/* ---- transport ---------------------------------------------------------------------------------------------------
+ *
+ * Five operations, mapped one-to-one onto R3nUserClient (bo_create / gem_va / ctx_create / submit_cs / wait_seq).
+ * The encoder never sees either implementation. Stage 1 ships the mock; the r3n adapter is compiled and
+ * type-checked but is not invoked by any test. */
+
+typedef enum {
+    NVMTL_PM4_IP_GFX     = 0,
+    NVMTL_PM4_IP_COMPUTE = 1,
+    NVMTL_PM4_IP_SDMA    = 2
+} nvmtl_pm4_ip_type;
+
+typedef struct nvmtl_pm4_transport {
+    /* Allocate a BO. Fills handle, the GPU VA it was mapped at, and the rounded size. */
+    int (*bo_alloc)(void *ctx, uint64_t size, uint32_t align, uint32_t domain,
+                    uint32_t *handle, uint64_t *gpu_va, uint64_t *out_size);
+    int (*bo_free)(void *ctx, uint32_t handle);
+    int (*ctx_create)(void *ctx, uint32_t *ctx_id);
+    /* Submit one IB on the given IP. Fills the sequence number. */
+    int (*submit_ib)(void *ctx, uint32_t ctx_id, uint64_t ib_gpu_va, uint32_t ib_dwords,
+                     nvmtl_pm4_ip_type ip, uint64_t *seqno);
+    /* Wait for `seqno`. Sets *retired to 1 when it retired, 0 on timeout. */
+    int (*wait_seq)(void *ctx, uint64_t seqno, uint64_t timeout_ns, int *retired);
+    void *ctx;
+} nvmtl_pm4_transport;
+
+/* ---- the in-memory mock transport ---------------------------------------------------------------------------------
+ *
+ * Captures every emitted PM4 dword, every BO allocation and its VA, and every fence sequence, so a test can assert
+ * on the exact bytes. No device, no kernel, no IOKit. */
+#define NVMTL_MOCK_MAX_BOS   16
+#define NVMTL_MOCK_MAX_CMDS  4096
+#define NVMTL_MOCK_VA_BASE   0x0000000100000000ull   /* 4 GiB: clear of any real aperture */
+#define NVMTL_MOCK_VA_STRIDE 0x0000000000100000ull   /* 1 MiB between allocations */
+
+typedef struct {
+    uint32_t handle;
+    uint64_t size;
+    uint64_t gpu_va;
+    uint32_t domain;
+    int      live;
+} nvmtl_mock_bo;
+
+typedef struct {
+    nvmtl_mock_bo bos[NVMTL_MOCK_MAX_BOS];
+    uint32_t      n_bos;
+
+    uint32_t      captured[NVMTL_MOCK_MAX_CMDS];
+    uint32_t      n_captured;
+    int           capture_overflow;
+
+    uint64_t      last_ib_va;
+    uint32_t      last_ib_dwords;
+    nvmtl_pm4_ip_type last_ip;
+    uint32_t      n_submits;
+
+    uint64_t      next_seqno;
+    uint64_t      retired_seqno;
+
+    /* Fault injection. When set, the matching call returns 0 (failure) without doing anything. */
+    int           fail_bo_alloc;
+    int           fail_submit;
+    int           fail_wait;
+
+    int           ctx_created;
+    uint32_t      ctx_id;
+} nvmtl_mock_transport;
+
+void nvmtl_mock_init(nvmtl_mock_transport *m);
+nvmtl_pm4_transport nvmtl_mock_ops(nvmtl_mock_transport *m);
+
+#endif /* NVMTL_PM4_COMPUTE_H */
