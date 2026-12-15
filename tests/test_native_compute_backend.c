@@ -909,6 +909,347 @@ static void test_routing_then_encode(void)
     CHECK(nvmtl_pm4_emit_dispatch(&c, &s, &d) == NVMTL_PM4_ERR_WAVE64_NN);
 }
 
+/* ---- Stage 1B: the hardware-verified dispatch --------------------------------------------------------------------
+ *
+ * The Stage 1B hang was a packet-desynchronisation bug, not a bad packet: the emitter patched its three inputs at
+ * offsets 15/16, 41/42 and 45..48 instead of 38/39, 60/61 and 66..69. Dword 16 is the HEADER of the SET_SH_REG
+ * packet that programs COMPUTE_PGM_RSRC3 (0xC0017602) and dword 46 is the HEADER of the COMPUTE_NUM_THREAD_X packet.
+ * Writing isa >> 40 (0 for a low VA, 0x40 for the live probe's upper-half VA) over dword 16 left the register index
+ * 0x222 where the CP expected a header: it decoded a PKT0 NOP of 546 dwords (or 64, for a high VA) and walked past
+ * the end of the 80-dword IB. The tests below therefore do not merely compare bytes: they decode the emitted IB
+ * exactly as the CP does and require it to walk cleanly from dword 0 to DISPATCH_DIRECT and the tail. */
+
+/* The proven generator's packet, copied verbatim from tools/upstream34_layout/ib_preamble_packets.h
+ * (phxGfx11DispatchCommands). It is duplicated here on purpose: the test must fail if the emitter's reference table
+ * and the hardware-proven source ever drift apart, which a shared #include could not catch. */
+static const uint32_t kProvenPacket[78] = {
+    0xc0065800u, 0, 0xffffffffu, 0xff, 0, 0, 10, 0xc381,
+    0xc0037602u, 0x204, 0, 0, 0,
+    0xc0017602u, 0x218, 0,
+    0xc0017602u, 0x222, 0,
+    0xc0047602u, 0x224, 0, 0, 0, 0,
+    0xc0017900u, 0x22a, 0,
+    0xc0029b02u, 0x30000216, 0xffffffffu, 0xffffffffu,
+    0xc0029b02u, 0x30000219, 0xffffffffu, 0xffffffffu,
+    0xc0027602u, 0x20c, 0, 0,
+    0xc0017602u, 0x212, 0x400c0041u,
+    0xc0017602u, 0x213, 0x90u,
+    0xc0017602u, 0x207, 64,
+    0xc0017602u, 0x208, 1,
+    0xc0017602u, 0x209, 1,
+    0xc0017602u, 0x228, 0x3f0u,
+    0xc0047602u, 0x240, 0, 0, 64, 0x1003dfacu,
+    0xc0047602u, 0x244, 0, 0, 0, 0,
+    0xc0017602u, 0x215, 0,
+    0xc0031502u, 1, 1, 1, 1
+};
+
+/* The proven submission is 80 dwords: the 78-dword packet plus the 0xffff1000 NOP pair ib_preamble_probe.cpp
+ * writes at packets[pass][78..79] before submitting sizeof(packets[0]) == 320 bytes. */
+static const uint32_t kProvenTail[2] = { 0xffff1000u, 0xffff1000u };
+
+/* Decode one IB exactly as the CP's packet parser does and report whether it is well formed.
+ *
+ * Returns 0xFFFFFFFF on success, or the dword index where the walk left the IB. A PKT3 packet advances by
+ * 1 + ((header >> 16) & 0x3fff) + 1 dwords. A PKT0 NOP advances by 1 + (header & 0xffff). A type-2 filler
+ * advances by one. Any step that lands past the end of the IB is a failure -- which is exactly the Stage 1B bug.
+ *
+ * The proven tail dword 0xFFFF1000 is PKT3(PKT3_NOP, 0x3FFF): opcode 0x10 with a count field of 0x3FFF, i.e. the
+ * CP's "NOP to the end of the IB" terminator. The hardware-proven probe writes that pair as an 8-byte tail, which
+ * is only meaningful if the CP stops at the IB's declared size, so the walk models it as consuming the remainder.
+ * Any OTHER packet that claims more dwords than remain is a desync -- that is the Stage 1B failure mode. */
+static uint32_t cp_walk(const uint32_t *ib, uint32_t n, uint32_t *last_header, uint32_t *last_op,
+                        uint32_t *packets_seen)
+{
+    uint32_t i = 0;
+    uint32_t seen = 0;
+    *last_header = 0;
+    *last_op = 0xffffffffu;
+    while (i < n) {
+        const uint32_t h = ib[i];
+        const uint32_t type = (h >> 30) & 3u;
+        uint32_t step;
+        if (type == 3u) {
+            const uint32_t op = (h >> 8) & 0xffu;
+            const uint32_t count = (h >> 16) & 0x3fffu;
+            if (op == NVMTL_PKT3_OP_NOP && count == 0x3fffu) {
+                /* The proven terminator: consume the rest of the IB and stop. */
+                *last_header = i;
+                *last_op = op;
+                *packets_seen = seen + 1u;
+                return 0xffffffffu;
+            }
+            step = 1u + count + 1u;
+            *last_header = i;
+            *last_op = op;
+        } else if (type == 0u) {
+            step = 1u + (h & 0xffffu);
+            *last_header = i;
+            *last_op = 0u;
+        } else if (type == 2u) {
+            step = 1u;
+            *last_header = i;
+            *last_op = 0xfffffffdu;
+        } else {
+            return i;   /* type 1 is not a legal packet start on a compute ring */
+        }
+        if (i + step > n) return i;   /* the packet claims dwords past the end of the IB */
+        i += step;
+        seen++;
+    }
+    *packets_seen = seen;
+    return (i == n) ? 0xffffffffu : i;
+}
+
+/* Does the CP reach the DISPATCH_DIRECT packet? A stream that desyncs or stops early leaves the dispatch
+ * unexecuted, which is the other half of the Stage 1B failure: the queue's work never happens. */
+static int cp_reaches_dispatch(const uint32_t *ib, uint32_t n)
+{
+    uint32_t i = 0;
+    while (i < n) {
+        const uint32_t h = ib[i];
+        const uint32_t type = (h >> 30) & 3u;
+        if (type == 3u) {
+            const uint32_t op = (h >> 8) & 0xffu;
+            const uint32_t count = (h >> 16) & 0x3fffu;
+            if (op == NVMTL_PKT3_OP_DISPATCH_DIRECT) return 1;
+            if (op == NVMTL_PKT3_OP_NOP && count == 0x3fffu) return 0;
+            i += 1u + count + 1u;
+        } else if (type == 0u) {
+            i += 1u + (h & 0xffffu);
+        } else if (type == 2u) {
+            i += 1u;
+        } else {
+            return 0;
+        }
+    }
+    return 0;
+}
+
+static void test_verified_reference_matches_proven_source(void)
+{
+    /* The emitter's reference table and the hardware-proven packet must be the same 78 dwords. If this fails, the
+     * emitter is driving something other than what hardware executed. */
+    CHECK_EQ_U32(NVMTL_PM4_VERIFIED_CLEAR_DWORDS, 78u);
+    for (uint32_t i = 0; i < 78u; i++) CHECK_EQ_U32(nvmtl_pm4_verified_clear_reference[i], kProvenPacket[i]);
+
+    CHECK_EQ_U32(NVMTL_PM4_VERIFIED_CLEAR_TAIL_DWORDS, 2u);
+    CHECK_EQ_U32(NVMTL_PM4_VERIFIED_CLEAR_SUBMIT_DWORDS, 80u);
+    CHECK_EQ_U32(nvmtl_pm4_verified_clear_tail[0], kProvenTail[0]);
+    CHECK_EQ_U32(nvmtl_pm4_verified_clear_tail[1], kProvenTail[1]);
+
+    /* The parameterised offsets really point at the fields they name in the PROVEN packet, so a table edit cannot
+     * quietly move them. These read the proven source, not the emitter's copy. */
+    CHECK_EQ_U32(kProvenPacket[NVMTL_VC_PGM_HEADER], 0xc0027602u);
+    CHECK_EQ_U32(kProvenPacket[NVMTL_VC_PGM_REG], 0x20cu);
+    CHECK_EQ_U32(kProvenPacket[NVMTL_VC_USER0_HEADER], 0xc0047602u);
+    CHECK_EQ_U32(kProvenPacket[NVMTL_VC_USER0_REG], 0x240u);
+    CHECK_EQ_U32(kProvenPacket[NVMTL_VC_USER4_HEADER], 0xc0047602u);
+    CHECK_EQ_U32(kProvenPacket[NVMTL_VC_USER4_REG], 0x244u);
+    CHECK_EQ_U32(kProvenPacket[NVMTL_VC_DISPATCH], 0xc0031502u);
+    CHECK_EQ_U32(kProvenPacket[NVMTL_VC_INITIATOR], 0x1u);
+
+    /* And every OTHER header in the packet is a PKT3 header, never a value the emitter patches. This is the exact
+     * invariant the Stage 1B bug broke: dword 13 is the TMPRING_SIZE packet's header 0xC0017602 and must never
+     * receive an address. (Dword 15 is that packet's payload, which the old emitter overwrote with PGM_LO; that is
+     * what turned dword 16, the register index 0x222, into a PKT0 NOP count of 546.) */
+    CHECK_EQ_U32(kProvenPacket[13], 0xc0017602u);
+    CHECK_EQ_U32(kProvenPacket[14], 0x218u);
+    CHECK_EQ_U32(kProvenPacket[15], 0x0u);
+    CHECK_EQ_U32(kProvenPacket[16], 0xc0017602u);
+    CHECK_EQ_U32(kProvenPacket[17], 0x222u);
+    CHECK_EQ_U32(kProvenPacket[41], 0x212u);
+    CHECK_EQ_U32(kProvenPacket[42], 0x400c0041u);
+    CHECK_EQ_U32(kProvenPacket[45], 0x90u);
+}
+
+static void test_verified_clear_matches_reference(void)
+{
+    static uint32_t buf[256];
+    nvmtl_pm4_cmd c;
+    const uint32_t zero[4] = { 0, 0, 0, 0 };
+
+    /* A zero ISA VA is refused and writes nothing. */
+    CHECK(nvmtl_pm4_begin(&c, buf, 256) == NVMTL_PM4_OK);
+    CHECK(nvmtl_pm4_emit_verified_clear(&c, 0, 0, zero) == NVMTL_PM4_ERR_ARG);
+    CHECK_EQ_U32(c.count_dwords, 0);
+
+    /* Feed the proven generator's own inputs: the same shader/target/pattern the hardware-proven probe used. The
+     * emitter must then reproduce the proven IB dword for dword, INCLUDING the two NOP tail dwords. */
+    const uint64_t isa_va = 0x100000000ull;   /* 256-byte aligned, clear of the target */
+    const uint64_t out_va = 0x100002010ull;   /* 16-byte aligned, 4096 bytes past the ISA */
+    const uint32_t pat[4] = { 0x7800c0deu, 0x13579bdfu, 0x2468ace0u, 0xc001d00du };
+
+    CHECK(nvmtl_pm4_begin(&c, buf, 256) == NVMTL_PM4_OK);
+    CHECK(nvmtl_pm4_emit_verified_clear(&c, isa_va, out_va, pat) == NVMTL_PM4_OK);
+    CHECK_EQ_U32(c.count_dwords, NVMTL_PM4_VERIFIED_CLEAR_SUBMIT_DWORDS);
+
+    /* THE byte-for-byte assertion. Build the expected 80 dwords exactly as phxGfx11DispatchCommands plus its caller
+     * do, then require equality on every one of them. No field is skipped: a difference anywhere fails. */
+    uint32_t expected[80];
+    for (uint32_t i = 0; i < 78u; i++) expected[i] = kProvenPacket[i];
+    expected[38] = (uint32_t)(isa_va >> 8);
+    expected[39] = (uint32_t)(isa_va >> 40);
+    expected[60] = (uint32_t)out_va;
+    expected[61] = (uint32_t)(out_va >> 32) | 0x100000u;
+    for (uint32_t i = 0; i < 4; i++) expected[66 + i] = pat[i];
+    expected[78] = kProvenTail[0];
+    expected[79] = kProvenTail[1];
+
+    uint32_t mismatches = 0;
+    for (uint32_t i = 0; i < 80u; i++) {
+        if (buf[i] != expected[i]) {
+            fprintf(stderr, "  IB mismatch at dword %u: emitted 0x%08X, proven 0x%08X\n", i, buf[i], expected[i]);
+            mismatches++;
+        }
+    }
+    CHECK_EQ_U32(mismatches, 0);
+
+    /* The dispatch initiator is the PROVEN 0x1: COMPUTE_SHADER_EN only. Not one unproven bit. */
+    CHECK_EQ_U32(buf[NVMTL_VC_INITIATOR], NVMTL_VC_INITIATOR_PROVEN);
+    CHECK((buf[NVMTL_VC_INITIATOR] & NVMTL_INIT_CS_W32_EN) == 0);
+    CHECK((buf[NVMTL_VC_INITIATOR] & NVMTL_INIT_FORCE_START_AT_000) == 0);
+    CHECK((buf[NVMTL_VC_INITIATOR] & NVMTL_INIT_ORDER_MODE) == 0);
+    CHECK_EQ_U32(buf[NVMTL_VC_DISPATCH], NVMTL_VC_PKT3_DISPATCH);
+}
+
+static void test_verified_clear_walks_as_the_cp_does(void)
+{
+    /* The regression test for the Stage 1B hang. Emit a real dispatch and decode the IB with the CP's own packet
+     * rules: it must walk cleanly to the end, reach DISPATCH_DIRECT last, and never claim a dword past the IB. */
+    static uint32_t buf[256];
+    nvmtl_pm4_cmd c;
+    const uint32_t pat[4] = { 0x11111111u, 0x22222222u, 0x33333333u, 0x44444444u };
+
+    CHECK(nvmtl_pm4_begin(&c, buf, 256) == NVMTL_PM4_OK);
+    CHECK(nvmtl_pm4_emit_verified_clear(&c, 0x100000000ull, 0x100002010ull, pat) == NVMTL_PM4_OK);
+    CHECK_EQ_U32(c.count_dwords, 80u);
+
+    uint32_t last_header = 0, last_op = 0, seen = 0;
+    const uint32_t bad = cp_walk(buf, c.count_dwords, &last_header, &last_op, &seen);
+    if (bad != 0xffffffffu)
+        fprintf(stderr, "  CP walk desynced at dword %u (header 0x%08X)\n", bad, buf[bad]);
+    CHECK(bad == 0xffffffffu);          /* the walk consumed the IB exactly, with no overrun */
+    CHECK_EQ_U32(seen, 20u);            /* 19 packets in the 78-dword IB, then the terminator */
+    CHECK_EQ_U32(last_header, 78u);     /* the last header the CP sees is the proven tail NOP */
+    CHECK_EQ_U32(last_op, NVMTL_PKT3_OP_NOP);   /* ...which is a PKT3 NOP (opcode 0x10) */
+    CHECK(cp_reaches_dispatch(buf, c.count_dwords));   /* and the DISPATCH_DIRECT is actually executed */
+
+    /* Walk again with the tail excluded: the 78-dword packet alone must end exactly on DISPATCH_DIRECT. */
+    const uint32_t bad2 = cp_walk(buf, 78u, &last_header, &last_op, &seen);
+    CHECK(bad2 == 0xffffffffu);
+    CHECK_EQ_U32(last_header, NVMTL_VC_DISPATCH);
+    CHECK_EQ_U32(last_op, NVMTL_PKT3_OP_DISPATCH_DIRECT);
+    CHECK_EQ_U32(seen, 19u);
+
+    /* Every dword the CP treats as a header in the proven walk is one of the packet's real headers. If a patched
+     * value ever lands on a header position, this set changes and the test fails. */
+    static const uint32_t headers[19] = { 0, 8, 13, 16, 19, 25, 28, 32, 36, 40, 43, 46, 49, 52, 55, 58, 64, 70, 73 };
+    for (uint32_t i = 0; i < 19u; i++) {
+        const uint32_t h = buf[headers[i]];
+        CHECK_EQ_U32((h >> 30) & 3u, 3u);      /* every one is a type-3 packet header */
+        CHECK_EQ_U32(h, kProvenPacket[headers[i]]);   /* and it is the PROVEN header, unmodified */
+    }
+
+    /* ---- the bug, reproduced exactly ---------------------------------------------------------------
+     * Rebuild what the OLD emitter produced: patch the proven packet at the old offsets 15/16, 41/42 and 45..48.
+     * Then walk it with the same CP rules and require the walk to LEAVE the IB. This pins the regression to the
+     * real mechanism instead of a stand-in, and it fails if anyone "fixes" the walker to tolerate a desync. */
+    const uint64_t old_isa = 0x100000000ull;    /* the dry-run/low-VA case: isa >> 40 == 0 */
+    const uint64_t old_tgt = 0x100002010ull;
+    uint32_t old_ib[80];
+    for (uint32_t i = 0; i < 78u; i++) old_ib[i] = kProvenPacket[i];
+    old_ib[15] = (uint32_t)(old_isa >> 8);       /* the old PGM_LO offset: a payload */
+    old_ib[16] = (uint32_t)(old_isa >> 40);      /* the old PGM_HI offset: A PACKET HEADER (0 -> PKT0 NOP) */
+    old_ib[41] = (uint32_t)old_tgt;
+    old_ib[42] = (uint32_t)(old_tgt >> 32) | 0x100000u;
+    for (uint32_t i = 0; i < 4; i++) old_ib[45 + i] = pat[i];
+    old_ib[78] = old_ib[79] = NVMTL_PM4_VERIFIED_CLEAR_NOP;
+
+    CHECK_EQ_U32(old_ib[16], 0u);                /* dword 16 is now 0, not the proven 0xC0017602 header */
+    const uint32_t desync = cp_walk(old_ib, 80u, &last_header, &last_op, &seen);
+    CHECK(desync != 0xffffffffu);                /* the walk leaves the IB: this IS the hang */
+    CHECK(!cp_reaches_dispatch(old_ib, 80u));    /* and DISPATCH_DIRECT is never executed */
+
+    /* The high-VA case, which is what the live probe's arena actually is. isa >> 40 = 0x40 makes dword 16 a PKT0
+     * NOP with a 64-dword count: a different overrun, the same failure. */
+    uint32_t old_high[80];
+    for (uint32_t i = 0; i < 78u; i++) old_high[i] = kProvenPacket[i];
+    old_high[15] = (uint32_t)(0x402134500000ull >> 8);
+    old_high[16] = (uint32_t)(0x402134500000ull >> 40);
+    old_high[41] = (uint32_t)0x402134502010ull;
+    old_high[42] = (uint32_t)(0x402134502010ull >> 32) | 0x100000u;
+    for (uint32_t i = 0; i < 4; i++) old_high[45 + i] = pat[i];
+    old_high[78] = old_high[79] = NVMTL_PM4_VERIFIED_CLEAR_NOP;
+    CHECK_EQ_U32(old_high[16], 0x40u);
+    CHECK(cp_walk(old_high, 80u, &last_header, &last_op, &seen) != 0xffffffffu);
+    CHECK(!cp_reaches_dispatch(old_high, 80u));
+}
+
+static void test_verified_clear_refusals(void)
+{
+    static uint32_t buf[256];
+    nvmtl_pm4_cmd c;
+    const uint32_t pat[4] = { 1, 2, 3, 4 };
+
+    CHECK(nvmtl_pm4_begin(&c, buf, 256) == NVMTL_PM4_OK);
+    /* Unaligned ISA (the hardware wants 256-byte alignment). */
+    CHECK(nvmtl_pm4_emit_verified_clear(&c, 0x1001, 0x2000, pat) == NVMTL_PM4_ERR_ISA_UNALIGNED);
+    CHECK_EQ_U32(c.count_dwords, 0);
+    /* Target not 16-byte aligned. */
+    CHECK(nvmtl_pm4_emit_verified_clear(&c, 0x1000, 0x2004, pat) == NVMTL_PM4_ERR_ARG);
+    CHECK_EQ_U32(c.count_dwords, 0);
+    /* Addresses past the 48-bit GPUVM limit. */
+    CHECK(nvmtl_pm4_emit_verified_clear(&c, 1ull << 48, 0x2000, pat) == NVMTL_PM4_ERR_ARG);
+    CHECK_EQ_U32(c.count_dwords, 0);
+    /* The proven guard also refuses an ISA whose 4096 bytes would run past the 48-bit limit, and a target whose
+     * 1024-byte output would. The old emitter compared the START address against 1<<48 and let both through. */
+    CHECK(nvmtl_pm4_emit_verified_clear(&c, (1ull << 48) - 2048u, 0x2000, pat) == NVMTL_PM4_ERR_ARG);
+    CHECK_EQ_U32(c.count_dwords, 0);
+    CHECK(nvmtl_pm4_emit_verified_clear(&c, 0x1000, (1ull << 48) - 512u, pat) == NVMTL_PM4_ERR_ARG);
+    CHECK_EQ_U32(c.count_dwords, 0);
+    /* Overlapping ISA and output are refused: the clear would overwrite the code it is executing. */
+    CHECK(nvmtl_pm4_emit_verified_clear(&c, 0x100000000ull, 0x100000800ull, pat) == NVMTL_PM4_ERR_ARG);
+    CHECK_EQ_U32(c.count_dwords, 0);
+    CHECK(nvmtl_pm4_emit_verified_clear(&c, 0x100000000ull, 0x0ffffff00ull, pat) == NVMTL_PM4_ERR_ARG);
+    CHECK_EQ_U32(c.count_dwords, 0);
+    /* NULL pattern. */
+    CHECK(nvmtl_pm4_emit_verified_clear(&c, 0x1000, 0x2000, NULL) == NVMTL_PM4_ERR_ARG);
+    /* Too small a buffer: refused with nothing written. The requirement is the 80-dword SUBMISSION, not the
+     * 78-dword packet, so a 78-dword buffer must be refused. */
+    nvmtl_pm4_cmd small;
+    CHECK(nvmtl_pm4_begin(&small, buf, NVMTL_PM4_VERIFIED_CLEAR_SUBMIT_DWORDS - 1) == NVMTL_PM4_OK);
+    CHECK(nvmtl_pm4_emit_verified_clear(&small, 0x1000, 0x2000, pat) == NVMTL_PM4_ERR_OVERFLOW);
+    CHECK_EQ_U32(small.count_dwords, 0);
+    CHECK(nvmtl_pm4_begin(&small, buf, NVMTL_PM4_VERIFIED_CLEAR_SUBMIT_DWORDS) == NVMTL_PM4_OK);
+    CHECK(nvmtl_pm4_emit_verified_clear(&small, 0x1000, 0x2000, pat) == NVMTL_PM4_OK);
+    CHECK_EQ_U32(small.count_dwords, NVMTL_PM4_VERIFIED_CLEAR_SUBMIT_DWORDS);
+}
+
+static void test_verified_clear_preserves_prior_contents(void)
+{
+    /* A verified dispatch appended after other packets must not disturb them, and the patched fields must be the
+     * dispatch's own -- the offset bug would have written into whatever happened to precede it. */
+    static uint32_t buf[256];
+    nvmtl_pm4_cmd c;
+    const uint32_t pat[4] = { 0xaaaabbbbu, 0xccccddddu, 0xeeeeffffu, 0x12345678u };
+
+    CHECK(nvmtl_pm4_begin(&c, buf, 256) == NVMTL_PM4_OK);
+    for (uint32_t i = 0; i < 8u; i++) buf[i] = 0xdead0000u + i;   /* a prior packet's bytes */
+    c.count_dwords = 8;
+    CHECK(nvmtl_pm4_emit_verified_clear(&c, 0x200000000ull, 0x200002010ull, pat) == NVMTL_PM4_OK);
+    CHECK_EQ_U32(c.count_dwords, 88u);
+    for (uint32_t i = 0; i < 8u; i++) CHECK_EQ_U32(buf[i], 0xdead0000u + i);
+    CHECK_EQ_U32(buf[8 + NVMTL_VC_PGM_LO_VALUE], (uint32_t)(0x200000000ull >> 8));
+    CHECK_EQ_U32(buf[8 + NVMTL_VC_PGM_HI_VALUE], (uint32_t)(0x200000000ull >> 40));
+    CHECK_EQ_U32(buf[8 + NVMTL_VC_TARGET_LO], (uint32_t)0x200002010ull);
+    CHECK_EQ_U32(buf[8 + NVMTL_VC_TARGET_HI], (uint32_t)(0x200002010ull >> 32) | 0x100000u);
+    for (uint32_t i = 0; i < 4u; i++) CHECK_EQ_U32(buf[8 + NVMTL_VC_PATTERN + i], pat[i]);
+    /* The whole appended region still walks as a CP packet sequence once the prefix is skipped. */
+    uint32_t lh = 0, lo = 0, seen = 0;
+    CHECK(cp_walk(buf + 8, 80u, &lh, &lo, &seen) == 0xffffffffu);
+}
+
 int main(void)
 {
     test_selection_default_is_radv();
@@ -933,6 +1274,12 @@ int main(void)
     test_transport_failure_propagation();
     test_end_to_end_vecadd();
     test_routing_then_encode();
+
+    test_verified_reference_matches_proven_source();
+    test_verified_clear_matches_reference();
+    test_verified_clear_walks_as_the_cp_does();
+    test_verified_clear_refusals();
+    test_verified_clear_preserves_prior_contents();
 
     if (g_failures) {
         fprintf(stderr, "\n%d of %d checks FAILED\n", g_failures, g_checks);
