@@ -446,6 +446,135 @@ void testBar0FallbackPlanner() {
     CHECK(!vcn::planArenaRegion(~0ull - 4ull, kAperLen, 0, PHXN_VCN_MAX_MC_ARENA).ok);
 }
 
+// ---- 7. the high-UMA -> 64 MiB -> BAR0 candidate chain and OOM fail-closed --------------------------------
+void testCoherentCandidateFallbackChain() {
+    constexpr uint64_t kAperLen = 0x10000000ull;   // 256 MiB BAR0
+    vcn::CoherentArenaCandidate c[vcn::kMaxCoherentArenaCandidates];
+
+    // Opt-in 128 MiB high-UMA with UMA admitted: 128 MiB UMA -> 64 MiB UMA -> 58 MiB BAR0 fallback.
+    uint32_t n = vcn::planCoherentArenaCandidates(true, true, kWindowsEnd, kAperLen, kLiveFbSize,
+                                                  PHXN_VCN_MAX_MC_ARENA, c,
+                                                  vcn::kMaxCoherentArenaCandidates);
+    CHECK_EQ(n, 3u);
+    CHECK_EQ(c[0].backing, uint32_t(vcn::CoherentArenaCandidate::BackingUma));
+    CHECK_EQ(c[0].bytes, 128ull << 20);
+    CHECK_EQ(c[0].off, 0ull);
+    CHECK_EQ(c[1].backing, uint32_t(vcn::CoherentArenaCandidate::BackingUma));
+    CHECK_EQ(c[1].bytes, 64ull << 20);
+    CHECK_EQ(c[1].off, 0ull);
+    CHECK_EQ(c[2].backing, uint32_t(vcn::CoherentArenaCandidate::BackingBar0));
+    CHECK_EQ(c[2].bytes, 58ull << 20);
+    CHECK_EQ(c[2].off, kExpectedOff);
+
+    // Legacy source=0 must keep the hardware-proven 58 MiB BAR0 carve-out even when UMA is admitted.
+    n = vcn::planCoherentArenaCandidates(false, true, kWindowsEnd, kAperLen, kLiveFbSize,
+                                         PHXN_VCN_MAX_MC_ARENA, c,
+                                         vcn::kMaxCoherentArenaCandidates);
+    CHECK_EQ(n, 1u);
+    CHECK_EQ(c[0].backing, uint32_t(vcn::CoherentArenaCandidate::BackingBar0));
+    CHECK_EQ(c[0].bytes, 58ull << 20);
+    CHECK_EQ(c[0].off, kExpectedOff);
+
+    // High-UMA requested but UMA off/unavailable: graceful 58 MiB BAR0 fallback only.
+    n = vcn::planCoherentArenaCandidates(true, false, kWindowsEnd, kAperLen, kLiveFbSize,
+                                         PHXN_VCN_MAX_MC_ARENA, c,
+                                         vcn::kMaxCoherentArenaCandidates);
+    CHECK_EQ(n, 1u);
+    CHECK_EQ(c[0].backing, uint32_t(vcn::CoherentArenaCandidate::BackingBar0));
+    CHECK_EQ(c[0].bytes, 58ull << 20);
+    CHECK_EQ(c[0].off, kExpectedOff);
+
+    // No BAR0 aperture: only the two UMA attempts remain; a caller that fails both has zero candidates left.
+    n = vcn::planCoherentArenaCandidates(true, true, kWindowsEnd, 0, kLiveFbSize,
+                                         PHXN_VCN_MAX_MC_ARENA, c,
+                                         vcn::kMaxCoherentArenaCandidates);
+    CHECK_EQ(n, 2u);
+    CHECK_EQ(c[0].bytes, 128ull << 20);
+    CHECK_EQ(c[1].bytes, 64ull << 20);
+
+    // Zero cap or null output: fail closed, no candidates; a short output buffer never overruns.
+    CHECK_EQ(vcn::planCoherentArenaCandidates(true, true, kWindowsEnd, kAperLen, kLiveFbSize, 0, c,
+                                              vcn::kMaxCoherentArenaCandidates),
+             0u);
+    CHECK_EQ(vcn::planCoherentArenaCandidates(true, true, kWindowsEnd, kAperLen, kLiveFbSize,
+                                              PHXN_VCN_MAX_MC_ARENA, nullptr, 3),
+             0u);
+    n = vcn::planCoherentArenaCandidates(true, true, kWindowsEnd, kAperLen, kLiveFbSize,
+                                         PHXN_VCN_MAX_MC_ARENA, c, 1);
+    CHECK_EQ(n, 1u);
+    CHECK_EQ(c[0].bytes, 128ull << 20);
+
+    // No backing at all (source=0 and no BAR0 room) is fail-closed.
+    CHECK_EQ(vcn::planCoherentArenaCandidates(false, true, kWindowsEnd, kExpectedOff, kLiveFbSize,
+                                              PHXN_VCN_MAX_MC_ARENA, c,
+                                              vcn::kMaxCoherentArenaCandidates),
+             0u);
+}
+
+void testCoherentArenaOomFailsClosed() {
+    Sim sim;
+    GeometryBackend be;
+    vcn::Device dev;
+    CHECK(dev.init(sim.os, &be) == Status::Ok);
+    dev.setGate(true);
+    dev.noteFirmwareLoaded(0x80000000ull, 403600);
+
+    // No pool could be reserved (OOM / no geometry): every create fails closed, no active context remains.
+    const vcn::CtxInfo none{};
+    phxn_vcn_ctx_out out{};
+    uint32_t handle = 0;
+    const phxn_vcn_ctx_in hd = mkCoherent(1920, 1080, 16);
+    CHECK(dev.create(1, hd, none, false, false, &handle, &out) == Status::NoResources);
+    CHECK_EQ(out.status, static_cast<uint32_t>(Status::NoResources));
+    CHECK_EQ(handle, 0u);
+    CHECK_EQ(dev.ctxActive(), 0u);
+    CHECK_EQ(be.powerUps, 0u);
+    dev.destroy();
+
+    // A pool that exists but cannot satisfy the kernel's arena charge (OOM) also fails closed.
+    struct SmallBackend final : public vcn::Backend {
+        GeometryBackend inner;
+        Status powerUp() override { return inner.powerUp(); }
+        Status powerDown() override { return inner.powerDown(); }
+        Status kernelRing(uint32_t **kva, uint32_t *dw, uint64_t *mc, uint64_t *va, uint32_t *fdw) override {
+            return inner.kernelRing(kva, dw, mc, va, fdw);
+        }
+        Status kick(uint64_t seq) override { return inner.kick(seq); }
+        Status ringRptr(uint32_t *out) override { return inner.ringRptr(out); }
+        Status programVmid(uint32_t vmid, uint64_t pt) override { return inner.programVmid(vmid, pt); }
+        uint32_t fenceValue() override { return inner.fenceValue(); }
+        uint64_t initialWptr() const override { return inner.initialWptr(); }
+        uint64_t coherentPtRoot() const override { return inner.coherentPtRoot(); }
+        Status arenaAlloc(uint64_t bytes, uint32_t *idOut, uint64_t *mcBaseOut, uint64_t *bytesOut) override {
+            if (bytes > (4ull << 20)) return Status::NoResources;
+            return inner.arenaAlloc(bytes, idOut, mcBaseOut, bytesOut);
+        }
+        Status arenaFree(uint32_t id) override { return inner.arenaFree(id); }
+        Status arenaCopy(uint32_t id, uint64_t off, void *buf, uint32_t bytes, bool toArena) override {
+            return inner.arenaCopy(id, off, buf, bytes, toArena);
+        }
+        Status arenaCopyBulk(uint32_t id, uint64_t off, void *buf, uint32_t bytes, bool toArena) override {
+            return inner.arenaCopyBulk(id, off, buf, bytes, toArena);
+        }
+    };
+    Sim sim2;
+    SmallBackend small;
+    small.inner.plan();
+    small.inner.regionBytes = 4ull << 20;
+    small.inner.store.assign(4ull << 20, 0);
+    vcn::Device dev2;
+    CHECK(dev2.init(sim2.os, &small) == Status::Ok);
+    dev2.setGate(true);
+    dev2.noteFirmwareLoaded(0x80000000ull, 403600);
+    const phxn_vcn_ctx_in big = mkCoherent(1920, 1080, 16);
+    phxn_vcn_ctx_out out2{};
+    uint32_t h2 = 0;
+    CHECK(dev2.create(1, big, none, false, false, &h2, &out2) == Status::NoResources);
+    CHECK_EQ(out2.status, static_cast<uint32_t>(Status::NoResources));
+    CHECK_EQ(dev2.ctxActive(), 0u);
+    dev2.destroy();
+}
+
 } // namespace
 
 int main() {
@@ -455,6 +584,8 @@ int main() {
     testHostPoolExhaustion();
     testFourKCap();
     testBar0FallbackPlanner();
+    testCoherentCandidateFallbackChain();
+    testCoherentArenaOomFailsClosed();
     printf("test_vcn_arena: OK\n");
     return 0;
 }
