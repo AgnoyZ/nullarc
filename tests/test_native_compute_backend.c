@@ -28,6 +28,8 @@
 
 #include "nvmtl_compute_backend.h"
 #include "nvmtl_pm4_compute.h"
+#include "nvmtl_gfx1103_vecadd_u32.h"
+#include "nvmtl_gfx1103_reduce_u32.h"
 
 static int g_failures;
 static int g_checks;
@@ -1250,6 +1252,228 @@ static void test_verified_clear_preserves_prior_contents(void)
     CHECK(cp_walk(buf + 8, 80u, &lh, &lo, &seen) == 0xffffffffu);
 }
 
+/* ---- Stage 1C: multi-buffer Wave32 dispatch ---------------------------------------------------------------------- */
+
+/* A Stage 1C dispatch shaped like the extracted vecadd kernel: two BDAs, a count, and the compiler's own RSRC
+ * words. The ISA is a stand-in that ends in s_endpgm; the real bytes live in nvmtl_gfx1103_vecadd_u32.h and are
+ * checked separately by test_stage1c_extracted_headers(). */
+static uint32_t g_stage1c_isa[8] = {
+    0xD6460000u, 0x04010C07u, 0xBF870001u, 0x7D980006u,
+    0xBFA50018u, 0x3402009Fu, 0xBF8903F7u, NVMTL_GFX11_S_ENDPGM
+};
+
+static void make_stage1c(nvmtl_pm4_stage1c_dispatch *d)
+{
+    memset(d, 0, sizeof *d);
+    d->isa = g_stage1c_isa;
+    d->isa_dwords = (uint32_t)(sizeof g_stage1c_isa / sizeof g_stage1c_isa[0]);
+    d->isa_gpu_va = 0x0000000200000000ull;   /* 256-byte aligned */
+    /* The compiler's words for the extracted vecadd_u32 kernel. */
+    d->rsrc1 = 0x202C0001u;
+    d->rsrc2 = 0x0000008Eu;                  /* USER_SGPR 7 */
+    d->rsrc3 = 0x00000030u;
+    d->resource_limits = 0u;
+    d->wave_size = 32;
+    d->tg_size[0] = 64; d->tg_size[1] = 1; d->tg_size[2] = 1;
+    d->n_user_data = 7;
+    d->user_data[0] = 0x11110000u; d->user_data[1] = 0x00000002u;   /* A */
+    d->user_data[2] = 0x22220000u; d->user_data[3] = 0x00000002u;   /* B */
+    d->user_data[4] = 0x33330000u; d->user_data[5] = 0x00000002u;   /* C */
+    d->user_data[6] = 4096u;                                        /* count */
+    d->grid[0] = 64; d->grid[1] = 1; d->grid[2] = 1;
+}
+
+static void test_stage1c_preamble_is_the_proven_one(void)
+{
+    /* The Stage 1C preamble must be byte-identical to the proven clear's first dwords, up to COMPUTE_PGM_LO. */
+    CHECK_EQ_U32(nvmtl_pm4_stage1c_preamble_dwords, (uint32_t)NVMTL_VC_PGM_HEADER);
+    for (uint32_t i = 0; i < nvmtl_pm4_stage1c_preamble_dwords; i++)
+        CHECK_EQ_U32(nvmtl_pm4_stage1c_preamble[i], nvmtl_pm4_verified_clear_reference[i]);
+
+    /* And the ACQUIRE_MEM at its head is still the word mesboot.c's compute ring uses. */
+    CHECK_EQ_U32(nvmtl_pm4_stage1c_preamble[0], 0xC0065800u);
+    CHECK_EQ_U32(nvmtl_pm4_stage1c_preamble[7], NVMTL_ACQUIRE_GCR_CNTL);
+}
+
+static void test_stage1c_emit(void)
+{
+    nvmtl_pm4_stage1c_dispatch d;
+    make_stage1c(&d);
+
+    static uint32_t buf[256];
+    nvmtl_pm4_cmd c;
+    CHECK(nvmtl_pm4_begin(&c, buf, 256) == NVMTL_PM4_OK);
+
+    const uint32_t expected = nvmtl_pm4_stage1c_dwords(&d);
+    CHECK(nvmtl_pm4_emit_compute_dispatch_bda(&c, &d) == NVMTL_PM4_OK);
+    CHECK_EQ_U32(c.count_dwords, expected);
+
+    uint32_t k = 0;
+
+    /* 1. The proven preamble, verbatim. */
+    for (uint32_t i = 0; i < nvmtl_pm4_stage1c_preamble_dwords; i++) CHECK_EQ_U32(buf[k++], nvmtl_pm4_stage1c_preamble[i]);
+
+    /* 2. COMPUTE_PGM_LO / HI as one n=3 packet, the proven shape. */
+    CHECK_EQ_U32(buf[k++], NVMTL_VC_PKT3_SET_SH_REG_N3);
+    CHECK_EQ_U32(buf[k++], NVMTL_VC_SH_PGM_LO);
+    CHECK_EQ_U32(buf[k++], (uint32_t)(d.isa_gpu_va >> 8));
+    CHECK_EQ_U32(buf[k++], (uint32_t)(d.isa_gpu_va >> 40));
+
+    /* 3. The compiler's RSRC words, not re-derived. */
+    CHECK_EQ_U32(buf[k++], 0xC0017602u); CHECK_EQ_U32(buf[k++], NVMTL_SH_COMPUTE_PGM_RSRC1); CHECK_EQ_U32(buf[k++], d.rsrc1);
+    CHECK_EQ_U32(buf[k++], 0xC0017602u); CHECK_EQ_U32(buf[k++], NVMTL_SH_COMPUTE_PGM_RSRC2); CHECK_EQ_U32(buf[k++], d.rsrc2);
+    CHECK_EQ_U32(buf[k++], 0xC0017602u); CHECK_EQ_U32(buf[k++], NVMTL_SH_COMPUTE_PGM_RSRC3); CHECK_EQ_U32(buf[k++], d.rsrc3);
+
+    /* 4. RESOURCE_LIMITS and the real workgroup shape. */
+    CHECK_EQ_U32(buf[k++], 0xC0017602u); CHECK_EQ_U32(buf[k++], NVMTL_SH_COMPUTE_RESOURCE_LIMITS); CHECK_EQ_U32(buf[k++], d.resource_limits);
+    CHECK_EQ_U32(buf[k++], 0xC0017602u); CHECK_EQ_U32(buf[k++], NVMTL_SH_COMPUTE_NUM_THREAD_X); CHECK_EQ_U32(buf[k++], 64u);
+    CHECK_EQ_U32(buf[k++], 0xC0017602u); CHECK_EQ_U32(buf[k++], NVMTL_SH_COMPUTE_NUM_THREAD_Y); CHECK_EQ_U32(buf[k++], 1u);
+    CHECK_EQ_U32(buf[k++], 0xC0017602u); CHECK_EQ_U32(buf[k++], NVMTL_SH_COMPUTE_NUM_THREAD_Z); CHECK_EQ_U32(buf[k++], 1u);
+
+    /* 5. USER_DATA_0..6: the BDA lo/hi pairs and the count, in the compiler's order. */
+    for (uint32_t i = 0; i < d.n_user_data; i++) {
+        CHECK_EQ_U32(buf[k++], 0xC0017602u);
+        CHECK_EQ_U32(buf[k++], NVMTL_SH_COMPUTE_USER_DATA_0 + i);
+        CHECK_EQ_U32(buf[k++], d.user_data[i]);
+    }
+
+    /* 6. DISPATCH_DIRECT with CS_W32_EN and nothing else beyond the proven COMPUTE_SHADER_EN. */
+    CHECK_EQ_U32(buf[k++], NVMTL_VC_PKT3_DISPATCH);
+    CHECK_EQ_U32(buf[k++], 64u);
+    CHECK_EQ_U32(buf[k++], 1u);
+    CHECK_EQ_U32(buf[k++], 1u);
+    CHECK_EQ_U32(buf[k++], NVMTL_INIT_COMPUTE_SHADER_EN | NVMTL_INIT_CS_W32_EN);
+    CHECK_EQ_U32(buf[k - 1], 0x8001u);   /* the exact initiator word */
+
+    /* 7. The proven 0xffff1000 tail. */
+    CHECK_EQ_U32(buf[k++], 0xffff1000u);
+    CHECK_EQ_U32(buf[k++], 0xffff1000u);
+    CHECK_EQ_U32(k, expected);
+
+    /* The whole thing decodes as a CP packet stream that ends on the proven terminator after a DISPATCH_DIRECT. */
+    uint32_t lh = 0, lo = 0, seen = 0;
+    CHECK(cp_walk(buf, c.count_dwords, &lh, &lo, &seen) == 0xffffffffu);
+    CHECK_EQ_U32(lo, NVMTL_PKT3_OP_NOP);
+}
+
+static void test_stage1c_refusals(void)
+{
+    nvmtl_pm4_stage1c_dispatch d;
+    static uint32_t buf[256];
+    nvmtl_pm4_cmd c;
+
+    make_stage1c(&d);
+
+    /* A wave64 shader is refused before anything is written. */
+    nvmtl_pm4_stage1c_dispatch b = d; b.wave_size = 64;
+    CHECK(nvmtl_pm4_stage1c_validate(&b) == NVMTL_PM4_ERR_WAVE_SIZE);
+    /* So is a wave64 NN/MPS shader. */
+    b = d; b.nn_shader = 1; b.wave_size = 64;
+    CHECK(nvmtl_pm4_stage1c_validate(&b) == NVMTL_PM4_ERR_WAVE64_NN);
+
+    /* An ISA that does not end in s_endpgm is refused: this is the truncated/mis-parsed case. */
+    static uint32_t bad_isa[8];
+    memcpy(bad_isa, g_stage1c_isa, sizeof bad_isa);
+    bad_isa[7] = 0xDEADBEEFu;
+    b = d; b.isa = bad_isa;
+    CHECK(nvmtl_pm4_stage1c_validate(&b) == NVMTL_PM4_ERR_ISA_TERMINATOR);
+
+    /* An unaligned ISA VA, an empty ISA, a zero dimension and a user-data mismatch are all refused. */
+    b = d; b.isa_gpu_va = 0x200000080ull;
+    CHECK(nvmtl_pm4_stage1c_validate(&b) == NVMTL_PM4_ERR_ISA_UNALIGNED);
+    b = d; b.isa = NULL;
+    CHECK(nvmtl_pm4_stage1c_validate(&b) == NVMTL_PM4_ERR_ISA_EMPTY);
+    b = d; b.grid[0] = 0;
+    CHECK(nvmtl_pm4_stage1c_validate(&b) == NVMTL_PM4_ERR_DIM);
+    b = d; b.tg_size[0] = 0;
+    CHECK(nvmtl_pm4_stage1c_validate(&b) == NVMTL_PM4_ERR_TG_SIZE);
+
+    /* RSRC2 declares USER_SGPR 7; supplying six user-data words is a mismatch, not a silent short read. */
+    b = d; b.n_user_data = 6;
+    CHECK(nvmtl_pm4_stage1c_validate(&b) == NVMTL_PM4_ERR_USER_SGPR);
+    b = d; b.n_user_data = NVMTL_PM4_MAX_USER_DATA + 1;
+    CHECK(nvmtl_pm4_stage1c_validate(&b) == NVMTL_PM4_ERR_USER_SGPR);
+
+    CHECK(nvmtl_pm4_stage1c_validate(NULL) == NVMTL_PM4_ERR_ARG);
+
+    /* A refused emission leaves the buffer exactly as it was. */
+    CHECK(nvmtl_pm4_begin(&c, buf, 256) == NVMTL_PM4_OK);
+    c.count_dwords = 4;
+    b = d; b.wave_size = 64;
+    CHECK(nvmtl_pm4_emit_compute_dispatch_bda(&c, &b) == NVMTL_PM4_ERR_WAVE_SIZE);
+    CHECK_EQ_U32(c.count_dwords, 4u);
+
+    /* A buffer one dword too small is refused whole. */
+    nvmtl_pm4_cmd small;
+    CHECK(nvmtl_pm4_begin(&small, buf, nvmtl_pm4_stage1c_dwords(&d) - 1u) == NVMTL_PM4_OK);
+    CHECK(nvmtl_pm4_emit_compute_dispatch_bda(&small, &d) == NVMTL_PM4_ERR_OVERFLOW);
+    CHECK_EQ_U32(small.count_dwords, 0u);
+}
+
+static void test_stage1c_bda_user_data(void)
+{
+    const nvmtl_pm4_bda bdas[3] = {
+        { .bda = 0x00000002AAAA0000ull, .scalar = 0 },
+        { .bda = 0x00000002BBBB0000ull, .scalar = 0 },
+        { .bda = 0x00000002CCCC0000ull, .scalar = 0 },
+    };
+    uint32_t out[NVMTL_PM4_MAX_USER_DATA];
+    memset(out, 0, sizeof out);
+
+    const uint32_t n = nvmtl_pm4_build_bda_user_data(bdas, 3, 1, 4096u, out);
+    CHECK_EQ_U32(n, 7u);
+    /* Low dword first, then high: the order ACO assigns to a 64-bit push constant. */
+    CHECK_EQ_U32(out[0], 0xAAAA0000u);
+    CHECK_EQ_U32(out[1], 0x00000002u);
+    CHECK_EQ_U32(out[2], 0xBBBB0000u);
+    CHECK_EQ_U32(out[3], 0x00000002u);
+    CHECK_EQ_U32(out[4], 0xCCCC0000u);
+    CHECK_EQ_U32(out[5], 0x00000002u);
+    CHECK_EQ_U32(out[6], 4096u);
+
+    /* Nine BDAs plus a scalar is 19 words, over the 16-register limit: refused rather than truncated. */
+    nvmtl_pm4_bda many[9];
+    for (int i = 0; i < 9; i++) many[i] = (nvmtl_pm4_bda){ .bda = (uint64_t)i, .scalar = 0 };
+    CHECK_EQ_U32(nvmtl_pm4_build_bda_user_data(many, 9, 1, 0u, out), 0u);
+    CHECK_EQ_U32(nvmtl_pm4_build_bda_user_data(NULL, 1, 0, 0u, out), 0u);
+    CHECK_EQ_U32(nvmtl_pm4_build_bda_user_data(bdas, 3, 0, 0u, NULL), 0u);
+
+    /* No scalar: just the three pairs. */
+    CHECK_EQ_U32(nvmtl_pm4_build_bda_user_data(bdas, 3, 0, 0u, out), 6u);
+}
+
+static void test_stage1c_extracted_headers(void)
+{
+    /* The extracted kernels are real compiler output, so their invariants can be asserted without a GPU. Each
+     * header is checked for: a Wave32 wave size, an ISA that ends in s_endpgm, an ISA length that is a whole number
+     * of dwords, and an RSRC2 USER_SGPR that matches the kernel's documented push-constant block. */
+    CHECK_EQ_U32(NVMTL_GFX1103_VECADD_U32_WAVE_SIZE, 32u);
+    CHECK_EQ_U32(NVMTL_GFX1103_VECADD_U32_ISA_BYTES % 4u, 0u);
+    CHECK_EQ_U32(NVMTL_GFX1103_VECADD_U32_ISA_DWORDS * 4u, NVMTL_GFX1103_VECADD_U32_ISA_BYTES);
+    CHECK_EQ_U32(nvmtl_gfx1103_vecadd_u32_isa[NVMTL_GFX1103_VECADD_U32_ISA_DWORDS - 1u], NVMTL_GFX11_S_ENDPGM);
+    /* Three BDAs (6 words) plus a count = 7 user SGPRs. */
+    CHECK_EQ_U32(NVMTL_GFX1103_VECADD_U32_USER_SGPR, 7u);
+    CHECK_EQ_U32((NVMTL_GFX1103_VECADD_U32_RSRC2 & NVMTL_RSRC2_USER_SGPR_MASK) >> NVMTL_RSRC2_USER_SGPR_SHIFT, 7u);
+    /* The wave32 VGPR encoding: (vgprs - 1) / 8 must equal the RSRC1 field. */
+    CHECK_EQ_U32(NVMTL_GFX1103_VECADD_U32_RSRC1 & NVMTL_RSRC1_VGPRS_MASK,
+                 (NVMTL_GFX1103_VECADD_U32_VGPRS - 1u) / 8u);
+
+    CHECK_EQ_U32(NVMTL_GFX1103_REDUCE_U32_WAVE_SIZE, 32u);
+    CHECK_EQ_U32(NVMTL_GFX1103_REDUCE_U32_ISA_BYTES % 4u, 0u);
+    CHECK_EQ_U32(nvmtl_gfx1103_reduce_u32_isa[NVMTL_GFX1103_REDUCE_U32_ISA_DWORDS - 1u], NVMTL_GFX11_S_ENDPGM);
+    /* Two BDAs (4 words) plus a count = 5 user SGPRs. */
+    CHECK_EQ_U32(NVMTL_GFX1103_REDUCE_U32_USER_SGPR, 5u);
+    CHECK_EQ_U32((NVMTL_GFX1103_REDUCE_U32_RSRC2 & NVMTL_RSRC2_USER_SGPR_MASK) >> NVMTL_RSRC2_USER_SGPR_SHIFT, 5u);
+    CHECK_EQ_U32(NVMTL_GFX1103_REDUCE_U32_RSRC1 & NVMTL_RSRC1_VGPRS_MASK,
+                 (NVMTL_GFX1103_REDUCE_U32_VGPRS - 1u) / 8u);
+    /* The reduce kernel really uses LDS, which is why its RSRC2 LDS field is non-zero. */
+    CHECK(NVMTL_GFX1103_REDUCE_U32_LDS_BYTES > 0u);
+    CHECK(((NVMTL_GFX1103_REDUCE_U32_RSRC2 & NVMTL_RSRC2_LDS_SIZE_MASK) >> NVMTL_RSRC2_LDS_SIZE_SHIFT) > 0u);
+    /* ... and the vecadd kernel does not. */
+    CHECK_EQ_U32(NVMTL_GFX1103_VECADD_U32_LDS_BYTES, 0u);
+    CHECK_EQ_U32((NVMTL_GFX1103_VECADD_U32_RSRC2 & NVMTL_RSRC2_LDS_SIZE_MASK) >> NVMTL_RSRC2_LDS_SIZE_SHIFT, 0u);
+}
+
 int main(void)
 {
     test_selection_default_is_radv();
@@ -1280,6 +1504,12 @@ int main(void)
     test_verified_clear_walks_as_the_cp_does();
     test_verified_clear_refusals();
     test_verified_clear_preserves_prior_contents();
+
+    test_stage1c_preamble_is_the_proven_one();
+    test_stage1c_emit();
+    test_stage1c_refusals();
+    test_stage1c_bda_user_data();
+    test_stage1c_extracted_headers();
 
     if (g_failures) {
         fprintf(stderr, "\n%d of %d checks FAILED\n", g_failures, g_checks);

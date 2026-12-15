@@ -168,6 +168,11 @@ extern "C" {
 #define NVMTL_PM4_MAX_SGPRS          128u
 #define NVMTL_PM4_MAX_DIM            0xFFFFFFFFu
 
+/* The gfx11 shader terminator. Every gfx11 shader ends in s_endpgm, and ACO pads after it with s_nop 0. The Stage 1C
+ * encoder refuses an ISA whose last dword is not s_endpgm, so a truncated or mis-parsed kernel cannot be dispatched. */
+#define NVMTL_GFX11_S_ENDPGM         0xBFB00000u
+#define NVMTL_GFX11_S_NOP            0xBF9F0000u
+
 /* ---- status ------------------------------------------------------------------------------------------------------ */
 
 typedef enum {
@@ -186,7 +191,8 @@ typedef enum {
     NVMTL_PM4_ERR_USER_SGPR,      /* user_sgpr_count outside 0..16 */
     NVMTL_PM4_ERR_RSRC,           /* a pre-computed rsrc word contradicts the shader */
     NVMTL_PM4_ERR_TRANSPORT,      /* the transport refused a submit or a wait */
-    NVMTL_PM4_ERR_STATE           /* an operation ran out of order (dispatch before bind, ...) */
+    NVMTL_PM4_ERR_STATE,          /* an operation ran out of order (dispatch before bind, ...) */
+    NVMTL_PM4_ERR_ISA_TERMINATOR  /* the ISA does not end in s_endpgm: truncated or mis-parsed */
 } nvmtl_pm4_status;
 
 const char *nvmtl_pm4_status_name(nvmtl_pm4_status s);
@@ -367,6 +373,101 @@ extern const uint32_t nvmtl_pm4_verified_clear_tail[NVMTL_PM4_VERIFIED_CLEAR_TAI
 
 void nvmtl_pm4_buffer_descriptor(uint64_t gpu_va, uint32_t num_records, uint32_t stride_bytes,
                                  uint32_t out[4]);
+
+/* ---- Stage 1C: general multi-buffer Wave32 compute dispatch ------------------------------------------------------
+ *
+ * nvmtl_pm4_emit_compute_dispatch_bda() drives a kernel that takes 64-bit GPUVM buffer-device-addresses in its
+ * COMPUTE_USER_DATA registers, which is what RADV/ACO produces for a SPIR-V kernel that uses
+ * GL_EXT_buffer_reference with a push-constant block of buffer references. The ISA and the three RSRC words it is
+ * given come from tools/radv_isa_extract.c + tools/radv_isa_extract.py, i.e. from the project's own live RADV/ACO
+ * compiler, never from a hand-written opcode.
+ *
+ * The preamble is the hardware-proven gfx1103 one (see nvmtl_pm4_emit_verified_clear and §3B of
+ * docs/NATIVE-COMPUTE-BACKEND.md): ACQUIRE_MEM, COMPUTE_START_X/Y/Z, DESTINATION_EN_SE0..3, REQ_CTRL,
+ * COMPUTE_USER_ACCUM, COMPUTE_SHADER_CHKSUM and COMPUTE_TMPRING_SIZE are all emitted because the proven packet
+ * emits them. Dropping any of them would be an unproven change on the GPU that drives the panel.
+ *
+ * What differs from the proven clear, and why each difference is required rather than optional:
+ *
+ *   - COMPUTE_PGM_RSRC1/2/3 come from the compiler, not from the clear's constants. A kernel with more VGPRs or
+ *     LDS than the clear needs a different RSRC word; using the clear's would under-allocate registers.
+ *   - COMPUTE_NUM_THREAD_X/Y/Z are the kernel's real workgroup size.
+ *   - COMPUTE_USER_DATA_0..N carry the caller's BDA pointers and scalars.
+ *   - DISPATCH_DIRECT's initiator carries CS_W32_EN (bit 15) because these kernels are Wave32. The proven clear's
+ *     initiator is 0x1 because its shader happened to be Wave64-agnostic; a Wave32 kernel without CS_W32_EN would
+ *     launch the wrong wave size. This is the ONE initiator bit Stage 1C adds, and it is the bit
+ *     docs §0.1 establishes as the only wave-size control on gfx11.
+ *
+ * The trailing RELEASE_MEM is omitted for the same reason the proven clear omits it: the queue's own fence retires
+ * the submission, and an in-IB fence would be an unproven packet on this ring. A caller that needs an in-IB fence
+ * gets one from nvmtl_pm4_emit_dispatch() instead, which is the general (unproven-on-hardware) builder.
+ *
+ * REFUSALS. The encoder refuses, before writing a dword: a non-Wave32 shader; a wave64 NN/MPS shader; an unaligned
+ * ISA VA; an empty ISA; an ISA that does not end in s_endpgm (the truncated or mis-parsed case); a zero dispatch or
+ * threadgroup dimension; a user-data count over 16; and a user-data count that disagrees with the RSRC2 USER_SGPR
+ * field the compiler wrote. */
+
+/* The proven preamble's dwords, so a test can assert the emitter reproduces them and so a reader can see the exact
+ * bytes the hardware proved. This is the ACQUIRE_MEM plus the state registers up to (not including) PGM_LO. */
+extern const uint32_t nvmtl_pm4_stage1c_preamble[];
+extern const uint32_t nvmtl_pm4_stage1c_preamble_dwords;
+/* A user-data descriptor for a 64-bit BDA. The encoder splits it into the two COMPUTE_USER_DATA words ACO expects
+ * for a buffer-reference push constant: low dword first, high dword second. */
+typedef struct {
+    uint64_t bda;      /* a 64-bit GPUVM buffer device address */
+    uint32_t scalar;   /* a 32-bit push constant that follows the BDA, when present */
+} nvmtl_pm4_bda;
+
+/* A Stage 1C dispatch: the kernel, its workgroup shape, the BDA push constants and the grid. */
+typedef struct {
+    /* The kernel's ISA, exactly as tools/radv_isa_extract.py printed it. `isa_gpu_va` is where the caller mapped
+     * those bytes; it must be 256-byte aligned. */
+    const uint32_t *isa;
+    uint32_t        isa_dwords;
+    uint64_t        isa_gpu_va;
+
+    /* The compiler's own configuration words and register counts, from the extracted header. */
+    uint32_t        rsrc1;
+    uint32_t        rsrc2;
+    uint32_t        rsrc3;
+    uint32_t        resource_limits;   /* COMPUTE_RESOURCE_LIMITS; 0 is what RADV emits for these kernels */
+    uint32_t        wave_size;         /* MUST be 32: this path is the Wave32 path */
+
+    /* Workgroup shape, which becomes COMPUTE_NUM_THREAD_X/Y/Z. */
+    uint32_t        tg_size[3];
+
+    /* COMPUTE_USER_DATA_0..N, verbatim, in the order the compiler assigned them. For a kernel taking two BDAs and
+     * a count that is {src_lo, src_hi, dst_lo, dst_hi, count}. */
+    uint32_t        user_data[NVMTL_PM4_MAX_USER_DATA];
+    uint32_t        n_user_data;
+
+    /* The dispatch grid, in workgroups. */
+    uint32_t        grid[3];
+
+    /* Whether the shader is an Apple NN/MPS/Espresso kernel. A wave64 NN shader is refused. */
+    int             nn_shader;
+} nvmtl_pm4_stage1c_dispatch;
+
+/* Build the COMPUTE_USER_DATA words for a kernel whose push constants are N 64-bit BDAs followed by an optional
+ * 32-bit scalar. Writes low/high dwords per BDA in order; returns the number of words written, or 0 on a bad
+ * argument or an overflow. This is the exact layout ACO assigns to
+ * `layout(push_constant) uniform { Buf A; Buf B; uint count; }`. */
+uint32_t nvmtl_pm4_build_bda_user_data(const nvmtl_pm4_bda *bdas, uint32_t n_bdas, int has_scalar,
+                                       uint32_t scalar, uint32_t out[NVMTL_PM4_MAX_USER_DATA]);
+
+/* How many dwords a Stage 1C dispatch takes. Never writes. */
+uint32_t nvmtl_pm4_stage1c_dwords(const nvmtl_pm4_stage1c_dispatch *d);
+
+/* Validate everything the emitter would consume, without emitting. */
+nvmtl_pm4_status nvmtl_pm4_stage1c_validate(const nvmtl_pm4_stage1c_dispatch *d);
+
+/* Emit the Stage 1C dispatch. On any refusal the command buffer's count is left exactly as it was. */
+nvmtl_pm4_status nvmtl_pm4_emit_compute_dispatch_bda(nvmtl_pm4_cmd *c, const nvmtl_pm4_stage1c_dispatch *d);
+
+/* The proven preamble's dwords, so a test can assert the emitter reproduces them and so a reader can see the exact
+ * bytes the hardware proved. This is the ACQUIRE_MEM plus the state registers up to (not including) PGM_LO. */
+extern const uint32_t nvmtl_pm4_stage1c_preamble[];
+extern const uint32_t nvmtl_pm4_stage1c_preamble_dwords;
 
 /* ---- transport ---------------------------------------------------------------------------------------------------
  *

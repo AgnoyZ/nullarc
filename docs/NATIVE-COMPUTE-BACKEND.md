@@ -1,11 +1,14 @@
-# Native Compute Backend — Stage 0 routing and Stage 1 PM4 foundation
+# Native Compute Backend — Stage 0 routing, Stage 1 PM4 foundation, Stage 1C Wave32 extraction
 
-Status: **Stage 1B verified live on the 780M (2026-12-15).** The 80-dword
-proven dispatch executed on the Radeon 780M, produced a bit-exact 256/256-dword
-constant-fill readback, and retired 50 consecutive submissions with **zero**
-fault counters moving and WindowServer unchanged. The offline suites remain the
-gate; see §3B for the live evidence. No kext, bundle, AuxKC or `NMTrustList.kext`
-is touched by any of this, and `kKextBuild` stays at **36**.
+Status: **Stage 1B verified live on the 780M (2026-12-15); Stage 1C complete
+offline, not yet run on hardware.** The 80-dword proven dispatch executed on the
+Radeon 780M, produced a bit-exact 256/256-dword constant-fill readback, and
+retired 50 consecutive submissions with **zero** fault counters moving and
+WindowServer unchanged (§3B). Stage 1C extracts verified gfx1103 Wave32 ISA and
+`COMPUTE_PGM_RSRC1/2/3` from the project's own live RADV/ACO compiler and encodes
+a general multi-buffer dispatch (§5); its IB has been verified offline only. No
+kext, bundle, AuxKC or `NMTrustList.kext` is touched by any of this, and
+`kKextBuild` stays at **36**.
 
 > **Stage 1B hang — resolved offline, then verified live.** The first Stage 1B
 > live probe hung the 780M (`debug.phx_hang_kills 0 -> 2`, WindowServer watchdog
@@ -534,3 +537,168 @@ claimed by this run.
 - No texture, sampler, indirect-dispatch, or non-buffer binding support.
 - No buffer-input dispatch on hardware. The only verified shader is the
   constant-fill clear; vecadd and reductions are Stage 1C.
+
+---
+
+## 5. Stage 1C — gfx1103 Wave32 ISA extraction and the multi-buffer dispatch
+
+Status: **offline complete, not yet run on hardware.** The ISA and the
+hardware configuration for both kernels were extracted from the project's own
+live RADV/ACO compiler, the PM4 encoder that drives them is written, and every
+byte is verified offline. No custom shader IB has been submitted to
+`PhxBringup`. The live run is a separate, explicitly approved step.
+
+### 5.1 Why the ISA is extracted rather than assembled
+
+Hand-writing GFX11 machine code is not an option here. A single wrong opcode or
+field on the ring that drives the display is a GPU hang, which is exactly the
+class of failure Stage 1B already produced once (§3A). The project already
+ships a working gfx1103 compiler — the live `libvulkan_radeon.dylib` — so the
+kernels are compiled by it and the result is read back out of the driver's own
+serialized pipeline cache.
+
+The extraction has two halves and they cross-check each other:
+
+| Half | Tool | What it does |
+| --- | --- | --- |
+| Producer | `tools/radv_isa_extract.c` | Creates a VkInstance/device/pipeline, compiles one SPIR-V module with `RADV_PERFTEST=cswave32` and `VK_PIPELINE_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_KHR`, then writes `vkGetPipelineCacheData()` and the driver's `VK_KHR_pipeline_executable_properties` statistics to disk. |
+| Parser | `tools/radv_isa_extract.py` | Walks the cache blob with the exact layout Mesa writes, decodes `struct radv_shader_binary_legacy` into ISA + `COMPUTE_PGM_RSRC1/2/3` + register counts + the user-SGPR ABI, and **fails hard** if any field disagrees with the driver's own statistics. |
+
+The producer creates **no queue and submits no GPU work**. `vkCreateComputePipelines`
+runs ACO on the CPU; `vkGetPipelineCacheData` serializes host memory. No BO is
+allocated, no IOKit call is made, and `PhxBringup` is not opened. That is what
+makes this step safe to run on the machine driving the panel.
+
+The cache layout was not guessed. It is the one `vk_pipeline_cache.c` and
+`radv_pipeline_cache.c` write, and the parser is checked against the driver's
+statistics precisely so that a layout change fails loudly rather than producing
+a plausible-looking wrong ISA:
+
+- a 32-byte `vk_pipeline_cache_header` (header_size, header_version = 1,
+  vendor 0x1002, device, 16-byte UUID), then a `uint32` object count;
+- per object: `int32 type`, `uint32 key_size`, `uint32 data_size`, the key, the
+  data 8-byte aligned;
+- the shader object's data is `struct radv_shader_binary_legacy`, whose `data[]`
+  is stats | code | symbols | ir | disasm | debug_info in that order.
+
+The ISA is located by structure, not by a fixed offset: it is the dword run
+that ends in `s_endpgm` and whose length is the `exec_size` declared 0x14 bytes
+before its start, with the IR and disassembly sizes checked to fit the blob.
+The extracted length is then compared with the driver's own `Code size`
+statistic, so the two must agree byte for byte.
+
+### 5.2 The two kernels
+
+`tools/native_compute_kernels/vecadd_u32.comp` and
+`wave32_reduce_u32.comp` are the reference kernels. Their extracted headers are
+checked in as `src/nmplugin/nvmtl_gfx1103_vecadd_u32.h` and
+`nvmtl_gfx1103_reduce_u32.h`; regenerate them with `make radv-isa-extract`.
+
+| | `vecadd_u32` | `wave32_reduce_u32` |
+| --- | --- | --- |
+| Source | `C[tid] = A[tid] + B[tid]` for `tid < count` | 64-thread LDS tree reduction with barriers, one sum per workgroup |
+| Workgroup | 64 x 1 x 1 | 64 x 1 x 1 |
+| ISA | 120 bytes (30 dwords) | 432 bytes (108 dwords) |
+| `COMPUTE_PGM_RSRC1` | `0x202C0001` | `0x002C0001` |
+| `COMPUTE_PGM_RSRC2` | `0x0000008E` | `0x0001008A` |
+| `COMPUTE_PGM_RSRC3` | `0x00000030` | `0x00000050` |
+| USER_SGPR | 7 | 5 |
+| SGPRs / VGPRs | 108 / 16 | 108 / 16 |
+| LDS | 0 bytes | 256 bytes (RSRC2 field 2 = 1024-byte allocation) |
+| `subgroupSize` | 32 | 32 |
+
+Both were compiled with `RADV_PERFTEST=cswave32`, and both report
+`subgroupSize == 32` from the driver itself. The reduce kernel's Wave32 shape is
+also visible in its ISA: every mask operation is the 32-bit `exec_lo` form
+(`s_andn2_b32`), with no `exec`/hi pair anywhere, and its LDS traffic is real
+(`ds_write_b32` / `ds_read_b32`) because 64 threads span two waves.
+
+### 5.3 The user-SGPR ABI
+
+The push-constant block is lowered to `COMPUTE_USER_DATA_0..N` in declaration
+order, low dword first. This was read off ACO's own disassembly of each kernel
+(`@load_scalar_arg_amd base=N`), not inferred:
+
+```
+vecadd_u32      USER_DATA_0:1 = A (lo, hi)   USER_SGPR = 7
+                USER_DATA_2:3 = B (lo, hi)
+                USER_DATA_4:5 = C (lo, hi)
+                USER_DATA_6   = count
+                s[7]          = workgroup id X   (system SGPR, after the 7 user ones)
+
+wave32_reduce   USER_DATA_0:1 = src (lo, hi) USER_SGPR = 5
+                USER_DATA_2:3 = dst (lo, hi)
+                USER_DATA_4   = count
+                s[5]          = workgroup id X
+```
+
+`COMPUTE_PGM_RSRC2.USER_SGPR` is the count of user SGPRs the shader consumes,
+and the encoder refuses a dispatch whose `n_user_data` does not equal it — a
+short read would have the shader consume registers the CP never wrote.
+
+### 5.4 The Stage 1C encoder
+
+`nvmtl_pm4_emit_compute_dispatch_bda()` emits, in order:
+
+1. the **hardware-proven preamble**, byte for byte — `ACQUIRE_MEM`,
+   `COMPUTE_START_X/Y/Z`, `COMPUTE_TMPRING_SIZE`, `COMPUTE_SHADER_CHKSUM`,
+   `DESTINATION_EN_SE0..3`, `COMPUTE_USER_ACCUM`, the two `REQ_CTRL` pairs.
+   These 36 dwords are the proven clear's dwords 0..35 and the unit test asserts
+   that equality, so the preamble cannot drift from what hardware ran;
+2. `COMPUTE_PGM_LO/HI` in one `n=3` packet, as the proven clear writes them;
+3. the compiler's own `COMPUTE_PGM_RSRC1/2/3` — not re-derived from a register
+   count, because a kernel with more VGPRs or LDS needs a different word;
+4. `COMPUTE_RESOURCE_LIMITS` and the kernel's real `COMPUTE_NUM_THREAD_X/Y/Z`;
+5. `COMPUTE_USER_DATA_0..N`, the BDA push constants verbatim;
+6. `DISPATCH_DIRECT` with `COMPUTE_SHADER_EN | CS_W32_EN` (`0x8001`) — and
+   nothing else, because the preamble already programs `COMPUTE_START_X/Y/Z`
+   so `FORCE_START_AT_000` is not needed;
+7. the proven 2-dword `0xffff1000` tail.
+
+The only initiator bit added over the proven clear is `CS_W32_EN`, which §0.1
+establishes as the sole wave-size control on gfx11. Everything else is the
+byte sequence that already retired 50 consecutive submissions on the 780M.
+
+The encoder refuses, before writing a dword: a non-Wave32 shader, a wave64
+NN/MPS shader, an unaligned ISA VA, an empty ISA, **an ISA whose last dword is
+not `s_endpgm`** (the truncated/mis-parsed case), a zero dispatch dimension, a
+zero threadgroup dimension, a user-data count over 16, and a user-data count
+that disagrees with `RSRC2.USER_SGPR`.
+
+### 5.5 The offline IB, dword by dword
+
+`tools/native_compute_probe --mode vecadd --dry-run --dump-ib` (89 dwords,
+356 bytes) and `--mode reduce` (83 dwords, 332 bytes) encode and walk both IBs
+with the CP's packet rules, and return before the first IOKit call. The vecadd
+IB for a 64-record dispatch at a representative arena:
+
+| dwords | packet | contents |
+| --- | --- | --- |
+| 0..7 | `ACQUIRE_MEM` `0xC0065800` | invalidate I/Sc/V/L1/L2, write back L2, GCR `0xC381` |
+| 8..12 | `SET_SH_REG` `0x204` | `COMPUTE_START_X/Y/Z` = 0 |
+| 13..15 | `SET_SH_REG` `0x218` | `COMPUTE_TMPRING_SIZE` = 0 |
+| 16..18 | `SET_SH_REG` `0x222` | `COMPUTE_SHADER_CHKSUM` = 0 |
+| 19..23 | `SET_SH_REG` `0x224` | `DESTINATION_EN_SE0..3` = 0 |
+| 24..26 | `SET_UCONFIG_REG` `0x22A` | `COMPUTE_USER_ACCUM` = 0 |
+| 27..34 | two `0xC0029B02` | `REQ_CTRL` pairs, `0xFFFFFFFF` |
+| 36..39 | `SET_SH_REG` `0x20C` | `PGM_LO = isa>>8`, `PGM_HI = isa>>40` |
+| 40..48 | three `SET_SH_REG` | `RSRC1 0x202C0001`, `RSRC2 0x0000008E`, `RSRC3 0x00000030` |
+| 49..60 | four `SET_SH_REG` | `RESOURCE_LIMITS 0`, `NUM_THREAD 64/1/1` |
+| 61..81 | seven `SET_SH_REG` | `USER_DATA_0..6` = A lo/hi, B lo/hi, C lo/hi, count |
+| 82..86 | `DISPATCH_DIRECT` `0xC0031502` | grid 1x1x1, initiator `0x8001` |
+| 87..88 | `0xFFFF1000` x2 | the proven terminator pair |
+
+The reduce IB is the same shape with five user-data words instead of seven and
+the reduce kernel's RSRC/LDS values.
+
+### 5.6 What Stage 1C does *not* do
+
+- **No live submission.** Nothing in this stage has executed on the 780M. The
+  probe's `--mode vecadd` / `--mode reduce` paths currently stop at `--dry-run`;
+  a live path and the RADV side-by-side benchmark are the next, separately
+  approved step.
+- **No in-IB fence.** Like the proven clear, the Stage 1C IB ends without a
+  `RELEASE_MEM`; the queue's own fence retires the submission.
+- **No change to `kKextBuild`** (stays 36), to `PhxBringup`, or to any kext.
+- **No driver path.** `NVMTLDriver` does not call the Stage 1C encoder; it is a
+  standalone tool path.
