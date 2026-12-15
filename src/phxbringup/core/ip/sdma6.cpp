@@ -3,6 +3,12 @@
 //
 // Its life cycle is tied to MES (the queues) and the PSP (firmware): after both, before neither. The block is the
 // copy engine's door in the DAG; what actually moves data is the live kext's own SDMA paths (not ported here).
+//
+// Intentionally inert for now. Nothing in v2 unhalts SDMA0 at boot, so SDMA0_F32_CNTL.HALT stays set and the RLC's
+// CGCG gate cannot be answered; the opt-in GFXOFF controller (ip/gfxoff.cpp) therefore reads the SDMA0 registers
+// directly and refuses to arm while HALT is set or the CGCG control bits are missing. These no-op ops are not that
+// gate: hwInit does NOT issue the Linux sdma_v6_0_gfx_resume sequence, and isIdle is not hardware evidence. The
+// copy queues, doorbells, IH and teardown are not ported, so this block cannot safely own SDMA0 bring-up yet.
 #include "phx_ip.h"
 
 namespace phx {

@@ -448,6 +448,7 @@ void PhxBringup::teardown() {
     // GFX must never be left parked behind a torn-down driver: shutdown() sends DisallowGfxOff while the SMU/PSP
     // are still alive, then the controller's lock is released. Runs after the VCN (whose power-down may wake GFX).
     gfxoff_.shutdown();
+    ip::smu13SetGfxParked(gfxoff_.parked());
     gfxoff_.destroy();
     ipDev_.hwFiniAll();
     ipDev_.destroy();
@@ -532,6 +533,8 @@ IOReturn PhxBringup::setPowerState(unsigned long ordinal, IOService *whichDevice
         // Wake GFX before any block is parked or any register is touched. The sysctl gate keeps its value, so the
         // PM tick re-arms GFXOFF after the wake once the device is quiet again (the idle window restarts).
         gfxoff_.shutdown();
+        // If the shutdown wake failed GFX may still be parked: keep the SMU suspend path off GC registers too.
+        ip::smu13SetGfxParked(gfxoff_.parked());
         // The drain published Asleep above; this is the accepted sleep's device work.
         surfaces_.deviceSlept(&fenced);
         // Fail every live VCN context and power the block down BEFORE the IP DAG's own suspend order runs, so the
@@ -641,6 +644,9 @@ void PhxBringup::pmTick(void *arg) {
     if (!d || d->stopped_ || d->sleeping_) return;
     if (!d->pmGate_.try_enter()) return;
     d->applyTuningInputs();
+    // Tell the SMU block whether opt-in GFXOFF currently has GFX parked, so its clock-gating step does not touch
+    // raw GC registers while the block is powered down. Lock-free and false on the default-off path.
+    ip::smu13SetGfxParked(d->gfxoff_.parked());
     // the live pmTick(): phx_pm_ms = 0 is telemetry OFF, not a faster tick
     if (d->ints_[static_cast<uint32_t>(Var::PmMs)] > 0) ip::smu13Tick();
     d->refreshSysctls();
@@ -1436,10 +1442,27 @@ void PhxBringup::refreshSysctls() {
         gfxoffErrorsSys_ = static_cast<int32_t>(gfxoff_.errors());
         gfxoffSdmaSys_ = gfxoff_.sdmaOk();
         gfxoffWakesSys_ = static_cast<int32_t>(gfxoff_.wakes());
+        gfxoffReasonSys_ = gfxoff_.refusalReason();
+        gfxoffEntryUsSys_ = gfxoff_.lastEntryUs();
+        const phx::ip::Gfxoff::SdmaDiag sd = gfxoff_.sdmaDiag();
+        if (sd.sampled) {
+            gfxoffSdmaF32Sys_ = static_cast<int64_t>(sd.f32);
+            gfxoffSdmaCntlSys_ = static_cast<int64_t>(sd.cntl);
+            gfxoffSdmaCgcgSys_ = static_cast<int64_t>(sd.cgcg);
+            gfxoffSdmaStatusSys_ = static_cast<int64_t>(sd.status);
+            gfxoffSdmaRbCntlSys_ = static_cast<int64_t>(sd.rbCntl);
+        } else {
+            gfxoffSdmaF32Sys_ = gfxoffSdmaCntlSys_ = gfxoffSdmaCgcgSys_ = -1;
+            gfxoffSdmaStatusSys_ = gfxoffSdmaRbCntlSys_ = -1;
+        }
     } else {
         gfxoffStateSys_ = 0;
         gfxoffRefSys_ = 0;
         gfxoffSdmaSys_ = -1;
+        gfxoffReasonSys_ = 0;
+        gfxoffEntryUsSys_ = 0;
+        gfxoffSdmaF32Sys_ = gfxoffSdmaCntlSys_ = gfxoffSdmaCgcgSys_ = -1;
+        gfxoffSdmaStatusSys_ = gfxoffSdmaRbCntlSys_ = -1;
     }
     publishVcnProps();
     // PM readiness is a RANGE over BOTH ADOPTED QUEUES, not the state latch. The live build-36 acceptance measured
@@ -1646,7 +1669,7 @@ void PhxBringup::registerVcnSysctls() {
 // phx_gfxoff_ms is the idle window in milliseconds (0 = arm on the first quiet tick); phx_gfxoff_state is
 // 0 Disabled, 1 Armed (waiting/holding), 2 Allowed (PMFW may power GFX down), 3 Refused (a safety gate tripped).
 void PhxBringup::registerGfxoffSysctls() {
-    struct phx_os_sysctl_def gf[8];
+    struct phx_os_sysctl_def gf[15];
     memset(gf, 0, sizeof(gf));
     gf[0] = {"phx_gfxoff", PHX_OS_SYSCTL_TYPE_INT, &gfxoffGate_,
              "PhxBringup idle GFXOFF gate (0 off, default); writes latch on the next PM tick", 0};
@@ -1664,7 +1687,22 @@ void PhxBringup::registerGfxoffSysctls() {
              "SDMA0_F32_CNTL.HALT (1 unhalted, 0 halted, -1 not read)", PHX_OS_SYSCTL_RD};
     gf[7] = {"phx_gfxoff_wakes", PHX_OS_SYSCTL_TYPE_INT, const_cast<int32_t *>(&gfxoffWakesSys_),
              "DisallowGfxOff messages sent", PHX_OS_SYSCTL_RD};
-    const int r = phx_os_sysctl_register(os_, gf, 8);
+    gf[8] = {"phx_gfxoff_reason", PHX_OS_SYSCTL_TYPE_INT, const_cast<int32_t *>(&gfxoffReasonSys_),
+             "GFXOFF last refusal reason (0 none, 1 SDMA halted, 2 SDMA CGCG not ready, 3 Disallow failed, "
+             "4 GFX wake timeout, 5 Allow failed, 6 RLC arm unverified)", PHX_OS_SYSCTL_RD};
+    gf[9] = {"phx_gfxoff_entry_us", PHX_OS_SYSCTL_TYPE_INT, const_cast<int32_t *>(&gfxoffEntryUsSys_),
+             "Last arm+AllowGfxOff latency, microseconds", PHX_OS_SYSCTL_RD};
+    gf[10] = {"phx_gfxoff_sdma_f32", PHX_OS_SYSCTL_TYPE_QUAD, const_cast<int64_t *>(&gfxoffSdmaF32Sys_),
+              "SDMA0_F32_CNTL (0xF89A) last sampled, 0xFFFFFFFFFFFFFFFF = not sampled", PHX_OS_SYSCTL_RD};
+    gf[11] = {"phx_gfxoff_sdma_cntl", PHX_OS_SYSCTL_TYPE_QUAD, const_cast<int64_t *>(&gfxoffSdmaCntlSys_),
+              "SDMA0_CNTL (0x127C) last sampled, bit 28 CGCG enable", PHX_OS_SYSCTL_RD};
+    gf[12] = {"phx_gfxoff_sdma_cgcg", PHX_OS_SYSCTL_TYPE_QUAD, const_cast<int64_t *>(&gfxoffSdmaCgcgSys_),
+              "SDMA0_RLC_CGCG_CTRL (0x12BC) last sampled, bit 1 CGCG_INT_ENABLE", PHX_OS_SYSCTL_RD};
+    gf[13] = {"phx_gfxoff_sdma_status", PHX_OS_SYSCTL_TYPE_QUAD, const_cast<int64_t *>(&gfxoffSdmaStatusSys_),
+              "SDMA0_STATUS_REG (0x1285) last sampled, bit 11 CGCG_FENCE", PHX_OS_SYSCTL_RD};
+    gf[14] = {"phx_gfxoff_sdma_rb_cntl", PHX_OS_SYSCTL_TYPE_QUAD, const_cast<int64_t *>(&gfxoffSdmaRbCntlSys_),
+              "SDMA0_GFX_RB_CNTL (0x12E0) last sampled (read-only diagnostic)", PHX_OS_SYSCTL_RD};
+    const int r = phx_os_sysctl_register(os_, gf, 15);
     if (r != 0) phx_os_log(os_, PHX_OS_LOG_ERROR, "v2: GFXOFF sysctls register failed (%d)", r);
 }
 

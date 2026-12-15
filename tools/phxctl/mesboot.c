@@ -600,10 +600,21 @@ static void linux_cp_init(void)
 static void sdma_unhalt(void)
 {
    if (!env_on("MESBOOT_SDMA")) return;
-   wr(SEG1(0x589a), rd(SEG1(0x589a)) & ~1u);            // SDMA0_F32_CNTL.HALT
-   wr(SEG0(0x001c), rd(SEG0(0x001c)) | (1u << 28));     // SDMA0_CNTL, as Linux leaves it (0x10002440)
-   wr(SEG0(0x005c), rd(SEG0(0x005c)) | 2u);             // SDMA0_RLC_CGCG_CTRL.CGCG_INT_ENABLE
-   printf("sdma0: f32_cntl=0x%08x status=0x%08x (CGCG_FENCE %u)\n", rd(SEG1(0x589a)), rd(SEG0(0x0025)), (rd(SEG0(0x0025)) >> 11) & 1);
+   const uint32_t f32_orig = rd(SEG1(0x589a));
+   const uint32_t cntl_orig = rd(SEG0(0x001c));
+   const uint32_t cgcg_orig = rd(SEG0(0x005c));
+   wr(SEG1(0x589a), f32_orig & ~1u);            // SDMA0_F32_CNTL.HALT
+   wr(SEG0(0x001c), cntl_orig | (1u << 28));    // SDMA0_CNTL, as Linux leaves it (0x10002440)
+   wr(SEG0(0x005c), cgcg_orig | 2u);            // SDMA0_RLC_CGCG_CTRL.CGCG_INT_ENABLE
+   // Verify every write took: a dropped unhalt or CGCG-enable must not be reported as "SDMA running". On mismatch
+   // put SDMA0 back in halt (fail closed) and return; GFXOFF's own gate will refuse until a clean unhalt.
+   const uint32_t f32 = rd(SEG1(0x589a)), cntl = rd(SEG0(0x001c)), cgcg = rd(SEG0(0x005c));
+   if ((f32 & 1u) || !(cntl & (1u << 28)) || !(cgcg & 2u)) {
+      wr(SEG1(0x589a), f32_orig | 1u);
+      printf("sdma0: unhalt verify failed (f32_cntl=0x%08x cntl=0x%08x cgcg=0x%08x)\n", f32, cntl, cgcg);
+      return;
+   }
+   printf("sdma0: f32_cntl=0x%08x status=0x%08x (CGCG_FENCE %u)\n", f32, rd(SEG0(0x0025)), (rd(SEG0(0x0025)) >> 11) & 1);
 }
 
 static void sched_test(void)
