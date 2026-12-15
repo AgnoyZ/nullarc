@@ -7,6 +7,14 @@
 > - **VCN 4.0.2 VideoToolbox 全链路硬件解码与编码**：v2 `PhxBringup` 全 MC 预分配与 Linux `vcn_v4_0_stop_dpg_mode` 对齐（[PR #17](https://github.com/AgnoyZ/nullarc/pull/17)）；`libphxvcnvt.dylib` H.264 / HEVC Main / HEVC Main10 (P010) 硬解与 H.264 / HEVC 硬编插件（[PR #18](https://github.com/AgnoyZ/nullarc/pull/18)）；`NVMTLDriver.bundle` 重打包签名与 `nvrm610.conf` (`NVMTL_VCNVT=1`) 无 `dlopen` 系统 GUI 自动注入（[PR #20](https://github.com/AgnoyZ/nullarc/pull/20)）。
 > - **内核/用户态安全加固与严格 AMFI 代码签名保留（[PR #21](https://github.com/AgnoyZ/nullarc/pull/21)）**：v2 `SurfaceShare` CSPRNG 64-bit cookie 与常量时间校验、`BoTable`/`WiredBudget` 防溢出原语、`nvmtl_safe_fopen` 防符号/硬链接打开，以及 `NMTrust.kext`（Lilu 插件）+ AuxKC `NMTrustList.kext` 按 CDHash + 根属目录白名单放行，实现无 `AMFIPass`、无 `amfi_get_out_of_my_way=0x1` / `amfi=0x80` 的严格 macOS AMFI 与 Library Validation。
 >
+> **`v0.4.0` 之后已合入 `main` 的里程碑（PR #24–#33）：**
+> - 统一安装器 v0.4.0 与 OTA `PhxGPU` 恢复（[PR #24](https://github.com/AgnoyZ/nullarc/pull/24)）；逐应用运行时同步配置与统一 `NVMTL_VCNVT` 门禁（[PR #25](https://github.com/AgnoyZ/nullarc/pull/25)）；Metal 光追端到端实机验收（[PR #26](https://github.com/AgnoyZ/nullarc/pull/26) + [PR #29](https://github.com/AgnoyZ/nullarc/pull/29)，512/512 hits @ 0.318 ms）。
+> - 基线/CI 对齐（[PR #30](https://github.com/AgnoyZ/nullarc/pull/30)）：`AGENTS.md` 与 `main` 同步、漂移测试修复、完整 `make test` 全绿，并启用 macOS Intel 离线 CI（离线验证，非实机验收）。
+> - GFXOFF 遥测与互锁（[PR #31](https://github.com/AgnoyZ/nullarc/pull/31)）：`GRBM_STATUS` 掩码修正（`0x0DE3 -> 0x2004`）、`smu13 cgPolicy` 感知 GFX parked、SDMA0 CGCG / RLC arm 回读；受控 SDMA0 unhalt 下实机验证 **17/17 次真实 GFXOFF 进入/唤醒**（20 s A/B + 60 s soak，0 faults，平均 socket 16.45 W → 14.73 W，下探 1.87 W），默认启动仍为 `debug.phx_gfxoff=0` / SDMA0 halted。
+> - UMA / BO / GPUVM / 复位加固（[PR #32](https://github.com/AgnoyZ/nullarc/pull/32)）：14 项真实 UMA/BO/GPUVM/SurfaceShare/SoftReset/Watchdog/ClientTeardown/NVMTL `DeviceRemoved` 修复 + 3 套 ASan+UBSan 压力测试（`test-core` 34/34）；实机 5 进程并发 Metal+IOSurface 并 `_exit(0)` 压力验证 **0 字节 VRAM 泄漏**（`+138.4 MiB -> delta 0`）与 0 faults。
+> - 128 MiB VCN 高 UMA 相干 arena（[PR #33](https://github.com/AgnoyZ/nullarc/pull/33)）：`uma-wb-chunk`（`134,217,728 B`，`debug.phx_vcn_arena_source=1` 默认，`/Users/Shared/gpu/phxvcn-arena-bar0` kill-switch）实机 `vcn_media_probe --live --expect-pool-mib 128` 0 失败（H.264/HEVC/Main10 双路径编解码 + AV1 8/10-bit 1080p 硬件 VT 预检通过）；12-bit SIP 审计记录（实机 `0x87F`，`0x803`/`0x843` 最小运行时候选）。
+> - `app-profiles.conf` 注释解析修复（Item #80）：注释行在分词前跳过，避免长注释（含文档预设自带的 14 词注释）令整个文件被静默拒绝；此前实机 A/B 已验证普通应用 `-commit` 延迟约 55× 降低，同时保留相机/视频通话/VT/UURemote 的 `strict_sync` 与 WindowServer 的 `compositor`。
+>
 > **实机已验证的当前硬件基线（`v0.4.0`）**（ThinkBook 16 G6 AHP，Ryzen 7 8845H，Radeon 780M，2560×1600 120 Hz eDP，macOS Tahoe 26.7.2，严格 AMFI 开启）：
 > - `PhxBringup.kext` v2 build 36（`D5FDA1EF-DB5E-325D-BD8F-1011F3675485`）— 加固版 MM/CSPRNG + VCN 4.0.2 硬解硬编
 > - `PhxAccel.kext` 0.3（`96594E77-4593-3299-862E-FE6DF3455F6F`）— HiDPI 缩放异步零拷贝 + VRAM 硬件光标 + 10-bit SDR 开关 + 内屏亮度精确恢复
@@ -38,7 +46,7 @@
 
 ---
 
-## Status (`v0.4.0`)
+## Status (`v0.4.0` + post-release PR #24–#33)
 
 Verified on **ThinkBook 16 G6 AHP** (AMD Ryzen 7 8845H, Radeon 780M `gfx1103`, 2560×1600 120 Hz eDP, macOS Tahoe 26.7.2 `25G332`) with strict macOS AMFI enabled:
 
@@ -50,7 +58,8 @@ Verified on **ThinkBook 16 G6 AHP** (AMD Ryzen 7 8845H, Radeon 780M `gfx1103`, 2
 | **VideoToolbox (VCN 4.0.2)** | Full hardware H.264 / HEVC Main / HEVC Main10 (P010) decode and H.264 / HEVC encode via `libphxvcnvt.dylib` + `NVMTLDriver.bundle` (`NVMTL_VCNVT=1` automatic zero-`dlopen` GUI injection, WindowServer excluded). |
 | **Strict AMFI / Security** | `NMTrust.kext` (Lilu plugin) + AuxKC `NMTrustList.kext` CDHash + root-directory allow-list; runs without `AMFIPass.kext` or `amfi=0x80` / `amfi_get_out_of_my_way=0x1` ([docs/ITEM48-SECURITY-AUDIT-AND-NMTRUST.md](docs/ITEM48-SECURITY-AUDIT-AND-NMTRUST.md)). |
 | **Metal / Shader Cache / Local AI** | Persistent verified `NVC1` / `ag1` / `vkpipe1` shader caches (0.70–0.79 s warm WindowServer reconfig); Wave32 + `RADV_PERFTEST=cswave32` hard interlock; RADV Vulkan HWRT verified (`tools/rtprobe/`); local AI wrapper (`tools/ai/`). |
-| **Open / Next** | v2 `debug.phx_vram_used_bytes` accounting, opt-in idle GFXOFF, AV1/VP9 VCN 4.0.2 decode, Metal-layer RT end-to-end probe, installer v0.4.0 strict-AMFI/OTA sync. External displays and S4 sleep/wake remain deferred on this branch. |
+| **Power / GFXOFF** | Opt-in `debug.phx_gfxoff` (default `0`) with fail-closed SDMA0-halt guard; PR #31 live-verified 17/17 real-silicon entries/wakes under controlled SDMA0 unhalt (default boot stays gate-off/halted). Opt-in `debug.phx_pm_gfx_min` (default `0` = PMFW floor) lets mode 1/2 raise the clock floor; range clamping keeps `HardMin <= SoftMax`. |
+| **Open / Next** | VCN 4.0.2 VP9 macOS x86_64 VT broker `-12906` quirk and audited B-frame encode remain; idle GFXOFF stays opt-in pending a supported default-on SDMA0-unhalt policy; external displays and S4 sleep/wake remain deferred. |
 
 Active boundaries and defect history are tracked in [KNOWN_ISSUES.md](KNOWN_ISSUES.md), [BUGS.md](BUGS.md), and [docs/roadmap.md](docs/roadmap.md).
 

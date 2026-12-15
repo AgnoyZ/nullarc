@@ -81,6 +81,8 @@ struct Fixture {
     uint32_t dpmLo = 800, dpmHi = 2700;
     uint32_t activity = 4321;                          // GfxActivity, centi-%: 43 %
     int mode = 1;
+    int gfxMin = 0;
+    int gfxMax = 0;
     int cg = 0;
     int tickMs = 250;
     uint16_t deviceId = 0x1900;
@@ -182,6 +184,8 @@ struct Fixture {
         p.aperture = &f->aper;
         p.mcBase = 0x8000000000ull;
         p.pm.mode = f->mode;
+        p.pm.gfxMin = f->gfxMin;
+        p.pm.gfxMax = f->gfxMax;
         p.pm.cg = f->cg;
         p.pm.periodMs = 0;                              // the shell owns the PM timer
         p.pm.tickMs = f->tickMs;
@@ -377,6 +381,71 @@ int main() {
         ip::smu13SetGfxParked(false);
         for (int i = 0; i < 20; i++) CHECK_EQ(ip::smu13Tick(), Status::Ok);
         CHECK(phx_os_sim_mmio_read_count(f.os, 0xEC48u) > readsBefore);
+        f.destroy();
+    }
+
+    // ---- 8. opt-in gfxMin: mode 1 raises HardMin, and gfxMin = 0 restores the PMFW floor byte-identically ------------
+    {
+        Fixture f;
+        f.mode = 1;
+        f.gfxMin = 1200;
+        f.init();
+        CHECK_EQ(ip::smu13Tick(), Status::Ok);
+        const ip::PmState &pm = ip::smu13State();
+        CHECK_EQ(pm.dpmMin, 800);
+        CHECK_EQ(pm.hardMin, 1200);                     // the opt-in floor, inside the PMFW's 800..2700
+        CHECK_EQ(pm.softMax, 2700);
+        CHECK_EQ(f.countMsg(kMsgSetHardMinGfxClk, 1200), 1u);
+
+        // A runtime change is picked up by the existing hardMin comparison on the next tick.
+        ip::smu13Config().gfxMin = 0;                   // back to the default: the PMFW's own MinGfxClk
+        CHECK_EQ(ip::smu13Tick(), Status::Ok);
+        CHECK_EQ(ip::smu13State().hardMin, 800);
+        CHECK_EQ(ip::smu13State().softMax, 2700);
+        CHECK_EQ(f.countMsg(kMsgSetHardMinGfxClk, 800), 1u);
+        f.destroy();
+    }
+
+    // ---- 9. opt-in gfxMin under the mode 2 governor: HardMin follows gfxMin, SoftMax stays in [lo, hi] ----------------
+    {
+        Fixture f;
+        f.mode = 2;
+        f.gfxMin = 1200;
+        f.activity = 8000;                              // 80 % >= phx_pm_up 70: SoftMax at the ceiling
+        f.init();
+        CHECK_EQ(ip::smu13Tick(), Status::Ok);
+        CHECK_EQ(ip::smu13State().hardMin, 1200);
+        CHECK_EQ(ip::smu13State().softMax, 2700);
+        CHECK_EQ(f.countMsg(kMsgSetHardMinGfxClk, 1200), 1u);
+
+        // A quiet tick: the governor lowers SoftMax to 2400 but may not go under the opt-in floor.
+        f.activity = 2000;
+        CHECK_EQ(ip::smu13Tick(), Status::Ok);
+        CHECK_EQ(ip::smu13State().hardMin, 1200);
+        CHECK_EQ(ip::smu13State().softMax, 2400);
+        CHECK(ip::smu13State().hardMin <= ip::smu13State().softMax);
+
+        // gfxMin above the PMFW's ceiling clamps to dpmMax, never past SoftMax.
+        ip::smu13Config().gfxMin = 3000;
+        CHECK_EQ(ip::smu13Tick(), Status::Ok);
+        CHECK_EQ(ip::smu13State().hardMin, 2700);
+        CHECK_EQ(ip::smu13State().softMax, 2700);
+        CHECK(ip::smu13State().hardMin <= ip::smu13State().softMax);
+
+        // gfxMin above gfxMax: the ceiling is raised to the floor, so HardMin <= SoftMax still holds.
+        ip::smu13Config().gfxMin = 2500;
+        ip::smu13Config().gfxMax = 2000;
+        CHECK_EQ(ip::smu13Tick(), Status::Ok);
+        CHECK_EQ(ip::smu13State().hardMin, 2500);
+        CHECK_EQ(ip::smu13State().softMax, 2500);
+        CHECK(ip::smu13State().hardMin <= ip::smu13State().softMax);
+
+        // A negative gfxMin is treated as "unset" (the PMFW floor), exactly like 0.
+        ip::smu13Config().gfxMin = -5;
+        ip::smu13Config().gfxMax = 0;
+        CHECK_EQ(ip::smu13Tick(), Status::Ok);
+        CHECK_EQ(ip::smu13State().hardMin, 800);
+        CHECK(ip::smu13State().hardMin <= ip::smu13State().softMax);
         f.destroy();
     }
 
