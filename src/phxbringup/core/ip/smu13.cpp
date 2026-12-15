@@ -362,7 +362,9 @@ static void step(Smu &s) {
     s.pm.socTemp = m.SocTemperature;
     s.pm.throttler = m.ThrottlerStatus;
     // The SMU's own power limits, read back for the leveling feature's telemetry. Raw SmuMetrics_t values at the
-    // verified offsets (+88 / +90, static_asserted below): no scaling, see PmState for the mW/W question.
+    // verified offsets (+88 / +90, static_asserted below): no scaling. These are WATTS on this firmware, settled
+    // on live hardware (PhxBringup 33E38673 read 54 / 50 for a 50 W limit); see PmState for the details and for
+    // why the _mw suffix survives in the member and sysctl names.
     s.pm.stapmOpnMw = m.StapmOpnLimit;
     s.pm.stapmCurMw = m.StapmCurrentLimit;
     uint32_t c0 = 0;

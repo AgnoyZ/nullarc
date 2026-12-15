@@ -17,8 +17,8 @@ by the firmware but never published; they now are:
 
 | sysctl | field | offset | unit |
 | --- | --- | --- | --- |
-| `debug.phx_pm_stapm_opn_mw` | `StapmOpnLimit` | +88 | mW |
-| `debug.phx_pm_stapm_cur_mw` | `StapmCurrentLimit` | +90 | mW |
+| `debug.phx_pm_stapm_opn_mw` | `StapmOpnLimit` | +88 | **W** (name says `_mw`; see below) |
+| `debug.phx_pm_stapm_cur_mw` | `StapmCurrentLimit` | +90 | **W** (name says `_mw`; see below) |
 
 Offsets are pinned with `static_assert`s in `smu13.cpp` and were cross-checked by compiling AMD's real
 `smu13_driver_if_v13_0_4.h` on this host:
@@ -33,24 +33,34 @@ That matches the struct's existing asserts (`ApuPower` 92, averages 120, `Metric
 offsets are consistent with the layout the block already trusts. These rows are read-only, additive (outside the
 pinned 66-row live table), and cost nothing when unread.
 
-### The mW/W question
+### The mW/W question — RESOLVED: Watts
 
-`StapmOpnLimit` is a `uint16_t` whose header comment says `//[W]`. The value this firmware reports is **mW**, and
-the fields are named `_mw` for that reason:
+> **Live hardware settled this.** `debug.phx_pm_stapm_opn_mw = 54` and `debug.phx_pm_stapm_cur_mw = 50` on the
+> ThinkBook 16 G6+ AHP (see the Live Verification appendix). A 50 W sustained limit reported as `50`, next to a
+> `CurrentSocketPower` in the tens of thousands of mW, means these two fields are **Watts**, exactly as the header
+> comment says. The reasoning below reached the wrong answer from AMD's Phoenix arithmetic; the hardware is
+> authoritative. **The `_mw` suffix in the two sysctl names is therefore a misnomer** — it is retained only
+> because renaming the rows would change the shipped kext's UUID and invalidate the live-verified identity.
+> Treat the values as Watts.
 
-* The field is 16-bit. A 65 W-class part's sustained limit does not fit in a `uint16_t` **in watts** but does in
-  mW (45000), which is also the unit the task's `[15000, 65000]` window assumes.
-* Linux's own Phoenix reader (`smu_v13_0_4_ppt.c`, `METRICS_SS_APU_SHARE`) computes
-  `(metrics->ApuPower * 100) / metrics->StapmOpnLimit`. `ApuPower` is documented mW in the same struct, so the
-  division only yields a percentage if `StapmOpnLimit` is mW.
-* Yellow Carp (`yellow_carp_ppt.c`) uses the same `SmuMetrics_t` and says the opposite — it divides `ApuPower` by
-  1000 first and treats `StapmOpnLimit` as watts. **The two AMD readers disagree.** The header comment and Yellow
-  Carp say W; Phoenix's own arithmetic says mW.
+`StapmOpnLimit` is a `uint16_t` whose header comment says `//[W]`. That comment is correct. The reasoning that
+once suggested mW, and why it is wrong:
 
-We publish the raw value with no scaling and name it `_mw`, and the leveling feature's comparison uses mW. If a
-future measurement shows this part reporting watts, the fix is one scaling factor in `step()` and a rename — the
-raw value is what is stored, so nothing is lost. Do not "fix" this by trusting the header comment alone; verify
-against `debug.phx_pm_stapm_opn_mw` on the live part first.
+* ~~The field is 16-bit, so a 65 W-class limit cannot fit in watts.~~ It fits easily: the limit is ~50 W, and a
+  16-bit watt field reaches 65535 W. The `[15000, 65000]` window used by the leveling feature is in **mW** and is
+  a different quantity from what this field reports.
+* Linux's Phoenix reader (`smu_v13_0_4_ppt.c`, `METRICS_SS_APU_SHARE`) computes
+  `(metrics->ApuPower * 100) / metrics->StapmOpnLimit`, mixing mW and W. That expression is an upstream **unit
+  bug**, not evidence about the field. It also explains why `METRICS_SS_APU_SHARE` reads implausibly high on this
+  part.
+* Yellow Carp (`yellow_carp_ppt.c`) uses the same `SmuMetrics_t`, divides `ApuPower` by 1000 first, and treats
+  `StapmOpnLimit` as watts — the reading the hardware confirms.
+
+We publish the raw value with no scaling. The leveling feature's own comparison is in mW, so a future
+implementation must convert (W × 1000) before comparing against `debug.phx_pm_power_limit_mw`. The raw value is
+what is stored, so a unit correction costs one scaling factor in `step()` and nothing else. Do not re-derive this
+from the header comment or from upstream's arithmetic — read `debug.phx_pm_stapm_opn_mw` on the live part, which
+is how it was settled.
 
 ---
 
@@ -169,3 +179,59 @@ Both are in `CORE_UNIT_TESTS`, so `make test-core` runs them (ASan + UBSan).
 * No live mailbox write while the gate is closed, and no claim that any opcode is correct.
 * No `PhxAccel`, `NVMTLDriver`, `SMCPhxSensor`, `NMTrust`, or legacy `PhxBringup.cpp` change.
 * Nothing installed, loaded, staged to EFI/AuxKC, or rebooted.
+
+---
+
+## Appendix A. Live verification — ThinkBook 16 G6+ AHP
+
+Hardware: ThinkBook 16 G6+ AHP, Ryzen 7 8845H / Phoenix 1 (SMU 13.0.4, DriverIf 8), Radeon 780M.
+Kext under test: **PhxBringup UUID `33E38673-3A4D-328C-8141-0CB295334D57`**, `kKextBuild` 36 — the identity this
+branch builds. The telemetry half of this document is what was exercised; **the leveling gate stayed closed
+throughout** (`debug.phx_pm_power_limit_mw = 0`), so nothing here is evidence for any opcode.
+
+### A.1 The fields report Watts
+
+```
+debug.phx_pm_stapm_opn_mw = 54
+debug.phx_pm_stapm_cur_mw = 50
+```
+
+These are the values section 1's "mW/W question" turned on, and they answer it: **Watts**. A sustained limit of
+50 W reads back as `50`, not `50000`. `CurrentSocketPower` in the same table reports in the tens of thousands
+(mW), so the two fields are not in the same unit as the power reading beside them. This confirms the header
+comment `//[W]` and Yellow Carp's reader, and identifies Phoenix's `METRICS_SS_APU_SHARE` arithmetic as the
+upstream unit bug described in section 1. The `_mw` in the two sysctl names is a misnomer kept for UUID stability.
+
+### A.2 The SPL cliff this feature exists to avoid
+
+With `CPPC_BOOST=1`, `MAX=-2` (the 5.1 GHz single/few-core boost ceiling) and `EPP=128`, single-core boost draws
+**64.6 W spikes**. The ThinkBook EC responds by chopping `StapmCurrentLimit` from 50 W down to **17–24 W**, which
+drops the part through the SPL hysteresis cliff: **545 MHz GFX / 400 MHz memclk**. That is the failure mode
+described in the task that motivated this work — full boost is not usable while the EC is allowed to see the
+spike.
+
+### A.3 A boost ceiling that does not trip the EC
+
+Holding `CPPC_BOOST=1` but setting `MAX=160` (~4.18 GHz) and `EPP=160` keeps the EC out of the loop entirely:
+
+| observation | value |
+| --- | --- |
+| `StapmCurrentLimit` under 8-core and 12-core full load | **50 W, rock-solid, 6/6 s samples** |
+| memclk | **locked at 937 MHz** |
+| sustained package power | **49.3–50.0 W** |
+| all-core `pst=0` clock | **~4.14–4.17 GHz** |
+| temperature | **59 °C** |
+| faults | **0** |
+
+So the cliff is a function of the requested boost ceiling, not of the 50 W STAPM limit itself: the limit holds
+perfectly when the spike that provokes the EC is not requested. This is the empirical basis for preferring a
+bounded `MAX` over an unrestricted one on this chassis, and it is why an opt-in *power* lever (this feature) is a
+poor substitute for the *clock* ceiling that actually avoids the EC reaction.
+
+### A.4 What this does and does not establish
+
+Establishes: the telemetry rows work on real hardware, the two STAPM fields are Watts, and the SPL cliff is
+reproducible and avoidable via the boost ceiling.
+
+Does **not** establish: that any STAPM/fPPT/sPPT opcode is correct. The gate was closed, `debug.phx_pm_power_limit_mw`
+was 0, and the transmit path is not compiled into this kext. Section 3's blocker stands unchanged.

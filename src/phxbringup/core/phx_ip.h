@@ -218,13 +218,14 @@ struct PmState {
     uint32_t cgApplies = 0;
     // ---- the SMU power-limit telemetry the leveling feature reads back (read-only sysctls) ------------------
     // StapmOpnLimit / StapmCurrentLimit of SmuMetrics_t (smu13_driver_if_v13_0_4.h: +88 / +90, uint16_t each).
-    // The header comments say [W], but the value this firmware reports is mW: the field is 16-bit, and Linux's
-    // own Phoenix reader divides ApuPower (mW) by StapmOpnLimit to get a percentage, which only closes in mW.
-    // Yellow Carp (same SmuMetrics_t) says [W] and divides ApuPower by 1000 first, so the two disagree; on this
-    // part the mW reading is the one the arithmetic supports and the one a 45000 mW write can be compared to.
-    // Named _mw so no caller can mistake the unit. Raw values, no scaling applied.
-    int      stapmOpnMw = 0;      // m.StapmOpnLimit: the STAPM platform limit the PMFW is holding
-    int      stapmCurMw = 0;      // m.StapmCurrentLimit: the STAPM limit currently in force
+    // UNIT: WATTS, as the header's //[W] comment says. Verified on the ThinkBook 16 G6+ AHP (PhxBringup
+    // 33E38673): debug.phx_pm_stapm_opn_mw reads 54 and debug.phx_pm_stapm_cur_mw reads 50 for a 50 W sustained
+    // limit, while CurrentSocketPower beside them is in the tens of thousands (mW). Linux's Phoenix reader
+    // (METRICS_SS_APU_SHARE) divides ApuPower[mW] by this field and is an upstream unit bug; Yellow Carp divides
+    // ApuPower by 1000 first and agrees with the hardware. The members and their sysctl names keep an _mw suffix
+    // ONLY because renaming them would change the shipped kext's UUID; read them as Watts. Raw, unscaled.
+    int      stapmOpnMw = 0;      // m.StapmOpnLimit, in W: the STAPM platform limit the PMFW is holding
+    int      stapmCurMw = 0;      // m.StapmCurrentLimit, in W: the STAPM limit currently in force
     // ---- opt-in power-limit leveling (default 0: nothing is ever sent) --------------------------------------
     // appliedMw is the value a completed SetStapmLimit/SetFastLimit/SetSlowLimit sequence accepted (0 = none).
     // errors counts refused/failed sequences; holdArmed is 1 while the ~2 s re-apply is active, and it is

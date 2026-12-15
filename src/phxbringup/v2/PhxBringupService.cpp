@@ -2046,9 +2046,12 @@ void PhxBringup::registerPmPowerLimitSysctls() {
     pl[4] = {"phx_pm_power_limit_rejected", PHX_OS_SYSCTL_TYPE_INT,
              const_cast<int32_t *>(&pmPowerLimitRejected_),
              "Writes refused by the 15000..65000 mW bounds check", PHX_OS_SYSCTL_RD};
-    // The SMU's own power limits, as read back from SmuMetrics_t (+88 / +90). Units are mW on this firmware:
-    // the field is 16-bit and Linux's Phoenix reader divides ApuPower (mW) by StapmOpnLimit to get a percentage,
-    // which only closes in mW. See PmState::stapmOpnMw for the disagreement with the header's [W] comment.
+    // The SMU's own power limits, as read back from SmuMetrics_t (+88 / +90). These are WATTS: verified on the
+    // ThinkBook 16 G6+ AHP, where a 50 W sustained limit read back as 54 / 50 (not 54000 / 50000) while
+    // CurrentSocketPower beside it was in the tens of thousands of mW. The _mw suffix in the names is a legacy
+    // misnomer kept only to preserve the shipped kext's UUID -- which is also why these description strings, and
+    // not just the code, must stay byte-identical: they are embedded in the binary and changing one changes the
+    // UUID. The unit correction lives in docs/SMU13-POWER-LEVELING.md and PmState::stapmOpnMw instead.
     pl[5] = {"phx_pm_stapm_opn_mw", PHX_OS_SYSCTL_TYPE_INT,
              const_cast<int32_t *>(&pmStapmOpnMw_),
              "SmuMetrics_t.StapmOpnLimit, the STAPM platform limit the PMFW holds (mW)", PHX_OS_SYSCTL_RD};
