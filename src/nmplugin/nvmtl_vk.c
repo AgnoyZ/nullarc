@@ -30,6 +30,7 @@
 #include "nvmtl_spirv_desc.h"
 #include "nvmtl_rt_desc.h"
 #include "nvmtl_surf_share.h"   /* selector 23, opt-in: bind/arm only, never a pixel path */
+#include "nvmtl_accel_wait.h"   /* pure NVAccel/NMXAccel surface-wait match, offline-testable */
 static int g_sampler_anisotropy, g_sampler_mirror_clamp;
 static int g_scalar_layout;
 
@@ -2382,17 +2383,25 @@ uint32_t nvmtl_vk_surface_gpu_mark(uint32_t surfaceID, int pending)
     if (surfaceID && !pending && (uint32_t)out == 0) nvmtl_surf_share_arm(surfaceID);
     return (uint32_t)out;
 }
-/* 1 when NVAccel publishes NVAccelSurfaceWait: its page-off waits for a surface WindowServer's GPU is still writing */
+/* 1 when NVAccel/NMXAccel publishes NVAccelSurfaceWait: its page-off waits for a surface WindowServer's GPU is still
+ * writing. This tree's accelerator is NMXAccel (src/phxaccel/accel/nmx_accel_names.h); NVAccel keeps older packages
+ * working. NVMTL_NO_WS_EARLY_MARK=1 forces the legacy ordering (marks released at command-buffer end). */
 int nvmtl_vk_accel_surface_wait(void)
 {
-    io_service_t s = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("NVAccel"));
-    if (!s) return 0;
-    CFTypeRef v = IORegistryEntryCreateCFProperty(s, CFSTR("NVAccelSurfaceWait"), kCFAllocatorDefault, 0);
-    int on = 0;
-    if (v && CFGetTypeID(v) == CFNumberGetTypeID()) CFNumberGetValue((CFNumberRef)v, kCFNumberIntType, &on);
-    if (v) CFRelease(v);
-    IOObjectRelease(s);
-    return on == 1;
+    const char *opt_out = getenv("NVMTL_NO_WS_EARLY_MARK");
+    if (opt_out && opt_out[0] == '1') return 0;
+    static const char *const classes[] = { "NVAccel", "NMXAccel" };
+    for (size_t i = 0; i < sizeof(classes) / sizeof(classes[0]); i++) {
+        io_service_t s = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(classes[i]));
+        if (!s) continue;
+        CFTypeRef v = IORegistryEntryCreateCFProperty(s, CFSTR("NVAccelSurfaceWait"), kCFAllocatorDefault, 0);
+        int on = 0;
+        if (v && CFGetTypeID(v) == CFNumberGetTypeID()) CFNumberGetValue((CFNumberRef)v, kCFNumberIntType, &on);
+        if (v) CFRelease(v);
+        IOObjectRelease(s);
+        if (nvmtl_accel_surface_wait_match(classes[i], 1, on, opt_out)) return 1;
+    }
+    return 0;
 }
 int nvmtl_vk_surface_vram(uint32_t surfaceID, uint32_t plane, size_t need, nvk_buffer *out)
 {

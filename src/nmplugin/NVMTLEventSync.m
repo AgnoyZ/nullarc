@@ -287,6 +287,53 @@ static BOOL nvmtl_ws_publish_settled(NSArray *settled, NVMTLCommandBuffer *cb) {
 // (nvmtl_surface_register_writes): a record stamped before the move matched nothing, every frame's read of the surface
 // still in flight took the CPU path (page-off, wait, 8 MB upload) on the compositor's thread, and a 144 Hz desktop ran
 // at 90 frames a second.
+// Early per-part release is safe only when every surface texture publishes without taking the surface lock or copying
+// pixels: host-backed (_hostOn: the GPU wrote the IOSurface pages directly) or shared VRAM whose commit mark succeeded
+// ([holds->dirtied containsObject:t] -> nvmtlSurfaceOutDirtied:YES, no copy). A private per-process copy on AMD/RADV
+// (_hostOn == NO, _vramOn == NO, pnvk_surface_dirty == NULL) or a refused mark needs nvmtlSurfaceOut() to lock and read
+// the surface back; releasing the kernel ready mark first would let a waiting display or page-off waiter wake against
+// stale system memory (blank pane / torn band). Fail closed to the legacy whole-command-buffer ordering instead.
+static BOOL nvmtl_ws_early_possible(NVMTLCommandBuffer *cb) {
+    for (NVMTLSubmissionPart *part in cb->_parts) {
+        if (![part isKindOfClass:[NVMTLSubmissionPart class]]) continue;
+        for (NVMTLTexture *t in part->surfaces) if (t->_surf) {
+            NVMTLTexture *r = t->_parent ? t->_parent : t;
+            if (r->_hostOn) continue;
+            if (r->_vramOn && t->_vramOn) continue;
+            return NO;
+        }
+    }
+    return YES;
+}
+static BOOL nvmtl_ws_early_dirtied_ok(NVMTLCommandBuffer *cb, NSSet *dirtied) {
+    for (NVMTLSubmissionPart *part in cb->_parts) {
+        if (![part isKindOfClass:[NVMTLSubmissionPart class]]) continue;
+        for (NVMTLTexture *t in part->surfaces) if (t->_surf) {
+            NVMTLTexture *r = t->_parent ? t->_parent : t;
+            if (r->_hostOn) continue;
+            if (r->_vramOn && dirtied && [dirtied containsObject:t]) continue;
+            return NO;
+        }
+    }
+    return YES;
+}
+// Publish one part's exact receipt. Called before nvmtl_ws_part_landed when the early ordering is active so a
+// per-part ready mark's legacy surf-share arm cannot run before this exact ticket is consumed (and possibly advance
+// the surface's newest ticket past it). Returns NO on any refusal; the caller keeps the legacy copy/mark path.
+static BOOL nvmtl_ws_publish_part_receipt(NVMTLSubmissionPart *part, NVMTLFrameTarget *target) {
+    nvmtl_ss_publish_receipt_t publishReceipt = {0};
+    publishReceipt.connection = part->ssReceipt.connection;
+    publishReceipt.epoch = part->ssReceipt.epoch;
+    publishReceipt.seq = part->ssReceipt.seq;
+    publishReceipt.surfaceID = part->ssReceipt.surfaceID;
+    publishReceipt.plane = part->ssReceipt.plane;
+    publishReceipt.generation = part->ssReceipt.generation;
+    uint64_t acked = 0;
+    return nvmtl_ss_note_submit_transaction(part->ssReceipt.seq, target->surfaceID, target->plane,
+                                            target->generation) &&
+           nvmtl_ss_publish_receipt(&publishReceipt, &acked) == 0 &&
+           acked == part->ssReceipt.seq;
+}
 static void nvmtl_ws_mark_pending(NVMTLCommandBuffer *cb) {
     if (!nvmtl_ws_kernel_waits()) return;
     NSMutableSet *ids = nil;
@@ -299,7 +346,7 @@ static void nvmtl_ws_mark_pending(NVMTLCommandBuffer *cb) {
     }
     if (!ids) return;
     NVMTLSurfaceHolds *holds = [NVMTLSurfaceHolds new];
-    holds->ids = ids; holds->early = nvmtl_ws_surface_wait();
+    holds->ids = ids; holds->early = nvmtl_ws_surface_wait() && nvmtl_ws_early_possible(cb);
     if (holds->early) {
         NSMutableSet *dirtied = [NSMutableSet new];
         NSMutableDictionary<NSNumber *, NSNumber *> *marked = [NSMutableDictionary new];
@@ -319,6 +366,7 @@ static void nvmtl_ws_mark_pending(NVMTLCommandBuffer *cb) {
         }
         holds->dirtied = dirtied;
     }
+    if (holds->early && !nvmtl_ws_early_dirtied_ok(cb, holds->dirtied)) holds->early = NO;
     @synchronized (nvmtl_ws_lock()) {
         if (!nvmtl_ws_pending_holds) nvmtl_ws_pending_holds = [NSCountedSet new];
         for (NSNumber *n in ids) { [nvmtl_ws_pending_holds addObject:n]; nvmtl_ws_mark(n.unsignedIntValue, YES); }
@@ -927,31 +975,26 @@ static void nvmtl_gsub_ahead_pass1(void) {
             // the GPU has finished this part: its surfaces' kernel marks are released (nvmtl_ws_part_landed) before the
             // surface work below, which takes the surface's own lock
             NSMutableArray *settled = [NSMutableArray new];
-            for (NVMTLTexture *texture in nvmtl_ws_part_landed(self, _nextPart, settled)) if (![texture nvmtlSurfaceOut]) published = NO;
-            if (!published) evidence = NVMTLSubmitSurfaceOutFailed;
+            NVMTLSurfaceHolds *holds = objc_getAssociatedObject(self, nvmtl_ws_marks_key);
+            const BOOL early = holds && holds->early;
             // Optional bridge. The submit receipt is captured under the same mutex as QueueSubmit and contains the
             // connection identity as well as the exact seq. Consume that receipt directly: no newest-ticket lookup and
             // no COMPOSITE until ARM ACKs the caller's seq. Any refusal (gate off, missing provider, wrong ACK,
             // closed/reopened connection) falls back to the copy/mark path that already succeeded; it never fails an
             // already completed command buffer.
-            if (receiptTarget && published && result == 0) {
-                nvmtl_ss_publish_receipt_t publishReceipt = {0};
-                publishReceipt.connection = part->ssReceipt.connection;
-                publishReceipt.epoch = part->ssReceipt.epoch;
-                publishReceipt.seq = part->ssReceipt.seq;
-                publishReceipt.surfaceID = part->ssReceipt.surfaceID;
-                publishReceipt.plane = part->ssReceipt.plane;
-                publishReceipt.generation = part->ssReceipt.generation;
-                uint64_t acked = 0;
-                if (!nvmtl_ss_note_submit_transaction(part->ssReceipt.seq, receiptTarget->surfaceID, receiptTarget->plane,
-                                                      receiptTarget->generation) ||
-                    nvmtl_ss_publish_receipt(&publishReceipt, &acked) != 0 ||
-                    acked != part->ssReceipt.seq) {
-                    evidence = NVMTLSubmitPublishRefused;
-                    receiptTarget = nil;
-                } else {
-                    evidence = NVMTLSubmitPublished;
-                }
+            // With the early ordering nvmtl_ws_part_landed releases the kernel ready mark per part, and on a real
+            // surface that release calls the legacy newest-ticket surf-share arm. Publish the exact receipt before
+            // that release so the legacy arm cannot consume or supersede the ticket this command buffer names (the
+            // non-early path already publishes the exact receipt before its end-of-command-buffer ready mark/arm).
+            if (early && receiptTarget && published && result == 0) {
+                if (nvmtl_ws_publish_part_receipt(part, receiptTarget)) evidence = NVMTLSubmitPublished;
+                else { evidence = NVMTLSubmitPublishRefused; receiptTarget = nil; }
+            }
+            for (NVMTLTexture *texture in nvmtl_ws_part_landed(self, _nextPart, settled)) if (![texture nvmtlSurfaceOut]) published = NO;
+            if (!published) evidence = NVMTLSubmitSurfaceOutFailed;
+            if (!early && receiptTarget && published && result == 0) {
+                if (nvmtl_ws_publish_part_receipt(part, receiptTarget)) evidence = NVMTLSubmitPublished;
+                else { evidence = NVMTLSubmitPublishRefused; receiptTarget = nil; }
             }
             if (!nvmtl_ws_publish_settled(settled, self)) published = NO;
             for (NVMTLBuffer *buffer in nvmtl_submission_copies(part->resources, YES)) nvmtl_buffer_sync_out(buffer);

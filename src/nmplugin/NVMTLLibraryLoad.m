@@ -2262,14 +2262,37 @@ static NVMTLFunction *nvmtl_link_dylibs(NVMTLFunction *fn, NSArray *dylibs, NSEr
 // 26 that is the system's icon and Liquid Glass shaders: icons missing pieces, glass menus drawn as a flat tint.
 // The translator lists the references itself, so ask it. The known messages stay as a fallback for a translator
 // that cannot answer, so a query that cannot run never reads as "no references".
+// Visible-function reference memo (NullMoth #567 port): the translator's JSON array is the authoritative answer,
+// but calling it for the same AIR blob repeatedly (once per function name in a library, and again at draw time) is
+// pure waste. Keys are held weakly so a discarded AIR string drops its entry. Only definite answers from a
+// successful xlate_vrefs JSON-array parse are stored: a missing translator, xlate_vrefs failure, or unparsable reply
+// must fall through to the why-string checks and must never poison the cache as "no references". Empty strings
+// bypass the memo (they are never queries). os_unfair_lock guards map access; xlate_vrefs itself runs outside it.
+static os_unfair_lock g_vlink_memo_lock = OS_UNFAIR_LOCK_INIT;
+static NSMapTable<NSString *, NSNumber *> *g_vlink_memo;
 BOOL nvmtl_needs_visible_link(NSString *air, NSString *why)
 {
-    if (air.length && nvmtl_xlate_ready() && xlate_vrefs) {
-        uint8_t *out = NULL; size_t len = 0; char e[256] = {0};
-        if (xlate_vrefs(air.UTF8String, &out, &len, e, sizeof e) == 0) {
-            id refs = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:out length:len] options:0 error:NULL];
-            xlate_free(out, len);
-            if ([refs isKindOfClass:[NSArray class]]) return [(NSArray *)refs count] > 0;
+    if (air.length) {
+        NSNumber *memo = nil;
+        os_unfair_lock_lock(&g_vlink_memo_lock);
+        if (!g_vlink_memo) g_vlink_memo = [NSMapTable weakToStrongObjectsMapTable];
+        memo = [g_vlink_memo objectForKey:air];
+        os_unfair_lock_unlock(&g_vlink_memo_lock);
+        if (memo) return memo.boolValue;
+        if (nvmtl_xlate_ready() && xlate_vrefs) {
+            uint8_t *out = NULL; size_t len = 0; char e[256] = {0};
+            if (xlate_vrefs(air.UTF8String, &out, &len, e, sizeof e) == 0) {
+                id refs = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:out length:len] options:0 error:NULL];
+                if (out) xlate_free(out, len);
+                if ([refs isKindOfClass:[NSArray class]]) {
+                    const BOOL needs = [(NSArray *)refs count] > 0;
+                    os_unfair_lock_lock(&g_vlink_memo_lock);
+                    if (!g_vlink_memo) g_vlink_memo = [NSMapTable weakToStrongObjectsMapTable];
+                    [g_vlink_memo setObject:@(needs) forKey:air];
+                    os_unfair_lock_unlock(&g_vlink_memo_lock);
+                    return needs;
+                }
+            }
         }
     }
     return why && ([why rangeOfString:@"visible function reference"].location != NSNotFound
