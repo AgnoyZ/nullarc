@@ -11,6 +11,7 @@
  *   --mode clear   (default) the Stage 1B hardware-proven constant-fill clear, 80-dword IB.
  *   --mode vecadd  the extracted gfx1103 Wave32 C[tid] = A[tid] + B[tid] kernel, 4096 elements.
  *   --mode reduce  the extracted gfx1103 Wave32 LDS tree-reduction kernel, 4096 elements -> 64 workgroups.
+ *   --mode batch-vecadd  Stage 2 Phase 1: N chained vecadd dispatches in ONE IB (--dry-run only; live is Phase 2).
  *
  * What a Stage 1C run proves, in order:
  *   1. GPUVM BO allocation and mapping through the real ABI (one arena BO, CPU-readable for readback).
@@ -699,38 +700,167 @@ static int run_stage1c_live(Stage1cMode mode, int iters, const Snapshot &before)
     return 0;
 }
 
+/* ---- Stage 2 Phase 1: the batched dependent-chain probe -----------------------------------------------------------
+ *
+ * --mode batch-vecadd encodes N vecadd dispatches into ONE IB. The chain is a real dependency: dispatch 0 computes
+ * C = A + B, and every later dispatch computes C = C + B, reading the C the previous dispatch wrote. After 64 steps
+ * C[i] == A[i] + 64*B[i]. Every step after the first therefore needs the inter-dispatch sync (EVENT_WRITE
+ * CS_PARTIAL_FLUSH + ACQUIRE_MEM) for the next step to observe the previous one's stores, which is exactly the
+ * data-visibility property Phase 2 will prove bit-for-bit on hardware.
+ *
+ * PHASE 1 IS OFFLINE ONLY. This mode is gated to --dry-run (and --dump-ib): it refuses to run without --dry-run, so
+ * the chained IB cannot reach the compute queue until the coordinator approves Phase 2. The IB it builds is the same
+ * bytes Phase 2 will submit, and the same CP packet-walk gate the live path uses validates it. */
+static const uint32_t kBatchDefaultSteps = 64;
+
+/* Build the chained batch into `ib`. Returns the dword count, or 0 on any refusal. */
+static uint32_t encode_batch_vecadd(uint64_t arena_va, uint32_t steps, uint32_t *ib, uint32_t cap)
+{
+    nvmtl_pm4_batch b;
+    if (nvmtl_pm4_batch_begin(&b, ib, cap) != NVMTL_PM4_OK) {
+        fprintf(stderr, "batch-vecadd: batch_begin refused (cap %u)\n", cap);
+        return 0;
+    }
+
+    for (uint32_t step = 0; step < steps; step++) {
+        nvmtl_pm4_bda_dispatch d;
+        memset(&d, 0, sizeof d);
+        d.d.isa = nvmtl_gfx1103_vecadd_u32_isa;
+        d.d.isa_dwords = NVMTL_GFX1103_VECADD_U32_ISA_DWORDS;
+        d.d.isa_gpu_va = arena_va + kIsaOffset;
+        d.d.rsrc1 = NVMTL_GFX1103_VECADD_U32_RSRC1;
+        d.d.rsrc2 = NVMTL_GFX1103_VECADD_U32_RSRC2;
+        d.d.rsrc3 = NVMTL_GFX1103_VECADD_U32_RSRC3;
+        d.d.resource_limits = 0;
+        d.d.wave_size = 32;
+        d.d.tg_size[0] = 64; d.d.tg_size[1] = 1; d.d.tg_size[2] = 1;
+
+        /* Step 0: C = A + B. Step k > 0: C = C + B, i.e. A is the SAME buffer as C, so the kernel accumulates. */
+        const uint64_t a_va = (step == 0) ? (arena_va + kInputAOffset) : (arena_va + kOutputOffset);
+        const nvmtl_pm4_bda bdas[3] = {
+            { .bda = a_va, .scalar = 0 },
+            { .bda = arena_va + kInputBOffset, .scalar = 0 },
+            { .bda = arena_va + kOutputOffset, .scalar = 0 },
+        };
+        d.d.n_user_data = nvmtl_pm4_build_bda_user_data(bdas, 3, 1, kStage1cElements, d.d.user_data);
+        d.d.grid[0] = kStage1cGroups; d.d.grid[1] = 1; d.d.grid[2] = 1;
+
+        /* Every step after the first depends on the previous one's stores. The same pipeline every step, so the
+         * same_pipeline fast path is exercised for steps 1..N-1. */
+        const int barrier = (step > 0);
+        d.same_pipeline = (step > 0);
+        if (nvmtl_pm4_batch_append_dispatch_bda(&b, &d, barrier) != NVMTL_PM4_OK) {
+            fprintf(stderr, "batch-vecadd: append of step %u refused\n", step);
+            nvmtl_pm4_batch_abort(&b);
+            return 0;
+        }
+    }
+
+    size_t n = 0;
+    if (nvmtl_pm4_batch_end(&b, &n) != NVMTL_PM4_OK) {
+        fprintf(stderr, "batch-vecadd: batch_end refused (the CP walk gate failed)\n");
+        return 0;
+    }
+    return (uint32_t)n;
+}
+
+static void dump_batch_ib(const uint32_t *ib, uint32_t n, uint32_t steps)
+{
+    printf("batch-vecadd IB: %u dwords (%u bytes), %u chained dispatches, %u inter-dispatch barriers\n", n, n * 4u,
+           steps, steps > 0 ? steps - 1u : 0u);
+    uint32_t i = 0;
+    uint32_t shown = 0;
+    while (i < n) {
+        const uint32_t h = ib[i];
+        const uint32_t type = (h >> 30) & 3u;
+        char note[80] = "";
+        uint32_t step = 1;
+        if (type == 3u) {
+            const uint32_t op = (h >> 8) & 0xffu;
+            const uint32_t count = (h >> 16) & 0x3fffu;
+            if (op == NVMTL_PKT3_OP_DISPATCH_DIRECT) snprintf(note, sizeof note, "DISPATCH_DIRECT");
+            else if (op == NVMTL_PKT3_OP_ACQUIRE_MEM) snprintf(note, sizeof note, "ACQUIRE_MEM");
+            else if (op == NVMTL_PKT3_OP_EVENT_WRITE) snprintf(note, sizeof note, "EVENT_WRITE (CS_PARTIAL_FLUSH)");
+            else if (op == NVMTL_PKT3_OP_SET_SH_REG) {
+                const uint32_t reg = (i + 1 < n) ? ib[i + 1] : 0xFFFFFFFFu;
+                snprintf(note, sizeof note, "SET_SH_REG reg=0x%03X", reg);
+            } else if (op == NVMTL_PKT3_OP_SET_UCONFIG_REG) snprintf(note, sizeof note, "SET_UCONFIG_REG");
+            else if (op == NVMTL_PKT3_OP_SET_SH_REG_INDEX) snprintf(note, sizeof note, "SET_SH_REG_INDEX");
+            else if (op == NVMTL_PKT3_OP_NOP) snprintf(note, sizeof note, "NOP(count=0x%x)", count);
+            else snprintf(note, sizeof note, "op=0x%02x", op);
+            step = 1u + count + 1u;
+            if (op == NVMTL_PKT3_OP_NOP && count == 0x3fffu) step = n - i;
+        } else if (type == 0u) {
+            snprintf(note, sizeof note, "PKT0 NOP(count=0x%x)", h & 0xffffu);
+            step = 1u + (h & 0xffffu);
+        } else if (type == 2u) {
+            snprintf(note, sizeof note, "PKT2 filler");
+        } else {
+            snprintf(note, sizeof note, "PKT1 (illegal on a compute ring)");
+        }
+        /* The IB is large; print the first few dispatches in full, then summarise. */
+        if (shown < 96u || (type == 3u && (ib[i] == NVMTL_PKT3_EVENT_WRITE_CS_PARTIAL_FLUSH || (ib[i] >> 8 & 0xffu) == NVMTL_PKT3_OP_DISPATCH_DIRECT))) {
+            printf("  [%05u] %08X  %s\n", i, h, note);
+            for (uint32_t j = i + 1; j < i + step && j < n; j++) printf("  [%05u] %08X\n", j, ib[j]);
+        }
+        shown++;
+        if (step == 0 || i + step > n) break;
+        i += step;
+    }
+    if (shown > 96u) printf("  ... %u further packets (every barrier and DISPATCH_DIRECT shown above)\n", shown - 96u);
+}
+
 int main(int argc, char **argv)
 {
     int iters = 50;
     int no_gpu = 0;
     int dry_run = 0;
     int dump = 0;
+    uint32_t batch_steps = kBatchDefaultSteps;
     const char *mode_name = "clear";
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--no-gpu")) no_gpu = 1;
         else if (!strcmp(argv[i], "--dry-run")) dry_run = 1;
         else if (!strcmp(argv[i], "--dump-ib")) { dry_run = 1; dump = 1; }
         else if (!strcmp(argv[i], "--iters") && i + 1 < argc) iters = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--batch") && i + 1 < argc) batch_steps = (uint32_t)strtoul(argv[++i], nullptr, 0);
         else if (!strcmp(argv[i], "--mode") && i + 1 < argc) mode_name = argv[++i];
         else {
-            fprintf(stderr, "usage: %s [--iters N] [--no-gpu] [--mode clear|vecadd|reduce] [--dry-run|--dump-ib]\n"
-                            "  --mode clear    the proven constant-fill clear (default, Stage 1B)\n"
-                            "  --mode vecadd   the extracted gfx1103 Wave32 C[tid] = A[tid] + B[tid] kernel\n"
-                            "  --mode reduce   the extracted gfx1103 Wave32 LDS tree-reduction kernel\n"
-                            "  --dry-run       encode and verify the IB offline; no IOKit, no GPU, no sysctl\n"
-                            "  --dump-ib       as --dry-run, and print every IB dword\n"
-                            "  --no-gpu        open PhxBringup read-only; no submit\n", argv[0]);
+            fprintf(stderr, "usage: %s [--iters N] [--no-gpu] [--mode clear|vecadd|reduce|batch-vecadd] [--batch N] "
+                            "[--dry-run|--dump-ib]\n"
+                            "  --mode clear        the proven constant-fill clear (default, Stage 1B)\n"
+                            "  --mode vecadd       the extracted gfx1103 Wave32 C[tid] = A[tid] + B[tid] kernel\n"
+                            "  --mode reduce       the extracted gfx1103 Wave32 LDS tree-reduction kernel\n"
+                            "  --mode batch-vecadd N chained vecadd dispatches in ONE IB (Stage 2, --dry-run only)\n"
+                            "  --batch N           the chain length for batch-vecadd (default 64)\n"
+                            "  --dry-run           encode and verify the IB offline; no IOKit, no GPU, no sysctl\n"
+                            "  --dump-ib           as --dry-run, and print every IB dword\n"
+                            "  --no-gpu            open PhxBringup read-only; no submit\n", argv[0]);
             return 2;
         }
     }
     if (iters < 1 || iters > 1000) { fprintf(stderr, "iters out of range\n"); return 2; }
+    if (batch_steps < 1 || batch_steps > NVMTL_PM4_BATCH_MAX_DISPATCHES) {
+        fprintf(stderr, "--batch out of range (1..%u)\n", NVMTL_PM4_BATCH_MAX_DISPATCHES);
+        return 2;
+    }
 
     int have_mode = 0;
+    int batch_mode = 0;
     Stage1cMode stage1c = S1C_VECADD;
     if (!strcmp(mode_name, "vecadd")) { stage1c = S1C_VECADD; have_mode = 1; }
     else if (!strcmp(mode_name, "reduce")) { stage1c = S1C_REDUCE; have_mode = 1; }
+    else if (!strcmp(mode_name, "batch-vecadd")) { batch_mode = 1; }
     else if (strcmp(mode_name, "clear")) {
         fprintf(stderr, "unknown mode '%s'\n", mode_name);
+        return 2;
+    }
+
+    /* PHASE 1 GATE: batch-vecadd is offline only. Without --dry-run it refuses, so the chained IB cannot reach the
+     * compute queue until Phase 2 is approved. */
+    if (batch_mode && !dry_run) {
+        fprintf(stderr, "%s: --mode batch-vecadd is OFFLINE ONLY in Phase 1; pass --dry-run (live execution needs "
+                        "explicit owner approval for Phase 2)\n", argv[0]);
         return 2;
     }
 
@@ -739,6 +869,75 @@ int main(int argc, char **argv)
 
     /* ---- --dry-run: everything the live path does to the bytes, and nothing that touches a device ---- */
     if (dry_run) {
+        if (batch_mode) {
+            printf("native_compute_probe: Stage 2 Phase 1 OFFLINE dry run, mode=batch-vecadd, %u chained dispatches "
+                   "(no IOKit, no GPU)\n", batch_steps);
+            const uint64_t arena_va = 0x0000000100000000ull;
+            /* 64 dispatches at ~89 dwords each plus 63 barriers is well under 8192. */
+            static uint32_t ib[8192];
+            const uint32_t n = encode_batch_vecadd(arena_va, batch_steps, ib, 8192);
+            if (!n) return 6;
+            if (dump) dump_batch_ib(ib, n, batch_steps);
+            printf("encoded: %u dwords (%u bytes) for %u dispatches\n", n, n * 4u, batch_steps);
+
+            /* The mandatory gate: the WHOLE multi-dispatch IB must decode as a clean CP stream. */
+            size_t bad_at = 0;
+            if (nvmtl_pm4_validate_ib(ib, n, &bad_at) != NVMTL_PM4_OK) {
+                fprintf(stderr, "dry-run: CP packet walk REFUSED the IB at dword %zu (header 0x%08X)\n", bad_at,
+                        ib[bad_at]);
+                return 6;
+            }
+
+            /* The preamble is the proven 36 dwords, once. */
+            for (uint32_t i = 0; i < nvmtl_pm4_stage1c_preamble_dwords; i++) {
+                if (ib[i] != nvmtl_pm4_stage1c_preamble[i]) {
+                    fprintf(stderr, "dry-run: preamble dword %u is 0x%08X, the proven value is 0x%08X\n", i, ib[i],
+                            nvmtl_pm4_stage1c_preamble[i]);
+                    return 6;
+                }
+            }
+
+            /* Count the DISPATCH_DIRECT and CS_PARTIAL_FLUSH packets, so the reported shape is read off the bytes. */
+            uint32_t dispatches = 0, barriers = 0, i = 0;
+            while (i < n) {
+                const uint32_t h = ib[i];
+                const uint32_t op = (h >> 8) & 0xffu;
+                const uint32_t count = (h >> 16) & 0x3fffu;
+                if (op == NVMTL_PKT3_OP_NOP && count == 0x3fffu) break;
+                if (op == NVMTL_PKT3_OP_DISPATCH_DIRECT) {
+                    dispatches++;
+                    const uint32_t init = ib[i + 4u];
+                    if (init != (NVMTL_INIT_COMPUTE_SHADER_EN | NVMTL_INIT_CS_W32_EN)) {
+                        fprintf(stderr, "dry-run: dispatch at dword %u has initiator 0x%x, not CS_W32_EN\n", i, init);
+                        return 6;
+                    }
+                }
+                if (h == NVMTL_PKT3_EVENT_WRITE_CS_PARTIAL_FLUSH) {
+                    barriers++;
+                    if (ib[i + 1u] != NVMTL_EVENT_WRITE_CS_PARTIAL_FLUSH) {
+                        fprintf(stderr, "dry-run: EVENT_WRITE at dword %u has payload 0x%08X, not 0x%08X\n", i,
+                                ib[i + 1u], NVMTL_EVENT_WRITE_CS_PARTIAL_FLUSH);
+                        return 6;
+                    }
+                }
+                i += 1u + count + 1u;
+            }
+            if (dispatches != batch_steps || barriers != (batch_steps > 0 ? batch_steps - 1u : 0u)) {
+                fprintf(stderr, "dry-run: walked %u dispatches and %u barriers, expected %u and %u\n", dispatches,
+                        barriers, batch_steps, batch_steps > 0 ? batch_steps - 1u : 0u);
+                return 6;
+            }
+
+            printf("preamble: %u dwords match the hardware-proven packet (emitted once)\n",
+                   nvmtl_pm4_stage1c_preamble_dwords);
+            printf("dispatches: %u, each with CS_W32_EN initiator 0x%x\n", dispatches,
+                   NVMTL_INIT_COMPUTE_SHADER_EN | NVMTL_INIT_CS_W32_EN);
+            printf("inter-dispatch sync: %u x EVENT_WRITE(CS_PARTIAL_FLUSH 0x%04X) + ACQUIRE_MEM(GCR 0x%04X)\n",
+                   barriers, NVMTL_EVENT_WRITE_CS_PARTIAL_FLUSH, NVMTL_ACQUIRE_GCR_CNTL);
+            printf("walk: CP packet-walk gate PASS over all %u dwords, terminator clean\n", n);
+            printf("RESULT: PASS - offline encode of a %u-dispatch single-IB batch, no device opened\n", batch_steps);
+            return 0;
+        }
         if (have_mode) {
             printf("native_compute_probe: Stage 1C OFFLINE dry run, mode=%s (no IOKit, no GPU)\n",
                    stage1c_name(stage1c));

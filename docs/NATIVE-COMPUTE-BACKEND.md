@@ -1,6 +1,7 @@
-# Native Compute Backend — Stage 0 routing, Stage 1 PM4 foundation, Stage 1C Wave32 compute
+# Native Compute Backend — Stage 0 routing, Stage 1 PM4 foundation, Stage 1C Wave32 compute, Stage 2 batch engine
 
-Status: **Stage 1B and Stage 1C both verified live on the 780M (2026-12-15).**
+Status: **Stage 1B and Stage 1C both verified live on the 780M (2026-12-15);
+Stage 2 Phase 1 is offline only (2026-12-15).**
 The 80-dword proven dispatch executed on the Radeon 780M, produced a bit-exact
 256/256-dword constant-fill readback, and retired 50 consecutive submissions
 with **zero** fault counters moving and WindowServer unchanged (§3B). Stage 1C
@@ -795,3 +796,181 @@ debug.phx_uma_vram_faults=0  debug.phxfb_zc_faults=0
 
 WindowServer PID 204 before and after. `PhxBringup` still build 36, still
 `kKextBuild` 36.
+
+---
+
+## 6. Stage 2 Phase 1 — the multi-dispatch single-IB batch engine, and the opt-in driver wiring
+
+Status: **offline only, 2026-12-15.** Every byte in this section is encoded,
+gated and unit-tested on the CPU. **Nothing here has run on the 780M.** The
+inter-dispatch sync packet in §6.2 is the one construct this stage introduces
+that hardware has not executed, and it is proved bit-for-bit only by a Phase 2
+hardware run, which needs explicit owner approval. No kext, bundle, AuxKC, EFI
+or `NMTrustList.kext` is touched, and `kKextBuild` stays at **36**.
+
+Stage 1C emits one dispatch per IB. A dependent chain (`C = A + B`, then
+`D = C + B`, or a reduction over `C`) would need one submit and one fence wait
+per step. Stage 2 puts N dispatches in a **single IB** behind a **single
+submit**:
+
+```
+[proven 36-dword preamble]                     emitted ONCE
+dispatch 0        state + USER_DATA + DISPATCH_DIRECT
+[EVENT_WRITE CS_PARTIAL_FLUSH][ACQUIRE_MEM]    when a barrier is requested
+dispatch 1        ...
+...
+[0xffff1000 NOP pair]                          emitted ONCE, at the very end
+```
+
+### 6.1 The batch API
+
+`src/nmplugin/nvmtl_pm4_compute.{h,c}`:
+
+| Function | Contract |
+| --- | --- |
+| `nvmtl_pm4_batch_begin(b, dst, cap)` | Opens a batch and emits the proven 36-dword preamble once. A capacity that cannot hold the preamble is refused here. |
+| `nvmtl_pm4_batch_append_dispatch_bda(b, d, need_barrier)` | Validates the dispatch with `nvmtl_pm4_stage1c_validate` (wave32, `s_endpgm`, 256-byte alignment, non-zero dims, USER_SGPR agreement) **before** writing a dword, then emits an optional barrier and the dispatch. A refusal leaves the batch exactly as it was. |
+| `nvmtl_pm4_batch_end(b, out)` | Appends the proven tail, checks `out <= cap`, and runs the **mandatory** `nvmtl_pm4_validate_ib` gate over the whole IB. Any failure rolls the buffer back to its pre-`begin` state. |
+| `nvmtl_pm4_batch_abort(b)` | Rolls an open batch back. Safe on an idle batch. |
+| `nvmtl_pm4_batch_dispatch_dwords(d, barrier, skip_state)` | Sizing helper. Never writes. |
+
+The per-dispatch body is the **same function** the Stage 1C emitter calls
+(`batch_dispatch_body`), so the two encoders cannot drift: a Stage 1C dispatch
+and a one-dispatch batch produce identical bytes, and the unit test asserts it.
+
+**The `same_pipeline` fast path.** When `same_pipeline` is set *and* the
+dispatch's pipeline identity (ISA VA, `RSRC1/2/3`, `RESOURCE_LIMITS`,
+`NUM_THREAD_X/Y/Z`) equals the previous dispatch's, the encoder skips the
+redundant `COMPUTE_PGM_*` and `RSRC*` writes. It **always** rewrites every
+`COMPUTE_USER_DATA_*` word and the `DISPATCH_DIRECT`. The caller cannot silently
+skip a state write for a *different* pipeline: the encoder checks the identity
+itself, and a pipeline switch writes the full state regardless.
+
+### 6.2 The inter-dispatch sync: `EVENT_WRITE` `CS_PARTIAL_FLUSH` + `ACQUIRE_MEM`
+
+A dependent dispatch `k+1` must not read what dispatch `k` wrote until `k`'s
+waves have retired **and** the write has left the GPU caches. On gfx11 that is
+two packets, in the order Mesa's `ac_barrier.c` emits them for
+`AC_BARRIER_SYNC_CS`: `ac_cmdbuf_event_write(V_028A90_CS_PARTIAL_FLUSH)`, then
+`ac_emit_cp_acquire_mem`.
+
+Every number below is read from Mesa, not guessed:
+
+| Field | Value | Source |
+| --- | --- | --- |
+| `PKT3_EVENT_WRITE` opcode | `0x46` | `src/amd/common/sid.h`: `#define PKT3_EVENT_WRITE 0x46` |
+| `EVENT_TYPE` shift / mask | `<< 0`, `0x3F` | `sid.h`: `EVENT_TYPE(x) ((x) << 0)` |
+| `EVENT_INDEX` shift / mask | `<< 8`, `0x1F00` | `sid.h`: `EVENT_INDEX(x) ((x) << 8)` |
+| `CS_PARTIAL_FLUSH` event type | `7` | `src/amd/registers/gfx11.json`, `VGT_EVENT_TYPE` |
+| partial-flush `EVENT_INDEX` | `4` | `ac_cmdbuf.h`: `... == V_028A90_CS_PARTIAL_FLUSH ? 4 : ...` |
+
+So the packet is two dwords — header `PKT3(0x46, 0) = 0xC0004600`, payload
+`(7 << 0) | (4 << 8) = 0x0407` — followed by the proven 8-dword `ACQUIRE_MEM`
+(`0xC0065800`, GCR `0xC381`) the working ring in `tools/phxctl/mesboot.c` uses.
+The batch emits it only before a dispatch that is not the first, and only when
+the caller asks: there is nothing before dispatch 0.
+
+The unit tests assert the derivation (`0x0407`, `0xC0004600`) and decode the
+emitted bytes back out, so a drift fails offline rather than on the ring that
+drives the panel.
+
+### 6.3 The CP packet-walk gate
+
+`nvmtl_pm4_validate_ib(ib, dwords, &bad_at)` decodes a whole IB with the CP's
+own packet rules and refuses anything that is not a well-formed type-3 stream
+ending on the proven `0xffff1000` pair. It validates, structurally:
+
+- every header is type 3 (any type 0/1/2 header mid-stream is a desync);
+- every packet's declared count fits inside the IB;
+- `DISPATCH_DIRECT` (0x15) carries exactly 4 payload dwords;
+- `EVENT_WRITE` (0x46) carries exactly 1 payload dword, and it must be exactly
+  the `CS_PARTIAL_FLUSH` word this file derives — any other event, index or
+  stray bit is refused;
+- `ACQUIRE_MEM` (0x58) carries exactly 7 payload dwords;
+- the three register-write forms the proven preamble uses — `SET_SH_REG` (0x76),
+  `SET_UCONFIG_REG` (0x79), `SET_SH_REG_INDEX` (0x9B) — carry at least their
+  register-index dword;
+- the IB ends on the two-dword `0xffff1000` terminator after at least one
+  `DISPATCH_DIRECT`.
+
+`nvmtl_pm4_batch_end` runs this gate over the **whole** multi-dispatch IB and
+refuses to hand back a stream that fails it, so a malformed `EVENT_WRITE`, an
+overflow, a missing terminator or a stray packet can never reach a caller — let
+alone the hardware.
+
+### 6.4 The opt-in dual-backend wiring in `NVMTLDriver`
+
+The Stage 0 routing (`nvmtl_compute_backend.h`) is unchanged and the default
+remains `radv`. Stage 2 Phase 1 adds three things, all offline:
+
+1. **A per-command-buffer state machine** (`nvmtl_native_compute.{h,c}`). A
+   compute command buffer routes to native only when **every** dispatch in it is
+   eligible. The decision is sticky downward: a buffer that binds a texture, a
+   sampler, an indirect dispatch or a render pass falls back to `radv` with the
+   **first** counted reason, and a later eligible dispatch cannot resurrect it.
+   `nvmtl_native_cb_finish` returns native only for a buffer that stayed
+   eligible and recorded at least one dispatch.
+2. **A pure-C `radv_shader_binary_legacy` decoder** (`nvmtl_radv_binary.{h,c}`).
+   It is the same parser `tools/radv_isa_extract.py` is, with the same layout
+   and the same strict refusals, so `NVMTLDriver` can read its own
+   `VkPipelineCache` in-process without spawning Python. It refuses a
+   non-AMD header, a non-legacy binary type, a blob with no `s_endpgm`, a size
+   run that does not self-consistently locate the code, and — at the `extract`
+   level — an ISA whose `RSRC1.VGPRS` field is not the **wave32** encoding of its
+   VGPR count.
+3. **A real readiness probe** (`nvmtl_vk.c`, `nvmtl_native_backend_probe`). Stage
+   0 hard-coded `native_ready = 0`. Phase 1 replaces it with a probe that reads
+   the process's `VkPipelineCache` and decodes it with the C decoder. It submits
+   nothing, allocates nothing, and opens no device. **The routing is still
+   unchanged:** even when native is selected and ready, `nvmtl_vk_cmd_dispatch`
+   still ends at the existing RADV dispatch, because Phase 1 has no live native
+   transport — the only transport is the offline mock. A "ready" answer means
+   the encoder *could* run, not that it will; Phase 2 wires the submit.
+
+`nvmtl_native_submit_batch` is the one function that would submit a batch. It
+encodes, gates, submits and waits through a `nvmtl_pm4_transport` vtable. In
+Phase 1 the only vtable any test supplies is the in-memory mock, so the whole
+path — encode, gate, submit, fence, readback of the captured dwords — runs with
+**zero** device access.
+
+`nvmtl_vk_compute_backend_counts` exposes the routing counters so a live run can
+prove which dispatches *would* have moved and why.
+
+### 6.5 Offline verification (2026-12-15)
+
+| Check | Result |
+| --- | --- |
+| `tests/test_native_compute_backend` (ASan + UBSan) | **PASS — 1766 checks** |
+| `native_compute_probe --mode batch-vecadd --dry-run` | exit 0, CP walk PASS, 64 dispatches, 63 barriers, **zero IOKit** |
+| `native_compute_probe --mode batch-vecadd` (no `--dry-run`) | exit 2, refused: Phase 1 is offline only |
+| `radv_isa_extract.py --selftest` | OK (11 checks) |
+| `make test-core` | OK (37 tests, ASan + UBSan) |
+| `make test-security` | OK (26 tests) |
+| `make check-native-compute-compile` | OK, 3 units, zero warnings |
+| `make check-nmplugin-compile` | OK, `NVMTLDevice.m` + `nvmtl_vk.c` syntax only, no bundle written |
+
+The batch dry run for 64 chained dispatches encodes **2357 dwords** (9428 bytes):
+the 36-dword preamble once, 64 dispatch bodies, 63 inter-dispatch barriers, and
+the 2-dword tail. The `--batch N` chain in `tools/native_compute_probe.cpp`
+computes `C = A + B` then `C += B` 63 more times, so `C[i] == A[i] + 64*B[i]`;
+that is the exact data-visibility property Phase 2 will prove bit-for-bit.
+
+`tools/native_compute_radv_bench.cpp --batch 64` records the same dependent
+chain — 64 `vkCmdDispatch` with a compute-to-compute memory barrier between each
+— in **one** `VkCommandBuffer` and submits it in **one** `vkQueueSubmit`, so the
+Phase 2 comparison is apples-to-apples. It, too, submits nothing in Phase 1.
+
+### 6.6 What Stage 2 Phase 1 does *not* do
+
+- **No hardware submit.** The batch engine has never run on the 780M. The
+  inter-dispatch `EVENT_WRITE` + `ACQUIRE_MEM` pair is encoded and gated but
+  **unproven on silicon**; Phase 2 must run it under owner approval and check
+  the dependent-chain readback bit-for-bit before any claim is made.
+- **No change to the default `radv` path.** With `NVMTL_COMPUTE_BACKEND` unset,
+  or set to anything but `native`, routing returns `radv` and the existing code
+  runs unchanged. `WindowServer` and the render/video processes are pinned to
+  `radv` before the environment is read.
+- **No live native ops table.** `nvmtl_native_submit_batch` exists and is
+  unit-tested against the mock, but `nvmtl_vk_cmd_dispatch` does not call it.
+- **No change to `kKextBuild`** (stays 36), `PhxBringup`, `PhxAccel` or
+  `SMCPhxSensor`.
