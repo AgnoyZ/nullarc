@@ -54,7 +54,8 @@ TESTS = $(TEST_BIN_DIR)/test_rdna3_discovery_uma \
         $(TEST_BIN_DIR)/test_nmplugin_desc_array \
         $(TEST_BIN_DIR)/test_phx_smu_pm \
         $(TEST_BIN_DIR)/test_build34_bo_handle_dup \
-        $(TEST_BIN_DIR)/test_security_hardening
+        $(TEST_BIN_DIR)/test_security_hardening \
+        $(TEST_BIN_DIR)/test_smcphx
 
 .PHONY: all test clean kext fixtures
 
@@ -376,6 +377,16 @@ test-build34-bo-handle-dup-patch:
 $(TEST_BIN_DIR)/test_security_hardening: tests/security/test_security_hardening.cpp \
         src/phxbringup/PhxSecurityLimits.h src/phxbringup/PhxSecureToken.h | $(TEST_BIN_DIR)
 	$(CXX) $(CXXFLAGS) -Isrc/phxbringup -fsanitize=address,undefined -fno-sanitize-recover=all $< -o $@
+
+# Item #85: SMCPhxSensor.kext's pure core (src/smcphx/phx_smc_math.h). Host-only: CPUID decode, the
+# k10temp SMN word, the wrapping AMD RAPL counter and the AppleSMC sp78/sp96/flt wire bytes, under
+# ASan + UBSan. The kext is built separately by src/smcphx/build.sh; no hardware is touched here.
+$(TEST_BIN_DIR)/test_smcphx: tests/test_smcphx.cpp src/smcphx/phx_smc_math.h | $(TEST_BIN_DIR)
+	$(CXX) $(CXXFLAGS) -Isrc/smcphx -fsanitize=address,undefined -fno-sanitize-recover=all $< -o $@
+
+.PHONY: test-smcphx
+test-smcphx: $(TEST_BIN_DIR)/test_smcphx
+	$(TEST_BIN_DIR)/test_smcphx
 
 $(TEST_BIN_DIR)/test_nmtrust_policy: tests/security/test_nmtrust_policy.cpp \
         src/nmtrust/nmtrust_policy.h | $(TEST_BIN_DIR)
