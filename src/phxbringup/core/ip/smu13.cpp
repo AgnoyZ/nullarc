@@ -128,7 +128,7 @@ static void clockPolicy(Smu &s, int busy) {
         s.pm.cap = 0;
         return;
     }
-    const phxpm::Range r = phxpm::clampRange(0, s.cfg.gfxMax, s.pm.dpmMin, s.pm.dpmMax);
+    const phxpm::Range r = phxpm::clampRange(s.cfg.gfxMin, s.cfg.gfxMax, s.pm.dpmMin, s.pm.dpmMax);
     const int lo = r.lo, hi = r.hi;
     if (mode == 1) {
         // as Linux AUTO: set the range, re-assert it every ~10 s in case a GFX power-up reset it. The cadence is

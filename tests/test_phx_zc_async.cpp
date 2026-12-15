@@ -68,10 +68,15 @@ struct Mock {
     std::atomic<int> lock_depth{0};
     std::atomic<int> alloc_calls{0};
     std::atomic<int> alloc_under_lock{0};
-    // Runs once on the first virtual-clock sleep inside submit()'s bounded wait. It executes
-    // while submit holds the queue lock, so it may only touch atomics (used to flip a gate).
+    // Runs once on the first sleep inside submit()'s bounded wait (virtual or real clock). It executes
+    // while submit holds the queue lock, so it may only touch atomics (used to flip a gate or signal
+    // that the waiter has entered the wait).
     void (*sleep_hook)(void *ctx) = nullptr;
     std::atomic<int> sleep_hook_fired{0};
+    // Set by a sleep_hook when submit() has reached its bounded wait. A real-time test spins on
+    // this instead of sleeping a guessed interval, so a background-QoS timer delay cannot make
+    // hold_all() land after the wait already expired.
+    std::atomic<int> wait_entered{0};
     std::atomic<long long> cnt[kCounterCount];
     std::atomic<long long> max_wait{0};
     std::atomic<u64> last_program_seq{0};
@@ -134,8 +139,12 @@ static void h_sleep_us(void *ctx, const void *, u64 us) {
         if (m->sleep_hook && m->sleep_hook_fired.exchange(1) == 0) m->sleep_hook(m);
         return;
     }
+    if (m->sleep_hook && m->sleep_hook_fired.exchange(1) == 0) m->sleep_hook(m);
     m->qcv.wait_for(m->q, std::chrono::microseconds(us));
 }
+// Sleep hook for the real-time quiesce tests: submit() has entered its bounded wait (and holds the
+// queue lock), so the test may now set the hold deterministically instead of racing a timer.
+static void h_note_wait_entered(void *ctx) { ((Mock *)ctx)->wait_entered.store(1); }
 static void *h_alloc_call(void *ctx, void (*)(void *, void *), void *) { return ctx; }
 static void h_enter_call(void *ctx, void *call) {
     (void)ctx;
@@ -696,10 +705,12 @@ static void test_submit_quiesce_after_wait_busy() {
     Surface s1{1, 0}, s2{2, 0};
     CHECK(r.submit(0, s1) == Engine::kStarted);
     Engine::SubmitResult result = Engine::kStarted;
+    r.m.wait_entered.store(0);
+    r.m.sleep_hook = h_note_wait_entered;
     std::thread waiter([&] {
         result = r.submit(0, s2, (void *)0x1000, (void *)0x2000, 50000);
     });
-    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    while (!r.m.wait_entered.load()) std::this_thread::yield();
     r.e.hold_all();
     waiter.join();
     CHECK(result == Engine::kSync);
@@ -719,10 +730,12 @@ static void test_submit_quiesce_after_wait_idle() {
     Surface s1{1, 0}, s2{2, 0};
     CHECK(r.submit(0, s1) == Engine::kStarted);
     Engine::SubmitResult result = Engine::kStarted;
+    r.m.wait_entered.store(0);
+    r.m.sleep_hook = h_note_wait_entered;
     std::thread waiter([&] {
         result = r.submit(0, s2, (void *)0x1000, (void *)0x2000, 200000);
     });
-    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    while (!r.m.wait_entered.load()) std::this_thread::yield();
     r.e.hold_all();
     r.m.run_deferred();                      // clears busy, wakes the waiter
     waiter.join();
