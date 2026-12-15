@@ -71,7 +71,7 @@ static const struct { const char *file; uint32_t size; } kFwFiles[FF_COUNT] = {
     {"psp_13_0_4_toc.bin", 2560u},
     {"gc_11_0_1_pfp.bin", 263424u},
     {"gc_11_0_1_me.bin", 263424u},
-    {"gc_11_0_1_mec.bin", 267264u},
+    {"gc_11_0_1_mec.bin", 268160u},   /* 256 hdr + 267008 loaded slice + 896 trailing metadata */
     {"sdma_6_0_1.bin", 34560u},
     {"gc_11_0_1_mes_2.bin", 266976u},
     {"gc_11_0_1_mes1.bin", 235600u},

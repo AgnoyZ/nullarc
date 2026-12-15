@@ -108,7 +108,7 @@ Slots 0 = TOC: `psp_13_0_4_toc.bin`, file offset `256`, size `2304` (`0x900`), s
 
 The CLI validates the complete Linux-firmware set before any I/O (`openat` with `O_NOFOLLOW`, `S_ISREG`, exact
 size): `psp_13_0_4_toc.bin` 2560 B, `gc_11_0_1_pfp.bin` 263424 B, `gc_11_0_1_me.bin` 263424 B,
-`gc_11_0_1_mec.bin` 267264 B, `sdma_6_0_1.bin` 34560 B, `gc_11_0_1_mes_2.bin` 266976 B,
+`gc_11_0_1_mec.bin` 268160 B, `sdma_6_0_1.bin` 34560 B, `gc_11_0_1_mes_2.bin` 266976 B,
 `gc_11_0_1_mes1.bin` 235600 B, `gc_11_0_1_imu.bin` 132352 B, `gc_11_0_1_rlc.bin` 157040 B.
 
 ### `tools/phxctl/phx_boot_bringup.c`
