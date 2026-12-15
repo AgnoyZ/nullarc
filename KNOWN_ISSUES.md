@@ -28,10 +28,10 @@ Repository: `AgnoyZ/nullarc` (forked from `luuumi-dev/nullarc`).
 - **Still required before removing `phxdebug=1`**: `bringup5.sh` firmware staging uses debug selectors `100`, `101`, `104–107`, and no in-kernel path issues GC `LOAD_IP_FW`. Stage 2 adds a bounded, root-only staging selector (proposed 129, modeled on 125), then applies the resealed boot-args change under owner approval.
 
 ### [KI-06] Upstream translator-blocked Metal paths (Vertex Amplification & MPSGraph)
-- **Status**: `BLOCKED_BY_UPSTREAM_TRANSLATOR` (P2).
+- **Status**: `BLOCKED_BY_UPSTREAM_TRANSLATOR` (P2), narrowed by Item 76.
 - **Detail**:
-  - RADV exposes `VK_KHR_multiview` (`maxMultiviewViewCount=8`) and `nvmtl_vertex_amplification.h` is ready, but the closed-source `libnvmtl_translate.dylib` substitutes constants for `[[amplification_id]]` / `[[amplification_count]]` instead of emitting `ViewIndex`, so `supportsVertexAmplificationCount:2` safely stays `NO` ([docs/ITEM33-METAL-CAPABILITIES.md](docs/ITEM33-METAL-CAPABILITIES.md)).
-  - Geekbench 6 Metal (`MPSGraph` `depthwiseConv_3x3`, B-29) fails inside the same closed-source translator (`pointer merge storage mismatch Function vs Private`). Both are upstream translator limitations, not open `src/nmplugin` bugs.
+  - RADV exposes `VK_KHR_multiview` (`maxMultiviewViewCount=8`) and `nvmtl_vertex_amplification.h` is ready. Item 76's `tools/translator/patches/0003` exposes the translator's existing `[[amplification_id]]` → `BuiltIn ViewIndex` lowering through a new C ABI setter and is offline-verified (`OpCapability MultiView`, valid SPIR-V). The plugin still reports `supportsVertexAmplificationCount:2 = NO` until its render pass supplies the multiview `viewMask` ([docs/ITEM33-METAL-CAPABILITIES.md](docs/ITEM33-METAL-CAPABILITIES.md), [docs/TRANSLATOR-PIPELINE-B29-B36.md](docs/TRANSLATOR-PIPELINE-B29-B36.md)).
+  - Geekbench 6 Metal (`MPSGraph` `depthwiseConv_3x3`, B-29) fails inside the same translator (`pointer merge storage mismatch Function vs Private`). Item 76's patch `0002` lowers the read-only form of that merge to valid SPIR-V; the cached module stores through the merge, which Vulkan cannot represent, so the app path stays blocked. Both remain translator limitations, not open `src/nmplugin` bugs.
   - Metal ray tracing end-to-end is **no longer open**: PR #26 + #29 added mutable acceleration-structure descriptors (`VK_DESCRIPTOR_TYPE_MUTABLE_EXT`, `nvmtl_rt_desc.h`) and live verification passed 512/512 hits @ 0.318 ms with 0 errors ([docs/ITEM70-RT-VA-AI-MATRIX.md](docs/ITEM70-RT-VA-AI-MATRIX.md)).
 
 ### [KI-07] RDNA 3 Wave32 constraint for Apple Neural Network / MPS kernels

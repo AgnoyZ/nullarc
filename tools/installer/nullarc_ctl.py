@@ -30,6 +30,7 @@ from nullarc_lib import audit as audit_mod
 from nullarc_lib import install as install_mod
 from nullarc_lib import model
 from nullarc_lib import ota as ota_mod
+from nullarc_lib import upgrade_guard as guard_mod
 from nullarc_lib.manifest import RollbackError, load_manifest, validate_shell_script
 
 
@@ -87,6 +88,18 @@ def build_parser() -> argparse.ArgumentParser:
         ip.add_argument("--efi-mount", metavar="DIR", help="use an already-mounted EFI at DIR")
         ip.add_argument("--no-ocvalidate", action="store_true",
                         help="do not require/run ocvalidate for the EFI kext")
+        ip.add_argument("--sync-kext-policy", dest="sync_kext_policy",
+                        action="store_true", default=None,
+                        help="update KextPolicy load-history CDHashes for approved nullarc kexts")
+        ip.add_argument("--no-sync-kext-policy", dest="sync_kext_policy",
+                        action="store_false", default=None,
+                        help="never touch the KextPolicy database")
+        ip.add_argument("--install-guards", action="store_true",
+                        help="install bootguard/lastgood launchd guards (default on upgrade)")
+        ip.add_argument("--no-guards", action="store_true",
+                        help="do not install bootguard/lastgood launchd guards")
+        ip.add_argument("--no-lastgood", action="store_true",
+                        help="arm bootguard only; omit one-shot last-good rollback")
 
     rp = sub.add_parser("rollback", help="restore every component from a backup manifest")
     _common(rp)
@@ -107,6 +120,28 @@ def build_parser() -> argparse.ArgumentParser:
     _common(rp, json_flag=True)
     rp.add_argument("--check-only", action="store_true",
                     help="report whether PhxGPU is missing/incomplete; never change anything")
+
+    op = sub.add_parser("ota-prepare",
+                        help="refresh the verified PhxGPU snapshot and arm the post-OTA hook")
+    _common(op, json_flag=True)
+    op.add_argument("--efi-device", default="disk0s1", metavar="DEV",
+                    help="EFI partition device for diskutil info (default: disk0s1)")
+    op.add_argument("--park", action="store_true",
+                    help="write safe pre-OTA GPU kill switches (undoable via ota-cancel)")
+
+    of = sub.add_parser("ota-finish",
+                        help="run the post-OTA self-healing state machine")
+    _common(of, json_flag=True)
+    of.add_argument("--sync-boot-args-digest", action="store_true",
+                    help="resync sealed startup-config boot_args_sha256 to live nvram boot-args")
+    of.add_argument("--auto-reboot", action="store_true",
+                    help="request one reboot after a successful restore/rebuild")
+
+    oc = sub.add_parser("ota-cancel", help="disarm a pending OTA hook (no-op if not armed)")
+    _common(oc, json_flag=True)
+
+    st = sub.add_parser("ota-status", help="read-only summary of the OTA hook and snapshot")
+    _common(st, json_flag=True)
 
     return parser
 
@@ -136,7 +171,12 @@ def main(argv: list[str] | None = None) -> int:
                 backup_root=_backup_root(args, root),
                 dry_run=args.dry_run, verbose=args.verbose,
                 efi_device=args.efi_device, efi_mount=args.efi_mount,
-                require_ocvalidate=not args.no_ocvalidate)
+                require_ocvalidate=not args.no_ocvalidate,
+                command=args.command,
+                sync_kext_policy=args.sync_kext_policy,
+                install_guards=args.install_guards,
+                no_guards=args.no_guards,
+                no_lastgood=args.no_lastgood)
             install_mod.install(ctx, _components(args, for_uninstall=False))
             return 0
 
@@ -178,7 +218,7 @@ def main(argv: list[str] | None = None) -> int:
             ctx = install_mod.Context(
                 root=root, runner=_runner(args, root),
                 backup_root=_backup_root(args, root),
-                dry_run=args.dry_run, verbose=args.verbose)
+                dry_run=args.dry_run, verbose=args.verbose, quiet=args.json)
             report = ota_mod.restore(ctx, check_only=args.check_only, dry_run=args.dry_run)
             if args.json:
                 print(ota_mod.report_json(report))
@@ -186,8 +226,57 @@ def main(argv: list[str] | None = None) -> int:
                 print(ota_mod.format_text(report))
             return 0 if report.get("status") in ("healthy", "restored",
                                                  "would-restore", "needs-restore") else 1
-    except (install_mod.InstallError, model.ToolError, RollbackError, ota_mod.OtaError,
-            OSError) as exc:
+
+        if args.command == "ota-prepare":
+            ctx = install_mod.Context(
+                root=root, runner=_runner(args, root),
+                backup_root=_backup_root(args, root),
+                dry_run=args.dry_run, verbose=args.verbose, quiet=args.json,
+                efi_device=args.efi_device)
+            report = ota_mod.prepare(ctx, park=args.park, dry_run=args.dry_run,
+                                     efi_device=args.efi_device)
+            print(ota_mod.report_json(report) if args.json
+                  else ota_mod.format_status_text(report))
+            return 0 if report.get("status") in ("prepared", "planned") else 1
+
+        if args.command == "ota-finish":
+            ctx = install_mod.Context(
+                root=root, runner=_runner(args, root),
+                backup_root=_backup_root(args, root),
+                dry_run=args.dry_run, verbose=args.verbose, quiet=args.json,
+                command="ota-finish")
+            report = ota_mod.finish(ctx, dry_run=args.dry_run,
+                                    auto_reboot=args.auto_reboot,
+                                    sync_boot_args_digest=args.sync_boot_args_digest)
+            print(ota_mod.report_json(report) if args.json
+                  else ota_mod.format_status_text(report))
+            return 0 if report.get("status") in (
+                "no-pending", "waiting", "auto-cancelled-stale",
+                "would-auto-cancel-stale", "dry-run-would-restore",
+                "restored", "finished") else 1
+
+        if args.command == "ota-cancel":
+            ctx = install_mod.Context(
+                root=root, runner=_runner(args, root),
+                backup_root=_backup_root(args, root),
+                dry_run=args.dry_run, verbose=args.verbose, quiet=args.json,
+                command="ota-cancel")
+            report = ota_mod.cancel(ctx, dry_run=args.dry_run)
+            print(ota_mod.report_json(report) if args.json
+                  else ota_mod.format_status_text(report))
+            return 0
+
+        if args.command == "ota-status":
+            ctx = install_mod.Context(
+                root=root, runner=_runner(args, root),
+                backup_root=_backup_root(args, root),
+                verbose=args.verbose, quiet=args.json, command="ota-status")
+            report = ota_mod.status(ctx)
+            print(ota_mod.report_json(report) if args.json
+                  else ota_mod.format_status_text(report))
+            return 0
+    except (install_mod.InstallError, guard_mod.GuardError, model.ToolError,
+            RollbackError, ota_mod.OtaError, OSError) as exc:
         print("ERROR: %s" % exc, file=sys.stderr)
         return 1
     return 2

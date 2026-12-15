@@ -37,6 +37,8 @@ TESTS = $(TEST_BIN_DIR)/test_rdna3_discovery_uma \
         $(TEST_BIN_DIR)/test_phx_dcn_home \
         $(TEST_BIN_DIR)/test_phx_dcn_handoff \
         $(TEST_BIN_DIR)/test_phx_10bit_sdr \
+        $(TEST_BIN_DIR)/test_phx_panel_size \
+        $(TEST_BIN_DIR)/test_phx_drr_refresh \
         $(TEST_BIN_DIR)/test_phx_zc_async \
         $(TEST_BIN_DIR)/test_phx_zc_async_tsan \
         $(TEST_BIN_DIR)/test_phx_dcn_cursor \
@@ -81,6 +83,23 @@ $(TEST_BIN_DIR)/test_phx_10bit_sdr: tests/test_phx_10bit_sdr.cpp \
         src/phxaccel/accel/nvrm-agdc-k5.h src/phxaccel/accel/phx_dcn_zerocopy.h \
         src/phxaccel/accel/phx_dcn_handoff.h | $(TEST_BIN_DIR)
 	$(CXX) $(CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all -Isrc -Isrc/amd $< -o $@
+
+$(TEST_BIN_DIR)/test_phx_panel_size: tests/test_phx_panel_size.cpp \
+        src/phxaccel/accel/phx_panel_size.h src/phxaccel/accel/phx_panel_timing.h | $(TEST_BIN_DIR)
+	$(CXX) $(CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all \
+	        -Isrc/phxaccel/accel $< -o $@
+
+$(TEST_BIN_DIR)/test_phx_drr_refresh: tests/test_phx_drr_refresh.cpp \
+        src/phxaccel/accel/phx_drr_refresh.h src/phxaccel/accel/phx_hidpi_modes.h | $(TEST_BIN_DIR)
+	$(CXX) $(CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all \
+	        -Isrc/phxaccel/accel $< -o $@
+
+.PHONY: test-display
+test-display: $(TEST_BIN_DIR)/test_phx_panel_size $(TEST_BIN_DIR)/test_phx_drr_refresh
+	./$(TEST_BIN_DIR)/test_phx_panel_size
+	./$(TEST_BIN_DIR)/test_phx_drr_refresh
+	python3 -B tests/test_display_override.py
+	python3 -B tests/test_phxfb_display_size_drr_wiring.py
 
 $(TEST_BIN_DIR)/test_phx_zc_async: tests/test_phx_zc_async.cpp src/phxaccel/accel/phx_zc_async.h src/phxaccel/nvrm_vram_abi.h | $(TEST_BIN_DIR)
 	$(CXX) $(CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all -Isrc $< -o $@
@@ -382,6 +401,7 @@ test: $(TESTS) build/phx_surface_accept
 	python3 -B tests/test_nmplugin_device_loss.py
 	python3 -B tests/test_nmplugin_multisample_copy_guard.py
 	python3 -B tests/test_nmplugin_metal_capabilities.py
+	python3 -B tests/test_translator_pipeline.py
 	python3 -B tests/test_nmplugin_packed_yuv422.py
 	python3 -B tests/test_nmplugin_upload_ring.py
 	python3 -B tests/test_nmplugin_cache_wiring.py
@@ -431,6 +451,7 @@ test: $(TESTS) build/phx_surface_accept
 	python3 -B tests/test_phxcppc.py
 	python3 -B tests/test_install_safety.py
 	python3 -B tests/test_phxgpu_restore.py
+	python3 -B tests/test_seamless_upgrade.py
 	python3 -B tests/test_accelerator_selection.py
 	python3 -B tests/test_build34_dcn_firmware_observation.py
 	python3 -B tests/test_build34_dcn_firmware_observer_candidate.py
@@ -445,6 +466,8 @@ test: $(TESTS) build/phx_surface_accept
 	python3 -B tests/test_phx_home_snapshot.py
 	python3 -B tests/test_phx_surface_accept.py
 	python3 -B tests/test_phxfb_sysctl_registration.py
+	python3 -B tests/test_display_override.py
+	python3 -B tests/test_phxfb_display_size_drr_wiring.py
 	python3 -B tests/test_build34_vcn_uma_power_trial.py
 	python3 -B tests/test_phx_frameflow.py
 	python3 -B tests/test_a2_preflight_parse.py
@@ -475,6 +498,7 @@ test-installer:
 	@for f in tools/launchd/*.plist; do plutil -lint "$$f" >/dev/null || exit 1; done
 	python3 -B tests/test_nullarc_installer.py -v
 	python3 -B tests/test_installer_v040.py -v
+	python3 -B tests/test_seamless_upgrade.py -v
 
 R3_PREBOOT_PCI_OUT ?= $(TEST_BIN_DIR)/r3-preboot-pci
 
@@ -781,6 +805,16 @@ $(TEST_BIN_DIR)/test_nmplugin_vertex_amplification: tests/test_nmplugin_vertex_a
 .PHONY: test-nmplugin-vertex-amplification
 test-nmplugin-vertex-amplification: $(TEST_BIN_DIR)/test_nmplugin_vertex_amplification
 	./$(TEST_BIN_DIR)/test_nmplugin_vertex_amplification
+
+# Item 76 translator pipeline: pinned-source build script, LGPL patch series,
+# and (when a candidate dylib is staged) CPU-only B-29/B-36 SPIR-V translation.
+# Never loads the live bundle and never submits GPU work.
+.PHONY: test-translator-pipeline test-translator-dry-run
+test-translator-pipeline:
+	python3 -B tests/test_translator_pipeline.py
+
+test-translator-dry-run:
+	tools/translator/build-translator.sh --dry-run
 
 # Live OpenGL (GL-over-Metal -> NVMTL -> RADV) offscreen probe: shader, texture,
 # depth test, MSAA resolve, sRGB and a legacy 2.1 context. Needs a live GPU.

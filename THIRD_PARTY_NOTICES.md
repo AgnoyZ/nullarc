@@ -29,6 +29,12 @@ applies to that source and remains under the same LGPL-3.0-or-later terms. The
 synthetic fixture, Vulkan harness and translation script in that directory are
 original nullarc code under MIT.
 
+[`tools/translator/`](tools/translator) carries the reproducible build of that library: the pinned
+source URL/tag/SHA-256, `build-translator.sh`, and the B-29 and B-36 patches in
+`tools/translator/patches/`. Those patches are derivative works of the translator and
+remain LGPL-3.0-or-later; each states its upstream derivation. The build script and
+documentation are original nullarc code under MIT.
+
 ## LLVM and zstd — `NVMTLDriver.bundle/Contents/MacOS/air-runtime/`
 
 `libLLVM.dylib`: Apache License 2.0 with LLVM Exceptions; `libzstd.1.dylib`: BSD-3-Clause (or GPL-2.0). Their license
