@@ -30,7 +30,7 @@ behind `phxdebug`.
 | Component | Selectors / kernel interface used | `phxdebug=1` required? | Notes / replacement |
 |---|---|---|---|
 | `tools/phx_v2_startup.py` (legacy default, `in_kernel_boot=false`) | `mesboot layout` (geometry), `phxctl hello` (selector 0), `phxctl fault` (selector 114), `full.sh` via `bash` -> `bringup5.sh` + debug selectors, `mesboot claim` (selector 113) | **Yes** for bring-up/fault/claim (`full.sh`, `bringup5.sh`, `mesboot`, `phxctl`) | Legacy fallback is unchanged. |
-| `tools/phx_v2_startup.py` (`--in-kernel-boot` / `--in-kernel-fw-stage` / `in_kernel_boot=true`) | `phx_boot_bringup layout`, `stage-fw --fw-dir <install_root>/gpu/fw` (129), `boot` (128), `claim` (128), plus `ioreg`/`sysctl`/`nvram`/`stat` | **No** | No `mesboot`, `phxctl`, `full.sh` or `bringup5.sh` call remains on this path; `fault()` returns `None` instead of selector 114. |
+| `tools/phx_v2_startup.py` (`--in-kernel-boot` / `--in-kernel-fw-stage` / `in_kernel_boot=true`) | `phx_boot_bringup layout`, `stage-fw --fw-dir <install_root>/gpu/fw` (129), `boot` (128), `claim` (128), plus `ioreg`/`sysctl`/`nvram`/`stat` | **No** | No `mesboot`, `phxctl`, `full.sh` or `bringup5.sh` call remains on this path; `fault()` reads the kernel's read-only counters (`debug.phx_uma_vram_faults`, `debug.phx_hang_kills`, `debug.phx_soft_resets`, `debug.phx_pm_errors`) instead of selector 114. |
 | `tools/phxctl/bringup5.sh` | debug `100/101/104/105/106/107` (`psp destroy/create`, TOC/TMR, 17 `LOAD_IP_FW`, `AUTOLOAD_RLC`, SMU) | **Yes** | Replaced by selector 129 + `phx_boot_bringup stage-fw`. Not called in-kernel. |
 | `tools/phxctl/full.sh` | always `bash ~/gpu/bringup5.sh`, then `phxctl wreg` (108), `mesboot gart/gfx/kiqsched/claim` (108/109/110/112/113) | **Yes** | Legacy only; never invoked by the in-kernel startup. |
 | `tools/phxctl/mesboot.c` | debug `102/108/109/110/111/112/113`; `layout`/`claim` helpers | **Yes** | Replaced by selector 128 + `phx_boot_bringup`. |
@@ -108,7 +108,7 @@ Slots 0 = TOC: `psp_13_0_4_toc.bin`, file offset `256`, size `2304` (`0x900`), s
 
 The CLI validates the complete Linux-firmware set before any I/O (`openat` with `O_NOFOLLOW`, `S_ISREG`, exact
 size): `psp_13_0_4_toc.bin` 2560 B, `gc_11_0_1_pfp.bin` 263424 B, `gc_11_0_1_me.bin` 263424 B,
-`gc_11_0_1_mec.bin` 267264 B, `sdma_6_0_1.bin` 34560 B, `gc_11_0_1_mes_2.bin` 266976 B,
+`gc_11_0_1_mec.bin` 268160 B, `sdma_6_0_1.bin` 34560 B, `gc_11_0_1_mes_2.bin` 266976 B,
 `gc_11_0_1_mes1.bin` 235600 B, `gc_11_0_1_imu.bin` 132352 B, `gc_11_0_1_rlc.bin` 157040 B.
 
 ### `tools/phxctl/phx_boot_bringup.c`

@@ -96,7 +96,7 @@ FW_FILES = {
     'psp_13_0_4_toc.bin': 2560,
     'gc_11_0_1_pfp.bin': 263424,
     'gc_11_0_1_me.bin': 263424,
-    'gc_11_0_1_mec.bin': 267264,
+    'gc_11_0_1_mec.bin': 268160,
     'sdma_6_0_1.bin': 34560,
     'gc_11_0_1_mes_2.bin': 266976,
     'gc_11_0_1_mes1.bin': 235600,
@@ -278,6 +278,14 @@ class PhxBootBringupCli(unittest.TestCase):
         # missing file
         d = write_fw_dir(self.base / 'fw-missing', omit='gc_11_0_1_mes1.bin')
         cases.append(('missing', d))
+        # gc_11_0_1_mec.bin truncated to the pre-fix 267264 B (the live EX_FW_REJECTED regression)
+        d = write_fw_dir(self.base / 'fw-mec-old-size',
+                         mutate=lambda n, b: b[:267264] if n == 'gc_11_0_1_mec.bin' else b)
+        cases.append(('mec-267264', d))
+        # gc_11_0_1_mec.bin padded one byte past the real 268160 B
+        d = write_fw_dir(self.base / 'fw-mec-padded',
+                         mutate=lambda n, b: b + b'\0' if n == 'gc_11_0_1_mec.bin' else b)
+        cases.append(('mec-padded', d))
         for label, directory in cases:
             result, calls, fw = self.run_cli_raw(['stage-fw', '--fw-dir', str(directory)])
             self.assertEqual(75, result.returncode, (label, result.stdout, result.stderr))
