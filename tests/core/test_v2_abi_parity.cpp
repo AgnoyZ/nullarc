@@ -54,6 +54,13 @@ static_assert(PHXN_SEL_DBG_SMU == 100 && PHXN_SEL_DBG_PSP_RING == 101 && PHXN_SE
               PHXN_SEL_DBG_VRAM_WRITE == 109 && PHXN_SEL_DBG_DOORBELL == 110 && PHXN_SEL_DBG_SYSMEM == 111 &&
               PHXN_SEL_DBG_ADOPTQ == 112 && PHXN_SEL_DBG_CLAIM == 113 && PHXN_SEL_DBG_FAULT == 114,
               "debug selectors 100..114");
+static_assert(PHXN_SEL_BOOT_BRINGUP == 128 && PHXN_SEL_BOOT_FW_STAGE == 129,
+              "Item #77 selectors: MES/KIQ bootstrap 128, bounded firmware staging 129");
+static_assert(PHXN_FWSTAGE_OP_STAGE_CHUNK == 1u && PHXN_FWSTAGE_OP_PRELUDE == 2u &&
+              PHXN_FWSTAGE_OP_LOAD_ENTRY == 3u && PHXN_FWSTAGE_OP_FINALIZE == 4u &&
+              PHXN_FWSTAGE_OP_STATUS == 5u, "selector 129 ops");
+static_assert(PHXN_FWSTAGE_CHUNK_MAX == 4096u && PHXN_FWSTAGE_TOC_BYTES == 2304u &&
+              PHXN_FWSTAGE_ENTRY_COUNT == 17u, "selector 129 bounds");
 static_assert(PHXN_ABI_VERSION == 1 && PHXN_ABI_MINOR == 12, "ABI 1.12");
 static_assert(kKextBuild == 36, "phx-build 36");
 static_assert(PHXN_MAX_BOS == 4096 && PHXN_MAX_IBS == 64 && PHXN_MAX_CTX == 64 && PHXN_FENCE_SLOTS == 16,
@@ -226,7 +233,7 @@ static void testPropTable() {
 }
 
 static void testSelectorTable() {
-    CHECK_EQ(kSelectorCount, 35u);
+    CHECK_EQ(kSelectorCount, 36u);
     std::set<uint32_t> sels;
     for (uint32_t i = 0; i < kSelectorCount; i++) CHECK(sels.insert(kSelectors[i].sel).second);
     for (uint32_t s = 0; s <= 8; s++) CHECK(sels.count(s) == 1);
@@ -238,6 +245,64 @@ static void testSelectorTable() {
     // is that a boot can come up without the debug selectors above ever being compiled in or gated on.
     CHECK(sels.count(PHXN_SEL_BOOT_BRINGUP) == 1);
     CHECK_EQ(PHXN_SEL_BOOT_BRINGUP, 128u);
+    // Item #77 Stage 2: selector 129 is additive and root-only, also NOT behind phxdebug.
+    CHECK(sels.count(PHXN_SEL_BOOT_FW_STAGE) == 1);
+    CHECK_EQ(PHXN_SEL_BOOT_FW_STAGE, 129u);
+}
+
+static std::string repoFile(const char *rel);
+static bool has(const std::string &text, const char *needle);
+static std::string functionBody(const std::string &text, const char *signature);
+
+// Selector 129 source contract: fixed kernel-side sequence, no caller-supplied address/opcode/path, status
+// mapping to kIOReturnExclusiveAccess on a latched/duplicate refusal, and an unlocked 2 s settle.
+static void testBootFwStageContract() {
+    const std::string cl = repoFile("src/phxbringup/v2/PhxNativeClient.cpp");
+    CHECK(!cl.empty());
+    CHECK(has(cl, "case PHXN_SEL_BOOT_FW_STAGE: return doBootFwStage(a);"));
+    const std::string stage = functionBody(cl, "IOReturn IOAccelPhxNativeClient::doBootFwStage(");
+    CHECK(!stage.empty());
+    CHECK(has(stage, "if (!privileged_) return kIOReturnNotPrivileged;"));
+    CHECK(stage.find("if (!privileged_)") < stage.find("owner_->bootFwStage("));
+    CHECK(has(stage, "a->scalarInputCount != 3 || a->scalarOutputCount != 8"));
+    CHECK(has(stage, "a->structureInputDescriptor || a->structureOutputDescriptor"));
+    CHECK(has(stage, "a->structureInputSize > PHXN_FWSTAGE_CHUNK_MAX"));
+    CHECK(has(stage, "arg0 >= PHXN_FWSTAGE_ENTRY_COUNT"));
+    CHECK(has(stage, "if (a->structureInputSize != 0) return kIOReturnBadArgument;"));
+    CHECK(!has(stage, "debug_"));                 // available without the phxdebug boot-arg
+    CHECK(!has(stage, "PHX_DEBUG_SELECTORS"));
+
+    const std::string tables = repoFile("src/phxbringup/v2/PhxV2Tables.h");
+    CHECK(!tables.empty());
+    CHECK(has(tables, "{PHXN_SEL_BOOT_FW_STAGE, \"BOOT_FW_STAGE\"}"));
+    CHECK(has(tables, "kSelectorCount == 36"));
+
+    const std::string svc = repoFile("src/phxbringup/v2/PhxBringupService.cpp");
+    CHECK(!svc.empty());
+    const std::string boot = functionBody(svc, "IOReturn PhxBringup::bootFwStage(");
+    CHECK(!boot.empty());
+    CHECK(has(boot, "if (op == PHXN_FWSTAGE_OP_STATUS)"));
+    CHECK(has(boot, "OSCompareAndSwap(0u, 1u, &fwStageBusy_)"));
+    CHECK(has(boot, "fwStage_.stageChunk(arg0, arg1, bytes, len)"));
+    CHECK(has(boot, "fwStage_.prelude()"));
+    CHECK(has(boot, "fwStage_.loadEntry(arg0)"));
+    CHECK(has(boot, "fwStage_.finalize()"));
+    CHECK(has(boot, "if (s == phx::Status::Busy) return kIOReturnExclusiveAccess;"));
+    const std::string delay = functionBody(svc, "void PhxBringup::FwStageHw::delayMs(");
+    CHECK(!delay.empty());
+    CHECK(has(delay, "phx_os_sleep_us"));
+    CHECK(!has(delay, "mutex_lock"));
+    CHECK(!has(delay, "GfxoffGuard"));
+    const std::string toc = functionBody(svc, "phx::Status PhxBringup::FwStageHw::pspLoadToc(");
+    CHECK(has(toc, "d->pspRaw(0x20u, w, out)"));
+    const std::string tmr = functionBody(svc, "phx::Status PhxBringup::FwStageHw::pspSetupTmr(");
+    CHECK(has(tmr, "d->pspRaw(0x5u, w, out)"));
+    CHECK(has(tmr, "0x2u"));
+    const std::string core = repoFile("src/phxbringup/core/ip/fw_stage_bootstrap.cpp");
+    CHECK(!core.empty());
+    CHECK(has(core, "{\"gc_11_0_1_pfp.bin\",    256u,   2u,  0x000000u, 263168u}"));
+    CHECK(has(core, "{\"gc_11_0_1_rlc.bin\",    256u,   8u,  0x300000u, 25088u}"));
+    CHECK(has(core, "if (latchedRefuse()) return Status::Busy;"));
 }
 
 // ---- 3. the audited backend fixes ------------------------------------------------------------------------------------
@@ -603,6 +668,7 @@ int main() {
     testSysctlRegistration();
     testPropTable();
     testSelectorTable();
+    testBootFwStageContract();
     testBackendFixes();
     testV2VmFixes();
     testV2StartupFixes();
