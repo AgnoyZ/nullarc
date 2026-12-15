@@ -295,6 +295,10 @@ of evicting it immediately:
   least recently used first;
 - an entry with an external IOSurface reference is pinned and resets its grace stamp; an
   unreferenced entry's stamp is not refreshed, so the window is bounded from first observation;
+- a cache hit in `nvmtlNewSurfaceTexture` touches the root through `nvmtl_surface_keep_touch()`,
+  clearing any countdown another insert started and refreshing LRU recency. Without that touch an
+  unrelated miss could age an actively hit WindowServer backing out after 500 ms even though every
+  frame reused it;
 - epoch changes still call `[keep removeAllObjects]` immediately (a new registration must not
   reuse a pre-grant backing);
 - the newly inserted entry is never evicted by the grace sweep in the same call (the strict cap
@@ -386,9 +390,9 @@ All commands were run under `taskpolicy -b nice -n 15` (and `make -j2` where app
   security hardening/NMTrust/simulator suites).
 - `make -j2 test` — **passed**; final target ends with `All unit tests passed successfully!`
   (2423 checks, 0 failures in the final build34 suite).
-- `tests/test_windowserver_opt.py` — **14 tests OK**: accel matcher (NVAccel/NMXAccel/missing/
+- `tests/test_windowserver_opt.py` — **16 tests OK**: accel matcher (NVAccel/NMXAccel/missing/
   property 0/kill switch), early-release eligibility and receipt order, visible-link memo,
-  surface-keep grace/caps, and profile-script dry-run/syntax.
+  surface-keep grace/caps incl. cache-hit grace/LRU touch, and profile-script dry-run/syntax.
 - Existing affected regressions: `test_nmplugin_ws_mark_once.py`,
   `test_nmplugin_surface_epoch.py`, `test_build34_dcn_render_write.py`, and
   `test_nmplugin_descriptor_mask.py` all pass after the source/digest updates.
@@ -410,10 +414,10 @@ OUT=$(mktemp -d /tmp/nvmtl-driver-build.XXXXXX) \
 
 | Field | Value |
 | --- | --- |
-| UUID (x86_64) | `8EE6C0D4-43F1-35E7-BA17-D3991EE46191` |
-| Unsigned Mach-O SHA-256 | `aab82a178b6a17bfbdf4c41070a7952c08b1434ed13c8ab65ec7cbf63cb6fdcc` |
-| Ad-hoc signed SHA-256 | `9b95bd59e2cd6aa2cfb75180c800048b0c8bad03ba1f46a992ea4ea31c7044cd` |
-| CDHash (20 B) | `4dc3b87a8bee0ed0fd9e375b7d32ec6ae972df30` |
+| UUID (x86_64) | `13F89A9B-4408-371F-A32E-20AB8BBB43E8` |
+| Unsigned Mach-O SHA-256 | `1f67f2bf0eff64646628bccbfb9da8a6bbc55a5554520debba25aa7f28b7af01` |
+| Ad-hoc signed SHA-256 | `ce7be0848fcd89687515d9c450f22e5c6d12e4bca285d67efe6edd780bcf7159` |
+| CDHash (20 B) | `e5145c49c2d733e51defdb39d22c6360c96ef466` |
 | CodeDirectory | v=20400, adhoc, SHA-256, 406+2 hashes |
 | Signature | ad-hoc, `codesign --verify --strict` valid |
 

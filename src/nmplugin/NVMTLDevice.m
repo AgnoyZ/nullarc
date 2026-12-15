@@ -1398,6 +1398,10 @@ void nvmtl_surface_ensure_shared(NVMTLTexture *t) {
             alias->_viewGen = backing->_iGen;
             alias->_surfCacheDev = self; alias->_surfCache = cache; alias->_surfKey = key;
             nvmtl_surface_ensure_shared(alias);
+            // A hit is active use of the root: clear any grace countdown another insert started while WindowServer's
+            // transient local IOSurfaceRef was gone, and refresh LRU recency. Without this a hot surface could be
+            // evicted 500 ms after an unrelated miss, then re-imported on the next frame.
+            nvmtl_surface_keep_touch(nvmtl_surface_keep_now(), &backing->_surfKeepStamp, &backing->_surfKeepUsed);
             return alias;
         }
     }

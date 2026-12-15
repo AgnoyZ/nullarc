@@ -468,6 +468,11 @@ int main(void) {
     check(nvmtl_surface_keep_over_cap(65, 0), "65 entries over cap");
     check(!nvmtl_surface_keep_over_cap(0, 256ull * 1024 * 1024), "256 MiB at cap");
     check(nvmtl_surface_keep_over_cap(0, 256ull * 1024 * 1024 + 1), "over 256 MiB");
+
+    uint64_t tstamp = 123, tused = 7;
+    nvmtl_surface_keep_touch(4242, &tstamp, &tused);
+    check(tstamp == 0 && tused == 4242, "cache hit clears grace and refreshes LRU");
+    nvmtl_surface_keep_touch(9, NULL, NULL);   // null-tolerant, nothing to update
     return errors ? 1 : 0;
 }
 '''
@@ -486,6 +491,66 @@ int main(void) {
         run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=30)
         if run.returncode:
             raise RuntimeError(run.stderr or run.stdout)
+
+    def test_cache_hit_touch_prevents_grace_eviction(self):
+        harness = r'''
+#include <stdio.h>
+#include <stdint.h>
+#include "nvmtl_surface_keep.h"
+static int errors;
+static void check(int ok, const char *name) {
+    if (!ok) { fprintf(stderr, "FAIL: %s\n", name); errors++; }
+}
+int main(void) {
+    const uint64_t ms = 1000000ull, grace = 500ull * ms;
+    uint64_t stamp = 0, used = 0;
+
+    nvmtl_surface_keep_touch(100 * ms, &stamp, &used);
+    check(stamp == 0 && used == 100 * ms, "hit records use");
+    check(nvmtl_surface_keep_observe(600 * ms, grace, &stamp, 0) == NVMTL_SURF_KEEP_HOLD,
+          "unreferenced observation starts the countdown");
+
+    // A cache hit at 1000 ms must clear the countdown another insert started, so the old
+    // 1100 ms deadline cannot evict an actively used backing.
+    nvmtl_surface_keep_touch(1000 * ms, &stamp, &used);
+    check(stamp == 0 && used == 1000 * ms, "cache hit refreshes LRU");
+    check(nvmtl_surface_keep_observe(1100 * ms, grace, &stamp, 0) == NVMTL_SURF_KEEP_HOLD,
+          "active hit survives the pre-refresh deadline");
+    check(nvmtl_surface_keep_observe(1601 * ms, grace, &stamp, 0) == NVMTL_SURF_KEEP_EVICT,
+          "a backing with no later hit still leaves after the refreshed grace");
+
+    uint64_t idle = 0;
+    check(nvmtl_surface_keep_observe(2000 * ms, grace, &idle, 0) == NVMTL_SURF_KEEP_HOLD,
+          "truly idle backing gets its grace window");
+    check(nvmtl_surface_keep_observe(2500 * ms, grace, &idle, 0) == NVMTL_SURF_KEEP_EVICT,
+          "truly idle backing is still evicted");
+    return errors ? 1 : 0;
+}
+'''
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        src = Path(temp.name) / "keep_touch.c"
+        exe = Path(temp.name) / "keep_touch"
+        src.write_text(harness)
+        result = subprocess.run([
+            "xcrun", "clang", "-std=c11", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
+            "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+            "-I" + str(PLUGIN), str(src), "-o", str(exe),
+        ], capture_output=True, text=True, timeout=90)
+        if result.returncode:
+            raise RuntimeError(result.stderr)
+        run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=30)
+        if run.returncode:
+            raise RuntimeError(run.stderr or run.stdout)
+
+    def test_cache_hit_touches_backing_before_alias_return(self):
+        source = (PLUGIN / "NVMTLDevice.m").read_text()
+        hit = function(source, "if (backing && !backing->_vramOn) {")
+        self.assertIn("nvmtl_surface_keep_touch(", hit)
+        self.assertIn("nvmtl_surface_keep_now()", hit)
+        self.assertIn("&backing->_surfKeepStamp", hit)
+        self.assertIn("&backing->_surfKeepUsed", hit)
+        self.assertLess(hit.index("nvmtl_surface_keep_touch("), hit.index("return alias;"))
 
     def test_production_keep_uses_bounded_grace_and_caps(self):
         source = (PLUGIN / "NVMTLDevice.m").read_text()
