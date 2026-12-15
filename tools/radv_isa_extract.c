@@ -115,21 +115,38 @@ int main(int argc, char **argv)
     const char *cache_path = NULL;
     const char *stats_path = NULL;
     const char *icd_path = kDefaultIcd;
+    /* Stage 2C: the shader's descriptor shape. A kernel that declares `layout(set=0, binding=N)` storage buffers
+     * needs a pipeline layout that declares the same bindings, or the driver has no set layout to assign a user
+     * SGPR for and vkCreateComputePipelines faults. The default (0 buffers, 0 push-constant bytes) reproduces the
+     * Stage 1C invocation exactly, so the existing extraction target is unchanged. */
+    unsigned set0_buffers = 0;
+    unsigned push_constant_bytes = 0;
 
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--spv") && i + 1 < argc) spv_path = argv[++i];
         else if (!strcmp(argv[i], "--cache-out") && i + 1 < argc) cache_path = argv[++i];
         else if (!strcmp(argv[i], "--stats-out") && i + 1 < argc) stats_path = argv[++i];
         else if (!strcmp(argv[i], "--icd") && i + 1 < argc) icd_path = argv[++i];
+        else if (!strcmp(argv[i], "--set0-storage-buffers") && i + 1 < argc)
+            set0_buffers = (unsigned)strtoul(argv[++i], NULL, 0);
+        else if (!strcmp(argv[i], "--push-constant-bytes") && i + 1 < argc)
+            push_constant_bytes = (unsigned)strtoul(argv[++i], NULL, 0);
         else {
             fprintf(stderr,
                     "usage: %s --spv kernel.spv --cache-out kernel.cache --stats-out kernel.stats.json "
-                    "[--icd path]\n"
+                    "[--icd path] [--set0-storage-buffers N] [--push-constant-bytes N]\n"
                     "  Compiles one SPIR-V module with the live RADV/ACO compiler and writes the\n"
-                    "  VkPipelineCache blob plus the driver's own statistics. Submits no GPU work.\n",
+                    "  VkPipelineCache blob plus the driver's own statistics. Submits no GPU work.\n"
+                    "  --set0-storage-buffers N  declare N storage buffers at set 0, bindings 0..N-1\n"
+                    "  --push-constant-bytes N   declare a push-constant range of N bytes\n",
                     argv[0]);
             return 2;
         }
+    }
+    if (set0_buffers > 32) {
+        fprintf(stderr, "%s: --set0-storage-buffers %u is over the 32 the driver layout has\n", argv[0],
+                set0_buffers);
+        return 2;
     }
     if (!spv_path || !cache_path || !stats_path) {
         fprintf(stderr, "%s: --spv, --cache-out and --stats-out are all required\n", argv[0]);
@@ -267,7 +284,47 @@ int main(int argc, char **argv)
         return 4;
     }
 
-    VkPipelineLayoutCreateInfo plci = { .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
+    /* ---- the pipeline layout: the shader's OWN descriptor shape ------------------------------------------------
+     *
+     * A pipeline layout is not optional for a shader that declares bindings. RADV maps each descriptor set to a
+     * user-SGPR pair through the set layout, and with a layout that declares no sets at all the compiler has
+     * nowhere to put set 0's descriptor-table pointer. The kernel below therefore builds exactly the layout the
+     * shader declares -- N storage buffers at set 0, bindings 0..N-1, plus an optional push-constant range --
+     * and nothing more. With N == 0 and no push constants this is the empty layout Stage 1C used, so the
+     * existing extraction is byte-for-byte unchanged. */
+    VkDescriptorSetLayoutBinding bindings[32];
+    memset(bindings, 0, sizeof bindings);
+    for (unsigned i = 0; i < set0_buffers; i++) {
+        bindings[i].binding = i;
+        bindings[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        bindings[i].descriptorCount = 1;
+        bindings[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    }
+    VkDescriptorSetLayoutCreateInfo dslci = {
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+        .bindingCount = set0_buffers,
+        .pBindings = set0_buffers ? bindings : NULL,
+    };
+    VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+    PFN_vkCreateDescriptorSetLayout create_dsl =
+        (PFN_vkCreateDescriptorSetLayout)dev_proc(inst, "vkCreateDescriptorSetLayout");
+    if (!create_dsl || create_dsl(dev, &dslci, NULL, &dsl) != VK_SUCCESS) {
+        fprintf(stderr, "%s: vkCreateDescriptorSetLayout failed\n", argv[0]);
+        return 4;
+    }
+
+    VkPushConstantRange pcr = {
+        .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+        .offset = 0,
+        .size = push_constant_bytes,
+    };
+    VkPipelineLayoutCreateInfo plci = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+        .setLayoutCount = 1,
+        .pSetLayouts = &dsl,
+        .pushConstantRangeCount = push_constant_bytes ? 1u : 0u,
+        .pPushConstantRanges = push_constant_bytes ? &pcr : NULL,
+    };
     VkPipelineLayout layout = VK_NULL_HANDLE;
     PFN_vkCreatePipelineLayout create_pl =
         (PFN_vkCreatePipelineLayout)dev_proc(inst, "vkCreatePipelineLayout");
@@ -275,6 +332,9 @@ int main(int argc, char **argv)
         fprintf(stderr, "%s: vkCreatePipelineLayout failed\n", argv[0]);
         return 4;
     }
+    if (set0_buffers || push_constant_bytes)
+        fprintf(stderr, "%s: pipeline layout: %u set-0 storage buffers, %u push-constant bytes\n", argv[0],
+                set0_buffers, push_constant_bytes);
 
     VkPipelineCacheCreateInfo pcci = { .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO };
     VkPipelineCache cache = VK_NULL_HANDLE;

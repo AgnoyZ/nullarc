@@ -1272,3 +1272,125 @@ Nothing below runs without the owner's go-ahead and the hardware safety gate.
 The staged-copy coherency rule is what makes step 3 safe to attempt at all: even if
 the native path is wrong, the only way it can be wrong is a wrong *number*, never a
 GPUVM fault, because no VMID A address can reach the IB.
+
+---
+
+## 8. Stage 2C — the Set-0 descriptor ABI, the BO pool and zero-copy (live on the 780M)
+
+Status: **Stage 2C complete and verified on the 780M.** The native path now serves
+the argument shape `metal2vulkan` actually emits, and it does so with zero-copy
+shared buffers and a BO reuse pool. Everything below was measured on the live
+780M under `euid=501` with no change to any bundle, kext, AuxKC, EFI or NVRAM.
+
+### 8.1 What was in the way
+
+Stage 1C/2 served shape **(A)**: three 64-bit buffer device addresses in the
+push-constant block, which ACO lowers to `COMPUTE_USER_DATA_0..6`. A translated
+Metal kernel has shape **(B)**: `[[buffer(N)]]` becomes
+`layout(set = 0, binding = N)` storage buffers, and the shader loads its buffers
+out of a *descriptor table* whose address arrives in user data.
+
+Stage 2B's classifier already named shape (B) and routed it to radv. Stage 2C
+makes it encodable.
+
+### 8.2 The descriptor-set ABI, read out of the compiler
+
+The decisive fact came from compiling the kernel with the project's own live
+RADV/ACO and reading the result, not from a remembered enum. For
+`vecadd_set0_u32`:
+
+| evidence | value |
+|---|---|
+| `radv_userdata_locations.descriptor_sets[0]` (blob `+0x70`) | `sgpr_idx 0`, **`num_sgprs 1`** |
+| `COMPUTE_PGM_RSRC2.USER_SGPR` | 2 (one set pointer + one scalar) |
+| ISA dword 5 | `0xB0018000` = `s_movk_i32 s1, 0x8000` |
+| ACO IR | `p_create_vector %21:s[0], 0xffff8000` |
+| the two table loads | `s_load_dwordx8 s[8-15], s[0-1], 0` and `s_load_dwordx4 s[0-3], s[0-1], 32` |
+
+`num_sgprs == 1` is the load-bearing number. RADV passes the descriptor set's
+address as **32 bits** and the shader rebuilds the high half itself, so the address
+it actually reads is
+
+```
+0xFFFF8000_<user_data_0>
+```
+
+and binding *N*'s descriptor sits at byte offset `N * 16` in that table. This is
+recorded in `nvmtl_native_vmid.h` (`NVMTL_NATIVE_DESC_PTR_HIGH`) and enforced by
+`nvmtl_pm4_write_set0_table`, which refuses a table outside that window for a
+32-bit-pointer shader. A shader that declares `num_sgprs == 2` gets a full 64-bit
+pointer and may live anywhere in the arena; the encoder checks which shape the
+header declares.
+
+### 8.3 The GFX11 storage-buffer descriptor
+
+Four dwords, no descriptor cache, no hardware set layout — the 16 bytes *are* the
+descriptor. The builder emits, for a 32-bit-element buffer:
+
+| word | contents |
+|---|---|
+| `WORD0` | `BASE_LO` — address bits 31..0 |
+| `WORD1` | `BASE_HI` (bits 47..32) \| `STRIDE << 16` (in bytes) |
+| `WORD2` | `NUM_RECORDS` — the length in **elements** |
+| `WORD3` | `DST_SEL` (bits 0..11) \| `FORMAT` (bits 12..18) \| `OOB` (bits 28..29) |
+
+`WORD3` is pinned to the V# the constant-fill clear has carried on this 780M since
+Stage 1B: **`0x1003DFAC`**, which decodes to `DST_SEL 4,5,6,7`, `FORMAT 61`, and the
+OOB field `1`. The three constants compose that word, and a compile-time assert in
+`nvmtl_pm4_compute.c` fails the build if a field shift ever drifts. The same layout
+was confirmed against `_ac_set_buf_desc_word3` in the live
+`libvulkan_radeon.dylib` (`shll $0xc` then `andl $0x3f` for FORMAT; `shll $0x15`
+then `andl $0x30000000` for the OOB field).
+
+**Address masking.** The descriptor carries 48 bits, and the kernel stores mappings
+as `va_address & phx::vm::kVaMask`. The builder masks identically rather than
+refusing a high-canonical address, so `0xFFFF8000_01234000` becomes `0x8000_01234000`
+in `BASE_LO/HI` — the address the hardware walker will actually translate.
+
+### 8.4 The BO reuse pool
+
+`nvmtl_native_bo_pool` buckets a request by the next power of two at or above its
+size (4 KiB … 1 MiB), caches released BOs per bucket, and is bounded at 32 BOs per
+bucket. A release into a full bucket frees instead of growing, so a burst cannot pin
+memory. Teardown drains every bucket exactly once, which the ASan run verifies.
+
+**One table slot per dispatch.** The first live 64-dispatch run shared one table
+across all 64 dispatches and produced `C = A + B` instead of `C = A + 64·B`: every
+step bound step 0's `A`. The fix is that the table BO holds one 64-byte table per
+dispatch (256 slots), and dispatch *k* names slot *k*. `test_set0_batch_distinct_tables`
+pins this.
+
+### 8.5 Zero-copy shared buffers
+
+`nvmtl_native_stage.is_native_backed` marks a buffer that is *already* VMID B memory
+(the Metal layer allocated it through the native transport). Binding it registers the
+address in the arena so the gate admits it, runs **no** staging copy in either
+direction, and never frees the BO — the caller owns it. The arena carries an
+`owned` flag so teardown frees only what the runtime allocated.
+
+### 8.6 Live 780M results (`euid=501`, zero live-system changes)
+
+Baseline before the runs, and after every submission: all five fault counters `0`,
+`WindowServer` PID `204`.
+
+| run | result |
+|---|---|
+| `--mode set0-vecadd --iters 50` | **4096/4096 bit-exact**, 50/50 retired, median **0.117 ms** (116.5 µs/dispatch), 0 faults |
+| `--mode set0-batch-vecadd --batch 64 --iters 50` | **4096/4096 bit-exact** (`C = A + 64·B`), 50/50 retired, median **0.402 ms** (**6.289 µs/dispatch**), 0 faults |
+| `--mode clear` (Stage 1B) | 256/256 dwords, 20/20, 0 faults |
+| `--mode vecadd` (Stage 1C) | 4096/4096, 50/50, 0 faults |
+| `--mode reduce` (Stage 1C) | 64/64, 50/50, 0 faults |
+| `--mode batch-vecadd --batch 64` (Stage 2) | 4096/4096, 50/50, 4.511 µs/dispatch, 0 faults |
+
+Offline: `test_native_compute_backend` **2282 checks** under ASan+UBSan, zero leaks;
+`make test-core` 37 tests; `make test-security` 26 tests; the four compile gates and
+`radv_isa_extract --selftest` all pass.
+
+### 8.7 What Stage 2C does not claim
+
+The Set-0 path serves **storage buffers only**. A module with an image, sampler,
+set-2 bindless heap or the binding-640 address table is still refused by the Stage 2B
+classifier and routed to radv, and the native path still never serves WindowServer,
+graphics, video or a Wave64 NN/MPS kernel. The live runs above drive the probe's own
+BOs; wiring the runtime into the driver's submit path is still behind
+`NVMTL_COMPUTE_BACKEND=native` and the staged-bundle procedure in §7.7.
