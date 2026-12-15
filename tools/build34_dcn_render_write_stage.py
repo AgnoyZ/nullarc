@@ -6,9 +6,11 @@ import hashlib
 INPUTS = {
     # Re-pinned after the Metal RT / sync-profile / VCN plugins landed on main; the DCN attachment
     # anchors below are unchanged (the VCNVT selector block strip was deliberately re-anchored).
+    # Item #74's one-line DeviceRemoved fault classification in nvmtlFinishExecution left every
+    # anchor below untouched, so only that file's digest moved (PR #32 follow-up).
     "NVMTLDevice.m": "3897805ef967a9473a2dd5c19fe8a4c949b97cbf47df4dd412072860763f74bd",
     "NVMTLObjects.m": "a2ca1689243d27408a06b946ae12afb0053fc83d5a64b70c99a20537e98bc614",
-    "NVMTLEventSync.m": "f64ff6d787e9d0f378719af79793a66a03fa5c0eb1d693494f50469d1098ca35",
+    "NVMTLEventSync.m": "add591a53e1c71b4accb2d3aaec7b57c9de1630592d4fc2d133a599e1ddad0eb",
     "nvmtl_vk.c": "5743cbdee3810d1b7df7b0ce6a233bd85e4f02059000ed3d235556625c261a5e",
     "nvmtl_vk.h": "bf9457b2472b935b5ef87efc3753eb318be7b936c6c751b3af39c56dacb53fc5",
 }

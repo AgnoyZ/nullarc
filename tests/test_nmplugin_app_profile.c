@@ -245,6 +245,105 @@ static void test_malformed_files_are_refused(void)
     CHECK(p.options.unroll == 1);
 }
 
+/* Regression: a '#' comment is skipped BEFORE the 8-token tokenizer runs.  A live deployment of the recommended
+ * preset silently disabled every profile because its own first comment is 14 whitespace-separated words and the
+ * tokenizer returned -1 for the whole file.  Comments are free text: length, indentation and word count are
+ * irrelevant.  Real malformed directives must still fail closed. */
+static void test_comment_lines_do_not_reject_file(void)
+{
+    /* 17 words, well past the tokenizer's 8-token bound. */
+    static const char longComment[] =
+        "# one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen\n"
+        "profile tuned unroll=0\n"
+        "app TargetApp tuned\n";
+    nvmtl_app_profile p;
+    CHECK(nvmtl_profile_parse(longComment, strlen(longComment), "TargetApp", &p) == 0);
+    CHECK(p.matched == 1);
+    CHECK(!strcmp(p.name, "tuned"));
+    CHECK(p.options.unroll == 0);
+    CHECK(nvmtl_profile_parse(longComment, strlen(longComment), "OtherApp", &p) == 0);
+    CHECK(p.matched == 0);
+
+    /* An indented comment (spaces and tabs) is still a comment, however many words it has. */
+    static const char indentedComment[] =
+        "\t  \r# indented comment one two three four five six seven eight nine ten eleven twelve\n"
+        "profile tuned unroll=0\n"
+        "app TargetApp tuned\n";
+    CHECK(nvmtl_profile_parse(indentedComment, strlen(indentedComment), "TargetApp", &p) == 0);
+    CHECK(p.matched == 1 && !strcmp(p.name, "tuned"));
+
+    /* The exact recommended preset from docs/NVMTL-APP-PROFILES.md.  It must parse as a whole, and its
+     * runtime-only profiles must match while keeping the empty (Item #32) cache tag. */
+    static const char preset[] =
+        "# Runtime-only profiles: empty cache tag, Item #32 shader cache names unchanged.\n"
+        "profile strict_sync surface_commit_wait=1 schedule_after_surface_writes=1\n"
+        "profile compositor surface_commit_wait=1 schedule_after_surface_writes=1 ws_wait_internal=1\n"
+        "profile relaxed surface_commit_wait=0 schedule_after_surface_writes=0 ws_wait_internal=0\n"
+        "\n"
+        "# Camera / video-call / decode / capture processes (verify getprogname() names).\n"
+        "app FaceTime strict_sync\n"
+        "app Zoom strict_sync\n"
+        "app zoom.us strict_sync\n"
+        "app \"Tencent Meeting\" strict_sync\n"
+        "app wemeetapp strict_sync\n"
+        "app VTDecoderXPCService strict_sync\n"
+        "app Camera strict_sync\n"
+        "app \"QuickTime Player\" strict_sync\n"
+        "\n"
+        "# Compositor keeps its internal-pass ordering; WindowServer is still excluded\n"
+        "# from surface_commit_wait by driver policy and only uses the other two flags.\n"
+        "app WindowServer compositor\n"
+        "\n"
+        "# Everything else removes the global stalls.\n"
+        "app * relaxed\n";
+
+    nvmtl_app_profile camera, ws, ordinary;
+    CHECK(nvmtl_profile_parse(preset, strlen(preset), "Camera", &camera) == 0);
+    CHECK(camera.matched == 1);
+    CHECK(!strcmp(camera.name, "strict_sync"));
+    CHECK(camera.runtime_only == 1);
+    CHECK(camera.runtime.surface_commit_wait == 1);
+    CHECK(camera.runtime.schedule_after_surface_writes == 1);
+    CHECK(camera.runtime.ws_wait_internal == NVMTL_RUNTIME_INHERIT);
+    char cameraTag[NVMTL_APP_PROFILE_TAG_MAX];
+    nvmtl_profile_tag(&camera, cameraTag, sizeof cameraTag);
+    CHECK(cameraTag[0] == 0);
+
+    CHECK(nvmtl_profile_parse(preset, strlen(preset), "WindowServer", &ws) == 0);
+    CHECK(ws.matched == 1 && !strcmp(ws.name, "compositor"));
+    CHECK(ws.runtime_only == 1);
+    CHECK(ws.runtime.ws_wait_internal == 1);
+    char wsTag[NVMTL_APP_PROFILE_TAG_MAX];
+    nvmtl_profile_tag(&ws, wsTag, sizeof wsTag);
+    CHECK(wsTag[0] == 0);
+
+    CHECK(nvmtl_profile_parse(preset, strlen(preset), "Safari", &ordinary) == 0);
+    CHECK(ordinary.matched == 1 && !strcmp(ordinary.name, "relaxed"));
+    CHECK(ordinary.runtime_only == 1);
+    CHECK(ordinary.runtime.surface_commit_wait == 0);
+    char ordinaryTag[NVMTL_APP_PROFILE_TAG_MAX];
+    nvmtl_profile_tag(&ordinary, ordinaryTag, sizeof ordinaryTag);
+    CHECK(ordinaryTag[0] == 0);
+
+    /* Fail-closed is unchanged: a non-comment directive past the 8-token bound, an unknown option and a bad
+     * quote are still malformed files (never silently ignored). */
+    static const char nineTokens[] =
+        "profile x unroll=1 surface_commit_wait=1 schedule_after_surface_writes=1 ws_wait_internal=1 "
+        "surface_commit_wait_ms=100 one=1 two=1\n";
+    static const char unknownOption[] = "profile x turbo=1\n";
+    static const char badQuote[] = "app \"Google Chrome tuned\n";
+    CHECK(nvmtl_profile_parse(nineTokens, strlen(nineTokens), "App", &p) == -1);
+    CHECK(nvmtl_profile_parse(unknownOption, strlen(unknownOption), "App", &p) == -1);
+    CHECK(nvmtl_profile_parse(badQuote, strlen(badQuote), "App", &p) == -1);
+
+    /* A comment alone, with no directives, is still a well-formed empty file. */
+    static const char commentsOnly[] =
+        "# twelve one two three four five six seven eight nine ten eleven twelve\n"
+        "   # indented and also long enough to trip the tokenizer if it ran first\n";
+    CHECK(nvmtl_profile_parse(commentsOnly, strlen(commentsOnly), "App", &p) == 0);
+    CHECK(p.matched == 0 && p.options.unroll == 1);
+}
+
 static void test_bool_spellings(void)
 {
     static const char cfg[] =
@@ -418,6 +517,7 @@ int main(void)
     test_default_names_are_item32();
     test_stale_profile_invalidation();
     test_malformed_files_are_refused();
+    test_comment_lines_do_not_reject_file();
     test_bool_spellings();
     test_runtime_options_parse();
     test_runtime_only_profile_keeps_cache_tag();

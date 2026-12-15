@@ -171,6 +171,7 @@ void sdma6Bind(void **ctxOut);
 struct PmConfig {
     int mode    = 0;      // 0 PMFW default, 1 fixed range re-asserted every ~10 s, 2 governor on SoftMax
     int gfxMax  = 0;      // mode 1/2: the ceiling asked for (0 = the PMFW's own)
+    int gfxMin  = 0;      // mode 1/2: the floor asked for (0 = the PMFW's own MinGfxClk; clamped into the DPM range)
     int up      = 70;     // governor: busy at or above this % -> the ceiling (the live phx_pm_up default)
     int target  = 50;     // governor: the load to hold (the live phx_pm_target default)
     int stepDown = 300;   // governor: the most the ceiling may fall per tick, MHz (the live phx_pm_step_down)
