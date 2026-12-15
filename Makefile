@@ -1120,6 +1120,7 @@ CORE_UNIT_TESTS := test_os_iface_sim test_bo_table test_uma_pool test_zombie_ret
                    test_s4_save_restore test_budgets test_lock_order test_pinned_parity test_gpuvm \
                    test_submit_golden test_watchdog test_softreset test_ip_lifecycle test_pm_gate \
                    test_fault_capture test_v2_abi_parity test_smu13_dpm test_smu13_dpm_san \
+                   test_smu13_power_limit \
                    test_surface_share test_surface_ready test_surface_binding test_v2_security \
                    test_vcn_abi test_vcn_ring test_vcn_device test_vcn_bounds test_vcn_stage5a test_vcn_arena \
                    test_vcn_coherent_pt test_v2_vram_telemetry test_v2_gfxoff \
@@ -1165,6 +1166,15 @@ $(CORE_BIN_DIR)/test_smu13_dpm: tests/core/test_smu13_dpm.cpp $(CORE_TEST_DEPS) 
 
 $(CORE_BIN_DIR)/test_smu13_dpm_san: tests/core/test_smu13_dpm.cpp $(CORE_TEST_DEPS) | $(CORE_BIN_DIR)
 	$(CXX) $(CORE_CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all -O2 -fstrict-aliasing -g $< $(CORE_SIM) -lpthread -o $@
+
+# The opt-in power-limit leveling's WIRE behaviour. Compiled with the opcode gate FORCED OPEN
+# (PHX_POWER_LIMIT_OPCODES_VERIFIED=1) so the transmit path exists in this binary only: the production build and
+# test_smu13_dpm keep it closed and prove a valid request sends nothing. This proves the sequence order
+# (STAPM, fPPT, sPPT), the mW argument, and the fail-closed abort on a refused or timed-out message -- things
+# that cannot be shown while the gate is shut, and that must be right before anyone opens it.
+$(CORE_BIN_DIR)/test_smu13_power_limit: tests/core/test_smu13_power_limit.cpp $(CORE_TEST_DEPS) | $(CORE_BIN_DIR)
+	$(CXX) $(CORE_CXXFLAGS) -DPHX_POWER_LIMIT_OPCODES_VERIFIED=1 \
+	  -fsanitize=address,undefined -fno-sanitize-recover=all -O1 -g $< $(CORE_SIM) -lpthread -o $@
 
 $(CORE_BIN_DIR)/test_%: tests/core/test_%.cpp $(CORE_TEST_DEPS) | $(CORE_BIN_DIR)
 	$(CXX) $(CORE_CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all -O1 -g $< $(CORE_SIM) -lpthread -o $@
