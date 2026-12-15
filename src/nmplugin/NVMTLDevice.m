@@ -24,6 +24,7 @@
 #include "nvmtl_capability_contract.h"
 #include "nvmtl_video_decode_gate.h"
 #include "nvmtl_wave_size.h"
+#include "nvmtl_surface_keep.h"   /* pure bounded grace/cap policy for the WindowServer backing pin */
 #include "nvmtl_log_failure.h"
 #include "nvmtl_file_safety.h"   /* O_NOFOLLOW + fstat(S_ISREG, nlink==1, owner) for every log/config file */
 #include "nvmtl_surf_share.h"   /* selector 23: bind/arm only, opt-in, never a pixel path */
@@ -1106,14 +1107,61 @@ static void nvmtl_surface_cache_epoch_sync(id dev, NSMapTable *cache) {
     }
     objc_setAssociatedObject(dev, &nvmtl_surface_epoch_key, @(epoch), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
+static uint64_t nvmtl_surface_keep_now(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
+static uint64_t nvmtl_surface_keep_grace(void) {
+    static uint64_t grace;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ grace = nvmtl_surface_keep_grace_ns(getenv("NVMTL_SURF_KEEP_GRACE_MS")); });
+    return grace;
+}
+// Bytes of GPUVM this backing pins. The shared host import's span is the mapped range; the allocation can be larger.
+static uint64_t nvmtl_surface_keep_size(NVMTLTexture *t) {
+    if (!t) return 0;
+    uint64_t bytes = t->_surf ? IOSurfaceGetAllocSize(t->_surf) : 0;
+    if (t->_hostBuf.size > bytes) bytes = t->_hostBuf.size;
+    if (t->_vramBuf.size > bytes) bytes = t->_vramBuf.size;
+    return bytes;
+}
 static void nvmtl_surface_keep(id dev, NSString *key, NVMTLTexture *t) {
     NSMutableDictionary *keep = objc_getAssociatedObject(dev, &nvmtl_surface_keep_key);
     if (!keep) { keep = [NSMutableDictionary new]; objc_setAssociatedObject(dev, &nvmtl_surface_keep_key, keep, OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
-    for (NSString *k in keep.allKeys) {
-        NVMTLTexture *b = keep[k];
-        if (!b->_surf || CFGetRetainCount(b->_surf) <= 1) [keep removeObjectForKey:k];
-    }
+    const uint64_t now = nvmtl_surface_keep_now(), grace = nvmtl_surface_keep_grace();
+    // A fresh insert is not in grace yet; keep[key] = t also releases any same-key predecessor (the old immediate
+    // path, rare: a cache miss on an existing key).
+    t->_surfKeepStamp = 0; t->_surfKeepUsed = now; t->_surfKeepBytes = nvmtl_surface_keep_size(t);
     keep[key] = t;
+    NSMutableArray *evict = nil;
+    for (NSString *k in keep.allKeys) {
+        if ([k isEqualToString:key]) continue;   // grace sweep never evicts the fresh insert in this call
+        NVMTLTexture *b = keep[k];
+        if (!b->_surf) { if (!evict) evict = [NSMutableArray new]; [evict addObject:k]; continue; }
+        // The backing holds one reference to _surf (CFRetain in nvmtlNewSurfaceTexture); >1 means the application or
+        // another owner still holds the surface. While it does, pin unconditionally and treat it as recently used.
+        const BOOL external = CFGetRetainCount(b->_surf) > 1;
+        if (nvmtl_surface_keep_observe(now, grace, &b->_surfKeepStamp, external) == NVMTL_SURF_KEEP_EVICT) {
+            if (!evict) evict = [NSMutableArray new]; [evict addObject:k];
+        } else if (external) {
+            b->_surfKeepUsed = now;
+        }
+    }
+    for (NSString *k in evict) [keep removeObjectForKey:k];
+    // Strict bounds, independent of grace: retain at most NVMTL_SURF_KEEP_MAX_ENTRIES / _MAX_BYTES, evicting the
+    // least recently used first. A single oversized backing is dropped by the same loop.
+    uint64_t bytes = 0;
+    for (NVMTLTexture *b in keep.allValues) bytes += b->_surfKeepBytes;
+    while (keep.count && nvmtl_surface_keep_over_cap((uint64_t)keep.count, bytes)) {
+        NSString *oldestKey = nil; uint64_t oldest = UINT64_MAX;
+        for (NSString *k in keep) {
+            NVMTLTexture *b = keep[k];
+            if (b->_surfKeepUsed < oldest || (b->_surfKeepUsed == oldest && (!oldestKey || [k compare:oldestKey] == NSOrderedAscending))) {
+                oldest = b->_surfKeepUsed; oldestKey = k;
+            }
+        }
+        if (!oldestKey) break;
+        NVMTLTexture *b = keep[oldestKey];
+        bytes -= b->_surfKeepBytes < bytes ? b->_surfKeepBytes : bytes;
+        [keep removeObjectForKey:oldestKey];
+    }
 }
 
 /* ---- lazy epoch-change backing upgrade (long-lived wrappers) ----

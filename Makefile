@@ -383,6 +383,10 @@ $(TEST_BIN_DIR)/test_nmtrust_policy: tests/security/test_nmtrust_policy.cpp \
 
 # Item #48: offline security regression suite. CPU only; no device, no live system. The v2 cases run against the
 # core's simulator backend exactly as make test-core does.
+.PHONY: test-windowserver-opt
+test-windowserver-opt:
+	python3 -B tests/test_windowserver_opt.py
+
 .PHONY: test-security
 test-security: $(TEST_BIN_DIR)/test_security_hardening $(TEST_BIN_DIR)/test_nmtrust_policy \
                build/core/test_v2_security
@@ -398,6 +402,7 @@ test: $(TESTS) build/phx_surface_accept
 	python3 -B tests/test_nmplugin_render_pass_integrity.py
 	python3 -B tests/test_nmplugin_release_logging.py
 	python3 -B tests/test_nmplugin_ws_mark_once.py
+	python3 -B tests/test_windowserver_opt.py
 	python3 -B tests/test_nmplugin_surface_epoch.py
 	python3 -B tests/test_nmplugin_device_loss.py
 	python3 -B tests/test_nmplugin_multisample_copy_guard.py
