@@ -179,7 +179,13 @@ or `ffmpeg` are required.
   x86_64, `VTIsHardwareDecodeSupported(vp09) == false` and the VT broker returns
   `-12906` (`kVTCouldNotFindVideoDecoderErr`) before calling the registered `vp09` factory; the
   probe logs that as `[INFO]` for VP9 (Item #69), while AV1 preflight remains a strict assertion
-  because AV1 still reaches `libphxvcnvt`.
+  because AV1 still reaches `libphxvcnvt`. Item #79 proved the cause is VT decoder selection:
+  on Intel macOS the platform codec set has no `vp09` entry, so `VTDecompressionSessionCreate`
+  rejects `vp09` before consulting any dynamically registered factory (a throwing stub registered
+  for both codecs is called for `av01` but never for `vp09`; unknown `ZZZZ`/`VP90`/`vp08` behave
+  like `vp09`). Registration succeeds and `VTCopyVideoDecoderList` lists the plugin entry, so this
+  is an OS framework boundary, not a plugin registration bug; see
+  [VCN-AV1-VP9-AND-BENCH-REPORT.md](VCN-AV1-VP9-AND-BENCH-REPORT.md).
 - **Fallback**: an unsupported HEVC Range-Extension (`profile_idc=4`) format description is offered
   to VideoToolbox to verify the plugin declines cleanly and VCN errors do not change; `--no-plugin`
   and `--allow-software` verify the software-fallback path.

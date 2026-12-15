@@ -89,6 +89,10 @@ struct Options {
     int inputBitDepth = 8;
     int inputWidth = 0;
     int inputHeight = 0;
+    int inputExpectFrames = 0;
+    double inputExpectMean = -1.0;
+    double inputExpectTolerance = 3.0;
+    bool expectVp9BrokerBlock = false;
 };
 
 uint32_t fnv1a32(const uint8_t *data, size_t len, uint32_t seed = 2166136261u) {
@@ -1760,17 +1764,21 @@ int runLive(const Options &opts) {
             }
             pre.pluginCalls = plugin.decCalls(c.codec) - callsBefore;
             pre.pluginSelected = pre.pluginCalls > 0;
+            // VTIsHardwareDecodeSupported is not the differentiator (it is also 0 for AV1), but
+            // keeping it scopes the quirk to platforms where VT reports no VP9 decoder at all.
             const bool vp9BrokerQuirk =
                 !c.av1 && !VTIsHardwareDecodeSupported(c.codec) &&
                 pre.createStatus == kVTCouldNotFindVideoDecoderErr;
             if (vp9BrokerQuirk) {
-                // macOS x86_64: the system VT broker advertises no VP9 hardware decode support
-                // (VTIsHardwareDecodeSupported(vp09) == false) and returns -12906 before invoking
-                // the registered libphxvcnvt vp09 factory (Item #69). Keep this visible as INFO;
-                // AV1 remains a strict assertion because it does reach the plugin.
-                printf("[INFO] %s %s: known macOS x86_64 VT broker quirk "
-                       "(VTIsHardwareDecodeSupported=0, create status=%d kVTCouldNotFindVideoDecoderErr, "
-                       "plugin factory calls=%u); not asserting hardware preflight\n",
+                // macOS x86_64: VideoToolbox's decoder selection only consults dynamically
+                // registered factories for codec types in the platform codec set.  vp09 has no
+                // Apple decoder on Intel, so create returns -12906 before the registered
+                // libphxvcnvt vp09 factory is called (Item #79 root cause).  Keep this visible
+                // as INFO; AV1 remains a strict assertion because AV1 is in the platform set
+                // and still reaches the plugin.
+                printf("[INFO] %s %s: macOS x86_64 VT codec-set restriction "
+                       "(create status=%d kVTCouldNotFindVideoDecoderErr, plugin factory calls=%u); "
+                       "not asserting hardware preflight\n",
                        opts.syntheticVp9Av1 ? "synthetic decode" : "preflight", c.name,
                        static_cast<int>(pre.createStatus), pre.pluginCalls);
             } else if (!opts.syntheticVp9Av1) {
@@ -1853,11 +1861,42 @@ int runLive(const Options &opts) {
                 const bool strict = plugin.loaded && !opts.allowSoftware;
                 DecodeSessionResult dec = createAndDecodeFrames(
                     fmt, fourcc == 0x41563031u ? 0x61763031u : 0x76703039u, samples, cvFormat, strict,
-                    false, opts.inputBitDepth, strict, plugin);
-                CHECK_TRUE(dec.created && dec.errorFrames == 0 && dec.frames > 0 && dec.hardware,
-                           "input IVF %s: created=%d hw=%d frames=%u errors=%u detail=%s",
-                           opts.inputPath.c_str(), dec.created ? 1 : 0, dec.hardware ? 1 : 0,
-                           dec.frames, dec.errorFrames, dec.detail.c_str());
+                    opts.inputExpectMean >= 0.0, opts.inputBitDepth, strict, plugin);
+                if (opts.expectVp9BrokerBlock) {
+                    CHECK_TRUE(!dec.created &&
+                                   dec.createStatus == kVTCouldNotFindVideoDecoderErr &&
+                                   dec.pluginCalls == 0,
+                               "input IVF %s: macOS x86_64 VT codec-set block reproduced "
+                               "(status=%d kVTCouldNotFindVideoDecoderErr, plugin factory calls=%u, "
+                               "vp09 decoder is registered but never selected)",
+                               opts.inputPath.c_str(), static_cast<int>(dec.createStatus),
+                               dec.pluginCalls);
+                } else {
+                    CHECK_TRUE(dec.created && dec.errorFrames == 0 && dec.frames > 0 && dec.hardware,
+                               "input IVF %s: created=%d hw=%d frames=%u errors=%u detail=%s",
+                               opts.inputPath.c_str(), dec.created ? 1 : 0, dec.hardware ? 1 : 0,
+                               dec.frames, dec.errorFrames, dec.detail.c_str());
+                }
+                if (!opts.expectVp9BrokerBlock) {
+                    printf("[INFO] input IVF %s: pixfmt=0x%08x %zux%zu luma mean=%.3f min=%d max=%d "
+                           "hash=0x%016llx plugin_calls=%u\n",
+                           opts.inputPath.c_str(), dec.pixFmt, dec.width, dec.height, dec.meanY,
+                           dec.minY, dec.maxY, (unsigned long long)dec.firstHash, dec.pluginCalls);
+                    if (opts.inputExpectFrames > 0) {
+                        CHECK_TRUE(dec.frames == static_cast<uint32_t>(opts.inputExpectFrames),
+                                   "input IVF %s: decoded %u frames (want %d)", opts.inputPath.c_str(),
+                                   dec.frames, opts.inputExpectFrames);
+                    }
+                    if (opts.inputExpectMean >= 0.0) {
+                        const double delta = fabs(dec.meanY - opts.inputExpectMean);
+                        CHECK_TRUE(dec.minY >= 0 && dec.maxY > dec.minY &&
+                                       delta <= opts.inputExpectTolerance,
+                                   "input IVF %s: luma content matches expected pattern "
+                                   "(mean=%.3f want %.3f +/-%.3f, min=%d max=%d)",
+                                   opts.inputPath.c_str(), dec.meanY, opts.inputExpectMean,
+                                   opts.inputExpectTolerance, dec.minY, dec.maxY);
+                    }
+                }
                 for (CMSampleBufferRef sb : samples)
                     CFRelease(sb);
                 CFRelease(fmt);
@@ -1954,6 +1993,11 @@ void printUsage(const char *argv0) {
         "  --width <w> --height <h> --frames <n>   Generated clip geometry (default 1920x1080, 3)\n"
         "  --input <file>            Decode supplied .mp4/.mov/.ivf instead of generated clips\n"
         "  --input-bit-depth <8|10>  Bit depth for .ivf input (default 8)\n"
+        "  --input-expect-frames <n> Require this decoded frame count for .ivf input\n"
+        "  --input-expect-mean <y>   Require decoded luma mean within tolerance of y\n"
+        "  --input-expect-tolerance <t>  Luma-mean tolerance (default 3.0)\n"
+        "  --expect-vp9-broker-block  For a vp09 .ivf input, require the documented macOS x86_64\n"
+        "                             VT codec-set block (-12906, zero plugin factory calls)\n"
         "  --keep-clips <dir>        Keep generated .mov clips in dir\n"
         "  --emit-fixtures <dir>     Dry-run: write deterministic synthetic bitstreams/IVFs\n",
         argv0, "/Library/GPUBundles/nvmtl/libphxvcnvt.dylib");
@@ -2006,6 +2050,14 @@ int main(int argc, char **argv) {
             opts.inputWidth = atoi(nextValue(arg));
         } else if (strcmp(arg, "--input-height") == 0) {
             opts.inputHeight = atoi(nextValue(arg));
+        } else if (strcmp(arg, "--input-expect-frames") == 0) {
+            opts.inputExpectFrames = atoi(nextValue(arg));
+        } else if (strcmp(arg, "--input-expect-mean") == 0) {
+            opts.inputExpectMean = atof(nextValue(arg));
+        } else if (strcmp(arg, "--input-expect-tolerance") == 0) {
+            opts.inputExpectTolerance = atof(nextValue(arg));
+        } else if (strcmp(arg, "--expect-vp9-broker-block") == 0) {
+            opts.expectVp9BrokerBlock = true;
         } else if (strcmp(arg, "--keep-clips") == 0) {
             opts.keepClips = true;
             opts.clipDir = nextValue(arg);

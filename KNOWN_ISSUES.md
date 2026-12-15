@@ -1,4 +1,4 @@
-# Known Issues & Current Boundaries (`main`, post-PR #29)
+# Known Issues & Current Boundaries (`main`, post-PR #33)
 
 Verified baseline platform: **ThinkBook 16 G6 AHP** (AMD Ryzen 7 8845H, Radeon 780M / RDNA 3 `gfx1103`, 2560×1600 120 Hz eDP, macOS Tahoe 26.7.2 `25G332`, strict AMFI enabled via `NMTrust.kext` + `NMTrustList.kext`).
 Repository: `AgnoyZ/nullarc` (forked from `luuumi-dev/nullarc`).
@@ -7,15 +7,18 @@ Repository: `AgnoyZ/nullarc` (forked from `luuumi-dev/nullarc`).
 
 ## 1. Active Technical Gaps & Tracked Optimizations
 
-### [KI-03] True idle GFXOFF still pending SDMA0 unhalt
-- **Status**: Partially implemented (P1).
-- **Detail**: PR #27 added opt-in `debug.phx_gfxoff` (default `0`, gate-off is a zero-traffic no-op), the fail-closed SDMA0-halt guard (`EBUSY` refusal instead of arming), and the refcounted submit/VCN/reset interlock. The fail-closed guard is live verified, but true idle GFXOFF still requires SDMA0 unhalt (`MESBOOT_SDMA=1` / `sdma6.cpp` follow-up) before the RLC can enter the idle state. Keep `kKextBuild=36`.
+### [KI-03] Idle GFXOFF is opt-in and live verified under controlled SDMA0 unhalt
+- **Status**: Implemented (P1); still opt-in, default boot stays gate-off / SDMA0 halted.
+- **Detail**: PR #27 added opt-in `debug.phx_gfxoff` (default `0`, gate-off is a zero-traffic no-op), the fail-closed SDMA0-halt guard (`EBUSY` refusal instead of arming), and the refcounted submit/VCN/reset interlock. PR #31 corrected the `GRBM_STATUS` mask (`0x0DE3 -> 0x2004`), made `smu13 cgPolicy` parked-aware, added SDMA0 CGCG and RLC arm readback, and verified **17/17 real-silicon GFXOFF entries/wakes** (20 s A/B + 60 s soak, 0 faults, average socket power 16.45 W → 14.73 W, dip 1.87 W) with SDMA0 deliberately unhalted. This was a controlled, opt-in live run: the default boot path still leaves `debug.phx_gfxoff=0` and SDMA0 halted, so making unhalt/default-on a supported configuration remains follow-up work. Keep `kKextBuild=36`.
 
 ### [KI-04] VCN 4.0.2 codec, arena and VT boundaries
 - **Status**: Partially implemented (P2).
-- **Detail**: PR #28 landed zero-redundant-copy VT decode (direct-to-`CVPixelBuffer` output sink), VCN 4.0.2 VP9/AV1 decode pipelines with VideoToolbox registration, and HEVC Main10 10-bit P010 hardware encode. Live H.264/HEVC/HEVC-Main10 encode/decode runs with 0 faults. Remaining boundaries:
-  - AV1 1080p requires expanding the coherent arena from the legacy 58 MiB pool to the 128 MiB cap; callers currently fail closed to software fallback.
-  - VP9 on macOS x86_64 hits a VT broker `-12906` quirk; the parser/decoder/VT registration and opt-out gates are in place.
+- **Detail**: PR #28 landed zero-redundant-copy VT decode (direct-to-`CVPixelBuffer` output sink), VCN 4.0.2 VP9/AV1 decode pipelines with VideoToolbox registration, and HEVC Main10 10-bit P010 hardware encode. PR #33 landed the 128 MiB high-UMA coherent arena (`uma-wb-chunk`, `134,217,728 B`, `debug.phx_vcn_arena_source=1`), and Item #79 live-verified real AV1 8-bit and 10-bit 1080p hardware decode on 780M with exact source luma match and 0 faults (`vcn_media_probe --live --expect-pool-mib 128`). Remaining boundaries:
+  - VP9 on macOS x86_64 hits a VT broker `-12906` quirk. Item #79 root-caused it: the plugin's
+    `vp09` factory registers and appears in `VTCopyVideoDecoderList`, but VT's decoder selection
+    only consults registered factories for codecs in the Intel platform codec set, so no factory
+    is ever called. This is an OS framework boundary, not a plugin bug; the parser/decoder/VT
+    registration and opt-out gates stay in place ([report](docs/VCN-AV1-VP9-AND-BENCH-REPORT.md)).
   - B-frame encode is audited and deferred; the encoder remains IPPP-only until the Mesa/VCN 4.0.2 deltas and VT reorder queue semantics can be verified on hardware ([docs/VCN-402-AV1-VP9-ENC-ENHANCEMENTS.md](docs/VCN-402-AV1-VP9-ENC-ENHANCEMENTS.md)).
 
 ### [KI-05] `phxdebug=1` boot-arg still required by boot-time `mesboot`
@@ -35,11 +38,11 @@ Repository: `AgnoyZ/nullarc` (forked from `luuumi-dev/nullarc`).
 
 ### [KI-08] System Integrity Protection (SIP) remains disabled
 - **Status**: Platform constraint.
-- **Detail**: While AMFI / Library Validation is now strictly enforced via `NMTrust.kext`, AuxKC management and `/System/Library/CoreServices/CoreTypes.bundle/Contents/Library/PhxGPU` still require `csr-active-config = 7F080000`.
+- **Detail**: While AMFI / Library Validation is now strictly enforced via `NMTrust.kext`, AuxKC management and `/System/Library/CoreServices/CoreTypes.bundle/Contents/Library/PhxGPU` still require `csr-active-config = 7F080000`. PR #33 audited the 12-bit SIP mask: live hosts report `0x87F`, while `0x803` / `0x843` are documented as minimal runtime candidates. The audit changed no live SIP/NVRAM value.
 
 ---
 
-## 2. Resolved After `v0.4.0` (PR #24–#29)
+## 2. Resolved After `v0.4.0` (PR #24–#33)
 
 | Item | Resolution |
 |---|---|
@@ -48,6 +51,11 @@ Repository: `AgnoyZ/nullarc` (forked from `luuumi-dev/nullarc`).
 | **KI-09** macOS OTA updates could wipe `PhxGPU` | PR #24: OTA snapshot + atomic `restore-phxgpu` recovery validates signatures, repairs GPUBundles aliases and the `nvrm610.conf` hardlink, and cross-checks CDHashes. |
 | **Metal RT end-to-end (B-45)** | PR #26 + #29: mutable AS descriptor band with fail-closed `supportsRaytracing`; live verified 512/512 hits @ 0.318 ms, 0 errors. |
 | **Per-app sync stalls (B-43)** | PR #25: runtime-only per-app sync profiles and unified `NVMTL_VCNVT` gate; see [docs/ITEM68-SYNC-AUDIT-AND-120HZ-BASELINE.md](docs/ITEM68-SYNC-AUDIT-AND-120HZ-BASELINE.md). |
+| **Baseline/CI drift (PR #30)** | `AGENTS.md` aligned with `main`, drift tests repaired, full `make test` green, and a macOS Intel offline CI job active. Offline/CI validated, not a hardware acceptance run. |
+| **GFXOFF telemetry + interlock (PR #31)** | `GRBM_STATUS` corrected (`0x0DE3 -> 0x2004`), parked-aware `smu13 cgPolicy`, SDMA0 CGCG and RLC arm readback; live 780M verified 17/17 real-silicon GFXOFF entries/wakes (20 s A/B + 60 s soak, 0 faults, 16.45 W → 14.73 W average socket, 1.87 W dip) under controlled SDMA0 unhalt. Default boot remains `debug.phx_gfxoff=0` / SDMA0 halted. |
+| **UMA/BO/GPUVM/reset hardening (PR #32)** | 14 real UMA/BO/GPUVM/SurfaceShare/SoftReset/Watchdog/ClientTeardown/NVMTL `DeviceRemoved` fixes plus 3 ASan+UBSan stress suites (`test-core` 34/34). Live 5-process concurrent Metal+IOSurface + abrupt `_exit(0)` stress verified a 0-byte VRAM leak (`+138.4 MiB -> delta 0`) and 0 faults. |
+| **AV1 1080p coherent arena (PR #33)** | 128 MiB high-UMA VCN coherent arena (`uma-wb-chunk`, `134,217,728 B`; `phx-vcn.sh` default `debug.phx_vcn_arena_source=1`, `/Users/Shared/gpu/phxvcn-arena-bar0` kill-switch). Live `vcn_media_probe --live --expect-pool-mib 128` passed 0 failures (H.264/HEVC/Main10 dual-path encode+decode plus AV1 8/10-bit 1080p hardware VT preflight); 12-bit SIP audit documented (`0x87F` live, `0x803`/`0x843` minimal runtime candidates). |
+| **App-profile file rejected by comments (Item #80)** | `nvmtl_profile_parse()` skipped `#` lines before the 8-token tokenizer, so a long comment (including the documented preset's own 14-word header) returned `-1` and silently disabled every profile. Fixed and covered offline; live `app-profiles.conf` A/B had verified ~55× `-commit` latency reduction for ordinary apps while preserving `strict_sync` for camera/video-call/VT/UURemote and `compositor` for WindowServer. |
 
 ---
 
