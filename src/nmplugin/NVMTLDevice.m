@@ -25,6 +25,7 @@
 #include "nvmtl_video_decode_gate.h"
 #include "nvmtl_wave_size.h"
 #include "nvmtl_surface_keep.h"   /* pure bounded grace/cap policy for the WindowServer backing pin */
+#include "nvmtl_compute_backend.h"   /* Stage 0 compute routing: default radv, zero behaviour change (docs/NATIVE-COMPUTE-BACKEND.md) */
 #include "nvmtl_log_failure.h"
 #include "nvmtl_file_safety.h"   /* O_NOFOLLOW + fstat(S_ISREG, nlink==1, owner) for every log/config file */
 #include "nvmtl_surf_share.h"   /* selector 23: bind/arm only, opt-in, never a pixel path */

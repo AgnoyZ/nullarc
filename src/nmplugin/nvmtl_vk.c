@@ -152,6 +152,13 @@ static int g_coop_matrix, g_float16, g_vulkan_memory_model, g_vulkan_memory_devi
 static int g_bindless;
 /* compute wave size (subgroup size) pinning: NVMTL_COMPUTE_WAVE_SIZE=auto|32|64, see nvmtl_wave_size.h */
 static nvmtl_wave g_wave;
+/* Stage 0 compute backend routing (docs/NATIVE-COMPUTE-BACKEND.md). Resolved once, lazily, on the first compute
+ * dispatch. With NVMTL_COMPUTE_BACKEND unset the answer is radv and nothing below this comment changes behaviour:
+ * the native ops are not implemented in Stage 0, so nvmtl_native_ready stays 0 and every dispatch takes the
+ * existing path. */
+static int g_compute_backend_resolved;
+static nvmtl_backend g_compute_backend = NVMTL_BACKEND_RADV;
+static nvmtl_compute_backend_stats g_compute_backend_stats;
 static VkPhysicalDeviceMemoryProperties g_memp;
 static uint32_t g_qfam = UINT32_MAX;
 static uint32_t g_timestamp_bits;
@@ -5255,6 +5262,37 @@ void nvmtl_vk_cmd_dispatch_indirect_tg(nvk_cmdbuf *c, nvk_pipeline *p, nvk_buffe
     pvkCmdPushConstants(c->cb, (VkPipelineLayout)p->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, NVMTL_DISPATCH_PC_BYTES, pc);
     pvkCmdDispatchIndirect(c->cb, (VkBuffer)b->buf, off);
 }
+/* Stage 0 routing: resolve the backend once per process, then answer for one dispatch.
+ *
+ * The native backend has no ops table in Stage 0, so nvmtl_native_ready is always 0 and a process that asks for
+ * NVMTL_COMPUTE_BACKEND=native gets a NOT_INITIALISED fallback -- the same answer, and the same existing code path,
+ * as a process that never asked. That is the point of Stage 0: the routing decision exists and is observable, and
+ * it changes nothing.
+ *
+ * Returns NVMTL_BACKEND_RADV or NVMTL_BACKEND_NATIVE. `why` receives the reason when the answer is radv. */
+static nvmtl_backend nvmtl_compute_backend_for(const nvmtl_native_dispatch *d, nvmtl_native_fallback *why)
+{
+    if (!g_compute_backend_resolved) {
+        const int native_ready = 0;   /* Stage 0: no native ops table exists yet */
+        g_compute_backend = nvmtl_compute_backend_select(getprogname(), getenv("NVMTL_COMPUTE_BACKEND"),
+                                                         native_ready, why);
+        g_compute_backend_resolved = 1;
+        if (g_compute_backend != NVMTL_BACKEND_RADV || (getenv("NVMTL_COMPUTE_BACKEND") &&
+                                                        getenv("NVMTL_COMPUTE_BACKEND")[0]))
+            nvlog("compute backend: %s (NVMTL_COMPUTE_BACKEND=%s)%s",
+                  g_compute_backend == NVMTL_BACKEND_NATIVE ? "native" : "radv",
+                  getenv("NVMTL_COMPUTE_BACKEND") ? getenv("NVMTL_COMPUTE_BACKEND") : "(unset)",
+                  (why && *why != NVMTL_NATIVE_OK) ? " -- falling back" : "");
+    }
+
+    /* The per-dispatch gate runs every time: a process may be eligible overall and still have one dispatch the
+     * native backend cannot encode. */
+    nvmtl_native_fallback r = nvmtl_native_compute_can_handle(g_compute_backend, d);
+    nvmtl_compute_backend_stats_note(&g_compute_backend_stats, r);
+    if (why) *why = r;
+    return (r == NVMTL_NATIVE_OK) ? NVMTL_BACKEND_NATIVE : NVMTL_BACKEND_RADV;
+}
+
 void nvmtl_vk_cmd_dispatch(nvk_cmdbuf *c, nvk_pipeline *p, uint32_t gx, uint32_t gy, uint32_t gz)
 {
     pvkCmdBindPipeline(c->cb, VK_PIPELINE_BIND_POINT_COMPUTE, (VkPipeline)p->pipe);
@@ -5270,6 +5308,17 @@ void nvmtl_vk_cmd_dispatch(nvk_cmdbuf *c, nvk_pipeline *p, uint32_t gx, uint32_t
         (g_lim.maxComputeWorkGroupCount[0] && gx > g_lim.maxComputeWorkGroupCount[0])) {
         nvlog("vk: raw dispatch of %ux%ux%u groups exceeds the device limit — SKIPPED", gx, gy, gz);
         c->skipped++; return;
+    }
+    /* Stage 0 routing (docs/NATIVE-COMPUTE-BACKEND.md). The decision is made and counted, and then -- because the
+     * native ops table does not exist in Stage 0 -- the existing RADV dispatch below runs exactly as before. The
+     * gate is consulted so the routing is observable from the counters, not to change this path. */
+    {
+        nvmtl_native_dispatch nd;
+        memset(&nd, 0, sizeof nd);
+        nd.wave_size = g_wave.want ? g_wave.want : 64;
+        nd.lds_bytes = 0;
+        nvmtl_native_fallback why = NVMTL_NATIVE_OK;
+        (void)nvmtl_compute_backend_for(&nd, &why);
     }
     pvkCmdDispatch(c->cb, gx, gy, gz);
 }
