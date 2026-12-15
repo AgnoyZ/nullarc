@@ -104,6 +104,7 @@ KILL_SWITCHES = (
     GPU_SHARED + "/phxzc-off",
     GPU_SHARED + "/phxzc-async-off",
     GPU_SHARED + "/phxvcn-off",
+    GPU_SHARED + "/phxvcn-arena-bar0",
     GPU_SHARED + "/phxhwcursor-off",
 )
 

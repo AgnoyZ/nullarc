@@ -584,6 +584,10 @@ void testCoherentPoolFitsRequiredStreams() {
         {"4K H.264 NV12", PHXN_VCN_CODEC_AVC1, 3840, 2160, 8, 4},
         {"4K HEVC Main NV12", PHXN_VCN_CODEC_HVC1, 3840, 2160, 8, 4},
         {"4K HEVC Main10 P010", PHXN_VCN_CODEC_HVC1, 3840, 2160, 10, 2},
+        {"1080p VP9 Profile 0", PHXN_VCN_CODEC_VP9, 1920, 1080, 8, 8},
+        {"1080p VP9 Profile 2 10-bit", PHXN_VCN_CODEC_VP9, 1920, 1080, 10, 8},
+        {"1080p AV1 Main 8-bit", PHXN_VCN_CODEC_AV1, 1920, 1080, 8, 8},
+        {"1080p AV1 Main 10-bit", PHXN_VCN_CODEC_AV1, 1920, 1080, 10, 8},
     };
     for (const CoherentStreamCase &c : cases) {
         const uint32_t slots = phx_vcn::coherentDpbSlotsForStream(c.codec, c.width, c.height,
@@ -654,6 +658,111 @@ void testCoherentPoolFitsRequiredStreams() {
 
         (void)c.name;
     }
+}
+
+// The 128 MiB high-UMA pool unlocks 1080p AV1 Main 8/10-bit and VP9 Profile 2 10-bit with the
+// full eight-reference map; the legacy 58 MiB BAR0 pool refuses all three. A bypassed client that
+// asks the 58 MiB kernel anyway still gets a fail-closed refusal, and a 128 MiB pool whose backing
+// allocation failed (OOM) fails closed without ever retrying GPUVM.
+void testVp9Av1_1080p128MiBAcceptanceAndOom() {
+    struct Budget {
+        const char *name;
+        uint32_t codec;
+        uint32_t bitDepth;
+        uint32_t slots128;
+        bool refused58;
+    };
+    const Budget cases[] = {
+        {"VP9 1080p 8-bit", PHXN_VCN_CODEC_VP9, 8, 14, false},
+        {"VP9 1080p 10-bit", PHXN_VCN_CODEC_VP9, 10, 11, true},
+        {"AV1 1080p 8-bit", PHXN_VCN_CODEC_AV1, 8, 22, true},
+        {"AV1 1080p 10-bit", PHXN_VCN_CODEC_AV1, 10, 15, true},
+    };
+    for (const Budget &b : cases) {
+        const uint32_t slots128 = phx_vcn::coherentDpbSlotsForStream(
+            b.codec, 1920, 1080, b.bitDepth, 8, phx_vcn::kMaxCoherentPoolBytes);
+        const uint32_t slots58 = phx_vcn::coherentDpbSlotsForStream(
+            b.codec, 1920, 1080, b.bitDepth, 8, phx_vcn::kLegacyBar0CoherentPoolBytes);
+        assert(slots128 == b.slots128 && slots128 >= 9u && slots128 <= PHXN_VCN_MAX_DPB);
+        if (b.refused58)
+            assert(slots58 == 0);
+        else
+            assert(slots58 == b.slots128);
+        const uint64_t need = phx_vcn::coherentClientArenaBytes(b.codec, 1920, 1080, b.bitDepth, 8);
+        const uint64_t charge = phx_vcn::coherentKernelArenaBytes(1920, 1080, b.bitDepth, slots128);
+        assert(need != 0 && need <= charge && charge <= phx_vcn::kMaxCoherentPoolBytes);
+
+        // 128 MiB pool accepts the stream.
+        {
+            FakeKernel kernel;
+            kernel.arenaPoolBytes = phx_vcn::kMaxCoherentPoolBytes;
+            PhxBringupVcnTransport transport(std::make_unique<FakeOps>(kernel));
+            UserClientConfig config{};
+            config.codecFourcc = b.codec;
+            config.codedWidth = 1920;
+            config.codedHeight = 1080;
+            config.bitDepth = b.bitDepth;
+            config.dpbSlots = slots128;
+            config.ringDwords = phx_vcn::kCoherentArenaRingDwords;
+            config.waitTimeoutMs = 2000;
+            config.flags = PHXN_VCN_F_COHERENT_MC;
+            assert(transport.open(config));
+            assert(transport.coherentMc() && transport.vmid() == 0);
+            assert(transport.arenaBytes() == charge);
+            transport.close();
+            freeKernel(kernel);
+        }
+        // A kernel pinned to the 58 MiB fallback refuses the refused streams before any context exists.
+        if (b.refused58) {
+            FakeKernel kernel;
+            kernel.arenaPoolBytes = phx_vcn::kLegacyBar0CoherentPoolBytes;
+            PhxBringupVcnTransport transport(std::make_unique<FakeOps>(kernel));
+            UserClientConfig config{};
+            config.codecFourcc = b.codec;
+            config.codedWidth = 1920;
+            config.codedHeight = 1080;
+            config.bitDepth = b.bitDepth;
+            config.dpbSlots = slots128;   // planner would never pick this on 58 MiB; kernel refuses it
+            config.ringDwords = phx_vcn::kCoherentArenaRingDwords;
+            config.waitTimeoutMs = 2000;
+            config.flags = PHXN_VCN_F_COHERENT_MC;
+            assert(!transport.open(config));
+            assert(!transport.isOpen());
+            assert(kernel.ctxCreateFlags.size() == 1);
+            assert(kernel.ctxCreateFlags[0] == PHXN_VCN_F_COHERENT_MC);
+            assert(kernel.contextHandle == 0 && kernel.liveContexts == 0);
+            assert(kernel.buffers.empty());
+            assert(kernel.openedService.empty());
+            freeKernel(kernel);
+        }
+    }
+
+    // OOM on the full 128 MiB pool: kernel answers NoResources, transport fails closed, no GPUVM retry.
+    FakeKernel oom;
+    oom.arenaPoolBytes = phx_vcn::kMaxCoherentPoolBytes;
+    oom.arenaCreateNoResources = true;
+    PhxBringupVcnTransport transport(std::make_unique<FakeOps>(oom));
+    UserClientConfig config{};
+    config.codecFourcc = PHXN_VCN_CODEC_AV1;
+    config.codedWidth = 1920;
+    config.codedHeight = 1080;
+    config.bitDepth = 10;
+    config.dpbSlots = 15;
+    config.ringDwords = phx_vcn::kCoherentArenaRingDwords;
+    config.waitTimeoutMs = 2000;
+    config.flags = PHXN_VCN_F_COHERENT_MC;
+    assert(!transport.open(config));
+    assert(!transport.isOpen());
+    assert(oom.ctxCreateFlags.size() == 1);
+    assert(oom.ctxCreateFlags[0] == PHXN_VCN_F_COHERENT_MC);
+    assert(oom.contextHandle == 0 && oom.liveContexts == 0);
+    assert(oom.buffers.empty());
+    const auto has = [&](uint32_t selector) {
+        return std::find(oom.selectors.begin(), oom.selectors.end(), selector) != oom.selectors.end();
+    };
+    assert(!has(PHXN_SEL_BOCREATE));
+    assert(!has(PHXN_SEL_GEMVA));
+    freeKernel(oom);
 }
 
 // Above 128 MiB the planner refuses instead of producing a CREATE that can only fail. 4K HEVC
@@ -910,6 +1019,7 @@ int main() {
     testCoherentResourceFailureFailsClosed();
     testCoherentOversizedRequestFailsClosed();
     testCoherentPoolFitsRequiredStreams();
+    testVp9Av1_1080p128MiBAcceptanceAndOom();
     testCoherentPlannerRefusesOversized();
     testTimeoutQuarantinesBuffers();
     testInvalidRequests();
