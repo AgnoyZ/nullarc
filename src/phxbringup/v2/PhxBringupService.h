@@ -504,6 +504,9 @@ private:
     volatile int32_t       gfxoffMs_ = static_cast<int32_t>(kGfxoffIdleMs);
     volatile int32_t       gfxoffStateSys_ = 0, gfxoffRefSys_ = 0, gfxoffEntriesSys_ = 0;
     volatile int32_t       gfxoffErrorsSys_ = 0, gfxoffSdmaSys_ = -1, gfxoffWakesSys_ = 0;
+    volatile int32_t       gfxoffReasonSys_ = 0, gfxoffEntryUsSys_ = 0;
+    volatile int64_t       gfxoffSdmaF32Sys_ = -1, gfxoffSdmaCntlSys_ = -1, gfxoffSdmaCgcgSys_ = -1;
+    volatile int64_t       gfxoffSdmaStatusSys_ = -1, gfxoffSdmaRbCntlSys_ = -1;
     uint32_t               gfxoffSeenResets_ = 0;
     phx::telemetry::PhxTelemetryTracker telemetry_;
     phx::vcn::Device        vcn_;

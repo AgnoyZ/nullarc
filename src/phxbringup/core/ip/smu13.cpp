@@ -56,6 +56,7 @@ struct Smu {
     uint32_t fails = 0, resets = 0;
     uint32_t cgChecks = 0;
     bool   cgOn = false, cgSaved = false;
+    bool   gfxParked = false;   // opt-in GFXOFF has AllowGfxOff outstanding: no GC register access
     uint32_t cgOld[6] = {};
     void  *timer = nullptr;
     bool   sleeping = false;
@@ -162,6 +163,10 @@ static void rlcSafeMode(Smu &s, bool enter) {
 }
 
 static void cgPolicy(Smu &s) {
+    // A parked GFX must not see raw GC MMIO (not even the 16-tick override read) and must not be re-programmed
+    // from a powered-down read-back. The clock-range SMU policy and telemetry still run; the next tick after a
+    // wake re-checks the override register and re-applies if the power cycle reset it.
+    if (s.gfxParked) return;
     const bool want = s.cfg.cg == 1;
     if (want && s.cgOn && (++s.cgChecks & 15)) return;   // on: look at the override register every 16th tick
     if (want) {
@@ -392,6 +397,7 @@ void smu13Bind(Device *dev, phx_os_ctx *os, const sched::Aperture *aperture, uin
 // The PM state as the sysctls show it (debug.phx_pm_*).
 const PmState &smu13State() { return g.pm; }
 PmConfig &smu13Config() { return g.cfg; }
+void smu13SetGfxParked(bool parked) { g.gfxParked = parked; }
 
 Status smu13Tick() {
     Smu &s = g;

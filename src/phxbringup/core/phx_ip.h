@@ -221,6 +221,10 @@ PmConfig   &smu13Config();
 // shell sets PmConfig::periodMs = 0 so the block runs no timer of its own (one timer, one gate). Ok, or
 // NotReady when the block is not up / asleep / dead. Takes the SMU leaf lock only, never a lock of higher rank.
 Status smu13Tick();
+// True while opt-in GFXOFF has AllowGfxOff outstanding: the next PM tick still transfers SMU metrics and runs
+// the SMU clock-range policy, but skips cgPolicy (raw reads/writes of RLC/CP/SDMA GC registers) so a parked GFX
+// is never touched. Default false, so the default-off path is byte-identical. Shell-only, set from the PM tick.
+void smu13SetGfxParked(bool parked);
 // PowerUpVcn / PowerDownVcn (the live vcn_power.py: msg 0x07 / 0x06, arg = inst << 16), through the ONE mailbox.
 // `ctx` is the Smu13 block's state. Ok / NotReady (the table is not set up) / Faulted (the SMU refused).
 Status smuPowerVcn(void *ctx, bool up, uint32_t inst);
