@@ -8,10 +8,13 @@ INPUTS = {
     # anchors below are unchanged (the VCNVT selector block strip was deliberately re-anchored).
     # Item #74's one-line DeviceRemoved fault classification in nvmtlFinishExecution left every
     # anchor below untouched, so only that file's digest moved (PR #32 follow-up).
-    "NVMTLDevice.m": "468d606cd15ba715644dd6fcc85582119e3d2d1879c9871b7111027bfe1dce74",
+    # Stage 0 native-compute-backend routing (docs/NATIVE-COMPUTE-BACKEND.md): one #include in
+    # NVMTLDevice.m and one decision block in nvmtl_vk_cmd_dispatch. Every DCN anchor below is
+    # untouched and still matches exactly once; only these two digests moved.
+    "NVMTLDevice.m": "69a7252582641f822623d7b57b03196da78438f90d73b0cf43e6c2d0e05343e1",
     "NVMTLObjects.m": "a2ca1689243d27408a06b946ae12afb0053fc83d5a64b70c99a20537e98bc614",
     "NVMTLEventSync.m": "631fc56ec5fd2e82d7c5864a631d0f351258adf26b41457ec7361728a8dad761",
-    "nvmtl_vk.c": "20c3e20c6236ac4b286771188f0584c0b9ff01bdce7fc182ed0b833568b3f936",
+    "nvmtl_vk.c": "57832c6ae2ffd677528caa00693d9d2c21a3c428aa500bbdef976de700fa8ea5",
     "nvmtl_vk.h": "bf9457b2472b935b5ef87efc3753eb318be7b936c6c751b3af39c56dacb53fc5",
 }
 
