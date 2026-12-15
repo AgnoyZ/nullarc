@@ -25,17 +25,23 @@
 // No IOKit, no allocation, no MMIO: this header is pure and is exercised by host tests.
 #pragma once
 #include <stdint.h>
+#include "phx_drr_refresh.h"
 
 namespace phx {
 namespace hidpi {
 
-inline constexpr uint32_t kMaxModes = 8;
+inline constexpr uint32_t kMaxModes = 16;
 inline constexpr uint32_t kMaxDimension = 16384;   // DCN 3.1.4 active extents are 14 bits
 inline constexpr uint32_t kPitchAlignment = 256;   // NullMoth fPitchAlign for scalable desktops
 // Mode IDs live in the driver-defined range 1..0x7fffffff (IOFramebuffer.h getDisplayModes).
 inline constexpr int32_t kNativeModeId = 1;          // IODisplayModeID is SInt32
 inline constexpr int32_t kExact2xModeId = 2;
 inline constexpr int32_t kCandidateModeIdBase = 0x100;   // mode IDs for scaled desktops
+// Item #81: when debug.phxfb_drr is enabled, every legacy mode has a deterministic 60 Hz
+// twin in the same ID space with bit 30 set (e.g. 0x1 -> 0x40000001, 0x102 -> 0x40000102).
+// With the gate off no twin exists and the legacy mode table is unchanged.
+inline constexpr int32_t kSecondaryRefreshIdFlag = 0x40000000;
+inline constexpr uint32_t kMaxRefreshOptions = 2;
 
 // DCN 3.1.4 DSCL architectural ratio range (dcn_3_1_4_offset.h DSCL0_*). The exact tap and
 // bandwidth limits are set by the line-buffer/tap calculation that has not been hardware-verified
@@ -103,6 +109,11 @@ struct PanelInfo {
     uint32_t hTotal = 0, vTotal = 0;
     uint32_t hSyncOffset = 0, hSyncWidth = 0, vSyncOffset = 0, vSyncWidth = 0;
     bool hPositive = false, vPositive = false;
+    // Item #81: additional vertical totals the same fixed pixel clock/hTotal/sync structure
+    // may be switched to through OTG0 DRR (60 Hz -> vTotal 3388 on this panel). Populated
+    // only while debug.phxfb_drr is enabled and the panel timing supports the exact rate.
+    phx::drr::RefreshOption refreshOptions[kMaxRefreshOptions] = {};
+    uint32_t refreshOptionCount = 0;
 };
 
 struct Limits {
@@ -130,6 +141,11 @@ struct ModeEntry {
     bool native = false;                   // kDisplayModeNativeFlag
     bool preferred = false;                // kDisplayModeDefaultFlag
     bool presentable = false;              // this build can actually scan it out
+    // Item #81: per-mode refresh and OTG vertical total. Both stay 0 with debug.phxfb_drr
+    // off, so the legacy mode table is byte-identical; with it on, primary modes carry the
+    // measured panel rate/total and the 60 Hz twins carry 60000/corresponding vTotal.
+    uint32_t refreshMilliHz = 0;
+    uint32_t vTotal = 0;
 };
 
 struct ModeSet {
@@ -314,8 +330,44 @@ inline bool select(ModeSet &set, int32_t id, const Limits &limits, Refusal &why)
 }
 
 // Build the finite set. Native first; the exact-2x HiDPI mode next; scaled desktops last, each
-// kept only if the presentation path can scan it out.
-inline bool build(const PanelInfo &panel, const Limits &limits, bool hiResRequested, ModeSet &set) {
+// kept only if the presentation path can scan it out. With multiRefreshRequested (Item #81
+// debug.phxfb_drr) the same set also gets deterministic 60 Hz twins; the legacy call keeps
+// every pre-existing field exactly as it was.
+inline void addSecondaryRefreshModes(const PanelInfo &panel, const Limits &limits, ModeSet &set) {
+    const uint32_t altRefresh = phx::drr::kSecondaryRefreshMilliHz;
+    if (!panel.refreshMilliHz || panel.refreshMilliHz == altRefresh) return;
+    uint32_t altVTotal = 0;
+    for (uint32_t i = 0; i < panel.refreshOptionCount && i < kMaxRefreshOptions; ++i) {
+        if (panel.refreshOptions[i].refreshMilliHz == altRefresh) {
+            altVTotal = panel.refreshOptions[i].vTotal;
+            break;
+        }
+    }
+    if (!altVTotal) {
+        if (!phx::drr::vTotalForRefresh(panel.pixelClock, panel.hTotal, altRefresh, altVTotal) ||
+            !phx::drr::vTotalValid(altVTotal, panel.rasterH))
+            return;
+    }
+    const uint32_t primaryCount = set.count;
+    for (uint32_t i = 0; i < primaryCount; ++i) {
+        if (set.mode[i].id & kSecondaryRefreshIdFlag) continue;
+        set.mode[i].refreshMilliHz = panel.refreshMilliHz;
+        set.mode[i].vTotal = panel.vTotal;
+    }
+    for (uint32_t i = 0; i < primaryCount; ++i) {
+        if (set.mode[i].id & kSecondaryRefreshIdFlag) continue;
+        ModeEntry m = set.mode[i];
+        m.id = set.mode[i].id | kSecondaryRefreshIdFlag;
+        m.refreshMilliHz = altRefresh;
+        m.vTotal = altVTotal;
+        m.native = false;
+        m.preferred = false;
+        (void)addMode(set, limits, m);   // a refusal is counted in set.refused/lastRefusal
+    }
+}
+
+inline bool build(const PanelInfo &panel, const Limits &limits, bool hiResRequested,
+                  bool multiRefreshRequested, ModeSet &set) {
     set = ModeSet{};
     set.scalerAvailable = limits.scalerAvailable;
     if (!panel.rasterW || !panel.rasterH || !panel.rowBytes) {
@@ -337,6 +389,7 @@ inline bool build(const PanelInfo &panel, const Limits &limits, bool hiResReques
     }
     if (!hiResRequested) {
         set.current = set.startup = 0;
+        if (multiRefreshRequested) addSecondaryRefreshModes(panel, limits, set);
         return true;
     }
     // Exact 2x: the panel raster is the backing, so the existing copy path presents it with no
@@ -352,6 +405,7 @@ inline bool build(const PanelInfo &panel, const Limits &limits, bool hiResReques
     exact.preferred = true;
     if (!addMode(set, limits, exact)) {
         set.current = set.startup = 0;
+        if (multiRefreshRequested) addSecondaryRefreshModes(panel, limits, set);
         return true;   // the native mode alone remains a usable set
     }
     set.mode[0].native = set.mode[0].preferred = false;
@@ -377,7 +431,12 @@ inline bool build(const PanelInfo &panel, const Limits &limits, bool hiResReques
         e.pitch = pitch;
         (void)addMode(set, limits, e);   // a refusal is counted in set.refused/lastRefusal
     }
+    if (multiRefreshRequested) addSecondaryRefreshModes(panel, limits, set);
     return true;
+}
+
+inline bool build(const PanelInfo &panel, const Limits &limits, bool hiResRequested, ModeSet &set) {
+    return build(panel, limits, hiResRequested, false, set);
 }
 
 // A detailed timing offered by macOS through validateDetailedTiming. This framebuffer never
@@ -438,10 +497,13 @@ inline bool validateTiming(const TimingDescriptor &t, const PanelInfo &panel, co
     }
     // The pipe scans the firmware timing and cannot be given a new one. With the OTG registers
     // decoded, the whole blanking/sync structure must match; without them, at least the totals
-    // measured from the frame counter must.
+    // measured from the frame counter must. With Item #81 DRR enabled the vertical total may
+    // alternatively be one of the panel's registered refresh options (60 Hz -> vTotal 3388),
+    // whose sync/blanking structure is identical and whose rate must match that option.
+    const bool hasPanelTotals = panel.detailedTiming || (panel.hTotal && panel.vTotal);
     if (panel.detailedTiming) {
         if (panel.hTotal < panel.rasterW || panel.vTotal < panel.rasterH ||
-            hTotal != panel.hTotal || vTotal != panel.vTotal ||
+            hTotal != panel.hTotal ||
             t.hSyncOffset != panel.hSyncOffset || t.hSyncWidth != panel.hSyncWidth ||
             t.vSyncOffset != panel.vSyncOffset || t.vSyncWidth != panel.vSyncWidth ||
             (t.hSyncConfig == kSyncPositivePolarity) != panel.hPositive ||
@@ -449,15 +511,31 @@ inline bool validateTiming(const TimingDescriptor &t, const PanelInfo &panel, co
             why = kTimingMismatch; return false;
         }
     } else if (panel.hTotal && panel.vTotal) {
-        if (hTotal != panel.hTotal || vTotal != panel.vTotal) { why = kTimingMismatch; return false; }
+        if (hTotal != panel.hTotal) { why = kTimingMismatch; return false; }
+    }
+    uint32_t allowedRefresh = panel.refreshMilliHz;
+    if (hasPanelTotals) {
+        bool totalFound = false;
+        if (vTotal == panel.vTotal) {
+            totalFound = true;
+            allowedRefresh = panel.refreshMilliHz;
+        }
+        for (uint32_t i = 0; i < panel.refreshOptionCount && i < kMaxRefreshOptions; ++i) {
+            const phx::drr::RefreshOption &option = panel.refreshOptions[i];
+            if (!option.vTotal || vTotal != option.vTotal) continue;
+            totalFound = true;
+            allowedRefresh = option.refreshMilliHz ? option.refreshMilliHz : panel.refreshMilliHz;
+            break;
+        }
+        if (!totalFound) { why = kTimingMismatch; return false; }
     }
     if (!t.pixelClock) { why = kClock; return false; }
     uint64_t milliHz = 0;
     if (!refreshFromClock(t, milliHz)) { why = kClock; return false; }
-    if (panel.refreshMilliHz) {
-        const uint64_t diff = milliHz > panel.refreshMilliHz ? milliHz - panel.refreshMilliHz
-                                                             : panel.refreshMilliHz - milliHz;
-        if (diff * 100ull > (uint64_t)panel.refreshMilliHz) { why = kRefreshMismatch; return false; }
+    if (allowedRefresh) {
+        const uint64_t diff = milliHz > allowedRefresh ? milliHz - allowedRefresh
+                                                       : allowedRefresh - milliHz;
+        if (diff * 100ull > (uint64_t)allowedRefresh) { why = kRefreshMismatch; return false; }
     }
     ModeEntry e{};
     e.id = 1;
