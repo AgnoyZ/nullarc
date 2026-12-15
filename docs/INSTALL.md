@@ -47,6 +47,8 @@ The Metal plugin, Mesa RADV, and VCN VideoToolbox plugin live under a root-owned
 | Display / IOAccelerator kext | `/Library/Extensions/PhxAccel.kext` (in AuxKC) |
 | CDHash allow-list codeless kext | `/Library/Extensions/NMTrustList.kext` (in AuxKC) |
 | Active v2 LaunchDaemons | `/Library/LaunchDaemons/local.phxv2startup.plist`, `local.nullarc.phx-{zerocopy,power-tune,vcn,m2-rearm}.plist` |
+| Upgrade/OTA guards (one-shot) | `/Library/LaunchDaemons/local.nullarc.{bootguard,lastgood}.plist`, `/Library/Application Support/NullArc/phx-{bootguard,lastgood}.sh` |
+| OTA self-heal hook (one-shot) | `/Library/LaunchDaemons/local.nullarc.ota-finish.plist`, `/Library/Application Support/NullArc/phx-ota-finish.sh` |
 | Runtime scripts & VCN firmware | `/Library/Application Support/Nullarc/{phx-zerocopy.sh,phx-power-tune.sh,phx-vcn.sh,phx-m2-rearm.sh,phx-vcnstage,vcn_4_0_2.bin}` |
 
 ### Critical Deployment Rules
@@ -103,9 +105,11 @@ Every runtime feature daemon checks an independent kill-switch file under `/User
 | `/Users/Shared/gpu/phxpm-off` | Disables GPU PM (`cg=1`, `mode=1`) and `PhxCPPC` tuning |
 | `/Users/Shared/gpu/phxvcn-off` | Disables VCN 4.0.2 firmware staging and VideoToolbox hardware path |
 | `/Users/Shared/gpu/phxvcn-arena-bar0` | Forces the VCN coherent arena back to the legacy 58 MiB BAR0 carve-out instead of the 128 MiB high-UMA slice |
+| `/Users/Shared/gpu/phx-off` | Emergency GPU-disable switch written by `phx-bootguard.sh` on a crash loop and by `ota-prepare --park`; removed by successful `ota-finish`/`ota-cancel` |
+| `/Users/Shared/gpu/phxboot-off` | Pre-OTA boot guard switch written alongside `phx-off` by `ota-prepare --park`; removed by successful `ota-finish`/`ota-cancel` |
 
-- **Boot-loop protection**: `phx-vcn.sh` uses `/var/db/phxvcn.pending`, and `phx-v2` startup tracks pending/fault states to fall back to the firmware framebuffer automatically if bring-up or WindowServer fails repeatedly.
-- **macOS minor OTA updates**: A macOS point update can wipe `/System/Library/CoreServices/CoreTypes.bundle/Contents/Library/PhxGPU`. Keep a verified copy of the `v0.4.0` archive (or restore `PhxGPU` and re-verify `NMTrustList.kext` CDHashes) after any macOS update.
+- **Boot-loop protection**: `phx-vcn.sh` uses `/var/db/phxvcn.pending`, and `phx-v2` startup tracks pending/fault states to fall back to the firmware framebuffer automatically if bring-up or WindowServer fails repeatedly.  `upgrade` also arms the one-shot `phx-bootguard.sh` + `phx-lastgood.sh` pair: bootguard waits for a stable 45 s WindowServer and healthy `debug.phx*` counters, writes `/private/var/db/nullarc-installer/boot-ok`, and on a crash loop arms `phx-off` plus `lastgood-trigger`; lastgood restores the verified pre-upgrade backup via `nullarc-ctl rollback`, records `lastgood-restored.json`, removes its own plist/script, and reboots once.  See [`SEAMLESS-UPGRADE-AND-OTA.md`](SEAMLESS-UPGRADE-AND-OTA.md) for options (`--no-guards`, `--no-lastgood`, `--sync-kext-policy`).  `upgrade` also preserves marked user settings in `nvrm610.conf`, existing `app-profiles.conf`, safe shader caches, and updates approved `KextPolicy` history rows for the new CDHashes in one reboot.
+- **macOS minor OTA updates**: A macOS point update can wipe `/System/Library/CoreServices/CoreTypes.bundle/Contents/Library/PhxGPU`. Before updating, run `sudo tools/nullarc-ctl.sh ota-prepare --efi-device disk0s1 [--park]`; it refreshes the verified `PhxGPU` snapshot, records macOS/EFI/boot-args/AuxKC state in `/private/var/db/nullarc-installer/ota-pending.json`, and installs the one-shot `local.nullarc.ota-finish` hook. After the update, `ota-finish` (automatic via the hook, or `sudo tools/nullarc-ctl.sh ota-finish [--dry-run] [--sync-boot-args-digest] [--auto-reboot]`) restores `PhxGPU`, regenerates `NMTrustList.kext`, rebuilds AuxKC preserving existing third-party kexts, checks/resyncs the sealed startup `boot_args_sha256`, and bounds retries to 3.  `ota-status` is read-only and `ota-cancel` disarms/undoes `--park`.  Keep a recovery copy of the `v0.4.0` archive and EFI as well.
 - **Emergency EFI fallback**: Boot from your backup USB EFI (with `PhxBringup.kext` and `NMTrust.kext` disabled) or run the rollback script generated during deployment.
 
 ## 5. Not Part of nullarc
