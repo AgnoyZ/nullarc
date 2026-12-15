@@ -37,6 +37,8 @@ TESTS = $(TEST_BIN_DIR)/test_rdna3_discovery_uma \
         $(TEST_BIN_DIR)/test_phx_dcn_home \
         $(TEST_BIN_DIR)/test_phx_dcn_handoff \
         $(TEST_BIN_DIR)/test_phx_10bit_sdr \
+        $(TEST_BIN_DIR)/test_phx_panel_size \
+        $(TEST_BIN_DIR)/test_phx_drr_refresh \
         $(TEST_BIN_DIR)/test_phx_zc_async \
         $(TEST_BIN_DIR)/test_phx_zc_async_tsan \
         $(TEST_BIN_DIR)/test_phx_dcn_cursor \
@@ -81,6 +83,23 @@ $(TEST_BIN_DIR)/test_phx_10bit_sdr: tests/test_phx_10bit_sdr.cpp \
         src/phxaccel/accel/nvrm-agdc-k5.h src/phxaccel/accel/phx_dcn_zerocopy.h \
         src/phxaccel/accel/phx_dcn_handoff.h | $(TEST_BIN_DIR)
 	$(CXX) $(CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all -Isrc -Isrc/amd $< -o $@
+
+$(TEST_BIN_DIR)/test_phx_panel_size: tests/test_phx_panel_size.cpp \
+        src/phxaccel/accel/phx_panel_size.h src/phxaccel/accel/phx_panel_timing.h | $(TEST_BIN_DIR)
+	$(CXX) $(CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all \
+	        -Isrc/phxaccel/accel $< -o $@
+
+$(TEST_BIN_DIR)/test_phx_drr_refresh: tests/test_phx_drr_refresh.cpp \
+        src/phxaccel/accel/phx_drr_refresh.h src/phxaccel/accel/phx_hidpi_modes.h | $(TEST_BIN_DIR)
+	$(CXX) $(CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all \
+	        -Isrc/phxaccel/accel $< -o $@
+
+.PHONY: test-display
+test-display: $(TEST_BIN_DIR)/test_phx_panel_size $(TEST_BIN_DIR)/test_phx_drr_refresh
+	./$(TEST_BIN_DIR)/test_phx_panel_size
+	./$(TEST_BIN_DIR)/test_phx_drr_refresh
+	python3 -B tests/test_display_override.py
+	python3 -B tests/test_phxfb_display_size_drr_wiring.py
 
 $(TEST_BIN_DIR)/test_phx_zc_async: tests/test_phx_zc_async.cpp src/phxaccel/accel/phx_zc_async.h src/phxaccel/nvrm_vram_abi.h | $(TEST_BIN_DIR)
 	$(CXX) $(CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all -Isrc $< -o $@
@@ -446,6 +465,8 @@ test: $(TESTS) build/phx_surface_accept
 	python3 -B tests/test_phx_home_snapshot.py
 	python3 -B tests/test_phx_surface_accept.py
 	python3 -B tests/test_phxfb_sysctl_registration.py
+	python3 -B tests/test_display_override.py
+	python3 -B tests/test_phxfb_display_size_drr_wiring.py
 	python3 -B tests/test_build34_vcn_uma_power_trial.py
 	python3 -B tests/test_phx_frameflow.py
 	python3 -B tests/test_a2_preflight_parse.py
