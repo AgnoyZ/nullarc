@@ -8,7 +8,7 @@ INPUTS = {
     # anchors below are unchanged (the VCNVT selector block strip was deliberately re-anchored).
     # Item #74's one-line DeviceRemoved fault classification in nvmtlFinishExecution left every
     # anchor below untouched, so only that file's digest moved (PR #32 follow-up).
-    "NVMTLDevice.m": "fe7e488fcdad5bcf0ff249ac448a8821836c91bd089104484286e958b8ffb916",
+    "NVMTLDevice.m": "468d606cd15ba715644dd6fcc85582119e3d2d1879c9871b7111027bfe1dce74",
     "NVMTLObjects.m": "a2ca1689243d27408a06b946ae12afb0053fc83d5a64b70c99a20537e98bc614",
     "NVMTLEventSync.m": "631fc56ec5fd2e82d7c5864a631d0f351258adf26b41457ec7361728a8dad761",
     "nvmtl_vk.c": "20c3e20c6236ac4b286771188f0584c0b9ff01bdce7fc182ed0b833568b3f936",

@@ -57,6 +57,18 @@ static inline int nvmtl_surface_keep_over_cap(uint64_t count, uint64_t bytes)
 }
 
 /*
+ * A cache hit is use: clear any grace countdown and refresh LRU recency.
+ * WindowServer drops its transient local IOSurfaceRef between frames while the
+ * backing keeps serving the cache, so the sweep must not age an actively hit
+ * backing toward eviction just because another surface inserted in between.
+ */
+static inline void nvmtl_surface_keep_touch(uint64_t now_ns, uint64_t *stamp_ns, uint64_t *used_ns)
+{
+    if (stamp_ns) *stamp_ns = 0;
+    if (used_ns) *used_ns = now_ns;
+}
+
+/*
  * Decide one existing backing's fate.
  *   externally_retained: the IOSurface has a reference besides the backing's own CFRetain
  *                        (CFGetRetainCount > 1); the application still owns it, so pin it and
