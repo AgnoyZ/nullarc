@@ -415,6 +415,10 @@ $(NATIVE_KERNEL_SPV_DIR)/vecadd_u32.spv: $(NATIVE_KERNELS)/vecadd_u32.comp | $(N
 $(NATIVE_KERNEL_SPV_DIR)/wave32_reduce_u32.spv: $(NATIVE_KERNELS)/wave32_reduce_u32.comp | $(NATIVE_KERNEL_SPV_DIR)
 	glslc --target-env=vulkan1.2 -fshader-stage=comp $< -o $@
 
+# The C-initializer form glslc emits, which embed_spv_header.py wraps in a header.
+$(NATIVE_KERNEL_SPV_DIR)/vecadd_u32.spv.c: $(NATIVE_KERNEL_SPV_DIR)/vecadd_u32.spv
+	glslc --target-env=vulkan1.2 -fshader-stage=comp -mfmt=c $(NATIVE_KERNELS)/vecadd_u32.comp -o $@
+
 # Regenerate the extracted headers from the live compiler. This is the one target that touches the ICD, and it still
 # submits no GPU work (no queue, no BO, no vkQueueSubmit). Run it only when a kernel source or the compiler changes.
 .PHONY: radv-isa-extract
@@ -427,6 +431,10 @@ radv-isa-extract: $(RADV_ISA_EXTRACT) $(NATIVE_KERNEL_SPV_DIR)/vecadd_u32.spv \
 	    --stats $(NATIVE_KERNEL_SPV_DIR)/vecadd_u32.stats.json \
 	    --emit-header src/nmplugin/nvmtl_gfx1103_vecadd_u32.h --symbol nvmtl_gfx1103_vecadd_u32 \
 	    --note "vecadd_u32: C[tid] = A[tid] + B[tid] for tid < count. USER_DATA_0:1 = A, 2:3 = B, 4:5 = C, 6 = count."
+	@# The RADV benchmark runs the same SPIR-V, so keep its embedded copy in step with the kernel source.
+	python3 -I tools/embed_spv_header.py --spv $(NATIVE_KERNEL_SPV_DIR)/vecadd_u32.spv \
+	    --out src/nmplugin/nvmtl_gfx1103_vecadd_spv.h --symbol nvmtl_gfx1103_vecadd_spv \
+	    --kernel tools/native_compute_kernels/vecadd_u32.comp
 	RADV_PERFTEST=cswave32 $(RADV_ISA_EXTRACT) --spv $(NATIVE_KERNEL_SPV_DIR)/wave32_reduce_u32.spv \
 	    --cache-out $(NATIVE_KERNEL_SPV_DIR)/wave32_reduce_u32.cache \
 	    --stats-out $(NATIVE_KERNEL_SPV_DIR)/wave32_reduce_u32.stats.json
@@ -440,6 +448,18 @@ radv-isa-extract: $(RADV_ISA_EXTRACT) $(NATIVE_KERNEL_SPV_DIR)/vecadd_u32.spv \
 native-compute-probe-dry-run-stage1c: $(NATIVE_PROBE)
 	$(NATIVE_PROBE) --mode vecadd --dry-run
 	$(NATIVE_PROBE) --mode reduce --dry-run
+
+# The RADV side of the Native-vs-RADV comparison. It runs the SAME vecadd_u32 SPIR-V the native path's ISA came
+# from, through the same Mesa RADV build, and reports submit-to-fence latency over the same 4096-element workload.
+# This one DOES submit GPU work: build it here, but only run it under owner approval, alongside the native probe.
+RADV_BENCH = build/tools/native_compute_radv_bench
+$(RADV_BENCH): tools/native_compute_radv_bench.cpp src/nmplugin/nvmtl_gfx1103_vecadd_spv.h Makefile
+	@mkdir -p $(dir $@)
+	$(CXX) -std=c++17 -O2 -Wall -Wextra -Werror -Isrc/nmplugin -I$(VULKAN_HEADERS) $< -o $@
+
+.PHONY: native-compute-radv-bench-build
+native-compute-radv-bench-build: $(RADV_BENCH)
+	@echo "built $(RADV_BENCH); run it only with owner approval (it submits GPU work)"
 
 # radv-darwin BO handle returned twice (mesa-patches-build34/0009): the shim's bos[] table
 # against a fake kext with PhxBringup's exact lowest-free-slot scan and a park hook inside

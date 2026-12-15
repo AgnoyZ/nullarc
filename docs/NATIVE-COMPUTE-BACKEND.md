@@ -1,14 +1,14 @@
-# Native Compute Backend — Stage 0 routing, Stage 1 PM4 foundation, Stage 1C Wave32 extraction
+# Native Compute Backend — Stage 0 routing, Stage 1 PM4 foundation, Stage 1C Wave32 compute
 
-Status: **Stage 1B verified live on the 780M (2026-12-15); Stage 1C complete
-offline, not yet run on hardware.** The 80-dword proven dispatch executed on the
-Radeon 780M, produced a bit-exact 256/256-dword constant-fill readback, and
-retired 50 consecutive submissions with **zero** fault counters moving and
-WindowServer unchanged (§3B). Stage 1C extracts verified gfx1103 Wave32 ISA and
-`COMPUTE_PGM_RSRC1/2/3` from the project's own live RADV/ACO compiler and encodes
-a general multi-buffer dispatch (§5); its IB has been verified offline only. No
-kext, bundle, AuxKC or `NMTrustList.kext` is touched by any of this, and
-`kKextBuild` stays at **36**.
+Status: **Stage 1B and Stage 1C both verified live on the 780M (2026-12-15).**
+The 80-dword proven dispatch executed on the Radeon 780M, produced a bit-exact
+256/256-dword constant-fill readback, and retired 50 consecutive submissions
+with **zero** fault counters moving and WindowServer unchanged (§3B). Stage 1C
+extracts verified gfx1103 Wave32 ISA and `COMPUTE_PGM_RSRC1/2/3` from the
+project's own live RADV/ACO compiler, encodes a general multi-buffer dispatch,
+and ran both kernels bit-exactly on the 780M with zero fault counters moving
+(§5.7). No kext, bundle, AuxKC or `NMTrustList.kext`
+is touched by any of this, and `kKextBuild` stays at **36**.
 
 > **Stage 1B hang — resolved offline, then verified live.** The first Stage 1B
 > live probe hung the 780M (`debug.phx_hang_kills 0 -> 2`, WindowServer watchdog
@@ -542,11 +542,11 @@ claimed by this run.
 
 ## 5. Stage 1C — gfx1103 Wave32 ISA extraction and the multi-buffer dispatch
 
-Status: **offline complete, not yet run on hardware.** The ISA and the
-hardware configuration for both kernels were extracted from the project's own
-live RADV/ACO compiler, the PM4 encoder that drives them is written, and every
-byte is verified offline. No custom shader IB has been submitted to
-`PhxBringup`. The live run is a separate, explicitly approved step.
+Status: **verified live on the 780M (2026-12-15), under explicit owner
+approval.** Both kernels ran on the Radeon 780M through the native PM4 path and
+produced bit-exact results with zero fault counters moving (§5.7). The ISA and
+the hardware configuration were extracted from the project's own live RADV/ACO
+compiler and every byte was verified offline first (§5.1–§5.6).
 
 ### 5.1 Why the ISA is extracted rather than assembled
 
@@ -693,12 +693,105 @@ the reduce kernel's RSRC/LDS values.
 
 ### 5.6 What Stage 1C does *not* do
 
-- **No live submission.** Nothing in this stage has executed on the 780M. The
-  probe's `--mode vecadd` / `--mode reduce` paths currently stop at `--dry-run`;
-  a live path and the RADV side-by-side benchmark are the next, separately
-  approved step.
 - **No in-IB fence.** Like the proven clear, the Stage 1C IB ends without a
   `RELEASE_MEM`; the queue's own fence retires the submission.
 - **No change to `kKextBuild`** (stays 36), to `PhxBringup`, or to any kext.
 - **No driver path.** `NVMTLDriver` does not call the Stage 1C encoder; it is a
-  standalone tool path.
+  standalone tool path, so no application can reach it.
+
+---
+
+### 5.7 Stage 1C live 780M evidence (2026-12-15)
+
+#### 5.7.1 Conditions
+
+- Radeon 780M (`gfx1103`), `PhxBringup` v2 build 36, ABI 1.12, VMID 8.
+- The probe ran as **euid 501, unprivileged**, with no sudo.
+- No kext, bundle, AuxKC, EFI, `NMTrustList.kext` or `NVMTLDriver.bundle` change.
+  `kKextBuild` stayed 36 throughout.
+- Five fault counters sampled before the run and after **every** submission;
+  any movement aborts the run with exit 9 and nothing is retried.
+- WindowServer PID sampled at the same points.
+
+#### 5.7.2 Offline gates re-run first
+
+Both dispatches passed the CP packet-walk gate before any submit:
+
+| mode | IB | packets | `DISPATCH_DIRECT` | initiator |
+| --- | --- | --- | --- | --- |
+| `vecadd` | 89 dwords (356 B) | 25 | dword 82 | `0x8001` |
+| `reduce` | 83 dwords (332 B) | 23 | dword 76 | `0x8001` |
+
+The preamble of each was asserted equal to the 36 hardware-proven dwords.
+
+#### 5.7.3 Results
+
+| run | workload | result | faults | WindowServer |
+| --- | --- | --- | --- | --- |
+| `--mode vecadd --iters 1` | 4096 elements | **4096/4096 bit-exact** | 0 | unchanged (204) |
+| `--mode reduce --iters 1` | 4096 elements → 64 workgroups | **64/64 sums bit-exact** | 0 | unchanged (204) |
+| `--mode vecadd --iters 50` | 4096 elements | 4096/4096 bit-exact, 50/50 retired | 0 | unchanged (204) |
+| `--mode reduce --iters 50` | 4096 elements → 64 workgroups | 64/64 sums bit-exact, 50/50 retired | 0 | unchanged (204) |
+| `--mode clear --iters 5` (Stage 1B regression) | 64 records × 16 B | 256/256 dwords bit-exact | 0 | unchanged (204) |
+
+The vecadd kernel computes `C[i] = A[i] + B[i]` with `A[i] = i` and
+`B[i] = i * 3`, so every element is checked against `4i`. The reduction reads
+`src` (staged at A) and sums each 64-element workgroup, so workgroup `g` is
+checked against `4096g + 2016`; the first observed value, `0x000007E0` = 2016,
+is exactly `sum(0..63)`.
+
+#### 5.7.4 Native PM4 vs RADV Vulkan latency
+
+The RADV side runs the **same** `vecadd_u32` kernel — the same GLSL, the same
+SPIR-V (`src/nmplugin/nvmtl_gfx1103_vecadd_spv.h`), the same 4096-element
+workload, the same 64×64 dispatch — through the same Mesa RADV build
+(`RADV_PERFTEST=cswave32`), differing only in who built the command
+stream: a hand-built PM4 IB on the compute ring versus a Vulkan command buffer.
+
+Each figure is submit-to-fence over 50 submissions, measured with
+`mach_absolute_time`, on an idle desktop. Eight interleaved rounds (native and
+RADV alternating, so a thermal or load drift hits both):
+
+| round | Native PM4 median | RADV median |
+| --- | --- | --- |
+| 1 | 0.123 ms | 0.108 ms |
+| 2 | 0.123 ms | 0.107 ms |
+| 3 | 0.105 ms | 0.104 ms |
+| 4 | 0.114 ms | 0.116 ms |
+| 5 | 0.123 ms | 0.127 ms |
+| 6 | 0.111 ms | 0.116 ms |
+| 7 | 0.123 ms | 0.128 ms |
+| 8 | 0.118 ms | 0.105 ms |
+| **median of medians** | **0.120 ms** | **0.112 ms** |
+
+The reduction, native only: **median 0.123 ms**, min 0.092 ms, max 0.141 ms
+over 50 submissions.
+
+Read plainly: **the two paths are within about 7 % of each other and their
+distributions overlap** — RADV was faster in four rounds, native in four. The
+earlier three-round sample suggested a 15–25 % native deficit; eight rounds show
+that was sampling noise, and the table above is the corrected record.
+
+That is the expected shape. Both paths execute the same kernel on the same
+ring, so they pay the same GPU time; the measured interval is dominated by
+per-submit userspace and kernel bookkeeping, which for a workload this small is
+noise-competitive. The native path rebuilds and submits one IB per iteration and
+waits on its own sequence; RADV submits a pre-recorded command buffer through
+its winsys. Neither difference is large enough to separate them at 4096
+elements.
+
+This stage's claim is correctness and ownership of the command stream, not a
+performance win. The numbers are recorded so a later optimisation has a
+baseline, and so a future regression is visible.
+
+#### 5.7.5 Post-run state
+
+All five fault counters read **0** after every run and after the whole session:
+
+```
+debug.phx_pm_errors=0  debug.phx_hang_kills=0  debug.phx_soft_resets=0
+debug.phx_uma_vram_faults=0  debug.phxfb_zc_faults=0
+```
+
+WindowServer PID 204 before and after. `PhxBringup` still build 36, still
+`kKextBuild` 36.
