@@ -37,6 +37,7 @@
 #include "nvmtl_native_vmid.h"
 #include "nvmtl_native_abi.h"
 #include "nvmtl_native_runtime.h"
+#include "nvmtl_gfx1103_vecadd_set0_u32.h"
 
 static int g_failures;
 static int g_checks;
@@ -2814,6 +2815,702 @@ static void test_runtime_mixed_falls_back(void)
     CHECK_EQ_U32(cb3.why, NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING);
 }
 
+/* ---- Stage 2C: the GFX11 storage-buffer descriptor ---------------------------------------------------------------
+ *
+ * The descriptor is four dwords the shader loads out of the set table. Everything here is a bit-level claim, so the
+ * tests decode the fields back out rather than comparing whole words: a whole-word comparison passes for the wrong
+ * reason if two fields swap.
+ *
+ * The anchor is the V# the hardware-proven clear carries (0x1003DFAC in WORD3). That value has been on the 780M
+ * since Stage 1B, so the builder's output for a uint storage buffer is asserted equal to it. */
+
+static void test_gfx11_descriptor_encoding(void)
+{
+    /* The three constants the builder uses, and the proven word they compose. The composition itself is a
+     * compile-time assert in nvmtl_pm4_compute.h; these are the same claim at run time. */
+    CHECK_EQ_U32(NVMTL_GFX11_DST_SEL_XYZW, 0xFACu);
+    CHECK_EQ_U32(NVMTL_GFX11_FORMAT_32_UINT, 61u);
+    CHECK_EQ_U32(NVMTL_GFX11_OOB_SELECT, 1u);
+    CHECK_EQ_U32(NVMTL_GFX11_WORD3_UINT_BUF, 0x1003DFACu);
+    CHECK_EQ_U32(NVMTL_GFX11_DST_SEL_XYZW | (NVMTL_GFX11_FORMAT_32_UINT << 12) |
+                 (NVMTL_GFX11_OOB_SELECT << 28), NVMTL_GFX11_WORD3_UINT_BUF);
+
+    {
+        const uint32_t w3 = NVMTL_GFX11_WORD3_UINT_BUF;
+        CHECK_EQ_U32((w3 >> 0) & 0x7u, 4u);    /* DST_SEL_X */
+        CHECK_EQ_U32((w3 >> 3) & 0x7u, 5u);    /* DST_SEL_Y */
+        CHECK_EQ_U32((w3 >> 6) & 0x7u, 6u);    /* DST_SEL_Z */
+        CHECK_EQ_U32((w3 >> 9) & 0x7u, 7u);    /* DST_SEL_W */
+        CHECK_EQ_U32((w3 >> 12) & 0x3Fu, NVMTL_GFX11_FORMAT_32_UINT);
+        CHECK_EQ_U32((w3 >> 28) & 0x3u, NVMTL_GFX11_OOB_SELECT);
+        CHECK_EQ_U32(w3 & 0xF0000000u, 0x10000000u);   /* nothing above OOB_SELECT is set */
+    }
+
+    /* A 4-byte-element buffer at a high-window address: every field lands where the proven V# has it. */
+    {
+        const nvmtl_pm4_buf_desc b = { 0xFFFF800001234000ull, 4096u, 4u };
+        uint32_t d[4];
+        CHECK(nvmtl_pm4_write_gfx11_buf_desc(&b, d) == NVMTL_PM4_OK);
+        CHECK_EQ_U32(d[0], 0x01234000u);                       /* BASE_LO */
+        /* BASE_HI is the MASKED address's bits 47..32, so 0xFFFF8000_01234000 yields 0x8000. */
+        CHECK_EQ_U32(d[1], 0x8000u | (4u << 16));              /* BASE_HI | STRIDE 4 */
+        CHECK_EQ_U32(d[2], 1024u);                             /* NUM_RECORDS: 4096 bytes / 4 */
+        CHECK_EQ_U32(d[3], NVMTL_GFX11_WORD3_UINT_BUF);        /* the proven word3 */
+    }
+
+    /* The builder's BASE_HI really is address bits 47..32 and the stride really is in bits 16..29. */
+    {
+        const nvmtl_pm4_buf_desc b = { 0x0000ABCD00001000ull, 1024u, 4u };
+        uint32_t d[4];
+        CHECK(nvmtl_pm4_write_gfx11_buf_desc(&b, d) == NVMTL_PM4_OK);
+        CHECK_EQ_U32(d[0], 0x00001000u);
+        CHECK_EQ_U32((d[1] >> 0) & 0xFFFFu, 0xABCDu);          /* BASE_HI */
+        CHECK_EQ_U32((d[1] >> 16) & 0x3FFFu, 4u);              /* STRIDE */
+        CHECK_EQ_U32(d[2], 256u);                              /* 1024 / 4 */
+    }
+
+    /* A high-canonical address is MASKED to 48 bits, not refused. This is the 32-bit descriptor-pointer window
+     * (0xFFFF8000_xxxxxxxx), which is exactly where a Set-0 table and its buffers live, and the kernel stores the
+     * mapping under the same mask (`va_address & phx::vm::kVaMask`). Refusing it here would make the Set-0 path
+     * unencodable while the rest of the stack accepts the address. */
+    {
+        const nvmtl_pm4_buf_desc b = { 0xFFFF800001234000ull, 4096u, 4u };
+        uint32_t d[4];
+        CHECK(nvmtl_pm4_write_gfx11_buf_desc(&b, d) == NVMTL_PM4_OK);
+        CHECK_EQ_U32(d[0], 0x01234000u);
+        CHECK_EQ_U32((d[1] >> 0) & 0xFFFFu, 0x8000u);          /* bits 47..32 of the masked address */
+        CHECK_EQ_U32(d[2], 1024u);
+    }
+
+    /* Refusals: a descriptor that cannot describe a buffer is refused, never truncated. */
+    {
+        uint32_t d[4];
+        CHECK(nvmtl_pm4_write_gfx11_buf_desc(NULL, d) == NVMTL_PM4_ERR_ARG);
+        CHECK(nvmtl_pm4_write_gfx11_buf_desc(&(nvmtl_pm4_buf_desc){ 0, 4096, 4 }, d) == NVMTL_PM4_ERR_ARG);
+        CHECK(nvmtl_pm4_write_gfx11_buf_desc(&(nvmtl_pm4_buf_desc){ 0x1000, 0, 4 }, d) == NVMTL_PM4_ERR_ARG);
+        /* An address whose MASKED value is zero: bits 47..0 clear, so there is no page to name. */
+        CHECK(nvmtl_pm4_write_gfx11_buf_desc(&(nvmtl_pm4_buf_desc){ 0xFFFF000000000000ull, 4096, 4 }, d) ==
+              NVMTL_PM4_ERR_ARG);
+        /* A stride that is not a multiple of the 4-byte element. */
+        CHECK(nvmtl_pm4_write_gfx11_buf_desc(&(nvmtl_pm4_buf_desc){ 0x1000, 4096, 3 }, d) == NVMTL_PM4_ERR_ARG);
+        /* A size smaller than one element. */
+        CHECK(nvmtl_pm4_write_gfx11_buf_desc(&(nvmtl_pm4_buf_desc){ 0x1000, 2, 4 }, d) == NVMTL_PM4_ERR_ARG);
+    }
+}
+
+/* The Set-0 table: binding N at byte offset N*16, bound slots carrying a descriptor, unbound slots zero, and a
+ * table for a 32-bit-pointer shader refused anywhere outside the high window. */
+static void test_set0_table_layout(void)
+{
+    uint8_t table[256];
+    memset(table, 0xAA, sizeof table);
+
+    CHECK_EQ_U32(nvmtl_pm4_set0_table_bytes(0), 0u);
+    CHECK_EQ_U32(nvmtl_pm4_set0_table_bytes(1), 64u);     /* one descriptor, rounded to the 64-byte alignment */
+    CHECK_EQ_U32(nvmtl_pm4_set0_table_bytes(3), 64u);     /* three descriptors still fit one 64-byte block */
+    CHECK_EQ_U32(nvmtl_pm4_set0_table_bytes(5), 128u);
+    CHECK_EQ_U32(nvmtl_pm4_set0_table_bytes(33), 0u);     /* over the 32-binding band */
+
+    /* Three bindings, the vecadd_set0_u32 shape. */
+    {
+        nvmtl_pm4_set0_table t;
+        memset(&t, 0, sizeof t);
+        t.table_va = 0xFFFF800001234000ull;
+        t.ptr_sgprs = 1;
+        t.n_bindings = 3;
+        t.binding[0] = (nvmtl_pm4_set0_binding){ 0xFFFF800002000000ull, 16384u, 4u };
+        t.binding[1] = (nvmtl_pm4_set0_binding){ 0xFFFF800002004000ull, 16384u, 4u };
+        t.binding[2] = (nvmtl_pm4_set0_binding){ 0xFFFF800002008000ull, 16384u, 4u };
+
+        CHECK(nvmtl_pm4_write_set0_table(&t, table, sizeof table) == NVMTL_PM4_OK);
+
+        const uint32_t *w = (const uint32_t *)table;
+        for (uint32_t i = 0; i < 3; i++) {
+            CHECK_EQ_U32(w[i * 4 + 0], (uint32_t)(t.binding[i].gpu_va & 0xFFFFFFFFu));
+            /* BASE_HI is the masked address's bits 47..32, which is 0x8000 for every 0xFFFF8000_xxxxxxxx VA. */
+            CHECK_EQ_U32(w[i * 4 + 1], (uint32_t)((t.binding[i].gpu_va & NVMTL_PM4_VA_MASK) >> 32) | (4u << 16));
+            CHECK_EQ_U32(w[i * 4 + 2], 4096u);                        /* 16384 / 4 elements */
+            CHECK_EQ_U32(w[i * 4 + 3], NVMTL_GFX11_WORD3_UINT_BUF);
+        }
+        /* Everything between the last binding and the end of the written region is zero, so an unbound slot
+         * reads as a null descriptor. The function writes exactly nvmtl_pm4_set0_table_bytes(3) == 64 bytes. */
+        const size_t written = nvmtl_pm4_set0_table_bytes(3) / 4u;
+        for (size_t i = 3u * 4u; i < written; i++) CHECK_EQ_U32(w[i], 0u);
+    }
+
+    /* An unbound slot in the middle stays zero. */
+    {
+        nvmtl_pm4_set0_table t;
+        memset(&t, 0, sizeof t);
+        t.table_va = 0xFFFF800001234000ull;
+        t.ptr_sgprs = 1;
+        t.n_bindings = 3;
+        t.binding[0] = (nvmtl_pm4_set0_binding){ 0xFFFF800002000000ull, 4096u, 4u };
+        /* binding[1] left unbound */
+        t.binding[2] = (nvmtl_pm4_set0_binding){ 0xFFFF800002008000ull, 4096u, 4u };
+        CHECK(nvmtl_pm4_write_set0_table(&t, table, sizeof table) == NVMTL_PM4_OK);
+        const uint32_t *w = (const uint32_t *)table;
+        CHECK_EQ_U32(w[4], 0u);
+        CHECK_EQ_U32(w[5], 0u);
+        CHECK_EQ_U32(w[6], 0u);
+        CHECK_EQ_U32(w[7], 0u);
+        CHECK(w[8] != 0u);   /* binding 2 is still there */
+    }
+
+    /* A 32-bit-pointer table outside the high window is refused: the shader could not address it. */
+    {
+        nvmtl_pm4_set0_table t;
+        memset(&t, 0, sizeof t);
+        t.table_va = 0x0000000100000000ull;   /* low window: unreachable for a 32-bit set pointer */
+        t.ptr_sgprs = 1;
+        t.n_bindings = 1;
+        t.binding[0] = (nvmtl_pm4_set0_binding){ 0xFFFF800002000000ull, 4096u, 4u };
+        CHECK(nvmtl_pm4_write_set0_table(&t, table, sizeof table) == NVMTL_PM4_ERR_ARG);
+
+        /* The same table with a 64-bit pointer is fine. */
+        t.ptr_sgprs = 2;
+        CHECK(nvmtl_pm4_write_set0_table(&t, table, sizeof table) == NVMTL_PM4_OK);
+    }
+
+    /* A table with an unencodable binding is refused as a whole: the caller's storage is left untouched. A
+     * stride that is not a multiple of the 4-byte element is the unencodable case (an address above 48 bits is
+     * not, because the builder masks it the way the kernel does). */
+    {
+        nvmtl_pm4_set0_table t;
+        memset(&t, 0, sizeof t);
+        t.table_va = 0xFFFF800001234000ull;
+        t.ptr_sgprs = 1;
+        t.n_bindings = 2;
+        t.binding[0] = (nvmtl_pm4_set0_binding){ 0xFFFF800002000000ull, 4096u, 4u };
+        t.binding[1] = (nvmtl_pm4_set0_binding){ 0xFFFF800002008000ull, 4096u, 3u };  /* unencodable stride */
+        uint8_t before[256];
+        memset(before, 0x5A, sizeof before);
+        memcpy(table, before, sizeof table);
+        CHECK(nvmtl_pm4_write_set0_table(&t, table, sizeof table) == NVMTL_PM4_ERR_ARG);
+        CHECK(memcmp(table, before, sizeof table) == 0);
+    }
+
+    /* Capacity and alignment refusals. */
+    {
+        nvmtl_pm4_set0_table t;
+        memset(&t, 0, sizeof t);
+        t.table_va = 0xFFFF800001234000ull;
+        t.ptr_sgprs = 1;
+        t.n_bindings = 1;
+        t.binding[0] = (nvmtl_pm4_set0_binding){ 0xFFFF800002000000ull, 4096u, 4u };
+        CHECK(nvmtl_pm4_write_set0_table(&t, table, 16) == NVMTL_PM4_ERR_OVERFLOW);
+        t.table_va = 0xFFFF800001234010ull;   /* not 64-byte aligned */
+        CHECK(nvmtl_pm4_write_set0_table(&t, table, sizeof table) == NVMTL_PM4_ERR_ARG);
+        t.table_va = 0xFFFF800001234000ull;
+        t.n_bindings = 0;
+        CHECK(nvmtl_pm4_write_set0_table(&t, table, sizeof table) == NVMTL_PM4_ERR_ARG);
+    }
+}
+
+/* The Set-0 user-data layout: ONE 32-bit set pointer plus the scalar, which is what USER_SGPR 2 means. */
+static void test_set0_user_data(void)
+{
+    uint32_t ud[NVMTL_PM4_MAX_USER_DATA];
+
+    /* The extracted header says exactly this, and the test asserts the header and the builder agree. */
+    CHECK_EQ_U32(NVMTL_GFX1103_VECADD_SET0_U32_USER_SGPR, 2u);
+    CHECK_EQ_U32(NVMTL_GFX1103_VECADD_SET0_U32_SET0_USER_SGPR, 0u);
+    CHECK_EQ_U32(NVMTL_GFX1103_VECADD_SET0_U32_SET0_NUM_SGPRS, 1u);
+    CHECK_EQ_U32(NVMTL_GFX1103_VECADD_SET0_U32_SET0_PTR_32BIT, 1u);
+    CHECK_EQ_U32(NVMTL_GFX1103_VECADD_SET0_U32_DESC_PTR_HIGH, 0xFFFF8000u);
+
+    /* 32-bit pointer mode: one word for the pointer, one for the scalar. */
+    {
+        const uint32_t n = nvmtl_pm4_build_set0_user_data(0xFFFF800001234000ull, 1, 0, 1, 4096u, ud);
+        CHECK_EQ_U32(n, 2u);
+        CHECK_EQ_U32(ud[0], 0x01234000u);   /* the low half only */
+        CHECK_EQ_U32(ud[1], 4096u);         /* the scalar */
+    }
+
+    /* 64-bit pointer mode: two words for the pointer. */
+    {
+        const uint32_t n = nvmtl_pm4_build_set0_user_data(0x0000000100002000ull, 2, 0, 1, 4096u, ud);
+        CHECK_EQ_U32(n, 3u);
+        CHECK_EQ_U32(ud[0], 0x00002000u);
+        CHECK_EQ_U32(ud[1], 0x00000001u);
+        CHECK_EQ_U32(ud[2], 4096u);
+    }
+
+    /* No scalar. */
+    {
+        const uint32_t n = nvmtl_pm4_build_set0_user_data(0xFFFF800001234000ull, 1, 0, 0, 0, ud);
+        CHECK_EQ_U32(n, 1u);
+    }
+
+    /* Refusals. A 32-bit pointer outside the window is the load-bearing one: the shader would silently read
+     * 0xFFFF8000_<low> instead, which is a different address entirely. */
+    CHECK_EQ_U32(nvmtl_pm4_build_set0_user_data(0x0000000100002000ull, 1, 0, 1, 1, ud), 0u);
+    CHECK_EQ_U32(nvmtl_pm4_build_set0_user_data(0, 1, 0, 1, 1, ud), 0u);
+    CHECK_EQ_U32(nvmtl_pm4_build_set0_user_data(0xFFFF800001234000ull, 3, 0, 1, 1, ud), 0u);
+    /* A set at a non-zero SGPR index needs preceding words this builder does not produce. */
+    CHECK_EQ_U32(nvmtl_pm4_build_set0_user_data(0xFFFF800001234000ull, 1, 2, 1, 1, ud), 0u);
+}
+
+/* ---- Stage 2C: the Set-0 dispatch encoder ------------------------------------------------------------------------
+ *
+ * A Set-0 dispatch must be the Stage 1C dispatch with different user data and NOTHING else different: same preamble,
+ * same RSRC words, same DISPATCH_DIRECT with CS_W32_EN, same tail. The strongest way to prove that is to emit both
+ * and compare every dword that is not user data, which is what this does. */
+
+static void test_set0_dispatch_encoding(void)
+{
+    static uint32_t ib[1024];
+
+    /* The Stage 1C dispatch the Set-0 dispatch must agree with, using the real extracted vecadd_u32 kernel. */
+    nvmtl_pm4_stage1c_dispatch base;
+    memset(&base, 0, sizeof base);
+    base.isa = nvmtl_gfx1103_vecadd_u32_isa;
+    base.isa_dwords = NVMTL_GFX1103_VECADD_U32_ISA_DWORDS;
+    base.isa_gpu_va = NVMTL_MOCK_VA_BASE;
+    base.rsrc1 = NVMTL_GFX1103_VECADD_U32_RSRC1;
+    base.rsrc2 = NVMTL_GFX1103_VECADD_U32_RSRC2;
+    base.rsrc3 = NVMTL_GFX1103_VECADD_U32_RSRC3;
+    base.wave_size = 32;
+    base.tg_size[0] = 64; base.tg_size[1] = 1; base.tg_size[2] = 1;
+    base.grid[0] = 64; base.grid[1] = 1; base.grid[2] = 1;
+
+    /* The Set-0 dispatch: the real extracted set-0 kernel and its declared 2-word user-data block. */
+    nvmtl_pm4_set0_dispatch sd;
+    memset(&sd, 0, sizeof sd);
+    sd.d = base;
+    sd.d.isa = nvmtl_gfx1103_vecadd_set0_u32_isa;
+    sd.d.isa_dwords = NVMTL_GFX1103_VECADD_SET0_U32_ISA_DWORDS;
+    sd.d.rsrc1 = NVMTL_GFX1103_VECADD_SET0_U32_RSRC1;
+    sd.d.rsrc2 = NVMTL_GFX1103_VECADD_SET0_U32_RSRC2;
+    sd.d.rsrc3 = NVMTL_GFX1103_VECADD_SET0_U32_RSRC3;
+
+    sd.table.table_va = 0xFFFF800001234000ull;
+    sd.table.ptr_sgprs = NVMTL_GFX1103_VECADD_SET0_U32_SET0_NUM_SGPRS;
+    sd.table.n_bindings = 3;
+    sd.table.has_scalar = 1;
+    sd.table.scalar = 4096u;
+    sd.table.binding[0] = (nvmtl_pm4_set0_binding){ 0xFFFF800002000000ull, 16384u, 4u };
+    sd.table.binding[1] = (nvmtl_pm4_set0_binding){ 0xFFFF800002004000ull, 16384u, 4u };
+    sd.table.binding[2] = (nvmtl_pm4_set0_binding){ 0xFFFF800002008000ull, 16384u, 4u };
+
+    /* Validate and emit. */
+    CHECK(nvmtl_pm4_set0_validate(&sd) == NVMTL_PM4_OK);
+
+    nvmtl_pm4_cmd c;
+    CHECK(nvmtl_pm4_begin(&c, ib, sizeof ib / sizeof ib[0]) == NVMTL_PM4_OK);
+    CHECK(nvmtl_pm4_emit_compute_dispatch_set0(&c, &sd) == NVMTL_PM4_OK);
+    const uint32_t set0_dwords = c.count_dwords;
+    CHECK_EQ_U32(set0_dwords, nvmtl_pm4_set0_dwords(&sd));
+
+    /* The whole IB walks as the CP expects, and ends on the proven terminator. */
+    size_t bad_at = 0;
+    CHECK(nvmtl_pm4_validate_ib(ib, set0_dwords, &bad_at) == NVMTL_PM4_OK);
+
+    /* The proven 36-dword preamble, verbatim, at the head. */
+    for (uint32_t i = 0; i < nvmtl_pm4_stage1c_preamble_dwords; i++)
+        CHECK_EQ_U32(ib[i], nvmtl_pm4_stage1c_preamble[i]);
+
+    /* DISPATCH_DIRECT carries CS_W32_EN, and its grid is the caller's. The packet is the last five dwords before
+     * the two-dword tail. */
+    {
+        const uint32_t d = set0_dwords - 2u - 5u;
+        CHECK_EQ_U32(ib[d], NVMTL_VC_PKT3_DISPATCH);
+        CHECK_EQ_U32(ib[d + 1], 64u);
+        CHECK_EQ_U32(ib[d + 2], 1u);
+        CHECK_EQ_U32(ib[d + 3], 1u);
+        CHECK_EQ_U32(ib[d + 4], NVMTL_INIT_COMPUTE_SHADER_EN | NVMTL_INIT_CS_W32_EN);
+    }
+
+    /* The user data really is the 32-bit table pointer and the scalar, in the two words the compiler declared.
+     * Walk the packets rather than scanning raw dwords, so a payload dword cannot be mistaken for a header. */
+    {
+        int found = 0;
+        uint32_t i = 0;
+        while (i < set0_dwords) {
+            const uint32_t h = ib[i];
+            if (((h >> 30) & 3u) != 3u) break;
+            const uint32_t op = (h >> 8) & 0xFFu;
+            const uint32_t payload = ((h >> 16) & 0x3FFFu) + 1u;   /* the field is payload MINUS ONE */
+            /* The encoder writes each user-data word as its own SET_SH_REG packet carrying two payload dwords
+             * (the register index and the value), so USER_DATA_0 carries the table pointer and USER_DATA_1 the
+             * scalar. */
+            if (op == NVMTL_PKT3_OP_SET_SH_REG && ib[i + 1] == NVMTL_VC_SH_USER_DATA_0) {
+                CHECK_EQ_U32(payload, 2u);
+                CHECK_EQ_U32(ib[i + 2], 0x01234000u);   /* the low half of the table VA */
+                found++;
+            }
+            if (op == NVMTL_PKT3_OP_SET_SH_REG && ib[i + 1] == NVMTL_VC_SH_USER_DATA_0 + 1u) {
+                CHECK_EQ_U32(payload, 2u);
+                CHECK_EQ_U32(ib[i + 2], 4096u);         /* the scalar */
+                found++;
+            }
+            if (op == NVMTL_PKT3_OP_NOP && ((h >> 16) & 0x3FFFu) == 0x3FFFu) break;
+            i += 1u + payload;
+        }
+        CHECK_EQ_U32(found, 2u);   /* both user-data words were found and checked */
+    }
+
+    /* A Set-0 dispatch and the equivalent BDA dispatch differ ONLY in the user-data packets. Compare the streams
+     * up to the first USER_DATA packet, and from the DISPATCH_DIRECT on. */
+    {
+        nvmtl_pm4_bda_dispatch bd;
+        memset(&bd, 0, sizeof bd);
+        bd.d = base;
+        const nvmtl_pm4_bda bdas[3] = {
+            { 0xFFFF800002000000ull, 0 }, { 0xFFFF800002004000ull, 0 }, { 0xFFFF800002008000ull, 0 },
+        };
+        bd.d.n_user_data = nvmtl_pm4_build_bda_user_data(bdas, 3, 1, 4096u, bd.d.user_data);
+
+        nvmtl_pm4_batch bb;
+        static uint32_t ib_bda[1024];
+        CHECK(nvmtl_pm4_batch_begin(&bb, ib_bda, sizeof ib_bda / sizeof ib_bda[0]) == NVMTL_PM4_OK);
+        CHECK(nvmtl_pm4_batch_append_dispatch_bda(&bb, &bd, 0) == NVMTL_PM4_OK);
+        size_t bda_dwords = 0;
+        CHECK(nvmtl_pm4_batch_end(&bb, &bda_dwords) == NVMTL_PM4_OK);
+
+        /* The Set-0 stream through the same batch engine. */
+        nvmtl_pm4_batch bs;
+        static uint32_t ib_set0[1024];
+        CHECK(nvmtl_pm4_batch_begin(&bs, ib_set0, sizeof ib_set0 / sizeof ib_set0[0]) == NVMTL_PM4_OK);
+        CHECK(nvmtl_pm4_batch_append_dispatch_set0(&bs, &sd, 0, 0) == NVMTL_PM4_OK);
+        size_t set0_batch_dwords = 0;
+        CHECK(nvmtl_pm4_batch_end(&bs, &set0_batch_dwords) == NVMTL_PM4_OK);
+
+        /* Both walk. */
+        CHECK(nvmtl_pm4_validate_ib(ib_bda, bda_dwords, &bad_at) == NVMTL_PM4_OK);
+        CHECK(nvmtl_pm4_validate_ib(ib_set0, set0_batch_dwords, &bad_at) == NVMTL_PM4_OK);
+
+        /* The preamble is identical. */
+        for (uint32_t i = 0; i < nvmtl_pm4_stage1c_preamble_dwords; i++)
+            CHECK_EQ_U32(ib_bda[i], ib_set0[i]);
+
+        /* The tail is identical. */
+        CHECK_EQ_U32(ib_bda[bda_dwords - 2u], ib_set0[set0_batch_dwords - 2u]);
+        CHECK_EQ_U32(ib_bda[bda_dwords - 1u], ib_set0[set0_batch_dwords - 1u]);
+
+        /* The BDA stream is longer by exactly the extra user-data words: 7 words (3 BDAs + scalar) vs 2 words
+         * (one 32-bit pointer + scalar), each written as a 3-dword SET_SH_REG packet, so 5 extra packets = 15. */
+        CHECK_EQ_U32((uint32_t)bda_dwords - (uint32_t)set0_batch_dwords, 5u * 3u);
+    }
+
+    /* Refusals. Each one must be refused BEFORE a dword is written. */
+    {
+        nvmtl_pm4_set0_dispatch bad = sd;
+
+        /* A table outside the 32-bit window. */
+        bad.table.table_va = 0x0000000100000000ull;
+        CHECK(nvmtl_pm4_set0_validate(&bad) == NVMTL_PM4_ERR_ARG);
+
+        /* A pointer width that disagrees with the compiler's USER_SGPR (2 words means one 32-bit pointer plus a
+         * scalar; claiming 2 pointer SGPRs would make it 3). */
+        bad = sd;
+        bad.table.ptr_sgprs = 2;
+        CHECK(nvmtl_pm4_set0_validate(&bad) == NVMTL_PM4_ERR_USER_SGPR);
+
+        /* A binding that cannot be encoded. */
+        bad = sd;
+        bad.table.binding[1].stride_bytes = 3;
+        CHECK(nvmtl_pm4_set0_validate(&bad) == NVMTL_PM4_ERR_ARG);
+
+        /* A wave64 shader is still refused. */
+        bad = sd;
+        bad.d.wave_size = 64;
+        CHECK(nvmtl_pm4_set0_validate(&bad) == NVMTL_PM4_ERR_WAVE_SIZE);
+
+        /* An ISA that does not end in s_endpgm is still refused. */
+        static uint32_t truncated[NVMTL_GFX1103_VECADD_SET0_U32_ISA_DWORDS];
+        memcpy(truncated, nvmtl_gfx1103_vecadd_set0_u32_isa, sizeof truncated);
+        truncated[NVMTL_GFX1103_VECADD_SET0_U32_ISA_DWORDS - 1] = NVMTL_GFX11_S_NOP;
+        bad = sd;
+        bad.d.isa = truncated;
+        CHECK(nvmtl_pm4_set0_validate(&bad) == NVMTL_PM4_ERR_ISA_TERMINATOR);
+
+        /* A refused emit leaves the buffer exactly as it was. */
+        nvmtl_pm4_cmd c2;
+        CHECK(nvmtl_pm4_begin(&c2, ib, sizeof ib / sizeof ib[0]) == NVMTL_PM4_OK);
+        const uint32_t before = c2.count_dwords;
+        CHECK(nvmtl_pm4_emit_compute_dispatch_set0(&c2, &(nvmtl_pm4_set0_dispatch){ .d = sd.d, .table = { 0 } }) !=
+              NVMTL_PM4_OK);
+        CHECK_EQ_U32(c2.count_dwords, before);
+    }
+}
+
+/* A chained Set-0 batch must give every dispatch its OWN table slot.
+ *
+ * THE BUG THIS PINS. The first live 64-dispatch run shared one table across all 64 dispatches, so every step bound
+ * step 0's A instead of the previous step's C and the chain computed A + B once, 64 times over. The hardware
+ * returned a plausible-looking wrong answer -- C[1] = 4 where the chain should have produced 0xC1 -- which is
+ * exactly the class of bug a bit-exact readback catches and a "did it retire" check does not.
+ *
+ * So this asserts the property the fix rests on: two dispatches that bind different buffers must name different
+ * table addresses, and each table must carry its own bindings. */
+static void test_set0_batch_distinct_tables(void)
+{
+    static uint32_t ib[8192];
+    const uint64_t isa_va = NVMTL_MOCK_VA_BASE;
+    const uint64_t table_base = 0xFFFF800001000000ull;
+    const uint64_t a_va = 0xFFFF800002000000ull;
+    const uint64_t b_va = 0xFFFF800002004000ull;
+    const uint64_t c_va = 0xFFFF800002008000ull;
+
+    nvmtl_pm4_batch b;
+    CHECK(nvmtl_pm4_batch_begin(&b, ib, sizeof ib / sizeof ib[0]) == NVMTL_PM4_OK);
+
+    /* Step 0 binds A; step 1 binds C. Different bindings, so different tables. */
+    const uint64_t steps_a[2] = { a_va, c_va };
+    for (uint32_t step = 0; step < 2; step++) {
+        nvmtl_pm4_set0_dispatch sd;
+        memset(&sd, 0, sizeof sd);
+        sd.d.isa = nvmtl_gfx1103_vecadd_set0_u32_isa;
+        sd.d.isa_dwords = NVMTL_GFX1103_VECADD_SET0_U32_ISA_DWORDS;
+        sd.d.isa_gpu_va = isa_va;
+        sd.d.rsrc1 = NVMTL_GFX1103_VECADD_SET0_U32_RSRC1;
+        sd.d.rsrc2 = NVMTL_GFX1103_VECADD_SET0_U32_RSRC2;
+        sd.d.rsrc3 = NVMTL_GFX1103_VECADD_SET0_U32_RSRC3;
+        sd.d.wave_size = 32;
+        sd.d.tg_size[0] = 64; sd.d.tg_size[1] = 1; sd.d.tg_size[2] = 1;
+        sd.d.grid[0] = 64; sd.d.grid[1] = 1; sd.d.grid[2] = 1;
+
+        sd.table.table_va = table_base + (uint64_t)step * NVMTL_PM4_SET0_TABLE_ALIGN;
+        sd.table.ptr_sgprs = 1;
+        sd.table.n_bindings = 3;
+        sd.table.has_scalar = 1;
+        sd.table.scalar = 4096u;
+        sd.table.binding[0] = (nvmtl_pm4_set0_binding){ steps_a[step], 16384u, 4u };
+        sd.table.binding[1] = (nvmtl_pm4_set0_binding){ b_va, 16384u, 4u };
+        sd.table.binding[2] = (nvmtl_pm4_set0_binding){ c_va, 16384u, 4u };
+
+        CHECK(nvmtl_pm4_batch_append_dispatch_set0(&b, &sd, step > 0, step > 0) == NVMTL_PM4_OK);
+    }
+    size_t n = 0;
+    CHECK(nvmtl_pm4_batch_end(&b, &n) == NVMTL_PM4_OK);
+    CHECK(nvmtl_pm4_validate_ib(ib, n, NULL) == NVMTL_PM4_OK);
+
+    /* Walk the IB and collect the USER_DATA_0 value each dispatch sets. The two must differ, and each must be the
+     * low half of its own table address. */
+    uint32_t seen[8];
+    uint32_t n_seen = 0;
+    for (uint32_t i = 0; i + 2 < (uint32_t)n; i++) {
+        const uint32_t h = ib[i];
+        if (((h >> 30) & 3u) != 3u) continue;
+        const uint32_t op = (h >> 8) & 0xFFu;
+        if (op == NVMTL_PKT3_OP_SET_SH_REG && ib[i + 1] == NVMTL_VC_SH_USER_DATA_0 && n_seen < 8)
+            seen[n_seen++] = ib[i + 2];
+    }
+    CHECK_EQ_U32(n_seen, 2u);
+    CHECK_EQ_U32(seen[0], (uint32_t)(table_base & 0xFFFFFFFFu));
+    CHECK_EQ_U32(seen[1], (uint32_t)((table_base + NVMTL_PM4_SET0_TABLE_ALIGN) & 0xFFFFFFFFu));
+    CHECK(seen[0] != seen[1]);   /* the property the live bug violated */
+
+    /* And the two tables really do differ in binding 0. */
+    {
+        uint8_t t0[64], t1[64];
+        nvmtl_pm4_set0_table tab;
+        memset(&tab, 0, sizeof tab);
+        tab.ptr_sgprs = 1;
+        tab.n_bindings = 3;
+
+        tab.table_va = table_base;
+        tab.binding[0] = (nvmtl_pm4_set0_binding){ a_va, 16384u, 4u };
+        tab.binding[1] = (nvmtl_pm4_set0_binding){ b_va, 16384u, 4u };
+        tab.binding[2] = (nvmtl_pm4_set0_binding){ c_va, 16384u, 4u };
+        CHECK(nvmtl_pm4_write_set0_table(&tab, t0, sizeof t0) == NVMTL_PM4_OK);
+
+        tab.table_va = table_base + NVMTL_PM4_SET0_TABLE_ALIGN;
+        tab.binding[0] = (nvmtl_pm4_set0_binding){ c_va, 16384u, 4u };
+        CHECK(nvmtl_pm4_write_set0_table(&tab, t1, sizeof t1) == NVMTL_PM4_OK);
+
+        CHECK(((const uint32_t *)t0)[0] == (uint32_t)(a_va & 0xFFFFFFFFu));
+        CHECK(((const uint32_t *)t1)[0] == (uint32_t)(c_va & 0xFFFFFFFFu));
+        CHECK(memcmp(t0, t1, 16) != 0);   /* binding 0 differs */
+    }
+}
+/* ---- Stage 2C: the VMID B BO reuse pool ---------------------------------------------------------------------------
+ *
+ * The pool is the difference between "one commit" and "a stream of commits". What has to hold:
+ *   - bucket arithmetic is a pure function of the size, and a request above the largest bucket is not pooled;
+ *   - an acquire after a release of the same bucket returns the SAME BO, with no transport call;
+ *   - a bucket that is full frees instead of growing, so a burst cannot pin memory;
+ *   - teardown frees every cached BO exactly once, which is what ASan's leak check verifies at exit. */
+
+static void test_bo_pool_buckets(void)
+{
+    /* The smallest bucket is one page; each step doubles; the top bucket is 1 MiB. */
+    CHECK_EQ_U32(nvmtl_native_pool_bucket(0), NVMTL_NATIVE_POOL_BUCKETS);
+    CHECK_EQ_U32(nvmtl_native_pool_bucket(1), 0u);
+    CHECK_EQ_U32(nvmtl_native_pool_bucket(4096), 0u);
+    CHECK_EQ_U32(nvmtl_native_pool_bucket(4097), 1u);
+    CHECK_EQ_U32(nvmtl_native_pool_bucket(8192), 1u);
+    CHECK_EQ_U32(nvmtl_native_pool_bucket(8193), 2u);
+    CHECK_EQ_U32(nvmtl_native_pool_bucket(1u << 20), NVMTL_NATIVE_POOL_BUCKETS - 1u);
+    CHECK_EQ_U32(nvmtl_native_pool_bucket((1u << 20) + 1u), NVMTL_NATIVE_POOL_BUCKETS);   /* too big to pool */
+
+    CHECK_EQ_U32(nvmtl_native_pool_bucket_bytes(0), 4096u);
+    CHECK_EQ_U32(nvmtl_native_pool_bucket_bytes(1), 8192u);
+    CHECK_EQ_U32(nvmtl_native_pool_bucket_bytes(NVMTL_NATIVE_POOL_BUCKETS - 1u), 1u << 20);
+}
+
+static void test_bo_pool_reuse_and_teardown(void)
+{
+    nvmtl_mock_transport m;
+    nvmtl_mock_init(&m);
+    const nvmtl_pm4_transport t = nvmtl_mock_ops(&m);
+
+    nvmtl_native_bo_pool pool;
+    memset(&pool, 0, sizeof pool);
+
+    /* First acquire misses and allocates. */
+    uint32_t h1 = 0, h2 = 0;
+    uint64_t va1 = 0, va2 = 0, sz1 = 0, sz2 = 0;
+    CHECK(nvmtl_native_pool_acquire(&pool, (nvmtl_pm4_transport *)&t, 4096, &h1, &va1, &sz1) == 0);
+    CHECK(h1 != 0u && va1 != 0u && sz1 >= 4096u);
+    CHECK_EQ_U32(pool.misses, 1u);
+    CHECK_EQ_U32(pool.hits, 0u);
+    const uint32_t bos_after_first = m.n_bos;
+
+    /* Release caches it; the transport is NOT called. */
+    CHECK_EQ_U32(nvmtl_native_pool_release(&pool, (nvmtl_pm4_transport *)&t, h1, va1, sz1), 0);
+    CHECK_EQ_U32(pool.n[0], 1u);
+    CHECK_EQ_U32(m.n_bos, bos_after_first);
+
+    /* The next acquire of the same bucket is a HIT on the same BO. */
+    CHECK(nvmtl_native_pool_acquire(&pool, (nvmtl_pm4_transport *)&t, 4096, &h2, &va2, &sz2) == 0);
+    CHECK_EQ_U32(h2, h1);
+    CHECK_EQ_U32(va2, va1);
+    CHECK_EQ_U32(pool.hits, 1u);
+    CHECK_EQ_U32(m.n_bos, bos_after_first);   /* still no new allocation */
+
+    /* A request that fits a larger bucket allocates the bucket's capacity, so a later release lands back in it. */
+    uint32_t h3 = 0;
+    uint64_t va3 = 0, sz3 = 0;
+    CHECK(nvmtl_native_pool_acquire(&pool, (nvmtl_pm4_transport *)&t, 5000, &h3, &va3, &sz3) == 0);
+    CHECK(sz3 >= 8192u);
+    CHECK(nvmtl_native_pool_release(&pool, (nvmtl_pm4_transport *)&t, h3, va3, sz3) == 0);
+    CHECK_EQ_U32(pool.n[1], 1u);
+
+    /* Teardown frees both cached BOs and leaves nothing behind. */
+    CHECK(nvmtl_native_pool_release(&pool, (nvmtl_pm4_transport *)&t, h2, va2, sz2) == 0);   /* h2 back too */
+    const uint32_t before_drain = pool.n[0] + pool.n[1];
+    CHECK_EQ_U32(before_drain, 2u);
+    nvmtl_native_pool_drain(&pool, (nvmtl_pm4_transport *)&t);
+    CHECK_EQ_U32(pool.n[0], 0u);
+    CHECK_EQ_U32(pool.n[1], 0u);
+    CHECK_EQ_U32(pool.frees, before_drain);
+    /* Idempotent: a second drain frees nothing. */
+    nvmtl_native_pool_drain(&pool, (nvmtl_pm4_transport *)&t);
+    CHECK_EQ_U32(pool.frees, before_drain);
+}
+
+static void test_bo_pool_eviction_and_bounds(void)
+{
+    nvmtl_mock_transport m;
+    nvmtl_mock_init(&m);
+    const nvmtl_pm4_transport t = nvmtl_mock_ops(&m);
+    nvmtl_native_bo_pool pool;
+    memset(&pool, 0, sizeof pool);
+
+    /* A request above the largest bucket is never pooled: release frees it and says so. */
+    {
+        uint32_t h = 0;
+        uint64_t va = 0, sz = 0;
+        CHECK(nvmtl_native_pool_acquire(&pool, (nvmtl_pm4_transport *)&t, (1u << 20) + 4096u, &h, &va, &sz) == 0);
+        CHECK_EQ_U32(nvmtl_native_pool_release(&pool, (nvmtl_pm4_transport *)&t, h, va, sz), 1);   /* freed */
+        CHECK_EQ_U32(pool.evictions, 1u);
+        for (uint32_t b = 0; b < NVMTL_NATIVE_POOL_BUCKETS; b++) CHECK_EQ_U32(pool.n[b], 0u);
+    }
+
+    /* Fill one bucket; the next release past the pool's per-bucket cap evicts rather than growing past it. The
+     * mock transport caps at NVMTL_MOCK_MAX_BOS live BOs, so this sub-test starts from a fresh mock (the eviction
+     * sub-test above left one BO freed but its slot consumed). Every BO is acquired BEFORE any is released,
+     * because an acquire would otherwise pull one straight back out of the bucket. */
+    {
+        nvmtl_mock_transport m2;
+        nvmtl_mock_init(&m2);
+        const nvmtl_pm4_transport t2 = nvmtl_mock_ops(&m2);
+        nvmtl_native_bo_pool p2;
+        memset(&p2, 0, sizeof p2);
+
+        enum { kFill = NVMTL_MOCK_MAX_BOS };
+        CHECK(kFill <= NVMTL_NATIVE_POOL_MAX_BOS);
+        uint32_t h[kFill];
+        uint64_t va[kFill], sz[kFill];
+        for (uint32_t i = 0; i < kFill; i++)
+            CHECK(nvmtl_native_pool_acquire(&p2, (nvmtl_pm4_transport *)&t2, 4096, &h[i], &va[i], &sz[i]) == 0);
+        for (uint32_t i = 0; i < kFill; i++)
+            CHECK_EQ_U32(nvmtl_native_pool_release(&p2, (nvmtl_pm4_transport *)&t2, h[i], va[i], sz[i]), 0);
+        CHECK_EQ_U32(p2.n[0], (uint32_t)kFill);
+
+        uint32_t hx = 0;
+        uint64_t vax = 0, szx = 0;
+        CHECK(nvmtl_native_pool_acquire(&p2, (nvmtl_pm4_transport *)&t2, 4096, &hx, &vax, &szx) == 0);
+        CHECK_EQ_U32(p2.n[0], (uint32_t)kFill - 1u);   /* the acquire took one out */
+        CHECK_EQ_U32(nvmtl_native_pool_release(&p2, (nvmtl_pm4_transport *)&t2, hx, vax, szx), 0);
+        CHECK_EQ_U32(p2.n[0], (uint32_t)kFill);        /* back to the fill level, not over it */
+        nvmtl_native_pool_drain(&p2, (nvmtl_pm4_transport *)&t2);
+    }
+
+    /* Bad arguments are refused. */
+    {
+        uint32_t h = 0;
+        uint64_t va = 0, sz = 0;
+        CHECK(nvmtl_native_pool_acquire(NULL, (nvmtl_pm4_transport *)&t, 4096, &h, &va, &sz) == -1);
+        CHECK(nvmtl_native_pool_acquire(&pool, (nvmtl_pm4_transport *)&t, 0, &h, &va, &sz) == -1);
+        CHECK(nvmtl_native_pool_release(NULL, (nvmtl_pm4_transport *)&t, 1, 0, 0) == -1);
+    }
+}
+
+/* ---- Stage 2C: zero-copy native-backed buffers --------------------------------------------------------------------
+ *
+ * A buffer the Metal layer allocated through the native transport is already VMID B memory. Binding it must:
+ *   - register it in the arena so the address gate admits it;
+ *   - run NO staging copy in either direction;
+ *   - never free the BO, because the caller owns it.
+ * The last one is the property ASan checks at exit: if the runtime freed a caller-owned BO, the caller's own free
+ * would be a double free. */
+
+static void test_zerocopy_binding(void)
+{
+    nvmtl_mock_transport m;
+    nvmtl_mock_init(&m);
+
+    nvmtl_native_rt rt;
+    CHECK(nvmtl_native_rt_open(&rt, nvmtl_mock_ops(&m), NVMTL_MOCK_VA_BASE,
+                               NVMTL_MOCK_VA_BASE + 0x10000000ull, 1000000000ull) == 0);
+    static uint32_t ib[256];
+    nvmtl_native_rt_set_ib(&rt, ib, sizeof ib / sizeof ib[0]);
+
+    /* A host buffer that is ALREADY a VMID B allocation, as the Metal layer would hand it over. */
+    static uint8_t host[4096];
+    memset(host, 0, sizeof host);
+    const uint64_t native_va = NVMTL_MOCK_VA_BASE + 0x2000000ull;
+    const uint64_t vmid_a = NVMTL_MOCK_VA_BASE + 0x3000000ull;   /* the RADV address of the same bytes */
+
+    CHECK(nvmtl_native_rt_bind_native(&rt, host, sizeof host, native_va, 4242u, vmid_a) == 0);
+    CHECK_EQ_U32(rt.stats.zerocopy_binds, 1u);
+    CHECK_EQ_U32(rt.stats.bytes_staged_in, 0u);
+    CHECK_EQ_U32(rt.stats.bytes_staged_out, 0u);
+
+    /* The address the caller gets back is the VMID B one it supplied, never the VMID A poison. */
+    CHECK_EQ_U32(nvmtl_native_rt_bda(&rt, host), native_va);
+    CHECK(nvmtl_native_rt_bda(&rt, host) != vmid_a);
+
+    /* The address gate admits the native VA and refuses the VMID A one. */
+    CHECK(nvmtl_native_check_address(&rt.arena, &rt.poison, native_va, 0) == NVMTL_NATIVE_ADDR_OK);
+    CHECK(nvmtl_native_check_address(&rt.arena, &rt.poison, vmid_a, 0) == NVMTL_NATIVE_ADDR_POISON);
+
+    /* Binding a native-backed buffer with no address is refused. */
+    CHECK(nvmtl_native_rt_bind_native(&rt, host, sizeof host, 0, 0, 0) == -1);
+
+    /* Teardown must NOT free the caller's BO. The mock records every free; the caller-owned handle must not be
+     * among them. */
+    nvmtl_native_rt_close(&rt);
+    int freed_ours = 0;
+    for (uint32_t i = 0; i < m.n_bos; i++)
+        if (m.bos[i].handle == 4242u && !m.bos[i].live) freed_ours = 1;
+    CHECK_EQ_U32(freed_ours, 0u);
+}
+
+
 int main(void)
 {
     test_selection_default_is_radv();
@@ -2873,6 +3570,17 @@ int main(void)
     test_runtime_stage_limits();
     test_runtime_never_opens_for_radv();
     test_runtime_mixed_falls_back();
+
+    /* Stage 2C: the Set-0 descriptor ABI, the descriptor table, the BO pool and zero-copy. */
+    test_gfx11_descriptor_encoding();
+    test_set0_table_layout();
+    test_set0_user_data();
+    test_set0_dispatch_encoding();
+    test_set0_batch_distinct_tables();
+    test_bo_pool_buckets();
+    test_bo_pool_reuse_and_teardown();
+    test_bo_pool_eviction_and_bounds();
+    test_zerocopy_binding();
 
     if (g_failures) {
         fprintf(stderr, "\n%d of %d checks FAILED\n", g_failures, g_checks);

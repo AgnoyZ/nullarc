@@ -394,6 +394,7 @@ NATIVE_PROBE = build/tools/native_compute_probe
 $(NATIVE_PROBE): tools/native_compute_probe.cpp src/nmplugin/nvmtl_pm4_phxn_transport.h \
         src/nmplugin/nvmtl_pm4_compute.h src/nmplugin/nvmtl_pm4_compute.c \
         src/nmplugin/nvmtl_gfx1103_vecadd_u32.h src/nmplugin/nvmtl_gfx1103_reduce_u32.h \
+        src/nmplugin/nvmtl_gfx1103_vecadd_set0_u32.h \
         src/phxbringup/PhxNativeABI.h Makefile
 	@mkdir -p $(dir $@)
 	$(CC) -std=c11 -O2 -Isrc/nmplugin -c src/nmplugin/nvmtl_pm4_compute.c -o build/tools/nvmtl_pm4_compute.o
@@ -483,6 +484,14 @@ native-compute-probe-dry-run-stage1c: $(NATIVE_PROBE)
 native-compute-probe-dry-run-batch: $(NATIVE_PROBE)
 	$(NATIVE_PROBE) --mode batch-vecadd --dry-run
 	$(NATIVE_PROBE) --mode batch-vecadd --batch 16 --dry-run
+
+# Stage 2C: encode the Set-0 descriptor-ABI dispatches and walk them with the CP's packet rules. Zero IOKit, zero
+# GPU, zero sysctl. The live Set-0 run needs explicit owner approval, exactly like Stage 1B/1C/2.
+.PHONY: native-compute-probe-dry-run-set0
+native-compute-probe-dry-run-set0: $(NATIVE_PROBE)
+	$(NATIVE_PROBE) --mode set0-vecadd --dry-run
+	$(NATIVE_PROBE) --mode set0-batch-vecadd --batch 64 --dry-run
+	$(NATIVE_PROBE) --mode set0-batch-vecadd --batch 16 --dry-run
 
 # The RADV side of the Native-vs-RADV comparison. It runs the SAME vecadd_u32 SPIR-V the native path's ISA came
 # from, through the same Mesa RADV build, and reports submit-to-fence latency over the same 4096-element workload.

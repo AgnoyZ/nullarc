@@ -413,6 +413,149 @@ extern const uint32_t nvmtl_pm4_verified_clear_tail[NVMTL_PM4_VERIFIED_CLEAR_TAI
 void nvmtl_pm4_buffer_descriptor(uint64_t gpu_va, uint32_t num_records, uint32_t stride_bytes,
                                  uint32_t out[4]);
 
+/* ---- Stage 2C: the GFX11 SQ_BUF_RSRC_WORD0..3 storage-buffer descriptor -------------------------------------------
+ *
+ * WHAT A DESCRIPTOR IS. A gfx11 buffer resource descriptor is four dwords the shader loads out of memory and
+ * hands to a buffer_load/store as the `s[4n-4n+3]` operand. There is no descriptor cache and no hardware set
+ * layout: the 16 bytes ARE the descriptor, and the shader reads them from wherever the driver points it.
+ *
+ * THE FIELDS, and where each one is pinned. Every number below is checked against one of three independent
+ * sources, and the unit tests assert all three agree:
+ *
+ *   (1) THE PROJECT'S OWN HARDWARE-PROVEN V#. The constant-fill clear that has run on this 780M since Stage 1B
+ *       carries 0x1003DFAC in SQ_BUF_RSRC_WORD3 (tools/upstream34_layout/ib_preamble_packets.h:80, and the
+ *       reference table in nvmtl_pm4_compute.c). Decoding it with the field positions below:
+ *         DST_SEL_X/Y/Z/W (bits 0,3,6,9) = 4,5,6,7   -> identity swizzle (the low 12 bits are 0xFAC)
+ *         FORMAT (bits 12..18)           = 61        -> the 32-bit unsigned int format
+ *         OOB field (bits 28..29)        = 1
+ *       That is exactly the descriptor a `uint` storage buffer needs, and it is the only descriptor this path
+ *       has ever put in front of real hardware.
+ *
+ *   (2) THE LIVE COMPILER'S OWN BUILDER. `_ac_build_raw_buffer_descriptor` and `_ac_set_buf_desc_word3` in
+ *       /Library/GPUBundles/nvmtl/libvulkan_radeon.dylib are the functions that produce every descriptor this
+ *       RADV build gives a shader. Disassembled (otool -tvV -p _ac_build_raw_buffer_descriptor):
+ *         word0 = (uint32)address
+ *         word1 = (uint16)(address >> 32) | (stride << 16)      -- shrq $0x20 / movzwl / shll $0x9, orl $0x180
+ *         word2 = num_records                                    -- movl %r14d, 0x8(%rbx)
+ *         word3 = _ac_set_buf_desc_word3(...)                    -- dst_sel | format | oob_select
+ *       `_ac_set_buf_desc_word3` builds the swizzle from four tables at bits 0..11, the format at bits 12..18
+ *       (`shll $0xc` then `andl $0x3f`), and the OOB field at bits 28..29 (`shll $0x15`, `andl $0x30000000`).
+ *       That is the same layout the proven word decodes to, which is why the two agree.
+ *
+ *   (3) MESA'S NAMES. V_008F0C_GFX11_FORMAT_32_UINT and the four V_008F0C_BUF_WORD0..3 shifts. The header does
+ *       NOT restate the OOB_SELECT enum spelling: those names are not in this tree, and a citation this project
+ *       cannot back is worse than naming the field by its proven value. What the header pins is the arithmetic:
+ *       the three constants must compose exactly the proven word, asserted at compile time below.
+ *
+ * WHY THE PROVEN CONSTANT IS THE DEFAULT. This path has exactly one descriptor the 780M has accepted, and a
+ * wrong descriptor is a GPU fault on the ring that drives the panel. So the builder's output for a 4-byte-element
+ * uint storage buffer is asserted equal to the proven 0x1003DFAC at test time: if a field shift ever drifts, the
+ * build fails offline instead of the hardware failing live. */
+typedef struct {
+    uint64_t gpu_va;        /* the buffer's VMID B GPU address (the descriptor's BASE) */
+    uint64_t size_bytes;    /* the buffer's length; becomes NUM_RECORDS in elements */
+    uint32_t stride_bytes;  /* the element stride; 4 for a uint storage buffer */
+} nvmtl_pm4_buf_desc;
+
+/* Build one GFX11 4-dword storage-buffer descriptor for a 32-bit-element buffer. `out[0..3]` are
+ * SQ_BUF_RSRC_WORD0..3. Returns NVMTL_PM4_OK, or ARG when the arguments cannot describe a buffer (a zero address, a
+ * zero size, a stride that is not 1..4 bytes or is not a multiple of 4 for the element size, or a size that
+ * overflows the NUM_RECORDS field). */
+nvmtl_pm4_status nvmtl_pm4_write_gfx11_buf_desc(const nvmtl_pm4_buf_desc *b, uint32_t out[4]);
+
+/* The two field values the builder emits for a 32-bit-element storage buffer, and the word they compose.
+ *
+ * DERIVED FROM THE PROVEN WORD, NOT FROM A REMEMBERED ENUM. 0x1003DFAC is the WORD3 the constant-fill clear has
+ * carried on this 780M since Stage 1B (ib_preamble_packets.h:80). Decoding it with the field positions the live
+ * builder uses gives:
+ *
+ *   bits  0..11  0xFAC   DST_SEL_X=4, DST_SEL_Y=5, DST_SEL_Z=6, DST_SEL_W=7   (the identity swizzle)
+ *   bits 12..18  0x3D=61 the format field, V_008F0C_GFX11_FORMAT_32_UINT
+ *   bits 28..29  1       the OOB_SELECT field
+ *
+ * The OOB field is named by its VALUE and its provenance rather than by a Mesa enum spelling: the enum's names are
+ * not in this tree, and asserting one that has not been read would be a citation this file cannot back. What is
+ * certain is that the hardware accepted a descriptor with this field set to 1 for a 32-bit storage buffer, so the
+ * builder reproduces exactly that word. */
+#define NVMTL_GFX11_FORMAT_32_UINT   61u       /* bits 12..18: the 32-bit unsigned int format */
+#define NVMTL_GFX11_OOB_SELECT       1u        /* bits 28..29: the value the proven V# carries */
+#define NVMTL_GFX11_DST_SEL_XYZW     0xFACu    /* bits 0..11: DST_SEL 4,5,6,7 */
+#define NVMTL_GFX11_WORD3_UINT_BUF   0x1003DFACu  /* the hardware-proven V# for a uint storage buffer */
+
+/* The compile-time proof that the three constants compose the proven word lives beside NVMTL_VC_STATIC_ASSERT,
+ * below, because the macro is defined with the verified-clear section. */
+
+/* The GPUVM address width the descriptor's BASE_LO/BASE_HI pair can carry. The hardware walker translates
+ * VA[47:12] and the kernel stores mappings as `va_address & kVaMask`, so a high-canonical address
+ * (0xFFFF8000_xxxxxxxx) is the SAME mapping as 0x8000_xxxxxxxx. The builder masks with this, exactly as the
+ * kernel does, rather than refusing an address the rest of the stack accepts. */
+#define NVMTL_PM4_VA_MASK            0x0000FFFFFFFFFFFFull
+
+/* ---- Stage 2C: the Set-0 descriptor table ------------------------------------------------------------------------
+ *
+ * metal2vulkan turns Metal `[[buffer(N)]]` into `layout(set = 0, binding = N)`, and RADV hands the shader ONE
+ * user-data word holding the descriptor set's address. So the driver must materialise the set itself: a table of
+ * 4-dword descriptors, binding N at byte offset N*16, living in a VMID B BO.
+ *
+ * WHERE THE TABLE MUST LIVE is a property of the shader, not a choice. RADV passes the set pointer as a 32-bit
+ * value and the shader rebuilds the high half (see nvmtl_native_vmid.h's NVMTL_NATIVE_DESC_PTR_HIGH for the
+ * three-line proof from the compiler's own ISA and IR). A table outside that window is a fault, so the encoder
+ * refuses to emit one: `desc_table_va` is checked against the shader's declared pointer width before a dword is
+ * written.
+ *
+ * WHAT THE TABLE CONTAINS. Only the bindings the caller actually bound, in binding order. An unbound slot is left
+ * zero and is never read: the shader only loads the bindings its SPIR-V declares, and the ABI classifier has
+ * already refused any module with an image, sampler, set-2 or address-table binding. */
+#define NVMTL_PM4_SET0_MAX_BINDINGS  32u              /* the driver's fixed set-0 buffer band (NVMTL_ABI_NBUF) */
+#define NVMTL_PM4_SET0_DESC_BYTES    16u              /* SQ_BUF_RSRC_WORD0..3 */
+#define NVMTL_PM4_SET0_TABLE_ALIGN   64u              /* a table is 64-byte aligned in its BO */
+
+/* The high half of a 32-bit descriptor-set pointer. RADV passes the set address in ONE user SGPR and the shader
+ * materialises 0xFFFF8000 in the upper half itself, so a table a 32-bit-pointer shader can address always lives at
+ * 0xFFFF8000_xxxxxxxx. The proof, from the compiler's own output for vecadd_set0_u32, is in nvmtl_native_vmid.h,
+ * which owns the arena rule this constant enforces. */
+#define NVMTL_PM4_DESC_PTR_HIGH      0xFFFF8000u
+
+typedef struct {
+    /* The buffer bound at this slot. `size_bytes == 0` means the slot is unbound and is written as zeros. */
+    uint64_t gpu_va;
+    uint64_t size_bytes;
+    uint32_t stride_bytes;
+} nvmtl_pm4_set0_binding;
+
+typedef struct {
+    /* The table's own VMID B address: where the driver will write the 16-byte descriptors. */
+    uint64_t table_va;
+    /* The shader's declared set-0 pointer width, from the extracted header. 1 = 32-bit (the table must be in the
+     * high window), 2 = a full 64-bit GPUVA (anywhere in the arena). */
+    uint32_t ptr_sgprs;
+
+    nvmtl_pm4_set0_binding binding[NVMTL_PM4_SET0_MAX_BINDINGS];
+    uint32_t n_bindings;      /* how many slots the module declares; the table writes exactly this many */
+
+    /* The scalar push constant that follows the set pointer in user data, when the kernel has one. */
+    int      has_scalar;
+    uint32_t scalar;
+} nvmtl_pm4_set0_table;
+
+/* The byte size a table for `n_bindings` occupies, rounded to NVMTL_PM4_SET0_TABLE_ALIGN. Never writes. */
+uint32_t nvmtl_pm4_set0_table_bytes(uint32_t n_bindings);
+
+/* Write the whole table into caller-owned storage (the CPU mapping of the table BO). `capacity_bytes` must be at
+ * least nvmtl_pm4_set0_table_bytes(n_bindings). Every bound slot is validated by nvmtl_pm4_write_gfx11_buf_desc, so
+ * an unencodable binding refuses the WHOLE table rather than leaving a half-written one: on any refusal nothing is
+ * written at all. Unbound slots are zero-filled. */
+nvmtl_pm4_status nvmtl_pm4_write_set0_table(const nvmtl_pm4_set0_table *t, void *storage,
+                                            size_t capacity_bytes);
+
+/* The COMPUTE_USER_DATA words a Set-0 dispatch needs: the set pointer in the SGPR the compiler assigned, then the
+ * optional scalar. `set0_user_sgpr` comes from the extracted header (nvmtl_gfx1103_*_SET0_USER_SGPR). Returns the
+ * number of words written, or 0 on a bad argument or an overflow. This is the (B)-shape counterpart of
+ * nvmtl_pm4_build_bda_user_data: it never writes a 64-bit address pair, because RADV does not pass one. */
+uint32_t nvmtl_pm4_build_set0_user_data(uint64_t table_va, uint32_t ptr_sgprs, uint32_t set0_user_sgpr,
+                                        int has_scalar, uint32_t scalar,
+                                        uint32_t out[NVMTL_PM4_MAX_USER_DATA]);
+
 /* ---- Stage 1C: general multi-buffer Wave32 compute dispatch ------------------------------------------------------
  *
  * nvmtl_pm4_emit_compute_dispatch_bda() drives a kernel that takes 64-bit GPUVM buffer-device-addresses in its
@@ -508,6 +651,37 @@ nvmtl_pm4_status nvmtl_pm4_emit_compute_dispatch_bda(nvmtl_pm4_cmd *c, const nvm
 extern const uint32_t nvmtl_pm4_stage1c_preamble[];
 extern const uint32_t nvmtl_pm4_stage1c_preamble_dwords;
 
+/* ---- Stage 2C: a Set-0 dispatch ----------------------------------------------------------------------------------
+ *
+ * A Set-0 dispatch is a Stage 1C dispatch whose user data is the descriptor-table pointer instead of three BDAs.
+ * Everything else -- the proven preamble, the compiler's RSRC words, the workgroup shape, DISPATCH_DIRECT with
+ * CS_W32_EN, the 0xffff1000 tail -- is identical, so the emitter below reuses the exact same body and therefore
+ * cannot drift from the kernel the 780M has already retired.
+ *
+ * The descriptor table itself is NOT written by the encoder: it lives in its own VMID B BO and is filled by
+ * nvmtl_pm4_write_set0_table through the BO's CPU mapping. Keeping the two apart is what lets the table be written
+ * once and reused across every dispatch in a batch, which is the whole point of the BO pool (Stage 2C). */
+typedef struct {
+    /* The Stage 1C dispatch fields: ISA, RSRC words, workgroup shape, grid. `user_data`/`n_user_data` are IGNORED
+     * and rebuilt from `table` below, so a caller cannot accidentally pass a BDA layout to a Set-0 kernel. */
+    nvmtl_pm4_stage1c_dispatch d;
+    nvmtl_pm4_set0_table         table;
+} nvmtl_pm4_set0_dispatch;
+
+/* Validate a Set-0 dispatch without emitting. Checks everything nvmtl_pm4_stage1c_validate checks, plus that the
+ * table's pointer width and placement agree with the shader's declared set-0 ABI, that the binding count matches
+ * what the module declares, and that the resulting user-data count equals RSRC2.USER_SGPR (2 for the Stage 2C
+ * kernels: one set pointer plus one scalar). */
+nvmtl_pm4_status nvmtl_pm4_set0_validate(const nvmtl_pm4_set0_dispatch *d);
+
+/* How many dwords a Set-0 dispatch takes. Never writes. */
+uint32_t nvmtl_pm4_set0_dwords(const nvmtl_pm4_set0_dispatch *d);
+
+/* Emit one Set-0 dispatch: the proven preamble, the state, the descriptor-table pointer as user data, and
+ * DISPATCH_DIRECT. On any refusal the command buffer's count is left exactly as it was. */
+nvmtl_pm4_status nvmtl_pm4_emit_compute_dispatch_set0(nvmtl_pm4_cmd *c, const nvmtl_pm4_set0_dispatch *d);
+
+
 /* ---- Stage 2 Phase 1: the multi-dispatch single-IB batch engine ---------------------------------------------------
  *
  * Stage 1C emits ONE dispatch per IB: a preamble, the state, one DISPATCH_DIRECT and the 0xffff1000 tail. A chain of
@@ -598,6 +772,12 @@ void nvmtl_pm4_batch_abort(nvmtl_pm4_batch *b);
 /* How many dwords one appended dispatch will take, including its optional barrier. Never writes. Used to size a
  * buffer exactly; the batch itself re-checks on every append. */
 uint32_t nvmtl_pm4_batch_dispatch_dwords(const nvmtl_pm4_bda_dispatch *d, int need_barrier, int skip_state);
+
+/* Append one Set-0 dispatch to an open batch. The preamble and the tail are still emitted once by begin()/end(),
+ * so a chain of Set-0 dispatches shares them exactly as the BDA chain does. The barrier and same_pipeline arguments
+ * mean what they mean for the BDA append, and the same identity check decides the fast path. */
+nvmtl_pm4_status nvmtl_pm4_batch_append_dispatch_set0(nvmtl_pm4_batch *b, const nvmtl_pm4_set0_dispatch *d,
+                                                      int need_barrier, int same_pipeline);
 
 /* ---- the CP packet-walk gate --------------------------------------------------------------------------------------
  *

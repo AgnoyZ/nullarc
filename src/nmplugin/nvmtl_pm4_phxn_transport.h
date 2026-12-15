@@ -56,6 +56,18 @@ struct PhxnState {
         int      live = 0;
     } entries[16];
     uint32_t n_entries = 0;
+
+    /* Stage 2C: the placement window. A 32-bit descriptor-set pointer can only name 0xFFFF8000_xxxxxxxx, so a
+     * Set-0 table must be mapped in the kernel's high window (PHXN_SEL_QUERYINFO va_high_first..va_high_last).
+     * `high_next` is the next free address there; it stays 0 until phxn_set_high_window is called, and every
+     * allocation keeps using the low window until then, so the Stage 1B/1C/2 layout is byte-for-byte unchanged. */
+    uint64_t high_first = 0;
+    uint64_t high_last = 0;
+    uint64_t high_next = 0;
+
+    /* When set, the NEXT allocation is placed in the high window instead of the low one. The Set-0 probe raises
+     * it for the descriptor-table BO and the buffers its descriptors name, then lowers it. */
+    int      next_high = 0;
 };
 
 /* A thin wrapper over IOConnectCallMethod that checks the exact shape, the way the ABI header documents it. */
@@ -72,6 +84,23 @@ inline int phxn_call(io_connect_t c, uint32_t sel, const uint64_t *in, uint32_t 
     if (out_n && count != out_n) return 0;
     if (reply_bytes && size != reply_bytes) return 0;
     return 1;
+}
+
+/* Learn the kernel's high window from PHXN_SEL_QUERYINFO and prepare to place BOs there. Returns 1 when the window
+ * was reported and is usable, 0 otherwise (in which case a Set-0 run must fall back rather than guess). */
+inline int phxn_set_high_window(PhxnState *st)
+{
+    if (!st || !st->connection) return 0;
+    phxn_info info;
+    memset(&info, 0, sizeof info);
+    if (!phxn_call(st->connection, PHXN_SEL_QUERYINFO, nullptr, 0, nullptr, 0, nullptr, 0, &info, sizeof info))
+        return 0;
+    if (!info.va_high_first || info.va_high_last <= info.va_high_first) return 0;
+    st->high_first = info.va_high_first;
+    st->high_last = info.va_high_last;
+    /* Place the first high BO a little way in, page aligned, so a zero offset is never mistaken for "unset". */
+    st->high_next = (info.va_high_first + 0xFFFFull) & ~0xFFFFull;
+    return st->high_next <= st->high_last;
 }
 
 inline int phxn_open(PhxnState *st)
@@ -129,11 +158,27 @@ inline int phxn_bo_alloc(void *ctx, uint64_t size, uint32_t align, uint32_t doma
     memset(&info, 0, sizeof info);
     if (!phxn_call(st->connection, PHXN_SEL_QUERYINFO, nullptr, 0, nullptr, 0, nullptr, 0, &info, sizeof info))
         return 0;
-    uint64_t va = info.va_low_first;
-    if (!va || (va & 4095u)) return 0;
-    /* Place each allocation after the previous one, 64 KiB apart, inside the reported range. */
-    if (st->n_entries) va = st->entries[st->n_entries - 1].gpu_va + 0x10000ull;
-    if (va + bo[1] - 1 > info.va_low_last) return 0;
+    uint64_t va = 0;
+    if (st->next_high) {
+        /* Stage 2C: place this BO in the high window, which is the only place a 32-bit descriptor-set pointer can
+         * name. The address still comes from the kernel's reported range, never from a constant. */
+        if (!st->high_next) return 0;
+        va = st->high_next;
+        if (va + bo[1] - 1 > st->high_last) return 0;
+        st->high_next = (va + bo[1] + 0xFFFFull) & ~0xFFFFull;
+    } else {
+        va = info.va_low_first;
+        if (!va || (va & 4095u)) return 0;
+        /* Place each allocation after the previous one, 64 KiB apart, inside the reported range. A high-window BO
+         * does not advance this cursor, so a Set-0 table cannot collide with the Stage 1C/2 layout. */
+        uint64_t low_next = va;
+        for (uint32_t i = 0; i < st->n_entries; i++)
+            if (st->entries[i].live && st->entries[i].gpu_va < st->high_first &&
+                st->entries[i].gpu_va + 0x10000ull > low_next)
+                low_next = st->entries[i].gpu_va + 0x10000ull;
+        va = low_next;
+        if (va + bo[1] - 1 > info.va_low_last) return 0;
+    }
 
     mach_vm_address_t cpu = 0;
     mach_vm_size_t cpu_bytes = 0;
