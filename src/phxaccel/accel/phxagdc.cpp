@@ -73,7 +73,10 @@ static const char *capName(uint32_t type)
 }
 
 // The panel timing plus the mode PhxFB is showing. Read on every 0x921/0x711 query, so a mode
-// change is reflected in the very next reply with nothing cached here.
+// change is reflected in the very next reply with nothing cached here. Item #81: PhxAMDFB
+// republishes PhxFBRefreshMilliHz/PhxFBHTotal/PhxFBVTotal on every DRR mode switch (60 Hz uses
+// vTotal 3388 at the same 552.9216 MHz pixel clock), so the computed pclk/period follow the
+// active vertical total automatically.
 struct PanelMode {
     uint32_t t[NVK5_TIMING_WORDS];
     uint32_t rasterW = 2560, rasterH = 1600;    // PhxFBWidth/Height: the timing active area
