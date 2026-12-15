@@ -142,6 +142,7 @@ def collect_audit(root: str, runner: model.Runner) -> dict[str, Any]:
     efi_mount = model.rooted(root, "/Volumes/EFI")
     efi_kext = os.path.join(efi_mount, "EFI/OC/Kexts/PhxBringup.kext")
 
+    sip_info = model.sip_detail(runner)
     data: dict[str, Any] = {
         "tool": "nullarc-installer",
         "version": __version__,
@@ -150,7 +151,11 @@ def collect_audit(root: str, runner: model.Runner) -> dict[str, Any]:
             "system": platform.system(),
             "release": platform.release(),
             "product_version": platform.mac_ver()[0] or platform.release(),
-            "sip": model.sip_status(runner),
+            "sip": sip_info["status"],
+            "sip_relaxed": sip_info["relaxed"],
+            "sip_detail": sip_info,
+            "sip_flags": sip_info["flags"],
+            "sip_nvram_protections": sip_info["nvram_protections"],
         },
         "components": {},
         "auxkc": _auxkc_report(runner, auxkc),
@@ -341,7 +346,14 @@ def render_text(data: dict[str, Any]) -> str:
     plat = data["platform"]
     add("== platform")
     add("  system       : %s %s" % (plat["system"], plat["product_version"]))
-    add("  SIP          : %s" % plat["sip"])
+    add("  SIP          : %s%s" % (
+        plat["sip"], " (relaxed)" if plat.get("sip_relaxed") else ""))
+    detail = plat.get("sip_detail") or {}
+    if detail:
+        add("  SIP flags    : kext_signing=%s filesystem_protections=%s nvram_protections=%s" % (
+            detail.get("kext_signing", "unknown"),
+            detail.get("filesystem_protections", "unknown"),
+            detail.get("nvram_protections", "unknown")))
     add("  tool version : %s" % data["version"])
 
     add("== components")

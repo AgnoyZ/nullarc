@@ -45,7 +45,9 @@ sudo launchctl kickstart -k system/local.nullarc.phx-power-tune
 | `CPPC_BOOST` | `1` | #21 Core Performance Boost: `1` on, `0` off |
 | `CPPC_MIN` | `-2` | #21 lowest performance: `-2` each CPU's own lowest non-linear, `-1` keep |
 | `CPPC_MAX` | `-2` | #21 highest performance: `-2` each CPU's own (keeps the preferred cores) |
-| `CPPC_EPP` | `128` | #21 energy-performance preference: `0` performance … `255` power |
+| `CPPC_EPP` | `128` | #21 energy-performance preference: `0` performance … `255` power (values `< 96` are refused unless started with `--unsafe-epp`; `64` trips the throttler) |
+| `PHX_SDMA_UNHALT` | `0` | Stage 2 opt-in: `1` unhalts SDMA0 via `phxctl` with readback verification |
+| `PHX_GFXOFF` | `0` | Stage 2 opt-in: `1` arms `debug.phx_gfxoff` after all guards and a 60 s healthy settle |
 
 A value that is not a whole number, or is outside its range, is ignored with a warning and the
 default is used; it never reaches a sysctl.
@@ -53,7 +55,14 @@ default is used; it never reaches a sysctl.
 ## What keeps it safe
 
 - **Kill switch:** `sudo touch /Users/Shared/gpu/phxpm-off`. While the file exists every boot
-  skips the tuning, before anything is written.
+  skips the tuning, before anything is written. The opt-in GFXOFF/SDMA block additionally
+  refuses while `/Users/Shared/gpu/phxsdma-off` or `/Users/Shared/gpu/phxgfxoff-off` exists.
+- **GFXOFF/SDMA opt-in guards (default off):** both `PHX_SDMA_UNHALT` and `PHX_GFXOFF` default
+  to `0`. When enabled they require the v2 boot-state/pm-ready gate, all five Phx fault counters
+  at `0`, an absent `/var/db/phxgfxoff.pending` marker, and `CPPC_EPP >= 96`. The marker is
+  written before any SDMA0/GFXOFF write and cleared only after a 60 s healthy WindowServer +
+  zero-fault settle check; failure disables GFXOFF, restores SDMA0 registers and leaves the
+  marker as a boot-loop brake.
 - **Safe boot:** nothing is written when `kern.safeboot` is `1`.
 - **It waits** up to 180 s for `phxboot` to finish (no `/var/db/phxboot.pending`), WindowServer to
   be up and the sysctls of both kexts to answer. When the time is over it goes on with what is
@@ -89,7 +98,9 @@ Offline and macOS only (`plutil`): the daemon, installer and uninstaller run aga
 `sysctl`, `pgrep`, `id` and `launchctl`, with every system path redirected into a temporary tree.
 
 `PHX_TUNE_CONF`, `PHX_TUNE_OFF`, `PHX_TUNE_MARK`, `PHX_TUNE_LOG`, `PHX_TUNE_WAIT_MAX`,
-`PHX_TUNE_GUARD_S`, `PHX_TUNE_V2_GATE` and `PHX_TUNE_V2_PYTHON` override the paths and timings for
-that test; leave them unset otherwise. The v2 gate tests run the real `phx_v2_startup.py` with its
+`PHX_TUNE_GUARD_S`, `PHX_TUNE_V2_GATE`, `PHX_TUNE_V2_PYTHON`, `PHX_TUNE_PHXCTL`,
+`PHX_TUNE_SDMA_OFF`, `PHX_TUNE_GFXOFF_OFF`, `PHX_TUNE_GFXOFF_PENDING` and
+`PHX_TUNE_GFXOFF_SETTLE_S` override the paths and timings for that test; leave them unset
+otherwise. The v2 gate tests run the real `phx_v2_startup.py` with its
 `commands` config paths pointed at fakes, so the daemon behavior is proven through its real entry
 point, not only through the Python gate.

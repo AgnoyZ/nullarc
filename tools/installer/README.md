@@ -98,7 +98,7 @@ touching anything.
 `LEGACY_DAEMONS`: it is warned about in `audit`, never freshly installed from
 a stage, and removed by `uninstall`/migration. The kill switches are
 `phxpm-off`, `phxzc-off`, `phxzc-async-off`, `phxvcn-off`, `phxvcn-arena-bar0`,
-`phxhwcursor-off`.
+`phxhwcursor-off`, `phxsdma-off`, `phxgfxoff-off`.
 
 ## Backups
 

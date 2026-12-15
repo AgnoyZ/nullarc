@@ -103,8 +103,11 @@ Every runtime feature daemon checks an independent kill-switch file under `/User
 | `/Users/Shared/gpu/phxpm-off` | Disables GPU PM (`cg=1`, `mode=1`) and `PhxCPPC` tuning |
 | `/Users/Shared/gpu/phxvcn-off` | Disables VCN 4.0.2 firmware staging and VideoToolbox hardware path |
 | `/Users/Shared/gpu/phxvcn-arena-bar0` | Forces the VCN coherent arena back to the legacy 58 MiB BAR0 carve-out instead of the 128 MiB high-UMA slice |
+| `/Users/Shared/gpu/phxsdma-off` | Refuses the opt-in boot-time SDMA0 unhalt (`PHX_SDMA_UNHALT=1`) |
+| `/Users/Shared/gpu/phxgfxoff-off` | Refuses the opt-in boot-time GFXOFF gate (`PHX_GFXOFF=1`) |
 
-- **Boot-loop protection**: `phx-vcn.sh` uses `/var/db/phxvcn.pending`, and `phx-v2` startup tracks pending/fault states to fall back to the firmware framebuffer automatically if bring-up or WindowServer fails repeatedly.
+- **Boot-loop protection**: `phx-vcn.sh` uses `/var/db/phxvcn.pending`, `phx-power-tune.sh` writes `/var/db/phxgfxoff.pending` before any opt-in SDMA0/GFXOFF write and clears it only after a 60 s healthy settle, and `phx-v2` startup tracks pending/fault states to fall back to the firmware framebuffer automatically if bring-up or WindowServer fails repeatedly.
+- **Minimal-SIP trial and GFXOFF/SDMA0 soak runbook**: see [`docs/SIP-MINIMAL-AND-GFXOFF-SOAK.md`](SIP-MINIMAL-AND-GFXOFF-SOAK.md).
 - **macOS minor OTA updates**: A macOS point update can wipe `/System/Library/CoreServices/CoreTypes.bundle/Contents/Library/PhxGPU`. Keep a verified copy of the `v0.4.0` archive (or restore `PhxGPU` and re-verify `NMTrustList.kext` CDHashes) after any macOS update.
 - **Emergency EFI fallback**: Boot from your backup USB EFI (with `PhxBringup.kext` and `NMTrust.kext` disabled) or run the rollback script generated during deployment.
 
