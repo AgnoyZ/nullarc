@@ -16,9 +16,12 @@
  * This tool does submit GPU work: it is a live benchmark, run only after owner approval. It changes nothing on the
  * system - no kext, bundle, AuxKC, EFI, NMTrustList or WindowServer state - and it uses only the Vulkan API.
  *
- * Usage: native_compute_radv_bench [--iters N] [--elements N] [--verify-only]
+ * Usage: native_compute_radv_bench [--iters N] [--elements N] [--batch N] [--verify-only] [--no-submit]
  *   --iters N        latency iterations (default 50)
  *   --elements N     element count (default 4096)
+ *   --batch N        record N dispatches in ONE command buffer, each after a compute-to-compute memory barrier,
+ *                    and submit them in a single vkQueueSubmit (default 1). The apples-to-apples Phase 2 comparison
+ *                    for the native batch engine's single-IB path.
  *   --verify-only    one dispatch, verify the result, do not time anything
  *   --no-submit      create everything and stop before the first vkQueueSubmit
  *
@@ -88,22 +91,26 @@ int main(int argc, char **argv)
 {
     int iters = 50;
     uint32_t elements = 4096;
+    uint32_t batch = 1;
     int verify_only = 0;
     int no_submit = 0;
     const char *icd = kDefaultIcd;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--iters") && i + 1 < argc) iters = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--elements") && i + 1 < argc) elements = (uint32_t)strtoul(argv[++i], NULL, 0);
+        else if (!strcmp(argv[i], "--batch") && i + 1 < argc) batch = (uint32_t)strtoul(argv[++i], NULL, 0);
         else if (!strcmp(argv[i], "--verify-only")) verify_only = 1;
         else if (!strcmp(argv[i], "--no-submit")) no_submit = 1;
         else if (!strcmp(argv[i], "--icd") && i + 1 < argc) icd = argv[++i];
         else {
-            fprintf(stderr, "usage: %s [--iters N] [--elements N] [--verify-only] [--no-submit]\n", argv[0]);
+            fprintf(stderr, "usage: %s [--iters N] [--elements N] [--batch N] [--verify-only] [--no-submit]\n",
+                    argv[0]);
             return 2;
         }
     }
     if (iters < 1 || iters > 10000) { fprintf(stderr, "iters out of range\n"); return 2; }
     if (elements == 0 || elements > (1u << 22)) { fprintf(stderr, "elements out of range\n"); return 2; }
+    if (batch == 0 || batch > 256u) { fprintf(stderr, "--batch out of range (1..256)\n"); return 2; }
 
     /* The ICD is reached directly, but the driver still reads the ICD manifest path to find its own state, and
      * Mesa's RADV_PERFTEST must carry cswave32 so the kernel compiles Wave32 exactly as the native ISA was
@@ -310,13 +317,52 @@ int main(int argc, char **argv)
     VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
     ((PFN_vkBeginCommandBuffer)G("vkBeginCommandBuffer"))(cmd, &bi);
     ((PFN_vkCmdBindPipeline)G("vkCmdBindPipeline"))(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
-    PushConstants pc = { .A = bda[0], .B = bda[1], .C = bda[2], .count = elements, .pad = 0 };
-    ((PFN_vkCmdPushConstants)G("vkCmdPushConstants"))(cmd, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
-    ((PFN_vkCmdDispatch)G("vkCmdDispatch"))(cmd, (elements + 63u) / 64u, 1, 1);
+
+    /* --batch N: N dispatches in ONE command buffer, submitted in ONE vkQueueSubmit, which is the RADV-side
+     * apples-to-apples for the native batch engine's single-IB path.
+     *
+     * With N == 1 the shape is the Stage 1C benchmark: C = A + B.
+     *
+     * With N > 1 the dispatches form the SAME dependent chain the native --mode batch-vecadd builds: dispatch 0 is
+     * C = A + B, and every later dispatch is C = C + B, so after N steps C[i] == A[i] + N*B[i]. Each step after the
+     * first is separated by a compute-to-compute memory barrier (a full pipeline barrier with COMPUTE_SHADER stages
+     * and SHADER_WRITE|SHADER_READ access), so RADV emits the same kind of CS_PARTIAL_FLUSH + cache flush the native
+     * inter-dispatch sync does. That is what makes the two numbers comparable: same kernel, same chain, same
+     * visibility requirement, one submit. */
+    const uint32_t groups = (elements + 63u) / 64u;
+    const PFN_vkCmdDispatch dispatch = (PFN_vkCmdDispatch)G("vkCmdDispatch");
+    const PFN_vkCmdPushConstants push_constants = (PFN_vkCmdPushConstants)G("vkCmdPushConstants");
+    const PFN_vkCmdPipelineBarrier barrier = (PFN_vkCmdPipelineBarrier)G("vkCmdPipelineBarrier");
+
+    if (batch > 1 && !barrier) {
+        fprintf(stderr, "%s: vkCmdPipelineBarrier is unavailable, cannot record a %u-dispatch chain\n", argv[0], batch);
+        return 4;
+    }
+
+    for (uint32_t step = 0; step < batch; step++) {
+        if (step > 0) {
+            /* Compute writes -> compute reads. A full memory barrier, so the next dispatch's loads observe the
+             * previous dispatch's stores, exactly the visibility the native ACQUIRE_MEM provides. */
+            VkMemoryBarrier mb = {
+                .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+                .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+            };
+            barrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                    VK_DEPENDENCY_BY_REGION_BIT, 1, &mb, 0, NULL, 0, NULL);
+        }
+        /* Step 0: C = A + B. Step k > 0: C = C + B (A aliases C, so the kernel accumulates). */
+        const uint64_t a = (step == 0) ? bda[0] : bda[2];
+        PushConstants step_pc = { .A = a, .B = bda[1], .C = bda[2], .count = elements, .pad = 0 };
+        push_constants(cmd, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof step_pc, &step_pc);
+        dispatch(cmd, groups, 1, 1);
+    }
     if (((PFN_vkEndCommandBuffer)G("vkEndCommandBuffer"))(cmd) != VK_SUCCESS) {
         fprintf(stderr, "%s: vkEndCommandBuffer failed\n", argv[0]);
         return 4;
     }
+    if (batch > 1)
+        printf("command buffer: %u dispatches (dependent chain C += B) in one submit, %u groups each\n", batch, groups);
 
     if (no_submit) {
         printf("--no-submit: pipeline and command buffer ready, nothing submitted\n");
@@ -349,18 +395,20 @@ int main(int argc, char **argv)
     __sync_synchronize();
     uint32_t mismatches = 0, first_bad = 0;
     for (uint32_t i = 0; i < elements; i++) {
-        const uint32_t want = i * 4u;
+        /* batch == 1: C[i] = A[i] + B[i] = i + i*3 = i*4. batch > 1: C[i] = A[i] + batch*B[i] = i + batch*i*3. */
+        const uint32_t want = i + batch * (i * 3u);
         if (cpu[2][i] != want) { if (!mismatches) first_bad = i; mismatches++; }
     }
-    printf("readback: %u/%u elements match (C[i] == A[i] + B[i]), %u mismatches", elements - mismatches,
-           elements, mismatches);
+    printf("readback: %u/%u elements match (C[i] == A[i] + %u*B[i]), %u mismatches", elements - mismatches,
+           elements, batch, mismatches);
     if (mismatches) printf(" (first bad index %u: got 0x%08X, want 0x%08X)", first_bad, cpu[2][first_bad],
-                           first_bad * 4u);
+                           first_bad + batch * (first_bad * 3u));
     printf("\n");
     if (mismatches) return 8;
 
     if (verify_only) {
-        printf("RESULT: PASS - RADV ran the vecadd_u32 kernel bit-exactly on %u elements\n", elements);
+        printf("RESULT: PASS - RADV ran the vecadd_u32 kernel bit-exactly on %u elements, %u-dispatch chain\n",
+               elements, batch);
         return 0;
     }
 
@@ -386,9 +434,10 @@ int main(int argc, char **argv)
     /* The result must still be correct after the timing loop. */
     __sync_synchronize();
     uint32_t late = 0;
-    for (uint32_t i = 0; i < elements; i++) if (cpu[2][i] != i * 4u) late++;
+    for (uint32_t i = 0; i < elements; i++) if (cpu[2][i] != i + batch * (i * 3u)) late++;
     if (late) { fprintf(stderr, "%s: %u elements wrong after the timing loop\n", argv[0], late); return 8; }
 
-    printf("RESULT: PASS - %u elements bit-exact, %d submissions, median %.3f ms\n", elements, measured, median);
+    printf("RESULT: PASS - %u elements bit-exact, %u-dispatch chain, %d submissions, median %.3f ms\n", elements,
+           batch, measured, median);
     return 0;
 }

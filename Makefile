@@ -347,9 +347,12 @@ $(TEST_BIN_DIR)/test_nmplugin_app_profile: tests/test_nmplugin_app_profile.c \
 $(TEST_BIN_DIR)/test_native_compute_backend: tests/test_native_compute_backend.c \
         src/nmplugin/nvmtl_compute_backend.h src/nmplugin/nvmtl_pm4_compute.h \
         src/nmplugin/nvmtl_gfx1103_vecadd_u32.h src/nmplugin/nvmtl_gfx1103_reduce_u32.h \
-        src/nmplugin/nvmtl_pm4_compute.c src/nmplugin/nvmtl_wave_size.h Makefile | $(TEST_BIN_DIR)
+        src/nmplugin/nvmtl_pm4_compute.c src/nmplugin/nvmtl_wave_size.h \
+        src/nmplugin/nvmtl_radv_binary.h src/nmplugin/nvmtl_radv_binary.c \
+        src/nmplugin/nvmtl_native_compute.h src/nmplugin/nvmtl_native_compute.c Makefile | $(TEST_BIN_DIR)
 	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
-	    -fno-sanitize-recover=all -Isrc/nmplugin $< src/nmplugin/nvmtl_pm4_compute.c -o $@
+	    -fno-sanitize-recover=all -Isrc/nmplugin $< src/nmplugin/nvmtl_pm4_compute.c \
+	    src/nmplugin/nvmtl_radv_binary.c src/nmplugin/nvmtl_native_compute.c -o $@
 
 # Compile-only: the real transport adapter must type-check against src/uapi/r3n_user_client.h. It is never run by
 # any test; every test uses the in-memory mock. A UAPI mismatch is a build failure here, not a hardware surprise.
@@ -357,6 +360,26 @@ $(TEST_BIN_DIR)/test_native_compute_backend: tests/test_native_compute_backend.c
 check-native-compute-r3n:
 	$(CXX) -std=c++17 -Wall -Wextra -Werror $(INCLUDES) -Isrc/nmplugin -fsyntax-only \
 	    -x c++ tests/native_compute_r3n_typecheck.cpp
+
+# Compile-only: the Stage 2 native-compute translation units, with the same strictness the plugin build uses. No
+# link, no bundle, no install, no live swap: -fsyntax-only compiles every function and every type and produces no
+# object. This is how `make` proves nvmtl_pm4_compute.c, nvmtl_radv_binary.c and nvmtl_native_compute.c compile
+# cleanly as part of the driver, without touching /System or /Library.
+.PHONY: check-native-compute-compile
+check-native-compute-compile:
+	$(CC) -std=c11 -Wall -Wextra -Werror -Isrc/nmplugin -fsyntax-only src/nmplugin/nvmtl_pm4_compute.c
+	$(CC) -std=c11 -Wall -Wextra -Werror -Isrc/nmplugin -fsyntax-only src/nmplugin/nvmtl_radv_binary.c
+	$(CC) -std=c11 -Wall -Wextra -Werror -Isrc/nmplugin -fsyntax-only src/nmplugin/nvmtl_native_compute.c
+	@echo "check-native-compute-compile: OK (3 translation units, no warnings, no link, no install)"
+
+# Compile-only: the whole Metal plugin umbrella (NVMTLDevice.m #includes nvmtl_vk.c) with the Vulkan headers the
+# real build uses. -fsyntax-only, so this never writes NVMTLDriver.new and never runs codesign: it proves the Stage 2
+# wiring in nvmtl_vk.c compiles in the driver it belongs to, without a live bundle swap.
+.PHONY: check-nmplugin-compile
+check-nmplugin-compile:
+	$(CC) -arch x86_64 -fobjc-arc -O0 -Wall -Wextra -Wno-protocol -Wno-incomplete-implementation \
+	    -I$(VULKAN_HEADERS) -Isrc/nmplugin -fsyntax-only src/nmplugin/NVMTLDevice.m
+	@echo "check-nmplugin-compile: OK (NVMTLDevice.m + nvmtl_vk.c, syntax only, no bundle written)"
 
 # Stage 1B's standalone probe. It links the encoder and the live PhxBringup transport, so it can submit GPU work;
 # the ONLY target that runs it here is `native-compute-probe-dry-run`, which passes --dry-run: the probe returns
@@ -448,6 +471,13 @@ radv-isa-extract: $(RADV_ISA_EXTRACT) $(NATIVE_KERNEL_SPV_DIR)/vecadd_u32.spv \
 native-compute-probe-dry-run-stage1c: $(NATIVE_PROBE)
 	$(NATIVE_PROBE) --mode vecadd --dry-run
 	$(NATIVE_PROBE) --mode reduce --dry-run
+
+# Offline: encode the Stage 2 Phase 1 batch (64 chained vecadd dispatches in ONE IB) and walk it with the CP's
+# packet rules. Zero IOKit, zero GPU, zero sysctl. The live path is Phase 2 and needs owner approval.
+.PHONY: native-compute-probe-dry-run-batch
+native-compute-probe-dry-run-batch: $(NATIVE_PROBE)
+	$(NATIVE_PROBE) --mode batch-vecadd --dry-run
+	$(NATIVE_PROBE) --mode batch-vecadd --batch 16 --dry-run
 
 # The RADV side of the Native-vs-RADV comparison. It runs the SAME vecadd_u32 SPIR-V the native path's ISA came
 # from, through the same Mesa RADV build, and reports submit-to-fence latency over the same 4096-element workload.

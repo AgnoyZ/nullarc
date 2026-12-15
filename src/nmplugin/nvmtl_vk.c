@@ -5262,18 +5262,79 @@ void nvmtl_vk_cmd_dispatch_indirect_tg(nvk_cmdbuf *c, nvk_pipeline *p, nvk_buffe
     pvkCmdPushConstants(c->cb, (VkPipelineLayout)p->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, NVMTL_DISPATCH_PC_BYTES, pc);
     pvkCmdDispatchIndirect(c->cb, (VkBuffer)b->buf, off);
 }
+/* Stage 2 Phase 1: the opt-in native backend's readiness probe.
+ *
+ * `NVMTL_COMPUTE_BACKEND=native` is necessary but not sufficient. The native backend can only encode a dispatch when
+ * it can read the compiler's ISA and RSRC words out of the pipeline cache, which needs a VkPipelineCache and the
+ * driver's vkGetPipelineCacheData. This probe answers whether that machinery exists in this process. It does NOT
+ * submit GPU work, allocate a BO or open a device: it reads the cache blob, decodes it with nvmtl_radv_binary, and
+ * reports whether a wave32 legacy shader binary was found.
+ *
+ * In Stage 2 Phase 1 the probe is deliberately NOT wired to a live submit: even when it reports ready, the routing
+ * still ends at the existing RADV dispatch below. The native ops table has no live transport in Phase 1 (the only
+ * transport is the offline mock), so a "ready" answer means the encoder COULD run, not that it will. Phase 2 wires
+ * the submit. This keeps Phase 1 strictly offline while making the capability observable.
+ *
+ * TIMING. The backend is resolved once, on the first compute dispatch, so the probe sees whatever the pipeline cache
+ * held at that moment. A process whose first compute dispatch precedes its first compute pipeline sees an empty cache
+ * and reports "not ready"; that is correct for Phase 1 (it changes no behaviour) and Phase 2 must re-probe at the
+ * point it actually has a shader to encode, rather than reusing this latched answer.
+ *
+ * Returns 1 when the process has the machinery for the native path, 0 otherwise. Never fatal. */
+static int g_native_ready_probed;
+static int g_native_ready;
+
+static int nvmtl_native_backend_probe(void)
+{
+    if (g_native_ready_probed) return g_native_ready;
+    g_native_ready_probed = 1;
+    g_native_ready = 0;
+
+    if (!g_vk_pipe_cache || !pvkGetPipelineCacheData) return 0;
+
+    size_t sz = 0;
+    if (pvkGetPipelineCacheData(g_dev, g_vk_pipe_cache, &sz, NULL) != VK_SUCCESS || sz == 0) return 0;
+
+    /* The cache can be large; a bounded read is enough to find the shader binary, and refusing an oversized cache is
+     * safer than an unbounded allocation in the driver. */
+    enum { kMaxCacheBytes = 4u << 20 };
+    if (sz > kMaxCacheBytes) return 0;
+
+    uint8_t *blob = (uint8_t *)malloc(sz);
+    if (!blob) return 0;
+    size_t got = sz;
+    const int ok = pvkGetPipelineCacheData(g_dev, g_vk_pipe_cache, &got, blob) == VK_SUCCESS;
+
+    nvmtl_radv_extraction ex;
+    nvmtl_radv_status st = ok ? nvmtl_radv_extract(blob, got, &ex) : NVMTL_RADV_ERR_ARG;
+    free(blob);
+
+    if (st != NVMTL_RADV_OK) {
+        nvlog("native backend: not ready -- %s", nvmtl_radv_status_name(st));
+        return 0;
+    }
+
+    /* A ready answer means the machinery exists AND the compiler's own words say wave32. */
+    g_native_ready = ex.shader.isa_bytes > 0 && ex.abi.vgpr_encoding_matches_wave32;
+    nvlog("native backend: probe %s (%u-byte ISA, RSRC1 0x%08X USER_SGPR %u, wave32 %d)",
+          g_native_ready ? "ready" : "not ready", ex.shader.isa_bytes, ex.shader.rsrc1, ex.abi.user_sgpr,
+          ex.abi.vgpr_encoding_matches_wave32);
+    return g_native_ready;
+}
+
 /* Stage 0 routing: resolve the backend once per process, then answer for one dispatch.
  *
- * The native backend has no ops table in Stage 0, so nvmtl_native_ready is always 0 and a process that asks for
- * NVMTL_COMPUTE_BACKEND=native gets a NOT_INITIALISED fallback -- the same answer, and the same existing code path,
- * as a process that never asked. That is the point of Stage 0: the routing decision exists and is observable, and
- * it changes nothing.
+ * Stage 2 Phase 1 makes `native_ready` a real capability probe (nvmtl_native_backend_probe) instead of the Stage 0
+ * constant 0. The ROUTING is unchanged: even when native is selected and ready, nvmtl_vk_cmd_dispatch still ends at
+ * the existing RADV dispatch, because Phase 1 has no live native transport. What the probe buys is an observable,
+ * honest answer: a process that asks for native sees whether the backend could encode its work, and the per-dispatch
+ * gate's counters record what would have happened.
  *
  * Returns NVMTL_BACKEND_RADV or NVMTL_BACKEND_NATIVE. `why` receives the reason when the answer is radv. */
 static nvmtl_backend nvmtl_compute_backend_for(const nvmtl_native_dispatch *d, nvmtl_native_fallback *why)
 {
     if (!g_compute_backend_resolved) {
-        const int native_ready = 0;   /* Stage 0: no native ops table exists yet */
+        const int native_ready = nvmtl_native_backend_probe();
         g_compute_backend = nvmtl_compute_backend_select(getprogname(), getenv("NVMTL_COMPUTE_BACKEND"),
                                                          native_ready, why);
         g_compute_backend_resolved = 1;
@@ -5291,6 +5352,13 @@ static nvmtl_backend nvmtl_compute_backend_for(const nvmtl_native_dispatch *d, n
     nvmtl_compute_backend_stats_note(&g_compute_backend_stats, r);
     if (why) *why = r;
     return (r == NVMTL_NATIVE_OK) ? NVMTL_BACKEND_NATIVE : NVMTL_BACKEND_RADV;
+}
+
+/* Stage 2 Phase 1: report the routing counters, so a live run can prove which dispatches WOULD have moved and why.
+ * A test or a diagnostic calls this; it changes no state. */
+void nvmtl_vk_compute_backend_counts(nvmtl_compute_backend_stats *out)
+{
+    if (out) *out = g_compute_backend_stats;
 }
 
 void nvmtl_vk_cmd_dispatch(nvk_cmdbuf *c, nvk_pipeline *p, uint32_t gx, uint32_t gy, uint32_t gz)

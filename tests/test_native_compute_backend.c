@@ -30,6 +30,8 @@
 #include "nvmtl_pm4_compute.h"
 #include "nvmtl_gfx1103_vecadd_u32.h"
 #include "nvmtl_gfx1103_reduce_u32.h"
+#include "nvmtl_radv_binary.h"
+#include "nvmtl_native_compute.h"
 
 static int g_failures;
 static int g_checks;
@@ -1474,6 +1476,848 @@ static void test_stage1c_extracted_headers(void)
     CHECK_EQ_U32((NVMTL_GFX1103_VECADD_U32_RSRC2 & NVMTL_RSRC2_LDS_SIZE_MASK) >> NVMTL_RSRC2_LDS_SIZE_SHIFT, 0u);
 }
 
+/* ---- Stage 2 Phase 1: the multi-dispatch single-IB batch engine ---------------------------------------------------
+ *
+ * The batch engine puts N dispatches in ONE IB behind ONE submit. What must be proved offline, before any Phase 2
+ * hardware run:
+ *   - the EVENT_WRITE(CS_PARTIAL_FLUSH) + ACQUIRE_MEM inter-dispatch sync is encoded EXACTLY as Mesa derives it;
+ *   - every dispatch in a batch is validated (wave32, s_endpgm, alignment, dims, USER_SGPR) before a dword is written;
+ *   - the same_pipeline fast path skips only the redundant state writes, never USER_DATA or DISPATCH_DIRECT;
+ *   - the mandatory CP packet-walk gate accepts a 64-dispatch IB and rejects a malformed EVENT_WRITE, an overflow, a
+ *     missing s_endpgm and a wave64 shader;
+ *   - a refused append leaves the batch exactly as it was. */
+
+/* The exact inter-dispatch sync Mesa emits for AC_BARRIER_SYNC_CS, derived in nvmtl_pm4_compute.h:
+ *   PKT3_EVENT_WRITE (opcode 0x46) with EVENT_TYPE = CS_PARTIAL_FLUSH (7), EVENT_INDEX = 4
+ *     header  = PKT3(0x46, 0) = 0xC0004600
+ *     payload = (7 << 0) | (4 << 8) = 0x0407
+ *   then PKT3_ACQUIRE_MEM (opcode 0x58, 7 payload dwords) with GCR_CNTL 0xC381. */
+#define TEST_EVENT_WRITE_HEADER 0xC0004600u
+#define TEST_EVENT_WRITE_WORD   0x00000407u
+#define TEST_ACQUIRE_HEADER     0xC0065800u
+
+static void test_batch_event_write_encoding(void)
+{
+    /* The derivation itself, so a drifted constant fails here and not on the ring. */
+    CHECK_EQ_U32(NVMTL_PKT3_OP_EVENT_WRITE, 0x46u);
+    CHECK_EQ_U32(NVMTL_EVENT_TYPE_CS_PARTIAL_FLUSH, 7u);
+    CHECK_EQ_U32(NVMTL_EVENT_INDEX_PARTIAL_FLUSH, 4u);
+    CHECK_EQ_U32(NVMTL_EVENT_WRITE_CS_PARTIAL_FLUSH, TEST_EVENT_WRITE_WORD);
+    CHECK_EQ_U32(NVMTL_PKT3_EVENT_WRITE_CS_PARTIAL_FLUSH, TEST_EVENT_WRITE_HEADER);
+
+    /* And what the batch engine actually emits between two dispatches. */
+    static uint32_t buf[512];
+    nvmtl_pm4_batch b;
+    CHECK(nvmtl_pm4_batch_begin(&b, buf, 512) == NVMTL_PM4_OK);
+
+    nvmtl_pm4_bda_dispatch d;
+    memset(&d, 0, sizeof d);
+    make_stage1c(&d.d);
+    CHECK(nvmtl_pm4_batch_append_dispatch_bda(&b, &d, 0) == NVMTL_PM4_OK);   /* dispatch 0, no barrier */
+
+    /* Dispatch 1 with a barrier: the two sync packets must appear immediately before its DISPATCH_DIRECT state. */
+    const uint32_t at = b.cmd.count_dwords;
+    CHECK(nvmtl_pm4_batch_append_dispatch_bda(&b, &d, 1) == NVMTL_PM4_OK);
+
+    CHECK_EQ_U32(buf[at + 0], TEST_EVENT_WRITE_HEADER);
+    CHECK_EQ_U32(buf[at + 1], TEST_EVENT_WRITE_WORD);
+    CHECK_EQ_U32(buf[at + 2], TEST_ACQUIRE_HEADER);
+    CHECK_EQ_U32(buf[at + 3], 0u);              /* CP_COHER_CNTL */
+    CHECK_EQ_U32(buf[at + 4], 0xFFFFFFFFu);     /* CP_COHER_SIZE */
+    CHECK_EQ_U32(buf[at + 5], 0x00FFFFFFu);     /* CP_COHER_SIZE_HI */
+    CHECK_EQ_U32(buf[at + 6], 0u);              /* CP_COHER_BASE */
+    CHECK_EQ_U32(buf[at + 7], 0u);              /* CP_COHER_BASE_HI */
+    CHECK_EQ_U32(buf[at + 8], NVMTL_ACQUIRE_POLL_INTERVAL);
+    CHECK_EQ_U32(buf[at + 9], NVMTL_ACQUIRE_GCR_CNTL);   /* 0xC381 */
+
+    size_t n = 0;
+    CHECK(nvmtl_pm4_batch_end(&b, &n) == NVMTL_PM4_OK);
+}
+
+/* A batch of N dispatches, chained (each after the first waits on the previous) or independent (no barriers). Returns
+ * the encoded dword count through *out_dwords and the number of DISPATCH_DIRECT packets the walk sees. */
+static int encode_batch(uint32_t n_dispatch, int barriers, uint32_t *buf, uint32_t cap,
+                        size_t *out_dwords, uint32_t *out_dispatches)
+{
+    nvmtl_pm4_batch b;
+    if (nvmtl_pm4_batch_begin(&b, buf, cap) != NVMTL_PM4_OK) return 0;
+
+    for (uint32_t i = 0; i < n_dispatch; i++) {
+        nvmtl_pm4_bda_dispatch d;
+        memset(&d, 0, sizeof d);
+        make_stage1c(&d.d);
+        /* Each dispatch writes a different count, so the USER_DATA is not accidentally identical. */
+        d.d.user_data[6] = 100u + i;
+        if (nvmtl_pm4_batch_append_dispatch_bda(&b, &d, barriers && i > 0) != NVMTL_PM4_OK) {
+            nvmtl_pm4_batch_abort(&b);
+            return 0;
+        }
+    }
+
+    size_t n = 0;
+    if (nvmtl_pm4_batch_end(&b, &n) != NVMTL_PM4_OK) return 0;
+    *out_dwords = n;
+
+    /* Count DISPATCH_DIRECT packets by walking the IB the way the CP does. */
+    uint32_t i = 0, seen = 0;
+    while (i < n) {
+        const uint32_t h = buf[i];
+        const uint32_t op = (h >> 8) & 0xffu;
+        const uint32_t count = (h >> 16) & 0x3fffu;
+        if (op == NVMTL_PKT3_OP_NOP && count == 0x3fffu) break;
+        if (op == NVMTL_PKT3_OP_DISPATCH_DIRECT) seen++;
+        i += 1u + count + 1u;
+    }
+    *out_dispatches = seen;
+    return 1;
+}
+
+static void test_batch_sizes(void)
+{
+    static uint32_t buf[8192];
+    size_t n = 0;
+    uint32_t dispatches = 0;
+
+    /* The single-dispatch batch is exactly one Stage 1C dispatch: preamble + body + tail, no barrier. */
+    nvmtl_pm4_stage1c_dispatch sd;
+    make_stage1c(&sd);
+    const uint32_t one = nvmtl_pm4_stage1c_dwords(&sd);
+
+    CHECK(encode_batch(1, 0, buf, 8192, &n, &dispatches));
+    CHECK_EQ_U32(n, one);
+    CHECK_EQ_U32(dispatches, 1u);
+    /* And the preamble is the proven one. */
+    for (uint32_t i = 0; i < nvmtl_pm4_stage1c_preamble_dwords; i++)
+        CHECK_EQ_U32(buf[i], nvmtl_pm4_stage1c_preamble[i]);
+
+    /* Two dispatches with no barrier: preamble once, two bodies, tail once. The body is the Stage 1C dispatch minus
+     * its own preamble and tail. */
+    const uint32_t body = one - nvmtl_pm4_stage1c_preamble_dwords - NVMTL_PM4_VERIFIED_CLEAR_TAIL_DWORDS;
+    CHECK(encode_batch(2, 0, buf, 8192, &n, &dispatches));
+    CHECK_EQ_U32(n, nvmtl_pm4_stage1c_preamble_dwords + 2u * body + NVMTL_PM4_VERIFIED_CLEAR_TAIL_DWORDS);
+    CHECK_EQ_U32(dispatches, 2u);
+
+    /* A chained pair adds exactly one inter-dispatch barrier (10 dwords). */
+    CHECK(encode_batch(2, 1, buf, 8192, &n, &dispatches));
+    CHECK_EQ_U32(n, nvmtl_pm4_stage1c_preamble_dwords + 2u * body + 10u + NVMTL_PM4_VERIFIED_CLEAR_TAIL_DWORDS);
+    CHECK_EQ_U32(dispatches, 2u);
+
+    /* 16 independent dispatches. */
+    CHECK(encode_batch(16, 0, buf, 8192, &n, &dispatches));
+    CHECK_EQ_U32(dispatches, 16u);
+    CHECK_EQ_U32(n, nvmtl_pm4_stage1c_preamble_dwords + 16u * body + NVMTL_PM4_VERIFIED_CLEAR_TAIL_DWORDS);
+
+    /* 64 chained dispatches: the dependent-chain shape. */
+    CHECK(encode_batch(64, 1, buf, 8192, &n, &dispatches));
+    CHECK_EQ_U32(dispatches, 64u);
+    CHECK_EQ_U32(n, nvmtl_pm4_stage1c_preamble_dwords + 64u * body + 63u * 10u + NVMTL_PM4_VERIFIED_CLEAR_TAIL_DWORDS);
+
+    /* The whole 64-dispatch IB passes the mandatory gate. */
+    size_t bad_at = 0;
+    CHECK(nvmtl_pm4_validate_ib(buf, n, &bad_at) == NVMTL_PM4_OK);
+}
+
+static void test_batch_gate_rejects(void)
+{
+    static uint32_t buf[8192];
+    size_t n = 0;
+    uint32_t dispatches = 0;
+    size_t bad_at = 0;
+
+    CHECK(encode_batch(8, 1, buf, 8192, &n, &dispatches));
+    CHECK(nvmtl_pm4_validate_ib(buf, n, &bad_at) == NVMTL_PM4_OK);
+
+    /* A malformed EVENT_WRITE payload: the type/index word changed. The gate must refuse it and name the header. */
+    size_t ev_at = 0;
+    for (size_t i = 0; i + 1 < n; i++) {
+        if (buf[i] == TEST_EVENT_WRITE_HEADER) { ev_at = i; break; }
+    }
+    CHECK(ev_at != 0);
+    {
+        static uint32_t copy[8192];
+        memcpy(copy, buf, n * sizeof(uint32_t));
+        copy[ev_at + 1] = 0x00000406u;   /* index 3 instead of 4: not a partial flush */
+        CHECK(nvmtl_pm4_validate_ib(copy, n, &bad_at) != NVMTL_PM4_OK);
+        CHECK_EQ_U32(bad_at, ev_at);
+
+        /* An EVENT_WRITE whose payload carries bits outside the two fields. */
+        memcpy(copy, buf, n * sizeof(uint32_t));
+        copy[ev_at + 1] = TEST_EVENT_WRITE_WORD | 0x1000u;
+        CHECK(nvmtl_pm4_validate_ib(copy, n, &bad_at) != NVMTL_PM4_OK);
+    }
+
+    /* Overflow: truncate the IB mid-packet so a packet claims dwords past the end. */
+    {
+        static uint32_t copy[8192];
+        memcpy(copy, buf, n * sizeof(uint32_t));
+        /* Drop the tail so the last real packet runs off the end. */
+        CHECK(nvmtl_pm4_validate_ib(copy, n - 2u, &bad_at) != NVMTL_PM4_OK);
+        /* A packet header that claims more than remains. */
+        copy[0] = 0xC0065800u;   /* ACQUIRE_MEM, 8 dwords */
+        CHECK(nvmtl_pm4_validate_ib(copy, 4, &bad_at) != NVMTL_PM4_OK);
+    }
+
+    /* Missing terminator: the IB ends on a DISPATCH_DIRECT with no 0xffff1000 pair. */
+    {
+        static uint32_t copy[8192];
+        memcpy(copy, buf, n * sizeof(uint32_t));
+        /* Walk to find where the tail starts, then truncate before it. */
+        size_t i = 0;
+        while (i < n) {
+            const uint32_t h = copy[i];
+            const uint32_t op = (h >> 8) & 0xffu;
+            const uint32_t count = (h >> 16) & 0x3fffu;
+            if (op == NVMTL_PKT3_OP_NOP && count == 0x3fffu) break;
+            i += 1u + count + 1u;
+        }
+        CHECK_EQ_U32(i, n - 2u);
+        CHECK(nvmtl_pm4_validate_ib(copy, i, &bad_at) != NVMTL_PM4_OK);
+    }
+
+    /* A terminator that is not the proven 0xffff1000 pair. */
+    {
+        static uint32_t copy[8192];
+        memcpy(copy, buf, n * sizeof(uint32_t));
+        copy[n - 1u] = 0xFFFF1001u;
+        CHECK(nvmtl_pm4_validate_ib(copy, n, &bad_at) != NVMTL_PM4_OK);
+    }
+
+    /* A DISPATCH_DIRECT with the wrong payload count. */
+    {
+        static uint32_t copy[8192];
+        memcpy(copy, buf, n * sizeof(uint32_t));
+        size_t d_at = 0;
+        for (size_t i = 0; i + 1 < n; i++) if (copy[i] == NVMTL_VC_PKT3_DISPATCH) { d_at = i; break; }
+        CHECK(d_at != 0);
+        copy[d_at] = NVMTL_PKT3_HEADER(NVMTL_PKT3_OP_DISPATCH_DIRECT, 3);
+        CHECK(nvmtl_pm4_validate_ib(copy, n, &bad_at) != NVMTL_PM4_OK);
+    }
+}
+
+static void test_batch_refusals(void)
+{
+    static uint32_t buf[512];
+    nvmtl_pm4_batch b;
+    nvmtl_pm4_bda_dispatch d;
+    memset(&d, 0, sizeof d);
+    make_stage1c(&d.d);
+
+    CHECK(nvmtl_pm4_batch_begin(&b, buf, 512) == NVMTL_PM4_OK);
+
+    /* A wave64 shader is refused by the batch, before a dword is written, exactly as the Stage 1C emitter refuses. */
+    {
+        nvmtl_pm4_bda_dispatch bad = d;
+        bad.d.wave_size = 64;
+        const uint32_t before = b.cmd.count_dwords;
+        CHECK(nvmtl_pm4_batch_append_dispatch_bda(&b, &bad, 0) == NVMTL_PM4_ERR_WAVE_SIZE);
+        CHECK_EQ_U32(b.cmd.count_dwords, before);
+        CHECK_EQ_U32(b.n_dispatches, 0u);
+    }
+
+    /* A wave64 NN shader reports the specific reason. */
+    {
+        nvmtl_pm4_bda_dispatch bad = d;
+        bad.d.nn_shader = 1;
+        bad.d.wave_size = 64;
+        CHECK(nvmtl_pm4_batch_append_dispatch_bda(&b, &bad, 0) == NVMTL_PM4_ERR_WAVE64_NN);
+    }
+
+    /* An ISA that does not end in s_endpgm is refused: the truncated/mis-parsed case. */
+    {
+        static uint32_t bad_isa[8];
+        memcpy(bad_isa, g_stage1c_isa, sizeof bad_isa);
+        bad_isa[7] = 0xDEADBEEFu;
+        nvmtl_pm4_bda_dispatch bad = d;
+        bad.d.isa = bad_isa;
+        CHECK(nvmtl_pm4_batch_append_dispatch_bda(&b, &bad, 0) == NVMTL_PM4_ERR_ISA_TERMINATOR);
+    }
+
+    /* Unaligned ISA, zero grid, USER_SGPR mismatch. */
+    {
+        nvmtl_pm4_bda_dispatch bad = d;
+        bad.d.isa_gpu_va = 0x200000080ull;
+        CHECK(nvmtl_pm4_batch_append_dispatch_bda(&b, &bad, 0) == NVMTL_PM4_ERR_ISA_UNALIGNED);
+        bad = d; bad.d.grid[0] = 0;
+        CHECK(nvmtl_pm4_batch_append_dispatch_bda(&b, &bad, 0) == NVMTL_PM4_ERR_DIM);
+        bad = d; bad.d.n_user_data = 6;
+        CHECK(nvmtl_pm4_batch_append_dispatch_bda(&b, &bad, 0) == NVMTL_PM4_ERR_USER_SGPR);
+    }
+
+    /* None of those refusals wrote anything, and the batch is still usable. */
+    CHECK_EQ_U32(b.cmd.count_dwords, nvmtl_pm4_stage1c_preamble_dwords);
+    CHECK(nvmtl_pm4_batch_append_dispatch_bda(&b, &d, 0) == NVMTL_PM4_OK);
+
+    /* end() on a batch that never appended is a STATE refusal, and it rolls back. */
+    {
+        static uint32_t buf2[512];
+        nvmtl_pm4_batch b2;
+        CHECK(nvmtl_pm4_batch_begin(&b2, buf2, 512) == NVMTL_PM4_OK);
+        CHECK(nvmtl_pm4_batch_end(&b2, NULL) == NVMTL_PM4_ERR_STATE);
+        CHECK_EQ_U32(b2.cmd.count_dwords, 0u);
+        /* append after end is a STATE refusal. */
+        CHECK(nvmtl_pm4_batch_append_dispatch_bda(&b2, &d, 0) == NVMTL_PM4_ERR_STATE);
+    }
+
+    /* A capacity that cannot hold the preamble is refused at begin. */
+    {
+        static uint32_t buf3[8];
+        nvmtl_pm4_batch b3;
+        CHECK(nvmtl_pm4_batch_begin(&b3, buf3, 8) == NVMTL_PM4_ERR_OVERFLOW);
+    }
+
+    /* A batch whose capacity cannot hold the tail refuses at end and leaves the buffer at zero. */
+    {
+        static uint32_t buf4[64];
+        nvmtl_pm4_batch b4;
+        CHECK(nvmtl_pm4_batch_begin(&b4, buf4, 64) == NVMTL_PM4_OK);
+        /* The preamble is 36 dwords; one dispatch body is larger than 64-36, so this append is refused. */
+        const nvmtl_pm4_status st = nvmtl_pm4_batch_append_dispatch_bda(&b4, &d, 0);
+        CHECK(st == NVMTL_PM4_ERR_OVERFLOW);
+        CHECK_EQ_U32(b4.cmd.count_dwords, nvmtl_pm4_stage1c_preamble_dwords);
+    }
+
+    /* abort() rolls an open batch back to its pre-begin state. */
+    {
+        static uint32_t buf5[512];
+        nvmtl_pm4_batch b5;
+        CHECK(nvmtl_pm4_batch_begin(&b5, buf5, 512) == NVMTL_PM4_OK);
+        CHECK(nvmtl_pm4_batch_append_dispatch_bda(&b5, &d, 0) == NVMTL_PM4_OK);
+        nvmtl_pm4_batch_abort(&b5);
+        CHECK_EQ_U32(b5.cmd.count_dwords, 0u);
+        CHECK_EQ_U32(b5.state, NVMTL_BATCH_IDLE);
+    }
+}
+
+static void test_batch_same_pipeline_fast_path(void)
+{
+    static uint32_t buf[512];
+    nvmtl_pm4_batch b;
+    nvmtl_pm4_bda_dispatch d;
+    memset(&d, 0, sizeof d);
+    make_stage1c(&d.d);
+
+    /* With the fast path, dispatch 1 (same pipeline) writes USER_DATA + DISPATCH_DIRECT only: no PGM/RSRC state. */
+    CHECK(nvmtl_pm4_batch_begin(&b, buf, 512) == NVMTL_PM4_OK);
+    CHECK(nvmtl_pm4_batch_append_dispatch_bda(&b, &d, 0) == NVMTL_PM4_OK);   /* dispatch 0: full state */
+    const uint32_t after0 = b.cmd.count_dwords;
+
+    nvmtl_pm4_bda_dispatch d1 = d;
+    d1.same_pipeline = 1;
+    d1.d.user_data[6] = 0xABCDu;   /* a different count: USER_DATA must still be rewritten */
+    CHECK(nvmtl_pm4_batch_append_dispatch_bda(&b, &d1, 0) == NVMTL_PM4_OK);
+    const uint32_t after1 = b.cmd.count_dwords;
+
+    /* The skipped dispatch is exactly USER_DATA (7 words * 3) + DISPATCH_DIRECT (5). */
+    CHECK_EQ_U32(after1 - after0, 7u * 3u + 5u);
+
+    /* The USER_DATA count word was written (the last USER_DATA register before DISPATCH_DIRECT). */
+    const uint32_t dispatch_at = after1 - 5u;
+    CHECK_EQ_U32(buf[dispatch_at], NVMTL_VC_PKT3_DISPATCH);
+    CHECK_EQ_U32(buf[dispatch_at - 1u], 0xABCDu);
+    /* And no COMPUTE_PGM_LO packet was re-emitted in that span. */
+    for (uint32_t i = after0; i < dispatch_at; i++) CHECK(buf[i] != NVMTL_VC_SH_PGM_LO);
+
+    size_t n = 0;
+    CHECK(nvmtl_pm4_batch_end(&b, &n) == NVMTL_PM4_OK);
+    CHECK(nvmtl_pm4_validate_ib(buf, n, NULL) == NVMTL_PM4_OK);
+
+    /* A PIPELINE SWITCH always writes the full state, even with same_pipeline requested: the identity differs. */
+    CHECK(nvmtl_pm4_batch_begin(&b, buf, 512) == NVMTL_PM4_OK);
+    CHECK(nvmtl_pm4_batch_append_dispatch_bda(&b, &d, 0) == NVMTL_PM4_OK);
+    const uint32_t base = b.cmd.count_dwords;
+
+    /* vecadd -> reduce: a different ISA VA and RSRC words. */
+    nvmtl_pm4_bda_dispatch sw;
+    memset(&sw, 0, sizeof sw);
+    make_stage1c(&sw.d);
+    sw.d.isa_gpu_va = 0x0000000200001000ull;   /* a different (still aligned) ISA */
+    sw.d.rsrc1 = 0x002C0001u;
+    sw.d.rsrc2 = 0x0001008Au;                  /* USER_SGPR 5 */
+    sw.d.rsrc3 = 0x00000050u;
+    sw.d.n_user_data = 5;
+    sw.d.user_data[4] = 4096u;
+    sw.same_pipeline = 1;
+    CHECK(nvmtl_pm4_batch_append_dispatch_bda(&b, &sw, 0) == NVMTL_PM4_OK);
+    const uint32_t switched = b.cmd.count_dwords;
+
+    /* Full state: 4 (PGM) + 9 (RSRC) + 3 (LIMITS) + 9 (NUM_THREAD) + 5*3 (USER_DATA) + 5 (DISPATCH). */
+    CHECK_EQ_U32(switched - base, 4u + 9u + 3u + 9u + 5u * 3u + 5u);
+
+    size_t n2 = 0;
+    CHECK(nvmtl_pm4_batch_end(&b, &n2) == NVMTL_PM4_OK);
+    CHECK(nvmtl_pm4_validate_ib(buf, n2, NULL) == NVMTL_PM4_OK);
+}
+
+static void test_batch_validate_ib_standalone(void)
+{
+    /* The gate on the proven clear: 80 dwords, accepted. */
+    static uint32_t buf[256];
+    nvmtl_pm4_cmd c;
+    CHECK(nvmtl_pm4_begin(&c, buf, 256) == NVMTL_PM4_OK);
+    const uint32_t pattern[4] = { 1, 2, 3, 4 };
+    CHECK(nvmtl_pm4_emit_verified_clear(&c, 0x100000000ull, 0x100002010ull, pattern) == NVMTL_PM4_OK);
+    size_t bad_at = 0;
+    CHECK(nvmtl_pm4_validate_ib(buf, c.count_dwords, &bad_at) == NVMTL_PM4_OK);
+
+    /* A Stage 1C dispatch also passes. */
+    nvmtl_pm4_stage1c_dispatch d;
+    make_stage1c(&d);
+    CHECK(nvmtl_pm4_begin(&c, buf, 256) == NVMTL_PM4_OK);
+    CHECK(nvmtl_pm4_emit_compute_dispatch_bda(&c, &d) == NVMTL_PM4_OK);
+    CHECK(nvmtl_pm4_validate_ib(buf, c.count_dwords, &bad_at) == NVMTL_PM4_OK);
+
+    /* NULL and empty are refused, not crashed. */
+    CHECK(nvmtl_pm4_validate_ib(NULL, 10, &bad_at) == NVMTL_PM4_ERR_ARG);
+    CHECK(nvmtl_pm4_validate_ib(buf, 0, &bad_at) == NVMTL_PM4_ERR_ARG);
+
+    /* A type-1 packet mid-IB is refused. */
+    {
+        static uint32_t copy[256];
+        memcpy(copy, buf, c.count_dwords * sizeof(uint32_t));
+        copy[0] = 0x40000000u;
+        CHECK(nvmtl_pm4_validate_ib(copy, c.count_dwords, &bad_at) != NVMTL_PM4_OK);
+        CHECK_EQ_U32(bad_at, 0u);
+    }
+}
+
+/* ---- Stage 2 Phase 1: the pure-C radv_shader_binary_legacy decoder ------------------------------------------------
+ *
+ * The fixture is the exact layout Mesa writes and tools/radv_isa_extract.py --selftest builds: a VkPipelineCache
+ * header, a small non-shader object, and a legacy shader binary with the six-word size run before data[] and the code
+ * ending in s_endpgm. The decoder must find the same ISA, the same RSRC words and the same USER_SGPR the Python does,
+ * and refuse the same malformed inputs. */
+
+static void put_u32(uint8_t *p, size_t off, uint32_t v)
+{
+    p[off + 0] = (uint8_t)(v & 0xFF);
+    p[off + 1] = (uint8_t)((v >> 8) & 0xFF);
+    p[off + 2] = (uint8_t)((v >> 16) & 0xFF);
+    p[off + 3] = (uint8_t)((v >> 24) & 0xFF);
+}
+
+/* The executable region the selftest uses: real instructions ending in s_endpgm. */
+static const uint32_t kSelftestExec[] = {
+    0xD6460000u, 0x04010C07u, 0xBF870001u, 0x7D980006u, 0xBF850001u, 0xDC520000u,
+    0x027C0002u, NVMTL_RADV_S_ENDPGM
+};
+
+/* Build the same synthetic cache the Python selftest builds. Returns the blob length. */
+static size_t build_synthetic_cache(uint8_t *blob, size_t cap,
+                                    uint32_t rsrc1, uint32_t rsrc2, uint32_t rsrc3,
+                                    uint32_t num_sgprs, uint32_t num_vgprs, uint32_t lds_size)
+{
+    memset(blob, 0, cap);
+
+    /* The shader binary: 0x40-byte head, a 0x18-byte size run, then code | ir | disasm. */
+    const uint32_t exec_dwords = (uint32_t)(sizeof kSelftestExec / sizeof kSelftestExec[0]);
+    const uint32_t exec_bytes = exec_dwords * 4u;
+    const uint32_t code_bytes = exec_bytes + 4u * 4u;   /* ACO's trailing s_nop padding */
+    const char *ir = "a synthetic ACO IR string";
+    const char *disasm = "a synthetic disassembly";
+    const uint32_t ir_bytes = (uint32_t)strlen(ir) + 1u;
+    const uint32_t disasm_bytes = (uint32_t)strlen(disasm) + 1u;
+
+    uint8_t *sh = blob + 0;   /* the binary is placed at the front of a scratch region we copy later */
+    put_u32(sh, 0x00, NVMTL_RADV_BIN_TYPE_LEGACY);
+    put_u32(sh, NVMTL_RADV_CFG_NUM_SGPRS, num_sgprs);
+    put_u32(sh, NVMTL_RADV_CFG_NUM_VGPRS, num_vgprs);
+    put_u32(sh, NVMTL_RADV_CFG_LDS_SIZE, lds_size);
+    put_u32(sh, NVMTL_RADV_CFG_FLOAT_MODE, 0xC0u);
+    put_u32(sh, NVMTL_RADV_CFG_RSRC1, rsrc1);
+    put_u32(sh, NVMTL_RADV_CFG_RSRC2, rsrc2);
+    put_u32(sh, NVMTL_RADV_CFG_RSRC3, rsrc3);
+
+    const size_t size_at = 0x40;
+    put_u32(sh, size_at + 0x00, code_bytes);
+    put_u32(sh, size_at + 0x04, exec_bytes);
+    put_u32(sh, size_at + 0x08, ir_bytes);
+    put_u32(sh, size_at + 0x0C, disasm_bytes);
+    put_u32(sh, size_at + 0x10, 0);
+    put_u32(sh, size_at + 0x14, 0);
+
+    size_t off = size_at + 0x18;
+    for (uint32_t i = 0; i < exec_dwords; i++) { put_u32(sh, off, kSelftestExec[i]); off += 4; }
+    for (uint32_t i = 0; i < 4u; i++) { put_u32(sh, off, NVMTL_RADV_S_NOP); off += 4; }
+    memcpy(sh + off, ir, ir_bytes); off += ir_bytes;
+    memcpy(sh + off, disasm, disasm_bytes); off += disasm_bytes;
+    const size_t shader_bytes = off;
+
+    /* Now lay the cache out AROUND it: header, count, then the two objects. We build forward into a second buffer. */
+    static uint8_t tmp[4096];
+    memset(tmp, 0, sizeof tmp);
+    put_u32(tmp, 0, NVMTL_RADV_CACHE_HEADER_SIZE);
+    put_u32(tmp, 4, NVMTL_RADV_CACHE_HEADER_VERSION);
+    put_u32(tmp, 8, NVMTL_RADV_CACHE_VENDOR_AMD);
+    put_u32(tmp, 12, 0x1900u);
+    for (int i = 0; i < 16; i++) tmp[16 + i] = (uint8_t)i;
+    put_u32(tmp, 32, 2);   /* two objects */
+
+    size_t o = 36;
+    /* Object 0: a small non-shader object. */
+    const char *k0 = "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk";
+    const uint32_t key0 = 32;
+    uint8_t obj0[24];
+    memset(obj0, 0, sizeof obj0);
+    put_u32(obj0, 0, 1);   /* type */
+    put_u32(obj0, 4, key0);
+    put_u32(obj0, 8, (uint32_t)sizeof obj0);
+    put_u32(tmp, o, (uint32_t)-1); put_u32(tmp, o + 4, key0); put_u32(tmp, o + 8, (uint32_t)sizeof obj0);
+    o += 12;
+    memcpy(tmp + o, k0, key0); o += key0;
+    while (o % NVMTL_RADV_BLOB_ALIGN) tmp[o++] = 0;
+    memcpy(tmp + o, obj0, sizeof obj0); o += sizeof obj0;
+    o = (o + NVMTL_RADV_HEADER_ALIGN - 1u) & ~(size_t)(NVMTL_RADV_HEADER_ALIGN - 1u);
+
+    /* Object 1: the shader binary. */
+    const char *k1 = "hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh";
+    const uint32_t key1 = 32;
+    put_u32(tmp, o, (uint32_t)-1); put_u32(tmp, o + 4, key1); put_u32(tmp, o + 8, (uint32_t)shader_bytes);
+    o += 12;
+    memcpy(tmp + o, k1, key1); o += key1;
+    while (o % NVMTL_RADV_BLOB_ALIGN) tmp[o++] = 0;
+    memcpy(tmp + o, sh, shader_bytes); o += shader_bytes;
+
+    if (o > cap) return 0;
+    memcpy(blob, tmp, o);
+    return o;
+}
+
+static void test_radv_binary_decoder(void)
+{
+    static uint8_t cache[4096];
+    /* The selftest's numbers: rsrc1 0x202C0001, rsrc2 0x0000008E (USER_SGPR 7), rsrc3 0x30, 108 SGPRs, 16 VGPRs. */
+    const size_t bytes = build_synthetic_cache(cache, sizeof cache, 0x202C0001u, 0x0000008Eu, 0x00000030u,
+                                               108u, 16u, 0u);
+    CHECK(bytes > 0);
+
+    nvmtl_radv_extraction ex;
+    CHECK(nvmtl_radv_extract(cache, bytes, &ex) == NVMTL_RADV_OK);
+    CHECK_EQ_U32(ex.cache_objects, 2u);
+    CHECK_EQ_U32(ex.shader_objects, 1u);
+    CHECK_EQ_U32(ex.shader.isa_bytes, (uint32_t)(sizeof kSelftestExec));
+    CHECK_EQ_U32(ex.shader.num_sgprs, 108u);
+    CHECK_EQ_U32(ex.shader.num_vgprs, 16u);
+    CHECK_EQ_U32(ex.shader.rsrc1, 0x202C0001u);
+    CHECK_EQ_U32(ex.shader.rsrc2, 0x0000008Eu);
+    CHECK_EQ_U32(ex.shader.rsrc3, 0x00000030u);
+    /* The located code really is the selftest's instruction stream, dword for dword. */
+    for (uint32_t i = 0; i < (uint32_t)(sizeof kSelftestExec / sizeof kSelftestExec[0]); i++) {
+        uint32_t got = (uint32_t)ex.shader.isa[i * 4] | ((uint32_t)ex.shader.isa[i * 4 + 1] << 8) |
+                       ((uint32_t)ex.shader.isa[i * 4 + 2] << 16) | ((uint32_t)ex.shader.isa[i * 4 + 3] << 24);
+        CHECK_EQ_U32(got, kSelftestExec[i]);
+    }
+    /* And it ends in s_endpgm. */
+    const uint32_t last = (uint32_t)ex.shader.isa[ex.shader.isa_bytes - 4] |
+                          ((uint32_t)ex.shader.isa[ex.shader.isa_bytes - 3] << 8) |
+                          ((uint32_t)ex.shader.isa[ex.shader.isa_bytes - 2] << 16) |
+                          ((uint32_t)ex.shader.isa[ex.shader.isa_bytes - 1] << 24);
+    CHECK_EQ_U32(last, NVMTL_RADV_S_ENDPGM);
+
+    /* The ABI view. */
+    CHECK_EQ_U32(ex.abi.user_sgpr, 7u);
+    CHECK_EQ_U32(ex.abi.vgprs_field, 1u);        /* (16 - 1) / 8 == 1 */
+    CHECK(ex.abi.vgpr_encoding_matches_wave32);
+    CHECK_EQ_U32(ex.abi.lds_size_field, 0u);
+    CHECK_EQ_U32(ex.abi.lds_size_decoded, 0u);
+    CHECK_EQ_U32(ex.abi.inst_pref_size, 3u);     /* 0x30 >> 4 == 3 */
+    CHECK(ex.abi.dx10_clamp);
+    /* RSRC2 0x8E is USER_SGPR 7 (bits 5:1), TGID_X_EN (bit 7) and nothing else: 0x8E = 0b1000_1110 has bit 7 set,
+     * bits 8 and 9 clear, so only the X threadgroup id is enabled. */
+    CHECK(ex.abi.tgid_x_en);
+    CHECK(!ex.abi.tgid_y_en);
+    CHECK(!ex.abi.tgid_z_en);
+
+    /* ---- refusals, matching the Python selftest's cases ---- */
+
+    /* A truncated cache is a parse failure, not a crash. */
+    {
+        nvmtl_radv_extraction bad;
+        CHECK(nvmtl_radv_extract(cache, 40, &bad) != NVMTL_RADV_OK);
+    }
+
+    /* A cache whose header is not AMD's. */
+    {
+        static uint8_t copy[4096];
+        memcpy(copy, cache, bytes);
+        put_u32(copy, 8, 0x8086u);
+        nvmtl_radv_extraction bad;
+        CHECK(nvmtl_radv_extract(copy, bytes, &bad) == NVMTL_RADV_ERR_HEADER);
+    }
+
+    /* A shader binary that is not the legacy layout. */
+    {
+        static uint8_t copy[4096];
+        memcpy(copy, cache, bytes);
+        /* Object 1's data starts after the two object headers and keys; find the s_endpgm and walk back to the head.
+         * Simpler: corrupt the type word at the located data offset, which the decoder checks first. */
+        nvmtl_radv_cache_entry entries[8];
+        uint32_t count = 0, declared = 0;
+        CHECK(nvmtl_radv_cache_walk(copy, bytes, entries, 8, &count, &declared) == NVMTL_RADV_OK);
+        CHECK_EQ_U32(count, 2u);
+        /* entries[1].data is the shader; its type word is at offset 0 of the data. */
+        const size_t data_off = (size_t)(entries[1].data - copy);
+        put_u32(copy, data_off, 7u);
+        nvmtl_radv_shader sh;
+        CHECK(nvmtl_radv_parse_shader_binary(entries[1].data, entries[1].data_size, &sh) == NVMTL_RADV_ERR_BIN_TYPE);
+    }
+
+    /* A binary whose code does not end in s_endpgm has no locatable code section. */
+    {
+        static uint8_t copy[4096];
+        memcpy(copy, cache, bytes);
+        nvmtl_radv_cache_entry entries[8];
+        uint32_t count = 0, declared = 0;
+        CHECK(nvmtl_radv_cache_walk(copy, bytes, entries, 8, &count, &declared) == NVMTL_RADV_OK);
+        const size_t data_off = (size_t)(entries[1].data - copy);
+        /* Overwrite every s_endpgm in the shader object with s_nop. */
+        for (size_t p = data_off; p + 4u <= data_off + entries[1].data_size; p += 4u) {
+            uint32_t w = (uint32_t)copy[p] | ((uint32_t)copy[p + 1] << 8) | ((uint32_t)copy[p + 2] << 16) |
+                         ((uint32_t)copy[p + 3] << 24);
+            if (w == NVMTL_RADV_S_ENDPGM) put_u32(copy, p, NVMTL_RADV_S_NOP);
+        }
+        nvmtl_radv_shader sh;
+        CHECK(nvmtl_radv_parse_shader_binary(entries[1].data, entries[1].data_size, &sh) == NVMTL_RADV_ERR_ISA_LAYOUT);
+    }
+
+    /* A wave64 VGPR encoding is refused by extract: the native path is wave32 only. num_vgprs 16 with the wave64
+     * field ((16-1)/4 == 3) is not the wave32 field (1). */
+    {
+        static uint8_t cache64[4096];
+        const size_t b64 = build_synthetic_cache(cache64, sizeof cache64, 0x202C0003u, 0x0000008Eu, 0x00000030u,
+                                                 108u, 16u, 0u);
+        CHECK(b64 > 0);
+        nvmtl_radv_extraction bad;
+        CHECK(nvmtl_radv_extract(cache64, b64, &bad) == NVMTL_RADV_ERR_INCONSISTENT);
+    }
+
+    /* A cache with no legacy shader binary at all. */
+    {
+        static uint8_t copy[4096];
+        memcpy(copy, cache, bytes);
+        /* Find object 0's extent from the unmodified cache, then declare only that one object and hand the decoder
+         * exactly that prefix, so the walk is self-consistent. */
+        nvmtl_radv_cache_entry entries[8];
+        uint32_t count = 0, declared = 0;
+        CHECK(nvmtl_radv_cache_walk(copy, bytes, entries, 8, &count, &declared) == NVMTL_RADV_OK);
+        const size_t one_end = (size_t)(entries[0].data - copy) + entries[0].data_size;
+        put_u32(copy, 32, 1);   /* one object: the non-shader one */
+        nvmtl_radv_extraction bad;
+        CHECK(nvmtl_radv_extract(copy, one_end, &bad) == NVMTL_RADV_ERR_NO_SHADER);
+    }
+
+    /* NULL and empty are refused, not crashed. */
+    {
+        nvmtl_radv_extraction bad;
+        CHECK(nvmtl_radv_extract(NULL, 100, &bad) == NVMTL_RADV_ERR_ARG);
+        CHECK(nvmtl_radv_extract(cache, 0, &bad) != NVMTL_RADV_OK);
+    }
+}
+
+/* ---- Stage 2 Phase 1: nvmtl_native_compute eligibility and fallback state machine --------------------------------- */
+
+static void test_native_cb_state_machine(void)
+{
+    nvmtl_native_dispatch good;
+    memset(&good, 0, sizeof good);
+    good.n_storage_buffers = 3;
+    good.wave_size = 32;
+    good.isa_gpu_va = 0x0000000200000000ull;
+
+    /* A process that never asked for native opens into FALLBACK, so nothing accumulates native dispatches. */
+    {
+        nvmtl_native_cb cb;
+        nvmtl_native_cb_begin(&cb, NVMTL_BACKEND_RADV);
+        CHECK_EQ_U32(cb.state, NVMTL_NATIVE_CB_FALLBACK);
+        CHECK_EQ_U32(cb.why, NVMTL_NATIVE_FALLBACK_DISABLED);
+        CHECK(nvmtl_native_cb_note_dispatch(&cb, &good) != NVMTL_NATIVE_OK);
+        nvmtl_native_fallback why = NVMTL_NATIVE_OK;
+        CHECK(nvmtl_native_cb_finish(&cb, &why) == NVMTL_BACKEND_RADV);
+        CHECK_EQ_U32(why, NVMTL_NATIVE_FALLBACK_DISABLED);
+    }
+
+    /* A native process with only eligible dispatches finishes NATIVE. */
+    {
+        nvmtl_native_cb cb;
+        nvmtl_native_cb_begin(&cb, NVMTL_BACKEND_NATIVE);
+        CHECK_EQ_U32(cb.state, NVMTL_NATIVE_CB_ELIGIBLE);
+        CHECK_EQ_U32(nvmtl_native_cb_note_dispatch(&cb, &good), NVMTL_NATIVE_OK);
+        CHECK_EQ_U32(nvmtl_native_cb_note_dispatch(&cb, &good), NVMTL_NATIVE_OK);
+        CHECK_EQ_U32(cb.native_dispatches, 2u);
+        CHECK_EQ_U32(cb.total_dispatches, 2u);
+        nvmtl_native_fallback why = NVMTL_NATIVE_FALLBACK_REASON_COUNT;
+        CHECK(nvmtl_native_cb_finish(&cb, &why) == NVMTL_BACKEND_NATIVE);
+        CHECK_EQ_U32(why, NVMTL_NATIVE_OK);
+    }
+
+    /* A buffer that binds a texture is radv, with the texture reason, even if every dispatch was otherwise eligible. */
+    {
+        nvmtl_native_cb cb;
+        nvmtl_native_cb_begin(&cb, NVMTL_BACKEND_NATIVE);
+        CHECK_EQ_U32(nvmtl_native_cb_note_dispatch(&cb, &good), NVMTL_NATIVE_OK);
+        nvmtl_native_cb_note_texture(&cb);
+        CHECK_EQ_U32(cb.state, NVMTL_NATIVE_CB_FALLBACK);
+        CHECK_EQ_U32(cb.why, NVMTL_NATIVE_FALLBACK_TEXTURE);
+        /* A later eligible dispatch cannot resurrect it. */
+        CHECK(nvmtl_native_cb_note_dispatch(&cb, &good) != NVMTL_NATIVE_OK);
+        CHECK_EQ_U32(cb.state, NVMTL_NATIVE_CB_FALLBACK);
+        nvmtl_native_fallback why = NVMTL_NATIVE_OK;
+        CHECK(nvmtl_native_cb_finish(&cb, &why) == NVMTL_BACKEND_RADV);
+        CHECK_EQ_U32(why, NVMTL_NATIVE_FALLBACK_TEXTURE);
+    }
+
+    /* The FIRST reason wins: a texture then an indirect dispatch records the texture. */
+    {
+        nvmtl_native_cb cb;
+        nvmtl_native_cb_begin(&cb, NVMTL_BACKEND_NATIVE);
+        nvmtl_native_cb_note_texture(&cb);
+        nvmtl_native_cb_note_indirect(&cb);
+        nvmtl_native_fallback why = NVMTL_NATIVE_OK;
+        CHECK(nvmtl_native_cb_finish(&cb, &why) == NVMTL_BACKEND_RADV);
+        CHECK_EQ_U32(why, NVMTL_NATIVE_FALLBACK_TEXTURE);
+    }
+
+    /* A per-dispatch refusal (an indirect dispatch described on the dispatch) also falls the buffer back. */
+    {
+        nvmtl_native_cb cb;
+        nvmtl_native_cb_begin(&cb, NVMTL_BACKEND_NATIVE);
+        nvmtl_native_dispatch ind = good;
+        ind.indirect = 1;
+        CHECK_EQ_U32(nvmtl_native_cb_note_dispatch(&cb, &ind), NVMTL_NATIVE_FALLBACK_INDIRECT);
+        CHECK_EQ_U32(cb.state, NVMTL_NATIVE_CB_FALLBACK);
+        CHECK_EQ_U32(cb.why, NVMTL_NATIVE_FALLBACK_INDIRECT);
+        CHECK_EQ_U32(cb.native_dispatches, 0u);
+        CHECK_EQ_U32(cb.total_dispatches, 1u);
+    }
+
+    /* A wave64 NN dispatch falls back with the wave-size reason. */
+    {
+        nvmtl_native_cb cb;
+        nvmtl_native_cb_begin(&cb, NVMTL_BACKEND_NATIVE);
+        nvmtl_native_dispatch nn = good;
+        nn.nn_shader = 1;
+        nn.wave_size = 64;
+        CHECK_EQ_U32(nvmtl_native_cb_note_dispatch(&cb, &nn), NVMTL_NATIVE_FALLBACK_WAVE_SIZE);
+    }
+
+    /* An empty eligible buffer is radv: there is nothing to submit. */
+    {
+        nvmtl_native_cb cb;
+        nvmtl_native_cb_begin(&cb, NVMTL_BACKEND_NATIVE);
+        nvmtl_native_fallback why = NVMTL_NATIVE_OK;
+        CHECK(nvmtl_native_cb_finish(&cb, &why) == NVMTL_BACKEND_RADV);
+    }
+
+    /* The stats fold a finished buffer into the right counters. */
+    {
+        nvmtl_native_stats s;
+        nvmtl_native_stats_reset(&s);
+        nvmtl_native_cb cb;
+        nvmtl_native_cb_begin(&cb, NVMTL_BACKEND_NATIVE);
+        CHECK_EQ_U32(nvmtl_native_cb_note_dispatch(&cb, &good), NVMTL_NATIVE_OK);
+        CHECK_EQ_U32(nvmtl_native_cb_note_dispatch(&cb, &good), NVMTL_NATIVE_OK);
+        nvmtl_native_fallback why = NVMTL_NATIVE_OK;
+        (void)nvmtl_native_cb_finish(&cb, &why);
+        nvmtl_native_stats_note_cb(&s, &cb, why);
+        CHECK_EQ_U32(s.cb_native, 1u);
+        CHECK_EQ_U32(s.dispatches_native, 2u);
+
+        nvmtl_native_cb cb2;
+        nvmtl_native_cb_begin(&cb2, NVMTL_BACKEND_NATIVE);
+        nvmtl_native_cb_note_texture(&cb2);
+        (void)nvmtl_native_cb_note_dispatch(&cb2, &good);
+        why = NVMTL_NATIVE_OK;
+        (void)nvmtl_native_cb_finish(&cb2, &why);
+        nvmtl_native_stats_note_cb(&s, &cb2, why);
+        CHECK_EQ_U32(s.cb_fallback, 1u);
+        CHECK_EQ_U32(s.cb_fallback_reason[NVMTL_NATIVE_FALLBACK_TEXTURE], 1u);
+        CHECK_EQ_U32(s.dispatches_radv, 1u);
+    }
+}
+
+/* ---- Stage 2 Phase 1: the batched native submit against the mock transport --------------------------------------- */
+
+static void test_native_submit_batch_mock(void)
+{
+    static uint32_t ib[8192];
+    nvmtl_mock_transport m;
+    nvmtl_mock_init(&m);
+    nvmtl_pm4_transport t = nvmtl_mock_ops(&m);
+
+    uint32_t ctx = 0;
+    CHECK(t.ctx_create(t.ctx, &ctx));
+
+    /* Build a 4-dispatch chained batch, all eligible. */
+    nvmtl_pm4_bda_dispatch ds[4];
+    int barriers[4] = { 0, 1, 1, 1 };
+    for (int i = 0; i < 4; i++) {
+        memset(&ds[i], 0, sizeof ds[i]);
+        make_stage1c(&ds[i].d);
+        ds[i].d.user_data[6] = 200u + (uint32_t)i;
+    }
+
+    nvmtl_native_batch_request req;
+    memset(&req, 0, sizeof req);
+    req.dispatches = ds;
+    req.n_dispatches = 4;
+    req.barriers = barriers;
+    req.ib = ib;
+    req.ib_capacity_dwords = 8192;
+    req.ib_gpu_va = NVMTL_MOCK_VA_BASE + 0x1000u;
+    req.ip = NVMTL_PM4_IP_COMPUTE;
+    req.timeout_ns = 1000000000ull;
+
+    nvmtl_native_batch_result res;
+    CHECK(nvmtl_native_submit_batch(&t, ctx, &req, &res) == NVMTL_PM4_OK);
+    CHECK(res.retired == 1);
+    CHECK(res.ib_dwords > 0);
+    CHECK_EQ_U32(m.n_submits, 1u);        /* ONE submit for the whole batch */
+    CHECK_EQ_U32(m.last_ip, NVMTL_PM4_IP_COMPUTE);
+    CHECK_EQ_U32(m.last_ib_dwords, (uint32_t)res.ib_dwords);
+    CHECK_EQ_U32(m.last_ib_va, req.ib_gpu_va);
+
+    /* The submitted bytes pass the gate. */
+    CHECK(nvmtl_pm4_validate_ib(ib, res.ib_dwords, NULL) == NVMTL_PM4_OK);
+
+    /* A refused dispatch submits NOTHING. */
+    {
+        nvmtl_pm4_bda_dispatch bad[2];
+        memset(bad, 0, sizeof bad);
+        make_stage1c(&bad[0].d);
+        make_stage1c(&bad[1].d);
+        bad[1].d.wave_size = 64;
+        nvmtl_native_batch_request r2 = req;
+        r2.dispatches = bad;
+        r2.n_dispatches = 2;
+        r2.barriers = NULL;
+        const uint32_t submits_before = m.n_submits;
+        CHECK(nvmtl_native_submit_batch(&t, ctx, &r2, &res) == NVMTL_PM4_ERR_STATE);
+        CHECK_EQ_U32(m.n_submits, submits_before);
+    }
+
+    /* A bad IB address is refused before encoding. */
+    {
+        nvmtl_native_batch_request r3 = req;
+        r3.ib_gpu_va = 0;
+        CHECK(nvmtl_native_submit_batch(&t, ctx, &r3, &res) == NVMTL_PM4_ERR_ARG);
+        r3.ib_gpu_va = NVMTL_MOCK_VA_BASE + 2u;   /* not 4-byte aligned */
+        CHECK(nvmtl_native_submit_batch(&t, ctx, &r3, &res) == NVMTL_PM4_ERR_ARG);
+    }
+
+    /* A transport that refuses the submit propagates as TRANSPORT, and the fence is never waited. */
+    {
+        m.fail_submit = 1;
+        CHECK(nvmtl_native_submit_batch(&t, ctx, &req, &res) == NVMTL_PM4_ERR_TRANSPORT);
+        m.fail_submit = 0;
+    }
+
+    /* A transport whose fence never retires is also TRANSPORT. */
+    {
+        m.fail_wait = 1;
+        CHECK(nvmtl_native_submit_batch(&t, ctx, &req, &res) == NVMTL_PM4_ERR_TRANSPORT);
+        m.fail_wait = 0;
+    }
+}
+
 int main(void)
 {
     test_selection_default_is_radv();
@@ -1510,6 +2354,21 @@ int main(void)
     test_stage1c_refusals();
     test_stage1c_bda_user_data();
     test_stage1c_extracted_headers();
+
+    /* Stage 2 Phase 1: the multi-dispatch single-IB batch engine. */
+    test_batch_event_write_encoding();
+    test_batch_sizes();
+    test_batch_gate_rejects();
+    test_batch_refusals();
+    test_batch_same_pipeline_fast_path();
+    test_batch_validate_ib_standalone();
+
+    /* Stage 2 Phase 1: the pure-C radv_shader_binary_legacy decoder. */
+    test_radv_binary_decoder();
+
+    /* Stage 2 Phase 1: nvmtl_native_compute eligibility, fallback and the batched mock submit. */
+    test_native_cb_state_machine();
+    test_native_submit_batch_mock();
 
     if (g_failures) {
         fprintf(stderr, "\n%d of %d checks FAILED\n", g_failures, g_checks);
