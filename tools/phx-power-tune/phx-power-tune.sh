@@ -38,6 +38,27 @@ CPPC_BOOST=1
 CPPC_MIN=-2
 CPPC_MAX=-2
 CPPC_EPP=128
+# Opt-in boot-persistent SDMA0 unhalt + GFXOFF (Stage 2; strict default 0 = no behavior change)
+PHX_SDMA_UNHALT=0
+PHX_GFXOFF=0
+SDMA_OFF="${PHX_TUNE_SDMA_OFF:-/Users/Shared/gpu/phxsdma-off}"
+GFXOFF_OFF="${PHX_TUNE_GFXOFF_OFF:-/Users/Shared/gpu/phxgfxoff-off}"
+GFXOFF_PENDING="${PHX_TUNE_GFXOFF_PENDING:-/var/db/phxgfxoff.pending}"
+GFXOFF_SETTLE_S="${PHX_TUNE_GFXOFF_SETTLE_S:-60}"
+PHXCTL_BIN="${PHX_TUNE_PHXCTL:-/Users/Shared/phx-v2/gpu/phxctl/phxctl}"
+UNSAFE_EPP="${PHX_TUNE_UNSAFE_EPP:-0}"
+
+for arg in "$@"; do
+    case "$arg" in
+        --dry-run) DRY_RUN=1 ;;
+        --unsafe-epp) UNSAFE_EPP=1 ;;
+        -h|--help)
+            echo "Usage: phx-power-tune.sh [--dry-run] [--unsafe-epp]"
+            echo "Environment: PHX_TUNE_DRY_RUN=1 PHX_TUNE_CONF=... (see conf keys)"
+            exit 0 ;;
+        *) echo "WARN: ignoring unknown argument: $arg" >&2 ;;
+    esac
+done
 
 log() {
     local ts
@@ -81,7 +102,19 @@ load_conf() {
             CPPC_BOOST)  in_range "$val" 0 1     && CPPC_BOOST="$val"  || log "WARN: CPPC_BOOST out of range: $val" ;;
             CPPC_MIN)    in_range "$val" -2 255  && CPPC_MIN="$val"    || log "WARN: CPPC_MIN out of range: $val" ;;
             CPPC_MAX)    in_range "$val" -2 255  && CPPC_MAX="$val"    || log "WARN: CPPC_MAX out of range: $val" ;;
-            CPPC_EPP)    in_range "$val" -1 255  && CPPC_EPP="$val"    || log "WARN: CPPC_EPP out of range: $val" ;;
+            CPPC_EPP)
+                if in_range "$val" -1 255; then
+                    if [ "$val" -lt 96 ] && [ "$UNSAFE_EPP" != "1" ]; then
+                        log "ERROR: refusing CPPC_EPP=$val (<96 trips debug.phx_pm_throttler=1 and clamps CPU; keeping 128; use --unsafe-epp to override)"
+                        CPPC_EPP=128
+                    else
+                        CPPC_EPP="$val"
+                    fi
+                else
+                    log "WARN: CPPC_EPP out of range: $val"
+                fi ;;
+            PHX_SDMA_UNHALT) in_range "$val" 0 1 && PHX_SDMA_UNHALT="$val" || log "WARN: PHX_SDMA_UNHALT out of range: $val" ;;
+            PHX_GFXOFF)      in_range "$val" 0 1 && PHX_GFXOFF="$val"      || log "WARN: PHX_GFXOFF out of range: $val" ;;
             *)           log "WARN: unknown config key $key" ;;
         esac
     done <"$CONF"
@@ -177,6 +210,260 @@ v2_gate() {
     return 0
 }
 
+# ---- Opt-in SDMA0 unhalt + GFXOFF (Stage 2; both config keys default 0) ----
+# Guards, all fail-safe: v2 boot-state/pm-ready gate passed, all kill switches
+# absent, all five Phx fault counters == 0, boot-loop marker written BEFORE any
+# SDMA0/GFXOFF write and cleared ONLY after the healthy steady-state window,
+# and CPPC_EPP kept >= 96 (128 default). Default 0 skips this block entirely.
+GATE_OK=0
+SDMA_UNHALT_APPLIED=0
+GFXOFF_ARMED=0
+F32_ORIG=""
+CNTL_ORIG=""
+CGCG_ORIG=""
+ws_before=""
+
+is_hex_reg() {
+    case "$1" in
+        0x[0-9a-fA-F]*) return 0 ;;
+        0X[0-9a-fA-F]*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+optin_enabled() {
+    [ "$PHX_SDMA_UNHALT" = "1" ] || [ "$PHX_GFXOFF" = "1" ]
+}
+
+plan_gfxoff_optin_dry_run() {
+    optin_enabled || return 0
+    log "DRY_RUN: opt-in requested PHX_SDMA_UNHALT=$PHX_SDMA_UNHALT PHX_GFXOFF=$PHX_GFXOFF"
+    if [ -e "$SDMA_OFF" ] || [ -e "$GFXOFF_OFF" ]; then
+        log "DRY_RUN: GFXOFF/SDMA opt-in skipped (kill switch present: $SDMA_OFF or $GFXOFF_OFF)"
+        return 0
+    fi
+    if [ -e "$GFXOFF_PENDING" ]; then
+        log "DRY_RUN: GFXOFF/SDMA opt-in refused (boot-loop marker exists: $GFXOFF_PENDING)"
+        return 0
+    fi
+    log "DRY_RUN: would write $GFXOFF_PENDING before any SDMA0/GFXOFF write"
+    if [ "$PHX_SDMA_UNHALT" = "1" ]; then
+        log "DRY_RUN: phxctl wreg 0xF89A clear bit0; 0x127C set bit28; 0x12BC set bit1 (readback verified)"
+    fi
+    if [ "$PHX_GFXOFF" = "1" ]; then
+        log "DRY_RUN: sysctl -w debug.phx_gfxoff_ms=500; sysctl -w debug.phx_gfxoff=1; wait ${GFXOFF_SETTLE_S}s healthy; clear $GFXOFF_PENDING"
+    fi
+    return 0
+}
+
+phxctl_reg_read() {
+    local reg="$1" out line val
+    [ -x "$PHXCTL_BIN" ] || return 1
+    out="$("$PHXCTL_BIN" regs "$reg" 2>/dev/null)" || return 1
+    line="$(printf '%s\n' "$out" | grep -i "0x0*${reg#0x}" | head -n1)"
+    [ -n "$line" ] || line="$out"
+    val="$(printf '%s\n' "$line" | sed -n 's/.*: *\(0x[0-9a-fA-F][0-9a-fA-F]*\).*/\1/p' | head -n1)"
+    [ -n "$val" ] || return 1
+    printf '%s\n' "$val"
+}
+
+phxctl_reg_write() {
+    local reg="$1" val="$2" out
+    [ -x "$PHXCTL_BIN" ] || return 1
+    out="$("$PHXCTL_BIN" wreg "$reg" "$val" 2>&1)" || return 1
+    case "$out" in
+        *"kr 0x00000000"*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+gf_faults_zero() {
+    local c v
+    for c in debug.phx_pm_errors debug.phx_hang_kills debug.phx_soft_resets debug.phx_uma_vram_faults debug.phxfb_zc_faults; do
+        v="$(sget "$c")"; v="${v:-0}"
+        if [ "$v" != "0" ]; then
+            log "GFXOFF/SDMA guard: fault counter $c=$v (must be 0)"
+            return 1
+        fi
+    done
+    return 0
+}
+
+gf_health_check() {
+    local ws_now c v
+    if [ -e "$SDMA_OFF" ] || [ -e "$GFXOFF_OFF" ]; then
+        log "GFXOFF/SDMA health: kill switch appeared ($SDMA_OFF / $GFXOFF_OFF)"
+        return 1
+    fi
+    ws_now="$(pgrep -x WindowServer | head -n1 || echo 0)"
+    if [ "$ws_now" != "$ws_before" ]; then
+        log "GFXOFF/SDMA health: WindowServer PID changed $ws_before->$ws_now"
+        return 1
+    fi
+    for c in debug.phx_pm_errors debug.phx_hang_kills debug.phx_soft_resets debug.phx_uma_vram_faults debug.phxfb_zc_faults; do
+        v="$(sget "$c")"; v="${v:-0}"
+        if [ "$v" != "0" ]; then
+            log "GFXOFF/SDMA health: fault counter $c=$v"
+            return 1
+        fi
+    done
+    if [ "$PHX_GFXOFF" = "1" ]; then
+        v="$(sget debug.phx_gfxoff_errors)"; v="${v:-0}"
+        if [ "$v" != "0" ]; then
+            log "GFXOFF/SDMA health: debug.phx_gfxoff_errors=$v"
+            return 1
+        fi
+        v="$(sget debug.phx_gfxoff_reason)"; v="${v:-0}"
+        if [ "$v" != "0" ]; then
+            log "GFXOFF/SDMA health: debug.phx_gfxoff_reason=$v"
+            return 1
+        fi
+        v="$(sget debug.phx_gfxoff_state)"
+        if [ "$v" = "3" ]; then
+            log "GFXOFF/SDMA health: debug.phx_gfxoff_state=3 (refused)"
+            return 1
+        fi
+    fi
+    return 0
+}
+
+restore_sdma_regs() {
+    [ "$SDMA_UNHALT_APPLIED" = "1" ] || return 0
+    if is_hex_reg "$F32_ORIG"; then
+        phxctl_reg_write 0xF89A "$(printf '0x%08x' $(( (F32_ORIG | 1) & 0xFFFFFFFF )))" >/dev/null 2>&1 || true
+    fi
+    if is_hex_reg "$CNTL_ORIG"; then
+        phxctl_reg_write 0x127C "$(printf '0x%08x' $(( CNTL_ORIG & 0xFFFFFFFF )))" >/dev/null 2>&1 || true
+    fi
+    if is_hex_reg "$CGCG_ORIG"; then
+        phxctl_reg_write 0x12BC "$(printf '0x%08x' $(( CGCG_ORIG & 0xFFFFFFFF )))" >/dev/null 2>&1 || true
+    fi
+    SDMA_UNHALT_APPLIED=0
+    log "GFXOFF/SDMA cleanup: restored SDMA0 registers (halt/ctrl/cgcg)"
+}
+
+run_gfxoff_optin() {
+    optin_enabled || return 0
+    log "GFXOFF/SDMA opt-in requested (PHX_SDMA_UNHALT=$PHX_SDMA_UNHALT PHX_GFXOFF=$PHX_GFXOFF)"
+    if [ -e "$SDMA_OFF" ] || [ -e "$GFXOFF_OFF" ]; then
+        log "GFXOFF/SDMA skipped: kill switch present ($SDMA_OFF or $GFXOFF_OFF)"
+        return 0
+    fi
+    if [ "$GATE_OK" != "1" ]; then
+        log "GFXOFF/SDMA skipped: v2 boot-state/pm-ready gate did not pass"
+        return 0
+    fi
+    if ! gf_faults_zero; then
+        log "GFXOFF/SDMA skipped: pre-existing Phx fault counter is non-zero"
+        return 0
+    fi
+    if [ -e "$GFXOFF_PENDING" ]; then
+        log "GFXOFF/SDMA REFUSED: boot-loop marker $GFXOFF_PENDING exists from a previous boot; inspect before removing"
+        return 0
+    fi
+    if [ "$CPPC_EPP" -lt 96 ] && [ "$UNSAFE_EPP" != "1" ]; then
+        log "GFXOFF/SDMA skipped: CPPC_EPP=$CPPC_EPP violates safe minimum 96"
+        return 0
+    fi
+    if [ ! -x "$PHXCTL_BIN" ]; then
+        log "GFXOFF/SDMA skipped: PHXCTL_BIN=$PHXCTL_BIN not executable; cannot verify SDMA0 state"
+        return 0
+    fi
+    if ! (umask 022; printf 'pid=%s started=%s\n' "$$" "$(date +%s)" > "$GFXOFF_PENDING") 2>/dev/null; then
+        log "GFXOFF/SDMA skipped: cannot create boot-loop marker $GFXOFF_PENDING"
+        return 0
+    fi
+    log "GFXOFF/SDMA: wrote boot-loop marker $GFXOFF_PENDING"
+    ws_before="$(pgrep -x WindowServer | head -n1 || echo 0)"
+    SDMA_UNHALT_APPLIED=0
+    GFXOFF_ARMED=0
+    if ! F32_ORIG="$(phxctl_reg_read 0xF89A)" || ! is_hex_reg "$F32_ORIG"; then
+        log "ERROR: GFXOFF/SDMA failed reading SDMA0_F32_CNTL; aborting (marker left)"
+        return 1
+    fi
+    if ! CNTL_ORIG="$(phxctl_reg_read 0x127C)" || ! is_hex_reg "$CNTL_ORIG"; then
+        log "ERROR: GFXOFF/SDMA failed reading SDMA0_CNTL; aborting (marker left)"
+        return 1
+    fi
+    if ! CGCG_ORIG="$(phxctl_reg_read 0x12BC)" || ! is_hex_reg "$CGCG_ORIG"; then
+        log "ERROR: GFXOFF/SDMA failed reading SDMA0_RLC_CGCG_CTRL; aborting (marker left)"
+        return 1
+    fi
+
+    if [ "$PHX_SDMA_UNHALT" = "1" ]; then
+        f32_new=$(( (F32_ORIG & ~1) & 0xFFFFFFFF ))
+        cntl_new=$(( (CNTL_ORIG | 0x10000000) & 0xFFFFFFFF ))
+        cgcg_new=$(( (CGCG_ORIG | 0x2) & 0xFFFFFFFF ))
+        if ! phxctl_reg_write 0xF89A "$(printf '0x%08x' "$f32_new")"; then
+            log "ERROR: SDMA0 unhalt write F32_CNTL failed (marker left at $GFXOFF_PENDING)"
+            return 1
+        fi
+        SDMA_UNHALT_APPLIED=1
+        if ! phxctl_reg_write 0x127C "$(printf '0x%08x' "$cntl_new")"; then
+            log "ERROR: SDMA0 unhalt write CNTL failed (marker left at $GFXOFF_PENDING)"
+            restore_sdma_regs
+            return 1
+        fi
+        if ! phxctl_reg_write 0x12BC "$(printf '0x%08x' "$cgcg_new")"; then
+            log "ERROR: SDMA0 unhalt write RLC_CGCG_CTRL failed (marker left at $GFXOFF_PENDING)"
+            restore_sdma_regs
+            return 1
+        fi
+        rb_f32="$(phxctl_reg_read 0xF89A || true)"
+        rb_cntl="$(phxctl_reg_read 0x127C || true)"
+        rb_cgcg="$(phxctl_reg_read 0x12BC || true)"
+        if ! is_hex_reg "$rb_f32" || ! is_hex_reg "$rb_cntl" || ! is_hex_reg "$rb_cgcg" || \
+           [ $(( rb_f32 & 1 )) -ne 0 ] || [ $(( rb_cntl & 0x10000000 )) -eq 0 ] || [ $(( rb_cgcg & 2 )) -eq 0 ]; then
+            log "ERROR: SDMA0 unhalt readback verification failed (F32=$rb_f32 CNTL=$rb_cntl CGCG=$rb_cgcg; marker left at $GFXOFF_PENDING)"
+            restore_sdma_regs
+            return 1
+        fi
+        log "SDMA0 unhalt OK: F32=$rb_f32 CNTL=$rb_cntl CGCG=$rb_cgcg"
+    else
+        if [ $(( F32_ORIG & 1 )) -ne 0 ] || [ $(( CNTL_ORIG & 0x10000000 )) -eq 0 ] || [ $(( CGCG_ORIG & 2 )) -eq 0 ]; then
+            log "ERROR: SDMA0 halted/CGCG not ready (F32=$F32_ORIG CNTL=$CNTL_ORIG CGCG=$CGCG_ORIG); enable PHX_SDMA_UNHALT=1 or unhalt at boot (marker left at $GFXOFF_PENDING)"
+            return 1
+        fi
+    fi
+
+    if [ "$PHX_GFXOFF" = "1" ]; then
+        if ! sset debug.phx_gfxoff_ms 500; then
+            log "ERROR: failed setting debug.phx_gfxoff_ms=500 (marker left at $GFXOFF_PENDING)"
+            restore_sdma_regs
+            return 1
+        fi
+        if ! sset debug.phx_gfxoff 1; then
+            log "ERROR: failed setting debug.phx_gfxoff=1 (marker left at $GFXOFF_PENDING)"
+            sset debug.phx_gfxoff 0 || true
+            restore_sdma_regs
+            return 1
+        fi
+        GFXOFF_ARMED=1
+    fi
+
+    healthy=1
+    gf_health_check || healthy=0
+    remaining="$GFXOFF_SETTLE_S"
+    while [ "$healthy" = "1" ] && [ "$remaining" -gt 0 ]; do
+        step=5
+        [ "$remaining" -lt "$step" ] && step="$remaining"
+        sleep "$step"
+        remaining=$((remaining - step))
+        gf_health_check || healthy=0
+    done
+    if [ "$healthy" != "1" ]; then
+        log "ERROR: GFXOFF/SDMA steady-state guard failed; disabling debug.phx_gfxoff and restoring SDMA0; marker left at $GFXOFF_PENDING"
+        if [ "$GFXOFF_ARMED" = "1" ]; then
+            sset debug.phx_gfxoff 0 || true
+        fi
+        restore_sdma_regs
+        return 1
+    fi
+    rm -f "$GFXOFF_PENDING" 2>/dev/null || true
+    log "GFXOFF/SDMA stable for ${GFXOFF_SETTLE_S}s: ws=$ws_before gfxoff_state=$(sget debug.phx_gfxoff_state) entries=$(sget debug.phx_gfxoff_entries) wakes=$(sget debug.phx_gfxoff_wakes) errors=$(sget debug.phx_gfxoff_errors); cleared $GFXOFF_PENDING"
+    return 0
+}
+
 # Ensure log is readable without root
 touch "$LOG" 2>/dev/null && chmod 0644 "$LOG" 2>/dev/null || true
 
@@ -193,6 +480,10 @@ if [ "$(sget kern.safeboot)" = "1" ]; then
 fi
 
 load_conf
+if [ "$CPPC_EPP" -lt 96 ] && [ "$UNSAFE_EPP" != "1" ]; then
+    log "ERROR: CPPC_EPP=$CPPC_EPP violates safe minimum 96; forcing 128"
+    CPPC_EPP=128
+fi
 if ! v2_gate_present; then
     V2_MODE="legacy"
     log "v2 gate: $V2_GATE absent: keeping the legacy state==1 gate"
@@ -202,7 +493,7 @@ else
     V2_MODE="refuse"
     log "WARN: unusable v2 gate path $V2_GATE: skipping GPU PM (CPPC stays independent)"
 fi
-log "target config: PM_CG=$PM_CG PM_MODE=$PM_MODE PM_GFX_MAX=$PM_GFX_MAX CPPC_ENABLE=$CPPC_ENABLE CPPC_BOOST=$CPPC_BOOST CPPC_MIN=$CPPC_MIN CPPC_MAX=$CPPC_MAX CPPC_EPP=$CPPC_EPP"
+log "target config: PM_CG=$PM_CG PM_MODE=$PM_MODE PM_GFX_MAX=$PM_GFX_MAX CPPC_ENABLE=$CPPC_ENABLE CPPC_BOOST=$CPPC_BOOST CPPC_MIN=$CPPC_MIN CPPC_MAX=$CPPC_MAX CPPC_EPP=$CPPC_EPP PHX_SDMA_UNHALT=$PHX_SDMA_UNHALT PHX_GFXOFF=$PHX_GFXOFF"
 
 if [ "$DRY_RUN" = "1" ]; then
     sset debug.phx_pm_gfx_max "$PM_GFX_MAX"
@@ -214,6 +505,7 @@ if [ "$DRY_RUN" = "1" ]; then
     sset debug.phx_cppc_max "$CPPC_MAX"
     sset debug.phx_cppc_epp "$CPPC_EPP"
     sset debug.phx_cppc_apply 1
+    plan_gfxoff_optin_dry_run
     log "dry-run complete"
     exit 0
 fi
@@ -252,6 +544,7 @@ log "post-wait (${waited}s): phxboot_pending=$([ -e "$PHXBOOT_MARK" ] && echo 1 
 # The counters are compared before and after; one a kext does not export reads as 0 and never trips.
 pm_state="$(sget debug.phx_pm_state)"
 if [ "$pm_state" = "1" ] && v2_gate; then
+    GATE_OK=1
     ws_before="$(pgrep -x WindowServer | head -n1 || echo 0)"
     err_before="$(sget debug.phx_pm_errors)"; err_before="${err_before:-0}"
     hang_before="$(sget debug.phx_hang_kills)"; hang_before="${hang_before:-0}"
@@ -302,6 +595,15 @@ if [ "$cppc_sup" = "1" ] && [ "$CPPC_ENABLE" = "1" ]; then
     fi
 else
     log "INFO: PhxCPPC skipped (supported=${cppc_sup:-missing}, CPPC_ENABLE=$CPPC_ENABLE)"
+fi
+
+# ---- 3. Optional boot-persistent SDMA0 unhalt + GFXOFF (default off) ----
+if optin_enabled; then
+    if ! run_gfxoff_optin; then
+        log "ERROR: GFXOFF/SDMA opt-in failed; base PM/CPPC tuning remains applied, opt-in disabled/restored"
+        log "done"
+        exit 1
+    fi
 fi
 
 log "done"
