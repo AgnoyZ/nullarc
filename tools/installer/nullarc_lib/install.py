@@ -16,6 +16,7 @@ The mutating paths are deliberately conservative:
 
 from __future__ import annotations
 
+import hashlib
 import os
 import plistlib
 import shutil
@@ -23,9 +24,11 @@ import stat
 from dataclasses import dataclass, field
 from typing import Any, Iterable
 
+from . import kext_policy
 from . import model
 from . import ota
 from . import trust
+from . import upgrade_guard as guard
 from .manifest import Entry, Manifest, RollbackError, Transaction, restore_manifest
 
 # Execution order.  nvrm-conf and nvmtl are applied before the AuxKC rebuild
@@ -63,12 +66,20 @@ class Context:
     efi_mount: str | None = None
     require_ocvalidate: bool = True
     components: list[str] = field(default_factory=list)
+    command: str = "install"
+    sync_kext_policy: bool | None = None
+    install_guards: bool = False
+    no_guards: bool = False
+    no_lastgood: bool = False
+    efi_device_for_ota: str = ""
+    quiet: bool = False
 
     def r(self, live_path: str) -> str:
         return model.rooted(self.root, live_path)
 
     def say(self, message: str) -> None:
-        print(message, flush=True)
+        if not self.quiet:
+            print(message, flush=True)
 
 
 # --------------------------------------------------------------------------- #
@@ -295,30 +306,42 @@ def step_nvrm(ctx: Context, txn: Transaction) -> dict[str, Any]:
     canonical = ctx.r(model.NVRM_CONF)
     alias = ctx.r(model.NVRM_CONF_ALIAS)
     if ctx.dry_run:
-        ctx.say("  [plan] nvrm610.conf: write %s in place (same inode) from %s" % (
-            model.NVRM_CONF, src))
+        ctx.say("  [plan] nvrm610.conf: write %s in place (same inode) from %s, "
+                "keeping safe marked user settings" % (model.NVRM_CONF, src))
         return {"step": "nvrm-conf", "planned": True}
     existed = os.path.exists(canonical)
     before_inode = os.stat(canonical).st_ino if existed else 0
     before_sha = _sha(canonical) if existed else ""
     txn.snapshot_hardlink_pair("nvrm-conf", model.NVRM_CONF, model.NVRM_CONF_ALIAS)
     # snapshot_hardlink_pair already snapshots the canonical path.
-    data = open(src, "rb").read()
+    staged_text = open(src, "r", encoding="utf-8", errors="replace").read()
+    existing_text = open(canonical, "r", encoding="utf-8", errors="replace").read() if existed else ""
+    merged_text, merge_info = guard.merge_nvrm_conf(staged_text, existing_text)
+    data = merged_text.encode("utf-8")
     mode = stat.S_IMODE(os.stat(canonical).st_mode) if existed else 0o644
     after_inode = model.write_in_place(canonical, data, mode)
     if existed and after_inode != before_inode:
         raise InstallError("nvrm610.conf inode changed (%d -> %d)" % (before_inode, after_inode))
     new_sha = _sha(canonical)
-    if new_sha != _sha(src):
-        raise InstallError("nvrm610.conf content did not match the staged file")
+    expected_sha = hashlib.sha256(data).hexdigest()
+    if new_sha != expected_sha:
+        raise InstallError("nvrm610.conf content did not match the staged/merged data")
     if os.path.exists(alias):
         if _sha(alias) != new_sha:
             raise InstallError("nvrm610.conf hardlink partner did not see the update")
         if existed and os.stat(alias).st_ino != after_inode:
             raise InstallError("nvrm610.conf hardlink partner lost its inode link")
+    for note in merge_info.get("notes", []):
+        ctx.say("  [--] nvrm610.conf: %s" % note)
+    if merge_info.get("kept"):
+        ctx.say("  [ok] nvrm610.conf: preserved %d marked user setting(s)" %
+                len(merge_info["kept"]))
     ctx.say("  [ok] nvrm610.conf written in place (inode %d preserved)" % after_inode)
     return {"step": "nvrm-conf", "inode": after_inode, "before_inode": before_inode,
-            "before_sha256": before_sha, "sha256": new_sha}
+            "before_sha256": before_sha, "sha256": new_sha,
+            "preserved_settings": merge_info.get("kept", []),
+            "dropped_settings": len(merge_info.get("dropped", [])),
+            "notes": merge_info.get("notes", [])}
 
 
 def _sign_stage_plugin(ctx: Context, txn: Transaction, src: str) -> str:
@@ -344,13 +367,19 @@ def step_nvmtl(ctx: Context, txn: Transaction) -> dict[str, Any]:
     alias = ctx.r(model.PLUGIN_ALIAS)
     if ctx.dry_run:
         ctx.say("  [plan] nvmtl: verify embedded images, sign a private copy, verify "
-                "in stage, atomically swap %s (new inode), ensure alias %s" %
+                "in stage, atomically swap %s (new inode), ensure alias %s, "
+                "preserve app-profiles.conf" %
                 (model.PLUGIN_BUNDLE, model.PLUGIN_ALIAS))
         if _nmtrust_active(ctx):
             ctx.say("  [plan] nvmtl: regenerate NMTrustList.kext from the installed PhxGPU "
                     "tree (strict AMFI)")
         return {"step": "nvmtl", "planned": True}
     layout = _verify_plugin_layout(src)
+    app_profiles_report = guard.snapshot_app_profiles(ctx, txn)
+    if app_profiles_report.get("present"):
+        ctx.say("  [ok] existing app-profiles.conf preserved and snapshotted")
+    for warning in app_profiles_report.get("warnings", []):
+        ctx.say("  [--] %s" % warning)
     # Strict in-place invariant: nvmtl must never disturb nvrm610.conf's inode.
     conf = ctx.r(model.NVRM_CONF)
     conf_inode = os.stat(conf).st_ino if os.path.exists(conf) else 0
@@ -402,6 +431,7 @@ def step_nvmtl(ctx: Context, txn: Transaction) -> dict[str, Any]:
     ctx.say("  [ok] NVMTLDriver.bundle swapped (inode %d -> %d)" % (before_inode, after_inode))
     return {"step": "nvmtl", "before_inode": before_inode, "inode": after_inode,
             "alias": model.PLUGIN_ALIAS, "vcnvt": vcnvt_report, "layout": layout,
+            "app_profiles": app_profiles_report,
             "nmtrust_list": trust_report, "auxkc": auxkc_report}
 
 
@@ -534,7 +564,8 @@ def _required_auxkc_ids(ctx: Context, *, include_phxaccel: bool) -> list[str]:
 
 
 def _publish_auxkc(ctx: Context, txn: Transaction, *, include_phxaccel: bool,
-                   preserved_ids: list[str]) -> dict[str, Any]:
+                   preserved_ids: list[str],
+                   extra_bundles: Iterable[str] = ()) -> dict[str, Any]:
     """Build, verify and publish a new AuxKC; refuse to drop required kexts."""
     model.require_sip_relaxed(ctx.runner, "rebuild the Auxiliary kernel collection")
     txn.snapshot("phxaccel", model.AUXKC)
@@ -542,7 +573,8 @@ def _publish_auxkc(ctx: Context, txn: Transaction, *, include_phxaccel: bool,
     model.remove_path(new_kc)
     try:
         result = model.kmutil_create_aux(ctx.runner, ctx.root, new_kc,
-                                         include_phxaccel=include_phxaccel)
+                                         include_phxaccel=include_phxaccel,
+                                         extra_bundles=extra_bundles)
         if not result.ok:
             raise InstallError("kmutil create failed: %s" % (
                 (result.stderr or result.stdout).strip()))
@@ -887,46 +919,142 @@ def _ordered(components: Iterable[str], order: tuple[str, ...]) -> list[str]:
 # install / upgrade
 # --------------------------------------------------------------------------- #
 
+def _should_sync_kext_policy(ctx: Context) -> bool:
+    if ctx.sync_kext_policy is True:
+        return True
+    if ctx.sync_kext_policy is False:
+        return False
+    if ctx.command == "upgrade":
+        return kext_policy.db_available(ctx.root)
+    return False
+
+
+def _should_arm_guards(ctx: Context) -> bool:
+    if ctx.no_guards:
+        return False
+    if ctx.command == "upgrade":
+        return True
+    return bool(ctx.install_guards)
+
+
+def _should_arm_lastgood(ctx: Context) -> bool:
+    if ctx.no_guards or ctx.no_lastgood:
+        return False
+    return ctx.command == "upgrade"
+
+
 def install(ctx: Context, components: Iterable[str]) -> dict[str, Any]:
     selected = _ordered(components, INSTALL_ORDER)
     ctx.components = list(selected)
     preflight(ctx, selected)
-    report: dict[str, Any] = {"tool": "nullarc-installer", "command": "install",
+    report: dict[str, Any] = {"tool": "nullarc-installer", "command": ctx.command,
                               "root": ctx.root or "/", "dry_run": ctx.dry_run,
                               "components": selected, "steps": []}
     if ctx.dry_run:
         ctx.say("== install --dry-run (no filesystem changes)")
+        cache_report = guard.inspect_caches(ctx.root)
+        for note in cache_report.get("notes", []):
+            ctx.say("  [plan] %s" % note)
+        report["cache"] = cache_report
         for component in selected:
             ctx.say("-- %s: %s" % (component, COMPONENT_LABEL[component]))
             STEPS[component](ctx, Transaction(ctx.backup_root, ctx.root, dry_run=True))
+        if _should_arm_guards(ctx):
+            ctx.say("  [plan] guards: bootguard%s" % (
+                " + lastgood" if _should_arm_lastgood(ctx) else ""))
+        if _should_sync_kext_policy(ctx):
+            kp = kext_policy.sync(ctx.root, ctx.runner, dry_run=True)
+            report["kext_policy"] = kp
+            ctx.say("  [plan] " + kext_policy.format_text(kp).replace("\n", "\n  [plan] "))
+            for warning in kp.get("warnings", []):
+                ctx.say("  [--] %s" % warning)
         ctx.say("== dry-run complete: 0 filesystem mutations")
         return report
 
-    txn = Transaction(ctx.backup_root, ctx.root, dry_run=False, verbose=ctx.verbose)
-    ctx.say("== transaction: %s" % txn.backup_dir)
-    applied: list[str] = []
+    lock = None
+    txn = None
+    stash_dir = ""
+    cache_report = None
     try:
-        for component in selected:
-            ctx.say("-- %s: %s" % (component, COMPONENT_LABEL[component]))
-            step = STEPS[component](ctx, txn)
-            report["steps"].append(step)
-            applied.append(component)
-            # Refresh the manifest and the generated rollback.sh after every
-            # applied step: even a failure later in the transaction leaves a
-            # complete, bash -n-verified manual recovery record.
+        lock = guard.acquire_install_lock(ctx)
+        if lock.recovered:
+            report["lock_recovery"] = lock.recovered
+        txn = Transaction(ctx.backup_root, ctx.root, dry_run=False, verbose=ctx.verbose)
+        ctx.say("== transaction: %s" % txn.backup_dir)
+        txn.write_metadata()
+        guard.lock_set_backup(lock, txn.backup_dir)
+        stash_dir = os.path.join(txn.backup_dir, "caches")
+        cache_report = guard.stash_caches(ctx.root, stash_dir)
+        report["cache"] = cache_report
+        for note in cache_report.get("notes", []):
+            ctx.say("  [--] %s" % note)
+        applied: list[str] = []
+        try:
+            for component in selected:
+                ctx.say("-- %s: %s" % (component, COMPONENT_LABEL[component]))
+                step = STEPS[component](ctx, txn)
+                report["steps"].append(step)
+                applied.append(component)
+                # Refresh the manifest and the generated rollback.sh after every
+                # applied step: even a failure later in the transaction leaves a
+                # complete, bash -n-verified manual recovery record.
+                txn.mark(applied, report_preserved(report))
+                txn.write_metadata()
+
+            if _should_arm_guards(ctx):
+                guard.install_runtime_toolkit(ctx, txn)
+                arm_lastgood = _should_arm_lastgood(ctx)
+                guards_report = guard.install_guards(
+                    ctx, txn, bootguard=True, lastgood=arm_lastgood,
+                    backup_dir=txn.backup_dir if arm_lastgood else None)
+                report["guards"] = guards_report
+                ctx.say("  [ok] guards armed: bootguard%s" % (
+                    " + lastgood" if arm_lastgood else ""))
+
+            if _should_sync_kext_policy(ctx):
+                kp = kext_policy.sync(ctx.root, ctx.runner, dry_run=False)
+            else:
+                kp = {"db": model.KEXTPOLICY_DB, "status": "skipped",
+                      "updated": [], "skipped": [], "warnings": []}
+            report["kext_policy"] = kp
+            if kp.get("status") != "skipped":
+                ctx.say("  " + kext_policy.format_text(kp).replace("\n", "\n  "))
+            for warning in kp.get("warnings", []):
+                ctx.say("  [--] %s" % warning)
+
+            if cache_report is not None:
+                before_notes = len(cache_report.get("notes", []))
+                guard.restore_caches(ctx.root, stash_dir, cache_report)
+                for note in cache_report.get("notes", [])[before_notes:]:
+                    ctx.say("  [--] %s" % note)
+
             txn.mark(applied, report_preserved(report))
             txn.write_metadata()
-        txn.write_metadata()
-    except (Exception, RollbackError) as exc:
-        ctx.say("ERROR: %s" % exc)
-        if txn.entries:
-            ctx.say("== automatic rollback of %s" % ", ".join(applied))
-            try:
-                txn.rollback("install failed: %s" % exc)
-            except RollbackError as rollback_exc:
-                raise InstallError("%s; automatic rollback also failed: %s" % (exc, rollback_exc))
-        txn.cleanup()
-        raise InstallError(str(exc)) from exc
+            guard.lock_clear_installing(lock)
+        except (Exception, RollbackError) as exc:
+            ctx.say("ERROR: %s" % exc)
+            rollback_exc = None
+            if txn.entries:
+                ctx.say("== automatic rollback of %s" % ", ".join(applied))
+                try:
+                    txn.rollback("install failed: %s" % exc)
+                except RollbackError as err:
+                    rollback_exc = err
+                    guard.mark_restore_incomplete(lock, txn.backup_dir)
+            if cache_report is not None:
+                try:
+                    guard.restore_caches(ctx.root, stash_dir, cache_report)
+                except Exception:  # noqa: BLE001 - never mask the install error
+                    pass
+            if rollback_exc is not None:
+                raise InstallError("%s; automatic rollback also failed: %s" % (
+                    exc, rollback_exc)) from exc
+            txn.cleanup()
+            raise InstallError(str(exc)) from exc
+    finally:
+        if lock is not None:
+            guard.release_install_lock(lock)
+
     # Keep an offline copy of PhxGPU for macOS-OTA wipe recovery.  A snapshot
     # failure does not undo a good install; it is reported so the operator can
     # re-run restore-phxgpu's prerequisite explicitly.
@@ -957,7 +1085,8 @@ def _uninstall_daemons(ctx: Context, txn: Transaction) -> dict[str, Any]:
     removed: list[str] = []
     # Managed v0.4.0 daemons plus the deprecated phxboot plist: removing the
     # legacy file is the safe migration path.
-    for name in tuple(model.NULLARC_DAEMONS) + tuple(model.LEGACY_DAEMONS):
+    for name in (tuple(model.NULLARC_DAEMONS) + tuple(model.GUARD_DAEMONS) +
+                 tuple(model.LEGACY_DAEMONS)):
         rel = model.LAUNCHDAEMONS + "/" + name
         path = ctx.r(rel)
         if not os.path.lexists(path):

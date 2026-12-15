@@ -235,9 +235,67 @@ class Transaction:
 # Restore
 # --------------------------------------------------------------------------- #
 
+_VALID_KINDS = {"file", "dir", "symlink", "hardlink", "missing"}
+_VALID_ACTIONS = {"replace", "remove"}
+
+
+def _validate_live_path(value: object, what: str) -> None:
+    if not isinstance(value, str) or not value.startswith("/"):
+        raise RollbackError("manifest %s must be an absolute live path: %r" % (what, value))
+    if "\x00" in value or os.path.normpath(value) != value or value == "/":
+        raise RollbackError("manifest %s is not a normalised path: %r" % (what, value))
+    if ".." in value.split("/"):
+        raise RollbackError("manifest %s contains a traversal segment: %r" % (what, value))
+
+
+def _validate_backup_rel(value: object, backup_dir: str | None, what: str) -> None:
+    if not isinstance(value, str) or not value or os.path.isabs(value):
+        raise RollbackError("manifest %s must be a relative backup path: %r" % (what, value))
+    if "\x00" in value or os.path.normpath(value) != value:
+        raise RollbackError("manifest %s is not a normalised path: %r" % (what, value))
+    parts = value.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        raise RollbackError("manifest %s contains a traversal segment: %r" % (what, value))
+    if backup_dir is None:
+        return
+    base = os.path.abspath(backup_dir)
+    candidate = os.path.abspath(os.path.join(base, value))
+    if not candidate.startswith(base.rstrip("/") + "/"):
+        raise RollbackError("manifest %s escapes the backup directory: %r" % (what, value))
+    # Reject a symlinked component anywhere between the backup root and the
+    # recorded file/directory: copy/restore must only read the backup itself.
+    cur = base
+    for part in parts:
+        cur = os.path.join(cur, part)
+        if os.path.lexists(cur):
+            try:
+                st = os.lstat(cur)
+            except OSError as exc:
+                raise RollbackError("cannot stat manifest %s path %s: %s" % (
+                    what, cur, exc)) from exc
+            if stat.S_ISLNK(st.st_mode):
+                raise RollbackError("manifest %s follows a symlink: %s" % (what, cur))
+
+
+def validate_manifest_paths(manifest: Manifest, backup_dir: str | None = None) -> None:
+    """Fail closed on traversal/unsafe manifest entries before any restore."""
+    for entry in manifest.entries:
+        if entry.kind not in _VALID_KINDS:
+            raise RollbackError("manifest entry has invalid kind %r" % (entry.kind,))
+        if entry.action not in _VALID_ACTIONS:
+            raise RollbackError("manifest entry has invalid action %r" % (entry.action,))
+        _validate_live_path(entry.rel, "entry path")
+        if entry.referenced_by:
+            _validate_live_path(entry.referenced_by, "hardlink reference")
+        if entry.link_target and entry.kind == "hardlink":
+            _validate_live_path(entry.link_target, "hardlink target")
+        if entry.backup_rel:
+            _validate_backup_rel(entry.backup_rel, backup_dir, "backup path")
+
+
 def load_manifest(backup_dir: str) -> Manifest:
     path = os.path.join(backup_dir, "manifest.json")
-    if not os.path.isfile(path):
+    if os.path.islink(path) or not os.path.isfile(path):
         raise RollbackError("no manifest.json in %s" % backup_dir)
     with open(path, "r", encoding="utf-8") as fh:
         try:
@@ -246,12 +304,15 @@ def load_manifest(backup_dir: str) -> Manifest:
             raise RollbackError("manifest.json is not valid JSON: %s" % exc) from exc
     if data.get("tool") != "nullarc-installer":
         raise RollbackError("manifest.json was not written by nullarc-installer")
-    return Manifest.from_dict(data)
+    manifest = Manifest.from_dict(data)
+    validate_manifest_paths(manifest, backup_dir)
+    return manifest
 
 
 def restore_manifest(manifest: Manifest, backup_dir: str, root: str, *, dry_run: bool = False,
                      verbose: bool = False) -> list[str]:
     """Restore entries in reverse order; returns verification failures."""
+    validate_manifest_paths(manifest, backup_dir)
     failures: list[str] = []
     hardlinks: list[Entry] = []
 
@@ -329,6 +390,7 @@ def restore_manifest(manifest: Manifest, backup_dir: str, root: str, *, dry_run:
 
 
 def verify_manifest(manifest: Manifest, root: str) -> list[str]:
+    validate_manifest_paths(manifest)
     failures: list[str] = []
     for entry in manifest.entries:
         path = model.rooted(root, entry.rel)
