@@ -644,6 +644,8 @@ void PhxBringup::pmTick(void *arg) {
     if (!d || d->stopped_ || d->sleeping_) return;
     if (!d->pmGate_.try_enter()) return;
     d->applyTuningInputs();
+    // Opt-in and default-off: validates debug.phx_pm_power_limit_mw and asks the core for it only on a change.
+    d->latchPmPowerLimit();
     // Tell the SMU block whether opt-in GFXOFF currently has GFX parked, so its clock-gating step does not touch
     // raw GC registers while the block is powered down. Lock-free and false on the default-off path.
     ip::smu13SetGfxParked(d->gfxoff_.parked());
@@ -1708,6 +1710,11 @@ void PhxBringup::refreshSysctls() {
     ints_[static_cast<uint32_t>(Var::PmVramWasZero)] = pm.vramWasZero;
     ints_[static_cast<uint32_t>(Var::PmCgState)] = pm.cgState;
     ints_[static_cast<uint32_t>(Var::PmCgApplies)] = static_cast<int32_t>(pm.cgApplies);
+    // The opt-in leveling's read-only observables (their own additive rows). With the feature off these stay 0.
+    __atomic_store_n(&pmPowerLimitApplied_, pm.powerLimitAppliedMw, __ATOMIC_RELAXED);
+    __atomic_store_n(&pmPowerLimitErrors_, static_cast<int32_t>(pm.powerLimitErrors), __ATOMIC_RELAXED);
+    __atomic_store_n(&pmStapmOpnMw_, pm.stapmOpnMw, __ATOMIC_RELAXED);
+    __atomic_store_n(&pmStapmCurMw_, pm.stapmCurMw, __ATOMIC_RELAXED);
     ints_[static_cast<uint32_t>(Var::HangKills)] = static_cast<int32_t>(ip::gfx11Kills());
     ints_[static_cast<uint32_t>(Var::BoDeferred)] = phx::atomic_load_i32(&boCounters_.deferred, phx::Order::Acquire);
     ints_[static_cast<uint32_t>(Var::BoCloseBusy)] = phx::atomic_load_i32(&boCounters_.closeBusy, phx::Order::Acquire);
@@ -1924,6 +1931,7 @@ void PhxBringup::registerSysctlsOnce() {
             registerVcnSysctls();
             registerGfxoffSysctls();
             registerPmGfxMinSysctl();
+            registerPmPowerLimitSysctls();
             __atomic_store_n(&sysctlUp_, 1u, __ATOMIC_RELEASE);
         } else {
             phx_os_log(os_, PHX_OS_LOG_ERROR, "v2: sysctl table register failed (%d)", r);
@@ -2013,6 +2021,76 @@ void PhxBringup::registerGfxoffSysctls() {
               "SDMA0_GFX_RB_CNTL (0x12E0) last sampled (read-only diagnostic)", PHX_OS_SYSCTL_RD};
     const int r = phx_os_sysctl_register(os_, gf, 15);
     if (r != 0) phx_os_log(os_, PHX_OS_LOG_ERROR, "v2: GFXOFF sysctls register failed (%d)", r);
+}
+
+// ---- opt-in SMU power-limit leveling: debug.phx_pm_power_limit_mw and its read-only observables ----------------
+// Five additive rows outside the pinned 66, all DEFAULT 0. With phx_pm_power_limit_mw at 0 the core is asked for
+// nothing and sends no mailbox message. The write path cannot be refused by the sysctl layer (the backend's rows
+// are variable-backed), so the request is validated here on the PM tick: out of [15000, 65000] mW is logged,
+// counted, and dropped, and the last good value is left in force. Nothing here can produce EAGAIN.
+void PhxBringup::registerPmPowerLimitSysctls() {
+    struct phx_os_sysctl_def pl[7];
+    memset(pl, 0, sizeof(pl));
+    pl[0] = {"phx_pm_power_limit_mw", PHX_OS_SYSCTL_TYPE_INT,
+             const_cast<int32_t *>(&pmPowerLimitMw_),
+             "PhxBringup opt-in STAPM=sPPT=fPPT limit in mW (0 off, default; valid 15000..65000)", 0};
+    pl[1] = {"phx_pm_power_limit_hold", PHX_OS_SYSCTL_TYPE_INT,
+             const_cast<int32_t *>(&pmPowerLimitHold_),
+             "Re-apply the power limit every ~2 s if the EC overwrites it (0 one-shot, default)", 0};
+    pl[2] = {"phx_pm_power_limit_applied", PHX_OS_SYSCTL_TYPE_INT,
+             const_cast<int32_t *>(&pmPowerLimitApplied_),
+             "mW a completed STAPM/fPPT/sPPT sequence accepted (0 none)", PHX_OS_SYSCTL_RD};
+    pl[3] = {"phx_pm_power_limit_errors", PHX_OS_SYSCTL_TYPE_INT,
+             const_cast<int32_t *>(&pmPowerLimitErrors_),
+             "Power-limit sequences the PMFW refused (leveling then disarms)", PHX_OS_SYSCTL_RD};
+    pl[4] = {"phx_pm_power_limit_rejected", PHX_OS_SYSCTL_TYPE_INT,
+             const_cast<int32_t *>(&pmPowerLimitRejected_),
+             "Writes refused by the 15000..65000 mW bounds check", PHX_OS_SYSCTL_RD};
+    // The SMU's own power limits, as read back from SmuMetrics_t (+88 / +90). These are WATTS: verified on the
+    // ThinkBook 16 G6+ AHP, where a 50 W sustained limit read back as 54 / 50 (not 54000 / 50000) while
+    // CurrentSocketPower beside it was in the tens of thousands of mW. The _mw suffix in the names is a legacy
+    // misnomer kept only to preserve the shipped kext's UUID -- which is also why these description strings, and
+    // not just the code, must stay byte-identical: they are embedded in the binary and changing one changes the
+    // UUID. The unit correction lives in docs/SMU13-POWER-LEVELING.md and PmState::stapmOpnMw instead.
+    pl[5] = {"phx_pm_stapm_opn_mw", PHX_OS_SYSCTL_TYPE_INT,
+             const_cast<int32_t *>(&pmStapmOpnMw_),
+             "SmuMetrics_t.StapmOpnLimit, the STAPM platform limit the PMFW holds (mW)", PHX_OS_SYSCTL_RD};
+    pl[6] = {"phx_pm_stapm_cur_mw", PHX_OS_SYSCTL_TYPE_INT,
+             const_cast<int32_t *>(&pmStapmCurMw_),
+             "SmuMetrics_t.StapmCurrentLimit, the STAPM limit currently in force (mW)", PHX_OS_SYSCTL_RD};
+    const int r = phx_os_sysctl_register(os_, pl, 7);
+    if (r != 0) phx_os_log(os_, PHX_OS_LOG_ERROR, "v2: PM power-limit sysctls register failed (%d)", r);
+}
+
+// The PM tick's latch: the only place a request becomes a core call. Runs after applyTuningInputs(), so it sees
+// this tick's values. Default-off costs two relaxed loads and a compare.
+void PhxBringup::latchPmPowerLimit() {
+    const int32_t want = __atomic_load_n(&pmPowerLimitMw_, __ATOMIC_RELAXED);
+    const int32_t hold = __atomic_load_n(&pmPowerLimitHold_, __ATOMIC_RELAXED) ? 1 : 0;
+    // A value that is neither 0 nor in range is refused here: never latched, never sent.
+    if (want != 0 && (want < ip::kPowerLimitMinMw || want > ip::kPowerLimitMaxMw)) {
+        __atomic_fetch_add(&pmPowerLimitRejected_, 1, __ATOMIC_RELAXED);
+        // Only log the transition into an invalid request, not every tick.
+        if (pmPowerLimitLatched_ != -1) {
+            pmPowerLimitLatched_ = -1;
+            phx_os_log(os_, PHX_OS_LOG_ERROR,
+                       "v2: phx_pm_power_limit_mw %d outside [%d, %d] mW: ignored", want,
+                       ip::kPowerLimitMinMw, ip::kPowerLimitMaxMw);
+        }
+        return;
+    }
+    ip::PmConfig &pm = ip::smu13Config();
+    const bool holdChanged = pm.powerLimitHold != hold;
+    pm.powerLimitHold = hold;
+    // Ask the core only when the request actually changed: the setter is the one place that can put messages on
+    // the wire, and it must not be called every tick for a one-shot write. A hold toggle re-runs the setter too,
+    // so turning the hold on AFTER a one-shot apply actually arms it (otherwise the EC-overwrite countermeasure
+    // would silently never engage).
+    const int32_t effective = want == 0 ? 0 : want;
+    if (effective != pmPowerLimitLatched_ || holdChanged) {
+        (void)ip::smu13SetPowerLimit(effective);
+        pmPowerLimitLatched_ = effective;
+    }
 }
 
 // debug.phx_pm_gfx_min: the opt-in floor the clock policy applies in mode 1/2. Own row (DEFAULT 0), so the pinned

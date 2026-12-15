@@ -37,6 +37,42 @@ static constexpr uint32_t kDpmClocksBytes          = 304u;
 static constexpr uint32_t kDpmClocksMinGfxOff      = 296u;
 static constexpr uint64_t kSmuTableVramOff         = 0x1200000ull;   // the table page (BAR0 / MC offset)
 
+// ---- opt-in STAPM / fPPT / sPPT leveling: the opcode table and its verification gate ------------------------------
+// The mailbox is the MP1 one this file already speaks (`send()`: MP1_SMN_C2PMSG_66 request / _90 response /
+// _82 argument, per Linux smu_v13_0_4_init_msg_ctl and RyzenAdj's TYPE_MP1 for FAM_PHOENIX). The question this
+// table answers is the MESSAGE ID, and on Phoenix it is NOT settled:
+//
+//   * AMD's smu_v13_0_4_ppsmc.h -- the header generated for exactly this IP (SMU 13.0.4, Phoenix 1) -- defines
+//     no STAPM/fPPT/sPPT setter anywhere in 0x01..0x30 (PPSMC_Message_Count == 0x31). Its 0x14/0x15/0x16 are
+//     SetSoftMinFclk / SetSoftMinVcn / EnableGfxImu.
+//   * RyzenAdj's set_stapm_limit/set_fast_limit/set_slow_limit send 0x14/0x15/0x16 to the MP1 mailbox on
+//     FAM_PHOENIX. Taken literally on Phoenix that is a clock-range message, another clock-range message, and a
+//     GFX IMU power-up.
+//   * Linux's smu_v13_0_4_ppt_funcs assigns no set_power_limit at all, and its message map has no such entry.
+//
+// So there is no opcode that an authoritative source for this part agrees on. Guessing one here would put an
+// unrelated firmware command on the wire, and 0x16 would ask the PMFW to power up GFX. Until a verified id
+// exists, the feature stays compiled and fully tested but TRANSMITS NOTHING: kPowerLimitOpcodesVerified is the
+// single switch, and smu13SetPowerLimit() refuses with Unsupported while it is false. Flip it only with a
+// citation for this IP in docs/SMU13-POWER-LEVELING.md and an opcode a reviewer can check.
+//
+// The switch is a macro so ONE offline test binary can compile this same source with it forced on and prove the
+// sequence order and the fail-closed abort on a refused message (test_smu13_power_limit). The production build
+// never defines it, so the shipped kext keeps the gate closed and sends nothing -- and with the gate closed the
+// transmit code below is not even compiled (see the #if around powerLimitApply).
+#ifndef PHX_POWER_LIMIT_OPCODES_VERIFIED
+#define PHX_POWER_LIMIT_OPCODES_VERIFIED 0
+#endif
+
+#if PHX_POWER_LIMIT_OPCODES_VERIFIED
+// STAPM, then fPPT, then sPPT: the order the task's contract fixes. These ids are still NOT verified for SMU
+// 13.0.4 -- they are what RyzenAdj sends, and AMD's header for this IP defines other messages there. They exist
+// only so the offline test can prove the sequence shape; see docs/SMU13-POWER-LEVELING.md before believing them.
+static constexpr uint32_t kMsgSetStapmLimit = 0x14u;   // ppsmc 0x14 is SetSoftMinFclk
+static constexpr uint32_t kMsgSetFastLimit  = 0x15u;   // ppsmc 0x15 is SetSoftMinVcn
+static constexpr uint32_t kMsgSetSlowLimit  = 0x16u;   // ppsmc 0x16 is EnableGfxImu
+#endif
+
 // RLC_CGTT_MGCG_OVERRIDE, RLC_CGCG_CGLS_CTRL, RLC_CGCG_CGLS_CTRL_3D, CP_RB_WPTR_POLL_CNTL, CP_INT_CNTL_RING0,
 // SDMA0_RLC_CGCG_CTRL (dwords, GC 11.0.1 / SDMA 6.0.1): the live kCgRegs
 static const uint32_t kCgRegs[6] = {0xEC48, 0xEC49, 0xECC5, 0x21C2, 0x306A, 0x12BC};
@@ -60,11 +96,17 @@ struct Smu {
     uint32_t cgOld[6] = {};
     void  *timer = nullptr;
     bool   sleeping = false;
+    // opt-in power-limit leveling: the tick the last successful write happened on, so the hold re-applies on a
+    // ~2 s cadence of the owner's ticks rather than on every one.
+    uint32_t plAppliedTick = 0;
     // the blocks that depend on this one and ask it for something at hw_init: Vcn4
     void (*onPowerUpVcn)(void *ctx, bool ok);
     void  *vcnCtx;
 };
 static Smu g;
+
+// Defined with the rest of the leveling code below; step() calls it every tick (a no-op unless leveling is on).
+static void powerLimitHoldTick(Smu &s);
 
 // The BAR0 aperture is the scheduler's type (phx_sched.h): what the shell maps; the pure layer only loads and
 // stores through it.
@@ -221,6 +263,13 @@ static_assert(sizeof(Metrics) == 160, "SmuMetrics_t is 160 bytes");
 static_assert(__builtin_offsetof(Metrics, ApuPower) == 92, "ApuPower at 92");
 static_assert(__builtin_offsetof(Metrics, AverageGfxclkFrequency) == 120, "averages at 120");
 static_assert(__builtin_offsetof(Metrics, MetricsCounter) == 156, "MetricsCounter at 156");
+// The two power-limit telemetry fields. Checked against AMD's smu13_driver_if_v13_0_4.h compiled on this host:
+// ThrottlerStatus +84, CurrentSocketPower +86, StapmOpnLimit +88, StapmCurrentLimit +90. A struct that drifted
+// would make debug.phx_pm_stapm_opn_mw report some other field's value, so the offsets are pinned here.
+static_assert(__builtin_offsetof(Metrics, ThrottlerStatus) == 84, "ThrottlerStatus at 84");
+static_assert(__builtin_offsetof(Metrics, CurrentSocketPower) == 86, "CurrentSocketPower at 86");
+static_assert(__builtin_offsetof(Metrics, StapmOpnLimit) == 88, "StapmOpnLimit at 88");
+static_assert(__builtin_offsetof(Metrics, StapmCurrentLimit) == 90, "StapmCurrentLimit at 90");
 
 // ---- setup: the live pmSetup() --------------------------------------------------------------------------------------
 static bool setup(Smu &s) {
@@ -312,11 +361,19 @@ static void step(Smu &s) {
     s.pm.gfxTemp = m.GfxTemperature;
     s.pm.socTemp = m.SocTemperature;
     s.pm.throttler = m.ThrottlerStatus;
+    // The SMU's own power limits, read back for the leveling feature's telemetry. Raw SmuMetrics_t values at the
+    // verified offsets (+88 / +90, static_asserted below): no scaling. These are WATTS on this firmware, settled
+    // on live hardware (PhxBringup 33E38673 read 54 / 50 for a 50 W limit); see PmState for the details and for
+    // why the _mw suffix survives in the member and sysctl names.
+    s.pm.stapmOpnMw = m.StapmOpnLimit;
+    s.pm.stapmCurMw = m.StapmCurrentLimit;
     uint32_t c0 = 0;
     for (uint16_t r : m.AverageCoreC0Residency) c0 += r;
     s.pm.c0 = static_cast<int>(c0 / 8);
     clockPolicy(s, m.GfxActivity / 100);   // the live pmPolicy(m)
     cgPolicy(s);
+    // Opt-in and default-off: with PmConfig::powerLimitMw == 0 this returns on its first load and touches no lock.
+    powerLimitHoldTick(s);
 }
 
 // The periodic timer's entry (phx_os_timer_periodic): what the live pmTick did.
@@ -382,6 +439,90 @@ Status smuPowerVcn(void *ctx, bool up, uint32_t inst) {
     Smu *s = ctx ? static_cast<Smu *>(ctx) : &g;
     if (!s->ready && !s->dead && !setup(*s)) return Status::NotReady;
     return send(*s, up ? kMsgPowerUpVcn : kMsgPowerDownVcn, inst << 16) ? Status::Ok : Status::Faulted;
+}
+
+// ---- opt-in STAPM == sPPT == fPPT leveling -------------------------------------------------------------------------
+// The gate is a PREPROCESSOR switch, not a runtime one: with it closed the transmit code below is not compiled at
+// all, so the shipped kext carries neither the three message ids nor the strings the sequence logs. A runtime
+// branch would leave that code (and a reviewer's doubt) in the binary even though it could never run.
+#if PHX_POWER_LIMIT_OPCODES_VERIFIED
+// The one place that can put the three messages on the wire. `reapply` marks the periodic hold: it must not clear
+// or re-arm the hold itself, only report success/failure, so a failing firmware is disarmed exactly once.
+static Status powerLimitApply(Smu &s, int mw, bool reapply) {
+    if (s.dead || (!s.ready && !setup(s))) return Status::NotReady;
+    // STAPM, then fPPT, then sPPT. send() takes the SMU leaf lock per message, which is the same discipline every
+    // other message here follows. The first refusal aborts the rest of the sequence.
+    const uint32_t arg = static_cast<uint32_t>(mw);
+    const uint32_t seq[3] = {kMsgSetStapmLimit, kMsgSetFastLimit, kMsgSetSlowLimit};
+    for (uint32_t i = 0; i < 3; i++) {
+        s.pm.powerLimitWrites++;
+        if (!send(s, seq[i], arg)) {
+            // Fail closed: one error, the re-apply is disarmed so a broken firmware is never retried in a loop,
+            // and the applied value drops to 0 (nothing is in force). No retry here.
+            s.pm.powerLimitErrors++;
+            s.pm.powerLimitAppliedMw = 0;
+            s.pm.powerLimitHoldArmed = 0;
+            phx_os_log(s.os, PHX_OS_LOG_ERROR,
+                       "smu13: power limit %d mW refused at msg 0x%x: leveling off", mw, seq[i]);
+            return Status::Faulted;
+        }
+    }
+    s.pm.powerLimitAppliedMw = mw;
+    s.plAppliedTick = s.pm.ticks;
+    if (!reapply) s.pm.powerLimitHoldArmed = s.cfg.powerLimitHold ? 1 : 0;
+    return Status::Ok;
+}
+#endif
+
+// Bounds first, then the verification gate, then the mailbox. Nothing is written for 0, for an out-of-range value,
+// or while the gate is closed -- the default path sends nothing at all.
+Status smu13SetPowerLimit(int mw) {
+    Smu &s = g;
+    if (mw == 0) {
+        // Disable: stop applying, leave whatever the firmware currently holds alone (no restore message).
+        s.cfg.powerLimitMw = 0;
+        s.plAppliedTick = 0;
+        s.pm.powerLimitHoldArmed = 0;
+        return Status::Ok;
+    }
+    // A value the PMFW could not be asked for is refused here, before any lock or mailbox access. The shell
+    // turns BadArgument into EINVAL; EAGAIN would spin XNU's sysctl_root() forever.
+    if (mw < kPowerLimitMinMw || mw > kPowerLimitMaxMw) {
+        s.pm.powerLimitErrors++;
+        return Status::BadArgument;
+    }
+#if PHX_POWER_LIMIT_OPCODES_VERIFIED
+    const Status st = powerLimitApply(s, mw, false);
+    if (st == Status::Ok) {
+        s.cfg.powerLimitMw = mw;
+        phx_os_log(s.os, PHX_OS_LOG_INFO, "smu13: STAPM/fPPT/sPPT set to %d mW (hold %d)",
+                   mw, s.cfg.powerLimitHold);
+    }
+    return st;
+#else
+    // The ids are not verified for this IP (see the table above): refuse without transmitting, and without
+    // counting an error -- nothing was attempted against the firmware.
+    (void)s;
+    return Status::Unsupported;
+#endif
+}
+
+// The hold re-apply, driven from the block's own step(). Returns immediately when leveling is off (the default),
+// so the default path costs one load and no lock. Re-applies at most every ~2 s and never after a failure:
+// powerLimitApply() disarms the hold on the first non-OK response.
+static void powerLimitHoldTick(Smu &s) {
+#if PHX_POWER_LIMIT_OPCODES_VERIFIED
+    if (s.cfg.powerLimitMw == 0 || !s.cfg.powerLimitHold || s.dead || s.sleeping) return;
+    if (!s.pm.powerLimitHoldArmed) return;
+    const uint32_t period = static_cast<uint32_t>(s.cfg.tickMs > 50 ? s.cfg.tickMs : 50);
+    const uint32_t every = period ? (2000u / period) : 0;
+    if (every && s.pm.ticks - s.plAppliedTick < every) return;
+    // Re-send the same three messages; a refusal disarms the hold inside powerLimitApply().
+    (void)powerLimitApply(s, s.cfg.powerLimitMw, true);
+#else
+    // Gate closed: nothing was ever applied, so the hold can never be armed and there is nothing to re-apply.
+    (void)s;
+#endif
 }
 
 // The block's state and the shell's view of the device.
