@@ -19,43 +19,50 @@
 namespace phx {
 namespace sched {
 
-void Scheduler::rememberLost(uint64_t lo, uint64_t hi) {
+void Scheduler::rememberLost(uint64_t lo, uint64_t hi, uint32_t lostGen) {
     if (lostCount == kLostHistory) {   // full: forget the oldest
         lostEvicted = true;            // ... and remember WHOSE it was: the count alone cannot say
         if (lost[0].generation > lostEvictedGen) lostEvictedGen = lost[0].generation;
         for (uint32_t i = 1; i < kLostHistory; i++) lost[i - 1] = lost[i];
         lostCount--;
     }
-    lost[lostCount++] = Lost{lo, hi, __atomic_load_n(&generation, __ATOMIC_RELAXED)};   // under gpuLock
+    // Tag with the generation the lost tickets carry (the one before this reset), not the already-bumped live
+    // generation. Under gpuLock.
+    lost[lostCount++] = Lost{lo, hi, lostGen};
 }
 
 Status Scheduler::result(const Ticket &t) const {
     if (t.seq == 0) return Status::BadArgument;
-    // Lost ranges first. A reset sets every fence to the newest sequence, so a DROPPED ticket would otherwise
-    // read as finished: the fence cannot tell "done" from "given up on". softReset writes the ranges and then
-    // bumps the generation; a reader that sees the bumped generation sees the ranges.
+    // Hot path: a ticket of the LIVE generation is decided by the fence alone. Double-check `generation` after
+    // reading retired(): a reset bumps generation BEFORE it restarts the rings/writes the new fence, so either
+    // the generation stayed constant (the reset has not published anything yet -> the fence answer is valid) or
+    // the recheck sees the bump and falls into the cold path below. Without the recheck, a reset landing between
+    // the generation load and retired() could make a lost ticket read the restarted fence as "Ok".
     const uint32_t gen = __atomic_load_n(&generation, __ATOMIC_ACQUIRE);
-    if (gen != t.generation) {
-        // COLD path, and the only one that touches the lost history. rememberLost() appends under gpuLock and
-        // SHIFTS the array when it is full, so reading lost[] / lostCount / the eviction watermark without the
-        // lock would race with a reset landing right now. The caller holds no lock (wait() sleeps and retries
-        // outside it), so take it here: the hot gen == t.generation path above stays lock-free.
-        phx_os_mutex_lock(gpuLock);
-        const uint32_t genLocked = __atomic_load_n(&generation, __ATOMIC_ACQUIRE);
-        for (uint32_t i = 0; i < lostCount && i < kLostHistory; i++)
-            if (lost[i].generation == t.generation && t.seq >= lost[i].lo && t.seq <= lost[i].hi) {
-                phx_os_mutex_unlock(gpuLock);
-                return Status::Faulted;
-            }
-        // No range matches. Either the distance is beyond the whole history, or this ticket's generation had a
-        // range EVICTED -- which the distance alone does not show, since a dual-queue reset records two ranges
-        // per generation. Either way the answer is unknown, and unknown must never read as finished: the reset
-        // moved every fence to the newest sequence, so falling through would report Ok for work that never ran.
-        const bool stale = (genLocked - t.generation >= kLostHistory) ||
-                           (lostEvicted && t.generation <= lostEvictedGen);
-        phx_os_mutex_unlock(gpuLock);
-        if (stale) return Status::StaleHandle;
+    if (gen == t.generation) {
+        const uint64_t r = retired();
+        if (__atomic_load_n(&generation, __ATOMIC_ACQUIRE) == gen)
+            return r >= t.seq ? Status::Ok : Status::Busy;
     }
+    // COLD path, and the only one that touches the lost history. rememberLost() appends under gpuLock and
+    // SHIFTS the array when it is full, so reading lost[] / lostCount / the eviction watermark without the
+    // lock would race with a reset landing right now. The caller holds no lock (wait() sleeps and retries
+    // outside it), so take it here: the hot gen == t.generation path above stays lock-free.
+    phx_os_mutex_lock(gpuLock);
+    const uint32_t genLocked = __atomic_load_n(&generation, __ATOMIC_ACQUIRE);
+    for (uint32_t i = 0; i < lostCount && i < kLostHistory; i++)
+        if (lost[i].generation == t.generation && t.seq >= lost[i].lo && t.seq <= lost[i].hi) {
+            phx_os_mutex_unlock(gpuLock);
+            return Status::Faulted;
+        }
+    // No range matches. Either the distance is beyond the whole history, or this ticket's generation had a
+    // range EVICTED -- which the distance alone does not show, since a dual-queue reset records two ranges
+    // per generation. Either way the answer is unknown, and unknown must never read as finished: the reset
+    // moved every fence to the newest sequence, so falling through would report Ok for work that never ran.
+    const bool stale = (genLocked - t.generation >= kLostHistory) ||
+                       (lostEvicted && t.generation <= lostEvictedGen);
+    phx_os_mutex_unlock(gpuLock);
+    if (stale) return Status::StaleHandle;
     // Not lost: then the fence decides. A ticket taken before a reset that is in no lost range retired before
     // the reset took the lock, and its sequence is <= the reset's fence.
     return retired() >= t.seq ? Status::Ok : Status::Busy;
@@ -63,8 +70,13 @@ Status Scheduler::result(const Ticket &t) const {
 
 Status Scheduler::resultLockFree(const Ticket &t) const {
     if (t.seq == 0) return Status::BadArgument;
-    if (__atomic_load_n(&generation, __ATOMIC_ACQUIRE) != t.generation) return Status::StaleHandle;
-    return retired() >= t.seq ? Status::Ok : Status::Busy;
+    const uint32_t gen = __atomic_load_n(&generation, __ATOMIC_ACQUIRE);
+    if (gen != t.generation) return Status::StaleHandle;
+    const uint64_t r = retired();
+    // Same generation/fence ordering check as result(): a reset that ran while we sampled retired() must not
+    // let a lost ticket of the previous generation report Ok from the newly published fence.
+    if (__atomic_load_n(&generation, __ATOMIC_ACQUIRE) != gen) return Status::StaleHandle;
+    return r >= t.seq ? Status::Ok : Status::Busy;
 }
 
 Status Scheduler::wait(const Ticket &t, uint64_t timeoutNs) {
@@ -78,7 +90,7 @@ Status Scheduler::wait(const Ticket &t, uint64_t timeoutNs) {
 }
 
 // One queue, under gpuLock: its unfinished range goes into the lost history, and it restarts empty.
-void Scheduler::restartQueue(Queue &c) {
+void Scheduler::restartQueue(Queue &c, uint32_t lostGen) {
     if (!isReady(c)) return;
     if (c.tail != c.head) {
         // The fence's last value is what the GPU finished before the reset: entries at or below it are DONE even if
@@ -91,7 +103,7 @@ void Scheduler::restartQueue(Queue &c) {
         if (first != c.tail) {
             const uint32_t firstSlot = first & (kDepth - 1), lastSlot = (c.tail - 1) & (kDepth - 1);
             const uint64_t lo = histLoad(&c.fseq[firstSlot]), hi = histLoad(&c.fseq[lastSlot]);
-            rememberLost(lo, hi);
+            rememberLost(lo, hi, lostGen);
             if (ops.lost) {
                 // in sequence order, oldest first
                 for (uint32_t i = first; i != c.tail; i++)
@@ -149,17 +161,21 @@ Status Scheduler::softReset() {
     // 3. the scheduler's view, under gpuLock
     phx_os_mutex_lock(gpuLock);
     const uint64_t now = phx_os_time_ns(os);
-    // restartQueue records each lost range under the CURRENT generation -- the one the lost tickets carry
+    // Bump the generation BEFORE any queue fence is republished. A lock-free reader that loaded the old
+    // generation and then samples retired() can otherwise observe the restarted fence while its generation
+    // recheck still sees the old value (the old code bumped last); with the bump first, every observer of the
+    // restarted fence either sees the new generation or catches the change in its post-retired recheck. Readers
+    // that take the cold path block on gpuLock until the lost ranges below are recorded.
+    const uint32_t gen = __atomic_add_fetch(&generation, 1u, __ATOMIC_ACQ_REL);
+    const uint32_t lostGen = gen - 1u;
     for (uint32_t k = 0; k < kQueues; k++) {
         Queue &c = q[k];
         if (!isReady(c)) continue;
-        restartQueue(c);
+        restartQueue(c, lostGen);
         c.lastProgress = now;
     }
-    hdpFlush(os);
-    // the ranges are written: only now may a reader conclude from the generation that a ticket is not lost
-    const uint32_t gen = __atomic_add_fetch(&generation, 1u, __ATOMIC_ACQ_REL);   // releases the ranges above
     for (uint32_t k = 0; k < kQueues; k++) q[k].generation = gen;
+    hdpFlush(os);
     phx_os_mutex_unlock(gpuLock);
     atomic_add_i32(&softResets, 1);
     return Status::Ok;

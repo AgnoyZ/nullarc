@@ -290,6 +290,42 @@ static int commit_and_wait_until_submitted(nvmtl_cb_state *cb) {
     return !status_error;
 }
 
+static void test_metal_error_mapping(void) {
+    CHECK(nvmtl_cb_fault_from_metal_error(NVMTL_CB_METAL_DEVICE_REMOVED) == NVMTL_CB_FAULT_LOST);
+    CHECK(nvmtl_cb_fault_from_metal_error(NVMTL_CB_METAL_OUT_OF_MEMORY) == NVMTL_CB_FAULT_ENCODING);
+    CHECK(nvmtl_cb_fault_from_metal_error(NVMTL_CB_METAL_INTERNAL) == NVMTL_CB_FAULT_SUBMIT);
+    CHECK(nvmtl_cb_fault_from_metal_error(NVMTL_CB_METAL_NONE) == NVMTL_CB_FAULT_SUBMIT);
+
+    /* An NSError carrying MTLCommandBufferErrorDeviceRemoved arriving directly on the completion path must keep
+       the DeviceRemoved classification (LOST), not be downgraded to an internal submit error. */
+    nvmtl_cb_state cb; nvmtl_cb_state_init(&cb);
+    CHECK(nvmtl_cb_note_fault(&cb, nvmtl_cb_fault_from_metal_error(NVMTL_CB_METAL_DEVICE_REMOVED), 0,
+                              "device removed") == 1);
+    CHECK(nvmtl_cb_metal_code(&cb) == NVMTL_CB_METAL_DEVICE_REMOVED);
+    char cause[320]; nvmtl_cb_cause(&cb, cause, sizeof cause);
+    CHECK(strstr(cause, "device unavailable") != NULL);
+}
+
+/* One command buffer losing the device must not disturb another (innocent client / WindowServer) command
+   buffer: independent state, independent exactly-once completion and callback dispatch. */
+static void test_innocent_command_buffer_unaffected(void) {
+    nvmtl_cb_state lost, innocent;
+    nvmtl_cb_state_init(&lost); nvmtl_cb_state_init(&innocent);
+    CHECK(nvmtl_cb_note_fault(&lost, NVMTL_CB_FAULT_LOST, NVMTL_VK_ERROR_DEVICE_LOST, "vkQueueSubmit") == 1);
+    CHECK(nvmtl_cb_finalize(&lost, NVMTL_CB_OUTCOME_ERROR) == NVMTL_CB_FINALIZE_ERROR);
+    CHECK(nvmtl_cb_take_callbacks(&lost) == 1);
+    CHECK(nvmtl_cb_take_callbacks(&lost) == 0);
+
+    CHECK(nvmtl_cb_finalize(&innocent, NVMTL_CB_OUTCOME_COMPLETED) == NVMTL_CB_FINALIZE_COMPLETED);
+    CHECK(nvmtl_cb_outcome_of(&innocent) == NVMTL_CB_OUTCOME_COMPLETED);
+    CHECK(nvmtl_cb_recorded(&innocent) == 0);
+    CHECK(nvmtl_cb_metal_code(&innocent) == NVMTL_CB_METAL_NONE);
+    CHECK(nvmtl_cb_take_callbacks(&innocent) == 1);
+    CHECK(nvmtl_cb_take_callbacks(&innocent) == 0);
+    CHECK(nvmtl_cb_note_fault(&innocent, NVMTL_CB_FAULT_LOST, NVMTL_VK_ERROR_DEVICE_LOST, "late") == 0);
+    CHECK(nvmtl_cb_outcome_of(&innocent) == NVMTL_CB_OUTCOME_COMPLETED);
+}
+
 static void test_windowserver_recovery_contract_offline(void) {
     fake_backend backend = { -2, 0, {0} };
     nvmtl_cb_state cb; nvmtl_cb_state_init(&cb);
@@ -321,6 +357,8 @@ int main(void) {
     test_subsequent_submissions_keep_first_cause();
     test_readable_first_cause();
     test_windowserver_recovery_contract_offline();
+    test_metal_error_mapping();
+    test_innocent_command_buffer_unaffected();
     test_concurrent_note_vs_finalize();
     return failures ? 1 : 0;
 }
@@ -358,6 +396,9 @@ class DeviceLossRegressionTests(unittest.TestCase):
         self.assertIn("nvmtl_cb_finalize(&_fault", finish)
         self.assertIn("nvmtl_cb_recorded(&_fault)", finish)
         self.assertIn("if (finalized == NVMTL_CB_FINALIZE_ERROR && !error)", finish)
+        # a DeviceRemoved NSError on this path stays LOST (DeviceRemoved), never downgraded to Internal
+        self.assertIn("nvmtl_cb_fault_from_metal_error((int)error.code)", finish)
+        self.assertIn("NVMTL_CB_METAL_DEVICE_REMOVED) return NVMTL_CB_FAULT_LOST", header)
         self.assertIn("nvmtl_vk_first_fault(&vk, &stage)", event_sync)
         callbacks = event_sync[event_sync.index("- (void)nvmtlFinishCallbacks"):]
         self.assertIn("nvmtl_cb_take_callbacks(&_fault)", callbacks)

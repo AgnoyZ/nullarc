@@ -31,6 +31,12 @@ struct SchedHooks {
     // The reset-ordering probe: what the snapshot looked like when Ops::softReset (the hardware callback) ran.
     uint32_t faultValidAtReset = 0;      // faultValid() from inside the callback
     uint32_t faultReasonAtReset = 0;     // the retained reason, 0 when none
+    // Ordering probes for the reset state machine: the generation observed inside Ops::softReset (before the bump)
+    // and inside Ops::lost (which must run after generation was bumped, so the lost tickets' range is tagged with
+    // the old generation without exposing a mid-reset generation).
+    uint32_t genAtReset = 0;
+    uint32_t genAtLost = 0;
+    bool sawLost = false;
 };
 
 struct SchedFixture {
@@ -71,13 +77,19 @@ struct SchedFixture {
         c->h->faultValidAtReset = c->s->faultValid() ? 1u : 0u;
         sched::Fault f{};
         c->h->faultReasonAtReset = c->s->faultSnapshot(&f) ? f.reason : 0u;
+        c->h->genAtReset = __atomic_load_n(&c->s->generation, __ATOMIC_ACQUIRE);
     }
     static void gpuTime(void *cv, int32_t pid, uint64_t ns, bool hw) {
         SchedHooks *h = static_cast<Ctx *>(cv)->h;
         if (pid > 0) { h->gpuTimeNs += ns; if (hw) h->hwTime++; }
     }
     static void noteSubmit(void *cv, int32_t pid, uint64_t) { if (pid > 0) static_cast<Ctx *>(cv)->h->submits++; }
-    static void lost(void *cv, uint64_t seq, int32_t) { static_cast<Ctx *>(cv)->h->lost.push_back(seq); }
+    static void lost(void *cv, uint64_t seq, int32_t) {
+        Ctx *c = static_cast<Ctx *>(cv);
+        c->h->lost.push_back(seq);
+        c->h->sawLost = true;
+        c->h->genAtLost = __atomic_load_n(&c->s->generation, __ATOMIC_ACQUIRE);
+    }
     // The first-fault capture's phone-a-friend: a bounded copy under gpuLock, as the shell's does.
     static uint32_t procName(void *cv, int32_t pid, char *out, uint32_t cap) {
         SchedHooks *h = static_cast<Ctx *>(cv)->h;

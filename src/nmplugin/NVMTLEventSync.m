@@ -621,7 +621,7 @@ static void nvmtl_ws_gputime(double submitted, double start, double end, double 
     // First error wins. An encoding refusal recorded earlier is the cause even when the queue submit that follows
     // reports a lost device; a device loss recorded first is not replaced by a later publication failure.
     if (error && !_cbError) {
-        (void)[self nvmtlNoteFault:(error.code == MTLCommandBufferErrorOutOfMemory ? NVMTL_CB_FAULT_ENCODING : NVMTL_CB_FAULT_SUBMIT)
+        (void)[self nvmtlNoteFault:nvmtl_cb_fault_from_metal_error((int)error.code)
                           vkResult:0 detail:error.localizedDescription];
     }
     if (!_cbError && nvmtl_cb_recorded(&_fault)) {

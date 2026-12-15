@@ -47,9 +47,14 @@ void Scheduler::tick(uint64_t nowNs) {
                     found = true;
                 }
             }
-            if (!found || done != c.lastDone) {   // idle, or moving: the clock restarts
+            if (!found || done != c.lastDone) {   // idle, or moving: the clock and escalation restart
                 c.lastDone = done;
                 c.lastProgress = nowNs;
+                // A fence that moved has made progress: forget the previous kill stage. Keeping killedSeq or
+                // killedAll would make the NEXT stall skip stage 1 (or jump straight to reset) for a submission
+                // that was never given the single-VMID kill.
+                c.killedSeq = 0;
+                c.killedAll = false;
                 continue;
             }
             if (nowNs - c.lastProgress < limit) continue;

@@ -299,8 +299,8 @@ struct Scheduler {
 private:
     void clearQueue(Queue &c);
     void takeTsWindow(Queue &c, uint64_t fenceOff);
-    void rememberLost(uint64_t lo, uint64_t hi);
-    void restartQueue(Queue &c);
+    void rememberLost(uint64_t lo, uint64_t hi, uint32_t lostGen);
+    void restartQueue(Queue &c, uint32_t lostGen);
     // Writes the one retained snapshot if none is valid yet; otherwise only bumps laterEvents. gpuLock held.
     void captureFaultLocked(FaultReason reason, uint32_t qi, uint64_t seq, int32_t pid, uint32_t stage);
     // The queue whose history holds `seq`; 0xFFFFFFFF when no queue does (already retired or reset away). On a
