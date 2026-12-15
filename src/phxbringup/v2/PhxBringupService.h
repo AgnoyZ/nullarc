@@ -28,6 +28,7 @@
 #include "../core/phx_ip.h"
 #include "../core/ip/gfxoff.h"
 #include "../core/ip/mes11_bootstrap.h"
+#include "../core/ip/fw_stage_bootstrap.h"
 #include "../core/pm_gate.h"
 #include "../core/power_transition.h"
 #include "../core/power_notify.h"
@@ -94,6 +95,13 @@ public:
     // boot-latched here and in core, and independent of phxdebug. op is one of PHXN_BOOT_OP_*; `flags` is read by
     // BOOTSTRAP only and must contain no bit outside PHXN_BOOT_F_KNOWN. No address/offset/payload input exists.
     IOReturn bootBringup(uint32_t op, uint32_t flags, uint64_t out[8]);
+    // Selector 129 (Item #77 Stage 2): bounded, root-only, boot-latched PSP firmware staging. Root-only by the
+    // caller's privilege; the whole firmware sequence and table live in core/ip/fw_stage_bootstrap.*. `op` is
+    // one of PHXN_FWSTAGE_OP_*; only STAGE_CHUNK reads `bytes`/`len` (<=4 KiB). Mutating ops are serialized by
+    // fwStageBusy_ and closed after Done/Failed; each seam callback takes its own mailbox lock, and delayMs runs
+    // with no mutex or GFXOFF hold held.
+    IOReturn bootFwStage(uint32_t op, uint32_t arg0, uint32_t arg1, const void *bytes, uint32_t len,
+                         uint64_t out[8]);
 
     // ---- opt-in idle GFXOFF (debug.phx_gfxoff, DEFAULT 0) ------------------------------------------------
     // A refcounted active hold. ok = GFX is proven powered and the caller may touch GC registers; !ok = the wake
@@ -423,6 +431,24 @@ private:
     // 0 never run, 1 running, 2 succeeded, 3 failed (latched: never a second program of a live GPU).
     volatile UInt32 bootState_ = 0;
     bool            bootHwBound_ = false;
+
+    // Selector 129's hardware seam: writes into the fixed fw_buf window and drives the PSP/SMU mailboxes through
+    // the same primitives the debug selectors use. No caller-supplied address or path reaches it.
+    struct FwStageHw final : public phx::ip::FwStageIo {
+        PhxBringup *d = nullptr;
+        phx::Status writeFwBuf(uint32_t offset, const void *data, uint32_t len) override;
+        phx::Status pspDestroy() override;
+        phx::Status pspCreate(uint32_t ringSize) override;
+        phx::Status pspLoadToc(uint64_t tocMc, uint32_t size) override;
+        phx::Status pspSetupTmr(uint64_t tmrMc, uint32_t size, uint64_t tmrPa) override;
+        phx::Status pspLoadIpFw(uint32_t fwType, uint64_t mcAddr, uint32_t size) override;
+        phx::Status pspAutoloadRlc() override;
+        phx::Status smuSend(uint32_t msg, uint32_t param) override;
+        void       delayMs(uint32_t ms) override;
+    } fwStageHw_;
+    phx::ip::FwStageBootstrap fwStage_;
+    volatile UInt32 fwStageInit_ = 0;
+    volatile UInt32 fwStageBusy_ = 0;
 
     static void watchdogTick(void *arg);
     static phx::Status bindBlocks(phx::ip::Device *dev, void *ctx);
