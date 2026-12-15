@@ -14,11 +14,16 @@ INPUTS = {
     # Stage 2 Phase 1 (native compute batch engine): three #includes in NVMTLDevice.m and the
     # opt-in readiness probe + counter accessor in nvmtl_vk.c. Every DCN anchor below is still
     # present exactly once and was re-verified; only these two digests moved again.
-    "NVMTLDevice.m": "545695305dd27d76f312ab73c6441893380c22d749e2ca7142c3310432a85184",
+    # Stage 2B (VMID-safe runtime submission): two #includes in NVMTLDevice.m, the ABI classifier
+    # call at compute-pipeline creation and the per-command-buffer recording in
+    # nvmtl_vk_cmd_dispatch in nvmtl_vk.c, and four native-ABI fields on nvk_pipeline in
+    # nvmtl_vk.h. Every DCN anchor below is still present exactly once and was re-verified; only
+    # NVMTLDevice.m, nvmtl_vk.c and nvmtl_vk.h moved.
+    "NVMTLDevice.m": "d4790baa3dd2cc757fc88d96ba4302a2cca85e834a935a29759bf168ed9cf35c",
     "NVMTLObjects.m": "a2ca1689243d27408a06b946ae12afb0053fc83d5a64b70c99a20537e98bc614",
     "NVMTLEventSync.m": "631fc56ec5fd2e82d7c5864a631d0f351258adf26b41457ec7361728a8dad761",
-    "nvmtl_vk.c": "e2ea726fc932d9bf99b033e381ae3c4b5b9872c7c24531605c36965c90350065",
-    "nvmtl_vk.h": "bf9457b2472b935b5ef87efc3753eb318be7b936c6c751b3af39c56dacb53fc5",
+    "nvmtl_vk.c": "8bd339d46750a952c9a10fd87106a790279079e43c162ee72ab78796af6baf73",
+    "nvmtl_vk.h": "d6bc81977b031cdd9909da43bd7b92f7222ec1a905ed4cde1db2b0a9550dc31d",
 }
 
 

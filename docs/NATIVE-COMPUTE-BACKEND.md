@@ -1099,3 +1099,176 @@ WindowServer PID 204 before and after. `PhxBringup` still build 36, still
 `kKextBuild` 36. The batch probe is a leaf process: it allocates one 128 KiB GTT
 BO, submits, reads back and frees the BO; no kext, bundle or AuxKC entry is
 modified.
+
+---
+
+## 7. Stage 2B — VMID-safe runtime submission (offline)
+
+Status: **Stage 2B Phase 1 offline complete.** The runtime that turns one eligible
+compute command buffer into one VMID-B IB exists, is unit-tested against the mock
+transport under ASan + UBSan, and is wired into `NVMTLDriver` for recording — but
+**it submits nothing live**. The default path is still `radv`, unchanged. No kext,
+bundle, AuxKC, EFI, NVRAM or SIP was touched, `kKextBuild` stayed 36, and no GPU
+work was dispatched. Every build and test ran under `taskpolicy -b nice -n 15 … -j2`.
+
+### 7.1 The hazard this section exists to prevent
+
+Two clients hold a `PhxBringup` IOUserClient connection in one process:
+
+| | client | GPUVM |
+| --- | --- | --- |
+| VMID A | `libvulkan_radeon.dylib` (RADV) | `vkGetBufferDeviceAddress` returns addresses here |
+| VMID B | `NVMTLDriver`'s `PhxNativeABI` transport | the native path's own BOs live here |
+
+A GPUVA is virtual **in one GPUVM**. Handing a VMID A address to a VMID B
+submission is not a translation problem — the address is simply unmapped in B, and
+the CP faults the whole channel. So the native path treats every RADV address as
+**poison**, never as something to convert.
+
+### 7.2 The contract (`nvmtl_native_vmid.h`)
+
+Three rules, all enforced in code, all unit-tested:
+
+1. **A native dispatch may name only VMID B addresses.** Every 64-bit BDA word the
+   encoder splits from a pointer is checked against the arena (must be inside a live
+   VMID B allocation) and the poison set (must not be a registered VMID A range).
+   Poison is checked **first**, so a VMID A address that happens to fall inside the
+   reported VMID B window is still refused.
+2. **Data crosses by copy, never by aliasing.** A `MTLResourceStorageModeShared`
+   buffer has a CPU map (`nvk_buffer.map`). The runtime copies its bytes into a
+   host-mapped VMID B staging BO before the IB and back after the fence, so both the
+   CPU view and any later RADV pass see the same bytes — exactly the coherency Metal
+   promises for a Shared buffer.
+3. **The emitted IB is scanned, not trusted.** After encoding, every dword is tested
+   as a low half and every adjacent pair as a 64-bit little-endian address against
+   the poison set (`nvmtl_native_ib_scan_poison`). A hit is a refusal with the
+   `VMID_LEAK` reason, never a submit. The scan is deliberately conservative: a
+   scalar that happens to equal a poison low half is a false positive, and a false
+   positive is a fallback, not a fault.
+
+The commit order (`nvmtl_native_runtime.c`) is: validate every dispatch → address
+gate every BDA word → stage inputs → encode → CP packet walk + poison scan → one
+submit → one fence wait → drain outputs. A refusal at any pre-submit step submits
+**nothing**, so the caller can fall back to radv with no cleanup.
+
+### 7.3 Why Option 1 (staged shadow BOs), not Option 2 (native-backed shared BOs)
+
+The brief offered two shapes. Stage 2B implements **Option 1** and documents why
+Option 2 is not the clean first step:
+
+- `nvmtl_vk_buffer_import_host` imports **host pages** into RADV via
+  `VK_EXT_external_memory_host`. It requires the pointer **and size** to be
+  multiples of `nvmtl_vk_host_import_align()`; a `PhxNativeABI` BO's
+  `IOConnectMapMemory64` mapping is page-aligned, so the import itself would work.
+  But the imported memory still lives in **VMID A**: RADV binds it into a
+  `VkBuffer` whose device address is a VMID A address, and every descriptor, the
+  bindless heap and the address-table page that reference it are VMID A objects.
+  Zero-copy would therefore make the *same pages* visible to both VMs, which is
+  exactly what the isolation rule forbids reasoning about — and it does nothing for
+  the address-table problem below.
+- Option 1's cost is two `memcpy`s per staged buffer per submit. For the Stage 2B
+  target (a few KB to a few hundred KB of shared parameters per dispatch chain)
+  that is noise next to one IB submission and one fence wait, and it is provably
+  VMID-safe because no VMID A address is ever named in the IB.
+
+Option 2 stays a possible optimisation for Phase 3, gated on a separate review of
+whether RADV's VMID A objects can reference VMID B pages at all.
+
+### 7.4 The `metal2vulkan` compute ABI gap (`nvmtl_native_abi.h`)
+
+There are two ways a compute kernel can be handed its buffers, and the native PM4
+path implements exactly one:
+
+| | shape | how ACO lowers it | native? |
+| --- | --- | --- | --- |
+| **(A)** push-constant BDA | `layout(push_constant) uniform { Buf A; Buf B; Buf C; uint count; }`, `Buf` a `GL_EXT_buffer_reference` | `COMPUTE_USER_DATA_0..N`: one 64-bit BDA per buffer, low dword first, then the scalar | **yes** |
+| **(B)** descriptor sets | Metal `[[buffer(N)]]` → `DescriptorSet 0 / Binding N` in the driver's fixed layout; `array_ref` reads the address table at **Binding 640**; bindless in **set 2** | a `VkDescriptorSet` the driver writes, whose addresses come from `nvmtl_vk_buffer_address()` | **no** |
+
+The gap is real and total. A `metal2vulkan` kernel of shape (B) would read a
+descriptor set and an address table that are **RADV objects in VMID A**; the
+dispatch push-constant block at offset 0 is 48 bytes of *grid parameters*
+(`threads[3]`, `thread_base[3]`, `group_base[3]`, `groups[3]`), **not** buffer
+addresses. Supplying those from VMID B is not a byte copy — it is re-implementing
+RADV's descriptor layout and heap inside the native path.
+
+So shape (B) is a hard fallback, and `nvmtl_native_abi.h` classifies it **by name**
+before a single dword is emitted:
+
+- `nvmtl_native_facts_from_spirv()` reads the module directly: the PushConstant
+  variable and its struct members (64-bit `PhysicalStorageBuffer` pointers, 32-bit
+  scalars, anything else), `PhysicalStorageBufferAddresses`, and every
+  `DescriptorSet`/`Binding` decoration classified into the driver's own bands.
+- `nvmtl_native_abi_classify()` names the shape: `ADDRESS_TABLE` (binding 640) and
+  `BINDLESS_HEAP` (set 2) are reported before the plain `DESCRIPTOR_BUFFERS`
+  diagnosis, because they are the more specific cause.
+- `nvmtl_native_abi_eligible()` gates on, in order: wave32; the push-constant BDA
+  shape; no textures or samplers; LDS ≤ 64 KiB; `USER_SGPR` equal to the block's
+  word count; ISA 256-byte aligned.
+
+The classifier is checked against the real `vecadd_u32` module in the test suite:
+three BDA members plus one scalar, `USER_SGPR` 7, no descriptor bindings — shape
+(A), eligible. Every shape (B) variant is asserted to classify by name and fall
+back.
+
+### 7.5 The driver wiring (`nvmtl_vk.c`)
+
+- **Pipeline creation** classifies the module once (`nvmtl_native_facts_from_spirv`)
+  and stores four facts on `nvk_pipeline`: the BDA user-data word count, the texture
+  count, the other-binding count, and the ISA's native arena address (0 until
+  placed). The `VkPipeline` is built exactly as before, so a fallback is instant.
+- **`nvmtl_vk_cmd_dispatch`** feeds those facts to the per-command-buffer state
+  machine (now `static inline` in `nvmtl_native_compute.h`, so the bundle needs no
+  link dependency on the encoder). A command buffer with any ineligible op latches
+  to radv with the first reason counted.
+- **Submit is not wired.** Stage 2B Phase 1 records; it does not submit. The live
+  transport is Phase 2. With `NVMTL_COMPUTE_BACKEND` unset, zero `PhxNativeABI`
+  connections are opened, zero native BOs are allocated, and the existing path is
+  byte-for-byte unchanged.
+
+### 7.6 Offline verification (2026-12-15, Phase 1)
+
+| Check | Result |
+| --- | --- |
+| `tests/test_native_compute_backend` (ASan + UBSan) | **PASS — 1979 checks**, 0 leaks |
+| `make test-core` | OK (37 tests, ASan + UBSan) |
+| `make test-security` | OK (26 tests) |
+| `make check-native-compute-compile` | OK, 4 units, zero warnings |
+| `make check-nmplugin-compile` | OK, `NVMTLDevice.m` + `nvmtl_vk.c` syntax only, no bundle written |
+| `tests/test_build34_dcn_render_write.py` | OK (8 tests, 2 skipped); DCN anchors re-verified, digests re-pinned |
+
+The Stage 2B suite proves, against the mock:
+
+- **64 chained dispatches over three buffers** whose VMID A and VMID B addresses are
+  deliberately unrelated → **one** submit, CP walk PASS, **zero** VMID A addresses
+  in the IB, output coherent on the CPU map, `native_submits == 1`.
+- A VMID A address in a BDA → refused with `VMID_LEAK`, **nothing submitted**.
+- A foreign (neither VMID) address → refused the same way.
+- A wave64 dispatch → refused **before** any staging copy or submit.
+- Transport submit/wait failure → `TRANSPORT`, never a retired submit.
+- An unopened runtime and a partial transport vtable → fail closed.
+- Default env and `WindowServer` with `NVMTL_COMPUTE_BACKEND=native` → the runtime is
+  never opened; the command buffer opens into FALLBACK and accumulates nothing.
+- Mixed eligible + ineligible buffer (texture, indirect, non-buffer binding) → whole
+  buffer to radv, first reason counted, native count 0.
+
+### 7.7 Stage 2B Phase 2 live plan (needs explicit owner approval)
+
+Nothing below runs without the owner's go-ahead and the hardware safety gate.
+
+1. **Staged bundle first.** Build `NVMTLDriver.new` from this branch, sign, and
+   validate in a staged copy — never an in-place write to the live bundle (§ live
+   plugin replacement rules in `AGENTS.md`). Keep the old bundle for rollback.
+2. **Leaf-process probe before any Metal app.** Extend `native_compute_probe` to run
+   the runtime commit path against the live `PhxNativeABI` transport for the
+   `vecadd_u32` kernel, proving the staged-copy round trip on real VMID B BOs with
+   one submit and one fence, and zero fault counters moving.
+3. **One Metal app, one dispatch chain.** A minimal Metal compute harness with
+   `NVMTL_COMPUTE_BACKEND=native` and the Wave32 interlock scoped to that exact
+   process name, comparing bit-exact output against the same run on `radv`.
+4. **Only then** the runtime commit at submit, behind the opt-in env, with the
+   fallback counters visible. WindowServer, graphics, video, RT, textures, samplers,
+   indirect dispatch and Wave64 stay hard-pinned to `radv` throughout.
+
+The staged-copy coherency rule is what makes step 3 safe to attempt at all: even if
+the native path is wrong, the only way it can be wrong is a wrong *number*, never a
+GPUVM fault, because no VMID A address can reach the IB.
