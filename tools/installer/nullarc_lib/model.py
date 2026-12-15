@@ -10,13 +10,14 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import shutil
 import stat
 import subprocess
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Iterable, Mapping
+from typing import Any, Iterable, Mapping
 
 # --------------------------------------------------------------------------- #
 # Components and canonical paths
@@ -135,6 +136,8 @@ KILL_SWITCHES = (
     GPU_SHARED + "/phxvcn-off",
     GPU_SHARED + "/phxvcn-arena-bar0",
     GPU_SHARED + "/phxhwcursor-off",
+    GPU_SHARED + "/phxsdma-off",
+    GPU_SHARED + "/phxgfxoff-off",
 )
 
 NULLARC_BUNDLE_IDS = frozenset({"com.luuumi.PhxAccel", "com.nullarc.NMTrustList",
@@ -498,25 +501,133 @@ class Runner:
 # SIP and kmutil helpers
 # --------------------------------------------------------------------------- #
 
-def sip_status(runner: Runner) -> str:
+# csrutil's Custom Configuration subsystem names -> stable snake_case keys.
+SIP_SUBSYSTEMS = {
+    "apple internal": "apple_internal",
+    "kext signing": "kext_signing",
+    "filesystem protections": "filesystem_protections",
+    "debugging restrictions": "debugging_restrictions",
+    "dtrace restrictions": "dtrace_restrictions",
+    "nvram protections": "nvram_protections",
+    "base system requirements": "base_system_requirements",
+    "booter integrity": "booter_integrity",
+    "device configuration": "device_configuration",
+    "enhanced apple virtualization": "enhanced_apple_virtualization",
+    "executable policy": "executable_policy",
+}
+
+
+def parse_csrutil_status(text: str) -> dict[str, Any]:
+    """Parse ``csrutil status`` in both legacy and Custom Configuration form.
+
+    Legacy (0x87F): ``System Integrity Protection status: disabled.``
+    Custom (0x803/0x843): ``... status: unknown (Custom Configuration)`` plus
+    subsystem lines.  A minimal runtime trial is relaxed only when both
+    ``Kext Signing`` and ``Filesystem Protections`` are explicitly disabled.
+    Any unknown/missing/partial output fails closed.
+    """
+    raw = text or ""
+    lines = raw.splitlines()
+    status = "unknown"
+    raw_status = ""
+    saw_header = False
+    subsystems: dict[str, bool | None] = {key: None for key in SIP_SUBSYSTEMS.values()}
+    nvram_protections: bool | None = None
+    for line in lines:
+        stripped = line.strip()
+        header = re.match(r"^System Integrity Protection status\s*:\s*(.*?)\s*$",
+                          stripped, re.I)
+        if header:
+            saw_header = True
+            raw_status = header.group(1)
+            low = raw_status.lower()
+            if "custom configuration" in low:
+                status = "custom"
+            elif re.search(r"\bdisabled\b", low):
+                status = "disabled"
+            elif re.search(r"\benabled\b", low):
+                status = "enabled"
+            else:
+                status = "unknown"
+            continue
+        match = re.match(r"^([A-Za-z][A-Za-z0-9 /_-]*?)\s*:\s*(enabled|disabled)\.?\s*$",
+                         stripped, re.I)
+        if not match:
+            continue
+        name = re.sub(r"\s+", " ", match.group(1).strip().lower())
+        if name in ("configuration", "system integrity protection status"):
+            continue
+        key = SIP_SUBSYSTEMS.get(name)
+        if key is None:
+            key = re.sub(r"[^a-z0-9]+", "_", name).strip("_")
+        value = match.group(2).lower() == "enabled"
+        subsystems[key] = value
+        if key == "nvram_protections":
+            nvram_protections = value
+    kext_ok = subsystems.get("kext_signing") is False
+    fs_ok = subsystems.get("filesystem_protections") is False
+    relaxed = False
+    if saw_header:
+        if status == "disabled":
+            # Legacy disabled mask disables every subsystem, including both
+            # required ones; refuse if output contradicts that.
+            relaxed = subsystems.get("kext_signing") is not True and \
+                subsystems.get("filesystem_protections") is not True
+        elif status == "custom":
+            relaxed = kext_ok and fs_ok
+    flags: dict[str, bool | None] = {}
+    names: dict[str, str | None] = {}
+    for key, value in subsystems.items():
+        flags[key] = value
+        names[key] = None if value is None else ("enabled" if value else "disabled")
+    if nvram_protections is None:
+        nvram_state = "unknown"
+    else:
+        nvram_state = "enabled" if nvram_protections else "disabled"
+    return {
+        "status": status,
+        "raw_status": raw_status,
+        "relaxed": relaxed,
+        "kext_signing": names.get("kext_signing", "unknown") or "unknown",
+        "filesystem_protections": names.get("filesystem_protections", "unknown") or "unknown",
+        "nvram_protections": nvram_state,
+        "nvram_protections_enabled": nvram_protections,
+        "flags": flags,
+        "subsystems": names,
+        "raw": raw.strip(),
+    }
+
+
+def sip_detail(runner: Runner) -> dict[str, Any]:
     result = runner.run("CSRUTIL_BIN", ["status"], check=False)
-    text = (result.stdout + "\n" + result.stderr).lower()
-    if "disabled" in text:
-        return "disabled"
-    if "enabled" in text:
-        return "enabled"
-    return "unknown"
+    text = result.stdout + "\n" + result.stderr
+    detail = parse_csrutil_status(text)
+    detail["returncode"] = result.returncode
+    return detail
+
+
+def sip_status(runner: Runner) -> str:
+    return str(sip_detail(runner)["status"])
 
 
 def require_sip_relaxed(runner: Runner, operation: str) -> None:
     if runner.dry_run:
         return
-    status = sip_status(runner)
-    if status == "disabled":
+    detail = sip_detail(runner)
+    if detail["relaxed"]:
         return
+    status = detail["status"]
     if status == "enabled":
         raise ToolError("System Integrity Protection is enabled; %s needs it relaxed "
-                        "(OpenCore csr-active-config 7F080000). Refusing to mutate." % operation)
+                        "(OpenCore csr-active-config 0x0000087F, 0x00000803, or 0x00000843). "
+                        "Refusing to mutate." % operation)
+    if status == "custom":
+        raise ToolError("System Integrity Protection Custom Configuration is not relaxed "
+                        "enough; %s needs both Kext Signing and Filesystem Protections "
+                        "disabled (got kext_signing=%s filesystem_protections=%s). "
+                        "Refusing to mutate." % (
+                            operation, detail["kext_signing"],
+                            detail["filesystem_protections"]))
     raise ToolError("cannot determine SIP status; refusing to %s (fail closed). "
                     "Set CSRUTIL_BIN to a working csrutil." % operation)
 
