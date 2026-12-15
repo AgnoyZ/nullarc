@@ -1,0 +1,39 @@
+/*
+ * wave32_reduce_u32 - Stage 1C reference kernel (Wave32, gfx1103).
+ *
+ * A real shared-memory tree reduction with barriers: each thread stages one element into LDS, then log2(64)
+ * barrier-separated tree steps halve the active set, and lane 0 writes the workgroup total to dst[wg_id].
+ *
+ * WAVE32. This kernel is compiled with RADV_PERFTEST=cswave32 (cs_wave_size = 32). A 64-thread workgroup is not
+ * "small" (the local_size <= 32 shortcut does not apply) and it uses no wide subgroup intrinsics, so RADV's rule
+ * "require_full_subgroups ? 64 : default_wave_size" resolves to the default, 32. The proof is in the generated
+ * ISA: every mask operation is the 32-bit exec_lo form (s_andn2_b32), with no exec/hi pair anywhere. Two waves
+ * execute per workgroup, which is why the LDS array and the barriers are real (ds_write_b32 / ds_read_b32).
+ *
+ * Push constants, verified by the ACO disassembly of this file:
+ *
+ *   USER_DATA_0:1 = src   (lo, hi)   64-bit GPUVM buffer device address
+ *   USER_DATA_2:3 = dst   (lo, hi)   64-bit GPUVM buffer device address
+ *   USER_DATA_4   = count            elements available in src
+ *
+ * USER_SGPR (COMPUTE_PGM_RSRC2) = 5; the workgroup id arrives in the system SGPR that follows, s[5].
+ *
+ * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+ */
+#version 450
+#extension GL_EXT_buffer_reference : require
+layout(local_size_x = 64) in;
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32Buf { uint v[]; };
+layout(push_constant) uniform Params { U32Buf src; U32Buf dst; uint count; } p;
+shared uint sdata[64];
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint gid = gl_GlobalInvocationID.x;
+    sdata[tid] = (gid < p.count) ? p.src.v[gid] : 0u;
+    barrier();
+    for (uint s = 32u; s > 0u; s >>= 1) {
+        if (tid < s) sdata[tid] += sdata[tid + s];
+        barrier();
+    }
+    if (tid == 0u) p.dst.v[gl_WorkGroupID.x] = sdata[0];
+}

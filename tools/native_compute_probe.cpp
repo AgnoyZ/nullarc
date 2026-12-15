@@ -37,6 +37,8 @@
 
 #include "nvmtl_pm4_compute.h"
 #include "nvmtl_pm4_phxn_transport.h"
+#include "nvmtl_gfx1103_vecadd_u32.h"
+#include "nvmtl_gfx1103_reduce_u32.h"
 
 /* The hardware-verified constant-fill clear shader (libdrm 2.4.123 tests/amdgpu/shader_code_gfx11.h), the same
  * bytes tools/upstream34_layout/ib_preamble_packets.h carries. It reads its destination descriptor and the fill
@@ -66,11 +68,14 @@ static const uint32_t kClearShader[] = {
 
 /* Arena geometry, matching the verified probe: a 16 KiB command page whose first 8 KiB are the ISA, and a 4 KiB
  * output region the clear writes. The verified packet's descriptor is stride 16 x 64 records = 1024 bytes, so the
- * output region is 1024 bytes and 64 dwords are compared. */
+ * output region is 1024 bytes and 64 dwords are compared. Stage 1C reuses the same arena: A and B are staged at
+ * 0x3000 and 0x3800 (each 1024 bytes, 64 records x 16 bytes as the clear's descriptor expects). */
 static const uint64_t kArenaBytes   = 16384;
 static const uint64_t kIsaOffset    = 0;
 static const uint64_t kIbOffset     = 0x1000;
 static const uint64_t kOutputOffset = 0x2010;
+static const uint64_t kInputAOffset = 0x2810;
+static const uint64_t kInputBOffset = 0x3010;
 static const uint32_t kRecords      = 64;
 static const uint32_t kStride       = 16;
 static const uint32_t kOutDwords    = (kRecords * kStride) / 4;   /* 256 dwords */
@@ -302,32 +307,207 @@ static void dump_ib(const uint32_t *ib, uint32_t n)
     }
 }
 
+/* ---- Stage 1C: the multi-buffer kernels ------------------------------------------------------------------------
+ *
+ * vecadd and reduce drive the extracted gfx1103 Wave32 kernels through nvmtl_pm4_emit_compute_dispatch_bda(). The
+ * ISA and the RSRC words come from the generated headers, i.e. from the project's own RADV/ACO compiler; nothing
+ * here is hand-assembled.
+ *
+ * --dry-run encodes and walks both IBs and returns before the first IOKit call, so it is safe on any machine. The
+ * live path is Stage 1C's second half and needs explicit owner approval before it runs: it submits real GPU work.
+ */
+enum Stage1cMode { S1C_VECADD, S1C_REDUCE, S1C_MODE_COUNT };
+
+static const char *stage1c_name(Stage1cMode m)
+{
+    return m == S1C_VECADD ? "vecadd" : "reduce";
+}
+
+/* Build the dispatch for one kernel. The arena layout is the same as the proven clear's: ISA at kIsaOffset, the
+ * output at kOutputOffset. The inputs (A, B for vecadd; src for reduce) are staged from the same arena. */
+static int encode_stage1c(Stage1cMode mode, uint64_t arena_va, uint32_t ib[256], uint32_t *out_dwords)
+{
+    nvmtl_pm4_stage1c_dispatch d;
+    memset(&d, 0, sizeof d);
+    d.isa_gpu_va = arena_va + kIsaOffset;
+    d.wave_size = 32;
+    d.grid[1] = 1;
+    d.grid[2] = 1;
+
+    if (mode == S1C_VECADD) {
+        d.isa = nvmtl_gfx1103_vecadd_u32_isa;
+        d.isa_dwords = NVMTL_GFX1103_VECADD_U32_ISA_DWORDS;
+        d.rsrc1 = NVMTL_GFX1103_VECADD_U32_RSRC1;
+        d.rsrc2 = NVMTL_GFX1103_VECADD_U32_RSRC2;
+        d.rsrc3 = NVMTL_GFX1103_VECADD_U32_RSRC3;
+        d.tg_size[0] = 64; d.tg_size[1] = 1; d.tg_size[2] = 1;
+        const nvmtl_pm4_bda bdas[3] = {
+            { .bda = arena_va + kInputAOffset, .scalar = 0 },
+            { .bda = arena_va + kInputBOffset, .scalar = 0 },
+            { .bda = arena_va + kOutputOffset, .scalar = 0 },
+        };
+        d.n_user_data = nvmtl_pm4_build_bda_user_data(bdas, 3, 1, kRecords, d.user_data);
+        d.grid[0] = (kRecords + 63u) / 64u;
+    } else {
+        d.isa = nvmtl_gfx1103_reduce_u32_isa;
+        d.isa_dwords = NVMTL_GFX1103_REDUCE_U32_ISA_DWORDS;
+        d.rsrc1 = NVMTL_GFX1103_REDUCE_U32_RSRC1;
+        d.rsrc2 = NVMTL_GFX1103_REDUCE_U32_RSRC2;
+        d.rsrc3 = NVMTL_GFX1103_REDUCE_U32_RSRC3;
+        d.tg_size[0] = 64; d.tg_size[1] = 1; d.tg_size[2] = 1;
+        const nvmtl_pm4_bda bdas[2] = {
+            { .bda = arena_va + kInputAOffset, .scalar = 0 },
+            { .bda = arena_va + kOutputOffset, .scalar = 0 },
+        };
+        d.n_user_data = nvmtl_pm4_build_bda_user_data(bdas, 2, 1, kRecords, d.user_data);
+        /* One workgroup per 64 elements; each writes one sum. */
+        d.grid[0] = (kRecords + 63u) / 64u;
+    }
+
+    nvmtl_pm4_cmd cmd;
+    if (nvmtl_pm4_begin(&cmd, ib, 256) != NVMTL_PM4_OK) return 0;
+    const nvmtl_pm4_status st = nvmtl_pm4_emit_compute_dispatch_bda(&cmd, &d);
+    if (st != NVMTL_PM4_OK) {
+        fprintf(stderr, "%s: encode failed: %s\n", stage1c_name(mode), nvmtl_pm4_status_name(st));
+        return 0;
+    }
+    *out_dwords = cmd.count_dwords;
+    return 1;
+}
+
+/* Walk a Stage 1C IB with the CP's rules. Unlike the proven clear's gate this one does not require a fixed length:
+ * the IB is preamble + state + dispatch + tail, and the only shape requirement is that it ends on the proven
+ * 0xffff1000 terminator after a DISPATCH_DIRECT. */
+static int stage1c_ib_is_proven(const uint32_t *ib, uint32_t n, Stage1cMode mode)
+{
+    const IbWalk w = walk_ib(ib, n);
+    if (w.desync_at != UINT32_MAX) {
+        fprintf(stderr, "%s: IB DESYNC at dword %u (header 0x%08X)\n", stage1c_name(mode), w.desync_at,
+                ib[w.desync_at]);
+        return 0;
+    }
+    if (!w.dispatch_at) {
+        fprintf(stderr, "%s: IB has no DISPATCH_DIRECT\n", stage1c_name(mode));
+        return 0;
+    }
+    /* The last two dwords must be the proven terminator pair. */
+    if (n < 2 || ib[n - 1] != 0xffff1000u || ib[n - 2] != 0xffff1000u) {
+        fprintf(stderr, "%s: IB does not end in the proven 0xffff1000 terminator\n", stage1c_name(mode));
+        return 0;
+    }
+    return 1;
+}
+
+/* Print a Stage 1C IB in the same shape dump_ib uses, so a reviewer can read every packet. */
+static void dump_stage1c_ib(const uint32_t *ib, uint32_t n, Stage1cMode mode)
+{
+    printf("%s IB: %u dwords (%u bytes)\n", stage1c_name(mode), n, n * 4u);
+    uint32_t i = 0;
+    while (i < n) {
+        const uint32_t h = ib[i];
+        const uint32_t type = (h >> 30) & 3u;
+        char note[80] = "";
+        uint32_t step = 1;
+        if (type == 3u) {
+            const uint32_t op = (h >> 8) & 0xffu;
+            const uint32_t count = (h >> 16) & 0x3fffu;
+            if (op == NVMTL_PKT3_OP_DISPATCH_DIRECT) snprintf(note, sizeof note, "DISPATCH_DIRECT");
+            else if (op == NVMTL_PKT3_OP_ACQUIRE_MEM) snprintf(note, sizeof note, "ACQUIRE_MEM");
+            else if (op == NVMTL_PKT3_OP_SET_SH_REG) {
+                const uint32_t reg = (i + 1 < n) ? ib[i + 1] : 0xFFFFFFFFu;
+                snprintf(note, sizeof note, "SET_SH_REG reg=0x%03X", reg);
+            } else if (op == 0x79u) snprintf(note, sizeof note, "SET_UCONFIG_REG");
+            else if (op == NVMTL_PKT3_OP_NOP) snprintf(note, sizeof note, "NOP(count=0x%x)", count);
+            else snprintf(note, sizeof note, "op=0x%02x", op);
+            step = 1u + count + 1u;
+            if (op == NVMTL_PKT3_OP_NOP && count == 0x3fffu) step = n - i;
+        } else if (type == 0u) {
+            snprintf(note, sizeof note, "PKT0 NOP(count=0x%x)", h & 0xffffu);
+            step = 1u + (h & 0xffffu);
+        } else if (type == 2u) {
+            snprintf(note, sizeof note, "PKT2 filler");
+        } else {
+            snprintf(note, sizeof note, "PKT1 (illegal on a compute ring)");
+        }
+        printf("  [%02u] %08X  %s\n", i, h, note);
+        for (uint32_t j = i + 1; j < i + step && j < n; j++) printf("  [%02u] %08X\n", j, ib[j]);
+        if (step == 0 || i + step > n) break;
+        i += step;
+    }
+}
+
 int main(int argc, char **argv)
 {
     int iters = 50;
     int no_gpu = 0;
     int dry_run = 0;
     int dump = 0;
+    const char *mode_name = "clear";
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--no-gpu")) no_gpu = 1;
         else if (!strcmp(argv[i], "--dry-run")) dry_run = 1;
         else if (!strcmp(argv[i], "--dump-ib")) { dry_run = 1; dump = 1; }
         else if (!strcmp(argv[i], "--iters") && i + 1 < argc) iters = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--mode") && i + 1 < argc) mode_name = argv[++i];
         else {
-            fprintf(stderr, "usage: %s [--iters N] [--no-gpu] [--dry-run|--dump-ib]\n"
-                            "  --dry-run   encode and verify the proven IB offline; no IOKit, no GPU, no sysctl\n"
-                            "  --dump-ib   as --dry-run, and print every IB dword\n"
-                            "  --no-gpu    open PhxBringup read-only; no submit\n", argv[0]);
+            fprintf(stderr, "usage: %s [--iters N] [--no-gpu] [--mode clear|vecadd|reduce] [--dry-run|--dump-ib]\n"
+                            "  --mode clear    the proven constant-fill clear (default, Stage 1B)\n"
+                            "  --mode vecadd   the extracted gfx1103 Wave32 C[tid] = A[tid] + B[tid] kernel\n"
+                            "  --mode reduce   the extracted gfx1103 Wave32 LDS tree-reduction kernel\n"
+                            "  --dry-run       encode and verify the IB offline; no IOKit, no GPU, no sysctl\n"
+                            "  --dump-ib       as --dry-run, and print every IB dword\n"
+                            "  --no-gpu        open PhxBringup read-only; no submit\n", argv[0]);
             return 2;
         }
     }
     if (iters < 1 || iters > 1000) { fprintf(stderr, "iters out of range\n"); return 2; }
+
+    int have_mode = 0;
+    Stage1cMode stage1c = S1C_VECADD;
+    if (!strcmp(mode_name, "vecadd")) { stage1c = S1C_VECADD; have_mode = 1; }
+    else if (!strcmp(mode_name, "reduce")) { stage1c = S1C_REDUCE; have_mode = 1; }
+    else if (strcmp(mode_name, "clear")) {
+        fprintf(stderr, "unknown mode '%s'\n", mode_name);
+        return 2;
+    }
 
     /* The pattern the hardware-proven probe used. */
     const uint32_t pattern[4] = { 0x7800c0deu, 0x13579bdfu, 0x2468ace0u, 0xc001d00du };
 
     /* ---- --dry-run: everything the live path does to the bytes, and nothing that touches a device ---- */
     if (dry_run) {
+        if (have_mode) {
+            printf("native_compute_probe: Stage 1C OFFLINE dry run, mode=%s (no IOKit, no GPU)\n",
+                   stage1c_name(stage1c));
+            const uint64_t arena_va = 0x0000000100000000ull;
+            uint32_t ib[256];
+            uint32_t n = 0;
+            if (!encode_stage1c(stage1c, arena_va, ib, &n)) return 6;
+            if (dump) dump_stage1c_ib(ib, n, stage1c);
+            printf("encoded: %u dwords (%u bytes)\n", n, n * 4u);
+            if (!stage1c_ib_is_proven(ib, n, stage1c)) return 6;
+
+            /* Every invariant the live path relies on, checked on the bytes themselves. */
+            const uint32_t preamble = nvmtl_pm4_stage1c_preamble_dwords;
+            for (uint32_t i = 0; i < preamble; i++) {
+                if (ib[i] != nvmtl_pm4_stage1c_preamble[i]) {
+                    fprintf(stderr, "dry-run: preamble dword %u is 0x%08X, the proven value is 0x%08X\n",
+                            i, ib[i], nvmtl_pm4_stage1c_preamble[i]);
+                    return 6;
+                }
+            }
+            const uint32_t initiator = ib[n - 3];   /* header, dims, initiator, then the 2-dword tail */
+            if (initiator != (NVMTL_INIT_COMPUTE_SHADER_EN | NVMTL_INIT_CS_W32_EN)) {
+                fprintf(stderr, "dry-run: initiator 0x%x does not carry CS_W32_EN\n", initiator);
+                return 6;
+            }
+            const IbWalk w = walk_ib(ib, n);
+            printf("preamble: %u dwords match the hardware-proven packet\n", preamble);
+            printf("initiator: 0x%x (COMPUTE_SHADER_EN | CS_W32_EN)\n", initiator);
+            printf("walk: %u packets, DISPATCH_DIRECT at dword %u, terminator clean\n", w.packets, w.dispatch_at);
+            printf("RESULT: PASS - offline encode of the %s kernel, no device opened\n", stage1c_name(stage1c));
+            return 0;
+        }
         printf("native_compute_probe: Stage 1B OFFLINE dry run (no IOKit, no GPU)\n");
         /* A representative arena: 4096-byte-aligned, low VA, clear of the output. */
         const uint64_t arena_va = 0x0000000100000000ull;

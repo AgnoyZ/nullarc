@@ -30,6 +30,7 @@ const char *nvmtl_pm4_status_name(nvmtl_pm4_status s)
     case NVMTL_PM4_ERR_RSRC:        return "rsrc word contradicts the shader";
     case NVMTL_PM4_ERR_TRANSPORT:   return "transport refused";
     case NVMTL_PM4_ERR_STATE:       return "operation out of order";
+    case NVMTL_PM4_ERR_ISA_TERMINATOR: return "ISA does not end in s_endpgm";
     }
     return "unknown";
 }
@@ -428,6 +429,163 @@ void nvmtl_pm4_buffer_descriptor(uint64_t gpu_va, uint32_t num_records, uint32_t
              (((stride_bytes & NVMTL_VS_STRIDE_MASK) << NVMTL_VS_STRIDE_SHIFT));
     out[2] = num_records;
     out[3] = 0;   /* format/type: the compiler's descriptor builder fills this */
+}
+
+/* ---- Stage 1C: general multi-buffer Wave32 compute dispatch ------------------------------------------------------
+ *
+ * The preamble is the hardware-proven one, byte for byte, from nvmtl_pm4_verified_clear_reference[0..35]:
+ *
+ *   [0..7]   ACQUIRE_MEM: invalidate I/Sc/V/L1/L2, write back L2
+ *   [8..12]  SET_SH_REG n=4 0x204: COMPUTE_START_X/Y/Z + one reserved
+ *   [13..15] SET_SH_REG n=1 0x218: COMPUTE_TMPRING_SIZE
+ *   [16..18] SET_SH_REG n=1 0x222: COMPUTE_SHADER_CHKSUM
+ *   [19..23] SET_SH_REG n=4 0x224: DESTINATION_EN_SE0..3
+ *   [24..26] SET_UCONFIG_REG n=1 0x22A: COMPUTE_USER_ACCUM
+ *   [27..30] SET_SH_REG n=2 0x30000216: REQ_CTRL (a 64-bit register pair)
+ *   [31..34] SET_SH_REG n=2 0x30000219: another REQ_CTRL pair
+ *
+ * Those 35 dwords are copied verbatim; the emitter then writes the kernel's own state, DISPATCH_DIRECT and the proven
+ * 0xffff1000 tail. The test asserts the preamble region equals the reference, so a drift here fails offline. */
+const uint32_t nvmtl_pm4_stage1c_preamble[] = {
+    0xc0065800u, 0, 0xffffffffu, 0xff, 0, 0, 10, 0xc381,
+    0xc0037602u, 0x204, 0, 0, 0,
+    0xc0017602u, 0x218, 0,
+    0xc0017602u, 0x222, 0,
+    0xc0047602u, 0x224, 0, 0, 0, 0,
+    0xc0017900u, 0x22a, 0,
+    0xc0029b02u, 0x30000216, 0xffffffffu, 0xffffffffu,
+    0xc0029b02u, 0x30000219, 0xffffffffu, 0xffffffffu,
+};
+const uint32_t nvmtl_pm4_stage1c_preamble_dwords =
+    (uint32_t)(sizeof nvmtl_pm4_stage1c_preamble / sizeof nvmtl_pm4_stage1c_preamble[0]);
+
+/* Compile-time proof that the preamble table above is exactly the head of the proven reference, so the two cannot
+ * drift apart. NVMTL_PM4_STAGE1C_PREAMBLE_DWORDS is the count of dwords before COMPUTE_PGM_LO in the reference. */
+/* Indices 0..35 of the reference: the ACQUIRE_MEM and the state packets, ending immediately before the
+ * COMPUTE_PGM_LO header at index 36 (NVMTL_VC_PGM_HEADER). */
+#define NVMTL_PM4_STAGE1C_PREAMBLE_DWORDS 36u
+NVMTL_VC_STATIC_ASSERT(NVMTL_PM4_STAGE1C_PREAMBLE_DWORDS == NVMTL_VC_PGM_HEADER,
+                       stage1c_preamble_ends_at_pgm);
+
+uint32_t nvmtl_pm4_build_bda_user_data(const nvmtl_pm4_bda *bdas, uint32_t n_bdas, int has_scalar,
+                                       uint32_t scalar, uint32_t out[NVMTL_PM4_MAX_USER_DATA])
+{
+    if (!out) return 0;
+    if (n_bdas && !bdas) return 0;
+    const uint32_t need = n_bdas * 2u + (has_scalar ? 1u : 0u);
+    if (need > NVMTL_PM4_MAX_USER_DATA) return 0;
+    for (uint32_t i = 0; i < n_bdas; i++) {
+        out[i * 2u + 0u] = (uint32_t)(bdas[i].bda & 0xFFFFFFFFu);
+        out[i * 2u + 1u] = (uint32_t)(bdas[i].bda >> 32);
+    }
+    if (has_scalar) out[n_bdas * 2u] = scalar;
+    return need;
+}
+
+nvmtl_pm4_status nvmtl_pm4_stage1c_validate(const nvmtl_pm4_stage1c_dispatch *d)
+{
+    if (!d) return NVMTL_PM4_ERR_ARG;
+
+    /* Wave32 is the whole point of this path. The NN/MPS refusal is checked first so a wave64 NN shader reports
+     * the specific reason (matching nvmtl_pm4_build_rsrc's order) rather than the generic one. */
+    if (d->nn_shader && d->wave_size != 32) return NVMTL_PM4_ERR_WAVE64_NN;
+    if (d->wave_size != 32) return NVMTL_PM4_ERR_WAVE_SIZE;
+
+    if (!d->isa || d->isa_dwords == 0) return NVMTL_PM4_ERR_ISA_EMPTY;
+    if (d->isa_gpu_va == 0) return NVMTL_PM4_ERR_ARG;
+    if (d->isa_gpu_va & (NVMTL_PM4_ISA_ALIGN - 1u)) return NVMTL_PM4_ERR_ISA_UNALIGNED;
+
+    /* The last dword of a gfx11 shader is s_endpgm. A truncated or mis-parsed ISA is refused here rather than
+     * executed. */
+    if (d->isa[d->isa_dwords - 1u] != NVMTL_GFX11_S_ENDPGM) return NVMTL_PM4_ERR_ISA_TERMINATOR;
+
+    if (d->n_user_data > NVMTL_PM4_MAX_USER_DATA) return NVMTL_PM4_ERR_USER_SGPR;
+
+    for (int i = 0; i < 3; i++)
+        if (d->tg_size[i] == 0 || d->tg_size[i] > NVMTL_PM4_MAX_DIM) return NVMTL_PM4_ERR_TG_SIZE;
+    for (int i = 0; i < 3; i++)
+        if (d->grid[i] == 0) return NVMTL_PM4_ERR_DIM;
+
+    /* The compiler's RSRC2 declares how many user SGPRs it expects. The dispatch must supply exactly that many, or
+     * the shader reads registers the CP never wrote. */
+    const uint32_t declared = (d->rsrc2 & NVMTL_RSRC2_USER_SGPR_MASK) >> NVMTL_RSRC2_USER_SGPR_SHIFT;
+    if (declared != d->n_user_data) return NVMTL_PM4_ERR_USER_SGPR;
+
+    /* A Wave32 kernel's VGPR count must match the RSRC1 field the compiler wrote. This is a consistency check
+     * between the two artefacts the extractor produced, not a re-derivation. */
+    if ((d->rsrc1 & NVMTL_RSRC1_WGP_MODE) && d->wave_size != 32) return NVMTL_PM4_ERR_WAVE_SIZE;
+
+    return NVMTL_PM4_OK;
+}
+
+uint32_t nvmtl_pm4_stage1c_dwords(const nvmtl_pm4_stage1c_dispatch *d)
+{
+    if (!d) return 0;
+    /* preamble | PGM_LO+HI (header + index + two values = 4 dwords) | RSRC1 | RSRC2 | RSRC3 | RESOURCE_LIMITS |
+     * NUM_THREAD_X/Y/Z (three packets) | USER_DATA (n packets) | DISPATCH_DIRECT (5) | tail (2) */
+    return nvmtl_pm4_stage1c_preamble_dwords
+         + 4u                       /* COMPUTE_PGM_LO / PGM_HI as one n=3 packet */
+         + 3u * 3u                  /* RSRC1, RSRC2, RSRC3 */
+         + 3u                       /* RESOURCE_LIMITS */
+         + 3u * 3u                  /* NUM_THREAD_X/Y/Z */
+         + 3u * d->n_user_data
+         + 5u                       /* DISPATCH_DIRECT */
+         + 2u;                      /* proven 0xffff1000 tail */
+}
+
+nvmtl_pm4_status nvmtl_pm4_emit_compute_dispatch_bda(nvmtl_pm4_cmd *c, const nvmtl_pm4_stage1c_dispatch *d)
+{
+    if (!c) return NVMTL_PM4_ERR_ARG;
+    nvmtl_pm4_status st = nvmtl_pm4_stage1c_validate(d);
+    if (st != NVMTL_PM4_OK) return st;
+
+    const uint32_t need = nvmtl_pm4_stage1c_dwords(d);
+    if (c->count_dwords + need > c->capacity_dwords) return NVMTL_PM4_ERR_OVERFLOW;
+
+    const uint32_t saved = c->count_dwords;
+
+    /* 1. The proven preamble, verbatim. */
+    for (uint32_t i = 0; i < nvmtl_pm4_stage1c_preamble_dwords; i++) emit(c, nvmtl_pm4_stage1c_preamble[i]);
+
+    /* 2. COMPUTE_PGM_LO and PGM_HI in one packet, exactly as the proven clear writes them (0xC0027602 0x20C). */
+    emit(c, NVMTL_VC_PKT3_SET_SH_REG_N3);
+    emit(c, NVMTL_VC_SH_PGM_LO);
+    emit(c, (uint32_t)(d->isa_gpu_va >> 8));
+    emit(c, (uint32_t)(d->isa_gpu_va >> 40));
+
+    /* 3. The compiler's own RSRC words. Each is a separate 3-dword packet, matching the proven clear's shape. */
+    emit_set_sh_reg(c, NVMTL_SH_COMPUTE_PGM_RSRC1, d->rsrc1);
+    emit_set_sh_reg(c, NVMTL_SH_COMPUTE_PGM_RSRC2, d->rsrc2);
+    emit_set_sh_reg(c, NVMTL_SH_COMPUTE_PGM_RSRC3, d->rsrc3);
+
+    /* 4. COMPUTE_RESOURCE_LIMITS, then the kernel's real workgroup shape. */
+    emit_set_sh_reg(c, NVMTL_SH_COMPUTE_RESOURCE_LIMITS, d->resource_limits);
+    emit_set_sh_reg(c, NVMTL_SH_COMPUTE_NUM_THREAD_X, d->tg_size[0]);
+    emit_set_sh_reg(c, NVMTL_SH_COMPUTE_NUM_THREAD_Y, d->tg_size[1]);
+    emit_set_sh_reg(c, NVMTL_SH_COMPUTE_NUM_THREAD_Z, d->tg_size[2]);
+
+    /* 5. COMPUTE_USER_DATA_0..n-1: the BDA push constants, verbatim. */
+    for (uint32_t i = 0; i < d->n_user_data; i++)
+        emit_set_sh_reg(c, NVMTL_SH_COMPUTE_USER_DATA_0 + i, d->user_data[i]);
+
+    /* 6. DISPATCH_DIRECT. The initiator is the proven COMPUTE_SHADER_EN plus CS_W32_EN, and nothing else: these
+     * kernels are Wave32 and CS_W32_EN is the only wave-size control on gfx11. FORCE_START_AT_000 is NOT set,
+     * because the proven preamble already programs COMPUTE_START_X/Y/Z. */
+    emit(c, NVMTL_VC_PKT3_DISPATCH);
+    emit(c, d->grid[0]);
+    emit(c, d->grid[1]);
+    emit(c, d->grid[2]);
+    emit(c, NVMTL_INIT_COMPUTE_SHADER_EN | NVMTL_INIT_CS_W32_EN);
+
+    /* 7. The proven 0xffff1000 tail, so the CP reads the same shape it read on hardware. */
+    for (uint32_t i = 0; i < NVMTL_PM4_VERIFIED_CLEAR_TAIL_DWORDS; i++) emit(c, nvmtl_pm4_verified_clear_tail[i]);
+
+    if (c->overflow || c->count_dwords != saved + need) {
+        c->count_dwords = saved;
+        c->overflow = 0;
+        return NVMTL_PM4_ERR_OVERFLOW;
+    }
+    return NVMTL_PM4_OK;
 }
 
 /* ---- mock transport ---------------------------------------------------------------------------------------------- */

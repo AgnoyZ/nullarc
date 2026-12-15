@@ -346,6 +346,7 @@ $(TEST_BIN_DIR)/test_nmplugin_app_profile: tests/test_nmplugin_app_profile.c \
 # packets, so a drift fails offline. See docs/NATIVE-COMPUTE-BACKEND.md.
 $(TEST_BIN_DIR)/test_native_compute_backend: tests/test_native_compute_backend.c \
         src/nmplugin/nvmtl_compute_backend.h src/nmplugin/nvmtl_pm4_compute.h \
+        src/nmplugin/nvmtl_gfx1103_vecadd_u32.h src/nmplugin/nvmtl_gfx1103_reduce_u32.h \
         src/nmplugin/nvmtl_pm4_compute.c src/nmplugin/nvmtl_wave_size.h Makefile | $(TEST_BIN_DIR)
 	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
 	    -fno-sanitize-recover=all -Isrc/nmplugin $< src/nmplugin/nvmtl_pm4_compute.c -o $@
@@ -364,6 +365,7 @@ check-native-compute-r3n:
 NATIVE_PROBE = build/tools/native_compute_probe
 $(NATIVE_PROBE): tools/native_compute_probe.cpp src/nmplugin/nvmtl_pm4_phxn_transport.h \
         src/nmplugin/nvmtl_pm4_compute.h src/nmplugin/nvmtl_pm4_compute.c \
+        src/nmplugin/nvmtl_gfx1103_vecadd_u32.h src/nmplugin/nvmtl_gfx1103_reduce_u32.h \
         src/phxbringup/PhxNativeABI.h Makefile
 	@mkdir -p $(dir $@)
 	$(CC) -std=c11 -O2 -Isrc/nmplugin -c src/nmplugin/nvmtl_pm4_compute.c -o build/tools/nvmtl_pm4_compute.o
@@ -374,6 +376,70 @@ $(NATIVE_PROBE): tools/native_compute_probe.cpp src/nmplugin/nvmtl_pm4_phxn_tran
 .PHONY: native-compute-probe-dry-run
 native-compute-probe-dry-run: $(NATIVE_PROBE)
 	$(NATIVE_PROBE) --dry-run
+
+# ---- Stage 1C: gfx1103 Wave32 ISA extraction -------------------------------------------------------------------
+#
+# Two halves, both offline with respect to the GPU. The C producer compiles a SPIR-V kernel with the project's own
+# live RADV/ACO compiler and writes the VkPipelineCache blob plus the driver's statistics; it creates no queue and
+# submits nothing. The Python parser reads those bytes back into ISA + COMPUTE_PGM_RSRC1/2/3 + the user-SGPR ABI and
+# cross-checks every field against the driver's own statistics.
+#
+# The extracted headers are checked in, so the normal test build does not need the extractor or a GPU. Re-running the
+# extraction is a deliberate act: `make radv-isa-extract` regenerates both headers from the live compiler.
+# Vulkan headers for the extractor's producer half. Override with VULKAN_HEADERS=... on a host that keeps them
+# elsewhere; the extraction itself is a deliberate, manual step, so this default only has to match the machine the
+# headers were extracted on.
+VULKAN_HEADERS ?= $(HOME)/gpu/Vulkan-Headers/include
+RADV_ISA_EXTRACT = build/tools/radv_isa_extract
+NATIVE_KERNELS = tools/native_compute_kernels
+NATIVE_KERNEL_SPV_DIR = build/native_compute_kernels
+
+$(RADV_ISA_EXTRACT): tools/radv_isa_extract.c Makefile
+	@mkdir -p $(dir $@)
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -I$(VULKAN_HEADERS) $< -o $@
+
+# The parser's own tests need no GPU, no Vulkan and no IOKit: they build a synthetic cache in the exact layout Mesa
+# writes and assert the parser's refusals. This is the target `make test-core` can rely on.
+.PHONY: radv-isa-extract-selftest
+radv-isa-extract-selftest:
+	python3 -I tools/radv_isa_extract.py --selftest
+
+.PHONY: $(NATIVE_KERNEL_SPV_DIR)
+$(NATIVE_KERNEL_SPV_DIR):
+	@mkdir -p $@
+
+# Compile the two reference kernels to SPIR-V. Needs glslc, which is part of the host toolchain, not of the GPU stack.
+$(NATIVE_KERNEL_SPV_DIR)/vecadd_u32.spv: $(NATIVE_KERNELS)/vecadd_u32.comp | $(NATIVE_KERNEL_SPV_DIR)
+	glslc --target-env=vulkan1.2 -fshader-stage=comp $< -o $@
+
+$(NATIVE_KERNEL_SPV_DIR)/wave32_reduce_u32.spv: $(NATIVE_KERNELS)/wave32_reduce_u32.comp | $(NATIVE_KERNEL_SPV_DIR)
+	glslc --target-env=vulkan1.2 -fshader-stage=comp $< -o $@
+
+# Regenerate the extracted headers from the live compiler. This is the one target that touches the ICD, and it still
+# submits no GPU work (no queue, no BO, no vkQueueSubmit). Run it only when a kernel source or the compiler changes.
+.PHONY: radv-isa-extract
+radv-isa-extract: $(RADV_ISA_EXTRACT) $(NATIVE_KERNEL_SPV_DIR)/vecadd_u32.spv \
+                  $(NATIVE_KERNEL_SPV_DIR)/wave32_reduce_u32.spv
+	RADV_PERFTEST=cswave32 $(RADV_ISA_EXTRACT) --spv $(NATIVE_KERNEL_SPV_DIR)/vecadd_u32.spv \
+	    --cache-out $(NATIVE_KERNEL_SPV_DIR)/vecadd_u32.cache \
+	    --stats-out $(NATIVE_KERNEL_SPV_DIR)/vecadd_u32.stats.json
+	python3 -I tools/radv_isa_extract.py --cache $(NATIVE_KERNEL_SPV_DIR)/vecadd_u32.cache \
+	    --stats $(NATIVE_KERNEL_SPV_DIR)/vecadd_u32.stats.json \
+	    --emit-header src/nmplugin/nvmtl_gfx1103_vecadd_u32.h --symbol nvmtl_gfx1103_vecadd_u32 \
+	    --note "vecadd_u32: C[tid] = A[tid] + B[tid] for tid < count. USER_DATA_0:1 = A, 2:3 = B, 4:5 = C, 6 = count."
+	RADV_PERFTEST=cswave32 $(RADV_ISA_EXTRACT) --spv $(NATIVE_KERNEL_SPV_DIR)/wave32_reduce_u32.spv \
+	    --cache-out $(NATIVE_KERNEL_SPV_DIR)/wave32_reduce_u32.cache \
+	    --stats-out $(NATIVE_KERNEL_SPV_DIR)/wave32_reduce_u32.stats.json
+	python3 -I tools/radv_isa_extract.py --cache $(NATIVE_KERNEL_SPV_DIR)/wave32_reduce_u32.cache \
+	    --stats $(NATIVE_KERNEL_SPV_DIR)/wave32_reduce_u32.stats.json \
+	    --emit-header src/nmplugin/nvmtl_gfx1103_reduce_u32.h --symbol nvmtl_gfx1103_reduce_u32 \
+	    --note "wave32_reduce_u32: 64-thread LDS tree reduction with barriers, two Wave32 waves. USER_DATA_0:1 = src, 2:3 = dst, 4 = count."
+
+# Offline: encode both Stage 1C dispatches and walk them with the CP's packet rules. No IOKit, no GPU.
+.PHONY: native-compute-probe-dry-run-stage1c
+native-compute-probe-dry-run-stage1c: $(NATIVE_PROBE)
+	$(NATIVE_PROBE) --mode vecadd --dry-run
+	$(NATIVE_PROBE) --mode reduce --dry-run
 
 # radv-darwin BO handle returned twice (mesa-patches-build34/0009): the shim's bos[] table
 # against a fake kext with PhxBringup's exact lowest-free-slot scan and a park hook inside
