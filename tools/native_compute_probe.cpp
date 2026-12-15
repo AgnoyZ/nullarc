@@ -142,6 +142,30 @@ static void print_snapshot(const char *tag, const Snapshot *s)
     printf("\n");
 }
 
+/* Has anything moved since `base`? Returns 1 and prints the first difference when it has. Used between the very
+ * first submission and every later one, so a fault stops the run instead of letting 49 more dispatches follow it. */
+static int snapshot_drifted(const Snapshot *base, const char *when)
+{
+    const Snapshot now = snapshot();
+    if (!now.ok) {
+        fprintf(stderr, "%s: cannot read the fault counters -- stopping\n", when);
+        return 1;
+    }
+    int moved = 0;
+    if (now.ws != base->ws) {
+        fprintf(stderr, "%s: WindowServer PID changed %d -> %d -- stopping\n", when, (int)base->ws, (int)now.ws);
+        moved = 1;
+    }
+    for (int i = 0; i < kFaultCount; i++) {
+        if (now.fault[i] != base->fault[i]) {
+            fprintf(stderr, "%s: fault counter %s moved %llu -> %llu -- stopping\n", when, kFaultSysctls[i],
+                    (unsigned long long)base->fault[i], (unsigned long long)now.fault[i]);
+            moved = 1;
+        }
+    }
+    return moved;
+}
+
 static int cmp_double(const void *a, const void *b)
 {
     const double x = *(const double *)a, y = *(const double *)b;
@@ -418,6 +442,14 @@ int main(int argc, char **argv)
     const double t1 = now_ms();
     printf("submit: seq=%llu retired, first submit-to-fence %.3f ms\n", (unsigned long long)seq, t1 - t0);
 
+    /* The first submission is the risky one: check the fault counters and WindowServer BEFORE any repeat. */
+    if (snapshot_drifted(&before, "after the first submit")) {
+        fprintf(stderr, "ABORT: a fault counter moved or WindowServer changed after the first submit\n");
+        (void)t.bo_free(t.ctx, arena_handle);
+        nvmtl_live::phxn_close(&st);
+        return 9;
+    }
+
     /* ---- 5. bit-exact readback ---- */
     __sync_synchronize();
     uint32_t mismatches = 0, first_bad = 0;
@@ -447,6 +479,14 @@ int main(int argc, char **argv)
         int r2 = 0;
         if (!t.wait_seq(t.ctx, s2, PHXN_WAIT_CAP_NS, &r2) || !r2) break;
         lat[measured++] = now_ms() - a;
+        /* Check after every submission, so a fault aborts immediately rather than after the remaining iterations. */
+        if (snapshot_drifted(&before, "during the latency loop")) {
+            fprintf(stderr, "ABORT: a fault counter moved or WindowServer changed after %d submissions\n", measured);
+            free(lat);
+            (void)t.bo_free(t.ctx, arena_handle);
+            nvmtl_live::phxn_close(&st);
+            return 9;
+        }
     }
     if (measured == 0) { free(lat); fprintf(stderr, "latency loop submitted nothing\n"); nvmtl_live::phxn_close(&st); return 7; }
     qsort(lat, (size_t)measured, sizeof(double), cmp_double);
