@@ -36,6 +36,8 @@
 #include "phx_backlight_power.h"   // Item #38: user brightness vs transient dim/sleep state machine
 #include "phx_dcn_home.h"   // read-only HOME evidence: epoch, outcome, VMID, address-match
 #include "phx_zc_obs.h"     // bounded, opt-in old-front replace/release observation (opaque ids only)
+#include "phx_panel_size.h"
+#include "phx_drr_refresh.h"
 #include "phx_hidpi_modes.h"
 #include "phx_hidpi_scanout.h"
 #include "phx_hidpi_present.h"
@@ -70,7 +72,17 @@ int gPhx10Bit = 0;
 static int gPhx10BitSource = (int)phx::fb10::kGateOff;
 // Count of depth-table refresh notifications actually delivered to WindowServer/CoreDisplay.
 static uint32_t gPhx10BitNotifyCount = 0;
+// Item #81: count of delivered panel-size and multi-refresh mode-table notifications.
+static uint32_t gPhxPanelSizeNotifyCount = 0;
+static uint32_t gPhxDrrNotifyCount = 0;
+// Item #81: opt-in multi-refresh table and OTG0 DRR vertical-total switching. DEFAULT OFF:
+// with this 0 the legacy mode table and every timing register path are byte-identical.
+int gPhxDrr = 0;
 static int phxfb_10bit_sysctl SYSCTL_HANDLER_ARGS;
+static int phxfb_drr_sysctl SYSCTL_HANDLER_ARGS;
+SYSCTL_PROC(_debug, OID_AUTO, phxfb_drr, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0,
+            phxfb_drr_sysctl, "I",
+            "1 = offer 60 Hz twins of the mode table backed by OTG0 DRR vertical-total switching; 0 = legacy single-refresh table (default)");
 SYSCTL_PROC(_debug, OID_AUTO, phxfb_10bit, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0,
             phxfb_10bit_sysctl, "I",
             "1 = advertise the opt-in 30-bit (ARGB2101010) SDR depth when the live eDP stream is 10bpc; 0 = 8-bit only (default)");
@@ -346,6 +358,7 @@ static IOService *phxBacklightCreate(PhxAMDFB *fb);
 static struct sysctl_oid *const kFbOids[] = { &sysctl__debug_phxfb_alias,
                                               &sysctl__debug_phxfb_10bit,
                                               &sysctl__debug_phxfb_10bit_notifies,
+                                              &sysctl__debug_phxfb_drr,
                                               &sysctl__debug_phxfb_zerocopy,
                                               &sysctl__debug_phxfb_zc_async,
                                               &sysctl__debug_phxfb_zc_flips, &sysctl__debug_phxfb_zc_faults,
@@ -594,9 +607,18 @@ class PhxAMDFB : public IOFramebuffer {
     static constexpr uint64_t kFrameNs = 16666667ull;   // 60 Hz, when the refresh cannot be measured
     uint64_t fFrameNs = kFrameNs;
     uint32_t fRefreshMilliHz = 60000, fHTotal = 0, fVTotal = 0;
+    // Item #81: the firmware's original timing, never overwritten by a DRR switch. The mode
+    // catalogue and detailed-timing validation always describe this native timing plus any
+    // refresh options; fRefreshMilliHz/fVTotal/fPanelTiming.vTotal are the active state.
+    uint32_t fNativeRefreshMilliHz = 0, fNativeHTotal = 0, fNativeVTotal = 0;
     phx::PanelTiming fPanelTiming = {};
     bool fPanelTimingValid = false;
     uint16_t fPanelWidthMm = 0, fPanelHeightMm = 0;
+    volatile bool fPanelSizeNotifyPending = false;
+    volatile bool fDrrNotifyPending = false;
+    volatile bool fDrrRollbackOk = true;
+    volatile int fDrrLastStatus = (int)phx::drr::kOk;
+    volatile uint32_t fDrrLastFrames = 0;
     uintptr_t fGammaScale[3] = { 0x10000, 0x10000, 0x10000 };
     // Item #47: the active IOFramebuffer depth index. 0 is the origin/main ARGB8888 path; 1 is
     // the opt-in 30-bit ARGB2101010 mode. Guarded by fZcLock on writes, atomic on reads.
@@ -684,6 +706,22 @@ class PhxAMDFB : public IOFramebuffer {
         }
         if (lock) (void)zcWrite(phx::dcnzc::kRegOtgMasterLock, 0);
         return false;
+    }
+
+    // Item #81: adapters for the pure DRR controller in phx_drr_refresh.h. The OTG master
+    // update-lock callback is the same zcLockOtg() the zero-copy path already uses.
+    static uint32_t drrReadThunk(void *ctx, uint32_t reg) {
+        return static_cast<PhxAMDFB *>(ctx)->zcRead(reg);
+    }
+    static bool drrWriteThunk(void *ctx, uint32_t reg, uint32_t value) {
+        return static_cast<PhxAMDFB *>(ctx)->zcWrite(reg, value);
+    }
+    static void drrDelayThunk(void *, uint32_t micros) { IODelay(micros); }
+    static bool drrLockThunk(void *ctx, bool lock) {
+        return static_cast<PhxAMDFB *>(ctx)->zcLockOtg(lock);
+    }
+    phx::drr::Ops drrOps() {
+        return phx::drr::Ops{drrReadThunk, drrWriteThunk, drrDelayThunk, drrLockThunk, this};
     }
 
     bool zcFlushMmhubTlb(uint32_t vmid) {
@@ -2880,49 +2918,68 @@ private:
         for (uint32_t k : kStd) if (mhz > k * 49 / 50 && mhz < k * 51 / 50) { mhz = k; break; }
         if (mhz < 24000 || mhz > 360000) { PFBLOG("refresh: %u mHz measured, out of range - 60 Hz assumed", mhz); return; }
         fRefreshMilliHz = mhz; fHTotal = ht; fVTotal = vt;
+        fNativeRefreshMilliHz = mhz; fNativeHTotal = ht; fNativeVTotal = vt;
         fFrameNs = 1000000000000ull / mhz;
         fPanelTimingValid = phx::decodePanelTiming(timingBefore, timingAfter, fWidth, fHeight, mhz, fPanelTiming);
         PFBLOG("detailed timing: %s (clock estimated from measured refresh)", fPanelTimingValid ? "validated" : "unavailable; legacy fallback");
         PFBLOG("refresh: OTG0 %ux%u totals, %u frames in %llu us -> %u.%03u Hz", ht, vt, frames, ns / 1000, mhz / 1000, mhz % 1000);
     }
 
-    bool tryReadEdidSizeFromEntry(IORegistryEntry *entry) {
+    bool tryReadEdidSizeFromEntry(IORegistryEntry *entry, phx::panelsize::Size &out) {
         if (!entry) return false;
         static const char *const kEdidKeys[] = { kIODisplayEDIDKey, kIODisplayEDIDOriginalKey };
         for (const char *key : kEdidKeys) {
             OSObject *obj = entry->copyProperty(key);
             const auto *data = OSDynamicCast(OSData, obj);
-            uint16_t widthMm = 0, heightMm = 0;
+            phx::panelsize::Size size{};
             const bool ok = data && data->getBytesNoCopy() &&
-                phx::decodeEdidPanelSizeMm(static_cast<const uint8_t *>(data->getBytesNoCopy()),
-                                           data->getLength(), fWidth, fHeight, widthMm, heightMm);
+                phx::panelsize::fromEdid(static_cast<const uint8_t *>(data->getBytesNoCopy()),
+                                         data->getLength(), fWidth, fHeight, size);
             OSSafeReleaseNULL(obj);
             if (ok) {
-                fPanelWidthMm = widthMm;
-                fPanelHeightMm = heightMm;
+                out = size;
                 return true;
             }
         }
         return false;
     }
 
-    void refreshPanelSizeFromEdid() {
+    void commitPanelSize(const phx::panelsize::Size &size) {
+        const phx::panelsize::Size before{fPanelWidthMm, fPanelHeightMm};
+        if (phx::panelsize::same(before, size)) return;
+        fPanelWidthMm = size.widthMm;
+        fPanelHeightMm = size.heightMm;
+        setProperty("PhxFBPanelWidthMm", fPanelWidthMm, 32);
+        setProperty("PhxFBPanelHeightMm", fPanelHeightMm, 32);
+        PFBLOG("panel physical size from EDID: %ux%u mm", fPanelWidthMm, fPanelHeightMm);
+        // A late transition from unknown (0x0) to a complete size after the framebuffer has
+        // built IOFBConfig needs the same connect + display-dims refresh the 10-bit gate uses;
+        // otherwise CoreDisplay never re-reads imageWidth/imageHeight from getInformation.
+        if (phx::panelsize::needsLateAttachNotify(true, before, size)) {
+            __atomic_store_n(&fPanelSizeNotifyPending, true, __ATOMIC_RELEASE);
+            maybeSchedulePanelSizeNotify();
+        }
+    }
+
+    void refreshPanelSizeFromEdid(IORegistryEntry *preferred = nullptr) {
         if (fPanelWidthMm && fPanelHeightMm) return;
-        bool found = tryReadEdidSizeFromEntry(this);
-        if (!found) {
+        phx::panelsize::Size found{};
+        bool ok = tryReadEdidSizeFromEntry(preferred, found);
+        if (!ok) ok = tryReadEdidSizeFromEntry(this, found);
+        if (!ok) {
             if (OSIterator *children = getChildIterator(gIOServicePlane)) {
-                while (!found) {
+                while (!ok) {
                     OSObject *childObj = children->getNextObject();
                     if (!childObj) break;
                     IORegistryEntry *child = OSDynamicCast(IORegistryEntry, childObj);
                     if (!child) continue;
-                    found = tryReadEdidSizeFromEntry(child);
-                    if (!found) {
+                    ok = tryReadEdidSizeFromEntry(child, found);
+                    if (!ok) {
                         if (OSIterator *grand = child->getChildIterator(gIOServicePlane)) {
-                            while (!found) {
+                            while (!ok) {
                                 OSObject *grandObj = grand->getNextObject();
                                 if (!grandObj) break;
-                                found = tryReadEdidSizeFromEntry(OSDynamicCast(IORegistryEntry, grandObj));
+                                ok = tryReadEdidSizeFromEntry(OSDynamicCast(IORegistryEntry, grandObj), found);
                             }
                             grand->release();
                         }
@@ -2931,12 +2988,8 @@ private:
                 children->release();
             }
         }
-        if (!found && fPCI) found = tryReadEdidSizeFromEntry(fPCI);
-        if (found) {
-            setProperty("PhxFBPanelWidthMm", fPanelWidthMm, 32);
-            setProperty("PhxFBPanelHeightMm", fPanelHeightMm, 32);
-            PFBLOG("panel physical size from EDID: %ux%u mm", fPanelWidthMm, fPanelHeightMm);
-        }
+        if (!ok && fPCI) ok = tryReadEdidSizeFromEntry(fPCI, found);
+        if (ok) commitPanelSize(found);
     }
 
 public:
@@ -3211,9 +3264,19 @@ public:
         publishCursorDiag(snap);
     }
     IOReturn enableController() override {
+        // Item #81: a controller (re)enable is a good late point to resolve the panel size
+        // after IODisplay has published its EDID.
+        refreshPanelSizeFromEdid();
         // Item #38: a controller (re)enable is a rebind of the panel's user brightness.
         (void)backlightRestoreUser("enable-controller");
         return kIOReturnSuccess;
+    }
+    // Called by the backlight parameter handler when IODisplay binds the panel (often after
+    // IOFramebuffer::start() already built IOFBConfig). Resolve the size from the display's
+    // EDID and ask CoreDisplay to re-sense if this transitions 0x0 -> a complete size.
+    void onDisplayAttached(IODisplay *display) {
+        if (!display) return;
+        refreshPanelSizeFromEdid(display);
     }
     bool isConsoleDevice() override { return !fBeside; }
     uint64_t rasterApertureBytes() const { return (uint64_t)fRowBytes * fHeight; }
@@ -3279,6 +3342,11 @@ public:
         setProperty("PhxFBModeRasterWidth", (unsigned long long)(e ? e->rasterW : 0u), 32);
         setProperty("PhxFBModeRasterHeight", (unsigned long long)(e ? e->rasterH : 0u), 32);
         setProperty("PhxFBModePitch", (unsigned long long)(e ? e->pitch : 0u), 32);
+        // Active panel timing for PhxAGDC (0x921/0x711 reads these on every query) and for
+        // live acceptance after a DRR refresh switch.
+        setProperty("PhxFBRefreshMilliHz", fRefreshMilliHz, 32);
+        if (fHTotal) setProperty("PhxFBHTotal", fHTotal, 32);
+        if (fVTotal) setProperty("PhxFBVTotal", fVTotal, 32);
     }
 
     void ensureModes() {
@@ -3291,10 +3359,13 @@ public:
         // by mode id; the first build keeps build()'s own startup choice.
         const int32_t priorCurrent = fModes.count && fModes.current < fModes.count ? fModes.mode[fModes.current].id : 0;
         const int32_t priorStartup = fModes.count && fModes.startup < fModes.count ? fModes.mode[fModes.startup].id : 0;
+        const uint32_t panelRefresh = fNativeRefreshMilliHz ? fNativeRefreshMilliHz : fRefreshMilliHz;
+        const uint32_t panelHTotal = fNativeHTotal ? fNativeHTotal : fPanelTiming.hTotal;
+        const uint32_t panelVTotal = fNativeVTotal ? fNativeVTotal : fPanelTiming.vTotal;
         fPanelInfo = phx::hidpi::PanelInfo{};
         fPanelInfo.rasterW = fWidth; fPanelInfo.rasterH = fHeight;
         fPanelInfo.rowBytes = fRowBytes;
-        fPanelInfo.refreshMilliHz = fRefreshMilliHz;
+        fPanelInfo.refreshMilliHz = panelRefresh;
         fPanelInfo.pixelClock = fPanelTimingValid ? fPanelTiming.pixelClock : 0;
         fPanelInfo.detailedTiming = fPanelTimingValid;
         {
@@ -3302,7 +3373,7 @@ public:
             phx::hidpi::scanout::PanelGeometry g;
             if (fPanelTimingValid) {
                 g.rasterW = fWidth; g.rasterH = fHeight; g.rowBytes = fRowBytes;
-                g.hTotal = fPanelTiming.hTotal; g.vTotal = fPanelTiming.vTotal;
+                g.hTotal = fPanelTiming.hTotal; g.vTotal = panelVTotal;
                 g.pixelClockHz = fPanelTiming.pixelClock;
                 // The DCHUB reference the timer actually runs at; unreadable keeps 24 MHz,
                 // and the transaction refuses any clock it has no generated plan for.
@@ -3324,8 +3395,16 @@ public:
         // handoff can ever be called (a call before then finds the adapter not ready and
         // refuses, so no register is touched).
         fHiDpi.wire(&fScanout, &PhxAMDFB::hiDpiClock);
-        fPanelInfo.hTotal = fPanelTimingValid ? fPanelTiming.hTotal : fHTotal;
-        fPanelInfo.vTotal = fPanelTimingValid ? fPanelTiming.vTotal : fVTotal;
+        fPanelInfo.hTotal = fPanelTimingValid ? fPanelTiming.hTotal : panelHTotal;
+        fPanelInfo.vTotal = fPanelTimingValid ? panelVTotal : (panelVTotal ? panelVTotal : fVTotal);
+        uint32_t altVTotal = 0;
+        const bool drrEnabled = drrGate() && drrAltVTotal(altVTotal);
+        fPanelInfo.refreshOptionCount = 0;
+        if (drrEnabled) {
+            fPanelInfo.refreshOptions[0].refreshMilliHz = phx::drr::kSecondaryRefreshMilliHz;
+            fPanelInfo.refreshOptions[0].vTotal = altVTotal;
+            fPanelInfo.refreshOptionCount = 1;
+        }
         if (fPanelTimingValid) {
             fPanelInfo.hSyncOffset = fPanelTiming.hSyncOffset; fPanelInfo.hSyncWidth = fPanelTiming.hSyncWidth;
             fPanelInfo.vSyncOffset = fPanelTiming.vSyncOffset; fPanelInfo.vSyncWidth = fPanelTiming.vSyncWidth;
@@ -3346,14 +3425,18 @@ public:
             fModeLimits.provenScaledW = phx::dcnzc::kHidpiBackingW;
             fModeLimits.provenScaledH = phx::dcnzc::kHidpiBackingH;
         }
-        if (phx::hidpi::build(fPanelInfo, fModeLimits, fHiRes, fModes)) {
-            PFBLOG("hidpi: %u mode(s)%s, %u candidate(s) refused (last reason %d), scaler %s",
+        if (phx::hidpi::build(fPanelInfo, fModeLimits, fHiRes, drrEnabled, fModes)) {
+            PFBLOG("hidpi: %u mode(s)%s, %u candidate(s) refused (last reason %d), scaler %s, DRR %s",
                    fModes.count, fHiRes ? " (HiDPI opt-in)" : "", fModes.refused, (int)fModes.lastRefusal,
-                   fModeLimits.scalerAvailable ? "available" : "not programmed");
+                   fModeLimits.scalerAvailable ? "available" : "not programmed",
+                   drrEnabled ? "on" : "off");
             for (uint32_t i = 0; i < fModes.count; ++i)
-                PFBLOG("hidpi: mode 0x%x backing %ux%u raster %ux%u pitch %u%s%s", fModes.mode[i].id,
-                       fModes.mode[i].backingW, fModes.mode[i].backingH, fModes.mode[i].rasterW, fModes.mode[i].rasterH,
-                       fModes.mode[i].pitch, fModes.mode[i].hiRes ? " HiRes" : "", fModes.mode[i].scaled ? " scaled" : "");
+                PFBLOG("hidpi: mode 0x%x backing %ux%u raster %ux%u pitch %u%s%s%s refresh %u mHz vTotal %u",
+                       fModes.mode[i].id, fModes.mode[i].backingW, fModes.mode[i].backingH,
+                       fModes.mode[i].rasterW, fModes.mode[i].rasterH, fModes.mode[i].pitch,
+                       fModes.mode[i].hiRes ? " HiRes" : "", fModes.mode[i].scaled ? " scaled" : "",
+                       fModes.mode[i].id & phx::hidpi::kSecondaryRefreshIdFlag ? " 60Hz" : "",
+                       fModes.mode[i].refreshMilliHz, fModes.mode[i].vTotal);
         } else {
             // Deterministic fallback: the native raster only, with the opt-in HiRes flag intact.
             fModes = phx::hidpi::ModeSet{};
@@ -3362,6 +3445,7 @@ public:
             m.backingW = m.rasterW = fWidth; m.backingH = m.rasterH = fHeight;
             m.pitch = fRowBytes; m.native = m.preferred = true; m.presentable = true;
             m.hiRes = fHiRes;
+            if (drrEnabled) { m.refreshMilliHz = panelRefresh; m.vTotal = panelVTotal; }
             fModes.count = 1;
             PFBLOG("hidpi: no validated mode set (raster %ux%u row %u); native fallback only", fWidth, fHeight, fRowBytes);
         }
@@ -3525,6 +3609,126 @@ private:
         if (rc != kIOReturnSuccess) PFBLOG("debug.phxfb_10bit: refresh notification not scheduled (%d)", rc);
     }
 
+    // Item #81: the same connect + display-dims refresh mechanism, on the framebuffer's own
+    // workloop and never under fZcLock. Used for a late panel-size attach and for a mode-table
+    // refresh after debug.phxfb_drr is toggled.
+    void deliverConnectDimsChange() {
+        IOFBInterruptProc proc = __atomic_load_n(&fConnect.proc, __ATOMIC_ACQUIRE);
+        OSObject *target = fConnect.target;
+        void *ref = fConnect.ref;
+        if (proc) proc(target, ref);
+        (void)deliverFramebufferNotification(kIOFBNotifyDisplayDimsChange);
+    }
+    static IOReturn panelSizeNotifyThunk(OSObject *owner, void *, void *, void *, void *) {
+        ((PhxAMDFB *)owner)->deliverPanelSizeRefresh();
+        return kIOReturnSuccess;
+    }
+    void deliverPanelSizeRefresh() {
+        if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) return;
+        deliverConnectDimsChange();
+        const uint32_t count = __atomic_add_fetch(&gPhxPanelSizeNotifyCount, 1, __ATOMIC_RELEASE);
+        setProperty("PhxFBPanelSizeNotifyCount", (unsigned long long)count, 32);
+        PFBLOG("panel-size refresh delivered (count %u)", count);
+    }
+    void schedulePanelSizeNotify() {
+        if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) || !fVblWorkLoop) return;
+        const IOReturn rc = fVblWorkLoop->runAction(panelSizeNotifyThunk, this, nullptr, nullptr, nullptr, nullptr);
+        if (rc != kIOReturnSuccess) PFBLOG("panel-size refresh notification not scheduled (%d)", rc);
+    }
+    void maybeSchedulePanelSizeNotify() {
+        if (!__atomic_load_n(&fPanelSizeNotifyPending, __ATOMIC_ACQUIRE)) return;
+        if (!__atomic_load_n(&fStarted, __ATOMIC_ACQUIRE) || !fVblWorkLoop) return;
+        __atomic_store_n(&fPanelSizeNotifyPending, false, __ATOMIC_RELEASE);
+        schedulePanelSizeNotify();
+    }
+    static IOReturn drrNotifyThunk(OSObject *owner, void *, void *, void *, void *) {
+        ((PhxAMDFB *)owner)->deliverDrrRefresh();
+        return kIOReturnSuccess;
+    }
+    void deliverDrrRefresh() {
+        if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) return;
+        deliverConnectDimsChange();
+        const uint32_t count = __atomic_add_fetch(&gPhxDrrNotifyCount, 1, __ATOMIC_RELEASE);
+        setProperty("PhxFBDrrNotifyCount", (unsigned long long)count, 32);
+        PFBLOG("DRR mode-table refresh delivered (count %u)", count);
+    }
+    void scheduleDrrNotify() {
+        if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) || !fVblWorkLoop) return;
+        const IOReturn rc = fVblWorkLoop->runAction(drrNotifyThunk, this, nullptr, nullptr, nullptr, nullptr);
+        if (rc != kIOReturnSuccess) PFBLOG("DRR mode-table refresh notification not scheduled (%d)", rc);
+    }
+    void maybeScheduleDrrNotify() {
+        if (!__atomic_load_n(&fDrrNotifyPending, __ATOMIC_ACQUIRE)) return;
+        if (!__atomic_load_n(&fStarted, __ATOMIC_ACQUIRE) || !fVblWorkLoop) return;
+        __atomic_store_n(&fDrrNotifyPending, false, __ATOMIC_RELEASE);
+        scheduleDrrNotify();
+    }
+    // Resynchronise the VBL timer to the new frame period after a DRR switch, serialised with
+    // vblFire() through the workloop gate.
+    static IOReturn vblResyncThunk(OSObject *owner, void *, void *, void *, void *) {
+        PhxAMDFB *me = (PhxAMDFB *)owner;
+        if (__atomic_load_n(&me->fStopping, __ATOMIC_ACQUIRE) || !me->fVblTimer) return kIOReturnSuccess;
+        uint64_t period; nanoseconds_to_absolutetime(me->fFrameNs, &period);
+        const uint64_t now = mach_absolute_time();
+        me->fVblNext = now + period;
+        uint64_t lead; nanoseconds_to_absolutetime(1500000, &lead);
+        me->fVblTimer->wakeAtTime(gVblStaged ? me->fVblNext - lead : me->fVblNext);
+        return kIOReturnSuccess;
+    }
+    void scheduleVblResync() {
+        if (!fVblWorkLoop) return;
+        const IOReturn rc = fVblWorkLoop->runAction(vblResyncThunk, this, nullptr, nullptr, nullptr, nullptr);
+        if (rc != kIOReturnSuccess) PFBLOG("DRR: VBL timer resync not scheduled (%d)", rc);
+    }
+    bool drrAltVTotal(uint32_t &altVTotal) const {
+        altVTotal = 0;
+        if (!fPanelTimingValid || !fPanelTiming.pixelClock || !fNativeHTotal || !fNativeVTotal ||
+            !fNativeRefreshMilliHz || fNativeRefreshMilliHz == phx::drr::kSecondaryRefreshMilliHz)
+            return false;
+        uint32_t alt = 0;
+        if (!phx::drr::vTotalForRefresh(fPanelTiming.pixelClock, fNativeHTotal,
+                                        phx::drr::kSecondaryRefreshMilliHz, alt))
+            return false;
+        if (!phx::drr::vTotalValid(alt, fHeight) || alt == fNativeVTotal) return false;
+        altVTotal = alt;
+        return true;
+    }
+    bool drrSupported() const {
+        uint32_t alt = 0;
+        return drrAltVTotal(alt);
+    }
+    bool drrSecondaryActiveLocked() const {
+        if (fModes.count && fModes.current < fModes.count) {
+            const phx::hidpi::ModeEntry &cur = fModes.mode[fModes.current];
+            if (cur.id & phx::hidpi::kSecondaryRefreshIdFlag) return true;
+            if (cur.refreshMilliHz && cur.vTotal && fNativeVTotal && cur.vTotal != fNativeVTotal) return true;
+        }
+        return fNativeVTotal && fVTotal && fVTotal != fNativeVTotal;
+    }
+    void recordDrrResult(const phx::drr::Result &r) {
+        __atomic_store_n(&fDrrLastStatus, (int)r.status, __ATOMIC_RELEASE);
+        __atomic_store_n(&fDrrLastFrames, r.framesAdvanced, __ATOMIC_RELEASE);
+        __atomic_store_n(&fDrrRollbackOk, r.rollbackOk ? 1 : 0, __ATOMIC_RELEASE);
+    }
+    void publishDrrState() {
+        uint32_t altVTotal = 0;
+        const bool supported = drrAltVTotal(altVTotal);
+        const int status = __atomic_load_n(&fDrrLastStatus, __ATOMIC_ACQUIRE);
+        setProperty("PhxFBDrrGate", (unsigned long long)(drrGate() ? 1u : 0u), 32);
+        setProperty("PhxFBDrrSupported", (unsigned long long)(supported ? 1u : 0u), 32);
+        setProperty("PhxFBDrrNativeRefreshMilliHz", fNativeRefreshMilliHz, 32);
+        setProperty("PhxFBDrrNativeHTotal", fNativeHTotal, 32);
+        setProperty("PhxFBDrrNativeVTotal", fNativeVTotal, 32);
+        setProperty("PhxFBDrrAltVTotal", altVTotal, 32);
+        setProperty("PhxFBDrrActiveRefreshMilliHz", fRefreshMilliHz, 32);
+        setProperty("PhxFBDrrActiveVTotal", fVTotal, 32);
+        setProperty("PhxFBDrrLastStatus", (unsigned long long)(uint32_t)status, 32);
+        setProperty("PhxFBDrrLastStatusName", phx::drr::statusName((phx::drr::Status)status));
+        setProperty("PhxFBDrrLastFrames", (unsigned long long)__atomic_load_n(&fDrrLastFrames, __ATOMIC_ACQUIRE), 32);
+        setProperty("PhxFBDrrRollbackOk", (unsigned long long)(__atomic_load_n(&fDrrRollbackOk, __ATOMIC_ACQUIRE) ? 1u : 0u), 32);
+        setProperty("PhxFBDrrNotifyCount", (unsigned long long)__atomic_load_n(&gPhxDrrNotifyCount, __ATOMIC_ACQUIRE), 32);
+    }
+
 public:
     bool tenBitActive() const {
         return __atomic_load_n(&fActiveDepth, __ATOMIC_ACQUIRE) == phx::fb10::kDepth10;
@@ -3552,6 +3756,42 @@ public:
         const bool started = __atomic_load_n(&fStarted, __ATOMIC_ACQUIRE);
         if (phx::fb10::transitionNeedsNotify(started, wasEligible, nowEligible))
             scheduleTenBitNotify();
+        return 0;
+    }
+
+    bool drrGate() const { return __atomic_load_n(&gPhxDrr, __ATOMIC_ACQUIRE) != 0; }
+
+    // Runtime write of debug.phxfb_drr. Called from the sysctl thread with no framebuffer lock
+    // held. Returns EBUSY (never EAGAIN) when enabling on unsupported timing, or when disabling
+    // while a secondary-refresh mode is on the head (switch to the native refresh first).
+    int drrGateSet(bool enable) {
+        const bool was = drrGate();
+        bool refuse = false;
+        const char *reason = "";
+        if (fZcLock) IOLockLock(fZcLock);
+        if (!enable && drrSecondaryActiveLocked()) {
+            refuse = true;
+            reason = "a secondary refresh mode is active; switch to the native refresh first";
+        } else if (enable && !drrSupported()) {
+            refuse = true;
+            reason = "the measured panel timing has no exact 60 Hz vertical total";
+        } else if (was != enable) {
+            __atomic_store_n(&gPhxDrr, enable ? 1 : 0, __ATOMIC_RELEASE);
+            fModesReady = false;
+        }
+        if (fZcLock) IOLockUnlock(fZcLock);
+        if (refuse) {
+            PFBLOG("debug.phxfb_drr=%d refused: %s", enable ? 1 : 0, reason);
+            return EBUSY;
+        }
+        publishDrrState();
+        if (was != enable) {
+            __atomic_store_n(&fDrrNotifyPending, true, __ATOMIC_RELEASE);
+            maybeScheduleDrrNotify();
+        }
+        PFBLOG("debug.phxfb_drr=%d -- %s", enable ? 1 : 0,
+               enable ? "60 Hz mode twins offered with OTG0 DRR"
+                      : "legacy single-refresh mode table");
         return 0;
     }
 
@@ -3604,6 +3844,7 @@ public:
     }
 
     IOReturn getInformationForDisplayMode(IODisplayModeID mode, IODisplayModeInformation *info) override {
+        refreshPanelSizeFromEdid();
         ensureModes();
         const phx::hidpi::ModeEntry *e = phx::hidpi::find(fModes, mode);
         if (!e || !info) return kIOReturnBadArgument;
@@ -3614,8 +3855,10 @@ public:
         info->nominalWidth = e->backingW; info->nominalHeight = e->backingH;
         // Physical panel size comes from the same EDID path as a444df4; dropping it made
         // System Settings lose the panel dimensions even though timing stayed correct.
-        info->imageWidth = fPanelWidthMm; info->imageHeight = fPanelHeightMm;
-        info->refreshRate = (IOFixed1616)(((uint64_t)fRefreshMilliHz << 16) / 1000);
+        const phx::panelsize::Size size{fPanelWidthMm, fPanelHeightMm};
+        phx::panelsize::fillImageDimensions(*info, size);
+        const uint32_t modeRefresh = e->refreshMilliHz ? e->refreshMilliHz : fRefreshMilliHz;
+        info->refreshRate = (IOFixed1616)(((uint64_t)modeRefresh << 16) / 1000);
         info->flags = kDisplayModeValidFlag | kDisplayModeSafeFlag |
                       kFramebufferSupportsGammaCorrection | kDisplayModeAcceleratorBackedFlag;
         if (e->native) info->flags |= kDisplayModeNativeFlag;
@@ -3712,6 +3955,64 @@ private:
             return kIOReturnUnsupported;
         }
         const phx::hidpi::ModeEntry &e = fModes.mode[fModes.current];
+        // Item #81: a mode that names a different vertical total switches OTG0 through the DRR
+        // controller while pixel clock, hTotal, active raster, sync and blanking registers stay
+        // untouched. The controller pre-reads and snapshots the original registers and restores
+        // them immediately on any lock/write/latch/frame-advance failure. Software state is only
+        // committed after the scaled-path admission below also succeeds.
+        bool drrApplied = false;
+        bool drrTargetActive = false;
+        phx::drr::Result drrResult{};
+        const auto drrRollback = [&]() {
+            if (!drrApplied) return true;
+            const bool ok = phx::drr::restoreSnapshot(drrOps(), drrResult.snapshot);
+            __atomic_store_n(&fDrrRollbackOk, ok ? 1 : 0, __ATOMIC_RELEASE);
+            if (!ok) {
+                __atomic_store_n(&fDrrLastStatus, (int)phx::drr::kRollbackFailed, __ATOMIC_RELEASE);
+                PFBLOG("DRR: rollback to vTotal %u failed after a later modeset refusal",
+                       drrResult.snapshot.decodedVTotal());
+            }
+            publishDrrState();
+            if (ok) drrApplied = false;
+            return ok;
+        };
+        if (e.refreshMilliHz && e.vTotal) {
+            uint32_t expectedVTotal = 0;
+            const bool targetValid = fPanelTimingValid && fPanelTiming.hTotal &&
+                phx::drr::vTotalValid(e.vTotal, fHeight) &&
+                phx::drr::vTotalForRefresh(fPanelTiming.pixelClock, fPanelTiming.hTotal,
+                                           e.refreshMilliHz, expectedVTotal) &&
+                expectedVTotal == e.vTotal;
+            if (!targetValid) {
+                fModes.current = priorMode;
+                undoTenBit();
+                drrResult.status = drrResult.failure = phx::drr::kInvalidTarget;
+                drrResult.rollbackOk = true;
+                recordDrrResult(drrResult);
+                publishDrrState();
+                PFBLOG("setDisplayMode 0x%x: invalid DRR target refresh %u mHz vTotal %u; mode 0x%x stays",
+                       (unsigned)mode, e.refreshMilliHz, e.vTotal, fModes.mode[priorMode].id);
+                return kIOReturnUnsupported;
+            }
+            drrTargetActive = true;
+            if (e.vTotal != fVTotal) {
+                drrResult = phx::drr::apply(drrOps(), e.vTotal, fHeight);
+                recordDrrResult(drrResult);
+                publishDrrState();
+                if (drrResult.status != phx::drr::kOk) {
+                    fModes.current = priorMode;
+                    undoTenBit();
+                    PFBLOG("setDisplayMode 0x%x: DRR to vTotal %u failed (%s, rollback %s, frames %u); mode 0x%x stays",
+                           (unsigned)mode, e.vTotal, phx::drr::statusName(drrResult.status),
+                           drrResult.rollbackOk ? "ok" : "FAILED", drrResult.framesAdvanced,
+                           fModes.mode[priorMode].id);
+                    return kIOReturnUnsupported;
+                }
+                drrApplied = true;
+                PFBLOG("DRR: OTG0 vTotal %u -> %u (%u mHz), frames advanced %u",
+                       fVTotal, e.vTotal, e.refreshMilliHz, drrResult.framesAdvanced);
+            }
+        }
         // Only THE verified DCN scaled geometry (0x100) is handled by #29's transaction. A
         // compositor-scaled mode (0x101..0x103) must end any scaled session first: leaving it
         // bound and calling requestMode with a different backing would refuse the new mode
@@ -3721,6 +4022,7 @@ private:
         if (dcnScaled) {
             const phx::hidpi::present::Outcome o = fHiDpi.requestMode(e);
             if (!o.modePublishable) {
+                drrRollback();
                 fModes.current = priorMode;
                 undoTenBit();
                 PFBLOG("setDisplayMode 0x%x: scaled admission refused (%d, backing %d); mode 0x%x stays",
@@ -3730,6 +4032,7 @@ private:
         } else if (fHiDpi.framePending() || fHiDpi.boundLease()) {
             const phx::hidpi::present::Outcome o = fHiDpi.end();
             if (!o.modePublishable) {
+                drrRollback();
                 fModes.current = priorMode;
                 undoTenBit();
                 // Teardown fails exactly like an admission failure must be diagnosable: the
@@ -3749,6 +4052,19 @@ private:
         }
         PFBLOG("setDisplayMode 0x%x: backing %ux%u raster %ux%u%s", (unsigned)mode, e.backingW, e.backingH,
                e.rasterW, e.rasterH, e.scaled ? " (scaled)" : "");
+        if (drrTargetActive && (e.vTotal != fVTotal || e.refreshMilliHz != fRefreshMilliHz)) {
+            const uint32_t priorVTotal = fVTotal;
+            const uint32_t priorRefresh = fRefreshMilliHz;
+            fVTotal = e.vTotal;
+            fRefreshMilliHz = e.refreshMilliHz;
+            fFrameNs = e.refreshMilliHz ? (1000000000000ull / e.refreshMilliHz) : fFrameNs;
+            fPanelTiming.vTotal = e.vTotal;
+            nanoseconds_to_absolutetime(fFrameNs, &gPhxFrameAbs);
+            PFBLOG("DRR: active vTotal %u -> %u, refresh %u -> %u mHz, frame %llu us",
+                   priorVTotal, fVTotal, priorRefresh, fRefreshMilliHz,
+                   (unsigned long long)(fFrameNs / 1000));
+            scheduleVblResync();
+        }
         // A native return (end()) or a fresh scaled publish both move the resume-pending bit;
         // republish it so the property never describes a mode that is no longer pending.
         publishHiDpiResume();
@@ -3766,6 +4082,7 @@ private:
         // every modeset, so live acceptance reads the exact state the pipe is scanning.
         captureTenBitDcnLocked();
         publishTenBitState();
+        publishDrrState();
         // Item #38: the mode switch rebinds the display; re-program the user brightness exactly
         // (a pre-transition transient dim must not survive the rebind). fBlLock nests under fZcLock.
         (void)backlightRestoreUser("mode-set");
@@ -3790,7 +4107,9 @@ public:
             // Clock error bounds are unknown. Leave min/max zero: do not opt into IOFB's clock-based VBL throttling.
             t.horizontalActive = p.width; t.horizontalBlanking = p.hTotal - p.width;
             t.horizontalSyncOffset = p.hSyncOffset; t.horizontalSyncPulseWidth = p.hSyncWidth;
-            t.verticalActive = p.height; t.verticalBlanking = p.vTotal - p.height;
+            t.verticalActive = p.height;
+            const uint32_t modeVTotal = e->vTotal ? e->vTotal : p.vTotal;
+            t.verticalBlanking = (modeVTotal > p.height ? modeVTotal - p.height : p.vTotal - p.height);
             t.verticalSyncOffset = p.vSyncOffset; t.verticalSyncPulseWidth = p.vSyncWidth;
             t.signalConfig = kIODigitalSignal;
             t.horizontalSyncConfig = p.hPositive ? kIOSyncPositivePolarity : 0;
@@ -3810,6 +4129,7 @@ public:
     // anything else is refused with a logged reason. Insets, borders, rotation and a single
     // scaled axis are refused explicitly (see phx_hidpi_modes.h).
     IOReturn validateDetailedTiming(void *description, IOByteCount descripSize) override {
+        refreshPanelSizeFromEdid();
         ensureModes();
         if (!description) return kIOReturnBadArgument;
         IODetailedTimingInformationV2 *d = nullptr;
@@ -3843,6 +4163,8 @@ public:
             info->maxDepthIndex = static_cast<IOIndex>(phx::fb10::maxDepthIndex(tenBitEligible()));
             info->nominalWidth = t.hScaled ? t.hScaled : t.hActive;
             info->nominalHeight = t.vScaled ? t.vScaled : t.vActive;
+            const phx::panelsize::Size size{fPanelWidthMm, fPanelHeightMm};
+            phx::panelsize::fillImageDimensions(*info, size);
         }
         return kIOReturnSuccess;
     }
@@ -4328,6 +4650,9 @@ public:
         for (const OSSymbol *k : linear) { IODisplay::addParameter(params, k, 0, kBlMax); IODisplay::setParameter(params, k, (SInt32)fLevel); }
         display->setProperty(gIODisplayParametersKey, params);
         params->release();
+        // Item #81: IODisplay attaches after IOFramebuffer::start() has already built
+        // IOFBConfig; resolve the EDID physical size now and re-sense on a 0x0 -> known change.
+        if (fFB) fFB->onDisplayAttached(display);
         PFBLOG("backlight: brightness parameter on %s, %u of %u", display->getName(), fLevel, kBlMax);
         return true;
     }
@@ -4580,6 +4905,10 @@ bool PhxAMDFB::start(IOService *provider)
     // boot-arg/NVRAM opt-in. It uses only fPCI/fWidth/fHeight (all live here) and releases its
     // temporary IOMemoryMap before returning, so running before IOFramebuffer::start() leaks
     // nothing even if the start later fails.
+    // Item #81: resolve the panel's EDID physical size before IOFramebuffer::start() queries
+    // getInformationForDisplayMode(). A panel whose EDID is only published by the IODisplay
+    // child later is retried after the superclass start and from onDisplayAttached()/enableController().
+    refreshPanelSizeFromEdid();
     measureRefresh();
     curInitBuffer();
     if (!IOFramebuffer::start(provider)) {
@@ -4591,6 +4920,7 @@ bool PhxAMDFB::start(IOService *provider)
         OSSafeReleaseNULL(fMmio); OSSafeReleaseNULL(fSurfMap); return false; }
     fVa = IORangeAllocator::withRange(kVaSize - 1, PAGE_SIZE, 0, IORangeAllocator::kLocking);
     poolInit();
+    refreshPanelSizeFromEdid();
     setProperty("built-in", kOSBooleanTrue);
     publishGamma(false);   // gate off: IOFBGammaWidth 8 / count 256 / entry 1, exactly origin/main
     setProperty("PhxFBWidth", fWidth, 32); setProperty("PhxFBHeight", fHeight, 32);   // the AGDC's panel timing reads these
@@ -4666,6 +4996,9 @@ bool PhxAMDFB::start(IOService *provider)
     __atomic_store_n(&gPhxFbInstance, this, __ATOMIC_RELEASE);
     __atomic_store_n(&fStarted, true, __ATOMIC_RELEASE);
     publishTenBitState();
+    publishDrrState();
+    maybeSchedulePanelSizeNotify();
+    maybeScheduleDrrNotify();
     // Layer 3: pair the teardown hold taken by stop(). On the first boot the engine is not
     // initialised yet (a no-op); after a stop/restart of the same kext instance it releases the
     // hold that kept the torn-down scanout safe. A fresh instance must not inherit it.
@@ -4900,6 +5233,26 @@ static int phxfb_10bit_sysctl SYSCTL_HANDLER_ARGS
         PFBLOG("debug.phxfb_10bit=1 -- 30-bit SDR offered when the live DP stream verifies 10bpc");
     else
         PFBLOG("debug.phxfb_10bit=0 -- 8-bit only");
+    return 0;
+}
+
+// Item #81: debug.phxfb_drr. Default 0 keeps the legacy single-refresh mode table and writes no
+// timing register. Enabling offers deterministic 60 Hz twins backed by OTG0 DRR vTotal switches;
+// disabling is refused with EBUSY while a secondary-refresh mode is active. EBUSY, never EAGAIN.
+static int phxfb_drr_sysctl SYSCTL_HANDLER_ARGS
+{
+    int value = __atomic_load_n(&gPhxDrr, __ATOMIC_ACQUIRE);
+    const int error = sysctl_handle_int(oidp, &value, 0, req);
+    if (error || !req->newptr) return error;
+    const int normalized = value ? 1 : 0;
+    PhxAMDFB *fb = __atomic_load_n(&gPhxFbInstance, __ATOMIC_ACQUIRE);
+    if (fb) {
+        const int rc = fb->drrGateSet(normalized != 0);
+        if (rc) return rc;
+    } else {
+        // No live framebuffer: keep the value for the next start to honour/observe.
+        __atomic_store_n(&gPhxDrr, normalized, __ATOMIC_RELEASE);
+    }
     return 0;
 }
 

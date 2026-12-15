@@ -401,10 +401,15 @@ class LaunchdFilesTest(unittest.TestCase):
         scripts = sorted(LAUNCHD.glob("*.sh"))
         plists = sorted(LAUNCHD.glob("*.plist"))
         self.assertEqual([p.name for p in scripts],
-                         ["phx-m2-rearm.sh", "phx-power-tune.sh", "phx-vcn.sh",
+                         ["phx-bootguard.sh", "phx-lastgood.sh",
+                          "phx-m2-rearm.sh", "phx-ota-finish.sh",
+                          "phx-power-tune.sh", "phx-vcn.sh",
                           "phx-zerocopy.sh"])
         self.assertEqual(sorted(p.name for p in plists),
                          sorted(["local.phxv2startup.plist",
+                                 "local.nullarc.bootguard.plist",
+                                 "local.nullarc.lastgood.plist",
+                                 "local.nullarc.ota-finish.plist",
                                  "local.nullarc.phx-vcn.plist",
                                  "local.nullarc.phx-zerocopy.plist",
                                  "local.nullarc.phx-power-tune.plist",
