@@ -277,6 +277,9 @@ id<MTLCounterSet> nvmtl_timestamp_counter_set(void);
   __weak id _surfCacheDev;
   __weak NSMapTable *_surfCache;
   NSString *_surfKey;
+  // Device keep-map grace/LRU bookkeeping (NVMTLDevice.m nvmtl_surface_keep): stamp is the first time this backing
+  // was seen with no external IOSurface reference (0 = referenced); used is its LRU age; bytes is what it pins.
+  uint64_t _surfKeepStamp, _surfKeepUsed, _surfKeepBytes;
 } @end
 void nvmtl_texture_desc_swizzle(NVMTLTexture *t, MTLTextureDescriptor *d);
 #include <os/lock.h>
