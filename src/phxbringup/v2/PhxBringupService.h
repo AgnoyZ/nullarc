@@ -238,6 +238,8 @@ public:
     void registerVcnSysctls();
     void registerGfxoffSysctls();
     void registerPmGfxMinSysctl();
+    void registerPmPowerLimitSysctls();
+    void latchPmPowerLimit();
 
 private:
     // The adapters that hand core/ the device's GPU view. Separate objects: IOService keeps single inheritance.
@@ -565,6 +567,20 @@ private:
     // MinGfxClk). Its own additive row, so the pinned 66-row live table stays byte-identical; applyTuningInputs()
     // latches it into PmConfig every tick, and phxpm::clampRange keeps it inside [dpmMin, dpmMax] and <= SoftMax.
     volatile int32_t       pmGfxMin_ = 0;
+    // ---- opt-in SMU power-limit leveling (debug.phx_pm_power_limit_mw), its own additive rows ----------------
+    // The pinned 66-row live table stays byte-identical. All DEFAULT 0: with the gate at 0 nothing is ever sent.
+    // The kernel backend registers variable-backed sysctls only (no proc handler), so the write itself cannot be
+    // refused at the sysctl layer; the value is VALIDATED AND LATCHED here on the PM tick instead, and an
+    // out-of-range write is logged, counted in pmPowerLimitRejected_, and ignored. A refused write never reaches
+    // the firmware and never becomes an EAGAIN, so XNU's sysctl_root() cannot spin on it.
+    volatile int32_t       pmPowerLimitMw_ = 0;      // the requested target (mW); 0 = disabled
+    volatile int32_t       pmPowerLimitHold_ = 0;    // 0 = one-shot, 1 = re-apply every ~2 s
+    volatile int32_t       pmPowerLimitApplied_ = 0; // read-only: the mW a completed sequence accepted
+    volatile int32_t       pmPowerLimitErrors_ = 0;  // read-only: refused/failed sequences
+    volatile int32_t       pmPowerLimitRejected_ = 0; // read-only: writes refused by the bounds check
+    // The SMU's own power limits, read back from SmuMetrics_t every PM tick (read-only telemetry).
+    volatile int32_t       pmStapmOpnMw_ = 0, pmStapmCurMw_ = 0;
+    int32_t                pmPowerLimitLatched_ = 0; // what the core was last asked for (0 = nothing asked)
     phx::telemetry::PhxTelemetryTracker telemetry_;
     phx::vcn::Device        vcn_;
 
