@@ -9,6 +9,9 @@ src/smcphx/build/
 tools/rtprobe/rtprobe
 tools/rtprobe/mtl_rt_probe
 tools/rtprobe/rayquery.spv
+# tools/stage3_air_nir_poc build output (tools/stage3_air_nir_poc/build.sh); the Mesa tree it links against lives
+# outside the repository and is never committed
+tools/stage3_air_nir_poc/air_nir_poc
 dist/
 release/
 *.o
