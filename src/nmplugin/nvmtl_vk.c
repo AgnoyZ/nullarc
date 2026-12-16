@@ -4700,6 +4700,19 @@ _Static_assert(sizeof(((nvk_pipeline *)0)->tess_vb) / sizeof(uint32_t) == NVMTL_
 _Static_assert(NVMTL_LOAD_ALL == (1u << (NVMTL_NCOL + 2)) - 1u, "NVMTL_LOAD_ALL must be every load bit: NVMTL_NCOL colour + depth + stencil");
 _Static_assert(NVMTL_RPX_MAX == (1u << (NVMTL_NCOL + 2)) - 4u, "NVMTL_RPX_MAX must be every nonzero load key minus the 3 that rpv[] holds");
 
+static void nvmtl_pipeline_native_free(nvk_pipeline *p)
+{
+    if (!p) return;
+    free(p->native_spv);
+    p->native_spv = NULL;
+    p->native_spv_len = 0;
+    for (uint32_t i = 0; i < p->n_native_var && i < NVMTL_NATIVE_MAX_VAR; i++) {
+        free(p->native_var[i].isa);
+        memset(&p->native_var[i], 0, sizeof p->native_var[i]);
+    }
+    p->n_native_var = 0;
+}
+
 static void nvmtl_failed_pipeline(nvk_pipeline *pipeline)
 {
     if (pipeline->pipe) pvkDestroyPipeline(g_dev, (VkPipeline)pipeline->pipe, NULL);
@@ -4707,6 +4720,7 @@ static void nvmtl_failed_pipeline(nvk_pipeline *pipeline)
     if (pipeline->layout) pvkDestroyPipelineLayout(g_dev, (VkPipelineLayout)pipeline->layout, NULL);
     if (pipeline->rp) pvkDestroyRenderPass(g_dev, (VkRenderPass)pipeline->rp, NULL);
     free(pipeline->ag_src);
+    nvmtl_pipeline_native_free(pipeline);
     memset(pipeline, 0, sizeof *pipeline);
 }
 _Static_assert(sizeof(VkRenderPass) == sizeof(void *) && _Alignof(VkRenderPass) == _Alignof(void *), "VkRenderPass bridge ABI");
@@ -4976,6 +4990,24 @@ void nvmtl_vk_sampler_destroy(nvk_sampler *s)
     nvmtl_sampler_release(handle);
 }
 
+static int nvmtl_native_spv_unsupported_extensions(const void *spv, size_t bytes)
+{
+    /* A conservative scan for OpExtension (10). The native Set-0 contract is plain SPIR-V (none of the
+     * metal2vulkan modules declare any extension); an extension module is left on radv rather than assumed. */
+    if (!spv || bytes < 20u || (bytes & 3u)) return 1;
+    const uint32_t *w = (const uint32_t *)spv;
+    if (w[0] != 0x07230203u) return 1;
+    const size_t nw = bytes / 4u;
+    for (size_t i = 5; i < nw; ) {
+        const uint32_t wc = w[i] >> 16, op = w[i] & 0xffffu;
+        if (!wc || i + wc > nw) return 1;
+        if (op == 10u) return 1;    /* OpExtension */
+        if (op == 54u) break;       /* OpFunction: end of the declarative section */
+        i += wc;
+    }
+    return 0;
+}
+
 static int nvmtl_vk_compute_pipeline_create_g(const void *cs, size_t n, uint32_t flags, nvk_pipeline *out);
 int nvmtl_vk_compute_pipeline_create(const void *cs, size_t n, nvk_pipeline *out) { return nvmtl_vk_compute_pipeline_create_g(cs, n, 0, out); }
 static int nvmtl_vk_compute_pipeline_create_g_lifetime_body(const void *cs, size_t n, uint32_t flags, nvk_pipeline *out);
@@ -5019,16 +5051,11 @@ static int nvmtl_vk_compute_pipeline_create_g_lifetime_body(const void *cs, size
      * native path learns what a kernel takes, and it never changes the VkPipeline: the pipeline is built below
      * exactly as before, so a radv fallback is instant. See nvmtl_native_abi.h for the two shapes and why only the
      * push-constant BDA shape is native-encodable. */
-    nvmtl_native_shader_facts native_nf;
-    int have_native_nf = 0;
-    nvmtl_native_abi_kind native_kind = NVMTL_NATIVE_ABI_NONE;
     const int native_optin = nvmtl_vk_native_optin_process();
     {
         nvmtl_native_shader_facts nf;
         if (nvmtl_native_facts_from_spirv(cs, n, &nf)) {
-            have_native_nf = 1;
-            native_nf = nf;
-            native_kind = nvmtl_native_abi_classify(&nf);
+            const nvmtl_native_abi_kind native_kind = nvmtl_native_abi_classify(&nf);
             const int push_constant_bda = native_kind == NVMTL_NATIVE_ABI_PUSH_CONSTANT_BDA &&
                                           nvmtl_native_abi_user_data_words(&nf) > 0;
             out->native_bda_user_data = push_constant_bda ? nvmtl_native_abi_user_data_words(&nf) : 0;
@@ -5053,22 +5080,9 @@ static int nvmtl_vk_compute_pipeline_create_g_lifetime_body(const void *cs, size
     VkComputePipelineCreateInfo cpi = { VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, NULL, 0,
         { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_COMPUTE_BIT, mod, "main", NULL },
         out->layout, VK_NULL_HANDLE, -1 };
-    /* Stage 2D: a Set-0 kernel in an opt-in process is compiled through a PRIVATE, empty VkPipelineCache so the
-     * blob read back below holds exactly this one shader. g_vk_pipe_cache is process-wide and accumulates every
-     * pipeline, so decoding it would stop yielding a single shader from the second kernel onward; the private
-     * cache makes multi-kernel Metal apps work, and its contents are merged back into the shared cache so nothing
-     * is lost. */
-    VkPipelineCache private_cache = VK_NULL_HANDLE;
-    if (native_optin && native_kind == NVMTL_NATIVE_ABI_SET0_STORAGE &&
-        pvkCreatePipelineCache && pvkDestroyPipelineCache && pvkGetPipelineCacheData) {
-        VkPipelineCacheCreateInfo pcci = { VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO, NULL, 0, 0, NULL };
-        if (pvkCreatePipelineCache(g_dev, &pcci, NULL, &private_cache) != VK_SUCCESS) private_cache = VK_NULL_HANDLE;
-    }
     {
-        const VkResult pr = nvmtl_opaque_CreateComputePipelines(g_dev, private_cache ? private_cache : g_vk_pipe_cache,
-                                                               1, &cpi, NULL, &out->pipe);
+        const VkResult pr = nvmtl_opaque_CreateComputePipelines(g_dev, g_vk_pipe_cache, 1, &cpi, NULL, &out->pipe);
         if (pr != VK_SUCCESS) {
-            if (private_cache) pvkDestroyPipelineCache(g_dev, private_cache, NULL);
             nvlog("vk: vkCreateComputePipelines -> %d", (int)pr);
             return -1;
         }
@@ -5076,102 +5090,62 @@ static int nvmtl_vk_compute_pipeline_create_g_lifetime_body(const void *cs, size
     out->mod = mod;
     /* Stage 2D: opt-in Set-0 native compute classification. Disabled unless NVMTL_COMPUTE_BACKEND=native is set on
      * a process outside the hard exclusion set, so the default path pays no extraction cost and stores nothing.
-     * The VkPipeline above is built exactly as before; a refusal here leaves it on radv. */
+     * The VkPipeline above is built exactly as before from the lowered module; a refusal here leaves it on radv.
+     *
+     * The native path needs the UN-LOWERED module: nvmtl_lower_buffer_addresses_ex rewrites every Set-0 storage
+     * buffer into a Binding-640 address table for RADV, which the classifier correctly refuses as ADDRESS_TABLE.
+     * ag_src is the translator's Set-0 StorageBuffer module, and its workgroup size is a set of Specialization
+     * Constants (SpecId 0..2), so the gfx1103 ISA is compiled per (pipeline, tg) at commit, not here. */
     out->native_abi_kind = 0xFFu;
     out->native_refusal = (uint32_t)NVMTL_NATIVE_FALLBACK_DISABLED;
     if (native_optin) {
-        nvmtl_native_shader_facts nf = native_nf;
-        if (have_native_nf) {
-            const nvmtl_native_abi_kind kind = native_kind;
-            nvmtl_native_fallback why = NVMTL_NATIVE_FALLBACK_DISABLED;
-            uint32_t *isa_copy = NULL;
-            uint32_t isa_dwords = 0, r1 = 0, r2 = 0, r3 = 0;
-            const VkPipelineCache read_cache = private_cache ? private_cache : g_vk_pipe_cache;
-            if (kind == NVMTL_NATIVE_ABI_SET0_STORAGE && read_cache && pvkGetPipelineCacheData) {
-                size_t sz = 0;
-                if (pvkGetPipelineCacheData(g_dev, read_cache, &sz, NULL) == VK_SUCCESS &&
-                    sz > 0 && sz <= (4u << 20)) {
-                    uint8_t *blob = (uint8_t *)malloc(sz);
-                    if (blob) {
-                        size_t got = sz;
-                        if (pvkGetPipelineCacheData(g_dev, read_cache, &got, blob) == VK_SUCCESS) {
-                            nvmtl_radv_extraction ex;
-                            if (nvmtl_radv_extract(blob, got, &ex) == NVMTL_RADV_OK && ex.shader_objects == 1u) {
-                                nf.wave32 = ex.abi.vgpr_encoding_matches_wave32;
-                                nf.user_sgpr = ex.abi.user_sgpr;
-                                nf.lds_bytes = ex.abi.lds_size_decoded;
-                                nf.isa_256_aligned = 1;   /* register_shader places the ISA 256-byte aligned */
-                                nf.set0_ptr_sgprs = ex.abi.set0_num_sgprs;
-                                nf.set0_user_sgpr = ex.abi.set0_sgpr_idx > 0 ? (uint32_t)ex.abi.set0_sgpr_idx : 0u;
-                                if (ex.abi.have_userdata_locations && ex.abi.pc_num_sgprs &&
-                                    ex.abi.pc_num_sgprs != nf.pc_scalar_used) {
-                                    why = NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING;
-                                } else {
-                                    why = nvmtl_native_abi_eligible(&nf);
-                                }
-                                if (why == NVMTL_NATIVE_OK) {
-                                    isa_copy = (uint32_t *)malloc(ex.shader.isa_bytes);
-                                    if (isa_copy) {
-                                        memcpy(isa_copy, ex.shader.isa, ex.shader.isa_bytes);
-                                        isa_dwords = ex.shader.isa_bytes / 4u;
-                                        r1 = ex.shader.rsrc1; r2 = ex.shader.rsrc2; r3 = ex.shader.rsrc3;
-                                    } else why = NVMTL_NATIVE_FALLBACK_NOT_INITIALISED;
-                                }
-                            } else {
-                                /* A cache that is not a single decodable legacy shader cannot prove which ISA is
-                                 * this pipeline's, so it stays on radv rather than risk the wrong kernel. */
-                                why = NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING;
-                            }
-                        }
-                        free(blob);
-                    }
-                } else {
-                    why = NVMTL_NATIVE_FALLBACK_NOT_INITIALISED;
-                }
-            } else if (kind == NVMTL_NATIVE_ABI_SET0_STORAGE) {
-                why = NVMTL_NATIVE_FALLBACK_NOT_INITIALISED;
-            } else {
-                why = nvmtl_native_abi_eligible(&nf);
-                if (why == NVMTL_NATIVE_OK) why = NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING;
+        nvmtl_native_shader_facts nf;
+        const int have_nf = ag_src && ag_srcn && nvmtl_native_facts_from_spirv(ag_src, ag_srcn, &nf);
+        const nvmtl_native_abi_kind kind = have_nf ? nvmtl_native_abi_classify(&nf) : NVMTL_NATIVE_ABI_NONE;
+        nvmtl_native_fallback why = NVMTL_NATIVE_FALLBACK_DISABLED;
+        out->native_abi_kind = (uint32_t)kind;
+        out->native_set0_bindings = have_nf ? nf.set0_storage_buffers : 0;
+        out->native_pc_mask = have_nf ? nf.pc_scalar_mask : 0;
+        out->native_pc_count = have_nf ? nf.pc_scalar_used : 0;
+        out->native_set0_ptr_sgprs = 0;
+        out->native_set0_user_sgpr = 0;
+        out->native_user_sgpr = 0;
+        out->native_lds_bytes = 0;
+        if (have_nf && kind == NVMTL_NATIVE_ABI_SET0_STORAGE) {
+            const uint32_t nbind = nf.set0_storage_buffers;
+            const uint32_t want_mask = nbind >= 32u ? 0xFFFFFFFFu : ((1u << nbind) - 1u);
+            const int spv_ext_ok = !out->lin || !nvmtl_native_spv_unsupported_extensions(ag_src, ag_srcn);
+            if (nbind == 0 || nbind > NVMTL_ABI_NBUF) why = NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING;
+            else if (nf.set0_storage_mask != want_mask) why = NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING;
+            else if (!spv_ext_ok) why = NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING;
+            else if (!(out->native_spv = malloc(ag_srcn))) why = NVMTL_NATIVE_FALLBACK_NOT_INITIALISED;
+            else {
+                memcpy(out->native_spv, ag_src, ag_srcn);
+                out->native_spv_len = ag_srcn;
+                why = NVMTL_NATIVE_OK;
             }
-            out->native_abi_kind = (uint32_t)kind;
-            out->native_set0_bindings = nf.set0_storage_buffers;
-            out->native_set0_ptr_sgprs = nf.set0_ptr_sgprs;
-            out->native_set0_user_sgpr = nf.set0_user_sgpr;
-            out->native_pc_mask = nf.pc_scalar_mask;
-            out->native_pc_count = nf.pc_scalar_used;
-            out->native_user_sgpr = nf.user_sgpr;
-            out->native_lds_bytes = nf.lds_bytes;
-            out->native_refusal = (uint32_t)why;
-            if (why == NVMTL_NATIVE_OK) {
-                out->native_eligible = 1;
-                out->native_isa = isa_copy;
-                out->native_isa_dwords = isa_dwords;
-                out->native_rsrc1 = r1; out->native_rsrc2 = r2; out->native_rsrc3 = r3;
+        } else if (have_nf && (nf.set0_images || nf.set0_samplers)) {
+            why = NVMTL_NATIVE_FALLBACK_TEXTURE;
+        } else if (have_nf && kind != NVMTL_NATIVE_ABI_NONE) {
+            why = NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING;
+        } else {
+            why = NVMTL_NATIVE_FALLBACK_DISABLED;
+        }
+        out->native_refusal = (uint32_t)why;
+        if (why == NVMTL_NATIVE_OK) {
+            out->native_eligible = 1;
+            out->native_bda_user_data = 0;
+            out->native_textures = 0;
+            out->native_other_bindings = 0;
+        } else {
+            out->native_eligible = 0;
+            if (out->native_spv) { free(out->native_spv); out->native_spv = NULL; out->native_spv_len = 0; }
+            if (kind == NVMTL_NATIVE_ABI_SET0_STORAGE) {
                 out->native_bda_user_data = 0;
                 out->native_textures = 0;
-                out->native_other_bindings = 0;
-                nvlog("native backend: pipeline %p eligible SET0_STORAGE (%u Set-0 buffers, %u pc words, USER_SGPR %u, ISA %u dwords)",
-                      (void *)out, nf.set0_storage_buffers, nf.pc_scalar_used, nf.user_sgpr, isa_dwords);
-            } else {
-                free(isa_copy);
-                out->native_eligible = 0;
-                out->native_isa = NULL;
-                out->native_isa_dwords = 0;
-                if (kind == NVMTL_NATIVE_ABI_SET0_STORAGE) {
-                    out->native_bda_user_data = 0;
-                    out->native_textures = 0;
-                    out->native_other_bindings = nf.set0_storage_buffers ? nf.set0_storage_buffers : 1u;
-                }
+                out->native_other_bindings = nf.set0_storage_buffers ? nf.set0_storage_buffers : 1u;
             }
         }
-    }
-    if (private_cache) {
-        if (g_vk_pipe_cache && pvkMergePipelineCaches) {
-            VkPipelineCache src[1] = { private_cache };
-            (void)pvkMergePipelineCaches(g_dev, g_vk_pipe_cache, 1, src);
-        }
-        pvkDestroyPipelineCache(g_dev, private_cache, NULL);
     }
     return 0;
 }
@@ -5671,6 +5645,21 @@ int nvmtl_vk_native_rec_record_dispatch(nvmtl_drv_native_rec *rec, void *pipelin
             nvmtl_vk_native_rec_note_ineligible(rec, NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING);
             return -1;
         }
+        /* The native PM4 encoder emits one DISPATCH_DIRECT per dispatch (no chunking) and compiles with
+         * SpecId 3 = 0 (no linearization), so a shape radv would chunk or linearize stays on radv. */
+        if (g_lim.maxComputeWorkGroupCount[d] && grid[d] > g_lim.maxComputeWorkGroupCount[d]) {
+            nvmtl_vk_native_rec_note_ineligible(rec, NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING);
+            return -1;
+        }
+        if (g_lim.maxComputeWorkGroupSize[d] && tg[d] > g_lim.maxComputeWorkGroupSize[d]) {
+            nvmtl_vk_native_rec_note_ineligible(rec, NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING);
+            return -1;
+        }
+    }
+    if (g_lim.maxComputeWorkGroupInvocations &&
+        (uint64_t)tg[0] * tg[1] * tg[2] > g_lim.maxComputeWorkGroupInvocations) {
+        nvmtl_vk_native_rec_note_ineligible(rec, NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING);
+        return -1;
     }
     if (p->native_set0_bindings == 0 || p->native_set0_bindings > NVMTL_DRV_NATIVE_MAX_BUFS) {
         nvmtl_vk_native_rec_note_ineligible(rec, NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING);
@@ -5739,6 +5728,178 @@ static int nvmtl_vk_native_ensure_open(void)
     return 1;
 }
 
+static nvmtl_native_var *nvmtl_vk_native_find_var(nvk_pipeline *p, const uint32_t tg[3])
+{
+    if (!p) return NULL;
+    for (uint32_t i = 0; i < p->n_native_var && i < NVMTL_NATIVE_MAX_VAR; i++) {
+        nvmtl_native_var *v = &p->native_var[i];
+        if (v->tg[0] == tg[0] && v->tg[1] == tg[1] && v->tg[2] == tg[2]) return v;
+    }
+    return NULL;
+}
+
+/* Compile the gfx1103 native ISA for one (pipeline, threadgroup shape) from the un-lowered Set-0 SPIR-V, against a
+ * private clean descriptor layout (bindings 0..N-1 storage buffers, 16 bytes each in the Set-0 table) and an empty
+ * pipeline cache, then register the ISA in the VMID B arena. Caller holds g_native_drv_lock. Each variant is cached
+ * on the pipeline; a refusal is cached too so later command buffers fall back without recompiling. */
+static int nvmtl_vk_native_compile_var(nvk_pipeline *p, const uint32_t tg[3])
+{
+    if (!p || !p->native_spv || !p->native_spv_len || !tg || !tg[0] || !tg[1] || !tg[2]) return -1;
+    /* A threadgroup over a per-dimension limit runs LINEARIZED through SpecId 3 on radv; the native module is
+     * compiled with SpecId 3 = 0, so such a dispatch stays on radv rather than run the wrong local size. */
+    const uint32_t *wl = g_lim.maxComputeWorkGroupSize;
+    if (wl[0] && (tg[0] > wl[0] || tg[1] > wl[1] || tg[2] > wl[2])) return -1;
+    if (g_lim.maxComputeWorkGroupInvocations &&
+        (uint64_t)tg[0] * tg[1] * tg[2] > g_lim.maxComputeWorkGroupInvocations) return -1;
+    nvmtl_native_var *have = nvmtl_vk_native_find_var(p, tg);
+    if (have) return have->ready ? 0 : -1;
+    if (p->n_native_var >= NVMTL_NATIVE_MAX_VAR) return -1;
+    const uint32_t nbind = p->native_set0_bindings;
+    if (!g_dev || !g_native_async || nbind == 0 || nbind > NVMTL_ABI_NBUF) return -1;
+    if (!pvkCreateShaderModule || !pvkDestroyShaderModule || !pvkCreateDescriptorSetLayout ||
+        !pvkDestroyDescriptorSetLayout || !pvkCreatePipelineLayout || !pvkDestroyPipelineLayout ||
+        !pvkCreateComputePipelines || !pvkDestroyPipeline || !pvkCreatePipelineCache ||
+        !pvkDestroyPipelineCache || !pvkGetPipelineCacheData) return -1;
+
+    VkShaderModule mod = VK_NULL_HANDLE;
+    VkDescriptorSetLayout setl = VK_NULL_HANDLE;
+    VkPipelineLayout pl = VK_NULL_HANDLE;
+    VkPipelineCache cache = VK_NULL_HANDLE;
+    VkPipeline pipe = VK_NULL_HANDLE;
+    uint8_t *blob = NULL;
+    uint32_t *isa = NULL;
+    uint32_t isa_dwords = 0, r1 = 0, r2 = 0, r3 = 0;
+    uint32_t user_sgpr = 0, set0_ptr_sgprs = 0, set0_user_sgpr = 0, lds_bytes = 0;
+    int rc = -1;
+
+    VkShaderModuleCreateInfo smi = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0,
+                                     (size_t)p->native_spv_len, (const uint32_t *)p->native_spv };
+    if (pvkCreateShaderModule(g_dev, &smi, NULL, &mod) != VK_SUCCESS) goto done;
+
+    VkDescriptorSetLayoutBinding bind[NVMTL_ABI_NBUF];
+    for (uint32_t k = 0; k < nbind; k++)
+        bind[k] = (VkDescriptorSetLayoutBinding){ k, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1u,
+                                                   VK_SHADER_STAGE_COMPUTE_BIT, NULL };
+    VkDescriptorSetLayoutCreateInfo dslci = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, NULL, 0,
+                                              nbind, bind };
+    if (pvkCreateDescriptorSetLayout(g_dev, &dslci, NULL, &setl) != VK_SUCCESS) goto done;
+
+    VkPushConstantRange pcr = { VK_SHADER_STAGE_COMPUTE_BIT, 0, NVMTL_DISPATCH_PC_BYTES };
+    VkPipelineLayoutCreateInfo plci = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, NULL, 0, 1, &setl, 1, &pcr };
+    if (pvkCreatePipelineLayout(g_dev, &plci, NULL, &pl) != VK_SUCCESS) goto done;
+
+    VkPipelineCacheCreateInfo pcci = { VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO, NULL, 0, 0, NULL };
+    if (pvkCreatePipelineCache(g_dev, &pcci, NULL, &cache) != VK_SUCCESS) goto done;
+
+    uint32_t sd[4] = { tg[0], tg[1], tg[2], 0u };
+    VkSpecializationMapEntry me[4] = { { 0, 0, 4 }, { 1, 4, 4 }, { 2, 8, 4 }, { 3, 12, 4 } };
+    VkSpecializationInfo si = { 4, me, 16, sd };
+    VkPipelineShaderStageRequiredSubgroupSizeCreateInfo rss = {
+        VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO, NULL, 0 };
+    uint32_t wsize = 0; int wfull = 0;
+    const int want_pin = nvmtl_wave_pin(&g_wave, tg, 0, &wsize, &wfull);
+    if (want_pin) rss.requiredSubgroupSize = wsize;
+    VkComputePipelineCreateInfo cpi = { VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, NULL, 0,
+        { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, want_pin ? &rss : NULL,
+          want_pin && wfull ? VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT : 0,
+          VK_SHADER_STAGE_COMPUTE_BIT, mod, "main", &si },
+        pl, VK_NULL_HANDLE, -1 };
+    VkResult pr = pvkCreateComputePipelines(g_dev, cache, 1, &cpi, NULL, &pipe);
+    if (pr != VK_SUCCESS && want_pin) {
+        if (pipe) { pvkDestroyPipeline(g_dev, pipe, NULL); pipe = VK_NULL_HANDLE; }
+        pvkDestroyPipelineCache(g_dev, cache, NULL); cache = VK_NULL_HANDLE;
+        VkPipelineCache retry_cache = VK_NULL_HANDLE;
+        const VkResult cr = pvkCreatePipelineCache(g_dev, &pcci, NULL, &retry_cache);
+        cache = cr == VK_SUCCESS ? retry_cache : VK_NULL_HANDLE;
+        if (cr != VK_SUCCESS) goto done;
+        cpi.stage.pNext = NULL;
+        cpi.stage.flags = 0;
+        pr = pvkCreateComputePipelines(g_dev, cache, 1, &cpi, NULL, &pipe);
+    }
+    if (pr != VK_SUCCESS || !pipe) goto done;
+
+    size_t sz = 0;
+    if (pvkGetPipelineCacheData(g_dev, cache, &sz, NULL) != VK_SUCCESS || !sz || sz > (4u << 20)) goto done;
+    blob = (uint8_t *)malloc(sz);
+    if (!blob) goto done;
+    size_t got = sz;
+    if (pvkGetPipelineCacheData(g_dev, cache, &got, blob) != VK_SUCCESS || !got) goto done;
+
+    nvmtl_radv_extraction ex;
+    if (nvmtl_radv_extract(blob, got, &ex) != NVMTL_RADV_OK || ex.shader_objects != 1u) goto done;
+    if (!ex.abi.vgpr_encoding_matches_wave32) goto done;
+    if (!ex.abi.have_userdata_locations) goto done;
+    if (ex.abi.set0_num_sgprs != 1u && ex.abi.set0_num_sgprs != 2u) goto done;
+    if (ex.abi.set0_sgpr_idx != 0) goto done;
+    if (ex.abi.pc_num_sgprs != p->native_pc_count) goto done;
+    {
+        nvmtl_native_shader_facts nf;
+        if (!nvmtl_native_facts_from_spirv(p->native_spv, p->native_spv_len, &nf)) goto done;
+        if (nvmtl_native_abi_classify(&nf) != NVMTL_NATIVE_ABI_SET0_STORAGE) goto done;
+        if (nf.set0_storage_buffers != p->native_set0_bindings) goto done;
+        if (nf.pc_scalar_mask != p->native_pc_mask || nf.pc_scalar_used != p->native_pc_count) goto done;
+        nf.wave32 = ex.abi.vgpr_encoding_matches_wave32;
+        nf.user_sgpr = ex.abi.user_sgpr;
+        nf.lds_bytes = ex.abi.lds_size_decoded;
+        nf.isa_256_aligned = 1;
+        nf.set0_ptr_sgprs = ex.abi.set0_num_sgprs;
+        nf.set0_user_sgpr = (uint32_t)ex.abi.set0_sgpr_idx;
+        if (nvmtl_native_abi_eligible(&nf) != NVMTL_NATIVE_OK) goto done;
+        user_sgpr = ex.abi.user_sgpr;
+        set0_ptr_sgprs = ex.abi.set0_num_sgprs;
+        set0_user_sgpr = (uint32_t)ex.abi.set0_sgpr_idx;
+        lds_bytes = ex.abi.lds_size_decoded;
+    }
+    if (ex.shader.isa_bytes == 0 || (ex.shader.isa_bytes & 3u)) goto done;
+    isa_dwords = ex.shader.isa_bytes / 4u;
+    isa = (uint32_t *)malloc(ex.shader.isa_bytes);
+    if (!isa) goto done;
+    memcpy(isa, ex.shader.isa, ex.shader.isa_bytes);
+    r1 = ex.shader.rsrc1; r2 = ex.shader.rsrc2; r3 = ex.shader.rsrc3;
+
+done:
+    if (pipe) pvkDestroyPipeline(g_dev, pipe, NULL);
+    if (cache) pvkDestroyPipelineCache(g_dev, cache, NULL);
+    if (pl) pvkDestroyPipelineLayout(g_dev, pl, NULL);
+    if (setl) pvkDestroyDescriptorSetLayout(g_dev, setl, NULL);
+    if (mod) pvkDestroyShaderModule(g_dev, mod, NULL);
+    free(blob);
+    if (isa) {
+        uint64_t isa_va = 0;
+        if (nvmtl_native_async_register_shader(g_native_async, isa, isa_dwords, &isa_va) == 0 && isa_va) {
+            nvmtl_native_var *v = &p->native_var[p->n_native_var++];
+            memset(v, 0, sizeof *v);
+            v->tg[0] = tg[0]; v->tg[1] = tg[1]; v->tg[2] = tg[2];
+            v->isa = isa; v->isa_dwords = isa_dwords; v->isa_gpu_va = isa_va;
+            v->rsrc1 = r1; v->rsrc2 = r2; v->rsrc3 = r3;
+            v->user_sgpr = user_sgpr; v->set0_ptr_sgprs = set0_ptr_sgprs;
+            v->set0_user_sgpr = set0_user_sgpr; v->lds_bytes = lds_bytes;
+            v->ready = 1;
+            p->native_set0_ptr_sgprs = set0_ptr_sgprs;
+            p->native_set0_user_sgpr = set0_user_sgpr;
+            p->native_user_sgpr = user_sgpr;
+            p->native_lds_bytes = lds_bytes;
+            if (!p->native_isa_gpu_va) p->native_isa_gpu_va = isa_va;
+            nvlog("native backend: pipeline %p tg %ux%ux%u eligible SET0_STORAGE (%u Set-0 buffers, %u pc words, USER_SGPR %u, ISA %u dwords)",
+                  (void *)p, tg[0], tg[1], tg[2], p->native_set0_bindings, p->native_pc_count,
+                  user_sgpr, isa_dwords);
+            isa = NULL;
+            rc = 0;
+        }
+    }
+    if (isa) free(isa);
+    if (rc != 0 && p->n_native_var < NVMTL_NATIVE_MAX_VAR) {
+        nvmtl_native_var *v = &p->native_var[p->n_native_var++];
+        memset(v, 0, sizeof *v);
+        v->tg[0] = tg[0]; v->tg[1] = tg[1]; v->tg[2] = tg[2];
+        v->failed = 1;
+    }
+    if (rc != 0)
+        nvlog("native backend: pipeline %p tg %ux%ux%u native Set-0 ISA compile/extract REFUSED -- radv fallback",
+              (void *)p, tg[0], tg[1], tg[2]);
+    return rc;
+}
+
 typedef struct {
     nvmtl_drv_complete_fn fn;
     void *user;
@@ -5794,23 +5955,29 @@ int nvmtl_vk_native_commit(nvmtl_drv_native_rec *rec, nvmtl_drv_complete_fn on_c
      * a wait, so a commit never blocks on the GPU. */
     (void)nvmtl_native_async_poll(g_native_async, NULL);
 
-    /* Register every pipeline's ISA once into the VMID B arena. */
+    /* Lazily compile and register each dispatch's (pipeline, threadgroup shape) native Set-0 Wave32 ISA variant
+     * into the VMID B arena. A refusal submits nothing and leaves the RADV recording untouched. */
+    nvmtl_native_var *dvars[NVMTL_DRV_NATIVE_MAX_DISPS];
+    memset(dvars, 0, sizeof dvars);
     for (uint32_t i = 0; i < rec->n_disp; i++) {
         nvk_pipeline *p = (nvk_pipeline *)rec->disp[i].pipeline;
-        if (!p || !p->native_eligible || !p->native_isa || !p->native_isa_dwords) {
+        if (!p || !p->native_eligible || !p->native_spv || !p->native_spv_len) {
             pthread_mutex_unlock(&g_native_drv_lock);
             nvmtl_native_drv_count_fallback(NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING);
             return -1;
         }
-        if (!p->native_isa_gpu_va) {
-            uint64_t va = 0;
-            if (nvmtl_native_async_register_shader(g_native_async, p->native_isa, p->native_isa_dwords, &va) != 0) {
-                pthread_mutex_unlock(&g_native_drv_lock);
-                nvmtl_native_drv_count_fallback(NVMTL_NATIVE_FALLBACK_NOT_INITIALISED);
-                return -1;
-            }
-            p->native_isa_gpu_va = va;
+        if (nvmtl_vk_native_compile_var(p, rec->disp[i].tg) != 0) {
+            pthread_mutex_unlock(&g_native_drv_lock);
+            nvmtl_native_drv_count_fallback(NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING);
+            return -1;
         }
+        nvmtl_native_var *v = nvmtl_vk_native_find_var(p, rec->disp[i].tg);
+        if (!v || !v->ready || !v->isa || !v->isa_dwords || !v->isa_gpu_va) {
+            pthread_mutex_unlock(&g_native_drv_lock);
+            nvmtl_native_drv_count_fallback(NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING);
+            return -1;
+        }
+        dvars[i] = v;
     }
 
     /* Compact the bound Metal buffer indices the dispatches actually reference. */
@@ -5858,17 +6025,19 @@ int nvmtl_vk_native_commit(nvmtl_drv_native_rec *rec, nvmtl_drv_complete_fn on_c
     for (uint32_t i = 0; i < rec->n_disp && built; i++) {
         nvk_pipeline *p = (nvk_pipeline *)rec->disp[i].pipeline;
         nvmtl_native_async_dispatch *ad = &ads[i];
-        ad->d.isa = p->native_isa;
-        ad->d.isa_dwords = p->native_isa_dwords;
-        ad->d.isa_gpu_va = p->native_isa_gpu_va;
-        ad->d.rsrc1 = p->native_rsrc1; ad->d.rsrc2 = p->native_rsrc2; ad->d.rsrc3 = p->native_rsrc3;
+        nvmtl_native_var *v = dvars[i];
+        if (!v || !v->ready) { built = 0; break; }
+        ad->d.isa = v->isa;
+        ad->d.isa_dwords = v->isa_dwords;
+        ad->d.isa_gpu_va = v->isa_gpu_va;
+        ad->d.rsrc1 = v->rsrc1; ad->d.rsrc2 = v->rsrc2; ad->d.rsrc3 = v->rsrc3;
         ad->d.resource_limits = 0;
         ad->d.wave_size = 32;
         for (int k = 0; k < 3; k++) {
             ad->d.grid[k] = rec->disp[i].grid[k];
             ad->d.tg_size[k] = rec->disp[i].tg[k];
         }
-        ad->set0_ptr_sgprs = p->native_set0_ptr_sgprs;
+        ad->set0_ptr_sgprs = v->set0_ptr_sgprs;
         ad->n_set0_bindings = p->native_set0_bindings;
         for (uint32_t b = 0; b < p->native_set0_bindings && b < NVMTL_PM4_SET0_MAX_BINDINGS; b++) {
             ad->set0_buffer_index[b] = (uint32_t)map[b];
@@ -9731,7 +9900,7 @@ void nvmtl_vk_pipeline_destroy(nvk_pipeline *p)
     if (p->mod) pvkDestroyShaderModule(g_dev, (VkShaderModule)p->mod, NULL);
     if (p->layout) pvkDestroyPipelineLayout(g_dev, (VkPipelineLayout)p->layout, NULL);
     free(p->ag_src);
-    free(p->native_isa); p->native_isa = NULL;
+    nvmtl_pipeline_native_free(p);
     memset(p, 0, sizeof *p);
     static _Atomic unsigned long long freed;
     const unsigned long long k = atomic_fetch_add(&freed, 1) + 1;
