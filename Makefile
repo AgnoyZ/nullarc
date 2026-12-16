@@ -548,6 +548,20 @@ $(MPS_BENCH): tools/native_compute_mps_bench.mm Makefile
 native-compute-mps-bench-build: $(MPS_BENCH)
 	@echo "built $(MPS_BENCH); run it only with owner approval (it submits GPU work)"
 
+# Stage 2D Phase 2A: real Metal API end-to-end harness (multi-kernel Set-0 MSL, chained dispatches, async multi-CB +
+# MTLSharedEvent, blit/texture/indirect fallback, latency benchmark, fault/WindowServer sampling). Build only; running
+# it submits GPU work and needs owner approval and the Wave32 interlock env (NVMTL_COMPUTE_WAVE_SIZE=32,
+# RADV_PERFTEST carrying cs_wave_size=32; NVMTL_COMPUTE_BACKEND=radv for the baseline or =native post-swap).
+METAL_E2E = build/tools/native_compute_metal_e2e
+$(METAL_E2E): tools/native_compute_metal_e2e.mm src/nmplugin/nvmtl_compute_backend.h Makefile
+	@mkdir -p $(dir $@)
+	xcrun clang++ -std=c++17 -fobjc-arc -O2 -Wall -Wextra -Isrc/nmplugin \
+	    -framework Metal -framework Foundation $< -o $@
+
+.PHONY: native-compute-metal-e2e-build
+native-compute-metal-e2e-build: $(METAL_E2E)
+	@echo "built $(METAL_E2E); run it only with owner approval (it submits GPU work)"
+
 # Stage 2D: regenerate the three Wave32 Set-0 kernel headers (ISA + SPIR-V) and the Set-0 vecadd SPIR-V header from
 # the live RADV/ACO compiler. Offline with respect to the GPU (no queue, no submit); byte-identical across re-runs.
 .PHONY: native-compute-kernels-extract-stage2d
