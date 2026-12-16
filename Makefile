@@ -53,6 +53,7 @@ TESTS = $(TEST_BIN_DIR)/test_rdna3_discovery_uma \
         $(TEST_BIN_DIR)/test_nmplugin_app_profile \
         $(TEST_BIN_DIR)/test_nmplugin_desc_array \
         $(TEST_BIN_DIR)/test_native_compute_backend \
+        $(TEST_BIN_DIR)/test_native_compute_zerocopy \
         $(TEST_BIN_DIR)/test_phx_smu_pm \
         $(TEST_BIN_DIR)/test_build34_bo_handle_dup \
         $(TEST_BIN_DIR)/test_security_hardening \
@@ -362,6 +363,25 @@ $(TEST_BIN_DIR)/test_native_compute_backend: tests/test_native_compute_backend.c
 	    -fno-sanitize-recover=all -Isrc/nmplugin $< src/nmplugin/nvmtl_pm4_compute.c \
 	    src/nmplugin/nvmtl_radv_binary.c src/nmplugin/nvmtl_native_compute.c \
 	    src/nmplugin/nvmtl_native_runtime.c src/nmplugin/nvmtl_native_async.c -o $@
+
+# P0 zero-copy offline suite: coherence state machine, 16-CB zero-copy async, mixed RADV/native boundaries,
+# deferred release, VMID A poison with zero-copy, and the default radv no-op path. CPU only, ASan + UBSan.
+$(TEST_BIN_DIR)/test_native_compute_zerocopy: tests/test_native_compute_zerocopy.c \
+        src/nmplugin/nvmtl_compute_backend.h src/nmplugin/nvmtl_pm4_compute.h \
+        src/nmplugin/nvmtl_native_buf_coh.h src/nmplugin/nvmtl_native_vmid.h \
+        src/nmplugin/nvmtl_native_abi.h src/nmplugin/nvmtl_native_runtime.h \
+        src/nmplugin/nvmtl_native_async.h src/nmplugin/nvmtl_native_async.c \
+        src/nmplugin/nvmtl_gfx1103_vecadd_set0_u32.h \
+        src/nmplugin/nvmtl_pm4_compute.c src/nmplugin/nvmtl_native_runtime.c Makefile | $(TEST_BIN_DIR)
+	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
+	    -fno-sanitize-recover=all -Isrc/nmplugin $< src/nmplugin/nvmtl_pm4_compute.c \
+	    src/nmplugin/nvmtl_native_runtime.c src/nmplugin/nvmtl_native_async.c -o $@
+
+.PHONY: test-native-compute-backend
+test-native-compute-backend: $(TEST_BIN_DIR)/test_native_compute_backend \
+                             $(TEST_BIN_DIR)/test_native_compute_zerocopy
+	$(TEST_BIN_DIR)/test_native_compute_backend
+	$(TEST_BIN_DIR)/test_native_compute_zerocopy
 
 # Compile-only: the real transport adapter must type-check against src/uapi/r3n_user_client.h. It is never run by
 # any test; every test uses the in-memory mock. A UAPI mismatch is a build failure here, not a hardware surprise.
@@ -705,6 +725,39 @@ $(METAL_E2E): tools/native_compute_metal_e2e.mm src/nmplugin/nvmtl_compute_backe
 .PHONY: native-compute-metal-e2e-build
 native-compute-metal-e2e-build: $(METAL_E2E)
 	@echo "built $(METAL_E2E); run it only with owner approval (it submits GPU work)"
+
+# P0 zero-copy: the 780M A/B benchmark (staged vs zero-copy 16-CB async batch). Build only; running it submits
+# GPU work and needs owner approval. It never installs, signs or reloads a bundle/kext.
+ZEROCOPY_BENCH = build/tools/native_compute_zerocopy_bench
+$(ZEROCOPY_BENCH): tools/native_compute_zerocopy_bench.cpp src/nmplugin/nvmtl_pm4_phxn_c.h \
+        src/nmplugin/nvmtl_pm4_phxn_c.c src/nmplugin/nvmtl_native_async.h src/nmplugin/nvmtl_native_async.c \
+        src/nmplugin/nvmtl_native_runtime.h src/nmplugin/nvmtl_native_runtime.c \
+        src/nmplugin/nvmtl_pm4_compute.h src/nmplugin/nvmtl_pm4_compute.c \
+        src/nmplugin/nvmtl_gfx1103_vecadd_set0_u32.h src/phxbringup/PhxNativeABI.h Makefile
+	@mkdir -p $(dir $@)
+	$(CC) -std=c11 -O2 -Isrc/nmplugin -c src/nmplugin/nvmtl_pm4_compute.c -o build/tools/nvmtl_pm4_compute_zc.o
+	$(CC) -std=c11 -O2 -Isrc/nmplugin -c src/nmplugin/nvmtl_native_runtime.c -o build/tools/nvmtl_native_runtime_zc.o
+	$(CC) -std=c11 -O2 -Isrc/nmplugin -c src/nmplugin/nvmtl_native_async.c -o build/tools/nvmtl_native_async_zc.o
+	$(CC) -std=c11 -O2 -Isrc/nmplugin -c src/nmplugin/nvmtl_pm4_phxn_c.c -o build/tools/nvmtl_pm4_phxn_c_zc.o
+	$(CXX) -std=c++17 -O2 -Wall -Wextra -Werror -Isrc/nmplugin -Isrc/phxbringup $< \
+	    build/tools/nvmtl_pm4_compute_zc.o build/tools/nvmtl_native_runtime_zc.o \
+	    build/tools/nvmtl_native_async_zc.o build/tools/nvmtl_pm4_phxn_c_zc.o \
+	    -framework IOKit -framework CoreFoundation -o $@
+
+# RADV Metal reference for the P0 A/B table: 16-CB async vecadd_f32 at 4096 and 65536 elements on the live
+# NVMTLDriver -> RADV path. Build only; running it submits GPU work and needs owner approval.
+RADV_ASYNC16 = build/tools/native_compute_radv_async16_bench
+$(RADV_ASYNC16): tools/native_compute_radv_async16_bench.mm Makefile
+	@mkdir -p $(dir $@)
+	xcrun clang++ -std=c++17 -fobjc-arc -O2 -Wall -Wextra -Werror -framework Metal -framework Foundation $< -o $@
+
+.PHONY: native-compute-radv-async16-bench-build
+native-compute-radv-async16-bench-build: $(RADV_ASYNC16)
+	@echo "built $(RADV_ASYNC16); run it only with owner approval (it submits GPU work)"
+
+.PHONY: native-compute-zerocopy-bench-build
+native-compute-zerocopy-bench-build: $(ZEROCOPY_BENCH)
+	@echo "built $(ZEROCOPY_BENCH); run it only with owner approval (it submits GPU work)"
 
 # Stage 2D: regenerate the three Wave32 Set-0 kernel headers (ISA + SPIR-V) and the Set-0 vecadd SPIR-V header from
 # the live RADV/ACO compiler. Offline with respect to the GPU (no queue, no submit); byte-identical across re-runs.

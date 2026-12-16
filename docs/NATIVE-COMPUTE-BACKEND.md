@@ -1729,3 +1729,43 @@ touched.
 
 Both use the same atomic `RENAME_SWAP` path, re-run the CDHash manifest + AuxKC rebuild preserving all existing
 kexts, and re-sample `debug.phx*` and the WindowServer PID afterwards. Neither reboots nor resets NVRAM.
+
+## 10. P0 — zero-copy unified BO path (persistent VMID B Shared buffers, userspace only)
+
+Phase 3 of the native compute work turned the Stage 2D copy-cost gap into a userspace zero-copy path without any
+kext change (`kKextBuild` remains 36). Full detail, state machine invariants, staged audit, 780M A/B table and
+the owner-approval deployment checklist are in **`docs/NATIVE-COMPUTE-ZEROCOPY.md`**. Summary:
+
+- **Why Route B.** `PhxBringup` build 36 gives VMID A (RADV) and VMID B (native) separate GPUVM page tables and has
+  no host/userptr import into VMID B; a single physical page mapped in CPU + both VMIDs would need a kernel change.
+  The userspace design therefore keeps a persistent VMID B BO per plain `StorageModeShared` `MTLBuffer`
+  (`<= 64 MiB`) in an opt-in `NVMTL_COMPUTE_BACKEND=native` process. Its CPU map **is** `-[MTLBuffer contents]` from
+  creation, so CPU access and native compute submissions are zero-copy; the RADV VMID A copy remains as the
+  graphics/blit/fallback fallback and its address stays registered as VMID A poison.
+- **Coherence (`nvmtl_native_buf_coh.h`).** Explicit `BOTH_CLEAN` / `NATIVE` / `RADV` states plus
+  `in_flight_native_refs` and `in_flight_radv_refs`. Pure native streams copy nothing; entering a RADV part drains
+  native references and copies B→A when needed, retiring the RADV part writes A→B back; a buffer released while
+  native submissions are in flight has its VMID B BO freed only after the last retirement (no GPU UAF).
+  `nvmtl_native_async` gained single-pass Set-0 table build/encode, staged-only staging/drain loops, O(1) arena
+  release and a poison-list bounds/hint fast path; the driver replaced per-CB `calloc` with stack dispatch storage
+  and a pooled completion context. The default `radv`/unset path creates no BO, no connection and no thread.
+- **Offline validation.** `make test-native-compute-backend` passes: the existing suite (3228 checks) plus the new
+  `tests/test_native_compute_zerocopy.c` (333 checks) under ASan + UBSan — state-machine enumeration, 16-CB
+  zero-copy (`staged_copies == 0`, `zero_copy_bindings > 0`, FIFO, backpressure), `MTLSharedEvent` chain, mixed
+  `blit → compute → blit` / texture / indirect fallbacks, deferred release, VMID A poison refusal, and default-radv
+  no-op. `make check-native-compute-compile` (6 TUs, `-Wall -Wextra -Werror`), `check-nmplugin-compile` and
+  `check-native-compute-r3n` all pass. The staged `NVMTLDriver.new` builds, ad-hoc signs and
+  `codesign --verify --strict` passes with only system frameworks in `otool -L` and no unresolved
+  `nvmtl*`/`phxn*` symbols in `nm -u` (SHA-256 `5a00b9566dea2676591995d34a03d4b74ab8d15e7b1d426dc9465cd01197fce2`;
+  not installed; `/tmp/nvmtl-p0-stage` removed).
+- **Live 780M A/B (euid=501, build 36, non-invasive direct `nvmtl_native_async` + `nvmtl_pm4_phxn_c`, 16-CB async
+  batch, 20 alternating rounds, 100% bit-exact, 0 faults, WindowServer 204 unchanged):**
+
+  | size | staged | zero-copy | RADV Metal reference |
+  | --- | --- | --- | --- |
+  | 16 KiB (4096 × 32-bit) | 1.294 ms/batch (80.9 µs/CB) | **0.407 ms/batch (25.4 µs/CB)** | 0.907 ms/batch (56.7 µs/CB) |
+  | 256 KiB (65536 × 32-bit) | 6.594 ms/batch (412.1 µs/CB) | **0.464 ms/batch (29.0 µs/CB)** | 0.905 ms/batch (56.6 µs/CB) |
+
+  Zero-copy (`staged_copies == 0`, `zero_copy_bindings = 960` per 20-round group) is 3.18× / 14.2× faster than
+  staged and 2.23× / 1.95× faster than RADV at 16 KiB / 256 KiB in the direct harness. The live bundle was **not**
+  replaced; the staged bundle awaits owner approval under the checklist in `docs/NATIVE-COMPUTE-ZEROCOPY.md` §5.

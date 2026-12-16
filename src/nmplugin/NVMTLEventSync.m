@@ -28,8 +28,63 @@
     BOOL claimed;
     NSArray<NVMTLBuffer *> *copyInputs;
     BOOL copyInputsPrepared, hasHostCopies;
+    BOOL nativeRadvSynced;   /* P0 zero-copy: this part entered the native -> RADV coherence boundary */
 }
 @end
+/* P0 zero-copy coherence boundaries for a RADV submission part. Inert unless NVMTL_COMPUTE_BACKEND=native has
+ * created native-backed buffers; on the default radv path nvmtl_vk_native_optin_process() is 0 and no part sets
+ * nativeRadvSynced. Before the RADV submission, any in-flight native submission touching a buffer is drained and
+ * the VMID B copy is synced to VMID A; after the fence the VMID A writes are synced back to VMID B. */
+static void nvmtl_native_radv_before(NVMTLSubmissionPart *part)
+{
+    if (!part || part->nativeRadvSynced) return;
+    if (!nvmtl_vk_native_optin_process()) return;
+    if (part->resources) {
+        for (id o in part->resources) {
+            if ([o isKindOfClass:[NVMTLBuffer class]]) {
+                NVMTLBuffer *b = (NVMTLBuffer *)o;
+                if (b->_nativeBuf) nvmtl_vk_native_buf_before_radv(b->_nativeBuf);
+            } else if ([o isKindOfClass:[NVMTLTexture class]]) {
+                /* A texture whose texels live in a buffer (newTextureWithDescriptor:offset:) reads the RADV copy. */
+                NVMTLBuffer *bb = ((NVMTLTexture *)o)->_backBuf;
+                if (bb && bb->_nativeBuf) nvmtl_vk_native_buf_before_radv(bb->_nativeBuf);
+            }
+        }
+    }
+    part->nativeRadvSynced = YES;
+}
+static void nvmtl_native_radv_after(NVMTLSubmissionPart *part, int ok)
+{
+    if (!part || !part->nativeRadvSynced) return;
+    if (part->resources) {
+        for (id o in part->resources) {
+            if ([o isKindOfClass:[NVMTLBuffer class]]) {
+                NVMTLBuffer *b = (NVMTLBuffer *)o;
+                if (b->_nativeBuf) nvmtl_vk_native_buf_after_radv(b->_nativeBuf, ok);
+            } else if ([o isKindOfClass:[NVMTLTexture class]]) {
+                NVMTLBuffer *bb = ((NVMTLTexture *)o)->_backBuf;
+                if (bb && bb->_nativeBuf) nvmtl_vk_native_buf_after_radv(bb->_nativeBuf, ok);
+            }
+        }
+    }
+    part->nativeRadvSynced = NO;
+}
+static void nvmtl_native_radv_abort(NVMTLSubmissionPart *part)
+{
+    if (!part || !part->nativeRadvSynced) return;
+    if (part->resources) {
+        for (id o in part->resources) {
+            if ([o isKindOfClass:[NVMTLBuffer class]]) {
+                NVMTLBuffer *b = (NVMTLBuffer *)o;
+                if (b->_nativeBuf) nvmtl_vk_native_buf_abort_radv(b->_nativeBuf);
+            } else if ([o isKindOfClass:[NVMTLTexture class]]) {
+                NVMTLBuffer *bb = ((NVMTLTexture *)o)->_backBuf;
+                if (bb && bb->_nativeBuf) nvmtl_vk_native_buf_abort_radv(bb->_nativeBuf);
+            }
+        }
+    }
+    part->nativeRadvSynced = NO;
+}
 static _Atomic unsigned gsub_inflight;
 static _Atomic unsigned long long gsub_ahead, gsub_peak;
 static NSMutableArray *nvmtl_quarantined_parts;
@@ -37,6 +92,7 @@ static int nvmtl_gsub_finish(NVMTLSubmissionPart *part) {
     nvmtl_inflight *const f = part->inflight;
     part->inflight = NULL;
     const int r = nvmtl_vk_submit_finish(f);
+    nvmtl_native_radv_after(part, r == 0);
     atomic_fetch_sub(&gsub_inflight, 1);
     if (r == 0) nvmtl_vk_inflight_free(f);
     return r;
@@ -883,12 +939,14 @@ static void nvmtl_prepare_submission_copies(NVMTLSubmissionPart *part) {
         [self nvmtlMarkScheduled];
         if (!_legacyKernelStart) _legacyKernelStart = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9;
         NVMTLFrameTarget *submitTarget = part->ssTargets.count == 1 ? part->ssTargets[0] : nil;
+        nvmtl_native_radv_before(part);
         const int r = nvmtl_vk_submit_begin(&part->commands, f,
                                             submitTarget ? submitTarget->surfaceID : 0,
                                             submitTarget ? submitTarget->plane : 0,
                                             submitTarget ? submitTarget->generation : 0);
         _nextSubmit++;
         if (r) {
+            nvmtl_native_radv_abort(part);
             nvmtl_vk_inflight_free(f);
             part->aheadFailed = r;
             return NO;
@@ -960,6 +1018,7 @@ static void nvmtl_gsub_ahead_pass1(void) {
             if (!inlinePart) result = -1;
             else {
                 NVMTLFrameTarget *submitTarget = part->ssTargets.count == 1 ? part->ssTargets[0] : nil;
+                nvmtl_native_radv_before(part);
                 result = nvmtl_vk_submit_begin(&part->commands, inlinePart,
                                                submitTarget ? submitTarget->surfaceID : 0,
                                                submitTarget ? submitTarget->plane : 0,
@@ -968,6 +1027,7 @@ static void nvmtl_gsub_ahead_pass1(void) {
                     nvmtl_ss_inflight_receipt(inlinePart, &part->ssReceipt);
                     result = nvmtl_vk_submit_finish(inlinePart);
                 }
+                nvmtl_native_radv_after(part, result == 0);
                 nvmtl_vk_inflight_free(inlinePart);
             }
         }

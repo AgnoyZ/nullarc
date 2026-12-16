@@ -21,7 +21,9 @@ PATCH = ROOT / "tools/build34_refresh_descriptor.patch"
 # was regenerated with context against this source instead of line-number-only hunks.
 # Re-pinned for Stage 2D Phase 2A r2 (un-lowered Set-0 classification and the
 # per-threadgroup native ISA cache); the descriptor refresh patch context is unchanged.
-BASELINE_SHA256 = "7400e57254240d0901ed6fd1a8b0052c8464e8ce96d77aa756004e3adc5fd1e2"
+# Re-pinned for P0 zero-copy (persistent VMID B native-backed MTLBuffers and the
+# RADV/native coherence boundaries); the descriptor refresh patch context is unchanged.
+BASELINE_SHA256 = "ba412d4948e2dfe2eeeea243f36cfb761714db90b4c9533ad4f77d2b595d6eda"
 
 
 def function(text, signature):
