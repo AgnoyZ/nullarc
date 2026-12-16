@@ -1499,23 +1499,36 @@ All three are bit-exact against deterministic CPU references on the live 780M (m
 - **Default unchanged.** `nvmtl_vk_native_optin_process()` caches `NVMTL_COMPUTE_BACKEND=native` **and** not in
   `nvmtl_compute_backend_excluded_process()` (WindowServer, loginwindow, CoreDisplay, Dock, WindowManager). With
   the env unset nothing allocates a record, opens a connection, creates a BO or starts a thread.
-- **Pipeline creation.** In the opt-in process only, the SPIR-V classifier plus `nvmtl_radv_extract` on the
-  `VkPipelineCache` fills the new `nvk_pipeline` native Set-0 fields and copies the decoded ISA. Extraction is
-  refused unless the cache holds exactly **one** decodable legacy shader (`shader_objects == 1`), so a multi-shader
-  cache fails closed to radv rather than risking the wrong ISA; the copied ISA is freed in
+- **Pipeline creation.** In the opt-in process only, a Set-0-storage module is compiled through a **private,
+  empty `VkPipelineCache`** (created for that one `vkCreateComputePipelines`, `initialDataSize = 0`), so the blob
+  read back holds exactly this pipeline's single shader. `nvmtl_radv_extract` decodes it (still requiring
+  `shader_objects == 1`, which is now guaranteed rather than hoped for), the ISA is copied into the new
+  `nvk_pipeline` native fields, and the private cache is merged into `g_vk_pipe_cache` (`vkMergePipelineCaches`)
+  and destroyed. This is what lets a real Metal process with two or more compute kernels use native compute from
+  the second pipeline onward; before it, the process-wide cache accumulated every pipeline and extraction failed
+  from the second kernel on. A decode/ABI refusal still fails closed to radv, and the copied ISA is freed in
   `nvmtl_vk_pipeline_destroy`.
 - **Recording.** The compute encoder still records the RADV command buffer (fallback is always complete) and also
   records CPU-mapped buffers (`setBuffer`/`setBytes`/`setBufferOffset`), dispatch grid/tg/barrier, and
   `encodeSignalEvent`/`encodeWaitForEvent` (at most one of each; a wait not provably ordered by the Metal
-  `signaledValue` or a prior committed native signal fails closed). Textures, samplers, indirect dispatch, SASS
-  kernels, dynamic threadgroup memory, partial `dispatchThreads` tails, non-CPU-mapped buffers, mid-CB binding
-  rebinds and render/blit/accel encoders latch the record ineligible with a reason.
+  `signaledValue` or a prior committed native signal fails closed). Ordering is explicit: a render, blit or
+  acceleration-structure encoder — and a parallel render encoder — latches the command buffer `_nativeIneligible`
+  even when no native record exists yet, so a blit or render pass encoded BEFORE the compute encoder can never be
+  dropped by a later native commit; `encodeWaitForEvent:`/`encodeSignalEvent:` create the record lazily, so an
+  event encoded before the first dispatch is still part of the native submission. Textures, samplers, indirect
+  dispatch, SASS kernels, dynamic threadgroup memory, partial `dispatchThreads` tails, non-CPU-mapped buffers and
+  mid-CB binding rebinds latch the record ineligible with a reason.
 - **Commit.** `nvmtlSubmitWithEvents` tries `nvmtlTryNativeCommit()`: it lazily opens `nvmtl_phxn_c` +
-  `nvmtl_native_async`, registers the pipeline ISA, builds the compact async submit, and on success submits
-  asynchronously and abandons the RADV recording. `waitUntilCompleted`, `addCompletedHandler`,
-  `encodeSignalEvent` and `encodeWaitForEvent` are served by the existing completion condition/handler queue driven
-  from the retirement callback (`nvmtlFinishNative:`). Any refusal returns `-1`, frees the record, leaves the RADV
-  command buffer untouched and increments the exact reason in `nvmtl_vk_compute_backend_counts()`.
+  `nvmtl_native_async`, registers the pipeline ISA, polls already-retired slots (zero timeout, never a wait), builds
+  the compact async submit, and on success submits asynchronously and abandons the RADV recording.
+  `waitUntilCompleted`, `addCompletedHandler`, `encodeSignalEvent` and `encodeWaitForEvent` are served by the
+  existing completion condition/handler queue driven from the retirement callback (`nvmtlFinishNative:`). The
+  commit is race-safe against a retirement thread that finishes first: the `Committed`/`Scheduled` transitions are
+  skipped once `_executionDone` is set, `_scratch` is cleared only by `nvmtlFinishNative:` (a deferred CB re-stages
+  its `setBytes` pointers on the retirement thread), and the app's `MTLSharedEvent` is retained from commit until
+  the trampoline has signalled it, so it can never be messaged after deallocation. Any refusal returns `-1`, frees
+  the record, leaves the RADV command buffer untouched and increments the exact reason in
+  `nvmtl_vk_compute_backend_counts()`.
 - **Build.** `src/nmplugin/build.sh` compiles and links `nvmtl_pm4_compute.c`, `nvmtl_radv_binary.c`,
   `nvmtl_native_compute.c`, `nvmtl_native_runtime.c`, `nvmtl_native_async.c` and `nvmtl_pm4_phxn_c.c`;
   `DRIVER_OUT` selects the output path for a staged build.
@@ -1529,9 +1542,10 @@ linked frameworks). No `src/nmplugin/NVMTLDriver.new` is left untracked. Every D
 `tests/test_build34_dcn_render_write.py` passes 8/8 (the staged `nvmtl_inflight` keeps `ssReceipt` beside the DCN
 observation so the selector-23 receipt accessor still compiles).
 
-Phase 1 limitations (documented, and why the default is untouched): the driver path requires a single-shader
-pipeline cache; only CPU-mapped buffers are served (staged copies both ways; driver zero-copy allocation is Phase 2);
-one wait + one signal event per CB; and the staged bundle is not installed or exercised live in Phase 1.
+Phase 1 limitations (documented, and why the default is untouched): only CPU-mapped buffers are served (staged
+copies both ways; driver zero-copy allocation is Phase 2); one wait + one signal event per command buffer; a
+command buffer that mixes a compute pass with a render/blit/accel encoder stays on radv; and the staged bundle is
+not installed or exercised live in Phase 1.
 
 ### 9.6 Live 780M verification (`euid=501`, build 36, zero faults)
 
