@@ -45,12 +45,23 @@
 #include <sys/types.h>
 #include <sys/sysctl.h>
 #include <mach/mach_time.h>
+#include <pthread.h>
+#include <atomic>
 
 #include "nvmtl_pm4_compute.h"
 #include "nvmtl_pm4_phxn_transport.h"
+#include "nvmtl_pm4_phxn_c.h"
+#include "nvmtl_native_async.h"
+#include "nvmtl_native_abi.h"
 #include "nvmtl_gfx1103_vecadd_u32.h"
 #include "nvmtl_gfx1103_reduce_u32.h"
 #include "nvmtl_gfx1103_vecadd_set0_u32.h"
+#include "nvmtl_gfx1103_matmul_f32.h"
+#include "nvmtl_gfx1103_matmul_f32_spv.h"
+#include "nvmtl_gfx1103_conv2d_f32.h"
+#include "nvmtl_gfx1103_conv2d_f32_spv.h"
+#include "nvmtl_gfx1103_reduce_f32.h"
+#include "nvmtl_gfx1103_reduce_f32_spv.h"
 
 /* The hardware-verified constant-fill clear shader (libdrm 2.4.123 tests/amdgpu/shader_code_gfx11.h), the same
  * bytes tools/upstream34_layout/ib_preamble_packets.h carries. It reads its destination descriptor and the fill
@@ -1631,6 +1642,1294 @@ static int run_set0_live(int batch_mode, uint32_t steps, int iters, const Snapsh
     return 0;
 }
 
+
+/* =================================================================================================================
+ * Stage 2D: MPS/CoreML-shaped Wave32 Set-0 kernels, the true async multi-CB pipeline, and live verification.
+ *
+ * Three new modes, all with the same abort discipline as the stages above (the five debug.phx* counters and the
+ * WindowServer PID are sampled before the run and after EVERY submission; drift exits 9 and nothing is retried):
+ *
+ *   --mode matmul      128x128 fp32 C = A*B, 16x16 workgroup, LDS tiling + barrier()
+ *   --mode conv2d      3x3 NCHW conv, C_in=16 C_out=16 H=32 W=32, pad/stride 1, bias + ReLU
+ *   --mode reduce-f32  65536 fp32 sum + max -> 256 workgroup partials, 64-thread LDS tree reduction
+ *   --mode async-pipeline  N concurrent vecadd_set0 command buffers through nvmtl_native_async + nvmtl_pm4_phxn_c;
+ *                          verifies cross-CB nvmtl_native_event ordering, FIFO completion callbacks and bit-exact
+ *                          readback on every CB, then compares the async ring against synchronous per-CB submits.
+ *
+ * Every mode has an offline --dry-run that encodes, checks the ABI classification and walks the CP packet stream with
+ * ZERO IOKit calls. The live path uses the pure-C PhxNativeABI transport (nvmtl_pm4_phxn_c), never the live bundle.
+ * ================================================================================================================= */
+
+struct ProbeKernel {
+    const char *name;
+    const uint32_t *isa;
+    uint32_t isa_dwords, rsrc1, rsrc2, rsrc3, user_sgpr, lds_bytes, set0_num_sgprs;
+    const uint32_t *spv;
+    size_t spv_bytes;
+    uint32_t n_bindings;
+    uint64_t buf_bytes[4];
+    uint32_t tg[3], grid[3];
+    int out_begin, n_out;
+};
+
+static int probe_kernel_get(const char *name, ProbeKernel *k)
+{
+    memset(k, 0, sizeof *k);
+    if (!strcmp(name, "matmul")) {
+        k->name = "matmul_f32";
+        k->isa = nvmtl_gfx1103_matmul_f32_isa;
+        k->isa_dwords = NVMTL_GFX1103_MATMUL_F32_ISA_DWORDS;
+        k->rsrc1 = NVMTL_GFX1103_MATMUL_F32_RSRC1;
+        k->rsrc2 = NVMTL_GFX1103_MATMUL_F32_RSRC2;
+        k->rsrc3 = NVMTL_GFX1103_MATMUL_F32_RSRC3;
+        k->user_sgpr = NVMTL_GFX1103_MATMUL_F32_USER_SGPR;
+        k->lds_bytes = NVMTL_GFX1103_MATMUL_F32_LDS_BYTES;
+        k->set0_num_sgprs = NVMTL_GFX1103_MATMUL_F32_SET0_NUM_SGPRS;
+        k->spv = nvmtl_gfx1103_matmul_f32_spv;
+        k->spv_bytes = sizeof nvmtl_gfx1103_matmul_f32_spv;
+        k->n_bindings = 3;
+        for (int i = 0; i < 3; i++) k->buf_bytes[i] = 128u * 128u * 4u;
+        k->tg[0] = 16; k->tg[1] = 16; k->tg[2] = 1;
+        k->grid[0] = 8; k->grid[1] = 8; k->grid[2] = 1;
+        k->out_begin = 2; k->n_out = 1;
+        return 1;
+    }
+    if (!strcmp(name, "conv2d")) {
+        k->name = "conv2d_f32";
+        k->isa = nvmtl_gfx1103_conv2d_f32_isa;
+        k->isa_dwords = NVMTL_GFX1103_CONV2D_F32_ISA_DWORDS;
+        k->rsrc1 = NVMTL_GFX1103_CONV2D_F32_RSRC1;
+        k->rsrc2 = NVMTL_GFX1103_CONV2D_F32_RSRC2;
+        k->rsrc3 = NVMTL_GFX1103_CONV2D_F32_RSRC3;
+        k->user_sgpr = NVMTL_GFX1103_CONV2D_F32_USER_SGPR;
+        k->lds_bytes = NVMTL_GFX1103_CONV2D_F32_LDS_BYTES;
+        k->set0_num_sgprs = NVMTL_GFX1103_CONV2D_F32_SET0_NUM_SGPRS;
+        k->spv = nvmtl_gfx1103_conv2d_f32_spv;
+        k->spv_bytes = sizeof nvmtl_gfx1103_conv2d_f32_spv;
+        k->n_bindings = 4;
+        k->buf_bytes[0] = 16u * 32u * 32u * 4u;
+        k->buf_bytes[1] = 16u * 16u * 9u * 4u;
+        k->buf_bytes[2] = 16u * 4u;
+        k->buf_bytes[3] = 16u * 32u * 32u * 4u;
+        k->tg[0] = 8; k->tg[1] = 8; k->tg[2] = 1;
+        k->grid[0] = 4; k->grid[1] = 4; k->grid[2] = 16;
+        k->out_begin = 3; k->n_out = 1;
+        return 1;
+    }
+    if (!strcmp(name, "reduce-f32")) {
+        k->name = "reduce_f32";
+        k->isa = nvmtl_gfx1103_reduce_f32_isa;
+        k->isa_dwords = NVMTL_GFX1103_REDUCE_F32_ISA_DWORDS;
+        k->rsrc1 = NVMTL_GFX1103_REDUCE_F32_RSRC1;
+        k->rsrc2 = NVMTL_GFX1103_REDUCE_F32_RSRC2;
+        k->rsrc3 = NVMTL_GFX1103_REDUCE_F32_RSRC3;
+        k->user_sgpr = NVMTL_GFX1103_REDUCE_F32_USER_SGPR;
+        k->lds_bytes = NVMTL_GFX1103_REDUCE_F32_LDS_BYTES;
+        k->set0_num_sgprs = NVMTL_GFX1103_REDUCE_F32_SET0_NUM_SGPRS;
+        k->spv = nvmtl_gfx1103_reduce_f32_spv;
+        k->spv_bytes = sizeof nvmtl_gfx1103_reduce_f32_spv;
+        k->n_bindings = 3;
+        k->buf_bytes[0] = 65536u * 4u;
+        k->buf_bytes[1] = 256u * 4u;
+        k->buf_bytes[2] = 256u * 4u;
+        k->tg[0] = 64; k->tg[1] = 1; k->tg[2] = 1;
+        k->grid[0] = 256; k->grid[1] = 1; k->grid[2] = 1;
+        k->out_begin = 1; k->n_out = 2;
+        return 1;
+    }
+    return 0;
+}
+
+static void probe_grid_words(const ProbeKernel *k, uint32_t block[12])
+{
+    for (int d = 0; d < 3; d++) block[d] = k->grid[d] * k->tg[d];
+    block[3] = block[4] = block[5] = 0;
+    block[6] = block[7] = block[8] = 0;
+    block[9] = k->grid[0]; block[10] = k->grid[1]; block[11] = k->grid[2];
+}
+
+static int probe_kernel_abi(const ProbeKernel *k, nvmtl_native_shader_facts *f, uint32_t *scalars,
+                            uint32_t *n_scalars)
+{
+    if (!nvmtl_native_facts_from_spirv(k->spv, k->spv_bytes, f)) return 0;
+    f->wave32 = 1;
+    f->user_sgpr = k->user_sgpr;
+    f->lds_bytes = k->lds_bytes;
+    f->isa_256_aligned = 1;
+    f->set0_ptr_sgprs = k->set0_num_sgprs;
+    f->set0_user_sgpr = 0;
+    const int kind_ok = nvmtl_native_abi_classify(f) == NVMTL_NATIVE_ABI_SET0_STORAGE &&
+                        nvmtl_native_abi_eligible(f) == NVMTL_NATIVE_OK;
+    uint32_t block[12];
+    probe_grid_words(k, block);
+    const uint32_t n = nvmtl_native_abi_pack_scalars(f, block, 12, scalars, NVMTL_PM4_MAX_USER_DATA);
+    if (n != f->pc_scalar_used) return 0;
+    if (f->user_sgpr != f->set0_ptr_sgprs + f->pc_scalar_used) return 0;
+    *n_scalars = n;
+    return kind_ok;
+}
+
+static int operator_dry_run(const ProbeKernel *k)
+{
+    printf("native_compute_probe: Stage 2D OFFLINE dry run, mode=%s (no IOKit, no GPU)\n", k->name);
+    nvmtl_native_shader_facts f;
+    uint32_t scalars[NVMTL_PM4_MAX_USER_DATA];
+    uint32_t n_scalars = 0;
+    if (!probe_kernel_abi(k, &f, scalars, &n_scalars)) {
+        fprintf(stderr, "%s: ABI classification/eligibility REFUSED (kind %s, eligible %s)\n", k->name,
+                nvmtl_native_abi_kind_name(nvmtl_native_abi_classify(&f)),
+                nvmtl_native_fallback_name(nvmtl_native_abi_eligible(&f)));
+        return 6;
+    }
+    printf("%s: ABI %s, %u Set-0 bindings, %u used push constants (mask 0x%X), USER_SGPR %u, LDS %u, ISA %u dwords\n",
+           k->name, nvmtl_native_abi_kind_name(nvmtl_native_abi_classify(&f)), f.set0_storage_buffers,
+           f.pc_scalar_used, f.pc_scalar_mask, f.user_sgpr, f.lds_bytes, k->isa_dwords);
+    printf("%s: shape tg %ux%ux%u grid %ux%ux%u, %u buffers", k->name, k->tg[0], k->tg[1], k->tg[2],
+           k->grid[0], k->grid[1], k->grid[2], k->n_bindings);
+    for (uint32_t b = 0; b < k->n_bindings; b++) printf(" %llu", (unsigned long long)k->buf_bytes[b]);
+    printf(" bytes\n");
+
+    const uint64_t table_va = 0xFFFF800000010000ull;
+    nvmtl_pm4_set0_dispatch sd;
+    memset(&sd, 0, sizeof sd);
+    sd.d.isa = k->isa;
+    sd.d.isa_dwords = k->isa_dwords;
+    sd.d.isa_gpu_va = 0x0000000100000000ull;
+    sd.d.rsrc1 = k->rsrc1; sd.d.rsrc2 = k->rsrc2; sd.d.rsrc3 = k->rsrc3;
+    sd.d.wave_size = 32;
+    for (int d = 0; d < 3; d++) { sd.d.tg_size[d] = k->tg[d]; sd.d.grid[d] = k->grid[d]; }
+    sd.table.table_va = table_va;
+    sd.table.ptr_sgprs = k->set0_num_sgprs;
+    sd.table.n_bindings = k->n_bindings;
+    sd.table.n_scalars = n_scalars;
+    for (uint32_t i = 0; i < n_scalars; i++) sd.table.scalars[i] = scalars[i];
+    for (uint32_t b = 0; b < k->n_bindings; b++) {
+        sd.table.binding[b].gpu_va = 0x0000000100020000ull + (uint64_t)b * 0x100000ull;
+        sd.table.binding[b].size_bytes = k->buf_bytes[b];
+        sd.table.binding[b].stride_bytes = 4u;
+    }
+    if (nvmtl_pm4_set0_validate(&sd) != NVMTL_PM4_OK) {
+        fprintf(stderr, "%s: Set-0 validation refused the dispatch\n", k->name);
+        return 6;
+    }
+    static uint8_t table[512];
+    memset(table, 0, sizeof table);
+    if (nvmtl_pm4_write_set0_table(&sd.table, table, sizeof table) != NVMTL_PM4_OK) {
+        fprintf(stderr, "%s: descriptor table write refused\n", k->name);
+        return 6;
+    }
+    const uint32_t *tw = (const uint32_t *)table;
+    for (uint32_t b = 0; b < k->n_bindings; b++) {
+        if (tw[b * 4u + 3u] != NVMTL_GFX11_WORD3_UINT_BUF) {
+            fprintf(stderr, "%s: binding %u word3 0x%08X is not the proven V#\n", k->name, b, tw[b * 4u + 3u]);
+            return 6;
+        }
+    }
+    static uint32_t ib[2048];
+    nvmtl_pm4_cmd cmd;
+    if (nvmtl_pm4_begin(&cmd, ib, sizeof ib / sizeof ib[0]) != NVMTL_PM4_OK ||
+        nvmtl_pm4_emit_compute_dispatch_set0(&cmd, &sd) != NVMTL_PM4_OK) {
+        fprintf(stderr, "%s: encode failed\n", k->name);
+        return 6;
+    }
+    size_t bad_at = 0;
+    if (nvmtl_pm4_validate_ib(ib, cmd.count_dwords, &bad_at) != NVMTL_PM4_OK) {
+        fprintf(stderr, "%s: CP packet walk refused dword %zu\n", k->name, bad_at);
+        return 6;
+    }
+    for (uint32_t i = 0; i < nvmtl_pm4_stage1c_preamble_dwords; i++) {
+        if (ib[i] != nvmtl_pm4_stage1c_preamble[i]) {
+            fprintf(stderr, "%s: preamble drifted at dword %u\n", k->name, i);
+            return 6;
+        }
+    }
+    int found = 0;
+    for (uint32_t i = 0; i + 5u < cmd.count_dwords; i++) {
+        if (((ib[i] >> 8) & 0xffu) == NVMTL_PKT3_OP_DISPATCH_DIRECT) {
+            found = 1;
+            if (!(ib[i + 4u] & NVMTL_INIT_CS_W32_EN)) {
+                fprintf(stderr, "%s: initiator lacks CS_W32_EN\n", k->name);
+                return 6;
+            }
+            break;
+        }
+    }
+    if (!found) { fprintf(stderr, "%s: no DISPATCH_DIRECT\n", k->name); return 6; }
+    printf("%s: table %u bindings, IB %u dwords, preamble exact, CP packet-walk gate PASS, CS_W32_EN set\n",
+           k->name, k->n_bindings, cmd.count_dwords);
+    printf("RESULT: PASS - offline encode of %s, no device opened\n", k->name);
+    return 0;
+}
+
+/* ---- CPU references for the three operators (deterministic, exactly representable values) ---- */
+
+static void ref_matmul(const float *A, const float *B, float *C, uint32_t N)
+{
+    for (uint32_t r = 0; r < N; r++)
+        for (uint32_t c = 0; c < N; c++) {
+            float acc = 0.0f;
+            for (uint32_t k = 0; k < N; k++) acc += A[r * N + k] * B[k * N + c];
+            C[r * N + c] = acc;
+        }
+}
+
+static void ref_conv2d(const float *x, const float *w, const float *bias, float *y)
+{
+    const int CIN = 16, COUT = 16, H = 32, W = 32;
+    for (int oc = 0; oc < COUT; oc++)
+        for (int oy = 0; oy < H; oy++)
+            for (int ox = 0; ox < W; ox++) {
+                float acc = bias[oc];
+                for (int ic = 0; ic < CIN; ic++)
+                    for (int ky = 0; ky < 3; ky++) {
+                        int iy = oy + ky - 1;
+                        if (iy < 0 || iy >= H) continue;
+                        for (int kx = 0; kx < 3; kx++) {
+                            int ix = ox + kx - 1;
+                            if (ix < 0 || ix >= W) continue;
+                            acc += x[(ic * H + iy) * W + ix] * w[((oc * CIN + ic) * 3 + ky) * 3 + kx];
+                        }
+                    }
+                if (acc < 0.0f) acc = 0.0f;
+                y[(oc * H + oy) * W + ox] = acc;
+            }
+}
+
+static void ref_reduce(const float *x, float *sums, float *maxs)
+{
+    for (uint32_t wg = 0; wg < 256u; wg++) {
+        float s = 0.0f, mx = -1.0e38f;
+        for (uint32_t j = 0; j < 256u; j++) {
+            const float v = x[wg * 256u + j];
+            s += v;
+            if (v > mx) mx = v;
+        }
+        sums[wg] = s;
+        maxs[wg] = mx;
+    }
+}
+
+/* Fill the device CPU maps for inputs and the reference arrays; compute reference outputs. */
+static void operator_fill_and_reference(const ProbeKernel *k, void *dev_cpu[4], float *ref[4])
+{
+    if (!strcmp(k->name, "matmul_f32")) {
+        float *A = (float *)dev_cpu[0], *B = (float *)dev_cpu[1];
+        for (uint32_t i = 0; i < 128u * 128u; i++) {
+            A[i] = (float)((int)((i * 7u) % 11u) - 5);
+            B[i] = (float)((int)((i * 5u) % 13u) - 6);
+        }
+        for (uint32_t i = 0; i < 128u * 128u; i++) { ref[0][i] = A[i]; ref[1][i] = B[i]; }
+        ref_matmul(ref[0], ref[1], ref[2], 128u);
+    } else if (!strcmp(k->name, "conv2d_f32")) {
+        float *x = (float *)dev_cpu[0], *w = (float *)dev_cpu[1], *b = (float *)dev_cpu[2];
+        for (uint32_t i = 0; i < 16u * 32u * 32u; i++) x[i] = (float)((int)((i * 3u) % 7u) - 3);
+        for (uint32_t i = 0; i < 16u * 16u * 9u; i++) w[i] = (float)((int)((i * 5u) % 5u) - 2);
+        for (uint32_t i = 0; i < 16u; i++) b[i] = (float)((int)i - 8);
+        for (uint32_t i = 0; i < 16u * 32u * 32u; i++) ref[0][i] = x[i];
+        for (uint32_t i = 0; i < 16u * 16u * 9u; i++) ref[1][i] = w[i];
+        for (uint32_t i = 0; i < 16u; i++) ref[2][i] = b[i];
+        ref_conv2d(ref[0], ref[1], ref[2], ref[3]);
+    } else {
+        float *x = (float *)dev_cpu[0];
+        for (uint32_t i = 0; i < 65536u; i++) x[i] = (float)((int)(i % 17u) - 8);
+        for (uint32_t i = 0; i < 65536u; i++) ref[0][i] = x[i];
+        ref_reduce(ref[0], ref[1], ref[2]);
+    }
+}
+
+static int operator_compare(const ProbeKernel *k, void *dev_cpu[4], float *ref[4], uint32_t *out_bad,
+                            double *out_max)
+{
+    uint32_t bad = 0;
+    double mx = 0.0;
+    for (int o = 0; o < k->n_out; o++) {
+        const int b = k->out_begin + o;
+        const float *got = (const float *)dev_cpu[b];
+        const uint32_t n = (uint32_t)(k->buf_bytes[b] / 4u);
+        for (uint32_t i = 0; i < n; i++) {
+            const double d = (double)got[i] - (double)ref[b][i];
+            const double ad = d < 0 ? -d : d;
+            if (ad > mx) mx = ad;
+            if (!(ad <= 1e-5)) bad++;
+        }
+    }
+    if (out_bad) *out_bad = bad;
+    if (out_max) *out_max = mx;
+    return bad == 0;
+}
+
+struct ProbeLiveCb {
+    std::atomic<int> calls{0};
+    std::atomic<int> errors{0};
+};
+
+static void probe_live_cb(void *user, uint64_t seqno, nvmtl_pm4_status status)
+{
+    (void)seqno;
+    ProbeLiveCb *s = (ProbeLiveCb *)user;
+    s->calls.fetch_add(1);
+    if (status != NVMTL_PM4_OK) s->errors.fetch_add(1);
+}
+
+static void probe_make_set0_dispatch(const ProbeKernel *k, uint64_t isa_va, const uint32_t *scalars,
+                                     uint32_t n_scalars, nvmtl_native_async_dispatch *ad)
+{
+    memset(ad, 0, sizeof *ad);
+    ad->d.isa = k->isa;
+    ad->d.isa_dwords = k->isa_dwords;
+    ad->d.isa_gpu_va = isa_va;
+    ad->d.rsrc1 = k->rsrc1; ad->d.rsrc2 = k->rsrc2; ad->d.rsrc3 = k->rsrc3;
+    ad->d.wave_size = 32;
+    for (int d = 0; d < 3; d++) { ad->d.tg_size[d] = k->tg[d]; ad->d.grid[d] = k->grid[d]; }
+    ad->set0_ptr_sgprs = k->set0_num_sgprs;
+    ad->n_set0_bindings = k->n_bindings;
+    for (uint32_t b = 0; b < k->n_bindings; b++) {
+        ad->set0_buffer_index[b] = b;
+        ad->set0_stride_bytes[b] = 4u;
+    }
+    ad->n_scalars = n_scalars;
+    for (uint32_t i = 0; i < n_scalars; i++) ad->scalars[i] = scalars[i];
+}
+
+static int run_operator_live(const ProbeKernel *k, int iters, const Snapshot &before)
+{
+    printf("%s: live run (euid=%u)\n", k->name, (unsigned)geteuid());
+    nvmtl_phxn_c *tc = NULL;
+    char perr[160] = {0};
+    if (!nvmtl_phxn_c_open(&tc, perr, sizeof perr)) {
+        fprintf(stderr, "%s: cannot open PhxBringup: %s\n", k->name, perr[0] ? perr : "unknown");
+        return 3;
+    }
+    if (!nvmtl_phxn_c_enable_high_window(tc)) {
+        fprintf(stderr, "%s: kernel reports no usable high GPUVM window\n", k->name);
+        nvmtl_phxn_c_close(tc);
+        return 5;
+    }
+    nvmtl_phxn_c_info info;
+    memset(&info, 0, sizeof info);
+    if (!nvmtl_phxn_c_query_info(tc, &info)) {
+        fprintf(stderr, "%s: QUERYINFO failed\n", k->name);
+        nvmtl_phxn_c_close(tc);
+        return 5;
+    }
+    printf("%s: PhxBringup opened (kext build %u, vmid %u); windows low 0x%llx..0x%llx high 0x%llx..0x%llx\n",
+           k->name, info.kext_build, info.vmid,
+           (unsigned long long)info.va_low_first, (unsigned long long)info.va_low_last,
+           (unsigned long long)info.va_high_first, (unsigned long long)info.va_high_last);
+
+    nvmtl_pm4_transport t;
+    if (!nvmtl_phxn_c_transport_ops(tc, &t)) { nvmtl_phxn_c_close(tc); return 5; }
+    const nvmtl_native_async_maps maps = { nvmtl_phxn_c_alloc_window_cb, nvmtl_phxn_c_map_cb, tc };
+    nvmtl_native_async *rt = NULL;
+    if (nvmtl_native_async_open(&rt, t, maps, info.va_low_first, info.va_low_last,
+                                info.va_high_first, info.va_high_last, 2000000000ull) != 0) {
+        fprintf(stderr, "%s: native async runtime open failed\n", k->name);
+        nvmtl_phxn_c_close(tc);
+        return 5;
+    }
+    nvmtl_native_shader_facts f;
+    uint32_t scalars[NVMTL_PM4_MAX_USER_DATA];
+    uint32_t n_scalars = 0;
+    if (!probe_kernel_abi(k, &f, scalars, &n_scalars)) {
+        fprintf(stderr, "%s: ABI refused\n", k->name);
+        nvmtl_native_async_close(rt); nvmtl_phxn_c_close(tc); return 6;
+    }
+    uint64_t isa_va = 0;
+    if (nvmtl_native_async_register_shader(rt, k->isa, k->isa_dwords, &isa_va) != 0) {
+        fprintf(stderr, "%s: shader upload refused\n", k->name);
+        nvmtl_native_async_close(rt); nvmtl_phxn_c_close(tc); return 5;
+    }
+    printf("%s: ISA uploaded at 0x%llx (%u dwords); %u Set-0 bindings, push constants %u, USER_SGPR %u, LDS %u\n",
+           k->name, (unsigned long long)isa_va, k->isa_dwords, k->n_bindings, n_scalars, k->user_sgpr,
+           k->lds_bytes);
+
+    uint32_t h[4] = {0, 0, 0, 0};
+    uint64_t va[4] = {0, 0, 0, 0}, sz[4] = {0, 0, 0, 0};
+    void *cpu[4] = {nullptr, nullptr, nullptr, nullptr};
+    float *ref[4] = {nullptr, nullptr, nullptr, nullptr};
+    for (uint32_t b = 0; b < k->n_bindings; b++) {
+        if (!nvmtl_phxn_c_bo_alloc(tc, k->buf_bytes[b], 4096u, 0, 0, &h[b], &va[b], &sz[b])) {
+            fprintf(stderr, "%s: buffer %u allocation failed\n", k->name, b);
+            nvmtl_native_async_close(rt);
+            for (uint32_t j = 0; j < b; j++) nvmtl_phxn_c_bo_free(tc, h[j]);
+            nvmtl_phxn_c_close(tc);
+            return 5;
+        }
+        cpu[b] = nvmtl_phxn_c_bo_cpu_map(tc, h[b]);
+        ref[b] = (float *)calloc(1, (size_t)k->buf_bytes[b]);
+        if (!cpu[b] || !ref[b]) {
+            fprintf(stderr, "%s: buffer %u map/reference failed\n", k->name, b);
+            nvmtl_native_async_close(rt);
+            for (uint32_t j = 0; j <= b; j++) { nvmtl_phxn_c_bo_free(tc, h[j]); free(ref[j]); }
+            nvmtl_phxn_c_close(tc);
+            return 5;
+        }
+        memset(cpu[b], 0, (size_t)k->buf_bytes[b]);
+    }
+    operator_fill_and_reference(k, cpu, ref);
+
+    const nvmtl_native_async_buffer bufs[4] = {
+        { cpu[0], (size_t)k->buf_bytes[0], 0, 0, 0, 1, va[0], h[0] },
+        { cpu[1], (size_t)k->buf_bytes[1], 0, 0, 0, 1, va[1], h[1] },
+        { cpu[2], (size_t)k->buf_bytes[2], 0, 0, 0, 1, va[2], h[2] },
+        { cpu[3], (size_t)k->buf_bytes[3], 0, 0, 0, 1, va[3], h[3] },
+    };
+    nvmtl_native_async_dispatch ad;
+    probe_make_set0_dispatch(k, isa_va, scalars, n_scalars, &ad);
+    ProbeLiveCb cb;
+    nvmtl_native_async_submit_desc desc;
+    memset(&desc, 0, sizeof desc);
+    desc.buffers = bufs;
+    desc.n_buffers = k->n_bindings;
+    desc.dispatches = &ad;
+    desc.n_dispatches = 1;
+    desc.on_complete = probe_live_cb;
+    desc.user = &cb;
+
+    /* Poison the outputs so a no-op cannot pass. */
+    for (int o = 0; o < k->n_out; o++) memset(cpu[k->out_begin + o], 0xA5, (size_t)k->buf_bytes[k->out_begin + o]);
+    __sync_synchronize();
+    uint64_t seq = 0;
+    const double t0 = now_ms();
+    if (nvmtl_native_async_submit(rt, &desc, &seq) != NVMTL_PM4_OK) {
+        fprintf(stderr, "%s: first submit refused\n", k->name);
+        nvmtl_native_async_close(rt);
+        for (uint32_t b = 0; b < k->n_bindings; b++) { nvmtl_phxn_c_bo_free(tc, h[b]); free(ref[b]); }
+        nvmtl_phxn_c_close(tc);
+        return 7;
+    }
+    if (nvmtl_native_async_wait(rt, 2000000000ull) != 0) {
+        fprintf(stderr, "%s: first submission did not complete\n", k->name);
+        nvmtl_native_async_close(rt);
+        for (uint32_t b = 0; b < k->n_bindings; b++) { nvmtl_phxn_c_bo_free(tc, h[b]); free(ref[b]); }
+        nvmtl_phxn_c_close(tc);
+        return 7;
+    }
+    const double t1 = now_ms();
+    if (snapshot_drifted(&before, "after the first submit")) {
+        nvmtl_native_async_close(rt);
+        for (uint32_t b = 0; b < k->n_bindings; b++) { nvmtl_phxn_c_bo_free(tc, h[b]); free(ref[b]); }
+        nvmtl_phxn_c_close(tc);
+        return 9;
+    }
+    __sync_synchronize();
+    uint32_t bad = 0; double max_err = 0;
+    const int ok = operator_compare(k, cpu, ref, &bad, &max_err);
+    printf("%s: first submit seq=%llu completed in %.3f ms; readback %s (max abs err %.3g, %u mismatches)\n",
+           k->name, (unsigned long long)seq, t1 - t0, ok ? "bit-exact within 1e-5" : "MISMATCH", max_err, bad);
+    if (!ok) {
+        nvmtl_native_async_close(rt);
+        for (uint32_t b = 0; b < k->n_bindings; b++) { nvmtl_phxn_c_bo_free(tc, h[b]); free(ref[b]); }
+        nvmtl_phxn_c_close(tc);
+        return 8;
+    }
+
+    double *lat = (double *)calloc((size_t)iters, sizeof(double));
+    if (!lat) { nvmtl_native_async_close(rt); for (uint32_t b = 0; b < k->n_bindings; b++) { nvmtl_phxn_c_bo_free(tc, h[b]); free(ref[b]); } nvmtl_phxn_c_close(tc); return 5; }
+    int measured = 0;
+    for (int i = 0; i < iters; i++) {
+        for (int o = 0; o < k->n_out; o++)
+            memset(cpu[k->out_begin + o], 0xA5, (size_t)k->buf_bytes[k->out_begin + o]);
+        __sync_synchronize();
+        const double a = now_ms();
+        if (nvmtl_native_async_submit(rt, &desc, &seq) != NVMTL_PM4_OK) break;
+        if (nvmtl_native_async_wait(rt, 2000000000ull) != 0) break;
+        lat[measured++] = now_ms() - a;
+        if (snapshot_drifted(&before, "during the latency loop")) {
+            fprintf(stderr, "%s: ABORT after %d submissions\n", k->name, measured);
+            free(lat);
+            nvmtl_native_async_close(rt);
+            for (uint32_t b = 0; b < k->n_bindings; b++) { nvmtl_phxn_c_bo_free(tc, h[b]); free(ref[b]); }
+            nvmtl_phxn_c_close(tc);
+            return 9;
+        }
+    }
+    if (measured == 0) {
+        free(lat);
+        fprintf(stderr, "%s: latency loop submitted nothing\n", k->name);
+        nvmtl_native_async_close(rt);
+        for (uint32_t b = 0; b < k->n_bindings; b++) { nvmtl_phxn_c_bo_free(tc, h[b]); free(ref[b]); }
+        nvmtl_phxn_c_close(tc);
+        return 7;
+    }
+    qsort(lat, (size_t)measured, sizeof(double), cmp_double);
+    const double median = lat[measured / 2];
+    printf("%s: latency %d/%d submissions, median %.3f ms, min %.3f ms, max %.3f ms\n", k->name, measured,
+           iters, median, lat[0], lat[measured - 1]);
+    free(lat);
+
+    __sync_synchronize();
+    bad = 0; max_err = 0;
+    if (!operator_compare(k, cpu, ref, &bad, &max_err)) {
+        fprintf(stderr, "%s: %u values wrong after the timing loop (max abs err %.3g)\n", k->name, bad, max_err);
+        nvmtl_native_async_close(rt);
+        for (uint32_t b = 0; b < k->n_bindings; b++) { nvmtl_phxn_c_bo_free(tc, h[b]); free(ref[b]); }
+        nvmtl_phxn_c_close(tc);
+        return 8;
+    }
+    if (cb.errors.load() != 0) {
+        fprintf(stderr, "%s: %d completion callbacks reported an error\n", k->name, cb.errors.load());
+        nvmtl_native_async_close(rt);
+        for (uint32_t b = 0; b < k->n_bindings; b++) { nvmtl_phxn_c_bo_free(tc, h[b]); free(ref[b]); }
+        nvmtl_phxn_c_close(tc);
+        return 7;
+    }
+    nvmtl_native_async_stats st;
+    nvmtl_native_async_stats_get(rt, &st);
+    printf("%s: runtime stats submits=%llu completed=%llu failed=%llu set0_tables=%llu zero_copy_binds=%llu\n",
+           k->name, (unsigned long long)st.submits, (unsigned long long)st.completed,
+           (unsigned long long)st.failed, (unsigned long long)st.set0_tables_written,
+           (unsigned long long)st.zero_copy_binds);
+
+    nvmtl_native_async_close(rt);
+    for (uint32_t b = 0; b < k->n_bindings; b++) {
+        const int freed = nvmtl_phxn_c_bo_free(tc, h[b]);
+        if (!freed) fprintf(stderr, "%s: buffer %u free FAILED\n", k->name, b);
+        free(ref[b]);
+    }
+    nvmtl_phxn_c_close(tc);
+
+    const Snapshot after = snapshot();
+    if (!after.ok) { fprintf(stderr, "%s: cannot read the post-run snapshot\n", k->name); return 9; }
+    print_snapshot("after ", &after);
+    int moved = 0;
+    if (after.ws != before.ws) { fprintf(stderr, "%s: WindowServer PID changed %d -> %d\n", k->name, (int)before.ws, (int)after.ws); moved = 1; }
+    for (int i = 0; i < kFaultCount; i++) {
+        if (after.fault[i] != before.fault[i]) {
+            fprintf(stderr, "%s: fault counter %s moved %llu -> %llu\n", k->name, kFaultSysctls[i],
+                    (unsigned long long)before.fault[i], (unsigned long long)after.fault[i]);
+            moved = 1;
+        }
+    }
+    if (moved) return 9;
+    printf("RESULT: PASS - %s, %d submissions, median %.3f ms, max abs err %.3g, 0 faults, WindowServer unchanged\n",
+           k->name, measured, median, max_err);
+    return 0;
+}
+
+/* ---- Stage 2D: async-pipeline mode ----------------------------------------------------------------------------- */
+
+struct AsyncOrderTracker {
+    pthread_mutex_t lock;
+    pthread_cond_t cond;
+    uint32_t completed;
+    uint32_t errors;
+    uint32_t max_items;
+    uint32_t n;
+    int *order;
+};
+
+struct AsyncCbItem {
+    AsyncOrderTracker *tr;
+    int tag;
+};
+
+static void async_order_cb(void *user, uint64_t seqno, nvmtl_pm4_status status)
+{
+    (void)seqno;
+    AsyncCbItem *it = (AsyncCbItem *)user;
+    pthread_mutex_lock(&it->tr->lock);
+    if (it->tr->n < it->tr->max_items && it->tr->order) it->tr->order[it->tr->n] = it->tag;
+    it->tr->n++;
+    it->tr->completed++;
+    if (status != NVMTL_PM4_OK) it->tr->errors++;
+    pthread_cond_broadcast(&it->tr->cond);
+    pthread_mutex_unlock(&it->tr->lock);
+}
+
+static void tracker_init(AsyncOrderTracker *tr, int *order, uint32_t max_items)
+{
+    memset(tr, 0, sizeof *tr);
+    pthread_mutex_init(&tr->lock, NULL);
+    pthread_cond_init(&tr->cond, NULL);
+    tr->order = order;
+    tr->max_items = max_items;
+}
+
+static void tracker_destroy(AsyncOrderTracker *tr)
+{
+    pthread_cond_destroy(&tr->cond);
+    pthread_mutex_destroy(&tr->lock);
+}
+
+static void tracker_reset(AsyncOrderTracker *tr)
+{
+    pthread_mutex_lock(&tr->lock);
+    tr->completed = 0; tr->errors = 0; tr->n = 0;
+    pthread_mutex_unlock(&tr->lock);
+}
+
+static void tracker_wait_completed(AsyncOrderTracker *tr, uint32_t want)
+{
+    pthread_mutex_lock(&tr->lock);
+    while (tr->completed < want) pthread_cond_wait(&tr->cond, &tr->lock);
+    pthread_mutex_unlock(&tr->lock);
+}
+
+static void tracker_get(AsyncOrderTracker *tr, uint32_t *completed, uint32_t *errors, uint32_t *n)
+{
+    pthread_mutex_lock(&tr->lock);
+    if (completed) *completed = tr->completed;
+    if (errors) *errors = tr->errors;
+    if (n) *n = tr->n;
+    pthread_mutex_unlock(&tr->lock);
+}
+
+/* Compact host-backed mock for the offline async-pipeline dry run (ZERO IOKit). */
+struct ProbeMock {
+    pthread_mutex_t lock;
+    int auto_retire, fail_submit, fail_wait;
+    uint32_t next_handle, live_bos;
+    uint64_t next_seqno, retired_seqno, submit_count;
+    uint64_t low_next, high_next;
+    struct { uint32_t handle; uint64_t gpu_va, size; void *mem; int live; } bo[512];
+    uint32_t n_bo;
+};
+
+static uint64_t pmock_align(uint64_t v, uint64_t a) { return (v + a - 1u) & ~(a - 1u); }
+
+static void pmock_init(ProbeMock *m)
+{
+    memset(m, 0, sizeof *m);
+    pthread_mutex_init(&m->lock, NULL);
+    m->auto_retire = 1;
+    m->low_next = 0x0000000100000000ull;
+    m->high_next = 0xFFFF800000000000ull;
+}
+
+static void pmock_destroy(ProbeMock *m)
+{
+    for (uint32_t i = 0; i < m->n_bo; i++) if (m->bo[i].live) free(m->bo[i].mem);
+    pthread_mutex_destroy(&m->lock);
+}
+
+static void pmock_release_all(ProbeMock *m)
+{
+    pthread_mutex_lock(&m->lock);
+    m->auto_retire = 1;
+    m->retired_seqno = m->next_seqno;
+    pthread_mutex_unlock(&m->lock);
+}
+
+static int pmock_alloc_window(void *ctx, uint64_t size, uint32_t align, uint32_t domain, int high,
+                              uint32_t *handle, uint64_t *gpu_va, uint64_t *out_size)
+{
+    (void)domain;
+    ProbeMock *m = (ProbeMock *)ctx;
+    if (!m || !size || !handle || !gpu_va || !out_size) return 0;
+    pthread_mutex_lock(&m->lock);
+    if (m->n_bo >= 512) { pthread_mutex_unlock(&m->lock); return 0; }
+    const uint64_t rounded = pmock_align(size, 4096u);
+    const uint64_t step = align < 0x10000u ? 0x10000u : align;
+    const uint64_t last = high ? 0xFFFFFFFFFFFFFFFFull : 0x00007FFFFFFFFFFFull;
+    uint64_t va = pmock_align(high ? m->high_next : m->low_next, step);
+    if (va + rounded - 1u < va || va + rounded - 1u > last) { pthread_mutex_unlock(&m->lock); return 0; }
+    void *mem = calloc(1, (size_t)rounded);
+    if (!mem) { pthread_mutex_unlock(&m->lock); return 0; }
+    const uint32_t slot = m->n_bo++;
+    const uint32_t h = ++m->next_handle;
+    m->bo[slot].handle = h;
+    m->bo[slot].gpu_va = va;
+    m->bo[slot].size = rounded;
+    m->bo[slot].mem = mem;
+    m->bo[slot].live = 1;
+    if (high) m->high_next = pmock_align(va + rounded, 0x10000u);
+    else m->low_next = pmock_align(va + rounded, 0x10000u);
+    m->live_bos++;
+    pthread_mutex_unlock(&m->lock);
+    *handle = h;
+    *gpu_va = va;
+    *out_size = rounded;
+    return 1;
+}
+
+static int pmock_bo_alloc_cb(void *ctx, uint64_t size, uint32_t align, uint32_t domain,
+                             uint32_t *handle, uint64_t *gpu_va, uint64_t *out_size)
+{
+    return pmock_alloc_window(ctx, size, align, domain, 0, handle, gpu_va, out_size);
+}
+
+static int pmock_bo_free_cb(void *ctx, uint32_t handle)
+{
+    ProbeMock *m = (ProbeMock *)ctx;
+    if (!m || !handle) return 0;
+    pthread_mutex_lock(&m->lock);
+    for (uint32_t i = 0; i < m->n_bo; i++) {
+        if (m->bo[i].live && m->bo[i].handle == handle) {
+            free(m->bo[i].mem);
+            m->bo[i].mem = NULL;
+            m->bo[i].live = 0;
+            if (m->live_bos) m->live_bos--;
+            pthread_mutex_unlock(&m->lock);
+            return 1;
+        }
+    }
+    pthread_mutex_unlock(&m->lock);
+    return 0;
+}
+
+static void *pmock_map_cb(void *ctx, uint32_t handle)
+{
+    ProbeMock *m = (ProbeMock *)ctx;
+    if (!m || !handle) return NULL;
+    void *mem = NULL;
+    pthread_mutex_lock(&m->lock);
+    for (uint32_t i = 0; i < m->n_bo; i++)
+        if (m->bo[i].live && m->bo[i].handle == handle) { mem = m->bo[i].mem; break; }
+    pthread_mutex_unlock(&m->lock);
+    return mem;
+}
+
+static int pmock_ctx_cb(void *ctx, uint32_t *ctx_id)
+{
+    (void)ctx;
+    if (!ctx_id) return 0;
+    *ctx_id = 1;
+    return 1;
+}
+
+static int pmock_submit_cb(void *ctx, uint32_t ctx_id, uint64_t ib_gpu_va, uint32_t ib_dwords,
+                           nvmtl_pm4_ip_type ip, uint64_t *seqno)
+{
+    ProbeMock *m = (ProbeMock *)ctx;
+    (void)ip;
+    if (!m || !seqno || ctx_id != 1 || !ib_dwords || (ib_gpu_va & 3u)) return 0;
+    pthread_mutex_lock(&m->lock);
+    if (m->fail_submit) { pthread_mutex_unlock(&m->lock); return 0; }
+    const uint64_t seq = ++m->next_seqno;
+    m->submit_count++;
+    if (m->auto_retire) m->retired_seqno = seq;
+    pthread_mutex_unlock(&m->lock);
+    *seqno = seq;
+    return 1;
+}
+
+static int pmock_wait_cb(void *ctx, uint64_t seqno, uint64_t timeout_ns, int *retired)
+{
+    ProbeMock *m = (ProbeMock *)ctx;
+    (void)timeout_ns;
+    if (!m || !retired) return 0;
+    pthread_mutex_lock(&m->lock);
+    if (m->fail_wait) { pthread_mutex_unlock(&m->lock); return 0; }
+    *retired = (seqno && seqno <= m->retired_seqno) ? 1 : 0;
+    pthread_mutex_unlock(&m->lock);
+    return 1;
+}
+
+static int async_pipeline_dry_run(uint32_t total, uint32_t inflight)
+{
+    (void)inflight;
+    printf("native_compute_probe: Stage 2D OFFLINE dry run, mode=async-pipeline, %u CBs (no IOKit, no GPU)\n", total);
+    if (total == 0 || total > 256) { fprintf(stderr, "async-pipeline: --total out of range (1..256)\n"); return 2; }
+    ProbeMock m;
+    pmock_init(&m);
+    nvmtl_pm4_transport t;
+    memset(&t, 0, sizeof t);
+    t.bo_alloc = pmock_bo_alloc_cb;
+    t.bo_free = pmock_bo_free_cb;
+    t.ctx_create = pmock_ctx_cb;
+    t.submit_ib = pmock_submit_cb;
+    t.wait_seq = pmock_wait_cb;
+    t.ctx = &m;
+    const nvmtl_native_async_maps maps = { pmock_alloc_window, pmock_map_cb, &m };
+    nvmtl_native_async *rt = NULL;
+    if (nvmtl_native_async_open(&rt, t, maps, 0x0000000100000000ull, 0x00007FFFFFFFFFFFull,
+                                0xFFFF800000000000ull, 0xFFFFFFFFFFFFFFFFull, 1000000000ull) != 0) {
+        fprintf(stderr, "async-pipeline: mock runtime open failed\n");
+        pmock_destroy(&m);
+        return 5;
+    }
+    uint64_t isa_va = 0;
+    if (nvmtl_native_async_register_shader(rt, nvmtl_gfx1103_vecadd_set0_u32_isa,
+                                           NVMTL_GFX1103_VECADD_SET0_U32_ISA_DWORDS, &isa_va) != 0) {
+        fprintf(stderr, "async-pipeline: shader registration failed\n");
+        nvmtl_native_async_close(rt); pmock_destroy(&m); return 6;
+    }
+    const uint32_t n = 4096u;
+    const size_t bytes = (size_t)n * 4u;
+    uint32_t *a = (uint32_t *)malloc(bytes), *b = (uint32_t *)malloc(bytes), *c = (uint32_t *)malloc(bytes);
+    for (uint32_t i = 0; i < n; i++) { a[i] = i; b[i] = i * 3u; c[i] = 0xDEADBEEFu; }
+    const nvmtl_native_async_buffer bufs[3] = {
+        { a, bytes, 0x0000007100000000ull, 1, 0, 0, 0, 0 },
+        { b, bytes, 0x0000007200000000ull, 1, 0, 0, 0, 0 },
+        { c, bytes, 0x0000007300000000ull, 0, 1, 0, 0, 0 },
+    };
+    nvmtl_native_async_dispatch ad;
+    memset(&ad, 0, sizeof ad);
+    ad.d.isa = nvmtl_gfx1103_vecadd_set0_u32_isa;
+    ad.d.isa_dwords = NVMTL_GFX1103_VECADD_SET0_U32_ISA_DWORDS;
+    ad.d.isa_gpu_va = isa_va;
+    ad.d.rsrc1 = NVMTL_GFX1103_VECADD_SET0_U32_RSRC1;
+    ad.d.rsrc2 = NVMTL_GFX1103_VECADD_SET0_U32_RSRC2;
+    ad.d.rsrc3 = NVMTL_GFX1103_VECADD_SET0_U32_RSRC3;
+    ad.d.wave_size = 32;
+    ad.d.tg_size[0] = 64; ad.d.tg_size[1] = 1; ad.d.tg_size[2] = 1;
+    ad.d.grid[0] = 64; ad.d.grid[1] = 1; ad.d.grid[2] = 1;
+    ad.set0_ptr_sgprs = NVMTL_GFX1103_VECADD_SET0_U32_SET0_NUM_SGPRS;
+    ad.n_set0_bindings = 3;
+    ad.set0_buffer_index[0] = 0; ad.set0_buffer_index[1] = 1; ad.set0_buffer_index[2] = 2;
+    ad.n_scalars = 1; ad.scalars[0] = n;
+
+    int order[512];
+    AsyncOrderTracker tr;
+    tracker_init(&tr, order, 512);
+    AsyncCbItem *items = (AsyncCbItem *)calloc(total + 2u, sizeof *items);
+    for (uint32_t i = 0; i < total; i++) { items[i].tr = &tr; items[i].tag = (int)i; }
+    for (uint32_t i = 0; i < total; i++) {
+        nvmtl_native_async_submit_desc desc;
+        memset(&desc, 0, sizeof desc);
+        desc.buffers = bufs; desc.n_buffers = 3; desc.dispatches = &ad; desc.n_dispatches = 1;
+        desc.on_complete = async_order_cb; desc.user = &items[i];
+        uint64_t seq = 0;
+        if (nvmtl_native_async_submit(rt, &desc, &seq) != NVMTL_PM4_OK) {
+            fprintf(stderr, "async-pipeline: mock submit %u refused\n", i);
+            free(items); tracker_destroy(&tr); free(a); free(b); free(c);
+            nvmtl_native_async_close(rt); pmock_destroy(&m); return 6;
+        }
+    }
+    if (nvmtl_native_async_wait(rt, 5000000000ull) != 0) {
+        fprintf(stderr, "async-pipeline: mock wait failed\n");
+        free(items); tracker_destroy(&tr); free(a); free(b); free(c);
+        nvmtl_native_async_close(rt); pmock_destroy(&m); return 7;
+    }
+    uint32_t completed = 0, errors = 0, count = 0;
+    tracker_get(&tr, &completed, &errors, &count);
+    int order_ok = completed == total && errors == 0 && count == total;
+    for (uint32_t i = 0; i < total && order_ok; i++) if (order[i] != (int)i) order_ok = 0;
+    nvmtl_native_async_stats st;
+    nvmtl_native_async_stats_get(rt, &st);
+    if (!order_ok || st.submits != total || st.completed != total || st.set0_tables_written != total) {
+        fprintf(stderr, "async-pipeline: mock batch FAILED (completed %u order_ok %d submits %llu)\n",
+                completed, order_ok, (unsigned long long)st.submits);
+        free(items); tracker_destroy(&tr); free(a); free(b); free(c);
+        nvmtl_native_async_close(rt); pmock_destroy(&m); return 6;
+    }
+
+    /* Cross-CB event dependency: CB1 signals e1=1, CB2 waits on e1 and signals e2=2. CB2 must be deferred. */
+    nvmtl_native_event e1, e2;
+    nvmtl_native_event_init(&e1);
+    nvmtl_native_event_init(&e2);
+    pthread_mutex_lock(&m.lock);
+    m.auto_retire = 0;
+    pthread_mutex_unlock(&m.lock);
+    items[total].tr = &tr; items[total].tag = (int)total;
+    items[total + 1].tr = &tr; items[total + 1].tag = (int)total + 1;
+    nvmtl_native_async_submit_desc d1, d2;
+    memset(&d1, 0, sizeof d1); memset(&d2, 0, sizeof d2);
+    d1.buffers = bufs; d1.n_buffers = 3; d1.dispatches = &ad; d1.n_dispatches = 1;
+    d1.signal_event = &e1; d1.signal_value = 1;
+    d1.on_complete = async_order_cb; d1.user = &items[total];
+    d2.buffers = bufs; d2.n_buffers = 3; d2.dispatches = &ad; d2.n_dispatches = 1;
+    d2.wait_event = &e1; d2.wait_value = 1;
+    d2.signal_event = &e2; d2.signal_value = 2;
+    d2.on_complete = async_order_cb; d2.user = &items[total + 1];
+    uint64_t seq1 = 0, seq2 = 99;
+    if (nvmtl_native_async_submit(rt, &d1, &seq1) != NVMTL_PM4_OK || !seq1) {
+        fprintf(stderr, "async-pipeline: event-chain CB1 refused\n"); return 6;
+    }
+    if (nvmtl_native_async_submit(rt, &d2, &seq2) != NVMTL_PM4_OK || seq2 != 0) {
+        fprintf(stderr, "async-pipeline: event-chain CB2 was not deferred (seq %llu)\n", (unsigned long long)seq2);
+        return 6;
+    }
+    pmock_release_all(&m);
+    if (nvmtl_native_async_wait(rt, 5000000000ull) != 0) {
+        fprintf(stderr, "async-pipeline: event-chain wait failed\n"); return 7;
+    }
+    tracker_get(&tr, &completed, &errors, &count);
+    nvmtl_native_async_stats_get(rt, &st);
+    const int chain_ok = completed == total + 2u && errors == 0 && st.deferred >= 1u &&
+                         nvmtl_native_event_value(&e1) == 1 && nvmtl_native_event_value(&e2) == 2 &&
+                         order[total] == (int)total && order[total + 1] == (int)total + 1;
+    printf("async-pipeline: offline mock %u CBs FIFO callbacks OK, %llu tables written, event chain %s "
+           "(deferred=%llu completed=%u errors=%u)\n", total, (unsigned long long)st.set0_tables_written,
+           chain_ok ? "OK" : "FAILED", (unsigned long long)st.deferred, completed, errors);
+    nvmtl_native_async_close(rt);
+    const int live_after = (int)m.live_bos;
+    nvmtl_native_event_destroy(&e1);
+    nvmtl_native_event_destroy(&e2);
+    tracker_destroy(&tr);
+    free(items); free(a); free(b); free(c);
+    pmock_destroy(&m);
+    if (!chain_ok || live_after != 0) {
+        fprintf(stderr, "async-pipeline: offline dry run FAILED (live_bos %d)\n", live_after);
+        return 6;
+    }
+    printf("RESULT: PASS - offline async-pipeline dry run (%u CBs, FIFO callbacks, event chain), no device opened\n", total);
+    return 0;
+}
+
+static int run_async_pipeline_live(uint32_t total, uint32_t inflight, int iters, const Snapshot &before)
+{
+    if (total == 0 || total > 256) { fprintf(stderr, "--total out of range (1..256)\n"); return 2; }
+    if (inflight == 0) inflight = 1;
+    if (inflight > NVMTL_NATIVE_ASYNC_DEPTH) inflight = NVMTL_NATIVE_ASYNC_DEPTH;
+    const uint32_t n = kStage1cElements;
+    const uint64_t bytes = (uint64_t)n * 4u;
+    printf("async-pipeline: live run (euid=%u) total=%u inflight=%u iters=%d, %u elements\n",
+           (unsigned)geteuid(), total, inflight, iters, n);
+
+    nvmtl_phxn_c *tc = NULL;
+    char perr[160] = {0};
+    if (!nvmtl_phxn_c_open(&tc, perr, sizeof perr)) {
+        fprintf(stderr, "async-pipeline: cannot open PhxBringup: %s\n", perr[0] ? perr : "unknown");
+        return 3;
+    }
+    if (!nvmtl_phxn_c_enable_high_window(tc)) {
+        fprintf(stderr, "async-pipeline: no usable high GPUVM window\n");
+        nvmtl_phxn_c_close(tc); return 5;
+    }
+    nvmtl_phxn_c_info info;
+    memset(&info, 0, sizeof info);
+    if (!nvmtl_phxn_c_query_info(tc, &info)) { nvmtl_phxn_c_close(tc); return 5; }
+    nvmtl_pm4_transport t;
+    if (!nvmtl_phxn_c_transport_ops(tc, &t)) { nvmtl_phxn_c_close(tc); return 5; }
+    const nvmtl_native_async_maps maps = { nvmtl_phxn_c_alloc_window_cb, nvmtl_phxn_c_map_cb, tc };
+    nvmtl_native_async *rt = NULL;
+    if (nvmtl_native_async_open(&rt, t, maps, info.va_low_first, info.va_low_last,
+                                info.va_high_first, info.va_high_last, 2000000000ull) != 0) {
+        fprintf(stderr, "async-pipeline: runtime open failed\n");
+        nvmtl_phxn_c_close(tc); return 5;
+    }
+    uint64_t isa_va = 0;
+    if (nvmtl_native_async_register_shader(rt, nvmtl_gfx1103_vecadd_set0_u32_isa,
+                                           NVMTL_GFX1103_VECADD_SET0_U32_ISA_DWORDS, &isa_va) != 0) {
+        fprintf(stderr, "async-pipeline: shader registration failed\n");
+        nvmtl_native_async_close(rt); nvmtl_phxn_c_close(tc); return 5;
+    }
+
+    uint32_t ha = 0, hb = 0;
+    uint64_t vaa = 0, vab = 0, sza = 0, szb = 0;
+    if (!nvmtl_phxn_c_bo_alloc(tc, bytes, 4096u, 0, 0, &ha, &vaa, &sza) ||
+        !nvmtl_phxn_c_bo_alloc(tc, bytes, 4096u, 0, 0, &hb, &vab, &szb)) {
+        fprintf(stderr, "async-pipeline: A/B BO allocation failed\n");
+        nvmtl_native_async_close(rt); nvmtl_phxn_c_close(tc); return 5;
+    }
+    void *ca = nvmtl_phxn_c_bo_cpu_map(tc, ha), *cb = nvmtl_phxn_c_bo_cpu_map(tc, hb);
+    if (!ca || !cb) { nvmtl_native_async_close(rt); nvmtl_phxn_c_close(tc); return 5; }
+    uint32_t *ah = (uint32_t *)ca, *bh = (uint32_t *)cb;
+    for (uint32_t i = 0; i < n; i++) { ah[i] = i; bh[i] = i * 3u; }
+
+    uint32_t *ch = (uint32_t *)calloc(total, sizeof *ch);
+    uint64_t *cva = (uint64_t *)calloc(total, sizeof *cva);
+    uint32_t *csz = (uint32_t *)calloc(total, sizeof *csz);
+    void **ccpu = (void **)calloc(total, sizeof *ccpu);
+    int fail_alloc = 0;
+    for (uint32_t i = 0; i < total; i++) {
+        uint64_t sz = 0;
+        if (!nvmtl_phxn_c_bo_alloc(tc, bytes, 4096u, 0, 0, &ch[i], &cva[i], &sz)) { fail_alloc = 1; total = i; break; }
+        csz[i] = (uint32_t)sz;
+        ccpu[i] = nvmtl_phxn_c_bo_cpu_map(tc, ch[i]);
+        if (!ccpu[i]) { fail_alloc = 1; total = i + 1u; break; }
+        memset(ccpu[i], 0xEF, (size_t)bytes);
+    }
+    if (fail_alloc) {
+        fprintf(stderr, "async-pipeline: C BO allocation failed\n");
+        for (uint32_t i = 0; i < total; i++) nvmtl_phxn_c_bo_free(tc, ch[i]);
+        free(ch); free(cva); free(csz); free(ccpu);
+        nvmtl_native_async_close(rt); nvmtl_phxn_c_close(tc); return 5;
+    }
+
+    nvmtl_native_async_dispatch ad;
+    memset(&ad, 0, sizeof ad);
+    ad.d.isa = nvmtl_gfx1103_vecadd_set0_u32_isa;
+    ad.d.isa_dwords = NVMTL_GFX1103_VECADD_SET0_U32_ISA_DWORDS;
+    ad.d.isa_gpu_va = isa_va;
+    ad.d.rsrc1 = NVMTL_GFX1103_VECADD_SET0_U32_RSRC1;
+    ad.d.rsrc2 = NVMTL_GFX1103_VECADD_SET0_U32_RSRC2;
+    ad.d.rsrc3 = NVMTL_GFX1103_VECADD_SET0_U32_RSRC3;
+    ad.d.wave_size = 32;
+    ad.d.tg_size[0] = 64; ad.d.tg_size[1] = 1; ad.d.tg_size[2] = 1;
+    ad.d.grid[0] = 64; ad.d.grid[1] = 1; ad.d.grid[2] = 1;
+    ad.set0_ptr_sgprs = NVMTL_GFX1103_VECADD_SET0_U32_SET0_NUM_SGPRS;
+    ad.n_set0_bindings = 3;
+    ad.set0_buffer_index[0] = 0; ad.set0_buffer_index[1] = 1; ad.set0_buffer_index[2] = 2;
+    ad.n_scalars = 1; ad.scalars[0] = n;
+
+    int *order = (int *)calloc(total + 2u, sizeof *order);
+    AsyncCbItem *items = (AsyncCbItem *)calloc(total + 2u, sizeof *items);
+    AsyncOrderTracker tr;
+    tracker_init(&tr, order, total + 2u);
+    for (uint32_t i = 0; i < total; i++) { items[i].tr = &tr; items[i].tag = (int)i; }
+
+    auto verify_cb = [&](const char *when) -> int {
+        /* Verify every C_i == A + B bit-exactly. */
+        __sync_synchronize();
+        uint32_t bad = 0, first_bad = 0;
+        for (uint32_t i = 0; i < total; i++) {
+            const uint32_t *ci = (const uint32_t *)ccpu[i];
+            for (uint32_t j = 0; j < n; j++) {
+                if (ci[j] != j * 4u) { if (!bad) first_bad = i; bad++; }
+            }
+        }
+        if (bad) {
+            fprintf(stderr, "async-pipeline: %s: %u element(s) wrong (first CB %u)\n", when, bad, first_bad);
+            return 8;
+        }
+        return 0;
+    };
+
+    /* ---- 1. Cross-CB event chain (CB1 signals e1, CB2 waits on e1 and signals e2) ---- */
+    {
+        nvmtl_native_event e1, e2;
+        nvmtl_native_event_init(&e1);
+        nvmtl_native_event_init(&e2);
+        memset(ccpu[0], 0xEF, (size_t)bytes);
+        if (total < 2u) {
+            nvmtl_native_event_destroy(&e1); nvmtl_native_event_destroy(&e2);
+        } else {
+            memset(ccpu[1], 0xEF, (size_t)bytes);
+            const nvmtl_native_async_buffer bc1[3] = {
+                { ca, bytes, 0, 0, 0, 1, vaa, ha },
+                { cb, bytes, 0, 0, 0, 1, vab, hb },
+                { ccpu[0], bytes, 0, 0, 0, 1, cva[0], ch[0] },
+            };
+            const nvmtl_native_async_buffer bc2[3] = {
+                { ccpu[0], bytes, 0, 0, 0, 1, cva[0], ch[0] },
+                { cb, bytes, 0, 0, 0, 1, vab, hb },
+                { ccpu[1], bytes, 0, 0, 0, 1, cva[1], ch[1] },
+            };
+            tracker_reset(&tr);
+            items[total].tr = &tr; items[total].tag = (int)total;
+            items[total + 1].tr = &tr; items[total + 1].tag = (int)total + 1;
+            nvmtl_native_async_submit_desc d1, d2;
+            memset(&d1, 0, sizeof d1); memset(&d2, 0, sizeof d2);
+            d1.buffers = bc1; d1.n_buffers = 3; d1.dispatches = &ad; d1.n_dispatches = 1;
+            d1.signal_event = &e1; d1.signal_value = 1;
+            d1.on_complete = async_order_cb; d1.user = &items[total];
+            d2.buffers = bc2; d2.n_buffers = 3; d2.dispatches = &ad; d2.n_dispatches = 1;
+            d2.wait_event = &e1; d2.wait_value = 1;
+            d2.signal_event = &e2; d2.signal_value = 2;
+            d2.on_complete = async_order_cb; d2.user = &items[total + 1];
+            uint64_t s1 = 0, s2 = 99;
+            nvmtl_pm4_status r1 = nvmtl_native_async_submit(rt, &d1, &s1);
+            nvmtl_pm4_status r2 = nvmtl_native_async_submit(rt, &d2, &s2);
+            if (r1 != NVMTL_PM4_OK || r2 != NVMTL_PM4_OK) {
+                fprintf(stderr, "async-pipeline: event chain submit refused (%d/%d)\n", (int)r1, (int)r2);
+                return 7;
+            }
+            if (nvmtl_native_async_wait(rt, 2000000000ull) != 0) {
+                fprintf(stderr, "async-pipeline: event chain did not complete\n"); return 7;
+            }
+            if (snapshot_drifted(&before, "after the event chain")) return 9;
+            __sync_synchronize();
+            uint32_t bad = 0;
+            for (uint32_t j = 0; j < n; j++) {
+                const uint32_t c0 = ((const uint32_t *)ccpu[0])[j];
+                const uint32_t c1 = ((const uint32_t *)ccpu[1])[j];
+                if (c0 != j * 4u || c1 != j * 7u) bad++;
+            }
+            uint32_t completed = 0, errors = 0, count = 0;
+            tracker_get(&tr, &completed, &errors, &count);
+            const uint64_t ve1 = nvmtl_native_event_value(&e1);
+            const uint64_t ve2 = nvmtl_native_event_value(&e2);
+            printf("async-pipeline: event chain CB1(A+B)->C0, CB2(wait e1) C0+B->C1: %s; e1=%llu e2=%llu, "
+                   "callback order %d,%d, deferred-seq2=%llu, mismatches=%u\n",
+                   (bad == 0 && completed == 2 && errors == 0 && ve1 == 1 && ve2 == 2 &&
+                    order[0] == (int)total && order[1] == (int)total + 1) ? "OK" : "FAILED",
+                   (unsigned long long)ve1, (unsigned long long)ve2, order[0], order[1],
+                   (unsigned long long)s2, bad);
+            if (bad || completed != 2 || errors != 0 || ve1 != 1 || ve2 != 2 ||
+                order[0] != (int)total || order[1] != (int)total + 1) {
+                return 8;
+            }
+            nvmtl_native_event_destroy(&e1);
+            nvmtl_native_event_destroy(&e2);
+        }
+    }
+
+    /* ---- 2. CPU-gated deferred submission: wait_event signals from the host after submit returns ---- */
+    {
+        nvmtl_native_event eg;
+        nvmtl_native_event_init(&eg);
+        memset(ccpu[0], 0xEF, (size_t)bytes);
+        const nvmtl_native_async_buffer bg[3] = {
+            { ca, bytes, 0, 0, 0, 1, vaa, ha },
+            { cb, bytes, 0, 0, 0, 1, vab, hb },
+            { ccpu[0], bytes, 0, 0, 0, 1, cva[0], ch[0] },
+        };
+        nvmtl_native_async_submit_desc dg;
+        memset(&dg, 0, sizeof dg);
+        dg.buffers = bg; dg.n_buffers = 3; dg.dispatches = &ad; dg.n_dispatches = 1;
+        dg.wait_event = &eg; dg.wait_value = 1;
+        uint64_t seq = 123;
+        nvmtl_pm4_status r = nvmtl_native_async_submit(rt, &dg, &seq);
+        if (r != NVMTL_PM4_OK || seq != 0) {
+            fprintf(stderr, "async-pipeline: CPU-gated submit was not deferred (%d, seq %llu)\n", (int)r,
+                    (unsigned long long)seq);
+            nvmtl_native_event_destroy(&eg);
+            return 6;
+        }
+        if (nvmtl_native_async_inflight(rt) == 0) {
+            fprintf(stderr, "async-pipeline: deferred CB is not inflight\n");
+            nvmtl_native_event_destroy(&eg);
+            return 6;
+        }
+        nvmtl_native_event_signal(&eg, 1);
+        if (nvmtl_native_async_wait(rt, 2000000000ull) != 0) {
+            fprintf(stderr, "async-pipeline: CPU-gated CB did not complete\n");
+            nvmtl_native_event_destroy(&eg);
+            return 7;
+        }
+        if (snapshot_drifted(&before, "after the CPU-gated CB")) { nvmtl_native_event_destroy(&eg); return 9; }
+        __sync_synchronize();
+        uint32_t bad = 0;
+        for (uint32_t j = 0; j < n; j++) if (((const uint32_t *)ccpu[0])[j] != j * 4u) bad++;
+        printf("async-pipeline: CPU-gated deferred CB (seq 0 until event signal): %s\n", bad == 0 ? "OK" : "FAILED");
+        nvmtl_native_event_destroy(&eg);
+        if (bad) return 8;
+    }
+
+    /* ---- 3. Staged live path (runtime BO reuse pool + host<->VMID B copy) ---- */
+    {
+        uint32_t *ha2 = (uint32_t *)malloc(bytes), *hb2 = (uint32_t *)malloc(bytes), *hc2 = (uint32_t *)malloc(bytes);
+        if (!ha2 || !hb2 || !hc2) { free(ha2); free(hb2); free(hc2); return 5; }
+        for (uint32_t i = 0; i < n; i++) { ha2[i] = i + 1u; hb2[i] = i * 5u; hc2[i] = 0xDEADBEEFu; }
+        const nvmtl_native_async_buffer bst[3] = {
+            { ha2, bytes, 0, 1, 0, 0, 0, 0 },
+            { hb2, bytes, 0, 1, 0, 0, 0, 0 },
+            { hc2, bytes, 0, 0, 1, 0, 0, 0 },
+        };
+        nvmtl_native_async_submit_desc ds;
+        memset(&ds, 0, sizeof ds);
+        ds.buffers = bst; ds.n_buffers = 3; ds.dispatches = &ad; ds.n_dispatches = 1;
+        uint64_t seq = 0;
+        nvmtl_pm4_status r = nvmtl_native_async_submit(rt, &ds, &seq);
+        if (r != NVMTL_PM4_OK || nvmtl_native_async_wait(rt, 2000000000ull) != 0) {
+            fprintf(stderr, "async-pipeline: staged CB failed (%d)\n", (int)r);
+            free(ha2); free(hb2); free(hc2); return 7;
+        }
+        if (snapshot_drifted(&before, "after the staged CB")) { free(ha2); free(hb2); free(hc2); return 9; }
+        __sync_synchronize();
+        uint32_t bad = 0;
+        for (uint32_t i = 0; i < n; i++) if (hc2[i] != (i + 1u) + i * 5u) bad++;
+        printf("async-pipeline: staged live CB (host->VMID B->host): %s\n", bad == 0 ? "OK" : "FAILED");
+        free(ha2); free(hb2); free(hc2);
+        if (bad) return 8;
+    }
+
+    /* ---- 4. Async multi-CB throughput vs synchronous per-CB submission ---- */
+    double *async_lat = (double *)calloc((size_t)iters, sizeof(double));
+    double *sync_lat = (double *)calloc((size_t)iters, sizeof(double));
+    if (!async_lat || !sync_lat) { free(async_lat); free(sync_lat); return 5; }
+
+    int async_measured = 0;
+    for (int it = 0; it < iters; it++) {
+        for (uint32_t i = 0; i < total; i++) memset(ccpu[i], 0xEF, (size_t)bytes);
+        tracker_reset(&tr);
+        __sync_synchronize();
+        const double a = now_ms();
+        int submit_ok = 1;
+        for (uint32_t i = 0; i < total; i++) {
+            if (i >= inflight) tracker_wait_completed(&tr, i - inflight + 1);
+            const nvmtl_native_async_buffer b3[3] = {
+                { ca, bytes, 0, 0, 0, 1, vaa, ha },
+                { cb, bytes, 0, 0, 0, 1, vab, hb },
+                { ccpu[i], bytes, 0, 0, 0, 1, cva[i], ch[i] },
+            };
+            nvmtl_native_async_submit_desc d;
+            memset(&d, 0, sizeof d);
+            d.buffers = b3; d.n_buffers = 3; d.dispatches = &ad; d.n_dispatches = 1;
+            d.on_complete = async_order_cb; d.user = &items[i];
+            if (nvmtl_native_async_submit(rt, &d, NULL) != NVMTL_PM4_OK) { submit_ok = 0; break; }
+            if (snapshot_drifted(&before, "during the async-pipeline loop")) {
+                free(async_lat); free(sync_lat);
+                return 9;
+            }
+        }
+        if (!submit_ok || nvmtl_native_async_wait(rt, 5000000000ull) != 0) {
+            fprintf(stderr, "async-pipeline: async batch %d failed\n", it);
+            free(async_lat); free(sync_lat); return 7;
+        }
+        async_lat[async_measured++] = now_ms() - a;
+        uint32_t completed = 0, errors = 0, count = 0;
+        tracker_get(&tr, &completed, &errors, &count);
+        int ok = completed == total && errors == 0 && count == total;
+        for (uint32_t i = 0; i < total && ok; i++) if (order[i] != (int)i) ok = 0;
+        if (!ok) {
+            fprintf(stderr, "async-pipeline: callback FIFO order FAILED in batch %d (completed %u errors %u)\n",
+                    it, completed, errors);
+            free(async_lat); free(sync_lat); return 8;
+        }
+        const int vr = verify_cb("async batch");
+        if (vr) { free(async_lat); free(sync_lat); return vr; }
+    }
+    qsort(async_lat, (size_t)async_measured, sizeof(double), cmp_double);
+    const double async_med = async_lat[async_measured / 2];
+
+    int sync_measured = 0;
+    for (int it = 0; it < iters; it++) {
+        for (uint32_t i = 0; i < total; i++) memset(ccpu[i], 0xEF, (size_t)bytes);
+        __sync_synchronize();
+        const double a = now_ms();
+        int ok = 1;
+        for (uint32_t i = 0; i < total; i++) {
+            const nvmtl_native_async_buffer b3[3] = {
+                { ca, bytes, 0, 0, 0, 1, vaa, ha },
+                { cb, bytes, 0, 0, 0, 1, vab, hb },
+                { ccpu[i], bytes, 0, 0, 0, 1, cva[i], ch[i] },
+            };
+            nvmtl_native_async_submit_desc d;
+            memset(&d, 0, sizeof d);
+            d.buffers = b3; d.n_buffers = 3; d.dispatches = &ad; d.n_dispatches = 1;
+            if (nvmtl_native_async_submit(rt, &d, NULL) != NVMTL_PM4_OK) { ok = 0; break; }
+            if (nvmtl_native_async_wait(rt, 2000000000ull) != 0) { ok = 0; break; }
+            if (snapshot_drifted(&before, "during the sync-pipeline loop")) {
+                free(async_lat); free(sync_lat);
+                return 9;
+            }
+        }
+        if (!ok) { fprintf(stderr, "async-pipeline: sync batch %d failed\n", it); free(async_lat); free(sync_lat); return 7; }
+        sync_lat[sync_measured++] = now_ms() - a;
+        const int vr = verify_cb("sync batch");
+        if (vr) { free(async_lat); free(sync_lat); return vr; }
+    }
+    qsort(sync_lat, (size_t)sync_measured, sizeof(double), cmp_double);
+    const double sync_med = sync_lat[sync_measured / 2];
+
+    nvmtl_native_async_stats st;
+    nvmtl_native_async_stats_get(rt, &st);
+    const double async_per_cb = async_med / (double)total;
+    const double sync_per_cb = sync_med / (double)total;
+    printf("async-pipeline: %u CBs/batch, %u max inflight, %d batches; async median %.3f ms/batch (%.3f us/CB), "
+           "sync median %.3f ms/batch (%.3f us/CB), speedup %.2fx\n",
+           total, inflight, iters, async_med, async_per_cb * 1000.0, sync_med, sync_per_cb * 1000.0,
+           sync_med > 0 ? sync_med / async_med : 0.0);
+    printf("async-pipeline: runtime stats submits=%llu completed=%llu failed=%llu deferred=%llu "
+           "backpressure_waits=%llu set0_tables=%llu zero_copy_binds=%llu pool_hits=%llu\n",
+           (unsigned long long)st.submits, (unsigned long long)st.completed, (unsigned long long)st.failed,
+           (unsigned long long)st.deferred, (unsigned long long)st.backpressure_waits,
+           (unsigned long long)st.set0_tables_written, (unsigned long long)st.zero_copy_binds,
+           (unsigned long long)st.bo_pool_hits);
+    free(async_lat); free(sync_lat);
+
+    nvmtl_native_async_close(rt);
+    nvmtl_phxn_c_bo_free(tc, ha);
+    nvmtl_phxn_c_bo_free(tc, hb);
+    for (uint32_t i = 0; i < total; i++) nvmtl_phxn_c_bo_free(tc, ch[i]);
+    nvmtl_phxn_c_close(tc);
+    free(ch); free(cva); free(csz); free(ccpu);
+    free(order); free(items);
+    tracker_destroy(&tr);
+
+    const Snapshot after = snapshot();
+    if (!after.ok) { fprintf(stderr, "async-pipeline: cannot read post-run snapshot\n"); return 9; }
+    print_snapshot("after ", &after);
+    int moved = 0;
+    if (after.ws != before.ws) { fprintf(stderr, "async-pipeline: WindowServer PID changed %d -> %d\n", (int)before.ws, (int)after.ws); moved = 1; }
+    for (int i = 0; i < kFaultCount; i++) {
+        if (after.fault[i] != before.fault[i]) {
+            fprintf(stderr, "async-pipeline: fault counter %s moved %llu -> %llu\n", kFaultSysctls[i],
+                    (unsigned long long)before.fault[i], (unsigned long long)after.fault[i]);
+            moved = 1;
+        }
+    }
+    if (moved) return 9;
+    printf("RESULT: PASS - async-pipeline, %u CBs/batch, async median %.3f ms (%.3f us/CB), sync median %.3f ms "
+           "(%.3f us/CB), bit-exact every CB, 0 faults, WindowServer unchanged\n",
+           total, async_med, async_per_cb * 1000.0, sync_med, sync_per_cb * 1000.0);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     int iters = 50;
@@ -1638,6 +2937,8 @@ int main(int argc, char **argv)
     int dry_run = 0;
     int dump = 0;
     uint32_t batch_steps = kBatchDefaultSteps;
+    uint32_t total_steps = 64;
+    uint32_t inflight = NVMTL_NATIVE_ASYNC_DEPTH;
     const char *mode_name = "clear";
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--no-gpu")) no_gpu = 1;
@@ -1645,10 +2946,13 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--dump-ib")) { dry_run = 1; dump = 1; }
         else if (!strcmp(argv[i], "--iters") && i + 1 < argc) iters = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--batch") && i + 1 < argc) batch_steps = (uint32_t)strtoul(argv[++i], nullptr, 0);
+        else if (!strcmp(argv[i], "--total") && i + 1 < argc) total_steps = (uint32_t)strtoul(argv[++i], nullptr, 0);
+        else if (!strcmp(argv[i], "--inflight") && i + 1 < argc) inflight = (uint32_t)strtoul(argv[++i], nullptr, 0);
         else if (!strcmp(argv[i], "--mode") && i + 1 < argc) mode_name = argv[++i];
         else {
             fprintf(stderr, "usage: %s [--iters N] [--no-gpu] "
-                            "[--mode clear|vecadd|reduce|batch-vecadd|set0-vecadd|set0-batch-vecadd] [--batch N] "
+                            "[--mode clear|vecadd|reduce|batch-vecadd|set0-vecadd|set0-batch-vecadd|"
+                            "matmul|conv2d|reduce-f32|async-pipeline] [--batch N] [--total N] [--inflight N] "
                             "[--dry-run|--dump-ib]\n"
                             "  --mode clear        the proven constant-fill clear (default, Stage 1B)\n"
                             "  --mode vecadd       the extracted gfx1103 Wave32 C[tid] = A[tid] + B[tid] kernel\n"
@@ -1657,7 +2961,13 @@ int main(int argc, char **argv)
                             "  --mode set0-vecadd  the same vecadd through DescriptorSet 0 storage buffers, the\n"
                             "                      metal2vulkan [[buffer(N)]] ABI (Stage 2C)\n"
                             "  --mode set0-batch-vecadd  N chained Set-0 dispatches in ONE IB (Stage 2C)\n"
+                            "  --mode matmul       Stage 2D 128x128 fp32 matmul (Set-0 storage buffers, LDS tiling)\n"
+                            "  --mode conv2d       Stage 2D 16x16x32x32 3x3 conv2d + bias + ReLU (Set-0)\n"
+                            "  --mode reduce-f32   Stage 2D 65536-element fp32 sum+max tree reduction (Set-0)\n"
+                            "  --mode async-pipeline  Stage 2D async multi-CB vecadd ring + event chain + async/sync\n"
                             "  --batch N           the chain length for the batch modes (default 64, max %u)\n"
+                            "  --total N           async-pipeline: total command buffers per batch (default 64, max 256)\n"
+                            "  --inflight N        async-pipeline: max CBs in flight (default 16, max 16)\n"
                             "  --dry-run           encode and verify the IB offline; no IOKit, no GPU, no sysctl\n"
                             "  --dump-ib           as --dry-run, and print every IB dword\n"
                             "  --no-gpu            open PhxBringup read-only; no submit\n", argv[0],
@@ -1670,17 +2980,31 @@ int main(int argc, char **argv)
         fprintf(stderr, "--batch out of range (1..%u)\n", NVMTL_PM4_BATCH_MAX_DISPATCHES);
         return 2;
     }
+    if (total_steps < 1 || total_steps > 256) { fprintf(stderr, "--total out of range (1..256)\n"); return 2; }
+    if (inflight < 1 || inflight > NVMTL_NATIVE_ASYNC_DEPTH) {
+        fprintf(stderr, "--inflight out of range (1..%u)\n", NVMTL_NATIVE_ASYNC_DEPTH);
+        return 2;
+    }
 
     int have_mode = 0;
     int batch_mode = 0;
     int set0_mode = 0;        /* Stage 2C: --mode set0-vecadd */
     int set0_batch_mode = 0;  /* Stage 2C: --mode set0-batch-vecadd */
+    int op_mode = 0;          /* Stage 2D: --mode matmul|conv2d|reduce-f32 */
+    int async_pipeline_mode = 0;  /* Stage 2D: --mode async-pipeline */
+    ProbeKernel op_kernel;
+    memset(&op_kernel, 0, sizeof op_kernel);
     Stage1cMode stage1c = S1C_VECADD;
     if (!strcmp(mode_name, "vecadd")) { stage1c = S1C_VECADD; have_mode = 1; }
     else if (!strcmp(mode_name, "reduce")) { stage1c = S1C_REDUCE; have_mode = 1; }
     else if (!strcmp(mode_name, "batch-vecadd")) { batch_mode = 1; }
     else if (!strcmp(mode_name, "set0-vecadd")) { set0_mode = 1; }
     else if (!strcmp(mode_name, "set0-batch-vecadd")) { set0_batch_mode = 1; }
+    else if (!strcmp(mode_name, "matmul") || !strcmp(mode_name, "conv2d") || !strcmp(mode_name, "reduce-f32")) {
+        if (!probe_kernel_get(mode_name, &op_kernel)) { fprintf(stderr, "unknown Stage 2D operator '%s'\n", mode_name); return 2; }
+        op_mode = 1;
+    }
+    else if (!strcmp(mode_name, "async-pipeline")) { async_pipeline_mode = 1; }
     else if (strcmp(mode_name, "clear")) {
         fprintf(stderr, "unknown mode '%s'\n", mode_name);
         return 2;
@@ -1691,6 +3015,9 @@ int main(int argc, char **argv)
 
     /* ---- --dry-run: everything the live path does to the bytes, and nothing that touches a device ---- */
     if (dry_run) {
+        /* Stage 2D: the three MPS-shaped Set-0 kernels and the async pipeline (zero IOKit). */
+        if (op_mode) return operator_dry_run(&op_kernel);
+        if (async_pipeline_mode) return async_pipeline_dry_run(total_steps, inflight);
         /* Stage 2C: the Set-0 descriptor ABI. Both modes share one encoder and one gate. */
         if (set0_mode) return set0_dry_run(0, 1, dump);
         if (set0_batch_mode) return set0_dry_run(1, batch_steps, dump);
@@ -1833,6 +3160,21 @@ int main(int argc, char **argv)
     const Snapshot before = snapshot();
     if (!before.ok) { fprintf(stderr, "cannot read the pre-run snapshot\n"); return 3; }
     print_snapshot("before", &before);
+
+    /* Stage 2D live paths use the pure-C PhxNativeABI transport (nvmtl_pm4_phxn_c), not the C++ probe adapter. */
+    if (op_mode || async_pipeline_mode) {
+        if (no_gpu) {
+            nvmtl_phxn_c *tc = NULL; char e[160] = {0};
+            if (!nvmtl_phxn_c_open(&tc, e, sizeof e)) { fprintf(stderr, "cannot open PhxBringup: %s\n", e); return 3; }
+            nvmtl_phxn_c_info info; memset(&info, 0, sizeof info);
+            (void)nvmtl_phxn_c_query_info(tc, &info);
+            printf("--no-gpu: PhxBringup opened (kext build %u, vmid %u), nothing submitted\n", info.kext_build, info.vmid);
+            nvmtl_phxn_c_close(tc);
+            return 0;
+        }
+        if (op_mode) return run_operator_live(&op_kernel, iters, before);
+        return run_async_pipeline_live(total_steps, inflight, iters, before);
+    }
 
     nvmtl_live::PhxnState st;
     if (!nvmtl_live::phxn_open(&st)) { fprintf(stderr, "cannot open PhxBringup\n"); return 3; }
