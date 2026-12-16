@@ -1,0 +1,51 @@
+// SPDX-License-Identifier: MIT
+//
+// Stage 3 Phase 2 fixture: simdgroup_reduce, the GLSL twin of tests/fixtures/stage3_air/simdgroup_reduce.ll.
+//
+// The AIR fixture does, in order: stage one element per thread into threadgroup memory, workgroup barrier, read
+// the element back, subgroup barrier, whole-simdgroup sum, and thread 0 writes the group total. This file does
+// the same thing with the subgroup operations SPIR-V expresses it with:
+//
+//   AIR                                  SPIR-V / GLSL
+//   air.wg.barrier(i32 2, i32 1)         barrier()
+//   air.simdgroup.barrier(i32 2, i32 4)  subgroupBarrier()
+//   air.simd_sum.u.i32(v)                subgroupAdd(v)
+//
+// That is the point of the pair: both compile to nir_intrinsic_reduce with an iadd reduction op, so the two
+// instruction counts measure the front ends' addressing and ABI work, not two different algorithms. The LDS array
+// and the workgroup barrier stay in both so the LDS footprint (64 x uint = 256 bytes) is the same too.
+//
+// Push constants, the same ABI as the AIR fixture: USER_DATA_0:1 = src, 2:3 = dst, 4 = count.
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_basic : require
+
+layout(local_size_x = 64) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32Buf { uint v[]; };
+
+layout(push_constant) uniform Params {
+    U32Buf src;
+    U32Buf dst;
+    uint   count;
+} p;
+
+shared uint sdata[64];
+
+void main()
+{
+    uint tid = gl_LocalInvocationID.x;
+    uint gid = gl_GlobalInvocationID.x;
+
+    sdata[tid] = (gid < p.count) ? p.src.v[gid] : 0u;
+    barrier();
+
+    uint v = sdata[tid];
+    subgroupBarrier();
+    uint sum = subgroupAdd(v);
+
+    if (tid == 0u)
+        p.dst.v[gl_WorkGroupID.x] = sum;
+}
