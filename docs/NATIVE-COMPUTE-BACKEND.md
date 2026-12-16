@@ -1657,3 +1657,75 @@ Phase 1 deliberately changes no live path. Before any live driver deployment, wi
 7. **Rollback:** restore the backed-up bundle with the same atomic swap, restore/re-sign `NMTrustList.kext` +
    AuxKC if changed, and re-check `debug.phx*` + WindowServer. Do not reboot or reset NVRAM without separate owner
    approval.
+
+### 9.9 Stage 2D Phase 2 — live end-to-end Metal API verification (NVMTLDriver ADEB654B)
+
+Phase 2A r2 was deployed atomically and accepted end-to-end against the real Metal API on the live 780M. Every
+number below is from one process run of `build/tools/native_compute_metal_e2e --iters 20` with
+`NVMTL_COMPUTE_BACKEND=native NVMTL_COMPUTE_WAVE_SIZE=32 RADV_PERFTEST` carrying the Wave32 token, after
+`kextstat`/`ioreg`/`sysctl debug.phx*` preflight confirmed `kKextBuild == 36` and all five fault counters `0`.
+
+**The two live-discovered root causes fixed in r2** (both kept native routing at zero dispatches in Phase 2A r1):
+
+1. **`OpLoad` opcode misnumbering.** `nvmtl_native_abi.h` classified SPIR-V opcode **59** as `OpLoad`; 59 is
+   `OpVariable` and `OpLoad` is **61**. A `PushConstant` variable whose result id happened to equal the
+   `PushConstant` storage class (9) matched itself and corrupted `pc_scalar_mask` to `0xFFFFFFFF`. Fixed by adding
+   `NVMTL_SPV_OP_LOAD = 61` and a regression test for the `pc_var_id == 9` case.
+2. **Un-lowered `ag_src` Set-0 classification and per-`tg` Wave32 ISA.** The classifier was run against the
+   *lowered* compute shader, which rewrites Set-0 storage buffers into the Binding-640 address table and was
+   therefore correctly refused. r2 classifies the **un-lowered `ag_src`** module at compute-pipeline creation and
+   stores a copy plus its Set-0 binding mask; non-SET0 refusals now report `TEXTURE` / `NON_BUFFER_BINDING` /
+   `DISABLED` instead of a false `WAVE_SIZE`. Native ISA is compiled lazily at commit, per (pipeline, threadgroup
+   shape), from the un-lowered SPIR-V against a clean `0..N-1` Set-0 descriptor layout and a private empty
+   `VkPipelineCache`, with `SpecId 0..2 = tg` and `requiredSubgroupSize = 32`; wave32, the Set-0 userdata ABI and
+   the push-constant count are verified before the ISA is cached in VMID B. The RADV pipeline stays on the lowered
+   module unchanged.
+
+**Live end-to-end result: PASS, 100%.**
+
+| metric | result |
+| --- | --- |
+| `dispatches_native` | **417 / 417** expected (100%) |
+| texture/sampler fallback | 1 (fail-closed, output correct) |
+| indirect-dispatch fallback | 1 (fail-closed, output correct) |
+| VMID leaks | **0** |
+| wave-size refusals | **0** |
+| fault counters / WindowServer | all five `0`, PID **204** unchanged |
+
+All four distinct MSL pipelines compiled per-(pipeline, `tg[3]`) Wave32 Set-0 ISA in the same process:
+
+| pipeline | shape | Set-0 bufs | pc words | USER_SGPR | ISA | bit-exact | native median | RADV median |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `vecadd_f32` | `tg 64×1×1` | 3 | 1 | 2 | 22 dwords | 4096/4096 | **0.124 ms** | 0.143 ms (native 13.3% faster) |
+| `scale_bias_f32` | `tg 64×1×1` | 2 | 1 | 2 | 19 dwords | 4096/4096 | **0.140 ms** | 0.149 ms (native 6.0% faster) |
+| `matmul_128_f32` | `tg 16×16×1`, LDS + barrier | 3 | 4 | 5 | 656 dwords | 16384/16384 | 0.176 ms | 0.149 ms |
+| `accum_f32` ×16 chained | 15 `memoryBarrierWithScope`, 1 CB | 2 | 1 | 2 | 19 dwords | 4096/4096 | 0.825 ms | — |
+
+- **Async 16-CB pipeline:** 16/16 completion handlers in FIFO order, 16×4096 elements bit-exact, median
+  **1.975 ms/batch (123.4 µs/CB)** versus RADV **0.804 ms/batch (50.3 µs/CB)** — the native path stages copies
+  where RADV uses its own native BOs, so this is a copy-cost gap, not a submission-cost gap.
+- **`MTLSharedEvent` 2-CB chain** (`vecadd` → `scale_bias`): 4096/4096 bit-exact, `signaledValue = 1`.
+- **Fail-closed fallbacks:** mixed `blit → compute` (blit 4096/4096 intact, compute 4096/4096 OK), texture-bound
+  (256/256 OK, 1 fallback), indirect dispatch (4096/4096 OK, 1 fallback).
+- **Default paths unchanged:** `NVMTL_COMPUTE_BACKEND=radv` (`--iters 20`) and the unset default (`--iters 5`)
+  both report `optin=0`, `runtime_opened=0`, `dispatches_native=0`, all five groups bit-exact, 0 faults.
+- **Live health after the run:** WindowServer PID 204 unchanged; 3-layer async zero-copy active (`1/1/1/1/1`,
+  `zc_flips=272435`, `zc_faults=0`); all five fault counters `0`; `kKextBuild=36`.
+
+**Atomic deployment and trust state.** The staged bundle was built with `DRIVER_OUT`, ad-hoc signed,
+`codesign --verify --strict`-validated, audited with `otool -L` / `nm -u`, and swapped in with
+`renamex_np(..., RENAME_SWAP)` — never overwritten or re-signed in place. The live bundle is **ADEB654B**
+(CDHash **2d4b9e38**). `NMTrustList.kext` was regenerated via
+`tools/security/gen-cdhash-manifest.py --emit-trust-list-kext` and the AuxKC rebuilt preserving **all 5 existing
+AuxKC kexts** (count verified after the rebuild). EFI, NVRAM, SIP, AMFI, `PhxBringup` and `PhxAccel` were not
+touched.
+
+**Rollback scripts (kept on the host, both tested for syntax):**
+
+| script | restores |
+| --- | --- |
+| `/private/var/db/nullarc-stage2d-20261216-r2/rollback-stage2d-r2.sh` | r2 (ADEB654B) → **2B887DC4** (Phase 2A r1) |
+| `/private/var/db/nullarc-stage2d-20261216/rollback-stage2d.sh` | r2 → the original **Wave 3 13F89A9B** |
+
+Both use the same atomic `RENAME_SWAP` path, re-run the CDHash manifest + AuxKC rebuild preserving all existing
+kexts, and re-sample `debug.phx*` and the WindowServer PID afterwards. Neither reboots nor resets NVRAM.
