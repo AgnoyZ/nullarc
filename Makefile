@@ -384,6 +384,11 @@ check-native-compute-compile:
 	$(CC) -std=c11 -Wall -Wextra -Werror -Isrc/nmplugin -fsyntax-only src/nmplugin/nvmtl_pm4_phxn_c.c
 	@echo "check-native-compute-compile: OK (6 translation units, no warnings, no link, no install)"
 
+# Build and run the offline native-compute backend unit tests (ASan + UBSan, no device).
+.PHONY: test-native-compute-backend
+test-native-compute-backend: $(TEST_BIN_DIR)/test_native_compute_backend
+	$(TEST_BIN_DIR)/test_native_compute_backend
+
 # Compile-only: the whole Metal plugin umbrella (NVMTLDevice.m #includes nvmtl_vk.c) with the Vulkan headers the
 # real build uses. -fsyntax-only, so this never writes NVMTLDriver.new and never runs codesign: it proves the Stage 2
 # wiring in nvmtl_vk.c compiles in the driver it belongs to, without a live bundle swap.
@@ -535,6 +540,48 @@ stage3-air-nir-phase3:
 	    echo "stage3-air-nir-phase3: scanning tests/fixtures/stage3_air as a synthetic corpus" && \
 	    nice -n 15 $(STAGE3_P2_SCAN) --dir=tests/fixtures/stage3_air --top=10 --crash-sites && \
 	    echo "stage3-air-nir-phase3: OK (G1/G2 for 4 Phase 1 + 5 Phase 3 shapes, synthetic scan)"; \
+	fi
+
+
+# Stage 3 Phase 4A: the first real-hardware run of the AIR -> NIR -> ACO front end on the 780M. The probe lives
+# outside tools/stage3_air_nir_poc because it links IOKit for its --live half; the host-only boundary of that
+# directory is unchanged.
+#
+#   check-stage3-air-nir-phase4a       ALWAYS runs. Source/contract tests for the GFX11 scratch encoding, the
+#                                      probe's dry/live split and the privacy rules; with MESA_DIR/MESA_BUILD set it
+#                                      also builds the probe and runs --dry-run (still zero device opens).
+#
+#   stage3-air-nir-phase4a-dry-run     Runs only when MESA_DIR and MESA_BUILD are set. It compiles all 10 cases,
+#                                      runs G1/G2, encodes the PM4 IBs and walks them with the CP gate. It NEVER
+#                                      passes --live: a live submit needs explicit owner approval and the hardware
+#                                      safety gate, so --live is a documented manual command in
+#                                      docs/STAGE3-AIR-NIR-PHASE4A.md.
+STAGE3_P4_PROBE = build/tools/air_nir_live_probe
+STAGE3_P4_DIR = tools/stage3_live_probe
+
+$(STAGE3_P4_PROBE): $(STAGE3_P4_DIR)/air_nir_live_probe.c $(STAGE3_P4_DIR)/build.sh \
+        $(STAGE3_POC_DIR)/air_nir_abi.h $(STAGE3_POC_DIR)/air_nir_internal.h \
+        $(STAGE3_POC_DIR)/air_nir_frontend.c $(STAGE3_POC_DIR)/air_nir_compiler.c \
+        src/nmplugin/nvmtl_pm4_compute.h src/nmplugin/nvmtl_pm4_compute.c \
+        src/nmplugin/nvmtl_pm4_phxn_c.h src/nmplugin/nvmtl_pm4_phxn_c.c Makefile
+	@if [ -z "$(MESA_DIR)" ]; then \
+	    echo "$(STAGE3_P4_PROBE): set MESA_DIR (see docs/STAGE3-AIR-NIR-POC.md §2)." >&2; \
+	    exit 2; \
+	fi
+	MESA_DIR=$(MESA_DIR) MESA_BUILD=$(MESA_BUILD) sh $(STAGE3_P4_DIR)/build.sh $@
+
+.PHONY: check-stage3-air-nir-phase4a
+check-stage3-air-nir-phase4a:
+	python3 -B tests/test_stage3_phase4a.py
+	@echo "check-stage3-air-nir-phase4a: OK (GFX11 scratch contract + probe dry/live split + privacy, no Mesa needed)"
+
+.PHONY: stage3-air-nir-phase4a-dry-run
+stage3-air-nir-phase4a-dry-run:
+	@if [ -z "$(MESA_DIR)" ] || [ -z "$(MESA_BUILD)" ]; then \
+	    echo "stage3-air-nir-phase4a-dry-run: set MESA_DIR and MESA_BUILD (see docs/STAGE3-AIR-NIR-POC.md §2); skipping."; \
+	else \
+	    MESA_DIR=$(MESA_DIR) MESA_BUILD=$(MESA_BUILD) sh $(STAGE3_P4_DIR)/build.sh $(STAGE3_P4_PROBE) && \
+	    nice -n 15 $(STAGE3_P4_PROBE) --dry-run; \
 	fi
 
 # Stage 1B's standalone probe. It links the encoder and the live PhxBringup transport, so it can submit GPU work;
@@ -838,6 +885,7 @@ test: $(TESTS) build/phx_surface_accept
 	python3 -B tests/test_stage3_phase1.py
 	python3 -B tests/test_stage3_phase2.py
 	python3 -B tests/test_stage3_phase3.py
+	python3 -B tests/test_stage3_phase4a.py
 	python3 -B tests/test_nmplugin_cswave32_mock.py
 	python3 -B tests/test_build34_wait_deadline.py
 	python3 -B tests/test_build34_ring_backpressure.py

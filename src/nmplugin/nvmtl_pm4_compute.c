@@ -31,8 +31,71 @@ const char *nvmtl_pm4_status_name(nvmtl_pm4_status s)
     case NVMTL_PM4_ERR_TRANSPORT:   return "transport refused";
     case NVMTL_PM4_ERR_STATE:       return "operation out of order";
     case NVMTL_PM4_ERR_ISA_TERMINATOR: return "ISA does not end in s_endpgm";
+    case NVMTL_PM4_ERR_SCRATCH:     return "scratch fields invalid or disagree with RSRC2.SCRATCH_EN";
     }
     return "unknown";
+}
+
+/* ---- GFX11 scratch ----------------------------------------------------------------------------------------------- *
+ *
+ * See the long provenance comment in nvmtl_pm4_compute.h: the GFX11 granule is 256 bytes, RADV's
+ * ac_compute_scratch_wavesize() ORs bytes_per_wave with 256 to make the item count odd, WAVESIZE is encoded in
+ * 256-byte units (bits 12..29) and WAVES in the low 12 bits. gfx1103 has one shader engine, so WAVES is the
+ * total wave count (RADV divides by max_se on GFX11; max_se == 1 here). */
+nvmtl_pm4_status nvmtl_pm4_gfx11_tmpring(uint32_t bytes_per_wave, uint64_t scratch_size,
+                                         uint32_t *tmpring_out, uint32_t *waves_out)
+{
+    if (!tmpring_out) return NVMTL_PM4_ERR_ARG;
+    *tmpring_out = 0;
+    if (waves_out) *waves_out = 0;
+    if (bytes_per_wave == 0) return NVMTL_PM4_ERR_SCRATCH;
+    /* ACO always reports scratch_bytes_per_wave aligned to the 256-byte GFX11 granule (aco_ir.cpp:107,
+     * aco_assembler.cpp:1903-1905). An unaligned value cannot be encoded in WAVESIZE units. */
+    if (bytes_per_wave & (NVMTL_GFX11_SCRATCH_GRANULE - 1u)) return NVMTL_PM4_ERR_SCRATCH;
+    const uint32_t stride = bytes_per_wave | NVMTL_GFX11_SCRATCH_GRANULE;
+    const uint32_t wavesize_field = stride >> NVMTL_GFX11_SCRATCH_GRANULE_SHIFT;
+    if (wavesize_field == 0 || wavesize_field > NVMTL_TMPRING_WAVESIZE_MAX) return NVMTL_PM4_ERR_SCRATCH;
+    if (scratch_size == 0 || scratch_size < (uint64_t)stride) return NVMTL_PM4_ERR_SCRATCH;
+    const uint64_t waves = scratch_size / (uint64_t)stride;
+    if (waves == 0 || waves > (uint64_t)NVMTL_GFX11_SCRATCH_MAX_WAVES) return NVMTL_PM4_ERR_SCRATCH;
+
+    *tmpring_out = (((uint32_t)waves << NVMTL_TMPRING_WAVES_SHIFT) & NVMTL_TMPRING_WAVES_MASK) |
+                   ((wavesize_field << NVMTL_TMPRING_WAVESIZE_SHIFT) & NVMTL_TMPRING_WAVESIZE_MASK);
+    if (waves_out) *waves_out = (uint32_t)waves;
+    return NVMTL_PM4_OK;
+}
+
+/* Fail-closed scratch validation shared by the general and Stage 1C paths. When every scratch input is zero the
+ * dispatch is scratch-free and the emitted stream is unchanged. Any scratch input at all demands the complete,
+ * consistent set: RSRC2.SCRATCH_EN, an aligned non-zero base and a wave-encodable BO size. */
+static nvmtl_pm4_status scratch_validate_fields(uint32_t rsrc2, uint32_t bytes_per_wave, uint64_t scratch_va,
+                                                uint64_t scratch_size, uint32_t *tmpring_out)
+{
+    if (tmpring_out) *tmpring_out = 0;
+    const int rsrc_en = (rsrc2 & NVMTL_RSRC2_SCRATCH_EN) != 0;
+    const int any = rsrc_en || bytes_per_wave != 0 || scratch_va != 0 || scratch_size != 0;
+    if (!any) return NVMTL_PM4_OK;
+    if (!rsrc_en) return NVMTL_PM4_ERR_SCRATCH;
+    if (bytes_per_wave == 0) return NVMTL_PM4_ERR_SCRATCH;
+    if (scratch_va == 0) return NVMTL_PM4_ERR_SCRATCH;
+    if (scratch_va & (NVMTL_GFX11_SCRATCH_ALIGN - 1u)) return NVMTL_PM4_ERR_SCRATCH;
+    uint32_t tmpring = 0;
+    const nvmtl_pm4_status st = nvmtl_pm4_gfx11_tmpring(bytes_per_wave, scratch_size, &tmpring, NULL);
+    if (st != NVMTL_PM4_OK) return st;
+    if (tmpring_out) *tmpring_out = tmpring;
+    return NVMTL_PM4_OK;
+}
+
+static int shader_has_scratch(const nvmtl_native_compute_shader *s)
+{
+    return s->scratch_bytes_per_wave != 0 || s->scratch_va != 0 || s->scratch_size != 0 ||
+           (s->rsrc2 & NVMTL_RSRC2_SCRATCH_EN) != 0;
+}
+
+static int stage1c_has_scratch(const nvmtl_pm4_stage1c_dispatch *d)
+{
+    return d->scratch_bytes_per_wave != 0 || d->scratch_va != 0 || d->scratch_size != 0 ||
+           (d->rsrc2 & NVMTL_RSRC2_SCRATCH_EN) != 0;
 }
 
 /* ---- RSRC construction ------------------------------------------------------------------------------------------- */
@@ -72,6 +135,13 @@ nvmtl_pm4_status nvmtl_pm4_build_rsrc(const nvmtl_native_compute_shader *s,
     uint32_t r2 = (((s->user_sgpr_count << NVMTL_RSRC2_USER_SGPR_SHIFT) & NVMTL_RSRC2_USER_SGPR_MASK) |
                    NVMTL_RSRC2_TGID_X_EN | NVMTL_RSRC2_TGID_Y_EN | NVMTL_RSRC2_TGID_Z_EN |
                    ((lds_encoded << NVMTL_RSRC2_LDS_SIZE_SHIFT) & NVMTL_RSRC2_LDS_SIZE_MASK));
+    if (s->scratch_bytes_per_wave > 0)
+        r2 |= NVMTL_RSRC2_SCRATCH_EN;
+    /* Refuse an incomplete scratch description here as well, so build_rsrc never returns a word with SCRATCH_EN
+     * that the dispatch cannot actually support. */
+    const nvmtl_pm4_status scratch_st =
+        scratch_validate_fields(r2, s->scratch_bytes_per_wave, s->scratch_va, s->scratch_size, NULL);
+    if (scratch_st != NVMTL_PM4_OK) return scratch_st;
 
     /* RSRC3: SHARED_VGPR_CNT is 0 (no shared VGPRs in Stage 1) and INST_PREF_SIZE is left at 0, which is what a
      * Stage 1 shader declares. */
@@ -153,10 +223,13 @@ nvmtl_pm4_status nvmtl_pm4_validate(const nvmtl_native_compute_shader *s, const 
 
     /* If the producer supplied rsrc words, they must agree with the scalar fields. A contradiction is refused
      * rather than silently re-derived, because the producer's word is what the compiler saw. */
+    uint32_t r1, r2, r3;
+    nvmtl_pm4_status st = nvmtl_pm4_build_rsrc(s, &r1, &r2, &r3);
+    if (st != NVMTL_PM4_OK) return st;
+    const uint32_t eff_r2 = (s->rsrc1 || s->rsrc2 || s->rsrc3) ? s->rsrc2 : r2;
+    st = scratch_validate_fields(eff_r2, s->scratch_bytes_per_wave, s->scratch_va, s->scratch_size, NULL);
+    if (st != NVMTL_PM4_OK) return st;
     if (s->rsrc1 || s->rsrc2 || s->rsrc3) {
-        uint32_t r1, r2, r3;
-        nvmtl_pm4_status st = nvmtl_pm4_build_rsrc(s, &r1, &r2, &r3);
-        if (st != NVMTL_PM4_OK) return st;
         if (s->rsrc1 != r1 || s->rsrc2 != r2 || s->rsrc3 != r3) return NVMTL_PM4_ERR_RSRC;
     }
 
@@ -175,8 +248,9 @@ uint32_t nvmtl_pm4_dispatch_dwords(const nvmtl_native_compute_shader *s, const n
     if (d->acquire_before) n += 1 + 7;
 
     /* The state: PGM_LO, PGM_HI, RSRC1, RSRC2, RSRC3, RESOURCE_LIMITS, NUM_THREAD_X/Y/Z, TMPRING_SIZE -- ten
-     * registers, each a 3-dword SET_SH_REG. */
+     * registers, each a 3-dword SET_SH_REG. Scratch adds one n=3 packet for SCRATCH_BASE_LO/HI. */
     n += 10 * 3;
+    if (shader_has_scratch(s)) n += 4u;
 
     /* USER_DATA_0..n-1, one SET_SH_REG each. */
     n += d->n_user_data * 3;
@@ -236,7 +310,18 @@ nvmtl_pm4_status nvmtl_pm4_emit_dispatch(nvmtl_pm4_cmd *c,
     emit_set_sh_reg(c, NVMTL_SH_COMPUTE_NUM_THREAD_X, s->tg_size[0]);
     emit_set_sh_reg(c, NVMTL_SH_COMPUTE_NUM_THREAD_Y, s->tg_size[1]);
     emit_set_sh_reg(c, NVMTL_SH_COMPUTE_NUM_THREAD_Z, s->tg_size[2]);
-    emit_set_sh_reg(c, NVMTL_SH_COMPUTE_TMPRING_SIZE, 0u);   /* no scratch in Stage 1 */
+    uint32_t scratch_tmpring = 0;
+    if (shader_has_scratch(s)) {
+        st = scratch_validate_fields(r2, s->scratch_bytes_per_wave, s->scratch_va, s->scratch_size,
+                                     &scratch_tmpring);
+        if (st != NVMTL_PM4_OK) return st;
+        /* COMPUTE_DISPATCH_SCRATCH_BASE_LO/HI as one n=3 packet: reg index, va >> 8, va >> 40. */
+        emit(c, NVMTL_PKT3_HEADER(NVMTL_PKT3_OP_SET_SH_REG, 3) | NVMTL_PKT3_SHADER_TYPE_BIT);
+        emit(c, NVMTL_SH_COMPUTE_DISPATCH_SCRATCH_BASE_LO);
+        emit(c, (uint32_t)(s->scratch_va >> 8));
+        emit(c, (uint32_t)(s->scratch_va >> 40));
+    }
+    emit_set_sh_reg(c, NVMTL_SH_COMPUTE_TMPRING_SIZE, scratch_tmpring);
 
     /* 3. USER_DATA: descriptors, BDA and push constants, verbatim from the caller. */
     for (uint32_t i = 0; i < d->n_user_data; i++)
@@ -674,6 +759,12 @@ nvmtl_pm4_status nvmtl_pm4_stage1c_validate(const nvmtl_pm4_stage1c_dispatch *d)
      * between the two artefacts the extractor produced, not a re-derivation. */
     if ((d->rsrc1 & NVMTL_RSRC1_WGP_MODE) && d->wave_size != 32) return NVMTL_PM4_ERR_WAVE_SIZE;
 
+    /* Scratch is all-or-nothing: a scratch-free dispatch stays byte-identical, and any scratch input at all must
+     * name a valid base, size and RSRC2.SCRATCH_EN. */
+    const nvmtl_pm4_status scratch_st =
+        scratch_validate_fields(d->rsrc2, d->scratch_bytes_per_wave, d->scratch_va, d->scratch_size, NULL);
+    if (scratch_st != NVMTL_PM4_OK) return scratch_st;
+
     return NVMTL_PM4_OK;
 }
 
@@ -791,6 +882,7 @@ uint32_t nvmtl_pm4_stage1c_dwords(const nvmtl_pm4_stage1c_dispatch *d)
          + 3u * 3u                  /* RSRC1, RSRC2, RSRC3 */
          + 3u                       /* RESOURCE_LIMITS */
          + 3u * 3u                  /* NUM_THREAD_X/Y/Z */
+         + (stage1c_has_scratch(d) ? 7u : 0u) /* scratch base n=3 packet (4) + TMPRING_SIZE (3) */
          + 3u * d->n_user_data
          + 5u                       /* DISPATCH_DIRECT */
          + 2u;                      /* proven 0xffff1000 tail */
@@ -841,9 +933,11 @@ nvmtl_pm4_status nvmtl_pm4_emit_compute_dispatch_bda(nvmtl_pm4_cmd *c, const nvm
  * Returns the number of dwords the dispatch will write; on any refusal writes nothing and returns 0. */
 static uint32_t batch_dispatch_body(nvmtl_pm4_cmd *c, const nvmtl_pm4_stage1c_dispatch *d, int skip_state)
 {
+    const int scratch_en = stage1c_has_scratch(d);
     /* Count first, so an overflow is refused before a dword is written. */
     uint32_t need = 0;
     if (!skip_state) need += 4u + 3u * 3u + 3u + 3u * 3u;   /* PGM_LO/HI, RSRC1/2/3, LIMITS, NUM_THREAD */
+    if (!skip_state && scratch_en) need += 7u;              /* scratch base n=3 packet + TMPRING_SIZE */
     need += 3u * d->n_user_data;                            /* USER_DATA_0..n-1 */
     need += 5u;                                             /* DISPATCH_DIRECT */
     if (c->count_dwords + need > c->capacity_dwords) return 0;
@@ -866,6 +960,22 @@ static uint32_t batch_dispatch_body(nvmtl_pm4_cmd *c, const nvmtl_pm4_stage1c_di
         emit_set_sh_reg(c, NVMTL_SH_COMPUTE_NUM_THREAD_X, d->tg_size[0]);
         emit_set_sh_reg(c, NVMTL_SH_COMPUTE_NUM_THREAD_Y, d->tg_size[1]);
         emit_set_sh_reg(c, NVMTL_SH_COMPUTE_NUM_THREAD_Z, d->tg_size[2]);
+
+        if (scratch_en) {
+            uint32_t tmpring = 0;
+            if (scratch_validate_fields(d->rsrc2, d->scratch_bytes_per_wave, d->scratch_va,
+                                        d->scratch_size, &tmpring) != NVMTL_PM4_OK) {
+                c->count_dwords = saved;
+                c->overflow = 0;
+                return 0;
+            }
+            /* COMPUTE_DISPATCH_SCRATCH_BASE_LO/HI (va >> 8, va >> 40), then TMPRING_SIZE. */
+            emit(c, NVMTL_PKT3_HEADER(NVMTL_PKT3_OP_SET_SH_REG, 3) | NVMTL_PKT3_SHADER_TYPE_BIT);
+            emit(c, NVMTL_SH_COMPUTE_DISPATCH_SCRATCH_BASE_LO);
+            emit(c, (uint32_t)(d->scratch_va >> 8));
+            emit(c, (uint32_t)(d->scratch_va >> 40));
+            emit_set_sh_reg(c, NVMTL_SH_COMPUTE_TMPRING_SIZE, tmpring);
+        }
     }
 
     /* USER_DATA_0..n-1: the BDA push constants, verbatim, every dispatch. */
@@ -927,7 +1037,9 @@ static int batch_same_pipeline(const nvmtl_pm4_batch *b, const nvmtl_pm4_stage1c
     return b->prev_isa_gpu_va == d->isa_gpu_va &&
            b->prev_rsrc1 == d->rsrc1 && b->prev_rsrc2 == d->rsrc2 && b->prev_rsrc3 == d->rsrc3 &&
            b->prev_resource_limits == d->resource_limits &&
-           b->prev_tg[0] == d->tg_size[0] && b->prev_tg[1] == d->tg_size[1] && b->prev_tg[2] == d->tg_size[2];
+           b->prev_tg[0] == d->tg_size[0] && b->prev_tg[1] == d->tg_size[1] && b->prev_tg[2] == d->tg_size[2] &&
+           b->prev_scratch_bytes_per_wave == d->scratch_bytes_per_wave &&
+           b->prev_scratch_va == d->scratch_va && b->prev_scratch_size == d->scratch_size;
 }
 
 static void batch_remember(nvmtl_pm4_batch *b, const nvmtl_pm4_stage1c_dispatch *d)
@@ -941,6 +1053,9 @@ static void batch_remember(nvmtl_pm4_batch *b, const nvmtl_pm4_stage1c_dispatch 
     b->prev_tg[0] = d->tg_size[0];
     b->prev_tg[1] = d->tg_size[1];
     b->prev_tg[2] = d->tg_size[2];
+    b->prev_scratch_bytes_per_wave = d->scratch_bytes_per_wave;
+    b->prev_scratch_va = d->scratch_va;
+    b->prev_scratch_size = d->scratch_size;
 }
 
 uint32_t nvmtl_pm4_batch_dispatch_dwords(const nvmtl_pm4_bda_dispatch *d, int need_barrier, int skip_state)
@@ -949,6 +1064,7 @@ uint32_t nvmtl_pm4_batch_dispatch_dwords(const nvmtl_pm4_bda_dispatch *d, int ne
     uint32_t n = 0;
     if (need_barrier) n += NVMTL_EVENT_WRITE_DWORDS + NVMTL_ACQUIRE_MEM_DWORDS;
     if (!skip_state) n += 4u + 3u * 3u + 3u + 3u * 3u;
+    if (!skip_state && stage1c_has_scratch(&d->d)) n += 7u;
     n += 3u * d->d.n_user_data;
     n += 5u;
     return n;
@@ -1087,6 +1203,13 @@ nvmtl_pm4_status nvmtl_pm4_validate_ib(const uint32_t *ib, size_t dwords, size_t
     size_t i = 0;
     int saw_dispatch = 0;
 
+    /* Scratch state decoded from the SET_SH_REG writes seen so far. A dispatch with RSRC2.SCRATCH_EN must have
+     * been preceded by a non-zero COMPUTE_DISPATCH_SCRATCH_BASE_LO/HI pair and a TMPRING_SIZE with non-zero
+     * WAVES and WAVESIZE. A dispatch without SCRATCH_EN must not carry a non-zero scratch base or TMPRING_SIZE.
+     * State persists across dispatches so a same_pipeline batch (which skips the state writes) still walks. */
+    uint32_t rsrc2 = 0, scratch_lo = 0, scratch_hi = 0, tmpring = 0;
+    int have_rsrc2 = 0, have_scratch_lo = 0, have_scratch_hi = 0, have_tmpring = 0;
+
     while (i < dwords) {
         const uint32_t h = ib[i];
         const uint32_t type = (h >> 30) & 3u;
@@ -1115,11 +1238,35 @@ nvmtl_pm4_status nvmtl_pm4_validate_ib(const uint32_t *ib, size_t dwords, size_t
         if (i + 1u + payload > dwords) { if (bad_at) *bad_at = i; return NVMTL_PM4_ERR_STATE; }
 
         switch (op) {
-        case NVMTL_PKT3_OP_DISPATCH_DIRECT:
+        case NVMTL_PKT3_OP_DISPATCH_DIRECT: {
             /* Header + dim_x, dim_y, dim_z, initiator = 5 dwords. */
             if (payload != 4u) { if (bad_at) *bad_at = i; return NVMTL_PM4_ERR_STATE; }
+            const int scratch_en = (rsrc2 & NVMTL_RSRC2_SCRATCH_EN) != 0;
+            if (scratch_en) {
+                if (!have_rsrc2 || !have_scratch_lo || !have_scratch_hi || !have_tmpring) {
+                    if (bad_at) *bad_at = i;
+                    return NVMTL_PM4_ERR_STATE;
+                }
+                if ((((uint64_t)scratch_hi << 32) | (uint64_t)scratch_lo) == 0) {
+                    if (bad_at) *bad_at = i;
+                    return NVMTL_PM4_ERR_STATE;
+                }
+                const uint32_t waves = (tmpring & NVMTL_TMPRING_WAVES_MASK) >> NVMTL_TMPRING_WAVES_SHIFT;
+                const uint32_t wavesize = (tmpring & NVMTL_TMPRING_WAVESIZE_MASK) >> NVMTL_TMPRING_WAVESIZE_SHIFT;
+                if (waves == 0 || wavesize == 0) {
+                    if (bad_at) *bad_at = i;
+                    return NVMTL_PM4_ERR_STATE;
+                }
+            } else {
+                if ((have_scratch_lo && scratch_lo != 0) || (have_scratch_hi && scratch_hi != 0) ||
+                    (have_tmpring && tmpring != 0)) {
+                    if (bad_at) *bad_at = i;
+                    return NVMTL_PM4_ERR_STATE;
+                }
+            }
             saw_dispatch = 1;
             break;
+        }
 
         case NVMTL_PKT3_OP_EVENT_WRITE: {
             /* Header + one payload dword. The ONLY event this encoder ever emits is CS_PARTIAL_FLUSH, so the gate
@@ -1136,11 +1283,27 @@ nvmtl_pm4_status nvmtl_pm4_validate_ib(const uint32_t *ib, size_t dwords, size_t
             break;
 
         case NVMTL_PKT3_OP_SET_SH_REG:
+            /* SET_SH_REG (0x76): register index then 0..N consecutive values. Track the registers that carry
+             * the scratch contract so the gate can refuse SCRATCH_EN with no usable base/ring. */
+            if (payload < 1u) { if (bad_at) *bad_at = i; return NVMTL_PM4_ERR_STATE; }
+            {
+                const uint32_t reg = ib[i + 1u];
+                for (size_t v = 0; v + 2u < 1u + payload; v++) {
+                    const uint32_t r = reg + (uint32_t)v;
+                    const uint32_t val = ib[i + 2u + v];
+                    if (r == NVMTL_SH_COMPUTE_PGM_RSRC2) { rsrc2 = val; have_rsrc2 = 1; }
+                    else if (r == NVMTL_SH_COMPUTE_DISPATCH_SCRATCH_BASE_LO) { scratch_lo = val; have_scratch_lo = 1; }
+                    else if (r == NVMTL_SH_COMPUTE_DISPATCH_SCRATCH_BASE_HI) { scratch_hi = val; have_scratch_hi = 1; }
+                    else if (r == NVMTL_SH_COMPUTE_TMPRING_SIZE) { tmpring = val; have_tmpring = 1; }
+                }
+            }
+            break;
+
         case NVMTL_PKT3_OP_SET_UCONFIG_REG:
         case NVMTL_PKT3_OP_SET_SH_REG_INDEX:
-            /* The three register-write packet forms the proven preamble uses (SET_SH_REG 0x76, SET_UCONFIG_REG
-             * 0x79, SET_SH_REG_INDEX 0x9B). Each carries its register index in the first payload dword and 0..N
-             * values after it, so a payload of at least one dword is the only shape requirement. */
+            /* The other register-write packet forms the proven preamble uses (SET_UCONFIG_REG 0x79,
+             * SET_SH_REG_INDEX 0x9B). Each carries its register index in the first payload dword and 0..N values
+             * after it, so a payload of at least one dword is the only shape requirement. */
             if (payload < 1u) { if (bad_at) *bad_at = i; return NVMTL_PM4_ERR_STATE; }
             break;
 
