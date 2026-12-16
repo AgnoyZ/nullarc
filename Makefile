@@ -414,6 +414,40 @@ check-stage3-air-nir-poc:
 	python3 -B tests/test_stage3_air_nir_poc.py
 	@echo "check-stage3-air-nir-poc: OK (harness shape + SPIR-V resource-signature agreement, no Mesa needed)"
 
+# Stage 3 Phase 1: the AIR -> NIR -> ACO front end, the narrow C ABI, and the three real AIR kernels. Same two
+# halves as Phase 0:
+#
+#   check-stage3-air-nir-phase1  ALWAYS runs. It asserts the fixtures still carry the AIR metadata the front end
+#                                reads, that the narrow ABI keeps the §7.5 shape, that the zero-diagnostics gate
+#                                and condition 1 are still implemented, and that no source file names a device or a
+#                                live system path. No Mesa, no compiler libraries, no link.
+#
+#   stage3-air-nir-phase1        Runs only when MESA_DIR and MESA_BUILD are set. It builds and runs the real
+#                                harness for all three kernels at both workgroup shapes, then the G4 timing runs.
+#
+# Neither half opens a device, a Vulkan instance, a BO or a queue, and neither touches the live bundle, the trust
+# list, the AuxKC, EFI or NVRAM. See docs/STAGE3-AIR-NIR-PHASE1.md.
+STAGE3_P1_BIN = $(STAGE3_POC_DIR)/air_nir_phase1
+
+.PHONY: check-stage3-air-nir-phase1
+check-stage3-air-nir-phase1:
+	python3 -B tests/test_stage3_phase1.py
+	@echo "check-stage3-air-nir-phase1: OK (fixtures + ABI shape + gate presence, no Mesa needed)"
+
+.PHONY: stage3-air-nir-phase1
+stage3-air-nir-phase1:
+	@if [ -z "$(MESA_DIR)" ] || [ -z "$(MESA_BUILD)" ]; then \
+	    echo "stage3-air-nir-phase1: set MESA_DIR and MESA_BUILD (see docs/STAGE3-AIR-NIR-POC.md §2); skipping."; \
+	    exit 0; \
+	fi
+	MESA_DIR=$(MESA_DIR) MESA_BUILD=$(MESA_BUILD) sh $(STAGE3_POC_DIR)/build.sh
+	$(STAGE3_P1_BIN) --all
+	$(STAGE3_P1_BIN) --fixture=tests/fixtures/stage3_air/vecadd.ll --tg=64,1,1 --repeat=50 --quiet
+	$(STAGE3_P1_BIN) --fixture=tests/fixtures/stage3_air/simdgroup_reduce.ll --tg=64,1,1 --repeat=50 --quiet
+	$(STAGE3_P1_BIN) --fixture=tests/fixtures/stage3_air/simdgroup_reduce.ll --tg=48,1,1 --repeat=50 --quiet
+	$(STAGE3_P1_BIN) --fixture=tests/fixtures/stage3_air/ptr_phi_store.ll --tg=64,1,1 --repeat=50 --quiet
+	@echo "stage3-air-nir-phase1: OK (G1/G2 for 4 shapes + G4 medians)"
+
 .PHONY: stage3-air-nir-poc
 stage3-air-nir-poc:
 	@if [ -z "$(MESA_DIR)" ] || [ -z "$(MESA_BUILD)" ]; then \
@@ -722,6 +756,7 @@ test: $(TESTS) build/phx_surface_accept
 	python3 -B tests/test_nmplugin_nmxvt_registration.py
 	python3 -B tests/test_nmplugin_wave_size.py
 	python3 -B tests/test_stage3_air_nir_poc.py
+	python3 -B tests/test_stage3_phase1.py
 	python3 -B tests/test_nmplugin_cswave32_mock.py
 	python3 -B tests/test_build34_wait_deadline.py
 	python3 -B tests/test_build34_ring_backpressure.py

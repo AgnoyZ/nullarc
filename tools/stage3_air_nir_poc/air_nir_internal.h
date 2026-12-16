@@ -1,0 +1,107 @@
+/*
+ * air_nir_internal.h - the private seam between the AIR text front end and the NIR -> ACO compiler.
+ *
+ * Not installed and not part of the ABI: air_nir_abi.h is the boundary the backend sees. This header exists so the
+ * front end (air_nir_frontend.c) can hand a built module to the lowering chain (air_nir_compiler.c) without either
+ * file including the other's private types. It is the only header in this directory that names Mesa types.
+ *
+ * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+ */
+#ifndef AIR_NIR_INTERNAL_H
+#define AIR_NIR_INTERNAL_H
+
+#include <stddef.h>
+#include <stdbool.h>
+
+#include "nir.h"
+#include "ac_shader_args.h"
+
+#include "air_nir_abi.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define AIR_NIR_MAX_ARGS 32
+
+/* How one !air.kernel argument reaches the shader. The values are the AIR metadata's own vocabulary, so a
+ * diagnostic can name what it saw. */
+typedef enum {
+   AIR_ARG_BUFFER = 0,        /* air.buffer, address_space 1 or 2: a 64-bit buffer device address */
+   AIR_ARG_SCALAR,            /* a by-value scalar with no AIR key: one USER_DATA word */
+   AIR_ARG_THREADGROUP,       /* air.buffer, address_space 3: a 32-bit LDS base */
+   AIR_ARG_THREAD_POS,        /* air.thread_position_in_threadgroup */
+   AIR_ARG_THREADS_PER_TG,    /* air.threads_per_threadgroup */
+   AIR_ARG_TG_POS,            /* air.threadgroup_position_in_grid */
+   AIR_ARG_THREAD_POS_GRID,   /* air.thread_position_in_grid */
+   AIR_ARG_UNSUPPORTED,       /* a recognised AIR argument kind this front end does not implement */
+} air_arg_kind;
+
+typedef struct {
+   unsigned index;
+   air_arg_kind kind;
+   unsigned address_space;
+   unsigned arg_type_size;
+   char type_name[64];
+   char arg_name[64];
+} air_arg_meta;
+
+struct air_nir_shader {
+   nir_shader *nir;
+   struct ac_shader_args args;
+
+   unsigned workgroup_size[3];
+   unsigned num_user_sgprs;
+
+   /* The USER_DATA layout, in metadata order: each buffer argument is one 2-word AC_ARG, each scalar argument
+    * one 1-word AC_ARG, then the system values. The handles live here rather than being recomputed so the
+    * front end and the report cannot disagree about which word is which. */
+   struct ac_arg buffer_arg[3];
+   struct ac_arg scalar_arg[8];
+   unsigned num_buffers;
+   unsigned num_scalars;
+   bool has_wg_id;
+   bool has_tg_size;
+   unsigned shared_size;
+   unsigned scratch_size;
+
+   air_arg_meta arg_meta[AIR_NIR_MAX_ARGS];
+   unsigned num_arg_meta;
+
+   char entry_name[128];
+
+   /* The pipeline mutates NIR in place, so it may only run once per module. air_nir_validate() runs it to prove
+    * G1; air_nir_to_isa() then compiles the same already-lowered NIR. Re-running would re-lower lowered NIR and
+    * re-tag SSA sources (nir_validate's SRC_TAG_SEEN). */
+   bool lowered;
+};
+
+struct radeon_info;
+
+/* The synthetic gfx1103 device the front end and the compiler share, so the nir_shader_compiler_options the
+ * front end builds with are the ones the compiler assumes. Never opens a device. */
+const struct radeon_info *air_nir_gpu_info(void);
+
+/* Format a single-line diagnostic. Always null-terminates when err_len > 0. */
+void air_nir_err(char *err, size_t err_len, const char *fmt, ...)
+#if defined(__GNUC__) || defined(__clang__)
+   __attribute__((format(printf, 3, 4)))
+#endif
+   ;
+
+/* The lowering chain, shared by air_nir_to_isa() and air_nir_validate() so the validated pipeline and the
+ * compiled pipeline cannot drift apart. Runs every pass in order and calls `validate` after each one when it is
+ * non-NULL; returns AIR_NIR_OK, or the first failure with the stage name in `err`.
+ *
+ * `upto` stops after that many passes (a count, not an index) so a caller can measure a prefix. `omit` is a
+ * bitmask over the pass indices, so a caller can measure which passes are load-bearing.
+ */
+int air_nir_lower(air_nir_shader *sh, unsigned upto, unsigned omit,
+                  void (*validate)(nir_shader *, const char *, void *), void *validate_data,
+                  char *err, size_t err_len);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* AIR_NIR_INTERNAL_H */
