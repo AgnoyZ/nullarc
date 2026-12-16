@@ -65,7 +65,7 @@ typedef enum {
    TY_PTR,
    TY_VEC,
    TY_LABEL,
-   /* A named aggregate (`%struct.MPSMatrixMulParameters.14 = type { i32, i32, float }`). AIR's constant-buffer
+   /* A named aggregate (`%struct.ExampleKernelParams = type { i32, i32, float }`). AIR's constant-buffer
     * parameters are named structs essentially always, so a front end that refuses the type cannot get past the
     * first load in a real kernel. The layout is what `air.struct_type_info` describes and what the body's
     * `getelementptr ..., i32 <field>` indexes; only the offset and size are needed, so the fields are kept as a
@@ -226,7 +226,7 @@ read_name(const char **pp, char *out, size_t out_len)
       if (n + 1 < out_len)
          out[n++] = **pp;
       (*pp)++;
-      /* A quoted name: %"struct.Espresso::copy_params_packed_and_aligned_t.156". LLVM quotes any name that
+      /* A quoted name: %"struct.ns::packed_params.0". LLVM quotes any name that
        * contains a character its bare grammar excludes, and C++ namespaced structs are full of them, so this is
        * the common spelling for a parameter block type rather than an edge case. The quotes are stripped and the
        * sigil kept, so the registered name and the reference agree. */

@@ -178,30 +178,51 @@ class GlslTwinTests(unittest.TestCase):
 class PrivacyTests(unittest.TestCase):
     """No Apple IR, no Apple framework name, no raw cache file may enter the repository."""
 
+    # Concrete identifiers that were once pasted into this work and must never come back. They are matched against
+    # the RAW text -- comments and prose included -- because the earlier version of this test stripped comments
+    # before searching, and that is precisely how a real kernel name and a real Metal struct type name survived
+    # into the report and two source comments. An explanatory comment can describe the *shape* of an Apple
+    # identifier without quoting one; if a comment needs a literal to make its point, that literal is a leak.
     APPLE_MARKERS = [
-        "_ZN5metal",             # a mangled Apple C++ symbol
-        "MPSNDArrayKernelParameters",
-        "Espresso::",
-        "air64_v28-apple-macosx",   # only allowed inside the synthetic fixtures' triple
+        "_ZN5metal",                       # a mangled Apple C++ symbol
+        "MPSNDArrayKernelParameters",      # a real Metal parameter-struct type name
+        "Espresso::",                      # a real Apple framework namespace
+        "external_scene_constants_encoder", # a real cached kernel name
+        "copy_params_packed_and_aligned",  # a real cached parameter-struct type name
     ]
 
     def test_no_source_or_doc_carries_apple_ir(self):
-        paths = [SCAN_C, SPV_BENCH_C, FRONTEND_C, COMPILER_C]
-        docs = ROOT / "docs/STAGE3-AIR-NIR-PHASE2.md"
-        if docs.is_file():
-            paths.append(docs)
+        paths = [SCAN_C, SPV_BENCH_C, FRONTEND_C, COMPILER_C,
+                 ROOT / "docs/STAGE3-AIR-NIR-PHASE2.md"]
         for path in paths:
+            if not path.is_file():
+                continue
             text = read(path)
-            # A comment may name the *shape* of an Apple identifier while explaining the privacy rule; what may
-            # never appear is the identifier in code, in a fixture, or as quoted IR in the report.
-            code = strip_c_comments(text) if path.suffix in (".c", ".h") else text
-            if path.suffix == ".md":
-                # The report may describe the pattern; it may not paste a real symbol. A real one is longer than
-                # the illustrative fragment and carries the mangled template arguments.
-                code = re.sub(r"`@_ZN[^`]*`", "", code)
-                code = re.sub(r"`%struct\.[A-Za-z_]+`", "", code)
             for marker in self.APPLE_MARKERS:
-                self.assertNotIn(marker, code, "%s carries %s" % (path.name, marker))
+                self.assertNotIn(marker, text, "%s carries %s" % (path.name, marker))
+
+    def test_no_file_quotes_a_mangled_symbol_or_a_named_aggregate(self):
+        # A structural backstop for identifiers not on the list above. Two shapes are refused outright:
+        #
+        #   * a mangled Itanium C++ symbol long enough to carry template arguments;
+        #   * a named aggregate that looks like a real C++ type rather than a placeholder: a CamelCase name, a
+        #     namespace separator, or a dotted disambiguating suffix. The source comments legitimately use
+        #     `%struct.foo` / `%struct.p` / `%struct.ExampleKernelParams` to explain the grammar, and none of
+        #     those match.
+        paths = [SCAN_C, SPV_BENCH_C, FRONTEND_C, COMPILER_C,
+                 ROOT / "docs/STAGE3-AIR-NIR-PHASE2.md"]
+        for path in paths:
+            if not path.is_file():
+                continue
+            text = read(path)
+            self.assertIsNone(re.search(r"@_Z[A-Za-z0-9_]{12,}", text),
+                              "%s quotes a mangled C++ symbol" % path.name)
+            for m in re.finditer(r'%"?struct\.([A-Za-z_][A-Za-z0-9_]*)', text):
+                name = m.group(1)
+                looks_real = (name[0].isupper() and name != "ExampleKernelParams") or "::" in m.group(0) \
+                    or re.search(r"\.[0-9]+$", m.group(0))
+                self.assertFalse(looks_real, "%s quotes a real-looking named aggregate: %s"
+                                 % (path.name, m.group(0)))
 
     def test_the_scan_reads_the_cache_read_only(self):
         code = strip_c_comments(read(SCAN_C))
