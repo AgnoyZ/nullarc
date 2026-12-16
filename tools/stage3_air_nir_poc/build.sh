@@ -123,3 +123,24 @@ $CC -std=c11 -O1 -g -Wall -Wextra -Werror \
     "$here/air_nir_poc.c" -o "$here/air_nir_poc" $LIBS
 
 echo "build.sh: built $here/air_nir_poc"
+
+# Stage 3 Phase 1: the AIR -> NIR -> ACO front end, its compiler half, and the fixture harness. Same Mesa
+# libraries, same link boundary, same -Werror discipline. The two new translation units are compiled with the
+# same suppressions because they include Mesa's NIR headers from outside Mesa's own build.
+# shellcheck disable=SC2086
+$CC -std=c11 -O1 -g -Wall -Wextra -Werror \
+    -Wno-unused-parameter -Wno-missing-field-initializers -Wno-unused-variable \
+    -Wno-unused-but-set-variable -Wno-sign-compare \
+    $INCLUDES $DEFINES \
+    "$here/air_nir_frontend.c" "$here/air_nir_compiler.c" "$here/air_nir_phase1.c" \
+    -o "$here/air_nir_phase1" $LIBS
+
+echo "build.sh: built $here/air_nir_phase1"
+
+# The SPIR-V baseline for G3/G4 is NOT built here, and the reason is recorded in
+# docs/STAGE3-AIR-NIR-PHASE1.md §G3: a SPIR-V -> NIR -> ACO path that is comparable to the AIR path needs RADV's
+# own front-end lowering (nir_lower_vars_to_ssa, radv_nir_lower_descriptors, the push-constant and descriptor
+# lowering), which is the Vulkan layer Phase 0 §6 deliberately kept out of this boundary. Reproducing it would
+# make the comparison a measurement of a second, unreviewed driver rather than of the two IR paths.
+# G3 therefore compares against the *checked-in* SPIR-V extraction (src/nmplugin/nvmtl_gfx1103_*.h), which is the
+# same compiler's output for the same kernels, read back from vkGetPipelineCacheData.
