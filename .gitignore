@@ -13,6 +13,8 @@ tools/rtprobe/rayquery.spv
 # outside the repository and is never committed
 tools/stage3_air_nir_poc/air_nir_poc
 tools/stage3_air_nir_poc/air_nir_phase1
+tools/stage3_air_nir_poc/air_nir_scan
+tools/stage3_air_nir_poc/air_nir_spv_bench
 dist/
 release/
 *.o

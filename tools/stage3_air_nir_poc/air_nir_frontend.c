@@ -65,7 +65,15 @@ typedef enum {
    TY_PTR,
    TY_VEC,
    TY_LABEL,
+   /* A named aggregate (`%struct.MPSMatrixMulParameters.14 = type { i32, i32, float }`). AIR's constant-buffer
+    * parameters are named structs essentially always, so a front end that refuses the type cannot get past the
+    * first load in a real kernel. The layout is what `air.struct_type_info` describes and what the body's
+    * `getelementptr ..., i32 <field>` indexes; only the offset and size are needed, so the fields are kept as a
+    * flat list with their byte offsets rather than as a nested type tree. */
+   TY_STRUCT,
 } air_type_kind;
+
+#define AIR_STRUCT_MAX_FIELDS 24
 
 typedef struct air_type {
    air_type_kind kind;
@@ -73,6 +81,14 @@ typedef struct air_type {
    unsigned as;
    unsigned count;
    struct air_type *elem;
+   /* TY_STRUCT: field count, each field's byte offset and type, and the aggregate's size and alignment. The
+    * field type is kept so a chained index (`getelementptr %s, ptr %p, i64 0, i32 3, i64 %i`, a struct of
+    * arrays) descends with the right stride instead of being refused. */
+   unsigned num_fields;
+   unsigned field_off[AIR_STRUCT_MAX_FIELDS];
+   struct air_type *field_ty[AIR_STRUCT_MAX_FIELDS];
+   unsigned struct_size;
+   unsigned struct_align;
 } air_type;
 
 static const air_type TY_VOID_V = {TY_VOID, 0, 0, 0, NULL};
@@ -127,6 +143,14 @@ typedef struct {
    /* Declared AIR intrinsics, so an undeclared one is caught rather than silently mis-lowered. */
    char decls[MAX_DECLS][128];
    unsigned num_decls;
+
+   /* Named aggregate types, registered before the body is parsed so `%struct.foo` resolves wherever it appears.
+    * Only the layout is kept: a struct is an addressable blob here, never a NIR aggregate value. */
+   struct {
+      char name[128];
+      air_type type;
+   } structs[MAX_DECLS];
+   unsigned num_structs;
 
    char *err;
    size_t err_len;
@@ -202,6 +226,22 @@ read_name(const char **pp, char *out, size_t out_len)
       if (n + 1 < out_len)
          out[n++] = **pp;
       (*pp)++;
+      /* A quoted name: %"struct.Espresso::copy_params_packed_and_aligned_t.156". LLVM quotes any name that
+       * contains a character its bare grammar excludes, and C++ namespaced structs are full of them, so this is
+       * the common spelling for a parameter block type rather than an edge case. The quotes are stripped and the
+       * sigil kept, so the registered name and the reference agree. */
+      if (**pp == '"') {
+         (*pp)++;
+         while (**pp && **pp != '"') {
+            if (n + 1 < out_len)
+               out[n++] = **pp;
+            (*pp)++;
+         }
+         if (**pp == '"')
+            (*pp)++;
+         out[n] = 0;
+         return;
+      }
    }
    while (**pp && (isalnum((unsigned char)**pp) || **pp == '_' || **pp == '.' || **pp == '$' ||
                    **pp == '-' || **pp == '\\')) {
@@ -289,8 +329,17 @@ parse_type(air_parser *p, const char **pp, air_type *out)
    if (strcmp(tok, "float") == 0) { *out = (air_type){TY_FLOAT, 32, 0, 0, NULL}; return true; }
    if (strcmp(tok, "double") == 0)
       return fail(p, "double is not supported: Apple NN kernels are f16/f32 only");
-   if (tok[0] == '%')
-      return fail(p, "named struct type %s is not supported by this front end", tok);
+   if (tok[0] == '%') {
+      /* A registered named aggregate. Anything unregistered is still a hard error: a type the module never
+       * defined is a parse bug, not a layout to guess at. */
+      for (unsigned i = 0; i < p->num_structs; i++) {
+         if (strcmp(p->structs[i].name, tok) == 0) {
+            *out = p->structs[i].type;
+            return true;
+         }
+      }
+      return fail(p, "named type %s is not defined in this module", tok);
+   }
    return fail(p, "unrecognised type '%s'", tok);
 }
 
@@ -314,6 +363,10 @@ ty_size_align(const air_type *t, unsigned *size, unsigned *align)
       *align = (ea * t->count > 16) ? 16 : ea * t->count;
       return;
    }
+   case TY_STRUCT:
+      *size = t->struct_size ? t->struct_size : 4;
+      *align = t->struct_align ? t->struct_align : 4;
+      return;
    default:
       *size = 4; *align = 4; return;
    }
@@ -603,11 +656,22 @@ at_type(const char *s)
       return true;
    if (s[0] == 'i' && isdigit((unsigned char)s[1]))
       return true;
+   /* A named aggregate type, bare or quoted: `%struct.foo` and `%"struct.foo::bar"`. This matters where a type
+    * token is optional (a cast's source type, an alloca's allocated type), because without it the token is left
+    * for the operand parser and reported as an unrecognised type. */
+   if (s[0] == '%')
+      return true;
    return false;
 }
 
-/* Find the metadata entry whose air.arg_name is `name` (the kernel definition's parameter name and the
- * metadata's air.arg_name are the same string in AIR). */
+/* Find the metadata entry whose air.arg_name is `name`.
+ *
+ * Two spellings reach this function and both are real AIR. Apple's compiler usually writes the parameter name it
+ * also puts in air.arg_name (`%a`, `%count`), but for a kernel whose parameters it left unnamed the definition
+ * carries the positional SSA name (`%0`, `%1`, ...) while the metadata still has a descriptive air.arg_name. LLVM
+ * numbers entry-block parameters from 0 in declaration order, and !air.kernel's descriptor list is in the same
+ * order, so `%N` resolves to the N-th metadata entry. That is a name-to-position rule, not a guess: it is exactly
+ * the correspondence the metadata's own `i32 <index>` field states. */
 static const air_arg_meta *
 arg_by_name(air_nir_shader *sh, const char *name)
 {
@@ -615,6 +679,13 @@ arg_by_name(air_nir_shader *sh, const char *name)
    for (unsigned i = 0; i < sh->num_arg_meta; i++)
       if (strcmp(sh->arg_meta[i].arg_name, nm) == 0)
          return &sh->arg_meta[i];
+
+   /* A positional parameter name: all digits, and inside the declared argument count. */
+   if (nm[0] && strspn(nm, "0123456789") == strlen(nm)) {
+      unsigned long idx = strtoul(nm, NULL, 10);
+      if (idx < sh->num_arg_meta)
+         return &sh->arg_meta[idx];
+   }
    return NULL;
 }
 
@@ -639,6 +710,39 @@ scalar_slot_of(air_nir_shader *sh, unsigned idx)
    return slot;
 }
 
+/* How many components the AIR metadata says an argument has: "uint" is 1, "uint2" is 2, "uint3" is 3,
+ * "ushort4" is 4. Apple's compiler emits vector sysvals constantly (a kernel that reads a 2-D thread position
+ * declares uint2 and uses both channels), so the width has to come from the metadata rather than being assumed to
+ * be 1. Returns 0 when the type name is absent or unrecognised, which the caller treats as scalar. */
+static unsigned
+arg_type_components(const air_arg_meta *m)
+{
+   const char *t = m->type_name;
+   if (!t[0])
+      return 0;
+   /* The digit, if any, is the last character: uint, uint2, uint3, uint4, ushort2, int3, ... */
+   size_t n = strlen(t);
+   char last = t[n - 1];
+   if (last >= '2' && last <= '4')
+      return (unsigned)(last - '0');
+   return 1;
+}
+
+/* The integer width the metadata says an argument has. NIR's sysvals are always 32-bit, and AIR declares these
+ * ones as `ushort` about as often as `uint` (a 2-D index fits in 16 bits and Apple's compiler says so). A body
+ * that compares a `ushort` sysval against an i16 load -- `icmp ugt i16 %5, %3` -- needs the sysval to actually be
+ * 16-bit, or the compare mixes widths and nir_lower_int64 asserts on it. Returns 32 when the name says nothing. */
+static unsigned
+arg_type_bits(const air_arg_meta *m)
+{
+   const char *t = m->type_name;
+   if (strncmp(t, "ushort", 6) == 0 || strncmp(t, "short", 5) == 0 || strncmp(t, "half", 4) == 0)
+      return 16;
+   if (strncmp(t, "uchar", 5) == 0 || strncmp(t, "char", 4) == 0 || strncmp(t, "bool", 4) == 0)
+      return 8;
+   return 32;
+}
+
 /* A kernel argument's value, by the name the body uses for it. */
 static nir_def *
 load_named_arg(air_fn *f, const char *name, bool *is_ptr, unsigned *as)
@@ -648,6 +752,15 @@ load_named_arg(air_fn *f, const char *name, bool *is_ptr, unsigned *as)
    if (!m)
       return NULL;
    unsigned idx = (unsigned)(m - sh->arg_meta);
+   /* Vector sysvals are common in AIR (`uint2 %tpos`, `uint3 %gid`). NIR's local/global/workgroup sysvals are
+    * already vec3, so the declared width selects a trim of that vector rather than channel 0 always. */
+   unsigned comps = arg_type_components(m);
+   if (comps == 0)
+      comps = 1;
+   if (comps > 3)
+      comps = 3;
+   unsigned bits = arg_type_bits(m);
+
    switch (m->kind) {
    case AIR_ARG_BUFFER: {
       unsigned slot = buffer_slot_of(sh, idx);
@@ -662,15 +775,15 @@ load_named_arg(air_fn *f, const char *name, bool *is_ptr, unsigned *as)
    case AIR_ARG_SCALAR:
       return ac_nir_load_arg(&f->b, &sh->args, sh->scalar_arg[scalar_slot_of(sh, idx)]);
    case AIR_ARG_THREAD_POS:
-      /* AIR declares these as uint (1 component) or ushort2/3; NIR's local id is a vec3, so the scalar the AIR
-       * body names is channel 0. A body that wants the other components extracts them from the vector form. */
-      return nir_channel(&f->b, nir_load_local_invocation_id(&f->b), 0);
+      /* AIR declares these as uint (1 component) or ushort2/3; NIR's local id is a vec3, so a scalar body gets
+       * channel 0 and a vector body gets the leading `comps` channels. */
+      return nir_u2uN(&f->b, nir_trim_vector(&f->b, nir_load_local_invocation_id(&f->b), comps), bits);
    case AIR_ARG_THREAD_POS_GRID:
-      return nir_channel(&f->b, nir_load_global_invocation_id(&f->b, 32), 0);
+      return nir_u2uN(&f->b, nir_trim_vector(&f->b, nir_load_global_invocation_id(&f->b, 32), comps), bits);
    case AIR_ARG_THREADS_PER_TG:
-      return nir_channel(&f->b, nir_load_workgroup_size(&f->b), 0);
+      return nir_u2uN(&f->b, nir_trim_vector(&f->b, nir_load_workgroup_size(&f->b), comps), bits);
    case AIR_ARG_TG_POS:
-      return nir_channel(&f->b, nir_load_workgroup_id(&f->b), 0);
+      return nir_u2uN(&f->b, nir_trim_vector(&f->b, nir_load_workgroup_id(&f->b), comps), bits);
    default:
       return NULL;
    }
@@ -743,6 +856,19 @@ parse_value(air_fn *f, const char **pp, air_val *out)
             out->is_ptr = true;
             out->as = t.as;
             out->v = nir_imm_int(&f->b, 0);
+            return true;
+         }
+         /* `ptr addrspace(1) %0`: a typed pointer *operand*, not a literal. The type token is consumed and the
+          * value behind it is what the operand actually is, exactly as for the non-pointer typed-operand case
+          * just below. Without this a `bitcast ptr addrspace(1) %0 to ptr addrspace(1)` reports that a non-null
+          * pointer literal is unsupported, which is both wrong and the most common spelling in real AIR. */
+         if (**pp == '%' || **pp == '@') {
+            air_val inner;
+            if (!parse_value(f, pp, &inner))
+               return false;
+            out->is_ptr = inner.is_ptr;
+            out->as = inner.as;
+            out->v = inner.v;
             return true;
          }
          return fail(f->p, "an inline pointer literal other than null is not supported");
@@ -898,23 +1024,87 @@ find_arith(const char *name, bool is_float)
 /* LLVM fast-math flags, which AIR attaches liberally. They are accepted and dropped: the ACO options this
  * pipeline builds are the ones the SPIR-V path uses, and Phase 0 measured that fast-math does not change the
  * resource signature. Anything else after the opcode is a flag the front end does not know, which is an error. */
+/* Like accept(), but the token must end at a delimiter.
+ *
+ * accept() is a bare strncmp, which is right for punctuation and wrong for words: "fast" matches the "fast" in
+ * "fastcc" and leaves "cc" behind, which is how a `tail call fastcc void @..." line came to be reported as
+ * `unrecognised type 'fast'`. A word token ends at whitespace, a comma, a bracket, or the end of the line. */
+static bool
+accept_word(const char **pp, const char *tok)
+{
+   skip_ws(pp);
+   size_t n = strlen(tok);
+   if (strncmp(*pp, tok, n) != 0)
+      return false;
+   char after = (*pp)[n];
+   if (after && (isalnum((unsigned char)after) || after == '_' || after == '.'))
+      return false;
+   *pp += n;
+   return true;
+}
+
 static bool
 skip_fast_math(const char **pp)
 {
    static const char *const flags[] = {"fast", "nnan", "ninf", "nsz", "arcp", "contract", "afn",
-                                       "reassoc", "nsw", "nuw", "exact", "inbounds", "noundef",
-                                       "volatile", "align", "atomic", "syncscope"};
+                                       "reassoc", "nsw", "nuw", "exact", "inbounds", "noundef"};
    (void)flags;
    for (;;) {
       skip_ws(pp);
-      if (accept(pp, "fast") || accept(pp, "nnan") || accept(pp, "ninf") || accept(pp, "nsz") ||
-          accept(pp, "arcp") || accept(pp, "contract") || accept(pp, "afn") || accept(pp, "reassoc") ||
-          accept(pp, "nsw") || accept(pp, "nuw") || accept(pp, "exact") || accept(pp, "inbounds") ||
-          accept(pp, "noundef")) {
-         continue;
+      bool matched = false;
+      for (unsigned i = 0; i < sizeof flags / sizeof flags[0]; i++) {
+         if (accept_word(pp, flags[i])) {
+            matched = true;
+            break;
+         }
       }
-      return true;
+      if (!matched)
+         return true;
    }
+}
+
+/* Is this opcode a cast? A cast's leading type token is its SOURCE type and its result type follows `to`, so pass
+ * 2 must consume the token without treating it as the result type. */
+static bool
+is_cast_opcode(const char *s)
+{
+   while (*s && isspace((unsigned char)*s))
+      s++;
+   static const char *const casts[] = {"trunc", "zext", "sext", "fptrunc", "fpext", "fptoui", "fptosi",
+                                       "uitofp", "sitofp", "bitcast"};
+   for (unsigned i = 0; i < sizeof casts / sizeof casts[0]; i++) {
+      size_t n = strlen(casts[i]);
+      if (strncmp(s, casts[i], n) == 0 && (s[n] == 0 || isspace((unsigned char)s[n]) || s[n] == ','))
+         return true;
+   }
+   return false;
+}
+
+/* Does this RHS begin with the opcode's own result type? True for the arithmetic/cast/select family, whose first
+ * token after the opcode is the result type (`add i32`, `zext i32 ... to i64`, `select i1`), and false for every
+ * opcode whose leading type means something else: a load's loaded type, a store's value type, an alloca's
+ * allocated type, a getelementptr's pointee, and extractelement/insertelement, whose first token is their vector
+ * operand rather than a type at all. */
+static bool
+starts_with_type_result_op(const char *s)
+{
+   /* Skip the fast-math flags emit_instr() will skip, so `%x = fast add i32 ...` is recognised as an add. */
+   for (;;) {
+      const char *before = s;
+      skip_fast_math(&s);
+      if (s == before)
+         break;
+   }
+   static const char *const ops[] = {"add", "sub", "mul", "sdiv", "udiv", "srem", "urem", "and", "or", "xor",
+                                     "shl", "lshr", "ashr", "fadd", "fsub", "fmul", "fdiv", "frem", "fneg",
+                                     "select", "trunc", "zext", "sext", "fptrunc", "fpext", "fptoui", "fptosi",
+                                     "uitofp", "sitofp", "bitcast"};
+   for (unsigned i = 0; i < sizeof ops / sizeof ops[0]; i++) {
+      size_t n = strlen(ops[i]);
+      if (strncmp(s, ops[i], n) == 0 && (s[n] == 0 || isspace((unsigned char)s[n]) || s[n] == ','))
+         return true;
+   }
+   return false;
 }
 
 /* icmp / fcmp predicates, as a table so an unrecognised predicate is an error rather than a wrong compare.
@@ -1007,6 +1197,15 @@ emit_cast(air_fn *f, const char *op, air_val src, const air_type *dst_t, nir_def
       return true;
    }
    if (strcmp(op, "bitcast") == 0) {
+      /* A pointer-to-pointer bitcast (`bitcast ptr addrspace(1) %p to ptr addrspace(1)`) carries no width at all:
+       * this front end represents a pointer as the byte address in its space, which the cast does not change. An
+       * aggregate destination is likewise a no-op here, because an aggregate is never a NIR value in this design,
+       * only an addressable blob. Both are accepted as identity; a scalar-to-scalar bitcast still has to keep its
+       * width, because that is the case where dropping it would silently reinterpret bits. */
+      if (src.is_ptr || dst_t->kind == TY_PTR || dst_t->kind == TY_STRUCT || dst_t->kind == TY_VEC) {
+         *out = src.v;
+         return true;
+      }
       if (src.v->bit_size != db)
          return fail(f->p, "bitcast changes the width (%u -> %u); that is not a bitcast", sb, db);
       *out = src.v;
@@ -1322,6 +1521,12 @@ emit_gep_instr(air_fn *f, const char **pp, const char *dst_name, const air_type 
 
    nir_def *off = nir_imm_int64(&f->b, 0);
    bool any = false;
+   /* LLVM's getelementptr scales each index by the size of the type it steps through, and the type changes as
+    * the indices descend: `getelementptr [64 x i32], ptr @sdata, i64 0, i64 %tid` scales the first index by the
+    * whole array (256 bytes) and the second by the element (4 bytes). Scaling every index by the pointee type --
+    * which is what Phase 1 did -- turns that into `tid * 256` and reads 64x past the array. The front end already
+    * represents an array as TY_VEC with an element type, so stepping into it is just `cur = cur->elem`. */
+   air_type cur = pointee;
    while (accept(pp, ",")) {
       air_type idx_t;
       const char *save = *pp;
@@ -1334,8 +1539,34 @@ emit_gep_instr(air_fn *f, const char **pp, const char *dst_name, const air_type 
       air_val idx;
       if (!parse_value(f, pp, &idx))
          return false;
+
+      /* A struct index is a field number, not a byte count: LLVM requires it to be a constant and offsets by the
+       * field's own offset. Scaling it like an array index (which is what the size-based path below does) would
+       * turn `getelementptr %struct.p, ptr %pb, i64 0, i32 3` into a read at 3 * sizeof(struct). */
+      if (cur.kind == TY_STRUCT) {
+         if (!nir_src_is_const(nir_src_for_ssa(idx.v)))
+            return fail(f->p, "a struct field index must be a constant");
+         unsigned field = nir_src_as_uint(nir_src_for_ssa(idx.v));
+         if (field >= cur.num_fields)
+            return fail(f->p, "struct field index %u is past the %u fields the type declares", field,
+                        cur.num_fields);
+         if (cur.field_off[field]) {
+            nir_def *fo = nir_imm_int64(&f->b, (int)cur.field_off[field]);
+            off = nir_iadd(&f->b, off, fo);
+         }
+         any = true;
+         /* Descend into the field so a following index steps through the field's own type: a struct of arrays is
+          * `getelementptr %s, ptr %p, i64 0, i32 3, i64 %i`, and the second index strides by the element, not by
+          * the struct. */
+         if (cur.field_ty[field])
+            cur = *cur.field_ty[field];
+         else
+            return fail(f->p, "internal: a struct field has no recorded type");
+         continue;
+      }
+
       unsigned size, align;
-      ty_size_align(&pointee, &size, &align);
+      ty_size_align(&cur, &size, &align);
       nir_def *scaled = idx.v;
       if (size != 1) {
          if (scaled->bit_size == 32)
@@ -1347,6 +1578,9 @@ emit_gep_instr(air_fn *f, const char **pp, const char *dst_name, const air_type 
          scaled = nir_u2u64(&f->b, scaled);
       off = nir_iadd(&f->b, off, scaled);
       any = true;
+      /* Descend: an array or vector index selects an element, and the next index is relative to that. */
+      if (cur.kind == TY_VEC && cur.elem)
+         cur = *cur.elem;
    }
    (void)any;
 
@@ -1368,11 +1602,130 @@ emit_gep_instr(air_fn *f, const char **pp, const char *dst_name, const air_type 
    return true;
 }
 
+/* The LLVM intrinsics a real kernel body uses that have an exact NIR equivalent.
+ *
+ * These are not AIR intrinsics and they are not "any llvm.*" either: each entry is one opcode whose meaning is
+ * fixed by LLVM's own definition and whose NIR lowering is the same operation, so accepting it cannot change what
+ * the kernel computes. A name outside this table is still a hard error.
+ *
+ *   llvm.abs.iN(v, is_int_min_poison)   -> iabs
+ *   llvm.umin / umax / smin / smax      -> imin/umax/... with the signedness LLVM's name states
+ *   llvm.fabs.fN                        -> fabs
+ *   llvm.smin/smax on floats do not exist; llvm.minnum/maxnum map to fmin/fmax.
+ */
+static bool
+emit_llvm_intrinsic(air_fn *f, const char *name, const air_type *dst_t, const char **pp, const char *dst_name)
+{
+   if (strncmp(name, "llvm.", 5) != 0)
+      return false;
+
+   /* Lifetime markers carry no value and no code: they tell LLVM when a stack slot's lifetime begins and ends.
+    * Consuming the argument list and emitting nothing is the whole lowering, and it is exact -- the slot is
+    * already modelled as a scratch offset here, so there is no lifetime to track. */
+   if (strncmp(name, "llvm.lifetime.", 14) == 0) {
+      if (!accept(pp, "("))
+         return fail(f->p, "expected '(' after %s", name);
+      int depth = 1;
+      while (**pp && depth > 0) {
+         if (**pp == '(')
+            depth++;
+         else if (**pp == ')')
+            depth--;
+         (*pp)++;
+      }
+      return true;
+   }
+
+   nir_op op;
+   unsigned nops;
+   if (strncmp(name, "llvm.abs.", 9) == 0) {
+      op = nir_op_iabs;
+      nops = 1;
+   } else if (strncmp(name, "llvm.fabs.", 10) == 0) {
+      op = nir_op_fabs;
+      nops = 1;
+   } else if (strncmp(name, "llvm.umin.", 10) == 0) {
+      op = nir_op_umin;
+      nops = 2;
+   } else if (strncmp(name, "llvm.umax.", 10) == 0) {
+      op = nir_op_umax;
+      nops = 2;
+   } else if (strncmp(name, "llvm.smin.", 10) == 0) {
+      op = nir_op_imin;
+      nops = 2;
+   } else if (strncmp(name, "llvm.smax.", 10) == 0) {
+      op = nir_op_imax;
+      nops = 2;
+   } else if (strncmp(name, "llvm.minnum.", 12) == 0) {
+      op = nir_op_fmin;
+      nops = 2;
+   } else if (strncmp(name, "llvm.maxnum.", 12) == 0) {
+      op = nir_op_fmax;
+      nops = 2;
+   } else {
+      /* Not one this front end models. Returning false without failing lets the caller produce the diagnostic,
+       * which names the callee. */
+      return false;
+   }
+
+   if (!accept(pp, "("))
+      return fail(f->p, "expected '(' after %s", name);
+
+   air_val ops[4];
+   unsigned got = 0;
+   skip_ws(pp);
+   if (!accept(pp, ")")) {
+      for (;;) {
+         if (got >= 4)
+            return fail(f->p, "%s has more than 4 operands", name);
+         if (!parse_value(f, pp, &ops[got++]))
+            return false;
+         skip_ws(pp);
+         if (accept(pp, ")"))
+            break;
+         if (!accept(pp, ","))
+            return fail(f->p, "expected ',' or ')' in the operand list of %s", name);
+      }
+   }
+   if (got < nops)
+      return fail(f->p, "%s takes %u operands", name, nops);
+
+   /* The trailing flag `llvm.abs` takes (`is_int_min_poison`) is already parsed into ops[] and ignored: it is a
+    * poison-value hint, not part of the arithmetic. */
+   nir_def *r;
+   if (nops == 1) {
+      r = nir_build_alu1(&f->b, op, ops[0].v);
+   } else {
+      unsigned want = ty_bits(dst_t);
+      nir_def *a = ops[0].v, *b = ops[1].v;
+      if (want && a->bit_size != want)
+         a = ty_is_float(dst_t) ? nir_f2fN(&f->b, a, want) : nir_u2uN(&f->b, a, want);
+      if (want && b->bit_size != want)
+         b = ty_is_float(dst_t) ? nir_f2fN(&f->b, b, want) : nir_u2uN(&f->b, b, want);
+      r = nir_build_alu2(&f->b, op, a, b);
+   }
+   if (dst_name[0])
+      bind_ssa(f, dst_name, dst_t, r);
+   return true;
+}
+
 /* A `call` to an AIR intrinsic. */
 static bool
 emit_call_instr(air_fn *f, const char **pp, const char *dst_name, const air_type *dst_t)
 {
    skip_ws(pp);
+   /* Calling-convention and tail markers: `tail call fastcc void @f(...)`, `musttail call ...`,
+    * `notail call ...`. They are code-generation hints with no semantic content, and they are accepted (and
+    * dropped) exactly like the fast-math flags, so a line is not refused for its spelling. A `tail call` to a
+    * non-AIR function is still refused below, because inlining is out of scope: what changes here is the
+    * diagnostic naming the callee instead of the word "tail". */
+   for (;;) {
+      if (accept_word(pp, "tail") || accept_word(pp, "musttail") || accept_word(pp, "notail") ||
+          accept_word(pp, "fastcc") || accept_word(pp, "coldcc") || accept_word(pp, "ccc") ||
+          accept_word(pp, "nounwind") || accept_word(pp, "nomerge"))
+         continue;
+      break;
+   }
    /* The callee's return type may precede the callee: `call void @air.wg.barrier(...)`,
     * `call fast float @air.convert...(...)`. Consume it when present. */
    skip_fast_math(pp);
@@ -1402,7 +1755,12 @@ emit_call_instr(air_fn *f, const char **pp, const char *dst_name, const air_type
       }
       return true;
    }
-   return fail(f->p, "call to '%s' is not supported (only air.* intrinsics are, and only the modelled ones)",
+   if (emit_llvm_intrinsic(f, name, dst_t, pp, dst_name))
+      return true;
+   if (f->p->failed)
+      return false;
+
+   return fail(f->p, "call to '%s' is not supported (only air.* and the modelled llvm.* intrinsics are)",
                name);
 }
 
@@ -1432,13 +1790,25 @@ emit_binary_instr(air_fn *f, const char *op, const char **pp, const char *dst_na
    if (!parse_value(f, pp, &b))
       return false;
 
+   /* The opcode's own type is authoritative: `add i16 %a, %b` says both operands are i16. An operand whose NIR
+    * width disagrees (a sysval the metadata typed ushort, a constant materialised at 32 bits) is converted to it,
+    * because NIR's ALU ops require matching widths and nir_builder asserts otherwise. */
+   unsigned want_bits = ty_bits(&op_t);
+   bool is_shift = e->op == nir_op_ishl || e->op == nir_op_ushr || e->op == nir_op_ishr;
+   if (want_bits && a.v->bit_size != want_bits)
+      a.v = is_float ? nir_f2fN(&f->b, a.v, want_bits) : nir_u2uN(&f->b, a.v, want_bits);
+   /* A shift's amount operand is U32 in NIR regardless of the value's width (nir_opcodes.py declares the second
+    * input of ishl/ushr/ishr as uint32), so it is widened to 32 rather than to the value's width. */
+   unsigned b_bits = is_shift ? 32 : want_bits;
+   if (b_bits && b.v->bit_size != b_bits)
+      b.v = is_float ? nir_f2fN(&f->b, b.v, b_bits) : nir_u2uN(&f->b, b.v, b_bits);
+
    nir_def *r;
    if (op[0] == 'f' && op[1] == 'n' && op[2] == 'e' && op[3] == 'g') {
       r = nir_fneg(&f->b, a.v);
-   } else if (e->op == nir_op_ishl || e->op == nir_op_ushr || e->op == nir_op_ishr) {
-      /* LLVM shifts take the same type for both operands; NIR's shift amount is a plain integer. */
-      r = nir_build_alu2(&f->b, e->op, a.v, b.v);
    } else {
+      /* Shifts included: LLVM takes the same type for both operands, and NIR's shift amount is a plain integer,
+       * which the coercion above has already made the same width. */
       r = nir_build_alu2(&f->b, e->op, a.v, b.v);
    }
    bind_ssa(f, dst_name, dst_t, r);
@@ -1467,6 +1837,18 @@ emit_icmp_instr2(air_fn *f, bool is_float, const char **pp, const char *dst_name
       return fail(f->p, "expected ',' between the operands of a compare");
    if (!parse_value(f, pp, &b))
       return false;
+
+   /* A compare's operand type is authoritative: `icmp eq i16 %x, 0` says both sides are i16, and LLVM guarantees
+    * it. An operand whose NIR width disagrees came from a lowering that widened or narrowed it (a sysval the
+    * metadata declared as ushort is the common one), so it is converted to the declared width here rather than
+    * left to make the compare invalid. Without this, nir_lower_int64 asserts on a mixed-width compare
+    * (nir_lower_int64.c:1115) and takes the process down -- which is exactly how Phase 2 found it. */
+   unsigned want_bits = ty_bits(&cmp_t);
+   unsigned want_comps = ty_comps(&cmp_t);
+   if (a.v->bit_size != want_bits || a.v->num_components != want_comps)
+      a.v = nir_u2uN(&f->b, a.v, want_bits);
+   if (b.v->bit_size != want_bits || b.v->num_components != want_comps)
+      b.v = nir_u2uN(&f->b, b.v, want_bits);
 
    nir_def *r = e->swap ? nir_build_alu2(&f->b, e->op, b.v, a.v)
                         : nir_build_alu2(&f->b, e->op, a.v, b.v);
@@ -1521,8 +1903,7 @@ parse_phi_srcs(air_parser *p, const char *pp, air_phi_rec *rec)
       pp++;
    if (strncmp(pp, "phi", 3) == 0)
       pp += 3;
-   while (*pp && isspace((unsigned char)*pp))
-      pp++;
+   skip_fast_math(&pp);
    if (*pp && *pp != '[') {
       air_type skip_t;
       const char *save = pp;
@@ -1806,6 +2187,17 @@ emit_instr(air_fn *f, const char *line, const char *dst_name, const air_type *ds
    const char *pp = line;
    skip_fast_math(&pp);
 
+   /* Tail and calling-convention markers precede the `call` keyword, so they have to be consumed before the opcode
+    * is read: `tail call fastcc void @f(...)`. Dropping them here rather than inside emit_call_instr is what makes
+    * the diagnostic for an unsupported callee name the callee instead of the word "tail". */
+   for (;;) {
+      if (accept_word(&pp, "tail") || accept_word(&pp, "musttail") || accept_word(&pp, "notail") ||
+          accept_word(&pp, "fastcc") || accept_word(&pp, "coldcc") || accept_word(&pp, "ccc") ||
+          accept_word(&pp, "nounwind") || accept_word(&pp, "nomerge"))
+         continue;
+      break;
+   }
+
    char op[64];
    read_name(&pp, op, sizeof op);
    if (!op[0])
@@ -1846,10 +2238,9 @@ emit_instr(air_fn *f, const char *line, const char *dst_name, const air_type *ds
        strcmp(op, "fptosi") == 0 || strcmp(op, "uitofp") == 0 || strcmp(op, "sitofp") == 0 ||
        strcmp(op, "bitcast") == 0) {
       skip_fast_math(&pp);
-      air_type from_t;
-      if (!parse_type(f->p, &pp, &from_t))
-         return false;
-      skip_fast_math(&pp);
+      /* No source type to parse: pass 2 consumed it, because for a cast the token right after the opcode IS the
+       * token it treats as the line's leading type (`%x = zext i32 %v to i64`). It was recorded as dst_t, which
+       * is only used as the result type by bind_ssa below; the source's width comes from the operand itself. */
       air_val src;
       if (!parse_value(f, &pp, &src))
          return false;
@@ -1861,7 +2252,9 @@ emit_instr(air_fn *f, const char *line, const char *dst_name, const air_type *ds
       nir_def *r;
       if (!emit_cast(f, op, src, &to_t, &r))
          return false;
-      bind_ssa(f, dst_name, dst_t, r);
+      /* `to <type>` is the result type, so it is what the destination binds to. dst_t is void here (pass 2
+       * deliberately did not record the source type as the result). */
+      bind_ssa(f, dst_name, &to_t, r);
       return true;
    }
    if (strcmp(op, "extractelement") == 0) {
@@ -1877,6 +2270,13 @@ emit_instr(air_fn *f, const char *line, const char *dst_name, const air_type *ds
          r = nir_channel(&f->b, v.v, (unsigned)nir_src_as_uint(nir_src_for_ssa(i.v)));
       else
          r = nir_vector_extract(&f->b, v.v, i.v);
+      /* The declared destination type wins: `%x = extractelement <2 x i32> %v, i64 0` on a vector whose NIR width
+       * is not the declared one (a sysval the metadata typed ushort, say) still yields the declared width. */
+      if (dst_t->kind == TY_INT || dst_t->kind == TY_FLOAT) {
+         unsigned want = ty_bits(dst_t);
+         if (r->bit_size != want)
+            r = ty_is_float(dst_t) ? nir_f2fN(&f->b, r, want) : nir_u2uN(&f->b, r, want);
+      }
       bind_ssa(f, dst_name, dst_t, r);
       return true;
    }
@@ -1906,10 +2306,19 @@ emit_instr(air_fn *f, const char *line, const char *dst_name, const air_type *ds
    }
    if (strcmp(op, "alloca") == 0) {
       /* `%p = alloca i32, align 4` and `%p = alloca [64 x i32], i32 1, align 4`: a private allocation, which
-       * this front end models as a scratch byte offset (see the note at the top of the file). */
+       * this front end models as a scratch byte offset (see the note at the top of the file).
+       *
+       * The allocated type may already have been consumed by pass 2 as the line's declared type, so only parse
+       * one when it is still there. */
       air_type alloc_t;
-      if (!parse_type(f->p, &pp, &alloc_t))
-         return false;
+      if (at_type(pp)) {
+         if (!parse_type(f->p, &pp, &alloc_t))
+            return false;
+      } else if (dst_t->kind != TY_VOID) {
+         alloc_t = *dst_t;
+      } else {
+         return fail(f->p, "an alloca without an allocated type is not supported");
+      }
       unsigned size, align;
       ty_size_align(&alloc_t, &size, &align);
       skip_ws(&pp);
@@ -1952,11 +2361,14 @@ emit_instr(air_fn *f, const char *line, const char *dst_name, const air_type *ds
          }
       }
       unsigned off = alloc_scratch(f->sh, size, align);
-      air_type pt = *dst_t;
-      if (pt.kind != TY_PTR) {
-         pt.kind = TY_PTR;
-         pt.as = 0;
-      }
+      /* An alloca's result is always a pointer in addrspace(0), whatever the allocated type is. pass 2 has
+       * already consumed `alloca i32` as the line's type, so dst_t here is the *allocated* type and must not be
+       * reused as the result type. Getting this wrong makes a later `getelementptr ..., ptr %p` report that its
+       * base is not a pointer. */
+      air_type pt;
+      memset(&pt, 0, sizeof pt);
+      pt.kind = TY_PTR;
+      pt.as = 0;
       bind_ssa(f, dst_name, &pt, nir_imm_int(&f->b, (int)off));
       return true;
    }
@@ -2246,6 +2658,106 @@ register_globals(air_parser *p, air_nir_shader *sh)
    }
 }
 
+/* Register every `%name = type { ... }` definition so parse_type() can resolve it.
+ *
+ * The layout rules are LLVM's for a non-packed struct: each field is aligned to its own alignment, and the struct
+ * is padded to its largest field's alignment. `air.struct_type_info` carries the same offsets, but deriving them
+ * from the type definition is what lets one rule serve every struct in the module rather than a table per struct.
+ * A packed struct (`type <{ ... }>`) or an empty one is refused rather than mis-laid-out: both change the offsets
+ * a kernel's body indexes, so guessing would produce a wrong load rather than an error. */
+static bool
+register_structs(air_parser *p)
+{
+   for (unsigned i = 0; i < p->num_lines; i++) {
+      const char *s = p->lines[i];
+      if (s[0] != '%')
+         continue;
+      const char *eq = strchr(s, '=');
+      if (!eq)
+         continue;
+      const char *tp = eq + 1;
+      while (*tp == ' ')
+         tp++;
+      if (strncmp(tp, "type ", 5) != 0)
+         continue;
+      tp += 5;
+      while (*tp == ' ')
+         tp++;
+
+      /* A packed struct (`type <{ ... }>`) is the same field list with no padding and no tail alignment. It is
+       * common in Apple's parameter blocks, where the layout has to match a host struct byte for byte. */
+      bool packed = false;
+      if (*tp == '<') {
+         packed = true;
+         tp++;
+         while (*tp == ' ')
+            tp++;
+         if (*tp != '{')
+            return fail(p, "a packed type whose body is not '{ ... }' is not supported");
+         tp++;
+      } else if (*tp == '{') {
+         tp++;
+      } else {
+         return fail(p, "a struct type whose body is not '{ ... }' is not supported");
+      }
+
+      if (p->num_structs >= MAX_DECLS)
+         return fail(p, "more than %d named types", MAX_DECLS);
+
+      char name[128];
+      const char *np = s;
+      read_name(&np, name, sizeof name);
+
+      air_type st;
+      memset(&st, 0, sizeof st);
+      st.kind = TY_STRUCT;
+      st.struct_align = 1;
+
+      unsigned off = 0;
+      while (*tp && *tp != '}') {
+         if (*tp == ',' || *tp == ' ') {
+            tp++;
+            continue;
+         }
+         if (st.num_fields >= AIR_STRUCT_MAX_FIELDS)
+            return fail(p, "a struct with more than %d fields is not supported", AIR_STRUCT_MAX_FIELDS);
+         air_type ft;
+         if (!parse_type(p, &tp, &ft))
+            return false;
+         unsigned fs, fa;
+         ty_size_align(&ft, &fs, &fa);
+         if (fa == 0)
+            fa = 1;
+         if (!packed)
+            off = (off + fa - 1) & ~(fa - 1);
+         st.field_off[st.num_fields] = off;
+         st.field_ty[st.num_fields] = rzalloc(NULL, air_type);
+         *st.field_ty[st.num_fields] = ft;
+         st.num_fields++;
+         off += fs;
+         if (fa > st.struct_align)
+            st.struct_align = fa;
+      }
+      if (*tp != '}')
+         return fail(p, "a struct type body is not terminated");
+      if (packed) {
+         tp++;
+         while (*tp == ' ')
+            tp++;
+         if (*tp != '>')
+            return fail(p, "a packed struct type is not terminated");
+      }
+      if (st.num_fields == 0)
+         return fail(p, "an empty struct type is not supported");
+      st.struct_size = packed ? off : ((off + st.struct_align - 1) & ~(st.struct_align - 1));
+
+      snprintf(p->structs[p->num_structs].name, sizeof p->structs[0].name, "%s", name);
+      p->structs[p->num_structs].type = st;
+      p->num_structs++;
+   }
+   return true;
+}
+
 /* Build the shader body: split into blocks, emit instructions, create phis, then wire successors and phi
  * sources. Splitting into those four passes is what lets a branch or a phi name a block that appears later in
  * the text, which real AIR does constantly. */
@@ -2273,8 +2785,15 @@ build_function(air_fn *f)
          continue;
       }
       free(copy);
-      if (!cur)
-         return fail(p, "an instruction appears before the first block label");
+      if (!cur) {
+         /* LLVM omits the entry label when the function is a single basic block, and Apple's compiler emits that
+          * form constantly: a kernel whose whole body is `ret void`, or a wrapper that tail-calls a template.
+          * Phase 1 refused it, which is why 196 of the 1196 buffer-only modules failed with BLOCK_ORDER even
+          * though there is nothing here to be unsupported. The implicit entry block is named `entry` so a branch
+          * that does spell it out still resolves. */
+         cur = &blocks[num_blocks++];
+         snprintf(cur->label, sizeof cur->label, "entry");
+      }
       block_src_add(cur, body[i]);
    }
    if (num_blocks == 0)
@@ -2333,8 +2852,11 @@ build_function(air_fn *f)
             free(copy);
             continue;
          }
-         /* Skip the `phi` keyword itself; the type follows it. */
+         /* Skip the `phi` keyword itself; the type follows it. LLVM may put fast-math flags between the two
+          * (`%102 = phi fast float [ %100, %98 ], ...`), which is common in Apple's fp kernels, so they are
+          * consumed the same way they are after an arithmetic opcode. */
          pp += 3;
+         skip_fast_math(&pp);
          if (!parse_type(p, &pp, &dst_t)) {
             free(copy);
             goto fail_out;
@@ -2394,13 +2916,26 @@ build_function(air_fn *f)
                   free(copy);
                   continue;
                }
-               /* The RHS may or may not carry an explicit type: `%x = add i32 %a, %b` does, `%x = icmp eq ...`
-                * does not (the operand type follows the predicate). Only consume a type when one is there. */
-               if (at_type(pp)) {
-                  if (!parse_type(p, &pp, &dst_t)) {
+               /* The RHS may or may not carry an explicit type, and when it does the *opcode* decides whether it
+                * is the result type or an operand type. Only these four take the result type here; every other
+                * opcode's leading type belongs to its own parser (a load's loaded type, a store's value type, an
+                * alloca's allocated type, a getelementptr's pointee), so consuming it here would both steal it
+                * and record the wrong result type. `%x = icmp eq ...` has no type at all: the operand type follows
+                * the predicate. */
+               /* Record the line's declared result type, leaving `pp` at the opcode so emit_instr() parses the
+                * whole line itself. For a cast the token after the opcode is the SOURCE type, so it is not
+                * recorded: the result type is the one after `to`, and emit_instr() binds that. */
+               if (starts_with_type_result_op(pp) && !is_cast_opcode(pp)) {
+                  const char *tp = pp;
+                  char opname[64];
+                  read_name(&tp, opname, sizeof opname);
+                  skip_fast_math(&tp);
+                  air_type lead_t;
+                  if (!parse_type(p, &tp, &lead_t)) {
                      free(copy);
                      goto fail_out;
                   }
+                  dst_t = lead_t;
                }
             }
          }
@@ -2586,9 +3121,13 @@ air_nir_compile_text(const char *ll, const air_nir_opts *opts, air_nir_shader **
       air_arg_meta *m = &sh->arg_meta[i];
       switch (m->kind) {
       case AIR_ARG_BUFFER:
-         if (sh->num_buffers >= 3) {
-            air_nir_err(err, err_len, "air_nir_compile_text: more than 3 buffer arguments; this front end maps "
-                        "at most 3 to USER_DATA 0:5");
+         /* The real bound is USER_DATA's 16 words, not a Phase 1 constant: a buffer argument is one 2-word
+          * AC_ARG, so eight fit. The check is against the encoder's limit and runs again after the loop for the
+          * buffers-plus-scalars total, because a module can be inside either bound alone and over both together. */
+         if (sh->num_buffers >= AIR_NIR_MAX_BUFFERS) {
+            air_nir_err(err, err_len, "air_nir_compile_text: %u buffer arguments exceed the %u USER_DATA words "
+                        "the dispatch packet supplies (%u x 2)", sh->num_buffers + 1,
+                        (unsigned)AIR_NIR_MAX_USER_DATA, (unsigned)AIR_NIR_MAX_BUFFERS);
             free(sh);
             return AIR_NIR_ERR_UNSUPPORTED;
          }
@@ -2596,8 +3135,9 @@ air_nir_compile_text(const char *ll, const air_nir_opts *opts, air_nir_shader **
          sh->num_buffers++;
          break;
       case AIR_ARG_SCALAR:
-         if (sh->num_scalars >= 8) {
-            air_nir_err(err, err_len, "air_nir_compile_text: more than 8 scalar arguments");
+         if (sh->num_scalars >= AIR_NIR_MAX_SCALARS) {
+            air_nir_err(err, err_len, "air_nir_compile_text: more than %u scalar arguments",
+                        (unsigned)AIR_NIR_MAX_SCALARS);
             free(sh);
             return AIR_NIR_ERR_UNSUPPORTED;
          }
@@ -2606,6 +3146,22 @@ air_nir_compile_text(const char *ll, const air_nir_opts *opts, air_nir_shader **
          break;
       case AIR_ARG_THREADS_PER_TG: sh->has_tg_size = true; break;
       case AIR_ARG_TG_POS: sh->has_wg_id = true; break;
+      case AIR_ARG_THREAD_POS_GRID:
+         /* thread_position_in_grid is *expanded*, not read: nir_lower_system_values.c:701-709 rewrites it as
+          * workgroup_id * threads_per_threadgroup + local_id. So a kernel whose metadata names only
+          * air.thread_position_in_grid still reads the workgroup id, and that AC_ARG has to exist.
+          *
+          * Phase 1 did not register it, and the expansion therefore multiplied an undefined SGPR
+          * (ac_nir_lower_intrinsics_to_args leaves ids[i] = nir_undef when workgroup_ids[i] is unused). Every
+          * thread in a workgroup then computed the same index. It was invisible offline: the ISA is well formed
+          * and the resource signature still matched the extraction. It is visible in the NIR dump as
+          * `%0 = undefined` feeding the ishl, which is how Phase 2 found it.
+          *
+          * Only the workgroup id is needed, not the group size: nir_lower_system_values lowers
+          * load_workgroup_size to a constant from nir->info.workgroup_size, so no tg_size AC_ARG is required for
+          * this expansion. */
+         sh->has_wg_id = true;
+         break;
       default: break;
       }
    }
@@ -2615,8 +3171,26 @@ air_nir_compile_text(const char *ll, const air_nir_opts *opts, air_nir_shader **
       ac_add_arg(&sh->args, AC_ARG_SGPR, 1, AC_ARG_VALUE, &sh->args.workgroup_ids[0]);
    ac_add_arg(&sh->args, AC_ARG_VGPR, 1, AC_ARG_VALUE, &sh->args.local_invocation_ids_packed);
 
-   sh->num_user_sgprs = sh->num_buffers * 2 + sh->num_scalars + (sh->has_tg_size ? 1 : 0) +
-                        (sh->has_wg_id ? 1 : 0);
+   /* USER_DATA words only. The workgroup id and the group size are NOT user data: on gfx10+ the CP appends the
+    * system SGPRs (TGID, TG_SIZE) directly after the user-data words, and RSRC2's USER_SGPR field tells it how
+    * many words to load from the dispatch packet. Counting a sysval here would make the field larger than the
+    * packet, so the CP would load the following words as user data and the hardware's own TGID would land at the
+    * wrong index.
+    *
+    * RADV draws the same line: radv_shader_args.c:669/674 register workgroup_ids and tg_size with
+    * RADV_ADD_ARG / RADV_ADD_ARRAY_ARG (plain ac_add_arg, which does NOT touch num_user_sgprs), while the push
+    * constants and the grid size go through RADV_ADD_UD_ARG. The checked-in extractions confirm it: vecadd's
+    * USER_SGPR is 7 (three 2-word BDAs plus count) with TGID_X_EN set, i.e. the workgroup id arrives from the
+    * system SGPR, not from USER_DATA. Phase 1 counted them and reported 7 only because vecadd's thread_position_in_grid
+    * was never registered at all -- two bugs that happened to cancel in that one number. */
+   sh->num_user_sgprs = sh->num_buffers * 2 + sh->num_scalars;
+   if (sh->num_user_sgprs > AIR_NIR_MAX_USER_DATA) {
+      air_nir_err(err, err_len, "air_nir_compile_text: %u buffer words plus %u scalars exceed the %u USER_DATA "
+                  "words the dispatch packet supplies", sh->num_buffers * 2, sh->num_scalars,
+                  (unsigned)AIR_NIR_MAX_USER_DATA);
+      free(sh);
+      return AIR_NIR_ERR_UNSUPPORTED;
+   }
 
    /* ---- the shader ---- */
    nir_shader_compiler_options options;
@@ -2644,6 +3218,8 @@ air_nir_compile_text(const char *ll, const air_nir_opts *opts, air_nir_shader **
    f.b.cursor = nir_after_cf_list(&f.b.impl->body);
    sh->nir->info.name = ralloc_strdup(sh->nir, p.kernel_name);
 
+   if (!register_structs(&p))
+      goto error;
    register_globals(&p, sh);
    if (!build_function(&f))
       goto error;

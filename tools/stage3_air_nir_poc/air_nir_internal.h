@@ -23,6 +23,12 @@ extern "C" {
 #endif
 
 #define AIR_NIR_MAX_ARGS 32
+/* USER_DATA is 16 words on this hardware (src/nmplugin/nvmtl_pm4_compute.h). A buffer argument is a 64-bit
+ * address, so eight of them fill it exactly; the scalar count is bounded by what is left after the buffers the
+ * module actually declares, checked at registration. */
+#define AIR_NIR_MAX_USER_DATA 16
+#define AIR_NIR_MAX_BUFFERS 8
+#define AIR_NIR_MAX_SCALARS 8
 
 /* How one !air.kernel argument reaches the shader. The values are the AIR metadata's own vocabulary, so a
  * diagnostic can name what it saw. */
@@ -56,8 +62,11 @@ struct air_nir_shader {
    /* The USER_DATA layout, in metadata order: each buffer argument is one 2-word AC_ARG, each scalar argument
     * one 1-word AC_ARG, then the system values. The handles live here rather than being recomputed so the
     * front end and the report cannot disagree about which word is which. */
-   struct ac_arg buffer_arg[3];
-   struct ac_arg scalar_arg[8];
+   /* USER_DATA is 16 words (NVMTL_PM4_MAX_USER_DATA), so at most 8 two-word buffer addresses fit. Phase 1 capped
+    * this at 3, which was a Phase 1 scope choice rather than an ABI limit and refused 990 of the 1196 real
+    * buffer-only modules in the cache for no hardware reason. The bound is now the encoder's own. */
+   struct ac_arg buffer_arg[AIR_NIR_MAX_BUFFERS];
+   struct ac_arg scalar_arg[AIR_NIR_MAX_SCALARS];
    unsigned num_buffers;
    unsigned num_scalars;
    bool has_wg_id;
