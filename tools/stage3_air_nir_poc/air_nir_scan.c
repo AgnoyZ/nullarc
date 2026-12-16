@@ -153,9 +153,9 @@ hist_free(histogram *h)
  * is actionable, "instruction 'fma' is not implemented by this front end" is a sentence.
  *
  * Privacy rule, enforced in code rather than by review: a token is only ever emitted when it looks like a generic
- * LLVM/AIR construct. Apple IR carries mangled C++ symbols (@_ZN5metal22_stitching_traits...), Metal struct type
- * names (%struct.MPSNDArrayKernelParameters) and argument names, and none of them may reach the report. A token
- * that fails the shape test is folded into a generic bucket, so the histogram can never leak one.
+ * LLVM/AIR construct. Real AIR carries mangled C++ symbols, named aggregate types and argument names, and none
+ * of them may reach the report. A token that fails the shape test is folded into a generic bucket, so the
+ * histogram can never leak one.
  */
 static bool
 token_is_generic_construct(const char *tok)

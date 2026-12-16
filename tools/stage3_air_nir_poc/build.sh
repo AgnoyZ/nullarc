@@ -165,10 +165,8 @@ else
     echo "build.sh: $B/src/compiler/spirv/libvtn.a is absent; skipped air_nir_spv_bench" >&2
 fi
 
-# The SPIR-V baseline for G3/G4 is NOT built here, and the reason is recorded in
-# docs/STAGE3-AIR-NIR-PHASE1.md §G3: a SPIR-V -> NIR -> ACO path that is comparable to the AIR path needs RADV's
-# own front-end lowering (nir_lower_vars_to_ssa, radv_nir_lower_descriptors, the push-constant and descriptor
-# lowering), which is the Vulkan layer Phase 0 §6 deliberately kept out of this boundary. Reproducing it would
-# make the comparison a measurement of a second, unreviewed driver rather than of the two IR paths.
-# G3 therefore compares against the *checked-in* SPIR-V extraction (src/nmplugin/nvmtl_gfx1103_*.h), which is the
-# same compiler's output for the same kernels, read back from vkGetPipelineCacheData.
+# That is the whole build. air_nir_spv_bench (above) is the Phase 2 SPIR-V baseline: it links libvtn.a, the
+# SPIR-V front end only -- no RADV driver object, no Vulkan loader, no IOKit -- and runs spirv_to_nir() followed
+# by a hand-written RADV-ordered lowering chain and the same aco_compile_shader. What it deliberately does not
+# reproduce (radv_nir_lower_descriptors, radv_optimize_nir) and why are recorded in
+# docs/STAGE3-AIR-NIR-PHASE2.md §4.2; the omissions can only make the SPIR-V path longer, never shorter.
