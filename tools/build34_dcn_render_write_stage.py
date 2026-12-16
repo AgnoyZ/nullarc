@@ -23,11 +23,14 @@ INPUTS = {
     # native-commit hooks in NVMTLDevice.m / NVMTLObjects.m / NVMTLEventSync.m and the runtime wiring plus the
     # Stage 2D pipeline fields in nvmtl_vk.c / nvmtl_vk.h. Every DCN anchor below is still present exactly once
     # and was re-verified; only these five digests moved.
+    # Stage 2D Phase 2A r2 (un-lowered Set-0 ABI classification + per-threadgroup Wave32 native ISA cache): the
+    # opt-in classification and native commit in nvmtl_vk.c and the per-variant fields in nvmtl_vk.h. Every DCN
+    # anchor below is still present exactly once and was re-verified; only nvmtl_vk.c and nvmtl_vk.h moved.
     "NVMTLDevice.m": "4e8229e0d596e3b6db4b27d449a1d1285970e709ac61805b72ca78614ba8da48",
     "NVMTLObjects.m": "50787d78ac836f63b22efd5fc0d743db03019fffd1963a0b6154ddb5cc7d714d",
     "NVMTLEventSync.m": "d6297783f1c13504bc4eb971e2b80e4ae848a2cffd0467555526a7f7441a87b0",
-    "nvmtl_vk.c": "7ab829313b714d3124b57478322e332c6e23f2d42662293bb5c6e1a2351ee7dc",
-    "nvmtl_vk.h": "49fd8d792036128118b645158d2c1683d4b44384c6171ece5e73eba7f227449c",
+    "nvmtl_vk.c": "7400e57254240d0901ed6fd1a8b0052c8464e8ce96d77aa756004e3adc5fd1e2",
+    "nvmtl_vk.h": "7991c3e9e90ea7ba23c4a960e086e7af0f80a21d8cb00df4716b45d6e12bdbe3",
 }
 
 

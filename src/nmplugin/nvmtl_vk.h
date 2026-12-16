@@ -22,6 +22,18 @@ typedef struct { void *img; void *mem; void *view; uint32_t w, h; size_t alloc; 
 #define NVMTL_LOAD_DEPTH 2u
 #define NVMTL_LOAD_STENCIL 4u
 #define NVMTL_LOAD_ALL 0x3ffu
+/* Stage 2D: one lazily compiled native Set-0 Wave32 ISA variant per (pipeline, threadgroup shape). metal2vulkan
+ * specialises local_size through SpecId 0..2, so the ISA is only valid for the tg it was compiled for. */
+#define NVMTL_NATIVE_MAX_VAR 8
+typedef struct {
+    uint32_t tg[3];
+    uint32_t *isa;           /* copied ISA dwords (malloc'd), freed in nvmtl_vk_pipeline_destroy */
+    uint32_t isa_dwords;
+    uint64_t isa_gpu_va;     /* 256-byte-aligned VMID B address from nvmtl_native_async_register_shader */
+    uint32_t rsrc1, rsrc2, rsrc3, user_sgpr, set0_ptr_sgprs, set0_user_sgpr, lds_bytes;
+    int ready;
+    int failed;
+} nvmtl_native_var;
 typedef struct { void *rp; void *pipe; void *layout; int has_depth; uint32_t dfmt; uint32_t stex_hi[2];
     void *rpv[4]; uint32_t cfmt;
     void *mod; uint32_t nvar, capvar; struct nvmtl_cvar { uint32_t l[3]; void *pipe; } *var;
@@ -49,23 +61,25 @@ typedef struct { void *rp; void *pipe; void *layout; int has_depth; uint32_t dfm
     uint32_t native_bda_user_data;   /* leading 64-bit BDA user-data words the push-constant block lowers to */
     uint32_t native_textures;        /* image/sampler bindings the module declares (any -> radv) */
     uint32_t native_other_bindings;  /* non-buffer, non-texture bindings (any -> radv) */
-    uint64_t native_isa_gpu_va;      /* where the ISA was placed in the native arena, or 0 until it is */
+    uint64_t native_isa_gpu_va;      /* first compiled variant's VMID B placement, or 0 until one is */
     /* Stage 2D: the pure Set-0 storage-buffer shape (metal2vulkan [[buffer(N)]] + 12-word grid push constants).
      * Filled at pipeline creation ONLY when NVMTL_COMPUTE_BACKEND=native is active on an eligible process; all
-     * zero otherwise. native_isa is a private copy of the decoded gfx1103 ISA uploaded to VMID B at commit. */
+     * zero otherwise. native_spv is a private copy of the un-lowered module; each native_var is compiled on demand
+     * for its threadgroup shape and its ISA uploaded to VMID B at commit. */
     uint32_t native_abi_kind;        /* nvmtl_native_abi_kind, or 0xFF when not classified */
     uint32_t native_eligible;        /* 1 when the facts passed the Stage 2D ABI gate */
     uint32_t native_refusal;         /* nvmtl_native_fallback reason when not eligible */
     uint32_t native_set0_bindings;   /* public Set-0 storage buffers the module declares */
-    uint32_t native_set0_ptr_sgprs;  /* 1 (32-bit high-window pointer) or 2 (64-bit GPUVA) */
+    uint32_t native_set0_ptr_sgprs;  /* 1 (32-bit high-window pointer) or 2 (64-bit GPUVA), from a compiled variant */
     uint32_t native_set0_user_sgpr;  /* where the set pointer lives in user data */
     uint32_t native_pc_mask;         /* used metal2vulkan grid push-constant members */
     uint32_t native_pc_count;        /* number of used push-constant words */
-    uint32_t native_user_sgpr;       /* COMPUTE_PGM_RSRC2.USER_SGPR */
+    uint32_t native_user_sgpr;       /* COMPUTE_PGM_RSRC2.USER_SGPR, from a compiled variant */
     uint32_t native_lds_bytes;
-    uint32_t *native_isa;            /* copied ISA dwords (malloc'd), freed in nvmtl_vk_pipeline_destroy */
-    uint32_t native_isa_dwords;
-    uint32_t native_rsrc1, native_rsrc2, native_rsrc3;
+    void *native_spv;                /* copied un-lowered SPIR-V (malloc'd), freed in nvmtl_vk_pipeline_destroy */
+    size_t native_spv_len;
+    nvmtl_native_var native_var[NVMTL_NATIVE_MAX_VAR];
+    uint32_t n_native_var;
 } nvk_pipeline;
 void nvmtl_vk_pipeline_destroy(nvk_pipeline *p);
 typedef struct { void *pool; nvk_buffer stage; } nvk_queue;

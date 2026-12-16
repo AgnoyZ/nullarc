@@ -2586,6 +2586,28 @@ static void test_abi_classifier(void)
     CHECK(!bad.has_push_constant);
     CHECK(nvmtl_native_abi_classify(&bad) == NVMTL_NATIVE_ABI_NONE);
 
+    /* Stage 2D regression: a PushConstant variable whose result id is 9 (== StorageClass::PushConstant). The
+     * reader used opcode 59 (OpVariable) as if it were OpLoad, so the variable's own storage-class word matched 9
+     * and corrupted pc_scalar_mask to 0xFFFFFFFF. OpLoad is 61; the mask must reflect only the access chain. */
+    static const uint32_t pc_var9_spv[] = {
+        0x07230203u, 0x00010000u, 0u, 16u, 0u,
+        (2u << 16) | 17u, 1u,                             /* OpCapability Shader */
+        (4u << 16) | 21u, 1u, 32u, 0u,                    /* OpTypeInt 32 0 -> %1 */
+        (14u << 16) | 30u, 2u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u,  /* OpTypeStruct %1 x12 -> %2 */
+        (4u << 16) | 32u, 3u, 9u, 2u,                     /* OpTypePointer PushConstant %2 -> %3 */
+        (4u << 16) | 59u, 3u, 9u, 9u,                     /* OpVariable %3 PushConstant -> %9 */
+        (4u << 16) | 43u, 1u, 10u, 3u,                    /* OpConstant %1 3 -> %10 */
+        (5u << 16) | 65u, 1u, 12u, 9u, 10u,               /* OpAccessChain %1 %12 %9 %10 (member 3) */
+    };
+    {
+        nvmtl_native_shader_facts pc9;
+        CHECK(nvmtl_native_facts_from_spirv(pc_var9_spv, sizeof pc_var9_spv, &pc9) == 1);
+        CHECK(pc9.has_push_constant);
+        CHECK_EQ_U32(pc9.pc_scalar_members, 12u);
+        CHECK_EQ_U32(pc9.pc_scalar_mask, 0x8u);
+        CHECK_EQ_U32(pc9.pc_scalar_used, 1u);
+    }
+
     /* Every kind and every verdict has a non-empty name. */
     for (int k = NVMTL_NATIVE_ABI_PUSH_CONSTANT_BDA; k <= NVMTL_NATIVE_ABI_SET0_STORAGE; k++) {
         const char *n = nvmtl_native_abi_kind_name((nvmtl_native_abi_kind)k);
