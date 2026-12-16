@@ -438,25 +438,25 @@ check-stage3-air-nir-phase1:
 stage3-air-nir-phase1:
 	@if [ -z "$(MESA_DIR)" ] || [ -z "$(MESA_BUILD)" ]; then \
 	    echo "stage3-air-nir-phase1: set MESA_DIR and MESA_BUILD (see docs/STAGE3-AIR-NIR-POC.md §2); skipping."; \
-	    exit 0; \
+	else \
+	    MESA_DIR=$(MESA_DIR) MESA_BUILD=$(MESA_BUILD) sh $(STAGE3_POC_DIR)/build.sh && \
+	    nice -n 15 $(STAGE3_P1_BIN) --all && \
+	    nice -n 15 $(STAGE3_P1_BIN) --fixture=tests/fixtures/stage3_air/vecadd.ll --tg=64,1,1 --repeat=50 --quiet && \
+	    nice -n 15 $(STAGE3_P1_BIN) --fixture=tests/fixtures/stage3_air/simdgroup_reduce.ll --tg=64,1,1 --repeat=50 --quiet && \
+	    nice -n 15 $(STAGE3_P1_BIN) --fixture=tests/fixtures/stage3_air/simdgroup_reduce.ll --tg=48,1,1 --repeat=50 --quiet && \
+	    nice -n 15 $(STAGE3_P1_BIN) --fixture=tests/fixtures/stage3_air/ptr_phi_store.ll --tg=64,1,1 --repeat=50 --quiet && \
+	    echo "stage3-air-nir-phase1: OK (G1/G2 for 4 shapes + G4 medians)"; \
 	fi
-	MESA_DIR=$(MESA_DIR) MESA_BUILD=$(MESA_BUILD) sh $(STAGE3_POC_DIR)/build.sh
-	$(STAGE3_P1_BIN) --all
-	$(STAGE3_P1_BIN) --fixture=tests/fixtures/stage3_air/vecadd.ll --tg=64,1,1 --repeat=50 --quiet
-	$(STAGE3_P1_BIN) --fixture=tests/fixtures/stage3_air/simdgroup_reduce.ll --tg=64,1,1 --repeat=50 --quiet
-	$(STAGE3_P1_BIN) --fixture=tests/fixtures/stage3_air/simdgroup_reduce.ll --tg=48,1,1 --repeat=50 --quiet
-	$(STAGE3_P1_BIN) --fixture=tests/fixtures/stage3_air/ptr_phi_store.ll --tg=64,1,1 --repeat=50 --quiet
-	@echo "stage3-air-nir-phase1: OK (G1/G2 for 4 shapes + G4 medians)"
 
 .PHONY: stage3-air-nir-poc
 stage3-air-nir-poc:
 	@if [ -z "$(MESA_DIR)" ] || [ -z "$(MESA_BUILD)" ]; then \
 	    echo "stage3-air-nir-poc: set MESA_DIR and MESA_BUILD (see docs/STAGE3-AIR-NIR-POC.md §2); skipping."; \
-	    exit 0; \
+	else \
+	    MESA_DIR=$(MESA_DIR) MESA_BUILD=$(MESA_BUILD) sh $(STAGE3_POC_DIR)/build.sh && \
+	    nice -n 15 $(STAGE3_POC_BIN) && \
+	    MESA_DIR=$(MESA_DIR) MESA_BUILD=$(MESA_BUILD) sh $(STAGE3_POC_DIR)/pass-matrix.sh; \
 	fi
-	MESA_DIR=$(MESA_DIR) MESA_BUILD=$(MESA_BUILD) sh $(STAGE3_POC_DIR)/build.sh
-	$(STAGE3_POC_BIN)
-	MESA_DIR=$(MESA_DIR) MESA_BUILD=$(MESA_BUILD) sh $(STAGE3_POC_DIR)/pass-matrix.sh
 
 # Stage 1B's standalone probe. It links the encoder and the live PhxBringup transport, so it can submit GPU work;
 # the ONLY target that runs it here is `native-compute-probe-dry-run`, which passes --dry-run: the probe returns

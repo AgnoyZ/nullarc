@@ -43,10 +43,9 @@ tests/fixtures/*
 !tests/fixtures/metal_capability_readback.json
 !tests/fixtures/packed_yuv422_support.tsv
 !tests/fixtures/translator/
+!tests/fixtures/translator/*.ll
 # Stage 3 Phase 1: hand-written AIR text fixtures, not captured logs (see docs/STAGE3-AIR-NIR-PHASE1.md)
 !tests/fixtures/stage3_air/
-!tests/fixtures/translator/
-# Stage 3 Phase 1: hand-written AIR text fixtures, not captured logs (see docs/STAGE3-AIR-NIR-PHASE1.md)
 !tests/fixtures/stage3_air/*.ll
 !tests/fixtures/ready-strict/
 !tests/fixtures/ready-strict/*.log

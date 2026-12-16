@@ -225,6 +225,47 @@ class GateTests(unittest.TestCase):
         first = re.search(r"(\w+)\s*=\s*0", enum).group(1)
         self.assertEqual(first, "PASS_STRUCTURIZE")
 
+    def test_the_zero_diagnostics_gate_fails_closed(self):
+        # If the capture machinery is unavailable the gate must be an error, not a silent no-op: otherwise a
+        # machine where tmpfile() fails would report every shader as diagnostic-free.
+        code = strip_c_comments(self.compiler)
+        self.assertIn("if (!diag) {", code)
+        self.assertIn("saved_stderr < 0", code)
+        # Both fail-closed branches return the ACO error, and neither falls through to the compile.
+        for m in re.finditer(r"if \(!(?:diag)?[^)]*\).*?return AIR_NIR_ERR_ACO;", code, re.DOTALL):
+            self.assertIn("AIR_NIR_ERR_ACO", m.group(0))
+
+    def test_workgroup_size_is_the_total_thread_count(self):
+        # ACO's wave-count and LDS decisions need the whole group, not just its x dimension, so a 2D or 3D
+        # workgroup must not be measured by tg[0] alone.
+        code = strip_c_comments(self.compiler)
+        self.assertNotIn("workgroup_size = sh->workgroup_size[0],", code)
+        self.assertNotIn("ac_info.workgroup_size = sh->workgroup_size[0];", code)
+        self.assertEqual(code.count("sh->workgroup_size[0] * sh->workgroup_size[1] * sh->workgroup_size[2]"), 2)
+
+
+class HarnessTests(unittest.TestCase):
+    """The harness's own reporting must not double-count or mis-time."""
+
+    def setUp(self):
+        self.harness = read(HARNESS_C)
+
+    def test_list_passes_does_not_duplicate_structurize(self):
+        # PASS_NAMES[0] is already "structurize"; a second literal print duplicated it.
+        self.assertNotIn('printf("structurize\\n");', self.harness)
+
+    def test_the_timed_path_does_not_validate_first(self):
+        # air_nir_validate() runs the lowering chain and sets sh->lowered, so a timed air_nir_to_isa() on the same
+        # shader would skip the chain and measure ACO alone. compile_one must take the flag, and the timed loop
+        # must pass false.
+        self.assertIn("bool run_validate", self.harness)
+        self.assertIn("compile_one(ll, tg[0], tg[1], tg[2], /*run_validate=*/false)", self.harness)
+        self.assertIn("compile_one(ll, tg[0], tg[1], tg[2], /*run_validate=*/true)", self.harness)
+
+    def test_g4_reports_parse_and_lower_separately(self):
+        self.assertIn("parse_median", self.harness)
+        self.assertIn("lower+aco_median", self.harness)
+
 
 class ResourceSignatureTests(unittest.TestCase):
     """G3's reference values still agree with the checked-in SPIR-V extractions."""

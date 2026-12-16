@@ -50,33 +50,58 @@ typedef struct {
    air_nir_stats stats;
    unsigned char *isa;
    size_t isa_len;
-   double ms;
+   /* G4's two phases, measured separately so the report can say what each costs:
+    *   parse_ms      air_nir_compile_text(): the AIR text front end
+    *   lower_aco_ms  air_nir_to_isa(): the whole NIR lowering chain plus aco_compile_shader() */
+   double parse_ms;
+   double lower_aco_ms;
 } result;
 
+static double
+ms_between(const struct timespec *a, const struct timespec *b)
+{
+   return (double)(b->tv_sec - a->tv_sec) * 1000.0 + (double)(b->tv_nsec - a->tv_nsec) / 1e6;
+}
+
+/*
+ * Compile one fixture.
+ *
+ * `run_validate` selects whether G1 runs. It must be true for the G1/G2 evidence and false for the G4 timing
+ * loop, and the reason is a real bug this parameter exists to prevent: air_nir_validate() runs the lowering chain
+ * and leaves sh->lowered set, so a timed air_nir_to_isa() on the same shader would skip the chain entirely and
+ * measure ACO alone. A timed run therefore always builds a fresh, un-lowered shader and lets air_nir_to_isa()
+ * do the lowering it is being timed for.
+ */
 static result
-compile_one(const char *ll, unsigned tg0, unsigned tg1, unsigned tg2)
+compile_one(const char *ll, unsigned tg0, unsigned tg1, unsigned tg2, bool run_validate)
 {
    result r = {0};
    air_nir_opts opts = {.stage = 1, .wave_size = 32, .tg = {tg0, tg1, tg2}, .flags = 0};
 
    air_nir_shader *sh = NULL;
+   struct timespec p0, p1, l0, l1;
+   clock_gettime(CLOCK_MONOTONIC, &p0);
    r.rc = air_nir_compile_text(ll, &opts, &sh, r.err, sizeof r.err);
+   clock_gettime(CLOCK_MONOTONIC, &p1);
+   r.parse_ms = ms_between(&p0, &p1);
    if (r.rc != AIR_NIR_OK)
       return r;
 
-   /* G1: validate on the built NIR and after every lowering step. */
-   r.rc = air_nir_validate(sh, r.err, sizeof r.err);
-   if (r.rc != AIR_NIR_OK) {
-      air_nir_free(sh);
-      return r;
+   if (run_validate) {
+      /* G1: validate on the built NIR and after every lowering step. This consumes the lowering chain, so the
+       * timed call below is not meaningful for this shader; callers that time pass run_validate = false. */
+      r.rc = air_nir_validate(sh, r.err, sizeof r.err);
+      if (r.rc != AIR_NIR_OK) {
+         air_nir_free(sh);
+         return r;
+      }
    }
 
-   /* G2: the timed call is the ACO compile; the validation above is not part of the cold-compile measurement. */
-   struct timespec t0, t1;
-   clock_gettime(CLOCK_MONOTONIC, &t0);
+   /* G2/G4: the lowering chain plus ACO, on a shader whose lowering has not already been done. */
+   clock_gettime(CLOCK_MONOTONIC, &l0);
    r.rc = air_nir_to_isa(sh, (void **)&r.isa, &r.isa_len, &r.stats, r.err, sizeof r.err);
-   clock_gettime(CLOCK_MONOTONIC, &t1);
-   r.ms = (double)(t1.tv_sec - t0.tv_sec) * 1000.0 + (double)(t1.tv_nsec - t0.tv_nsec) / 1e6;
+   clock_gettime(CLOCK_MONOTONIC, &l1);
+   r.lower_aco_ms = ms_between(&l0, &l1);
 
    air_nir_free(sh);
    return r;
@@ -177,7 +202,6 @@ main(int argc, char **argv)
    if (list) {
       for (unsigned i = 0; i < air_nir_num_passes(); i++)
          printf("%s\n", air_nir_pass_name(i));
-      printf("structurize\n");
       return 0;
    }
 
@@ -199,7 +223,7 @@ main(int argc, char **argv)
          }
          char label[64];
          snprintf(label, sizeof label, "%s@%ux%ux%u", fx->name, fx->tg[0], fx->tg[1], fx->tg[2]);
-         result r = compile_one(ll, fx->tg[0], fx->tg[1], fx->tg[2]);
+         result r = compile_one(ll, fx->tg[0], fx->tg[1], fx->tg[2], /*run_validate=*/true);
          free(ll);
          if (r.rc != AIR_NIR_OK) {
             printf("G2 %-18s FAIL rc=%d %s\n", label, r.rc, r.err);
@@ -226,7 +250,7 @@ main(int argc, char **argv)
     * libraries, then the measured runs. */
    if (getenv("AIR_NIR_NOWARM"))
       goto measured;
-   result warm = compile_one(ll, tg[0], tg[1], tg[2]);
+   result warm = compile_one(ll, tg[0], tg[1], tg[2], /*run_validate=*/true);
    if (warm.rc != AIR_NIR_OK) {
       printf("G2 %-18s FAIL rc=%d %s\n", fixture_path, warm.rc, warm.err);
       free(warm.isa);
@@ -236,19 +260,26 @@ main(int argc, char **argv)
    free(warm.isa);
 
 measured:;
-   double *times = repeat > 1 ? calloc(repeat, sizeof(double)) : NULL;
+   /* Every timed iteration builds a fresh, un-lowered shader (run_validate = false). That is what makes the
+    * lower_aco_ms column include the whole NIR lowering chain: air_nir_validate() would have set sh->lowered and
+    * air_nir_to_isa() would then skip straight to ACO. */
+   double *parse_t = repeat > 1 ? calloc(repeat, sizeof(double)) : NULL;
+   double *lower_t = repeat > 1 ? calloc(repeat, sizeof(double)) : NULL;
    result last = {0};
    for (unsigned i = 0; i < repeat; i++) {
-      result r = compile_one(ll, tg[0], tg[1], tg[2]);
+      result r = compile_one(ll, tg[0], tg[1], tg[2], /*run_validate=*/false);
       if (r.rc != AIR_NIR_OK) {
          printf("G2 %-18s FAIL rc=%d %s\n", fixture_path, r.rc, r.err);
          free(r.isa);
-         free(times);
+         free(parse_t);
+         free(lower_t);
          free(ll);
          return 1;
       }
-      if (times)
-         times[i] = r.ms;
+      if (parse_t) {
+         parse_t[i] = r.parse_ms;
+         lower_t[i] = r.lower_aco_ms;
+      }
       free(last.isa);
       last = r;
    }
@@ -257,16 +288,34 @@ measured:;
    print_stats(fixture_path, &last);
    if (dump_isa)
       print_isa(&last);
-   if (times) {
-      qsort(times, repeat, sizeof(double), cmp_double);
-      double sum = 0;
+   if (parse_t) {
+      /* Median and the 10th/90th percentile of each phase, plus the total. A percentile over a phase is only
+       * meaningful because both arrays are sorted independently; the total is reported as the median of the
+       * phase medians' sum only when the two are measured in the same iteration, which they are, so the median
+       * of (parse + lower) is computed from the per-iteration sums. */
+      double *total_t = calloc(repeat, sizeof(double));
       for (unsigned i = 0; i < repeat; i++)
-         sum += times[i];
-      printf("G4 %-18s runs=%u median=%.3fms p10=%.3fms p90=%.3fms mean=%.3fms\n", fixture_path, repeat,
-             times[repeat / 2], times[repeat / 10], times[(repeat * 9) / 10], sum / repeat);
-      free(times);
+         total_t[i] = parse_t[i] + lower_t[i];
+      qsort(parse_t, repeat, sizeof(double), cmp_double);
+      qsort(lower_t, repeat, sizeof(double), cmp_double);
+      qsort(total_t, repeat, sizeof(double), cmp_double);
+      double psum = 0, lsum = 0, tsum = 0;
+      for (unsigned i = 0; i < repeat; i++) {
+         psum += parse_t[i];
+         lsum += lower_t[i];
+         tsum += total_t[i];
+      }
+      printf("G4 %-18s runs=%u total_median=%.3fms total_p10=%.3fms total_p90=%.3fms total_mean=%.3fms\n",
+             fixture_path, repeat, total_t[repeat / 2], total_t[repeat / 10],
+             total_t[(repeat * 9) / 10], tsum / repeat);
+      printf("G4 %-18s parse_median=%.3fms lower+aco_median=%.3fms (parse_mean=%.3fms lower+aco_mean=%.3fms)\n",
+             fixture_path, parse_t[repeat / 2], lower_t[repeat / 2], psum / repeat, lsum / repeat);
+      free(total_t);
+      free(parse_t);
+      free(lower_t);
    } else {
-      printf("G4 %-18s ms=%.3f\n", fixture_path, last.ms);
+      printf("G4 %-18s parse=%.3fms lower+aco=%.3fms total=%.3fms\n", fixture_path, last.parse_ms,
+             last.lower_aco_ms, last.parse_ms + last.lower_aco_ms);
    }
    free(last.isa);
    return 0;
