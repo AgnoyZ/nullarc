@@ -393,6 +393,37 @@ check-nmplugin-compile:
 	    -I$(VULKAN_HEADERS) -Isrc/nmplugin -fsyntax-only src/nmplugin/NVMTLDevice.m
 	@echo "check-nmplugin-compile: OK (NVMTLDevice.m + nvmtl_vk.c, syntax only, no bundle written)"
 
+# Stage 3 Phase 0: the AIR -> NIR -> ACO harness. Two halves, deliberately separate:
+#
+#   check-stage3-air-nir-poc   ALWAYS runs. It asserts the shape of the harness and that its resource-signature
+#                              expectations still agree with the checked-in SPIR-V extraction
+#                              (src/nmplugin/nvmtl_gfx1103_vecadd_u32.h). No Mesa, no compiler libraries, no link.
+#
+#   stage3-air-nir-poc         Runs only when MESA_DIR and MESA_BUILD are set. It builds and runs the real harness
+#                              against an external Mesa tree. Mesa lives outside the repository by design: libnir and
+#                              libaco are `build_by_default : false` internal targets with no install rule, so a
+#                              checkout plus a build is a prerequisite, not a dependency this Makefile can assume.
+#
+# Neither half opens a device, a Vulkan instance, a BO or a queue, and neither touches the live bundle, the trust
+# list, the AuxKC, EFI or NVRAM. See docs/STAGE3-AIR-NIR-POC.md.
+STAGE3_POC_DIR = tools/stage3_air_nir_poc
+STAGE3_POC_BIN = $(STAGE3_POC_DIR)/air_nir_poc
+
+.PHONY: check-stage3-air-nir-poc
+check-stage3-air-nir-poc:
+	python3 -B tests/test_stage3_air_nir_poc.py
+	@echo "check-stage3-air-nir-poc: OK (harness shape + SPIR-V resource-signature agreement, no Mesa needed)"
+
+.PHONY: stage3-air-nir-poc
+stage3-air-nir-poc:
+	@if [ -z "$(MESA_DIR)" ] || [ -z "$(MESA_BUILD)" ]; then \
+	    echo "stage3-air-nir-poc: set MESA_DIR and MESA_BUILD (see docs/STAGE3-AIR-NIR-POC.md §2); skipping."; \
+	    exit 0; \
+	fi
+	MESA_DIR=$(MESA_DIR) MESA_BUILD=$(MESA_BUILD) sh $(STAGE3_POC_DIR)/build.sh
+	$(STAGE3_POC_BIN)
+	MESA_DIR=$(MESA_DIR) MESA_BUILD=$(MESA_BUILD) sh $(STAGE3_POC_DIR)/pass-matrix.sh
+
 # Stage 1B's standalone probe. It links the encoder and the live PhxBringup transport, so it can submit GPU work;
 # the ONLY target that runs it here is `native-compute-probe-dry-run`, which passes --dry-run: the probe returns
 # before the first IOKit call, so it encodes and walks the IB and opens no device. Never run the binary without
@@ -690,6 +721,7 @@ test: $(TESTS) build/phx_surface_accept
 	python3 -B tests/test_nmplugin_app_profile_wiring.py
 	python3 -B tests/test_nmplugin_nmxvt_registration.py
 	python3 -B tests/test_nmplugin_wave_size.py
+	python3 -B tests/test_stage3_air_nir_poc.py
 	python3 -B tests/test_nmplugin_cswave32_mock.py
 	python3 -B tests/test_build34_wait_deadline.py
 	python3 -B tests/test_build34_ring_backpressure.py
