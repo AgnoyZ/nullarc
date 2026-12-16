@@ -11,6 +11,7 @@
 #include "nvmtl_vk.h"
 #include "nvmtl_cmd_refusal.h"
 #include "nvmtl_completion.h"
+#include "nvmtl_native_driver.h"   /* P0 zero-copy: nvmtl_vk_native_buf_* helpers and the native record surface */
 
 static inline NSMutableData *nvmtl_fc_storage(NSUInteger count) {
     const NSUInteger stride = 2 * sizeof(uint32_t) + sizeof(void *) + 16;
@@ -22,7 +23,8 @@ static inline NSMutableData *nvmtl_fc_storage(NSUInteger count) {
     void *_hostPtr; size_t _hostLen; id _hostDealloc;
     NVMTLHeap *_subHeap; NSUInteger _subCharge; BOOL _aliased;
     nvk_buffer _shadow; int _syncOut; int _zshadow;
-    NSUInteger _dirtyLo, _dirtyHi; } @end
+    NSUInteger _dirtyLo, _dirtyHi;
+    void *_nativeBuf;   /* P0 zero-copy: opaque nvmtl_native_buf * (persistent VMID B BO), NULL on the radv/staged path */ } @end
 #include <sched.h>
 static inline void nvmtl_buf_settle(NVMTLBuffer *b) {
     if (!__atomic_load_n(&b->_zshadow, __ATOMIC_ACQUIRE)) return;
@@ -32,7 +34,15 @@ static inline void nvmtl_buf_settle(NVMTLBuffer *b) {
         __atomic_store_n(&b->_zshadow, 0, __ATOMIC_RELEASE); return; }
     while (__atomic_load_n(&b->_zshadow, __ATOMIC_ACQUIRE) == 2) sched_yield();
 }
-static inline void *nvmtl_buf_cpu(NVMTLBuffer *b) { nvmtl_buf_settle(b); return b->_shadow.map ? b->_shadow.map : b->_b.map; }
+static inline void *nvmtl_buf_cpu(NVMTLBuffer *b) {
+    nvmtl_buf_settle(b);
+    if (b->_shadow.map) return b->_shadow.map;
+    if (b->_nativeBuf) {
+        void *h = nvmtl_vk_native_buf_host(b->_nativeBuf);
+        if (h) { nvmtl_vk_native_buf_touch(b->_nativeBuf); return h; }
+    }
+    return b->_b.map;
+}
 // One retired backing: the previous root image + host buffer (+ any view handles rebuilt away from them), kept
 // alive until the root texture itself dies. An in-flight command buffer that retained the root may still hold the
 // old VkImage/VkImageView handles; freeing them here (instead of at the swap) is what makes the lazy in-place

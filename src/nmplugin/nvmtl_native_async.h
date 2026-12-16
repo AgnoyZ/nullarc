@@ -183,9 +183,11 @@ typedef struct {
     uint64_t backpressure_waits;    /* submit calls that had to wait for a ring slot */
     uint64_t bytes_staged_in;
     uint64_t bytes_staged_out;
+    uint64_t staged_copies;         /* number of host <-> VMID B staging copies actually performed */
     uint64_t dispatches;
     uint64_t set0_tables_written;
     uint64_t zero_copy_binds;
+    uint64_t zero_copy_bindings;    /* P0: zero-copy binding count (is_native_backed = 1), same events as zero_copy_binds */
     uint64_t bo_allocs;
     uint64_t bo_pool_hits;
     uint64_t bo_frees;
