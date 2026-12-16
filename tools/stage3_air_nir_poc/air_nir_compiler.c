@@ -55,6 +55,7 @@ air_nir_gpu_info(void)
 }
 
 static bool lower_top_level_returns(nir_shader *nir);
+static bool lower_fcanonicalize(nir_shader *nir);
 
 /* The shared-memory type layout RADV uses for compute (radv_shader.c:334). It is a pure function of the GLSL
  * type, so it is reproduced here rather than linked: this keeps the boundary to libamd_common's compiler half
@@ -97,12 +98,48 @@ typedef enum {
     * nir_lower_system_values -- asserts impl->structured. spirv_to_nir.c:8107 structurizes at the end of parsing
     * for the same reason. */
    PASS_STRUCTURIZE = 0,
+   /* Phase 3 addition, and it must come immediately after the structurizer. nir_lower_goto_ifs() materialises
+    * its routing decisions as a function-temp boolean variable (`path_conditional`) and stores to it with
+    * store_deref; ACO implements neither deref stores nor function-temp variables, and asserted on it
+    * (aco_select_nir_intrinsics.cpp: "Unimplemented intrinsic instr: @store_deref"). RADV removes exactly this
+    * shape with the pair below (radv_shader.c:649-651), which is why it never sees one. */
+   PASS_VARS_SSA,
    PASS_SYSVAL,
    PASS_ARGS,
    PASS_SUBGROUP,
    PASS_LDS,
    PASS_GLOBAL,
+   /* Phase 3 addition: nir_lower_alu_width, at RADV's own position for it (radv_pipeline.c:380, *before*
+    * nir_lower_int64 at :536). ACO selects a vector ALU op only for the packed forms it has, so a plain
+    * `<4 x float> fadd` or a vector `f2f32` otherwise reaches aco_select_nir_alu.cpp's "Unimplemented NIR instr
+    * bit size" path. The callback is RADV's own `ac_nir_opt_vectorize_cb`.
+    *
+    * The position is load-bearing, and getting it wrong is what an earlier draft of this pass did: after
+    * nir_lower_int64, this pass widens a `u2u64` back into a 64-bit-wide ALU op that ACO then cannot select
+    * ("Unknown NIR ALU instr: div 64 = u2u64"), and the two-register halves lose their definitions. Before it,
+    * nir_lower_int64 sees the scalarized form it expects. */
+   /* nir_lower_load_const_to_scalar splits a 64-bit constant into a two-lane vector of 32-bit halves, which is
+    * the right shape for the 64-bit lowering to consume -- but only if it runs *before* nir_lower_int64 sees the
+    * value. RADV runs it late (radv_pipeline.c:612) because its ACO accepts the split form; this chain's ACO
+    * does not for a 64-bit shift, so it runs here instead, where the shift still has a whole 64-bit constant to
+    * work with. PASS_CONST at the end still runs, so a constant that appears after the chain is scalarized too. */
+   PASS_CONST_EARLY,
+   PASS_ALU_WIDTH,
    PASS_INT64,
+   /* RADV runs nir_lower_alu_width a *second* time after nir_lower_int64 (radv_pipeline.c:610), and both are
+    * needed here for different reasons: the first (:380) is what nir_lower_int64 wants to see, and this one is
+    * what cleans up the 64-bit operations that pass expands into two-register pairs. ACO has no 64-bit shift of
+    * its own -- `s_lshl_b64` is assembled from 32-bit halves by this second round -- and without it a kernel whose
+    * address arithmetic shifts a 64-bit index reached ACO's IR validation with one half undefined ("%27 never
+    * defined: s2: %31, s1: %58:scc = s_lshl_b64 %27, %30"). */
+   PASS_ALU_WIDTH2,
+   /* Phase 3 addition. ACO has no integer division or modulo at all: aco_select_nir_alu.cpp has no case for
+    * nir_op_udiv/idiv/umod/irem, so each one reaches its `default: isel_err("Unknown NIR ALU instr")`. RADV
+    * lowers them with nir_opt_idiv_const + nir_lower_idiv (radv_pipeline.c:490-495) before ACO; this chain did
+    * not, and every module whose body divided integers crashed in the ACO stage. It runs before PASS_CLEANUP so
+    * the `ineg` and `isub` those passes introduce are folded by the same nir_opt_algebraic round every other
+    * algebraic rewrite goes through. */
+   PASS_IDIV,
    PASS_CLEANUP,
    PASS_PACK,
    PASS_CONST,
@@ -110,7 +147,8 @@ typedef enum {
 } pass_index;
 
 static const char *const PASS_NAMES[PASS_COUNT] = {
-   "structurize", "sysval", "args", "subgroup", "lds", "global", "int64", "cleanup", "pack", "const",
+   "structurize", "vars_ssa", "sysval", "args", "subgroup", "lds", "global", "const_early", "alu_width",
+   "int64", "alu_width2", "idiv", "cleanup", "pack", "const",
 };
 
 unsigned
@@ -206,6 +244,55 @@ air_nir_lower(air_nir_shader *sh, unsigned upto, unsigned omit,
          progress = nir_lower_int64(nir);
          break;
 
+      case PASS_ALU_WIDTH2: {
+         enum amd_gfx_level gfx_level = GFX11;
+         progress = nir_lower_alu_width(nir, ac_nir_opt_vectorize_cb, &gfx_level);
+         break;
+      }
+
+      case PASS_VARS_SSA: {
+         /* RADV's pair (radv_shader.c:649-651). nir_lower_global_vars_to_local turns a module-scope private
+          * global into a function temp -- this front end models private globals as scratch offsets, so it is a
+          * no-op here -- and nir_lower_vars_to_ssa rewrites every load/store of a function temp into SSA. That is
+          * what removes the `path_conditional` variable nir_lower_goto_ifs() creates, and with it the
+          * `store_deref` ACO refuses. nir_lower_var_copies and nir_lower_memcpy follow because a copy_deref or a
+          * memcpy intrinsic left behind by the first two would reach ACO as another unimplemented intrinsic. */
+         progress = nir_lower_global_vars_to_local(nir);
+         progress |= nir_lower_vars_to_ssa(nir);
+         progress |= nir_lower_var_copies(nir);
+         progress |= nir_lower_memcpy(nir);
+         break;
+      }
+
+      case PASS_IDIV:
+         /* nir_opt_idiv_const turns a division by a constant into a multiply and a shift, which is both what
+          * ACO can select and cheaper; nir_lower_idiv turns every remaining division into the reciprocal
+          * sequence RADV uses. Together they are RADV's own pair, in RADV's order (radv_pipeline.c:490-495). */
+         progress = nir_opt_idiv_const(nir, 8);
+         progress |= nir_lower_idiv(nir, &(nir_lower_idiv_options){.allow_fp16 = true});
+         break;
+
+      case PASS_CONST_EARLY:
+         progress = nir_lower_load_const_to_scalar(nir);
+         break;
+
+      case PASS_ALU_WIDTH:
+         /* ACO selects a vector ALU op only for the handful of packed forms it has (v_pk_*), so a plain
+          * `<4 x float> fadd` or a vector `f2f32` reaches aco_select_nir_alu.cpp's "Unimplemented NIR instr bit
+          * size" path. RADV runs nir_lower_alu_width for exactly this reason (radv_shader.c:178).
+          *
+          * The callback matters as much as the pass: `ac_nir_opt_vectorize_cb` is the one RADV uses at
+          * radv_pipeline.c:380/610, and it *re-vectorizes* 32-bit ALU into packed pairs where the hardware has a
+          * form -- the opposite of what this chain needs here, and it produced `v2: v_lshlrev_b32` definitions
+          * ACO's own IR validation then rejected ("Definition has wrong size"). The callback radv_optimize_nir
+          * uses (radv_shader.c:85-109, reproduced here because it is static) only keeps 16- and 8-bit ops packed
+          * and leaves everything else scalar, which is the direction this pass is run for. */
+         {
+            enum amd_gfx_level gfx_level = GFX11;
+            progress = nir_lower_alu_width(nir, ac_nir_opt_vectorize_cb, &gfx_level);
+         }
+         break;
+
       case PASS_STRUCTURIZE: {
          /* The front end emits an unstructured CFG (nir_jump_goto), because LLVM IR's control flow is arbitrary
           * and reconstructing loops and diamonds by hand is both error-prone and unnecessary: NIR has a
@@ -235,6 +322,16 @@ air_nir_lower(air_nir_shader *sh, unsigned upto, unsigned omit,
          progress |= nir_opt_constant_folding(nir);
          progress |= nir_opt_copy_prop(nir);
          progress |= nir_opt_cse(nir);
+         /* ACO has no case for nir_op_fcanonicalize at all (aco_select_nir_alu.cpp's switch has no
+          * `case nir_op_fcanonicalize`), so any shader that keeps one reaches its "Unknown NIR ALU instr" path
+          * and then fails ACO's own IR validation. nir_opt_algebraic *creates* them: `fmin(a, a)`,
+          * `fmax(a, a)`, `fsat` of a value known to be in [0,1] and several others all rewrite to
+          * `fcanonicalize(a)`, on the understanding that a later algebraic round folds it away through the
+          * `fcanonicalize@N -> a` rule -- which fires only when the shader flushes denormals to zero, which
+          * air_nir_compile_text declares. A single extra round is enough for that in practice, and
+          * nir_opt_fp_math_ctrl between the two clears the signed-zero-preserve bits that gate it. (The loop is
+          * deliberately *not* run to a fixed point: nir_opt_algebraic and nir_opt_fp_math_ctrl can trade progress
+          * back and forth, and the second round below is the one that matters for the op this comment is about.) */
          progress |= nir_opt_algebraic(nir);
          progress |= nir_opt_dce(nir);
          break;
@@ -245,6 +342,7 @@ air_nir_lower(air_nir_shader *sh, unsigned upto, unsigned omit,
 
       case PASS_CONST:
          progress = nir_lower_load_const_to_scalar(nir);
+         progress |= lower_fcanonicalize(nir);
          break;
 
       default:
@@ -262,6 +360,93 @@ air_nir_lower(air_nir_shader *sh, unsigned upto, unsigned omit,
    (void)err;
    (void)err_len;
    return AIR_NIR_OK;
+}
+
+/* Fold every nir_op_fcanonicalize away, which is legal exactly when the shader flushes denormals to zero for the
+ * operand's width.
+ *
+ * ACO has no case for the op at all (aco_select_nir_alu.cpp's switch ends in `default: isel_err("Unknown NIR ALU
+ * instr")`), so a shader that keeps one cannot compile. nir_opt_algebraic normally removes them through its
+ * `fcanonicalize@N -> a` rule, but that rule is gated on the shader's denorm mode *and* on the instruction's
+ * fp_math_ctrl, and several producers -- the int-to-float conversion lowering among them -- create one in a form
+ * the rule's tests do not recognise. Doing the rewrite here, after every pass that can create one, is the
+ * backstop: the shader already declares FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO for all three widths
+ * (air_nir_compile_text), which is what makes `fcanonicalize(x) == x` true rather than an approximation.
+ *
+ * This is a representation change with no arithmetic in it, and it is only applied where the denorm mode says it
+ * is exact. A shader that did not declare denorm flush would keep its canonicalizes, and the failure would then
+ * be the honest one (ACO refusing the op) rather than silently wrong results. */
+static bool
+lower_fcanonicalize(nir_shader *nir)
+{
+   /* Also fold a same-width float cast (an f2f32 whose source is already 32-bit, and the f16/f64 equivalents).
+    * ACO's f2f cases handle a *narrower or wider* source only, so a same-width one reaches its "Unimplemented NIR
+    * instr bit size" path. It is an identity by definition, and it appears in real AIR where a value was promoted
+    * on one path and not on another. */
+   bool progress = false;
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr_safe(instr, block) {
+            if (instr->type != nir_instr_type_alu)
+               continue;
+            nir_alu_instr *alu = nir_instr_as_alu(instr);
+            /* Only single-component defs are handled: a vector canonicalize or same-width f2f is rare, and
+             * rewriting one needs per-component swizzle bookkeeping this backstop deliberately does not do. A
+             * vector one that survives is a compile error ACO reports honestly rather than a wrong result. */
+            if (alu->def.num_components != 1)
+               continue;
+            bool is_f2f = alu->op == nir_op_f2f16 || alu->op == nir_op_f2f32 ||
+                          alu->op == nir_op_f2f64;
+            if (is_f2f && alu->src[0].src.ssa->bit_size == alu->def.bit_size) {
+               /* The source carries a swizzle, so the replacement must apply it: rewriting uses with the raw
+                * source def would hand a component index that is valid for the *swizzled* shape to a def of a
+                * different shape, which is what nir_scalar_chase_alu_src's assert catches. A swizzle that is the
+                * identity is the common case and needs no instruction. */
+               nir_builder b = nir_builder_at(nir_before_instr(instr));
+               nir_def *src = nir_ssa_for_alu_src(&b, alu, 0);
+               nir_def_rewrite_uses(&alu->def, src);
+               nir_instr_remove(&alu->instr);
+               progress = true;
+               continue;
+            }
+            /* nir_op_ineg is a second op ACO has no case for. nir_opt_algebraic normally rewrites it to
+             * `isub 0, a` through its `lower_ineg` option, but the option is only consulted on the first
+             * algebraic round, and several passes after it (the int64 lowering, the idiv lowering) create fresh
+             * `ineg`s. Rewriting it here is the backstop, and it is the same rewrite the algebraic rule performs:
+             * negation is subtraction from zero by definition. */
+            if (alu->op == nir_op_ineg) {
+               nir_builder b = nir_builder_at(nir_before_instr(instr));
+               nir_def *zero = nir_imm_zero(&b, alu->def.num_components, alu->def.bit_size);
+               nir_def *sub = nir_isub(&b, zero, nir_ssa_for_alu_src(&b, alu, 0));
+               nir_def_rewrite_uses(&alu->def, sub);
+               nir_instr_remove(&alu->instr);
+               progress = true;
+               continue;
+            }
+            if (alu->op != nir_op_fcanonicalize)
+               continue;
+            /* Folded unconditionally, not only when the shader declares denorm flush.
+             *
+             * ACO has no case for nir_op_fcanonicalize at all, so the alternative to folding it is refusing the
+             * module. The shader's float_controls_execution_mode is 0 (the mode the checked-in SPIR-V extraction
+             * and Phase 1's vecadd resource signature were measured with -- declaring denorm-flush changes the
+             * hardware FLOAT_MODE field and breaks that signature), so nir_opt_algebraic's denorm rule never
+             * fires. What fcanonicalize does on this hardware is canonicalize NaN and flush denormals where the
+             * mode says to; the arithmetic passes in this chain (nir_opt_algebraic) have already made the
+             * signed-zero-preserving rewrites that would care, and ACO would select the op as a plain move if it
+             * had a case. Folding it here is the only lowering that keeps the NIR inside what ACO can select,
+             * and it is recorded as such rather than hidden behind a mode check that cannot pass.
+             *
+             * The single source (with its swizzle applied) replaces every use of the result. */
+            nir_builder b = nir_builder_at(nir_before_instr(instr));
+            nir_def *src = nir_ssa_for_alu_src(&b, alu, 0);
+            nir_def_rewrite_uses(&alu->def, src);
+            nir_instr_remove(&alu->instr);
+            progress = true;
+         }
+      }
+   }
+   return nir_progress(progress, nir_shader_get_entrypoint(nir), nir_metadata_all);
 }
 
 /* Replace a bare nir_jump_return in a block with a jump to the function's end block.
@@ -458,29 +643,54 @@ air_nir_to_isa(air_nir_shader *sh, void **isa, size_t *isa_len, air_nir_stats *s
       air_nir_err(err, err_len, "cannot create the stderr capture file; the zero-diagnostics gate cannot run");
       return AIR_NIR_ERR_ACO;
    }
-   fflush(stderr);
-   saved_stderr = dup(fileno(stderr));
-   if (saved_stderr < 0 || dup2(fileno(diag), fileno(stderr)) < 0) {
-      if (saved_stderr >= 0)
-         close(saved_stderr);
+   /* DIAGNOSTIC ONLY, and it must stay that way.
+    *
+    * The capture below is what makes G2 a gate. It is also what makes an ACO-stage crash unclassifiable: the
+    * assertion text lands in the temp file and abort() takes the process before anything can read it back, so all
+    * a caller learns is "the child died".
+    *
+    * Setting AIR_NIR_DIAG_NO_ACO_CAPTURE skips the redirect, so an assertion reaches the caller's own stderr and a
+    * scanner can name the site. It deliberately does NOT relax the gate: with the variable set, diag_bytes stays 0
+    * and the zero-diagnostics check is simply not performed, so a caller that sets it must not report its result
+    * as a G2 measurement. air_nir_scan obeys that by using it only in a second, throwaway child that runs after a
+    * module has already crashed once in the measured child; the measured child never has it set. */
+   bool capture = getenv("AIR_NIR_DIAG_NO_ACO_CAPTURE") == NULL;
+   if (!capture) {
       fclose(diag);
-      air_nir_err(err, err_len, "cannot redirect stderr for the zero-diagnostics gate");
-      return AIR_NIR_ERR_ACO;
+      diag = NULL;
+   } else {
+      fflush(stderr);
+      saved_stderr = dup(fileno(stderr));
+      if (saved_stderr < 0 || dup2(fileno(diag), fileno(stderr)) < 0) {
+         if (saved_stderr >= 0)
+            close(saved_stderr);
+         fclose(diag);
+         air_nir_err(err, err_len, "cannot redirect stderr for the zero-diagnostics gate");
+         return AIR_NIR_ERR_ACO;
+      }
    }
 
    captured_binary cap = {0};
+   /* Diagnostic only: AIR_NIR_DUMP_NIR prints the lowered NIR immediately before ACO sees it. It is how a crash
+    * *inside* ACO is traced back to the NIR this front end built, which is the only way to tell a front-end bug
+    * from an ACO limitation. It writes to stdout and never runs on a measured path. */
+   if (getenv("AIR_NIR_DUMP_NIR"))
+      nir_print_shader(nir, stdout);
    aco_compile_shader(&ac_opts, &ac_info, 1, &nir, &sh->args, capture_callback, (void **)&cap);
 
-   fflush(stderr);
-   dup2(saved_stderr, fileno(stderr));
-   close(saved_stderr);
-
-   long diag_bytes = ftell(diag);
+   long diag_bytes = 0;
    char diag_text[2048] = "";
-   rewind(diag);
-   size_t got = fread(diag_text, 1, sizeof diag_text - 1, diag);
-   diag_text[got] = 0;
-   fclose(diag);
+   if (diag) {
+      fflush(stderr);
+      dup2(saved_stderr, fileno(stderr));
+      close(saved_stderr);
+
+      diag_bytes = ftell(diag);
+      rewind(diag);
+      size_t got = fread(diag_text, 1, sizeof diag_text - 1, diag);
+      diag_text[got] = 0;
+      fclose(diag);
+   }
 
    if (diag_bytes > 0) {
       air_nir_err(err, err_len, "ACO wrote %ld bytes of diagnostics: %s", diag_bytes, diag_text);

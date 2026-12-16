@@ -13,7 +13,7 @@
  *
  * Usage:
  *   air_nir_scan --dir=<path> [--limit=N] [--offset=N] [--top=30] [--buffer-only]
- *                [--max-file-bytes=N] [--tg=64,1,1] [--quiet]
+ *                [--max-file-bytes=N] [--tg=64,1,1] [--quiet] [--crash-sites]
  *
  * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
  */
@@ -25,6 +25,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/mman.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -77,6 +78,102 @@ read_capped(const char *path, size_t cap, size_t *out_len)
    }
    fclose(f);
    return buf;
+}
+
+/* ---- crash sites ---------------------------------------------------------------------------------------- *
+ *
+ * A crash is a module that reached a Mesa assertion. Classifying one requires knowing *where* it died, and the
+ * only source for that is the assertion message the child wrote to stderr before abort(). This section extracts
+ * that message and reduces it to a report-safe form:
+ *
+ *   "Assertion failed: (src_bit_size == bit_size), function f, file nir_builder.c, line 98."
+ *      -> "nir_builder.c:98  (src_bit_size == bit_size)"
+ *
+ * The filter is a whitelist, applied to every byte that is printed: the file must be a bare basename ending in a
+ * C source suffix with no path separator, and the expression may only contain lowercase letters, digits, '_',
+ * spaces and C operators. An identifier with an uppercase letter -- the shape every Apple symbol and every named
+ * aggregate has -- therefore cannot pass. Anything else becomes `<filtered>`. The module path is never printed.
+ */
+static bool
+crash_file_is_generic(const char *file)
+{
+   size_t n = strlen(file);
+   if (n < 3 || n > 64)
+      return false;
+   const char *dot = strrchr(file, '.');
+   if (!dot || (strcmp(dot, ".c") != 0 && strcmp(dot, ".cc") != 0 && strcmp(dot, ".cpp") != 0 &&
+                strcmp(dot, ".h") != 0 && strcmp(dot, ".hpp") != 0))
+      return false;
+   for (const char *p = file; *p; p++)
+      if (!(islower((unsigned char)*p) || isdigit((unsigned char)*p) || *p == '_' || *p == '.' || *p == '-'))
+         return false;
+   return true;
+}
+
+static bool
+crash_expr_is_generic(const char *expr)
+{
+   size_t n = strlen(expr);
+   if (n == 0 || n > 120)
+      return false;
+   for (const char *p = expr; *p; p++) {
+      char c = *p;
+      if (islower((unsigned char)c) || isdigit((unsigned char)c) || c == '_' || c == ' ' || c == '.' ||
+          c == '(' || c == ')' || c == '[' || c == ']' || c == '=' || c == '!' || c == '<' || c == '>' ||
+          c == '&' || c == '|' || c == '+' || c == '-' || c == '*' || c == '/' || c == '?' || c == ':' ||
+          c == ',' || c == '\'')
+         continue;
+      return false;
+   }
+   return true;
+}
+
+static void
+crash_site_of(const char *stderr_text, char *out, size_t out_len)
+{
+   out[0] = 0;
+   if (!stderr_text || !*stderr_text)
+      return;
+
+   const char *a = strstr(stderr_text, "Assertion failed: ");
+   if (a) {
+      a += strlen("Assertion failed: ");
+      char expr[160] = "";
+      if (*a == '(') {
+         const char *e = strchr(a + 1, ')');
+         if (e && (size_t)(e - a - 1) < sizeof expr) {
+            memcpy(expr, a + 1, (size_t)(e - a - 1));
+            expr[e - a - 1] = 0;
+         }
+      }
+      char file[80] = "";
+      long line = -1;
+      const char *fp = strstr(a, "file ");
+      if (fp) {
+         fp += 5;
+         size_t k = 0;
+         while (fp[k] && fp[k] != ',' && k + 1 < sizeof file) {
+            file[k] = fp[k];
+            k++;
+         }
+         file[k] = 0;
+      }
+      const char *lp = strstr(a, "line ");
+      if (lp)
+         line = strtol(lp + 5, NULL, 10);
+      if (file[0] && crash_file_is_generic(file) && line > 0) {
+         if (expr[0] && crash_expr_is_generic(expr))
+            snprintf(out, out_len, "%s:%ld  (%s)", file, line, expr);
+         else
+            snprintf(out, out_len, "%s:%ld", file, line);
+         return;
+      }
+   }
+   if (strstr(stderr_text, "UNREACHABLE") || strstr(stderr_text, "unreachable")) {
+      snprintf(out, out_len, "unreachable");
+      return;
+   }
+   snprintf(out, out_len, "<filtered>");
 }
 
 /* ---- histogram ------------------------------------------------------------------------------------------ */
@@ -559,6 +656,7 @@ classify_module(const char *text, module_class *mc)
 typedef struct {
    int rc;              /* 0 = reached ACO, else the ABI status of the first failure */
    unsigned parse, g1, g2;   /* 1 when that stage passed */
+   unsigned stage;      /* the last stage the child entered, for a crash report */
    double ms_compile;
    char cause[256];     /* normalised cause of the first failure, empty on success */
    char raw[512];       /* the front end's own message, for AIR_SCAN_VERBOSE */
@@ -583,8 +681,15 @@ typedef struct {
    histogram hist_bo;
    histogram codes_all;
    histogram codes_bo;
+   /* Phase 3: the crash classification, keyed on "<stage>:<Mesa source basename>:<line> (expr)". */
+   histogram crash_sites;
+   histogram crash_sites_bo;
 
    double ms_compile;
+
+   /* Set by --crash-sites: classify an ACO-stage crash by re-running the module with the G2 stderr capture
+    * disabled, in a throwaway child. */
+   bool diagnose_crashes;
 } scan_state;
 
 static void
@@ -595,10 +700,13 @@ note_code(histogram *h, int rc)
    hist_add(h, key);
 }
 
+/* The stage names a crash report may print. They are this tool's own words, not anything from a module. */
+static const char *const STAGE_NAMES[] = {"parse", "g1", "aco"};
+
 /* `text` is borrowed: the caller already read and classified the module, so it is not read twice (the corpus is
  * 1.1 GB across 12,372 files and a second pass would double the scan's I/O for nothing). */
 static void
-scan_one_inner(const char *text, const module_class *mc, scan_child_report *out)
+scan_one_inner(const char *text, const module_class *mc, scan_child_report *out, unsigned *stage)
 {
    memset(out, 0, sizeof *out);
 
@@ -610,6 +718,9 @@ scan_one_inner(const char *text, const module_class *mc, scan_child_report *out)
    char err[1024] = "";
    air_nir_shader *sh = NULL;
    double t0 = now_ms();
+   out->stage = 0;
+   if (stage)
+      *stage = 0;
    int rc = air_nir_compile_text(text, &opts, &sh, err, sizeof err);
    if (rc != AIR_NIR_OK) {
       out->rc = rc;
@@ -620,6 +731,9 @@ scan_one_inner(const char *text, const module_class *mc, scan_child_report *out)
    }
    out->parse = 1;
 
+   out->stage = 1;
+   if (stage)
+      *stage = 1;
    rc = air_nir_validate(sh, err, sizeof err);
    if (rc != AIR_NIR_OK) {
       out->rc = rc;
@@ -644,6 +758,9 @@ scan_one_inner(const char *text, const module_class *mc, scan_child_report *out)
    void *isa = NULL;
    size_t isa_len = 0;
    air_nir_stats stats;
+   out->stage = 2;
+   if (stage)
+      *stage = 2;
    rc = air_nir_to_isa(sh, &isa, &isa_len, &stats, err, sizeof err);
    if (rc != AIR_NIR_OK) {
       out->rc = rc;
@@ -656,6 +773,70 @@ scan_one_inner(const char *text, const module_class *mc, scan_child_report *out)
    out->ms_compile = now_ms() - t0;
 }
 
+/* A module that died in the ACO stage died with its assertion text inside air_nir_to_isa()'s own stderr capture,
+ * so the measured child cannot say where. This runs the module a second time in a throwaway child with
+ * AIR_NIR_DIAG_NO_ACO_CAPTURE set, which lets the assertion reach this child's stderr; the parent reduces it
+ * through crash_site_of() exactly like the parse-stage case.
+ *
+ * It is strictly a diagnostic: it runs only for a module that already crashed, its result is never folded into a
+ * gate count, and it cannot turn a crash into a pass. Running the module twice costs one extra process for the
+ * handful of files that crash, which is why it is not folded into the measured path. */
+static void
+diagnose_crash(const char *text, const module_class *mc, char *out, size_t out_len)
+{
+   out[0] = 0;
+   int efds[2];
+   if (pipe(efds) != 0)
+      return;
+   pid_t pid = fork();
+   if (pid == 0) {
+      close(efds[0]);
+      dup2(efds[1], STDERR_FILENO);
+      close(efds[1]);
+      setenv("AIR_NIR_DIAG_NO_ACO_CAPTURE", "1", 1);
+      air_nir_opts opts = {.stage = 1, .wave_size = 32, .flags = 0};
+      opts.tg[0] = mc->wg[0];
+      opts.tg[1] = mc->wg[1];
+      opts.tg[2] = mc->wg[2];
+      char err[1024] = "";
+      air_nir_shader *sh = NULL;
+      if (air_nir_compile_text(text, &opts, &sh, err, sizeof err) == AIR_NIR_OK) {
+         void *isa = NULL;
+         size_t isa_len = 0;
+         air_nir_stats stats;
+         int rc = air_nir_to_isa(sh, &isa, &isa_len, &stats, err, sizeof err);
+         (void)rc;
+         free(isa);
+         air_nir_free(sh);
+      }
+      _exit(0);
+   }
+   close(efds[1]);
+   if (pid <= 0) {
+      close(efds[0]);
+      return;
+   }
+   char blob[4096];
+   size_t blob_len = 0;
+   for (;;) {
+      char scratch[1024];
+      ssize_t n = read(efds[0], scratch, sizeof scratch);
+      if (n <= 0)
+         break;
+      size_t room = sizeof blob - 1 - blob_len;
+      size_t take = (size_t)n < room ? (size_t)n : room;
+      if (take) {
+         memcpy(blob + blob_len, scratch, take);
+         blob_len += take;
+      }
+   }
+   blob[blob_len] = 0;
+   close(efds[0]);
+   int status = 0;
+   waitpid(pid, &status, 0);
+   crash_site_of(blob, out, out_len);
+}
+
 /* Run one module, in a child process when fork() is available, and fold the result into the running totals.
  *
  * An abort() in the compiler becomes one counted crash rather than the end of the scan. That matters here because
@@ -666,21 +847,57 @@ scan_one(scan_state *st, const char *path, const char *text, const module_class 
 {
    scan_child_report rep;
    bool crashed = false;
+   char site[192] = "";
 
-   int fds[2];
-   if (pipe(fds) == 0) {
+   /* Two pipes and one shared page exist only so a crash can be classified rather than merely counted: the
+    * shared page carries the stage the child had reached (a process that aborts cannot report it afterwards), and
+    * the second pipe carries the child's stderr, which is where Mesa's assert() writes the file, line and
+    * expression before abort()ing. The parent drains that pipe to EOF -- which is the child's death -- and reduces
+    * it through crash_site_of(). A pipe rather than a temp file, deliberately: the scanner's contract is that it
+    * creates no file anywhere. */
+   int fds[2], efds[2];
+   if (pipe(fds) == 0 && pipe(efds) == 0) {
+      unsigned *stage = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0);
+      if (stage == MAP_FAILED)
+         stage = NULL;
+      if (stage)
+         *stage = 0;
+
       pid_t pid = fork();
       if (pid == 0) {
          close(fds[0]);
+         close(efds[0]);
+         dup2(efds[1], STDERR_FILENO);
+         close(efds[1]);
          scan_child_report child;
-         scan_one_inner(text, mc, &child);
+         scan_one_inner(text, mc, &child, stage);
          ssize_t ignored = write(fds[1], &child, sizeof child);
          (void)ignored;
          close(fds[1]);
          _exit(0);
       }
       close(fds[1]);
+      close(efds[1]);
       if (pid > 0) {
+         /* Drain stderr first: it reaches EOF when the child dies, and draining it stops a long diagnostic from
+          * filling the pipe and blocking the child before it can exit. Only the first 4 KB are kept. */
+         char blob[4096];
+         size_t blob_len = 0;
+         for (;;) {
+            char scratch[1024];
+            ssize_t n = read(efds[0], scratch, sizeof scratch);
+            if (n <= 0)
+               break;
+            size_t room = sizeof blob - 1 - blob_len;
+            size_t take = (size_t)n < room ? (size_t)n : room;
+            if (take) {
+               memcpy(blob + blob_len, scratch, take);
+               blob_len += take;
+            }
+         }
+         blob[blob_len] = 0;
+         close(efds[0]);
+
          size_t got = 0;
          while (got < sizeof rep) {
             ssize_t n = read(fds[0], (char *)&rep + got, sizeof rep - got);
@@ -697,22 +914,40 @@ scan_one(scan_state *st, const char *path, const char *text, const module_class 
             rep.rc = AIR_NIR_ERR_ACO;   /* any non-zero code; the cause string is what the report shows */
             snprintf(rep.cause, sizeof rep.cause, "CRASH:%s",
                      WIFSIGNALED(status) ? "signal" : "abort");
+            rep.stage = stage ? *stage : 0;
             crashed = true;
+            crash_site_of(blob, site, sizeof site);
          }
       } else {
          close(fds[0]);
-         scan_one_inner(text, mc, &rep);
+         close(efds[0]);
+         scan_one_inner(text, mc, &rep, stage);
       }
+      if (stage)
+         munmap(stage, 4096);
    } else {
-      scan_one_inner(text, mc, &rep);
+      scan_one_inner(text, mc, &rep, NULL);
    }
 
    st->ms_compile += rep.ms_compile;
    if (getenv("AIR_SCAN_VERBOSE") && rep.rc != 0)
       fprintf(stderr, "VERBOSE rc=%d cause=%s file=%s raw=%s\n", rep.rc, rep.cause,
               getenv("AIR_SCAN_VERBOSE")[0] == '2' ? path : "-", rep.raw);
-   if (crashed)
+   if (crashed) {
       st->crashes++;
+      /* A parse- or G1-stage crash already carries its site. An ACO-stage one does not, because air_nir_to_isa()
+       * captures stderr into a temp file as part of the G2 gate and the abort() takes the process before it is
+       * read; for those, and only when the caller asked, the module is run once more with the capture disabled.
+       * That second run cannot change any gate count: the module has already been counted as a crash. */
+      if (site[0] == 0 && rep.stage == 2 && st->diagnose_crashes)
+         diagnose_crash(text, mc, site, sizeof site);
+      char key[256];
+      const char *stage_name = rep.stage < 3 ? STAGE_NAMES[rep.stage] : "?";
+      snprintf(key, sizeof key, "CRASH[%s]:%s", stage_name, site[0] ? site : "<filtered>");
+      hist_add(&st->crash_sites, key);
+      if (buffer_only)
+         hist_add(&st->crash_sites_bo, key);
+   }
 
    if (rep.rc == 0) {
       st->all_parse++;
@@ -755,7 +990,7 @@ usage(void)
 {
    fprintf(stderr,
            "usage: air_nir_scan --dir=<path> [--limit=N] [--offset=N] [--top=30] [--buffer-only]\n"
-           "                    [--max-file-bytes=N] [--quiet]\n");
+           "                    [--max-file-bytes=N] [--quiet] [--crash-sites]\n");
 }
 
 int
@@ -763,7 +998,7 @@ main(int argc, char **argv)
 {
    const char *dir = NULL;
    unsigned limit = 0, offset = 0, top = 30;
-   bool buffer_only_filter = false, quiet = false;
+   bool buffer_only_filter = false, quiet = false, crash_sites = false;
    unsigned long long max_bytes = 64ull * 1024 * 1024;
 
    for (int i = 1; i < argc; i++) {
@@ -782,6 +1017,8 @@ main(int argc, char **argv)
          buffer_only_filter = true;
       else if (strcmp(a, "--quiet") == 0)
          quiet = true;
+      else if (strcmp(a, "--crash-sites") == 0)
+         crash_sites = true;
       else {
          usage();
          return 2;
@@ -816,6 +1053,7 @@ main(int argc, char **argv)
 
    scan_state st = {0};
    st.total_ll = num_names;
+   st.diagnose_crashes = crash_sites;
 
    unsigned end = num_names;
    if (offset >= num_names)
@@ -900,10 +1138,23 @@ main(int argc, char **argv)
    printf("\n");
    hist_print("blockers_buffer_only", &st.hist_bo, top, st.bo_attempted);
 
+   /* The crash classification is always printed when there is one, regardless of --top: a crash is a bug in
+    * modelled AIR rather than a construct the front end refuses, so it is never a long tail to truncate. */
+   if (st.crashes) {
+      printf("\n");
+      hist_print("crash_sites_all_compute", &st.crash_sites, 64, st.crashes);
+      if (st.crash_sites_bo.n) {
+         printf("\n");
+         hist_print("crash_sites_buffer_only", &st.crash_sites_bo, 64, st.crashes);
+      }
+   }
+
    hist_free(&st.hist_all);
    hist_free(&st.hist_bo);
    hist_free(&st.codes_all);
    hist_free(&st.codes_bo);
+   hist_free(&st.crash_sites);
+   hist_free(&st.crash_sites_bo);
    for (unsigned i = 0; i < num_names; i++)
       free(names[i]);
    free(names);
