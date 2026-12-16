@@ -164,6 +164,9 @@ is no "skip unknown instruction" path, because that is precisely how a release M
    asserts this on the source. `nir_lower_pack` stays in the chain as the belt to that brace.
 2. **Zero ACO diagnostics** — `air_nir_to_isa()` redirects stderr to a temp file around `aco_compile_shader()` and
    fails on any byte, and additionally requires the last real dword to be `s_endpgm`. Both are gates, not checks.
+   The capture itself **fails closed**: if `tmpfile()`, `dup()` or `dup2()` is unavailable the call returns
+   `AIR_NIR_ERR_ACO` rather than compiling without a listener, because a gate that cannot hear ACO would report
+   every shader as diagnostic-free — the exact failure it exists to prevent.
 3. **Semantic comparison, not hashes** — G3 below compares structure and resource signature, never ISA bytes.
 
 ### 3.3 The lowering chain, and what Phase 1 added to it
@@ -245,27 +248,45 @@ scoped task, not as a number invented here.
 
 ## 6. G4: cold compile time, 50 runs each
 
-Measured by `air_nir_phase1 --repeat=50`, which runs one warm-up compile first (so the medians are not dominated by
-first-touch page faults of the Mesa libraries) and then 50 timed runs. The timed region is `air_nir_to_isa()`, i.e.
-the lowering chain plus ACO — **not** the AIR text parse, which is measured separately below.
+Measured by `air_nir_phase1 --repeat=50`. One warm-up compile runs first, so the medians are not dominated by
+first-touch page faults of the Mesa libraries; the warm-up validates (G1), the 50 timed runs do not.
 
-| Shape | median | p10 | p90 | mean |
-| --- | ---: | ---: | ---: | ---: |
-| `vecadd` 64×1×1 | 0.238 ms | 0.228 ms | 0.556 ms | 0.294 ms |
-| `simdgroup_reduce` 64×1×1 | 0.351 ms | 0.322 ms | 0.617 ms | 0.408 ms |
-| `simdgroup_reduce` 48×1×1 | 0.339 ms | 0.327 ms | 0.438 ms | 0.367 ms |
-| `ptr_phi_store` 64×1×1 | 0.193 ms | 0.187 ms | 0.217 ms | 0.207 ms |
+**The timed loop builds a fresh, un-lowered shader every iteration, and that is a correctness requirement, not a
+detail.** `air_nir_validate()` runs the lowering chain and leaves `sh->lowered` set; a timed `air_nir_to_isa()` on
+the same shader then skips the chain entirely and measures ACO alone. An earlier revision of this harness made
+exactly that mistake and its G4 numbers were too low by the cost of the whole NIR lowering chain. The harness now
+takes an explicit `run_validate` flag: `true` for the G1/G2 evidence and the warm-up, `false` for every timed
+iteration.
 
-The p90 tail on `vecadd` and the 64-wide reduce is scheduler noise on this machine (a second, unrelated process
-touching the same cores), not a bimodal distribution: the p10 and median are tight.
+Two phases are reported, both measured inside the same iteration:
 
-**The AIR text parse is not in these numbers.** `air_nir_compile_text()` is a separate call and is not timed here,
-because the honest comparison for it is against LLVM's bitcode reader, not against ACO. Recording it separately is
-a Phase 2 item if the compile-time argument is to be made at all.
+* **`parse`** — `air_nir_compile_text()`, the AIR text front end.
+* **`lower+aco`** — `air_nir_to_isa()`, the whole NIR lowering chain plus `aco_compile_shader()`.
 
-**What this does and does not say.** It says the whole AIR → ISA path is sub-millisecond for all three kernels,
-which is a useful absolute number for a cache-miss cold compile. It does **not** say the AIR path is faster or
-slower than the SPIR-V path, because no SPIR-V baseline was run in the same process (§5).
+| Shape | total median | parse median | lower+aco median | total p10 | total p90 | total mean |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `vecadd` 64×1×1 | 0.537 ms | 0.175 ms | 0.351 ms | 0.446 ms | 0.637 ms | 0.559 ms |
+| `simdgroup_reduce` 64×1×1 | 0.570 ms | 0.164 ms | 0.407 ms | 0.518 ms | 1.028 ms | 0.681 ms |
+| `simdgroup_reduce` 48×1×1 | 0.552 ms | 0.162 ms | 0.382 ms | 0.524 ms | 0.737 ms | 0.604 ms |
+| `ptr_phi_store` 64×1×1 | 0.401 ms | 0.144 ms | 0.246 ms | 0.339 ms | 0.643 ms | 0.456 ms |
+
+The `total` column is the median of the per-iteration sums, not the sum of the two medians, so it is not distorted
+by the two phases' tails falling in different iterations.
+
+The p90 tail on the 64-wide reduce is scheduler noise on this machine (a second, unrelated process touching the
+same cores), not a bimodal distribution: the p10 and median are tight.
+
+**Reading the split.** The lowering chain plus ACO is the larger half (roughly 0.25–0.41 ms), which is what one
+would expect: it is ten NIR passes plus the whole of instruction selection, register allocation and scheduling. The
+AIR text parse is 0.14–0.18 ms — a hand-written parser over a few hundred lines of IR, so it is not the cost
+driver, and the `docs/NVMTL-CACHE-CONTRACT.md` observation that address lowering dominates the cold path is
+consistent with the `lower+aco` column rather than with the parse column.
+
+**What this does and does not say.** It says the whole AIR → ISA path is well under a millisecond for all three
+kernels, which is a useful absolute number for a cache-miss cold compile. It does **not** say the AIR path is
+faster or slower than the SPIR-V path, because no SPIR-V baseline was run in the same process (§5). The earlier
+version of this table reported 0.19–0.35 ms totals; those were the ACO-only figures the `lowered` bug produced and
+are superseded by the numbers above.
 
 ---
 

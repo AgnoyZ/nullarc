@@ -163,7 +163,7 @@ air_nir_lower(air_nir_shader *sh, unsigned upto, unsigned omit,
                .gfx_level = GFX11,
                .hw_stage = AC_HW_COMPUTE_SHADER,
                .wave_size = 32,
-               .workgroup_size = sh->workgroup_size[0],
+               .workgroup_size = sh->workgroup_size[0] * sh->workgroup_size[1] * sh->workgroup_size[2],
                .use_llvm = false,
                .load_grid_size_from_user_sgpr = true,
             });
@@ -423,7 +423,9 @@ air_nir_to_isa(air_nir_shader *sh, void **isa, size_t *isa_len, air_nir_stats *s
    struct aco_shader_info ac_info = {0};
    ac_info.hw_stage = AC_HW_COMPUTE_SHADER;
    ac_info.wave_size = 32;
-   ac_info.workgroup_size = sh->workgroup_size[0];
+   /* The total threads in the group: what ACO's wave-count and LDS-per-wave decisions need, and what a
+    * 2D or 3D workgroup makes different from its x dimension. */
+   ac_info.workgroup_size = sh->workgroup_size[0] * sh->workgroup_size[1] * sh->workgroup_size[2];
    ac_info.lds_size = nir->info.shared_size;
 
    /* radv_should_use_wgp_mode(): a compute shader with no LDS uses WGP mode. The reduce kernel has LDS, so it
@@ -447,31 +449,39 @@ air_nir_to_isa(air_nir_shader *sh, void **isa, size_t *isa_len, air_nir_stats *s
     * compilation continues with the instruction unselected and ACO emits different, wrong ISA with exit 0.
     * "aco_compile_shader returned" is therefore not a pass condition. stderr is captured for the duration of
     * the call and ANY byte is a failure. */
+   /* Fail closed on the capture machinery itself. If the temporary file or the descriptor duplication is
+    * unavailable, there is no way to tell "ACO wrote nothing" from "we could not hear ACO", and the gate would
+    * silently become a no-op. That is the exact failure this gate exists to prevent, so it is an error. */
    int saved_stderr = -1;
    FILE *diag = tmpfile();
-   if (diag) {
-      fflush(stderr);
-      saved_stderr = dup(fileno(stderr));
-      dup2(fileno(diag), fileno(stderr));
+   if (!diag) {
+      air_nir_err(err, err_len, "cannot create the stderr capture file; the zero-diagnostics gate cannot run");
+      return AIR_NIR_ERR_ACO;
+   }
+   fflush(stderr);
+   saved_stderr = dup(fileno(stderr));
+   if (saved_stderr < 0 || dup2(fileno(diag), fileno(stderr)) < 0) {
+      if (saved_stderr >= 0)
+         close(saved_stderr);
+      fclose(diag);
+      air_nir_err(err, err_len, "cannot redirect stderr for the zero-diagnostics gate");
+      return AIR_NIR_ERR_ACO;
    }
 
    captured_binary cap = {0};
    aco_compile_shader(&ac_opts, &ac_info, 1, &nir, &sh->args, capture_callback, (void **)&cap);
 
-   long diag_bytes = 0;
+   fflush(stderr);
+   dup2(saved_stderr, fileno(stderr));
+   close(saved_stderr);
+
+   long diag_bytes = ftell(diag);
    char diag_text[2048] = "";
-   if (diag) {
-      fflush(stderr);
-      if (saved_stderr >= 0) {
-         dup2(saved_stderr, fileno(stderr));
-         close(saved_stderr);
-      }
-      diag_bytes = ftell(diag);
-      rewind(diag);
-      size_t got = fread(diag_text, 1, sizeof diag_text - 1, diag);
-      diag_text[got] = 0;
-      fclose(diag);
-   }
+   rewind(diag);
+   size_t got = fread(diag_text, 1, sizeof diag_text - 1, diag);
+   diag_text[got] = 0;
+   fclose(diag);
+
    if (diag_bytes > 0) {
       air_nir_err(err, err_len, "ACO wrote %ld bytes of diagnostics: %s", diag_bytes, diag_text);
       free(cap.code);
