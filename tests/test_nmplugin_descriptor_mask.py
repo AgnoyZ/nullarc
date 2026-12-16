@@ -19,7 +19,7 @@ PATCH = ROOT / "tools/build34_refresh_descriptor.patch"
 # Re-pinned after the Metal RT descriptor binding changes (nvmtl_vk.c gained the
 # acceleration-structure descriptor band); tools/build34_refresh_descriptor.patch
 # was regenerated with context against this source instead of line-number-only hunks.
-BASELINE_SHA256 = "20c3e20c6236ac4b286771188f0584c0b9ff01bdce7fc182ed0b833568b3f936"
+BASELINE_SHA256 = "7ab829313b714d3124b57478322e332c6e23f2d42662293bb5c6e1a2351ee7dc"
 
 
 def function(text, signature):

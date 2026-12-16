@@ -1394,3 +1394,266 @@ classifier and routed to radv, and the native path still never serves WindowServ
 graphics, video or a Wave64 NN/MPS kernel. The live runs above drive the probe's own
 BOs; wiring the runtime into the driver's submit path is still behind
 `NVMTL_COMPUTE_BACKEND=native` and the staged-bundle procedure in §7.7.
+
+---
+
+## 9. Stage 2D — async multi-CB pipeline, pure-C transport, MPS-shaped kernels and the opt-in driver commit (Phase 1)
+
+Status: **Stage 2D Phase 1 complete: offline, staged-build and live-780M verified.** All live work ran
+unprivileged (`euid=501`, no sudo) through standalone probe/bench tools; no bundle, kext, AuxKC, EFI, NVRAM, SIP,
+AMFI or WindowServer state was changed, `kKextBuild` stayed **36**, `PhxBringup` build 36, and every run sampled the
+five `debug.phx*` counters and the WindowServer PID before the run and after every submission (0 faults, PID 204
+throughout). The new `NVMTLDriver` wiring is built, signed and checked only as a **staged** `NVMTLDriver.new`
+(`build/nmplugin_stage/`); it is not installed.
+
+### 9.1 The `metal2vulkan` Set-0 ABI audit (what the driver actually emits)
+
+The translator was run read-only on cached AIR kernels (`add_seven`, `update_visible_count`) and the resulting
+SPIR-V was disassembled. The facts the native path needs are not assumptions:
+
+| Fact | Evidence (live `libnvmtl_translate.dylib`, 2.4.1) |
+| --- | --- |
+| Push-constant block | `metal2vulkan_dispatch_region`: an `OpTypeStruct` of **12 uint32** members at offsets 0..44 = `threads[3]`, `thread_base[3]`, `group_base[3]`, `groups[3]` (48 bytes) |
+| `[[buffer(N)]]` arguments | `OpVariable` `StorageBuffer` at `DescriptorSet 0`, `Binding N`; the driver's set-0 layout places N in 0..31 |
+| `constant` args / `setBytes` | also Set-0 `StorageBuffer` bindings (the driver binds a ring buffer); there is no uniform-buffer binding |
+| Grid read by the kernel | a kernel using `thread_position_in_grid` emits `gl_GlobalInvocationID + pc.thread_base` (member 3, offset 12); it references only the members it reads |
+| Address table / bindless | only when the kernel uses `array_ref` → `Binding 640`, or set 2; pure storage-buffer kernels do not |
+| Descriptor-set user data | `radv_userdata_locations.descriptor_sets[0]` at blob `+0x70` = `{sgpr_idx 0, num_sgprs 1}` → **32-bit** set pointer, high half `0xFFFF8000` materialised by `s_movk_i32` |
+| Push-constant packing | `radv_userdata_locations.push_constant` at blob `+0xb8` = `{sgpr_idx 1, num_sgprs K}`. RADV packs **only the used members**, in ascending member order, into user SGPRs after the set pointer. `USER_SGPR = set0_num_sgprs + K` |
+
+Verified examples: `add_seven` (reads member 3) → `USER_SGPR 2`; a kernel reading five members of the 48-byte
+block → `USER_SGPR 6` (`set0 1 + pc 5`); the Stage 2D kernels below match the same rule (`matmul_f32`/`conv2d_f32`
+use members 3 and 4 → `USER_SGPR 3`; `reduce_f32` uses member 3 → `USER_SGPR 2`).
+
+`nvmtl_native_abi.h` now classifies this shape as **`NVMTL_NATIVE_ABI_SET0_STORAGE`** (distinct from
+`DESCRIPTOR_BUFFERS`, `ADDRESS_TABLE`, `BINDLESS_HEAP` and `NONE`), records which push-constant members the
+module reads (`pc_scalar_mask`/`pc_scalar_used`), and gates eligibility on Wave32 + `set0_ptr_sgprs ∈ {1,2}` +
+`set0_user_sgpr == 0` + `USER_SGPR == set0_ptr_sgprs + pc_scalar_used` + LDS ≤ 64 KiB + 256-byte-aligned ISA.
+Textures, samplers, uniform buffers, binding 640, set 2 and Wave64 are refused by name. `nvmtl_radv_binary`
+decodes the two userdata-location entries from the shader binary header (offsets `0x70` / `0xb8`) and refuses
+Set-0 when the header is too short to prove them. `nvmtl_pm4_set0_table` carries an `n_scalars[]` array so the
+multi-word push-constant block is emitted as `USER_DATA_0 = table low half`, `USER_DATA_1..K = packed used words`.
+
+### 9.2 Pure-C `PhxNativeABI` transport (`nvmtl_pm4_phxn_c.{h,c}`)
+
+Pure C11 + IOKit (no C++), usable from `NVMTLDriver` and standalone tools. One `pthread_mutex_t` protects the
+connection and a **1024-slot BO table with a reusable free list** (the old C++ header had 16 monotonic entries).
+`nvmtl_phxn_c_bo_alloc(..., high)` places BOs in the kernel-reported low window or high window
+(`0xFFFF8000_xxxxxxxx`) by bump cursor inside the `PHXN_SEL_QUERYINFO` ranges; `nvmtl_phxn_c_bo_cpu_map` returns
+the `IOConnectMapMemory64` mapping; `nvmtl_phxn_c_bo_free` tears down in the hardware-proven order
+`IOConnectUnmapMemory64 → PHX_AMDGPU_VA_OP_UNMAP → PHXN_SEL_BOFREE`; `nvmtl_phxn_c_submit` returns the seqno
+without blocking; `nvmtl_phxn_c_wait_seq` takes a timeout (`0` = non-blocking poll) and is called **outside** the
+state lock so a retirement wait never stalls a submit.
+
+Audit note fixed here: the kernel's `PHXN_SEL_WAITSEQ` returns `{busy, retired, emitted}` — the third word is
+`emitted_`, **not** the target sequence. The old C++ probe compared `out[2] == seqno`, which is false whenever a
+newer submission is in flight. The pure-C transport decides retirement from `busy == 0 && retired >= seqno`,
+which makes multi-in-flight waiting correct.
+
+### 9.3 Async multi-CB runtime (`nvmtl_native_async.{h,c}`)
+
+Transport-agnostic (the same code runs against the host-backed mock in ASan/UBSan tests and against
+`nvmtl_pm4_phxn_c` live):
+
+- **Ring of 16 slots.** Each slot owns a 64 KiB IB BO (low window), a lazy Set-0 table BO in the high window
+  (256 table slots × 512-byte stride — the stride is sized for the driver's full 32-binding band, not the 3
+  bindings of Stage 2C), and per-submission staged/zero-copy bindings from a bounded 4 KiB..1 MiB BO reuse pool.
+- **`nvmtl_native_async_submit` is non-blocking.** It pre-validates every dispatch (Wave32, `s_endpgm`, alignment,
+  USER_SGPR), gates the ISA, every table slot and every bound buffer against the VMID B arena and VMID A poison
+  set, stages inputs or binds caller-owned zero-copy BOs, writes each Set-0 table into its own slot, encodes one IB,
+  runs `nvmtl_pm4_validate_ib` plus the whole-IB poison scan, calls `submit_ib` once and enqueues the slot. It
+  **never calls `wait_seq`**. Validation/gate/encode refusal submits nothing, rolls back every acquired BO and
+  consumes no slot.
+- **FIFO retirement thread.** Started by `open()`. Every retirer (background thread, `poll`, `wait`, `drain_all`,
+  `close`) is serialized by a retire lock and advances the oldest slot only: `wait_seq` → drain staged outputs →
+  raise the slot's `nvmtl_native_event` → invoke `on_complete` (strict FIFO) → recycle pooled BOs and the slot.
+- **Events.** `nvmtl_native_event` is a monotonic `uint64_t` counter with a condvar wait (`init/destroy/signal/wait/
+  value`), matching `MTLEvent`/`MTLSharedEvent`. A submit with an unsatisfied `wait_event` + `wait_value` is encoded
+  and queued as deferred (returns seqno 0); the retirement thread submits deferred slots in FIFO order once the
+  event reaches the value, and re-stages their staged inputs at that point so a command buffer that depends on an
+  earlier CB's drained output observes it. `signal_event` is raised after retirement and before its callback.
+- **Backpressure.** A submit into a full ring waits on `cond_progress` for the oldest slot to retire rather than
+  failing. Callbacks run on the retirement thread and must not block on a full ring; a re-entrant submit from a
+  full-ring callback is refused (`NVMTL_PM4_ERR_STATE`) instead of deadlocking.
+- **Shutdown.** `close()` joins the thread, completes/cancels anything left, frees every BO (slot IB/table, shader
+  BOs, pool) and destroys the mutex/condvars. Tests assert the mock has zero live BOs after close.
+
+### 9.4 Three Wave32 MPS/CoreML-shaped kernels
+
+Compiled with the live RADV/ACO compiler (`radv_isa_extract` with `--set0-storage-buffers N
+--push-constant-bytes 48`, `subgroupSize 32`; generated ISA and SPIR-V headers are checked in and a re-run of
+`make native-compute-kernels-extract-stage2d` is byte-identical):
+
+| kernel | shape | Set-0 bindings | tg / grid | USER_SGPR | LDS | ISA |
+| --- | --- | --- | --- | --- | --- | --- |
+| `matmul_f32` | 128×128 fp32 `C=A*B`, 16×16 workgroup, LDS tiling + `barrier()` | 0=A 1=B 2=C | 16×16×1 / 8×8×1 | 3 (set0 + `thread_base.x/y`) | 2048 B | 646 dwords |
+| `conv2d_f32` | 3×3 NCHW conv, C_in=16 C_out=16 H=32 W=32, pad=1, stride=1, bias+ReLU | 0=in 1=w 2=bias 3=out | 8×8×1 / 4×4×16 | 3 | 0 B | 322 dwords |
+| `reduce_f32` | 65536 fp32 sum+max → 256 partials, 64-thread LDS tree reduction | 0=src 1=sums 2=maxs | 64×1×1 / 256×1×1 | 2 (set0 + `thread_base.x`) | 512 B | 133 dwords |
+
+All three are bit-exact against deterministic CPU references on the live 780M (max abs error 0, tolerance 1e-5).
+
+### 9.5 Opt-in `NVMTLDriver` wiring and staged `NVMTLDriver.new` verification
+
+`nvmtl_native_driver.h` is the C boundary between `NVMTLObjects.m`/`NVMTLEventSync.m` and `nvmtl_vk.c`:
+
+- **Default unchanged.** `nvmtl_vk_native_optin_process()` caches `NVMTL_COMPUTE_BACKEND=native` **and** not in
+  `nvmtl_compute_backend_excluded_process()` (WindowServer, loginwindow, CoreDisplay, Dock, WindowManager). With
+  the env unset nothing allocates a record, opens a connection, creates a BO or starts a thread.
+- **Pipeline creation.** In the opt-in process only, a Set-0-storage module is compiled through a **private,
+  empty `VkPipelineCache`** (created for that one `vkCreateComputePipelines`, `initialDataSize = 0`), so the blob
+  read back holds exactly this pipeline's single shader. `nvmtl_radv_extract` decodes it (still requiring
+  `shader_objects == 1`, which is now guaranteed rather than hoped for), the ISA is copied into the new
+  `nvk_pipeline` native fields, and the private cache is merged into `g_vk_pipe_cache` (`vkMergePipelineCaches`)
+  and destroyed. This is what lets a real Metal process with two or more compute kernels use native compute from
+  the second pipeline onward; before it, the process-wide cache accumulated every pipeline and extraction failed
+  from the second kernel on. A decode/ABI refusal still fails closed to radv, and the copied ISA is freed in
+  `nvmtl_vk_pipeline_destroy`.
+- **Recording.** The compute encoder still records the RADV command buffer (fallback is always complete) and also
+  records CPU-mapped buffers (`setBuffer`/`setBytes`/`setBufferOffset`), dispatch grid/tg/barrier, and
+  `encodeSignalEvent`/`encodeWaitForEvent` (at most one of each; a wait not provably ordered by the Metal
+  `signaledValue` or a prior committed native signal fails closed). Ordering is explicit: a render, blit or
+  acceleration-structure encoder — and a parallel render encoder — latches the command buffer `_nativeIneligible`
+  even when no native record exists yet, so a blit or render pass encoded BEFORE the compute encoder can never be
+  dropped by a later native commit; `encodeWaitForEvent:`/`encodeSignalEvent:` create the record lazily, so an
+  event encoded before the first dispatch is still part of the native submission. Textures, samplers, indirect
+  dispatch, SASS kernels, dynamic threadgroup memory, partial `dispatchThreads` tails, non-CPU-mapped buffers and
+  mid-CB binding rebinds latch the record ineligible with a reason.
+- **Commit.** `nvmtlSubmitWithEvents` tries `nvmtlTryNativeCommit()`: it lazily opens `nvmtl_phxn_c` +
+  `nvmtl_native_async`, registers the pipeline ISA, polls already-retired slots (zero timeout, never a wait), builds
+  the compact async submit, and on success submits asynchronously and abandons the RADV recording.
+  `waitUntilCompleted`, `addCompletedHandler`, `encodeSignalEvent` and `encodeWaitForEvent` are served by the
+  existing completion condition/handler queue driven from the retirement callback (`nvmtlFinishNative:`). The
+  commit is race-safe against a retirement thread that finishes first: the `Committed`/`Scheduled` transitions are
+  skipped once `_executionDone` is set, `_scratch` is cleared only by `nvmtlFinishNative:` (a deferred CB re-stages
+  its `setBytes` pointers on the retirement thread), and the app's `MTLSharedEvent` is retained from commit until
+  the trampoline has signalled it, so it can never be messaged after deallocation. Any refusal returns `-1`, frees
+  the record, leaves the RADV command buffer untouched and increments the exact reason in
+  `nvmtl_vk_compute_backend_counts()`.
+- **Build.** `src/nmplugin/build.sh` compiles and links `nvmtl_pm4_compute.c`, `nvmtl_radv_binary.c`,
+  `nvmtl_native_compute.c`, `nvmtl_native_runtime.c`, `nvmtl_native_async.c` and `nvmtl_pm4_phxn_c.c`;
+  `DRIVER_OUT` selects the output path for a staged build.
+
+Staged build check (zero live install): `OUT=build/nmplugin_stage DRIVER_OUT=build/nmplugin_stage/NVMTLDriver.new
+sh src/nmplugin/build.sh` → ad-hoc `codesign --force --sign -` → `codesign --verify --strict` says *valid on disk /
+satisfies its Designated Requirement*. `otool -L` shows only CoreFoundation, Foundation, IOKit, IOSurface, Metal,
+libc++, libobjc, libSystem; `nm -u` has no unresolved `nvmtl`/`phxn` symbol (only IOKit/OS imports resolved by the
+linked frameworks). No `src/nmplugin/NVMTLDriver.new` is left untracked. Every DCN anchor in
+`tools/build34_dcn_render_write_stage.py` still matches exactly once, the five digests were re-pinned, and
+`tests/test_build34_dcn_render_write.py` passes 8/8 (the staged `nvmtl_inflight` keeps `ssReceipt` beside the DCN
+observation so the selector-23 receipt accessor still compiles).
+
+Phase 1 limitations (documented, and why the default is untouched): only CPU-mapped buffers are served (staged
+copies both ways; driver zero-copy allocation is Phase 2); one wait + one signal event per command buffer; a
+command buffer that mixes a compute pass with a render/blit/accel encoder stays on radv; and the staged bundle is
+not installed or exercised live in Phase 1.
+
+### 9.6 Live 780M verification (`euid=501`, build 36, zero faults)
+
+All runs sampled the five fault counters and the WindowServer PID before the run and after every submission; every
+run ended with all five counters `0` and `WindowServer=204`. No run retried after any hypothetical drift.
+
+**Async multi-CB pipeline** — 64 command buffers per batch, max 16 in flight (`--total 64 --inflight 16`), 50
+batches per round, 8 interleaved rounds (alternating native/RADV order). Every CB bit-exact (4096/4096 elements),
+callback FIFO order verified, cross-CB event chain, CPU-gated deferred CB and staged live CB all PASS:
+
+| round | Native async median | Native sync median | RADV async median | RADV sync median |
+| --- | --- | --- | --- | --- |
+| 1 | 10.927 ms/batch (170.7 µs/CB) | 19.715 ms/batch (308.0 µs/CB) | 11.076 ms/batch (173.1 µs/CB) | 19.894 ms/batch (310.8 µs/CB) |
+| 2 | 10.991 (171.7) | 19.562 (305.7) | 11.315 (176.8) | 20.055 (313.4) |
+| 3 | 11.076 (173.1) | 19.474 (304.3) | 11.456 (179.0) | 20.196 (315.6) |
+| 4 | 11.082 (173.2) | 19.644 (306.9) | 11.634 (181.8) | 19.785 (309.1) |
+| 5 | 11.315 (176.8) | 19.340 (302.2) | 11.346 (177.3) | 20.591 (321.7) |
+| 6 | 10.842 (169.4) | 18.953 (296.1) | 11.094 (173.3) | 19.892 (310.8) |
+| 7 | 11.200 (175.0) | 19.633 (306.8) | 10.775 (168.4) | 21.029 (328.6) |
+| 8 | 10.977 (171.5) | 20.322 (317.5) | 11.744 (183.5) | 19.844 (310.1) |
+| **median of medians** | **11.034 ms/batch (172.4 µs/CB)** | **19.598 ms/batch (306.2 µs/CB)** | **11.331 ms/batch (177.0 µs/CB)** | **19.975 ms/batch (312.1 µs/CB)** |
+
+Read plainly: the depth-16 async ring is **1.78×** faster per CB than synchronous submit-and-wait (172 vs 306
+µs/CB) on the native path, and both native and RADV land in the same ~172–177 µs/CB range under the per-submission
+sysctl sampling. The synchronous numbers include a full per-CB fence wait, so the win is the pipeline overlap, not
+a cheaper kernel. (Each submission also pays five `sysctl` reads + a process scan for the abort discipline, which is
+part of both paths' numbers.)
+
+**Native PM4 vs RADV on the three operators** — same SPIR-V, same deterministic inputs, 50 submissions per round,
+8 interleaved rounds, bit-exact (max abs err 0):
+
+| mode | round medians native / RADV (ms) | median-of-medians native | median-of-medians RADV | native/RADV |
+| --- | --- | --- | --- | --- |
+| `matmul` | (per-round list below) | **0.1335 ms** | **0.135 ms** | 0.99× |
+| `conv2d` | (per-round list below) | **0.212 ms** | **0.193 ms** | 1.10× |
+| `reduce-f32` | (per-round list below) | **0.128 ms** | **0.127 ms** | 1.01× |
+
+Per-round medians (ms): matmul native 0.136, 0.134, 0.131, 0.136, 0.106, 0.133, 0.141, 0.128 / RADV 0.121, 0.156,
+0.133, 0.143, 0.143, 0.137, 0.129, 0.133; conv2d native 0.211, 0.212, 0.212, 0.212, 0.212, 0.212, 0.200, 0.212 /
+RADV 0.181, 0.206, 0.210, 0.177, 0.182, 0.169, 0.207, 0.204; reduce-f32 native 0.127, 0.158, 0.128, 0.128, 0.128,
+0.119, 0.133, 0.128 / RADV 0.133, 0.121, 0.131, 0.126, 0.133, 0.127, 0.126, 0.127. The two paths are within ~10%
+and the spreads overlap (native wins 4/8 matmul rounds, 2/8 conv2d rounds, 3/8 reduce-f32 rounds).
+
+**Standalone Metal + MPS baseline** (`tools/native_compute_mps_bench.mm`, `NVMTL_COMPUTE_WAVE_SIZE=32`,
+`RADV_PERFTEST` carrying `cs_wave_size=32`, `NVMTL_ALLOW_NN=native_compute_mps_bench`, 50 submissions, bit-exact
+max abs err 0, 0 faults):
+
+| MPS kernel | median |
+| --- | --- |
+| `MPSMatrixMultiplication` 128×128 fp32 | **0.188 ms** |
+| `MPSCNNConvolution` 16→16, 32×32, 3×3 pad=1 bias+ReLU | **0.188 ms** |
+
+**Prior regressions re-run on the same live session** (all bit-exact, 0 faults, WindowServer 204):
+
+| mode | result |
+| --- | --- |
+| `--mode clear --iters 5` | 256/256 dwords, 5 submissions, median 0.137 ms |
+| `--mode vecadd --iters 5` | 4096/4096, median 0.157 ms |
+| `--mode reduce --iters 5` | 64/64, median 0.147 ms |
+| `--mode batch-vecadd --batch 64 --iters 50` | 4096/4096 (`C=A+64*B`), median 0.290 ms (4.530 µs/dispatch) |
+| `--mode set0-vecadd --iters 50` | 4096/4096, median 0.139 ms (138.9 µs/dispatch) |
+| `--mode set0-batch-vecadd --batch 64 --iters 50` | 4096/4096, median 0.283 ms (4.417 µs/dispatch) |
+
+### 9.7 Offline gates (all green)
+
+| Check | Result |
+| --- | --- |
+| `build/tests/test_native_compute_backend` (ASan + UBSan) | **PASS — 3223 checks**, 0 failures |
+| `make check-native-compute-compile` | OK, 6 translation units, `-Wall -Wextra -Werror` |
+| `make check-nmplugin-compile` | OK, `NVMTLDevice.m` + `nvmtl_vk.c` syntax only |
+| `make test-core` | OK (37 tests, ASan + UBSan) |
+| `make test-security` | OK (26 tests) |
+| `tests/test_build34_dcn_render_write.py` (with `VULKAN_HEADERS`) | OK (8 tests) |
+| `python3 tools/radv_isa_extract.py --selftest` | OK (11 checks) |
+| `native-compute-probe-dry-run{,-stage1c,-batch,-set0,-stage2d}` | PASS, zero IOKit; matmul/conv2d/reduce-f32/async-pipeline CP-walk + ABI classification |
+| `make native-compute-kernels-extract-stage2d` re-run | byte-identical (SHA-256 matches for all 7 headers) |
+| staged `src/nmplugin/build.sh` + `codesign --verify --strict` | valid bundle, clean Mach-O linkage; not installed |
+
+The new async suite covers: basic submit/drain/stats, 64-CB ring wrap over the depth-16 ring, full-ring
+backpressure with a blocked 17th submit, strict FIFO `on_complete` order, cross-CB event wait/signal ordering with
+deterministic deferral, VMID A poison/foreign-address refusal with zero submits, submit/wait/timeout transport
+failures, validation refusals (Wave64, bad binding, missing host), close with a deferred slot (0 leaked mock BOs),
+Set-0 multi-scalar encoding, and the Set-0 classifier/eligibility/refusal matrix for all three kernels.
+
+### 9.8 Phase 2 atomic live-deployment checklist (NOT performed in Phase 1)
+
+Phase 1 deliberately changes no live path. Before any live driver deployment, with explicit owner approval:
+
+1. **Preflight live state, read-only:** `kextstat`/`ioreg -rn PhxBringup`/`ioreg -rn PhxAccel`, `sysctl debug.phx*`,
+   `pgrep -x WindowServer`, and confirm `kKextBuild == 36` and `PhxBringup` build 36. Record all five fault
+   counters as the abort baseline.
+2. **Rebuild over the exact live source:** stage `NVMTLDriver.new` with `DRIVER_OUT` (never in-place), ad-hoc sign,
+   `codesign --verify --strict`, `otool -L`, and `nm -u` audit; record its SHA-256. Confirm no `NVMTLDriver.new`
+   is left in the source tree.
+3. **Atomic swap only:** back up the live bundle and keep the rollback command ready; replace via staged temp +
+   `renamex_np(..., RENAME_SWAP)` (never overwrite or `codesign` in place on the live bundle — WindowServer
+   `SIGBUS`). Preserve the relative placement of `libnvmtl_translate.dylib`/aux frameworks.
+4. **Regenerate trust state:** run `tools/security/gen-cdhash-manifest.py --emit-trust-list-kext` and rebuild
+   AuxKC **preserving every existing AuxKC kext**; do not touch EFI, NVRAM, SIP, AMFI or `PhxBringup`/PhxAccel.
+   Any `nvrm610.conf` edit must be strictly in-place to preserve its hardlink inode.
+5. **Wave32 interlock stays on:** every opt-in test process carries `NVMTL_COMPUTE_WAVE_SIZE=32`, `RADV_PERFTEST`
+   with the Wave32 token, and a scoped `NVMTL_ALLOW_NN=<exact process name>` (never `1`/`all`/`*`). Do not use
+   `WindowServer`, a graphics/video process, or a Wave64 kernel as a test target.
+6. **Single-kernel compute smoke test first:** use a minimal Metal compute app with only CPU-mapped buffers and
+   `NVMTL_COMPUTE_BACKEND=native` scoped to that exact process name. Verify bit-exact output, `PhxNativeABI`
+   native submits > 0, fallback counters 0 for eligible dispatches, and that graphics/video/texture/sampler/
+   indirect/Wave64 work still routes to radv. Sample the five fault counters and WindowServer PID before and after
+   every submission; any drift aborts immediately (exit 9) with no retry.
+7. **Rollback:** restore the backed-up bundle with the same atomic swap, restore/re-sign `NMTrustList.kext` +
+   AuxKC if changed, and re-check `debug.phx*` + WindowServer. Do not reboot or reset NVRAM without separate owner
+   approval.

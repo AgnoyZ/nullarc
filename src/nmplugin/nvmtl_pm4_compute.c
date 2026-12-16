@@ -534,17 +534,25 @@ nvmtl_pm4_status nvmtl_pm4_write_set0_table(const nvmtl_pm4_set0_table *t, void 
     return NVMTL_PM4_OK;
 }
 
-uint32_t nvmtl_pm4_build_set0_user_data(uint64_t table_va, uint32_t ptr_sgprs, uint32_t set0_user_sgpr,
-                                        int has_scalar, uint32_t scalar,
-                                        uint32_t out[NVMTL_PM4_MAX_USER_DATA])
+uint32_t nvmtl_pm4_set0_table_n_scalars(const nvmtl_pm4_set0_table *t)
+{
+    if (!t) return 0;
+    if (t->n_scalars) return t->n_scalars;
+    return t->has_scalar ? 1u : 0u;
+}
+
+uint32_t nvmtl_pm4_build_set0_user_data_words(uint64_t table_va, uint32_t ptr_sgprs, uint32_t set0_user_sgpr,
+                                              const uint32_t *scalars, uint32_t n_scalars,
+                                              uint32_t out[NVMTL_PM4_MAX_USER_DATA])
 {
     if (!out) return 0;
     if (!table_va) return 0;
     if (ptr_sgprs != 1u && ptr_sgprs != 2u) return 0;
-    const uint32_t need = ptr_sgprs + (has_scalar ? 1u : 0u);
+    if (n_scalars && !scalars) return 0;
+    const uint32_t need = ptr_sgprs + n_scalars;
     if (need > NVMTL_PM4_MAX_USER_DATA) return 0;
     /* The compiler assigns the set's SGPR index; the words before it are whatever else the block lowered to. This
-     * builder writes only the set pointer (and the trailing scalar), which is the shape the Stage 2C kernels have.
+     * builder writes only the set pointer (and the trailing scalars), which is the shape the Set-0 kernels have.
      * A module whose set sits at a non-zero index needs those preceding words supplied by its caller, so refuse
      * rather than emit a hole. */
     if (set0_user_sgpr != 0u) return 0;
@@ -558,8 +566,27 @@ uint32_t nvmtl_pm4_build_set0_user_data(uint64_t table_va, uint32_t ptr_sgprs, u
         out[0] = (uint32_t)(table_va & 0xFFFFFFFFu);
         out[1] = (uint32_t)(table_va >> 32);
     }
-    if (has_scalar) out[ptr_sgprs] = scalar;
+    for (uint32_t i = 0; i < n_scalars; i++) out[ptr_sgprs + i] = scalars[i];
     return need;
+}
+
+uint32_t nvmtl_pm4_build_set0_user_data(uint64_t table_va, uint32_t ptr_sgprs, uint32_t set0_user_sgpr,
+                                        int has_scalar, uint32_t scalar,
+                                        uint32_t out[NVMTL_PM4_MAX_USER_DATA])
+{
+    const uint32_t one = scalar;
+    return nvmtl_pm4_build_set0_user_data_words(table_va, ptr_sgprs, set0_user_sgpr,
+                                                has_scalar ? &one : NULL, has_scalar ? 1u : 0u, out);
+}
+
+/* Build the user data for one Set-0 table: the multi-scalar form when n_scalars is set, else the legacy one. */
+static uint32_t set0_table_user_data(const nvmtl_pm4_set0_table *t, uint32_t out[NVMTL_PM4_MAX_USER_DATA])
+{
+    if (!t) return 0;
+    if (t->n_scalars) {
+        return nvmtl_pm4_build_set0_user_data_words(t->table_va, t->ptr_sgprs, 0, t->scalars, t->n_scalars, out);
+    }
+    return nvmtl_pm4_build_set0_user_data(t->table_va, t->ptr_sgprs, 0, t->has_scalar, t->scalar, out);
 }
 
 
@@ -694,8 +721,7 @@ nvmtl_pm4_status nvmtl_pm4_set0_validate(const nvmtl_pm4_set0_dispatch *d)
      * whole dispatch -- including the RSRC2 USER_SGPR agreement, which is what catches a set pointer built in the
      * wrong width. */
     nvmtl_pm4_stage1c_dispatch probe = d->d;
-    const uint32_t n = nvmtl_pm4_build_set0_user_data(t->table_va, t->ptr_sgprs, 0,
-                                                      t->has_scalar, t->scalar, probe.user_data);
+    const uint32_t n = set0_table_user_data(t, probe.user_data);
     if (!n) return NVMTL_PM4_ERR_USER_SGPR;
     probe.n_user_data = n;
     return nvmtl_pm4_stage1c_validate(&probe);
@@ -705,8 +731,7 @@ uint32_t nvmtl_pm4_set0_dwords(const nvmtl_pm4_set0_dispatch *d)
 {
     if (!d) return 0;
     nvmtl_pm4_stage1c_dispatch probe = d->d;
-    const uint32_t n = nvmtl_pm4_build_set0_user_data(d->table.table_va, d->table.ptr_sgprs, 0,
-                                                      d->table.has_scalar, d->table.scalar, probe.user_data);
+    const uint32_t n = set0_table_user_data(&d->table, probe.user_data);
     if (!n) return 0;
     probe.n_user_data = n;
     return nvmtl_pm4_stage1c_dwords(&probe);
@@ -718,8 +743,7 @@ static nvmtl_pm4_status set0_to_stage1c(const nvmtl_pm4_set0_dispatch *d, nvmtl_
 {
     if (!d || !out) return NVMTL_PM4_ERR_ARG;
     *out = d->d;
-    const uint32_t n = nvmtl_pm4_build_set0_user_data(d->table.table_va, d->table.ptr_sgprs, 0,
-                                                      d->table.has_scalar, d->table.scalar, out->user_data);
+    const uint32_t n = set0_table_user_data(&d->table, out->user_data);
     if (!n) return NVMTL_PM4_ERR_USER_SGPR;
     out->n_user_data = n;
     return NVMTL_PM4_OK;

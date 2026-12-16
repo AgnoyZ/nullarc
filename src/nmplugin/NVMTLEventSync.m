@@ -579,6 +579,18 @@ static BOOL nvmtl_surface_commit_wait(NVMTLCommandBuffer *cb) {
 }
 - (void)nvmtlRecordWait:(id)event value:(uint64_t)value {
     if (!event || _committed) return;
+    if (nvmtl_vk_native_optin_process() && !_nativeIneligible) {
+        /* Create the record HERE when this is the command buffer's first native-relevant op: a wait recorded before
+         * the compute encoder must still be part of the native record, or the commit would silently skip it. */
+        if (!_native) _native = nvmtl_vk_native_rec_new();
+        if (_native) {
+            int have = 0; uint64_t cur = 0;
+            if ([event respondsToSelector:@selector(signaledValue)]) {
+                cur = ((uint64_t(*)(id,SEL))objc_msgSend)(event, @selector(signaledValue)); have = 1;
+            }
+            nvmtl_vk_native_rec_note_event(_native, 0, (__bridge void *)event, value, have, cur);
+        }
+    }
     if (nvmtl_g79_on(NVMTL_G79_EV)) {
         BOOL self_ = NO;
         for (NSArray *p in _g79Promised) if (p[0] == event && [p[1] unsignedLongLongValue] >= value) { self_ = YES; break; }
@@ -598,6 +610,16 @@ static BOOL nvmtl_surface_commit_wait(NVMTLCommandBuffer *cb) {
 }
 - (void)nvmtlRecordSignal:(id)event value:(uint64_t)value {
     if (!event || _committed) return;
+    if (nvmtl_vk_native_optin_process() && !_nativeIneligible) {
+        if (!_native) _native = nvmtl_vk_native_rec_new();
+        if (_native) {
+            int have = 0; uint64_t cur = 0;
+            if ([event respondsToSelector:@selector(signaledValue)]) {
+                cur = ((uint64_t(*)(id,SEL))objc_msgSend)(event, @selector(signaledValue)); have = 1;
+            }
+            nvmtl_vk_native_rec_note_event(_native, 1, (__bridge void *)event, value, have, cur);
+        }
+    }
     if (nvmtl_g79_on(NVMTL_G79_EV)) {
         if (!_g79Sig) _g79Sig = [NSMutableArray new];
         if (!_g79Promised) _g79Promised = [NSMutableArray new];
@@ -635,7 +657,9 @@ static BOOL nvmtl_surface_commit_wait(NVMTLCommandBuffer *cb) {
 - (void)nvmtlMarkScheduled {
     if (_scheduleAfterPublish) return;
     [_completionCondition lock];
-    if (!_wasScheduled) {
+    /* A command buffer that already reached a terminal state (a fast native retirement can complete before the
+     * committing thread gets here) keeps Completed/Error: Scheduled is never published over it. */
+    if (!_wasScheduled && !_executionDone) {
         _wasScheduled = YES; _cbstatus = MTLCommandBufferStatusScheduled;
         NSArray *handlers = [_scheduledHandlers copy]; [_scheduledHandlers removeAllObjects];
         [self nvmtlDispatchHandlers:handlers scheduled:YES];
@@ -1038,6 +1062,7 @@ static void nvmtl_gsub_ahead_pass1(void) {
     return YES;
 }
 - (void)nvmtlSubmitWithEvents {
+    if (!_committed && [self nvmtlTryNativeCommit]) return;
     @synchronized ([NVMTLCommandBuffer class]) {
         if (_committed) return;
         [self nvmtlReserveQueue];

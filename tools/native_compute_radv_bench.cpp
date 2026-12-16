@@ -35,9 +35,16 @@
 #include <dlfcn.h>
 #include <time.h>
 #include <mach/mach_time.h>
+#include <sys/types.h>
+#include <sys/sysctl.h>
+#include <unistd.h>
 #include <vulkan/vulkan.h>
 
 #include "nvmtl_gfx1103_vecadd_spv.h"
+#include "nvmtl_gfx1103_vecadd_set0_u32_spv.h"
+#include "nvmtl_gfx1103_matmul_f32_spv.h"
+#include "nvmtl_gfx1103_conv2d_f32_spv.h"
+#include "nvmtl_gfx1103_reduce_f32_spv.h"
 
 static const char *kDefaultIcd = "/Library/GPUBundles/nvmtl/libvulkan.1.4.362.dylib";
 static const char *kDefaultManifest = "/Library/GPUBundles/nvmtl/radeon_icd.json";
@@ -87,23 +94,540 @@ static uint32_t find_memory_type(VkPhysicalDevice phys, uint32_t bits, VkMemoryP
     return UINT32_MAX;
 }
 
+
+/* ---- Stage 2D: Set-0 storage-buffer operators and the async multi-CB RADV comparison -----------------------------
+ *
+ * The native side (tools/native_compute_probe.cpp --mode matmul|conv2d|reduce-f32|async-pipeline) runs the same
+ * SPIR-V through the Set-0 native PM4 path. These functions run that exact SPIR-V through the live RADV Vulkan
+ * driver with the same inputs, the same grid/tg and the same 8 interleaved rounds, and carry the same abort
+ * discipline as the native probe: the five debug.phx* counters and the WindowServer PID are sampled before the run
+ * and after EVERY submission; any drift stops with exit 9. No kext, bundle or live state is touched. */
+
+static const char *const kRadvFaultSysctls[] = {
+    "debug.phx_pm_errors", "debug.phx_hang_kills", "debug.phx_soft_resets",
+    "debug.phx_uma_vram_faults", "debug.phxfb_zc_faults",
+};
+static const int kRadvFaultCount = (int)(sizeof kRadvFaultSysctls / sizeof kRadvFaultSysctls[0]);
+
+struct RadvSnap { pid_t ws; uint64_t fault[kRadvFaultCount]; int ok; };
+
+static int radv_read_u64(const char *name, uint64_t *out)
+{
+    uint64_t v = 0; size_t n = sizeof v;
+    if (sysctlbyname(name, &v, &n, nullptr, 0) != 0) return 0;
+    *out = v; return 1;
+}
+
+static pid_t radv_ws_pid(void)
+{
+    int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0 };
+    size_t len = 0;
+    if (sysctl(mib, 4, nullptr, &len, nullptr, 0) != 0 || len == 0) return 0;
+    struct kinfo_proc *procs = (struct kinfo_proc *)malloc(len);
+    if (!procs) return 0;
+    if (sysctl(mib, 4, procs, &len, nullptr, 0) != 0) { free(procs); return 0; }
+    const size_t count = len / sizeof(struct kinfo_proc);
+    pid_t found = 0;
+    for (size_t i = 0; i < count; i++)
+        if (!strcmp(procs[i].kp_proc.p_comm, "WindowServer")) { found = procs[i].kp_proc.p_pid; break; }
+    free(procs);
+    return found;
+}
+
+static RadvSnap radv_snapshot(void)
+{
+    RadvSnap s;
+    memset(&s, 0, sizeof s);
+    s.ws = radv_ws_pid();
+    s.ok = s.ws != 0;
+    for (int i = 0; i < kRadvFaultCount; i++) s.ok = s.ok && radv_read_u64(kRadvFaultSysctls[i], &s.fault[i]);
+    return s;
+}
+
+static int radv_drifted(const RadvSnap *base, const char *when)
+{
+    const RadvSnap now = radv_snapshot();
+    if (!now.ok) { fprintf(stderr, "%s: cannot read the fault counters -- stopping\n", when); return 1; }
+    int moved = 0;
+    if (now.ws != base->ws) { fprintf(stderr, "%s: WindowServer PID changed %d -> %d -- stopping\n", when, (int)base->ws, (int)now.ws); moved = 1; }
+    for (int i = 0; i < kRadvFaultCount; i++) {
+        if (now.fault[i] != base->fault[i]) {
+            fprintf(stderr, "%s: fault counter %s moved %llu -> %llu -- stopping\n", when, kRadvFaultSysctls[i],
+                    (unsigned long long)base->fault[i], (unsigned long long)now.fault[i]);
+            moved = 1;
+        }
+    }
+    return moved;
+}
+
+struct RadvBuf { VkBuffer buf; VkDeviceMemory mem; void *map; VkDeviceSize size; };
+
+static int radv_create_buf(VkDevice dev, VkPhysicalDevice phys, VkDeviceSize size, RadvBuf *out)
+{
+    memset(out, 0, sizeof *out);
+    out->size = size;
+    VkBufferCreateInfo bci = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = size,
+        .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, .sharingMode = VK_SHARING_MODE_EXCLUSIVE };
+    if (((PFN_vkCreateBuffer)G("vkCreateBuffer"))(dev, &bci, NULL, &out->buf) != VK_SUCCESS) return 0;
+    VkMemoryRequirements mr;
+    ((PFN_vkGetBufferMemoryRequirements)G("vkGetBufferMemoryRequirements"))(dev, out->buf, &mr);
+    const uint32_t type = find_memory_type(phys, mr.memoryTypeBits,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    if (type == UINT32_MAX) return 0;
+    VkMemoryAllocateInfo mai = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .allocationSize = mr.size, .memoryTypeIndex = type };
+    if (((PFN_vkAllocateMemory)G("vkAllocateMemory"))(dev, &mai, NULL, &out->mem) != VK_SUCCESS) return 0;
+    if (((PFN_vkBindBufferMemory)G("vkBindBufferMemory"))(dev, out->buf, out->mem, 0) != VK_SUCCESS) return 0;
+    if (((PFN_vkMapMemory)G("vkMapMemory"))(dev, out->mem, 0, VK_WHOLE_SIZE, 0, &out->map) != VK_SUCCESS) return 0;
+    return 1;
+}
+
+struct RadvKernel {
+    const char *name;
+    const uint32_t *spv;
+    size_t spv_bytes;
+    uint32_t n_bindings;
+    VkDeviceSize buf_bytes[4];
+    uint32_t tg[3], grid[3];
+    uint32_t pc_bytes;
+    int out_begin, n_out;
+    int is_f32_operator;
+};
+
+static int radv_kernel_get(const char *mode, RadvKernel *k)
+{
+    memset(k, 0, sizeof *k);
+    if (!strcmp(mode, "matmul")) {
+        k->name = "matmul_f32"; k->spv = nvmtl_gfx1103_matmul_f32_spv; k->spv_bytes = sizeof nvmtl_gfx1103_matmul_f32_spv;
+        k->n_bindings = 3;
+        for (int i = 0; i < 3; i++) k->buf_bytes[i] = 128u * 128u * 4u;
+        k->tg[0] = 16; k->tg[1] = 16; k->tg[2] = 1; k->grid[0] = 8; k->grid[1] = 8; k->grid[2] = 1;
+        k->pc_bytes = 48; k->out_begin = 2; k->n_out = 1; k->is_f32_operator = 1;
+        return 1;
+    }
+    if (!strcmp(mode, "conv2d")) {
+        k->name = "conv2d_f32"; k->spv = nvmtl_gfx1103_conv2d_f32_spv; k->spv_bytes = sizeof nvmtl_gfx1103_conv2d_f32_spv;
+        k->n_bindings = 4;
+        k->buf_bytes[0] = 16u * 32u * 32u * 4u; k->buf_bytes[1] = 16u * 16u * 9u * 4u;
+        k->buf_bytes[2] = 16u * 4u; k->buf_bytes[3] = 16u * 32u * 32u * 4u;
+        k->tg[0] = 8; k->tg[1] = 8; k->tg[2] = 1; k->grid[0] = 4; k->grid[1] = 4; k->grid[2] = 16;
+        k->pc_bytes = 48; k->out_begin = 3; k->n_out = 1; k->is_f32_operator = 1;
+        return 1;
+    }
+    if (!strcmp(mode, "reduce-f32")) {
+        k->name = "reduce_f32"; k->spv = nvmtl_gfx1103_reduce_f32_spv; k->spv_bytes = sizeof nvmtl_gfx1103_reduce_f32_spv;
+        k->n_bindings = 3;
+        k->buf_bytes[0] = 65536u * 4u; k->buf_bytes[1] = 256u * 4u; k->buf_bytes[2] = 256u * 4u;
+        k->tg[0] = 64; k->tg[1] = 1; k->tg[2] = 1; k->grid[0] = 256; k->grid[1] = 1; k->grid[2] = 1;
+        k->pc_bytes = 48; k->out_begin = 1; k->n_out = 2; k->is_f32_operator = 1;
+        return 1;
+    }
+    if (!strcmp(mode, "async-pipeline")) {
+        k->name = "vecadd_set0";
+        k->spv = nvmtl_gfx1103_vecadd_set0_u32_spv; k->spv_bytes = sizeof nvmtl_gfx1103_vecadd_set0_u32_spv;
+        k->n_bindings = 3;
+        k->buf_bytes[0] = 16384u; k->buf_bytes[1] = 16384u; k->buf_bytes[2] = 16384u;
+        k->tg[0] = 64; k->tg[1] = 1; k->tg[2] = 1; k->grid[0] = 64; k->grid[1] = 1; k->grid[2] = 1;
+        k->pc_bytes = 4; k->out_begin = 2; k->n_out = 1; k->is_f32_operator = 0;
+        return 1;
+    }
+    return 0;
+}
+
+static void radv_fill_and_ref(const RadvKernel *k, void *maps[4], float *ref[4])
+{
+    if (!strcmp(k->name, "matmul_f32")) {
+        float *A = (float *)maps[0], *B = (float *)maps[1];
+        for (uint32_t i = 0; i < 128u * 128u; i++) {
+            A[i] = (float)((int)((i * 7u) % 11u) - 5);
+            B[i] = (float)((int)((i * 5u) % 13u) - 6);
+        }
+        for (uint32_t i = 0; i < 128u * 128u; i++) { ref[0][i] = A[i]; ref[1][i] = B[i]; }
+        for (uint32_t r = 0; r < 128u; r++)
+            for (uint32_t c = 0; c < 128u; c++) {
+                float acc = 0.0f;
+                for (uint32_t x = 0; x < 128u; x++) acc += ref[0][r * 128u + x] * ref[1][x * 128u + c];
+                ref[2][r * 128u + c] = acc;
+            }
+    } else if (!strcmp(k->name, "conv2d_f32")) {
+        float *x = (float *)maps[0], *w = (float *)maps[1], *b = (float *)maps[2];
+        for (uint32_t i = 0; i < 16u * 32u * 32u; i++) x[i] = (float)((int)((i * 3u) % 7u) - 3);
+        for (uint32_t i = 0; i < 16u * 16u * 9u; i++) w[i] = (float)((int)((i * 5u) % 5u) - 2);
+        for (uint32_t i = 0; i < 16u; i++) b[i] = (float)((int)i - 8);
+        for (uint32_t i = 0; i < 16u * 32u * 32u; i++) ref[0][i] = x[i];
+        for (uint32_t i = 0; i < 16u * 16u * 9u; i++) ref[1][i] = w[i];
+        for (uint32_t i = 0; i < 16u; i++) ref[2][i] = b[i];
+        for (int oc = 0; oc < 16; oc++)
+            for (int oy = 0; oy < 32; oy++)
+                for (int ox = 0; ox < 32; ox++) {
+                    float acc = ref[2][oc];
+                    for (int ic = 0; ic < 16; ic++)
+                        for (int ky = 0; ky < 3; ky++) {
+                            int iy = oy + ky - 1;
+                            if (iy < 0 || iy >= 32) continue;
+                            for (int kx = 0; kx < 3; kx++) {
+                                int ix = ox + kx - 1;
+                                if (ix < 0 || ix >= 32) continue;
+                                acc += ref[0][(ic * 32 + iy) * 32 + ix] * ref[1][((oc * 16 + ic) * 3 + ky) * 3 + kx];
+                            }
+                        }
+                    if (acc < 0.0f) acc = 0.0f;
+                    ref[3][(oc * 32 + oy) * 32 + ox] = acc;
+                }
+    } else {
+        float *x = (float *)maps[0];
+        for (uint32_t i = 0; i < 65536u; i++) x[i] = (float)((int)(i % 17u) - 8);
+        for (uint32_t i = 0; i < 65536u; i++) ref[0][i] = x[i];
+        for (uint32_t wg = 0; wg < 256u; wg++) {
+            float s = 0.0f, mx = -1.0e38f;
+            for (uint32_t j = 0; j < 256u; j++) {
+                const float v = ref[0][wg * 256u + j];
+                s += v; if (v > mx) mx = v;
+            }
+            ref[1][wg] = s; ref[2][wg] = mx;
+        }
+    }
+}
+
+static int radv_compare(const RadvKernel *k, void *maps[4], float *ref[4], uint32_t *out_bad, double *out_max)
+{
+    uint32_t bad = 0; double mx = 0.0;
+    for (int o = 0; o < k->n_out; o++) {
+        const int b = k->out_begin + o;
+        const float *got = (const float *)maps[b];
+        const uint32_t n = (uint32_t)(k->buf_bytes[b] / 4u);
+        for (uint32_t i = 0; i < n; i++) {
+            const double d = (double)got[i] - (double)ref[b][i];
+            const double ad = d < 0 ? -d : d;
+            if (ad > mx) mx = ad;
+            if (!(ad <= 1e-5)) bad++;
+        }
+    }
+    if (out_bad) *out_bad = bad;
+    if (out_max) *out_max = mx;
+    return bad == 0;
+}
+
+static void radv_push_block(const RadvKernel *k, uint8_t out[48])
+{
+    uint32_t w[12];
+    for (int d = 0; d < 3; d++) w[d] = k->grid[d] * k->tg[d];
+    w[3] = w[4] = w[5] = 0; w[6] = w[7] = w[8] = 0;
+    w[9] = k->grid[0]; w[10] = k->grid[1]; w[11] = k->grid[2];
+    memcpy(out, w, sizeof w);
+}
+
+static int radv2d_run_operator(const char *mode, int iters, VkDevice dev, VkPhysicalDevice phys,
+                               VkQueue queue, const RadvSnap *before)
+{
+    RadvKernel k;
+    if (!radv_kernel_get(mode, &k)) { fprintf(stderr, "unknown mode %s\n", mode); return 2; }
+    printf("%s: RADV live run, %u Set-0 storage buffers, %u used push constants, iters %d\n",
+           k.name, k.n_bindings, k.pc_bytes == 48 ? 0u : 1u, iters);
+
+    VkDescriptorSetLayoutBinding binds[4];
+    memset(binds, 0, sizeof binds);
+    for (uint32_t b = 0; b < k.n_bindings; b++) {
+        binds[b].binding = b;
+        binds[b].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        binds[b].descriptorCount = 1;
+        binds[b].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    }
+    VkDescriptorSetLayoutCreateInfo dslci = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+        .bindingCount = k.n_bindings, .pBindings = binds };
+    VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+    if (((PFN_vkCreateDescriptorSetLayout)G("vkCreateDescriptorSetLayout"))(dev, &dslci, NULL, &dsl) != VK_SUCCESS) return 4;
+
+    VkPushConstantRange pcr = { VK_SHADER_STAGE_COMPUTE_BIT, 0, k.pc_bytes };
+    VkPipelineLayoutCreateInfo plci = { .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+        .setLayoutCount = 1, .pSetLayouts = &dsl, .pushConstantRangeCount = 1, .pPushConstantRanges = &pcr };
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    if (((PFN_vkCreatePipelineLayout)G("vkCreatePipelineLayout"))(dev, &plci, NULL, &layout) != VK_SUCCESS) return 4;
+
+    VkShaderModuleCreateInfo smci = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+        .codeSize = k.spv_bytes, .pCode = k.spv };
+    VkShaderModule module = VK_NULL_HANDLE;
+    if (((PFN_vkCreateShaderModule)G("vkCreateShaderModule"))(dev, &smci, NULL, &module) != VK_SUCCESS) return 6;
+    VkComputePipelineCreateInfo cpci = { .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+        .stage = { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                   .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = module, .pName = "main" },
+        .layout = layout };
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    if (((PFN_vkCreateComputePipelines)G("vkCreateComputePipelines"))(dev, VK_NULL_HANDLE, 1, &cpci, NULL, &pipeline) != VK_SUCCESS) return 6;
+
+    RadvBuf bufs[4];
+    void *maps[4] = { NULL, NULL, NULL, NULL };
+    float *ref[4] = { NULL, NULL, NULL, NULL };
+    for (uint32_t b = 0; b < k.n_bindings; b++) {
+        if (!radv_create_buf(dev, phys, k.buf_bytes[b], &bufs[b])) return 5;
+        maps[b] = bufs[b].map;
+        ref[b] = (float *)calloc(1, (size_t)k.buf_bytes[b]);
+        if (!ref[b]) return 5;
+    }
+    radv_fill_and_ref(&k, maps, ref);
+
+    VkDescriptorPoolSize psz = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, k.n_bindings };
+    VkDescriptorPoolCreateInfo dpci = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+        .maxSets = 1, .poolSizeCount = 1, .pPoolSizes = &psz };
+    VkDescriptorPool dpool = VK_NULL_HANDLE;
+    if (((PFN_vkCreateDescriptorPool)G("vkCreateDescriptorPool"))(dev, &dpci, NULL, &dpool) != VK_SUCCESS) return 4;
+    VkDescriptorSetAllocateInfo dsai = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+        .descriptorPool = dpool, .descriptorSetCount = 1, .pSetLayouts = &dsl };
+    VkDescriptorSet dset = VK_NULL_HANDLE;
+    if (((PFN_vkAllocateDescriptorSets)G("vkAllocateDescriptorSets"))(dev, &dsai, &dset) != VK_SUCCESS) return 4;
+    VkDescriptorBufferInfo dbi[4];
+    VkWriteDescriptorSet writes[4];
+    for (uint32_t b = 0; b < k.n_bindings; b++) {
+        dbi[b] = (VkDescriptorBufferInfo){ bufs[b].buf, 0, VK_WHOLE_SIZE };
+        writes[b] = (VkWriteDescriptorSet){ .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = dset, .dstBinding = b, .descriptorCount = 1,
+            .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &dbi[b] };
+    }
+    ((PFN_vkUpdateDescriptorSets)G("vkUpdateDescriptorSets"))(dev, k.n_bindings, writes, 0, NULL);
+
+    VkCommandPoolCreateInfo pci = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO };
+    VkCommandPool cpool = VK_NULL_HANDLE;
+    if (((PFN_vkCreateCommandPool)G("vkCreateCommandPool"))(dev, &pci, NULL, &cpool) != VK_SUCCESS) return 4;
+    VkCommandBufferAllocateInfo cbai = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        .commandPool = cpool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1 };
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    if (((PFN_vkAllocateCommandBuffers)G("vkAllocateCommandBuffers"))(dev, &cbai, &cmd) != VK_SUCCESS) return 4;
+    VkCommandBufferBeginInfo cbbi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+    ((PFN_vkBeginCommandBuffer)G("vkBeginCommandBuffer"))(cmd, &cbbi);
+    ((PFN_vkCmdBindPipeline)G("vkCmdBindPipeline"))(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+    ((PFN_vkCmdBindDescriptorSets)G("vkCmdBindDescriptorSets"))(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &dset, 0, NULL);
+    uint8_t pc[48]; memset(pc, 0, sizeof pc);
+    if (k.pc_bytes == 48) radv_push_block(&k, pc);
+    else { const uint32_t count = 4096u; memcpy(pc, &count, sizeof count); }
+    ((PFN_vkCmdPushConstants)G("vkCmdPushConstants"))(cmd, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, k.pc_bytes, pc);
+    ((PFN_vkCmdDispatch)G("vkCmdDispatch"))(cmd, k.grid[0], k.grid[1], k.grid[2]);
+    if (((PFN_vkEndCommandBuffer)G("vkEndCommandBuffer"))(cmd) != VK_SUCCESS) return 4;
+
+    VkFenceCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+    VkFence fence = VK_NULL_HANDLE;
+    if (((PFN_vkCreateFence)G("vkCreateFence"))(dev, &fci, NULL, &fence) != VK_SUCCESS) return 4;
+    VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cmd };
+
+    /* First (risky) submission. */
+    for (int o = 0; o < k.n_out; o++) memset(maps[k.out_begin + o], 0xA5, (size_t)k.buf_bytes[k.out_begin + o]);
+    __sync_synchronize();
+    const double t0 = now_ms();
+    if (((PFN_vkQueueSubmit)G("vkQueueSubmit"))(queue, 1, &si, fence) != VK_SUCCESS) return 7;
+    if (((PFN_vkWaitForFences)G("vkWaitForFences"))(dev, 1, &fence, VK_TRUE, 2000000000ull) != VK_SUCCESS) return 7;
+    const double t1 = now_ms();
+    if (radv_drifted(before, "after the first RADV submit")) return 9;
+    __sync_synchronize();
+    uint32_t bad = 0; double max_err = 0;
+    int ok = radv_compare(&k, maps, ref, &bad, &max_err);
+    printf("%s: RADV first submit %.3f ms, readback %s (max abs err %.3g, %u mismatches)\n",
+           k.name, t1 - t0, ok ? "bit-exact within 1e-5" : "MISMATCH", max_err, bad);
+    if (!ok) return 8;
+
+    double *lat = (double *)calloc((size_t)iters, sizeof(double));
+    if (!lat) return 5;
+    int measured = 0;
+    for (int i = 0; i < iters; i++) {
+        for (int o = 0; o < k.n_out; o++) memset(maps[k.out_begin + o], 0xA5, (size_t)k.buf_bytes[k.out_begin + o]);
+        __sync_synchronize();
+        ((PFN_vkResetFences)G("vkResetFences"))(dev, 1, &fence);
+        const double a = now_ms();
+        if (((PFN_vkQueueSubmit)G("vkQueueSubmit"))(queue, 1, &si, fence) != VK_SUCCESS) break;
+        if (((PFN_vkWaitForFences)G("vkWaitForFences"))(dev, 1, &fence, VK_TRUE, 2000000000ull) != VK_SUCCESS) break;
+        lat[measured++] = now_ms() - a;
+        if (radv_drifted(before, "during the RADV latency loop")) { free(lat); return 9; }
+    }
+    if (!measured) { free(lat); return 7; }
+    qsort(lat, (size_t)measured, sizeof(double), cmp_double);
+    const double median = lat[measured / 2];
+    free(lat);
+    __sync_synchronize();
+    ok = radv_compare(&k, maps, ref, &bad, &max_err);
+    if (!ok) { fprintf(stderr, "%s: RADV readback mismatch after timing\n", k.name); return 8; }
+    printf("%s: RADV latency %d/%d submissions, median %.3f ms, max abs err %.3g\n", k.name, measured, iters, median, max_err);
+    printf("RESULT: PASS - RADV %s, %d submissions, median %.3f ms, max abs err %.3g\n", k.name, measured, median, max_err);
+    return 0;
+}
+
+static int radv2d_run_async_pipeline(uint32_t total, int iters, VkDevice dev, VkPhysicalDevice phys,
+                                     VkQueue queue, const RadvSnap *before)
+{
+    RadvKernel k;
+    if (!radv_kernel_get("async-pipeline", &k)) return 2;
+    if (total == 0 || total > 256) { fprintf(stderr, "--total out of range\n"); return 2; }
+    printf("async-pipeline: RADV live run, %u command buffers/batch, %d batches, vecadd_set0 4096 elements\n",
+           total, iters);
+
+    VkDescriptorSetLayoutBinding binds[3];
+    memset(binds, 0, sizeof binds);
+    for (uint32_t b = 0; b < 3; b++) {
+        binds[b].binding = b; binds[b].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        binds[b].descriptorCount = 1; binds[b].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    }
+    VkDescriptorSetLayoutCreateInfo dslci = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+        .bindingCount = 3, .pBindings = binds };
+    VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+    if (((PFN_vkCreateDescriptorSetLayout)G("vkCreateDescriptorSetLayout"))(dev, &dslci, NULL, &dsl) != VK_SUCCESS) return 4;
+    VkPushConstantRange pcr = { VK_SHADER_STAGE_COMPUTE_BIT, 0, 4 };
+    VkPipelineLayoutCreateInfo plci = { .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+        .setLayoutCount = 1, .pSetLayouts = &dsl, .pushConstantRangeCount = 1, .pPushConstantRanges = &pcr };
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    if (((PFN_vkCreatePipelineLayout)G("vkCreatePipelineLayout"))(dev, &plci, NULL, &layout) != VK_SUCCESS) return 4;
+    VkShaderModuleCreateInfo smci = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+        .codeSize = k.spv_bytes, .pCode = k.spv };
+    VkShaderModule module = VK_NULL_HANDLE;
+    if (((PFN_vkCreateShaderModule)G("vkCreateShaderModule"))(dev, &smci, NULL, &module) != VK_SUCCESS) return 6;
+    VkComputePipelineCreateInfo cpci = { .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+        .stage = { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                   .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = module, .pName = "main" },
+        .layout = layout };
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    if (((PFN_vkCreateComputePipelines)G("vkCreateComputePipelines"))(dev, VK_NULL_HANDLE, 1, &cpci, NULL, &pipeline) != VK_SUCCESS) return 6;
+
+    const VkDeviceSize bytes = 4096u * 4u;
+    RadvBuf A, B;
+    if (!radv_create_buf(dev, phys, bytes, &A) || !radv_create_buf(dev, phys, bytes, &B)) return 5;
+    uint32_t *am = (uint32_t *)A.map, *bm = (uint32_t *)B.map;
+    for (uint32_t i = 0; i < 4096u; i++) { am[i] = i; bm[i] = i * 3u; }
+    RadvBuf *C = (RadvBuf *)calloc(total, sizeof *C);
+    if (!C) return 5;
+    for (uint32_t i = 0; i < total; i++) if (!radv_create_buf(dev, phys, bytes, &C[i])) return 5;
+
+    VkDescriptorPoolSize psz = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, total * 3u };
+    VkDescriptorPoolCreateInfo dpci = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+        .maxSets = total, .poolSizeCount = 1, .pPoolSizes = &psz };
+    VkDescriptorPool dpool = VK_NULL_HANDLE;
+    if (((PFN_vkCreateDescriptorPool)G("vkCreateDescriptorPool"))(dev, &dpci, NULL, &dpool) != VK_SUCCESS) return 4;
+    VkDescriptorSet *sets = (VkDescriptorSet *)calloc(total, sizeof *sets);
+    VkDescriptorSetLayout *layouts = (VkDescriptorSetLayout *)calloc(total, sizeof *layouts);
+    VkCommandBuffer *cmds = (VkCommandBuffer *)calloc(total, sizeof *cmds);
+    VkFence *fences = (VkFence *)calloc(total, sizeof *fences);
+    if (!sets || !layouts || !cmds || !fences) return 5;
+    for (uint32_t i = 0; i < total; i++) layouts[i] = dsl;
+    VkDescriptorSetAllocateInfo dsai = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+        .descriptorPool = dpool, .descriptorSetCount = total, .pSetLayouts = layouts };
+    if (((PFN_vkAllocateDescriptorSets)G("vkAllocateDescriptorSets"))(dev, &dsai, sets) != VK_SUCCESS) return 4;
+    VkDescriptorBufferInfo dbi[3];
+    VkWriteDescriptorSet w[3];
+    for (uint32_t i = 0; i < total; i++) {
+        dbi[0] = (VkDescriptorBufferInfo){ A.buf, 0, VK_WHOLE_SIZE };
+        dbi[1] = (VkDescriptorBufferInfo){ B.buf, 0, VK_WHOLE_SIZE };
+        dbi[2] = (VkDescriptorBufferInfo){ C[i].buf, 0, VK_WHOLE_SIZE };
+        for (int b = 0; b < 3; b++) w[b] = (VkWriteDescriptorSet){ .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = sets[i], .dstBinding = (uint32_t)b, .descriptorCount = 1,
+            .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &dbi[b] };
+        ((PFN_vkUpdateDescriptorSets)G("vkUpdateDescriptorSets"))(dev, 3, w, 0, NULL);
+    }
+
+    VkCommandPoolCreateInfo pci = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO };
+    VkCommandPool cpool = VK_NULL_HANDLE;
+    if (((PFN_vkCreateCommandPool)G("vkCreateCommandPool"))(dev, &pci, NULL, &cpool) != VK_SUCCESS) return 4;
+    VkCommandBufferAllocateInfo cbai = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        .commandPool = cpool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = total };
+    if (((PFN_vkAllocateCommandBuffers)G("vkAllocateCommandBuffers"))(dev, &cbai, cmds) != VK_SUCCESS) return 4;
+    const uint32_t count = 4096u;
+    for (uint32_t i = 0; i < total; i++) {
+        VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+        ((PFN_vkBeginCommandBuffer)G("vkBeginCommandBuffer"))(cmds[i], &bi);
+        ((PFN_vkCmdBindPipeline)G("vkCmdBindPipeline"))(cmds[i], VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+        ((PFN_vkCmdBindDescriptorSets)G("vkCmdBindDescriptorSets"))(cmds[i], VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &sets[i], 0, NULL);
+        ((PFN_vkCmdPushConstants)G("vkCmdPushConstants"))(cmds[i], layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 4, &count);
+        ((PFN_vkCmdDispatch)G("vkCmdDispatch"))(cmds[i], 64, 1, 1);
+        if (((PFN_vkEndCommandBuffer)G("vkEndCommandBuffer"))(cmds[i]) != VK_SUCCESS) return 4;
+        VkFenceCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+        if (((PFN_vkCreateFence)G("vkCreateFence"))(dev, &fci, NULL, &fences[i]) != VK_SUCCESS) return 4;
+    }
+    (void)count;
+
+    double *async_lat = (double *)calloc((size_t)iters, sizeof *async_lat);
+    double *sync_lat = (double *)calloc((size_t)iters, sizeof *sync_lat);
+    if (!async_lat || !sync_lat) return 5;
+    /* One verification batch first: submit all, wait all, verify every CB. */
+    {
+        for (uint32_t i = 0; i < total; i++) memset(C[i].map, 0xEF, (size_t)bytes);
+        __sync_synchronize();
+        for (uint32_t i = 0; i < total; i++) {
+            VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cmds[i] };
+            if (((PFN_vkQueueSubmit)G("vkQueueSubmit"))(queue, 1, &si, fences[i]) != VK_SUCCESS) return 7;
+            if (radv_drifted(before, "after a RADV async-pipeline submit")) return 9;
+        }
+        if (((PFN_vkWaitForFences)G("vkWaitForFences"))(dev, total, fences, VK_TRUE, 5000000000ull) != VK_SUCCESS) return 7;
+        __sync_synchronize();
+        uint32_t bad = 0;
+        for (uint32_t i = 0; i < total; i++) {
+            const uint32_t *ci = (const uint32_t *)C[i].map;
+            for (uint32_t j = 0; j < 4096u; j++) if (ci[j] != j * 4u) bad++;
+        }
+        if (bad) { fprintf(stderr, "async-pipeline: RADV verification batch had %u wrong elements\n", bad); return 8; }
+        for (uint32_t i = 0; i < total; i++) ((PFN_vkResetFences)G("vkResetFences"))(dev, 1, &fences[i]);
+    }
+
+    int am_measured = 0;
+    for (int it = 0; it < iters; it++) {
+        for (uint32_t i = 0; i < total; i++) memset(C[i].map, 0xEF, (size_t)bytes);
+        __sync_synchronize();
+        const double a = now_ms();
+        for (uint32_t i = 0; i < total; i++) {
+            VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cmds[i] };
+            if (((PFN_vkQueueSubmit)G("vkQueueSubmit"))(queue, 1, &si, fences[i]) != VK_SUCCESS) break;
+            if (radv_drifted(before, "during the RADV async-pipeline loop")) { free(async_lat); free(sync_lat); return 9; }
+        }
+        if (((PFN_vkWaitForFences)G("vkWaitForFences"))(dev, total, fences, VK_TRUE, 5000000000ull) != VK_SUCCESS) break;
+        async_lat[am_measured++] = now_ms() - a;
+        for (uint32_t i = 0; i < total; i++) ((PFN_vkResetFences)G("vkResetFences"))(dev, 1, &fences[i]);
+    }
+    if (!am_measured) { free(async_lat); free(sync_lat); return 7; }
+    qsort(async_lat, (size_t)am_measured, sizeof(double), cmp_double);
+    const double async_med = async_lat[am_measured / 2];
+
+    int sm_measured = 0;
+    for (int it = 0; it < iters; it++) {
+        for (uint32_t i = 0; i < total; i++) memset(C[i].map, 0xEF, (size_t)bytes);
+        __sync_synchronize();
+        const double a = now_ms();
+        for (uint32_t i = 0; i < total; i++) {
+            VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cmds[i] };
+            if (((PFN_vkQueueSubmit)G("vkQueueSubmit"))(queue, 1, &si, fences[i]) != VK_SUCCESS) break;
+            if (((PFN_vkWaitForFences)G("vkWaitForFences"))(dev, 1, &fences[i], VK_TRUE, 2000000000ull) != VK_SUCCESS) break;
+            if (radv_drifted(before, "during the RADV sync-pipeline loop")) { free(async_lat); free(sync_lat); return 9; }
+            ((PFN_vkResetFences)G("vkResetFences"))(dev, 1, &fences[i]);
+        }
+        sync_lat[sm_measured++] = now_ms() - a;
+    }
+    if (!sm_measured) { free(async_lat); free(sync_lat); return 7; }
+    qsort(sync_lat, (size_t)sm_measured, sizeof(double), cmp_double);
+    const double sync_med = sync_lat[sm_measured / 2];
+    free(async_lat); free(sync_lat);
+    const double async_per_cb = async_med / (double)total;
+    const double sync_per_cb = sync_med / (double)total;
+    printf("async-pipeline: RADV %u CBs/batch, %d batches; async median %.3f ms/batch (%.3f us/CB), sync median %.3f ms/batch (%.3f us/CB)\n",
+           total, iters, async_med, async_per_cb * 1000.0, sync_med, sync_per_cb * 1000.0);
+    printf("RESULT: PASS - RADV async-pipeline, %u CBs/batch, async median %.3f ms (%.3f us/CB), sync median %.3f ms (%.3f us/CB)\n",
+           total, async_med, async_per_cb * 1000.0, sync_med, sync_per_cb * 1000.0);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     int iters = 50;
     uint32_t elements = 4096;
     uint32_t batch = 1;
+    uint32_t total = 64;
     int verify_only = 0;
     int no_submit = 0;
+    const char *mode = "vecadd";
     const char *icd = kDefaultIcd;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--iters") && i + 1 < argc) iters = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--elements") && i + 1 < argc) elements = (uint32_t)strtoul(argv[++i], NULL, 0);
         else if (!strcmp(argv[i], "--batch") && i + 1 < argc) batch = (uint32_t)strtoul(argv[++i], NULL, 0);
+        else if (!strcmp(argv[i], "--total") && i + 1 < argc) total = (uint32_t)strtoul(argv[++i], NULL, 0);
+        else if (!strcmp(argv[i], "--mode") && i + 1 < argc) mode = argv[++i];
         else if (!strcmp(argv[i], "--verify-only")) verify_only = 1;
         else if (!strcmp(argv[i], "--no-submit")) no_submit = 1;
         else if (!strcmp(argv[i], "--icd") && i + 1 < argc) icd = argv[++i];
         else {
-            fprintf(stderr, "usage: %s [--iters N] [--elements N] [--batch N] [--verify-only] [--no-submit]\n",
+            fprintf(stderr, "usage: %s [--iters N] [--elements N] [--batch N] [--total N] "
+                            "[--mode vecadd|matmul|conv2d|reduce-f32|async-pipeline] [--verify-only] [--no-submit]\n",
                     argv[0]);
             return 2;
         }
@@ -191,6 +715,30 @@ int main(int argc, char **argv)
     }
     VkQueue queue = VK_NULL_HANDLE;
     ((PFN_vkGetDeviceQueue)G("vkGetDeviceQueue"))(dev, qfam, 0, &queue);
+
+    if (strcmp(mode, "vecadd") != 0) {
+        const RadvSnap before = radv_snapshot();
+        if (!before.ok) { fprintf(stderr, "cannot read the pre-run snapshot\n"); return 3; }
+        printf("%s: WindowServer=%d", argv[0], (int)before.ws);
+        for (int i = 0; i < kRadvFaultCount; i++) printf(" %s=%llu", kRadvFaultSysctls[i] + 6, (unsigned long long)before.fault[i]);
+        printf("\n");
+        int rc;
+        if (!strcmp(mode, "matmul") || !strcmp(mode, "conv2d") || !strcmp(mode, "reduce-f32"))
+            rc = radv2d_run_operator(mode, iters, dev, phys, queue, &before);
+        else if (!strcmp(mode, "async-pipeline"))
+            rc = radv2d_run_async_pipeline(total, iters, dev, phys, queue, &before);
+        else { fprintf(stderr, "unknown mode '%s'\n", mode); return 2; }
+        const RadvSnap after = radv_snapshot();
+        printf("after : WindowServer=%d", (int)after.ws);
+        for (int i = 0; i < kRadvFaultCount; i++) printf(" %s=%llu", kRadvFaultSysctls[i] + 6, (unsigned long long)after.fault[i]);
+        printf("\n");
+        if (after.ok && rc == 0) {
+            if (after.ws != before.ws) rc = 9;
+            for (int i = 0; i < kRadvFaultCount; i++) if (after.fault[i] != before.fault[i]) rc = 9;
+            if (rc == 9) fprintf(stderr, "fault counter or WindowServer moved after the run\n");
+        }
+        return rc;
+    }
 
     /* ---- the pipeline: the exact same SPIR-V the native path's ISA came from ---- */
     VkShaderModuleCreateInfo smci = {

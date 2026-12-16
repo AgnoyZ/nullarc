@@ -50,6 +50,22 @@ typedef struct { void *rp; void *pipe; void *layout; int has_depth; uint32_t dfm
     uint32_t native_textures;        /* image/sampler bindings the module declares (any -> radv) */
     uint32_t native_other_bindings;  /* non-buffer, non-texture bindings (any -> radv) */
     uint64_t native_isa_gpu_va;      /* where the ISA was placed in the native arena, or 0 until it is */
+    /* Stage 2D: the pure Set-0 storage-buffer shape (metal2vulkan [[buffer(N)]] + 12-word grid push constants).
+     * Filled at pipeline creation ONLY when NVMTL_COMPUTE_BACKEND=native is active on an eligible process; all
+     * zero otherwise. native_isa is a private copy of the decoded gfx1103 ISA uploaded to VMID B at commit. */
+    uint32_t native_abi_kind;        /* nvmtl_native_abi_kind, or 0xFF when not classified */
+    uint32_t native_eligible;        /* 1 when the facts passed the Stage 2D ABI gate */
+    uint32_t native_refusal;         /* nvmtl_native_fallback reason when not eligible */
+    uint32_t native_set0_bindings;   /* public Set-0 storage buffers the module declares */
+    uint32_t native_set0_ptr_sgprs;  /* 1 (32-bit high-window pointer) or 2 (64-bit GPUVA) */
+    uint32_t native_set0_user_sgpr;  /* where the set pointer lives in user data */
+    uint32_t native_pc_mask;         /* used metal2vulkan grid push-constant members */
+    uint32_t native_pc_count;        /* number of used push-constant words */
+    uint32_t native_user_sgpr;       /* COMPUTE_PGM_RSRC2.USER_SGPR */
+    uint32_t native_lds_bytes;
+    uint32_t *native_isa;            /* copied ISA dwords (malloc'd), freed in nvmtl_vk_pipeline_destroy */
+    uint32_t native_isa_dwords;
+    uint32_t native_rsrc1, native_rsrc2, native_rsrc3;
 } nvk_pipeline;
 void nvmtl_vk_pipeline_destroy(nvk_pipeline *p);
 typedef struct { void *pool; nvk_buffer stage; } nvk_queue;
