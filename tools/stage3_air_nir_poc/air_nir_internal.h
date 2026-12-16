@@ -48,6 +48,9 @@ typedef struct {
    air_arg_kind kind;
    unsigned address_space;
    unsigned arg_type_size;
+   /* A threadgroup buffer's byte offset into this workgroup's LDS allocation. Its "pointer value" in the front
+    * end is exactly this offset, because the pipeline models addrspace(3) as nir_address_format_32bit_offset. */
+   unsigned shared_off;
    char type_name[64];
    char arg_name[64];
 } air_arg_meta;

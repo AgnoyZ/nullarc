@@ -494,6 +494,49 @@ stage3-air-nir-poc:
 	    MESA_DIR=$(MESA_DIR) MESA_BUILD=$(MESA_BUILD) sh $(STAGE3_POC_DIR)/pass-matrix.sh; \
 	fi
 
+# Stage 3 Phase 3: the front-end widening that clears the crash classes and the generic constructs the Phase 2
+# After histogram ranked. Same two halves as every phase before it:
+#
+#   check-stage3-air-nir-phase3  ALWAYS runs. It asserts the new synthetic fixtures exist and are MIT, that the
+#                                front end gained `switch`, `shufflevector`, the `air.convert.*` and pure-math
+#                                intrinsic tables, forward-referenced named structs, wide vector fields,
+#                                pointer-valued selects, LLVM hex float literals and threadgroup buffer arguments,
+#                                that the compiler chain's new passes are at the positions that make ACO accept
+#                                their output, that the Phase 3 dangling-options bug stays fixed, that the crash
+#                                classification can print nothing but a Mesa source basename and a lowercase
+#                                expression, and that no Apple IR entered the repository. No Mesa needed.
+#
+#   stage3-air-nir-phase3        Runs only when MESA_DIR and MESA_BUILD are set. It builds the harness and runs
+#                                every fixture -- the four Phase 1 shapes and the five Phase 3 ones -- through G1
+#                                and G2, then scans the fixture directory as a synthetic corpus. The real 12,372
+#                                module cache scan is deliberately NOT here: it reads a machine-specific path and
+#                                takes about a minute, so it is a documented command in
+#                                docs/STAGE3-AIR-NIR-PHASE3.md §9 rather than a build step.
+#
+# Neither half opens a device, a Vulkan instance, a BO or a queue, and neither touches the live bundle, the trust
+# list, the AuxKC, EFI or NVRAM. See docs/STAGE3-AIR-NIR-PHASE3.md.
+STAGE3_P3_FIXTURES = switch_select shufflevector_shapes air_math_family threadgroup_buffer parser_shapes
+
+.PHONY: check-stage3-air-nir-phase3
+check-stage3-air-nir-phase3:
+	python3 -B tests/test_stage3_phase3.py
+	@echo "check-stage3-air-nir-phase3: OK (new fixtures + widening contracts + crash-site filter + privacy, no Mesa needed)"
+
+.PHONY: stage3-air-nir-phase3
+stage3-air-nir-phase3:
+	@if [ -z "$(MESA_DIR)" ] || [ -z "$(MESA_BUILD)" ]; then \
+	    echo "stage3-air-nir-phase3: set MESA_DIR and MESA_BUILD (see docs/STAGE3-AIR-NIR-POC.md §2); skipping."; \
+	else \
+	    MESA_DIR=$(MESA_DIR) MESA_BUILD=$(MESA_BUILD) sh $(STAGE3_POC_DIR)/build.sh && \
+	    nice -n 15 $(STAGE3_P1_BIN) --all && \
+	    for fx in $(STAGE3_P3_FIXTURES); do \
+	        nice -n 15 $(STAGE3_P1_BIN) --fixture=tests/fixtures/stage3_air/$$fx.ll --tg=64,1,1 --quiet || exit 1; \
+	    done && \
+	    echo "stage3-air-nir-phase3: scanning tests/fixtures/stage3_air as a synthetic corpus" && \
+	    nice -n 15 $(STAGE3_P2_SCAN) --dir=tests/fixtures/stage3_air --top=10 --crash-sites && \
+	    echo "stage3-air-nir-phase3: OK (G1/G2 for 4 Phase 1 + 5 Phase 3 shapes, synthetic scan)"; \
+	fi
+
 # Stage 1B's standalone probe. It links the encoder and the live PhxBringup transport, so it can submit GPU work;
 # the ONLY target that runs it here is `native-compute-probe-dry-run`, which passes --dry-run: the probe returns
 # before the first IOKit call, so it encodes and walks the IB and opens no device. Never run the binary without
@@ -794,6 +837,7 @@ test: $(TESTS) build/phx_surface_accept
 	python3 -B tests/test_stage3_air_nir_poc.py
 	python3 -B tests/test_stage3_phase1.py
 	python3 -B tests/test_stage3_phase2.py
+	python3 -B tests/test_stage3_phase3.py
 	python3 -B tests/test_nmplugin_cswave32_mock.py
 	python3 -B tests/test_build34_wait_deadline.py
 	python3 -B tests/test_build34_ring_backpressure.py
