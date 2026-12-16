@@ -24,9 +24,9 @@ INPUTS = {
     # Stage 2D pipeline fields in nvmtl_vk.c / nvmtl_vk.h. Every DCN anchor below is still present exactly once
     # and was re-verified; only these five digests moved.
     "NVMTLDevice.m": "4e8229e0d596e3b6db4b27d449a1d1285970e709ac61805b72ca78614ba8da48",
-    "NVMTLObjects.m": "1c89e3a0fb1bd3cb18ac28af16fb72e011e03a866dcbc034b1e7c2f4d3984bb8",
-    "NVMTLEventSync.m": "e72b106bbc1fbb932512027fe75745db8a1257f67328d86d488fd70c27a131ba",
-    "nvmtl_vk.c": "d9debb0f281911c9e84af2e1461e20315dda473702384b5f951a6de0be239c71",
+    "NVMTLObjects.m": "50787d78ac836f63b22efd5fc0d743db03019fffd1963a0b6154ddb5cc7d714d",
+    "NVMTLEventSync.m": "d6297783f1c13504bc4eb971e2b80e4ae848a2cffd0467555526a7f7441a87b0",
+    "nvmtl_vk.c": "7ab829313b714d3124b57478322e332c6e23f2d42662293bb5c6e1a2351ee7dc",
     "nvmtl_vk.h": "49fd8d792036128118b645158d2c1683d4b44384c6171ece5e73eba7f227449c",
 }
 

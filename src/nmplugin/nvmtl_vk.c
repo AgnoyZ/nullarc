@@ -765,6 +765,7 @@ static void nvmtl_set_mesa_cache_version(void)
 static PFN_vkCreatePipelineCache pvkCreatePipelineCache;
 static PFN_vkDestroyPipelineCache pvkDestroyPipelineCache;
 static PFN_vkGetPipelineCacheData pvkGetPipelineCacheData;
+static PFN_vkMergePipelineCaches pvkMergePipelineCaches;
 static pthread_mutex_t g_pipe_cache_lk = PTHREAD_MUTEX_INITIALIZER;
 static char g_pipe_cache_path[PATH_MAX];
 static int g_pipe_cache_path_ok;
@@ -838,6 +839,7 @@ static void nvmtl_pipe_cache_open(const VkPhysicalDeviceProperties *pp) {
     pvkCreatePipelineCache = (PFN_vkCreatePipelineCache)pvkGetDeviceProcAddr(g_dev, "vkCreatePipelineCache");
     pvkDestroyPipelineCache = (PFN_vkDestroyPipelineCache)pvkGetDeviceProcAddr(g_dev, "vkDestroyPipelineCache");
     pvkGetPipelineCacheData = (PFN_vkGetPipelineCacheData)pvkGetDeviceProcAddr(g_dev, "vkGetPipelineCacheData");
+    pvkMergePipelineCaches = (PFN_vkMergePipelineCaches)pvkGetDeviceProcAddr(g_dev, "vkMergePipelineCaches");
     if (!pvkCreatePipelineCache || !pvkGetPipelineCacheData) {
         nvlog("vk pipeline cache: entry points missing (create %s, getData %s) - pipeline caches stay disabled",
               pvkCreatePipelineCache ? "present" : "ABSENT", pvkGetPipelineCacheData ? "present" : "ABSENT");
@@ -5017,10 +5019,17 @@ static int nvmtl_vk_compute_pipeline_create_g_lifetime_body(const void *cs, size
      * native path learns what a kernel takes, and it never changes the VkPipeline: the pipeline is built below
      * exactly as before, so a radv fallback is instant. See nvmtl_native_abi.h for the two shapes and why only the
      * push-constant BDA shape is native-encodable. */
+    nvmtl_native_shader_facts native_nf;
+    int have_native_nf = 0;
+    nvmtl_native_abi_kind native_kind = NVMTL_NATIVE_ABI_NONE;
+    const int native_optin = nvmtl_vk_native_optin_process();
     {
         nvmtl_native_shader_facts nf;
         if (nvmtl_native_facts_from_spirv(cs, n, &nf)) {
-            const int push_constant_bda = nvmtl_native_abi_classify(&nf) == NVMTL_NATIVE_ABI_PUSH_CONSTANT_BDA &&
+            have_native_nf = 1;
+            native_nf = nf;
+            native_kind = nvmtl_native_abi_classify(&nf);
+            const int push_constant_bda = native_kind == NVMTL_NATIVE_ABI_PUSH_CONSTANT_BDA &&
                                           nvmtl_native_abi_user_data_words(&nf) > 0;
             out->native_bda_user_data = push_constant_bda ? nvmtl_native_abi_user_data_words(&nf) : 0;
             out->native_textures = nf.set0_images + nf.set0_samplers;
@@ -5044,28 +5053,48 @@ static int nvmtl_vk_compute_pipeline_create_g_lifetime_body(const void *cs, size
     VkComputePipelineCreateInfo cpi = { VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, NULL, 0,
         { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_COMPUTE_BIT, mod, "main", NULL },
         out->layout, VK_NULL_HANDLE, -1 };
-    VKCK(nvmtl_opaque_CreateComputePipelines(g_dev, g_vk_pipe_cache, 1, &cpi, NULL, &out->pipe), "vkCreateComputePipelines");
+    /* Stage 2D: a Set-0 kernel in an opt-in process is compiled through a PRIVATE, empty VkPipelineCache so the
+     * blob read back below holds exactly this one shader. g_vk_pipe_cache is process-wide and accumulates every
+     * pipeline, so decoding it would stop yielding a single shader from the second kernel onward; the private
+     * cache makes multi-kernel Metal apps work, and its contents are merged back into the shared cache so nothing
+     * is lost. */
+    VkPipelineCache private_cache = VK_NULL_HANDLE;
+    if (native_optin && native_kind == NVMTL_NATIVE_ABI_SET0_STORAGE &&
+        pvkCreatePipelineCache && pvkDestroyPipelineCache && pvkGetPipelineCacheData) {
+        VkPipelineCacheCreateInfo pcci = { VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO, NULL, 0, 0, NULL };
+        if (pvkCreatePipelineCache(g_dev, &pcci, NULL, &private_cache) != VK_SUCCESS) private_cache = VK_NULL_HANDLE;
+    }
+    {
+        const VkResult pr = nvmtl_opaque_CreateComputePipelines(g_dev, private_cache ? private_cache : g_vk_pipe_cache,
+                                                               1, &cpi, NULL, &out->pipe);
+        if (pr != VK_SUCCESS) {
+            if (private_cache) pvkDestroyPipelineCache(g_dev, private_cache, NULL);
+            nvlog("vk: vkCreateComputePipelines -> %d", (int)pr);
+            return -1;
+        }
+    }
     out->mod = mod;
     /* Stage 2D: opt-in Set-0 native compute classification. Disabled unless NVMTL_COMPUTE_BACKEND=native is set on
      * a process outside the hard exclusion set, so the default path pays no extraction cost and stores nothing.
      * The VkPipeline above is built exactly as before; a refusal here leaves it on radv. */
     out->native_abi_kind = 0xFFu;
     out->native_refusal = (uint32_t)NVMTL_NATIVE_FALLBACK_DISABLED;
-    if (nvmtl_vk_native_optin_process()) {
-        nvmtl_native_shader_facts nf;
-        if (nvmtl_native_facts_from_spirv(cs, n, &nf)) {
-            const nvmtl_native_abi_kind kind = nvmtl_native_abi_classify(&nf);
+    if (native_optin) {
+        nvmtl_native_shader_facts nf = native_nf;
+        if (have_native_nf) {
+            const nvmtl_native_abi_kind kind = native_kind;
             nvmtl_native_fallback why = NVMTL_NATIVE_FALLBACK_DISABLED;
             uint32_t *isa_copy = NULL;
             uint32_t isa_dwords = 0, r1 = 0, r2 = 0, r3 = 0;
-            if (kind == NVMTL_NATIVE_ABI_SET0_STORAGE && g_vk_pipe_cache && pvkGetPipelineCacheData) {
+            const VkPipelineCache read_cache = private_cache ? private_cache : g_vk_pipe_cache;
+            if (kind == NVMTL_NATIVE_ABI_SET0_STORAGE && read_cache && pvkGetPipelineCacheData) {
                 size_t sz = 0;
-                if (pvkGetPipelineCacheData(g_dev, g_vk_pipe_cache, &sz, NULL) == VK_SUCCESS &&
+                if (pvkGetPipelineCacheData(g_dev, read_cache, &sz, NULL) == VK_SUCCESS &&
                     sz > 0 && sz <= (4u << 20)) {
                     uint8_t *blob = (uint8_t *)malloc(sz);
                     if (blob) {
                         size_t got = sz;
-                        if (pvkGetPipelineCacheData(g_dev, g_vk_pipe_cache, &got, blob) == VK_SUCCESS) {
+                        if (pvkGetPipelineCacheData(g_dev, read_cache, &got, blob) == VK_SUCCESS) {
                             nvmtl_radv_extraction ex;
                             if (nvmtl_radv_extract(blob, got, &ex) == NVMTL_RADV_OK && ex.shader_objects == 1u) {
                                 nf.wave32 = ex.abi.vgpr_encoding_matches_wave32;
@@ -5136,6 +5165,13 @@ static int nvmtl_vk_compute_pipeline_create_g_lifetime_body(const void *cs, size
                 }
             }
         }
+    }
+    if (private_cache) {
+        if (g_vk_pipe_cache && pvkMergePipelineCaches) {
+            VkPipelineCache src[1] = { private_cache };
+            (void)pvkMergePipelineCaches(g_dev, g_vk_pipe_cache, 1, src);
+        }
+        pvkDestroyPipelineCache(g_dev, private_cache, NULL);
     }
     return 0;
 }
@@ -5724,6 +5760,11 @@ static void nvmtl_drv_done_trampoline(void *u, uint64_t seqno, nvmtl_pm4_status 
     nvmtl_drv_done_ctx *c = (nvmtl_drv_done_ctx *)u;
     if (!c) return;
     if (status == NVMTL_PM4_OK && c->signal_metal) nvmtl_drv_set_metal_event(c->signal_metal, c->signal_value);
+    /* The Metal event is retained by nvmtl_vk_native_commit for exactly this window, so the message above can never
+     * reach a deallocated MTLSharedEvent. Balance that retain after the last use, before the completion callback
+     * (which may itself drop the app's last reference to the command buffer). */
+    if (c->signal_metal) CFRelease(c->signal_metal);
+    c->signal_metal = NULL;
     if (c->fn) c->fn(c->user, seqno, status);
     free(c);
 }
@@ -5749,6 +5790,9 @@ int nvmtl_vk_native_commit(nvmtl_drv_native_rec *rec, nvmtl_drv_complete_fn on_c
         nvmtl_native_drv_count_fallback(NVMTL_NATIVE_FALLBACK_NOT_INITIALISED);
         return -1;
     }
+    /* Retire whatever has already finished so the pool keeps serving the ring; this is a zero-timeout query, never
+     * a wait, so a commit never blocks on the GPU. */
+    (void)nvmtl_native_async_poll(g_native_async, NULL);
 
     /* Register every pipeline's ISA once into the VMID B arena. */
     for (uint32_t i = 0; i < rec->n_disp; i++) {
@@ -5898,7 +5942,12 @@ int nvmtl_vk_native_commit(nvmtl_drv_native_rec *rec, nvmtl_drv_complete_fn on_c
     }
     ctx->fn = on_complete;
     ctx->user = user;
-    if (sig_slot) { ctx->signal_metal = rec->signal_event; ctx->signal_value = rec->signal_value; }
+    if (sig_slot) {
+        /* Retain the app's event for the lifetime of this in-flight submission. The app may release its last
+         * reference the moment commit returns; the trampoline still has to signal it after retirement. */
+        ctx->signal_metal = (void *)CFRetain((CFTypeRef)rec->signal_event);
+        ctx->signal_value = rec->signal_value;
+    }
     desc.on_complete = nvmtl_drv_done_trampoline;
     desc.user = ctx;
 
@@ -5908,6 +5957,7 @@ int nvmtl_vk_native_commit(nvmtl_drv_native_rec *rec, nvmtl_drv_complete_fn on_c
     const nvmtl_pm4_status st = nvmtl_native_async_submit(g_native_async, &desc, &seqno);
     if (st != NVMTL_PM4_OK) {
         nvmtl_native_async_stats_get(g_native_async, &after);
+        if (ctx->signal_metal) CFRelease(ctx->signal_metal);
         free(ctx);
         free(ads);
         pthread_mutex_unlock(&g_native_drv_lock);

@@ -4297,7 +4297,7 @@ static void nvmtl_enc78_census(void) {
 void nvmtl_vk_cmd_barrier_c2c(nvk_cmdbuf *c);
 @interface NVMTLCommandBuffer () { @public NVMTLBuffer *_e78Ring; size_t _e78RingOff; } @end
 /* Stage 2D: the opt-in native compute record (NULL by default; allocated only when NVMTL_COMPUTE_BACKEND=native). */
-@interface NVMTLCommandBuffer () { @public nvmtl_drv_native_rec *_native; } @end
+@interface NVMTLCommandBuffer () { @public nvmtl_drv_native_rec *_native; BOOL _nativeIneligible; } @end
 @interface NVMTLCommandBuffer () { @public BOOL _g79Owed, _g79C2C; NSMutableArray *_g79Sig, *_g79Promised; } @end
 enum { NVMTL_G79_DUPIDX = 32, NVMTL_G79_DUPMAX = 64 };
 @interface NVMTLCommandBuffer () { @public __unsafe_unretained NVMTLBuffer *_g79BRing[NVMTL_G79_DUPIDX]; size_t _g79BOff[NVMTL_G79_DUPIDX];
@@ -4489,11 +4489,19 @@ static int nvmtl_nvconv_try(NVMTLComputeCommandEncoder *e, MTLSize grid, MTLSize
 /* Stage 2D native recording helpers. Inert unless NVMTL_COMPUTE_BACKEND=native is active on an eligible process. */
 - (nvmtl_drv_native_rec *)nvmtlNativeRec {
     if (!nvmtl_vk_native_optin_process() || !_cb) return NULL;
+    /* A command buffer that already recorded a non-compute encoder (render/blit/accel) is radv for its whole
+     * lifetime: a native record created now could never describe the earlier pass, and committing it would drop
+     * that pass. */
+    if (_cb->_nativeIneligible) return NULL;
     if (!_cb->_native) _cb->_native = nvmtl_vk_native_rec_new();
     return _cb->_native;
 }
 - (void)nvmtlNativeIneligible:(nvmtl_native_fallback)why {
     if (!nvmtl_vk_native_optin_process() || !_cb) return;
+    /* Latch on the command buffer even when no record exists yet. A texture, sampler, indirect dispatch, SASS
+     * kernel or dynamic threadgroup memory recorded BEFORE the first buffer would otherwise be forgotten when the
+     * first buffer creates a fresh candidate record, and the commit would drop the binding. */
+    _cb->_nativeIneligible = YES;
     if (_cb->_native) nvmtl_vk_native_rec_note_ineligible(_cb->_native, why);
 }
 - (void)nvmtlNativeRecordBuffer:(id<MTLBuffer>)b offset:(NSUInteger)off atIndex:(NSUInteger)i {
@@ -5273,7 +5281,10 @@ static void nvmtl_native_done_cb(void *user, uint64_t seqno, nvmtl_pm4_status st
     @synchronized ([NVMTLCommandBuffer class]) { if (!_userDictionary) _userDictionary = [NSMutableDictionary new]; return _userDictionary; }
 }
 - (id<MTLParallelRenderCommandEncoder>)parallelRenderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)d {
-    if (_native) nvmtl_vk_native_rec_note_ineligible(_native, NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING);
+    if (nvmtl_vk_native_optin_process()) {
+        _nativeIneligible = YES;
+        if (_native) nvmtl_vk_native_rec_note_ineligible(_native, NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING);
+    }
     nvmtl_g79_flush(self);
     NVMTLParallelRenderCommandEncoder *p = [NVMTLParallelRenderCommandEncoder new];
     _nEnc++;
@@ -5286,7 +5297,10 @@ static void nvmtl_native_done_cb(void *user, uint64_t seqno, nvmtl_pm4_status st
     return p;
 }
 - (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)d {
-    if (_native) nvmtl_vk_native_rec_note_ineligible(_native, NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING);
+    if (nvmtl_vk_native_optin_process()) {
+        _nativeIneligible = YES;
+        if (_native) nvmtl_vk_native_rec_note_ineligible(_native, NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING);
+    }
     nvmtl_g79_flush(self);
     NVMTLRenderCommandEncoder *e = [NVMTLRenderCommandEncoder new];
     _nEnc++;
@@ -5441,12 +5455,18 @@ static BOOL nvmtl_cb_writes_surfaces(NVMTLCommandBuffer *cb) {
 - (id<MTLResourceStateCommandEncoder>)resourceStateCommandEncoder { return nil; }
 - (id<MTLResourceStateCommandEncoder>)resourceStateCommandEncoderWithDescriptor:(MTLResourceStatePassDescriptor *)d { return nil; }
 - (id<MTLBlitCommandEncoder>)blitCommandEncoder {
-    if (_native) nvmtl_vk_native_rec_note_ineligible(_native, NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING);
+    if (nvmtl_vk_native_optin_process()) {
+        _nativeIneligible = YES;
+        if (_native) nvmtl_vk_native_rec_note_ineligible(_native, NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING);
+    }
     nvmtl_g79_flush(self);
     NVMTLBlitCommandEncoder *e = [NVMTLBlitCommandEncoder new]; e->_cb = self; _nEnc++; return e;
 }
 - (id<MTLAccelerationStructureCommandEncoder>)accelerationStructureCommandEncoder {
-    if (_native) nvmtl_vk_native_rec_note_ineligible(_native, NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING);
+    if (nvmtl_vk_native_optin_process()) {
+        _nativeIneligible = YES;
+        if (_native) nvmtl_vk_native_rec_note_ineligible(_native, NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING);
+    }
     nvmtl_g79_flush(self);
     NVMTLAccelerationStructureCommandEncoder *e = [NVMTLAccelerationStructureCommandEncoder new]; e->_cb = self; _nEnc++; return e;
 }
@@ -6131,10 +6151,14 @@ static void nvmtl_buffer_sync_out(NVMTLBuffer *b)
     [self nvmtlFinishCallbacks];
 }
 - (BOOL)nvmtlTryNativeCommit {
-    if (!_native || !nvmtl_vk_native_optin_process()) return NO;
+    if (!nvmtl_vk_native_optin_process() || (!_native && !_nativeIneligible)) return NO;
     nvmtl_drv_native_rec *rec = _native;
     _native = NULL;
+    if (!rec) return NO;   /* ineligible before any record existed: the encoder already counted the reason */
+    if (_nativeIneligible && rec->candidate)
+        nvmtl_vk_native_rec_note_ineligible(rec, NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING);
     if (!rec->candidate || rec->n_disp == 0) {
+        /* Counts the exact reason the record latched; submits nothing. */
         (void)nvmtl_vk_native_commit(rec, NULL, NULL);
         nvmtl_vk_native_rec_free(rec);
         return NO;
@@ -6157,12 +6181,17 @@ static void nvmtl_buffer_sync_out(NVMTLBuffer *b)
     [_parts removeAllObjects];
     if (_c.cb) nvmtl_vk_cmd_abandon(&_c);
     memset(&_c, 0, sizeof _c);
-    [_scratch removeAllObjects];
+    /* _scratch is deliberately NOT cleared here. A deferred command buffer (one waiting on an event) re-stages its
+     * setBytes host pointers on the retirement thread at submit time, and those pointers live in _scratch. The
+     * retirement callback (nvmtlFinishNative:) clears it after the last read. */
     _committed = YES;
+    /* The retirement thread may already have completed this command buffer (an empty/fast native submission), so
+     * never overwrite a terminal status with Committed. */
     [_completionCondition lock];
-    _cbstatus = MTLCommandBufferStatusCommitted;
+    const BOOL done = _executionDone;
+    if (!done) _cbstatus = MTLCommandBufferStatusCommitted;
     [_completionCondition unlock];
-    [self nvmtlMarkScheduled];
+    if (!done) [self nvmtlMarkScheduled];
     return YES;
 }
 @end
