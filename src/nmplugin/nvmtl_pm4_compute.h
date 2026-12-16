@@ -536,7 +536,19 @@ typedef struct {
     /* The scalar push constant that follows the set pointer in user data, when the kernel has one. */
     int      has_scalar;
     uint32_t scalar;
+
+    /* Stage 2D: multi-word push constants after the set pointer. metal2vulkan's translated kernels carry a
+     * 48-byte `metal2vulkan_dispatch_region` block (12 uint32 grid words) and RADV packs the members the shader
+     * actually reads into consecutive user-data words after the descriptor-set pointer. When n_scalars > 0 this
+     * array is used and has_scalar/scalar are ignored; the legacy single-scalar shape is unchanged when
+     * n_scalars == 0. */
+    uint32_t n_scalars;
+    uint32_t scalars[NVMTL_PM4_MAX_USER_DATA];
 } nvmtl_pm4_set0_table;
+
+/* The effective number of scalar words a Set-0 table contributes to user data (n_scalars when set, else the
+ * legacy has_scalar flag). */
+uint32_t nvmtl_pm4_set0_table_n_scalars(const nvmtl_pm4_set0_table *t);
 
 /* The byte size a table for `n_bindings` occupies, rounded to NVMTL_PM4_SET0_TABLE_ALIGN. Never writes. */
 uint32_t nvmtl_pm4_set0_table_bytes(uint32_t n_bindings);
@@ -555,6 +567,13 @@ nvmtl_pm4_status nvmtl_pm4_write_set0_table(const nvmtl_pm4_set0_table *t, void 
 uint32_t nvmtl_pm4_build_set0_user_data(uint64_t table_va, uint32_t ptr_sgprs, uint32_t set0_user_sgpr,
                                         int has_scalar, uint32_t scalar,
                                         uint32_t out[NVMTL_PM4_MAX_USER_DATA]);
+
+/* Stage 2D: the multi-scalar form. Writes the set pointer (one word for ptr_sgprs == 1, two for 2) followed by
+ * `n_scalars` push-constant words, in the order the compiler packed them. Returns the number of words written, or
+ * 0 on a bad argument/overflow. The 32-bit pointer rule (high window) applies exactly as for the single scalar. */
+uint32_t nvmtl_pm4_build_set0_user_data_words(uint64_t table_va, uint32_t ptr_sgprs, uint32_t set0_user_sgpr,
+                                              const uint32_t *scalars, uint32_t n_scalars,
+                                              uint32_t out[NVMTL_PM4_MAX_USER_DATA]);
 
 /* ---- Stage 1C: general multi-buffer Wave32 compute dispatch ------------------------------------------------------
  *

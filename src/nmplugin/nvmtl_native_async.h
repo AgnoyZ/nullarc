@@ -1,0 +1,242 @@
+/*
+ * NullMoth NVIDIA driver for macOS
+ * Copyright (c) 2026 NullMoth Systems.
+ * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+ *
+ * nvmtl_native_async.h - Stage 2D: the true async multi-command-buffer native compute runtime.
+ *
+ * Stage 2B's nvmtl_native_rt_commit() submitted ONE command buffer and waited for its fence before returning.
+ * This is the streaming version: a ring of NVMTL_NATIVE_ASYNC_DEPTH independent slots, each owning its own 64 KiB
+ * IB BO, its own Set-0 descriptor-table BO in the kernel's high GPUVM window, and its own staged/zero-copy buffer
+ * bindings acquired from a BO reuse pool on submit and returned on retirement.
+ *
+ * THE CONTRACT, per submission:
+ *
+ *   nvmtl_native_async_submit()   validates every dispatch (Wave32, s_endpgm, alignment, USER_SGPR), gates every
+ *                                 ISA/table/BDA/buffer address against the VMID B arena and VMID A poison set,
+ *                                 stages inputs (or binds zero-copy native-backed buffers), writes the Set-0 tables
+ *                                 into this slot's table BO, encodes the whole command buffer's dispatches into one
+ *                                 IB, runs the mandatory CP packet walk (nvmtl_pm4_validate_ib) AND the whole-IB
+ *                                 poison scan, submits ONCE through the transport to get a seqno, enqueues the slot,
+ *                                 and RETURNS IMMEDIATELY. It never calls wait_seq.
+ *
+ *                                 A refusal at validate/gate/encode submits NOTHING, releases every BO it acquired
+ *                                 and returns an error; no slot is consumed and no callback runs.
+ *
+ *   completion                    A dedicated background retirement thread (started by open()) retires slots in
+ *                                 strict FIFO order via wait_seq. For each retired slot it drains staged outputs to
+ *                                 host memory, advances the slot's signaled nvmtl_native_event, invokes the
+ *                                 completion callback, and ONLY THEN returns the pooled BOs and the ring slot.
+ *
+ *   wait_event / wait_value       An optional event dependency is enforced without blocking the caller. If the
+ *                                 event is not yet at wait_value, the encoded slot is enqueued as deferred and the
+ *                                 background thread submits it (in FIFO order, so the GPU still sees submission
+ *                                 order) once event->value >= wait_value. A signaling command buffer must have
+ *                                 been submitted before the waiting one; a Metal queue orders its command buffers
+ *                                 that way. Callbacks run on the retirement thread and must not block on the ring.
+ *
+ *   backpressure                  When all 16 ring slots are occupied, submit waits on the retirement thread to
+ *                                 free the oldest slot rather than overflowing or failing.
+ *
+ *   events                        nvmtl_native_event is a monotonic uint64_t counter with a condvar wait: the
+ *                                 same shape as MTLEvent / MTLSharedEvent. Signal only ever raises the value.
+ *
+ * Transport-agnostic: the caller hands in the five-operation nvmtl_pm4_transport plus two optional helpers
+ * (window-aware BO allocation and CPU-map lookup). The in-memory host-backed mock in the unit tests and the live
+ * nvmtl_pm4_phxn_c transport both plug in here unchanged.
+ *
+ * Pure C11 + pthreads: no Vulkan, no IOKit, no Objective-C. Compiles under ASan/UBSan; tests drive it against the
+ * mock with zero device access.
+ */
+#ifndef NVMTL_NATIVE_ASYNC_H
+#define NVMTL_NATIVE_ASYNC_H
+
+#include <stdint.h>
+#include <stddef.h>
+#include <pthread.h>
+
+#include "nvmtl_pm4_compute.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define NVMTL_NATIVE_ASYNC_DEPTH          16u
+#define NVMTL_NATIVE_ASYNC_IB_DWORDS      16384u   /* 64 KiB per slot */
+#define NVMTL_NATIVE_ASYNC_TABLE_SLOTS    NVMTL_PM4_BATCH_MAX_DISPATCHES  /* 256 tables per slot BO */
+/* One table slot is sized for the driver's full 32-binding Set-0 band, not just the 3 bindings of the Stage 2C
+ * kernel: nvmtl_pm4_set0_table_bytes(32) is 512 bytes. A 64-byte stride (the Stage 2C single-dispatch layout)
+ * would let a kernel with more than four storage buffers overwrite the next dispatch's table. */
+#define NVMTL_NATIVE_ASYNC_TABLE_STRIDE   (NVMTL_PM4_SET0_MAX_BINDINGS * NVMTL_PM4_SET0_DESC_BYTES)
+#define NVMTL_NATIVE_ASYNC_MAX_BINDINGS   16u      /* buffers per command buffer */
+#define NVMTL_NATIVE_ASYNC_MAX_DISPATCHES NVMTL_PM4_BATCH_MAX_DISPATCHES
+#define NVMTL_NATIVE_ASYNC_MAX_SHADERS    64u
+#define NVMTL_NATIVE_ASYNC_WAIT_FOREVER   UINT64_MAX
+
+/* Return codes beyond nvmtl_pm4_status: -2 is a wait timeout, -1 a bad argument / unopened runtime. */
+#define NVMTL_NATIVE_ASYNC_ERR_ARG        (-1)
+#define NVMTL_NATIVE_ASYNC_ERR_TIMEOUT    (-2)
+
+/* ---- nvmtl_native_event: monotonic uint64 counter, MTLEvent-shaped -------------------------------------------- */
+
+typedef struct nvmtl_native_event {
+    pthread_mutex_t lock;
+    pthread_cond_t  cond;
+    uint64_t        value;
+    int             initialized;
+} nvmtl_native_event;
+
+int nvmtl_native_event_init(nvmtl_native_event *e);
+void nvmtl_native_event_destroy(nvmtl_native_event *e);
+/* Monotonic: raises the value to `value` if greater, never lowers it, and wakes every waiter. */
+void nvmtl_native_event_signal(nvmtl_native_event *e, uint64_t value);
+/* Block until value >= wanted or timeout_ns elapses (0 = non-blocking poll, NVMTL_NATIVE_ASYNC_WAIT_FOREVER =
+ * block until signaled). Returns 1 when satisfied, 0 on timeout, -1 on a bad/uninitialised event. */
+int nvmtl_native_event_wait(nvmtl_native_event *e, uint64_t value, uint64_t timeout_ns);
+uint64_t nvmtl_native_event_value(nvmtl_native_event *e);
+
+/* ---- transport helpers ---------------------------------------------------------------------------------------- */
+
+/* Optional helpers. `bo_alloc_window` allocates a BO in the low (high == 0) or kernel high (high != 0) window;
+ * when NULL the runtime falls back to nvmtl_pm4_transport::bo_alloc and refuses a high request unless the
+ * returned VA is in the reported high window. `bo_cpu_map` returns a BO's CPU mapping; it is required because the
+ * runtime writes IB dwords, descriptor tables and staged bytes through it. `ctx` is passed to both. */
+typedef struct {
+    int (*bo_alloc_window)(void *ctx, uint64_t size, uint32_t align, uint32_t domain, int high,
+                           uint32_t *handle, uint64_t *gpu_va, uint64_t *out_size);
+    void *(*bo_cpu_map)(void *ctx, uint32_t handle);
+    void *ctx;
+} nvmtl_native_async_maps;
+
+/* ---- per-command-buffer description ---------------------------------------------------------------------------- */
+
+/* One buffer bound by the dispatches. Staged buffers (is_native_backed == 0) get a VMID B staging BO from the
+ * pool; input copies host -> BO before submit and output copies BO -> host after retirement. Zero-copy buffers
+ * (is_native_backed == 1) are already VMID B memory the caller owns: the runtime admits `native_va` in the arena
+ * and never copies or frees it. `vmid_a`, when non-zero, is the RADV GPUVA of the same host buffer and is
+ * registered as poison so it can never reach the IB. */
+typedef struct {
+    const void *host;
+    size_t      size;
+    uint64_t    vmid_a;
+    int         input;
+    int         output;
+    int         is_native_backed;
+    uint64_t    native_va;
+    uint32_t    native_handle;
+} nvmtl_native_async_buffer;
+
+/* One dispatch in a command buffer. `d.user_data` is ignored for the Set-0 shape (the runtime builds it from the
+ * table) and for the BDA shape the leading pairs are filled from bda_buffer_index. */
+typedef struct {
+    nvmtl_pm4_stage1c_dispatch d;
+    int      need_barrier;
+    int      same_pipeline;
+
+    /* Set-0 shape (set0_ptr_sgprs != 0): bindings name indices into the submit's buffer array, or
+     * NVMTL_NATIVE_ASYNC_UNBOUND for an unbound slot. `n_scalars` push-constant words follow the set pointer. */
+    uint32_t set0_ptr_sgprs;
+    uint32_t n_set0_bindings;
+    uint32_t set0_buffer_index[NVMTL_PM4_SET0_MAX_BINDINGS];
+    uint32_t set0_stride_bytes[NVMTL_PM4_SET0_MAX_BINDINGS];
+
+    uint32_t n_scalars;
+    uint32_t scalars[NVMTL_PM4_MAX_USER_DATA];
+
+    /* BDA shape (set0_ptr_sgprs == 0): the runtime writes the leading 64-bit pairs from the named buffers. */
+    uint32_t n_bda_buffers;
+    uint32_t bda_buffer_index[NVMTL_PM4_MAX_USER_DATA / 2];
+    int      bda_has_scalar;
+    uint32_t bda_scalar;
+} nvmtl_native_async_dispatch;
+
+#define NVMTL_NATIVE_ASYNC_UNBOUND UINT32_MAX
+
+typedef void (*nvmtl_native_async_complete_fn)(void *user, uint64_t seqno, nvmtl_pm4_status status);
+
+typedef struct {
+    const nvmtl_native_async_buffer   *buffers;
+    uint32_t                           n_buffers;
+    const nvmtl_native_async_dispatch *dispatches;
+    uint32_t                           n_dispatches;
+
+    /* Optional cross-CB ordering: do not submit until wait_event->value >= wait_value. When wait_event is NULL or
+     * already satisfied the IB is submitted synchronously inside submit() (still without waiting for it). */
+    nvmtl_native_event *wait_event;
+    uint64_t            wait_value;
+
+    /* Optional completion event: raised to signal_value (monotonically) when this submission retires. */
+    nvmtl_native_event *signal_event;
+    uint64_t            signal_value;
+
+    /* Invoked on the retirement thread strictly in FIFO order, after outputs are drained and the signal event is
+     * raised, and before the slot/BOs are recycled. */
+    nvmtl_native_async_complete_fn on_complete;
+    void               *user;
+} nvmtl_native_async_submit_desc;
+
+typedef struct {
+    uint64_t submits;               /* command buffers enqueued */
+    uint64_t completed;             /* retired with NVMTL_PM4_OK */
+    uint64_t failed;                /* completed with an error status */
+    uint64_t deferred;              /* enqueued behind an unsatisfied wait_event */
+    uint64_t backpressure_waits;    /* submit calls that had to wait for a ring slot */
+    uint64_t bytes_staged_in;
+    uint64_t bytes_staged_out;
+    uint64_t dispatches;
+    uint64_t set0_tables_written;
+    uint64_t zero_copy_binds;
+    uint64_t bo_allocs;
+    uint64_t bo_pool_hits;
+    uint64_t bo_frees;
+    uint64_t vmid_refusals;
+    uint64_t ib_dwords_total;
+} nvmtl_native_async_stats;
+
+typedef struct nvmtl_native_async nvmtl_native_async;
+
+/* Open the runtime. Allocates the 16 slot IB BOs and starts the retirement thread. `va_low`/`va_high` and
+ * `high_low`/`high_high` are the kernel-reported GPUVM windows (0/0 = not reported). `timeout_ns` is the per
+ * submission retirement timeout (0 -> 2 s). Returns 0 on success, -1 on a bad argument/allocation failure. */
+int nvmtl_native_async_open(nvmtl_native_async **out, nvmtl_pm4_transport t, nvmtl_native_async_maps maps,
+                            uint64_t va_low, uint64_t va_high, uint64_t high_low, uint64_t high_high,
+                            uint64_t timeout_ns);
+
+/* Join the retirement thread, retire/cancel anything left, free every BO (including pooled ones) and destroy the
+ * runtime. Safe on NULL. */
+void nvmtl_native_async_close(nvmtl_native_async *rt);
+
+/* Upload one compiled shader's ISA into a VMID B BO and return its 256-byte-aligned GPU address. The BO lives
+ * until close. Refuses an ISA that is empty or does not end in s_endpgm. Returns 0 on success, -1 on refusal. */
+int nvmtl_native_async_register_shader(nvmtl_native_async *rt, const uint32_t *isa, uint32_t isa_dwords,
+                                       uint64_t *out_isa_gpu_va);
+
+/* Enqueue and (when no wait dependency defers it) submit one command buffer without waiting for it. On success
+ * returns NVMTL_PM4_OK and, when out_seqno is non-NULL, writes the transport seqno (0 when deferred). On a
+ * validation/gate/encode refusal returns the refusal, submits nothing and consumes no slot. */
+nvmtl_pm4_status nvmtl_native_async_submit(nvmtl_native_async *rt, const nvmtl_native_async_submit_desc *desc,
+                                           uint64_t *out_seqno);
+
+/* Non-blocking: submit any deferred slots whose wait is satisfied and retire whatever has completed with a
+ * zero-timeout WAITSEQ query. Writes the number retired this call to *out_completed (optional). Returns the
+ * number retired, or -1 on a bad argument. */
+int nvmtl_native_async_poll(nvmtl_native_async *rt, uint32_t *out_completed);
+
+/* Wait until every active slot has completed, or timeout_ns elapses (NVMTL_NATIVE_ASYNC_WAIT_FOREVER allowed).
+ * Returns 0 when all completed, NVMTL_NATIVE_ASYNC_ERR_TIMEOUT on timeout, NVMTL_NATIVE_ASYNC_ERR_ARG on a bad
+ * argument. */
+int nvmtl_native_async_wait(nvmtl_native_async *rt, uint64_t timeout_ns);
+
+/* Wait for every active slot to retire, complete and recycle. Same return convention as wait. */
+int nvmtl_native_async_drain_all(nvmtl_native_async *rt, uint64_t timeout_ns);
+
+void nvmtl_native_async_stats_get(nvmtl_native_async *rt, nvmtl_native_async_stats *out);
+
+/* Number of active (in-flight, deferred or completing) ring slots. */
+uint32_t nvmtl_native_async_inflight(nvmtl_native_async *rt);
+
+#ifdef __cplusplus
+} /* extern "C" */
+#endif
+
+#endif /* NVMTL_NATIVE_ASYNC_H */

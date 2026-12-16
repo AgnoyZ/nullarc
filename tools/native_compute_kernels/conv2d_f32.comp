@@ -1,0 +1,52 @@
+/*
+ * conv2d_f32 - Stage 2D Wave32 Set-0 storage-buffer kernel (gfx1103).
+ *
+ * Direct 3x3 2D convolution over an NCHW tensor with C_in=16, C_out=16, H=32, W=32, pad=1, stride=1, bias and
+ * ReLU. 8x8 workgroup, grid (W/8, H/8, C_out) = (4, 4, 16).
+ *
+ * ABI: DescriptorSet 0 storage buffers at bindings 0=input, 1=weights, 2=bias, 3=output, plus metal2vulkan's
+ * 48-byte `metal2vulkan_dispatch_region` push-constant block. The kernel reads thread_base.x/y (members 3, 4).
+ *
+ * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+ */
+#version 450
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer BufIn { float x[]; };
+layout(set = 0, binding = 1, std430) readonly buffer BufW { float w[]; };
+layout(set = 0, binding = 2, std430) readonly buffer BufBias { float b[]; };
+layout(set = 0, binding = 3, std430) writeonly buffer BufOut { float y[]; };
+
+/* metal2vulkan's 48-byte dispatch region: twelve flat uint32 members. */
+layout(push_constant) uniform PC {
+    uint threads0; uint threads1; uint threads2;
+    uint thread_base0; uint thread_base1; uint thread_base2;
+    uint group_base0; uint group_base1; uint group_base2;
+    uint groups0; uint groups1; uint groups2;
+} pc;
+
+const int CIN = 16;
+const int COUT = 16;
+const int H = 32;
+const int W = 32;
+
+void main()
+{
+    int ox = int(gl_GlobalInvocationID.x + pc.thread_base0);
+    int oy = int(gl_GlobalInvocationID.y + pc.thread_base1);
+    int oc = int(gl_GlobalInvocationID.z);
+    float acc = b[oc];
+    for (int ic = 0; ic < CIN; ic++) {
+        for (int ky = 0; ky < 3; ky++) {
+            int iy = oy + ky - 1;
+            if (iy < 0 || iy >= H) continue;
+            for (int kx = 0; kx < 3; kx++) {
+                int ix = ox + kx - 1;
+                if (ix < 0 || ix >= W) continue;
+                acc += x[(ic * H + iy) * W + ix] * w[((oc * CIN + ic) * 3 + ky) * 3 + kx];
+            }
+        }
+    }
+    if (acc < 0.0) acc = 0.0;
+    y[(oc * H + oy) * W + ox] = acc;
+}

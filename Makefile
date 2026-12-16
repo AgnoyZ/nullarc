@@ -352,11 +352,16 @@ $(TEST_BIN_DIR)/test_native_compute_backend: tests/test_native_compute_backend.c
         src/nmplugin/nvmtl_radv_binary.h src/nmplugin/nvmtl_radv_binary.c \
         src/nmplugin/nvmtl_native_compute.h src/nmplugin/nvmtl_native_compute.c \
         src/nmplugin/nvmtl_native_vmid.h src/nmplugin/nvmtl_native_abi.h \
-        src/nmplugin/nvmtl_native_runtime.h src/nmplugin/nvmtl_native_runtime.c Makefile | $(TEST_BIN_DIR)
+        src/nmplugin/nvmtl_native_runtime.h src/nmplugin/nvmtl_native_runtime.c \
+        src/nmplugin/nvmtl_native_async.h src/nmplugin/nvmtl_native_async.c \
+        src/nmplugin/nvmtl_gfx1103_vecadd_set0_u32.h \
+        src/nmplugin/nvmtl_gfx1103_matmul_f32.h src/nmplugin/nvmtl_gfx1103_matmul_f32_spv.h \
+        src/nmplugin/nvmtl_gfx1103_conv2d_f32.h src/nmplugin/nvmtl_gfx1103_conv2d_f32_spv.h \
+        src/nmplugin/nvmtl_gfx1103_reduce_f32.h src/nmplugin/nvmtl_gfx1103_reduce_f32_spv.h Makefile | $(TEST_BIN_DIR)
 	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
 	    -fno-sanitize-recover=all -Isrc/nmplugin $< src/nmplugin/nvmtl_pm4_compute.c \
 	    src/nmplugin/nvmtl_radv_binary.c src/nmplugin/nvmtl_native_compute.c \
-	    src/nmplugin/nvmtl_native_runtime.c -o $@
+	    src/nmplugin/nvmtl_native_runtime.c src/nmplugin/nvmtl_native_async.c -o $@
 
 # Compile-only: the real transport adapter must type-check against src/uapi/r3n_user_client.h. It is never run by
 # any test; every test uses the in-memory mock. A UAPI mismatch is a build failure here, not a hardware surprise.
@@ -375,7 +380,9 @@ check-native-compute-compile:
 	$(CC) -std=c11 -Wall -Wextra -Werror -Isrc/nmplugin -fsyntax-only src/nmplugin/nvmtl_radv_binary.c
 	$(CC) -std=c11 -Wall -Wextra -Werror -Isrc/nmplugin -fsyntax-only src/nmplugin/nvmtl_native_compute.c
 	$(CC) -std=c11 -Wall -Wextra -Werror -Isrc/nmplugin -fsyntax-only src/nmplugin/nvmtl_native_runtime.c
-	@echo "check-native-compute-compile: OK (4 translation units, no warnings, no link, no install)"
+	$(CC) -std=c11 -Wall -Wextra -Werror -Isrc/nmplugin -fsyntax-only src/nmplugin/nvmtl_native_async.c
+	$(CC) -std=c11 -Wall -Wextra -Werror -Isrc/nmplugin -fsyntax-only src/nmplugin/nvmtl_pm4_phxn_c.c
+	@echo "check-native-compute-compile: OK (6 translation units, no warnings, no link, no install)"
 
 # Compile-only: the whole Metal plugin umbrella (NVMTLDevice.m #includes nvmtl_vk.c) with the Vulkan headers the
 # real build uses. -fsyntax-only, so this never writes NVMTLDriver.new and never runs codesign: it proves the Stage 2
@@ -392,14 +399,25 @@ check-nmplugin-compile:
 # --dry-run (or --no-gpu) from a build target: a live submit needs explicit owner approval and the hardware gate.
 NATIVE_PROBE = build/tools/native_compute_probe
 $(NATIVE_PROBE): tools/native_compute_probe.cpp src/nmplugin/nvmtl_pm4_phxn_transport.h \
-        src/nmplugin/nvmtl_pm4_compute.h src/nmplugin/nvmtl_pm4_compute.c \
+        src/nmplugin/nvmtl_pm4_phxn_c.h src/nmplugin/nvmtl_pm4_phxn_c.c \
+        src/nmplugin/nvmtl_native_async.h src/nmplugin/nvmtl_native_async.c \
+        src/nmplugin/nvmtl_native_runtime.h src/nmplugin/nvmtl_native_runtime.c \
+        src/nmplugin/nvmtl_native_abi.h src/nmplugin/nvmtl_pm4_compute.h src/nmplugin/nvmtl_pm4_compute.c \
         src/nmplugin/nvmtl_gfx1103_vecadd_u32.h src/nmplugin/nvmtl_gfx1103_reduce_u32.h \
         src/nmplugin/nvmtl_gfx1103_vecadd_set0_u32.h \
+        src/nmplugin/nvmtl_gfx1103_matmul_f32.h src/nmplugin/nvmtl_gfx1103_matmul_f32_spv.h \
+        src/nmplugin/nvmtl_gfx1103_conv2d_f32.h src/nmplugin/nvmtl_gfx1103_conv2d_f32_spv.h \
+        src/nmplugin/nvmtl_gfx1103_reduce_f32.h src/nmplugin/nvmtl_gfx1103_reduce_f32_spv.h \
         src/phxbringup/PhxNativeABI.h Makefile
 	@mkdir -p $(dir $@)
 	$(CC) -std=c11 -O2 -Isrc/nmplugin -c src/nmplugin/nvmtl_pm4_compute.c -o build/tools/nvmtl_pm4_compute.o
+	$(CC) -std=c11 -O2 -Isrc/nmplugin -c src/nmplugin/nvmtl_native_runtime.c -o build/tools/nvmtl_native_runtime.o
+	$(CC) -std=c11 -O2 -Isrc/nmplugin -c src/nmplugin/nvmtl_native_async.c -o build/tools/nvmtl_native_async.o
+	$(CC) -std=c11 -O2 -Isrc/nmplugin -c src/nmplugin/nvmtl_pm4_phxn_c.c -o build/tools/nvmtl_pm4_phxn_c.o
 	$(CXX) -std=c++17 -O2 -Wall -Wextra -Werror -Isrc/nmplugin -Isrc/phxbringup $< \
-	    build/tools/nvmtl_pm4_compute.o -framework IOKit -framework CoreFoundation -o $@
+	    build/tools/nvmtl_pm4_compute.o build/tools/nvmtl_native_runtime.o \
+	    build/tools/nvmtl_native_async.o build/tools/nvmtl_pm4_phxn_c.o \
+	    -framework IOKit -framework CoreFoundation -o $@
 
 # Offline: encode the proven dispatch and walk it with the CP's packet rules. Zero IOKit, zero GPU, zero sysctl.
 .PHONY: native-compute-probe-dry-run
@@ -493,17 +511,84 @@ native-compute-probe-dry-run-set0: $(NATIVE_PROBE)
 	$(NATIVE_PROBE) --mode set0-batch-vecadd --batch 64 --dry-run
 	$(NATIVE_PROBE) --mode set0-batch-vecadd --batch 16 --dry-run
 
+# Stage 2D: offline encode + ABI classification + CP walk for the MPS-shaped Set-0 kernels and the async pipeline.
+# Zero IOKit, zero GPU, zero sysctl.
+.PHONY: native-compute-probe-dry-run-stage2d
+native-compute-probe-dry-run-stage2d: $(NATIVE_PROBE)
+	$(NATIVE_PROBE) --mode matmul --dry-run
+	$(NATIVE_PROBE) --mode conv2d --dry-run
+	$(NATIVE_PROBE) --mode reduce-f32 --dry-run
+	$(NATIVE_PROBE) --mode async-pipeline --total 16 --inflight 16 --dry-run
+
 # The RADV side of the Native-vs-RADV comparison. It runs the SAME vecadd_u32 SPIR-V the native path's ISA came
 # from, through the same Mesa RADV build, and reports submit-to-fence latency over the same 4096-element workload.
 # This one DOES submit GPU work: build it here, but only run it under owner approval, alongside the native probe.
 RADV_BENCH = build/tools/native_compute_radv_bench
-$(RADV_BENCH): tools/native_compute_radv_bench.cpp src/nmplugin/nvmtl_gfx1103_vecadd_spv.h Makefile
+$(RADV_BENCH): tools/native_compute_radv_bench.cpp src/nmplugin/nvmtl_gfx1103_vecadd_spv.h \
+        src/nmplugin/nvmtl_gfx1103_vecadd_set0_u32_spv.h src/nmplugin/nvmtl_gfx1103_matmul_f32_spv.h \
+        src/nmplugin/nvmtl_gfx1103_conv2d_f32_spv.h src/nmplugin/nvmtl_gfx1103_reduce_f32_spv.h Makefile
 	@mkdir -p $(dir $@)
 	$(CXX) -std=c++17 -O2 -Wall -Wextra -Werror -Isrc/nmplugin -I$(VULKAN_HEADERS) $< -o $@
 
 .PHONY: native-compute-radv-bench-build
 native-compute-radv-bench-build: $(RADV_BENCH)
 	@echo "built $(RADV_BENCH); run it only with owner approval (it submits GPU work)"
+
+# Stage 2D: standalone live Metal + MPS baseline (MPSMatrixMultiplication + MPSCNNConvolution). Build only; running
+# it submits GPU work and needs owner approval and the Wave32 interlock env (NVMTL_COMPUTE_WAVE_SIZE=32,
+# RADV_PERFTEST carrying cs_wave_size=32, NVMTL_ALLOW_NN=<this exact process name>).
+MPS_BENCH = build/tools/native_compute_mps_bench
+$(MPS_BENCH): tools/native_compute_mps_bench.mm Makefile
+	@mkdir -p $(dir $@)
+	xcrun clang++ -std=c++17 -fobjc-arc -O2 -Wall -Wextra \
+	    -F "$$(xcrun --show-sdk-path)/System/Library/Frameworks/MetalPerformanceShaders.framework/Versions/A/Frameworks" \
+	    -framework Metal -framework MetalPerformanceShaders -framework Foundation $< -o $@
+
+.PHONY: native-compute-mps-bench-build
+native-compute-mps-bench-build: $(MPS_BENCH)
+	@echo "built $(MPS_BENCH); run it only with owner approval (it submits GPU work)"
+
+# Stage 2D: regenerate the three Wave32 Set-0 kernel headers (ISA + SPIR-V) and the Set-0 vecadd SPIR-V header from
+# the live RADV/ACO compiler. Offline with respect to the GPU (no queue, no submit); byte-identical across re-runs.
+.PHONY: native-compute-kernels-extract-stage2d
+native-compute-kernels-extract-stage2d: $(RADV_ISA_EXTRACT) $(NATIVE_KERNEL_SPV_DIR)
+	@for k in matmul_f32 conv2d_f32 reduce_f32; do \
+	  glslc --target-env=vulkan1.2 -fshader-stage=comp $(NATIVE_KERNELS)/$$k.comp -o $(NATIVE_KERNEL_SPV_DIR)/$$k.spv || exit 1; \
+	done
+	glslc --target-env=vulkan1.2 -fshader-stage=comp $(NATIVE_KERNELS)/vecadd_set0_u32.comp -o $(NATIVE_KERNEL_SPV_DIR)/vecadd_set0_u32.spv
+	RADV_PERFTEST=cswave32 $(RADV_ISA_EXTRACT) --spv $(NATIVE_KERNEL_SPV_DIR)/matmul_f32.spv \
+	    --cache-out $(NATIVE_KERNEL_SPV_DIR)/matmul_f32.cache --stats-out $(NATIVE_KERNEL_SPV_DIR)/matmul_f32.stats.json \
+	    --set0-storage-buffers 3 --push-constant-bytes 48
+	python3 -I tools/radv_isa_extract.py --cache $(NATIVE_KERNEL_SPV_DIR)/matmul_f32.cache \
+	    --stats $(NATIVE_KERNEL_SPV_DIR)/matmul_f32.stats.json \
+	    --emit-header src/nmplugin/nvmtl_gfx1103_matmul_f32.h --symbol nvmtl_gfx1103_matmul_f32 \
+	    --note "matmul_f32: C = A * B for 128x128 fp32, 16x16 workgroup, LDS tiling + barrier(), Set-0 storage buffers 0=A 1=B 2=C + metal2vulkan 48-byte grid push constants."
+	python3 -I tools/embed_spv_header.py --spv $(NATIVE_KERNEL_SPV_DIR)/matmul_f32.spv \
+	    --out src/nmplugin/nvmtl_gfx1103_matmul_f32_spv.h --symbol nvmtl_gfx1103_matmul_f32_spv \
+	    --kernel tools/native_compute_kernels/matmul_f32.comp
+	RADV_PERFTEST=cswave32 $(RADV_ISA_EXTRACT) --spv $(NATIVE_KERNEL_SPV_DIR)/conv2d_f32.spv \
+	    --cache-out $(NATIVE_KERNEL_SPV_DIR)/conv2d_f32.cache --stats-out $(NATIVE_KERNEL_SPV_DIR)/conv2d_f32.stats.json \
+	    --set0-storage-buffers 4 --push-constant-bytes 48
+	python3 -I tools/radv_isa_extract.py --cache $(NATIVE_KERNEL_SPV_DIR)/conv2d_f32.cache \
+	    --stats $(NATIVE_KERNEL_SPV_DIR)/conv2d_f32.stats.json \
+	    --emit-header src/nmplugin/nvmtl_gfx1103_conv2d_f32.h --symbol nvmtl_gfx1103_conv2d_f32 \
+	    --note "conv2d_f32: 3x3 direct NCHW convolution C_in=16 C_out=16 H=32 W=32 pad=1 stride=1 + bias + ReLU, Set-0 storage buffers 0=input 1=weights 2=bias 3=output + 48-byte grid push constants."
+	python3 -I tools/embed_spv_header.py --spv $(NATIVE_KERNEL_SPV_DIR)/conv2d_f32.spv \
+	    --out src/nmplugin/nvmtl_gfx1103_conv2d_f32_spv.h --symbol nvmtl_gfx1103_conv2d_f32_spv \
+	    --kernel tools/native_compute_kernels/conv2d_f32.comp
+	RADV_PERFTEST=cswave32 $(RADV_ISA_EXTRACT) --spv $(NATIVE_KERNEL_SPV_DIR)/reduce_f32.spv \
+	    --cache-out $(NATIVE_KERNEL_SPV_DIR)/reduce_f32.cache --stats-out $(NATIVE_KERNEL_SPV_DIR)/reduce_f32.stats.json \
+	    --set0-storage-buffers 3 --push-constant-bytes 48
+	python3 -I tools/radv_isa_extract.py --cache $(NATIVE_KERNEL_SPV_DIR)/reduce_f32.cache \
+	    --stats $(NATIVE_KERNEL_SPV_DIR)/reduce_f32.stats.json \
+	    --emit-header src/nmplugin/nvmtl_gfx1103_reduce_f32.h --symbol nvmtl_gfx1103_reduce_f32 \
+	    --note "reduce_f32: sum + max over 65536 fp32 elements, 64-thread LDS tree reduction, 256 workgroup partials, Set-0 storage buffers 0=src 1=sums 2=maxs + 48-byte grid push constants."
+	python3 -I tools/embed_spv_header.py --spv $(NATIVE_KERNEL_SPV_DIR)/reduce_f32.spv \
+	    --out src/nmplugin/nvmtl_gfx1103_reduce_f32_spv.h --symbol nvmtl_gfx1103_reduce_f32_spv \
+	    --kernel tools/native_compute_kernels/reduce_f32.comp
+	python3 -I tools/embed_spv_header.py --spv $(NATIVE_KERNEL_SPV_DIR)/vecadd_set0_u32.spv \
+	    --out src/nmplugin/nvmtl_gfx1103_vecadd_set0_u32_spv.h --symbol nvmtl_gfx1103_vecadd_set0_u32_spv \
+	    --kernel tools/native_compute_kernels/vecadd_set0_u32.comp
 
 # radv-darwin BO handle returned twice (mesa-patches-build34/0009): the shim's bos[] table
 # against a fake kext with PhxBringup's exact lowest-free-slot scan and a park hook inside

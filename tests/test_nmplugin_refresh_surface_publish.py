@@ -17,8 +17,8 @@ ROOT = Path(__file__).resolve().parents[1]
 BUILD = ROOT / "build/tests/refresh_surface_publish"
 PATCH = ROOT / "tools/build34_refresh_surface_publish.patch"
 BASELINES = {
-    Path("src/nmplugin/NVMTLEventSync.m"): "f64ff6d787e9d0f378719af79793a66a03fa5c0eb1d693494f50469d1098ca35",
-    Path("src/nmplugin/NVMTLObjects.m"): "a2ca1689243d27408a06b946ae12afb0053fc83d5a64b70c99a20537e98bc614",
+    Path("src/nmplugin/NVMTLEventSync.m"): "d6297783f1c13504bc4eb971e2b80e4ae848a2cffd0467555526a7f7441a87b0",
+    Path("src/nmplugin/NVMTLObjects.m"): "50787d78ac836f63b22efd5fc0d743db03019fffd1963a0b6154ddb5cc7d714d",
 }
 
 
@@ -135,6 +135,7 @@ static uint32_t fake_IOSurfaceGetSeed(FakeSurface *surf) { return surf ? surf->s
     NVMTLTexture *_present;
     BOOL _scheduleAfterPublish;
     BOOL _wasScheduled;
+    BOOL _executionDone;   /* Stage 2D: a terminal native retirement must not be overwritten by Scheduled */
     int _cbstatus;
     int _scheduledDispatches;
     NSCondition *_completionCondition;
@@ -207,6 +208,25 @@ int main(int argc, char **argv) {
             }
             assert(cb->_wasScheduled);
             assert(cb->_scheduledDispatches == 1);
+            return 0;
+        }
+
+        if (!strcmp(mode, "schedule-terminal")) {
+            /* Stage 2D: a command buffer that already finished (a fast native retirement) keeps its terminal
+             * status; MarkScheduled must neither publish Scheduled nor dispatch the scheduled handlers. */
+            FakeSurface fs = { .seed = 10 };
+            NVMTLTexture *tex = [NVMTLTexture new];
+            tex->_surf = &fs;
+            NVMTLSubmissionPart *part = [NVMTLSubmissionPart new];
+            part->surfaces = [NSSet setWithObject:tex];
+            NVMTLCommandBuffer *cb = [NVMTLCommandBuffer new];
+            [cb->_scheduledHandlers addObject:^(id ignored){ (void)ignored; }];
+            [cb nvmtlSealSchedulePolicy:part];
+            cb->_scheduleAfterPublish = NO;
+            cb->_executionDone = YES;
+            [cb nvmtlMarkScheduled];
+            assert(!cb->_wasScheduled);
+            assert(cb->_scheduledDispatches == 0);
             return 0;
         }
 
@@ -335,6 +355,9 @@ class RefreshSurfacePublishTests(unittest.TestCase):
                     ["schedule", prog, str(is_drawable), str(has_surf), str(expected)],
                     env_overrides=env,
                 )
+
+    def test_mark_scheduled_keeps_terminal_status(self):
+        self.run_bin(["schedule-terminal", "ZenApp"])
 
     def test_host_surface_out_advances_seed_with_avoid_sync(self):
         self.run_bin(["host-seed", "ZenApp", "0"])

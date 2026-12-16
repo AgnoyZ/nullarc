@@ -66,6 +66,18 @@ typedef struct {
     int      has_push_constant;      /* the module declares a PushConstant block at all */
     int      uses_physical_storage;  /* OpCapability PhysicalStorageBufferAddresses */
 
+    /* Stage 2D: which push-constant members the module actually reads, and how many. RADV/ACO packs only the
+     * used members into consecutive user-data words (after the descriptor-set pointer for a Set-0 kernel), in
+     * ascending member order; metal2vulkan's `metal2vulkan_dispatch_region` has 12 uint32 members and a kernel
+     * that reads `thread_position_in_grid` references member 3 (`thread_base.x`) and sometimes 4/5. */
+    uint32_t pc_scalar_used;
+    uint32_t pc_scalar_mask;         /* bit i = member i is referenced by an OpAccessChain */
+
+    /* Stage 2D: the compiler-derived descriptor-set ABI, filled by the caller from nvmtl_radv_binary. A
+     * metal2vulkan Set-0 kernel has DescriptorSet 0 in user SGPR 0 with num_sgprs 1 (32-bit pointer) or 2. */
+    uint32_t set0_ptr_sgprs;         /* 0 = not a Set-0 module, 1 = 32-bit high-window pointer, 2 = 64-bit */
+    uint32_t set0_user_sgpr;         /* where DescriptorSet 0's pointer starts in user data (normally 0) */
+
     /* Descriptor facts. Any non-zero binding count in these bands is shape (B). */
     uint32_t set0_storage_buffers;
     uint32_t set0_uniform_buffers;
@@ -123,6 +135,9 @@ enum {
     NVMTL_SPV_OP_TYPE_POINTER   = 32,
     NVMTL_SPV_OP_TYPE_STRUCT    = 30,
     NVMTL_SPV_OP_VARIABLE       = 59,
+    NVMTL_SPV_OP_CONSTANT       = 43,
+    NVMTL_SPV_OP_ACCESS_CHAIN   = 65,
+    NVMTL_SPV_OP_IN_BOUNDS_ACCESS_CHAIN = 66,
     NVMTL_SPV_OP_DECORATE       = 71,
     NVMTL_SPV_DEC_BINDING       = 33,
     NVMTL_SPV_DEC_DESCRIPTOR_SET = 34,
@@ -225,10 +240,12 @@ static inline int nvmtl_native_facts_from_spirv(const void *spv, size_t bytes, n
     }
 
     /* The PushConstant variable, then its pointee struct, then that struct's members. */
+    uint32_t pc_var_id = 0;
     for (size_t i = 5; i < m.nw; ) {
         const uint32_t wc = m.w[i] >> 16, op = m.w[i] & 0xffffu;
         if (!wc || i + wc > m.nw) return 0;
         if (op == NVMTL_SPV_OP_VARIABLE && wc >= 4 && m.w[i + 3] == NVMTL_SPV_SC_PUSH_CONSTANT) {
+            pc_var_id = m.w[i + 2];
             const uint32_t ptr_type = m.w[i + 1];
             const size_t p = nvmtl_abi_find(&m, NVMTL_SPV_OP_TYPE_POINTER, ptr_type);
             if (p && m.w[p] >> 16 >= 4) {
@@ -253,6 +270,37 @@ static inline int nvmtl_native_facts_from_spirv(const void *spv, size_t bytes, n
             break;
         }
         i += wc;
+    }
+
+    /* Stage 2D: which push-constant members the module reads. An OpAccessChain on the PushConstant variable with
+     * a constant first index names member N; RADV packs exactly the referenced members into user data in
+     * ascending member order. OpLoad of the whole variable (rare) marks every member. */
+    if (pc_var_id) {
+        for (size_t i = 5; i < m.nw; ) {
+            const uint32_t wc = m.w[i] >> 16, op = m.w[i] & 0xffffu;
+            if (!wc || i + wc > m.nw) return 0;
+            if ((op == NVMTL_SPV_OP_ACCESS_CHAIN || op == NVMTL_SPV_OP_IN_BOUNDS_ACCESS_CHAIN) &&
+                wc >= 5 && m.w[i + 3] == pc_var_id) {
+                const uint32_t idx_id = m.w[i + 4];
+                for (size_t k = 5; k < m.nw; ) {
+                    const uint32_t kc = m.w[k] >> 16, kop = m.w[k] & 0xffffu;
+                    if (!kc || k + kc > m.nw) return 0;
+                    if (kop == NVMTL_SPV_OP_CONSTANT && kc >= 4 && m.w[k + 2] == idx_id) {
+                        const uint32_t member = m.w[k + 3];
+                        if (member < 32u) out->pc_scalar_mask |= 1u << member;
+                        break;
+                    }
+                    k += kc;
+                }
+            } else if (op == 59 /* OpLoad */ && wc >= 4 && m.w[i + 3] == pc_var_id) {
+                out->pc_scalar_mask = 0xFFFFFFFFu;
+            }
+            i += wc;
+        }
+        uint32_t mask = out->pc_scalar_mask;
+        uint32_t used = 0;
+        while (mask) { used += mask & 1u; mask >>= 1; }
+        out->pc_scalar_used = used;
     }
 
     /* Descriptor variables. Storage classes that can carry a descriptor are the only ones that matter. */
@@ -289,24 +337,32 @@ static inline int nvmtl_native_facts_from_spirv(const void *spv, size_t bytes, n
 /* ---- the ABI shape ------------------------------------------------------------------------------------------- */
 
 typedef enum {
-    NVMTL_NATIVE_ABI_PUSH_CONSTANT_BDA = 0,  /* (A): the only shape the native path serves */
-    NVMTL_NATIVE_ABI_DESCRIPTOR_BUFFERS = 1, /* (B): metal2vulkan's set-0 storage buffers */
+    NVMTL_NATIVE_ABI_PUSH_CONSTANT_BDA = 0,  /* (A): the Stage 1C push-constant BDA shape */
+    NVMTL_NATIVE_ABI_DESCRIPTOR_BUFFERS = 1, /* (B): metal2vulkan's set-0 storage buffers with an unsupported extra */
     NVMTL_NATIVE_ABI_ADDRESS_TABLE      = 2, /* (B): an array_ref reading binding 640 */
     NVMTL_NATIVE_ABI_BINDLESS_HEAP      = 3, /* (B): reads set 2 */
-    NVMTL_NATIVE_ABI_NONE               = 4  /* no usable argument shape at all */
+    NVMTL_NATIVE_ABI_NONE               = 4, /* no usable argument shape at all */
+    NVMTL_NATIVE_ABI_SET0_STORAGE       = 5  /* Stage 2D: pure Set-0 storage buffers + the grid push-constant block */
 } nvmtl_native_abi_kind;
 
 /* The classifier. Order matters: the address table and the bindless heap are named before the plain descriptor
  * shape because they are the more specific diagnosis, and a kernel that reads the heap is also a descriptor
- * kernel. A kernel with no push-constant block is NONE regardless of what else it declares. */
+ * kernel. A kernel with no push-constant block is NONE regardless of what else it declares.
+ *
+ * Stage 2D: a module that declares ONLY storage buffers in DescriptorSet 0, no images/samplers/uniform buffers,
+ * no set 2 and no binding 640, and whose push-constant block is either absent or metal2vulkan's 12-word grid
+ * region is SET0_STORAGE -- the shape the native Set-0 descriptor table serves. Everything else stays refused
+ * by name. */
 static inline nvmtl_native_abi_kind nvmtl_native_abi_classify(const nvmtl_native_shader_facts *f)
 {
     if (!f) return NVMTL_NATIVE_ABI_NONE;
     if (f->uses_address_table) return NVMTL_NATIVE_ABI_ADDRESS_TABLE;
     if (f->set2_bindings) return NVMTL_NATIVE_ABI_BINDLESS_HEAP;
-    if (f->set0_storage_buffers || f->set0_uniform_buffers || f->set0_images || f->set0_samplers ||
-        f->other_sets)
-        return NVMTL_NATIVE_ABI_DESCRIPTOR_BUFFERS;
+    if (f->set0_images || f->set0_samplers || f->other_sets) return NVMTL_NATIVE_ABI_DESCRIPTOR_BUFFERS;
+    if (f->set0_storage_buffers > 0 && f->set0_uniform_buffers == 0 && f->pc_bda_members == 0 &&
+        f->pc_other_members == 0 && (!f->has_push_constant || f->pc_scalar_members == 12u))
+        return NVMTL_NATIVE_ABI_SET0_STORAGE;
+    if (f->set0_storage_buffers || f->set0_uniform_buffers) return NVMTL_NATIVE_ABI_DESCRIPTOR_BUFFERS;
     if (!f->has_push_constant) return NVMTL_NATIVE_ABI_NONE;
     return NVMTL_NATIVE_ABI_PUSH_CONSTANT_BDA;
 }
@@ -319,6 +375,7 @@ static inline const char *nvmtl_native_abi_kind_name(nvmtl_native_abi_kind k)
     case NVMTL_NATIVE_ABI_ADDRESS_TABLE:      return "address table (binding 640, array_ref)";
     case NVMTL_NATIVE_ABI_BINDLESS_HEAP:      return "bindless heap (set 2)";
     case NVMTL_NATIVE_ABI_NONE:               return "no argument shape";
+    case NVMTL_NATIVE_ABI_SET0_STORAGE:       return "Set-0 storage buffers (metal2vulkan)";
     }
     return "unknown";
 }
@@ -336,6 +393,24 @@ static inline uint32_t nvmtl_native_abi_user_data_words(const nvmtl_native_shade
     return f->pc_bda_members * 2u + f->pc_scalar_members;
 }
 
+/* Stage 2D: pack the push-constant words a Set-0 kernel reads into the user-data order RADV/ACO assigns.
+ * `block` is the kernel's push-constant block (metal2vulkan's 12 uint32 grid words); the used members are
+ * emitted in ascending member order, exactly as the compiler packed them after the descriptor-set pointer. Returns
+ * the number of words written, or 0 on a bad argument/mask overflow. */
+static inline uint32_t nvmtl_native_abi_pack_scalars(const nvmtl_native_shader_facts *f,
+                                                     const uint32_t *block, uint32_t block_words,
+                                                     uint32_t *out, uint32_t out_cap)
+{
+    if (!f || !block || !out) return 0;
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < 32u; i++) {
+        if (!((f->pc_scalar_mask >> i) & 1u)) continue;
+        if (i >= block_words || n >= out_cap) return 0;
+        out[n++] = block[i];
+    }
+    return n;
+}
+
 /* The full gate. Returns NVMTL_NATIVE_OK when this shader can be encoded natively, else the FIRST reason it
  * cannot -- the same enum the Stage 0/2 routing uses, so a fallback is counted under a reason the rest of the
  * backend already understands. */
@@ -348,9 +423,12 @@ static inline nvmtl_native_fallback nvmtl_native_abi_eligible(const nvmtl_native
     if (!f->wave32) return NVMTL_NATIVE_FALLBACK_WAVE_SIZE;
 
     /* 2..4. The argument shape. The address table and the heap are the specific diagnoses; anything that is not
-     *       the push-constant BDA shape is a non-buffer binding as far as this path is concerned. */
-    switch (nvmtl_native_abi_classify(f)) {
-    case NVMTL_NATIVE_ABI_PUSH_CONSTANT_BDA: break;
+     *       a shape this path serves is a non-buffer binding as far as this path is concerned. */
+    const nvmtl_native_abi_kind kind = nvmtl_native_abi_classify(f);
+    switch (kind) {
+    case NVMTL_NATIVE_ABI_PUSH_CONSTANT_BDA:
+    case NVMTL_NATIVE_ABI_SET0_STORAGE:
+        break;
     case NVMTL_NATIVE_ABI_ADDRESS_TABLE:
     case NVMTL_NATIVE_ABI_BINDLESS_HEAP:
     case NVMTL_NATIVE_ABI_DESCRIPTOR_BUFFERS:
@@ -359,22 +437,36 @@ static inline nvmtl_native_fallback nvmtl_native_abi_eligible(const nvmtl_native
         return NVMTL_NATIVE_FALLBACK_DISABLED;
     }
 
-    /* 2b. The block itself must be exactly N 64-bit pointers plus at most one scalar, and nothing else. */
-    if (!nvmtl_native_abi_user_data_words(f)) return NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING;
-    if (f->pc_bda_members == 0u) return NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING;
-
     /* 3. No textures or samplers anywhere (already excluded by the classifier, asserted for the reader). */
     if (f->set0_images || f->set0_samplers) return NVMTL_NATIVE_FALLBACK_TEXTURE;
 
     /* 4. LDS within the hardware limit. */
     if (f->lds_bytes > NVMTL_NATIVE_LDS_MAX) return NVMTL_NATIVE_FALLBACK_LDS_LIMIT;
 
+    /* 6. The ISA must be placed 256-byte aligned (the encoder checks again). */
+    if (!f->isa_256_aligned) return NVMTL_NATIVE_FALLBACK_ISA_UNALIGNED;
+
+    if (kind == NVMTL_NATIVE_ABI_SET0_STORAGE) {
+        /* 2b. The Set-0 pointer width must be one RADV actually passes (1 = 32-bit high-window, 2 = 64-bit),
+         *     the set must sit at user-data word 0, and the used push-constant count must agree with the
+         *     compiler's USER_SGPR count: USER_SGPR == set0_ptr_sgprs + pc_scalar_used. */
+        if (f->set0_ptr_sgprs != 1u && f->set0_ptr_sgprs != 2u) return NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING;
+        if (f->set0_user_sgpr != 0u) return NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING;
+        if (f->pc_scalar_used > f->pc_scalar_members) return NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING;
+        if (f->pc_scalar_members && f->pc_scalar_members != 12u) return NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING;
+        const uint32_t words = f->set0_ptr_sgprs + f->pc_scalar_used;
+        if (words > 16u) return NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING;
+        if (f->user_sgpr != words) return NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING;
+        return NVMTL_NATIVE_OK;
+    }
+
+    /* 2b. The block itself must be exactly N 64-bit pointers plus at most one scalar, and nothing else. */
+    if (!nvmtl_native_abi_user_data_words(f)) return NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING;
+    if (f->pc_bda_members == 0u) return NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING;
+
     /* 5. The compiler's USER_SGPR must equal the words the block lowers to, or the shader reads registers the CP
      *    never wrote. */
     if (f->user_sgpr != nvmtl_native_abi_user_data_words(f)) return NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING;
-
-    /* 6. The ISA must be placed 256-byte aligned (the encoder checks again). */
-    if (!f->isa_256_aligned) return NVMTL_NATIVE_FALLBACK_ISA_UNALIGNED;
 
     return NVMTL_NATIVE_OK;
 }

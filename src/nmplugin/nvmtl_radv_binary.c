@@ -195,6 +195,10 @@ nvmtl_radv_status nvmtl_radv_parse_shader_binary(const uint8_t *blob, size_t byt
     out->code_size = code_size;
     out->ir_size = ir_size;
     out->disasm_size = disasm_size;
+    out->binary = blob;
+    /* Only the header region before the code section belongs to radv_shader_info; a blob whose code starts before
+     * the userdata-location offsets (a synthetic fixture) has no readable table and decodes as "unknown". */
+    out->binary_bytes = (uint32_t)(code_start > 0xFFFFFFFFu ? 0xFFFFFFFFu : code_start);
     return NVMTL_RADV_OK;
 }
 
@@ -219,6 +223,25 @@ void nvmtl_radv_decode_abi(const nvmtl_radv_shader *s, nvmtl_radv_abi *out)
     if (s->num_vgprs > 0) {
         out->vgpr_encoding_matches_wave32 = (out->vgprs_field == (s->num_vgprs - 1u) / 8u);
         out->vgpr_encoding_matches_wave64 = (out->vgprs_field == (s->num_vgprs - 1u) / 4u);
+    }
+
+    /* Stage 2D: radv_userdata_locations. The offsets are the ones tools/radv_isa_extract.py reads from this
+     * RADV build: descriptor_sets[0..7] is eight { int8 sgpr_idx; uint8 num_sgprs; } entries at 0x70, and the
+     * push-constant user-data info is the same pair at 0xb8. A negative sgpr_idx is stored as 0xFF and means
+     * "not in user data". A blob too short to carry either is left at zero and the caller refuses Set-0. */
+    if (s->binary && s->binary_bytes >= NVMTL_RADV_USERDATA_LOCATIONS_OFFSET + 2u) {
+        out->have_userdata_locations = 1;
+        int8_t sidx = (int8_t)s->binary[NVMTL_RADV_USERDATA_LOCATIONS_OFFSET];
+        out->set0_sgpr_idx = (int32_t)sidx;
+        out->set0_num_sgprs = s->binary[NVMTL_RADV_USERDATA_LOCATIONS_OFFSET + 1u];
+        if (out->set0_sgpr_idx < 0) out->set0_num_sgprs = 0;
+        out->set0_pointer_32bit = (out->set0_sgpr_idx >= 0 && out->set0_num_sgprs == 1u) ? 1 : 0;
+        if (s->binary_bytes >= NVMTL_RADV_PUSH_CONSTANT_LOCATIONS_OFFSET + 2u) {
+            int8_t pidx = (int8_t)s->binary[NVMTL_RADV_PUSH_CONSTANT_LOCATIONS_OFFSET];
+            out->pc_sgpr_idx = (int32_t)pidx;
+            out->pc_num_sgprs = s->binary[NVMTL_RADV_PUSH_CONSTANT_LOCATIONS_OFFSET + 1u];
+            if (out->pc_sgpr_idx < 0) out->pc_num_sgprs = 0;
+        }
     }
 }
 

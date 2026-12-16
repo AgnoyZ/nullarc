@@ -79,6 +79,11 @@ extern "C" {
 #define NVMTL_RADV_SIZE_SCAN_START        0x40u
 #define NVMTL_RADV_SIZE_SCAN_LIMIT        0x2000u
 
+/* Stage 2D: radv_userdata_locations offsets, from tools/radv_isa_extract.py (measured on this RADV build).
+ * Each entry is { int8 sgpr_idx; uint8 num_sgprs; }. */
+#define NVMTL_RADV_USERDATA_LOCATIONS_OFFSET    0x70u
+#define NVMTL_RADV_PUSH_CONSTANT_LOCATIONS_OFFSET 0xb8u
+
 /* ---- the decoded view --------------------------------------------------------------------------- */
 
 typedef struct {
@@ -103,6 +108,12 @@ typedef struct {
     uint32_t       code_size;      /* code_size from the size run: >= exec_size, covers ACO's trailing s_nop pad */
     uint32_t       ir_size;
     uint32_t       disasm_size;
+
+    /* Stage 2D: the shader binary's header region (before the code section), so the ABI decoder can read
+     * radv_userdata_locations (descriptor_sets[0] at 0x70, push_constant at 0xb8 on this RADV build). The
+     * decoder never allocates; these alias the caller's VkPipelineCache bytes. */
+    const uint8_t *binary;
+    uint32_t       binary_bytes;
 } nvmtl_radv_shader;
 
 /* The ABI view the PM4 encoder consumes, derived from the compiler's own words. */
@@ -120,6 +131,19 @@ typedef struct {
     int      wgp_mode;
     int      vgpr_encoding_matches_wave32;   /* vgprs_field == (num_vgprs - 1) / 8 */
     int      vgpr_encoding_matches_wave64;   /* vgprs_field == (num_vgprs - 1) / 4 */
+
+    /* Stage 2D: the descriptor-set / push-constant user-data layout, read from radv_userdata_locations in the
+     * shader binary. `set0_num_sgprs == 1` is RADV's 32-bit descriptor-pointer mode (the shader rebuilds
+     * 0xFFFF8000 itself); 2 is a full 64-bit GPUVA. `pc_num_sgprs` is the number of used push-constant words
+     * packed after the descriptor set pointer, and `pc_sgpr_idx` is where the first one lands (normally
+     * set0_num_sgprs). Zero when the build's blob is too short to carry the table; the caller must then refuse
+     * the Set-0 native path rather than guess. */
+    int      have_userdata_locations;
+    int32_t  set0_sgpr_idx;
+    uint32_t set0_num_sgprs;
+    int      set0_pointer_32bit;
+    int32_t  pc_sgpr_idx;
+    uint32_t pc_num_sgprs;
 } nvmtl_radv_abi;
 
 /* ---- status ------------------------------------------------------------------------------------- */

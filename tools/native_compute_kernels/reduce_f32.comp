@@ -1,0 +1,59 @@
+/*
+ * reduce_f32 - Stage 2D Wave32 Set-0 storage-buffer kernel (gfx1103).
+ *
+ * Two reductions (sum and max) over 65536 fp32 elements. 64-thread workgroup (two Wave32 waves), 256
+ * workgroups; each workgroup consumes 256 elements (4 per thread) and produces one partial sum and one partial
+ * max through an LDS tree reduction with barrier() between steps.
+ *
+ * ABI: DescriptorSet 0 storage buffers at bindings 0=src, 1=partial sums, 2=partial maxes, plus metal2vulkan's
+ * 48-byte `metal2vulkan_dispatch_region` push-constant block. The kernel reads thread_base.x (member 3).
+ *
+ * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+ */
+#version 450
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer BufSrc { float x[]; };
+layout(set = 0, binding = 1, std430) writeonly buffer BufSum { float sums[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer BufMax { float maxs[]; };
+
+/* metal2vulkan's 48-byte dispatch region: twelve flat uint32 members. */
+layout(push_constant) uniform PC {
+    uint threads0; uint threads1; uint threads2;
+    uint thread_base0; uint thread_base1; uint thread_base2;
+    uint group_base0; uint group_base1; uint group_base2;
+    uint groups0; uint groups1; uint groups2;
+} pc;
+
+shared float ssum[64];
+shared float smax[64];
+
+void main()
+{
+    uint lid = gl_LocalInvocationID.x;
+    uint gid = gl_GlobalInvocationID.x + pc.thread_base0;
+    uint wg = gid / 64u;
+    uint base = wg * 256u;
+
+    float sum = 0.0;
+    float mx = -1.0e38;
+    for (uint k = 0u; k < 4u; k++) {
+        float v = x[base + k * 64u + lid];
+        sum += v;
+        mx = max(mx, v);
+    }
+    ssum[lid] = sum;
+    smax[lid] = mx;
+    barrier();
+    for (uint s = 32u; s > 0u; s >>= 1) {
+        if (lid < s) {
+            ssum[lid] += ssum[lid + s];
+            smax[lid] = max(smax[lid], smax[lid + s]);
+        }
+        barrier();
+    }
+    if (lid == 0u) {
+        sums[wg] = ssum[0];
+        maxs[wg] = smax[0];
+    }
+}
