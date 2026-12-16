@@ -215,8 +215,14 @@ class GateTests(unittest.TestCase):
     def test_the_pipeline_is_listed_and_ordered(self):
         names = re.search(r"PASS_NAMES\[PASS_COUNT\] = \{(.*?)\};", self.compiler, re.DOTALL).group(1)
         got = re.findall(r'"(\w+)"', names)
-        self.assertEqual(got, ["structurize", "sysval", "args", "subgroup", "lds", "global", "int64",
-                               "cleanup", "pack", "const"])
+        # Phase 1's chain is the subsequence that must remain, in this order. Later phases insert passes around
+        # it (Phase 3 adds vars_ssa after the structurizer and alu_width/idiv around int64), and asserting the
+        # exact list would make every later phase a breaking change to this test rather than a widening.
+        phase1 = ["structurize", "sysval", "args", "subgroup", "lds", "global", "int64",
+                  "cleanup", "pack", "const"]
+        it = iter(got)
+        self.assertTrue(all(name in it for name in phase1),
+                        "the Phase 1 passes must remain in order; got %r" % (got,))
 
     def test_the_structurizer_runs_first(self):
         # Every NIR pass that walks blocks asserts impl->structured, so the structurizer cannot be last.
