@@ -80,6 +80,7 @@ typedef struct {
 
     /* Descriptor facts. Any non-zero binding count in these bands is shape (B). */
     uint32_t set0_storage_buffers;
+    uint32_t set0_storage_mask;      /* bit N = DescriptorSet 0 Binding N is a storage buffer */
     uint32_t set0_uniform_buffers;
     uint32_t set0_images;            /* sampled images / storage images / texel buffers */
     uint32_t set0_samplers;
@@ -135,6 +136,7 @@ enum {
     NVMTL_SPV_OP_TYPE_POINTER   = 32,
     NVMTL_SPV_OP_TYPE_STRUCT    = 30,
     NVMTL_SPV_OP_VARIABLE       = 59,
+    NVMTL_SPV_OP_LOAD           = 61,   /* OpLoad; NOT 59 (that is OpVariable) */
     NVMTL_SPV_OP_CONSTANT       = 43,
     NVMTL_SPV_OP_ACCESS_CHAIN   = 65,
     NVMTL_SPV_OP_IN_BOUNDS_ACCESS_CHAIN = 66,
@@ -292,7 +294,8 @@ static inline int nvmtl_native_facts_from_spirv(const void *spv, size_t bytes, n
                     }
                     k += kc;
                 }
-            } else if (op == 59 /* OpLoad */ && wc >= 4 && m.w[i + 3] == pc_var_id) {
+            } else if (op == NVMTL_SPV_OP_LOAD && wc >= 4 && m.w[i + 3] == pc_var_id) {
+                /* OpLoad: word 1 is the result type, word 2 the result id, word 3 the pointer id. */
                 out->pc_scalar_mask = 0xFFFFFFFFu;
             }
             i += wc;
@@ -315,7 +318,10 @@ static inline int nvmtl_native_facts_from_spirv(const void *spv, size_t bytes, n
                 if (d && d->has_set && d->has_binding) {
                     if (d->set == 0u) {
                         if (d->binding == NVMTL_ABI_ADDRESS_BINDING_NUMBER) out->uses_address_table = 1;
-                        else if (d->binding < NVMTL_ABI_NBUF) out->set0_storage_buffers++;
+                        else if (d->binding < NVMTL_ABI_NBUF) {
+                            out->set0_storage_buffers++;
+                            out->set0_storage_mask |= 1u << d->binding;
+                        }
                         else if (d->binding < NVMTL_ABI_NBUF + NVMTL_ABI_NTEX) out->set0_images++;
                         else if (d->binding < NVMTL_ABI_ADDRESS_BINDING) out->set0_samplers++;
                         else if (d->binding >= NVMTL_ABI_STEX_BINDING_NUMBER &&

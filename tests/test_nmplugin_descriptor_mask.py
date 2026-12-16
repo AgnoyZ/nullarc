@@ -19,7 +19,9 @@ PATCH = ROOT / "tools/build34_refresh_descriptor.patch"
 # Re-pinned after the Metal RT descriptor binding changes (nvmtl_vk.c gained the
 # acceleration-structure descriptor band); tools/build34_refresh_descriptor.patch
 # was regenerated with context against this source instead of line-number-only hunks.
-BASELINE_SHA256 = "7ab829313b714d3124b57478322e332c6e23f2d42662293bb5c6e1a2351ee7dc"
+# Re-pinned for Stage 2D Phase 2A r2 (un-lowered Set-0 classification and the
+# per-threadgroup native ISA cache); the descriptor refresh patch context is unchanged.
+BASELINE_SHA256 = "7400e57254240d0901ed6fd1a8b0052c8464e8ce96d77aa756004e3adc5fd1e2"
 
 
 def function(text, signature):
