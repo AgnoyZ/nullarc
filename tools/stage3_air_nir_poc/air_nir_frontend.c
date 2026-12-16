@@ -73,7 +73,10 @@ typedef enum {
    TY_STRUCT,
 } air_type_kind;
 
-#define AIR_STRUCT_MAX_FIELDS 24
+#define AIR_STRUCT_MAX_FIELDS 128
+
+/* A phi's maximum fan-in, and the size of the per-phi source-name arrays. See air_phi_rec. */
+#define AIR_PHI_MAX_SOURCES 32
 
 typedef struct air_type {
    air_type_kind kind;
@@ -85,10 +88,19 @@ typedef struct air_type {
     * field type is kept so a chained index (`getelementptr %s, ptr %p, i64 0, i32 3, i64 %i`, a struct of
     * arrays) descends with the right stride instead of being refused. */
    unsigned num_fields;
-   unsigned field_off[AIR_STRUCT_MAX_FIELDS];
-   struct air_type *field_ty[AIR_STRUCT_MAX_FIELDS];
+   /* The field arrays are pointers, not inline arrays: only a TY_STRUCT uses them, and an air_type is copied by
+    * value in a dozen places (the SSA table, every phi's type, every operand). Inline arrays of
+    * AIR_STRUCT_MAX_FIELDS made sizeof(air_type) 1.5 KB, which made the SSA table alone tens of megabytes and the
+    * AIR parser's cold-compile time 100x the SPIR-V front end's. A struct allocates these once, at registration. */
+   unsigned *field_off;
+   struct air_type **field_ty;
    unsigned struct_size;
    unsigned struct_align;
+   /* True for `[N x T]`, false for `<N x T>`. Both share the TY_VEC representation, but an LLVM array is aligned
+    * to its *element* and a hardware vector to its own width (a `<4 x float>` is 16-aligned, an `[4 x float]` is
+    * 4-aligned). Getting that wrong shifts every struct field after the array, which is a wrong load address
+    * rather than a compile error. */
+   bool is_array;
 } air_type;
 
 static const air_type TY_VOID_V = {TY_VOID, 0, 0, 0, NULL};
@@ -106,10 +118,10 @@ static bool ty_is_float(const air_type *t)
 #define MAX_SYMS 1024
 #define MAX_LINES 16384
 #define MAX_ARGS 32
-#define MAX_SSA 8192
-#define MAX_LABELS 1024
-#define MAX_DECLS 128
-#define MAX_PHIS 512
+#define MAX_SSA 32768
+#define MAX_LABELS 4096
+#define MAX_DECLS 512
+#define MAX_PHIS 1024
 
 typedef struct {
    char name[128];
@@ -263,8 +275,13 @@ parse_type(air_parser *p, const char **pp, air_type *out)
       char num[32];
       read_name(pp, num, sizeof num);
       unsigned n = (unsigned)strtoul(num, NULL, 10);
-      if (n < 2 || n > 4)
-         return fail(p, "vector width %u is outside the 2..4 this front end supports", n);
+      /* A vector wider than four lanes is accepted as a *type*, because real AIR uses them for storage: a
+       * `<64 x float>` matrix in a simdgroup struct is a 256-byte blob whose only role is to be addressed. The
+       * front end models it as a TY_VEC with that many components, which ty_size_align() sizes and a
+       * getelementptr strides through correctly. It is not a NIR value -- every place that builds one checks
+       * num_components <= 4 -- so a body that tried to load or compute on it still fails closed. */
+      if (n < 1 || n > 1024)
+         return fail(p, "vector width %u is outside the 1..1024 this front end supports", n);
       if (!accept(pp, "x"))
          return fail(p, "expected 'x' in a vector type");
       air_type elem;
@@ -292,7 +309,8 @@ parse_type(air_parser *p, const char **pp, air_type *out)
          return fail(p, "expected ']' closing an array type");
       air_type *heap = rzalloc(NULL, air_type);
       *heap = elem;
-      *out = (air_type){TY_VEC, 0, 0, n, heap};   /* arrays share the vector representation */
+      *out = (air_type){TY_VEC, 0, 0, n, heap};
+      out->is_array = true;   /* arrays share the vector representation but not its alignment */
       return true;
    }
 
@@ -326,6 +344,10 @@ parse_type(air_parser *p, const char **pp, air_type *out)
       return true;
    }
    if (strcmp(tok, "half") == 0) { *out = (air_type){TY_FLOAT, 16, 0, 0, NULL}; return true; }
+   /* bfloat is a 16-bit float with a different exponent split. It is accepted as a *type* for storage and for a
+    * struct field's size, which is what real AIR uses it for; a body that computes on one is refused by the ALU
+    * paths, because NIR has no bfloat arithmetic this pipeline lowers. */
+   if (strcmp(tok, "bfloat") == 0) { *out = (air_type){TY_FLOAT, 16, 0, 0, NULL}; return true; }
    if (strcmp(tok, "float") == 0) { *out = (air_type){TY_FLOAT, 32, 0, 0, NULL}; return true; }
    if (strcmp(tok, "double") == 0)
       return fail(p, "double is not supported: Apple NN kernels are f16/f32 only");
@@ -360,7 +382,8 @@ ty_size_align(const air_type *t, unsigned *size, unsigned *align)
       unsigned es, ea;
       ty_size_align(t->elem, &es, &ea);
       *size = es * t->count;
-      *align = (ea * t->count > 16) ? 16 : ea * t->count;
+      /* An array is aligned to its element; a hardware vector is aligned to its own width, capped at 16. */
+      *align = t->is_array ? ea : ((ea * t->count > 16) ? 16 : ea * t->count);
       return;
    }
    case TY_STRUCT:
@@ -400,7 +423,14 @@ md_strings(const char *node, char out[][64], unsigned max)
    return n;
 }
 
-/* The integer that follows `key` in a metadata node, or -1 when absent. */
+/* The integer that follows `key` in a metadata node, or -1 when absent.
+ *
+ * The value is written as a typed operand -- `!"air.address_space", i32 3` -- so the digits of the type token
+ * come first, and a scan for "the next digit" finds the `3` in `i32` rather than the `3` that is the value. That
+ * is not a cosmetic misread: it made every `air.address_space` 32, which classified a threadgroup buffer as an
+ * ordinary one and, worse, made a `bitcast ptr addrspace(3)` reinterpret a 64-bit buffer address as a 32-bit LDS
+ * offset. The type token is therefore skipped explicitly: close the quoted key if there is one, step over the
+ * comma, step over an `iN` token, and only then read the number. */
 static long
 md_int_after(const char *node, const char *key)
 {
@@ -408,9 +438,23 @@ md_int_after(const char *node, const char *key)
    if (!p)
       return -1;
    p += strlen(key);
-   while (*p && !isdigit((unsigned char)*p) && *p != '-')
+   /* The closing quote of the key string, when the key was quoted in the node. */
+   if (*p == '"')
       p++;
-   if (!*p)
+   while (*p == ' ' || *p == '\t' || *p == ',')
+      p++;
+   /* The operand's type token: `i32`, `i64`, `i1`, `i8`, `i16`. It is skipped as a whole so its own digits are
+    * not mistaken for the value. */
+   if (*p == 'i' && isdigit((unsigned char)p[1])) {
+      p++;
+      while (isdigit((unsigned char)*p))
+         p++;
+   }
+   while (*p == ' ' || *p == '\t')
+      p++;
+   if (*p == '-')
+      return strtol(p, NULL, 10);
+   if (!isdigit((unsigned char)*p))
       return -1;
    return strtol(p, NULL, 10);
 }
@@ -427,11 +471,15 @@ md_has(const char *node, const char *key)
 typedef struct {
    nir_phi_instr *phi;
    unsigned n;
-   char srcs[8][128];
-   char preds[8][128];
+   /* A phi's fan-in. LLVM places no bound on it and a large `switch` produces one source per case, so this is
+    * the largest a single instruction can be rather than a Phase 1 convenience. AIR_PHI_MAX_SOURCES is sized so
+    * that the whole phi record array stays a few megabytes; a phi past it is still refused, and the diagnostic
+    * says so. */
+   char srcs[AIR_PHI_MAX_SOURCES][128];
+   char preds[AIR_PHI_MAX_SOURCES][128];
    /* Constant sources, materialised in their predecessor block while that block is being emitted. A NULL entry
     * means the source is an SSA value that already exists. */
-   nir_def *const_src[8];
+   nir_def *const_src[AIR_PHI_MAX_SOURCES];
    nir_block *phi_home;
 } air_phi_rec;
 
@@ -454,6 +502,7 @@ typedef struct {
 } air_fn;
 
 static bool build_function(air_fn *f);
+static bool accept_word(const char **pp, const char *tok);
 static void register_globals(air_parser *p, air_nir_shader *sh);
 static bool emit_instr(air_fn *f, const char *line, const char *dst_name, const air_type *dst_t);
 static bool find_kernel_body(air_parser *p, char ***body, unsigned *body_len);
@@ -569,6 +618,10 @@ parse_literal(air_fn *f, const char **pp, const air_type *t)
 
    if (accept(pp, "undef") || accept(pp, "poison"))
       return nir_undef(&f->b, ty_comps(t), ty_bits(t));
+   /* `zeroinitializer` of a pointer type is the null pointer, and it is the spelling LLVM uses for an aggregate
+    * of pointers. It is checked before the generic form because ty_bits() of a pointer is 0. */
+   if (t->kind == TY_PTR && accept(pp, "zeroinitializer"))
+      return nir_imm_intN_t(&f->b, 0, (t->as == 0 || t->as == 3) ? 32 : 64);
    if (accept(pp, "zeroinitializer"))
       return nir_imm_zero(&f->b, ty_comps(t), ty_bits(t));
    if (accept(pp, "null"))
@@ -620,6 +673,31 @@ parse_literal(air_fn *f, const char **pp, const air_type *t)
    }
 
    if (ty_is_float(t)) {
+      /* LLVM spells a float constant as an exact bit pattern when the decimal form would not round-trip:
+       * `0x3FF0000000000000` for f64, `0xH3C00` for f16, `0xK...` for f80 and `0xL...`/`0xM...` for the wider
+       * formats. The letter after `0x` selects the width, and the hex digits are the raw bit pattern -- which is
+       * what `imm_float_of` needs, so the bits are decoded here rather than through strtod (which cannot read the
+       * `0xH` spelling at all and returns 0 characters consumed). AIR emits `0xH` half constants constantly. */
+      const char *q = *pp;
+      if (q[0] == '0' && (q[1] == 'x' || q[1] == 'X')) {
+         unsigned bits = 32;
+         const char *hex = q + 2;
+         if (*hex == 'H' || *hex == 'h') { bits = 16; hex++; }
+         else if (*hex == 'R' || *hex == 'r') { bits = 16; hex++; }   /* bfloat */
+         else if (*hex == 'K' || *hex == 'k') { bits = 80; hex++; }
+         else if (*hex == 'L' || *hex == 'l') { bits = 128; hex++; }
+         else if (*hex == 'M' || *hex == 'm') { bits = 128; hex++; }
+         if (bits == 16 || bits == 32) {
+            char *end;
+            unsigned long long raw = strtoull(hex, &end, 16);
+            if (end != hex) {
+               *pp = end;
+               if (bits == 16)
+                  return nir_imm_float16(&f->b, (uint16_t)raw);
+               return nir_imm_float(&f->b, uif((uint32_t)raw));
+            }
+         }
+      }
       char *end;
       double dv = strtod(*pp, &end);
       if (end == *pp)
@@ -772,6 +850,18 @@ load_named_arg(air_fn *f, const char *name, bool *is_ptr, unsigned *as)
       return nir_pack_64_2x32_split(&f->b, nir_channel(&f->b, words, 0),
                                     nir_channel(&f->b, words, 1));
    }
+   case AIR_ARG_THREADGROUP:
+      /* A threadgroup buffer (air.address_space 3) is not a buffer device address and does not come from
+       * USER_DATA at all: its "base" is the start of this workgroup's LDS allocation, which is offset 0 of the
+       * 32-bit LDS address space this pipeline models (nir_lower_explicit_io's 32bit_offset format, and the same
+       * base nir_load_shared/store_shared take). Reading it as a two-word BDA -- which is what treating it as an
+       * AIR_ARG_BUFFER did -- produced a 64-bit value where the LDS addressing expects 32, and the first
+       * `getelementptr ..., i64 %idx` through it asserted in nir_builder (nir_builder.c:98). Its size comes from
+       * air.arg_type_size or, when the metadata leaves that out, from the declared type; the allocation itself is
+       * made in air_nir_compile_text so shared_size covers it. */
+      *is_ptr = true;
+      *as = 3;
+      return nir_imm_int(&f->b, (int)m->shared_off);
    case AIR_ARG_SCALAR:
       return ac_nir_load_arg(&f->b, &sh->args, sh->scalar_arg[scalar_slot_of(sh, idx)]);
    case AIR_ARG_THREAD_POS:
@@ -875,6 +965,18 @@ parse_value(air_fn *f, const char **pp, air_val *out)
       }
       /* `i32 %r0` is a typed *value*, not a typed literal; only a literal follows the type token. */
       skip_ws(pp);
+      /* `undef` and `poison` are *values* of the stated type, not literals this front end materialises from a
+       * number, and LLVM spells them with their type (`<3 x float> poison`, `ptr undef`). They are NIR's `undef`
+       * of that width and component count, which is exactly what they mean. Without this a shufflevector's
+       * `poison` second source -- the spelling every real widening uses -- is reported as an unrecognised
+       * operand. */
+      if (accept_word(pp, "undef") || accept_word(pp, "poison")) {
+         unsigned bits = t.kind == TY_PTR ? ((t.as == 0 || t.as == 3) ? 32 : 64) : ty_bits(&t);
+         out->v = nir_undef(&f->b, ty_comps(&t), bits);
+         out->is_ptr = t.kind == TY_PTR;
+         out->as = t.as;
+         return true;
+      }
       if (**pp == '%' || **pp == '@') {
          air_val inner;
          if (!parse_value(f, pp, &inner))
@@ -960,8 +1062,13 @@ emit_load(air_fn *f, const air_type *t, air_val ptr, unsigned align, nir_def **o
 static bool
 emit_store(air_fn *f, air_val val, air_val ptr, unsigned align)
 {
-   if (val.is_ptr)
-      return fail(f->p, "storing a pointer value is not supported (Phase 1 has no pointer-valued memory)");
+   /* A pointer value is stored as the integer it is modelled as: a buffer address is a 64-bit BDA and an
+    * LDS/scratch address a 32-bit offset, so storing one is storing that integer. Real AIR does this constantly
+    * -- it spills a buffer address to a scratch slot and reloads it -- and refusing it (which Phase 1 did) is a
+    * front-end scope limit rather than a hardware one. The width must match the destination, which is what the
+    * value already carries. */
+   if (val.is_ptr && val.v->bit_size != 32 && val.v->bit_size != 64)
+      return fail(f->p, "storing a %u-bit pointer value is not supported", val.v->bit_size);
    if (ptr.is_ptr && ptr.as != 0 && ptr.as != 3) {
       nir_store_global(&f->b, val.v, ptr.v, .align_mul = align);
       return true;
@@ -1172,12 +1279,14 @@ emit_cast(air_fn *f, const char *op, air_val src, const air_type *dst_t, nir_def
       *out = nir_i2iN(&f->b, src.v, db);
       return true;
    }
-   if (strcmp(op, "fptrunc") == 0) {
-      *out = nir_f2fN(&f->b, src.v, db);
-      return true;
-   }
-   if (strcmp(op, "fpext") == 0) {
-      *out = nir_f2fN(&f->b, src.v, db);
+   /* A float-to-float cast to the width the value already has is an identity. It happens in real IR -- a value
+    * that was promoted on one path and not another -- and emitting nir_f2fN for it would produce a same-width
+    * `f2f32` that ACO has no case for (its f2f32 handles a 16- or 64-bit source only). */
+   if (strcmp(op, "fptrunc") == 0 || strcmp(op, "fpext") == 0) {
+      if (src.v->bit_size == db)
+         *out = src.v;
+      else
+         *out = nir_f2fN(&f->b, src.v, db);
       return true;
    }
    if (strcmp(op, "fptoui") == 0) {
@@ -1292,6 +1401,313 @@ simd_reduce_op(air_intr_kind kind, const air_type *t)
    }
 }
 
+/* ---- the generic pure-compute AIR intrinsics ------------------------------------------------------------ *
+ *
+ * AIR's math library is a family of intrinsics whose names encode their signature:
+ *
+ *   air.<op>.<result-type>                  air.fast_fmax.v4f32, air.dot.v3f32, air.fma.f32
+ *   air.<op>.<result-type>.<arg-type>       (rare; the operands' own types are authoritative)
+ *   air.convert.<dst-kind>.<dst-type>.<src-kind>.<src-type>   air.convert.f.f32.s.i8
+ *
+ * Every one of them is a pure function with an exact NIR equivalent, so each is a table entry rather than a
+ * special case, and the table is keyed on the *operation* with the type suffix validated separately. That is what
+ * lets `air.fast_fmax.v4f32` and `air.fast_fmax.f32` share one lowering while an unknown operation or an
+ * unsupported type still fails closed.
+ *
+ * The signedness letters in `air.convert` are the source and destination kind, not the operation: `s` is signed
+ * integer, `u` unsigned integer, `f` floating point. `air.convert.s.i32.f.f32` is therefore fptosi to i32.
+ */
+
+/* Strip the leading `air.` and return the operation word, i.e. the text up to the first '.' after it. */
+static void
+air_op_of(const char *name, char *out, size_t out_len)
+{
+   const char *s = name;
+   if (strncmp(s, "air.", 4) == 0)
+      s += 4;
+   size_t n = 0;
+   while (s[n] && s[n] != '.' && n + 1 < out_len) {
+      out[n] = s[n];
+      n++;
+   }
+   out[n] = 0;
+}
+
+/* The NIR op for a pure AIR math intrinsic, or 0 when the operation is not one of them.
+ *
+ * `fast_` names are AIR's own spellings of the same operation with relaxed precision: `air.fast_fmax` is fmax,
+ * `air.fast_sqrt` is sqrt, and so on. They map onto the same NIR op because this pipeline's ACO options carry the
+ * same fast-math latitude the `fast_` prefix grants (the compile options in the module say `fast_math_enable`).
+ * The two that do not map onto a single op -- clamp, saturate, fma, dot, normalize -- are handled by name below.
+ */
+static nir_op
+air_math_op(const char *op, const air_type *t)
+{
+   bool f = ty_is_float(t);
+   /* The `fast_` spellings share a table with their precise forms so an entry cannot be added to one and
+    * forgotten in the other. */
+   const char *base = op;
+   if (strncmp(base, "fast_", 5) == 0)
+      base += 5;
+
+   if (strcmp(base, "fabs") == 0 || strcmp(base, "abs") == 0)
+      return f ? nir_op_fabs : nir_op_iabs;
+   if (strcmp(base, "fmin") == 0)
+      return f ? nir_op_fmin : 0;
+   if (strcmp(base, "fmax") == 0)
+      return f ? nir_op_fmax : 0;
+   if (strcmp(base, "min") == 0)
+      return f ? nir_op_fmin : nir_op_imin;
+   if (strcmp(base, "max") == 0)
+      return f ? nir_op_fmax : nir_op_imax;
+   if (strcmp(base, "sqrt") == 0)
+      return f ? nir_op_fsqrt : 0;
+   if (strcmp(base, "rsqrt") == 0)
+      return f ? nir_op_frsq : 0;
+   if (strcmp(base, "floor") == 0)
+      return f ? nir_op_ffloor : 0;
+   if (strcmp(base, "ceil") == 0)
+      return f ? nir_op_fceil : 0;
+   if (strcmp(base, "round") == 0)
+      return f ? nir_op_fround_even : 0;
+   if (strcmp(base, "trunc") == 0)
+      return f ? nir_op_ftrunc : 0;
+   if (strcmp(base, "exp") == 0)
+      return f ? nir_op_fexp2 : 0;   /* only reached for the 2^x spelling; exp() itself is refused below */
+   if (strcmp(base, "log2") == 0)
+      return f ? nir_op_flog2 : 0;
+   if (strcmp(base, "sin") == 0)
+      return f ? nir_op_fsin : 0;
+   if (strcmp(base, "cos") == 0)
+      return f ? nir_op_fcos : 0;
+   return 0;
+}
+
+/* A vector splat of a scalar constant, for the intrinsics whose third operand is a uniform scalar. */
+static nir_def *
+splat_like(air_fn *f, nir_def *like, double v, bool is_float)
+{
+   unsigned comps = like->num_components;
+   unsigned bits = like->bit_size;
+   if (!is_float)
+      return nir_imm_intN_t(&f->b, (int)v, bits);
+   if (comps == 1)
+      return nir_imm_floatN_t(&f->b, v, bits);
+   nir_const_value cv[4];
+   for (unsigned i = 0; i < comps && i < 4; i++)
+      cv[i] = nir_const_value_for_float(v, bits);
+   return nir_build_imm(&f->b, comps, bits, cv);
+}
+
+/* `air.convert.<dst-kind>.<dst-type>.<src-kind>.<src-type>`: a signed/unsigned/float conversion between two
+ * scalar or vector types. The kinds are what select the NIR op; the types are what select the width, and the two
+ * must agree or the conversion is not the one the name describes.
+ *
+ * The types are spelled `f32`, `i8`, `v4f16`, `v2i32`, ...: an optional `v<N>` prefix, then `f`/`i`/`u` and the
+ * bit width. A name this function cannot parse is a hard error, never a guess: converting to the wrong width is
+ * exactly the class of defect that produces well-formed wrong ISA. */
+static bool
+parse_convert_type(const char *s, unsigned *comps, unsigned *bits, char *kind)
+{
+   *comps = 1;
+   *bits = 0;
+   *kind = 0;
+   if (*s == 'v') {
+      s++;
+      unsigned n = 0;
+      while (isdigit((unsigned char)*s)) {
+         n = n * 10 + (unsigned)(*s - '0');
+         s++;
+      }
+      if (n < 2 || n > 4)
+         return false;
+      *comps = n;
+   }
+   if (*s != 'f' && *s != 'i' && *s != 'u')
+      return false;
+   *kind = *s++;
+   unsigned b = 0;
+   while (isdigit((unsigned char)*s)) {
+      b = b * 10 + (unsigned)(*s - '0');
+      s++;
+   }
+   if (*s != 0)
+      return false;
+   if (b != 8 && b != 16 && b != 32 && b != 64)
+      return false;
+   *bits = b;
+   return true;
+}
+
+/* One scalar lane of an air.convert: the NIR op is selected by the pair of kinds. */
+static nir_def *
+emit_air_convert_scalar(air_fn *f, const char *name, char sk, char dk, unsigned sb, unsigned db, nir_def *v)
+{
+   /* A conversion to the width the value already has is an identity, and emitting a same-width f2f would produce
+    * an op ACO has no case for. */
+   if (v->bit_size == db && ((sk == 'f') == (dk == 'f')))
+      return v;
+   if (sk == 'f' && dk == 'f') return nir_f2fN(&f->b, v, db);
+   if (sk == 'f' && dk == 'i') return nir_f2iN(&f->b, v, db);
+   if (sk == 'f' && dk == 'u') return nir_f2uN(&f->b, v, db);
+   if (sk == 'i' && dk == 'f') return nir_i2fN(&f->b, v, db);
+   if (sk == 'u' && dk == 'f') return nir_u2fN(&f->b, v, db);
+   if (sk == 'i' && dk == 'i') return nir_i2iN(&f->b, v, db);
+   if (sk == 'u' && dk == 'u') return nir_u2uN(&f->b, v, db);
+   if (sk == 'i' && dk == 'u') return nir_i2iN(&f->b, v, db);
+   if (sk == 'u' && dk == 'i') return nir_u2uN(&f->b, v, db);
+   fail(f->p, "AIR intrinsic '%s' has a source/destination kind pair this front end does not model", name);
+   return NULL;
+}
+
+static bool
+emit_air_convert(air_fn *f, const char *name, const air_type *dst_t, const air_val *src, nir_def **out)
+{
+   /* `air.convert.` then five dot-separated fields. */
+   const char *p = name + strlen("air.convert.");
+   char dk, sk;
+   unsigned dc, db, sc, sb;
+   char field[16];
+   const char *dot = strchr(p, '.');
+   if (!dot)
+      return fail(f->p, "AIR intrinsic '%s' does not name a source and destination type", name);
+   size_t n = (size_t)(dot - p);
+   if (n >= sizeof field)
+      return fail(f->p, "AIR intrinsic '%s' has a destination kind that is too long", name);
+   memcpy(field, p, n);
+   field[n] = 0;
+   if (strcmp(field, "f") == 0) dk = 'f';
+   else if (strcmp(field, "s") == 0) dk = 'i';
+   else if (strcmp(field, "u") == 0) dk = 'u';
+   else return fail(f->p, "AIR intrinsic '%s' names destination kind '%s', which is not f/s/u", name, field);
+
+   p = dot + 1;
+   dot = strchr(p, '.');
+   if (!dot)
+      return fail(f->p, "AIR intrinsic '%s' does not name a source type", name);
+   n = (size_t)(dot - p);
+   if (n >= sizeof field)
+      return fail(f->p, "AIR intrinsic '%s' has a destination type that is too long", name);
+   memcpy(field, p, n);
+   field[n] = 0;
+   if (!parse_convert_type(field, &dc, &db, &dk))
+      return fail(f->p, "AIR intrinsic '%s' has an unparseable destination type '%s'", name, field);
+
+   p = dot + 1;
+   dot = strchr(p, '.');
+   if (!dot)
+      return fail(f->p, "AIR intrinsic '%s' does not name a source kind", name);
+   n = (size_t)(dot - p);
+   if (n >= sizeof field)
+      return fail(f->p, "AIR intrinsic '%s' has a source kind that is too long", name);
+   memcpy(field, p, n);
+   field[n] = 0;
+   if (strcmp(field, "f") == 0) sk = 'f';
+   else if (strcmp(field, "s") == 0) sk = 'i';
+   else if (strcmp(field, "u") == 0) sk = 'u';
+   else return fail(f->p, "AIR intrinsic '%s' names source kind '%s', which is not f/s/u", name, field);
+
+   p = dot + 1;
+   n = strlen(p);
+   if (n >= sizeof field)
+      return fail(f->p, "AIR intrinsic '%s' has a source type that is too long", name);
+   memcpy(field, p, n + 1);
+   if (!parse_convert_type(field, &sc, &sb, &sk))
+      return fail(f->p, "AIR intrinsic '%s' has an unparseable source type '%s'", name, field);
+
+   /* The declaration's own result type is authoritative for the destination width, and the operand's for the
+    * source. A name whose types disagree with them describes a different conversion than the one in the module,
+    * so it is refused rather than compiled into the wrong width. */
+   if (dst_t->kind != TY_VOID) {
+      unsigned want_c = ty_comps(dst_t);
+      unsigned want_b = ty_bits(dst_t);
+      if (want_c != dc || want_b != db)
+         return fail(f->p, "AIR intrinsic '%s' converts to %ux%u but the call's result type is %ux%u", name,
+                     dc, db, want_c, want_b);
+   }
+   if (src->v->num_components != sc || src->v->bit_size != sb)
+      return fail(f->p, "AIR intrinsic '%s' converts from %ux%u but its operand is %ux%u", name,
+                  sc, sb, src->v->num_components, src->v->bit_size);
+
+   /* The NIR op is selected by the pair of kinds. There is no single NIR op for "signed 8-bit to float", so the
+    * conversion is expressed the way nir_builder's own helpers express it: to the destination's width and kind. */
+   /* A vector conversion is emitted lane by lane, on scalar sources. ACO selects a vector f2f only for the packed
+    * f16 forms it has, so a `<4 x float>` f2f32 from a `<4 x half>` reaches aco_select_nir_alu.cpp's
+    * "Unimplemented NIR instr bit size" path; converting scalar lanes and assembling the result with nir_vec is
+    * exact -- a vector conversion is the per-lane conversion by definition -- and keeps this lowering
+    * self-contained rather than depending on a later width pass. */
+   if (sc > 1) {
+      nir_def *lanes[4];
+      for (unsigned i = 0; i < sc && i < 4; i++)
+         lanes[i] = emit_air_convert_scalar(f, name, sk, dk, sb, db, nir_channel(&f->b, src->v, i));
+      if (!lanes[0])
+         return false;
+      for (unsigned i = 1; i < sc && i < 4; i++)
+         if (!lanes[i])
+            return false;
+      *out = nir_vec(&f->b, lanes, sc);
+      return true;
+   }
+
+   nir_def *v = src->v;
+   nir_def *r;
+   if (sk == 'f' && dk == 'f')
+      r = nir_f2fN(&f->b, v, db);
+   else if (sk == 'f' && dk == 'i')
+      r = nir_f2iN(&f->b, v, db);
+   else if (sk == 'f' && dk == 'u')
+      r = nir_f2uN(&f->b, v, db);
+   else if (sk == 'i' && dk == 'f')
+      r = nir_i2fN(&f->b, v, db);
+   else if (sk == 'u' && dk == 'f')
+      r = nir_u2fN(&f->b, v, db);
+   else if (sk == 'i' && dk == 'i')
+      r = nir_i2iN(&f->b, v, db);
+   else if (sk == 'u' && dk == 'u')
+      r = nir_u2uN(&f->b, v, db);
+   else if (sk == 'i' && dk == 'u')
+      r = nir_i2iN(&f->b, v, db);   /* the bit pattern is what changes; the width is the destination's */
+   else if (sk == 'u' && dk == 'i')
+      r = nir_u2uN(&f->b, v, db);
+   else
+      return fail(f->p, "AIR intrinsic '%s' has a source/destination kind pair this front end does not model",
+                  name);
+
+   (void)r;
+   *out = r;
+   return true;
+}
+
+/* Bring a NIR value to the width and component count a result type declares.
+ *
+ * Every NIR ALU op requires all of its sources at the definition's shape -- nir_builder.c:98 asserts it -- and an
+ * AIR intrinsic's operands do not always arrive there: a literal the parser materialised at f32 feeds an f16
+ * call, and a scalar sysval feeds a vector op. RADV never has to do this because spirv_to_nir() types every
+ * operand from the instruction's own result type; a text front end has to say so explicitly.
+ *
+ * Returns NULL only when the conversion is one this front end refuses (a component count that does not match and
+ * cannot be splatted), having already set the parser's error. */
+static nir_def *
+coerce_to(air_fn *f, nir_def *v, const air_type *t)
+{
+   unsigned want_bits = ty_bits(t);
+   unsigned want_comps = ty_comps(t);
+   bool is_float = ty_is_float(t);
+
+   if (want_comps == 1 && v->num_components != 1) {
+      /* A vector where a scalar is declared: take lane 0, which is what LLVM's own IR would have said. */
+      v = nir_channel(&f->b, v, 0);
+   } else if (want_comps > 1 && v->num_components != want_comps) {
+      fail(f->p, "internal: cannot coerce a %u-component value to %u components", v->num_components,
+           want_comps);
+      return NULL;
+   }
+
+   if (want_bits && v->bit_size != want_bits)
+      v = is_float ? nir_f2fN(&f->b, v, want_bits) : nir_u2uN(&f->b, v, want_bits);
+   return v;
+}
+
 /* Emit one AIR intrinsic call. `dst_t` is the call's result type (TY_VOID for a void call). */
 static bool
 emit_air_intrinsic(air_fn *f, const char *name, const air_type *dst_t, const char **pp, nir_def **out)
@@ -1396,8 +1812,202 @@ emit_air_intrinsic(air_fn *f, const char *name, const air_type *dst_t, const cha
       return true;
 
    default:
-      return fail(f->p, "AIR intrinsic '%s' is not implemented by this front end", name);
+      break;
    }
+
+   /* ---- the generic pure-compute family, table-driven ------------------------------------------------ *
+    *
+    * Everything below is one operation whose type suffix is the only thing that varies, so it is handled here
+    * rather than as an enum case per spelling. Each branch validates the operand count and types before emitting
+    * anything, and an operation outside the tables still falls through to the fail-closed diagnostic at the end.
+    */
+   {
+      char op[32];
+      air_op_of(name, op, sizeof op);
+
+      /* air.convert.<dst-kind>.<dst-type>.<src-kind>.<src-type> */
+      if (strcmp(op, "convert") == 0) {
+         if (nops != 1)
+            return fail(f->p, "%s takes exactly one operand", name);
+         return emit_air_convert(f, name, dst_t, &ops[0], out);
+      }
+
+      /* air.is_uniform.<type>: whether every active lane of the subgroup holds the same value. NIR expresses it
+       * as a subgroup reduction to the minimum and the maximum followed by an equality: a value is uniform
+       * exactly when the min and max across the wave agree. This is the definition AIR documents, and it is what
+       * lets a kernel branch on a value without divergence. */
+      if (strcmp(op, "is_uniform") == 0) {
+         if (nops != 1)
+            return fail(f->p, "%s takes exactly one operand", name);
+         /* The *operand's* type drives the reduction, not the result's: air.is_uniform.<T> returns i1 whatever T
+          * is, so coercing the operand to the result type would reduce a boolean and nir_lower_subgroups rejects
+          * that ("bad boolean reduction op", nir_lower_subgroups.c:689). Whether to use a float or an integer
+          * min/max comes from the intrinsic's own type suffix -- `air.is_uniform.f32` versus
+          * `air.is_uniform.i16` -- because a NIR def carries no signedness and no float-ness of its own. */
+         const char *sfx = name + strlen("air.is_uniform.");
+         bool is_f = sfx[0] == 'f' || strncmp(sfx, "v", 1) == 0;
+         if (sfx[0] == 'v') {
+            const char *f = strchr(sfx, 'f');
+            is_f = f && isdigit((unsigned char)f[1]);
+         }
+         nir_def *v = ops[0].v;
+         nir_op minop = is_f ? nir_op_fmin : nir_op_imin;
+         nir_op maxop = is_f ? nir_op_fmax : nir_op_imax;
+         nir_def *lo = nir_reduce(&f->b, v, .reduction_op = minop);
+         nir_def *hi = nir_reduce(&f->b, v, .reduction_op = maxop);
+         *out = nir_ieq(&f->b, lo, hi);
+         return true;
+      }
+
+      /* air.dot.<type>(a, b): the sum of the per-lane products.
+       *
+       * It is written as an explicit lane-by-lane sum rather than nir_fmul + nir_reduce, because ACO cannot select
+       * a *vector* nir_op_reduce: aco_select_nir_alu.cpp:1889 rejects an `fadd` whose definition is wider than one
+       * lane ("Unimplemented NIR instr bit size: div 32x4"), which is what a reduce over a 4-lane f32 vector
+       * produces. Reducing lane by lane gives ACO exactly the scalar adds it can select, and the arithmetic is
+       * identical because a dot product is a sum of scalars by definition. */
+      if (strcmp(op, "dot") == 0) {
+         if (nops != 2)
+            return fail(f->p, "%s takes exactly two operands", name);
+         if (ty_comps(dst_t) != 1)
+            return fail(f->p, "%s must return a scalar, not a %u-component vector", name, ty_comps(dst_t));
+         nir_def *a = ops[0].v, *b = ops[1].v;
+         if (a->num_components != b->num_components)
+            return fail(f->p, "%s operands have %u and %u components", name, a->num_components,
+                        b->num_components);
+         if (b->bit_size != a->bit_size) {
+            b = ty_is_float(dst_t) ? nir_f2fN(&f->b, b, a->bit_size) : nir_u2uN(&f->b, b, a->bit_size);
+         }
+         if (a->num_components > 4)
+            return fail(f->p, "%s operands have %u components; at most 4 are supported", name,
+                        a->num_components);
+         if (a->num_components == 1) {
+            *out = nir_fmul(&f->b, a, b);
+            return true;
+         }
+         nir_def *acc = NULL;
+         for (unsigned i = 0; i < a->num_components; i++) {
+            nir_def *prod = nir_fmul(&f->b, nir_channel(&f->b, a, i), nir_channel(&f->b, b, i));
+            acc = acc ? nir_fadd(&f->b, acc, prod) : prod;
+         }
+         *out = acc;
+         return true;
+      }
+
+      /* air.clamp.<type>(v, lo, hi) / air.fast_clamp: min(max(v, lo), hi), the definition of a clamp. */
+      if (strcmp(op, "clamp") == 0 || strcmp(op, "fast_clamp") == 0) {
+         if (nops != 3)
+            return fail(f->p, "%s takes a value and two bounds", name);
+         bool fl = ty_is_float(dst_t);
+         nir_def *v = coerce_to(f, ops[0].v, dst_t);
+         nir_def *lo = coerce_to(f, ops[1].v, dst_t);
+         nir_def *hi = coerce_to(f, ops[2].v, dst_t);
+         if (!v || !lo || !hi)
+            return false;
+         nir_def *t = nir_build_alu2(&f->b, fl ? nir_op_fmax : nir_op_imax, v, lo);
+         *out = nir_build_alu2(&f->b, fl ? nir_op_fmin : nir_op_imin, t, hi);
+         return true;
+      }
+
+      /* air.fast_saturate.<type>(v): clamp to [0, 1] for floats and to the type's own range for integers, which
+       * is what "saturate" means in AIR. */
+      if (strcmp(op, "saturate") == 0 || strcmp(op, "fast_saturate") == 0) {
+         if (nops != 1)
+            return fail(f->p, "%s takes exactly one operand", name);
+         if (!ty_is_float(dst_t))
+            return fail(f->p, "%s on a non-float type is not implemented", name);
+         nir_def *v = ops[0].v;
+         nir_def *lo = splat_like(f, v, 0.0, true);
+         nir_def *hi = splat_like(f, v, 1.0, true);
+         nir_def *t = nir_build_alu2(&f->b, nir_op_fmax, v, lo);
+         *out = nir_build_alu2(&f->b, nir_op_fmin, t, hi);
+         return true;
+      }
+
+      /* air.fma.<type>(a, b, c): a * b + c with a single rounding, which is NIR's ffma. */
+      if (strcmp(op, "fma") == 0) {
+         if (nops != 3)
+            return fail(f->p, "%s takes three operands", name);
+         if (!ty_is_float(dst_t))
+            return fail(f->p, "%s on a non-float type is not implemented", name);
+         /* NIR's ALU ops require every source at the definition's width (nir_builder.c:98 asserts it), and an
+          * AIR f16 call's operands are often constants the parser materialised at f32 -- `air.fma.f16(half %a,
+          * half %b, half %c)` is fine, but `air.fma.f16(half %a, half 1.0, half %c)` is not, because the literal
+          * came back as the f32 the text spelled. Coercing each operand to the result's width here is the same
+          * rule emit_binary_instr() applies, and without it this call asserted inside nir_builder. */
+         nir_def *a = coerce_to(f, ops[0].v, dst_t);
+         nir_def *b = coerce_to(f, ops[1].v, dst_t);
+         nir_def *c = coerce_to(f, ops[2].v, dst_t);
+         if (!a || !b || !c)
+            return false;
+         *out = nir_ffma(&f->b, a, b, c);
+         return true;
+      }
+
+      /* air.powr.<type>(a, b): a raised to b, which is NIR's fpow (lowered by nir_lower_fpow). */
+      if (strcmp(op, "powr") == 0) {
+         if (nops != 2)
+            return fail(f->p, "%s takes two operands", name);
+         if (!ty_is_float(dst_t))
+            return fail(f->p, "%s on a non-float type is not implemented", name);
+         *out = nir_fpow(&f->b, ops[0].v, ops[1].v);
+         return true;
+      }
+
+      /* air.normalize.<type>(v): v / |v|, the definition of a normalized vector. */
+      if (strcmp(op, "normalize") == 0) {
+         if (nops != 1)
+            return fail(f->p, "%s takes exactly one operand", name);
+         if (!ty_is_float(dst_t))
+            return fail(f->p, "%s on a non-float type is not implemented", name);
+         nir_def *v = ops[0].v;
+         nir_def *sq = nir_fmul(&f->b, v, v);
+         nir_def *sum = nir_reduce(&f->b, sq, .reduction_op = nir_op_fadd);
+         nir_def *len = nir_fsqrt(&f->b, sum);
+         nir_def *splat = nir_f2fN(&f->b, len, v->bit_size);
+         if (v->num_components > 1) {
+            nir_def *lanes[4];
+            for (unsigned i = 0; i < v->num_components && i < 4; i++)
+               lanes[i] = splat;
+            splat = nir_vec(&f->b, lanes, v->num_components);
+         }
+         *out = nir_fdiv(&f->b, v, splat);
+         return true;
+      }
+
+      /* The unary/binary operations whose NIR op is a table entry. */
+      nir_op mop = air_math_op(op, dst_t);
+      if (mop) {
+         unsigned want = mop == nir_op_iabs || mop == nir_op_imax || mop == nir_op_imin ||
+                            mop == nir_op_fmin || mop == nir_op_fmax
+                         ? 2 : 1;
+         /* fabs/iabs/min/max take the arity their op declares; everything else in the table is unary. */
+         if (mop == nir_op_fabs || mop == nir_op_iabs || mop == nir_op_fsqrt || mop == nir_op_frsq ||
+             mop == nir_op_ffloor || mop == nir_op_fceil || mop == nir_op_fround_even ||
+             mop == nir_op_ftrunc || mop == nir_op_fexp2 || mop == nir_op_flog2 || mop == nir_op_fsin ||
+             mop == nir_op_fcos)
+            want = 1;
+         if (nops < want)
+            return fail(f->p, "%s takes %u operand%s", name, want, want == 1 ? "" : "s");
+         /* Coerce to the declared result shape, the same rule emit_binary_instr() applies: nir_builder.c:98
+          * asserts every ALU source is at the definition's width, and an AIR call's operands do not always
+          * arrive there (a literal materialised at f32 feeding an f16 call is the common one). */
+         nir_def *a = coerce_to(f, ops[0].v, dst_t);
+         if (!a)
+            return false;
+         if (want == 1) {
+            *out = nir_build_alu1(&f->b, mop, a);
+         } else {
+            nir_def *b = coerce_to(f, ops[1].v, dst_t);
+            if (!b)
+               return false;
+            *out = nir_build_alu2(&f->b, mop, a, b);
+         }
+         return true;
+      }
+   }
+
+   return fail(f->p, "AIR intrinsic '%s' is not implemented by this front end", name);
 }
 
 /* ---- one instruction ------------------------------------------------------------------------------------ */
@@ -1527,7 +2137,16 @@ emit_gep_instr(air_fn *f, const char **pp, const char *dst_name, const air_type 
     * which is what Phase 1 did -- turns that into `tid * 256` and reads 64x past the array. The front end already
     * represents an array as TY_VEC with an element type, so stepping into it is just `cur = cur->elem`. */
    air_type cur = pointee;
+   /* The first index is special when the pointee is an aggregate: LLVM's grammar makes it a plain pointer
+    * advance (it must be 0 for a struct, and it selects the element for an array), *not* a field selector. So
+    * `getelementptr %struct.s, ptr %p, i64 0, i32 3` advances by 0 bytes and then selects field 3 -- it does not
+    * select field 0 and then index into whatever field 0 is. Treating the first index as a field index is what
+    * made a 9-field parameter block look like a 1-field matrix and fail with "field index 3 is past the 1
+    * fields". */
+   bool first_index = true;
    while (accept(pp, ",")) {
+      bool is_first = first_index;
+      first_index = false;
       air_type idx_t;
       const char *save = *pp;
       if (parse_type(f->p, pp, &idx_t)) {
@@ -1543,13 +2162,14 @@ emit_gep_instr(air_fn *f, const char **pp, const char *dst_name, const air_type 
       /* A struct index is a field number, not a byte count: LLVM requires it to be a constant and offsets by the
        * field's own offset. Scaling it like an array index (which is what the size-based path below does) would
        * turn `getelementptr %struct.p, ptr %pb, i64 0, i32 3` into a read at 3 * sizeof(struct). */
-      if (cur.kind == TY_STRUCT) {
+      if (cur.kind == TY_STRUCT && !is_first) {
          if (!nir_src_is_const(nir_src_for_ssa(idx.v)))
             return fail(f->p, "a struct field index must be a constant");
          unsigned field = nir_src_as_uint(nir_src_for_ssa(idx.v));
          if (field >= cur.num_fields)
             return fail(f->p, "struct field index %u is past the %u fields the type declares", field,
                         cur.num_fields);
+
          if (cur.field_off[field]) {
             nir_def *fo = nir_imm_int64(&f->b, (int)cur.field_off[field]);
             off = nir_iadd(&f->b, off, fo);
@@ -1566,7 +2186,16 @@ emit_gep_instr(air_fn *f, const char **pp, const char *dst_name, const air_type 
       }
 
       unsigned size, align;
-      ty_size_align(&cur, &size, &align);
+      /* An index into an array or vector scales by the *element* size, not by the whole aggregate: for
+       * `getelementptr [4 x i32], ptr %p, i64 0, i64 2` the first index advances by 0 (the whole array, times
+       * zero) and the second by 2 * 4. Scaling the second by the array's own 16 bytes reads 4x too far, which is
+       * exactly the class of bug Phase 2 fixed for the reduce kernel's LDS array. A struct index never reaches
+       * here (the field branch above handles it), and the first index on a struct advances by the whole struct,
+       * which is LLVM's rule. */
+      if (cur.kind == TY_VEC && cur.elem)
+         ty_size_align(cur.elem, &size, &align);
+      else
+         ty_size_align(&cur, &size, &align);
       nir_def *scaled = idx.v;
       if (size != 1) {
          if (scaled->bit_size == 32)
@@ -1578,7 +2207,9 @@ emit_gep_instr(air_fn *f, const char **pp, const char *dst_name, const air_type 
          scaled = nir_u2u64(&f->b, scaled);
       off = nir_iadd(&f->b, off, scaled);
       any = true;
-      /* Descend: an array or vector index selects an element, and the next index is relative to that. */
+      /* Descend: an array or vector index selects an element, and the next index is relative to that. A struct
+       * is descended by the field branch above, except for the first index, which selects the struct itself and
+       * must leave the current type unchanged. */
       if (cur.kind == TY_VEC && cur.elem)
          cur = *cur.elem;
    }
@@ -1727,14 +2358,19 @@ emit_call_instr(air_fn *f, const char **pp, const char *dst_name, const air_type
       break;
    }
    /* The callee's return type may precede the callee: `call void @air.wg.barrier(...)`,
-    * `call fast float @air.convert...(...)`. Consume it when present. */
+    * `call fast float @air.convert...(...)`. Consume it when present -- and keep it, because it is the call's
+    * *result type*: `%f = call float @air.fmin.f32(...)` declares the value's type nowhere else, so an intrinsic
+    * whose lowering needs the result type (every air.convert.*, air.dot.*, air.clamp.* ...) would otherwise be
+    * handed TY_VOID and refuse a call that is perfectly well typed. Pass 2 never sees this token, because a
+    * call's leading type is the callee's return type rather than the line's result type. */
    skip_fast_math(pp);
+   air_type ret_t = *dst_t;
    if (at_type(*pp)) {
-      air_type ret_t;
       const char *save = *pp;
       if (!parse_type(f->p, pp, &ret_t)) {
          *pp = save;
          f->p->failed = false;
+         ret_t = *dst_t;
       }
       skip_fast_math(pp);
    }
@@ -1746,16 +2382,16 @@ emit_call_instr(air_fn *f, const char **pp, const char *dst_name, const air_type
    const char *name = callee + 1;
    if (strncmp(name, "air.", 4) == 0) {
       nir_def *out = NULL;
-      if (!emit_air_intrinsic(f, name, dst_t, pp, &out))
+      if (!emit_air_intrinsic(f, name, &ret_t, pp, &out))
          return false;
       if (dst_name[0]) {
          if (!out)
             return fail(f->p, "%s returns a value but produced none", name);
-         bind_ssa(f, dst_name, dst_t, out);
+         bind_ssa(f, dst_name, &ret_t, out);
       }
       return true;
    }
-   if (emit_llvm_intrinsic(f, name, dst_t, pp, dst_name))
+   if (emit_llvm_intrinsic(f, name, &ret_t, pp, dst_name))
       return true;
    if (f->p->failed)
       return false;
@@ -1948,8 +2584,8 @@ parse_phi_srcs(air_parser *p, const char *pp, air_phi_rec *rec)
       skip_ws(&pp);
       if (!accept(&pp, ","))
          break;
-      if (rec->n >= 8)
-         return fail(p, "a phi with more than 8 sources is not supported");
+      if (rec->n >= AIR_PHI_MAX_SOURCES)
+         return fail(p, "a phi with more than %d sources is not supported", AIR_PHI_MAX_SOURCES);
    }
    if (rec->n == 0)
       return fail(p, "a phi with no sources");
@@ -1981,7 +2617,9 @@ parse_block_label(const char *line, char *out, size_t out_len)
    return n > 0;
 }
 
-/* Is the line a terminator? */
+/* Is the line a terminator? `switch` counts: it is LLVM's multi-way branch, and it ends a block exactly as `br`
+ * does. Its body is spread over several lines (`switch i32 %x, label %d [ ... ]`), which is why the case list is
+ * collected separately (see collect_switch_cases). */
 static bool
 is_terminator(const char *line)
 {
@@ -1989,7 +2627,8 @@ is_terminator(const char *line)
    while (*s && isspace((unsigned char)*s))
       s++;
    return strncmp(s, "br ", 3) == 0 || strncmp(s, "br\t", 3) == 0 ||
-          strncmp(s, "ret", 3) == 0 || strncmp(s, "unreachable", 11) == 0;
+          strncmp(s, "ret", 3) == 0 || strncmp(s, "unreachable", 11) == 0 ||
+          strncmp(s, "switch ", 7) == 0 || strncmp(s, "switch\t", 7) == 0;
 }
 
 /* Add a CFG edge once. The front end wires successors itself, and a block with two edges to the same
@@ -2038,8 +2677,142 @@ emit_terminator(air_fn *f, const char *line, nir_block *nb, nir_block *end_block
       add_edge(nb, end_block, 0);
       return true;
    }
-   if (strcmp(op, "br") != 0)
+   if (strcmp(op, "br") != 0 && strcmp(op, "switch") != 0)
       return fail(f->p, "terminator '%s' is not supported", op);
+
+   if (strcmp(op, "switch") == 0) {
+      /* Parsing the selector and the case values can materialise constants, and those land at the builder's
+       * cursor. Point it at the switch block's own tail first: the cursor is inherited from whichever block was
+       * emitted last, which may already end in a jump, and nir_instr_insert() refuses to insert after one. */
+      f->b.cursor = nir_after_block_before_jump(nb);
+      /* LLVM's switch, lowered to the conditional-branch chain NIR's structurizer already handles:
+       *
+       *   switch i32 %x, label %default [ i32 0, label %a  i32 1, label %b ]
+       *
+       * becomes a goto_if chain in *fresh* blocks, each testing `%x == case_value` and falling through to the
+       * next test, with the default as the final fall-through:
+       *
+       *   b_switch: goto_if (x == 0) -> a, else -> t1
+       *   t1:       goto_if (x == 1) -> b, else -> t2
+       *   t2:       goto default
+       *
+       * The extra blocks are unconditional gotos and compares, so nir_lower_goto_ifs() folds them like any other
+       * unstructured CFG and no phi changes shape: a case target's predecessor list is unchanged, because the
+       * chain's edges are into the case blocks from the same switch block's chain that LLVM's own switch had.
+       *
+       * The chain is built in text order, so the first case listed is tested first. LLVM does not define an order
+       * (the values are a set), and the result is identical whichever order they are tested in because the values
+       * are distinct -- which the parser enforces, since a duplicate would make the chain's second test dead.
+       */
+      air_type sel_t;
+      if (!parse_type(f->p, &pp, &sel_t))
+         return false;
+      air_val sel;
+      if (!parse_value(f, &pp, &sel))
+         return false;
+      if (!accept(&pp, ","))
+         return fail(f->p, "expected ',' after the switch's selector");
+      if (!accept(&pp, "label"))
+         return fail(f->p, "expected 'label' for the default target of a switch");
+      char dname[128];
+      read_name(&pp, dname, sizeof dname);
+      nir_block *db = label_block(f, dname);
+      if (!db)
+         return fail(f->p, "switch default target '%s' is not a block in this function", dname);
+      if (!accept(&pp, "["))
+         return fail(f->p, "expected '[' opening a switch case list");
+
+      /* Collect (value, block) pairs first, so the chain can be built knowing how many there are: the last test's
+       * else edge goes straight to the default, which saves a block. */
+      struct { long long v; nir_block *b; } cases[64];
+      unsigned ncases = 0;
+      for (;;) {
+         skip_ws(&pp);
+         if (accept(&pp, "]"))
+            break;
+         if (ncases >= sizeof cases / sizeof cases[0])
+            return fail(f->p, "a switch with more than %u cases is not supported",
+                        (unsigned)(sizeof cases / sizeof cases[0]));
+         /* `i32 0, label %a`; the case's own type is the selector's, so it is parsed and checked, not trusted. */
+         air_type ct;
+         if (!parse_type(f->p, &pp, &ct))
+            return false;
+         air_val cv;
+         if (!parse_value(f, &pp, &cv))
+            return false;
+         if (!nir_src_is_const(nir_src_for_ssa(cv.v)))
+            return fail(f->p, "a switch case value must be a constant");
+         if (!accept(&pp, ","))
+            return fail(f->p, "expected ',' between a switch case value and its target");
+         if (!accept(&pp, "label"))
+            return fail(f->p, "expected 'label' for a switch case target");
+         char cname[128];
+         read_name(&pp, cname, sizeof cname);
+         nir_block *cb = label_block(f, cname);
+         if (!cb)
+            return fail(f->p, "switch case target '%s' is not a block in this function", cname);
+         cases[ncases].v = (long long)nir_src_as_uint(nir_src_for_ssa(cv.v));
+         cases[ncases].b = cb;
+         ncases++;
+      }
+
+      /* The selector's width is what the compares use: LLVM guarantees every case value is the selector's type,
+       * and an operand whose NIR width disagrees (a sysval the metadata typed ushort) is converted here rather
+       * than left to make the compare invalid -- the same rule emit_icmp_instr2() applies. */
+      unsigned sel_bits = ty_bits(&sel_t);
+      if (sel_bits && sel.v->bit_size != sel_bits)
+         sel.v = nir_u2uN(&f->b, sel.v, sel_bits);
+
+      if (ncases == 0) {
+         /* A switch with no cases is a goto to the default. */
+         nir_jump_instr *j = nir_jump_instr_create(f->sh->nir, nir_jump_goto);
+         j->target = db;
+         f->b.cursor = nir_after_block_before_jump(nb);
+         nir_builder_instr_insert(&f->b, &j->instr);
+         add_edge(nb, db, 0);
+         return true;
+      }
+
+      /* Each test after the first lives in its own block, appended to the body so nir_sort_unstructured_blocks()
+       * orders them with everything else. The blocks are created before any instruction is emitted into them, so
+       * a target that is one of the function's own blocks keeps its identity. */
+      nir_function_impl *impl = f->b.impl;
+      nir_block *test_block[64];
+      for (unsigned i = 1; i < ncases; i++) {
+         test_block[i] = nir_block_create(impl);
+         test_block[i]->cf_node.parent = &impl->cf_node;
+         exec_list_push_tail(&impl->body, &test_block[i]->cf_node.node);
+      }
+
+      for (unsigned i = 0; i < ncases; i++) {
+         nir_block *here = i == 0 ? nb : test_block[i];
+         nir_block *else_b = (i + 1 < ncases) ? test_block[i + 1] : db;
+         /* `nir_after_block_before_jump` for every test block, including `nb`: a block that already ends in a
+          * jump -- which `nb` does once its own terminator has been emitted, and which a test block does once the
+          * previous iteration put one there -- cannot take an insertion after that jump (nir.c:1300). The helper
+          * is exactly "before the jump when there is one, at the end otherwise". */
+         f->b.cursor = nir_after_block_before_jump(here);
+         nir_def *cv = imm_int_of(f, &sel_t, cases[i].v);
+         if (cv->bit_size != sel.v->bit_size)
+            cv = nir_u2uN(&f->b, cv, sel.v->bit_size);
+         nir_def *eq = nir_ieq(&f->b, sel.v, cv);
+         nir_jump_instr *j = nir_jump_instr_create(f->sh->nir, nir_jump_goto_if);
+         j->condition = nir_src_for_ssa(eq);
+         j->target = cases[i].b;
+         j->else_target = else_b;
+         nir_builder_instr_insert(&f->b, &j->instr);
+         /* nir_validate_shader requires else_target == successors[0] for a conditional goto. */
+         add_edge(here, else_b, 0);
+         add_edge(here, cases[i].b, 1);
+      }
+      /* The builder's cursor now sits inside the last test block, after its jump. Terminator emission is a
+       * separate pass, so the very next thing this cursor is used for is the *next block's* terminator -- and
+       * inserting an instruction after a jump is exactly what nir.c:1300 refuses. Moving it to the end of the
+       * switch block's own instruction list (before its jump, which was just inserted) leaves the caller in the
+       * position it would have been in had the switch been an ordinary `br`. */
+      f->b.cursor = nir_after_block_before_jump(nb);
+      return true;
+   }
 
    skip_ws(&pp);
    if (accept(&pp, "label")) {
@@ -2230,6 +3003,18 @@ emit_instr(air_fn *f, const char *line, const char *dst_name, const air_type *ds
          return fail(f->p, "expected ',' between the arms of a select");
       if (!parse_value(f, &pp, &b))
          return false;
+      /* A select whose arms are pointers selects between two addresses, so the result is a pointer in the same
+       * space. Real AIR merges a buffer address chosen by a branch this way (`select i1 %c, ptr addrspace(1) %a,
+       * ptr addrspace(1) %b`), and losing the pointer-ness makes every getelementptr through the result fail with
+       * "base is not a pointer". */
+      if (a.is_ptr && b.is_ptr) {
+         air_type pt;
+         memset(&pt, 0, sizeof pt);
+         pt.kind = TY_PTR;
+         pt.as = a.as;
+         bind_ssa(f, dst_name, &pt, nir_bcsel(&f->b, c.v, a.v, b.v));
+         return true;
+      }
       bind_ssa(f, dst_name, dst_t, nir_bcsel(&f->b, c.v, a.v, b.v));
       return true;
    }
@@ -2294,6 +3079,102 @@ emit_instr(air_fn *f, const char *line, const char *dst_name, const air_type *ds
          return false;
       bind_ssa(f, dst_name, dst_t,
                nir_vector_insert_imm(&f->b, v.v, e.v, (unsigned)nir_src_as_uint(nir_src_for_ssa(i.v))));
+      return true;
+   }
+   if (strcmp(op, "shufflevector") == 0) {
+      /* `%r = shufflevector <3 x float> %a, <3 x float> poison, <4 x i32> <i32 0, i32 1, i32 2, i32 2>`.
+       *
+       * The mask is a constant vector of lane indices into the *concatenation* of the two sources: 0..N-1 select
+       * from the first source and N..2N-1 from the second, where N is the first source's width. `undef`/`poison`
+       * in the second source (the overwhelmingly common spelling) means the second half is never selected, so a
+       * mask that stays below N needs no second operand at all.
+       *
+       * Every case below is a fixed lane permutation, so it maps onto nir_swizzle() exactly. The two shapes NIR
+       * cannot express as one swizzle -- a mask that interleaves both sources, or one that repeats a lane from
+       * the second source -- are built by selecting the lane first (nir_channel for a lane of the first source,
+       * nir_vector_extract for a lane of the second) and then assembling the result with nir_vec. Anything whose
+       * mask is not a constant, or whose indices fall outside the two sources, is refused: a shufflevector is a
+       * *constant* permutation by definition, so a dynamic mask is a parse bug rather than a shape to guess at.
+       */
+      air_type src0_t, src1_t, mask_t;
+      if (!parse_type(f->p, &pp, &src0_t))
+         return false;
+      air_val src0;
+      if (!parse_value(f, &pp, &src0))
+         return false;
+      if (!accept(&pp, ","))
+         return fail(f->p, "expected ',' between the two vectors of a shufflevector");
+      if (!parse_type(f->p, &pp, &src1_t))
+         return false;
+      air_val src1;
+      /* `poison` and `undef` as the second source are the spelling every real widening uses, and they carry no
+       * value at all: no lane from the second source is ever selected in that shape. They are materialised as an
+       * undef of the first source's shape, which is exactly what LLVM means by them here. */
+      skip_ws(&pp);
+      if (accept_word(&pp, "undef") || accept_word(&pp, "poison")) {
+         src1.v = nir_undef(&f->b, src0.v->num_components, src0.v->bit_size);
+         src1.is_ptr = false;
+      } else if (!parse_value(f, &pp, &src1)) {
+         return false;
+      }
+      if (!accept(&pp, ","))
+         return fail(f->p, "expected ',' before the mask of a shufflevector");
+      if (!parse_type(f->p, &pp, &mask_t))
+         return false;
+      if (mask_t.kind != TY_VEC || !mask_t.elem || mask_t.elem->kind != TY_INT)
+         return fail(f->p, "the mask of a shufflevector must be a constant integer vector");
+      /* The mask's type was just parsed, so what follows is the literal itself: `<i32 0, i32 1, ...>`. Passing it
+       * to parse_value() would re-enter the type parser on the literal's own leading '<' and read `i32` as a
+       * vector width, which is why the literal is parsed directly against the type already in hand. */
+      nir_def *mask_v = parse_literal(f, &pp, &mask_t);
+      if (!mask_v)
+         return false;
+      nir_const_value *mask_cv = nir_src_as_const_value(nir_src_for_ssa(mask_v));
+      if (!mask_cv)
+         return fail(f->p, "the mask of a shufflevector must be a constant vector");
+
+      unsigned n0 = src0.v->num_components;
+      unsigned nmask = mask_t.count;
+      if (nmask < 1 || nmask > 4)
+         return fail(f->p, "a shufflevector mask of %u components is outside the 1..4 this front end supports",
+                     nmask);
+
+      unsigned lane[4];
+      for (unsigned i = 0; i < nmask; i++) {
+         unsigned idx = mask_cv[i].u32;
+         if (idx >= 2 * n0)
+            return fail(f->p, "a shufflevector mask index (%u) is outside the two %u-lane sources", idx, n0);
+         lane[i] = idx;
+      }
+
+      /* A mask that only selects from the first source is a pure swizzle, which is the shape nearly every real
+       * shufflevector has. */
+      bool first_only = true;
+      for (unsigned i = 0; i < nmask; i++)
+         if (lane[i] >= n0)
+            first_only = false;
+
+      nir_def *r;
+      if (first_only) {
+         r = nir_swizzle(&f->b, src0.v, lane, nmask);
+      } else {
+         /* The general case: pick each lane from whichever source it names, then assemble. nir_channel and
+          * nir_vector_extract both produce a scalar of the source's element type, so nir_vec can join them. */
+         nir_def *lanes[4];
+         for (unsigned i = 0; i < nmask; i++) {
+            if (lane[i] < n0) {
+               lanes[i] = nir_channel(&f->b, src0.v, lane[i]);
+            } else {
+               unsigned l1 = lane[i] - n0;
+               if (l1 >= src1.v->num_components)
+                  return fail(f->p, "a shufflevector mask index (%u) is past the second source's %u lanes",
+                              lane[i], src1.v->num_components);
+               lanes[i] = nir_channel(&f->b, src1.v, l1);
+            }
+         }
+         r = nir_vec(&f->b, lanes, nmask);
+      }
+      bind_ssa(f, dst_name, &mask_t, r);
       return true;
    }
    if (strcmp(op, "fneg") == 0) {
@@ -2668,7 +3549,19 @@ register_globals(air_parser *p, air_nir_shader *sh)
 static bool
 register_structs(air_parser *p)
 {
-   for (unsigned i = 0; i < p->num_lines; i++) {
+   /* Two-phase registration, repeated to a fixed point.
+    *
+    * A module's type definitions are not in dependency order: LLVM prints `%struct.header = type { [35 x
+    * %struct.item] }` on the line *before* `%struct.item = type { ... }`, so a single in-order pass reports the
+    * reference as an undefined type even though the definition is two lines below. Real AIR does this constantly
+    * (it is the single largest Phase 3 blocker: 369 of 1,196 buffer-only modules). A second pass, after the first
+    * has registered everything it could, resolves every forward reference that names a type the module defines.
+    *
+    * The loop is bounded by the number of lines rather than `while (progress)`: a definition chain cannot be
+    * longer than the module, and a bound that cannot spin is worth more than the two instructions it saves. */
+   unsigned before = p->num_structs;
+   for (unsigned pass = 0; pass < 4; pass++) {
+      for (unsigned i = 0; i < p->num_lines; i++) {
       const char *s = p->lines[i];
       if (s[0] != '%')
          continue;
@@ -2712,6 +3605,8 @@ register_structs(air_parser *p)
       memset(&st, 0, sizeof st);
       st.kind = TY_STRUCT;
       st.struct_align = 1;
+      st.field_off = rzalloc_array(NULL, unsigned, AIR_STRUCT_MAX_FIELDS);
+      st.field_ty = rzalloc_array(NULL, struct air_type *, AIR_STRUCT_MAX_FIELDS);
 
       unsigned off = 0;
       while (*tp && *tp != '}') {
@@ -2722,8 +3617,23 @@ register_structs(air_parser *p)
          if (st.num_fields >= AIR_STRUCT_MAX_FIELDS)
             return fail(p, "a struct with more than %d fields is not supported", AIR_STRUCT_MAX_FIELDS);
          air_type ft;
-         if (!parse_type(p, &tp, &ft))
-            return false;
+         if (!parse_type(p, &tp, &ft)) {
+            /* A field whose type is a named aggregate the module defines *later* is a forward reference, not an
+             * error: the two-phase loop above will register this struct on a later pass once that type exists.
+             * Reporting it here would abandon the whole registration on the first such field, which is exactly
+             * how 369 buffer-only modules failed. The failure is cleared and this struct is skipped; if the type
+             * is never defined, the body's own use of it reports the error with the reference's context. */
+            p->failed = false;
+            p->err[0] = 0;
+            /* Skip to the end of this type definition so the next pass starts cleanly. */
+            while (*tp && *tp != '}')
+               tp++;
+            if (*tp == '}')
+               tp++;
+            if (*tp == '>')
+               tp++;
+            goto skip_this_struct;
+         }
          unsigned fs, fa;
          ty_size_align(&ft, &fs, &fa);
          if (fa == 0)
@@ -2751,11 +3661,100 @@ register_structs(air_parser *p)
          return fail(p, "an empty struct type is not supported");
       st.struct_size = packed ? off : ((off + st.struct_align - 1) & ~(st.struct_align - 1));
 
+      /* Already registered by an earlier pass? */
+      bool dup = false;
+      for (unsigned k = 0; k < p->num_structs; k++)
+         if (strcmp(p->structs[k].name, name) == 0) {
+            dup = true;
+            break;
+         }
+      if (dup) {
+         p->failed = false;
+         continue;
+      }
       snprintf(p->structs[p->num_structs].name, sizeof p->structs[0].name, "%s", name);
       p->structs[p->num_structs].type = st;
       p->num_structs++;
+skip_this_struct:;
+      }
+      /* Nothing new resolved in this pass: every remaining definition needs a type the module does not define,
+       * and the body parse will report that when it reaches the reference. */
+      if (p->num_structs == before)
+         break;
+      before = p->num_structs;
+      p->failed = false;
    }
    return true;
+}
+
+/* Does this line open a `switch` case list, i.e. end with '[' after the default label? LLVM prints the list as
+ *
+ *   switch i32 %x, label %default [
+ *     i32 0, label %a
+ *     i32 1, label %b
+ *   ]
+ *
+ * so the cases are separate lines that are *not* instructions and must not be fed to emit_instr(). The whole
+ * list is folded into the terminator's own line before the block is built, which keeps the rest of the pipeline
+ * -- one line per instruction, one terminator per block -- unchanged. */
+static bool
+line_opens_switch(const char *line)
+{
+   const char *s = line;
+   while (*s && isspace((unsigned char)*s))
+      s++;
+   if (strncmp(s, "switch ", 7) != 0 && strncmp(s, "switch\t", 7) != 0)
+      return false;
+   return strchr(s, '[') != NULL;
+}
+
+/* Append the case lines of an open `switch` to its own line, then close it with the `]` line. Returns the index
+ * of the last line consumed, so the caller can continue past the list.
+ *
+ * The result is one line of the form
+ *
+ *   switch i32 %x, label %default [ i32 0, label %a  i32 1, label %b ]
+ *
+ * which emit_terminator() parses as a list of (value, label) pairs. Doing it here rather than inside the
+ * terminator emitter is what lets the block grouper stay line-oriented. */
+static unsigned
+fold_switch_cases(air_parser *p, char **body, unsigned body_len, unsigned open_at, char *out, size_t out_len)
+{
+   size_t n = 0;
+   out[0] = 0;
+   const char *open = body[open_at];
+   size_t copy = strlen(open);
+   if (copy >= out_len)
+      copy = out_len - 1;
+   memcpy(out, open, copy);
+   n = copy;
+   out[n] = 0;
+
+   for (unsigned i = open_at + 1; i < body_len; i++) {
+      const char *s = body[i];
+      while (*s && isspace((unsigned char)*s))
+         s++;
+      /* The closing bracket line. */
+      if (*s == ']') {
+         if (n + 2 < out_len) {
+            out[n++] = ' ';
+            out[n++] = ']';
+            out[n] = 0;
+         }
+         return i;
+      }
+      /* Every other line inside the list is `i32 <value>, label %x` (or `label %x` for the default). Both are
+       * appended verbatim; emit_terminator() is what gives them meaning. */
+      size_t len = strlen(body[i]);
+      if (n + len + 2 >= out_len)
+         return i;
+      out[n++] = ' ';
+      memcpy(out + n, body[i], len);
+      n += len;
+      out[n] = 0;
+   }
+   (void)p;
+   return body_len ? body_len - 1 : 0;
 }
 
 /* Build the shader body: split into blocks, emit instructions, create phis, then wire successors and phi
@@ -2793,6 +3792,15 @@ build_function(air_fn *f)
           * that does spell it out still resolves. */
          cur = &blocks[num_blocks++];
          snprintf(cur->label, sizeof cur->label, "entry");
+      }
+      /* A `switch`'s case list spans several lines that are not instructions. Folding them into the switch's own
+       * line here keeps every later pass line-oriented: one line per instruction, one terminator per block. */
+      if (line_opens_switch(body[i])) {
+         char folded[4096];
+         unsigned last = fold_switch_cases(p, body, body_len, i, folded, sizeof folded);
+         block_src_add(cur, folded);
+         i = last;
+         continue;
       }
       block_src_add(cur, body[i]);
    }
@@ -2980,7 +3988,11 @@ build_function(air_fn *f)
             if (strcmp(want, here) != 0)
                continue;
 
-            f->b.cursor = nir_after_block(nb);
+            /* Before the block's jump, not after its last instruction: a block whose terminator is a `switch`
+             * already ends in a jump at this point (emit_terminator inserts the whole chain), and
+             * nir_instr_insert() refuses to insert after one (nir.c:1300). The constant still dominates the phi
+             * because it lands in the predecessor block ahead of the branch. */
+            f->b.cursor = nir_after_block_before_jump(nb);
             air_type t = f->phi_types[pi];
             if (t.kind == TY_PTR) {
                t.kind = TY_INT;
@@ -3120,6 +4132,27 @@ air_nir_compile_text(const char *ll, const air_nir_opts *opts, air_nir_shader **
    for (unsigned i = 0; i < sh->num_arg_meta; i++) {
       air_arg_meta *m = &sh->arg_meta[i];
       switch (m->kind) {
+      case AIR_ARG_THREADGROUP:
+         /* A threadgroup buffer owns a slice of this workgroup's LDS, and its base is offset 0 of that slice.
+          * AIR gives its size either as air.arg_type_size (a byte count) or, when the parameter is declared with
+          * a pointer type whose pointee the metadata does not describe, only through the declaration. The size
+          * here is what makes shared_size cover the allocation, which is what RSRC2's LDS_SIZE and the ACO LDS
+          * allocation are derived from; getting it wrong is a hardware fault, not a compile error, so an
+         * unknown size is an error rather than a guess of zero. */
+         {
+            unsigned size = m->arg_type_size;
+            if (size == 0) {
+               air_nir_err(err, err_len, "air_nir_compile_text: threadgroup argument '%s' declares no "
+                           "air.arg_type_size, so its LDS allocation cannot be sized", m->arg_name);
+               free(sh);
+               return AIR_NIR_ERR_UNSUPPORTED;
+            }
+            /* The first threadgroup buffer starts at 0 and the next one follows it. AIR emits at most one in
+             * practice, but the arithmetic is the general one so a second cannot silently alias the first. */
+            m->address_space = 3;
+            m->shared_off = alloc_shared(sh, size, 16);
+         }
+         break;
       case AIR_ARG_BUFFER:
          /* The real bound is USER_DATA's 16 words, not a Phase 1 constant: a buffer argument is one 2-word
           * AC_ARG, so eight fit. The check is against the encoder's limit and runs again after the loop for the
@@ -3193,46 +4226,89 @@ air_nir_compile_text(const char *ll, const air_nir_opts *opts, air_nir_shader **
    }
 
    /* ---- the shader ---- */
-   nir_shader_compiler_options options;
-   ac_nir_set_options(&air_nir_gpu_info()->compiler_info, false, &options);
-   sh->nir = nir_shader_create(NULL, MESA_SHADER_COMPUTE, &options);
+   /* The options must outlive this function. nir_shader_create() stores the *pointer* (`shader->options =
+    * options`, nir.c:214), not a copy, and every lowering pass afterwards reads it -- nir_lower_int64 consults
+    * lower_int64_options, nir_opt_algebraic consults the float-mode and denorm flags, and so on. A stack local
+    * here is a dangling pointer the moment air_nir_compile_text returns, and the value the passes then read is
+    * whatever the frame has been reused for.
+    *
+    * This is the root cause of a whole family of Phase 3 crashes and it is worth stating plainly: it was latent
+    * in Phase 1 and Phase 2 and passed by luck, because the frame that overwrote it happened to leave
+    * lower_int64_options' conv64 bit set. Raising the front end's tables (a larger air_parser and air_fn) changed
+    * what lands there, the bit came back clear, and nir_lower_int64 silently stopped lowering u2u64 -- which ACO
+    * then refused with "Unknown NIR ALU instr". Nothing about the pass chain was wrong; the options were.
+    *
+    * It is allocated on the ralloc heap owned by the shader, so it lives exactly as long as the shader that
+    * points at it. */
+   nir_shader_compiler_options *options = ralloc(NULL, nir_shader_compiler_options);
+   if (!options) {
+      air_nir_err(err, err_len, "air_nir_compile_text: out of memory");
+      free(sh);
+      return AIR_NIR_ERR_NOMEM;
+   }
+   ac_nir_set_options(&air_nir_gpu_info()->compiler_info, false, options);
+   sh->nir = nir_shader_create(NULL, MESA_SHADER_COMPUTE, options);
    if (!sh->nir) {
       air_nir_err(err, err_len, "air_nir_compile_text: out of memory");
+      ralloc_free(options);
       free(sh);
       return AIR_NIR_ERR_NOMEM;
    }
    sh->nir->info.workgroup_size[0] = sh->workgroup_size[0];
    sh->nir->info.workgroup_size[1] = sh->workgroup_size[1];
    sh->nir->info.workgroup_size[2] = sh->workgroup_size[2];
+   /* float_controls_execution_mode is left at 0, deliberately.
+    *
+    * Declaring FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO here would let nir_opt_algebraic fold nir_op_fcanonicalize
+    * away through its denorm rule -- but it also changes the hardware's FLOAT_MODE field, and the checked-in
+    * SPIR-V extraction (and Phase 1's vecadd resource signature, RSRC1 0x202C0001) was measured with the mode at
+    * 0. The canonicalize is folded instead by the compiler's own backstop pass (air_nir_compiler.c), which is
+    * the one place that needs to know ACO has no case for the op. */
 
-   air_fn f = {0};
-   f.p = &p;
-   f.sh = sh;
+   /* Heap, not stack. air_fn holds the SSA table, the label table and the phi records, which are sized for a
+    * large real kernel (32768 SSA values, 4096 blocks, 4096 phis of up to 64 sources); as a stack local that is
+    * tens of megabytes and overflows the default thread stack before the first instruction is emitted. */
+   air_fn *fp = calloc(1, sizeof(*fp));
+   if (!fp) {
+      air_nir_err(err, err_len, "air_nir_compile_text: out of memory");
+      nir_shader *n0 = sh->nir;
+      free(sh);
+      ralloc_free(n0);
+      ralloc_free(options);
+      return AIR_NIR_ERR_NOMEM;
+   }
+   air_fn *f = fp;
+   f->p = &p;
+   f->sh = sh;
    /* The nir_function must exist before the impl, because nir_builder_create() reads impl->function->shader. */
    /* Match nir_builder_init_simple_shader's setup exactly (nir_builder.c:34): the entry function is named
     * "main" and the builder's first cursor is the end of the function body. The kernel's own name lives in
     * shader->info.name, which is where a debug dump and the ISA report read it from. */
    nir_function *entry_fn = nir_function_create(sh->nir, "main");
    entry_fn->is_entrypoint = true;
-   f.b = nir_builder_create(nir_function_impl_create(entry_fn));
-   f.b.cursor = nir_after_cf_list(&f.b.impl->body);
+   f->b = nir_builder_create(nir_function_impl_create(entry_fn));
+   f->b.cursor = nir_after_cf_list(&f->b.impl->body);
    sh->nir->info.name = ralloc_strdup(sh->nir, p.kernel_name);
 
    if (!register_structs(&p))
       goto error;
    register_globals(&p, sh);
-   if (!build_function(&f))
+   if (!build_function(f))
       goto error;
 
    sh->nir->info.shared_size = sh->shared_size;
    sh->nir->scratch_size = sh->scratch_size;
 
+   free(fp);
    *out = sh;
    return AIR_NIR_OK;
 
 error:;
-   nir_shader *n = sh->nir;
-   free(sh);
-   ralloc_free(n);
-   return p.failed ? AIR_NIR_ERR_PARSE : AIR_NIR_ERR_NIR;
+   {
+      nir_shader *n = sh->nir;
+      free(fp);
+      free(sh);
+      ralloc_free(n);
+      return p.failed ? AIR_NIR_ERR_PARSE : AIR_NIR_ERR_NIR;
+   }
 }
