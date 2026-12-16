@@ -448,6 +448,42 @@ stage3-air-nir-phase1:
 	    echo "stage3-air-nir-phase1: OK (G1/G2 for 4 shapes + G4 medians)"; \
 	fi
 
+# Stage 3 Phase 2: the real AIR cache coverage scan and the same-process SPIR-V -> NIR -> ACO baseline. Same two
+# halves as Phase 0 and Phase 1:
+#
+#   check-stage3-air-nir-phase2  ALWAYS runs. It asserts the scanner's CLI and crash isolation, the SPIR-V bench's
+#                                G1/G2 gates and its timing discipline, the GLSL twins, the privacy rule that keeps
+#                                Apple IR out of the repository, and the three Phase 1 correctness bugs Phase 2
+#                                fixed. No Mesa, no compiler libraries, no link.
+#
+#   stage3-air-nir-phase2        Runs only when MESA_DIR and MESA_BUILD are set. It builds the scanner and the
+#                                SPIR-V bench, scans a synthetic fixture directory, and runs the 50-round G3/G4
+#                                comparison. The real 12,372-module cache scan is deliberately NOT in this target:
+#                                it reads a machine-specific path and takes about 45 seconds, so it is a documented
+#                                command in docs/STAGE3-AIR-NIR-PHASE2.md §9 rather than a build step.
+#
+# Neither half opens a device, a Vulkan instance, a BO or a queue, and neither touches the live bundle, the trust
+# list, the AuxKC, EFI or NVRAM. See docs/STAGE3-AIR-NIR-PHASE2.md.
+STAGE3_P2_SCAN = $(STAGE3_POC_DIR)/air_nir_scan
+STAGE3_P2_BENCH = $(STAGE3_POC_DIR)/air_nir_spv_bench
+
+.PHONY: check-stage3-air-nir-phase2
+check-stage3-air-nir-phase2:
+	python3 -B tests/test_stage3_phase2.py
+	@echo "check-stage3-air-nir-phase2: OK (scanner CLI + crash isolation, G1/G2 gates, privacy rule, no Mesa needed)"
+
+.PHONY: stage3-air-nir-phase2
+stage3-air-nir-phase2:
+	@if [ -z "$(MESA_DIR)" ] || [ -z "$(MESA_BUILD)" ]; then \
+	    echo "stage3-air-nir-phase2: set MESA_DIR and MESA_BUILD (see docs/STAGE3-AIR-NIR-POC.md §2); skipping."; \
+	else \
+	    MESA_DIR=$(MESA_DIR) MESA_BUILD=$(MESA_BUILD) sh $(STAGE3_POC_DIR)/build.sh && \
+	    echo "stage3-air-nir-phase2: scanning tests/fixtures/stage3_air as a synthetic corpus" && \
+	    nice -n 15 $(STAGE3_P2_SCAN) --dir=tests/fixtures/stage3_air --top=10 && \
+	    nice -n 15 $(STAGE3_P2_BENCH) --repeat=50 && \
+	    echo "stage3-air-nir-phase2: OK (synthetic scan + G3/G4 same-process comparison, 50 rounds)"; \
+	fi
+
 .PHONY: stage3-air-nir-poc
 stage3-air-nir-poc:
 	@if [ -z "$(MESA_DIR)" ] || [ -z "$(MESA_BUILD)" ]; then \
@@ -757,6 +793,7 @@ test: $(TESTS) build/phx_surface_accept
 	python3 -B tests/test_nmplugin_wave_size.py
 	python3 -B tests/test_stage3_air_nir_poc.py
 	python3 -B tests/test_stage3_phase1.py
+	python3 -B tests/test_stage3_phase2.py
 	python3 -B tests/test_nmplugin_cswave32_mock.py
 	python3 -B tests/test_build34_wait_deadline.py
 	python3 -B tests/test_build34_ring_backpressure.py
