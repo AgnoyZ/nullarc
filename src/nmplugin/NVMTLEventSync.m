@@ -579,6 +579,13 @@ static BOOL nvmtl_surface_commit_wait(NVMTLCommandBuffer *cb) {
 }
 - (void)nvmtlRecordWait:(id)event value:(uint64_t)value {
     if (!event || _committed) return;
+    if (_native && nvmtl_vk_native_optin_process()) {
+        int have = 0; uint64_t cur = 0;
+        if ([event respondsToSelector:@selector(signaledValue)]) {
+            cur = ((uint64_t(*)(id,SEL))objc_msgSend)(event, @selector(signaledValue)); have = 1;
+        }
+        nvmtl_vk_native_rec_note_event(_native, 0, (__bridge void *)event, value, have, cur);
+    }
     if (nvmtl_g79_on(NVMTL_G79_EV)) {
         BOOL self_ = NO;
         for (NSArray *p in _g79Promised) if (p[0] == event && [p[1] unsignedLongLongValue] >= value) { self_ = YES; break; }
@@ -598,6 +605,13 @@ static BOOL nvmtl_surface_commit_wait(NVMTLCommandBuffer *cb) {
 }
 - (void)nvmtlRecordSignal:(id)event value:(uint64_t)value {
     if (!event || _committed) return;
+    if (_native && nvmtl_vk_native_optin_process()) {
+        int have = 0; uint64_t cur = 0;
+        if ([event respondsToSelector:@selector(signaledValue)]) {
+            cur = ((uint64_t(*)(id,SEL))objc_msgSend)(event, @selector(signaledValue)); have = 1;
+        }
+        nvmtl_vk_native_rec_note_event(_native, 1, (__bridge void *)event, value, have, cur);
+    }
     if (nvmtl_g79_on(NVMTL_G79_EV)) {
         if (!_g79Sig) _g79Sig = [NSMutableArray new];
         if (!_g79Promised) _g79Promised = [NSMutableArray new];
@@ -1038,6 +1052,7 @@ static void nvmtl_gsub_ahead_pass1(void) {
     return YES;
 }
 - (void)nvmtlSubmitWithEvents {
+    if (!_committed && [self nvmtlTryNativeCommit]) return;
     @synchronized ([NVMTLCommandBuffer class]) {
         if (_committed) return;
         [self nvmtlReserveQueue];

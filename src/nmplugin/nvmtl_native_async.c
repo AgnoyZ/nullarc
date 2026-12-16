@@ -1,0 +1,1315 @@
+/*
+ * NullMoth NVIDIA driver for macOS
+ * Copyright (c) 2026 NullMoth Systems.
+ * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+ *
+ * nvmtl_native_async.c - Stage 2D: the async multi-command-buffer native compute runtime.
+ *
+ * See nvmtl_native_async.h for the contract. Everything here is pure C11 + pthreads: the transport is the
+ * five-operation vtable, the BO arena and poison list are the runtime's own growable tables, and the BO reuse
+ * pool is a bounded bucket cache. Nothing in this file opens a device.
+ */
+#include "nvmtl_native_async.h"
+
+#include <errno.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#include "nvmtl_native_runtime.h"   /* nvmtl_native_pool_bucket / nvmtl_native_pool_bucket_bytes */
+
+/* Set while a completion callback runs on the retirement thread. A callback that tries to submit into a full
+ * ring is refused instead of waiting on the ring slot it is itself holding. */
+static _Thread_local int tls_in_async_callback;
+
+/* ---- time helpers ----------------------------------------------------------------------------------------------- */
+
+static uint64_t mono_ns(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+static void realtime_deadline_ms(struct timespec *ts, uint64_t ms)
+{
+    clock_gettime(CLOCK_REALTIME, ts);
+    const uint64_t add_ns = ms * 1000000ull;
+    const uint64_t nsec = (uint64_t)ts->tv_nsec + add_ns;
+    ts->tv_sec += (time_t)(nsec / 1000000000ull);
+    ts->tv_nsec = (long)(nsec % 1000000000ull);
+}
+
+/* ---- nvmtl_native_event ----------------------------------------------------------------------------------------- */
+
+int nvmtl_native_event_init(nvmtl_native_event *e)
+{
+    if (!e) return -1;
+    memset(e, 0, sizeof *e);
+    if (pthread_mutex_init(&e->lock, NULL) != 0) return -1;
+    if (pthread_cond_init(&e->cond, NULL) != 0) {
+        pthread_mutex_destroy(&e->lock);
+        return -1;
+    }
+    e->value = 0;
+    e->initialized = 1;
+    return 0;
+}
+
+void nvmtl_native_event_destroy(nvmtl_native_event *e)
+{
+    if (!e) return;
+    if (e->initialized) {
+        pthread_cond_destroy(&e->cond);
+        pthread_mutex_destroy(&e->lock);
+    }
+    memset(e, 0, sizeof *e);
+}
+
+void nvmtl_native_event_signal(nvmtl_native_event *e, uint64_t value)
+{
+    if (!e || !e->initialized) return;
+    pthread_mutex_lock(&e->lock);
+    if (value > e->value) e->value = value;
+    pthread_cond_broadcast(&e->cond);
+    pthread_mutex_unlock(&e->lock);
+}
+
+int nvmtl_native_event_wait(nvmtl_native_event *e, uint64_t wanted, uint64_t timeout_ns)
+{
+    if (!e || !e->initialized) return -1;
+    pthread_mutex_lock(&e->lock);
+    if (timeout_ns == 0) {
+        const int ok = e->value >= wanted;
+        pthread_mutex_unlock(&e->lock);
+        return ok ? 1 : 0;
+    }
+    struct timespec deadline;
+    const int forever = (timeout_ns == NVMTL_NATIVE_ASYNC_WAIT_FOREVER);
+    if (!forever) {
+        clock_gettime(CLOCK_REALTIME, &deadline);
+        const uint64_t add_ns = timeout_ns;
+        const uint64_t nsec = (uint64_t)deadline.tv_nsec + (add_ns % 1000000000ull);
+        deadline.tv_sec += (time_t)(add_ns / 1000000000ull) + (time_t)(nsec / 1000000000ull);
+        deadline.tv_nsec = (long)(nsec % 1000000000ull);
+    }
+    while (e->value < wanted) {
+        const int rc = forever ? pthread_cond_wait(&e->cond, &e->lock)
+                               : pthread_cond_timedwait(&e->cond, &e->lock, &deadline);
+        if (!forever && rc == ETIMEDOUT) break;
+    }
+    const int ok = e->value >= wanted;
+    pthread_mutex_unlock(&e->lock);
+    return ok ? 1 : 0;
+}
+
+uint64_t nvmtl_native_event_value(nvmtl_native_event *e)
+{
+    if (!e || !e->initialized) return 0;
+    pthread_mutex_lock(&e->lock);
+    const uint64_t v = e->value;
+    pthread_mutex_unlock(&e->lock);
+    return v;
+}
+
+/* ---- runtime structures ---------------------------------------------------------------------------------------- */
+
+typedef struct {
+    uint64_t id;
+    uint32_t handle;
+    uint64_t gpu_va;
+    uint64_t size;
+    void    *host;
+    int      owned;
+    int      live;
+} async_arena_entry;
+
+typedef struct {
+    uint64_t va;
+    uint64_t size;
+} async_poison_entry;
+
+typedef struct {
+    uint32_t handle;
+    uint64_t gpu_va;
+    uint64_t size;
+    void    *cpu;
+} async_pool_bo;
+
+typedef struct {
+    async_pool_bo bo[NVMTL_NATIVE_POOL_BUCKETS][NVMTL_NATIVE_POOL_MAX_BOS];
+    uint32_t      n[NVMTL_NATIVE_POOL_BUCKETS];
+} async_pool;
+
+typedef struct {
+    int         is_native_backed;
+    int         input;
+    int         output;
+    const void *host;
+    size_t      host_size;
+    uint32_t    handle;
+    uint64_t    gpu_va;
+    uint64_t    bo_size;
+    void       *cpu;
+    int         pooled;
+    uint64_t    arena_id;
+} async_binding;
+
+typedef struct {
+    int      in_use;
+    int      submitted;
+    int      submit_failed;
+    nvmtl_pm4_status status;
+    uint64_t seqno;
+    uint64_t submit_ns;
+    uint64_t enqueue_ns;
+
+    /* Persistent slot-owned BOs. */
+    uint32_t ib_handle;
+    uint64_t ib_gpu_va;
+    uint32_t *ib_cpu;
+    size_t   ib_capacity_dwords;
+    uint64_t ib_arena_id;
+
+    uint32_t table_handle;
+    uint64_t table_gpu_va;
+    uint32_t *table_cpu;
+    uint64_t table_size;
+    uint64_t table_arena_id;
+
+    /* Per-submission bindings, acquired on submit and released after completion. */
+    async_binding bindings[NVMTL_NATIVE_ASYNC_MAX_BINDINGS];
+    uint32_t n_bindings;
+
+    nvmtl_native_event *wait_event;
+    uint64_t wait_value;
+    nvmtl_native_event *signal_event;
+    uint64_t signal_value;
+    nvmtl_native_async_complete_fn on_complete;
+    void *user;
+    size_t ib_dwords;
+} async_slot;
+
+typedef struct {
+    uint32_t handle;
+    uint64_t gpu_va;
+    uint64_t size;
+    uint64_t arena_id;
+} async_shader;
+
+struct nvmtl_native_async {
+    pthread_mutex_t lock;
+    pthread_mutex_t retire_lock;
+    pthread_cond_t  cond_work;
+    pthread_cond_t  cond_progress;
+    pthread_t       thread;
+    int             thread_started;
+    int             opened;
+    int             closing;
+
+    nvmtl_pm4_transport        t;
+    nvmtl_native_async_maps    maps;
+    uint32_t                   ctx_id;
+    uint64_t                   timeout_ns;
+
+    uint64_t low_first, low_last;
+    uint64_t high_first, high_last;
+    int      have_low, have_high;
+
+    async_slot slots[NVMTL_NATIVE_ASYNC_DEPTH];
+    uint32_t   head;
+    uint32_t   count;
+    uint32_t   n_submitted;
+
+    async_arena_entry *arena;
+    uint32_t           arena_n;
+    uint32_t           arena_cap;
+    uint64_t           next_arena_id;
+
+    async_poison_entry *poison;
+    uint32_t            poison_n;
+    uint32_t            poison_cap;
+
+    async_pool pool;
+    async_shader shaders[NVMTL_NATIVE_ASYNC_MAX_SHADERS];
+    uint32_t     n_shaders;
+
+    nvmtl_native_async_stats stats;
+};
+
+/* ---- arena and poison ------------------------------------------------------------------------------------------ */
+
+static int async_range_ok(const nvmtl_native_async *rt, uint64_t va, uint64_t size)
+{
+    if (!va || !size) return 0;
+    if (va + size - 1u < va) return 0;
+    if (rt->have_low && va >= rt->low_first && va + size - 1u <= rt->low_last) return 1;
+    if (rt->have_high && va >= rt->high_first && va + size - 1u <= rt->high_last) return 1;
+    return (!rt->have_low && !rt->have_high);
+}
+
+static int async_arena_add(nvmtl_native_async *rt, uint32_t handle, uint64_t gpu_va, uint64_t size,
+                           void *host, int owned, uint64_t *out_id)
+{
+    if (!rt || !gpu_va || !size) return 0;
+    if (!async_range_ok(rt, gpu_va, size)) return 0;
+    uint32_t slot = rt->arena_n;
+    for (uint32_t i = 0; i < rt->arena_n; i++) {
+        if (!rt->arena[i].live) { slot = i; break; }
+    }
+    if (slot == rt->arena_n) {
+        if (rt->arena_n == rt->arena_cap) {
+            const uint32_t cap = rt->arena_cap ? rt->arena_cap * 2u : 64u;
+            async_arena_entry *grown = (async_arena_entry *)realloc(rt->arena, (size_t)cap * sizeof *grown);
+            if (!grown) return 0;
+            rt->arena = grown;
+            rt->arena_cap = cap;
+        }
+        rt->arena_n++;
+    }
+    async_arena_entry *e = &rt->arena[slot];
+    memset(e, 0, sizeof *e);
+    e->id = ++rt->next_arena_id;
+    if (!e->id) e->id = ++rt->next_arena_id;
+    e->handle = handle;
+    e->gpu_va = gpu_va;
+    e->size = size;
+    e->host = host;
+    e->owned = owned ? 1 : 0;
+    e->live = 1;
+    if (out_id) *out_id = e->id;
+    return 1;
+}
+
+static void async_arena_remove(nvmtl_native_async *rt, uint64_t id)
+{
+    if (!rt || !id) return;
+    for (uint32_t i = 0; i < rt->arena_n; i++) {
+        if (rt->arena[i].live && rt->arena[i].id == id) {
+            rt->arena[i].live = 0;
+            return;
+        }
+    }
+}
+
+static int async_arena_owner(const nvmtl_native_async *rt, uint64_t va)
+{
+    if (!rt || !va) return 0;
+    for (uint32_t i = 0; i < rt->arena_n; i++) {
+        const async_arena_entry *e = &rt->arena[i];
+        if (!e->live) continue;
+        if (va >= e->gpu_va && va < e->gpu_va + e->size) return 1;
+    }
+    return 0;
+}
+
+static int async_poison_add(nvmtl_native_async *rt, uint64_t va, uint64_t size)
+{
+    if (!rt || !va || !size) return 1;
+    for (uint32_t i = 0; i < rt->poison_n; i++) {
+        if (rt->poison[i].va == va) {
+            if (size > rt->poison[i].size) rt->poison[i].size = size;
+            return 1;
+        }
+    }
+    if (rt->poison_n == rt->poison_cap) {
+        const uint32_t cap = rt->poison_cap ? rt->poison_cap * 2u : 64u;
+        async_poison_entry *grown = (async_poison_entry *)realloc(rt->poison, (size_t)cap * sizeof *grown);
+        if (!grown) return 0;
+        rt->poison = grown;
+        rt->poison_cap = cap;
+    }
+    rt->poison[rt->poison_n].va = va;
+    rt->poison[rt->poison_n].size = size;
+    rt->poison_n++;
+    return 1;
+}
+
+static int async_poison_hits(const nvmtl_native_async *rt, uint64_t va)
+{
+    if (!rt) return 0;
+    for (uint32_t i = 0; i < rt->poison_n; i++) {
+        const uint64_t lo = rt->poison[i].va;
+        const uint64_t hi = lo + rt->poison[i].size;
+        if (hi < lo) continue;
+        if (va >= lo && va < hi) return 1;
+    }
+    return 0;
+}
+
+static int async_ib_scan_poison(const nvmtl_native_async *rt, const uint32_t *ib, size_t dwords,
+                                size_t *bad_at)
+{
+    if (bad_at) *bad_at = dwords;
+    if (!rt || !ib || !rt->poison_n) return 0;
+    for (size_t i = 0; i < dwords; i++) {
+        if (async_poison_hits(rt, (uint64_t)ib[i])) { if (bad_at) *bad_at = i; return 1; }
+        if (i + 1u < dwords) {
+            const uint64_t wide = (uint64_t)ib[i] | ((uint64_t)ib[i + 1u] << 32);
+            if (async_poison_hits(rt, wide)) { if (bad_at) *bad_at = i; return 1; }
+        }
+    }
+    return 0;
+}
+
+/* ---- BO allocation and the reuse pool -------------------------------------------------------------------------- */
+
+static int async_bo_alloc(nvmtl_native_async *rt, uint64_t size, uint32_t align, int high,
+                          uint32_t *handle, uint64_t *gpu_va, uint64_t *out_size)
+{
+    if (!rt || !handle || !gpu_va || !out_size || !size) return 0;
+    int ok = 0;
+    if (rt->maps.bo_alloc_window) {
+        ok = rt->maps.bo_alloc_window(rt->maps.ctx, size, align, 0, high, handle, gpu_va, out_size);
+    } else if (!high) {
+        ok = rt->t.bo_alloc(rt->t.ctx, size, align, 0, handle, gpu_va, out_size);
+    }
+    if (!ok) return 0;
+    if (!*handle || !*gpu_va || !*out_size) {
+        if (rt->t.bo_free) (void)rt->t.bo_free(rt->t.ctx, *handle);
+        return 0;
+    }
+    if (high && rt->have_high && !(*gpu_va >= rt->high_first && *gpu_va + *out_size - 1u <= rt->high_last)) {
+        if (rt->t.bo_free) (void)rt->t.bo_free(rt->t.ctx, *handle);
+        return 0;
+    }
+    rt->stats.bo_allocs++;
+    return 1;
+}
+
+static int async_pool_acquire(nvmtl_native_async *rt, uint64_t size, uint32_t *handle, uint64_t *gpu_va,
+                              uint64_t *out_size, void **cpu)
+{
+    if (!rt || !size) return -1;
+    const uint32_t bucket = nvmtl_native_pool_bucket(size);
+    if (bucket < NVMTL_NATIVE_POOL_BUCKETS && rt->pool.n[bucket]) {
+        const async_pool_bo *b = &rt->pool.bo[bucket][rt->pool.n[bucket] - 1u];
+        rt->pool.n[bucket]--;
+        *handle = b->handle;
+        *gpu_va = b->gpu_va;
+        *out_size = b->size;
+        *cpu = b->cpu;
+        rt->stats.bo_pool_hits++;
+        return 0;
+    }
+    const uint64_t want = (bucket < NVMTL_NATIVE_POOL_BUCKETS)
+        ? nvmtl_native_pool_bucket_bytes(bucket) : size;
+    uint32_t h = 0;
+    uint64_t va = 0, got = 0;
+    if (!async_bo_alloc(rt, want, 256u, 0, &h, &va, &got)) return -1;
+    void *m = rt->maps.bo_cpu_map ? rt->maps.bo_cpu_map(rt->maps.ctx, h) : NULL;
+    if (!m) {
+        if (rt->t.bo_free) (void)rt->t.bo_free(rt->t.ctx, h);
+        rt->stats.bo_frees++;
+        return -1;
+    }
+    *handle = h;
+    *gpu_va = va;
+    *out_size = got;
+    *cpu = m;
+    return 0;
+}
+
+static void async_pool_release(nvmtl_native_async *rt, uint32_t handle, uint64_t gpu_va, uint64_t size,
+                               void *cpu)
+{
+    if (!rt || !handle) return;
+    const uint32_t bucket = nvmtl_native_pool_bucket(size);
+    if (bucket < NVMTL_NATIVE_POOL_BUCKETS && rt->pool.n[bucket] < NVMTL_NATIVE_POOL_MAX_BOS) {
+        async_pool_bo *b = &rt->pool.bo[bucket][rt->pool.n[bucket]++];
+        b->handle = handle;
+        b->gpu_va = gpu_va;
+        b->size = size;
+        b->cpu = cpu;
+        return;
+    }
+    if (rt->t.bo_free) (void)rt->t.bo_free(rt->t.ctx, handle);
+    rt->stats.bo_frees++;
+}
+
+static void async_pool_drain(nvmtl_native_async *rt)
+{
+    if (!rt) return;
+    for (uint32_t b = 0; b < NVMTL_NATIVE_POOL_BUCKETS; b++) {
+        for (uint32_t i = 0; i < rt->pool.n[b]; i++) {
+            if (rt->pool.bo[b][i].handle) {
+                if (rt->t.bo_free) (void)rt->t.bo_free(rt->t.ctx, rt->pool.bo[b][i].handle);
+                rt->stats.bo_frees++;
+            }
+        }
+        rt->pool.n[b] = 0;
+    }
+}
+
+/* ---- slot helpers ---------------------------------------------------------------------------------------------- */
+
+static void async_slot_reset_transient(async_slot *s)
+{
+    if (!s) return;
+    s->submitted = 0;
+    s->submit_failed = 0;
+    s->status = NVMTL_PM4_OK;
+    s->seqno = 0;
+    s->submit_ns = 0;
+    s->enqueue_ns = 0;
+    s->n_bindings = 0;
+    s->wait_event = NULL;
+    s->wait_value = 0;
+    s->signal_event = NULL;
+    s->signal_value = 0;
+    s->on_complete = NULL;
+    s->user = NULL;
+    s->ib_dwords = 0;
+    memset(s->bindings, 0, sizeof s->bindings);
+}
+
+static int async_slot_ensure_table(nvmtl_native_async *rt, async_slot *s)
+{
+    if (!rt || !s) return 0;
+    if (s->table_handle) return 1;
+    if (!rt->have_high) return 0;
+    const uint64_t want = (uint64_t)NVMTL_NATIVE_ASYNC_TABLE_SLOTS * NVMTL_NATIVE_ASYNC_TABLE_STRIDE;
+    uint32_t h = 0;
+    uint64_t va = 0, got = 0;
+    if (!async_bo_alloc(rt, want, 4096u, 1, &h, &va, &got)) return 0;
+    if ((uint32_t)(va >> 32) != NVMTL_PM4_DESC_PTR_HIGH || got < NVMTL_NATIVE_ASYNC_TABLE_STRIDE) {
+        if (rt->t.bo_free) (void)rt->t.bo_free(rt->t.ctx, h);
+        rt->stats.bo_frees++;
+        return 0;
+    }
+    void *cpu = rt->maps.bo_cpu_map ? rt->maps.bo_cpu_map(rt->maps.ctx, h) : NULL;
+    if (!cpu) {
+        if (rt->t.bo_free) (void)rt->t.bo_free(rt->t.ctx, h);
+        rt->stats.bo_frees++;
+        return 0;
+    }
+    uint64_t aid = 0;
+    if (!async_arena_add(rt, h, va, got, cpu, 1, &aid)) {
+        if (rt->t.bo_free) (void)rt->t.bo_free(rt->t.ctx, h);
+        rt->stats.bo_frees++;
+        return 0;
+    }
+    memset(cpu, 0, (size_t)got);
+    s->table_handle = h;
+    s->table_gpu_va = va;
+    s->table_cpu = (uint32_t *)cpu;
+    s->table_size = got;
+    s->table_arena_id = aid;
+    return 1;
+}
+
+static void async_slot_release_bindings(nvmtl_native_async *rt, async_slot *s)
+{
+    if (!rt || !s) return;
+    for (uint32_t i = 0; i < s->n_bindings; i++) {
+        async_binding *b = &s->bindings[i];
+        if (b->arena_id) async_arena_remove(rt, b->arena_id);
+        if (b->pooled && b->handle) async_pool_release(rt, b->handle, b->gpu_va, b->bo_size, b->cpu);
+        memset(b, 0, sizeof *b);
+    }
+    s->n_bindings = 0;
+}
+
+/* Build the nvmtl_pm4_set0_table for dispatch `i` from the slot's bindings. Returns 0 on a bad index. */
+static int async_build_set0_table(const nvmtl_native_async *rt, const async_slot *s,
+                                  const nvmtl_native_async_dispatch *ad, uint32_t dispatch_index,
+                                  nvmtl_pm4_set0_table *out)
+{
+    (void)rt;
+    if (!s || !ad || !out) return 0;
+    memset(out, 0, sizeof *out);
+    out->table_va = s->table_gpu_va + (uint64_t)dispatch_index * NVMTL_NATIVE_ASYNC_TABLE_STRIDE;
+    out->ptr_sgprs = ad->set0_ptr_sgprs;
+    out->n_bindings = ad->n_set0_bindings;
+    out->n_scalars = ad->n_scalars;
+    for (uint32_t k = 0; k < ad->n_scalars && k < NVMTL_PM4_MAX_USER_DATA; k++) out->scalars[k] = ad->scalars[k];
+    for (uint32_t k = 0; k < ad->n_set0_bindings && k < NVMTL_PM4_SET0_MAX_BINDINGS; k++) {
+        const uint32_t idx = ad->set0_buffer_index[k];
+        if (idx == NVMTL_NATIVE_ASYNC_UNBOUND) continue;
+        if (idx >= s->n_bindings) return 0;
+        const async_binding *b = &s->bindings[idx];
+        out->binding[k].gpu_va = b->gpu_va;
+        out->binding[k].size_bytes = (uint64_t)b->host_size;
+        out->binding[k].stride_bytes = ad->set0_stride_bytes[k] ? ad->set0_stride_bytes[k] : 4u;
+    }
+    return 1;
+}
+
+/* ---- submission validation (no side effects) ------------------------------------------------------------------- */
+
+static nvmtl_pm4_status async_prevalidate(const nvmtl_native_async_submit_desc *desc)
+{
+    if (!desc || !desc->dispatches || desc->n_dispatches == 0 ||
+        desc->n_dispatches > NVMTL_NATIVE_ASYNC_MAX_DISPATCHES)
+        return NVMTL_PM4_ERR_ARG;
+    if (desc->n_buffers > NVMTL_NATIVE_ASYNC_MAX_BINDINGS) return NVMTL_PM4_ERR_ARG;
+    if (desc->n_buffers && !desc->buffers) return NVMTL_PM4_ERR_ARG;
+
+    for (uint32_t i = 0; i < desc->n_buffers; i++) {
+        const nvmtl_native_async_buffer *b = &desc->buffers[i];
+        if (!b->size) return NVMTL_PM4_ERR_ARG;
+        if (b->is_native_backed) {
+            if (!b->native_va) return NVMTL_PM4_ERR_ARG;
+        } else if ((b->input || b->output) && !b->host) {
+            return NVMTL_PM4_ERR_ARG;
+        }
+    }
+
+    for (uint32_t i = 0; i < desc->n_dispatches; i++) {
+        const nvmtl_native_async_dispatch *ad = &desc->dispatches[i];
+        nvmtl_pm4_stage1c_dispatch probe = ad->d;
+        memset(probe.user_data, 0, sizeof probe.user_data);
+        if (ad->set0_ptr_sgprs) {
+            if (ad->set0_ptr_sgprs != 1u && ad->set0_ptr_sgprs != 2u) return NVMTL_PM4_ERR_STATE;
+            if (ad->n_set0_bindings == 0 || ad->n_set0_bindings > NVMTL_PM4_SET0_MAX_BINDINGS)
+                return NVMTL_PM4_ERR_STATE;
+            if (ad->n_scalars > NVMTL_PM4_MAX_USER_DATA - ad->set0_ptr_sgprs) return NVMTL_PM4_ERR_STATE;
+            for (uint32_t k = 0; k < ad->n_set0_bindings; k++) {
+                const uint32_t idx = ad->set0_buffer_index[k];
+                if (idx != NVMTL_NATIVE_ASYNC_UNBOUND && idx >= desc->n_buffers) return NVMTL_PM4_ERR_STATE;
+            }
+            probe.n_user_data = ad->set0_ptr_sgprs + ad->n_scalars;
+            const nvmtl_pm4_status st = nvmtl_pm4_stage1c_validate(&probe);
+            if (st != NVMTL_PM4_OK) return st;
+        } else {
+            if (ad->n_bda_buffers == 0 || ad->n_bda_buffers > NVMTL_PM4_MAX_USER_DATA / 2u)
+                return NVMTL_PM4_ERR_STATE;
+            for (uint32_t j = 0; j < ad->n_bda_buffers; j++)
+                if (ad->bda_buffer_index[j] >= desc->n_buffers) return NVMTL_PM4_ERR_STATE;
+            const uint32_t need = ad->n_bda_buffers * 2u + (ad->bda_has_scalar ? 1u : 0u);
+            if (need > NVMTL_PM4_MAX_USER_DATA) return NVMTL_PM4_ERR_STATE;
+            probe.n_user_data = need;
+            const nvmtl_pm4_status st = nvmtl_pm4_stage1c_validate(&probe);
+            if (st != NVMTL_PM4_OK) return st;
+        }
+    }
+    return NVMTL_PM4_OK;
+}
+
+/* ---- retirement ------------------------------------------------------------------------------------------------ */
+
+/* Retire the oldest submitted slot if it has completed. `wait_timeout_ns` is the slice handed to wait_seq (0 =
+ * non-blocking query). Returns 1 when a slot completed, 0 when there is nothing to retire or the fence has not
+ * retired yet. Serialized by rt->retire_lock so the background thread and poll/wait never race on the head. */
+static int async_retire_one(nvmtl_native_async *rt, uint64_t wait_timeout_ns)
+{
+    if (!rt) return 0;
+    pthread_mutex_lock(&rt->retire_lock);
+    pthread_mutex_lock(&rt->lock);
+    if (rt->n_submitted == 0) {
+        pthread_mutex_unlock(&rt->lock);
+        pthread_mutex_unlock(&rt->retire_lock);
+        return 0;
+    }
+    async_slot *s = &rt->slots[rt->head];
+    int failed = s->submit_failed;
+    nvmtl_pm4_status st = s->status;
+    const uint64_t seq = s->seqno;
+    const uint64_t submit_ns = s->submit_ns;
+    pthread_mutex_unlock(&rt->lock);
+
+    if (!failed && st == NVMTL_PM4_OK && seq) {
+        int retired = 0;
+        if (!rt->t.wait_seq(rt->t.ctx, seq, wait_timeout_ns, &retired)) {
+            st = NVMTL_PM4_ERR_TRANSPORT;
+            failed = 1;
+        } else if (!retired) {
+            if (rt->timeout_ns && submit_ns && mono_ns() - submit_ns > rt->timeout_ns) {
+                st = NVMTL_PM4_ERR_TRANSPORT;
+                failed = 1;
+            } else {
+                pthread_mutex_unlock(&rt->retire_lock);
+                return 0;
+            }
+        }
+    } else if (!failed) {
+        st = NVMTL_PM4_ERR_TRANSPORT;
+        failed = 1;
+    }
+
+    pthread_mutex_lock(&rt->lock);
+    s = &rt->slots[rt->head];
+    s->status = failed ? (st != NVMTL_PM4_OK ? st : NVMTL_PM4_ERR_TRANSPORT) : NVMTL_PM4_OK;
+    if (s->status == NVMTL_PM4_OK) {
+        for (uint32_t i = 0; i < s->n_bindings; i++) {
+            const async_binding *b = &s->bindings[i];
+            if (!b->is_native_backed && b->output && b->host && b->cpu) {
+                const size_t n = b->host_size < b->bo_size ? b->host_size : (size_t)b->bo_size;
+                memcpy((void *)b->host, b->cpu, n);
+                rt->stats.bytes_staged_out += n;
+            }
+        }
+    }
+    nvmtl_native_event *sig_ev = s->signal_event;
+    const uint64_t sig_val = s->signal_value;
+    nvmtl_native_async_complete_fn cb = s->on_complete;
+    void *user = s->user;
+    const uint64_t seqno = s->seqno;
+    const nvmtl_pm4_status status = s->status;
+    const int ok_status = (status == NVMTL_PM4_OK);
+    pthread_mutex_unlock(&rt->lock);
+
+    /* Signal the completion event and invoke the callback BEFORE recycling the slot or its BOs. */
+    if (ok_status && sig_ev) nvmtl_native_event_signal(sig_ev, sig_val);
+    if (cb) {
+        tls_in_async_callback++;
+        cb(user, seqno, status);
+        tls_in_async_callback--;
+    }
+
+    pthread_mutex_lock(&rt->lock);
+    s = &rt->slots[rt->head];
+    async_slot_release_bindings(rt, s);
+    s->in_use = 0;
+    async_slot_reset_transient(s);
+    rt->head = (rt->head + 1u) % NVMTL_NATIVE_ASYNC_DEPTH;
+    if (rt->count) rt->count--;
+    if (rt->n_submitted) rt->n_submitted--;
+    if (status == NVMTL_PM4_OK) rt->stats.completed++;
+    else rt->stats.failed++;
+    pthread_cond_broadcast(&rt->cond_progress);
+    pthread_cond_broadcast(&rt->cond_work);
+    pthread_mutex_unlock(&rt->lock);
+    pthread_mutex_unlock(&rt->retire_lock);
+    return 1;
+}
+
+/* Stage inputs into the acquired BOs. Called immediately before submit_ib so a deferred command buffer waiting on
+ * an event re-samples host memory after the event is satisfied (and after the signaling CB's outputs drained). */
+static void async_slot_stage_inputs(nvmtl_native_async *rt, async_slot *s)
+{
+    for (uint32_t i = 0; i < s->n_bindings; i++) {
+        const async_binding *b = &s->bindings[i];
+        if (b->is_native_backed || !b->input || !b->host || !b->cpu) continue;
+        const size_t n = b->host_size < b->bo_size ? b->host_size : (size_t)b->bo_size;
+        memcpy(b->cpu, b->host, n);
+        rt->stats.bytes_staged_in += n;
+    }
+}
+
+/* Submit deferred slots in FIFO order while their wait condition is satisfied. Caller holds rt->lock. */
+static int async_submit_pending_locked(nvmtl_native_async *rt)
+{
+    int progress = 0;
+    while (rt->n_submitted < rt->count) {
+        async_slot *s = &rt->slots[(rt->head + rt->n_submitted) % NVMTL_NATIVE_ASYNC_DEPTH];
+        if (s->wait_event && nvmtl_native_event_value(s->wait_event) < s->wait_value) break;
+        async_slot_stage_inputs(rt, s);
+        uint64_t seq = 0;
+        const int ok = rt->t.submit_ib(rt->t.ctx, rt->ctx_id, s->ib_gpu_va, (uint32_t)s->ib_dwords,
+                                       NVMTL_PM4_IP_COMPUTE, &seq);
+        s->submitted = 1;
+        s->submit_ns = mono_ns();
+        if (ok && seq) {
+            s->seqno = seq;
+        } else {
+            s->submit_failed = 1;
+            s->status = NVMTL_PM4_ERR_TRANSPORT;
+        }
+        rt->n_submitted++;
+        progress = 1;
+    }
+    return progress;
+}
+
+/* ---- background retirement thread ------------------------------------------------------------------------------ */
+
+static void *async_thread_main(void *arg)
+{
+    nvmtl_native_async *rt = (nvmtl_native_async *)arg;
+    pthread_mutex_lock(&rt->lock);
+    for (;;) {
+        if (rt->closing) break;
+        int progress = async_submit_pending_locked(rt);
+        const int has_sub = rt->n_submitted > 0;
+        pthread_mutex_unlock(&rt->lock);
+        if (has_sub) {
+            const int r = async_retire_one(rt, 2000000ull);
+            if (r > 0) progress = 1;
+        }
+        pthread_mutex_lock(&rt->lock);
+        if (rt->closing) break;
+        if (!progress) {
+            if (rt->count == 0) {
+                pthread_cond_wait(&rt->cond_work, &rt->lock);
+            } else {
+                struct timespec ts;
+                realtime_deadline_ms(&ts, 1);
+                (void)pthread_cond_timedwait(&rt->cond_work, &rt->lock, &ts);
+            }
+        }
+    }
+    pthread_mutex_unlock(&rt->lock);
+    return NULL;
+}
+
+/* ---- lifecycle ------------------------------------------------------------------------------------------------- */
+
+static void async_free_owned_resources(nvmtl_native_async *rt)
+{
+    for (uint32_t i = 0; i < rt->n_shaders; i++) {
+        async_shader *sh = &rt->shaders[i];
+        if (sh->handle) {
+            if (rt->t.bo_free) (void)rt->t.bo_free(rt->t.ctx, sh->handle);
+            rt->stats.bo_frees++;
+        }
+        if (sh->arena_id) async_arena_remove(rt, sh->arena_id);
+        memset(sh, 0, sizeof *sh);
+    }
+    rt->n_shaders = 0;
+    for (uint32_t i = 0; i < NVMTL_NATIVE_ASYNC_DEPTH; i++) {
+        async_slot *s = &rt->slots[i];
+        if (s->ib_handle) {
+            if (rt->t.bo_free) (void)rt->t.bo_free(rt->t.ctx, s->ib_handle);
+            rt->stats.bo_frees++;
+        }
+        if (s->ib_arena_id) async_arena_remove(rt, s->ib_arena_id);
+        if (s->table_handle) {
+            if (rt->t.bo_free) (void)rt->t.bo_free(rt->t.ctx, s->table_handle);
+            rt->stats.bo_frees++;
+        }
+        if (s->table_arena_id) async_arena_remove(rt, s->table_arena_id);
+        s->ib_handle = 0; s->table_handle = 0;
+        s->ib_arena_id = 0; s->table_arena_id = 0;
+    }
+    async_pool_drain(rt);
+}
+
+int nvmtl_native_async_open(nvmtl_native_async **out, nvmtl_pm4_transport t, nvmtl_native_async_maps maps,
+                            uint64_t va_low, uint64_t va_high, uint64_t high_low, uint64_t high_high,
+                            uint64_t timeout_ns)
+{
+    if (!out) return -1;
+    *out = NULL;
+    if (!t.bo_alloc || !t.bo_free || !t.ctx_create || !t.submit_ib || !t.wait_seq) return -1;
+    if (!maps.bo_cpu_map) return -1;
+
+    nvmtl_native_async *rt = (nvmtl_native_async *)calloc(1, sizeof *rt);
+    if (!rt) return -1;
+    if (pthread_mutex_init(&rt->lock, NULL) != 0) { free(rt); return -1; }
+    if (pthread_mutex_init(&rt->retire_lock, NULL) != 0) {
+        pthread_mutex_destroy(&rt->lock); free(rt); return -1;
+    }
+    if (pthread_cond_init(&rt->cond_work, NULL) != 0) {
+        pthread_mutex_destroy(&rt->retire_lock); pthread_mutex_destroy(&rt->lock); free(rt); return -1;
+    }
+    if (pthread_cond_init(&rt->cond_progress, NULL) != 0) {
+        pthread_cond_destroy(&rt->cond_work); pthread_mutex_destroy(&rt->retire_lock);
+        pthread_mutex_destroy(&rt->lock); free(rt); return -1;
+    }
+    rt->t = t;
+    rt->maps = maps;
+    rt->timeout_ns = timeout_ns ? timeout_ns : 2000000000ull;
+    rt->low_first = va_low;
+    rt->low_last = va_high;
+    rt->have_low = va_low && va_high && va_high >= va_low;
+    rt->high_first = high_low;
+    rt->high_last = high_high;
+    rt->have_high = high_low && high_high && high_high >= high_low;
+
+    uint32_t ctx = 0;
+    if (!t.ctx_create(t.ctx, &ctx) || !ctx) goto fail;
+    rt->ctx_id = ctx;
+
+    /* Allocate each ring slot's own 64 KiB IB BO up front. */
+    for (uint32_t i = 0; i < NVMTL_NATIVE_ASYNC_DEPTH; i++) {
+        async_slot *s = &rt->slots[i];
+        uint32_t h = 0;
+        uint64_t va = 0, got = 0;
+        if (!async_bo_alloc(rt, (uint64_t)NVMTL_NATIVE_ASYNC_IB_DWORDS * 4u, 4096u, 0, &h, &va, &got))
+            goto fail;
+        void *cpu = maps.bo_cpu_map(maps.ctx, h);
+        if (!cpu) {
+            (void)t.bo_free(t.ctx, h);
+            goto fail;
+        }
+        uint64_t aid = 0;
+        if (!async_arena_add(rt, h, va, got, cpu, 1, &aid)) {
+            (void)t.bo_free(t.ctx, h);
+            goto fail;
+        }
+        s->ib_handle = h;
+        s->ib_gpu_va = va;
+        s->ib_cpu = (uint32_t *)cpu;
+        s->ib_capacity_dwords = (size_t)(got / 4u);
+        if (s->ib_capacity_dwords > NVMTL_NATIVE_ASYNC_IB_DWORDS)
+            s->ib_capacity_dwords = NVMTL_NATIVE_ASYNC_IB_DWORDS;
+        s->ib_arena_id = aid;
+        if (s->ib_capacity_dwords < 2) goto fail;
+    }
+
+    rt->opened = 1;
+    if (pthread_create(&rt->thread, NULL, async_thread_main, rt) != 0) {
+        rt->opened = 0;
+        goto fail;
+    }
+    rt->thread_started = 1;
+    *out = rt;
+    return 0;
+
+fail:
+    async_free_owned_resources(rt);
+    free(rt->arena);
+    free(rt->poison);
+    pthread_cond_destroy(&rt->cond_progress);
+    pthread_cond_destroy(&rt->cond_work);
+    pthread_mutex_destroy(&rt->retire_lock);
+    pthread_mutex_destroy(&rt->lock);
+    free(rt);
+    return -1;
+}
+
+void nvmtl_native_async_close(nvmtl_native_async *rt)
+{
+    if (!rt) return;
+    pthread_mutex_lock(&rt->lock);
+    if (!rt->opened) {
+        pthread_mutex_unlock(&rt->lock);
+        free(rt);
+        return;
+    }
+    rt->closing = 1;
+    pthread_cond_broadcast(&rt->cond_work);
+    pthread_cond_broadcast(&rt->cond_progress);
+    const int started = rt->thread_started;
+    pthread_mutex_unlock(&rt->lock);
+    if (started) pthread_join(rt->thread, NULL);
+
+    /* Drain/cancel whatever is still active so every BO is released and every callback is accounted for. */
+    for (;;) {
+        pthread_mutex_lock(&rt->lock);
+        const uint32_t count = rt->count;
+        const int has_sub = rt->n_submitted > 0;
+        if (count == 0) { pthread_mutex_unlock(&rt->lock); break; }
+        if (!has_sub) {
+            async_slot *s = &rt->slots[rt->head];
+            s->submitted = 1;
+            s->submit_failed = 1;
+            s->status = NVMTL_PM4_ERR_STATE;
+            rt->n_submitted++;
+            pthread_mutex_unlock(&rt->lock);
+            (void)async_retire_one(rt, 0);
+        } else {
+            pthread_mutex_unlock(&rt->lock);
+            const int r = async_retire_one(rt, rt->timeout_ns ? rt->timeout_ns : 2000000000ull);
+            if (r <= 0) {
+                pthread_mutex_lock(&rt->lock);
+                if (rt->n_submitted > 0) {
+                    async_slot *s = &rt->slots[rt->head];
+                    s->submit_failed = 1;
+                    s->status = NVMTL_PM4_ERR_TRANSPORT;
+                }
+                pthread_mutex_unlock(&rt->lock);
+                (void)async_retire_one(rt, 0);
+            }
+        }
+    }
+
+    pthread_mutex_lock(&rt->lock);
+    rt->opened = 0;
+    async_free_owned_resources(rt);
+    pthread_mutex_unlock(&rt->lock);
+    free(rt->arena);
+    free(rt->poison);
+    pthread_cond_destroy(&rt->cond_progress);
+    pthread_cond_destroy(&rt->cond_work);
+    pthread_mutex_destroy(&rt->retire_lock);
+    pthread_mutex_destroy(&rt->lock);
+    free(rt);
+}
+
+/* ---- shader registration --------------------------------------------------------------------------------------- */
+
+int nvmtl_native_async_register_shader(nvmtl_native_async *rt, const uint32_t *isa, uint32_t isa_dwords,
+                                       uint64_t *out_isa_gpu_va)
+{
+    if (out_isa_gpu_va) *out_isa_gpu_va = 0;
+    if (!rt || !isa || !isa_dwords || !out_isa_gpu_va) return -1;
+    if (isa[isa_dwords - 1u] != NVMTL_GFX11_S_ENDPGM) return -1;
+
+    pthread_mutex_lock(&rt->lock);
+    if (!rt->opened || rt->closing || rt->n_shaders >= NVMTL_NATIVE_ASYNC_MAX_SHADERS) {
+        pthread_mutex_unlock(&rt->lock);
+        return -1;
+    }
+    const uint64_t bytes = (uint64_t)isa_dwords * 4u;
+    uint32_t h = 0;
+    uint64_t va = 0, got = 0;
+    if (!async_bo_alloc(rt, bytes, 256u, 0, &h, &va, &got) || (va & (NVMTL_PM4_ISA_ALIGN - 1u))) {
+        if (h) {
+            if (rt->t.bo_free) (void)rt->t.bo_free(rt->t.ctx, h);
+            rt->stats.bo_frees++;
+        }
+        pthread_mutex_unlock(&rt->lock);
+        return -1;
+    }
+    void *cpu = rt->maps.bo_cpu_map ? rt->maps.bo_cpu_map(rt->maps.ctx, h) : NULL;
+    if (!cpu || got < bytes) {
+        if (rt->t.bo_free) (void)rt->t.bo_free(rt->t.ctx, h);
+        rt->stats.bo_frees++;
+        pthread_mutex_unlock(&rt->lock);
+        return -1;
+    }
+    uint64_t aid = 0;
+    if (!async_arena_add(rt, h, va, got, cpu, 1, &aid)) {
+        if (rt->t.bo_free) (void)rt->t.bo_free(rt->t.ctx, h);
+        rt->stats.bo_frees++;
+        pthread_mutex_unlock(&rt->lock);
+        return -1;
+    }
+    memcpy(cpu, isa, (size_t)bytes);
+    async_shader *sh = &rt->shaders[rt->n_shaders++];
+    sh->handle = h;
+    sh->gpu_va = va;
+    sh->size = got;
+    sh->arena_id = aid;
+    *out_isa_gpu_va = va;
+    pthread_mutex_unlock(&rt->lock);
+    return 0;
+}
+
+/* ---- submit ---------------------------------------------------------------------------------------------------- */
+
+nvmtl_pm4_status nvmtl_native_async_submit(nvmtl_native_async *rt, const nvmtl_native_async_submit_desc *desc,
+                                           uint64_t *out_seqno)
+{
+    if (out_seqno) *out_seqno = 0;
+    if (!rt || !desc) return NVMTL_PM4_ERR_ARG;
+    const nvmtl_pm4_status pre = async_prevalidate(desc);
+    if (pre != NVMTL_PM4_OK) return pre;
+
+    pthread_mutex_lock(&rt->lock);
+    if (!rt->opened || rt->closing) {
+        pthread_mutex_unlock(&rt->lock);
+        return NVMTL_PM4_ERR_STATE;
+    }
+    while (rt->count >= NVMTL_NATIVE_ASYNC_DEPTH && !rt->closing) {
+        if (tls_in_async_callback) {
+            pthread_mutex_unlock(&rt->lock);
+            return NVMTL_PM4_ERR_STATE;
+        }
+        rt->stats.backpressure_waits++;
+        pthread_cond_wait(&rt->cond_progress, &rt->lock);
+    }
+    if (rt->closing || rt->count >= NVMTL_NATIVE_ASYNC_DEPTH) {
+        pthread_mutex_unlock(&rt->lock);
+        return NVMTL_PM4_ERR_STATE;
+    }
+
+    const uint32_t slot_index = (rt->head + rt->count) % NVMTL_NATIVE_ASYNC_DEPTH;
+    async_slot *s = &rt->slots[slot_index];
+    if (s->in_use) {
+        pthread_mutex_unlock(&rt->lock);
+        return NVMTL_PM4_ERR_STATE;
+    }
+    async_slot_reset_transient(s);
+
+    int need_table = 0;
+    for (uint32_t i = 0; i < desc->n_dispatches; i++) {
+        if (desc->dispatches[i].set0_ptr_sgprs) { need_table = 1; break; }
+    }
+    if (need_table && !async_slot_ensure_table(rt, s)) {
+        async_slot_reset_transient(s);
+        pthread_mutex_unlock(&rt->lock);
+        return NVMTL_PM4_ERR_STATE;
+    }
+
+    /* Acquire/stage every buffer before touching the IB. On any failure nothing is submitted. */
+    nvmtl_pm4_status fail_st = NVMTL_PM4_ERR_STATE;
+    for (uint32_t i = 0; i < desc->n_buffers; i++) {
+        const nvmtl_native_async_buffer *b = &desc->buffers[i];
+        async_binding *sb = &s->bindings[i];
+        memset(sb, 0, sizeof *sb);
+        if (b->vmid_a) {
+            if (!async_poison_add(rt, b->vmid_a, (uint64_t)b->size)) {
+                fail_st = NVMTL_PM4_ERR_STATE;
+                goto rollback;
+            }
+        }
+        if (b->is_native_backed) {
+            uint64_t aid = 0;
+            const uint32_t key = b->native_handle ? b->native_handle : 1u;
+            if (!async_arena_add(rt, key, b->native_va, (uint64_t)b->size, (void *)b->host, 0, &aid)) {
+                fail_st = NVMTL_PM4_ERR_STATE;
+                goto rollback;
+            }
+            sb->is_native_backed = 1;
+            sb->host = b->host;
+            sb->host_size = b->size;
+            sb->handle = b->native_handle;
+            sb->gpu_va = b->native_va;
+            sb->bo_size = (uint64_t)b->size;
+            sb->cpu = NULL;
+            sb->pooled = 0;
+            sb->arena_id = aid;
+            rt->stats.zero_copy_binds++;
+        } else {
+            uint32_t h = 0;
+            uint64_t va = 0, got = 0;
+            void *cpu = NULL;
+            if (async_pool_acquire(rt, (uint64_t)b->size, &h, &va, &got, &cpu) != 0) {
+                fail_st = NVMTL_PM4_ERR_TRANSPORT;
+                goto rollback;
+            }
+            uint64_t aid = 0;
+            if (!async_arena_add(rt, h, va, got, cpu, 1, &aid)) {
+                async_pool_release(rt, h, va, got, cpu);
+                fail_st = NVMTL_PM4_ERR_STATE;
+                goto rollback;
+            }
+            sb->is_native_backed = 0;
+            sb->input = b->input;
+            sb->output = b->output;
+            sb->host = b->host;
+            sb->host_size = b->size;
+            sb->handle = h;
+            sb->gpu_va = va;
+            sb->bo_size = got;
+            sb->cpu = cpu;
+            sb->pooled = 1;
+            sb->arena_id = aid;
+        }
+        s->n_bindings = i + 1u;
+    }
+
+    /* Address gate: ISA, table slots, every bound buffer against the VMID B arena and the VMID A poison set. */
+    for (uint32_t i = 0; i < desc->n_dispatches; i++) {
+        const nvmtl_native_async_dispatch *ad = &desc->dispatches[i];
+        if (!async_arena_owner(rt, ad->d.isa_gpu_va) || async_poison_hits(rt, ad->d.isa_gpu_va)) {
+            rt->stats.vmid_refusals++;
+            fail_st = NVMTL_PM4_ERR_STATE;
+            goto rollback;
+        }
+        if (ad->set0_ptr_sgprs) {
+            const uint64_t table_va = s->table_gpu_va +
+                (uint64_t)i * NVMTL_NATIVE_ASYNC_TABLE_STRIDE;
+            if (!async_arena_owner(rt, table_va) || async_poison_hits(rt, table_va) ||
+                (ad->set0_ptr_sgprs == 1u && (uint32_t)(table_va >> 32) != NVMTL_PM4_DESC_PTR_HIGH)) {
+                rt->stats.vmid_refusals++;
+                fail_st = NVMTL_PM4_ERR_STATE;
+                goto rollback;
+            }
+            for (uint32_t k = 0; k < ad->n_set0_bindings; k++) {
+                const uint32_t idx = ad->set0_buffer_index[k];
+                if (idx == NVMTL_NATIVE_ASYNC_UNBOUND) continue;
+                if (idx >= s->n_bindings) { fail_st = NVMTL_PM4_ERR_STATE; goto rollback; }
+                const async_binding *sb = &s->bindings[idx];
+                if (!async_arena_owner(rt, sb->gpu_va) || async_poison_hits(rt, sb->gpu_va)) {
+                    rt->stats.vmid_refusals++;
+                    fail_st = NVMTL_PM4_ERR_STATE;
+                    goto rollback;
+                }
+            }
+        } else {
+            for (uint32_t j = 0; j < ad->n_bda_buffers; j++) {
+                const uint32_t idx = ad->bda_buffer_index[j];
+                if (idx >= s->n_bindings) { fail_st = NVMTL_PM4_ERR_STATE; goto rollback; }
+                const async_binding *sb = &s->bindings[idx];
+                if (!async_arena_owner(rt, sb->gpu_va) || async_poison_hits(rt, sb->gpu_va)) {
+                    rt->stats.vmid_refusals++;
+                    fail_st = NVMTL_PM4_ERR_STATE;
+                    goto rollback;
+                }
+            }
+        }
+    }
+
+    /* Write every Set-0 dispatch's table into its own slot in this slot's table BO. */
+    for (uint32_t i = 0; i < desc->n_dispatches; i++) {
+        const nvmtl_native_async_dispatch *ad = &desc->dispatches[i];
+        if (!ad->set0_ptr_sgprs) continue;
+        nvmtl_pm4_set0_table tbl;
+        if (!async_build_set0_table(rt, s, ad, i, &tbl)) { fail_st = NVMTL_PM4_ERR_STATE; goto rollback; }
+        uint8_t *dst = (uint8_t *)s->table_cpu + (size_t)i * NVMTL_NATIVE_ASYNC_TABLE_STRIDE;
+        if (nvmtl_pm4_write_set0_table(&tbl, dst, NVMTL_NATIVE_ASYNC_TABLE_STRIDE) != NVMTL_PM4_OK) {
+            fail_st = NVMTL_PM4_ERR_STATE;
+            goto rollback;
+        }
+        rt->stats.set0_tables_written++;
+    }
+
+    /* Encode the whole command buffer into one IB. */
+    {
+        nvmtl_pm4_batch batch;
+        nvmtl_pm4_status st = nvmtl_pm4_batch_begin(&batch, s->ib_cpu, s->ib_capacity_dwords);
+        if (st != NVMTL_PM4_OK) { fail_st = NVMTL_PM4_ERR_STATE; goto rollback; }
+        for (uint32_t i = 0; i < desc->n_dispatches; i++) {
+            const nvmtl_native_async_dispatch *ad = &desc->dispatches[i];
+            if (ad->set0_ptr_sgprs) {
+                nvmtl_pm4_set0_table tbl;
+                if (!async_build_set0_table(rt, s, ad, i, &tbl)) {
+                    nvmtl_pm4_batch_abort(&batch);
+                    fail_st = NVMTL_PM4_ERR_STATE;
+                    goto rollback;
+                }
+                nvmtl_pm4_set0_dispatch sd;
+                memset(&sd, 0, sizeof sd);
+                sd.d = ad->d;
+                sd.table = tbl;
+                st = nvmtl_pm4_batch_append_dispatch_set0(&batch, &sd, ad->need_barrier, ad->same_pipeline);
+            } else {
+                nvmtl_pm4_stage1c_dispatch p = ad->d;
+                memset(p.user_data, 0, sizeof p.user_data);
+                for (uint32_t j = 0; j < ad->n_bda_buffers; j++) {
+                    const async_binding *sb = &s->bindings[ad->bda_buffer_index[j]];
+                    p.user_data[j * 2u] = (uint32_t)(sb->gpu_va & 0xFFFFFFFFu);
+                    p.user_data[j * 2u + 1u] = (uint32_t)(sb->gpu_va >> 32);
+                }
+                if (ad->bda_has_scalar) p.user_data[ad->n_bda_buffers * 2u] = ad->bda_scalar;
+                p.n_user_data = ad->n_bda_buffers * 2u + (ad->bda_has_scalar ? 1u : 0u);
+                nvmtl_pm4_bda_dispatch bd;
+                memset(&bd, 0, sizeof bd);
+                bd.d = p;
+                bd.need_barrier = ad->need_barrier;
+                bd.same_pipeline = ad->same_pipeline;
+                st = nvmtl_pm4_batch_append_dispatch_bda(&batch, &bd, ad->need_barrier);
+            }
+            if (st != NVMTL_PM4_OK) {
+                nvmtl_pm4_batch_abort(&batch);
+                fail_st = st == NVMTL_PM4_ERR_OVERFLOW ? st : NVMTL_PM4_ERR_STATE;
+                goto rollback;
+            }
+        }
+        size_t ib_dwords = 0;
+        st = nvmtl_pm4_batch_end(&batch, &ib_dwords);
+        if (st != NVMTL_PM4_OK) { fail_st = st; goto rollback; }
+        size_t bad_at = 0;
+        if (async_ib_scan_poison(rt, s->ib_cpu, ib_dwords, &bad_at)) {
+            rt->stats.vmid_refusals++;
+            fail_st = NVMTL_PM4_ERR_STATE;
+            goto rollback;
+        }
+        s->ib_dwords = ib_dwords;
+    }
+
+    /* Enqueue. Submit immediately only when every earlier active slot is already submitted and the optional wait
+     * event is satisfied; otherwise leave it deferred for the retirement thread, preserving FIFO order. */
+    s->wait_event = desc->wait_event;
+    s->wait_value = desc->wait_value;
+    s->signal_event = desc->signal_event;
+    s->signal_value = desc->signal_value;
+    s->on_complete = desc->on_complete;
+    s->user = desc->user;
+    s->status = NVMTL_PM4_OK;
+    s->submit_failed = 0;
+    s->submitted = 0;
+    s->seqno = 0;
+    s->enqueue_ns = mono_ns();
+    s->in_use = 1;
+    rt->stats.submits++;
+    rt->stats.dispatches += desc->n_dispatches;
+    rt->stats.ib_dwords_total += s->ib_dwords;
+
+    const int can_submit = (rt->n_submitted == rt->count) &&
+        (!s->wait_event || nvmtl_native_event_value(s->wait_event) >= s->wait_value);
+    if (can_submit) {
+        async_slot_stage_inputs(rt, s);
+        uint64_t seq = 0;
+        const int ok = rt->t.submit_ib(rt->t.ctx, rt->ctx_id, s->ib_gpu_va, (uint32_t)s->ib_dwords,
+                                       NVMTL_PM4_IP_COMPUTE, &seq);
+        s->submitted = 1;
+        s->submit_ns = mono_ns();
+        if (ok && seq) {
+            s->seqno = seq;
+            if (out_seqno) *out_seqno = seq;
+        } else {
+            s->submit_failed = 1;
+            s->status = NVMTL_PM4_ERR_TRANSPORT;
+            if (out_seqno) *out_seqno = 0;
+        }
+        rt->n_submitted++;
+    } else {
+        rt->stats.deferred++;
+        if (out_seqno) *out_seqno = 0;
+    }
+    rt->count++;
+    pthread_cond_broadcast(&rt->cond_work);
+    pthread_mutex_unlock(&rt->lock);
+    return NVMTL_PM4_OK;
+
+rollback:
+    async_slot_release_bindings(rt, s);
+    async_slot_reset_transient(s);
+    pthread_mutex_unlock(&rt->lock);
+    return fail_st;
+}
+
+/* ---- poll / wait / stats --------------------------------------------------------------------------------------- */
+
+int nvmtl_native_async_poll(nvmtl_native_async *rt, uint32_t *out_completed)
+{
+    if (out_completed) *out_completed = 0;
+    if (!rt) return -1;
+    int total = 0;
+    for (;;) {
+        pthread_mutex_lock(&rt->lock);
+        (void)async_submit_pending_locked(rt);
+        const int has_sub = rt->n_submitted > 0;
+        pthread_mutex_unlock(&rt->lock);
+        if (!has_sub) break;
+        if (async_retire_one(rt, 0) <= 0) break;
+        total++;
+    }
+    if (out_completed) *out_completed = (uint32_t)total;
+    return total;
+}
+
+int nvmtl_native_async_wait(nvmtl_native_async *rt, uint64_t timeout_ns)
+{
+    if (!rt) return NVMTL_NATIVE_ASYNC_ERR_ARG;
+    const uint64_t start = mono_ns();
+    const int forever = (timeout_ns == NVMTL_NATIVE_ASYNC_WAIT_FOREVER);
+    for (;;) {
+        pthread_mutex_lock(&rt->lock);
+        if (rt->count == 0) { pthread_mutex_unlock(&rt->lock); return 0; }
+        const int has_deferred = rt->count > rt->n_submitted;
+        if (has_deferred) (void)async_submit_pending_locked(rt);
+        const int has_sub = rt->n_submitted > 0;
+        pthread_mutex_unlock(&rt->lock);
+
+        if (has_sub) {
+            uint64_t slice = 2000000ull;
+            if (!forever) {
+                const uint64_t elapsed = mono_ns() - start;
+                if (elapsed >= timeout_ns) return NVMTL_NATIVE_ASYNC_ERR_TIMEOUT;
+                const uint64_t rem = timeout_ns - elapsed;
+                if (rem < slice) slice = rem;
+                if (timeout_ns == 0) slice = 0;
+            }
+            if (async_retire_one(rt, slice) > 0) continue;
+            if (!forever && mono_ns() - start >= timeout_ns) return NVMTL_NATIVE_ASYNC_ERR_TIMEOUT;
+        } else {
+            if (!forever && timeout_ns == 0) return NVMTL_NATIVE_ASYNC_ERR_TIMEOUT;
+            struct timespec ts;
+            realtime_deadline_ms(&ts, 1);
+            pthread_mutex_lock(&rt->lock);
+            if (rt->count > 0) (void)pthread_cond_timedwait(&rt->cond_progress, &rt->lock, &ts);
+            pthread_mutex_unlock(&rt->lock);
+            if (!forever && mono_ns() - start >= timeout_ns) return NVMTL_NATIVE_ASYNC_ERR_TIMEOUT;
+        }
+    }
+}
+
+int nvmtl_native_async_drain_all(nvmtl_native_async *rt, uint64_t timeout_ns)
+{
+    return nvmtl_native_async_wait(rt, timeout_ns);
+}
+
+void nvmtl_native_async_stats_get(nvmtl_native_async *rt, nvmtl_native_async_stats *out)
+{
+    if (!out) return;
+    memset(out, 0, sizeof *out);
+    if (!rt) return;
+    pthread_mutex_lock(&rt->lock);
+    *out = rt->stats;
+    pthread_mutex_unlock(&rt->lock);
+}
+
+uint32_t nvmtl_native_async_inflight(nvmtl_native_async *rt)
+{
+    if (!rt) return 0;
+    pthread_mutex_lock(&rt->lock);
+    const uint32_t n = rt->count;
+    pthread_mutex_unlock(&rt->lock);
+    return n;
+}

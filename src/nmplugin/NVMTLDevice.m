@@ -31,6 +31,9 @@
 #include "nvmtl_native_compute.h"    /* Stage 2: per-command-buffer native eligibility and the batched submit */
 #include "nvmtl_native_abi.h"        /* Stage 2B: the compute argument-ABI classifier (push-constant BDA vs metal2vulkan) */
 #include "nvmtl_native_vmid.h"       /* Stage 2B: the VMID A / VMID B isolation contract */
+#include "nvmtl_native_async.h"      /* Stage 2D: the async multi-CB ring, events and completion callbacks */
+#include "nvmtl_pm4_phxn_c.h"        /* Stage 2D: the pure-C PhxNativeABI transport */
+#include "nvmtl_native_driver.h"     /* Stage 2D: the opt-in NVMTLDriver native compute commit surface */
 #include "nvmtl_log_failure.h"
 #include "nvmtl_file_safety.h"   /* O_NOFOLLOW + fstat(S_ISREG, nlink==1, owner) for every log/config file */
 #include "nvmtl_surf_share.h"   /* selector 23: bind/arm only, opt-in, never a pixel path */

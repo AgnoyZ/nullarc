@@ -26,6 +26,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <pthread.h>
+#include <time.h>
 
 #include "nvmtl_compute_backend.h"
 #include "nvmtl_pm4_compute.h"
@@ -37,7 +39,14 @@
 #include "nvmtl_native_vmid.h"
 #include "nvmtl_native_abi.h"
 #include "nvmtl_native_runtime.h"
+#include "nvmtl_native_async.h"
 #include "nvmtl_gfx1103_vecadd_set0_u32.h"
+#include "nvmtl_gfx1103_matmul_f32.h"
+#include "nvmtl_gfx1103_matmul_f32_spv.h"
+#include "nvmtl_gfx1103_conv2d_f32.h"
+#include "nvmtl_gfx1103_conv2d_f32_spv.h"
+#include "nvmtl_gfx1103_reduce_f32.h"
+#include "nvmtl_gfx1103_reduce_f32_spv.h"
 
 static int g_failures;
 static int g_checks;
@@ -2503,11 +2512,13 @@ static void test_abi_classifier(void)
     lds.lds_bytes = NVMTL_NATIVE_LDS_MAX + 1u;
     CHECK(nvmtl_native_abi_eligible(&lds) == NVMTL_NATIVE_FALLBACK_LDS_LIMIT);
 
-    /* The metal2vulkan shapes: each is classified by name and falls back. */
+    /* The metal2vulkan shapes: each is classified by name and falls back unless it is the pure Set-0 storage
+     * shape (Stage 2D). A bare storage-buffer shape with no compiler Set-0 ABI filled in is still refused at the
+     * eligibility gate (set0_ptr_sgprs is 0), but its kind is SET0_STORAGE. */
     nvmtl_native_shader_facts set0 = f;
     set0.has_push_constant = 0; set0.pc_bda_members = 0; set0.pc_scalar_members = 0;
     set0.set0_storage_buffers = 3;
-    CHECK(nvmtl_native_abi_classify(&set0) == NVMTL_NATIVE_ABI_DESCRIPTOR_BUFFERS);
+    CHECK(nvmtl_native_abi_classify(&set0) == NVMTL_NATIVE_ABI_SET0_STORAGE);
     CHECK(nvmtl_native_abi_eligible(&set0) == NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING);
 
     /* The dispatch gate must refuse a descriptor-buffer kernel even when it binds NOTHING but storage buffers:
@@ -2576,7 +2587,7 @@ static void test_abi_classifier(void)
     CHECK(nvmtl_native_abi_classify(&bad) == NVMTL_NATIVE_ABI_NONE);
 
     /* Every kind and every verdict has a non-empty name. */
-    for (int k = NVMTL_NATIVE_ABI_PUSH_CONSTANT_BDA; k <= NVMTL_NATIVE_ABI_NONE; k++) {
+    for (int k = NVMTL_NATIVE_ABI_PUSH_CONSTANT_BDA; k <= NVMTL_NATIVE_ABI_SET0_STORAGE; k++) {
         const char *n = nvmtl_native_abi_kind_name((nvmtl_native_abi_kind)k);
         CHECK(n && n[0]);
     }
@@ -3511,6 +3522,1179 @@ static void test_zerocopy_binding(void)
 }
 
 
+/* ---- Stage 2D: host-backed mock transport for the async runtime -------------------------------------------------
+ *
+ * Unlike nvmtl_mock_transport (fixed 16-entry BO table, no CPU maps, low VAs only), this one allocates real host
+ * memory per BO, exposes a CPU map per handle, supports the high GPUVM window a 32-bit Set-0 pointer requires, and
+ * lets a test hold retirement or inject submit/wait failures. It is thread-safe: the retirement thread calls
+ * wait_seq while the test thread calls submit_ib. No device, no IOKit. */
+
+#define HOST_MOCK_MAX_BOS 512
+typedef struct {
+    pthread_mutex_t lock;
+    int auto_retire;
+    int fail_bo_alloc;
+    int fail_submit;
+    int fail_wait;
+    uint32_t next_handle;
+    uint64_t next_seqno;
+    uint64_t retired_seqno;
+    uint64_t submit_count;
+    uint32_t live_bos;
+    uint64_t low_next;
+    uint64_t high_next;
+    struct { uint32_t handle; uint64_t gpu_va, size; void *mem; int live, high; } bo[HOST_MOCK_MAX_BOS];
+    uint32_t n_bo;
+} host_mock;
+
+#define HOST_MOCK_LOW_BASE  0x0000000100000000ull
+#define HOST_MOCK_LOW_LAST  (HOST_MOCK_LOW_BASE + 0x40000000ull)
+#define HOST_MOCK_HIGH_BASE 0xFFFF800000000000ull
+#define HOST_MOCK_HIGH_LAST (HOST_MOCK_HIGH_BASE + 0x40000000ull)
+
+static uint64_t hm_align_up(uint64_t v, uint64_t a)
+{
+    if (!a) a = 4096;
+    return (v + a - 1u) & ~(a - 1u);
+}
+
+static void host_mock_init(host_mock *m)
+{
+    memset(m, 0, sizeof *m);
+    pthread_mutex_init(&m->lock, NULL);
+    m->auto_retire = 1;
+    m->low_next = HOST_MOCK_LOW_BASE;
+    m->high_next = HOST_MOCK_HIGH_BASE;
+}
+
+static void host_mock_destroy(host_mock *m)
+{
+    if (!m) return;
+    for (uint32_t i = 0; i < m->n_bo; i++) {
+        if (m->bo[i].live) { free(m->bo[i].mem); m->bo[i].live = 0; }
+    }
+    pthread_mutex_destroy(&m->lock);
+}
+
+static void host_mock_release_all(host_mock *m)
+{
+    pthread_mutex_lock(&m->lock);
+    m->auto_retire = 1;
+    m->retired_seqno = m->next_seqno;
+    pthread_mutex_unlock(&m->lock);
+}
+
+static uint32_t host_mock_live(host_mock *m)
+{
+    pthread_mutex_lock(&m->lock);
+    const uint32_t v = m->live_bos;
+    pthread_mutex_unlock(&m->lock);
+    return v;
+}
+
+static int host_mock_alloc_window(void *ctx, uint64_t size, uint32_t align, uint32_t domain, int high,
+                                  uint32_t *handle, uint64_t *gpu_va, uint64_t *out_size)
+{
+    host_mock *m = (host_mock *)ctx;
+    (void)domain;
+    if (!m || !size || !handle || !gpu_va || !out_size) return 0;
+    pthread_mutex_lock(&m->lock);
+    if (m->fail_bo_alloc || m->n_bo >= HOST_MOCK_MAX_BOS) { pthread_mutex_unlock(&m->lock); return 0; }
+    const uint64_t rounded = hm_align_up(size, 4096u);
+    const uint64_t step = align < 0x10000u ? 0x10000u : align;
+    uint64_t base = high ? m->high_next : m->low_next;
+    const uint64_t last = high ? HOST_MOCK_HIGH_LAST : HOST_MOCK_LOW_LAST;
+    uint64_t va = hm_align_up(base, step);
+    if (va + rounded - 1u < va || va + rounded - 1u > last) { pthread_mutex_unlock(&m->lock); return 0; }
+    void *mem = calloc(1, (size_t)rounded);
+    if (!mem) { pthread_mutex_unlock(&m->lock); return 0; }
+    uint32_t slot = m->n_bo;
+    for (uint32_t i = 0; i < m->n_bo; i++) if (!m->bo[i].live) { slot = i; break; }
+    if (slot == m->n_bo) m->n_bo++;
+    const uint32_t h = ++m->next_handle;
+    m->bo[slot].handle = h;
+    m->bo[slot].gpu_va = va;
+    m->bo[slot].size = rounded;
+    m->bo[slot].mem = mem;
+    m->bo[slot].live = 1;
+    m->bo[slot].high = high ? 1 : 0;
+    if (high) m->high_next = hm_align_up(va + rounded, 0x10000u);
+    else m->low_next = hm_align_up(va + rounded, 0x10000u);
+    m->live_bos++;
+    pthread_mutex_unlock(&m->lock);
+    *handle = h;
+    *gpu_va = va;
+    *out_size = rounded;
+    return 1;
+}
+
+static int host_mock_bo_alloc_cb(void *ctx, uint64_t size, uint32_t align, uint32_t domain,
+                                 uint32_t *handle, uint64_t *gpu_va, uint64_t *out_size)
+{
+    return host_mock_alloc_window(ctx, size, align, domain, 0, handle, gpu_va, out_size);
+}
+
+static int host_mock_bo_free_cb(void *ctx, uint32_t handle)
+{
+    host_mock *m = (host_mock *)ctx;
+    if (!m || !handle) return 0;
+    pthread_mutex_lock(&m->lock);
+    for (uint32_t i = 0; i < m->n_bo; i++) {
+        if (m->bo[i].live && m->bo[i].handle == handle) {
+            free(m->bo[i].mem);
+            m->bo[i].mem = NULL;
+            m->bo[i].live = 0;
+            if (m->live_bos) m->live_bos--;
+            pthread_mutex_unlock(&m->lock);
+            return 1;
+        }
+    }
+    pthread_mutex_unlock(&m->lock);
+    return 0;
+}
+
+static void *host_mock_cpu_map_cb(void *ctx, uint32_t handle)
+{
+    host_mock *m = (host_mock *)ctx;
+    if (!m || !handle) return NULL;
+    void *mem = NULL;
+    pthread_mutex_lock(&m->lock);
+    for (uint32_t i = 0; i < m->n_bo; i++) {
+        if (m->bo[i].live && m->bo[i].handle == handle) { mem = m->bo[i].mem; break; }
+    }
+    pthread_mutex_unlock(&m->lock);
+    return mem;
+}
+
+static int host_mock_ctx_create(void *ctx, uint32_t *ctx_id)
+{
+    host_mock *m = (host_mock *)ctx;
+    if (!m || !ctx_id) return 0;
+    *ctx_id = 1;
+    return 1;
+}
+
+static int host_mock_submit_ib(void *ctx, uint32_t ctx_id, uint64_t ib_gpu_va, uint32_t ib_dwords,
+                               nvmtl_pm4_ip_type ip, uint64_t *seqno)
+{
+    host_mock *m = (host_mock *)ctx;
+    (void)ip;
+    if (!m || !seqno || ctx_id != 1 || !ib_dwords || (ib_gpu_va & 3u)) return 0;
+    pthread_mutex_lock(&m->lock);
+    if (m->fail_submit) { pthread_mutex_unlock(&m->lock); return 0; }
+    const uint64_t seq = ++m->next_seqno;
+    m->submit_count++;
+    if (m->auto_retire) m->retired_seqno = seq;
+    pthread_mutex_unlock(&m->lock);
+    *seqno = seq;
+    return 1;
+}
+
+static int host_mock_wait_seq(void *ctx, uint64_t seqno, uint64_t timeout_ns, int *retired)
+{
+    host_mock *m = (host_mock *)ctx;
+    (void)timeout_ns;
+    if (!m || !retired) return 0;
+    pthread_mutex_lock(&m->lock);
+    if (m->fail_wait) { pthread_mutex_unlock(&m->lock); return 0; }
+    *retired = (seqno && seqno <= m->retired_seqno) ? 1 : 0;
+    pthread_mutex_unlock(&m->lock);
+    return 1;
+}
+
+static void host_mock_transport(host_mock *m, nvmtl_pm4_transport *t)
+{
+    memset(t, 0, sizeof *t);
+    t->bo_alloc = host_mock_bo_alloc_cb;
+    t->bo_free = host_mock_bo_free_cb;
+    t->ctx_create = host_mock_ctx_create;
+    t->submit_ib = host_mock_submit_ib;
+    t->wait_seq = host_mock_wait_seq;
+    t->ctx = m;
+}
+
+static int s2d_open(host_mock *m, nvmtl_native_async **rt, uint64_t timeout_ns)
+{
+    nvmtl_pm4_transport t;
+    host_mock_transport(m, &t);
+    const nvmtl_native_async_maps maps = {
+        host_mock_alloc_window, host_mock_cpu_map_cb, m
+    };
+    return nvmtl_native_async_open(rt, t, maps, HOST_MOCK_LOW_BASE, HOST_MOCK_LOW_LAST,
+                                   HOST_MOCK_HIGH_BASE, HOST_MOCK_HIGH_LAST, timeout_ns);
+}
+
+static void s2d_sleep_ms(int ms)
+{
+    struct timespec ts;
+    ts.tv_sec = ms / 1000;
+    ts.tv_nsec = (long)(ms % 1000) * 1000000L;
+    nanosleep(&ts, NULL);
+}
+
+typedef struct {
+    pthread_mutex_t lock;
+    int n;
+    int calls;
+    int order[256];
+} s2d_log;
+
+typedef struct {
+    s2d_log *log;
+    int tag;
+    int called;
+    uint64_t seqno;
+    nvmtl_pm4_status status;
+} s2d_cb;
+
+static void s2d_log_init(s2d_log *l)
+{
+    memset(l, 0, sizeof *l);
+    pthread_mutex_init(&l->lock, NULL);
+}
+
+static void s2d_log_destroy(s2d_log *l) { pthread_mutex_destroy(&l->lock); }
+
+static void s2d_on_complete(void *user, uint64_t seqno, nvmtl_pm4_status status)
+{
+    s2d_cb *c = (s2d_cb *)user;
+    c->called++;
+    c->seqno = seqno;
+    c->status = status;
+    pthread_mutex_lock(&c->log->lock);
+    if (c->log->n < 256) c->log->order[c->log->n++] = c->tag;
+    c->log->calls++;
+    pthread_mutex_unlock(&c->log->lock);
+}
+
+static void s2d_vecadd_dispatch(nvmtl_native_async_dispatch *ad, uint64_t isa_va, uint32_t n,
+                                uint32_t ia, uint32_t ib, uint32_t ic)
+{
+    memset(ad, 0, sizeof *ad);
+    ad->d.isa = nvmtl_gfx1103_vecadd_set0_u32_isa;
+    ad->d.isa_dwords = NVMTL_GFX1103_VECADD_SET0_U32_ISA_DWORDS;
+    ad->d.isa_gpu_va = isa_va;
+    ad->d.rsrc1 = NVMTL_GFX1103_VECADD_SET0_U32_RSRC1;
+    ad->d.rsrc2 = NVMTL_GFX1103_VECADD_SET0_U32_RSRC2;
+    ad->d.rsrc3 = NVMTL_GFX1103_VECADD_SET0_U32_RSRC3;
+    ad->d.resource_limits = 0;
+    ad->d.wave_size = 32;
+    ad->d.tg_size[0] = 64; ad->d.tg_size[1] = 1; ad->d.tg_size[2] = 1;
+    ad->d.grid[0] = (n + 63u) / 64u; ad->d.grid[1] = 1; ad->d.grid[2] = 1;
+    ad->set0_ptr_sgprs = NVMTL_GFX1103_VECADD_SET0_U32_SET0_NUM_SGPRS;
+    ad->n_set0_bindings = 3;
+    ad->set0_buffer_index[0] = ia;
+    ad->set0_buffer_index[1] = ib;
+    ad->set0_buffer_index[2] = ic;
+    ad->n_scalars = 1;
+    ad->scalars[0] = n;
+}
+
+#define S2D_N 256u
+#define S2D_BYTES (S2D_N * sizeof(uint32_t))
+#define S2D_POISON_BASE 0x0000007000000000ull
+
+static void s2d_fill_inputs(uint32_t *a, uint32_t *b, uint32_t *c)
+{
+    for (uint32_t i = 0; i < S2D_N; i++) {
+        a[i] = i;
+        b[i] = i * 3u;
+        c[i] = 0xDEADBEEFu;
+    }
+}
+
+/* ---- Stage 2D: nvmtl_native_event -------------------------------------------------------------------------------- */
+
+static void test_native_event_primitives(void)
+{
+    nvmtl_native_event e;
+    CHECK(nvmtl_native_event_init(&e) == 0);
+    CHECK_EQ_U32(nvmtl_native_event_value(&e), 0u);
+    CHECK(nvmtl_native_event_wait(&e, 1, 0) == 0);
+    CHECK(nvmtl_native_event_wait(&e, 1, 1000000ull) == 0);
+    nvmtl_native_event_signal(&e, 5);
+    CHECK_EQ_U32(nvmtl_native_event_value(&e), 5u);
+    CHECK(nvmtl_native_event_wait(&e, 5, 0) == 1);
+    nvmtl_native_event_signal(&e, 3);
+    CHECK_EQ_U32(nvmtl_native_event_value(&e), 5u);    /* monotonic: never lowers */
+    CHECK(nvmtl_native_event_wait(&e, 6, 2000000ull) == 0);
+    nvmtl_native_event_destroy(&e);
+    CHECK(nvmtl_native_event_init(NULL) == -1);
+    CHECK(nvmtl_native_event_wait(NULL, 1, 0) == -1);
+    CHECK(nvmtl_native_event_wait(&e, 1, 0) == -1);    /* destroyed */
+    nvmtl_native_event_destroy(NULL);
+}
+
+/* ---- Stage 2D: async runtime basic submit, drain and stats ------------------------------------------------------- */
+
+static void test_async_runtime_basic_mock(void)
+{
+    host_mock m;
+    host_mock_init(&m);
+    nvmtl_native_async *rt = NULL;
+    CHECK(s2d_open(&m, &rt, 1000000000ull) == 0);
+    if (!rt) { host_mock_destroy(&m); return; }
+
+    uint64_t isa_va = 0;
+    CHECK(nvmtl_native_async_register_shader(rt, nvmtl_gfx1103_vecadd_set0_u32_isa,
+                                             NVMTL_GFX1103_VECADD_SET0_U32_ISA_DWORDS, &isa_va) == 0);
+    CHECK(isa_va != 0);
+    CHECK((isa_va & (NVMTL_PM4_ISA_ALIGN - 1u)) == 0);
+
+    uint32_t a[S2D_N], b[S2D_N], c[S2D_N];
+    s2d_fill_inputs(a, b, c);
+    const nvmtl_native_async_buffer bufs[3] = {
+        { a, S2D_BYTES, S2D_POISON_BASE + 0x1000u, 1, 0, 0, 0, 0 },
+        { b, S2D_BYTES, S2D_POISON_BASE + 0x2000u, 1, 0, 0, 0, 0 },
+        { c, S2D_BYTES, S2D_POISON_BASE + 0x3000u, 0, 1, 0, 0, 0 },
+    };
+    nvmtl_native_async_dispatch ad;
+    s2d_vecadd_dispatch(&ad, isa_va, S2D_N, 0, 1, 2);
+
+    s2d_log log;
+    s2d_log_init(&log);
+    s2d_cb cb;
+    memset(&cb, 0, sizeof cb);
+    cb.log = &log;
+    cb.tag = 0;
+    nvmtl_native_async_submit_desc desc;
+    memset(&desc, 0, sizeof desc);
+    desc.buffers = bufs;
+    desc.n_buffers = 3;
+    desc.dispatches = &ad;
+    desc.n_dispatches = 1;
+    desc.on_complete = s2d_on_complete;
+    desc.user = &cb;
+
+    uint64_t seq = 0;
+    CHECK(nvmtl_native_async_submit(rt, &desc, &seq) == NVMTL_PM4_OK);
+    CHECK(seq != 0);
+    CHECK(nvmtl_native_async_wait(rt, 2000000000ull) == 0);
+    CHECK_EQ_U32(cb.called, 1u);
+    CHECK(cb.status == NVMTL_PM4_OK);
+    CHECK_EQ_U32(cb.seqno, seq);
+    uint32_t bad = 0;
+    /* The host-backed mock does not execute shaders; it DOES stage inputs and drain outputs. The output host
+     * buffer started as 0xDEADBEEF, so seeing bytes replaced with the staging BO's contents proves the drain
+     * ran before completion (and before the slot/BO was recycled). */
+    for (uint32_t i = 0; i < S2D_N; i++) if (c[i] != 0xDEADBEEFu) bad++;
+    CHECK(bad > 0u);
+    CHECK_EQ_U32(nvmtl_native_async_inflight(rt), 0u);
+
+    nvmtl_native_async_stats st;
+    nvmtl_native_async_stats_get(rt, &st);
+    CHECK_EQ_U32(st.submits, 1u);
+    CHECK_EQ_U32(st.completed, 1u);
+    CHECK_EQ_U32(st.failed, 0u);
+    CHECK_EQ_U32(st.dispatches, 1u);
+    CHECK_EQ_U32(st.set0_tables_written, 1u);
+    CHECK_EQ_U32(st.vmid_refusals, 0u);
+    CHECK(st.bytes_staged_in == 2u * S2D_BYTES);
+    CHECK(st.bytes_staged_out == S2D_BYTES);
+    CHECK(st.bo_allocs > 0);
+    CHECK(st.ib_dwords_total > 0);
+
+    nvmtl_native_async_close(rt);
+    CHECK_EQ_U32(host_mock_live(&m), 0u);
+    CHECK_EQ_U32(m.submit_count, 1u);
+    s2d_log_destroy(&log);
+    host_mock_destroy(&m);
+}
+
+/* ---- Stage 2D: ring wrap-around (>32 submits over the depth-16 ring) and strict FIFO callbacks ----------------- */
+
+static void test_async_runtime_ring_wrap_fifo(void)
+{
+    host_mock m;
+    host_mock_init(&m);
+    nvmtl_native_async *rt = NULL;
+    CHECK(s2d_open(&m, &rt, 1000000000ull) == 0);
+    if (!rt) { host_mock_destroy(&m); return; }
+
+    uint64_t isa_va = 0;
+    CHECK(nvmtl_native_async_register_shader(rt, nvmtl_gfx1103_vecadd_set0_u32_isa,
+                                             NVMTL_GFX1103_VECADD_SET0_U32_ISA_DWORDS, &isa_va) == 0);
+    uint32_t a[S2D_N], b[S2D_N], c[S2D_N];
+    s2d_fill_inputs(a, b, c);
+    const nvmtl_native_async_buffer bufs[3] = {
+        { a, S2D_BYTES, S2D_POISON_BASE + 0x1000u, 1, 0, 0, 0, 0 },
+        { b, S2D_BYTES, S2D_POISON_BASE + 0x2000u, 1, 0, 0, 0, 0 },
+        { c, S2D_BYTES, S2D_POISON_BASE + 0x3000u, 0, 1, 0, 0, 0 },
+    };
+    nvmtl_native_async_dispatch ad;
+    s2d_vecadd_dispatch(&ad, isa_va, S2D_N, 0, 1, 2);
+
+    enum { kTotal = 64 };
+    s2d_log log;
+    s2d_log_init(&log);
+    s2d_cb items[kTotal];
+    memset(items, 0, sizeof items);
+    uint64_t last_seq = 0;
+    for (int i = 0; i < kTotal; i++) {
+        items[i].log = &log;
+        items[i].tag = i;
+        nvmtl_native_async_submit_desc desc;
+        memset(&desc, 0, sizeof desc);
+        desc.buffers = bufs;
+        desc.n_buffers = 3;
+        desc.dispatches = &ad;
+        desc.n_dispatches = 1;
+        desc.on_complete = s2d_on_complete;
+        desc.user = &items[i];
+        uint64_t seq = 0;
+        const nvmtl_pm4_status r = nvmtl_native_async_submit(rt, &desc, &seq);
+        CHECK(r == NVMTL_PM4_OK);
+        CHECK(seq != 0);
+        if (seq) CHECK(seq > last_seq);
+        last_seq = seq;
+    }
+    CHECK(nvmtl_native_async_wait(rt, 5000000000ull) == 0);
+    CHECK_EQ_U32(log.n, (uint32_t)kTotal);
+    CHECK_EQ_U32(log.calls, (uint32_t)kTotal);
+    for (int i = 0; i < kTotal; i++) {
+        CHECK_EQ_U32((uint32_t)log.order[i], (uint32_t)i);
+        CHECK_EQ_U32(items[i].called, 1u);
+        CHECK(items[i].status == NVMTL_PM4_OK);
+        CHECK(items[i].seqno != 0);
+    }
+    uint32_t bad = 0;
+    /* The host-backed mock does not execute shaders; it DOES stage inputs and drain outputs. The output host
+     * buffer started as 0xDEADBEEF, so seeing bytes replaced with the staging BO's contents proves the drain
+     * ran before completion (and before the slot/BO was recycled). */
+    for (uint32_t i = 0; i < S2D_N; i++) if (c[i] != 0xDEADBEEFu) bad++;
+    CHECK(bad > 0u);
+
+    nvmtl_native_async_stats st;
+    nvmtl_native_async_stats_get(rt, &st);
+    CHECK_EQ_U32(st.submits, (uint32_t)kTotal);
+    CHECK_EQ_U32(st.completed, (uint32_t)kTotal);
+    CHECK_EQ_U32(st.failed, 0u);
+    CHECK_EQ_U32(st.bytes_staged_out, (uint32_t)kTotal * (uint32_t)S2D_BYTES);
+
+    nvmtl_native_async_close(rt);
+    CHECK_EQ_U32(host_mock_live(&m), 0u);
+    CHECK_EQ_U32(m.submit_count, (uint32_t)kTotal);
+    s2d_log_destroy(&log);
+    host_mock_destroy(&m);
+}
+
+/* ---- Stage 2D: backpressure when all 16 ring slots are occupied ------------------------------------------------- */
+
+typedef struct {
+    nvmtl_native_async *rt;
+    const nvmtl_native_async_submit_desc *desc;
+    nvmtl_pm4_status status;
+    uint64_t seqno;
+    int done;
+} s2d_sub_thread;
+
+static void *s2d_sub_thread_fn(void *p)
+{
+    s2d_sub_thread *st = (s2d_sub_thread *)p;
+    st->status = nvmtl_native_async_submit(st->rt, st->desc, &st->seqno);
+    __atomic_store_n(&st->done, 1, __ATOMIC_RELEASE);
+    return NULL;
+}
+
+static void test_async_runtime_backpressure(void)
+{
+    host_mock m;
+    host_mock_init(&m);
+    m.auto_retire = 0;
+    nvmtl_native_async *rt = NULL;
+    CHECK(s2d_open(&m, &rt, 2000000000ull) == 0);
+    if (!rt) { host_mock_destroy(&m); return; }
+
+    uint64_t isa_va = 0;
+    CHECK(nvmtl_native_async_register_shader(rt, nvmtl_gfx1103_vecadd_set0_u32_isa,
+                                             NVMTL_GFX1103_VECADD_SET0_U32_ISA_DWORDS, &isa_va) == 0);
+    uint32_t a[S2D_N], b[S2D_N], c[S2D_N];
+    s2d_fill_inputs(a, b, c);
+    const nvmtl_native_async_buffer bufs[3] = {
+        { a, S2D_BYTES, S2D_POISON_BASE + 0x1000u, 1, 0, 0, 0, 0 },
+        { b, S2D_BYTES, S2D_POISON_BASE + 0x2000u, 1, 0, 0, 0, 0 },
+        { c, S2D_BYTES, S2D_POISON_BASE + 0x3000u, 0, 1, 0, 0, 0 },
+    };
+    nvmtl_native_async_dispatch ad;
+    s2d_vecadd_dispatch(&ad, isa_va, S2D_N, 0, 1, 2);
+
+    s2d_log log;
+    s2d_log_init(&log);
+    s2d_cb items[NVMTL_NATIVE_ASYNC_DEPTH + 1u];
+    memset(items, 0, sizeof items);
+    for (uint32_t i = 0; i < NVMTL_NATIVE_ASYNC_DEPTH; i++) {
+        items[i].log = &log;
+        items[i].tag = (int)i;
+        nvmtl_native_async_submit_desc desc;
+        memset(&desc, 0, sizeof desc);
+        desc.buffers = bufs;
+        desc.n_buffers = 3;
+        desc.dispatches = &ad;
+        desc.n_dispatches = 1;
+        desc.on_complete = s2d_on_complete;
+        desc.user = &items[i];
+        uint64_t seq = 0;
+        CHECK(nvmtl_native_async_submit(rt, &desc, &seq) == NVMTL_PM4_OK);
+    }
+    CHECK_EQ_U32(nvmtl_native_async_inflight(rt), NVMTL_NATIVE_ASYNC_DEPTH);
+
+    /* The 17th submit must block on the full ring, not fail. */
+    items[NVMTL_NATIVE_ASYNC_DEPTH].log = &log;
+    items[NVMTL_NATIVE_ASYNC_DEPTH].tag = (int)NVMTL_NATIVE_ASYNC_DEPTH;
+    nvmtl_native_async_submit_desc desc17;
+    memset(&desc17, 0, sizeof desc17);
+    desc17.buffers = bufs;
+    desc17.n_buffers = 3;
+    desc17.dispatches = &ad;
+    desc17.n_dispatches = 1;
+    desc17.on_complete = s2d_on_complete;
+    desc17.user = &items[NVMTL_NATIVE_ASYNC_DEPTH];
+    s2d_sub_thread th;
+    memset(&th, 0, sizeof th);
+    th.rt = rt;
+    th.desc = &desc17;
+    pthread_t tid;
+    CHECK(pthread_create(&tid, NULL, s2d_sub_thread_fn, &th) == 0);
+    s2d_sleep_ms(50);
+    CHECK_EQ_U32((uint32_t)__atomic_load_n(&th.done, __ATOMIC_ACQUIRE), 0u);
+    CHECK_EQ_U32(nvmtl_native_async_inflight(rt), NVMTL_NATIVE_ASYNC_DEPTH);
+
+    /* Release retirement; the background thread retires the head, the 17th submit unblocks and completes. */
+    host_mock_release_all(&m);
+    pthread_join(tid, NULL);
+    CHECK(th.status == NVMTL_PM4_OK);
+    CHECK(th.seqno != 0);
+    CHECK(nvmtl_native_async_wait(rt, 5000000000ull) == 0);
+    CHECK_EQ_U32(log.n, NVMTL_NATIVE_ASYNC_DEPTH + 1u);
+    for (int i = 0; i <= (int)NVMTL_NATIVE_ASYNC_DEPTH; i++) {
+        CHECK_EQ_U32((uint32_t)log.order[i], (uint32_t)i);
+        CHECK_EQ_U32(items[i].called, 1u);
+        CHECK(items[i].status == NVMTL_PM4_OK);
+    }
+    nvmtl_native_async_stats st;
+    nvmtl_native_async_stats_get(rt, &st);
+    CHECK(st.backpressure_waits >= 1);
+
+    nvmtl_native_async_close(rt);
+    CHECK_EQ_U32(host_mock_live(&m), 0u);
+    s2d_log_destroy(&log);
+    host_mock_destroy(&m);
+}
+
+/* ---- Stage 2D: cross-CB nvmtl_native_event dependency chain ------------------------------------------------------ */
+
+static void test_async_runtime_event_chain(void)
+{
+    host_mock m;
+    host_mock_init(&m);
+    m.auto_retire = 0;
+    nvmtl_native_async *rt = NULL;
+    CHECK(s2d_open(&m, &rt, 2000000000ull) == 0);
+    if (!rt) { host_mock_destroy(&m); return; }
+
+    uint64_t isa_va = 0;
+    CHECK(nvmtl_native_async_register_shader(rt, nvmtl_gfx1103_vecadd_set0_u32_isa,
+                                             NVMTL_GFX1103_VECADD_SET0_U32_ISA_DWORDS, &isa_va) == 0);
+    uint32_t a[S2D_N], b[S2D_N], c[S2D_N], c2[S2D_N];
+    s2d_fill_inputs(a, b, c);
+    for (uint32_t i = 0; i < S2D_N; i++) c2[i] = 0xDEADBEEFu;
+
+    nvmtl_native_event e1, e2;
+    CHECK(nvmtl_native_event_init(&e1) == 0);
+    CHECK(nvmtl_native_event_init(&e2) == 0);
+
+    s2d_log log;
+    s2d_log_init(&log);
+    s2d_cb cb0, cb1;
+    memset(&cb0, 0, sizeof cb0); cb0.log = &log; cb0.tag = 0;
+    memset(&cb1, 0, sizeof cb1); cb1.log = &log; cb1.tag = 1;
+
+    /* CB1: C = A + B, then signal e1 = 1. */
+    const nvmtl_native_async_buffer bufs1[3] = {
+        { a, S2D_BYTES, S2D_POISON_BASE + 0x1000u, 1, 0, 0, 0, 0 },
+        { b, S2D_BYTES, S2D_POISON_BASE + 0x2000u, 1, 0, 0, 0, 0 },
+        { c, S2D_BYTES, S2D_POISON_BASE + 0x3000u, 0, 1, 0, 0, 0 },
+    };
+    nvmtl_native_async_dispatch ad1;
+    s2d_vecadd_dispatch(&ad1, isa_va, S2D_N, 0, 1, 2);
+    nvmtl_native_async_submit_desc d1;
+    memset(&d1, 0, sizeof d1);
+    d1.buffers = bufs1; d1.n_buffers = 3; d1.dispatches = &ad1; d1.n_dispatches = 1;
+    d1.signal_event = &e1; d1.signal_value = 1;
+    d1.on_complete = s2d_on_complete; d1.user = &cb0;
+    uint64_t seq1 = 0;
+    CHECK(nvmtl_native_async_submit(rt, &d1, &seq1) == NVMTL_PM4_OK);
+    CHECK(seq1 != 0);
+
+    /* CB2: waits on e1 >= 1, computes C2 = C + B, signals e2 = 7. It must be deferred without blocking. */
+    const nvmtl_native_async_buffer bufs2[3] = {
+        { c, S2D_BYTES, S2D_POISON_BASE + 0x4000u, 1, 0, 0, 0, 0 },
+        { b, S2D_BYTES, S2D_POISON_BASE + 0x5000u, 1, 0, 0, 0, 0 },
+        { c2, S2D_BYTES, S2D_POISON_BASE + 0x6000u, 0, 1, 0, 0, 0 },
+    };
+    nvmtl_native_async_dispatch ad2;
+    s2d_vecadd_dispatch(&ad2, isa_va, S2D_N, 0, 1, 2);
+    nvmtl_native_async_submit_desc d2;
+    memset(&d2, 0, sizeof d2);
+    d2.buffers = bufs2; d2.n_buffers = 3; d2.dispatches = &ad2; d2.n_dispatches = 1;
+    d2.wait_event = &e1; d2.wait_value = 1;
+    d2.signal_event = &e2; d2.signal_value = 7;
+    d2.on_complete = s2d_on_complete; d2.user = &cb1;
+    uint64_t seq2 = 12345;
+    CHECK(nvmtl_native_async_submit(rt, &d2, &seq2) == NVMTL_PM4_OK);
+    CHECK_EQ_U32(seq2, 0u);                 /* deferred */
+    CHECK_EQ_U32(nvmtl_native_async_inflight(rt), 2u);
+    CHECK_EQ_U32(m.submit_count, 1u);
+    nvmtl_native_async_stats st0;
+    nvmtl_native_async_stats_get(rt, &st0);
+    CHECK_EQ_U32(st0.deferred, 1u);
+
+    /* Let CB1 retire: its output drains to c, e1 rises, CB2 stages c and runs. */
+    host_mock_release_all(&m);
+    CHECK(nvmtl_native_async_wait(rt, 5000000000ull) == 0);
+    CHECK_EQ_U32(log.n, 2u);
+    CHECK_EQ_U32((uint32_t)log.order[0], 0u);
+    CHECK_EQ_U32((uint32_t)log.order[1], 1u);
+    CHECK(cb0.status == NVMTL_PM4_OK);
+    CHECK(cb1.status == NVMTL_PM4_OK);
+    CHECK_EQ_U32(nvmtl_native_event_value(&e1), 1u);
+    CHECK_EQ_U32(nvmtl_native_event_value(&e2), 7u);
+    uint32_t bad = 0;
+    for (uint32_t i = 0; i < S2D_N; i++) if (c[i] != 0xDEADBEEFu) bad++;
+    CHECK(bad > 0u);                  /* CB1's output drain ran */
+    bad = 0;
+    for (uint32_t i = 0; i < S2D_N; i++) if (c2[i] != 0xDEADBEEFu) bad++;
+    CHECK(bad > 0u);                  /* CB2's output drain ran */
+    nvmtl_native_async_stats sta;
+    nvmtl_native_async_stats_get(rt, &sta);
+    CHECK_EQ_U32(sta.bytes_staged_out, 2u * (uint32_t)S2D_BYTES);
+    CHECK_EQ_U32(m.submit_count, 2u);
+
+    nvmtl_native_event_destroy(&e1);
+    nvmtl_native_event_destroy(&e2);
+    nvmtl_native_async_close(rt);
+    CHECK_EQ_U32(host_mock_live(&m), 0u);
+    s2d_log_destroy(&log);
+    host_mock_destroy(&m);
+}
+
+/* ---- Stage 2D: VMID A poison / foreign address gate (nothing submitted) ------------------------------------------- */
+
+static void test_async_runtime_vmid_refusals(void)
+{
+    host_mock m;
+    host_mock_init(&m);
+    nvmtl_native_async *rt = NULL;
+    CHECK(s2d_open(&m, &rt, 1000000000ull) == 0);
+    if (!rt) { host_mock_destroy(&m); return; }
+
+    uint64_t isa_va = 0;
+    CHECK(nvmtl_native_async_register_shader(rt, nvmtl_gfx1103_vecadd_set0_u32_isa,
+                                             NVMTL_GFX1103_VECADD_SET0_U32_ISA_DWORDS, &isa_va) == 0);
+    uint32_t a[S2D_N], b[S2D_N], c[S2D_N];
+    s2d_fill_inputs(a, b, c);
+
+    /* A caller-owned VMID B BO used as a native-backed buffer, but its address is ALSO registered as VMID A
+     * poison (the worst case: inside the arena and poisoned). The gate must refuse it and submit nothing. */
+    uint32_t nh = 0;
+    uint64_t nva = 0, nsize = 0;
+    CHECK(host_mock_alloc_window(&m, S2D_BYTES, 4096u, 0, 0, &nh, &nva, &nsize) == 1);
+    void *nmem = host_mock_cpu_map_cb(&m, nh);
+    CHECK(nmem != NULL);
+    if (nmem) memset(nmem, 0, S2D_BYTES);
+
+    const nvmtl_native_async_buffer bufs[3] = {
+        { nmem, S2D_BYTES, nva, 0, 0, 1, nva, nh },      /* native-backed AND poisoned by its own vmid_a */
+        { b, S2D_BYTES, S2D_POISON_BASE + 0x2000u, 1, 0, 0, 0, 0 },
+        { c, S2D_BYTES, S2D_POISON_BASE + 0x3000u, 0, 1, 0, 0, 0 },
+    };
+    nvmtl_native_async_dispatch ad;
+    s2d_vecadd_dispatch(&ad, isa_va, S2D_N, 0, 1, 2);
+    s2d_log log;
+    s2d_log_init(&log);
+    s2d_cb cb;
+    memset(&cb, 0, sizeof cb); cb.log = &log; cb.tag = 0;
+    nvmtl_native_async_submit_desc desc;
+    memset(&desc, 0, sizeof desc);
+    desc.buffers = bufs; desc.n_buffers = 3; desc.dispatches = &ad; desc.n_dispatches = 1;
+    desc.on_complete = s2d_on_complete; desc.user = &cb;
+    uint64_t seq = 99;
+    CHECK(nvmtl_native_async_submit(rt, &desc, &seq) != NVMTL_PM4_OK);
+    CHECK_EQ_U32(seq, 0u);
+    CHECK_EQ_U32(m.submit_count, 0u);
+    CHECK_EQ_U32(cb.called, 0u);
+    CHECK_EQ_U32(nvmtl_native_async_inflight(rt), 0u);
+    nvmtl_native_async_stats st;
+    nvmtl_native_async_stats_get(rt, &st);
+    CHECK(st.vmid_refusals >= 1);
+
+    /* A native-backed buffer outside both reported windows is refused at acquire, before the gate. */
+    const nvmtl_native_async_buffer foreign[3] = {
+        { nmem, S2D_BYTES, 0, 0, 0, 1, 0x0000001234560000ull, nh },
+        { b, S2D_BYTES, S2D_POISON_BASE + 0x2000u, 1, 0, 0, 0, 0 },
+        { c, S2D_BYTES, S2D_POISON_BASE + 0x3000u, 0, 1, 0, 0, 0 },
+    };
+    desc.buffers = foreign;
+    CHECK(nvmtl_native_async_submit(rt, &desc, NULL) != NVMTL_PM4_OK);
+    CHECK_EQ_U32(m.submit_count, 0u);
+    CHECK_EQ_U32(cb.called, 0u);
+    CHECK_EQ_U32(nvmtl_native_async_inflight(rt), 0u);
+
+    /* The staged path still works afterwards (the refusal left no stale arena/binding state). */
+    const nvmtl_native_async_buffer good[3] = {
+        { a, S2D_BYTES, S2D_POISON_BASE + 0x1000u, 1, 0, 0, 0, 0 },
+        { b, S2D_BYTES, S2D_POISON_BASE + 0x2000u, 1, 0, 0, 0, 0 },
+        { c, S2D_BYTES, S2D_POISON_BASE + 0x3000u, 0, 1, 0, 0, 0 },
+    };
+    desc.buffers = good;
+    CHECK(nvmtl_native_async_submit(rt, &desc, &seq) == NVMTL_PM4_OK);
+    CHECK(nvmtl_native_async_wait(rt, 2000000000ull) == 0);
+    CHECK_EQ_U32(cb.called, 1u);
+    CHECK(cb.status == NVMTL_PM4_OK);
+    uint32_t bad = 0;
+    /* The host-backed mock does not execute shaders; it DOES stage inputs and drain outputs. The output host
+     * buffer started as 0xDEADBEEF, so seeing bytes replaced with the staging BO's contents proves the drain
+     * ran before completion (and before the slot/BO was recycled). */
+    for (uint32_t i = 0; i < S2D_N; i++) if (c[i] != 0xDEADBEEFu) bad++;
+    CHECK(bad > 0u);
+
+    nvmtl_native_async_close(rt);
+    CHECK_EQ_U32(host_mock_bo_free_cb(&m, nh), 1u);
+    CHECK_EQ_U32(host_mock_live(&m), 0u);
+    s2d_log_destroy(&log);
+    host_mock_destroy(&m);
+}
+
+/* ---- Stage 2D: transport failure, wait failure and timeout propagation ------------------------------------------- */
+
+static void test_async_runtime_transport_failures(void)
+{
+    host_mock m;
+    host_mock_init(&m);
+    nvmtl_native_async *rt = NULL;
+    CHECK(s2d_open(&m, &rt, 30000000ull) == 0);   /* 30 ms retirement timeout */
+    if (!rt) { host_mock_destroy(&m); return; }
+
+    uint64_t isa_va = 0;
+    CHECK(nvmtl_native_async_register_shader(rt, nvmtl_gfx1103_vecadd_set0_u32_isa,
+                                             NVMTL_GFX1103_VECADD_SET0_U32_ISA_DWORDS, &isa_va) == 0);
+    uint32_t a[S2D_N], b[S2D_N], c[S2D_N];
+    s2d_fill_inputs(a, b, c);
+    const nvmtl_native_async_buffer bufs[3] = {
+        { a, S2D_BYTES, S2D_POISON_BASE + 0x1000u, 1, 0, 0, 0, 0 },
+        { b, S2D_BYTES, S2D_POISON_BASE + 0x2000u, 1, 0, 0, 0, 0 },
+        { c, S2D_BYTES, S2D_POISON_BASE + 0x3000u, 0, 1, 0, 0, 0 },
+    };
+    nvmtl_native_async_dispatch ad;
+    s2d_vecadd_dispatch(&ad, isa_va, S2D_N, 0, 1, 2);
+    s2d_log log;
+    s2d_log_init(&log);
+    s2d_cb cb;
+    memset(&cb, 0, sizeof cb); cb.log = &log; cb.tag = 0;
+    nvmtl_native_async_submit_desc desc;
+    memset(&desc, 0, sizeof desc);
+    desc.buffers = bufs; desc.n_buffers = 3; desc.dispatches = &ad; desc.n_dispatches = 1;
+    desc.on_complete = s2d_on_complete; desc.user = &cb;
+
+    /* 1. submit_ib refuses: the slot completes with NVMTL_PM4_ERR_TRANSPORT. */
+    m.fail_submit = 1;
+    uint64_t seq = 0;
+    CHECK(nvmtl_native_async_submit(rt, &desc, &seq) == NVMTL_PM4_OK);
+    CHECK(nvmtl_native_async_wait(rt, 2000000000ull) == 0);
+    CHECK_EQ_U32(cb.called, 1u);
+    CHECK(cb.status == NVMTL_PM4_ERR_TRANSPORT);
+    m.fail_submit = 0;
+
+    /* 2. wait_seq refuses: the in-flight submission completes with NVMTL_PM4_ERR_TRANSPORT. */
+    cb.called = 0; cb.status = NVMTL_PM4_OK;
+    m.fail_wait = 1;
+    CHECK(nvmtl_native_async_submit(rt, &desc, &seq) == NVMTL_PM4_OK);
+    CHECK(nvmtl_native_async_wait(rt, 2000000000ull) == 0);
+    CHECK_EQ_U32(cb.called, 1u);
+    CHECK(cb.status == NVMTL_PM4_ERR_TRANSPORT);
+    m.fail_wait = 0;
+
+    /* 3. the fence never retires: the runtime's 30 ms timeout turns it into NVMTL_PM4_ERR_TRANSPORT. */
+    cb.called = 0; cb.status = NVMTL_PM4_OK;
+    m.auto_retire = 0;
+    CHECK(nvmtl_native_async_submit(rt, &desc, &seq) == NVMTL_PM4_OK);
+    CHECK(nvmtl_native_async_wait(rt, 2000000000ull) == 0);
+    CHECK_EQ_U32(cb.called, 1u);
+    CHECK(cb.status == NVMTL_PM4_ERR_TRANSPORT);
+    m.auto_retire = 1;
+
+    nvmtl_native_async_stats st;
+    nvmtl_native_async_stats_get(rt, &st);
+    CHECK_EQ_U32(st.failed, 3u);
+    CHECK_EQ_U32(st.completed, 0u);
+
+    nvmtl_native_async_close(rt);
+    CHECK_EQ_U32(host_mock_live(&m), 0u);
+    s2d_log_destroy(&log);
+    host_mock_destroy(&m);
+}
+
+/* ---- Stage 2D: validation refusals, shader registration, and clean close with a deferred slot ------------------- */
+
+static void test_async_runtime_validation_and_close(void)
+{
+    host_mock m;
+    host_mock_init(&m);
+    nvmtl_native_async *rt = NULL;
+    CHECK(s2d_open(&m, &rt, 1000000000ull) == 0);
+    if (!rt) { host_mock_destroy(&m); return; }
+
+    /* Bad shader ISA: missing s_endpgm refused; NULL args refused. */
+    uint64_t bad_va = 0;
+    static uint32_t bad_isa[4] = { 0x11111111u, 0x22222222u, 0x33333333u, 0x44444444u };
+    CHECK(nvmtl_native_async_register_shader(rt, bad_isa, 4, &bad_va) == -1);
+    CHECK_EQ_U32(bad_va, 0u);
+    CHECK(nvmtl_native_async_register_shader(NULL, bad_isa, 4, &bad_va) == -1);
+    CHECK(nvmtl_native_async_register_shader(rt, NULL, 4, &bad_va) == -1);
+
+    uint64_t isa_va = 0;
+    CHECK(nvmtl_native_async_register_shader(rt, nvmtl_gfx1103_vecadd_set0_u32_isa,
+                                             NVMTL_GFX1103_VECADD_SET0_U32_ISA_DWORDS, &isa_va) == 0);
+    uint32_t a[S2D_N], b[S2D_N], c[S2D_N];
+    s2d_fill_inputs(a, b, c);
+    const nvmtl_native_async_buffer bufs[3] = {
+        { a, S2D_BYTES, S2D_POISON_BASE + 0x1000u, 1, 0, 0, 0, 0 },
+        { b, S2D_BYTES, S2D_POISON_BASE + 0x2000u, 1, 0, 0, 0, 0 },
+        { c, S2D_BYTES, S2D_POISON_BASE + 0x3000u, 0, 1, 0, 0, 0 },
+    };
+    nvmtl_native_async_dispatch ad;
+    s2d_vecadd_dispatch(&ad, isa_va, S2D_N, 0, 1, 2);
+    s2d_log log;
+    s2d_log_init(&log);
+    s2d_cb cb;
+    memset(&cb, 0, sizeof cb); cb.log = &log; cb.tag = 0;
+    nvmtl_native_async_submit_desc desc;
+    memset(&desc, 0, sizeof desc);
+    desc.buffers = bufs; desc.n_buffers = 3; desc.dispatches = &ad; desc.n_dispatches = 1;
+    desc.on_complete = s2d_on_complete; desc.user = &cb;
+
+    CHECK(nvmtl_native_async_submit(NULL, &desc, NULL) == NVMTL_PM4_ERR_ARG);
+    CHECK(nvmtl_native_async_submit(rt, NULL, NULL) == NVMTL_PM4_ERR_ARG);
+    desc.n_dispatches = 0;
+    CHECK(nvmtl_native_async_submit(rt, &desc, NULL) == NVMTL_PM4_ERR_ARG);
+    desc.n_dispatches = 1;
+
+    /* Wave64 is refused by the pre-validator before any BO is acquired or anything is submitted. */
+    nvmtl_native_async_dispatch w64 = ad;
+    w64.d.wave_size = 64;
+    desc.dispatches = &w64;
+    CHECK(nvmtl_native_async_submit(rt, &desc, NULL) == NVMTL_PM4_ERR_WAVE_SIZE);
+    CHECK_EQ_U32(m.submit_count, 0u);
+    CHECK_EQ_U32(nvmtl_native_async_inflight(rt), 0u);
+    CHECK_EQ_U32(cb.called, 0u);
+
+    /* A binding index outside the buffer array is refused. */
+    nvmtl_native_async_dispatch badbind = ad;
+    badbind.set0_buffer_index[1] = 9;
+    desc.dispatches = &badbind;
+    CHECK(nvmtl_native_async_submit(rt, &desc, NULL) == NVMTL_PM4_ERR_STATE);
+    CHECK_EQ_U32(m.submit_count, 0u);
+
+    /* A user buffer with no host pointer for a staged copy is refused by the pre-validator. */
+    nvmtl_native_async_buffer badbufs[3] = {
+        { NULL, S2D_BYTES, 0, 1, 0, 0, 0, 0 },
+        { b, S2D_BYTES, 0, 1, 0, 0, 0, 0 },
+        { c, S2D_BYTES, 0, 0, 1, 0, 0, 0 },
+    };
+    desc.dispatches = &ad;
+    desc.buffers = badbufs;
+    CHECK(nvmtl_native_async_submit(rt, &desc, NULL) == NVMTL_PM4_ERR_ARG);
+    desc.buffers = bufs;
+
+    /* Close with a deferred slot whose wait_event never signals: close completes it with an error, frees every BO
+     * and does not hang. */
+    nvmtl_native_event never;
+    CHECK(nvmtl_native_event_init(&never) == 0);
+    desc.wait_event = &never;
+    desc.wait_value = 1;
+    uint64_t seq = 77;
+    CHECK(nvmtl_native_async_submit(rt, &desc, &seq) == NVMTL_PM4_OK);
+    CHECK_EQ_U32(seq, 0u);
+    CHECK_EQ_U32(nvmtl_native_async_inflight(rt), 1u);
+    nvmtl_native_async_close(rt);
+    CHECK_EQ_U32(cb.called, 1u);
+    CHECK(cb.status == NVMTL_PM4_ERR_STATE);
+    CHECK_EQ_U32(host_mock_live(&m), 0u);
+    nvmtl_native_event_destroy(&never);
+    nvmtl_native_async_close(NULL);   /* no-op on NULL */
+    s2d_log_destroy(&log);
+    host_mock_destroy(&m);
+
+    /* Bad open arguments fail closed. */
+    nvmtl_native_async *badrt = NULL;
+    CHECK(nvmtl_native_async_open(&badrt, (nvmtl_pm4_transport){0},
+                                  (nvmtl_native_async_maps){0}, 0, 0, 0, 0, 0) == -1);
+    CHECK(badrt == NULL);
+    host_mock m2;
+    host_mock_init(&m2);
+    nvmtl_pm4_transport t2;
+    host_mock_transport(&m2, &t2);
+    const nvmtl_native_async_maps noman = { host_mock_alloc_window, NULL, &m2 };
+    CHECK(nvmtl_native_async_open(&badrt, t2, noman, HOST_MOCK_LOW_BASE, HOST_MOCK_LOW_LAST,
+                                  HOST_MOCK_HIGH_BASE, HOST_MOCK_HIGH_LAST, 0) == -1);
+    host_mock_destroy(&m2);
+}
+
+/* ---- Stage 2D: ABI classification of the three real Set-0 kernels + offline encoding + CP walk -------------------- */
+
+static int s2d_find_user_data(const uint32_t *ib, uint32_t n, uint32_t out[NVMTL_PM4_MAX_USER_DATA],
+                              uint32_t *out_n)
+{
+    memset(out, 0, NVMTL_PM4_MAX_USER_DATA * sizeof(uint32_t));
+    *out_n = 0;
+    uint32_t i = 0;
+    while (i < n) {
+        const uint32_t h = ib[i];
+        const uint32_t type = (h >> 30) & 3u;
+        if (type != 3u) break;
+        const uint32_t op = (h >> 8) & 0xffu;
+        const uint32_t cnt = (h >> 16) & 0x3fffu;
+        if (op == NVMTL_PKT3_OP_NOP && cnt == 0x3fffu) break;
+        if (op == NVMTL_PKT3_OP_SET_SH_REG && cnt == 1u && i + 2u < n) {
+            const uint32_t reg = ib[i + 1u];
+            if (reg >= NVMTL_SH_COMPUTE_USER_DATA_0 &&
+                reg < NVMTL_SH_COMPUTE_USER_DATA_0 + NVMTL_PM4_MAX_USER_DATA) {
+                const uint32_t k = reg - NVMTL_SH_COMPUTE_USER_DATA_0;
+                out[k] = ib[i + 2u];
+                if (k + 1u > *out_n) *out_n = k + 1u;
+            }
+        }
+        i += 1u + cnt + 1u;
+    }
+    return *out_n > 0;
+}
+
+static int s2d_check_kernel(const char *name, const uint32_t *spv, size_t spv_bytes,
+                            const uint32_t *isa, uint32_t isa_dwords,
+                            uint32_t rsrc1, uint32_t rsrc2, uint32_t rsrc3,
+                            uint32_t user_sgpr, uint32_t lds_bytes,
+                            uint32_t expect_bindings, uint32_t expect_mask, uint32_t expect_used,
+                            uint32_t tg0, uint32_t tg1, uint32_t grid0, uint32_t grid1, uint32_t grid2)
+{
+    (void)name;
+    nvmtl_native_shader_facts f;
+    CHECK(nvmtl_native_facts_from_spirv(spv, spv_bytes, &f) == 1);
+    CHECK(f.has_push_constant);
+    CHECK_EQ_U32(f.pc_bda_members, 0u);
+    CHECK_EQ_U32(f.pc_scalar_members, 12u);
+    CHECK_EQ_U32(f.pc_other_members, 0u);
+    CHECK_EQ_U32(f.set0_storage_buffers, expect_bindings);
+    CHECK_EQ_U32(f.set0_images, 0u);
+    CHECK_EQ_U32(f.set0_samplers, 0u);
+    CHECK_EQ_U32(f.set2_bindings, 0u);
+    CHECK_EQ_U32(f.other_sets, 0u);
+    CHECK(!f.uses_address_table);
+    CHECK_EQ_U32(f.pc_scalar_mask, expect_mask);
+    CHECK_EQ_U32(f.pc_scalar_used, expect_used);
+    CHECK(nvmtl_native_abi_classify(&f) == NVMTL_NATIVE_ABI_SET0_STORAGE);
+
+    /* Compiler-derived fields. */
+    f.wave32 = 1;
+    f.user_sgpr = user_sgpr;
+    f.lds_bytes = lds_bytes;
+    f.isa_256_aligned = 1;
+    f.set0_ptr_sgprs = 1u;
+    f.set0_user_sgpr = 0u;
+    CHECK_EQ_U32(f.set0_ptr_sgprs + f.pc_scalar_used, user_sgpr);
+    CHECK(nvmtl_native_abi_eligible(&f) == NVMTL_NATIVE_OK);
+
+    /* Wave64 refusal. */
+    nvmtl_native_shader_facts w64 = f;
+    w64.wave32 = 0;
+    CHECK(nvmtl_native_abi_eligible(&w64) == NVMTL_NATIVE_FALLBACK_WAVE_SIZE);
+    /* Textures / samplers / binding-640 / set-2 / uniform buffers are refused by name. */
+    nvmtl_native_shader_facts tex = f;
+    tex.set0_images = 1;
+    CHECK(nvmtl_native_abi_classify(&tex) == NVMTL_NATIVE_ABI_DESCRIPTOR_BUFFERS);
+    CHECK(nvmtl_native_abi_eligible(&tex) == NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING);
+    nvmtl_native_shader_facts samp = f;
+    samp.set0_samplers = 1;
+    CHECK(nvmtl_native_abi_classify(&samp) == NVMTL_NATIVE_ABI_DESCRIPTOR_BUFFERS);
+    CHECK(nvmtl_native_abi_eligible(&samp) == NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING);
+    nvmtl_native_shader_facts table = f;
+    table.uses_address_table = 1;
+    CHECK(nvmtl_native_abi_classify(&table) == NVMTL_NATIVE_ABI_ADDRESS_TABLE);
+    CHECK(nvmtl_native_abi_eligible(&table) == NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING);
+    nvmtl_native_shader_facts heap = f;
+    heap.set2_bindings = 1;
+    CHECK(nvmtl_native_abi_classify(&heap) == NVMTL_NATIVE_ABI_BINDLESS_HEAP);
+    CHECK(nvmtl_native_abi_eligible(&heap) == NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING);
+    nvmtl_native_shader_facts ubuf = f;
+    ubuf.set0_uniform_buffers = 1;
+    CHECK(nvmtl_native_abi_classify(&ubuf) == NVMTL_NATIVE_ABI_DESCRIPTOR_BUFFERS);
+    CHECK(nvmtl_native_abi_eligible(&ubuf) == NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING);
+    nvmtl_native_shader_facts wrong_sgpr = f;
+    wrong_sgpr.user_sgpr = user_sgpr + 1u;
+    CHECK(nvmtl_native_abi_eligible(&wrong_sgpr) == NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING);
+    nvmtl_native_shader_facts no_ptr = f;
+    no_ptr.set0_ptr_sgprs = 0;
+    CHECK(nvmtl_native_abi_eligible(&no_ptr) == NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING);
+    nvmtl_native_shader_facts bad_set = f;
+    bad_set.set0_user_sgpr = 1;
+    CHECK(nvmtl_native_abi_eligible(&bad_set) == NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING);
+    nvmtl_native_shader_facts lds = f;
+    lds.lds_bytes = NVMTL_NATIVE_LDS_MAX + 1u;
+    CHECK(nvmtl_native_abi_eligible(&lds) == NVMTL_NATIVE_FALLBACK_LDS_LIMIT);
+    nvmtl_native_shader_facts unaligned = f;
+    unaligned.isa_256_aligned = 0;
+    CHECK(nvmtl_native_abi_eligible(&unaligned) == NVMTL_NATIVE_FALLBACK_ISA_UNALIGNED);
+
+    /* Pack the used push-constant members out of metal2vulkan's 12-word grid block. */
+    const uint32_t block[12] = { 10, 11, 12, 20, 21, 22, 30, 31, 32, 40, 41, 42 };
+    uint32_t packed[16];
+    memset(packed, 0, sizeof packed);
+    CHECK_EQ_U32(nvmtl_native_abi_pack_scalars(&f, block, 12, packed, 16), expect_used);
+    if (expect_used == 1u) CHECK_EQ_U32(packed[0], 20u);
+    if (expect_used == 2u) {
+        CHECK_EQ_U32(packed[0], 20u);
+        CHECK_EQ_U32(packed[1], 21u);
+    }
+
+    /* Offline Set-0 encode + table write + mandatory CP packet walk + user-data check. */
+    const uint64_t table_va = 0xFFFF800000010000ull;
+    nvmtl_pm4_set0_dispatch sd;
+    memset(&sd, 0, sizeof sd);
+    sd.d.isa = isa;
+    sd.d.isa_dwords = isa_dwords;
+    sd.d.isa_gpu_va = 0x0000000100000000ull;
+    sd.d.rsrc1 = rsrc1;
+    sd.d.rsrc2 = rsrc2;
+    sd.d.rsrc3 = rsrc3;
+    sd.d.resource_limits = 0;
+    sd.d.wave_size = 32;
+    sd.d.tg_size[0] = tg0; sd.d.tg_size[1] = tg1; sd.d.tg_size[2] = 1;
+    sd.d.grid[0] = grid0; sd.d.grid[1] = grid1; sd.d.grid[2] = grid2;
+    sd.table.table_va = table_va;
+    sd.table.ptr_sgprs = 1;
+    sd.table.n_bindings = expect_bindings;
+    sd.table.n_scalars = expect_used;
+    for (uint32_t k = 0; k < expect_used; k++) sd.table.scalars[k] = packed[k];
+    for (uint32_t k = 0; k < expect_bindings; k++) {
+        sd.table.binding[k].gpu_va = 0x0000000100020000ull + (uint64_t)k * 0x10000ull;
+        sd.table.binding[k].size_bytes = 4096u;
+        sd.table.binding[k].stride_bytes = 4u;
+    }
+    CHECK(nvmtl_pm4_set0_validate(&sd) == NVMTL_PM4_OK);
+    uint8_t table_bytes[512];
+    memset(table_bytes, 0xA5, sizeof table_bytes);
+    CHECK(nvmtl_pm4_write_set0_table(&sd.table, table_bytes, sizeof table_bytes) == NVMTL_PM4_OK);
+    const uint32_t *tw = (const uint32_t *)table_bytes;
+    for (uint32_t k = 0; k < expect_bindings; k++) CHECK_EQ_U32(tw[k * 4u + 3u], NVMTL_GFX11_WORD3_UINT_BUF);
+
+    static uint32_t ib[1024];
+    nvmtl_pm4_cmd cmd;
+    CHECK(nvmtl_pm4_begin(&cmd, ib, sizeof ib / sizeof ib[0]) == NVMTL_PM4_OK);
+    CHECK(nvmtl_pm4_emit_compute_dispatch_set0(&cmd, &sd) == NVMTL_PM4_OK);
+    CHECK_EQ_U32(cmd.count_dwords, nvmtl_pm4_set0_dwords(&sd));
+    size_t bad_at = 0;
+    CHECK(nvmtl_pm4_validate_ib(ib, cmd.count_dwords, &bad_at) == NVMTL_PM4_OK);
+    for (uint32_t k = 0; k < nvmtl_pm4_stage1c_preamble_dwords; k++)
+        CHECK_EQ_U32(ib[k], nvmtl_pm4_stage1c_preamble[k]);
+    /* The initiator carries CS_W32_EN. */
+    int found_dispatch = 0;
+    for (uint32_t i = 0; i + 5u < cmd.count_dwords; i++) {
+        if (((ib[i] >> 8) & 0xffu) == NVMTL_PKT3_OP_DISPATCH_DIRECT) {
+            found_dispatch = 1;
+            CHECK(ib[i + 4u] & NVMTL_INIT_CS_W32_EN);
+            CHECK_EQ_U32(ib[i + 1u], grid0);
+            CHECK_EQ_U32(ib[i + 2u], grid1);
+            CHECK_EQ_U32(ib[i + 3u], grid2);
+            break;
+        }
+    }
+    CHECK(found_dispatch);
+    uint32_t ud[NVMTL_PM4_MAX_USER_DATA];
+    uint32_t ud_n = 0;
+    CHECK(s2d_find_user_data(ib, cmd.count_dwords, ud, &ud_n));
+    CHECK_EQ_U32(ud_n, 1u + expect_used);
+    CHECK_EQ_U32(ud[0], (uint32_t)(table_va & 0xFFFFFFFFu));
+    for (uint32_t k = 0; k < expect_used; k++) CHECK_EQ_U32(ud[1u + k], packed[k]);
+    return 1;
+}
+
+static void test_set0_storage_kernels(void)
+{
+    s2d_check_kernel("matmul_f32", nvmtl_gfx1103_matmul_f32_spv, sizeof nvmtl_gfx1103_matmul_f32_spv,
+                     nvmtl_gfx1103_matmul_f32_isa, NVMTL_GFX1103_MATMUL_F32_ISA_DWORDS,
+                     NVMTL_GFX1103_MATMUL_F32_RSRC1, NVMTL_GFX1103_MATMUL_F32_RSRC2,
+                     NVMTL_GFX1103_MATMUL_F32_RSRC3, NVMTL_GFX1103_MATMUL_F32_USER_SGPR,
+                     NVMTL_GFX1103_MATMUL_F32_LDS_BYTES, 3u, 0x18u, 2u, 16u, 16u, 8u, 8u, 1u);
+    s2d_check_kernel("conv2d_f32", nvmtl_gfx1103_conv2d_f32_spv, sizeof nvmtl_gfx1103_conv2d_f32_spv,
+                     nvmtl_gfx1103_conv2d_f32_isa, NVMTL_GFX1103_CONV2D_F32_ISA_DWORDS,
+                     NVMTL_GFX1103_CONV2D_F32_RSRC1, NVMTL_GFX1103_CONV2D_F32_RSRC2,
+                     NVMTL_GFX1103_CONV2D_F32_RSRC3, NVMTL_GFX1103_CONV2D_F32_USER_SGPR,
+                     NVMTL_GFX1103_CONV2D_F32_LDS_BYTES, 4u, 0x18u, 2u, 8u, 8u, 4u, 4u, 16u);
+    s2d_check_kernel("reduce_f32", nvmtl_gfx1103_reduce_f32_spv, sizeof nvmtl_gfx1103_reduce_f32_spv,
+                     nvmtl_gfx1103_reduce_f32_isa, NVMTL_GFX1103_REDUCE_F32_ISA_DWORDS,
+                     NVMTL_GFX1103_REDUCE_F32_RSRC1, NVMTL_GFX1103_REDUCE_F32_RSRC2,
+                     NVMTL_GFX1103_REDUCE_F32_RSRC3, NVMTL_GFX1103_REDUCE_F32_USER_SGPR,
+                     NVMTL_GFX1103_REDUCE_F32_LDS_BYTES, 3u, 0x08u, 1u, 64u, 1u, 256u, 1u, 1u);
+    /* The Stage 2C kernel has a 1-word push-constant block, so it is not the metal2vulkan 12-word grid shape: the
+     * classifier must not call it SET0_STORAGE (it stays the Stage 1C/BDA or descriptor shape by its facts). */
+    nvmtl_native_shader_facts f;
+    CHECK(nvmtl_native_facts_from_spirv(nvmtl_gfx1103_vecadd_spv, sizeof nvmtl_gfx1103_vecadd_spv, &f) == 1);
+    CHECK(nvmtl_native_abi_classify(&f) == NVMTL_NATIVE_ABI_PUSH_CONSTANT_BDA);
+}
+
+static void test_set0_storage_kernels_async_dispatch_offline(void)
+{
+    /* Encode all three real kernels through the async runtime against the host-backed mock and verify the IB that
+     * reaches submit_ib walks as a clean CP packet stream. Also proves the runtime handles 4 Set-0 bindings and
+     * multi-word push constants. */
+    host_mock m;
+    host_mock_init(&m);
+    nvmtl_native_async *rt = NULL;
+    CHECK(s2d_open(&m, &rt, 1000000000ull) == 0);
+    if (!rt) { host_mock_destroy(&m); return; }
+
+    uint64_t isa_va = 0;
+    CHECK(nvmtl_native_async_register_shader(rt, nvmtl_gfx1103_matmul_f32_isa,
+                                             NVMTL_GFX1103_MATMUL_F32_ISA_DWORDS, &isa_va) == 0);
+
+    static uint32_t A[128 * 128], B[128 * 128], C[128 * 128];
+    for (uint32_t i = 0; i < 128u * 128u; i++) { A[i] = i; B[i] = i; C[i] = 0; }
+    const size_t bytes = sizeof A;
+    const nvmtl_native_async_buffer bufs[3] = {
+        { A, bytes, S2D_POISON_BASE + 0x7000u, 1, 0, 0, 0, 0 },
+        { B, bytes, S2D_POISON_BASE + 0x8000u, 1, 0, 0, 0, 0 },
+        { C, bytes, S2D_POISON_BASE + 0x9000u, 0, 1, 0, 0, 0 },
+    };
+    nvmtl_native_async_dispatch ad;
+    memset(&ad, 0, sizeof ad);
+    ad.d.isa = nvmtl_gfx1103_matmul_f32_isa;
+    ad.d.isa_dwords = NVMTL_GFX1103_MATMUL_F32_ISA_DWORDS;
+    ad.d.isa_gpu_va = isa_va;
+    ad.d.rsrc1 = NVMTL_GFX1103_MATMUL_F32_RSRC1;
+    ad.d.rsrc2 = NVMTL_GFX1103_MATMUL_F32_RSRC2;
+    ad.d.rsrc3 = NVMTL_GFX1103_MATMUL_F32_RSRC3;
+    ad.d.wave_size = 32;
+    ad.d.tg_size[0] = 16; ad.d.tg_size[1] = 16; ad.d.tg_size[2] = 1;
+    ad.d.grid[0] = 8; ad.d.grid[1] = 8; ad.d.grid[2] = 1;
+    ad.set0_ptr_sgprs = 1;
+    ad.n_set0_bindings = 3;
+    ad.set0_buffer_index[0] = 0; ad.set0_buffer_index[1] = 1; ad.set0_buffer_index[2] = 2;
+    ad.n_scalars = 2;
+    ad.scalars[0] = 0u;
+    ad.scalars[1] = 0u;
+    nvmtl_native_async_submit_desc desc;
+    memset(&desc, 0, sizeof desc);
+    desc.buffers = bufs; desc.n_buffers = 3; desc.dispatches = &ad; desc.n_dispatches = 1;
+    uint64_t seq = 0;
+    CHECK(nvmtl_native_async_submit(rt, &desc, &seq) == NVMTL_PM4_OK);
+    CHECK(seq != 0);
+    CHECK(nvmtl_native_async_wait(rt, 5000000000ull) == 0);
+    CHECK_EQ_U32(m.submit_count, 1u);
+    nvmtl_native_async_close(rt);
+    CHECK_EQ_U32(host_mock_live(&m), 0u);
+    host_mock_destroy(&m);
+}
+
+
 int main(void)
 {
     test_selection_default_is_radv();
@@ -3581,6 +4765,18 @@ int main(void)
     test_bo_pool_reuse_and_teardown();
     test_bo_pool_eviction_and_bounds();
     test_zerocopy_binding();
+
+    /* Stage 2D: the async multi-CB runtime, its events, the Set-0 classifier and the three MPS-shaped kernels. */
+    test_native_event_primitives();
+    test_async_runtime_basic_mock();
+    test_async_runtime_ring_wrap_fifo();
+    test_async_runtime_backpressure();
+    test_async_runtime_event_chain();
+    test_async_runtime_vmid_refusals();
+    test_async_runtime_transport_failures();
+    test_async_runtime_validation_and_close();
+    test_set0_storage_kernels();
+    test_set0_storage_kernels_async_dispatch_offline();
 
     if (g_failures) {
         fprintf(stderr, "\n%d of %d checks FAILED\n", g_failures, g_checks);

@@ -1,0 +1,52 @@
+/*
+ * matmul_f32 - Stage 2D Wave32 Set-0 storage-buffer kernel (gfx1103).
+ *
+ * C = A * B for 128x128 fp32 matrices. 16x16 workgroup (two Wave32 waves), 8x8 workgroups, LDS tiling with
+ * barrier() between the load and compute phases.
+ *
+ * ABI: DescriptorSet 0 storage buffers at bindings 0=A, 1=B, 2=C, plus metal2vulkan's 48-byte
+ * `metal2vulkan_dispatch_region` push-constant block (12 uint32 grid words). The kernel reads thread_base.x/y
+ * (members 3 and 4) exactly as a translated Metal `[[thread_position_in_grid]]` kernel does, so RADV packs two
+ * push-constant words after the Set-0 pointer and USER_SGPR is 1 + 2 = 3.
+ *
+ * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+ */
+#version 450
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer BufA { float a[]; };
+layout(set = 0, binding = 1, std430) readonly buffer BufB { float b[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer BufC { float c[]; };
+
+/* metal2vulkan's 48-byte dispatch region: twelve flat uint32 members. */
+layout(push_constant) uniform PC {
+    uint threads0; uint threads1; uint threads2;
+    uint thread_base0; uint thread_base1; uint thread_base2;
+    uint group_base0; uint group_base1; uint group_base2;
+    uint groups0; uint groups1; uint groups2;
+} pc;
+
+const uint N = 128u;
+const uint T = 16u;
+shared float As[T][T];
+shared float Bs[T][T];
+
+void main()
+{
+    uint lx = gl_LocalInvocationID.x;
+    uint ly = gl_LocalInvocationID.y;
+    uint gx = gl_GlobalInvocationID.x + pc.thread_base0;
+    uint gy = gl_GlobalInvocationID.y + pc.thread_base1;
+    uint row = gl_WorkGroupID.y * T;
+    uint col = gl_WorkGroupID.x * T;
+    float acc = 0.0;
+    for (uint k0 = 0u; k0 < N; k0 += T) {
+        As[ly][lx] = a[(row + ly) * N + (k0 + lx)];
+        Bs[ly][lx] = b[(k0 + ly) * N + (col + lx)];
+        barrier();
+        for (uint k = 0u; k < T; k++)
+            acc += As[ly][k] * Bs[k][lx];
+        barrier();
+    }
+    c[gy * N + gx] = acc;
+}

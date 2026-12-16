@@ -19,11 +19,15 @@ INPUTS = {
     # nvmtl_vk_cmd_dispatch in nvmtl_vk.c, and four native-ABI fields on nvk_pipeline in
     # nvmtl_vk.h. Every DCN anchor below is still present exactly once and was re-verified; only
     # NVMTLDevice.m, nvmtl_vk.c and nvmtl_vk.h moved.
-    "NVMTLDevice.m": "d4790baa3dd2cc757fc88d96ba4302a2cca85e834a935a29759bf168ed9cf35c",
-    "NVMTLObjects.m": "a2ca1689243d27408a06b946ae12afb0053fc83d5a64b70c99a20537e98bc614",
-    "NVMTLEventSync.m": "631fc56ec5fd2e82d7c5864a631d0f351258adf26b41457ec7361728a8dad761",
-    "nvmtl_vk.c": "8bd339d46750a952c9a10fd87106a790279079e43c162ee72ab78796af6baf73",
-    "nvmtl_vk.h": "d6bc81977b031cdd9909da43bd7b92f7222ec1a905ed4cde1db2b0a9550dc31d",
+    # Stage 2D (async multi-CB runtime + pure-C transport + opt-in driver commit): includes and the
+    # native-commit hooks in NVMTLDevice.m / NVMTLObjects.m / NVMTLEventSync.m and the runtime wiring plus the
+    # Stage 2D pipeline fields in nvmtl_vk.c / nvmtl_vk.h. Every DCN anchor below is still present exactly once
+    # and was re-verified; only these five digests moved.
+    "NVMTLDevice.m": "4e8229e0d596e3b6db4b27d449a1d1285970e709ac61805b72ca78614ba8da48",
+    "NVMTLObjects.m": "1c89e3a0fb1bd3cb18ac28af16fb72e011e03a866dcbc034b1e7c2f4d3984bb8",
+    "NVMTLEventSync.m": "e72b106bbc1fbb932512027fe75745db8a1257f67328d86d488fd70c27a131ba",
+    "nvmtl_vk.c": "d9debb0f281911c9e84af2e1461e20315dda473702384b5f951a6de0be239c71",
+    "nvmtl_vk.h": "49fd8d792036128118b645158d2c1683d4b44384c6171ece5e73eba7f227449c",
 }
 
 
@@ -115,6 +119,7 @@ def stage(inputs):
             "    c->dcn_completed = (nvmtl_dcn_observation){0};\n")
     replace(vk, "struct nvmtl_inflight { nvk_cmdbuf *c; VkFence fence; nvmtl_prologue pre; uint64_t pt[8]; nvmtl_ss_receipt ssReceipt; };",
             """struct nvmtl_inflight { nvk_cmdbuf *c; VkFence fence; nvmtl_prologue pre; uint64_t pt[8];
+    nvmtl_ss_receipt ssReceipt;   /* selector-23 submit receipt: still referenced by nvmtl_ss_inflight_receipt */
     nvmtl_dcn_observation dcn_submitted;
 };
 static uint64_t nvmtl_dcn_submit_serial;""")

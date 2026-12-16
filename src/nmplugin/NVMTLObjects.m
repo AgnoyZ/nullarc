@@ -4296,6 +4296,8 @@ static void nvmtl_enc78_census(void) {
 }
 void nvmtl_vk_cmd_barrier_c2c(nvk_cmdbuf *c);
 @interface NVMTLCommandBuffer () { @public NVMTLBuffer *_e78Ring; size_t _e78RingOff; } @end
+/* Stage 2D: the opt-in native compute record (NULL by default; allocated only when NVMTL_COMPUTE_BACKEND=native). */
+@interface NVMTLCommandBuffer () { @public nvmtl_drv_native_rec *_native; } @end
 @interface NVMTLCommandBuffer () { @public BOOL _g79Owed, _g79C2C; NSMutableArray *_g79Sig, *_g79Promised; } @end
 enum { NVMTL_G79_DUPIDX = 32, NVMTL_G79_DUPMAX = 64 };
 @interface NVMTLCommandBuffer () { @public __unsafe_unretained NVMTLBuffer *_g79BRing[NVMTL_G79_DUPIDX]; size_t _g79BOff[NVMTL_G79_DUPIDX];
@@ -4344,6 +4346,7 @@ static void nvmtl_g79_flush(NVMTLCommandBuffer *cb) {
     NVMTLComputePipelineState *_e78VarFor, *_e78VarSel;
     NSUInteger _e78NDisp; BOOL _e78Concurrent, _e78Loose;
     BOOL _g79Bar;
+    BOOL _nativeBarrier;   /* a memory barrier was recorded before the next dispatch */
 }
 @end
 enum { NVMTL_E78_RING = 64 * 1024, NVMTL_E78_RING_ALIGN = 256, NVMTL_E78_RING_MAX = 16 * 1024 };
@@ -4483,6 +4486,45 @@ static int nvmtl_nvconv_try(NVMTLComputeCommandEncoder *e, MTLSize grid, MTLSize
 
 @implementation NVMTLComputeCommandEncoder
 - (unsigned long long)globalTraceObjectID { return nvmtl_global_trace_id(self); }
+/* Stage 2D native recording helpers. Inert unless NVMTL_COMPUTE_BACKEND=native is active on an eligible process. */
+- (nvmtl_drv_native_rec *)nvmtlNativeRec {
+    if (!nvmtl_vk_native_optin_process() || !_cb) return NULL;
+    if (!_cb->_native) _cb->_native = nvmtl_vk_native_rec_new();
+    return _cb->_native;
+}
+- (void)nvmtlNativeIneligible:(nvmtl_native_fallback)why {
+    if (!nvmtl_vk_native_optin_process() || !_cb) return;
+    if (_cb->_native) nvmtl_vk_native_rec_note_ineligible(_cb->_native, why);
+}
+- (void)nvmtlNativeRecordBuffer:(id<MTLBuffer>)b offset:(NSUInteger)off atIndex:(NSUInteger)i {
+    if (!nvmtl_vk_native_optin_process()) return;
+    nvmtl_drv_native_rec *rec = [self nvmtlNativeRec];
+    if (!rec) return;
+    if (!b || ![b isKindOfClass:[NVMTLBuffer class]]) {
+        nvmtl_vk_native_rec_note_ineligible(rec, NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING);
+        return;
+    }
+    NVMTLBuffer *nb = (NVMTLBuffer *)b;
+    void *cpu = nvmtl_buf_cpu(nb);
+    if (i >= NVMTL_DRV_NATIVE_MAX_BUFS || !cpu || off >= nb->_b.size) {
+        nvmtl_vk_native_rec_note_ineligible(rec, NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING);
+        return;
+    }
+    const void *host = (const uint8_t *)cpu + off;
+    const size_t size = (size_t)(nb->_b.size - off);
+    const uint64_t base = nvmtl_vk_buffer_address(&nb->_b);
+    nvmtl_vk_native_rec_note_buffer(rec, (uint32_t)i, host, size, base ? base + off : 0);
+}
+- (void)nvmtlNativeRecordHost:(const void *)host length:(NSUInteger)len atIndex:(NSUInteger)i vmid_a:(uint64_t)vmid_a {
+    if (!nvmtl_vk_native_optin_process()) return;
+    nvmtl_drv_native_rec *rec = [self nvmtlNativeRec];
+    if (!rec) return;
+    if (!host || !len || i >= NVMTL_DRV_NATIVE_MAX_BUFS) {
+        nvmtl_vk_native_rec_note_ineligible(rec, NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING);
+        return;
+    }
+    nvmtl_vk_native_rec_note_buffer(rec, (uint32_t)i, host, (size_t)len, vmid_a);
+}
 static void nvmtl_stride_dropped(NSUInteger st) { static BOOL said; if (!said && st) { said = YES;
     nvlog("compute: attributeStride %lu dropped (dynamic strides not implemented) - buffer bound", (unsigned long)st); } }
 - (void)setBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o attributeStride:(NSUInteger)st atIndex:(NSUInteger)i {
@@ -4563,6 +4605,7 @@ static int nvmtl_zprobe_on(void);
             [_cb->_scratch addObject:zb];
         }
         if (nvmtl_zprobe_on()) nvlog("ZENC setBuffer  idx %-3lu len 0        off 0  (nil -> zero-filled)", (unsigned long)i);
+        [self nvmtlNativeRecordBuffer:nil offset:0 atIndex:i];
         return;
     }
     if (!_cb->_resources) _cb->_resources = [NVMTLResSet new];
@@ -4583,9 +4626,11 @@ static int nvmtl_zprobe_on(void);
               (unsigned long)[(id<MTLBuffer>)b length], (unsigned long)off,
               nb->_b.map ? "bytes " : "NO HOST MAP (private - bytes unreadable from here)", hx);
     }
+    [self nvmtlNativeRecordBuffer:b offset:off atIndex:i];
 }
 - (void)setAccelerationStructure:(id<MTLAccelerationStructure>)as atBufferIndex:(NSUInteger)i {
     if (!_cb) return;
+    [self nvmtlNativeIneligible:NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING];
     NVMTLAccelerationStructure *a = (NVMTLAccelerationStructure *)as;
     if (!a) {
         nvmtl_vk_bind_as(&_cb->_c, NVMTL_SET_VERTEX, (uint32_t)i, NULL);
@@ -4611,6 +4656,14 @@ static int nvmtl_zprobe_on(void);
         if (!_bufAt) _bufAt = [NSMutableDictionary new];
         _bufAt[@(i)] = @[_cb->_g79BRing[i], @(_cb->_g79BOff[i]), @(len), @(_cb->_g79BOff[i])];
         nvmtl_g79_count(G79C_BYTESDUP);
+        {
+            NVMTLBuffer *rb = _cb->_g79BRing[i];
+            void *base = rb ? (rb->_b.map ? rb->_b.map : nvmtl_buf_cpu(rb)) : NULL;
+            const uint64_t ra = rb ? nvmtl_vk_buffer_address(&rb->_b) : 0;
+            const NSUInteger ro = _cb->_g79BOff[i];
+            [self nvmtlNativeRecordHost:(base ? (const uint8_t *)base + ro : NULL) length:len atIndex:i
+                                  vmid_a:(ra ? ra + ro : 0)];
+        }
         return;
     }
     NVMTLBuffer *nb = nvmtl_bytes_ring(_cb, len, &roff);
@@ -4635,6 +4688,12 @@ static int nvmtl_zprobe_on(void);
         zb[zo] = 0;
         nvlog("ZENC setBytes   idx %-3lu len %-4lu map %s words: %s", (unsigned long)i,
               (unsigned long)len, nb->_b.map ? "yes" : "NO", zb);
+    }
+    {
+        void *base = nb->_b.map ? (void *)nb->_b.map : nvmtl_buf_cpu(nb);
+        const uint64_t ra = nvmtl_vk_buffer_address(&nb->_b);
+        [self nvmtlNativeRecordHost:(base ? (const uint8_t *)base + roff : NULL) length:len atIndex:i
+                              vmid_a:(ra ? ra + roff : 0)];
     }
     if (ring) return;
     if (!_cb->_scratch) _cb->_scratch = [NSMutableArray new];
@@ -4687,6 +4746,7 @@ static void nvmtl_zprobe_drain(void) {
     }
 }
 - (void)setTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i {
+    [self nvmtlNativeIneligible:NVMTL_NATIVE_FALLBACK_TEXTURE];
     NVMTLTexture *nt = (NVMTLTexture *)t;
     if (nvmtl_sass_tables_wanted()) {
         if (!_sassTextures) _sassTextures = [NSMutableDictionary new];
@@ -4727,10 +4787,14 @@ static void nvmtl_zprobe_drain(void) {
 }
 - (void)dispatchThreadgroups:(MTLSize)grid threadsPerThreadgroup:(MTLSize)tg {
     if (_ps && _ps->_sassKernel) {
+        [self nvmtlNativeIneligible:NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING];
         int ran = nvmtl_sass_dispatch(self, grid, tg, 0, !_ps->_sassOnly);
         if (ran) { if (ran > 0 && _cb->_stTwins.count) nvmtl_storage_twins_out(_cb); return; }
     }
-    if (!_nvcIn && nvmtl_nvconv_try(self, grid, tg)) return;
+    if (!_nvcIn && nvmtl_nvconv_try(self, grid, tg)) {
+        [self nvmtlNativeIneligible:NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING];
+        return;
+    }
     NVMTLComputePipelineState *selected = [self nvmtlSamplerPipeline];
     if (!selected) { nvlog("dispatch with no valid compute sampler pipeline"); return; }
     uint32_t l[3] = { (uint32_t)tg.width, (uint32_t)tg.height, (uint32_t)tg.depth };
@@ -4743,9 +4807,19 @@ static void nvmtl_zprobe_drain(void) {
     [self nvmtlE78Barrier:NO];
     if (nvmtl_vendor_dispatch_sass(selected, &_cb->_c, t, l) != 0) nvmtl_vk_cmd_dispatch_threads(&_cb->_c, &selected->_p, t, l);
     if (_cb->_stTwins.count) nvmtl_storage_twins_out(_cb);
+    if (nvmtl_vk_native_optin_process() && _cb) {
+        nvmtl_drv_native_rec *rec = [self nvmtlNativeRec];
+        if (rec) {
+            uint32_t ng[3] = { (uint32_t)grid.width, (uint32_t)grid.height, (uint32_t)grid.depth };
+            uint32_t nt[3] = { (uint32_t)tg.width, (uint32_t)tg.height, (uint32_t)tg.depth };
+            (void)nvmtl_vk_native_rec_record_dispatch(rec, &selected->_p, ng, nt, _nativeBarrier);
+            _nativeBarrier = NO;
+        }
+    }
 }
 - (void)dispatchThreads:(MTLSize)threads threadsPerThreadgroup:(MTLSize)tg {
     if (_ps && _ps->_sassKernel) {
+        [self nvmtlNativeIneligible:NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING];
         int ran = nvmtl_sass_dispatch(self, threads, tg, 1, !_ps->_sassOnly);
         if (ran) { if (ran > 0 && _cb->_stTwins.count) nvmtl_storage_twins_out(_cb); return; }
     }
@@ -4761,13 +4835,31 @@ static void nvmtl_zprobe_drain(void) {
     [self nvmtlE78Barrier:NO];
     if (nvmtl_vendor_dispatch_sass(selected, &_cb->_c, t, l) != 0) nvmtl_vk_cmd_dispatch_threads(&_cb->_c, &selected->_p, t, l);
     if (_cb->_stTwins.count) nvmtl_storage_twins_out(_cb);
+    if (nvmtl_vk_native_optin_process() && _cb) {
+        nvmtl_drv_native_rec *rec = [self nvmtlNativeRec];
+        if (rec) {
+            if (selected->_p.lin || !tg.width || !tg.height || !tg.depth ||
+                (threads.width % tg.width) || (threads.height % tg.height) || (threads.depth % tg.depth)) {
+                nvmtl_vk_native_rec_note_ineligible(rec, NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING);
+            } else {
+                uint32_t ng[3] = { (uint32_t)(threads.width / tg.width), (uint32_t)(threads.height / tg.height),
+                                   (uint32_t)(threads.depth / tg.depth) };
+                uint32_t nt[3] = { (uint32_t)tg.width, (uint32_t)tg.height, (uint32_t)tg.depth };
+                (void)nvmtl_vk_native_rec_record_dispatch(rec, &selected->_p, ng, nt, _nativeBarrier);
+                _nativeBarrier = NO;
+            }
+        }
+    }
 }
 - (void)setBufferOffset:(NSUInteger)off atIndex:(NSUInteger)i {
     { NSArray *b = _bufAt[@(i)]; if (b) _bufAt[@(i)] = @[b[0], @(off)]; }
     if (nvmtl_vk_bind_buffer_offset(&_cb->_c, NVMTL_SET_VERTEX, (uint32_t)i, off))
         nvlog("compute setBufferOffset: nothing bound at index %lu", (unsigned long)i);
+    NSArray *nb = _bufAt[@(i)];
+    if (nb && nvmtl_vk_native_optin_process()) [self nvmtlNativeRecordBuffer:nb[0] offset:off atIndex:i];
 }
 - (void)setThreadgroupMemoryLength:(NSUInteger)len atIndex:(NSUInteger)i {
+    if (len) [self nvmtlNativeIneligible:NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING];
     if (!_tgLen) _tgLen = [NSMutableDictionary new];
     if (nvmtl_zprobe_on()) nvlog("ZENC tgMemory   idx %-3lu length %lu", (unsigned long)i, (unsigned long)len);
     NSUInteger was = [_tgLen[@(i).stringValue] unsignedIntegerValue];
@@ -4776,6 +4868,7 @@ static void nvmtl_zprobe_drain(void) {
     if (was != len) { _e78Key = nil; _e78VarSel = nil; }
 }
 - (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)icb withRange:(NSRange)r {
+    [self nvmtlNativeIneligible:NVMTL_NATIVE_FALLBACK_INDIRECT];
     NVMTLIndirectCommandBuffer *b = (NVMTLIndirectCommandBuffer *)icb;
     if (!b) { nvlog("compute executeCommandsInBuffer: nil"); return; }
     NSUInteger n = 0;
@@ -4790,6 +4883,7 @@ static void nvmtl_zprobe_drain(void) {
     nvlog("compute executeCommandsInBuffer: replayed %lu of %lu slot(s)", (unsigned long)n, (unsigned long)r.length);
 }
 - (void)setSamplerState:(id<MTLSamplerState>)ss atIndex:(NSUInteger)i {
+    [self nvmtlNativeIneligible:NVMTL_NATIVE_FALLBACK_TEXTURE];
     NVMTLSamplerState *ns = (NVMTLSamplerState *)ss;
     if (nvmtl_sass_tables_wanted()) {
         if (!_sassSamplers) _sassSamplers = [NSMutableDictionary new];
@@ -4820,6 +4914,7 @@ static void nvmtl_zprobe_drain(void) {
 }
 - (void)dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)buf indirectBufferOffset:(NSUInteger)off
                          threadsPerThreadgroup:(MTLSize)tg {
+    [self nvmtlNativeIneligible:NVMTL_NATIVE_FALLBACK_INDIRECT];
     NVMTLBuffer *nb = (NVMTLBuffer *)buf;
     if (!nb) { nvlog("dispatchThreadgroupsWithIndirectBuffer: nil"); return; }
     nvmtl_retain_resource(_cb, nb);
@@ -4842,10 +4937,12 @@ static void nvmtl_zprobe_drain(void) {
 - (void)useHeap:(id<MTLHeap>)h {}
 - (void)sampleCountersInBuffer:(id)sb atSampleIndex:(NSUInteger)i withBarrier:(BOOL)b { nvmtl_sample_counter(_cb, sb, i, self, b); }
 - (void)memoryBarrierWithScope:(MTLBarrierScope)scope {
+    _nativeBarrier = YES;
     if (nvmtl_g79_on(NVMTL_G79_BAR)) { _g79Bar = YES; nvmtl_g79_count(G79C_BARLAZY); } else nvmtl_vk_cmd_barrier(&_cb->_c); }
 - (void)updateFence:(id<MTLFence>)f {}
-- (void)waitForFence:(id<MTLFence>)f { nvmtl_vk_cmd_barrier(&_cb->_c); }
+- (void)waitForFence:(id<MTLFence>)f { _nativeBarrier = YES; nvmtl_vk_cmd_barrier(&_cb->_c); }
 - (void)memoryBarrierWithResources:(const id<MTLResource> __unsafe_unretained [])r count:(NSUInteger)n {
+    _nativeBarrier = YES;
     if (nvmtl_g79_on(NVMTL_G79_BAR)) { _g79Bar = YES; nvmtl_g79_count(G79C_BARLAZY); } else nvmtl_vk_cmd_barrier(&_cb->_c); }
 - (void)pushDebugGroup:(NSString *)g { nvtrace("GROUP %s", g.UTF8String ?: "?"); }
 - (void)popDebugGroup {}
@@ -5103,6 +5200,15 @@ destinationBytesPerImage:(NSUInteger)img options:(MTLBlitOption)opt {
 @end
 
 #pragma mark - command buffer / queue
+@interface NVMTLCommandBuffer (NativeStage2D)
+- (BOOL)nvmtlTryNativeCommit;
+- (void)nvmtlFinishNative:(int)ok;
+@end
+static void nvmtl_native_done_cb(void *user, uint64_t seqno, nvmtl_pm4_status status) {
+    (void)seqno;
+    NVMTLCommandBuffer *cb = (__bridge_transfer NVMTLCommandBuffer *)user;
+    [cb nvmtlFinishNative:(status == NVMTL_PM4_OK) ? 1 : 0];
+}
 #import "NVMTLEventSync.m"
 @implementation NVMTLCommandBuffer
 // Never a lock on the command buffer itself: apps may hold @synchronized(commandBuffer) around -waitUntilCompleted
@@ -5167,6 +5273,7 @@ destinationBytesPerImage:(NSUInteger)img options:(MTLBlitOption)opt {
     @synchronized ([NVMTLCommandBuffer class]) { if (!_userDictionary) _userDictionary = [NSMutableDictionary new]; return _userDictionary; }
 }
 - (id<MTLParallelRenderCommandEncoder>)parallelRenderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)d {
+    if (_native) nvmtl_vk_native_rec_note_ineligible(_native, NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING);
     nvmtl_g79_flush(self);
     NVMTLParallelRenderCommandEncoder *p = [NVMTLParallelRenderCommandEncoder new];
     _nEnc++;
@@ -5179,6 +5286,7 @@ destinationBytesPerImage:(NSUInteger)img options:(MTLBlitOption)opt {
     return p;
 }
 - (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)d {
+    if (_native) nvmtl_vk_native_rec_note_ineligible(_native, NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING);
     nvmtl_g79_flush(self);
     NVMTLRenderCommandEncoder *e = [NVMTLRenderCommandEncoder new];
     _nEnc++;
@@ -5333,10 +5441,12 @@ static BOOL nvmtl_cb_writes_surfaces(NVMTLCommandBuffer *cb) {
 - (id<MTLResourceStateCommandEncoder>)resourceStateCommandEncoder { return nil; }
 - (id<MTLResourceStateCommandEncoder>)resourceStateCommandEncoderWithDescriptor:(MTLResourceStatePassDescriptor *)d { return nil; }
 - (id<MTLBlitCommandEncoder>)blitCommandEncoder {
+    if (_native) nvmtl_vk_native_rec_note_ineligible(_native, NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING);
     nvmtl_g79_flush(self);
     NVMTLBlitCommandEncoder *e = [NVMTLBlitCommandEncoder new]; e->_cb = self; _nEnc++; return e;
 }
 - (id<MTLAccelerationStructureCommandEncoder>)accelerationStructureCommandEncoder {
+    if (_native) nvmtl_vk_native_rec_note_ineligible(_native, NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING);
     nvmtl_g79_flush(self);
     NVMTLAccelerationStructureCommandEncoder *e = [NVMTLAccelerationStructureCommandEncoder new]; e->_cb = self; _nEnc++; return e;
 }
@@ -5375,6 +5485,7 @@ static BOOL nvmtl_cb_writes_surfaces(NVMTLCommandBuffer *cb) {
 }
 - (void)dealloc {
     nvmtl_res2_cb_done(self);
+    if (_native) { nvmtl_vk_native_rec_free(_native); _native = NULL; }
     if (!_committed && _c.cb) nvmtl_vk_cmd_abandon(&_c);
     [self nvmtlReleaseCapacity];
     @synchronized ([NVMTLCommandBuffer class]) {
@@ -5995,3 +6106,63 @@ static void nvmtl_buffer_sync_out(NVMTLBuffer *b)
     memcpy(b->_hostPtr, b->_b.map, b->_hostLen);
     nvmtl_perf_note(NVP_SYNCOUT, t0, b->_hostLen);
 }
+
+#pragma mark - Stage 2D opt-in native completion
+
+@implementation NVMTLCommandBuffer (NativeStage2D)
+- (void)nvmtlFinishNative:(int)ok {
+    if (!ok) {
+        NSError *err = [NSError errorWithDomain:MTLCommandBufferErrorDomain code:MTLCommandBufferErrorInternal
+            userInfo:@{NSLocalizedDescriptionKey: @"native compute submission failed"}];
+        (void)nvmtl_cb_finalize(&_fault, NVMTL_CB_OUTCOME_ERROR);
+        [_completionCondition lock];
+        if (!_cbError) _cbError = err;
+        [_completionCondition unlock];
+    } else {
+        (void)nvmtl_cb_finalize(&_fault, NVMTL_CB_OUTCOME_COMPLETED);
+    }
+    [_completionCondition lock];
+    _cbstatus = ok ? MTLCommandBufferStatusCompleted : MTLCommandBufferStatusError;
+    _executionDone = YES;
+    [_completionCondition unlock];
+    [_scratch removeAllObjects];
+    [(NVMTLResSet *)_resources removeAllObjects];
+    [self nvmtlReleaseCapacity];
+    [self nvmtlFinishCallbacks];
+}
+- (BOOL)nvmtlTryNativeCommit {
+    if (!_native || !nvmtl_vk_native_optin_process()) return NO;
+    nvmtl_drv_native_rec *rec = _native;
+    _native = NULL;
+    if (!rec->candidate || rec->n_disp == 0) {
+        (void)nvmtl_vk_native_commit(rec, NULL, NULL);
+        nvmtl_vk_native_rec_free(rec);
+        return NO;
+    }
+    void *user = (__bridge_retained void *)self;
+    const int rc = nvmtl_vk_native_commit(rec, nvmtl_native_done_cb, user);
+    nvmtl_vk_native_rec_free(rec);
+    if (rc != 0) {
+        id tmp = (__bridge_transfer id)user;
+        (void)tmp;
+        return NO;
+    }
+    /* Native submission is in flight. Throw away the RADV fallback recording; the existing path is untouched. */
+    for (id p in _parts) {
+        if (![p isKindOfClass:[NVMTLSubmissionPart class]]) continue;
+        NVMTLSubmissionPart *part = (NVMTLSubmissionPart *)p;
+        if (part->commands.cb) nvmtl_vk_cmd_abandon(&part->commands);
+        memset(&part->commands, 0, sizeof part->commands);
+    }
+    [_parts removeAllObjects];
+    if (_c.cb) nvmtl_vk_cmd_abandon(&_c);
+    memset(&_c, 0, sizeof _c);
+    [_scratch removeAllObjects];
+    _committed = YES;
+    [_completionCondition lock];
+    _cbstatus = MTLCommandBufferStatusCommitted;
+    [_completionCondition unlock];
+    [self nvmtlMarkScheduled];
+    return YES;
+}
+@end
