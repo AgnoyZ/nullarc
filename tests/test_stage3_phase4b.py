@@ -132,6 +132,23 @@ class AbiTests(unittest.TestCase):
         self.assertIn("stats->arg_buffer_bytes", self.compiler)
         self.assertIn("air_nir_arg_buffer_slots", self.compiler)
 
+    def test_ac_arg_registration_order_puts_user_data_first_and_is_checked(self):
+        # ac_add_arg() assigns physical SGPR offsets in registration order. The argument-table pointer must be
+        # first (USER_DATA[0:1] = s0/s1), then workgroup id (TGID), then tg_size. Registering the table pointer
+        # after the system values compiled and passed G1/G2 but hung the 780M on its first hardware run.
+        code = self.fe_code
+        i_table = code.index("AC_ARG_SGPR, 2, AC_ARG_VALUE, &sh->arg_buf_arg")
+        i_wg = code.index("AC_ARG_SGPR, 1, AC_ARG_VALUE, &sh->args.workgroup_ids[0]")
+        i_tg = code.index("AC_ARG_SGPR, 1, AC_ARG_VALUE, &sh->args.tg_size")
+        self.assertLess(i_table, i_wg, "the argument-table AC_ARG must precede the system-value AC_ARGs")
+        self.assertLess(i_wg, i_tg, "RADV order: workgroup id (TGID) then tg_size")
+        # And the physical-offset invariant is enforced on every compile (a reorder fails closed).
+        for needle in ("the argument-table GPUVA is not ",
+                       "workgroup id SGPR offset disagrees with ",
+                       "threadgroup-size SGPR offset disagrees ",
+                       "sh->args.args[ai].offset != 0u"):
+            self.assertIn(needle, code, needle)
+
 
 class InlinerTests(unittest.TestCase):
     def setUp(self):

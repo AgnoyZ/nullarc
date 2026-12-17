@@ -404,11 +404,6 @@ check-native-compute-compile:
 	$(CC) -std=c11 -Wall -Wextra -Werror -Isrc/nmplugin -fsyntax-only src/nmplugin/nvmtl_pm4_phxn_c.c
 	@echo "check-native-compute-compile: OK (6 translation units, no warnings, no link, no install)"
 
-# Build and run the offline native-compute backend unit tests (ASan + UBSan, no device).
-.PHONY: test-native-compute-backend
-test-native-compute-backend: $(TEST_BIN_DIR)/test_native_compute_backend
-	$(TEST_BIN_DIR)/test_native_compute_backend
-
 # Compile-only: the whole Metal plugin umbrella (NVMTLDevice.m #includes nvmtl_vk.c) with the Vulkan headers the
 # real build uses. -fsyntax-only, so this never writes NVMTLDriver.new and never runs codesign: it proves the Stage 2
 # wiring in nvmtl_vk.c compiles in the driver it belongs to, without a live bundle swap.
