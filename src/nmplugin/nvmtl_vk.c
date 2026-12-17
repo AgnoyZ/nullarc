@@ -32,6 +32,7 @@
 #include "nvmtl_surf_share.h"   /* selector 23, opt-in: bind/arm only, never a pixel path */
 #include "nvmtl_accel_wait.h"   /* pure NVAccel/NMXAccel surface-wait match, offline-testable */
 #include "nvmtl_native_buf_coh.h" /* P0 zero-copy: Shared MTLBuffer VMID A/VMID B coherence state machine */
+#include "nvmtl_air_nir_loader.h" /* Stage 3 Phase 5: strict opt-in libnullarc_air_nir.dylib loader */
 static int g_sampler_anisotropy, g_sampler_mirror_clamp;
 static int g_scalar_layout;
 
@@ -4707,6 +4708,15 @@ static void nvmtl_pipeline_native_free(nvk_pipeline *p)
     free(p->native_spv);
     p->native_spv = NULL;
     p->native_spv_len = 0;
+    free(p->native_air_ll);
+    p->native_air_ll = NULL;
+    if (p->native_air_compiled) {
+        nvmtl_air_nir_compiled_free((nvmtl_air_nir_compiled *)p->native_air_compiled);
+        free(p->native_air_compiled);
+        p->native_air_compiled = NULL;
+    }
+    memset(p->native_air_tg, 0, sizeof p->native_air_tg);
+    p->native_air_attempted = 0;
     for (uint32_t i = 0; i < p->n_native_var && i < NVMTL_NATIVE_MAX_VAR; i++) {
         free(p->native_var[i].isa);
         memset(&p->native_var[i], 0, sizeof p->native_var[i]);
@@ -5522,6 +5532,71 @@ int nvmtl_vk_native_optin_process(void)
     return g_native_optin_process;
 }
 
+/* ---- Stage 3 Phase 5: strict opt-in AIR -> NIR -> ACO attempt -------------------------------------------------
+ *
+ * Nothing here runs unless NVMTL_COMPUTE_BACKEND=native AND NVMTL_AIR_COMPILER=nir on a non-excluded process.
+ * attach_air is called at compute pipeline creation; it returns immediately (no allocation, no dlopen) for the
+ * default path. try_air is called when a recorded dispatch supplies a real threadgroup shape; it attempts the
+ * dylib compile and caches the result or the refusal. Every failure is counted by the loader and leaves the
+ * existing SPIR-V/RADV path untouched (the pipeline was created from SPIR-V as before and remains eligible for
+ * its existing native Set-0 path). */
+
+void nvmtl_vk_compute_pipeline_attach_air(nvk_pipeline *p, const char *ll)
+{
+    if (!p || !ll || !ll[0]) return;
+    if (!nvmtl_air_nir_enabled()) return;   /* default path: zero behavior change, never dlopen */
+    if (p->native_air_ll && !strcmp(p->native_air_ll, ll)) return;
+    char *copy = strdup(ll);
+    if (!copy) return;
+    free(p->native_air_ll);
+    p->native_air_ll = copy;
+    p->native_air_attempted = 0;
+}
+
+static void nvmtl_vk_native_try_air(nvk_pipeline *p, const uint32_t tg[3])
+{
+    if (!p || !p->native_air_ll || !tg || !tg[0] || !tg[1] || !tg[2]) return;
+    if (!nvmtl_air_nir_enabled()) return;
+    if (p->native_air_attempted && p->native_air_tg[0] == tg[0] &&
+        p->native_air_tg[1] == tg[1] && p->native_air_tg[2] == tg[2]) return;
+
+    nvmtl_air_nir_compiled *c = (nvmtl_air_nir_compiled *)calloc(1, sizeof *c);
+    if (!c) return;
+    nvmtl_air_nir_opts opts;
+    memset(&opts, 0, sizeof opts);
+    opts.stage = 1u;
+    opts.wave_size = 32u;
+    opts.tg[0] = tg[0];
+    opts.tg[1] = tg[1];
+    opts.tg[2] = tg[2];
+    if (p->native_textures) opts.flags |= NVMTL_AIR_NIR_FLAG_TEXTURE;
+
+    char err[256] = {0};
+    const int rc = nvmtl_air_nir_compile(p->native_air_ll, &opts, c, err, sizeof err);
+    if (p->native_air_compiled) {
+        nvmtl_air_nir_compiled_free((nvmtl_air_nir_compiled *)p->native_air_compiled);
+        free(p->native_air_compiled);
+        p->native_air_compiled = NULL;
+    }
+    if (rc == NVMTL_AIR_NIR_OK) {
+        p->native_air_compiled = c;
+        nvlog("native backend: AIR compiler hit for %p tg %ux%ux%u (%zu B ISA, RSRC %08X/%08X/%08X, "
+              "user_sgpr %u, layout %s)",
+              (void *)p, tg[0], tg[1], tg[2], c->isa_bytes, c->rsrc1, c->rsrc2, c->rsrc3,
+              c->user_sgpr_count,
+              c->arg_abi == NULLARC_AIR_NIR_LAYOUT_ARG_TABLE ? "arg-table" : "direct");
+    } else {
+        nvmtl_air_nir_compiled_free(c);
+        free(c);
+        nvlog("native backend: AIR compiler fallback for %p tg %ux%ux%u -- %s (using existing SPIR-V/RADV path)",
+              (void *)p, tg[0], tg[1], tg[2], err[0] ? err : nvmtl_air_nir_status_name(rc));
+    }
+    p->native_air_tg[0] = tg[0];
+    p->native_air_tg[1] = tg[1];
+    p->native_air_tg[2] = tg[2];
+    p->native_air_attempted = 1;
+}
+
 static void nvmtl_native_drv_count_fallback(nvmtl_native_fallback why)
 {
     if (why >= NVMTL_NATIVE_FALLBACK_REASON_COUNT || why < 0)
@@ -5637,6 +5712,9 @@ int nvmtl_vk_native_rec_record_dispatch(nvmtl_drv_native_rec *rec, void *pipelin
     if (!rec || !pipeline || !grid || !tg) return -1;
     if (!rec->candidate) return -1;
     nvk_pipeline *p = (nvk_pipeline *)pipeline;
+    /* Stage 3 Phase 5: strict opt-in AIR compiler attempt (no-op unless both env selectors are active). Any
+     * refusal falls back to the existing SPIR-V/RADV path, which is what this function has always routed to. */
+    nvmtl_vk_native_try_air(p, tg);
     if (!p->native_eligible) {
         nvmtl_native_fallback why = p->native_refusal < NVMTL_NATIVE_FALLBACK_REASON_COUNT
             ? (nvmtl_native_fallback)p->native_refusal : NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING;

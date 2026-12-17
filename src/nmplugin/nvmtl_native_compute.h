@@ -166,6 +166,18 @@ static inline nvmtl_backend nvmtl_native_cb_finish(nvmtl_native_cb *cb, nvmtl_na
  * no device. In Stage 2 Phase 1 the only transport a test supplies is the mock; nothing here opens a device. */
 
 #include "nvmtl_pm4_compute.h"
+#include "nvmtl_air_nir_loader.h"
+
+/* Stage 3 Phase 5: emit one AIR -> NIR -> ACO dispatch into a Stage 1C PM4 IB. The layout helper in
+ * nvmtl_air_nir_loader.c builds and validates the dispatch (direct <=16-word USER_DATA, overflow argument-table
+ * BO pointer in USER_DATA[0:1], or GFX11 scratch), nvmtl_pm4_emit_compute_dispatch_bda() writes the proven
+ * preamble/state/dispatch/tail bytes, and nvmtl_pm4_validate_ib() walks the whole stream with the CP's packet
+ * rules. Returns NVMTL_PM4_OK and the emitted dword count, or the exact refusal; on refusal nothing is submitted
+ * and `ib` is left as the encoder left it (callers must check the return status, never submit on error). */
+nvmtl_pm4_status nvmtl_native_air_emit_ib(const nvmtl_air_nir_compiled *compiled,
+                                          const nvmtl_air_nir_bindings *bindings,
+                                          uint32_t *ib, size_t capacity_dwords,
+                                          size_t *out_dwords, char *err, size_t err_len);
 
 typedef struct {
     const nvmtl_pm4_bda_dispatch *dispatches;
