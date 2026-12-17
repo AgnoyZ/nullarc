@@ -49,7 +49,7 @@ typedef enum {
     NVMTL_NATIVE_FALLBACK_EXCLUDED_PROCESS,
     NVMTL_NATIVE_FALLBACK_TEXTURE,        /* textures or samplers bound */
     NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING,
-    NVMTL_NATIVE_FALLBACK_INDIRECT,       /* indirect dispatch */
+    NVMTL_NATIVE_FALLBACK_INDIRECT,       /* indirect dispatch (invalid descriptor or pre-P1 gate) */
     NVMTL_NATIVE_FALLBACK_LDS_LIMIT,      /* lds_bytes > 65536 */
     NVMTL_NATIVE_FALLBACK_WAVE_SIZE,      /* wave64 on an NN/MPS process */
     NVMTL_NATIVE_FALLBACK_ISA_UNALIGNED,  /* ISA VA not 256-byte aligned */
@@ -68,7 +68,8 @@ typedef struct {
     uint32_t n_textures;         /* any sampled image at all -> fallback */
     uint32_t n_samplers;         /* any sampler at all -> fallback */
     uint32_t n_other_bindings;   /* storage images, texel buffers, accel structures, ... -> fallback */
-    int      indirect;           /* indirect dispatch -> fallback */
+    int      indirect;           /* indirect dispatch -> fallback in this Stage 0/1 gate; P1 native indirect is
+                                  * recorded through nvmtl_vk_native_rec_record_dispatch_indirect instead */
     uint32_t lds_bytes;
     uint32_t wave_size;          /* 32 or 64 */
     int      nn_shader;          /* the shader is an Apple NN/MPS/Espresso kernel */
@@ -187,12 +188,18 @@ static inline const char *nvmtl_native_fallback_name(nvmtl_native_fallback r)
 
 /* ---- structured diagnostic counters ------------------------------------------------------------------------------ */
 
+/* P1 telemetry: the native compute counters, including `dispatches_native_indirect` (dispatches actually
+ * submitted through the native PM4 DISPATCH_INDIRECT path). `nvmtl_compute_backend_stats` is the original Stage 0
+ * spelling and the same type, so existing callers are unchanged. */
 typedef struct {
     uint64_t selected[NVMTL_NATIVE_FALLBACK_REASON_COUNT]; /* decisions by outcome */
     uint64_t dispatches_native;
     uint64_t dispatches_radv;
     uint64_t fallbacks[NVMTL_NATIVE_FALLBACK_REASON_COUNT];
-} nvmtl_compute_backend_stats;
+    uint64_t dispatches_native_indirect;                   /* P1: native PM4 DISPATCH_INDIRECT dispatches */
+} NVMTLNativeComputeStats;
+
+typedef NVMTLNativeComputeStats nvmtl_compute_backend_stats;
 
 static inline void nvmtl_compute_backend_stats_reset(nvmtl_compute_backend_stats *s)
 {
@@ -207,6 +214,12 @@ static inline void nvmtl_compute_backend_stats_note(nvmtl_compute_backend_stats 
     s->selected[r]++;
     if (r == NVMTL_NATIVE_OK) s->dispatches_native++;
     else { s->dispatches_radv++; s->fallbacks[r]++; }
+}
+
+/* P1: count native DISPATCH_INDIRECT dispatches folded into the counters above. */
+static inline void nvmtl_native_compute_stats_note_indirect(NVMTLNativeComputeStats *s, uint64_t n)
+{
+    if (s) s->dispatches_native_indirect += n;
 }
 
 #endif /* NVMTL_COMPUTE_BACKEND_H */

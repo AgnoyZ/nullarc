@@ -32,6 +32,7 @@ const char *nvmtl_pm4_status_name(nvmtl_pm4_status s)
     case NVMTL_PM4_ERR_STATE:       return "operation out of order";
     case NVMTL_PM4_ERR_ISA_TERMINATOR: return "ISA does not end in s_endpgm";
     case NVMTL_PM4_ERR_SCRATCH:     return "scratch fields invalid or disagree with RSRC2.SCRATCH_EN";
+    case NVMTL_PM4_ERR_INDIRECT:    return "indirect dispatch descriptor invalid";
     }
     return "unknown";
 }
@@ -430,6 +431,13 @@ NVMTL_VC_STATIC_ASSERT(NVMTL_VC_PGM_HI_VALUE < NVMTL_PM4_VERIFIED_CLEAR_DWORDS &
 /* The packet really is 78 dwords and the proven submission really is 80. */
 NVMTL_VC_STATIC_ASSERT(NVMTL_PM4_VERIFIED_CLEAR_SUBMIT_DWORDS == 80u, submit_is_80);
 
+/* Stage 2 P1: the GFX11 indirect compute packet words, derived from sid.h / Mesa's gfx11 packet table.
+ * SET_BASE(op 0x11, 3 payload dwords) | SHADER_TYPE = 0xC0021102; DISPATCH_INDIRECT(op 0x16, 2 payload) |
+ * SHADER_TYPE = 0xC0011602; initiator COMPUTE_SHADER_EN | FORCE_START_AT_000 | CS_W32_EN = 0x00008005. */
+NVMTL_VC_STATIC_ASSERT(NVMTL_PKT3_SET_BASE_INDIRECT_HEADER == 0xC0021102u, set_base_indirect_header);
+NVMTL_VC_STATIC_ASSERT(NVMTL_PKT3_DISPATCH_INDIRECT_HEADER == 0xC0011602u, dispatch_indirect_header);
+NVMTL_VC_STATIC_ASSERT(NVMTL_INIT_INDIRECT_INITIATOR == 0x00008005u, indirect_initiator_bits);
+
 const uint32_t nvmtl_pm4_verified_clear_reference[NVMTL_PM4_VERIFIED_CLEAR_DWORDS] = {
     /* MEC ACQUIRE_MEM: invalidate instruction/scalar/vector/L1/L2 caches, write back L2. */
     0xc0065800u, 0, 0xffffffffu, 0xff, 0, 0, 10, 0xc381,
@@ -726,6 +734,36 @@ uint32_t nvmtl_pm4_build_bda_user_data(const nvmtl_pm4_bda *bdas, uint32_t n_bda
     return need;
 }
 
+nvmtl_pm4_status nvmtl_pm4_validate_indirect(uint64_t indirect_va, uint64_t buffer_size, uint32_t offset,
+                                             const uint32_t tg_size[3])
+{
+    if (!indirect_va) return NVMTL_PM4_ERR_INDIRECT;
+    if (indirect_va & (NVMTL_PM4_INDIRECT_ARGS_ALIGN - 1u)) return NVMTL_PM4_ERR_INDIRECT;
+    if (offset & (NVMTL_PM4_INDIRECT_ARGS_ALIGN - 1u)) return NVMTL_PM4_ERR_INDIRECT;
+    if (!buffer_size) return NVMTL_PM4_ERR_INDIRECT;
+
+    /* offset + 12 <= buffer_size, computed in 64-bit so a huge offset or size cannot wrap. */
+    if ((uint64_t)offset > buffer_size) return NVMTL_PM4_ERR_INDIRECT;
+    if (buffer_size - (uint64_t)offset < (uint64_t)NVMTL_PM4_INDIRECT_ARGS_BYTES) return NVMTL_PM4_ERR_INDIRECT;
+
+    /* The effective args address must not wrap a 64-bit GPUVA. */
+    if (indirect_va > UINT64_MAX - (uint64_t)offset) return NVMTL_PM4_ERR_INDIRECT;
+
+    /* SET_BASE drops address bits [2:0]; the encoder folds them into the 32-bit data_offset field, which must
+     * still hold the sum without wrapping. */
+    const uint64_t fold = indirect_va & (uint64_t)(NVMTL_PM4_INDIRECT_BASE_GRANULE - 1u);
+    if ((uint64_t)offset + fold > 0xFFFFFFFFull) return NVMTL_PM4_ERR_INDIRECT;
+
+    if (!tg_size) return NVMTL_PM4_ERR_INDIRECT;
+    uint64_t invocations = 1;
+    for (int i = 0; i < 3; i++) {
+        if (!tg_size[i] || tg_size[i] > NVMTL_GFX11_MAX_TG_DIM) return NVMTL_PM4_ERR_INDIRECT;
+        invocations *= (uint64_t)tg_size[i];
+    }
+    if (invocations > (uint64_t)NVMTL_GFX11_MAX_TG_INVOCATIONS) return NVMTL_PM4_ERR_INDIRECT;
+    return NVMTL_PM4_OK;
+}
+
 nvmtl_pm4_status nvmtl_pm4_stage1c_validate(const nvmtl_pm4_stage1c_dispatch *d)
 {
     if (!d) return NVMTL_PM4_ERR_ARG;
@@ -747,8 +785,16 @@ nvmtl_pm4_status nvmtl_pm4_stage1c_validate(const nvmtl_pm4_stage1c_dispatch *d)
 
     for (int i = 0; i < 3; i++)
         if (d->tg_size[i] == 0 || d->tg_size[i] > NVMTL_PM4_MAX_DIM) return NVMTL_PM4_ERR_TG_SIZE;
-    for (int i = 0; i < 3; i++)
-        if (d->grid[i] == 0) return NVMTL_PM4_ERR_DIM;
+    if (d->indirect) {
+        /* An indirect dispatch carries no CPU-side grid: the CP reads the 3 x uint32 args from the buffer. The
+         * threadgroup shape is still the shader's real one and is validated against the GFX11 limits here. */
+        const nvmtl_pm4_status ist = nvmtl_pm4_validate_indirect(d->indirect_va, d->indirect_buffer_size,
+                                                                 d->indirect_offset, d->tg_size);
+        if (ist != NVMTL_PM4_OK) return ist;
+    } else {
+        for (int i = 0; i < 3; i++)
+            if (d->grid[i] == 0) return NVMTL_PM4_ERR_DIM;
+    }
 
     /* The compiler's RSRC2 declares how many user SGPRs it expects. The dispatch must supply exactly that many, or
      * the shader reads registers the CP never wrote. */
@@ -876,7 +922,8 @@ uint32_t nvmtl_pm4_stage1c_dwords(const nvmtl_pm4_stage1c_dispatch *d)
 {
     if (!d) return 0;
     /* preamble | PGM_LO+HI (header + index + two values = 4 dwords) | RSRC1 | RSRC2 | RSRC3 | RESOURCE_LIMITS |
-     * NUM_THREAD_X/Y/Z (three packets) | USER_DATA (n packets) | DISPATCH_DIRECT (5) | tail (2) */
+     * NUM_THREAD_X/Y/Z (three packets) | USER_DATA (n packets) | dispatch packet(s) | tail (2).
+     * Direct: DISPATCH_DIRECT (5 dwords). Indirect: SET_BASE (4) + DISPATCH_INDIRECT (3) = 7 dwords. */
     return nvmtl_pm4_stage1c_preamble_dwords
          + 4u                       /* COMPUTE_PGM_LO / PGM_HI as one n=3 packet */
          + 3u * 3u                  /* RSRC1, RSRC2, RSRC3 */
@@ -884,7 +931,7 @@ uint32_t nvmtl_pm4_stage1c_dwords(const nvmtl_pm4_stage1c_dispatch *d)
          + 3u * 3u                  /* NUM_THREAD_X/Y/Z */
          + (stage1c_has_scratch(d) ? 7u : 0u) /* scratch base n=3 packet (4) + TMPRING_SIZE (3) */
          + 3u * d->n_user_data
-         + 5u                       /* DISPATCH_DIRECT */
+         + (d->indirect ? (NVMTL_PM4_SET_BASE_INDIRECT_DWORDS + NVMTL_PM4_DISPATCH_INDIRECT_DWORDS) : 5u)
          + 2u;                      /* proven 0xffff1000 tail */
 }
 
@@ -939,7 +986,7 @@ static uint32_t batch_dispatch_body(nvmtl_pm4_cmd *c, const nvmtl_pm4_stage1c_di
     if (!skip_state) need += 4u + 3u * 3u + 3u + 3u * 3u;   /* PGM_LO/HI, RSRC1/2/3, LIMITS, NUM_THREAD */
     if (!skip_state && scratch_en) need += 7u;              /* scratch base n=3 packet + TMPRING_SIZE */
     need += 3u * d->n_user_data;                            /* USER_DATA_0..n-1 */
-    need += 5u;                                             /* DISPATCH_DIRECT */
+    need += d->indirect ? (NVMTL_PM4_SET_BASE_INDIRECT_DWORDS + NVMTL_PM4_DISPATCH_INDIRECT_DWORDS) : 5u;
     if (c->count_dwords + need > c->capacity_dwords) return 0;
 
     const uint32_t saved = c->count_dwords;
@@ -978,17 +1025,32 @@ static uint32_t batch_dispatch_body(nvmtl_pm4_cmd *c, const nvmtl_pm4_stage1c_di
         }
     }
 
-    /* USER_DATA_0..n-1: the BDA push constants, verbatim, every dispatch. */
+    /* USER_DATA_0..n-1: the compile-time state, verbatim, every dispatch. */
     for (uint32_t i = 0; i < d->n_user_data; i++)
         emit_set_sh_reg(c, NVMTL_SH_COMPUTE_USER_DATA_0 + i, d->user_data[i]);
 
-    /* DISPATCH_DIRECT. Initiator is the proven COMPUTE_SHADER_EN plus CS_W32_EN; CS_W32_EN is derived from the
-     * shader's wave size by the validator, never from a caller bit. */
-    emit(c, NVMTL_VC_PKT3_DISPATCH);
-    emit(c, d->grid[0]);
-    emit(c, d->grid[1]);
-    emit(c, d->grid[2]);
-    emit(c, NVMTL_INIT_COMPUTE_SHADER_EN | NVMTL_INIT_CS_W32_EN);
+    if (d->indirect) {
+        /* Stage 2 P1: SET_BASE(BASE_INDEX=1) + DISPATCH_INDIRECT(data_offset, initiator). See the header for the
+         * packet derivation and the address_lo [31:3] fold. The folded offset was bounded by validation. */
+        const uint64_t base = d->indirect_va & ~(uint64_t)(NVMTL_PM4_INDIRECT_BASE_GRANULE - 1u);
+        const uint32_t fold = (uint32_t)(d->indirect_va & (uint64_t)(NVMTL_PM4_INDIRECT_BASE_GRANULE - 1u));
+        const uint32_t data_offset = d->indirect_offset + fold;
+        emit(c, NVMTL_PKT3_SET_BASE_INDIRECT_HEADER);
+        emit(c, NVMTL_PM4_SET_BASE_BASE_INDEX_INDIRECT);
+        emit(c, (uint32_t)base);
+        emit(c, (uint32_t)(base >> 32));
+        emit(c, NVMTL_PKT3_DISPATCH_INDIRECT_HEADER);
+        emit(c, data_offset);
+        emit(c, NVMTL_INIT_INDIRECT_INITIATOR);
+    } else {
+        /* DISPATCH_DIRECT. Initiator is the proven COMPUTE_SHADER_EN plus CS_W32_EN; CS_W32_EN is derived from
+         * the shader's wave size by the validator, never from a caller bit. */
+        emit(c, NVMTL_VC_PKT3_DISPATCH);
+        emit(c, d->grid[0]);
+        emit(c, d->grid[1]);
+        emit(c, d->grid[2]);
+        emit(c, NVMTL_INIT_COMPUTE_SHADER_EN | NVMTL_INIT_CS_W32_EN);
+    }
 
     if (c->overflow || c->count_dwords != saved + need) {
         c->count_dwords = saved;
@@ -1066,7 +1128,7 @@ uint32_t nvmtl_pm4_batch_dispatch_dwords(const nvmtl_pm4_bda_dispatch *d, int ne
     if (!skip_state) n += 4u + 3u * 3u + 3u + 3u * 3u;
     if (!skip_state && stage1c_has_scratch(&d->d)) n += 7u;
     n += 3u * d->d.n_user_data;
-    n += 5u;
+    n += d->d.indirect ? (NVMTL_PM4_SET_BASE_INDIRECT_DWORDS + NVMTL_PM4_DISPATCH_INDIRECT_DWORDS) : 5u;
     return n;
 }
 
@@ -1194,6 +1256,25 @@ nvmtl_pm4_status nvmtl_pm4_batch_end(nvmtl_pm4_batch *b, size_t *out_dwords)
     (((NVMTL_EVENT_TYPE_CS_PARTIAL_FLUSH << NVMTL_EVENT_TYPE_SHIFT) & NVMTL_EVENT_TYPE_MASK) | \
      ((NVMTL_EVENT_INDEX_PARTIAL_FLUSH << NVMTL_EVENT_INDEX_SHIFT) & NVMTL_EVENT_INDEX_MASK))
 
+/* A scratch-state check shared by DISPATCH_DIRECT and DISPATCH_INDIRECT: SCRATCH_EN requires a non-zero base and
+ * a TMPRING_SIZE with non-zero WAVES/WAVESIZE; no SCRATCH_EN forbids a stale non-zero scratch state. */
+static int ib_dispatch_scratch_ok(uint32_t rsrc2, uint32_t scratch_lo, uint32_t scratch_hi, uint32_t tmpring,
+                                  int have_rsrc2, int have_scratch_lo, int have_scratch_hi, int have_tmpring)
+{
+    const int scratch_en = (rsrc2 & NVMTL_RSRC2_SCRATCH_EN) != 0;
+    if (scratch_en) {
+        if (!have_rsrc2 || !have_scratch_lo || !have_scratch_hi || !have_tmpring) return 0;
+        if ((((uint64_t)scratch_hi << 32) | (uint64_t)scratch_lo) == 0) return 0;
+        const uint32_t waves = (tmpring & NVMTL_TMPRING_WAVES_MASK) >> NVMTL_TMPRING_WAVES_SHIFT;
+        const uint32_t wavesize = (tmpring & NVMTL_TMPRING_WAVESIZE_MASK) >> NVMTL_TMPRING_WAVESIZE_SHIFT;
+        if (waves == 0 || wavesize == 0) return 0;
+        return 1;
+    }
+    if ((have_scratch_lo && scratch_lo != 0) || (have_scratch_hi && scratch_hi != 0) ||
+        (have_tmpring && tmpring != 0)) return 0;
+    return 1;
+}
+
 nvmtl_pm4_status nvmtl_pm4_validate_ib(const uint32_t *ib, size_t dwords, size_t *bad_at)
 {
     if (bad_at) *bad_at = 0;
@@ -1202,6 +1283,7 @@ nvmtl_pm4_status nvmtl_pm4_validate_ib(const uint32_t *ib, size_t dwords, size_t
 
     size_t i = 0;
     int saw_dispatch = 0;
+    int have_indirect_base = 0;
 
     /* Scratch state decoded from the SET_SH_REG writes seen so far. A dispatch with RSRC2.SCRATCH_EN must have
      * been preceded by a non-zero COMPUTE_DISPATCH_SCRATCH_BASE_LO/HI pair and a TMPRING_SIZE with non-zero
@@ -1241,29 +1323,59 @@ nvmtl_pm4_status nvmtl_pm4_validate_ib(const uint32_t *ib, size_t dwords, size_t
         case NVMTL_PKT3_OP_DISPATCH_DIRECT: {
             /* Header + dim_x, dim_y, dim_z, initiator = 5 dwords. */
             if (payload != 4u) { if (bad_at) *bad_at = i; return NVMTL_PM4_ERR_STATE; }
-            const int scratch_en = (rsrc2 & NVMTL_RSRC2_SCRATCH_EN) != 0;
-            if (scratch_en) {
-                if (!have_rsrc2 || !have_scratch_lo || !have_scratch_hi || !have_tmpring) {
-                    if (bad_at) *bad_at = i;
-                    return NVMTL_PM4_ERR_STATE;
-                }
-                if ((((uint64_t)scratch_hi << 32) | (uint64_t)scratch_lo) == 0) {
-                    if (bad_at) *bad_at = i;
-                    return NVMTL_PM4_ERR_STATE;
-                }
-                const uint32_t waves = (tmpring & NVMTL_TMPRING_WAVES_MASK) >> NVMTL_TMPRING_WAVES_SHIFT;
-                const uint32_t wavesize = (tmpring & NVMTL_TMPRING_WAVESIZE_MASK) >> NVMTL_TMPRING_WAVESIZE_SHIFT;
-                if (waves == 0 || wavesize == 0) {
-                    if (bad_at) *bad_at = i;
-                    return NVMTL_PM4_ERR_STATE;
-                }
-            } else {
-                if ((have_scratch_lo && scratch_lo != 0) || (have_scratch_hi && scratch_hi != 0) ||
-                    (have_tmpring && tmpring != 0)) {
-                    if (bad_at) *bad_at = i;
-                    return NVMTL_PM4_ERR_STATE;
-                }
+            if (!ib_dispatch_scratch_ok(rsrc2, scratch_lo, scratch_hi, tmpring,
+                                        have_rsrc2, have_scratch_lo, have_scratch_hi, have_tmpring)) {
+                if (bad_at) *bad_at = i;
+                return NVMTL_PM4_ERR_STATE;
             }
+            saw_dispatch = 1;
+            break;
+        }
+
+        case NVMTL_PKT3_OP_SET_BASE: {
+            /* Stage 2 P1: SET_BASE = header + base_index + address_lo + address_hi (4 dwords). Only the exact
+             * indirect base this encoder emits is accepted: BASE_INDEX 1, reserved address_lo low bits zero, and
+             * a non-zero address. */
+            if (payload != 3u) { if (bad_at) *bad_at = i; return NVMTL_PM4_ERR_STATE; }
+            if (ib[i + 1u] != NVMTL_PM4_SET_BASE_BASE_INDEX_INDIRECT) {
+                if (bad_at) *bad_at = i;
+                return NVMTL_PM4_ERR_STATE;
+            }
+            if (ib[i + 2u] & (NVMTL_PM4_INDIRECT_BASE_GRANULE - 1u)) {
+                if (bad_at) *bad_at = i;
+                return NVMTL_PM4_ERR_STATE;
+            }
+            if ((ib[i + 2u] | ib[i + 3u]) == 0u) {
+                if (bad_at) *bad_at = i;
+                return NVMTL_PM4_ERR_STATE;
+            }
+            have_indirect_base = 1;
+            break;
+        }
+
+        case NVMTL_PKT3_OP_DISPATCH_INDIRECT: {
+            /* Stage 2 P1: DISPATCH_INDIRECT = header + data_offset + dispatch_initiator (3 dwords). Every
+             * indirect dispatch must name its base with a preceding SET_BASE; the data_offset must be 4-byte
+             * aligned; the initiator must enable the compute shader and wave32. The scratch contract is the
+             * same as DISPATCH_DIRECT. */
+            if (payload != 2u) { if (bad_at) *bad_at = i; return NVMTL_PM4_ERR_STATE; }
+            if (!have_indirect_base) { if (bad_at) *bad_at = i; return NVMTL_PM4_ERR_STATE; }
+            if (ib[i + 1u] & (NVMTL_PM4_INDIRECT_ARGS_ALIGN - 1u)) {
+                if (bad_at) *bad_at = i;
+                return NVMTL_PM4_ERR_STATE;
+            }
+            const uint32_t initiator = ib[i + 2u];
+            if ((initiator & (NVMTL_INIT_COMPUTE_SHADER_EN | NVMTL_INIT_CS_W32_EN)) !=
+                (NVMTL_INIT_COMPUTE_SHADER_EN | NVMTL_INIT_CS_W32_EN)) {
+                if (bad_at) *bad_at = i;
+                return NVMTL_PM4_ERR_STATE;
+            }
+            if (!ib_dispatch_scratch_ok(rsrc2, scratch_lo, scratch_hi, tmpring,
+                                        have_rsrc2, have_scratch_lo, have_scratch_hi, have_tmpring)) {
+                if (bad_at) *bad_at = i;
+                return NVMTL_PM4_ERR_STATE;
+            }
+            have_indirect_base = 0;
             saw_dispatch = 1;
             break;
         }

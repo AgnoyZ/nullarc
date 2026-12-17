@@ -204,6 +204,7 @@ typedef struct {
     size_t   ib_dwords;      /* the encoded IB length, for a caller that wants to log or dump it */
     uint64_t seqno;          /* the fence sequence the transport returned */
     int      retired;        /* 1 when the fence retired within the timeout */
+    uint32_t indirect_dispatches;  /* P1: how many of the batch's dispatches were DISPATCH_INDIRECT */
 } nvmtl_native_batch_result;
 
 /* Encode the batch, run the mandatory CP packet-walk gate, and submit it on `ctx_id` through `t`, then wait for the
@@ -226,11 +227,18 @@ typedef struct {
     uint64_t cb_fallback_reason[NVMTL_NATIVE_FALLBACK_REASON_COUNT];
     uint64_t dispatches_native;
     uint64_t dispatches_radv;
+    uint64_t dispatches_native_indirect; /* P1: native PM4 DISPATCH_INDIRECT dispatches */
 } nvmtl_native_stats;
 
 static inline void nvmtl_native_stats_reset(nvmtl_native_stats *s)
 {
     if (s) memset(s, 0, sizeof *s);
+}
+
+/* P1: fold the indirect-dispatch count of a submitted batch into the native telemetry. */
+static inline void nvmtl_native_stats_note_indirect(nvmtl_native_stats *s, uint64_t n)
+{
+    if (s) s->dispatches_native_indirect += n;
 }
 
 /* Fold one finished command buffer into the counters. Pure bookkeeping. */
