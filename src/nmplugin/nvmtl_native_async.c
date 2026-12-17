@@ -178,6 +178,20 @@ typedef struct {
     uint64_t table_size;
     uint64_t table_arena_id;
 
+    /* Stage 3 Phase 5C: persistent slot-owned AIR BOs (allocated lazily, reused while the slot lives).
+     * air_arg_* holds one 1024-byte padded argument table per AIR dispatch index; scratch_* holds the GFX11
+     * compute scratch allocation for AIR dispatches that declare scratch_bytes_per_wave. */
+    uint32_t air_arg_handle;
+    uint64_t air_arg_gpu_va;
+    uint8_t *air_arg_cpu;
+    uint64_t air_arg_size;
+    uint64_t air_arg_arena_id;
+
+    uint32_t scratch_handle;
+    uint64_t scratch_gpu_va;
+    uint64_t scratch_size;
+    uint64_t scratch_arena_id;
+
     /* Per-submission bindings, acquired on submit and released after completion. */
     async_binding bindings[NVMTL_NATIVE_ASYNC_MAX_BINDINGS];
     uint32_t n_bindings;
@@ -544,6 +558,186 @@ static int async_slot_ensure_table(nvmtl_native_async *rt, async_slot *s)
     return 1;
 }
 
+static void async_slot_drop_air_arg(nvmtl_native_async *rt, async_slot *s)
+{
+    if (!rt || !s) return;
+    if (s->air_arg_handle) {
+        if (rt->t.bo_free) (void)rt->t.bo_free(rt->t.ctx, s->air_arg_handle);
+        rt->stats.bo_frees++;
+        if (s->air_arg_arena_id) async_arena_remove(rt, s->air_arg_arena_id);
+    }
+    s->air_arg_handle = 0;
+    s->air_arg_gpu_va = 0;
+    s->air_arg_cpu = NULL;
+    s->air_arg_size = 0;
+    s->air_arg_arena_id = 0;
+}
+
+static void async_slot_drop_scratch(nvmtl_native_async *rt, async_slot *s)
+{
+    if (!rt || !s) return;
+    if (s->scratch_handle) {
+        if (rt->t.bo_free) (void)rt->t.bo_free(rt->t.ctx, s->scratch_handle);
+        rt->stats.bo_frees++;
+        if (s->scratch_arena_id) async_arena_remove(rt, s->scratch_arena_id);
+    }
+    s->scratch_handle = 0;
+    s->scratch_gpu_va = 0;
+    s->scratch_size = 0;
+    s->scratch_arena_id = 0;
+}
+
+static int async_slot_ensure_air_arg(nvmtl_native_async *rt, async_slot *s, uint32_t n_dispatches)
+{
+    if (!rt || !s || !n_dispatches) return 0;
+    const uint64_t need = (uint64_t)n_dispatches * (uint64_t)NULLARC_AIR_NIR_ARG_BUFFER_MAX;
+    if (need < n_dispatches) return 0;
+    if (s->air_arg_handle && s->air_arg_size >= need) return 1;
+    async_slot_drop_air_arg(rt, s);
+    uint32_t h = 0;
+    uint64_t va = 0, got = 0;
+    if (!async_bo_alloc(rt, need, 4096u, 0, &h, &va, &got) || got < need) {
+        if (h) {
+            if (rt->t.bo_free) (void)rt->t.bo_free(rt->t.ctx, h);
+            rt->stats.bo_frees++;
+        }
+        return 0;
+    }
+    void *cpu = rt->maps.bo_cpu_map ? rt->maps.bo_cpu_map(rt->maps.ctx, h) : NULL;
+    if (!cpu) {
+        if (rt->t.bo_free) (void)rt->t.bo_free(rt->t.ctx, h);
+        rt->stats.bo_frees++;
+        return 0;
+    }
+    uint64_t aid = 0;
+    if (!async_arena_add(rt, h, va, got, cpu, 1, &aid, NULL)) {
+        if (rt->t.bo_free) (void)rt->t.bo_free(rt->t.ctx, h);
+        rt->stats.bo_frees++;
+        return 0;
+    }
+    memset(cpu, 0, (size_t)got);
+    s->air_arg_handle = h;
+    s->air_arg_gpu_va = va;
+    s->air_arg_cpu = (uint8_t *)cpu;
+    s->air_arg_size = got;
+    s->air_arg_arena_id = aid;
+    return 1;
+}
+
+static int async_slot_ensure_scratch(nvmtl_native_async *rt, async_slot *s, uint64_t need)
+{
+    if (!rt || !s || !need) return 0;
+    if (s->scratch_handle && s->scratch_size >= need) return 1;
+    async_slot_drop_scratch(rt, s);
+    uint32_t h = 0;
+    uint64_t va = 0, got = 0;
+    if (!async_bo_alloc(rt, need, NVMTL_GFX11_SCRATCH_ALIGN, 0, &h, &va, &got) || got < need ||
+        (va & (NVMTL_GFX11_SCRATCH_ALIGN - 1u)) != 0u) {
+        if (h) {
+            if (rt->t.bo_free) (void)rt->t.bo_free(rt->t.ctx, h);
+            rt->stats.bo_frees++;
+        }
+        return 0;
+    }
+    void *cpu = rt->maps.bo_cpu_map ? rt->maps.bo_cpu_map(rt->maps.ctx, h) : NULL;
+    uint64_t aid = 0;
+    if (!async_arena_add(rt, h, va, got, cpu, 1, &aid, NULL)) {
+        if (rt->t.bo_free) (void)rt->t.bo_free(rt->t.ctx, h);
+        rt->stats.bo_frees++;
+        return 0;
+    }
+    s->scratch_handle = h;
+    s->scratch_gpu_va = va;
+    s->scratch_size = got;
+    s->scratch_arena_id = aid;
+    return 1;
+}
+
+/* Validate one AIR layout against the bounded runtime contract. Mirrors the loader's compiled-layout rules so
+ * a synthetic caller cannot hand the encoder an overlapping/holey/out-of-range slot list. */
+static nvmtl_pm4_status async_air_layout_validate(const nvmtl_native_async_air_layout *l, uint32_t n_buffers)
+{
+    if (!l) return NVMTL_PM4_ERR_ARG;
+    if (l->n_buffers > NULLARC_AIR_NIR_MAX_BUFFERS || l->n_scalars > NULLARC_AIR_NIR_MAX_SCALARS ||
+        l->n_arg_slots > NULLARC_AIR_NIR_MAX_SLOTS)
+        return NVMTL_PM4_ERR_STATE;
+    if (l->n_buffers > n_buffers) return NVMTL_PM4_ERR_STATE;
+    if (l->n_arg_slots != l->n_buffers + l->n_scalars) return NVMTL_PM4_ERR_STATE;
+    for (uint32_t k = 0; k < l->n_buffers; k++)
+        if (l->buffer_index[k] >= n_buffers) return NVMTL_PM4_ERR_STATE;
+
+    uint64_t seen_b = 0, seen_s = 0;
+    if (l->arg_abi == NULLARC_AIR_NIR_LAYOUT_DIRECT) {
+        if (l->user_sgpr_count == 0u || l->user_sgpr_count > NVMTL_PM4_MAX_USER_DATA ||
+            l->user_sgpr_count != l->n_buffers * 2u + l->n_scalars || l->arg_buffer_bytes != 0u)
+            return NVMTL_PM4_ERR_STATE;
+        uint32_t mask = 0;
+        for (uint32_t i = 0; i < l->n_arg_slots; i++) {
+            const nullarc_air_nir_arg_slot *s = &l->slots[i];
+            uint32_t want;
+            if (s->kind == NULLARC_AIR_NIR_SLOT_BUFFER) {
+                want = 2u;
+                if (s->index >= l->n_buffers || (seen_b & (1ull << s->index))) return NVMTL_PM4_ERR_STATE;
+                seen_b |= 1ull << s->index;
+            } else if (s->kind == NULLARC_AIR_NIR_SLOT_SCALAR) {
+                want = 1u;
+                if (s->index >= l->n_scalars || (seen_s & (1ull << s->index))) return NVMTL_PM4_ERR_STATE;
+                seen_s |= 1ull << s->index;
+            } else {
+                return NVMTL_PM4_ERR_STATE;
+            }
+            if (s->size != want || s->offset + s->size > l->user_sgpr_count) return NVMTL_PM4_ERR_STATE;
+            for (uint32_t w = 0; w < s->size; w++) {
+                if (mask & (1u << (s->offset + w))) return NVMTL_PM4_ERR_STATE;
+                mask |= 1u << (s->offset + w);
+            }
+        }
+        const uint32_t full = (1u << l->user_sgpr_count) - 1u;
+        const uint64_t all_b = l->n_buffers ? ((1ull << l->n_buffers) - 1ull) : 0ull;
+        const uint64_t all_s = l->n_scalars ? ((1ull << l->n_scalars) - 1ull) : 0ull;
+        if (mask != full || seen_b != all_b || seen_s != all_s) return NVMTL_PM4_ERR_STATE;
+    } else if (l->arg_abi == NULLARC_AIR_NIR_LAYOUT_ARG_TABLE) {
+        if (l->user_sgpr_count != 2u || l->arg_buffer_bytes == 0u ||
+            l->arg_buffer_bytes > NULLARC_AIR_NIR_ARG_BUFFER_MAX ||
+            (l->arg_buffer_bytes & (NULLARC_AIR_NIR_ARG_BUFFER_ALIGN - 1u)) != 0u)
+            return NVMTL_PM4_ERR_STATE;
+        for (uint32_t i = 0; i < l->n_arg_slots; i++) {
+            const nullarc_air_nir_arg_slot *s = &l->slots[i];
+            uint32_t want;
+            if (s->kind == NULLARC_AIR_NIR_SLOT_BUFFER) {
+                want = 8u;
+                if (s->index >= l->n_buffers || (seen_b & (1ull << s->index))) return NVMTL_PM4_ERR_STATE;
+                seen_b |= 1ull << s->index;
+            } else if (s->kind == NULLARC_AIR_NIR_SLOT_SCALAR) {
+                want = 4u;
+                if (s->index >= l->n_scalars || (seen_s & (1ull << s->index))) return NVMTL_PM4_ERR_STATE;
+                seen_s |= 1ull << s->index;
+            } else {
+                return NVMTL_PM4_ERR_STATE;
+            }
+            if (s->size != want || (s->offset & (want - 1u)) != 0u ||
+                s->offset + s->size > l->arg_buffer_bytes)
+                return NVMTL_PM4_ERR_STATE;
+        }
+        const uint64_t all_b = l->n_buffers ? ((1ull << l->n_buffers) - 1ull) : 0ull;
+        const uint64_t all_s = l->n_scalars ? ((1ull << l->n_scalars) - 1ull) : 0ull;
+        if (seen_b != all_b || seen_s != all_s) return NVMTL_PM4_ERR_STATE;
+    } else {
+        return NVMTL_PM4_ERR_STATE;
+    }
+
+    if (l->scratch_bytes_per_wave == 0u) {
+        if (l->scratch_size != 0u) return NVMTL_PM4_ERR_SCRATCH;
+    } else {
+        if ((l->scratch_bytes_per_wave % NVMTL_GFX11_SCRATCH_GRANULE) != 0u || l->scratch_size == 0u)
+            return NVMTL_PM4_ERR_SCRATCH;
+        uint32_t tmpring = 0;
+        if (nvmtl_pm4_gfx11_tmpring(l->scratch_bytes_per_wave, l->scratch_size, &tmpring, NULL) != NVMTL_PM4_OK)
+            return NVMTL_PM4_ERR_SCRATCH;
+    }
+    return NVMTL_PM4_OK;
+}
+
 static void async_slot_release_bindings(nvmtl_native_async *rt, async_slot *s)
 {
     if (!rt || !s) return;
@@ -607,6 +801,28 @@ static nvmtl_pm4_status async_prevalidate(const nvmtl_native_async_submit_desc *
         const nvmtl_native_async_dispatch *ad = &desc->dispatches[i];
         nvmtl_pm4_stage1c_dispatch probe = ad->d;
         memset(probe.user_data, 0, sizeof probe.user_data);
+        if (ad->air) {
+            if (ad->set0_ptr_sgprs || ad->n_set0_bindings || ad->n_bda_buffers || ad->bda_has_scalar ||
+                ad->n_scalars)
+                return NVMTL_PM4_ERR_STATE;
+            if (ad->d.wave_size != 32u) return NVMTL_PM4_ERR_WAVE_SIZE;
+            const nvmtl_pm4_status ast =
+                async_air_layout_validate(&ad->air_layout, desc->n_buffers);
+            if (ast != NVMTL_PM4_OK) return ast;
+            probe.n_user_data = ad->air_layout.arg_abi == NULLARC_AIR_NIR_LAYOUT_DIRECT
+                ? ad->air_layout.user_sgpr_count : 2u;
+            probe.scratch_bytes_per_wave = ad->air_layout.scratch_bytes_per_wave;
+            if (probe.scratch_bytes_per_wave) {
+                probe.scratch_va = 0x1000ull;   /* validate-only placeholder: aligned, non-zero */
+                probe.scratch_size = ad->air_layout.scratch_size;
+            } else {
+                probe.scratch_va = 0;
+                probe.scratch_size = 0;
+            }
+            const nvmtl_pm4_status st = nvmtl_pm4_stage1c_validate(&probe);
+            if (st != NVMTL_PM4_OK) return st;
+            continue;
+        }
         if (ad->set0_ptr_sgprs) {
             if (ad->set0_ptr_sgprs != 1u && ad->set0_ptr_sgprs != 2u) return NVMTL_PM4_ERR_STATE;
             if (ad->n_set0_bindings == 0 || ad->n_set0_bindings > NVMTL_PM4_SET0_MAX_BINDINGS)
@@ -823,6 +1039,8 @@ static void async_free_owned_resources(nvmtl_native_async *rt)
             rt->stats.bo_frees++;
         }
         if (s->table_arena_id) async_arena_remove(rt, s->table_arena_id);
+        async_slot_drop_air_arg(rt, s);
+        async_slot_drop_scratch(rt, s);
         s->ib_handle = 0; s->table_handle = 0;
         s->ib_arena_id = 0; s->table_arena_id = 0;
     }
@@ -1061,10 +1279,31 @@ nvmtl_pm4_status nvmtl_native_async_submit(nvmtl_native_async *rt, const nvmtl_n
     async_slot_reset_transient(s);
 
     int need_table = 0;
+    int need_air_arg = 0;
+    uint64_t need_air_scratch = 0;
+    uint32_t air_dispatches = 0;
     for (uint32_t i = 0; i < desc->n_dispatches; i++) {
-        if (desc->dispatches[i].set0_ptr_sgprs) { need_table = 1; break; }
+        const nvmtl_native_async_dispatch *ad = &desc->dispatches[i];
+        if (ad->set0_ptr_sgprs) need_table = 1;
+        if (ad->air) {
+            air_dispatches++;
+            if (ad->air_layout.arg_abi == NULLARC_AIR_NIR_LAYOUT_ARG_TABLE) need_air_arg = 1;
+            if (ad->air_layout.scratch_bytes_per_wave &&
+                ad->air_layout.scratch_size > need_air_scratch)
+                need_air_scratch = ad->air_layout.scratch_size;
+        }
     }
     if (need_table && !async_slot_ensure_table(rt, s)) {
+        async_slot_reset_transient(s);
+        pthread_mutex_unlock(&rt->lock);
+        return NVMTL_PM4_ERR_STATE;
+    }
+    if (need_air_arg && !async_slot_ensure_air_arg(rt, s, desc->n_dispatches)) {
+        async_slot_reset_transient(s);
+        pthread_mutex_unlock(&rt->lock);
+        return NVMTL_PM4_ERR_STATE;
+    }
+    if (need_air_scratch && !async_slot_ensure_scratch(rt, s, need_air_scratch)) {
         async_slot_reset_transient(s);
         pthread_mutex_unlock(&rt->lock);
         return NVMTL_PM4_ERR_STATE;
@@ -1141,7 +1380,38 @@ nvmtl_pm4_status nvmtl_native_async_submit(nvmtl_native_async *rt, const nvmtl_n
             fail_st = NVMTL_PM4_ERR_STATE;
             goto rollback;
         }
-        if (ad->set0_ptr_sgprs) {
+        if (ad->air) {
+            const nvmtl_native_async_air_layout *l = &ad->air_layout;
+            for (uint32_t k = 0; k < l->n_buffers; k++) {
+                const uint32_t idx = l->buffer_index[k];
+                if (idx >= s->n_bindings) { fail_st = NVMTL_PM4_ERR_STATE; goto rollback; }
+                const async_binding *sb = &s->bindings[idx];
+                if (!async_arena_owner(rt, sb->gpu_va) || async_poison_hits(rt, sb->gpu_va)) {
+                    rt->stats.vmid_refusals++;
+                    fail_st = NVMTL_PM4_ERR_STATE;
+                    goto rollback;
+                }
+            }
+            if (l->arg_abi == NULLARC_AIR_NIR_LAYOUT_ARG_TABLE) {
+                const uint64_t table_va = s->air_arg_gpu_va +
+                    (uint64_t)i * (uint64_t)NULLARC_AIR_NIR_ARG_BUFFER_MAX;
+                if (!s->air_arg_handle ||
+                    table_va + (uint64_t)l->arg_buffer_bytes > s->air_arg_gpu_va + s->air_arg_size ||
+                    !async_arena_owner(rt, table_va) || async_poison_hits(rt, table_va)) {
+                    rt->stats.vmid_refusals++;
+                    fail_st = NVMTL_PM4_ERR_STATE;
+                    goto rollback;
+                }
+            }
+            if (l->scratch_bytes_per_wave) {
+                if (!s->scratch_handle || s->scratch_size < l->scratch_size ||
+                    !async_arena_owner(rt, s->scratch_gpu_va) || async_poison_hits(rt, s->scratch_gpu_va)) {
+                    rt->stats.vmid_refusals++;
+                    fail_st = NVMTL_PM4_ERR_STATE;
+                    goto rollback;
+                }
+            }
+        } else if (ad->set0_ptr_sgprs) {
             const uint64_t table_va = s->table_gpu_va +
                 (uint64_t)i * NVMTL_NATIVE_ASYNC_TABLE_STRIDE;
             if (!async_arena_owner(rt, table_va) || async_poison_hits(rt, table_va) ||
@@ -1183,7 +1453,73 @@ nvmtl_pm4_status nvmtl_native_async_submit(nvmtl_native_async *rt, const nvmtl_n
         if (st != NVMTL_PM4_OK) { fail_st = NVMTL_PM4_ERR_STATE; goto rollback; }
         for (uint32_t i = 0; i < desc->n_dispatches; i++) {
             const nvmtl_native_async_dispatch *ad = &desc->dispatches[i];
-            if (ad->set0_ptr_sgprs) {
+            if (ad->air) {
+                const nvmtl_native_async_air_layout *l = &ad->air_layout;
+                nvmtl_pm4_stage1c_dispatch p = ad->d;
+                memset(p.user_data, 0, sizeof p.user_data);
+                if (l->arg_abi == NULLARC_AIR_NIR_LAYOUT_DIRECT) {
+                    for (uint32_t k = 0; k < l->n_arg_slots; k++) {
+                        const nullarc_air_nir_arg_slot *sl = &l->slots[k];
+                        if (sl->kind == NULLARC_AIR_NIR_SLOT_BUFFER) {
+                            const uint32_t idx = l->buffer_index[sl->index];
+                            if (idx >= s->n_bindings) {
+                                nvmtl_pm4_batch_abort(&batch);
+                                fail_st = NVMTL_PM4_ERR_STATE;
+                                goto rollback;
+                            }
+                            const uint64_t va = s->bindings[idx].gpu_va;
+                            p.user_data[sl->offset] = (uint32_t)(va & 0xFFFFFFFFu);
+                            p.user_data[sl->offset + 1u] = (uint32_t)(va >> 32);
+                        } else {
+                            p.user_data[sl->offset] = l->scalar[sl->index];
+                        }
+                    }
+                    p.n_user_data = l->user_sgpr_count;
+                } else {
+                    const uint64_t table_va = s->air_arg_gpu_va +
+                        (uint64_t)i * (uint64_t)NULLARC_AIR_NIR_ARG_BUFFER_MAX;
+                    uint8_t *tbl = s->air_arg_cpu
+                        ? s->air_arg_cpu + (size_t)i * NULLARC_AIR_NIR_ARG_BUFFER_MAX : NULL;
+                    if (!tbl ||
+                        (uint64_t)(size_t)i * NULLARC_AIR_NIR_ARG_BUFFER_MAX + l->arg_buffer_bytes >
+                            s->air_arg_size) {
+                        nvmtl_pm4_batch_abort(&batch);
+                        fail_st = NVMTL_PM4_ERR_STATE;
+                        goto rollback;
+                    }
+                    memset(tbl, 0, l->arg_buffer_bytes);
+                    for (uint32_t k = 0; k < l->n_arg_slots; k++) {
+                        const nullarc_air_nir_arg_slot *sl = &l->slots[k];
+                        if (sl->kind == NULLARC_AIR_NIR_SLOT_BUFFER) {
+                            const uint32_t idx = l->buffer_index[sl->index];
+                            if (idx >= s->n_bindings) {
+                                nvmtl_pm4_batch_abort(&batch);
+                                fail_st = NVMTL_PM4_ERR_STATE;
+                                goto rollback;
+                            }
+                            const uint64_t va = s->bindings[idx].gpu_va;
+                            memcpy(tbl + sl->offset, &va, sizeof va);
+                        } else {
+                            const uint32_t w = l->scalar[sl->index];
+                            memcpy(tbl + sl->offset, &w, sizeof w);
+                        }
+                    }
+                    p.user_data[0] = (uint32_t)(table_va & 0xFFFFFFFFu);
+                    p.user_data[1] = (uint32_t)(table_va >> 32);
+                    p.n_user_data = 2u;
+                }
+                if (l->scratch_bytes_per_wave) {
+                    p.scratch_bytes_per_wave = l->scratch_bytes_per_wave;
+                    p.scratch_va = s->scratch_gpu_va;
+                    p.scratch_size = l->scratch_size;
+                }
+                nvmtl_pm4_bda_dispatch bd;
+                memset(&bd, 0, sizeof bd);
+                bd.d = p;
+                bd.need_barrier = ad->need_barrier;
+                bd.same_pipeline = ad->same_pipeline;
+                st = nvmtl_pm4_batch_append_dispatch_bda(&batch, &bd, ad->need_barrier);
+            } else if (ad->set0_ptr_sgprs) {
                 nvmtl_pm4_set0_table tbl;
                 if (!async_build_set0_table(rt, s, ad, i, &tbl)) {
                     nvmtl_pm4_batch_abort(&batch);
@@ -1253,6 +1589,7 @@ nvmtl_pm4_status nvmtl_native_async_submit(nvmtl_native_async *rt, const nvmtl_n
     s->in_use = 1;
     rt->stats.submits++;
     rt->stats.dispatches += desc->n_dispatches;
+    rt->stats.air_dispatches += air_dispatches;
     rt->stats.ib_dwords_total += s->ib_dwords;
 
     const int can_submit = (rt->n_submitted == rt->count) &&

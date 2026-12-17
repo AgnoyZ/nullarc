@@ -53,6 +53,10 @@ LOADER_TEST_C = ROOT / "tests/test_air_nir_loader.c"
 LOADER_BIN = ROOT / "build/tests/test_air_nir_loader"
 MAKEFILE = ROOT / "Makefile"
 DOC = ROOT / "docs/STAGE3-AIR-NIR-PHASE5.md"
+DOC5C = ROOT / "docs/STAGE3-AIR-NIR-PHASE5C.md"
+ASYNC_H = ROOT / "src/nmplugin/nvmtl_native_async.h"
+ASYNC_C = ROOT / "src/nmplugin/nvmtl_native_async.c"
+HARNESS_MM = ROOT / "tools/native_compute_metal_e2e.mm"
 
 MESA_DIR = os.environ.get("MESA_DIR", "")
 MESA_BUILD = os.environ.get("MESA_BUILD", "")
@@ -480,6 +484,64 @@ void nullarc_air_nir_result_free(nullarc_air_nir_result *out) {
         self.assertEqual(tel["dlopen_ok"], 1)
 
 
+class Phase5CContractTests(unittest.TestCase):
+    """Stage 3 Phase 5C: AIR ISA execution wired into the native async PM4 dispatch path."""
+
+    def test_loader_exposes_layout_binding_map_and_dispatch_telemetry(self):
+        h = read(LOADER_H)
+        c = strip_c_comments(read(LOADER_C))
+        for needle in ("nvmtl_air_nir_layout", "nvmtl_air_nir_get_layout",
+                       "nvmtl_air_nir_note_dispatch", "dispatches_air_nir",
+                       "buffer_binding", "scalar_binding", "layout_valid"):
+            self.assertIn(needle, h, needle)
+        for needle in ("air_parse_bindings", "air.location_index", "layout_valid",
+                       "g_loader.tel.dispatches_air_nir"):
+            self.assertIn(needle, c, needle)
+
+    def test_native_async_runtime_encodes_air_direct_arg_table_and_scratch(self):
+        h = read(ASYNC_H)
+        c = strip_c_comments(read(ASYNC_C))
+        for needle in ("nvmtl_native_async_air_layout", "air_layout", "air;",
+                       "NULLARC_AIR_NIR_LAYOUT_DIRECT", "_ARG_TABLE",
+                       "scratch_bytes_per_wave", "air_dispatches"):
+            self.assertIn(needle, h, needle)
+        for needle in ("async_air_layout_validate", "async_slot_ensure_air_arg",
+                       "async_slot_ensure_scratch", "NULLARC_AIR_NIR_SLOT_BUFFER",
+                       "NULLARC_AIR_NIR_SLOT_SCALAR", "air_arg_gpu_va", "scratch_gpu_va",
+                       "p.n_user_data = l->user_sgpr_count", "p.user_data[0] = (uint32_t)(table_va",
+                       "p.scratch_va = s->scratch_gpu_va", "rt->stats.air_dispatches += air_dispatches"):
+            self.assertIn(needle, c, needle)
+
+    def test_driver_uploads_air_isa_into_vmid_b_and_falls_back_closed(self):
+        vk = read(VK_C)
+        vk_c = strip_c_comments(vk)
+        for needle in ("nvmtl_native_air_var", "nvmtl_vk_native_air_plan_build",
+                       "nvmtl_vk_native_air_ensure_isa", "nvmtl_air_nir_get_layout",
+                       "nvmtl_native_async_register_shader", "nvmtl_air_nir_note_dispatch",
+                       'nvmtl_wave_parse(getenv("NVMTL_COMPUTE_WAVE_SIZE")) == 32',
+                       "use_air", "air_plans"):
+            self.assertIn(needle, vk_c, needle)
+        # The AIR plan only becomes active when every dispatch/plan/ISA build succeeded; otherwise the existing
+        # Set-0 path runs unchanged.
+        commit = vk_c[vk_c.index("int nvmtl_vk_native_commit("):]
+        self.assertIn("if (ok) {\n                use_air = 1;", commit)
+        self.assertIn("if (!use_air) {", commit)
+        self.assertIn("if (use_air) nvmtl_air_nir_note_dispatch(rec->n_disp);", commit)
+        # AIR layout binding checks live in the plan builder (fail closed to Set-0 on any mismatch).
+        plan = vk_c[vk_c.index("nvmtl_vk_native_air_plan_build("):]
+        for needle in ("buffer_binding", "scalar_binding", "scalar_bytes", "buffer_type_size",
+                       "buffer_type_align", "scratch_bytes_per_wave", "nvmtl_pm4_gfx11_tmpring",
+                       "dd->tg", "c->tg"):
+            self.assertIn(needle, plan, needle)
+
+    def test_metal_e2e_harness_exposes_dispatches_air_nir(self):
+        h = read(HARNESS_MM)
+        self.assertIn("dispatches_air_nir", h)
+        self.assertIn("dispatches_air_nir=%llu", h)
+        self.assertIn("at.tel.dispatches_air_nir == 0", h)
+        self.assertIn("at.tel.dispatches_air_nir != 0", h)
+
+
 class MakefileTests(unittest.TestCase):
     def setUp(self):
         self.mk = read(MAKEFILE)
@@ -535,15 +597,26 @@ class DocsTests(unittest.TestCase):
                        "Phase 5B", "NMTrustList.kext", "argument-table", "scratch"):
             self.assertIn(needle, text, needle)
 
+    def test_phase5c_doc_exists_and_covers_required_sections(self):
+        self.assertTrue(DOC5C.is_file(), "docs/STAGE3-AIR-NIR-PHASE5C.md is missing")
+        text = read(DOC5C)
+        for needle in ("Phase 5C", "dispatches_air_nir", "396", "R_00B840", "R_00B844",
+                       "TMPRING_SIZE", "NMTrustList.kext", "AuxiliaryKernelExtensions.kc",
+                       "rollback-phase5c.sh", "argument-table", "Native Set-0", "RADV",
+                       "NVMTL_AIR_COMPILER=nir", "WindowServer", "phx-build"):
+            self.assertIn(needle, text, needle)
+
 
 class PrivacyRawTests(unittest.TestCase):
     """RAW text audit: comments and doc prose included, no comment stripping, so an identifier cannot hide."""
 
     def _raw_paths(self):
         paths = [ABI_H, LOADER_H, LOADER_C, DYLIB_C, DYLIB_BUILD, LOADER_TEST_C,
-                 Path(__file__).resolve(), NATIVE_C, NATIVE_H, VK_C, VK_H, DEVICE_M]
-        if DOC.is_file():
-            paths.append(DOC)
+                 Path(__file__).resolve(), NATIVE_C, NATIVE_H, VK_C, VK_H, DEVICE_M,
+                 ASYNC_H, ASYNC_C, HARNESS_MM]
+        for doc in (DOC, DOC5C):
+            if doc.is_file():
+                paths.append(doc)
         for name in ("vecadd.ll", "simdgroup_reduce.ll", "ptr_phi_store.ll",
                      "helper_inline_basic.ll", "wide_arg_buffer.ll"):
             paths.append(FIXTURES / name)
@@ -599,6 +672,14 @@ class PrivacyRawTests(unittest.TestCase):
 @unittest.skipUnless(MESA_DIR and MESA_BUILD, "MESA_DIR/MESA_BUILD not set: Mesa is outside the repository")
 class MesaIntegrationTests(unittest.TestCase):
     """Build the real dylib and compile Phase 4A/4B fixtures through dlopen into validated PM4 IBs."""
+
+    EXPECTED_BINDINGS = {
+        "vecadd.ll": "0,1,2;3",
+        "simdgroup_reduce.ll": "0,1;2",
+        "ptr_phi_store.ll": "0;1",
+        "helper_inline_basic.ll": "0;1",
+        "wide_arg_buffer.ll": "0,1,2,3,4,5,6,7,8;9,10,11,12",
+    }
 
     CASES = [
         # fixture, tg, instructions, vgprs, sgprs, lds, rsrc1, rsrc2, rsrc3, user_sgpr, scratch,
@@ -688,6 +769,8 @@ class MesaIntegrationTests(unittest.TestCase):
                 self.assertEqual(int(status["n_scalars"]), ns)
                 self.assertEqual(int(status["n_slots"]), nslots)
                 self.assertEqual(int(status["arg_buffer_bytes"]), tbytes)
+                self.assertEqual(status["layout_valid"], "1")
+                self.assertEqual(status["bindings"], self.EXPECTED_BINDINGS[fixture])
                 self.assertEqual(status["layout_ok"], "1")
                 self.assertEqual(status["pm4_rc"], "0")
                 self.assertEqual(int(status["ib_dwords"]), ib_dwords)
