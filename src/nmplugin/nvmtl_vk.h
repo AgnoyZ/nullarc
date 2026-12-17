@@ -34,6 +34,17 @@ typedef struct {
     int ready;
     int failed;
 } nvmtl_native_var;
+/* Stage 3 Phase 5C: one compiled AIR -> NIR -> ACO Wave32 variant per (pipeline, threadgroup shape), with its
+ * ISA uploaded to a VMID B executable BO. The compiled result owns the dispatch layout metadata and the ISA
+ * bytes; isa_gpu_va is filled lazily at commit through nvmtl_native_async_register_shader. */
+#define NVMTL_NATIVE_MAX_AIR_VAR 8
+typedef struct {
+    uint32_t tg[3];
+    void    *compiled;       /* nvmtl_air_nir_compiled*, owned by the pipeline */
+    uint64_t isa_gpu_va;     /* 256-byte-aligned VMID B address of the executable ISA BO (0 until uploaded) */
+    int      ready;
+    int      failed;
+} nvmtl_native_air_var;
 typedef struct { void *rp; void *pipe; void *layout; int has_depth; uint32_t dfmt; uint32_t stex_hi[2];
     void *rpv[4]; uint32_t cfmt;
     void *mod; uint32_t nvar, capvar; struct nvmtl_cvar { uint32_t l[3]; void *pipe; } *var;
@@ -83,9 +94,11 @@ typedef struct { void *rp; void *pipe; void *layout; int has_depth; uint32_t dfm
      * process; the default path allocates nothing and never calls dlopen. native_air_compiled caches the last
      * compile result for native_air_tg; any failure leaves the existing SPIR-V/RADV path in charge. */
     char  *native_air_ll;
-    void  *native_air_compiled;      /* nvmtl_air_nir_compiled*, freed in nvmtl_pipeline_native_free */
+    void  *native_air_compiled;      /* legacy alias to the most recent native_air_var[].compiled (not separately owned) */
     uint32_t native_air_tg[3];
     int    native_air_attempted;
+    nvmtl_native_air_var native_air_var[NVMTL_NATIVE_MAX_AIR_VAR];
+    uint32_t n_native_air_var;
     nvmtl_native_var native_var[NVMTL_NATIVE_MAX_VAR];
     uint32_t n_native_var;
 } nvk_pipeline;

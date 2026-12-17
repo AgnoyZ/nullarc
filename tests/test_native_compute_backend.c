@@ -3834,6 +3834,10 @@ typedef struct {
     uint64_t high_next;
     struct { uint32_t handle; uint64_t gpu_va, size; void *mem; int live, high; } bo[HOST_MOCK_MAX_BOS];
     uint32_t n_bo;
+    /* Stage 3 Phase 5C: copy of the last submitted IB dwords so AIR tests can inspect its USER_DATA/scratch. */
+    uint32_t last_ib_dwords;
+    uint64_t last_ib_va;
+    uint32_t last_ib[4096];
 } host_mock;
 
 #define HOST_MOCK_LOW_BASE  0x0000000100000000ull
@@ -3971,6 +3975,19 @@ static int host_mock_submit_ib(void *ctx, uint32_t ctx_id, uint64_t ib_gpu_va, u
     if (!m || !seqno || ctx_id != 1 || !ib_dwords || (ib_gpu_va & 3u)) return 0;
     pthread_mutex_lock(&m->lock);
     if (m->fail_submit) { pthread_mutex_unlock(&m->lock); return 0; }
+    if (ib_dwords <= 4096) {
+        for (uint32_t i = 0; i < m->n_bo; i++) {
+            const uint64_t va = m->bo[i].gpu_va;
+            if (m->bo[i].live && ib_gpu_va >= va &&
+                ib_gpu_va + (uint64_t)ib_dwords * 4u <= va + m->bo[i].size) {
+                memcpy(m->last_ib, (const uint8_t *)m->bo[i].mem + (size_t)(ib_gpu_va - va),
+                       (size_t)ib_dwords * 4u);
+                m->last_ib_dwords = ib_dwords;
+                m->last_ib_va = ib_gpu_va;
+                break;
+            }
+        }
+    }
     const uint64_t seq = ++m->next_seqno;
     m->submit_count++;
     if (m->auto_retire) m->retired_seqno = seq;
@@ -4984,6 +5001,246 @@ static void test_set0_storage_kernels_async_dispatch_offline(void)
 }
 
 
+/* ---- Stage 3 Phase 5C: AIR-layout dispatch encoding through the async runtime -------------------------------- */
+
+static int test_find_set_sh_reg(const uint32_t *ib, size_t dwords, uint32_t sh_reg, uint32_t *value)
+{
+    int found = 0;
+    size_t i = 0;
+    while (i < dwords) {
+        const uint32_t h = ib[i];
+        const uint32_t op = (h >> 8) & 0xFFu;
+        const uint32_t payload = ((h >> 16) & 0x3FFFu) + 1u;
+        if (i + 1u + payload > dwords) break;
+        if (op == NVMTL_PKT3_OP_SET_SH_REG && payload >= 2u) {
+            const uint32_t reg = ib[i + 1u];
+            const uint32_t nvals = payload - 1u;
+            for (uint32_t k = 0; k < nvals; k++) {
+                if (reg + k == sh_reg) {
+                    if (value) *value = ib[i + 2u + k];
+                    found = 1;
+                }
+            }
+        }
+        i += 1u + payload;
+    }
+    return found;
+}
+
+static void test_async_runtime_air_direct(void)
+{
+    host_mock m;
+    host_mock_init(&m);
+    nvmtl_native_async *rt = NULL;
+    CHECK(s2d_open(&m, &rt, 1000000000ull) == 0);
+    if (!rt) { host_mock_destroy(&m); return; }
+
+    uint64_t isa_va = 0;
+    CHECK(nvmtl_native_async_register_shader(rt, nvmtl_gfx1103_vecadd_u32_isa,
+                                             NVMTL_GFX1103_VECADD_U32_ISA_DWORDS, &isa_va) == 0);
+
+    uint32_t a[S2D_N], b[S2D_N], c[S2D_N];
+    s2d_fill_inputs(a, b, c);
+    const nvmtl_native_async_buffer bufs[3] = {
+        { a, S2D_BYTES, S2D_POISON_BASE + 0x1100u, 1, 0, 0, 0, 0 },
+        { b, S2D_BYTES, S2D_POISON_BASE + 0x2200u, 1, 0, 0, 0, 0 },
+        { c, S2D_BYTES, S2D_POISON_BASE + 0x3300u, 0, 1, 0, 0, 0 },
+    };
+    nvmtl_native_async_dispatch ad;
+    memset(&ad, 0, sizeof ad);
+    ad.d.isa = nvmtl_gfx1103_vecadd_u32_isa;
+    ad.d.isa_dwords = NVMTL_GFX1103_VECADD_U32_ISA_DWORDS;
+    ad.d.isa_gpu_va = isa_va;
+    ad.d.rsrc1 = NVMTL_GFX1103_VECADD_U32_RSRC1;
+    ad.d.rsrc2 = NVMTL_GFX1103_VECADD_U32_RSRC2;
+    ad.d.rsrc3 = NVMTL_GFX1103_VECADD_U32_RSRC3;
+    ad.d.resource_limits = 0;
+    ad.d.wave_size = 32;
+    ad.d.tg_size[0] = 64; ad.d.tg_size[1] = 1; ad.d.tg_size[2] = 1;
+    ad.d.grid[0] = 1; ad.d.grid[1] = 1; ad.d.grid[2] = 1;
+    ad.air = 1;
+    nvmtl_native_async_air_layout *l = &ad.air_layout;
+    l->arg_abi = NULLARC_AIR_NIR_LAYOUT_DIRECT;
+    l->user_sgpr_count = 7;
+    l->n_buffers = 3;
+    l->n_scalars = 1;
+    l->n_arg_slots = 4;
+    for (uint32_t k = 0; k < 3; k++) {
+        l->slots[k] = (nullarc_air_nir_arg_slot){ NULLARC_AIR_NIR_SLOT_BUFFER, k, k * 2u, 2u };
+        l->buffer_index[k] = k;
+    }
+    l->slots[3] = (nullarc_air_nir_arg_slot){ NULLARC_AIR_NIR_SLOT_SCALAR, 0, 6u, 1u };
+    l->scalar[0] = 0x89ABCDEFu;
+
+    nvmtl_native_async_submit_desc desc;
+    memset(&desc, 0, sizeof desc);
+    desc.buffers = bufs; desc.n_buffers = 3;
+    desc.dispatches = &ad; desc.n_dispatches = 1;
+    uint64_t seq = 0;
+    CHECK(nvmtl_native_async_submit(rt, &desc, &seq) == NVMTL_PM4_OK);
+    CHECK(seq != 0);
+    CHECK(nvmtl_native_async_wait(rt, 5000000000ull) == 0);
+    nvmtl_native_async_stats st;
+    nvmtl_native_async_stats_get(rt, &st);
+    CHECK_EQ_U32((uint32_t)st.air_dispatches, 1u);
+    CHECK_EQ_U32((uint32_t)st.dispatches, 1u);
+
+    CHECK_EQ_U32(m.last_ib_dwords, 89u);
+    uint32_t ud[8];
+    memset(ud, 0, sizeof ud);
+    for (uint32_t k = 0; k < 7; k++)
+        CHECK(test_find_set_sh_reg(m.last_ib, m.last_ib_dwords, NVMTL_SH_COMPUTE_USER_DATA_0 + k, &ud[k]));
+    CHECK(test_find_set_sh_reg(m.last_ib, m.last_ib_dwords, NVMTL_SH_COMPUTE_USER_DATA_0 + 7u, NULL) == 0);
+    const uint64_t va0 = (uint64_t)ud[0] | ((uint64_t)ud[1] << 32);
+    const uint64_t va1 = (uint64_t)ud[2] | ((uint64_t)ud[3] << 32);
+    const uint64_t va2 = (uint64_t)ud[4] | ((uint64_t)ud[5] << 32);
+    CHECK(va0 != 0 && va1 != 0 && va2 != 0);
+    CHECK(va0 != va1 && va1 != va2 && va0 != va2);
+    CHECK_EQ_U32(ud[6], 0x89ABCDEFu);
+
+    /* Fail-closed: a set0/bda field alongside air, an out-of-range buffer index, or a bad layout is refused
+     * before anything is submitted. */
+    uint32_t submits_before = (uint32_t)m.submit_count;
+    nvmtl_native_async_dispatch bad = ad;
+    bad.set0_ptr_sgprs = 1;
+    CHECK(nvmtl_native_async_submit(rt, &(nvmtl_native_async_submit_desc){
+              bufs, 3, &bad, 1, NULL, 0, NULL, 0, NULL, NULL }, &seq) == NVMTL_PM4_ERR_STATE);
+    bad = ad;
+    bad.air_layout.buffer_index[1] = 3;
+    CHECK(nvmtl_native_async_submit(rt, &(nvmtl_native_async_submit_desc){
+              bufs, 3, &bad, 1, NULL, 0, NULL, 0, NULL, NULL }, &seq) == NVMTL_PM4_ERR_STATE);
+    bad = ad;
+    bad.air_layout.slots[0].offset = 6;   /* overlaps the scalar / runs off the 16-word packet */
+    CHECK(nvmtl_native_async_submit(rt, &(nvmtl_native_async_submit_desc){
+              bufs, 3, &bad, 1, NULL, 0, NULL, 0, NULL, NULL }, &seq) == NVMTL_PM4_ERR_STATE);
+    CHECK_EQ_U32((uint32_t)m.submit_count, submits_before);
+
+    nvmtl_native_async_close(rt);
+    CHECK_EQ_U32(host_mock_live(&m), 0u);
+    host_mock_destroy(&m);
+}
+
+static void test_async_runtime_air_arg_table_and_scratch(void)
+{
+    static const uint32_t tiny_isa[2] = { NVMTL_GFX11_S_NOP, NVMTL_GFX11_S_ENDPGM };
+    host_mock m;
+    host_mock_init(&m);
+    nvmtl_native_async *rt = NULL;
+    CHECK(s2d_open(&m, &rt, 1000000000ull) == 0);
+    if (!rt) { host_mock_destroy(&m); return; }
+
+    uint64_t isa_va = 0;
+    CHECK(nvmtl_native_async_register_shader(rt, tiny_isa, 2u, &isa_va) == 0);
+
+    uint32_t bufdata[4] = { 1, 2, 3, 4 };
+    const nvmtl_native_async_buffer bufs[1] = {
+        { bufdata, sizeof bufdata, S2D_POISON_BASE + 0x4400u, 1, 0, 0, 0, 0 },
+    };
+    nvmtl_native_async_dispatch ad;
+    memset(&ad, 0, sizeof ad);
+    ad.d.isa = tiny_isa;
+    ad.d.isa_dwords = 2u;
+    ad.d.isa_gpu_va = isa_va;
+    ad.d.rsrc2 = (2u << NVMTL_RSRC2_USER_SGPR_SHIFT);
+    ad.d.wave_size = 32;
+    ad.d.tg_size[0] = 64; ad.d.tg_size[1] = 1; ad.d.tg_size[2] = 1;
+    ad.d.grid[0] = 2; ad.d.grid[1] = 1; ad.d.grid[2] = 1;
+    ad.air = 1;
+    nvmtl_native_async_air_layout *l = &ad.air_layout;
+    l->arg_abi = NULLARC_AIR_NIR_LAYOUT_ARG_TABLE;
+    l->user_sgpr_count = 2;
+    l->arg_buffer_bytes = 16;
+    l->n_buffers = 1;
+    l->n_scalars = 1;
+    l->n_arg_slots = 2;
+    l->slots[0] = (nullarc_air_nir_arg_slot){ NULLARC_AIR_NIR_SLOT_BUFFER, 0, 0, 8 };
+    l->slots[1] = (nullarc_air_nir_arg_slot){ NULLARC_AIR_NIR_SLOT_SCALAR, 0, 8, 4 };
+    l->buffer_index[0] = 0;
+    l->scalar[0] = 0xDEADBEEFu;
+
+    nvmtl_native_async_submit_desc desc;
+    memset(&desc, 0, sizeof desc);
+    desc.buffers = bufs; desc.n_buffers = 1;
+    desc.dispatches = &ad; desc.n_dispatches = 1;
+    uint64_t seq = 0;
+    CHECK(nvmtl_native_async_submit(rt, &desc, &seq) == NVMTL_PM4_OK);
+    CHECK(seq != 0);
+    CHECK(nvmtl_native_async_wait(rt, 5000000000ull) == 0);
+    nvmtl_native_async_stats st;
+    nvmtl_native_async_stats_get(rt, &st);
+    CHECK_EQ_U32((uint32_t)st.air_dispatches, 1u);
+
+    uint32_t lo = 0, hi = 0;
+    CHECK(test_find_set_sh_reg(m.last_ib, m.last_ib_dwords, NVMTL_SH_COMPUTE_USER_DATA_0, &lo));
+    CHECK(test_find_set_sh_reg(m.last_ib, m.last_ib_dwords, NVMTL_SH_COMPUTE_USER_DATA_0 + 1u, &hi));
+    const uint64_t table_va = (uint64_t)lo | ((uint64_t)hi << 32);
+    CHECK(table_va != 0 && (table_va & 7u) == 0);
+    int table_found = 0;
+    for (uint32_t i = 0; i < m.n_bo; i++) {
+        if (!m.bo[i].live || table_va < m.bo[i].gpu_va ||
+            table_va + 16u > m.bo[i].gpu_va + m.bo[i].size) continue;
+        const uint8_t *tbl = (const uint8_t *)m.bo[i].mem + (size_t)(table_va - m.bo[i].gpu_va);
+        uint64_t bva = 0;
+        uint32_t word = 0, pad = 0;
+        memcpy(&bva, tbl, 8u);
+        memcpy(&word, tbl + 8u, 4u);
+        memcpy(&pad, tbl + 12u, 4u);
+        CHECK(bva != 0 && (bva & 7u) == 0);
+        CHECK_EQ_U32(word, 0xDEADBEEFu);
+        CHECK_EQ_U32(pad, 0u);
+        table_found = 1;
+        break;
+    }
+    CHECK(table_found);
+
+    /* Scratch: a valid scratch layout emits the GFX11 base pair and COMPUTE_TMPRING_SIZE. */
+    nvmtl_native_async_dispatch sc;
+    memset(&sc, 0, sizeof sc);
+    sc.d.isa = tiny_isa;
+    sc.d.isa_dwords = 2u;
+    sc.d.isa_gpu_va = isa_va;
+    sc.d.rsrc2 = (2u << NVMTL_RSRC2_USER_SGPR_SHIFT) | NVMTL_RSRC2_SCRATCH_EN;
+    sc.d.wave_size = 32;
+    sc.d.tg_size[0] = 64; sc.d.tg_size[1] = 1; sc.d.tg_size[2] = 1;
+    sc.d.grid[0] = 2; sc.d.grid[1] = 1; sc.d.grid[2] = 1;
+    sc.air = 1;
+    nvmtl_native_async_air_layout *sl = &sc.air_layout;
+    sl->arg_abi = NULLARC_AIR_NIR_LAYOUT_DIRECT;
+    sl->user_sgpr_count = 2;
+    sl->n_buffers = 1;
+    sl->n_scalars = 0;
+    sl->n_arg_slots = 1;
+    sl->slots[0] = (nullarc_air_nir_arg_slot){ NULLARC_AIR_NIR_SLOT_BUFFER, 0, 0, 2 };
+    sl->buffer_index[0] = 0;
+    sl->scratch_bytes_per_wave = 256;
+    sl->scratch_size = 1024;   /* 2 waves x (256 | 256) */
+    uint32_t expected_tmp = 0;
+    CHECK(nvmtl_pm4_gfx11_tmpring(256, 1024, &expected_tmp, NULL) == NVMTL_PM4_OK);
+    desc.dispatches = &sc; desc.n_dispatches = 1;
+    CHECK(nvmtl_native_async_submit(rt, &desc, &seq) == NVMTL_PM4_OK);
+    CHECK(nvmtl_native_async_wait(rt, 5000000000ull) == 0);
+    CHECK_EQ_U32((uint32_t)m.last_ib_dwords, 81u);   /* 36 preamble + 4 PGM + 9 RSRC + 3 LIMITS + 9 NUM_THREAD + 7 scratch + 6 USER_DATA + 5 DISPATCH + 2 tail */
+    uint32_t scr_lo = 0, scr_hi = 0, tmp = 0;
+    CHECK(test_find_set_sh_reg(m.last_ib, m.last_ib_dwords, NVMTL_SH_COMPUTE_DISPATCH_SCRATCH_BASE_LO, &scr_lo));
+    CHECK(test_find_set_sh_reg(m.last_ib, m.last_ib_dwords, NVMTL_SH_COMPUTE_DISPATCH_SCRATCH_BASE_HI, &scr_hi));
+    CHECK(test_find_set_sh_reg(m.last_ib, m.last_ib_dwords, NVMTL_SH_COMPUTE_TMPRING_SIZE, &tmp));
+    const uint64_t scr_va = ((uint64_t)scr_hi << 40) | ((uint64_t)scr_lo << 8);
+    CHECK(scr_va != 0 && (scr_va & (NVMTL_GFX11_SCRATCH_ALIGN - 1u)) == 0);
+    CHECK_EQ_U32(tmp, expected_tmp);
+
+    /* Invalid scratch size is refused before encoding/submitting. */
+    const uint32_t submits_before = (uint32_t)m.submit_count;
+    nvmtl_native_async_dispatch bad = sc;
+    bad.air_layout.scratch_size = 128;   /* smaller than one (bytes_per_wave | 256) stride */
+    CHECK(nvmtl_native_async_submit(rt, &(nvmtl_native_async_submit_desc){
+              bufs, 1, &bad, 1, NULL, 0, NULL, 0, NULL, NULL }, &seq) == NVMTL_PM4_ERR_SCRATCH);
+    CHECK_EQ_U32((uint32_t)m.submit_count, submits_before);
+
+    nvmtl_native_async_close(rt);
+    CHECK_EQ_U32(host_mock_live(&m), 0u);
+    host_mock_destroy(&m);
+}
+
 int main(void)
 {
     test_selection_default_is_radv();
@@ -5070,6 +5327,10 @@ int main(void)
     test_async_runtime_validation_and_close();
     test_set0_storage_kernels();
     test_set0_storage_kernels_async_dispatch_offline();
+
+    /* Stage 3 Phase 5C: AIR-layout dispatch encoding (direct, argument table, GFX11 scratch). */
+    test_async_runtime_air_direct();
+    test_async_runtime_air_arg_table_and_scratch();
 
     if (g_failures) {
         fprintf(stderr, "\n%d of %d checks FAILED\n", g_failures, g_checks);

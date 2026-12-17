@@ -56,6 +56,7 @@
 #include <pthread.h>
 
 #include "nvmtl_pm4_compute.h"
+#include "nvmtl_air_nir_abi.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -126,12 +127,38 @@ typedef struct {
     uint32_t    native_handle;
 } nvmtl_native_async_buffer;
 
+/* Stage 3 Phase 5C: the AIR -> NIR -> ACO dispatch layout carried by one nvmtl_native_async_dispatch.
+ *
+ * `slots` and `scalar` are the compiled allocation layout; `buffer_index[k]` is the index into the submit's
+ * `buffers` array for AIR buffer slot k. In DIRECT mode the runtime writes each buffer BDA (low/high) and each
+ * scalar word into USER_DATA at the exported slot offsets. In ARG_TABLE mode it writes an 8-byte-aligned table BO
+ * in the VMID B arena with the same slot layout and passes its 64-bit GPUVA in USER_DATA[0:1] (user_sgpr 2).
+ * When scratch_bytes_per_wave > 0 the runtime allocates a scratch BO of at least scratch_size bytes and the
+ * encoder emits COMPUTE_DISPATCH_SCRATCH_BASE_LO/HI + COMPUTE_TMPRING_SIZE (GFX11). */
+typedef struct {
+    uint32_t arg_abi;                 /* NULLARC_AIR_NIR_LAYOUT_DIRECT or _ARG_TABLE */
+    uint32_t user_sgpr_count;
+    uint32_t arg_buffer_bytes;        /* arg-table mode: padded table size in bytes */
+    uint32_t n_buffers;
+    uint32_t n_scalars;
+    uint32_t n_arg_slots;
+    nullarc_air_nir_arg_slot slots[NULLARC_AIR_NIR_MAX_SLOTS];
+    uint32_t buffer_index[NULLARC_AIR_NIR_MAX_BUFFERS];   /* index into submit desc->buffers */
+    uint32_t scalar[NULLARC_AIR_NIR_MAX_SCALARS];         /* inline 32-bit scalar words */
+    uint32_t scratch_bytes_per_wave;  /* 0 = no scratch */
+    uint64_t scratch_size;            /* required scratch BO size when scratch_bytes_per_wave != 0 */
+} nvmtl_native_async_air_layout;
+
 /* One dispatch in a command buffer. `d.user_data` is ignored for the Set-0 shape (the runtime builds it from the
- * table) and for the BDA shape the leading pairs are filled from bda_buffer_index. */
+ * table) and for the BDA shape the leading pairs are filled from bda_buffer_index. When `air` is non-zero the
+ * dispatch is encoded from `air_layout` instead (Stage 3 Phase 5C); the Set-0 and BDA fields must be zero. */
 typedef struct {
     nvmtl_pm4_stage1c_dispatch d;
     int      need_barrier;
     int      same_pipeline;
+
+    int      air;                     /* Stage 3 Phase 5C: use air_layout for USER_DATA / scratch */
+    nvmtl_native_async_air_layout air_layout;
 
     /* Set-0 shape (set0_ptr_sgprs != 0): bindings name indices into the submit's buffer array, or
      * NVMTL_NATIVE_ASYNC_UNBOUND for an unbound slot. `n_scalars` push-constant words follow the set pointer. */
@@ -193,6 +220,7 @@ typedef struct {
     uint64_t bo_frees;
     uint64_t vmid_refusals;
     uint64_t ib_dwords_total;
+    uint64_t air_dispatches;        /* Stage 3 Phase 5C: dispatches encoded from an AIR layout */
 } nvmtl_native_async_stats;
 
 typedef struct nvmtl_native_async nvmtl_native_async;
