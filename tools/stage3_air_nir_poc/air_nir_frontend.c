@@ -132,15 +132,50 @@ static bool ty_is_float(const air_type *t)
    return t->kind == TY_FLOAT || (t->kind == TY_VEC && t->elem->kind == TY_FLOAT);
 }
 
+/* An aggregate value -- a named struct or an LLVM array -- is modelled as a scratch blob: the SSA value carries
+ * the blob's byte offset (a 32-bit integer) and its air_type records the real aggregate type for layout.
+ * insertvalue/extractvalue/aggregate load/store/call binding all operate on that blob. */
+static bool
+ty_is_aggregate(const air_type *t)
+{
+   return t->kind == TY_STRUCT || (t->kind == TY_VEC && t->is_array);
+}
+
 /* ---- parser state --------------------------------------------------------------------------------------- */
 
 #define MAX_SYMS 1024
 #define MAX_LINES 16384
-#define MAX_ARGS 32
+#define MAX_ARGS 64
 #define MAX_SSA 32768
 #define MAX_LABELS 4096
 #define MAX_DECLS 512
 #define MAX_PHIS 1024
+
+/* Phase 4B module-internal helper inliner bounds. Every limit is fail-closed: exceeding one is an
+ * AIR_NIR_ERR_UNSUPPORTED, never a silent truncation or a skipped call. */
+#define AIR_INLINE_MAX_DEPTH 8
+#define AIR_INLINE_MAX_CALLS 1024
+#define AIR_INLINE_MAX_LINES 65536
+#define MAX_MODULE_FNS 256
+#define AIR_FN_MAX_PARAMS 64
+#define AIR_MAX_SPLITS 512
+
+/* Largest constant byte length llvm.memset/llvm.memcpy is unrolled to (128 bytes = 32 dwords, the largest small
+ * block the Phase 3 histogram showed: 16..128 bytes for memset, 16..72 for memcpy). Above it or for a dynamic
+ * length the intrinsic still fails closed. */
+#define AIR_MEM_INTRINSIC_MAX_BYTES 128
+
+typedef struct {
+   char name[128];                          /* the leading '@' is kept, as read_name produces it */
+   bool defined;
+   bool registered;
+   unsigned num_params;
+   char param_name[AIR_FN_MAX_PARAMS][64];  /* the leading '%' is kept */
+   air_type param_type[AIR_FN_MAX_PARAMS];
+   air_type ret_type;
+   char **body;
+   unsigned body_len;
+} air_module_fn;
 
 typedef struct {
    char name[128];
@@ -186,6 +221,15 @@ typedef struct {
    char *err;
    size_t err_len;
    bool failed;
+   /* Set when the failure is a construct the front end refuses rather than malformed IR, so
+    * air_nir_compile_text() returns AIR_NIR_ERR_UNSUPPORTED for recursive/over-budget inlining and for calls to
+    * functions outside the modelled intrinsic set. */
+   bool unsupported;
+
+   /* Module-scope function definitions (the kernel and every helper), registered before the body is parsed so
+    * calls to module-internal helpers can be inlined. Heap-allocated because the table is large. */
+   air_module_fn *fns;
+   unsigned num_fns;
 } air_parser;
 
 static bool
@@ -202,6 +246,26 @@ fail(air_parser *p, const char *fmt, ...)
       }
       p->failed = true;
    }
+   return false;
+}
+
+/* A fail-closed refusal: the IR is well formed, but it uses a construct this front end does not implement. The
+ * compile call reports AIR_NIR_ERR_UNSUPPORTED for these rather than AIR_NIR_ERR_PARSE. */
+static bool
+unsupported(air_parser *p, const char *fmt, ...)
+{
+   if (!p->failed) {
+      va_list ap;
+      va_start(ap, fmt);
+      vsnprintf(p->err, p->err_len, fmt, ap);
+      va_end(ap);
+      for (char *q = p->err; *q; q++) {
+         if (*q == '\n' || *q == '\r')
+            *q = ' ';
+      }
+      p->failed = true;
+   }
+   p->unsupported = true;
    return false;
 }
 
@@ -222,6 +286,74 @@ accept(const char **pp, const char *tok)
       return true;
    }
    return false;
+}
+
+static bool accept_word(const char **pp, const char *tok);
+
+/* Skip the optional LLVM operand attributes that may sit between a type and its value:
+ *   ptr noundef nonnull align 16 dereferenceable(64) captures(none) readonly %p
+ * LLVM prints these on call arguments, declare/define parameters and sometimes on loads. They carry no value
+ * semantics this front end needs (alignment is read from the instruction's own `align` clause), and leaving them
+ * for parse_value() was the "PARSE:an / inline pointer literal" refusal in the Phase 3 histogram. */
+static void
+skip_operand_attrs(const char **pp)
+{
+   for (;;) {
+      skip_ws(pp);
+      if (accept_word(pp, "noundef") || accept_word(pp, "nonnull") || accept_word(pp, "noalias") ||
+          accept_word(pp, "readonly") || accept_word(pp, "writeonly") || accept_word(pp, "immarg") ||
+          accept_word(pp, "zeroext") || accept_word(pp, "signext") || accept_word(pp, "inreg") ||
+          accept_word(pp, "returned") || accept_word(pp, "nocapture") || accept_word(pp, "willreturn") ||
+          accept_word(pp, "nounwind") || accept_word(pp, "nofree") || accept_word(pp, "nosync"))
+         continue;
+      const char *q = *pp;
+      if (strncmp(q, "align", 5) == 0 && !isalnum((unsigned char)q[5])) {
+         q += 5;
+         while (*q == ' ')
+            q++;
+         if (isdigit((unsigned char)*q)) {
+            while (isdigit((unsigned char)*q))
+               q++;
+            *pp = q;
+            continue;
+         }
+      }
+      if ((strncmp(q, "dereferenceable", 15) == 0 || strncmp(q, "dereferenceable_or_null", 23) == 0 ||
+           strncmp(q, "captures", 8) == 0 || strncmp(q, "byval", 5) == 0 || strncmp(q, "sret", 4) == 0 ||
+           strncmp(q, "elementtype", 11) == 0 || strncmp(q, "range", 5) == 0 || strncmp(q, "alignstack", 10) == 0)) {
+         const char *r = q;
+         while (*r && *r != '(' && *r != ' ' && *r != ',' && *r != ')')
+            r++;
+         if (*r == '(') {
+            int depth = 0;
+            while (*r) {
+               if (*r == '(')
+                  depth++;
+               else if (*r == ')') {
+                  depth--;
+                  if (depth == 0) {
+                     r++;
+                     break;
+                  }
+               }
+               r++;
+            }
+            *pp = r;
+            continue;
+         }
+      }
+      /* A quoted attribute string such as "air-buffer-no-alias" carries no value semantics. */
+      if (q[0] == '"') {
+         const char *r = q + 1;
+         while (*r && *r != '"')
+            r++;
+         if (*r == '"') {
+            *pp = r + 1;
+            continue;
+         }
+      }
+      break;
+   }
 }
 
 static char *
@@ -518,6 +650,10 @@ typedef struct {
    unsigned num_phis;
 
    nir_block *cur;
+
+   /* Expected type for an untyped constant operand (`icmp eq <T> %x, zeroinitializer`), set by the enclosing
+    * instruction while it parses its operands. NULL when no context is known. */
+   const air_type *hint;
 } air_fn;
 
 static bool build_function(air_fn *f);
@@ -587,6 +723,30 @@ alloc_scratch(air_nir_shader *sh, unsigned size, unsigned align)
    return off;
 }
 
+/* Allocate a scratch blob for an aggregate value. `zero` fills it with zeros (a valid refinement of undef and
+ * the exact value of zeroinitializer). Four-byte stores where possible, bytes for the tail. */
+static unsigned
+agg_alloc_blob(air_fn *f, const air_type *t, bool zero)
+{
+   unsigned size, align;
+   ty_size_align(t, &size, &align);
+   if (size == 0)
+      size = 4;
+   unsigned off = alloc_scratch(f->sh, size, align);
+   if (!zero)
+      return off;
+   unsigned i = 0;
+   for (; i + 4 <= size; i += 4) {
+      nir_def *addr = nir_iadd(&f->b, nir_imm_int(&f->b, (int)off), nir_imm_int(&f->b, (int)i));
+      nir_store_scratch(&f->b, nir_imm_int(&f->b, 0), addr, .align_mul = 4);
+   }
+   for (; i < size; i++) {
+      nir_def *addr = nir_iadd(&f->b, nir_imm_int(&f->b, (int)off), nir_imm_int(&f->b, (int)i));
+      nir_store_scratch(&f->b, nir_imm_intN_t(&f->b, 0, 8), addr, .align_mul = 1);
+   }
+   return off;
+}
+
 
 /* ---- values --------------------------------------------------------------------------------------------- *
  *
@@ -627,6 +787,42 @@ imm_float_of(air_fn *f, const air_type *t, double v)
       return nir_build_imm(&f->b, t->count, bits, cv);
    }
    return nir_imm_floatN_t(&f->b, v, bits);
+}
+
+/* Decode an LLVM hex floating-point literal's digits. LLVM prints f16 as `0xH<4 hex digits>`, and a float or
+ * double as `0x<16 hex digits>` of the exact value's IEEE-754 double bit pattern (for a float constant that is
+ * the double widening of the float, not a 32-bit pattern); a short <= 8-digit spelling is taken as an f32 bit
+ * pattern. */
+static double
+hex_float_value(const char *hex, unsigned bits, unsigned long long raw, size_t ndigits)
+{
+   if (bits == 16)
+      return _mesa_half_to_float((uint16_t)raw);
+   if (bits == 32 && ndigits > 8) {
+      double d;
+      uint64_t u = (uint64_t)raw;
+      memcpy(&d, &u, sizeof d);
+      return d;
+   }
+   return uif((uint32_t)raw);
+}
+
+/* `splat (<scalar>)` is LLVM's spelling for a vector whose lanes are all one scalar (e.g. `splat (float 0)` in
+ * a vector fadd or `xor <4 x i64> %x, splat (i64 -1)`). */
+static nir_def *
+splat_vector(air_fn *f, nir_def *scalar, const air_type *vec_t)
+{
+   unsigned comps = ty_comps(vec_t);
+   if (comps > 4)
+      return fail(f->p, "a splat of %u components is wider than the 4 this front end supports", comps), NULL;
+   if (comps == 1)
+      return scalar;
+   if (scalar->num_components != 1)
+      return fail(f->p, "a splat operand must be a scalar"), NULL;
+   nir_def *lanes[4] = {0};
+   for (unsigned i = 0; i < comps; i++)
+      lanes[i] = scalar;
+   return nir_vec(&f->b, lanes, comps);
 }
 
 /* A literal with its type already parsed off. */
@@ -670,18 +866,53 @@ parse_literal(air_fn *f, const char **pp, const air_type *t)
             *pp = save;
             f->p->failed = false;
          }
+         if (accept_word(pp, "undef") || accept_word(pp, "poison")) {
+            if (is_float)
+               cv[n++] = nir_const_value_for_float(0.0, ty_bits(t));
+            else
+               cv[n++].u64 = 0;
+            accept(pp, ",");
+            continue;
+         }
+         if (!is_float && accept_word(pp, "true")) {
+            cv[n++].u64 = 1;
+            accept(pp, ",");
+            continue;
+         }
+         if (!is_float && accept_word(pp, "false")) {
+            cv[n++].u64 = 0;
+            accept(pp, ",");
+            continue;
+         }
          if (is_float) {
+            /* Hex bit-pattern literals (`0xH3C00`, `0x3F800000`) can appear inside a vector literal; decode them
+             * the same way the scalar path above does. */
+            const char *hq = *pp;
+            if (hq[0] == '0' && (hq[1] == 'x' || hq[1] == 'X')) {
+               unsigned hbits = 32;
+               const char *hex = hq + 2;
+               if (*hex == 'H' || *hex == 'h' || *hex == 'R' || *hex == 'r') { hbits = 16; hex++; }
+               char *end;
+               unsigned long long raw = strtoull(hex, &end, 16);
+               if (end != hex) {
+                  *pp = end;
+                  double dv = hex_float_value(hex, hbits, raw, (size_t)(end - hex));
+                  cv[n++] = nir_const_value_for_float(dv, ty_bits(t));
+                  accept(pp, ",");
+                  continue;
+               }
+            }
             char *end;
             double dv = strtod(*pp, &end);
             if (end == *pp)
-               return fail(f->p, "expected a float in a vector literal"), NULL;
+               return fail(f->p, "expected a float in a vector literal '%.32s'", *pp), NULL;
             cv[n++] = nir_const_value_for_float(dv, ty_bits(t));
             *pp = end;
          } else {
             char *end;
             long long iv = strtoll(*pp, &end, 0);
             if (end == *pp)
-               return fail(f->p, "expected an integer in a vector literal"), NULL;
+               return fail(f->p, "expected an integer in a vector literal '%.32s'", *pp), NULL;
             cv[n].u64 = (uint64_t)iv;
             n++;
             *pp = end;
@@ -715,9 +946,10 @@ parse_literal(air_fn *f, const char **pp, const air_type *t)
             unsigned long long raw = strtoull(hex, &end, 16);
             if (end != hex) {
                *pp = end;
+               double dv = hex_float_value(hex, bits, raw, (size_t)(end - hex));
                if (bits == 16)
-                  return nir_imm_float16(&f->b, _mesa_half_to_float((uint16_t)raw));
-               return nir_imm_float(&f->b, uif((uint32_t)raw));
+                  return nir_imm_float16(&f->b, (float)dv);
+               return nir_imm_float(&f->b, (float)dv);
             }
          }
       }
@@ -844,6 +1076,25 @@ arg_type_bits(const air_arg_meta *m)
    return 32;
 }
 
+/* ---- the overflow argument-table ABI (Phase 4B) ---------------------------------------------------------- *
+ *
+ * When the direct USER_DATA layout fits (<= 16 words, <= 8 buffers, <= 8 scalars) nothing here runs and the
+ * layout is byte-for-byte the Phase 0-4A one. Otherwise air_nir_compile_text() registers one 2-word AC_ARG for
+ * the table GPUVA in USER_DATA[0:1] and stores each argument's table byte offset in arg_meta[].arg_buf_off. */
+static nir_def *
+load_arg_buf_base(air_fn *f)
+{
+   nir_def *words = ac_nir_load_arg(&f->b, &f->sh->args, f->sh->arg_buf_arg);
+   return nir_pack_64_2x32_split(&f->b, nir_channel(&f->b, words, 0), nir_channel(&f->b, words, 1));
+}
+
+static nir_def *
+load_arg_buf_entry(air_fn *f, unsigned off, unsigned bits)
+{
+   nir_def *addr = nir_iadd(&f->b, load_arg_buf_base(f), nir_imm_int64(&f->b, (int64_t)off));
+   return nir_load_global(&f->b, 1, bits, addr, .align_mul = bits == 64 ? 8 : 4);
+}
+
 /* A kernel argument's value, by the name the body uses for it. */
 static nir_def *
 load_named_arg(air_fn *f, const char *name, bool *is_ptr, unsigned *as)
@@ -864,10 +1115,14 @@ load_named_arg(air_fn *f, const char *name, bool *is_ptr, unsigned *as)
 
    switch (m->kind) {
    case AIR_ARG_BUFFER: {
-      unsigned slot = buffer_slot_of(sh, idx);
-      nir_def *words = ac_nir_load_arg(&f->b, &sh->args, sh->buffer_arg[slot]);
       *is_ptr = true;
       *as = m->address_space ? m->address_space : 1;
+      if (sh->uses_arg_buffer) {
+         /* Load the 64-bit BDA from the argument table at its exported offset. */
+         return load_arg_buf_entry(f, m->arg_buf_off, 64);
+      }
+      unsigned slot = buffer_slot_of(sh, idx);
+      nir_def *words = ac_nir_load_arg(&f->b, &sh->args, sh->buffer_arg[slot]);
       /* Condition 1 (docs/STAGE3-AIR-NIR-POC.md §4.2): emit pack_64_2x32_split, the form RADV's SPIR-V path
        * emits and ACO selects directly, so nir_lower_pack stays optional. */
       return nir_pack_64_2x32_split(&f->b, nir_channel(&f->b, words, 0),
@@ -886,6 +1141,8 @@ load_named_arg(air_fn *f, const char *name, bool *is_ptr, unsigned *as)
       *as = 3;
       return nir_imm_int(&f->b, (int)m->shared_off);
    case AIR_ARG_SCALAR:
+      if (sh->uses_arg_buffer)
+         return load_arg_buf_entry(f, m->arg_buf_off, 32);
       return ac_nir_load_arg(&f->b, &sh->args, sh->scalar_arg[scalar_slot_of(sh, idx)]);
    case AIR_ARG_THREAD_POS:
       /* AIR declares these as uint (1 component) or ushort2/3; NIR's local id is a vec3, so a scalar body gets
@@ -931,8 +1188,8 @@ parse_value(air_fn *f, const char **pp, air_val *out)
          nir_def *d = lookup_ssa(f, name);
          if (!d)
             return fail(f->p, "'%s' has a type but no value", name);
-         out->is_ptr = (t->kind == TY_PTR);
-         out->as = t->as;
+         out->is_ptr = (t->kind == TY_PTR) || ty_is_aggregate(t);
+         out->as = ty_is_aggregate(t) ? 0 : t->as;
          out->v = d;
          return true;
       }
@@ -963,12 +1220,33 @@ parse_value(air_fn *f, const char **pp, air_val *out)
       air_type t;
       if (!parse_type(f->p, pp, &t))
          return false;
+      skip_operand_attrs(pp);
+      if (ty_is_aggregate(&t)) {
+         skip_ws(pp);
+         if (accept_word(pp, "zeroinitializer") || accept_word(pp, "undef") || accept_word(pp, "poison")) {
+            unsigned off = agg_alloc_blob(f, &t, true);
+            out->is_ptr = true;
+            out->as = 0;
+            out->v = nir_imm_int(&f->b, (int)off);
+            return true;
+         }
+         if (**pp == '%' || **pp == '@') {
+            air_val inner;
+            if (!parse_value(f, pp, &inner))
+               return false;
+            out->is_ptr = true;
+            out->as = 0;
+            out->v = inner.v;
+            return true;
+         }
+         return fail(f->p, "an aggregate literal other than undef or zeroinitializer is not supported");
+      }
       if (t.kind == TY_PTR) {
          skip_ws(pp);
-         if (accept(pp, "null")) {
+         if (accept(pp, "null") || accept(pp, "zeroinitializer")) {
             out->is_ptr = true;
             out->as = t.as;
-            out->v = nir_imm_int(&f->b, 0);
+            out->v = nir_imm_intN_t(&f->b, 0, (t.as == 0 || t.as == 3) ? 32 : 64);
             return true;
          }
          /* `ptr addrspace(1) %0`: a typed pointer *operand*, not a literal. The type token is consumed and the
@@ -1000,6 +1278,21 @@ parse_value(air_fn *f, const char **pp, air_val *out)
          out->as = t.as;
          return true;
       }
+      if (accept_word(pp, "splat")) {
+         if (t.kind != TY_VEC)
+            return fail(f->p, "a splat must have a vector type");
+         if (!accept(pp, "("))
+            return fail(f->p, "expected '(' after splat");
+         air_val inner;
+         if (!parse_value(f, pp, &inner))
+            return false;
+         if (!accept(pp, ")"))
+            return fail(f->p, "expected ')' closing splat");
+         out->v = splat_vector(f, inner.v, &t);
+         if (!out->v)
+            return false;
+         return true;
+      }
       if (**pp == '%' || **pp == '@') {
          air_val inner;
          if (!parse_value(f, pp, &inner))
@@ -1013,6 +1306,48 @@ parse_value(air_fn *f, const char **pp, air_val *out)
       if (!d)
          return false;
       out->v = d;
+      return true;
+   }
+
+   /* A bare keyword constant whose type is carried by the instruction (`add <4 x i32> %x, zeroinitializer`). */
+   skip_ws(pp);
+   if (f->hint && ty_is_aggregate(f->hint) &&
+       (accept_word(pp, "zeroinitializer") || accept_word(pp, "undef") || accept_word(pp, "poison"))) {
+      unsigned off = agg_alloc_blob(f, f->hint, true);
+      out->is_ptr = true;
+      out->as = 0;
+      out->v = nir_imm_int(&f->b, (int)off);
+      return true;
+   }
+   if (f->hint &&
+       (accept_word(pp, "zeroinitializer") || accept_word(pp, "undef") || accept_word(pp, "poison"))) {
+      const air_type *t = f->hint;
+      if (t->kind == TY_PTR) {
+         out->is_ptr = true;
+         out->as = t->as;
+         out->v = nir_imm_intN_t(&f->b, 0, (t->as == 0 || t->as == 3) ? 32 : 64);
+         return true;
+      }
+      out->v = nir_imm_zero(&f->b, ty_comps(t), ty_bits(t));
+      return true;
+   }
+   if (f->hint && f->hint->kind == TY_PTR && accept_word(pp, "null")) {
+      out->is_ptr = true;
+      out->as = f->hint->as;
+      out->v = nir_imm_intN_t(&f->b, 0, (f->hint->as == 0 || f->hint->as == 3) ? 32 : 64);
+      return true;
+   }
+   if (f->hint && f->hint->kind == TY_VEC && accept_word(pp, "splat")) {
+      if (!accept(pp, "("))
+         return fail(f->p, "expected '(' after splat");
+      air_val inner;
+      if (!parse_value(f, pp, &inner))
+         return false;
+      if (!accept(pp, ")"))
+         return fail(f->p, "expected ')' closing splat");
+      out->v = splat_vector(f, inner.v, f->hint);
+      if (!out->v)
+         return false;
       return true;
    }
 
@@ -1050,7 +1385,17 @@ parse_value(air_fn *f, const char **pp, air_val *out)
       return true;
    }
 
-   return fail(f->p, "unrecognised operand");
+   /* Keep the diagnostic actionable by naming the start of the operand, but never more than one token. */
+   {
+      char snippet[40];
+      size_t n = 0;
+      while ((*pp)[n] && !isspace((unsigned char)(*pp)[n]) && n + 1 < sizeof snippet) {
+         snippet[n] = (*pp)[n];
+         n++;
+      }
+      snippet[n] = 0;
+      return fail(f->p, "unrecognised operand '%s'", snippet);
+   }
 }
 
 /* ---- load / store / gep --------------------------------------------------------------------------------- *
@@ -1067,6 +1412,31 @@ emit_load(air_fn *f, const air_type *t, air_val ptr, unsigned align, nir_def **o
 {
    unsigned comps = ty_comps(t);
    unsigned bits = ty_bits(t);
+   /* An aggregate is addressable storage in this front end, never a NIR value; letting one reach
+    * nir_load_global/scratch would hand ACO a zero-width load. This guard matters most for inlined helpers
+    * whose aggregate parameter is dereferenced: fail closed, never crash. */
+   if (t->kind == TY_STRUCT || (!t || (t->kind != TY_PTR && bits == 0)))
+      return fail(f->p, "a load of an aggregate value is not supported");
+   if (t->kind == TY_PTR) {
+      /* Loading a pointer value from memory (`load ptr addrspace(1), ptr %p`): the pointer is modelled as the
+       * address-width integer of its address space (64-bit for addrspace 1/2, 32-bit for 0/3), and the loaded
+       * SSA keeps pointer-ness through bind_ssa's type below. */
+      bits = (t->as == 0 || t->as == 3) ? 32 : 64;
+      comps = 1;
+      if (ptr.is_ptr && ptr.as != 0 && ptr.as != 3) {
+         *out = nir_load_global(&f->b, comps, bits, ptr.v, .align_mul = align);
+         return true;
+      }
+      if (ptr.is_ptr && ptr.as == 3) {
+         *out = nir_load_shared(&f->b, comps, bits, ptr.v, .align_mul = align, .base = 0);
+         return true;
+      }
+      if (ptr.is_ptr && ptr.as == 0) {
+         *out = nir_load_scratch(&f->b, comps, bits, ptr.v, .align_mul = align);
+         return true;
+      }
+      return fail(f->p, "load from address space %u is not supported", ptr.as);
+   }
    if (ptr.is_ptr && ptr.as != 0 && ptr.as != 3) {
       *out = nir_load_global(&f->b, comps, bits, ptr.v, .align_mul = align);
       return true;
@@ -1080,6 +1450,49 @@ emit_load(air_fn *f, const air_type *t, air_val ptr, unsigned align, nir_def **o
       return true;
    }
    return fail(f->p, "load from address space %u is not supported", ptr.as);
+}
+
+static bool emit_store(air_fn *f, air_val val, air_val ptr, unsigned align);
+
+static nir_def *
+ptr_plus_off(air_fn *f, air_val p, unsigned off)
+{
+   if (p.v->bit_size <= 32)
+      return nir_iadd(&f->b, p.v, nir_imm_int(&f->b, (int)off));
+   return nir_iadd(&f->b, p.v, nir_imm_int64(&f->b, (int64_t)off));
+}
+
+/* Copy `bytes` bytes between two arbitrary address-space pointers (scratch blobs, global, shared). 4-byte
+ * chunks where possible, bytes for the tail. */
+static bool
+agg_copy_bytes(air_fn *f, air_val dst, air_val src, unsigned bytes)
+{
+   air_type t32 = {TY_INT, 32, 0, 0, NULL};
+   air_type t8 = {TY_INT, 8, 0, 0, NULL};
+   unsigned i = 0;
+   for (; i + 4 <= bytes; i += 4) {
+      air_val sp = src, dp = dst;
+      sp.v = ptr_plus_off(f, src, i);
+      dp.v = ptr_plus_off(f, dst, i);
+      nir_def *ld = NULL;
+      if (!emit_load(f, &t32, sp, 4, &ld))
+         return false;
+      air_val v = {.is_ptr = false, .as = 0, .v = ld};
+      if (!emit_store(f, v, dp, 4))
+         return false;
+   }
+   for (; i < bytes; i++) {
+      air_val sp = src, dp = dst;
+      sp.v = ptr_plus_off(f, src, i);
+      dp.v = ptr_plus_off(f, dst, i);
+      nir_def *ld = NULL;
+      if (!emit_load(f, &t8, sp, 1, &ld))
+         return false;
+      air_val v = {.is_ptr = false, .as = 0, .v = ld};
+      if (!emit_store(f, v, dp, 1))
+         return false;
+   }
+   return true;
 }
 
 static bool
@@ -1167,7 +1580,7 @@ accept_word(const char **pp, const char *tok)
    if (strncmp(*pp, tok, n) != 0)
       return false;
    char after = (*pp)[n];
-   if (after && (isalnum((unsigned char)after) || after == '_' || after == '.'))
+   if (after && (isalnum((unsigned char)after) || after == '_' || after == '.' || after == '-'))
       return false;
    *pp += n;
    return true;
@@ -1253,12 +1666,17 @@ static const pred_entry ICMP[] = {
 };
 
 static const pred_entry FCMP[] = {
-   {"oeq", nir_op_feq,  false}, {"ueq", nir_op_feq,  false},
-   {"one", nir_op_fneu, false}, {"une", nir_op_fneu, false},
+   {"oeq", nir_op_feq,  false}, {"ueq", nir_op_fequ, false},
+   {"one", nir_op_fneo, false}, {"une", nir_op_fneu, false},
    {"olt", nir_op_flt,  false}, {"oge", nir_op_fge,  false},
    {"ogt", nir_op_flt,  true},  {"ole", nir_op_fge,  true},
-   {"ord", nir_op_feq,  false}, {"uno", nir_op_fneu, false},
-   {"ne",  nir_op_fneu, false}, {"true", nir_op_feq, false},
+   /* LLVM's unordered predicates are "true when either operand is NaN, or the ordered relation holds".
+    * NIR has exactly these as fltu/fgeu (isnan(a) || isnan(b) || a < b, and >=). ugt(a,b) is "unordered or
+    * a > b", which is fltu(b,a); ule(a,b) is fgeu(b,a). ACO selects all four (aco_select_nir_alu.cpp). */
+   {"ult", nir_op_fltu, false}, {"ule", nir_op_fgeu, true},
+   {"ugt", nir_op_fltu, true},  {"uge", nir_op_fgeu, false},
+   {"ord", nir_op_ford, false}, {"uno", nir_op_funord, false},
+   {"ne",  nir_op_fneu, false},
 };
 
 static const pred_entry *
@@ -1783,51 +2201,109 @@ emit_air_intrinsic(air_fn *f, const char *name, const air_type *dst_t, const cha
    case AIR_INTR_SIMD_MIN:
       if (nops < 1)
          return fail(f->p, "%s takes one operand", name);
-      *out = nir_reduce(&f->b, ops[0].v, .reduction_op = simd_reduce_op(kind, dst_t));
+      {
+         nir_def *v = coerce_to(f, ops[0].v, dst_t);
+         if (!v)
+            return false;
+         *out = nir_reduce(&f->b, v, .reduction_op = simd_reduce_op(kind, dst_t));
+      }
       return true;
 
    case AIR_INTR_SIMD_PREFIX_INCL:
       if (nops < 1)
          return fail(f->p, "%s takes one operand", name);
-      *out = nir_inclusive_scan(&f->b, ops[0].v,
-                                .reduction_op = ty_is_float(dst_t) ? nir_op_fadd : nir_op_iadd);
+      {
+         nir_def *v = coerce_to(f, ops[0].v, dst_t);
+         if (!v)
+            return false;
+         *out = nir_inclusive_scan(&f->b, v,
+                                   .reduction_op = ty_is_float(dst_t) ? nir_op_fadd : nir_op_iadd);
+      }
       return true;
 
    case AIR_INTR_SIMD_PREFIX_EXCL:
       if (nops < 1)
          return fail(f->p, "%s takes one operand", name);
-      *out = nir_exclusive_scan(&f->b, ops[0].v,
-                                .reduction_op = ty_is_float(dst_t) ? nir_op_fadd : nir_op_iadd);
+      {
+         nir_def *v = coerce_to(f, ops[0].v, dst_t);
+         if (!v)
+            return false;
+         *out = nir_exclusive_scan(&f->b, v,
+                                   .reduction_op = ty_is_float(dst_t) ? nir_op_fadd : nir_op_iadd);
+      }
       return true;
 
    case AIR_INTR_SIMD_SHUFFLE:
       if (nops < 2)
          return fail(f->p, "%s takes a value and a lane", name);
-      *out = nir_shuffle(&f->b, ops[0].v, ops[1].v);
+      {
+         /* NIR's shuffle/scan delta and lane operands are 32-bit integers. AIR declares them i16 constantly;
+          * handing nir_lower_subgroups a 16-bit delta makes it build a 32/16 ALU pair that asserts in
+          * nir_builder.c:98 during the subgroup pass. The value is coerced to the call's result type. */
+         nir_def *v = coerce_to(f, ops[0].v, dst_t);
+         if (!v)
+            return false;
+         nir_def *lane = ops[1].v;
+         if (lane->bit_size != 32)
+            lane = nir_i2iN(&f->b, lane, 32);
+         *out = nir_shuffle(&f->b, v, lane);
+      }
       return true;
 
    case AIR_INTR_SIMD_SHUFFLE_UP:
       if (nops < 2)
          return fail(f->p, "%s takes a value and a delta", name);
-      *out = nir_shuffle_up(&f->b, ops[0].v, ops[1].v);
+      {
+         nir_def *v = coerce_to(f, ops[0].v, dst_t);
+         if (!v)
+            return false;
+         nir_def *d = ops[1].v;
+         if (d->bit_size != 32)
+            d = nir_i2iN(&f->b, d, 32);
+         *out = nir_shuffle_up(&f->b, v, d);
+      }
       return true;
 
    case AIR_INTR_SIMD_SHUFFLE_DOWN:
       if (nops < 2)
          return fail(f->p, "%s takes a value and a delta", name);
-      *out = nir_shuffle_down(&f->b, ops[0].v, ops[1].v);
+      {
+         nir_def *v = coerce_to(f, ops[0].v, dst_t);
+         if (!v)
+            return false;
+         nir_def *d = ops[1].v;
+         if (d->bit_size != 32)
+            d = nir_i2iN(&f->b, d, 32);
+         *out = nir_shuffle_down(&f->b, v, d);
+      }
       return true;
 
    case AIR_INTR_SIMD_SHUFFLE_XOR:
       if (nops < 2)
          return fail(f->p, "%s takes a value and a mask", name);
-      *out = nir_shuffle_xor(&f->b, ops[0].v, ops[1].v);
+      {
+         nir_def *v = coerce_to(f, ops[0].v, dst_t);
+         if (!v)
+            return false;
+         nir_def *m = ops[1].v;
+         if (m->bit_size != 32)
+            m = nir_i2iN(&f->b, m, 32);
+         *out = nir_shuffle_xor(&f->b, v, m);
+      }
       return true;
 
    case AIR_INTR_SIMD_BROADCAST:
       if (nops < 2)
          return fail(f->p, "%s takes a value and a lane", name);
-      *out = nir_shuffle(&f->b, ops[0].v, ops[1].v);
+      {
+         nir_def *v = coerce_to(f, ops[0].v, dst_t);
+         if (!v)
+            return false;
+         nir_def *lane = ops[1].v;
+         if (lane->bit_size != 32)
+            lane = nir_i2iN(&f->b, lane, 32);
+         *out = nir_shuffle(&f->b, v, lane);
+      }
       return true;
 
    case AIR_INTR_SIMD_IS_FIRST:
@@ -1977,6 +2453,37 @@ emit_air_intrinsic(air_fn *f, const char *name, const air_type *dst_t, const cha
          return true;
       }
 
+      /* air.get_simdgroup_size.<type>(): this pipeline is wave32-only (air_nir_compile_text refuses any other
+       * wave size and the ACO compile is fixed at 32), so the subgroup size is exactly 32. */
+      if (strcmp(op, "get_simdgroup_size") == 0) {
+         if (nops != 0)
+            return fail(f->p, "%s takes no operands", name);
+         if (dst_t->kind == TY_INT && (dst_t->bits == 16 || dst_t->bits == 32)) {
+            *out = nir_imm_intN_t(&f->b, 32, dst_t->bits);
+            return true;
+         }
+         return fail(f->p, "%s with this result type is not implemented", name);
+      }
+
+      /* air.sign.<type>(v): -1 if v < 0, +1 if v > 0, the signed zero if v is zero (NIR's fsign/isign, which
+       * ACO selects directly). AIR's spelling matches GLSL sign(). */
+      if (strcmp(op, "sign") == 0) {
+         if (nops != 1)
+            return fail(f->p, "%s takes exactly one operand", name);
+         nir_def *v = coerce_to(f, ops[0].v, dst_t);
+         if (!v)
+            return false;
+         if (ty_is_float(dst_t)) {
+            *out = nir_build_alu1(&f->b, nir_op_fsign, v);
+            return true;
+         }
+         if (dst_t->kind == TY_INT && (dst_t->bits == 16 || dst_t->bits == 32)) {
+            *out = nir_build_alu1(&f->b, nir_op_isign, v);
+            return true;
+         }
+         return fail(f->p, "%s on this integer width is not implemented", name);
+      }
+
       /* air.normalize.<type>(v): v / |v|, the definition of a normalized vector. */
       if (strcmp(op, "normalize") == 0) {
          if (nops != 1)
@@ -2044,8 +2551,14 @@ emit_store_instr(air_fn *f, const char **pp)
       return false;
    skip_fast_math(pp);
    air_val val;
-   if (!parse_value(f, pp, &val))
-      return false;
+   {
+      const air_type *saved = f->hint;
+      f->hint = &vt;
+      bool ok = parse_value(f, pp, &val);
+      f->hint = saved;
+      if (!ok)
+         return false;
+   }
    if (!accept(pp, ","))
       return fail(f->p, "expected ',' between the value and the pointer in a store");
 
@@ -2076,6 +2589,13 @@ emit_store_instr(air_fn *f, const char **pp)
       unsigned s, a;
       ty_size_align(&vt, &s, &a);
       align = a ? a : 4;
+   }
+   if (ty_is_aggregate(&vt)) {
+      if (!val.is_ptr || val.as != 0)
+         return fail(f->p, "storing an aggregate requires a value blob");
+      unsigned size, ignored;
+      ty_size_align(&vt, &size, &ignored);
+      return agg_copy_bytes(f, ptr, val, size);
    }
    return emit_store(f, val, ptr, align);
 }
@@ -2115,6 +2635,16 @@ emit_load_instr(air_fn *f, const char **pp, const char *dst_name, const air_type
       unsigned s, a;
       ty_size_align(&vt, &s, &a);
       align = a ? a : 4;
+   }
+   if (ty_is_aggregate(&vt)) {
+      unsigned size, ignored;
+      ty_size_align(&vt, &size, &ignored);
+      unsigned off = agg_alloc_blob(f, &vt, false);
+      air_val blob = {.is_ptr = true, .as = 0, .v = nir_imm_int(&f->b, (int)off)};
+      if (!agg_copy_bytes(f, blob, ptr, size))
+         return false;
+      bind_ssa(f, dst_name, &vt, blob.v);
+      return true;
    }
    nir_def *v;
    if (!emit_load(f, &vt, ptr, align, &v))
@@ -2294,6 +2824,97 @@ emit_llvm_intrinsic(air_fn *f, const char *name, const air_type *dst_t, const ch
       return true;
    }
 
+   /* llvm.assume(i1 cond): a promise to the optimizer with no runtime semantics. Dropping it is exact: it
+    * neither produces a value nor has a side effect, and this front end does no optimization that could rely on
+    * the promise. Phase 3's histogram ranked it the most common unsupported llvm.* intrinsic (34 modules). */
+   if (strcmp(name, "llvm.assume") == 0) {
+      if (!accept(pp, "("))
+         return fail(f->p, "expected '(' after %s", name);
+      int depth = 1;
+      while (**pp && depth > 0) {
+         if (**pp == '(')
+            depth++;
+         else if (**pp == ')')
+            depth--;
+         (*pp)++;
+      }
+      if (depth != 0)
+         return fail(f->p, "%s has an unterminated argument list", name);
+      return true;
+   }
+
+   /* llvm.memset.p0.i64 / llvm.memcpy.p0.p0.i64: a constant-length small block copy is unrolled into byte
+    * accesses through the same load/store lowering every other access uses (scratch, shared or global). A
+    * non-constant length or one larger than AIR_MEM_INTRINSIC_MAX_BYTES still fails closed: a dynamic-length
+    * copy is a loop, not a mechanical unroll, and silently truncating it would write the wrong bytes. */
+   if (strncmp(name, "llvm.memset.", 12) == 0 || strncmp(name, "llvm.memcpy.", 12) == 0) {
+      const bool is_memset = strncmp(name, "llvm.memset.", 12) == 0;
+      if (!accept(pp, "("))
+         return fail(f->p, "expected '(' after %s", name);
+      air_val ops[5];
+      unsigned got = 0;
+      skip_ws(pp);
+      if (!accept(pp, ")")) {
+         for (;;) {
+            if (got >= 5)
+               return fail(f->p, "%s has more than 5 operands", name);
+            if (!parse_value(f, pp, &ops[got++]))
+               return false;
+            skip_ws(pp);
+            if (accept(pp, ")"))
+               break;
+            if (!accept(pp, ","))
+               return fail(f->p, "expected ',' or ')' in the operand list of %s", name);
+         }
+      }
+      if (got < 4)
+         return fail(f->p, "call to '%s' does not carry the four operands a memory intrinsic takes", name);
+      const air_val *dst = &ops[0];
+      const air_val *src = is_memset ? NULL : &ops[1];
+      const air_val *lenp = is_memset ? &ops[2] : &ops[2];
+      const air_val *fill = is_memset ? &ops[1] : NULL;
+      if (!dst->is_ptr || (src && !src->is_ptr))
+         return fail(f->p, "call to '%s' does not take pointer operands", name);
+      nir_const_value *lcv = nir_src_as_const_value(nir_src_for_ssa(lenp->v));
+      if (!lcv)
+         return fail(f->p, "call to '%s' with a non-constant length is not supported", name);
+      uint64_t len = lenp->v->bit_size <= 32 ? lcv->u32 : lcv->u64;
+      if (len == 0 || len > AIR_MEM_INTRINSIC_MAX_BYTES)
+         return fail(f->p, "call to '%s' with a length of %llu bytes is outside the 1..%u small-block limit",
+                     name, (unsigned long long)len, (unsigned)AIR_MEM_INTRINSIC_MAX_BYTES);
+      uint64_t byte = 0;
+      if (is_memset) {
+         nir_const_value *fcv = nir_src_as_const_value(nir_src_for_ssa(fill->v));
+         if (!fcv)
+            return fail(f->p, "call to '%s' with a non-constant fill value is not supported", name);
+         byte = fcv->u32 & 0xffu;
+      }
+      air_type byte_t = {TY_INT, 8, 0, 0, NULL};
+      for (uint64_t off = 0; off < len; off++) {
+         air_val dp = *dst;
+         dp.v = dst->v->bit_size <= 32
+                ? nir_iadd(&f->b, dst->v, nir_imm_int(&f->b, (int)off))
+                : nir_iadd(&f->b, dst->v, nir_imm_int64(&f->b, (int64_t)off));
+         if (is_memset) {
+            air_val v = {.is_ptr = false, .as = 0, .v = nir_imm_intN_t(&f->b, (int)byte, 8)};
+            if (!emit_store(f, v, dp, 1))
+               return false;
+         } else {
+            air_val sp = *src;
+            sp.v = src->v->bit_size <= 32
+                   ? nir_iadd(&f->b, src->v, nir_imm_int(&f->b, (int)off))
+                   : nir_iadd(&f->b, src->v, nir_imm_int64(&f->b, (int64_t)off));
+            nir_def *ld = NULL;
+            if (!emit_load(f, &byte_t, sp, 1, &ld))
+               return false;
+            air_val v = {.is_ptr = false, .as = 0, .v = ld};
+            if (!emit_store(f, v, dp, 1))
+               return false;
+         }
+      }
+      return true;
+   }
+
    nir_op op;
    unsigned nops;
    if (strncmp(name, "llvm.abs.", 9) == 0) {
@@ -2423,8 +3044,8 @@ emit_call_instr(air_fn *f, const char **pp, const char *dst_name, const air_type
    if (f->p->failed)
       return false;
 
-   return fail(f->p, "call to '%s' is not supported (only air.* and the modelled llvm.* intrinsics are)",
-               name);
+   return unsupported(f->p, "call to '%s' is not supported (only air.* and the modelled llvm.* intrinsics are)",
+                      name);
 }
 
 /* Arithmetic and compare, the two shapes that dominate a real kernel body. */
@@ -2446,12 +3067,18 @@ emit_binary_instr(air_fn *f, const char *op, const char **pp, const char *dst_na
                   is_float ? "floating-point" : "integer");
 
    air_val a, b;
-   if (!parse_value(f, pp, &a))
-      return false;
-   if (!accept(pp, ","))
-      return fail(f->p, "expected ',' between the operands of '%s'", op);
-   if (!parse_value(f, pp, &b))
-      return false;
+   {
+      const air_type *saved = f->hint;
+      f->hint = &op_t;
+      bool ok = parse_value(f, pp, &a);
+      if (ok && accept(pp, ","))
+         ok = parse_value(f, pp, &b);
+      else if (ok)
+         ok = fail(f->p, "expected ',' between the operands of '%s'", op);
+      f->hint = saved;
+      if (!ok)
+         return false;
+   }
 
    /* The opcode's own type is authoritative: `add i16 %a, %b` says both operands are i16. An operand whose NIR
     * width disagrees (a sysval the metadata typed ushort, a constant materialised at 32 bits) is converted to it,
@@ -2494,12 +3121,18 @@ emit_icmp_instr2(air_fn *f, bool is_float, const char **pp, const char *dst_name
    if (!parse_type(f->p, pp, &cmp_t))
       return false;
    air_val a, b;
-   if (!parse_value(f, pp, &a))
-      return false;
-   if (!accept(pp, ","))
-      return fail(f->p, "expected ',' between the operands of a compare");
-   if (!parse_value(f, pp, &b))
-      return false;
+   {
+      const air_type *saved = f->hint;
+      f->hint = &cmp_t;
+      bool ok = parse_value(f, pp, &a);
+      if (ok && accept(pp, ","))
+         ok = parse_value(f, pp, &b);
+      else if (ok)
+         ok = fail(f->p, "expected ',' between the operands of a compare");
+      f->hint = saved;
+      if (!ok)
+         return false;
+   }
 
    /* A compare's operand type is authoritative: `icmp eq i16 %x, 0` says both sides are i16, and LLVM guarantees
     * it. An operand whose NIR width disagrees came from a lowering that widened or narrowed it (a sysval the
@@ -2507,6 +3140,8 @@ emit_icmp_instr2(air_fn *f, bool is_float, const char **pp, const char *dst_name
     * left to make the compare invalid. Without this, nir_lower_int64 asserts on a mixed-width compare
     * (nir_lower_int64.c:1115) and takes the process down -- which is exactly how Phase 2 found it. */
    unsigned want_bits = ty_bits(&cmp_t);
+   if (cmp_t.kind == TY_PTR)
+      want_bits = (cmp_t.as == 0 || cmp_t.as == 3) ? 32 : 64;
    unsigned want_comps = ty_comps(&cmp_t);
    if (a.v->bit_size != want_bits || a.v->num_components != want_comps)
       a.v = nir_u2uN(&f->b, a.v, want_bits);
@@ -2979,6 +3614,165 @@ resolve_phis(air_fn *f)
    return true;
 }
 
+/* Walk an aggregate type by LLVM extractvalue/insertvalue indices to a byte offset and the leaf type. */
+static bool
+agg_field_path(air_fn *f, const air_type *root, const unsigned *idx, unsigned n,
+               unsigned *off_out, air_type *leaf_out)
+{
+   unsigned off = 0;
+   air_type cur = *root;
+   for (unsigned i = 0; i < n; i++) {
+      if (cur.kind == TY_STRUCT) {
+         if (idx[i] >= cur.num_fields)
+            return fail(f->p, "aggregate field index %u is past the %u fields declared", idx[i], cur.num_fields);
+         off += cur.field_off[idx[i]];
+         if (!cur.field_ty[idx[i]])
+            return fail(f->p, "internal: aggregate field has no recorded type");
+         cur = *cur.field_ty[idx[i]];
+      } else if (cur.kind == TY_VEC && cur.elem) {
+         unsigned es, ea;
+         ty_size_align(cur.elem, &es, &ea);
+         if (idx[i] >= cur.count)
+            return fail(f->p, "aggregate element index %u is past the %u elements declared", idx[i], cur.count);
+         off += idx[i] * es;
+         cur = *cur.elem;
+      } else {
+         return fail(f->p, "an aggregate index descends into a non-aggregate type");
+      }
+   }
+   *off_out = off;
+   *leaf_out = cur;
+   return true;
+}
+
+static bool
+parse_agg_indices(air_fn *f, const char **pp, unsigned *idx, unsigned *n_out)
+{
+   unsigned n = 0;
+   while (accept(pp, ",")) {
+      if (n >= 8)
+         return fail(f->p, "an aggregate index list longer than 8 is not supported");
+      const char *save = *pp;
+      air_type it;
+      if (!parse_type(f->p, pp, &it)) {
+         *pp = save;
+         f->p->failed = false;
+         f->p->err[0] = 0;
+      }
+      air_val iv;
+      if (!parse_value(f, pp, &iv))
+         return false;
+      nir_const_value *cv = nir_src_as_const_value(nir_src_for_ssa(iv.v));
+      if (!cv)
+         return fail(f->p, "an aggregate index must be a constant");
+      idx[n++] = (unsigned)(iv.v->bit_size <= 32 ? cv->u32 : cv->u64);
+   }
+   *n_out = n;
+   return true;
+}
+
+/* `%r = insertvalue %struct %agg, <ty> <val>, idx...`: the new value is a fresh scratch blob copy of the old
+ * aggregate with the inserted leaf stored at its computed offset. */
+static bool
+emit_insertvalue_instr(air_fn *f, const char **pp, const char *dst_name)
+{
+   skip_ws(pp);
+   air_type res_t;
+   if (!parse_type(f->p, pp, &res_t))
+      return false;
+   if (!ty_is_aggregate(&res_t))
+      return fail(f->p, "insertvalue result type is not an aggregate");
+   skip_ws(pp);
+   air_val agg;
+   {
+      const air_type *saved = f->hint;
+      f->hint = &res_t;
+      bool ok = parse_value(f, pp, &agg);
+      f->hint = saved;
+      if (!ok)
+         return false;
+   }
+   if (!agg.is_ptr || agg.as != 0)
+      return fail(f->p, "insertvalue aggregate operand is not a blob");
+   if (!accept(pp, ","))
+      return fail(f->p, "expected ',' after the aggregate in an insertvalue");
+   air_val ins;
+   if (!parse_value(f, pp, &ins))
+      return false;
+   unsigned idx[8], nidx = 0;
+   if (!parse_agg_indices(f, pp, idx, &nidx))
+      return false;
+   if (nidx == 0)
+      return fail(f->p, "insertvalue needs at least one index");
+   unsigned off = 0;
+   air_type leaf;
+   if (!agg_field_path(f, &res_t, idx, nidx, &off, &leaf))
+      return false;
+   if (ty_is_aggregate(&leaf))
+      return fail(f->p, "insertvalue of a nested aggregate value is not supported");
+   unsigned size, align;
+   ty_size_align(&res_t, &size, &align);
+   unsigned new_off = agg_alloc_blob(f, &res_t, false);
+   air_val new_blob = {.is_ptr = true, .as = 0, .v = nir_imm_int(&f->b, (int)new_off)};
+   if (!agg_copy_bytes(f, new_blob, agg, size))
+      return false;
+   air_val field_ptr = {.is_ptr = true, .as = 0,
+                        .v = nir_iadd(&f->b, new_blob.v, nir_imm_int(&f->b, (int)off))};
+   unsigned ls, la;
+   ty_size_align(&leaf, &ls, &la);
+   if (!emit_store(f, ins, field_ptr, la ? la : 4))
+      return false;
+   bind_ssa(f, dst_name, &res_t, new_blob.v);
+   return true;
+}
+
+/* `%r = extractvalue %struct %agg, idx...` */
+static bool
+emit_extractvalue_instr(air_fn *f, const char **pp, const char *dst_name)
+{
+   skip_ws(pp);
+   air_type agg_t;
+   if (!parse_type(f->p, pp, &agg_t))
+      return false;
+   if (!ty_is_aggregate(&agg_t))
+      return fail(f->p, "extractvalue operand type is not an aggregate");
+   skip_ws(pp);
+   air_val agg;
+   {
+      const air_type *saved = f->hint;
+      f->hint = &agg_t;
+      bool ok = parse_value(f, pp, &agg);
+      f->hint = saved;
+      if (!ok)
+         return false;
+   }
+   if (!agg.is_ptr || agg.as != 0)
+      return fail(f->p, "extractvalue aggregate operand is not a blob");
+   unsigned idx[8], nidx = 0;
+   if (!parse_agg_indices(f, pp, idx, &nidx))
+      return false;
+   if (nidx == 0)
+      return fail(f->p, "extractvalue needs at least one index");
+   unsigned off = 0;
+   air_type leaf;
+   if (!agg_field_path(f, &agg_t, idx, nidx, &off, &leaf))
+      return false;
+   nir_def *addr = nir_iadd(&f->b, agg.v, nir_imm_int(&f->b, (int)off));
+   if (ty_is_aggregate(&leaf)) {
+      /* Extracting a nested aggregate yields a blob at the sub-offset. */
+      bind_ssa(f, dst_name, &leaf, addr);
+      return true;
+   }
+   air_val p = {.is_ptr = true, .as = 0, .v = addr};
+   unsigned ls, la;
+   ty_size_align(&leaf, &ls, &la);
+   nir_def *v = NULL;
+   if (!emit_load(f, &leaf, p, la ? la : 4, &v))
+      return false;
+   bind_ssa(f, dst_name, &leaf, v);
+   return true;
+}
+
 /* Emit one non-terminator instruction line. `dst_name` is "%x" when the line assigns a value, "" otherwise;
  * `dst_t` is the value's declared type. */
 static bool
@@ -3009,6 +3803,10 @@ emit_instr(air_fn *f, const char *line, const char *dst_name, const air_type *ds
       return emit_load_instr(f, &pp, dst_name, dst_t);
    if (strcmp(op, "getelementptr") == 0)
       return emit_gep_instr(f, &pp, dst_name, dst_t);
+   if (strcmp(op, "insertvalue") == 0)
+      return emit_insertvalue_instr(f, &pp, dst_name);
+   if (strcmp(op, "extractvalue") == 0)
+      return emit_extractvalue_instr(f, &pp, dst_name);
    if (strcmp(op, "call") == 0)
       return emit_call_instr(f, &pp, dst_name, dst_t);
    if (strcmp(op, "icmp") == 0 || strcmp(op, "fcmp") == 0) {
@@ -3053,9 +3851,27 @@ emit_instr(air_fn *f, const char *line, const char *dst_name, const air_type *ds
       /* No source type to parse: pass 2 consumed it, because for a cast the token right after the opcode IS the
        * token it treats as the line's leading type (`%x = zext i32 %v to i64`). It was recorded as dst_t, which
        * is only used as the result type by bind_ssa below; the source's width comes from the operand itself. */
+      /* The cast's declared source type is authoritative for the conversion's width. A kernel argument whose
+       * NIR def is wider than the LLVM declaration (a sysval the metadata typed `uint` while the parameter is
+       * `i16`) otherwise reaches emit_cast with sb == db and is refused as "zext to a narrower type (32 -> 32)". */
+      air_type src_t = TY_VOID_V;
+      {
+         const char *tp = pp;
+         if (!parse_type(f->p, &tp, &src_t)) {
+            f->p->failed = false;
+            f->p->err[0] = 0;
+            src_t = TY_VOID_V;
+         }
+      }
       air_val src;
       if (!parse_value(f, &pp, &src))
          return false;
+      if (src_t.kind == TY_INT || src_t.kind == TY_FLOAT ||
+          (src_t.kind == TY_VEC && src_t.elem && (src_t.elem->kind == TY_INT || src_t.elem->kind == TY_FLOAT))) {
+         unsigned sb = ty_bits(&src_t);
+         if (sb && src.v->bit_size != sb)
+            src.v = ty_is_float(&src_t) ? nir_f2f_exact(&f->b, src.v, sb) : nir_i2iN(&f->b, src.v, sb);
+      }
       if (!accept(&pp, "to"))
          return fail(f->p, "expected 'to' in a %s", op);
       air_type to_t;
@@ -3065,8 +3881,14 @@ emit_instr(air_fn *f, const char *line, const char *dst_name, const air_type *ds
       if (!emit_cast(f, op, src, &to_t, &r))
          return false;
       /* `to <type>` is the result type, so it is what the destination binds to. dst_t is void here (pass 2
-       * deliberately did not record the source type as the result). */
-      bind_ssa(f, dst_name, &to_t, r);
+       * deliberately did not record the source type as the result). For a pointer bitcast whose source value
+       * carries a real address space (a generic `ptr` kernel argument whose AIR metadata says address_space 1
+       * resolves to a 64-bit BDA), the bound SSA must keep that address space so later getelementptr/load
+       * widths match the value's actual width. */
+      air_type bind_t = to_t;
+      if (to_t.kind == TY_PTR && src.is_ptr)
+         bind_t.as = src.as;
+      bind_ssa(f, dst_name, &bind_t, r);
       return true;
    }
    if (strcmp(op, "extractelement") == 0) {
@@ -3098,8 +3920,25 @@ emit_instr(air_fn *f, const char *line, const char *dst_name, const air_type *ds
          return false;
       if (!accept(&pp, ","))
          return fail(f->p, "expected ',' after the vector of an insertelement");
+      /* The inserted element's declared type is authoritative; a value from a sysval whose metadata typed it
+       * wider (the icmp/alu coercion path already corrects this elsewhere) is brought to the element width here
+       * rather than handed to nir_vector_insert_imm with mismatched sizes, which asserts in nir_builder. */
+      air_type et = TY_VOID_V;
+      {
+         const char *tp = pp;
+         if (!parse_type(f->p, &tp, &et)) {
+            f->p->failed = false;
+            f->p->err[0] = 0;
+            et = TY_VOID_V;
+         }
+      }
       if (!parse_value(f, &pp, &e))
          return false;
+      if (et.kind != TY_VOID) {
+         unsigned want = ty_bits(&et);
+         if (want && e.v->bit_size != want)
+            e.v = ty_is_float(&et) ? nir_f2f_exact(&f->b, e.v, want) : nir_i2iN(&f->b, e.v, want);
+      }
       if (!accept(&pp, ","))
          return fail(f->p, "expected ',' before the index of an insertelement");
       if (!parse_value(f, &pp, &i))
@@ -3202,6 +4041,44 @@ emit_instr(air_fn *f, const char *line, const char *dst_name, const air_type *ds
          r = nir_vec(&f->b, lanes, nmask);
       }
       bind_ssa(f, dst_name, &mask_t, r);
+      return true;
+   }
+   if (strcmp(op, "freeze") == 0) {
+      /* freeze <ty> %v: replaces poison/undef with an arbitrary but fixed value. This front end models undef as
+       * a NIR undef and emits no instruction that turns a regular value into poison, so the identity is exact
+       * for every value the pipeline can produce. */
+      skip_fast_math(&pp);
+      air_type ft = TY_VOID_V;
+      if (at_type(pp)) {
+         const char *save = pp;
+         if (!parse_type(f->p, &pp, &ft)) {
+            pp = save;
+            f->p->failed = false;
+            f->p->err[0] = 0;
+            ft = TY_VOID_V;
+         }
+      }
+      air_val v;
+      if (!parse_value(f, &pp, &v))
+         return false;
+      if (ft.kind == TY_VOID) {
+         memset(&ft, 0, sizeof ft);
+         if (v.is_ptr) {
+            ft.kind = TY_PTR;
+            ft.as = v.as;
+         } else if (v.v->num_components > 1) {
+            air_type *el = rzalloc(NULL, air_type);
+            el->kind = TY_INT;
+            el->bits = v.v->bit_size;
+            ft.kind = TY_VEC;
+            ft.count = v.v->num_components;
+            ft.elem = el;
+         } else {
+            ft.kind = TY_INT;
+            ft.bits = v.v->bit_size;
+         }
+      }
+      bind_ssa(f, dst_name, &ft, v.v);
       return true;
    }
    if (strcmp(op, "fneg") == 0) {
@@ -3784,6 +4661,1010 @@ fold_switch_cases(air_parser *p, char **body, unsigned body_len, unsigned open_a
    return body_len ? body_len - 1 : 0;
 }
 
+/* ---- Phase 4B: module-internal helper inliner --------------------------------------------------------------- *
+ *
+ * AIR modules are not single-function: a kernel is often a thin wrapper that calls (or tail-calls) a template
+ * helper, and helpers call helpers. Phase 3's histogram ranked `call to <non-generic>` the largest blocker at
+ * 283 of 1,196 buffer-only modules (23.7%).
+ *
+ * The inliner works on the module's LLVM-IR text before the body is parsed into NIR, because the front end is
+ * line-oriented and a helper's blocks and SSA names are only text until build_function() runs. It is exact and
+ * fail-closed:
+ *
+ *   * every `define ... @f(...)` in the module is registered with its parameter names and body;
+ *   * a call/tail call/musttail call to a registered helper is expanded in place:
+ *       - each actual argument is bound by an identity `bitcast <ty> <arg> to <ty>` placed before the branch to
+ *         the helper's entry block, so pointers (addrspace 0/1/2/3), scalars and vectors all bind with their own
+ *         type and the helper body needs no textual type substitution;
+ *       - the helper's SSA values and block labels gain a unique `__inl<scope>_` prefix;
+ *       - each `ret <v>` becomes a branch to a fresh continuation block and a `phi` at the continuation merges
+ *         the returns into the call's destination SSA value; `ret void` becomes a plain branch;
+ *       - `alloca` inside a helper is parsed by the ordinary `alloca` path, which allocates a fresh scratch
+ *         offset per expansion;
+ *       - successor phis whose predecessor was the split block are re-pointed at the continuation block;
+ *   * recursion (direct or indirect), depth beyond AIR_INLINE_MAX_DEPTH, more than AIR_INLINE_MAX_CALLS
+ *     expansions or AIR_INLINE_MAX_LINES expanded lines, an undefined callee outside the air.* / llvm.*
+ *     intrinsic set, or a
+ *     malformed call all fail closed with AIR_NIR_ERR_UNSUPPORTED. A construct the front end does not model
+ *     inside a helper propagates its own FIRST error message unchanged.
+ *   * aggregate-by-value helper parameters are refused fail-closed: this front end models an aggregate only as
+ *     an addressable blob, never as a NIR value (see the guard in emit_load()).
+ */
+
+#define AIR_MAX_RETS 128
+
+typedef struct {
+   char *s;
+   size_t n;
+   size_t cap;
+} sbuf;
+
+static void
+sb_reserve(sbuf *b, size_t extra)
+{
+   if (b->n + extra + 1 <= b->cap)
+      return;
+   size_t cap = b->cap ? b->cap * 2 : 256;
+   while (cap < b->n + extra + 1)
+      cap *= 2;
+   b->s = realloc(b->s, cap);
+   b->cap = cap;
+}
+
+static void
+sb_putn(sbuf *b, const char *s, size_t n)
+{
+   sb_reserve(b, n);
+   memcpy(b->s + b->n, s, n);
+   b->n += n;
+   b->s[b->n] = 0;
+}
+
+static void
+sb_puts(sbuf *b, const char *s)
+{
+   sb_putn(b, s, strlen(s));
+}
+
+static void
+sb_putc(sbuf *b, char c)
+{
+   sb_putn(b, &c, 1);
+}
+
+static void
+sb_free(sbuf *b)
+{
+   free(b->s);
+   b->s = NULL;
+   b->n = b->cap = 0;
+}
+
+typedef struct {
+   char **v;
+   unsigned n;
+   unsigned cap;
+} line_vec;
+
+static void
+lv_push(line_vec *lv, const char *s)
+{
+   if (lv->n == lv->cap) {
+      lv->cap = lv->cap ? lv->cap * 2 : 32;
+      lv->v = realloc(lv->v, lv->cap * sizeof(*lv->v));
+   }
+   lv->v[lv->n++] = strdup(s);
+}
+
+static void
+lv_free(line_vec *lv)
+{
+   for (unsigned i = 0; i < lv->n; i++)
+      free(lv->v[i]);
+   free(lv->v);
+   lv->v = NULL;
+   lv->n = lv->cap = 0;
+}
+
+typedef struct {
+   air_parser *p;
+   unsigned next_scope;
+   unsigned total_calls;
+   unsigned total_lines;
+   char stack[AIR_INLINE_MAX_DEPTH][128];
+   unsigned depth;
+   /* For every block split by a call, original label -> continuation label; applied to phi predecessors after
+    * expansion, in order. */
+   char split_old[AIR_MAX_SPLITS][128];
+   char split_new[AIR_MAX_SPLITS][128];
+   unsigned num_splits;
+} air_inline_ctx;
+
+static void
+label_norm(const char *in, char *out, size_t out_len)
+{
+   const char *s = in[0] == '%' ? in + 1 : in;
+   snprintf(out, out_len, "%s", s);
+}
+
+static air_module_fn *
+find_module_fn(air_parser *p, const char *name)
+{
+   for (unsigned i = 0; i < p->num_fns; i++)
+      if (strcmp(p->fns[i].name, name) == 0)
+         return &p->fns[i];
+   return NULL;
+}
+
+/* Parse the `define ... @name(<params>) ... { ... }` definitions in the module. The kernel's own definition is
+ * registered too; it is only ever expanded when something calls it (which would be recursion and refused). */
+static bool
+register_module_functions(air_parser *p)
+{
+   if (!p->fns) {
+      p->fns = calloc(MAX_MODULE_FNS, sizeof(*p->fns));
+      if (!p->fns)
+         return fail(p, "out of memory");
+   }
+   for (unsigned li = 0; li < p->num_lines; li++) {
+      const char *line = p->lines[li];
+      if (strncmp(line, "define ", 7) != 0)
+         continue;
+      const char *at = strchr(line, '@');
+      if (!at)
+         continue;
+      char name[128];
+      const char *q = at;
+      read_name(&q, name, sizeof name);
+      if (name[0] != '@' || find_module_fn(p, name))
+         continue;
+      if (p->num_fns >= MAX_MODULE_FNS)
+         return fail(p, "more than %d function definitions", MAX_MODULE_FNS);
+      air_module_fn *fn = &p->fns[p->num_fns];
+
+      /* Return type: the token sequence before '@' that parse_type() accepts and that ends at '@'. */
+      bool got_ret = false;
+      const char *scan = line + 7;
+      while (scan < at) {
+         while (*scan && isspace((unsigned char)*scan))
+            scan++;
+         if (scan >= at)
+            break;
+         air_type rt;
+         const char *tsp = scan;
+         bool ok = parse_type(p, &tsp, &rt);
+         if (!ok) {
+            p->failed = false;
+            p->err[0] = 0;
+         }
+         if (ok) {
+            while (*tsp && isspace((unsigned char)*tsp))
+               tsp++;
+            if (tsp == at) {
+               fn->ret_type = rt;
+               got_ret = true;
+               break;
+            }
+         }
+         while (*scan && !isspace((unsigned char)*scan) && *scan != '(')
+            scan++;
+      }
+      if (!got_ret) {
+         fn->ret_type = TY_VOID_V;
+      }
+
+      /* Parameter list. */
+      skip_ws(&q);
+      if (*q != '(')
+         continue;
+      const char *open = q + 1;
+      unsigned depth = 1;
+      const char *close = open;
+      while (*close) {
+         if (*close == '(')
+            depth++;
+         else if (*close == ')') {
+            depth--;
+            if (depth == 0)
+               break;
+         }
+         close++;
+      }
+      if (*close != ')')
+         return fail(p, "the parameter list of '%s' is not terminated", name);
+
+      unsigned unnamed = 0;
+      const char *ps = open;
+      while (ps < close) {
+         const char *pe = ps;
+         unsigned pdepth = 0;
+         while (pe < close) {
+            char c = *pe;
+            if (c == '"') {
+               pe++;
+               while (pe < close && *pe != '"')
+                  pe++;
+            } else if (c == '(' || c == '<' || c == '[' || c == '{') {
+               pdepth++;
+            } else if (c == ')' || c == '>' || c == ']' || c == '}') {
+               pdepth--;
+            } else if (c == ',' && pdepth == 0) {
+               break;
+            }
+            pe++;
+         }
+         /* Trim this parameter chunk. */
+         while (ps < pe && isspace((unsigned char)*ps))
+            ps++;
+         const char *et = pe;
+         while (et > ps && isspace((unsigned char)et[-1]))
+            et--;
+         if (et > ps) {
+            size_t len = (size_t)(et - ps);
+            if (len == 3 && strncmp(ps, "...", 3) == 0) {
+               /* Variadic helper: refused when called. */
+               fn->num_params = 0;
+               fn->name[0] = 0;
+               goto next_define;
+            }
+            if (fn->num_params >= AIR_FN_MAX_PARAMS)
+               return fail(p, "a function with more than %d parameters is not supported",
+                           AIR_FN_MAX_PARAMS);
+            char chunk[512];
+            if (len >= sizeof chunk)
+               return fail(p, "a parameter declaration is too long");
+            memcpy(chunk, ps, len);
+            chunk[len] = 0;
+            const char *cp = chunk;
+            air_type pt;
+            if (!parse_type(p, &cp, &pt)) {
+               p->failed = false;
+               p->err[0] = 0;
+               /* Not a parameter this front end can type: skip it in the signature; the body's use will report
+                * the precise construct. */
+               goto next_param;
+            }
+            skip_operand_attrs(&cp);
+            skip_ws(&cp);
+            if (*cp == '%') {
+               read_name(&cp, fn->param_name[fn->num_params], sizeof fn->param_name[0]);
+            } else {
+               snprintf(fn->param_name[fn->num_params], sizeof fn->param_name[0], "%%%u", unnamed++);
+            }
+            fn->param_type[fn->num_params] = pt;
+            fn->num_params++;
+next_param:;
+         }
+         ps = pe < close ? pe + 1 : close;
+      }
+
+      /* Body: from the '{' (same line as the header or a later one) to the line that begins with '}'. */
+      unsigned brace = li;
+      while (brace < p->num_lines && !strchr(p->lines[brace], '{'))
+         brace++;
+      if (brace >= p->num_lines)
+         continue;
+      unsigned end = brace + 1;
+      while (end < p->num_lines) {
+         const char *s = p->lines[end];
+         if (s[0] == '}' && (s[1] == 0 || isspace((unsigned char)s[1])))
+            break;
+         end++;
+      }
+      if (end >= p->num_lines)
+         return fail(p, "the definition of '%s' is not terminated", name);
+      fn->body_len = end - brace - 1;
+      fn->body = calloc(fn->body_len ? fn->body_len : 1, sizeof(char *));
+      for (unsigned i = 0; i < fn->body_len; i++)
+         fn->body[i] = strdup(p->lines[brace + 1 + i]);
+      fn->defined = true;
+      fn->registered = true;
+      snprintf(fn->name, sizeof fn->name, "%s", name);
+      p->num_fns++;
+      continue;
+next_define:;
+      /* A variadic definition is not registered; a call to it fails closed as an unsupported callee. */
+   }
+   return true;
+}
+
+/* Does the text at *pp start one of the calling-convention / hint words that may precede a call or a return
+ * type? */
+static bool
+is_call_prefix_word(const char *w)
+{
+   static const char *const words[] = {
+      "tail", "musttail", "notail", "fastcc", "coldcc", "ccc", "nounwind", "nomerge", "noinline",
+      "alwaysinline", "willreturn", "mustprogress", "dso_local", "internal", "private", "weak", "hidden",
+   };
+   for (unsigned i = 0; i < sizeof words / sizeof words[0]; i++)
+      if (strcmp(w, words[i]) == 0)
+         return true;
+   return false;
+}
+
+typedef struct {
+   char dst[128];
+   char ret_txt[128];
+   air_type ret_t;
+   air_module_fn *fn;
+   unsigned nargs;
+   char arg_txt[AIR_FN_MAX_PARAMS][256];
+   char val_txt[AIR_FN_MAX_PARAMS][256];
+} inline_call;
+
+/* Parse `[%dst =] [tail|musttail|notail] call [cc] <retty> @callee(args...)` and return true iff @callee is a
+ * defined helper in this module. Any other call (an intrinsic, an external symbol) leaves *ci untouched enough
+ * and returns false so the normal call path handles it. */
+static bool
+parse_helper_call(air_parser *p, const char *line, inline_call *ci)
+{
+   memset(ci, 0, sizeof *ci);
+   const char *s = line;
+   skip_ws(&s);
+   if (*s == '%') {
+      char nm[128];
+      read_name(&s, nm, sizeof nm);
+      skip_ws(&s);
+      if (*s != '=')
+         return false;
+      s++;
+      snprintf(ci->dst, sizeof ci->dst, "%s", nm);
+      skip_ws(&s);
+   }
+   for (;;) {
+      skip_ws(&s);
+      const char *save = s;
+      char w[32];
+      read_name(&s, w, sizeof w);
+      if (!w[0]) {
+         s = save;
+         return false;
+      }
+      if (strcmp(w, "call") == 0)
+         break;
+      if (is_call_prefix_word(w))
+         continue;
+      s = save;
+      return false;
+   }
+   /* Calling convention / flags that may follow `call`. */
+   for (;;) {
+      skip_ws(&s);
+      const char *save = s;
+      char w[32];
+      read_name(&s, w, sizeof w);
+      if (w[0] && is_call_prefix_word(w))
+         continue;
+      s = save;
+      break;
+   }
+   skip_fast_math(&s);
+   const char *tstart = s;
+   if (!parse_type(p, &s, &ci->ret_t)) {
+      p->failed = false;
+      p->err[0] = 0;
+      return false;
+   }
+   const char *tend = s;
+   while (tstart < tend && isspace((unsigned char)*tstart))
+      tstart++;
+   while (tend > tstart && isspace((unsigned char)tend[-1]))
+      tend--;
+   size_t rlen = (size_t)(tend - tstart);
+   if (rlen >= sizeof ci->ret_txt)
+      rlen = sizeof ci->ret_txt - 1;
+   memcpy(ci->ret_txt, tstart, rlen);
+   ci->ret_txt[rlen] = 0;
+
+   skip_ws(&s);
+   char callee[128];
+   read_name(&s, callee, sizeof callee);
+   if (callee[0] != '@')
+      return false;
+   air_module_fn *fn = find_module_fn(p, callee);
+   if (!fn || !fn->defined)
+      return false;   /* not a module helper: let emit_call_instr handle intrinsics / refuse externals */
+   ci->fn = fn;
+
+   skip_ws(&s);
+   if (*s != '(')
+      return unsupported(p, "call to '%s' is not a well-formed call instruction", callee);
+   s++;
+   unsigned depth = 1;
+   const char *arg_start = s;
+   bool arg_pending = false;
+   for (;;) {
+      char c = *s;
+      if (!c)
+         return unsupported(p, "call to '%s' has an unterminated argument list", callee);
+      if (c == '"') {
+         s++;
+         while (*s && *s != '"')
+            s++;
+         if (!*s)
+            return unsupported(p, "call to '%s' has an unterminated string", callee);
+         arg_pending = true;
+         s++;
+         continue;
+      }
+      if (c == '(' || c == '<' || c == '[' || c == '{') {
+         depth++;
+         arg_pending = true;
+         s++;
+         continue;
+      }
+      if (c == ')' && depth == 1) {
+         /* End of the argument list. */
+         const char *ae = s;
+         while (arg_start < ae && isspace((unsigned char)*arg_start))
+            arg_start++;
+         while (ae > arg_start && isspace((unsigned char)ae[-1]))
+            ae--;
+         if (arg_pending || ae > arg_start) {
+            if (ci->nargs >= AIR_FN_MAX_PARAMS || ci->nargs >= fn->num_params)
+               return unsupported(p, "call to '%s' has too many arguments", callee);
+            char seg[512];
+            size_t sl = (size_t)(ae - arg_start);
+            if (sl >= sizeof seg)
+               return unsupported(p, "an argument of the call to '%s' is too long", callee);
+            memcpy(seg, arg_start, sl);
+            seg[sl] = 0;
+            const char *ap = seg;
+            air_type at;
+            if (!parse_type(p, &ap, &at)) {
+               p->failed = false;
+               p->err[0] = 0;
+               return unsupported(p, "call to '%s' has an argument whose type is not modelled", callee);
+            }
+            const char *as = seg;
+            while (as < ap && isspace((unsigned char)*as))
+               as++;
+            const char *ae2 = ap;
+            while (ae2 > as && isspace((unsigned char)ae2[-1]))
+               ae2--;
+            size_t tl = (size_t)(ae2 - as);
+            if (tl >= sizeof ci->arg_txt[0])
+               tl = sizeof ci->arg_txt[0] - 1;
+            memcpy(ci->arg_txt[ci->nargs], as, tl);
+            ci->arg_txt[ci->nargs][tl] = 0;
+            (void)at;
+            skip_operand_attrs(&ap);
+            skip_ws(&ap);
+            size_t vl = strlen(ap);
+            if (vl == 0)
+               return unsupported(p, "call to '%s' has an argument without a value", callee);
+            if (vl >= sizeof ci->val_txt[0])
+               return unsupported(p, "an argument of the call to '%s' is too long", callee);
+            memcpy(ci->val_txt[ci->nargs], ap, vl + 1);
+            ci->nargs++;
+         }
+         break;
+      }
+      if (c == ')' || c == '>' || c == ']' || c == '}') {
+         if (depth > 1)
+            depth--;
+         arg_pending = true;
+         s++;
+         continue;
+      }
+      if (c == ',' && depth == 1) {
+         const char *ae = s;
+         const char *astart = arg_start;
+         while (astart < ae && isspace((unsigned char)*astart))
+            astart++;
+         while (ae > astart && isspace((unsigned char)ae[-1]))
+            ae--;
+         if (ae <= astart)
+            return unsupported(p, "call to '%s' has an empty argument", callee);
+         if (ci->nargs >= AIR_FN_MAX_PARAMS || ci->nargs >= fn->num_params)
+            return unsupported(p, "call to '%s' has too many arguments", callee);
+         char seg[512];
+         size_t sl = (size_t)(ae - astart);
+         if (sl >= sizeof seg)
+            return unsupported(p, "an argument of the call to '%s' is too long", callee);
+         memcpy(seg, astart, sl);
+         seg[sl] = 0;
+         const char *ap = seg;
+         air_type at;
+         if (!parse_type(p, &ap, &at)) {
+            p->failed = false;
+            p->err[0] = 0;
+            return unsupported(p, "call to '%s' has an argument whose type is not modelled", callee);
+         }
+         const char *as = seg;
+         while (as < ap && isspace((unsigned char)*as))
+            as++;
+         const char *ae2 = ap;
+         while (ae2 > as && isspace((unsigned char)ae2[-1]))
+            ae2--;
+         size_t tl = (size_t)(ae2 - as);
+         if (tl >= sizeof ci->arg_txt[0])
+            tl = sizeof ci->arg_txt[0] - 1;
+         memcpy(ci->arg_txt[ci->nargs], as, tl);
+         ci->arg_txt[ci->nargs][tl] = 0;
+         (void)at;
+         skip_operand_attrs(&ap);
+         skip_ws(&ap);
+         size_t vl = strlen(ap);
+         if (vl == 0)
+            return unsupported(p, "call to '%s' has an argument without a value", callee);
+         if (vl >= sizeof ci->val_txt[0])
+            return unsupported(p, "an argument of the call to '%s' is too long", callee);
+         memcpy(ci->val_txt[ci->nargs], ap, vl + 1);
+         ci->nargs++;
+         arg_start = s + 1;
+         arg_pending = false;
+         s++;
+         continue;
+      }
+      if (!isspace((unsigned char)c))
+         arg_pending = true;
+      s++;
+   }
+
+   if (ci->nargs != fn->num_params)
+      return unsupported(p, "call to '%s' passes %u arguments but the definition takes %u", callee,
+                         ci->nargs, fn->num_params);
+   return true;
+}
+
+/* Rewrite one helper body line with the scope prefix and parameter bindings. */
+static void
+rename_helper_line(air_parser *p, const air_module_fn *fn, const char *prefix, const char *entry_alias,
+                   const char *line, sbuf *out)
+{
+   char lab[128];
+   if (parse_block_label(line, lab, sizeof lab)) {
+      const char *q = line;
+      while (*q && isspace((unsigned char)*q))
+         sb_putc(out, *q++);
+      const char *nm = lab[0] == '%' ? lab + 1 : lab;
+      sb_puts(out, prefix);
+      sb_puts(out, nm);
+      const char *colon = strchr(q, ':');
+      sb_puts(out, colon ? colon : ":");
+      return;
+   }
+   for (const char *s = line; *s;) {
+      if (*s != '%') {
+         sb_putc(out, *s++);
+         continue;
+      }
+      const char *tok_begin = s;
+      bool quoted = false;
+      char token[200];
+      size_t tn = 0;
+      s++;
+      const char *ns = s;
+      if (*s == '"') {
+         quoted = true;
+         s++;
+         ns = s;
+         while (*s && *s != '"')
+            s++;
+         size_t n = (size_t)(s - ns);
+         if (n > sizeof token - 2)
+            n = sizeof token - 2;
+         token[0] = '%';
+         memcpy(token + 1, ns, n);
+         tn = n + 1;
+         token[tn] = 0;
+         if (*s == '"')
+            s++;
+      } else {
+         while (*s && (isalnum((unsigned char)*s) || *s == '_' || *s == '.' || *s == '-' ||
+                       *s == '$' || *s == '\\'))
+            s++;
+         size_t n = (size_t)(s - ns);
+         if (n > sizeof token - 2)
+            n = sizeof token - 2;
+         token[0] = '%';
+         memcpy(token + 1, ns, n);
+         tn = n + 1;
+         token[tn] = 0;
+      }
+      /* A branch target or phi predecessor naming LLVM's implicit entry block (an unnamed entry block gets a
+       * numeric label that is never printed as a definition line) maps to the synthesised entry block. */
+      if (entry_alias && entry_alias[0] && strcmp(token, entry_alias) == 0) {
+         sb_putc(out, '%');
+         sb_puts(out, prefix);
+         sb_puts(out, "entry");
+         continue;
+      }
+      /* A named aggregate type is a module-scope name, not an SSA value or a block label: keep it verbatim so
+       * the renamed body still resolves the registered struct. */
+      bool is_type_name = false;
+      for (unsigned i = 0; i < p->num_structs; i++) {
+         if (strcmp(p->structs[i].name, token) == 0) {
+            is_type_name = true;
+            break;
+         }
+      }
+      if (is_type_name) {
+         sb_putn(out, tok_begin, (size_t)(s - tok_begin));
+         continue;
+      }
+      bool matched = false;
+      for (unsigned i = 0; i < fn->num_params; i++) {
+         if (strcmp(fn->param_name[i], token) == 0) {
+            char bind[96];
+            snprintf(bind, sizeof bind, "%%%sp%u", prefix, i);
+            sb_puts(out, bind);
+            matched = true;
+            break;
+         }
+      }
+      if (!matched) {
+         sb_putc(out, '%');
+         if (quoted) {
+            sb_putc(out, '"');
+            sb_puts(out, prefix);
+            sb_putn(out, token + 1, tn - 1);
+            sb_putc(out, '"');
+         } else {
+            sb_puts(out, prefix);
+            sb_putn(out, token + 1, tn - 1);
+         }
+      }
+   }
+}
+
+/* Apply one block-split rewrite to a phi line: a predecessor token equal to old_norm becomes `%new_norm`. */
+static void
+phi_rewrite_pred(const char *line, const char *old_norm, const char *new_norm, sbuf *out)
+{
+   /* Only phi instructions carry predecessors in LLVM IR; leave every other line verbatim. */
+   const char *phi = strstr(line, "phi ");
+   if (!phi)
+      phi = strstr(line, "phi\t");
+   if (!phi) {
+      sb_puts(out, line);
+      return;
+   }
+   bool changed = false;
+   for (const char *s = line; *s;) {
+      if (*s != '[') {
+         sb_putc(out, *s++);
+         continue;
+      }
+      /* Find the matching ']' and the top-level comma inside it. */
+      const char *b = s;
+      unsigned depth = 0;
+      const char *comma = NULL;
+      const char *e = s;
+      for (; *e; e++) {
+         char c = *e;
+         if (c == '"') {
+            e++;
+            while (*e && *e != '"')
+               e++;
+            if (!*e)
+               break;
+            continue;
+         }
+         if (c == '(' || c == '<' || c == '{')
+            depth++;
+         else if (c == ')' || c == '>' || c == '}')
+            depth--;
+         else if (c == '[' && depth > 0)
+            depth++;
+         else if (c == ']') {
+            if (depth == 0)
+               break;
+            depth--;
+         } else if (c == ',' && depth == 0 && !comma)
+            comma = e;
+      }
+      if (!*e || !comma) {
+         sb_putc(out, *s++);
+         continue;
+      }
+      /* Copy through the comma, then inspect the predecessor token. */
+      sb_putn(out, b, (size_t)(comma - b) + 1);
+      const char *ps = comma + 1;
+      while (*ps && isspace((unsigned char)*ps))
+         sb_putc(out, *ps++);
+      const char *pt_start = ps;
+      if (*pt_start == '%') {
+         ps++;
+         while (*ps && (isalnum((unsigned char)*ps) || *ps == '_' || *ps == '.' || *ps == '-' || *ps == '"'))
+            ps++;
+      }
+      char pred[160];
+      size_t pn = 0;
+      for (const char *q = pt_start; q < ps && pn + 1 < sizeof pred; q++)
+         pred[pn++] = *q;
+      pred[pn] = 0;
+      char norm[160];
+      label_norm(pred, norm, sizeof norm);
+      if (strcmp(norm, old_norm) == 0) {
+         sb_putc(out, '%');
+         sb_puts(out, new_norm);
+         changed = true;
+      } else {
+         sb_putn(out, pt_start, (size_t)(ps - pt_start));
+      }
+      /* Copy the rest of the bracket (up to and including ']'). */
+      const char *q = ps;
+      while (*q && *q != ']')
+         q++;
+      if (*q == ']') {
+         sb_putn(out, ps, (size_t)(q - ps));
+         sb_putc(out, ']');
+         s = q + 1;
+      } else {
+         s = ps;
+      }
+   }
+   (void)changed;
+}
+
+typedef struct {
+   char pred[128];
+   char value[256];
+   bool is_void;
+} ret_rec;
+
+static bool inline_expand_lines(air_parser *p, air_inline_ctx *ctx, char **lines, unsigned n,
+                                const char *initial_label, line_vec *out);
+
+static bool
+inline_expand_call(air_parser *p, air_inline_ctx *ctx, inline_call *ci, const char *cur_label,
+                   line_vec *out, char cont_out[128])
+{
+   air_module_fn *fn = ci->fn;
+   const unsigned before_n = out->n;
+   cont_out[0] = 0;
+   if (ctx->depth >= AIR_INLINE_MAX_DEPTH)
+      return unsupported(p, "call to '%s' exceeds the inline depth limit of %d",
+                         fn->name, AIR_INLINE_MAX_DEPTH);
+   for (unsigned i = 0; i < ctx->depth; i++)
+      if (strcmp(ctx->stack[i], fn->name) == 0)
+         return unsupported(p, "call to '%s' is recursive; inlining is bounded to non-recursive helpers",
+                            fn->name);
+   if (ctx->total_calls >= AIR_INLINE_MAX_CALLS)
+      return unsupported(p, "helper inlining exceeded %d expanded calls", AIR_INLINE_MAX_CALLS);
+   if (fn->body_len == 0)
+      return unsupported(p, "the helper '%s' has an empty body", fn->name);
+   if (fn->body_len > AIR_INLINE_MAX_LINES)
+      return unsupported(p, "the helper '%s' is larger than the inline line budget", fn->name);
+   ctx->total_calls++;
+
+   const unsigned scope = ctx->next_scope++;
+   char prefix[32];
+   snprintf(prefix, sizeof prefix, "__inl%u_", scope);
+   char cont[128];
+   snprintf(cont, sizeof cont, "%scont", prefix);
+   snprintf(cont_out, 128, "%s", cont);
+
+   /* Bind each argument to its parameter with an identity bitcast. */
+   for (unsigned i = 0; i < ci->nargs; i++) {
+      char bind[768];
+      snprintf(bind, sizeof bind, "  %%%sp%u = bitcast %s %s to %s", prefix, i, ci->arg_txt[i],
+               ci->val_txt[i], ci->arg_txt[i]);
+      lv_push(out, bind);
+   }
+
+   /* Record the block split and branch to the helper entry. */
+   if (ctx->num_splits >= AIR_MAX_SPLITS)
+      return unsupported(p, "helper inlining exceeded the block-split budget");
+   label_norm(cur_label, ctx->split_old[ctx->num_splits], sizeof ctx->split_old[0]);
+   snprintf(ctx->split_new[ctx->num_splits], sizeof ctx->split_new[0], "%s", cont);
+   ctx->num_splits++;
+
+   char entry[128];
+   char entry_alias[32] = "";
+   char first_label[128];
+   if (fn->body_len > 0 && parse_block_label(fn->body[0], first_label, sizeof first_label)) {
+      const char *nm = first_label[0] == '%' ? first_label + 1 : first_label;
+      snprintf(entry, sizeof entry, "%s%s", prefix, nm);
+   } else {
+      snprintf(entry, sizeof entry, "%sentry", prefix);
+      /* LLVM numbers unnamed function arguments %0..%k-1 and then gives the unnamed entry block the next
+       * numeric label %k; references to it (>phi preds, branches) are printed as %k even though the entry
+       * block itself has no definition line. */
+      unsigned unnamed = 0;
+      for (unsigned i = 0; i < fn->num_params; i++) {
+         const char *pn = fn->param_name[i];
+         if (pn[0] == '%' && pn[1] && strspn(pn + 1, "0123456789") == strlen(pn + 1))
+            unnamed++;
+      }
+      snprintf(entry_alias, sizeof entry_alias, "%%%u", unnamed);
+   }
+   {
+      char br[192];
+      snprintf(br, sizeof br, "  br label %%%s", entry);
+      lv_push(out, br);
+   }
+
+   /* Every ret in the helper branches to the continuation and becomes a phi source. */
+   ctx->stack[ctx->depth][0] = 0;
+   snprintf(ctx->stack[ctx->depth], sizeof ctx->stack[0], "%s", fn->name);
+   ctx->depth++;
+
+   line_vec renamed = {0};
+   if (!fn->body[0] || !parse_block_label(fn->body[0], first_label, sizeof first_label)) {
+      char entry_line[160];
+      snprintf(entry_line, sizeof entry_line, "%s:", entry);
+      lv_push(&renamed, entry_line);
+   }
+   for (unsigned i = 0; i < fn->body_len; i++) {
+      sbuf sb = {0};
+      rename_helper_line(p, fn, prefix, entry_alias, fn->body[i], &sb);
+      lv_push(&renamed, sb.s ? sb.s : "");
+      sb_free(&sb);
+   }
+
+   line_vec expanded = {0};
+   bool ok = inline_expand_lines(p, ctx, renamed.v, renamed.n, entry, &expanded);
+   lv_free(&renamed);
+   ctx->depth--;
+   if (!ok) {
+      lv_free(&expanded);
+      return false;
+   }
+
+   ret_rec rets[AIR_MAX_RETS];
+   unsigned nrets = 0;
+   char cur[128];
+   label_norm(entry, cur, sizeof cur);
+   for (unsigned i = 0; i < expanded.n; i++) {
+      const char *line = expanded.v[i];
+      char lab[128];
+      if (parse_block_label(line, lab, sizeof lab)) {
+         label_norm(lab, cur, sizeof cur);
+         lv_push(out, line);
+         continue;
+      }
+      const char *s = line;
+      while (*s && isspace((unsigned char)*s))
+         s++;
+      if (strncmp(s, "ret", 3) == 0 && (s[3] == 0 || isspace((unsigned char)s[3]))) {
+         if (nrets >= AIR_MAX_RETS)
+            return unsupported(p, "the helper '%s' has more than %d return instructions",
+                               fn->name, AIR_MAX_RETS);
+         ret_rec *rr = &rets[nrets++];
+         snprintf(rr->pred, sizeof rr->pred, "%s", cur);
+         rr->is_void = false;
+         rr->value[0] = 0;
+         s += 3;
+         skip_ws(&s);
+         if (accept_word(&s, "void")) {
+            rr->is_void = true;
+         } else {
+            air_type rt;
+            if (!parse_type(p, &s, &rt)) {
+               /* The front end's own type error is kept as the precise first cause. */
+               return false;
+            }
+            skip_ws(&s);
+            size_t vl = strlen(s);
+            while (vl > 0 && isspace((unsigned char)s[vl - 1]))
+               vl--;
+            if (vl == 0)
+               return unsupported(p, "the helper '%s' has a return without a value", fn->name);
+            if (vl >= sizeof rr->value)
+               return unsupported(p, "a return value of the helper '%s' is too long", fn->name);
+            memcpy(rr->value, s, vl);
+            rr->value[vl] = 0;
+         }
+         char br[192];
+         snprintf(br, sizeof br, "  br label %%%s", cont);
+         lv_push(out, br);
+      } else {
+         lv_push(out, line);
+      }
+   }
+   lv_free(&expanded);
+   if (nrets == 0)
+      return unsupported(p, "the helper '%s' has no return instruction", fn->name);
+
+   {
+      char labline[160];
+      snprintf(labline, sizeof labline, "%s:", cont);
+      lv_push(out, labline);
+   }
+   if (ci->dst[0]) {
+      if (ci->ret_t.kind == TY_VOID)
+         return unsupported(p, "call to '%s' assigns a result but the helper returns void", fn->name);
+      if (!ci->ret_txt[0])
+         return unsupported(p, "call to '%s' has no return type", fn->name);
+      sbuf sb = {0};
+      char head[256];
+      snprintf(head, sizeof head, "  %s = phi %s ", ci->dst, ci->ret_txt);
+      sb_puts(&sb, head);
+      bool any = false;
+      for (unsigned i = 0; i < nrets; i++) {
+         if (rets[i].is_void)
+            return unsupported(p, "the helper '%s' returns void on one path and a value on another", fn->name);
+         char src[768];
+         snprintf(src, sizeof src, "%s[ %s, %%%s ]", any ? ", " : "", rets[i].value, rets[i].pred);
+         sb_puts(&sb, src);
+         any = true;
+      }
+      lv_push(out, sb.s);
+      sb_free(&sb);
+   } else {
+      /* A void call: every return must be void (a value returned to an unused call is still well-defined,
+       * but the front end models the value only through the phi, so a mismatch is refused as malformed). */
+      for (unsigned i = 0; i < nrets; i++) {
+         if (!rets[i].is_void && ci->ret_t.kind == TY_VOID)
+            return unsupported(p, "the helper '%s' returns a value on one path and void on another", fn->name);
+      }
+   }
+
+   unsigned added = out->n - before_n;
+   ctx->total_lines += added;
+   if (ctx->total_lines > AIR_INLINE_MAX_LINES)
+      return unsupported(p, "helper inlining exceeded the %d expanded line budget", AIR_INLINE_MAX_LINES);
+   return true;
+}
+
+static bool
+inline_expand_lines(air_parser *p, air_inline_ctx *ctx, char **lines, unsigned n,
+                    const char *initial_label, line_vec *out)
+{
+   char cur[128];
+   label_norm(initial_label ? initial_label : "entry", cur, sizeof cur);
+   for (unsigned i = 0; i < n; i++) {
+      if (p->failed)
+         return false;
+      const char *line = lines[i];
+      char lab[128];
+      if (parse_block_label(line, lab, sizeof lab)) {
+         label_norm(lab, cur, sizeof cur);
+         lv_push(out, line);
+         continue;
+      }
+      inline_call ci;
+      if (parse_helper_call(p, line, &ci)) {
+         char cont[128];
+         if (!inline_expand_call(p, ctx, &ci, cur, out, cont))
+            return false;
+         label_norm(cont, cur, sizeof cur);
+         continue;
+      }
+      if (p->failed)
+         return false;
+      lv_push(out, line);
+   }
+   return true;
+}
+
+/* Expand every helper call in `body` and return the new line array. Initializes the inline context. */
+static bool
+inline_module_body(air_parser *p, char **body, unsigned body_len, char ***out_body, unsigned *out_len)
+{
+   air_inline_ctx *ctx = calloc(1, sizeof(*ctx));
+   if (!ctx)
+      return fail(p, "out of memory");
+   ctx->p = p;
+   line_vec out = {0};
+   bool ok = inline_expand_lines(p, ctx, body, body_len, "entry", &out);
+   if (ok && ctx->num_splits) {
+      /* Re-point every phi predecessor that named a split block at that block's continuation, in split order. */
+      for (unsigned li = 0; li < out.n; li++) {
+         if (!strstr(out.v[li], "phi"))
+            continue;
+         for (unsigned k = 0; k < ctx->num_splits; k++) {
+            sbuf sb = {0};
+            phi_rewrite_pred(out.v[li], ctx->split_old[k], ctx->split_new[k], &sb);
+            free(out.v[li]);
+            out.v[li] = sb.s ? sb.s : strdup("");
+         }
+      }
+   }
+   free(ctx);
+   if (!ok) {
+      lv_free(&out);
+      return false;
+   }
+   *out_body = out.v;
+   *out_len = out.n;
+   return true;
+}
+
 /* Build the shader body: split into blocks, emit instructions, create phis, then wire successors and phi
  * sources. Splitting into those four passes is what lets a branch or a phi name a block that appears later in
  * the text, which real AIR does constantly. */
@@ -3791,9 +5672,14 @@ static bool
 build_function(air_fn *f)
 {
    air_parser *p = f->p;
+   char **raw_body = NULL;
+   unsigned raw_len = 0;
+   if (!find_kernel_body(p, &raw_body, &raw_len))
+      return false;
+   /* Phase 4B: expand every module-internal helper call before the body is split into blocks. */
    char **body = NULL;
    unsigned body_len = 0;
-   if (!find_kernel_body(p, &body, &body_len))
+   if (!inline_module_body(p, raw_body, raw_len, &body, &body_len))
       return false;
 
    air_block_src *blocks = calloc(MAX_LABELS, sizeof(*blocks));
@@ -3908,6 +5794,10 @@ build_function(air_fn *f)
          if (dst_t.kind == TY_PTR) {
             comps = 1;
             bits = (dst_t.as == 0 || dst_t.as == 3) ? 32 : 64;
+         } else if (ty_is_aggregate(&dst_t)) {
+            /* An aggregate SSA value is a 32-bit scratch blob offset. */
+            comps = 1;
+            bits = 32;
          }
          /* The phi instruction is created and bound here, but not inserted: pass 4 adds its sources and then
           * inserts it, because nir_instr_insert() builds the use lists from the sources present at insertion
@@ -4026,7 +5916,16 @@ build_function(air_fn *f)
                t.bits = (t.as == 0 || t.as == 3) ? 32 : 64;
             }
             nir_def *cv;
-            if (at_type(sp)) {
+            if (ty_is_aggregate(&t)) {
+               const char *sp2 = sp;
+               if (!accept_word(&sp2, "zeroinitializer") && !accept_word(&sp2, "undef") &&
+                   !accept_word(&sp2, "poison")) {
+                  fail(p, "an aggregate phi source must be a value, undef or zeroinitializer");
+                  goto fail_out;
+               }
+               unsigned aoff = agg_alloc_blob(f, &t, true);
+               cv = nir_imm_int(&f->b, (int)aoff);
+            } else if (at_type(sp)) {
                air_type lit_t;
                const char *save = sp;
                if (!parse_type(p, &sp, &lit_t)) {
@@ -4155,7 +6054,72 @@ air_nir_compile_text(const char *ll, const air_nir_opts *opts, air_nir_shader **
     * in metadata order, each taking one 2-word AC_ARG in USER_DATA; then each by-value scalar taking one word;
     * then the system values (threads_per_threadgroup, threadgroup_position) and the packed local id. The handle
     * order here IS the user-data layout the PM4 encoder writes, so it is written out rather than derived.
-    */
+    *
+    * Phase 4B: when that direct layout fits the 16-word packet (<= 8 buffers, <= 8 scalars, <= 16 words total)
+    * it is preserved byte-for-byte. Otherwise the overflow argument-table ABI is selected: one 2-word AC_ARG in
+    * USER_DATA[0:1] carries the table GPUVA and every buffer BDA / scalar is loaded from the table (see
+    * air_nir_abi.h and docs/STAGE3-AIR-NIR-PHASE4B.md). */
+   {
+      unsigned nb = 0, ns = 0;
+      for (unsigned i = 0; i < sh->num_arg_meta; i++) {
+         if (sh->arg_meta[i].kind == AIR_ARG_BUFFER)
+            nb++;
+         else if (sh->arg_meta[i].kind == AIR_ARG_SCALAR)
+            ns++;
+      }
+      const bool direct = nb <= AIR_NIR_MAX_BUFFERS && ns <= AIR_NIR_MAX_SCALARS &&
+                          nb * 2 + ns <= AIR_NIR_MAX_USER_DATA;
+      sh->uses_arg_buffer = !direct;
+      if (!direct) {
+         if (nb > AIR_NIR_MAX_ARG_BUFFERS) {
+            air_nir_err(err, err_len, "air_nir_compile_text: %u buffer arguments exceed the %u-entry overflow "
+                        "argument table this front end supports", nb, (unsigned)AIR_NIR_MAX_ARG_BUFFERS);
+            free(sh);
+            return AIR_NIR_ERR_UNSUPPORTED;
+         }
+         if (ns > AIR_NIR_MAX_ARG_SCALARS) {
+            air_nir_err(err, err_len, "air_nir_compile_text: more than %u scalar arguments",
+                        (unsigned)AIR_NIR_MAX_ARG_SCALARS);
+            free(sh);
+            return AIR_NIR_ERR_UNSUPPORTED;
+         }
+         /* Lay the table out in !air.kernel metadata order: a buffer is an 8-byte-aligned 8-byte BDA, a scalar
+          * is a 4-byte-aligned 4-byte word; the table is padded to an 8-byte multiple. */
+         unsigned off = 0, bslot = 0, sslot = 0, nslots = 0;
+         for (unsigned i = 0; i < sh->num_arg_meta; i++) {
+            air_arg_meta *m = &sh->arg_meta[i];
+            if (m->kind == AIR_ARG_BUFFER) {
+               off = (off + AIR_NIR_ARG_BUFFER_ALIGN - 1) & ~(AIR_NIR_ARG_BUFFER_ALIGN - 1);
+               m->arg_buf_off = off;
+               sh->arg_buffer_slots[nslots++] = (air_nir_arg_slot){AIR_NIR_ARG_SLOT_BUFFER, bslot++, off, 8};
+               off += 8;
+            } else if (m->kind == AIR_ARG_SCALAR) {
+               off = (off + 3) & ~3u;
+               m->arg_buf_off = off;
+               sh->arg_buffer_slots[nslots++] = (air_nir_arg_slot){AIR_NIR_ARG_SLOT_SCALAR, sslot++, off, 4};
+               off += 4;
+            }
+            if (off > AIR_NIR_ARG_BUFFER_MAX_BYTES) {
+               air_nir_err(err, err_len, "air_nir_compile_text: the %u buffer words plus %u scalars exceed the "
+                           "%u-byte overflow argument table limit", nb * 2, ns,
+                           (unsigned)AIR_NIR_ARG_BUFFER_MAX_BYTES);
+               free(sh);
+               return AIR_NIR_ERR_UNSUPPORTED;
+            }
+         }
+         off = (off + AIR_NIR_ARG_BUFFER_ALIGN - 1) & ~(AIR_NIR_ARG_BUFFER_ALIGN - 1);
+         if (off == 0 || off > AIR_NIR_ARG_BUFFER_MAX_BYTES) {
+            air_nir_err(err, err_len, "air_nir_compile_text: the %u buffer words plus %u scalars exceed the "
+                        "%u-byte overflow argument table limit", nb * 2, ns,
+                        (unsigned)AIR_NIR_ARG_BUFFER_MAX_BYTES);
+            free(sh);
+            return AIR_NIR_ERR_UNSUPPORTED;
+         }
+         sh->arg_buffer_bytes = off;
+         sh->num_arg_buffer_slots = nslots;
+      }
+   }
+
    for (unsigned i = 0; i < sh->num_arg_meta; i++) {
       air_arg_meta *m = &sh->arg_meta[i];
       switch (m->kind) {
@@ -4181,28 +6145,20 @@ air_nir_compile_text(const char *ll, const air_nir_opts *opts, air_nir_shader **
          }
          break;
       case AIR_ARG_BUFFER:
-         /* The real bound is USER_DATA's 16 words, not a Phase 1 constant: a buffer argument is one 2-word
-          * AC_ARG, so eight fit. The check is against the encoder's limit and runs again after the loop for the
-          * buffers-plus-scalars total, because a module can be inside either bound alone and over both together. */
-         if (sh->num_buffers >= AIR_NIR_MAX_BUFFERS) {
-            air_nir_err(err, err_len, "air_nir_compile_text: %u buffer arguments exceed the %u USER_DATA words "
-                        "the dispatch packet supplies (%u x 2)", sh->num_buffers + 1,
-                        (unsigned)AIR_NIR_MAX_USER_DATA, (unsigned)AIR_NIR_MAX_BUFFERS);
-            free(sh);
-            return AIR_NIR_ERR_UNSUPPORTED;
+         if (sh->uses_arg_buffer) {
+            sh->num_buffers++;
+         } else {
+            ac_add_arg(&sh->args, AC_ARG_SGPR, 2, AC_ARG_VALUE, &sh->buffer_arg[sh->num_buffers]);
+            sh->num_buffers++;
          }
-         ac_add_arg(&sh->args, AC_ARG_SGPR, 2, AC_ARG_VALUE, &sh->buffer_arg[sh->num_buffers]);
-         sh->num_buffers++;
          break;
       case AIR_ARG_SCALAR:
-         if (sh->num_scalars >= AIR_NIR_MAX_SCALARS) {
-            air_nir_err(err, err_len, "air_nir_compile_text: more than %u scalar arguments",
-                        (unsigned)AIR_NIR_MAX_SCALARS);
-            free(sh);
-            return AIR_NIR_ERR_UNSUPPORTED;
+         if (sh->uses_arg_buffer) {
+            sh->num_scalars++;
+         } else {
+            ac_add_arg(&sh->args, AC_ARG_SGPR, 1, AC_ARG_VALUE, &sh->scalar_arg[sh->num_scalars]);
+            sh->num_scalars++;
          }
-         ac_add_arg(&sh->args, AC_ARG_SGPR, 1, AC_ARG_VALUE, &sh->scalar_arg[sh->num_scalars]);
-         sh->num_scalars++;
          break;
       case AIR_ARG_THREADS_PER_TG: sh->has_tg_size = true; break;
       case AIR_ARG_TG_POS: sh->has_wg_id = true; break;
@@ -4243,13 +6199,19 @@ air_nir_compile_text(const char *ll, const air_nir_opts *opts, air_nir_shader **
     * USER_SGPR is 7 (three 2-word BDAs plus count) with TGID_X_EN set, i.e. the workgroup id arrives from the
     * system SGPR, not from USER_DATA. Phase 1 counted them and reported 7 only because vecadd's thread_position_in_grid
     * was never registered at all -- two bugs that happened to cancel in that one number. */
-   sh->num_user_sgprs = sh->num_buffers * 2 + sh->num_scalars;
-   if (sh->num_user_sgprs > AIR_NIR_MAX_USER_DATA) {
-      air_nir_err(err, err_len, "air_nir_compile_text: %u buffer words plus %u scalars exceed the %u USER_DATA "
-                  "words the dispatch packet supplies", sh->num_buffers * 2, sh->num_scalars,
-                  (unsigned)AIR_NIR_MAX_USER_DATA);
-      free(sh);
-      return AIR_NIR_ERR_UNSUPPORTED;
+   if (sh->uses_arg_buffer) {
+      /* USER_DATA[0:1] is the 64-bit argument-table GPUVA. */
+      ac_add_arg(&sh->args, AC_ARG_SGPR, 2, AC_ARG_VALUE, &sh->arg_buf_arg);
+      sh->num_user_sgprs = 2;
+   } else {
+      sh->num_user_sgprs = sh->num_buffers * 2 + sh->num_scalars;
+      if (sh->num_user_sgprs > AIR_NIR_MAX_USER_DATA) {
+         air_nir_err(err, err_len, "air_nir_compile_text: %u buffer words plus %u scalars exceed the %u USER_DATA "
+                     "words the dispatch packet supplies", sh->num_buffers * 2, sh->num_scalars,
+                     (unsigned)AIR_NIR_MAX_USER_DATA);
+         free(sh);
+         return AIR_NIR_ERR_UNSUPPORTED;
+      }
    }
 
    /* ---- the shader ---- */
@@ -4319,6 +6281,10 @@ air_nir_compile_text(const char *ll, const air_nir_opts *opts, air_nir_shader **
 
    if (!register_structs(&p))
       goto error;
+   /* Register every module-scope definition before any body is parsed so calls to module-internal helpers can be
+    * expanded (Phase 4B). */
+   if (!register_module_functions(&p))
+      goto error;
    register_globals(&p, sh);
    if (!build_function(f))
       goto error;
@@ -4336,6 +6302,8 @@ error:;
       free(fp);
       free(sh);
       ralloc_free(n);
+      if (p.unsupported)
+         return AIR_NIR_ERR_UNSUPPORTED;
       return p.failed ? AIR_NIR_ERR_PARSE : AIR_NIR_ERR_NIR;
    }
 }

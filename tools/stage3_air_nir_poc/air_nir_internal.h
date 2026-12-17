@@ -22,13 +22,20 @@
 extern "C" {
 #endif
 
-#define AIR_NIR_MAX_ARGS 32
+#define AIR_NIR_MAX_ARGS 64
 /* USER_DATA is 16 words on this hardware (src/nmplugin/nvmtl_pm4_compute.h). A buffer argument is a 64-bit
  * address, so eight of them fill it exactly; the scalar count is bounded by what is left after the buffers the
  * module actually declares, checked at registration. */
 #define AIR_NIR_MAX_USER_DATA 16
 #define AIR_NIR_MAX_BUFFERS 8
 #define AIR_NIR_MAX_SCALARS 8
+/* Phase 4B overflow argument-table ABI. A module whose direct USER_DATA layout would exceed the 16-word packet
+ * (or the 8-buffer / 8-scalar direct bounds) places every buffer BDA and scalar in an 8-byte-aligned table BO and
+ * passes its 64-bit GPUVA in USER_DATA[0:1]. These are the bounds of that mode. */
+#define AIR_NIR_MAX_ARG_BUFFERS 31
+#define AIR_NIR_MAX_ARG_SCALARS 32
+#define AIR_NIR_ARG_BUFFER_MAX_BYTES 1024
+#define AIR_NIR_ARG_BUFFER_ALIGN 8
 
 /* How one !air.kernel argument reaches the shader. The values are the AIR metadata's own vocabulary, so a
  * diagnostic can name what it saw. */
@@ -51,6 +58,9 @@ typedef struct {
    /* A threadgroup buffer's byte offset into this workgroup's LDS allocation. Its "pointer value" in the front
     * end is exactly this offset, because the pipeline models addrspace(3) as nir_address_format_32bit_offset. */
    unsigned shared_off;
+   /* Overflow argument-table byte offset (Phase 4B): valid for AIR_ARG_BUFFER and AIR_ARG_SCALAR when the
+    * shader uses the indirect argument-table ABI, 0 otherwise. */
+   unsigned arg_buf_off;
    char type_name[64];
    char arg_name[64];
 } air_arg_meta;
@@ -68,10 +78,17 @@ struct air_nir_shader {
    /* USER_DATA is 16 words (NVMTL_PM4_MAX_USER_DATA), so at most 8 two-word buffer addresses fit. Phase 1 capped
     * this at 3, which was a Phase 1 scope choice rather than an ABI limit and refused 990 of the 1196 real
     * buffer-only modules in the cache for no hardware reason. The bound is now the encoder's own. */
-   struct ac_arg buffer_arg[AIR_NIR_MAX_BUFFERS];
-   struct ac_arg scalar_arg[AIR_NIR_MAX_SCALARS];
+   struct ac_arg buffer_arg[AIR_NIR_MAX_ARG_BUFFERS];
+   struct ac_arg scalar_arg[AIR_NIR_MAX_ARG_SCALARS];
    unsigned num_buffers;
    unsigned num_scalars;
+   /* Phase 4B indirect argument-table ABI. uses_arg_buffer is false for every module whose direct USER_DATA
+    * layout fits the 16-word packet; the direct layout is then byte-for-byte the Phase 0-4A one. */
+   bool uses_arg_buffer;
+   struct ac_arg arg_buf_arg;                 /* USER_DATA[0:1]: the 64-bit table GPUVA */
+   unsigned arg_buffer_bytes;                 /* table size, padded to 8 bytes */
+   air_nir_arg_slot arg_buffer_slots[AIR_NIR_MAX_ARGS];
+   unsigned num_arg_buffer_slots;
    bool has_wg_id;
    bool has_tg_size;
    unsigned shared_size;

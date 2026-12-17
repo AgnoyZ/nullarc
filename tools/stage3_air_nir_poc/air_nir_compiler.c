@@ -773,9 +773,23 @@ air_nir_to_isa(air_nir_shader *sh, void **isa, size_t *isa_len, air_nir_stats *s
       if (strstr(ir, "global_store") || strstr(ir, "ds_write") || strstr(ir, "scratch_store") ||
           strstr(ir, "buffer_store"))
          stats->has_store = 1;
+      /* Phase 4B: the overflow argument-table ABI. Both are 0 for the direct USER_DATA layout. */
+      stats->uses_arg_buffer = sh->uses_arg_buffer ? 1u : 0u;
+      stats->arg_buffer_bytes = sh->uses_arg_buffer ? sh->arg_buffer_bytes : 0u;
    }
    free(cap.disasm);
    return AIR_NIR_OK;
+}
+
+unsigned
+air_nir_arg_buffer_slots(const air_nir_shader *sh, air_nir_arg_slot *out, unsigned max)
+{
+   if (!sh)
+      return 0;
+   unsigned n = sh->uses_arg_buffer ? sh->num_arg_buffer_slots : 0;
+   for (unsigned i = 0; i < n && i < max; i++)
+      out[i] = sh->arg_buffer_slots[i];
+   return n;
 }
 
 void

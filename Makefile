@@ -604,6 +604,32 @@ stage3-air-nir-phase4a-dry-run:
 	    nice -n 15 $(STAGE3_P4_PROBE) --dry-run; \
 	fi
 
+# Stage 3 Phase 4B: module-internal helper inlining, the >16-word overflow argument-table ABI, and the mechanical
+# front-end widenings, verified on the 780M for 12 cases (Phase 4A's 10 plus helper_inline_basic and wide_arg_buffer).
+#
+#   check-stage3-air-nir-phase4b       ALWAYS runs. Contract tests for the inliner, the argument-table ABI, the
+#                                      mechanical widenings, the 12-case probe and privacy; with MESA_DIR/MESA_BUILD
+#                                      set it also builds the probe and runs --dry-run (zero device opens).
+#
+#   stage3-air-nir-phase4b-dry-run     Runs only when MESA_DIR and MESA_BUILD are set. It compiles all 12 cases,
+#                                      runs G1/G2, lays out the argument table and walks the PM4 IBs with the CP
+#                                      gate. It NEVER passes --live: a live submit needs explicit owner approval and
+#                                      the hardware safety gate, so --live is a documented manual command in
+#                                      docs/STAGE3-AIR-NIR-PHASE4B.md.
+.PHONY: check-stage3-air-nir-phase4b
+check-stage3-air-nir-phase4b:
+	python3 -B tests/test_stage3_phase4b.py
+	@echo "check-stage3-air-nir-phase4b: OK (inliner + argument-table ABI + widening contracts + privacy, no Mesa needed)"
+
+.PHONY: stage3-air-nir-phase4b-dry-run
+stage3-air-nir-phase4b-dry-run:
+	@if [ -z "$(MESA_DIR)" ] || [ -z "$(MESA_BUILD)" ]; then \
+	    echo "stage3-air-nir-phase4b-dry-run: set MESA_DIR and MESA_BUILD (see docs/STAGE3-AIR-NIR-POC.md §2); skipping."; \
+	else \
+	    MESA_DIR=$(MESA_DIR) MESA_BUILD=$(MESA_BUILD) sh $(STAGE3_P4_DIR)/build.sh $(STAGE3_P4_PROBE) && \
+	    nice -n 15 $(STAGE3_P4_PROBE) --dry-run; \
+	fi
+
 # Stage 1B's standalone probe. It links the encoder and the live PhxBringup transport, so it can submit GPU work;
 # the ONLY target that runs it here is `native-compute-probe-dry-run`, which passes --dry-run: the probe returns
 # before the first IOKit call, so it encodes and walks the IB and opens no device. Never run the binary without
@@ -939,6 +965,7 @@ test: $(TESTS) build/phx_surface_accept
 	python3 -B tests/test_stage3_phase2.py
 	python3 -B tests/test_stage3_phase3.py
 	python3 -B tests/test_stage3_phase4a.py
+	python3 -B tests/test_stage3_phase4b.py
 	python3 -B tests/test_nmplugin_cswave32_mock.py
 	python3 -B tests/test_build34_wait_deadline.py
 	python3 -B tests/test_build34_ring_backpressure.py
