@@ -695,6 +695,34 @@ stage3-air-nir-phase5: $(TEST_BIN_DIR)/test_air_nir_loader
 	    MESA_DIR=$(MESA_DIR) MESA_BUILD=$(MESA_BUILD) nice -n 15 python3 -B tests/test_stage3_phase5.py; \
 	fi
 
+# Stage 3 Phase 6: dependency-ordered AIR block emission (the matmul_128_f32 `%add32` fallback), the high-leverage
+# pure-buffer widenings, and the four end-to-end MSL kernel shapes compiled through the dylib into GFX11 Wave32 ISA
+# + validated PM4 IBs.
+#
+#   check-stage3-air-nir-phase6       ALWAYS runs. Source/contract tests for dependency-ordered block emission, the
+#                                     matmul and E2E fixtures, the new widenings, the Makefile targets and the RAW
+#                                     privacy audit; with MESA_DIR/MESA_BUILD set it also builds the dylib, runs
+#                                     nm -gU / otool -L, and compiles the four fixtures into validated PM4 IBs.
+#
+#   stage3-air-nir-phase6-dry-run     Runs only when MESA_DIR and MESA_BUILD are set. Builds the dylib and runs
+#                                     the host-only fixture compile + PM4 IB validation. It NEVER passes --live and
+#                                     skips cleanly (exit 0) when either variable is unset.
+.PHONY: check-stage3-air-nir-phase6
+check-stage3-air-nir-phase6: $(TEST_BIN_DIR)/test_air_nir_loader
+	$(TEST_BIN_DIR)/test_air_nir_loader
+	python3 -B tests/test_stage3_phase6.py
+	@echo "check-stage3-air-nir-phase6: OK (matmul fix + E2E fixtures + coverage widenings + privacy, no Mesa needed)"
+
+.PHONY: stage3-air-nir-phase6-dry-run
+stage3-air-nir-phase6-dry-run: $(TEST_BIN_DIR)/test_air_nir_loader
+	@if [ -z "$(MESA_DIR)" ] || [ -z "$(MESA_BUILD)" ]; then \
+	    echo "stage3-air-nir-phase6-dry-run: set MESA_DIR and MESA_BUILD (see docs/STAGE3-AIR-NIR-POC.md §2); skipping."; \
+	    exit 0; \
+	else \
+	    MESA_DIR=$(MESA_DIR) MESA_BUILD=$(MESA_BUILD) nice -n 15 sh $(STAGE3_POC_DIR)/build_dylib.sh $(STAGE3_P5_DYLIB) && \
+	    MESA_DIR=$(MESA_DIR) MESA_BUILD=$(MESA_BUILD) nice -n 15 python3 -B tests/test_stage3_phase6.py; \
+	fi
+
 # Stage 1B's standalone probe. It links the encoder and the live PhxBringup transport, so it can submit GPU work;
 # the ONLY target that runs it here is `native-compute-probe-dry-run`, which passes --dry-run: the probe returns
 # before the first IOKit call, so it encodes and walks the IB and opens no device. Never run the binary without
@@ -1032,6 +1060,7 @@ test: $(TESTS) build/phx_surface_accept
 	python3 -B tests/test_stage3_phase4a.py
 	python3 -B tests/test_stage3_phase4b.py
 	python3 -B tests/test_stage3_phase5.py
+	python3 -B tests/test_stage3_phase6.py
 	python3 -B tests/test_nmplugin_cswave32_mock.py
 	python3 -B tests/test_build34_wait_deadline.py
 	python3 -B tests/test_build34_ring_backpressure.py

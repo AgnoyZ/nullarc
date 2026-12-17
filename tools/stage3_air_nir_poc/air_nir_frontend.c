@@ -30,6 +30,7 @@
 
 #include "nir.h"
 #include "nir_builder.h"
+#include "nir_builtin_builder.h"
 #include "nir_control_flow.h"
 
 #include "ac_gpu_info.h"
@@ -95,7 +96,7 @@ typedef enum {
 #define AIR_STRUCT_MAX_FIELDS 128
 
 /* A phi's maximum fan-in, and the size of the per-phi source-name arrays. See air_phi_rec. */
-#define AIR_PHI_MAX_SOURCES 32
+#define AIR_PHI_MAX_SOURCES 64
 
 typedef struct air_type {
    air_type_kind kind;
@@ -147,23 +148,23 @@ ty_is_aggregate(const air_type *t)
 #define MAX_LINES 16384
 #define MAX_ARGS 64
 #define MAX_SSA 32768
-#define MAX_LABELS 4096
+#define MAX_LABELS 8192
 #define MAX_DECLS 512
-#define MAX_PHIS 1024
+#define MAX_PHIS 2048
 
 /* Phase 4B module-internal helper inliner bounds. Every limit is fail-closed: exceeding one is an
  * AIR_NIR_ERR_UNSUPPORTED, never a silent truncation or a skipped call. */
 #define AIR_INLINE_MAX_DEPTH 8
 #define AIR_INLINE_MAX_CALLS 1024
 #define AIR_INLINE_MAX_LINES 65536
-#define MAX_MODULE_FNS 256
-#define AIR_FN_MAX_PARAMS 64
+#define MAX_MODULE_FNS 512
+#define AIR_FN_MAX_PARAMS 128
 #define AIR_MAX_SPLITS 512
 
-/* Largest constant byte length llvm.memset/llvm.memcpy is unrolled to (128 bytes = 32 dwords, the largest small
- * block the Phase 3 histogram showed: 16..128 bytes for memset, 16..72 for memcpy). Above it or for a dynamic
+/* Largest constant byte length llvm.memset/llvm.memcpy is unrolled to (256 bytes = 64 dwords; Phase 6 raised the
+ * 128-byte Phase 3 bound for the remaining 200/256-byte constant blocks in the cache). Above it or for a dynamic
  * length the intrinsic still fails closed. */
-#define AIR_MEM_INTRINSIC_MAX_BYTES 128
+#define AIR_MEM_INTRINSIC_MAX_BYTES 256
 
 typedef struct {
    char name[128];                          /* the leading '@' is kept, as read_name produces it */
@@ -1215,6 +1216,25 @@ parse_value(air_fn *f, const char **pp, air_val *out)
       return fail(f->p, "unknown value '%s'", name);
    }
 
+   /* An untyped vector constant operand whose element count comes from the instruction's own type:
+    * `fdiv fast <4 x float> <float 1.000000e+00, float poison, ...>, %x`. The leading `<` is the constant's
+    * element list, not a vector type (`<N x T>` starts with a digit), so it is parsed against the hint type.
+    * Without this the type parser reads `float` as the width and reports "vector width 0". */
+   if (**pp == '<' && f->hint && f->hint->kind == TY_VEC && !f->hint->is_array) {
+      const char *q = *pp + 1;
+      while (*q && isspace((unsigned char)*q))
+         q++;
+      if (!isdigit((unsigned char)*q)) {
+         nir_def *d = parse_literal(f, pp, f->hint);
+         if (!d)
+            return false;
+         out->is_ptr = false;
+         out->as = 0;
+         out->v = d;
+         return true;
+      }
+   }
+
    /* An inline typed literal: `i32 11`, `float 1.0`, `<2 x i32> <...>`. */
    if (at_type(*pp)) {
       air_type t;
@@ -1590,7 +1610,8 @@ static bool
 skip_fast_math(const char **pp)
 {
    static const char *const flags[] = {"fast", "nnan", "ninf", "nsz", "arcp", "contract", "afn",
-                                       "reassoc", "nsw", "nuw", "exact", "inbounds", "noundef"};
+                                       "reassoc", "nsw", "nuw", "exact", "inbounds", "noundef",
+                                       "disjoint", "samesign", "nneg"};
    (void)flags;
    for (;;) {
       skip_ws(pp);
@@ -1752,13 +1773,27 @@ emit_cast(air_fn *f, const char *op, air_val src, const air_type *dst_t, nir_def
        * aggregate destination is likewise a no-op here, because an aggregate is never a NIR value in this design,
        * only an addressable blob. Both are accepted as identity; a scalar-to-scalar bitcast still has to keep its
        * width, because that is the case where dropping it would silently reinterpret bits. */
-      if (src.is_ptr || dst_t->kind == TY_PTR || dst_t->kind == TY_STRUCT || dst_t->kind == TY_VEC) {
-         *out = src.v;
-         return true;
-      }
-      if (src.v->bit_size != db)
-         return fail(f->p, "bitcast changes the width (%u -> %u); that is not a bitcast", sb, db);
-      *out = src.v;
+      if (src.is_ptr || dst_t->kind == TY_PTR || dst_t->kind == TY_STRUCT)
+         return (*out = src.v, true);
+      unsigned want_c = ty_comps(dst_t);
+      unsigned want_b = db;
+      unsigned src_total = src.v->bit_size * src.v->num_components;
+      unsigned dst_total = want_b * want_c;
+      if (want_b == 0 || src_total != dst_total)
+         return fail(f->p, "bitcast changes the total width (%u -> %u); that is not a bitcast",
+                     src_total, dst_total);
+      if (src.v->bit_size == want_b && src.v->num_components == want_c)
+         return (*out = src.v, true);
+      /* A vector/component reinterpretation such as `bitcast <2 x float> to <4 x half>`: the bit pattern is
+       * unchanged while the component width and count change. Returning the source def as the destination's
+       * shape is wrong -- a later extractelement then indexes a 2-lane value with a 4-lane lane number and
+       * builds invalid NIR -- so the bits are reinterpreted with Mesa's own nir_bitcast_vector() (unpack/pack
+       * ops that nir_lower_pack and ACO both handle). */
+      if (want_b != 8 && want_b != 16 && want_b != 32 && want_b != 64)
+         return fail(f->p, "bitcast to a %u-bit component is not supported", want_b);
+      if (want_c > NIR_MAX_VEC_COMPONENTS)
+         return fail(f->p, "bitcast to a %u-component vector is wider than NIR supports", want_c);
+      *out = nir_bitcast_vector(&f->b, src.v, want_b);
       return true;
    }
    return fail(f->p, "cast opcode '%s' is not supported", op);
@@ -1785,6 +1820,8 @@ typedef enum {
    AIR_INTR_SIMD_SHUFFLE_XOR,
    AIR_INTR_SIMD_BROADCAST,
    AIR_INTR_SIMD_IS_FIRST,
+   AIR_INTR_NULL_TEXTURE_2D,
+   AIR_INTR_IS_NULL_TEXTURE,
    AIR_INTR_UNSUPPORTED,
 } air_intr_kind;
 
@@ -1807,6 +1844,9 @@ static const air_intr_entry AIR_INTRS[] = {
    {"air.simd_shuffle",            AIR_INTR_SIMD_SHUFFLE},
    {"air.simd_broadcast",          AIR_INTR_SIMD_BROADCAST},
    {"air.simd_is_first",           AIR_INTR_SIMD_IS_FIRST},
+   {"air.get_null_texture_2d",     AIR_INTR_NULL_TEXTURE_2D},
+   {"air.is_null_texture_2d_array", AIR_INTR_IS_NULL_TEXTURE},
+   {"air.is_null_texture_2d",      AIR_INTR_IS_NULL_TEXTURE},
 };
 
 /* Match on the longest prefix so air.simd_shuffle_down is not read as air.simd_shuffle. */
@@ -1911,10 +1951,13 @@ air_math_op(const char *op, const air_type *t)
       return f ? nir_op_fceil : 0;
    if (strcmp(base, "round") == 0)
       return f ? nir_op_fround_even : 0;
+   if (strcmp(base, "rint") == 0)
+      return f ? nir_op_fround_even : 0;
    if (strcmp(base, "trunc") == 0)
       return f ? nir_op_ftrunc : 0;
-   if (strcmp(base, "exp") == 0)
-      return f ? nir_op_fexp2 : 0;   /* only reached for the 2^x spelling; exp() itself is refused below */
+   if (strcmp(base, "exp2") == 0)
+      return f ? nir_op_fexp2 : 0;
+   /* exp() is e^x and is handled by name in emit_air_intrinsic() as fexp2(x * log2(e)); it is not 2^x. */
    if (strcmp(base, "log2") == 0)
       return f ? nir_op_flog2 : 0;
    if (strcmp(base, "sin") == 0)
@@ -2310,6 +2353,27 @@ emit_air_intrinsic(air_fn *f, const char *name, const air_type *dst_t, const cha
       *out = nir_ieq(&f->b, nir_load_subgroup_invocation(&f->b), nir_imm_int(&f->b, 0));
       return true;
 
+   case AIR_INTR_NULL_TEXTURE_2D:
+      /* A null texture handle. Shared helper code in buffer-only kernels initialises texture fields or checks
+       * them with this; the handle is the zero address in the texture address space (64-bit on this target).
+       * Any later use that actually samples or writes a texture still fails closed at that intrinsic. */
+      if (nops != 0)
+         return fail(f->p, "%s takes no operands", name);
+      *out = nir_imm_int64(&f->b, 0);
+      return true;
+
+   case AIR_INTR_IS_NULL_TEXTURE:
+      /* air.is_null_texture_2d[_array](handle): true exactly when the handle is the null handle. */
+      if (nops != 1)
+         return fail(f->p, "%s takes one operand", name);
+      {
+         nir_def *h = ops[0].v;
+         if (h->bit_size != 64)
+            h = nir_u2uN(&f->b, h, 64);
+         *out = nir_ieq(&f->b, h, nir_imm_int64(&f->b, 0));
+      }
+      return true;
+
    default:
       break;
    }
@@ -2331,6 +2395,135 @@ emit_air_intrinsic(air_fn *f, const char *name, const air_type *dst_t, const cha
          return emit_air_convert(f, name, dst_t, &ops[0], out);
       }
 
+      /* air.tanh / air.fast_tanh: NIR has nir_op_ftanh but ACO has no select case for it, so this pipeline
+       * uses Mesa's own nir_tanh_emulated() -- the same lowering spirv_to_nir's GLSL450 path chooses when the
+       * backend does not advertise has_tanh (vtn_glsl450.c:461-464). It is written lane by lane for a vector
+       * operand because a vector ALU chain reaches ACO's "Unimplemented NIR instr bit size" path before
+       * nir_lower_alu_width scalarizes it. */
+      if (strcmp(op, "tanh") == 0 || strcmp(op, "fast_tanh") == 0) {
+         if (nops != 1)
+            return fail(f->p, "%s takes exactly one operand", name);
+         if (!ty_is_float(dst_t))
+            return fail(f->p, "%s on a non-float type is not implemented", name);
+         nir_def *v = coerce_to(f, ops[0].v, dst_t);
+         if (!v)
+            return false;
+         if (v->num_components > 4)
+            return fail(f->p, "%s on a %u-component vector is not supported", name, v->num_components);
+         if (v->num_components == 1) {
+            *out = nir_tanh_emulated(&f->b, v);
+         } else {
+            nir_def *lanes[4];
+            unsigned n = v->num_components;
+            for (unsigned i = 0; i < n; i++)
+               lanes[i] = nir_tanh_emulated(&f->b, nir_channel(&f->b, v, i));
+            *out = nir_vec(&f->b, lanes, n);
+         }
+         return true;
+      }
+
+      /* air.powr.x(x, y) / air.fast_powr.f32(y, x): x raised to y with a positive base, which is
+       * exp2(y * log2(x)). That is the definition MSL gives powr() and the exact form fexp2/flog2 lower to on
+       * GFX11; a negative base is undefined for powr by definition, so no sign handling is owed here. */
+      if (strcmp(op, "powr") == 0 || strcmp(op, "fast_powr") == 0) {
+         if (nops != 2)
+            return fail(f->p, "%s takes two operands", name);
+         if (!ty_is_float(dst_t))
+            return fail(f->p, "%s on a non-float type is not implemented", name);
+         nir_def *base = coerce_to(f, ops[0].v, dst_t);
+         nir_def *exp = coerce_to(f, ops[1].v, dst_t);
+         if (!base || !exp)
+            return false;
+         if (base->num_components > 4 || exp->num_components != base->num_components)
+            return fail(f->p, "%s operands have an unsupported component count", name);
+         if (base->num_components == 1) {
+            nir_def *lg = nir_build_alu1(&f->b, nir_op_flog2, base);
+            *out = nir_build_alu1(&f->b, nir_op_fexp2, nir_fmul(&f->b, lg, exp));
+         } else {
+            nir_def *lanes[4];
+            for (unsigned i = 0; i < base->num_components; i++) {
+               nir_def *lg = nir_build_alu1(&f->b, nir_op_flog2, nir_channel(&f->b, base, i));
+               nir_def *p = nir_fmul(&f->b, lg, nir_channel(&f->b, exp, i));
+               lanes[i] = nir_build_alu1(&f->b, nir_op_fexp2, p);
+            }
+            *out = nir_vec(&f->b, lanes, base->num_components);
+         }
+         return true;
+      }
+
+      /* air.any.vNi1 / air.all.vNi1: boolean reductions over the lanes of a vector (or the identity for a
+       * scalar). NIR has no vector-bool reduce ACO will select directly, so the lanes are combined with the
+       * integer or/and of their 1-bit values, which is the definition of any/all. */
+      if (strcmp(op, "any") == 0 || strcmp(op, "all") == 0) {
+         if (nops != 1)
+            return fail(f->p, "%s takes exactly one operand", name);
+         nir_def *v = ops[0].v;
+         if (v->num_components == 0 || v->num_components > 4)
+            return fail(f->p, "%s operand has %u components; at most 4 are supported", name,
+                        v->num_components);
+         nir_def *r = nir_channel(&f->b, v, 0);
+         for (unsigned i = 1; i < v->num_components; i++) {
+            nir_def *lane = nir_channel(&f->b, v, i);
+            if (r->bit_size != lane->bit_size) {
+               if (r->bit_size != 32)
+                  r = nir_u2uN(&f->b, r, 32);
+               if (lane->bit_size != 32)
+                  lane = nir_u2uN(&f->b, lane, 32);
+            }
+            r = nir_build_alu2(&f->b, strcmp(op, "any") == 0 ? nir_op_ior : nir_op_iand, r, lane);
+         }
+         *out = r;
+         return true;
+      }
+
+      /* air.exp / air.fast_exp: e^x, lowered as 2^(x * log2(e)) -- Mesa's nir_fexp() definition -- rather than
+       * as 2^x. air.exp2 / air.fast_exp2 are the 2^x spelling and go through the air_math_op table above. */
+      if (strcmp(op, "exp") == 0 || strcmp(op, "fast_exp") == 0) {
+         if (nops != 1)
+            return fail(f->p, "%s takes exactly one operand", name);
+         if (!ty_is_float(dst_t))
+            return fail(f->p, "%s on a non-float type is not implemented", name);
+         nir_def *v = coerce_to(f, ops[0].v, dst_t);
+         if (!v)
+            return false;
+         if (v->num_components > 4)
+            return fail(f->p, "%s on a %u-component vector is not supported", name, v->num_components);
+         if (v->num_components == 1) {
+            *out = nir_fexp(&f->b, v);
+         } else {
+            nir_def *lanes[4];
+            unsigned n = v->num_components;
+            for (unsigned i = 0; i < n; i++)
+               lanes[i] = nir_fexp(&f->b, nir_channel(&f->b, v, i));
+            *out = nir_vec(&f->b, lanes, n);
+         }
+         return true;
+      }
+
+      /* air.log / air.fast_log: the natural logarithm, lowered exactly as nir_flog() does for SPIR-V
+       * (log2(x) * ln 2). AIR's log2 spelling is handled by the air_math_op table above. */
+      if (strcmp(op, "log") == 0 || strcmp(op, "fast_log") == 0) {
+         if (nops != 1)
+            return fail(f->p, "%s takes exactly one operand", name);
+         if (!ty_is_float(dst_t))
+            return fail(f->p, "%s on a non-float type is not implemented", name);
+         nir_def *v = coerce_to(f, ops[0].v, dst_t);
+         if (!v)
+            return false;
+         if (v->num_components > 4)
+            return fail(f->p, "%s on a %u-component vector is not supported", name, v->num_components);
+         if (v->num_components == 1) {
+            *out = nir_flog(&f->b, v);
+         } else {
+            nir_def *lanes[4];
+            unsigned n = v->num_components;
+            for (unsigned i = 0; i < n; i++)
+               lanes[i] = nir_flog(&f->b, nir_channel(&f->b, v, i));
+            *out = nir_vec(&f->b, lanes, n);
+         }
+         return true;
+      }
+
       /* air.is_uniform.<type>: whether every active lane of the subgroup holds the same value. NIR expresses it
        * as a subgroup reduction to the minimum and the maximum followed by an equality: a value is uniform
        * exactly when the min and max across the wave agree. This is the definition AIR documents, and it is what
@@ -2350,8 +2543,13 @@ emit_air_intrinsic(air_fn *f, const char *name, const air_type *dst_t, const cha
             is_f = f && isdigit((unsigned char)f[1]);
          }
          nir_def *v = ops[0].v;
-         nir_op minop = is_f ? nir_op_fmin : nir_op_imin;
-         nir_op maxop = is_f ? nir_op_fmax : nir_op_imax;
+         /* A boolean reduction must use iand/ior: nir_lower_subgroups' boolean path only accepts those and
+          * UNREACHABLEs on imin/imax ("bad boolean reduction op", nir_lower_subgroups.c:689). Reduce(iand) and
+          * reduce(ior) give the same min/max equivalence for booleans: all-true has both true, all-false has both
+          * false, and a mixed wave has iand=false, ior=true. */
+         bool is_bool = v->bit_size == 1;
+         nir_op minop = is_bool ? nir_op_iand : (is_f ? nir_op_fmin : nir_op_imin);
+         nir_op maxop = is_bool ? nir_op_ior : (is_f ? nir_op_fmax : nir_op_imax);
          nir_def *lo = nir_reduce(&f->b, v, .reduction_op = minop);
          nir_def *hi = nir_reduce(&f->b, v, .reduction_op = maxop);
          *out = nir_ieq(&f->b, lo, hi);
@@ -2424,7 +2622,7 @@ emit_air_intrinsic(air_fn *f, const char *name, const air_type *dst_t, const cha
       }
 
       /* air.fma.<type>(a, b, c): a * b + c with a single rounding, which is NIR's ffma. */
-      if (strcmp(op, "fma") == 0) {
+      if (strcmp(op, "fma") == 0 || strcmp(op, "fast_fma") == 0) {
          if (nops != 3)
             return fail(f->p, "%s takes three operands", name);
          if (!ty_is_float(dst_t))
@@ -2941,6 +3139,10 @@ emit_llvm_intrinsic(air_fn *f, const char *name, const air_type *dst_t, const ch
    } else if (strncmp(name, "llvm.maxnum.", 12) == 0) {
       op = nir_op_fmax;
       nops = 2;
+   } else if (strncmp(name, "llvm.fmuladd.", 13) == 0) {
+      /* llvm.fmuladd.f32(a, b, c) is a fused (or contractible) a * b + c: NIR's ffma. */
+      op = nir_op_ffma;
+      nops = 3;
    } else {
       /* Not one this front end models. Returning false without failing lets the caller produce the diagnostic,
        * which names the callee. */
@@ -2974,7 +3176,7 @@ emit_llvm_intrinsic(air_fn *f, const char *name, const air_type *dst_t, const ch
    nir_def *r;
    if (nops == 1) {
       r = nir_build_alu1(&f->b, op, ops[0].v);
-   } else {
+   } else if (nops == 2) {
       unsigned want = ty_bits(dst_t);
       nir_def *a = ops[0].v, *b = ops[1].v;
       if (want && a->bit_size != want)
@@ -2982,6 +3184,18 @@ emit_llvm_intrinsic(air_fn *f, const char *name, const air_type *dst_t, const ch
       if (want && b->bit_size != want)
          b = ty_is_float(dst_t) ? nir_f2f_exact(&f->b, b, want) : nir_u2uN(&f->b, b, want);
       r = nir_build_alu2(&f->b, op, a, b);
+   } else {
+      unsigned want = ty_bits(dst_t);
+      if (!ty_is_float(dst_t))
+         return fail(f->p, "%s requires a floating-point result type", name);
+      nir_def *a = ops[0].v, *b = ops[1].v, *c = ops[2].v;
+      if (want && a->bit_size != want)
+         a = nir_f2f_exact(&f->b, a, want);
+      if (want && b->bit_size != want)
+         b = nir_f2f_exact(&f->b, b, want);
+      if (want && c->bit_size != want)
+         c = nir_f2f_exact(&f->b, c, want);
+      r = nir_ffma(&f->b, a, b, c);
    }
    if (dst_name[0])
       bind_ssa(f, dst_name, dst_t, r);
@@ -3291,6 +3505,217 @@ is_terminator(const char *line)
    return strncmp(s, "br ", 3) == 0 || strncmp(s, "br\t", 3) == 0 ||
           strncmp(s, "ret", 3) == 0 || strncmp(s, "unreachable", 11) == 0 ||
           strncmp(s, "switch ", 7) == 0 || strncmp(s, "switch\t", 7) == 0;
+}
+
+/* ---- emission order ------------------------------------------------------------------------------------- *
+ *
+ * LLVM does not require a function's basic blocks to be printed in dominance order. The loop layout a real
+ * optimizing backend emits routinely puts a dominated exit block *before* the loop blocks that define the value
+ * it consumes, e.g. an exit block printed early that uses the accumulator `%add32` defined in a loop body block
+ * printed later. That IR is valid because the defining block dominates the use; it is only the textual order
+ * that is reversed. The front end's two-pass parser resolves forward *labels* (pass one records every block
+ * first) but an SSA value is only bound when its defining instruction is emitted, so emitting blocks in text
+ * order reports a valid module as "unknown value '%add32'" -- the exact Phase 5C matmul fallback.
+ *
+ * The fix is to order the blocks by their SSA definition dependencies before pass two. A block that defines a
+ * value is emitted before every block that names it; a stable topological order (lowest textual index first)
+ * preserves the written order wherever it was already valid. Phi sources are deliberately excluded: phis are
+ * bound in pass one and wired after every block is emitted, so they constrain nothing, and including them would
+ * make every loop back-edge look like a cycle. A terminator's operands are parsed in pass three, after all
+ * blocks, and likewise constrain nothing. If the dependency graph has a cycle (only possible for malformed IR),
+ * the remaining blocks keep their textual order so the ordinary diagnostic reports the real error. */
+
+typedef struct {
+   char *name;
+   unsigned block;
+} air_emit_def;
+
+static unsigned
+emit_name_hash(const char *s)
+{
+   unsigned h = 2166136261u;
+   for (; *s; s++) {
+      h ^= (unsigned char)*s;
+      h *= 16777619u;
+   }
+   return h;
+}
+
+static bool
+emit_def_put(air_emit_def *defs, unsigned *ndefs, unsigned cap, int *tab, unsigned tsize,
+             const char *name, unsigned block)
+{
+   if (!name[0] || *ndefs >= cap)
+      return false;
+   unsigned h = emit_name_hash(name) & (tsize - 1);
+   while (tab[h]) {
+      air_emit_def *d = &defs[tab[h] - 1];
+      if (strcmp(d->name, name) == 0) {
+         d->block = block;
+         return true;
+      }
+      h = (h + 1) & (tsize - 1);
+   }
+   char *copy = strdup(name);
+   if (!copy)
+      return false;
+   defs[*ndefs].name = copy;
+   defs[*ndefs].block = block;
+   tab[h] = (int)(*ndefs) + 1;
+   (*ndefs)++;
+   return true;
+}
+
+static int
+emit_def_lookup(const air_emit_def *defs, const int *tab, unsigned tsize, const char *name)
+{
+   unsigned h = emit_name_hash(name) & (tsize - 1);
+   while (tab[h]) {
+      const air_emit_def *d = &defs[tab[h] - 1];
+      if (strcmp(d->name, name) == 0)
+         return (int)d->block;
+      h = (h + 1) & (tsize - 1);
+   }
+   return -1;
+}
+
+static bool
+block_emit_order(air_block_src *blocks, unsigned n, unsigned *order)
+{
+   for (unsigned i = 0; i < n; i++)
+      order[i] = i;
+   if (n <= 1)
+      return true;
+
+   unsigned total_lines = 0;
+   for (unsigned i = 0; i < n; i++)
+      total_lines += blocks[i].num_lines;
+   const unsigned cap = total_lines ? total_lines : 1;
+   unsigned tsize = 8;
+   while (tsize < cap * 2u + 1u)
+      tsize <<= 1;
+   const unsigned words = (n + 31u) / 32u;
+
+   air_emit_def *defs = calloc(cap, sizeof(*defs));
+   int *tab = calloc(tsize, sizeof(*tab));
+   unsigned *deps = calloc((size_t)n * words, sizeof(*deps));
+   unsigned *indeg = calloc(n, sizeof(*indeg));
+   unsigned char *emitted = calloc(n, 1);
+   if (!defs || !tab || !deps || !indeg || !emitted) {
+      free(defs);
+      free(tab);
+      free(deps);
+      free(indeg);
+      free(emitted);
+      return true;   /* keep textual order; the ordinary diagnostic still applies */
+   }
+
+   unsigned ndefs = 0;
+   bool ok = true;
+   for (unsigned bi = 0; ok && bi < n; bi++) {
+      for (unsigned li = 0; li < blocks[bi].num_lines; li++) {
+         const char *p = blocks[bi].lines[li];
+         skip_ws(&p);
+         if (*p != '%')
+            continue;
+         char nm[128];
+         read_name(&p, nm, sizeof nm);
+         skip_ws(&p);
+         if (*p != '=')
+            continue;
+         p++;
+         skip_ws(&p);
+         if (starts_with_phi(p))
+            continue;
+         if (!emit_def_put(defs, &ndefs, cap, tab, tsize, nm, bi)) {
+            ok = false;
+            break;
+         }
+      }
+   }
+   for (unsigned bi = 0; ok && bi < n; bi++) {
+      for (unsigned li = 0; li < blocks[bi].num_lines; li++) {
+         const char *line = blocks[bi].lines[li];
+         if (is_terminator(line))
+            continue;
+         /* Skip a phi line: its sources are wired after every block exists. */
+         {
+            const char *q = line;
+            skip_ws(&q);
+            if (*q == '%') {
+               char nm[128];
+               read_name(&q, nm, sizeof nm);
+               skip_ws(&q);
+               if (*q == '=') {
+                  q++;
+                  skip_ws(&q);
+                  if (starts_with_phi(q))
+                     continue;
+               }
+            }
+         }
+         for (const char *p = line; *p; ) {
+            if (*p != '%') {
+               p++;
+               continue;
+            }
+            char nm[128];
+            read_name(&p, nm, sizeof nm);
+            int db = emit_def_lookup(defs, tab, tsize, nm);
+            if (db >= 0 && (unsigned)db != bi)
+               deps[(size_t)bi * words + ((unsigned)db >> 5)] |= 1u << ((unsigned)db & 31);
+         }
+      }
+   }
+
+   if (ok) {
+      for (unsigned bi = 0; bi < n; bi++) {
+         unsigned k = 0;
+         for (unsigned w = 0; w < words; w++) {
+            unsigned bits = deps[(size_t)bi * words + w];
+            while (bits) {
+               bits &= bits - 1;
+               k++;
+            }
+         }
+         indeg[bi] = k;
+      }
+      unsigned done = 0;
+      while (done < n) {
+         unsigned pick = n;
+         for (unsigned bi = 0; bi < n; bi++) {
+            if (!emitted[bi] && indeg[bi] == 0) {
+               pick = bi;
+               break;
+            }
+         }
+         if (pick == n) {
+            for (unsigned bi = 0; bi < n; bi++)
+               if (!emitted[bi]) {
+                  order[done++] = bi;
+                  emitted[bi] = 1;
+               }
+            break;
+         }
+         order[done++] = pick;
+         emitted[pick] = 1;
+         unsigned word = pick >> 5;
+         unsigned mask = 1u << (pick & 31);
+         for (unsigned bi = 0; bi < n; bi++) {
+            if (!emitted[bi] && (deps[(size_t)bi * words + word] & mask))
+               indeg[bi]--;
+         }
+      }
+   }
+
+   for (unsigned i = 0; i < ndefs; i++)
+      free(defs[i].name);
+   free(defs);
+   free(tab);
+   free(deps);
+   free(indeg);
+   free(emitted);
+   return true;
 }
 
 /* Add a CFG edge once. The front end wires successors itself, and a block with two edges to the same
@@ -3856,18 +4281,28 @@ emit_instr(air_fn *f, const char *line, const char *dst_name, const air_type *ds
        * `i16`) otherwise reaches emit_cast with sb == db and is refused as "zext to a narrower type (32 -> 32)". */
       air_type src_t = TY_VOID_V;
       {
+         const char *type_start = pp;
+         while (*type_start && isspace((unsigned char)*type_start))
+            type_start++;
          const char *tp = pp;
          if (!parse_type(f->p, &tp, &src_t)) {
             f->p->failed = false;
             f->p->err[0] = 0;
             src_t = TY_VOID_V;
+         } else if (*type_start == '%') {
+            /* Consume only a named aggregate source type: parse_value() reads a leading `%name` as an SSA
+             * value, so a named type (e.g. an inlined helper's identity parameter binding) must not be left
+             * for it. Scalar/vector types stay in place so typed literals like `fpext half 0xH3C00 to float`
+             * are parsed by parse_value() against their declared type. */
+            pp = tp;
          }
       }
       air_val src;
       if (!parse_value(f, &pp, &src))
          return false;
-      if (src_t.kind == TY_INT || src_t.kind == TY_FLOAT ||
-          (src_t.kind == TY_VEC && src_t.elem && (src_t.elem->kind == TY_INT || src_t.elem->kind == TY_FLOAT))) {
+      if (!ty_is_aggregate(&src_t) &&
+          (src_t.kind == TY_INT || src_t.kind == TY_FLOAT ||
+           (src_t.kind == TY_VEC && src_t.elem && (src_t.elem->kind == TY_INT || src_t.elem->kind == TY_FLOAT)))) {
          unsigned sb = ty_bits(&src_t);
          if (sb && src.v->bit_size != sb)
             src.v = ty_is_float(&src_t) ? nir_f2f_exact(&f->b, src.v, sb) : nir_i2iN(&f->b, src.v, sb);
@@ -3943,6 +4378,8 @@ emit_instr(air_fn *f, const char *line, const char *dst_name, const air_type *ds
          return fail(f->p, "expected ',' before the index of an insertelement");
       if (!parse_value(f, &pp, &i))
          return false;
+      if (v.v->num_components > 4)
+         return fail(f->p, "an insertelement on a vector wider than 4 components is not supported");
       bind_ssa(f, dst_name, dst_t,
                nir_vector_insert_imm(&f->b, v.v, e.v, (unsigned)nir_src_as_uint(nir_src_for_ssa(i.v))));
       return true;
@@ -5684,6 +6121,7 @@ build_function(air_fn *f)
 
    air_block_src *blocks = calloc(MAX_LABELS, sizeof(*blocks));
    unsigned num_blocks = 0;
+   unsigned *emit_order = NULL;
    air_block_src *cur = NULL;
    for (unsigned i = 0; i < body_len; i++) {
       char label[128];
@@ -5743,6 +6181,16 @@ build_function(air_fn *f)
    }
    impl->structured = false;
 
+   /* Order the blocks by SSA definition dependency: a block defining a value is emitted before every block that
+    * names it. LLVM's printed block order is not dominance order, so a loop's dominated exit block can appear
+    * before the body block whose value it uses. Passes 2-4 still create the NIR blocks in text order; only the
+    * order in which instructions are emitted into them changes. */
+   emit_order = calloc(num_blocks, sizeof(*emit_order));
+   if (!emit_order) {
+      fail(p, "out of memory ordering basic blocks");
+      goto fail_out;
+   }
+   block_emit_order(blocks, num_blocks, emit_order);
 
    /* Pass 1: phis, in block order. A phi is created before the instructions that read it, because LLVM IR lets a
     * block use a phi defined in a later block (the phi's value is the loop-carried one). */
@@ -5815,8 +6263,9 @@ build_function(air_fn *f)
       }
    }
 
-   /* Pass 2: non-phi, non-terminator instructions. */
-   for (unsigned bi = 0; bi < num_blocks; bi++) {
+   /* Pass 2: non-phi, non-terminator instructions, in dependency order (see block_emit_order). */
+   for (unsigned oi = 0; oi < num_blocks; oi++) {
+      unsigned bi = emit_order[oi];
       air_block_src *b = &blocks[bi];
       f->cur = f->labels[bi].block;
       /* Start after any phis pass 1 inserted: NIR requires a def to dominate its uses, and a phi's uses are in
@@ -5963,9 +6412,11 @@ build_function(air_fn *f)
       goto fail_out;
 
    nir_sort_unstructured_blocks(impl);
+   free(emit_order);
    return true;
 
 fail_out:
+   free(emit_order);
    return false;
 }
 
@@ -6305,7 +6756,7 @@ air_nir_compile_text(const char *ll, const air_nir_opts *opts, air_nir_shader **
     * the one place that needs to know ACO has no case for the op. */
 
    /* Heap, not stack. air_fn holds the SSA table, the label table and the phi records, which are sized for a
-    * large real kernel (32768 SSA values, 4096 blocks, 4096 phis of up to 64 sources); as a stack local that is
+    * large real kernel (32768 SSA values, 8192 blocks, 2048 phis of up to 64 sources); as a stack local that is
     * tens of megabytes and overflows the default thread stack before the first instruction is emitted. */
    air_fn *fp = calloc(1, sizeof(*fp));
    if (!fp) {
