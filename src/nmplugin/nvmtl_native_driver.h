@@ -14,10 +14,13 @@
  * When the env is unset, nvmtl_vk_native_optin_process() caches 0 and no native record is allocated, no runtime is
  * opened, no BO is created and no background thread starts.
  *
- * FAIL-CLOSED: a record starts as a candidate. Any ineligible op (texture, sampler, indirect dispatch, partial
- * tail, unbindable buffer, unsupported event, Wave64/unclassified pipeline) latches candidate = 0 with the first
- * reason. At commit, a refusal at classify/validate/VMID-gate/encode returns -1 so the existing RADV submission
- * runs with no native side effects; the exact fallback reason is counted in nvmtl_vk_compute_backend_counts().
+ * FAIL-CLOSED: a record starts as a candidate. Any ineligible op (texture, sampler, an invalid/unmapped indirect
+ * descriptor, partial tail, unbindable buffer, unsupported event, Wave64/unclassified pipeline) latches
+ * candidate = 0 with the first reason. At commit, a refusal at classify/validate/VMID-gate/encode returns -1 so
+ * the existing RADV submission runs with no native side effects; the exact fallback reason is counted in
+ * nvmtl_vk_compute_backend_counts() / nvmtl_vk_native_compute_stats(). P1 adds the native PKT3_DISPATCH_INDIRECT
+ * path for a valid zero-copy indirect args buffer; invalid indirect descriptors still fall back with reason
+ * NVMTL_NATIVE_FALLBACK_INDIRECT.
  */
 #ifndef NVMTL_NATIVE_DRIVER_H
 #define NVMTL_NATIVE_DRIVER_H
@@ -34,6 +37,13 @@ extern "C" {
 
 #define NVMTL_DRV_NATIVE_MAX_BUFS  32u
 #define NVMTL_DRV_NATIVE_MAX_DISPS NVMTL_PM4_BATCH_MAX_DISPATCHES
+
+/* P1: the push-constant member bits an indirect dispatch may read. metal2vulkan's 12-word
+ * `metal2vulkan_dispatch_region` block is {threads[0..2], thread_base[0..2], group_base[0..2], groups[0..2]}.
+ * An indirect dispatch's grid lives only on the GPU, so the driver cannot fill threads[0..2] (bits 0..2) or
+ * groups[9..11] (bits 9..11). thread_base/group_base (bits 3..8) are zero for a whole-grid dispatch and safe. A
+ * pipeline that reads any grid-derived member fails closed to RADV for an indirect dispatch. */
+#define NVMTL_DRV_NATIVE_PC_INDIRECT_MASK 0x000001F8u
 
 typedef struct {
     const void *host;      /* CPU mapping of the Metal buffer slice, or NULL if not CPU-mapped */
@@ -53,10 +63,23 @@ typedef struct {
 
 typedef struct {
     void    *pipeline;     /* nvk_pipeline* of the dispatch (opaque here) */
-    uint32_t grid[3];      /* workgroup counts */
+    uint32_t grid[3];      /* workgroup counts (zero for an indirect dispatch) */
     uint32_t tg[3];        /* workgroup size */
     int      need_barrier; /* emit EVENT_WRITE(CS_PARTIAL_FLUSH) + ACQUIRE_MEM before this dispatch */
     int      same_pipeline;
+
+    /* P1 indirect dispatch (P1: PKT3_DISPATCH_INDIRECT). When `indirect` is non-zero, `grid` is zero and the CP
+     * reads the 3 x uint32 MTLDispatchThreadgroupsIndirectArguments at indirect_va + indirect_offset. The args
+     * buffer is always a P0 persistent VMID B zero-copy BO; a missing/unmapped/unaligned/OOB descriptor is
+     * refused at record time and the whole command buffer falls back to RADV. */
+    int         indirect;
+    void       *indirect_native_buf;   /* opaque nvmtl_native_buf*: coherence reference + dedup */
+    const void *indirect_native_host;  /* VMID B CPU map */
+    uint64_t    indirect_va;           /* VMID B BO base GPUVA (SET_BASE base) */
+    uint64_t    indirect_size;         /* logical MTLBuffer length in bytes */
+    uint64_t    indirect_vmid_a;       /* RADV address of the same buffer: poison, never named in the IB */
+    uint32_t    indirect_handle;       /* VMID B BO handle */
+    uint32_t    indirect_offset;       /* byte offset of the args inside the buffer */
 } nvmtl_drv_native_dispatch;
 
 typedef struct nvmtl_drv_native_rec {
@@ -136,10 +159,25 @@ void nvmtl_vk_native_rec_note_event(nvmtl_drv_native_rec *rec, int is_signal, vo
 int nvmtl_vk_native_rec_record_dispatch(nvmtl_drv_native_rec *rec, void *pipeline,
                                         const uint32_t grid[3], const uint32_t tg[3], int need_barrier);
 
+/* P1: record one indirect dispatch. The caller supplies the persistent VMID B zero-copy BO of the Metal
+ * MTLBuffer holding MTLDispatchThreadgroupsIndirectArguments (base VA, logical size, handle, CPU map), the
+ * buffer's RADV address (registered as poison), and the byte offset into the buffer. Returns 0 when recorded;
+ * -1 latches the first refusal reason (NVMTL_NATIVE_FALLBACK_INDIRECT for a bad descriptor / unmapped buffer,
+ * the pipeline's own reason otherwise) and the command buffer stays on RADV. */
+int nvmtl_vk_native_rec_record_dispatch_indirect(nvmtl_drv_native_rec *rec, void *pipeline,
+                                                 const uint32_t tg[3], int need_barrier,
+                                                 void *native_buf, const void *native_host,
+                                                 uint64_t native_va, uint64_t native_size,
+                                                 uint32_t native_handle, uint64_t vmid_a,
+                                                 uint32_t offset);
+
 /* Try to submit the recorded command buffer through the native async runtime.
  * Returns 0 when the work was submitted natively (on_complete will be invoked later on the retirement thread),
  * or -1 when the caller must run the existing RADV submission. On -1 the exact fallback reason has been counted. */
 int nvmtl_vk_native_commit(nvmtl_drv_native_rec *rec, nvmtl_drv_complete_fn on_complete, void *user);
+
+/* P1 telemetry: copy the native compute counters, including `dispatches_native_indirect`, into *out. */
+void nvmtl_vk_native_compute_stats(NVMTLNativeComputeStats *out);
 
 #ifdef __cplusplus
 } /* extern "C" */

@@ -428,6 +428,21 @@ static nvmtl_pm4_status rt_write_table_slot(nvmtl_native_rt *rt, nvmtl_pm4_set0_
 static nvmtl_native_fallback rt_check_dispatch_addresses(const nvmtl_native_rt *rt,
                                                          const nvmtl_native_dispatch_rec *r)
 {
+    /* P1: an indirect dispatch names its argument buffer's VMID B GPU VA in SET_BASE(BASE_INDEX=1). Gate it
+     * exactly like every other address: inside a live VMID B allocation, never a poisoned VMID A address, and
+     * the 12-byte arguments region must actually fit inside the owning BO. */
+    if (r->d.indirect) {
+        const nvmtl_native_addr_verdict iv =
+            nvmtl_native_check_address(&rt->arena, &rt->poison, r->d.indirect_va, 0);
+        if (iv != NVMTL_NATIVE_ADDR_OK) return NVMTL_NATIVE_FALLBACK_VMID_LEAK;
+        const nvmtl_native_bo *bo = nvmtl_native_arena_owner(&rt->arena, r->d.indirect_va);
+        if (!bo || r->d.indirect_va < bo->gpu_va) return NVMTL_NATIVE_FALLBACK_VMID_LEAK;
+        const uint64_t rem = bo->size - (r->d.indirect_va - bo->gpu_va);
+        if ((uint64_t)r->d.indirect_offset > rem ||
+            rem - (uint64_t)r->d.indirect_offset < (uint64_t)NVMTL_PM4_INDIRECT_ARGS_BYTES)
+            return NVMTL_NATIVE_FALLBACK_VMID_LEAK;
+    }
+
     /* Stage 2C: a Set-0 dispatch names ONE address the shader will read -- the descriptor table -- and every
      * buffer address lives INSIDE the table the driver wrote. So the gate has two parts: the table's own address
      * must be VMID B (it is, by construction, but the check is what proves it), and every bound buffer in the
@@ -595,6 +610,8 @@ nvmtl_pm4_status nvmtl_native_rt_commit(nvmtl_native_rt *rt, const nvmtl_native_
 
     rt->stats.native_submits++;
     rt->stats.dispatches_native += n_dispatches;
+    for (uint32_t i = 0; i < n_dispatches; i++)
+        if (dispatches[i].d.indirect) rt->stats.dispatches_indirect++;
     if (out_ib_dwords) *out_ib_dwords = ib_dwords;
     return NVMTL_PM4_OK;
 }

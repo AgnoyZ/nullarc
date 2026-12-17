@@ -167,6 +167,7 @@ typedef struct {
     uint64_t set0_tables_written;                      /* tables written into a VMID B BO */
     uint64_t zerocopy_binds;                           /* buffers bound with no staging copy */
     uint64_t bytes_staged_in_saved;                    /* the copy volume the zero-copy path avoided */
+    uint64_t dispatches_indirect;                      /* P1: dispatches encoded as DISPATCH_INDIRECT */
 } nvmtl_native_rt_stats;
 
 typedef struct {

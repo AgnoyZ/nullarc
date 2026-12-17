@@ -4949,23 +4949,64 @@ static void nvmtl_zprobe_drain(void) {
 }
 - (void)dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)buf indirectBufferOffset:(NSUInteger)off
                          threadsPerThreadgroup:(MTLSize)tg {
-    [self nvmtlNativeIneligible:NVMTL_NATIVE_FALLBACK_INDIRECT];
     NVMTLBuffer *nb = (NVMTLBuffer *)buf;
-    if (!nb) { nvlog("dispatchThreadgroupsWithIndirectBuffer: nil"); return; }
+    if (!nb) {
+        [self nvmtlNativeIneligible:NVMTL_NATIVE_FALLBACK_INDIRECT];
+        nvlog("dispatchThreadgroupsWithIndirectBuffer: nil");
+        return;
+    }
     nvmtl_retain_resource(_cb, nb);
     // a pipeline with only compiled machine code has no Vulkan pipeline to run an indirect dispatch on
     if (_ps && _ps->_sassOnly) {
+        [self nvmtlNativeIneligible:NVMTL_NATIVE_FALLBACK_INDIRECT];
         [_cb nvmtlRecordEncodingError:[NSError errorWithDomain:MTLCommandBufferErrorDomain code:MTLCommandBufferErrorInternal
             userInfo:@{ NSLocalizedDescriptionKey: @"Indirect dispatch is not available for this kernel" }]];
         return;
     }
     NVMTLComputePipelineState *selected = [self nvmtlSamplerPipeline];
-    if (!selected) { nvlog("indirect dispatch with no valid compute sampler pipeline"); return; }
+    if (!selected) {
+        [self nvmtlNativeIneligible:NVMTL_NATIVE_FALLBACK_INDIRECT];
+        nvlog("indirect dispatch with no valid compute sampler pipeline");
+        return;
+    }
     uint32_t l[3] = { (uint32_t)tg.width, (uint32_t)tg.height, (uint32_t)tg.depth };
-    if (nvmtl_vk_tg_reject(l, NULL, _ps && _ps->_function ? _ps->_function->_fname.UTF8String : NULL, selected->_p.lin)) return;
+    if (nvmtl_vk_tg_reject(l, NULL, _ps && _ps->_function ? _ps->_function->_fname.UTF8String : NULL, selected->_p.lin)) {
+        [self nvmtlNativeIneligible:NVMTL_NATIVE_FALLBACK_INDIRECT];
+        return;
+    }
     [self nvmtlE78Barrier:YES];
     nvmtl_vk_cmd_dispatch_indirect_tg(&_cb->_c, &selected->_p, &nb->_b, off, l);
     if (_cb->_stTwins.count) nvmtl_storage_twins_out(_cb);
+    if (nvmtl_vk_native_optin_process() && _cb) {
+        /* P1 native indirect: the arguments buffer must be a P0 persistent VMID B zero-copy BO whose VMID B map
+         * is live and whose 12-byte MTLDispatchThreadgroupsIndirectArguments fit at `off`. Anything else
+         * (Private/Managed, non-plain, oversized, unmapped, unaligned, out of bounds) fails closed: the command
+         * buffer latches reason INDIRECT and runs on RADV. The args are already coherent in VMID B because
+         * -[MTLBuffer contents] writes that map (and nvmtl_vk_native_buf_acquire copies A->B at commit when a
+         * RADV pass wrote last). */
+        void *nbf = nb->_nativeBuf;
+        const void *nhost = nbf ? nvmtl_vk_native_buf_host(nbf) : NULL;
+        const uint64_t nva = nbf ? nvmtl_vk_native_buf_va(nbf) : 0;
+        const uint32_t nh = nbf ? nvmtl_vk_native_buf_handle(nbf) : 0;
+        const size_t nsize = nb->_b.size;
+        const uint64_t base = nvmtl_vk_buffer_address(&nb->_b);
+        const BOOL desc_ok = nbf && nhost && nva && nh && nsize &&
+            off <= 0xFFFFFFFFull &&
+            (off & (NVMTL_PM4_INDIRECT_ARGS_ALIGN - 1u)) == 0 &&
+            off <= (NSUInteger)nsize &&
+            (nsize - off) >= NVMTL_PM4_INDIRECT_ARGS_BYTES;
+        nvmtl_drv_native_rec *rec = [self nvmtlNativeRec];
+        if (rec) {
+            if (!desc_ok) {
+                nvmtl_vk_native_rec_note_ineligible(rec, NVMTL_NATIVE_FALLBACK_INDIRECT);
+            } else {
+                uint32_t nt[3] = { (uint32_t)tg.width, (uint32_t)tg.height, (uint32_t)tg.depth };
+                (void)nvmtl_vk_native_rec_record_dispatch_indirect(rec, &selected->_p, nt, 1,
+                        nbf, nhost, nva, (uint64_t)nsize, nh, base, (uint32_t)off);
+            }
+        }
+        _nativeBarrier = NO;
+    }
 }
 - (void)useResource:(id<MTLResource>)r usage:(MTLResourceUsage)u { nvmtl_retain_resource(_cb, r); }
 - (void)useResources:(const id<MTLResource> __unsafe_unretained [])r count:(NSUInteger)n usage:(MTLResourceUsage)u { for (NSUInteger i=0;i<n;i++) nvmtl_retain_resource(_cb,r[i]); }
