@@ -1,10 +1,12 @@
 # Stage 3 Phase 4B — module-internal helper inlining, the overflow argument-table ABI, and the mechanical widening
 
-**Status: Phase 4B offline work complete (inliner + >16-word argument-table ABI + mechanical widenings, 12/12
-`--dry-run` on both Mesa trees, buffer-only coverage 12.4% → 27.6% debug / 13.0% → 30.2% release). The live
-780M run is blocked by a pre-existing zero-copy safety state on the host (the owner's zero-copy kill switch is
-present and the display gates read `0/1/0/0/0`); the probe's own preflight correctly refuses to submit, and no
-live claim is made here until that gate is restored by its owner.**
+**Status: Phase 4B complete. The inliner, >16-word argument-table ABI and mechanical widenings pass 12/12
+`--dry-run` on both Mesa trees, buffer-only coverage rose 12.4% → 27.6% debug / 13.0% → 30.2% release, and
+all 12 cases — including Case 11 `helper_inline_basic` and Case 12 `wide_arg_buffer` — are bit-exact on the
+live 780M on both `mesa-min/build-dbg` and `mesa-min/build` with 0 fault counters and WindowServer PID 204
+unchanged. The first hardware attempt of Case 12 exposed a real ABI defect (USER_DATA SGPR registration order)
+that hung the GPU and was fixed in `f185005`; §5.2 records the root cause, the fail-closed invariant added,
+and the verified rerun.**
 Date: 2026-12-17.
 Branch: `AgnoyZ/stage3-air-nir-phase4b`, based on `origin/main` `59ee55e` (PR #58/#59, the Phase 0–4A baseline).
 
@@ -21,12 +23,12 @@ builds and corpus scans were run with `nice -n 15`.
 | **Inliner** | module-internal helper calls inlined; recursion/depth/budget fail closed as `AIR_NIR_ERR_UNSUPPORTED` | `helper_inline_basic.ll` (3-level chain, multi-ret phi, tail call, pointer/scalar args, helper `alloca`) G1+G2 PASS; recursion/depth/budget refusals covered by contract tests | **PASS** |
 | **Overflow arg table** | `<=16` words keep the direct layout byte-for-byte; `>16` words / `>8` buffers / `>8` scalars switch to `USER_DATA[0:1]` table GPUVA (`user_sgpr = 2`) | Phase 4A 10 cases' RSRC1/2/3 and ISA unchanged; `wide_arg_buffer.ll` (9 buffers + 4 scalars = 22 words) `user_sgpr=2`, `uses_arg_buffer=1`, `arg_buffer_bytes=88` | **PASS** |
 | **Mechanical widening** | `llvm.assume`, constant-small `llvm.memset`/`memcpy`, `air.sign`, `freeze`, `fcmp ugt`, operand attrs, scalar cast gap, splat, aggregate values | all implemented fail-closed; `p4b` synthetic fixtures + full corpus | **PASS** |
-| **G1** | `nir_validate_shader` on every kernel and after every lowering step | all 11 synthetic fixtures (4 Phase 1 + 5 Phase 3 + 2 Phase 4B), both trees | **PASS** |
-| **G2** | `aco_compile_shader` wave32/GFX11, zero diagnostics, `s_endpgm` last | 11/11 fixtures, 0 bytes stderr, both `build-dbg` and `build` | **PASS** |
+| **G1** | `nir_validate_shader` on every kernel and after every lowering step | all 10 synthetic fixture files (3 Phase 1 + 5 Phase 3 + 2 Phase 4B; 12 shapes), both trees | **PASS** |
+| **G2** | `aco_compile_shader` wave32/GFX11, zero diagnostics, `s_endpgm` last | 10/10 fixture files, 0 bytes stderr, both `build-dbg` and `build` | **PASS** |
 | **Offline dry run** | 12 cases compile, G1, G2, PM4 encode, CP walk, arg-table layout; no device | **12/12 PASS** on `build-dbg` and `build` | **PASS** |
 | **Coverage (buffer-only)** | full 12,372-module cache scan, `build-dbg` and `build` | **330 / 1,196 (27.6%)** debug; **361 / 1,196 (30.2%)** release | **PASS** |
 | **Front-end crashes** | no new front-end crash class | **0** parse/G1 front-end crashes (all remaining aborts are Mesa ACO debug assertions, §5) | **PASS** |
-| **Live hardware 12/12** | 12/12 bit-exact on 780M, 0 faults, WindowServer PID unchanged | **blocked before submission**: preflight reads zero-copy gates `0/1/0/0/0` and the owner's zero-copy kill switch is present; probe exits 9 without opening PhxBringup | **BLOCKED (safety gate)** |
+| **Live hardware 12/12** | 12/12 bit-exact on 780M, 0 faults, WindowServer PID unchanged | **12/12 PASS on both `build-dbg` and `build`**: all output words bit-exact (4096/4096, 64/64, 256/256, …), 0 fault counters preflight/per-submit/post-run, WindowServer PID **204** unchanged, gates **1/1/1/1/1** | **PASS** |
 
 ---
 
@@ -145,7 +147,7 @@ Padded table size: **88 bytes** (`STAGE3-PHASE4B` probe expects `arg_buffer_byte
 
 ### 3.3 Fixture — `tests/fixtures/stage3_air/wide_arg_buffer.ll`
 
-9 buffers (8 inputs + `out`) and 4 scalars, plus `thread_position_in_grid`. G1 + G2 pass: 148 instructions,
+9 buffers (8 inputs + `out`) and 4 scalars, plus `thread_position_in_grid`. G1 + G2 pass: 146 instructions,
 32 VGPR, 108 SGPR, `user_sgpr=2`, RSRC `202C0003/00000084/00000070`.
 
 ---
@@ -263,32 +265,91 @@ The probe keeps its 10 Phase 4A cases unchanged and appends **Tier 5**:
   `out[tid] = b0[tid]+…+b7[tid]+s0+s1+s2+s3`. The probe allocates a **second VMID B BO** for the argument
   table (`nvmtl_phxn_c_bo_alloc`), fills it from the exported `air_nir_arg_buffer_slots()` layout (buffer BDAs
   at 0..64, scalars at 72..84), passes the table's 64-bit GPUVA in `USER_DATA[0:1]`, frees the table BO after
-  the fence, and checks `uses_arg_buffer == 1`, `arg_buffer_bytes == 88`, `user_sgpr == 2`. Compile: 148
+  the fence, and checks `uses_arg_buffer == 1`, `arg_buffer_bytes == 88`, `user_sgpr == 2`. Compile: 146
   instructions, 32 VGPR, 108 SGPR, RSRC `202C0003/00000084/00000070`.
 
 `--dry-run` on **both** Mesa trees: **12/12 PASS** (`DRY … PASS`), no device opened, IB walked by
 `nvmtl_pm4_validate_ib()`.
 
-### 5.1 Live run: blocked by the host's pre-existing zero-copy safety state
+### 5.1 Live hardware verification — 12/12 bit-exact on the 780M (both trees)
 
-Before any live submission the probe takes its preflight snapshot (five fault counters, WindowServer PID, five
-display zero-copy gates, kext build). On this host at the time of writing:
+Tiered run on the fixed commit `f185005` at euid 501, `kKextBuild = 36`, with the display zero-copy gates
+restored (`1/1/1/1/1`, `hwcursor=1`): first `--only=helper_inline_basic` and `--only=wide_arg_buffer`
+individually, then the full 12-case run. `build-dbg` and `build` produced identical numbers and identical
+bit-exact readbacks. Each submission re-sampled all five fault counters and WindowServer before/after; every
+one was `0` and PID **204** unchanged.
+
+| # | Case | tg / grid | insn | VGPR | SGPR | LDS | USER_SGPR | Scratch | RSRC1/2/3 | IB dwords | Bit-exact |
+| ---: | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: | --- |
+| 1 | `vecadd` | 64×1×1 / 64×1×1 | 34 | 16 | 108 | 0 | 7 | 0 | `202C0001/0000008E/00000030` | 89 | **4096/4096** |
+| 2 | `simdgroup_reduce@64x1x1` | 64×1×1 / 64×1×1 | 63 | 64 | 108 | 256 | 5 | 0 | `002C0007/0001008A/00000040` | 83 | **64/64** |
+| 3 | `simdgroup_reduce@48x1x1` | 48×1×1 / 64×1×1 | 64 | 64 | 108 | 256 | 5 | 0 | `002C0007/0001008A/00000040` | 83 | **64/64** |
+| 4 | `switch_select` | 64×1×1 / 64×1×1 | 50 | 16 | 108 | 0 | 4 | 0 | `202C0001/00000088/00000040` | 80 | **4096/4096** |
+| 5 | `shufflevector_shapes` | 64×1×1 / 4×1×1 | 45 | 16 | 108 | 0 | 6 | 0 | `202C0001/0000008C/00000030` | 86 | **256/256** |
+| 6 | `air_math_family` | 64×1×1 / 1×1×1 | 91 | 64 | 108 | 0 | 4 | 0 | `202C0007/00000088/00000050` | 80 | **64/64** |
+| 7 | `threadgroup_buffer` | 64×1×1 / 1×1×1 | 28 | 16 | 108 | 256 | 4 | 0 | `002C0001/00010088/00000030` | 80 | **64/64** |
+| 8 | `parser_shapes` | 64×1×1 / 4×1×1 | 43 | 16 | 108 | 0 | 6 | 0 | `202C0001/0000008C/00000030` | 86 | **256/256** |
+| 9 | `ptr_phi_store@cond=1` | 64×1×1 / 1×1×1 | 20 | 16 | 108 | 0 | 3 | 256 | `202C0001/00000007/00000030` | 84 | **64/64** |
+| 10 | `ptr_phi_store@cond=0` | 64×1×1 / 1×1×1 | 20 | 16 | 108 | 0 | 3 | 256 | `202C0001/00000007/00000030` | 84 | **64/64** |
+| 11 | `helper_inline_basic` | 64×1×1 / 4×1×1 | 60 | 16 | 108 | 0 | 3 | 256 | `202C0001/00000087/00000040` | 84 | **256/256** |
+| 12 | `wide_arg_buffer` | 64×1×1 / 1×1×1 | 146 | 32 | 108 | 0 | 2 | 0 | `202C0003/00000084/00000070` | 74 | **64/64** (`arg_buf=88`) |
+
+Representative live output (`build-dbg`; `build` identical):
 
 ```
 preflight: euid=501 WindowServer=204 phx_pm_errors=0 phx_hang_kills=0 phx_soft_resets=0
-           phx_uma_vram_faults=0 phxfb_zc_faults=0 zc_gates=0/1/0/0/0
+           phx_uma_vram_faults=0 phxfb_zc_faults=0 zc_gates=1/1/1/1/1
+LIVE helper_inline_basic        PASS insn=60 vgprs=16 sgprs=108 lds=0 user_sgpr=3 scratch=256
+     rsrc=202C0001/00000087/00000040 ib=84 dwords out=0x12000 256/256 bit-exact seq=1937921
+LIVE wide_arg_buffer            PASS insn=146 vgprs=32 sgprs=108 lds=0 user_sgpr=2 scratch=0
+     rsrc=202C0003/00000084/00000070 ib=74 dwords out=0x12800 64/64 bit-exact seq=1941158 arg_buf=88
+after    : euid=501 WindowServer=204 phx_pm_errors=0 phx_hang_kills=0 phx_soft_resets=0
+           phx_uma_vram_faults=0 phxfb_zc_faults=0 zc_gates=1/1/1/1/1
+RESULT: PASS - 12 live case(s) bit-exact on the 780M, 0 faults, WindowServer PID 204 unchanged,
+         zero-copy gates online
 ```
 
-The zero-copy boot log records `runtime watchdog tripped (hang=0->1); reverting 0/0/0 and writing kill switch`,
-and the boot daemon logged `kill switch present … exiting without changes`. The probe therefore refuses to
-start with exit 9 (`the display zero-copy gates are not 1/1/1/1/1`) and **never opens PhxBringup or submits**.
-That kill switch is an owner-controlled safety state; Phase 4B did not remove it, did not change sysctls, and
-did not weaken the probe's preflight or per-submit `snapshot_drifted()` guard.
+The Phase 4A ten cases kept their exact instruction counts, RSRC words and readbacks. Case 11 confirms the
+inliner end-to-end on hardware: the two-return `clamp_add` phi, the nested `scale3`→`add` call chain, the
+pointer/scalar/`i64` arguments and the inlined helper `alloca` (scratch 256 B/wave, real scratch base and
+`TMPRING_SIZE`) all produce the CPU reference 256/256. Case 12 confirms the overflow argument-table ABI: the
+kernel reads all 8 buffer BDAs and 4 scalars from the 88-byte table BO passed in `USER_DATA[0:1]` and writes
+64/64 bit-exact output.
 
-As a result this report makes **no** 780M correctness claim for the 12 cases. Once the owner restores the
-zero-copy gates (`1/1/1/1/1`) via the normal boot/re-arm procedure, the documented manual commands below are the
-verification and the result table (12/12 bit-exact, 0 fault counters, WindowServer PID unchanged) can be filled
-from that run without code changes.
+### 5.2 Hardware-exposed defect and fix (`f185005`): USER_DATA SGPR registration order
+
+The first live attempt of Case 12 (before `f185005`) passed G1/G2 and `--dry-run` but **hung the GPU**: the
+probe reported `FAIL fence did not retire`, the kernel hang counter rose, the zero-copy watchdog tripped and
+rewrote its kill switch, and the host rebooted (all counters reset to 0; WindowServer stayed on PID 204). No
+other live submission was attempted until the cause was fixed and the owner re-armed the host.
+
+Root cause: `ac_add_arg()` assigns each AC_ARG's physical SGPR offset (`args[].offset`) **in registration
+order**, and ACO's `p_startpgm` binds an argument to that same physical SGPR. `RSRC2.USER_SGPR = 2` makes the
+CP load `COMPUTE_USER_DATA_0/1` into **s0/s1**, and the hardware system SGPRs (TGID_X, TG_SIZE) follow directly
+after. The initial indirect-ABI code registered `arg_buf_arg` **after** `workgroup_ids[0]`/`tg_size`, so for
+`wide_arg_buffer` (which reads `thread_position_in_grid`) the AC_ARG offsets were:
+
+* `workgroup_ids[0]` at offset 0 (s0) — but s0 was actually the low half of `arg_buf_va`;
+* `arg_buf_arg` at offset 1 (s1/s2) — high half of the table VA plus the hardware TGID_X;
+
+so the `nir_load_global` of the table used a garbage address and faulted. Offline G1/G2/dry-run could not see
+it because the NIR and ISA are well formed and the resource signature is unchanged.
+
+Fix in `f185005` (`air_nir_frontend.c`):
+
+1. register `arg_buf_arg` **before** the system-value AC_ARGs, so it owns s0/s1;
+2. register system values in RADV's order (`radv_shader_args.c:669/674`): `workgroup_ids[0]` (TGID) then
+   `tg_size`;
+3. add a compile-time invariant that fails closed (`AIR_NIR_ERR_NIR`) unless the argument-table AC_ARG has
+   `file == AC_ARG_SGPR`, `size == 2`, `offset == 0`, and the system-value offsets equal
+   `user_sgprs`, `user_sgprs + has_wg_id`; the lowered NIR now shows the table load at `arg base=0`
+   (`%6 = @load_scalar_arg_amd (base=0)` → `pack_64_2x32_split`), workgroup id at `base=1`, local id VGPR at
+   `base=2`. This invariant makes the same reorder impossible to compile silently again (pinned by
+   `tests/test_stage3_phase4b.py::AbiTests::test_ac_arg_registration_order_puts_user_data_first_and_is_checked`).
+
+After the fix, `wide_arg_buffer` compiled to 146 instructions (shorter than the pre-fix 148 because the
+corrected argument layout no longer feeds the bogus-address path) and passed live 64/64 bit-exact on both Mesa
+trees; Cases 1–11 were re-run against the fixed build.
 
 Manual live commands (explicit owner approval and hardware gate required; never invoked by `make`):
 
