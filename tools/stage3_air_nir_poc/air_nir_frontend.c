@@ -6181,10 +6181,20 @@ air_nir_compile_text(const char *ll, const air_nir_opts *opts, air_nir_shader **
       default: break;
       }
    }
-   if (sh->has_tg_size)
-      ac_add_arg(&sh->args, AC_ARG_SGPR, 1, AC_ARG_VALUE, &sh->args.tg_size);
+   /* The argument-table pointer must be the FIRST AC_ARG registered in the indirect ABI: ac_add_arg() assigns
+    * each SGPR argument its physical SGPR offset in registration order, and RSRC2.USER_SGPR=2 makes the CP load
+    * USER_DATA[0:1] into s0/s1. Registering it after the system-value arguments put workgroup_ids at s0 and the
+    * table pointer at s1/s2 (high half + TGID), so the table load read a bogus address and hung the GPU on its
+    * first hardware run (a defect the offline G1/G2/dry-run could not see). The invariant block below enforces
+    * the physical offsets on every compile. */
+   if (sh->uses_arg_buffer)
+      ac_add_arg(&sh->args, AC_ARG_SGPR, 2, AC_ARG_VALUE, &sh->arg_buf_arg);
+   /* RADV order (radv_shader_args.c:669/674): workgroup ids (TGID_X) first, then TG_SIZE, directly after the
+    * user-data SGPRs. */
    if (sh->has_wg_id)
       ac_add_arg(&sh->args, AC_ARG_SGPR, 1, AC_ARG_VALUE, &sh->args.workgroup_ids[0]);
+   if (sh->has_tg_size)
+      ac_add_arg(&sh->args, AC_ARG_SGPR, 1, AC_ARG_VALUE, &sh->args.tg_size);
    ac_add_arg(&sh->args, AC_ARG_VGPR, 1, AC_ARG_VALUE, &sh->args.local_invocation_ids_packed);
 
    /* USER_DATA words only. The workgroup id and the group size are NOT user data: on gfx10+ the CP appends the
@@ -6200,8 +6210,7 @@ air_nir_compile_text(const char *ll, const air_nir_opts *opts, air_nir_shader **
     * system SGPR, not from USER_DATA. Phase 1 counted them and reported 7 only because vecadd's thread_position_in_grid
     * was never registered at all -- two bugs that happened to cancel in that one number. */
    if (sh->uses_arg_buffer) {
-      /* USER_DATA[0:1] is the 64-bit argument-table GPUVA. */
-      ac_add_arg(&sh->args, AC_ARG_SGPR, 2, AC_ARG_VALUE, &sh->arg_buf_arg);
+      /* USER_DATA[0:1] is the 64-bit argument-table GPUVA (registered above, before the system values). */
       sh->num_user_sgprs = 2;
    } else {
       sh->num_user_sgprs = sh->num_buffers * 2 + sh->num_scalars;
@@ -6211,6 +6220,47 @@ air_nir_compile_text(const char *ll, const air_nir_opts *opts, air_nir_shader **
                      (unsigned)AIR_NIR_MAX_USER_DATA);
          free(sh);
          return AIR_NIR_ERR_UNSUPPORTED;
+      }
+   }
+
+   /* Invariant (fail closed): the AC_ARG SGPR offsets are assigned in registration order and are the physical
+    * SGPR numbers ACO's p_startpgm binds; RSRC2.USER_SGPR tells the CP how many COMPUTE_USER_DATA words to load
+    * into the first SGPRs and the system values follow. The argument-table pointer must therefore own s0/s1,
+    * and the system values must sit directly after the user SGPRs in RADV's order (workgroup id, then tg_size).
+    * Getting this wrong compiles and passes G1/G2 but makes the GPU read a bogus table address (observed on the
+    * first Phase 4B hardware run), so it is checked here on every compile. */
+   {
+      unsigned next = sh->num_user_sgprs;
+      if (sh->uses_arg_buffer) {
+         const uint32_t ai = sh->arg_buf_arg.arg_index;
+         if (ai >= sh->args.arg_count || sh->args.args[ai].file != AC_ARG_SGPR || sh->args.args[ai].size != 2u ||
+             sh->args.args[ai].offset != 0u) {
+            air_nir_err(err, err_len, "air_nir_compile_text: internal: the argument-table GPUVA is not "
+                        "USER_DATA[0:1]");
+            free(sh);
+            return AIR_NIR_ERR_NIR;
+         }
+      }
+      if (sh->has_wg_id) {
+         const uint32_t wi = sh->args.workgroup_ids[0].arg_index;
+         if (!sh->args.workgroup_ids[0].used || wi >= sh->args.arg_count ||
+             sh->args.args[wi].file != AC_ARG_SGPR || sh->args.args[wi].offset != next) {
+            air_nir_err(err, err_len, "air_nir_compile_text: internal: workgroup id SGPR offset disagrees with "
+                        "the user-data layout");
+            free(sh);
+            return AIR_NIR_ERR_NIR;
+         }
+         next++;
+      }
+      if (sh->has_tg_size) {
+         const uint32_t ti = sh->args.tg_size.arg_index;
+         if (!sh->args.tg_size.used || ti >= sh->args.arg_count ||
+             sh->args.args[ti].file != AC_ARG_SGPR || sh->args.args[ti].offset != next) {
+            air_nir_err(err, err_len, "air_nir_compile_text: internal: threadgroup-size SGPR offset disagrees "
+                        "with the user-data layout");
+            free(sh);
+            return AIR_NIR_ERR_NIR;
+         }
       }
    }
 
