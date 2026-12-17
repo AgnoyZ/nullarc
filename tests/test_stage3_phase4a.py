@@ -201,7 +201,8 @@ class ProbeContractTests(unittest.TestCase):
 
     def test_probe_has_ten_cases_including_the_two_phase4_shapes(self):
         names = re.findall(r'\{\s*CASE_[A-Z0-9_]+,\s*"([^"]+)"', self.src)
-        self.assertEqual(len(names), 10, names)
+        # Phase 4B appended two cases (helper_inline_basic, wide_arg_buffer); the ten Phase 4A cases stay.
+        self.assertEqual(len(names), 12, names)
         for want in ("vecadd", "simdgroup_reduce@64x1x1", "simdgroup_reduce@48x1x1",
                      "switch_select", "shufflevector_shapes", "air_math_family",
                      "threadgroup_buffer", "parser_shapes",
@@ -315,8 +316,8 @@ class DryRunTests(unittest.TestCase):
     def test_dry_run_passes_all_ten_cases(self):
         r = subprocess.run([str(self.bin), "--dry-run"], capture_output=True, text=True, cwd=str(ROOT))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(r.stdout.count("DRY "), 10, r.stdout)
-        self.assertEqual(r.stdout.count("PASS"), 11, r.stdout)   # 10 cases + RESULT
+        self.assertEqual(r.stdout.count("DRY "), 12, r.stdout)
+        self.assertEqual(r.stdout.count("PASS"), 13, r.stdout)   # 12 cases + RESULT
         self.assertIn("no device opened", r.stdout)
         self.assertIn("ptr_phi_store@cond=1", r.stdout)
         self.assertIn("ptr_phi_store@cond=0", r.stdout)

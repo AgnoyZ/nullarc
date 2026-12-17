@@ -279,13 +279,15 @@ class Phase1BugRegressionTests(unittest.TestCase):
     def test_user_sgprs_counts_only_user_data(self):
         # The workgroup id and the group size arrive as system SGPRs on gfx10+, so they must not be counted in
         # RSRC2's USER_SGPR field. Phase 1 counted them, which made the field larger than the packet.
-        m = re.search(r"sh->num_user_sgprs\s*=\s*([^;]+);", self.code)
-        self.assertIsNotNone(m)
-        expr = m.group(1)
-        self.assertIn("num_buffers", expr)
+        exprs = re.findall(r"sh->num_user_sgprs\s*=\s*([^;]+);", self.code)
+        self.assertTrue(exprs, "num_user_sgprs must be assigned")
+        direct = [e for e in exprs if "num_buffers" in e]
+        self.assertTrue(direct, "the direct layout must count buffers and scalars")
+        expr = direct[0]
         self.assertIn("num_scalars", expr)
-        self.assertNotIn("has_wg_id", expr)
-        self.assertNotIn("has_tg_size", expr)
+        for e in exprs:
+            self.assertNotIn("has_wg_id", e)
+            self.assertNotIn("has_tg_size", e)
 
     def test_gep_descends_through_the_indexed_type(self):
         # LLVM scales each getelementptr index by the type it steps through, and the type changes as the indices
