@@ -26,7 +26,7 @@ nvmtl_pm4_status nvmtl_native_submit_batch(const nvmtl_pm4_transport *t, uint32_
                                            const nvmtl_native_batch_request *req,
                                            nvmtl_native_batch_result *out)
 {
-    if (out) { out->ib_dwords = 0; out->seqno = 0; out->retired = 0; }
+    if (out) { out->ib_dwords = 0; out->seqno = 0; out->retired = 0; out->indirect_dispatches = 0; }
     if (!t || !req || !req->ib || req->ib_capacity_dwords == 0) return NVMTL_PM4_ERR_ARG;
     if (!req->dispatches || req->n_dispatches == 0) return NVMTL_PM4_ERR_ARG;
     if (!t->submit_ib || !t->wait_seq) return NVMTL_PM4_ERR_ARG;
@@ -35,10 +35,14 @@ nvmtl_pm4_status nvmtl_native_submit_batch(const nvmtl_pm4_transport *t, uint32_
     if (!req->ib_gpu_va || (req->ib_gpu_va & 3u)) return NVMTL_PM4_ERR_ARG;
 
     /* Every dispatch must be encodable before anything is written. The batch engine re-validates each one; this pass
-     * exists so the refusal is reported as STATE (a caller-side eligibility mistake) rather than OVERFLOW. */
+     * exists so the refusal is reported as STATE (a caller-side eligibility mistake) rather than OVERFLOW. P1:
+     * nvmtl_pm4_stage1c_validate also validates the indirect descriptor (SET_BASE VA, offset and buffer bounds,
+     * threadgroup limits) carried inside each dispatch. */
+    uint32_t indirect_dispatches = 0;
     for (uint32_t i = 0; i < req->n_dispatches; i++) {
         const nvmtl_pm4_status st = nvmtl_pm4_stage1c_validate(&req->dispatches[i].d);
         if (st != NVMTL_PM4_OK) return NVMTL_PM4_ERR_STATE;
+        if (req->dispatches[i].d.indirect) indirect_dispatches++;
     }
 
     nvmtl_pm4_batch b;
@@ -69,7 +73,8 @@ nvmtl_pm4_status nvmtl_native_submit_batch(const nvmtl_pm4_transport *t, uint32_
     int retired = 0;
     if (!t->wait_seq(t->ctx, seqno, req->timeout_ns, &retired) || !retired) return NVMTL_PM4_ERR_TRANSPORT;
 
-    if (out) { out->ib_dwords = ib_dwords; out->seqno = seqno; out->retired = retired; }
+    if (out) { out->ib_dwords = ib_dwords; out->seqno = seqno; out->retired = retired;
+               out->indirect_dispatches = indirect_dispatches; }
     return NVMTL_PM4_OK;
 }
 

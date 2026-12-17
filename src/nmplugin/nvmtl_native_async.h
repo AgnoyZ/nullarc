@@ -175,6 +175,14 @@ typedef struct {
     uint32_t bda_buffer_index[NVMTL_PM4_MAX_USER_DATA / 2];
     int      bda_has_scalar;
     uint32_t bda_scalar;
+
+    /* P1 indirect dispatch. When `indirect` is non-zero the grid is read by the CP from the 3 x uint32 args at
+     * desc->buffers[indirect_buffer_index] + indirect_offset, and `d.grid` is ignored. The named buffer MUST be
+     * native-backed (is_native_backed == 1: a P0 persistent VMID B zero-copy BO); a staged or unbindable args
+     * buffer is refused in prevalidate, never submitted. */
+    int      indirect;
+    uint32_t indirect_buffer_index;
+    uint32_t indirect_offset;
 } nvmtl_native_async_dispatch;
 
 #define NVMTL_NATIVE_ASYNC_UNBOUND UINT32_MAX
@@ -215,6 +223,7 @@ typedef struct {
     uint64_t set0_tables_written;
     uint64_t zero_copy_binds;
     uint64_t zero_copy_bindings;    /* P0: zero-copy binding count (is_native_backed = 1), same events as zero_copy_binds */
+    uint64_t dispatches_indirect;   /* P1: dispatches encoded as PKT3_DISPATCH_INDIRECT */
     uint64_t bo_allocs;
     uint64_t bo_pool_hits;
     uint64_t bo_frees;
