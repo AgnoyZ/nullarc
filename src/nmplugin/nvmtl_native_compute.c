@@ -11,6 +11,8 @@
  */
 #include "nvmtl_native_compute.h"
 
+#include <stdio.h>
+
 /* ---- the per-command-buffer state machine ------------------------------------------------------------------------
  *
  * The state machine itself (begin / note_dispatch / note_ineligible / finish) is `static inline` in
@@ -68,5 +70,44 @@ nvmtl_pm4_status nvmtl_native_submit_batch(const nvmtl_pm4_transport *t, uint32_
     if (!t->wait_seq(t->ctx, seqno, req->timeout_ns, &retired) || !retired) return NVMTL_PM4_ERR_TRANSPORT;
 
     if (out) { out->ib_dwords = ib_dwords; out->seqno = seqno; out->retired = retired; }
+    return NVMTL_PM4_OK;
+}
+
+/* ---- Stage 3 Phase 5: AIR-compiled dispatch into the native compute PM4 path -------------------------------- */
+
+nvmtl_pm4_status nvmtl_native_air_emit_ib(const nvmtl_air_nir_compiled *compiled,
+                                          const nvmtl_air_nir_bindings *bindings,
+                                          uint32_t *ib, size_t capacity_dwords,
+                                          size_t *out_dwords, char *err, size_t err_len)
+{
+    if (out_dwords) *out_dwords = 0;
+    if (err && err_len) err[0] = 0;
+    if (!compiled || !bindings || !out_dwords) return NVMTL_PM4_ERR_ARG;
+
+    nvmtl_pm4_stage1c_dispatch d;
+    nvmtl_pm4_status st = nvmtl_air_nir_prepare_dispatch(compiled, bindings, &d, err, err_len);
+    if (st != NVMTL_PM4_OK) return st;
+
+    nvmtl_pm4_cmd cmd;
+    st = nvmtl_pm4_begin(&cmd, ib, capacity_dwords);
+    if (st != NVMTL_PM4_OK) return st;
+    st = nvmtl_pm4_emit_compute_dispatch_bda(&cmd, &d);
+    if (st != NVMTL_PM4_OK) return st;
+
+    size_t bad_at = 0;
+    st = nvmtl_pm4_validate_ib(ib, cmd.count_dwords, &bad_at);
+    if (st != NVMTL_PM4_OK) {
+        if (err && err_len) {
+            char buf[128];
+            snprintf(buf, sizeof buf, "CP packet-walk gate refused at dword %zu: %s", bad_at,
+                     nvmtl_pm4_status_name(st));
+            size_t n = strlen(buf);
+            if (n >= err_len) n = err_len - 1u;
+            memcpy(err, buf, n);
+            err[n] = 0;
+        }
+        return st;
+    }
+    *out_dwords = cmd.count_dwords;
     return NVMTL_PM4_OK;
 }
