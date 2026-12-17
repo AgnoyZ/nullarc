@@ -78,6 +78,14 @@ typedef struct { void *rp; void *pipe; void *layout; int has_depth; uint32_t dfm
     uint32_t native_lds_bytes;
     void *native_spv;                /* copied un-lowered SPIR-V (malloc'd), freed in nvmtl_vk_pipeline_destroy */
     size_t native_spv_len;
+    /* Stage 3 Phase 5: strict opt-in AIR -> NIR -> ACO attempt. native_air_ll is a private copy of the AIR text
+     * and is NULL unless NVMTL_COMPUTE_BACKEND=native AND NVMTL_AIR_COMPILER=nir are active on an eligible
+     * process; the default path allocates nothing and never calls dlopen. native_air_compiled caches the last
+     * compile result for native_air_tg; any failure leaves the existing SPIR-V/RADV path in charge. */
+    char  *native_air_ll;
+    void  *native_air_compiled;      /* nvmtl_air_nir_compiled*, freed in nvmtl_pipeline_native_free */
+    uint32_t native_air_tg[3];
+    int    native_air_attempted;
     nvmtl_native_var native_var[NVMTL_NATIVE_MAX_VAR];
     uint32_t n_native_var;
 } nvk_pipeline;
@@ -229,6 +237,9 @@ void nvmtl_vk_sampler_destroy(nvk_sampler *s);
 int  nvmtl_vk_bind_sampler(nvk_cmdbuf *c, uint32_t set, uint32_t index, nvk_sampler *s);
 void nvmtl_vk_cmd_bind_set(nvk_cmdbuf *c, nvk_pipeline *p);
 int  nvmtl_vk_compute_pipeline_create(const void *cs, size_t n, nvk_pipeline *out);
+/* Stage 3 Phase 5: attach AIR LLVM IR text to a compute pipeline for the strict opt-in compiler attempt. A no-op
+ * (no allocation, no dlopen) unless NVMTL_COMPUTE_BACKEND=native AND NVMTL_AIR_COMPILER=nir is active. */
+void nvmtl_vk_compute_pipeline_attach_air(nvk_pipeline *p, const char *ll);
 void nvmtl_vk_cmd_dispatch(nvk_cmdbuf *c, nvk_pipeline *p, uint32_t gx, uint32_t gy, uint32_t gz);
 void nvmtl_vk_cmd_dispatch_threads(nvk_cmdbuf *c, nvk_pipeline *p, const uint32_t threads[3], const uint32_t tg[3]);
 void nvmtl_vk_cmd_dispatch_indirect_tg(nvk_cmdbuf *c, nvk_pipeline *p, nvk_buffer *b, size_t off, const uint32_t tg[3]);

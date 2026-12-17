@@ -1,0 +1,192 @@
+/*
+ * NullMoth NVIDIA driver for macOS
+ * Copyright (c) 2026 NullMoth Systems.
+ * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+ *
+ * nvmtl_air_nir_loader.h - Stage 3 Phase 5: the strict opt-in loader for libnullarc_air_nir.dylib and the PM4
+ * layout helpers that carry a compiled AIR shader into the native compute path.
+ *
+ * OPT-IN CONTRACT
+ *
+ *   Default (NVMTL_AIR_COMPILER unset or "spirv"): the loader is disabled. It never calls dlopen, never allocates
+ *   compiler state and changes no behaviour; the existing SPIR-V/RADV path is untouched.
+ *
+ *   Only when NVMTL_COMPUTE_BACKEND=native AND NVMTL_AIR_COMPILER=nir on a process that is not in the hard
+ *   exclusion set (WindowServer, render/graphics/video processes) does the loader resolve a dylib. The path is
+ *   /Library/GPUBundles/nvmtl/libnullarc_air_nir.dylib by default and may be overridden with NVMTL_AIR_NIR_DYLIB
+ *   for offline/staging tests.
+ *
+ * FAIL CLOSED
+ *
+ *   Missing dylib, dlopen failure, missing ABI symbol, ABI version mismatch, unsupported AIR construct, texture
+ *   or indirect dispatch, rejected NIR/ACO diagnostics, or any invalid compile result all return a negative
+ *   status and increment the fallback counter. The caller then runs the existing SPIR-V/RADV path unchanged.
+ *
+ * TELEMETRY
+ *
+ *   attempts    compile calls made while the opt-in was active
+ *   hits        successful AIR -> NIR -> ACO compilations
+ *   fallbacks   compile calls that failed closed (missing dylib, ABI mismatch, compile refusal, ...)
+ *   dlopen_ok   successful dlopen() AND ABI-version verification (0 until a usable dylib is loaded)
+ *
+ * PM4 WIRING
+ *
+ *   nvmtl_air_nir_build_user_data() writes either the direct <=16-word USER_DATA layout or the overflow
+ *   argument-table pointer (USER_DATA[0:1], user_sgpr=2). nvmtl_air_nir_fill_arg_table() fills the overflow table
+ *   BO. nvmtl_air_nir_prepare_dispatch() builds the Stage 1C dispatch (including the GFX11 scratch fields that
+ *   the encoder turns into R_00B840/R_00B844 + COMPUTE_TMPRING_SIZE) and validates it with the encoder's own
+ *   fail-closed rules. nvmtl_native_air_emit_ib() / nvmtl_native_compute.c emits the PM4 IB and runs the CP
+ *   packet-walk gate.
+ */
+#ifndef NVMTL_AIR_NIR_LOADER_H
+#define NVMTL_AIR_NIR_LOADER_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "nvmtl_compute_backend.h"
+#include "nvmtl_air_nir_abi.h"
+#include "nvmtl_pm4_compute.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define NVMTL_AIR_NIR_DEFAULT_DYLIB "/Library/GPUBundles/nvmtl/libnullarc_air_nir.dylib"
+#define NVMTL_AIR_NIR_ENV_COMPILER  "NVMTL_AIR_COMPILER"
+#define NVMTL_AIR_NIR_ENV_DYLIB     "NVMTL_AIR_NIR_DYLIB"
+#define NVMTL_AIR_NIR_COMPILER_NIR  "nir"
+
+/* Status codes. 0 is success; every failure is negative and means "fall back to the existing path". */
+enum {
+    NVMTL_AIR_NIR_OK = 0,
+    NVMTL_AIR_NIR_ERR_ARG = -1,
+    NVMTL_AIR_NIR_ERR_NOT_SELECTED = -2, /* opt-in env not active: no dlopen, no telemetry */
+    NVMTL_AIR_NIR_ERR_DLOPEN = -3,       /* dylib missing or dlopen refused */
+    NVMTL_AIR_NIR_ERR_ABI = -4,          /* ABI symbol missing or version mismatch */
+    NVMTL_AIR_NIR_ERR_COMPILE = -5,      /* AIR -> NIR -> ACO refused the module */
+    NVMTL_AIR_NIR_ERR_UNSUPPORTED = -6,  /* indirect dispatch / texture / unsupported request */
+    NVMTL_AIR_NIR_ERR_LAYOUT = -7,       /* compiled metadata does not fit the dispatch request */
+    NVMTL_AIR_NIR_ERR_PM4 = -8,          /* the PM4 encoder refused the dispatch */
+    NVMTL_AIR_NIR_ERR_NOMEM = -9,
+};
+
+/* Request flags from the dispatch site. Both force a fail-closed fallback before any dylib call. */
+#define NVMTL_AIR_NIR_FLAG_INDIRECT (1u << 0)
+#define NVMTL_AIR_NIR_FLAG_TEXTURE  (1u << 1)
+
+typedef struct {
+    uint32_t stage;      /* 1 = compute */
+    uint32_t wave_size;  /* must be 32 */
+    uint32_t tg[3];      /* workgroup size */
+    uint32_t flags;      /* NVMTL_AIR_NIR_FLAG_* */
+} nvmtl_air_nir_opts;
+
+typedef struct {
+    uint64_t attempts;
+    uint64_t hits;
+    uint64_t fallbacks;
+    uint64_t dlopen_ok;
+    uint64_t dlopen_failures;
+    uint64_t abi_mismatches;
+    uint64_t compile_failures;
+} nvmtl_air_nir_telemetry;
+
+/* A compiled AIR shader. Owned by the caller; release the ISA copy with nvmtl_air_nir_compiled_free(). */
+typedef struct {
+    uint8_t *isa;
+    size_t   isa_bytes;
+    uint32_t instructions;
+    uint32_t vgprs;
+    uint32_t sgprs;
+    uint32_t lds_bytes;
+    uint32_t rsrc1;
+    uint32_t rsrc2;
+    uint32_t rsrc3;
+    uint32_t wave_size;
+    uint32_t exec_size;
+    uint32_t scratch_bytes_per_wave;
+    uint32_t user_sgpr_count;
+    uint32_t arg_abi;            /* NULLARC_AIR_NIR_LAYOUT_DIRECT or _ARG_TABLE */
+    uint32_t arg_buffer_bytes;
+    uint32_t n_buffers;
+    uint32_t n_scalars;
+    uint32_t n_arg_slots;
+    nullarc_air_nir_arg_slot arg_slots[NULLARC_AIR_NIR_MAX_SLOTS];
+    uint32_t tg[3];
+    char diagnostic[NULLARC_AIR_NIR_DIAG_MAX];
+} nvmtl_air_nir_compiled;
+
+/* The runtime values a dispatch supplies for a compiled AIR shader. */
+typedef struct {
+    uint64_t buffer_va[NULLARC_AIR_NIR_MAX_BUFFERS];   /* AIR buffer slot order */
+    uint32_t n_buffers;
+    uint32_t scalar[NULLARC_AIR_NIR_MAX_SCALARS];      /* AIR scalar slot order */
+    uint32_t n_scalars;
+
+    uint64_t arg_table_va;     /* overflow ABI: 8-byte-aligned argument-table BO GPUVA */
+
+    uint64_t scratch_va;       /* required when compiled->scratch_bytes_per_wave != 0 */
+    uint64_t scratch_size;
+
+    uint64_t isa_gpu_va;       /* 256-byte-aligned placement of compiled->isa */
+    uint32_t grid[3];          /* dispatch workgroup counts */
+    uint32_t tg[3];            /* workgroup size; must match the compiled tg */
+    uint32_t resource_limits;  /* COMPUTE_RESOURCE_LIMITS, usually 0 */
+    int      nn_shader;        /* wave32-only NN interlock flag */
+} nvmtl_air_nir_bindings;
+
+/* Pure selection rule (no getenv, no dlopen), exported for tests and the driver. Returns 1 only for the exact
+ * native + nir combination on a process outside the hard exclusion set. */
+int nvmtl_air_nir_selected(const char *compute_backend_env, const char *air_compiler_env, const char *progname);
+
+/* Evaluate the current process environment. Returns 1 only when the strict opt-in is active. Never calls dlopen. */
+int nvmtl_air_nir_enabled(void);
+
+/* The dylib path that will be loaded: NVMTL_AIR_NIR_DYLIB when set/non-empty, else NVMTL_AIR_NIR_DEFAULT_DYLIB.
+ * Returns a pointer to the environment string or to a static constant; never NULL. Does not call dlopen. */
+const char *nvmtl_air_nir_dylib_path(void);
+
+void nvmtl_air_nir_telemetry_reset(void);
+void nvmtl_air_nir_telemetry_get(nvmtl_air_nir_telemetry *out);
+
+/* Unload any loaded dylib and reset cached symbol state. Does not change telemetry counters. Safe on a fresh
+ * process or after a failed load. Provided so offline tests can switch NVMTL_AIR_NIR_DYLIB in one process. */
+void nvmtl_air_nir_loader_reset(void);
+
+/* Compile AIR text through the loaded dylib. Returns 0 on success, negative on fail-closed refusal. When the
+ * strict opt-in is not active this returns NVMTL_AIR_NIR_ERR_NOT_SELECTED without incrementing any counter and
+ * without ever calling dlopen. `out` must be zeroed/freed by the caller first; on failure it is zeroed except for
+ * `tg` and `diagnostic`. `err` (when non-NULL) receives a single-line diagnostic. */
+int nvmtl_air_nir_compile(const char *ll, const nvmtl_air_nir_opts *opts, nvmtl_air_nir_compiled *out,
+                          char *err, size_t err_len);
+
+void nvmtl_air_nir_compiled_free(nvmtl_air_nir_compiled *c);
+
+/* Build COMPUTE_USER_DATA words for a compiled shader. Direct mode writes the <=16-word buffer/scalar layout;
+ * overflow mode writes USER_DATA[0:1] = arg_table_va and requires user_sgpr_count == 2. Returns 0 or a negative
+ * NVMTL_AIR_NIR_ERR_* with a diagnostic. */
+int nvmtl_air_nir_build_user_data(const nvmtl_air_nir_compiled *c, const nvmtl_air_nir_bindings *b,
+                                  uint32_t out_words[NULLARC_AIR_NIR_MAX_USER_DATA], uint32_t *out_n_words,
+                                  char *err, size_t err_len);
+
+/* Fill an overflow argument-table BO from the compiled slot layout and the bindings. Direct-layout shaders have
+ * no table and are refused here (they use USER_DATA directly). The whole table is zero-padded to
+ * compiled->arg_buffer_bytes; on any refusal the destination is not touched. */
+int nvmtl_air_nir_fill_arg_table(const nvmtl_air_nir_compiled *c, const nvmtl_air_nir_bindings *b,
+                                 void *table, size_t table_capacity_bytes, char *err, size_t err_len);
+
+/* Build and validate a Stage 1C PM4 dispatch from a compiled AIR shader and its bindings. Direct USER_DATA,
+ * overflow argument-table pointer (USER_DATA[0:1]), and GFX11 scratch fields (scratch_bytes_per_wave, scratch_va,
+ * scratch_size -> R_00B840/R_00B844 + COMPUTE_TMPRING_SIZE) are all wired here. Returns NVMTL_PM4_OK on success. */
+nvmtl_pm4_status nvmtl_air_nir_prepare_dispatch(const nvmtl_air_nir_compiled *c, const nvmtl_air_nir_bindings *b,
+                                                nvmtl_pm4_stage1c_dispatch *out, char *err, size_t err_len);
+
+/* Human-readable status name; never NULL. */
+const char *nvmtl_air_nir_status_name(int status);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* NVMTL_AIR_NIR_LOADER_H */

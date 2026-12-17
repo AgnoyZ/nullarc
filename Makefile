@@ -54,6 +54,7 @@ TESTS = $(TEST_BIN_DIR)/test_rdna3_discovery_uma \
         $(TEST_BIN_DIR)/test_nmplugin_desc_array \
         $(TEST_BIN_DIR)/test_native_compute_backend \
         $(TEST_BIN_DIR)/test_native_compute_zerocopy \
+        $(TEST_BIN_DIR)/test_air_nir_loader \
         $(TEST_BIN_DIR)/test_phx_smu_pm \
         $(TEST_BIN_DIR)/test_build34_bo_handle_dup \
         $(TEST_BIN_DIR)/test_security_hardening \
@@ -355,6 +356,8 @@ $(TEST_BIN_DIR)/test_native_compute_backend: tests/test_native_compute_backend.c
         src/nmplugin/nvmtl_native_vmid.h src/nmplugin/nvmtl_native_abi.h \
         src/nmplugin/nvmtl_native_runtime.h src/nmplugin/nvmtl_native_runtime.c \
         src/nmplugin/nvmtl_native_async.h src/nmplugin/nvmtl_native_async.c \
+        src/nmplugin/nvmtl_air_nir_abi.h src/nmplugin/nvmtl_air_nir_loader.h \
+        src/nmplugin/nvmtl_air_nir_loader.c \
         src/nmplugin/nvmtl_gfx1103_vecadd_set0_u32.h \
         src/nmplugin/nvmtl_gfx1103_matmul_f32.h src/nmplugin/nvmtl_gfx1103_matmul_f32_spv.h \
         src/nmplugin/nvmtl_gfx1103_conv2d_f32.h src/nmplugin/nvmtl_gfx1103_conv2d_f32_spv.h \
@@ -362,7 +365,20 @@ $(TEST_BIN_DIR)/test_native_compute_backend: tests/test_native_compute_backend.c
 	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
 	    -fno-sanitize-recover=all -Isrc/nmplugin $< src/nmplugin/nvmtl_pm4_compute.c \
 	    src/nmplugin/nvmtl_radv_binary.c src/nmplugin/nvmtl_native_compute.c \
-	    src/nmplugin/nvmtl_native_runtime.c src/nmplugin/nvmtl_native_async.c -o $@
+	    src/nmplugin/nvmtl_native_runtime.c src/nmplugin/nvmtl_native_async.c \
+	    src/nmplugin/nvmtl_air_nir_loader.c -o $@
+
+# Stage 3 Phase 5 offline loader suite: strict opt-in selection, no-dlopen default invariant, missing-dylib /
+# unsupported-request fail-closed refusals, and synthetic direct / overflow-argument-table / GFX11-scratch PM4
+# encodings. CPU only, ASan + UBSan, no device.
+$(TEST_BIN_DIR)/test_air_nir_loader: tests/test_air_nir_loader.c \
+        src/nmplugin/nvmtl_air_nir_abi.h src/nmplugin/nvmtl_air_nir_loader.h \
+        src/nmplugin/nvmtl_air_nir_loader.c src/nmplugin/nvmtl_native_compute.h \
+        src/nmplugin/nvmtl_native_compute.c src/nmplugin/nvmtl_pm4_compute.h \
+        src/nmplugin/nvmtl_pm4_compute.c src/nmplugin/nvmtl_wave_size.h Makefile | $(TEST_BIN_DIR)
+	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
+	    -fno-sanitize-recover=all -Isrc/nmplugin $< src/nmplugin/nvmtl_air_nir_loader.c \
+	    src/nmplugin/nvmtl_pm4_compute.c src/nmplugin/nvmtl_native_compute.c -o $@
 
 # P0 zero-copy offline suite: coherence state machine, 16-CB zero-copy async, mixed RADV/native boundaries,
 # deferred release, VMID A poison with zero-copy, and the default radv no-op path. CPU only, ASan + UBSan.
@@ -402,7 +418,8 @@ check-native-compute-compile:
 	$(CC) -std=c11 -Wall -Wextra -Werror -Isrc/nmplugin -fsyntax-only src/nmplugin/nvmtl_native_runtime.c
 	$(CC) -std=c11 -Wall -Wextra -Werror -Isrc/nmplugin -fsyntax-only src/nmplugin/nvmtl_native_async.c
 	$(CC) -std=c11 -Wall -Wextra -Werror -Isrc/nmplugin -fsyntax-only src/nmplugin/nvmtl_pm4_phxn_c.c
-	@echo "check-native-compute-compile: OK (6 translation units, no warnings, no link, no install)"
+	$(CC) -std=c11 -Wall -Wextra -Werror -Isrc/nmplugin -fsyntax-only src/nmplugin/nvmtl_air_nir_loader.c
+	@echo "check-native-compute-compile: OK (7 translation units, no warnings, no link, no install)"
 
 # Compile-only: the whole Metal plugin umbrella (NVMTLDevice.m #includes nvmtl_vk.c) with the Vulkan headers the
 # real build uses. -fsyntax-only, so this never writes NVMTLDriver.new and never runs codesign: it proves the Stage 2
@@ -623,6 +640,59 @@ stage3-air-nir-phase4b-dry-run:
 	else \
 	    MESA_DIR=$(MESA_DIR) MESA_BUILD=$(MESA_BUILD) sh $(STAGE3_P4_DIR)/build.sh $(STAGE3_P4_PROBE) && \
 	    nice -n 15 $(STAGE3_P4_PROBE) --dry-run; \
+	fi
+
+# Stage 3 Phase 5: the standalone versioned-C-ABI compiler dylib (libnullarc_air_nir.dylib) and the strict opt-in
+# dlopen loader + AIR PM4 layout helpers in the native compute backend.
+#
+#   check-stage3-air-nir-phase5       ALWAYS runs. Source/contract tests for the versioned ABI, the loader's strict
+#                                     opt-in selection and fail-closed fallback matrix, the PM4 layout helpers, the
+#                                     nm -gU / otool -L boundary, the Makefile targets and the RAW privacy audit;
+#                                     it also builds and runs the C loader unit test without Mesa.
+#
+#   stage3-air-nir-dylib              Builds tools/stage3_air_nir_poc/libnullarc_air_nir.dylib against MESA_DIR and
+#                                     MESA_BUILD. Skips cleanly (exit 0) when either is unset.
+#
+#   stage3-air-nir-phase5-dry-run     Builds the dylib and runs the real end-to-end fixture compilation through
+#                                     dlopen into validated PM4 IBs. Host-only: no device, no live submit, no live
+#                                     system file is touched. Skips cleanly (exit 0) when MESA_DIR/MESA_BUILD are unset.
+STAGE3_P5_DYLIB = $(STAGE3_POC_DIR)/libnullarc_air_nir.dylib
+
+.PHONY: check-stage3-air-nir-phase5
+check-stage3-air-nir-phase5: $(TEST_BIN_DIR)/test_air_nir_loader
+	$(TEST_BIN_DIR)/test_air_nir_loader
+	python3 -B tests/test_stage3_phase5.py
+	@echo "check-stage3-air-nir-phase5: OK (ABI + loader + PM4 helpers + privacy, no Mesa needed)"
+
+.PHONY: stage3-air-nir-dylib
+stage3-air-nir-dylib:
+	@if [ -z "$(MESA_DIR)" ] || [ -z "$(MESA_BUILD)" ]; then \
+	    echo "stage3-air-nir-dylib: set MESA_DIR and MESA_BUILD (see docs/STAGE3-AIR-NIR-POC.md §2); skipping."; \
+	    exit 0; \
+	else \
+	    MESA_DIR=$(MESA_DIR) MESA_BUILD=$(MESA_BUILD) nice -n 15 sh $(STAGE3_POC_DIR)/build_dylib.sh $(STAGE3_P5_DYLIB); \
+	fi
+
+.PHONY: stage3-air-nir-phase5-dry-run
+stage3-air-nir-phase5-dry-run: $(TEST_BIN_DIR)/test_air_nir_loader
+	@if [ -z "$(MESA_DIR)" ] || [ -z "$(MESA_BUILD)" ]; then \
+	    echo "stage3-air-nir-phase5-dry-run: set MESA_DIR and MESA_BUILD (see docs/STAGE3-AIR-NIR-POC.md §2); skipping."; \
+	    exit 0; \
+	else \
+	    MESA_DIR=$(MESA_DIR) MESA_BUILD=$(MESA_BUILD) nice -n 15 sh $(STAGE3_POC_DIR)/build_dylib.sh $(STAGE3_P5_DYLIB) && \
+	    nice -n 15 $(TEST_BIN_DIR)/test_air_nir_loader && \
+	    MESA_DIR=$(MESA_DIR) MESA_BUILD=$(MESA_BUILD) nice -n 15 python3 -B tests/test_stage3_phase5.py; \
+	fi
+
+.PHONY: stage3-air-nir-phase5
+stage3-air-nir-phase5: $(TEST_BIN_DIR)/test_air_nir_loader
+	@if [ -z "$(MESA_DIR)" ] || [ -z "$(MESA_BUILD)" ]; then \
+	    echo "stage3-air-nir-phase5: set MESA_DIR and MESA_BUILD (see docs/STAGE3-AIR-NIR-POC.md §2); skipping."; \
+	    exit 0; \
+	else \
+	    MESA_DIR=$(MESA_DIR) MESA_BUILD=$(MESA_BUILD) nice -n 15 sh $(STAGE3_POC_DIR)/build_dylib.sh $(STAGE3_P5_DYLIB) && \
+	    nice -n 15 $(TEST_BIN_DIR)/test_air_nir_loader && \
+	    MESA_DIR=$(MESA_DIR) MESA_BUILD=$(MESA_BUILD) nice -n 15 python3 -B tests/test_stage3_phase5.py; \
 	fi
 
 # Stage 1B's standalone probe. It links the encoder and the live PhxBringup transport, so it can submit GPU work;
@@ -961,6 +1031,7 @@ test: $(TESTS) build/phx_surface_accept
 	python3 -B tests/test_stage3_phase3.py
 	python3 -B tests/test_stage3_phase4a.py
 	python3 -B tests/test_stage3_phase4b.py
+	python3 -B tests/test_stage3_phase5.py
 	python3 -B tests/test_nmplugin_cswave32_mock.py
 	python3 -B tests/test_build34_wait_deadline.py
 	python3 -B tests/test_build34_ring_backpressure.py

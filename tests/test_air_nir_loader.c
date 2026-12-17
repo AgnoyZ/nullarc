@@ -1,0 +1,656 @@
+/*
+ * Offline unit/integration tests for the Stage 3 Phase 5 strict-opt-in loader and AIR PM4 layout helpers.
+ *
+ * CPU only: no Vulkan, no Metal, no IOKit, no device, no GPU submission. The default mode (no arguments) tests
+ * the pure selection rule, the no-dlopen default invariant, missing-dylib / unsupported-request fail-closed
+ * behavior, and the synthetic direct / overflow-argument-table / GFX11-scratch PM4 encodings. The --compile
+ * mode reads one AIR fixture, compiles it through NVMTL_AIR_NIR_DYLIB (set by the Python test), and emits and
+ * validates a PM4 IB for the resulting layout.
+ *
+ * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+ */
+#define _DARWIN_C_SOURCE 1
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "nvmtl_air_nir_loader.h"
+#include "nvmtl_native_compute.h"
+#include "nvmtl_pm4_compute.h"
+
+static int g_failures;
+static int g_checks;
+
+#define CHECK(cond) do { \
+    g_checks++; \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        g_failures++; \
+    } \
+} while (0)
+
+#define CHECK_EQ_U32(a, b) do { \
+    g_checks++; \
+    const uint32_t a_ = (uint32_t)(a), b_ = (uint32_t)(b); \
+    if (a_ != b_) { \
+        fprintf(stderr, "FAIL %s:%d: %s == %u (0x%X), expected %u (0x%X)\n", __FILE__, __LINE__, #a, a_, a_, b_, b_); \
+        g_failures++; \
+    } \
+} while (0)
+
+#define CHECK_EQ_U64(a, b) do { \
+    g_checks++; \
+    const uint64_t a_ = (uint64_t)(a), b_ = (uint64_t)(b); \
+    if (a_ != b_) { \
+        fprintf(stderr, "FAIL %s:%d: %s == 0x%llX, expected 0x%llX\n", __FILE__, __LINE__, #a, \
+                (unsigned long long)a_, (unsigned long long)b_); \
+        g_failures++; \
+    } \
+} while (0)
+
+static void clear_env(void)
+{
+    unsetenv("NVMTL_COMPUTE_BACKEND");
+    unsetenv("NVMTL_AIR_COMPILER");
+    unsetenv("NVMTL_AIR_NIR_DYLIB");
+}
+
+static void set_env(const char *backend, const char *compiler, const char *dylib)
+{
+    if (backend) setenv("NVMTL_COMPUTE_BACKEND", backend, 1); else unsetenv("NVMTL_COMPUTE_BACKEND");
+    if (compiler) setenv("NVMTL_AIR_COMPILER", compiler, 1); else unsetenv("NVMTL_AIR_COMPILER");
+    if (dylib) setenv("NVMTL_AIR_NIR_DYLIB", dylib, 1); else unsetenv("NVMTL_AIR_NIR_DYLIB");
+}
+
+static nvmtl_air_nir_opts make_opts(uint32_t x, uint32_t y, uint32_t z)
+{
+    nvmtl_air_nir_opts o;
+    memset(&o, 0, sizeof o);
+    o.stage = 1;
+    o.wave_size = 32;
+    o.tg[0] = x; o.tg[1] = y; o.tg[2] = z;
+    return o;
+}
+
+static void test_selection_rule(void)
+{
+    CHECK_EQ_U32(nvmtl_air_nir_selected(NULL, NULL, "MyApp"), 0);
+    CHECK_EQ_U32(nvmtl_air_nir_selected("radv", "nir", "MyApp"), 0);
+    CHECK_EQ_U32(nvmtl_air_nir_selected("native", NULL, "MyApp"), 0);
+    CHECK_EQ_U32(nvmtl_air_nir_selected("native", "", "MyApp"), 0);
+    CHECK_EQ_U32(nvmtl_air_nir_selected("native", "spirv", "MyApp"), 0);
+    CHECK_EQ_U32(nvmtl_air_nir_selected("native", "NIR", "MyApp"), 0);
+    CHECK_EQ_U32(nvmtl_air_nir_selected("native", "nir ", "MyApp"), 0);
+    CHECK_EQ_U32(nvmtl_air_nir_selected("native", "nir", "MyApp"), 1);
+    CHECK_EQ_U32(nvmtl_air_nir_selected("Native", "nir", "MyApp"), 0);
+    /* Hard exclusions win even when both env selectors are exact. */
+    CHECK_EQ_U32(nvmtl_air_nir_selected("native", "nir", "WindowServer"), 0);
+    CHECK_EQ_U32(nvmtl_air_nir_selected("native", "nir", "loginwindow"), 0);
+    CHECK_EQ_U32(nvmtl_air_nir_selected("native", "nir", "CoreDisplay"), 0);
+    CHECK_EQ_U32(nvmtl_air_nir_selected("native", "nir", "Dock"), 0);
+    CHECK_EQ_U32(nvmtl_air_nir_selected("native", "nir", "WindowManager"), 0);
+    CHECK_EQ_U32(nvmtl_air_nir_selected("native", "nir", NULL), 0);
+}
+
+static void test_default_never_dlopens(void)
+{
+    nvmtl_air_nir_telemetry t;
+    nvmtl_air_nir_compiled c;
+    nvmtl_air_nir_opts opts = make_opts(64, 1, 1);
+    char err[256];
+
+    /* Default, explicit "spirv", and a bogus dylib path: the loader must refuse before any dlopen, leaving every
+     * counter at zero (in particular dlopen_failures and attempts). */
+    static const char *const compilers[] = { NULL, "", "spirv", "SPIRV", "1" };
+    for (size_t i = 0; i < sizeof compilers / sizeof compilers[0]; i++) {
+        nvmtl_air_nir_loader_reset();
+        nvmtl_air_nir_telemetry_reset();
+        set_env("native", compilers[i], "/nonexistent/nullarc-default-must-not-open.dylib");
+        CHECK_EQ_U32(nvmtl_air_nir_enabled(), 0);
+        memset(&c, 0, sizeof c);
+        err[0] = 0;
+        const int rc = nvmtl_air_nir_compile("define void @k() { ret void }", &opts, &c, err, sizeof err);
+        CHECK_EQ_U32(rc, NVMTL_AIR_NIR_ERR_NOT_SELECTED);
+        nvmtl_air_nir_telemetry_get(&t);
+        CHECK_EQ_U64(t.attempts, 0);
+        CHECK_EQ_U64(t.hits, 0);
+        CHECK_EQ_U64(t.fallbacks, 0);
+        CHECK_EQ_U64(t.dlopen_ok, 0);
+        CHECK_EQ_U64(t.dlopen_failures, 0);
+        CHECK_EQ_U64(t.abi_mismatches, 0);
+        CHECK_EQ_U64(t.compile_failures, 0);
+        CHECK(c.isa == NULL);
+    }
+
+    /* Backend not native: NVMTL_AIR_COMPILER=nir alone must also refuse without dlopen. */
+    nvmtl_air_nir_loader_reset();
+    nvmtl_air_nir_telemetry_reset();
+    set_env("radv", "nir", "/nonexistent/nullarc-default-must-not-open.dylib");
+    CHECK_EQ_U32(nvmtl_air_nir_enabled(), 0);
+    memset(&c, 0, sizeof c);
+    CHECK_EQ_U32(nvmtl_air_nir_compile("define void @k() { ret void }", &opts, &c, err, sizeof err),
+                 NVMTL_AIR_NIR_ERR_NOT_SELECTED);
+    nvmtl_air_nir_telemetry_get(&t);
+    CHECK_EQ_U64(t.attempts, 0);
+    CHECK_EQ_U64(t.dlopen_failures, 0);
+    CHECK_EQ_U64(t.fallbacks, 0);
+    clear_env();
+}
+
+static void test_missing_dylib_fails_closed(void)
+{
+    nvmtl_air_nir_telemetry t;
+    nvmtl_air_nir_compiled c;
+    nvmtl_air_nir_opts opts = make_opts(64, 1, 1);
+    char err[256];
+
+    nvmtl_air_nir_loader_reset();
+    nvmtl_air_nir_telemetry_reset();
+    set_env("native", "nir", "/nonexistent/nullarc-phase5-missing.dylib");
+    CHECK_EQ_U32(nvmtl_air_nir_enabled(), 1);
+    CHECK(strstr(nvmtl_air_nir_dylib_path(), "nullarc-phase5-missing") != NULL);
+    memset(&c, 0, sizeof c);
+    err[0] = 0;
+    const int rc = nvmtl_air_nir_compile("define void @k() { ret void }", &opts, &c, err, sizeof err);
+    CHECK(rc != 0 && rc != NVMTL_AIR_NIR_ERR_NOT_SELECTED);
+    CHECK(err[0] != 0);
+    CHECK(c.isa == NULL);
+    nvmtl_air_nir_telemetry_get(&t);
+    CHECK_EQ_U64(t.attempts, 1);
+    CHECK_EQ_U64(t.hits, 0);
+    CHECK_EQ_U64(t.fallbacks, 1);
+    CHECK_EQ_U64(t.dlopen_ok, 0);
+    CHECK_EQ_U64(t.dlopen_failures, 1);
+    CHECK_EQ_U64(t.abi_mismatches, 0);
+    CHECK_EQ_U64(t.compile_failures, 0);
+    clear_env();
+}
+
+static void test_texture_and_indirect_fall_back_before_dlopen(void)
+{
+    nvmtl_air_nir_telemetry t;
+    nvmtl_air_nir_compiled c;
+    nvmtl_air_nir_opts opts = make_opts(64, 1, 1);
+    char err[256];
+
+    nvmtl_air_nir_loader_reset();
+    nvmtl_air_nir_telemetry_reset();
+    set_env("native", "nir", "/nonexistent/nullarc-phase5-flags.dylib");
+    static const uint32_t flags[] = { NVMTL_AIR_NIR_FLAG_INDIRECT, NVMTL_AIR_NIR_FLAG_TEXTURE,
+                                      NVMTL_AIR_NIR_FLAG_INDIRECT | NVMTL_AIR_NIR_FLAG_TEXTURE };
+    for (size_t i = 0; i < sizeof flags / sizeof flags[0]; i++) {
+        opts.flags = flags[i];
+        memset(&c, 0, sizeof c);
+        err[0] = 0;
+        CHECK_EQ_U32(nvmtl_air_nir_compile("define void @k() { ret void }", &opts, &c, err, sizeof err),
+                     NVMTL_AIR_NIR_ERR_UNSUPPORTED);
+        CHECK(err[0] != 0);
+        CHECK(c.isa == NULL);
+    }
+    nvmtl_air_nir_telemetry_get(&t);
+    CHECK_EQ_U64(t.attempts, 3);
+    CHECK_EQ_U64(t.fallbacks, 3);
+    CHECK_EQ_U64(t.dlopen_failures, 0);   /* flags refused before any dlopen */
+    CHECK_EQ_U64(t.dlopen_ok, 0);
+    CHECK_EQ_U64(t.hits, 0);
+    opts.flags = 0;
+    clear_env();
+}
+
+/* ---- synthetic PM4 helper tests ------------------------------------------------------------------------------- */
+
+typedef struct {
+    uint32_t isa[2];
+    nvmtl_air_nir_compiled c;
+} synthetic_shader;
+
+static void synthetic_init(synthetic_shader *s, uint32_t user_sgpr, int scratch)
+{
+    memset(s, 0, sizeof *s);
+    s->isa[0] = NVMTL_GFX11_S_NOP;
+    s->isa[1] = NVMTL_GFX11_S_ENDPGM;
+    s->c.isa = (uint8_t *)s->isa;
+    s->c.isa_bytes = sizeof s->isa;
+    s->c.instructions = 2;
+    s->c.vgprs = 16;
+    s->c.sgprs = 32;
+    s->c.lds_bytes = 0;
+    s->c.wave_size = 32;
+    s->c.tg[0] = 64; s->c.tg[1] = 1; s->c.tg[2] = 1;
+    s->c.user_sgpr_count = user_sgpr;
+    s->c.rsrc1 = (1u << NVMTL_RSRC1_VGPRS_SHIFT) | NVMTL_RSRC1_DX10_CLAMP;
+    s->c.rsrc2 = ((user_sgpr << NVMTL_RSRC2_USER_SGPR_SHIFT) & NVMTL_RSRC2_USER_SGPR_MASK);
+    s->c.rsrc3 = 0;
+    if (scratch) {
+        s->c.scratch_bytes_per_wave = 256;
+        s->c.rsrc2 |= NVMTL_RSRC2_SCRATCH_EN;
+    }
+}
+
+static void fill_direct_synthetic(synthetic_shader *s)
+{
+    /* Two buffers (words 0..3) and one scalar (word 4): user_sgpr 5. */
+    synthetic_init(s, 5, 0);
+    s->c.arg_abi = NULLARC_AIR_NIR_LAYOUT_DIRECT;
+    s->c.n_buffers = 2;
+    s->c.n_scalars = 1;
+    s->c.n_arg_slots = 3;
+    s->c.arg_slots[0] = (nullarc_air_nir_arg_slot){ NULLARC_AIR_NIR_SLOT_BUFFER, 0, 0, 2 };
+    s->c.arg_slots[1] = (nullarc_air_nir_arg_slot){ NULLARC_AIR_NIR_SLOT_BUFFER, 1, 2, 2 };
+    s->c.arg_slots[2] = (nullarc_air_nir_arg_slot){ NULLARC_AIR_NIR_SLOT_SCALAR, 0, 4, 1 };
+}
+
+static void fill_overflow_synthetic(synthetic_shader *s)
+{
+    /* 9 buffers + 4 scalars = 88-byte table, USER_DATA[0:1] table pointer, user_sgpr 2. */
+    synthetic_init(s, 2, 0);
+    s->c.arg_abi = NULLARC_AIR_NIR_LAYOUT_ARG_TABLE;
+    s->c.arg_buffer_bytes = 88;
+    s->c.n_buffers = 9;
+    s->c.n_scalars = 4;
+    s->c.n_arg_slots = 13;
+    for (uint32_t i = 0; i < 9; i++)
+        s->c.arg_slots[i] = (nullarc_air_nir_arg_slot){ NULLARC_AIR_NIR_SLOT_BUFFER, i, i * 8u, 8 };
+    for (uint32_t i = 0; i < 4; i++)
+        s->c.arg_slots[9 + i] = (nullarc_air_nir_arg_slot){ NULLARC_AIR_NIR_SLOT_SCALAR, i, 72u + i * 4u, 4 };
+}
+
+static void fill_bindings_common(nvmtl_air_nir_bindings *b, const nvmtl_air_nir_compiled *c)
+{
+    memset(b, 0, sizeof *b);
+    b->n_buffers = c->n_buffers;
+    b->n_scalars = c->n_scalars;
+    for (uint32_t i = 0; i < c->n_buffers; i++)
+        b->buffer_va[i] = 0x10000000ull + (uint64_t)i * 0x10000ull;
+    for (uint32_t i = 0; i < c->n_scalars; i++)
+        b->scalar[i] = 1000u + i;
+    b->arg_table_va = 0x20000000ull;
+    b->isa_gpu_va = 0x400000ull;
+    b->grid[0] = 3; b->grid[1] = 2; b->grid[2] = 1;
+    b->tg[0] = c->tg[0]; b->tg[1] = c->tg[1]; b->tg[2] = c->tg[2];
+    if (c->scratch_bytes_per_wave) {
+        const uint64_t stride = (uint64_t)(c->scratch_bytes_per_wave | 256u);
+        b->scratch_va = 0x300000ull;
+        b->scratch_size = 512ull * stride;
+    }
+}
+
+/* Find the value written to a COMPUTE SH register by a SET_SH_REG packet. Returns 1 when found; the last
+ * occurrence wins because the Stage 1C preamble primes some registers (e.g. TMPRING_SIZE=0) before the kernel's
+ * own state packet writes them. */
+static int find_set_sh_reg(const uint32_t *ib, size_t dwords, uint32_t sh_reg, uint32_t *value)
+{
+    int found = 0;
+    size_t i = 0;
+    while (i < dwords) {
+        const uint32_t h = ib[i];
+        const uint32_t op = (h >> 8) & 0xFFu;
+        const uint32_t payload = ((h >> 16) & 0x3FFFu) + 1u;
+        if (i + 1u + payload > dwords) break;
+        if (op == NVMTL_PKT3_OP_SET_SH_REG && payload >= 2u) {
+            const uint32_t reg = ib[i + 1u];
+            const uint32_t nvals = payload - 1u;
+            for (uint32_t k = 0; k < nvals; k++) {
+                if (reg + k == sh_reg) {
+                    if (value) *value = ib[i + 2u + k];
+                    found = 1;
+                }
+            }
+        }
+        i += 1u + payload;
+    }
+    return found;
+}
+
+static void test_direct_user_data_pm4(void)
+{
+    synthetic_shader s;
+    fill_direct_synthetic(&s);
+    nvmtl_air_nir_bindings b;
+    fill_bindings_common(&b, &s.c);
+
+    uint32_t words[NULLARC_AIR_NIR_MAX_USER_DATA];
+    uint32_t nwords = 0;
+    char err[256] = {0};
+    CHECK_EQ_U32(nvmtl_air_nir_build_user_data(&s.c, &b, words, &nwords, err, sizeof err), NVMTL_AIR_NIR_OK);
+    CHECK_EQ_U32(nwords, 5);
+    CHECK_EQ_U32(words[0], (uint32_t)0x10000000ull);
+    CHECK_EQ_U32(words[1], 0);
+    CHECK_EQ_U32(words[2], (uint32_t)0x10010000ull);
+    CHECK_EQ_U32(words[3], 0);
+    CHECK_EQ_U32(words[4], 1000u);
+
+    nvmtl_pm4_stage1c_dispatch d;
+    CHECK_EQ_U32(nvmtl_air_nir_prepare_dispatch(&s.c, &b, &d, err, sizeof err), NVMTL_PM4_OK);
+    CHECK_EQ_U32(d.n_user_data, 5);
+    CHECK_EQ_U32(d.user_data[4], 1000u);
+    CHECK_EQ_U32(d.scratch_bytes_per_wave, 0);
+
+    uint32_t ib[512];
+    size_t ib_dwords = 0;
+    CHECK_EQ_U32(nvmtl_native_air_emit_ib(&s.c, &b, ib, 512, &ib_dwords, err, sizeof err), NVMTL_PM4_OK);
+    CHECK(ib_dwords > 36);
+    uint32_t v = 0;
+    CHECK(find_set_sh_reg(ib, ib_dwords, NVMTL_SH_COMPUTE_USER_DATA_0 + 0, &v));
+    CHECK_EQ_U32(v, (uint32_t)0x10000000ull);
+    CHECK(find_set_sh_reg(ib, ib_dwords, NVMTL_SH_COMPUTE_USER_DATA_0 + 2, &v));
+    CHECK_EQ_U32(v, (uint32_t)0x10010000ull);
+    CHECK(find_set_sh_reg(ib, ib_dwords, NVMTL_SH_COMPUTE_USER_DATA_0 + 4, &v));
+    CHECK_EQ_U32(v, 1000u);
+    CHECK(find_set_sh_reg(ib, ib_dwords, NVMTL_SH_COMPUTE_USER_DATA_0 + 5, &v) == 0);
+
+    /* Mismatched tg and missing buffer BDA fail closed. */
+    b.tg[0] = 32;
+    CHECK_EQ_U32(nvmtl_air_nir_prepare_dispatch(&s.c, &b, &d, err, sizeof err), NVMTL_PM4_ERR_TG_SIZE);
+    b.tg[0] = 64;
+    b.buffer_va[0] = 0;
+    CHECK_EQ_U32(nvmtl_air_nir_build_user_data(&s.c, &b, words, &nwords, err, sizeof err), NVMTL_AIR_NIR_ERR_LAYOUT);
+    CHECK_EQ_U32(nvmtl_air_nir_fill_arg_table(&s.c, &b, words, sizeof words, err, sizeof err),
+                 NVMTL_AIR_NIR_ERR_LAYOUT);
+}
+
+static void test_overflow_arg_table_pm4(void)
+{
+    synthetic_shader s;
+    fill_overflow_synthetic(&s);
+    nvmtl_air_nir_bindings b;
+    fill_bindings_common(&b, &s.c);
+
+    uint8_t table[128];
+    memset(table, 0xAA, sizeof table);
+    char err[256] = {0};
+    CHECK_EQ_U32(nvmtl_air_nir_fill_arg_table(&s.c, &b, table, sizeof table, err, sizeof err), NVMTL_AIR_NIR_OK);
+    for (uint32_t i = 0; i < 9; i++) {
+        uint64_t got = 0;
+        memcpy(&got, table + i * 8u, 8u);
+        CHECK_EQ_U64(got, 0x10000000ull + (uint64_t)i * 0x10000ull);
+    }
+    for (uint32_t i = 0; i < 4; i++) {
+        uint32_t got = 0;
+        memcpy(&got, table + 72u + i * 4u, 4u);
+        CHECK_EQ_U32(got, 1000u + i);
+    }
+    for (uint32_t i = 88; i < sizeof table; i++) CHECK_EQ_U32(table[i], 0xAA); /* only arg_buffer_bytes written */
+    /* Too-small destination and unaligned table GPUVA are refused without touching the destination. */
+    uint8_t small[64];
+    memset(small, 0x55, sizeof small);
+    CHECK_EQ_U32(nvmtl_air_nir_fill_arg_table(&s.c, &b, small, sizeof small, err, sizeof err),
+                 NVMTL_AIR_NIR_ERR_LAYOUT);
+    for (size_t i = 0; i < sizeof small; i++) CHECK_EQ_U32(small[i], 0x55);
+
+    uint32_t words[NULLARC_AIR_NIR_MAX_USER_DATA];
+    uint32_t nwords = 0;
+    CHECK_EQ_U32(nvmtl_air_nir_build_user_data(&s.c, &b, words, &nwords, err, sizeof err), NVMTL_AIR_NIR_OK);
+    CHECK_EQ_U32(nwords, 2);
+    CHECK_EQ_U32(words[0], (uint32_t)(0x20000000ull & 0xFFFFFFFFu));
+    CHECK_EQ_U32(words[1], (uint32_t)(0x20000000ull >> 32));
+
+    nvmtl_pm4_stage1c_dispatch d;
+    CHECK_EQ_U32(nvmtl_air_nir_prepare_dispatch(&s.c, &b, &d, err, sizeof err), NVMTL_PM4_OK);
+    CHECK_EQ_U32(d.n_user_data, 2);
+    CHECK_EQ_U64(d.isa_gpu_va, 0x400000ull);
+
+    uint32_t ib[512];
+    size_t ib_dwords = 0;
+    CHECK_EQ_U32(nvmtl_native_air_emit_ib(&s.c, &b, ib, 512, &ib_dwords, err, sizeof err), NVMTL_PM4_OK);
+    uint32_t v = 0;
+    CHECK(find_set_sh_reg(ib, ib_dwords, NVMTL_SH_COMPUTE_USER_DATA_0 + 0, &v));
+    CHECK_EQ_U32(v, (uint32_t)(0x20000000ull & 0xFFFFFFFFu));
+    CHECK(find_set_sh_reg(ib, ib_dwords, NVMTL_SH_COMPUTE_USER_DATA_0 + 1, &v));
+    CHECK_EQ_U32(v, (uint32_t)(0x20000000ull >> 32));
+    CHECK(find_set_sh_reg(ib, ib_dwords, NVMTL_SH_COMPUTE_USER_DATA_0 + 2, &v) == 0);
+
+    b.arg_table_va = 0x20000004ull;   /* not 8-byte aligned */
+    memset(&d, 0, sizeof d);
+    CHECK_EQ_U32(nvmtl_air_nir_prepare_dispatch(&s.c, &b, &d, err, sizeof err), NVMTL_PM4_ERR_STATE);
+    b.arg_table_va = 0;
+    CHECK_EQ_U32(nvmtl_air_nir_build_user_data(&s.c, &b, words, &nwords, err, sizeof err), NVMTL_AIR_NIR_ERR_LAYOUT);
+}
+
+static void test_scratch_pm4(void)
+{
+    synthetic_shader s;
+    synthetic_init(&s, 5, 1);
+    s.c.arg_abi = NULLARC_AIR_NIR_LAYOUT_DIRECT;
+    s.c.n_buffers = 2;
+    s.c.n_scalars = 1;
+    s.c.n_arg_slots = 3;
+    s.c.arg_slots[0] = (nullarc_air_nir_arg_slot){ NULLARC_AIR_NIR_SLOT_BUFFER, 0, 0, 2 };
+    s.c.arg_slots[1] = (nullarc_air_nir_arg_slot){ NULLARC_AIR_NIR_SLOT_BUFFER, 1, 2, 2 };
+    s.c.arg_slots[2] = (nullarc_air_nir_arg_slot){ NULLARC_AIR_NIR_SLOT_SCALAR, 0, 4, 1 };
+
+    nvmtl_air_nir_bindings b;
+    fill_bindings_common(&b, &s.c);
+    nvmtl_pm4_stage1c_dispatch d;
+    char err[256] = {0};
+    CHECK_EQ_U32(nvmtl_air_nir_prepare_dispatch(&s.c, &b, &d, err, sizeof err), NVMTL_PM4_OK);
+    CHECK_EQ_U32(d.scratch_bytes_per_wave, 256);
+    CHECK_EQ_U64(d.scratch_va, 0x300000ull);
+    CHECK_EQ_U64(d.scratch_size, 512ull * (256u | 256u));
+
+    uint32_t ib[512];
+    size_t ib_dwords = 0;
+    CHECK_EQ_U32(nvmtl_native_air_emit_ib(&s.c, &b, ib, 512, &ib_dwords, err, sizeof err), NVMTL_PM4_OK);
+    uint32_t lo = 0, hi = 0, tmpring = 0, expect_tmpring = 0;
+    CHECK_EQ_U32(nvmtl_pm4_gfx11_tmpring(256, b.scratch_size, &expect_tmpring, NULL), NVMTL_PM4_OK);
+    CHECK(find_set_sh_reg(ib, ib_dwords, NVMTL_SH_COMPUTE_DISPATCH_SCRATCH_BASE_LO, &lo));
+    CHECK(find_set_sh_reg(ib, ib_dwords, NVMTL_SH_COMPUTE_DISPATCH_SCRATCH_BASE_HI, &hi));
+    CHECK(find_set_sh_reg(ib, ib_dwords, NVMTL_SH_COMPUTE_TMPRING_SIZE, &tmpring));
+    CHECK_EQ_U32(lo, (uint32_t)(0x300000ull >> 8));
+    CHECK_EQ_U32(hi, (uint32_t)(0x300000ull >> 40));
+    CHECK_EQ_U32(tmpring, expect_tmpring);
+    CHECK(tmpring != 0);
+
+    /* Scratch is fail-closed: a required scratch BO absent, or a BO supplied to a scratch-free shader. */
+    nvmtl_air_nir_bindings nos = b;
+    nos.scratch_va = 0; nos.scratch_size = 0;
+    CHECK_EQ_U32(nvmtl_air_nir_prepare_dispatch(&s.c, &nos, &d, err, sizeof err), NVMTL_PM4_ERR_SCRATCH);
+    synthetic_shader sf;
+    fill_direct_synthetic(&sf);
+    nvmtl_air_nir_bindings bf;
+    fill_bindings_common(&bf, &sf.c);
+    bf.scratch_va = 0x300000ull; bf.scratch_size = 131072ull;
+    CHECK_EQ_U32(nvmtl_air_nir_prepare_dispatch(&sf.c, &bf, &d, err, sizeof err), NVMTL_PM4_ERR_SCRATCH);
+}
+
+static void test_emit_full_dispatch_overflow_scratch(void)
+{
+    /* The wide fixture's compiled shape also exercises the emitter's full Stage 1C path. */
+    synthetic_shader s;
+    fill_overflow_synthetic(&s);
+    s.c.scratch_bytes_per_wave = 256;
+    s.c.rsrc2 |= NVMTL_RSRC2_SCRATCH_EN;
+    nvmtl_air_nir_bindings b;
+    fill_bindings_common(&b, &s.c);
+    uint32_t ib[512];
+    size_t ib_dwords = 0;
+    char err[256] = {0};
+    CHECK_EQ_U32(nvmtl_native_air_emit_ib(&s.c, &b, ib, 512, &ib_dwords, err, sizeof err), NVMTL_PM4_OK);
+    size_t bad = 0;
+    CHECK_EQ_U32(nvmtl_pm4_validate_ib(ib, ib_dwords, &bad), NVMTL_PM4_OK);
+    CHECK_EQ_U32(ib[ib_dwords - 1u], 0xffff1000u);
+    CHECK_EQ_U32(ib[ib_dwords - 2u], 0xffff1000u);
+    uint32_t tmpring = 0;
+    CHECK(find_set_sh_reg(ib, ib_dwords, NVMTL_SH_COMPUTE_TMPRING_SIZE, &tmpring));
+    CHECK(tmpring != 0);
+}
+
+static int unit_main(void)
+{
+    clear_env();
+    test_selection_rule();
+    test_default_never_dlopens();
+    test_missing_dylib_fails_closed();
+    test_texture_and_indirect_fall_back_before_dlopen();
+    test_direct_user_data_pm4();
+    test_overflow_arg_table_pm4();
+    test_scratch_pm4();
+    test_emit_full_dispatch_overflow_scratch();
+    clear_env();
+    if (g_failures) {
+        fprintf(stderr, "test_air_nir_loader: %d/%d checks FAILED\n", g_failures, g_checks);
+        return 1;
+    }
+    printf("test_air_nir_loader: PASS (%d checks, no dlopen on default path, fail-closed refusals, "
+           "direct/overflow/scratch PM4)\n", g_checks);
+    return 0;
+}
+
+/* ---- --compile mode: real dylib end-to-end --------------------------------------------------------------------- */
+
+static char *read_file(const char *path)
+{
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
+    long n = ftell(f);
+    if (n < 0) { fclose(f); return NULL; }
+    rewind(f);
+    char *buf = (char *)malloc((size_t)n + 1u);
+    if (!buf) { fclose(f); return NULL; }
+    if (fread(buf, 1, (size_t)n, f) != (size_t)n) { free(buf); fclose(f); return NULL; }
+    buf[n] = 0;
+    fclose(f);
+    return buf;
+}
+
+static const char *layout_name(uint32_t abi)
+{
+    return abi == NULLARC_AIR_NIR_LAYOUT_ARG_TABLE ? "arg-table" : "direct";
+}
+
+static int compile_main(const char *path, uint32_t tgx, uint32_t tgy, uint32_t tgz)
+{
+    nvmtl_air_nir_telemetry t;
+    nvmtl_air_nir_compiled c;
+    nvmtl_air_nir_opts opts = make_opts(tgx, tgy, tgz);
+    char err[256] = {0};
+
+    /* Do not clear the env here: the caller sets the strict opt-in and the dylib path. */
+    nvmtl_air_nir_loader_reset();
+    nvmtl_air_nir_telemetry_reset();
+
+    char *ll = read_file(path);
+    if (!ll) {
+        printf("STATUS rc=%d name=fixture-read-error isa_bytes=0\n", NVMTL_AIR_NIR_ERR_ARG);
+        return 1;
+    }
+    memset(&c, 0, sizeof c);
+    const int rc = nvmtl_air_nir_compile(ll, &opts, &c, err, sizeof err);
+    free(ll);
+    nvmtl_air_nir_telemetry_get(&t);
+    if (rc != NVMTL_AIR_NIR_OK) {
+        printf("STATUS rc=%d name=%s isa_bytes=0 diag=%s\n", rc, nvmtl_air_nir_status_name(rc),
+               err[0] ? err : "none");
+        printf("TELEMETRY attempts=%llu hits=%llu fallbacks=%llu dlopen_ok=%llu dlopen_failures=%llu "
+               "abi_mismatches=%llu compile_failures=%llu\n",
+               (unsigned long long)t.attempts, (unsigned long long)t.hits, (unsigned long long)t.fallbacks,
+               (unsigned long long)t.dlopen_ok, (unsigned long long)t.dlopen_failures,
+               (unsigned long long)t.abi_mismatches, (unsigned long long)t.compile_failures);
+        nvmtl_air_nir_compiled_free(&c);
+        return 1;
+    }
+
+    nvmtl_air_nir_bindings b;
+    fill_bindings_common(&b, &c);
+    b.grid[0] = 3; b.grid[1] = 2; b.grid[2] = 1;
+
+    /* Overflow: fill the argument-table BO and check its layout. */
+    uint8_t table[NULLARC_AIR_NIR_ARG_BUFFER_MAX];
+    int table_ok = 1;
+    if (c.arg_abi == NULLARC_AIR_NIR_LAYOUT_ARG_TABLE) {
+        memset(table, 0xCC, sizeof table);
+        table_ok = nvmtl_air_nir_fill_arg_table(&c, &b, table, sizeof table, err, sizeof err) == NVMTL_AIR_NIR_OK;
+    }
+
+    nvmtl_pm4_stage1c_dispatch d;
+    char perr[256] = {0};
+    const nvmtl_pm4_status pst = nvmtl_air_nir_prepare_dispatch(&c, &b, &d, perr, sizeof perr);
+    int layout_ok = (pst == NVMTL_PM4_OK) && table_ok;
+    if (layout_ok) {
+        if (c.arg_abi == NULLARC_AIR_NIR_LAYOUT_ARG_TABLE) {
+            layout_ok = d.n_user_data == 2 &&
+                        d.user_data[0] == (uint32_t)(b.arg_table_va & 0xFFFFFFFFu) &&
+                        d.user_data[1] == (uint32_t)(b.arg_table_va >> 32);
+        } else {
+            layout_ok = d.n_user_data == c.user_sgpr_count;
+        }
+        if (c.scratch_bytes_per_wave) {
+            layout_ok = layout_ok && d.scratch_bytes_per_wave == c.scratch_bytes_per_wave &&
+                        d.scratch_va == b.scratch_va && d.scratch_size == b.scratch_size;
+        }
+    }
+
+    uint32_t ib[512];
+    size_t ib_dwords = 0;
+    char ierr[256] = {0};
+    const nvmtl_pm4_status ist = layout_ok
+        ? nvmtl_native_air_emit_ib(&c, &b, ib, 512, &ib_dwords, ierr, sizeof ierr)
+        : NVMTL_PM4_ERR_STATE;
+
+    /* Verify the emitted IB actually carries the layout the compiled metadata selected. */
+    int ib_checks_ok = (ist == NVMTL_PM4_OK && ib_dwords > 0);
+    if (ib_checks_ok) {
+        if (c.arg_abi == NULLARC_AIR_NIR_LAYOUT_DIRECT) {
+            for (uint32_t i = 0; i < c.n_arg_slots; i++) {
+                const nullarc_air_nir_arg_slot *s = &c.arg_slots[i];
+                uint32_t v = 0;
+                if (s->kind == NULLARC_AIR_NIR_SLOT_BUFFER) {
+                    const uint64_t va = b.buffer_va[s->index];
+                    if (!find_set_sh_reg(ib, ib_dwords, NVMTL_SH_COMPUTE_USER_DATA_0 + s->offset, &v) ||
+                        v != (uint32_t)(va & 0xFFFFFFFFu)) ib_checks_ok = 0;
+                    if (!find_set_sh_reg(ib, ib_dwords, NVMTL_SH_COMPUTE_USER_DATA_0 + s->offset + 1u, &v) ||
+                        v != (uint32_t)(va >> 32)) ib_checks_ok = 0;
+                } else {
+                    if (!find_set_sh_reg(ib, ib_dwords, NVMTL_SH_COMPUTE_USER_DATA_0 + s->offset, &v) ||
+                        v != b.scalar[s->index]) ib_checks_ok = 0;
+                }
+            }
+        } else {
+            uint32_t lo = 0, hi = 0;
+            if (!find_set_sh_reg(ib, ib_dwords, NVMTL_SH_COMPUTE_USER_DATA_0 + 0u, &lo) ||
+                !find_set_sh_reg(ib, ib_dwords, NVMTL_SH_COMPUTE_USER_DATA_0 + 1u, &hi) ||
+                lo != (uint32_t)(b.arg_table_va & 0xFFFFFFFFu) ||
+                hi != (uint32_t)(b.arg_table_va >> 32)) ib_checks_ok = 0;
+        }
+        if (c.scratch_bytes_per_wave) {
+            uint32_t lo = 0, hi = 0, tmpring = 0;
+            if (!find_set_sh_reg(ib, ib_dwords, NVMTL_SH_COMPUTE_DISPATCH_SCRATCH_BASE_LO, &lo) ||
+                !find_set_sh_reg(ib, ib_dwords, NVMTL_SH_COMPUTE_DISPATCH_SCRATCH_BASE_HI, &hi) ||
+                !find_set_sh_reg(ib, ib_dwords, NVMTL_SH_COMPUTE_TMPRING_SIZE, &tmpring) ||
+                lo != (uint32_t)(b.scratch_va >> 8) || hi != (uint32_t)(b.scratch_va >> 40) ||
+                tmpring == 0) ib_checks_ok = 0;
+        }
+    }
+
+    printf("STATUS rc=%d name=%s isa_bytes=%zu instructions=%u vgprs=%u sgprs=%u lds=%u "
+           "rsrc1=0x%08X rsrc2=0x%08X rsrc3=0x%08X user_sgpr=%u scratch=%u layout=%s "
+           "n_buffers=%u n_scalars=%u n_slots=%u arg_buffer_bytes=%u layout_ok=%d "
+           "pm4_rc=%d ib_dwords=%zu ib_checks_ok=%d diag=%s\n",
+           rc, nvmtl_air_nir_status_name(rc), c.isa_bytes, c.instructions, c.vgprs, c.sgprs, c.lds_bytes,
+           c.rsrc1, c.rsrc2, c.rsrc3, c.user_sgpr_count, c.scratch_bytes_per_wave, layout_name(c.arg_abi),
+           c.n_buffers, c.n_scalars, c.n_arg_slots, c.arg_buffer_bytes, layout_ok, (int)ist, ib_dwords,
+           ib_checks_ok, ierr[0] ? ierr : (perr[0] ? perr : "none"));
+    printf("TELEMETRY attempts=%llu hits=%llu fallbacks=%llu dlopen_ok=%llu dlopen_failures=%llu "
+           "abi_mismatches=%llu compile_failures=%llu\n",
+           (unsigned long long)t.attempts, (unsigned long long)t.hits, (unsigned long long)t.fallbacks,
+           (unsigned long long)t.dlopen_ok, (unsigned long long)t.dlopen_failures,
+           (unsigned long long)t.abi_mismatches, (unsigned long long)t.compile_failures);
+
+    nvmtl_air_nir_compiled_free(&c);
+    return (rc == 0 && layout_ok && ib_checks_ok && ib_dwords > 0) ? 0 : 1;
+}
+
+int main(int argc, char **argv)
+{
+    if (argc >= 2 && strcmp(argv[1], "--compile") == 0) {
+        if (argc != 6) {
+            fprintf(stderr, "usage: %s --compile <fixture.ll> <tgx> <tgy> <tgz>\n", argv[0]);
+            return 2;
+        }
+        return compile_main(argv[2], (uint32_t)strtoul(argv[3], NULL, 10),
+                            (uint32_t)strtoul(argv[4], NULL, 10), (uint32_t)strtoul(argv[5], NULL, 10));
+    }
+    return unit_main();
+}
