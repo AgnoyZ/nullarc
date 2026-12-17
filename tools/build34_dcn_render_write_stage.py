@@ -26,10 +26,13 @@ INPUTS = {
     # Stage 2D Phase 2A r2 (un-lowered Set-0 ABI classification + per-threadgroup Wave32 native ISA cache): the
     # opt-in classification and native commit in nvmtl_vk.c and the per-variant fields in nvmtl_vk.h. Every DCN
     # anchor below is still present exactly once and was re-verified; only nvmtl_vk.c and nvmtl_vk.h moved.
-    "NVMTLDevice.m": "4e8229e0d596e3b6db4b27d449a1d1285970e709ac61805b72ca78614ba8da48",
-    "NVMTLObjects.m": "50787d78ac836f63b22efd5fc0d743db03019fffd1963a0b6154ddb5cc7d714d",
-    "NVMTLEventSync.m": "d6297783f1c13504bc4eb971e2b80e4ae848a2cffd0467555526a7f7441a87b0",
-    "nvmtl_vk.c": "7400e57254240d0901ed6fd1a8b0052c8464e8ce96d77aa756004e3adc5fd1e2",
+    # P0 zero-copy (persistent VMID B Shared MTLBuffers + RADV/native coherence boundaries): nvmtl_vk.c,
+    # NVMTLObjects.m, NVMTLDevice.m and NVMTLEventSync.m changed; every DCN anchor below is still present
+    # exactly once and was re-verified; only these four digests moved.
+    "NVMTLDevice.m": "faf0809098f77952dafbae6d68feec4e057c147b9ab919506d49685cd4af6e39",
+    "NVMTLObjects.m": "d29873c930983766262500b03ab6ecb66d37d12d20aae05b2850cebaaaf36bb6",
+    "NVMTLEventSync.m": "ac9b71def48b153a976a2d2ca09509603d12c1dde794ccb9c589b8576e726fe6",
+    "nvmtl_vk.c": "ba412d4948e2dfe2eeeea243f36cfb761714db90b4c9533ad4f77d2b595d6eda",
     "nvmtl_vk.h": "7991c3e9e90ea7ba23c4a960e086e7af0f80a21d8cb00df4716b45d6e12bdbe3",
 }
 

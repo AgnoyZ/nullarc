@@ -899,6 +899,7 @@ void nvmtl_vk_buffer_retire(nvk_buffer *b);
     if (_b.buf && nvmtl_trace_on()) nvtrace("BUFFREE 0x%llx len %zu", (unsigned long long)nvmtl_vk_buffer_address(&_b), _b.size);
     for (uint32_t k = 0; k < _nbpk; k++) nvmtl_vk_image_destroy(&_bpk[k].img);
     free(_bpk); _bpk = NULL; _nbpk = 0;
+    if (_nativeBuf) { nvmtl_vk_native_buf_owner_released(_nativeBuf); _nativeBuf = NULL; }
     nvmtl_vk_buffer_retire(&_b); if (_shadow.buf) nvmtl_vk_buffer_retire(&_shadow);
     if (_subHeap) { NVMTLHeap *h = _subHeap; NSUInteger c = _subCharge; _subHeap = nil; _subCharge = 0;
                     if (_subPlaced && c) { _subPlaced = NO; [h nvmtlGiveRange:_heapOffset length:c]; }
@@ -906,7 +907,16 @@ void nvmtl_vk_buffer_retire(nvk_buffer *b);
     if (_hostDealloc) { void (^d)(void *, NSUInteger) = _hostDealloc; _hostDealloc = nil;
                         d(_hostPtr ?: _b.map, (NSUInteger)(_hostLen ?: _b.size)); } }
 - (MTLStorageMode)storageMode { return _storage; }
-- (void *)contents { nvmtl_buf_settle(self); return _shadow.map ? _shadow.map : (_hostPtr ? _hostPtr : _b.map); }
+- (void *)contents {
+    nvmtl_buf_settle(self);
+    if (_shadow.map) return _shadow.map;
+    if (_hostPtr) return _hostPtr;
+    if (_nativeBuf) {
+        void *h = nvmtl_vk_native_buf_host(_nativeBuf);
+        if (h) { nvmtl_vk_native_buf_touch(_nativeBuf); return h; }
+    }
+    return _b.map;
+}
 - (id<MTLHeap>)heap { return _heap ?: _subHeap; }
 - (NSUInteger)heapOffset { return _heapOffset; }
 - (NSUInteger)length { return _b.size; }
@@ -918,6 +928,7 @@ void nvmtl_vk_buffer_retire(nvk_buffer *b);
         if (n) nvmtl_managed_mark(self, r.location, r.location + n);
         return;
     }
+    if (_nativeBuf) nvmtl_vk_native_buf_touch(_nativeBuf);
     nvmtl_buffer_sync_in(self); }
 - (NSString *)label { return _label; }
 - (void)setLabel:(NSString *)l { _label = [l copy]; }
@@ -3991,7 +4002,9 @@ void nvmtl_heap_back(NVMTLHeap *h, NSUInteger size, int shared) {
     if (charge > [self maxAvailableSizeWithAlignment:0]) { nvlog("heap newBufferWithLength:%lu (charge %lu) — only %lu left of %lu", (unsigned long)len, (unsigned long)charge, (unsigned long)(_size > _used ? _size - _used : 0), (unsigned long)_size); return nil; }
     if (_backed) { id<MTLBuffer> pb = [self nvmtlPlacedBuffer:len options:opt charge:charge]; if (pb) return pb;
                    atomic_fetch_add(&gHAFallback, 1); nvmtl_heap_census("fallback"); }
+    const int prevNoNative = gNoNativeBuf; gNoNativeBuf = 1;
     gZeroSkip = 1; id<MTLBuffer> b = [_dev newBufferWithLength:len options:opt]; gZeroSkip = 0;
+    gNoNativeBuf = prevNoNative;
     if (!b) return nil;
     if (![(id)b isKindOfClass:[NVMTLBuffer class]]) {
         static int said; if (said++ < 2) nvlog("heap sub-allocation is a %s, not ours — UNCHARGED, usedSize will under-report", [NSStringFromClass([(id)b class]) UTF8String]);
@@ -4521,7 +4534,21 @@ static int nvmtl_nvconv_try(NVMTLComputeCommandEncoder *e, MTLSize grid, MTLSize
     const void *host = (const uint8_t *)cpu + off;
     const size_t size = (size_t)(nb->_b.size - off);
     const uint64_t base = nvmtl_vk_buffer_address(&nb->_b);
-    nvmtl_vk_native_rec_note_buffer(rec, (uint32_t)i, host, size, base ? base + off : 0);
+    void *nbf = nb->_nativeBuf;
+    const void *nhost = NULL;
+    uint64_t nva = 0;
+    uint32_t nh = 0;
+    if (nbf) {
+        void *h = nvmtl_vk_native_buf_host(nbf);
+        if (h) {
+            nhost = (const uint8_t *)h + off;
+            nva = nvmtl_vk_native_buf_va(nbf) + off;
+            nh = nvmtl_vk_native_buf_handle(nbf);
+        } else {
+            nbf = NULL;
+        }
+    }
+    nvmtl_vk_native_rec_note_buffer(rec, (uint32_t)i, host, size, base ? base + off : 0, nbf, nhost, nva, nh);
 }
 - (void)nvmtlNativeRecordHost:(const void *)host length:(NSUInteger)len atIndex:(NSUInteger)i vmid_a:(uint64_t)vmid_a {
     if (!nvmtl_vk_native_optin_process()) return;
@@ -4531,7 +4558,7 @@ static int nvmtl_nvconv_try(NVMTLComputeCommandEncoder *e, MTLSize grid, MTLSize
         nvmtl_vk_native_rec_note_ineligible(rec, NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING);
         return;
     }
-    nvmtl_vk_native_rec_note_buffer(rec, (uint32_t)i, host, (size_t)len, vmid_a);
+    nvmtl_vk_native_rec_note_buffer(rec, (uint32_t)i, host, (size_t)len, vmid_a, NULL, NULL, 0, 0);
 }
 static void nvmtl_stride_dropped(NSUInteger st) { static BOOL said; if (!said && st) { said = YES;
     nvlog("compute: attributeStride %lu dropped (dynamic strides not implemented) - buffer bound", (unsigned long)st); } }

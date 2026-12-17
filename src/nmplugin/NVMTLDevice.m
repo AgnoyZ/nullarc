@@ -699,6 +699,7 @@ static void nvmtl_install_hw_resource_pools(id dev)
 
 static void nvmtl_zero_new_buffer(NVMTLBuffer *b, NSUInteger len);
 static __thread int gZeroSkip;
+static __thread int gNoNativeBuf;   /* P0 zero-copy: set for Private/heap/bytesNoCopy paths that must stay staged */
 - (id<MTLBuffer>)newBufferWithLength:(NSUInteger)len options:(MTLResourceOptions)opt {
     if (nvmtl_vk_init()) return nil;
     if (nvmtl_alloc_blocked()) return nil;
@@ -718,13 +719,24 @@ static __thread int gZeroSkip;
         if (nvmtl_vk_buffer_create(len, 1, &b->_b)) { nvmtl_alloc_failed("newBufferWithLength"); return nil; }
     }
     if (!gZeroSkip) nvmtl_zero_new_buffer(b, len);
-    nvlog("newBufferWithLength:%lu storage %d -> %p%s", (unsigned long)len, (int)b->_storage, (__bridge void *)b, b->_b.map ? "" : " VRAM"); return b; }
+    /* P0 zero-copy: in an opt-in native process a plain, CPU-mapped Shared buffer up to 64 MiB gets a persistent
+     * VMID B BO whose CPU map becomes -[MTLBuffer contents]. The RADV buffer above stays as the VMID A fallback
+     * and its address remains the poison registered at native commit. Default (radv/unset) never reaches here
+     * with optin=1, so no BO is created and no behaviour changes. */
+    if (!gNoNativeBuf && b->_storage == MTLStorageModeShared && !b->_hostPtr && !b->_shadow.map
+        && !b->_heap && !b->_subHeap && b->_b.map && !b->_b.imported && nvmtl_vk_native_optin_process())
+        b->_nativeBuf = nvmtl_vk_native_buf_create(NULL, b->_b.map, len);
+    nvlog("newBufferWithLength:%lu storage %d -> %p%s%s", (unsigned long)len, (int)b->_storage, (__bridge void *)b,
+          b->_b.map ? "" : " VRAM", b->_nativeBuf ? " native-backed (VMID B zero-copy)" : ""); return b; }
 
 - (id<MTLBuffer>)newBufferWithBytes:(const void *)bytes length:(NSUInteger)len options:(MTLResourceOptions)opt {
     int priv = (((opt >> MTLResourceStorageModeShift) & 0xF) == MTLStorageModePrivate);
     MTLResourceOptions o2 = priv ? ((opt & ~(MTLResourceOptions)(0xF << MTLResourceStorageModeShift)) | MTLResourceStorageModeShared) : opt;
     gZeroSkip = bytes != NULL;
+    const int prevNoNative = gNoNativeBuf;
+    if (priv) gNoNativeBuf = 1;
     id<MTLBuffer> b = [self newBufferWithLength:len options:o2];
+    gNoNativeBuf = prevNoNative;
     gZeroSkip = 0;
     if (b && b.contents && bytes) memcpy(b.contents, bytes, len);
     if (b && priv) ((NVMTLBuffer *)b)->_storage = MTLStorageModePrivate;

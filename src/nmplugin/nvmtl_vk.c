@@ -31,6 +31,7 @@
 #include "nvmtl_rt_desc.h"
 #include "nvmtl_surf_share.h"   /* selector 23, opt-in: bind/arm only, never a pixel path */
 #include "nvmtl_accel_wait.h"   /* pure NVAccel/NMXAccel surface-wait match, offline-testable */
+#include "nvmtl_native_buf_coh.h" /* P0 zero-copy: Shared MTLBuffer VMID A/VMID B coherence state machine */
 static int g_sampler_anisotropy, g_sampler_mirror_clamp;
 static int g_scalar_layout;
 
@@ -5551,7 +5552,9 @@ void nvmtl_vk_native_rec_note_ineligible(nvmtl_drv_native_rec *rec, nvmtl_native
 }
 
 void nvmtl_vk_native_rec_note_buffer(nvmtl_drv_native_rec *rec, uint32_t binding, const void *host,
-                                     size_t size, uint64_t vmid_a)
+                                     size_t size, uint64_t vmid_a,
+                                     void *native_buf, const void *native_host, uint64_t native_va,
+                                     uint32_t native_handle)
 {
     if (!rec) return;
     if (!rec->candidate) return;
@@ -5564,13 +5567,18 @@ void nvmtl_vk_native_rec_note_buffer(nvmtl_drv_native_rec *rec, uint32_t binding
      * fail closed to RADV rather than run the earlier dispatch against the new buffer. */
     nvmtl_drv_native_buffer *b = &rec->buf[binding];
     if (b->bound && rec->n_disp > 0 &&
-        (b->host != host || b->size != size || b->vmid_a != vmid_a)) {
+        (b->host != host || b->size != size || b->vmid_a != vmid_a || b->native_buf != native_buf ||
+         b->native_va != native_va || b->native_handle != native_handle)) {
         nvmtl_vk_native_rec_note_ineligible(rec, NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING);
         return;
     }
     b->host = host;
     b->size = size;
     b->vmid_a = vmid_a;
+    b->native_buf = native_buf;
+    b->native_host = native_host;
+    b->native_va = native_va;
+    b->native_handle = native_handle;
     b->bound = 1;
 }
 
@@ -5726,6 +5734,183 @@ static int nvmtl_vk_native_ensure_open(void)
           (unsigned long long)info.va_low_last, (unsigned long long)info.va_high_first,
           (unsigned long long)info.va_high_last);
     return 1;
+}
+
+/* ---- P0 zero-copy: persistent VMID B BOs for Shared MTLBuffers ------------------------------------------------
+ *
+ * One nvmtl_native_buf exists per plain StorageModeShared MTLBuffer (<= 64 MiB) in an opt-in native process.
+ * It owns the VMID B BO and the nvmtl_buf_coh state machine. The RADV VkBuffer/VkDeviceMemory stays alive and is
+ * still the VMID A fallback (and its address is still what the native poison list registers). All state and the
+ * drain condition live under g_native_buf_lock; the BO allocation/free itself goes through the transport's own
+ * thread-safe lock outside it. */
+
+typedef struct nvmtl_native_buf {
+    nvmtl_buf_coh coh;
+    uint32_t handle;
+    uint64_t va;
+    void    *host;       /* VMID B CPU map; also what -[MTLBuffer contents] returns */
+    void    *radv_map;   /* VMID A CPU map (nvk_buffer.map) */
+    size_t   size;       /* logical MTLBuffer length */
+    int      owner_gone;
+} nvmtl_native_buf;
+
+static pthread_mutex_t g_native_buf_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  g_native_buf_cond = PTHREAD_COND_INITIALIZER;
+
+static void native_buf_free_resources(nvmtl_native_buf *nb)
+{
+    if (!nb) return;
+    nvmtl_phxn_c *tc = g_native_phxn;
+    if (tc && nb->handle) (void)nvmtl_phxn_c_bo_free(tc, nb->handle);
+    free(nb);
+}
+
+void *nvmtl_vk_native_buf_create(void *owner, void *radv_map, size_t size)
+{
+    (void)owner;
+    if (!nvmtl_vk_native_optin_process()) return NULL;
+    if (!nvmtl_native_buf_eligible(1, 1, 1, (uint64_t)size)) return NULL;
+    if (!radv_map || !size) return NULL;
+
+    nvmtl_phxn_c *tc = NULL;
+    pthread_mutex_lock(&g_native_drv_lock);
+    if (nvmtl_vk_native_ensure_open()) tc = g_native_phxn;
+    pthread_mutex_unlock(&g_native_drv_lock);
+    if (!tc) return NULL;
+
+    uint32_t h = 0;
+    uint64_t va = 0, got = 0;
+    if (!nvmtl_phxn_c_bo_alloc(tc, (uint64_t)size, 4096u, 0, 0, &h, &va, &got)) {
+        static int said; if (!said++) nvlog("native zero-copy: VMID B BO allocation refused; Shared buffers stay staged");
+        return NULL;
+    }
+    void *host = nvmtl_phxn_c_bo_cpu_map(tc, h);
+    if (!host || got < size) {
+        (void)nvmtl_phxn_c_bo_free(tc, h);
+        return NULL;
+    }
+    nvmtl_native_buf *nb = (nvmtl_native_buf *)calloc(1, sizeof *nb);
+    if (!nb) {
+        (void)nvmtl_phxn_c_bo_free(tc, h);
+        return NULL;
+    }
+    nb->handle = h;
+    nb->va = va;
+    nb->host = host;
+    nb->radv_map = radv_map;
+    nb->size = size;
+    nvmtl_coh_init(&nb->coh);
+    /* Seed B from A (the zero-filled/just-created RADV backing) so both copies start identical: the buffer enters
+     * BOTH_CLEAN and a RADV submission before any native or CPU use copies nothing. -[contents] always returns B
+     * from here on and marks it NATIVE, so a cached contents pointer's later writes are still seen. */
+    memcpy(host, radv_map, size);
+    nvmtl_coh_mark_both_clean(&nb->coh);
+
+    { static int said; if (!said++) nvlog("native zero-copy: Shared MTLBuffers get persistent VMID B BOs (<= %llu MiB); RADV fallback kept in VMID A",
+                                          (unsigned long long)(NVMTL_NATIVE_BUF_MAX_BYTES >> 20)); }
+    return nb;
+}
+
+void *nvmtl_vk_native_buf_host(void *p) { nvmtl_native_buf *nb = (nvmtl_native_buf *)p; return nb ? nb->host : NULL; }
+uint64_t nvmtl_vk_native_buf_va(void *p) { nvmtl_native_buf *nb = (nvmtl_native_buf *)p; return nb ? nb->va : 0; }
+uint32_t nvmtl_vk_native_buf_handle(void *p) { nvmtl_native_buf *nb = (nvmtl_native_buf *)p; return nb ? nb->handle : 0; }
+
+void nvmtl_vk_native_buf_touch(void *p)
+{
+    nvmtl_native_buf *nb = (nvmtl_native_buf *)p;
+    if (!nb) return;
+    pthread_mutex_lock(&g_native_buf_lock);
+    nvmtl_coh_mark_native(&nb->coh);
+    pthread_mutex_unlock(&g_native_buf_lock);
+}
+
+void nvmtl_vk_native_buf_acquire(void *p)
+{
+    nvmtl_native_buf *nb = (nvmtl_native_buf *)p;
+    if (!nb) return;
+    pthread_mutex_lock(&g_native_buf_lock);
+    while (nb->coh.in_flight_radv_refs > 0)
+        pthread_cond_wait(&g_native_buf_cond, &g_native_buf_lock);
+    const int need = nvmtl_coh_native_acquire(&nb->coh);
+    if (need) {
+        memcpy(nb->host, nb->radv_map, nb->size);
+        nvmtl_coh_native_synced(&nb->coh);
+    }
+    pthread_cond_broadcast(&g_native_buf_cond);
+    pthread_mutex_unlock(&g_native_buf_lock);
+}
+
+void nvmtl_vk_native_buf_release(void *p, int ok)
+{
+    nvmtl_native_buf *nb = (nvmtl_native_buf *)p;
+    if (!nb) return;
+    int free_it = 0;
+    pthread_mutex_lock(&g_native_buf_lock);
+    (void)nvmtl_coh_native_release(&nb->coh, ok ? 1 : 0);
+    if (nb->owner_gone && nvmtl_coh_should_free(&nb->coh)) free_it = 1;
+    pthread_cond_broadcast(&g_native_buf_cond);
+    pthread_mutex_unlock(&g_native_buf_lock);
+    if (free_it) native_buf_free_resources(nb);
+}
+
+void nvmtl_vk_native_buf_before_radv(void *p)
+{
+    nvmtl_native_buf *nb = (nvmtl_native_buf *)p;
+    if (!nb) return;
+    pthread_mutex_lock(&g_native_buf_lock);
+    while (nb->coh.in_flight_native_refs > 0)
+        pthread_cond_wait(&g_native_buf_cond, &g_native_buf_lock);
+    const int need = nvmtl_coh_radv_acquire(&nb->coh);
+    if (need == 1) {
+        memcpy(nb->radv_map, nb->host, nb->size);
+        nvmtl_coh_radv_synced(&nb->coh);
+    }
+    pthread_cond_broadcast(&g_native_buf_cond);
+    pthread_mutex_unlock(&g_native_buf_lock);
+}
+
+void nvmtl_vk_native_buf_after_radv(void *p, int ok)
+{
+    nvmtl_native_buf *nb = (nvmtl_native_buf *)p;
+    if (!nb) return;
+    int free_it = 0;
+    pthread_mutex_lock(&g_native_buf_lock);
+    const int need = nvmtl_coh_radv_release(&nb->coh, ok ? 1 : 0);
+    if (need) {
+        memcpy(nb->host, nb->radv_map, nb->size);
+        nvmtl_coh_radv_writeback_done(&nb->coh);
+    }
+    if (nb->owner_gone && nvmtl_coh_should_free(&nb->coh)) free_it = 1;
+    pthread_cond_broadcast(&g_native_buf_cond);
+    pthread_mutex_unlock(&g_native_buf_lock);
+    if (free_it) native_buf_free_resources(nb);
+}
+
+void nvmtl_vk_native_buf_abort_radv(void *p)
+{
+    nvmtl_native_buf *nb = (nvmtl_native_buf *)p;
+    if (!nb) return;
+    int free_it = 0;
+    pthread_mutex_lock(&g_native_buf_lock);
+    nvmtl_coh_radv_abort(&nb->coh);
+    if (nb->owner_gone && nvmtl_coh_should_free(&nb->coh)) free_it = 1;
+    pthread_cond_broadcast(&g_native_buf_cond);
+    pthread_mutex_unlock(&g_native_buf_lock);
+    if (free_it) native_buf_free_resources(nb);
+}
+
+void nvmtl_vk_native_buf_owner_released(void *p)
+{
+    nvmtl_native_buf *nb = (nvmtl_native_buf *)p;
+    if (!nb) return;
+    int free_it = 0;
+    pthread_mutex_lock(&g_native_buf_lock);
+    nb->owner_gone = 1;
+    const int can = nvmtl_coh_request_free(&nb->coh);
+    if (can && nvmtl_coh_should_free(&nb->coh)) free_it = 1;
+    pthread_cond_broadcast(&g_native_buf_cond);
+    pthread_mutex_unlock(&g_native_buf_lock);
+    if (free_it) native_buf_free_resources(nb);
 }
 
 static nvmtl_native_var *nvmtl_vk_native_find_var(nvk_pipeline *p, const uint32_t tg[3])
@@ -5900,12 +6085,38 @@ done:
     return rc;
 }
 
+#define NVMTL_DRV_DONE_POOL 64
 typedef struct {
     nvmtl_drv_complete_fn fn;
     void *user;
     void *signal_metal;
     uint64_t signal_value;
+    void *native_bufs[NVMTL_NATIVE_ASYNC_MAX_BINDINGS];
+    uint32_t n_native_bufs;
+    int heap;
+    int pool_idx;
 } nvmtl_drv_done_ctx;
+
+static nvmtl_drv_done_ctx g_native_done_pool[NVMTL_DRV_DONE_POOL];
+static int g_native_done_used[NVMTL_DRV_DONE_POOL];
+static uint64_t g_native_vmid_refusals_seen;
+
+static nvmtl_drv_done_ctx *nvmtl_drv_done_ctx_alloc(void)
+{
+    for (uint32_t i = 0; i < NVMTL_DRV_DONE_POOL; i++) {
+        int expected = 0;
+        if (__atomic_compare_exchange_n(&g_native_done_used[i], &expected, 1, 0, __ATOMIC_ACQ_REL,
+                                        __ATOMIC_ACQUIRE)) {
+            nvmtl_drv_done_ctx *c = &g_native_done_pool[i];
+            memset(c, 0, sizeof *c);
+            c->pool_idx = (int)i;
+            return c;
+        }
+    }
+    nvmtl_drv_done_ctx *c = (nvmtl_drv_done_ctx *)calloc(1, sizeof *c);
+    if (c) { c->heap = 1; c->pool_idx = -1; }
+    return c;
+}
 
 static void nvmtl_drv_set_metal_event(void *event, uint64_t value)
 {
@@ -5920,14 +6131,24 @@ static void nvmtl_drv_done_trampoline(void *u, uint64_t seqno, nvmtl_pm4_status 
 {
     nvmtl_drv_done_ctx *c = (nvmtl_drv_done_ctx *)u;
     if (!c) return;
+    /* Release zero-copy native references BEFORE the user callback: a completion callback that commits a RADV
+     * command buffer touching the same MTLBuffer can then drain immediately and never waits on itself. */
+    for (uint32_t i = 0; i < c->n_native_bufs; i++)
+        nvmtl_vk_native_buf_release(c->native_bufs[i], status == NVMTL_PM4_OK);
+    c->n_native_bufs = 0;
     if (status == NVMTL_PM4_OK && c->signal_metal) nvmtl_drv_set_metal_event(c->signal_metal, c->signal_value);
     /* The Metal event is retained by nvmtl_vk_native_commit for exactly this window, so the message above can never
      * reach a deallocated MTLSharedEvent. Balance that retain after the last use, before the completion callback
      * (which may itself drop the app's last reference to the command buffer). */
     if (c->signal_metal) CFRelease(c->signal_metal);
     c->signal_metal = NULL;
-    if (c->fn) c->fn(c->user, seqno, status);
-    free(c);
+    nvmtl_drv_complete_fn fn = c->fn;
+    void *user = c->user;
+    const int heap = c->heap;
+    const int idx = c->pool_idx;
+    if (heap) free(c);
+    else if (idx >= 0 && idx < NVMTL_DRV_DONE_POOL) __atomic_store_n(&g_native_done_used[idx], 0, __ATOMIC_RELEASE);
+    if (fn) fn(user, seqno, status);
 }
 
 int nvmtl_vk_native_commit(nvmtl_drv_native_rec *rec, nvmtl_drv_complete_fn on_complete, void *user)
@@ -5951,9 +6172,9 @@ int nvmtl_vk_native_commit(nvmtl_drv_native_rec *rec, nvmtl_drv_complete_fn on_c
         nvmtl_native_drv_count_fallback(NVMTL_NATIVE_FALLBACK_NOT_INITIALISED);
         return -1;
     }
-    /* Retire whatever has already finished so the pool keeps serving the ring; this is a zero-timeout query, never
-     * a wait, so a commit never blocks on the GPU. */
-    (void)nvmtl_native_async_poll(g_native_async, NULL);
+    /* No per-commit poll here: the async retirement thread already drains slots and the submit path only waits on
+     * backpressure when the 16-slot ring is full. Calling poll() from the commit thread contended on retire_lock
+     * with the retirement thread's blocking wait_seq and added a zero-timeout WAITSEQ syscall to every CB. */
 
     /* Lazily compile and register each dispatch's (pipeline, threadgroup shape) native Set-0 Wave32 ISA variant
      * into the VMID B arena. A refusal submits nothing and leaves the RADV recording untouched. */
@@ -5980,10 +6201,13 @@ int nvmtl_vk_native_commit(nvmtl_drv_native_rec *rec, nvmtl_drv_complete_fn on_c
         dvars[i] = v;
     }
 
-    /* Compact the bound Metal buffer indices the dispatches actually reference. */
+    /* Compact the bound Metal buffer indices the dispatches actually reference. A buffer with a persistent VMID B
+     * BO is bound zero-copy (is_native_backed = 1); everything else keeps the staged host <-> VMID B copies. */
     int32_t map[NVMTL_DRV_NATIVE_MAX_BUFS];
     for (uint32_t i = 0; i < NVMTL_DRV_NATIVE_MAX_BUFS; i++) map[i] = -1;
     nvmtl_native_async_buffer abufs[NVMTL_NATIVE_ASYNC_MAX_BINDINGS];
+    void *native_bufs[NVMTL_NATIVE_ASYNC_MAX_BINDINGS];
+    uint32_t n_native_bufs = 0;
     uint32_t n_used = 0;
     memset(abufs, 0, sizeof abufs);
     nvmtl_native_fallback fail_why = NVMTL_NATIVE_OK;
@@ -6001,11 +6225,31 @@ int nvmtl_vk_native_commit(nvmtl_drv_native_rec *rec, nvmtl_drv_complete_fn on_c
                 }
                 map[b] = (int32_t)n_used;
                 nvmtl_native_async_buffer *ab = &abufs[n_used++];
-                ab->host = rec->buf[b].host;
-                ab->size = rec->buf[b].size;
-                ab->vmid_a = rec->buf[b].vmid_a;
-                ab->input = 1;
-                ab->output = 1;
+                const nvmtl_drv_native_buffer *rb = &rec->buf[b];
+                ab->size = rb->size;
+                ab->vmid_a = rb->vmid_a;
+                if (rb->native_buf && rb->native_host && rb->native_va && rb->native_handle) {
+                    int seen = 0;
+                    for (uint32_t k = 0; k < n_native_bufs; k++)
+                        if (native_bufs[k] == rb->native_buf) { seen = 1; break; }
+                    if (!seen) {
+                        if (n_native_bufs >= NVMTL_NATIVE_ASYNC_MAX_BINDINGS) {
+                            fail_why = NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING;
+                            break;
+                        }
+                        native_bufs[n_native_bufs++] = rb->native_buf;
+                    }
+                    ab->host = rb->native_host;
+                    ab->is_native_backed = 1;
+                    ab->native_va = rb->native_va;
+                    ab->native_handle = rb->native_handle;
+                    ab->input = 0;
+                    ab->output = 0;
+                } else {
+                    ab->host = rb->host;
+                    ab->input = 1;
+                    ab->output = 1;
+                }
             }
         }
     }
@@ -6015,12 +6259,19 @@ int nvmtl_vk_native_commit(nvmtl_drv_native_rec *rec, nvmtl_drv_complete_fn on_c
         return -1;
     }
 
-    nvmtl_native_async_dispatch *ads = (nvmtl_native_async_dispatch *)calloc(rec->n_disp, sizeof *ads);
-    if (!ads) {
-        pthread_mutex_unlock(&g_native_drv_lock);
-        nvmtl_native_drv_count_fallback(NVMTL_NATIVE_FALLBACK_NOT_INITIALISED);
-        return -1;
+    nvmtl_native_async_dispatch ads_stack[8];
+    nvmtl_native_async_dispatch *ads = ads_stack;
+    int ads_heap = 0;
+    if (rec->n_disp > 8) {
+        ads = (nvmtl_native_async_dispatch *)calloc(rec->n_disp, sizeof *ads);
+        if (!ads) {
+            pthread_mutex_unlock(&g_native_drv_lock);
+            nvmtl_native_drv_count_fallback(NVMTL_NATIVE_FALLBACK_NOT_INITIALISED);
+            return -1;
+        }
+        ads_heap = 1;
     }
+    memset(ads, 0, (size_t)rec->n_disp * sizeof *ads);
     int built = 1;
     for (uint32_t i = 0; i < rec->n_disp && built; i++) {
         nvk_pipeline *p = (nvk_pipeline *)rec->disp[i].pipeline;
@@ -6060,7 +6311,7 @@ int nvmtl_vk_native_commit(nvmtl_drv_native_rec *rec, nvmtl_drv_complete_fn on_c
         ad->same_pipeline = rec->disp[i].same_pipeline;
     }
     if (!built) {
-        free(ads);
+        if (ads_heap) free(ads);
         pthread_mutex_unlock(&g_native_drv_lock);
         nvmtl_native_drv_count_fallback(NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING);
         return -1;
@@ -6080,7 +6331,7 @@ int nvmtl_vk_native_commit(nvmtl_drv_native_rec *rec, nvmtl_drv_complete_fn on_c
         wait_slot = nvmtl_drv_event_slot_locked(rec->wait_event, 0);
         pthread_mutex_unlock(&g_native_drv_events_lock);
         if (!wait_slot) {
-            free(ads);
+            if (ads_heap) free(ads);
             pthread_mutex_unlock(&g_native_drv_lock);
             nvmtl_native_drv_count_fallback(NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING);
             return -1;
@@ -6093,7 +6344,7 @@ int nvmtl_vk_native_commit(nvmtl_drv_native_rec *rec, nvmtl_drv_complete_fn on_c
         sig_slot = nvmtl_drv_event_slot_locked(rec->signal_event, 1);
         pthread_mutex_unlock(&g_native_drv_events_lock);
         if (!sig_slot) {
-            free(ads);
+            if (ads_heap) free(ads);
             pthread_mutex_unlock(&g_native_drv_lock);
             nvmtl_native_drv_count_fallback(NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING);
             return -1;
@@ -6102,9 +6353,9 @@ int nvmtl_vk_native_commit(nvmtl_drv_native_rec *rec, nvmtl_drv_complete_fn on_c
         desc.signal_value = rec->signal_value;
     }
 
-    nvmtl_drv_done_ctx *ctx = (nvmtl_drv_done_ctx *)calloc(1, sizeof *ctx);
+    nvmtl_drv_done_ctx *ctx = nvmtl_drv_done_ctx_alloc();
     if (!ctx) {
-        free(ads);
+        if (ads_heap) free(ads);
         pthread_mutex_unlock(&g_native_drv_lock);
         nvmtl_native_drv_count_fallback(NVMTL_NATIVE_FALLBACK_NOT_INITIALISED);
         return -1;
@@ -6117,20 +6368,29 @@ int nvmtl_vk_native_commit(nvmtl_drv_native_rec *rec, nvmtl_drv_complete_fn on_c
         ctx->signal_metal = (void *)CFRetain((CFTypeRef)rec->signal_event);
         ctx->signal_value = rec->signal_value;
     }
+    /* Zero-copy buffers: drain any RADV user, copy VMID A -> B when needed and hold one native reference per
+     * unique buffer until the retirement trampoline releases it. The runtime then copies nothing. */
+    for (uint32_t k = 0; k < n_native_bufs; k++) nvmtl_vk_native_buf_acquire(native_bufs[k]);
+    ctx->n_native_bufs = n_native_bufs;
+    for (uint32_t k = 0; k < n_native_bufs; k++) ctx->native_bufs[k] = native_bufs[k];
     desc.on_complete = nvmtl_drv_done_trampoline;
     desc.user = ctx;
 
-    nvmtl_native_async_stats before, after;
-    nvmtl_native_async_stats_get(g_native_async, &before);
     uint64_t seqno = 0;
     const nvmtl_pm4_status st = nvmtl_native_async_submit(g_native_async, &desc, &seqno);
     if (st != NVMTL_PM4_OK) {
+        nvmtl_native_async_stats after;
         nvmtl_native_async_stats_get(g_native_async, &after);
+        for (uint32_t k = 0; k < n_native_bufs; k++) nvmtl_vk_native_buf_release(native_bufs[k], 0);
+        ctx->n_native_bufs = 0;
         if (ctx->signal_metal) CFRelease(ctx->signal_metal);
-        free(ctx);
-        free(ads);
+        if (ctx->heap) free(ctx);
+        else if (ctx->pool_idx >= 0) __atomic_store_n(&g_native_done_used[ctx->pool_idx], 0, __ATOMIC_RELEASE);
+        if (ads_heap) free(ads);
         pthread_mutex_unlock(&g_native_drv_lock);
-        if (after.vmid_refusals > before.vmid_refusals)
+        const int leak = after.vmid_refusals > g_native_vmid_refusals_seen;
+        g_native_vmid_refusals_seen = after.vmid_refusals;
+        if (leak)
             nvmtl_native_drv_count_fallback(NVMTL_NATIVE_FALLBACK_VMID_LEAK);
         else if (st == NVMTL_PM4_ERR_TRANSPORT)
             nvmtl_native_drv_count_fallback(NVMTL_NATIVE_FALLBACK_NOT_INITIALISED);
@@ -6145,7 +6405,7 @@ int nvmtl_vk_native_commit(nvmtl_drv_native_rec *rec, nvmtl_drv_complete_fn on_c
     }
     for (uint32_t i = 0; i < rec->n_disp; i++)
         nvmtl_compute_backend_stats_note(&g_compute_backend_stats, NVMTL_NATIVE_OK);
-    free(ads);
+    if (ads_heap) free(ads);
     pthread_mutex_unlock(&g_native_drv_lock);
     return 0;
 }
