@@ -476,6 +476,61 @@ static void test_emit_full_dispatch_overflow_scratch(void)
     CHECK(tmpring != 0);
 }
 
+static void test_layout_binding_map_and_telemetry(void)
+{
+    synthetic_shader s;
+    fill_direct_synthetic(&s);
+    s.c.layout_valid = 1;
+    s.c.buffer_binding[0] = 4u;
+    s.c.buffer_binding[1] = 7u;
+    s.c.buffer_type_size[0] = 4u;
+    s.c.buffer_type_size[1] = 8u;
+    s.c.buffer_type_align[0] = 4u;
+    s.c.buffer_type_align[1] = 8u;
+    s.c.scalar_binding[0] = 9u;
+    s.c.scalar_bytes[0] = 4u;
+
+    nvmtl_air_nir_layout l;
+    char err[256] = {0};
+    CHECK_EQ_U32(nvmtl_air_nir_get_layout(&s.c, &l, err, sizeof err), NVMTL_AIR_NIR_OK);
+    CHECK_EQ_U32(l.arg_abi, NULLARC_AIR_NIR_LAYOUT_DIRECT);
+    CHECK_EQ_U32(l.user_sgpr_count, 5u);
+    CHECK_EQ_U32(l.n_buffers, 2u);
+    CHECK_EQ_U32(l.n_scalars, 1u);
+    CHECK_EQ_U32(l.n_arg_slots, 3u);
+    CHECK_EQ_U32(l.buffer_binding[0], 4u);
+    CHECK_EQ_U32(l.buffer_binding[1], 7u);
+    CHECK_EQ_U32(l.buffer_type_size[1], 8u);
+    CHECK_EQ_U32(l.buffer_type_align[1], 8u);
+    CHECK_EQ_U32(l.scalar_binding[0], 9u);
+    CHECK_EQ_U32(l.scalar_bytes[0], 4u);
+    CHECK_EQ_U32(l.slots[0].kind, NULLARC_AIR_NIR_SLOT_BUFFER);
+    CHECK_EQ_U32(l.slots[2].offset, 4u);
+
+    /* A compile without a parsed AIR binding map fails closed. */
+    s.c.layout_valid = 0;
+    CHECK_EQ_U32(nvmtl_air_nir_get_layout(&s.c, &l, err, sizeof err), NVMTL_AIR_NIR_ERR_LAYOUT);
+    CHECK(err[0] != 0);
+    CHECK_EQ_U32(nvmtl_air_nir_get_layout(NULL, &l, err, sizeof err), NVMTL_AIR_NIR_ERR_ARG);
+    CHECK_EQ_U32(nvmtl_air_nir_get_layout(&s.c, NULL, err, sizeof err), NVMTL_AIR_NIR_ERR_ARG);
+
+    /* Phase 5C telemetry counter: only a non-zero note increments; reset clears it. */
+    nvmtl_air_nir_telemetry_reset();
+    nvmtl_air_nir_note_dispatch(3u);
+    nvmtl_air_nir_note_dispatch(0u);
+    nvmtl_air_nir_telemetry t;
+    nvmtl_air_nir_telemetry_get(&t);
+    CHECK_EQ_U64(t.dispatches_air_nir, 3u);
+    CHECK_EQ_U64(t.attempts, 0u);
+    CHECK_EQ_U64(t.hits, 0u);
+    nvmtl_air_nir_note_dispatch(2u);
+    nvmtl_air_nir_telemetry_get(&t);
+    CHECK_EQ_U64(t.dispatches_air_nir, 5u);
+    nvmtl_air_nir_telemetry_reset();
+    nvmtl_air_nir_telemetry_get(&t);
+    CHECK_EQ_U64(t.dispatches_air_nir, 0u);
+}
+
 static int unit_main(void)
 {
     clear_env();
@@ -487,6 +542,7 @@ static int unit_main(void)
     test_overflow_arg_table_pm4();
     test_scratch_pm4();
     test_emit_full_dispatch_overflow_scratch();
+    test_layout_binding_map_and_telemetry();
     clear_env();
     if (g_failures) {
         fprintf(stderr, "test_air_nir_loader: %d/%d checks FAILED\n", g_failures, g_checks);
@@ -624,13 +680,26 @@ static int compile_main(const char *path, uint32_t tgx, uint32_t tgy, uint32_t t
         }
     }
 
+    char bindings[512];
+    size_t blen = 0;
+    bindings[0] = 0;
+    for (uint32_t i = 0; i < c.n_buffers && blen + 16 < sizeof bindings; i++)
+        blen += (size_t)snprintf(bindings + blen, sizeof bindings - blen, "%s%u", i ? "," : "",
+                                 c.buffer_binding[i]);
+    if (blen + 16 < sizeof bindings)
+        blen += (size_t)snprintf(bindings + blen, sizeof bindings - blen, ";");
+    for (uint32_t i = 0; i < c.n_scalars && blen + 16 < sizeof bindings; i++)
+        blen += (size_t)snprintf(bindings + blen, sizeof bindings - blen, "%s%u", i ? "," : "",
+                                 c.scalar_binding[i]);
+
     printf("STATUS rc=%d name=%s isa_bytes=%zu instructions=%u vgprs=%u sgprs=%u lds=%u "
            "rsrc1=0x%08X rsrc2=0x%08X rsrc3=0x%08X user_sgpr=%u scratch=%u layout=%s "
-           "n_buffers=%u n_scalars=%u n_slots=%u arg_buffer_bytes=%u layout_ok=%d "
-           "pm4_rc=%d ib_dwords=%zu ib_checks_ok=%d diag=%s\n",
+           "n_buffers=%u n_scalars=%u n_slots=%u arg_buffer_bytes=%u layout_valid=%u bindings=%s "
+           "layout_ok=%d pm4_rc=%d ib_dwords=%zu ib_checks_ok=%d diag=%s\n",
            rc, nvmtl_air_nir_status_name(rc), c.isa_bytes, c.instructions, c.vgprs, c.sgprs, c.lds_bytes,
            c.rsrc1, c.rsrc2, c.rsrc3, c.user_sgpr_count, c.scratch_bytes_per_wave, layout_name(c.arg_abi),
-           c.n_buffers, c.n_scalars, c.n_arg_slots, c.arg_buffer_bytes, layout_ok, (int)ist, ib_dwords,
+           c.n_buffers, c.n_scalars, c.n_arg_slots, c.arg_buffer_bytes, c.layout_valid, bindings,
+           layout_ok, (int)ist, ib_dwords,
            ib_checks_ok, ierr[0] ? ierr : (perr[0] ? perr : "none"));
     printf("TELEMETRY attempts=%llu hits=%llu fallbacks=%llu dlopen_ok=%llu dlopen_failures=%llu "
            "abi_mismatches=%llu compile_failures=%llu\n",

@@ -4710,11 +4710,15 @@ static void nvmtl_pipeline_native_free(nvk_pipeline *p)
     p->native_spv_len = 0;
     free(p->native_air_ll);
     p->native_air_ll = NULL;
-    if (p->native_air_compiled) {
-        nvmtl_air_nir_compiled_free((nvmtl_air_nir_compiled *)p->native_air_compiled);
-        free(p->native_air_compiled);
-        p->native_air_compiled = NULL;
+    for (uint32_t i = 0; i < p->n_native_air_var && i < NVMTL_NATIVE_MAX_AIR_VAR; i++) {
+        if (p->native_air_var[i].compiled) {
+            nvmtl_air_nir_compiled_free((nvmtl_air_nir_compiled *)p->native_air_var[i].compiled);
+            free(p->native_air_var[i].compiled);
+        }
+        memset(&p->native_air_var[i], 0, sizeof p->native_air_var[i]);
     }
+    p->n_native_air_var = 0;
+    p->native_air_compiled = NULL;
     memset(p->native_air_tg, 0, sizeof p->native_air_tg);
     p->native_air_attempted = 0;
     for (uint32_t i = 0; i < p->n_native_var && i < NVMTL_NATIVE_MAX_VAR; i++) {
@@ -5541,6 +5545,16 @@ int nvmtl_vk_native_optin_process(void)
  * existing SPIR-V/RADV path untouched (the pipeline was created from SPIR-V as before and remains eligible for
  * its existing native Set-0 path). */
 
+static nvmtl_native_air_var *nvmtl_vk_native_find_air_var(nvk_pipeline *p, const uint32_t tg[3])
+{
+    if (!p || !tg) return NULL;
+    for (uint32_t i = 0; i < p->n_native_air_var && i < NVMTL_NATIVE_MAX_AIR_VAR; i++) {
+        nvmtl_native_air_var *v = &p->native_air_var[i];
+        if (v->tg[0] == tg[0] && v->tg[1] == tg[1] && v->tg[2] == tg[2]) return v;
+    }
+    return NULL;
+}
+
 void nvmtl_vk_compute_pipeline_attach_air(nvk_pipeline *p, const char *ll)
 {
     if (!p || !ll || !ll[0]) return;
@@ -5550,6 +5564,16 @@ void nvmtl_vk_compute_pipeline_attach_air(nvk_pipeline *p, const char *ll)
     if (!copy) return;
     free(p->native_air_ll);
     p->native_air_ll = copy;
+    for (uint32_t i = 0; i < p->n_native_air_var && i < NVMTL_NATIVE_MAX_AIR_VAR; i++) {
+        if (p->native_air_var[i].compiled) {
+            nvmtl_air_nir_compiled_free((nvmtl_air_nir_compiled *)p->native_air_var[i].compiled);
+            free(p->native_air_var[i].compiled);
+        }
+        memset(&p->native_air_var[i], 0, sizeof p->native_air_var[i]);
+    }
+    p->n_native_air_var = 0;
+    p->native_air_compiled = NULL;
+    memset(p->native_air_tg, 0, sizeof p->native_air_tg);
     p->native_air_attempted = 0;
 }
 
@@ -5557,11 +5581,15 @@ static void nvmtl_vk_native_try_air(nvk_pipeline *p, const uint32_t tg[3])
 {
     if (!p || !p->native_air_ll || !tg || !tg[0] || !tg[1] || !tg[2]) return;
     if (!nvmtl_air_nir_enabled()) return;
-    if (p->native_air_attempted && p->native_air_tg[0] == tg[0] &&
-        p->native_air_tg[1] == tg[1] && p->native_air_tg[2] == tg[2]) return;
+    if (nvmtl_vk_native_find_air_var(p, tg)) return;
+    if (p->n_native_air_var >= NVMTL_NATIVE_MAX_AIR_VAR) return;
+
+    nvmtl_native_air_var *av = &p->native_air_var[p->n_native_air_var++];
+    memset(av, 0, sizeof *av);
+    memcpy(av->tg, tg, sizeof av->tg);
 
     nvmtl_air_nir_compiled *c = (nvmtl_air_nir_compiled *)calloc(1, sizeof *c);
-    if (!c) return;
+    if (!c) { av->failed = 1; return; }
     nvmtl_air_nir_opts opts;
     memset(&opts, 0, sizeof opts);
     opts.stage = 1u;
@@ -5573,28 +5601,137 @@ static void nvmtl_vk_native_try_air(nvk_pipeline *p, const uint32_t tg[3])
 
     char err[256] = {0};
     const int rc = nvmtl_air_nir_compile(p->native_air_ll, &opts, c, err, sizeof err);
-    if (p->native_air_compiled) {
-        nvmtl_air_nir_compiled_free((nvmtl_air_nir_compiled *)p->native_air_compiled);
-        free(p->native_air_compiled);
-        p->native_air_compiled = NULL;
-    }
     if (rc == NVMTL_AIR_NIR_OK) {
-        p->native_air_compiled = c;
+        av->compiled = c;
+        av->ready = 1;
         nvlog("native backend: AIR compiler hit for %p tg %ux%ux%u (%zu B ISA, RSRC %08X/%08X/%08X, "
-              "user_sgpr %u, layout %s)",
+              "user_sgpr %u, layout %s, bindings %s)",
               (void *)p, tg[0], tg[1], tg[2], c->isa_bytes, c->rsrc1, c->rsrc2, c->rsrc3,
               c->user_sgpr_count,
-              c->arg_abi == NULLARC_AIR_NIR_LAYOUT_ARG_TABLE ? "arg-table" : "direct");
+              c->arg_abi == NULLARC_AIR_NIR_LAYOUT_ARG_TABLE ? "arg-table" : "direct",
+              c->layout_valid ? "valid" : "missing");
     } else {
         nvmtl_air_nir_compiled_free(c);
         free(c);
+        av->failed = 1;
         nvlog("native backend: AIR compiler fallback for %p tg %ux%ux%u -- %s (using existing SPIR-V/RADV path)",
               (void *)p, tg[0], tg[1], tg[2], err[0] ? err : nvmtl_air_nir_status_name(rc));
     }
+    p->native_air_compiled = av->compiled;
     p->native_air_tg[0] = tg[0];
     p->native_air_tg[1] = tg[1];
     p->native_air_tg[2] = tg[2];
     p->native_air_attempted = 1;
+}
+
+/* ---- Stage 3 Phase 5C: AIR ISA execution plan ----------------------------------------------------------------
+ *
+ * Builds the runtime-facing AIR layout for one recorded dispatch and validates every binding against the AIR
+ * layout contract. Any mismatch (missing binding, wrong scalar size, wrong binding alignment, unscaled compile
+ * metadata, tg mismatch, scratch over the GFX11 limit) returns -1, and the commit path falls back to the existing
+ * Native Set-0 path (or RADV when that also refuses). */
+
+typedef struct {
+    nvmtl_native_air_var       *av;
+    nvmtl_native_async_air_layout air;
+    uint32_t                    metal_binding[NULLARC_AIR_NIR_MAX_BUFFERS];
+} nvmtl_vk_air_plan;
+
+static int nvmtl_vk_native_air_ensure_isa(nvmtl_native_air_var *av)
+{
+    if (!av || !av->compiled) return -1;
+    if (av->isa_gpu_va) return 0;
+    if (!g_native_async) return -1;
+    const nvmtl_air_nir_compiled *c = (const nvmtl_air_nir_compiled *)av->compiled;
+    if (!c->isa || c->isa_bytes == 0 || (c->isa_bytes & 3u) != 0) return -1;
+    uint64_t va = 0;
+    if (nvmtl_native_async_register_shader(g_native_async, (const uint32_t *)(const void *)c->isa,
+                                            (uint32_t)(c->isa_bytes / 4u), &va) != 0 || !va)
+        return -1;
+    if (va & (NVMTL_PM4_ISA_ALIGN - 1u)) return -1;
+    av->isa_gpu_va = va;
+    return 0;
+}
+
+static int nvmtl_vk_native_air_plan_build(nvk_pipeline *p, const nvmtl_drv_native_dispatch *dd,
+                                          const nvmtl_drv_native_rec *rec, nvmtl_vk_air_plan *plan)
+{
+    if (!p || !dd || !rec || !plan) return -1;
+    memset(plan, 0, sizeof *plan);
+    if (p->native_textures || p->native_other_bindings) return -1;
+    nvmtl_native_air_var *av = nvmtl_vk_native_find_air_var(p, dd->tg);
+    if (!av || !av->ready || !av->compiled) return -1;
+    const nvmtl_air_nir_compiled *c = (const nvmtl_air_nir_compiled *)av->compiled;
+    if (c->wave_size != 32u) return -1;
+    for (int k = 0; k < 3; k++) {
+        if (!c->tg[k] || c->tg[k] != dd->tg[k] || !dd->grid[k]) return -1;
+    }
+
+    nvmtl_air_nir_layout lay;
+    char err[256] = {0};
+    if (nvmtl_air_nir_get_layout(c, &lay, err, sizeof err) != NVMTL_AIR_NIR_OK) return -1;
+    if (lay.n_buffers > NULLARC_AIR_NIR_MAX_BUFFERS || lay.n_scalars > NULLARC_AIR_NIR_MAX_SCALARS ||
+        lay.n_arg_slots > NULLARC_AIR_NIR_MAX_SLOTS)
+        return -1;
+
+    plan->air.arg_abi = lay.arg_abi;
+    plan->air.user_sgpr_count = lay.user_sgpr_count;
+    plan->air.arg_buffer_bytes = lay.arg_buffer_bytes;
+    plan->air.n_buffers = lay.n_buffers;
+    plan->air.n_scalars = lay.n_scalars;
+    plan->air.n_arg_slots = lay.n_arg_slots;
+    memcpy(plan->air.slots, lay.slots, sizeof plan->air.slots);
+
+    for (uint32_t k = 0; k < lay.n_buffers; k++) {
+        const uint32_t mb = lay.buffer_binding[k];
+        if (mb >= NVMTL_DRV_NATIVE_MAX_BUFS) return -1;
+        const nvmtl_drv_native_buffer *rb = &rec->buf[mb];
+        if (!rb->bound || !rb->host || !rb->size) return -1;
+        if (lay.buffer_type_size[k] && rb->size < (size_t)lay.buffer_type_size[k]) return -1;
+        const uint32_t al = lay.buffer_type_align[k];
+        if (al > 1u && (al & (al - 1u)) == 0u) {
+            if (rb->native_buf && rb->native_va) {
+                if ((rb->native_va & (uint64_t)(al - 1u)) != 0u) return -1;
+            } else if (((uintptr_t)rb->host & (uintptr_t)(al - 1u)) != 0u) {
+                return -1;
+            }
+        }
+        plan->metal_binding[k] = mb;
+    }
+    for (uint32_t k = 0; k < lay.n_scalars; k++) {
+        const uint32_t mb = lay.scalar_binding[k];
+        if (mb >= NVMTL_DRV_NATIVE_MAX_BUFS) return -1;
+        const nvmtl_drv_native_buffer *rb = &rec->buf[mb];
+        if (!rb->bound || !rb->host || rb->native_buf) return -1;
+        if (lay.scalar_bytes[k] != 4u || rb->size != 4u) return -1;
+        uint32_t word = 0;
+        memcpy(&word, rb->host, sizeof word);
+        plan->air.scalar[k] = word;
+    }
+
+    if (c->scratch_bytes_per_wave) {
+        const uint32_t bps = c->scratch_bytes_per_wave;
+        if ((bps % NVMTL_GFX11_SCRATCH_GRANULE) != 0u) return -1;
+        const uint64_t groups = (uint64_t)dd->grid[0] * dd->grid[1] * dd->grid[2];
+        const uint64_t threads = (uint64_t)dd->tg[0] * dd->tg[1] * dd->tg[2];
+        const uint64_t waves_per = (threads + 31u) / 32u;
+        if (!groups || !waves_per) return -1;
+        if (groups > (uint64_t)NVMTL_GFX11_SCRATCH_MAX_WAVES / waves_per) return -1;
+        const uint64_t waves = groups * waves_per;
+        if (!waves || waves > (uint64_t)NVMTL_GFX11_SCRATCH_MAX_WAVES) return -1;
+        const uint64_t stride = (uint64_t)(bps | NVMTL_GFX11_SCRATCH_GRANULE);
+        if (waves > UINT64_MAX / stride) return -1;
+        const uint64_t sz = waves * stride;
+        uint32_t tmpring = 0;
+        if (nvmtl_pm4_gfx11_tmpring(bps, sz, &tmpring, NULL) != NVMTL_PM4_OK) return -1;
+        plan->air.scratch_bytes_per_wave = bps;
+        plan->air.scratch_size = sz;
+    } else if (c->scratch_bytes_per_wave == 0u) {
+        plan->air.scratch_bytes_per_wave = 0;
+        plan->air.scratch_size = 0;
+    }
+    plan->av = av;
+    return 0;
 }
 
 static void nvmtl_native_drv_count_fallback(nvmtl_native_fallback why)
@@ -6254,33 +6391,11 @@ int nvmtl_vk_native_commit(nvmtl_drv_native_rec *rec, nvmtl_drv_complete_fn on_c
      * backpressure when the 16-slot ring is full. Calling poll() from the commit thread contended on retire_lock
      * with the retirement thread's blocking wait_seq and added a zero-timeout WAITSEQ syscall to every CB. */
 
-    /* Lazily compile and register each dispatch's (pipeline, threadgroup shape) native Set-0 Wave32 ISA variant
-     * into the VMID B arena. A refusal submits nothing and leaves the RADV recording untouched. */
-    nvmtl_native_var *dvars[NVMTL_DRV_NATIVE_MAX_DISPS];
-    memset(dvars, 0, sizeof dvars);
-    for (uint32_t i = 0; i < rec->n_disp; i++) {
-        nvk_pipeline *p = (nvk_pipeline *)rec->disp[i].pipeline;
-        if (!p || !p->native_eligible || !p->native_spv || !p->native_spv_len) {
-            pthread_mutex_unlock(&g_native_drv_lock);
-            nvmtl_native_drv_count_fallback(NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING);
-            return -1;
-        }
-        if (nvmtl_vk_native_compile_var(p, rec->disp[i].tg) != 0) {
-            pthread_mutex_unlock(&g_native_drv_lock);
-            nvmtl_native_drv_count_fallback(NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING);
-            return -1;
-        }
-        nvmtl_native_var *v = nvmtl_vk_native_find_var(p, rec->disp[i].tg);
-        if (!v || !v->ready || !v->isa || !v->isa_dwords || !v->isa_gpu_va) {
-            pthread_mutex_unlock(&g_native_drv_lock);
-            nvmtl_native_drv_count_fallback(NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING);
-            return -1;
-        }
-        dvars[i] = v;
-    }
-
-    /* Compact the bound Metal buffer indices the dispatches actually reference. A buffer with a persistent VMID B
-     * BO is bound zero-copy (is_native_backed = 1); everything else keeps the staged host <-> VMID B copies. */
+    /* Stage 3 Phase 5C: strict opt-in AIR ISA execution. Only when the AIR compiler is selected and the Wave32
+     * interlock is explicitly set; any layout/binding/scratch mismatch abandons the AIR plan and falls through to
+     * the existing Native Set-0 path (or RADV if that also refuses). */
+    int use_air = 0;
+    nvmtl_vk_air_plan *air_plans = NULL;
     int32_t map[NVMTL_DRV_NATIVE_MAX_BUFS];
     for (uint32_t i = 0; i < NVMTL_DRV_NATIVE_MAX_BUFS; i++) map[i] = -1;
     nvmtl_native_async_buffer abufs[NVMTL_NATIVE_ASYNC_MAX_BINDINGS];
@@ -6288,53 +6403,145 @@ int nvmtl_vk_native_commit(nvmtl_drv_native_rec *rec, nvmtl_drv_complete_fn on_c
     uint32_t n_native_bufs = 0;
     uint32_t n_used = 0;
     memset(abufs, 0, sizeof abufs);
-    nvmtl_native_fallback fail_why = NVMTL_NATIVE_OK;
-    for (uint32_t i = 0; i < rec->n_disp && fail_why == NVMTL_NATIVE_OK; i++) {
-        nvk_pipeline *p = (nvk_pipeline *)rec->disp[i].pipeline;
-        for (uint32_t b = 0; b < p->native_set0_bindings; b++) {
-            if (b >= NVMTL_DRV_NATIVE_MAX_BUFS || !rec->buf[b].bound || !rec->buf[b].host) {
-                fail_why = NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING;
-                break;
-            }
-            if (map[b] < 0) {
-                if (n_used >= NVMTL_NATIVE_ASYNC_MAX_BINDINGS) {
-                    fail_why = NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING;
-                    break;
-                }
-                map[b] = (int32_t)n_used;
-                nvmtl_native_async_buffer *ab = &abufs[n_used++];
-                const nvmtl_drv_native_buffer *rb = &rec->buf[b];
-                ab->size = rb->size;
-                ab->vmid_a = rb->vmid_a;
-                if (rb->native_buf && rb->native_host && rb->native_va && rb->native_handle) {
-                    int seen = 0;
-                    for (uint32_t k = 0; k < n_native_bufs; k++)
-                        if (native_bufs[k] == rb->native_buf) { seen = 1; break; }
-                    if (!seen) {
-                        if (n_native_bufs >= NVMTL_NATIVE_ASYNC_MAX_BINDINGS) {
-                            fail_why = NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING;
-                            break;
-                        }
-                        native_bufs[n_native_bufs++] = rb->native_buf;
+
+    if (nvmtl_air_nir_enabled() && nvmtl_wave_parse(getenv("NVMTL_COMPUTE_WAVE_SIZE")) == 32) {
+        air_plans = (nvmtl_vk_air_plan *)calloc(rec->n_disp, sizeof *air_plans);
+        if (air_plans) {
+            int ok = 1;
+            for (uint32_t i = 0; i < rec->n_disp && ok; i++) {
+                nvk_pipeline *p = (nvk_pipeline *)rec->disp[i].pipeline;
+                if (!p || !p->native_eligible) { ok = 0; break; }
+                if (nvmtl_vk_native_air_plan_build(p, &rec->disp[i], rec, &air_plans[i]) != 0) { ok = 0; break; }
+                if (nvmtl_vk_native_air_ensure_isa(air_plans[i].av) != 0) { ok = 0; break; }
+                for (uint32_t k = 0; k < air_plans[i].air.n_buffers; k++) {
+                    const uint32_t mb = air_plans[i].metal_binding[k];
+                    if (mb >= NVMTL_DRV_NATIVE_MAX_BUFS || !rec->buf[mb].bound || !rec->buf[mb].host) {
+                        ok = 0;
+                        break;
                     }
-                    ab->host = rb->native_host;
-                    ab->is_native_backed = 1;
-                    ab->native_va = rb->native_va;
-                    ab->native_handle = rb->native_handle;
-                    ab->input = 0;
-                    ab->output = 0;
-                } else {
-                    ab->host = rb->host;
-                    ab->input = 1;
-                    ab->output = 1;
+                    if (map[mb] < 0) {
+                        if (n_used >= NVMTL_NATIVE_ASYNC_MAX_BINDINGS) { ok = 0; break; }
+                        const nvmtl_drv_native_buffer *rb = &rec->buf[mb];
+                        map[mb] = (int32_t)n_used;
+                        nvmtl_native_async_buffer *ab = &abufs[n_used++];
+                        ab->size = rb->size;
+                        ab->vmid_a = rb->vmid_a;
+                        if (rb->native_buf && rb->native_host && rb->native_va && rb->native_handle) {
+                            int seen = 0;
+                            for (uint32_t q = 0; q < n_native_bufs; q++)
+                                if (native_bufs[q] == rb->native_buf) { seen = 1; break; }
+                            if (!seen) {
+                                if (n_native_bufs >= NVMTL_NATIVE_ASYNC_MAX_BINDINGS) { ok = 0; break; }
+                                native_bufs[n_native_bufs++] = rb->native_buf;
+                            }
+                            ab->host = rb->native_host;
+                            ab->is_native_backed = 1;
+                            ab->native_va = rb->native_va;
+                            ab->native_handle = rb->native_handle;
+                            ab->input = 0;
+                            ab->output = 0;
+                        } else {
+                            ab->host = rb->host;
+                            ab->input = 1;
+                            ab->output = 1;
+                        }
+                    }
+                    air_plans[i].air.buffer_index[k] = (uint32_t)map[mb];
                 }
+            }
+            if (ok) {
+                use_air = 1;
+            } else {
+                free(air_plans);
+                air_plans = NULL;
+                for (uint32_t i = 0; i < NVMTL_DRV_NATIVE_MAX_BUFS; i++) map[i] = -1;
+                n_native_bufs = 0;
+                n_used = 0;
+                memset(abufs, 0, sizeof abufs);
             }
         }
     }
-    if (fail_why != NVMTL_NATIVE_OK) {
-        pthread_mutex_unlock(&g_native_drv_lock);
-        nvmtl_native_drv_count_fallback(fail_why);
-        return -1;
+
+    nvmtl_native_var *dvars[NVMTL_DRV_NATIVE_MAX_DISPS];
+    memset(dvars, 0, sizeof dvars);
+    if (!use_air) {
+        /* Lazily compile and register each dispatch's (pipeline, threadgroup shape) native Set-0 Wave32 ISA
+         * variant into the VMID B arena. A refusal submits nothing and leaves the RADV recording untouched. */
+        for (uint32_t i = 0; i < rec->n_disp; i++) {
+            nvk_pipeline *p = (nvk_pipeline *)rec->disp[i].pipeline;
+            if (!p || !p->native_eligible || !p->native_spv || !p->native_spv_len) {
+                pthread_mutex_unlock(&g_native_drv_lock);
+                nvmtl_native_drv_count_fallback(NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING);
+                return -1;
+            }
+            if (nvmtl_vk_native_compile_var(p, rec->disp[i].tg) != 0) {
+                pthread_mutex_unlock(&g_native_drv_lock);
+                nvmtl_native_drv_count_fallback(NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING);
+                return -1;
+            }
+            nvmtl_native_var *v = nvmtl_vk_native_find_var(p, rec->disp[i].tg);
+            if (!v || !v->ready || !v->isa || !v->isa_dwords || !v->isa_gpu_va) {
+                pthread_mutex_unlock(&g_native_drv_lock);
+                nvmtl_native_drv_count_fallback(NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING);
+                return -1;
+            }
+            dvars[i] = v;
+        }
+
+        /* Compact the bound Metal buffer indices the dispatches actually reference. A buffer with a persistent
+         * VMID B BO is bound zero-copy (is_native_backed = 1); everything else keeps the staged host <-> VMID B
+         * copies. */
+        nvmtl_native_fallback fail_why = NVMTL_NATIVE_OK;
+        for (uint32_t i = 0; i < rec->n_disp && fail_why == NVMTL_NATIVE_OK; i++) {
+            nvk_pipeline *p = (nvk_pipeline *)rec->disp[i].pipeline;
+            for (uint32_t b = 0; b < p->native_set0_bindings; b++) {
+                if (b >= NVMTL_DRV_NATIVE_MAX_BUFS || !rec->buf[b].bound || !rec->buf[b].host) {
+                    fail_why = NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING;
+                    break;
+                }
+                if (map[b] < 0) {
+                    if (n_used >= NVMTL_NATIVE_ASYNC_MAX_BINDINGS) {
+                        fail_why = NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING;
+                        break;
+                    }
+                    map[b] = (int32_t)n_used;
+                    nvmtl_native_async_buffer *ab = &abufs[n_used++];
+                    const nvmtl_drv_native_buffer *rb = &rec->buf[b];
+                    ab->size = rb->size;
+                    ab->vmid_a = rb->vmid_a;
+                    if (rb->native_buf && rb->native_host && rb->native_va && rb->native_handle) {
+                        int seen = 0;
+                        for (uint32_t q = 0; q < n_native_bufs; q++)
+                            if (native_bufs[q] == rb->native_buf) { seen = 1; break; }
+                        if (!seen) {
+                            if (n_native_bufs >= NVMTL_NATIVE_ASYNC_MAX_BINDINGS) {
+                                fail_why = NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING;
+                                break;
+                            }
+                            native_bufs[n_native_bufs++] = rb->native_buf;
+                        }
+                        ab->host = rb->native_host;
+                        ab->is_native_backed = 1;
+                        ab->native_va = rb->native_va;
+                        ab->native_handle = rb->native_handle;
+                        ab->input = 0;
+                        ab->output = 0;
+                    } else {
+                        ab->host = rb->host;
+                        ab->input = 1;
+                        ab->output = 1;
+                    }
+                }
+            }
+        }
+        if (fail_why != NVMTL_NATIVE_OK) {
+            pthread_mutex_unlock(&g_native_drv_lock);
+            nvmtl_native_drv_count_fallback(fail_why);
+            return -1;
+        }
+    } else {
+        static int said_air;
+        if (!said_air++) nvlog("native backend: AIR ISA commit path active (NVMTL_COMPUTE_WAVE_SIZE=32)");
     }
 
     nvmtl_native_async_dispatch ads_stack[8];
@@ -6343,6 +6550,7 @@ int nvmtl_vk_native_commit(nvmtl_drv_native_rec *rec, nvmtl_drv_complete_fn on_c
     if (rec->n_disp > 8) {
         ads = (nvmtl_native_async_dispatch *)calloc(rec->n_disp, sizeof *ads);
         if (!ads) {
+            free(air_plans);
             pthread_mutex_unlock(&g_native_drv_lock);
             nvmtl_native_drv_count_fallback(NVMTL_NATIVE_FALLBACK_NOT_INITIALISED);
             return -1;
@@ -6351,45 +6559,74 @@ int nvmtl_vk_native_commit(nvmtl_drv_native_rec *rec, nvmtl_drv_complete_fn on_c
     }
     memset(ads, 0, (size_t)rec->n_disp * sizeof *ads);
     int built = 1;
-    for (uint32_t i = 0; i < rec->n_disp && built; i++) {
-        nvk_pipeline *p = (nvk_pipeline *)rec->disp[i].pipeline;
-        nvmtl_native_async_dispatch *ad = &ads[i];
-        nvmtl_native_var *v = dvars[i];
-        if (!v || !v->ready) { built = 0; break; }
-        ad->d.isa = v->isa;
-        ad->d.isa_dwords = v->isa_dwords;
-        ad->d.isa_gpu_va = v->isa_gpu_va;
-        ad->d.rsrc1 = v->rsrc1; ad->d.rsrc2 = v->rsrc2; ad->d.rsrc3 = v->rsrc3;
-        ad->d.resource_limits = 0;
-        ad->d.wave_size = 32;
-        for (int k = 0; k < 3; k++) {
-            ad->d.grid[k] = rec->disp[i].grid[k];
-            ad->d.tg_size[k] = rec->disp[i].tg[k];
+    if (use_air) {
+        for (uint32_t i = 0; i < rec->n_disp && built; i++) {
+            nvmtl_vk_air_plan *pl = &air_plans[i];
+            const nvmtl_air_nir_compiled *c = (const nvmtl_air_nir_compiled *)pl->av->compiled;
+            nvmtl_native_async_dispatch *ad = &ads[i];
+            if (!c || !c->isa || !c->isa_bytes || (c->isa_bytes & 3u) || !pl->av->isa_gpu_va) {
+                built = 0;
+                break;
+            }
+            ad->d.isa = (const uint32_t *)(const void *)c->isa;
+            ad->d.isa_dwords = (uint32_t)(c->isa_bytes / 4u);
+            ad->d.isa_gpu_va = pl->av->isa_gpu_va;
+            ad->d.rsrc1 = c->rsrc1;
+            ad->d.rsrc2 = c->rsrc2;
+            ad->d.rsrc3 = c->rsrc3;
+            ad->d.resource_limits = 0;
+            ad->d.wave_size = 32;
+            for (int k = 0; k < 3; k++) {
+                ad->d.grid[k] = rec->disp[i].grid[k];
+                ad->d.tg_size[k] = rec->disp[i].tg[k];
+            }
+            ad->air = 1;
+            ad->air_layout = pl->air;
+            ad->need_barrier = rec->disp[i].need_barrier;
+            ad->same_pipeline = rec->disp[i].same_pipeline;
         }
-        ad->set0_ptr_sgprs = v->set0_ptr_sgprs;
-        ad->n_set0_bindings = p->native_set0_bindings;
-        for (uint32_t b = 0; b < p->native_set0_bindings && b < NVMTL_PM4_SET0_MAX_BINDINGS; b++) {
-            ad->set0_buffer_index[b] = (uint32_t)map[b];
-            ad->set0_stride_bytes[b] = 4u;
+    } else {
+        for (uint32_t i = 0; i < rec->n_disp && built; i++) {
+            nvk_pipeline *p = (nvk_pipeline *)rec->disp[i].pipeline;
+            nvmtl_native_async_dispatch *ad = &ads[i];
+            nvmtl_native_var *v = dvars[i];
+            if (!v || !v->ready) { built = 0; break; }
+            ad->d.isa = v->isa;
+            ad->d.isa_dwords = v->isa_dwords;
+            ad->d.isa_gpu_va = v->isa_gpu_va;
+            ad->d.rsrc1 = v->rsrc1; ad->d.rsrc2 = v->rsrc2; ad->d.rsrc3 = v->rsrc3;
+            ad->d.resource_limits = 0;
+            ad->d.wave_size = 32;
+            for (int k = 0; k < 3; k++) {
+                ad->d.grid[k] = rec->disp[i].grid[k];
+                ad->d.tg_size[k] = rec->disp[i].tg[k];
+            }
+            ad->set0_ptr_sgprs = v->set0_ptr_sgprs;
+            ad->n_set0_bindings = p->native_set0_bindings;
+            for (uint32_t b = 0; b < p->native_set0_bindings && b < NVMTL_PM4_SET0_MAX_BINDINGS; b++) {
+                ad->set0_buffer_index[b] = (uint32_t)map[b];
+                ad->set0_stride_bytes[b] = 4u;
+            }
+            uint32_t block[12];
+            for (int k = 0; k < 3; k++) block[k] = rec->disp[i].grid[k] * rec->disp[i].tg[k];
+            block[3] = block[4] = block[5] = 0;
+            block[6] = block[7] = block[8] = 0;
+            block[9] = rec->disp[i].grid[0]; block[10] = rec->disp[i].grid[1]; block[11] = rec->disp[i].grid[2];
+            uint32_t nsc = 0;
+            for (uint32_t m = 0; m < 32u; m++) {
+                if (!((p->native_pc_mask >> m) & 1u)) continue;
+                if (m >= 12u || nsc >= NVMTL_PM4_MAX_USER_DATA) { built = 0; break; }
+                ad->scalars[nsc++] = block[m];
+            }
+            if (nsc != p->native_pc_count) built = 0;
+            ad->n_scalars = nsc;
+            ad->need_barrier = rec->disp[i].need_barrier;
+            ad->same_pipeline = rec->disp[i].same_pipeline;
         }
-        uint32_t block[12];
-        for (int k = 0; k < 3; k++) block[k] = rec->disp[i].grid[k] * rec->disp[i].tg[k];
-        block[3] = block[4] = block[5] = 0;
-        block[6] = block[7] = block[8] = 0;
-        block[9] = rec->disp[i].grid[0]; block[10] = rec->disp[i].grid[1]; block[11] = rec->disp[i].grid[2];
-        uint32_t nsc = 0;
-        for (uint32_t m = 0; m < 32u; m++) {
-            if (!((p->native_pc_mask >> m) & 1u)) continue;
-            if (m >= 12u || nsc >= NVMTL_PM4_MAX_USER_DATA) { built = 0; break; }
-            ad->scalars[nsc++] = block[m];
-        }
-        if (nsc != p->native_pc_count) built = 0;
-        ad->n_scalars = nsc;
-        ad->need_barrier = rec->disp[i].need_barrier;
-        ad->same_pipeline = rec->disp[i].same_pipeline;
     }
     if (!built) {
         if (ads_heap) free(ads);
+        free(air_plans);
         pthread_mutex_unlock(&g_native_drv_lock);
         nvmtl_native_drv_count_fallback(NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING);
         return -1;
@@ -6410,6 +6647,7 @@ int nvmtl_vk_native_commit(nvmtl_drv_native_rec *rec, nvmtl_drv_complete_fn on_c
         pthread_mutex_unlock(&g_native_drv_events_lock);
         if (!wait_slot) {
             if (ads_heap) free(ads);
+            free(air_plans);
             pthread_mutex_unlock(&g_native_drv_lock);
             nvmtl_native_drv_count_fallback(NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING);
             return -1;
@@ -6423,6 +6661,7 @@ int nvmtl_vk_native_commit(nvmtl_drv_native_rec *rec, nvmtl_drv_complete_fn on_c
         pthread_mutex_unlock(&g_native_drv_events_lock);
         if (!sig_slot) {
             if (ads_heap) free(ads);
+            free(air_plans);
             pthread_mutex_unlock(&g_native_drv_lock);
             nvmtl_native_drv_count_fallback(NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING);
             return -1;
@@ -6434,6 +6673,7 @@ int nvmtl_vk_native_commit(nvmtl_drv_native_rec *rec, nvmtl_drv_complete_fn on_c
     nvmtl_drv_done_ctx *ctx = nvmtl_drv_done_ctx_alloc();
     if (!ctx) {
         if (ads_heap) free(ads);
+        free(air_plans);
         pthread_mutex_unlock(&g_native_drv_lock);
         nvmtl_native_drv_count_fallback(NVMTL_NATIVE_FALLBACK_NOT_INITIALISED);
         return -1;
@@ -6465,6 +6705,7 @@ int nvmtl_vk_native_commit(nvmtl_drv_native_rec *rec, nvmtl_drv_complete_fn on_c
         if (ctx->heap) free(ctx);
         else if (ctx->pool_idx >= 0) __atomic_store_n(&g_native_done_used[ctx->pool_idx], 0, __ATOMIC_RELEASE);
         if (ads_heap) free(ads);
+        free(air_plans);
         pthread_mutex_unlock(&g_native_drv_lock);
         const int leak = after.vmid_refusals > g_native_vmid_refusals_seen;
         g_native_vmid_refusals_seen = after.vmid_refusals;
@@ -6481,13 +6722,14 @@ int nvmtl_vk_native_commit(nvmtl_drv_native_rec *rec, nvmtl_drv_complete_fn on_c
         if (rec->signal_value > sig_slot->promised) sig_slot->promised = rec->signal_value;
         pthread_mutex_unlock(&g_native_drv_events_lock);
     }
+    if (use_air) nvmtl_air_nir_note_dispatch(rec->n_disp);
     for (uint32_t i = 0; i < rec->n_disp; i++)
         nvmtl_compute_backend_stats_note(&g_compute_backend_stats, NVMTL_NATIVE_OK);
     if (ads_heap) free(ads);
+    free(air_plans);
     pthread_mutex_unlock(&g_native_drv_lock);
     return 0;
 }
-
 void nvmtl_vk_cmd_dispatch(nvk_cmdbuf *c, nvk_pipeline *p, uint32_t gx, uint32_t gy, uint32_t gz)
 {
     pvkCmdBindPipeline(c->cb, VK_PIPELINE_BIND_POINT_COMPUTE, (VkPipeline)p->pipe);

@@ -90,7 +90,27 @@ typedef struct {
     uint64_t dlopen_failures;
     uint64_t abi_mismatches;
     uint64_t compile_failures;
+    uint64_t dispatches_air_nir;   /* Stage 3 Phase 5C: dispatches executed on the AIR -> NIR -> ACO ISA */
 } nvmtl_air_nir_telemetry;
+
+/* The driver's view of a compiled shader's dispatch layout plus the Metal binding contract parsed from the AIR
+ * metadata. The layout fields mirror the ABI result; the binding arrays map AIR slot indices to Metal binding
+ * indices and record the AIR type sizes/alignments so the runtime can fail closed on a mismatch. */
+typedef struct {
+    uint32_t arg_abi;
+    uint32_t user_sgpr_count;
+    uint32_t arg_buffer_bytes;
+    uint32_t n_buffers;
+    uint32_t n_scalars;
+    uint32_t n_arg_slots;
+    uint32_t scratch_bytes_per_wave;
+    nullarc_air_nir_arg_slot slots[NULLARC_AIR_NIR_MAX_SLOTS];
+    uint32_t buffer_binding[NULLARC_AIR_NIR_MAX_BUFFERS];
+    uint32_t buffer_type_size[NULLARC_AIR_NIR_MAX_BUFFERS];
+    uint32_t buffer_type_align[NULLARC_AIR_NIR_MAX_BUFFERS];
+    uint32_t scalar_binding[NULLARC_AIR_NIR_MAX_SCALARS];
+    uint32_t scalar_bytes[NULLARC_AIR_NIR_MAX_SCALARS];
+} nvmtl_air_nir_layout;
 
 /* A compiled AIR shader. Owned by the caller; release the ISA copy with nvmtl_air_nir_compiled_free(). */
 typedef struct {
@@ -113,6 +133,14 @@ typedef struct {
     uint32_t n_scalars;
     uint32_t n_arg_slots;
     nullarc_air_nir_arg_slot arg_slots[NULLARC_AIR_NIR_MAX_SLOTS];
+    /* Driver-side Metal binding map derived from the AIR !air.kernel metadata; layout_valid == 1 only when the
+     * metadata was parsed and agreed with the compiled slot list. A zero layout_valid makes the driver fall back. */
+    uint32_t layout_valid;
+    uint32_t buffer_binding[NULLARC_AIR_NIR_MAX_BUFFERS];
+    uint32_t buffer_type_size[NULLARC_AIR_NIR_MAX_BUFFERS];
+    uint32_t buffer_type_align[NULLARC_AIR_NIR_MAX_BUFFERS];
+    uint32_t scalar_binding[NULLARC_AIR_NIR_MAX_SCALARS];
+    uint32_t scalar_bytes[NULLARC_AIR_NIR_MAX_SCALARS];
     uint32_t tg[3];
     char diagnostic[NULLARC_AIR_NIR_DIAG_MAX];
 } nvmtl_air_nir_compiled;
@@ -162,6 +190,15 @@ int nvmtl_air_nir_compile(const char *ll, const nvmtl_air_nir_opts *opts, nvmtl_
                           char *err, size_t err_len);
 
 void nvmtl_air_nir_compiled_free(nvmtl_air_nir_compiled *c);
+
+/* Extract the validated dispatch layout and AIR binding map from a compiled shader. Fails closed
+ * (NVMTL_AIR_NIR_ERR_LAYOUT / _ARG) when the compiled layout or the parsed AIR metadata is incomplete or
+ * inconsistent. The returned structure contains only values (no owned pointers). */
+int nvmtl_air_nir_get_layout(const nvmtl_air_nir_compiled *c, nvmtl_air_nir_layout *out,
+                             char *err, size_t err_len);
+
+/* Stage 3 Phase 5C telemetry: add `count` dispatches actually submitted on the AIR -> NIR -> ACO ISA. */
+void nvmtl_air_nir_note_dispatch(uint32_t count);
 
 /* Build COMPUTE_USER_DATA words for a compiled shader. Direct mode writes the <=16-word buffer/scalar layout;
  * overflow mode writes USER_DATA[0:1] = arg_table_va and requires user_sgpr_count == 2. Returns 0 or a negative
