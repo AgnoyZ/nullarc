@@ -11,6 +11,7 @@
  */
 #include "nvmtl_air_nir_loader.h"
 
+#include <ctype.h>
 #include <dlfcn.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -72,6 +73,8 @@ static void set_compile_diag(nvmtl_air_nir_compiled *out, const char *msg)
     out->diagnostic[n] = 0;
 }
 
+static int air_parse_bindings(const char *ll, nvmtl_air_nir_compiled *out);
+
 const char *nvmtl_air_nir_status_name(int status)
 {
     switch (status) {
@@ -125,6 +128,15 @@ void nvmtl_air_nir_telemetry_get(nvmtl_air_nir_telemetry *out)
         return;
     pthread_mutex_lock(&g_loader.lock);
     *out = g_loader.tel;
+    pthread_mutex_unlock(&g_loader.lock);
+}
+
+void nvmtl_air_nir_note_dispatch(uint32_t count)
+{
+    if (!count)
+        return;
+    pthread_mutex_lock(&g_loader.lock);
+    g_loader.tel.dispatches_air_nir += count;
     pthread_mutex_unlock(&g_loader.lock);
 }
 
@@ -354,6 +366,9 @@ int nvmtl_air_nir_compile(const char *ll, const nvmtl_air_nir_opts *opts, nvmtl_
     memcpy(out->arg_slots, res.arg_slots, sizeof out->arg_slots);
     memcpy(out->diagnostic, res.diagnostic, sizeof out->diagnostic);
 
+    /* Parse the AIR metadata binding map; a mismatch leaves layout_valid == 0 so the driver falls back. */
+    (void)air_parse_bindings(ll, out);
+
     /* Transfer ISA ownership to `out` before the dylib's free clears the result. */
     res.isa = NULL;
     res.isa_bytes = 0;
@@ -372,7 +387,280 @@ void nvmtl_air_nir_compiled_free(nvmtl_air_nir_compiled *c)
     memset(c, 0, sizeof *c);
 }
 
-/* ---- argument layout + PM4 helpers ----------------------------------------------------------------------------- */
+/* ---- AIR metadata binding-map parser --------------------------------------------------------------------------
+ *
+ * The dylib returns the compiled layout in metadata order; it names each slot by kind/index but not by the
+ * Metal [[buffer(N)]] index the driver binds. The AIR text itself carries that as `air.location_index` on
+ * `air.buffer` arguments. This parser mirrors the front end's `!air.kernel` argument walk (metadata order, only
+ * the buffer/scalar arguments that occupy layout slots), fills the binding map and fails closed (layout_valid
+ * stays 0) on any metadata that does not agree exactly with the compiled slot list. */
+
+static const char *air_mem_find(const char *s, size_t n, const char *needle)
+{
+    const size_t m = strlen(needle);
+    if (!s || !m || n < m)
+        return NULL;
+    for (size_t i = 0; i + m <= n; i++)
+        if (memcmp(s + i, needle, m) == 0)
+            return s + i;
+    return NULL;
+}
+
+static int air_has_token(const char *s, size_t n, const char *key)
+{
+    char pat[96];
+    snprintf(pat, sizeof pat, "!\"%s\"", key);
+    return air_mem_find(s, n, pat) != NULL;
+}
+
+/* Parse `!"key", i32 <value>` within [s, s+n). Returns 1 parsed, 0 key absent, -1 key present but not i32. */
+static int air_meta_get_i32(const char *s, size_t n, const char *key, int *out)
+{
+    char pat[96];
+    snprintf(pat, sizeof pat, "!\"%s\", i32 ", key);
+    const char *p = air_mem_find(s, n, pat);
+    if (!p) {
+        if (air_has_token(s, n, key))
+            return -1;
+        return 0;
+    }
+    p += strlen(pat);
+    const char *end = s + n;
+    int neg = 0, any = 0;
+    long v = 0;
+    if (p < end && *p == '-') { neg = 1; p++; }
+    while (p < end && *p >= '0' && *p <= '9') {
+        any = 1;
+        if (v < 100000000L) v = v * 10 + (*p - '0');
+        p++;
+    }
+    if (!any || p < end) {
+        /* allow trailing whitespace only; anything else is not a plain integer */
+        const char *q = p;
+        while (q < end && (*q == ' ' || *q == '\t')) q++;
+        if (!any || (q < end && *q != ',' && *q != '}'))
+            return -1;
+    }
+    *out = (int)(neg ? -v : v);
+    return 1;
+}
+
+/* Find the metadata definition line for `id` (e.g. "!13") that has `=`. */
+static const char *air_find_meta_line(const char *ll, const char *id, size_t *out_len)
+{
+    const size_t idlen = strlen(id);
+    const char *p = ll;
+    while (p && *p) {
+        const char *nl = strchr(p, '\n');
+        const size_t len = nl ? (size_t)(nl - p) : strlen(p);
+        if (len >= idlen && memcmp(p, id, idlen) == 0) {
+            size_t k = idlen;
+            while (k < len && (p[k] == ' ' || p[k] == '\t')) k++;
+            if (k < len && p[k] == '=') {
+                if (out_len) *out_len = len;
+                return p;
+            }
+        }
+        if (!nl) break;
+        p = nl + 1;
+    }
+    return NULL;
+}
+
+/* Read the next `!<digits>` reference between *pp and end. Copies the leading '!' too. */
+static int air_next_ref(const char **pp, const char *end, char *out, size_t outsz)
+{
+    const char *p = *pp;
+    while (p < end) {
+        if (*p == '!' && p + 1 < end && isdigit((unsigned char)p[1])) {
+            const char *q = p + 1;
+            while (q < end && isdigit((unsigned char)*q)) q++;
+            const size_t digits = (size_t)(q - (p + 1));
+            if (digits + 1u < outsz) {
+                out[0] = '!';
+                memcpy(out + 1, p + 1, digits);
+                out[1 + digits] = 0;
+                *pp = q;
+                return 1;
+            }
+        }
+        p++;
+    }
+    return 0;
+}
+
+typedef struct {
+    int loc;
+    int size;
+    int align;
+} air_parsed_arg;
+
+static int air_parse_bindings(const char *ll, nvmtl_air_nir_compiled *out)
+{
+    if (!ll || !out)
+        return 0;
+    size_t klen = 0;
+    const char *kl = air_find_meta_line(ll, "!air.kernel", &klen);
+    if (!kl)
+        return 0;
+    const char *eq = memchr(kl, '=', klen);
+    if (!eq)
+        return 0;
+    const char *p = eq + 1, *end = kl + klen;
+    char ref[48];
+    if (!air_next_ref(&p, end, ref, sizeof ref))
+        return 0;
+
+    size_t elen = 0;
+    const char *ent = air_find_meta_line(ll, ref, &elen);
+    if (!ent)
+        return 0;
+    eq = memchr(ent, '=', elen);
+    if (!eq)
+        return 0;
+    p = eq + 1; end = ent + elen;
+    char args_id[48];
+    args_id[0] = 0;
+    while (air_next_ref(&p, end, ref, sizeof ref)) {
+        size_t nlen = 0;
+        const char *nl_line = air_find_meta_line(ll, ref, &nlen);
+        if (!nl_line)
+            return 0;
+        const char *c = memchr(nl_line, '=', nlen);
+        if (!c)
+            return 0;
+        c++;
+        const char *cend = nl_line + nlen;
+        while (c < cend && (*c == ' ' || *c == '\t')) c++;
+        if (c + 1 < cend && c[0] == '!' && c[1] == '{') {
+            const char *q = c + 2;
+            char tmp[48];
+            if (air_next_ref(&q, cend, tmp, sizeof tmp)) {
+                if (args_id[0])
+                    return 0;   /* two non-empty ref lists: ambiguous */
+                snprintf(args_id, sizeof args_id, "%s", ref);
+            }
+        }
+    }
+    if (!args_id[0])
+        return 0;
+
+    size_t alen = 0;
+    const char *al = air_find_meta_line(ll, args_id, &alen);
+    if (!al)
+        return 0;
+    eq = memchr(al, '=', alen);
+    if (!eq)
+        return 0;
+    p = eq + 1; end = al + alen;
+
+    air_parsed_arg bufs[NULLARC_AIR_NIR_MAX_BUFFERS];
+    air_parsed_arg scs[NULLARC_AIR_NIR_MAX_SCALARS];
+    memset(bufs, 0, sizeof bufs);
+    memset(scs, 0, sizeof scs);
+    uint32_t nb = 0, ns = 0, nseq = 0;
+    uint32_t next_loc = 0;
+    uint8_t seq_kind[NULLARC_AIR_NIR_MAX_SLOTS];
+    uint32_t seq_idx[NULLARC_AIR_NIR_MAX_SLOTS];
+
+    while (air_next_ref(&p, end, ref, sizeof ref)) {
+        size_t nlen = 0;
+        const char *node = air_find_meta_line(ll, ref, &nlen);
+        if (!node)
+            return 0;
+        const char *c = memchr(node, '=', nlen);
+        if (!c)
+            return 0;
+        c++;
+        const char *cend = node + nlen;
+        const size_t clen = (size_t)(cend - c);
+
+        if (air_has_token(c, clen, "air.texture") || air_has_token(c, clen, "air.sampler") ||
+            air_has_token(c, clen, "air.imageblock"))
+            return 0;   /* textures/samplers are never AIR-encodable */
+
+        int is_buf = air_has_token(c, clen, "air.buffer");
+        int is_sysval =
+            air_has_token(c, clen, "air.thread_position_in_threadgroup") ||
+            air_has_token(c, clen, "air.threads_per_threadgroup") ||
+            air_has_token(c, clen, "air.threadgroup_position_in_grid") ||
+            air_has_token(c, clen, "air.thread_position_in_grid");
+
+        int loc = -1;
+        int has_loc = air_has_token(c, clen, "air.location_index");
+        if (has_loc) {
+            if (air_meta_get_i32(c, clen, "air.location_index", &loc) != 1 || loc < 0)
+                return 0;
+        }
+        if (is_buf) {
+            int as = 1;
+            const int ar = air_meta_get_i32(c, clen, "air.address_space", &as);
+            if (ar < 0)
+                return 0;
+            if (ar == 0) as = 1;
+            if (as == 3)
+                continue;   /* threadgroup buffer: an LDS slice, not a USER_DATA slot */
+            int tsz = 0, tal = 0;
+            if (air_has_token(c, clen, "air.arg_type_size") &&
+                air_meta_get_i32(c, clen, "air.arg_type_size", &tsz) != 1)
+                return 0;
+            if (air_has_token(c, clen, "air.arg_type_align_size") &&
+                air_meta_get_i32(c, clen, "air.arg_type_align_size", &tal) != 1)
+                return 0;
+            if (nb >= NULLARC_AIR_NIR_MAX_BUFFERS || nseq >= NULLARC_AIR_NIR_MAX_SLOTS)
+                return 0;
+            if (loc < 0) loc = (int)next_loc;
+            next_loc = (uint32_t)loc + 1u;
+            bufs[nb].loc = loc;
+            bufs[nb].size = tsz;
+            bufs[nb].align = tal;
+            seq_kind[nseq] = NULLARC_AIR_NIR_SLOT_BUFFER;
+            seq_idx[nseq] = nb;
+            nseq++;
+            nb++;
+        } else if (is_sysval) {
+            continue;
+        } else if (air_has_token(c, clen, "air.arg_type_name") &&
+                   !air_has_token(c, clen, "air.address_space")) {
+            int tsz = 4;
+            if (air_has_token(c, clen, "air.arg_type_size") &&
+                air_meta_get_i32(c, clen, "air.arg_type_size", &tsz) != 1)
+                return 0;
+            if (tsz != 4 || ns >= NULLARC_AIR_NIR_MAX_SCALARS || nseq >= NULLARC_AIR_NIR_MAX_SLOTS)
+                return 0;   /* the layout contract carries one 32-bit USER_DATA word per scalar */
+            if (loc < 0) loc = (int)next_loc;
+            next_loc = (uint32_t)loc + 1u;
+            scs[ns].loc = loc;
+            scs[ns].size = tsz;
+            scs[ns].align = 4;
+            seq_kind[nseq] = NULLARC_AIR_NIR_SLOT_SCALAR;
+            seq_idx[nseq] = ns;
+            nseq++;
+            ns++;
+        } else {
+            return 0;
+        }
+    }
+
+    if (nb != out->n_buffers || ns != out->n_scalars || nseq != out->n_arg_slots ||
+        nseq > NULLARC_AIR_NIR_MAX_SLOTS)
+        return 0;
+    for (uint32_t i = 0; i < nseq; i++) {
+        if (out->arg_slots[i].kind != seq_kind[i] || out->arg_slots[i].index != seq_idx[i])
+            return 0;
+    }
+    for (uint32_t i = 0; i < nb; i++) {
+        out->buffer_binding[i] = (uint32_t)bufs[i].loc;
+        out->buffer_type_size[i] = (uint32_t)bufs[i].size;
+        out->buffer_type_align[i] = (uint32_t)bufs[i].align;
+    }
+    for (uint32_t i = 0; i < ns; i++) {
+        out->scalar_binding[i] = (uint32_t)scs[i].loc;
+        out->scalar_bytes[i] = (uint32_t)scs[i].size;
+    }
+    out->layout_valid = 1;
+    return 1;
+}
 
 /* Validate the compiled layout metadata itself: kinds, indices, bounds, coverage, uniqueness. */
 static int validate_layout(const nvmtl_air_nir_compiled *c, char *err, size_t err_len)
@@ -487,6 +775,37 @@ static int validate_layout(const nvmtl_air_nir_compiled *c, char *err, size_t er
         set_err(err, err_len, "unknown argument ABI kind");
         return NVMTL_AIR_NIR_ERR_LAYOUT;
     }
+    return NVMTL_AIR_NIR_OK;
+}
+
+int nvmtl_air_nir_get_layout(const nvmtl_air_nir_compiled *c, nvmtl_air_nir_layout *out,
+                             char *err, size_t err_len)
+{
+    if (!c || !out) {
+        set_err(err, err_len, "null compiled shader or layout output");
+        return NVMTL_AIR_NIR_ERR_ARG;
+    }
+    memset(out, 0, sizeof *out);
+    const int st = validate_layout(c, err, err_len);
+    if (st != NVMTL_AIR_NIR_OK)
+        return st;
+    if (!c->layout_valid) {
+        set_err(err, err_len, "AIR metadata binding layout was not parsed or disagrees with the compiled layout");
+        return NVMTL_AIR_NIR_ERR_LAYOUT;
+    }
+    out->arg_abi = c->arg_abi;
+    out->user_sgpr_count = c->user_sgpr_count;
+    out->arg_buffer_bytes = c->arg_buffer_bytes;
+    out->n_buffers = c->n_buffers;
+    out->n_scalars = c->n_scalars;
+    out->n_arg_slots = c->n_arg_slots;
+    out->scratch_bytes_per_wave = c->scratch_bytes_per_wave;
+    memcpy(out->slots, c->arg_slots, sizeof out->slots);
+    memcpy(out->buffer_binding, c->buffer_binding, sizeof out->buffer_binding);
+    memcpy(out->buffer_type_size, c->buffer_type_size, sizeof out->buffer_type_size);
+    memcpy(out->buffer_type_align, c->buffer_type_align, sizeof out->buffer_type_align);
+    memcpy(out->scalar_binding, c->scalar_binding, sizeof out->scalar_binding);
+    memcpy(out->scalar_bytes, c->scalar_bytes, sizeof out->scalar_bytes);
     return NVMTL_AIR_NIR_OK;
 }
 

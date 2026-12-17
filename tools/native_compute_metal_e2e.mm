@@ -1088,11 +1088,11 @@ int main(int argc, char **argv)
         printf("  nvmtl_air_nir_telemetry_get: not exported/loaded (pre-Phase-5 driver)\n");
     } else {
         printf("  air_nir_attempts=%llu air_nir_hits=%llu air_nir_fallbacks=%llu air_nir_dlopen_ok=%llu "
-               "dlopen_failures=%llu abi_mismatches=%llu compile_failures=%llu\n",
+               "dlopen_failures=%llu abi_mismatches=%llu compile_failures=%llu dispatches_air_nir=%llu\n",
                (unsigned long long)at.tel.attempts, (unsigned long long)at.tel.hits,
                (unsigned long long)at.tel.fallbacks, (unsigned long long)at.tel.dlopen_ok,
                (unsigned long long)at.tel.dlopen_failures, (unsigned long long)at.tel.abi_mismatches,
-               (unsigned long long)at.tel.compile_failures);
+               (unsigned long long)at.tel.compile_failures, (unsigned long long)at.tel.dispatches_air_nir);
     }
 
     LogMarkers lm;
@@ -1122,24 +1122,30 @@ int main(int argc, char **argv)
         if (!proof_ok) rc = 10;
     }
 
-    /* Stage 3 Phase 5B AIR compiler proof:
-     * - strict opt-in (native + NVMTL_AIR_COMPILER=nir): dlopen_ok == 1 and hits > 0;
-     * - default path (compiler unset/spirv or backend not native): zero attempts and zero dlopen. */
+    /* Stage 3 Phase 5B/5C AIR compiler proof:
+     * - strict opt-in (native + NVMTL_AIR_COMPILER=nir): dlopen_ok == 1, hits > 0 and dispatches_air_nir > 0;
+     * - default path (compiler unset/spirv or backend not native): zero attempts, zero dlopen and zero AIR
+     *   dispatches. */
     const char *air_env = getenv("NVMTL_AIR_COMPILER");
     const int want_air = want_native && air_env && strcmp(air_env, "nir") == 0;
     if (rc == 0 && at.found) {
         if (want_air) {
-            if (at.tel.dlopen_ok < 1 || at.tel.hits == 0) {
-                fprintf(stderr, "AIR proof FAILED: dlopen_ok=%llu hits=%llu attempts=%llu fallbacks=%llu (need dlopen_ok>=1, hits>0)\n",
+            if (at.tel.dlopen_ok < 1 || at.tel.hits == 0 || at.tel.dispatches_air_nir == 0) {
+                fprintf(stderr, "AIR proof FAILED: dlopen_ok=%llu hits=%llu attempts=%llu fallbacks=%llu "
+                                "dispatches_air_nir=%llu (need dlopen_ok>=1, hits>0, dispatches_air_nir>0)\n",
                         (unsigned long long)at.tel.dlopen_ok, (unsigned long long)at.tel.hits,
-                        (unsigned long long)at.tel.attempts, (unsigned long long)at.tel.fallbacks);
+                        (unsigned long long)at.tel.attempts, (unsigned long long)at.tel.fallbacks,
+                        (unsigned long long)at.tel.dispatches_air_nir);
                 rc = 10;
             }
         } else {
-            if (at.tel.attempts != 0 || at.tel.hits != 0 || at.tel.fallbacks != 0 || at.tel.dlopen_ok != 0) {
-                fprintf(stderr, "AIR default-path proof FAILED: attempts=%llu hits=%llu fallbacks=%llu dlopen_ok=%llu (must all be 0)\n",
+            if (at.tel.attempts != 0 || at.tel.hits != 0 || at.tel.fallbacks != 0 || at.tel.dlopen_ok != 0 ||
+                at.tel.dispatches_air_nir != 0) {
+                fprintf(stderr, "AIR default-path proof FAILED: attempts=%llu hits=%llu fallbacks=%llu dlopen_ok=%llu "
+                                "dispatches_air_nir=%llu (must all be 0)\n",
                         (unsigned long long)at.tel.attempts, (unsigned long long)at.tel.hits,
-                        (unsigned long long)at.tel.fallbacks, (unsigned long long)at.tel.dlopen_ok);
+                        (unsigned long long)at.tel.fallbacks, (unsigned long long)at.tel.dlopen_ok,
+                        (unsigned long long)at.tel.dispatches_air_nir);
                 rc = 10;
             }
         }
