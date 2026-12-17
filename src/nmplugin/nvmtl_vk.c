@@ -5503,6 +5503,12 @@ void nvmtl_vk_compute_backend_counts(nvmtl_compute_backend_stats *out)
     if (out) *out = g_compute_backend_stats;
 }
 
+/* P1 telemetry: the same snapshot under the NVMTLNativeComputeStats name, including dispatches_native_indirect. */
+void nvmtl_vk_native_compute_stats(NVMTLNativeComputeStats *out)
+{
+    if (out) *out = g_compute_backend_stats;
+}
+
 /* ---- Stage 2D: the opt-in native compute commit path -----------------------------------------------------------------
  *
  * Everything below is inert unless nvmtl_vk_native_optin_process() is 1: NVMTL_COMPUTE_BACKEND=native on a process
@@ -5903,6 +5909,94 @@ int nvmtl_vk_native_rec_record_dispatch(nvmtl_drv_native_rec *rec, void *pipelin
     d->same_pipeline = i > 0 && rec->disp[i - 1].pipeline == pipeline &&
                        rec->disp[i - 1].tg[0] == tg[0] && rec->disp[i - 1].tg[1] == tg[1] &&
                        rec->disp[i - 1].tg[2] == tg[2];
+    rec->n_disp++;
+    return 0;
+}
+
+/* P1: record one PKT3_DISPATCH_INDIRECT dispatch. The args buffer is the P0 persistent VMID B zero-copy BO of
+ * the Metal MTLBuffer: every descriptor rule is checked fail-closed here and again by the encoder, so a
+ * missing/unmapped/unaligned/out-of-bounds buffer, a bad threadgroup shape, or a pipeline whose push constants
+ * depend on the (GPU-only) grid latches the command buffer ineligible with a counted reason instead of emitting
+ * an indirect packet. */
+int nvmtl_vk_native_rec_record_dispatch_indirect(nvmtl_drv_native_rec *rec, void *pipeline,
+                                                 const uint32_t tg[3], int need_barrier,
+                                                 void *native_buf, const void *native_host,
+                                                 uint64_t native_va, uint64_t native_size,
+                                                 uint32_t native_handle, uint64_t vmid_a,
+                                                 uint32_t offset)
+{
+    if (!rec) return -1;
+    if (!rec->candidate) return -1;
+    if (!pipeline || !tg || !native_buf || !native_host || !native_va || !native_size || !native_handle) {
+        nvmtl_vk_native_rec_note_ineligible(rec, NVMTL_NATIVE_FALLBACK_INDIRECT);
+        return -1;
+    }
+    nvk_pipeline *p = (nvk_pipeline *)pipeline;
+    if (!p->native_eligible) {
+        nvmtl_native_fallback why = p->native_refusal < NVMTL_NATIVE_FALLBACK_REASON_COUNT
+            ? (nvmtl_native_fallback)p->native_refusal : NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING;
+        if (why == NVMTL_NATIVE_OK) why = NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING;
+        nvmtl_vk_native_rec_note_ineligible(rec, why);
+        return -1;
+    }
+    if (rec->n_disp >= NVMTL_DRV_NATIVE_MAX_DISPS) {
+        nvmtl_vk_native_rec_note_ineligible(rec, NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING);
+        return -1;
+    }
+    /* GFX11 threadgroup limits plus the device-reported limits. The grid comes from the buffer on the GPU, so
+     * only the CPU-known threadgroup shape can be checked here. */
+    uint64_t invocations = 1;
+    for (int d = 0; d < 3; d++) {
+        if (!tg[d] || tg[d] > NVMTL_GFX11_MAX_TG_DIM ||
+            (g_lim.maxComputeWorkGroupSize[d] && tg[d] > g_lim.maxComputeWorkGroupSize[d])) {
+            nvmtl_vk_native_rec_note_ineligible(rec, NVMTL_NATIVE_FALLBACK_INDIRECT);
+            return -1;
+        }
+        invocations *= (uint64_t)tg[d];
+    }
+    if (invocations > (uint64_t)NVMTL_GFX11_MAX_TG_INVOCATIONS ||
+        (g_lim.maxComputeWorkGroupInvocations && invocations > g_lim.maxComputeWorkGroupInvocations)) {
+        nvmtl_vk_native_rec_note_ineligible(rec, NVMTL_NATIVE_FALLBACK_INDIRECT);
+        return -1;
+    }
+    /* Non-zero 4-byte-aligned GPU VA, 4-byte-aligned offset, offset + 12 <= buffer size, no overflow. */
+    if (nvmtl_pm4_validate_indirect(native_va, native_size, offset, tg) != NVMTL_PM4_OK) {
+        nvmtl_vk_native_rec_note_ineligible(rec, NVMTL_NATIVE_FALLBACK_INDIRECT);
+        return -1;
+    }
+    /* The grid is GPU-only, so the driver cannot fill metal2vulkan's grid-derived push constants
+     * (threads[0..2], groups[9..11]); a shader reading them must stay on RADV. */
+    if (p->native_pc_mask & ~NVMTL_DRV_NATIVE_PC_INDIRECT_MASK) {
+        nvmtl_vk_native_rec_note_ineligible(rec, NVMTL_NATIVE_FALLBACK_INDIRECT);
+        return -1;
+    }
+    if (p->native_set0_bindings == 0 || p->native_set0_bindings > NVMTL_DRV_NATIVE_MAX_BUFS) {
+        nvmtl_vk_native_rec_note_ineligible(rec, NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING);
+        return -1;
+    }
+    for (uint32_t b = 0; b < p->native_set0_bindings; b++) {
+        if (!rec->buf[b].bound || !rec->buf[b].host) {
+            nvmtl_vk_native_rec_note_ineligible(rec, NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING);
+            return -1;
+        }
+    }
+    const uint32_t i = rec->n_disp;
+    nvmtl_drv_native_dispatch *d = &rec->disp[i];
+    memset(d, 0, sizeof *d);
+    d->pipeline = pipeline;
+    for (int k = 0; k < 3; k++) { d->grid[k] = 0; d->tg[k] = tg[k]; }
+    d->need_barrier = need_barrier ? 1 : 0;
+    d->same_pipeline = i > 0 && rec->disp[i - 1].pipeline == pipeline &&
+                       rec->disp[i - 1].tg[0] == tg[0] && rec->disp[i - 1].tg[1] == tg[1] &&
+                       rec->disp[i - 1].tg[2] == tg[2];
+    d->indirect = 1;
+    d->indirect_native_buf = native_buf;
+    d->indirect_native_host = native_host;
+    d->indirect_va = native_va;
+    d->indirect_size = native_size;
+    d->indirect_vmid_a = vmid_a;
+    d->indirect_handle = native_handle;
+    d->indirect_offset = offset;
     rec->n_disp++;
     return 0;
 }
@@ -6398,6 +6492,8 @@ int nvmtl_vk_native_commit(nvmtl_drv_native_rec *rec, nvmtl_drv_complete_fn on_c
     nvmtl_vk_air_plan *air_plans = NULL;
     int32_t map[NVMTL_DRV_NATIVE_MAX_BUFS];
     for (uint32_t i = 0; i < NVMTL_DRV_NATIVE_MAX_BUFS; i++) map[i] = -1;
+    int32_t ind_map[NVMTL_DRV_NATIVE_MAX_DISPS];
+    for (uint32_t i = 0; i < NVMTL_DRV_NATIVE_MAX_DISPS; i++) ind_map[i] = -1;
     nvmtl_native_async_buffer abufs[NVMTL_NATIVE_ASYNC_MAX_BINDINGS];
     void *native_bufs[NVMTL_NATIVE_ASYNC_MAX_BINDINGS];
     uint32_t n_native_bufs = 0;
@@ -6411,6 +6507,9 @@ int nvmtl_vk_native_commit(nvmtl_drv_native_rec *rec, nvmtl_drv_complete_fn on_c
             for (uint32_t i = 0; i < rec->n_disp && ok; i++) {
                 nvk_pipeline *p = (nvk_pipeline *)rec->disp[i].pipeline;
                 if (!p || !p->native_eligible) { ok = 0; break; }
+                /* P1: an indirect dispatch has no CPU grid (grid[] is zero) and the AIR layout path is direct
+                 * only; abandon the AIR plan so it falls through to the Native Set-0/BDA path below. */
+                if (rec->disp[i].indirect) { ok = 0; break; }
                 if (nvmtl_vk_native_air_plan_build(p, &rec->disp[i], rec, &air_plans[i]) != 0) { ok = 0; break; }
                 if (nvmtl_vk_native_air_ensure_isa(air_plans[i].av) != 0) { ok = 0; break; }
                 for (uint32_t k = 0; k < air_plans[i].air.n_buffers; k++) {
@@ -6544,6 +6643,65 @@ int nvmtl_vk_native_commit(nvmtl_drv_native_rec *rec, nvmtl_drv_complete_fn on_c
         if (!said_air++) nvlog("native backend: AIR ISA commit path active (NVMTL_COMPUTE_WAVE_SIZE=32)");
     }
 
+    /* P1: every indirect dispatch binds its args MTLBuffer as one more zero-copy VMID B buffer (deduplicated
+     * when a bound shader buffer already names the exact same slice). Its RADV address is registered as poison
+     * like any other binding, and its VMID B BO gets one coherence reference until retirement. The AIR plan
+     * path above rejects indirect dispatches (see the attempt loop), so this runs only for the Native Set-0 /
+     * BDA path. */
+    {
+        nvmtl_native_fallback ind_why = NVMTL_NATIVE_OK;
+        for (uint32_t i = 0; i < rec->n_disp && ind_why == NVMTL_NATIVE_OK; i++) {
+            if (!rec->disp[i].indirect) continue;
+            const nvmtl_drv_native_dispatch *rd = &rec->disp[i];
+            if (!rd->indirect_native_buf || !rd->indirect_native_host || !rd->indirect_va ||
+                !rd->indirect_handle || !rd->indirect_size) {
+                ind_why = NVMTL_NATIVE_FALLBACK_INDIRECT;
+                break;
+            }
+            int32_t found = -1;
+            for (uint32_t k = 0; k < n_used; k++) {
+                if (abufs[k].is_native_backed && abufs[k].native_va == rd->indirect_va &&
+                    abufs[k].native_handle == rd->indirect_handle && abufs[k].size == (size_t)rd->indirect_size) {
+                    found = (int32_t)k;
+                    break;
+                }
+            }
+            if (found < 0) {
+                if (n_used >= NVMTL_NATIVE_ASYNC_MAX_BINDINGS) {
+                    ind_why = NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING;
+                    break;
+                }
+                nvmtl_native_async_buffer *ab = &abufs[n_used];
+                memset(ab, 0, sizeof *ab);
+                ab->host = rd->indirect_native_host;
+                ab->size = (size_t)rd->indirect_size;
+                ab->vmid_a = rd->indirect_vmid_a;
+                ab->is_native_backed = 1;
+                ab->native_va = rd->indirect_va;
+                ab->native_handle = rd->indirect_handle;
+                ab->input = 0;
+                ab->output = 0;
+                found = (int32_t)n_used++;
+            }
+            int seen = 0;
+            for (uint32_t k = 0; k < n_native_bufs; k++)
+                if (native_bufs[k] == rd->indirect_native_buf) { seen = 1; break; }
+            if (!seen) {
+                if (n_native_bufs >= NVMTL_NATIVE_ASYNC_MAX_BINDINGS) {
+                    ind_why = NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING;
+                    break;
+                }
+                native_bufs[n_native_bufs++] = rd->indirect_native_buf;
+            }
+            ind_map[i] = found;
+        }
+        if (ind_why != NVMTL_NATIVE_OK) {
+            pthread_mutex_unlock(&g_native_drv_lock);
+            nvmtl_native_drv_count_fallback(ind_why);
+            return -1;
+        }
+    }
+
     nvmtl_native_async_dispatch ads_stack[8];
     nvmtl_native_async_dispatch *ads = ads_stack;
     int ads_heap = 0;
@@ -6608,10 +6766,22 @@ int nvmtl_vk_native_commit(nvmtl_drv_native_rec *rec, nvmtl_drv_complete_fn on_c
                 ad->set0_stride_bytes[b] = 4u;
             }
             uint32_t block[12];
-            for (int k = 0; k < 3; k++) block[k] = rec->disp[i].grid[k] * rec->disp[i].tg[k];
-            block[3] = block[4] = block[5] = 0;
-            block[6] = block[7] = block[8] = 0;
-            block[9] = rec->disp[i].grid[0]; block[10] = rec->disp[i].grid[1]; block[11] = rec->disp[i].grid[2];
+            if (rec->disp[i].indirect) {
+                /* P1: the grid is GPU-only; the record-time mask check guarantees the shader reads only the zero
+                 * thread_base/group_base members. Every grid-derived member stays zero. */
+                if (p->native_pc_mask & ~NVMTL_DRV_NATIVE_PC_INDIRECT_MASK) { built = 0; break; }
+                if (ind_map[i] < 0) { built = 0; break; }
+                ad->indirect = 1;
+                ad->indirect_buffer_index = (uint32_t)ind_map[i];
+                ad->indirect_offset = rec->disp[i].indirect_offset;
+                for (int k = 0; k < 3; k++) ad->d.grid[k] = 0;
+                memset(block, 0, sizeof block);
+            } else {
+                for (int k = 0; k < 3; k++) block[k] = rec->disp[i].grid[k] * rec->disp[i].tg[k];
+                block[3] = block[4] = block[5] = 0;
+                block[6] = block[7] = block[8] = 0;
+                block[9] = rec->disp[i].grid[0]; block[10] = rec->disp[i].grid[1]; block[11] = rec->disp[i].grid[2];
+            }
             uint32_t nsc = 0;
             for (uint32_t m = 0; m < 32u; m++) {
                 if (!((p->native_pc_mask >> m) & 1u)) continue;
@@ -6723,8 +6893,11 @@ int nvmtl_vk_native_commit(nvmtl_drv_native_rec *rec, nvmtl_drv_complete_fn on_c
         pthread_mutex_unlock(&g_native_drv_events_lock);
     }
     if (use_air) nvmtl_air_nir_note_dispatch(rec->n_disp);
-    for (uint32_t i = 0; i < rec->n_disp; i++)
+    for (uint32_t i = 0; i < rec->n_disp; i++) {
         nvmtl_compute_backend_stats_note(&g_compute_backend_stats, NVMTL_NATIVE_OK);
+        if (rec->disp[i].indirect)
+            nvmtl_native_compute_stats_note_indirect(&g_compute_backend_stats, 1);
+    }
     if (ads_heap) free(ads);
     free(air_plans);
     pthread_mutex_unlock(&g_native_drv_lock);

@@ -802,6 +802,7 @@ static nvmtl_pm4_status async_prevalidate(const nvmtl_native_async_submit_desc *
         nvmtl_pm4_stage1c_dispatch probe = ad->d;
         memset(probe.user_data, 0, sizeof probe.user_data);
         if (ad->air) {
+            if (ad->indirect) return NVMTL_PM4_ERR_STATE;
             if (ad->set0_ptr_sgprs || ad->n_set0_bindings || ad->n_bda_buffers || ad->bda_has_scalar ||
                 ad->n_scalars)
                 return NVMTL_PM4_ERR_STATE;
@@ -822,6 +823,23 @@ static nvmtl_pm4_status async_prevalidate(const nvmtl_native_async_submit_desc *
             const nvmtl_pm4_status st = nvmtl_pm4_stage1c_validate(&probe);
             if (st != NVMTL_PM4_OK) return st;
             continue;
+        }
+        /* P1: indirect dispatches carry their args in a native-backed zero-copy buffer; resolve it here so the
+         * encoder validation checks the real GPU VA, buffer size and offset before any BO is acquired. A staged
+         * (non-zero-copy) args buffer has no known VMID B VA yet and is refused fail-closed. */
+        probe.indirect = ad->indirect ? 1 : 0;
+        if (ad->indirect) {
+            if (ad->indirect_buffer_index >= desc->n_buffers) return NVMTL_PM4_ERR_STATE;
+            const nvmtl_native_async_buffer *ib = &desc->buffers[ad->indirect_buffer_index];
+            if (!ib->is_native_backed || !ib->native_va || !ib->size) return NVMTL_PM4_ERR_STATE;
+            probe.indirect_va = ib->native_va;
+            probe.indirect_buffer_size = (uint64_t)ib->size;
+            probe.indirect_offset = ad->indirect_offset;
+            probe.grid[0] = probe.grid[1] = probe.grid[2] = 0;
+        } else {
+            probe.indirect_va = 0;
+            probe.indirect_buffer_size = 0;
+            probe.indirect_offset = 0;
         }
         if (ad->set0_ptr_sgprs) {
             if (ad->set0_ptr_sgprs != 1u && ad->set0_ptr_sgprs != 2u) return NVMTL_PM4_ERR_STATE;
@@ -1443,6 +1461,38 @@ nvmtl_pm4_status nvmtl_native_async_submit(nvmtl_native_async *rt, const nvmtl_n
                 }
             }
         }
+        /* P1: the indirect args buffer must be VMID B owned and never a VMID A (poisoned) address. Its whole
+         * args region must fit the buffer and the owning arena entry. */
+        if (ad->indirect) {
+            if (ad->indirect_buffer_index >= s->n_bindings) { fail_st = NVMTL_PM4_ERR_STATE; goto rollback; }
+            const async_binding *sb = &s->bindings[ad->indirect_buffer_index];
+            if (!sb->is_native_backed || !sb->gpu_va || !async_arena_owner(rt, sb->gpu_va) ||
+                async_poison_hits(rt, sb->gpu_va)) {
+                rt->stats.vmid_refusals++;
+                fail_st = NVMTL_PM4_ERR_STATE;
+                goto rollback;
+            }
+            if ((uint64_t)ad->indirect_offset > sb->host_size ||
+                sb->host_size - (uint64_t)ad->indirect_offset < (uint64_t)NVMTL_PM4_INDIRECT_ARGS_BYTES) {
+                fail_st = NVMTL_PM4_ERR_STATE;
+                goto rollback;
+            }
+            const async_arena_entry *ae = NULL;
+            for (uint32_t k = 0; k < rt->arena_n; k++) {
+                const async_arena_entry *e = &rt->arena[k];
+                if (!e->live || !(sb->gpu_va >= e->gpu_va && sb->gpu_va < e->gpu_va + e->size)) continue;
+                ae = e;
+                break;
+            }
+            if (!ae) { rt->stats.vmid_refusals++; fail_st = NVMTL_PM4_ERR_STATE; goto rollback; }
+            const uint64_t rem = ae->size - (sb->gpu_va - ae->gpu_va);
+            if ((uint64_t)ad->indirect_offset > rem ||
+                rem - (uint64_t)ad->indirect_offset < (uint64_t)NVMTL_PM4_INDIRECT_ARGS_BYTES) {
+                rt->stats.vmid_refusals++;
+                fail_st = NVMTL_PM4_ERR_STATE;
+                goto rollback;
+            }
+        }
     }
 
     /* Encode the whole command buffer into one IB. Set-0 tables are built and written once, in the same pass:
@@ -1453,6 +1503,22 @@ nvmtl_pm4_status nvmtl_native_async_submit(nvmtl_native_async *rt, const nvmtl_n
         if (st != NVMTL_PM4_OK) { fail_st = NVMTL_PM4_ERR_STATE; goto rollback; }
         for (uint32_t i = 0; i < desc->n_dispatches; i++) {
             const nvmtl_native_async_dispatch *ad = &desc->dispatches[i];
+            /* P1: resolve the indirect args descriptor from the acquired binding. The binding is zero-copy, so
+             * its VMID B VA is already the arena address the CP must read. AIR layouts reject indirect in
+             * prevalidate, so their separate `p = ad->d` path below is never combined with these fields. */
+            nvmtl_pm4_stage1c_dispatch base = ad->d;
+            base.indirect = ad->indirect ? 1 : 0;
+            if (ad->indirect) {
+                const async_binding *ib = &s->bindings[ad->indirect_buffer_index];
+                base.indirect_va = ib->gpu_va;
+                base.indirect_buffer_size = (uint64_t)ib->host_size;
+                base.indirect_offset = ad->indirect_offset;
+                base.grid[0] = base.grid[1] = base.grid[2] = 0;
+            } else {
+                base.indirect_va = 0;
+                base.indirect_buffer_size = 0;
+                base.indirect_offset = 0;
+            }
             if (ad->air) {
                 const nvmtl_native_async_air_layout *l = &ad->air_layout;
                 nvmtl_pm4_stage1c_dispatch p = ad->d;
@@ -1535,11 +1601,11 @@ nvmtl_pm4_status nvmtl_native_async_submit(nvmtl_native_async *rt, const nvmtl_n
                 rt->stats.set0_tables_written++;
                 nvmtl_pm4_set0_dispatch sd;
                 memset(&sd, 0, sizeof sd);
-                sd.d = ad->d;
+                sd.d = base;
                 sd.table = tbl;
                 st = nvmtl_pm4_batch_append_dispatch_set0(&batch, &sd, ad->need_barrier, ad->same_pipeline);
             } else {
-                nvmtl_pm4_stage1c_dispatch p = ad->d;
+                nvmtl_pm4_stage1c_dispatch p = base;
                 memset(p.user_data, 0, sizeof p.user_data);
                 for (uint32_t j = 0; j < ad->n_bda_buffers; j++) {
                     const async_binding *sb = &s->bindings[ad->bda_buffer_index[j]];
@@ -1590,6 +1656,8 @@ nvmtl_pm4_status nvmtl_native_async_submit(nvmtl_native_async *rt, const nvmtl_n
     rt->stats.submits++;
     rt->stats.dispatches += desc->n_dispatches;
     rt->stats.air_dispatches += air_dispatches;
+    for (uint32_t i = 0; i < desc->n_dispatches; i++)
+        if (desc->dispatches[i].indirect) rt->stats.dispatches_indirect++;
     rt->stats.ib_dwords_total += s->ib_dwords;
 
     const int can_submit = (rt->n_submitted == rt->count) &&

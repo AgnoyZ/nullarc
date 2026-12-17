@@ -12,7 +12,9 @@
  *   3. True async multi-CB pipeline: 16 independent MTLCommandBuffers committed back-to-back with
  *      addCompletedHandler: (FIFO order check) plus a 2-CB MTLSharedEvent chain (encodeSignalEvent / encodeWaitForEvent).
  *   4. Fail-closed fallback: a mixed blit-then-compute CB (blit must not be dropped) and a texture-bound compute CB
- *      plus an indirect-dispatch CB (both must fall back to RADV bit-exactly on the native path).
+ *      (both must fall back to RADV bit-exactly on the native path). The valid indirect-dispatch CB runs natively
+ *      through P1 PKT3_SET_BASE + PKT3_DISPATCH_INDIRECT (reason INDIRECT stays for invalid/unmapped indirect
+ *      descriptors) and is reported by the dispatches_native_indirect counter.
  *   5. Latency benchmark (--iters N, default 20) for vecadd, scale_bias, matmul and the 16-CB async batch.
  *
  * The Wave32 hard interlock is re-asserted before Metal loads: NVMTL_COMPUTE_WAVE_SIZE=32 and RADV_PERFTEST must
@@ -21,8 +23,9 @@
  * any drift stops immediately with exit 9 and nothing is retried.
  *
  * Native execution proof: when NVMTL_COMPUTE_BACKEND=native is set on a driver that exports
- * nvmtl_vk_compute_backend_counts(), the harness prints the exact selected/fallback counters and requires the
- * native dispatch count to cover every eligible dispatch (and the texture/indirect fallback reasons to be counted).
+ * nvmtl_vk_native_compute_stats() (or the older nvmtl_vk_compute_backend_counts()), the harness prints the exact
+ * selected/fallback counters and requires the native dispatch count to cover every eligible dispatch, the
+ * dispatches_native_indirect counter to cover the indirect CB, and the texture fallback reason to be counted.
  * It also scans the process's NVMTL_LOG_PATH tail for the driver's own native markers. On a RADV-only baseline the
  * symbol may not exist (pre-Stage-2D live driver) and the counters are reported as unavailable without failing.
  *
@@ -618,7 +621,10 @@ static int test_fallbacks(E2EState *s, const Snap *before)
         printf("  texture-bound CB: %u/%u texels OK (max abs err %.3g), %.3f ms\n", TEX_ELEMS, TEX_ELEMS, max_err, dt);
     }
 
-    /* 4c. Indirect-dispatch compute CB: must fall back to RADV bit-exactly (reason INDIRECT). */
+    /* 4c. Indirect-dispatch compute CB: P1 runs this natively (PKT3_SET_BASE + PKT3_DISPATCH_INDIRECT) when
+     * NVMTL_COMPUTE_BACKEND=native is active, and through RADV on the default baseline. Either way the output must
+     * be bit-exact and the native run must count it in dispatches_native_indirect. The args buffer is a P0
+     * persistent VMID B zero-copy Shared buffer, so no staging copy is involved. */
     {
         memset(s->IndC.contents, 0, ELEM_BYTES);
         MTLDispatchThreadgroupsIndirectArguments args;
@@ -788,26 +794,32 @@ static int bench_async16(E2EState *s, int iters, const Snap *before, double *med
 
 typedef struct {
     int found;
-    nvmtl_compute_backend_stats stats;
+    NVMTLNativeComputeStats stats;
 } BackendCounts;
 
 static BackendCounts read_backend_counts(void)
 {
     BackendCounts r;
     memset(&r, 0, sizeof r);
-    void *sym = dlsym(RTLD_DEFAULT, "nvmtl_vk_compute_backend_counts");
-    if (!sym) {
-        static const char *const paths[] = {
-            "/Library/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver",
-            "/System/Library/CoreServices/CoreTypes.bundle/Contents/Library/PhxGPU/NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver",
-        };
-        for (size_t i = 0; i < sizeof paths / sizeof paths[0] && !sym; i++) {
-            void *h = dlopen(paths[i], RTLD_NOW | RTLD_NOLOAD);
-            if (h) sym = dlsym(h, "nvmtl_vk_compute_backend_counts");
+    /* P1: prefer the NVMTLNativeComputeStats export; fall back to the Stage 0 spelling on an older live bundle.
+     * Both return the same struct, which now carries dispatches_native_indirect. */
+    const char *names[2] = { "nvmtl_vk_native_compute_stats", "nvmtl_vk_compute_backend_counts" };
+    void *sym = NULL;
+    for (int n = 0; n < 2 && !sym; n++) {
+        sym = dlsym(RTLD_DEFAULT, names[n]);
+        if (!sym) {
+            static const char *const paths[] = {
+                "/Library/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver",
+                "/System/Library/CoreServices/CoreTypes.bundle/Contents/Library/PhxGPU/NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver",
+            };
+            for (size_t i = 0; i < sizeof paths / sizeof paths[0] && !sym; i++) {
+                void *h = dlopen(paths[i], RTLD_NOW | RTLD_NOLOAD);
+                if (h) sym = dlsym(h, names[n]);
+            }
         }
     }
     if (!sym) return r;
-    typedef void (*counts_fn)(nvmtl_compute_backend_stats *);
+    typedef void (*counts_fn)(NVMTLNativeComputeStats *);
     ((counts_fn)sym)(&r.stats);
     r.found = 1;
     return r;
@@ -1066,16 +1078,19 @@ int main(int argc, char **argv)
     /* Native execution proof. */
     const BackendCounts bc = read_backend_counts();
     const int want_native = (strcmp(backend_env, "native") == 0);
-    const long long expected_native = 37ll + 19ll * (long long)iters;   /* 3 first submits + 16 chained + 16 async +
-                                                                          2 event chain + iters*(3 single + 16 async) */
+    const long long expected_native = 38ll + 19ll * (long long)iters;   /* 3 first submits + 16 chained + 16 async +
+                                                                          2 event chain + 1 indirect + iters*(3 single
+                                                                          + 16 async) */
     printf("backend counters:\n");
     if (!bc.found) {
-        printf("  nvmtl_vk_compute_backend_counts: not exported/loaded (pre-Stage-2D or RADV-only baseline)\n");
+        printf("  nvmtl_vk_native_compute_stats / nvmtl_vk_compute_backend_counts: not exported/loaded "
+               "(pre-Stage-2D or RADV-only baseline)\n");
     } else {
-        printf("  nvmtl_vk_compute_backend_counts: found\n");
-        printf("  dispatches_native=%llu dispatches_radv=%llu (expected native dispatches for %d iters: %lld)\n",
+        printf("  native compute stats: found\n");
+        printf("  dispatches_native=%llu dispatches_radv=%llu dispatches_native_indirect=%llu "
+               "(expected native dispatches for %d iters: %lld)\n",
                (unsigned long long)bc.stats.dispatches_native, (unsigned long long)bc.stats.dispatches_radv,
-               iters, expected_native);
+               (unsigned long long)bc.stats.dispatches_native_indirect, iters, expected_native);
         for (int i = 0; i < NVMTL_NATIVE_FALLBACK_REASON_COUNT; i++) {
             printf("  %-34s selected=%-6llu fallbacks=%llu\n", nvmtl_native_fallback_name((nvmtl_native_fallback)i),
                    (unsigned long long)bc.stats.selected[i], (unsigned long long)bc.stats.fallbacks[i]);
@@ -1105,13 +1120,14 @@ int main(int argc, char **argv)
         int proof_ok = 0;
         if (bc.found) {
             const int tex_fb = bc.stats.fallbacks[NVMTL_NATIVE_FALLBACK_TEXTURE];
-            const int ind_fb = bc.stats.fallbacks[NVMTL_NATIVE_FALLBACK_INDIRECT];
-            if (bc.stats.dispatches_native >= (uint64_t)expected_native && tex_fb >= 1 && ind_fb >= 1) {
+            if (bc.stats.dispatches_native >= (uint64_t)expected_native &&
+                bc.stats.dispatches_native_indirect >= 1u && tex_fb >= 1) {
                 proof_ok = 1;
             } else {
-                fprintf(stderr, "native proof FAILED: native=%llu expected>=%lld, texture_fallbacks=%d (need>=1), "
-                                "indirect_fallbacks=%d (need>=1)\n",
-                        (unsigned long long)bc.stats.dispatches_native, expected_native, tex_fb, ind_fb);
+                fprintf(stderr, "native proof FAILED: native=%llu expected>=%lld, native_indirect=%llu "
+                                "(need>=1), texture_fallbacks=%d (need>=1)\n",
+                        (unsigned long long)bc.stats.dispatches_native, expected_native,
+                        (unsigned long long)bc.stats.dispatches_native_indirect, tex_fb);
             }
         } else if (lm.backend_native && lm.eligible && lm.optin) {
             printf("  native proof via NVMTL_LOG markers only (counter symbol unavailable)\n");
@@ -1171,8 +1187,8 @@ int main(int argc, char **argv)
     }
 
     if (rc == 0) {
-        printf("RESULT: PASS - Stage 2D real Metal E2E (multi-kernel, chained 16, async 16 + MTLSharedEvent, "
-               "blit/texture/indirect fallbacks, %d iters), 0 faults, WindowServer %d unchanged\n",
+        printf("RESULT: PASS - Stage 2D/P1 real Metal E2E (multi-kernel, chained 16, async 16 + MTLSharedEvent, "
+               "native indirect, blit/texture fallbacks, %d iters), 0 faults, WindowServer %d unchanged\n",
                iters, (int)before.ws);
     } else {
         printf("RESULT: FAIL (exit %d)\n", rc);
