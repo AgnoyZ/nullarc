@@ -56,6 +56,12 @@ extern "C" {
 #define NVMTL_R_00B824_COMPUTE_NUM_THREAD_Z  0x0000B824u
 #define NVMTL_R_00B830_COMPUTE_PGM_LO        0x0000B830u
 #define NVMTL_R_00B834_COMPUTE_PGM_HI        0x0000B834u
+/* GFX11 compute scratch base. The two registers are R_00B840/R_00B844 in Mesa's generated amdgfxregs.h
+ * (R_00B840_COMPUTE_DISPATCH_SCRATCH_BASE_LO / R_00B844_COMPUTE_DISPATCH_SCRATCH_BASE_HI) and RADV writes them
+ * as one SET_SH_REG sequence with va >> 8 and va >> 40 (src/amd/vulkan/radv_queue.c:505-507). Note that
+ * 0xB8A4 and 0xB8A8 are COMPUTE_DDID_INDEX and COMPUTE_SHADER_CHKSUM on gfx10+, NOT the scratch base. */
+#define NVMTL_R_00B840_COMPUTE_DISPATCH_SCRATCH_BASE_LO 0x0000B840u
+#define NVMTL_R_00B844_COMPUTE_DISPATCH_SCRATCH_BASE_HI 0x0000B844u
 #define NVMTL_R_00B848_COMPUTE_PGM_RSRC1     0x0000B848u
 #define NVMTL_R_00B84C_COMPUTE_PGM_RSRC2     0x0000B84Cu
 #define NVMTL_R_00B854_COMPUTE_RESOURCE_LIMITS 0x0000B854u
@@ -70,6 +76,10 @@ extern "C" {
 #define NVMTL_SH_COMPUTE_NUM_THREAD_Z  NVMTL_PM4_SH_REG_INDEX(NVMTL_R_00B824_COMPUTE_NUM_THREAD_Z) /* 0x209 */
 #define NVMTL_SH_COMPUTE_PGM_LO        NVMTL_PM4_SH_REG_INDEX(NVMTL_R_00B830_COMPUTE_PGM_LO)       /* 0x20C */
 #define NVMTL_SH_COMPUTE_PGM_HI        NVMTL_PM4_SH_REG_INDEX(NVMTL_R_00B834_COMPUTE_PGM_HI)       /* 0x20D */
+#define NVMTL_SH_COMPUTE_DISPATCH_SCRATCH_BASE_LO \
+    NVMTL_PM4_SH_REG_INDEX(NVMTL_R_00B840_COMPUTE_DISPATCH_SCRATCH_BASE_LO)                        /* 0x210 */
+#define NVMTL_SH_COMPUTE_DISPATCH_SCRATCH_BASE_HI \
+    NVMTL_PM4_SH_REG_INDEX(NVMTL_R_00B844_COMPUTE_DISPATCH_SCRATCH_BASE_HI)                        /* 0x211 */
 #define NVMTL_SH_COMPUTE_PGM_RSRC1     NVMTL_PM4_SH_REG_INDEX(NVMTL_R_00B848_COMPUTE_PGM_RSRC1)    /* 0x212 */
 #define NVMTL_SH_COMPUTE_PGM_RSRC2     NVMTL_PM4_SH_REG_INDEX(NVMTL_R_00B84C_COMPUTE_PGM_RSRC2)    /* 0x213 */
 #define NVMTL_SH_COMPUTE_RESOURCE_LIMITS NVMTL_PM4_SH_REG_INDEX(NVMTL_R_00B854_COMPUTE_RESOURCE_LIMITS) /* 0x215 */
@@ -149,6 +159,34 @@ extern "C" {
 #define NVMTL_RSRC3_SHARED_VGPR_CNT_MASK  0x0000000Fu
 #define NVMTL_RSRC3_INST_PREF_SIZE_SHIFT  4u
 #define NVMTL_RSRC3_INST_PREF_SIZE_MASK   0x000003F0u
+
+/* ---- GFX11 compute scratch: COMPUTE_TMPRING_SIZE and the scratch base ---------------------------------------------
+ *
+ * Every constant below is taken from the external Mesa tree this project compiles against, not guessed:
+ *
+ *   - S_00B860_WAVES(x)     = (x & 0xFFF) << 0        (build/.../amdgfxregs.h: S_00B860_WAVES)
+ *   - S_00B860_WAVESIZE(x)  = (x & 0x3FFFF) << 12     (amdgfxregs.h: S_00B860_WAVESIZE)
+ *   - GFX11 WAVESIZE is in 256-byte units: ac_binary.c decodes G_00B860_WAVESIZE(value) * 256 for
+ *     gfx_level >= GFX11, versus * 1024 below GFX11; ac_gpu_info.c sets scratch_wavesize_granularity_shift = 8
+ *     for GFX11 and 10 below it.
+ *   - ac_compute_scratch_wavesize() (ac_shader_util.c:1039-1051) ORs bytes_per_wave with 256 on GFX11 so the
+ *     number of scratch items is odd; ac_get_scratch_tmpring_size() (ac_shader_util.c:1054-1084) then encodes
+ *     WAVESIZE = bytes_per_wave >> 8 and, on GFX11, WAVES = num_scratch_waves / max_se (WAVES is per shader
+ *     engine on GFX11). gfx1103 (Phoenix) reports max_se = 1 (amdgpu_devices.c: "phoenix", .num_shader_engines = 1),
+ *     so WAVES here is the total wave count.
+ *   - RADV programs the base as radeon_set_sh_reg_seq(R_00B840_COMPUTE_DISPATCH_SCRATCH_BASE_LO, 2) followed by
+ *     scratch_va >> 8 and scratch_va >> 40, then writes R_00B860_COMPUTE_TMPRING_SIZE (radv_queue.c:479-517).
+ */
+#define NVMTL_TMPRING_WAVES_SHIFT          0u
+#define NVMTL_TMPRING_WAVES_MASK           0x00000FFFu
+#define NVMTL_TMPRING_WAVESIZE_SHIFT       12u
+#define NVMTL_TMPRING_WAVESIZE_MASK        0x3FFFF000u
+#define NVMTL_TMPRING_WAVESIZE_MAX         0x0003FFFFu
+
+#define NVMTL_GFX11_SCRATCH_GRANULE       256u
+#define NVMTL_GFX11_SCRATCH_GRANULE_SHIFT 8u
+#define NVMTL_GFX11_SCRATCH_ALIGN         256u
+#define NVMTL_GFX11_SCRATCH_MAX_WAVES     NVMTL_TMPRING_WAVES_MASK
 
 /* ---- ACQUIRE_MEM / RELEASE_MEM field words -----------------------------------------------------------------------
  *
@@ -231,7 +269,8 @@ typedef enum {
     NVMTL_PM4_ERR_RSRC,           /* a pre-computed rsrc word contradicts the shader */
     NVMTL_PM4_ERR_TRANSPORT,      /* the transport refused a submit or a wait */
     NVMTL_PM4_ERR_STATE,          /* an operation ran out of order (dispatch before bind, ...) */
-    NVMTL_PM4_ERR_ISA_TERMINATOR  /* the ISA does not end in s_endpgm: truncated or mis-parsed */
+    NVMTL_PM4_ERR_ISA_TERMINATOR, /* the ISA does not end in s_endpgm: truncated or mis-parsed */
+    NVMTL_PM4_ERR_SCRATCH         /* scratch fields incomplete, misaligned or disagree with RSRC2.SCRATCH_EN */
 } nvmtl_pm4_status;
 
 const char *nvmtl_pm4_status_name(nvmtl_pm4_status s);
@@ -260,7 +299,24 @@ typedef struct {
     uint32_t    rsrc1;
     uint32_t    rsrc2;
     uint32_t    rsrc3;
+
+    /* Optional GFX11 scratch. All zero = disabled and the emitted stream is byte-identical to before. Non-zero
+     * means RSRC2.SCRATCH_EN must be set, scratch_va must be 256-byte aligned and non-zero, and scratch_size
+     * must hold at least one wave of the encoded stride (see nvmtl_pm4_gfx11_tmpring). */
+    uint32_t    scratch_bytes_per_wave;
+    uint64_t    scratch_va;
+    uint64_t    scratch_size;
 } nvmtl_native_compute_shader;
+
+/* Compute the GFX11 COMPUTE_TMPRING_SIZE word for a scratch allocation.
+ *
+ * `bytes_per_wave` is ACO's scratch_bytes_per_wave (already aligned to the 256-byte GFX11 allocation granule);
+ * the encoded stride is `bytes_per_wave | 256`, matching Mesa's ac_compute_scratch_wavesize(). `scratch_size` is
+ * the byte length of the scratch BO; the wave count is scratch_size / stride and must fit WAVES (1..4095).
+ * On success *tmpring_out is the exact register value and *waves_out (when non-NULL) the WAVES field.
+ * Returns NVMTL_PM4_ERR_SCRATCH for any value that cannot be encoded; never rounds or clamps silently. */
+nvmtl_pm4_status nvmtl_pm4_gfx11_tmpring(uint32_t bytes_per_wave, uint64_t scratch_size,
+                                         uint32_t *tmpring_out, uint32_t *waves_out);
 
 /* Build the three RSRC words from a shader's scalar fields. Returns NVMTL_PM4_OK or the reason the fields cannot
  * be encoded. This is the function the encoder uses when rsrc1/2/3 are all zero, and the function the tests use to
@@ -647,6 +703,16 @@ typedef struct {
 
     /* Whether the shader is an Apple NN/MPS/Espresso kernel. A wave64 NN shader is refused. */
     int             nn_shader;
+
+    /* Optional GFX11 scratch, appended for backward compatibility: all zero keeps the emitted IB byte-identical
+     * to the scratch-free Stage 1C stream. When RSRC2.SCRATCH_EN is set OR scratch_bytes_per_wave is non-zero,
+     * validation is fail-closed: RSRC2.SCRATCH_EN must be set, scratch_bytes_per_wave must be a non-zero multiple
+     * of 256, scratch_va must be non-zero and 256-byte aligned, and scratch_size must yield 1..4095 waves of the
+     * encoded stride. The encoder then writes COMPUTE_DISPATCH_SCRATCH_BASE_LO/HI (va >> 8, va >> 40) and
+     * COMPUTE_TMPRING_SIZE before the dispatch. */
+    uint32_t        scratch_bytes_per_wave;
+    uint64_t        scratch_va;
+    uint64_t        scratch_size;
 } nvmtl_pm4_stage1c_dispatch;
 
 /* Build the COMPUTE_USER_DATA words for a kernel whose push constants are N 64-bit BDAs followed by an optional
@@ -768,6 +834,11 @@ typedef struct {
     uint32_t            prev_rsrc1, prev_rsrc2, prev_rsrc3;
     uint32_t            prev_resource_limits;
     uint32_t            prev_tg[3];
+    /* The scratch state is part of the pipeline identity: a same_pipeline skip_state fast path must not reuse a
+     * different scratch base or size. */
+    uint32_t            prev_scratch_bytes_per_wave;
+    uint64_t            prev_scratch_va;
+    uint64_t            prev_scratch_size;
 } nvmtl_pm4_batch;
 
 /* Open a batch over caller-owned storage. Emits the proven 36-dword preamble once. On any refusal the command
