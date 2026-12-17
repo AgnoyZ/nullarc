@@ -1427,6 +1427,273 @@ static void test_stage1c_refusals(void)
     CHECK_EQ_U32(small.count_dwords, 0u);
 }
 
+
+/* ---- GFX11 compute scratch (Stage 3 Phase 4A) ------------------------------------------------------------------ *
+ *
+ * The GFX11 scratch contract comes from Mesa: WAVESIZE is 256-byte units (bits 12..29), WAVES is bits 0..11,
+ * RADV's ac_compute_scratch_wavesize() ORs bytes_per_wave with 256, and the base is programmed through
+ * R_00B840/R_00B844 as va >> 8 and va >> 40. These tests prove the encoder reproduces that encoding and that a
+ * scratch-enabled dispatch with any missing or inconsistent field is refused before a dword is written. */
+static void make_stage1c_scratch(nvmtl_pm4_stage1c_dispatch *d)
+{
+    make_stage1c(d);
+    d->rsrc2 |= NVMTL_RSRC2_SCRATCH_EN;          /* 0x8F: USER_SGPR 7 plus SCRATCH_EN */
+    d->scratch_bytes_per_wave = 256u;
+    d->scratch_va = 0x00000002A0000000ull;       /* 256-byte aligned */
+    d->scratch_size = 2048ull;                   /* 8 waves of 256 bytes */
+}
+
+static void test_gfx11_scratch_tmpring(void)
+{
+    uint32_t tmpring = 0, waves = 0;
+
+    /* 256 bytes/wave: stride stays 256 (256 | 256 == 256), WAVESIZE field 1, 8 waves -> 0x1008. */
+    CHECK(nvmtl_pm4_gfx11_tmpring(256u, 2048ull, &tmpring, &waves) == NVMTL_PM4_OK);
+    CHECK_EQ_U32(tmpring, 0x00001008u);
+    CHECK_EQ_U32(waves, 8u);
+
+    /* 512 bytes/wave: Mesa's ac_compute_scratch_wavesize ORs 256 -> stride 768, WAVESIZE field 3. */
+    CHECK(nvmtl_pm4_gfx11_tmpring(512u, 3072ull, &tmpring, &waves) == NVMTL_PM4_OK);
+    CHECK_EQ_U32(tmpring, 0x00003004u);
+    CHECK_EQ_U32(waves, 4u);
+
+    /* Maximum WAVES field (4095) encodes exactly. */
+    CHECK(nvmtl_pm4_gfx11_tmpring(256u, 4095ull * 256ull, &tmpring, &waves) == NVMTL_PM4_OK);
+    CHECK_EQ_U32(waves, 4095u);
+    CHECK_EQ_U32(tmpring, 0x00001FFFu);
+
+    /* Everything that cannot be encoded is refused, never rounded. */
+    CHECK(nvmtl_pm4_gfx11_tmpring(256u, 2048ull, NULL, NULL) == NVMTL_PM4_ERR_ARG);
+    CHECK(nvmtl_pm4_gfx11_tmpring(0u, 2048ull, &tmpring, NULL) == NVMTL_PM4_ERR_SCRATCH);
+    CHECK(nvmtl_pm4_gfx11_tmpring(300u, 2048ull, &tmpring, NULL) == NVMTL_PM4_ERR_SCRATCH);
+    CHECK(nvmtl_pm4_gfx11_tmpring(256u, 0ull, &tmpring, NULL) == NVMTL_PM4_ERR_SCRATCH);
+    CHECK(nvmtl_pm4_gfx11_tmpring(256u, 255ull, &tmpring, NULL) == NVMTL_PM4_ERR_SCRATCH);
+    CHECK(nvmtl_pm4_gfx11_tmpring(256u, 4096ull * 256ull, &tmpring, NULL) == NVMTL_PM4_ERR_SCRATCH);
+}
+
+static void test_stage1c_scratch_encoding(void)
+{
+    nvmtl_pm4_stage1c_dispatch plain, scratch;
+    make_stage1c(&plain);
+    make_stage1c_scratch(&scratch);
+
+    static uint32_t buf_plain[256], buf_scratch[256];
+    nvmtl_pm4_cmd c;
+
+    /* The scratch-free encoding is byte-for-byte what it was: no scratch base packet and the preamble's
+     * TMPRING_SIZE=0 remains the last TMPRING write. */
+    CHECK(nvmtl_pm4_begin(&c, buf_plain, 256) == NVMTL_PM4_OK);
+    CHECK(nvmtl_pm4_emit_compute_dispatch_bda(&c, &plain) == NVMTL_PM4_OK);
+    const uint32_t plain_dwords = c.count_dwords;
+    CHECK_EQ_U32(plain_dwords, nvmtl_pm4_stage1c_dwords(&plain));
+    CHECK_EQ_U32(nvmtl_pm4_stage1c_dwords(&scratch), plain_dwords + 7u);
+    CHECK(nvmtl_pm4_validate_ib(buf_plain, plain_dwords, NULL) == NVMTL_PM4_OK);
+
+    CHECK(nvmtl_pm4_begin(&c, buf_scratch, 256) == NVMTL_PM4_OK);
+    CHECK(nvmtl_pm4_emit_compute_dispatch_bda(&c, &scratch) == NVMTL_PM4_OK);
+    CHECK_EQ_U32(c.count_dwords, nvmtl_pm4_stage1c_dwords(&scratch));
+    CHECK(nvmtl_pm4_validate_ib(buf_scratch, c.count_dwords, NULL) == NVMTL_PM4_OK);
+
+    /* The preamble is untouched, and the two new packets are exactly:
+     *   SET_SH_REG n=3: 0x210, scratch_va >> 8, scratch_va >> 40
+     *   SET_SH_REG n=2: 0x218, TMPRING_SIZE (WAVES=8, WAVESIZE=1)
+     */
+    for (uint32_t i = 0; i < nvmtl_pm4_stage1c_preamble_dwords; i++)
+        CHECK_EQ_U32(buf_scratch[i], nvmtl_pm4_stage1c_preamble[i]);
+
+    int saw_base = 0, saw_tmpring = 0;
+    for (uint32_t k = nvmtl_pm4_stage1c_preamble_dwords; k + 4u < c.count_dwords; k++) {
+        if (buf_scratch[k] == NVMTL_VC_PKT3_SET_SH_REG_N3 &&
+            buf_scratch[k + 1u] == NVMTL_SH_COMPUTE_DISPATCH_SCRATCH_BASE_LO) {
+            CHECK_EQ_U32(NVMTL_SH_COMPUTE_DISPATCH_SCRATCH_BASE_LO, 0x210u);
+            CHECK_EQ_U32(NVMTL_SH_COMPUTE_DISPATCH_SCRATCH_BASE_HI, 0x211u);
+            CHECK_EQ_U32(buf_scratch[k + 2u], (uint32_t)(scratch.scratch_va >> 8));
+            CHECK_EQ_U32(buf_scratch[k + 3u], (uint32_t)(scratch.scratch_va >> 40));
+            saw_base = 1;
+        }
+        if (buf_scratch[k] == 0xC0017602u && buf_scratch[k + 1u] == NVMTL_SH_COMPUTE_TMPRING_SIZE &&
+            k > nvmtl_pm4_stage1c_preamble_dwords) {
+            CHECK_EQ_U32(buf_scratch[k + 2u], 0x00001008u);
+            saw_tmpring = 1;
+        }
+    }
+    CHECK(saw_base);
+    CHECK(saw_tmpring);
+
+    /* The batch engine emits the same scratch packets and walks cleanly. */
+    nvmtl_pm4_batch b;
+    uint32_t bbuf[512];
+    size_t out_dwords = 0;
+    nvmtl_pm4_bda_dispatch bd;
+    memset(&bd, 0, sizeof bd);
+    bd.d = scratch;
+    CHECK(nvmtl_pm4_batch_begin(&b, bbuf, 512) == NVMTL_PM4_OK);
+    CHECK(nvmtl_pm4_batch_append_dispatch_bda(&b, &bd, 0) == NVMTL_PM4_OK);
+    CHECK(nvmtl_pm4_batch_end(&b, &out_dwords) == NVMTL_PM4_OK);
+    CHECK_EQ_U32((uint32_t)out_dwords,
+                 nvmtl_pm4_stage1c_preamble_dwords + 4u + 9u + 3u + 9u + 7u +
+                 3u * scratch.n_user_data + 5u + 2u);
+    CHECK(nvmtl_pm4_validate_ib(bbuf, out_dwords, NULL) == NVMTL_PM4_OK);
+
+    /* The general builder also sets RSRC2.SCRATCH_EN and emits the base + TMPRING packets. */
+    nvmtl_native_compute_shader sh;
+    memset(&sh, 0, sizeof sh);
+    sh.isa = g_stage1c_isa;
+    sh.isa_bytes = sizeof g_stage1c_isa;
+    sh.isa_gpu_va = 0x0000000200000000ull;
+    sh.vgpr_count = 16; sh.sgpr_count = 64; sh.lds_bytes = 0; sh.wave_size = 32;
+    sh.tg_size[0] = 64; sh.tg_size[1] = 1; sh.tg_size[2] = 1; sh.user_sgpr_count = 7;
+    sh.scratch_bytes_per_wave = 256u;
+    sh.scratch_va = 0x00000002A0000000ull;
+    sh.scratch_size = 2048ull;
+    uint32_t r1 = 0, r2 = 0, r3 = 0;
+    CHECK(nvmtl_pm4_build_rsrc(&sh, &r1, &r2, &r3) == NVMTL_PM4_OK);
+    CHECK(r2 & NVMTL_RSRC2_SCRATCH_EN);
+    nvmtl_pm4_dispatch gd;
+    memset(&gd, 0, sizeof gd);
+    gd.grid[0] = 1; gd.grid[1] = 1; gd.grid[2] = 1;
+    CHECK(nvmtl_pm4_validate(&sh, &gd) == NVMTL_PM4_OK);
+    CHECK_EQ_U32(nvmtl_pm4_dispatch_dwords(&sh, &gd), 10u * 3u + 4u + 5u);
+    uint32_t gbuf[128];
+    CHECK(nvmtl_pm4_begin(&c, gbuf, 128) == NVMTL_PM4_OK);
+    CHECK(nvmtl_pm4_emit_dispatch(&c, &sh, &gd) == NVMTL_PM4_OK);
+    CHECK_EQ_U32(c.count_dwords, 10u * 3u + 4u + 5u);
+    int g_base = 0, g_tmp = 0;
+    for (uint32_t k = 0; k + 3u < c.count_dwords; k++) {
+        if (gbuf[k] == NVMTL_VC_PKT3_SET_SH_REG_N3 && gbuf[k + 1u] == NVMTL_SH_COMPUTE_DISPATCH_SCRATCH_BASE_LO) {
+            CHECK_EQ_U32(gbuf[k + 2u], (uint32_t)(sh.scratch_va >> 8));
+            CHECK_EQ_U32(gbuf[k + 3u], (uint32_t)(sh.scratch_va >> 40));
+            g_base = 1;
+        }
+        if (gbuf[k] == 0xC0017602u && gbuf[k + 1u] == NVMTL_SH_COMPUTE_TMPRING_SIZE) {
+            CHECK_EQ_U32(gbuf[k + 2u], 0x00001008u);
+            g_tmp = 1;
+        }
+    }
+    CHECK(g_base);
+    CHECK(g_tmp);
+}
+
+static void test_stage1c_scratch_refusals(void)
+{
+    nvmtl_pm4_stage1c_dispatch d;
+    make_stage1c_scratch(&d);
+
+    nvmtl_pm4_stage1c_dispatch b;
+
+    /* RSRC2 says scratch is enabled but no size is given. */
+    b = d; b.scratch_bytes_per_wave = 0;
+    CHECK(nvmtl_pm4_stage1c_validate(&b) == NVMTL_PM4_ERR_SCRATCH);
+
+    /* Size/va present but RSRC2.SCRATCH_EN is not set. */
+    b = d; b.rsrc2 &= ~NVMTL_RSRC2_SCRATCH_EN;
+    CHECK(nvmtl_pm4_stage1c_validate(&b) == NVMTL_PM4_ERR_SCRATCH);
+    b = d; b.rsrc2 &= ~NVMTL_RSRC2_SCRATCH_EN; b.scratch_bytes_per_wave = 0;
+    CHECK(nvmtl_pm4_stage1c_validate(&b) == NVMTL_PM4_ERR_SCRATCH);
+
+    /* A zero or misaligned scratch base is refused: never submit SCRATCH_EN with base 0. */
+    b = d; b.scratch_va = 0;
+    CHECK(nvmtl_pm4_stage1c_validate(&b) == NVMTL_PM4_ERR_SCRATCH);
+    b = d; b.scratch_va = 0x00000002A0000080ull;
+    CHECK(nvmtl_pm4_stage1c_validate(&b) == NVMTL_PM4_ERR_SCRATCH);
+
+    /* Unaligned bytes_per_wave, too-small size and too many waves are all refused. */
+    b = d; b.scratch_bytes_per_wave = 300u;
+    CHECK(nvmtl_pm4_stage1c_validate(&b) == NVMTL_PM4_ERR_SCRATCH);
+    b = d; b.scratch_size = 0;
+    CHECK(nvmtl_pm4_stage1c_validate(&b) == NVMTL_PM4_ERR_SCRATCH);
+    b = d; b.scratch_size = 255;
+    CHECK(nvmtl_pm4_stage1c_validate(&b) == NVMTL_PM4_ERR_SCRATCH);
+    b = d; b.scratch_size = 4096ull * 256ull;
+    CHECK(nvmtl_pm4_stage1c_validate(&b) == NVMTL_PM4_ERR_SCRATCH);
+
+    /* Refused emission leaves the command buffer untouched. */
+    static uint32_t buf[256];
+    nvmtl_pm4_cmd c;
+    CHECK(nvmtl_pm4_begin(&c, buf, 256) == NVMTL_PM4_OK);
+    c.count_dwords = 5;
+    b = d; b.scratch_va = 0;
+    CHECK(nvmtl_pm4_emit_compute_dispatch_bda(&c, &b) == NVMTL_PM4_ERR_SCRATCH);
+    CHECK_EQ_U32(c.count_dwords, 5u);
+
+    /* The general shader path refuses the same incomplete descriptions. */
+    nvmtl_native_compute_shader sh;
+    memset(&sh, 0, sizeof sh);
+    sh.isa = g_stage1c_isa; sh.isa_bytes = sizeof g_stage1c_isa;
+    sh.isa_gpu_va = 0x0000000200000000ull;
+    sh.vgpr_count = 16; sh.sgpr_count = 64; sh.wave_size = 32;
+    sh.tg_size[0] = 64; sh.tg_size[1] = 1; sh.tg_size[2] = 1; sh.user_sgpr_count = 7;
+    sh.scratch_bytes_per_wave = 256u;
+    sh.scratch_va = 0;
+    sh.scratch_size = 2048ull;
+    uint32_t r1, r2, r3;
+    CHECK(nvmtl_pm4_build_rsrc(&sh, &r1, &r2, &r3) == NVMTL_PM4_ERR_SCRATCH);
+    nvmtl_pm4_dispatch gd;
+    memset(&gd, 0, sizeof gd);
+    gd.grid[0] = 1; gd.grid[1] = 1; gd.grid[2] = 1;
+    CHECK(nvmtl_pm4_validate(&sh, &gd) == NVMTL_PM4_ERR_SCRATCH);
+}
+
+static void test_validate_ib_scratch_gate(void)
+{
+    nvmtl_pm4_stage1c_dispatch d;
+    make_stage1c_scratch(&d);
+    static uint32_t ib[256], copy[256];
+    nvmtl_pm4_cmd c;
+    CHECK(nvmtl_pm4_begin(&c, ib, 256) == NVMTL_PM4_OK);
+    CHECK(nvmtl_pm4_emit_compute_dispatch_bda(&c, &d) == NVMTL_PM4_OK);
+    const size_t n = c.count_dwords;
+    CHECK(nvmtl_pm4_validate_ib(ib, n, NULL) == NVMTL_PM4_OK);
+
+    /* Locate the scratch base packet and the TMPRING packet the encoder wrote after the preamble. */
+    size_t base_at = (size_t)-1, tmp_at = (size_t)-1, rsrc2_at = (size_t)-1;
+    for (size_t k = nvmtl_pm4_stage1c_preamble_dwords; k + 3u < n; k++) {
+        if (ib[k] == NVMTL_VC_PKT3_SET_SH_REG_N3 && ib[k + 1u] == NVMTL_SH_COMPUTE_DISPATCH_SCRATCH_BASE_LO)
+            base_at = k;
+        if (ib[k] == 0xC0017602u && ib[k + 1u] == NVMTL_SH_COMPUTE_TMPRING_SIZE && tmp_at == (size_t)-1)
+            tmp_at = k;
+        if (ib[k] == 0xC0017602u && ib[k + 1u] == NVMTL_SH_COMPUTE_PGM_RSRC2)
+            rsrc2_at = k;
+    }
+    CHECK(base_at != (size_t)-1);
+    CHECK(tmp_at != (size_t)-1);
+    CHECK(rsrc2_at != (size_t)-1);
+
+    /* Zero the scratch base low dword -> the CP gate refuses before any submit. */
+    memcpy(copy, ib, n * sizeof(uint32_t));
+    copy[base_at + 2u] = 0;
+    CHECK(nvmtl_pm4_validate_ib(copy, n, NULL) != NVMTL_PM4_OK);
+
+    /* Zero both base halves. */
+    memcpy(copy, ib, n * sizeof(uint32_t));
+    copy[base_at + 2u] = 0;
+    copy[base_at + 3u] = 0;
+    CHECK(nvmtl_pm4_validate_ib(copy, n, NULL) != NVMTL_PM4_OK);
+
+    /* Zero TMPRING_SIZE, or either of its fields. */
+    memcpy(copy, ib, n * sizeof(uint32_t));
+    copy[tmp_at + 2u] = 0;
+    CHECK(nvmtl_pm4_validate_ib(copy, n, NULL) != NVMTL_PM4_OK);
+    memcpy(copy, ib, n * sizeof(uint32_t));
+    copy[tmp_at + 2u] &= ~NVMTL_TMPRING_WAVES_MASK;
+    CHECK(nvmtl_pm4_validate_ib(copy, n, NULL) != NVMTL_PM4_OK);
+    memcpy(copy, ib, n * sizeof(uint32_t));
+    copy[tmp_at + 2u] &= ~NVMTL_TMPRING_WAVESIZE_MASK;
+    CHECK(nvmtl_pm4_validate_ib(copy, n, NULL) != NVMTL_PM4_OK);
+
+    /* Clear SCRATCH_EN while leaving the scratch packets behind: inconsistent, refused. */
+    memcpy(copy, ib, n * sizeof(uint32_t));
+    copy[rsrc2_at + 2u] &= ~NVMTL_RSRC2_SCRATCH_EN;
+    CHECK(nvmtl_pm4_validate_ib(copy, n, NULL) != NVMTL_PM4_OK);
+
+    /* A scratch-free IB stays accepted. */
+    nvmtl_pm4_stage1c_dispatch plain;
+    make_stage1c(&plain);
+    CHECK(nvmtl_pm4_begin(&c, copy, 256) == NVMTL_PM4_OK);
+    CHECK(nvmtl_pm4_emit_compute_dispatch_bda(&c, &plain) == NVMTL_PM4_OK);
+    CHECK(nvmtl_pm4_validate_ib(copy, c.count_dwords, NULL) == NVMTL_PM4_OK);
+}
+
 static void test_stage1c_bda_user_data(void)
 {
     const nvmtl_pm4_bda bdas[3] = {
@@ -4752,6 +5019,10 @@ int main(void)
     test_stage1c_emit();
     test_stage1c_refusals();
     test_stage1c_bda_user_data();
+    test_gfx11_scratch_tmpring();
+    test_stage1c_scratch_encoding();
+    test_stage1c_scratch_refusals();
+    test_validate_ib_scratch_gate();
     test_stage1c_extracted_headers();
 
     /* Stage 2 Phase 1: the multi-dispatch single-IB batch engine. */

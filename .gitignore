@@ -9,6 +9,9 @@ src/smcphx/build/
 tools/rtprobe/rtprobe
 tools/rtprobe/mtl_rt_probe
 tools/rtprobe/rayquery.spv
+# Stage 3 Phase 4A live probe build output (tools/stage3_live_probe/build.sh)
+build/tools/air_nir_live_probe
+
 # tools/stage3_air_nir_poc build output (tools/stage3_air_nir_poc/build.sh); the Mesa tree it links against lives
 # outside the repository and is never committed
 tools/stage3_air_nir_poc/air_nir_poc

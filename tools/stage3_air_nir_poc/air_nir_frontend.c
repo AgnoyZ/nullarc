@@ -35,6 +35,7 @@
 #include "ac_gpu_info.h"
 #include "ac_nir.h"
 #include "ac_shader_args.h"
+#include "util/half_float.h"
 
 #include "air_nir_abi.h"
 #include "air_nir_internal.h"
@@ -54,6 +55,24 @@ air_nir_err(char *err, size_t err_len, const char *fmt, ...)
       if (*p == '\n' || *p == '\r')
          *p = ' ';
    }
+}
+
+
+/* Emit a float-to-float conversion as EXACT. LLVM's fptrunc/fpext and AIR's air.convert are exact operations:
+ * rounding to the narrower type is part of the program's semantics. Mesa's nir_opt_algebraic has an imprecise
+ * rule `f2f32(f2f16(x)) -> f2f32(x)` (marked '~' in nir_opt_algebraic.py, so it only applies to values without
+ * the exact bit) and with the default fast-math builder it folded an explicit fptrunc-to-half followed by
+ * air.convert back to float into the unrounded float. That was found on hardware in Stage 3 Phase 4A: the
+ * air_math_family fixture's wave-0 result was 0x412E413F instead of the half-rounded 0x412E4002. Marking every
+ * f2f the front end emits exact preserves the conversion while still letting the ordinary algebraic rules run. */
+static nir_def *
+nir_f2f_exact(nir_builder *b, nir_def *src, unsigned bit_size)
+{
+   const uint32_t saved = b->fp_math_ctrl;
+   b->fp_math_ctrl = nir_fp_exact;
+   nir_def *r = nir_f2fN(b, src, bit_size);
+   b->fp_math_ctrl = saved;
+   return r;
 }
 
 /* ---- types ---------------------------------------------------------------------------------------------- */
@@ -688,12 +707,16 @@ parse_literal(air_fn *f, const char **pp, const air_type *t)
          else if (*hex == 'L' || *hex == 'l') { bits = 128; hex++; }
          else if (*hex == 'M' || *hex == 'm') { bits = 128; hex++; }
          if (bits == 16 || bits == 32) {
+            /* The digits after 0x[HR] are the raw IEEE bit pattern in hex: 0xH3C00 is half 1.0 (0x3C00).
+             * nir_imm_float16() takes a float *value*, not bits: passing the integer 0x3C00 produced the float
+             * 15360.0 (0x46700000), and that wrong constant was measured on hardware in Stage 3 Phase 4A's
+             * parser_shapes kernel. Decode the half bit pattern to its float value and pass that. */
             char *end;
             unsigned long long raw = strtoull(hex, &end, 16);
             if (end != hex) {
                *pp = end;
                if (bits == 16)
-                  return nir_imm_float16(&f->b, (uint16_t)raw);
+                  return nir_imm_float16(&f->b, _mesa_half_to_float((uint16_t)raw));
                return nir_imm_float(&f->b, uif((uint32_t)raw));
             }
          }
@@ -1286,7 +1309,7 @@ emit_cast(air_fn *f, const char *op, air_val src, const air_type *dst_t, nir_def
       if (src.v->bit_size == db)
          *out = src.v;
       else
-         *out = nir_f2fN(&f->b, src.v, db);
+         *out = nir_f2f_exact(&f->b, src.v, db);
       return true;
    }
    if (strcmp(op, "fptoui") == 0) {
@@ -1547,7 +1570,7 @@ emit_air_convert_scalar(air_fn *f, const char *name, char sk, char dk, unsigned 
     * an op ACO has no case for. */
    if (v->bit_size == db && ((sk == 'f') == (dk == 'f')))
       return v;
-   if (sk == 'f' && dk == 'f') return nir_f2fN(&f->b, v, db);
+   if (sk == 'f' && dk == 'f') return nir_f2f_exact(&f->b, v, db);
    if (sk == 'f' && dk == 'i') return nir_f2iN(&f->b, v, db);
    if (sk == 'f' && dk == 'u') return nir_f2uN(&f->b, v, db);
    if (sk == 'i' && dk == 'f') return nir_i2fN(&f->b, v, db);
@@ -1652,7 +1675,7 @@ emit_air_convert(air_fn *f, const char *name, const air_type *dst_t, const air_v
    nir_def *v = src->v;
    nir_def *r;
    if (sk == 'f' && dk == 'f')
-      r = nir_f2fN(&f->b, v, db);
+      r = nir_f2f_exact(&f->b, v, db);
    else if (sk == 'f' && dk == 'i')
       r = nir_f2iN(&f->b, v, db);
    else if (sk == 'f' && dk == 'u')
@@ -1704,7 +1727,7 @@ coerce_to(air_fn *f, nir_def *v, const air_type *t)
    }
 
    if (want_bits && v->bit_size != want_bits)
-      v = is_float ? nir_f2fN(&f->b, v, want_bits) : nir_u2uN(&f->b, v, want_bits);
+      v = is_float ? nir_f2f_exact(&f->b, v, want_bits) : nir_u2uN(&f->b, v, want_bits);
    return v;
 }
 
@@ -1876,7 +1899,7 @@ emit_air_intrinsic(air_fn *f, const char *name, const air_type *dst_t, const cha
             return fail(f->p, "%s operands have %u and %u components", name, a->num_components,
                         b->num_components);
          if (b->bit_size != a->bit_size) {
-            b = ty_is_float(dst_t) ? nir_f2fN(&f->b, b, a->bit_size) : nir_u2uN(&f->b, b, a->bit_size);
+            b = ty_is_float(dst_t) ? nir_f2f_exact(&f->b, b, a->bit_size) : nir_u2uN(&f->b, b, a->bit_size);
          }
          if (a->num_components > 4)
             return fail(f->p, "%s operands have %u components; at most 4 are supported", name,
@@ -1964,7 +1987,7 @@ emit_air_intrinsic(air_fn *f, const char *name, const air_type *dst_t, const cha
          nir_def *sq = nir_fmul(&f->b, v, v);
          nir_def *sum = nir_reduce(&f->b, sq, .reduction_op = nir_op_fadd);
          nir_def *len = nir_fsqrt(&f->b, sum);
-         nir_def *splat = nir_f2fN(&f->b, len, v->bit_size);
+         nir_def *splat = nir_f2f_exact(&f->b, len, v->bit_size);
          if (v->num_components > 1) {
             nir_def *lanes[4];
             for (unsigned i = 0; i < v->num_components && i < 4; i++)
@@ -2186,13 +2209,17 @@ emit_gep_instr(air_fn *f, const char **pp, const char *dst_name, const air_type 
       }
 
       unsigned size, align;
-      /* An index into an array or vector scales by the *element* size, not by the whole aggregate: for
+      /* LLVM's GEP rule: the FIRST index is a pointer advance scaled by the whole pointee type, while every
+       * later index into an array or vector scales by that aggregate's element size. For
        * `getelementptr [4 x i32], ptr %p, i64 0, i64 2` the first index advances by 0 (the whole array, times
        * zero) and the second by 2 * 4. Scaling the second by the array's own 16 bytes reads 4x too far, which is
-       * exactly the class of bug Phase 2 fixed for the reduce kernel's LDS array. A struct index never reaches
-       * here (the field branch above handles it), and the first index on a struct advances by the whole struct,
-       * which is LLVM's rule. */
-      if (cur.kind == TY_VEC && cur.elem)
+       * exactly the class of bug Phase 2 fixed for the reduce kernel's LDS array. Conversely, scaling the FIRST
+       * index by the element size instead of the whole pointee is wrong for any nonzero pointer index over a
+       * vector or array: `getelementptr <3 x float>, ptr %a, i64 %tid` must advance 12 bytes per thread, not 4.
+       * That bug was found on hardware in Stage 3 Phase 4A's shufflevector_shapes kernel. A struct index never
+       * reaches here (the field branch above handles it), and the first index on a struct advances by the whole
+       * struct, which is LLVM's rule. */
+      if (cur.kind == TY_VEC && cur.elem && !is_first)
          ty_size_align(cur.elem, &size, &align);
       else
          ty_size_align(&cur, &size, &align);
@@ -2207,10 +2234,10 @@ emit_gep_instr(air_fn *f, const char **pp, const char *dst_name, const air_type 
          scaled = nir_u2u64(&f->b, scaled);
       off = nir_iadd(&f->b, off, scaled);
       any = true;
-      /* Descend: an array or vector index selects an element, and the next index is relative to that. A struct
-       * is descended by the field branch above, except for the first index, which selects the struct itself and
-       * must leave the current type unchanged. */
-      if (cur.kind == TY_VEC && cur.elem)
+      /* Descend: a later array or vector index selects an element, and the next index is relative to that. The
+       * first index is the pointer advance and leaves the current type unchanged (it points at the pointee
+       * type); a struct is descended only by the field branch above. */
+      if (!is_first && cur.kind == TY_VEC && cur.elem)
          cur = *cur.elem;
    }
    (void)any;
@@ -2330,9 +2357,9 @@ emit_llvm_intrinsic(air_fn *f, const char *name, const air_type *dst_t, const ch
       unsigned want = ty_bits(dst_t);
       nir_def *a = ops[0].v, *b = ops[1].v;
       if (want && a->bit_size != want)
-         a = ty_is_float(dst_t) ? nir_f2fN(&f->b, a, want) : nir_u2uN(&f->b, a, want);
+         a = ty_is_float(dst_t) ? nir_f2f_exact(&f->b, a, want) : nir_u2uN(&f->b, a, want);
       if (want && b->bit_size != want)
-         b = ty_is_float(dst_t) ? nir_f2fN(&f->b, b, want) : nir_u2uN(&f->b, b, want);
+         b = ty_is_float(dst_t) ? nir_f2f_exact(&f->b, b, want) : nir_u2uN(&f->b, b, want);
       r = nir_build_alu2(&f->b, op, a, b);
    }
    if (dst_name[0])
@@ -2432,12 +2459,12 @@ emit_binary_instr(air_fn *f, const char *op, const char **pp, const char *dst_na
    unsigned want_bits = ty_bits(&op_t);
    bool is_shift = e->op == nir_op_ishl || e->op == nir_op_ushr || e->op == nir_op_ishr;
    if (want_bits && a.v->bit_size != want_bits)
-      a.v = is_float ? nir_f2fN(&f->b, a.v, want_bits) : nir_u2uN(&f->b, a.v, want_bits);
+      a.v = is_float ? nir_f2f_exact(&f->b, a.v, want_bits) : nir_u2uN(&f->b, a.v, want_bits);
    /* A shift's amount operand is U32 in NIR regardless of the value's width (nir_opcodes.py declares the second
     * input of ishl/ushr/ishr as uint32), so it is widened to 32 rather than to the value's width. */
    unsigned b_bits = is_shift ? 32 : want_bits;
    if (b_bits && b.v->bit_size != b_bits)
-      b.v = is_float ? nir_f2fN(&f->b, b.v, b_bits) : nir_u2uN(&f->b, b.v, b_bits);
+      b.v = is_float ? nir_f2f_exact(&f->b, b.v, b_bits) : nir_u2uN(&f->b, b.v, b_bits);
 
    nir_def *r;
    if (op[0] == 'f' && op[1] == 'n' && op[2] == 'e' && op[3] == 'g') {
@@ -3060,7 +3087,7 @@ emit_instr(air_fn *f, const char *line, const char *dst_name, const air_type *ds
       if (dst_t->kind == TY_INT || dst_t->kind == TY_FLOAT) {
          unsigned want = ty_bits(dst_t);
          if (r->bit_size != want)
-            r = ty_is_float(dst_t) ? nir_f2fN(&f->b, r, want) : nir_u2uN(&f->b, r, want);
+            r = ty_is_float(dst_t) ? nir_f2f_exact(&f->b, r, want) : nir_u2uN(&f->b, r, want);
       }
       bind_ssa(f, dst_name, dst_t, r);
       return true;
