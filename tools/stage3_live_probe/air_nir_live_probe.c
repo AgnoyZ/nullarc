@@ -181,6 +181,8 @@ typedef enum {
     CASE_PARSER_SHAPES,
     CASE_PTR_PHI_COND1,
     CASE_PTR_PHI_COND0,
+    CASE_HELPER_INLINE,
+    CASE_WIDE_ARG,
     CASE_COUNT
 } case_id;
 
@@ -192,33 +194,42 @@ typedef struct {
     unsigned grid[3];
     unsigned n_buffers;     /* BDA buffer arguments in AIR metadata order */
     unsigned n_scalars;     /* scalar arguments that follow the buffers */
-    uint32_t scalar[2];
-    unsigned user_sgpr;     /* n_buffers * 2 + n_scalars */
+    uint32_t scalar[4];
+    unsigned user_sgpr;     /* n_buffers * 2 + n_scalars, or 2 in the argument-table ABI */
     unsigned lds_bytes;     /* expected ACO config.lds_size */
     uint32_t scratch_bytes_per_wave; /* 0 or the expected ACO value */
+    unsigned expect_arg_buffer;      /* 1 -> the indirect argument-table ABI must be selected */
+    unsigned expect_arg_buffer_bytes;
 } case_desc;
 
 static const case_desc kCases[CASE_COUNT] = {
     { CASE_VECADD, "vecadd", "vecadd.ll",
-      {64, 1, 1}, {64, 1, 1}, 3, 1, {4096u, 0u}, 7, 0, 0u },
+      {64, 1, 1}, {64, 1, 1}, 3, 1, {4096u, 0u, 0u, 0u}, 7, 0, 0u, 0, 0u },
     { CASE_REDUCE_64, "simdgroup_reduce@64x1x1", "simdgroup_reduce.ll",
-      {64, 1, 1}, {64, 1, 1}, 2, 1, {4096u, 0u}, 5, 256, 0u },
+      {64, 1, 1}, {64, 1, 1}, 2, 1, {4096u, 0u, 0u, 0u}, 5, 256, 0u, 0, 0u },
     { CASE_REDUCE_48, "simdgroup_reduce@48x1x1", "simdgroup_reduce.ll",
-      {48, 1, 1}, {64, 1, 1}, 2, 1, {4096u, 0u}, 5, 256, 0u },
+      {48, 1, 1}, {64, 1, 1}, 2, 1, {4096u, 0u, 0u, 0u}, 5, 256, 0u, 0, 0u },
     { CASE_SWITCH_SELECT, "switch_select", "switch_select.ll",
-      {64, 1, 1}, {64, 1, 1}, 2, 0, {0u, 0u}, 4, 0, 0u },
+      {64, 1, 1}, {64, 1, 1}, 2, 0, {0u, 0u, 0u, 0u}, 4, 0, 0u, 0, 0u },
     { CASE_SHUFFLEVECTOR, "shufflevector_shapes", "shufflevector_shapes.ll",
-      {64, 1, 1}, {4, 1, 1}, 3, 0, {0u, 0u}, 6, 0, 0u },
+      {64, 1, 1}, {4, 1, 1}, 3, 0, {0u, 0u, 0u, 0u}, 6, 0, 0u, 0, 0u },
     { CASE_AIR_MATH, "air_math_family", "air_math_family.ll",
-      {64, 1, 1}, {1, 1, 1}, 2, 0, {0u, 0u}, 4, 0, 0u },
+      {64, 1, 1}, {1, 1, 1}, 2, 0, {0u, 0u, 0u, 0u}, 4, 0, 0u, 0, 0u },
     { CASE_THREADGROUP, "threadgroup_buffer", "threadgroup_buffer.ll",
-      {64, 1, 1}, {1, 1, 1}, 2, 0, {0u, 0u}, 4, 256, 0u },
+      {64, 1, 1}, {1, 1, 1}, 2, 0, {0u, 0u, 0u, 0u}, 4, 256, 0u, 0, 0u },
     { CASE_PARSER_SHAPES, "parser_shapes", "parser_shapes.ll",
-      {64, 1, 1}, {4, 1, 1}, 3, 0, {0u, 0u}, 6, 0, 0u },
+      {64, 1, 1}, {4, 1, 1}, 3, 0, {0u, 0u, 0u, 0u}, 6, 0, 0u, 0, 0u },
     { CASE_PTR_PHI_COND1, "ptr_phi_store@cond=1", "ptr_phi_store.ll",
-      {64, 1, 1}, {1, 1, 1}, 1, 1, {1u, 0u}, 3, 0, 256u },
+      {64, 1, 1}, {1, 1, 1}, 1, 1, {1u, 0u, 0u, 0u}, 3, 0, 256u, 0, 0u },
     { CASE_PTR_PHI_COND0, "ptr_phi_store@cond=0", "ptr_phi_store.ll",
-      {64, 1, 1}, {1, 1, 1}, 1, 1, {0u, 0u}, 3, 0, 256u },
+      {64, 1, 1}, {1, 1, 1}, 1, 1, {0u, 0u, 0u, 0u}, 3, 0, 256u, 0, 0u },
+    /* Phase 4B. helper_inline_basic: the helper's alloca makes it use scratch (256 B/wave). */
+    { CASE_HELPER_INLINE, "helper_inline_basic", "helper_inline_basic.ll",
+      {64, 1, 1}, {4, 1, 1}, 1, 1, {200u, 0u, 0u, 0u}, 3, 0, 256u, 0, 0u },
+    /* Phase 4B. 9 buffers + 4 scalars = 22 direct USER_DATA words -> indirect argument-table ABI.
+     * Layout in metadata order: b0..b7 at 0..56, out at 64, s0..s3 at 72,76,80,84; padded to 88 bytes. */
+    { CASE_WIDE_ARG, "wide_arg_buffer", "wide_arg_buffer.ll",
+      {64, 1, 1}, {1, 1, 1}, 9, 4, {1000u, 2000u, 3000u, 4000u}, 2, 0, 0u, 1, 88u },
 };
 
 static uint64_t align_up_u64(uint64_t v, uint64_t a)
@@ -240,6 +251,8 @@ static uint64_t case_buffer_bytes(case_id id, unsigned b)
     case CASE_PARSER_SHAPES:  return 1024ull;
     case CASE_PTR_PHI_COND1:
     case CASE_PTR_PHI_COND0:  return 256ull;
+    case CASE_HELPER_INLINE:  return 256ull * 4ull;
+    case CASE_WIDE_ARG:       return 64ull * 4ull;
     default:                  return 0;
     }
 }
@@ -257,6 +270,8 @@ static unsigned case_out_buffer(case_id id)
     case CASE_PARSER_SHAPES:  return 2;
     case CASE_PTR_PHI_COND1:
     case CASE_PTR_PHI_COND0:  return 0;
+    case CASE_HELPER_INLINE:  return 0;
+    case CASE_WIDE_ARG:       return 8;
     default:                  return 0;
     }
 }
@@ -272,8 +287,8 @@ typedef struct {
     uint64_t base_va;
     uint64_t isa_off;
     uint64_t ib_off;
-    uint64_t buf_off[4];
-    uint64_t buf_bytes[4];
+    uint64_t buf_off[16];
+    uint64_t buf_bytes[16];
     uint64_t scratch_off;
     uint64_t scratch_size;
     uint64_t total_size;
@@ -444,6 +459,37 @@ static void fill_case(const case_desc *c, uint8_t *mem, const probe_layout *L, u
         ref[0] = 11u;
         break;
     }
+    case CASE_HELPER_INLINE: {
+        /* Grid 4 x tg 64 = 256 threads, count = 200. For tid < count:
+         *   v = tid > 50 ? 50 : tid + 7
+         *   n = v * 3 + 5      (all values are <= 155)
+         *   c = n > 1000 ? 1000 : n + 7
+         *   out[tid] = c
+         * Unwritten slots keep the poison pattern. */
+        for (uint32_t i = 0; i < out_words; i++) ref[i] = 0xDEADBEEFu;
+        for (uint32_t tid = 0; tid < 200u; tid++) {
+            const uint32_t v = tid > 50u ? 50u : tid + 7u;
+            const uint32_t n = v * 3u + 5u;
+            const uint32_t c = n > 1000u ? 1000u : n + 7u;
+            ref[tid] = c;
+        }
+        break;
+    }
+    case CASE_WIDE_ARG: {
+        /* 9 buffers (8 inputs + out) and 4 scalars, all reached through the argument-table BO. */
+        for (unsigned b = 0; b < 8u; b++) {
+            uint32_t *in = (uint32_t *)(mem + L->buf_off[b]);
+            for (uint32_t i = 0; i < 64u; i++)
+                in[i] = i * (b + 3u) + b * 7u + 1u;
+        }
+        for (uint32_t i = 0; i < 64u; i++) {
+            uint32_t sum = c->scalar[0] + c->scalar[1] + c->scalar[2] + c->scalar[3];
+            for (unsigned b = 0; b < 8u; b++)
+                sum += i * (b + 3u) + b * 7u + 1u;
+            ref[i] = sum;
+        }
+        break;
+    }
     default:
         break;
     }
@@ -455,6 +501,8 @@ typedef struct {
     uint32_t *code;
     size_t code_bytes;
     air_nir_stats stats;
+    air_nir_arg_slot arg_slots[64];
+    unsigned n_arg_slots;
 } compiled_case;
 
 static char *read_text_file(const char *path)
@@ -497,6 +545,10 @@ static int compile_case(const case_desc *c, const char *fixtures_dir, compiled_c
     int rc = air_nir_compile_text(ll, &opts, &sh, err, err_len);
     free(ll);
     if (rc != AIR_NIR_OK) return 0;
+
+    /* Export the Phase 4B overflow argument-table layout while the shader handle is alive. */
+    out->n_arg_slots = air_nir_arg_buffer_slots(sh, out->arg_slots,
+                                                (unsigned)(sizeof out->arg_slots / sizeof out->arg_slots[0]));
 
     /* G1: nir_validate_shader on the built NIR and after every lowering step. */
     rc = air_nir_validate(sh, err, err_len);
@@ -567,10 +619,27 @@ static int compile_case(const case_desc *c, const char *fixtures_dir, compiled_c
         free(out->code); out->code = NULL;
         return 0;
     }
+    if (s->uses_arg_buffer != c->expect_arg_buffer) {
+        snprintf(err, err_len, "uses_arg_buffer=%u, expected %u", s->uses_arg_buffer, c->expect_arg_buffer);
+        free(out->code); out->code = NULL;
+        return 0;
+    }
+    if (s->arg_buffer_bytes != c->expect_arg_buffer_bytes) {
+        snprintf(err, err_len, "arg_buffer_bytes=%u, expected %u", s->arg_buffer_bytes,
+                 c->expect_arg_buffer_bytes);
+        free(out->code); out->code = NULL;
+        return 0;
+    }
+    if (s->uses_arg_buffer && out->n_arg_slots == 0) {
+        snprintf(err, err_len, "argument-table ABI selected but no argument slots were exported");
+        free(out->code); out->code = NULL;
+        return 0;
+    }
     return 1;
 }
 
 static int build_dispatch(const case_desc *c, const compiled_case *cc, const probe_layout *L,
+                          uint8_t *arg_table_cpu, uint64_t arg_table_va,
                           nvmtl_pm4_stage1c_dispatch *d, uint32_t *ib, uint32_t *ib_dwords,
                           char *err, size_t err_len)
 {
@@ -588,12 +657,53 @@ static int build_dispatch(const case_desc *c, const compiled_case *cc, const pro
     d->nn_shader = 0;
 
     uint32_t n = 0;
-    for (unsigned b = 0; b < c->n_buffers; b++) {
-        const uint64_t va = L->base_va + L->buf_off[b];
-        d->user_data[n++] = (uint32_t)(va & 0xFFFFFFFFu);
-        d->user_data[n++] = (uint32_t)(va >> 32);
+    if (cc->stats.uses_arg_buffer) {
+        /* Phase 4B indirect argument-table ABI: USER_DATA[0:1] is the 64-bit table GPUVA and the table carries
+         * each buffer BDA and scalar at the offsets exported by air_nir_arg_buffer_slots(). */
+        const uint32_t table_bytes = cc->stats.arg_buffer_bytes;
+        if (table_bytes == 0 || table_bytes > AIR_NIR_ARG_BUFFER_TABLE_MAX || !arg_table_cpu) {
+            snprintf(err, err_len, "argument table BO is missing or larger than %u bytes",
+                     AIR_NIR_ARG_BUFFER_TABLE_MAX);
+            return 0;
+        }
+        memset(arg_table_cpu, 0, table_bytes);
+        for (unsigned i = 0; i < cc->n_arg_slots; i++) {
+            const air_nir_arg_slot *slot = &cc->arg_slots[i];
+            if (slot->offset + slot->size > table_bytes) {
+                snprintf(err, err_len, "arg-table slot %u [%u..%u) is past the %u-byte table", i,
+                         slot->offset, slot->offset + slot->size, table_bytes);
+                return 0;
+            }
+            if (slot->kind == AIR_NIR_ARG_SLOT_BUFFER) {
+                if (slot->index >= c->n_buffers || slot->size != 8u) {
+                    snprintf(err, err_len, "arg-table buffer slot %u is out of range", slot->index);
+                    return 0;
+                }
+                const uint64_t bva = L->base_va + L->buf_off[slot->index];
+                memcpy(arg_table_cpu + slot->offset, &bva, sizeof bva);
+            } else if (slot->kind == AIR_NIR_ARG_SLOT_SCALAR) {
+                if (slot->index >= c->n_scalars || slot->size != 4u) {
+                    snprintf(err, err_len, "arg-table scalar slot %u is out of range", slot->index);
+                    return 0;
+                }
+                const uint32_t sv = c->scalar[slot->index];
+                memcpy(arg_table_cpu + slot->offset, &sv, sizeof sv);
+            } else {
+                snprintf(err, err_len, "arg-table slot %u has unknown kind %u", i, slot->kind);
+                return 0;
+            }
+        }
+        d->user_data[0] = (uint32_t)(arg_table_va & 0xFFFFFFFFu);
+        d->user_data[1] = (uint32_t)(arg_table_va >> 32);
+        n = 2;
+    } else {
+        for (unsigned b = 0; b < c->n_buffers; b++) {
+            const uint64_t va = L->base_va + L->buf_off[b];
+            d->user_data[n++] = (uint32_t)(va & 0xFFFFFFFFu);
+            d->user_data[n++] = (uint32_t)(va >> 32);
+        }
+        for (unsigned s = 0; s < c->n_scalars; s++) d->user_data[n++] = c->scalar[s];
     }
-    for (unsigned s = 0; s < c->n_scalars; s++) d->user_data[n++] = c->scalar[s];
     d->n_user_data = n;
     if (n != cc->stats.user_sgpr || n > NVMTL_PM4_MAX_USER_DATA) {
         snprintf(err, err_len, "USER_DATA count %u disagrees with user_sgpr %u", n, cc->stats.user_sgpr);
@@ -679,18 +789,21 @@ static int run_dry(const char *fixtures_dir, const char *only)
         nvmtl_pm4_stage1c_dispatch d;
         uint32_t ib[PROBE_IB_DWORDS];
         uint32_t ib_dwords = 0;
-        if (!build_dispatch(c, &cc, &L, &d, ib, &ib_dwords, err, sizeof err)) {
+        uint8_t arg_table[AIR_NIR_ARG_BUFFER_TABLE_MAX];
+        const uint64_t arg_table_va = cc.stats.uses_arg_buffer ? (L.base_va + 0x20000ull) : 0ull;
+        if (!build_dispatch(c, &cc, &L, arg_table, arg_table_va, &d, ib, &ib_dwords, err, sizeof err)) {
             fprintf(stderr, "DRY %-26s FAIL encode: %s\n", c->name, err);
             free(mem); free(ref); free(cc.code);
             return 6;
         }
 
         printf("DRY %-26s PASS insn=%u vgprs=%u sgprs=%u lds=%u user_sgpr=%u scratch=%u "
-               "rsrc=%08X/%08X/%08X wave_size=%u ib=%u dwords%s\n",
+               "rsrc=%08X/%08X/%08X wave_size=%u ib=%u dwords%s%s\n",
                c->name, cc.stats.instructions, cc.stats.vgprs, cc.stats.sgprs, cc.stats.lds_bytes,
                cc.stats.user_sgpr, cc.stats.scratch_bytes_per_wave, cc.stats.rsrc1, cc.stats.rsrc2,
                cc.stats.rsrc3, cc.stats.wave_size, ib_dwords,
-               cc.stats.scratch_bytes_per_wave ? " (scratch base+TMPRING_SIZE encoded and gated)" : "");
+               cc.stats.scratch_bytes_per_wave ? " (scratch base+TMPRING_SIZE encoded and gated)" : "",
+               cc.stats.uses_arg_buffer ? " (arg-table ABI: table BO laid out and gated)" : "");
         free(mem);
         free(ref);
         free(cc.code);
@@ -795,7 +908,11 @@ static int run_live(const char *fixtures_dir, const char *only)
         }
 
         uint32_t handle = 0;
+        uint32_t table_handle = 0;
         uint64_t va = 0, sz = 0;
+        uint64_t table_va = 0;
+        uint8_t *table_cpu = NULL;
+
         if (!nvmtl_phxn_c_bo_alloc(tc, L.total_size, 4096u, 0, 0, &handle, &va, &sz)) {
             fprintf(stderr, "LIVE %-26s FAIL BO allocation (%llu bytes)\n", c->name,
                     (unsigned long long)L.total_size);
@@ -814,8 +931,34 @@ static int run_live(const char *fixtures_dir, const char *only)
         memset(cpu, 0, (size_t)L.total_size);
         L.base_va = va;
 
+        /* Phase 4B: the overflow argument table lives in its own VMID B BO. */
+        if (cc.stats.uses_arg_buffer) {
+            const uint64_t table_size = cc.stats.arg_buffer_bytes < 4096u ? 4096u
+                                                                          : (uint64_t)cc.stats.arg_buffer_bytes;
+            uint64_t tsz = 0;
+            if (!nvmtl_phxn_c_bo_alloc(tc, table_size, 4096u, 0, 0, &table_handle, &table_va, &tsz)) {
+                fprintf(stderr, "LIVE %-26s FAIL argument-table BO allocation (%llu bytes)\n", c->name,
+                        (unsigned long long)table_size);
+                (void)nvmtl_phxn_c_bo_free(tc, handle);
+                free(cc.code);
+                nvmtl_phxn_c_close(tc);
+                return 5;
+            }
+            table_cpu = (uint8_t *)nvmtl_phxn_c_bo_cpu_map(tc, table_handle);
+            if (!table_cpu) {
+                fprintf(stderr, "LIVE %-26s FAIL argument-table BO has no CPU mapping\n", c->name);
+                (void)nvmtl_phxn_c_bo_free(tc, table_handle);
+                (void)nvmtl_phxn_c_bo_free(tc, handle);
+                free(cc.code);
+                nvmtl_phxn_c_close(tc);
+                return 5;
+            }
+            memset(table_cpu, 0, cc.stats.arg_buffer_bytes);
+        }
+
         uint32_t *ref = (uint32_t *)calloc(1, (size_t)case_out_words(c->id) * sizeof(uint32_t));
         if (!ref) {
+            if (table_handle) (void)nvmtl_phxn_c_bo_free(tc, table_handle);
             (void)nvmtl_phxn_c_bo_free(tc, handle);
             free(cc.code);
             nvmtl_phxn_c_close(tc);
@@ -826,9 +969,10 @@ static int run_live(const char *fixtures_dir, const char *only)
         nvmtl_pm4_stage1c_dispatch d;
         uint32_t ib[PROBE_IB_DWORDS];
         uint32_t ib_dwords = 0;
-        if (!build_dispatch(c, &cc, &L, &d, ib, &ib_dwords, err, sizeof err)) {
+        if (!build_dispatch(c, &cc, &L, table_cpu, table_va, &d, ib, &ib_dwords, err, sizeof err)) {
             fprintf(stderr, "LIVE %-26s FAIL encode: %s\n", c->name, err);
             free(ref);
+            if (table_handle) (void)nvmtl_phxn_c_bo_free(tc, table_handle);
             (void)nvmtl_phxn_c_bo_free(tc, handle);
             free(cc.code);
             nvmtl_phxn_c_close(tc);
@@ -843,6 +987,7 @@ static int run_live(const char *fixtures_dir, const char *only)
         if (!nvmtl_phxn_c_submit(tc, ctx, va + L.ib_off, ib_dwords, NVMTL_PM4_IP_COMPUTE, &seq)) {
             fprintf(stderr, "LIVE %-26s FAIL submit\n", c->name);
             free(ref);
+            if (table_handle) (void)nvmtl_phxn_c_bo_free(tc, table_handle);
             (void)nvmtl_phxn_c_bo_free(tc, handle);
             free(cc.code);
             nvmtl_phxn_c_close(tc);
@@ -853,6 +998,7 @@ static int run_live(const char *fixtures_dir, const char *only)
             fprintf(stderr, "LIVE %-26s FAIL fence did not retire (seq=%llu)\n", c->name,
                     (unsigned long long)seq);
             free(ref);
+            if (table_handle) (void)nvmtl_phxn_c_bo_free(tc, table_handle);
             (void)nvmtl_phxn_c_bo_free(tc, handle);
             free(cc.code);
             nvmtl_phxn_c_close(tc);
@@ -861,6 +1007,7 @@ static int run_live(const char *fixtures_dir, const char *only)
         if (snapshot_drifted(&before, "after the submit")) {
             fprintf(stderr, "LIVE %-26s ABORT: health counter moved\n", c->name);
             free(ref);
+            if (table_handle) (void)nvmtl_phxn_c_bo_free(tc, table_handle);
             (void)nvmtl_phxn_c_bo_free(tc, handle);
             free(cc.code);
             nvmtl_phxn_c_close(tc);
@@ -880,11 +1027,16 @@ static int run_live(const char *fixtures_dir, const char *only)
                cc.stats.lds_bytes, cc.stats.user_sgpr, cc.stats.scratch_bytes_per_wave, cc.stats.rsrc1,
                cc.stats.rsrc2, cc.stats.rsrc3, ib_dwords, (unsigned long long)out_va, words - (uint32_t)bad,
                words, (unsigned long long)seq);
+        if (cc.stats.uses_arg_buffer)
+            printf(" arg_buf=%u", cc.stats.arg_buffer_bytes);
         if (bad)
             printf(" (first bad index %u: got 0x%08X, want 0x%08X)", first_bad, first_got, first_want);
         printf("\n");
 
         const int freed = nvmtl_phxn_c_bo_free(tc, handle);
+        int table_freed = 1;
+        if (table_handle)
+            table_freed = nvmtl_phxn_c_bo_free(tc, table_handle);
         free(ref);
         free(cc.code);
         if (bad) {
@@ -892,7 +1044,7 @@ static int run_live(const char *fixtures_dir, const char *only)
             nvmtl_phxn_c_close(tc);
             return 8;
         }
-        if (!freed) {
+        if (!freed || !table_freed) {
             fprintf(stderr, "LIVE %-26s FAIL BO free refused\n", c->name);
             nvmtl_phxn_c_close(tc);
             return 5;

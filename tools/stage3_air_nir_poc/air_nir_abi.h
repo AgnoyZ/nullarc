@@ -62,10 +62,52 @@ typedef struct {
    uint32_t has_lds;        /* the ISA contains a ds_* instruction */
    uint32_t has_global_mem; /* the ISA contains global_load/global_store */
    uint32_t has_store;      /* the ISA contains any store (global or ds) */
+
+   /* --- extension: Phase 4B overflow argument-table ABI ---
+    *
+    * When every buffer BDA and scalar fits in the 16 USER_DATA words the shader keeps the Phase 0-4A direct
+    * layout byte-for-byte: uses_arg_buffer is 0, arg_buffer_bytes is 0, and user_sgpr is 2*buffers + scalars.
+    *
+    * When the total would overflow USER_DATA (more than 16 words, or more than 8 buffers, or more than 8
+    * scalars) the front end switches to the indirect argument-table ABI:
+    *
+    *   USER_DATA[0:1]  one 64-bit GPUVA, arg_buf_va, of an 8-byte-aligned table BO
+    *   table[off]      the argument's value, laid out in !air.kernel metadata order:
+    *                     buffer -> 8-byte aligned, 8 bytes, the 64-bit buffer device address (BDA)
+    *                     scalar -> 4-byte aligned, 4 bytes, the 32-bit scalar word
+    *                   the table is padded to an 8-byte multiple (arg_buffer_bytes)
+    *   user_sgpr       2 (the one two-word table pointer)
+    *
+    * The exact per-argument offsets are exported by air_nir_arg_buffer_slots() so a PM4 encoder or probe can
+    * fill the table BO without re-deriving the layout. */
+   uint32_t uses_arg_buffer;   /* 1 when the indirect argument-table ABI is in use */
+   uint32_t arg_buffer_bytes;  /* size of the argument table BO in bytes; 0 when uses_arg_buffer == 0 */
 } air_nir_stats;
+
+/* One entry of the overflow argument table, for callers that fill its BO. `index` is the slot among arguments of
+ * the same kind in !air.kernel metadata order: the N-th buffer is buffer index N, the M-th scalar is scalar
+ * index M. `offset` is its byte offset in the table BO, `size` its byte width (8 for a buffer BDA, 4 for a
+ * scalar word). */
+typedef struct {
+   uint32_t kind;    /* AIR_NIR_ARG_SLOT_BUFFER or AIR_NIR_ARG_SLOT_SCALAR */
+   uint32_t index;
+   uint32_t offset;
+   uint32_t size;
+} air_nir_arg_slot;
+
+#define AIR_NIR_ARG_SLOT_BUFFER 0u
+#define AIR_NIR_ARG_SLOT_SCALAR 1u
+#define AIR_NIR_ARG_BUFFER_TABLE_ALIGN 8u
+#define AIR_NIR_ARG_BUFFER_TABLE_MAX   1024u
 
 /* A compiled module: NIR plus the metadata the compiler needs. Opaque on purpose. */
 typedef struct air_nir_shader air_nir_shader;
+
+/* Export the overflow argument-table layout of a compiled shader. Fills up to `max` entries in metadata order
+ * and returns the total number of entries (which may exceed `max`). In the direct USER_DATA mode the number of
+ * entries is 0: there is no table. May be called before air_nir_to_isa() or after; the layout is decided at
+ * compile time. Returns 0 for a NULL shader. */
+unsigned air_nir_arg_buffer_slots(const air_nir_shader *sh, air_nir_arg_slot *out, unsigned max);
 
 /*
  * Parse AIR LLVM IR text and build NIR for its !air.kernel entry point.
