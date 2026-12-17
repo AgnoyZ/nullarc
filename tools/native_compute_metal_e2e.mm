@@ -60,6 +60,7 @@
 #include <unistd.h>
 
 #include "nvmtl_compute_backend.h"
+#include "nvmtl_air_nir_loader.h"
 
 #define ELEMS      4096u
 #define ELEM_BYTES (ELEMS * sizeof(float))
@@ -812,6 +813,35 @@ static BackendCounts read_backend_counts(void)
     return r;
 }
 
+/* Stage 3 Phase 5B: read the driver's AIR compiler loader telemetry through the exported
+ * nvmtl_air_nir_telemetry_get symbol (strict opt-in; all zero on the default path). */
+typedef struct {
+    int found;
+    nvmtl_air_nir_telemetry tel;
+} AirTelemetry;
+
+static AirTelemetry read_air_telemetry(void)
+{
+    AirTelemetry r;
+    memset(&r, 0, sizeof r);
+    void *sym = dlsym(RTLD_DEFAULT, "nvmtl_air_nir_telemetry_get");
+    if (!sym) {
+        static const char *const paths[] = {
+            "/Library/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver",
+            "/System/Library/CoreServices/CoreTypes.bundle/Contents/Library/PhxGPU/NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver",
+        };
+        for (size_t i = 0; i < sizeof paths / sizeof paths[0] && !sym; i++) {
+            void *h = dlopen(paths[i], RTLD_NOW | RTLD_NOLOAD);
+            if (h) sym = dlsym(h, "nvmtl_air_nir_telemetry_get");
+        }
+    }
+    if (!sym) return r;
+    typedef void (*telemetry_fn)(nvmtl_air_nir_telemetry *);
+    ((telemetry_fn)sym)(&r.tel);
+    r.found = 1;
+    return r;
+}
+
 typedef struct {
     int matched;
     int optin;
@@ -819,6 +849,8 @@ typedef struct {
     int eligible;
     int runtime_opened;
     int backend_radv;
+    int air_hits;
+    int air_fallbacks;
 } LogMarkers;
 
 static void scan_log_tail(const char *path, off_t offset, LogMarkers *m)
@@ -835,6 +867,8 @@ static void scan_log_tail(const char *path, off_t offset, LogMarkers *m)
         if (strstr(line, "compute backend: radv")) { m->backend_radv = 1; hit = 1; }
         if (strstr(line, "native backend: pipeline") && strstr(line, "eligible SET0_STORAGE")) { m->eligible = 1; hit = 1; }
         if (strstr(line, "native commit: async runtime opened")) { m->runtime_opened = 1; hit = 1; }
+        if (strstr(line, "native backend: AIR compiler hit")) { m->air_hits++; hit = 1; }
+        if (strstr(line, "native backend: AIR compiler fallback")) { m->air_fallbacks++; hit = 1; }
         if (hit) {
             m->matched++;
             if (m->matched <= 24) {
@@ -1048,10 +1082,24 @@ int main(int argc, char **argv)
         }
     }
 
+    const AirTelemetry at = read_air_telemetry();
+    printf("air_nir_telemetry:\n");
+    if (!at.found) {
+        printf("  nvmtl_air_nir_telemetry_get: not exported/loaded (pre-Phase-5 driver)\n");
+    } else {
+        printf("  air_nir_attempts=%llu air_nir_hits=%llu air_nir_fallbacks=%llu air_nir_dlopen_ok=%llu "
+               "dlopen_failures=%llu abi_mismatches=%llu compile_failures=%llu\n",
+               (unsigned long long)at.tel.attempts, (unsigned long long)at.tel.hits,
+               (unsigned long long)at.tel.fallbacks, (unsigned long long)at.tel.dlopen_ok,
+               (unsigned long long)at.tel.dlopen_failures, (unsigned long long)at.tel.abi_mismatches,
+               (unsigned long long)at.tel.compile_failures);
+    }
+
     LogMarkers lm;
     scan_log_tail(log_path, log_offset, &lm);
-    printf("log markers (%s): optin=%d backend_native=%d backend_radv=%d eligible_SET0_STORAGE=%d runtime_opened=%d\n",
-           log_path, lm.optin, lm.backend_native, lm.backend_radv, lm.eligible, lm.runtime_opened);
+    printf("log markers (%s): optin=%d backend_native=%d backend_radv=%d eligible_SET0_STORAGE=%d runtime_opened=%d air_hits=%d air_fallbacks=%d\n",
+           log_path, lm.optin, lm.backend_native, lm.backend_radv, lm.eligible, lm.runtime_opened,
+           lm.air_hits, lm.air_fallbacks);
 
     if (rc == 0 && want_native) {
         int proof_ok = 0;
@@ -1072,6 +1120,29 @@ int main(int argc, char **argv)
             fprintf(stderr, "native proof FAILED: counter symbol unavailable and no native log markers found\n");
         }
         if (!proof_ok) rc = 10;
+    }
+
+    /* Stage 3 Phase 5B AIR compiler proof:
+     * - strict opt-in (native + NVMTL_AIR_COMPILER=nir): dlopen_ok == 1 and hits > 0;
+     * - default path (compiler unset/spirv or backend not native): zero attempts and zero dlopen. */
+    const char *air_env = getenv("NVMTL_AIR_COMPILER");
+    const int want_air = want_native && air_env && strcmp(air_env, "nir") == 0;
+    if (rc == 0 && at.found) {
+        if (want_air) {
+            if (at.tel.dlopen_ok < 1 || at.tel.hits == 0) {
+                fprintf(stderr, "AIR proof FAILED: dlopen_ok=%llu hits=%llu attempts=%llu fallbacks=%llu (need dlopen_ok>=1, hits>0)\n",
+                        (unsigned long long)at.tel.dlopen_ok, (unsigned long long)at.tel.hits,
+                        (unsigned long long)at.tel.attempts, (unsigned long long)at.tel.fallbacks);
+                rc = 10;
+            }
+        } else {
+            if (at.tel.attempts != 0 || at.tel.hits != 0 || at.tel.fallbacks != 0 || at.tel.dlopen_ok != 0) {
+                fprintf(stderr, "AIR default-path proof FAILED: attempts=%llu hits=%llu fallbacks=%llu dlopen_ok=%llu (must all be 0)\n",
+                        (unsigned long long)at.tel.attempts, (unsigned long long)at.tel.hits,
+                        (unsigned long long)at.tel.fallbacks, (unsigned long long)at.tel.dlopen_ok);
+                rc = 10;
+            }
+        }
     }
 
     const Snap after = snapshot();
