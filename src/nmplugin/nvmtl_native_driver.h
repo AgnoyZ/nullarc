@@ -40,6 +40,15 @@ typedef struct {
     size_t      size;
     uint64_t    vmid_a;    /* RADV device address of the same slice: registered as poison, never named in the IB */
     int         bound;
+
+    /* P0 zero-copy (nvmtl_native_buf_coh.h). When native_buf is non-NULL the slice also has a persistent VMID B
+     * BO; native_host / native_va / native_handle describe that slice and the runtime binds it with
+     * is_native_backed = 1, copying nothing. vmid_a is still the RADV address of the same slice and stays
+     * registered as poison. native_buf == NULL keeps the staged host <-> VMID B path. */
+    void       *native_buf;
+    const void *native_host;
+    uint64_t    native_va;
+    uint32_t    native_handle;
 } nvmtl_drv_native_buffer;
 
 typedef struct {
@@ -79,9 +88,43 @@ void nvmtl_vk_native_rec_free(nvmtl_drv_native_rec *rec);
 /* Latch the first ineligible-op reason. */
 void nvmtl_vk_native_rec_note_ineligible(nvmtl_drv_native_rec *rec, nvmtl_native_fallback why);
 
-/* Record a buffer bound at Metal buffer index `binding` (0..31). `host` is the CPU mapping of the bound slice. */
+/* Record a buffer bound at Metal buffer index `binding` (0..31). `host` is the CPU mapping of the bound slice.
+ * The trailing zero-copy fields are NULL/0 for a staged buffer or for a runtime-owned scratch binding. */
 void nvmtl_vk_native_rec_note_buffer(nvmtl_drv_native_rec *rec, uint32_t binding, const void *host,
-                                     size_t size, uint64_t vmid_a);
+                                     size_t size, uint64_t vmid_a,
+                                     void *native_buf, const void *native_host, uint64_t native_va,
+                                     uint32_t native_handle);
+
+/* ---- P0 zero-copy native-backed MTLBuffers ---------------------------------------------------------------- */
+
+/* Allocate a persistent VMID B BO for one plain StorageModeShared MTLBuffer in an opt-in native process.
+ * Returns an opaque nvmtl_native_buf * or NULL (not opt-in, not eligible, or the transport refused). The RADV
+ * copy is untouched and remains the RADV fallback. Never called on the default radv path. */
+void *nvmtl_vk_native_buf_create(void *owner, void *radv_map, size_t size);
+
+/* Immutable properties of the VMID B BO. The host map is also what -[MTLBuffer contents] returns. */
+void     *nvmtl_vk_native_buf_host(void *nb);
+uint64_t  nvmtl_vk_native_buf_va(void *nb);
+uint32_t  nvmtl_vk_native_buf_handle(void *nb);
+
+/* CPU may write the native copy (contents / didModifyRange / zero-fill): mark B authoritative. */
+void nvmtl_vk_native_buf_touch(void *nb);
+
+/* Coherence boundaries driven by the driver:
+ *   acquire   wait for any RADV in-flight user, copy A -> B when needed, hold a native reference until release
+ *   release   native submission retired (called on the runtime retirement thread before the user callback)
+ *   before_radv  drain native references, copy B -> A when needed, hold a RADV reference
+ *   after_radv   RADV submission retired, copy A -> B when needed, drop the RADV reference
+ *   abort_radv   RADV submission never started: drop the RADV reference without writing back */
+void nvmtl_vk_native_buf_acquire(void *nb);
+void nvmtl_vk_native_buf_release(void *nb, int ok);
+void nvmtl_vk_native_buf_before_radv(void *nb);
+void nvmtl_vk_native_buf_after_radv(void *nb, int ok);
+void nvmtl_vk_native_buf_abort_radv(void *nb);
+
+/* The MTLBuffer is being deallocated. Frees the VMID B BO now or defers it until every in-flight native/RADV
+ * reference has retired (never a GPU use-after-free). The opaque pointer is invalid afterwards. */
+void nvmtl_vk_native_buf_owner_released(void *nb);
 
 /* Record encodeSignalEvent / encodeWaitForEvent. `have_signaled`/`signaled` are the Metal event's current
  * signaledValue at record time. A wait not already satisfied by signaledValue or a promised prior native signal

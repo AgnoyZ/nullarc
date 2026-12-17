@@ -24,7 +24,9 @@ static void nvbt(const char *tag, int *count, int max);
         nvlog("newBufferWithBytesNoCopy: storage mode %d -> nil (a real driver ABORTS: storageModePrivate incompatible with ...WithBytes variant of newBuffer)", (int)sm);
         return nil; }
     if (!a0) {
+        const int prevNoNative = gNoNativeBuf; gNoNativeBuf = 1;
         NVMTLBuffer *z = (NVMTLBuffer *)[self newBufferWithLength:a1 options:a2];
+        gNoNativeBuf = prevNoNative;
         if (!z) { nvlog("newBufferWithBytesNoCopy: NULL pointer, %lu bytes: no buffer to stand in -> nil", (unsigned long)a1); return nil; }
         void *zc = [z contents];
         if (zc) { memset(zc, 0, a1); if (z->_shadow.map) [z didModifyRange:NSMakeRange(0, a1)]; }
