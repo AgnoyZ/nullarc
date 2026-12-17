@@ -2364,6 +2364,8 @@ static void nvmtl_log_compute_descriptor(MTLComputePipelineDescriptor *d) {
     ps->_attrT = nvmtl_air_max_tg(f);
     if (nvmtl_vk_compute_pipeline_create(f->_spirv.bytes, f->_spirv.length, &ps->_p)) {
         return nvmtl_fail(err, @"newComputePipelineState: vkCreateComputePipelines FAILED"); }
+    /* Stage 3 Phase 5: remember the AIR text only when the strict opt-in is active. Default path: no-op. */
+    if (f->_air.length) nvmtl_vk_compute_pipeline_attach_air(&ps->_p, f->_air.UTF8String);
     nvlog("newComputePipelineStateWithFunction: %s -> %p (%lu B of SPIR-V)",
           f->_fname.UTF8String, (__bridge void *)ps, (unsigned long)f->_spirv.length);
     nvmtl_vendor_attach_sass(self, ps, f);
