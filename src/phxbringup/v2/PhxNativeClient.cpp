@@ -77,7 +77,7 @@ IOReturn IOAccelPhxNativeClient::clientClose() {
     const int32_t pid = pid_ ? pid_ : proc_selfpid();
     // VCN contexts first: they hold the client's GPUVM identity, and vmidFree tears those page tables down.
     if (owner_ && connId_) owner_->vcn().clientClose(connId_);
-    for (uint32_t i = 0; i <= PHXN_VCN_MAX_CTX; i++) { vcnHandles_[i] = 0; vcnCoherent_[i] = false; }
+    for (uint32_t i = 0; i <= PHXN_VCN_MAX_CTX; i++) { vcnHandles_[i] = 0; vcnCoherent_[i] = false; vcnGpuVmBo_[i] = false; }
     if (vmid_ && owner_) {
         owner_->vmidFree(vmid_, table_.lastSeq());   // waits for the GPU, then tears the page tables down
         table_.setVmid(0);
@@ -102,7 +102,7 @@ IOReturn IOAccelPhxNativeClient::clientClose() {
 void IOAccelPhxNativeClient::free() {
     if (owner_ && connId_) {
         owner_->vcn().clientClose(connId_);   // idempotent if clientClose ran; keeps the Device quota exact
-        for (uint32_t i = 0; i <= PHXN_VCN_MAX_CTX; i++) { vcnHandles_[i] = 0; vcnCoherent_[i] = false; }
+        for (uint32_t i = 0; i <= PHXN_VCN_MAX_CTX; i++) { vcnHandles_[i] = 0; vcnCoherent_[i] = false; vcnGpuVmBo_[i] = false; }
     }
     if (vmid_ && owner_) {
         owner_->vmidFree(vmid_, table_.lastSeq());
@@ -177,6 +177,8 @@ IOReturn IOAccelPhxNativeClient::externalMethod(uint32_t selector, IOExternalMet
     case PHXN_SEL_VCN_STAGE_FW: return doVcnStageFw(a);
     case PHXN_SEL_VCN_ARENA_IO: return doVcnArena(a);
     case PHXN_SEL_VCN_BULK_IO: return doVcnBulk(a);
+    case PHXN_SEL_VCN_BO: return doVcnBo(a);
+    case PHXN_SEL_VCN_BO_IO: return doVcnBoIo(a);
     case PHXN_SEL_BOOT_BRINGUP: return doBootBringup(a);
     case PHXN_SEL_BOOT_FW_STAGE: return doBootFwStage(a);
     case PHXN_SEL_DBG_SMU: return doDbgSmu(a);
@@ -206,7 +208,7 @@ IOReturn IOAccelPhxNativeClient::doHello(IOExternalMethodArguments *a) {
     // never silently mask it.
     const uint64_t want = a->scalarInput[1];
     if (want & ~static_cast<uint64_t>(PHXN_HELLO_F_MINOR | PHXN_HELLO_F_SURFSHARE | PHXN_HELLO_F_LIVEDIAG |
-                                      PHXN_HELLO_F_VCN))
+                                      PHXN_HELLO_F_VCN | PHXN_HELLO_F_VCN_GPUVMB))
         return kIOReturnBadArgument;
     if (a->scalarInput[0] != PHXN_ABI_VERSION) return kIOReturnUnsupported;
     hello_ = true;
@@ -224,9 +226,13 @@ IOReturn IOAccelPhxNativeClient::doHello(IOExternalMethodArguments *a) {
     // VCN is granted only while debug.phx_vcn_vt is on, exactly like SURFSHARE: the bit means "usable now".
     const uint64_t vcn = (want & PHXN_HELLO_F_VCN) && owner_->vcnEnabled() ? static_cast<uint64_t>(PHXN_HELLO_F_VCN)
                                                                           : 0;
+    // Dynamic GPUVM BO capability additionally requires debug.phx_vcn_gpuvm (default 0, Stage 1/2).
+    const uint64_t vcnGpuVm = (want & PHXN_HELLO_F_VCN_GPUVMB) && owner_->vcnGpuVmEnabled()
+                                  ? static_cast<uint64_t>(PHXN_HELLO_F_VCN_GPUVMB)
+                                  : 0;
     vcnGranted_ = vcn != 0;
     a->scalarOutput[0] = PHXN_ABI_VERSION | ((want & PHXN_HELLO_F_MINOR) ? static_cast<uint64_t>(PHXN_ABI_MINOR) << 16 : 0) |
-                         surfShare | liveDiag | vcn;
+                         surfShare | liveDiag | vcn | vcnGpuVm;
     a->scalarOutput[1] = kKextBuild;
     a->scalarOutput[2] = PHXN_MAX_IBS;
     a->scalarOutput[3] = PHXN_VMID;
@@ -252,7 +258,8 @@ IOReturn IOAccelPhxNativeClient::doQueryInfo(IOExternalMethodArguments *a) {
     // version is advertised with it; a client that reads 0 falls back to the copy path without probing selector 23.
     inf.flags = PHXN_INFO_S1B_POSITIVE | PHXN_INFO_NATIVE_BOOT |
                 (owner_->surfShareEnabled() ? PHXN_INFO_SURFSHARE : 0u) |
-                (owner_->vcnEnabled() ? PHXN_INFO_VCN : 0u);
+                (owner_->vcnEnabled() ? PHXN_INFO_VCN : 0u) |
+                (owner_->vcnGpuVmEnabled() ? PHXN_INFO_VCN_GPUVMB : 0u);
     // reserved[3] carries the version of whichever additive feature is on. Both SURFSHARE and VCN are version 1,
     // so one word serves both; a client only reads it after the matching PHXN_INFO_* bit.
     inf.reserved[3] = owner_->vcnEnabled() ? PHXN_VCN_ABI
@@ -609,12 +616,13 @@ uint32_t IOAccelPhxNativeClient::vcnDevOf(uint32_t localHandle) const {
     return (localHandle >= 1 && localHandle <= PHXN_VCN_MAX_CTX) ? vcnHandles_[localHandle] : 0;
 }
 
-uint32_t IOAccelPhxNativeClient::vcnLocalAlloc(uint32_t devHandle, bool coherent) {
+uint32_t IOAccelPhxNativeClient::vcnLocalAlloc(uint32_t devHandle, bool coherent, bool gpuVmBo) {
     if (!devHandle) return 0;
     for (uint32_t i = 1; i <= PHXN_VCN_MAX_CTX; i++) {
         if (vcnHandles_[i] == 0) {
             vcnHandles_[i] = devHandle;
             vcnCoherent_[i] = coherent;
+            vcnGpuVmBo_[i] = gpuVmBo;
             return i;
         }
     }
@@ -626,6 +634,7 @@ void IOAccelPhxNativeClient::vcnLocalFree(uint32_t devHandle) {
         if (vcnHandles_[i] == devHandle) {
             vcnHandles_[i] = 0;
             vcnCoherent_[i] = false;
+            vcnGpuVmBo_[i] = false;
         }
 }
 
@@ -665,19 +674,26 @@ IOReturn IOAccelPhxNativeClient::doVcnCtx(IOExternalMethodArguments *a) {
     // table, and CtxInfo stays all-zero -- Device::create() rejects a non-zero pageTableBase in this mode.
     if (!owner_->powerAwake()) return kIOReturnNotReady;
     const bool coherentCtx = (in.flags & PHXN_VCN_F_COHERENT_MC) != 0;
+    const bool gpuVmBoCtx = (in.flags & PHXN_VCN_F_GPUVM_BO) != 0;
     phx::vcn::CtxInfo info{};
     info.vmid = 0;   // GPUVM mode: Device-assigned MMHUB VMID 8..15; coherent mode: vmid 0
     info.pid = static_cast<uint32_t>(proc_selfpid());
     if (!coherentCtx) {
-        if (!ensureVmid()) return kIOReturnNotReady;
-        phx::vm::Space *sp = owner_->space(vmid_);
-        if (!sp) return kIOReturnNoResources;
-        if (!sp->rootPhys) {
-            const phx::Status pr = owner_->spacePrepare(vmid_, 0x10000ull, phx::vm::kPageBytes);
-            if (pr != phx::Status::Ok) return statusToIor(pr);
+        if (gpuVmBoCtx) {
+            // Dynamic VCN GPUVM: no client GCVM Space and no arena; the Device supplies the shared kernel VCN
+            // page-table root and requires pageTableBase 0 (like coherent). Gate failure is returned by create().
+            info.pageTableBase = 0;
+        } else {
+            if (!ensureVmid()) return kIOReturnNotReady;
+            phx::vm::Space *sp = owner_->space(vmid_);
+            if (!sp) return kIOReturnNoResources;
+            if (!sp->rootPhys) {
+                const phx::Status pr = owner_->spacePrepare(vmid_, 0x10000ull, phx::vm::kPageBytes);
+                if (pr != phx::Status::Ok) return statusToIor(pr);
+            }
+            if (!sp->rootPhys) return kIOReturnNoResources;
+            info.pageTableBase = sp->rootPhys;
         }
-        if (!sp->rootPhys) return kIOReturnNoResources;
-        info.pageTableBase = sp->rootPhys;
     } else {
         info.pageTableBase = 0;   // coherent all-MC: no page table (the Device rejects a non-zero base)
     }
@@ -694,7 +710,8 @@ IOReturn IOAccelPhxNativeClient::doVcnCtx(IOExternalMethodArguments *a) {
     // The Device reports which address-space mode it actually created. A coherent all-MC context has no GPUVM
     // Space, so doVcnSubmit must skip the VA-side covered check; latch the mode with the local handle.
     const bool coherent = (out.reserved & PHXN_VCN_CTX_F_MC_ARENA) != 0;
-    const uint32_t local = vcnLocalAlloc(dev, coherent);
+    const bool gpuVmBo = (out.reserved & PHXN_VCN_CTX_F_GPUVM_BO) != 0;
+    const uint32_t local = vcnLocalAlloc(dev, coherent, gpuVmBo);
     if (!local) {
         (void)owner_->vcn().release(connId_, dev);   // the Device's per-connection cap is 8; never leak the slot
         return kIOReturnNoResources;
@@ -724,7 +741,7 @@ IOReturn IOAccelPhxNativeClient::doVcnSubmit(IOExternalMethodArguments *a) {
     bcopy(a->structureInput, &in, sizeof(in));
     const uint32_t dev = vcnDevOf(in.handle);
     if (!dev) return kIOReturnNotFound;
-    const bool coherent = vcnCoherent_[in.handle];
+    const bool coherent = vcnCoherent_[in.handle] || vcnGpuVmBo_[in.handle];
     in.handle = dev;
     if (!owner_->powerAwake()) return kIOReturnNotReady;
     // Default GPUVM mode: the IB must be inside an EXEC mapping this connection recorded, exactly like doSubmit.
@@ -850,6 +867,76 @@ IOReturn IOAccelPhxNativeClient::doVcnBulk(IOExternalMethodArguments *a) {
     const phx::Status r = owner_->vcn().arenaBulk(connId_, dev, in.arena_offset, pin.kva + pin.off, in.bytes,
                                                   in.op == PHXN_VCN_BULK_BO_TO_ARENA, &copied);
     table_.unpin(pin);   // the copy has returned: the BO may be freed again
+    return reply(r, copied, statusToIor(r));
+}
+
+// Selector 130: create/free/query one dynamic VCN GPUVM BO. Fails closed with kIOReturnUnsupported when
+// debug.phx_vcn_gpuvm is 0 (the default) or debug.phx_vcn_vt is 0. The context handle is connection-local and
+// mapped to the Device handle before entry; the BO handle returned is connection-local and never global.
+IOReturn IOAccelPhxNativeClient::doVcnBo(IOExternalMethodArguments *a) {
+    if (!hello_ || !vcnGranted_ || !owner_->vcnEnabled() || !owner_->vcnGpuVmEnabled())
+        return kIOReturnUnsupported;
+    if (!shape(a, 0, 0, sizeof(phxn_vcn_bo), sizeof(phxn_vcn_bo))) return kIOReturnBadArgument;
+    phxn_vcn_bo in;
+    bzero(&in, sizeof(in));
+    bcopy(a->structureInput, &in, sizeof(in));
+    const uint32_t local = in.handle;
+    if (local == 0 || local > PHXN_VCN_MAX_CTX) return kIOReturnBadArgument;
+    const uint32_t dev = vcnDevOf(local);
+    if (!dev) return kIOReturnNotFound;
+    in.handle = dev;
+    phxn_vcn_bo out;
+    bzero(&out, sizeof(out));
+    const phx::Status r = owner_->vcn().boControl(connId_, in, &out);
+    out.handle = local;
+    bcopy(&out, a->structureOutput, sizeof(out));
+    return statusToIor(r);
+}
+
+// Selector 131: bounded copy between one dynamic VCN GPUVM BO and a connection Sys BO staging range. The staging
+// BO is pinned under the BoTable lock only and the lock is dropped before Device::boCopy (same discipline as
+// selector 127). The VCN BO handle is resolved and bounds-checked under the Device lock.
+IOReturn IOAccelPhxNativeClient::doVcnBoIo(IOExternalMethodArguments *a) {
+    if (!hello_ || !vcnGranted_ || !owner_->vcnEnabled() || !owner_->vcnGpuVmEnabled())
+        return kIOReturnUnsupported;
+    if (!shape(a, 0, 0, sizeof(phxn_vcn_bo_io), sizeof(phxn_vcn_bo_io))) return kIOReturnBadArgument;
+    phxn_vcn_bo_io in;
+    bzero(&in, sizeof(in));
+    bcopy(a->structureInput, &in, sizeof(in));
+    phxn_vcn_bo_io out;
+    bzero(&out, sizeof(out));
+    out.handle = in.handle;
+    out.op = in.op;
+    out.bo_handle = in.bo_handle;
+    out.staging_handle = in.staging_handle;
+    out.bo_offset = in.bo_offset;
+    out.staging_offset = in.staging_offset;
+    out.bytes = in.bytes;
+    const auto reply = [&](phx::Status s, uint32_t copied, IOReturn ior) {
+        out.status = static_cast<uint32_t>(s);
+        out.copied = copied;
+        bcopy(&out, a->structureOutput, sizeof(out));
+        return ior;
+    };
+    for (uint32_t i = 0; i < 3; i++)
+        if (in.reserved[i] != 0) return reply(phx::Status::BadArgument, 0, kIOReturnBadArgument);
+    if ((in.op != PHXN_VCN_BO_IO_BO_TO_STAGING && in.op != PHXN_VCN_BO_IO_STAGING_TO_BO) || in.bytes == 0 ||
+        in.bytes > PHXN_VCN_BO_IO_MAX || (in.bo_offset & 3ull) || (in.staging_offset & 3ull) ||
+        in.bo_handle == 0 || in.staging_handle == 0)
+        return reply(phx::Status::BadArgument, 0, kIOReturnBadArgument);
+    const uint32_t local = in.handle;
+    if (local == 0 || local > PHXN_VCN_MAX_CTX) return reply(phx::Status::BadArgument, 0, kIOReturnBadArgument);
+    const uint32_t dev = vcnDevOf(local);
+    if (!dev) return reply(phx::Status::NotFound, 0, kIOReturnNotFound);
+    if (!owner_->powerAwake()) return reply(phx::Status::NotReady, 0, kIOReturnNotReady);
+    phx::mm::BoPin pin{};
+    const phx::Status ps = table_.pinSys(in.staging_handle, in.staging_offset, in.bytes, &pin);
+    if (ps != phx::Status::Ok) return reply(ps, 0, statusToIor(ps));
+    uint32_t copied = 0;
+    const bool toVm = in.op == PHXN_VCN_BO_IO_STAGING_TO_BO;
+    const phx::Status r = owner_->vcn().boCopy(connId_, dev, in.bo_handle, in.bo_offset, pin.kva + pin.off,
+                                               in.bytes, toVm, &copied);
+    table_.unpin(pin);
     return reply(r, copied, statusToIor(r));
 }
 

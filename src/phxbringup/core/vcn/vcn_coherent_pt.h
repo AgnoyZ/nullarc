@@ -34,9 +34,10 @@ public:
     static constexpr uint32_t kChunkPages = kChunkBytes / kPageBytes;  // 16 tables per chunk
     static constexpr uint64_t kWinBytes   = 2ull << 20;                // one leaf table covers 2 MiB
     // The table budget. A 2 MiB leaf window is one table, plus at most one table per directory level. The live
-    // Stage 10A geometry needs 64 arena leaf windows (128 MiB) + the fence window + root + PDB1 + PDB0 = 68; a
-    // worst case that straddles a 1 GiB boundary needs 70. 160 tables is > 300 MiB of mapped VA.
-    static constexpr uint32_t kMaxTables = 160u;
+    // Stage 10A coherent geometry needs 68 tables (128 MiB pool + fence). The same immutable root is also the
+    // Stage 1 shared VCN GPUVM table; 3072 tables (the GCVM Space budget) cover ~6 GiB of sparse 2 MiB windows
+    // across all dynamic BOs. Map calls fail closed with NoResources past this cap.
+    static constexpr uint32_t kMaxTables = 3072u;
     static constexpr uint32_t kMaxChunks = (kMaxTables + kChunkPages - 1) / kChunkPages;
     // The shell maps 8 x 16 MiB sys-page chunks + the fence page = 9 spans; keep headroom for the fallback path.
     static constexpr uint32_t kMaxSpans  = 16u;
@@ -65,6 +66,8 @@ public:
     // phx_os_mem_info fails or yields a bad physical page; NoResources past kMaxTables; NoMemory when a chunk
     // allocation fails (nothing is left allocated on any failure).
     Status build(phx_os_ctx *os, const Span *spans, uint32_t n);
+    // Create/clear an empty table with just a root (for dynamic-only use; build() with spans is the static form).
+    Status init(phx_os_ctx *os);
 
     // Frees every chunk. NO lock held. Safe to call twice and on a never-built table.
     void destroy();
@@ -77,12 +80,25 @@ public:
     // (an absent directory or an unmapped leaf). Allocation-free; for tests and diagnostics.
     uint64_t readEntry(uint64_t va, uint32_t level) const;
 
+    // ---- mutable dynamic mappings on the same shared root (Stage 1 VCN GPUVM BOs) ---------------------------
+    // These methods may allocate table chunks (phx_os_mem_alloc, may sleep): callers MUST hold NO phx_os_mutex
+    // and serialize table mutations themselves (the shell uses a gate, the Device lock is never held here).
+    // Both map forms validate the whole range first: page aligned, non-zero, inside 48 bits, inside the backing
+    // allocation, and no existing leaf in the range (a remap must unmap first). Every PTE/PDE line is flushed
+    // before returning; on any failure every leaf written by this call is rolled back to 0.
+    Status mapLocal(uint64_t va, uint64_t phys, uint64_t bytes);
+    Status mapMem(uint64_t va, const phx_os_mem *mem, uint64_t off, uint64_t bytes);
+    // Clears every mapped leaf in [va, va+bytes) and flushes each line. Unmapped leaves are skipped.
+    Status unmap(uint64_t va, uint64_t bytes);
+
 private:
     uint64_t *tableKva(uint32_t index) const;
     uint64_t  tablePhys(uint32_t index) const;
     uint64_t *tableForPhys(uint64_t phys) const;
     bool      ensureTable(uint32_t index);
     Status    walkAlloc(uint64_t va, uint64_t phys, uint64_t pteFlags);
+    Status    ensureRoot();
+    uint64_t *leafFor(uint64_t va, bool alloc, Status *errOut = nullptr);
 
     phx_os_ctx *os_ = nullptr;
     phx_os_mem *chunk_[kMaxChunks] = {};
