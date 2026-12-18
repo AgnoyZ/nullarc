@@ -2170,3 +2170,29 @@ test-native-render-g1-plan: $(TEST_BIN_DIR)/test_native_render_g1_plan
 	ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_native_render_g1_plan
 	@echo "test-native-render-g1-plan: OK (ASan+UBSan unit suite, 0 GPU submissions)"
 # ---- End Native Render G1 Plan ----
+
+# ---- Hardware Generalization Phase 1 (Item 126): RDNA3/3.5 profiles, VRAM planner, machine quirks & probe ----
+HW_GEN_SRCS = src/common/phx_hw_profiles.c \
+              src/common/phx_vram_policy.c \
+              src/common/phx_machine_quirks.c
+HW_GEN_HDRS = src/common/phx_hw_profiles.h \
+              src/common/phx_vram_policy.h \
+              src/common/phx_machine_quirks.h
+
+$(TEST_BIN_DIR)/test_hw_generalization: tests/test_hw_generalization.c $(HW_GEN_SRCS) $(HW_GEN_HDRS) Makefile | $(TEST_BIN_DIR)
+	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
+	    -fno-sanitize-recover=all -Isrc/common $< $(HW_GEN_SRCS) -o $@
+
+.PHONY: check-hw-gen-compile test-hw-gen
+check-hw-gen-compile:
+	$(CC) -std=c11 -Wall -Wextra -Werror -Isrc/common -fsyntax-only src/common/phx_hw_profiles.c
+	$(CC) -std=c11 -Wall -Wextra -Werror -Isrc/common -fsyntax-only src/common/phx_vram_policy.c
+	$(CC) -std=c11 -Wall -Wextra -Werror -Isrc/common -fsyntax-only src/common/phx_machine_quirks.c
+	$(CC) -std=c11 -Wall -Wextra -Werror -Isrc/common -fsyntax-only tests/test_hw_generalization.c
+	@echo "check-hw-gen-compile: OK (4 pure-C11 TUs, -Wall -Wextra -Werror, 0 warnings)"
+
+test-hw-gen: $(TEST_BIN_DIR)/test_hw_generalization
+	ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_hw_generalization
+	python3 -B tests/test_nullarc_probe_hw.py
+	@echo "test-hw-gen: OK (ASan+UBSan C11 suite + Python probe matrix tests)"
+# ---- End Hardware Generalization Phase 1 ----
