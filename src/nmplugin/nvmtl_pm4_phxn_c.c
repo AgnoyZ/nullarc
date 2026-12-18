@@ -200,13 +200,24 @@ int nvmtl_phxn_c_open(nvmtl_phxn_c **out, char *err, size_t err_len)
     }
     c->free_head = 0;
 
-    io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PhxBringup"));
-    if (!svc) { set_err(err, err_len, "PhxBringup service not found"); goto fail; }
-    const kern_return_t kr = IOServiceOpen(svc, mach_task_self(), PHXN_UC_TYPE, &c->connection);
-    IOObjectRelease(svc);
-    if (kr != KERN_SUCCESS || c->connection == IO_OBJECT_NULL) {
+    static const char *const kServices[] = { "NMXAccel", "PhxBringup" };
+    int found_any = 0;
+    for (size_t i = 0; i < sizeof(kServices) / sizeof(kServices[0]); i++) {
+        io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(kServices[i]));
+        if (!svc) continue;
+        found_any = 1;
+        const kern_return_t kr = IOServiceOpen(svc, mach_task_self(), PHXN_UC_TYPE, &c->connection);
+        IOObjectRelease(svc);
+        if (kr == KERN_SUCCESS && c->connection != IO_OBJECT_NULL) break;
         c->connection = IO_OBJECT_NULL;
-        set_err(err, err_len, "IOServiceOpen(PhxBringup) failed");
+        if (i == 0 && kr == kIOReturnNotPermitted) {
+            set_err(err, err_len, "IOServiceOpen(NMXAccel) not permitted");
+            goto fail;
+        }
+    }
+    if (!found_any) { set_err(err, err_len, "NMXAccel/PhxBringup service not found"); goto fail; }
+    if (c->connection == IO_OBJECT_NULL) {
+        set_err(err, err_len, "IOServiceOpen(NMXAccel/PhxBringup) failed");
         goto fail;
     }
 

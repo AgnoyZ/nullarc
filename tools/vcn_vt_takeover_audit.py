@@ -462,6 +462,7 @@ def audit_source_tree(repo_root: Path) -> Dict[str, Any]:
     phxvcnvt_m = repo_root / "src/nmplugin/phxvcnvt.m"
     vcn_transport = repo_root / "src/vcn/phx_vcn_userclient_transport.cpp"
     nvmtl_vk = repo_root / "src/nmplugin/nvmtl_vk.c"
+    nvmtl_pm4_phxn = repo_root / "src/nmplugin/nvmtl_pm4_phxn_c.c"
     phx_accel = repo_root / "src/phxaccel/accel/nvrm-accel.cpp"
 
     if nvmtl_device.is_file():
@@ -473,7 +474,7 @@ def audit_source_tree(repo_root: Path) -> Dict[str, Any]:
         )
         # More precise: check if nvmtl_nmxvt_register is called inside any constructor
         ctor_calls_nmxvt = False
-        for m in re.finditer(r"__attribute__\(\(constructor\)\)[^{]*\{", src):
+        for m in re.finditer(r"__attribute__\(\(constructor(?:\s*\([^)]*\))?\)\)[^{]*\{", src):
             body = _balanced_braces(src, m.end() - 1)
             if "nvmtl_nmxvt_register" in body:
                 ctor_calls_nmxvt = True
@@ -546,12 +547,17 @@ def audit_source_tree(repo_root: Path) -> Dict[str, Any]:
 
     if nvmtl_vk.is_file():
         src = nvmtl_vk.read_text(encoding="utf-8", errors="replace")
-        direct_phx_mark = bool(
-            re.search(
-                r"nvmtl_phx_mark_open[\s\S]{0,400}IOServiceMatching\(\"PhxBringup\"\)",
-                src,
+        m_mark = re.search(r"static void nvmtl_phx_mark_open\(void\)\s*\{", src)
+        mark_body = _balanced_braces(src, m_mark.end() - 1) if m_mark else ""
+        # Direct PhxBringup open without trying NMXAccel first:
+        mark_tries_nmx_first = (
+            '"NMXAccel"' in mark_body
+            and (
+                '"PhxBringup"' not in mark_body
+                or mark_body.find('"NMXAccel"') < mark_body.find('"PhxBringup"')
             )
         )
+        direct_phx_mark = bool(mark_body) and not mark_tries_nmx_first
         checks["nvmtl_vk_mark_opens_phxbringup_directly"] = direct_phx_mark
         if direct_phx_mark:
             findings.append(
@@ -564,6 +570,32 @@ def audit_source_tree(repo_root: Path) -> Dict[str, Any]:
                         "Sandboxed processes such as VTDecoderXPCService and WebKit.GPU "
                         "deny direct IOServiceOpen(PhxBringup) -> IOAccelPhxNativeClient "
                         "(only IOAccelerator / NMXAccel is permitted by system.sb)."
+                    ),
+                }
+            )
+
+    if nvmtl_pm4_phxn.is_file():
+        src = nvmtl_pm4_phxn.read_text(encoding="utf-8", errors="replace")
+        m_open = re.search(r"int nvmtl_phxn_c_open\([^)]*\)\s*\{", src)
+        open_body = _balanced_braces(src, m_open.end() - 1) if m_open else ""
+        pm4_tries_nmx_first = (
+            '"NMXAccel"' in open_body
+            and (
+                '"PhxBringup"' not in open_body
+                or open_body.find('"NMXAccel"') < open_body.find('"PhxBringup"')
+            )
+        )
+        checks["nvmtl_pm4_phxn_opens_nmxaccel_first"] = pm4_tries_nmx_first
+        if open_body and not pm4_tries_nmx_first:
+            findings.append(
+                {
+                    "id": "VCN-TAKEOVER-02C",
+                    "severity": "high",
+                    "title": "nvmtl_phxn_c_open() opens PhxBringup directly instead of NMXAccel first",
+                    "file": "src/nmplugin/nvmtl_pm4_phxn_c.c",
+                    "detail": (
+                        "Sandboxed processes deny direct IOServiceOpen(PhxBringup) -> "
+                        "IOAccelPhxNativeClient; try NMXAccel first."
                     ),
                 }
             )
