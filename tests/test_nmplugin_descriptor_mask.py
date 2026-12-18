@@ -29,7 +29,10 @@ PATCH = ROOT / "tools/build34_refresh_descriptor.patch"
 # Re-pinned for P2 native compute 2D linear textures + samplers (Set-0 mixed
 # descriptor layout, T#/S# encoding, and staged texture read/writeback); the
 # descriptor refresh patch context is unchanged.
-BASELINE_SHA256 = "10fd3a899c6f83cd7611d0e97f0259fc55bcc20190d1b34e019a77060e57b133"
+# Re-pinned for P3B native blit wiring (independent NVMTL_BLIT_BACKEND=native
+# opt-in gate, CP-DMA blit record/commit on shared IP_COMPUTE async ring, and
+# blit telemetry counters); the descriptor refresh patch context is unchanged.
+BASELINE_SHA256 = "7a63bae1709187c1ffec2ec6888df4b1d73843de0bce2d1f23047cac08c629dd"
 
 
 def function(text, signature):

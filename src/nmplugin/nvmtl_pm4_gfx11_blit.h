@@ -436,6 +436,169 @@ nvmtl_blit_status nvmtl_pm4_gfx11_blit_validate_ib(const uint32_t *ib, size_t dw
                                                    nvmtl_blit_ib_stats *out_stats,
                                                    size_t *bad_at);
 
+/* ---- P3B: Opt-in Env Gate, Fail-Closed Eligibility, Telemetry & 2D Linear Sub-Rect Helpers ------------------- */
+
+typedef enum {
+    NVMTL_BLIT_BACKEND_RADV   = 0,  /* default when unset or "radv"; 100% unchanged RADV blit path */
+    NVMTL_BLIT_BACKEND_NATIVE = 1   /* opt-in GFX11 MEC CP-DMA blit on the shared VMID B compute ring */
+} nvmtl_blit_backend;
+
+typedef enum {
+    NVMTL_BLIT_FB_NONE = 0,         /* eligible / not a fallback */
+    NVMTL_BLIT_FB_DISABLED,         /* NVMTL_BLIT_BACKEND unset, "radv", or unrecognized */
+    NVMTL_BLIT_FB_EXCLUDED_PROCESS, /* WindowServer / loginwindow / CoreDisplay / Dock / WindowManager */
+    NVMTL_BLIT_FB_NOT_INITIALISED,  /* native VMID B runtime could not open or submit */
+    NVMTL_BLIT_FB_MISSING_GPUVA,    /* buffer/texture backing lacks a live persistent VMID B BO/GPUVA */
+    NVMTL_BLIT_FB_TILED,            /* texture is optimal-tiled, IOSurface, view, alias, or non-linear */
+    NVMTL_BLIT_FB_UNSUPPORTED_FMT,  /* compressed, depth-stencil, or unsupported pixel format / bpp mismatch */
+    NVMTL_BLIT_FB_MULTISAMPLE,      /* sample_count > 1 */
+    NVMTL_BLIT_FB_TEXTURE_TYPE,     /* not MTLTextureType2D (e.g. 1D, 3D, cube, array, texture buffer) */
+    NVMTL_BLIT_FB_MIP_LEVEL,        /* mip level != 0 or texture has mipmapLevelCount > 1 */
+    NVMTL_BLIT_FB_ARRAY_SLICE,      /* array slice != 0, depth/z != 0/1, or arrayLength > 1 */
+    NVMTL_BLIT_FB_UNALIGNED,        /* fillBuffer dst/size not 4B-aligned */
+    NVMTL_BLIT_FB_OVERLAP,          /* overlapping src/dst ranges (or uint64 wrap / OOB) */
+    NVMTL_BLIT_FB_INELIGIBLE_OP,    /* unsupported blit encoder op (e.g. generateMipmaps, resolveCounters) */
+    NVMTL_BLIT_FB_LIMIT,            /* exceeds max batched ops, max buffer bindings, or IB capacity */
+    NVMTL_BLIT_FB_VMID_GATE,        /* VMID A poison hit or address outside VMID B arena */
+    NVMTL_BLIT_FB_REASON_COUNT
+} nvmtl_blit_fallback_reason;
+
+typedef struct {
+    uint64_t blits_native_ok;
+    uint64_t blits_native_fallback;
+    uint64_t blits_native_fallback_reasons[NVMTL_BLIT_FB_REASON_COUNT];
+    uint64_t blits_native_copy_buf;
+    uint64_t blits_native_fill_buf;
+    uint64_t blits_native_buf_to_tex;
+    uint64_t blits_native_tex_to_buf;
+    uint64_t blits_native_tex_to_tex;
+    uint64_t blits_native_cb_submitted;
+    uint64_t blits_native_bytes;
+} NVMTLNativeBlitStats;
+
+typedef NVMTLNativeBlitStats nvmtl_native_blit_stats;
+
+/* Parse NVMTL_BLIT_BACKEND. Only the exact lowercase string "native" enables native blits; NULL, empty, "radv",
+ * or any other string returns NVMTL_BLIT_BACKEND_RADV (fail-closed). */
+static inline nvmtl_blit_backend nvmtl_blit_backend_parse(const char *value)
+{
+    if (value && strcmp(value, "native") == 0) return NVMTL_BLIT_BACKEND_NATIVE;
+    return NVMTL_BLIT_BACKEND_RADV;
+}
+
+/* Full per-process selection for NVMTL_BLIT_BACKEND. Excluded compositor/graphics processes always stay on RADV
+ * regardless of env value. */
+static inline nvmtl_blit_backend nvmtl_blit_backend_select(const char *progname, const char *env_value,
+                                                           nvmtl_blit_fallback_reason *why)
+{
+    if (why) *why = NVMTL_BLIT_FB_NONE;
+    if (nvmtl_compute_backend_excluded_process(progname)) {
+        if (why && nvmtl_blit_backend_parse(env_value) == NVMTL_BLIT_BACKEND_NATIVE)
+            *why = NVMTL_BLIT_FB_EXCLUDED_PROCESS;
+        return NVMTL_BLIT_BACKEND_RADV;
+    }
+    if (nvmtl_blit_backend_parse(env_value) != NVMTL_BLIT_BACKEND_NATIVE) {
+        if (why && env_value && env_value[0]) *why = NVMTL_BLIT_FB_DISABLED;
+        return NVMTL_BLIT_BACKEND_RADV;
+    }
+    return NVMTL_BLIT_BACKEND_NATIVE;
+}
+
+const char *nvmtl_blit_fallback_reason_name(nvmtl_blit_fallback_reason r);
+
+static inline void nvmtl_native_blit_stats_reset(nvmtl_native_blit_stats *s)
+{
+    if (s) memset(s, 0, sizeof *s);
+}
+
+static inline void nvmtl_native_blit_stats_note_fallback(nvmtl_native_blit_stats *s,
+                                                         nvmtl_blit_fallback_reason r)
+{
+    if (!s) return;
+    if (r >= NVMTL_BLIT_FB_REASON_COUNT) r = NVMTL_BLIT_FB_INELIGIBLE_OP;
+    s->blits_native_fallback++;
+    s->blits_native_fallback_reasons[r]++;
+}
+
+/* Pure-C 2D linear texture blit geometry descriptor (no ObjC/Metal/Vulkan dependencies). */
+typedef struct {
+    uint64_t gpu_va;        /* base VMID B GPUVA of backing buffer */
+    uint64_t buf_size;      /* total backing buffer size in bytes */
+    uint64_t base_offset;   /* byte offset of texel (0,0) in backing buffer */
+    uint32_t bytes_per_row; /* linear row stride in bytes */
+    uint32_t width;         /* texture width in pixels */
+    uint32_t height;        /* texture height in pixels */
+    uint32_t bpp;           /* bytes per pixel (1, 2, 4, 8, or 16) */
+    uint32_t mip_levels;    /* total mip levels (must be 1) */
+    uint32_t array_length;  /* total array slices (must be 1) */
+    uint32_t sample_count;  /* MSAA sample count (must be 1) */
+    int      is_2d;         /* 1 iff plain MTLTextureType2D */
+    int      is_linear;     /* 1 iff directly backed by a linear VMID B buffer (not tiled/bufCopy/IOSurface) */
+    int      is_compressed; /* 1 if block-compressed (bw > 1 || bh > 1) */
+    int      is_depth_stencil; /* 1 if depth or stencil format */
+    int      format_supported; /* 1 if pixel format maps to a supported GFX11 linear color format */
+} nvmtl_blit_tex2d_info;
+
+typedef struct {
+    uint64_t src_va;        /* VMID B GPUVA of row 0 start */
+    uint64_t dst_va;        /* VMID B GPUVA of row 0 start */
+    uint64_t src_stride;    /* bytes between consecutive source rows */
+    uint64_t dst_stride;    /* bytes between consecutive destination rows */
+    uint64_t row_bytes;     /* width * bpp */
+    uint32_t rows;          /* height */
+    uint64_t total_bytes;   /* row_bytes * rows */
+    int      contiguous;    /* 1 iff src_stride == row_bytes && dst_stride == row_bytes (single 1D copy!) */
+} nvmtl_blit_2d_span;
+
+/* Validate a 2D linear texture descriptor for a subresource (slice, level) and rectangle (ox, oy, oz, w, h, d).
+ * Returns NVMTL_BLIT_FB_NONE when eligible, or the exact fail-closed fallback reason. */
+nvmtl_blit_fallback_reason nvmtl_blit_check_tex2d_rect(const nvmtl_blit_tex2d_info *tex,
+                                                       uint32_t slice, uint32_t level,
+                                                       uint32_t ox, uint32_t oy, uint32_t oz,
+                                                       uint32_t w, uint32_t h, uint32_t d);
+
+/* Compute and validate the exact 1D/2D linear byte span for Buffer -> 2D Linear Texture. */
+nvmtl_blit_fallback_reason nvmtl_blit_plan_buf_to_tex2d(uint64_t buf_va, uint64_t buf_size,
+                                                        uint64_t buf_offset, uint64_t buf_bpr,
+                                                        uint64_t buf_bpi,
+                                                        const nvmtl_blit_tex2d_info *dst_tex,
+                                                        uint32_t dst_slice, uint32_t dst_level,
+                                                        uint32_t dx, uint32_t dy, uint32_t dz,
+                                                        uint32_t w, uint32_t h, uint32_t d,
+                                                        nvmtl_blit_2d_span *out_span);
+
+/* Compute and validate the exact 1D/2D linear byte span for 2D Linear Texture -> Buffer. */
+nvmtl_blit_fallback_reason nvmtl_blit_plan_tex2d_to_buf(const nvmtl_blit_tex2d_info *src_tex,
+                                                        uint32_t src_slice, uint32_t src_level,
+                                                        uint32_t sx, uint32_t sy, uint32_t sz,
+                                                        uint32_t w, uint32_t h, uint32_t d,
+                                                        uint64_t buf_va, uint64_t buf_size,
+                                                        uint64_t buf_offset, uint64_t buf_bpr,
+                                                        uint64_t buf_bpi,
+                                                        nvmtl_blit_2d_span *out_span);
+
+/* Compute and validate the exact 1D/2D linear byte span for 2D Linear Texture -> 2D Linear Texture.
+ * `same_format` must be non-zero (matching pixel format / bpp). Rejects overlapping ranges fail-closed. */
+nvmtl_blit_fallback_reason nvmtl_blit_plan_tex2d_to_tex2d(const nvmtl_blit_tex2d_info *src_tex,
+                                                          uint32_t src_slice, uint32_t src_level,
+                                                          uint32_t sx, uint32_t sy, uint32_t sz,
+                                                          uint32_t w, uint32_t h, uint32_t d,
+                                                          const nvmtl_blit_tex2d_info *dst_tex,
+                                                          uint32_t dst_slice, uint32_t dst_level,
+                                                          uint32_t dx, uint32_t dy, uint32_t dz,
+                                                          int same_format,
+                                                          nvmtl_blit_2d_span *out_span);
+
+/* Exact IB dword count to emit a 2D linear span (coalesces contiguous spans into one 1D copy). */
+nvmtl_blit_status nvmtl_pm4_gfx11_span2d_estimate_dwords(const nvmtl_blit_2d_span *span,
+                                                         int raw_wait,
+                                                         size_t *out_dwords);
+
+/* Emit a 2D linear span as 1 or `rows` CP-DMA copy ops (without emitting extra barriers). Atomic on failure. */
+nvmtl_blit_status nvmtl_pm4_gfx11_emit_span2d(nvmtl_pm4_cmd *c,
+                                              const nvmtl_blit_2d_span *span,
+                                              int raw_wait);
+
 #ifdef __cplusplus
 } /* extern "C" */
 #endif

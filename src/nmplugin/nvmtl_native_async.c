@@ -1856,6 +1856,105 @@ rollback:
     return fail_st;
 }
 
+nvmtl_pm4_status nvmtl_native_async_submit_raw_ib(nvmtl_native_async *rt,
+                                                  const uint32_t *ib, size_t ib_dwords,
+                                                  const uint64_t *poison_va, const uint64_t *poison_size,
+                                                  uint32_t n_poison,
+                                                  nvmtl_native_event *wait_event, uint64_t wait_value,
+                                                  nvmtl_native_event *signal_event, uint64_t signal_value,
+                                                  nvmtl_native_async_complete_fn on_complete, void *user,
+                                                  uint64_t *out_seqno)
+{
+    if (out_seqno) *out_seqno = 0;
+    if (!rt || !ib || ib_dwords < 2u || ib_dwords > NVMTL_NATIVE_ASYNC_IB_DWORDS) return NVMTL_PM4_ERR_ARG;
+    if (n_poison > 0u && (!poison_va || !poison_size)) return NVMTL_PM4_ERR_ARG;
+    if (ib[ib_dwords - 2u] != NVMTL_PM4_VERIFIED_CLEAR_NOP ||
+        ib[ib_dwords - 1u] != NVMTL_PM4_VERIFIED_CLEAR_NOP)
+        return NVMTL_PM4_ERR_STATE;
+
+    pthread_mutex_lock(&rt->lock);
+    if (!rt->opened || rt->closing) {
+        pthread_mutex_unlock(&rt->lock);
+        return NVMTL_PM4_ERR_STATE;
+    }
+    for (uint32_t i = 0; i < n_poison; i++) {
+        if (poison_va[i] && poison_size[i]) {
+            if (!async_poison_add(rt, poison_va[i], poison_size[i])) {
+                pthread_mutex_unlock(&rt->lock);
+                return NVMTL_PM4_ERR_STATE;
+            }
+        }
+    }
+    size_t bad_at = 0;
+    if (async_ib_scan_poison(rt, ib, ib_dwords, &bad_at)) {
+        rt->stats.vmid_refusals++;
+        pthread_mutex_unlock(&rt->lock);
+        return NVMTL_PM4_ERR_STATE;
+    }
+    while (rt->count >= NVMTL_NATIVE_ASYNC_DEPTH && !rt->closing) {
+        if (tls_in_async_callback) {
+            pthread_mutex_unlock(&rt->lock);
+            return NVMTL_PM4_ERR_STATE;
+        }
+        rt->stats.backpressure_waits++;
+        pthread_cond_wait(&rt->cond_progress, &rt->lock);
+    }
+    if (rt->closing || rt->count >= NVMTL_NATIVE_ASYNC_DEPTH) {
+        pthread_mutex_unlock(&rt->lock);
+        return NVMTL_PM4_ERR_STATE;
+    }
+
+    const uint32_t slot_index = (rt->head + rt->count) % NVMTL_NATIVE_ASYNC_DEPTH;
+    async_slot *s = &rt->slots[slot_index];
+    if (s->in_use || !s->ib_cpu || ib_dwords > s->ib_capacity_dwords) {
+        pthread_mutex_unlock(&rt->lock);
+        return ib_dwords > s->ib_capacity_dwords ? NVMTL_PM4_ERR_OVERFLOW : NVMTL_PM4_ERR_STATE;
+    }
+    async_slot_reset_transient(s);
+    memcpy(s->ib_cpu, ib, ib_dwords * sizeof(uint32_t));
+    s->ib_dwords = ib_dwords;
+    s->wait_event = wait_event;
+    s->wait_value = wait_value;
+    s->signal_event = signal_event;
+    s->signal_value = signal_value;
+    s->on_complete = on_complete;
+    s->user = user;
+    s->status = NVMTL_PM4_OK;
+    s->submit_failed = 0;
+    s->submitted = 0;
+    s->seqno = 0;
+    s->enqueue_ns = mono_ns();
+    s->in_use = 1;
+    rt->stats.submits++;
+    rt->stats.ib_dwords_total += ib_dwords;
+
+    const int can_submit = (rt->n_submitted == rt->count) &&
+        (!s->wait_event || nvmtl_native_event_value(s->wait_event) >= s->wait_value);
+    if (can_submit) {
+        uint64_t seq = 0;
+        const int ok = rt->t.submit_ib(rt->t.ctx, rt->ctx_id, s->ib_gpu_va, (uint32_t)s->ib_dwords,
+                                       NVMTL_PM4_IP_COMPUTE, &seq);
+        s->submitted = 1;
+        s->submit_ns = mono_ns();
+        if (ok && seq) {
+            s->seqno = seq;
+            if (out_seqno) *out_seqno = seq;
+        } else {
+            s->submit_failed = 1;
+            s->status = NVMTL_PM4_ERR_TRANSPORT;
+            if (out_seqno) *out_seqno = 0;
+        }
+        rt->n_submitted++;
+    } else {
+        rt->stats.deferred++;
+        if (out_seqno) *out_seqno = 0;
+    }
+    rt->count++;
+    pthread_cond_signal(&rt->cond_work);
+    pthread_mutex_unlock(&rt->lock);
+    return NVMTL_PM4_OK;
+}
+
 /* ---- poll / wait / stats --------------------------------------------------------------------------------------- */
 
 int nvmtl_native_async_poll(nvmtl_native_async *rt, uint32_t *out_completed)
