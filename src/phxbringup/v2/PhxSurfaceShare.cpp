@@ -528,11 +528,14 @@ IOReturn IOAccelPhxNativeClient::doSurfShare(IOExternalMethodArguments *a) {
         }
         break;
     }
-    case PHXN_SS_OP_RELEASE:
+    case PHXN_SS_OP_RELEASE: {
         // The ONLY release path for a Shared Bo; an ordinary BOFREE refuses Shared, so a grant cannot be dropped
         // from under the other client or the display by the wrong selector.
-        r = table_.releaseShared(in.bo_handle, table_.lastSeq());
+        // Releasing a mapped shared BO unmaps its PTEs and issues a GCVM TLB flush (GC MMIO) if bound to a HW VMID.
+        PhxBringup::GfxoffGuard gfx(owner_);
+        r = gfx.ok ? table_.releaseShared(in.bo_handle, table_.lastSeq()) : phx::Status::Busy;
         break;
+    }
     case PHXN_SS_OP_ARM: {
         // `seq` must be one of THIS connection's real scheduler tickets (recorded only when Scheduler::submit
         // returned Ok). The CPU-simulated path (no GPU) never records one, so it can never arm a version, and a
