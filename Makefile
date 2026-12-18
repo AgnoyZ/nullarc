@@ -790,6 +790,37 @@ stage3-air-nir-phase8-dry-run: $(TEST_BIN_DIR)/test_air_nir_loader
 	    MESA_DIR=$(MESA_DIR) MESA_BUILD=$(MESA_BUILD) nice -n 15 python3 -B tests/test_stage3_phase8.py; \
 	fi
 
+# Stage 3 Phase 9: opt-in AIR -> NIR -> ACO Vertex (!air.vertex -> GFX11 NGG-VS) & Fragment (!air.fragment -> GFX11 PS)
+# graphics shader compiler extension, 4 MIT synthetic G1 WindowServer fixtures, and 3D Pipeline/SPIR-V cache audit.
+#
+#   check-stage3-air-nir-phase9       ALWAYS runs. Source/contract tests for VS/PS opt-in lowering & GFX11 register
+#                                     metadata, 4 MIT graphics fixtures, fail-closed compute separation, Makefile
+#                                     targets, and RAW privacy audit; with MESA_DIR/MESA_BUILD set it also builds
+#                                     libnullarc_air_nir.dylib + air_nir_phase1, verifies nm -gU / otool -L, and
+#                                     compiles all 4 VS/PS fixtures through G1/G2 Wave32 with zero ACO diagnostics.
+#
+#   test-stage3-phase9                Alias for check-stage3-air-nir-phase9.
+#
+#   stage3-air-nir-phase9-dry-run     Runs only when MESA_DIR and MESA_BUILD are set. Builds the dylib + harness
+#                                     and runs the host-only Phase 9 graphics suite. NEVER passes --live; skips
+#                                     cleanly (exit 0) when either variable is unset.
+.PHONY: check-stage3-air-nir-phase9 test-stage3-phase9
+check-stage3-air-nir-phase9:
+	python3 -B tests/test_stage3_phase9_graphics.py
+	@echo "check-stage3-air-nir-phase9: OK (VS/PS graphics extension + 4 MIT fixtures + privacy, no Mesa needed)"
+
+test-stage3-phase9: check-stage3-air-nir-phase9
+
+.PHONY: stage3-air-nir-phase9-dry-run
+stage3-air-nir-phase9-dry-run:
+	@if [ -z "$(MESA_DIR)" ] || [ -z "$(MESA_BUILD)" ]; then \
+	    echo "stage3-air-nir-phase9-dry-run: set MESA_DIR and MESA_BUILD (see docs/STAGE3-AIR-NIR-POC.md §2); skipping."; \
+	    exit 0; \
+	else \
+	    MESA_DIR=$(MESA_DIR) MESA_BUILD=$(MESA_BUILD) nice -n 15 sh $(STAGE3_POC_DIR)/build_dylib.sh $(STAGE3_P5_DYLIB) && \
+	    MESA_DIR=$(MESA_DIR) MESA_BUILD=$(MESA_BUILD) nice -n 15 python3 -B tests/test_stage3_phase9_graphics.py; \
+	fi
+
 # Stage 1B's standalone probe. It links the encoder and the live PhxBringup transport, so it can submit GPU work;
 # the ONLY target that runs it here is `native-compute-probe-dry-run`, which passes --dry-run: the probe returns
 # before the first IOKit call, so it encodes and walks the IB and opens no device. Never run the binary without
@@ -1132,6 +1163,7 @@ test: $(TESTS) build/phx_surface_accept
 	python3 -B tests/test_stage3_phase6.py
 	python3 -B tests/test_stage3_phase7.py
 	python3 -B tests/test_stage3_phase8.py
+	python3 -B tests/test_stage3_phase9_graphics.py
 	python3 -B tests/test_nmplugin_cswave32_mock.py
 	python3 -B tests/test_build34_wait_deadline.py
 	python3 -B tests/test_build34_ring_backpressure.py

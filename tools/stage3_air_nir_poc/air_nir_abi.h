@@ -33,15 +33,23 @@ enum {
    AIR_NIR_ERR_NOMEM = -7,
 };
 
-/* One compile request. `stage` is 1 for compute; the field exists so a later graphics phase can extend the ABI
- * without changing the signature. */
+/* One compile request. `stage` selects the shader stage:
+ *   AIR_NIR_STAGE_COMPUTE  (1) - !air.kernel   -> GFX11 Wave32 CS (default)
+ *   AIR_NIR_STAGE_VERTEX   (2) - !air.vertex   -> GFX11 Wave32 NGG-VS (opt-in)
+ *   AIR_NIR_STAGE_FRAGMENT (3) - !air.fragment -> GFX11 Wave32 PS (opt-in)
+ */
+#define AIR_NIR_STAGE_COMPUTE   1u
+#define AIR_NIR_STAGE_VERTEX    2u
+#define AIR_NIR_STAGE_FRAGMENT  3u
+
 #define AIR_NIR_OPT_ALLOW_TEXTURES 1u
+#define AIR_NIR_OPT_ALLOW_GRAPHICS 2u
 
 typedef struct {
-   uint32_t stage;      /* 1 = compute (the only value Phase 1 accepts) */
-   uint32_t wave_size;  /* must be 32: Apple NN kernels are wave32 and gfx1103 is validated at 32 */
-   uint32_t tg[3];      /* workgroup size; must match the AIR metadata's threads_per_threadgroup */
-   uint32_t flags;      /* 0 = pure-buffer only (default); AIR_NIR_OPT_ALLOW_TEXTURES = opt-in 2D textures */
+   uint32_t stage;      /* AIR_NIR_STAGE_COMPUTE (1), _VERTEX (2), or _FRAGMENT (3) */
+   uint32_t wave_size;  /* must be 32: gfx1103 is validated at Wave32 */
+   uint32_t tg[3];      /* compute workgroup size (non-zero for compute; ignored for graphics) */
+   uint32_t flags;      /* 0 = pure-buffer compute only (default); AIR_NIR_OPT_ALLOW_{TEXTURES,GRAPHICS} */
 } air_nir_opts;
 
 /* The four statistics §7.5 requires, followed by the fields the PM4 encoder actually needs. The first four are
@@ -84,6 +92,27 @@ typedef struct {
     * fill the table BO without re-deriving the layout. */
    uint32_t uses_arg_buffer;   /* 1 when the indirect argument-table ABI is in use */
    uint32_t arg_buffer_bytes;  /* size of the argument table BO in bytes; 0 when uses_arg_buffer == 0 */
+
+   /* --- extension: Phase 9 Graphics (GFX11 NGG-VS & PS) register metadata ---
+    * Populated when stage is AIR_NIR_STAGE_VERTEX or AIR_NIR_STAGE_FRAGMENT; all zero for compute. */
+   uint32_t stage;                    /* AIR_NIR_STAGE_{COMPUTE,VERTEX,FRAGMENT} */
+   uint32_t rsrc4;                    /* SPI_SHADER_PGM_RSRC4_{GS,PS} */
+   uint32_t spi_vs_out_config;        /* VS: SPI_VS_OUT_CONFIG (VS_EXPORT_COUNT / NO_PC_EXPORT) */
+   uint32_t spi_shader_pos_format;    /* VS: SPI_SHADER_POS_FORMAT */
+   uint32_t pa_cl_vs_out_cntl;        /* VS: PA_CL_VS_OUT_CNTL */
+   uint32_t vs_param_exports;         /* VS: exported varying count (VARYING_SLOT_VAR0..N) */
+   uint32_t vs_has_attr_ring;         /* VS: 1 when user SGPRs include the 4-dw GFX11 attribute-ring V# */
+   uint32_t spi_ps_input_ena;         /* PS: SPI_PS_INPUT_ENA (always non-zero on GFX11) */
+   uint32_t spi_ps_input_addr;        /* PS: SPI_PS_INPUT_ADDR */
+   uint32_t spi_ps_in_control;        /* PS: SPI_PS_IN_CONTROL (NUM_INTERP | PS_W32_EN) */
+   uint32_t spi_shader_col_format;    /* PS: SPI_SHADER_COL_FORMAT (e.g. FP16_ABGR for MRT0) */
+   uint32_t cb_shader_mask;           /* PS: CB_SHADER_MASK (0xF for MRT0) */
+   uint32_t spi_baryc_cntl;           /* PS: SPI_BARYC_CNTL */
+   uint32_t db_shader_control;        /* PS: DB_SHADER_CONTROL (KILL_ENABLE / Z_ORDER) */
+   uint32_t n_ps_input_cntl;          /* PS: count of SPI_PS_INPUT_CNTL_i entries */
+   uint32_t ps_input_cntl[16];        /* PS: SPI_PS_INPUT_CNTL_0..15 (OFFSET | FLAT_SHADE) */
+   uint32_t has_discard;              /* PS: 1 if shader executes air.discard_fragment / nir_demote */
+   uint32_t has_textures;             /* 1 if shader uses Set-0 T#/S# descriptor table */
 } air_nir_stats;
 
 /* One entry of the overflow argument table, for callers that fill its BO. `index` is the slot among arguments of
