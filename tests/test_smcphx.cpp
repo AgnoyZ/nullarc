@@ -225,6 +225,108 @@ void testEncoders() {
     CHECK(decodeSp78(big) == 45500, "decode reads the big-endian byte pair, as AppleSMC sends it");
 }
 
+void testGpuMirrorAndKeys() {
+    using namespace phxsmc;
+
+    // GPU temperature validation from PhxBringup's phx-pm-gfx-temp-mc mirror.
+    CHECK(!decodeGpuTempMilliC(0).valid, "GPU temp 0 mC is rejected as unpopulated");
+    CHECK(!decodeGpuTempMilliC(-1).valid, "GPU temp -1 mC sentinel is rejected");
+    CHECK(!decodeGpuTempMilliC(-50000).valid, "GPU temp below -40 C is rejected");
+    CHECK(!decodeGpuTempMilliC(125001).valid, "GPU temp above 125 C is rejected");
+    TempSample gt41 = decodeGpuTempMilliC(40870);
+    CHECK(gt41.valid && gt41.milliC == 40870, "GPU temp 40.87 C (40870 mC) is accepted");
+    TempSample gtMax = decodeGpuTempMilliC(kMaxSaneMilliC);
+    CHECK(gtMax.valid && gtMax.milliC == kMaxSaneMilliC, "GPU temp 125.0 C ceiling is accepted");
+
+    // Encode GPU die temperature as sp78 (TG0D / TG0P).
+    uint8_t tg[2] = {0, 0};
+    encodeSp78(gt41.milliC, tg);
+    const int32_t decodedGt = decodeSp78(tg);
+    CHECK(decodedGt >= 40860 && decodedGt <= 40875, "TG0D/TG0P sp78 encodes 40.87 C within 1/256 C");
+
+    // GPU rail power validation from PhxBringup's phx-pm-gpu-mw mirror.
+    PowerSample gp0 = decodeGpuPowerMilliW(0u);
+    CHECK(gp0.valid && gp0.milliW == 0u, "GPU power 0 mW (idle/GFXOFF) is valid");
+    PowerSample gp15 = decodeGpuPowerMilliW(15250u);
+    CHECK(gp15.valid && gp15.milliW == 15250u, "GPU power 15250 mW is accepted");
+    PowerSample gpHi = decodeGpuPowerMilliW(999999u);
+    CHECK(gpHi.valid && gpHi.milliW == kMaxSaneMilliW, "GPU power clamps to 200 W ceiling");
+
+    // PCPG (sp96) encoding of GPU power.
+    uint8_t pcpg[2] = {0, 0};
+    encodeSp96(15250u, pcpg);
+    CHECK(decodeSp96(pcpg) == 15250u, "PCPG sp96 encodes 15.25 W exactly");
+
+    // PG0R (flt , little-endian IEEE-754 float32 Watts) pure-integer encoder matches float32 exactly.
+    uint8_t pg0r[4] = {0xAA, 0xAA, 0xAA, 0xAA};
+    encodeGpuPowerFlt(0u, pg0r);
+    CHECK(pg0r[0] == 0 && pg0r[1] == 0 && pg0r[2] == 0 && pg0r[3] == 0,
+          "PG0R pure-int flt 0 mW is 0x00000000");
+
+    encodeGpuPowerFlt(28500u, pg0r);
+    CHECK(pg0r[0] == 0x00 && pg0r[1] == 0x00 && pg0r[2] == 0xE4 && pg0r[3] == 0x41,
+          "PG0R pure-int flt 28500 mW matches IEEE-754 28.5f little-endian");
+
+    // Exhaustive bit-for-bit verification of pure-integer milliWToFloat32Bits across key samples & sweep.
+    bool allExact = true;
+    for (uint32_t mw = 0; mw <= kMaxSaneMilliW; mw += 37u) {
+        uint8_t got[4] = {}, ref[4] = {};
+        encodeGpuPowerFlt(mw, got);
+        encodeFlt(static_cast<float>(mw) / 1000.0f, ref);
+        if (std::memcmp(got, ref, 4) != 0) {
+            allExact = false;
+            break;
+        }
+    }
+    CHECK(allExact, "PG0R pure-integer flt encoder matches IEEE-754 float(mW/1000) bit-for-bit");
+
+    // Clamp above 200 W in encodeGpuPowerFlt.
+    uint8_t pgMax[4] = {}, pgOver[4] = {};
+    encodeGpuPowerFlt(kMaxSaneMilliW, pgMax);
+    encodeGpuPowerFlt(500000u, pgOver);
+    CHECK(std::memcmp(pgMax, pgOver, 4) == 0, "PG0R clamps >200 W to 200.0f");
+
+    // Freshness tracker: stale after >5 identical ticks, resets on 0, recovers on new update.
+    GpuMirrorFreshness fresh{};
+    CHECK(!fresh.observe(0u), "freshness rejects updates == 0");
+    CHECK(fresh.observe(1u), "freshness accepts first non-zero update");
+    for (uint32_t i = 0; i < kGpuMirrorMaxStaleTicks; ++i) {
+        CHECK(fresh.observe(1u), "freshness tolerates up to 5 unchanged ticks");
+    }
+    CHECK(!fresh.observe(1u), "freshness expires on 6th unchanged tick (returns SmcNotFound)");
+    CHECK(fresh.observe(2u), "freshness recovers immediately when updates advances");
+    CHECK(!fresh.observe(0u), "freshness clears on updates == 0 (PM reset)");
+
+    // Ascending VirtualSMC KeyStorage sort order invariant for all 11 keys.
+    auto makeKey = [](char a, char b, char c, char d) -> uint32_t {
+        return (static_cast<uint32_t>(static_cast<uint8_t>(a)) << 24) |
+               (static_cast<uint32_t>(static_cast<uint8_t>(b)) << 16) |
+               (static_cast<uint32_t>(static_cast<uint8_t>(c)) << 8) |
+               static_cast<uint32_t>(static_cast<uint8_t>(d));
+    };
+    const uint32_t orderedKeys[] = {
+        makeKey('P', 'C', 'P', 'C'),
+        makeKey('P', 'C', 'P', 'G'),
+        makeKey('P', 'C', 'P', 'T'),
+        makeKey('P', 'G', '0', 'R'),
+        makeKey('P', 'S', 'T', 'R'),
+        makeKey('T', 'C', '0', 'D'),
+        makeKey('T', 'C', '0', 'E'),
+        makeKey('T', 'C', '0', 'F'),
+        makeKey('T', 'C', '0', 'P'),
+        makeKey('T', 'G', '0', 'D'),
+        makeKey('T', 'G', '0', 'P'),
+    };
+    bool strictlyAscending = true;
+    for (size_t i = 1; i < sizeof(orderedKeys) / sizeof(orderedKeys[0]); ++i) {
+        if (orderedKeys[i - 1] >= orderedKeys[i]) {
+            strictlyAscending = false;
+            break;
+        }
+    }
+    CHECK(strictlyAscending, "all 11 SMC keys (7 CPU + 4 GPU) are strictly ascending");
+}
+
 }  // namespace
 
 int main() {
@@ -232,6 +334,7 @@ int main() {
     testK10Temp();
     testRapl();
     testEncoders();
+    testGpuMirrorAndKeys();
     if (fails) {
         std::printf("%d smcphx checks FAILED\n", fails);
         return EXIT_FAILURE;

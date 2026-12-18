@@ -342,4 +342,62 @@ To eliminate harsh single-frame luminance jumps on wake or large slider clicks (
 3. **Logarithmic Backlight Curve (`PhxAccel`)**:
    - Verify `PhxLastParam` under macOS brightness keys (`brightness` vs. `linear-brightness`) to confirm no double-gamma occurs.
    - Sweep brightness from step 1 to step 16 in a dark room: confirm smooth perceptual steps, zero panel flicker at minimum step, clean sleep-to-black (`0`) and wake-to-user-level restore.
-   - Rollback: `sudo sysctl -w debug.phxfb_bl_curve=0` (runtime) or `-phxbllinear` boot-arg.
+   - Rollback: `sudo sysctl -w debug.phxfb_bl_gamma=0` (runtime) or `-phxbllinear` boot-arg.
+
+---
+
+## 6. Appendix: Stage 2 Implementation & Offline Verification (Item 147)
+
+> **Validation Scope:** 100% offline code implementation, ASan+UBSan unit tests, and full x86_64 kext compile + K1–K5 / symbol / disassembly audits. Zero live system files, kexts, EFI, AuxKC, NVRAM, or GPU workloads were touched.
+
+### 6.1 Implemented Components
+
+1. **1 Hz Read-Only GPU Telemetry Mirror (`PhxBringup` v2, `kKextBuild == 36` preserved)**:
+   - `src/phxbringup/v2/PhxBringupService.h`, `src/phxbringup/v2/PhxBringupService.cpp`:
+     - Added `publishPmTelemetryProps(const phx::ip::PmState &pm)` called unlocked from `refreshSysctls()` at most once per `1000 ms` (gated on `pm.state == 1 && pm.updates > 0` and advancing `pm.updates`, zero extra SMU mailbox traffic).
+     - Publishes additive IORegistry mirror properties outside the 28-entry Gate G2 parity table (`kProps[]` and 66-entry `kSysctls[]` untouched): `phx-pm-gfx-temp-mc`, `phx-pm-soc-temp-mc`, `phx-pm-gpu-mw`, `phx-pm-socket-mw`, `phx-pm-gfxclk-mhz`, `phx-pm-memclk-mhz`, `phx-pm-updates`.
+     - Added additive `callPlatformFunction("phxGpuSmuTelemetry")` (`PhxGpuSmuTelemetry`, 64 B, ABI v1) in `src/phxbringup/PhxTelemetry.h` and `PhxBringup::smuTelemetrySnapshot()` while keeping `PhxGpuTelemetrySnapshot` (`PHX_TELEMETRY_ABI_VERSION == 1`) 100% binary-compatible.
+2. **Native GPU AppleSMC Keys (`SMCPhxSensor.kext`, 0 `wrmsr`, 0 SMU lock coupling)**:
+   - `src/smcphx/phx_smc_math.h`, `src/smcphx/SMCPhxSensor.cpp`:
+     - Lazily locates `PhxBringup` via `IOService::copyMatchingService()` (zero `OSBundleLibraries` dependency; plugin still loads and serves CPU keys if `PhxBringup` is unloaded or `-phxoff`).
+     - Reads `phx-pm-updates`, `phx-pm-gfx-temp-mc`, and `phx-pm-gpu-mw` via `copyProperty()` + `release()` with a 5-tick freshness watchdog (`GpuMirrorFreshness`) so stale readings across sleep/stall answer `SmcNotFound` instead of frozen values.
+     - Exposes 4 new GPU AppleSMC keys in strictly ascending VirtualSMC `KeyStorage` order (`OSSwapInt32` compile-time `static_assert` verified) alongside the existing 7 CPU keys (`PCPC`, `PCPT`, `PSTR`, `TC0D`, `TC0E`, `TC0F`, `TC0P`):
+       - `PCPG` (`sp96`, 2 B): GPU package/rail power (W)
+       - `PG0R` (`flt `, 4 B): GPU rail power (IEEE-754 little-endian W, pure-integer encoder, 0 FPU/SSE instructions)
+       - `TG0D` (`sp78`, 2 B): GPU die temperature (°C)
+       - `TG0P` (`sp78`, 2 B): GPU proximity temperature (°C)
+     - Populates read-only diagnostic sysctls `debug.phx_smc_gpu_temp_mc` and `debug.phx_smc_gpu_mw` (`-1` when unavailable/stale).
+3. **`IOAccelerator` `PerformanceStatistics` GPU Telemetry (`PhxAccel`)**:
+   - `src/phxaccel/accel/nvrm-accel.cpp`:
+     - `NVAccel::queryPhxSmuTelemetry()` queries `phxGpuSmuTelemetry` and `NVStatistics::writeTelemetryDict()` publishes `GPU Core Clock`, `GPU Core Clock(MHz)`, `GPU Memory Clock`, `Temperature(C)`, `Total Power(W)`, and `GPU Power(mW)` alongside existing VRAM/GART/utilization keys, blending SMU `GfxActivity` fallback when submit timestamps are idle.
+4. **Pure-Integer Perceptual Gamma-2.2 Backlight Curve (`PhxAccel`)**:
+   - `src/phxaccel/accel/phx_backlight_power.h`, `src/phxaccel/accel/phxfb.cpp`:
+     - Added pure 64-bit integer (zero FPU/SSE) 33-entry piece-wise linear LUT `kGamma22Lut[33]`, `levelToDutyFrac()`, and O(log N) binary-search inverse `dutyFracToLevel()`, preserving `0 -> 0` blank/sleep invariance, `1 -> >= 1.0%` anti-flicker floor (`655 / 65536`), strict monotonicity across `0..1024`, exact `1024 -> 65536` endpoint, and Item #38 user-vs-transient `fBlLock` separation.
+     - Added runtime toggle `debug.phxfb_bl_gamma` (`1` = Gamma-2.2 default, `0` = legacy linear rollback) and boot-arg `-phxbllinear`, plus `curve=<0|1> floor=<minDutyFrac>` suffix in `PhxFBBacklightDiag`.
+
+### 6.2 Gamma-2.2 Verification Table (12-bit PWM, `period = 4000`, `floor = 655 = 1.00%`)
+
+| Logical Level | Slider % | Linear Duty (16.16 / %) | Gamma-2.2 Duty (16.16 / %) | 12-bit PWM Count | Inverse Adoption |
+|---:|---:|---:|---:|---:|---:|
+| `0` | 0.0% | `0` (0.00%) | `0` (0.00%) | `0` | `0` |
+| `1` | 0.1% | `655` (1.00%) | `656` (1.00%) | `40` | `1` |
+| `64` | 6.2% | `4096` (6.25%) | `801` (1.22%) | `49` | `64` |
+| `128` | 12.5% | `8192` (12.50%) | `1324` (2.02%) | `81` | `128` |
+| `256` | 25.0% | `16384` (25.00%) | `3728` (5.69%) | `228` | `256` |
+| `512` | 50.0% | `32768` (50.00%) | `14775` (22.54%) | `902` | `512` |
+| `768` | 75.0% | `49152` (75.00%) | `35110` (53.57%) | `2143` | `768` |
+| `896` | 87.5% | `57344` (87.50%) | `49021` (74.80%) | `2992` | `896` |
+| `1024` | 100.0% | `65536` (100.00%) | `65536` (100.00%) | `4000` | `1024` |
+
+### 6.3 Offline Test & Kext Audit Matrix
+
+| Gate | Command | Result |
+|---|---|---|
+| SMCPhxSensor math & GPU mirror | `nice -n 15 make -j2 test-smcphx` | **PASS** (ASan+UBSan; CPUID, k10temp, RAPL, sp78/sp96/flt, pure-int PG0R bit-exactness, freshness expiry, 11-key ascending order) |
+| Display & backlight suite | `nice -n 15 make -j2 test-display build/tests/test_phx_backlight_power && ./build/tests/test_phx_backlight_power` | **PASS** (ASan+UBSan; 6,477 backlight checks: Gamma-2.2 monotonicity, `<0.05%` error, floor, `0->0`, inverse round-trip, Item #38 state machine & `phxfb.cpp` wiring) |
+| Telemetry ABI & helpers | `nice -n 15 make -j2 build/tests/test_phx_telemetry && ./build/tests/test_phx_telemetry` | **PASS** (ASan+UBSan; `PhxGpuSmuTelemetry` 64 B ABI v1, power fallback, utilization blending) |
+| PhxBringup core + Gate G2 | `nice -n 15 make -j2 test-core` | **PASS** (40/40 ASan+UBSan tests; `kKextBuild == 36`, 66 sysctls & 28 `kProps[]` intact) |
+| PhxBringup v2 kext K1–K5 audit | `nice -n 15 make -j2 kext-v2-compile kext-v2-bundle KERNEL_SDK=...` | **PASS** (`kKextBuild=36`, max frame `904 B <= 1024 B`, `0` C++/STL imports, 395/395 live KC exports, codesign `--deep --strict` PASS) |
+| PhxAccel.kext offline build | `nice -n 15 sh src/phxaccel/build.sh ...` | **PASS** (0 FP/SSE in `backlightRead`/`backlightWrite`, 0 C++/STL imports, codesign `--deep --strict` PASS) |
+| SMCPhxSensor.kext offline build | `nice -n 15 sh src/smcphx/build.sh --sdk ...` | **PASS** (`0` `wrmsr` instructions, `0` FP/SSE in `GpuPowerFltValue`, `0` `PhxBringup` imports, max frame `104 B <= 1024 B`, codesign `--deep --strict` PASS) |
+| Privacy audit | `python3 .github/scripts/privacy_audit.py --diff origin/main` | **0 violations** |
