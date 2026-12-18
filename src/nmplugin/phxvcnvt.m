@@ -48,9 +48,9 @@ enum PhxVcnVtDecline {
 };
 
 uint32_t PhxVcnVtFactoryCalls(uint32_t codec) {
-    if (codec == 0x61766331u)  // 'avc1'
+    if (codec == 0x61766331u || codec == 0x61766333u)  // 'avc1' / 'avc3'
         return atomic_load(&gFactoryCallsAvc);
-    if (codec == 0x68766331u)  // 'hvc1'
+    if (codec == 0x68766331u || codec == 0x68657631u)  // 'hvc1' / 'hev1'
         return atomic_load(&gFactoryCallsHevc);
     if (codec == 0x76703039u)  // 'vp09'
         return atomic_load(&gFactoryCallsVp9);
@@ -283,9 +283,9 @@ int PhxVcnVtProfileSupported(CMFormatDescriptionRef fmt) {
     if (!fmt || CFGetTypeID(fmt) != CMFormatDescriptionGetTypeID())
         return 0;
     const FourCharCode subType = CMFormatDescriptionGetMediaSubType(fmt);
-    if (subType == 0x61766331u)  // 'avc1'
+    if (subType == 0x61766331u || subType == 0x61766333u)  // 'avc1' / 'avc3'
         return h264FormatSupported(fmt);
-    if (subType == 0x68766331u)  // 'hvc1'
+    if (subType == 0x68766331u || subType == 0x68657631u)  // 'hvc1' / 'hev1'
         return hevcFormatSupported(fmt);
     if (subType == 0x76703039u)  // 'vp09'
         return PhxVcnVtVp9Disabled() ? 0 : PhxVcnVtVp9Av1FormatSupported(fmt);
@@ -384,8 +384,18 @@ int NMXVT_Register(int rating) {
         @"VTRating" : @(effectiveRating),
         @"VTIsHardwareAccelerated" : @YES,
     };
+    NSDictionary *avc3Info = @{
+        @"CMClassImplementationID" : @"org.nullarc.phxvcnvt.avc3",
+        @"VTRating" : @(effectiveRating),
+        @"VTIsHardwareAccelerated" : @YES,
+    };
     NSDictionary *hevcInfo = @{
         @"CMClassImplementationID" : @"org.nullarc.phxvcnvt.hevc",
+        @"VTRating" : @(effectiveRating),
+        @"VTIsHardwareAccelerated" : @YES,
+    };
+    NSDictionary *hev1Info = @{
+        @"CMClassImplementationID" : @"org.nullarc.phxvcnvt.hev1",
         @"VTRating" : @(effectiveRating),
         @"VTIsHardwareAccelerated" : @YES,
     };
@@ -402,15 +412,20 @@ int NMXVT_Register(int rating) {
 
     const int32_t avcRc =
         reg(0x61766331u, (__bridge CFDictionaryRef)avcInfo, (void *)&phxvcnvtCreateAvc);
+    const int32_t avc3Rc =
+        reg(0x61766333u, (__bridge CFDictionaryRef)avc3Info, (void *)&phxvcnvtCreateAvc);
     const int32_t hevcRc =
         reg(0x68766331u, (__bridge CFDictionaryRef)hevcInfo, (void *)&phxvcnvtCreateHevc);
+    const int32_t hev1Rc =
+        reg(0x68657631u, (__bridge CFDictionaryRef)hev1Info, (void *)&phxvcnvtCreateHevc);
     int32_t vp9Rc = 0;
     if (!PhxVcnVtVp9Disabled())
         vp9Rc = reg(0x76703039u, (__bridge CFDictionaryRef)vp9Info, (void *)&phxvcnvtCreateVp9);
     int32_t av1Rc = 0;
     if (!PhxVcnVtAv1Disabled())
         av1Rc = reg(0x61763031u, (__bridge CFDictionaryRef)av1Info, (void *)&phxvcnvtCreateAv1);
-    const int ok = avcRc == 0 && hevcRc == 0 && vp9Rc == 0 && av1Rc == 0;
+    const int ok =
+        avcRc == 0 && avc3Rc == 0 && hevcRc == 0 && hev1Rc == 0 && vp9Rc == 0 && av1Rc == 0;
     atomic_store(&gRegistered, ok ? 1 : 0);
 #if !defined(PHXVCNVT_TEST_REGISTER)
     if (ok) {
@@ -423,8 +438,12 @@ int NMXVT_Register(int rating) {
         return 0;
     if (avcRc != 0)
         return avcRc;
+    if (avc3Rc != 0)
+        return avc3Rc;
     if (hevcRc != 0)
         return hevcRc;
+    if (hev1Rc != 0)
+        return hev1Rc;
     if (vp9Rc != 0)
         return vp9Rc;
     return av1Rc;
@@ -438,7 +457,8 @@ int NMXVT_Register(int rating) {
 // created. The plug-in path (NVMTL) does the same through its own constructor.
 __attribute__((constructor)) static void phxvcnvtLoadTimeRegister(void) {
     const char *process = getprogname();
-    if (!process || strcmp(process, "VTDecoderXPCService") != 0)
+    if (!process || (strcmp(process, "VTDecoderXPCService") != 0 &&
+                     strcmp(process, "VTDecoderXPCServiceZonto") != 0))
         return;
     (void)NMXVT_Register(1000);
 }

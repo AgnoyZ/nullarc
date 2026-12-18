@@ -380,17 +380,63 @@ static void nvmtl_nvencvt_register(void)
               st ? "NOT registered" : "REGISTERED", me, (int)st, rating, path);
     });
 }
+static uint16_t nvmtl_amd_gpu_vendor_readonly(void)
+{
+    /* Pure read-only I/O Registry probe (zero IOKit user-client opens, safe in every sandbox):
+     * first check NMXAccel's PCI parent (matching nvmtl_vk_vendor()), then fall back to scanning
+     * IOPCIDevice display-controller nodes (class-code 0x03xxxx) for AMD vendor 0x1002. */
+    io_service_t accel = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("NMXAccel"));
+    if (accel) {
+        io_registry_entry_t pci = IO_OBJECT_NULL;
+        uint16_t vendor = 0;
+        if (IORegistryEntryGetParentEntry(accel, kIOServicePlane, &pci) == KERN_SUCCESS && pci) {
+            CFTypeRef v = IORegistryEntryCreateCFProperty(pci, CFSTR("vendor-id"), kCFAllocatorDefault, 0);
+            if (v && CFGetTypeID(v) == CFDataGetTypeID() && CFDataGetLength((CFDataRef)v) >= 2) {
+                const UInt8 *b = CFDataGetBytePtr((CFDataRef)v);
+                vendor = (uint16_t)(b[0] | (b[1] << 8));
+            }
+            if (v) CFRelease(v);
+            IOObjectRelease(pci);
+        }
+        IOObjectRelease(accel);
+        if (vendor == 0x1002) return 0x1002;
+    }
+    io_iterator_t it = IO_OBJECT_NULL;
+    if (IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOPCIDevice"), &it) != KERN_SUCCESS)
+        return 0;
+    uint16_t found = 0;
+    for (io_object_t o; !found && (o = IOIteratorNext(it)); IOObjectRelease(o)) {
+        CFTypeRef v = IORegistryEntryCreateCFProperty(o, CFSTR("vendor-id"), kCFAllocatorDefault, 0);
+        CFTypeRef c = IORegistryEntryCreateCFProperty(o, CFSTR("class-code"), kCFAllocatorDefault, 0);
+        uint32_t vv = 0, cc = 0;
+        if (v && CFGetTypeID(v) == CFDataGetTypeID() && CFDataGetLength((CFDataRef)v) >= 4)
+            CFDataGetBytes((CFDataRef)v, CFRangeMake(0, 4), (UInt8 *)&vv);
+        if (c && CFGetTypeID(c) == CFDataGetTypeID() && CFDataGetLength((CFDataRef)c) >= 4)
+            CFDataGetBytes((CFDataRef)c, CFRangeMake(0, 4), (UInt8 *)&cc);
+        if ((vv & 0xffffu) == 0x1002u && (cc >> 16) == 0x03u) found = 0x1002;
+        if (v) CFRelease(v);
+        if (c) CFRelease(c);
+    }
+    IOObjectRelease(it);
+    return found;
+}
+static bool nvmtl_is_vt_decode_service(const char *me)
+{
+    return me && (!strcmp(me, "VTDecoderXPCService") || !strcmp(me, "VTDecoderXPCServiceZonto"));
+}
+static dispatch_once_t g_nmxvt_register_once;
 static void nvmtl_nmxvt_register(void)
 {
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        const char *me = getprogname();
-        // One canonical gate shared with the production VCN UserClient transport: NVMTL_VCNVT=1,
-        // with NVMTL_VCN_VT=1, NMXVT=1 and PHXVCNVT_REAL=1 kept as legacy spellings. The first
-        // non-empty value decides; an explicit "0" disables its lower-priority spellings. Unset is off.
-        const char *enable = nvmtl_vcnvt_enabled(getenv("NVMTL_VCNVT"), getenv("NVMTL_VCN_VT"),
-                                                 getenv("NMXVT"), getenv("PHXVCNVT_REAL"));
-        if (!nvmtl_nmxvt_registration_allowed(nvmtl_vk_vendor(), me, enable)) return;
+    const char *me = getprogname();
+    // One canonical gate shared with the production VCN UserClient transport: NVMTL_VCNVT=1,
+    // with NVMTL_VCN_VT=1, NMXVT=1 and PHXVCNVT_REAL=1 kept as legacy spellings. The first
+    // non-empty value decides; an explicit "0" disables its lower-priority spellings. Unset is off.
+    const char *enable = nvmtl_vcnvt_enabled(getenv("NVMTL_VCNVT"), getenv("NVMTL_VCN_VT"),
+                                             getenv("NMXVT"), getenv("PHXVCNVT_REAL"));
+    uint16_t vendor = nvmtl_vk_vendor();
+    if (!vendor) vendor = nvmtl_amd_gpu_vendor_readonly();
+    if (!nvmtl_nmxvt_registration_allowed(vendor, me, enable)) return;
+    dispatch_once(&g_nmxvt_register_once, ^{
         Dl_info di;
         if (!dladdr((const void *)nvmtl_nmxvt_register, &di) || !di.dli_fname) {
             nvlog("nmxvt: dladdr failed - not registering");
@@ -2680,3 +2726,34 @@ static void nvmtl_log_compute_descriptor(MTLComputePipelineDescriptor *d) {
 #import "NVMTLVendorCompiler.m"
 #include "nvmtl_vk.c"
 #import "NVMTLSass.m"
+
+// Item 130 (VCN-TAKEOVER-01): synchronous load-time AMD VideoToolbox registration.
+// Placed after NVMTLObjects.m in this umbrella TU so nvmtl_conf_knobs (also default-priority
+// __attribute__((constructor))) has already loaded /Library/GPUBundles/nvmtl/nvrm610.conf into
+// the process environment before this constructor runs.
+//
+// Registers synchronously (no dispatch_async race!) in:
+//   1. VTDecoderXPCService / VTDecoderXPCServiceZonto (where Metal maps NVMTLDriver.bundle
+//      without necessarily instantiating an NVMTLDevice), and
+//   2. Any non-WindowServer GUI/browser/player process when VideoToolbox is already present
+//      in the process image (eliminating the Pass-1 VTIsHardwareDecodeSupported() race before
+//      MTLCreateSystemDefaultDevice()).
+//
+// Strictly gated by nvmtl_nmxvt_registration_allowed(0x1002, me, enable) (WindowServer returns
+// immediately, NVMTL_VCNVT=0 kill switch disables cleanly, and nvmtl_loadable_root_only() enforces
+// root-only load safety). dispatch_once keeps -[NVMTLDevice initWithAcceleratorPort:] idempotent.
+__attribute__((constructor)) static void nvmtl_nmxvt_register_at_load(void)
+{
+    const char *me = getprogname();
+    if (!me || !strcmp(me, "WindowServer")) return;
+    const char *enable = nvmtl_vcnvt_enabled(getenv("NVMTL_VCNVT"), getenv("NVMTL_VCN_VT"),
+                                             getenv("NMXVT"), getenv("PHXVCNVT_REAL"));
+    if (!nvmtl_nmxvt_registration_allowed(0x1002, me, enable)) return;
+    // In non-XPC processes, only register at bundle load when VideoToolbox is already mapped;
+    // processes that load VideoToolbox later will still register in initWithAcceleratorPort:.
+    if (!nvmtl_is_vt_decode_service(me) && !dlsym(RTLD_DEFAULT, "VTRegisterVideoDecoderWithInfo"))
+        return;
+    // Read-only I/O Registry check (zero IOKit user-client opens, safe in every sandbox).
+    if (nvmtl_amd_gpu_vendor_readonly() != 0x1002) return;
+    nvmtl_nmxvt_register();
+}

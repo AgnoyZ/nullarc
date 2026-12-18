@@ -120,11 +120,18 @@ bool validConfig(const UserClientConfig &c) {
 }
 
 bool openFirstService(UserClientOps &ops) {
-    // Sandbox-safe order: NMXAccel first (VTDecoderXPCService may only open an IOAccelerator).
+    // Sandbox-safe order: NMXAccel first (VTDecoderXPCService / WebKit.GPU may only open an
+    // IOAccelerator). If NMXAccel is present in I/O Registry and explicitly refuses the 'N48N'
+    // open with kIOReturnNotPermitted, fail cleanly without falling through to a doomed direct
+    // PhxBringup open that spams sandbox denials. Only fall back to PhxBringup when NMXAccel is
+    // absent (kIOReturnNotFound) or fails with a non-permission error.
     static const char *const kCandidates[] = {"NMXAccel", "PhxBringup"};
-    for (const char *name : kCandidates) {
-        if (ops.openService(name, kUserClientType) == kIokitSuccess)
+    for (size_t i = 0; i < sizeof(kCandidates) / sizeof(kCandidates[0]); i++) {
+        const int kr = ops.openService(kCandidates[i], kUserClientType);
+        if (kr == kIokitSuccess)
             return true;
+        if (i == 0 && kr == kIokitNotPermitted)
+            return false;
     }
     return false;
 }

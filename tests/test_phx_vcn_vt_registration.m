@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "nmplugin/nvmtl_video_decode_gate.h"
 #include "nmplugin/phxvcnvt.h"
 
 // The provider is compiled with -DPHXVCNVT_TEST_REGISTER, which turns its runtime dlsym into a
@@ -178,6 +179,24 @@ static CMFormatDescriptionRef makeH264Format(uint8_t profileIdc, uint8_t chromaF
     return fmt;
 }
 
+static CMFormatDescriptionRef makeH264FormatWithCodec(FourCharCode codec, uint8_t profileIdc,
+                                                      uint8_t chromaFormatIdc,
+                                                      uint8_t bitDepthLumaMinus8,
+                                                      uint8_t bitDepthChromaMinus8) {
+    CMFormatDescriptionRef avc1 =
+        makeH264Format(profileIdc, chromaFormatIdc, bitDepthLumaMinus8, bitDepthChromaMinus8);
+    if (codec == 0x61766331u)
+        return avc1;
+    CFDictionaryRef extensions = CMFormatDescriptionGetExtensions(avc1);
+    const CMVideoDimensions dims = CMVideoFormatDescriptionGetDimensions(avc1);
+    CMFormatDescriptionRef variant = NULL;
+    const OSStatus rc = CMVideoFormatDescriptionCreate(
+        kCFAllocatorDefault, codec, dims.width, dims.height, extensions, &variant);
+    CFRelease(avc1);
+    assert(rc == noErr && variant != NULL);
+    return variant;
+}
+
 typedef struct {
     uint8_t bytes[256];
     size_t size;
@@ -335,6 +354,21 @@ static CMFormatDescriptionRef makeHevcFormat(uint8_t profileIdc, bool tenBit) {
     return fmt;
 }
 
+static CMFormatDescriptionRef makeHevcFormatWithCodec(FourCharCode codec, uint8_t profileIdc,
+                                                      bool tenBit) {
+    CMFormatDescriptionRef hvc1 = makeHevcFormat(profileIdc, tenBit);
+    if (codec == 0x68766331u)
+        return hvc1;
+    CFDictionaryRef extensions = CMFormatDescriptionGetExtensions(hvc1);
+    const CMVideoDimensions dims = CMVideoFormatDescriptionGetDimensions(hvc1);
+    CMFormatDescriptionRef variant = NULL;
+    const OSStatus rc = CMVideoFormatDescriptionCreate(
+        kCFAllocatorDefault, codec, dims.width, dims.height, extensions, &variant);
+    CFRelease(hvc1);
+    assert(rc == noErr && variant != NULL);
+    return variant;
+}
+
 // ---- VP9 / AV1 format-description builders ------------------------------------------------
 
 static CMFormatDescriptionRef makeAtomFormat(FourCharCode codec, uint32_t width, uint32_t height,
@@ -400,33 +434,51 @@ static void testRegistrationMetadata(void) {
     resetShim();
     PhxVcnVtResetDiagnostics();
     assert(NMXVT_Register(0) == 0);
-    assert(gCallCount == 4);
+    assert(gCallCount == 6);
     expectRegisteredInfo(0, 0x61766331u, "org.nullarc.phxvcnvt.avc", 1000);
-    expectRegisteredInfo(1, 0x68766331u, "org.nullarc.phxvcnvt.hevc", 1000);
-    expectRegisteredInfo(2, 0x76703039u, "org.nullarc.phxvcnvt.vp9", 1000);
-    expectRegisteredInfo(3, 0x61763031u, "org.nullarc.phxvcnvt.av1", 1000);
+    expectRegisteredInfo(1, 0x61766333u, "org.nullarc.phxvcnvt.avc3", 1000);
+    expectRegisteredInfo(2, 0x68766331u, "org.nullarc.phxvcnvt.hevc", 1000);
+    expectRegisteredInfo(3, 0x68657631u, "org.nullarc.phxvcnvt.hev1", 1000);
+    expectRegisteredInfo(4, 0x76703039u, "org.nullarc.phxvcnvt.vp9", 1000);
+    expectRegisteredInfo(5, 0x61763031u, "org.nullarc.phxvcnvt.av1", 1000);
+    assert(gFactories[0] == gFactories[1]);  // avc3 reuses phxvcnvtCreateAvc
+    assert(gFactories[2] == gFactories[3]);  // hev1 reuses phxvcnvtCreateHevc
     assert(PhxVcnVtIsRegistered() == 1);
 
     resetShim();
     assert(NMXVT_Register(1500) == 0);
-    assert(gCallCount == 4);
-    for (int i = 0; i < 4; i++)
+    assert(gCallCount == 6);
+    for (int i = 0; i < 6; i++)
         assert(dictionaryInt(gInfos[i], CFSTR("VTRating")) == 1500);
 }
 
 static void testRegistrationFailure(void) {
     resetShim();
+    gFailCodec = 0x61766333u;  // 'avc3'
+    gFailStatus = -11111;
+    assert(NMXVT_Register(1000) == -11111);
+    assert(gCallCount == 6);
+    assert(PhxVcnVtIsRegistered() == 0);
+
+    resetShim();
     gFailCodec = 0x68766331u;
     gFailStatus = -12345;
     assert(NMXVT_Register(1000) == -12345);
-    assert(gCallCount == 4);
+    assert(gCallCount == 6);
+    assert(PhxVcnVtIsRegistered() == 0);
+
+    resetShim();
+    gFailCodec = 0x68657631u;  // 'hev1'
+    gFailStatus = -13579;
+    assert(NMXVT_Register(1000) == -13579);
+    assert(gCallCount == 6);
     assert(PhxVcnVtIsRegistered() == 0);
 
     resetShim();
     gFailCodec = 0x61763031u;
     gFailStatus = -23456;
     assert(NMXVT_Register(1000) == -23456);
-    assert(gCallCount == 4);
+    assert(gCallCount == 6);
     assert(PhxVcnVtIsRegistered() == 0);
 
     resetShim();
@@ -441,15 +493,19 @@ static void testEnvDisableSwitches(void) {
     setenv("PHXVCNVT_NO_VP9", "1", 1);
     resetShim();
     assert(NMXVT_Register(1000) == 0);
-    assert(gCallCount == 3);
-    assert(gCodecs[0] == 0x61766331u && gCodecs[1] == 0x68766331u && gCodecs[2] == 0x61763031u);
+    assert(gCallCount == 5);
+    assert(gCodecs[0] == 0x61766331u && gCodecs[1] == 0x61766333u &&
+           gCodecs[2] == 0x68766331u && gCodecs[3] == 0x68657631u &&
+           gCodecs[4] == 0x61763031u);
     unsetenv("PHXVCNVT_NO_VP9");
 
     setenv("PHXVCNVT_NO_AV1", "1", 1);
     resetShim();
     assert(NMXVT_Register(1000) == 0);
-    assert(gCallCount == 3);
-    assert(gCodecs[0] == 0x61766331u && gCodecs[1] == 0x68766331u && gCodecs[2] == 0x76703039u);
+    assert(gCallCount == 5);
+    assert(gCodecs[0] == 0x61766331u && gCodecs[1] == 0x61766333u &&
+           gCodecs[2] == 0x68766331u && gCodecs[3] == 0x68657631u &&
+           gCodecs[4] == 0x76703039u);
     unsetenv("PHXVCNVT_NO_AV1");
 }
 
@@ -457,10 +513,14 @@ static void testFactoriesDecline(void) {
     resetShim();
     assert(NMXVT_Register(1000) == 0);
     void *avcFactory = gFactories[0];
-    void *hevcFactory = gFactories[1];
-    void *vp9Factory = gFactories[2];
-    void *av1Factory = gFactories[3];
-    assert(avcFactory && hevcFactory && vp9Factory && av1Factory);
+    void *avc3Factory = gFactories[1];
+    void *hevcFactory = gFactories[2];
+    void *hev1Factory = gFactories[3];
+    void *vp9Factory = gFactories[4];
+    void *av1Factory = gFactories[5];
+    assert(avcFactory && avc3Factory && hevcFactory && hev1Factory && vp9Factory && av1Factory);
+    assert(avcFactory == avc3Factory);
+    assert(hevcFactory == hev1Factory);
 
     typedef int32_t (*CreateInstanceFn)(uint32_t, CFAllocatorRef, void **);
     PhxVcnVtResetDiagnostics();
@@ -476,25 +536,41 @@ static void testFactoriesDecline(void) {
     assert(strcmp(PhxVcnVtLastDeclineReason(), "decoder-abi-unavailable") == 0);
 
     instance = (void *)0x1;
+    rc = ((CreateInstanceFn)avc3Factory)(0x61766333u, kCFAllocatorDefault, &instance);
+    assert(rc == kVTCouldNotFindVideoDecoderErr);
+    assert(instance == NULL);
+    assert(PhxVcnVtFactoryCalls(0x61766333u) == 2);
+    assert(PhxVcnVtSupportedCodecCalls() == 2);
+    assert(strcmp(PhxVcnVtLastDeclineReason(), "decoder-abi-unavailable") == 0);
+
+    instance = (void *)0x1;
     rc = ((CreateInstanceFn)hevcFactory)(0x68766331u, kCFAllocatorDefault, &instance);
     assert(rc == kVTCouldNotFindVideoDecoderErr);
     assert(instance == NULL);
     assert(PhxVcnVtFactoryCalls(0x68766331u) == 1);
-    assert(PhxVcnVtSupportedCodecCalls() == 2);
+    assert(PhxVcnVtSupportedCodecCalls() == 3);
+
+    instance = (void *)0x1;
+    rc = ((CreateInstanceFn)hev1Factory)(0x68657631u, kCFAllocatorDefault, &instance);
+    assert(rc == kVTCouldNotFindVideoDecoderErr);
+    assert(instance == NULL);
+    assert(PhxVcnVtFactoryCalls(0x68657631u) == 2);
+    assert(PhxVcnVtSupportedCodecCalls() == 4);
+    assert(strcmp(PhxVcnVtLastDeclineReason(), "decoder-abi-unavailable") == 0);
 
     instance = (void *)0x1;
     rc = ((CreateInstanceFn)vp9Factory)(0x76703039u, kCFAllocatorDefault, &instance);
     assert(rc == kVTCouldNotFindVideoDecoderErr);
     assert(instance == NULL);
     assert(PhxVcnVtFactoryCalls(0x76703039u) == 1);
-    assert(PhxVcnVtSupportedCodecCalls() == 3);
+    assert(PhxVcnVtSupportedCodecCalls() == 5);
 
     instance = (void *)0x1;
     rc = ((CreateInstanceFn)av1Factory)(0x61763031u, kCFAllocatorDefault, &instance);
     assert(rc == kVTCouldNotFindVideoDecoderErr);
     assert(instance == NULL);
     assert(PhxVcnVtFactoryCalls(0x61763031u) == 1);
-    assert(PhxVcnVtSupportedCodecCalls() == 4);
+    assert(PhxVcnVtSupportedCodecCalls() == 6);
 
     // A codec this plug-in does not implement is refused by the decoder object itself.
     instance = (void *)0x1;
@@ -502,44 +578,50 @@ static void testFactoriesDecline(void) {
     assert(rc == kVTCouldNotFindVideoDecoderErr);
     assert(instance == NULL);
     assert(strcmp(PhxVcnVtLastDeclineReason(), "unsupported-codec") == 0);
-    assert(PhxVcnVtFactoryCalls(0) == 5);
-    assert(PhxVcnVtSupportedCodecCalls() == 5);
+    assert(PhxVcnVtFactoryCalls(0) == 7);
+    assert(PhxVcnVtSupportedCodecCalls() == 7);
 }
 
 static void testH264Profiles(void) {
-    CMFormatDescriptionRef baseline = makeH264Format(66, 1, 0, 0);
-    CMFormatDescriptionRef main = makeH264Format(77, 1, 0, 0);
-    CMFormatDescriptionRef high = makeH264Format(100, 1, 0, 0);
-    CMFormatDescriptionRef high10 = makeH264Format(110, 1, 2, 2);
-    CMFormatDescriptionRef high422 = makeH264Format(122, 2, 0, 0);
-    CMFormatDescriptionRef high444 = makeH264Format(244, 3, 0, 0);
-    assert(PhxVcnVtProfileSupported(baseline) == 1);
-    assert(PhxVcnVtProfileSupported(main) == 1);
-    assert(PhxVcnVtProfileSupported(high) == 1);
-    assert(PhxVcnVtProfileSupported(high10) == 0);
-    assert(PhxVcnVtProfileSupported(high422) == 0);
-    assert(PhxVcnVtProfileSupported(high444) == 0);
-    CFRelease(baseline);
-    CFRelease(main);
-    CFRelease(high);
-    CFRelease(high10);
-    CFRelease(high422);
-    CFRelease(high444);
+    const FourCharCode codecs[2] = {0x61766331u, 0x61766333u};  // 'avc1', 'avc3'
+    for (int i = 0; i < 2; i++) {
+        CMFormatDescriptionRef baseline = makeH264FormatWithCodec(codecs[i], 66, 1, 0, 0);
+        CMFormatDescriptionRef main = makeH264FormatWithCodec(codecs[i], 77, 1, 0, 0);
+        CMFormatDescriptionRef high = makeH264FormatWithCodec(codecs[i], 100, 1, 0, 0);
+        CMFormatDescriptionRef high10 = makeH264FormatWithCodec(codecs[i], 110, 1, 2, 2);
+        CMFormatDescriptionRef high422 = makeH264FormatWithCodec(codecs[i], 122, 2, 0, 0);
+        CMFormatDescriptionRef high444 = makeH264FormatWithCodec(codecs[i], 244, 3, 0, 0);
+        assert(PhxVcnVtProfileSupported(baseline) == 1);
+        assert(PhxVcnVtProfileSupported(main) == 1);
+        assert(PhxVcnVtProfileSupported(high) == 1);
+        assert(PhxVcnVtProfileSupported(high10) == 0);
+        assert(PhxVcnVtProfileSupported(high422) == 0);
+        assert(PhxVcnVtProfileSupported(high444) == 0);
+        CFRelease(baseline);
+        CFRelease(main);
+        CFRelease(high);
+        CFRelease(high10);
+        CFRelease(high422);
+        CFRelease(high444);
+    }
 }
 
 static void testHevcProfiles(void) {
-    CMFormatDescriptionRef main = makeHevcFormat(1, false);
-    CMFormatDescriptionRef main10 = makeHevcFormat(2, true);
-    CMFormatDescriptionRef still = makeHevcFormat(3, false);
-    CMFormatDescriptionRef rext = makeHevcFormat(4, false);
-    assert(PhxVcnVtProfileSupported(main) == 1);
-    assert(PhxVcnVtProfileSupported(main10) == 1);
-    assert(PhxVcnVtProfileSupported(still) == 0);
-    assert(PhxVcnVtProfileSupported(rext) == 0);
-    CFRelease(main);
-    CFRelease(main10);
-    CFRelease(still);
-    CFRelease(rext);
+    const FourCharCode codecs[2] = {0x68766331u, 0x68657631u};  // 'hvc1', 'hev1'
+    for (int i = 0; i < 2; i++) {
+        CMFormatDescriptionRef main = makeHevcFormatWithCodec(codecs[i], 1, false);
+        CMFormatDescriptionRef main10 = makeHevcFormatWithCodec(codecs[i], 2, true);
+        CMFormatDescriptionRef still = makeHevcFormatWithCodec(codecs[i], 3, false);
+        CMFormatDescriptionRef rext = makeHevcFormatWithCodec(codecs[i], 4, false);
+        assert(PhxVcnVtProfileSupported(main) == 1);
+        assert(PhxVcnVtProfileSupported(main10) == 1);
+        assert(PhxVcnVtProfileSupported(still) == 0);
+        assert(PhxVcnVtProfileSupported(rext) == 0);
+        CFRelease(main);
+        CFRelease(main10);
+        CFRelease(still);
+        CFRelease(rext);
+    }
 }
 
 static void testVp9Profiles(void) {
@@ -634,11 +716,23 @@ static void testUnsupportedFormats(void) {
     assert(PhxVcnVtProfileSupported(genericAvc) == 0);  // no parameter sets to inspect
     CFRelease(genericAvc);
 
+    CMFormatDescriptionRef genericAvc3 = NULL;
+    assert(CMVideoFormatDescriptionCreate(kCFAllocatorDefault, 0x61766333u, 640, 480, NULL,
+                                          &genericAvc3) == noErr);
+    assert(PhxVcnVtProfileSupported(genericAvc3) == 0);
+    CFRelease(genericAvc3);
+
     CMFormatDescriptionRef genericHevc = NULL;
     assert(CMVideoFormatDescriptionCreate(kCFAllocatorDefault, 0x68766331u, 640, 480, NULL,
                                           &genericHevc) == noErr);
     assert(PhxVcnVtProfileSupported(genericHevc) == 0);
     CFRelease(genericHevc);
+
+    CMFormatDescriptionRef genericHev1 = NULL;
+    assert(CMVideoFormatDescriptionCreate(kCFAllocatorDefault, 0x68657631u, 640, 480, NULL,
+                                          &genericHev1) == noErr);
+    assert(PhxVcnVtProfileSupported(genericHev1) == 0);
+    CFRelease(genericHev1);
 
     CMFormatDescriptionRef av1 = NULL;
     assert(CMVideoFormatDescriptionCreate(kCFAllocatorDefault, 0x61763031u, 640, 480, NULL,
@@ -651,6 +745,35 @@ static void testUnsupportedFormats(void) {
                                           &vp9) == noErr);
     assert(PhxVcnVtProfileSupported(vp9) == 0);
     CFRelease(vp9);
+}
+
+static void testConstructorRegistrationGuard(void) {
+    // Mirrors the exact guard enforced by NVMTLDevice.m::nvmtl_nmxvt_register_at_load():
+    //   1. WindowServer is strictly excluded even when NVMTL_VCNVT=1.
+    //   2. NVMTL_VCNVT=0 kill switch overrides all legacy spellings.
+    //   3. VTDecoderXPCService, VTDecoderXPCServiceZonto, and GUI/browser processes are permitted
+    //      only for AMD (0x1002) when the canonical/legacy gate resolves to "1".
+    const char *on = nvmtl_vcnvt_enabled("1", NULL, NULL, NULL);
+    const char *killed = nvmtl_vcnvt_enabled("0", "1", "1", "1");
+    const char *unset = nvmtl_vcnvt_enabled(NULL, NULL, NULL, NULL);
+    assert(on != NULL);
+    assert(killed == NULL);
+    assert(unset == NULL);
+
+    assert(nvmtl_nmxvt_registration_allowed(0x1002, "VTDecoderXPCService", on) == 1);
+    assert(nvmtl_nmxvt_registration_allowed(0x1002, "VTDecoderXPCServiceZonto", on) == 1);
+    assert(nvmtl_nmxvt_registration_allowed(0x1002, "Google Chrome Helper (GPU)", on) == 1);
+    assert(nvmtl_nmxvt_registration_allowed(0x1002, "com.apple.WebKit.GPU", on) == 1);
+    assert(nvmtl_nmxvt_registration_allowed(0x1002, "IINA", on) == 1);
+    assert(nvmtl_nmxvt_registration_allowed(0x1002, "QuickTime Player", on) == 1);
+
+    assert(nvmtl_nmxvt_registration_allowed(0x1002, "WindowServer", on) == 0);
+    assert(nvmtl_nmxvt_registration_allowed(0x1002, "VTDecoderXPCService", killed) == 0);
+    assert(nvmtl_nmxvt_registration_allowed(0x1002, "Google Chrome Helper (GPU)", killed) == 0);
+    assert(nvmtl_nmxvt_registration_allowed(0x1002, "VTDecoderXPCService", unset) == 0);
+    assert(nvmtl_nmxvt_registration_allowed(0x10de, "VTDecoderXPCService", on) == 0);
+    assert(nvmtl_nmxvt_registration_allowed(0x8086, "VTDecoderXPCService", on) == 0);
+    assert(nvmtl_nmxvt_registration_allowed(0x1002, NULL, on) == 0);
 }
 
 int main(void) {
@@ -667,6 +790,7 @@ int main(void) {
     testVp9Profiles();
     testAv1Profiles();
     testUnsupportedFormats();
+    testConstructorRegistrationGuard();
     fprintf(stderr, "test_phx_vcn_vt_registration: all checks passed\n");
     return 0;
 }
