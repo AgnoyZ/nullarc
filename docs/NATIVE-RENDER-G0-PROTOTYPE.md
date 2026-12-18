@@ -1,13 +1,13 @@
 # Native Render G0 Prototype — Standalone GFX11 `IP_GFX` Offscreen PM4 Renderer
 
-Status: **Stage G0A offline prototype complete** (0 live system mutations, 0 IOKit calls, 0 GPU
-submissions, 0 `WindowServer` touches).
+Status: **Stage G0B live probe preparation complete** (offline compile/unit-tested; 0 live system
+mutations, 0 GPU submissions executed during offline prep). Live `--live --i-understand-live-gpu`
+execution on the Radeon 780M is ready for the separate owner-approved hardware acceptance wave.
 
-Base: `origin/main` (`72e9d170`). Executes the G0 recommendation from
-`docs/WINDOWSERVER-NATIVE-RENDER-AUDIT.md` (Item 116) without modifying any kernel code
-(`kKextBuild` remains `36`, where `PhxBringup` already adopts the GFX ring and exposes
-`PHX_AMDGPU_HW_IP_GFX` on selector 7) and with zero file overlap against parallel compute/VCN/AIR
-branches.
+Base: `origin/main` (`082bfb13`). Executes Stage G0A (Item 116) + Stage G0B prep (Item 118) from
+`docs/WINDOWSERVER-NATIVE-RENDER-AUDIT.md` without modifying any kernel code (`kKextBuild` remains
+`36`, where `PhxBringup` already adopts the GFX ring and exposes `PHX_AMDGPU_HW_IP_GFX` on selector
+7) and with zero file overlap against parallel compute/VCN/AIR branches.
 
 ---
 
@@ -17,9 +17,9 @@ branches.
 | --- | --- | --- |
 | `src/nmplugin/nvmtl_pm4_gfx11_render.h` | Pure-C11 GFX11 `IP_GFX` render PM4 register map, bitfields, public API | `<stdint.h>`, `<stddef.h>` only |
 | `src/nmplugin/nvmtl_pm4_gfx11_render.c` | Preamble, viewport/scissor, CB0 `SW_LINEAR`, NGG-VS, PS, `DRAW_INDEX_AUTO`, PWS CB+GL2 flush encoder, reference ACO Wave32 ISA blobs, fail-closed CP packet walker | `<string.h>` only |
-| `tools/native_render_g0_probe.c` | Standalone offscreen probe (`--dry-run` default; `--live` explicitly gated & disabled in G0A) | `nvmtl_pm4_gfx11_render.{h,c}` |
-| `tests/test_native_render_g0.c` | ASan+UBSan unit test suite (230 assertions: Mesa register pins, format/blend/resolution matrix, negative fail-closed encoder & CP-walk tests) | `nvmtl_pm4_gfx11_render.{h,c}` |
-| `Makefile` | Standalone `check-native-render-g0-compile` and `test-native-render-g0` targets | None (offline C11 compiler) |
+| `tools/native_render_g0_probe.c` | Standalone offscreen probe (`--dry-run` default: 0 IOKit calls; Stage G0B `--live --i-understand-live-gpu` `IP_GFX` submit + pixel/padding readback + `--suite` 4-case matrix) | `nvmtl_pm4_gfx11_render.{h,c}`, `nvmtl_pm4_phxn_c.{h,c}`, `IOKit`/`CoreFoundation` (live path only) |
+| `tests/test_native_render_g0.c` | ASan+UBSan unit test suite (293 assertions: Mesa register pins, format/blend/resolution matrix, negative fail-closed encoder & CP-walk tests, BGRA8/RGBA8 packing, blend math, row-padding OOB & pixel mismatch detection) | `nvmtl_pm4_gfx11_render.{h,c}`, pure-C helpers from `tools/native_render_g0_probe.c` |
+| `Makefile` | Standalone `check-native-render-g0-compile`, `native-render-g0-probe-build`, and `test-native-render-g0` targets | Offline C11 compiler + macOS `IOKit`/`CoreFoundation` for probe link |
 
 ---
 
@@ -156,12 +156,13 @@ BB0:
 
 ## 4. Connection to P2 (`T#`/`S#`) -> G0.5 (Textured Quad) -> G1 (WindowServer)
 
-- **G0A (this PR):** Proves the pure-C GFX11 `IP_GFX` graphics PM4 stream, NGG-VS + PS ABI,
+- **G0A (merged in PR #72):** Proves the pure-C GFX11 `IP_GFX` graphics PM4 stream, NGG-VS + PS ABI,
   `SW_LINEAR` CB0 encoding, RB+ blend presets, PWS CB+GL2 flush, and fail-closed CP packet-walk
   validator offline.
-- **G0B (authorized live smoke, next gate):** Submit the validated G0 IB through `PhxNativeABI`
-  selector 7 (`PHX_AMDGPU_HW_IP_GFX = 0`) into a VMID B `SW_LINEAR` BO, wait on selector 8, verify
-  zero fault/hang/reset drift, and compare pixel readback byte-exact against expected `BGRA8`/`RGBA8`.
+- **G0B (this PR — probe prep ready for authorized live smoke):** Implements the complete gated
+  `--live --i-understand-live-gpu` path in `tools/native_render_g0_probe.c` over `nvmtl_pm4_phxn_c`
+  (`PHX_AMDGPU_HW_IP_GFX = 0`, selector 7 submit, selector 8 wait, pre/post health checks, full
+  pixel + row-padding readback, and 4-case `--suite` matrix).
 - **G0.5 (textured quad, joining parallel P2 `T#`/`S#` work):**
   - Replace the 4 solid-color PS user SGPRs (`SPI_SHADER_USER_DATA_PS_0..3`) with a 64-bit GPU VA
     pointing to a VMID B descriptor table containing a P2 `SQ_IMG_RSRC_WORD0..7` (`T#`) and
@@ -175,20 +176,104 @@ BB0:
 
 ---
 
-## 5. Offline Verification Evidence
+## 5. Stage G0B Kernel Contract Audit (`nvmtl_pm4_phxn_c` & `PhxNativeClient`)
+
+Audited `src/nmplugin/nvmtl_pm4_phxn_c.{h,c}`, `src/phxbringup/v2/PhxNativeClient.cpp`,
+`src/phxbringup/core/sched/submit.cpp`, `src/phxbringup/core/sched/ring.cpp`, and
+`src/phxbringup/v2/PhxV2Tables.h` read-only — **no transport or kernel changes required**:
+
+1. **Selector 7 (`PHXN_SEL_SUBMIT`) with `NVMTL_PM4_IP_GFX` (`0`):**
+   - `nvmtl_phxn_c_submit(..., NVMTL_PM4_IP_GFX, &seqno)` zero-initializes `phxn_cs_ib` (so
+     `ip_instance = 0`, `ring = 0`, `_pad = 0`, `flags = 0`) and sets
+     `req.ib.ip_type = (uint32_t)NVMTL_PM4_IP_GFX` (`0 == PHX_AMDGPU_HW_IP_GFX`).
+   - `IOAccelPhxNativeClient::doSubmit()` (`PhxNativeClient.cpp:468-515`) accepts both
+     `PHX_AMDGPU_HW_IP_GFX (0)` and `PHX_AMDGPU_HW_IP_COMPUTE (1)` with `ip_instance == 0` and
+     `ring == 0`, checks `table_.ibCovered()`, sets `gfx = (ib.ip_type == PHX_AMDGPU_HW_IP_GFX)`,
+     and dispatches `Scheduler::submit(vmid_, gfx, ...)`.
+   - `Scheduler::submit()` (`submit.cpp:69,113-138`) routes `gfx == true` to GFX ring `q[1]`,
+     omits the MEC-only compute prefix, emits `PKT3_INDIRECT_BUFFER` without `kIbValid` (compute
+     only), allocates a monotonic global sequence `seq = ++gNext`, and appends the queue's EOP
+     `RELEASE_MEM` fence write (`kFenceGcr = 0x06603514`, GL2 WB + GLM WB/INV).
+2. **Selector 8 (`PHXN_SEL_WAITSEQ`) contract:**
+   - `WAITSEQ` takes `{ seqno, timeout_ns, 0 }` (no `ip_type` field) and waits on the **global**
+     retired watermark `Scheduler::retired()` (`ring.cpp:132-162`), which inspects **both**
+     `q[0]` (Compute) and `q[1]` (GFX) fences and computes the minimum unfinished sequence across
+     all active queues minus one.
+   - `nvmtl_phxn_c_wait_seq()` checks `out[0] == 0 && out[1] >= seqno`, which works identically
+     for `IP_GFX` and `IP_COMPUTE` with zero hardcoding of `IP_COMPUTE`.
+   - When `retired >= target`, `doWaitSeq()` also calls `flushBos()` before returning to userspace.
+3. **BO allocation domain & alignment:**
+   - `nvmtl_phxn_c_bo_alloc(..., align=4096, domain=PHX_AMDGPU_GEM_DOMAIN_GTT (2), high=0, ...)`
+     creates a `PHX_AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED` low-window BO, maps it into CPU memory
+     via `IOConnectMapMemory64`, and maps it into GPUVM via `PHXN_SEL_GEMVA` with
+     `READABLE | WRITEABLE | EXECUTABLE`. Low-window allocations step on 64 KiB boundaries
+     (`0x10000`), automatically satisfying GFX11 256-byte ISA and CB0 base alignment.
+4. **Live health & build identity contract (PhxBringup v2 build 36):**
+   - `kKextBuild == 36` is verified via `PHXN_SEL_QUERYINFO` (`info.kext_build == 36`; note that
+     `PhxBringup` exposes `phx-build` in IORegistry and `info.kext_build` via ABI, not a
+     `debug.phx_build` sysctl).
+   - The 5 live fault counters enforced before and after every submission match the repository's
+     proven live probes (`air_nir_live_probe.c`, `native_compute_probe.cpp`, `phx_mtl_audit.m`):
+     `debug.phx_pm_errors`, `debug.phx_hang_kills`, `debug.phx_soft_resets`,
+     `debug.phx_uma_vram_faults`, and `debug.phxfb_zc_faults` (plus `WindowServer` PID via
+     `CTL_KERN/KERN_PROC`).
+
+---
+
+## 6. Stage G0B `--live` Usage & Acceptance Criteria
+
+Build cleanly offline:
+
+```sh
+nice -n 15 make -j2 check-native-render-g0-compile native-render-g0-probe-build test-native-render-g0
+```
+
+Authorized hardware smoke (ONLY after owner hardware-gate approval):
+
+```sh
+# Single 256x256 BGRA8_UNORM opaque smoke (exact 0-LSB match over 0xDEADBEEF sentinel):
+./build/native_render_g0_probe --live --i-understand-live-gpu
+
+# Full 4-case fail-fast matrix (BGRA8 opaque, RGBA8 opaque, BGRA8 premul, BGRA8 srcalpha):
+./build/native_render_g0_probe --live --i-understand-live-gpu --suite
+```
+
+Additional CLI flags:
+- `--width N`, `--height N`, `--pitch N`: target geometry (auto-rounds pitch to 256B if omitted)
+- `--bgra8` / `--rgba8`: color target format
+- `--blend opaque|premul|srcalpha`: CB0 blend preset
+- `--color R,G,B,A`: solid foreground RGBA (passed in PS user SGPRs `s0..s3`)
+- `--bg R,G,B,A`: pre-filled background RGBA for blend tests (opaque always pre-fills `0xDEADBEEF`)
+- `--tol N`: per-channel LSB tolerance (defaults to `0` for `opaque`, `1` for `premul`/`srcalpha`)
+- `--no-pad-check`: disable `[width*4..pitch_bytes)` `0xA5` sentinel verification
+- `--timeout-ms N`: bounded `WAITSEQ` timeout in ms (default `2000`, max `10000`)
+
+**Stage G0B Acceptance Criteria:**
+1. Pre-flight confirms `kext_build == 36`, `WindowServer` alive, and all 5 fault sysctls `== 0`.
+2. All 4 `--suite` cases retire cleanly on `IP_GFX` well within `--timeout-ms 2000`.
+3. `bgra8-opaque` and `rgba8-opaque` match **100% byte-exact** (`tol=0`, 65,536 / 65,536 pixels,
+   zero `0xDEADBEEF` sentinel left behind).
+4. `bgra8-premul` and `bgra8-srcalpha` match expected blended RGBA over non-zero background within
+   `<= 1 LSB` across all 65,536 pixels, and all row-padding sentinels remain untouched.
+5. `nvmtl_phxn_c_bo_live_count == 0` before close, `WindowServer` PID unchanged, and all 5 fault
+   sysctls remain `0` post-flight.
+
+---
+
+## 7. Offline Verification Evidence
 
 Executed strictly offline with `nice -n 15 make -j2` (0 GPU submissions, 0 live file edits):
 
 ```text
-$ nice -n 15 make -j2 check-native-render-g0-compile test-native-render-g0
-check-native-render-g0-compile: OK (3 pure-C11 TUs, -Wall -Wextra -Werror, 0 warnings)
-test_native_render_g0: 230 passed, 0 failed
+$ nice -n 15 make -j2 check-native-render-g0-compile native-render-g0-probe-build test-native-render-g0
+check-native-render-g0-compile: OK (4 pure-C11 TUs, -Wall -Wextra -Werror, 0 warnings)
+test_native_render_g0: 293 passed, 0 failed
 native_render_g0_probe: DRY-RUN PASS (0 IOKit calls, 0 GPU submissions)
-  target: 256x256 pitch=1024B format=BGRA8_UNORM blend=0 rt_va=0x000100100000
-  color:  RGBA=(0.250, 0.500, 0.750, 1.000)
+  target: 256x256 pitch=1024B format=BGRA8_UNORM blend=opaque rt_va=0x000100100000
+  color:  fg=RGBA(0.250, 0.500, 0.750, 1.000) bg=RGBA(0.250, 0.500, 0.750, 1.000) expect=0xFF4080BF(RGBA=64,128,191,255)
   ngg_vs: va=0x000100010000 ndw=34 exec=116B rsrc1=0x082C0001 rsrc2=0x00000000 rsrc3=0x003FFFFD rsrc4=0x01BF0001
   ps:     va=0x000100010100 ndw=12 exec=28B rsrc1=0x002C0001 rsrc2=0x00000008 rsrc3=0x007F003F rsrc4=0x00020000
   ib:     ndw=435 (1740 bytes) packets=128 ctx_regs=117 sh_regs=33 ucfg_regs=13 draws=1
   checks: context_ctrl=1 cb0=1 ngg_gs=1 ps=1 draw=1 cb_flush=1
-test-native-render-g0: OK (ASan+UBSan unit suite + dry-run probe, 0 GPU submissions)
+test-native-render-g0: OK (ASan+UBSan unit suite + dry-run probe + --live refusal gate, 0 GPU submissions)
 ```
