@@ -26,6 +26,10 @@ void nvlog(const char *fmt, ...);
 #import <CommonCrypto/CommonDigest.h>
 #include "nvmtl_cache_rec.h"
 #include "nvmtl_app_profile.h"
+#include "nvmtl_spv_prewarm.h"
+#ifndef NVMTL_SPV_PREWARM_EXTERNAL
+#include "nvmtl_spv_prewarm.c"
+#endif
 #define NVMTL_AIR_OPT   "/Library/GPUBundles/nvmtl/air-opt"
 #include <unistd.h>
 
@@ -228,6 +232,8 @@ typedef int (*nvmtl_lower_mesh2_fn)(const char *, const char *, const char *, co
     uint8_t **, size_t *, uint8_t **, size_t *, uint8_t **, size_t *, uint32_t *, char *, size_t);
 static nvmtl_lower_mesh2_fn xlate_lower_mesh2;
 static char kNVMTLTableFns;
+static _Atomic int gSpvPrewarmBindlessDisabled = 0;
+static void nvmtl_spv_prewarm_schedule_startup_pass(void);
 
 static int nvmtl_xlate_ready(void) {
     static dispatch_once_t once;
@@ -260,9 +266,11 @@ static int nvmtl_xlate_ready(void) {
         if (h) nvmtl_translator_cache_tag(xpath, gXlateTag, sizeof gXlateTag);
         if (!getenv("NVMTL_NO_AIR_UNROLL")) strlcat(gXlateTag, "-u2", sizeof gXlateTag);
         {
-            const char *nbSuffix = nvmtl_compute_backend_xlate_tag_suffix(
+            const int effectiveNb =
                 nvmtl_compute_backend_disable_bindless_all(getprogname(), getenv("NVMTL_COMPUTE_BACKEND"),
-                                                           getenv("NVMTL_NO_BINDLESS_ALL"), NULL) && noBindlessAll);
+                                                           getenv("NVMTL_NO_BINDLESS_ALL"), NULL) && noBindlessAll;
+            atomic_store_explicit(&gSpvPrewarmBindlessDisabled, effectiveNb ? 1 : 0, memory_order_relaxed);
+            const char *nbSuffix = nvmtl_compute_backend_xlate_tag_suffix(effectiveNb);
             if (nbSuffix[0]) strlcat(gXlateTag, nbSuffix, sizeof gXlateTag);
         }
         if (!h) { nvlog("translate: dlopen(%s): %s", NVMTL_XLATE_LIB, dlerror()); return; }
@@ -294,6 +302,7 @@ static int nvmtl_xlate_ready(void) {
         if (setcaps) setcaps(3u); else nvlog("translate: no nvmtl_translate_set_caps in this translator — written textures stay R32f-declared (one channel)");
         if (!xlate) { nvlog("translate: no nvmtl_translate symbol"); return; }
         nvlog("translate: in-process AIR->SPIR-V library loaded");
+        nvmtl_spv_prewarm_schedule_startup_pass();
     });
     return xlate != NULL;
 }
@@ -607,6 +616,170 @@ static NSString *nvmtl_spvcache_dir(void) {
     });
     return dir;
 }
+
+/* ---- Phase 2 Opt-in Persistent 3D SPIR-V Prewarm & Bounded LRU Wiring ----
+ *
+ * Strictly gated by NVMTL_SPV_PREWARM=1 (default 0, fail-closed) and disabled
+ * when NVMTL_SPVCACHE_OFF is set. Lives in `<spvcache>/prewarm/` so legacy
+ * `.c3.spv` / `ag1` / `vkpipe1` entries and `-nb` vs `radv` isolation remain
+ * 100% untouched. Any disk error or corrupt index degrades silently to normal
+ * cache miss without crashing or blocking first-frame rendering. */
+
+static BOOL nvmtl_spv_prewarm_active(void) {
+    if (getenv("NVMTL_SPVCACHE_OFF")) return NO;
+    return nvmtl_spv_prewarm_env_enabled(getenv("NVMTL_SPV_PREWARM")) ? YES : NO;
+}
+
+static dispatch_queue_t nvmtl_spv_prewarm_bg_queue(void) {
+    static dispatch_queue_t q;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(
+            DISPATCH_QUEUE_SERIAL, QOS_CLASS_BACKGROUND, 0);
+        q = dispatch_queue_create("com.nullarc.nvmtl.spv-prewarm", attr);
+    });
+    return q;
+}
+
+static const char *nvmtl_spv_prewarm_app_id(void) {
+    static char appId[NVMTL_PREWARM_APP_ID_MAX];
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSString *bid = [[NSBundle mainBundle] bundleIdentifier];
+        const char *src = (bid && bid.length) ? bid.UTF8String : nvmtl_app_identity(getprogname());
+        if (!src || !src[0]) src = "unknown";
+        strlcpy(appId, src, sizeof appId);
+    });
+    return appId;
+}
+
+static const char *nvmtl_spv_prewarm_radv_fp(void) {
+    const char *mesaVer = getenv("MESA_SHADER_CACHE_VERSION");
+    if (mesaVer && mesaVer[0]) return mesaVer;
+    if (strcmp(gXlateTag, "untagged") != 0 && gXlateTag[0]) return gXlateTag;
+    return "radv-default";
+}
+
+static nvmtl_spv_prewarm_store_t *nvmtl_spv_prewarm_store_shared(void) {
+    static nvmtl_spv_prewarm_store_t *gStore = NULL;
+    static dispatch_once_t once;
+    if (!nvmtl_spv_prewarm_active()) return NULL;
+    dispatch_once(&once, ^{
+        NSString *baseDir = nvmtl_spvcache_dir();
+        if (!baseDir.length) return;
+        NSString *prewarmDir = [baseDir stringByAppendingPathComponent:@NVMTL_PREWARM_SUBDIR_NAME];
+        if (!nvmtl_dir_writable(prewarmDir)) return;
+        char dirc[PATH_MAX];
+        if (![prewarmDir getFileSystemRepresentation:dirc maxLength:sizeof dirc]) return;
+
+        nvmtl_spv_prewarm_config_t cfg;
+        nvmtl_spv_prewarm_config_default(&cfg);
+        cfg.max_bytes = nvmtl_spv_prewarm_parse_max_bytes(getenv("NVMTL_SPV_CACHE_MAX_MIB"));
+        nvmtl_spv_prewarm_store_t *s = NULL;
+        nvmtl_prewarm_status_t st = nvmtl_spv_prewarm_store_open(dirc, &cfg, &s);
+        if (st == NVMTL_PREWARM_OK && s) {
+            gStore = s;
+            nvlog("spv prewarm: opened store in %s (max %llu MiB, %zu entries)",
+                  dirc, (unsigned long long)(cfg.max_bytes >> 20),
+                  nvmtl_spv_prewarm_store_entry_count(s));
+        } else {
+            nvlog("spv prewarm: open failed for %s (%s) - degrading to normal spvcache",
+                  dirc, nvmtl_spv_prewarm_status_str(st));
+        }
+    });
+    return gStore;
+}
+
+static BOOL nvmtl_spv_prewarm_make_key(const unsigned char airSha[CC_SHA256_DIGEST_LENGTH],
+                                       NSString *stage,
+                                       nvmtl_spv_prewarm_key_t *outKey) {
+    if (!airSha || !stage.length || !outKey) return NO;
+    const uint32_t waveSize = nvmtl_spv_prewarm_wave_size_from_env(getenv("NVMTL_COMPUTE_WAVE_SIZE"));
+    const int nbDisabled = atomic_load_explicit(&gSpvPrewarmBindlessDisabled, memory_order_relaxed);
+    return nvmtl_spv_prewarm_build_library_key(
+               NVMTL_PREWARM_DRIVER_ABI_VERSION,
+               waveSize,
+               NVMTL_CACHE_CONTRACT_VERSION,
+               nvmtl_spv_prewarm_radv_fp(),
+               gXlateTag,
+               nbDisabled,
+               stage.UTF8String,
+               nvmtl_app_profile_cache_tag(),
+               nvmtl_spv_prewarm_app_id(),
+               airSha,
+               outKey) == NVMTL_PREWARM_OK;
+}
+
+static void nvmtl_spv_prewarm_schedule_startup_pass(void) {
+    static dispatch_once_t passOnce;
+    if (!nvmtl_spv_prewarm_active()) return;
+    if (!strcmp(gXlateTag, "untagged")) return;
+    dispatch_once(&passOnce, ^{
+        dispatch_async(nvmtl_spv_prewarm_bg_queue(), ^{
+            locale_t prevLocale = uselocale(LC_C_LOCALE);
+            @try {
+                nvmtl_spv_prewarm_store_t *store = nvmtl_spv_prewarm_store_shared();
+                if (!store) return;
+
+                const uint64_t maxBytes = nvmtl_spv_prewarm_parse_max_bytes(getenv("NVMTL_SPV_CACHE_MAX_MIB"));
+                const uint32_t waveSize = nvmtl_spv_prewarm_wave_size_from_env(getenv("NVMTL_COMPUTE_WAVE_SIZE"));
+                const int nbDisabled = atomic_load_explicit(&gSpvPrewarmBindlessDisabled, memory_order_relaxed);
+
+                nvmtl_spv_prewarm_hotset_filter_t filter;
+                memset(&filter, 0, sizeof filter);
+                filter.app_bundle_id = nvmtl_spv_prewarm_app_id();
+                filter.driver_abi_version = NVMTL_PREWARM_DRIVER_ABI_VERSION;
+                filter.wave_size = waveSize;
+                filter.backend = nvmtl_spv_prewarm_backend_from_xlate(gXlateTag, nbDisabled);
+                filter.stage_mask = NVMTL_PREWARM_STAGE_MASK_ALL;
+
+                nvmtl_spv_prewarm_pass_report_t rep;
+                nvmtl_prewarm_status_t st = nvmtl_spv_prewarm_run_hotset_pass(
+                    store, &filter, NVMTL_PREWARM_DEFAULT_HOTSET_LIMIT, maxBytes,
+                    NULL, NULL, &rep);
+                if (st == NVMTL_PREWARM_OK) {
+                    nvlog("spv prewarm: startup pass for %s (%s, w%u) planned=%zu warmed=%zu (%llu KiB) corrupt=%zu evicted=%llu",
+                          filter.app_bundle_id,
+                          nvmtl_spv_prewarm_backend_tag(filter.backend) ?: "?",
+                          (unsigned)waveSize,
+                          rep.planned, rep.warmed,
+                          (unsigned long long)(rep.bytes_warmed >> 10),
+                          rep.verified_corrupt,
+                          (unsigned long long)rep.evict.evicted_entries);
+                }
+            } @catch (NSException *x) {
+                nvlog("spv prewarm: startup pass ignored exception %s: %s",
+                      x.name.UTF8String ?: "?", x.reason.UTF8String ?: "?");
+            }
+            uselocale(prevLocale);
+        });
+    });
+}
+
+static void nvmtl_spv_prewarm_note_async(const unsigned char airSha[CC_SHA256_DIGEST_LENGTH],
+                                         NSString *stage,
+                                         NSData *spvData,
+                                         BOOL isHit) {
+    if (!nvmtl_spv_prewarm_active() || !airSha || !stage.length || !spvData.length) return;
+    nvmtl_spv_prewarm_key_t key;
+    if (!nvmtl_spv_prewarm_make_key(airSha, stage, &key)) return;
+    NSData *payloadCopy = [spvData copy];
+    if (!payloadCopy.length) return;
+    dispatch_async(nvmtl_spv_prewarm_bg_queue(), ^{
+        locale_t prevLocale = uselocale(LC_C_LOCALE);
+        @try {
+            nvmtl_spv_prewarm_store_t *store = nvmtl_spv_prewarm_store_shared();
+            if (store) {
+                (void)nvmtl_spv_prewarm_store_record_event(
+                    store, &key, payloadCopy.bytes, payloadCopy.length, isHit ? 1 : 0);
+            }
+        } @catch (NSException *x) {
+            nvlog("spv prewarm: record ignored exception %s: %s",
+                  x.name.UTF8String ?: "?", x.reason.UTF8String ?: "?");
+        }
+        uselocale(prevLocale);
+    });
+}
 // Sweep the folder clear of other builds' entries once, here rather than where the folder is chosen: a process
 // that picks its folder before the translator is open does not know the build yet and would skip the sweep for
 // good. The window server does exactly that, so its cache kept seven builds' entries. By the time a path is
@@ -656,6 +829,7 @@ static NSString *nvmtl_spvcache_path_digest(const unsigned char h[CC_SHA256_DIGE
     NSString *d = nvmtl_spvcache_dir();
     if (!d) return nil;
     nvmtl_spvcache_sweep_hint(d);
+    nvmtl_spv_prewarm_schedule_startup_pass();
     char hex[2 * CC_SHA256_DIGEST_LENGTH + 1];
     for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) snprintf(hex + 2 * i, 3, "%02x", h[i]);
     char leaf[512];
@@ -1150,12 +1324,18 @@ NSData *nvmtl_compile_library_entry(NSData *air, NSString *ll, NSString *stage, 
     if (!air || !ll || !stage || !nvmtl_xlate_ready()) { if(error)*error=@"missing entry or translator"; return nil; }
     if (nvmtl_spirv_is_whole(air.bytes, air.length)) return air;
         uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
-        NSString *spvp = nvmtl_spvcache_path(air, stage);
+        unsigned char airSha[CC_SHA256_DIGEST_LENGTH];
+        CC_SHA256(air.bytes, (CC_LONG)air.length, airSha);
+        NSString *spvp = nvmtl_spvcache_path_digest(airSha, stage);
         NSData *spvData = getenv("NVMTL_SPVCACHE_OFF") ? nil :
             nvmtl_cache_load_record(spvp, NVMTL_CACHE_KIND_SPIRV, NVMTL_SPV_CACHE_MAX_BYTES, YES);
         int hit = spvData.length > 0;
         uint8_t *spv = NULL; size_t spvn = 0; char err[512] = { 0 };
-        if (hit) { gSpvHit++; nvmtl_cache_touch(spvp.fileSystemRepresentation); }
+        if (hit) {
+            gSpvHit++;
+            nvmtl_cache_touch(spvp.fileSystemRepresentation);
+            nvmtl_spv_prewarm_note_async(airSha, stage, spvData, YES);
+        }
         else {
             gSpvMiss++;
             if (xlate(ll.UTF8String, stage.UTF8String, &spv, &spvn, err, sizeof err) != 0) {
@@ -1165,6 +1345,7 @@ NSData *nvmtl_compile_library_entry(NSData *air, NSString *ll, NSString *stage, 
             { if (spvp && nvmtl_cache_store_record(spvData, spvp, NVMTL_CACHE_KIND_SPIRV)) {
                   gSpvStored++;
                   atomic_fetch_add_explicit(&gSpvAdded, (unsigned long long)spvData.length, memory_order_relaxed);
+                  nvmtl_spv_prewarm_note_async(airSha, stage, spvData, NO);
               } else if (spvp) {
                   nvlog("spvcache: STORE FAILED %s (%zu bytes)", spvp.lastPathComponent.UTF8String, (size_t)spvData.length);
               } }

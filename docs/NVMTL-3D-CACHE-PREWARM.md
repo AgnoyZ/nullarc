@@ -194,3 +194,42 @@ Once wired into `NVMTLDriver.bundle` and explicitly authorized for hardware vali
 | **Blender EEVEE / Workbench Viewport** | First-frame shader compile hitch + p99 frame time | p95/p99 frame time on first 100 frames; time-to-first-interactive-frame | `hits`, `prewarmed_entries`, `VK_PIPELINE_CREATION_FEEDBACK_BIT` hit rate |
 | **CrossOver / DXMT 3D Title** | Level-load shader stutter spikes across multi-process launches | Max single-frame hitch (ms); zero pipeline loss across `NVMTLDriver` rebuilds with unchanged `driver_abi_version` | `hits / (hits + misses)`, `evicted_bytes`, `corrupt_rejections == 0` |
 | **Chrome / WebGPU 3D Demo** | WGSL → AIR → SPIR-V → ACO cold startup latency | Cold-launch shader compile time reduction (%) with `NVMTL_SPV_PREWARM=1` vs `0` | Background prewarm queue completion time (ms), zero main-thread stalls |
+
+---
+
+## 7. Phase 2 Driver Wiring (`NVMTLLibraryLoad.m`, Item 151)
+
+Phase 2 wires `src/nmplugin/nvmtl_spv_prewarm.{h,c}` directly into `src/nmplugin/NVMTLLibraryLoad.m` with strict fail-closed opt-in gating and zero impact on default RADV or `-nb` Native Compute behavior.
+
+### 7.1 Environment Controls & Defaults
+
+| Variable | Default | Semantics |
+| --- | --- | --- |
+| `NVMTL_SPV_PREWARM` | `0` (OFF, fail-closed) | Opt-in gate (`1`/`true`/`yes`/`on`). When unset or `0`, no prewarm store is opened, no background pass runs, and legacy `spvcache` behavior is unchanged. |
+| `NVMTL_SPVCACHE_OFF` | unset | Existing kill switch; also disables prewarm unconditionally when set. |
+| `NVMTL_SPV_CACHE_MAX_MIB` | `512` (clamped `[16, 16384]`) | Bounded LRU byte cap enforced on store updates and startup prewarm passes (`nvmtl_spv_prewarm_parse_max_bytes()`). |
+
+### 7.2 Runtime Hook Points & Isolation Invariants
+
+1. **Isolated Subdirectory:** The prewarm index (`nvmtl_prewarm_index.bin`) and payload envelopes (`*.nvpp`) live under `<spvcache>/prewarm/`, keeping legacy `.c3.spv`, `ag1`, and `vkpipe1` files untouched by prewarm eviction or legacy stale-tag sweeps.
+2. **Backend & Wave32 Isolation:** `nvmtl_xlate_ready()` records the effective PR #85 `nvmtl_compute_backend_disable_bindless_all()` state into `gSpvPrewarmBindlessDisabled` alongside `gXlateTag`'s `-nb` suffix. `nvmtl_spv_prewarm_build_library_key()` maps `-nb` to `NVMTL_PREWARM_BACKEND_NATIVE_NB` and default bindless-all to `NVMTL_PREWARM_BACKEND_RADV`, with `wave_size` defaulting to `32` (`NVMTL_COMPUTE_WAVE_SIZE=64` → `64`).
+3. **Async Store/Hit Recording:** On `nvmtl_compile_library_entry()` cache hit or store (when `NVMTL_SPV_PREWARM=1`), `nvmtl_spv_prewarm_note_async()` dispatches `nvmtl_spv_prewarm_store_record_event()` to a single serial `QOS_CLASS_BACKGROUND` GCD queue so first-frame compilation is never blocked on index I/O.
+4. **Non-Blocking Startup Prewarm + Bounded LRU Pass:** Once the translator tag is known (`nvmtl_xlate_ready()` / first `nvmtl_spvcache_path_digest()`), `nvmtl_spv_prewarm_schedule_startup_pass()` runs a single `dispatch_once` `QOS_CLASS_BACKGROUND` pass (`nvmtl_spv_prewarm_run_hotset_pass()`) filtered by the current app bundle ID (`CFBundleIdentifier` fallback `getprogname()`), backend, wave size, and driver ABI version. It warms the OS page cache, verifies CRC32C/FNV-1a/SHA-256 integrity (quarantining corrupt files fail-closed), and enforces the `NVMTL_SPV_CACHE_MAX_MIB` LRU cap.
+5. **Single-TU Build Compatibility:** `NVMTLLibraryLoad.m` embeds `nvmtl_spv_prewarm.c` under `#ifndef NVMTL_SPV_PREWARM_EXTERNAL`, keeping `src/nmplugin/build.sh` linking cleanly with zero undefined symbols and zero build-script conflict while still supporting standalone compilation of `nvmtl_spv_prewarm.c` in unit/integration tests.
+
+### 7.3 Phase 2 Offline Verification Commands
+
+```sh
+nice -n 15 clang -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined \
+  -fno-omit-frame-pointer -Isrc/nmplugin \
+  src/nmplugin/nvmtl_spv_prewarm.c tests/test_nvmtl_spv_prewarm.c \
+  -lpthread -o /tmp/test_nvmtl_spv_prewarm && nice -n 15 /tmp/test_nvmtl_spv_prewarm
+
+nice -n 15 clang -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined \
+  -fno-omit-frame-pointer -Isrc/nmplugin \
+  src/nmplugin/nvmtl_spv_prewarm.c tests/test_nvmtl_spv_prewarm_wiring.c \
+  -lpthread -o /tmp/test_nvmtl_spv_prewarm_wiring && nice -n 15 /tmp/test_nvmtl_spv_prewarm_wiring
+
+nice -n 15 make test-native-compute-backend check-nmplugin-compile
+nice -n 15 sh -c 'DRIVER_OUT=/tmp/NVMTLDriver.check OUT=/tmp/nvmtl_build_check src/nmplugin/build.sh && rm -rf /tmp/NVMTLDriver.check /tmp/nvmtl_build_check'
+```
