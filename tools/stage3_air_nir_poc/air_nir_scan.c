@@ -20,6 +20,7 @@
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -697,6 +698,10 @@ typedef struct {
    /* Set by --crash-sites: classify an ACO-stage crash by re-running the module with the G2 stderr capture
     * disabled, in a throwaway child. */
    bool diagnose_crashes;
+   /* Set by --allow-textures: opt into Phase 7/8 2D texture/sampler lowering (default false: fail-closed). */
+   bool allow_textures;
+   /* Set by --timeout=SEC: optional per-module wall-clock cap inside forked child via alarm(SEC). */
+   unsigned timeout_sec;
 } scan_state;
 
 static void
@@ -713,11 +718,12 @@ static const char *const STAGE_NAMES[] = {"parse", "g1", "aco"};
 /* `text` is borrowed: the caller already read and classified the module, so it is not read twice (the corpus is
  * 1.1 GB across 12,372 files and a second pass would double the scan's I/O for nothing). */
 static void
-scan_one_inner(const char *text, const module_class *mc, scan_child_report *out, unsigned *stage)
+scan_one_inner(const char *text, const module_class *mc, bool allow_textures, scan_child_report *out, unsigned *stage)
 {
    memset(out, 0, sizeof *out);
 
-   air_nir_opts opts = {.stage = 1, .wave_size = 32, .flags = 0};
+   air_nir_opts opts = {.stage = 1, .wave_size = 32,
+                        .flags = allow_textures ? AIR_NIR_OPT_ALLOW_TEXTURES : 0u};
    opts.tg[0] = mc->wg[0];
    opts.tg[1] = mc->wg[1];
    opts.tg[2] = mc->wg[2];
@@ -789,7 +795,7 @@ scan_one_inner(const char *text, const module_class *mc, scan_child_report *out,
  * gate count, and it cannot turn a crash into a pass. Running the module twice costs one extra process for the
  * handful of files that crash, which is why it is not folded into the measured path. */
 static void
-diagnose_crash(const char *text, const module_class *mc, char *out, size_t out_len)
+diagnose_crash(const char *text, const module_class *mc, bool allow_textures, char *out, size_t out_len)
 {
    out[0] = 0;
    int efds[2];
@@ -801,7 +807,8 @@ diagnose_crash(const char *text, const module_class *mc, char *out, size_t out_l
       dup2(efds[1], STDERR_FILENO);
       close(efds[1]);
       setenv("AIR_NIR_DIAG_NO_ACO_CAPTURE", "1", 1);
-      air_nir_opts opts = {.stage = 1, .wave_size = 32, .flags = 0};
+      air_nir_opts opts = {.stage = 1, .wave_size = 32,
+                           .flags = allow_textures ? AIR_NIR_OPT_ALLOW_TEXTURES : 0u};
       opts.tg[0] = mc->wg[0];
       opts.tg[1] = mc->wg[1];
       opts.tg[2] = mc->wg[2];
@@ -872,12 +879,14 @@ scan_one(scan_state *st, const char *path, const char *text, const module_class 
 
       pid_t pid = fork();
       if (pid == 0) {
+         if (st->timeout_sec > 0)
+            alarm(st->timeout_sec);
          close(fds[0]);
          close(efds[0]);
          dup2(efds[1], STDERR_FILENO);
          close(efds[1]);
          scan_child_report child;
-         scan_one_inner(text, mc, &child, stage);
+         scan_one_inner(text, mc, st->allow_textures, &child, stage);
          ssize_t ignored = write(fds[1], &child, sizeof child);
          (void)ignored;
          close(fds[1]);
@@ -916,24 +925,28 @@ scan_one(scan_state *st, const char *path, const char *text, const module_class 
          int status = 0;
          waitpid(pid, &status, 0);
          if (got != sizeof rep) {
-            /* The child died before writing: an assertion, a signal, or an exit(). Count it, name it, move on. */
+            /* The child died before writing: an assertion, a signal, a timeout, or an exit(). */
             memset(&rep, 0, sizeof rep);
             rep.rc = AIR_NIR_ERR_ACO;   /* any non-zero code; the cause string is what the report shows */
-            snprintf(rep.cause, sizeof rep.cause, "CRASH:%s",
-                     WIFSIGNALED(status) ? "signal" : "abort");
+            if (WIFSIGNALED(status) && WTERMSIG(status) == SIGALRM) {
+               snprintf(rep.cause, sizeof rep.cause, "TIMEOUT:%us", st->timeout_sec);
+            } else {
+               snprintf(rep.cause, sizeof rep.cause, "CRASH:%s",
+                        WIFSIGNALED(status) ? "signal" : "abort");
+               crashed = true;
+               crash_site_of(blob, site, sizeof site);
+            }
             rep.stage = stage ? *stage : 0;
-            crashed = true;
-            crash_site_of(blob, site, sizeof site);
          }
       } else {
          close(fds[0]);
          close(efds[0]);
-         scan_one_inner(text, mc, &rep, stage);
+         scan_one_inner(text, mc, st->allow_textures, &rep, stage);
       }
       if (stage)
          munmap(stage, 4096);
    } else {
-      scan_one_inner(text, mc, &rep, NULL);
+      scan_one_inner(text, mc, st->allow_textures, &rep, NULL);
    }
 
    st->ms_compile += rep.ms_compile;
@@ -947,7 +960,7 @@ scan_one(scan_state *st, const char *path, const char *text, const module_class 
        * read; for those, and only when the caller asked, the module is run once more with the capture disabled.
        * That second run cannot change any gate count: the module has already been counted as a crash. */
       if (site[0] == 0 && rep.stage == 2 && st->diagnose_crashes)
-         diagnose_crash(text, mc, site, sizeof site);
+         diagnose_crash(text, mc, st->allow_textures, site, sizeof site);
       char key[256];
       const char *stage_name = rep.stage < 3 ? STAGE_NAMES[rep.stage] : "?";
       snprintf(key, sizeof key, "CRASH[%s]:%s", stage_name, site[0] ? site : "<filtered>");
@@ -997,15 +1010,17 @@ usage(void)
 {
    fprintf(stderr,
            "usage: air_nir_scan --dir=<path> [--limit=N] [--offset=N] [--top=30] [--buffer-only]\n"
-           "                    [--max-file-bytes=N] [--quiet] [--crash-sites]\n");
+           "                    [--tex-only] [--allow-textures] [--timeout=SEC] [--max-file-bytes=N]\n"
+           "                    [--quiet] [--crash-sites]\n");
 }
 
 int
 main(int argc, char **argv)
 {
    const char *dir = NULL;
-   unsigned limit = 0, offset = 0, top = 30;
-   bool buffer_only_filter = false, quiet = false, crash_sites = false;
+   unsigned limit = 0, offset = 0, top = 30, timeout_sec = 0;
+   bool buffer_only_filter = false, tex_only_filter = false, allow_textures = false;
+   bool quiet = false, crash_sites = false;
    unsigned long long max_bytes = 64ull * 1024 * 1024;
 
    for (int i = 1; i < argc; i++) {
@@ -1018,10 +1033,16 @@ main(int argc, char **argv)
          offset = (unsigned)strtoul(a + 9, NULL, 10);
       else if (strncmp(a, "--top=", 6) == 0)
          top = (unsigned)strtoul(a + 6, NULL, 10);
+      else if (strncmp(a, "--timeout=", 10) == 0)
+         timeout_sec = (unsigned)strtoul(a + 10, NULL, 10);
       else if (strncmp(a, "--max-file-bytes=", 17) == 0)
          max_bytes = strtoull(a + 17, NULL, 10);
       else if (strcmp(a, "--buffer-only") == 0)
          buffer_only_filter = true;
+      else if (strcmp(a, "--tex-only") == 0)
+         tex_only_filter = true;
+      else if (strcmp(a, "--allow-textures") == 0)
+         allow_textures = true;
       else if (strcmp(a, "--quiet") == 0)
          quiet = true;
       else if (strcmp(a, "--crash-sites") == 0)
@@ -1061,6 +1082,8 @@ main(int argc, char **argv)
    scan_state st = {0};
    st.total_ll = num_names;
    st.diagnose_crashes = crash_sites;
+   st.allow_textures = allow_textures;
+   st.timeout_sec = timeout_sec;
 
    unsigned end = num_names;
    if (offset >= num_names)
@@ -1103,7 +1126,12 @@ main(int argc, char **argv)
          st.compute_buffer_only++;
 
       bool is_bo = !mc.has_image_resource;
-      if (!buffer_only_filter || is_bo) {
+      bool want_run = true;
+      if (buffer_only_filter && !is_bo)
+         want_run = false;
+      if (tex_only_filter && is_bo)
+         want_run = false;
+      if (want_run) {
          st.all_attempted++;
          if (is_bo)
             st.bo_attempted++;
