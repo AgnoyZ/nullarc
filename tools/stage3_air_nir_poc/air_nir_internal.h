@@ -47,8 +47,22 @@ typedef enum {
    AIR_ARG_THREADS_PER_TG,    /* air.threads_per_threadgroup */
    AIR_ARG_TG_POS,            /* air.threadgroup_position_in_grid */
    AIR_ARG_THREAD_POS_GRID,   /* air.thread_position_in_grid */
+   AIR_ARG_THREAD_IDX_IN_TG,  /* air.thread_index_in_threadgroup */
+   AIR_ARG_THREAD_IDX_IN_SG,  /* air.thread_index_in_simdgroup */
+   AIR_ARG_SG_IDX_IN_TG,      /* air.simdgroup_index_in_threadgroup */
+   AIR_ARG_THREADS_PER_SG,    /* air.threads_per_simdgroup */
+   AIR_ARG_SGS_PER_TG,        /* air.simdgroups_per_threadgroup */
+   AIR_ARG_NUM_TGS_IN_GRID,   /* air.threadgroups_per_grid */
+   AIR_ARG_THREADS_PER_GRID,  /* air.threads_per_grid */
+   AIR_ARG_TEXTURE_2D,        /* air.texture (2D sampled or storage image; Phase 7 opt-in) */
+   AIR_ARG_SAMPLER,           /* air.sampler (Phase 7 opt-in) */
    AIR_ARG_UNSUPPORTED,       /* a recognised AIR argument kind this front end does not implement */
 } air_arg_kind;
+
+typedef enum {
+   AIR_TEX_ACCESS_READ = 0,   /* sampled / read-only texture (SAMPLED_IMAGE) */
+   AIR_TEX_ACCESS_WRITE,      /* storage write / read-write texture (STORAGE_IMAGE) */
+} air_tex_access_kind;
 
 typedef struct {
    unsigned index;
@@ -61,6 +75,9 @@ typedef struct {
    /* Overflow argument-table byte offset (Phase 4B): valid for AIR_ARG_BUFFER and AIR_ARG_SCALAR when the
     * shader uses the indirect argument-table ABI, 0 otherwise. */
    unsigned arg_buf_off;
+   /* Phase 7 2D texture/sampler metadata: access mode and descriptor binding slot. */
+   air_tex_access_kind tex_access;
+   unsigned tex_location;
    char type_name[64];
    char arg_name[64];
 } air_arg_meta;
@@ -94,6 +111,12 @@ struct air_nir_shader {
     * them and left the hardware Y/Z ids as undef. */
    bool has_wg_id[3];
    bool has_tg_size;
+   bool has_num_workgroups;
+   /* Phase 7: Set-0 descriptor table base (USER_DATA SGPR pair when textures/samplers are present). */
+   bool has_textures;
+   unsigned num_textures;
+   unsigned num_samplers;
+   struct ac_arg desc_table_arg;
    unsigned shared_size;
    unsigned scratch_size;
 
