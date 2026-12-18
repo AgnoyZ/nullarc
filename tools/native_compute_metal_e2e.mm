@@ -4,17 +4,20 @@
  * Drives the live Metal stack (MTLCreateSystemDefaultDevice -> NVMTLDriver -> RADV, or the opt-in
  * NVMTL_COMPUTE_BACKEND=native path after the Stage 2D swap) through ordinary, public Metal APIs:
  *
- *   1. Multi-kernel Set-0 MSL compute in ONE process: vecadd_f32, scale_bias_f32 and matmul_128_f32 are three
- *      distinct MTLComputePipelineState objects built from one MSL library. This is what proves the Stage 2D
- *      private per-pipeline VkPipelineCache extraction works from the second kernel onward.
+ *   1. Multi-kernel Set-0 MSL compute in ONE process: vecadd_f32, scale_bias_f32, matmul_128_f32, and
+ *      const_global_f32 (Phase 7 addrspace(2) constant LUT lookup) are distinct MTLComputePipelineState objects
+ *      built from one MSL library. This proves both Stage 2D private per-pipeline VkPipelineCache extraction and
+ *      the widened Phase 7 AIR -> NIR -> ACO compiler path.
  *   2. Chained multi-dispatch in ONE MTLCommandBuffer: 16 dependent accum_f32 dispatches separated by
  *      memoryBarrierWithScope:MTLBarrierScopeBuffers, proving barrier/ordering and multi-dispatch Set-0 tables.
  *   3. True async multi-CB pipeline: 16 independent MTLCommandBuffers committed back-to-back with
  *      addCompletedHandler: (FIFO order check) plus a 2-CB MTLSharedEvent chain (encodeSignalEvent / encodeWaitForEvent).
- *   4. Fail-closed fallback: a mixed blit-then-compute CB (blit must not be dropped) and a texture-bound compute CB
- *      (both must fall back to RADV bit-exactly on the native path). The valid indirect-dispatch CB runs natively
- *      through P1 MEC PKT3_DISPATCH_INDIRECT (3-payload 64-bit VA; reason INDIRECT stays for invalid/unmapped indirect
- *      descriptors) and is reported by the dispatches_native_indirect counter.
+ *   4. Native P2 textures/samplers & fail-closed fallbacks:
+ *      - mixed blit-then-compute CB (blit must not be dropped; falls back to RADV unless blit backend is active),
+ *      - tex_copy_f32 (2D linear texture read, T# only -> P2 native SET0_MIXED),
+ *      - tex_sample_f32 (2D linear texture sample with MTLSamplerState, T# + S# -> P2 native SET0_MIXED),
+ *      - tex_array_copy_f32 (2D-array texture -> intentionally ineligible, fails closed to RADV),
+ *      - indirect-dispatch CB (P1 MEC PKT3_DISPATCH_INDIRECT -> dispatches_native_indirect >= 1).
  *   5. Latency benchmark (--iters N, default 20) for vecadd, scale_bias, matmul and the 16-CB async batch.
  *
  * The Wave32 hard interlock is re-asserted before Metal loads: NVMTL_COMPUTE_WAVE_SIZE=32 and RADV_PERFTEST must
@@ -90,12 +93,15 @@ static const char *const kFaultSysctls[] = {
 };
 static const int kFaultCount = (int)(sizeof kFaultSysctls / sizeof kFaultSysctls[0]);
 
-/* All four Set-0 kernels use only device storage buffers ([[buffer(N)]]) and grid built-ins, so metal2vulkan emits
+/* All five Set-0 kernels use only device storage buffers ([[buffer(N)]]) and grid built-ins, so metal2vulkan emits
  * descriptor set 0 storage-buffer bindings plus its 12-word push-constant grid region. matmul_128_f32 adds 2048 B
- * of threadgroup memory and two barriers per tile. tex_copy_f32 binds a texture and is intentionally ineligible. */
+ * of threadgroup memory and two barriers per tile. const_global_f32 exercises Phase 7's addrspace(2) constant LUT
+ * lowering in the AIR -> NIR -> ACO compiler path. */
 static NSString *const kKernelSource =
     @"#include <metal_stdlib>\n"
      "using namespace metal;\n"
+     "\n"
+     "constant float kLutWeights[8] = { 1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f, 8.0f };\n"
      "\n"
      "kernel void vecadd_f32(device const float *A [[buffer(0)]],\n"
      "                       device const float *B [[buffer(1)]],\n"
@@ -108,6 +114,12 @@ static NSString *const kKernelSource =
      "                           device float *Y [[buffer(1)]],\n"
      "                           uint i [[thread_position_in_grid]]) {\n"
      "    Y[i] = X[i] * 2.5f + 1.25f;\n"
+     "}\n"
+     "\n"
+     "kernel void const_global_f32(device const float *X [[buffer(0)]],\n"
+     "                             device float *Y [[buffer(1)]],\n"
+     "                             uint i [[thread_position_in_grid]]) {\n"
+     "    Y[i] = X[i] * kLutWeights[i & 7u];\n"
      "}\n"
      "\n"
      "kernel void accum_f32(device float *C [[buffer(0)]],\n"
@@ -147,6 +159,16 @@ static NSString *const kTextureKernelSource =
      "                         device float *out [[buffer(0)]],\n"
      "                         uint2 gid [[thread_position_in_grid]]) {\n"
      "    if (gid.x < 16u && gid.y < 16u) out[gid.y * 16u + gid.x] = src.read(gid).x;\n"
+     "}\n"
+     "\n"
+     "kernel void tex_sample_f32(texture2d<float, access::sample> src [[texture(0)]],\n"
+     "                           sampler smp [[sampler(0)]],\n"
+     "                           device float *out [[buffer(0)]],\n"
+     "                           uint2 gid [[thread_position_in_grid]]) {\n"
+     "    if (gid.x < 16u && gid.y < 16u) {\n"
+     "        float2 uv = (float2(gid) + 0.5f) / 16.0f;\n"
+     "        out[gid.y * 16u + gid.x] = src.sample(smp, uv).x;\n"
+     "    }\n"
      "}\n"
      "\n"
      "kernel void tex_array_copy_f32(texture2d_array<float, access::read> src [[texture(0)]],\n"
@@ -283,12 +305,14 @@ static int wait_status(id<MTLCommandBuffer> cb, const char *what)
     id<MTLCommandQueue> q;
     id<MTLComputePipelineState> p_vecadd;
     id<MTLComputePipelineState> p_scale;
+    id<MTLComputePipelineState> p_const_lut;
     id<MTLComputePipelineState> p_matmul;
     id<MTLComputePipelineState> p_accum;
     id<MTLComputePipelineState> p_tex;
+    id<MTLComputePipelineState> p_tex_sample;
     id<MTLComputePipelineState> p_tex_array;
 
-    id<MTLBuffer> A, B, C, Y;
+    id<MTLBuffer> A, B, C, Y, LutOut;
     id<MTLBuffer> MA, MB, MC;
     id<MTLBuffer> Cacc;
     id<MTLBuffer> EvC, EvY;
@@ -299,6 +323,7 @@ static int wait_status(id<MTLCommandBuffer> cb, const char *what)
 
     float *refC;
     float *refY;
+    float *refLut;
     float *refM;
     float *refAcc;
     float *refMix;
@@ -318,7 +343,7 @@ static id<MTLBuffer> make_shared_buffer(id<MTLDevice> dev, NSUInteger bytes, con
 
 static int test_multi_kernel(E2EState *s, const Snap *before)
 {
-    printf("[1] multi-kernel Set-0 MSL in one process (3 distinct pipelines from one library)\n");
+    printf("[1] multi-kernel Set-0 MSL in one process (4 distinct pipelines from one library)\n");
 
     /* Kernel 1: vecadd_f32, C = A + B. */
     memset(s->C.contents, 0, ELEM_BYTES);
@@ -385,7 +410,27 @@ static int test_multi_kernel(E2EState *s, const Snap *before)
         printf("  matmul_128_f32: %u/%u elements OK (max abs err %.3g), first submit %.3f ms\n",
                MAT_ELEMS, MAT_ELEMS, max_err, dt);
     }
-    printf("  pipeline extraction proof: 3 distinct MTLComputePipelineState objects built in one process, all bit-exact\n");
+    /* Kernel 4: const_global_f32, Y = X * kLutWeights[i & 7] (Phase 7 addrspace(2) constant LUT, pipeline #4). */
+    memset(s->LutOut.contents, 0, ELEM_BYTES);
+    {
+        id<MTLCommandBuffer> cb = [s->q commandBuffer];
+        id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+        [e setComputePipelineState:s->p_const_lut];
+        [e setBuffer:s->A offset:0 atIndex:0];
+        [e setBuffer:s->LutOut offset:0 atIndex:1];
+        [e dispatchThreadgroups:MTLSizeMake(VEC_GROUPS, 1, 1) threadsPerThreadgroup:MTLSizeMake(TG_VEC, 1, 1)];
+        [e endEncoding];
+        const double t0 = now_ms();
+        [cb commit];
+        if (wait_status(cb, "const_global_f32 first submit")) return 7;
+        const double dt = now_ms() - t0;
+        if (drifted(before, "after const_global_f32 first submit")) return 9;
+        double max_err = 0.0; size_t bad = 0;
+        if (verify_f32((const float *)s->LutOut.contents, s->refLut, ELEMS, "const_global_f32", &max_err, &bad)) return 8;
+        printf("  const_global_f32 (Phase 7 LUT): %u/%u elements OK (max abs err %.3g), first submit %.3f ms\n",
+               ELEMS, ELEMS, max_err, dt);
+    }
+    printf("  pipeline extraction proof: 4 distinct MTLComputePipelineState objects built in one process, all bit-exact\n");
     return 0;
 }
 
@@ -624,7 +669,45 @@ static int test_fallbacks(E2EState *s, const Snap *before)
             if (d > max_err) max_err = d;
         }
         if (bad) { free(px); fprintf(stderr, "texture-bound 2D CB: %zu/%u texels wrong (max abs err %.3g)\n", bad, TEX_ELEMS, max_err); return 8; }
-        printf("  texture-bound 2D CB (P2 native): %u/%u texels OK (max abs err %.3g), %.3f ms\n", TEX_ELEMS, TEX_ELEMS, max_err, dt);
+        printf("  texture-bound 2D CB (P2 native T#): %u/%u texels OK (max abs err %.3g), %.3f ms\n", TEX_ELEMS, TEX_ELEMS, max_err, dt);
+
+        /* 4b-sampler. 2D texture + MTLSamplerState (nearest, clamp-to-edge): exercises both GFX11 T# and S#
+         * descriptors in P2 native SET0_MIXED mode (dispatches_native_textures >= 2) and must match bit-for-bit. */
+        {
+            MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new];
+            sd.minFilter = MTLSamplerMinMagFilterNearest;
+            sd.magFilter = MTLSamplerMinMagFilterNearest;
+            sd.mipFilter = MTLSamplerMipFilterNotMipmapped;
+            sd.sAddressMode = MTLSamplerAddressModeClampToEdge;
+            sd.tAddressMode = MTLSamplerAddressModeClampToEdge;
+            sd.rAddressMode = MTLSamplerAddressModeClampToEdge;
+            sd.normalizedCoordinates = YES;
+            id<MTLSamplerState> smp = [s->dev newSamplerStateWithDescriptor:sd];
+            if (!smp) { free(px); fprintf(stderr, "texture-sampler 2D CB: newSamplerStateWithDescriptor returned nil\n"); return 5; }
+            memset(s->TexOut.contents, 0, TEX_ELEMS * sizeof(float));
+
+            id<MTLCommandBuffer> scb = [s->q commandBuffer];
+            id<MTLComputeCommandEncoder> se = [scb computeCommandEncoder];
+            [se setComputePipelineState:s->p_tex_sample];
+            [se setBuffer:s->TexOut offset:0 atIndex:0];
+            [se setTexture:tex atIndex:0];
+            [se setSamplerState:smp atIndex:0];
+            [se dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(TEX_W, TEX_H, 1)];
+            [se endEncoding];
+            const double st0 = now_ms();
+            [scb commit];
+            if (wait_status(scb, "texture-sampler 2D CB")) { free(px); return 7; }
+            const double sdt = now_ms() - st0;
+            if (drifted(before, "after texture-sampler 2D CB")) { free(px); return 9; }
+            bad = 0; max_err = 0.0;
+            for (uint32_t i = 0; i < TEX_ELEMS; i++) {
+                const double d = fabs((double)out[i] - ((double)i + 0.5));
+                if (!(d <= TOL)) bad++;
+                if (d > max_err) max_err = d;
+            }
+            if (bad) { free(px); fprintf(stderr, "texture-sampler 2D CB: %zu/%u texels wrong (max abs err %.3g)\n", bad, TEX_ELEMS, max_err); return 8; }
+            printf("  texture-sampler 2D CB (P2 native T#+S#): %u/%u texels OK (max abs err %.3g), %.3f ms\n", TEX_ELEMS, TEX_ELEMS, max_err, sdt);
+        }
 
         /* 4b-fallback. Ineligible 2D-array texture compute CB: must fail closed to RADV with
          * NVMTL_NATIVE_FALLBACK_TEXTURE and produce bit-exact results. */
@@ -964,6 +1047,11 @@ static int init_state(E2EState *s, NSString **err_out)
     s->p_scale = [s->dev newComputePipelineStateWithFunction:f error:&err];
     if (!s->p_scale) { *err_out = [NSString stringWithFormat:@"pipeline scale_bias_f32 failed: %@", err.localizedDescription]; return 6; }
 
+    f = [lib newFunctionWithName:@"const_global_f32"];
+    if (!f) { *err_out = @"MSL function const_global_f32 missing"; return 6; }
+    s->p_const_lut = [s->dev newComputePipelineStateWithFunction:f error:&err];
+    if (!s->p_const_lut) { *err_out = [NSString stringWithFormat:@"pipeline const_global_f32 failed: %@", err.localizedDescription]; return 6; }
+
     f = [lib newFunctionWithName:@"matmul_128_f32"];
     if (!f) { *err_out = @"MSL function matmul_128_f32 missing"; return 6; }
     s->p_matmul = [s->dev newComputePipelineStateWithFunction:f error:&err];
@@ -979,6 +1067,11 @@ static int init_state(E2EState *s, NSString **err_out)
     s->p_tex = [s->dev newComputePipelineStateWithFunction:f error:&err];
     if (!s->p_tex) { *err_out = [NSString stringWithFormat:@"pipeline tex_copy_f32 failed: %@", err.localizedDescription]; return 6; }
 
+    f = [tlib newFunctionWithName:@"tex_sample_f32"];
+    if (!f) { *err_out = @"MSL function tex_sample_f32 missing"; return 6; }
+    s->p_tex_sample = [s->dev newComputePipelineStateWithFunction:f error:&err];
+    if (!s->p_tex_sample) { *err_out = [NSString stringWithFormat:@"pipeline tex_sample_f32 failed: %@", err.localizedDescription]; return 6; }
+
     f = [tlib newFunctionWithName:@"tex_array_copy_f32"];
     if (!f) { *err_out = @"MSL function tex_array_copy_f32 missing"; return 6; }
     s->p_tex_array = [s->dev newComputePipelineStateWithFunction:f error:&err];
@@ -988,6 +1081,7 @@ static int init_state(E2EState *s, NSString **err_out)
     s->B = make_shared_buffer(s->dev, ELEM_BYTES, "B");
     s->C = make_shared_buffer(s->dev, ELEM_BYTES, "C");
     s->Y = make_shared_buffer(s->dev, ELEM_BYTES, "Y");
+    s->LutOut = make_shared_buffer(s->dev, ELEM_BYTES, "LutOut");
     s->Cacc = make_shared_buffer(s->dev, ELEM_BYTES, "Cacc");
     s->EvC = make_shared_buffer(s->dev, ELEM_BYTES, "EvC");
     s->EvY = make_shared_buffer(s->dev, ELEM_BYTES, "EvY");
@@ -1006,7 +1100,7 @@ static int init_state(E2EState *s, NSString **err_out)
         if (!b) { *err_out = @"async output buffer allocation failed"; return 5; }
         [s->asyncOuts addObject:b];
     }
-    if (!s->A || !s->B || !s->C || !s->Y || !s->Cacc || !s->EvC || !s->EvY || !s->MixSrc || !s->MixA ||
+    if (!s->A || !s->B || !s->C || !s->Y || !s->LutOut || !s->Cacc || !s->EvC || !s->EvY || !s->MixSrc || !s->MixA ||
         !s->MixC || !s->IndC || !s->IndArgs || !s->MA || !s->MB || !s->MC || !s->TexOut) {
         *err_out = @"buffer allocation failed";
         return 5;
@@ -1014,17 +1108,20 @@ static int init_state(E2EState *s, NSString **err_out)
 
     s->refC = (float *)calloc(ELEMS, sizeof(float));
     s->refY = (float *)calloc(ELEMS, sizeof(float));
+    s->refLut = (float *)calloc(ELEMS, sizeof(float));
     s->refM = (float *)calloc(MAT_ELEMS, sizeof(float));
     s->refAcc = (float *)calloc(ELEMS, sizeof(float));
     s->refMix = (float *)calloc(ELEMS, sizeof(float));
-    if (!s->refC || !s->refY || !s->refM || !s->refAcc || !s->refMix) { *err_out = @"host reference allocation failed"; return 5; }
+    if (!s->refC || !s->refY || !s->refLut || !s->refM || !s->refAcc || !s->refMix) { *err_out = @"host reference allocation failed"; return 5; }
 
+    static const float kRefLut[8] = { 1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f, 8.0f };
     float *A = (float *)s->A.contents, *B = (float *)s->B.contents;
     for (uint32_t i = 0; i < ELEMS; i++) {
         A[i] = (float)((int)((i * 7u + 3u) % 17u) - 8);
         B[i] = (float)((int)((i * 11u + 5u) % 13u) - 6);
         s->refC[i] = A[i] + B[i];
         s->refY[i] = s->refC[i] * 2.5f + 1.25f;      /* C=A+B, then Y=C*2.5+1.25 */
+        s->refLut[i] = A[i] * kRefLut[i & 7u];       /* Phase 7 constant LUT */
         s->refAcc[i] = A[i] + (float)CHAIN_N * B[i];
     }
     float *MA = (float *)s->MA.contents, *MB = (float *)s->MB.contents;
@@ -1124,9 +1221,9 @@ int main(int argc, char **argv)
     /* Native execution proof. */
     const BackendCounts bc = read_backend_counts();
     const int want_native = (strcmp(backend_env, "native") == 0);
-    const long long expected_native = 39ll + 19ll * (long long)iters;   /* 3 first submits + 16 chained + 16 async +
-                                                                          2 event chain + 1 2D texture + 1 indirect +
-                                                                          iters*(3 single + 16 async) */
+    const long long expected_native = 41ll + 19ll * (long long)iters;   /* 4 first submits + 16 chained + 16 async +
+                                                                          2 event chain + 2 2D textures (T#, T#+S#) +
+                                                                          1 indirect + iters*(3 single + 16 async) */
     printf("backend counters:\n");
     if (!bc.found) {
         printf("  nvmtl_vk_native_compute_stats / nvmtl_vk_compute_backend_counts: not exported/loaded "
@@ -1150,11 +1247,13 @@ int main(int argc, char **argv)
         printf("  nvmtl_air_nir_telemetry_get: not exported/loaded (pre-Phase-5 driver)\n");
     } else {
         printf("  air_nir_attempts=%llu air_nir_hits=%llu air_nir_fallbacks=%llu air_nir_dlopen_ok=%llu "
-               "dlopen_failures=%llu abi_mismatches=%llu compile_failures=%llu dispatches_air_nir=%llu\n",
+               "dlopen_failures=%llu abi_mismatches=%llu compile_failures=%llu unsupported_fallbacks=%llu "
+               "dispatches_air_nir=%llu\n",
                (unsigned long long)at.tel.attempts, (unsigned long long)at.tel.hits,
                (unsigned long long)at.tel.fallbacks, (unsigned long long)at.tel.dlopen_ok,
                (unsigned long long)at.tel.dlopen_failures, (unsigned long long)at.tel.abi_mismatches,
-               (unsigned long long)at.tel.compile_failures, (unsigned long long)at.tel.dispatches_air_nir);
+               (unsigned long long)at.tel.compile_failures, (unsigned long long)at.tel.unsupported_fallbacks,
+               (unsigned long long)at.tel.dispatches_air_nir);
     }
 
     LogMarkers lm;
@@ -1169,11 +1268,11 @@ int main(int argc, char **argv)
             const int tex_fb = bc.stats.fallbacks[NVMTL_NATIVE_FALLBACK_TEXTURE];
             if (bc.stats.dispatches_native >= (uint64_t)expected_native &&
                 bc.stats.dispatches_native_indirect >= 1u &&
-                bc.stats.dispatches_native_textures >= 1u && tex_fb >= 1) {
+                bc.stats.dispatches_native_textures >= 2u && tex_fb >= 1) {
                 proof_ok = 1;
             } else {
                 fprintf(stderr, "native proof FAILED: native=%llu expected>=%lld, native_indirect=%llu "
-                                "(need>=1), native_textures=%llu (need>=1), texture_fallbacks=%d (need>=1)\n",
+                                "(need>=1), native_textures=%llu (need>=2), texture_fallbacks=%d (need>=1)\n",
                         (unsigned long long)bc.stats.dispatches_native, expected_native,
                         (unsigned long long)bc.stats.dispatches_native_indirect,
                         (unsigned long long)bc.stats.dispatches_native_textures, tex_fb);
@@ -1195,21 +1294,26 @@ int main(int argc, char **argv)
     const int want_air = want_native && air_env && strcmp(air_env, "nir") == 0;
     if (rc == 0 && at.found) {
         if (want_air) {
-            if (at.tel.dlopen_ok < 1 || at.tel.hits == 0 || at.tel.dispatches_air_nir == 0) {
+            if (at.tel.dlopen_ok < 1 || at.tel.hits == 0 || at.tel.dispatches_air_nir == 0 ||
+                at.tel.compile_failures != 0) {
                 fprintf(stderr, "AIR proof FAILED: dlopen_ok=%llu hits=%llu attempts=%llu fallbacks=%llu "
-                                "dispatches_air_nir=%llu (need dlopen_ok>=1, hits>0, dispatches_air_nir>0)\n",
+                                "compile_failures=%llu unsupported_fallbacks=%llu dispatches_air_nir=%llu "
+                                "(need dlopen_ok>=1, hits>0, dispatches_air_nir>0, compile_failures==0)\n",
                         (unsigned long long)at.tel.dlopen_ok, (unsigned long long)at.tel.hits,
                         (unsigned long long)at.tel.attempts, (unsigned long long)at.tel.fallbacks,
+                        (unsigned long long)at.tel.compile_failures, (unsigned long long)at.tel.unsupported_fallbacks,
                         (unsigned long long)at.tel.dispatches_air_nir);
                 rc = 10;
             }
         } else {
             if (at.tel.attempts != 0 || at.tel.hits != 0 || at.tel.fallbacks != 0 || at.tel.dlopen_ok != 0 ||
+                at.tel.compile_failures != 0 || at.tel.unsupported_fallbacks != 0 ||
                 at.tel.dispatches_air_nir != 0) {
                 fprintf(stderr, "AIR default-path proof FAILED: attempts=%llu hits=%llu fallbacks=%llu dlopen_ok=%llu "
-                                "dispatches_air_nir=%llu (must all be 0)\n",
+                                "compile_failures=%llu unsupported_fallbacks=%llu dispatches_air_nir=%llu (must all be 0)\n",
                         (unsigned long long)at.tel.attempts, (unsigned long long)at.tel.hits,
                         (unsigned long long)at.tel.fallbacks, (unsigned long long)at.tel.dlopen_ok,
+                        (unsigned long long)at.tel.compile_failures, (unsigned long long)at.tel.unsupported_fallbacks,
                         (unsigned long long)at.tel.dispatches_air_nir);
                 rc = 10;
             }

@@ -269,9 +269,10 @@ int nvmtl_air_nir_compile(const char *ll, const nvmtl_air_nir_opts *opts, nvmtl_
         return NVMTL_AIR_NIR_ERR_ARG;
     }
     if (opts->flags != 0u) {
-        /* Texture/sampler and indirect dispatch are never AIR-encodable here: fail closed and fall back. The
-         * unsupported flag is checked before any dylib load so the default/non-compilable shapes cost no work. */
-        g_loader.tel.compile_failures++;
+        /* Texture/sampler and indirect dispatch are intentionally outside this pure-buffer AIR compiler:
+         * fail closed and fall back to SPIR-V/P2 without incrementing compile_failures. The unsupported
+         * flag is checked before any dylib load so non-compilable shapes cost no work. */
+        g_loader.tel.unsupported_fallbacks++;
         g_loader.tel.fallbacks++;
         pthread_mutex_unlock(&g_loader.lock);
         set_err(err, err_len, "AIR compiler refuses texture/sampler or indirect dispatch (fail closed)");
@@ -301,7 +302,13 @@ int nvmtl_air_nir_compile(const char *ll, const nvmtl_air_nir_opts *opts, nvmtl_
     memset(&res, 0, sizeof res);
     const int rc = g_loader.compile(ll, &dopts, &res);
     if (rc != NULLARC_AIR_NIR_OK) {
-        g_loader.tel.compile_failures++;
+        /* Intentional capability refusal (NULLARC_AIR_NIR_ERR_UNSUPPORTED, e.g. AIR texture/sampler or
+         * unimplemented construct) is a clean fail-closed fallback, NOT a compiler failure. Only unexpected
+         * compiler/parse/NIR/ACO failures increment compile_failures. */
+        if (rc == NULLARC_AIR_NIR_ERR_UNSUPPORTED)
+            g_loader.tel.unsupported_fallbacks++;
+        else
+            g_loader.tel.compile_failures++;
         g_loader.tel.fallbacks++;
         if (err && err_len) {
             if (res.diagnostic[0]) set_err(err, err_len, res.diagnostic);

@@ -24,10 +24,12 @@
  *
  * TELEMETRY
  *
- *   attempts    compile calls made while the opt-in was active
- *   hits        successful AIR -> NIR -> ACO compilations
- *   fallbacks   compile calls that failed closed (missing dylib, ABI mismatch, compile refusal, ...)
- *   dlopen_ok   successful dlopen() AND ABI-version verification (0 until a usable dylib is loaded)
+ *   attempts               compile calls made while the opt-in was active
+ *   hits                   successful AIR -> NIR -> ACO compilations
+ *   fallbacks              compile calls that failed closed (missing dylib, ABI mismatch, unsupported, compile error, ...)
+ *   dlopen_ok              successful dlopen() AND ABI-version verification (0 until a usable dylib is loaded)
+ *   compile_failures       actual compiler/ABI-sanity errors (excludes intentional unsupported-feature refusals)
+ *   unsupported_fallbacks  intentional fail-closed capability refusals (textures/samplers, indirect, unsupported AIR)
  *
  * PM4 WIRING
  *
@@ -89,8 +91,9 @@ typedef struct {
     uint64_t dlopen_ok;
     uint64_t dlopen_failures;
     uint64_t abi_mismatches;
-    uint64_t compile_failures;
-    uint64_t dispatches_air_nir;   /* Stage 3 Phase 5C: dispatches executed on the AIR -> NIR -> ACO ISA */
+    uint64_t compile_failures;      /* unexpected compiler / parse / NIR / ACO / sanity-gate errors only */
+    uint64_t dispatches_air_nir;    /* Stage 3 Phase 5C: dispatches executed on the AIR -> NIR -> ACO ISA */
+    uint64_t unsupported_fallbacks; /* P2B: intentional fail-closed capability refusals (textures, indirect, unsupported AIR) */
 } nvmtl_air_nir_telemetry;
 
 /* The driver's view of a compiled shader's dispatch layout plus the Metal binding contract parsed from the AIR

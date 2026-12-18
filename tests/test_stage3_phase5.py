@@ -429,7 +429,27 @@ void nullarc_air_nir_result_free(void *a) { (void)a; }
         self.assertEqual(tel["hits"], 0)
         self.assertEqual(tel["fallbacks"], 1)
         self.assertEqual(tel["dlopen_ok"], 1)
-        self.assertEqual(tel["compile_failures"], 1)
+        # -3 is NULLARC_AIR_NIR_ERR_UNSUPPORTED (intentional capability refusal, not a compiler failure).
+        self.assertEqual(tel["compile_failures"], 0)
+        self.assertEqual(int(tel["unsupported_fallbacks"]), 1)
+
+        fake_err = build_fake_dylib(self.tmp, "compile_err_aco", r'''
+#include <stdint.h>
+uint32_t nullarc_air_nir_abi_version(void) { return 1u; }
+int nullarc_air_nir_compile(const char *a, const void *b, void *c) { (void)a;(void)b;(void)c; return -6; }
+void nullarc_air_nir_result_free(void *a) { (void)a; }
+''')
+        r2 = run_loader(["--compile", str(FIXTURES / "vecadd.ll"), "64", "1", "1"],
+                        {"NVMTL_COMPUTE_BACKEND": "native", "NVMTL_AIR_COMPILER": "nir",
+                         "NVMTL_AIR_NIR_DYLIB": str(fake_err)})
+        status2, tel2 = parse_loader_output(r2.stdout + r2.stderr)
+        self.assertEqual(status2["rc"], "-5", r2.stdout + r2.stderr)
+        self.assertEqual(tel2["attempts"], 1)
+        self.assertEqual(tel2["hits"], 0)
+        self.assertEqual(tel2["fallbacks"], 1)
+        self.assertEqual(tel2["dlopen_ok"], 1)
+        self.assertEqual(tel2["compile_failures"], 1)
+        self.assertEqual(int(tel2["unsupported_fallbacks"]), 0)
 
     def test_fake_success_dylib_drives_the_direct_pm4_path(self):
         # An always-on success path proves the loader's hit branch and direct USER_DATA PM4 wiring without Mesa.
