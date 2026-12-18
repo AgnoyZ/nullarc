@@ -35,6 +35,8 @@
 /* MTLCommandBufferError codes, kept here so the mapping does not need Metal.framework. */
 #define NVMTL_CB_METAL_NONE 0
 #define NVMTL_CB_METAL_INTERNAL 1
+#define NVMTL_CB_METAL_TIMEOUT 2
+#define NVMTL_CB_METAL_PAGE_FAULT 7
 #define NVMTL_CB_METAL_OUT_OF_MEMORY 8
 #define NVMTL_CB_METAL_DEVICE_REMOVED 11
 
@@ -45,7 +47,9 @@ typedef enum {
     NVMTL_CB_FAULT_WAIT,       /* vkWaitForFences returned an error other than a lost device */
     NVMTL_CB_FAULT_LOST,       /* VK_ERROR_DEVICE_LOST, or the backend was disabled by an earlier loss */
     NVMTL_CB_FAULT_PUBLISH,    /* the GPU finished but a surface could not be published */
-    NVMTL_CB_FAULT_EVENT       /* an MTLEvent wait/signal could not be honoured */
+    NVMTL_CB_FAULT_EVENT,      /* an MTLEvent wait/signal could not be honoured */
+    NVMTL_CB_FAULT_TIMEOUT,    /* GPU wait timeout without permanent device removal */
+    NVMTL_CB_FAULT_PAGE_FAULT  /* GPUVM page fault attributed to this context */
 } nvmtl_cb_fault;
 
 typedef enum {
@@ -60,6 +64,8 @@ typedef enum {
 static inline int nvmtl_cb_fault_from_metal_error(int code)
 {
     if (code == NVMTL_CB_METAL_DEVICE_REMOVED) return NVMTL_CB_FAULT_LOST;
+    if (code == NVMTL_CB_METAL_TIMEOUT) return NVMTL_CB_FAULT_TIMEOUT;
+    if (code == NVMTL_CB_METAL_PAGE_FAULT) return NVMTL_CB_FAULT_PAGE_FAULT;
     return code == NVMTL_CB_METAL_OUT_OF_MEMORY ? NVMTL_CB_FAULT_ENCODING : NVMTL_CB_FAULT_SUBMIT;
 }
 
@@ -213,9 +219,11 @@ static inline const char *nvmtl_cb_fault_name(int fault)
     case NVMTL_CB_FAULT_SUBMIT:   return "submit";
     case NVMTL_CB_FAULT_WAIT:     return "wait";
     case NVMTL_CB_FAULT_LOST:     return "device-lost";
-    case NVMTL_CB_FAULT_PUBLISH:  return "publish";
-    case NVMTL_CB_FAULT_EVENT:    return "event";
-    default:                      return "none";
+    case NVMTL_CB_FAULT_PUBLISH:    return "publish";
+    case NVMTL_CB_FAULT_EVENT:      return "event";
+    case NVMTL_CB_FAULT_TIMEOUT:    return "timeout";
+    case NVMTL_CB_FAULT_PAGE_FAULT: return "page-fault";
+    default:                        return "none";
     }
 }
 
@@ -245,9 +253,17 @@ static inline int nvmtl_cb_metal_code(nvmtl_cb_state *s)
     int code;
     if (!s) return NVMTL_CB_METAL_NONE;
     nvmtl_cb_lock(s);
-    code = !s->recorded ? NVMTL_CB_METAL_NONE
-         : s->fault == NVMTL_CB_FAULT_LOST ? NVMTL_CB_METAL_DEVICE_REMOVED
-                                           : NVMTL_CB_METAL_INTERNAL;
+    if (!s->recorded) {
+        code = NVMTL_CB_METAL_NONE;
+    } else if (s->fault == NVMTL_CB_FAULT_LOST) {
+        code = NVMTL_CB_METAL_DEVICE_REMOVED;
+    } else if (s->fault == NVMTL_CB_FAULT_TIMEOUT) {
+        code = NVMTL_CB_METAL_TIMEOUT;
+    } else if (s->fault == NVMTL_CB_FAULT_PAGE_FAULT) {
+        code = NVMTL_CB_METAL_PAGE_FAULT;
+    } else {
+        code = NVMTL_CB_METAL_INTERNAL;
+    }
     nvmtl_cb_unlock(s);
     return code;
 }
@@ -302,6 +318,14 @@ static inline const char *nvmtl_cb_cause(nvmtl_cb_state *s, char *buf, size_t n)
     case NVMTL_CB_FAULT_EVENT:
         snprintf(buf, n, "event failure: %s; first failure retained",
                  detail[0] ? detail : "MTLEvent could not be honoured");
+        break;
+    case NVMTL_CB_FAULT_TIMEOUT:
+        snprintf(buf, n, "GPU timeout: %s; first failure retained",
+                 detail[0] ? detail : "command buffer timed out");
+        break;
+    case NVMTL_CB_FAULT_PAGE_FAULT:
+        snprintf(buf, n, "GPU page fault: %s; first failure retained",
+                 detail[0] ? detail : "GPUVM page fault");
         break;
     default:
         snprintf(buf, n, "failure: %s", detail[0] ? detail : "unknown");

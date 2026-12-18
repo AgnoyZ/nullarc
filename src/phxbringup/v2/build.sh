@@ -28,6 +28,14 @@ CXXFLAGS="$CFLAGS -std=c++17 -fapple-kext -fno-rtti -fno-exceptions"
 echo "CC  kmod_info.c"
 clang -x c $CFLAGS -c "$HERE/kmod_info.c" -o "$OBJ/kmod_info.o"
 
+# Pure C11 Phase 2 common modules (freestanding-compatible, zero libc/heap, <= 1024 B stack frame).
+COMMON="$ROOT/../common"
+for csrc in "$COMMON/phx_ctx_recovery.c" "$COMMON/phx_hw_profiles.c" "$COMMON/phx_vram_policy.c"; do
+  obj="$OBJ/$(basename "$csrc" .c).o"
+  echo "CC  common/$(basename "$csrc")"
+  clang -x c -std=c11 $CFLAGS -I"$COMMON" -c "$csrc" -o "$obj"
+done
+
 # Every core unit, then the shell. core is compiled from its own tree so the gate sees the same objects the
 # kext does (backend_iokit.cpp is the only one that includes an OS header).
 CORE_SRCS=$(find "$ROOT/core/mm" "$ROOT/core/vm" "$ROOT/core/sched" "$ROOT/core/ip" "$ROOT/core/vcn" -name '*.cpp' | sort)

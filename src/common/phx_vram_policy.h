@@ -45,8 +45,11 @@ extern "C" {
 #define PHX_VRAM_FW_BUF_BYTES      (0x01000000ull)
 #define PHX_VRAM_SCALED_FB_OFF     (0x05000000ull) /* 48 MiB scaled HiDPI scanout window */
 #define PHX_VRAM_SCALED_FB_BYTES   (0x03000000ull)
-#define PHX_VRAM_TMR_OFF           (0x08000000ull) /* 64 MiB PSP TMR */
+#define PHX_VRAM_POLICY_TMR_OFF    (0x08000000ull) /* 64 MiB PSP TMR */
 #define PHX_VRAM_TMR_BYTES         (0x04000000ull)
+#ifndef PHX_VRAM_TMR_OFF
+#define PHX_VRAM_TMR_OFF           PHX_VRAM_POLICY_TMR_OFF
+#endif
 #define PHX_VRAM_VCN_WIN_OFF       (0x0C400000ull) /* 2 MiB VCN kernel windows */
 #define PHX_VRAM_VCN_WIN_BYTES     (0x00200000ull)
 #define PHX_VRAM_VCN_BAR0_OFF      (0x0C600000ull) /* Proven 58 MiB BAR0 VCN arena fallback */

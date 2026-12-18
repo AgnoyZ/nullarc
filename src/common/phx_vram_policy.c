@@ -128,7 +128,7 @@ static bool place_low_bar0_regions(phx_vram_plan_t *p, bool include_scaled_fb,
         p->warnings |= PHX_VRAM_WARN_SCALED_FB_OMITTED;
     }
 
-    p->psp_tmr.offset = PHX_VRAM_TMR_OFF;
+    p->psp_tmr.offset = PHX_VRAM_POLICY_TMR_OFF;
     p->psp_tmr.bytes = PHX_VRAM_TMR_BYTES;
 
     p->vcn_windows.offset = PHX_VRAM_VCN_WIN_OFF;

@@ -90,7 +90,7 @@ Status Scheduler::wait(const Ticket &t, uint64_t timeoutNs) {
 }
 
 // One queue, under gpuLock: its unfinished range goes into the lost history, and it restarts empty.
-void Scheduler::restartQueue(Queue &c, uint32_t lostGen) {
+void Scheduler::restartQueue(Queue &c, uint32_t lostGen, uint64_t nowNs) {
     if (!isReady(c)) return;
     if (c.tail != c.head) {
         // The fence's last value is what the GPU finished before the reset: entries at or below it are DONE even if
@@ -101,6 +101,15 @@ void Scheduler::restartQueue(Queue &c, uint32_t lostGen) {
         uint32_t first = c.head;
         while (first != c.tail && histLoad(&c.fseq[first & (kDepth - 1)]) <= done) first++;
         if (first != c.tail) {
+            classifyQueueLocked(c, done, true);
+            if (recoveryClass.found_guilty && recoveryClass.guilty_ctx_id != 0u &&
+                isCtxRegisteredLocked(recoveryClass.guilty_ctx_id)) {
+                phx_recovery_decision_t dec{};
+                (void)phx_ctx_recovery_on_event(&recovery, recoveryClass.guilty_ctx_id,
+                                                recoveryClass.guilty_vmid,
+                                                PHX_HANG_EVENT_QUEUE_RESET_FAIL, nowNs, &dec);
+                __atomic_store_n(&recoveryFailClosed, recovery.fail_closed ? 1u : 0u, __ATOMIC_RELEASE);
+            }
             const uint32_t firstSlot = first & (kDepth - 1), lastSlot = (c.tail - 1) & (kDepth - 1);
             const uint64_t lo = histLoad(&c.fseq[firstSlot]), hi = histLoad(&c.fseq[lastSlot]);
             rememberLost(lo, hi, lostGen);
@@ -117,7 +126,7 @@ void Scheduler::restartQueue(Queue &c, uint32_t lostGen) {
     c.wptr = 0;
     c.doneEnd = 0;
     for (uint32_t i = 0; i < kDepth; i++) {
-        histStore(&c.fseq[i], 0); c.fend[i] = 0; c.fvmid[i] = 0; c.fgen[i] = 0; c.fpid[i] = 0;
+        histStore(&c.fseq[i], 0); c.fend[i] = 0; c.fvmid[i] = 0; c.fctx[i] = 0; c.fgen[i] = 0; c.fpid[i] = 0;
         c.fSubmitNs[i] = 0; c.fHasTs[i] = 0;
     }
     // the ring itself is restarted too: the packets a CP re-reading from 0 would execute again are gone, and the
@@ -135,6 +144,7 @@ void Scheduler::restartQueue(Queue &c, uint32_t lostGen) {
     writeFence(c, nowSeq);
     c.lastDone = nowSeq;
     c.killedSeq = 0;
+    c.killedCtx = 0;
     c.killedAll = false;
     c.resets++;
 }
@@ -171,7 +181,7 @@ Status Scheduler::softReset() {
     for (uint32_t k = 0; k < kQueues; k++) {
         Queue &c = q[k];
         if (!isReady(c)) continue;
-        restartQueue(c, lostGen);
+        restartQueue(c, lostGen, now);
         c.lastProgress = now;
     }
     for (uint32_t k = 0; k < kQueues; k++) q[k].generation = gen;

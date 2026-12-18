@@ -29,6 +29,7 @@ void Scheduler::tick(uint64_t nowNs) {
     for (uint32_t k = 0; k < kQueues; k++) act[k].queue = &q[k];
 
     phx_os_mutex_lock(gpuLock);
+    (void)phx_ctx_recovery_tick(&recovery, nowNs);
     for (uint32_t k = 0; k < kQueues; k++)
         if (isReady(q[k])) { retireLocked(q[k]); retireFirst = true; }
     const int limitMs = hangMs;
@@ -48,12 +49,18 @@ void Scheduler::tick(uint64_t nowNs) {
                 }
             }
             if (!found || done != c.lastDone) {   // idle, or moving: the clock and escalation restart
+                if (c.killedSeq != 0 && c.killedCtx != 0 && isCtxRegisteredLocked(c.killedCtx)) {
+                    phx_recovery_decision_t dec{};
+                    (void)phx_ctx_recovery_on_event(&recovery, c.killedCtx, 0u,
+                                                    PHX_HANG_EVENT_QUEUE_RESET_OK, nowNs, &dec);
+                }
                 c.lastDone = done;
                 c.lastProgress = nowNs;
                 // A fence that moved has made progress: forget the previous kill stage. Keeping killedSeq or
                 // killedAll would make the NEXT stall skip stage 1 (or jump straight to reset) for a submission
                 // that was never given the single-VMID kill.
                 c.killedSeq = 0;
+                c.killedCtx = 0;
                 c.killedAll = false;
                 continue;
             }
@@ -64,6 +71,15 @@ void Scheduler::tick(uint64_t nowNs) {
                 act[k].seq = histLoad(&c.fseq[oldest]);
                 // FIRST evidence, before killWaves runs: the history, the fence and the VMID binding are intact.
                 captureFaultLocked(FaultReason::HangStage1, k, act[k].seq, 0, 1);
+                classifyQueueLocked(c, done, false);
+                const uint32_t guiltyCtx = recoveryClass.found_guilty ? recoveryClass.guilty_ctx_id : c.fctx[oldest];
+                c.killedCtx = guiltyCtx;
+                if (guiltyCtx != 0u && isCtxRegisteredLocked(guiltyCtx)) {
+                    phx_recovery_decision_t dec{};
+                    (void)phx_ctx_recovery_on_event(&recovery, guiltyCtx, act[k].vmid,
+                                                    PHX_HANG_EVENT_TIMEOUT, nowNs, &dec);
+                    __atomic_store_n(&recoveryFailClosed, recovery.fail_closed ? 1u : 0u, __ATOMIC_RELEASE);
+                }
                 c.killedSeq = histLoad(&c.fseq[oldest]);
                 c.killedAll = false;
                 c.lastProgress = nowNs;
