@@ -19,6 +19,7 @@ Status Gfxoff::init(phx_os_ctx *os, GfxoffIo *io, bool enabled, uint32_t idleMs)
     refcount_ = 0;
     sdmaOk_ = -1;
     refusal_ = static_cast<int32_t>(Refusal::None);
+    __atomic_store_n(&faultDisabled_, 0, __ATOMIC_RELEASE);
     entryUs_ = 0;
     sdma_ = SdmaDiag{};
     entries_ = errors_ = wakes_ = 0;
@@ -140,6 +141,7 @@ void Gfxoff::setEnabled(bool on) {
     }
     __atomic_store_n(&enabled_, on ? 1 : 0, __ATOMIC_RELEASE);
     if (on) {
+        __atomic_store_n(&faultDisabled_, 0, __ATOMIC_RELEASE);
         state_ = stateValue(State::Armed);
         if (os_) lastUseNs_ = phx_os_time_ns(os_);
     } else {
@@ -158,6 +160,95 @@ void Gfxoff::shutdown() {
     if (__atomic_load_n(&allowed_, __ATOMIC_ACQUIRE)) (void)powerUpLocked();
     if (!__atomic_load_n(&allowed_, __ATOMIC_ACQUIRE)) state_ = stateValue(State::Disabled);
     phx_os_mutex_unlock(lock_);
+}
+
+Status Gfxoff::faultDisable() {
+    if (!lock_) return Status::NotReady;
+    phx_os_mutex_lock(lock_);
+    const bool wasEnabled = __atomic_load_n(&enabled_, __ATOMIC_ACQUIRE) != 0;
+    const bool wasParked = __atomic_load_n(&allowed_, __ATOMIC_ACQUIRE) != 0;
+    __atomic_store_n(&enabled_, 0, __ATOMIC_RELEASE);
+    Status r = Status::Ok;
+    if (wasParked) r = powerUpLocked();
+    if (wasEnabled || wasParked) {
+        if (!__atomic_load_n(&allowed_, __ATOMIC_ACQUIRE)) {
+            state_ = stateValue(State::Disabled);
+            refusal_ = static_cast<int32_t>(Refusal::FaultDisabled);
+            __atomic_store_n(&faultDisabled_, 1, __ATOMIC_RELEASE);
+        }
+    }
+    phx_os_mutex_unlock(lock_);
+    return r;
+}
+
+Status Gfxoff::unhaltSdma() {
+    if (!lock_ || !io_) return Status::NotReady;
+    phx_os_mutex_lock(lock_);
+    if (!io_->ready()) {
+        phx_os_mutex_unlock(lock_);
+        return Status::NotReady;
+    }
+    // Never touch SDMA0 GC registers while GFXOFF is parked: wake GFX first, fail closed on timeout.
+    if (__atomic_load_n(&allowed_, __ATOMIC_ACQUIRE)) {
+        const Status wake = powerUpLocked();
+        if (wake != Status::Ok) {
+            phx_os_mutex_unlock(lock_);
+            return wake;
+        }
+    }
+    // Verify GFX decode is live before writing SDMA0 registers (0 or 0xFFFFFFFF = unpowered / invalid BAR decode).
+    const uint32_t grbm = io_->rd(kGfxoffRegGrbmStatus);
+    if (grbm == 0 || grbm == 0xFFFFFFFFu) {
+        noteRefusalLocked(Refusal::GfxWakeTimeout, true);
+        state_ = stateValue(State::Refused);
+        phx_os_mutex_unlock(lock_);
+        return Status::NotReady;
+    }
+    const uint32_t f32Orig = io_->rd(kGfxoffRegSdma0F32Cntl);
+    const uint32_t cntlOrig = io_->rd(kGfxoffRegSdma0Cntl);
+    const uint32_t cgcgOrig = io_->rd(kGfxoffRegSdma0RlcCgcg);
+    if (f32Orig == 0xFFFFFFFFu || cntlOrig == 0xFFFFFFFFu || cgcgOrig == 0xFFFFFFFFu) {
+        noteRefusalLocked(Refusal::SdmaHalted, true);
+        sdmaOk_ = 0;
+        phx_os_mutex_unlock(lock_);
+        return Status::Faulted;
+    }
+    const bool alreadyReady = (f32Orig & kGfxoffSdmaHaltBit) == 0 &&
+                              (cntlOrig & kGfxoffSdmaCntlCgcg) != 0 &&
+                              (cgcgOrig & kGfxoffSdmaCgcgIntEn) != 0;
+    if (!alreadyReady) {
+        // Same minimal, verified sequence as Linux sdma_v6_0_gfx_resume / mes11_bootstrap::sdmaUnhalt:
+        // clear F32 HALT, set SDMA0_CNTL bit 28, set SDMA0_RLC_CGCG_CTRL.CGCG_INT_ENABLE, then read back.
+        io_->wr(kGfxoffRegSdma0F32Cntl, f32Orig & ~kGfxoffSdmaHaltBit);
+        io_->wr(kGfxoffRegSdma0Cntl, cntlOrig | kGfxoffSdmaCntlCgcg);
+        io_->wr(kGfxoffRegSdma0RlcCgcg, cgcgOrig | kGfxoffSdmaCgcgIntEn);
+    }
+    sampleSdmaLocked();
+    const bool halted = (sdma_.f32 & kGfxoffSdmaHaltBit) != 0;
+    const bool cgcgReady = (sdma_.cntl & kGfxoffSdmaCntlCgcg) != 0 &&
+                           (sdma_.cgcg & kGfxoffSdmaCgcgIntEn) != 0;
+    if (halted || !cgcgReady) {
+        // Fail closed: restore HALT (and control registers if we modified them) so SDMA0 is never left half-armed.
+        if (!alreadyReady) {
+            io_->wr(kGfxoffRegSdma0F32Cntl, f32Orig | kGfxoffSdmaHaltBit);
+            io_->wr(kGfxoffRegSdma0Cntl, cntlOrig);
+            io_->wr(kGfxoffRegSdma0RlcCgcg, cgcgOrig);
+            sampleSdmaLocked();
+        }
+        sdmaOk_ = (sdma_.f32 & kGfxoffSdmaHaltBit) ? 0 : 1;
+        noteRefusalLocked(halted ? Refusal::SdmaHalted : Refusal::SdmaCgcgNotReady, true);
+        phx_os_mutex_unlock(lock_);
+        return Status::Faulted;
+    }
+    sdmaOk_ = 1;
+    if (refusal_ == static_cast<int32_t>(Refusal::SdmaHalted) ||
+        refusal_ == static_cast<int32_t>(Refusal::SdmaCgcgNotReady) ||
+        refusal_ == static_cast<int32_t>(Refusal::GfxWakeTimeout)) {
+        refusal_ = static_cast<int32_t>(Refusal::None);
+    }
+    if (os_) lastUseNs_ = phx_os_time_ns(os_);
+    phx_os_mutex_unlock(lock_);
+    return Status::Ok;
 }
 
 Gfxoff::Hold Gfxoff::disallow() {
@@ -324,6 +415,9 @@ int32_t Gfxoff::refusalReason() {
     const int32_t v = refusal_;
     phx_os_mutex_unlock(lock_);
     return v;
+}
+bool Gfxoff::faultDisabled() {
+    return __atomic_load_n(&faultDisabled_, __ATOMIC_ACQUIRE) != 0;
 }
 int32_t Gfxoff::lastEntryUs() {
     if (!lock_) return 0;

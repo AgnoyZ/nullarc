@@ -1876,6 +1876,16 @@ kext-v2-compile:
 test-phx-power-tune:
 	python3 -B tests/test_phx_power_tune.py
 
+$(CORE_BIN_DIR)/test_gfxoff_sdma0: tests/test_gfxoff_sdma0.cpp $(CORE_TEST_DEPS) src/phxbringup/v2/PhxV2Tables.h | $(CORE_BIN_DIR)
+	$(CXX) $(CORE_CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all -O1 -g $< $(CORE_SIM) -lpthread -o $@
+
+.PHONY: test-gfxoff-sdma0
+test-gfxoff-sdma0: $(CORE_BIN_DIR)/test_gfxoff_sdma0 $(CORE_BIN_DIR)/test_v2_gfxoff
+	ASAN_OPTIONS=detect_leaks=0 $(CORE_BIN_DIR)/test_gfxoff_sdma0
+	ASAN_OPTIONS=detect_leaks=0 $(CORE_BIN_DIR)/test_v2_gfxoff
+	python3 -B tests/test_gfxoff_sdma0_shell.py -v
+	@echo "test-gfxoff-sdma0: OK"
+
 # Offline: the launchd cutover across two boots with a fake launchctl and a temporary root.
 .PHONY: test-v2-startup-cutover
 test-v2-startup-cutover:

@@ -511,6 +511,7 @@ private:
     IOReturn pspRunCmd(uint32_t cmdId, const uint32_t *unionWords, uint32_t nWords, uint64_t out[4]);
     void publishProps();
     void publishUmaProps();
+    void publishGfxoffProps();
     void hdpFlush();
     void applyTuningInputs();
     bool lazyBringup();          // hwInitAll, once, on the first adoptQueue
@@ -599,6 +600,8 @@ private:
     // copied here by refreshSysctls so the rows stay plain int32 cells.
     phx::ip::Gfxoff        gfxoff_;
     int32_t                gfxoffGate_ = 0;
+    volatile int32_t       gfxoffSdmaUnhalt_ = 0;   // opt-in (default 0): safe SDMA0 unhalt without phxdebug=1
+    bool                   gfxoffSdmaUnhaltDone_ = false;
     volatile int32_t       gfxoffMs_ = static_cast<int32_t>(kGfxoffIdleMs);
     volatile int32_t       gfxoffStateSys_ = 0, gfxoffRefSys_ = 0, gfxoffEntriesSys_ = 0;
     volatile int32_t       gfxoffErrorsSys_ = 0, gfxoffSdmaSys_ = -1, gfxoffWakesSys_ = 0;
@@ -606,6 +609,10 @@ private:
     volatile int64_t       gfxoffSdmaF32Sys_ = -1, gfxoffSdmaCntlSys_ = -1, gfxoffSdmaCgcgSys_ = -1;
     volatile int64_t       gfxoffSdmaStatusSys_ = -1, gfxoffSdmaRbCntlSys_ = -1;
     uint32_t               gfxoffSeenResets_ = 0;
+    int32_t                gfxoffPropEnabled_ = -1;
+    uint32_t               gfxoffPropEntries_ = 0;
+    int32_t                gfxoffPropSdmaHalted_ = -2;
+    bool                   gfxoffPropsPublished_ = false;
     // debug.phx_pm_gfx_min: the opt-in floor that debug.phx_pm_mode 1/2 applies (MHz, 0 = the PMFW's own
     // MinGfxClk). Its own additive row, so the pinned 66-row live table stays byte-identical; applyTuningInputs()
     // latches it into PmConfig every tick, and phxpm::clampRange keeps it inside [dpmMin, dpmMax] and <= SoftMax.
