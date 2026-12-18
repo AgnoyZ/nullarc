@@ -31,6 +31,7 @@
 #include "nvmtl_compute_backend.h"
 #include "nvmtl_pm4_compute.h"
 #include "nvmtl_pm4_gfx11_tex.h"
+#include "nvmtl_pm4_gfx11_blit.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -215,6 +216,102 @@ int nvmtl_vk_native_commit(nvmtl_drv_native_rec *rec, nvmtl_drv_complete_fn on_c
 
 /* P1 telemetry: copy the native compute counters, including `dispatches_native_indirect`, into *out. */
 void nvmtl_vk_native_compute_stats(NVMTLNativeComputeStats *out);
+
+/* ---- P3B: independent opt-in native MEC CP-DMA blit backend (NVMTL_BLIT_BACKEND=native) ------------------- */
+
+#define NVMTL_DRV_BLIT_MAX_OPS  128u
+#define NVMTL_DRV_BLIT_MAX_BUFS 16u
+
+typedef enum {
+    NVMTL_DRV_BLIT_COPY_BUF   = 1,
+    NVMTL_DRV_BLIT_FILL_BUF   = 2,
+    NVMTL_DRV_BLIT_BUF_TO_TEX = 3,
+    NVMTL_DRV_BLIT_TEX_TO_BUF = 4,
+    NVMTL_DRV_BLIT_TEX_TO_TEX = 5
+} nvmtl_drv_blit_kind;
+
+typedef struct {
+    nvmtl_drv_blit_kind kind;
+    void               *src_native_buf;  /* NULL for FILL_BUF */
+    uint64_t            src_va;          /* row 0 or buffer base + offset (VMID B) */
+    uint64_t            src_stride;      /* bytes per row (2D only) */
+    void               *dst_native_buf;  /* always non-NULL */
+    uint64_t            dst_va;          /* row 0 or buffer base + offset (VMID B) */
+    uint64_t            dst_stride;      /* bytes per row (2D only) */
+    uint64_t            row_bytes;       /* width * bpp (2D) or size (1D) */
+    uint32_t            rows;            /* 1 for 1D, height for 2D */
+    uint64_t            total_bytes;     /* row_bytes * rows */
+    int                 contiguous;      /* 1 iff 1D or tightly packed 2D */
+    uint8_t             fill_value;      /* FILL_BUF only */
+} nvmtl_drv_blit_op;
+
+typedef struct {
+    void    *native_buf;     /* opaque nvmtl_native_buf* */
+    uint64_t vmid_a;         /* RADV GPUVA registered as poison */
+    uint64_t size;           /* logical buffer length */
+    int      written;        /* 1 if any op in this CB writes this buffer */
+} nvmtl_drv_blit_buf_ref;
+
+typedef struct nvmtl_drv_blit_rec {
+    int                        candidate;
+    nvmtl_blit_fallback_reason why;
+    nvmtl_drv_blit_op          ops[NVMTL_DRV_BLIT_MAX_OPS];
+    uint32_t                   n_ops;
+    nvmtl_drv_blit_buf_ref     bufs[NVMTL_DRV_BLIT_MAX_BUFS];
+    uint32_t                   n_bufs;
+    void                      *wait_event;
+    int                        has_wait;
+    uint64_t                   wait_value;
+    int                        wait_satisfied;
+    void                      *signal_event;
+    int                        has_signal;
+    uint64_t                   signal_value;
+    int                        event_overflow;
+} nvmtl_drv_blit_rec;
+
+/* 1 when NVMTL_BLIT_BACKEND=native and this process is not excluded. Cached independently of compute. */
+int nvmtl_vk_native_blit_optin_process(void);
+
+/* 1 when either NVMTL_COMPUTE_BACKEND=native or NVMTL_BLIT_BACKEND=native is active on a non-excluded process.
+ * Used for P0 persistent VMID B BO allocation and RADV <-> Native coherence boundaries. */
+static inline int nvmtl_vk_native_any_optin_process(void)
+{
+    return nvmtl_vk_native_optin_process() || nvmtl_vk_native_blit_optin_process();
+}
+
+nvmtl_drv_blit_rec *nvmtl_vk_native_blit_rec_new(void);
+void nvmtl_vk_native_blit_rec_free(nvmtl_drv_blit_rec *rec);
+void nvmtl_vk_native_blit_rec_note_ineligible(nvmtl_drv_blit_rec *rec, nvmtl_blit_fallback_reason why);
+void nvmtl_vk_native_blit_rec_note_event(nvmtl_drv_blit_rec *rec, int is_signal, void *event, uint64_t value,
+                                         int have_signaled, uint64_t signaled);
+
+int nvmtl_vk_native_blit_rec_add_copy_buf(nvmtl_drv_blit_rec *rec,
+                                          void *src_nb, uint64_t src_base_va, uint64_t src_size,
+                                          uint64_t src_vmid_a, uint64_t src_off,
+                                          void *dst_nb, uint64_t dst_base_va, uint64_t dst_size,
+                                          uint64_t dst_vmid_a, uint64_t dst_off,
+                                          uint64_t size);
+
+int nvmtl_vk_native_blit_rec_add_fill_buf(nvmtl_drv_blit_rec *rec,
+                                          void *dst_nb, uint64_t dst_base_va, uint64_t dst_size,
+                                          uint64_t dst_vmid_a, uint64_t dst_off,
+                                          uint64_t size, uint8_t value);
+
+int nvmtl_vk_native_blit_rec_add_span2d(nvmtl_drv_blit_rec *rec, nvmtl_drv_blit_kind kind,
+                                        void *src_nb, uint64_t src_buf_size, uint64_t src_vmid_a,
+                                        void *dst_nb, uint64_t dst_buf_size, uint64_t dst_vmid_a,
+                                        const nvmtl_blit_2d_span *span);
+
+/* Try to submit a recorded native blit CB on the shared IP_COMPUTE async ring.
+ * Returns 0 when submitted natively (on_complete invoked on retirement thread), or -1 to fall back to RADV.
+ * On -1, every fallback counter is updated cleanly and nothing was submitted. */
+int nvmtl_vk_native_blit_commit(nvmtl_drv_blit_rec *rec, nvmtl_drv_complete_fn on_complete, void *user);
+
+/* Record a single blit fallback reason (used when a CB became ineligible before/outside a blit record). */
+void nvmtl_vk_native_blit_count_fallback(nvmtl_blit_fallback_reason why);
+
+/* Copy a snapshot of the native blit telemetry counters into *out. */
+void nvmtl_vk_native_blit_stats(NVMTLNativeBlitStats *out);
 
 #ifdef __cplusplus
 } /* extern "C" */

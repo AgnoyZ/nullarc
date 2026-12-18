@@ -992,3 +992,307 @@ nvmtl_blit_status nvmtl_pm4_gfx11_blit_validate_ib(const uint32_t *ib, size_t dw
     if (out_stats) *out_stats = stats;
     return NVMTL_BLIT_OK;
 }
+
+/* ---- P3B: Fallback Reason Strings & 2D Linear Sub-Rect Planning ---------------------------------------------- */
+
+const char *nvmtl_blit_fallback_reason_name(nvmtl_blit_fallback_reason r)
+{
+    switch (r) {
+    case NVMTL_BLIT_FB_NONE:             return "none";
+    case NVMTL_BLIT_FB_DISABLED:         return "disabled";
+    case NVMTL_BLIT_FB_EXCLUDED_PROCESS: return "excluded process";
+    case NVMTL_BLIT_FB_NOT_INITIALISED:  return "not initialised";
+    case NVMTL_BLIT_FB_MISSING_GPUVA:    return "missing VMID B GPUVA";
+    case NVMTL_BLIT_FB_TILED:            return "tiled or non-linear texture";
+    case NVMTL_BLIT_FB_UNSUPPORTED_FMT:  return "unsupported pixel format";
+    case NVMTL_BLIT_FB_MULTISAMPLE:      return "multisample texture";
+    case NVMTL_BLIT_FB_TEXTURE_TYPE:     return "unsupported texture type";
+    case NVMTL_BLIT_FB_MIP_LEVEL:        return "mip level != 0";
+    case NVMTL_BLIT_FB_ARRAY_SLICE:      return "array slice != 0";
+    case NVMTL_BLIT_FB_UNALIGNED:        return "unaligned fill address/size";
+    case NVMTL_BLIT_FB_OVERLAP:          return "overlapping or out-of-bounds range";
+    case NVMTL_BLIT_FB_INELIGIBLE_OP:    return "unsupported blit operation";
+    case NVMTL_BLIT_FB_LIMIT:            return "batch/IB capacity limit";
+    case NVMTL_BLIT_FB_VMID_GATE:        return "VMID arena/poison gate";
+    case NVMTL_BLIT_FB_REASON_COUNT:     break;
+    }
+    return "unknown";
+}
+
+static int add_u64_checked(uint64_t a, uint64_t b, uint64_t *out)
+{
+    if (a > UINT64_MAX - b) return 0;
+    *out = a + b;
+    return 1;
+}
+
+static int mul_u64_checked(uint64_t a, uint64_t b, uint64_t *out)
+{
+    if (a != 0 && b > UINT64_MAX / a) return 0;
+    *out = a * b;
+    return 1;
+}
+
+static int bpp_is_supported(uint32_t bpp)
+{
+    return bpp == 1u || bpp == 2u || bpp == 4u || bpp == 8u || bpp == 16u;
+}
+
+/* Compute exact start offset and bounding span [start, end) of a 2D sub-rect inside a linear buffer. */
+static int compute_rect_bounds(uint64_t base_offset, uint64_t stride, uint64_t buf_size,
+                               uint32_t ox, uint32_t oy, uint32_t w, uint32_t h, uint32_t bpp,
+                               uint64_t *out_start, uint64_t *out_span_bytes, uint64_t *out_row_bytes)
+{
+    if (w == 0 || h == 0 || !bpp_is_supported(bpp)) return 0;
+    uint64_t row_bytes = 0;
+    if (!mul_u64_checked((uint64_t)w, (uint64_t)bpp, &row_bytes)) return 0;
+    if (h > 1u && stride < row_bytes) return 0;
+    uint64_t y_off = 0, x_off = 0, rel = 0, start = 0;
+    if (!mul_u64_checked((uint64_t)oy, stride, &y_off)) return 0;
+    if (!mul_u64_checked((uint64_t)ox, (uint64_t)bpp, &x_off)) return 0;
+    if (!add_u64_checked(y_off, x_off, &rel)) return 0;
+    if (!add_u64_checked(base_offset, rel, &start)) return 0;
+    uint64_t rows_m1_stride = 0, span_bytes = 0, end = 0;
+    if (!mul_u64_checked((uint64_t)(h - 1u), stride, &rows_m1_stride)) return 0;
+    if (!add_u64_checked(rows_m1_stride, row_bytes, &span_bytes)) return 0;
+    if (!add_u64_checked(start, span_bytes, &end)) return 0;
+    if (end > buf_size) return 0;
+    *out_start = start;
+    *out_span_bytes = span_bytes;
+    *out_row_bytes = row_bytes;
+    return 1;
+}
+
+nvmtl_blit_fallback_reason nvmtl_blit_check_tex2d_rect(const nvmtl_blit_tex2d_info *tex,
+                                                       uint32_t slice, uint32_t level,
+                                                       uint32_t ox, uint32_t oy, uint32_t oz,
+                                                       uint32_t w, uint32_t h, uint32_t d)
+{
+    if (!tex) return NVMTL_BLIT_FB_INELIGIBLE_OP;
+    if (!tex->is_2d) return NVMTL_BLIT_FB_TEXTURE_TYPE;
+    if (tex->sample_count > 1u) return NVMTL_BLIT_FB_MULTISAMPLE;
+    if (level != 0u || tex->mip_levels != 1u) return NVMTL_BLIT_FB_MIP_LEVEL;
+    if (slice != 0u || tex->array_length != 1u || oz != 0u || d != 1u) return NVMTL_BLIT_FB_ARRAY_SLICE;
+    if (tex->is_compressed || tex->is_depth_stencil || !tex->format_supported || !bpp_is_supported(tex->bpp))
+        return NVMTL_BLIT_FB_UNSUPPORTED_FMT;
+    if (!tex->is_linear) return NVMTL_BLIT_FB_TILED;
+    if (!tex->gpu_va || !tex->buf_size) return NVMTL_BLIT_FB_MISSING_GPUVA;
+    if (!tex->width || !tex->height || w == 0u || h == 0u) return NVMTL_BLIT_FB_OVERLAP;
+    if (ox > tex->width || oy > tex->height || w > tex->width - ox || h > tex->height - oy)
+        return NVMTL_BLIT_FB_OVERLAP;
+    uint64_t full_row = 0;
+    if (!mul_u64_checked((uint64_t)tex->width, (uint64_t)tex->bpp, &full_row))
+        return NVMTL_BLIT_FB_OVERLAP;
+    if ((uint64_t)tex->bytes_per_row < full_row || (tex->bytes_per_row % tex->bpp) != 0u)
+        return NVMTL_BLIT_FB_UNALIGNED;
+    uint64_t start = 0, span_bytes = 0, row_bytes = 0;
+    if (!compute_rect_bounds(tex->base_offset, (uint64_t)tex->bytes_per_row, tex->buf_size,
+                             ox, oy, w, h, tex->bpp, &start, &span_bytes, &row_bytes))
+        return NVMTL_BLIT_FB_OVERLAP;
+    uint64_t end_va = 0;
+    if (!add_u64_checked(tex->gpu_va, tex->buf_size, &end_va)) return NVMTL_BLIT_FB_OVERLAP;
+    return NVMTL_BLIT_FB_NONE;
+}
+
+static int span2d_ranges_overlap(uint64_t src_va, uint64_t src_stride,
+                                 uint64_t dst_va, uint64_t dst_stride,
+                                 uint64_t row_bytes, uint32_t rows)
+{
+    if (rows == 0u || row_bytes == 0u) return 0;
+    uint64_t src_tail = 0, dst_tail = 0, src_span = 0, dst_span = 0;
+    if (!mul_u64_checked((uint64_t)(rows - 1u), src_stride, &src_tail)) return 1;
+    if (!mul_u64_checked((uint64_t)(rows - 1u), dst_stride, &dst_tail)) return 1;
+    if (!add_u64_checked(src_tail, row_bytes, &src_span)) return 1;
+    if (!add_u64_checked(dst_tail, row_bytes, &dst_span)) return 1;
+    /* Conservative bounding-box check: rejects any interleaved/overlapping sub-rects in the same buffer
+     * fail-closed so CP-DMA row ordering can never corrupt overlapping regions. */
+    return nvmtl_pm4_gfx11_ranges_overlap(src_va, src_span, dst_va, dst_span);
+}
+
+static nvmtl_blit_fallback_reason fill_buf_tex_span(uint64_t buf_va, uint64_t buf_size,
+                                                    uint64_t buf_offset, uint64_t buf_bpr,
+                                                    uint64_t buf_bpi,
+                                                    const nvmtl_blit_tex2d_info *tex,
+                                                    uint32_t slice, uint32_t level,
+                                                    uint32_t tx, uint32_t ty, uint32_t tz,
+                                                    uint32_t w, uint32_t h, uint32_t d,
+                                                    int buf_is_src,
+                                                    nvmtl_blit_2d_span *out_span)
+{
+    if (!out_span) return NVMTL_BLIT_FB_INELIGIBLE_OP;
+    memset(out_span, 0, sizeof *out_span);
+    nvmtl_blit_fallback_reason tr = nvmtl_blit_check_tex2d_rect(tex, slice, level, tx, ty, tz, w, h, d);
+    if (tr != NVMTL_BLIT_FB_NONE) return tr;
+    if (!buf_va || !buf_size) return NVMTL_BLIT_FB_MISSING_GPUVA;
+    uint64_t buf_end_va = 0;
+    if (!add_u64_checked(buf_va, buf_size, &buf_end_va)) return NVMTL_BLIT_FB_OVERLAP;
+
+    uint64_t row_bytes = 0;
+    if (!mul_u64_checked((uint64_t)w, (uint64_t)tex->bpp, &row_bytes)) return NVMTL_BLIT_FB_OVERLAP;
+    const uint64_t eff_bpr = buf_bpr ? buf_bpr : row_bytes;
+    if (h > 1u && eff_bpr < row_bytes) return NVMTL_BLIT_FB_OVERLAP;
+    if (buf_bpi != 0u) {
+        uint64_t min_bpi = 0;
+        if (!mul_u64_checked(eff_bpr, (uint64_t)h, &min_bpi)) return NVMTL_BLIT_FB_OVERLAP;
+        if (buf_bpi < min_bpi) return NVMTL_BLIT_FB_OVERLAP;
+    }
+    uint64_t buf_start = 0, buf_span = 0, buf_rb = 0;
+    if (!compute_rect_bounds(buf_offset, eff_bpr, buf_size, 0u, 0u, w, h, tex->bpp,
+                             &buf_start, &buf_span, &buf_rb))
+        return NVMTL_BLIT_FB_OVERLAP;
+
+    uint64_t tex_start = 0, tex_span = 0, tex_rb = 0;
+    if (!compute_rect_bounds(tex->base_offset, (uint64_t)tex->bytes_per_row, tex->buf_size,
+                             tx, ty, w, h, tex->bpp, &tex_start, &tex_span, &tex_rb))
+        return NVMTL_BLIT_FB_OVERLAP;
+
+    uint64_t buf_row0 = 0, tex_row0 = 0, total = 0;
+    if (!add_u64_checked(buf_va, buf_start, &buf_row0)) return NVMTL_BLIT_FB_OVERLAP;
+    if (!add_u64_checked(tex->gpu_va, tex_start, &tex_row0)) return NVMTL_BLIT_FB_OVERLAP;
+    if (!mul_u64_checked(row_bytes, (uint64_t)h, &total)) return NVMTL_BLIT_FB_OVERLAP;
+
+    const uint64_t src_va = buf_is_src ? buf_row0 : tex_row0;
+    const uint64_t dst_va = buf_is_src ? tex_row0 : buf_row0;
+    const uint64_t src_stride = buf_is_src ? eff_bpr : (uint64_t)tex->bytes_per_row;
+    const uint64_t dst_stride = buf_is_src ? (uint64_t)tex->bytes_per_row : eff_bpr;
+
+    if (span2d_ranges_overlap(src_va, src_stride, dst_va, dst_stride, row_bytes, h))
+        return NVMTL_BLIT_FB_OVERLAP;
+
+    out_span->src_va = src_va;
+    out_span->dst_va = dst_va;
+    out_span->src_stride = src_stride;
+    out_span->dst_stride = dst_stride;
+    out_span->row_bytes = row_bytes;
+    out_span->rows = h;
+    out_span->total_bytes = total;
+    out_span->contiguous = (h == 1u || (src_stride == row_bytes && dst_stride == row_bytes)) ? 1 : 0;
+    return NVMTL_BLIT_FB_NONE;
+}
+
+nvmtl_blit_fallback_reason nvmtl_blit_plan_buf_to_tex2d(uint64_t buf_va, uint64_t buf_size,
+                                                        uint64_t buf_offset, uint64_t buf_bpr,
+                                                        uint64_t buf_bpi,
+                                                        const nvmtl_blit_tex2d_info *dst_tex,
+                                                        uint32_t dst_slice, uint32_t dst_level,
+                                                        uint32_t dx, uint32_t dy, uint32_t dz,
+                                                        uint32_t w, uint32_t h, uint32_t d,
+                                                        nvmtl_blit_2d_span *out_span)
+{
+    return fill_buf_tex_span(buf_va, buf_size, buf_offset, buf_bpr, buf_bpi,
+                             dst_tex, dst_slice, dst_level, dx, dy, dz, w, h, d, 1, out_span);
+}
+
+nvmtl_blit_fallback_reason nvmtl_blit_plan_tex2d_to_buf(const nvmtl_blit_tex2d_info *src_tex,
+                                                        uint32_t src_slice, uint32_t src_level,
+                                                        uint32_t sx, uint32_t sy, uint32_t sz,
+                                                        uint32_t w, uint32_t h, uint32_t d,
+                                                        uint64_t buf_va, uint64_t buf_size,
+                                                        uint64_t buf_offset, uint64_t buf_bpr,
+                                                        uint64_t buf_bpi,
+                                                        nvmtl_blit_2d_span *out_span)
+{
+    return fill_buf_tex_span(buf_va, buf_size, buf_offset, buf_bpr, buf_bpi,
+                             src_tex, src_slice, src_level, sx, sy, sz, w, h, d, 0, out_span);
+}
+
+nvmtl_blit_fallback_reason nvmtl_blit_plan_tex2d_to_tex2d(const nvmtl_blit_tex2d_info *src_tex,
+                                                          uint32_t src_slice, uint32_t src_level,
+                                                          uint32_t sx, uint32_t sy, uint32_t sz,
+                                                          uint32_t w, uint32_t h, uint32_t d,
+                                                          const nvmtl_blit_tex2d_info *dst_tex,
+                                                          uint32_t dst_slice, uint32_t dst_level,
+                                                          uint32_t dx, uint32_t dy, uint32_t dz,
+                                                          int same_format,
+                                                          nvmtl_blit_2d_span *out_span)
+{
+    if (!out_span) return NVMTL_BLIT_FB_INELIGIBLE_OP;
+    memset(out_span, 0, sizeof *out_span);
+    nvmtl_blit_fallback_reason sr = nvmtl_blit_check_tex2d_rect(src_tex, src_slice, src_level, sx, sy, sz, w, h, d);
+    if (sr != NVMTL_BLIT_FB_NONE) return sr;
+    nvmtl_blit_fallback_reason dr = nvmtl_blit_check_tex2d_rect(dst_tex, dst_slice, dst_level, dx, dy, dz, w, h, d);
+    if (dr != NVMTL_BLIT_FB_NONE) return dr;
+    if (!same_format || src_tex->bpp != dst_tex->bpp) return NVMTL_BLIT_FB_UNSUPPORTED_FMT;
+
+    uint64_t src_start = 0, src_span = 0, row_bytes = 0;
+    uint64_t dst_start = 0, dst_span = 0, dst_rb = 0;
+    if (!compute_rect_bounds(src_tex->base_offset, (uint64_t)src_tex->bytes_per_row, src_tex->buf_size,
+                             sx, sy, w, h, src_tex->bpp, &src_start, &src_span, &row_bytes))
+        return NVMTL_BLIT_FB_OVERLAP;
+    if (!compute_rect_bounds(dst_tex->base_offset, (uint64_t)dst_tex->bytes_per_row, dst_tex->buf_size,
+                             dx, dy, w, h, dst_tex->bpp, &dst_start, &dst_span, &dst_rb))
+        return NVMTL_BLIT_FB_OVERLAP;
+
+    uint64_t src_row0 = 0, dst_row0 = 0, total = 0;
+    if (!add_u64_checked(src_tex->gpu_va, src_start, &src_row0)) return NVMTL_BLIT_FB_OVERLAP;
+    if (!add_u64_checked(dst_tex->gpu_va, dst_start, &dst_row0)) return NVMTL_BLIT_FB_OVERLAP;
+    if (!mul_u64_checked(row_bytes, (uint64_t)h, &total)) return NVMTL_BLIT_FB_OVERLAP;
+
+    if (span2d_ranges_overlap(src_row0, (uint64_t)src_tex->bytes_per_row,
+                              dst_row0, (uint64_t)dst_tex->bytes_per_row, row_bytes, h))
+        return NVMTL_BLIT_FB_OVERLAP;
+
+    out_span->src_va = src_row0;
+    out_span->dst_va = dst_row0;
+    out_span->src_stride = (uint64_t)src_tex->bytes_per_row;
+    out_span->dst_stride = (uint64_t)dst_tex->bytes_per_row;
+    out_span->row_bytes = row_bytes;
+    out_span->rows = h;
+    out_span->total_bytes = total;
+    out_span->contiguous = (h == 1u || (out_span->src_stride == row_bytes && out_span->dst_stride == row_bytes)) ? 1 : 0;
+    return NVMTL_BLIT_FB_NONE;
+}
+
+nvmtl_blit_status nvmtl_pm4_gfx11_span2d_estimate_dwords(const nvmtl_blit_2d_span *span,
+                                                         int raw_wait,
+                                                         size_t *out_dwords)
+{
+    if (!span || !out_dwords) return NVMTL_BLIT_ERR_ARG;
+    *out_dwords = 0;
+    if (span->rows == 0u || span->row_bytes == 0u) return NVMTL_BLIT_OK;
+    if (span->contiguous) {
+        return nvmtl_pm4_gfx11_copy_estimate_dwords(span->src_va, span->dst_va, span->total_bytes,
+                                                    raw_wait ? NVMTL_BLIT_FLAG_RAW_WAIT : NVMTL_BLIT_FLAG_NONE,
+                                                    out_dwords);
+    }
+    size_t row_dw = 0;
+    nvmtl_blit_status st = nvmtl_pm4_gfx11_copy_estimate_dwords(span->src_va, span->dst_va, span->row_bytes,
+                                                                NVMTL_BLIT_FLAG_NONE, &row_dw);
+    if (st != NVMTL_BLIT_OK) return st;
+    if (row_dw > 0 && (size_t)span->rows > SIZE_MAX / row_dw) return NVMTL_BLIT_ERR_IB_OVERFLOW;
+    *out_dwords = row_dw * (size_t)span->rows;
+    return NVMTL_BLIT_OK;
+}
+
+nvmtl_blit_status nvmtl_pm4_gfx11_emit_span2d(nvmtl_pm4_cmd *c,
+                                              const nvmtl_blit_2d_span *span,
+                                              int raw_wait)
+{
+    if (!c || !span) return NVMTL_BLIT_ERR_ARG;
+    if (span->rows == 0u || span->row_bytes == 0u) return NVMTL_BLIT_OK;
+    if (span->contiguous) {
+        return nvmtl_pm4_gfx11_emit_copy_buffer(c, span->src_va, span->dst_va, span->total_bytes,
+                                                raw_wait ? NVMTL_BLIT_FLAG_RAW_WAIT : NVMTL_BLIT_FLAG_NONE);
+    }
+    size_t need = 0;
+    nvmtl_blit_status st = nvmtl_pm4_gfx11_span2d_estimate_dwords(span, raw_wait, &need);
+    if (st != NVMTL_BLIT_OK) return st;
+    if (c->overflow || (size_t)c->capacity_dwords - (size_t)c->count_dwords < need)
+        return NVMTL_BLIT_ERR_IB_OVERFLOW;
+
+    const uint32_t saved = c->count_dwords;
+    uint64_t cur_src = span->src_va;
+    uint64_t cur_dst = span->dst_va;
+    for (uint32_t y = 0u; y < span->rows; y++) {
+        const uint32_t flags = (y == 0u && raw_wait) ? NVMTL_BLIT_FLAG_RAW_WAIT : NVMTL_BLIT_FLAG_NONE;
+        st = nvmtl_pm4_gfx11_emit_copy_buffer(c, cur_src, cur_dst, span->row_bytes, flags);
+        if (st != NVMTL_BLIT_OK) {
+            c->count_dwords = saved;
+            c->overflow = 0;
+            return st;
+        }
+        cur_src += span->src_stride;
+        cur_dst += span->dst_stride;
+    }
+    return NVMTL_BLIT_OK;
+}

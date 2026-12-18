@@ -38,7 +38,7 @@
 static void nvmtl_native_radv_before(NVMTLSubmissionPart *part)
 {
     if (!part || part->nativeRadvSynced) return;
-    if (!nvmtl_vk_native_optin_process()) return;
+    if (!nvmtl_vk_native_any_optin_process()) return;
     if (part->resources) {
         for (id o in part->resources) {
             if ([o isKindOfClass:[NVMTLBuffer class]]) {
@@ -647,6 +647,16 @@ static BOOL nvmtl_surface_commit_wait(NVMTLCommandBuffer *cb) {
             nvmtl_vk_native_rec_note_event(_native, 0, (__bridge void *)event, value, have, cur);
         }
     }
+    if (nvmtl_vk_native_blit_optin_process() && !_nativeBlitIneligible) {
+        if (!_nativeBlit) _nativeBlit = nvmtl_vk_native_blit_rec_new();
+        if (_nativeBlit) {
+            int have = 0; uint64_t cur = 0;
+            if ([event respondsToSelector:@selector(signaledValue)]) {
+                cur = ((uint64_t(*)(id,SEL))objc_msgSend)(event, @selector(signaledValue)); have = 1;
+            }
+            nvmtl_vk_native_blit_rec_note_event(_nativeBlit, 0, (__bridge void *)event, value, have, cur);
+        }
+    }
     if (nvmtl_g79_on(NVMTL_G79_EV)) {
         BOOL self_ = NO;
         for (NSArray *p in _g79Promised) if (p[0] == event && [p[1] unsignedLongLongValue] >= value) { self_ = YES; break; }
@@ -674,6 +684,16 @@ static BOOL nvmtl_surface_commit_wait(NVMTLCommandBuffer *cb) {
                 cur = ((uint64_t(*)(id,SEL))objc_msgSend)(event, @selector(signaledValue)); have = 1;
             }
             nvmtl_vk_native_rec_note_event(_native, 1, (__bridge void *)event, value, have, cur);
+        }
+    }
+    if (nvmtl_vk_native_blit_optin_process() && !_nativeBlitIneligible) {
+        if (!_nativeBlit) _nativeBlit = nvmtl_vk_native_blit_rec_new();
+        if (_nativeBlit) {
+            int have = 0; uint64_t cur = 0;
+            if ([event respondsToSelector:@selector(signaledValue)]) {
+                cur = ((uint64_t(*)(id,SEL))objc_msgSend)(event, @selector(signaledValue)); have = 1;
+            }
+            nvmtl_vk_native_blit_rec_note_event(_nativeBlit, 1, (__bridge void *)event, value, have, cur);
         }
     }
     if (nvmtl_g79_on(NVMTL_G79_EV)) {
