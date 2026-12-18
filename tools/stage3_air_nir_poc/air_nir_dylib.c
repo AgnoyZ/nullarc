@@ -150,6 +150,12 @@ nullarc_air_nir_compile(const char *ll, const nullarc_air_nir_opts *opts, nullar
    ai.tg[0] = opts->tg[0];
    ai.tg[1] = opts->tg[1];
    ai.tg[2] = opts->tg[2];
+   /* Fail-closed contract (Phase 7): standard dylib calls compile pure-buffer kernels only and reject
+    * texture/sampler kernels by default. Test harnesses may opt in explicitly via NULLARC_AIR_NIR_ENABLE_TEXTURES=1
+    * without modifying the versioned v1 C ABI or affecting live NVMTLDriver callers. */
+   const char *tex_env = getenv("NULLARC_AIR_NIR_ENABLE_TEXTURES");
+   if (tex_env && tex_env[0] == '1' && tex_env[1] == '\0')
+      ai.flags |= AIR_NIR_OPT_ALLOW_TEXTURES;
 
    air_nir_shader *sh = NULL;
    int rc = air_nir_compile_text(ll, &ai, &sh, diag, sizeof diag);

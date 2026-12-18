@@ -151,6 +151,7 @@ ty_is_aggregate(const air_type *t)
 #define MAX_LABELS 8192
 #define MAX_DECLS 512
 #define MAX_PHIS 2048
+#define AIR_MAX_PHIS 4096
 
 /* Phase 4B module-internal helper inliner bounds. Every limit is fail-closed: exceeding one is an
  * AIR_NIR_ERR_UNSUPPORTED, never a silent truncation or a skipped call. */
@@ -158,8 +159,10 @@ ty_is_aggregate(const air_type *t)
 #define AIR_INLINE_MAX_CALLS 1024
 #define AIR_INLINE_MAX_LINES 65536
 #define MAX_MODULE_FNS 512
+#define AIR_MAX_MODULE_FNS 1024
 #define AIR_FN_MAX_PARAMS 128
 #define AIR_MAX_SPLITS 512
+#define AIR_CONST_GLOBAL_MAX_BYTES 4096
 
 /* Largest constant byte length llvm.memset/llvm.memcpy is unrolled to (256 bytes = 64 dwords; Phase 6 raised the
  * 128-byte Phase 3 bound for the remaining 200/256-byte constant blocks in the cache). Above it or for a dynamic
@@ -181,7 +184,10 @@ typedef struct {
 typedef struct {
    char name[128];
    air_type type;
-   unsigned off;      /* private: scratch byte offset; addrspace(3): LDS byte offset */
+   unsigned off;      /* private/const-init: scratch byte offset; addrspace(3): LDS byte offset */
+   bool is_const_init;
+   uint8_t *const_bytes;
+   unsigned const_size;
 } air_sym;
 
 typedef struct {
@@ -231,6 +237,8 @@ typedef struct {
     * calls to module-internal helpers can be inlined. Heap-allocated because the table is large. */
    air_module_fn *fns;
    unsigned num_fns;
+   /* Opt-in flag (Phase 7): allow 2D texture/sampler kernel arguments and intrinsics when set via opts->flags. */
+   bool allow_textures;
 } air_parser;
 
 static bool
@@ -419,6 +427,8 @@ read_name(const char **pp, char *out, size_t out_len)
 
 /* ---- type parsing --------------------------------------------------------------------------------------- */
 
+static void ty_size_align(const air_type *t, unsigned *size, unsigned *align);
+
 static bool
 parse_type(air_parser *p, const char **pp, air_type *out)
 {
@@ -463,6 +473,47 @@ parse_type(air_parser *p, const char **pp, air_type *out)
       *heap = elem;
       *out = (air_type){TY_VEC, 0, 0, n, heap};
       out->is_array = true;   /* arrays share the vector representation but not its alignment */
+      return true;
+   }
+
+   /* Anonymous inline struct type `{ T0, T1, ... }` (e.g. AIR texture return `{ <4 x float>, i8 }`). */
+   if (accept(pp, "{")) {
+      air_type st;
+      memset(&st, 0, sizeof st);
+      st.kind = TY_STRUCT;
+      st.struct_align = 1;
+      st.field_off = rzalloc_array(NULL, unsigned, AIR_STRUCT_MAX_FIELDS);
+      st.field_ty = rzalloc_array(NULL, struct air_type *, AIR_STRUCT_MAX_FIELDS);
+      unsigned off = 0;
+      for (;;) {
+         skip_ws(pp);
+         if (accept(pp, "}"))
+            break;
+         if (st.num_fields >= AIR_STRUCT_MAX_FIELDS)
+            return fail(p, "an inline struct with more than %d fields is not supported", AIR_STRUCT_MAX_FIELDS);
+         air_type ft;
+         if (!parse_type(p, pp, &ft))
+            return false;
+         unsigned fs, fa;
+         ty_size_align(&ft, &fs, &fa);
+         if (fa == 0)
+            fa = 1;
+         off = (off + fa - 1) & ~(fa - 1);
+         st.field_off[st.num_fields] = off;
+         st.field_ty[st.num_fields] = rzalloc(NULL, air_type);
+         *st.field_ty[st.num_fields] = ft;
+         st.num_fields++;
+         off += fs;
+         if (fa > st.struct_align)
+            st.struct_align = fa;
+         skip_ws(pp);
+         if (accept(pp, "}"))
+            break;
+         if (!accept(pp, ","))
+            return fail(p, "expected ',' or '}' in an inline struct type");
+      }
+      st.struct_size = (off + st.struct_align - 1) & ~(st.struct_align - 1);
+      *out = st;
       return true;
    }
 
@@ -646,8 +697,8 @@ typedef struct {
    air_label labels[MAX_LABELS];
    unsigned num_labels;
 
-   air_phi_rec phis[MAX_PHIS];
-   air_type phi_types[MAX_PHIS];
+   air_phi_rec phis[AIR_MAX_PHIS];
+   air_type phi_types[AIR_MAX_PHIS];
    unsigned num_phis;
 
    nir_block *cur;
@@ -826,6 +877,8 @@ splat_vector(air_fn *f, nir_def *scalar, const air_type *vec_t)
    return nir_vec(&f->b, lanes, comps);
 }
 
+static bool parse_value(air_fn *f, const char **pp, air_val *out);
+
 /* A literal with its type already parsed off. */
 static nir_def *
 parse_literal(air_fn *f, const char **pp, const air_type *t)
@@ -846,6 +899,19 @@ parse_literal(air_fn *f, const char **pp, const air_type *t)
       return nir_imm_bool(&f->b, true);
    if (accept(pp, "false"))
       return nir_imm_bool(&f->b, false);
+
+   if (accept(pp, "splat")) {
+      if (t->kind != TY_VEC)
+         return fail(f->p, "a splat must have a vector type"), NULL;
+      if (!accept(pp, "("))
+         return fail(f->p, "expected '(' after splat"), NULL;
+      air_val inner;
+      if (!parse_value(f, pp, &inner))
+         return NULL;
+      if (!accept(pp, ")"))
+         return fail(f->p, "expected ')' closing splat"), NULL;
+      return splat_vector(f, inner.v, t);
+   }
 
    if (**pp == '<') {
       (*pp)++;
@@ -976,17 +1042,19 @@ at_type(const char *s)
 {
    while (*s && isspace((unsigned char)*s))
       s++;
-   if (*s == '<' || *s == '[')
+   if (*s == '<' || *s == '[' || *s == '{')
       return true;
    if (strncmp(s, "ptr", 3) == 0 && (s[3] == 0 || isspace((unsigned char)s[3]) || s[3] == '('))
       return true;
-   if (strncmp(s, "float", 5) == 0)
+   if (strncmp(s, "float", 5) == 0 && !isalnum((unsigned char)s[5]) && s[5] != '_')
       return true;
-   if (strncmp(s, "half", 4) == 0)
+   if (strncmp(s, "half", 4) == 0 && !isalnum((unsigned char)s[4]) && s[4] != '_')
       return true;
-   if (strncmp(s, "label", 5) == 0)
+   if (strncmp(s, "bfloat", 6) == 0 && !isalnum((unsigned char)s[6]) && s[6] != '_')
       return true;
-   if (strncmp(s, "void", 4) == 0)
+   if (strncmp(s, "label", 5) == 0 && !isalnum((unsigned char)s[5]) && s[5] != '_')
+      return true;
+   if (strncmp(s, "void", 4) == 0 && !isalnum((unsigned char)s[4]) && s[4] != '_')
       return true;
    if (s[0] == 'i' && isdigit((unsigned char)s[1]))
       return true;
@@ -1155,6 +1223,62 @@ load_named_arg(air_fn *f, const char *name, bool *is_ptr, unsigned *as)
       return nir_u2uN(&f->b, nir_trim_vector(&f->b, nir_load_workgroup_size(&f->b), comps), bits);
    case AIR_ARG_TG_POS:
       return nir_u2uN(&f->b, nir_trim_vector(&f->b, nir_load_workgroup_id(&f->b), comps), bits);
+   case AIR_ARG_THREAD_IDX_IN_TG: {
+      nir_def *lid = nir_load_local_invocation_id(&f->b);
+      nir_def *lx = nir_channel(&f->b, lid, 0);
+      nir_def *ly = nir_channel(&f->b, lid, 1);
+      nir_def *lz = nir_channel(&f->b, lid, 2);
+      nir_def *sx = nir_imm_int(&f->b, (int)sh->workgroup_size[0]);
+      nir_def *sy = nir_imm_int(&f->b, (int)sh->workgroup_size[1]);
+      nir_def *idx = nir_iadd(&f->b, lx, nir_imul(&f->b, sx, nir_iadd(&f->b, ly, nir_imul(&f->b, sy, lz))));
+      return bits == 32 ? idx : nir_u2uN(&f->b, idx, bits);
+   }
+   case AIR_ARG_THREAD_IDX_IN_SG: {
+      nir_def *lane = nir_load_subgroup_invocation(&f->b);
+      return bits == 32 ? lane : nir_u2uN(&f->b, lane, bits);
+   }
+   case AIR_ARG_SG_IDX_IN_TG: {
+      nir_def *sid = nir_load_subgroup_id(&f->b);
+      return bits == 32 ? sid : nir_u2uN(&f->b, sid, bits);
+   }
+   case AIR_ARG_THREADS_PER_SG:
+      return nir_imm_intN_t(&f->b, 32, bits);
+   case AIR_ARG_SGS_PER_TG: {
+      unsigned tot = sh->workgroup_size[0] * sh->workgroup_size[1] * sh->workgroup_size[2];
+      unsigned nsgs = (tot + 31u) / 32u;
+      return nir_imm_intN_t(&f->b, (int)nsgs, bits);
+   }
+   case AIR_ARG_NUM_TGS_IN_GRID:
+      return nir_u2uN(&f->b, nir_trim_vector(&f->b, nir_load_num_workgroups(&f->b), comps), bits);
+   case AIR_ARG_THREADS_PER_GRID: {
+      nir_def *nwg = nir_load_num_workgroups(&f->b);
+      nir_def *wgs = nir_load_workgroup_size(&f->b);
+      nir_def *tot = nir_imul(&f->b, nwg, wgs);
+      return nir_u2uN(&f->b, nir_trim_vector(&f->b, tot, comps), bits);
+   }
+   case AIR_ARG_TEXTURE_2D:
+   case AIR_ARG_SAMPLER: {
+      /* Set-0 descriptor table layout (matching RADV / Native Compute P2 T#/S#):
+       * USER_DATA carries a 64-bit pointer to the Set-0 descriptor table BO (`desc_table_arg`).
+       * Each texture/sampler binding occupies a 32-byte-aligned slot at `slot_idx * 32`:
+       *   - 2D texture (T#): 8 dwords (32 bytes) loaded via SMEM (`s_load_dwordx8`)
+       *   - sampler   (S#): 4 dwords (16 bytes) loaded via SMEM (`s_load_dwordx4`)
+       * The returned SSA carries the 64-bit descriptor pointer so `air.{read,write,sample,get_width,get_height}_texture_2d`
+       * can load the exact T# / S# vector on demand. */
+      unsigned slot = 0;
+      for (unsigned i = 0; i < idx && i < sh->num_arg_meta; i++) {
+         if (sh->arg_meta[i].kind == AIR_ARG_TEXTURE_2D || sh->arg_meta[i].kind == AIR_ARG_SAMPLER)
+            slot++;
+      }
+      nir_def *words = ac_nir_load_arg(&f->b, &sh->args, sh->desc_table_arg);
+      nir_def *base = nir_pack_64_2x32_split(&f->b, nir_channel(&f->b, words, 0),
+                                             nir_channel(&f->b, words, 1));
+      *is_ptr = true;
+      *as = (m->kind == AIR_ARG_TEXTURE_2D) ? 1u : 2u;
+      if (slot == 0)
+         return base;
+      return nir_iadd(&f->b, base, nir_imm_int64(&f->b, (int64_t)(slot * 32u)));
+   }
    default:
       return NULL;
    }
@@ -1284,6 +1408,23 @@ parse_value(air_fn *f, const char **pp, air_val *out)
          }
          return fail(f->p, "an inline pointer literal other than null is not supported");
       }
+      if (t.kind == TY_VEC && !t.is_array) {
+         skip_ws(pp);
+         if (**pp == '<') {
+            const char *q = *pp + 1;
+            while (*q && isspace((unsigned char)*q))
+               q++;
+            if (!isdigit((unsigned char)*q)) {
+               nir_def *d = parse_literal(f, pp, &t);
+               if (!d)
+                  return false;
+               out->is_ptr = false;
+               out->as = 0;
+               out->v = d;
+               return true;
+            }
+         }
+      }
       /* `i32 %r0` is a typed *value*, not a typed literal; only a literal follows the type token. */
       skip_ws(pp);
       /* `undef` and `poison` are *values* of the stated type, not literals this front end materialises from a
@@ -1393,9 +1534,11 @@ parse_value(air_fn *f, const char **pp, air_val *out)
       nir_def *d;
       if (t.kind == TY_FLOAT && strncmp(*pp, "0x", 2) == 0) {
          char *end;
-         unsigned long bits = strtoul(*pp + 2, &end, 16);
+         const char *hex = *pp + 2;
+         unsigned long long raw = strtoull(hex, &end, 16);
          *pp = end;
-         d = nir_imm_float(&f->b, uif(bits));
+         double dv = hex_float_value(hex, 32, raw, (size_t)(end - hex));
+         d = nir_imm_float(&f->b, (float)dv);
       } else {
          d = parse_literal(f, pp, &t);
       }
@@ -1820,6 +1963,19 @@ typedef enum {
    AIR_INTR_SIMD_SHUFFLE_XOR,
    AIR_INTR_SIMD_BROADCAST,
    AIR_INTR_SIMD_IS_FIRST,
+   AIR_INTR_QUAD_BROADCAST,
+   AIR_INTR_QUAD_SHUFFLE,
+   AIR_INTR_QUAD_SHUFFLE_UP,
+   AIR_INTR_QUAD_SHUFFLE_DOWN,
+   AIR_INTR_QUAD_SHUFFLE_XOR,
+   AIR_INTR_ATOMIC_FENCE,
+   AIR_INTR_ATOMIC_GLOBAL,
+   AIR_INTR_ATOMIC_LOCAL,
+   AIR_INTR_READ_TEXTURE_2D,
+   AIR_INTR_WRITE_TEXTURE_2D,
+   AIR_INTR_SAMPLE_TEXTURE_2D,
+   AIR_INTR_GET_WIDTH_TEXTURE_2D,
+   AIR_INTR_GET_HEIGHT_TEXTURE_2D,
    AIR_INTR_NULL_TEXTURE_2D,
    AIR_INTR_IS_NULL_TEXTURE,
    AIR_INTR_UNSUPPORTED,
@@ -1844,6 +2000,19 @@ static const air_intr_entry AIR_INTRS[] = {
    {"air.simd_shuffle",            AIR_INTR_SIMD_SHUFFLE},
    {"air.simd_broadcast",          AIR_INTR_SIMD_BROADCAST},
    {"air.simd_is_first",           AIR_INTR_SIMD_IS_FIRST},
+   {"air.quad_broadcast",          AIR_INTR_QUAD_BROADCAST},
+   {"air.quad_shuffle_down",       AIR_INTR_QUAD_SHUFFLE_DOWN},
+   {"air.quad_shuffle_up",         AIR_INTR_QUAD_SHUFFLE_UP},
+   {"air.quad_shuffle_xor",        AIR_INTR_QUAD_SHUFFLE_XOR},
+   {"air.quad_shuffle",            AIR_INTR_QUAD_SHUFFLE},
+   {"air.atomic.fence",            AIR_INTR_ATOMIC_FENCE},
+   {"air.atomic.global",           AIR_INTR_ATOMIC_GLOBAL},
+   {"air.atomic.local",            AIR_INTR_ATOMIC_LOCAL},
+   {"air.read_texture_2d",         AIR_INTR_READ_TEXTURE_2D},
+   {"air.write_texture_2d",        AIR_INTR_WRITE_TEXTURE_2D},
+   {"air.sample_texture_2d",       AIR_INTR_SAMPLE_TEXTURE_2D},
+   {"air.get_width_texture_2d",    AIR_INTR_GET_WIDTH_TEXTURE_2D},
+   {"air.get_height_texture_2d",   AIR_INTR_GET_HEIGHT_TEXTURE_2D},
    {"air.get_null_texture_2d",     AIR_INTR_NULL_TEXTURE_2D},
    {"air.is_null_texture_2d_array", AIR_INTR_IS_NULL_TEXTURE},
    {"air.is_null_texture_2d",      AIR_INTR_IS_NULL_TEXTURE},
@@ -2017,7 +2186,7 @@ parse_convert_type(const char *s, unsigned *comps, unsigned *bits, char *kind)
    }
    if (*s != 0)
       return false;
-   if (b != 8 && b != 16 && b != 32 && b != 64)
+   if (b != 1 && b != 8 && b != 16 && b != 32 && b != 64)
       return false;
    *bits = b;
    return true;
@@ -2031,6 +2200,14 @@ emit_air_convert_scalar(air_fn *f, const char *name, char sk, char dk, unsigned 
     * an op ACO has no case for. */
    if (v->bit_size == db && ((sk == 'f') == (dk == 'f')))
       return v;
+   if (v->bit_size == 1) {
+      if (dk == 'f') return nir_b2fN(&f->b, v, db);
+      return nir_b2iN(&f->b, v, db);
+   }
+   if (db == 1) {
+      if (sk == 'f') return nir_fneu(&f->b, v, nir_imm_floatN_t(&f->b, 0.0, v->bit_size));
+      return nir_ine(&f->b, v, nir_imm_intN_t(&f->b, 0, v->bit_size));
+   }
    if (sk == 'f' && dk == 'f') return nir_f2f_exact(&f->b, v, db);
    if (sk == 'f' && dk == 'i') return nir_f2iN(&f->b, v, db);
    if (sk == 'f' && dk == 'u') return nir_f2uN(&f->b, v, db);
@@ -2134,30 +2311,9 @@ emit_air_convert(air_fn *f, const char *name, const air_type *dst_t, const air_v
    }
 
    nir_def *v = src->v;
-   nir_def *r;
-   if (sk == 'f' && dk == 'f')
-      r = nir_f2f_exact(&f->b, v, db);
-   else if (sk == 'f' && dk == 'i')
-      r = nir_f2iN(&f->b, v, db);
-   else if (sk == 'f' && dk == 'u')
-      r = nir_f2uN(&f->b, v, db);
-   else if (sk == 'i' && dk == 'f')
-      r = nir_i2fN(&f->b, v, db);
-   else if (sk == 'u' && dk == 'f')
-      r = nir_u2fN(&f->b, v, db);
-   else if (sk == 'i' && dk == 'i')
-      r = nir_i2iN(&f->b, v, db);
-   else if (sk == 'u' && dk == 'u')
-      r = nir_u2uN(&f->b, v, db);
-   else if (sk == 'i' && dk == 'u')
-      r = nir_i2iN(&f->b, v, db);   /* the bit pattern is what changes; the width is the destination's */
-   else if (sk == 'u' && dk == 'i')
-      r = nir_u2uN(&f->b, v, db);
-   else
-      return fail(f->p, "AIR intrinsic '%s' has a source/destination kind pair this front end does not model",
-                  name);
-
-   (void)r;
+   nir_def *r = emit_air_convert_scalar(f, name, sk, dk, sb, db, v);
+   if (!r)
+      return false;
    *out = r;
    return true;
 }
@@ -2203,13 +2359,13 @@ emit_air_intrinsic(air_fn *f, const char *name, const air_type *dst_t, const cha
    if (!accept(pp, "("))
       return fail(f->p, "expected '(' after %s", name);
 
-   air_val ops[4];
+   air_val ops[12];
    unsigned nops = 0;
    skip_ws(pp);
    if (!accept(pp, ")")) {
       for (;;) {
-         if (nops >= 4)
-            return fail(f->p, "%s has more than 4 operands", name);
+         if (nops >= 12)
+            return fail(f->p, "%s has more than 12 operands", name);
          if (!parse_value(f, pp, &ops[nops++]))
             return false;
          skip_ws(pp);
@@ -2353,6 +2509,386 @@ emit_air_intrinsic(air_fn *f, const char *name, const air_type *dst_t, const cha
       *out = nir_ieq(&f->b, nir_load_subgroup_invocation(&f->b), nir_imm_int(&f->b, 0));
       return true;
 
+   case AIR_INTR_QUAD_BROADCAST:
+   case AIR_INTR_QUAD_SHUFFLE:
+      if (nops < 2)
+         return fail(f->p, "%s takes a value and a quad lane", name);
+      {
+         nir_def *v = coerce_to(f, ops[0].v, dst_t);
+         if (!v)
+            return false;
+         nir_def *lane = ops[1].v;
+         if (lane->bit_size != 32)
+            lane = nir_u2uN(&f->b, lane, 32);
+         lane = nir_iand_imm(&f->b, lane, 3);
+         *out = nir_quad_broadcast(&f->b, v, lane);
+      }
+      return true;
+
+   case AIR_INTR_QUAD_SHUFFLE_XOR:
+      if (nops < 2)
+         return fail(f->p, "%s takes a value and a quad mask", name);
+      {
+         nir_def *v = coerce_to(f, ops[0].v, dst_t);
+         if (!v)
+            return false;
+         nir_def *m = ops[1].v;
+         if (m->bit_size != 32)
+            m = nir_u2uN(&f->b, m, 32);
+         nir_const_value *mcv = nir_src_as_const_value(nir_src_for_ssa(m));
+         if (mcv) {
+            unsigned mask = mcv->u32 & 3u;
+            if (mask == 0) *out = v;
+            else if (mask == 1) *out = nir_quad_swap_horizontal(&f->b, v);
+            else if (mask == 2) *out = nir_quad_swap_vertical(&f->b, v);
+            else *out = nir_quad_swap_diagonal(&f->b, v);
+         } else {
+            nir_def *qlane = nir_iand_imm(&f->b, nir_load_subgroup_invocation(&f->b), 3);
+            nir_def *target = nir_ixor(&f->b, qlane, nir_iand_imm(&f->b, m, 3));
+            *out = nir_quad_broadcast(&f->b, v, target);
+         }
+      }
+      return true;
+
+   case AIR_INTR_QUAD_SHUFFLE_UP:
+   case AIR_INTR_QUAD_SHUFFLE_DOWN:
+      if (nops < 2)
+         return fail(f->p, "%s takes a value and a delta", name);
+      {
+         nir_def *v = coerce_to(f, ops[0].v, dst_t);
+         if (!v)
+            return false;
+         nir_def *d = ops[1].v;
+         if (d->bit_size != 32)
+            d = nir_u2uN(&f->b, d, 32);
+         nir_def *qlane = nir_iand_imm(&f->b, nir_load_subgroup_invocation(&f->b), 3);
+         nir_def *target = (kind == AIR_INTR_QUAD_SHUFFLE_DOWN)
+                              ? nir_iadd(&f->b, qlane, d)
+                              : nir_isub(&f->b, qlane, d);
+         target = nir_iand_imm(&f->b, target, 3);
+         *out = nir_quad_broadcast(&f->b, v, target);
+      }
+      return true;
+
+   case AIR_INTR_ATOMIC_FENCE:
+      nir_barrier(&f->b, .execution_scope = SCOPE_NONE, .memory_scope = SCOPE_DEVICE,
+                  .memory_semantics = NIR_MEMORY_ACQ_REL,
+                  .memory_modes = nir_var_mem_ssbo | nir_var_mem_shared | nir_var_mem_global);
+      return true;
+
+   case AIR_INTR_ATOMIC_GLOBAL:
+   case AIR_INTR_ATOMIC_LOCAL: {
+      /* air.atomic.{global|local}.<op>[.<sign>].<type>(ptr, [val / expected_ptr, desired], ...) */
+      const bool is_local = (kind == AIR_INTR_ATOMIC_LOCAL);
+      const char *sub = name + (is_local ? strlen("air.atomic.local.") : strlen("air.atomic.global."));
+      if (nops < 1 || !ops[0].is_ptr)
+         return fail(f->p, "%s requires a pointer first operand", name);
+      if (is_local && ops[0].as != 3)
+         return fail(f->p, "%s requires an addrspace(3) pointer", name);
+      if (!is_local && (ops[0].as == 0 || ops[0].as == 3))
+         return fail(f->p, "%s requires a global pointer", name);
+
+      /* atomic load: (ptr, order, scope, is_volatile) -> T */
+      if (strncmp(sub, "load.", 5) == 0) {
+         unsigned bits = ty_bits(dst_t);
+         if (bits != 32 && bits != 64)
+            return fail(f->p, "%s on %u-bit type is not supported", name, bits);
+         if (is_local)
+            *out = nir_load_shared(&f->b, 1, bits, ops[0].v, .align_mul = bits / 8, .base = 0);
+         else
+            *out = nir_load_global(&f->b, 1, bits, ops[0].v, .align_mul = bits / 8,
+                                   .access = ACCESS_COHERENT | ACCESS_ATOMIC);
+         return true;
+      }
+      /* atomic store: (ptr, val, order, scope, is_volatile) -> void */
+      if (strncmp(sub, "store.", 6) == 0) {
+         if (nops < 2)
+            return fail(f->p, "%s takes a pointer and a value", name);
+         unsigned bits = ops[1].v->bit_size;
+         if (bits != 32 && bits != 64)
+            return fail(f->p, "%s on %u-bit type is not supported", name, bits);
+         if (is_local)
+            nir_store_shared(&f->b, ops[1].v, ops[0].v, .align_mul = bits / 8, .base = 0);
+         else
+            nir_store_global(&f->b, ops[1].v, ops[0].v, .align_mul = bits / 8,
+                             .access = ACCESS_COHERENT | ACCESS_ATOMIC);
+         return true;
+      }
+      /* atomic cmpxchg: (ptr, expected_ptr, desired, succ_ord, fail_ord, scope, is_volatile) -> i1 or i32 */
+      if (strncmp(sub, "cmpxchg.", 8) == 0) {
+         if (nops < 3 || !ops[1].is_ptr)
+            return fail(f->p, "%s requires (ptr, expected_ptr, desired, ...)", name);
+         nir_def *desired = ops[2].v;
+         unsigned bits = desired->bit_size;
+         if (bits != 32 && bits != 64)
+            return fail(f->p, "%s on %u-bit type is not supported", name, bits);
+         air_type exp_t = {TY_INT, bits, 0, 0, NULL};
+         nir_def *expected = NULL;
+         if (!emit_load(f, &exp_t, ops[1], bits / 8, &expected))
+            return false;
+         nir_def *prev;
+         if (is_local) {
+            prev = nir_shared_atomic_swap(&f->b, bits, ops[0].v, expected, desired,
+                                          .atomic_op = nir_atomic_op_cmpxchg, .base = 0);
+         } else {
+            prev = nir_global_atomic_swap(&f->b, bits, ops[0].v, expected, desired,
+                                          .atomic_op = nir_atomic_op_cmpxchg);
+         }
+         nir_def *ok = nir_ieq(&f->b, prev, expected);
+         /* On failure C11/MSL cmpxchg updates *expected_ptr with the observed value. */
+         nir_def *next_exp = nir_bcsel(&f->b, ok, expected, prev);
+         air_val ev = {.is_ptr = false, .as = 0, .v = next_exp};
+         if (!emit_store(f, ev, ops[1], bits / 8))
+            return false;
+         if (dst_t->kind == TY_INT && dst_t->bits == 1)
+            *out = ok;
+         else if (dst_t->kind == TY_INT && dst_t->bits == 32)
+            *out = nir_b2i32(&f->b, ok);
+         else
+            *out = prev;
+         return true;
+      }
+
+      /* Read-modify-write atomics: add/sub/min/max/and/or/xor/xchg (with optional fetch_ prefix). */
+      const char *rmw = sub;
+      if (strncmp(rmw, "fetch_", 6) == 0)
+         rmw += 6;
+      if (nops < 2)
+         return fail(f->p, "%s takes a pointer and a value", name);
+      nir_def *val = ops[1].v;
+      unsigned bits = ty_bits(dst_t);
+      if (bits == 0)
+         bits = val->bit_size;
+      if (bits != 32 && bits != 64)
+         return fail(f->p, "%s on %u-bit type is not supported", name, bits);
+      if (val->bit_size != bits)
+         val = ty_is_float(dst_t) ? nir_f2f_exact(&f->b, val, bits) : nir_u2uN(&f->b, val, bits);
+
+      bool is_f = ty_is_float(dst_t) || strstr(rmw, ".f32") != NULL || strstr(rmw, ".f64") != NULL;
+      bool is_u = strstr(rmw, ".u.") != NULL;
+      nir_atomic_op aop;
+      if (strncmp(rmw, "add.", 4) == 0) {
+         if (is_f) {
+            if (bits != 32)
+               return fail(f->p, "%s float atomic requires 32-bit float", name);
+            aop = nir_atomic_op_fadd;
+         } else {
+            aop = nir_atomic_op_iadd;
+         }
+      } else if (strncmp(rmw, "sub.", 4) == 0) {
+         if (is_f) {
+            if (bits != 32)
+               return fail(f->p, "%s float atomic requires 32-bit float", name);
+            val = nir_fneg(&f->b, val);
+            aop = nir_atomic_op_fadd;
+         } else {
+            val = nir_isub(&f->b, nir_imm_intN_t(&f->b, 0, bits), val);
+            aop = nir_atomic_op_iadd;
+         }
+      } else if (strncmp(rmw, "min.", 4) == 0) {
+         aop = is_f ? nir_atomic_op_fmin : (is_u ? nir_atomic_op_umin : nir_atomic_op_imin);
+      } else if (strncmp(rmw, "max.", 4) == 0) {
+         aop = is_f ? nir_atomic_op_fmax : (is_u ? nir_atomic_op_umax : nir_atomic_op_imax);
+      } else if (strncmp(rmw, "and.", 4) == 0) {
+         aop = nir_atomic_op_iand;
+      } else if (strncmp(rmw, "or.", 3) == 0) {
+         aop = nir_atomic_op_ior;
+      } else if (strncmp(rmw, "xor.", 4) == 0) {
+         aop = nir_atomic_op_ixor;
+      } else if (strncmp(rmw, "xchg.", 5) == 0) {
+         aop = nir_atomic_op_xchg;
+      } else {
+         return fail(f->p, "AIR intrinsic '%s' is not implemented by this front end", name);
+      }
+      if (is_local)
+         *out = nir_shared_atomic(&f->b, bits, ops[0].v, val, .atomic_op = aop, .base = 0);
+      else
+         *out = nir_global_atomic(&f->b, bits, ops[0].v, val, .atomic_op = aop);
+      return true;
+   }
+
+   case AIR_INTR_READ_TEXTURE_2D: {
+      /* air.read_texture_2d.<type>(tex_ptr, [sampler_null], coord_v2i, [offset_v2i], [lod], [sparse_flag])
+       * Lowers to bindless_image_load against an 8-dword GFX11 T# loaded via SMEM from the Set-0 descriptor table. */
+      if (!f->p->allow_textures)
+         return unsupported(f->p, "AIR intrinsic '%s' requires opt-in texture compilation", name);
+      if (nops < 2 || !ops[0].is_ptr)
+         return fail(f->p, "%s requires a texture handle and integer coordinates", name);
+      /* Locate coordinate vector operand: either ops[1] (short form) or ops[2] (full AIR form with ptr addrspace(2)). */
+      unsigned coord_idx = (nops >= 3 && ops[1].is_ptr) ? 2u : 1u;
+      nir_def *coord = ops[coord_idx].v;
+      if (coord->num_components < 2)
+         return fail(f->p, "%s requires a 2-component integer coordinate", name);
+      if (coord->bit_size != 32)
+         coord = nir_u2u32(&f->b, coord);
+      nir_def *c4 = nir_vec4(&f->b, nir_channel(&f->b, coord, 0), nir_channel(&f->b, coord, 1),
+                             nir_imm_int(&f->b, 0), nir_imm_int(&f->b, 0));
+      /* Optional LOD operand: ops[4] in full AIR form (tex, null, coord, offset, lod, ...) or ops[2] in short form. */
+      nir_def *lod = nir_imm_int(&f->b, 0);
+      if (coord_idx == 2u && nops >= 5 && !ops[4].is_ptr && ops[4].v->num_components == 1) {
+         lod = ops[4].v->bit_size == 32 ? ops[4].v : nir_u2u32(&f->b, ops[4].v);
+      } else if (coord_idx == 1u && nops >= 3 && !ops[2].is_ptr && ops[2].v->num_components == 1) {
+         lod = ops[2].v->bit_size == 32 ? ops[2].v : nir_u2u32(&f->b, ops[2].v);
+      }
+      /* Load 8-dword (32-byte) GFX11 T# from Set-0 descriptor table via SMEM. */
+      nir_def *t_desc = nir_load_global(&f->b, 8, 32, ops[0].v, .align_mul = 32,
+                                        .access = ACCESS_SMEM_AMD | ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+      /* Determine destination element type (either direct <4 x T> or aggregate { <4 x T>, i8 }). */
+      const air_type *vec_t = dst_t;
+      bool wrap_struct = (dst_t->kind == TY_STRUCT && dst_t->num_fields >= 1 && dst_t->field_ty[0]);
+      if (wrap_struct)
+         vec_t = dst_t->field_ty[0];
+      unsigned res_bits = ty_bits(vec_t);
+      if (res_bits != 16 && res_bits != 32)
+         res_bits = 32;
+      unsigned res_comps = ty_comps(vec_t);
+      if (res_comps < 1 || res_comps > 4)
+         res_comps = 4;
+      nir_alu_type dest_type = ty_is_float(vec_t) ? (res_bits == 16 ? nir_type_float16 : nir_type_float32)
+                                                  : (res_bits == 16 ? nir_type_uint16 : nir_type_uint32);
+      nir_def *texel = nir_bindless_image_load(&f->b, res_comps, res_bits, t_desc, c4,
+                                               nir_imm_int(&f->b, 0), lod,
+                                               .image_dim = GLSL_SAMPLER_DIM_2D,
+                                               .image_array = false,
+                                               .dest_type = dest_type,
+                                               .access = ACCESS_NON_WRITEABLE);
+      if (wrap_struct) {
+         unsigned off = agg_alloc_blob(f, dst_t, true);
+         air_val blob = {.is_ptr = true, .as = 0, .v = nir_imm_int(&f->b, (int)off)};
+         air_val tv = {.is_ptr = false, .as = 0, .v = texel};
+         if (!emit_store(f, tv, blob, 4))
+            return false;
+         *out = blob.v;
+      } else {
+         *out = texel;
+      }
+      return true;
+   }
+
+   case AIR_INTR_WRITE_TEXTURE_2D: {
+      /* air.write_texture_2d.<type>(tex_ptr, coord_v2i, color_v4, [lod], [flags]) */
+      if (!f->p->allow_textures)
+         return unsupported(f->p, "AIR intrinsic '%s' requires opt-in texture compilation", name);
+      if (nops < 3 || !ops[0].is_ptr)
+         return fail(f->p, "%s requires (texture, coord, color, ...)", name);
+      nir_def *coord = ops[1].v;
+      if (coord->num_components < 2)
+         return fail(f->p, "%s requires a 2-component integer coordinate", name);
+      if (coord->bit_size != 32)
+         coord = nir_u2u32(&f->b, coord);
+      nir_def *c4 = nir_vec4(&f->b, nir_channel(&f->b, coord, 0), nir_channel(&f->b, coord, 1),
+                             nir_imm_int(&f->b, 0), nir_imm_int(&f->b, 0));
+      nir_def *color = ops[2].v;
+      if (color->bit_size != 16 && color->bit_size != 32)
+         return fail(f->p, "%s on %u-bit color is not supported", name, color->bit_size);
+      nir_def *lod = nir_imm_int(&f->b, 0);
+      if (nops >= 4 && !ops[3].is_ptr && ops[3].v->num_components == 1)
+         lod = ops[3].v->bit_size == 32 ? ops[3].v : nir_u2u32(&f->b, ops[3].v);
+      nir_def *t_desc = nir_load_global(&f->b, 8, 32, ops[0].v, .align_mul = 32,
+                                        .access = ACCESS_SMEM_AMD | ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+      nir_alu_type src_type = (color->bit_size == 16) ? nir_type_float16 : nir_type_float32;
+      if (strstr(name, ".u.") || strstr(name, ".s."))
+         src_type = (color->bit_size == 16) ? nir_type_uint16 : nir_type_uint32;
+      nir_bindless_image_store(&f->b, t_desc, c4, nir_imm_int(&f->b, 0), color, lod,
+                               .image_dim = GLSL_SAMPLER_DIM_2D,
+                               .image_array = false,
+                               .src_type = src_type);
+      return true;
+   }
+
+   case AIR_INTR_SAMPLE_TEXTURE_2D: {
+      /* air.sample_texture_2d.<type>(tex_ptr, samp_ptr, coord_v2f, [is_offset, offset, is_lod, lod, min_lod, ...])
+       * Lowers to nir_texop_txl (explicit LOD 0 in compute) with bindless T# (8 dwords) and S# (4 dwords)
+       * loaded via SMEM from the Set-0 descriptor table. */
+      if (!f->p->allow_textures)
+         return unsupported(f->p, "AIR intrinsic '%s' requires opt-in texture compilation", name);
+      if (nops < 3 || !ops[0].is_ptr || !ops[1].is_ptr)
+         return fail(f->p, "%s requires (texture, sampler, coord, ...)", name);
+      nir_def *coord = ops[2].v;
+      if (coord->num_components < 2)
+         return fail(f->p, "%s requires a 2-component float coordinate", name);
+      if (coord->bit_size != 32)
+         coord = nir_f2f_exact(&f->b, coord, 32);
+      nir_def *c2 = nir_trim_vector(&f->b, coord, 2);
+      /* Compute shaders have no implicit screen-space derivatives; always use explicit LOD (default 0.0). */
+      nir_def *lod = nir_imm_float(&f->b, 0.0f);
+      if (nops >= 7 && !ops[6].is_ptr && ops[6].v->num_components == 1)
+         lod = ops[6].v->bit_size == 32 ? ops[6].v : nir_f2f_exact(&f->b, ops[6].v, 32);
+      nir_def *t_desc = nir_load_global(&f->b, 8, 32, ops[0].v, .align_mul = 32,
+                                        .access = ACCESS_SMEM_AMD | ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+      nir_def *s_desc = nir_load_global(&f->b, 4, 32, ops[1].v, .align_mul = 16,
+                                        .access = ACCESS_SMEM_AMD | ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+      const air_type *vec_t = dst_t;
+      bool wrap_struct = (dst_t->kind == TY_STRUCT && dst_t->num_fields >= 1 && dst_t->field_ty[0]);
+      if (wrap_struct)
+         vec_t = dst_t->field_ty[0];
+      unsigned res_bits = ty_bits(vec_t);
+      if (res_bits != 16 && res_bits != 32)
+         res_bits = 32;
+      nir_alu_type dest_type = ty_is_float(vec_t) ? (res_bits == 16 ? nir_type_float16 : nir_type_float32)
+                                                  : (res_bits == 16 ? nir_type_uint16 : nir_type_uint32);
+
+      nir_tex_instr *tex = nir_tex_instr_create(f->sh->nir, 4);
+      tex->op = nir_texop_txl;
+      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      tex->is_array = false;
+      tex->coord_components = 2;
+      tex->dest_type = dest_type;
+      tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, t_desc);
+      tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_sampler_handle, s_desc);
+      tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_coord, c2);
+      tex->src[3] = nir_tex_src_for_ssa(nir_tex_src_lod, lod);
+      nir_def_init(&tex->instr, &tex->def, 4, res_bits);
+      nir_builder_instr_insert(&f->b, &tex->instr);
+
+      nir_def *texel = &tex->def;
+      if (wrap_struct) {
+         unsigned off = agg_alloc_blob(f, dst_t, true);
+         air_val blob = {.is_ptr = true, .as = 0, .v = nir_imm_int(&f->b, (int)off)};
+         air_val tv = {.is_ptr = false, .as = 0, .v = texel};
+         if (!emit_store(f, tv, blob, 4))
+            return false;
+         *out = blob.v;
+      } else {
+         *out = texel;
+      }
+      return true;
+   }
+
+   case AIR_INTR_GET_WIDTH_TEXTURE_2D:
+   case AIR_INTR_GET_HEIGHT_TEXTURE_2D: {
+      /* Extract width / height directly from the GFX11 8-dword T# descriptor (matching ac_nir_lower_resinfo.c):
+       *   T#[1][31:30] = WIDTH_LO (2 bits), T#[2][11:0] = WIDTH_HI (12 bits) -> width  = (lo | (hi << 2)) + 1
+       *   T#[2][27:14] = HEIGHT   (14 bits)                                  -> height = height + 1
+       *   T#[3][4:0]   = BASE_LEVEL, minified by (base_level + lod), clamped >= 1. */
+      if (!f->p->allow_textures)
+         return unsupported(f->p, "AIR intrinsic '%s' requires opt-in texture compilation", name);
+      if (nops < 1 || !ops[0].is_ptr)
+         return fail(f->p, "%s requires a texture handle", name);
+      nir_def *lod = nir_imm_int(&f->b, 0);
+      if (nops >= 2 && !ops[1].is_ptr && ops[1].v->num_components == 1)
+         lod = ops[1].v->bit_size == 32 ? ops[1].v : nir_u2u32(&f->b, ops[1].v);
+      nir_def *t_desc = nir_load_global(&f->b, 8, 32, ops[0].v, .align_mul = 32,
+                                        .access = ACCESS_SMEM_AMD | ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+      nir_def *dim;
+      if (kind == AIR_INTR_GET_WIDTH_TEXTURE_2D) {
+         nir_def *w_lo = nir_ubfe_imm(&f->b, nir_channel(&f->b, t_desc, 1), 30, 2);
+         nir_def *w_hi = nir_ubfe_imm(&f->b, nir_channel(&f->b, t_desc, 2), 0, 12);
+         dim = nir_iadd_imm(&f->b, nir_iadd(&f->b, w_lo, nir_ishl_imm(&f->b, w_hi, 2)), 1);
+      } else {
+         nir_def *h = nir_ubfe_imm(&f->b, nir_channel(&f->b, t_desc, 2), 14, 14);
+         dim = nir_iadd_imm(&f->b, h, 1);
+      }
+      nir_def *base_level = nir_ubfe_imm(&f->b, nir_channel(&f->b, t_desc, 3), 0, 5);
+      nir_def *level = nir_iadd(&f->b, base_level, lod);
+      dim = nir_umax(&f->b, nir_ushr(&f->b, dim, level), nir_imm_int(&f->b, 1));
+      unsigned bits = ty_bits(dst_t);
+      if (bits && bits != 32)
+         dim = nir_u2uN(&f->b, dim, bits);
+      *out = dim;
+      return true;
+   }
+
    case AIR_INTR_NULL_TEXTURE_2D:
       /* A null texture handle. Shared helper code in buffer-only kernels initialises texture fields or checks
        * them with this; the handle is the zero address in the texture address space (64-bit on this target).
@@ -2393,6 +2929,190 @@ emit_air_intrinsic(air_fn *f, const char *name, const air_type *dst_t, const cha
          if (nops != 1)
             return fail(f->p, "%s takes exactly one operand", name);
          return emit_air_convert(f, name, dst_t, &ops[0], out);
+      }
+
+      /* air.cospi / air.sinpi / air.tanpi (and fast_ variants):
+       * cos(x * pi) = fcos_normalized_2_pi(x * 0.5), sin(x * pi) = fsin_normalized_2_pi(x * 0.5),
+       * tan(x * pi) = sinpi(x) / cospi(x). Using normalized-2pi directly avoids multiplying by pi only to divide
+       * by 2*pi later, and matches GFX11 v_cos_f32 / v_sin_f32 natively. */
+      if (strcmp(op, "cospi") == 0 || strcmp(op, "fast_cospi") == 0 ||
+          strcmp(op, "sinpi") == 0 || strcmp(op, "fast_sinpi") == 0 ||
+          strcmp(op, "tanpi") == 0 || strcmp(op, "fast_tanpi") == 0) {
+         if (nops != 1)
+            return fail(f->p, "%s takes exactly one operand", name);
+         if (!ty_is_float(dst_t))
+            return fail(f->p, "%s on a non-float type is not implemented", name);
+         nir_def *v = coerce_to(f, ops[0].v, dst_t);
+         if (!v)
+            return false;
+         if (v->num_components > 4)
+            return fail(f->p, "%s on a %u-component vector is not supported", name, v->num_components);
+         bool is_cos = strstr(op, "cospi") != NULL;
+         bool is_sin = strstr(op, "sinpi") != NULL;
+         nir_def *half = nir_imm_floatN_t(&f->b, 0.5, v->bit_size);
+         if (v->num_components == 1) {
+            nir_def *arg = nir_fmul(&f->b, v, half);
+            if (is_cos) *out = nir_fcos_normalized_2_pi(&f->b, arg);
+            else if (is_sin) *out = nir_fsin_normalized_2_pi(&f->b, arg);
+            else *out = nir_fdiv(&f->b, nir_fsin_normalized_2_pi(&f->b, arg),
+                                 nir_fcos_normalized_2_pi(&f->b, arg));
+         } else {
+            nir_def *lanes[4];
+            for (unsigned i = 0; i < v->num_components; i++) {
+               nir_def *arg = nir_fmul(&f->b, nir_channel(&f->b, v, i), half);
+               if (is_cos) lanes[i] = nir_fcos_normalized_2_pi(&f->b, arg);
+               else if (is_sin) lanes[i] = nir_fsin_normalized_2_pi(&f->b, arg);
+               else lanes[i] = nir_fdiv(&f->b, nir_fsin_normalized_2_pi(&f->b, arg),
+                                        nir_fcos_normalized_2_pi(&f->b, arg));
+            }
+            *out = nir_vec(&f->b, lanes, v->num_components);
+         }
+         return true;
+      }
+
+      /* air.tan / air.fast_tan: sin(x) / cos(x). */
+      if (strcmp(op, "tan") == 0 || strcmp(op, "fast_tan") == 0) {
+         if (nops != 1)
+            return fail(f->p, "%s takes exactly one operand", name);
+         if (!ty_is_float(dst_t))
+            return fail(f->p, "%s on a non-float type is not implemented", name);
+         nir_def *v = coerce_to(f, ops[0].v, dst_t);
+         if (!v)
+            return false;
+         if (v->num_components > 4)
+            return fail(f->p, "%s on a %u-component vector is not supported", name, v->num_components);
+         if (v->num_components == 1) {
+            *out = nir_fdiv(&f->b, nir_fsin(&f->b, v), nir_fcos(&f->b, v));
+         } else {
+            nir_def *lanes[4];
+            for (unsigned i = 0; i < v->num_components; i++) {
+               nir_def *li = nir_channel(&f->b, v, i);
+               lanes[i] = nir_fdiv(&f->b, nir_fsin(&f->b, li), nir_fcos(&f->b, li));
+            }
+            *out = nir_vec(&f->b, lanes, v->num_components);
+         }
+         return true;
+      }
+
+      /* air.pow / air.fast_pow: x^y = exp2(y * log2(|x|)), matching MSL fast_pow / SPIR-V Pow semantics. */
+      if (strcmp(op, "pow") == 0 || strcmp(op, "fast_pow") == 0) {
+         if (nops != 2)
+            return fail(f->p, "%s takes two operands", name);
+         if (!ty_is_float(dst_t))
+            return fail(f->p, "%s on a non-float type is not implemented", name);
+         nir_def *base = coerce_to(f, ops[0].v, dst_t);
+         nir_def *exp = coerce_to(f, ops[1].v, dst_t);
+         if (!base || !exp)
+            return false;
+         if (base->num_components > 4 || exp->num_components != base->num_components)
+            return fail(f->p, "%s operands have an unsupported component count", name);
+         if (base->num_components == 1) {
+            nir_def *lg = nir_build_alu1(&f->b, nir_op_flog2, base);
+            *out = nir_build_alu1(&f->b, nir_op_fexp2, nir_fmul(&f->b, lg, exp));
+         } else {
+            nir_def *lanes[4];
+            for (unsigned i = 0; i < base->num_components; i++) {
+               nir_def *lg = nir_build_alu1(&f->b, nir_op_flog2, nir_channel(&f->b, base, i));
+               nir_def *p = nir_fmul(&f->b, lg, nir_channel(&f->b, exp, i));
+               lanes[i] = nir_build_alu1(&f->b, nir_op_fexp2, p);
+            }
+            *out = nir_vec(&f->b, lanes, base->num_components);
+         }
+         return true;
+      }
+
+      /* air.mix / air.fast_mix(x, y, a): x + (y - x) * a (MSL/GLSL mix). */
+      if (strcmp(op, "mix") == 0 || strcmp(op, "fast_mix") == 0) {
+         if (nops != 3)
+            return fail(f->p, "%s takes three operands", name);
+         if (!ty_is_float(dst_t))
+            return fail(f->p, "%s on a non-float type is not implemented", name);
+         nir_def *x = coerce_to(f, ops[0].v, dst_t);
+         nir_def *y = coerce_to(f, ops[1].v, dst_t);
+         nir_def *a = ops[2].v;
+         if (!x || !y)
+            return false;
+         if (a->num_components == 1 && x->num_components > 1) {
+            nir_def *sa = a->bit_size == x->bit_size ? a : nir_f2f_exact(&f->b, a, x->bit_size);
+            nir_def *lanes[4];
+            for (unsigned i = 0; i < x->num_components && i < 4; i++)
+               lanes[i] = sa;
+            a = nir_vec(&f->b, lanes, x->num_components);
+         } else {
+            a = coerce_to(f, a, dst_t);
+            if (!a)
+               return false;
+         }
+         *out = nir_flrp(&f->b, x, y, a);
+         return true;
+      }
+
+      /* air.fract / air.fast_fract(x): x - floor(x). */
+      if (strcmp(op, "fract") == 0 || strcmp(op, "fast_fract") == 0) {
+         if (nops != 1)
+            return fail(f->p, "%s takes one operand", name);
+         if (!ty_is_float(dst_t))
+            return fail(f->p, "%s on a non-float type is not implemented", name);
+         nir_def *v = coerce_to(f, ops[0].v, dst_t);
+         if (!v)
+            return false;
+         *out = nir_ffract(&f->b, v);
+         return true;
+      }
+
+      /* air.fmax3 / air.fast_fmax3 / air.fmin3 / air.fast_fmin3 / air.fmedian3 / air.fast_fmedian3. */
+      if (strcmp(op, "fmax3") == 0 || strcmp(op, "fast_fmax3") == 0 ||
+          strcmp(op, "fmin3") == 0 || strcmp(op, "fast_fmin3") == 0) {
+         if (nops != 3)
+            return fail(f->p, "%s takes three operands", name);
+         if (!ty_is_float(dst_t))
+            return fail(f->p, "%s on a non-float type is not implemented", name);
+         nir_def *a = coerce_to(f, ops[0].v, dst_t);
+         nir_def *b = coerce_to(f, ops[1].v, dst_t);
+         nir_def *c = coerce_to(f, ops[2].v, dst_t);
+         if (!a || !b || !c)
+            return false;
+         nir_op bop = strstr(op, "max") ? nir_op_fmax : nir_op_fmin;
+         *out = nir_build_alu2(&f->b, bop, nir_build_alu2(&f->b, bop, a, b), c);
+         return true;
+      }
+
+      /* air.ctz / air.clz / air.popcount / air.mul_hi (integer bit/math intrinsics). */
+      if (strcmp(op, "ctz") == 0 || strcmp(op, "clz") == 0 || strcmp(op, "popcount") == 0) {
+         if (nops < 1)
+            return fail(f->p, "%s takes at least one operand", name);
+         nir_def *v = coerce_to(f, ops[0].v, dst_t);
+         if (!v)
+            return false;
+         unsigned bits = v->bit_size;
+         if (bits != 16 && bits != 32)
+            return fail(f->p, "%s on %u-bit integer is not supported", name, bits);
+         nir_def *v32 = bits == 32 ? v : nir_u2u32(&f->b, v);
+         nir_def *r32;
+         if (strcmp(op, "popcount") == 0) {
+            r32 = nir_bit_count(&f->b, v32);
+         } else if (strcmp(op, "ctz") == 0) {
+            nir_def *lsb = nir_find_lsb(&f->b, v32);
+            r32 = nir_bcsel(&f->b, nir_ieq_imm(&f->b, v32, 0), nir_imm_int(&f->b, (int)bits), lsb);
+         } else {
+            nir_def *msb = nir_ufind_msb(&f->b, v32);
+            r32 = nir_bcsel(&f->b, nir_ieq_imm(&f->b, v32, 0), nir_imm_int(&f->b, (int)bits),
+                            nir_isub(&f->b, nir_imm_int(&f->b, (int)(bits - 1)), msb));
+         }
+         *out = bits == 32 ? r32 : nir_u2uN(&f->b, r32, bits);
+         return true;
+      }
+
+      if (strcmp(op, "mul_hi") == 0) {
+         if (nops != 2)
+            return fail(f->p, "%s takes two operands", name);
+         nir_def *a = coerce_to(f, ops[0].v, dst_t);
+         nir_def *b = coerce_to(f, ops[1].v, dst_t);
+         if (!a || !b)
+            return false;
+         bool is_u = strstr(name, ".u.") != NULL;
+         *out = is_u ? nir_umul_high(&f->b, a, b) : nir_imul_high(&f->b, a, b);
+         return true;
       }
 
       /* air.tanh / air.fast_tanh: NIR has nir_op_ftanh but ACO has no select case for it, so this pipeline
@@ -3215,17 +3935,23 @@ emit_call_instr(air_fn *f, const char **pp, const char *dst_name, const air_type
    for (;;) {
       if (accept_word(pp, "tail") || accept_word(pp, "musttail") || accept_word(pp, "notail") ||
           accept_word(pp, "fastcc") || accept_word(pp, "coldcc") || accept_word(pp, "ccc") ||
-          accept_word(pp, "nounwind") || accept_word(pp, "nomerge"))
+          accept_word(pp, "nounwind") || accept_word(pp, "nomerge") ||
+          accept_word(pp, "noundef") || accept_word(pp, "zeroext") || accept_word(pp, "signext") ||
+          accept_word(pp, "noalias") || accept_word(pp, "nonnull"))
          continue;
       break;
    }
-   /* The callee's return type may precede the callee: `call void @air.wg.barrier(...)`,
-    * `call fast float @air.convert...(...)`. Consume it when present -- and keep it, because it is the call's
-    * *result type*: `%f = call float @air.fmin.f32(...)` declares the value's type nowhere else, so an intrinsic
-    * whose lowering needs the result type (every air.convert.*, air.dot.*, air.clamp.* ...) would otherwise be
-    * handed TY_VOID and refuse a call that is perfectly well typed. Pass 2 never sees this token, because a
-    * call's leading type is the callee's return type rather than the line's result type. */
-   skip_fast_math(pp);
+   /* Calling convention and fast-math flags may appear in either order (`tail call fast fastcc half @f`). */
+   for (;;) {
+      const char *before = *pp;
+      skip_fast_math(pp);
+      skip_operand_attrs(pp);
+      if (accept_word(pp, "fastcc") || accept_word(pp, "coldcc") || accept_word(pp, "ccc") ||
+          accept_word(pp, "nounwind") || accept_word(pp, "nomerge"))
+         continue;
+      if (*pp == before)
+         break;
+   }
    air_type ret_t = *dst_t;
    if (at_type(*pp)) {
       const char *save = *pp;
@@ -3235,6 +3961,7 @@ emit_call_instr(air_fn *f, const char **pp, const char *dst_name, const air_type
          ret_t = *dst_t;
       }
       skip_fast_math(pp);
+      skip_operand_attrs(pp);
    }
    char callee[128];
    read_name(pp, callee, sizeof callee);
@@ -4385,26 +5112,18 @@ emit_instr(air_fn *f, const char *line, const char *dst_name, const air_type *ds
       return true;
    }
    if (strcmp(op, "shufflevector") == 0) {
-      /* `%r = shufflevector <3 x float> %a, <3 x float> poison, <4 x i32> <i32 0, i32 1, i32 2, i32 2>`.
-       *
-       * The mask is a constant vector of lane indices into the *concatenation* of the two sources: 0..N-1 select
-       * from the first source and N..2N-1 from the second, where N is the first source's width. `undef`/`poison`
-       * in the second source (the overwhelmingly common spelling) means the second half is never selected, so a
-       * mask that stays below N needs no second operand at all.
-       *
-       * Every case below is a fixed lane permutation, so it maps onto nir_swizzle() exactly. The two shapes NIR
-       * cannot express as one swizzle -- a mask that interleaves both sources, or one that repeats a lane from
-       * the second source -- are built by selecting the lane first (nir_channel for a lane of the first source,
-       * nir_vector_extract for a lane of the second) and then assembling the result with nir_vec. Anything whose
-       * mask is not a constant, or whose indices fall outside the two sources, is refused: a shufflevector is a
-       * *constant* permutation by definition, so a dynamic mask is a parse bug rather than a shape to guess at.
-       */
       air_type src0_t, src1_t, mask_t;
       if (!parse_type(f->p, &pp, &src0_t))
          return false;
       air_val src0;
-      if (!parse_value(f, &pp, &src0))
-         return false;
+      {
+         const air_type *saved = f->hint;
+         f->hint = &src0_t;
+         bool ok = parse_value(f, &pp, &src0);
+         f->hint = saved;
+         if (!ok)
+            return false;
+      }
       if (!accept(&pp, ","))
          return fail(f->p, "expected ',' between the two vectors of a shufflevector");
       if (!parse_type(f->p, &pp, &src1_t))
@@ -4417,8 +5136,13 @@ emit_instr(air_fn *f, const char *line, const char *dst_name, const air_type *ds
       if (accept_word(&pp, "undef") || accept_word(&pp, "poison")) {
          src1.v = nir_undef(&f->b, src0.v->num_components, src0.v->bit_size);
          src1.is_ptr = false;
-      } else if (!parse_value(f, &pp, &src1)) {
-         return false;
+      } else {
+         const air_type *saved = f->hint;
+         f->hint = &src1_t;
+         bool ok = parse_value(f, &pp, &src1);
+         f->hint = saved;
+         if (!ok)
+            return false;
       }
       if (!accept(&pp, ","))
          return fail(f->p, "expected ',' before the mask of a shufflevector");
@@ -4736,11 +5460,47 @@ read_kernel_metadata(air_parser *p)
             m->kind = AIR_ARG_TG_POS;
          } else if (md_has(anode, "air.thread_position_in_grid")) {
             m->kind = AIR_ARG_THREAD_POS_GRID;
+         } else if (md_has(anode, "air.thread_index_in_threadgroup")) {
+            m->kind = AIR_ARG_THREAD_IDX_IN_TG;
+         } else if (md_has(anode, "air.thread_index_in_simdgroup")) {
+            m->kind = AIR_ARG_THREAD_IDX_IN_SG;
+         } else if (md_has(anode, "air.simdgroup_index_in_threadgroup")) {
+            m->kind = AIR_ARG_SG_IDX_IN_TG;
+         } else if (md_has(anode, "air.threads_per_simdgroup")) {
+            m->kind = AIR_ARG_THREADS_PER_SG;
+         } else if (md_has(anode, "air.simdgroups_per_threadgroup")) {
+            m->kind = AIR_ARG_SGS_PER_TG;
+         } else if (md_has(anode, "air.threadgroups_per_grid")) {
+            m->kind = AIR_ARG_NUM_TGS_IN_GRID;
+         } else if (md_has(anode, "air.threads_per_grid")) {
+            m->kind = AIR_ARG_THREADS_PER_GRID;
          } else if (md_has(anode, "air.texture") || md_has(anode, "air.sampler") ||
                     md_has(anode, "air.imageblock")) {
-            return fail(p, "argument %ld is an AIR %s, which this compute-only front end does not implement",
-                        idx, md_has(anode, "air.texture") ? "texture"
-                        : md_has(anode, "air.sampler") ? "sampler" : "imageblock");
+            if (!p->allow_textures || md_has(anode, "air.imageblock")) {
+               return fail(p, "argument %ld is an AIR %s, which this compute-only front end does not implement",
+                           idx, md_has(anode, "air.texture") ? "texture"
+                           : md_has(anode, "air.sampler") ? "sampler" : "imageblock");
+            }
+            if (md_has(anode, "air.texture")) {
+               /* Only 2D textures (not 2d_array/3d/cube/1d) are modelled in Phase 7; fail closed otherwise. */
+               if (md_has(anode, "texture2d_array") || md_has(anode, "texture3d") ||
+                   md_has(anode, "texturecube") || md_has(anode, "texture1d") ||
+                   md_has(anode, "array_ref")) {
+                  return unsupported(p, "argument %ld is a non-2D AIR texture, which is not yet supported", idx);
+               }
+               m->kind = AIR_ARG_TEXTURE_2D;
+               m->address_space = 1;
+               m->tex_access = (md_has(anode, "air.write") || md_has(anode, "air.read_write"))
+                                  ? AIR_TEX_ACCESS_WRITE
+                                  : AIR_TEX_ACCESS_READ;
+               long loc = md_int_after(anode, "air.location_index");
+               m->tex_location = loc >= 0 ? (unsigned)loc : (unsigned)idx;
+            } else {
+               m->kind = AIR_ARG_SAMPLER;
+               m->address_space = 2;
+               long loc = md_int_after(anode, "air.location_index");
+               m->tex_location = loc >= 0 ? (unsigned)loc : (unsigned)idx;
+            }
          } else if (md_has(anode, "air.arg_type_name") && !md_has(anode, "air.address_space")) {
             /* A by-value scalar: AIR gives it no address space and no buffer key. In the Stage 1C ABI it is
              * one USER_DATA word after the buffers (docs/STAGE3-AIR-NIR-POC.md §3: count in USER_DATA_6). */
@@ -4826,6 +5586,179 @@ find_kernel_body(air_parser *p, char ***body, unsigned *body_len)
  * threadgroup storage (an LDS byte offset). Both are allocated before the body is parsed, so a body can name them
  * by `@name`: that is how AIR writes the B-29 shape's second merge arm and a shared-memory reduction's array.
  */
+/* Parse a constant LLVM initializer of type `t` into `buf` (at byte offset 0..size-1).
+ * Handles scalars (int/float/half/hex-float), vectors (`<...>`), arrays (`[...]`), structs (`{...}`/`<{...}>`),
+ * `zeroinitializer`, `undef`, `poison`, and `splat(...)`. Fails closed (returns false) on any non-constant or
+ * unparseable expression (e.g. external function constants, pointer relocations). */
+static bool
+parse_const_init_bytes(air_parser *p, const char **pp, const air_type *t, uint8_t *buf, unsigned size)
+{
+   skip_ws(pp);
+   if (accept_word(pp, "zeroinitializer") || accept_word(pp, "undef") || accept_word(pp, "poison")) {
+      memset(buf, 0, size);
+      return true;
+   }
+   if (t->kind == TY_INT) {
+      long long iv = 0;
+      if (accept_word(pp, "true")) {
+         iv = 1;
+      } else if (accept_word(pp, "false")) {
+         iv = 0;
+      } else {
+         char *end;
+         iv = strtoll(*pp, &end, 0);
+         if (end == *pp)
+            return false;
+         *pp = end;
+      }
+      unsigned nbytes = t->bits <= 8 ? 1 : (t->bits / 8);
+      if (nbytes > size)
+         return false;
+      uint64_t u = (uint64_t)iv;
+      memcpy(buf, &u, nbytes);
+      return true;
+   }
+   if (t->kind == TY_FLOAT) {
+      double dv = 0.0;
+      const char *q = *pp;
+      if (q[0] == '0' && (q[1] == 'x' || q[1] == 'X')) {
+         unsigned hbits = 32;
+         const char *hex = q + 2;
+         if (*hex == 'H' || *hex == 'h' || *hex == 'R' || *hex == 'r') {
+            hbits = 16;
+            hex++;
+         }
+         char *end;
+         unsigned long long raw = strtoull(hex, &end, 16);
+         if (end == hex)
+            return false;
+         *pp = end;
+         if (t->bits == 16) {
+            uint16_t h = (hbits == 16) ? (uint16_t)raw : _mesa_float_to_half((float)hex_float_value(hex, hbits, raw, (size_t)(end - hex)));
+            if (size < 2)
+               return false;
+            memcpy(buf, &h, 2);
+            return true;
+         }
+         dv = hex_float_value(hex, hbits, raw, (size_t)(end - hex));
+      } else {
+         char *end;
+         dv = strtod(*pp, &end);
+         if (end == *pp)
+            return false;
+         *pp = end;
+      }
+      if (t->bits == 16) {
+         if (size < 2)
+            return false;
+         uint16_t h = _mesa_float_to_half((float)dv);
+         memcpy(buf, &h, 2);
+         return true;
+      }
+      if (t->bits == 32) {
+         if (size < 4)
+            return false;
+         float fv = (float)dv;
+         memcpy(buf, &fv, 4);
+         return true;
+      }
+      return false;
+   }
+   if (t->kind == TY_VEC && t->elem) {
+      unsigned es, ea;
+      ty_size_align(t->elem, &es, &ea);
+      if (es == 0 || (uint64_t)es * t->count > size)
+         return false;
+      if (!t->is_array && accept_word(pp, "splat")) {
+         if (!accept(pp, "("))
+            return false;
+         air_type et;
+         if (!parse_type(p, pp, &et)) {
+            p->failed = false;
+            p->err[0] = 0;
+            return false;
+         }
+         if (!parse_const_init_bytes(p, pp, &et, buf, es))
+            return false;
+         if (!accept(pp, ")"))
+            return false;
+         for (unsigned i = 1; i < t->count; i++)
+            memcpy(buf + i * es, buf, es);
+         return true;
+      }
+      const char open_c = t->is_array ? '[' : '<';
+      const char close_c = t->is_array ? ']' : '>';
+      if (**pp != open_c)
+         return false;
+      (*pp)++;
+      for (unsigned i = 0; i < t->count; i++) {
+         skip_ws(pp);
+         air_type et;
+         if (!parse_type(p, pp, &et)) {
+            p->failed = false;
+            p->err[0] = 0;
+            return false;
+         }
+         if (!parse_const_init_bytes(p, pp, &et, buf + i * es, es))
+            return false;
+         skip_ws(pp);
+         if (i + 1 < t->count) {
+            if (!accept(pp, ","))
+               return false;
+         }
+      }
+      skip_ws(pp);
+      if (**pp != close_c)
+         return false;
+      (*pp)++;
+      return true;
+   }
+   if (t->kind == TY_STRUCT) {
+      bool packed = false;
+      if (**pp == '<') {
+         packed = true;
+         (*pp)++;
+         skip_ws(pp);
+      }
+      if (**pp != '{')
+         return false;
+      (*pp)++;
+      memset(buf, 0, size);
+      for (unsigned i = 0; i < t->num_fields; i++) {
+         skip_ws(pp);
+         air_type ft;
+         if (!parse_type(p, pp, &ft)) {
+            p->failed = false;
+            p->err[0] = 0;
+            return false;
+         }
+         unsigned fs, fa;
+         ty_size_align(&ft, &fs, &fa);
+         if (t->field_off[i] + fs > size)
+            return false;
+         if (!parse_const_init_bytes(p, pp, &ft, buf + t->field_off[i], fs))
+            return false;
+         skip_ws(pp);
+         if (i + 1 < t->num_fields) {
+            if (!accept(pp, ","))
+               return false;
+         }
+      }
+      skip_ws(pp);
+      if (**pp != '}')
+         return false;
+      (*pp)++;
+      if (packed) {
+         skip_ws(pp);
+         if (**pp != '>')
+            return false;
+         (*pp)++;
+      }
+      return true;
+   }
+   return false;
+}
+
 static void
 register_globals(air_parser *p, air_nir_shader *sh)
 {
@@ -4836,9 +5769,31 @@ register_globals(air_parser *p, air_nir_shader *sh)
       const char *eq = strchr(s, '=');
       if (!eq)
          continue;
-      const char *g = strstr(eq, "global");
-      if (!g)
+      const char *kw = strstr(eq, "global");
+      bool is_constant = false;
+      if (!kw) {
+         kw = strstr(eq, "constant");
+         if (!kw)
+            continue;
+         is_constant = true;
+      }
+      /* Make sure keyword is word-bounded. */
+      size_t kwlen = is_constant ? 8 : 6;
+      if (kw > eq && (isalnum((unsigned char)kw[-1]) || kw[-1] == '_'))
          continue;
+      if (isalnum((unsigned char)kw[kwlen]) || kw[kwlen] == '_')
+         continue;
+
+      /* External / externally_initialized globals have no compile-time value (e.g. unspecialized function
+       * constants): skip registration so any load fails closed cleanly as unknown global. */
+      if (is_constant) {
+         const char *ext = strstr(eq, "externally_initialized");
+         if (ext && ext < kw)
+            continue;
+         const char *ex = strstr(eq, "external");
+         if (ex && ex < kw && (ex == eq || !isalnum((unsigned char)ex[-1])) && !isalnum((unsigned char)ex[8]))
+            continue;
+      }
 
       char name[128];
       const char *np = s;
@@ -4846,15 +5801,16 @@ register_globals(air_parser *p, air_nir_shader *sh)
       if (name[0] != '@' || lookup_sym(p, name))
          continue;
 
-      const char *tp = g + 6;
+      const char *tp = kw + kwlen;
       air_type gt;
       if (!parse_type(p, &tp, &gt)) {
          p->failed = false;
+         p->err[0] = 0;
          continue;
       }
       unsigned as = 0;
       const char *asp = strstr(eq, "addrspace(");
-      if (asp && asp < g)
+      if (asp && asp < kw)
          as = (unsigned)strtoul(asp + 10, NULL, 10);
 
       unsigned size, align;
@@ -4867,6 +5823,30 @@ register_globals(air_parser *p, air_nir_shader *sh)
       }
       if (p->num_syms >= MAX_SYMS)
          return;
+
+      if (is_constant) {
+         if (size == 0 || size > AIR_CONST_GLOBAL_MAX_BYTES)
+            continue;
+         uint8_t *bytes = calloc(1, size);
+         if (!bytes)
+            continue;
+         const char *ip = tp;
+         if (!parse_const_init_bytes(p, &ip, &gt, bytes, size)) {
+            free(bytes);
+            continue;
+         }
+         air_sym *sym = &p->syms[p->num_syms++];
+         snprintf(sym->name, sizeof sym->name, "%s", name);
+         /* Materialise constant lookup tables into private scratch storage (addrspace 0) initialized in the
+          * entry block so both constant and dynamic indexed loads work seamlessly without altering the ISA
+          * terminator/constant-data layout. */
+         sym->type = (air_type){TY_PTR, 0, 0, 0, NULL};
+         sym->off = alloc_scratch(sh, size, align ? align : 4);
+         sym->is_const_init = true;
+         sym->const_bytes = bytes;
+         sym->const_size = size;
+         continue;
+      }
 
       air_sym *sym = &p->syms[p->num_syms++];
       snprintf(sym->name, sizeof sym->name, "%s", name);
@@ -5239,7 +6219,7 @@ static bool
 register_module_functions(air_parser *p)
 {
    if (!p->fns) {
-      p->fns = calloc(MAX_MODULE_FNS, sizeof(*p->fns));
+      p->fns = calloc(AIR_MAX_MODULE_FNS, sizeof(*p->fns));
       if (!p->fns)
          return fail(p, "out of memory");
    }
@@ -5255,8 +6235,8 @@ register_module_functions(air_parser *p)
       read_name(&q, name, sizeof name);
       if (name[0] != '@' || find_module_fn(p, name))
          continue;
-      if (p->num_fns >= MAX_MODULE_FNS)
-         return fail(p, "more than %d function definitions", MAX_MODULE_FNS);
+      if (p->num_fns >= AIR_MAX_MODULE_FNS)
+         return fail(p, "more than %d function definitions", AIR_MAX_MODULE_FNS);
       air_module_fn *fn = &p->fns[p->num_fns];
 
       /* Return type: the token sequence before '@' that parse_type() accepts and that ends at '@'. */
@@ -5465,8 +6445,12 @@ parse_helper_call(air_parser *p, const char *line, inline_call *ci)
       s = save;
       return false;
    }
-   /* Calling convention / flags that may follow `call`. */
+   /* Calling convention / fast-math / return-attribute flags that may follow `call` in any order:
+    * `tail call fast fastcc half @f(...)` or `call fastcc zeroext i8 @f(...)`. */
    for (;;) {
+      const char *before = s;
+      skip_fast_math(&s);
+      skip_operand_attrs(&s);
       skip_ws(&s);
       const char *save = s;
       char w[32];
@@ -5474,9 +6458,9 @@ parse_helper_call(air_parser *p, const char *line, inline_call *ci)
       if (w[0] && is_call_prefix_word(w))
          continue;
       s = save;
-      break;
+      if (s == before)
+         break;
    }
-   skip_fast_math(&s);
    const char *tstart = s;
    if (!parse_type(p, &s, &ci->ret_t)) {
       p->failed = false;
@@ -6071,14 +7055,15 @@ inline_expand_lines(air_parser *p, air_inline_ctx *ctx, char **lines, unsigned n
 
 /* Expand every helper call in `body` and return the new line array. Initializes the inline context. */
 static bool
-inline_module_body(air_parser *p, char **body, unsigned body_len, char ***out_body, unsigned *out_len)
+inline_module_body(air_parser *p, char **body, unsigned body_len, const char *entry_label,
+                   char ***out_body, unsigned *out_len)
 {
    air_inline_ctx *ctx = calloc(1, sizeof(*ctx));
    if (!ctx)
       return fail(p, "out of memory");
    ctx->p = p;
    line_vec out = {0};
-   bool ok = inline_expand_lines(p, ctx, body, body_len, "entry", &out);
+   bool ok = inline_expand_lines(p, ctx, body, body_len, entry_label ? entry_label : "entry", &out);
    if (ok && ctx->num_splits) {
       /* Re-point every phi predecessor that named a split block at that block's continuation, in split order. */
       for (unsigned li = 0; li < out.n; li++) {
@@ -6113,10 +7098,31 @@ build_function(air_fn *f)
    unsigned raw_len = 0;
    if (!find_kernel_body(p, &raw_body, &raw_len))
       return false;
+   /* LLVM omits the entry block label when the entry block is unnamed, and numbers it `%K` where K is the
+    * count of unnamed function parameters (`%0..%K-1`). A phi in a successor block can name `%K` as its
+    * predecessor, and the helper inliner needs the same label name to rewrite split blocks cleanly. Compute that
+    * implicit entry label from the kernel's registered parameter list; fall back to "entry" when parameters are
+    * named or the first line already carries an explicit label. */
+   char kernel_entry_label[32] = "entry";
+   {
+      air_module_fn *kfn = find_module_fn(p, p->kernel_name);
+      if (kfn) {
+         unsigned unnamed = 0;
+         for (unsigned pi = 0; pi < kfn->num_params; pi++) {
+            const char *pn = kfn->param_name[pi];
+            if (pn[0] == '%' && pn[1] && strspn(pn + 1, "0123456789") == strlen(pn + 1))
+               unnamed++;
+         }
+         char first_lbl[128];
+         if (unnamed > 0 && (raw_len == 0 || !parse_block_label(raw_body[0], first_lbl, sizeof first_lbl)))
+            snprintf(kernel_entry_label, sizeof kernel_entry_label, "%u", unnamed);
+      }
+   }
+
    /* Phase 4B: expand every module-internal helper call before the body is split into blocks. */
    char **body = NULL;
    unsigned body_len = 0;
-   if (!inline_module_body(p, raw_body, raw_len, &body, &body_len))
+   if (!inline_module_body(p, raw_body, raw_len, kernel_entry_label, &body, &body_len))
       return false;
 
    air_block_src *blocks = calloc(MAX_LABELS, sizeof(*blocks));
@@ -6136,13 +7142,9 @@ build_function(air_fn *f)
       }
       free(copy);
       if (!cur) {
-         /* LLVM omits the entry label when the function is a single basic block, and Apple's compiler emits that
-          * form constantly: a kernel whose whole body is `ret void`, or a wrapper that tail-calls a template.
-          * Phase 1 refused it, which is why 196 of the 1196 buffer-only modules failed with BLOCK_ORDER even
-          * though there is nothing here to be unsupported. The implicit entry block is named `entry` so a branch
-          * that does spell it out still resolves. */
+         /* LLVM omits the entry label when the function is a single basic block or unnamed entry block. */
          cur = &blocks[num_blocks++];
-         snprintf(cur->label, sizeof cur->label, "entry");
+         snprintf(cur->label, sizeof cur->label, "%s", kernel_entry_label);
       }
       /* A `switch`'s case list spans several lines that are not instructions. Folding them into the switch's own
        * line here keeps every later pass line-oriented: one line per instruction, one terminator per block. */
@@ -6192,6 +7194,41 @@ build_function(air_fn *f)
    }
    block_emit_order(blocks, num_blocks, emit_order);
 
+   /* Materialise any initialized constant globals into private scratch at the head of the entry block,
+    * ONLY for globals actually referenced by the kernel body so unused tables cost zero scratch/instructions. */
+   if (num_blocks > 0) {
+      f->b.cursor = nir_before_block(f->labels[0].block);
+      for (unsigned si = 0; si < p->num_syms; si++) {
+         air_sym *sym = &p->syms[si];
+         if (!sym->is_const_init || !sym->const_bytes || sym->const_size == 0)
+            continue;
+         bool used = false;
+         for (unsigned bi = 0; bi < num_blocks && !used; bi++) {
+            for (unsigned li = 0; li < blocks[bi].num_lines; li++) {
+               if (strstr(blocks[bi].lines[li], sym->name)) {
+                  used = true;
+                  break;
+               }
+            }
+         }
+         if (!used)
+            continue;
+         unsigned off = 0;
+         while (off + 4 <= sym->const_size) {
+            uint32_t w = 0;
+            memcpy(&w, sym->const_bytes + off, 4);
+            nir_store_scratch(&f->b, nir_imm_int(&f->b, (int)w),
+                              nir_imm_int(&f->b, (int)(sym->off + off)), .align_mul = 4);
+            off += 4;
+         }
+         while (off < sym->const_size) {
+            nir_store_scratch(&f->b, nir_imm_intN_t(&f->b, (int)sym->const_bytes[off], 8),
+                              nir_imm_int(&f->b, (int)(sym->off + off)), .align_mul = 1);
+            off++;
+         }
+      }
+   }
+
    /* Pass 1: phis, in block order. A phi is created before the instructions that read it, because LLVM IR lets a
     * block use a phi defined in a later block (the phi's value is the loop-carried one). */
    for (unsigned bi = 0; bi < num_blocks; bi++) {
@@ -6230,9 +7267,9 @@ build_function(air_fn *f)
             free(copy);
             goto fail_out;
          }
-         if (f->num_phis >= MAX_PHIS) {
+         if (f->num_phis >= AIR_MAX_PHIS) {
             free(copy);
-            fail(p, "more than %d phis", MAX_PHIS);
+            fail(p, "more than %d phis", AIR_MAX_PHIS);
             goto fail_out;
          }
          air_phi_rec *rec = &f->phis[f->num_phis];
@@ -6482,6 +7519,7 @@ air_nir_compile_text(const char *ll, const air_nir_opts *opts, air_nir_shader **
    air_parser p = {0};
    p.err = err;
    p.err_len = err_len;
+   p.allow_textures = (opts->flags & AIR_NIR_OPT_ALLOW_TEXTURES) != 0u;
    split_lines(&p, ll);
 
    if (!read_kernel_metadata(&p))
@@ -6512,14 +7550,23 @@ air_nir_compile_text(const char *ll, const air_nir_opts *opts, air_nir_shader **
     * air_nir_abi.h and docs/STAGE3-AIR-NIR-PHASE4B.md). */
    {
       unsigned nb = 0, ns = 0;
+      bool need_nwg = false, need_tex = false;
       for (unsigned i = 0; i < sh->num_arg_meta; i++) {
          if (sh->arg_meta[i].kind == AIR_ARG_BUFFER)
             nb++;
          else if (sh->arg_meta[i].kind == AIR_ARG_SCALAR)
             ns++;
+         else if (sh->arg_meta[i].kind == AIR_ARG_NUM_TGS_IN_GRID ||
+                  sh->arg_meta[i].kind == AIR_ARG_THREADS_PER_GRID)
+            need_nwg = true;
+         else if (sh->arg_meta[i].kind == AIR_ARG_TEXTURE_2D ||
+                  sh->arg_meta[i].kind == AIR_ARG_SAMPLER)
+            need_tex = true;
       }
+      const unsigned extra_ud = (need_tex ? 2u : 0u) + (need_nwg ? 3u : 0u);
       const bool direct = nb <= AIR_NIR_MAX_BUFFERS && ns <= AIR_NIR_MAX_SCALARS &&
-                          nb * 2 + ns <= AIR_NIR_MAX_USER_DATA;
+                          nb * 2 + ns <= AIR_NIR_MAX_USER_DATA &&
+                          nb * 2 + ns + extra_ud <= AIR_NIR_MAX_USER_DATA;
       sh->uses_arg_buffer = !direct;
       if (!direct) {
          if (nb > AIR_NIR_MAX_ARG_BUFFERS) {
@@ -6612,6 +7659,19 @@ air_nir_compile_text(const char *ll, const air_nir_opts *opts, air_nir_shader **
          }
          break;
       case AIR_ARG_THREADS_PER_TG: sh->has_tg_size = true; break;
+      case AIR_ARG_SG_IDX_IN_TG: sh->has_tg_size = true; break;
+      case AIR_ARG_NUM_TGS_IN_GRID:
+      case AIR_ARG_THREADS_PER_GRID:
+         sh->has_num_workgroups = true;
+         break;
+      case AIR_ARG_TEXTURE_2D:
+         sh->has_textures = true;
+         sh->num_textures++;
+         break;
+      case AIR_ARG_SAMPLER:
+         sh->has_textures = true;
+         sh->num_samplers++;
+         break;
       case AIR_ARG_TG_POS: {
          /* uint/uint2/uint3 selects which workgroup-id SGPRs (TGID X/Y/Z) the shader reads. */
          unsigned comps = air_nir_arg_type_components(m);
@@ -6661,6 +7721,10 @@ air_nir_compile_text(const char *ll, const air_nir_opts *opts, air_nir_shader **
     * the physical offsets on every compile. */
    if (sh->uses_arg_buffer)
       ac_add_arg(&sh->args, AC_ARG_SGPR, 2, AC_ARG_VALUE, &sh->arg_buf_arg);
+   if (sh->has_textures)
+      ac_add_arg(&sh->args, AC_ARG_SGPR, 2, AC_ARG_VALUE, &sh->desc_table_arg);
+   if (sh->has_num_workgroups)
+      ac_add_arg(&sh->args, AC_ARG_SGPR, 3, AC_ARG_VALUE, &sh->args.num_work_groups);
    /* RADV order (radv_shader_args.c:669/674): workgroup ids (TGID_X) first, then TG_SIZE, directly after the
     * user-data SGPRs. */
    if (sh->has_wg_id[0])
@@ -6673,26 +7737,19 @@ air_nir_compile_text(const char *ll, const air_nir_opts *opts, air_nir_shader **
       ac_add_arg(&sh->args, AC_ARG_SGPR, 1, AC_ARG_VALUE, &sh->args.tg_size);
    ac_add_arg(&sh->args, AC_ARG_VGPR, 1, AC_ARG_VALUE, &sh->args.local_invocation_ids_packed);
 
-   /* USER_DATA words only. The workgroup id and the group size are NOT user data: on gfx10+ the CP appends the
-    * system SGPRs (TGID, TG_SIZE) directly after the user-data words, and RSRC2's USER_SGPR field tells it how
-    * many words to load from the dispatch packet. Counting a sysval here would make the field larger than the
-    * packet, so the CP would load the following words as user data and the hardware's own TGID would land at the
-    * wrong index.
-    *
-    * RADV draws the same line: radv_shader_args.c:669/674 register workgroup_ids and tg_size with
-    * RADV_ADD_ARG / RADV_ADD_ARRAY_ARG (plain ac_add_arg, which does NOT touch num_user_sgprs), while the push
-    * constants and the grid size go through RADV_ADD_UD_ARG. The checked-in extractions confirm it: vecadd's
-    * USER_SGPR is 7 (three 2-word BDAs plus count) with TGID_X_EN set, i.e. the workgroup id arrives from the
-    * system SGPR, not from USER_DATA. Phase 1 counted them and reported 7 only because vecadd's thread_position_in_grid
-    * was never registered at all -- two bugs that happened to cancel in that one number. */
    if (sh->uses_arg_buffer) {
       /* USER_DATA[0:1] is the 64-bit argument-table GPUVA (registered above, before the system values). */
       sh->num_user_sgprs = 2;
+      if (sh->has_textures)
+         sh->num_user_sgprs += 2;
+      if (sh->has_num_workgroups)
+         sh->num_user_sgprs += 3;
    } else {
-      sh->num_user_sgprs = sh->num_buffers * 2 + sh->num_scalars;
+      sh->num_user_sgprs = sh->num_buffers * 2 + sh->num_scalars +
+                           (sh->has_textures ? 2 : 0) + (sh->has_num_workgroups ? 3 : 0);
       if (sh->num_user_sgprs > AIR_NIR_MAX_USER_DATA) {
-         air_nir_err(err, err_len, "air_nir_compile_text: %u buffer words plus %u scalars exceed the %u USER_DATA "
-                     "words the dispatch packet supplies", sh->num_buffers * 2, sh->num_scalars,
+         air_nir_err(err, err_len, "air_nir_compile_text: %u user-data words exceed the %u USER_DATA "
+                     "words the dispatch packet supplies", sh->num_user_sgprs,
                      (unsigned)AIR_NIR_MAX_USER_DATA);
          free(sh);
          return AIR_NIR_ERR_UNSUPPORTED;
