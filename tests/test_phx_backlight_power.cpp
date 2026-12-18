@@ -16,6 +16,7 @@
 #include "../src/phxaccel/accel/phx_backlight_power.h"
 
 #include <cassert>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -251,6 +252,8 @@ static void testDiagnosticFormatter() {
     check(std::strstr(buf, "restores=") != nullptr, "diag: restore field");
     check(std::strstr(buf, "supzero=1") != nullptr, "diag: suppressed-zero field");
     check(std::strstr(buf, "range=1-1024") != nullptr, "diag: range field");
+    check(std::strstr(buf, "curve=1") != nullptr, "diag: curve field");
+    check(std::strstr(buf, "floor=655") != nullptr, "diag: floor field");
 
     // Truncation is always NUL-terminated and never overruns the buffer.
     char small[12];
@@ -260,6 +263,91 @@ static void testDiagnosticFormatter() {
     check(small[sizeof small - 1] == '\0', "diag: truncated output is terminated");
     check(phx::backlight::formatDiag(d, nullptr, 10) == 0, "diag: null buffer");
     check(phx::backlight::formatDiag(d, small, 0) == 0, "diag: zero capacity");
+}
+
+// ---- perceptual Gamma-2.2 curve & inverse adoption -------------------------
+
+static void testGamma22CurveAndInverse() {
+    using phx::backlight::CurveMode;
+    using phx::backlight::dutyFracToLevel;
+    using phx::backlight::kDefaultMaxLevel;
+    using phx::backlight::kDefaultMinDutyFrac;
+    using phx::backlight::kDutyFracFull;
+    using phx::backlight::kMaxAllowedDutyFrac;
+    using phx::backlight::kMinAllowedDutyFrac;
+    using phx::backlight::levelToDutyFrac;
+    using phx::backlight::sanitizeMinDutyFrac;
+
+    // 0 -> 0 strictly preserved (panel blank / sleep) for both curves.
+    check(levelToDutyFrac(0, kDefaultMaxLevel, CurveMode::kGamma22) == 0u,
+          "gamma22: level 0 maps strictly to 0 duty (sleep/blank preserved)");
+    check(levelToDutyFrac(0, kDefaultMaxLevel, CurveMode::kLinear) == 0u,
+          "linear: level 0 maps strictly to 0 duty (sleep/blank preserved)");
+    check(dutyFracToLevel(0, kDefaultMaxLevel, CurveMode::kGamma22) == 0u,
+          "gamma22: 0 duty inverse-maps strictly to level 0");
+    check(dutyFracToLevel(0, kDefaultMaxLevel, CurveMode::kLinear) == 0u,
+          "linear: 0 duty inverse-maps strictly to level 0");
+
+    // Full scale endpoint exact.
+    check(levelToDutyFrac(kDefaultMaxLevel, kDefaultMaxLevel, CurveMode::kGamma22) == kDutyFracFull,
+          "gamma22: max level maps strictly to 0x10000");
+    check(levelToDutyFrac(kDefaultMaxLevel + 500u, kDefaultMaxLevel, CurveMode::kGamma22) == kDutyFracFull,
+          "gamma22: above-max clamps to 0x10000");
+    check(levelToDutyFrac(kDefaultMaxLevel, kDefaultMaxLevel, CurveMode::kLinear) == kDutyFracFull,
+          "linear: max level maps strictly to 0x10000");
+    check(dutyFracToLevel(kDutyFracFull, kDefaultMaxLevel, CurveMode::kGamma22) == kDefaultMaxLevel,
+          "gamma22: 0x10000 duty inverse-maps to max level");
+
+    // Floor clamping safety bounds [0.5%, 5.0%].
+    check(sanitizeMinDutyFrac(0u) == kMinAllowedDutyFrac, "floor: 0 clamps up to 0.5%");
+    check(sanitizeMinDutyFrac(10000u) == kMaxAllowedDutyFrac, "floor: excessive floor clamps down to 5.0%");
+    check(sanitizeMinDutyFrac(kDefaultMinDutyFrac) == kDefaultMinDutyFrac, "floor: default 1.0% preserved");
+
+    // Level 1 honors anti-flicker minimum floor and stays strictly above 0.
+    const uint32_t f1 = levelToDutyFrac(1, kDefaultMaxLevel, CurveMode::kGamma22, kDefaultMinDutyFrac);
+    check(f1 >= kDefaultMinDutyFrac, "gamma22: level 1 >= anti-flicker floor (655 = 1.0%)");
+    check(f1 < 0x1000u, "gamma22: level 1 stays gentle in dark room (<6.25% duty)");
+
+    // Midpoint (50% slider = 512) matches ~22.5% optical duty (vs 50% linear).
+    const uint32_t fMid = levelToDutyFrac(512, kDefaultMaxLevel, CurveMode::kGamma22, kDefaultMinDutyFrac);
+    check(fMid >= 14500u && fMid <= 15000u, "gamma22: 50% slider maps to ~22.5% duty (~14776/65536)");
+    check(levelToDutyFrac(512, kDefaultMaxLevel, CurveMode::kLinear) == 32768u,
+          "linear: 50% slider maps to exact 50% duty (32768/65536)");
+
+    // Exhaustive monotonicity, accuracy vs true u^2.2, and round-trip inverse across all 0..1024.
+    uint32_t prevGamma = 0u;
+    uint32_t prevLinear = 0u;
+    double maxAbsErr = 0.0;
+    for (uint32_t lvl = 1; lvl <= kDefaultMaxLevel; ++lvl) {
+        const uint32_t fg = levelToDutyFrac(lvl, kDefaultMaxLevel, CurveMode::kGamma22, kDefaultMinDutyFrac);
+        const uint32_t fl = levelToDutyFrac(lvl, kDefaultMaxLevel, CurveMode::kLinear, kDefaultMinDutyFrac);
+        check(fg >= prevGamma, "gamma22: monotonically non-decreasing");
+        check(fl >= prevLinear, "linear: monotonically non-decreasing");
+        check(fg >= kDefaultMinDutyFrac && fg <= kDutyFracFull, "gamma22: bounded in [floor, full]");
+        check(fl >= kDefaultMinDutyFrac && fl <= kDutyFracFull, "linear: bounded in [floor, full]");
+        prevGamma = fg;
+        prevLinear = fl;
+
+        const double u = static_cast<double>(lvl) / static_cast<double>(kDefaultMaxLevel);
+        const double fmin = static_cast<double>(kDefaultMinDutyFrac) / static_cast<double>(kDutyFracFull);
+        const double expected = fmin + (1.0 - fmin) * std::pow(u, 2.2);
+        const double actual = static_cast<double>(fg) / static_cast<double>(kDutyFracFull);
+        const double err = std::fabs(actual - expected);
+        if (err > maxAbsErr) maxAbsErr = err;
+
+        // Round-trip inverse check for levels above the flat bottom quantisation region.
+        const uint32_t inv = dutyFracToLevel(fg, kDefaultMaxLevel, CurveMode::kGamma22, kDefaultMinDutyFrac);
+        check(inv >= 1u && inv <= kDefaultMaxLevel, "gamma22: inverse stays in [1, max]");
+        if (lvl >= 32u) {
+            const uint32_t diff = inv >= lvl ? (inv - lvl) : (lvl - inv);
+            check(diff <= 1u, "gamma22: inverse round-trips within +/-1 LSB for lvl >= 32");
+        }
+    }
+    check(maxAbsErr < 0.0005, "gamma22: max absolute error vs true u^2.2 is < 0.05%");
+
+    // Inverse adoption sanity: 22.55% duty (14776) adopts back to 512 (50% slider).
+    const uint32_t adoptedMid = dutyFracToLevel(fMid, kDefaultMaxLevel, CurveMode::kGamma22, kDefaultMinDutyFrac);
+    check(adoptedMid == 512u, "gamma22: inverse adoption of midpoint duty returns exact 512");
 }
 
 // ---- phxfb.cpp wiring assertions ------------------------------------------
@@ -392,6 +480,16 @@ static void testWiringSource() {
     // Comments may name it (they document the rule); the compiled code must not.
     check(src.find("EAGAIN") == std::string::npos, "wire: no sysctl code returns/uses EAGAIN");
     check(src.find("return EBUSY") != std::string::npos, "wire: the 10-bit gate still refuses with EBUSY");
+
+    // Perceptual Gamma-2.2 curve wiring in phxfb.cpp: sysctl opt-out, boot-arg rollback,
+    // forward write and inverse read adoption.
+    check(src.find("phxfb_bl_gamma") != std::string::npos, "wire: debug.phxfb_bl_gamma sysctl present");
+    check(src.find("&sysctl__debug_phxfb_bl_gamma") != std::string::npos, "wire: phxfb_bl_gamma registered in kFbOids");
+    check(src.find("\"-phxbllinear\"") != std::string::npos, "wire: -phxbllinear boot-arg rollback present");
+    const std::string blRead = bodyOf(src, "bool backlightRead(uint32_t *level)");
+    check(blRead.find("dutyFracToLevel(") != std::string::npos, "wire: backlightRead uses dutyFracToLevel()");
+    const std::string blWrite = bodyOf(src, "bool backlightWrite(uint32_t level)");
+    check(blWrite.find("levelToDutyFrac(") != std::string::npos, "wire: backlightWrite uses levelToDutyFrac()");
 }
 
 int main() {
@@ -404,6 +502,7 @@ int main() {
     testModeSetAndRebindRestore();
     testPowerIdempotenceAndCounters();
     testDiagnosticFormatter();
+    testGamma22CurveAndInverse();
     testWiringSource();
     std::printf("test_phx_backlight_power: %u checks passed\n", gChecks);
     return 0;

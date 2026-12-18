@@ -267,6 +267,7 @@ OSDefineMetaClassAndStructors(NMXTelemetrySubmitter, IOAccelSubmitter2)
 
 class NVAccel;
 static bool nmxQueryTelemetry(NVAccel *accel, PhxGpuTelemetrySnapshot *out);
+static bool nmxQuerySmuTelemetry(NVAccel *accel, PhxGpuSmuTelemetry *out);
 
 class NVStatistics : public IOAccelStatistics2 {
     OSDeclareDefaultStructors(NVStatistics)
@@ -306,6 +307,19 @@ public:
         setU64("gartUsedBytes", snap.gttUsedBytes);
         setU64("gartFreeBytes", gartFree);
         setU64("gartSizeBytes", snap.gttTotalBytes);
+        PhxGpuSmuTelemetry smu;
+        if (nmxQuerySmuTelemetry(fAccel, &smu) && smu.valid == 1u) {
+            const uint32_t effUtil =
+                phx::telemetry::effectiveGpuUtilPct(snap.gpuUtilPct, smu.gfxBusyPct);
+            setU32("Device Utilization %", effUtil);
+            setU32("GPU Activity(%)", effUtil);
+            setU32("GPU Core Clock", smu.gfxclkMhz);
+            setU32("GPU Core Clock(MHz)", smu.gfxclkMhz);
+            setU32("GPU Memory Clock", smu.memclkMhz);
+            setU32("Temperature(C)", smu.gfxTempCentiC / 100u);
+            setU32("Total Power(W)", (smu.socketPowerMw + 500u) / 1000u);
+            setU32("GPU Power(mW)", smu.gpuPowerMw);
+        }
     }
     void writePerformanceStats(OSDictionary *dict, bool reset) APPLE_KEXT_OVERRIDE {
         IOAccelStatistics2::writePerformanceStats(dict, reset);
@@ -648,6 +662,7 @@ public:
 #ifdef NMX_ACCEL
     IOService *fNative = nullptr;
     const OSSymbol *fSymTelemetry = nullptr;
+    const OSSymbol *fSymSmuTelemetry = nullptr;
     IOLock *fTelLock = nullptr;
     struct thread_call *fTelCall = nullptr;
     volatile bool fTelStop = false;
@@ -675,6 +690,19 @@ public:
         bzero(out, sizeof(*out));
         IOReturn r = fNative->callPlatformFunction(fSymTelemetry, false, out, nullptr, nullptr, nullptr);
         return r == kIOReturnSuccess && out->version == PHX_TELEMETRY_ABI_VERSION;
+    }
+    bool queryPhxSmuTelemetry(PhxGpuSmuTelemetry *out) {
+        if (!out || !ensureNativeService()) return false;
+        if (!fSymSmuTelemetry) {
+            const OSSymbol *sym = OSSymbol::withCStringNoCopy(PHX_TELEMETRY_SMU_FN);
+            if (!sym) return false;
+            if (!OSCompareAndSwapPtr(nullptr, (void *)sym, (void *volatile *)&fSymSmuTelemetry))
+                sym->release();
+        }
+        if (!fSymSmuTelemetry) return false;
+        bzero(out, sizeof(*out));
+        IOReturn r = fNative->callPlatformFunction(fSymSmuTelemetry, false, out, nullptr, nullptr, nullptr);
+        return r == kIOReturnSuccess && out->version == PHX_TELEMETRY_SMU_ABI_VERSION;
     }
     void syncTelemetrySubmitters() {
         if (fTelStop || !fTelLock) return;
@@ -784,6 +812,10 @@ public:
         if (fSymTelemetry) {
             fSymTelemetry->release();
             fSymTelemetry = nullptr;
+        }
+        if (fSymSmuTelemetry) {
+            fSymSmuTelemetry->release();
+            fSymSmuTelemetry = nullptr;
         }
     }
     IOReturn newNativeProxy(task_t owningTask, void *securityID, UInt32 type, IOUserClient **handler) {
@@ -1026,6 +1058,9 @@ NVAccel *NVAccel::gAccel = nullptr;
 #ifdef NMX_ACCEL
 static bool nmxQueryTelemetry(NVAccel *accel, PhxGpuTelemetrySnapshot *out) {
     return accel && accel->queryPhxTelemetry(out);
+}
+static bool nmxQuerySmuTelemetry(NVAccel *accel, PhxGpuSmuTelemetry *out) {
+    return accel && accel->queryPhxSmuTelemetry(out);
 }
 #endif
 

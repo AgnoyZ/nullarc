@@ -68,7 +68,8 @@ uint32_t ADDPR(debugPrintDelay) = 0;
 static int gPhxSmcEnabled = 0;
 static int gPhxSmcTempMc = 0;
 static int gPhxSmcPkgMw = 0;
-static int gPhxSmcGpuTempMc = -1;  // no GPU sensor in stage 1; -1 means "not available"
+static int gPhxSmcGpuTempMc = -1;  // GPU die temperature from PhxBringup 1 Hz mirror (-1: unavailable)
+static int gPhxSmcGpuMw = -1;      // GPU rail power from PhxBringup 1 Hz mirror (-1: unavailable)
 static int gPhxSmcRootBound = 0;   // 1 once pci1022,14e8@0 has been bound (lazy, from sample())
 static uint32_t gPhxSmcSmnRaw = 0; // last raw word read from SMN 0x00059800 (0 = not sampled yet)
 static uint64_t gPhxSmcSamples = 0;
@@ -81,7 +82,9 @@ SYSCTL_INT(_debug, OID_AUTO, phx_smc_temp_mc, CTLFLAG_RD | CTLFLAG_LOCKED, &gPhx
 SYSCTL_INT(_debug, OID_AUTO, phx_smc_pkg_mw, CTLFLAG_RD | CTLFLAG_LOCKED, &gPhxSmcPkgMw, 0,
            "last decoded RAPL package power in milliwatts");
 SYSCTL_INT(_debug, OID_AUTO, phx_smc_gpu_temp_mc, CTLFLAG_RD | CTLFLAG_LOCKED, &gPhxSmcGpuTempMc, 0,
-           "GPU die temperature in millidegrees Celsius (-1: no GPU sensor in stage 1)");
+           "GPU die temperature in millidegrees Celsius from PhxBringup mirror (-1: unavailable)");
+SYSCTL_INT(_debug, OID_AUTO, phx_smc_gpu_mw, CTLFLAG_RD | CTLFLAG_LOCKED, &gPhxSmcGpuMw, 0,
+           "GPU rail power in milliwatts from PhxBringup mirror (-1: unavailable)");
 SYSCTL_INT(_debug, OID_AUTO, phx_smc_root_bound, CTLFLAG_RD | CTLFLAG_LOCKED, &gPhxSmcRootBound, 0,
            "1 once the pci1022,14e8@0 root complex is bound for SMN reads");
 SYSCTL_UINT(_debug, OID_AUTO, phx_smc_smn_raw, CTLFLAG_RD | CTLFLAG_LOCKED, &gPhxSmcSmnRaw, 0,
@@ -105,8 +108,9 @@ constexpr uint32_t kRootBridgeDevice = 0x14e8;  // Family 19h root complex, pci1
 struct sysctl_oid *const kOids[] = {
     &sysctl__debug_phx_smc_enabled, &sysctl__debug_phx_smc_temp_mc,
     &sysctl__debug_phx_smc_pkg_mw,  &sysctl__debug_phx_smc_gpu_temp_mc,
-    &sysctl__debug_phx_smc_root_bound, &sysctl__debug_phx_smc_smn_raw,
-    &sysctl__debug_phx_smc_samples, &sysctl__debug_phx_smc_errors,
+    &sysctl__debug_phx_smc_gpu_mw,  &sysctl__debug_phx_smc_root_bound,
+    &sysctl__debug_phx_smc_smn_raw, &sysctl__debug_phx_smc_samples,
+    &sysctl__debug_phx_smc_errors,
 };
 
 inline void cpuidLeaf(uint32_t leaf, uint32_t out[4]) {
@@ -138,6 +142,22 @@ uint32_t pciProperty32(IORegistryEntry *dev, const char *name) {
     if (!data || data->getLength() < sizeof(uint32_t))
         return 0xFFFFFFFFu;
     return *static_cast<const uint32_t *>(data->getBytesNoCopy());
+}
+
+// Read a 32-bit OSNumber property via copyProperty() so concurrent setProperty() in PhxBringup
+// cannot race or drop the object while we inspect it.
+bool copyNumberPropU32(IORegistryEntry *entry, const char *name, uint32_t &out) {
+    if (!entry || !name)
+        return false;
+    OSObject *obj = entry->copyProperty(name);
+    if (!obj)
+        return false;
+    OSNumber *num = OSDynamicCast(OSNumber, obj);
+    const bool ok = num != nullptr;
+    if (ok)
+        out = num->unsigned32BitValue();
+    obj->release();
+    return ok;
 }
 
 }  // namespace
@@ -172,6 +192,39 @@ private:
     SMCPhxSensor *owner_;
 };
 
+class GpuTempValue : public VirtualSMCValue {
+public:
+    explicit GpuTempValue(SMCPhxSensor *owner) : owner_(owner) {}
+
+protected:
+    SMC_RESULT readAccess() override;
+
+private:
+    SMCPhxSensor *owner_;
+};
+
+class GpuPowerSp96Value : public VirtualSMCValue {
+public:
+    explicit GpuPowerSp96Value(SMCPhxSensor *owner) : owner_(owner) {}
+
+protected:
+    SMC_RESULT readAccess() override;
+
+private:
+    SMCPhxSensor *owner_;
+};
+
+class GpuPowerFltValue : public VirtualSMCValue {
+public:
+    explicit GpuPowerFltValue(SMCPhxSensor *owner) : owner_(owner) {}
+
+protected:
+    SMC_RESULT readAccess() override;
+
+private:
+    SMCPhxSensor *owner_;
+};
+
 class SMCPhxSensor : public IOService {
     OSDeclareDefaultStructors(SMCPhxSensor)
 
@@ -184,6 +237,11 @@ public:
     uint32_t pkgMilliW {0};
     // 0 until the first valid k10temp decode; the temperature keys answer SmcNotFound while 0.
     int32_t tempValid_ {0};
+    // GPU telemetry mirrored read-only at 1 Hz from PhxBringup (no SMU mailbox / no WRMSR).
+    int32_t gpuTempMilliC {0};
+    uint32_t gpuMilliW {0};
+    int32_t gpuTempValid_ {0};
+    int32_t gpuPowerValid_ {0};
 
 private:
     static bool vsmcNotificationHandler(void *target, void *refCon, IOService *vsmc,
@@ -192,7 +250,9 @@ private:
     static void timerFired(OSObject *owner, IOTimerEventSource *sender);
 
     void sample();
+    void sampleGpuMirror(uint64_t &samples, uint64_t &errors);
     bool findRootBridge();
+    bool findPhxBringup();
     bool smnRead32(uint32_t address, uint32_t &value);
     void addKeys();
 
@@ -209,6 +269,7 @@ private:
     IOTimerEventSource *timer_ {nullptr};
     thread_call_t sysctlCall_ {nullptr};
     IOPCIDevice *root_ {nullptr};
+    IOService *phxBringup_ {nullptr};
     IOLock *smnLock_ {nullptr};
     bool sysctlsUp_ {false};
     bool haveTempKeys_ {false};
@@ -217,6 +278,7 @@ private:
     uint64_t prevNs_ {0};
     uint32_t prevEnergy_ {0};
     uint8_t energyExp_ {0};
+    phxsmc::GpuMirrorFreshness gpuFreshness_ {};
 };
 
 OSDefineMetaClassAndStructors(SMCPhxSensor, IOService)
@@ -232,6 +294,27 @@ SMC_RESULT CpuTempValue::readAccess() {
 
 SMC_RESULT CpuPowerValue::readAccess() {
     phxsmc::encodeSp96(__atomic_load_n(&owner_->pkgMilliW, __ATOMIC_RELAXED), data);
+    return SmcSuccess;
+}
+
+SMC_RESULT GpuTempValue::readAccess() {
+    if (!__atomic_load_n(&owner_->gpuTempValid_, __ATOMIC_ACQUIRE))
+        return SmcNotFound;
+    phxsmc::encodeSp78(__atomic_load_n(&owner_->gpuTempMilliC, __ATOMIC_RELAXED), data);
+    return SmcSuccess;
+}
+
+SMC_RESULT GpuPowerSp96Value::readAccess() {
+    if (!__atomic_load_n(&owner_->gpuPowerValid_, __ATOMIC_ACQUIRE))
+        return SmcNotFound;
+    phxsmc::encodeSp96(__atomic_load_n(&owner_->gpuMilliW, __ATOMIC_RELAXED), data);
+    return SmcSuccess;
+}
+
+SMC_RESULT GpuPowerFltValue::readAccess() {
+    if (!__atomic_load_n(&owner_->gpuPowerValid_, __ATOMIC_ACQUIRE))
+        return SmcNotFound;
+    phxsmc::encodeGpuPowerFlt(__atomic_load_n(&owner_->gpuMilliW, __ATOMIC_RELAXED), data);
     return SmcSuccess;
 }
 
@@ -272,6 +355,31 @@ bool SMCPhxSensor::findRootBridge() {
     return true;
 }
 
+// Lazy, non-blocking lookup of PhxBringup with zero OSBundleLibraries dependency. If PhxBringup is
+// unloaded or booted with -phxoff, CPU sensors continue functioning and GPU keys return SmcNotFound.
+bool SMCPhxSensor::findPhxBringup() {
+    if (phxBringup_) {
+        if (!phxBringup_->isInactive())
+            return true;
+        phxBringup_->release();
+        phxBringup_ = nullptr;
+        gpuFreshness_.reset();
+    }
+    OSDictionary *matching = IOService::serviceMatching("PhxBringup");
+    if (!matching)
+        return false;
+    IOService *svc = IOService::copyMatchingService(matching);
+    matching->release();
+    if (!svc)
+        return false;
+    if (svc->isInactive()) {
+        svc->release();
+        return false;
+    }
+    phxBringup_ = svc;
+    return true;
+}
+
 // One SMN read = latch the address at 0x60, read the data at 0x64, under one lock. There is no SMN
 // write path in this kext: `address` is always phxsmc::kK10TempSmnOffset and 0x64 is never written.
 //
@@ -292,6 +400,63 @@ bool SMCPhxSensor::smnRead32(uint32_t address, uint32_t &value) {
 }
 
 // ---- sampling -----------------------------------------------------------------------------------
+
+void SMCPhxSensor::sampleGpuMirror(uint64_t &samples, uint64_t &errors) {
+    if (!findPhxBringup()) {
+        __atomic_store_n(&gpuTempValid_, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&gpuPowerValid_, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&gPhxSmcGpuTempMc, -1, __ATOMIC_RELAXED);
+        __atomic_store_n(&gPhxSmcGpuMw, -1, __ATOMIC_RELAXED);
+        return;
+    }
+
+    uint32_t updates = 0;
+    if (!copyNumberPropU32(phxBringup_, "phx-pm-updates", updates) ||
+        !gpuFreshness_.observe(updates)) {
+        __atomic_store_n(&gpuTempValid_, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&gpuPowerValid_, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&gPhxSmcGpuTempMc, -1, __ATOMIC_RELAXED);
+        __atomic_store_n(&gPhxSmcGpuMw, -1, __ATOMIC_RELAXED);
+        return;
+    }
+
+    uint32_t rawTempMc = 0;
+    if (copyNumberPropU32(phxBringup_, "phx-pm-gfx-temp-mc", rawTempMc)) {
+        const phxsmc::TempSample gpuTemp =
+            phxsmc::decodeGpuTempMilliC(static_cast<int32_t>(rawTempMc));
+        if (gpuTemp.valid) {
+            __atomic_store_n(&gpuTempMilliC, gpuTemp.milliC, __ATOMIC_RELAXED);
+            __atomic_store_n(&gpuTempValid_, 1, __ATOMIC_RELEASE);
+            __atomic_store_n(&gPhxSmcGpuTempMc, gpuTemp.milliC, __ATOMIC_RELAXED);
+            samples++;
+        } else {
+            __atomic_store_n(&gpuTempValid_, 0, __ATOMIC_RELEASE);
+            __atomic_store_n(&gPhxSmcGpuTempMc, -1, __ATOMIC_RELAXED);
+            errors++;
+        }
+    } else {
+        __atomic_store_n(&gpuTempValid_, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&gPhxSmcGpuTempMc, -1, __ATOMIC_RELAXED);
+    }
+
+    uint32_t rawGpuMw = 0;
+    if (copyNumberPropU32(phxBringup_, "phx-pm-gpu-mw", rawGpuMw)) {
+        const phxsmc::PowerSample gpuPower = phxsmc::decodeGpuPowerMilliW(rawGpuMw);
+        if (gpuPower.valid) {
+            __atomic_store_n(&gpuMilliW, gpuPower.milliW, __ATOMIC_RELAXED);
+            __atomic_store_n(&gpuPowerValid_, 1, __ATOMIC_RELEASE);
+            __atomic_store_n(&gPhxSmcGpuMw, static_cast<int>(gpuPower.milliW), __ATOMIC_RELAXED);
+            samples++;
+        } else {
+            __atomic_store_n(&gpuPowerValid_, 0, __ATOMIC_RELEASE);
+            __atomic_store_n(&gPhxSmcGpuMw, -1, __ATOMIC_RELAXED);
+            errors++;
+        }
+    } else {
+        __atomic_store_n(&gpuPowerValid_, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&gPhxSmcGpuMw, -1, __ATOMIC_RELAXED);
+    }
+}
 
 void SMCPhxSensor::sample() {
     uint64_t samples = 0, errors = 0;
@@ -341,6 +506,8 @@ void SMCPhxSensor::sample() {
         }
     }
 
+    sampleGpuMirror(samples, errors);
+
     __atomic_store_n(&gPhxSmcTempMc, tempMilliC, __ATOMIC_RELAXED);
     __atomic_store_n(&gPhxSmcPkgMw, static_cast<int>(pkgMilliW), __ATOMIC_RELAXED);
     __atomic_store_n(&gPhxSmcRootBound, root_ ? 1 : 0, __ATOMIC_RELAXED);
@@ -362,30 +529,57 @@ void SMCPhxSensor::timerFired(OSObject *owner, IOTimerEventSource *sender) {
 
 void SMCPhxSensor::addKeys() {
     // Keys are appended in ascending SMC_KEY order and VirtualSMC's KeyStorage must stay sorted
-    // (addKey() appends, it does not sort): PCPC < PCPT < PSTR < TC0D < TC0E < TC0F < TC0P.
+    // (addKey() appends, it does not sort):
+    //   PCPC < PCPG < PCPT < PG0R < PSTR < TC0D < TC0E < TC0F < TC0P < TG0D < TG0P.
     //
-    // Power: PCPC/PCPT are the standard package-power keys Stats and iStat Menus list, PSTR the
-    // "System Total" one; on this APU all three carry the same RAPL package counter. They are sp96
-    // (scale 64), exactly what VirtualSMC's own SMCProcessor uses for these keys, and AppleSMC
-    // clients decode by the advertised type. Temperature: sp78 (scale 256) die/proximity keys; they
-    // are registered for every admitted Family 19h CPU, and readAccess() reports SmcNotFound until
-    // the lazy SMN sample succeeds.
+    // CPU Power: PCPC/PCPT/PSTR (sp96, scale 64) from RAPL.
+    // GPU Power: PCPG (sp96, scale 64) and PG0R (flt , 4-byte IEEE-754 Watts) from PhxBringup's
+    //   1 Hz read-only IOReg mirror; answer SmcNotFound when PhxBringup is absent or stale.
+    // CPU Temp:  TC0D/TC0E/TC0F/TC0P (sp78, scale 256) from k10temp SMN 0x00059800.
+    // GPU Temp:  TG0D/TG0P (sp78, scale 256) from PhxBringup's 1 Hz read-only IOReg mirror.
     static constexpr SMC_KEY kPCPC = SMC_MAKE_IDENTIFIER('P', 'C', 'P', 'C');
+    static constexpr SMC_KEY kPCPG = SMC_MAKE_IDENTIFIER('P', 'C', 'P', 'G');
     static constexpr SMC_KEY kPCPT = SMC_MAKE_IDENTIFIER('P', 'C', 'P', 'T');
+    static constexpr SMC_KEY kPG0R = SMC_MAKE_IDENTIFIER('P', 'G', '0', 'R');
     static constexpr SMC_KEY kPSTR = SMC_MAKE_IDENTIFIER('P', 'S', 'T', 'R');
     static constexpr SMC_KEY kTC0D = SMC_MAKE_IDENTIFIER('T', 'C', '0', 'D');
     static constexpr SMC_KEY kTC0E = SMC_MAKE_IDENTIFIER('T', 'C', '0', 'E');
     static constexpr SMC_KEY kTC0F = SMC_MAKE_IDENTIFIER('T', 'C', '0', 'F');
     static constexpr SMC_KEY kTC0P = SMC_MAKE_IDENTIFIER('T', 'C', '0', 'P');
+    static constexpr SMC_KEY kTG0D = SMC_MAKE_IDENTIFIER('T', 'G', '0', 'D');
+    static constexpr SMC_KEY kTG0P = SMC_MAKE_IDENTIFIER('T', 'G', '0', 'P');
+
+    // VirtualSMC's KeyStorage sorts by OSSwapInt32(key) (i.e. ASCII lexicographical order
+    // because SMC_MAKE_IDENTIFIER packs A..D as D<<24|C<<16|B<<8|A on x86_64).
+    constexpr auto smcOrder = [](SMC_KEY k) constexpr -> uint32_t {
+        return ((k & 0x000000FFu) << 24) | ((k & 0x0000FF00u) << 8) |
+               ((k & 0x00FF0000u) >> 8) | ((k & 0xFF000000u) >> 24);
+    };
+    static_assert(smcOrder(kPCPC) < smcOrder(kPCPG) && smcOrder(kPCPG) < smcOrder(kPCPT) &&
+                      smcOrder(kPCPT) < smcOrder(kPG0R) && smcOrder(kPG0R) < smcOrder(kPSTR) &&
+                      smcOrder(kPSTR) < smcOrder(kTC0D) && smcOrder(kTC0D) < smcOrder(kTC0E) &&
+                      smcOrder(kTC0E) < smcOrder(kTC0F) && smcOrder(kTC0F) < smcOrder(kTC0P) &&
+                      smcOrder(kTC0P) < smcOrder(kTG0D) && smcOrder(kTG0D) < smcOrder(kTG0P),
+                  "VirtualSMC KeyStorage requires strictly ascending SMC_KEY order (OSSwapInt32)");
 
     bool ok = true;
     if (havePowerKeys_) {
         ok &= VirtualSMCAPI::addKey(
             kPCPC, vsmcPlugin_.data,
             VirtualSMCAPI::valueWithSp(0, SmcKeyTypeSp96, new CpuPowerValue(this)));
+    }
+    ok &= VirtualSMCAPI::addKey(
+        kPCPG, vsmcPlugin_.data,
+        VirtualSMCAPI::valueWithSp(0, SmcKeyTypeSp96, new GpuPowerSp96Value(this)));
+    if (havePowerKeys_) {
         ok &= VirtualSMCAPI::addKey(
             kPCPT, vsmcPlugin_.data,
             VirtualSMCAPI::valueWithSp(0, SmcKeyTypeSp96, new CpuPowerValue(this)));
+    }
+    ok &= VirtualSMCAPI::addKey(
+        kPG0R, vsmcPlugin_.data,
+        VirtualSMCAPI::valueWithFp(0, SmcKeyTypeFloat, new GpuPowerFltValue(this)));
+    if (havePowerKeys_) {
         ok &= VirtualSMCAPI::addKey(
             kPSTR, vsmcPlugin_.data,
             VirtualSMCAPI::valueWithSp(0, SmcKeyTypeSp96, new CpuPowerValue(this)));
@@ -404,6 +598,12 @@ void SMCPhxSensor::addKeys() {
             kTC0P, vsmcPlugin_.data,
             VirtualSMCAPI::valueWithSp(0, SmcKeyTypeSp78, new CpuTempValue(this)));
     }
+    ok &= VirtualSMCAPI::addKey(
+        kTG0D, vsmcPlugin_.data,
+        VirtualSMCAPI::valueWithSp(0, SmcKeyTypeSp78, new GpuTempValue(this)));
+    ok &= VirtualSMCAPI::addKey(
+        kTG0P, vsmcPlugin_.data,
+        VirtualSMCAPI::valueWithSp(0, SmcKeyTypeSp78, new GpuTempValue(this)));
     if (!ok)
         IOLog("SMCPhxSensor: one or more SMC keys were refused by VirtualSMC\n");
 }
@@ -499,6 +699,9 @@ bool SMCPhxSensor::start(IOService *provider) {
         }
     }
 
+    uint64_t initGpuSamples = 0, initGpuErrors = 0;
+    sampleGpuMirror(initGpuSamples, initGpuErrors);
+
     __atomic_store_n(&gPhxSmcTempMc, tempMilliC, __ATOMIC_RELAXED);
     __atomic_store_n(&gPhxSmcPkgMw, static_cast<int>(pkgMilliW), __ATOMIC_RELAXED);
 
@@ -589,6 +792,10 @@ void SMCPhxSensor::stop(IOService *provider) {
     if (root_) {
         root_->release();
         root_ = nullptr;
+    }
+    if (phxBringup_) {
+        phxBringup_->release();
+        phxBringup_ = nullptr;
     }
     if (smnLock_) {
         IOLockFree(smnLock_);
