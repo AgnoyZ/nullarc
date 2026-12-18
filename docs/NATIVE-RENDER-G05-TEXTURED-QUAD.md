@@ -14,7 +14,7 @@ is ready for a separate owner-approved hardware acceptance wave.
 | `src/nmplugin/nvmtl_native_render_g05.h` | Pure-C11 G0.5 multi-layer textured quad compositor API, GFX11 attribute ring & scissor register map | `nvmtl_pm4_gfx11_render.h`, `nvmtl_pm4_gfx11_tex.h` |
 | `src/nmplugin/nvmtl_native_render_g05.c` | Multi-layer PM4 encoder, ACO-compiled Wave32 textured-quad NGG-VS & PS ISA blobs, GFX11 attribute-ring `V#` builder, strict fail-closed CP validator, deterministic software reference compositor | `<math.h>`, `<string.h>` only (zero IOKit/ObjC/Vulkan/Mesa) |
 | `tools/native_render_g05_probe.c` | Standalone offscreen compositor probe (`--dry-run` default: 0 IOKit calls; gated `--live --i-understand-live-gpu` `IP_GFX` 4-case suite with pre/post WindowServer PID + 5 fault sysctl guards and full pixel + padding readback) | `nvmtl_native_render_g05.{h,c}`, `nvmtl_pm4_phxn_c.{h,c}`, `IOKit`/`CoreFoundation` (live path only) |
-| `tests/test_native_render_g05.c` | Offline ASan+UBSan unit test suite (203 assertions: Mesa GFX11 register pins, ACO ISA words, `T#`/`S#`/attr-ring `V#` packing, scissor validation, 4-case IB encode/validate, fail-closed rejections, software compositor golden math & row-padding OOB detection) | Pure-C11 offline only |
+| `tests/test_native_render_g05.c` | Offline ASan+UBSan unit test suite (237 assertions: Mesa GFX11 register pins, ACO ISA words, `T#`/`S#`/attr-ring `V#` packing, scissor validation, 4-case IB encode/validate including `va_high_first = 0xFFFF800000000000` -> `SPI_ATTRIBUTE_RING_BASE = 0x80000000`, fail-closed rejections for truncated/zero ring base, software compositor golden math & row-padding OOB detection) | Pure-C11 offline only |
 | `Makefile` | Added `check-native-render-g05-compile`, `native-render-g05-probe-build`, and `test-native-render-g05` targets | Offline C11 compiler |
 
 Unchanged: G0 (`nvmtl_pm4_gfx11_render.{h,c}`), P2 (`nvmtl_pm4_gfx11_tex.{h,c}`), `NVMTLObjects.m`,
@@ -41,12 +41,17 @@ a GPUVM memory ring (**SPI Attribute Ring**):
    - Emit 4 consecutive UCONFIG registers starting at `R_031110_SPI_GS_THROTTLE_CNTL1`:
      - `0x031110` (`SPI_GS_THROTTLE_CNTL1`) = `0x12355123`
      - `0x031114` (`SPI_GS_THROTTLE_CNTL2`) = `0x0001544D`
-     - `0x031118` (`SPI_ATTRIBUTE_RING_BASE`) = `(attr_ring_va & 0xFFFFFFFF) >> 16`
-     - `0x03111C` (`SPI_ATTRIBUTE_RING_SIZE`) = `MEM_SIZE((bytes >> 16) - 1) | BIG_PAGE(0) | L1_POLICY(1)`
-   - **High-window VA invariant:** `SPI_ATTRIBUTE_RING_BASE` encodes VA bits `[31:16]`; hardware prepends
-     `address32_hi` (`0xFFFF8000` in `PhxBringup` high GPUVM window). G0.5 enforces 64 KiB alignment,
-     `hi32 == 0xFFFF8000`, and size in `[64 KiB..16 MiB]` (default `768 KiB` for Phoenix 1 SE per
-     `ac_gpu_info.c:1743`).
+     - `0x031118` (`SPI_ATTRIBUTE_RING_BASE`) = `(uint32_t)(attr_ring_va >> 16)` (VA bits `[47:16]`, i.e., `0x8000xxxx` in `PhxBringup`'s high GPUVM window; matches `ac_cmdbuf_cp.c:306` verbatim)
+     - `0x03111C` (`SPI_ATTRIBUTE_RING_SIZE`) = `MEM_SIZE((bytes >> 16) - 1) | BIG_PAGE(0) | L1_POLICY(1)` (`0x0002000B` for 768 KiB)
+   - **High-window VA invariant (Item 146 fix):** `SPI_ATTRIBUTE_RING_BASE` carries 48-bit GPUVM VA bits
+     `[47:16]` (`(uint32_t)(va >> 16)` -> `0x8000xxxx`), NOT `(va & 0xFFFFFFFF) >> 16`. Masking off bits
+     `[47:32]` previously collapsed `va_high_first = 0xFFFF800000000000` (the first live high-window BO
+     returned by `nvmtl_phxn_c_bo_alloc(..., high=1)`) to `0x00000000`, causing the validator to reject
+     submission at `dw=510` (and would have directed SPI hardware to low-window `0x00000000_00000000`
+     instead of `0x8000_00000000`). Both `--dry-run` (now starting at `0xFFFF800000000000`) and the
+     strict CP validator enforce `SPI_ATTRIBUTE_RING_BASE` non-zero with upper 16 bits `== 0x8000`,
+     64 KiB alignment, `hi32 == 0xFFFF8000`, and size in `[64 KiB..16 MiB]` (default `768 KiB` for
+     Phoenix 1 SE per `ac_gpu_info.c:1740-1747`).
 2. **Attribute-Ring `V#` Descriptor (`ac_descriptors.c:907-927`, `radv_nir_lower_abi.c:113-116`):**
    - `word0`: `va & 0xFFFFFFFF`
    - `word1`: `((va >> 32) & 0xFFFF) | STRIDE(16 * num_params) | SWIZZLE_ENABLE_GFX11(3 /* 16B */)`
@@ -170,7 +175,7 @@ Executed strictly offline with `nice -n 15 make -j2` (0 GPU submissions, 0 IOKit
 ```text
 $ nice -n 15 make -j2 check-native-render-g05-compile native-render-g05-probe-build test-native-render-g05 test-native-render-g0
 check-native-render-g05-compile: OK (3 pure-C11 TUs, -Wall -Wextra -Werror, 0 warnings)
-test_native_render_g05: 203 passed, 0 failed
+test_native_render_g05: 237 passed, 0 failed
 native_render_g05_probe: DRY-RUN (0 IOKit calls, 0 GPU submissions)
   quad_vs: ndw=62 exec=228B rsrc1=0x082C0001 rsrc2=0x00000018 rsrc3=0x003FFFFD rsrc4=0x023F0001 user_sgprs=12
   tex_ps:  ndw=31 exec=104B rsrc1=0x002C0001 rsrc2=0x00000018 rsrc3=0x007F003F rsrc4=0x00030000 user_sgprs=12

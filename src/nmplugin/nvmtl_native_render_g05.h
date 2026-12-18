@@ -71,9 +71,11 @@ extern "C" {
 #define NVMTL_S_03111C_MEM_SIZE(x)                (((uint32_t)(x) & 0xFFu) << 0)
 #define NVMTL_S_03111C_BIG_PAGE(x)                (((uint32_t)(x) & 0x1u)  << 16)
 #define NVMTL_S_03111C_L1_POLICY(x)               (((uint32_t)(x) & 0x3u)  << 17)
+#define NVMTL_S_03111C_L2_POLICY(x)               (((uint32_t)(x) & 0x3u)  << 19)
+#define NVMTL_S_03111C_LLC_NOALLOC(x)             (((uint32_t)(x) & 0x1u)  << 21)
 
-/* GFX11 Attribute Ring geometry constraints (Phoenix 1 SE, ac_gpu_info.c:1742-1750) */
-#define NVMTL_GFX11_ATTR_RING_ALIGN               0x00010000u /* 64 KiB (BASE >> 16) */
+/* GFX11 Attribute Ring geometry constraints (Phoenix 1 SE, ac_gpu_info.c:1742-1750, ac_cmdbuf_cp.c:306) */
+#define NVMTL_GFX11_ATTR_RING_ALIGN               0x00010000u /* 64 KiB (SPI_ATTRIBUTE_RING_BASE = VA[47:16]) */
 #define NVMTL_GFX11_ATTR_RING_MIN_BYTES           0x00010000u /* 64 KiB */
 #define NVMTL_GFX11_ATTR_RING_DEFAULT_BYTES       0x000C0000u /* 768 KiB (Phoenix 1 SE) */
 #define NVMTL_GFX11_ATTR_RING_MAX_BYTES           0x01000000u /* 16 MiB */

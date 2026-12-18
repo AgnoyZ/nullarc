@@ -569,13 +569,16 @@ static uint64_t mono_time_ns(void)
 
 static int run_dry_run_case(const nvmtl_g05_case_spec *spec, int verbose)
 {
+    /* Use va_high_first (0xFFFF800000000000) for case 0 and bumped offsets for later cases,
+     * matching live PhxBringup (`nvmtl_phxn_c_bo_alloc(..., high=1)`) where the first high-window
+     * BO starts at offset 0 of 0xFFFF8000_00000000 -> SPI_ATTRIBUTE_RING_BASE = 0x80000000. */
     const uint64_t syn_vs_va       = 0x0000000100010000ull;
     const uint64_t syn_tex_ps_va   = 0x0000000100010200ull;
     const uint64_t syn_solid_ps_va = 0x0000000100010300ull;
     const uint64_t syn_rt_va       = 0x0000000100100000ull;
     const uint64_t syn_tex_va      = 0x0000000100200000ull;
-    const uint64_t syn_attr_va     = 0xFFFF800000100000ull;
     const uint32_t attr_bytes      = NVMTL_GFX11_ATTR_RING_DEFAULT_BYTES;
+    const uint64_t syn_attr_va     = 0xFFFF800000000000ull + (uint64_t)spec->id * (uint64_t)attr_bytes;
 
     nvmtl_g05_pass_desc pass;
     nvmtl_g05_layer_desc layers[2];

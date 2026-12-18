@@ -130,8 +130,10 @@ static int is_valid_gfx11_va(uint64_t va, uint32_t align)
 
 static int is_valid_attr_ring(uint64_t va, uint32_t bytes)
 {
-    /* GFX11 SPI_ATTRIBUTE_RING_BASE programs VA[31:16] and hardware prepends address32_hi
-     * (0xFFFF8000 on PhxBringup high GPUVM window). Must be 64 KiB aligned and 64 KiB..16 MiB. */
+    /* GFX11 SPI_ATTRIBUTE_RING_BASE programs VA[47:16] = (uint32_t)(va >> 16) (ac_cmdbuf_cp.c:299,306),
+     * and the attribute-ring V# + hardware ring live in PhxBringup's high GPUVM window
+     * (hi32 == 0xFFFF8000, so VA[47:32] == 0x8000 -> BASE == 0x8000xxxx, always non-zero even at
+     * va_high_first == 0xFFFF800000000000). Must be 64 KiB aligned and 64 KiB..16 MiB. */
     if (!is_valid_gfx11_va(va, NVMTL_GFX11_ATTR_RING_ALIGN)) return 0;
     if ((uint32_t)(va >> 32) != NVMTL_PM4_DESC_PTR_HIGH) return 0;
     if (bytes < NVMTL_GFX11_ATTR_RING_MIN_BYTES || bytes > NVMTL_GFX11_ATTR_RING_MAX_BYTES) return 0;
@@ -408,11 +410,15 @@ nvmtl_gfx11_render_status nvmtl_g05_emit_attr_ring(nvmtl_gfx11_ib *ib, uint64_t 
     ib_push(ib, NVMTL_GFX11_S_586B_PWS_ENA(1u));
     ib_push(ib, 0u);
 
+    /* 1. GFX11 SPI_ATTRIBUTE_RING_BASE programs VA[47:16] = (uint32_t)(attr_ring_va >> 16)
+     * (ac_cmdbuf_cp.c:306, matching GFX11 48-bit GPUVM address space where the 64 KiB-aligned
+     * attribute ring BO lives in the high window 0xFFFF8000_xxxxxxxx -> BASE = 0x8000xxxx).
+     * Never mask off bits [47:32], or VA = 0xFFFF800000000000 collapses to 0x00000000! */
     const uint32_t mem_size_64k_m1 = (attr_ring_bytes >> 16) - 1u;
     const uint32_t ring_regs[4] = {
         NVMTL_GFX11_SPI_GS_THROTTLE_CNTL1_VAL,
         NVMTL_GFX11_SPI_GS_THROTTLE_CNTL2_VAL,
-        (uint32_t)((attr_ring_va & 0xFFFFFFFFull) >> 16),
+        (uint32_t)(attr_ring_va >> 16),
         NVMTL_S_03111C_MEM_SIZE(mem_size_64k_m1) |
             NVMTL_S_03111C_BIG_PAGE(0u) |
             NVMTL_S_03111C_L1_POLICY(1u),
@@ -923,8 +929,15 @@ nvmtl_gfx11_render_status nvmtl_g05_validate_pass_ib(const uint32_t *ib, size_t 
                     if (r == NVMTL_R_031118_SPI_ATTRIBUTE_RING_BASE) {
                         if (saw_draw_yet)
                             return fail_g05(info, (uint32_t)pos, "SPI_ATTRIBUTE_RING_BASE written after draw");
-                        if (v != 0u) info->saw_attr_ring_base = 1;
+                        /* Must carry VA[47:16] in the high GPUVM window (bits [31:16] == 0x8000,
+                         * matching PhxBringup address32_hi = 0xFFFF8000 >> 0 & 0xFFFF). */
+                        if (v == 0u || ((v >> 16) != (NVMTL_PM4_DESC_PTR_HIGH & 0xFFFFu)))
+                            return fail_g05(info, (uint32_t)pos,
+                                            "SPI_ATTRIBUTE_RING_BASE missing high-window VA[47:16] (0x8000xxxx)");
+                        info->saw_attr_ring_base = 1;
                     } else if (r == NVMTL_R_03111C_SPI_ATTRIBUTE_RING_SIZE) {
+                        if (saw_draw_yet)
+                            return fail_g05(info, (uint32_t)pos, "SPI_ATTRIBUTE_RING_SIZE written after draw");
                         if ((v & NVMTL_S_03111C_L1_POLICY(3u)) != 0u) info->saw_attr_ring_size = 1;
                     }
                 }
