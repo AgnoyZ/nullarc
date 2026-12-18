@@ -41,26 +41,44 @@ UserClientConfig makeConfig() {
 }
 
 void testFallbackOrder() {
-    // NMXAccel denied (the sandbox case) -> PhxBringup fallback.
+    // NMXAccel absent (kIOReturnNotFound) -> PhxBringup fallback succeeds.
     {
         FakeKernel kernel;
-        kernel.deny.insert("NMXAccel");
+        kernel.available.erase("NMXAccel");
         PhxBringupVcnTransport transport(std::make_unique<FakeOps>(kernel));
         assert(transport.open(makeConfig()));
         assert(kernel.openedService == "PhxBringup");
+        assert(kernel.attemptedServices.size() == 2);
+        assert(kernel.attemptedServices[0] == "NMXAccel");
+        assert(kernel.attemptedServices[1] == "PhxBringup");
         assert(transport.contextHandle() == 1);
         assert(transport.vmid() == PHXN_VMID);
         transport.close();
         assert(kernel.freedHandles.empty());
         freeKernel(kernel);
     }
-    // PhxBringup denied while NMXAccel succeeds -> NMXAccel wins.
+    // NMXAccel present in I/O Registry but returns kIOReturnNotPermitted -> fail closed cleanly
+    // without falling through to a doomed PhxBringup open that spams sandbox denials (Item 130).
+    {
+        FakeKernel kernel;
+        kernel.deny.insert("NMXAccel");
+        PhxBringupVcnTransport transport(std::make_unique<FakeOps>(kernel));
+        assert(!transport.open(makeConfig()));
+        assert(!transport.isOpen());
+        assert(kernel.openedService.empty());
+        assert(kernel.attemptedServices.size() == 1);
+        assert(kernel.attemptedServices[0] == "NMXAccel");
+        freeKernel(kernel);
+    }
+    // PhxBringup denied while NMXAccel succeeds -> NMXAccel wins without touching PhxBringup.
     {
         FakeKernel kernel;
         kernel.deny.insert("PhxBringup");
         PhxBringupVcnTransport transport(std::make_unique<FakeOps>(kernel));
         assert(transport.open(makeConfig()));
         assert(kernel.openedService == "NMXAccel");
+        assert(kernel.attemptedServices.size() == 1);
+        assert(kernel.attemptedServices[0] == "NMXAccel");
         transport.close();
         freeKernel(kernel);
     }
