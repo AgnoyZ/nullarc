@@ -431,11 +431,11 @@ NVMTL_VC_STATIC_ASSERT(NVMTL_VC_PGM_HI_VALUE < NVMTL_PM4_VERIFIED_CLEAR_DWORDS &
 /* The packet really is 78 dwords and the proven submission really is 80. */
 NVMTL_VC_STATIC_ASSERT(NVMTL_PM4_VERIFIED_CLEAR_SUBMIT_DWORDS == 80u, submit_is_80);
 
-/* Stage 2 P1: the GFX11 indirect compute packet words, derived from sid.h / Mesa's gfx11 packet table.
- * SET_BASE(op 0x11, 3 payload dwords) | SHADER_TYPE = 0xC0021102; DISPATCH_INDIRECT(op 0x16, 2 payload) |
- * SHADER_TYPE = 0xC0011602; initiator COMPUTE_SHADER_EN | FORCE_START_AT_000 | CS_W32_EN = 0x00008005. */
-NVMTL_VC_STATIC_ASSERT(NVMTL_PKT3_SET_BASE_INDIRECT_HEADER == 0xC0021102u, set_base_indirect_header);
-NVMTL_VC_STATIC_ASSERT(NVMTL_PKT3_DISPATCH_INDIRECT_HEADER == 0xC0011602u, dispatch_indirect_header);
+/* Stage 2 P1: the GFX11 MEC indirect compute packet words (Mesa radv_cmd_buffer.c:15153-15188).
+ * DISPATCH_INDIRECT(op 0x16, 3 payload dwords) | SHADER_TYPE = 0xC0021602; initiator COMPUTE_SHADER_EN |
+ * FORCE_START_AT_000 | CS_W32_EN = 0x00008005. MEC has no PKT3_SET_BASE. */
+NVMTL_VC_STATIC_ASSERT(NVMTL_PKT3_DISPATCH_INDIRECT_HEADER == 0xC0021602u, dispatch_indirect_header);
+NVMTL_VC_STATIC_ASSERT(NVMTL_PM4_DISPATCH_INDIRECT_DWORDS == 4u, dispatch_indirect_dwords);
 NVMTL_VC_STATIC_ASSERT(NVMTL_INIT_INDIRECT_INITIATOR == 0x00008005u, indirect_initiator_bits);
 
 const uint32_t nvmtl_pm4_verified_clear_reference[NVMTL_PM4_VERIFIED_CLEAR_DWORDS] = {
@@ -746,13 +746,11 @@ nvmtl_pm4_status nvmtl_pm4_validate_indirect(uint64_t indirect_va, uint64_t buff
     if ((uint64_t)offset > buffer_size) return NVMTL_PM4_ERR_INDIRECT;
     if (buffer_size - (uint64_t)offset < (uint64_t)NVMTL_PM4_INDIRECT_ARGS_BYTES) return NVMTL_PM4_ERR_INDIRECT;
 
-    /* The effective args address must not wrap a 64-bit GPUVA. */
+    /* The effective args address (VA + offset) must not wrap a 64-bit GPUVA. Both fields are 4-byte aligned, so
+     * the effective VA is 4-byte aligned too and no low-bit fold is needed. */
     if (indirect_va > UINT64_MAX - (uint64_t)offset) return NVMTL_PM4_ERR_INDIRECT;
-
-    /* SET_BASE drops address bits [2:0]; the encoder folds them into the 32-bit data_offset field, which must
-     * still hold the sum without wrapping. */
-    const uint64_t fold = indirect_va & (uint64_t)(NVMTL_PM4_INDIRECT_BASE_GRANULE - 1u);
-    if ((uint64_t)offset + fold > 0xFFFFFFFFull) return NVMTL_PM4_ERR_INDIRECT;
+    const uint64_t effective_va = indirect_va + (uint64_t)offset;
+    if (!effective_va) return NVMTL_PM4_ERR_INDIRECT;
 
     if (!tg_size) return NVMTL_PM4_ERR_INDIRECT;
     uint64_t invocations = 1;
@@ -923,7 +921,7 @@ uint32_t nvmtl_pm4_stage1c_dwords(const nvmtl_pm4_stage1c_dispatch *d)
     if (!d) return 0;
     /* preamble | PGM_LO+HI (header + index + two values = 4 dwords) | RSRC1 | RSRC2 | RSRC3 | RESOURCE_LIMITS |
      * NUM_THREAD_X/Y/Z (three packets) | USER_DATA (n packets) | dispatch packet(s) | tail (2).
-     * Direct: DISPATCH_DIRECT (5 dwords). Indirect: SET_BASE (4) + DISPATCH_INDIRECT (3) = 7 dwords. */
+     * Direct: DISPATCH_DIRECT (5 dwords). Indirect: MEC DISPATCH_INDIRECT (4 dwords). */
     return nvmtl_pm4_stage1c_preamble_dwords
          + 4u                       /* COMPUTE_PGM_LO / PGM_HI as one n=3 packet */
          + 3u * 3u                  /* RSRC1, RSRC2, RSRC3 */
@@ -931,7 +929,7 @@ uint32_t nvmtl_pm4_stage1c_dwords(const nvmtl_pm4_stage1c_dispatch *d)
          + 3u * 3u                  /* NUM_THREAD_X/Y/Z */
          + (stage1c_has_scratch(d) ? 7u : 0u) /* scratch base n=3 packet (4) + TMPRING_SIZE (3) */
          + 3u * d->n_user_data
-         + (d->indirect ? (NVMTL_PM4_SET_BASE_INDIRECT_DWORDS + NVMTL_PM4_DISPATCH_INDIRECT_DWORDS) : 5u)
+         + (d->indirect ? NVMTL_PM4_DISPATCH_INDIRECT_DWORDS : 5u)
          + 2u;                      /* proven 0xffff1000 tail */
 }
 
@@ -986,7 +984,7 @@ static uint32_t batch_dispatch_body(nvmtl_pm4_cmd *c, const nvmtl_pm4_stage1c_di
     if (!skip_state) need += 4u + 3u * 3u + 3u + 3u * 3u;   /* PGM_LO/HI, RSRC1/2/3, LIMITS, NUM_THREAD */
     if (!skip_state && scratch_en) need += 7u;              /* scratch base n=3 packet + TMPRING_SIZE */
     need += 3u * d->n_user_data;                            /* USER_DATA_0..n-1 */
-    need += d->indirect ? (NVMTL_PM4_SET_BASE_INDIRECT_DWORDS + NVMTL_PM4_DISPATCH_INDIRECT_DWORDS) : 5u;
+    need += d->indirect ? NVMTL_PM4_DISPATCH_INDIRECT_DWORDS : 5u;
     if (c->count_dwords + need > c->capacity_dwords) return 0;
 
     const uint32_t saved = c->count_dwords;
@@ -1030,17 +1028,13 @@ static uint32_t batch_dispatch_body(nvmtl_pm4_cmd *c, const nvmtl_pm4_stage1c_di
         emit_set_sh_reg(c, NVMTL_SH_COMPUTE_USER_DATA_0 + i, d->user_data[i]);
 
     if (d->indirect) {
-        /* Stage 2 P1: SET_BASE(BASE_INDEX=1) + DISPATCH_INDIRECT(data_offset, initiator). See the header for the
-         * packet derivation and the address_lo [31:3] fold. The folded offset was bounded by validation. */
-        const uint64_t base = d->indirect_va & ~(uint64_t)(NVMTL_PM4_INDIRECT_BASE_GRANULE - 1u);
-        const uint32_t fold = (uint32_t)(d->indirect_va & (uint64_t)(NVMTL_PM4_INDIRECT_BASE_GRANULE - 1u));
-        const uint32_t data_offset = d->indirect_offset + fold;
-        emit(c, NVMTL_PKT3_SET_BASE_INDIRECT_HEADER);
-        emit(c, NVMTL_PM4_SET_BASE_BASE_INDEX_INDIRECT);
-        emit(c, (uint32_t)base);
-        emit(c, (uint32_t)(base >> 32));
+        /* Stage 2 P1: GFX11 MEC 3-payload DISPATCH_INDIRECT carrying the full 64-bit effective VA. MEC has no
+         * PKT3_SET_BASE; the previous SET_BASE + 2-payload form wedged the CP on live hardware. Validation already
+         * proved the 64-bit sum cannot wrap. */
+        const uint64_t effective_va = d->indirect_va + (uint64_t)d->indirect_offset;
         emit(c, NVMTL_PKT3_DISPATCH_INDIRECT_HEADER);
-        emit(c, data_offset);
+        emit(c, (uint32_t)(effective_va & 0xFFFFFFFFu));
+        emit(c, (uint32_t)(effective_va >> 32));
         emit(c, NVMTL_INIT_INDIRECT_INITIATOR);
     } else {
         /* DISPATCH_DIRECT. Initiator is the proven COMPUTE_SHADER_EN plus CS_W32_EN; CS_W32_EN is derived from
@@ -1128,7 +1122,7 @@ uint32_t nvmtl_pm4_batch_dispatch_dwords(const nvmtl_pm4_bda_dispatch *d, int ne
     if (!skip_state) n += 4u + 3u * 3u + 3u + 3u * 3u;
     if (!skip_state && stage1c_has_scratch(&d->d)) n += 7u;
     n += 3u * d->d.n_user_data;
-    n += d->d.indirect ? (NVMTL_PM4_SET_BASE_INDIRECT_DWORDS + NVMTL_PM4_DISPATCH_INDIRECT_DWORDS) : 5u;
+    n += d->d.indirect ? NVMTL_PM4_DISPATCH_INDIRECT_DWORDS : 5u;
     return n;
 }
 
@@ -1283,7 +1277,6 @@ nvmtl_pm4_status nvmtl_pm4_validate_ib(const uint32_t *ib, size_t dwords, size_t
 
     size_t i = 0;
     int saw_dispatch = 0;
-    int have_indirect_base = 0;
 
     /* Scratch state decoded from the SET_SH_REG writes seen so far. A dispatch with RSRC2.SCRATCH_EN must have
      * been preceded by a non-zero COMPUTE_DISPATCH_SCRATCH_BASE_LO/HI pair and a TMPRING_SIZE with non-zero
@@ -1333,38 +1326,28 @@ nvmtl_pm4_status nvmtl_pm4_validate_ib(const uint32_t *ib, size_t dwords, size_t
         }
 
         case NVMTL_PKT3_OP_SET_BASE: {
-            /* Stage 2 P1: SET_BASE = header + base_index + address_lo + address_hi (4 dwords). Only the exact
-             * indirect base this encoder emits is accepted: BASE_INDEX 1, reserved address_lo low bits zero, and
-             * a non-zero address. */
-            if (payload != 3u) { if (bad_at) *bad_at = i; return NVMTL_PM4_ERR_STATE; }
-            if (ib[i + 1u] != NVMTL_PM4_SET_BASE_BASE_INDEX_INDIRECT) {
-                if (bad_at) *bad_at = i;
-                return NVMTL_PM4_ERR_STATE;
-            }
-            if (ib[i + 2u] & (NVMTL_PM4_INDIRECT_BASE_GRANULE - 1u)) {
-                if (bad_at) *bad_at = i;
-                return NVMTL_PM4_ERR_STATE;
-            }
-            if ((ib[i + 2u] | ib[i + 3u]) == 0u) {
-                if (bad_at) *bad_at = i;
-                return NVMTL_PM4_ERR_STATE;
-            }
-            have_indirect_base = 1;
-            break;
+            /* Stage 2 P1: MEC compute streams do not accept PKT3_SET_BASE (0x11). The previous SET_BASE +
+             * 2-payload DISPATCH_INDIRECT encoding hung the CP on live hardware; refuse it structurally. */
+            if (bad_at) *bad_at = i;
+            return NVMTL_PM4_ERR_STATE;
         }
 
         case NVMTL_PKT3_OP_DISPATCH_INDIRECT: {
-            /* Stage 2 P1: DISPATCH_INDIRECT = header + data_offset + dispatch_initiator (3 dwords). Every
-             * indirect dispatch must name its base with a preceding SET_BASE; the data_offset must be 4-byte
-             * aligned; the initiator must enable the compute shader and wave32. The scratch contract is the
-             * same as DISPATCH_DIRECT. */
-            if (payload != 2u) { if (bad_at) *bad_at = i; return NVMTL_PM4_ERR_STATE; }
-            if (!have_indirect_base) { if (bad_at) *bad_at = i; return NVMTL_PM4_ERR_STATE; }
-            if (ib[i + 1u] & (NVMTL_PM4_INDIRECT_ARGS_ALIGN - 1u)) {
+            /* Stage 2 P1: MEC DISPATCH_INDIRECT = header + effective_va_lo + effective_va_hi + dispatch_initiator
+             * (4 dwords, 3 payload dwords). The header must be the exact MEC 0xC0021602 form (opcode 0x16, 3
+             * payload dwords, shader-type bit); the 64-bit VA must be non-zero and 4-byte aligned; the initiator
+             * must enable the compute shader and wave32. The scratch contract is the same as DISPATCH_DIRECT. A
+             * 2-payload (non-MEC) form is refused by the payload check. */
+            if (payload != 3u || h != NVMTL_PKT3_DISPATCH_INDIRECT_HEADER) {
                 if (bad_at) *bad_at = i;
                 return NVMTL_PM4_ERR_STATE;
             }
-            const uint32_t initiator = ib[i + 2u];
+            const uint64_t va = ((uint64_t)ib[i + 2u] << 32) | (uint64_t)ib[i + 1u];
+            if (va == 0 || (va & (NVMTL_PM4_INDIRECT_ARGS_ALIGN - 1u))) {
+                if (bad_at) *bad_at = i;
+                return NVMTL_PM4_ERR_STATE;
+            }
+            const uint32_t initiator = ib[i + 3u];
             if ((initiator & (NVMTL_INIT_COMPUTE_SHADER_EN | NVMTL_INIT_CS_W32_EN)) !=
                 (NVMTL_INIT_COMPUTE_SHADER_EN | NVMTL_INIT_CS_W32_EN)) {
                 if (bad_at) *bad_at = i;
@@ -1375,7 +1358,6 @@ nvmtl_pm4_status nvmtl_pm4_validate_ib(const uint32_t *ib, size_t dwords, size_t
                 if (bad_at) *bad_at = i;
                 return NVMTL_PM4_ERR_STATE;
             }
-            have_indirect_base = 0;
             saw_dispatch = 1;
             break;
         }

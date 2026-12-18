@@ -22,7 +22,7 @@ mangled C++ identifier or private cache path is committed.
 | Gate | Requirement | Measured | Verdict |
 | --- | --- | --- | --- |
 | **`matmul_128_f32` root cause** | diagnose Phase 5C's `air_nir_fallbacks=1` (`unknown value '%add32'`) and fix generally | blocks printed out of dominance order; dependency-ordered block emission (`block_emit_order`) | **PASS** |
-| **Four E2E shapes via dylib** | `vecadd_f32`, `scale_bias_f32`, `accum_f32`, `matmul_128_f32` → GFX11 Wave32 ISA + valid PM4 IB, both Mesa trees | 4/4 PASS on `build-dbg` and `build`; `matmul_128_f32` 404 B ISA, 101 insns, 32 VGPR, 108 SGPR, LDS 2048, `user_sgpr=6`, RSRC `002C0003/0002008C/00000050`, 86-dword IB | **PASS** |
+| **Four E2E shapes via dylib** | `vecadd_f32`, `scale_bias_f32`, `accum_f32`, `matmul_128_f32` → GFX11 Wave32 ISA + valid PM4 IB, both Mesa trees | 4/4 PASS on `build-dbg` and `build`; `matmul_128_f32` 404 B ISA, 101 insns, 32 VGPR, 108 SGPR, LDS 2048, `user_sgpr=6`, RSRC `002C0003/0002098C/00000050` (2-D `TGID_Y_EN=1`, `TIDIG_COMP_CNT=1`), 86-dword IB | **PASS** |
 | **Coverage (buffer-only, `build-dbg`)** | re-scan 12,372-module AIR cache | **330 → 399 / 1,196 (33.4%)**, crashes **40 → 67** (0 parse/G1) | **PASS** |
 | **Coverage (buffer-only, `build`)** | re-scan 12,372-module AIR cache | **361 → 457 / 1,196 (38.2%)**, crashes **9 → 9** (all ACO) | **PASS** |
 | **Front-end / G1 crashes** | no new parse/G1 crash class | 0 parse/G1 front-end crashes on both trees (final crash sites all `CRASH[aco]`) | **PASS** |
@@ -127,14 +127,17 @@ Hand-written MIT fixtures under `tests/fixtures/stage3_air/` mirror the four rea
 | `vecadd_f32.ll` | `C[i] = A[i] + B[i]` | 64×1×1 | 120 | 30 | 16 | 108 | 0 | 6 | `202C0001/0000008C/00000030` | 86 |
 | `scale_bias_f32.ll` | `Y[i] = X[i] * 2.5 + 1.25` | 64×1×1 | 96 | 24 | 16 | 108 | 0 | 4 | `202C0001/00000088/00000030` | 80 |
 | `accum_f32.ll` | `C[i] = C[i] + B[i]` | 64×1×1 | 100 | 25 | 16 | 108 | 0 | 4 | `202C0001/00000088/00000030` | 80 |
-| `matmul_128_f32.ll` | 128×128 tile, 16×16 tg, 2×1024 B LDS, 2 barriers, 3× `uint2` | 16×16×1 | 404 | 101 | 32 | 108 | 2048 | 6 | `002C0003/0002008C/00000050` | 86 |
+| `matmul_128_f32.ll` | 128×128 tile, 16×16 tg, 2×1024 B LDS, 2 barriers, 3× `uint2` | 16×16×1 | 404 | 101 | 32 | 108 | 2048 | 6 | `002C0003/0002098C/00000050` | 86 |
 
 The first three reproduce the Phase 5C live ISA sizes/RSRC/user_sgpr exactly (`120/96/100` B and
 `202C0001/0000008C`, `202C0001/00000088`, `202C0001/00000088`, user_sgpr `6/4/4`), which confirms the fixtures
 match the real MSL AIR shape. `matmul_128_f32` now compiles cleanly: G1 validates, G2 has zero ACO diagnostics and
 `wave_size=32`, LDS is `2048` (two 1024-byte threadgroup tiles), `barrier=1`, `lds_ops=1`, and the dylib loader
 encodes and CP-walks an 86-dword PM4 IB with `layout=direct`, `bindings=0,1,2;`, `layout_valid=1`, `layout_ok=1`,
-`pm4_rc=0`, `ib_checks_ok=1`. `build-dbg` and `build` produce identical numbers.
+`pm4_rc=0`, `ib_checks_ok=1`. `build-dbg` and `build` produce identical numbers. The `uint2` 2-D built-ins set
+`RSRC2.TGID_Y_EN` (bit 8) and `TIDIG_COMP_CNT=1` (bits [12:11]) and register `workgroup_ids[1]`; without that the
+hardware leaves `workgroup_id.y` and `local_invocation_id.y` undef (fixed during the live acceptance, see
+`docs/STAGE3-PHASE6-P1-LIVE-ACCEPTANCE.md`).
 
 ---
 

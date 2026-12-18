@@ -336,7 +336,8 @@ class MesaIntegrationTests(unittest.TestCase):
          0, 2, 0, 2, "0,1;", 80),
         ("accum_f32.ll", (64, 1, 1), 100, 25, 16, 108, 0, 0x202C0001, 0x00000088, 0x00000030, 4,
          0, 2, 0, 2, "0,1;", 80),
-        ("matmul_128_f32.ll", (16, 16, 1), 404, 101, 32, 108, 2048, 0x002C0003, 0x0002008C, 0x00000050, 6,
+        # rsrc2 carries TGID_X_EN (matmul also TGID_Y_EN and TIDIG_COMP_CNT=1 for its uint2 2-D built-ins).
+        ("matmul_128_f32.ll", (16, 16, 1), 404, 101, 32, 108, 2048, 0x002C0003, 0x0002098C, 0x00000050, 6,
          0, 3, 0, 3, "0,1,2;", 86),
     ]
 
@@ -399,6 +400,13 @@ class MesaIntegrationTests(unittest.TestCase):
                 self.assertEqual(int(status["rsrc1"], 16), r1)
                 self.assertEqual(int(status["rsrc2"], 16), r2)
                 self.assertEqual(int(status["rsrc3"], 16), r3)
+                if fixture == "matmul_128_f32.ll":
+                    # The 2-D uint2 built-ins (gid/tid/grp) must enable the hardware Y axes: TGID_Y_EN (bit 8)
+                    # and TIDIG_COMP_CNT >= 1 (bits [12:11]). Without them the GPU leaves workgroup_id.y and
+                    # local_invocation_id.y undef and a 2-D kernel computes with y=0.
+                    self.assertNotEqual(int(status["rsrc2"], 16) & (1 << 8), 0, "TGID_Y_EN must be set")
+                    self.assertGreaterEqual((int(status["rsrc2"], 16) >> 11) & 0x3, 1,
+                                            "TIDIG_COMP_CNT must cover the Y component")
                 self.assertEqual(int(status["user_sgpr"]), user_sgpr)
                 self.assertEqual(int(status["scratch"]), scratch)
                 self.assertEqual(status["layout"], "direct")

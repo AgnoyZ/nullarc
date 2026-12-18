@@ -714,23 +714,34 @@ air_nir_to_isa(air_nir_shader *sh, void **isa, size_t *isa_len, air_nir_stats *s
       return AIR_NIR_ERR_ACO;
    }
 
-   /* Which system values the shader reads, taken from the AIR metadata's own argument kinds: a kernel that
-    * takes thread_position_in_grid reads the workgroup id (the global id is expanded from it), and one that takes
-    * thread_position_in_threadgroup reads the local id. */
+   /* Which system values the shader reads, taken from the AIR metadata's own argument kinds and declared vector
+    * width. A uint2/uint3 sysval (gid, tid, grp) reads the X/Y (/Z) channels of the corresponding hardware
+    * system value: workgroup_id (TGID_X/Y/Z enables) and local_invocation_id (TIDIG_COMP_CNT = dimensions - 1).
+    * Enabling only component 0 left 2-D kernels with TGID_Y_EN=0 and TIDIG_COMP_CNT=0, so the hardware never
+    * populated workgroup_id.y or local_invocation_id.y (matmul_128_f32 computed with y=0 on live 780M). */
    bool uses_block_id[3] = {false, false, false};
    bool uses_thread_id[3] = {false, false, false};
    for (unsigned i = 0; i < sh->num_arg_meta; i++) {
+      unsigned comps = air_nir_arg_type_components(&sh->arg_meta[i]);
+      if (comps == 0)
+         comps = 1;
+      if (comps > 3)
+         comps = 3;
       switch (sh->arg_meta[i].kind) {
       case AIR_ARG_TG_POS:
-         uses_block_id[0] = true;
+         for (unsigned d = 0; d < comps; d++)
+            uses_block_id[d] = true;
          break;
       case AIR_ARG_THREAD_POS_GRID:
          /* load_global_invocation_id expands to workgroup_id * group_size + local_id, so both are read. */
-         uses_block_id[0] = true;
-         uses_thread_id[0] = true;
+         for (unsigned d = 0; d < comps; d++) {
+            uses_block_id[d] = true;
+            uses_thread_id[d] = true;
+         }
          break;
       case AIR_ARG_THREAD_POS:
-         uses_thread_id[0] = true;
+         for (unsigned d = 0; d < comps; d++)
+            uses_thread_id[d] = true;
          break;
       default:
          break;
