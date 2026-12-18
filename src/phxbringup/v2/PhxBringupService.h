@@ -383,7 +383,10 @@ private:
         static constexpr uint32_t kMaxGpuBos = PHXN_VCN_MAX_TOTAL_BO;
         static constexpr uint64_t kVcnGpuVmUmaOwnerId = 0x56434E47ull;   // 'VCNG': dynamic VCN GPUVM BO owner
         VcnBo gpuBos_[kMaxGpuBos] = {};
-        phx::vcn::VcnVaAllocator vaAlloc_;
+        // Stage 3C-2 Option 1: high-UMA dynamic BOs use MC-identity VA (va = a.mcBase = fbMcBase + a.vramOffset)
+        // and remain mapped in coherentPt_ via mapLocal(a.mcBase, a.physBase, bytes); non-high-UMA SYS_PAGES
+        // fallback fails closed (Status::NoMemory) so no untranslated VA outside FB MC aperture is ever emitted.
+        phx::vcn::TimeoutDiagLatch timeoutDiag_;
         phx_os_mutex *gpuVmGateLock_ = nullptr;   // used only to set/clear vmBusy_ (never held over blocking ops)
         volatile int32_t gpuVmBusy_ = 0;
         VcnBo *findGpuBo(uint32_t id);
