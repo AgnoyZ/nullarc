@@ -8977,9 +8977,11 @@ build_function(air_fn *f)
       unsigned bi = emit_order[oi];
       air_block_src *b = &blocks[bi];
       f->cur = f->labels[bi].block;
-      /* Start after any phis pass 1 inserted: NIR requires a def to dominate its uses, and a phi's uses are in
-       * the same block, so every non-phi instruction must follow the phis. */
-      f->b.cursor = nir_after_phis(f->cur);
+      /* Append after any instructions already emitted into this block (specifically the constant-global scratch
+       * initialisers placed at the head of block 0 above, and any phis). Using `nir_after_phis(f->cur)` here
+       * positioned the cursor *before* the first non-phi instruction, so every instruction in block 0 landed
+       * ahead of the constant-global `store_scratch` initialisers and read uninitialised scratch memory! */
+      f->b.cursor = nir_after_block_before_jump(f->cur);
       for (unsigned li = 0; li < b->num_lines; li++) {
          char *copy = strdup(b->lines[li]);
          char dst_name[128] = "";
