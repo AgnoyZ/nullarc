@@ -71,6 +71,11 @@ Status Scheduler::submit(uint32_t ctx, bool gfx, const uint64_t *ibVa, const uin
             phx_os_mutex_unlock(gpuLock);
             return Status::NotReady;
         }
+        const phx_submit_verdict_t verdict = phx_ctx_recovery_check_submit(&recovery, ctx, start);
+        if (verdict == PHX_SUBMIT_REJECT_BANNED || verdict == PHX_SUBMIT_REJECT_FAIL_CLOSED) {
+            phx_os_mutex_unlock(gpuLock);
+            return Status::Faulted;
+        }
         Queue &c = *qp;
         emitTs = (tsEnable != 0) && (c.tsOff != 0);
         gen = __atomic_load_n(&generation, __ATOMIC_RELAXED);   // under gpuLock: the reset cannot be running
@@ -101,6 +106,7 @@ Status Scheduler::submit(uint32_t ctx, bool gfx, const uint64_t *ibVa, const uin
         phx_os_mutex_unlock(gpuLock);
         return Status::Busy;
     }
+    if (ctx != 0u) (void)phx_ctx_recovery_bind_vmid(&recovery, ctx, vmid);
     const uint32_t slot = c.tail & (kDepth - 1);
     const uint64_t tsStartMc = emitTs ? (mcBase + c.tsOff + slot * 16ull) : 0;
     const uint64_t tsEndMc = emitTs ? (tsStartMc + 8ull) : 0;
@@ -141,6 +147,7 @@ Status Scheduler::submit(uint32_t ctx, bool gfx, const uint64_t *ibVa, const uin
     histStore(&c.fseq[slot], seq);   // read without the lock by retired()
     c.fend[slot] = c.wptr;
     c.fvmid[slot] = vmid;
+    c.fctx[slot] = ctx;
     c.fgen[slot] = gen;                // the exact generation the Ticket carries; noteWaitTimeout re-checks it
     c.fpid[slot] = pid;
     c.fSubmitNs[slot] = submitNs;

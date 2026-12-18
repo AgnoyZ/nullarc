@@ -177,12 +177,15 @@ bool PhxBringup::start(IOService *provider) {
         const uint16_t sv = pci_->configRead16(0x2c), sd = pci_->configRead16(0x2e);
         IOLog("PhxBringup: v2 provider %04x:%04x rev %02x\n", v, dv, rev);
         topology_ = phx_find_topology(v, dv, rev, sv, sd);
+        const uint16_t cuHint = topology_ ? static_cast<uint16_t>(topology_->cu_active_number) : PHX_CU_COUNT_UNKNOWN;
+        hwProfileMatched_ = phx_hw_profile_lookup(v, dv, rev, cuHint, &hwProfile_);
         if (topology_) {
             setProperty("phx-topology-cu", static_cast<unsigned long long>(topology_->cu_active_number), 32);
             setProperty("phx-topology-rb", static_cast<unsigned long long>(topology_->num_rb_pipes), 32);
             IOLog("PhxBringup: topology matched: %u active CUs, %u RBs for device 0x%04x:0x%04x\n",
                   topology_->cu_active_number, topology_->num_rb_pipes, v, dv);
         }
+        publishHwProfileProps();
     }
 
     PMinit();
@@ -346,6 +349,16 @@ bool PhxBringup::start(IOService *provider) {
     uma_.setAliasVerifier(&aliasVerify_);
     phx::mm::UmaPool::Probe probe{};
     uma_.probe(fb, &probe);
+    // Phase 2 hardware generalization: evaluate phx_vram_policy against the live framebuffer + BAR0 geometry.
+    // On the 4 GiB Phoenix1/Hawk Point 780M baseline this validates bit-for-bit parity with the existing safe layout
+    // (64 MiB pilot at 0x10000000, 64 MiB top reserve, low-BAR0 console/cursor/FW/TMR/VCN windows) and publishes
+    // read-only IORegistry diagnostics without altering the live UmaPool window admission path.
+    {
+        const bool isApu = hwProfileMatched_ ? hwProfile_.is_apu : true;
+        const phx_hw_profile_t *profPtr = hwProfileMatched_ ? &hwProfile_ : nullptr;
+        vramPlanValid_ = (phx_vram_plan_compute_ex(isApu, fbSize_, fbAperLen_, 0ull, profPtr, &vramPlan_) == PHX_VRAM_OK)
+                         && phx_vram_plan_verify_invariants(&vramPlan_);
+    }
     uma_.setMode(ints_[static_cast<uint32_t>(Var::UmaVram)]);
     s4_.init(os_, &uma_, &PhxBringup::revokeEntry, this);
     uma_.setObserver(&s4_);
@@ -1692,7 +1705,10 @@ void PhxBringup::applyTuningInputs() {
             phx_os_log(os_, PHX_OS_LOG_ERROR, "v2: opt-in SDMA0 unhalt verification failed; re-halted (fail-closed)");
         }
     }
-    gfxoff_.setEnabled(__atomic_load_n(&gfxoffGate_, __ATOMIC_RELAXED) != 0);
+    // Stage 4 fail-closed safety valve: if a multi-context soft-reset storm tripped recoveryFailClosed,
+    // force opt-in GFXOFF off immediately so GFX stays powered and WindowServer/DCN remain responsive.
+    const bool ctxFailClosed = sched_.ctxFailClosed();
+    gfxoff_.setEnabled(!ctxFailClosed && (__atomic_load_n(&gfxoffGate_, __ATOMIC_RELAXED) != 0));
 }
 
 void PhxBringup::refreshSysctls() {
@@ -1822,6 +1838,7 @@ void PhxBringup::refreshSysctls() {
     }
     publishVcnProps();
     publishGfxoffProps();
+    publishCtxRecoveryProps();
     // PM readiness is a RANGE over BOTH ADOPTED QUEUES, not the state latch. The live build-36 acceptance measured
     // state=1 with dpm_min=dpm_max=0 before GFX IMU (setup() ran before the PMFW had a valid DpmClocks table) and
     // 800..2700 after the first adoptQueue's hwInitAll re-ran setup(). Neither is a PM policy input on its own: a
@@ -1846,6 +1863,7 @@ void PhxBringup::publishProps() {
     setProperty("phx-fb-aper-len", static_cast<unsigned long long>(fbAperLen_), 64);
     setProperty("phx-startup", static_cast<unsigned long long>(0), 32);
     publishGfxoffProps();
+    publishCtxRecoveryProps();
 }
 
 // The startup contract's observable sequence: kStartupService/ComputeQueue/GfxQueue/Pm/Claimed/Fault, OR-ed by
@@ -1877,6 +1895,65 @@ void PhxBringup::publishUmaProps() {
     setProperty("phx-uma-pilot-host-status", static_cast<unsigned long long>(p.pilotHostStatus), 32);
     setProperty("phx-uma-full-bytes", static_cast<unsigned long long>(p.plan.fullHighWindow.bytes), 64);
     setProperty("phx-uma-full-host-status", static_cast<unsigned long long>(p.fullHostStatus), 32);
+    setProperty("phx-vram-policy-valid", vramPlanValid_);
+    if (vramPlanValid_) {
+        setProperty("phx-vram-policy-tier", phx_vram_tier_name(vramPlan_.tier));
+        setProperty("phx-vram-policy-vcn-mode", phx_vcn_arena_mode_name(vramPlan_.vcn_arena_mode));
+        setProperty("phx-vram-policy-pilot-offset", static_cast<unsigned long long>(vramPlan_.pilot_window.offset), 64);
+        setProperty("phx-vram-policy-pilot-bytes", static_cast<unsigned long long>(vramPlan_.pilot_window.bytes), 64);
+        setProperty("phx-vram-policy-gpuvm-bytes", static_cast<unsigned long long>(vramPlan_.gpuvm_pool.bytes), 64);
+        setProperty("phx-vram-policy-top-reserve", static_cast<unsigned long long>(vramPlan_.top_reserve.bytes), 64);
+        setProperty("phx-vram-policy-warnings", static_cast<unsigned long long>(vramPlan_.warnings), 32);
+    }
+}
+
+void PhxBringup::publishHwProfileProps() {
+    if (hwProfileMatched_) {
+        setProperty("phx-hw-profile", hwProfile_.name);
+        setProperty("phx-hw-profile-family", phx_hw_family_name(hwProfile_.family));
+        setProperty("phx-hw-profile-tier", phx_hw_support_tier_name(hwProfile_.support_tier));
+        setProperty("phx-hw-profile-target", hwProfile_.gfx_target);
+        setProperty("phx-hw-profile-apu", hwProfile_.is_apu);
+        setProperty("phx-hw-profile-cu", static_cast<unsigned long long>(hwProfile_.cu_active_count), 32);
+        setProperty("phx-hw-profile-caps", static_cast<unsigned long long>(hwProfile_.caps), 32);
+    } else {
+        setProperty("phx-hw-profile", "unsupported");
+        setProperty("phx-hw-profile-tier", phx_hw_support_tier_name(PHX_HW_TIER_UNSUPPORTED));
+    }
+}
+
+void PhxBringup::publishCtxRecoveryProps() {
+    if (!stateLock_) return;
+    phx_ctx_recovery_stats_t st{};
+    sched_.ctxRecoveryStats(&st);
+    const uint32_t failClosed = st.fail_closed_active ? 1u : 0u;
+    phx_os_mutex_lock(stateLock_);
+    if (!ctxRecPropsPublished_ ||
+        st.banned_contexts != ctxRecPropBanned_ ||
+        st.ctx_bans != ctxRecPropBansTotal_ ||
+        st.fast_rejected_submits != ctxRecPropFastRejects_ ||
+        st.innocent_context_saves != ctxRecPropInnocentSaves_ ||
+        st.compositor_graces != ctxRecPropCompGraces_ ||
+        failClosed != ctxRecPropFailClosed_ ||
+        st.fail_closed_trips != ctxRecPropFailClosedTrips_) {
+        ctxRecPropsPublished_ = true;
+        ctxRecPropBanned_ = st.banned_contexts;
+        ctxRecPropBansTotal_ = st.ctx_bans;
+        ctxRecPropFastRejects_ = st.fast_rejected_submits;
+        ctxRecPropInnocentSaves_ = st.innocent_context_saves;
+        ctxRecPropCompGraces_ = st.compositor_graces;
+        ctxRecPropFailClosed_ = failClosed;
+        ctxRecPropFailClosedTrips_ = st.fail_closed_trips;
+        setProperty("phx-ctx-recovery-active", static_cast<unsigned long long>(st.active_contexts), 32);
+        setProperty("phx-ctx-recovery-banned", static_cast<unsigned long long>(st.banned_contexts), 32);
+        setProperty("phx-ctx-recovery-bans-total", static_cast<unsigned long long>(st.ctx_bans), 32);
+        setProperty("phx-ctx-recovery-fast-rejects", static_cast<unsigned long long>(st.fast_rejected_submits), 32);
+        setProperty("phx-ctx-recovery-innocent-saves", static_cast<unsigned long long>(st.innocent_context_saves), 32);
+        setProperty("phx-ctx-recovery-compositor-graces", static_cast<unsigned long long>(st.compositor_graces), 32);
+        setProperty("phx-ctx-recovery-fail-closed", failClosed != 0u);
+        setProperty("phx-ctx-recovery-fail-closed-trips", static_cast<unsigned long long>(st.fail_closed_trips), 32);
+    }
+    phx_os_mutex_unlock(stateLock_);
 }
 
 void PhxBringup::publishGfxoffProps() {

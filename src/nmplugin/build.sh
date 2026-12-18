@@ -15,6 +15,8 @@ xcrun clang -arch x86_64 -O1 -I.. -c nvmtl_surf_share.c -o "$OUT/nvmtl_surf_shar
 xcrun clang++ -arch x86_64 -std=c++17 -O1 -fno-rtti -fno-exceptions -c ../uapi/phx_surf_share_client.cpp -o "$OUT/phx_surf_share_client.o"
 xcrun clang++ -arch x86_64 -std=c++17 -O1 -fno-rtti -fno-exceptions -c ../uapi/phx_surf_share_c.cpp -o "$OUT/phx_surf_share_c.o"
 
+xcrun clang -std=c11 -arch x86_64 -Wall -Wextra -Werror -O1 -I../common -c ../common/phx_ctx_recovery.c -o "$OUT/phx_ctx_recovery.o"
+
 # Stage 2D + P2: the native compute runtime translation units. NVMTLDevice.m #includes nvmtl_vk.c and the pure-C
 # headers; these eight .c files are linked beside the bundle because the PhxNativeABI, GFX11 T#/S# builders, and
 # async runtime need their own translation units. None of them opens a device unless the opt-in path runs.
@@ -24,7 +26,7 @@ done
 
 xcrun clang -arch x86_64 -bundle -fobjc-arc -O1 -Wno-protocol -Wno-incomplete-implementation -I"$VK" \
   -o "$OUTBIN" NVMTLDevice.m \
-  "$OUT/nvmtl_surf_share.o" "$OUT/phx_surf_share_c.o" "$OUT/phx_surf_share_client.o" \
+  "$OUT/nvmtl_surf_share.o" "$OUT/phx_surf_share_c.o" "$OUT/phx_surf_share_client.o" "$OUT/phx_ctx_recovery.o" \
   "$OUT/nvmtl_pm4_compute.o" "$OUT/nvmtl_pm4_gfx11_tex.o" "$OUT/nvmtl_pm4_gfx11_blit.o" "$OUT/nvmtl_radv_binary.o" "$OUT/nvmtl_native_compute.o" \
   "$OUT/nvmtl_native_runtime.o" "$OUT/nvmtl_native_async.o" "$OUT/nvmtl_pm4_phxn_c.o" \
   "$OUT/nvmtl_air_nir_loader.o" \

@@ -39,6 +39,7 @@
 #include "phx_err.h"
 #include "phx_atomic.h"
 #include "phx_vm.h"
+#include "../../common/phx_ctx_recovery.h"
 
 namespace phx {
 namespace sched {
@@ -78,6 +79,7 @@ struct Queue {
     uint64_t dbByte, wptr, doneEnd;
     volatile uint64_t fseq[kDepth], fend[kDepth];
     volatile uint32_t fvmid[kDepth];      // the hardware VMID each outstanding submission runs under
+    volatile uint32_t fctx[kDepth];       // the GPUVM context handle each outstanding submission belongs to
     volatile uint32_t fgen[kDepth];       // the scheduler generation its Ticket carries (exact-attribution check)
     volatile int32_t  fpid[kDepth];
     volatile uint64_t fSubmitNs[kDepth];
@@ -85,6 +87,7 @@ struct Queue {
     volatile uint32_t head, tail;
     uint64_t lastDone, lastProgress;      // the watchdog's view: the fence seen last, and when it last moved
     uint64_t killedSeq;
+    uint32_t killedCtx;                   // context handle targeted by stage-1 kill (for recovery attribution)
     bool     killedAll;
     uint32_t generation;                  // +1 at every soft reset
     uint32_t resets;                      // how many soft resets this queue went through
@@ -220,6 +223,13 @@ struct Scheduler {
     volatile int32_t clientWaitTimeouts;
     WaitTimeout lastWaitTimeout{};     // the last matched one, written/read under gpuLock
 
+    // Per-context GPU hang isolation & self-healing state (Item 127 / Phase 2). Static/bounded storage inside
+    // Scheduler (zero heap allocation, zero large stack frames on watchdog/submit/reset paths); serialized by gpuLock.
+    phx_ctx_recovery_t         recovery{};
+    phx_batch_submission_t     recoveryBatch[kDepth]{};
+    phx_batch_classification_t recoveryClass{};
+    mutable volatile uint32_t  recoveryFailClosed;
+
     Status init(phx_os_ctx *ctx, const Aperture *aperture, uint64_t mcBase, phx_os_mutex *gpuLock,
                 vm::VmidLender *lender, const Ops &ops);
 
@@ -289,6 +299,22 @@ struct Scheduler {
     // waiter on gpuRetired() is released. Ok / NotReady. Never under a mutex: Ops::softReset may block.
     Status softReset();
 
+    // ---- per-context hang isolation & recovery (Phase 2) ----------------------------------------------------------
+    bool registerCtx(uint32_t ctx, int32_t pid, phx_ctx_role_t role, uint64_t nowNs);
+    void unregisterCtx(uint32_t ctx);
+    uint32_t purgePid(int32_t pid);
+    bool ctxRecoveryEntry(uint32_t ctx, phx_ctx_entry_t *out) const;
+    void ctxRecoveryStats(phx_ctx_recovery_stats_t *out) const;
+    // Computes AMDGPU_CTX_QUERY2_FLAGS_* bits for `ctx` under gpuLock (zero heap, minimal stack).
+    uint32_t ctxQueryState2Flags(uint32_t ctx) const;
+    // Compact per-client + global recovery counters for PHXN_SEL_QUERYINFO (avoids phx_ctx_entry_t on stack).
+    void ctxTelemetrySummary(uint32_t ctx, uint32_t *guiltyHangs, uint32_t *innocentDrops,
+                             uint32_t *stateRoleFlags, uint32_t *globalBansAndTrips) const;
+    bool isCtxBanned(uint32_t ctx) const;
+    void notePageFault(uint32_t ctx, uint32_t vmid, uint64_t nowNs);
+    bool ctxFailClosed() const { return __atomic_load_n(&recoveryFailClosed, __ATOMIC_ACQUIRE) != 0; }
+    void clearCtxFailClosed();
+
     // ---- helpers (tests, the shell) -------------------------------------------------------------------------------
     // The context `ctx` is lent (the live vmCtx(handle) != NULL).
     bool ctxLent(uint32_t ctx) const { return lender && lender->lent(ctx); }
@@ -300,7 +326,10 @@ private:
     void clearQueue(Queue &c);
     void takeTsWindow(Queue &c, uint64_t fenceOff);
     void rememberLost(uint64_t lo, uint64_t hi, uint32_t lostGen);
-    void restartQueue(Queue &c, uint32_t lostGen);
+    void restartQueue(Queue &c, uint32_t lostGen, uint64_t nowNs);
+    // Per-context recovery helpers (gpuLock held).
+    bool isCtxRegisteredLocked(uint32_t ctx) const;
+    void classifyQueueLocked(const Queue &c, uint64_t done, bool creditInnocentDrop);
     // Writes the one retained snapshot if none is valid yet; otherwise only bumps laterEvents. gpuLock held.
     void captureFaultLocked(FaultReason reason, uint32_t qi, uint64_t seq, int32_t pid, uint32_t stage);
     // The queue whose history holds `seq`; 0xFFFFFFFF when no queue does (already retired or reset away). On a

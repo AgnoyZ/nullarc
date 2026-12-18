@@ -614,6 +614,9 @@ class PhxAMDFB : public IOFramebuffer {
     phx::PanelTiming fPanelTiming = {};
     bool fPanelTimingValid = false;
     uint16_t fPanelWidthMm = 0, fPanelHeightMm = 0;
+    phx_machine_quirk_t fMachineQuirk{};
+    bool fMachineQuirkMatched = false;
+    bool fPanelSizeUsedQuirk = false;
     volatile bool fPanelSizeNotifyPending = false;
     volatile bool fDrrNotifyPending = false;
     volatile bool fDrrRollbackOk = true;
@@ -2925,33 +2928,38 @@ private:
         PFBLOG("refresh: OTG0 %ux%u totals, %u frames in %llu us -> %u.%03u Hz", ht, vt, frames, ns / 1000, mhz / 1000, mhz % 1000);
     }
 
-    bool tryReadEdidSizeFromEntry(IORegistryEntry *entry, phx::panelsize::Size &out) {
+    bool tryReadEdidSizeFromEntry(IORegistryEntry *entry, phx::panelsize::Size &out, bool *usedQuirkOut = nullptr) {
         if (!entry) return false;
         static const char *const kEdidKeys[] = { kIODisplayEDIDKey, kIODisplayEDIDOriginalKey };
         for (const char *key : kEdidKeys) {
             OSObject *obj = entry->copyProperty(key);
             const auto *data = OSDynamicCast(OSData, obj);
             phx::panelsize::Size size{};
+            bool usedQuirk = false;
             const bool ok = data && data->getBytesNoCopy() &&
-                phx::panelsize::fromEdid(static_cast<const uint8_t *>(data->getBytesNoCopy()),
-                                         data->getLength(), fWidth, fHeight, size);
+                phx::panelsize::fromEdidWithQuirk(static_cast<const uint8_t *>(data->getBytesNoCopy()),
+                                                  data->getLength(), fWidth, fHeight,
+                                                  &fMachineQuirk, size, &usedQuirk);
             OSSafeReleaseNULL(obj);
             if (ok) {
                 out = size;
+                if (usedQuirkOut) *usedQuirkOut = usedQuirk;
                 return true;
             }
         }
         return false;
     }
 
-    void commitPanelSize(const phx::panelsize::Size &size) {
+    void commitPanelSize(const phx::panelsize::Size &size, bool usedQuirk = false) {
         const phx::panelsize::Size before{fPanelWidthMm, fPanelHeightMm};
         if (phx::panelsize::same(before, size)) return;
         fPanelWidthMm = size.widthMm;
         fPanelHeightMm = size.heightMm;
+        fPanelSizeUsedQuirk = usedQuirk;
         setProperty("PhxFBPanelWidthMm", fPanelWidthMm, 32);
         setProperty("PhxFBPanelHeightMm", fPanelHeightMm, 32);
-        PFBLOG("panel physical size from EDID: %ux%u mm", fPanelWidthMm, fPanelHeightMm);
+        setProperty("PhxFBPanelSizeSource", usedQuirk ? "quirk-fallback" : "edid");
+        PFBLOG("panel physical size (%s): %ux%u mm", usedQuirk ? "quirk-fallback" : "EDID", fPanelWidthMm, fPanelHeightMm);
         // A late transition from unknown (0x0) to a complete size after the framebuffer has
         // built IOFBConfig needs the same connect + display-dims refresh the 10-bit gate uses;
         // otherwise CoreDisplay never re-reads imageWidth/imageHeight from getInformation.
@@ -2964,8 +2972,9 @@ private:
     void refreshPanelSizeFromEdid(IORegistryEntry *preferred = nullptr) {
         if (fPanelWidthMm && fPanelHeightMm) return;
         phx::panelsize::Size found{};
-        bool ok = tryReadEdidSizeFromEntry(preferred, found);
-        if (!ok) ok = tryReadEdidSizeFromEntry(this, found);
+        bool usedQuirk = false;
+        bool ok = tryReadEdidSizeFromEntry(preferred, found, &usedQuirk);
+        if (!ok) ok = tryReadEdidSizeFromEntry(this, found, &usedQuirk);
         if (!ok) {
             if (OSIterator *children = getChildIterator(gIOServicePlane)) {
                 while (!ok) {
@@ -2973,13 +2982,13 @@ private:
                     if (!childObj) break;
                     IORegistryEntry *child = OSDynamicCast(IORegistryEntry, childObj);
                     if (!child) continue;
-                    ok = tryReadEdidSizeFromEntry(child, found);
+                    ok = tryReadEdidSizeFromEntry(child, found, &usedQuirk);
                     if (!ok) {
                         if (OSIterator *grand = child->getChildIterator(gIOServicePlane)) {
                             while (!ok) {
                                 OSObject *grandObj = grand->getNextObject();
                                 if (!grandObj) break;
-                                ok = tryReadEdidSizeFromEntry(OSDynamicCast(IORegistryEntry, grandObj), found);
+                                ok = tryReadEdidSizeFromEntry(OSDynamicCast(IORegistryEntry, grandObj), found, &usedQuirk);
                             }
                             grand->release();
                         }
@@ -2988,8 +2997,8 @@ private:
                 children->release();
             }
         }
-        if (!ok && fPCI) ok = tryReadEdidSizeFromEntry(fPCI, found);
-        if (ok) commitPanelSize(found);
+        if (!ok && fPCI) ok = tryReadEdidSizeFromEntry(fPCI, found, &usedQuirk);
+        if (ok) commitPanelSize(found, usedQuirk);
     }
 
 public:
@@ -4756,6 +4765,17 @@ bool PhxAMDFB::start(IOService *provider)
     if (!takeBootArming()) { PFBLOG("NVRAM phxfb-boot not set: leaving the firmware framebuffer this boot"); return false; }
     fPCI = OSDynamicCast(IOPCIDevice, provider);
     if (!fPCI) return false;
+    // Phase 2 hardware generalization: resolve table-driven machine quirks from PCI subsystem IDs
+    // (works even under OpenCore SMBIOS spoofing; unknown hosts receive NULLARC_QUIRK_GENERIC).
+    {
+        phx_machine_identity_t id{};
+        id.pci_subsys_vendor = fPCI->configRead16(0x2c);
+        id.pci_subsys_device = fPCI->configRead16(0x2e);
+        fMachineQuirkMatched = phx_machine_quirk_match(&id, &fMachineQuirk);
+        setProperty("PhxFBMachineQuirk", fMachineQuirk.profile_name);
+        setProperty("PhxFBMachineQuirkId", phx_quirk_id_name(fMachineQuirk.id));
+        setProperty("PhxFBMachineQuirkFlags", static_cast<unsigned long long>(fMachineQuirk.flags), 32);
+    }
     if (OSNumber *consumed = OSDynamicCast(OSNumber, fPCI->getProperty("PhxDcnZeroCopyVmidsConsumed"))) {
         const uint32_t mask = consumed->unsigned32BitValue();
         fZcVmidsConsumed = (mask & ~phx::dcnzc::kAllSlotBits) ? phx::dcnzc::kAllSlotBits : mask;
