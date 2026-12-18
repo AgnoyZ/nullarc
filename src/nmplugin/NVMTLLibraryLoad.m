@@ -175,7 +175,7 @@ static nvmtl_lower_fn xlate_lower;
 typedef int (*nvmtl_lower_ex_fn)(const uint8_t *, size_t, uint32_t, uint8_t **, size_t *, uint32_t *, char *, size_t);
 static nvmtl_lower_ex_fn xlate_lower_ex;
 static nvmtl_translate_fn xlate;
-static char gXlateTag[80] = "untagged";
+static char gXlateTag[96] = "untagged";
 static void nvmtl_translator_cache_tag(const char *path, char *tag, size_t capacity) {
     int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
     if (fd >= 0) {
@@ -235,6 +235,23 @@ static int nvmtl_xlate_ready(void) {
         /* The profile must be applied before the translator tag is built: an
          * unroll profile changes the "-u2" suffix. */
         (void)nvmtl_app_profile_for_this_process();
+        /* P2B: when NVMTL_COMPUTE_BACKEND=native is opted in on a non-excluded
+         * process and NVMTL_NO_BINDLESS_ALL is unset, disable bindless-all BEFORE
+         * libnvmtl_translate.dylib initializes its process-wide OnceLock so 2D
+         * compute textures translate to Set-0 bindings (NVMTL_NATIVE_ABI_SET0_MIXED)
+         * instead of Set-2 bindless heap + Binding 640. Default/RADV processes
+         * leave NVMTL_NO_BINDLESS_ALL and gXlateTag byte-for-byte unchanged. */
+        int nbAuto = 0;
+        const int noBindlessAll = nvmtl_compute_backend_disable_bindless_all(
+            getprogname(), getenv("NVMTL_COMPUTE_BACKEND"), getenv("NVMTL_NO_BINDLESS_ALL"), &nbAuto);
+        if (nbAuto) {
+            if (setenv("NVMTL_NO_BINDLESS_ALL", "1", 0) == 0) {
+                nvlog("translate: NVMTL_COMPUTE_BACKEND=native -> disabled bindless-all (NVMTL_NO_BINDLESS_ALL=1, Set-0 spvcache tag %s)",
+                      NVMTL_XLATE_TAG_NO_BINDLESS_SUFFIX);
+            } else {
+                nvlog("translate: NVMTL_COMPUTE_BACKEND=native -> setenv(NVMTL_NO_BINDLESS_ALL) failed (%s)", strerror(errno));
+            }
+        }
         Dl_info info; NSString *bundled = nil;
         if (dladdr((const void *)&nvmtl_xlate_ready, &info) && info.dli_fname)
             bundled = [[@(info.dli_fname) stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"libnvmtl_translate.dylib"];
@@ -242,6 +259,12 @@ static int nvmtl_xlate_ready(void) {
         void *h = dlopen(xpath, RTLD_NOW | RTLD_LOCAL);
         if (h) nvmtl_translator_cache_tag(xpath, gXlateTag, sizeof gXlateTag);
         if (!getenv("NVMTL_NO_AIR_UNROLL")) strlcat(gXlateTag, "-u2", sizeof gXlateTag);
+        {
+            const char *nbSuffix = nvmtl_compute_backend_xlate_tag_suffix(
+                nvmtl_compute_backend_disable_bindless_all(getprogname(), getenv("NVMTL_COMPUTE_BACKEND"),
+                                                           getenv("NVMTL_NO_BINDLESS_ALL"), NULL) && noBindlessAll);
+            if (nbSuffix[0]) strlcat(gXlateTag, nbSuffix, sizeof gXlateTag);
+        }
         if (!h) { nvlog("translate: dlopen(%s): %s", NVMTL_XLATE_LIB, dlerror()); return; }
         xlate = (nvmtl_translate_fn)dlsym(h, "nvmtl_translate");
         { char tid[1200];
@@ -524,9 +547,17 @@ static void nvmtl_spvcache_drop_stale(const char *dirc) {
         nvlog("spvcache: stale-tag sweep SKIPPED - the translator has no cache tag yet; nothing was deleted");
         return;
     }
-    char agsuffix[128];
+    char agsuffix[128], agalt[128];
     snprintf(agsuffix, sizeof agsuffix, ".%s.nvc1", gXlateTag);
     const size_t agn = strlen(agsuffix);
+    const size_t xlen = strlen(gXlateTag);
+    const size_t nblen = strlen(NVMTL_XLATE_TAG_NO_BINDLESS_SUFFIX);
+    if (xlen > nblen && strcmp(gXlateTag + xlen - nblen, NVMTL_XLATE_TAG_NO_BINDLESS_SUFFIX) == 0) {
+        snprintf(agalt, sizeof agalt, ".%.*s.nvc1", (int)(xlen - nblen), gXlateTag);
+    } else {
+        snprintf(agalt, sizeof agalt, ".%s%s.nvc1", gXlateTag, NVMTL_XLATE_TAG_NO_BINDLESS_SUFFIX);
+    }
+    const size_t agaltn = strlen(agalt);
     DIR *eh = opendir(dirc);
     if (!eh) {
         nvlog("spvcache: stale-tag sweep CANNOT READ %s: %s - entries from older drivers are left in place",
@@ -551,7 +582,8 @@ static void nvmtl_spvcache_drop_stale(const char *dirc) {
              * kept - deleting it would only make that app recompile. */
             if (nvmtl_profile_spv_keep(de->d_name, gXlateTag)) { kept++; continue; }
         } else if (is_ag) {
-            if (n >= agn && strcmp(de->d_name + n - agn, agsuffix) == 0) { kept++; continue; }
+            if ((n >= agn && strcmp(de->d_name + n - agn, agsuffix) == 0) ||
+                (n >= agaltn && strcmp(de->d_name + n - agaltn, agalt) == 0)) { kept++; continue; }
         } else continue;
         char full[1200];
         if (snprintf(full, sizeof full, "%s/%s", dirc, de->d_name) >= (int)sizeof full) continue;

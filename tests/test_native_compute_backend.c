@@ -30,6 +30,7 @@
 #include <time.h>
 
 #include "nvmtl_compute_backend.h"
+#include "nvmtl_app_profile.h"
 #include "nvmtl_pm4_compute.h"
 #include "nvmtl_pm4_gfx11_tex.h"
 #include "nvmtl_gfx1103_vecadd_u32.h"
@@ -6542,6 +6543,68 @@ static void test_p2_async_mixed_tex_sampler_e2e(void)
     free(out_buf);
 }
 
+/* ---- Stage 2 P2B: bindless-all selection & spvcache key isolation --------------------------------------------- */
+
+static void test_p2b_bindless_all_and_spvcache_isolation(void)
+{
+    int auto_applied = -1;
+
+    /* 1. Default (NVMTL_COMPUTE_BACKEND unset or "radv") -> bindless-all stays ON, cache suffix is empty. */
+    CHECK_EQ_U32(nvmtl_compute_backend_disable_bindless_all("MyComputeApp", NULL, NULL, &auto_applied), 0u);
+    CHECK_EQ_U32((uint32_t)auto_applied, 0u);
+    CHECK_EQ_U32(nvmtl_compute_backend_disable_bindless_all("MyComputeApp", "radv", NULL, &auto_applied), 0u);
+    CHECK_EQ_U32((uint32_t)auto_applied, 0u);
+    CHECK_EQ_U32(nvmtl_compute_backend_disable_bindless_all("MyComputeApp", "invalid", NULL, &auto_applied), 0u);
+    CHECK_EQ_U32((uint32_t)auto_applied, 0u);
+    CHECK(strcmp(nvmtl_compute_backend_xlate_tag_suffix(0), "") == 0);
+
+    /* 2. NVMTL_COMPUTE_BACKEND=native on a non-excluded process with NVMTL_NO_BINDLESS_ALL unset
+     *    -> automatically disables bindless-all and tags spvcache with "-nb". */
+    CHECK_EQ_U32(nvmtl_compute_backend_disable_bindless_all("native_compute_metal_e2e", "native", NULL, &auto_applied), 1u);
+    CHECK_EQ_U32((uint32_t)auto_applied, 1u);
+    CHECK(strcmp(nvmtl_compute_backend_xlate_tag_suffix(1), "-nb") == 0);
+
+    /* 3. Hard-excluded processes (WindowServer, loginwindow, etc.) NEVER disable bindless-all automatically
+     *    even when NVMTL_COMPUTE_BACKEND=native is set. */
+    static const char *const excluded[] = { "WindowServer", "loginwindow", "CoreDisplay", "Dock", "WindowManager", NULL };
+    for (size_t i = 0; i < sizeof excluded / sizeof excluded[0]; i++) {
+        CHECK_EQ_U32(nvmtl_compute_backend_disable_bindless_all(excluded[i], "native", NULL, &auto_applied), 0u);
+        CHECK_EQ_U32((uint32_t)auto_applied, 0u);
+    }
+
+    /* 4. Explicit user overrides in NVMTL_NO_BINDLESS_ALL win over auto behavior. */
+    CHECK_EQ_U32(nvmtl_compute_backend_disable_bindless_all("MyComputeApp", "native", "0", &auto_applied), 0u);
+    CHECK_EQ_U32((uint32_t)auto_applied, 0u);
+    CHECK_EQ_U32(nvmtl_compute_backend_disable_bindless_all("MyComputeApp", "native", "", &auto_applied), 0u);
+    CHECK_EQ_U32((uint32_t)auto_applied, 0u);
+    CHECK_EQ_U32(nvmtl_compute_backend_disable_bindless_all("MyComputeApp", "native", "1", &auto_applied), 1u);
+    CHECK_EQ_U32((uint32_t)auto_applied, 0u);
+    CHECK_EQ_U32(nvmtl_compute_backend_disable_bindless_all("MyComputeApp", "radv", "1", &auto_applied), 1u);
+    CHECK_EQ_U32((uint32_t)auto_applied, 0u);
+
+    /* 5. spvcache leaf names: RADV default and Native Set-0 NEVER collide, and RADV default is byte-for-byte unchanged. */
+    char leaf_radv[256], leaf_native[256];
+    const char *base_tag = "sha256-deadbeef-u2";
+    char nb_tag[128];
+    snprintf(nb_tag, sizeof nb_tag, "%s%s", base_tag, nvmtl_compute_backend_xlate_tag_suffix(1));
+    CHECK(nvmtl_profile_spv_leaf(leaf_radv, sizeof leaf_radv, "01234567", "kernel", base_tag, "") == 0);
+    CHECK(nvmtl_profile_spv_leaf(leaf_native, sizeof leaf_native, "01234567", "kernel", nb_tag, "") == 0);
+    CHECK(strcmp(leaf_radv, "01234567.kernel.sha256-deadbeef-u2.c3.spv") == 0);
+    CHECK(strcmp(leaf_native, "01234567.kernel.sha256-deadbeef-u2-nb.c3.spv") == 0);
+    CHECK(strcmp(leaf_radv, leaf_native) != 0);
+
+    /* 6. Stale-tag sweep preserves BOTH sibling variants (bindless and non-bindless) for the same translator build
+     *    while still dropping entries from older translator builds. */
+    CHECK(nvmtl_profile_spv_keep(leaf_radv, base_tag) == 1);
+    CHECK(nvmtl_profile_spv_keep(leaf_native, base_tag) == 1);
+    CHECK(nvmtl_profile_spv_keep(leaf_radv, nb_tag) == 1);
+    CHECK(nvmtl_profile_spv_keep(leaf_native, nb_tag) == 1);
+    CHECK(nvmtl_profile_spv_keep("01234567.kernel.sha256-oldbuild-u2.c3.spv", base_tag) == 0);
+    CHECK(nvmtl_profile_spv_keep("01234567.kernel.sha256-oldbuild-u2-nb.c3.spv", base_tag) == 0);
+    CHECK(nvmtl_profile_spv_keep("01234567.kernel.sha256-oldbuild-u2.c3.spv", nb_tag) == 0);
+    CHECK(nvmtl_profile_spv_keep("01234567.kernel.sha256-oldbuild-u2-nb.c3.spv", nb_tag) == 0);
+}
+
 int main(void)
 {
     test_selection_default_is_radv();
@@ -6648,6 +6711,9 @@ int main(void)
     test_p2_radv_set0_mixed_layout();
     test_p2_spirv_abi_mixed_and_refusals();
     test_p2_async_mixed_tex_sampler_e2e();
+
+    /* Stage 2 P2B: bindless-all auto-disable on NVMTL_COMPUTE_BACKEND=native & spvcache isolation. */
+    test_p2b_bindless_all_and_spvcache_isolation();
 
     if (g_failures) {
         fprintf(stderr, "\n%d of %d checks FAILED\n", g_failures, g_checks);

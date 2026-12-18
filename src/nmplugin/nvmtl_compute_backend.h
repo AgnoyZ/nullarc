@@ -229,4 +229,44 @@ static inline void nvmtl_native_compute_stats_note_textures(NVMTLNativeComputeSt
     if (s) s->dispatches_native_textures += n;
 }
 
+/* P2B: decide whether libnvmtl_translate.dylib should disable bindless-all for this process so compute shaders
+ * emit Set-0 descriptors (NVMTL_NATIVE_ABI_SET0_MIXED) instead of Set-2 bindless heap + Binding 640.
+ *
+ * Rules (evaluated BEFORE libnvmtl_translate.dylib reads NVMTL_NO_BINDLESS_ALL into its process-wide OnceLock):
+ *   1. If NVMTL_NO_BINDLESS_ALL is already set in the environment (e.g. "0" to force bindless-all on, or "1" to
+ *      disable it manually), respect the explicit user override: return 0 for "0" / empty (bindless-all ON),
+ *      1 for any other non-empty value (bindless-all OFF).
+ *   2. Otherwise (NVMTL_NO_BINDLESS_ALL unset):
+ *      - If NVMTL_COMPUTE_BACKEND=native on a non-excluded process -> disable bindless-all (return 1, Set-0 mode).
+ *      - Otherwise (unset, radv, invalid, or excluded process like WindowServer) -> keep bindless-all ON (return 0,
+ *        byte-for-byte unchanged RADV default).
+ *
+ * `auto_applied` (optional) is set to 1 iff NVMTL_NO_BINDLESS_ALL was unset and native compute opt-in triggered
+ * non-bindless mode. */
+static inline int nvmtl_compute_backend_disable_bindless_all(const char *progname, const char *compute_backend_env,
+                                                             const char *no_bindless_all_env, int *auto_applied)
+{
+    if (auto_applied) *auto_applied = 0;
+    if (no_bindless_all_env) {
+        /* Mirrors libnvmtl_translate's bindless_all_on() OnceLock check: empty or "0" keeps bindless-all ON;
+         * any other value disables bindless-all. */
+        if (!no_bindless_all_env[0] || (no_bindless_all_env[0] == '0' && no_bindless_all_env[1] == '\0'))
+            return 0;
+        return 1;
+    }
+    if (nvmtl_compute_backend_excluded_process(progname)) return 0;
+    if (nvmtl_compute_backend_parse(compute_backend_env) != NVMTL_BACKEND_NATIVE) return 0;
+    if (auto_applied) *auto_applied = 1;
+    return 1;
+}
+
+/* Suffix appended to gXlateTag when bindless-all is disabled (non-bindless Set-0 SPIR-V output).
+ * Empty string when bindless-all is active so RADV default spvcache / ag1 keys remain byte-for-byte unchanged. */
+#define NVMTL_XLATE_TAG_NO_BINDLESS_SUFFIX "-nb"
+
+static inline const char *nvmtl_compute_backend_xlate_tag_suffix(int bindless_all_disabled)
+{
+    return bindless_all_disabled ? NVMTL_XLATE_TAG_NO_BINDLESS_SUFFIX : "";
+}
+
 #endif /* NVMTL_COMPUTE_BACKEND_H */

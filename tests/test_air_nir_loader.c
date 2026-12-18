@@ -120,6 +120,7 @@ static void test_default_never_dlopens(void)
         CHECK_EQ_U64(t.dlopen_failures, 0);
         CHECK_EQ_U64(t.abi_mismatches, 0);
         CHECK_EQ_U64(t.compile_failures, 0);
+        CHECK_EQ_U64(t.unsupported_fallbacks, 0);
         CHECK(c.isa == NULL);
     }
 
@@ -164,6 +165,7 @@ static void test_missing_dylib_fails_closed(void)
     CHECK_EQ_U64(t.dlopen_failures, 1);
     CHECK_EQ_U64(t.abi_mismatches, 0);
     CHECK_EQ_U64(t.compile_failures, 0);
+    CHECK_EQ_U64(t.unsupported_fallbacks, 0);
     clear_env();
 }
 
@@ -191,10 +193,25 @@ static void test_texture_and_indirect_fall_back_before_dlopen(void)
     nvmtl_air_nir_telemetry_get(&t);
     CHECK_EQ_U64(t.attempts, 3);
     CHECK_EQ_U64(t.fallbacks, 3);
-    CHECK_EQ_U64(t.dlopen_failures, 0);   /* flags refused before any dlopen */
+    CHECK_EQ_U64(t.unsupported_fallbacks, 3); /* intentional fail-closed capability refusals */
+    CHECK_EQ_U64(t.compile_failures, 0);      /* MUST stay 0: not compiler errors */
+    CHECK_EQ_U64(t.dlopen_failures, 0);       /* flags refused before any dlopen */
     CHECK_EQ_U64(t.dlopen_ok, 0);
     CHECK_EQ_U64(t.hits, 0);
+
+    /* Unexpected request-argument error (bad wave_size) still counts as compile_failures, NOT unsupported_fallbacks. */
     opts.flags = 0;
+    opts.wave_size = 64;
+    memset(&c, 0, sizeof c);
+    err[0] = 0;
+    CHECK_EQ_U32(nvmtl_air_nir_compile("define void @k() { ret void }", &opts, &c, err, sizeof err),
+                 NVMTL_AIR_NIR_ERR_ARG);
+    nvmtl_air_nir_telemetry_get(&t);
+    CHECK_EQ_U64(t.attempts, 4);
+    CHECK_EQ_U64(t.fallbacks, 4);
+    CHECK_EQ_U64(t.unsupported_fallbacks, 3);
+    CHECK_EQ_U64(t.compile_failures, 1);
+    opts.wave_size = 32;
     clear_env();
 }
 
@@ -600,10 +617,11 @@ static int compile_main(const char *path, uint32_t tgx, uint32_t tgy, uint32_t t
         printf("STATUS rc=%d name=%s isa_bytes=0 diag=%s\n", rc, nvmtl_air_nir_status_name(rc),
                err[0] ? err : "none");
         printf("TELEMETRY attempts=%llu hits=%llu fallbacks=%llu dlopen_ok=%llu dlopen_failures=%llu "
-               "abi_mismatches=%llu compile_failures=%llu\n",
+               "abi_mismatches=%llu compile_failures=%llu unsupported_fallbacks=%llu\n",
                (unsigned long long)t.attempts, (unsigned long long)t.hits, (unsigned long long)t.fallbacks,
                (unsigned long long)t.dlopen_ok, (unsigned long long)t.dlopen_failures,
-               (unsigned long long)t.abi_mismatches, (unsigned long long)t.compile_failures);
+               (unsigned long long)t.abi_mismatches, (unsigned long long)t.compile_failures,
+               (unsigned long long)t.unsupported_fallbacks);
         nvmtl_air_nir_compiled_free(&c);
         return 1;
     }
@@ -702,10 +720,11 @@ static int compile_main(const char *path, uint32_t tgx, uint32_t tgy, uint32_t t
            layout_ok, (int)ist, ib_dwords,
            ib_checks_ok, ierr[0] ? ierr : (perr[0] ? perr : "none"));
     printf("TELEMETRY attempts=%llu hits=%llu fallbacks=%llu dlopen_ok=%llu dlopen_failures=%llu "
-           "abi_mismatches=%llu compile_failures=%llu\n",
+           "abi_mismatches=%llu compile_failures=%llu unsupported_fallbacks=%llu\n",
            (unsigned long long)t.attempts, (unsigned long long)t.hits, (unsigned long long)t.fallbacks,
            (unsigned long long)t.dlopen_ok, (unsigned long long)t.dlopen_failures,
-           (unsigned long long)t.abi_mismatches, (unsigned long long)t.compile_failures);
+           (unsigned long long)t.abi_mismatches, (unsigned long long)t.compile_failures,
+           (unsigned long long)t.unsupported_fallbacks);
 
     nvmtl_air_nir_compiled_free(&c);
     return (rc == 0 && layout_ok && ib_checks_ok && ib_dwords > 0) ? 0 : 1;
