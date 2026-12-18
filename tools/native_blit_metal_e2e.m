@@ -473,8 +473,37 @@ int main(int argc, const char *argv[])
                     return 7;
                 }
             }
+
+            /* Test 6b: Single-CB mixed Blit1 -> Compute -> Blit2 (must stay ordered on RADV) */
+            memset(bufA.contents, 0, bytes);
+            memset(bufB.contents, 0, bytes);
+            memset(bufC.contents, 0, bytes);
+            id<MTLCommandBuffer> cbMixed = [queue commandBuffer];
+            id<MTLBlitCommandEncoder> mb1 = [cbMixed blitCommandEncoder];
+            [mb1 fillBuffer:bufA range:NSMakeRange(0, bytes) value:0x3C];
+            [mb1 endEncoding];
+            id<MTLComputeCommandEncoder> mc = [cbMixed computeCommandEncoder];
+            [mc setComputePipelineState:pso];
+            [mc setBuffer:bufA offset:0 atIndex:0];
+            [mc setBuffer:bufB offset:0 atIndex:1];
+            [mc dispatchThreadgroups:MTLSizeMake(count / 64u, 1, 1)
+               threadsPerThreadgroup:MTLSizeMake(64u, 1, 1)];
+            [mc endEncoding];
+            id<MTLBlitCommandEncoder> mb2 = [cbMixed blitCommandEncoder];
+            [mb2 copyFromBuffer:bufB sourceOffset:0 toBuffer:bufC destinationOffset:0 size:bytes];
+            [mb2 endEncoding];
+            if (check_cb(cbMixed, "blit_compute_blit_single_cb") != 0) return 6;
+
+            const uint32_t expectedMixed = 0x3C3C3C3Cu + 0x11223344u;
+            for (NSUInteger i = 0; i < count; i++) {
+                if (cp[i] != expectedMixed) {
+                    fprintf(stderr, "MISMATCH [blit_compute_blit_single_cb] at %lu: got 0x%08X expected 0x%08X\n",
+                            (unsigned long)i, cp[i], expectedMixed);
+                    return 7;
+                }
+            }
             if (check_no_drift(&snap0, "test6_blit_compute_blit") != 0) return 8;
-            printf("PASS test 6: Blit -> Compute -> Blit chained coherency (%lu u32)\n", (unsigned long)count);
+            printf("PASS test 6: Blit -> Compute -> Blit chained + single-CB coherency (%lu u32)\n", (unsigned long)count);
         }
 
         /* ---- Test 7: Fail-closed fallback sanity (unaligned fill + optimal-tiled texture) ---- */
