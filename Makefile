@@ -2153,3 +2153,20 @@ test-native-render-g05: $(TEST_BIN_DIR)/test_native_render_g05 build/native_rend
 	    if [ "$$rc" -ne 3 ]; then echo "FAIL: --live without ack exited $$rc (expected 3)"; exit 1; fi
 	@echo "test-native-render-g05: OK (ASan+UBSan unit suite + dry-run probe + --live refusal gate, 0 GPU submissions)"
 # ---- End Native Render G0.5 ----
+
+# ---- Native Render G1 WindowServer Plan & Eligibility Contract (Item 128, offline only) ----
+$(TEST_BIN_DIR)/test_native_render_g1_plan: tests/test_native_render_g1_plan.c \
+        src/nmplugin/nvmtl_native_render_g1_plan.h src/nmplugin/nvmtl_native_render_g1_plan.c Makefile | $(TEST_BIN_DIR)
+	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
+	    -fno-sanitize-recover=all -Isrc/nmplugin $< src/nmplugin/nvmtl_native_render_g1_plan.c -lm -o $@
+
+.PHONY: check-native-render-g1-plan-compile test-native-render-g1-plan
+check-native-render-g1-plan-compile:
+	$(CC) -std=c11 -Wall -Wextra -Werror -Isrc/nmplugin -fsyntax-only src/nmplugin/nvmtl_native_render_g1_plan.c
+	$(CC) -std=c11 -Wall -Wextra -Werror -Isrc/nmplugin -fsyntax-only tests/test_native_render_g1_plan.c
+	@echo "check-native-render-g1-plan-compile: OK (2 pure-C11 TUs, -Wall -Wextra -Werror, 0 warnings)"
+
+test-native-render-g1-plan: $(TEST_BIN_DIR)/test_native_render_g1_plan
+	ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_native_render_g1_plan
+	@echo "test-native-render-g1-plan: OK (ASan+UBSan unit suite, 0 GPU submissions)"
+# ---- End Native Render G1 Plan ----
