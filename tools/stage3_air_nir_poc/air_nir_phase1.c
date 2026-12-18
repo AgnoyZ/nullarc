@@ -72,11 +72,13 @@ ms_between(const struct timespec *a, const struct timespec *b)
  * measure ACO alone. A timed run therefore always builds a fresh, un-lowered shader and lets air_nir_to_isa()
  * do the lowering it is being timed for.
  */
+static uint32_t g_opts_flags = 0;
+
 static result
 compile_one(const char *ll, unsigned tg0, unsigned tg1, unsigned tg2, bool run_validate)
 {
    result r = {0};
-   air_nir_opts opts = {.stage = 1, .wave_size = 32, .tg = {tg0, tg1, tg2}, .flags = 0};
+   air_nir_opts opts = {.stage = 1, .wave_size = 32, .tg = {tg0, tg1, tg2}, .flags = g_opts_flags};
 
    air_nir_shader *sh = NULL;
    struct timespec p0, p1, l0, l1;
@@ -159,7 +161,7 @@ usage(void)
 {
    fprintf(stderr,
            "usage: air_nir_phase1 [--fixture=<path.ll>] [--tg=N,M,K] [--all] [--repeat=N]\n"
-           "                      [--dump-isa] [--list-passes] [--quiet]\n");
+           "                      [--allow-textures] [--dump-isa] [--list-passes] [--quiet]\n");
 }
 
 int
@@ -168,6 +170,7 @@ main(int argc, char **argv)
    const char *fixture_path = NULL;
    unsigned tg[3] = {64, 1, 1};
    bool all = false, dump_isa = false, list = false, quiet = false;
+   g_opts_flags = 0;
    unsigned repeat = 1;
 
    for (int i = 1; i < argc; i++) {
@@ -183,6 +186,8 @@ main(int argc, char **argv)
          tg[0] = x; tg[1] = y; tg[2] = z;
       } else if (strcmp(a, "--all") == 0) {
          all = true;
+      } else if (strcmp(a, "--allow-textures") == 0) {
+         g_opts_flags |= AIR_NIR_OPT_ALLOW_TEXTURES;
       } else if (strcmp(a, "--dump-isa") == 0) {
          dump_isa = true;
       } else if (strcmp(a, "--list-passes") == 0) {
