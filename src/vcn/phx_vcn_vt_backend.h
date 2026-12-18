@@ -46,6 +46,13 @@ public:
     // 0 when unknown. The backend clamps the planner to it; 0 means PHXN_VCN_MAX_MC_ARENA. Tests
     // return their fake kernel's budget here instead of touching the real IORegistry.
     virtual uint64_t coherentPoolBytes() { return 0; }
+    // True when the kernel advertises dynamic per-BO VCN GPUVM (HELLO/INFO PHXN_*_VCN_GPUVMB) and
+    // user-space did not opt out (NVMTL_VCN_GPUVM=0). Decode then plans against the dynamic quotas
+    // instead of the 128 MiB coherent arena; false keeps the existing coherent behavior exactly.
+    virtual bool gpuVmBoAvailable() { return false; }
+    // The live dynamic VCN GPUVM pool budget ("phx-vcn-gpuvm-pool-bytes"), or 0 when unknown (
+    // the planner then bounds by the dynamic context/connection quotas).
+    virtual uint64_t gpuVmPoolBytes() { return 0; }
 };
 
 class CvPixelBufferBackend final : public Backend {

@@ -104,15 +104,18 @@ bool validConfig(const UserClientConfig &c) {
         return false;
     if (c.waitTimeoutMs == 0 || c.waitTimeoutMs > PHXN_VCN_MAX_WAIT_MS)
         return false;
-    // Exactly one client-visible address-space mode: the isolated GPUVM Space or the coherent
-    // all-MC VRAM arena. F_MC is the debug-only root linear mode and is never requested here.
-    const uint32_t knownFlags = PHXN_VCN_F_GPUVM | PHXN_VCN_F_COHERENT_MC | PHXN_VCN_F_ENCODE;
+    // Exactly one client-visible address-space mode: the isolated legacy GPUVM Space, the coherent
+    // all-MC VRAM arena, or dynamic per-BO VCN GPUVM. F_MC is debug-only and never requested here.
+    const uint32_t knownFlags =
+        PHXN_VCN_F_GPUVM | PHXN_VCN_F_COHERENT_MC | PHXN_VCN_F_ENCODE | PHXN_VCN_F_GPUVM_BO;
     if ((c.flags & ~knownFlags) != 0)
         return false;
     const bool coherent = (c.flags & PHXN_VCN_F_COHERENT_MC) != 0;
     const bool gpuvm = (c.flags & PHXN_VCN_F_GPUVM) != 0;
-    if (coherent == gpuvm)
-        return false;   // neither mode, or both at once
+    const bool dynamic = (c.flags & PHXN_VCN_F_GPUVM_BO) != 0;
+    if (static_cast<uint32_t>(coherent) + static_cast<uint32_t>(gpuvm) +
+            static_cast<uint32_t>(dynamic) != 1u)
+        return false;   // neither mode, or more than one at once
     return true;
 }
 
@@ -238,6 +241,23 @@ public:
         return bytes;
     }
 
+    uint64_t queryGpuVmPoolBytes() override {
+        io_service_t service =
+            IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PhxBringup"));
+        if (!service)
+            return 0;
+        uint64_t bytes = 0;
+        CFTypeRef value = IORegistryEntryCreateCFProperty(
+            service, CFSTR("phx-vcn-gpuvm-pool-bytes"), kCFAllocatorDefault, 0);
+        if (value) {
+            if (CFGetTypeID(value) == CFNumberGetTypeID())
+                (void)CFNumberGetValue(static_cast<CFNumberRef>(value), kCFNumberSInt64Type, &bytes);
+            CFRelease(value);
+        }
+        IOObjectRelease(service);
+        return bytes;
+    }
+
 private:
     io_connect_t connection_ = IO_OBJECT_NULL;
 };
@@ -259,6 +279,60 @@ uint64_t queryCoherentPoolBytesWith(UserClientOps &ops) { return ops.queryCohere
 uint64_t queryCoherentPoolBytes() {
     std::unique_ptr<UserClientOps> ops = makeIOKitUserClientOps();
     return ops ? ops->queryCoherentPoolBytes() : 0;
+}
+
+uint64_t queryGpuVmPoolBytesWith(UserClientOps &ops) { return ops.queryGpuVmPoolBytes(); }
+
+uint64_t queryGpuVmPoolBytes() {
+    std::unique_ptr<UserClientOps> ops = makeIOKitUserClientOps();
+    return ops ? ops->queryGpuVmPoolBytes() : 0;
+}
+
+bool gpuVmModeEnvAllowed() {
+    const char *v = getenv("NVMTL_VCN_GPUVM");
+    if (v && *v && strcmp(v, "0") == 0)
+        return false;
+    const char *no = getenv("PHXVCNVT_NO_GPUVMB");
+    if (no && *no && strcmp(no, "0") != 0)
+        return false;
+    return true;
+}
+
+bool probeUserClientGpuVmBoWith(UserClientOps &ops, uint64_t *poolBytesOut) {
+    if (poolBytesOut)
+        *poolBytesOut = 0;
+    if (!gpuVmModeEnvAllowed())
+        return false;
+    if (!openFirstService(ops))
+        return false;
+    bool ok = false;
+    uint64_t helloOut[4] = {0};
+    uint32_t helloCount = 4;
+    const uint64_t helloIn[2] = {
+        PHXN_ABI_VERSION, PHXN_HELLO_F_MINOR | PHXN_HELLO_F_VCN | PHXN_HELLO_F_VCN_GPUVMB};
+    if (ops.callScalar(PHXN_SEL_HELLO, helloIn, 2, helloOut, &helloCount) == kIokitSuccess &&
+        helloCount >= 1 &&
+        (helloOut[0] & (PHXN_HELLO_F_VCN | PHXN_HELLO_F_VCN_GPUVMB)) ==
+            (PHXN_HELLO_F_VCN | PHXN_HELLO_F_VCN_GPUVMB)) {
+        phxn_info info{};
+        if (ops.callStruct(PHXN_SEL_QUERYINFO, nullptr, 0, &info, sizeof(info), nullptr, nullptr) ==
+                kIokitSuccess &&
+            (info.flags & PHXN_INFO_VCN) != 0 && (info.flags & PHXN_INFO_VCN_GPUVMB) != 0 &&
+            info.reserved[3] == PHXN_VCN_ABI) {
+            ok = true;
+            if (poolBytesOut)
+                *poolBytesOut = ops.queryGpuVmPoolBytes();
+        }
+    }
+    ops.closeService();
+    return ok;
+}
+
+bool probeUserClientGpuVmBo() {
+    if (!realModeEnabled())
+        return false;
+    std::unique_ptr<UserClientOps> ops = makeIOKitUserClientOps();
+    return ops && probeUserClientGpuVmBoWith(*ops, nullptr);
 }
 
 bool realModeEnabled() {
@@ -307,13 +381,36 @@ bool PhxBringupVcnTransport::open(const UserClientConfig &config) {
         return false;
     }
 
-    // VCN_CTX create. The coherent all-MC arena is the preferred mode. The GPUVM fallback exists for
-    // exactly one reason: a kernel that predates the additive flag answers BadArgument/Unsupported
-    // (the flag is unknown to it), and the GPUVM shape is then used as before. Every other failure —
-    // above all NoResources from a kernel that DOES know the flag (pool exhausted, geometry refused)
-    // — must fail closed. The GPUVM IB path is the known-unfetchable one on this bring-up (the VCN
-    // fetches the IB untranslated, so a GPU VA IB never retires), and silently entering it is what
-    // masked Stage 6H's resource refusal and led to the unretirable submit.
+    // Dynamic VCN GPUVM capability: an additive second HELLO asks for PHXN_HELLO_F_VCN_GPUVMB
+    // and QUERYINFO must also advertise PHXN_INFO_VCN_GPUVMB. A pre-Stage-1 kernel rejects the
+    // unknown HELLO bit; that (and the env opt-out) simply leaves dynamic mode unavailable.
+    bool dynamicCap = false;
+    if (gpuVmModeEnvAllowed()) {
+        const uint64_t dynHelloIn[2] = {PHXN_ABI_VERSION,
+                                        PHXN_HELLO_F_MINOR | PHXN_HELLO_F_VCN |
+                                            PHXN_HELLO_F_VCN_GPUVMB};
+        uint64_t dynHelloOut[4] = {0};
+        uint32_t dynHelloCount = 4;
+        if (ops_->callScalar(PHXN_SEL_HELLO, dynHelloIn, 2, dynHelloOut, &dynHelloCount) ==
+                kIokitSuccess &&
+            dynHelloCount >= 1 &&
+            (dynHelloOut[0] & (PHXN_HELLO_F_VCN | PHXN_HELLO_F_VCN_GPUVMB)) ==
+                (PHXN_HELLO_F_VCN | PHXN_HELLO_F_VCN_GPUVMB) &&
+            (info.flags & (PHXN_INFO_VCN | PHXN_INFO_VCN_GPUVMB)) ==
+                (PHXN_INFO_VCN | PHXN_INFO_VCN_GPUVMB) &&
+            info.reserved[3] == PHXN_VCN_ABI)
+            dynamicCap = true;
+    }
+
+    // VCN_CTX create. Mode preference:
+    //   * explicit PHXN_VCN_F_GPUVM_BO, or a decode context on a kernel advertising dynamic mode:
+    //     try the dynamic per-BO mode first. A flag-unknown refusal falls back to coherent;
+    //     NoResources and every runtime failure fail closed.
+    //   * PHXN_VCN_F_COHERENT_MC (and F_ENCODE, which stays coherent): the Stage 6E coherent arena;
+    //     a flag-unknown refusal on a decode context falls back to legacy GPUVM as before.
+    //   * PHXN_VCN_F_GPUVM: legacy client GPUVM Space path unchanged when dynamic is unavailable.
+    // The legacy GPUVM IB path is known-unfetchable on the live bring-up, so resource refusals
+    // never retry another mode.
     struct CreateAttempt {
         int ioReturn = kIokitNotReady;
         phxn_vcn_ctx_out out{};
@@ -337,11 +434,11 @@ bool PhxBringupVcnTransport::open(const UserClientConfig &config) {
                      attempt.out.status == kPhxStatusOk && attempt.out.handle != 0;
         return attempt.ok;
     };
-    const auto coherentFlagUnknown = [](const CreateAttempt &attempt) {
+    const auto flagUnknown = [](const CreateAttempt &attempt) {
         // A pre-flag kernel either rejects the selector call outright with an argument/unsupported
         // IOReturn, or returns the core Status in ctx_out without a handle. NoResources, NoMemory,
         // Busy, NotReady, a timeout, a permission error or a malformed successful reply are all
-        // resource/runtime failures and MUST NOT be retried as GPUVM.
+        // resource/runtime failures and MUST NOT be retried in another mode.
         if (attempt.ioReturn == kIokitBadArgument || attempt.ioReturn == kIokitUnsupported)
             return true;
         return attempt.ioReturn == kIokitSuccess && attempt.out.handle == 0 &&
@@ -350,44 +447,116 @@ bool PhxBringupVcnTransport::open(const UserClientConfig &config) {
     };
 
     phxn_vcn_ctx_out created{};
-    const bool wantCoherent = (config.flags & PHXN_VCN_F_COHERENT_MC) != 0;
     const bool wantEncode = (config.flags & PHXN_VCN_F_ENCODE) != 0;
-    CreateAttempt first{};
-    if (!createOnce(config.flags, first)) {
-        if (!wantCoherent || wantEncode || !coherentFlagUnknown(first)) {
+    const bool requestedDynamic = (config.flags & PHXN_VCN_F_GPUVM_BO) != 0;
+    const bool requestedCoherent = (config.flags & PHXN_VCN_F_COHERENT_MC) != 0;
+    const bool requestedLegacy = !requestedDynamic && !requestedCoherent;
+    const uint32_t encodeBit = wantEncode ? PHXN_VCN_F_ENCODE : 0u;
+    const uint32_t dynamicFlags = PHXN_VCN_F_GPUVM_BO | encodeBit;
+    const uint32_t coherentFlags = PHXN_VCN_F_COHERENT_MC | encodeBit;
+    const uint32_t legacyFlags = PHXN_VCN_F_GPUVM | encodeBit;
+    const bool envAllowed = gpuVmModeEnvAllowed();
+    // An explicit legacy F_GPUVM request is honoured as before; otherwise a decode context (or an
+    // explicit F_GPUVM_BO request) prefers dynamic mode whenever the kernel advertises it.
+    const bool tryDynamic =
+        envAllowed && !wantEncode && (requestedDynamic || (!requestedLegacy && dynamicCap));
+    bool dynamic = false, coherent = false;
+    const auto releaseCreated = [&]() {
+        if (created.handle != 0) {
+            uint64_t h = created.handle;
+            (void)ops_->callScalar(PHXN_SEL_VCN_CTX_RELEASE, &h, 1, nullptr, nullptr);
+        }
+        ops_->closeService();
+    };
+    const auto adopt = [&](const phxn_vcn_ctx_out &out) {
+        created = out;
+        dynamic = (created.reserved & PHXN_VCN_CTX_F_GPUVM_BO) != 0;
+        coherent = (created.reserved & PHXN_VCN_CTX_F_MC_ARENA) != 0;
+    };
+
+    if (tryDynamic) {
+        CreateAttempt first{};
+        if (createOnce(dynamicFlags, first)) {
+            adopt(first.out);
+            if (!dynamic) {   // a dynamic attempt must report the output-only dynamic flag
+                releaseCreated();
+                return false;
+            }
+        } else if (flagUnknown(first)) {
+            CreateAttempt fallback{};
+            // A dynamic request falls back to the coherent arena (never to the legacy GPUVM path).
+            if (!createOnce(coherentFlags, fallback)) {
+                ops_->closeService();
+                return false;
+            }
+            adopt(fallback.out);
+            if (!coherent) {
+                releaseCreated();
+                return false;
+            }
+        } else {
             ops_->closeService();
             return false;
         }
-        CreateAttempt fallback{};
-        if (!createOnce(PHXN_VCN_F_GPUVM, fallback)) {
+    } else if (requestedCoherent || requestedDynamic) {
+        // Coherent path: explicit coherent request, encoder (stays coherent), or an env opt-out
+        // that forced an explicit GPUVM_BO request onto the fallback path.
+        CreateAttempt first{};
+        if (createOnce(coherentFlags, first)) {
+            adopt(first.out);
+            if (!coherent && !dynamic) {
+                releaseCreated();
+                return false;
+            }
+        } else if (!wantEncode && flagUnknown(first)) {
+            CreateAttempt fallback{};
+            if (!createOnce(legacyFlags, fallback)) {
+                ops_->closeService();
+                return false;
+            }
+            adopt(fallback.out);
+        } else {
             ops_->closeService();
             return false;
         }
-        created = fallback.out;
     } else {
-        created = first.out;
+        // Explicit legacy client GPUVM request (decoder/plugin never relies on this live path).
+        CreateAttempt first{};
+        if (!createOnce(legacyFlags, first)) {
+            ops_->closeService();
+            return false;
+        }
+        adopt(first.out);
     }
 
-    // The Device reports the mode it actually created through the output-only flag and the arena.
-    const bool coherent = (created.reserved & PHXN_VCN_CTX_F_MC_ARENA) != 0;
+    if (dynamic && (created.arena_va != 0 || created.arena_bytes != 0 || created.vmid != 0 ||
+                    created.handle == 0)) {
+        releaseCreated();
+        return false;
+    }
     if (coherent &&
         (created.arena_va == 0 || created.arena_bytes == 0 ||
          created.arena_bytes > PHXN_VCN_MAX_MC_ARENA || created.vmid != 0)) {
-        uint64_t in = created.handle;
-        (void)ops_->callScalar(PHXN_SEL_VCN_CTX_RELEASE, &in, 1, nullptr, nullptr);
-        ops_->closeService();
+        releaseCreated();
         return false;
     }
 
     config_ = config;
-    config_.flags = (coherent ? PHXN_VCN_F_COHERENT_MC : PHXN_VCN_F_GPUVM) |
-                    (config.flags & PHXN_VCN_F_ENCODE);
+    config_.flags = (dynamic ? PHXN_VCN_F_GPUVM_BO
+                             : (coherent ? PHXN_VCN_F_COHERENT_MC : PHXN_VCN_F_GPUVM)) |
+                    encodeBit;
     contextHandle_ = created.handle;
     vmid_ = created.vmid;
     coherentMc_ = coherent;
+    dynamicBo_ = dynamic;
     if (coherent) {
         arenaVa_ = created.arena_va;
         arenaBytes_ = created.arena_bytes;
+        arenaCursor_ = 0;
+        nextVa_ = 0;
+    } else if (dynamic) {
+        arenaVa_ = 0;
+        arenaBytes_ = 0;
         arenaCursor_ = 0;
         nextVa_ = 0;
     } else {
@@ -419,6 +588,7 @@ void PhxBringupVcnTransport::close() {
     open_ = false;
     fault_ = 0;
     coherentMc_ = false;
+    dynamicBo_ = false;
     arenaVa_ = 0;
     arenaBytes_ = 0;
     arenaCursor_ = 0;
@@ -438,10 +608,35 @@ void PhxBringupVcnTransport::releaseContext() {
     contextHandle_ = 0;
 }
 
+int PhxBringupVcnTransport::gpuVmFree(uint32_t boHandle) {
+    if (!ops_ || boHandle == 0 || contextHandle_ == 0)
+        return -ENOTCONN;
+    phxn_vcn_bo req{};
+    req.abi = PHXN_VCN_ABI;
+    req.handle = contextHandle_;
+    req.op = PHXN_VCN_BO_OP_FREE;
+    req.bo_handle = boHandle;
+    phxn_vcn_bo rep{};
+    const int kr = ops_->callStruct(PHXN_SEL_VCN_BO, &req, sizeof(req), &rep, sizeof(rep), nullptr,
+                                    nullptr);
+    if (kr != kIokitSuccess)
+        return errnoFor(kr);
+    if (rep.status == kPhxStatusOk || rep.status == 4u)   // Ok or NotFound (already gone)
+        return 0;
+    return rep.status == kPhxStatusUnsupported ? -ENOTSUP : -EIO;
+}
+
 void PhxBringupVcnTransport::freeLive(LiveBuffer &b) {
     if (!ops_)
         return;
-    if (coherentMc_) {
+    if (b.dynamic) {
+        // Dynamic GPUVM: free the CPU staging shadow and ask selector 130 to release the kernel
+        // BO. The kernel quarantines it instead of freeing if the GPU may still DMA it.
+        free(b.cpu);
+        b.cpu = nullptr;
+        if (b.vcnBoHandle != 0)
+            (void)gpuVmFree(b.vcnBoHandle);
+    } else if (coherentMc_) {
         // No kernel BO and no mmap in coherent mode: the arena belongs to the context and is
         // returned by VCN_CTX_RELEASE; only the CPU staging shadow is ours.
         free(b.cpu);
@@ -460,6 +655,8 @@ void PhxBringupVcnTransport::freeLive(LiveBuffer &b) {
     b.size = 0;
     b.va = 0;
     b.arenaOffset = 0;
+    b.vcnBoHandle = 0;
+    b.dynamic = false;
 }
 
 PhxBringupVcnTransport::LiveBuffer *PhxBringupVcnTransport::find(uint32_t handle) {
@@ -473,6 +670,11 @@ PhxBringupVcnTransport::LiveBuffer *PhxBringupVcnTransport::find(uint32_t handle
 }
 
 Transport::Buffer PhxBringupVcnTransport::allocate(uint64_t size, uint32_t alignment) {
+    return allocateInternal(size, alignment, false);
+}
+
+Transport::Buffer PhxBringupVcnTransport::allocateInternal(uint64_t size, uint32_t alignment,
+                                                           bool executable) {
     Buffer result{};
     if (!open_ || fault_ != 0 || !ops_)
         return result;
@@ -484,6 +686,50 @@ Transport::Buffer PhxBringupVcnTransport::allocate(uint64_t size, uint32_t align
         return result;
 
     const uint64_t limitedSize = alignUp(size, kVmPageSize);
+    if (limitedSize == 0 || limitedSize > PHXN_VCN_MAX_ARENA)
+        return result;
+
+    if (dynamicBo_) {
+        // Dynamic per-BO VCN GPUVM (selector 130). The kernel validates size/alignment and maps
+        // the BO in the shared VCN page table; the returned VA is what the IB names. Each BO has
+        // a zeroed CPU staging shadow; selector 131 moves bytes through the shared Sys staging BO.
+        if (limitedSize > PHXN_VCN_MAX_BO_BYTES)
+            return result;
+        const uint32_t boAlign = alignment < kVmPageSize ? kVmPageSize : alignment;
+        uint8_t *cpu = static_cast<uint8_t *>(calloc(1, static_cast<size_t>(limitedSize)));
+        if (!cpu)
+            return result;
+        phxn_vcn_bo req{};
+        req.abi = PHXN_VCN_ABI;
+        req.handle = contextHandle_;
+        req.op = PHXN_VCN_BO_OP_CREATE;
+        req.flags = PHXN_VCN_BO_F_READ | PHXN_VCN_BO_F_WRITE |
+                    (executable ? PHXN_VCN_BO_F_EXEC : 0u);
+        req.size = limitedSize;
+        req.alignment = boAlign;
+        phxn_vcn_bo rep{};
+        const int kr = ops_->callStruct(PHXN_SEL_VCN_BO, &req, sizeof(req), &rep, sizeof(rep),
+                                        nullptr, nullptr);
+        if (kr != kIokitSuccess || rep.status != kPhxStatusOk || rep.bo_handle == 0 ||
+            rep.va == 0 || (rep.va & (kVmPageSize - 1u)) != 0 || rep.size != limitedSize ||
+            rep.size > PHXN_VCN_MAX_BO_BYTES) {
+            free(cpu);
+            return result;
+        }
+        LiveBuffer live{};
+        live.va = rep.va;
+        live.cpu = cpu;
+        live.size = limitedSize;
+        live.handle = rep.bo_handle;
+        live.vcnBoHandle = rep.bo_handle;
+        live.dynamic = true;
+        buffers_.push_back(live);
+        result.va = live.va;
+        result.cpu = live.cpu;
+        result.size = live.size;
+        result.handle = live.handle;
+        return result;
+    }
 
     if (coherentMc_) {
         // Sequential sub-allocation inside [arenaVa_, arenaVa_ + arenaBytes_). Every buffer keeps a
@@ -591,8 +837,9 @@ void PhxBringupVcnTransport::release(const Buffer &b) {
     // space its predecessor just returned instead of exhausting the arena.
     const uint64_t releasedStart = live->arenaOffset;
     const uint64_t releasedEnd = releasedStart + live->size;
+    const bool wasCoherent = coherentMc_ && !live->dynamic;
     freeLive(*live);
-    if (coherentMc_ && releasedEnd == arenaCursor_)
+    if (wasCoherent && releasedEnd == arenaCursor_)
         arenaCursor_ = releasedStart;
     for (size_t i = 0; i < buffers_.size(); i++) {
         if (buffers_[i].handle == 0) {
@@ -603,7 +850,7 @@ void PhxBringupVcnTransport::release(const Buffer &b) {
 }
 
 void PhxBringupVcnTransport::flushCpuWrites(const Buffer &buf, uint64_t off, uint64_t len) {
-    if (coherentMc_) {
+    if (dynamicBo_ || coherentMc_) {
         if (len == 0)
             return;
         LiveBuffer *live = find(buf.handle);
@@ -611,7 +858,8 @@ void PhxBringupVcnTransport::flushCpuWrites(const Buffer &buf, uint64_t off, uin
             fault_ = -EINVAL;
             return;
         }
-        const int rc = arenaIo(*live, off, len, true);
+        const int rc = dynamicBo_ ? gpuVmIo(*live, off, len, true)
+                                  : arenaIo(*live, off, len, true);
         if (rc != 0) {
             fault_ = rc;
             quarantineAll();
@@ -630,18 +878,90 @@ int PhxBringupVcnTransport::readback(const Buffer &buf, uint64_t off, uint64_t l
         return -ENOTCONN;
     if (fault_ != 0)
         return fault_;
-    // The GPUVM BO's CPU mapping aliases the device memory, so there is nothing to copy.
-    if (!coherentMc_ || len == 0)
+    // Legacy GPUVM BOs map the device memory directly, so there is nothing to copy.
+    if (!coherentMc_ && !dynamicBo_)
+        return 0;
+    if (len == 0)
         return 0;
     LiveBuffer *live = find(buf.handle);
     if (!live || live->quarantined)
         return -EINVAL;
-    const int rc = arenaIo(*live, off, len, false);
+    if (off > live->size || len > live->size - off)
+        return -EINVAL;
+    const int rc = dynamicBo_ ? gpuVmIo(*live, off, len, false)
+                              : arenaIo(*live, off, len, false);
     if (rc != 0) {
         fault_ = rc;
         quarantineAll();
     }
     return rc;
+}
+
+int PhxBringupVcnTransport::gpuVmIo(LiveBuffer &b, uint64_t off, uint64_t len, bool toVm) {
+    if (!ops_ || !b.dynamic || len == 0)
+        return 0;
+    if (off > b.size || len > b.size - off)
+        return -EINVAL;
+    // Selector 131 requires 4-byte-aligned BO and staging offsets. Round the start down to the
+    // 4-byte boundary inside the same buffer (head bytes stay in the shadow and are written back
+    // unchanged) and split at the staging BO size, like the coherent selector-127 path. Dynamic
+    // mode has no 126 fallback: a staging allocation failure or a selector-131 refusal fails
+    // closed (the caller sets fault_ and quarantines the buffers).
+    const uint64_t cur0 = off & ~3ull;
+    const uint64_t end = off + len;
+    if (!ensureStaging(end - cur0))
+        return -ENOMEM;
+    uint64_t cur = cur0;
+    while (cur < end) {
+        uint64_t chunk = end - cur;
+        if (chunk > staging_.size)
+            chunk = staging_.size;
+        if (chunk > PHXN_VCN_BO_IO_MAX)
+            chunk = PHXN_VCN_BO_IO_MAX;
+        if (chunk == 0)
+            return -EINVAL;
+        const int rc = gpuVmIoChunk(b.vcnBoHandle, cur, b.cpu + cur, static_cast<uint32_t>(chunk),
+                                    toVm);
+        if (rc != 0)
+            return rc;
+        cur += chunk;
+    }
+    return 0;
+}
+
+int PhxBringupVcnTransport::gpuVmIoChunk(uint32_t boHandle, uint64_t boOffset, uint8_t *data,
+                                         uint32_t bytes, bool toVm) {
+    if (!ops_ || !data || bytes == 0 || bytes > PHXN_VCN_BO_IO_MAX || (boOffset & 3ull))
+        return -EINVAL;
+    if (staging_.handle == 0 || !staging_.cpu || bytes > staging_.size)
+        return -EBUSY;
+    phxn_vcn_bo_io io{};
+    io.handle = contextHandle_;
+    io.op = toVm ? PHXN_VCN_BO_IO_STAGING_TO_BO : PHXN_VCN_BO_IO_BO_TO_STAGING;
+    io.bo_handle = boHandle;
+    io.staging_handle = staging_.handle;
+    io.bo_offset = boOffset;
+    io.staging_offset = 0;
+    io.bytes = bytes;
+    if (toVm)
+        memcpy(staging_.cpu, data, bytes);
+    phxn_vcn_bo_io reply{};
+    const int kr = ops_->callStruct(PHXN_SEL_VCN_BO_IO, &io, sizeof(io), &reply, sizeof(reply),
+                                    nullptr, nullptr);
+    if (kr != kIokitSuccess)
+        return errnoFor(kr);
+    if (reply.status != kPhxStatusOk || reply.copied != bytes) {
+        if (reply.status == kPhxStatusBadArgument)
+            return -EINVAL;
+        if (reply.status == kPhxStatusUnsupported)
+            return -ENOTSUP;
+        if (reply.status == 4u)
+            return -ENOENT;
+        return -EIO;
+    }
+    if (!toVm)
+        memcpy(data, staging_.cpu, bytes);
+    return 0;
 }
 
 int PhxBringupVcnTransport::arenaIo(LiveBuffer &b, uint64_t off, uint64_t len, bool toArena) {
@@ -839,7 +1159,8 @@ bool PhxBringupVcnTransport::ensureIbBuffer(uint32_t bytes) {
     }
     if (bytes > kIbBufferBytes)
         return false;
-    ib_ = allocate(kIbBufferBytes, kVmPageSize);
+    // The IB is the VCN's code-fetch buffer: in dynamic GPUVM mode its BO must carry EXEC.
+    ib_ = allocateInternal(kIbBufferBytes, kVmPageSize, true);
     return ib_.handle != 0;
 }
 

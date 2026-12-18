@@ -85,6 +85,53 @@ struct FakeKernel {
     std::vector<BulkIo> bulkIos;           // every selector-127 copy the transport issued
     std::vector<uint32_t> waitTimeouts;    // timeout_ms of every selector-123 call
     std::vector<uint32_t> ctxCreateFlags;  // flags of every VCN_CTX CREATE attempt
+    // Dynamic per-BO VCN GPUVM (Stage 2). `gpuVmAvailable` models a kernel with
+    // debug.phx_vcn_gpuvm=1: HELLO grants PHXN_HELLO_F_VCN_GPUVMB, QUERYINFO advertises
+    // PHXN_INFO_VCN_GPUVMB and VCN_CTX accepts PHXN_VCN_F_GPUVM_BO. The create-failure flags model
+    // the flag-unknown/gate-off and resource refusals the transport must handle.
+    bool gpuVmAvailable = false;
+    bool gpuVmCreateFails = false;        // flag unknown / gate off: kIOReturnUnsupported
+    bool gpuVmCreateNoResources = false;  // ctx_out.status = NoResources, no handle
+    bool gpuVmCreateIoNoResources = false;
+    bool gpuVmBoCreateNoResources = false;
+    bool gpuVmBoIoUnsupported = false;
+    bool gpuVmBoIoFails = false;
+    uint64_t gpuVmPoolBytes = 0;          // property phx-vcn-gpuvm-pool-bytes (0 = unknown)
+    bool dynamicContext = false;
+    struct VcnBo {
+        bool live = true;
+        uint64_t size = 0;
+        uint64_t va = 0;
+        uint32_t flags = 0;
+        std::vector<uint8_t> data;   // lazily allocated on first selector-131 I/O
+    };
+    std::map<uint32_t, VcnBo> vcnBos;     // connection-local BO handle -> record
+    uint32_t nextVcnBoHandle = 1;
+    uint64_t nextVcnBoVa = 0x0000010000000000ull;   // kVcnGpuVmVaBase (1 TiB)
+    struct VcnBoIo {
+        uint32_t op = 0;
+        uint32_t boHandle = 0;
+        uint32_t stagingHandle = 0;
+        uint32_t bytes = 0;
+        uint64_t boOffset = 0;
+        uint64_t stagingOffset = 0;
+    };
+    std::vector<VcnBoIo> vcnBoIos;
+    std::vector<uint32_t> freedVcnBos;    // selector-130 FREE accepted for a live BO
+    std::vector<uint32_t> createdVcnBos;  // selector-130 CREATE handles issued
+    VcnBo *findVcnBo(uint32_t handle) {
+        const auto it = vcnBos.find(handle);
+        return it == vcnBos.end() || !it->second.live ? nullptr : &it->second;
+    }
+    VcnBo *vcnBoForVa(uint64_t va) {
+        for (auto &entry : vcnBos)
+            if (entry.second.live && entry.second.va == va) return &entry.second;
+        return nullptr;
+    }
+    void ensureVcnBoData(VcnBo &bo) {
+        if (bo.data.size() != bo.size)
+            bo.data.assign(static_cast<size_t>(bo.size), 0);
+    }
     uint32_t nextHandle = 1;
     uint64_t nextVa = 0x1000000000ull;
     uint64_t nextArenaVa = 0x8000000000ull;
@@ -152,12 +199,17 @@ public:
             if (inCount != 2 || in[0] != PHXN_ABI_VERSION)
                 return kDenied;
             const uint32_t flags = static_cast<uint32_t>(in[1]);
-            if ((flags & ~(PHXN_HELLO_F_MINOR | PHXN_HELLO_F_VCN)) != 0)
+            const uint32_t allowed = PHXN_HELLO_F_MINOR | PHXN_HELLO_F_VCN |
+                                     (kernel_.gpuVmAvailable ? PHXN_HELLO_F_VCN_GPUVMB : 0u);
+            if ((flags & ~allowed) != 0)
                 return kDenied;
             if (out && outCount && *outCount >= 4) {
                 out[0] = PHXN_ABI_VERSION | (static_cast<uint64_t>(PHXN_ABI_MINOR) << 16);
                 if (kernel_.advertiseVcn)
                     out[0] |= PHXN_HELLO_F_VCN;
+                if (kernel_.advertiseVcn && kernel_.gpuVmAvailable &&
+                    (flags & PHXN_HELLO_F_VCN_GPUVMB))
+                    out[0] |= PHXN_HELLO_F_VCN_GPUVMB;
                 out[1] = 36;
                 out[2] = PHXN_MAX_IBS;
                 out[3] = PHXN_VMID;
@@ -186,6 +238,13 @@ public:
                 return kDenied;
             kernel_.contextHandle = 0;
             kernel_.coherentContext = false;
+            kernel_.dynamicContext = false;
+            for (auto &entry : kernel_.vcnBos) {
+                if (entry.second.live) {
+                    entry.second.live = false;
+                    kernel_.freedVcnBos.push_back(entry.first);
+                }
+            }
             kernel_.arenaVa = 0;
             kernel_.arenaBytes = 0;
             kernel_.arena.clear();
@@ -212,6 +271,8 @@ public:
             info.vmid = PHXN_VMID;
             if (kernel_.advertiseVcn) {
                 info.flags = PHXN_INFO_VCN;
+                if (kernel_.gpuVmAvailable)
+                    info.flags |= PHXN_INFO_VCN_GPUVMB;
                 info.reserved[3] = PHXN_VCN_ABI;
             }
             memcpy(out, &info, sizeof(info));
@@ -272,7 +333,45 @@ public:
                 result->status = EINVAL;
                 return kOk;
             }
+            const bool wantDynamic = (create->flags & PHXN_VCN_F_GPUVM_BO) != 0;
             const bool wantCoherent = (create->flags & PHXN_VCN_F_COHERENT_MC) != 0;
+            if (wantDynamic && wantCoherent)
+                return kDenied;
+            if (wantDynamic) {
+                if (!kernel_.gpuVmAvailable || kernel_.gpuVmCreateFails)
+                    return kUnsupported;   // old kernel / gate off: flag unknown
+                if (kernel_.gpuVmCreateIoNoResources)
+                    return kNoResources;
+                if (kernel_.gpuVmCreateNoResources) {
+                    auto *result = static_cast<phxn_vcn_ctx_out *>(out);
+                    memset(result, 0, sizeof(*result));
+                    result->status = kStatusNoResources;
+                    return kOk;
+                }
+                kernel_.contextHandle = 1;
+                kernel_.liveContexts++;
+                kernel_.coherentContext = false;
+                kernel_.dynamicContext = true;
+                kernel_.arena.clear();
+                kernel_.arenaBytes = 0;
+                kernel_.arenaVa = 0;
+                kernel_.vmid = 0;
+                kernel_.buffers.clear();
+                kernel_.vcnBos.clear();
+                kernel_.freedVcnBos.clear();
+                kernel_.createdVcnBos.clear();
+                phxn_vcn_ctx_out result{};
+                result.handle = kernel_.contextHandle;
+                result.ring_dwords = create->ring_dwords ? create->ring_dwords : 1024;
+                result.power_state = 1;
+                result.status = 0;
+                result.vmid = 0;
+                result.arena_bytes = 0;
+                result.arena_va = 0;
+                result.reserved = PHXN_VCN_CTX_F_GPUVM_BO;
+                memcpy(out, &result, sizeof(result));
+                return kOk;
+            }
             if (wantCoherent && kernel_.arenaCreateFails)
                 return kUnsupported;   // a pre-flag kernel does not know the additive flag
             if (wantCoherent && kernel_.arenaCreateIoNoResources)
@@ -300,6 +399,8 @@ public:
             result.wb_va = 0;
             result.doorbell_offset = 0;
             kernel_.buffers.clear();
+            kernel_.vcnBos.clear();
+            kernel_.dynamicContext = false;
             if (wantCoherent) {
                 // Kernel-owned, page-rounded, physically-contiguous arena; vmid 0 and the output flag.
                 const uint64_t bytes = FakeKernel::coherentArenaBytes(*create);
@@ -333,7 +434,15 @@ public:
                 submit->timeout_ms == 0 || submit->timeout_ms > PHXN_VCN_MAX_WAIT_MS)
                 return kDenied;
             const uint32_t *ibDw = nullptr;
-            if (kernel_.coherentContext) {
+            if (kernel_.dynamicContext) {
+                // Dynamic VCN GPUVM: the IB VA must be a live BO carrying EXEC and uploaded data.
+                FakeKernel::VcnBo *ib = kernel_.vcnBoForVa(submit->ib_va);
+                const uint64_t ibBytes = static_cast<uint64_t>(submit->ib_dwords) * 4ull;
+                if (!ib || (ib->flags & PHXN_VCN_BO_F_EXEC) == 0 || ibBytes > ib->size ||
+                    ib->data.size() < static_cast<size_t>(ibBytes))
+                    return kDenied;
+                ibDw = reinterpret_cast<const uint32_t *>(ib->data.data());
+            } else if (kernel_.coherentContext) {
                 // Coherent all-MC: ib_va is an MC address inside this context's arena. There is no
                 // BO, no GPUVM mapping and no executable-bit check, exactly like the live kernel.
                 const uint64_t ibBytes = static_cast<uint64_t>(submit->ib_dwords) * 4ull;
@@ -367,7 +476,14 @@ public:
             kernel_.lastIb.assign(ibDw, ibDw + submit->ib_dwords);
             if (kernel_.paintOnSubmit) {
                 // Stand in for the GPU writing the decoded picture.
-                if (kernel_.coherentContext) {
+                if (kernel_.dynamicContext) {
+                    for (auto &entry : kernel_.vcnBos) {
+                        if (!entry.second.live) continue;
+                        kernel_.ensureVcnBoData(entry.second);
+                        memset(entry.second.data.data(), kernel_.paintByte,
+                               entry.second.data.size());
+                    }
+                } else if (kernel_.coherentContext) {
                     if (!kernel_.arena.empty())
                         memset(kernel_.arena.data(), kernel_.paintByte, kernel_.arena.size());
                 } else {
@@ -495,6 +611,155 @@ public:
                                    bulk->arena_offset, bulk->bo_offset});
             return kOk;
         }
+        if (selector == PHXN_SEL_VCN_BO) {
+            if (!in || inSize != sizeof(phxn_vcn_bo) || !out || outSize != sizeof(phxn_vcn_bo))
+                return kDenied;
+            const auto *req = static_cast<const phxn_vcn_bo *>(in);
+            auto *reply = static_cast<phxn_vcn_bo *>(out);
+            memset(reply, 0, sizeof(*reply));
+            reply->abi = req->abi;
+            reply->handle = req->handle;
+            reply->op = req->op;
+            reply->flags = req->flags;
+            reply->size = req->size;
+            reply->alignment = req->alignment;
+            reply->va = req->va;
+            reply->bo_handle = req->bo_handle;
+            if (!kernel_.gpuVmAvailable)
+                return kUnsupported;
+            const auto refuse = [&](uint32_t status) {
+                reply->va = 0;
+                reply->bo_handle = 0;
+                reply->size = 0;
+                reply->status = status;
+                return kOk;
+            };
+            if (req->abi != PHXN_VCN_ABI || req->op < PHXN_VCN_BO_OP_CREATE ||
+                req->op > PHXN_VCN_BO_OP_QUERY)
+                return refuse(kStatusBadArgument);
+            for (uint32_t i = 0; i < 4; i++)
+                if (req->reserved[i] != 0) return refuse(kStatusBadArgument);
+            if (req->handle != kernel_.contextHandle || !kernel_.dynamicContext)
+                return refuse(kStatusBadArgument);
+            if (req->op == PHXN_VCN_BO_OP_CREATE) {
+                if (req->flags & ~(PHXN_VCN_BO_F_EXEC | PHXN_VCN_BO_F_READ | PHXN_VCN_BO_F_WRITE |
+                                   PHXN_VCN_BO_F_NO_HIGH_UMA))
+                    return refuse(kStatusBadArgument);
+                if (req->size == 0 || req->size > PHXN_VCN_MAX_BO_BYTES)
+                    return refuse(kStatusBadArgument);
+                if (req->alignment != 0 &&
+                    (req->alignment < 4096ull || req->alignment > (2ull << 20) ||
+                     (req->alignment & (req->alignment - 1ull)) != 0))
+                    return refuse(kStatusBadArgument);
+                const uint64_t rounded = (req->size + 4095ull) & ~4095ull;
+                if (rounded == 0 || rounded > PHXN_VCN_MAX_BO_BYTES)
+                    return refuse(kStatusBadArgument);
+                uint64_t total = 0;
+                for (const auto &entry : kernel_.vcnBos)
+                    if (entry.second.live) total += entry.second.size;
+                if (kernel_.gpuVmBoCreateNoResources ||
+                    total + rounded > PHXN_VCN_BO_CONN_CAP ||
+                    total + rounded > PHXN_VCN_BO_CTX_CAP)
+                    return refuse(kStatusNoResources);
+                uint32_t handle = 0;
+                for (uint32_t cand = 1; cand <= PHXN_VCN_MAX_BO_PER_CONN && !handle; cand++) {
+                    bool used = false;
+                    for (const auto &entry : kernel_.vcnBos)
+                        if (entry.first == cand) used = true;
+                    if (!used) handle = cand;
+                }
+                if (!handle) return refuse(kStatusNoResources);
+                const uint64_t align = req->alignment ? req->alignment : 4096ull;
+                const uint64_t va = (kernel_.nextVcnBoVa + align - 1ull) & ~(align - 1ull);
+                kernel_.nextVcnBoVa = va + rounded;
+                FakeKernel::VcnBo bo;
+                bo.live = true;
+                bo.size = rounded;
+                bo.va = va;
+                bo.flags = req->flags;
+                kernel_.vcnBos[handle] = bo;
+                kernel_.createdVcnBos.push_back(handle);
+                reply->size = rounded;
+                reply->va = va;
+                reply->bo_handle = handle;
+                reply->status = kStatusOk;
+                return kOk;
+            }
+            const uint32_t boHandle = req->bo_handle;
+            if (req->flags != 0 || boHandle == 0)
+                return refuse(kStatusBadArgument);
+            auto it = kernel_.vcnBos.find(boHandle);
+            if (it == kernel_.vcnBos.end() || !it->second.live)
+                return refuse(kStatusNotFound);
+            if (req->op == PHXN_VCN_BO_OP_QUERY) {
+                reply->size = it->second.size;
+                reply->va = it->second.va;
+                reply->bo_handle = boHandle;
+                reply->status = kStatusOk;
+                return kOk;
+            }
+            // FREE
+            it->second.live = false;
+            kernel_.freedVcnBos.push_back(boHandle);
+            reply->bo_handle = boHandle;
+            reply->status = kStatusOk;
+            return kOk;
+        }
+        if (selector == PHXN_SEL_VCN_BO_IO) {
+            if (!kernel_.gpuVmAvailable)
+                return kUnsupported;
+            if (!in || inSize != sizeof(phxn_vcn_bo_io) || !out || outSize != sizeof(phxn_vcn_bo_io))
+                return kDenied;
+            const auto *io = static_cast<const phxn_vcn_bo_io *>(in);
+            auto *reply = static_cast<phxn_vcn_bo_io *>(out);
+            memset(reply, 0, sizeof(*reply));
+            reply->handle = io->handle;
+            reply->op = io->op;
+            reply->bo_handle = io->bo_handle;
+            reply->staging_handle = io->staging_handle;
+            reply->bo_offset = io->bo_offset;
+            reply->staging_offset = io->staging_offset;
+            reply->bytes = io->bytes;
+            const auto refuse = [&](uint32_t status) {
+                reply->status = status;
+                reply->copied = 0;
+                return kOk;
+            };
+            if (kernel_.gpuVmBoIoUnsupported)
+                return kUnsupported;
+            for (uint32_t i = 0; i < 3; i++)
+                if (io->reserved[i] != 0) return refuse(kStatusBadArgument);
+            if ((io->op != PHXN_VCN_BO_IO_BO_TO_STAGING && io->op != PHXN_VCN_BO_IO_STAGING_TO_BO) ||
+                io->bytes == 0 || io->bytes > PHXN_VCN_BO_IO_MAX || (io->bo_offset & 3ull) ||
+                (io->staging_offset & 3ull) || io->bo_handle == 0 || io->staging_handle == 0)
+                return refuse(kStatusBadArgument);
+            if (io->handle != kernel_.contextHandle || !kernel_.dynamicContext)
+                return refuse(kStatusBadArgument);
+            KernelBuffer *staging = kernel_.find(io->staging_handle);
+            if (!staging || !staging->live || !staging->cpu ||
+                io->staging_offset > staging->size ||
+                io->bytes > staging->size - io->staging_offset)
+                return refuse(kStatusNotFound);
+            FakeKernel::VcnBo *bo = kernel_.findVcnBo(io->bo_handle);
+            if (!bo) return refuse(kStatusNotFound);
+            if (io->bo_offset > bo->size || io->bytes > bo->size - io->bo_offset)
+                return refuse(kStatusBadArgument);
+            if (kernel_.gpuVmBoIoFails)
+                return refuse(8u);   // Faulted
+            kernel_.ensureVcnBoData(*bo);
+            if (io->op == PHXN_VCN_BO_IO_BO_TO_STAGING)
+                memcpy(staging->cpu + io->staging_offset, bo->data.data() + io->bo_offset,
+                       io->bytes);
+            else
+                memcpy(bo->data.data() + io->bo_offset, staging->cpu + io->staging_offset,
+                       io->bytes);
+            reply->status = kStatusOk;
+            reply->copied = io->bytes;
+            kernel_.vcnBoIos.push_back(FakeKernel::VcnBoIo{io->op, io->bo_handle,
+                                                           io->staging_handle, io->bytes,
+                                                           io->bo_offset, io->staging_offset});
+            return kOk;
+        }
         return kDenied;  // DBG_* / STAGE_FW and anything else is a transport bug
     }
 
@@ -515,6 +780,7 @@ public:
     // The fake kernel has no IORegistry property; report the same budget a coherent create is
     // charged against (0 = unlimited/default) so the seam can be exercised end to end.
     uint64_t queryCoherentPoolBytes() override { return kernel_.arenaPoolBytes; }
+    uint64_t queryGpuVmPoolBytes() override { return kernel_.gpuVmPoolBytes; }
 
 private:
     FakeKernel &kernel_;
@@ -526,6 +792,7 @@ inline void freeKernel(FakeKernel &k) {
         entry.second.cpu = nullptr;
     }
     k.buffers.clear();
+    k.vcnBos.clear();
 }
 
 } // namespace phx_vcn_fake

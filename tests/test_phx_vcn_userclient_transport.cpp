@@ -20,6 +20,7 @@
 
 #include "phx_vcn_fake_kernel.h"
 #include "vcn/phx_vcn_coherent_arena.h"
+#include "vcn/phx_vcn_gpuvm_budget.h"
 #include "vcn/phx_vcn_ring_transport.h"
 
 using namespace phx_vcn;
@@ -475,10 +476,14 @@ void testBulkUnalignedRange() {
 void testPoolQuerySeam() {
     FakeKernel kernel;
     kernel.arenaPoolBytes = phx_vcn::kLegacyBar0CoherentPoolBytes;
+    kernel.gpuVmPoolBytes = 3ull << 30;
     FakeOps ops(kernel);
     assert(phx_vcn::queryCoherentPoolBytesWith(ops) == phx_vcn::kLegacyBar0CoherentPoolBytes);
+    assert(phx_vcn::queryGpuVmPoolBytesWith(ops) == (3ull << 30));
     kernel.arenaPoolBytes = 0;
     assert(phx_vcn::queryCoherentPoolBytesWith(ops) == 0);
+    kernel.gpuVmPoolBytes = 0;
+    assert(phx_vcn::queryGpuVmPoolBytesWith(ops) == 0);
 }
 
 // A kernel that predates the additive flag refuses the coherent create; the transport must fall
@@ -861,6 +866,12 @@ void testConfigValidation() {
     bad = makeConfig();
     bad.flags = 0;
     assert(!transport.open(bad));
+    bad = makeConfig();
+    bad.flags = PHXN_VCN_F_COHERENT_MC | PHXN_VCN_F_GPUVM_BO;
+    assert(!transport.open(bad));
+    bad = makeConfig();
+    bad.flags = PHXN_VCN_F_GPUVM | PHXN_VCN_F_GPUVM_BO;
+    assert(!transport.open(bad));
     freeKernel(kernel);
 }
 
@@ -972,6 +983,375 @@ void testIbSignatureMatchesUnifiedRing() {
     freeKernel(kernel);
 }
 
+// Stage 2 dynamic per-BO VCN GPUVM: a kernel that grants PHXN_HELLO_F_VCN_GPUVMB and
+// PHXN_INFO_VCN_GPUVMB gets a dynamic context, selector-130 BO allocate/free and selector-131
+// upload/readback through the shared staging Sys BO; the IB BO is created with EXEC.
+void testDynamicGpuVmLifecycle() {
+    FakeKernel kernel;
+    kernel.gpuVmAvailable = true;
+    kernel.autoComplete = false;
+    PhxBringupVcnTransport transport(std::make_unique<FakeOps>(kernel));
+
+    UserClientConfig config = makeConfig();
+    config.flags = PHXN_VCN_F_GPUVM_BO;
+    assert(transport.open(config));
+    assert(transport.dynamicGpuVm() && transport.gpuVmBo());
+    assert(!transport.coherentMc());
+    assert(transport.vmid() == 0);
+    assert(transport.arenaVa() == 0 && transport.arenaBytes() == 0);
+    assert(transport.config().flags == PHXN_VCN_F_GPUVM_BO);
+    assert(kernel.ctxCreateFlags.size() == 1);
+    assert(kernel.ctxCreateFlags[0] == PHXN_VCN_F_GPUVM_BO);
+    // HELLO requested the dynamic capability on the additive second call.
+    size_t helloCalls = 0;
+    for (uint32_t selector : kernel.selectors)
+        if (selector == PHXN_SEL_HELLO) helloCalls++;
+    assert(helloCalls >= 2);
+
+    Transport::Buffer a = transport.allocate(4096, 256);   // sub-page alignment floors to 4 KiB
+    Transport::Buffer b = transport.allocate(8192, 4096);
+    assert(a.handle != 0 && b.handle != 0 && a.handle != b.handle);
+    assert(a.va != b.va);
+    assert((a.va & 4095ull) == 0 && (b.va & 4095ull) == 0);
+    assert(a.va >= 0x0000010000000000ull && a.va < 0x0000011000000000ull);
+    assert(a.cpu && b.cpu && a.size == 4096u && b.size == 8192u);
+    assert(kernel.createdVcnBos.size() == 2);
+    assert(kernel.vcnBos.at(a.handle).flags == (PHXN_VCN_BO_F_READ | PHXN_VCN_BO_F_WRITE));
+    assert(kernel.vcnBos.at(b.handle).flags == (PHXN_VCN_BO_F_READ | PHXN_VCN_BO_F_WRITE));
+
+    // Upload: selector 131 STAGING_TO_BO through the 4 MiB staging Sys BO (BOCREATE once).
+    for (uint32_t i = 0; i < a.size; i++)
+        a.cpu[i] = static_cast<uint8_t>((i * 19u + 5u) & 0xffu);
+    transport.flushCpuWrites(a, 0, a.size);
+    assert(kernel.vcnBoIos.size() == 1);
+    assert(kernel.vcnBoIos[0].op == PHXN_VCN_BO_IO_STAGING_TO_BO);
+    assert(kernel.vcnBoIos[0].boHandle == a.handle);
+    assert(kernel.vcnBoIos[0].bytes == a.size);
+    assert(kernel.vcnBoIos[0].boOffset == 0 && kernel.vcnBoIos[0].stagingOffset == 0);
+    assert(transport.stagingHandle() != 0 && transport.stagingBytes() >= a.size);
+    assert(transport.bulkIoEnabled());
+    for (uint32_t i = 0; i < a.size; i++)
+        assert(kernel.vcnBos.at(a.handle).data[i] == a.cpu[i]);
+
+    // Readback: the GPU (or test) writes the BO, selector 131 BO_TO_STAGING refreshes the shadow.
+    for (uint32_t i = 0; i < a.size; i++)
+        kernel.vcnBos.at(a.handle).data[i] = static_cast<uint8_t>((i * 71u + 3u) & 0xffu);
+    assert(transport.readback(a, 0, a.size) == 0);
+    assert(kernel.vcnBoIos.size() == 2);
+    assert(kernel.vcnBoIos[1].op == PHXN_VCN_BO_IO_BO_TO_STAGING);
+    for (uint32_t i = 0; i < a.size; i++)
+        assert(a.cpu[i] == static_cast<uint8_t>((i * 71u + 3u) & 0xffu));
+
+    // Unaligned upload/readback head-rounds to the 4-byte boundary inside the same BO.
+    memset(b.cpu, 0x22, static_cast<size_t>(b.size));
+    for (uint32_t i = 1023; i < 3023; i++)
+        b.cpu[i] = static_cast<uint8_t>((i * 29u + 7u) & 0xffu);
+    transport.flushCpuWrites(b, 1023, 2000);
+    assert(kernel.vcnBoIos.size() == 3);
+    assert(kernel.vcnBoIos[2].op == PHXN_VCN_BO_IO_STAGING_TO_BO);
+    assert(kernel.vcnBoIos[2].boOffset == 1020u);
+    assert(kernel.vcnBoIos[2].bytes == 2003u);   // [1020, 3023)
+    for (uint32_t i = 1020; i < 3023; i++)
+        assert(kernel.vcnBos.at(b.handle).data[i] == b.cpu[i]);
+    for (uint32_t i = 1020; i < 3023; i++)
+        kernel.vcnBos.at(b.handle).data[i] = static_cast<uint8_t>((i * 37u + 11u) & 0xffu);
+    assert(transport.readback(b, 1023, 2000) == 0);
+    assert(kernel.vcnBoIos.size() == 4);
+    assert(kernel.vcnBoIos[3].op == PHXN_VCN_BO_IO_BO_TO_STAGING);
+    assert(kernel.vcnBoIos[3].boOffset == 1020u && kernel.vcnBoIos[3].bytes == 2003u);
+    for (uint32_t i = 1020; i < 3023; i++)
+        assert(b.cpu[i] == static_cast<uint8_t>((i * 37u + 11u) & 0xffu));
+
+    // Submit: the transport creates its 4 KiB IB BO with EXEC, uploads the signature package via
+    // selector 131 and submits ib_va = that BO's VA; the fake dynamic kernel fetches it there.
+    const uint32_t ib[4] = {0x11111111u, 0x22222222u, 0x33333333u, 0x44444444u};
+    uint32_t seq = 0;
+    assert(transport.submit(ib, 4, seq) == 0);
+    assert(seq != 0);
+    assert(kernel.lastIb.size() == 8);
+    assert(kernel.lastIb[0] == 0x00000010u && kernel.lastIb[1] == 0x30000002u);
+    assert(kernel.lastIb[4] == ib[0] && kernel.lastIb[7] == ib[3]);
+    // The last created VCN BO is the IB and must carry EXEC.
+    const uint32_t ibHandle = kernel.createdVcnBos.back();
+    assert(kernel.createdVcnBos.size() == 3);
+    assert(kernel.vcnBos.at(ibHandle).flags & PHXN_VCN_BO_F_EXEC);
+    assert(kernel.vcnBos.at(ibHandle).va != a.va && kernel.vcnBos.at(ibHandle).va != b.va);
+    assert(transport.isComplete(seq) == 0);
+    kernel.completeAll();
+    assert(transport.isComplete(seq) == 1);
+
+    transport.release(a);
+    transport.release(b);
+    assert(std::find(kernel.freedVcnBos.begin(), kernel.freedVcnBos.end(), a.handle) !=
+           kernel.freedVcnBos.end());
+    assert(std::find(kernel.freedVcnBos.begin(), kernel.freedVcnBos.end(), b.handle) !=
+           kernel.freedVcnBos.end());
+
+    const uint32_t staging = transport.stagingHandle();
+    transport.close();
+    assert(kernel.contextHandle == 0 && kernel.liveContexts == 0);
+    assert(kernel.openedService.empty());
+    // The IB, staging Sys BO and context are released; no live VCN BO or Sys BO remains.
+    assert(std::find(kernel.freedVcnBos.begin(), kernel.freedVcnBos.end(), ibHandle) !=
+           kernel.freedVcnBos.end());
+    assert(std::find(kernel.freedHandles.begin(), kernel.freedHandles.end(), staging) !=
+           kernel.freedHandles.end());
+    for (const auto &entry : kernel.buffers)
+        assert(!entry.second.live);
+    for (const auto &entry : kernel.vcnBos)
+        assert(!entry.second.live);
+    freeKernel(kernel);
+}
+
+// Stage 2 4K HEVC Main10 P010: one 25,067,520 B BO flows through ONE selector-131 upload and ONE
+// readback after staging grows from 4 MiB to the surface size (<= 32 MiB), bit-exact.
+void testDynamic4KMain10SurfaceBO() {
+    FakeKernel kernel;
+    kernel.gpuVmAvailable = true;
+    PhxBringupVcnTransport transport(std::make_unique<FakeOps>(kernel));
+
+    UserClientConfig config = makeConfig();
+    config.codecFourcc = PHXN_VCN_CODEC_HVC1;
+    config.codedWidth = 3840;
+    config.codedHeight = 2160;
+    config.bitDepth = 10;
+    config.dpbSlots = 8;
+    config.flags = PHXN_VCN_F_GPUVM_BO;
+    assert(phx_vcn::gpuVmDpbSlotsForStream(config.codecFourcc, config.codedWidth,
+                                           config.codedHeight, config.bitDepth, 8) == 8);
+    assert(transport.open(config));
+    assert(transport.dynamicGpuVm());
+
+    const uint64_t frameBytes = phx_vcn::gpuVmSurfaceBytes(3840, 2160, 10, 64);
+    assert(frameBytes == 25067520ull);
+    Transport::Buffer frame = transport.allocate(frameBytes, 256);
+    assert(frame.handle != 0 && frame.cpu && frame.size == frameBytes);
+    assert(frame.va >= 0x0000010000000000ull);
+    for (uint64_t i = 0; i < frame.size; i++) {
+        const uint8_t v = static_cast<uint8_t>((i * 53u + 3u) & 0xffu);
+        frame.cpu[i] = v;
+    }
+    transport.flushCpuWrites(frame, 0, frame.size);
+    assert(kernel.vcnBoIos.size() == 1);
+    assert(kernel.vcnBoIos[0].op == PHXN_VCN_BO_IO_STAGING_TO_BO);
+    assert(kernel.vcnBoIos[0].bytes == frameBytes);
+    assert(kernel.vcnBoIos[0].boOffset == 0);
+    assert(transport.stagingBytes() >= frameBytes && transport.stagingBytes() <= PHXN_VCN_BO_IO_MAX);
+    const auto &boData = kernel.vcnBos.at(frame.handle).data;
+    assert(boData.size() == frameBytes);
+    for (uint64_t i = 0; i < frameBytes; i += 4099)
+        assert(boData[i] == frame.cpu[i]);
+    assert(boData[frameBytes - 1] == frame.cpu[frameBytes - 1]);
+
+    for (uint64_t i = 0; i < frameBytes; i++)
+        kernel.vcnBos.at(frame.handle).data[i] = static_cast<uint8_t>((i * 97u + 5u) & 0xffu);
+    assert(transport.readback(frame, 0, frame.size) == 0);
+    assert(kernel.vcnBoIos.size() == 2);
+    assert(kernel.vcnBoIos[1].op == PHXN_VCN_BO_IO_BO_TO_STAGING);
+    assert(kernel.vcnBoIos[1].bytes == frameBytes);
+    for (uint64_t i = 0; i < frameBytes; i += 4099)
+        assert(frame.cpu[i] == static_cast<uint8_t>((i * 97u + 5u) & 0xffu));
+
+    transport.close();
+    freeKernel(kernel);
+}
+
+// Stage 2 fallbacks and fail-closed boundaries.
+void testDynamicFallbacksAndOptOut() {
+    // 1. Kernel without the dynamic capability: explicit GPUVM_BO falls back to coherent once.
+    {
+        FakeKernel kernel;
+        kernel.gpuVmAvailable = false;
+        PhxBringupVcnTransport transport(std::make_unique<FakeOps>(kernel));
+        UserClientConfig config = makeConfig();
+        config.flags = PHXN_VCN_F_GPUVM_BO;
+        assert(transport.open(config));
+        assert(transport.coherentMc() && !transport.dynamicGpuVm());
+        assert(transport.config().flags == PHXN_VCN_F_COHERENT_MC);
+        assert(kernel.ctxCreateFlags.size() == 2);
+        assert(kernel.ctxCreateFlags[0] == PHXN_VCN_F_GPUVM_BO);
+        assert(kernel.ctxCreateFlags[1] == PHXN_VCN_F_COHERENT_MC);
+        assert(!std::count(kernel.selectors.begin(), kernel.selectors.end(), PHXN_SEL_VCN_BO));
+        transport.close();
+        freeKernel(kernel);
+    }
+    // 2. Capability advertised but dynamic create answers flag-unknown: same coherent fallback.
+    {
+        FakeKernel kernel;
+        kernel.gpuVmAvailable = true;
+        kernel.gpuVmCreateFails = true;
+        PhxBringupVcnTransport transport(std::make_unique<FakeOps>(kernel));
+        UserClientConfig config = makeConfig();
+        config.flags = PHXN_VCN_F_GPUVM_BO;
+        assert(transport.open(config));
+        assert(transport.coherentMc() && !transport.dynamicGpuVm());
+        assert(kernel.ctxCreateFlags.size() == 2);
+        assert(kernel.ctxCreateFlags[0] == PHXN_VCN_F_GPUVM_BO);
+        assert(kernel.ctxCreateFlags[1] == PHXN_VCN_F_COHERENT_MC);
+        transport.close();
+        freeKernel(kernel);
+    }
+    // 3. Dynamic create resource refusal fails closed: no coherent/GPUVM retry, no BOs.
+    for (int mode = 0; mode < 2; mode++) {
+        FakeKernel kernel;
+        kernel.gpuVmAvailable = true;
+        if (mode == 0)
+            kernel.gpuVmCreateNoResources = true;
+        else
+            kernel.gpuVmCreateIoNoResources = true;
+        PhxBringupVcnTransport transport(std::make_unique<FakeOps>(kernel));
+        UserClientConfig config = makeConfig();
+        config.flags = PHXN_VCN_F_GPUVM_BO;
+        assert(!transport.open(config));
+        assert(!transport.isOpen());
+        assert(kernel.ctxCreateFlags.size() == 1);
+        assert(kernel.ctxCreateFlags[0] == PHXN_VCN_F_GPUVM_BO);
+        assert(kernel.contextHandle == 0 && kernel.liveContexts == 0);
+        assert(kernel.buffers.empty() && kernel.vcnBos.empty());
+        assert(kernel.openedService.empty());
+        freeKernel(kernel);
+    }
+    // 4. Env opt-out NVMTL_VCN_GPUVM=0 keeps the coherent path even when dynamic is available.
+    {
+        setenv("NVMTL_VCN_GPUVM", "0", 1);
+        assert(!gpuVmModeEnvAllowed());
+        FakeKernel kernel;
+        kernel.gpuVmAvailable = true;
+        PhxBringupVcnTransport transport(std::make_unique<FakeOps>(kernel));
+        UserClientConfig config = makeConfig();
+        config.flags = PHXN_VCN_F_GPUVM_BO;
+        assert(transport.open(config));
+        assert(transport.coherentMc() && !transport.dynamicGpuVm());
+        assert(transport.config().flags == PHXN_VCN_F_COHERENT_MC);
+        assert(kernel.ctxCreateFlags.size() == 1);
+        assert(kernel.ctxCreateFlags[0] == PHXN_VCN_F_COHERENT_MC);
+        assert(!std::count(kernel.selectors.begin(), kernel.selectors.end(), PHXN_SEL_VCN_BO));
+        // And the lightweight capability probe respects the same opt-out.
+        FakeOps ops(kernel);
+        assert(!probeUserClientGpuVmBoWith(ops));
+        transport.close();
+        unsetenv("NVMTL_VCN_GPUVM");
+        assert(gpuVmModeEnvAllowed());
+        freeKernel(kernel);
+    }
+    // 5. A coherent decode request auto-prefers dynamic when the kernel advertises it.
+    {
+        FakeKernel kernel;
+        kernel.gpuVmAvailable = true;
+        kernel.gpuVmPoolBytes = 3ull << 30;
+        PhxBringupVcnTransport transport(std::make_unique<FakeOps>(kernel));
+        UserClientConfig config = makeConfig();
+        config.flags = PHXN_VCN_F_COHERENT_MC;
+        assert(transport.open(config));
+        assert(transport.dynamicGpuVm() && !transport.coherentMc());
+        assert(transport.config().flags == PHXN_VCN_F_GPUVM_BO);
+        assert(kernel.ctxCreateFlags.size() == 1);
+        assert(kernel.ctxCreateFlags[0] == PHXN_VCN_F_GPUVM_BO);
+        transport.close();
+        freeKernel(kernel);
+    }
+    // 6. Encoder contexts stay on the coherent path even when dynamic is advertised.
+    {
+        FakeKernel kernel;
+        kernel.gpuVmAvailable = true;
+        PhxBringupVcnTransport transport(std::make_unique<FakeOps>(kernel));
+        UserClientConfig config = makeConfig();
+        config.codedWidth = 1920;
+        config.codedHeight = 1080;
+        config.dpbSlots = phx_vcn::coherentDpbSlotsForStream(PHXN_VCN_CODEC_HVC1, 1920, 1080, 8, 4);
+        config.flags = PHXN_VCN_F_COHERENT_MC | PHXN_VCN_F_ENCODE;
+        assert(config.dpbSlots != 0);
+        assert(transport.open(config));
+        assert(transport.coherentMc() && !transport.dynamicGpuVm());
+        assert(transport.config().flags == (PHXN_VCN_F_COHERENT_MC | PHXN_VCN_F_ENCODE));
+        assert(kernel.ctxCreateFlags.size() == 1);
+        assert(kernel.ctxCreateFlags[0] == (PHXN_VCN_F_COHERENT_MC | PHXN_VCN_F_ENCODE));
+        assert(!std::count(kernel.selectors.begin(), kernel.selectors.end(), PHXN_SEL_VCN_BO));
+        transport.close();
+        freeKernel(kernel);
+    }
+    // 7. Capability probe: true only when HELLO grants GPUVMB and INFO advertises it.
+    {
+        FakeKernel kernel;
+        kernel.gpuVmAvailable = true;
+        kernel.gpuVmPoolBytes = 123456789ull;
+        FakeOps ops(kernel);
+        uint64_t pool = 0;
+        assert(probeUserClientGpuVmBoWith(ops, &pool));
+        assert(pool == 123456789ull);
+        assert(kernel.contextHandle == 0 && kernel.liveContexts == 0);
+        assert(kernel.openedService.empty());
+        FakeKernel noCap;
+        FakeOps noOps(noCap);
+        assert(!probeUserClientGpuVmBoWith(noOps, &pool));
+        assert(pool == 0);
+        freeKernel(kernel);
+        freeKernel(noCap);
+    }
+}
+
+void testDynamicAllocationAndIoFailClosed() {
+    // BO allocation refusal (NoResources) returns an empty Buffer without faulting the context;
+    // a later allocation succeeds.
+    {
+        FakeKernel kernel;
+        kernel.gpuVmAvailable = true;
+        PhxBringupVcnTransport transport(std::make_unique<FakeOps>(kernel));
+        UserClientConfig config = makeConfig();
+        config.flags = PHXN_VCN_F_GPUVM_BO;
+        assert(transport.open(config));
+        kernel.gpuVmBoCreateNoResources = true;
+        Transport::Buffer bad = transport.allocate(4096, 4096);
+        assert(bad.handle == 0 && bad.cpu == nullptr && bad.va == 0);
+        assert(transport.fault() == 0);
+        kernel.gpuVmBoCreateNoResources = false;
+        Transport::Buffer ok = transport.allocate(4096, 4096);
+        assert(ok.handle != 0 && ok.cpu != nullptr);
+        transport.release(ok);
+        transport.close();
+        freeKernel(kernel);
+    }
+    // Selector 131 failure faults and quarantines: release does not free; close reclaims.
+    {
+        FakeKernel kernel;
+        kernel.gpuVmAvailable = true;
+        PhxBringupVcnTransport transport(std::make_unique<FakeOps>(kernel));
+        UserClientConfig config = makeConfig();
+        config.flags = PHXN_VCN_F_GPUVM_BO;
+        assert(transport.open(config));
+        Transport::Buffer b = transport.allocate(4096, 4096);
+        assert(b.handle != 0);
+        kernel.gpuVmBoIoFails = true;
+        memset(b.cpu, 0x44, static_cast<size_t>(b.size));
+        transport.flushCpuWrites(b, 0, b.size);
+        assert(transport.fault() != 0);
+        assert(transport.readback(b, 0, b.size) == transport.fault());
+        const size_t freedBefore = kernel.freedVcnBos.size();
+        transport.release(b);
+        assert(kernel.freedVcnBos.size() == freedBefore);   // quarantined, not freed
+        transport.close();
+        assert(kernel.freedVcnBos.size() >= freedBefore + 1);   // close reclaims it
+        assert(kernel.contextHandle == 0 && kernel.liveContexts == 0);
+        freeKernel(kernel);
+    }
+    // Selector 131 unsupported fails closed and faults (there is no selector-126 fallback).
+    {
+        FakeKernel kernel;
+        kernel.gpuVmAvailable = true;
+        PhxBringupVcnTransport transport(std::make_unique<FakeOps>(kernel));
+        UserClientConfig config = makeConfig();
+        config.flags = PHXN_VCN_F_GPUVM_BO;
+        assert(transport.open(config));
+        Transport::Buffer b = transport.allocate(4096, 4096);
+        kernel.gpuVmBoIoUnsupported = true;
+        memset(b.cpu, 0x55, static_cast<size_t>(b.size));
+        transport.flushCpuWrites(b, 0, b.size);
+        assert(transport.fault() != 0);
+        transport.close();
+        freeKernel(kernel);
+    }
+}
+
 // The transport must never reference a DBG_* selector or the root-only firmware staging selector.
 void testNoDebugOrStageFwReferences() {
     const char *path = "src/vcn/phx_vcn_userclient_transport.cpp";
@@ -1021,6 +1401,10 @@ int main() {
     testCoherentPoolFitsRequiredStreams();
     testVp9Av1_1080p128MiBAcceptanceAndOom();
     testCoherentPlannerRefusesOversized();
+    testDynamicGpuVmLifecycle();
+    testDynamic4KMain10SurfaceBO();
+    testDynamicFallbacksAndOptOut();
+    testDynamicAllocationAndIoFailClosed();
     testTimeoutQuarantinesBuffers();
     testInvalidRequests();
     testConfigValidation();
