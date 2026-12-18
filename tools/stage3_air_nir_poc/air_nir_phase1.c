@@ -73,12 +73,13 @@ ms_between(const struct timespec *a, const struct timespec *b)
  * do the lowering it is being timed for.
  */
 static uint32_t g_opts_flags = 0;
+static uint32_t g_opts_stage = AIR_NIR_STAGE_COMPUTE;
 
 static result
 compile_one(const char *ll, unsigned tg0, unsigned tg1, unsigned tg2, bool run_validate)
 {
    result r = {0};
-   air_nir_opts opts = {.stage = 1, .wave_size = 32, .tg = {tg0, tg1, tg2}, .flags = g_opts_flags};
+   air_nir_opts opts = {.stage = g_opts_stage, .wave_size = 32, .tg = {tg0, tg1, tg2}, .flags = g_opts_flags};
 
    air_nir_shader *sh = NULL;
    struct timespec p0, p1, l0, l1;
@@ -124,10 +125,25 @@ print_stats(const char *label, const result *r)
    const air_nir_stats *s = &r->stats;
    printf("G2 %-18s PASS insn=%u vgprs=%u sgprs=%u lds=%u user_sgpr=%u scratch=%u\n", label,
           s->instructions, s->vgprs, s->sgprs, s->lds_bytes, s->user_sgpr, s->scratch_bytes_per_wave);
-   printf("G2 %-18s rsrc=%08X/%08X/%08X wave_size=%u exec_size=%u\n", label, s->rsrc1, s->rsrc2, s->rsrc3,
-          s->wave_size, s->exec_size);
-   printf("G2 %-18s barrier=%u lds_ops=%u global_mem=%u store=%u\n", label, s->has_barrier, s->has_lds,
-          s->has_global_mem, s->has_store);
+   if (s->stage == AIR_NIR_STAGE_VERTEX) {
+      printf("G2 %-18s rsrc=%08X/%08X/%08X/%08X wave_size=%u exec_size=%u\n", label, s->rsrc1, s->rsrc2,
+             s->rsrc3, s->rsrc4, s->wave_size, s->exec_size);
+      printf("G2 %-18s vs_out_cfg=%08X pos_fmt=%08X pa_cl_vs_out=%08X params=%u attr_ring=%u\n", label,
+             s->spi_vs_out_config, s->spi_shader_pos_format, s->pa_cl_vs_out_cntl,
+             s->vs_param_exports, s->vs_has_attr_ring);
+   } else if (s->stage == AIR_NIR_STAGE_FRAGMENT) {
+      printf("G2 %-18s rsrc=%08X/%08X/%08X/%08X wave_size=%u exec_size=%u\n", label, s->rsrc1, s->rsrc2,
+             s->rsrc3, s->rsrc4, s->wave_size, s->exec_size);
+      printf("G2 %-18s ps_in_ena=%08X ps_in_addr=%08X ps_in_ctrl=%08X col_fmt=%08X cb_mask=%08X baryc=%08X db_ctrl=%08X interp=%u discard=%u tex=%u\n",
+             label, s->spi_ps_input_ena, s->spi_ps_input_addr, s->spi_ps_in_control,
+             s->spi_shader_col_format, s->cb_shader_mask, s->spi_baryc_cntl, s->db_shader_control,
+             s->n_ps_input_cntl, s->has_discard, s->has_textures);
+   } else {
+      printf("G2 %-18s rsrc=%08X/%08X/%08X wave_size=%u exec_size=%u\n", label, s->rsrc1, s->rsrc2, s->rsrc3,
+             s->wave_size, s->exec_size);
+      printf("G2 %-18s barrier=%u lds_ops=%u global_mem=%u store=%u\n", label, s->has_barrier, s->has_lds,
+             s->has_global_mem, s->has_store);
+   }
 }
 
 static void
@@ -160,8 +176,9 @@ static void
 usage(void)
 {
    fprintf(stderr,
-           "usage: air_nir_phase1 [--fixture=<path.ll>] [--tg=N,M,K] [--all] [--repeat=N]\n"
-           "                      [--allow-textures] [--dump-isa] [--list-passes] [--quiet]\n");
+           "usage: air_nir_phase1 [--fixture=<path.ll>] [--tg=N,M,K] [--stage=compute|vertex|fragment]\n"
+           "                      [--allow-graphics] [--allow-textures] [--all] [--repeat=N]\n"
+           "                      [--dump-isa] [--list-passes] [--quiet]\n");
 }
 
 int
@@ -171,6 +188,7 @@ main(int argc, char **argv)
    unsigned tg[3] = {64, 1, 1};
    bool all = false, dump_isa = false, list = false, quiet = false;
    g_opts_flags = 0;
+   g_opts_stage = AIR_NIR_STAGE_COMPUTE;
    unsigned repeat = 1;
 
    for (int i = 1; i < argc; i++) {
@@ -184,10 +202,24 @@ main(int argc, char **argv)
             return 2;
          }
          tg[0] = x; tg[1] = y; tg[2] = z;
+      } else if (strncmp(a, "--stage=", 8) == 0) {
+         const char *st = a + 8;
+         if (strcmp(st, "compute") == 0)
+            g_opts_stage = AIR_NIR_STAGE_COMPUTE;
+         else if (strcmp(st, "vertex") == 0)
+            g_opts_stage = AIR_NIR_STAGE_VERTEX;
+         else if (strcmp(st, "fragment") == 0)
+            g_opts_stage = AIR_NIR_STAGE_FRAGMENT;
+         else {
+            fprintf(stderr, "air_nir_phase1: unknown --stage=%s\n", st);
+            return 2;
+         }
       } else if (strcmp(a, "--all") == 0) {
          all = true;
       } else if (strcmp(a, "--allow-textures") == 0) {
          g_opts_flags |= AIR_NIR_OPT_ALLOW_TEXTURES;
+      } else if (strcmp(a, "--allow-graphics") == 0) {
+         g_opts_flags |= AIR_NIR_OPT_ALLOW_GRAPHICS;
       } else if (strcmp(a, "--dump-isa") == 0) {
          dump_isa = true;
       } else if (strcmp(a, "--list-passes") == 0) {

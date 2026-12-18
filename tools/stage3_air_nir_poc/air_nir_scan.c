@@ -463,6 +463,8 @@ cause_of(int rc, const char *err, char *out, size_t out_len)
 
 typedef struct {
    bool has_kernel;
+   bool has_vertex;
+   bool has_fragment;
    char fn_name[128];
    bool has_image_resource;
    unsigned wg[3];
@@ -563,6 +565,8 @@ classify_module(const char *text, module_class *mc)
    mc->wg[1] = 1;
    mc->wg[2] = 1;
 
+   mc->has_vertex = (strstr(text, "!air.vertex") != NULL);
+   mc->has_fragment = (strstr(text, "!air.fragment") != NULL);
    const char *kp = strstr(text, "!air.kernel");
    if (!kp)
       return;
@@ -700,6 +704,9 @@ typedef struct {
    bool diagnose_crashes;
    /* Set by --allow-textures: opt into Phase 7/8 2D texture/sampler lowering (default false: fail-closed). */
    bool allow_textures;
+   /* Set by --graphics / --vertex-only / --fragment-only: opt into Phase 9 VS/PS graphics scanning. */
+   bool scan_graphics;
+   uint32_t stage_filter; /* 0 = compute (or both VS+PS when scan_graphics), 2 = VS, 3 = PS */
    /* Set by --timeout=SEC: optional per-module wall-clock cap inside forked child via alarm(SEC). */
    unsigned timeout_sec;
 } scan_state;
@@ -718,12 +725,15 @@ static const char *const STAGE_NAMES[] = {"parse", "g1", "aco"};
 /* `text` is borrowed: the caller already read and classified the module, so it is not read twice (the corpus is
  * 1.1 GB across 12,372 files and a second pass would double the scan's I/O for nothing). */
 static void
-scan_one_inner(const char *text, const module_class *mc, bool allow_textures, scan_child_report *out, unsigned *stage)
+scan_one_inner(const char *text, const module_class *mc, uint32_t stage_req, bool allow_textures,
+               scan_child_report *out, unsigned *stage)
 {
    memset(out, 0, sizeof *out);
 
-   air_nir_opts opts = {.stage = 1, .wave_size = 32,
-                        .flags = allow_textures ? AIR_NIR_OPT_ALLOW_TEXTURES : 0u};
+   uint32_t flags = allow_textures ? AIR_NIR_OPT_ALLOW_TEXTURES : 0u;
+   if (stage_req != AIR_NIR_STAGE_COMPUTE)
+      flags |= AIR_NIR_OPT_ALLOW_GRAPHICS;
+   air_nir_opts opts = {.stage = stage_req, .wave_size = 32, .flags = flags};
    opts.tg[0] = mc->wg[0];
    opts.tg[1] = mc->wg[1];
    opts.tg[2] = mc->wg[2];
@@ -795,7 +805,8 @@ scan_one_inner(const char *text, const module_class *mc, bool allow_textures, sc
  * gate count, and it cannot turn a crash into a pass. Running the module twice costs one extra process for the
  * handful of files that crash, which is why it is not folded into the measured path. */
 static void
-diagnose_crash(const char *text, const module_class *mc, bool allow_textures, char *out, size_t out_len)
+diagnose_crash(const char *text, const module_class *mc, uint32_t stage_req, bool allow_textures, char *out,
+               size_t out_len)
 {
    out[0] = 0;
    int efds[2];
@@ -807,8 +818,10 @@ diagnose_crash(const char *text, const module_class *mc, bool allow_textures, ch
       dup2(efds[1], STDERR_FILENO);
       close(efds[1]);
       setenv("AIR_NIR_DIAG_NO_ACO_CAPTURE", "1", 1);
-      air_nir_opts opts = {.stage = 1, .wave_size = 32,
-                           .flags = allow_textures ? AIR_NIR_OPT_ALLOW_TEXTURES : 0u};
+      uint32_t flags = allow_textures ? AIR_NIR_OPT_ALLOW_TEXTURES : 0u;
+      if (stage_req != AIR_NIR_STAGE_COMPUTE)
+         flags |= AIR_NIR_OPT_ALLOW_GRAPHICS;
+      air_nir_opts opts = {.stage = stage_req, .wave_size = 32, .flags = flags};
       opts.tg[0] = mc->wg[0];
       opts.tg[1] = mc->wg[1];
       opts.tg[2] = mc->wg[2];
@@ -857,7 +870,8 @@ diagnose_crash(const char *text, const module_class *mc, bool allow_textures, ch
  * the G1 build has Mesa's assertions live, and a real cache contains modules that reach one; a scanner that dies
  * on the first measures nothing past it. */
 static void
-scan_one(scan_state *st, const char *path, const char *text, const module_class *mc, bool buffer_only)
+scan_one(scan_state *st, const char *path, const char *text, const module_class *mc, uint32_t stage_req,
+         bool buffer_only)
 {
    scan_child_report rep;
    bool crashed = false;
@@ -886,7 +900,7 @@ scan_one(scan_state *st, const char *path, const char *text, const module_class 
          dup2(efds[1], STDERR_FILENO);
          close(efds[1]);
          scan_child_report child;
-         scan_one_inner(text, mc, st->allow_textures, &child, stage);
+         scan_one_inner(text, mc, stage_req, st->allow_textures, &child, stage);
          ssize_t ignored = write(fds[1], &child, sizeof child);
          (void)ignored;
          close(fds[1]);
@@ -941,12 +955,12 @@ scan_one(scan_state *st, const char *path, const char *text, const module_class 
       } else {
          close(fds[0]);
          close(efds[0]);
-         scan_one_inner(text, mc, st->allow_textures, &rep, stage);
+         scan_one_inner(text, mc, stage_req, st->allow_textures, &rep, stage);
       }
       if (stage)
          munmap(stage, 4096);
    } else {
-      scan_one_inner(text, mc, st->allow_textures, &rep, NULL);
+      scan_one_inner(text, mc, stage_req, st->allow_textures, &rep, NULL);
    }
 
    st->ms_compile += rep.ms_compile;
@@ -955,12 +969,8 @@ scan_one(scan_state *st, const char *path, const char *text, const module_class 
               getenv("AIR_SCAN_VERBOSE")[0] == '2' ? path : "-", rep.raw);
    if (crashed) {
       st->crashes++;
-      /* A parse- or G1-stage crash already carries its site. An ACO-stage one does not, because air_nir_to_isa()
-       * captures stderr into a temp file as part of the G2 gate and the abort() takes the process before it is
-       * read; for those, and only when the caller asked, the module is run once more with the capture disabled.
-       * That second run cannot change any gate count: the module has already been counted as a crash. */
       if (site[0] == 0 && rep.stage == 2 && st->diagnose_crashes)
-         diagnose_crash(text, mc, st->allow_textures, site, sizeof site);
+         diagnose_crash(text, mc, stage_req, st->allow_textures, site, sizeof site);
       char key[256];
       const char *stage_name = rep.stage < 3 ? STAGE_NAMES[rep.stage] : "?";
       snprintf(key, sizeof key, "CRASH[%s]:%s", stage_name, site[0] ? site : "<filtered>");
@@ -1010,8 +1020,8 @@ usage(void)
 {
    fprintf(stderr,
            "usage: air_nir_scan --dir=<path> [--limit=N] [--offset=N] [--top=30] [--buffer-only]\n"
-           "                    [--tex-only] [--allow-textures] [--timeout=SEC] [--max-file-bytes=N]\n"
-           "                    [--quiet] [--crash-sites]\n");
+           "                    [--tex-only] [--allow-textures] [--graphics] [--vertex-only] [--fragment-only]\n"
+           "                    [--timeout=SEC] [--max-file-bytes=N] [--quiet] [--crash-sites]\n");
 }
 
 int
@@ -1020,6 +1030,8 @@ main(int argc, char **argv)
    const char *dir = NULL;
    unsigned limit = 0, offset = 0, top = 30, timeout_sec = 0;
    bool buffer_only_filter = false, tex_only_filter = false, allow_textures = false;
+   bool scan_graphics = false;
+   uint32_t stage_filter = 0;
    bool quiet = false, crash_sites = false;
    unsigned long long max_bytes = 64ull * 1024 * 1024;
 
@@ -1043,7 +1055,15 @@ main(int argc, char **argv)
          tex_only_filter = true;
       else if (strcmp(a, "--allow-textures") == 0)
          allow_textures = true;
-      else if (strcmp(a, "--quiet") == 0)
+      else if (strcmp(a, "--graphics") == 0)
+         scan_graphics = true;
+      else if (strcmp(a, "--vertex-only") == 0) {
+         scan_graphics = true;
+         stage_filter = AIR_NIR_STAGE_VERTEX;
+      } else if (strcmp(a, "--fragment-only") == 0) {
+         scan_graphics = true;
+         stage_filter = AIR_NIR_STAGE_FRAGMENT;
+      } else if (strcmp(a, "--quiet") == 0)
          quiet = true;
       else if (strcmp(a, "--crash-sites") == 0)
          crash_sites = true;
@@ -1083,6 +1103,8 @@ main(int argc, char **argv)
    st.total_ll = num_names;
    st.diagnose_crashes = crash_sites;
    st.allow_textures = allow_textures;
+   st.scan_graphics = scan_graphics;
+   st.stage_filter = stage_filter;
    st.timeout_sec = timeout_sec;
 
    unsigned end = num_names;
@@ -1114,6 +1136,31 @@ main(int argc, char **argv)
       module_class mc;
       classify_module(text, &mc);
 
+      if (st.scan_graphics) {
+         bool run_vs = mc.has_vertex && (st.stage_filter == 0 || st.stage_filter == AIR_NIR_STAGE_VERTEX);
+         bool run_ps = mc.has_fragment && (st.stage_filter == 0 || st.stage_filter == AIR_NIR_STAGE_FRAGMENT);
+         if (!run_vs && !run_ps) {
+            free(text);
+            st.non_compute++;
+            continue;
+         }
+         if (run_vs) {
+            st.compute_total++;
+            st.compute_buffer_only++;
+            st.all_attempted++;
+            st.bo_attempted++;
+            scan_one(&st, path, text, &mc, AIR_NIR_STAGE_VERTEX, true);
+         }
+         if (run_ps) {
+            st.compute_total++;
+            st.compute_has_tex++;
+            st.all_attempted++;
+            scan_one(&st, path, text, &mc, AIR_NIR_STAGE_FRAGMENT, false);
+         }
+         free(text);
+         continue;
+      }
+
       if (!mc.has_kernel) {
          free(text);
          st.non_compute++;
@@ -1137,7 +1184,7 @@ main(int argc, char **argv)
             st.bo_attempted++;
          if (getenv("AIR_SCAN_VERBOSE"))
             fprintf(stderr, "ENTER %s\n", path);
-         scan_one(&st, path, text, &mc, is_bo);
+         scan_one(&st, path, text, &mc, AIR_NIR_STAGE_COMPUTE, is_bo);
       }
       free(text);
    }

@@ -56,8 +56,39 @@ typedef enum {
    AIR_ARG_THREADS_PER_GRID,  /* air.threads_per_grid */
    AIR_ARG_TEXTURE_2D,        /* air.texture (2D sampled or storage image; Phase 7 opt-in) */
    AIR_ARG_SAMPLER,           /* air.sampler (Phase 7 opt-in) */
+   AIR_ARG_VERTEX_ID,         /* air.vertex_id (Phase 9 graphics VS) */
+   AIR_ARG_INSTANCE_ID,       /* air.instance_id (Phase 9 graphics VS) */
+   AIR_ARG_FRAG_POSITION,     /* air.position input in !air.fragment -> frag_coord */
+   AIR_ARG_FRAG_INPUT,        /* air.fragment_input varying -> VARYING_SLOT_VARi */
+   AIR_ARG_FRONT_FACING,      /* air.front_facing -> load_front_face */
    AIR_ARG_UNSUPPORTED,       /* a recognised AIR argument kind this front end does not implement */
 } air_arg_kind;
+
+typedef enum {
+   AIR_INTERP_PERSP_CENTER = 0,
+   AIR_INTERP_LINEAR_CENTER,
+   AIR_INTERP_FLAT,
+} air_interp_mode;
+
+#define AIR_NIR_MAX_STAGE_OUTPUTS 16
+
+typedef enum {
+   AIR_OUT_POSITION = 0,      /* VS [[position]] -> VARYING_SLOT_POS */
+   AIR_OUT_VARYING,           /* VS user varying -> VARYING_SLOT_VAR0 + varying_idx */
+   AIR_OUT_COLOR0,            /* PS [[color(0)]] -> FRAG_RESULT_DATA0 */
+   AIR_OUT_POINT_SIZE,        /* VS [[point_size]] -> VARYING_SLOT_PSIZ */
+   AIR_OUT_UNSUPPORTED,
+} air_out_kind;
+
+typedef struct {
+   air_out_kind kind;
+   unsigned varying_idx;      /* 0..15 for AIR_OUT_VARYING */
+   unsigned rt_index;         /* 0 for AIR_OUT_COLOR0 */
+   unsigned components;       /* 1..4 */
+   unsigned bits;             /* 16 or 32 */
+   char type_name[64];
+   char arg_name[64];
+} air_out_meta;
 
 typedef enum {
    AIR_TEX_ACCESS_READ = 0,   /* sampled / read-only texture (SAMPLED_IMAGE) */
@@ -78,6 +109,9 @@ typedef struct {
    /* Phase 7 2D texture/sampler metadata: access mode and descriptor binding slot. */
    air_tex_access_kind tex_access;
    unsigned tex_location;
+   /* Phase 9 graphics fragment input metadata: varying slot & interpolation mode. */
+   unsigned varying_idx;
+   air_interp_mode interp_mode;
    char type_name[64];
    char arg_name[64];
 } air_arg_meta;
@@ -86,6 +120,7 @@ struct air_nir_shader {
    nir_shader *nir;
    struct ac_shader_args args;
 
+   uint32_t stage;            /* AIR_NIR_STAGE_{COMPUTE,VERTEX,FRAGMENT} */
    unsigned workgroup_size[3];
    unsigned num_user_sgprs;
 
@@ -122,6 +157,24 @@ struct air_nir_shader {
 
    air_arg_meta arg_meta[AIR_NIR_MAX_ARGS];
    unsigned num_arg_meta;
+
+   /* Phase 9 graphics VS/PS stage I/O metadata */
+   air_out_meta out_meta[AIR_NIR_MAX_STAGE_OUTPUTS];
+   unsigned num_out_meta;
+   unsigned vs_num_params;          /* number of VARYING_SLOT_VAR* exported by VS */
+   bool vs_needs_instance_id;
+   bool vs_has_attr_ring;
+   struct ac_arg attr_ring_arg;     /* VS USER_DATA: 4-dword GFX11 attribute-ring V# */
+   unsigned ps_num_interp;          /* number of VARYING_SLOT_VAR* interpolated by PS */
+   uint32_t ps_input_ena;           /* SPI_PS_INPUT_ENA */
+   uint32_t ps_input_addr;          /* SPI_PS_INPUT_ADDR */
+   uint32_t ps_input_cntl[16];      /* SPI_PS_INPUT_CNTL_0..15 */
+   uint32_t ps_spi_col_format;      /* V_028714_SPI_SHADER_FP16_ABGR etc. */
+   bool ps_has_discard;
+   bool ps_uses_frag_coord;
+   bool ps_uses_front_face;
+   bool ps_uses_persp_center;
+   bool ps_uses_linear_center;
 
    char entry_name[128];
 
