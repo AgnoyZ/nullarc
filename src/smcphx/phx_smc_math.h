@@ -243,6 +243,103 @@ inline float decodeFlt(const uint8_t in[4]) {
     return value;
 }
 
+// ---- GPU telemetry mirror helpers (read-only IOReg mirror published by PhxBringup at 1 Hz) -----
+
+// Stale threshold: after >5 consecutive 1 s samples without an advancing phx-pm-updates counter,
+// GPU SMC keys answer SmcNotFound rather than serving frozen readings across sleep/stall.
+constexpr uint32_t kGpuMirrorMaxStaleTicks = 5u;
+
+// Sanitize a GPU die temperature (milli-°C) read from PhxBringup's phx-pm-gfx-temp-mc mirror.
+// Rejects 0 (unpopulated/absent) and values outside [kMinSaneMilliC, kMaxSaneMilliC] rather than
+// clamping invalid sentinel readings into plausible temperatures.
+inline TempSample decodeGpuTempMilliC(int32_t milliC) {
+    TempSample s{false, 0};
+    if (milliC <= 0 || milliC < kMinSaneMilliC || milliC > kMaxSaneMilliC)
+        return s;
+    s.valid = true;
+    s.milliC = milliC;
+    return s;
+}
+
+// Sanitize GPU rail power (milliwatts) read from PhxBringup's phx-pm-gpu-mw mirror.
+// Clamps absurd spikes to kMaxSaneMilliW (200 W). 0 mW is valid (idle / GFXOFF).
+inline PowerSample decodeGpuPowerMilliW(uint32_t milliW) {
+    PowerSample p{true, milliW > kMaxSaneMilliW ? kMaxSaneMilliW : milliW};
+    return p;
+}
+
+// Pure-integer (zero FPU/SSE instructions) IEEE-754 single-precision encoding of (milliW / 1000.0) W
+// in little-endian wire order (AppleSMC `flt ` format for PG0R). Exact round-to-nearest-even across
+// the entire [0, kMaxSaneMilliW] range (bit-identical to IEEE-754 float(milliW) / 1000.0f).
+inline uint32_t milliWToFloat32Bits(uint32_t milliW) {
+    if (milliW > kMaxSaneMilliW)
+        milliW = kMaxSaneMilliW;
+    if (milliW == 0u)
+        return 0u;
+
+    const uint64_t num = milliW;
+    const uint64_t den = 1000ull;
+    int32_t exp = 0;
+    if (num >= den) {
+        while (num >= (den << (exp + 1)))
+            exp++;
+    } else {
+        while ((num << (-exp)) < den)
+            exp--;
+    }
+    // 2^exp <= num/den < 2^(exp+1), with exp in [-10, 7] so shift in [16, 33] and (num << shift) < 2^51.
+    const uint32_t shift = static_cast<uint32_t>(23 - exp);
+    const uint64_t scaled = num << shift;
+    uint64_t q = scaled / den;
+    const uint64_t r = scaled % den;
+    const uint64_t twiceR = r * 2ull;
+    if (twiceR > den || (twiceR == den && (q & 1ull) != 0ull))
+        q++;
+    if (q == (1ull << 24)) {
+        q >>= 1;
+        exp++;
+    }
+    return (static_cast<uint32_t>(exp + 127) << 23) | static_cast<uint32_t>(q & 0x7FFFFFu);
+}
+
+inline void encodeGpuPowerFlt(uint32_t milliW, uint8_t out[4]) {
+    const uint32_t bits = milliWToFloat32Bits(milliW);
+    out[0] = static_cast<uint8_t>(bits & 0xFFu);
+    out[1] = static_cast<uint8_t>((bits >> 8) & 0xFFu);
+    out[2] = static_cast<uint8_t>((bits >> 16) & 0xFFu);
+    out[3] = static_cast<uint8_t>((bits >> 24) & 0xFFu);
+}
+
+// Track freshness of PhxBringup's monotonic phx-pm-updates counter across 1 Hz polls.
+struct GpuMirrorFreshness {
+    uint32_t lastUpdates{0};
+    uint32_t staleTicks{0};
+    bool hasSeenUpdate{false};
+
+    void reset() {
+        lastUpdates = 0u;
+        staleTicks = 0u;
+        hasSeenUpdate = false;
+    }
+
+    // Returns true while the mirror is fresh (non-zero updates and not stalled > maxStaleTicks).
+    bool observe(uint32_t updates, uint32_t maxStaleTicks = kGpuMirrorMaxStaleTicks) {
+        if (updates == 0u) {
+            reset();
+            return false;
+        }
+        if (!hasSeenUpdate || updates != lastUpdates) {
+            hasSeenUpdate = true;
+            lastUpdates = updates;
+            staleTicks = 0u;
+            return true;
+        }
+        if (staleTicks < 0xFFFFFFFFu)
+            staleTicks++;
+        return staleTicks <= maxStaleTicks;
+    }
+};
+
 }  // namespace phxsmc
 
 #endif  // PHX_SMC_MATH_H

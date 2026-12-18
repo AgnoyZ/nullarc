@@ -7,8 +7,77 @@
 
 #define PHX_TELEMETRY_FN "phxGpuTelemetry"
 #define PHX_TELEMETRY_ABI_VERSION 1u
+#define PHX_TELEMETRY_SMU_FN "phxGpuSmuTelemetry"
+#define PHX_TELEMETRY_SMU_ABI_VERSION 1u
 #define PHX_TELEMETRY_MAX_PIDS 128u
 #define PHX_TELEMETRY_NAME_LEN 32u
+
+struct PhxGpuSmuTelemetry {
+    uint32_t version;       // PHX_TELEMETRY_SMU_ABI_VERSION (1)
+    uint32_t valid;         // 1 when smu13State().state == 1 && updates > 0
+    uint32_t gfxclkMhz;     // instantaneous GFXCLK (MHz)
+    uint32_t gfxclkAvgMhz;  // averaged GFXCLK (MHz)
+    uint32_t socclkMhz;     // SOCCLK (MHz)
+    uint32_t memclkMhz;     // MEMCLK / UCLK (MHz)
+    uint32_t gfxBusyPct;    // SMU GfxActivity (0..100%)
+    uint32_t gfxTempCentiC; // GPU die temperature in centi-°C (e.g. 4087 -> 40.87 C)
+    uint32_t socTempCentiC; // SoC temperature in centi-°C
+    uint32_t gpuPowerMw;    // derived GPU rail power (mW: VDDCR_VDD or apuMw - coreMwAvg fallback)
+    uint32_t socPowerMw;    // VDDCR_SOC power (mW)
+    uint32_t socketPowerMw; // CurrentSocketPower (mW)
+    uint32_t throttler;     // SMU throttler status bitmask
+    uint32_t stapmCurW;     // StapmCurrentLimit (Watts)
+    uint64_t reserved;      // 0
+};
+static_assert(sizeof(PhxGpuSmuTelemetry) == 64, "PhxGpuSmuTelemetry v1 is 64 bytes");
+
+namespace phx::telemetry {
+
+// Derive sanitized GPU rail power in milliwatts from SMU13 metrics.
+// Prefers VDDCR_VDD (vddMw) when positive; falls back to clamped max(0, apuMw - coreMwAvg).
+inline uint32_t deriveGpuPowerMw(int32_t vddMw, int32_t apuMw, int32_t coreMwAvg) {
+    if (vddMw > 0) {
+        return static_cast<uint32_t>(vddMw);
+    }
+    if (apuMw > 0 && coreMwAvg >= 0 && apuMw > coreMwAvg) {
+        return static_cast<uint32_t>(apuMw - coreMwAvg);
+    }
+    return 0u;
+}
+
+// Convert SMU centi-°C to milli-°C (clamped non-negative for unsigned IORegister/telemetry mirror).
+inline uint32_t centiCToMilliCU32(int32_t centiC) {
+    if (centiC <= 0) {
+        return 0u;
+    }
+    if (centiC > 20000) {
+        return 200000u;
+    }
+    return static_cast<uint32_t>(centiC) * 10u;
+}
+
+// Clamp SMU busy percentage into [0, 100].
+inline uint32_t clampPct(int32_t pct) {
+    if (pct <= 0) {
+        return 0u;
+    }
+    return pct > 100 ? 100u : static_cast<uint32_t>(pct);
+}
+
+// Convert signed int32 MHz/mW/W metrics cleanly to unsigned (negative -> 0).
+inline uint32_t clampNonNegU32(int32_t v) {
+    return v > 0 ? static_cast<uint32_t>(v) : 0u;
+}
+
+// Blend submit-timestamp utilization with SMU-reported GPU busy percentage.
+// Keeps accurate per-submit utilization when active, falling back to SMU GfxActivity when idle.
+inline uint32_t effectiveGpuUtilPct(uint32_t submitUtilPct, uint32_t smuBusyPct) {
+    const uint32_t s = submitUtilPct > 100u ? 100u : submitUtilPct;
+    const uint32_t m = smuBusyPct > 100u ? 100u : smuBusyPct;
+    return s > 0u ? s : m;
+}
+
+} // namespace phx::telemetry
 
 struct PhxPidTelemetry {
     int32_t pid;
