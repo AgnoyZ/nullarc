@@ -1015,6 +1015,10 @@ air_nir_to_isa(air_nir_shader *sh, void **isa, size_t *isa_len, air_nir_stats *s
    *isa = code;
    *isa_len = (size_t)real_dw * sizeof(uint32_t);
 
+   /* Diagnostic only: AIR_NIR_DUMP_ASM prints ACO's own lowered IR/disassembly to stdout. */
+   if (getenv("AIR_NIR_DUMP_ASM") && cap.disasm_size)
+      fwrite(cap.disasm, 1, cap.disasm_size, stdout);
+
    if (stats) {
       memset(stats, 0, sizeof *stats);
       stats->stage = sh->stage;
