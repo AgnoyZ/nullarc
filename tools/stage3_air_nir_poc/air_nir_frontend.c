@@ -217,8 +217,11 @@ typedef struct {
    unsigned num_syms;
 
    char kernel_name[128];
+   uint32_t stage; /* AIR_NIR_STAGE_COMPUTE (1), _VERTEX (2), _FRAGMENT (3) */
    air_arg_meta arg_meta[MAX_ARGS];
    unsigned num_arg_meta;
+   air_out_meta out_meta[AIR_NIR_MAX_STAGE_OUTPUTS];
+   unsigned num_out_meta;
 
    /* Declared AIR intrinsics, so an undeclared one is caught rather than silently mis-lowered. */
    char decls[MAX_DECLS][128];
@@ -246,6 +249,8 @@ typedef struct {
    unsigned num_fns;
    /* Opt-in flag (Phase 7): allow 2D texture/sampler kernel arguments and intrinsics when set via opts->flags. */
    bool allow_textures;
+   /* Opt-in flag (Phase 9): allow !air.vertex and !air.fragment graphics shader compilation. */
+   bool allow_graphics;
 } air_parser;
 
 static bool
@@ -441,6 +446,58 @@ static bool
 parse_type(air_parser *p, const char **pp, air_type *out)
 {
    skip_ws(pp);
+   /* Anonymous inline struct type `{ T0, T1, ... }` or packed struct `<{ T0, T1, ... }>`
+    * (AIR vertex/fragment returns commonly use `<{ <4 x float>, <2 x float> }>`). */
+   if (strncmp(*pp, "<{", 2) == 0 || **pp == '{') {
+      bool packed = false;
+      if (strncmp(*pp, "<{", 2) == 0) {
+         packed = true;
+         *pp += 2;
+      } else {
+         (*pp)++;
+      }
+      air_type st;
+      memset(&st, 0, sizeof st);
+      st.kind = TY_STRUCT;
+      st.struct_align = 1;
+      st.field_off = rzalloc_array(NULL, unsigned, AIR_STRUCT_MAX_FIELDS);
+      st.field_ty = rzalloc_array(NULL, struct air_type *, AIR_STRUCT_MAX_FIELDS);
+      unsigned off = 0;
+      for (;;) {
+         skip_ws(pp);
+         if ((packed && strncmp(*pp, "}>", 2) == 0) || (!packed && **pp == '}')) {
+            *pp += packed ? 2 : 1;
+            break;
+         }
+         if (st.num_fields >= AIR_STRUCT_MAX_FIELDS)
+            return fail(p, "an inline struct with more than %d fields is not supported", AIR_STRUCT_MAX_FIELDS);
+         air_type ft;
+         if (!parse_type(p, pp, &ft))
+            return false;
+         unsigned fs, fa;
+         ty_size_align(&ft, &fs, &fa);
+         if (fa == 0 || packed)
+            fa = 1;
+         off = (off + fa - 1) & ~(fa - 1);
+         st.field_off[st.num_fields] = off;
+         st.field_ty[st.num_fields] = rzalloc(NULL, air_type);
+         *st.field_ty[st.num_fields] = ft;
+         st.num_fields++;
+         off += fs;
+         if (fa > st.struct_align)
+            st.struct_align = fa;
+         skip_ws(pp);
+         if ((packed && strncmp(*pp, "}>", 2) == 0) || (!packed && **pp == '}')) {
+            *pp += packed ? 2 : 1;
+            break;
+         }
+         if (!accept(pp, ","))
+            return fail(p, "expected ',' or '}' in an inline struct type");
+      }
+      st.struct_size = (off + st.struct_align - 1) & ~(st.struct_align - 1);
+      *out = st;
+      return true;
+   }
    if (accept(pp, "<")) {
       char num[32];
       read_name(pp, num, sizeof num);
@@ -1359,6 +1416,72 @@ load_named_arg(air_fn *f, const char *name, bool *is_ptr, unsigned *as)
       if (slot == 0)
          return base;
       return nir_iadd(&f->b, base, nir_imm_int64(&f->b, (int64_t)(slot * 32u)));
+   }
+   case AIR_ARG_VERTEX_ID:
+      return nir_u2uN(&f->b, nir_load_vertex_id_zero_base(&f->b), bits ? bits : 32);
+   case AIR_ARG_INSTANCE_ID:
+      return nir_u2uN(&f->b, nir_load_instance_id(&f->b), bits ? bits : 32);
+   case AIR_ARG_FRAG_POSITION: {
+      /* Metal [[position]] in fragment shader -> nir_load_frag_coord (vec4 float). */
+      nir_def *fc = nir_load_frag_coord(&f->b);
+      unsigned full_comps = air_nir_arg_type_components(m);
+      if (full_comps == 0)
+         full_comps = 4;
+      if (full_comps > 4)
+         full_comps = 4;
+      nir_def *v = (full_comps < 4) ? nir_trim_vector(&f->b, fc, full_comps) : fc;
+      if (bits == 16)
+         v = nir_f2f_exact(&f->b, v, 16);
+      return v;
+   }
+   case AIR_ARG_FRONT_FACING: {
+      nir_def *ff = nir_load_front_face(&f->b, 1);
+      if (bits == 1 || strcmp(m->type_name, "bool") == 0)
+         return ff;
+      return nir_b2iN(&f->b, ff, bits ? bits : 8);
+   }
+   case AIR_ARG_FRAG_INPUT: {
+      /* Interpolated fragment shader varying input -> scalar nir_load_interpolated_input (or flat load_input)
+       * per component, assembled into the declared vector width.
+       * Scalar IO is required by ac_nir_lower_fs_input_loads on GFX11! */
+      unsigned full_comps = air_nir_arg_type_components(m);
+      if (full_comps == 0)
+         full_comps = 4;
+      if (full_comps > 4)
+         full_comps = 4;
+      unsigned out_bits = (bits == 16 || bits == 32) ? bits : 32;
+      bool is_float = (strncmp(m->type_name, "float", 5) == 0 || strncmp(m->type_name, "half", 4) == 0 ||
+                       m->type_name[0] == 0);
+      nir_def *baryc = NULL;
+      if (m->interp_mode == AIR_INTERP_PERSP_CENTER)
+         baryc = nir_load_barycentric_pixel(&f->b, 32, .interp_mode = INTERP_MODE_SMOOTH);
+      else if (m->interp_mode == AIR_INTERP_LINEAR_CENTER)
+         baryc = nir_load_barycentric_pixel(&f->b, 32, .interp_mode = INTERP_MODE_NOPERSPECTIVE);
+
+      nir_def *lanes[4];
+      nir_io_semantics sem = {0};
+      sem.location = VARYING_SLOT_VAR0 + m->varying_idx;
+      sem.num_slots = 1;
+      for (unsigned c = 0; c < full_comps; c++) {
+         nir_def *ch;
+         if (m->interp_mode == AIR_INTERP_FLAT) {
+            ch = nir_load_input(&f->b, 1, 32, nir_imm_int(&f->b, 0),
+                                .base = m->varying_idx,
+                                .component = c,
+                                .dest_type = is_float ? nir_type_float32 : nir_type_uint32,
+                                .io_semantics = sem);
+         } else {
+            ch = nir_load_interpolated_input(&f->b, 1, 32, baryc, nir_imm_int(&f->b, 0),
+                                             .base = m->varying_idx,
+                                             .component = c,
+                                             .dest_type = nir_type_float32,
+                                             .io_semantics = sem);
+         }
+         if (out_bits == 16)
+            ch = is_float ? nir_f2f_exact(&f->b, ch, 16) : nir_u2u16(&f->b, ch);
+         lanes[c] = ch;
+      }
+      return full_comps == 1 ? lanes[0] : nir_vec(&f->b, lanes, full_comps);
    }
    default:
       return NULL;
@@ -2303,6 +2426,10 @@ typedef enum {
    AIR_INTR_IS_NULL_TEXTURE,
    AIR_INTR_IS_FC_DEFINED,
    AIR_INTR_NORM_FC_PRED,
+   AIR_INTR_DISCARD_FRAGMENT,
+   AIR_INTR_DFDX,
+   AIR_INTR_DFDY,
+   AIR_INTR_FWIDTH,
    AIR_INTR_UNSUPPORTED,
 } air_intr_kind;
 
@@ -2368,6 +2495,10 @@ static const air_intr_entry AIR_INTRS[] = {
    {"air.is_null_texture_2d",      AIR_INTR_IS_NULL_TEXTURE},
    {"air.is_function_constant_defined", AIR_INTR_IS_FC_DEFINED},
    {"air.normalize_function_constant_predicate", AIR_INTR_NORM_FC_PRED},
+   {"air.discard_fragment",        AIR_INTR_DISCARD_FRAGMENT},
+   {"air.dfdx",                    AIR_INTR_DFDX},
+   {"air.dfdy",                    AIR_INTR_DFDY},
+   {"air.fwidth",                  AIR_INTR_FWIDTH},
 };
 
 /* Match on the longest prefix so air.simd_shuffle_down is not read as air.simd_shuffle. */
@@ -3579,8 +3710,16 @@ emit_air_intrinsic(air_fn *f, const char *name, const air_type *dst_t, const cha
       nir_alu_type dest_type = ty_is_float(vec_t) ? (res_bits == 16 ? nir_type_float16 : nir_type_float32)
                                                   : (res_bits == 16 ? nir_type_uint16 : nir_type_uint32);
 
-      nir_tex_instr *tex = nir_tex_instr_create(f->sh->nir, 4);
-      tex->op = nir_texop_txl;
+      nir_tex_instr *tex;
+      bool use_implicit_lod = (f->sh->stage == AIR_NIR_STAGE_FRAGMENT) && (nops < 7);
+      if (use_implicit_lod) {
+         tex = nir_tex_instr_create(f->sh->nir, 3);
+         tex->op = nir_texop_tex;
+      } else {
+         tex = nir_tex_instr_create(f->sh->nir, 4);
+         tex->op = nir_texop_txl;
+         tex->src[3] = nir_tex_src_for_ssa(nir_tex_src_lod, lod);
+      }
       tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
       tex->is_array = false;
       tex->coord_components = 2;
@@ -3588,7 +3727,6 @@ emit_air_intrinsic(air_fn *f, const char *name, const air_type *dst_t, const cha
       tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, t_desc);
       tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_sampler_handle, s_desc);
       tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_coord, c2);
-      tex->src[3] = nir_tex_src_for_ssa(nir_tex_src_lod, lod);
       nir_def_init(&tex->instr, &tex->def, 4, res_bits);
       nir_builder_instr_insert(&f->b, &tex->instr);
 
@@ -3688,6 +3826,39 @@ emit_air_intrinsic(air_fn *f, const char *name, const air_type *dst_t, const cha
          *out = (db == 1) ? nz : nir_b2iN(&f->b, nz, db);
       }
       return true;
+
+   case AIR_INTR_DISCARD_FRAGMENT:
+      if (f->sh->stage != AIR_NIR_STAGE_FRAGMENT)
+         return unsupported(f->p, "air.discard_fragment is only valid in fragment shaders");
+      nir_demote(&f->b);
+      f->sh->ps_has_discard = true;
+      f->sh->nir->info.fs.uses_discard = true;
+      *out = NULL;
+      return true;
+
+   case AIR_INTR_DFDX:
+   case AIR_INTR_DFDY:
+   case AIR_INTR_FWIDTH: {
+      if (f->sh->stage != AIR_NIR_STAGE_FRAGMENT)
+         return unsupported(f->p, "%s is only valid in fragment shaders", name);
+      if (nops < 1)
+         return fail(f->p, "%s takes one operand", name);
+      nir_def *v = ops[0].v;
+      unsigned orig_bits = v->bit_size;
+      if (orig_bits == 16)
+         v = nir_f2f_exact(&f->b, v, 32);
+      nir_def *r;
+      if (kind == AIR_INTR_DFDX)
+         r = nir_ddx(&f->b, v);
+      else if (kind == AIR_INTR_DFDY)
+         r = nir_ddy(&f->b, v);
+      else
+         r = nir_fadd(&f->b, nir_fabs(&f->b, nir_ddx(&f->b, v)), nir_fabs(&f->b, nir_ddy(&f->b, v)));
+      if (orig_bits == 16)
+         r = nir_f2f_exact(&f->b, r, 16);
+      *out = r;
+      return true;
+   }
 
    default:
       break;
@@ -5501,7 +5672,150 @@ label_block(air_fn *f, const char *label)
    return NULL;
 }
 
-/* `br label %x`, `br i1 %c, label %t, label %f`, `ret void`, `unreachable`. */
+/* Emit a single graphics stage output store (`nir_store_output`) for one VS/PS output slot. */
+static bool
+emit_graphics_output_store(air_fn *f, const air_out_meta *om, nir_def *val)
+{
+   if (!val)
+      return fail(f->p, "graphics return value is null");
+   nir_io_semantics sem = {0};
+   unsigned base = 0;
+   nir_alu_type src_type = nir_type_float32;
+   unsigned comps = val->num_components;
+   if (comps > 4)
+      comps = 4;
+
+   if (f->sh->stage == AIR_NIR_STAGE_VERTEX) {
+      if (om->kind == AIR_OUT_POSITION) {
+         sem.location = VARYING_SLOT_POS;
+         sem.num_slots = 1;
+         base = 0;
+         if (val->bit_size != 32)
+            val = nir_f2f_exact(&f->b, val, 32);
+         if (val->num_components < 4) {
+            nir_def *lanes[4];
+            for (unsigned c = 0; c < 4; c++)
+               lanes[c] = (c < val->num_components) ? nir_channel(&f->b, val, c)
+                                                    : nir_imm_float(&f->b, c == 3 ? 1.0f : 0.0f);
+            val = nir_vec(&f->b, lanes, 4);
+         }
+         comps = 4;
+         f->sh->nir->info.outputs_written |= VARYING_BIT_POS;
+      } else if (om->kind == AIR_OUT_VARYING) {
+         sem.location = VARYING_SLOT_VAR0 + om->varying_idx;
+         sem.num_slots = 1;
+         base = 1 + om->varying_idx;
+         if (val->bit_size == 16)
+            val = nir_f2f_exact(&f->b, val, 32);
+         else if (val->bit_size != 32)
+            val = nir_u2u32(&f->b, val);
+         f->sh->nir->info.outputs_written |= BITFIELD64_BIT(sem.location);
+      } else if (om->kind == AIR_OUT_POINT_SIZE) {
+         sem.location = VARYING_SLOT_PSIZ;
+         sem.num_slots = 1;
+         base = 0;
+         if (val->bit_size != 32)
+            val = nir_f2f_exact(&f->b, val, 32);
+         val = nir_channel(&f->b, val, 0);
+         comps = 1;
+         f->sh->nir->info.outputs_written |= VARYING_BIT_PSIZ;
+      } else {
+         return unsupported(f->p, "unsupported vertex shader output kind");
+      }
+      nir_store_output(&f->b, val, nir_imm_int(&f->b, 0),
+                       .base = base,
+                       .component = 0,
+                       .write_mask = (1u << comps) - 1u,
+                       .src_type = src_type,
+                       .io_semantics = sem);
+      return true;
+   }
+
+   if (f->sh->stage == AIR_NIR_STAGE_FRAGMENT) {
+      if (om->kind != AIR_OUT_COLOR0 || om->rt_index != 0)
+         return unsupported(f->p, "only single color render target (MRT0) is supported in fragment shaders");
+      sem.location = FRAG_RESULT_DATA0;
+      sem.num_slots = 1;
+      /* Export as 32-bit float vec4; ac_nir_lower_ps_late converts to FP16_ABGR via v_cvt_pkrtz_f16_f32. */
+      if (val->bit_size == 16)
+         val = nir_f2f_exact(&f->b, val, 32);
+      else if (val->bit_size != 32)
+         val = nir_u2u32(&f->b, val);
+      if (val->num_components < 4) {
+         nir_def *lanes[4];
+         for (unsigned c = 0; c < 4; c++)
+            lanes[c] = (c < val->num_components) ? nir_channel(&f->b, val, c)
+                                                 : nir_imm_float(&f->b, c == 3 ? 1.0f : 0.0f);
+         val = nir_vec(&f->b, lanes, 4);
+      }
+      f->sh->nir->info.outputs_written |= BITFIELD64_BIT(FRAG_RESULT_DATA0);
+      nir_store_output(&f->b, val, nir_imm_int(&f->b, 0),
+                       .base = 0,
+                       .component = 0,
+                       .write_mask = 0xFu,
+                       .src_type = nir_type_float32,
+                       .io_semantics = sem);
+      return true;
+   }
+   return true;
+}
+
+/* Emit graphics stage outputs from a `ret <ty> <val>` terminator before jumping to end_block. */
+static bool
+emit_graphics_return_outputs(air_fn *f, const char **pp)
+{
+   skip_ws(pp);
+   if (accept_word(pp, "void")) {
+      if (f->sh->num_out_meta > 0 && f->sh->stage == AIR_NIR_STAGE_VERTEX)
+         return fail(f->p, "vertex shader returns void despite declared outputs");
+      return true;
+   }
+   air_type ret_t;
+   if (!parse_type(f->p, pp, &ret_t))
+      return false;
+   air_val rv;
+   {
+      const air_type *saved = f->hint;
+      f->hint = &ret_t;
+      bool ok = parse_value(f, pp, &rv);
+      f->hint = saved;
+      if (!ok)
+         return false;
+   }
+   if (ret_t.kind == TY_STRUCT) {
+      if (!rv.is_ptr || rv.as != 0)
+         return fail(f->p, "graphics struct return value is not a scratch aggregate blob");
+      if (ret_t.num_fields != f->sh->num_out_meta)
+         return unsupported(f->p, "graphics return struct field count (%u) differs from metadata outputs (%u)",
+                            ret_t.num_fields, f->sh->num_out_meta);
+      for (unsigned i = 0; i < ret_t.num_fields; i++) {
+         const air_type *ft = ret_t.field_ty[i];
+         if (!ft || ty_is_aggregate(ft))
+            return unsupported(f->p, "nested aggregate field in graphics shader return struct");
+         unsigned off = ret_t.field_off[i];
+         unsigned fs, fa;
+         ty_size_align(ft, &fs, &fa);
+         air_val fp = {.is_ptr = true, .as = 0,
+                       .v = nir_iadd(&f->b, rv.v, nir_imm_int(&f->b, (int)off))};
+         nir_def *fv = NULL;
+         if (!emit_load(f, ft, fp, fa ? fa : 4, &fv))
+            return false;
+         if (!emit_graphics_output_store(f, &f->sh->out_meta[i], fv))
+            return false;
+      }
+      return true;
+   }
+   /* Direct non-struct return (e.g. `ret <4 x float> %color` or `ret <4 x half> %color`). */
+   if (f->sh->num_out_meta == 1)
+      return emit_graphics_output_store(f, &f->sh->out_meta[0], rv.v);
+   if (f->sh->stage == AIR_NIR_STAGE_FRAGMENT && f->sh->num_out_meta == 0) {
+      air_out_meta def_out = {.kind = AIR_OUT_COLOR0, .rt_index = 0, .components = 4, .bits = 32};
+      return emit_graphics_output_store(f, &def_out, rv.v);
+   }
+   return unsupported(f->p, "graphics return value does not match declared metadata outputs");
+}
+
+/* `br label %x`, `br i1 %c, label %t, label %f`, `ret void`, `ret <ty> <val>`, `unreachable`. */
 static bool
 emit_terminator(air_fn *f, const char *line, nir_block *nb, nir_block *end_block)
 {
@@ -5510,6 +5824,11 @@ emit_terminator(air_fn *f, const char *line, nir_block *nb, nir_block *end_block
    read_name(&pp, op, sizeof op);
 
    if (strcmp(op, "ret") == 0) {
+      f->b.cursor = nir_after_block_before_jump(nb);
+      if (f->sh->stage == AIR_NIR_STAGE_VERTEX || f->sh->stage == AIR_NIR_STAGE_FRAGMENT) {
+         if (!emit_graphics_return_outputs(f, &pp))
+            return false;
+      }
       nir_jump_instr *j = nir_jump_instr_create(f->sh->nir, nir_jump_return);
       f->b.cursor = nir_after_block_before_jump(nb);
       nir_builder_instr_insert(&f->b, &j->instr);
@@ -5699,11 +6018,14 @@ emit_terminator(air_fn *f, const char *line, nir_block *nb, nir_block *end_block
    if (!tb || !fb)
       return fail(f->p, "branch to unknown block '%s'", tb ? fname : tname);
 
+   f->b.cursor = nir_after_block_before_jump(nb);
+   nir_def *cond_b1 = cond.v;
+   if (cond_b1->bit_size != 1)
+      cond_b1 = nir_ine(&f->b, cond_b1, nir_imm_intN_t(&f->b, 0, cond_b1->bit_size));
    nir_jump_instr *j = nir_jump_instr_create(f->sh->nir, nir_jump_goto_if);
-   j->condition = nir_src_for_ssa(cond.v);
+   j->condition = nir_src_for_ssa(cond_b1);
    j->target = tb;
    j->else_target = fb;
-   f->b.cursor = nir_after_block_before_jump(nb);
    nir_builder_instr_insert(&f->b, &j->instr);
    /* nir_validate_shader requires else_target == successors[0] for a conditional goto (nir_validate.c:1366):
     * the false edge is the fall-through. */
@@ -6553,16 +6875,29 @@ md_node(air_parser *p, const char *id)
    return NULL;
 }
 
-/* Read the module's !air.kernel metadata: the entry function's name and its argument descriptors. A metadata
- * node describing an argument with a key this front end does not model is an error, because a mis-read argument
- * is a wrong ABI, not a cosmetic gap. */
+/* Read the module's !air.kernel / !air.vertex / !air.fragment metadata: the entry function's name, its stage
+ * output descriptors (for graphics), and its argument descriptors. A metadata node describing an argument or
+ * output with a key this front end does not model is a hard fail-closed error. */
 static bool
 read_kernel_metadata(air_parser *p)
 {
+   const char *want_key = "!air.kernel";
+   size_t want_len = 11;
+   if (p->stage == AIR_NIR_STAGE_VERTEX) {
+      want_key = "!air.vertex";
+      want_len = 11;
+   } else if (p->stage == AIR_NIR_STAGE_FRAGMENT) {
+      want_key = "!air.fragment";
+      want_len = 13;
+   }
+
    const char *kernel = NULL;
    for (unsigned i = 0; i < p->num_lines; i++) {
       const char *s = p->lines[i];
-      if (strncmp(s, "!air.kernel", 11) != 0)
+      if (strncmp(s, want_key, want_len) != 0)
+         continue;
+      char after = s[want_len];
+      if (after != ' ' && after != '=')
          continue;
       const char *eq = strchr(s, '=');
       if (!eq)
@@ -6570,35 +6905,45 @@ read_kernel_metadata(air_parser *p)
       kernel = eq + 1;
       break;
    }
-   if (!kernel)
-      return fail(p, "the module has no !air.kernel metadata; it is not an AIR compute module");
+   if (!kernel) {
+      if (p->stage == AIR_NIR_STAGE_COMPUTE)
+         return fail(p, "the module has no !air.kernel metadata; it is not an AIR compute module");
+      return fail(p, "the module has no %s metadata; it does not match the requested graphics stage", want_key);
+   }
 
-   /* `!air.kernel = !{!13}`: find the first id inside the wrapper. */
+   /* `!air.<stage> = !{!13}`: find the first id inside the wrapper. */
    const char *bang = strchr(kernel, '!');
    while (bang && !isdigit((unsigned char)bang[1]))
       bang = strchr(bang + 1, '!');
    if (!bang)
-      return fail(p, "!air.kernel does not reference a metadata node");
+      return fail(p, "%s does not reference a metadata node", want_key);
    char ref[32];
    const char *rp = bang;
    read_name(&rp, ref, sizeof ref);
 
    const char *node = md_node(p, ref);
    if (!node)
-      return fail(p, "the metadata node %s referenced by !air.kernel is missing", ref);
+      return fail(p, "the metadata node %s referenced by %s is missing", ref, want_key);
 
    const char *at = strchr(node, '@');
    if (!at)
-      return fail(p, "!air.kernel does not name a function");
+      return fail(p, "%s does not name a function", want_key);
    char fn[128];
    const char *q = at;
    read_name(&q, fn, sizeof fn);
    if (fn[0] != '@')
-      return fail(p, "!air.kernel does not name a function");
+      return fail(p, "%s does not name a function", want_key);
    snprintf(p->kernel_name, sizeof p->kernel_name, "%s", fn);
 
-   /* The argument descriptors live two levels down: !air.kernel -> !13 -> !15 -> !16..!20. Walk every id the
-    * kernel node reaches and take the ones that start with an argument index. */
+   /* Collect the child metadata node IDs referenced by the entry node:
+    *   !0 = !{ptr @fn, !outputs, !inputs [, !patch_info]}
+    * Child 0 is the output list (empty !{} for compute, output descriptors for VS/PS);
+    * Child 1 is the input/argument list (each entry starts with `i32 <arg_idx>`).
+    * Child 2 (if present on VS with !"air.patch") marks a tessellation post-tessellation vertex shader,
+    * which we fail closed on in Phase 9. */
+   unsigned child_idx = 0;
+   unsigned next_vs_var = 0;
+   unsigned next_ps_var = 0;
    const char *list = q;
    for (;;) {
       const char *b = strchr(list, '!');
@@ -6611,19 +6956,88 @@ read_kernel_metadata(air_parser *p)
       read_name(&bp, id, sizeof id);
       list = bp;
       const char *child = md_node(p, id);
+      unsigned cur_child = child_idx++;
       if (!child)
          continue;
+
+      /* Tessellation patch vertex shaders carry !"air.patch" on their 3rd child node: fail closed. */
+      if (p->stage == AIR_NIR_STAGE_VERTEX && md_has(child, "air.patch"))
+         return unsupported(p, "tessellation patch vertex shaders (air.patch) are not supported");
 
       const char *c = child;
       while (*c && isspace((unsigned char)*c))
          c++;
-      /* A container of ids: recurse one level and read each id as a candidate argument. */
       const char *scan_from = child;
       if (strncmp(c, "!{!", 3) == 0) {
          scan_from = c;
       } else {
          continue;
       }
+
+      /* Graphics output descriptor list (cur_child == 0 for !air.vertex / !air.fragment). */
+      if (cur_child == 0 && (p->stage == AIR_NIR_STAGE_VERTEX || p->stage == AIR_NIR_STAGE_FRAGMENT)) {
+         const char *e = scan_from;
+         while ((e = strchr(e, '!')) != NULL) {
+            if (!isdigit((unsigned char)e[1])) {
+               e++;
+               continue;
+            }
+            char oid[32];
+            const char *ep = e;
+            read_name(&ep, oid, sizeof oid);
+            e = ep;
+            const char *onode = md_node(p, oid);
+            if (!onode)
+               continue;
+            if (p->num_out_meta >= AIR_NIR_MAX_STAGE_OUTPUTS)
+               return unsupported(p, "more than %u graphics stage outputs", (unsigned)AIR_NIR_MAX_STAGE_OUTPUTS);
+            air_out_meta *om = &p->out_meta[p->num_out_meta];
+            memset(om, 0, sizeof *om);
+            om->kind = AIR_OUT_UNSUPPORTED;
+
+            char ostrs[16][64];
+            unsigned ons = md_strings(onode, ostrs, 16);
+            for (unsigned si = 0; si + 1 < ons; si++) {
+               if (strcmp(ostrs[si], "air.arg_type_name") == 0)
+                  snprintf(om->type_name, sizeof om->type_name, "%s", ostrs[si + 1]);
+               if (strcmp(ostrs[si], "air.arg_name") == 0)
+                  snprintf(om->arg_name, sizeof om->arg_name, "%s", ostrs[si + 1]);
+            }
+            air_arg_meta tmp = {0};
+            snprintf(tmp.type_name, sizeof tmp.type_name, "%s", om->type_name);
+            om->components = air_nir_arg_type_components(&tmp);
+            if (om->components == 0) om->components = 4;
+            om->bits = arg_type_bits(&tmp);
+
+            if (p->stage == AIR_NIR_STAGE_VERTEX) {
+               if (md_has(onode, "air.position")) {
+                  om->kind = AIR_OUT_POSITION;
+               } else if (md_has(onode, "air.vertex_output")) {
+                  if (next_vs_var >= 16)
+                     return unsupported(p, "more than 16 vertex shader varying outputs");
+                  om->kind = AIR_OUT_VARYING;
+                  om->varying_idx = next_vs_var++;
+               } else if (md_has(onode, "air.point_size")) {
+                  om->kind = AIR_OUT_POINT_SIZE;
+               } else {
+                  return unsupported(p, "unsupported vertex shader output descriptor");
+               }
+            } else {
+               if (md_has(onode, "air.render_target")) {
+                  long rt = md_int_after(onode, "air.render_target");
+                  if (rt > 0)
+                     return unsupported(p, "multiple render targets (MRT %ld) are not supported in Phase 9", rt);
+                  om->kind = AIR_OUT_COLOR0;
+                  om->rt_index = 0;
+               } else {
+                  return unsupported(p, "unsupported fragment shader output descriptor");
+               }
+            }
+            p->num_out_meta++;
+         }
+         continue;
+      }
+
       const char *e = scan_from;
       while ((e = strchr(e, '!')) != NULL) {
          if (!isdigit((unsigned char)e[1])) {
@@ -6650,12 +7064,34 @@ read_kernel_metadata(air_parser *p)
          m->index = (unsigned)idx;
          m->kind = AIR_ARG_UNSUPPORTED;
 
-         if (md_has(anode, "air.buffer") || md_has(anode, "air.indirect_buffer")) {
+         if (md_has(anode, "air.buffer") || md_has(anode, "air.indirect_buffer") ||
+             md_has(anode, "air.indirect_constant")) {
             long as = md_int_after(anode, "air.address_space");
             m->address_space = as >= 0 ? (unsigned)as : 0;
             long sz = md_int_after(anode, "air.arg_type_size");
             m->arg_type_size = sz >= 0 ? (unsigned)sz : 4;
             m->kind = (m->address_space == 3) ? AIR_ARG_THREADGROUP : AIR_ARG_BUFFER;
+         } else if (p->stage == AIR_NIR_STAGE_VERTEX && md_has(anode, "air.vertex_id")) {
+            m->kind = AIR_ARG_VERTEX_ID;
+         } else if (p->stage == AIR_NIR_STAGE_VERTEX && md_has(anode, "air.instance_id")) {
+            m->kind = AIR_ARG_INSTANCE_ID;
+         } else if (p->stage == AIR_NIR_STAGE_VERTEX && md_has(anode, "air.vertex_input")) {
+            return unsupported(p, "vertex stage_in attribute (air.vertex_input) is not yet supported");
+         } else if (p->stage == AIR_NIR_STAGE_FRAGMENT && md_has(anode, "air.position")) {
+            m->kind = AIR_ARG_FRAG_POSITION;
+         } else if (p->stage == AIR_NIR_STAGE_FRAGMENT && md_has(anode, "air.front_facing")) {
+            m->kind = AIR_ARG_FRONT_FACING;
+         } else if (p->stage == AIR_NIR_STAGE_FRAGMENT && md_has(anode, "air.fragment_input")) {
+            if (next_ps_var >= 16)
+               return unsupported(p, "more than 16 fragment shader varying inputs");
+            m->kind = AIR_ARG_FRAG_INPUT;
+            m->varying_idx = next_ps_var++;
+            if (md_has(anode, "air.flat"))
+               m->interp_mode = AIR_INTERP_FLAT;
+            else if (md_has(anode, "air.no_perspective"))
+               m->interp_mode = AIR_INTERP_LINEAR_CENTER;
+            else
+               m->interp_mode = AIR_INTERP_PERSP_CENTER;
          } else if (md_has(anode, "air.thread_position_in_threadgroup")) {
             m->kind = AIR_ARG_THREAD_POS;
          } else if (md_has(anode, "air.threads_per_threadgroup")) {
@@ -6686,7 +7122,7 @@ read_kernel_metadata(air_parser *p)
                            : md_has(anode, "air.sampler") ? "sampler" : "imageblock");
             }
             if (md_has(anode, "air.texture")) {
-               /* Only 2D textures (not 2d_array/3d/cube/1d) are modelled in Phase 7; fail closed otherwise. */
+               /* Only 2D textures (not 2d_array/3d/cube/1d) are modelled; fail closed otherwise. */
                if (md_has(anode, "texture2d_array") || md_has(anode, "texture3d") ||
                    md_has(anode, "texturecube") || md_has(anode, "texture1d") ||
                    md_has(anode, "array_ref")) {
@@ -6727,8 +7163,10 @@ read_kernel_metadata(air_parser *p)
       }
    }
 
-   if (p->num_arg_meta == 0)
+   if (p->stage == AIR_NIR_STAGE_COMPUTE && p->num_arg_meta == 0)
       return fail(p, "!air.kernel declares no arguments");
+   if (p->stage == AIR_NIR_STAGE_VERTEX && p->num_out_meta == 0)
+      return fail(p, "!air.vertex declares no outputs");
    return true;
 }
 
@@ -8737,15 +9175,21 @@ air_nir_compile_text(const char *ll, const air_nir_opts *opts, air_nir_shader **
       air_nir_err(err, err_len, "air_nir_compile_text: null argument");
       return AIR_NIR_ERR_ARG;
    }
-   if (opts->stage != 1) {
-      air_nir_err(err, err_len, "air_nir_compile_text: stage %u is not compute (1)", opts->stage);
+   if (opts->stage != AIR_NIR_STAGE_COMPUTE &&
+       opts->stage != AIR_NIR_STAGE_VERTEX &&
+       opts->stage != AIR_NIR_STAGE_FRAGMENT) {
+      air_nir_err(err, err_len, "air_nir_compile_text: unsupported stage %u", opts->stage);
+      return AIR_NIR_ERR_ARG;
+   }
+   if (opts->stage != AIR_NIR_STAGE_COMPUTE && (opts->flags & AIR_NIR_OPT_ALLOW_GRAPHICS) == 0u) {
+      air_nir_err(err, err_len, "air_nir_compile_text: stage %u requires AIR_NIR_OPT_ALLOW_GRAPHICS", opts->stage);
       return AIR_NIR_ERR_ARG;
    }
    if (opts->wave_size != 32) {
       air_nir_err(err, err_len, "air_nir_compile_text: wave_size %u is not 32", opts->wave_size);
       return AIR_NIR_ERR_ARG;
    }
-   if (opts->tg[0] == 0 || opts->tg[1] == 0 || opts->tg[2] == 0) {
+   if (opts->stage == AIR_NIR_STAGE_COMPUTE && (opts->tg[0] == 0 || opts->tg[1] == 0 || opts->tg[2] == 0)) {
       air_nir_err(err, err_len, "air_nir_compile_text: workgroup size has a zero dimension");
       return AIR_NIR_ERR_ARG;
    }
@@ -8753,35 +9197,92 @@ air_nir_compile_text(const char *ll, const air_nir_opts *opts, air_nir_shader **
    air_parser p = {0};
    p.err = err;
    p.err_len = err_len;
+   p.stage = opts->stage;
    p.allow_textures = (opts->flags & AIR_NIR_OPT_ALLOW_TEXTURES) != 0u;
+   p.allow_graphics = (opts->flags & AIR_NIR_OPT_ALLOW_GRAPHICS) != 0u;
    split_lines(&p, ll);
 
    if (!read_kernel_metadata(&p))
-      return AIR_NIR_ERR_NO_KERNEL;
+      return p.unsupported ? AIR_NIR_ERR_UNSUPPORTED : AIR_NIR_ERR_NO_KERNEL;
 
    air_nir_shader *sh = calloc(1, sizeof(*sh));
    if (!sh) {
       air_nir_err(err, err_len, "air_nir_compile_text: out of memory");
       return AIR_NIR_ERR_NOMEM;
    }
+   sh->stage = opts->stage;
    memcpy(sh->arg_meta, p.arg_meta, sizeof sh->arg_meta);
    sh->num_arg_meta = p.num_arg_meta;
+   memcpy(sh->out_meta, p.out_meta, sizeof sh->out_meta);
+   sh->num_out_meta = p.num_out_meta;
    snprintf(sh->entry_name, sizeof sh->entry_name, "%s", p.kernel_name);
-   sh->workgroup_size[0] = opts->tg[0];
-   sh->workgroup_size[1] = opts->tg[1];
-   sh->workgroup_size[2] = opts->tg[2];
+   sh->workgroup_size[0] = (opts->stage == AIR_NIR_STAGE_COMPUTE) ? opts->tg[0] : 128u;
+   sh->workgroup_size[1] = (opts->stage == AIR_NIR_STAGE_COMPUTE) ? opts->tg[1] : 1u;
+   sh->workgroup_size[2] = (opts->stage == AIR_NIR_STAGE_COMPUTE) ? opts->tg[2] : 1u;
+
+   /* Precompute graphics stage metadata (VS exported params & attr ring, PS interpolants & SPI masks). */
+   if (sh->stage == AIR_NIR_STAGE_VERTEX) {
+      for (unsigned i = 0; i < sh->num_out_meta; i++) {
+         if (sh->out_meta[i].kind == AIR_OUT_VARYING)
+            sh->vs_num_params++;
+      }
+      sh->vs_has_attr_ring = (sh->vs_num_params > 0);
+      for (unsigned i = 0; i < sh->num_arg_meta; i++) {
+         if (sh->arg_meta[i].kind == AIR_ARG_INSTANCE_ID)
+            sh->vs_needs_instance_id = true;
+      }
+   } else if (sh->stage == AIR_NIR_STAGE_FRAGMENT) {
+      sh->ps_spi_col_format = 4u; /* V_028714_SPI_SHADER_FP16_ABGR for MRT0 */
+      for (unsigned i = 0; i < sh->num_arg_meta; i++) {
+         const air_arg_meta *m = &sh->arg_meta[i];
+         if (m->kind == AIR_ARG_FRAG_POSITION) {
+            sh->ps_uses_frag_coord = true;
+         } else if (m->kind == AIR_ARG_FRONT_FACING) {
+            sh->ps_uses_front_face = true;
+         } else if (m->kind == AIR_ARG_FRAG_INPUT) {
+            if (m->varying_idx + 1 > sh->ps_num_interp)
+               sh->ps_num_interp = m->varying_idx + 1;
+            if (m->varying_idx < 16) {
+               /* SPI_PS_INPUT_CNTL_i: OFFSET[0:4] = varying_idx, FLAT_SHADE[10] = (mode == FLAT). */
+               sh->ps_input_cntl[m->varying_idx] = (m->varying_idx & 0x3Fu) |
+                                                   (m->interp_mode == AIR_INTERP_FLAT ? (1u << 10) : 0u);
+            }
+            if (m->interp_mode == AIR_INTERP_LINEAR_CENTER)
+               sh->ps_uses_linear_center = true;
+            else if (m->interp_mode == AIR_INTERP_PERSP_CENTER)
+               sh->ps_uses_persp_center = true;
+         }
+      }
+      /* GFX11 invariant: SPI_PS_INPUT_ENA & SPI_PS_INPUT_ADDR must be non-zero (at least PERSP_CENTER_ENA=0x2). */
+      uint32_t ena = 0;
+      if (sh->ps_uses_persp_center)
+         ena |= (1u << 1);  /* PERSP_CENTER_ENA */
+      if (sh->ps_uses_linear_center)
+         ena |= (1u << 5);  /* LINEAR_CENTER_ENA */
+      if (sh->ps_uses_frag_coord)
+         ena |= (1u << 8) | (1u << 9) | (1u << 10) | (1u << 11); /* POS_X/Y/Z/W_FLOAT_ENA */
+      if (sh->ps_uses_front_face)
+         ena |= (1u << 12); /* FRONT_FACE_ENA */
+      if (ena == 0)
+         ena = (1u << 1);   /* PERSP_CENTER_ENA required non-zero on GFX11 */
+      sh->ps_input_ena = ena;
+      sh->ps_input_addr = ena;
+   }
 
    /* ---- the AC_ARG layout ----
     *
-    * The Stage 1C ABI (docs/STAGE3-AIR-NIR-POC.md §3, nvmtl_pm4_build_bda_user_data): buffer arguments first,
-    * in metadata order, each taking one 2-word AC_ARG in USER_DATA; then each by-value scalar taking one word;
-    * then the system values (threads_per_threadgroup, threadgroup_position) and the packed local id. The handle
-    * order here IS the user-data layout the PM4 encoder writes, so it is written out rather than derived.
-    *
-    * Phase 4B: when that direct layout fits the 16-word packet (<= 8 buffers, <= 8 scalars, <= 16 words total)
-    * it is preserved byte-for-byte. Otherwise the overflow argument-table ABI is selected: one 2-word AC_ARG in
-    * USER_DATA[0:1] carries the table GPUVA and every buffer BDA / scalar is loaded from the table (see
-    * air_nir_abi.h and docs/STAGE3-AIR-NIR-PHASE4B.md). */
+    * Compute (stage == 1): Stage 1C / Phase 4B direct or overflow USER_DATA layout, followed by TGID/TG_SIZE/LID.
+    * Vertex  (stage == 2): GFX11 NGG merged ES/GS layout:
+    *   - First 6 hardware system SGPRs (s0..s5): gs_tg_info, merged_wave_info, tess_offchip_offset,
+    *     gs_attr_offset, null, null.
+    *   - Followed by USER_DATA SGPRs (SPI_SHADER_USER_DATA_GS_0..): buffers/scalars (or arg_buf_arg),
+    *     optional desc_table_arg, optional 4-dw GFX11 attribute-ring V# (when vs_num_params > 0).
+    *   - Hardware VGPRs: v0..v4 (gs_vtx_offset[0..1], gs_prim_id, gs_invocation_id, gs_vtx_offset[2]),
+    *     v5 = vertex_id, v6..v7 = unused, v8 = instance_id.
+    * Fragment (stage == 3): GFX11 PS layout:
+    *   - USER_DATA SGPRs (SPI_SHADER_USER_DATA_PS_0..): buffers/scalars (or arg_buf_arg), optional desc_table_arg.
+    *   - System SGPR: prim_mask (required by ac_nir_lower_fs_input_loads & PS prolog).
+    *   - System VGPRs: full PS VGPR set compacted via ac_compact_ps_vgpr_args(&sh->args, sh->ps_input_ena). */
    {
       unsigned nb = 0, ns = 0;
       bool need_nwg = false, need_tex = false;
@@ -8797,7 +9298,8 @@ air_nir_compile_text(const char *ll, const air_nir_opts *opts, air_nir_shader **
                   sh->arg_meta[i].kind == AIR_ARG_SAMPLER)
             need_tex = true;
       }
-      const unsigned extra_ud = (need_tex ? 2u : 0u) + (need_nwg ? 3u : 0u);
+      const unsigned extra_ud = (need_tex ? 2u : 0u) + (need_nwg ? 3u : 0u) +
+                                (sh->vs_has_attr_ring ? 4u : 0u);
       const bool direct = nb <= AIR_NIR_MAX_BUFFERS && ns <= AIR_NIR_MAX_SCALARS &&
                           nb * 2 + ns <= AIR_NIR_MAX_USER_DATA &&
                           nb * 2 + ns + extra_ud <= AIR_NIR_MAX_USER_DATA;
@@ -8815,8 +9317,6 @@ air_nir_compile_text(const char *ll, const air_nir_opts *opts, air_nir_shader **
             free(sh);
             return AIR_NIR_ERR_UNSUPPORTED;
          }
-         /* Lay the table out in !air.kernel metadata order: a buffer is an 8-byte-aligned 8-byte BDA, a scalar
-          * is a 4-byte-aligned 4-byte word; the table is padded to an 8-byte multiple. */
          unsigned off = 0, bslot = 0, sslot = 0, nslots = 0;
          for (unsigned i = 0; i < sh->num_arg_meta; i++) {
             air_arg_meta *m = &sh->arg_meta[i];
@@ -8852,16 +9352,20 @@ air_nir_compile_text(const char *ll, const air_nir_opts *opts, air_nir_shader **
       }
    }
 
+   /* GFX11 NGG-VS: register the 6 hardware merged-GS system SGPRs FIRST (s0..s5) before user SGPRs (s8..). */
+   if (sh->stage == AIR_NIR_STAGE_VERTEX) {
+      ac_add_arg(&sh->args, AC_ARG_SGPR, 1, AC_ARG_VALUE, &sh->args.gs_tg_info);
+      ac_add_arg(&sh->args, AC_ARG_SGPR, 1, AC_ARG_VALUE, &sh->args.merged_wave_info);
+      ac_add_arg(&sh->args, AC_ARG_SGPR, 1, AC_ARG_VALUE, &sh->args.tess_offchip_offset);
+      ac_add_arg(&sh->args, AC_ARG_SGPR, 1, AC_ARG_VALUE, &sh->args.gs_attr_offset);
+      ac_add_arg(&sh->args, AC_ARG_SGPR, 1, AC_ARG_VALUE, NULL);
+      ac_add_arg(&sh->args, AC_ARG_SGPR, 1, AC_ARG_VALUE, NULL);
+   }
+
    for (unsigned i = 0; i < sh->num_arg_meta; i++) {
       air_arg_meta *m = &sh->arg_meta[i];
       switch (m->kind) {
       case AIR_ARG_THREADGROUP:
-         /* A threadgroup buffer owns a slice of this workgroup's LDS, and its base is offset 0 of that slice.
-          * AIR gives its size either as air.arg_type_size (a byte count) or, when the parameter is declared with
-          * a pointer type whose pointee the metadata does not describe, only through the declaration. The size
-          * here is what makes shared_size cover the allocation, which is what RSRC2's LDS_SIZE and the ACO LDS
-          * allocation are derived from; getting it wrong is a hardware fault, not a compile error, so an
-         * unknown size is an error rather than a guess of zero. */
          {
             unsigned size = m->arg_type_size;
             if (size == 0) {
@@ -8870,8 +9374,6 @@ air_nir_compile_text(const char *ll, const air_nir_opts *opts, air_nir_shader **
                free(sh);
                return AIR_NIR_ERR_UNSUPPORTED;
             }
-            /* The first threadgroup buffer starts at 0 and the next one follows it. AIR emits at most one in
-             * practice, but the arithmetic is the general one so a second cannot silently alias the first. */
             m->address_space = 3;
             m->shared_off = alloc_shared(sh, size, 16);
          }
@@ -8907,7 +9409,6 @@ air_nir_compile_text(const char *ll, const air_nir_opts *opts, air_nir_shader **
          sh->num_samplers++;
          break;
       case AIR_ARG_TG_POS: {
-         /* uint/uint2/uint3 selects which workgroup-id SGPRs (TGID X/Y/Z) the shader reads. */
          unsigned comps = air_nir_arg_type_components(m);
          if (comps == 0)
             comps = 1;
@@ -8917,70 +9418,87 @@ air_nir_compile_text(const char *ll, const air_nir_opts *opts, air_nir_shader **
             sh->has_wg_id[d] = true;
          break;
       }
-      case AIR_ARG_THREAD_POS_GRID:
-         /* thread_position_in_grid is *expanded*, not read: nir_lower_system_values.c:701-709 rewrites it as
-          * workgroup_id * threads_per_threadgroup + local_id. So a kernel whose metadata names only
-          * air.thread_position_in_grid still reads the workgroup id, and that AC_ARG has to exist.
-          *
-          * Phase 1 did not register it, and the expansion therefore multiplied an undefined SGPR
-          * (ac_nir_lower_intrinsics_to_args leaves ids[i] = nir_undef when workgroup_ids[i] is unused). Every
-          * thread in a workgroup then computed the same index. It was invisible offline: the ISA is well formed
-          * and the resource signature still matched the extraction. It is visible in the NIR dump as
-          * `%0 = undefined` feeding the ishl, which is how Phase 2 found it.
-          *
-          * Only the workgroup id is needed, not the group size: nir_lower_system_values lowers
-          * load_workgroup_size to a constant from nir->info.workgroup_size, so no tg_size AC_ARG is required for
-          * this expansion.
-          *
-          * A vector built-in (uint2/uint3) uses the same prefix of workgroup-id components as nir_load_workgroup_id
-          * produces, so register TGID Y/Z too when the declared type is 2-D/3-D. */
-         {
-            unsigned comps = air_nir_arg_type_components(m);
-            if (comps == 0)
-               comps = 1;
-            if (comps > 3)
-               comps = 3;
-            for (unsigned d = 0; d < comps; d++)
-               sh->has_wg_id[d] = true;
-         }
+      case AIR_ARG_THREAD_POS_GRID: {
+         unsigned comps = air_nir_arg_type_components(m);
+         if (comps == 0)
+            comps = 1;
+         if (comps > 3)
+            comps = 3;
+         for (unsigned d = 0; d < comps; d++)
+            sh->has_wg_id[d] = true;
          break;
+      }
       default: break;
       }
    }
-   /* The argument-table pointer must be the FIRST AC_ARG registered in the indirect ABI: ac_add_arg() assigns
-    * each SGPR argument its physical SGPR offset in registration order, and RSRC2.USER_SGPR=2 makes the CP load
-    * USER_DATA[0:1] into s0/s1. Registering it after the system-value arguments put workgroup_ids at s0 and the
-    * table pointer at s1/s2 (high half + TGID), so the table load read a bogus address and hung the GPU on its
-    * first hardware run (a defect the offline G1/G2/dry-run could not see). The invariant block below enforces
-    * the physical offsets on every compile. */
+
    if (sh->uses_arg_buffer)
       ac_add_arg(&sh->args, AC_ARG_SGPR, 2, AC_ARG_VALUE, &sh->arg_buf_arg);
    if (sh->has_textures)
       ac_add_arg(&sh->args, AC_ARG_SGPR, 2, AC_ARG_VALUE, &sh->desc_table_arg);
+   if (sh->vs_has_attr_ring)
+      ac_add_arg(&sh->args, AC_ARG_SGPR, 4, AC_ARG_VALUE, &sh->attr_ring_arg);
    if (sh->has_num_workgroups)
       ac_add_arg(&sh->args, AC_ARG_SGPR, 3, AC_ARG_VALUE, &sh->args.num_work_groups);
-   /* RADV order (radv_shader_args.c:669/674): workgroup ids (TGID_X) first, then TG_SIZE, directly after the
-    * user-data SGPRs. */
-   if (sh->has_wg_id[0])
-      ac_add_arg(&sh->args, AC_ARG_SGPR, 1, AC_ARG_VALUE, &sh->args.workgroup_ids[0]);
-   if (sh->has_wg_id[1])
-      ac_add_arg(&sh->args, AC_ARG_SGPR, 1, AC_ARG_VALUE, &sh->args.workgroup_ids[1]);
-   if (sh->has_wg_id[2])
-      ac_add_arg(&sh->args, AC_ARG_SGPR, 1, AC_ARG_VALUE, &sh->args.workgroup_ids[2]);
-   if (sh->has_tg_size)
-      ac_add_arg(&sh->args, AC_ARG_SGPR, 1, AC_ARG_VALUE, &sh->args.tg_size);
-   ac_add_arg(&sh->args, AC_ARG_VGPR, 1, AC_ARG_VALUE, &sh->args.local_invocation_ids_packed);
+
+   if (sh->stage == AIR_NIR_STAGE_COMPUTE) {
+      if (sh->has_wg_id[0])
+         ac_add_arg(&sh->args, AC_ARG_SGPR, 1, AC_ARG_VALUE, &sh->args.workgroup_ids[0]);
+      if (sh->has_wg_id[1])
+         ac_add_arg(&sh->args, AC_ARG_SGPR, 1, AC_ARG_VALUE, &sh->args.workgroup_ids[1]);
+      if (sh->has_wg_id[2])
+         ac_add_arg(&sh->args, AC_ARG_SGPR, 1, AC_ARG_VALUE, &sh->args.workgroup_ids[2]);
+      if (sh->has_tg_size)
+         ac_add_arg(&sh->args, AC_ARG_SGPR, 1, AC_ARG_VALUE, &sh->args.tg_size);
+      ac_add_arg(&sh->args, AC_ARG_VGPR, 1, AC_ARG_VALUE, &sh->args.local_invocation_ids_packed);
+   } else if (sh->stage == AIR_NIR_STAGE_VERTEX) {
+      /* GFX11 NGG-VS input VGPRs (matching radv_shader_args.c:861-871 & G0.5 quad VS):
+       * v0 = gs_vtx_offset[0] (packed passthrough prim), v1 = gs_vtx_offset[1], v2 = gs_prim_id,
+       * v3 = gs_invocation_id, v4 = gs_vtx_offset[2], v5 = vertex_id, v6..v7 = unused, v8 = instance_id. */
+      ac_add_arg(&sh->args, AC_ARG_VGPR, 1, AC_ARG_VALUE, &sh->args.gs_vtx_offset[0]);
+      ac_add_arg(&sh->args, AC_ARG_VGPR, 1, AC_ARG_VALUE, &sh->args.gs_vtx_offset[1]);
+      ac_add_arg(&sh->args, AC_ARG_VGPR, 1, AC_ARG_VALUE, &sh->args.gs_prim_id);
+      ac_add_arg(&sh->args, AC_ARG_VGPR, 1, AC_ARG_VALUE, &sh->args.gs_invocation_id);
+      ac_add_arg(&sh->args, AC_ARG_VGPR, 1, AC_ARG_VALUE, &sh->args.gs_vtx_offset[2]);
+      ac_add_arg(&sh->args, AC_ARG_VGPR, 1, AC_ARG_VALUE, &sh->args.vertex_id);
+      ac_add_arg(&sh->args, AC_ARG_VGPR, 1, AC_ARG_VALUE, NULL);
+      ac_add_arg(&sh->args, AC_ARG_VGPR, 1, AC_ARG_VALUE, NULL);
+      ac_add_arg(&sh->args, AC_ARG_VGPR, 1, AC_ARG_VALUE, &sh->args.instance_id);
+   } else if (sh->stage == AIR_NIR_STAGE_FRAGMENT) {
+      /* GFX11 PS system SGPR + compacted VGPRs (matching radv_shader_args.c:336-356 & G0.5 textured PS). */
+      ac_add_arg(&sh->args, AC_ARG_SGPR, 1, AC_ARG_VALUE, &sh->args.prim_mask);
+      ac_add_arg(&sh->args, AC_ARG_VGPR, 2, AC_ARG_VALUE, &sh->args.persp_sample);
+      ac_add_arg(&sh->args, AC_ARG_VGPR, 2, AC_ARG_VALUE, &sh->args.persp_center);
+      ac_add_arg(&sh->args, AC_ARG_VGPR, 2, AC_ARG_VALUE, &sh->args.persp_centroid);
+      ac_add_arg(&sh->args, AC_ARG_VGPR, 3, AC_ARG_VALUE, &sh->args.pull_model);
+      ac_add_arg(&sh->args, AC_ARG_VGPR, 2, AC_ARG_VALUE, &sh->args.linear_sample);
+      ac_add_arg(&sh->args, AC_ARG_VGPR, 2, AC_ARG_VALUE, &sh->args.linear_center);
+      ac_add_arg(&sh->args, AC_ARG_VGPR, 2, AC_ARG_VALUE, &sh->args.linear_centroid);
+      ac_add_arg(&sh->args, AC_ARG_VGPR, 1, AC_ARG_VALUE, &sh->args.line_stipple_tex_ena);
+      ac_add_arg(&sh->args, AC_ARG_VGPR, 1, AC_ARG_VALUE, &sh->args.frag_pos[0]);
+      ac_add_arg(&sh->args, AC_ARG_VGPR, 1, AC_ARG_VALUE, &sh->args.frag_pos[1]);
+      ac_add_arg(&sh->args, AC_ARG_VGPR, 1, AC_ARG_VALUE, &sh->args.frag_pos[2]);
+      ac_add_arg(&sh->args, AC_ARG_VGPR, 1, AC_ARG_VALUE, &sh->args.frag_pos[3]);
+      ac_add_arg(&sh->args, AC_ARG_VGPR, 1, AC_ARG_VALUE, &sh->args.front_face);
+      ac_add_arg(&sh->args, AC_ARG_VGPR, 1, AC_ARG_VALUE, &sh->args.ancillary);
+      ac_add_arg(&sh->args, AC_ARG_VGPR, 1, AC_ARG_VALUE, &sh->args.sample_coverage);
+      ac_add_arg(&sh->args, AC_ARG_VGPR, 1, AC_ARG_VALUE, &sh->args.pos_fixed_pt);
+      ac_compact_ps_vgpr_args(&sh->args, sh->ps_input_ena);
+   }
 
    if (sh->uses_arg_buffer) {
-      /* USER_DATA[0:1] is the 64-bit argument-table GPUVA (registered above, before the system values). */
       sh->num_user_sgprs = 2;
       if (sh->has_textures)
          sh->num_user_sgprs += 2;
+      if (sh->vs_has_attr_ring)
+         sh->num_user_sgprs += 4;
       if (sh->has_num_workgroups)
          sh->num_user_sgprs += 3;
    } else {
       sh->num_user_sgprs = sh->num_buffers * 2 + sh->num_scalars +
-                           (sh->has_textures ? 2 : 0) + (sh->has_num_workgroups ? 3 : 0);
+                           (sh->has_textures ? 2 : 0) +
+                           (sh->vs_has_attr_ring ? 4 : 0) +
+                           (sh->has_num_workgroups ? 3 : 0);
       if (sh->num_user_sgprs > AIR_NIR_MAX_USER_DATA) {
          air_nir_err(err, err_len, "air_nir_compile_text: %u user-data words exceed the %u USER_DATA "
                      "words the dispatch packet supplies", sh->num_user_sgprs,
@@ -8990,13 +9508,8 @@ air_nir_compile_text(const char *ll, const air_nir_opts *opts, air_nir_shader **
       }
    }
 
-   /* Invariant (fail closed): the AC_ARG SGPR offsets are assigned in registration order and are the physical
-    * SGPR numbers ACO's p_startpgm binds; RSRC2.USER_SGPR tells the CP how many COMPUTE_USER_DATA words to load
-    * into the first SGPRs and the system values follow. The argument-table pointer must therefore own s0/s1,
-    * and the system values must sit directly after the user SGPRs in RADV's order (workgroup id, then tg_size).
-    * Getting this wrong compiles and passes G1/G2 but makes the GPU read a bogus table address (observed on the
-    * first Phase 4B hardware run), so it is checked here on every compile. */
-   {
+   /* Compute SGPR offset invariant check (unchanged from Phase 4B). */
+   if (sh->stage == AIR_NIR_STAGE_COMPUTE) {
       unsigned next = sh->num_user_sgprs;
       if (sh->uses_arg_buffer) {
          const uint32_t ai = sh->arg_buf_arg.arg_index;
@@ -9034,20 +9547,6 @@ air_nir_compile_text(const char *ll, const air_nir_opts *opts, air_nir_shader **
    }
 
    /* ---- the shader ---- */
-   /* The options must outlive this function. nir_shader_create() stores the *pointer* (`shader->options =
-    * options`, nir.c:214), not a copy, and every lowering pass afterwards reads it -- nir_lower_int64 consults
-    * lower_int64_options, nir_opt_algebraic consults the float-mode and denorm flags, and so on. A stack local
-    * here is a dangling pointer the moment air_nir_compile_text returns, and the value the passes then read is
-    * whatever the frame has been reused for.
-    *
-    * This is the root cause of a whole family of Phase 3 crashes and it is worth stating plainly: it was latent
-    * in Phase 1 and Phase 2 and passed by luck, because the frame that overwrote it happened to leave
-    * lower_int64_options' conv64 bit set. Raising the front end's tables (a larger air_parser and air_fn) changed
-    * what lands there, the bit came back clear, and nir_lower_int64 silently stopped lowering u2u64 -- which ACO
-    * then refused with "Unknown NIR ALU instr". Nothing about the pass chain was wrong; the options were.
-    *
-    * It is allocated on the ralloc heap owned by the shader, so it lives exactly as long as the shader that
-    * points at it. */
    nir_shader_compiler_options *options = ralloc(NULL, nir_shader_compiler_options);
    if (!options) {
       air_nir_err(err, err_len, "air_nir_compile_text: out of memory");
@@ -9055,16 +9554,23 @@ air_nir_compile_text(const char *ll, const air_nir_opts *opts, air_nir_shader **
       return AIR_NIR_ERR_NOMEM;
    }
    ac_nir_set_options(&air_nir_gpu_info()->compiler_info, false, options);
-   sh->nir = nir_shader_create(NULL, MESA_SHADER_COMPUTE, options);
+   mesa_shader_stage mesa_stage = MESA_SHADER_COMPUTE;
+   if (sh->stage == AIR_NIR_STAGE_VERTEX)
+      mesa_stage = MESA_SHADER_VERTEX;
+   else if (sh->stage == AIR_NIR_STAGE_FRAGMENT)
+      mesa_stage = MESA_SHADER_FRAGMENT;
+   sh->nir = nir_shader_create(NULL, mesa_stage, options);
    if (!sh->nir) {
       air_nir_err(err, err_len, "air_nir_compile_text: out of memory");
       ralloc_free(options);
       free(sh);
       return AIR_NIR_ERR_NOMEM;
    }
-   sh->nir->info.workgroup_size[0] = sh->workgroup_size[0];
-   sh->nir->info.workgroup_size[1] = sh->workgroup_size[1];
-   sh->nir->info.workgroup_size[2] = sh->workgroup_size[2];
+   if (sh->stage == AIR_NIR_STAGE_COMPUTE) {
+      sh->nir->info.workgroup_size[0] = sh->workgroup_size[0];
+      sh->nir->info.workgroup_size[1] = sh->workgroup_size[1];
+      sh->nir->info.workgroup_size[2] = sh->workgroup_size[2];
+   }
    /* float_controls_execution_mode is left at 0, deliberately.
     *
     * Declaring FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO here would let nir_opt_algebraic fold nir_op_fcanonicalize
