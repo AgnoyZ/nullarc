@@ -112,13 +112,12 @@ To guarantee **zero code duplication** with `src/nmplugin/phxvcnvt*.{m,mm}` and 
   - Resolves `PhxVcnVtCreateInstance` and `NMXVT_Register` via `dlsym`.
   - Calls `NMXVT_Register(1100)` once per process to keep dynamic decoder + encoder registrations
     synchronized.
-  - **Important live prerequisite before live deployment:** Currently `src/nmplugin/phxvcnvt.h` marks
-    `PhxVcnVtCreateInstance` without `PHXVCNVT_EXPORT` (so in today's `libphxvcnvt.dylib` built with
-    `-fvisibility=hidden`, `_PhxVcnVtCreateInstance` is local symbol `t`, not exported `T`). When
-    `PhxVcnVtCreateInstance` is not exported yet, the shim **fails closed** cleanly (`-12906`) so
-    VideoToolbox falls back to dynamic `NMXVT_Register` entries or Apple SW decoders without
-    crashing. Before promoting `PhxVcnVideoDecoder.bundle` to a live hardware trial, a one-line
-    follow-up PR in `src/nmplugin/phxvcnvt.h` should export `PHXVCNVT_EXPORT int32_t PhxVcnVtCreateInstance(...)`.
+  - **Export status (resolved in source; live deployment still pending Wave 5):** `src/nmplugin/phxvcnvt.h`
+    now exports `PHXVCNVT_EXPORT int32_t PhxVcnVtCreateInstance(...)` so freshly built
+    `libphxvcnvt.dylib` exposes `_PhxVcnVtCreateInstance` (`T`) alongside existing exports (verified
+    offline by `tests/test_vcn_video_plugin_bundle.py`). Against older live builds that do not yet
+    export the symbol, the shim still **fails closed** cleanly (`-12906`) so VideoToolbox falls back
+    to dynamic `NMXVT_Register` entries or Apple SW decoders without crashing.
 
 ---
 
@@ -188,9 +187,11 @@ python3 .github/scripts/privacy_audit.py --diff origin/main
 > `/Library/Video/Plug-Ins`, `NMTrustList.kext`, or AuxKC.
 
 ### Prerequisites
-1. Follow-up PR exports `PHXVCNVT_EXPORT int32_t PhxVcnVtCreateInstance(...)` in
-   `src/nmplugin/phxvcnvt.h` and rebuilds/stages `libphxvcnvt.dylib` + `libnmxvt.dylib` +
-   `libnvencvt.dylib` (atomic swap, never in-place overwrite of live `NVMTLDriver.bundle`).
+1. **Resolved in source (Item 155):** `src/nmplugin/phxvcnvt.h` exports
+   `PHXVCNVT_EXPORT int32_t PhxVcnVtCreateInstance(...)` (verified offline via `nm -gU` and
+   `dlopen`/`dlsym` resolution in `tests/test_vcn_video_plugin_bundle.py`). Before Wave 5 live
+   deployment, rebuild and stage `libphxvcnvt.dylib` + `libnmxvt.dylib` + `libnvencvt.dylib`
+   (atomic swap, never in-place overwrite of live `NVMTLDriver.bundle`).
 2. Confirm `kKextBuild == 36`, `phxdebug=1` boot-arg invariant, and Wave32 compute interlock intact.
 
 ### Staged Rollout (Single Variable — Default 5 Codecs First, Then Separate `vp09` Trial)

@@ -20,6 +20,10 @@ Validates:
      keeping default TRUST_IMAGES / live 8-CDHash behavior 100% unchanged.
   6. Guardrail checks: build script refuses live /Library/Video/Plug-Ins output
      and zero live mutations occur.
+  7. Offline build of libphxvcnvt.dylib + exact nm -gU export-surface check
+     (confirming _PhxVcnVtCreateInstance is exported alongside existing exports
+     with zero unexpected symbols) and offline dlopen/dlsym resolution without
+     invoking live IOKit/VCN hardware.
 """
 
 from __future__ import annotations
@@ -40,9 +44,32 @@ SHIM_C = BUNDLE_SRC_DIR / "phx_vcn_cm_plugin.c"
 STOCK_AV1_PLIST = Path("/System/Library/Video/Plug-Ins/AV1DecoderSW.bundle/Contents/Info.plist")
 LIVE_VIDEO_PLUGINS = Path("/Library/Video/Plug-Ins")
 GEN_CDHASH_SCRIPT = REPO_ROOT / "tools" / "security" / "gen-cdhash-manifest.py"
+BUILD_PHXVCNVT_SCRIPT = REPO_ROOT / "src" / "nmplugin" / "build-phxvcnvt.sh"
 
 EXPECTED_DEFAULT_FOURCCS = ("avc1", "avc3", "hvc1", "hev1", "av01")
 FORBIDDEN_DRM_FOURCCS = {"drmi", "zavc", "cavc", "qavc", "qhvc", "chvc", "ohvc", "qvp9", "qav1"}
+EXPECTED_LIBPHXVCNVT_EXPORTS = frozenset(
+    {
+        "_NMXVT_Register",
+        "_NVEncVT_Register",
+        "_PhxVcnVtCreateInstance",
+        "_PhxVcnVtDecoderAbiAvailable",
+        "_PhxVcnVtEncoderAbiAvailable",
+        "_PhxVcnVtEncoderFactoryCalls",
+        "_PhxVcnVtFactoryCalls",
+        "_PhxVcnVtIsEncoderRegistered",
+        "_PhxVcnVtIsRegistered",
+        "_PhxVcnVtLastDeclineReason",
+        "_PhxVcnVtLiveDecoderObjects",
+        "_PhxVcnVtLiveEncoderObjects",
+        "_PhxVcnVtProfileSupported",
+        "_PhxVcnVtResetDiagnostics",
+        "_PhxVcnVtResetEncoderDiagnostics",
+        "_PhxVcnVtSetTestEncodeTransport",
+        "_PhxVcnVtSetTestTransport",
+        "_PhxVcnVtSupportedCodecCalls",
+    }
+)
 
 
 def _run(argv, **kwargs):
@@ -402,6 +429,130 @@ class TestVcnVideoPluginBundle(unittest.TestCase):
         )
         self.assertEqual(self.live_plugins_before, live_plugins_after)
         self.assertFalse((LIVE_VIDEO_PLUGINS / "PhxVcnVideoDecoder.bundle").exists())
+
+    def test_08_libphxvcnvt_exports_and_dlsym_create_instance_offline(self) -> None:
+        # Build libphxvcnvt.dylib offline into tmpdir (-Wall -Wextra -Werror enforced by script).
+        dylib_path = self.tmpdir / "libphxvcnvt.dylib"
+        res = _run(["sh", str(BUILD_PHXVCNVT_SCRIPT), str(dylib_path)])
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(res.stderr.strip(), "", f"unexpected compiler output:\n{res.stderr}")
+        self.assertTrue(dylib_path.is_file())
+
+        # Verify exact exported symbol surface: _PhxVcnVtCreateInstance exported cleanly alongside
+        # the 17 existing exports, with zero unexpected symbols (internal helpers remain hidden).
+        nm = _run(["nm", "-gU", str(dylib_path)])
+        self.assertEqual(nm.returncode, 0, nm.stderr)
+        exported_entries = []
+        for line in nm.stdout.splitlines():
+            parts = line.split()
+            if len(parts) >= 3:
+                exported_entries.append((parts[1], parts[2]))
+        exported_syms = {sym for _, sym in exported_entries}
+        self.assertIn(("T", "_PhxVcnVtCreateInstance"), exported_entries)
+        self.assertEqual(
+            exported_syms,
+            EXPECTED_LIBPHXVCNVT_EXPORTS,
+            f"unexpected export delta: extra={sorted(exported_syms - EXPECTED_LIBPHXVCNVT_EXPORTS)} "
+            f"missing={sorted(EXPECTED_LIBPHXVCNVT_EXPORTS - exported_syms)}",
+        )
+        self.assertNotIn("_PhxVcnVtSetTestRealOpener", exported_syms)
+        self.assertNotIn("_PhxVcnVtVp9Disabled", exported_syms)
+        self.assertNotIn("_PhxVcnVtAv1Disabled", exported_syms)
+
+        # Verify dlopen + dlsym("PhxVcnVtCreateInstance") and dlsym("NMXVT_Register") resolve to
+        # non-NULL pointers offline via a small C helper using the exact RTLD_NOW | RTLD_LOCAL
+        # flags from phx_vcn_cm_plugin.c, plus pure fail-closed ABI checks that never touch IOKit.
+        probe_c = self.tmpdir / "probe_dlsym.c"
+        probe_bin = self.tmpdir / "probe_dlsym"
+        probe_c.write_text(
+            """
+#include <CoreFoundation/CoreFoundation.h>
+#include <dlfcn.h>
+#include <stdint.h>
+#include <stdio.h>
+
+typedef int32_t (*CreateInstanceFn)(uint32_t codec, CFAllocatorRef allocator, void **instanceOut);
+typedef int (*RegisterFn)(int rating);
+
+int main(int argc, char **argv) {
+    if (argc != 2) {
+        fprintf(stderr, "usage: probe_dlsym <dylib>\\n");
+        return 2;
+    }
+    void *h = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
+    if (!h) {
+        fprintf(stderr, "dlopen failed: %s\\n", dlerror());
+        return 3;
+    }
+    CreateInstanceFn create_fn = (CreateInstanceFn)dlsym(h, "PhxVcnVtCreateInstance");
+    RegisterFn reg_fn = (RegisterFn)dlsym(h, "NMXVT_Register");
+    if (!create_fn) {
+        fprintf(stderr, "dlsym(PhxVcnVtCreateInstance) returned NULL\\n");
+        dlclose(h);
+        return 4;
+    }
+    if (!reg_fn) {
+        fprintf(stderr, "dlsym(NMXVT_Register) returned NULL\\n");
+        dlclose(h);
+        return 5;
+    }
+    /* Pure validation paths only (never probes IOKit or VCN hardware):
+     *   1. NULL instanceOut returns kVTVideoDecoderBadDataErr (-12909) before codec/transport checks.
+     *   2. Unsupported FourCC ('drmi') returns kVTCouldNotFindVideoDecoderErr (-12906) before
+     *      transport checks.
+     */
+    int32_t rc_null = create_fn(0x61766331u, NULL, NULL);
+    if (rc_null != -12909) {
+        fprintf(stderr, "unexpected rc for NULL instanceOut: %d\\n", rc_null);
+        dlclose(h);
+        return 6;
+    }
+    void *out_obj = (void *)0x1234;
+    int32_t rc_drm = create_fn(0x64726d69u, NULL, &out_obj);
+    if (rc_drm != -12906 || out_obj != NULL) {
+        fprintf(stderr, "unexpected rc/out for 'drmi': rc=%d out=%p\\n", rc_drm, out_obj);
+        dlclose(h);
+        return 7;
+    }
+    dlclose(h);
+    return 0;
+}
+""".lstrip(),
+            encoding="utf-8",
+        )
+        cc_probe = _run(
+            [
+                "xcrun",
+                "clang",
+                "-arch",
+                "x86_64",
+                "-O1",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                str(probe_c),
+                "-o",
+                str(probe_bin),
+            ]
+        )
+        self.assertEqual(cc_probe.returncode, 0, cc_probe.stdout + cc_probe.stderr)
+        self.assertEqual(cc_probe.stderr.strip(), "", cc_probe.stderr)
+
+        # Run probe in a clean env (NVMTL_VCNVT=0) so no live hardware probe can ever run.
+        clean_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in ("NVMTL_VCNVT", "NVMTL_VCN_VT", "NMXVT", "PHXVCNVT_REAL")
+        }
+        clean_env["NVMTL_VCNVT"] = "0"
+        probe_res = _run([str(probe_bin), str(dylib_path)], env=clean_env)
+        self.assertEqual(probe_res.returncode, 0, probe_res.stdout + probe_res.stderr)
+
+        # Also check ctypes dlsym lookup directly from Python (no invocation of hardware paths).
+        vcn_lib = ctypes.CDLL(str(dylib_path))
+        create_sym = getattr(vcn_lib, "PhxVcnVtCreateInstance", None)
+        self.assertIsNotNone(create_sym)
+        self.assertNotEqual(ctypes.cast(create_sym, ctypes.c_void_p).value, 0)
 
 
 if __name__ == "__main__":
