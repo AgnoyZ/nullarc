@@ -14,6 +14,7 @@
 #include "../phxbringup/PhxVcnABI.h"
 #include "phx_video_decoder.h"
 #include "phx_vcn_coherent_arena.h"
+#include "phx_vcn_gpuvm_budget.h"
 #include "phx_vcn_userclient_transport.h"
 
 namespace phx_vcn {
@@ -193,24 +194,33 @@ int CvPixelBufferBackend::configureReal(const FormatDescription &format,
     request.bitDepth = format.bitDepth;
     request.ringDwords = 1024;
     request.waitTimeoutMs = waitTimeoutMs_;
-    // Prefer the coherent all-MC arena: every in-IB pointer is an MC address and the whole job runs
-    // as vmid 0, which is the hardware-proven vcndecode --live shape. A kernel that predates the
-    // additive flag refuses the create and PhxBringupVcnTransport then uses the GPUVM path; any
-    // resource refusal fails closed. dpb_slots is the arena-sizing knob, so it is planned against
-    // the live coherent pool from the stream's reference count instead of a fixed 16. Stage 10A
-    // publishes the pool budget (up to PHXN_VCN_MAX_MC_ARENA = 128 MiB) as an IORegistry property;
-    // an absent or out-of-range value means the full 128 MiB, and a kernel that actually has less
-    // then refuses the create with NoResources, which stays fail-closed.
-    uint64_t poolBytes = opener_->coherentPoolBytes();
-    if (poolBytes < (1ull << 20) || poolBytes > PHXN_VCN_MAX_MC_ARENA)
-        poolBytes = PHXN_VCN_MAX_MC_ARENA;
+    // Stage 2: when the kernel advertises dynamic per-BO VCN GPUVM (HELLO/INFO capability)
+    // and user-space has not opted out (NVMTL_VCN_GPUVM=0), plan against the dynamic quotas: 4K
+    // HEVC Main10 refs=3..8 and 4K VP9/AV1 now fit (1 GiB/context, 2 GiB/connection, plus the live
+    // pool budget) instead of the 128 MiB coherent ceiling. dpb_slots is the exact SPS reference
+    // count (no coherent slot inflation). Otherwise keep the exact Stage 10A coherent path.
     const uint32_t refs = coherentRefsFor(format);
-    request.dpbSlots = coherentDpbSlotsForStream(request.codecFourcc, request.codedWidth,
-                                                 request.codedHeight, request.bitDepth, refs,
-                                                 poolBytes);
-    if (request.dpbSlots == 0)
-        return -ENOMEM;   // no slot count fits the coherent pool: fail closed, never fall back
-    request.flags = PHXN_VCN_F_COHERENT_MC;
+    const bool dynamic =
+        opener_->gpuVmBoAvailable() && phx_vcn::gpuVmModeEnvAllowed();
+    if (dynamic) {
+        const uint64_t poolBytes = opener_->gpuVmPoolBytes();
+        request.dpbSlots = gpuVmDpbSlotsForStream(request.codecFourcc, request.codedWidth,
+                                                  request.codedHeight, request.bitDepth, refs,
+                                                  poolBytes);
+        if (request.dpbSlots == 0)
+            return -ENOMEM;   // dynamic quotas/pool cannot hold the stream: fail closed
+        request.flags = PHXN_VCN_F_GPUVM_BO;
+    } else {
+        uint64_t poolBytes = opener_->coherentPoolBytes();
+        if (poolBytes < (1ull << 20) || poolBytes > PHXN_VCN_MAX_MC_ARENA)
+            poolBytes = PHXN_VCN_MAX_MC_ARENA;
+        request.dpbSlots = coherentDpbSlotsForStream(request.codecFourcc, request.codedWidth,
+                                                     request.codedHeight, request.bitDepth, refs,
+                                                     poolBytes);
+        if (request.dpbSlots == 0)
+            return -ENOMEM;   // no slot count fits the coherent pool: fail closed, never fall back
+        request.flags = PHXN_VCN_F_COHERENT_MC;
+    }
 
     realTransport_ = opener_->open(request);
     if (!realTransport_)

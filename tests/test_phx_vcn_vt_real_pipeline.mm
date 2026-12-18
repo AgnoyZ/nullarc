@@ -236,7 +236,8 @@ std::vector<uint8_t> makeHevcVps(bool tenBit) {
     return makeHevcNal(32, w);
 }
 
-std::vector<uint8_t> makeHevcSps(uint32_t width, uint32_t height, bool tenBit) {
+std::vector<uint8_t> makeHevcSps(uint32_t width, uint32_t height, bool tenBit,
+                                 uint32_t maxDpbMinus1 = 4u) {
     BitWriter w;
     w.u(0, 4);
     w.u(0, 3);
@@ -251,8 +252,8 @@ std::vector<uint8_t> makeHevcSps(uint32_t width, uint32_t height, bool tenBit) {
     w.ue(tenBit ? 2u : 0u);  // bit_depth_chroma_minus8
     w.ue(4);                 // log2_max_poc_lsb_minus4
     w.bit(0);                // no sub-layer ordering info
-    w.ue(4);                 // max_dec_pic_buffering_minus1
-    w.ue(2);                 // max_num_reorder_pics
+    w.ue(maxDpbMinus1);      // max_dec_pic_buffering_minus1
+    w.ue(maxDpbMinus1 > 1u ? 2u : 0u);   // max_num_reorder_pics
     w.ue(0);
     w.ue(0);
     w.ue(3);  // min CB 8, CTB 64
@@ -340,6 +341,10 @@ public:
     // Report the fake kernel's budget so the backend plans against the same pool the create will be
     // charged to. 0 keeps the production default (PHXN_VCN_MAX_MC_ARENA).
     uint64_t coherentPoolBytes() override { return kernel_.arenaPoolBytes; }
+    // Stage 2 dynamic capability/pool: the backend plans dynamically only when the fake kernel
+    // advertises PHXN_HELLO_F_VCN_GPUVMB / PHXN_INFO_VCN_GPUVMB (gpuVmAvailable).
+    bool gpuVmBoAvailable() override { return kernel_.gpuVmAvailable; }
+    uint64_t gpuVmPoolBytes() override { return kernel_.gpuVmPoolBytes; }
 
 private:
     FakeKernel &kernel_;
@@ -1367,12 +1372,264 @@ void testVp9Av1ArenaPreflight() {
     }
 }
 
+// Stage 2 dynamic per-BO VCN GPUVM through the real VideoToolbox decoder object: the opener
+// advertises PHXN_*_VCN_GPUVMB, configureReal plans dynamically and PhxBringupVcnTransport creates
+// a PHXN_VCN_F_GPUVM_BO context, allocates every decoder buffer with selector 130 and transfers it
+// through selector 131. One HEVC Main10 frame must decode bit-exact (the fake kernel paints every
+// live VCN BO) and teardown must free every created BO.
+void testDynamicGpuVmRealPipeline() {
+    FakeKernel kernel;
+    kernel.paintOnSubmit = true;
+    kernel.paintByte = kPaint;
+    kernel.gpuVmAvailable = true;
+    kernel.gpuVmPoolBytes = 3ull << 30;
+    FakeKernelOpener opener(kernel);
+    PhxVcnVtSetTestRealOpener(&opener);
+    assert(PhxVcnVtDecoderAbiAvailable() == 1);
+    assert(NMXVT_Register(0) == 0);
+
+    const std::vector<uint8_t> vps = makeHevcVps(true);
+    const std::vector<uint8_t> sps = makeHevcSps(320, 240, true, 1u);
+    const std::vector<uint8_t> pps = makeHevcPps();
+    const uint8_t *params[3] = {vps.data(), sps.data(), pps.data()};
+    const size_t sizes[3] = {vps.size(), sps.size(), pps.size()};
+    CMFormatDescriptionRef fmt = nullptr;
+    assert(CMVideoFormatDescriptionCreateFromHEVCParameterSets(kCFAllocatorDefault, 3, params, sizes,
+                                                               4, nullptr, &fmt) == noErr &&
+           fmt);
+
+    NSDictionary *spec = @{
+        (__bridge NSString *)
+        kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder : @YES,
+    };
+    NSDictionary *attrs = @{
+        (__bridge NSString *)kCVPixelBufferPixelFormatTypeKey :
+            @(kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange),
+    };
+    Recorder recorder;
+    VTDecompressionOutputCallbackRecord callback = {outputCallback, &recorder};
+    VTDecompressionSessionRef session = nullptr;
+    OSStatus rc = VTDecompressionSessionCreate(kCFAllocatorDefault, fmt,
+                                               (__bridge CFDictionaryRef)spec,
+                                               (__bridge CFDictionaryRef)attrs, &callback,
+                                               &session);
+    assert(rc == noErr && session);
+    assert(hasHardwareProperty(session));
+
+    std::vector<uint8_t> sample;
+    appendAvcc4(sample, makeHevcIdrSlice());
+    rc = decodeOne(session, fmt, sample.data(), sample.size(), 4242);
+    assert(rc == noErr);
+    {
+        std::lock_guard<std::mutex> guard(recorder.lock);
+        assert(recorder.frames.size() == 1);
+        const FrameRecord &frame = recorder.frames[0];
+        assert(frame.status == noErr);
+        assert(frame.pixelFormat == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange);
+        assert(frame.width == 320 && frame.height == 240);
+        assert(frame.ptsMs == 4242ull);
+        assert(!frame.luma.empty() && !frame.chroma.empty());
+        for (size_t i = 0; i < frame.luma.size(); i++)
+            assert(frame.luma[i] == kPaint);
+        for (size_t i = 0; i < frame.chroma.size(); i++)
+            assert(frame.chroma[i] == kPaint);
+    }
+    VTDecompressionSessionInvalidate(session);
+    CFRelease(session);
+    CFRelease(fmt);
+
+    const auto has = [&](uint32_t selector) {
+        return std::find(kernel.selectors.begin(), kernel.selectors.end(), selector) !=
+               kernel.selectors.end();
+    };
+    assert(has(PHXN_SEL_VCN_CTX));
+    assert(has(PHXN_SEL_VCN_BO));
+    assert(has(PHXN_SEL_VCN_BO_IO));
+    assert(has(PHXN_SEL_VCN_SUBMIT));
+    assert(has(PHXN_SEL_VCN_WAIT));
+    assert(has(PHXN_SEL_VCN_CTX_RELEASE));
+    assert(!has(PHXN_SEL_VCN_ARENA_IO));
+    assert(!has(PHXN_SEL_VCN_BULK_IO));
+    assert(!has(PHXN_SEL_GEMVA));
+    assert(!kernel.createdVcnBos.empty());
+    assert(!kernel.vcnBoIos.empty());
+    assert(kernel.ctxCreateFlags.size() == 1);
+    assert(kernel.ctxCreateFlags[0] == PHXN_VCN_F_GPUVM_BO);
+    for (const auto &entry : kernel.vcnBos)
+        assert(!entry.second.live);
+    for (const auto &entry : kernel.buffers)
+        assert(!entry.second.live);
+
+    PhxVcnVtSetTestRealOpener(nullptr);
+    freeKernel(kernel);
+}
+
+// Stage 2 4K HEVC Main10 (refs=5, ~127 MiB client high-water with P010 surfaces): the coherent
+// 128 MiB planner refuses it, so VT's decoderStartSession must accept it via the dynamic planner
+// when the opener advertises dynamic capability, and decline it before any VCN_CTX when not.
+void testDynamic4KMain10VtPreflight() {
+    // Dynamic available: 4K Main10 SPS (refs=5) reaches the plugin and creates a dynamic context.
+    {
+        FakeKernel kernel;
+        kernel.gpuVmAvailable = true;
+        kernel.gpuVmPoolBytes = 3ull << 30;
+        FakeKernelOpener opener(kernel);
+        PhxVcnVtSetTestRealOpener(&opener);
+        assert(PhxVcnVtDecoderAbiAvailable() == 1);
+        assert(NMXVT_Register(0) == 0);
+
+        const std::vector<uint8_t> vps = makeHevcVps(true);
+        const std::vector<uint8_t> sps = makeHevcSps(3840, 2160, true, 4u);   // refs = 5
+        const std::vector<uint8_t> pps = makeHevcPps();
+        const uint8_t *params[3] = {vps.data(), sps.data(), pps.data()};
+        const size_t sizes[3] = {vps.size(), sps.size(), pps.size()};
+        CMFormatDescriptionRef fmt = nullptr;
+        assert(CMVideoFormatDescriptionCreateFromHEVCParameterSets(kCFAllocatorDefault, 3, params,
+                                                                   sizes, 4, nullptr, &fmt) ==
+                   noErr &&
+               fmt);
+        NSDictionary *spec = @{
+            (__bridge NSString *)
+            kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder : @YES,
+        };
+        NSDictionary *attrs = @{
+            (__bridge NSString *)kCVPixelBufferPixelFormatTypeKey :
+                @(kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange),
+        };
+        Recorder recorder;
+        VTDecompressionOutputCallbackRecord callback = {outputCallback, &recorder};
+        VTDecompressionSessionRef session = nullptr;
+        const OSStatus rc = VTDecompressionSessionCreate(
+            kCFAllocatorDefault, fmt, (__bridge CFDictionaryRef)spec,
+            (__bridge CFDictionaryRef)attrs, &callback, &session);
+        assert(rc == noErr && session);
+        assert(kernel.ctxCreateFlags.size() == 1);
+        assert(kernel.ctxCreateFlags[0] == PHXN_VCN_F_GPUVM_BO);
+        if (session) {
+            VTDecompressionSessionInvalidate(session);
+            CFRelease(session);
+        }
+        CFRelease(fmt);
+        PhxVcnVtSetTestRealOpener(nullptr);
+        freeKernel(kernel);
+    }
+    // Dynamic unavailable: coherent 128 MiB refuses refs=5 at preflight; no VCN_CTX is issued.
+    {
+        FakeKernel kernel;
+        kernel.gpuVmAvailable = false;
+        FakeKernelOpener opener(kernel);
+        PhxVcnVtSetTestRealOpener(&opener);
+        assert(PhxVcnVtDecoderAbiAvailable() == 1);
+        assert(NMXVT_Register(0) == 0);
+
+        const std::vector<uint8_t> vps = makeHevcVps(true);
+        const std::vector<uint8_t> sps = makeHevcSps(3840, 2160, true, 4u);   // refs = 5
+        const std::vector<uint8_t> pps = makeHevcPps();
+        const uint8_t *params[3] = {vps.data(), sps.data(), pps.data()};
+        const size_t sizes[3] = {vps.size(), sps.size(), pps.size()};
+        CMFormatDescriptionRef fmt = nullptr;
+        assert(CMVideoFormatDescriptionCreateFromHEVCParameterSets(kCFAllocatorDefault, 3, params,
+                                                                   sizes, 4, nullptr, &fmt) ==
+                   noErr &&
+               fmt);
+        NSDictionary *spec = @{
+            (__bridge NSString *)
+            kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder : @YES,
+        };
+        NSDictionary *attrs = @{
+            (__bridge NSString *)kCVPixelBufferPixelFormatTypeKey :
+                @(kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange),
+        };
+        Recorder recorder;
+        VTDecompressionOutputCallbackRecord callback = {outputCallback, &recorder};
+        VTDecompressionSessionRef session = nullptr;
+        (void)VTDecompressionSessionCreate(kCFAllocatorDefault, fmt,
+                                           (__bridge CFDictionaryRef)spec,
+                                           (__bridge CFDictionaryRef)attrs, &callback, &session);
+        assert(kernel.ctxCreateFlags.empty());
+        const auto has = [&](uint32_t selector) {
+            return std::find(kernel.selectors.begin(), kernel.selectors.end(), selector) !=
+                   kernel.selectors.end();
+        };
+        assert(!has(PHXN_SEL_VCN_CTX));
+        assert(!has(PHXN_SEL_VCN_BO));
+        if (session) {
+            VTDecompressionSessionInvalidate(session);
+            CFRelease(session);
+        }
+        CFRelease(fmt);
+        PhxVcnVtSetTestRealOpener(nullptr);
+        freeKernel(kernel);
+    }
+    // 4K VP9/AV1 refs=8 also pass dynamic configure and would be refused coherent at 128 MiB.
+    {
+        FakeKernel kernel;
+        kernel.gpuVmAvailable = true;
+        kernel.gpuVmPoolBytes = 3ull << 30;
+        FakeKernelOpener opener(kernel);
+        vt::CvPixelBufferBackend backend(opener, 2000);
+        vt::FormatDescription format{};
+        format.codec = vt::Codec::Av1;
+        format.profile = vt::Profile::Av1Main;
+        format.codedWidth = 3840;
+        format.codedHeight = 2160;
+        format.displayWidth = 3840;
+        format.displayHeight = 2160;
+        format.bitDepth = 10;
+        format.maxRefFrames = 8;
+        vt::PixelBufferPlan plan{};
+        assert(vt::computePixelBufferPlan(format, vt::PixelFormat::P010, plan));
+        assert(backend.configure(format, plan) == 0);
+        assert(kernel.ctxCreateFlags.size() == 1);
+        assert(kernel.ctxCreateFlags[0] == PHXN_VCN_F_GPUVM_BO);
+        (void)backend.release();
+        assert(kernel.contextHandle == 0 && kernel.liveContexts == 0);
+        freeKernel(kernel);
+    }
+    // The same 4K Main10 format configured by CvPixelBufferBackend directly: dynamic succeeds;
+    // coherent completes with -ENOMEM before touching the kernel.
+    {
+        FakeKernel kernel;
+        kernel.gpuVmAvailable = true;
+        kernel.gpuVmPoolBytes = 3ull << 30;
+        FakeKernelOpener opener(kernel);
+        vt::CvPixelBufferBackend backend(opener, 2000);
+        vt::FormatDescription format{};
+        format.codec = vt::Codec::Hvc1;
+        format.profile = vt::Profile::HevcMain10;
+        format.codedWidth = 3840;
+        format.codedHeight = 2160;
+        format.displayWidth = 3840;
+        format.displayHeight = 2160;
+        format.bitDepth = 10;
+        format.maxRefFrames = 5;
+        vt::PixelBufferPlan plan{};
+        assert(vt::computePixelBufferPlan(format, vt::PixelFormat::P010, plan));
+        assert(backend.configure(format, plan) == 0);
+        assert(kernel.ctxCreateFlags.size() == 1);
+        assert(kernel.ctxCreateFlags[0] == PHXN_VCN_F_GPUVM_BO);
+        (void)backend.release();
+        freeKernel(kernel);
+
+        FakeKernel coherent;
+        coherent.gpuVmAvailable = false;
+        FakeKernelOpener coherentOpener(coherent);
+        vt::CvPixelBufferBackend coherentBackend(coherentOpener, 2000);
+        assert(coherentBackend.configure(format, plan) != 0);
+        assert(coherent.ctxCreateFlags.empty() && coherent.selectors.empty());
+        (void)coherentBackend.release();
+        freeKernel(coherent);
+    }
+}
+
 int main() {
     testRealPipeline();
     testDirectSinkZeroIntermediateAllocation();
     testMultiGopH264Pipeline();
     testHevcRealPipeline(false);
     testHevcRealPipeline(true);
+    testDynamicGpuVmRealPipeline();
+    testDynamic4KMain10VtPreflight();
     testCoherentErrorFrame();
     testOversizedStreamRefusedBeforeCreate();
     testLegacy58MiBPoolRefuses4K();
