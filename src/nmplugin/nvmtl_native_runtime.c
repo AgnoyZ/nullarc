@@ -428,7 +428,7 @@ static nvmtl_pm4_status rt_write_table_slot(nvmtl_native_rt *rt, nvmtl_pm4_set0_
 static nvmtl_native_fallback rt_check_dispatch_addresses(const nvmtl_native_rt *rt,
                                                          const nvmtl_native_dispatch_rec *r)
 {
-    /* P1: an indirect dispatch names its argument buffer's VMID B GPU VA in SET_BASE(BASE_INDEX=1). Gate it
+    /* P1: an indirect dispatch names its argument buffer's VMID B GPU VA in the MEC DISPATCH_INDIRECT packet. Gate it
      * exactly like every other address: inside a live VMID B allocation, never a poisoned VMID A address, and
      * the 12-byte arguments region must actually fit inside the owning BO. */
     if (r->d.indirect) {

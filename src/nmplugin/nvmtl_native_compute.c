@@ -36,8 +36,8 @@ nvmtl_pm4_status nvmtl_native_submit_batch(const nvmtl_pm4_transport *t, uint32_
 
     /* Every dispatch must be encodable before anything is written. The batch engine re-validates each one; this pass
      * exists so the refusal is reported as STATE (a caller-side eligibility mistake) rather than OVERFLOW. P1:
-     * nvmtl_pm4_stage1c_validate also validates the indirect descriptor (SET_BASE VA, offset and buffer bounds,
-     * threadgroup limits) carried inside each dispatch. */
+     * nvmtl_pm4_stage1c_validate also validates the indirect descriptor (MEC DISPATCH_INDIRECT VA, offset and buffer
+     * bounds, threadgroup limits) carried inside each dispatch. */
     uint32_t indirect_dispatches = 0;
     for (uint32_t i = 0; i < req->n_dispatches; i++) {
         const nvmtl_pm4_status st = nvmtl_pm4_stage1c_validate(&req->dispatches[i].d);
