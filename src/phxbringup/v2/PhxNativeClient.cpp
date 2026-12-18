@@ -356,6 +356,10 @@ IOReturn IOAccelPhxNativeClient::doBoCreate(IOExternalMethodArguments *a) {
 
 IOReturn IOAccelPhxNativeClient::doBoFree(IOExternalMethodArguments *a) {
     if (!shape(a, 1, 0, 0, 0)) return kIOReturnBadArgument;
+    // Freeing a mapped BO unmaps its PTEs and issues a GCVM TLB flush (GC MMIO) when bound to a HW VMID.
+    // Take GfxoffGuard BEFORE BoTable::lock() (both rank Client); default-off fast path is lock-free.
+    PhxBringup::GfxoffGuard gfx(owner_);
+    if (!gfx.ok) return kIOReturnBusy;
     const phx::Status r = table_.free(static_cast<uint32_t>(a->scalarInput[0]), table_.lastSeq());
     return statusToIor(r);
 }
@@ -405,17 +409,25 @@ IOReturn IOAccelPhxNativeClient::doGemVa(IOExternalMethodArguments *a) {
     // the chunk/reserved publication (RC4).
     if (!beginGemVa()) return kIOReturnNoResources;
     IOReturn ret = kIOReturnSuccess;
-    if (v->operation == PHX_AMDGPU_VA_OP_MAP) {
-        if (!ensureVmid()) {
-            ret = kIOReturnNoResources;
+    {
+        // MAP/UNMAP on a bound context flushes the GCVM L2/L1 TLB (registers 0x291C/0x292E inside GC):
+        // wake GFX before BoTable::lock() (rank Client) so Gfxoff::disallow() never violates lock rank
+        // and no TLB invalidation write lands on a parked GC power domain. Default off: lock-free no-op.
+        PhxBringup::GfxoffGuard gfx(owner_);
+        if (!gfx.ok) {
+            ret = kIOReturnBusy;
+        } else if (v->operation == PHX_AMDGPU_VA_OP_MAP) {
+            if (!ensureVmid()) {
+                ret = kIOReturnNoResources;
+            } else {
+                const phx::Status pr = owner_->spacePrepare(vmid_, v->va_address & phx::vm::kVaMask, v->map_size);
+                ret = pr == phx::Status::Ok
+                          ? statusToIor(table_.map(v->handle, v->va_address, v->offset_in_bo, v->map_size, v->flags, v->operation))
+                          : statusToIor(pr);
+            }
         } else {
-            const phx::Status pr = owner_->spacePrepare(vmid_, v->va_address & phx::vm::kVaMask, v->map_size);
-            ret = pr == phx::Status::Ok
-                      ? statusToIor(table_.map(v->handle, v->va_address, v->offset_in_bo, v->map_size, v->flags, v->operation))
-                      : statusToIor(pr);
+            ret = statusToIor(table_.map(v->handle, v->va_address, v->offset_in_bo, v->map_size, v->flags, v->operation));
         }
-    } else {
-        ret = statusToIor(table_.map(v->handle, v->va_address, v->offset_in_bo, v->map_size, v->flags, v->operation));
     }
     endGemVa();
     return ret;

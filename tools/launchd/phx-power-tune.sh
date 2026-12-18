@@ -114,7 +114,7 @@ load_conf() {
                     log "WARN: CPPC_EPP out of range: $val"
                 fi ;;
             PHX_SDMA_UNHALT) in_range "$val" 0 1 && PHX_SDMA_UNHALT="$val" || log "WARN: PHX_SDMA_UNHALT out of range: $val" ;;
-            PHX_GFXOFF)      in_range "$val" 0 1 && PHX_GFXOFF="$val"      || log "WARN: PHX_GFXOFF out of range: $val" ;;
+            PHX_GFXOFF|PM_GFXOFF) in_range "$val" 0 1 && PHX_GFXOFF="$val" || log "WARN: $key out of range: $val" ;;
             *)           log "WARN: unknown config key $key" ;;
         esac
     done <"$CONF"
@@ -365,8 +365,14 @@ run_gfxoff_optin() {
         log "GFXOFF/SDMA skipped: CPPC_EPP=$CPPC_EPP violates safe minimum 96"
         return 0
     fi
-    if [ ! -x "$PHXCTL_BIN" ]; then
-        log "GFXOFF/SDMA skipped: PHXCTL_BIN=$PHXCTL_BIN not executable; cannot verify SDMA0 state"
+    # Prefer the in-kernel Wave 3 sysctl path (debug.phx_gfxoff_sdma_unhalt / debug.phx_gfxoff_sdma_ok)
+    # when phxdebug=1 is absent or phxctl is unavailable; fall back to phxctl debug registers when available.
+    local kernel_unhalt_sup="0"
+    if [ -n "$(sget debug.phx_gfxoff_sdma_unhalt)" ]; then
+        kernel_unhalt_sup="1"
+    fi
+    if [ "$kernel_unhalt_sup" != "1" ] && [ ! -x "$PHXCTL_BIN" ]; then
+        log "GFXOFF/SDMA skipped: neither debug.phx_gfxoff_sdma_unhalt nor PHXCTL_BIN=$PHXCTL_BIN available; cannot verify SDMA0 state"
         return 0
     fi
     if ! (umask 022; printf 'pid=%s started=%s\n' "$$" "$(date +%s)" > "$GFXOFF_PENDING") 2>/dev/null; then
@@ -377,52 +383,79 @@ run_gfxoff_optin() {
     ws_before="$(pgrep -x WindowServer | head -n1 || echo 0)"
     SDMA_UNHALT_APPLIED=0
     GFXOFF_ARMED=0
-    if ! F32_ORIG="$(phxctl_reg_read 0xF89A)" || ! is_hex_reg "$F32_ORIG"; then
-        log "ERROR: GFXOFF/SDMA failed reading SDMA0_F32_CNTL; aborting (marker left)"
-        return 1
-    fi
-    if ! CNTL_ORIG="$(phxctl_reg_read 0x127C)" || ! is_hex_reg "$CNTL_ORIG"; then
-        log "ERROR: GFXOFF/SDMA failed reading SDMA0_CNTL; aborting (marker left)"
-        return 1
-    fi
-    if ! CGCG_ORIG="$(phxctl_reg_read 0x12BC)" || ! is_hex_reg "$CGCG_ORIG"; then
-        log "ERROR: GFXOFF/SDMA failed reading SDMA0_RLC_CGCG_CTRL; aborting (marker left)"
-        return 1
-    fi
-
-    if [ "$PHX_SDMA_UNHALT" = "1" ]; then
-        f32_new=$(( (F32_ORIG & ~1) & 0xFFFFFFFF ))
-        cntl_new=$(( (CNTL_ORIG | 0x10000000) & 0xFFFFFFFF ))
-        cgcg_new=$(( (CGCG_ORIG | 0x2) & 0xFFFFFFFF ))
-        if ! phxctl_reg_write 0xF89A "$(printf '0x%08x' "$f32_new")"; then
-            log "ERROR: SDMA0 unhalt write F32_CNTL failed (marker left at $GFXOFF_PENDING)"
-            return 1
+    if [ "$kernel_unhalt_sup" = "1" ] && [ ! -x "$PHXCTL_BIN" ]; then
+        if [ "$PHX_SDMA_UNHALT" = "1" ]; then
+            if ! sset debug.phx_gfxoff_sdma_unhalt 1; then
+                log "ERROR: failed setting debug.phx_gfxoff_sdma_unhalt=1 (marker left at $GFXOFF_PENDING)"
+                return 1
+            fi
+            local kwait=0 ksdma=""
+            while [ "$kwait" -lt 5 ]; do
+                ksdma="$(sget debug.phx_gfxoff_sdma_ok)"
+                [ "$ksdma" = "1" ] && break
+                sleep 1
+                kwait=$((kwait + 1))
+            done
+            if [ "$ksdma" != "1" ]; then
+                log "ERROR: in-kernel SDMA0 unhalt did not verify (debug.phx_gfxoff_sdma_ok=${ksdma:-missing}; marker left at $GFXOFF_PENDING)"
+                sset debug.phx_gfxoff_sdma_unhalt 0 || true
+                return 1
+            fi
+            log "SDMA0 unhalt OK (in-kernel): sdma_ok=$ksdma f32=$(sget debug.phx_gfxoff_sdma_f32) cntl=$(sget debug.phx_gfxoff_sdma_cntl) cgcg=$(sget debug.phx_gfxoff_sdma_cgcg)"
+        else
+            if [ "$(sget debug.phx_gfxoff_sdma_ok)" != "1" ]; then
+                log "ERROR: SDMA0 not verified unhalted (debug.phx_gfxoff_sdma_ok=$(sget debug.phx_gfxoff_sdma_ok)); enable PHX_SDMA_UNHALT=1 or boot with --sdma (marker left at $GFXOFF_PENDING)"
+                return 1
+            fi
         fi
-        SDMA_UNHALT_APPLIED=1
-        if ! phxctl_reg_write 0x127C "$(printf '0x%08x' "$cntl_new")"; then
-            log "ERROR: SDMA0 unhalt write CNTL failed (marker left at $GFXOFF_PENDING)"
-            restore_sdma_regs
-            return 1
-        fi
-        if ! phxctl_reg_write 0x12BC "$(printf '0x%08x' "$cgcg_new")"; then
-            log "ERROR: SDMA0 unhalt write RLC_CGCG_CTRL failed (marker left at $GFXOFF_PENDING)"
-            restore_sdma_regs
-            return 1
-        fi
-        rb_f32="$(phxctl_reg_read 0xF89A || true)"
-        rb_cntl="$(phxctl_reg_read 0x127C || true)"
-        rb_cgcg="$(phxctl_reg_read 0x12BC || true)"
-        if ! is_hex_reg "$rb_f32" || ! is_hex_reg "$rb_cntl" || ! is_hex_reg "$rb_cgcg" || \
-           [ $(( rb_f32 & 1 )) -ne 0 ] || [ $(( rb_cntl & 0x10000000 )) -eq 0 ] || [ $(( rb_cgcg & 2 )) -eq 0 ]; then
-            log "ERROR: SDMA0 unhalt readback verification failed (F32=$rb_f32 CNTL=$rb_cntl CGCG=$rb_cgcg; marker left at $GFXOFF_PENDING)"
-            restore_sdma_regs
-            return 1
-        fi
-        log "SDMA0 unhalt OK: F32=$rb_f32 CNTL=$rb_cntl CGCG=$rb_cgcg"
     else
-        if [ $(( F32_ORIG & 1 )) -ne 0 ] || [ $(( CNTL_ORIG & 0x10000000 )) -eq 0 ] || [ $(( CGCG_ORIG & 2 )) -eq 0 ]; then
-            log "ERROR: SDMA0 halted/CGCG not ready (F32=$F32_ORIG CNTL=$CNTL_ORIG CGCG=$CGCG_ORIG); enable PHX_SDMA_UNHALT=1 or unhalt at boot (marker left at $GFXOFF_PENDING)"
+        if ! F32_ORIG="$(phxctl_reg_read 0xF89A)" || ! is_hex_reg "$F32_ORIG"; then
+            log "ERROR: GFXOFF/SDMA failed reading SDMA0_F32_CNTL; aborting (marker left)"
             return 1
+        fi
+        if ! CNTL_ORIG="$(phxctl_reg_read 0x127C)" || ! is_hex_reg "$CNTL_ORIG"; then
+            log "ERROR: GFXOFF/SDMA failed reading SDMA0_CNTL; aborting (marker left)"
+            return 1
+        fi
+        if ! CGCG_ORIG="$(phxctl_reg_read 0x12BC)" || ! is_hex_reg "$CGCG_ORIG"; then
+            log "ERROR: GFXOFF/SDMA failed reading SDMA0_RLC_CGCG_CTRL; aborting (marker left)"
+            return 1
+        fi
+
+        if [ "$PHX_SDMA_UNHALT" = "1" ]; then
+            f32_new=$(( (F32_ORIG & ~1) & 0xFFFFFFFF ))
+            cntl_new=$(( (CNTL_ORIG | 0x10000000) & 0xFFFFFFFF ))
+            cgcg_new=$(( (CGCG_ORIG | 0x2) & 0xFFFFFFFF ))
+            if ! phxctl_reg_write 0xF89A "$(printf '0x%08x' "$f32_new")"; then
+                log "ERROR: SDMA0 unhalt write F32_CNTL failed (marker left at $GFXOFF_PENDING)"
+                return 1
+            fi
+            SDMA_UNHALT_APPLIED=1
+            if ! phxctl_reg_write 0x127C "$(printf '0x%08x' "$cntl_new")"; then
+                log "ERROR: SDMA0 unhalt write CNTL failed (marker left at $GFXOFF_PENDING)"
+                restore_sdma_regs
+                return 1
+            fi
+            if ! phxctl_reg_write 0x12BC "$(printf '0x%08x' "$cgcg_new")"; then
+                log "ERROR: SDMA0 unhalt write RLC_CGCG_CTRL failed (marker left at $GFXOFF_PENDING)"
+                restore_sdma_regs
+                return 1
+            fi
+            rb_f32="$(phxctl_reg_read 0xF89A || true)"
+            rb_cntl="$(phxctl_reg_read 0x127C || true)"
+            rb_cgcg="$(phxctl_reg_read 0x12BC || true)"
+            if ! is_hex_reg "$rb_f32" || ! is_hex_reg "$rb_cntl" || ! is_hex_reg "$rb_cgcg" || \
+               [ $(( rb_f32 & 1 )) -ne 0 ] || [ $(( rb_cntl & 0x10000000 )) -eq 0 ] || [ $(( rb_cgcg & 2 )) -eq 0 ]; then
+                log "ERROR: SDMA0 unhalt readback verification failed (F32=$rb_f32 CNTL=$rb_cntl CGCG=$rb_cgcg; marker left at $GFXOFF_PENDING)"
+                restore_sdma_regs
+                return 1
+            fi
+            log "SDMA0 unhalt OK: F32=$rb_f32 CNTL=$rb_cntl CGCG=$rb_cgcg"
+        else
+            if [ $(( F32_ORIG & 1 )) -ne 0 ] || [ $(( CNTL_ORIG & 0x10000000 )) -eq 0 ] || [ $(( CGCG_ORIG & 2 )) -eq 0 ]; then
+                log "ERROR: SDMA0 halted/CGCG not ready (F32=$F32_ORIG CNTL=$CNTL_ORIG CGCG=$CGCG_ORIG); enable PHX_SDMA_UNHALT=1 or unhalt at boot (marker left at $GFXOFF_PENDING)"
+                return 1
+            fi
         fi
     fi
 
