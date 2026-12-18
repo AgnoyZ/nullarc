@@ -2144,3 +2144,300 @@ void nvmtl_spv_prewarm_queue_destroy(nvmtl_spv_prewarm_queue_t *queue)
     free(queue->workers);
     free(queue);
 }
+
+/* ---- Phase 2 Driver Wiring Helpers --------------------------------------- */
+
+int nvmtl_spv_prewarm_env_enabled(const char *env_val)
+{
+    if (!env_val || env_val[0] == '\0') return 0;
+    if (strcmp(env_val, "1") == 0 ||
+        strcmp(env_val, "true") == 0 ||
+        strcmp(env_val, "yes") == 0 ||
+        strcmp(env_val, "on") == 0) {
+        return 1;
+    }
+    return 0;
+}
+
+uint64_t nvmtl_spv_prewarm_parse_max_bytes(const char *env_val)
+{
+    if (!env_val || env_val[0] == '\0') {
+        return NVMTL_PREWARM_DEFAULT_MAX_BYTES;
+    }
+    /* Strictly accept unsigned decimal digits (optional surrounding whitespace). */
+    const char *p = env_val;
+    while (*p == ' ' || *p == '\t') ++p;
+    if (*p < '0' || *p > '9') return NVMTL_PREWARM_DEFAULT_MAX_BYTES;
+
+    uint64_t mib = 0;
+    while (*p >= '0' && *p <= '9') {
+        uint64_t d = (uint64_t)(*p - '0');
+        if (mib > NVMTL_PREWARM_MAX_MAX_MIB) {
+            mib = NVMTL_PREWARM_MAX_MAX_MIB;
+        } else {
+            mib = mib * 10ULL + d;
+        }
+        ++p;
+    }
+    while (*p == ' ' || *p == '\t') ++p;
+    if (*p != '\0') return NVMTL_PREWARM_DEFAULT_MAX_BYTES;
+
+    if (mib < NVMTL_PREWARM_MIN_MAX_MIB) mib = NVMTL_PREWARM_MIN_MAX_MIB;
+    if (mib > NVMTL_PREWARM_MAX_MAX_MIB) mib = NVMTL_PREWARM_MAX_MAX_MIB;
+    return mib * 1024ULL * 1024ULL;
+}
+
+nvmtl_prewarm_stage_t nvmtl_spv_prewarm_stage_from_str(const char *stage)
+{
+    if (!stage || stage[0] == '\0') return NVMTL_PREWARM_STAGE_INVALID;
+    if (strcmp(stage, "vertex") == 0 || strcmp(stage, "vs") == 0) {
+        return NVMTL_PREWARM_STAGE_VS;
+    }
+    if (strcmp(stage, "fragment") == 0 || strcmp(stage, "ps") == 0) {
+        return NVMTL_PREWARM_STAGE_PS;
+    }
+    if (strcmp(stage, "kernel") == 0 || strcmp(stage, "cs") == 0) {
+        return NVMTL_PREWARM_STAGE_CS;
+    }
+    return NVMTL_PREWARM_STAGE_INVALID;
+}
+
+nvmtl_prewarm_backend_t nvmtl_spv_prewarm_backend_from_xlate(
+    const char *xlate_tag,
+    int bindless_all_disabled)
+{
+    if (bindless_all_disabled) return NVMTL_PREWARM_BACKEND_NATIVE_NB;
+    if (xlate_tag && xlate_tag[0] != '\0') {
+        size_t xlen = strlen(xlate_tag);
+        size_t suf_len = sizeof(NVMTL_PREWARM_XLATE_NB_SUFFIX) - 1u;
+        if (xlen >= suf_len &&
+            strcmp(xlate_tag + xlen - suf_len, NVMTL_PREWARM_XLATE_NB_SUFFIX) == 0) {
+            return NVMTL_PREWARM_BACKEND_NATIVE_NB;
+        }
+    }
+    return NVMTL_PREWARM_BACKEND_RADV;
+}
+
+uint32_t nvmtl_spv_prewarm_wave_size_from_env(const char *wave_env)
+{
+    if (wave_env && strcmp(wave_env, "64") == 0) return 64u;
+    return NVMTL_PREWARM_DEFAULT_WAVE_SIZE;
+}
+
+static void sanitize_token_copy(char *dst, size_t dst_cap, const char *src)
+{
+    if (!dst || dst_cap == 0) return;
+    dst[0] = '\0';
+    if (!src || src[0] == '\0') return;
+
+    size_t out = 0;
+    int prev_dot = 0;
+    for (size_t i = 0; src[i] != '\0' && out + 1u < dst_cap; ++i) {
+        unsigned char c = (unsigned char)src[i];
+        if (c < 0x20u || c >= 0x7Fu) continue;
+        if (c == '/' || c == '\\') c = '_';
+        if (c == '.') {
+            if (prev_dot) continue; /* collapse ".." */
+            prev_dot = 1;
+        } else {
+            prev_dot = 0;
+        }
+        dst[out++] = (char)c;
+    }
+    dst[out] = '\0';
+}
+
+nvmtl_prewarm_status_t nvmtl_spv_prewarm_build_library_key(
+    uint32_t driver_abi_version,
+    uint32_t wave_size,
+    const char *contract_version,
+    const char *mesa_radv_fp,
+    const char *xlate_tag,
+    int bindless_all_disabled,
+    const char *stage_str,
+    const char *profile_tag,
+    const char *app_id,
+    const uint8_t air_sha256[NVMTL_PREWARM_SHA256_BYTES],
+    nvmtl_spv_prewarm_key_t *out_key)
+{
+    if (!out_key || !air_sha256) return NVMTL_PREWARM_ERR_ARG;
+
+    nvmtl_prewarm_stage_t stage = nvmtl_spv_prewarm_stage_from_str(stage_str);
+    if (stage == NVMTL_PREWARM_STAGE_INVALID) return NVMTL_PREWARM_ERR_ARG;
+
+    nvmtl_spv_prewarm_key_init(out_key);
+    out_key->driver_abi_version = driver_abi_version ? driver_abi_version
+                                                     : NVMTL_PREWARM_DRIVER_ABI_VERSION;
+    out_key->wave_size = (wave_size == 64u) ? 64u : NVMTL_PREWARM_DEFAULT_WAVE_SIZE;
+    out_key->backend = nvmtl_spv_prewarm_backend_from_xlate(xlate_tag, bindless_all_disabled);
+    out_key->stage = stage;
+
+    if (contract_version && contract_version[0] != '\0') {
+        sanitize_token_copy(out_key->contract_version, sizeof out_key->contract_version,
+                            contract_version);
+    }
+    if (out_key->contract_version[0] == '\0') {
+        memcpy(out_key->contract_version, NVMTL_PREWARM_DEFAULT_CONTRACT,
+               sizeof NVMTL_PREWARM_DEFAULT_CONTRACT);
+    }
+
+    const char *fp_src = NULL;
+    if (mesa_radv_fp && mesa_radv_fp[0] != '\0') {
+        fp_src = mesa_radv_fp;
+    } else if (xlate_tag && xlate_tag[0] != '\0' && strcmp(xlate_tag, "untagged") != 0) {
+        fp_src = xlate_tag;
+    } else {
+        fp_src = "radv-default";
+    }
+    sanitize_token_copy(out_key->mesa_radv_fingerprint, sizeof out_key->mesa_radv_fingerprint,
+                        fp_src);
+    if (out_key->mesa_radv_fingerprint[0] == '\0') {
+        snprintf(out_key->mesa_radv_fingerprint, sizeof out_key->mesa_radv_fingerprint,
+                 "%s", "radv-default");
+    }
+
+    sanitize_token_copy(out_key->profile_tag, sizeof out_key->profile_tag, profile_tag);
+    sanitize_token_copy(out_key->app_bundle_id, sizeof out_key->app_bundle_id, app_id);
+    memcpy(out_key->air_sha256, air_sha256, NVMTL_PREWARM_SHA256_BYTES);
+
+    return validate_key(out_key);
+}
+
+nvmtl_prewarm_status_t nvmtl_spv_prewarm_store_record_event(
+    nvmtl_spv_prewarm_store_t *store,
+    const nvmtl_spv_prewarm_key_t *key,
+    const void *payload,
+    size_t payload_len,
+    int is_hit)
+{
+    if (!store || !key) return NVMTL_PREWARM_ERR_ARG;
+
+    uint8_t key_id[NVMTL_PREWARM_SHA256_BYTES];
+    nvmtl_prewarm_status_t kst = nvmtl_spv_prewarm_derive_key_id(key, key_id);
+    if (kst != NVMTL_PREWARM_OK) return kst;
+
+    if (is_hit) {
+        pthread_mutex_lock(&store->lock);
+        ssize_t idx = store_find_index_locked(store, key_id);
+        if (idx >= 0) {
+            store->entries[idx].hit_count++;
+            store->entries[idx].last_access_ns = store_now_ns(store);
+            if (key->app_bundle_id[0] != '\0' &&
+                store->entries[idx].key.app_bundle_id[0] == '\0') {
+                memcpy(store->entries[idx].key.app_bundle_id, key->app_bundle_id,
+                       sizeof store->entries[idx].key.app_bundle_id);
+            }
+            store->telemetry.hits++;
+            nvmtl_prewarm_status_t fst = NVMTL_PREWARM_OK;
+            if (store->cfg.flags & NVMTL_PREWARM_CFG_SYNC_INDEX) {
+                fst = store_flush_locked(store);
+            }
+            pthread_mutex_unlock(&store->lock);
+            return fst;
+        }
+        pthread_mutex_unlock(&store->lock);
+
+        /* Hit in legacy spvcache not yet tracked in prewarm index: backfill if
+         * caller provided the verified payload. */
+        if (!payload || payload_len == 0) return NVMTL_PREWARM_ERR_MISS;
+        nvmtl_prewarm_status_t pst = nvmtl_spv_prewarm_store_put(
+            store, key, payload, payload_len);
+        if (pst != NVMTL_PREWARM_OK) return pst;
+
+        pthread_mutex_lock(&store->lock);
+        ssize_t nidx = store_find_index_locked(store, key_id);
+        if (nidx >= 0) {
+            store->entries[nidx].hit_count++;
+            store->entries[nidx].last_access_ns = store_now_ns(store);
+            store->telemetry.hits++;
+            if (store->cfg.flags & NVMTL_PREWARM_CFG_SYNC_INDEX) {
+                (void)store_flush_locked(store);
+            }
+        }
+        pthread_mutex_unlock(&store->lock);
+        return NVMTL_PREWARM_OK;
+    }
+
+    if (!payload || payload_len == 0) return NVMTL_PREWARM_ERR_ARG;
+    return nvmtl_spv_prewarm_store_put(store, key, payload, payload_len);
+}
+
+nvmtl_prewarm_status_t nvmtl_spv_prewarm_run_hotset_pass(
+    nvmtl_spv_prewarm_store_t *store,
+    const nvmtl_spv_prewarm_hotset_filter_t *filter,
+    size_t max_items,
+    uint64_t max_bytes,
+    nvmtl_spv_prewarm_callback_fn callback,
+    void *user_ctx,
+    nvmtl_spv_prewarm_pass_report_t *out_report)
+{
+    nvmtl_spv_prewarm_pass_report_t rep;
+    memset(&rep, 0, sizeof rep);
+    if (out_report) *out_report = rep;
+    if (!store) return NVMTL_PREWARM_ERR_ARG;
+
+    if (max_items == 0) max_items = NVMTL_PREWARM_DEFAULT_HOTSET_LIMIT;
+    if (max_items > NVMTL_PREWARM_MAX_HOTSET_LIMIT) {
+        max_items = NVMTL_PREWARM_MAX_HOTSET_LIMIT;
+    }
+
+    nvmtl_spv_prewarm_hotset_item_t *items = (nvmtl_spv_prewarm_hotset_item_t *)malloc(
+        max_items * sizeof(*items));
+    if (!items) return NVMTL_PREWARM_ERR_OOM;
+
+    size_t planned = 0;
+    nvmtl_prewarm_status_t pst = nvmtl_spv_prewarm_plan_hotset(
+        store, filter, items, max_items, &planned);
+    if (pst != NVMTL_PREWARM_OK) {
+        free(items);
+        return pst;
+    }
+    rep.planned = planned;
+
+    for (size_t i = 0; i < planned; ++i) {
+        uint8_t *payload = NULL;
+        size_t payload_len = 0;
+        nvmtl_prewarm_status_t lst = nvmtl_spv_prewarm_store_load(
+            store, &items[i].key, &payload, &payload_len);
+        if (lst == NVMTL_PREWARM_OK) {
+            int cb_ok = (!callback ||
+                         callback(&items[i].key, payload, payload_len, user_ctx) == 0);
+            free(payload);
+
+            pthread_mutex_lock(&store->lock);
+            if (cb_ok) {
+                rep.warmed++;
+                rep.bytes_warmed += (uint64_t)payload_len;
+                store->telemetry.prewarmed_entries++;
+                ssize_t idx = store_find_index_locked(store, items[i].key_id);
+                if (idx >= 0) {
+                    store->entries[idx].entry_flags |= NVMTL_PREWARM_ENTRY_PREWARMED;
+                }
+            } else {
+                rep.failed++;
+                store->telemetry.prewarm_failures++;
+            }
+            pthread_mutex_unlock(&store->lock);
+        } else {
+            if (lst == NVMTL_PREWARM_ERR_CORRUPT ||
+                lst == NVMTL_PREWARM_ERR_VERSION ||
+                lst == NVMTL_PREWARM_ERR_OVERSIZE ||
+                lst == NVMTL_PREWARM_ERR_PATH) {
+                rep.verified_corrupt++;
+            } else {
+                rep.failed++;
+            }
+            pthread_mutex_lock(&store->lock);
+            store->telemetry.prewarm_failures++;
+            pthread_mutex_unlock(&store->lock);
+        }
+    }
+    free(items);
+
+    /* Enforce bounded LRU eviction cap after hot-set verification pass. */
+    uint64_t cap_bytes = max_bytes ? max_bytes : NVMTL_PREWARM_DEFAULT_MAX_BYTES;
+    (void)nvmtl_spv_prewarm_store_evict_lru(store, cap_bytes, &rep.evict);
+
+    if (out_report) *out_report = rep;
+    return NVMTL_PREWARM_OK;
+}
