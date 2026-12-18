@@ -1,0 +1,229 @@
+name: Offline Gates
+
+on:
+  push:
+    branches: [ "main" ]
+  pull_request:
+    branches: [ "main" ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: offline-gates-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  native-metal-gates:
+    name: Native Metal, Render, Compute & Blit Gates
+    runs-on: macos-15-intel
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Provision Khronos Vulkan-Headers for offline descriptor-mask suite
+        shell: bash
+        run: |
+          set -euo pipefail
+          vk_dir="${RUNNER_TEMP}/Vulkan-Headers"
+          vk_pin="6802bb4733b63ed5efd3adb308a6c885ef180ea1"
+          rm -rf "$vk_dir"
+          mkdir -p "$vk_dir"
+          git -C "$vk_dir" init -q
+          git -C "$vk_dir" remote add origin https://github.com/KhronosGroup/Vulkan-Headers.git
+          git -C "$vk_dir" fetch --depth 1 origin "$vk_pin"
+          git -C "$vk_dir" checkout -q FETCH_HEAD
+          test -f "${vk_dir}/include/vulkan/vulkan.h"
+          echo "RTPROBE_VULKAN_INCLUDE=${vk_dir}/include" >> "$GITHUB_ENV"
+          echo "Vulkan-Headers provisioned at ${vk_dir}/include (${vk_pin})"
+
+      - name: Native compute compile, R3N typecheck, and ASan/UBSan backend suites
+        shell: bash
+        run: |
+          set -euo pipefail
+          for target in \
+            check-native-compute-compile \
+            check-native-compute-r3n \
+            test-native-compute-backend
+          do
+            echo "::group::$target"
+            nice -n 15 make "$target"
+            echo "::endgroup::"
+          done
+
+      - name: Native blit compile and ASan/UBSan suite
+        shell: bash
+        run: |
+          set -euo pipefail
+          for target in \
+            check-native-blit-compile \
+            test-native-blit
+          do
+            echo "::group::$target"
+            nice -n 15 make "$target"
+            echo "::endgroup::"
+          done
+
+      - name: Native render G0, G0.5, and G1-plan compile and offline suites
+        shell: bash
+        run: |
+          set -euo pipefail
+          for target in \
+            check-native-render-g0-compile \
+            test-native-render-g0 \
+            check-native-render-g05-compile \
+            test-native-render-g05 \
+            check-native-render-g1-plan-compile \
+            test-native-render-g1-plan
+          do
+            echo "::group::$target"
+            nice -n 15 make "$target"
+            echo "::endgroup::"
+          done
+
+      - name: Plugin descriptor mask and Stage 3 AIR->NIR offline & no-Mesa skip gates
+        shell: bash
+        run: |
+          set -euo pipefail
+          for target in \
+            test-nmplugin-descriptor-mask \
+            check-stage3-air-nir-poc \
+            check-stage3-air-nir-phase1 \
+            check-stage3-air-nir-phase3 \
+            stage3-air-nir-poc \
+            stage3-air-nir-phase1 \
+            stage3-air-nir-phase2 \
+            stage3-air-nir-phase3 \
+            stage3-air-nir-phase4a-dry-run \
+            stage3-air-nir-phase4b-dry-run \
+            stage3-air-nir-dylib \
+            stage3-air-nir-phase5-dry-run \
+            stage3-air-nir-phase6-dry-run \
+            stage3-air-nir-phase7-dry-run
+          do
+            echo "::group::$target"
+            env -u MESA_DIR -u MESA_BUILD nice -n 15 make "$target"
+            echo "::endgroup::"
+          done
+
+      - name: Optional upcoming native Metal / compute gates (when present in Makefile)
+        shell: bash
+        run: |
+          set -euo pipefail
+          for target in \
+            test-native-compute \
+            test-ctx-recovery \
+            test-app-compat-matrix
+          do
+            if grep -qE "^${target}:" Makefile; then
+              echo "::group::$target"
+              nice -n 15 make "$target"
+              echo "::endgroup::"
+            else
+              echo "optional target not yet in Makefile (skipping): $target"
+            fi
+          done
+
+  core-vcn-and-ops-gates:
+    name: Core, VCN, Hardware Generalization & Ops Gates
+    runs-on: macos-15-intel
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Hardware generalization compile and probe matrix suites
+        shell: bash
+        run: |
+          set -euo pipefail
+          for target in \
+            check-hw-gen-compile \
+            test-hw-gen
+          do
+            echo "::group::$target"
+            nice -n 15 make "$target"
+            echo "::endgroup::"
+          done
+
+      - name: Unified ops CLI, security, local AI, display, and SMC offline suites
+        shell: bash
+        run: |
+          set -euo pipefail
+          for target in \
+            test-nullarc-ctl \
+            test-ai \
+            test-display \
+            test-smcphx
+          do
+            echo "::group::$target"
+            nice -n 15 make "$target"
+            echo "::endgroup::"
+          done
+
+      - name: PhxBringup v2 simulator core and VCN 4.0.2 host unit suites
+        shell: bash
+        run: |
+          set -euo pipefail
+          for target in \
+            test-core \
+            test-vcn
+          do
+            echo "::group::$target"
+            env -u NVMTL_VCN_VT -u NVMTL_VCNVT nice -n 15 make -j4 "$target"
+            echo "::endgroup::"
+          done
+
+      - name: Optional upcoming core / VCN / recovery gates (when present in Makefile)
+        shell: bash
+        run: |
+          set -euo pipefail
+          for target in \
+            test-vcn-browser-audit \
+            test-gfxoff-sdma0
+          do
+            if grep -qE "^${target}:" Makefile; then
+              echo "::group::$target"
+              nice -n 15 make "$target"
+              echo "::endgroup::"
+            else
+              echo "optional target not yet in Makefile (skipping): $target"
+            fi
+          done
+
+  hygiene-and-privacy-gates:
+    name: Shell Syntax, Privacy & RAW Hygiene Gates
+    runs-on: macos-15-intel
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Shell script syntax check (bash -n across all tracked .sh files)
+        shell: bash
+        run: |
+          set -euo pipefail
+          count=0
+          while IFS= read -r -d '' script; do
+            nice -n 15 bash -n "$script"
+            count=$((count + 1))
+          done < <(git ls-files -z '*.sh')
+          echo "bash -n: OK (${count} tracked shell scripts verified)"
+
+      - name: Privacy audit self-test and full tracked repository scan
+        shell: bash
+        run: |
+          set -euo pipefail
+          nice -n 15 python3 -B .github/scripts/privacy_audit.py --self-test
+          nice -n 15 python3 -B .github/scripts/privacy_audit.py
+
+      - name: Strict privacy audit on pull request diff (no legacy allowlist)
+        if: github.event_name == 'pull_request'
+        shell: bash
+        run: |
+          set -euo pipefail
+          base_sha="${{ github.event.pull_request.base.sha }}"
+          nice -n 15 python3 -B .github/scripts/privacy_audit.py --diff "$base_sha"
