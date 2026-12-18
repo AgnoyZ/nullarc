@@ -755,6 +755,38 @@ stage3-air-nir-phase7-dry-run: $(TEST_BIN_DIR)/test_air_nir_loader
 	    MESA_DIR=$(MESA_DIR) MESA_BUILD=$(MESA_BUILD) nice -n 15 python3 -B tests/test_stage3_phase7.py; \
 	fi
 
+# Stage 3 Phase 8: zero-crash ACO hardening, > 70% pure-buffer coverage (BF16, pack/unpack, simd/quad, coherent I/O)
+# and bounded opt-in 2D texture widening (fail-closed by default).
+#
+#   check-stage3-air-nir-phase8       ALWAYS runs. Source/contract tests for Phase 8 ACO hardening and front-end
+#                                     widenings, the two new MIT fixtures, fail-closed default texture contract,
+#                                     Makefile targets, and strict RAW privacy audit; with MESA_DIR/MESA_BUILD set
+#                                     it also builds the dylib, checks nm -gU / otool -L, and compiles all Phase 6,
+#                                     Phase 7, and Phase 8 fixtures through G1/G2 Wave32.
+#
+#   test-stage3-phase8                Alias for check-stage3-air-nir-phase8.
+#
+#   stage3-air-nir-phase8-dry-run     Runs only when MESA_DIR and MESA_BUILD are set. Builds the dylib and runs
+#                                     the host-only Phase 8 integration suite. NEVER passes --live; skips cleanly
+#                                     (exit 0) when either variable is unset.
+.PHONY: check-stage3-air-nir-phase8 test-stage3-phase8
+check-stage3-air-nir-phase8: $(TEST_BIN_DIR)/test_air_nir_loader
+	$(TEST_BIN_DIR)/test_air_nir_loader
+	python3 -B tests/test_stage3_phase8.py
+	@echo "check-stage3-air-nir-phase8: OK (zero-crash ACO hardening + Phase 8 fixtures + privacy, no Mesa needed)"
+
+test-stage3-phase8: check-stage3-air-nir-phase8
+
+.PHONY: stage3-air-nir-phase8-dry-run
+stage3-air-nir-phase8-dry-run: $(TEST_BIN_DIR)/test_air_nir_loader
+	@if [ -z "$(MESA_DIR)" ] || [ -z "$(MESA_BUILD)" ]; then \
+	    echo "stage3-air-nir-phase8-dry-run: set MESA_DIR and MESA_BUILD (see docs/STAGE3-AIR-NIR-POC.md §2); skipping."; \
+	    exit 0; \
+	else \
+	    MESA_DIR=$(MESA_DIR) MESA_BUILD=$(MESA_BUILD) nice -n 15 sh $(STAGE3_POC_DIR)/build_dylib.sh $(STAGE3_P5_DYLIB) && \
+	    MESA_DIR=$(MESA_DIR) MESA_BUILD=$(MESA_BUILD) nice -n 15 python3 -B tests/test_stage3_phase8.py; \
+	fi
+
 # Stage 1B's standalone probe. It links the encoder and the live PhxBringup transport, so it can submit GPU work;
 # the ONLY target that runs it here is `native-compute-probe-dry-run`, which passes --dry-run: the probe returns
 # before the first IOKit call, so it encodes and walks the IB and opens no device. Never run the binary without
@@ -1096,6 +1128,7 @@ test: $(TESTS) build/phx_surface_accept
 	python3 -B tests/test_stage3_phase5.py
 	python3 -B tests/test_stage3_phase6.py
 	python3 -B tests/test_stage3_phase7.py
+	python3 -B tests/test_stage3_phase8.py
 	python3 -B tests/test_nmplugin_cswave32_mock.py
 	python3 -B tests/test_build34_wait_deadline.py
 	python3 -B tests/test_build34_ring_backpressure.py
