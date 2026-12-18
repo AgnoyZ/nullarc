@@ -4310,7 +4310,11 @@ static void nvmtl_enc78_census(void) {
 void nvmtl_vk_cmd_barrier_c2c(nvk_cmdbuf *c);
 @interface NVMTLCommandBuffer () { @public NVMTLBuffer *_e78Ring; size_t _e78RingOff; } @end
 /* Stage 2D: the opt-in native compute record (NULL by default; allocated only when NVMTL_COMPUTE_BACKEND=native). */
-@interface NVMTLCommandBuffer () { @public nvmtl_drv_native_rec *_native; BOOL _nativeIneligible; } @end
+@interface NVMTLCommandBuffer () {
+    @public nvmtl_drv_native_rec *_native; BOOL _nativeIneligible;
+    nvmtl_drv_blit_rec *_nativeBlit; BOOL _nativeBlitIneligible;
+    BOOL _nativeBlitUsed; nvmtl_blit_fallback_reason _nativeBlitWhy;
+} @end
 @interface NVMTLCommandBuffer () { @public BOOL _g79Owed, _g79C2C; NSMutableArray *_g79Sig, *_g79Promised; } @end
 enum { NVMTL_G79_DUPIDX = 32, NVMTL_G79_DUPMAX = 64 };
 @interface NVMTLCommandBuffer () { @public __unsafe_unretained NVMTLBuffer *_g79BRing[NVMTL_G79_DUPIDX]; size_t _g79BOff[NVMTL_G79_DUPIDX];
@@ -5165,6 +5169,67 @@ static NSUInteger nvmtl_texture_slice_count(NVMTLTexture *t) {
     MTLTextureType type = t.textureType;
     return type == MTLTextureTypeCube ? 6 : type == MTLTextureTypeCubeArray ? t.arrayLength * 6 : t.arrayLength;
 }
+/* P3B: fill a pure-C 2D linear texture blit descriptor for `NVMTLTexture`.
+ * Returns the backing `NVMTLBuffer *` when the texture is directly backed by a plain linear VMID B buffer,
+ * or nil otherwise (populating `info` with the exact flags so `nvmtl_blit_check_tex2d_rect` records the exact
+ * fail-closed fallback reason). */
+static NVMTLBuffer *nvmtl_blit_describe_tex2d(NVMTLTexture *t, nvmtl_blit_tex2d_info *info, uint32_t *out_vk_fmt)
+{
+    memset(info, 0, sizeof *info);
+    if (out_vk_fmt) *out_vk_fmt = 0u;
+    if (!t || ![t isKindOfClass:[NVMTLTexture class]]) return nil;
+    nvk_image *im = [t nvi];
+    if (!im || !im->img) return nil;
+    if (out_vk_fmt) *out_vk_fmt = im->fmt;
+    info->width = im->w;
+    info->height = im->h;
+    info->bpp = im->bpp;
+    info->mip_levels = im->mips ? im->mips : 1u;
+    info->array_length = (uint32_t)nvmtl_texture_slice_count(t);
+    info->sample_count = im->samples ? im->samples : 1u;
+    info->is_2d = (t.textureType == MTLTextureType2D && im->mtl_type == (uint32_t)MTLTextureType2D &&
+                   t->_tbView == NULL) ? 1 : 0;
+    info->is_compressed = (im->bw > 1u || im->bh > 1u) ? 1 : 0;
+    extern int nvmtl_depthfmt_public(MTLPixelFormat, uint32_t *, uint32_t *);
+    uint32_t dv = 0u, da = 0u;
+    info->is_depth_stencil = (t->_sampledDepthView != NULL || nvmtl_depthfmt_public(t->_fmt, &dv, &da) == 0) ? 1 : 0;
+    info->format_supported = (!info->is_compressed && !info->is_depth_stencil && t->_fmt != MTLPixelFormatA8Unorm &&
+                              nvmtl_gfx11_tex_format_from_vk(im->fmt) != NVMTL_GFX11_TEX_FMT_INVALID) ? 1 : 0;
+    /* Direct linear buffer-backed texture (no IOSurface, no parent/view, no alias, no private bufCopy twin,
+     * no swizzle, no sub-heap). Optimal-tiled device textures have `_backBuf == nil` and fail closed as TILED. */
+    const BOOL is_direct_linear = (t->_surf == NULL && t->_parent == nil && t->_viewParent == nil &&
+                                   !t->_aliased && !t->_hasSwz && !t->_bufCopy &&
+                                   t->_heap == nil && t->_subHeap == nil &&
+                                   t->_baseLevel == 0u && t->_baseSlice == 0u &&
+                                   t->_backBuf != nil && t->_backBPR > 0u);
+    info->is_linear = is_direct_linear ? 1 : 0;
+    if (!is_direct_linear) return nil;
+    NVMTLBuffer *bb = t->_backBuf;
+    info->base_offset = (uint64_t)t->_backOff;
+    info->bytes_per_row = (uint32_t)t->_backBPR;
+    info->buf_size = (uint64_t)bb->_b.size;
+    if (bb->_nativeBuf && !bb->_shadow.map && !bb->_hostPtr) {
+        info->gpu_va = nvmtl_vk_native_buf_va(bb->_nativeBuf);
+    }
+    return bb;
+}
+static void nvmtl_blit_cb_mark_ineligible(NVMTLCommandBuffer *cb, nvmtl_blit_fallback_reason why)
+{
+    if (!cb || !nvmtl_vk_native_blit_optin_process()) return;
+    if (!cb->_nativeBlitIneligible) {
+        cb->_nativeBlitIneligible = YES;
+        cb->_nativeBlitWhy = (why != NVMTL_BLIT_FB_NONE && why < NVMTL_BLIT_FB_REASON_COUNT)
+            ? why : NVMTL_BLIT_FB_INELIGIBLE_OP;
+    }
+    if (cb->_nativeBlit) nvmtl_vk_native_blit_rec_note_ineligible(cb->_nativeBlit, why);
+}
+static nvmtl_drv_blit_rec *nvmtl_blit_cb_rec(NVMTLCommandBuffer *cb)
+{
+    if (!cb || !nvmtl_vk_native_blit_optin_process()) return NULL;
+    if (cb->_nativeBlitIneligible) return NULL;
+    if (!cb->_nativeBlit) cb->_nativeBlit = nvmtl_vk_native_blit_rec_new();
+    return cb->_nativeBlit;
+}
 @implementation NVMTLBlitCommandEncoder
 - (unsigned long long)globalTraceObjectID { return nvmtl_global_trace_id(self); }
 - (void)copyFromBuffer:(id<MTLBuffer>)src sourceOffset:(NSUInteger)so toBuffer:(id<MTLBuffer>)dst
@@ -5175,6 +5240,19 @@ static NSUInteger nvmtl_texture_slice_count(NVMTLTexture *t) {
     [_cb->_resources addObject:s];
     [_cb->_resources addObject:d];
     if (nvmtl_vk_cmd_copy_buffer(&_cb->_c, &s->_b, so, &d->_b, dof, size)) nvlog("blit copyFromBuffer: FAILED");
+    if (nvmtl_vk_native_blit_optin_process()) {
+        nvmtl_drv_blit_rec *rec = nvmtl_blit_cb_rec(_cb);
+        if (rec) {
+            void *snb = (!s->_shadow.map && !s->_hostPtr) ? s->_nativeBuf : NULL;
+            void *dnb = (!d->_shadow.map && !d->_hostPtr) ? d->_nativeBuf : NULL;
+            const uint64_t sva = snb ? nvmtl_vk_native_buf_va(snb) : 0u;
+            const uint64_t dva = dnb ? nvmtl_vk_native_buf_va(dnb) : 0u;
+            (void)nvmtl_vk_native_blit_rec_add_copy_buf(
+                rec, snb, sva, (uint64_t)s->_b.size, nvmtl_vk_buffer_address(&s->_b), (uint64_t)so,
+                dnb, dva, (uint64_t)d->_b.size, nvmtl_vk_buffer_address(&d->_b), (uint64_t)dof, (uint64_t)size);
+            if (!rec->candidate) nvmtl_blit_cb_mark_ineligible(_cb, rec->why);
+        }
+    }
 }
 - (void)fillBuffer:(id<MTLBuffer>)buf range:(NSRange)range value:(uint8_t)value {
     NVMTLBuffer *b = (NVMTLBuffer *)buf;
@@ -5183,6 +5261,17 @@ static NSUInteger nvmtl_texture_slice_count(NVMTLTexture *t) {
     [_cb->_resources addObject:b];
     if (nvmtl_vk_cmd_fill_buffer(&_cb->_c, &b->_b, range.location, range.length, value))
         nvlog("blit fillBuffer: FAILED");
+    if (nvmtl_vk_native_blit_optin_process()) {
+        nvmtl_drv_blit_rec *rec = nvmtl_blit_cb_rec(_cb);
+        if (rec) {
+            void *bnb = (!b->_shadow.map && !b->_hostPtr) ? b->_nativeBuf : NULL;
+            const uint64_t bva = bnb ? nvmtl_vk_native_buf_va(bnb) : 0u;
+            (void)nvmtl_vk_native_blit_rec_add_fill_buf(
+                rec, bnb, bva, (uint64_t)b->_b.size, nvmtl_vk_buffer_address(&b->_b),
+                (uint64_t)range.location, (uint64_t)range.length, value);
+            if (!rec->candidate) nvmtl_blit_cb_mark_ineligible(_cb, rec->why);
+        }
+    }
 }
 - (void)copyFromTexture:(id<MTLTexture>)src sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl
            sourceOrigin:(MTLOrigin)so sourceSize:(MTLSize)size toTexture:(id<MTLTexture>)dst
@@ -5210,9 +5299,36 @@ static NSUInteger nvmtl_texture_slice_count(NVMTLTexture *t) {
                                 (uint32_t)size.width, (uint32_t)size.height, (uint32_t)(size.depth ? size.depth : 1)))
         nvlog("blit copyFromTexture: FAILED");
     else if (overwrite) nvmtl_surface_overwrite_recorded(_cb, d);
+    if (nvmtl_vk_native_blit_optin_process()) {
+        nvmtl_drv_blit_rec *rec = nvmtl_blit_cb_rec(_cb);
+        if (rec) {
+            nvmtl_blit_tex2d_info si, di; uint32_t svk = 0u, dvk = 0u;
+            NVMTLBuffer *sbb = nvmtl_blit_describe_tex2d(s, &si, &svk);
+            NVMTLBuffer *dbb = nvmtl_blit_describe_tex2d(d, &di, &dvk);
+            nvmtl_blit_2d_span span;
+            const nvmtl_blit_fallback_reason r = nvmtl_blit_plan_tex2d_to_tex2d(
+                &si, (uint32_t)ss, (uint32_t)sl, (uint32_t)so.x, (uint32_t)so.y, (uint32_t)so.z,
+                (uint32_t)size.width, (uint32_t)size.height, (uint32_t)(size.depth ? size.depth : 1),
+                &di, (uint32_t)ds, (uint32_t)dl, (uint32_t)dof.x, (uint32_t)dof.y, (uint32_t)dof.z,
+                (svk == dvk && s->_fmt == d->_fmt) ? 1 : 0, &span);
+            if (r != NVMTL_BLIT_FB_NONE || !sbb || !dbb) {
+                nvmtl_blit_cb_mark_ineligible(_cb, r != NVMTL_BLIT_FB_NONE ? r : NVMTL_BLIT_FB_TILED);
+            } else {
+                (void)nvmtl_vk_native_blit_rec_add_span2d(
+                    rec, NVMTL_DRV_BLIT_TEX_TO_TEX,
+                    sbb->_nativeBuf, (uint64_t)sbb->_b.size, nvmtl_vk_buffer_address(&sbb->_b),
+                    dbb->_nativeBuf, (uint64_t)dbb->_b.size, nvmtl_vk_buffer_address(&dbb->_b), &span);
+                if (!rec->candidate) nvmtl_blit_cb_mark_ineligible(_cb, rec->why);
+            }
+        }
+    }
 }
-- (void)sampleCountersInBuffer:(id)sb atSampleIndex:(NSUInteger)i withBarrier:(BOOL)b { nvmtl_sample_counter(_cb, sb, i, self, b); }
+- (void)sampleCountersInBuffer:(id)sb atSampleIndex:(NSUInteger)i withBarrier:(BOOL)b {
+    nvmtl_blit_cb_mark_ineligible(_cb, NVMTL_BLIT_FB_INELIGIBLE_OP);
+    nvmtl_sample_counter(_cb, sb, i, self, b);
+}
 - (void)resolveCounters:(id)sb inRange:(NSRange)r destinationBuffer:(id<MTLBuffer>)dst destinationOffset:(NSUInteger)off {
+    nvmtl_blit_cb_mark_ineligible(_cb, NVMTL_BLIT_FB_INELIGIBLE_OP);
     NVMTLBuffer *b = (NVMTLBuffer *)dst;
     if (!b || !r.length) { nvlog("resolveCounters: no destination buffer or empty range"); nvmtl_counter_recording_failed(_cb); return; }
     if (!_cb->_resources) _cb->_resources = [NVMTLResSet new];
@@ -5228,6 +5344,7 @@ static NSUInteger nvmtl_texture_slice_count(NVMTLTexture *t) {
         nvmtl_counter_recording_failed(_cb);
 }
 - (void)generateMipmapsForTexture:(id<MTLTexture>)tex {
+    nvmtl_blit_cb_mark_ineligible(_cb, NVMTL_BLIT_FB_INELIGIBLE_OP);
     NVMTLTexture *t = (NVMTLTexture *)tex;
     if (!t) { nvlog("generateMipmapsForTexture: nil"); return; }
     if (!_cb->_resources) _cb->_resources = [NVMTLResSet new];
@@ -5308,11 +5425,35 @@ static NSUInteger nvmtl_texture_slice_count(NVMTLTexture *t) {
         if (dl + t->_baseLevel > 0) r->_mipsWritten = YES;
         else if (!rc && !vol && !t->_parent && !r->_mipsWritten && t.mipmapLevelCount > 1 && !dof.x && !dof.y && size.width == [t nvi]->w && size.height == [t nvi]->h && [t nvi]->bw <= 1
                  && nvmtl_vk_cmd_image_gen_mipmaps(&_cb->_c, [t nvi])) nvlog("blit copyFromBuffer:toTexture: mip generation FAILED"); } }
+    if (nvmtl_vk_native_blit_optin_process()) {
+        nvmtl_drv_blit_rec *rec = nvmtl_blit_cb_rec(_cb);
+        if (rec) {
+            nvmtl_blit_tex2d_info ti;
+            NVMTLBuffer *tbb = nvmtl_blit_describe_tex2d(t, &ti, NULL);
+            void *bnb = (!b->_shadow.map && !b->_hostPtr) ? b->_nativeBuf : NULL;
+            const uint64_t bva = bnb ? nvmtl_vk_native_buf_va(bnb) : 0u;
+            nvmtl_blit_2d_span span;
+            const nvmtl_blit_fallback_reason r = nvmtl_blit_plan_buf_to_tex2d(
+                bva, (uint64_t)b->_b.size, (uint64_t)so, (uint64_t)row, (uint64_t)img,
+                &ti, (uint32_t)ds, (uint32_t)dl, (uint32_t)dof.x, (uint32_t)dof.y, (uint32_t)dof.z,
+                (uint32_t)size.width, (uint32_t)size.height, (uint32_t)(size.depth ? size.depth : 1), &span);
+            if (r != NVMTL_BLIT_FB_NONE || !tbb || !bnb) {
+                nvmtl_blit_cb_mark_ineligible(_cb, r != NVMTL_BLIT_FB_NONE ? r : NVMTL_BLIT_FB_MISSING_GPUVA);
+            } else {
+                (void)nvmtl_vk_native_blit_rec_add_span2d(
+                    rec, NVMTL_DRV_BLIT_BUF_TO_TEX,
+                    bnb, (uint64_t)b->_b.size, nvmtl_vk_buffer_address(&b->_b),
+                    tbb->_nativeBuf, (uint64_t)tbb->_b.size, nvmtl_vk_buffer_address(&tbb->_b), &span);
+                if (!rec->candidate) nvmtl_blit_cb_mark_ineligible(_cb, rec->why);
+            }
+        }
+    }
 }
 - (void)copyFromBuffer:(id<MTLBuffer>)src sourceOffset:(NSUInteger)so sourceBytesPerRow:(NSUInteger)row
    sourceBytesPerImage:(NSUInteger)img sourceSize:(MTLSize)size toTexture:(id<MTLTexture>)dst
       destinationSlice:(NSUInteger)ds destinationLevel:(NSUInteger)dl destinationOrigin:(MTLOrigin)dof
                options:(MTLBlitOption)opt {
+    if (opt != MTLBlitOptionNone) nvmtl_blit_cb_mark_ineligible(_cb, NVMTL_BLIT_FB_UNSUPPORTED_FMT);
     const uint32_t asp = (opt & MTLBlitOptionDepthFromDepthStencil) ? 2u : (opt & MTLBlitOptionStencilFromDepthStencil) ? 4u : 0u;
     if (opt & ~(MTLBlitOptionDepthFromDepthStencil | MTLBlitOptionStencilFromDepthStencil))
         nvlog("blit copyFromBuffer:toTexture:options:%lu — only the depth/stencil options are implemented", (unsigned long)opt);
@@ -5344,11 +5485,35 @@ destinationBytesPerImage:(NSUInteger)img {
           rc = nvmtl_vk_cmd_copy_image_to_buffer_level_layer(&_cb->_c, [t nvi], (uint32_t)so.x, (uint32_t)so.y,
                                       (uint32_t)size.width, (uint32_t)size.height, &b->_b, dof + zi * per, (uint32_t)row, (uint32_t)sl + t->_baseLevel, (uint32_t)(vol ? so.z + zi : ss + t->_baseSlice));
       if (rc) nvlog("blit copyFromTexture:toBuffer: FAILED (level %lu slice %lu)", (unsigned long)sl, (unsigned long)ss); }
+    if (nvmtl_vk_native_blit_optin_process()) {
+        nvmtl_drv_blit_rec *rec = nvmtl_blit_cb_rec(_cb);
+        if (rec) {
+            nvmtl_blit_tex2d_info ti;
+            NVMTLBuffer *tbb = nvmtl_blit_describe_tex2d(t, &ti, NULL);
+            void *bnb = (!b->_shadow.map && !b->_hostPtr) ? b->_nativeBuf : NULL;
+            const uint64_t bva = bnb ? nvmtl_vk_native_buf_va(bnb) : 0u;
+            nvmtl_blit_2d_span span;
+            const nvmtl_blit_fallback_reason r = nvmtl_blit_plan_tex2d_to_buf(
+                &ti, (uint32_t)ss, (uint32_t)sl, (uint32_t)so.x, (uint32_t)so.y, (uint32_t)so.z,
+                (uint32_t)size.width, (uint32_t)size.height, (uint32_t)(size.depth ? size.depth : 1),
+                bva, (uint64_t)b->_b.size, (uint64_t)dof, (uint64_t)row, (uint64_t)img, &span);
+            if (r != NVMTL_BLIT_FB_NONE || !tbb || !bnb) {
+                nvmtl_blit_cb_mark_ineligible(_cb, r != NVMTL_BLIT_FB_NONE ? r : NVMTL_BLIT_FB_MISSING_GPUVA);
+            } else {
+                (void)nvmtl_vk_native_blit_rec_add_span2d(
+                    rec, NVMTL_DRV_BLIT_TEX_TO_BUF,
+                    tbb->_nativeBuf, (uint64_t)tbb->_b.size, nvmtl_vk_buffer_address(&tbb->_b),
+                    bnb, (uint64_t)b->_b.size, nvmtl_vk_buffer_address(&b->_b), &span);
+                if (!rec->candidate) nvmtl_blit_cb_mark_ineligible(_cb, rec->why);
+            }
+        }
+    }
 }
 - (void)copyFromTexture:(id<MTLTexture>)src sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl
            sourceOrigin:(MTLOrigin)so sourceSize:(MTLSize)size toBuffer:(id<MTLBuffer>)dst
       destinationOffset:(NSUInteger)dof destinationBytesPerRow:(NSUInteger)row
 destinationBytesPerImage:(NSUInteger)img options:(MTLBlitOption)opt {
+    if (opt != MTLBlitOptionNone) nvmtl_blit_cb_mark_ineligible(_cb, NVMTL_BLIT_FB_UNSUPPORTED_FMT);
     const uint32_t asp = (opt & MTLBlitOptionDepthFromDepthStencil) ? 2u : (opt & MTLBlitOptionStencilFromDepthStencil) ? 4u : 0u;
     if (opt & ~(MTLBlitOptionDepthFromDepthStencil | MTLBlitOptionStencilFromDepthStencil))
         nvlog("blit copyFromTexture:toBuffer:options:%lu — only the depth/stencil options are implemented", (unsigned long)opt);
@@ -5363,6 +5528,7 @@ destinationBytesPerImage:(NSUInteger)img options:(MTLBlitOption)opt {
 - (void)popDebugGroup {}
 - (void)insertDebugSignpost:(NSString *)s {}
 - (void)synchronizeResource:(id<MTLResource>)r {
+    nvmtl_blit_cb_mark_ineligible(_cb, NVMTL_BLIT_FB_INELIGIBLE_OP);
     if (!r) return;
     if (!_cb->_resources) _cb->_resources = [NVMTLResSet new];
     [_cb->_resources addObject:r];
@@ -5473,6 +5639,7 @@ static void nvmtl_native_done_cb(void *user, uint64_t seqno, nvmtl_pm4_status st
         _nativeIneligible = YES;
         if (_native) nvmtl_vk_native_rec_note_ineligible(_native, NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING);
     }
+    nvmtl_blit_cb_mark_ineligible(self, NVMTL_BLIT_FB_INELIGIBLE_OP);
     nvmtl_g79_flush(self);
     NVMTLParallelRenderCommandEncoder *p = [NVMTLParallelRenderCommandEncoder new];
     _nEnc++;
@@ -5489,6 +5656,7 @@ static void nvmtl_native_done_cb(void *user, uint64_t seqno, nvmtl_pm4_status st
         _nativeIneligible = YES;
         if (_native) nvmtl_vk_native_rec_note_ineligible(_native, NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING);
     }
+    nvmtl_blit_cb_mark_ineligible(self, NVMTL_BLIT_FB_INELIGIBLE_OP);
     nvmtl_g79_flush(self);
     NVMTLRenderCommandEncoder *e = [NVMTLRenderCommandEncoder new];
     _nEnc++;
@@ -5632,6 +5800,7 @@ static BOOL nvmtl_cb_writes_surfaces(NVMTLCommandBuffer *cb) {
     if (!each) (void)nvmtl_surface_commit_wait(self);
 }
 - (id<MTLComputeCommandEncoder>)computeCommandEncoder {
+    nvmtl_blit_cb_mark_ineligible(self, NVMTL_BLIT_FB_INELIGIBLE_OP);
     NVMTLComputeCommandEncoder *e = [NVMTLComputeCommandEncoder new]; e->_cb = self; _nEnc++; return e;
 }
 - (id<MTLComputeCommandEncoder>)computeCommandEncoderWithDispatchType:(MTLDispatchType)t {
@@ -5647,6 +5816,7 @@ static BOOL nvmtl_cb_writes_surfaces(NVMTLCommandBuffer *cb) {
         _nativeIneligible = YES;
         if (_native) nvmtl_vk_native_rec_note_ineligible(_native, NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING);
     }
+    if (nvmtl_vk_native_blit_optin_process()) _nativeBlitUsed = YES;
     nvmtl_g79_flush(self);
     NVMTLBlitCommandEncoder *e = [NVMTLBlitCommandEncoder new]; e->_cb = self; _nEnc++; return e;
 }
@@ -5655,6 +5825,7 @@ static BOOL nvmtl_cb_writes_surfaces(NVMTLCommandBuffer *cb) {
         _nativeIneligible = YES;
         if (_native) nvmtl_vk_native_rec_note_ineligible(_native, NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING);
     }
+    nvmtl_blit_cb_mark_ineligible(self, NVMTL_BLIT_FB_INELIGIBLE_OP);
     nvmtl_g79_flush(self);
     NVMTLAccelerationStructureCommandEncoder *e = [NVMTLAccelerationStructureCommandEncoder new]; e->_cb = self; _nEnc++; return e;
 }
@@ -5694,6 +5865,7 @@ static BOOL nvmtl_cb_writes_surfaces(NVMTLCommandBuffer *cb) {
 - (void)dealloc {
     nvmtl_res2_cb_done(self);
     if (_native) { nvmtl_vk_native_rec_free(_native); _native = NULL; }
+    if (_nativeBlit) { nvmtl_vk_native_blit_rec_free(_nativeBlit); _nativeBlit = NULL; }
     if (!_committed && _c.cb) nvmtl_vk_cmd_abandon(&_c);
     [self nvmtlReleaseCapacity];
     @synchronized ([NVMTLCommandBuffer class]) {
@@ -6339,26 +6511,64 @@ static void nvmtl_buffer_sync_out(NVMTLBuffer *b)
     [self nvmtlFinishCallbacks];
 }
 - (BOOL)nvmtlTryNativeCommit {
-    if (!nvmtl_vk_native_optin_process() || (!_native && !_nativeIneligible)) return NO;
+    const BOOL compute_on = nvmtl_vk_native_optin_process() != 0;
+    const BOOL blit_on = nvmtl_vk_native_blit_optin_process() != 0;
+    if (!compute_on && !blit_on) return NO;
+
     nvmtl_drv_native_rec *rec = _native;
     _native = NULL;
-    if (!rec) return NO;   /* ineligible before any record existed: the encoder already counted the reason */
-    if (_nativeIneligible && rec->candidate)
-        nvmtl_vk_native_rec_note_ineligible(rec, NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING);
-    if (!rec->candidate || rec->n_disp == 0) {
-        /* Counts the exact reason the record latched; submits nothing. */
-        (void)nvmtl_vk_native_commit(rec, NULL, NULL);
+    nvmtl_drv_blit_rec *brec = _nativeBlit;
+    _nativeBlit = NULL;
+
+    BOOL submitted_native = NO;
+    /* P3B: try standalone native blit CB when NVMTL_BLIT_BACKEND=native and a blit encoder ran with no
+     * compute/render/accel/ineligible op on this command buffer. */
+    if (blit_on && _nativeBlitUsed) {
+        if (brec && _nativeBlitIneligible && brec->candidate)
+            nvmtl_vk_native_blit_rec_note_ineligible(brec, _nativeBlitWhy);
+        if (brec && brec->candidate && brec->n_ops > 0u) {
+            void *user = (__bridge_retained void *)self;
+            const int rc = nvmtl_vk_native_blit_commit(brec, nvmtl_native_done_cb, user);
+            if (rc == 0) {
+                submitted_native = YES;
+            } else {
+                id tmp = (__bridge_transfer id)user;
+                (void)tmp;
+            }
+        } else if (brec) {
+            (void)nvmtl_vk_native_blit_commit(brec, NULL, NULL);
+        } else {
+            nvmtl_vk_native_blit_count_fallback(_nativeBlitWhy);
+        }
+    }
+    if (brec) nvmtl_vk_native_blit_rec_free(brec);
+
+    if (submitted_native) {
+        if (rec) nvmtl_vk_native_rec_free(rec);
+    } else if (compute_on && (rec || _nativeIneligible)) {
+        if (!rec) return NO;   /* ineligible before any record existed: the encoder already counted the reason */
+        if (_nativeIneligible && rec->candidate)
+            nvmtl_vk_native_rec_note_ineligible(rec, NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING);
+        if (!rec->candidate || rec->n_disp == 0) {
+            /* Counts the exact reason the record latched; submits nothing. */
+            (void)nvmtl_vk_native_commit(rec, NULL, NULL);
+            nvmtl_vk_native_rec_free(rec);
+            return NO;
+        }
+        void *user = (__bridge_retained void *)self;
+        const int rc = nvmtl_vk_native_commit(rec, nvmtl_native_done_cb, user);
         nvmtl_vk_native_rec_free(rec);
+        if (rc != 0) {
+            id tmp = (__bridge_transfer id)user;
+            (void)tmp;
+            return NO;
+        }
+        submitted_native = YES;
+    } else {
+        if (rec) nvmtl_vk_native_rec_free(rec);
         return NO;
     }
-    void *user = (__bridge_retained void *)self;
-    const int rc = nvmtl_vk_native_commit(rec, nvmtl_native_done_cb, user);
-    nvmtl_vk_native_rec_free(rec);
-    if (rc != 0) {
-        id tmp = (__bridge_transfer id)user;
-        (void)tmp;
-        return NO;
-    }
+    if (!submitted_native) return NO;
     /* Native submission is in flight. Throw away the RADV fallback recording; the existing path is untouched. */
     for (id p in _parts) {
         if (![p isKindOfClass:[NVMTLSubmissionPart class]]) continue;

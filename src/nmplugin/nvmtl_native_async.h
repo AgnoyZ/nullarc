@@ -283,6 +283,21 @@ int nvmtl_native_async_register_shader(nvmtl_native_async *rt, const uint32_t *i
 nvmtl_pm4_status nvmtl_native_async_submit(nvmtl_native_async *rt, const nvmtl_native_async_submit_desc *desc,
                                            uint64_t *out_seqno);
 
+/* P3B: raw pre-encoded, pre-validated GFX11 MEC IB submission on the shared IP_COMPUTE async ring.
+ * Used by NVMTL_BLIT_BACKEND=native so blit command buffers execute in strict FIFO order on the exact same
+ * VMID B context and retirement thread as native compute command buffers. `ib_dwords` must already include the
+ * proven 2-dword 0xFFFF1000 tail and pass nvmtl_pm4_gfx11_blit_validate_ib() before calling. `poison_va`/`poison_size`
+ * are registered into the runtime poison table and scanned across the whole IB before enqueueing. On any refusal
+ * nothing is submitted and no slot is consumed. */
+nvmtl_pm4_status nvmtl_native_async_submit_raw_ib(nvmtl_native_async *rt,
+                                                  const uint32_t *ib, size_t ib_dwords,
+                                                  const uint64_t *poison_va, const uint64_t *poison_size,
+                                                  uint32_t n_poison,
+                                                  nvmtl_native_event *wait_event, uint64_t wait_value,
+                                                  nvmtl_native_event *signal_event, uint64_t signal_value,
+                                                  nvmtl_native_async_complete_fn on_complete, void *user,
+                                                  uint64_t *out_seqno);
+
 /* Non-blocking: submit any deferred slots whose wait is satisfied and retire whatever has completed with a
  * zero-timeout WAITSEQ query. Writes the number retired this call to *out_completed (optional). Returns the
  * number retired, or -1 on a bad argument. */

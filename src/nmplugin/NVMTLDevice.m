@@ -28,6 +28,7 @@
 #include "nvmtl_compute_backend.h"   /* Stage 0 compute routing: default radv, zero behaviour change (docs/NATIVE-COMPUTE-BACKEND.md) */
 #include "nvmtl_pm4_compute.h"       /* Stage 2: the gfx1103 compute PM4 encoder and the batch engine (offline) */
 #include "nvmtl_pm4_gfx11_tex.h"     /* Stage 2 P2: GFX11 T#/S# descriptors and RADV 2-pass Set-0 mixed table layout */
+#include "nvmtl_pm4_gfx11_blit.h"    /* Stage 2 P3/P3B: GFX11 MEC CP-DMA blit PM4 engine, gate & 2D span planner */
 #include "nvmtl_radv_binary.h"       /* Stage 2: the in-process radv_shader_binary_legacy decoder (offline) */
 #include "nvmtl_native_compute.h"    /* Stage 2: per-command-buffer native eligibility and the batched submit */
 #include "nvmtl_native_abi.h"        /* Stage 2B: the compute argument-ABI classifier (push-constant BDA vs metal2vulkan) */
@@ -725,7 +726,7 @@ static __thread int gNoNativeBuf;   /* P0 zero-copy: set for Private/heap/bytesN
      * and its address remains the poison registered at native commit. Default (radv/unset) never reaches here
      * with optin=1, so no BO is created and no behaviour changes. */
     if (!gNoNativeBuf && b->_storage == MTLStorageModeShared && !b->_hostPtr && !b->_shadow.map
-        && !b->_heap && !b->_subHeap && b->_b.map && !b->_b.imported && nvmtl_vk_native_optin_process())
+        && !b->_heap && !b->_subHeap && b->_b.map && !b->_b.imported && nvmtl_vk_native_any_optin_process())
         b->_nativeBuf = nvmtl_vk_native_buf_create(NULL, b->_b.map, len);
     nvlog("newBufferWithLength:%lu storage %d -> %p%s%s", (unsigned long)len, (int)b->_storage, (__bridge void *)b,
           b->_b.map ? "" : " VRAM", b->_nativeBuf ? " native-backed (VMID B zero-copy)" : ""); return b; }
