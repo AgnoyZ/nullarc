@@ -1,9 +1,10 @@
 # VCN 4.0.2 Dynamic GPUVM BO Design (Option C)
 
-Status: **Stage 1 implemented and offline-verified; Stage 2/3 not started**. Nothing here was
-installed, loaded, or submitted to the GPU. Branch: `AgnoyZ/vcn-gpuvm-design` at `origin/main`
-`27e1a144f8f791bd7fdd434cc276e4eb8d005d2d`. `kKextBuild` stays **36**
-(`src/phxbringup/v2/PhxV2Tables.h:26`). Stage 1 implementation status and test results are in §8.
+Status: **Stage 1 and Stage 2 implemented and offline-verified; Stage 3 not started**. Nothing here
+was installed, loaded, or submitted to the GPU. Stage 1 landed on `origin/main` via PR #67
+(`43ec885`); Stage 2 is on branch `AgnoyZ/vcn-gpuvm-stage2` at `origin/main`
+`85f11bf2125c28c4f706c518fa3b5c454bc32f14`. `kKextBuild` stays **36**
+(`src/phxbringup/v2/PhxV2Tables.h:26`). Stage 1 evidence is in §8; Stage 2 evidence is in §9.
 
 ---
 
@@ -874,5 +875,65 @@ BO quota boundaries (512 MiB, 1 GiB/context, 2 GiB/connection); map/invalidate f
 DMA-live quarantine on in-flight/faulted release and Device destroy; and shell source contracts
 for ENG0-only invalidation and selector wiring.
 
-Not yet done (next stages, as planned): Stage 2 user-space transport/planner migration and host
-tests; Stage 3 controlled live 780M verification (explicit owner approval required).
+Not yet done at Stage 1 close: Stage 2 user-space transport/planner migration and host tests
+(implemented in Stage 2, §9); Stage 3 controlled live 780M verification (explicit owner approval
+required).
+
+---
+
+## 9. Stage 2 Implementation Status & Offline Verification (2026-12-18)
+
+Implemented on branch `AgnoyZ/vcn-gpuvm-stage2` (based on `origin/main` `85f11bf`; zero live system
+edits, no installed kext/dylib, no GPU submission; `kKextBuild` untouched):
+
+- **Pure dynamic planner** — new `src/vcn/phx_vcn_gpuvm_budget.h`: reuses the coherent codec/surface
+  arithmetic and adds `gpuVmStreamBytes`, `gpuVmStreamFitsPool`, `gpuVmDpbSlotsForStream` (exact SPS
+  reference count, no slot inflation), `gpuVmEffectivePool`, `gpuVmStreamsForConnection` against the
+  kernel quotas (512 MiB/BO, 1 GiB/context, 2 GiB/connection) and the live
+  `phx-vcn-gpuvm-pool-bytes` budget. `coherentDpbSlotsForStream` is unchanged.
+- **Transport** — `src/vcn/phx_vcn_userclient_transport.{h,cpp}`:
+  - `UserClientOps::queryGpuVmPoolBytes()` (IORegistry `phx-vcn-gpuvm-pool-bytes`);
+    `gpuVmModeEnvAllowed()` (`NVMTL_VCN_GPUVM=0` or `PHXVCNVT_NO_GPUVMB=1` opts out);
+    `probeUserClientGpuVmBo[With]()` (HELLO + QUERYINFO `PHXN_*_VCN_GPUVMB`, no context).
+  - `open()` sends the additive second HELLO requesting `PHXN_HELLO_F_VCN_GPUVMB`, requires
+    `PHXN_INFO_VCN_GPUVMB`, and prefers dynamic mode for decode contexts (or an explicit
+    `PHXN_VCN_F_GPUVM_BO` request). Fallbacks: dynamic -> coherent on flag-unknown only;
+    coherent -> legacy GPUVM for decode only as before; explicit legacy GPUVM is honoured unchanged;
+    `NoResources`/runtime failures fail closed with no retry in another mode. Encoder
+    (`F_ENCODE`) contexts always stay coherent. The transport verifies
+    `PHXN_VCN_CTX_F_GPUVM_BO`, zero arena and vmid 0.
+  - `allocate()` dynamic branch creates each buffer with selector 130 (`PHXN_VCN_BO_F_READ|WRITE`,
+    `EXEC` for the IB), keeps a zeroed CPU shadow and the kernel VA. `flushCpuWrites`/`readback`
+    use selector 131 through the existing reusable Sys staging BO (4 MiB growing to <= 32 MiB,
+    4-byte head rounding, chunking); failures fault and quarantine with no selector-126 fallback.
+    `release`/`close` free via selector 130 (deferred while faulted/quarantined).
+- **VT backend/plugin** — `src/vcn/phx_vcn_vt_backend.h/.mm`: `RealTransportOpener` gains
+  `gpuVmBoAvailable()`/`gpuVmPoolBytes()`; `configureReal` plans dynamic (exact `dpb_slots`, dynamic
+  flags) when available and otherwise keeps the Stage 10A coherent path byte-for-byte.
+  `src/nmplugin/phxvcnvt_decoder.mm` production opener implements both; `decoderStartSession`
+  preflights with `gpuVmDpbSlotsForStream` in dynamic mode so 4K HEVC Main10 refs=3..8 and 4K
+  VP9/AV1 reach the decoder instead of being refused at 128 MiB. The encoder is unchanged.
+- **Tests** — new `tests/test_phx_vcn_gpuvm.cpp` (planner arithmetic/boundaries);
+  `tests/phx_vcn_fake_kernel.h` models dynamic capability, selector 130/131, quotas and failure
+  modes; `tests/test_phx_vcn_userclient_transport.cpp` adds dynamic lifecycle, 4K Main10 P010
+  surface round-trip, fallbacks/env opt-out/fail-closed, and I/O failure tests;
+  `tests/test_phx_vcn_vt_real_pipeline.mm` adds a real-VT dynamic HEVC Main10 pipeline and dynamic
+  vs coherent 4K Main10/AV1 preflight tests. `VCN_TESTS` and the VT/dylib dependency lists include
+  the new files.
+
+**Offline verification (all `nice -n 15`, `-j2`; no live system touched):**
+
+- `make -j2 test-vcn`: **OK** (all VCN host suites, including `test_phx_vcn_gpuvm`,
+  `test_phx_vcn_userclient_transport`, `test_phx_vcn_coherent_arena`, `test_phx_vcn_abi`).
+- `env -u NVMTL_VCN_VT -u NVMTL_VCNVT -u NMXVT -u PHXVCNVT_REAL make -j2 test-vt`: **OK**
+  (backend, registration, session, real pipeline including the new dynamic tests, encoder session).
+- `make -j2 test-core`: **OK — 39 tests, ASan + UBSan** (kernel core unchanged by Stage 2).
+- `make -j2 build/libphxvcnvt.dylib build/libphxvcnvt-san.dylib`: built cleanly offline with
+  `-Wall -Wextra -Werror` (not installed or signed into any live path).
+
+Key evidence: 4K HEVC Main10 P010 dynamic acceptance refs=2..8 (101,685,248 .. 255,223,808 B) with
+coherent 128 MiB still refusing refs>=3; 4K VP9/AV1 8/10-bit refs=8 accepted dynamically and refused
+coherently; dynamic BO lifecycle (create/EXEC IB/selector-131 upload+readback/free) and fallback
+paths all pass under ASan/UBSan.
+
+Not yet done: Stage 3 controlled live 780M verification (explicit owner approval required).

@@ -12,8 +12,12 @@
 //  to the inner IOAccelPhxNativeClient; PhxBringup ('N48N') is the fallback for unsandboxed CLIs.
 //
 //  Address-space modes:
-//    - PHXN_VCN_F_GPUVM (default): every buffer is a BOCREATE/GEMVA/mapMemory BO in the client's
-//      own GPUVM Space; the IB is fetched under the context's vmid.
+//    - PHXN_VCN_F_GPUVM_BO (Stage 2 dynamic): when the kernel advertises
+//      PHXN_INFO_VCN_GPUVMB / grants PHXN_HELLO_F_VCN_GPUVMB and the user-space opt-out
+//      NVMTL_VCN_GPUVM=0 is not set, every buffer is an independent kernel VCN GPUVM BO
+//      (selector 130, mapped in the shared 4-level VCN page table at a kernel VA). CPU shadows
+//      transfer through selector 131 with the same reusable Sys staging BO and one call per
+//      32 MiB chunk. Encoder contexts (F_ENCODE) stay on the coherent path.
 //    - PHXN_VCN_F_COHERENT_MC (Stage 6E): VCN_CTX CREATE returns a kernel-owned VRAM arena
 //      (arena_va = MC base, arena_bytes = length, vmid 0). The transport sub-allocates every buffer
 //      inside it, keeps a CPU staging shadow, uploads/reads it through selector 126
@@ -21,17 +25,22 @@
 //      through selector 127 (PHXN_SEL_VCN_BULK_IO, Stage 9A) with ONE reusable Sys BO staging buffer
 //      and ONE cache drain per call, and submits ib_va = arena_va + ib_offset. A kernel that predates
 //      127 answers BadArgument/Unsupported, which falls back to the 126 loop for the rest of the
-//      connection. No GEMVA, no root, and every in-IB pointer is a coherent MC address. Only a kernel
-//      that predates the additive flag (BadArgument/Unsupported, no handle) falls back to the GPUVM
-//      path; a resource refusal such as NoResources fails closed, because the GPUVM IB path is the
-//      known-unfetchable one on this bring-up.
+//      connection.
+//    - PHXN_VCN_F_GPUVM (legacy): every buffer is a BOCREATE/GEMVA/mapMemory BO in the client's
+//      own GPUVM Space. Kept for compatibility; a pre-dynamic flag kernel falls back here from
+//      coherent exactly as before.
 //
 //  Security invariants:
 //    - never calls a DBG_* selector or PHXN_SEL_VCN_STAGE_FW (125);
 //    - only BOCREATE (3), BOFREE (4), GEMVA (5), HELLO (0), QUERYINFO (1), the VCN selectors
-//      120..124 and, in coherent mode only, ARENA_IO (126) and BULK_IO (127) are used;
+//      120..124, in coherent mode only ARENA_IO (126) and BULK_IO (127), and in dynamic GPUVM
+//      mode only BO (130) and BO_IO (131) are used;
 //    - the ring, writeback word, firmware page and doorbell stay kernel-private (not mapped here);
 //    - a fault quarantines every live buffer instead of freeing it while the GPU may still DMA.
+//
+//  A kernel that predates an additive flag (BadArgument/Unsupported, no handle) falls back as
+//  follows: GPUVM_BO -> COHERENT_MC -> legacy GPUVM; COHERENT_MC -> legacy GPUVM (decode only);
+//  NoResources and every runtime failure fail closed without retrying another mode.
 //
 #pragma once
 
@@ -54,7 +63,7 @@ struct UserClientConfig {
     uint32_t dpbSlots = 16;
     uint32_t ringDwords = 0;   // 0 = kernel default
     uint32_t waitTimeoutMs = 2000;
-    uint32_t flags = 1u;       // PHXN_VCN_F_GPUVM or PHXN_VCN_F_COHERENT_MC
+    uint32_t flags = 1u;       // PHXN_VCN_F_GPUVM, F_COHERENT_MC or F_GPUVM_BO (+ F_ENCODE)
 };
 
 // The injectable IOKit seam. Every method returns an IOReturn-style int (0 = success).
@@ -83,6 +92,9 @@ public:
     // unreadable, or when the seam does not implement the query (the fake kernel in tests); the
     // caller then plans against PHXN_VCN_MAX_MC_ARENA. Never opens or disturbs the connection.
     virtual uint64_t queryCoherentPoolBytes() { return 0; }
+    // The live dynamic VCN GPUVM pool budget ("phx-vcn-gpuvm-pool-bytes", uint64 bytes), or 0
+    // when absent/unreadable (the planner then plans against the dynamic quotas).
+    virtual uint64_t queryGpuVmPoolBytes() { return 0; }
 };
 
 // Production IOKit implementation. Returns null off Apple platforms.
@@ -94,6 +106,17 @@ std::unique_ptr<UserClientOps> makeIOKitUserClientOps();
 uint64_t queryCoherentPoolBytes();
 // The same query over a caller-supplied ops seam (tests).
 uint64_t queryCoherentPoolBytesWith(UserClientOps &ops);
+// Best-effort read of "phx-vcn-gpuvm-pool-bytes" (0 when absent/unreadable).
+uint64_t queryGpuVmPoolBytes();
+uint64_t queryGpuVmPoolBytesWith(UserClientOps &ops);
+// User-space opt-out: NVMTL_VCN_GPUVM=0 or PHXVCNVT_NO_GPUVMB=1. Dynamic mode is also always
+// subject to the kernel probes (HELLO/INFO PHXN_*_VCN_GPUVMB) and debug.phx_vcn_gpuvm.
+bool gpuVmModeEnvAllowed();
+// Lightweight capability probe: opens the service, sends HELLO requesting VCN + VCN_GPUVMB and
+// QUERYINFO requiring PHXN_INFO_VCN_GPUVMB, reads the pool property when provided, then closes.
+// Never creates a context. False on any older/gated kernel or probe failure.
+bool probeUserClientGpuVmBo();
+bool probeUserClientGpuVmBoWith(UserClientOps &ops, uint64_t *poolBytesOut = nullptr);
 
 // One decode session's transport. Construct with the ops seam, then open() with the stream
 // geometry. Not thread-safe; the decoder drives it from one thread.
@@ -115,13 +138,18 @@ public:
     uint32_t vmid() const { return vmid_; }
     uint32_t contextHandle() const { return contextHandle_; }
     const UserClientConfig &config() const { return config_; }
-    // True after a successful coherent all-MC create; false for the GPUVM fallback.
+    // True after a successful coherent all-MC create; false for the GPUVM fallback/dynamic mode.
     bool coherentMc() const { return coherentMc_; }
+    // True after a successful dynamic per-BO VCN GPUVM create (PHXN_VCN_F_GPUVM_BO, Stage 2).
+    bool dynamicGpuVm() const { return dynamicBo_; }
+    bool gpuVmBo() const { return dynamicBo_; }
     uint64_t arenaVa() const { return arenaVa_; }
     uint64_t arenaBytes() const { return arenaBytes_; }
-    // True while selector 127 is usable (a coherent context, a staging BO that could be created and
-    // a kernel that did not refuse 127). Diagnostic/tests only.
-    bool bulkIoEnabled() const { return coherentMc_ && !bulkDisabled_ && staging_.handle != 0; }
+    // True while bulk staging I/O is usable (coherent selector 127 or dynamic selector 131 with a
+    // staging Sys BO that could be created). Diagnostic/tests only.
+    bool bulkIoEnabled() const {
+        return (coherentMc_ || dynamicBo_) && !bulkDisabled_ && staging_.handle != 0;
+    }
     uint32_t stagingHandle() const { return staging_.handle; }
     uint64_t stagingBytes() const { return staging_.size; }
 
@@ -148,6 +176,9 @@ private:
         bool quarantined = false;
         // Coherent all-MC only: byte offset inside [arenaVa_, arenaVa_ + arenaBytes_).
         uint64_t arenaOffset = 0;
+        // Dynamic GPUVM only: the connection-local VCN BO handle (selector 130/131).
+        uint32_t vcnBoHandle = 0;
+        bool dynamic = false;
     };
 
     // The coherent all-MC bulk path's one kernel Sys BO. It is outside the arena, never referenced by
@@ -159,7 +190,12 @@ private:
     };
 
     LiveBuffer *find(uint32_t handle);
+    Buffer allocateInternal(uint64_t size, uint32_t alignment, bool executable);
     bool ensureIbBuffer(uint32_t bytes);
+    // Dynamic GPUVM selector 130/131 helpers.
+    int gpuVmIo(LiveBuffer &b, uint64_t off, uint64_t len, bool toVm);
+    int gpuVmIoChunk(uint32_t boHandle, uint64_t boOffset, uint8_t *data, uint32_t bytes, bool toVm);
+    int gpuVmFree(uint32_t boHandle);
     void quarantineAll();
     void releaseContext();
     void freeLive(LiveBuffer &b);
@@ -195,7 +231,9 @@ private:
     uint64_t arenaBytes_ = 0;
     // Coherent all-MC mode: arena byte cursor and synthetic handle space (no kernel BOs exist).
     bool coherentMc_ = false;
-    bool bulkDisabled_ = false;   // selector 126 only: 127 absent, or the staging BO could not be made
+    // Dynamic per-BO VCN GPUVM mode (Stage 2): handles/VA come from selector 130.
+    bool dynamicBo_ = false;
+    bool bulkDisabled_ = false;   // coherent selector 126 only: 127 absent, or staging BO unavailable
     StagingBo staging_{};
     uint64_t arenaCursor_ = 0;
     uint32_t nextSyntheticHandle_ = 0x40000000u;
