@@ -25,6 +25,12 @@ bool vaCanonical(uint64_t va) {
 
 bool isPow2(uint32_t v) { return v != 0 && (v & (v - 1u)) == 0; }
 
+bool roundUpPage(uint64_t v, uint64_t *out) {
+    if (v == 0 || v > UINT64_MAX - 4095ull) return false;
+    *out = (v + 4095ull) & ~4095ull;
+    return *out != 0;
+}
+
 } // namespace
 
 uint64_t Device::ctxArenaBytes(const phxn_vcn_ctx_in &in, uint32_t ringDwords) {
@@ -57,11 +63,17 @@ Status Device::validateCtxIn(const phxn_vcn_ctx_in &in, bool privileged, bool de
     if (in.ring_dwords != 0 && (in.ring_dwords < PHXN_VCN_MIN_RING_DW || in.ring_dwords > PHXN_VCN_MAX_RING_DW ||
                                 !isPow2(in.ring_dwords)))
         return Status::BadArgument;
-    const uint32_t allowed = PHXN_VCN_F_GPUVM | PHXN_VCN_F_MC | PHXN_VCN_F_COHERENT_MC | PHXN_VCN_F_ENCODE;
+    const uint32_t allowed = PHXN_VCN_F_GPUVM | PHXN_VCN_F_MC | PHXN_VCN_F_COHERENT_MC | PHXN_VCN_F_ENCODE |
+                             PHXN_VCN_F_GPUVM_BO;
     if (in.flags & ~allowed) return Status::BadArgument;
     // The two linear modes are different contracts: F_MC is the debug-only root path, F_COHERENT_MC is the
     // client-visible arena path. A request that names both is ambiguous, so refuse it.
     if ((in.flags & PHXN_VCN_F_MC) && (in.flags & PHXN_VCN_F_COHERENT_MC)) return Status::BadArgument;
+    // Dynamic VCN GPUVM BO mode is its own address-space contract and cannot be combined with any other mode.
+    if (in.flags & PHXN_VCN_F_GPUVM_BO) {
+        if (in.flags & (PHXN_VCN_F_GPUVM | PHXN_VCN_F_MC | PHXN_VCN_F_COHERENT_MC)) return Status::BadArgument;
+        return Status::Ok;   // client-visible like coherent (not debug-gated)
+    }
     if (!privileged) {
         // An unprivileged caller uses either the isolated GPUVM mode or the coherent all-MC arena. The debug-only
         // linear-MC mode (F_MC) is never offered to it.
@@ -103,12 +115,17 @@ Status Device::init(phx_os_ctx *os, Backend *backend) {
     ringWptr_ = 0;
     nextSeq_ = 1;
     for (uint32_t i = 0; i < kMaxCtx; i++) ctx_[i] = Ctx{};
+    for (uint32_t i = 0; i < kMaxBos; i++) bos_[i] = Bo{};
+    nextBoId_ = 1;
     for (uint32_t i = 0; i < kClientVmidLast - kClientVmidFirst + 1; i++) mmhubRoot_[i] = 0;
     return Status::Ok;
 }
 
 void Device::destroy() {
     bool wasPowered = false;
+    // DMA-live teardown: every remaining BO is quarantined, never freed/unmapped, because the GPU may still be
+    // reading it. This runs with no Device lock held around the backend call.
+    abandonAllBos();
     if (lock_) {
         phx_os_mutex_lock(lock_);
         for (uint32_t i = 0; i < kMaxCtx; i++) {
@@ -117,6 +134,8 @@ void Device::destroy() {
         }
         for (uint32_t i = 0; i < kClientVmidLast - kClientVmidFirst + 1; i++) mmhubRoot_[i] = 0;
         __atomic_store_n(&ctxActive_, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&boActive_, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&boBytes_, 0, __ATOMIC_RELEASE);
         wasPowered = __atomic_load_n(&powered_, __ATOMIC_ACQUIRE) != 0;
         __atomic_store_n(&powered_, 0, __ATOMIC_RELEASE);
         __atomic_store_n(&powerRef_, 0, __ATOMIC_RELEASE);
@@ -129,6 +148,7 @@ void Device::destroy() {
 }
 
 void Device::setGate(bool on) { __atomic_store_n(&gate_, on ? 1 : 0, __ATOMIC_RELEASE); }
+void Device::setGpuVmGate(bool on) { __atomic_store_n(&gpuVmGate_, on ? 1 : 0, __ATOMIC_RELEASE); }
 
 void Device::noteFirmwareLoaded(uint64_t fwMc, uint32_t fwBytes) {
     if (!lock_) { fwMc_ = fwMc; fwBytes_ = fwBytes; __atomic_store_n(&fwLoaded_, 1, __ATOMIC_RELEASE); return; }
@@ -413,9 +433,14 @@ Status Device::create(uint32_t connId, const phxn_vcn_ctx_in &in, const CtxInfo 
     // arena, so there is no client GPUVM page table to name. The default GPUVM mode keeps its vmid/page-table
     // contract exactly as before.
     const bool coherent = (in.flags & PHXN_VCN_F_COHERENT_MC) != 0;
+    const bool gpuVmBo = (in.flags & PHXN_VCN_F_GPUVM_BO) != 0;
+    if (gpuVmBo && !gpuVmGateOn()) {
+        if (out) out->status = static_cast<uint32_t>(Status::Unsupported);
+        return Status::Unsupported;
+    }
     // vmid 0 means "assign one": the shell no longer has a GCVM VmidLender identity for a VCN-only client, so
     // the Device hands the context a dedicated MMHUB VMID. An explicit 8..15 stays accepted for tests/root.
-    if (coherent) {
+    if (coherent || gpuVmBo) {
         if (info.vmid != 0 || info.pageTableBase != 0) {
             if (out) out->status = static_cast<uint32_t>(Status::BadArgument);
             return Status::BadArgument;
@@ -431,8 +456,9 @@ Status Device::create(uint32_t connId, const phxn_vcn_ctx_in &in, const CtxInfo 
     const uint32_t ringDwords = in.ring_dwords ? in.ring_dwords : ringDwords_;
     const uint64_t arena = ctxArenaBytes(in, ringDwords);
     // The GPUVM path only *accounts* the client's own BOs against a generous bound. The coherent-MC path really
-    // allocates the arena from the bounded VRAM pool, so it has the smaller per-context cap.
-    if (coherent ? (arena > PHXN_VCN_MAX_MC_ARENA) : (arena > PHXN_VCN_MAX_ARENA)) {
+    // allocates the arena from the bounded VRAM pool, so it has the smaller per-context cap. Dynamic VCN GPUVM
+    // allocates no slab: every buffer is a selector-130 BO governed by the BO quotas.
+    if (!gpuVmBo && (coherent ? (arena > PHXN_VCN_MAX_MC_ARENA) : (arena > PHXN_VCN_MAX_ARENA))) {
         if (out) out->status = static_cast<uint32_t>(Status::NoResources);
         return Status::NoResources;
     }
@@ -452,7 +478,8 @@ Status Device::create(uint32_t connId, const phxn_vcn_ctx_in &in, const CtxInfo 
     // A coherent context may consume the whole per-connection quota (one 128 MiB arena), so a high-reference
     // 1080p or 4K stream fits without raising the connection's bound. The device-wide bound stays the 2-arena pool.
     const uint64_t connCap = coherent ? PHXN_VCN_MAX_MC_ARENA : 2ull * PHXN_VCN_MAX_ARENA;
-    if (connArena + arena > connCap) {
+    const uint64_t chargeArena = gpuVmBo ? 0ull : arena;
+    if (!gpuVmBo && connArena + arena > connCap) {
         phx_os_mutex_unlock(lock_);
         if (out) out->status = static_cast<uint32_t>(Status::NoResources);
         return Status::NoResources;
@@ -495,6 +522,14 @@ Status Device::create(uint32_t connId, const phxn_vcn_ctx_in &in, const CtxInfo 
             return Status::NotReady;
         }
         setLastStep(5);   // create -> arenaAlloc done
+    } else if (gpuVmBo) {
+        coherentRoot = backend_->vcnVmRoot();
+        if (!coherentRoot || (coherentRoot & 4095ull)) {
+            ctx_[slot] = Ctx{};
+            phx_os_mutex_unlock(lock_);
+            if (out) out->status = static_cast<uint32_t>(Status::NotReady);
+            return Status::NotReady;
+        }
     }
     Ctx &c = ctx_[slot];
     c = Ctx{};
@@ -503,15 +538,16 @@ Status Device::create(uint32_t connId, const phxn_vcn_ctx_in &in, const CtxInfo 
     c.connId = connId;
     c.pid = info.pid;
     c.vmid = vmid;
-    c.pageTableBase = coherent ? coherentRoot : info.pageTableBase;
+    c.pageTableBase = (coherent || gpuVmBo) ? coherentRoot : info.pageTableBase;
     c.codec = in.codec;
     c.width = in.coded_width;
     c.height = in.coded_height;
     c.bitDepth = in.bit_depth;
     c.dpbSlots = in.dpb_slots;
     c.flags = in.flags;
-    c.arenaBytes = arena;
+    c.arenaBytes = chargeArena;
     c.coherentMc = coherent;
+    c.gpuVmBo = gpuVmBo;
     c.isEncode = (in.flags & PHXN_VCN_F_ENCODE) != 0;
     c.arenaId = arenaId;
     c.copyPins = 0;
@@ -558,17 +594,17 @@ Status Device::create(uint32_t connId, const phxn_vcn_ctx_in &in, const CtxInfo 
         // The ABI documents vmid 0 for a coherent-MC context (PHXN_VCN_CTX_F_MC_ARENA): userspace never uses the
         // field, and keeping it 0 keeps libphxvcnvt AB9B7365 forward/backward compatible without a rebuild. The
         // programmed MMHUB VMID (8..15) is kernel-internal.
-        out->vmid = coherent ? 0u : vmid;
+        out->vmid = (coherent || gpuVmBo) ? 0u : vmid;
         out->ring_dwords = ringDwords_;
         out->wb_dwords = fenceDwords_;
         out->ring_va = showKernel ? ringMc_ : 0;
         out->wb_va = showKernel ? fenceGpuVa_ : 0;
-        out->arena_bytes = coherent ? arenaMcBytes : 0;   // GPUVM: the client owns and accounts its own BOs
+        out->arena_bytes = coherent ? arenaMcBytes : 0;   // GPUVM/dynamic: the client owns and accounts its own BOs
         out->arena_va = coherent ? arenaMcBase : 0;
         out->doorbell_offset = 0;
         out->power_state = __atomic_load_n(&powered_, __ATOMIC_ACQUIRE) ? 1u : 0u;
         out->status = static_cast<uint32_t>(Status::Ok);
-        out->reserved = coherent ? PHXN_VCN_CTX_F_MC_ARENA : 0;
+        out->reserved = coherent ? PHXN_VCN_CTX_F_MC_ARENA : (gpuVmBo ? PHXN_VCN_CTX_F_GPUVM_BO : 0u);
     }
     phx_os_mutex_unlock(lock_);
     if (handleOut) *handleOut = handle;
@@ -655,28 +691,498 @@ Status Device::arenaBulk(uint32_t connId, uint32_t handle, uint64_t offset, void
     return r;
 }
 
+// ---- selectors 130/131: dynamic VCN GPUVM BOs ----------------------------------------------------------------
+Status Device::validateBoIn(const phxn_vcn_bo &in) {
+    if (in.abi != PHXN_VCN_ABI) return Status::Unsupported;
+    if (in.op != PHXN_VCN_BO_OP_CREATE && in.op != PHXN_VCN_BO_OP_FREE && in.op != PHXN_VCN_BO_OP_QUERY)
+        return Status::BadArgument;
+    for (uint32_t i = 0; i < 4; i++)
+        if (in.reserved[i] != 0) return Status::BadArgument;
+    if (in.handle < 1 || in.handle > PHXN_VCN_MAX_TOTAL_CTX) return Status::BadArgument;
+    if (in.op == PHXN_VCN_BO_OP_CREATE) {
+        if (in.flags & ~(PHXN_VCN_BO_F_EXEC | PHXN_VCN_BO_F_READ | PHXN_VCN_BO_F_WRITE | PHXN_VCN_BO_F_NO_HIGH_UMA))
+            return Status::BadArgument;
+        uint64_t rounded = 0;
+        if (in.size == 0 || in.size > PHXN_VCN_MAX_BO_BYTES || !roundUpPage(in.size, &rounded) ||
+            rounded > PHXN_VCN_MAX_BO_BYTES)
+            return Status::BadArgument;
+        if (in.alignment != 0 &&
+            (in.alignment < 4096ull || in.alignment > (2ull << 20) ||
+             (in.alignment & (in.alignment - 1ull)) != 0))
+            return Status::BadArgument;
+        return Status::Ok;
+    }
+    if (in.flags != 0 || in.bo_handle == 0 || in.bo_handle > PHXN_VCN_MAX_BO_PER_CONN) return Status::BadArgument;
+    return Status::Ok;
+}
+
+Device::Bo *Device::findBoLocked(uint32_t connId, uint32_t ctxHandle, uint32_t handle) {
+    if (!handle) return nullptr;
+    for (uint32_t i = 0; i < kMaxBos; i++) {
+        Bo &b = bos_[i];
+        if (b.used && !b.pending && !b.quarantined && b.connId == connId && b.ctxHandle == ctxHandle &&
+            b.handle == handle)
+            return &b;
+    }
+    return nullptr;
+}
+
+uint32_t Device::activeVmidMaskLocked() const {
+    uint32_t mask = 0;
+    for (uint32_t i = 0; i < kMaxCtx; i++) {
+        const Ctx &c = ctx_[i];
+        if (!c.used) continue;
+        if (c.vmid >= kClientVmidFirst && c.vmid <= kClientVmidLast) mask |= 1u << (c.vmid - kClientVmidFirst);
+    }
+    return mask;
+}
+
+bool Device::ibCoveredByBoLocked(const Ctx &c, uint64_t va, uint64_t bytes) const {
+    if (bytes == 0) return false;
+    for (uint32_t i = 0; i < kMaxBos; i++) {
+        const Bo &b = bos_[i];
+        if (!b.used || b.pending || b.quarantined) continue;
+        if (b.connId != c.connId || b.ctxHandle != c.handle) continue;
+        if (!(b.flags & PHXN_VCN_BO_F_EXEC)) continue;
+        if (va < b.va) continue;
+        const uint64_t rel = va - b.va;
+        if (rel > b.bytes || bytes > b.bytes - rel) continue;
+        return true;
+    }
+    return false;
+}
+
+void Device::reapCtxBos(uint32_t connId, uint32_t ctxHandle, bool forceQuarantine) {
+    if (!lock_ || !backend_) return;
+    for (;;) {
+        bool found = false;
+        bool quarantine = forceQuarantine;
+        bool skipBackend = false;
+        uint32_t id = 0, vmid = 0;
+        phx_os_mutex_lock(lock_);
+        for (uint32_t i = 0; i < kMaxBos; i++) {
+            Bo &b = bos_[i];
+            if (!b.used || b.pending || b.connId != connId || b.ctxHandle != ctxHandle) continue;
+            found = true;
+            id = b.id;
+            vmid = b.vmid;
+            const bool wasQuarantined = b.quarantined;
+            if (wasQuarantined) {
+                quarantine = true;
+                skipBackend = true;
+            } else {
+                if (__atomic_load_n(&boActive_, __ATOMIC_RELAXED)) __atomic_sub_fetch(&boActive_, 1, __ATOMIC_RELAXED);
+                if (boBytes_ >= b.bytes) __atomic_sub_fetch(&boBytes_, b.bytes, __ATOMIC_RELAXED);
+                else __atomic_store_n(&boBytes_, 0, __ATOMIC_RELEASE);
+            }
+            b = Bo{};
+            break;
+        }
+        phx_os_mutex_unlock(lock_);
+        if (!found) break;
+        if (skipBackend) continue;
+        if (!quarantine) {
+            const Status u = backend_->gpuVmUnmapPt(id);
+            if (u != Status::Ok) {
+                (void)backend_->gpuVmFreeBacking(id, true);
+                __atomic_add_fetch(&boQuarantine_, 1, __ATOMIC_RELAXED);
+                __atomic_add_fetch(&boFaults_, 1, __ATOMIC_RELAXED);
+                continue;
+            }
+            uint32_t mask = 0;
+            phx_os_mutex_lock(lock_);
+            mask = activeVmidMaskLocked();
+            if (vmid >= kClientVmidFirst && vmid <= kClientVmidLast) mask |= 1u << (vmid - kClientVmidFirst);
+            const Status inv = backend_->gpuVmInvalidate(mask);
+            phx_os_mutex_unlock(lock_);
+            if (inv != Status::Ok) {
+                (void)backend_->gpuVmFreeBacking(id, true);
+                __atomic_add_fetch(&boQuarantine_, 1, __ATOMIC_RELAXED);
+                __atomic_add_fetch(&boFaults_, 1, __ATOMIC_RELAXED);
+                continue;
+            }
+            if (backend_->gpuVmFreeBacking(id, false) != Status::Ok)
+                __atomic_add_fetch(&boFaults_, 1, __ATOMIC_RELAXED);
+        } else {
+            (void)backend_->gpuVmFreeBacking(id, true);
+            __atomic_add_fetch(&boQuarantine_, 1, __ATOMIC_RELAXED);
+        }
+    }
+}
+
+void Device::abandonAllBos() {
+    if (!lock_ || !backend_) return;
+    for (;;) {
+        uint32_t id = 0;
+        bool found = false;
+        bool already = false;
+        phx_os_mutex_lock(lock_);
+        for (uint32_t i = 0; i < kMaxBos; i++) {
+            Bo &b = bos_[i];
+            if (!b.used) continue;
+            found = true;
+            id = b.id;
+            already = b.quarantined;
+            if (!already) {
+                if (!b.pending) {
+                    if (__atomic_load_n(&boActive_, __ATOMIC_RELAXED)) __atomic_sub_fetch(&boActive_, 1, __ATOMIC_RELAXED);
+                    if (boBytes_ >= b.bytes) __atomic_sub_fetch(&boBytes_, b.bytes, __ATOMIC_RELAXED);
+                    else __atomic_store_n(&boBytes_, 0, __ATOMIC_RELEASE);
+                }
+            }
+            b = Bo{};
+            break;
+        }
+        phx_os_mutex_unlock(lock_);
+        if (!found) break;
+        if (already) continue;
+        (void)backend_->gpuVmFreeBacking(id, true);
+        __atomic_add_fetch(&boQuarantine_, 1, __ATOMIC_RELAXED);
+    }
+}
+
+Status Device::boControl(uint32_t connId, const phxn_vcn_bo &in, phxn_vcn_bo *out) {
+    if (out) {
+        *out = in;
+        out->va = 0;
+        out->bo_handle = 0;
+        out->size = 0;
+        out->status = static_cast<uint32_t>(Status::Ok);
+    }
+    const auto fail = [&](Status s) -> Status {
+        if (out) out->status = static_cast<uint32_t>(s);
+        return s;
+    };
+    if (!gateOn() || !gpuVmGateOn()) return fail(Status::Unsupported);
+    const Status v = validateBoIn(in);
+    if (v != Status::Ok) return fail(v);
+    if (!lock_ || !backend_) return fail(Status::NotReady);
+    if (faulted() || __atomic_load_n(&suspended_, __ATOMIC_ACQUIRE)) return fail(Status::NotReady);
+
+    if (in.op == PHXN_VCN_BO_OP_CREATE) {
+        uint64_t rounded = 0;
+        if (!roundUpPage(in.size, &rounded)) return fail(Status::BadArgument);
+        uint32_t token = 0, handle = 0;
+        uint32_t vmid = 0;
+        phx_os_mutex_lock(lock_);
+        Ctx *c = find(connId, in.handle);
+        if (!c) {
+            phx_os_mutex_unlock(lock_);
+            return fail(Status::NotFound);
+        }
+        if (!c->gpuVmBo) {
+            phx_os_mutex_unlock(lock_);
+            return fail(Status::BadArgument);
+        }
+        if (c->closing || c->faulted) {
+            phx_os_mutex_unlock(lock_);
+            return fail(Status::NotReady);
+        }
+        uint64_t connBytes = 0, ctxBytes = 0;
+        for (uint32_t i = 0; i < kMaxBos; i++) {
+            const Bo &b = bos_[i];
+            if (!b.used) continue;
+            if (b.connId == connId) {
+                connBytes += b.bytes;
+                if (b.ctxHandle == in.handle) ctxBytes += b.bytes;
+            }
+        }
+        if (connBytes + rounded > PHXN_VCN_BO_CONN_CAP || ctxBytes + rounded > PHXN_VCN_BO_CTX_CAP) {
+            __atomic_add_fetch(&boFaults_, 1, __ATOMIC_RELAXED);
+            phx_os_mutex_unlock(lock_);
+            return fail(Status::NoResources);
+        }
+        uint32_t slot = kMaxBos;
+        for (uint32_t i = 0; i < kMaxBos; i++) {
+            if (!bos_[i].used) { slot = i; break; }
+        }
+        if (slot >= kMaxBos) {
+            __atomic_add_fetch(&boFaults_, 1, __ATOMIC_RELAXED);
+            phx_os_mutex_unlock(lock_);
+            return fail(Status::NoResources);
+        }
+        // Connection-local BO handle: lowest free 1..PHXN_VCN_MAX_BO_PER_CONN (includes pending/quarantined entries).
+        for (uint32_t cand = 1; cand <= PHXN_VCN_MAX_BO_PER_CONN && !handle; cand++) {
+            bool taken = false;
+            for (uint32_t i = 0; i < kMaxBos; i++)
+                if (bos_[i].used && bos_[i].connId == connId && bos_[i].handle == cand) { taken = true; break; }
+            if (!taken) handle = cand;
+        }
+        if (!handle) {
+            __atomic_add_fetch(&boFaults_, 1, __ATOMIC_RELAXED);
+            phx_os_mutex_unlock(lock_);
+            return fail(Status::NoResources);
+        }
+        token = nextBoId_++;
+        if (token == 0 || nextBoId_ == 0) {
+            nextBoId_ = 1;
+            token = nextBoId_++;
+        }
+        Bo &b = bos_[slot];
+        b = Bo{};
+        b.used = true;
+        b.pending = true;
+        b.id = token;
+        b.handle = handle;
+        b.connId = connId;
+        b.ctxHandle = in.handle;
+        b.vmid = c->vmid;
+        b.flags = in.flags;
+        b.bytes = rounded;
+        vmid = c->vmid;
+        c->boPins++;
+        phx_os_mutex_unlock(lock_);
+
+        uint64_t va = 0, backendBytes = 0;
+        const Status ms = backend_->gpuVmMap(token, rounded, in.alignment, in.flags, &va, &backendBytes);
+        if (ms != Status::Ok || !va || (va & 4095ull) || backendBytes < rounded) {
+            if (ms == Status::Ok) {
+                (void)backend_->gpuVmUnmapPt(token);
+                (void)backend_->gpuVmFreeBacking(token, false);
+            }
+            phx_os_mutex_lock(lock_);
+            Ctx *cur = find(connId, in.handle);
+            if (cur && cur->boPins) {
+                cur->boPins--;
+                if (cur->boPins == 0) (void)phx_os_mutex_wake(lock_, reinterpret_cast<void *>(kEvent));
+            }
+            bos_[slot] = Bo{};
+            phx_os_mutex_unlock(lock_);
+            __atomic_add_fetch(&boFaults_, 1, __ATOMIC_RELAXED);
+            return fail(ms != Status::Ok ? ms : Status::NoMemory);
+        }
+
+        phx_os_mutex_lock(lock_);
+        Ctx *cur = find(connId, in.handle);
+        if (!cur || !cur->used || cur->closing) {
+            if (cur && cur->boPins) {
+                cur->boPins--;
+                if (cur->boPins == 0) (void)phx_os_mutex_wake(lock_, reinterpret_cast<void *>(kEvent));
+            }
+            bos_[slot] = Bo{};
+            phx_os_mutex_unlock(lock_);
+            (void)backend_->gpuVmUnmapPt(token);
+            (void)backend_->gpuVmFreeBacking(token, false);
+            __atomic_add_fetch(&boFaults_, 1, __ATOMIC_RELAXED);
+            return fail(Status::NotReady);
+        }
+        const uint32_t mask = activeVmidMaskLocked() |
+                              ((vmid >= kClientVmidFirst && vmid <= kClientVmidLast) ? (1u << (vmid - kClientVmidFirst)) : 0u);
+        const Status inv = backend_->gpuVmInvalidate(mask);
+        if (inv != Status::Ok) {
+            if (cur->boPins) {
+                cur->boPins--;
+                if (cur->boPins == 0) (void)phx_os_mutex_wake(lock_, reinterpret_cast<void *>(kEvent));
+            }
+            bos_[slot] = Bo{};
+            phx_os_mutex_unlock(lock_);
+            (void)backend_->gpuVmUnmapPt(token);
+            (void)backend_->gpuVmFreeBacking(token, false);
+            __atomic_add_fetch(&boFaults_, 1, __ATOMIC_RELAXED);
+            return fail(inv);
+        }
+        Bo &pub = bos_[slot];
+        pub.pending = false;
+        pub.va = va;
+        pub.bytes = rounded;
+        if (cur->boPins) {
+            cur->boPins--;
+            if (cur->boPins == 0) (void)phx_os_mutex_wake(lock_, reinterpret_cast<void *>(kEvent));
+        }
+        __atomic_add_fetch(&boActive_, 1, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&boBytes_, rounded, __ATOMIC_RELAXED);
+        phx_os_mutex_unlock(lock_);
+        if (out) {
+            out->size = rounded;
+            out->va = va;
+            out->bo_handle = handle;
+            out->status = static_cast<uint32_t>(Status::Ok);
+        }
+        return Status::Ok;
+    }
+
+    // FREE / QUERY
+    uint32_t id = 0, vmid = 0, handle = in.bo_handle;
+    bool quarantine = false;
+    phx_os_mutex_lock(lock_);
+    Ctx *c = find(connId, in.handle);
+    if (!c) {
+        phx_os_mutex_unlock(lock_);
+        return fail(Status::NotFound);
+    }
+    if (!c->gpuVmBo) {
+        phx_os_mutex_unlock(lock_);
+        return fail(Status::BadArgument);
+    }
+    Bo *b = findBoLocked(connId, in.handle, handle);
+    if (!b) {
+        // A pending BO is not a valid handle yet; distinguish Busy from NotFound when the handle exists but is pending.
+        for (uint32_t i = 0; i < kMaxBos; i++) {
+            const Bo &p = bos_[i];
+            if (p.used && p.pending && p.connId == connId && p.ctxHandle == in.handle && p.handle == handle) {
+                phx_os_mutex_unlock(lock_);
+                return fail(Status::Busy);
+            }
+        }
+        phx_os_mutex_unlock(lock_);
+        return fail(Status::NotFound);
+    }
+    if (in.op == PHXN_VCN_BO_OP_QUERY) {
+        const uint64_t va = b->va, bytes = b->bytes;
+        phx_os_mutex_unlock(lock_);
+        if (out) {
+            out->size = bytes;
+            out->va = va;
+            out->bo_handle = handle;
+            out->status = static_cast<uint32_t>(Status::Ok);
+        }
+        return Status::Ok;
+    }
+    // FREE: a copy-pinned context might be reading the BO; refuse as retryable Busy.
+    if (c->copyPins > 0) {
+        phx_os_mutex_unlock(lock_);
+        return fail(Status::Busy);
+    }
+    const uint32_t fence = backend_->fenceValue();
+    refreshRetired(*c, fence);
+    quarantine = c->faulted || c->inflightCount > 0;
+    id = b->id;
+    vmid = b->vmid;
+    if (quarantine) {
+        // DMA-live: detach the user handle, keep the entry for quota/accounting, never unmap or free.
+        b->quarantined = true;
+        b->handle = 0;
+        if (__atomic_load_n(&boActive_, __ATOMIC_RELAXED)) __atomic_sub_fetch(&boActive_, 1, __ATOMIC_RELAXED);
+        if (boBytes_ >= b->bytes) __atomic_sub_fetch(&boBytes_, b->bytes, __ATOMIC_RELAXED);
+        else __atomic_store_n(&boBytes_, 0, __ATOMIC_RELEASE);
+        __atomic_add_fetch(&boQuarantine_, 1, __ATOMIC_RELAXED);
+    } else {
+        if (__atomic_load_n(&boActive_, __ATOMIC_RELAXED)) __atomic_sub_fetch(&boActive_, 1, __ATOMIC_RELAXED);
+        if (boBytes_ >= b->bytes) __atomic_sub_fetch(&boBytes_, b->bytes, __ATOMIC_RELAXED);
+        else __atomic_store_n(&boBytes_, 0, __ATOMIC_RELEASE);
+        *b = Bo{};
+    }
+    phx_os_mutex_unlock(lock_);
+
+    if (quarantine) {
+        (void)backend_->gpuVmFreeBacking(id, true);
+        return Status::Ok;
+    }
+    const Status u = backend_->gpuVmUnmapPt(id);
+    if (u != Status::Ok) {
+        (void)backend_->gpuVmFreeBacking(id, true);
+        __atomic_add_fetch(&boQuarantine_, 1, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&boFaults_, 1, __ATOMIC_RELAXED);
+        return fail(u);
+    }
+    uint32_t mask = 0;
+    phx_os_mutex_lock(lock_);
+    mask = activeVmidMaskLocked();
+    if (vmid >= kClientVmidFirst && vmid <= kClientVmidLast) mask |= 1u << (vmid - kClientVmidFirst);
+    const Status inv = backend_->gpuVmInvalidate(mask);
+    phx_os_mutex_unlock(lock_);
+    if (inv != Status::Ok) {
+        (void)backend_->gpuVmFreeBacking(id, true);
+        __atomic_add_fetch(&boQuarantine_, 1, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&boFaults_, 1, __ATOMIC_RELAXED);
+        return fail(inv);
+    }
+    const Status fr = backend_->gpuVmFreeBacking(id, false);
+    if (fr != Status::Ok) {
+        __atomic_add_fetch(&boFaults_, 1, __ATOMIC_RELAXED);
+        return fail(fr);
+    }
+    return Status::Ok;
+}
+
+Status Device::boCopy(uint32_t connId, uint32_t handle, uint32_t boHandle, uint64_t offset, void *buf,
+                      uint32_t bytes, bool toVm, uint32_t *copiedOut) {
+    if (copiedOut) *copiedOut = 0;
+    if (!buf || bytes == 0 || bytes > PHXN_VCN_BO_IO_MAX || (offset & 3ull)) return Status::BadArgument;
+    if (!gateOn() || !gpuVmGateOn()) return Status::Unsupported;
+    if (!lock_ || !backend_) return Status::NotReady;
+    if (faulted() || __atomic_load_n(&suspended_, __ATOMIC_ACQUIRE)) return Status::NotReady;
+    uint32_t id = 0;
+    phx_os_mutex_lock(lock_);
+    Ctx *c = find(connId, handle);
+    if (!c) {
+        phx_os_mutex_unlock(lock_);
+        return Status::NotFound;
+    }
+    if (!c->gpuVmBo) {
+        phx_os_mutex_unlock(lock_);
+        return Status::BadArgument;
+    }
+    if (c->closing) {
+        phx_os_mutex_unlock(lock_);
+        return Status::NotReady;
+    }
+    Bo *b = findBoLocked(connId, handle, boHandle);
+    if (!b) {
+        phx_os_mutex_unlock(lock_);
+        return Status::NotFound;
+    }
+    if (offset > b->bytes || bytes > b->bytes - offset) {
+        __atomic_add_fetch(&boFaults_, 1, __ATOMIC_RELAXED);
+        phx_os_mutex_unlock(lock_);
+        return Status::BadArgument;
+    }
+    id = b->id;
+    c->copyPins++;
+    phx_os_mutex_unlock(lock_);
+
+    const Status r = backend_->gpuVmCopy(id, offset, buf, bytes, toVm);
+
+    phx_os_mutex_lock(lock_);
+    Ctx *after = find(connId, handle);
+    if (after && after->copyPins) {
+        after->copyPins--;
+        if (after->copyPins == 0) (void)phx_os_mutex_wake(lock_, reinterpret_cast<void *>(kEvent));
+    }
+    if (r == Status::Ok) {
+        __atomic_add_fetch(&boCopyOps_, 1, __ATOMIC_RELAXED);
+        if (copiedOut) *copiedOut = bytes;
+    } else {
+        __atomic_add_fetch(&boFaults_, 1, __ATOMIC_RELAXED);
+    }
+    phx_os_mutex_unlock(lock_);
+    return r;
+}
+
 Status Device::release(uint32_t connId, uint32_t handle) {
     if (!gateOn()) return Status::Unsupported;
     if (!lock_) return Status::NotReady;
     bool found = false;
+    bool quarantine = false;
+    uint32_t ctxHandle = 0;
     phx_os_mutex_lock(lock_);
-    for (;;) {
-        Ctx *c = find(connId, handle);
-        if (!c || !c->used) break;
-        if (c->copyPins > 0) {
-            (void)phx_os_mutex_sleep(lock_, reinterpret_cast<void *>(kEvent), 0);
-            continue;
+    Ctx *c = find(connId, handle);
+    if (c && c->used) {
+        c->closing = true;
+        for (;;) {
+            c = find(connId, handle);
+            if (!c || !c->used) break;
+            if (c->copyPins > 0 || c->boPins > 0) {
+                (void)phx_os_mutex_sleep(lock_, reinterpret_cast<void *>(kEvent), 0);
+                continue;
+            }
+            const uint32_t fence = backend_ ? backend_->fenceValue() : 0;
+            refreshRetired(*c, fence);
+            quarantine = c->faulted || c->inflightCount > 0;
+            ctxHandle = c->handle;
+            found = true;
+            c->quarantined = c->faulted;   // a faulted context's GPU state is only dropped at close
+            freeArenaLocked(*c);
+            c->used = false;
+            c->handle = 0;
+            c->closing = false;
+            if (__atomic_load_n(&ctxActive_, __ATOMIC_RELAXED)) __atomic_sub_fetch(&ctxActive_, 1, __ATOMIC_RELAXED);
+            break;
         }
-        found = true;
-        c->quarantined = c->faulted;   // a faulted context's GPU state is only dropped at close
-        freeArenaLocked(*c);
-        c->used = false;
-        c->handle = 0;
-        if (__atomic_load_n(&ctxActive_, __ATOMIC_RELAXED)) __atomic_sub_fetch(&ctxActive_, 1, __ATOMIC_RELAXED);
-        break;
     }
     phx_os_mutex_unlock(lock_);
     if (!found) return Status::NotFound;
+    reapCtxBos(connId, ctxHandle, quarantine);
     dropPower();
     return Status::Ok;
 }
@@ -732,6 +1238,14 @@ Status Device::submit(uint32_t connId, const phxn_vcn_submit_in &in, bool covere
             if (out) out->status = static_cast<uint32_t>(Status::BadArgument);
             return Status::BadArgument;
         }
+    } else if (c->gpuVmBo) {
+        const uint64_t ibBytes = static_cast<uint64_t>(in.ib_dwords) * 4u;
+        if (!ibCoveredByBoLocked(*c, in.ib_va, ibBytes)) {
+            __atomic_add_fetch(&errors_, 1, __ATOMIC_RELAXED);
+            phx_os_mutex_unlock(lock_);
+            if (out) out->status = static_cast<uint32_t>(Status::BadArgument);
+            return Status::BadArgument;
+        }
     } else if (!covered) {
         __atomic_add_fetch(&errors_, 1, __ATOMIC_RELAXED);
         phx_os_mutex_unlock(lock_);
@@ -774,7 +1288,7 @@ Status Device::submit(uint32_t connId, const phxn_vcn_submit_in &in, bool covere
     const uint32_t mask = ringDwords_ - 1u;
     const uint32_t idx = static_cast<uint32_t>(ringWptr_) & mask;
     const uint32_t used = (idx + ringDwords_ - (rptr & mask)) & mask;
-    const uint32_t maxPacket = c->coherentMc ? kMaxSubmissionDwordsMc : kMaxSubmissionDwords;
+    const uint32_t maxPacket = (c->coherentMc || c->gpuVmBo) ? kMaxSubmissionDwordsMc : kMaxSubmissionDwords;
     if (used + maxPacket > ringDwords_ - 128u) {
         phx_os_mutex_unlock(lock_);
         if (out) out->status = static_cast<uint32_t>(Status::Busy);
@@ -784,10 +1298,10 @@ Status Device::submit(uint32_t connId, const phxn_vcn_submit_in &in, bool covere
     const uint32_t seq = nextSeq_;
     RingPlacement p{};
     bool placed;
-    if (c->coherentMc) {
-        // Coherent all-MC: the IB's MC address under the context's programmed VMID 8..15, and NO VM-flush prefix --
-        // the kernel coherent table maps the MC VA to the frame-buffer PA and submit() has just ensured the VMID
-        // points at it.
+    if (c->coherentMc || c->gpuVmBo) {
+        // Coherent all-MC / dynamic VCN GPUVM: INDIRECT_BUFFER(vmid 8..15, VA) + FENCE(fence VA) + TRAP + END with
+        // NO VM-flush prefix. The shared kernel table maps either the arena MC VA or the BO GPU VA and the fence;
+        // submit() has just ensured the VMID points at that root.
         placed = placeDecodeSubmissionMc(ringKva_, ringDwords_, ringWptr_, rptr, c->vmid, in.ib_va, in.ib_dwords,
                                          fenceGpuVa_, seq, &p);
     } else {
@@ -975,33 +1489,39 @@ void Device::stats(uint32_t connId, uint32_t handle, phxn_vcn_stats_out *out) {
 void Device::clientClose(uint32_t connId) {
     if (!lock_) return;
     uint32_t released = 0;
-    phx_os_mutex_lock(lock_);
-    for (;;) {
-        bool pinned = false;
-        for (uint32_t i = 0; i < kMaxCtx; i++) {
-            if (ctx_[i].used && ctx_[i].connId == connId && ctx_[i].copyPins > 0) {
-                pinned = true;
+    for (uint32_t i = 0; i < kMaxCtx; i++) {
+        bool found = false;
+        bool quarantine = false;
+        uint32_t ctxHandle = 0;
+        phx_os_mutex_lock(lock_);
+        Ctx &c = ctx_[i];
+        if (c.used && c.connId == connId) {
+            c.closing = true;
+            for (;;) {
+                if (!c.used) break;
+                if (c.copyPins > 0 || c.boPins > 0) {
+                    (void)phx_os_mutex_sleep(lock_, reinterpret_cast<void *>(kEvent), 0);
+                    continue;
+                }
+                const uint32_t fence = backend_ ? backend_->fenceValue() : 0;
+                refreshRetired(c, fence);
+                quarantine = c.faulted || c.inflightCount > 0;
+                ctxHandle = c.handle;
+                found = true;
+                c.quarantined = c.faulted;
+                freeArenaLocked(c);
+                c.used = false;
+                c.handle = 0;
+                c.closing = false;
+                if (__atomic_load_n(&ctxActive_, __ATOMIC_RELAXED)) __atomic_sub_fetch(&ctxActive_, 1, __ATOMIC_RELAXED);
+                released++;
                 break;
             }
         }
-        if (!pinned) break;
-        (void)phx_os_mutex_sleep(lock_, reinterpret_cast<void *>(kEvent), 0);
+        phx_os_mutex_unlock(lock_);
+        if (found) reapCtxBos(connId, ctxHandle, quarantine);
     }
-    for (uint32_t i = 0; i < kMaxCtx; i++) {
-        if (ctx_[i].used && ctx_[i].connId == connId) {
-            ctx_[i].quarantined = ctx_[i].faulted;
-            freeArenaLocked(ctx_[i]);
-            ctx_[i].used = false;
-            ctx_[i].handle = 0;
-            released++;
-        }
-    }
-    if (released) {
-        const uint32_t cur = __atomic_load_n(&ctxActive_, __ATOMIC_RELAXED);
-        __atomic_store_n(&ctxActive_, cur >= released ? cur - released : 0, __ATOMIC_RELEASE);
-    }
-    phx_os_mutex_unlock(lock_);
-    dropPowerBy(released);
+    if (released) dropPowerBy(released);
 }
 
 void Device::suspendAll() {

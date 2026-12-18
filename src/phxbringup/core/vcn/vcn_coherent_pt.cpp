@@ -11,6 +11,12 @@ namespace vcn {
 namespace {
 constexpr uint64_t kVaMask = (1ull << 48) - 1;
 
+bool rangeOk(uint64_t va, uint64_t bytes) {
+    if (!bytes || (va & (CoherentPageTable::kPageBytes - 1)) || (bytes & (CoherentPageTable::kPageBytes - 1)))
+        return false;
+    return va <= kVaMask && bytes - 1 <= kVaMask - va;
+}
+
 // A span's geometry is valid independent of its backing. The backing-specific checks (mem has a valid per-page
 // physical address; a contiguous phys is non-zero) run in build(), where the os context is available.
 bool spanOk(const CoherentPageTable::Span &s) {
@@ -73,30 +79,150 @@ bool CoherentPageTable::ensureTable(uint32_t index) {
     return true;
 }
 
-// Walks to `va`'s leaf, taking a fresh table out of the budget for every absent directory. The directory entry and
-// its line are flushed before the GPU can ever see it (a stale PDE is the live 6CDF4F65 RC1 failure mode). The leaf
-// carries `phys` -- the resolved backing physical page -- not `va`, with the caller's PTE policy: kSysPage for a
-// host-RAM page, kLocalRw for the VRAM fence page.
-Status CoherentPageTable::walkAlloc(uint64_t va, uint64_t phys, uint64_t pteFlags) {
+// Walks to `va`'s leaf. With alloc, an absent directory consumes the next table from the budget; NULL on an
+// absent directory when alloc is false, when the budget is empty (NoResources), or when a chunk allocation fails
+// (NoMemory). Every new directory entry is flushed before it can be seen by the MMHUB walk.
+uint64_t *CoherentPageTable::leafFor(uint64_t va, bool alloc, Status *errOut) {
+    if (errOut) *errOut = Status::Ok;
     uint64_t *t = tableKva(0);
-    if (!t) return Status::NoMemory;
+    if (!t) {
+        if (errOut) *errOut = Status::NoMemory;
+        return nullptr;
+    }
     for (int shift = phx::vm::kTopShift; shift >= 21; shift -= 9) {
         uint64_t *e = t + ((va >> shift) & 511);
         if (!(*e & 1)) {
+            if (!alloc) return nullptr;
             const uint32_t idx = tables_;
-            if (idx >= kMaxTables) return Status::NoResources;
-            if (!ensureTable(idx)) return Status::NoMemory;
+            if (idx >= kMaxTables) {
+                if (errOut) *errOut = Status::NoResources;
+                return nullptr;
+            }
+            if (!ensureTable(idx)) {
+                if (errOut) *errOut = Status::NoMemory;
+                return nullptr;
+            }
             const uint64_t child = tablePhys(idx);
-            if (!child) return Status::NoMemory;
+            if (!child) {
+                if (errOut) *errOut = Status::NoMemory;
+                return nullptr;
+            }
             tables_ = idx + 1u;
             *e = child | phx::vm::kPdeFlags;
             phx_os_cache_maint(os_, PHX_OS_CACHE_FLUSH_LINE, e, sizeof(uint64_t));
         }
         t = tableForPhys(*e & phx::vm::kPtAddrMask);
-        if (!t) return Status::NoMemory;
+        if (!t) {
+            if (errOut) *errOut = Status::NoMemory;
+            return nullptr;
+        }
     }
-    uint64_t *leaf = t + ((va >> 12) & 511);
+    return t + ((va >> 12) & 511);
+}
+
+Status CoherentPageTable::walkAlloc(uint64_t va, uint64_t phys, uint64_t pteFlags) {
+    Status err = Status::Ok;
+    uint64_t *leaf = leafFor(va, true, &err);
+    if (!leaf) return err != Status::Ok ? err : Status::NoMemory;
     *leaf = (phys & phx::vm::kPtAddrMask) | pteFlags;
+    return Status::Ok;
+}
+
+Status CoherentPageTable::ensureRoot() {
+    if (!os_) return Status::BadArgument;
+    if (chunks_ > 0 && rootPhys_ != 0) return Status::Ok;
+    if (!ensureTable(0)) return Status::NoMemory;
+    tables_ = 1;
+    rootPhys_ = tablePhys(0);
+    return rootPhys_ ? Status::Ok : Status::NoMemory;
+}
+
+Status CoherentPageTable::init(phx_os_ctx *os) {
+    if (!os) return Status::BadArgument;
+    if (ready() && os_ && os_ != os) return Status::Busy;
+    destroy();
+    os_ = os;
+    return ensureRoot();
+}
+
+Status CoherentPageTable::mapLocal(uint64_t va, uint64_t phys, uint64_t bytes) {
+    if (!os_) return Status::NotReady;
+    if (!rangeOk(va, bytes)) return Status::BadArgument;
+    if (!phys || (phys & (kPageBytes - 1)) || phys > kVaMask || bytes - 1 > kVaMask - phys) return Status::BadArgument;
+    const Status root = ensureRoot();
+    if (root != Status::Ok) return root;
+    // Refuse a range that already contains a leaf: remaps must unmap first.
+    for (uint64_t p = va; p < va + bytes; p += kPageBytes) {
+        Status e = Status::Ok;
+        uint64_t *leaf = leafFor(p, false, &e);
+        if (leaf && *leaf) return Status::BadArgument;
+    }
+    uint64_t mapped = 0;
+    for (uint64_t p = va; p < va + bytes; p += kPageBytes) {
+        Status e = Status::Ok;
+        uint64_t *leaf = leafFor(p, true, &e);
+        if (!leaf) {
+            (void)unmap(va, mapped);
+            return e != Status::Ok ? e : Status::NoMemory;
+        }
+        *leaf = ((phys + (p - va)) & phx::vm::kPtAddrMask) | phx::vm::encodeBits(phx::vm::kLocalRw);
+        phx_os_cache_maint(os_, PHX_OS_CACHE_FLUSH_LINE, leaf, sizeof(uint64_t));
+        mapped += kPageBytes;
+    }
+    phx::atomic_mfence();
+    return Status::Ok;
+}
+
+Status CoherentPageTable::mapMem(uint64_t va, const phx_os_mem *mem, uint64_t off, uint64_t bytes) {
+    if (!os_) return Status::NotReady;
+    if (!mem || !rangeOk(va, bytes)) return Status::BadArgument;
+    if ((off & (kPageBytes - 1)) || bytes - 1 > UINT64_MAX - off) return Status::BadArgument;
+    struct phx_os_mem_info head;
+    if (phx_os_mem_info(os_, mem, 0, &head) != 0 || head.bytes < bytes || off > head.bytes ||
+        bytes > head.bytes - off)
+        return Status::BadArgument;
+    const Status root = ensureRoot();
+    if (root != Status::Ok) return root;
+    for (uint64_t p = va; p < va + bytes; p += kPageBytes) {
+        Status e = Status::Ok;
+        uint64_t *leaf = leafFor(p, false, &e);
+        if (leaf && *leaf) return Status::BadArgument;
+    }
+    uint64_t mapped = 0;
+    const uint64_t sysFlags = phx::vm::encodeBits(phx::vm::kSysPage);
+    for (uint64_t p = va; p < va + bytes; p += kPageBytes) {
+        const uint64_t pageOff = off + (p - va);
+        struct phx_os_mem_info info;
+        if (phx_os_mem_info(os_, mem, pageOff, &info) != 0 || !info.phys ||
+            (info.phys & (kPageBytes - 1)) || info.phys > kVaMask) {
+            (void)unmap(va, mapped);
+            return Status::BadArgument;
+        }
+        Status e = Status::Ok;
+        uint64_t *leaf = leafFor(p, true, &e);
+        if (!leaf) {
+            (void)unmap(va, mapped);
+            return e != Status::Ok ? e : Status::NoMemory;
+        }
+        *leaf = (info.phys & phx::vm::kPtAddrMask) | sysFlags;
+        phx_os_cache_maint(os_, PHX_OS_CACHE_FLUSH_LINE, leaf, sizeof(uint64_t));
+        mapped += kPageBytes;
+    }
+    phx::atomic_mfence();
+    return Status::Ok;
+}
+
+Status CoherentPageTable::unmap(uint64_t va, uint64_t bytes) {
+    if (!rangeOk(va, bytes)) return Status::BadArgument;
+    if (chunks_ == 0) return Status::Ok;
+    for (uint64_t p = va; p < va + bytes; p += kPageBytes) {
+        uint64_t *leaf = leafFor(p, false);
+        if (leaf && *leaf) {
+            *leaf = 0;
+            phx_os_cache_maint(os_, PHX_OS_CACHE_FLUSH_LINE, leaf, sizeof(uint64_t));
+        }
+    }
+    phx::atomic_mfence();
     return Status::Ok;
 }
 

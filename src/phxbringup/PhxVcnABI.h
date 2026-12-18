@@ -28,7 +28,9 @@
 
 /* ---- capability negotiation (additive; the ABI 1.12 bits are untouched) ------------------------------------- */
 #define PHXN_HELLO_F_VCN        (1u << 11)  /* request VCN decode in HELLO */
+#define PHXN_HELLO_F_VCN_GPUVMB (1u << 12)  /* request dynamic VCN GPUVM BO mode in HELLO */
 #define PHXN_INFO_VCN           (1u << 9)   /* VCN implemented and debug.phx_vcn_vt != 0 */
+#define PHXN_INFO_VCN_GPUVMB    (1u << 10)  /* dynamic VCN GPUVM BO mode usable (debug.phx_vcn_gpuvm != 0) */
 #define PHXN_VCN_ABI            1u          /* returned in phxn_info.reserved[3] when PHXN_INFO_VCN is set */
 
 /* ---- selectors (additive) ------------------------------------------------------------------------------------ */
@@ -41,6 +43,8 @@ enum {
     PHXN_SEL_VCN_STAGE_FW    = 125,  /* root only: stage/load vcn_4_0_2.bin into the PSP TMR (no phxdebug needed) */
     PHXN_SEL_VCN_ARENA_IO    = 126,  /* coherent-MC contexts only: bounded CPU copy to/from the arena (unprivileged) */
     PHXN_SEL_VCN_BULK_IO     = 127,  /* coherent-MC: one bulk BO <-> arena copy with a single cache drain */
+    PHXN_SEL_VCN_BO          = 130,  /* dynamic VCN GPUVM contexts: create/free/query one kernel VCN BO (64 B) */
+    PHXN_SEL_VCN_BO_IO       = 131,  /* dynamic VCN GPUVM: copy BO <-> connection Sys BO via one staging BO (56 B) */
 };
 
 /* ---- bounds (checked before any allocation or state change) -------------------------------------------------- */
@@ -56,6 +60,15 @@ enum {
 #define PHXN_VCN_MAX_MC_ARENA     (128ull << 20)  /* one coherent-MC arena / per-connection quota; the device pool is the BAR0 aperture (see vcn_arena.h), capped at 2 x this */
 #define PHXN_VCN_MAX_INFLIGHT     8u
 #define PHXN_VCN_MAX_DIM          8192u
+/* Dynamic per-BO VCN GPUVM (PHXN_VCN_F_GPUVM_BO, Stage 1): each Transport allocation is an independent
+ * kernel-mapped BO in the shared VCN 4-level page table. 512 MiB per BO, 1 GiB per context, 2 GiB per
+ * connection; selector 131 moves at most 32 MiB per call. */
+#define PHXN_VCN_MAX_BO_BYTES     (512ull << 20)
+#define PHXN_VCN_BO_CTX_CAP       (1ull << 30)
+#define PHXN_VCN_BO_CONN_CAP      (2ull << 30)
+#define PHXN_VCN_BO_IO_MAX        (32u << 20)
+#define PHXN_VCN_MAX_TOTAL_BO     256u
+#define PHXN_VCN_MAX_BO_PER_CONN  128u
 
 #define PHXN_VCN_F_GPUVM          (1u << 0)   /* isolated GPUVM mode; one of the two client-visible modes */
 #define PHXN_VCN_F_MC             (1u << 1)   /* debug-only linear mode: root AND phxdebug=1 */
@@ -69,6 +82,14 @@ enum {
 /* Optional encode-context marker (additive, combinable with PHXN_VCN_F_COHERENT_MC or PHXN_VCN_F_GPUVM):
  * runs on the same VCN 4.0.2 unified ring and accounts submissions in debug.phx_vcn_encodes / phx-vcn-encodes. */
 #define PHXN_VCN_F_ENCODE         (1u << 3)
+/* Dynamic per-BO VCN GPUVM mode (additive, unprivileged, mutually exclusive with F_GPUVM / F_MC /
+ * F_COHERENT_MC; combinable with F_ENCODE). The context owns no contiguous arena: every buffer is a kernel
+ * VCN BO mapped at a GPU VA in the shared VCN page table and run under the context's MMHUB VMID 8..15.
+ * Selectors 130 (PHXN_SEL_VCN_BO) and 131 (PHXN_SEL_VCN_BO_IO) manage its BOs. Gated by debug.phx_vcn_gpuvm
+ * (default 0: create/selectors fail closed with Unsupported). */
+#define PHXN_VCN_F_GPUVM_BO       (1u << 4)
+/* ctx_out.reserved bit (OUTPUT-only): the context is dynamic VCN GPUVM; arena_va/arena_bytes are 0, vmid is 0. */
+#define PHXN_VCN_CTX_F_GPUVM_BO   (1u << 1)
 /* ctx_out.reserved bit (an OUTPUT-only flag; the input `reserved` words must stay zero): the context is coherent
  * all-MC, `arena_va` is an MC address (not a GPU VA), `arena_bytes` is the arena's length, and `vmid` is 0. */
 #define PHXN_VCN_CTX_F_MC_ARENA   (1u << 0)
@@ -199,6 +220,51 @@ struct phxn_vcn_bulk_io {
     uint32_t copied;         /* out: bytes copied (0 on failure) */
 };
 static_assert(sizeof(struct phxn_vcn_bulk_io) == 40, "phxn_vcn_bulk_io is 40 B");
+
+/* ---- dynamic VCN GPUVM BO management (selector 130, PHXN_SEL_VCN_BO) ----------------------------------------- */
+/* CREATE: the kernel allocates a page-aligned VCN GPUVM BO of `size` bytes (rounded to 4 KiB), maps it into the
+ * shared VCN page table at a kernel-assigned 4 KiB-aligned `va`, and returns a connection-local `bo_handle`
+ * (1..PHXN_VCN_MAX_BO_PER_CONN). FREE: releases the BO (deferred/quarantined if the GPU may still reference
+ * it). QUERY: returns va/size of a live BO. All flags/ops require a PHXN_VCN_F_GPUVM_BO context and
+ * debug.phx_vcn_gpuvm != 0; otherwise Unsupported. `reserved[]` must be zero. */
+enum { PHXN_VCN_BO_OP_CREATE = 1, PHXN_VCN_BO_OP_FREE = 2, PHXN_VCN_BO_OP_QUERY = 3 };
+#define PHXN_VCN_BO_F_EXEC        (1u << 0)  /* IB code fetch allowed (IB BO only) */
+#define PHXN_VCN_BO_F_READ        (1u << 1)
+#define PHXN_VCN_BO_F_WRITE       (1u << 2)
+#define PHXN_VCN_BO_F_NO_HIGH_UMA (1u << 3)  /* force PHX_OS_MEM_SYS_PAGES backing (diagnostics/tests) */
+struct phxn_vcn_bo {
+    uint32_t abi;          /* PHXN_VCN_ABI */
+    uint32_t handle;       /* VCN context local handle 1..PHXN_VCN_MAX_CTX */
+    uint32_t op;           /* PHXN_VCN_BO_OP_* */
+    uint32_t flags;        /* CREATE: PHXN_VCN_BO_F_*; others 0 */
+    uint64_t size;         /* CREATE in: bytes requested; out/QUERY: allocated bytes */
+    uint64_t alignment;    /* CREATE: 0 (4 KiB default) or power of two 4 KiB..2 MiB; others 0 */
+    uint64_t va;           /* out/QUERY: GPU VA in the VCN page table (0 on failure) */
+    uint32_t bo_handle;    /* out CREATE / in FREE, QUERY */
+    uint32_t status;       /* out: phx::Status */
+    uint32_t reserved[4];  /* input MUST be zero */
+};
+static_assert(sizeof(struct phxn_vcn_bo) == 64, "phxn_vcn_bo is 64 B");
+
+/* ---- VCN GPUVM BO <-> connection Sys BO copy (selector 131, PHXN_SEL_VCN_BO_IO) ----------------------------- */
+/* One copy of up to PHXN_VCN_BO_IO_MAX bytes between a VCN GPUVM BO (selector 130) and a kernel-backed Sys BO
+ * this same connection created (selector 3, pinned through BoTable::pinSys). op 1 (`BO_TO_STAGING`) copies
+ * BO[bo_offset..+bytes) into staging[staging_offset..]; op 2 (`STAGING_TO_BO`) copies the reverse. Offsets and
+ * bytes must be contained in their buffers; offsets must be 4-byte aligned. */
+enum { PHXN_VCN_BO_IO_BO_TO_STAGING = 1, PHXN_VCN_BO_IO_STAGING_TO_BO = 2 };
+struct phxn_vcn_bo_io {
+    uint32_t handle;           /* VCN context local handle */
+    uint32_t op;               /* PHXN_VCN_BO_IO_* */
+    uint32_t bo_handle;        /* VCN GPUVM BO handle (selector 130) */
+    uint32_t staging_handle;   /* this connection's Sys BO (selector 3) */
+    uint64_t bo_offset;        /* offset inside the VCN BO, 4-byte aligned */
+    uint64_t staging_offset;   /* offset inside the staging BO, 4-byte aligned */
+    uint32_t bytes;            /* 1..PHXN_VCN_BO_IO_MAX */
+    uint32_t status;           /* out: phx::Status */
+    uint32_t copied;           /* out: bytes copied (0 on failure) */
+    uint32_t reserved[3];      /* input MUST be zero */
+};
+static_assert(sizeof(struct phxn_vcn_bo_io) == 56, "phxn_vcn_bo_io is 56 B");
 
 /* VCN_CTX_RELEASE scalar status values mirror phx::Status (0 Ok, ...); the IOReturn maps it in one place. */
 

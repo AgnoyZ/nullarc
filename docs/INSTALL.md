@@ -105,6 +105,7 @@ Every runtime feature daemon checks an independent kill-switch file under `/User
 | `/Users/Shared/gpu/phxpm-off` | Disables GPU PM (`cg=1`, `mode=1`) and `PhxCPPC` tuning |
 | `/Users/Shared/gpu/phxvcn-off` | Disables VCN 4.0.2 firmware staging and VideoToolbox hardware path |
 | `/Users/Shared/gpu/phxvcn-arena-bar0` | Forces the VCN coherent arena back to the legacy 58 MiB BAR0 carve-out instead of the 128 MiB high-UMA slice |
+| `/Users/Shared/gpu/phxvcn-gpuvm-off` | Forces `debug.phx_vcn_gpuvm=0`: disables the Stage 1+ dynamic per-BO VCN GPUVM path and keeps the coherent arena |
 | `/Users/Shared/gpu/phxsdma-off` | Refuses the opt-in boot-time SDMA0 unhalt (`PHX_SDMA_UNHALT=1`) |
 | `/Users/Shared/gpu/phxgfxoff-off` | Refuses the opt-in boot-time GFXOFF gate (`PHX_GFXOFF=1`) |
 | `/Users/Shared/gpu/phx-off` | Emergency GPU-disable switch written by `phx-bootguard.sh` on a crash loop and by `ota-prepare --park`; removed by successful `ota-finish`/`ota-cancel` |

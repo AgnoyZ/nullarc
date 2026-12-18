@@ -12,6 +12,10 @@ set -u
 KILL_SWITCH="${PHX_VCN_OFF:-/Users/Shared/gpu/phxvcn-off}"
 ARENA_BAR0_SWITCH="${PHX_VCN_ARENA_BAR0_SWITCH:-/Users/Shared/gpu/phxvcn-arena-bar0}"
 ARENA_SOURCE="${PHX_VCN_ARENA_SOURCE:-1}"
+# Dynamic per-BO VCN GPUVM gate (debug.phx_vcn_gpuvm): DEFAULT 0 (Stage 1/2). An explicit
+# PHX_VCN_GPUVMB=1 opts in once Stage 3 is approved; the kill-switch always forces 0.
+GPUVMB_SWITCH="${PHX_VCN_GPUVMB_SWITCH:-/Users/Shared/gpu/phxvcn-gpuvm-off}"
+GPUVMB_ENABLE="${PHX_VCN_GPUVMB:-0}"
 VCN_MARK="${PHX_VCN_MARK:-/var/db/phxvcn.pending}"
 PHXBOOT_MARK="${PHX_VCN_PHXBOOT_MARK:-/var/db/phxboot.pending}"
 LOG="${PHX_VCN_LOG:-/var/log/phx-vcn.log}"
@@ -222,6 +226,34 @@ else
     fi
 fi
 
+# 6c. Select the dynamic VCN GPUVM gate BEFORE staging. Baseline default is 0 (fail-closed): dynamic
+# BOs are only for an explicitly authorized Stage 3 trial via PHX_VCN_GPUVMB=1, and the kill-switch forces 0.
+case "$GPUVMB_ENABLE" in
+    0|1) ;;
+    *)
+        log "WARN: invalid PHX_VCN_GPUVMB=$GPUVMB_ENABLE (expected 0 or 1); using 0"
+        GPUVMB_ENABLE=0
+        ;;
+esac
+if [ -e "$GPUVMB_SWITCH" ]; then
+    log "VCN GPUVM kill switch present ($GPUVMB_SWITCH): forcing debug.phx_vcn_gpuvm=0"
+    GPUVMB_ENABLE=0
+fi
+gpuvm_cur="$(sget debug.phx_vcn_gpuvm)"
+if [ -z "$gpuvm_cur" ]; then
+    log "debug.phx_vcn_gpuvm absent (older PhxBringup); dynamic VCN GPUVM unavailable (fail-closed)"
+else
+    if [ "$gpuvm_cur" != "$GPUVMB_ENABLE" ]; then
+        if sset debug.phx_vcn_gpuvm "$GPUVMB_ENABLE"; then
+            log "VCN GPUVM gate requested: $GPUVMB_ENABLE (was $gpuvm_cur)"
+        else
+            log "WARN: failed setting debug.phx_vcn_gpuvm=$GPUVMB_ENABLE (keeping $gpuvm_cur)"
+        fi
+    else
+        log "VCN GPUVM gate already: $GPUVMB_ENABLE"
+    fi
+fi
+
 # 7. Write pending marker, stage firmware (idempotent), enable gate
 if [ "$DRY_RUN" != "1" ]; then
     printf '%s\n' "$(/usr/sbin/sysctl -n kern.bootsessionuuid 2>/dev/null || echo unknown)" >"$VCN_MARK"
@@ -294,5 +326,5 @@ if [ "$ARENA_SOURCE" = "1" ] && [ "$DRY_RUN" != "1" ]; then
             ;;
     esac
 fi
-log "VCN OK: gate=$(sget debug.phx_vcn_vt) powerdown_mode=$(sget debug.phx_vcn_powerdown_mode) fw_loaded=$(/usr/sbin/ioreg -r -c PhxBringup -d 1 2>/dev/null | /usr/bin/awk -F'= ' '/"phx-vcn-fw-loaded"/{print $2; exit}') arena_source=$(sget debug.phx_vcn_arena_source) backing=${backing:-unknown} pool=${pool:-0} ws=$ws_after"
+log "VCN OK: gate=$(sget debug.phx_vcn_vt) powerdown_mode=$(sget debug.phx_vcn_powerdown_mode) fw_loaded=$(/usr/sbin/ioreg -r -c PhxBringup -d 1 2>/dev/null | /usr/bin/awk -F'= ' '/"phx-vcn-fw-loaded"/{print $2; exit}') arena_source=$(sget debug.phx_vcn_arena_source) gpuvm=$(sget debug.phx_vcn_gpuvm) backing=${backing:-unknown} pool=${pool:-0} ws=$ws_after"
 exit 0
