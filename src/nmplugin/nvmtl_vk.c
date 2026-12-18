@@ -33,6 +33,44 @@
 #include "nvmtl_accel_wait.h"   /* pure NVAccel/NMXAccel surface-wait match, offline-testable */
 #include "nvmtl_native_buf_coh.h" /* P0 zero-copy: Shared MTLBuffer VMID A/VMID B coherence state machine */
 #include "nvmtl_air_nir_loader.h" /* Stage 3 Phase 5: strict opt-in libnullarc_air_nir.dylib loader */
+#include "nvmtl_ctx_resilience.h" /* Phase 2: compositor-aware recovery & native fallback policy */
+static pthread_mutex_t g_resil_lock = PTHREAD_MUTEX_INITIALIZER;
+static nvmtl_ctx_resilience_t g_resil;
+static void nvmtl_resil_ensure_locked(void)
+{
+    if (!g_resil.initialized) nvmtl_ctx_resilience_init(&g_resil, getprogname());
+}
+static nvmtl_loss_action_t nvmtl_vk_handle_loss_locked(bool is_transient_reset)
+{
+    nvmtl_resil_ensure_locked();
+    const uint64_t now_ns = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+    return nvmtl_ctx_resilience_on_vk_failure(&g_resil, now_ns, is_transient_reset, false);
+}
+int nvmtl_vk_use_synthetic_error_cb(void)
+{
+    pthread_mutex_lock(&g_resil_lock);
+    nvmtl_resil_ensure_locked();
+    const bool use_synth = nvmtl_ctx_resilience_use_synthetic_error_cb(&g_resil);
+    pthread_mutex_unlock(&g_resil_lock);
+    return use_synth ? 1 : 0;
+}
+int nvmtl_vk_native_fallback_forced(void)
+{
+    pthread_mutex_lock(&g_resil_lock);
+    nvmtl_resil_ensure_locked();
+    const bool forced = g_resil.native_fallback_forced;
+    pthread_mutex_unlock(&g_resil_lock);
+    return forced ? 1 : 0;
+}
+int nvmtl_vk_note_native_transport_failure(void)
+{
+    pthread_mutex_lock(&g_resil_lock);
+    nvmtl_resil_ensure_locked();
+    const uint64_t now_ns = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+    const bool forced = nvmtl_ctx_resilience_note_native_failure(&g_resil, now_ns, false);
+    pthread_mutex_unlock(&g_resil_lock);
+    return forced ? 1 : 0;
+}
 static int g_sampler_anisotropy, g_sampler_mirror_clamp;
 static int g_scalar_layout;
 
@@ -9042,9 +9080,18 @@ int nvmtl_vk_submit_begin_at(nvk_cmdbuf *c, nvmtl_inflight *f,
     pt[4] = nvmtl_perf_now();
     g_cmd_submitted++;
     if (result != VK_SUCCESS) {
-        g_state = -1;
+        const bool transient = (result == VK_ERROR_DEVICE_LOST);
+        pthread_mutex_lock(&g_resil_lock);
+        const nvmtl_loss_action_t act = nvmtl_vk_handle_loss_locked(transient);
+        pthread_mutex_unlock(&g_resil_lock);
         nvmtl_vk_note_fault(result == VK_ERROR_DEVICE_LOST ? NVMTL_CB_FAULT_LOST : NVMTL_CB_FAULT_SUBMIT,
                             (int)result, "vkQueueSubmit");
+        if (act == NVMTL_LOSS_COMPOSITOR_RECOVER) {
+            nvlog("vk: queue submit -> %d in compositor %s; failing command buffer cleanly without latching g_state=-1",
+                  result, getprogname());
+            return -2;
+        }
+        g_state = -1;
         nvlog("vk: queue submit -> %d; disabling backend and retaining uncertain in-flight resources", result);
         return -2;
     }
@@ -9095,25 +9142,48 @@ int nvmtl_vk_submit_finish(nvmtl_inflight *f)
             nvlog("vk: slowest submit so far %ld ms (budget %ld ms) - this is the wait the old 5 s watchdog called a dead device", waited_ms, budget_ms);
     }
     if (wr != VK_SUCCESS || g_state != 1) {
-        g_state = -1;
+        const bool transient = (wr == VK_ERROR_DEVICE_LOST || wr == VK_TIMEOUT);
+        pthread_mutex_lock(&g_resil_lock);
+        const nvmtl_loss_action_t act = (g_state == 1)
+            ? nvmtl_vk_handle_loss_locked(transient)
+            : NVMTL_LOSS_DISABLE_BACKEND;
+        pthread_mutex_unlock(&g_resil_lock);
         if (wr != VK_SUCCESS && wr != VK_TIMEOUT)
             nvmtl_vk_note_fault(wr == VK_ERROR_DEVICE_LOST ? NVMTL_CB_FAULT_LOST : NVMTL_CB_FAULT_WAIT,
                                 (int)wr, "vkWaitForFences");
         else if (!nvmtl_cb_recorded(&g_vk_first_fault))
-            nvmtl_vk_note_fault(NVMTL_CB_FAULT_LOST, 0, wr == VK_TIMEOUT
+            nvmtl_vk_note_fault(wr == VK_TIMEOUT ? NVMTL_CB_FAULT_TIMEOUT : NVMTL_CB_FAULT_LOST, 0,
+                                wr == VK_TIMEOUT
                                 ? "fence timed out without a device error" : "backend disabled while waiting for a fence");
+        if (act == NVMTL_LOSS_COMPOSITOR_RECOVER) {
+            nvlog("vk: fence wait -> %d after %ld ms in compositor %s; failing command buffer cleanly without latching g_state=-1",
+                  wr, waited_ms, getprogname());
+            return -2;
+        }
+        g_state = -1;
         nvlog("vk: fence wait -> %d after %ld ms (budget %ld ms); the device is lost, disabling backend without retiring in-flight resources", wr, waited_ms, budget_ms);
         return -2;
     }
     if (c->wseq && c->wseq != NVMTL_WSEQ_BLIND) {
         if (nvmtl_keep_verdict(c->wseq) < 0) {
-            g_state = -1;
+            pthread_mutex_lock(&g_resil_lock);
+            const nvmtl_loss_action_t act = nvmtl_vk_handle_loss_locked(true);
+            pthread_mutex_unlock(&g_resil_lock);
             nvmtl_vk_note_fault(NVMTL_CB_FAULT_LOST, 0, "completion witness missing");
+            if (act == NVMTL_LOSS_COMPOSITOR_RECOVER) {
+                nvlog("vk: completion witness missing in compositor %s; failing command buffer cleanly without latching g_state=-1",
+                      getprogname());
+                return -2;
+            }
+            g_state = -1;
             nvlog("vk: completion witness missing; disabling backend and retaining all in-flight resources");
             return -2;
         }
         c->wseq = 0;
     }
+    pthread_mutex_lock(&g_resil_lock);
+    if (g_resil.initialized) nvmtl_ctx_resilience_on_vk_success(&g_resil);
+    pthread_mutex_unlock(&g_resil_lock);
     c->timing.host_after_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     if (c->timing_pool && c->timing.clock.valid) {
         uint64_t pair[4] = {0};

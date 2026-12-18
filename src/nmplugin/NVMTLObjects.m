@@ -5565,11 +5565,12 @@ destinationBytesPerImage:(NSUInteger)img options:(MTLBlitOption)opt {
 @interface NVMTLCommandBuffer (NativeStage2D)
 - (BOOL)nvmtlTryNativeCommit;
 - (void)nvmtlFinishNative:(int)ok;
+- (void)nvmtlFinishNativeStatus:(nvmtl_pm4_status)status;
 @end
 static void nvmtl_native_done_cb(void *user, uint64_t seqno, nvmtl_pm4_status status) {
     (void)seqno;
     NVMTLCommandBuffer *cb = (__bridge_transfer NVMTLCommandBuffer *)user;
-    [cb nvmtlFinishNative:(status == NVMTL_PM4_OK) ? 1 : 0];
+    [cb nvmtlFinishNativeStatus:status];
 }
 #import "NVMTLEventSync.m"
 @implementation NVMTLCommandBuffer
@@ -5939,8 +5940,21 @@ static BOOL nvmtl_cb_writes_surfaces(NVMTLCommandBuffer *cb) {
     // The set itself takes a lock for every operation; only its creation was unguarded. The first-use checks now never fire.
     cb->_resources = [NVMTLResSet new];
     if (nvmtl_vk_cmd_begin(&_q, &cb->_c)) {
-        // WindowServer asserts on this nil ("Failed to get a MTLCommandBuffer"); the cause is the "vk: command buffer
-        // refused" line just above, and for a disabled backend the "disabling backend" line before it.
+        // Phase 2 compositor resilience: WindowServer aborts the desktop session if
+        // -[MTLCommandQueue commandBuffer] returns nil ("Failed to get a MTLCommandBuffer").
+        // Hand WindowServer a synthetic error-carrying command buffer that fails cleanly on commit
+        // with MTLCommandBufferStatusError instead of returning nil.
+        if (nvmtl_vk_use_synthetic_error_cb()) {
+            int vk = 0;
+            const char *stage = NULL;
+            (void)nvmtl_vk_first_fault(&vk, &stage);
+            (void)[cb nvmtlNoteFault:NVMTL_CB_FAULT_LOST vkResult:vk
+                              detail:[NSString stringWithFormat:@"%s", stage ?: "compositor recovery fallback"]];
+            nvlog("queue: command buffer begin FAILED in compositor %s - returning synthetic error CB instead of nil",
+                  getprogname());
+            return cb;
+        }
+        // Non-compositor apps retain the existing refusal contract (nil on backend down).
         nvlog("queue: command buffer begin FAILED in %s - the caller gets nil", getprogname());
         return nil;
     }
@@ -6491,9 +6505,21 @@ static void nvmtl_buffer_sync_out(NVMTLBuffer *b)
 
 @implementation NVMTLCommandBuffer (NativeStage2D)
 - (void)nvmtlFinishNative:(int)ok {
+    [self nvmtlFinishNativeStatus:ok ? NVMTL_PM4_OK : NVMTL_PM4_ERR_TRANSPORT];
+}
+- (void)nvmtlFinishNativeStatus:(nvmtl_pm4_status)status {
+    const int ok = (status == NVMTL_PM4_OK) ? 1 : 0;
     if (!ok) {
-        NSError *err = [NSError errorWithDomain:MTLCommandBufferErrorDomain code:MTLCommandBufferErrorInternal
-            userInfo:@{NSLocalizedDescriptionKey: @"native compute submission failed"}];
+        int fault = NVMTL_CB_FAULT_SUBMIT;
+        NSString *detail = @"native compute submission failed";
+        if (status == NVMTL_PM4_ERR_TRANSPORT) {
+            fault = NVMTL_CB_FAULT_TIMEOUT;
+            detail = @"native compute transport timeout";
+            if (nvmtl_vk_note_native_transport_failure()) {
+                nvlog("native: repeated transport failures; failing closed to RADV for subsequent command buffers");
+            }
+        }
+        NSError *err = [self nvmtlErrorForFault:fault vkResult:0 detail:detail];
         (void)nvmtl_cb_finalize(&_fault, NVMTL_CB_OUTCOME_ERROR);
         [_completionCondition lock];
         if (!_cbError) _cbError = err;
@@ -6511,6 +6537,7 @@ static void nvmtl_buffer_sync_out(NVMTLBuffer *b)
     [self nvmtlFinishCallbacks];
 }
 - (BOOL)nvmtlTryNativeCommit {
+    if (nvmtl_vk_native_fallback_forced()) return NO;
     const BOOL compute_on = nvmtl_vk_native_optin_process() != 0;
     const BOOL blit_on = nvmtl_vk_native_blit_optin_process() != 0;
     if (!compute_on && !blit_on) return NO;
