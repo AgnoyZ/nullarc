@@ -39,10 +39,11 @@ PHXVCNVT_EXPORT int PhxVcnVtProfileSupported(CMFormatDescriptionRef fmt);
 // and VideoToolbox falls back. This is the fail-closed switch until the M2 VCN user client exists.
 PHXVCNVT_EXPORT int PhxVcnVtDecoderAbiAvailable(void);
 
-// The VTVideoDecoder create-instance function handed to VTRegisterVideoDecoderWithInfo. It is a
-// real CMBaseObject; VTVideoDecoderRef is an opaque CMBaseObjectRef in the C surface. Internal to
-// the dylib: VideoToolbox only ever receives the pointer.
-int32_t PhxVcnVtCreateInstance(uint32_t codec, CFAllocatorRef allocator, void **instanceOut);
+// The VTVideoDecoder create-instance function handed to VTRegisterVideoDecoderWithInfo and
+// dlsym'd by the static CoreMedia plug-in bundle (PhxVcnVideoDecoder.bundle). It returns a real
+// CMBaseObject; VTVideoDecoderRef is an opaque CMBaseObjectRef in the C surface.
+PHXVCNVT_EXPORT int32_t PhxVcnVtCreateInstance(uint32_t codec, CFAllocatorRef allocator,
+                                               void **instanceOut);
 
 // Internal (not exported): optional codec kill switches and VP9/AV1 format-description parser
 // shared between phxvcnvt.m and phxvcnvt_decoder.mm.
