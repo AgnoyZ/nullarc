@@ -50,8 +50,12 @@ public:
     uint32_t lastInputPacking = 0;
     uint32_t lastOutputBitDepth = 0;
     uint32_t lastCtxSwizzle = 0;
+    bool failSubmit = false;
+    bool failAllocate = false;
 
     Buffer allocate(uint64_t size, uint32_t alignment) override {
+        if (failAllocate)
+            return Buffer{};
         const uint64_t a = alignment ? alignment : 4096u;
         nextVa = (nextVa + a - 1ull) & ~(a - 1ull);
         auto al = std::make_unique<Alloc>();
@@ -80,6 +84,8 @@ public:
     }
 
     int submit(const uint32_t *ib, uint32_t dwords, uint32_t &seqOut) override {
+        if (failSubmit)
+            return -5;
         assert(dwords >= 4u && ib[2] == kEngineTypeEncode);
         uint32_t pos = 4u;
         bool isEncode = false;
@@ -157,6 +163,7 @@ struct EmittedSample {
 
 struct CaptureCtx {
     std::vector<EmittedSample> samples;
+    std::vector<OSStatus> statuses;
     OSStatus lastStatus = noErr;
     std::vector<uint8_t> hevcSps;
 };
@@ -165,6 +172,7 @@ void onEncodedFrame(void *refCon, void *, OSStatus status, VTEncodeInfoFlags,
                     CMSampleBufferRef sb) {
     auto *ctx = static_cast<CaptureCtx *>(refCon);
     ctx->lastStatus = status;
+    ctx->statuses.push_back(status);
     if (status != noErr || !sb)
         return;
 
@@ -399,6 +407,103 @@ void runHevcMain10Session(VtMockEncodeTransport &transport) {
     assert(transport.lastCtxSwizzle == kRecSwizzle10BitVcn4);
 }
 
+// Stage 3C-2 regression: encEncodeFrame() MUST return noErr after calling
+// VTEncoderSessionEmitEncodedFrame(..., errStatus, 0, nullptr). Returning a non-zero OSStatus after
+// emitting causes VideoToolbox to double-claim the already-completed frame token (logging
+// "Unrecognised VTVideoEncoderFrame token") and surface an error from VTCompressionSessionEncodeFrame
+// in addition to delivering the error status via the output callback.
+void runEncoderErrorPathTokenContract(VtMockEncodeTransport &transport) {
+    // Case 1: openEncoderLocked() fails on frame 0 (e.g., transport allocation / session open failure)
+    // -> frame 0 and subsequent frames hit s->failed, emit malfunction error once per frame, and
+    // VTCompressionSessionEncodeFrame still receives noErr from encEncodeFrame().
+    {
+        CaptureCtx cap;
+        const void *specKeys[1] = {
+            kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder,
+        };
+        const void *specVals[1] = {kCFBooleanTrue};
+        CFDictionaryRef spec = CFDictionaryCreate(kCFAllocatorDefault, specKeys, specVals, 1,
+                                                  &kCFTypeDictionaryKeyCallBacks,
+                                                  &kCFTypeDictionaryValueCallBacks);
+        VTCompressionSessionRef session = nullptr;
+        OSStatus st = VTCompressionSessionCreate(kCFAllocatorDefault, 640, 360,
+                                                 kCMVideoCodecType_HEVC, spec, nullptr,
+                                                 kCFAllocatorDefault, &onEncodedFrame, &cap,
+                                                 &session);
+        CFRelease(spec);
+        assert(st == noErr && session != nullptr);
+        assert(VTCompressionSessionPrepareToEncodeFrames(session) == noErr);
+
+        transport.failAllocate = true;
+        for (int i = 0; i < 4; ++i) {
+            CVPixelBufferRef pb =
+                makeTestPixelBuffer(640, 360, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
+            st = VTCompressionSessionEncodeFrame(session, pb, CMTimeMake(i, 30), CMTimeMake(1, 30),
+                                                 nullptr, nullptr, nullptr);
+            assert(st == noErr);
+            CVPixelBufferRelease(pb);
+        }
+        assert(VTCompressionSessionCompleteFrames(session, kCMTimeInvalid) == noErr);
+        VTCompressionSessionInvalidate(session);
+        CFRelease(session);
+        transport.failAllocate = false;
+
+        assert(cap.samples.empty());
+        assert(cap.statuses.size() == 4u);
+        for (OSStatus s : cap.statuses)
+            assert(s == kVTVideoEncoderMalfunctionErr);
+    }
+
+    // Case 2: session opens cleanly, then per-frame submit fails -> error emitted once per frame
+    // and encEncodeFrame() still returns noErr to VideoToolbox.
+    {
+        CaptureCtx cap;
+        const void *specKeys[1] = {
+            kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder,
+        };
+        const void *specVals[1] = {kCFBooleanTrue};
+        CFDictionaryRef spec = CFDictionaryCreate(kCFAllocatorDefault, specKeys, specVals, 1,
+                                                  &kCFTypeDictionaryKeyCallBacks,
+                                                  &kCFTypeDictionaryValueCallBacks);
+        VTCompressionSessionRef session = nullptr;
+        OSStatus st = VTCompressionSessionCreate(kCFAllocatorDefault, 640, 360,
+                                                 kCMVideoCodecType_H264, spec, nullptr,
+                                                 kCFAllocatorDefault, &onEncodedFrame, &cap,
+                                                 &session);
+        CFRelease(spec);
+        assert(st == noErr && session != nullptr);
+        assert(VTCompressionSessionPrepareToEncodeFrames(session) == noErr);
+
+        // Encode frame 0 cleanly to open the encoder session.
+        CVPixelBufferRef pb0 =
+            makeTestPixelBuffer(640, 360, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
+        assert(VTCompressionSessionEncodeFrame(session, pb0, CMTimeMake(0, 30), CMTimeMake(1, 30),
+                                               nullptr, nullptr, nullptr) == noErr);
+        CVPixelBufferRelease(pb0);
+
+        // Now fail transport submit for frames 1 and 2.
+        transport.failSubmit = true;
+        for (int i = 1; i <= 2; ++i) {
+            CVPixelBufferRef pb =
+                makeTestPixelBuffer(640, 360, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
+            st = VTCompressionSessionEncodeFrame(session, pb, CMTimeMake(i, 30), CMTimeMake(1, 30),
+                                                 nullptr, nullptr, nullptr);
+            assert(st == noErr);
+            CVPixelBufferRelease(pb);
+        }
+        transport.failSubmit = false;
+        assert(VTCompressionSessionCompleteFrames(session, kCMTimeInvalid) == noErr);
+        VTCompressionSessionInvalidate(session);
+        CFRelease(session);
+
+        assert(cap.samples.size() == 1u);
+        assert(cap.statuses.size() == 3u);
+        assert(cap.statuses[0] == noErr);
+        assert(cap.statuses[1] == kVTVideoEncoderMalfunctionErr);
+        assert(cap.statuses[2] == kVTVideoEncoderMalfunctionErr);
+    }
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
@@ -431,6 +536,7 @@ int main(int argc, char **argv) {
     runCodecSession(kCMVideoCodecType_H264, transport);
     runCodecSession(kCMVideoCodecType_HEVC, transport);
     runHevcMain10Session(transport);
+    runEncoderErrorPathTokenContract(transport);
 
     assert(calls(kCMVideoCodecType_H264) >= 1u);
     assert(calls(kCMVideoCodecType_HEVC) >= 1u);

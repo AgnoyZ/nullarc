@@ -2314,6 +2314,17 @@ void PhxBringup::publishVcnProps() {
     setProperty("phx-vcn-gpuvm-faults", static_cast<unsigned long long>(vcn_.boFaults()), 64);
     // The breadcrumb of the last state-machine step, so a wedged create/submit says exactly where it stopped.
     setProperty("phx-vcn-last-step", static_cast<unsigned long long>(vcn_.lastStep()), 32);
+    // Stage 3C-2 observability: publish the latched post-timeout register/MMHUB snapshot so a wedge stays
+    // readable in ioreg even after kern.msgbuf rollover or unified-log filtering.
+    const phx::vcn::TimeoutDiagSnapshot td = vcnHw_.timeoutDiag_.snapshot();
+    setProperty("phx-vcn-timeout-seq", static_cast<unsigned long long>(td.seq), 32);
+    setProperty("phx-vcn-timeout-rptr", static_cast<unsigned long long>(td.rptr), 32);
+    setProperty("phx-vcn-timeout-wptr", static_cast<unsigned long long>(td.wptr), 32);
+    setProperty("phx-vcn-timeout-status", static_cast<unsigned long long>(td.status), 32);
+    setProperty("phx-vcn-timeout-vcpu", static_cast<unsigned long long>(td.vcpu), 32);
+    setProperty("phx-vcn-timeout-pwr", static_cast<unsigned long long>(td.pwr), 32);
+    setProperty("phx-vcn-timeout-mmhub-fault", static_cast<unsigned long long>(td.mmhubFault), 32);
+    setProperty("phx-vcn-timeout-mmhub-addr", static_cast<unsigned long long>(td.mmhubAddr), 64);
     // Coherent-MC arena outcome. initArenaRegion runs under the Device lock and only records the result, so report
     // it once here (unlocked): 1 = pool ready (off/bytes/mc published), 2 = refused on this geometry.
     if (!vcnHw_.arenaReported_ && (vcnHw_.arenasInit_ || vcnHw_.arenaRefused_)) {
@@ -2824,7 +2835,8 @@ phx::Status PhxBringup::VcnHw::programMmhubVmid(uint32_t vmid, uint64_t rootPhys
 }
 
 // Called by Device::wait() on a timeout, before recover(). Reads the wedged engine's state and the MMHUB fault
-// registers. Deliberately never reads 0x1A751 (reading it would take the ENG0 lock).
+// registers, latches the snapshot for IORegistry (phx-vcn-timeout-*), and logs it. Deliberately never reads
+// 0x1A751 (reading it would take the ENG0 lock).
 void PhxBringup::VcnHw::logTimeoutDiag(uint32_t seq) {
     if (!d) return;
     using namespace phx::vcn;
@@ -2838,6 +2850,8 @@ void PhxBringup::VcnHw::logTimeoutDiag(uint32_t seq) {
     (void)rd(kMmhubFaultStatus, &fault);
     (void)rd(kMmhubFaultAddrLo, &faultLo);
     (void)rd(kMmhubFaultAddrHi, &faultHi);
+    const uint64_t faultAddr = (static_cast<uint64_t>(faultHi) << 32) | faultLo;
+    timeoutDiag_.record(seq, rptr, wptr, status, vcpu, pwr, fault, faultAddr);
     IOLog("PhxBringup: vcn: wait timeout seq=%u rptr=%u wptr=%u status=0x%08x vcpu=0x%08x pwr=0x%08x "
           "mmhub_fault=0x%08x addr=0x%08x%08x\n",
           seq, rptr, wptr, status, vcpu, pwr, fault, faultHi, faultLo);
@@ -3000,7 +3014,6 @@ void PhxBringup::VcnHw::destroyCoherentPt() {
         }
         b = VcnBo{};
     }
-    vaAlloc_.reset();
     coherentPt_.destroy();
     if (umaHeld_) {
         const phx::Status st = d ? d->uma_.free(kVcnUmaOwnerId, umaAlloc_.slot, umaAlloc_.serial, 0)
@@ -3228,9 +3241,12 @@ uint64_t PhxBringup::VcnHw::gpuVmPoolBytes() const {
     return d->uma_.freeBytes();
 }
 
-// Stage 1 dynamic VCN GPUVM BO backing + shared-table mapping. Runs with NO Device lock held; the gate only
-// serializes table mutations (it is released around nothing blocking — no phx_os_mutex is held over any
-// phx_os_mem_alloc/mem_free). High-UMA is the primary backing; PHX_OS_MEM_SYS_PAGES is the fallback.
+// Stage 3C-2 Option 1 dynamic VCN GPUVM BO backing + shared-table mapping. Runs with NO Device lock held;
+// the gate only serializes table mutations (no phx_os_mutex is held over any blocking op). High-UMA is the
+// ONLY admitted backing: each BO gets its own real, disjoint, 4 KiB-aligned FB MC address (`va = a.mcBase =
+// fbMcBase_ + a.vramOffset`) and is mapped into the shared 4-level page table via `mapLocal(va, a.physBase,
+// bytes)`. Non-high-UMA / `PHXN_VCN_BO_F_NO_HIGH_UMA` requests fail closed with Status::NoMemory so we never
+// emit an untranslated VA outside the FB MC aperture while UEFI leaves MMHUB SYSTEM_ACCESS_MODE=0.
 phx::Status PhxBringup::VcnHw::gpuVmMap(uint32_t id, uint64_t bytes, uint64_t align, uint32_t flags,
                                          uint64_t *vaOut, uint64_t *bytesOut) {
     if (!d || !vaOut || !bytesOut || !id || bytes == 0 || (bytes & 4095ull) || bytes > PHXN_VCN_MAX_BO_BYTES)
@@ -3256,39 +3272,26 @@ phx::Status PhxBringup::VcnHw::gpuVmMap(uint32_t id, uint64_t bytes, uint64_t al
         return phx::Status::NoResources;
     }
 
-    bool highUma = false;
-    phx::uma::HighUmaAllocator::Allocation a{};
-    phx_os_mem *mem = nullptr;
-    if (!(flags & PHXN_VCN_BO_F_NO_HIGH_UMA) && d->uma_.mode() >= 1) {
-        if (d->uma_.alloc(kVcnGpuVmUmaOwnerId, bytes, align, &a) == phx::Status::Ok &&
-            a.bytes >= bytes && a.physBase != 0) {
-            highUma = true;
-        }
+    // Fail closed if non-high-UMA / SYS_PAGES fallback was requested or the high-UMA pool is unavailable:
+    // never emit an untranslated VA outside the hardware-proven FB MC aperture.
+    if ((flags & PHXN_VCN_BO_F_NO_HIGH_UMA) || d->uma_.mode() < 1) {
+        vcnVmGateEnd();
+        return phx::Status::NoMemory;
     }
-    if (!highUma) {
-        if (!d->os_ || phx_os_mem_alloc(d->os_, PHX_OS_MEM_SYS_PAGES, bytes, 4096ull, &mem) != 0 || !mem) {
-            vcnVmGateEnd();
-            return phx::Status::NoMemory;
-        }
-        struct phx_os_mem_info info;
-        if (phx_os_mem_info(d->os_, mem, 0, &info) != 0 || !info.kva) {
-            phx_os_mem_free(d->os_, mem);
-            vcnVmGateEnd();
-            return phx::Status::NoMemory;
-        }
-        // Zero the fresh BO (the high-UMA allocator zeroes its own range; SYS_PAGES are not guaranteed zero).
-        memset(info.kva, 0, static_cast<size_t>(bytes));
-        phx::atomic_mfence();
+    phx::uma::HighUmaAllocator::Allocation a{};
+    if (d->uma_.alloc(kVcnGpuVmUmaOwnerId, bytes, align, &a) != phx::Status::Ok ||
+        a.bytes < bytes || a.physBase == 0 || a.mcBase == 0) {
+        vcnVmGateEnd();
+        return phx::Status::NoMemory;
     }
     uint64_t va = 0;
-    phx::Status st = vaAlloc_.alloc(bytes, align, &va);
+    phx::Status st = phx::vcn::resolveHighUmaMcIdentityVa(
+        d->fbMcBase_, d->fbSize_, a.vramOffset, a.mcBase, bytes, align, &va);
     if (st == phx::Status::Ok) {
-        st = highUma ? coherentPt_.mapLocal(va, a.physBase, bytes) : coherentPt_.mapMem(va, mem, 0, bytes);
-        if (st != phx::Status::Ok) (void)vaAlloc_.free(va, bytes);
+        st = coherentPt_.mapLocal(va, a.physBase, bytes);
     }
     if (st != phx::Status::Ok) {
-        if (highUma) (void)d->uma_.free(kVcnGpuVmUmaOwnerId, a.slot, a.serial, 0);
-        else if (mem && d->os_) phx_os_mem_free(d->os_, mem);
+        (void)d->uma_.free(kVcnGpuVmUmaOwnerId, a.slot, a.serial, 0);
         vcnVmGateEnd();
         return st;
     }
@@ -3297,9 +3300,8 @@ phx::Status PhxBringup::VcnHw::gpuVmMap(uint32_t id, uint64_t bytes, uint64_t al
     slot->id = id;
     slot->va = va;
     slot->bytes = bytes;
-    slot->highUma = highUma;
-    if (highUma) slot->uma = a;
-    else slot->mem = mem;
+    slot->highUma = true;
+    slot->uma = a;
     *vaOut = va;
     *bytesOut = bytes;
     vcnVmGateEnd();
@@ -3342,7 +3344,6 @@ phx::Status PhxBringup::VcnHw::gpuVmFreeBacking(uint32_t id, bool quarantine) {
         vcnVmGateEnd();
         return phx::Status::Ok;
     }
-    const uint64_t va = b->va, bytes = b->bytes;
     const bool highUma = b->highUma;
     const phx::uma::HighUmaAllocator::Allocation a = b->uma;
     phx_os_mem *mem = b->mem;
@@ -3353,7 +3354,6 @@ phx::Status PhxBringup::VcnHw::gpuVmFreeBacking(uint32_t id, bool quarantine) {
     } else if (mem && d && d->os_) {
         phx_os_mem_free(d->os_, mem);
     }
-    if (st == phx::Status::Ok || st == phx::Status::NotFound) (void)vaAlloc_.free(va, bytes);
     vcnVmGateEnd();
     return st;
 }

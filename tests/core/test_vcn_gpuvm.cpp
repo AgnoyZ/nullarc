@@ -62,9 +62,17 @@ struct FakeBackend final : public vcn::Backend {
         std::vector<uint8_t> data;   // populated only for BOs <= 4 MiB (copy tests)
     };
     Bo bos[PHXN_VCN_MAX_TOTAL_BO]{};
-    uint64_t nextVa = vcn::kVcnGpuVmVaBase;
+    // Stage 3C-2 Option 1: high-UMA dynamic BOs receive MC-identity VAs in the FB MC aperture
+    // [fbMcBase + 256 MiB, fbMcBase + 4 GiB - 64 MiB) = [0x80_1000_0000, 0x80_FC00_0000).
+    static constexpr uint64_t kFbMcBase = 0x8000000000ull;
+    static constexpr uint64_t kFbSize = 4ull << 30;
+    static constexpr uint64_t kHighUmaStart = kFbMcBase + (256ull << 20);
+    static constexpr uint64_t kHighUmaEnd = kFbMcBase + kFbSize - (64ull << 20);
+    uint64_t nextVa = kHighUmaStart;
     uint32_t mapCalls = 0, unmapPtCalls = 0, freeCalls = 0, freeQuarantineCalls = 0, invalidateCalls = 0;
     uint32_t copyCalls = 0;
+    uint32_t diagCalls = 0;
+    vcn::TimeoutDiagLatch timeoutDiag;
     std::vector<uint32_t> invalidateMasks;
     std::vector<std::string> order;   // ordered "map:<id>", "unmap:<id>", "inv:<mask>", "free:<id>", "quar:<id>"
 
@@ -86,6 +94,10 @@ struct FakeBackend final : public vcn::Backend {
         return Status::Ok;
     }
     uint32_t fenceValue() override { return fence.load(std::memory_order_acquire); }
+    void logTimeoutDiag(uint32_t seq) override {
+        diagCalls++;
+        timeoutDiag.record(seq, rptr, rptr + 64u, 0x00000002u, 0x00000101u, 0x00000105u, 0x0u, 0x0ull);
+    }
 
     // coherent arena minimal (for the backward-compatibility create check)
     bool arenaOn = true;
@@ -108,18 +120,24 @@ struct FakeBackend final : public vcn::Backend {
         mapCalls++;
         order.push_back("map:" + std::to_string(id));
         if (failMap) return Status::NoMemory;
+        // Stage 3C-2 Option 1: fail closed on PHXN_VCN_BO_F_NO_HIGH_UMA / SYS_PAGES fallback.
+        if (flags & PHXN_VCN_BO_F_NO_HIGH_UMA) return Status::NoMemory;
         if (align == 0) align = 4096;
         for (auto &b : bos) {
             if (b.used) continue;
             const uint64_t va = (nextVa + align - 1) & ~(align - 1);
+            if (va < kHighUmaStart || bytes > kHighUmaEnd - va) return Status::NoMemory;
+            const uint64_t vramOffset = va - kFbMcBase;
+            uint64_t resolvedVa = 0;
+            const Status rv = vcn::resolveHighUmaMcIdentityVa(
+                kFbMcBase, kFbSize, vramOffset, va, bytes, align, &resolvedVa);
+            if (rv != Status::Ok) return rv;
             b = Bo{};
-            b.used = true; b.id = id; b.va = va; b.bytes = bytes; b.mapped = true;
+            b.used = true; b.id = id; b.va = resolvedVa; b.bytes = bytes; b.mapped = true;
             if (bytes <= (4ull << 20)) b.data.assign(static_cast<size_t>(bytes), 0);
-            nextVa = va + bytes;
-            if (va & (align - 1)) return Status::BadArgument;
-            *vaOut = va;
+            nextVa = resolvedVa + bytes;
+            *vaOut = resolvedVa;
             *bytesOut = bytes;
-            (void)flags;
             return Status::Ok;
         }
         return Status::NoResources;
@@ -292,7 +310,7 @@ static void testLifecycleCopySubmit() {
     CHECK_EQ(rep.status, 0u);
     CHECK_EQ(rep.handle, h);   // out echoes the (device-mapped) context handle passed in
     CHECK(rep.bo_handle >= 1 && rep.bo_handle <= PHXN_VCN_MAX_BO_PER_CONN);
-    CHECK(rep.va >= vcn::kVcnGpuVmVaBase && rep.va < vcn::kVcnGpuVmVaBase + vcn::kVcnGpuVmVaBytes);
+    CHECK(rep.va >= FakeBackend::kHighUmaStart && rep.va + rep.size <= FakeBackend::kHighUmaEnd);
     CHECK_EQ(rep.va & 4095ull, 0ull);
     CHECK_EQ(rep.size, 8192ull);
     const uint32_t dataBo = rep.bo_handle;
@@ -507,6 +525,61 @@ static void testFailureRollback() {
     CHECK(d.dev.release(1, h) == Status::Ok);
 }
 
+static void testNoHighUmaRefusedAndTimeoutLatch() {
+    // Stage 3C-2 Option 1: PHXN_VCN_BO_F_NO_HIGH_UMA fails closed (Status::NoMemory) without leaking slots.
+    {
+        Dev d(true);
+        const uint32_t h = d.create(1);
+        phxn_vcn_bo rep{};
+        CHECK(createBo(d.dev, 1, h, 4096,
+                       PHXN_VCN_BO_F_READ | PHXN_VCN_BO_F_WRITE | PHXN_VCN_BO_F_NO_HIGH_UMA, &rep) ==
+              Status::NoMemory);
+        CHECK_EQ(rep.status, static_cast<uint32_t>(Status::NoMemory));
+        CHECK_EQ(rep.va, 0ull);
+        CHECK_EQ(rep.bo_handle, 0u);
+        CHECK_EQ(d.dev.boActive(), 0u);
+        CHECK_EQ(d.dev.boBytes(), 0ull);
+        CHECK_EQ(d.be.invalidateCalls, 0u);
+        CHECK(d.dev.release(1, h) == Status::Ok);
+    }
+    // Stage 3C-2 observability: a wait timeout sets lastStep=30 and populates the TimeoutDiagLatch snapshot.
+    {
+        Dev d(true);
+        const uint32_t h = d.create(1);
+        phxn_vcn_bo execRep{};
+        CHECK(createBo(d.dev, 1, h, 4096, PHXN_VCN_BO_F_EXEC | PHXN_VCN_BO_F_READ | PHXN_VCN_BO_F_WRITE,
+                       &execRep) == Status::Ok);
+        phxn_vcn_submit_in sin{};
+        sin.handle = h;
+        sin.ib_dwords = 8;
+        sin.timeout_ms = 1000;
+        sin.ib_va = execRep.va;
+        phxn_vcn_submit_out sout{};
+        CHECK(d.dev.submit(1, sin, false, true, &sout) == Status::Ok);
+
+        CHECK(!d.be.timeoutDiag.snapshot().valid);
+        phxn_vcn_wait_in wi{};
+        wi.handle = h;
+        wi.fence_seq = sout.fence_seq;
+        wi.timeout_ms = 1;
+        phxn_vcn_wait_out wo{};
+        CHECK(d.dev.wait(1, wi, true, &wo) == Status::Timeout);
+        CHECK_EQ(d.dev.lastStep(), 30u);
+        CHECK_EQ(d.be.diagCalls, 1u);
+        const vcn::TimeoutDiagSnapshot td = d.be.timeoutDiag.snapshot();
+        CHECK(td.valid);
+        CHECK_EQ(td.seq, sout.fence_seq);
+        CHECK_EQ(td.rptr, d.be.rptr);
+        CHECK_EQ(td.wptr, d.be.rptr + 64u);
+        CHECK_EQ(td.status, 0x00000002u);
+        CHECK_EQ(td.vcpu, 0x00000101u);
+        CHECK_EQ(td.pwr, 0x00000105u);
+        CHECK_EQ(td.mmhubFault, 0u);
+        CHECK_EQ(td.mmhubAddr, 0ull);
+        CHECK(d.dev.release(1, h) == Status::Ok);
+    }
+}
+
 static void testQuarantineDmaLive() {
     // In-flight BO free -> DMA-live quarantine (no unmap/free); context release quarantines the rest.
     {
@@ -651,19 +724,37 @@ static void testShellSourceContracts() {
     CHECK(!has(inv, "kMmhubSysAperLow"));
     CHECK(!has(inv, "kMmhubMxL1TlbCntl"));
     CHECK(!has(inv, "kMmhubAgpBase"));
-    // Backing: high-UMA primary, SYS_PAGES fallback; quarantine never frees.
+    // Stage 3C-2 Option 1 backing: high-UMA only with MC-identity VA (va = a.mcBase = fbMcBase + a.vramOffset),
+    // fail-closed on PHXN_VCN_BO_F_NO_HIGH_UMA / SYS_PAGES fallback; quarantine never frees.
     const std::string mapFn = bodyOf(svc, "phx::Status PhxBringup::VcnHw::gpuVmMap(");
     CHECK(!mapFn.empty());
     CHECK(has(mapFn, "kVcnGpuVmUmaOwnerId"));
-    CHECK(has(mapFn, "PHX_OS_MEM_SYS_PAGES"));
+    CHECK(has(mapFn, "PHXN_VCN_BO_F_NO_HIGH_UMA"));
+    CHECK(has(mapFn, "resolveHighUmaMcIdentityVa"));
+    CHECK(has(mapFn, "a.mcBase"));
     CHECK(has(mapFn, "coherentPt_.mapLocal"));
-    CHECK(has(mapFn, "coherentPt_.mapMem"));
-    CHECK(has(mapFn, "vaAlloc_.alloc"));
+    CHECK(!has(mapFn, "PHX_OS_MEM_SYS_PAGES"));
+    CHECK(!has(mapFn, "coherentPt_.mapMem"));
+    CHECK(!has(mapFn, "vaAlloc_.alloc"));
     const std::string freeFn = bodyOf(svc, "phx::Status PhxBringup::VcnHw::gpuVmFreeBacking(");
     CHECK(!freeFn.empty());
     CHECK(has(freeFn, "b->quarantined = true;"));
     CHECK(freeFn.find("if (quarantine)") < freeFn.find("d->uma_.free("));
-    CHECK(has(freeFn, "vaAlloc_.free"));
+    CHECK(!has(freeFn, "vaAlloc_.free"));
+    // Stage 3C-2 observability: logTimeoutDiag latches snapshot and publishVcnProps exports phx-vcn-timeout-*.
+    const std::string diagFn = bodyOf(svc, "void PhxBringup::VcnHw::logTimeoutDiag(");
+    CHECK(!diagFn.empty());
+    CHECK(has(diagFn, "timeoutDiag_.record("));
+    const std::string pubFn = bodyOf(svc, "void PhxBringup::publishVcnProps(");
+    CHECK(!pubFn.empty());
+    CHECK(has(pubFn, "phx-vcn-timeout-seq"));
+    CHECK(has(pubFn, "phx-vcn-timeout-rptr"));
+    CHECK(has(pubFn, "phx-vcn-timeout-wptr"));
+    CHECK(has(pubFn, "phx-vcn-timeout-status"));
+    CHECK(has(pubFn, "phx-vcn-timeout-vcpu"));
+    CHECK(has(pubFn, "phx-vcn-timeout-pwr"));
+    CHECK(has(pubFn, "phx-vcn-timeout-mmhub-fault"));
+    CHECK(has(pubFn, "phx-vcn-timeout-mmhub-addr"));
 
     const std::string cl = readAll(sourcePath("src/phxbringup/v2/PhxNativeClient.cpp"));
     CHECK(!cl.empty());
@@ -692,6 +783,7 @@ int main() {
     testLifecycleCopySubmit();
     testQuotas();
     testFailureRollback();
+    testNoHighUmaRefusedAndTimeoutLatch();
     testQuarantineDmaLive();
     testShellSourceContracts();
     printf("test_vcn_gpuvm: OK\n");
