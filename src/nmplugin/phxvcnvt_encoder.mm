@@ -731,13 +731,13 @@ OSStatus encEncodeFrame(VTVideoEncoderRef e, VTEncoderFrameRef frame, CVImageBuf
         if (ost != noErr) {
             s->failed = true;
             VTEncoderSessionEmitEncodedFrame(s->vtSession, frame, ost, 0, nullptr);
-            return ost;
+            return noErr;
         }
     }
     if (s->failed) {
         VTEncoderSessionEmitEncodedFrame(s->vtSession, frame, kVTVideoEncoderMalfunctionErr, 0,
                                          nullptr);
-        return kVTVideoEncoderMalfunctionErr;
+        return noErr;
     }
 
     bool forceKey = false;
@@ -750,7 +750,7 @@ OSStatus encEncodeFrame(VTVideoEncoderRef e, VTEncoderFrameRef frame, CVImageBuf
     if (lockRc != kCVReturnSuccess) {
         VTEncoderSessionEmitEncodedFrame(s->vtSession, frame, kVTVideoEncoderMalfunctionErr, 0,
                                          nullptr);
-        return kVTVideoEncoderMalfunctionErr;
+        return noErr;
     }
 
     phx_vcn::EncodeFrameInput in{};
@@ -780,7 +780,7 @@ OSStatus encEncodeFrame(VTVideoEncoderRef e, VTEncoderFrameRef frame, CVImageBuf
     if (encRc != 0 || out.annexB.empty()) {
         VTEncoderSessionEmitEncodedFrame(s->vtSession, frame, kVTVideoEncoderMalfunctionErr, 0,
                                          nullptr);
-        return kVTVideoEncoderMalfunctionErr;
+        return noErr;
     }
 
     const std::vector<uint8_t> avcc =
@@ -788,13 +788,13 @@ OSStatus encEncodeFrame(VTVideoEncoderRef e, VTEncoderFrameRef frame, CVImageBuf
     if (avcc.empty()) {
         VTEncoderSessionEmitEncodedFrame(s->vtSession, frame, kVTVideoEncoderMalfunctionErr, 0,
                                          nullptr);
-        return kVTVideoEncoderMalfunctionErr;
+        return noErr;
     }
 
     void *buf = malloc(avcc.size());
     if (!buf) {
         VTEncoderSessionEmitEncodedFrame(s->vtSession, frame, kVTAllocationFailedErr, 0, nullptr);
-        return kVTAllocationFailedErr;
+        return noErr;
     }
     memcpy(buf, avcc.data(), avcc.size());
 
@@ -805,7 +805,7 @@ OSStatus encEncodeFrame(VTVideoEncoderRef e, VTEncoderFrameRef frame, CVImageBuf
     if (st != noErr) {
         free(buf);
         VTEncoderSessionEmitEncodedFrame(s->vtSession, frame, st, 0, nullptr);
-        return st;
+        return noErr;
     }
 
     CMSampleBufferRef sb = nullptr;
@@ -839,7 +839,9 @@ OSStatus encEncodeFrame(VTVideoEncoderRef e, VTEncoderFrameRef frame, CVImageBuf
 
     if (infoFlagsOut)
         *infoFlagsOut = 0;  // synchronous emit
-    return st;
+    // Frame token ownership was transferred to VideoToolbox by VTEncoderSessionEmitEncodedFrame;
+    // always return noErr so VT never attempts to double-claim/fail the same token.
+    return noErr;
 }
 
 OSStatus encCompleteFrames(VTVideoEncoderRef e, CMTime until) {

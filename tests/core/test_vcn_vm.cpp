@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: MIT
-// test_vcn_vm.cpp — Stage 1 mutable shared VCN 4-level page table and per-BO VA allocator (host-only, ASan+UBSan).
+// test_vcn_vm.cpp — Stage 1/3C-2 mutable shared VCN 4-level page table, MC-identity VA resolution,
+// timeout diagnostic latch, and per-BO VA allocator (host-only, ASan+UBSan).
 //
 // Covers:
 //   * VcnVaAllocator bounds/alignment/overlap/reuse/full-table/overflow refusals;
+//   * Stage 3C-2 Option 1 MC-identity VA policy (resolveHighUmaMcIdentityVa: va == fbMcBase + vramOffset,
+//     disjoint high-UMA allocations, quarantine preservation, non-MC/misaligned/OOB refusals);
+//   * TimeoutDiagLatch record/snapshot/reset semantics;
 //   * mutable VcnVmTable mapLocal/mapMem/unmap/remap on the shared root, PTE/PDE policy (kLocalRw / kSysPage,
 //     kPdeFlags=7, MTYPE=4), scatter-gather SYS_PAGES resolution, per-line cache flush visibility;
 //   * overlap refusal, argument/range validation, rollback on table-chunk allocation failure, clean destroy.
@@ -11,6 +15,7 @@
 
 #include "os_sim_harness.h"
 
+#include "PhxUmaPool.h"
 #include "phx_vm.h"
 #include "vcn/vcn_vm.h"
 
@@ -236,12 +241,138 @@ static void testRollbackOnChunkFailure(phx_os_ctx *os) {
     pt.destroy();
 }
 
+static void testHighUmaMcIdentityPolicy(phx_os_ctx *os) {
+    // Live Radeon 780M geometry: 4 GiB FB at MC 0x80_0000_0000 (512 GiB), PA 0x7_8000_0000 (30 GiB),
+    // high-UMA window [256 MiB, 4 GiB - 64 MiB) -> MC [0x80_1000_0000, 0x80_FC00_0000).
+    constexpr uint64_t kFbMc = 0x8000000000ull;
+    constexpr uint64_t kFbPhys = 0x780000000ull;
+    constexpr uint64_t kFbSize = 4ull << 30;
+    constexpr uint64_t kBar0 = 256ull << 20;
+    constexpr uint64_t kOwner = 0x56434E47ull;
+
+    phx::uma::Geometry geom{kFbMc, kFbPhys, kFbSize, kBar0};
+    phx::uma::Range win{kBar0, kFbSize - kBar0 - (64ull << 20)};
+    phx::uma::Range disc{kFbSize - (64ull << 20), 64ull << 10};
+    phx::uma::HighUmaAllocator pool;
+    CHECK(pool.admit(geom, win, disc, phx::uma::HostExclusionStatus::ReservedTypeOnly, true));
+
+    VcnVmTable pt;
+    CHECK(pt.init(os) == Status::Ok);
+
+    // Three disjoint high-UMA allocations with different alignments: each receives va == fbMcBase + vramOffset
+    // and maps cleanly into the shared 4-level page table via mapLocal(va, physBase, bytes).
+    phx::uma::HighUmaAllocator::Allocation a1{}, a2{}, a3{};
+    CHECK(pool.allocate(kOwner, 4096, 4096, a1));
+    CHECK(pool.allocate(kOwner, 8192, 65536, a2));
+    CHECK(pool.allocate(kOwner, 16384, 4096, a3));
+    uint64_t va1 = 0, va2 = 0, va3 = 0;
+    CHECK(resolveHighUmaMcIdentityVa(kFbMc, kFbSize, a1.vramOffset, a1.mcBase, a1.bytes, 4096, &va1) == Status::Ok);
+    CHECK(resolveHighUmaMcIdentityVa(kFbMc, kFbSize, a2.vramOffset, a2.mcBase, a2.bytes, 65536, &va2) == Status::Ok);
+    CHECK(resolveHighUmaMcIdentityVa(kFbMc, kFbSize, a3.vramOffset, a3.mcBase, a3.bytes, 4096, &va3) == Status::Ok);
+    CHECK_EQ(va1, kFbMc + a1.vramOffset);
+    CHECK_EQ(va2, kFbMc + a2.vramOffset);
+    CHECK_EQ(va3, kFbMc + a3.vramOffset);
+    CHECK(va1 >= kFbMc + kBar0 && va1 + a1.bytes <= kFbMc + kFbSize);
+    CHECK(va2 >= kFbMc + kBar0 && va2 + a2.bytes <= kFbMc + kFbSize);
+    CHECK(va3 >= kFbMc + kBar0 && va3 + a3.bytes <= kFbMc + kFbSize);
+    CHECK(va1 + a1.bytes <= va2 || va2 + a2.bytes <= va1);
+    CHECK(va2 + a2.bytes <= va3 || va3 + a3.bytes <= va2);
+    CHECK(va1 + a1.bytes <= va3 || va3 + a3.bytes <= va1);
+    CHECK_EQ(va2 & 65535ull, 0ull);
+    CHECK(pt.mapLocal(va1, a1.physBase, a1.bytes) == Status::Ok);
+    CHECK(pt.mapLocal(va2, a2.physBase, a2.bytes) == Status::Ok);
+    CHECK(pt.mapLocal(va3, a3.physBase, a3.bytes) == Status::Ok);
+    CHECK_EQ(pt.readEntry(va1, 3), vm::encode(a1.physBase, vm::kLocalRw));
+    CHECK_EQ(pt.readEntry(va2, 3), vm::encode(a2.physBase, vm::kLocalRw));
+    CHECK_EQ(pt.readEntry(va3, 3), vm::encode(a3.physBase, vm::kLocalRw));
+
+    // Freeing a2 unmaps its PTEs and returns its range; a fresh allocation can reuse it cleanly without overlap.
+    CHECK(pt.unmap(va2, a2.bytes) == Status::Ok);
+    CHECK_EQ(pt.readEntry(va2, 3), 0ull);
+    CHECK(pool.release(kOwner, a2.slot, a2.serial));
+    phx::uma::HighUmaAllocator::Allocation a2b{};
+    CHECK(pool.allocate(kOwner, 8192, 65536, a2b));
+    uint64_t va2b = 0;
+    CHECK(resolveHighUmaMcIdentityVa(kFbMc, kFbSize, a2b.vramOffset, a2b.mcBase, a2b.bytes, 65536, &va2b) == Status::Ok);
+    CHECK_EQ(va2b, kFbMc + a2b.vramOffset);
+    CHECK(pt.mapLocal(va2b, a2b.physBase, a2b.bytes) == Status::Ok);
+
+    // Quarantine preservation: quarantining a1 keeps its PTE and backing intact and blocks reuse/release.
+    CHECK(pool.quarantine(kOwner, a1.slot, a1.serial));
+    CHECK(!pool.release(kOwner, a1.slot, a1.serial));
+    CHECK_EQ(pt.readEntry(va1, 3), vm::encode(a1.physBase, vm::kLocalRw));
+
+    // Fail-closed validation refusals for resolveHighUmaMcIdentityVa.
+    uint64_t badVa = 0;
+    CHECK(resolveHighUmaMcIdentityVa(kFbMc, kFbSize, a3.vramOffset, a3.mcBase, a3.bytes, 4096, nullptr) ==
+          Status::BadArgument);
+    CHECK(resolveHighUmaMcIdentityVa(0, kFbSize, a3.vramOffset, a3.mcBase, a3.bytes, 4096, &badVa) ==
+          Status::BadArgument);
+    CHECK(resolveHighUmaMcIdentityVa(kFbMc, 0, a3.vramOffset, a3.mcBase, a3.bytes, 4096, &badVa) ==
+          Status::BadArgument);
+    CHECK(resolveHighUmaMcIdentityVa(kFbMc, kFbSize, a3.vramOffset, kVcnGpuVmVaBase, a3.bytes, 4096, &badVa) ==
+          Status::BadArgument);   // non-MC 1 TiB VA refused
+    CHECK(resolveHighUmaMcIdentityVa(kFbMc, kFbSize, kFbSize - 4096, kFbMc + kFbSize - 4096, 8192, 4096, &badVa) ==
+          Status::BadArgument);   // crosses FB top
+    CHECK(resolveHighUmaMcIdentityVa(kFbMc, kFbSize, a3.vramOffset, a3.mcBase, 0, 4096, &badVa) ==
+          Status::BadArgument);
+    CHECK(resolveHighUmaMcIdentityVa(kFbMc, kFbSize, a3.vramOffset, a3.mcBase, 1000, 4096, &badVa) ==
+          Status::BadArgument);
+    CHECK(resolveHighUmaMcIdentityVa(kFbMc, kFbSize, a3.vramOffset, a3.mcBase, 4096, 3000, &badVa) ==
+          Status::BadArgument);
+    CHECK_EQ(badVa, 0ull);
+
+    CHECK(pt.unmap(va2b, a2b.bytes) == Status::Ok);
+    CHECK(pt.unmap(va3, a3.bytes) == Status::Ok);
+    pt.destroy();
+}
+
+static void testTimeoutDiagLatch() {
+    TimeoutDiagLatch latch;
+    TimeoutDiagSnapshot s = latch.snapshot();
+    CHECK(!s.valid);
+    CHECK_EQ(s.seq, 0u);
+    CHECK_EQ(s.rptr, 0u);
+    CHECK_EQ(s.wptr, 0u);
+    CHECK_EQ(s.mmhubFault, 0u);
+    CHECK_EQ(s.mmhubAddr, 0ull);
+
+    latch.record(7u, 64u, 128u, 0x00000002u, 0x00000101u, 0x00000105u, 0x12345678u, 0x00008011A00000ull);
+    s = latch.snapshot();
+    CHECK(s.valid);
+    CHECK_EQ(s.seq, 7u);
+    CHECK_EQ(s.rptr, 64u);
+    CHECK_EQ(s.wptr, 128u);
+    CHECK_EQ(s.status, 0x00000002u);
+    CHECK_EQ(s.vcpu, 0x00000101u);
+    CHECK_EQ(s.pwr, 0x00000105u);
+    CHECK_EQ(s.mmhubFault, 0x12345678u);
+    CHECK_EQ(s.mmhubAddr, 0x00008011A00000ull);
+
+    // Subsequent timeout overwrites the latch with the newest snapshot.
+    latch.record(8u, 128u, 192u, 0x00000003u, 0x00000102u, 0x00000105u, 0u, 0ull);
+    s = latch.snapshot();
+    CHECK(s.valid);
+    CHECK_EQ(s.seq, 8u);
+    CHECK_EQ(s.rptr, 128u);
+    CHECK_EQ(s.wptr, 192u);
+    CHECK_EQ(s.mmhubFault, 0u);
+    CHECK_EQ(s.mmhubAddr, 0ull);
+
+    latch.reset();
+    s = latch.snapshot();
+    CHECK(!s.valid);
+    CHECK_EQ(s.seq, 0u);
+}
+
 int main() {
     testVaAllocator();
+    testTimeoutDiagLatch();
     phx_os_ctx *os = makeOs(true);
     testMapLocalAndRemap(os);
     testMapMemScatterGather(os);
     testRollbackOnChunkFailure(os);
+    testHighUmaMcIdentityPolicy(os);
     // The simulator aborts on a leaked phx_os_mem at destroy; every table chunk is owned by the destroyed table.
     uint32_t objects = 0;
     uint64_t bytes = 0;

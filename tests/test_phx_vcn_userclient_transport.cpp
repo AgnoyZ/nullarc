@@ -1013,7 +1013,9 @@ void testDynamicGpuVmLifecycle() {
     assert(a.handle != 0 && b.handle != 0 && a.handle != b.handle);
     assert(a.va != b.va);
     assert((a.va & 4095ull) == 0 && (b.va & 4095ull) == 0);
-    assert(a.va >= 0x0000010000000000ull && a.va < 0x0000011000000000ull);
+    assert(a.va >= 0x0000008010000000ull && a.va < 0x00000080fc000000ull);
+    assert(b.va >= 0x0000008010000000ull && b.va < 0x00000080fc000000ull);
+    assert(a.va + a.size <= b.va || b.va + b.size <= a.va);
     assert(a.cpu && b.cpu && a.size == 4096u && b.size == 8192u);
     assert(kernel.createdVcnBos.size() == 2);
     assert(kernel.vcnBos.at(a.handle).flags == (PHXN_VCN_BO_F_READ | PHXN_VCN_BO_F_WRITE));
@@ -1126,7 +1128,7 @@ void testDynamic4KMain10SurfaceBO() {
     assert(frameBytes == 25067520ull);
     Transport::Buffer frame = transport.allocate(frameBytes, 256);
     assert(frame.handle != 0 && frame.cpu && frame.size == frameBytes);
-    assert(frame.va >= 0x0000010000000000ull);
+    assert(frame.va >= 0x0000008010000000ull && frame.va + frame.size <= 0x00000080fc000000ull);
     for (uint64_t i = 0; i < frame.size; i++) {
         const uint8_t v = static_cast<uint8_t>((i * 53u + 3u) & 0xffu);
         frame.cpu[i] = v;
