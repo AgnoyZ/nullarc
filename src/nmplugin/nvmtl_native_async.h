@@ -56,6 +56,7 @@
 #include <pthread.h>
 
 #include "nvmtl_pm4_compute.h"
+#include "nvmtl_pm4_gfx11_tex.h"
 #include "nvmtl_air_nir_abi.h"
 
 #ifdef __cplusplus
@@ -65,10 +66,10 @@ extern "C" {
 #define NVMTL_NATIVE_ASYNC_DEPTH          16u
 #define NVMTL_NATIVE_ASYNC_IB_DWORDS      16384u   /* 64 KiB per slot */
 #define NVMTL_NATIVE_ASYNC_TABLE_SLOTS    NVMTL_PM4_BATCH_MAX_DISPATCHES  /* 256 tables per slot BO */
-/* One table slot is sized for the driver's full 32-binding Set-0 band, not just the 3 bindings of the Stage 2C
- * kernel: nvmtl_pm4_set0_table_bytes(32) is 512 bytes. A 64-byte stride (the Stage 2C single-dispatch layout)
- * would let a kernel with more than four storage buffers overwrite the next dispatch's table. */
-#define NVMTL_NATIVE_ASYNC_TABLE_STRIDE   (NVMTL_PM4_SET0_MAX_BINDINGS * NVMTL_PM4_SET0_DESC_BYTES)
+/* One table slot is sized for both the full 32-binding Set-0 storage-buffer band (512 B) and P2 mixed
+ * buffer + 2D linear texture (T#, 32 B) + sampler (S#, 16 B) tables up to 1024 B (256 slots * 1 KiB = 256 KiB
+ * per ring slot BO). */
+#define NVMTL_NATIVE_ASYNC_TABLE_STRIDE   NVMTL_SET0_MIXED_MAX_BYTES
 #define NVMTL_NATIVE_ASYNC_MAX_BINDINGS   16u      /* buffers per command buffer */
 #define NVMTL_NATIVE_ASYNC_MAX_DISPATCHES NVMTL_PM4_BATCH_MAX_DISPATCHES
 #define NVMTL_NATIVE_ASYNC_MAX_SHADERS    64u
@@ -149,6 +150,23 @@ typedef struct {
     uint64_t scratch_size;            /* required scratch BO size when scratch_bytes_per_wave != 0 */
 } nvmtl_native_async_air_layout;
 
+/* P2: one entry in a mixed Set-0 descriptor table (storage buffer V#, 2D LINEAR texture T#, or sampler S#).
+ * For STORAGE_BUFFER, `buffer_index` names a slot in desc->buffers (or NVMTL_NATIVE_ASYNC_UNBOUND) and
+ * `stride_bytes` is the element stride (default 4). For SAMPLED_IMAGE / STORAGE_IMAGE, `buffer_index` names
+ * the 256B-pitch-aligned linear pixel backing in desc->buffers and `tex_*` carry format/dimensions/pitch.
+ * For SAMPLER, `sampler` carries the inline GFX11 S# parameters (`buffer_index` is unused). */
+typedef struct {
+    uint32_t                 binding;       /* SPIR-V Set-0 binding number */
+    nvmtl_set0_desc_kind     kind;          /* STORAGE_BUFFER / SAMPLED_IMAGE / STORAGE_IMAGE / SAMPLER */
+    uint32_t                 buffer_index;  /* index into desc->buffers, or NVMTL_NATIVE_ASYNC_UNBOUND */
+    uint32_t                 stride_bytes;  /* STORAGE_BUFFER element stride (0 -> 4) */
+    nvmtl_gfx11_tex_format   tex_format;    /* SAMPLED_IMAGE / STORAGE_IMAGE pixel format */
+    uint32_t                 tex_width;
+    uint32_t                 tex_height;
+    uint32_t                 tex_row_pitch; /* 256-byte aligned row pitch in bytes */
+    nvmtl_gfx11_sampler_desc sampler;       /* SAMPLER parameters */
+} nvmtl_native_async_set0_entry;
+
 /* One dispatch in a command buffer. `d.user_data` is ignored for the Set-0 shape (the runtime builds it from the
  * table) and for the BDA shape the leading pairs are filled from bda_buffer_index. When `air` is non-zero the
  * dispatch is encoded from `air_layout` instead (Stage 3 Phase 5C); the Set-0 and BDA fields must be zero. */
@@ -160,12 +178,20 @@ typedef struct {
     int      air;                     /* Stage 3 Phase 5C: use air_layout for USER_DATA / scratch */
     nvmtl_native_async_air_layout air_layout;
 
-    /* Set-0 shape (set0_ptr_sgprs != 0): bindings name indices into the submit's buffer array, or
-     * NVMTL_NATIVE_ASYNC_UNBOUND for an unbound slot. `n_scalars` push-constant words follow the set pointer. */
+    /* Set-0 shape (set0_ptr_sgprs != 0):
+     *   - Legacy buffer-only shape (`set0_mixed == 0`): bindings 0..n_set0_bindings-1 name indices into the
+     *     submit's buffer array, or NVMTL_NATIVE_ASYNC_UNBOUND.
+     *   - P2 mixed shape (`set0_mixed != 0`): `set0_entries[0..n_set0_entries-1]` describe buffers + 2D linear
+     *     textures + samplers placed using RADV's exact 2-pass 16B/32B GFX11 descriptor layout.
+     * `n_scalars` push-constant words follow the set pointer in both shapes. */
     uint32_t set0_ptr_sgprs;
     uint32_t n_set0_bindings;
     uint32_t set0_buffer_index[NVMTL_PM4_SET0_MAX_BINDINGS];
     uint32_t set0_stride_bytes[NVMTL_PM4_SET0_MAX_BINDINGS];
+
+    int      set0_mixed;
+    uint32_t n_set0_entries;
+    nvmtl_native_async_set0_entry set0_entries[NVMTL_SET0_MIXED_MAX_ENTRIES];
 
     uint32_t n_scalars;
     uint32_t scalars[NVMTL_PM4_MAX_USER_DATA];
@@ -224,6 +250,7 @@ typedef struct {
     uint64_t zero_copy_binds;
     uint64_t zero_copy_bindings;    /* P0: zero-copy binding count (is_native_backed = 1), same events as zero_copy_binds */
     uint64_t dispatches_indirect;   /* P1: dispatches encoded as PKT3_DISPATCH_INDIRECT */
+    uint64_t dispatches_textures;   /* P2: dispatches using mixed Set-0 texture/sampler tables */
     uint64_t bo_allocs;
     uint64_t bo_pool_hits;
     uint64_t bo_frees;

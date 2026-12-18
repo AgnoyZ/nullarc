@@ -26,7 +26,10 @@ PATCH = ROOT / "tools/build34_refresh_descriptor.patch"
 # Re-pinned for P1 indirect compute rebased onto Phase 5/5C main (MEC 3-payload
 # PKT3_DISPATCH_INDIRECT record, runtime commit, and native compute stats); the
 # descriptor refresh patch context is unchanged.
-BASELINE_SHA256 = "19ac51b5e54615ee8d29907f0ccc57541a88864b035bbd45e799cfa91fed209e"
+# Re-pinned for P2 native compute 2D linear textures + samplers (Set-0 mixed
+# descriptor layout, T#/S# encoding, and staged texture read/writeback); the
+# descriptor refresh patch context is unchanged.
+BASELINE_SHA256 = "10fd3a899c6f83cd7611d0e97f0259fc55bcc20190d1b34e019a77060e57b133"
 
 
 def function(text, signature):

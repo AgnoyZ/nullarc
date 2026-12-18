@@ -1,0 +1,332 @@
+/*
+ * NullMoth NVIDIA driver for macOS
+ * Copyright (c) 2026 NullMoth Systems.
+ * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+ *
+ * nvmtl_pm4_gfx11_tex.h - Shared GFX11 (RDNA 3) texture (T#), sampler (S#), and Set-0 mixed descriptor-table
+ * layout builders.
+ *
+ * Pure C11, zero Vulkan/ObjC/IOKit headers. Reusable by both Native Compute P2 (2D LINEAR textures + samplers in
+ * Set-0 compute dispatches) and upcoming Native Render G0.
+ *
+ * Every bitfield, register shift, format code, swizzle code, and Set-0 layout rule here is cross-checked against
+ * the project's Mesa tree:
+ *   - src/amd/common/ac_descriptors.c (ac_build_gfx10_texture_descriptor, ac_set_mutable_tex_desc_fields,
+ *     ac_build_sampler_descriptor)
+ *   - build/src/amd/common/amdgfxregs.h (SQ_IMG_RSRC_WORD0..7, SQ_IMG_SAMP_WORD0..3, V_008F0C_GFX11_FORMAT_*)
+ *   - src/amd/vulkan/radv_sampler.c (radv_make_sampler_descriptor)
+ *   - src/amd/vulkan/radv_descriptor_set.c (radv_CreateDescriptorSetLayout 2-pass 16B/32B alignment packing)
+ *   - src/amd/vulkan/radv_descriptors.c (radv_descriptor_alignment)
+ *
+ * FAIL-CLOSED: every builder validates every alignment, dimension, pitch, format, and overflow precondition before
+ * writing any output dword. On refusal the output is left untouched (or zeroed on layout failure).
+ */
+#ifndef NVMTL_PM4_GFX11_TEX_H
+#define NVMTL_PM4_GFX11_TEX_H
+
+#include <stdint.h>
+#include <stddef.h>
+
+#include "nvmtl_pm4_compute.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* ---- GFX11 SQ_IMG_RSRC_WORD0..7 (8-dword T#) constants ---------------------------------------------------------- */
+
+#define NVMTL_GFX11_TEX_DESC_DWORDS     8u
+#define NVMTL_GFX11_TEX_DESC_BYTES      32u
+#define NVMTL_GFX11_TEX_VA_ALIGN        256u
+#define NVMTL_GFX11_TEX_PITCH_ALIGN     256u
+#define NVMTL_GFX11_TEX_MAX_DIM         16384u
+
+/* SQ_SEL_* swizzle encodings (amdgfxregs.h V_008F1C_SQ_SEL_*). */
+#define NVMTL_GFX11_SQ_SEL_0            0u
+#define NVMTL_GFX11_SQ_SEL_1            1u
+#define NVMTL_GFX11_SQ_SEL_X            4u
+#define NVMTL_GFX11_SQ_SEL_Y            5u
+#define NVMTL_GFX11_SQ_SEL_Z            6u
+#define NVMTL_GFX11_SQ_SEL_W            7u
+
+/* SQ_RSRC_IMG_* type encodings (amdgfxregs.h V_008F1C_SQ_RSRC_IMG_*). */
+#define NVMTL_GFX11_SQ_RSRC_IMG_2D      9u
+
+/* Swizzle mode for linear 2D textures (ADDR_SW_LINEAR). */
+#define NVMTL_GFX11_SW_LINEAR           0u
+
+/* Border color swizzle encodings (amdgfxregs.h V_008F20_BC_SWIZZLE_*). */
+#define NVMTL_GFX11_BC_SWIZZLE_XYZW     0u
+#define NVMTL_GFX11_BC_SWIZZLE_ZYXW     4u
+
+/* GFX11 image format encodings (amdgfxregs.h V_008F0C_GFX11_FORMAT_*). */
+#define NVMTL_GFX11_IMG_FMT_8_UNORM             1u
+#define NVMTL_GFX11_IMG_FMT_8_UINT              5u
+#define NVMTL_GFX11_IMG_FMT_16_FLOAT            13u
+#define NVMTL_GFX11_IMG_FMT_8_8_UNORM           14u
+#define NVMTL_GFX11_IMG_FMT_32_UINT             20u
+#define NVMTL_GFX11_IMG_FMT_32_SINT             21u
+#define NVMTL_GFX11_IMG_FMT_32_FLOAT            22u
+#define NVMTL_GFX11_IMG_FMT_8_8_8_8_UNORM       42u
+#define NVMTL_GFX11_IMG_FMT_16_16_16_16_FLOAT   57u
+#define NVMTL_GFX11_IMG_FMT_32_32_32_32_FLOAT   63u
+#define NVMTL_GFX11_IMG_FMT_8_8_8_8_SRGB        66u
+
+/* SQ_IMG_RSRC_WORD1 (0x00A004) shifts/masks for GFX11. */
+#define NVMTL_GFX11_T1_BASE_HI(x)       (((uint32_t)(x) & 0xFFu) << 0)
+#define NVMTL_GFX11_T1_MAX_MIP(x)       (((uint32_t)(x) & 0xFu) << 16)
+#define NVMTL_GFX11_T1_FORMAT(x)        (((uint32_t)(x) & 0x1FFu) << 20)
+#define NVMTL_GFX11_T1_WIDTH_LO(x)      (((uint32_t)(x) & 0x3u) << 30)
+
+/* SQ_IMG_RSRC_WORD2 (0x00A008) shifts/masks for GFX11 (RESOURCE_LEVEL bit 31 is 0 on GFX11). */
+#define NVMTL_GFX11_T2_WIDTH_HI(x)      (((uint32_t)(x) & 0x3FFFu) << 0)
+#define NVMTL_GFX11_T2_HEIGHT(x)        (((uint32_t)(x) & 0xFFFFu) << 14)
+
+/* SQ_IMG_RSRC_WORD3 (0x00A00C) shifts/masks for GFX11. */
+#define NVMTL_GFX11_T3_DST_SEL_X(x)     (((uint32_t)(x) & 0x7u) << 0)
+#define NVMTL_GFX11_T3_DST_SEL_Y(x)     (((uint32_t)(x) & 0x7u) << 3)
+#define NVMTL_GFX11_T3_DST_SEL_Z(x)     (((uint32_t)(x) & 0x7u) << 6)
+#define NVMTL_GFX11_T3_DST_SEL_W(x)     (((uint32_t)(x) & 0x7u) << 9)
+#define NVMTL_GFX11_T3_BASE_LEVEL(x)    (((uint32_t)(x) & 0xFu) << 12)
+#define NVMTL_GFX11_T3_LAST_LEVEL(x)    (((uint32_t)(x) & 0xFu) << 16)
+#define NVMTL_GFX11_T3_SW_MODE(x)       (((uint32_t)(x) & 0x1Fu) << 20)
+#define NVMTL_GFX11_T3_BC_SWIZZLE(x)    (((uint32_t)(x) & 0x7u) << 25)
+#define NVMTL_GFX11_T3_TYPE(x)          (((uint32_t)(x) & 0xFu) << 28)
+
+/* SQ_IMG_RSRC_WORD4 (0x00A010) shifts/masks for GFX11 (custom linear pitch in DEPTH_GFX10 + PITCH_MSB_GFX103). */
+#define NVMTL_GFX11_T4_DEPTH(x)         (((uint32_t)(x) & 0x1FFFu) << 0)
+#define NVMTL_GFX11_T4_PITCH_MSB(x)     (((uint32_t)(x) & 0x1u) << 13)
+#define NVMTL_GFX11_T4_BASE_ARRAY(x)    (((uint32_t)(x) & 0x3FFFu) << 16)
+
+/* SQ_IMG_RSRC_WORD5 (0x00A014) shifts/masks for GFX11. */
+#define NVMTL_GFX11_T5_PERF_MOD(x)      (((uint32_t)(x) & 0x7u) << 20)
+#define NVMTL_GFX11_T5_PERF_MOD_DEFAULT 4u
+
+/* ---- Supported 2D LINEAR pixel formats -------------------------------------------------------------------------- */
+
+typedef enum {
+    NVMTL_GFX11_TEX_FMT_INVALID = 0,
+    NVMTL_GFX11_TEX_FMT_R8_UNORM,
+    NVMTL_GFX11_TEX_FMT_R8_UINT,
+    NVMTL_GFX11_TEX_FMT_RG8_UNORM,
+    NVMTL_GFX11_TEX_FMT_R16_FLOAT,
+    NVMTL_GFX11_TEX_FMT_R32_FLOAT,
+    NVMTL_GFX11_TEX_FMT_R32_UINT,
+    NVMTL_GFX11_TEX_FMT_R32_SINT,
+    NVMTL_GFX11_TEX_FMT_RGBA8_UNORM,
+    NVMTL_GFX11_TEX_FMT_BGRA8_UNORM,
+    NVMTL_GFX11_TEX_FMT_RGBA8_SRGB,
+    NVMTL_GFX11_TEX_FMT_BGRA8_SRGB,
+    NVMTL_GFX11_TEX_FMT_RGBA16_FLOAT,
+    NVMTL_GFX11_TEX_FMT_RGBA32_FLOAT,
+    NVMTL_GFX11_TEX_FMT_COUNT
+} nvmtl_gfx11_tex_format;
+
+typedef struct {
+    nvmtl_gfx11_tex_format format;
+    uint32_t img_format;    /* V_008F0C_GFX11_FORMAT_* */
+    uint32_t bpp;           /* bytes per pixel: 1, 2, 4, 8, or 16 */
+    uint8_t  swizzle[4];    /* NVMTL_GFX11_SQ_SEL_* for X, Y, Z, W */
+    uint8_t  bc_swizzle;    /* NVMTL_GFX11_BC_SWIZZLE_* */
+} nvmtl_gfx11_tex_format_info;
+
+/* Look up hardware encoding metadata for a supported format. Returns 1 if supported, 0 otherwise. */
+int nvmtl_gfx11_tex_format_get_info(nvmtl_gfx11_tex_format fmt, nvmtl_gfx11_tex_format_info *out);
+
+/* Map a Vulkan VkFormat integer value to nvmtl_gfx11_tex_format (or NVMTL_GFX11_TEX_FMT_INVALID). */
+nvmtl_gfx11_tex_format nvmtl_gfx11_tex_format_from_vk(uint32_t vk_format);
+
+/* Compute the minimum 256-byte-aligned linear row pitch in bytes for (width, fmt). Returns 0 on invalid/overflow. */
+uint32_t nvmtl_gfx11_tex_linear_pitch(uint32_t width, nvmtl_gfx11_tex_format fmt);
+
+typedef struct {
+    uint64_t               gpu_va;           /* 256-byte aligned VMID B GPU VA */
+    uint64_t               size_bytes;       /* backing buffer length >= row_pitch_bytes * height */
+    nvmtl_gfx11_tex_format format;
+    uint32_t               width;            /* 1..16384 */
+    uint32_t               height;           /* 1..16384 */
+    uint32_t               row_pitch_bytes;  /* 256-byte aligned, >= width * bpp, multiple of bpp */
+} nvmtl_gfx11_tex2d_linear_desc;
+
+/* Build an 8-dword GFX11 T# (`SQ_IMG_RSRC_WORD0..7`) for a 2D SW_LINEAR non-array, 1-mip, 1-sample texture.
+ * Validates all preconditions fail-closed before writing `out[0..7]`. */
+nvmtl_pm4_status nvmtl_pm4_write_gfx11_tex2d_linear(const nvmtl_gfx11_tex2d_linear_desc *t, uint32_t out[8]);
+
+/* ---- GFX11 SQ_IMG_SAMP_WORD0..3 (4-dword S#) constants & builder ------------------------------------------------ */
+
+#define NVMTL_GFX11_SAMP_DESC_DWORDS    4u
+#define NVMTL_GFX11_SAMP_DESC_BYTES     16u
+
+/* SQ_IMG_SAMP_WORD0 (0x008F30) shifts/masks. */
+#define NVMTL_GFX11_S0_CLAMP_X(x)               (((uint32_t)(x) & 0x7u) << 0)
+#define NVMTL_GFX11_S0_CLAMP_Y(x)               (((uint32_t)(x) & 0x7u) << 3)
+#define NVMTL_GFX11_S0_CLAMP_Z(x)               (((uint32_t)(x) & 0x7u) << 6)
+#define NVMTL_GFX11_S0_MAX_ANISO_RATIO(x)       (((uint32_t)(x) & 0x7u) << 9)
+#define NVMTL_GFX11_S0_DEPTH_COMPARE_FUNC(x)    (((uint32_t)(x) & 0x7u) << 12)
+#define NVMTL_GFX11_S0_FORCE_UNNORMALIZED(x)    (((uint32_t)(x) & 0x1u) << 15)
+#define NVMTL_GFX11_S0_ANISO_THRESHOLD(x)       (((uint32_t)(x) & 0x7u) << 16)
+#define NVMTL_GFX11_S0_ANISO_BIAS(x)            (((uint32_t)(x) & 0x3Fu) << 21)
+#define NVMTL_GFX11_S0_TRUNC_COORD(x)           (((uint32_t)(x) & 0x1u) << 27)
+#define NVMTL_GFX11_S0_DISABLE_CUBE_WRAP(x)     (((uint32_t)(x) & 0x1u) << 28)
+#define NVMTL_GFX11_S0_FILTER_MODE(x)           (((uint32_t)(x) & 0x3u) << 29)
+
+/* SQ_IMG_SAMP_WORD1 (0x008F34) shifts/masks for GFX11 (<= GFX11 uses GFX6 layout). */
+#define NVMTL_GFX11_S1_MIN_LOD(x)               (((uint32_t)(x) & 0xFFFu) << 0)
+#define NVMTL_GFX11_S1_MAX_LOD(x)               (((uint32_t)(x) & 0xFFFu) << 12)
+#define NVMTL_GFX11_S1_PERF_MIP(x)              (((uint32_t)(x) & 0xFu) << 24)
+
+/* SQ_IMG_SAMP_WORD2 (0x008F38) shifts/masks for GFX11. */
+#define NVMTL_GFX11_S2_LOD_BIAS(x)              (((uint32_t)(x) & 0x3FFFu) << 0)
+#define NVMTL_GFX11_S2_XY_MAG_FILTER(x)         (((uint32_t)(x) & 0x3u) << 20)
+#define NVMTL_GFX11_S2_XY_MIN_FILTER(x)         (((uint32_t)(x) & 0x3u) << 22)
+#define NVMTL_GFX11_S2_MIP_FILTER(x)            (((uint32_t)(x) & 0x3u) << 26)
+#define NVMTL_GFX11_S2_ANISO_OVERRIDE_GFX10(x)  (((uint32_t)(x) & 0x1u) << 29)
+
+/* SQ_IMG_SAMP_WORD3 (0x008F3C) shifts/masks for GFX11. */
+#define NVMTL_GFX11_S3_BORDER_COLOR_PTR(x)      (((uint32_t)(x) & 0xFFFu) << 18)
+#define NVMTL_GFX11_S3_BORDER_COLOR_TYPE(x)     (((uint32_t)(x) & 0x3u) << 30)
+
+/* Address modes (matches V_008F30_SQ_TEX_*). */
+typedef enum {
+    NVMTL_GFX11_WRAP_REPEAT               = 0u, /* V_008F30_SQ_TEX_WRAP */
+    NVMTL_GFX11_WRAP_MIRRORED_REPEAT      = 1u, /* V_008F30_SQ_TEX_MIRROR */
+    NVMTL_GFX11_WRAP_CLAMP_TO_EDGE        = 2u, /* V_008F30_SQ_TEX_CLAMP_LAST_TEXEL */
+    NVMTL_GFX11_WRAP_MIRROR_CLAMP_TO_EDGE = 3u, /* V_008F30_SQ_TEX_MIRROR_ONCE_LAST_TEXEL */
+    NVMTL_GFX11_WRAP_CLAMP_TO_BORDER      = 6u  /* V_008F30_SQ_TEX_CLAMP_BORDER */
+} nvmtl_gfx11_sampler_wrap;
+
+/* XY filter modes (matches V_008F38_SQ_TEX_XY_FILTER_*). */
+typedef enum {
+    NVMTL_GFX11_FILTER_NEAREST = 0u, /* V_008F38_SQ_TEX_XY_FILTER_POINT */
+    NVMTL_GFX11_FILTER_LINEAR  = 1u  /* V_008F38_SQ_TEX_XY_FILTER_BILINEAR */
+} nvmtl_gfx11_sampler_filter;
+
+/* Mip filter modes (matches V_008F38_SQ_TEX_MIP_FILTER_*). */
+typedef enum {
+    NVMTL_GFX11_MIP_NONE    = 0u, /* V_008F38_SQ_TEX_MIP_FILTER_NONE */
+    NVMTL_GFX11_MIP_NEAREST = 1u, /* V_008F38_SQ_TEX_MIP_FILTER_POINT */
+    NVMTL_GFX11_MIP_LINEAR  = 2u  /* V_008F38_SQ_TEX_MIP_FILTER_LINEAR */
+} nvmtl_gfx11_sampler_mip_filter;
+
+/* Border color presets (matches V_008F3C_SQ_TEX_BORDER_COLOR_*; register/custom = 3 is refused). */
+typedef enum {
+    NVMTL_GFX11_BORDER_TRANS_BLACK  = 0u,
+    NVMTL_GFX11_BORDER_OPAQUE_BLACK = 1u,
+    NVMTL_GFX11_BORDER_OPAQUE_WHITE = 2u
+} nvmtl_gfx11_border_color;
+
+typedef struct {
+    uint32_t address_u;          /* nvmtl_gfx11_sampler_wrap */
+    uint32_t address_v;          /* nvmtl_gfx11_sampler_wrap */
+    uint32_t address_w;          /* nvmtl_gfx11_sampler_wrap */
+    uint32_t mag_filter;         /* nvmtl_gfx11_sampler_filter */
+    uint32_t min_filter;         /* nvmtl_gfx11_sampler_filter */
+    uint32_t mip_filter;         /* nvmtl_gfx11_sampler_mip_filter */
+    uint32_t border_color;       /* nvmtl_gfx11_border_color (0..2); custom (3) refused */
+    int      unnormalized_coords;/* 0 or 1 */
+    int      compare_enable;     /* must be 0 (comparison samplers refused fail-closed) */
+    uint32_t max_anisotropy;     /* 0 or 1 (anisotropy > 1 refused fail-closed) */
+    float    min_lod;            /* finite; clamped to [0, 15] -> 4.8 unsigned fixed */
+    float    max_lod;            /* finite, >= min_lod; clamped to [0, 15] -> 4.8 unsigned fixed */
+} nvmtl_gfx11_sampler_desc;
+
+/* Build a 4-dword GFX11 S# (`SQ_IMG_SAMP_WORD0..3`) matching `ac_build_sampler_descriptor(GFX11, ...)`.
+ * Refuses unsupported modes (custom border color, compare_enable != 0, max_anisotropy > 1, non-finite/inverted
+ * LODs, invalid wrap/filter enums) fail-closed without modifying `out`. */
+nvmtl_pm4_status nvmtl_pm4_write_gfx11_sampler(const nvmtl_gfx11_sampler_desc *s, uint32_t out[4]);
+
+/* ---- RADV Set-0 mixed descriptor-table 2-pass layout (radv_descriptor_set.c:100-233) ----------------------------
+ *
+ * On GFX11 (has_fmask == false, force_64_byte_sampled_image == false):
+ *   STORAGE_BUFFER -> size 16 B, align 16
+ *   SAMPLER        -> size 16 B, align 16
+ *   SAMPLED_IMAGE  -> size 32 B, align 32
+ *   STORAGE_IMAGE  -> size 32 B, align 32
+ *
+ * RADV sorts bindings by binding number ascending, inspects the LAST sorted binding's alignment
+ * (`first_alignment = (last_alignment == 32) ? 16 : 32`), and runs two passes:
+ *   Pass 0: place every binding whose alignment == first_alignment (ascending binding order), aligning size first.
+ *   Pass 1: place every remaining binding (ascending binding order), aligning size first.
+ *
+ * Computing offsets with this exact helper guarantees our Set-0 table BO matches the byte offsets RADV's
+ * `radv_CreateDescriptorSetLayout` compiled into the shader's ISA. */
+
+#define NVMTL_SET0_MIXED_MAX_ENTRIES    48u
+#define NVMTL_SET0_MIXED_MAX_BYTES      1024u
+
+typedef enum {
+    NVMTL_SET0_DESC_NONE           = 0,
+    NVMTL_SET0_DESC_STORAGE_BUFFER = 1, /* 16 B, align 16 (V#) */
+    NVMTL_SET0_DESC_SAMPLED_IMAGE  = 2, /* 32 B, align 32 (T#) */
+    NVMTL_SET0_DESC_STORAGE_IMAGE  = 3, /* 32 B, align 32 (T#) */
+    NVMTL_SET0_DESC_SAMPLER        = 4  /* 16 B, align 16 (S#) */
+} nvmtl_set0_desc_kind;
+
+typedef struct {
+    uint32_t             binding; /* SPIR-V Set-0 binding number (e.g. 0..31, 32..159, 160..191, 480..607) */
+    nvmtl_set0_desc_kind kind;
+} nvmtl_set0_layout_binding;
+
+typedef struct {
+    uint32_t             binding;
+    nvmtl_set0_desc_kind kind;
+    uint32_t             offset;  /* exact byte offset inside the Set-0 descriptor table */
+    uint32_t             size;    /* 16 or 32 */
+} nvmtl_set0_layout_entry;
+
+typedef struct {
+    nvmtl_set0_layout_entry entries[NVMTL_SET0_MIXED_MAX_ENTRIES]; /* sorted by binding ascending */
+    uint32_t                n_entries;
+    uint32_t                raw_size;     /* RADV set_layout->size before 64B table alignment */
+    uint32_t                table_bytes;  /* aligned up to NVMTL_PM4_SET0_TABLE_ALIGN (64 B) */
+} nvmtl_set0_mixed_layout;
+
+/* Size (16 or 32) and alignment (16 or 32) of a Set-0 descriptor kind on GFX11, or 0 for invalid. */
+uint32_t nvmtl_gfx11_set0_desc_size(nvmtl_set0_desc_kind kind);
+uint32_t nvmtl_gfx11_set0_desc_align(nvmtl_set0_desc_kind kind);
+
+/* Compute the exact RADV 2-pass GFX11 Set-0 descriptor layout for `bindings[0..n_bindings-1]`.
+ * Sorts by binding number, rejects duplicates, zero count, invalid kinds, or layouts exceeding
+ * NVMTL_SET0_MIXED_MAX_BYTES. On failure zeroes `out` and returns NVMTL_PM4_ERR_ARG / NVMTL_PM4_ERR_OVERFLOW. */
+nvmtl_pm4_status nvmtl_gfx11_set0_compute_layout(const nvmtl_set0_layout_binding *bindings,
+                                                 uint32_t n_bindings,
+                                                 nvmtl_set0_mixed_layout *out);
+
+/* Look up a binding's entry in a computed layout. Returns pointer or NULL if absent. */
+const nvmtl_set0_layout_entry *nvmtl_gfx11_set0_layout_find(const nvmtl_set0_mixed_layout *layout,
+                                                            uint32_t binding);
+
+/* One concrete descriptor entry to materialize into a mixed Set-0 table BO. */
+typedef struct {
+    uint32_t             binding;
+    nvmtl_set0_desc_kind kind;
+    int                  bound;   /* 0 = leave slot zero-filled; 1 = validate and write descriptor */
+    union {
+        nvmtl_pm4_buf_desc            buf;
+        nvmtl_gfx11_tex2d_linear_desc tex;
+        nvmtl_gfx11_sampler_desc      samp;
+    } u;
+} nvmtl_pm4_set0_mixed_entry;
+
+typedef struct {
+    uint64_t                   table_va;
+    uint32_t                   ptr_sgprs; /* 1 (high window) or 2 (64-bit) */
+    uint32_t                   n_entries;
+    nvmtl_pm4_set0_mixed_entry entries[NVMTL_SET0_MIXED_MAX_ENTRIES];
+    uint32_t                   n_scalars;
+    uint32_t                   scalars[NVMTL_PM4_MAX_USER_DATA];
+} nvmtl_pm4_set0_mixed_table;
+
+/* Validate and materialize a mixed Set-0 descriptor table into `storage` (size `capacity_bytes`) using the exact
+ * RADV 2-pass GFX11 offsets. Validates every descriptor before writing any byte to `storage`. If `out_layout` is
+ * non-NULL, stores the computed layout. */
+nvmtl_pm4_status nvmtl_pm4_write_set0_mixed_table(const nvmtl_pm4_set0_mixed_table *t,
+                                                  void *storage,
+                                                  size_t capacity_bytes,
+                                                  nvmtl_set0_mixed_layout *out_layout);
+
+#ifdef __cplusplus
+} /* extern "C" */
+#endif
+
+#endif /* NVMTL_PM4_GFX11_TEX_H */
