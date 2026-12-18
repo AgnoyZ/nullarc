@@ -42,6 +42,7 @@
 #include "vcn/phx_h264_parser.h"
 #include "vcn/phx_hevc_parser.h"
 #include "vcn/phx_vcn_coherent_arena.h"
+#include "vcn/phx_vcn_gpuvm_budget.h"
 #include "vcn/phx_vcn_transport.h"
 #include "vcn/phx_vcn_userclient_transport.h"
 #include "vcn/phx_vcn_vt_backend.h"
@@ -81,6 +82,10 @@ public:
     // Stage 10A: PhxBringup publishes the live coherent arena budget, so the planner sizes 4K
     // streams against the real pool instead of the old 58 MiB BAR0 residual.
     uint64_t coherentPoolBytes() override { return phx_vcn::queryCoherentPoolBytes(); }
+    // Stage 2: dynamic per-BO VCN GPUVM capability from HELLO/INFO (and env opt-out), plus the
+    // live pool budget the dynamic planner uses for its per-stream bound.
+    bool gpuVmBoAvailable() override { return phx_vcn::probeUserClientGpuVmBo(); }
+    uint64_t gpuVmPoolBytes() override { return phx_vcn::queryGpuVmPoolBytes(); }
 };
 ProductionRealOpener gProductionRealOpener;
 
@@ -671,10 +676,21 @@ OSStatus decoderStartSession(VTVideoDecoderRef object, VTVideoDecoderSession ses
             refs = 8u;
         if (refs > phx_vcn::kCoherentMaxRefs)
             refs = phx_vcn::kCoherentMaxRefs;
-        if (phx_vcn::coherentDpbSlotsForStream(codecFourcc, description.codedWidth,
-                                               description.codedHeight, description.bitDepth,
-                                               refs, poolBytes) == 0)
+        const bool dynamic = state->realOpener != nullptr &&
+                             state->realOpener->gpuVmBoAvailable() &&
+                             phx_vcn::gpuVmModeEnvAllowed();
+        if (dynamic) {
+            // Stage 2 dynamic per-BO GPUVM: accept 4K Main10 refs=3..8 and 4K VP9/AV1 against the
+            // dynamic quotas/live pool instead of the 128 MiB coherent ceiling.
+            if (phx_vcn::gpuVmDpbSlotsForStream(codecFourcc, description.codedWidth,
+                                                description.codedHeight, description.bitDepth,
+                                                refs, state->realOpener->gpuVmPoolBytes()) == 0)
+                return kVTVideoDecoderUnsupportedDataFormatErr;
+        } else if (phx_vcn::coherentDpbSlotsForStream(codecFourcc, description.codedWidth,
+                                                      description.codedHeight, description.bitDepth,
+                                                      refs, poolBytes) == 0) {
             return kVTVideoDecoderUnsupportedDataFormatErr;
+        }
     }
 
     // A reconfigure must not strand a token accepted by the previous generation.
