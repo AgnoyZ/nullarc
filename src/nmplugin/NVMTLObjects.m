@@ -4560,6 +4560,125 @@ static int nvmtl_nvconv_try(NVMTLComputeCommandEncoder *e, MTLSize grid, MTLSize
     }
     nvmtl_vk_native_rec_note_buffer(rec, (uint32_t)i, host, (size_t)len, vmid_a, NULL, NULL, 0, 0);
 }
+/* P2: map Metal sampler address mode (nvmtl_sampler_desc encoding 0..5) to GFX11 SQ_TEX_* wrap mode. */
+static int nvmtl_native_sampler_wrap_from_mtl(uint32_t mode, uint32_t *out)
+{
+    switch (mode) {
+    case 0u: *out = NVMTL_GFX11_WRAP_CLAMP_TO_EDGE;        return 1; /* ClampToEdge */
+    case 1u: *out = NVMTL_GFX11_WRAP_MIRROR_CLAMP_TO_EDGE; return 1; /* MirrorClampToEdge */
+    case 2u: *out = NVMTL_GFX11_WRAP_REPEAT;               return 1; /* Repeat */
+    case 3u: *out = NVMTL_GFX11_WRAP_MIRRORED_REPEAT;      return 1; /* MirroredRepeat */
+    case 4u: *out = NVMTL_GFX11_WRAP_CLAMP_TO_BORDER;      return 1; /* ClampToZero (transparent black) */
+    case 5u: *out = NVMTL_GFX11_WRAP_CLAMP_TO_BORDER;      return 1; /* ClampToBorder */
+    default: return 0;
+    }
+}
+- (void)nvmtlNativeRecordTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i {
+    if (!nvmtl_vk_native_optin_process() || !_cb) return;
+    nvmtl_drv_native_rec *rec = [self nvmtlNativeRec];
+    if (!rec) return;
+    if (!t || ![t isKindOfClass:[NVMTLTexture class]] || i >= NVMTL_DRV_NATIVE_MAX_TEX) {
+        [self nvmtlNativeIneligible:NVMTL_NATIVE_FALLBACK_TEXTURE];
+        return;
+    }
+    NVMTLTexture *nt = (NVMTLTexture *)t;
+    nvk_image *im = [nt nvi];
+    const MTLStorageMode sm = [nt storageMode];
+    /* Fail closed on anything other than a plain 2D, 1-mip, 1-sample, 1-layer, non-IOSurface, non-view,
+     * non-aliased, non-texture-buffer, non-swizzled, CPU-accessible (Shared/Managed) supported color texture. */
+    if (!im || !im->img || !nt->_q ||
+        nt->_surf != NULL || nt->_parent != nil || nt->_viewParent != nil || nt->_tbView != NULL ||
+        nt->_backBuf != nil || nt->_heap != nil || nt->_subHeap != nil || nt->_aliased ||
+        nt->_hasSwz || nt->_sampledDepthView != NULL ||
+        (sm != MTLStorageModeShared && sm != MTLStorageModeManaged) ||
+        im->mtl_type != (uint32_t)MTLTextureType2D ||
+        im->layers != 1u || im->mips != 1u || (im->samples > 1u) ||
+        im->bw > 1u || im->bh > 1u || !im->w || !im->h ||
+        im->w > NVMTL_GFX11_TEX_MAX_DIM || im->h > NVMTL_GFX11_TEX_MAX_DIM ||
+        nt->_fmt == MTLPixelFormatA8Unorm) {
+        [self nvmtlNativeIneligible:NVMTL_NATIVE_FALLBACK_TEXTURE];
+        return;
+    }
+    const nvmtl_gfx11_tex_format fmt = nvmtl_gfx11_tex_format_from_vk(im->fmt);
+    if (fmt == NVMTL_GFX11_TEX_FMT_INVALID) {
+        [self nvmtlNativeIneligible:NVMTL_NATIVE_FALLBACK_TEXTURE];
+        return;
+    }
+    nvmtl_vk_native_rec_note_texture(rec, (uint32_t)i, im, nt->_q, (__bridge void *)nt, fmt, im->w, im->h);
+    if (!rec->candidate) _cb->_nativeIneligible = YES;
+}
+- (void)nvmtlNativeRecordSampler:(id<MTLSamplerState>)ss lodMin:(float)lo lodMax:(float)hi hasLodClamp:(BOOL)hasClamp atIndex:(NSUInteger)i {
+    if (!nvmtl_vk_native_optin_process() || !_cb) return;
+    nvmtl_drv_native_rec *rec = [self nvmtlNativeRec];
+    if (!rec) return;
+    if (!ss || ![ss isKindOfClass:[NVMTLSamplerState class]] || i >= NVMTL_DRV_NATIVE_MAX_SAMPS) {
+        [self nvmtlNativeIneligible:NVMTL_NATIVE_FALLBACK_TEXTURE];
+        return;
+    }
+    NVMTLSamplerState *ns = (NVMTLSamplerState *)ss;
+    if (ns->_pixelState != nil) {
+        /* Unnormalized pixel-coordinate samplers specialize the shader variant in metal2vulkan; fail closed. */
+        [self nvmtlNativeIneligible:NVMTL_NATIVE_FALLBACK_TEXTURE];
+        return;
+    }
+    nvmtl_gfx11_sampler_desc sd;
+    memset(&sd, 0, sizeof sd);
+    if (ns->_s.full_state) {
+        const nvmtl_sampler_desc *d = &ns->_s.desc;
+        if (d->compare_function != 0u || d->max_anisotropy > 1u || d->border_color > 2u ||
+            d->min_filter > 1u || d->mag_filter > 1u || d->mip_filter > 2u) {
+            [self nvmtlNativeIneligible:NVMTL_NATIVE_FALLBACK_TEXTURE];
+            return;
+        }
+        const int zero = (d->address_s == 4u || d->address_t == 4u || d->address_r == 4u);
+        const int bord = (d->address_s == 5u || d->address_t == 5u || d->address_r == 5u);
+        if (zero && bord && d->border_color != 0u) {
+            [self nvmtlNativeIneligible:NVMTL_NATIVE_FALLBACK_TEXTURE];
+            return;
+        }
+        if (!nvmtl_native_sampler_wrap_from_mtl(d->address_s, &sd.address_u) ||
+            !nvmtl_native_sampler_wrap_from_mtl(d->address_t, &sd.address_v) ||
+            !nvmtl_native_sampler_wrap_from_mtl(d->address_r, &sd.address_w)) {
+            [self nvmtlNativeIneligible:NVMTL_NATIVE_FALLBACK_TEXTURE];
+            return;
+        }
+        sd.min_filter = d->min_filter ? NVMTL_GFX11_FILTER_LINEAR : NVMTL_GFX11_FILTER_NEAREST;
+        sd.mag_filter = d->mag_filter ? NVMTL_GFX11_FILTER_LINEAR : NVMTL_GFX11_FILTER_NEAREST;
+        sd.mip_filter = d->mip_filter == 2u ? NVMTL_GFX11_MIP_LINEAR
+                      : d->mip_filter == 1u ? NVMTL_GFX11_MIP_NEAREST : NVMTL_GFX11_MIP_NONE;
+        sd.border_color = zero ? NVMTL_GFX11_BORDER_TRANS_BLACK : d->border_color;
+        sd.unnormalized_coords = 0;
+        sd.compare_enable = 0;
+        sd.max_anisotropy = 1u;
+        float mn = hasClamp ? lo : d->lod_min;
+        float mx = hasClamp ? hi : d->lod_max;
+        if (mn < 0.0f) mn = 0.0f;
+        if (mx < mn) mx = mn;
+        if (d->mip_filter == 0u) {
+            mn = 0.0f;
+            mx = (d->min_filter == d->mag_filter) ? 0.0f : 0.25f;
+        }
+        sd.min_lod = mn;
+        sd.max_lod = mx;
+    } else {
+        const uint32_t wrap = ns->_s.repeat ? NVMTL_GFX11_WRAP_REPEAT : NVMTL_GFX11_WRAP_CLAMP_TO_EDGE;
+        const uint32_t filt = ns->_s.linear ? NVMTL_GFX11_FILTER_LINEAR : NVMTL_GFX11_FILTER_NEAREST;
+        sd.address_u = wrap;
+        sd.address_v = wrap;
+        sd.address_w = wrap;
+        sd.mag_filter = filt;
+        sd.min_filter = filt;
+        sd.mip_filter = NVMTL_GFX11_MIP_NEAREST;
+        sd.border_color = NVMTL_GFX11_BORDER_TRANS_BLACK;
+        sd.unnormalized_coords = 0;
+        sd.compare_enable = 0;
+        sd.max_anisotropy = 1u;
+        sd.min_lod = hasClamp ? (lo < 0.0f ? 0.0f : lo) : 0.0f;
+        sd.max_lod = hasClamp ? (hi < sd.min_lod ? sd.min_lod : hi) : 15.0f;
+    }
+    nvmtl_vk_native_rec_note_sampler(rec, (uint32_t)i, &sd);
+    if (!rec->candidate) _cb->_nativeIneligible = YES;
+}
 static void nvmtl_stride_dropped(NSUInteger st) { static BOOL said; if (!said && st) { said = YES;
     nvlog("compute: attributeStride %lu dropped (dynamic strides not implemented) - buffer bound", (unsigned long)st); } }
 - (void)setBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o attributeStride:(NSUInteger)st atIndex:(NSUInteger)i {
@@ -4781,7 +4900,7 @@ static void nvmtl_zprobe_drain(void) {
     }
 }
 - (void)setTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i {
-    [self nvmtlNativeIneligible:NVMTL_NATIVE_FALLBACK_TEXTURE];
+    if (nvmtl_vk_native_optin_process()) [self nvmtlNativeRecordTexture:t atIndex:i];
     NVMTLTexture *nt = (NVMTLTexture *)t;
     if (nvmtl_sass_tables_wanted()) {
         if (!_sassTextures) _sassTextures = [NSMutableDictionary new];
@@ -4918,7 +5037,7 @@ static void nvmtl_zprobe_drain(void) {
     nvlog("compute executeCommandsInBuffer: replayed %lu of %lu slot(s)", (unsigned long)n, (unsigned long)r.length);
 }
 - (void)setSamplerState:(id<MTLSamplerState>)ss atIndex:(NSUInteger)i {
-    [self nvmtlNativeIneligible:NVMTL_NATIVE_FALLBACK_TEXTURE];
+    if (nvmtl_vk_native_optin_process()) [self nvmtlNativeRecordSampler:ss lodMin:0.0f lodMax:0.0f hasLodClamp:NO atIndex:i];
     NVMTLSamplerState *ns = (NVMTLSamplerState *)ss;
     if (nvmtl_sass_tables_wanted()) {
         if (!_sassSamplers) _sassSamplers = [NSMutableDictionary new];
@@ -4935,6 +5054,7 @@ static void nvmtl_zprobe_drain(void) {
 }
 - (void)setSamplerState:(id<MTLSamplerState>)ss lodMinClamp:(float)lo lodMaxClamp:(float)hi atIndex:(NSUInteger)i {
     [self setSamplerState:ss atIndex:i];
+    if (nvmtl_vk_native_optin_process()) [self nvmtlNativeRecordSampler:ss lodMin:lo lodMax:hi hasLodClamp:YES atIndex:i];
     NVMTLSamplerState *ns = (NVMTLSamplerState *)ss;
     if (ns && i < 16) { const nvk_sampler *v = [ns nvmtlClampedLo:lo hi:hi]; if (v != &ns->_s) nvmtl_vk_bind_sampler(&_cb->_c, NVMTL_SET_VERTEX, (uint32_t)i, v); }
 }

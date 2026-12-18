@@ -556,7 +556,8 @@ class MakefileTests(unittest.TestCase):
         compile_target = self.mk[self.mk.index("\ncheck-native-compute-compile:"):]
         compile_target = compile_target[:compile_target.index("\n\n")]
         self.assertIn("nvmtl_air_nir_loader.c", compile_target)
-        self.assertIn("7 translation units", compile_target)
+        self.assertIn("nvmtl_pm4_gfx11_tex.c", compile_target)
+        self.assertIn("8 translation units", compile_target)
 
     def test_dylib_and_dry_run_targets_skip_with_exit_zero_without_mesa(self):
         for target in ("stage3-air-nir-dylib", "stage3-air-nir-phase5-dry-run"):
