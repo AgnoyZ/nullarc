@@ -351,6 +351,7 @@ $(TEST_BIN_DIR)/test_native_compute_backend: tests/test_native_compute_backend.c
         src/nmplugin/nvmtl_gfx1103_vecadd_u32.h src/nmplugin/nvmtl_gfx1103_reduce_u32.h \
         src/nmplugin/nvmtl_gfx1103_vecadd_spv.h \
         src/nmplugin/nvmtl_pm4_compute.c src/nmplugin/nvmtl_wave_size.h \
+        src/nmplugin/nvmtl_pm4_gfx11_tex.h src/nmplugin/nvmtl_pm4_gfx11_tex.c \
         src/nmplugin/nvmtl_radv_binary.h src/nmplugin/nvmtl_radv_binary.c \
         src/nmplugin/nvmtl_native_compute.h src/nmplugin/nvmtl_native_compute.c \
         src/nmplugin/nvmtl_native_vmid.h src/nmplugin/nvmtl_native_abi.h \
@@ -364,6 +365,7 @@ $(TEST_BIN_DIR)/test_native_compute_backend: tests/test_native_compute_backend.c
         src/nmplugin/nvmtl_gfx1103_reduce_f32.h src/nmplugin/nvmtl_gfx1103_reduce_f32_spv.h Makefile | $(TEST_BIN_DIR)
 	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
 	    -fno-sanitize-recover=all -Isrc/nmplugin $< src/nmplugin/nvmtl_pm4_compute.c \
+	    src/nmplugin/nvmtl_pm4_gfx11_tex.c \
 	    src/nmplugin/nvmtl_radv_binary.c src/nmplugin/nvmtl_native_compute.c \
 	    src/nmplugin/nvmtl_native_runtime.c src/nmplugin/nvmtl_native_async.c \
 	    src/nmplugin/nvmtl_air_nir_loader.c -o $@
@@ -388,9 +390,11 @@ $(TEST_BIN_DIR)/test_native_compute_zerocopy: tests/test_native_compute_zerocopy
         src/nmplugin/nvmtl_native_abi.h src/nmplugin/nvmtl_native_runtime.h \
         src/nmplugin/nvmtl_native_async.h src/nmplugin/nvmtl_native_async.c \
         src/nmplugin/nvmtl_gfx1103_vecadd_set0_u32.h \
-        src/nmplugin/nvmtl_pm4_compute.c src/nmplugin/nvmtl_native_runtime.c Makefile | $(TEST_BIN_DIR)
+        src/nmplugin/nvmtl_pm4_compute.c src/nmplugin/nvmtl_pm4_gfx11_tex.h src/nmplugin/nvmtl_pm4_gfx11_tex.c \
+        src/nmplugin/nvmtl_native_runtime.c Makefile | $(TEST_BIN_DIR)
 	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
 	    -fno-sanitize-recover=all -Isrc/nmplugin $< src/nmplugin/nvmtl_pm4_compute.c \
+	    src/nmplugin/nvmtl_pm4_gfx11_tex.c \
 	    src/nmplugin/nvmtl_native_runtime.c src/nmplugin/nvmtl_native_async.c -o $@
 
 .PHONY: test-native-compute-backend
@@ -413,13 +417,14 @@ check-native-compute-r3n:
 .PHONY: check-native-compute-compile
 check-native-compute-compile:
 	$(CC) -std=c11 -Wall -Wextra -Werror -Isrc/nmplugin -fsyntax-only src/nmplugin/nvmtl_pm4_compute.c
+	$(CC) -std=c11 -Wall -Wextra -Werror -Isrc/nmplugin -fsyntax-only src/nmplugin/nvmtl_pm4_gfx11_tex.c
 	$(CC) -std=c11 -Wall -Wextra -Werror -Isrc/nmplugin -fsyntax-only src/nmplugin/nvmtl_radv_binary.c
 	$(CC) -std=c11 -Wall -Wextra -Werror -Isrc/nmplugin -fsyntax-only src/nmplugin/nvmtl_native_compute.c
 	$(CC) -std=c11 -Wall -Wextra -Werror -Isrc/nmplugin -fsyntax-only src/nmplugin/nvmtl_native_runtime.c
 	$(CC) -std=c11 -Wall -Wextra -Werror -Isrc/nmplugin -fsyntax-only src/nmplugin/nvmtl_native_async.c
 	$(CC) -std=c11 -Wall -Wextra -Werror -Isrc/nmplugin -fsyntax-only src/nmplugin/nvmtl_pm4_phxn_c.c
 	$(CC) -std=c11 -Wall -Wextra -Werror -Isrc/nmplugin -fsyntax-only src/nmplugin/nvmtl_air_nir_loader.c
-	@echo "check-native-compute-compile: OK (7 translation units, no warnings, no link, no install)"
+	@echo "check-native-compute-compile: OK (8 translation units, no warnings, no link, no install)"
 
 # Compile-only: the whole Metal plugin umbrella (NVMTLDevice.m #includes nvmtl_vk.c) with the Vulkan headers the
 # real build uses. -fsyntax-only, so this never writes NVMTLDriver.new and never runs codesign: it proves the Stage 2
@@ -899,14 +904,16 @@ $(ZEROCOPY_BENCH): tools/native_compute_zerocopy_bench.cpp src/nmplugin/nvmtl_pm
         src/nmplugin/nvmtl_pm4_phxn_c.c src/nmplugin/nvmtl_native_async.h src/nmplugin/nvmtl_native_async.c \
         src/nmplugin/nvmtl_native_runtime.h src/nmplugin/nvmtl_native_runtime.c \
         src/nmplugin/nvmtl_pm4_compute.h src/nmplugin/nvmtl_pm4_compute.c \
+        src/nmplugin/nvmtl_pm4_gfx11_tex.h src/nmplugin/nvmtl_pm4_gfx11_tex.c \
         src/nmplugin/nvmtl_gfx1103_vecadd_set0_u32.h src/phxbringup/PhxNativeABI.h Makefile
 	@mkdir -p $(dir $@)
 	$(CC) -std=c11 -O2 -Isrc/nmplugin -c src/nmplugin/nvmtl_pm4_compute.c -o build/tools/nvmtl_pm4_compute_zc.o
+	$(CC) -std=c11 -O2 -Isrc/nmplugin -c src/nmplugin/nvmtl_pm4_gfx11_tex.c -o build/tools/nvmtl_pm4_gfx11_tex_zc.o
 	$(CC) -std=c11 -O2 -Isrc/nmplugin -c src/nmplugin/nvmtl_native_runtime.c -o build/tools/nvmtl_native_runtime_zc.o
 	$(CC) -std=c11 -O2 -Isrc/nmplugin -c src/nmplugin/nvmtl_native_async.c -o build/tools/nvmtl_native_async_zc.o
 	$(CC) -std=c11 -O2 -Isrc/nmplugin -c src/nmplugin/nvmtl_pm4_phxn_c.c -o build/tools/nvmtl_pm4_phxn_c_zc.o
 	$(CXX) -std=c++17 -O2 -Wall -Wextra -Werror -Isrc/nmplugin -Isrc/phxbringup $< \
-	    build/tools/nvmtl_pm4_compute_zc.o build/tools/nvmtl_native_runtime_zc.o \
+	    build/tools/nvmtl_pm4_compute_zc.o build/tools/nvmtl_pm4_gfx11_tex_zc.o build/tools/nvmtl_native_runtime_zc.o \
 	    build/tools/nvmtl_native_async_zc.o build/tools/nvmtl_pm4_phxn_c_zc.o \
 	    -framework IOKit -framework CoreFoundation -o $@
 
