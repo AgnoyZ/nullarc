@@ -429,7 +429,18 @@ static inline int nvmtl_profile_spv_keep(const char *name, const char *xlate)
     else if (nd == 2) { tok_xlate = dots[0]; }
     else return 0;
 
-    if (strcmp(tok_xlate, xlate) != 0) return 0;
+    /* Match the current translator tag, or its sibling bindless/non-bindless variant
+     * (`<tag>` <-> `<tag>-nb`) from the same translator build so RADV default processes and
+     * NVMTL_COMPUTE_BACKEND=native processes sharing spvcache never evict each other's live entries. */
+    int xlate_ok = (strcmp(tok_xlate, xlate) == 0);
+    if (!xlate_ok) {
+        const size_t tl = strlen(tok_xlate), xl = strlen(xlate);
+        if (tl == xl + 3 && strncmp(tok_xlate, xlate, xl) == 0 && strcmp(tok_xlate + xl, "-nb") == 0)
+            xlate_ok = 1;
+        else if (xl == tl + 3 && strncmp(xlate, tok_xlate, tl) == 0 && strcmp(xlate + tl, "-nb") == 0)
+            xlate_ok = 1;
+    }
+    if (!xlate_ok) return 0;
     if (tok_profile && strncmp(tok_profile, NVMTL_APP_PROFILE_TAG_PREFIX,
                                sizeof NVMTL_APP_PROFILE_TAG_PREFIX - 1) != 0) return 0;
     return 1;
