@@ -226,9 +226,13 @@ void nvmtl_radv_decode_abi(const nvmtl_radv_shader *s, nvmtl_radv_abi *out)
     }
 
     /* Stage 2D: radv_userdata_locations. The offsets are the ones tools/radv_isa_extract.py reads from this
-     * RADV build: descriptor_sets[0..7] is eight { int8 sgpr_idx; uint8 num_sgprs; } entries at 0x70, and the
-     * push-constant user-data info is the same pair at 0xb8. A negative sgpr_idx is stored as 0xFF and means
-     * "not in user data". A blob too short to carry either is left at zero and the caller refuses Set-0. */
+     * RADV build: descriptor_sets[0..7] is eight { int8 sgpr_idx; uint8 num_sgprs; } entries at 0x70, the
+     * push-constant user-data info is the same pair at 0xb8, and AC_UD_CS_STATE is at 0xec. A negative sgpr_idx
+     * is stored as 0xFF and means "not in user data". A blob too short to carry them is left at zero/-1 and the
+     * caller refuses Set-0. */
+    out->set0_sgpr_idx = -1;
+    out->pc_sgpr_idx = -1;
+    out->cs_state_sgpr_idx = -1;
     if (s->binary && s->binary_bytes >= NVMTL_RADV_USERDATA_LOCATIONS_OFFSET + 2u) {
         out->have_userdata_locations = 1;
         int8_t sidx = (int8_t)s->binary[NVMTL_RADV_USERDATA_LOCATIONS_OFFSET];
@@ -241,6 +245,12 @@ void nvmtl_radv_decode_abi(const nvmtl_radv_shader *s, nvmtl_radv_abi *out)
             out->pc_sgpr_idx = (int32_t)pidx;
             out->pc_num_sgprs = s->binary[NVMTL_RADV_PUSH_CONSTANT_LOCATIONS_OFFSET + 1u];
             if (out->pc_sgpr_idx < 0) out->pc_num_sgprs = 0;
+        }
+        if (s->binary_bytes >= NVMTL_RADV_CS_STATE_LOCATIONS_OFFSET + 2u) {
+            int8_t cidx = (int8_t)s->binary[NVMTL_RADV_CS_STATE_LOCATIONS_OFFSET];
+            out->cs_state_sgpr_idx = (int32_t)cidx;
+            out->cs_state_num_sgprs = s->binary[NVMTL_RADV_CS_STATE_LOCATIONS_OFFSET + 1u];
+            if (out->cs_state_sgpr_idx < 0) out->cs_state_num_sgprs = 0;
         }
     }
 }

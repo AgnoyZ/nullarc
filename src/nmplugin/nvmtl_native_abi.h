@@ -73,10 +73,14 @@ typedef struct {
     uint32_t pc_scalar_used;
     uint32_t pc_scalar_mask;         /* bit i = member i is referenced by an OpAccessChain */
 
-    /* Stage 2D: the compiler-derived descriptor-set ABI, filled by the caller from nvmtl_radv_binary. A
-     * metal2vulkan Set-0 kernel has DescriptorSet 0 in user SGPR 0 with num_sgprs 1 (32-bit pointer) or 2. */
+    /* Stage 2D / P2B: the compiler-derived descriptor-set ABI, filled by the caller from nvmtl_radv_binary. A
+     * metal2vulkan Set-0 kernel has DescriptorSet 0 in user SGPR 0 with num_sgprs 1 (32-bit pointer) or 2.
+     * On GFX11 compute shaders that use a sampler, RADV also appends one trailing AC_UD_CS_STATE SGPR
+     * (`cs_state_sgprs == 1` at `set0_ptr_sgprs + pc_scalar_used`) carrying `CS_STATE_IS_COMPUTE_QUEUE = 1`. */
     uint32_t set0_ptr_sgprs;         /* 0 = not a Set-0 module, 1 = 32-bit high-window pointer, 2 = 64-bit */
     uint32_t set0_user_sgpr;         /* where DescriptorSet 0's pointer starts in user data (normally 0) */
+    uint32_t cs_state_sgprs;         /* P2B: 0 or 1 (RADV AC_UD_CS_STATE trailing user SGPR for samplers) */
+    uint32_t cs_state_user_sgpr;     /* P2B: SGPR index of AC_UD_CS_STATE (must be set0_ptr_sgprs + pc_scalar_used) */
 
     /* Descriptor facts. Any non-zero binding count in these bands is shape (B). */
     uint32_t set0_storage_buffers;
@@ -581,15 +585,21 @@ static inline nvmtl_native_fallback nvmtl_native_abi_eligible(const nvmtl_native
 
     if (kind == NVMTL_NATIVE_ABI_SET0_STORAGE || kind == NVMTL_NATIVE_ABI_SET0_MIXED) {
         /* 2b. The Set-0 pointer width must be one RADV actually passes (1 = 32-bit high-window, 2 = 64-bit),
-         *     the set must sit at user-data word 0, and the used push-constant count must agree with the
-         *     compiler's USER_SGPR count: USER_SGPR == set0_ptr_sgprs + pc_scalar_used. */
+         *     the set must sit at user-data word 0, and the used push-constant count plus optional trailing
+         *     AC_UD_CS_STATE (1 SGPR on SET0_MIXED shaders with samplers) must agree with the compiler's
+         *     USER_SGPR count: USER_SGPR == set0_ptr_sgprs + pc_scalar_used + cs_state_sgprs. */
         const nvmtl_native_fallback bad_why = (kind == NVMTL_NATIVE_ABI_SET0_MIXED)
             ? NVMTL_NATIVE_FALLBACK_TEXTURE : NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING;
         if (f->set0_ptr_sgprs != 1u && f->set0_ptr_sgprs != 2u) return bad_why;
         if (f->set0_user_sgpr != 0u) return bad_why;
         if (f->pc_scalar_used > f->pc_scalar_members) return bad_why;
         if (f->pc_scalar_members && f->pc_scalar_members != 12u) return bad_why;
-        const uint32_t words = f->set0_ptr_sgprs + f->pc_scalar_used;
+        if (f->cs_state_sgprs > 1u) return bad_why;
+        if (f->cs_state_sgprs == 1u) {
+            if (kind != NVMTL_NATIVE_ABI_SET0_MIXED || f->set0_samplers == 0u) return bad_why;
+            if (f->cs_state_user_sgpr != f->set0_ptr_sgprs + f->pc_scalar_used) return bad_why;
+        }
+        const uint32_t words = f->set0_ptr_sgprs + f->pc_scalar_used + f->cs_state_sgprs;
         if (words > 16u) return bad_why;
         if (f->user_sgpr != words) return bad_why;
         return NVMTL_NATIVE_OK;
