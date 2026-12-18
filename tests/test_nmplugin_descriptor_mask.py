@@ -32,7 +32,10 @@ PATCH = ROOT / "tools/build34_refresh_descriptor.patch"
 # Re-pinned for P3B native blit wiring (independent NVMTL_BLIT_BACKEND=native
 # opt-in gate, CP-DMA blit record/commit on shared IP_COMPUTE async ring, and
 # blit telemetry counters); the descriptor refresh patch context is unchanged.
-BASELINE_SHA256 = "7a63bae1709187c1ffec2ec6888df4b1d73843de0bce2d1f23047cac08c629dd"
+# Re-pinned for Item 130 VCN browser/system media VT takeover Steps 1-3 (NMXAccel
+# first-choice open in nvmtl_phx_mark_open); the descriptor refresh patch context
+# is unchanged.
+BASELINE_SHA256 = "87fb5c0a4087a06ac90d5de3794005842dfe3998e8f9b4d34d9dd0deb9c549f5"
 
 
 def function(text, signature):
