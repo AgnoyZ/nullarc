@@ -2088,3 +2088,10 @@ test-native-render-g0: $(TEST_BIN_DIR)/test_native_render_g0 build/native_render
 	    if [ "$$rc" -ne 3 ]; then echo "FAIL: --live without ack exited $$rc (expected 3)"; exit 1; fi
 	@echo "test-native-render-g0: OK (ASan+UBSan unit suite + dry-run probe + --live refusal gate, 0 GPU submissions)"
 # ---- End Native Render G0 Prototype ----
+
+# ---- Unified Ops CLI `nullarc-ctl` (Item 124, offline tests only, zero live mutations) ----
+.PHONY: test-nullarc-ctl
+test-nullarc-ctl:
+	python3 -B -m unittest -v tests/test_nullarc_ctl.py
+	@echo "test-nullarc-ctl: OK (offline unit tests + real temp renamex_np + bash -n, zero live mutations)"
+# ---- End Unified Ops CLI `nullarc-ctl` ----
