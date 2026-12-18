@@ -2212,3 +2212,11 @@ check-ctx-recovery-compile:
 test-ctx-recovery: $(TEST_BIN_DIR)/test_ctx_recovery
 	ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_ctx_recovery
 # ---- End Per-Context GPU Hang Isolation & Self-Healing Recovery ----
+
+# ---- VCN Browser & System Media Takeover Audit (Item 130, read-only offline tests, zero GPU submits) ----
+.PHONY: test-vcn-browser-audit
+test-vcn-browser-audit:
+	python3 -B -m unittest -v tests/test_vcn_vt_takeover_audit.py
+	python3 -B tools/vcn_vt_takeover_audit.py --offline --json >/dev/null
+	@echo "test-vcn-browser-audit: OK (offline sandbox/VT/source audit unit tests, zero GPU submits)"
+# ---- End VCN Browser & System Media Takeover Audit ----
