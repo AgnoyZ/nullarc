@@ -33,6 +33,7 @@ constexpr int kNoResources = static_cast<int>(0xe00002beu);    // kIOReturnNoRes
 
 // phx::Status values the kernel puts in phxn_vcn_ctx_out.status.
 constexpr uint32_t kStatusOk = 0u;
+constexpr uint32_t kStatusNoMemory = 1u;
 constexpr uint32_t kStatusNoResources = 2u;
 constexpr uint32_t kStatusBadArgument = 3u;
 constexpr uint32_t kStatusNotFound = 4u;
@@ -107,7 +108,9 @@ struct FakeKernel {
     };
     std::map<uint32_t, VcnBo> vcnBos;     // connection-local BO handle -> record
     uint32_t nextVcnBoHandle = 1;
-    uint64_t nextVcnBoVa = 0x0000010000000000ull;   // kVcnGpuVmVaBase (1 TiB)
+    // Stage 3C-2 Option 1: high-UMA dynamic BOs receive MC-identity VAs in the FB MC aperture
+    // [0x80_1000_0000, 0x80_FC00_0000).
+    uint64_t nextVcnBoVa = 0x0000008010000000ull;
     struct VcnBoIo {
         uint32_t op = 0;
         uint32_t boHandle = 0;
@@ -645,6 +648,8 @@ public:
                 if (req->flags & ~(PHXN_VCN_BO_F_EXEC | PHXN_VCN_BO_F_READ | PHXN_VCN_BO_F_WRITE |
                                    PHXN_VCN_BO_F_NO_HIGH_UMA))
                     return refuse(kStatusBadArgument);
+                if (req->flags & PHXN_VCN_BO_F_NO_HIGH_UMA)
+                    return refuse(kStatusNoMemory);
                 if (req->size == 0 || req->size > PHXN_VCN_MAX_BO_BYTES)
                     return refuse(kStatusBadArgument);
                 if (req->alignment != 0 &&

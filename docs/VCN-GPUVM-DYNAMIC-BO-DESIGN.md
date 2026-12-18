@@ -1,10 +1,11 @@
 # VCN 4.0.2 Dynamic GPUVM BO Design (Option C)
 
-Status: **Stage 1 and Stage 2 implemented and offline-verified; Stage 3 not started**. Nothing here
-was installed, loaded, or submitted to the GPU. Stage 1 landed on `origin/main` via PR #67
-(`43ec885`); Stage 2 is on branch `AgnoyZ/vcn-gpuvm-stage2` at `origin/main`
-`85f11bf2125c28c4f706c518fa3b5c454bc32f14`. `kKextBuild` stays **36**
-(`src/phxbringup/v2/PhxV2Tables.h:26`). Stage 1 evidence is in §8; Stage 2 evidence is in §9.
+Status: **Stage 1, Stage 2, and Stage 3C-2 root-cause fix implemented and offline-verified**. Nothing
+here was installed, loaded, or submitted to the GPU. Stage 1 landed on `origin/main` via PR #67
+(`43ec885`); Stage 2 landed via PR #69 (`72e9d17`); the Stage 3C-2 MC-identity VA + timeout latch +
+encoder token fix is on branch `AgnoyZ/vcn-gpuvm-mc-identity-fix`. `kKextBuild` stays **36**
+(`src/phxbringup/v2/PhxV2Tables.h:26`). Stage 1 evidence is in §8; Stage 2 evidence is in §9; Stage
+3C-2 root-cause fix details are in §10.
 
 ---
 
@@ -937,3 +938,81 @@ coherently; dynamic BO lifecycle (create/EXEC IB/selector-131 upload+readback/fr
 paths all pass under ASan/UBSan.
 
 Not yet done: Stage 3 controlled live 780M verification (explicit owner approval required).
+
+---
+
+## 10. Stage 3C-2 Root-Cause Fix (MC-Identity VA + Timeout Latch + Encoder Token Contract)
+
+### 10.1 Verified Hardware Root Cause (`SYSTEM_ACCESS_MODE=0`)
+
+During Stage 3C-2 live read-only MMHUB 3.0.1 hardware inspection on Radeon 780M (`kKextBuild = 36`,
+Stage 5F baseline with zero MMHUB-global register writes), every dynamic GPUVM decode session stalled
+on its very first `MSG_CREATE` IB (`lastStep = 30`, `debug.phx_vcn_errors` incremented, zero MMHUB
+protection faults):
+
+| MMHUB 3.0.1 Register (Seg 1 `0x1A000`) | Observed Live Value | Effect |
+|---|---:|---|
+| `MMMC_VM_FB_LOCATION_BASE` (`0x1A8EC`) | `0x00008000` | FB MC base = `0x0080_0000_0000` (512 GiB) |
+| `MMMC_VM_FB_LOCATION_TOP` (`0x1A8ED`) | `0x000080FF` | FB MC top = `0x0080_FFFF_FFFF` (516 GiB, 4 GiB FB) |
+| `MMMC_VM_SYSTEM_APERTURE_LOW_ADDR` (`0x1A8F1`) | `0x00200000` | Low = `0x0080_0000_0000` (512 GiB) |
+| `MMMC_VM_SYSTEM_APERTURE_HIGH_ADDR` (`0x1A8F2`) | `0x0800003F` | High = `0x2000_00FF_FFFF` (~32 TiB) |
+| `MMMC_VM_MX_L1_TLB_CNTL` (`0x1A8F3`) | `0x00000501` | `ENABLE_L1_TLB=1`, `SYSTEM_ACCESS_MODE=0` (`PHYSICAL_ACCESS_ONLY`) |
+| `MMVM_L2_CNTL` (`0x1A700`) | `0x00080602` | `ENABLE_L2_CACHE=0` (UEFI default) |
+| `MMVM_L2_PROTECTION_FAULT_STATUS` (`0x1A70C`) | `0x00000000` | Zero faults (UTCL1 bypassed page walk) |
+
+Because `SYSTEM_ACCESS_MODE = 0` bypasses GPUVM page-table translation for all addresses inside
+`[SYSTEM_APERTURE_LOW, SYSTEM_APERTURE_HIGH]` (`[512 GiB, 32 TiB]`):
+
+- **Coherent mode** (`fbMcBase + off` in `[0x80_0C60_0000, 0x80_19A0_0000)`) succeeded because those
+  addresses are real framebuffer MC addresses inside `[512 GiB, 516 GiB)`, so bypassing VMID 8's page
+  table still landed on the exact backing VRAM bytes.
+- **Stage 1 dynamic BOs** assigned VAs at `kVcnGpuVmVaBase = 0x0000_0100_0000_0000` (1 TiB), which
+  fell inside `[512 GiB, 32 TiB]` yet outside `[512 GiB, 516 GiB)`. MMHUB bypassed VMID 8's 4-level
+  page table and routed the `MSG_CREATE` IB fetch untranslated to default/unmapped memory (`0x0`),
+  stalling VCN without raising an MMHUB fault.
+
+### 10.2 Option 1 Fix (Zero MMHUB-Global Writes, `kKextBuild = 36`)
+
+1. **MC-Identity VA for High-UMA Dynamic BOs (`core/vcn/vcn_vm.{h,cpp}`, `v2/PhxBringupService.{h,cpp}`):**
+   - `VcnHw::gpuVmMap()` validates and assigns **`va = a.mcBase = fbMcBase_ + a.vramOffset`** via
+     `phx::vcn::resolveHighUmaMcIdentityVa()` inside the hardware-proven high-UMA FB MC aperture
+     (`[0x80_1000_0000, 0x80_FC00_0000)`, ~3.7 GiB), and maps `coherentPt_.mapLocal(va, a.physBase, bytes)`
+     into the shared 4-level page table.
+   - Non-high-UMA / `PHXN_VCN_BO_F_NO_HIGH_UMA` (`SYS_PAGES`) fallback fails closed with
+     `Status::NoMemory` so no untranslated VA outside the FB MC aperture is ever emitted.
+   - `VcnHw::gpuVmUnmapPt()` / `gpuVmFreeBacking()` cleanly unmap `b->va` and free `b->uma` while
+     preserving DMA-live quarantine (no `vaAlloc_` record needed because `UmaPool` enforces disjoint
+     `[vramOffset, vramOffset + bytes)` ranges and retains quarantined ranges).
+   - Preserves `kKextBuild = 36`, `debug.phx_vcn_gpuvm` default `0`, and **zero** writes to
+     MMHUB-global registers or ENG16.
+2. **Timeout Diagnostic Latch (`core/vcn/vcn_vm.{h,cpp}`, `v2/PhxBringupService.{h,cpp}`):**
+   - `VcnHw::logTimeoutDiag(uint32_t seq)` latches the captured timeout snapshot into
+     `phx::vcn::TimeoutDiagLatch` (lock-free atomics) alongside `IOLog(...)`.
+   - `PhxBringup::publishVcnProps()` exports durable IORegistry properties:
+     `phx-vcn-timeout-seq`, `phx-vcn-timeout-rptr`, `phx-vcn-timeout-wptr`,
+     `phx-vcn-timeout-status`, `phx-vcn-timeout-vcpu`, `phx-vcn-timeout-pwr`,
+     `phx-vcn-timeout-mmhub-fault`, and `phx-vcn-timeout-mmhub-addr`.
+3. **Userspace Encoder VT Frame-Token Contract Fix (`src/nmplugin/phxvcnvt_encoder.mm`):**
+   - In `encEncodeFrame()`, every error path that calls
+     `VTEncoderSessionEmitEncodedFrame(s->vtSession, frame, errStatus, 0, nullptr)` now returns
+     `noErr`, matching the earlier validation branches and eliminating VideoToolbox's double-claim
+     `Unrecognised VTVideoEncoderFrame token` warnings on encoder failures.
+
+### 10.3 Offline Verification Scope
+
+All changes are verified offline only (no live EFI, AuxKC, NVRAM, runtime sysctl, or GPU/VCN
+submissions):
+
+- `test_vcn_vm`: MC-identity VA resolution (`va == fbMcBase + vramOffset`), disjoint high-UMA
+  allocations, remap/reuse, quarantine preservation, non-MC/OOB/alignment refusals, and
+  `TimeoutDiagLatch` record/snapshot/reset tests.
+- `test_vcn_gpuvm`: high-UMA MC-identity VA range checks, fail-closed `PHXN_VCN_BO_F_NO_HIGH_UMA`
+  refusal (`Status::NoMemory`), `lastStep=30` timeout latch test, and shell source-contract checks
+  (zero MMHUB-global/ENG16 writes, `resolveHighUmaMcIdentityVa`, `phx-vcn-timeout-*` publication).
+- `test_vcn_stage5a`: unchanged zero MMHUB-global / ENG16 / safe-DPG source-contract gate.
+- `test_phx_vcn_userclient_transport`: updated dynamic BO fake-kernel VA range to FB MC aperture.
+- `test_phx_vcn_vt_enc_session`: added `runEncoderErrorPathTokenContract()` verifying both
+  session-open failure and per-frame submit failure return `noErr` from `VTCompressionSessionEncodeFrame`
+  while delivering `kVTVideoEncoderMalfunctionErr` exactly once per frame via the output callback.
+- Offline `PhxBringup.kext` build + K1–K5 audit (`kKextBuild == 36`) and offline
+  `libphxvcnvt.dylib` / `libphxvcnvt-san.dylib` builds.
