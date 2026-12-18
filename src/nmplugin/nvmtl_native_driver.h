@@ -75,7 +75,7 @@ typedef struct {
     int         indirect;
     void       *indirect_native_buf;   /* opaque nvmtl_native_buf*: coherence reference + dedup */
     const void *indirect_native_host;  /* VMID B CPU map */
-    uint64_t    indirect_va;           /* VMID B BO base GPUVA (SET_BASE base) */
+    uint64_t    indirect_va;           /* VMID B BO base GPUVA (MEC DISPATCH_INDIRECT effective VA base) */
     uint64_t    indirect_size;         /* logical MTLBuffer length in bytes */
     uint64_t    indirect_vmid_a;       /* RADV address of the same buffer: poison, never named in the IB */
     uint32_t    indirect_handle;       /* VMID B BO handle */

@@ -96,7 +96,7 @@ extern "C" {
 #define NVMTL_PKT3_TYPE3              0x3u
 
 #define NVMTL_PKT3_OP_NOP             0x10u
-#define NVMTL_PKT3_OP_SET_BASE        0x11u   /* sid.h: PKT3_SET_BASE */
+#define NVMTL_PKT3_OP_SET_BASE        0x11u   /* sid.h: PKT3_SET_BASE; rejected on MEC compute streams */
 #define NVMTL_PKT3_OP_DISPATCH_DIRECT 0x15u
 #define NVMTL_PKT3_OP_DISPATCH_INDIRECT 0x16u /* sid.h: PKT3_DISPATCH_INDIRECT */
 #define NVMTL_PKT3_OP_CONTEXT_CONTROL 0x28u
@@ -730,47 +730,32 @@ typedef struct {
     uint32_t        indirect_offset;
 } nvmtl_pm4_stage1c_dispatch;
 
-/* ---- Stage 2 P1: GFX11 indirect compute dispatch -----------------------------------------------------------------
+/* ---- Stage 2 P1: GFX11 MEC indirect compute dispatch --------------------------------------------------------------
  *
- * The packet sequence is Mesa RADV's GFX11 indirect compute path (radv_cmd_buffer.c: radv_emit_indirect_buffer +
- * radv_emit_dispatch_packets; radeonsi si_compute.c does the same for compute), with every word derived from the
- * tree's sid.h / gfx11 packet table rather than guessed:
- *
- *   SET_BASE (opcode 0x11, sid.h: PKT3_SET_BASE)
- *     header  NVMTL_PKT3_HEADER(0x11, 3) | PKT3_SHADER_TYPE_S(1)   = 0xC0021102
- *     [1]     base_index = 1 (NVMTL_PM4_SET_BASE_BASE_INDEX_INDIRECT; what RADV emits)
- *     [2]     indirect base GPUVA bits 31:3 (word field `address_lo`, low 3 bits reserved/zero)
- *     [3]     indirect base GPUVA bits 63:32 (word field `address_hi`)
+ * Native Compute submits to NVMTL_PM4_IP_COMPUTE, which is the GFX11 MEC compute queue. MEC does NOT accept
+ * PKT3_SET_BASE (0x11): emitting SET_BASE on MEC wedges the CP. The MEC PKT3_DISPATCH_INDIRECT (0x16) form is a
+ * 4-dword (3-payload) packet that carries the full 64-bit args GPU VA directly (Mesa radv_cmd_buffer.c:15153-15188,
+ * GFX11 compute path):
  *
  *   DISPATCH_INDIRECT (opcode 0x16, sid.h: PKT3_DISPATCH_INDIRECT)
- *     header  NVMTL_PKT3_HEADER(0x16, 2) | PKT3_SHADER_TYPE_S(1)   = 0xC0011602
- *     [1]     data_offset: byte offset from the BASE_INDEX 1 base to the 3 x uint32 args
- *     [2]     COMPUTE_DISPATCH_INITIATOR
+ *     header  NVMTL_PKT3_HEADER(0x16, 3) | PKT3_SHADER_TYPE_S(1)   = 0xC0021602
+ *     [1]     effective_va bits 31:0   (effective_va = indirect_va + indirect_offset)
+ *     [2]     effective_va bits 63:32
+ *     [3]     COMPUTE_DISPATCH_INITIATOR = COMPUTE_SHADER_EN | FORCE_START_AT_000 | CS_W32_EN = 0x00008005
  *
- * The non-MEC form of DISPATCH_INDIRECT (2 payload dwords: offset + initiator) reads the args through the
- * BASE_INDEX 1 base set by SET_BASE; the MEC form instead takes a full 64-bit VA in the dispatch packet itself.
- * This path emits the SET_BASE + offset form, the one a compute ring's PFP/ME front end consumes and the one the
- * task brief specifies. The initiator is COMPUTE_SHADER_EN | FORCE_START_AT_000 | CS_W32_EN = 0x00008005: RADV
- * always sets FORCE_START_AT_000 for an indirect dispatch (no COMPUTE_START_X/Y/Z is programmed) and sets
- * CS_W32_EN for a wave32 shader.
+ * Both indirect_va and indirect_offset are 4-byte aligned, so effective_va is 4-byte aligned and no low-bit fold
+ * is needed. The initiator is RADV's indirect compute initiator: FORCE_START_AT_000 because no COMPUTE_START_X/Y/Z
+ * is programmed, and CS_W32_EN for a wave32 shader.
  *
- * ALIGNMENT. SET_BASE's address_lo carries bits [31:3], so the hardware drops the low 3 bits of the base. A
- * descriptor whose VMID B VA is only 4-byte aligned (the API rule) is still encoded without truncation by
- * folding the low 3 bits into data_offset: base = va & ~7, offset = indirect_offset + (va & 7). For every BO the
- * runtime allocates (256-byte aligned) the fold is a no-op. */
-#define NVMTL_PM4_SET_BASE_BASE_INDEX_INDIRECT 1u
-#define NVMTL_PM4_SET_BASE_BASE_INDEX_MASK     0xFu
+ * The packet is 4 dwords in place of DISPATCH_DIRECT's 5 (one dword shorter). The 36-dword preamble, the
+ * state/USER_DATA packet shapes and the 0xffff1000 tail are unchanged, so a direct dispatch stays byte-identical. */
 #define NVMTL_PM4_INDIRECT_ARGS_BYTES          12u   /* 3 x uint32 MTLDispatchThreadgroupsIndirectArguments */
 #define NVMTL_PM4_INDIRECT_ARGS_ALIGN          4u
-#define NVMTL_PM4_INDIRECT_BASE_GRANULE        8u    /* SET_BASE address_lo is bits [31:3] */
 
-#define NVMTL_PM4_SET_BASE_INDIRECT_DWORDS     4u    /* header + base_index + addr_lo + addr_hi */
-#define NVMTL_PM4_DISPATCH_INDIRECT_DWORDS     3u    /* header + data_offset + initiator */
+#define NVMTL_PM4_DISPATCH_INDIRECT_DWORDS     4u    /* header + effective_va_lo + effective_va_hi + initiator */
 
-#define NVMTL_PKT3_SET_BASE_INDIRECT_HEADER \
-    (NVMTL_PKT3_HEADER(NVMTL_PKT3_OP_SET_BASE, 3) | NVMTL_PKT3_SHADER_TYPE_BIT)            /* 0xC0021102 */
 #define NVMTL_PKT3_DISPATCH_INDIRECT_HEADER \
-    (NVMTL_PKT3_HEADER(NVMTL_PKT3_OP_DISPATCH_INDIRECT, 2) | NVMTL_PKT3_SHADER_TYPE_BIT)   /* 0xC0011602 */
+    (NVMTL_PKT3_HEADER(NVMTL_PKT3_OP_DISPATCH_INDIRECT, 3) | NVMTL_PKT3_SHADER_TYPE_BIT)   /* 0xC0021602 */
 #define NVMTL_INIT_INDIRECT_INITIATOR \
     (NVMTL_INIT_COMPUTE_SHADER_EN | NVMTL_INIT_FORCE_START_AT_000 | NVMTL_INIT_CS_W32_EN) /* 0x00008005 */
 
@@ -780,8 +765,8 @@ typedef struct {
 #define NVMTL_GFX11_MAX_TG_INVOCATIONS 1024u
 
 /* Validate an indirect dispatch descriptor without emitting. Checks, in order: non-zero 4-byte-aligned GPU VA;
- * 4-byte-aligned offset; offset + 12 <= buffer_size without overflow; the SET_BASE fold plus offset fits the
- * 32-bit data_offset field; and tg_size[0..2] non-zero, each <= NVMTL_GFX11_MAX_TG_DIM, product <=
+ * 4-byte-aligned offset; offset + 12 <= buffer_size without overflow; effective_va = indirect_va + offset does not
+ * wrap 64 bits; and tg_size[0..2] non-zero, each <= NVMTL_GFX11_MAX_TG_DIM, product <=
  * NVMTL_GFX11_MAX_TG_INVOCATIONS. Returns NVMTL_PM4_OK or NVMTL_PM4_ERR_INDIRECT (never clamps or rounds). */
 nvmtl_pm4_status nvmtl_pm4_validate_indirect(uint64_t indirect_va, uint64_t buffer_size, uint32_t offset,
                                              const uint32_t tg_size[3]);
@@ -950,10 +935,10 @@ nvmtl_pm4_status nvmtl_pm4_batch_append_dispatch_set0(nvmtl_pm4_batch *b, const 
  *   - every packet header is type 3 (a type 0/2 filler is accepted only as the proven NOP padding, never mid-IB);
  *   - every packet's declared count fits inside the IB;
  *   - DISPATCH_DIRECT (0x15) carries exactly 4 payload dwords and its initiator has CS_W32_EN when wave32 is asked;
- *   - SET_BASE (0x11) carries exactly 3 payload dwords, BASE_INDEX 1, a zero low-3-bit address_lo and a non-zero
- *     address;
- *   - DISPATCH_INDIRECT (0x16) carries exactly 2 payload dwords, follows a SET_BASE, has a 4-byte-aligned
- *     data_offset and an initiator with COMPUTE_SHADER_EN and CS_W32_EN set;
+ *   - SET_BASE (0x11) is refused on MEC compute streams (MEC does not accept it; the old SET_BASE + 2-payload
+ *     DISPATCH_INDIRECT form hung the CP);
+ *   - DISPATCH_INDIRECT (0x16) carries exactly 3 payload dwords (header 0xC0021602), a non-zero 4-byte-aligned
+ *     64-bit effective VA and an initiator with COMPUTE_SHADER_EN and CS_W32_EN set;
  *   - EVENT_WRITE (0x46) carries exactly 1 payload dword and, when it is a CS_PARTIAL_FLUSH, that the event type
  *     and index are the values this file derives;
  *   - ACQUIRE_MEM (0x58) carries exactly 7 payload dwords;

@@ -23,7 +23,7 @@ PATCH = ROOT / "tools/build34_refresh_descriptor.patch"
 # per-threadgroup native ISA cache); the descriptor refresh patch context is unchanged.
 # Re-pinned for P0 zero-copy (persistent VMID B native-backed MTLBuffers and the
 # RADV/native coherence boundaries); the descriptor refresh patch context is unchanged.
-# Re-pinned for P1 indirect compute rebased onto Phase 5/5C main (PKT3_SET_BASE +
+# Re-pinned for P1 indirect compute rebased onto Phase 5/5C main (MEC 3-payload
 # PKT3_DISPATCH_INDIRECT record, runtime commit, and native compute stats); the
 # descriptor refresh patch context is unchanged.
 BASELINE_SHA256 = "19ac51b5e54615ee8d29907f0ccc57541a88864b035bbd45e799cfa91fed209e"

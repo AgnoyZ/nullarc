@@ -13,7 +13,7 @@
  *      addCompletedHandler: (FIFO order check) plus a 2-CB MTLSharedEvent chain (encodeSignalEvent / encodeWaitForEvent).
  *   4. Fail-closed fallback: a mixed blit-then-compute CB (blit must not be dropped) and a texture-bound compute CB
  *      (both must fall back to RADV bit-exactly on the native path). The valid indirect-dispatch CB runs natively
- *      through P1 PKT3_SET_BASE + PKT3_DISPATCH_INDIRECT (reason INDIRECT stays for invalid/unmapped indirect
+ *      through P1 MEC PKT3_DISPATCH_INDIRECT (3-payload 64-bit VA; reason INDIRECT stays for invalid/unmapped indirect
  *      descriptors) and is reported by the dispatches_native_indirect counter.
  *   5. Latency benchmark (--iters N, default 20) for vecadd, scale_bias, matmul and the 16-CB async batch.
  *
@@ -621,7 +621,7 @@ static int test_fallbacks(E2EState *s, const Snap *before)
         printf("  texture-bound CB: %u/%u texels OK (max abs err %.3g), %.3f ms\n", TEX_ELEMS, TEX_ELEMS, max_err, dt);
     }
 
-    /* 4c. Indirect-dispatch compute CB: P1 runs this natively (PKT3_SET_BASE + PKT3_DISPATCH_INDIRECT) when
+    /* 4c. Indirect-dispatch compute CB: P1 runs this natively (MEC 3-payload PKT3_DISPATCH_INDIRECT) when
      * NVMTL_COMPUTE_BACKEND=native is active, and through RADV on the default baseline. Either way the output must
      * be bit-exact and the native run must count it in dispatches_native_indirect. The args buffer is a P0
      * persistent VMID B zero-copy Shared buffer, so no staging copy is involved. */
