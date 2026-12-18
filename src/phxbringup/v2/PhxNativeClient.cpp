@@ -64,6 +64,7 @@ bool IOAccelPhxNativeClient::start(IOService *provider) {
     pid_ = pid;
     char procName[32] = {};
     proc_name(pid, procName, sizeof(procName));
+    ctxRole_ = phx_ctx_recovery_classify_proc(procName);
     // Every BO backing this connection creates or destroys is accounted into the device telemetry for `pid`.
     memObs_.owner = owner_;
     memObs_.pid = pid;
@@ -79,6 +80,7 @@ IOReturn IOAccelPhxNativeClient::clientClose() {
     if (owner_ && connId_) owner_->vcn().clientClose(connId_);
     for (uint32_t i = 0; i <= PHXN_VCN_MAX_CTX; i++) { vcnHandles_[i] = 0; vcnCoherent_[i] = false; vcnGpuVmBo_[i] = false; }
     if (vmid_ && owner_) {
+        owner_->sched().unregisterCtx(vmid_);
         owner_->vmidFree(vmid_, table_.lastSeq());   // waits for the GPU, then tears the page tables down
         table_.setVmid(0);
         vmid_ = 0;
@@ -105,6 +107,7 @@ void IOAccelPhxNativeClient::free() {
         for (uint32_t i = 0; i <= PHXN_VCN_MAX_CTX; i++) { vcnHandles_[i] = 0; vcnCoherent_[i] = false; vcnGpuVmBo_[i] = false; }
     }
     if (vmid_ && owner_) {
+        owner_->sched().unregisterCtx(vmid_);
         owner_->vmidFree(vmid_, table_.lastSeq());
         table_.setVmid(0);
         vmid_ = 0;
@@ -128,7 +131,11 @@ void IOAccelPhxNativeClient::free() {
 bool IOAccelPhxNativeClient::ensureVmid() {
     if (vmid_) return true;
     vmid_ = owner_->vmidAlloc();
-    if (vmid_) table_.setVmid(vmid_);
+    if (vmid_) {
+        table_.setVmid(vmid_);
+        (void)owner_->sched().registerCtx(vmid_, pid_ ? pid_ : proc_selfpid(), ctxRole_,
+                                          phx_os_time_ns(owner_->osCtx()));
+    }
     return vmid_ != 0;
 }
 
@@ -256,7 +263,10 @@ IOReturn IOAccelPhxNativeClient::doQueryInfo(IOExternalMethodArguments *a) {
     inf.reserved[2] = PHXN_ABI_MINOR;
     // SURFSHARE is reported only while debug.phx_surfshare is on, matching what HELLO would grant right now. The
     // version is advertised with it; a client that reads 0 falls back to the copy path without probing selector 23.
+    const bool ctxHung = owner_->sched().ctxFailClosed() ||
+                         (vmid_ != 0 && owner_->sched().isCtxBanned(vmid_));
     inf.flags = PHXN_INFO_S1B_POSITIVE | PHXN_INFO_NATIVE_BOOT |
+                (ctxHung ? PHXN_INFO_HUNG : 0u) |
                 (owner_->surfShareEnabled() ? PHXN_INFO_SURFSHARE : 0u) |
                 (owner_->vcnEnabled() ? PHXN_INFO_VCN : 0u) |
                 (owner_->vcnGpuVmEnabled() ? PHXN_INFO_VCN_GPUVMB : 0u);
@@ -264,6 +274,9 @@ IOReturn IOAccelPhxNativeClient::doQueryInfo(IOExternalMethodArguments *a) {
     // so one word serves both; a client only reads it after the matching PHXN_INFO_* bit.
     inf.reserved[3] = owner_->vcnEnabled() ? PHXN_VCN_ABI
                                            : (owner_->surfShareEnabled() ? PHXN_SURF_SHARE_VERSION : 0u);
+    // Phase 2 per-context recovery telemetry in previously unused reserved[4..7] (ABI size 192 B unchanged).
+    owner_->sched().ctxTelemetrySummary(vmid_, &inf.reserved[4], &inf.reserved[5],
+                                        &inf.reserved[6], &inf.reserved[7]);
     inf.vmid = PHXN_VMID;
     inf.gb_addr_config = 0x00000242u;
     inf.gc_version = (11u << 16) | 1u;
@@ -447,7 +460,13 @@ IOReturn IOAccelPhxNativeClient::doCtx(IOExternalMethodArguments *a) {
     } else if (in.op == PHX_AMDGPU_CTX_OP_FREE_CTX) {
         if (in.ctx_id == 0 || in.ctx_id > PHXN_MAX_CTX || !ctx_[in.ctx_id]) return kIOReturnNotFound;
         ctx_[in.ctx_id] = false;
-    } else if (in.op != PHX_AMDGPU_CTX_OP_QUERY_STATE2) {
+    } else if (in.op == PHX_AMDGPU_CTX_OP_QUERY_STATE2) {
+        if (in.ctx_id != 0 && (in.ctx_id > PHXN_MAX_CTX || !ctx_[in.ctx_id])) return kIOReturnNotFound;
+        out.op = PHX_AMDGPU_CTX_OP_QUERY_STATE2;
+        out.ctx_id = in.ctx_id;
+        out.flags = owner_->sched().ctxQueryState2Flags(vmid_);
+        out.priority = static_cast<int32_t>(ctxRole_);
+    } else {
         return kIOReturnBadArgument;
     }
     bcopy(&out, a->structureOutput, sizeof(out));
@@ -525,7 +544,13 @@ IOReturn IOAccelPhxNativeClient::doSubmit(IOExternalMethodArguments *a) {
             if (!hold.ok) return kIOReturnBusy;   // fail closed: never emit into a ring behind a parked GFX
             r = owner_->sched().submit(vmid_, gfx, va, dw, h.num_ibs, &t, proc_selfpid());
         }
-        if (r != phx::Status::Ok) return statusToIor(r);
+        if (r != phx::Status::Ok) {
+            // Fast-reject of a banned or fail-closed context returns kIOReturnAborted (-EIO in userspace) so
+            // RADV / NVMTL immediately observes a hard context ban without touching the ring.
+            if (r == phx::Status::Faulted && owner_->sched().isCtxBanned(vmid_))
+                return kIOReturnAborted;
+            return statusToIor(r);
+        }
         emitted_ = t.seq;
         noteTicket(t.seq, t.generation);
         // Bind this exact ticket to the writable shared backing(s) this connection has mapped in this VMID at the

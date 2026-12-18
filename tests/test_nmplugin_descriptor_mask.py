@@ -35,7 +35,10 @@ PATCH = ROOT / "tools/build34_refresh_descriptor.patch"
 # Re-pinned for Item 130 VCN browser/system media VT takeover Steps 1-3 (NMXAccel
 # first-choice open in nvmtl_phx_mark_open); the descriptor refresh patch context
 # is unchanged.
-BASELINE_SHA256 = "87fb5c0a4087a06ac90d5de3794005842dfe3998e8f9b4d34d9dd0deb9c549f5"
+# Re-pinned for Item 137 Phase 2 driver integration (compositor-aware recovery
+# resilience in nvmtl_vk_submit_begin_at/finish avoiding permanent g_state=-1
+# lockout in WindowServer); the descriptor refresh patch context is unchanged.
+BASELINE_SHA256 = "0a9929cbff32067f23966f382cd2becfff6721023f35c896e0b066de04904c1b"
 
 
 def function(text, signature):

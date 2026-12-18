@@ -309,6 +309,9 @@ int  nvmtl_vk_submit_finish(nvmtl_inflight *f);
    reaches the disabled backend asks for this cause instead of inventing a new error. Returns 0 when none is
    recorded yet. */
 int  nvmtl_vk_first_fault(int *vk_result, const char **stage);
+int  nvmtl_vk_use_synthetic_error_cb(void);
+int  nvmtl_vk_native_fallback_forced(void);
+int  nvmtl_vk_note_native_transport_failure(void);
 void nvmtl_vk_gsub_nvk_stats(uint64_t *out, unsigned n);
 int nvmtl_vk_pre_open(void);
 int nvmtl_vk_pre_copy(nvk_buffer *src, size_t srcOff, nvk_buffer *dst, size_t dstOff, size_t size);

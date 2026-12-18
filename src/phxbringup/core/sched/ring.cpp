@@ -32,6 +32,10 @@ Status Scheduler::init(phx_os_ctx *ctx, const Aperture *ap, uint64_t mc, phx_os_
     __atomic_store_n(&faultPublished, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&clientWaitTimeouts, 0, __ATOMIC_RELAXED);
     lastWaitTimeout = WaitTimeout{};
+    (void)phx_ctx_recovery_init(&recovery, nullptr);
+    for (uint32_t i = 0; i < kDepth; i++) recoveryBatch[i] = phx_batch_submission_t{};
+    recoveryClass = phx_batch_classification_t{};
+    __atomic_store_n(&recoveryFailClosed, 0u, __ATOMIC_RELEASE);
     return Status::Ok;
 }
 
@@ -40,10 +44,10 @@ void Scheduler::clearQueue(Queue &c) {
     c.ready = 0;
     c.gfx = false; c.ringOff = c.ringDw = c.wbOff = c.fenceOff = c.tsOff = 0;
     c.dbByte = c.wptr = c.doneEnd = 0;
-    c.lastDone = c.lastProgress = 0; c.killedSeq = 0; c.killedAll = false;
+    c.lastDone = c.lastProgress = 0; c.killedSeq = 0; c.killedCtx = 0; c.killedAll = false;
     c.generation = 0; c.resets = 0;
     for (uint32_t i = 0; i < kDepth; i++) {
-        c.fseq[i] = 0; c.fend[i] = 0; c.fvmid[i] = 0; c.fgen[i] = 0; c.fpid[i] = 0;
+        c.fseq[i] = 0; c.fend[i] = 0; c.fvmid[i] = 0; c.fctx[i] = 0; c.fgen[i] = 0; c.fpid[i] = 0;
         c.fSubmitNs[i] = 0; c.fHasTs[i] = 0;
     }
     c.head = 0; c.tail = 0;
@@ -180,6 +184,7 @@ void Scheduler::retireLocked(Queue &c) {
         }
         if (gpuNs == 0 && c.fSubmitNs[idx] > 0) gpuNs = clampFallbackNs(c.fSubmitNs[idx], nowNs);
         if (gpuNs > 0 && ops.gpuTime) ops.gpuTime(ops.ctx, c.fpid[idx], gpuNs, fromHw);
+        if (c.fctx[idx] != 0u) (void)phx_ctx_recovery_note_healthy(&recovery, c.fctx[idx], nowNs);
         c.doneEnd = c.fend[idx];
         // head moves: the slot it leaves may be reused by a submit. RELEASE so the reuse (a later store under
         // gpuLock) cannot be seen by a lock-free reader before the head that frees it.

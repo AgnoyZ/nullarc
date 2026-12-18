@@ -89,9 +89,12 @@ $(TEST_BIN_DIR)/test_phx_10bit_sdr: tests/test_phx_10bit_sdr.cpp \
 	$(CXX) $(CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all -Isrc -Isrc/amd $< -o $@
 
 $(TEST_BIN_DIR)/test_phx_panel_size: tests/test_phx_panel_size.cpp \
-        src/phxaccel/accel/phx_panel_size.h src/phxaccel/accel/phx_panel_timing.h | $(TEST_BIN_DIR)
+        src/phxaccel/accel/phx_panel_size.h src/phxaccel/accel/phx_panel_timing.h \
+        src/common/phx_machine_quirks.h src/common/phx_machine_quirks.c | $(TEST_BIN_DIR)
+	$(CC) -std=c11 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined -fno-sanitize-recover=all \
+	        -Isrc/common -c src/common/phx_machine_quirks.c -o $(TEST_BIN_DIR)/phx_machine_quirks_panel.o
 	$(CXX) $(CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all \
-	        -Isrc/phxaccel/accel $< -o $@
+	        -Isrc/phxaccel/accel $< $(TEST_BIN_DIR)/phx_machine_quirks_panel.o -o $@
 
 $(TEST_BIN_DIR)/test_phx_drr_refresh: tests/test_phx_drr_refresh.cpp \
         src/phxaccel/accel/phx_drr_refresh.h src/phxaccel/accel/phx_hidpi_modes.h | $(TEST_BIN_DIR)
@@ -1780,9 +1783,23 @@ CORE_LIBCXX    := $(SDKROOT_PATH)/usr/include/c++/v1
 CORE_CXXFLAGS := -std=c++17 -fno-rtti -fno-exceptions -Wall -Wextra -Werror -DPHX_OS_SIM \
                  -isystem $(CORE_LIBCXX) -I$(CORE_TEST_DIR) -I$(CORE_DIR) -Isrc/phxbringup \
                  -Isrc/phxbringup/v2
+CORE_COMMON_C  := src/common/phx_ctx_recovery.c
+CORE_COMMON_O  := $(CORE_BIN_DIR)/phx_ctx_recovery.o
 CORE_SIM       := $(CORE_DIR)/backend_sim.cpp $(wildcard $(CORE_DIR)/mm/*.cpp) \
                   $(wildcard $(CORE_DIR)/vm/*.cpp) $(wildcard $(CORE_DIR)/sched/*.cpp) \
-                  $(wildcard $(CORE_DIR)/ip/*.cpp) $(wildcard $(CORE_DIR)/vcn/*.cpp)
+                  $(wildcard $(CORE_DIR)/ip/*.cpp) $(wildcard $(CORE_DIR)/vcn/*.cpp) \
+                  $(CORE_COMMON_O)
+
+$(CORE_COMMON_O): $(CORE_COMMON_C) src/common/phx_ctx_recovery.h | $(CORE_BIN_DIR)
+	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Isrc/common -c $< -o $@
+
+CORE_COMMON_O_TSAN := $(CORE_BIN_DIR)/phx_ctx_recovery_tsan.o
+$(CORE_COMMON_O_TSAN): $(CORE_COMMON_C) src/common/phx_ctx_recovery.h | $(CORE_BIN_DIR)
+	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=thread -Isrc/common -c $< -o $@
+
+CORE_COMMON_O_CLEAN := $(CORE_BIN_DIR)/phx_ctx_recovery_clean.o
+$(CORE_COMMON_O_CLEAN): $(CORE_COMMON_C) src/common/phx_ctx_recovery.h | $(CORE_BIN_DIR)
+	$(CC) -std=c11 -Wall -Wextra -Werror -O2 -g -Isrc/common -c $< -o $@
 
 CORE_UNIT_TESTS := test_os_iface_sim test_bo_table test_uma_pool test_zombie_retire \
                    test_s4_save_restore test_budgets test_lock_order test_pinned_parity test_gpuvm \
@@ -1793,7 +1810,7 @@ CORE_UNIT_TESTS := test_os_iface_sim test_bo_table test_uma_pool test_zombie_ret
                    test_vcn_abi test_vcn_ring test_vcn_device test_vcn_bounds test_vcn_stage5a test_vcn_arena \
                    test_vcn_coherent_pt test_vcn_vm test_vcn_gpuvm test_v2_vram_telemetry test_v2_gfxoff \
                    test_item74_uma_bo_stress test_item74_gpuvm_isolation test_item74_hang_recovery \
-                   test_mes11_bootstrap test_fw_stage_bootstrap
+                   test_mes11_bootstrap test_fw_stage_bootstrap test_phase2_integration
 CORE_TSAN_TESTS := tsan_bo_churn tsan_uma_churn tsan_sched_vm_churn tsan_fault_churn tsan_pm_gate_churn \
                    tsan_gpuvm_prepare tsan_vcn_churn
 
@@ -1820,7 +1837,7 @@ $(CORE_BIN_DIR)/test_pinned_parity: tests/core/test_pinned_parity.cpp $(CORE_SIM
 
 CORE_TEST_DEPS := $(CORE_SIM) $(wildcard tests/core/*.h) $(wildcard $(CORE_DIR)/*.h) $(wildcard $(CORE_DIR)/mm/*.h) \
                   $(wildcard $(CORE_DIR)/sched/*.h) $(wildcard $(CORE_DIR)/ip/*.h) $(wildcard $(CORE_DIR)/vcn/*.h) \
-                  $(wildcard src/phxbringup/*.h)
+                  $(wildcard src/phxbringup/*.h) src/common/phx_ctx_recovery.h
 
 # The strict-aliasing regression (live 6CDF4F65): built at -O2 with the compiler's default -fstrict-aliasing and
 # deliberately WITHOUT the kernel's -fno-strict-aliasing, so a transfer() that stores through `uint32_t *` into
@@ -1829,8 +1846,8 @@ CORE_TEST_DEPS := $(CORE_SIM) $(wildcard tests/core/*.h) $(wildcard $(CORE_DIR)/
 # No sanitizer here, on purpose: ASan/UBSan instrumentation suppresses that TBAA decision (verified: the old
 # type-punning transfer passes under both and fails only clean), and the gate exists to see the optimizer's choice.
 # test_smu13_dpm_san below builds the same source WITH ASan+UBSan for memory-safety coverage.
-$(CORE_BIN_DIR)/test_smu13_dpm: tests/core/test_smu13_dpm.cpp $(CORE_TEST_DEPS) | $(CORE_BIN_DIR)
-	$(CXX) $(CORE_CXXFLAGS) -O2 -fstrict-aliasing -g $< $(CORE_SIM) -lpthread -o $@
+$(CORE_BIN_DIR)/test_smu13_dpm: tests/core/test_smu13_dpm.cpp $(CORE_TEST_DEPS) $(CORE_COMMON_O_CLEAN) | $(CORE_BIN_DIR)
+	$(CXX) $(CORE_CXXFLAGS) -O2 -fstrict-aliasing -g $< $(filter-out $(CORE_COMMON_O),$(CORE_SIM)) $(CORE_COMMON_O_CLEAN) -lpthread -o $@
 
 $(CORE_BIN_DIR)/test_smu13_dpm_san: tests/core/test_smu13_dpm.cpp $(CORE_TEST_DEPS) | $(CORE_BIN_DIR)
 	$(CXX) $(CORE_CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all -O2 -fstrict-aliasing -g $< $(CORE_SIM) -lpthread -o $@
@@ -1844,11 +1861,26 @@ $(CORE_BIN_DIR)/test_smu13_power_limit: tests/core/test_smu13_power_limit.cpp $(
 	$(CXX) $(CORE_CXXFLAGS) -DPHX_POWER_LIMIT_OPCODES_VERIFIED=1 \
 	  -fsanitize=address,undefined -fno-sanitize-recover=all -O1 -g $< $(CORE_SIM) -lpthread -o $@
 
+$(CORE_BIN_DIR)/test_phase2_integration: tests/core/test_phase2_integration.cpp $(CORE_TEST_DEPS) \
+        src/common/phx_hw_profiles.c src/common/phx_hw_profiles.h \
+        src/common/phx_vram_policy.c src/common/phx_vram_policy.h \
+        src/common/phx_machine_quirks.c src/common/phx_machine_quirks.h \
+        src/phxaccel/accel/phx_panel_size.h src/nmplugin/nvmtl_completion.h src/nmplugin/nvmtl_ctx_resilience.h | $(CORE_BIN_DIR)
+	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Isrc/common -c src/common/phx_hw_profiles.c -o $(CORE_BIN_DIR)/phx_hw_profiles_p2.o
+	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Isrc/common -c src/common/phx_vram_policy.c -o $(CORE_BIN_DIR)/phx_vram_policy_p2.o
+	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Isrc/common -c src/common/phx_machine_quirks.c -o $(CORE_BIN_DIR)/phx_machine_quirks_p2.o
+	$(CXX) $(CORE_CXXFLAGS) -Isrc/common -Isrc/phxaccel/accel -Isrc/nmplugin -fsanitize=address,undefined -fno-sanitize-recover=all -O1 -g $< $(CORE_SIM) \
+	    $(CORE_BIN_DIR)/phx_hw_profiles_p2.o $(CORE_BIN_DIR)/phx_vram_policy_p2.o $(CORE_BIN_DIR)/phx_machine_quirks_p2.o -lpthread -o $@
+
+.PHONY: test-phase2-integration
+test-phase2-integration: $(CORE_BIN_DIR)/test_phase2_integration
+	ASAN_OPTIONS=detect_leaks=0 $(CORE_BIN_DIR)/test_phase2_integration
+
 $(CORE_BIN_DIR)/test_%: tests/core/test_%.cpp $(CORE_TEST_DEPS) | $(CORE_BIN_DIR)
 	$(CXX) $(CORE_CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all -O1 -g $< $(CORE_SIM) -lpthread -o $@
 
-$(CORE_BIN_DIR)/tsan_%: tests/core/tsan_%.cpp $(CORE_TEST_DEPS) | $(CORE_BIN_DIR)
-	$(CXX) $(CORE_CXXFLAGS) -fsanitize=thread -O1 -g $< $(CORE_SIM) -lpthread -o $@
+$(CORE_BIN_DIR)/tsan_%: tests/core/tsan_%.cpp $(CORE_TEST_DEPS) $(CORE_COMMON_O_TSAN) | $(CORE_BIN_DIR)
+	$(CXX) $(CORE_CXXFLAGS) -fsanitize=thread -O1 -g $< $(filter-out $(CORE_COMMON_O),$(CORE_SIM)) $(CORE_COMMON_O_TSAN) -lpthread -o $@
 
 $(CORE_BIN_DIR):
 	mkdir -p $@
@@ -1890,6 +1922,10 @@ kext-v2-compile:
 	clang -x c -arch x86_64 -mmacosx-version-min=11.0 -mkernel -fno-builtin -fno-common -nostdinc \
     -I$(KERNEL_SDK)/Headers -DKERNEL -DKERNEL_PRIVATE -DDRIVER_PRIVATE -DAPPLE -DNeXT -Os -Wall \
     -c src/phxbringup/kmod_info.c -o $(CORE_KEXT_DIR)/kmod_info.o
+	clang -x c -std=c11 -arch x86_64 -mmacosx-version-min=11.0 -mkernel -fno-builtin -fno-common -nostdinc \
+    -I$(KERNEL_SDK)/Headers -Isrc/common -DKERNEL -DKERNEL_PRIVATE -DDRIVER_PRIVATE -DAPPLE -DNeXT -Os \
+    -fno-strict-aliasing -Wall -Wextra -Werror -Wframe-larger-than=1024 \
+    -c src/common/phx_ctx_recovery.c -o $(CORE_KEXT_DIR)/phx_ctx_recovery.o
 	set -e; for src in $(CORE_KERNEL_OBJS); do \
     obj=$(CORE_KEXT_DIR)/$$(basename $$src .cpp).o; \
     echo "CC  $$src"; \
@@ -1897,6 +1933,7 @@ kext-v2-compile:
   done
 	clang++ -arch x86_64 -mmacosx-version-min=11.0 -nostdlib -Xlinker -kext \
     -L$(KERNEL_SDK)/Library/x86_64 -lkmod -lcc_kext $(CORE_KEXT_DIR)/kmod_info.o \
+    $(CORE_KEXT_DIR)/phx_ctx_recovery.o \
     $(addprefix $(CORE_KEXT_DIR)/,$(notdir $(CORE_KERNEL_OBJS:.cpp=.o))) -o $(CORE_KEXT_DIR)/core_v2
 	@echo "---- audit: the pure core reaches the OS only through phx_os_*; every backend import is one the live kext imports (or is named and justified); no C++ runtime / STL; every frame <= 1024 B"
 	@python3 -B tools/check_core_arch.py --audit-kext $(CORE_KEXT_DIR) --kernel-sdk "$(KERNEL_SDK)"

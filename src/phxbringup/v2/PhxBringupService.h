@@ -41,6 +41,8 @@
 #include "../core/vcn/vcn_arena.h"
 #include "../core/vcn/vcn_coherent_pt.h"
 #include "../core/vcn/vcn_vm.h"
+#include "../../common/phx_hw_profiles.h"
+#include "../../common/phx_vram_policy.h"
 #include "PhxV2Tables.h"
 
 class IOAccelPhxNativeClient;
@@ -515,6 +517,8 @@ private:
     void publishProps();
     void publishUmaProps();
     void publishGfxoffProps();
+    void publishCtxRecoveryProps();
+    void publishHwProfileProps();
     void hdpFlush();
     void applyTuningInputs();
     bool lazyBringup();          // hwInitAll, once, on the first adoptQueue
@@ -532,6 +536,19 @@ private:
     phx_os_mutex *sysctlLock_ = nullptr;
 
     const phx_topology *topology_ = nullptr;
+    phx_hw_profile_t    hwProfile_{};
+    bool                hwProfileMatched_ = false;
+    phx_vram_plan_t     vramPlan_{};
+    bool                vramPlanValid_ = false;
+    // Cached ctx-recovery telemetry snapshot so publishCtxRecoveryProps() writes IORegistry only on deltas.
+    bool                ctxRecPropsPublished_ = false;
+    uint32_t            ctxRecPropBanned_ = 0;
+    uint32_t            ctxRecPropBansTotal_ = 0;
+    uint32_t            ctxRecPropFastRejects_ = 0;
+    uint32_t            ctxRecPropInnocentSaves_ = 0;
+    uint32_t            ctxRecPropCompGraces_ = 0;
+    uint32_t            ctxRecPropFailClosed_ = 0;
+    uint32_t            ctxRecPropFailClosedTrips_ = 0;
     bool          debug_ = false;
     // `sleeping_` is the accepted-sleep latch the classifier uses: it stays true across a failed resume so a later
     // DidWake is retried instead of being mistaken for a duplicate. `powerStage_` is what the client reads.
