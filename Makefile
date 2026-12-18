@@ -2026,27 +2026,37 @@ test-native-blit: $(TEST_BIN_DIR)/test_native_blit
 	ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_native_blit
 # ---- End Native Compute P3 ----
 
-# ---- Native Render G0 Prototype (Item 116): standalone GFX11 IP_GFX offscreen PM4 encoder & probe ----
-# Strictly offline: pure C11, ZERO Objective-C, ZERO Vulkan, ZERO IOKit, ZERO GPU submissions, ZERO WindowServer.
-$(TEST_BIN_DIR)/test_native_render_g0: tests/test_native_render_g0.c \
+# ---- Native Render G0 Prototype (Items 116 / 118): standalone GFX11 IP_GFX offscreen PM4 encoder & probe ----
+# Offline unit tests & --dry-run make ZERO IOKit calls, ZERO GPU submissions, and ZERO WindowServer touches.
+# The standalone probe binary links nvmtl_pm4_phxn_c.c + IOKit solely for its explicitly gated
+# `--live --i-understand-live-gpu` Stage G0B execution path (never invoked by `make test-native-render-g0`).
+$(TEST_BIN_DIR)/test_native_render_g0: tests/test_native_render_g0.c tools/native_render_g0_probe.c \
         src/nmplugin/nvmtl_pm4_gfx11_render.h src/nmplugin/nvmtl_pm4_gfx11_render.c Makefile | $(TEST_BIN_DIR)
 	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
-	    -fno-sanitize-recover=all -Isrc/nmplugin $< src/nmplugin/nvmtl_pm4_gfx11_render.c -o $@
+	    -fno-sanitize-recover=all -Isrc/nmplugin $< src/nmplugin/nvmtl_pm4_gfx11_render.c -lm -o $@
 
 build/native_render_g0_probe: tools/native_render_g0_probe.c \
-        src/nmplugin/nvmtl_pm4_gfx11_render.h src/nmplugin/nvmtl_pm4_gfx11_render.c | build
+        src/nmplugin/nvmtl_pm4_gfx11_render.h src/nmplugin/nvmtl_pm4_gfx11_render.c \
+        src/nmplugin/nvmtl_pm4_phxn_c.h src/nmplugin/nvmtl_pm4_phxn_c.c \
+        src/nmplugin/nvmtl_pm4_compute.h src/phxbringup/PhxNativeABI.h Makefile | build
 	$(CC) -std=c11 -Wall -Wextra -Werror -O2 -Isrc/nmplugin \
-	    tools/native_render_g0_probe.c src/nmplugin/nvmtl_pm4_gfx11_render.c -o $@
+	    tools/native_render_g0_probe.c src/nmplugin/nvmtl_pm4_gfx11_render.c \
+	    src/nmplugin/nvmtl_pm4_phxn_c.c -framework IOKit -framework CoreFoundation -lm -o $@
 
-.PHONY: check-native-render-g0-compile test-native-render-g0
+.PHONY: native-render-g0-probe-build check-native-render-g0-compile test-native-render-g0
+native-render-g0-probe-build: build/native_render_g0_probe
+
 check-native-render-g0-compile:
 	$(CC) -std=c11 -Wall -Wextra -Werror -Isrc/nmplugin -fsyntax-only src/nmplugin/nvmtl_pm4_gfx11_render.c
+	$(CC) -std=c11 -Wall -Wextra -Werror -Isrc/nmplugin -fsyntax-only src/nmplugin/nvmtl_pm4_phxn_c.c
 	$(CC) -std=c11 -Wall -Wextra -Werror -Isrc/nmplugin -fsyntax-only tools/native_render_g0_probe.c
 	$(CC) -std=c11 -Wall -Wextra -Werror -Isrc/nmplugin -fsyntax-only tests/test_native_render_g0.c
-	@echo "check-native-render-g0-compile: OK (3 pure-C11 TUs, -Wall -Wextra -Werror, 0 warnings)"
+	@echo "check-native-render-g0-compile: OK (4 pure-C11 TUs, -Wall -Wextra -Werror, 0 warnings)"
 
 test-native-render-g0: $(TEST_BIN_DIR)/test_native_render_g0 build/native_render_g0_probe
 	$(TEST_BIN_DIR)/test_native_render_g0
 	./build/native_render_g0_probe --dry-run
-	@echo "test-native-render-g0: OK (ASan+UBSan unit suite + dry-run probe, 0 GPU submissions)"
+	@./build/native_render_g0_probe --live >/dev/null 2>&1; rc=$$?; \
+	    if [ "$$rc" -ne 3 ]; then echo "FAIL: --live without ack exited $$rc (expected 3)"; exit 1; fi
+	@echo "test-native-render-g0: OK (ASan+UBSan unit suite + dry-run probe + --live refusal gate, 0 GPU submissions)"
 # ---- End Native Render G0 Prototype ----

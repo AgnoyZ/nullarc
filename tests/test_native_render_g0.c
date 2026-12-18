@@ -12,6 +12,9 @@
  */
 #include "nvmtl_pm4_gfx11_render.h"
 
+#define NVMTL_G0_PROBE_TEST_HELPERS_ONLY
+#include "../tools/native_render_g0_probe.c"
+
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -440,6 +443,165 @@ static void test_validator_fail_closed(void)
              NVMTL_GFX11_RENDER_ERR_VALIDATE, "reject IB with no DRAW_INDEX_AUTO");
 }
 
+/* ---- Test 6: G0B pixel packing/unpacking, blend math, pitch padding, and mismatch detection --------------------- */
+static void test_g0b_pixel_packing_and_blend_math(void)
+{
+    /* 1. Exact UNORM8 quantization & clamping */
+    CHECK_EQ(nvmtl_g0_unorm8(-0.5f), 0u, "unorm8 clamps negative to 0");
+    CHECK_EQ(nvmtl_g0_unorm8(0.0f), 0u, "unorm8 0.0 -> 0");
+    CHECK_EQ(nvmtl_g0_unorm8(0.25f), 64u, "unorm8 0.25 -> 64 (round half up 63.75)");
+    CHECK_EQ(nvmtl_g0_unorm8(0.50f), 128u, "unorm8 0.50 -> 128 (round half up 127.5)");
+    CHECK_EQ(nvmtl_g0_unorm8(0.75f), 191u, "unorm8 0.75 -> 191 (191.25)");
+    CHECK_EQ(nvmtl_g0_unorm8(1.00f), 255u, "unorm8 1.00 -> 255");
+    CHECK_EQ(nvmtl_g0_unorm8(1.75f), 255u, "unorm8 clamps >1 to 255");
+
+    /* 2. BGRA8_UNORM vs RGBA8_UNORM channel packing & round-trip unpacking */
+    const uint32_t rgba_px = nvmtl_g0_pack_pixel(NVMTL_GFX11_RT_RGBA8_UNORM, 0x11u, 0x22u, 0x33u, 0x44u);
+    const uint32_t bgra_px = nvmtl_g0_pack_pixel(NVMTL_GFX11_RT_BGRA8_UNORM, 0x11u, 0x22u, 0x33u, 0x44u);
+    CHECK_EQ(rgba_px, 0x44332211u, "RGBA8_UNORM little-endian pack [R,G,B,A]");
+    CHECK_EQ(bgra_px, 0x44112233u, "BGRA8_UNORM little-endian pack [B,G,R,A]");
+
+    uint8_t ch[4] = { 0, 0, 0, 0 };
+    nvmtl_g0_unpack_pixel(NVMTL_GFX11_RT_RGBA8_UNORM, rgba_px, ch);
+    CHECK_EQ(ch[0], 0x11u, "RGBA8 unpack R");
+    CHECK_EQ(ch[1], 0x22u, "RGBA8 unpack G");
+    CHECK_EQ(ch[2], 0x33u, "RGBA8 unpack B");
+    CHECK_EQ(ch[3], 0x44u, "RGBA8 unpack A");
+
+    nvmtl_g0_unpack_pixel(NVMTL_GFX11_RT_BGRA8_UNORM, bgra_px, ch);
+    CHECK_EQ(ch[0], 0x11u, "BGRA8 unpack R");
+    CHECK_EQ(ch[1], 0x22u, "BGRA8 unpack G");
+    CHECK_EQ(ch[2], 0x33u, "BGRA8 unpack B");
+    CHECK_EQ(ch[3], 0x44u, "BGRA8 unpack A");
+
+    /* 3. Opaque expectation ignores background */
+    const float bg[4] = { 0.25f, 0.50f, 0.75f, 1.00f }; /* quantized dst: (64, 128, 191, 255) */
+    const float fg_opaque[4] = { 0.25f, 0.50f, 0.75f, 1.00f };
+    uint8_t exp_rgba[4] = { 0 };
+    uint32_t exp_px = nvmtl_g0_expected_pixel(NVMTL_GFX11_RT_BGRA8_UNORM, NVMTL_GFX11_BLEND_OPAQUE,
+                                              bg, fg_opaque, exp_rgba);
+    CHECK_EQ(exp_rgba[0], 64u,  "opaque R=64");
+    CHECK_EQ(exp_rgba[1], 128u, "opaque G=128");
+    CHECK_EQ(exp_rgba[2], 191u, "opaque B=191");
+    CHECK_EQ(exp_rgba[3], 255u, "opaque A=255");
+    CHECK_EQ(exp_px, 0xFF4080BFu, "opaque BGRA8 packed word");
+
+    exp_px = nvmtl_g0_expected_pixel(NVMTL_GFX11_RT_RGBA8_UNORM, NVMTL_GFX11_BLEND_OPAQUE,
+                                     bg, fg_opaque, exp_rgba);
+    CHECK_EQ(exp_px, 0xFFBF8040u, "opaque RGBA8 packed word");
+
+    /* 4. Premultiplied source-over over non-zero background:
+     *    src = (0.40, 0.20, 0.10, 0.50), dst_unorm = (64/255, 128/255, 191/255, 1.0)
+     *    out = src + dst * (1 - 0.5):
+     *      R: (0.40 + (64/255)*0.5) * 255 = 102 + 32 = 134
+     *      G: (0.20 + (128/255)*0.5) * 255 = 51 + 64 = 115
+     *      B: (0.10 + (191/255)*0.5) * 255 = 25.5 + 95.5 = 121
+     *      A: (0.50 + 1.0*0.5) * 255 = 255 */
+    const float fg_premul[4] = { 0.40f, 0.20f, 0.10f, 0.50f };
+    exp_px = nvmtl_g0_expected_pixel(NVMTL_GFX11_RT_BGRA8_UNORM, NVMTL_GFX11_BLEND_PREMUL_SRCOVER,
+                                     bg, fg_premul, exp_rgba);
+    CHECK_EQ(exp_rgba[0], 134u, "premul R=134");
+    CHECK_EQ(exp_rgba[1], 115u, "premul G=115");
+    CHECK_EQ(exp_rgba[2], 121u, "premul B=121");
+    CHECK_EQ(exp_rgba[3], 255u, "premul A=255");
+    CHECK_EQ(exp_px, nvmtl_g0_pack_pixel(NVMTL_GFX11_RT_BGRA8_UNORM, 134u, 115u, 121u, 255u),
+             "premul BGRA8 packed word");
+
+    /* 5. Straight-alpha source-over over non-zero background:
+     *    src = (0.80, 0.40, 0.20, 0.50), dst_unorm = (64/255, 128/255, 191/255, 1.0)
+     *    out_rgb = src_rgb * 0.5 + dst_rgb * 0.5 -> identical to premul above: (134, 115, 121, 255) */
+    const float fg_srcalpha[4] = { 0.80f, 0.40f, 0.20f, 0.50f };
+    uint8_t exp_sa[4] = { 0 };
+    const uint32_t exp_sa_px = nvmtl_g0_expected_pixel(NVMTL_GFX11_RT_BGRA8_UNORM,
+                                                       NVMTL_GFX11_BLEND_SRC_ALPHA_OVER,
+                                                       bg, fg_srcalpha, exp_sa);
+    CHECK_EQ(exp_sa[0], 134u, "srcalpha R=134");
+    CHECK_EQ(exp_sa[1], 115u, "srcalpha G=115");
+    CHECK_EQ(exp_sa[2], 121u, "srcalpha B=121");
+    CHECK_EQ(exp_sa[3], 255u, "srcalpha A=255");
+    CHECK_EQ(exp_sa_px, exp_px, "srcalpha(2*rgb, 0.5) matches premul(rgb, 0.5)");
+
+    /* Partial alpha dst check: dst_a = 0.5 -> quantized 128/255 = 0.5019608..., src_a = 0.5
+     * -> out_a = 0.5 + (128/255)*0.5 = 0.7509804 -> *255 = 191.5 (exact in IEEE float: 191.5f
+     *    becomes 191.49999... when float 128.0f/255.0f rounds down slightly -> floor(191.99999) = 191).
+     * Verify exact double/float quantization: 0.5 + 0.5 * (128.0f/255.0f) = 0.750980377... * 255 = 191.499996 -> 191.
+     * And test dst_a = 0.6 (153/255 = 0.6 exact) -> 0.5 + 0.6*0.5 = 0.8 -> 204 exact! */
+    const float bg_a60[4] = { 0.0f, 0.0f, 0.0f, 0.60f };
+    (void)nvmtl_g0_expected_pixel(NVMTL_GFX11_RT_RGBA8_UNORM, NVMTL_GFX11_BLEND_SRC_ALPHA_OVER,
+                                  bg_a60, fg_srcalpha, exp_sa);
+    CHECK_EQ(exp_sa[3], 204u, "srcalpha alpha channel combines src_a + dst_a*(1-src_a) (0.5 + 0.6*0.5 = 0.8 -> 204)");
+}
+
+static void test_g0b_readback_verifier_and_padding(void)
+{
+    /* Use non-256B-multiple width (30px = 120B active, 256B pitch -> 136B row padding per row). */
+    const uint32_t w = 30u;
+    const uint32_t h = 12u;
+    const uint32_t pitch = 256u;
+    uint8_t *surf = (uint8_t *)calloc(h, pitch);
+    CHECK(surf != NULL, "allocate test surface");
+    if (!surf) return;
+
+    const uint32_t want = nvmtl_g0_pack_pixel(NVMTL_GFX11_RT_BGRA8_UNORM, 64u, 128u, 191u, 255u);
+    nvmtl_g0_prefill_surface(surf, w, h, pitch, want, NVMTL_G0_PAD_SENTINEL_BYTE);
+
+    /* 1. Clean exact match + clean padding passes with tol=0 */
+    nvmtl_g0_readback_report rep;
+    CHECK_EQ(nvmtl_g0_verify_surface(surf, w, h, pitch, NVMTL_GFX11_RT_BGRA8_UNORM,
+                                     want, 0u, 1, NVMTL_G0_PAD_SENTINEL_BYTE, &rep),
+             1, "clean surface passes exact verification");
+    CHECK_EQ(rep.total_pixels, (uint64_t)w * (uint64_t)h, "total_pixels == w*h");
+    CHECK_EQ(rep.exact_matches, (uint64_t)w * (uint64_t)h, "exact_matches == w*h");
+    CHECK_EQ(rep.within_tol_matches, (uint64_t)w * (uint64_t)h, "within_tol_matches == w*h");
+    CHECK_EQ(rep.mismatches, 0u, "0 mismatches on clean surface");
+    CHECK_EQ(rep.max_channel_delta, 0u, "max_channel_delta == 0");
+    CHECK_EQ(rep.pad_bytes_checked, (uint64_t)h * (uint64_t)(pitch - w * 4u), "checked all row padding bytes");
+    CHECK_EQ(rep.pad_corruptions, 0u, "0 padding corruptions");
+
+    /* 2. Single pixel off by 1 LSB: passes at tol=1, fails at tol=0 with exact (x, y) */
+    const uint32_t off1 = nvmtl_g0_pack_pixel(NVMTL_GFX11_RT_BGRA8_UNORM, 65u, 128u, 191u, 255u);
+    ((uint32_t *)(surf + 5u * pitch))[17u] = off1;
+
+    CHECK_EQ(nvmtl_g0_verify_surface(surf, w, h, pitch, NVMTL_GFX11_RT_BGRA8_UNORM,
+                                     want, 1u, 1, NVMTL_G0_PAD_SENTINEL_BYTE, &rep),
+             1, "+1 LSB pixel passes with tol=1");
+    CHECK_EQ(rep.exact_matches, (uint64_t)w * (uint64_t)h - 1u, "exact_matches decremented by 1");
+    CHECK_EQ(rep.within_tol_matches, (uint64_t)w * (uint64_t)h, "within_tol_matches still full");
+    CHECK_EQ(rep.max_channel_delta, 1u, "max_channel_delta reports 1");
+
+    CHECK_EQ(nvmtl_g0_verify_surface(surf, w, h, pitch, NVMTL_GFX11_RT_BGRA8_UNORM,
+                                     want, 0u, 1, NVMTL_G0_PAD_SENTINEL_BYTE, &rep),
+             0, "+1 LSB pixel fails with tol=0");
+    CHECK_EQ(rep.mismatches, 1u, "1 mismatch caught");
+    CHECK_EQ(rep.has_mismatch, 1, "has_mismatch set");
+    CHECK_EQ(rep.first_bad_x, 17u, "first_bad_x == 17");
+    CHECK_EQ(rep.first_bad_y, 5u, "first_bad_y == 5");
+    CHECK_EQ(rep.first_bad_got, off1, "first_bad_got matches corrupted pixel");
+    CHECK_EQ(rep.first_bad_want, want, "first_bad_want matches expected pixel");
+
+    /* Restore pixel and corrupt 1 row-padding byte at (y=7, byte offset = w*4 + 3) */
+    ((uint32_t *)(surf + 5u * pitch))[17u] = want;
+    surf[7u * pitch + w * 4u + 3u] = 0x5Au;
+
+    CHECK_EQ(nvmtl_g0_verify_surface(surf, w, h, pitch, NVMTL_GFX11_RT_BGRA8_UNORM,
+                                     want, 1u, 1, NVMTL_G0_PAD_SENTINEL_BYTE, &rep),
+             0, "row-padding OOB corruption detected when check_padding=1");
+    CHECK_EQ(rep.mismatches, 0u, "active pixels unaffected");
+    CHECK_EQ(rep.has_pad_corruption, 1, "has_pad_corruption set");
+    CHECK_EQ(rep.pad_corruptions, 1u, "exact 1 padding byte corruption");
+    CHECK_EQ(rep.first_pad_y, 7u, "first_pad_y == 7");
+    CHECK_EQ(rep.first_pad_off, w * 4u + 3u, "first_pad_off == w*4 + 3");
+    CHECK_EQ(rep.first_pad_got, 0x5Au, "first_pad_got == 0x5A");
+    CHECK_EQ(rep.first_pad_want, NVMTL_G0_PAD_SENTINEL_BYTE, "first_pad_want == 0xA5");
+
+    /* When check_padding=0, active pixels still pass */
+    CHECK_EQ(nvmtl_g0_verify_surface(surf, w, h, pitch, NVMTL_GFX11_RT_BGRA8_UNORM,
+                                     want, 0u, 0, NVMTL_G0_PAD_SENTINEL_BYTE, &rep),
+             1, "check_padding=0 ignores row-padding bytes");
+
+    free(surf);
+}
+
 int main(void)
 {
     test_mesa_gfx11_register_pins();
@@ -447,6 +609,8 @@ int main(void)
     test_valid_render_ib_matrix();
     test_encoder_fail_closed();
     test_validator_fail_closed();
+    test_g0b_pixel_packing_and_blend_math();
+    test_g0b_readback_verifier_and_padding();
 
     printf("test_native_render_g0: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
