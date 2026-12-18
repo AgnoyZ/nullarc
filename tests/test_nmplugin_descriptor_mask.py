@@ -38,7 +38,10 @@ PATCH = ROOT / "tools/build34_refresh_descriptor.patch"
 # Re-pinned for Item 137 Phase 2 driver integration (compositor-aware recovery
 # resilience in nvmtl_vk_submit_begin_at/finish avoiding permanent g_state=-1
 # lockout in WindowServer); the descriptor refresh patch context is unchanged.
-BASELINE_SHA256 = "0a9929cbff32067f23966f382cd2becfff6721023f35c896e0b066de04904c1b"
+# Re-pinned for Item 143 P2B tex_sample_f32 Set-0 AC_UD_CS_STATE extraction
+# and trailing compute-queue state SGPR wiring; the descriptor refresh patch
+# context is unchanged.
+BASELINE_SHA256 = "edc58276471089c172ff4b5f757ee072e8b8122fe6334da7af3e8a98113e66c6"
 
 
 def function(text, signature):

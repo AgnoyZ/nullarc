@@ -30,7 +30,7 @@ typedef struct {
     uint32_t *isa;           /* copied ISA dwords (malloc'd), freed in nvmtl_vk_pipeline_destroy */
     uint32_t isa_dwords;
     uint64_t isa_gpu_va;     /* 256-byte-aligned VMID B address from nvmtl_native_async_register_shader */
-    uint32_t rsrc1, rsrc2, rsrc3, user_sgpr, set0_ptr_sgprs, set0_user_sgpr, lds_bytes;
+    uint32_t rsrc1, rsrc2, rsrc3, user_sgpr, set0_ptr_sgprs, set0_user_sgpr, cs_state_sgprs, cs_state_user_sgpr, lds_bytes;
     int ready;
     int failed;
 } nvmtl_native_var;
