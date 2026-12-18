@@ -111,11 +111,48 @@ static void testMaxPidsBound() {
     assert(tracker.clientOpen(9999, "reused"));
 }
 
+static void testSmuTelemetryHelpers() {
+    using phx::telemetry::centiCToMilliCU32;
+    using phx::telemetry::clampNonNegU32;
+    using phx::telemetry::clampPct;
+    using phx::telemetry::deriveGpuPowerMw;
+    using phx::telemetry::effectiveGpuUtilPct;
+
+    static_assert(sizeof(PhxGpuSmuTelemetry) == 64, "PhxGpuSmuTelemetry ABI v1 must be 64 bytes");
+    assert(PHX_TELEMETRY_SMU_ABI_VERSION == 1u);
+    assert(strcmp(PHX_TELEMETRY_SMU_FN, "phxGpuSmuTelemetry") == 0);
+
+    // Prefer VDDCR_VDD when positive; fall back to clamped (apuMw - coreMwAvg).
+    assert(deriveGpuPowerMw(12500, 35000, 18000) == 12500u);
+    assert(deriveGpuPowerMw(0, 35000, 18000) == 17000u);
+    assert(deriveGpuPowerMw(-1, 35000, 18000) == 17000u);
+    assert(deriveGpuPowerMw(0, 15000, 20000) == 0u);
+    assert(deriveGpuPowerMw(0, -100, 100) == 0u);
+
+    // centi-°C -> milli-°C conversion & clamping.
+    assert(centiCToMilliCU32(4087) == 40870u);
+    assert(centiCToMilliCU32(0) == 0u);
+    assert(centiCToMilliCU32(-500) == 0u);
+    assert(centiCToMilliCU32(25000) == 200000u);
+
+    // Utilization blending & clamps.
+    assert(clampPct(-5) == 0u);
+    assert(clampPct(42) == 42u);
+    assert(clampPct(150) == 100u);
+    assert(clampNonNegU32(-1) == 0u);
+    assert(clampNonNegU32(2700) == 2700u);
+    assert(effectiveGpuUtilPct(35u, 80u) == 35u);
+    assert(effectiveGpuUtilPct(0u, 64u) == 64u);
+    assert(effectiveGpuUtilPct(120u, 0u) == 100u);
+    assert(effectiveGpuUtilPct(0u, 150u) == 100u);
+}
+
 int main() {
     testTicksToNs();
     testPidLifecycleAndMemory();
     testUtilSlidingWindow();
     testMaxPidsBound();
+    testSmuTelemetryHelpers();
     printf("test_phx_telemetry: PASS\n");
     return 0;
 }

@@ -1837,6 +1837,7 @@ void PhxBringup::refreshSysctls() {
         gfxoffSdmaStatusSys_ = gfxoffSdmaRbCntlSys_ = -1;
     }
     publishVcnProps();
+    publishPmTelemetryProps(pm);
     publishGfxoffProps();
     publishCtxRecoveryProps();
     // PM readiness is a RANGE over BOTH ADOPTED QUEUES, not the state latch. The live build-36 acceptance measured
@@ -1954,6 +1955,35 @@ void PhxBringup::publishCtxRecoveryProps() {
         setProperty("phx-ctx-recovery-fail-closed-trips", static_cast<unsigned long long>(st.fail_closed_trips), 32);
     }
     phx_os_mutex_unlock(stateLock_);
+}
+
+void PhxBringup::publishPmTelemetryProps(const phx::ip::PmState &pm) {
+    // 1 Hz read-only IORegistry mirror of the already-cached SMU13 telemetry (zero extra SMU mailbox traffic).
+    // Consumed by SMCPhxSensor via copyProperty() with zero OSBundleLibraries coupling and zero lock coupling.
+    // Runs on the PM timer thread with no PhxBringup locks held (safe for setProperty() allocation).
+    if (pm.state != 1 || pm.updates == 0u) return;
+    const uint64_t nowNs = phx_os_time_ns(os_);
+    if (lastPmPropNs_ != 0ull && nowNs >= lastPmPropNs_ && (nowNs - lastPmPropNs_) < 1000000000ull) {
+        return;
+    }
+    if (lastPmPropNs_ != 0ull && pm.updates == lastPmPropUpdates_) {
+        return;
+    }
+    lastPmPropNs_ = nowNs;
+    lastPmPropUpdates_ = pm.updates;
+    const uint32_t gfxTempMc = phx::telemetry::centiCToMilliCU32(pm.gfxTemp);
+    const uint32_t socTempMc = phx::telemetry::centiCToMilliCU32(pm.socTemp);
+    const uint32_t gpuMw = phx::telemetry::deriveGpuPowerMw(pm.vddMw, pm.apuMw, pm.coreMwAvg);
+    const uint32_t socketMw = phx::telemetry::clampNonNegU32(pm.socketMw);
+    const uint32_t gfxclkMhz = phx::telemetry::clampNonNegU32(pm.gfxclk);
+    const uint32_t memclkMhz = phx::telemetry::clampNonNegU32(pm.memclk);
+    setProperty("phx-pm-gfx-temp-mc", static_cast<unsigned long long>(gfxTempMc), 32);
+    setProperty("phx-pm-soc-temp-mc", static_cast<unsigned long long>(socTempMc), 32);
+    setProperty("phx-pm-gpu-mw", static_cast<unsigned long long>(gpuMw), 32);
+    setProperty("phx-pm-socket-mw", static_cast<unsigned long long>(socketMw), 32);
+    setProperty("phx-pm-gfxclk-mhz", static_cast<unsigned long long>(gfxclkMhz), 32);
+    setProperty("phx-pm-memclk-mhz", static_cast<unsigned long long>(memclkMhz), 32);
+    setProperty("phx-pm-updates", static_cast<unsigned long long>(pm.updates), 32);
 }
 
 void PhxBringup::publishGfxoffProps() {
@@ -2296,6 +2326,31 @@ void PhxBringup::telemetrySnapshot(PhxGpuTelemetrySnapshot *out) {
     if (telemetryLock_) phx_os_mutex_unlock(telemetryLock_);
 }
 
+void PhxBringup::smuTelemetrySnapshot(PhxGpuSmuTelemetry *out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    out->version = PHX_TELEMETRY_SMU_ABI_VERSION;
+    const phx::ip::PmState &pm = ip::smu13State();
+    if (pm.state != 1 || pm.updates == 0u) {
+        out->valid = 0u;
+        return;
+    }
+    out->valid = 1u;
+    out->gfxclkMhz = phx::telemetry::clampNonNegU32(pm.gfxclk);
+    out->gfxclkAvgMhz = phx::telemetry::clampNonNegU32(pm.gfxclkAvg);
+    out->socclkMhz = phx::telemetry::clampNonNegU32(pm.socclk);
+    out->memclkMhz = phx::telemetry::clampNonNegU32(pm.memclk);
+    out->gfxBusyPct = phx::telemetry::clampPct(pm.busy);
+    out->gfxTempCentiC = phx::telemetry::clampNonNegU32(pm.gfxTemp);
+    out->socTempCentiC = phx::telemetry::clampNonNegU32(pm.socTemp);
+    out->gpuPowerMw = phx::telemetry::deriveGpuPowerMw(pm.vddMw, pm.apuMw, pm.coreMwAvg);
+    out->socPowerMw = phx::telemetry::clampNonNegU32(pm.socMw);
+    out->socketPowerMw = phx::telemetry::clampNonNegU32(pm.socketMw);
+    out->throttler = static_cast<uint32_t>(pm.throttler);
+    out->stapmCurW = phx::telemetry::clampNonNegU32(pm.stapmCurMw);
+    out->reserved = 0ull;
+}
+
 // The scheduler's first-fault capture runs under gpuLock (rank Gpu) and asks for the retained name here; the
 // telemetry lock is rank Telemetry, the documented ascending order. One bounded copy, no allocation.
 uint32_t PhxBringup::telemetryName(int32_t pid, char *out, uint32_t cap) {
@@ -2318,6 +2373,11 @@ IOReturn PhxBringup::callPlatformFunction(const OSSymbol *fn, bool wait, void *p
     if (fn && fn->isEqualTo(PHX_TELEMETRY_FN)) {
         if (!p1) return kIOReturnBadArgument;
         telemetrySnapshot(static_cast<PhxGpuTelemetrySnapshot *>(p1));
+        return kIOReturnSuccess;
+    }
+    if (fn && fn->isEqualTo(PHX_TELEMETRY_SMU_FN)) {
+        if (!p1) return kIOReturnBadArgument;
+        smuTelemetrySnapshot(static_cast<PhxGpuSmuTelemetry *>(p1));
         return kIOReturnSuccess;
     }
     if (fn && fn->isEqualTo(phx::v2::kPhxSurfResolveFn)) {

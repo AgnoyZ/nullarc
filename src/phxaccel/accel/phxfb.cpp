@@ -353,6 +353,16 @@ static constexpr uint32_t kBlMax = 1024;   // the brightness parameter's range
 // to a safe non-zero level instead of propagating black.
 static constexpr uint32_t kBlMinUser = 1;
 static constexpr uint32_t kBlDefaultUser = kBlMax / 2;
+// Perceptual Gamma-2.2 PWM backlight curve toggle: 1 = Gamma-2.2 (default), 0 = legacy linear rollback.
+// Boot-arg `-phxbllinear` forces linear from boot; sysctl `debug.phxfb_bl_gamma=0|1` toggles live.
+static int gPhxBlGamma = 1;
+SYSCTL_INT(_debug, OID_AUTO, phxfb_bl_gamma, CTLFLAG_RW | CTLFLAG_LOCKED, &gPhxBlGamma, 0,
+           "Backlight PWM curve: 1 = perceptual Gamma-2.2 with anti-flicker floor (default), 0 = legacy linear");
+static inline phx::backlight::CurveMode phxBlActiveCurve() {
+    return __atomic_load_n(&gPhxBlGamma, __ATOMIC_RELAXED) != 0
+               ? phx::backlight::CurveMode::kGamma22
+               : phx::backlight::CurveMode::kLinear;
+}
 static IOService *phxBacklightCreate(PhxAMDFB *fb);
 
 static struct sysctl_oid *const kFbOids[] = { &sysctl__debug_phxfb_alias,
@@ -426,7 +436,8 @@ static struct sysctl_oid *const kFbOids[] = { &sysctl__debug_phxfb_alias,
                                               &sysctl__debug_phxfb_hwcur_moves, &sysctl__debug_phxfb_hwcur_errors,
                                               &sysctl__debug_phxfb_vbl_staged,
                                               &sysctl__debug_phxfb_vbl_n, &sysctl__debug_phxfb_vbl_late_us_sum,
-                                              &sysctl__debug_phxfb_vbl_late_us_max };
+                                              &sysctl__debug_phxfb_vbl_late_us_max,
+                                              &sysctl__debug_phxfb_bl_gamma };
 static bool gFbSysctl;
 
 // The class name carries "AMD": CoreDisplay tells the GPU vendor from the framebuffer's class name (Intel, AMD, NVDA,
@@ -3002,15 +3013,19 @@ private:
     }
 
 public:
-    // the backlight as 0..kBlMax of full duty; false without a running PWM
+    // the backlight as 0..kBlMax logical level (inverse-mapped through the active curve); false without a running PWM
     bool backlightRead(uint32_t *level) {
         if (!fMmio || !level) return false;
         volatile uint32_t *r = (volatile uint32_t *)fMmio->getVirtualAddress();
         const uint32_t pc = r[kBlPeriod], period = pc & 0xffff, bits = (pc >> 16) & 0xf, cntl = r[kBlCntl];
         const uint64_t full = bits ? ((uint64_t)0x10000 * period) >> bits : 0;
         if (!full || !(cntl >> 31)) return false;
-        const uint64_t l = (uint64_t)(cntl & 0xffff) * kBlMax / full;
-        *level = l > kBlMax ? kBlMax : (uint32_t)l;
+        const uint64_t frac64 = ((uint64_t)(cntl & 0xffff) * phx::backlight::kDutyFracFull + (full / 2u)) / full;
+        const uint32_t frac = frac64 > phx::backlight::kDutyFracFull
+                                  ? phx::backlight::kDutyFracFull
+                                  : static_cast<uint32_t>(frac64);
+        *level = phx::backlight::dutyFracToLevel(frac, kBlMax, phxBlActiveCurve(),
+                                                 phx::backlight::kDefaultMinDutyFrac);
         return true;
     }
     // level 0 is dark, as on a MacBook: AppleBacklightDisplay puts the panel to sleep with brightness 0
@@ -3018,8 +3033,8 @@ public:
         if (!fMmio) return false;
         volatile uint32_t *r = (volatile uint32_t *)fMmio->getVirtualAddress();
         if (level > kBlMax) level = kBlMax;
-        uint64_t frac = (uint64_t)level * 0x10000 / kBlMax;   // 16.16
-        if (level && frac < 0x10000 / 100) frac = 0x10000 / 100;   // above dark, at least 1 % of full duty
+        const uint64_t frac = phx::backlight::levelToDutyFrac(
+            level, kBlMax, phxBlActiveCurve(), phx::backlight::kDefaultMinDutyFrac);   // 16.16
         bool any = false;
         for (uint32_t q : kBlSeqs) {
             const uint32_t pc = r[kBlPeriod + q], period = pc & 0xffff, bits = (pc >> 16) & 0xf;
@@ -3052,7 +3067,12 @@ public:
     //
     // The diagnostic is published from a locked snapshot only after fBlLock is dropped, exactly like
     // PhxFBHwCurDiag: setProperty() may allocate, and a reader must never see a half-updated pair.
-    phx::backlight::Diag snapshotBacklightLocked() const { return fBlPower.snapshot(); }
+    phx::backlight::Diag snapshotBacklightLocked() const {
+        phx::backlight::Diag d = fBlPower.snapshot();
+        d.curveMode = phxBlActiveCurve();
+        d.minDutyFrac = phx::backlight::kDefaultMinDutyFrac;
+        return d;
+    }
     void publishBacklightDiag(const phx::backlight::Diag &d) {
         char diag[192];
         phx::backlight::formatDiag(d, diag, static_cast<unsigned>(sizeof diag));
@@ -4850,6 +4870,8 @@ bool PhxAMDFB::start(IOService *provider)
     // the backlight's handler comes first: IOGraphics checks for a "backlight" service once, when the framebuffer opens
     fMmio = fPCI->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress5);
     if (fMmio && fMmio->getLength() < (kBlLock + kBlSeqs[1] + 1) * 4) OSSafeReleaseNULL(fMmio);
+    if (PE_parse_boot_argn("-phxbllinear", arg, sizeof arg))
+        __atomic_store_n(&gPhxBlGamma, 0, __ATOMIC_RELEASE);
     uint32_t bl = 0;
     const bool blReadable = backlightRead(&bl);
     const bool blDisabled = PE_parse_boot_argn("-phxbloff", arg, sizeof arg);

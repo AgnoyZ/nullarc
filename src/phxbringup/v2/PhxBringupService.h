@@ -230,6 +230,7 @@ public:
     // A client BoTable's BO create/release delta (core/mm/MemoryObserver): global and per-PID VRAM/GTT/host bytes.
     void telemetryMemory(int32_t pid, int64_t vramDelta, int64_t gttDelta, int64_t hostDelta);
     void telemetrySnapshot(PhxGpuTelemetrySnapshot *out);
+    void smuTelemetrySnapshot(PhxGpuSmuTelemetry *out);
     // The retained proc_name for a pid, for the scheduler's first-fault capture (takes telemetryLock_).
     uint32_t telemetryName(int32_t pid, char *out, uint32_t cap);
     void refreshSysctls();     // objects -> values (and the tuning inputs -> objects), the PM tick calls it
@@ -518,6 +519,7 @@ private:
     void publishUmaProps();
     void publishGfxoffProps();
     void publishCtxRecoveryProps();
+    void publishPmTelemetryProps(const phx::ip::PmState &pm);
     void publishHwProfileProps();
     void hdpFlush();
     void applyTuningInputs();
@@ -651,6 +653,8 @@ private:
     // The SMU's own power limits, read back from SmuMetrics_t every PM tick (read-only telemetry).
     volatile int32_t       pmStapmOpnMw_ = 0, pmStapmCurMw_ = 0;
     int32_t                pmPowerLimitLatched_ = 0; // what the core was last asked for (0 = nothing asked)
+    uint32_t               lastPmPropUpdates_ = 0;
+    uint64_t               lastPmPropNs_ = 0;
     phx::telemetry::PhxTelemetryTracker telemetry_;
     phx::vcn::Device        vcn_;
 

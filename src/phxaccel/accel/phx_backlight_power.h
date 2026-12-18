@@ -53,6 +53,106 @@ inline constexpr uint32_t kDefaultMinLevel = 1;
 // Safe non-zero adoption fallback (50 % of full scale).
 inline constexpr uint32_t kDefaultLevel = kDefaultMaxLevel / 2;
 
+// 16.16 fixed-point PWM duty fraction constants (0x10000 = 100 % duty).
+inline constexpr uint32_t kDutyFracFull = 0x10000u;
+// Anti-flicker minimum PWM duty floor for non-zero brightness levels:
+// default 1.0 % (655 / 65536), clamped safely within [0.5 %, 5.0 %].
+inline constexpr uint32_t kDefaultMinDutyFrac = kDutyFracFull / 100u;   // 655 (1.0 %)
+inline constexpr uint32_t kMinAllowedDutyFrac = kDutyFracFull / 200u;   // 327 (0.5 %)
+inline constexpr uint32_t kMaxAllowedDutyFrac = kDutyFracFull / 20u;    // 3276 (5.0 %)
+
+// Backlight brightness-to-PWM mapping mode (runtime knob: debug.phxfb_bl_gamma).
+enum class CurveMode : uint8_t {
+    kLinear = 0,   // Legacy linear PWM duty (rollback / comparison)
+    kGamma22 = 1,  // Perceptual Gamma-2.2 curve with anti-flicker floor (default)
+};
+
+// Precomputed 33-entry piece-wise linear LUT for round(65536 * (i / 32)^2.2), i in [0..32].
+// Pure integer, zero FPU/SSE instructions; max interpolation error vs true u^2.2 is 0.033 %.
+inline constexpr uint32_t kGamma22Lut[33] = {
+    0u,     32u,    147u,   359u,   676u,   1104u,  1648u,  2314u,
+    3104u,  4022u,  5072u,  6255u,  7574u,  9033u,  10632u, 12375u,
+    14263u, 16298u, 18482u, 20817u, 23303u, 25944u, 28740u, 31692u,
+    34803u, 38073u, 41504u, 45097u, 48854u, 52775u, 56861u, 61115u,
+    65536u,
+};
+
+inline uint32_t sanitizeMinDutyFrac(uint32_t minDutyFrac) {
+    if (minDutyFrac < kMinAllowedDutyFrac) return kMinAllowedDutyFrac;
+    if (minDutyFrac > kMaxAllowedDutyFrac) return kMaxAllowedDutyFrac;
+    return minDutyFrac;
+}
+
+// Forward perceptual mapping: logical level in [0..maxLevel] -> 16.16 PWM duty fraction [0..0x10000].
+// Guaranteed invariants (pure 64-bit integer math, zero FPU):
+//   * level == 0         -> 0 (strictly dark / sleep blank preserved)
+//   * level >= maxLevel  -> 0x10000 (exact full scale)
+//   * level >= 1         -> >= sanitizeMinDutyFrac(minDutyFrac) (anti-flicker floor)
+//   * monotonically non-decreasing across all level in [0..maxLevel]
+inline uint32_t levelToDutyFrac(uint32_t level, uint32_t maxLevel = kDefaultMaxLevel,
+                                CurveMode curve = CurveMode::kGamma22,
+                                uint32_t minDutyFrac = kDefaultMinDutyFrac) {
+    if (level == 0u) return 0u;
+    if (maxLevel == 0u) maxLevel = kDefaultMaxLevel;
+    if (level >= maxLevel) return kDutyFracFull;
+    const uint32_t floorFrac = sanitizeMinDutyFrac(minDutyFrac);
+    if (curve == CurveMode::kLinear) {
+        uint64_t frac = (static_cast<uint64_t>(level) * kDutyFracFull) / maxLevel;
+        if (frac < floorFrac) frac = floorFrac;
+        if (frac > kDutyFracFull) frac = kDutyFracFull;
+        return static_cast<uint32_t>(frac);
+    }
+    // Normalize level onto [0..1024] domain (exact pass-through for standard maxLevel == 1024).
+    const uint64_t scaled = (static_cast<uint64_t>(level) * 1024ull + (maxLevel / 2u)) / maxLevel;
+    const uint32_t u = scaled >= 1024ull ? 1024u : static_cast<uint32_t>(scaled);
+    const uint32_t idx = u >> 5;   // 0..32
+    const uint32_t rem = u & 31u;  // 0..31
+    const uint32_t curveVal = (idx >= 32u)
+        ? kGamma22Lut[32]
+        : (kGamma22Lut[idx] + (((kGamma22Lut[idx + 1] - kGamma22Lut[idx]) * rem + 16u) >> 5));
+    const uint32_t span = kDutyFracFull - floorFrac;
+    uint32_t frac = floorFrac +
+        static_cast<uint32_t>((static_cast<uint64_t>(span) * curveVal + 0x8000ull) >> 16);
+    if (frac < floorFrac) frac = floorFrac;
+    if (frac > kDutyFracFull) frac = kDutyFracFull;
+    return frac;
+}
+
+// Exact inverse mapping (for boot PWM adoption): 16.16 PWM duty fraction -> logical level [0..maxLevel].
+// Uses O(log maxLevel) binary search over levelToDutyFrac() with zero FPU instructions.
+inline uint32_t dutyFracToLevel(uint32_t frac, uint32_t maxLevel = kDefaultMaxLevel,
+                                CurveMode curve = CurveMode::kGamma22,
+                                uint32_t minDutyFrac = kDefaultMinDutyFrac) {
+    if (frac == 0u) return 0u;
+    if (maxLevel == 0u) maxLevel = kDefaultMaxLevel;
+    if (frac >= kDutyFracFull) return maxLevel;
+    const uint32_t floorFrac = sanitizeMinDutyFrac(minDutyFrac);
+    if (frac <= floorFrac) return 1u;
+    if (curve == CurveMode::kLinear) {
+        uint64_t lvl = (static_cast<uint64_t>(frac) * maxLevel + (kDutyFracFull / 2u)) / kDutyFracFull;
+        if (lvl < 1ull) lvl = 1ull;
+        if (lvl > maxLevel) lvl = maxLevel;
+        return static_cast<uint32_t>(lvl);
+    }
+    uint32_t lo = 1u;
+    uint32_t hi = maxLevel;
+    while (lo < hi) {
+        const uint32_t mid = lo + ((hi - lo) >> 1);
+        if (levelToDutyFrac(mid, maxLevel, curve, floorFrac) < frac)
+            lo = mid + 1u;
+        else
+            hi = mid;
+    }
+    if (lo > 1u) {
+        const uint32_t fLo = levelToDutyFrac(lo, maxLevel, curve, floorFrac);
+        const uint32_t fPrev = levelToDutyFrac(lo - 1u, maxLevel, curve, floorFrac);
+        const uint32_t dLo = fLo >= frac ? (fLo - frac) : (frac - fLo);
+        const uint32_t dPrev = frac >= fPrev ? (frac - fPrev) : (fPrev - frac);
+        if (dPrev < dLo) return lo - 1u;
+    }
+    return lo;
+}
+
 enum class Action : uint8_t {
     kNone = 0,
     kWrite,        // program Request::level
@@ -80,6 +180,8 @@ struct Diag {
     uint32_t suppressedZeroCount = 0;  // zero requests that did NOT overwrite user
     uint32_t adoptionCount = 0;        // initial hardware adoptions performed
     uint32_t fallbackAdoptionCount = 0;  // adoptions that used the safe default
+    CurveMode curveMode = CurveMode::kGamma22;
+    uint32_t minDutyFrac = kDefaultMinDutyFrac;
 };
 
 class PowerState {
@@ -293,6 +395,10 @@ inline unsigned formatDiag(const Diag &d, char *out, unsigned cap) {
     p = diagAppendUint(out, cap, p, d.maxLevel);
     p = diagAppendStr(out, cap, p, " init=");
     p = diagAppendUint(out, cap, p, d.initialized ? 1u : 0u);
+    p = diagAppendStr(out, cap, p, " curve=");
+    p = diagAppendUint(out, cap, p, static_cast<uint32_t>(d.curveMode));
+    p = diagAppendStr(out, cap, p, " floor=");
+    p = diagAppendUint(out, cap, p, d.minDutyFrac);
     return p;
 }
 
