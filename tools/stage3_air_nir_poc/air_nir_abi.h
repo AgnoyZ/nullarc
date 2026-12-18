@@ -35,11 +35,13 @@ enum {
 
 /* One compile request. `stage` is 1 for compute; the field exists so a later graphics phase can extend the ABI
  * without changing the signature. */
+#define AIR_NIR_OPT_ALLOW_TEXTURES 1u
+
 typedef struct {
    uint32_t stage;      /* 1 = compute (the only value Phase 1 accepts) */
    uint32_t wave_size;  /* must be 32: Apple NN kernels are wave32 and gfx1103 is validated at 32 */
    uint32_t tg[3];      /* workgroup size; must match the AIR metadata's threads_per_threadgroup */
-   uint32_t flags;      /* reserved, must be 0 */
+   uint32_t flags;      /* 0 = pure-buffer only (default); AIR_NIR_OPT_ALLOW_TEXTURES = opt-in 2D textures */
 } air_nir_opts;
 
 /* The four statistics §7.5 requires, followed by the fields the PM4 encoder actually needs. The first four are

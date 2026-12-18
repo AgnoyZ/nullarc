@@ -223,6 +223,8 @@ air_nir_lower(air_nir_shader *sh, unsigned upto, unsigned omit,
             .lower_ballot_bit_count_to_mbcnt_amd = 1,
             .lower_boolean_reduce = 1,
             .lower_boolean_shuffle = 1,
+            .lower_quad_broadcast_dynamic = 1,
+            .lower_quad_broadcast_dynamic_to_const = 1,
          };
          progress = nir_lower_subgroups(nir, &so);
          break;
@@ -342,6 +344,7 @@ air_nir_lower(air_nir_shader *sh, unsigned upto, unsigned omit,
 
       case PASS_CONST:
          progress = nir_lower_load_const_to_scalar(nir);
+         progress |= nir_normalize_sin_cos(nir);
          progress |= lower_fcanonicalize(nir);
          break;
 
@@ -397,7 +400,12 @@ lower_fcanonicalize(nir_shader *nir)
                continue;
             bool is_f2f = alu->op == nir_op_f2f16 || alu->op == nir_op_f2f32 ||
                           alu->op == nir_op_f2f64;
-            if (is_f2f && alu->src[0].src.ssa->bit_size == alu->def.bit_size) {
+            bool is_i2i_same = (alu->op == nir_op_i2i8 || alu->op == nir_op_i2i16 ||
+                                alu->op == nir_op_i2i32 || alu->op == nir_op_i2i64 ||
+                                alu->op == nir_op_u2u8 || alu->op == nir_op_u2u16 ||
+                                alu->op == nir_op_u2u32 || alu->op == nir_op_u2u64) &&
+                               alu->src[0].src.ssa->bit_size == alu->def.bit_size;
+            if ((is_f2f && alu->src[0].src.ssa->bit_size == alu->def.bit_size) || is_i2i_same) {
                /* The source carries a swizzle, so the replacement must apply it: rewriting uses with the raw
                 * source def would hand a component index that is valid for the *swizzled* shape to a def of a
                 * different shape, which is what nir_scalar_chase_alu_src's assert catches. A swizzle that is the
