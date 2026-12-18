@@ -1,0 +1,401 @@
+/*
+ * NullMoth NVIDIA driver for macOS
+ * Copyright (c) 2026 NullMoth Systems.
+ * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+ *
+ * nvmtl_native_render_g1_exec.h - Native Render G1a (Item 148): Standalone Offscreen
+ * G1 Compositor PM4 Executor, Built-in CP Packet Validator, Stage 3 Phase 9 VS/PS
+ * Binding Contract, and Shadow Dry-Run Profiler.
+ *
+ * Pure C11, ZERO Objective-C, ZERO Vulkan, ZERO Mesa runtime, ZERO IOKit dependencies.
+ * Compiles standalone under -std=c11 -Wall -Wextra -Werror with ASan+UBSan.
+ *
+ * Architecture & Safety Invariants:
+ *   1. HARD PRE-FLIGHT GATE: nvmtl_g1_exec_encode_pass() ALWAYS invokes
+ *      nvmtl_g1_classify_pass() and nvmtl_g1_plan_barriers() before emitting a single
+ *      PM4 dword. Any fail-closed fallback bit causes an immediate atomic refusal with
+ *      the exact fallback bitmask and zero IB bytes written.
+ *   2. GFX11 (gfx1103 Phoenix) ATTRIBUTE RING INVARIANT: Always emits EOP idle wait +
+ *      R_031110_SPI_GS_THROTTLE_CNTL1..R_03111C_SPI_ATTRIBUTE_RING_SIZE (`0x31118` /
+ *      `0x3111C`) before the first draw when any varying/attribute export is active
+ *      (and validates non-zero BASE/SIZE in nvmtl_g1_exec_validate_ib()) so the encoder
+ *      can NEVER hit the G0.5 `dw=510` SPI attribute-ring omission.
+ *   3. STAGE 3 PHASE 9 VS/PS METADATA COMPATIBILITY: Accepts Stage 3 Phase 9 register
+ *      metadata (`RSRC1..4`, `SPI_VS_OUT_CONFIG`, `SPI_SHADER_POS_FORMAT`,
+ *      `PA_CL_VS_OUT_CNTL`, `SPI_PS_INPUT_ENA/ADDR`, `SPI_PS_IN_CONTROL`,
+ *      `SPI_SHADER_COL_FORMAT`, `CB_SHADER_MASK`, `SPI_BARYC_CNTL`,
+ *      `DB_SHADER_CONTROL`, `SPI_PS_INPUT_CNTL_0..15`) directly for solid-fill,
+ *      2D linear textured quad, and rounded-rect SDF clip mask shaders.
+ *   4. ZERO-COPY DISPLAY HANDOFF & CACHE COHERENCY: Emits pre-pass ACQUIRE_MEM
+ *      (I$/K$/L0/L1/L2 invalidate), inter-draw CB/GL2 RAW hazard barriers when flagged
+ *      by nvmtl_g1_plan_barriers(), and post-pass VGT_FLUSH + FLUSH_AND_INV_CB_META +
+ *      RELEASE_MEM (FLUSH_AND_INV_CB_DATA_TS + GLM/GL2 WB+INV + optional 64-bit fence
+ *      write for PhxAccel display handoff) + PWS ACQUIRE_MEM.
+ *   5. SHADOW DRY-RUN PROFILER: Read-only frame/pass profiler recording eligible vs
+ *      fallback counts, estimated PM4 dword budget, tier split, and top fallback
+ *      reason histogram — ready for a future read-only NVMTLObjects.m hook without
+ *      altering a single rendered pixel.
+ */
+#ifndef NVMTL_NATIVE_RENDER_G1_EXEC_H
+#define NVMTL_NATIVE_RENDER_G1_EXEC_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "nvmtl_native_render_g1_plan.h"
+#include "nvmtl_pm4_gfx11_render.h"
+#include "nvmtl_pm4_gfx11_tex.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* ---- Additional GFX11 Registers & Bitfields verified against Mesa amdgfxregs.h / amd_cp_packets_gfx11.h ---------- */
+
+/* SPI_PS_INPUT_CNTL_0..15 (R_028644 + 4*i, amdgfxregs.h:11839) */
+#define NVMTL_G1_R_028644_SPI_PS_INPUT_CNTL_0       0x00028644u
+#define NVMTL_G1_MAX_PS_INPUT_CNTL                  16u
+
+/* GFX11 Attribute Ring UCONFIG registers (amdgfxregs.h:18633-18696, ac_cmdbuf_cp.c:295-310) */
+#define NVMTL_G1_R_031110_SPI_GS_THROTTLE_CNTL1     0x00031110u
+#define NVMTL_G1_R_031114_SPI_GS_THROTTLE_CNTL2     0x00031114u
+#define NVMTL_G1_R_031118_SPI_ATTRIBUTE_RING_BASE   0x00031118u
+#define NVMTL_G1_R_03111C_SPI_ATTRIBUTE_RING_SIZE   0x0003111Cu
+
+#define NVMTL_G1_SPI_GS_THROTTLE_CNTL1_VAL          0x12355123u /* ac_cmdbuf_cp.c:304 */
+#define NVMTL_G1_SPI_GS_THROTTLE_CNTL2_VAL          0x0001544Du /* ac_cmdbuf_cp.c:305 */
+
+#define NVMTL_G1_S_03111C_MEM_SIZE(x)               (((uint32_t)(x) & 0xFFu) << 0)
+#define NVMTL_G1_S_03111C_BIG_PAGE(x)               (((uint32_t)(x) & 0x1u)  << 16)
+#define NVMTL_G1_S_03111C_L1_POLICY(x)              (((uint32_t)(x) & 0x3u)  << 17)
+
+/* Exact GFX11 SPI_ATTRIBUTE_RING_BASE (R_031118) encoding per Mesa ac_cmdbuf_cp.c:306:
+ * programs VA[47:16] = (uint32_t)(va >> 16) WITHOUT masking to 32 bits first, so PhxBringup's
+ * va_high_first (0xFFFF800000000000) encodes cleanly as 0x80000000 (not 0). */
+#define NVMTL_G1_ATTR_RING_BASE_ENCODE(va)          ((uint32_t)((uint64_t)(va) >> 16))
+#define NVMTL_G1_ATTR_RING_BASE_HI16_EXPECTED       ((uint32_t)(NVMTL_PM4_DESC_PTR_HIGH & 0xFFFFu)) /* 0x8000 */
+#define NVMTL_G1_SPI_ATTR_RING_SIZE_768K_VAL        0x0002000Bu /* MEM_SIZE(11) | BIG_PAGE(0) | L1_POLICY(1) */
+
+/* GFX11 Phoenix (1 SE, gfx1103) attribute ring constraints (ac_gpu_info.c:1737-1748) */
+#define NVMTL_G1_ATTR_RING_ALIGN                    0x00010000u /* 64 KiB (VA >> 16) */
+#define NVMTL_G1_ATTR_RING_MIN_BYTES                0x00010000u /* 64 KiB */
+#define NVMTL_G1_ATTR_RING_DEFAULT_BYTES            0x000C0000u /* 768 KiB (Phoenix 1 SE) */
+#define NVMTL_G1_ATTR_RING_MAX_BYTES                0x01000000u /* 16 MiB */
+
+/* Additional CB_COLOR0_INFO / SX_PS_DOWNCONVERT / CB_BLEND_RED constants (amdgfxregs.h GFX11) */
+#define NVMTL_G1_R_028414_CB_BLEND_RED              0x00028414u /* CB_BLEND_RED..ALPHA (4 contiguous regs) */
+#define NVMTL_G1_V_028C70_COLOR_2_10_10_10          9u          /* amdgfxregs.h:15845 (BGR10A2Unorm) */
+#define NVMTL_G1_V_028C70_COLOR_8_8_8_8             10u         /* amdgfxregs.h:15846 */
+#define NVMTL_G1_V_028C70_COLOR_16_16_16_16         12u         /* amdgfxregs.h:15848 (RGBA16Float) */
+#define NVMTL_G1_V_028C70_NUMBER_UNORM              0u
+#define NVMTL_G1_V_028C70_NUMBER_SRGB               6u          /* amdgfxregs.h:15884 */
+#define NVMTL_G1_V_028C70_NUMBER_FLOAT              7u          /* amdgfxregs.h:15885 */
+
+#define NVMTL_G1_V_028754_SX_RT_EXPORT_NO_CONV      0u
+#define NVMTL_G1_V_028754_SX_RT_EXPORT_2_10_10_10   4u          /* amdgfxregs.h:12579 */
+#define NVMTL_G1_V_028754_SX_RT_EXPORT_8_8_8_8      5u          /* amdgfxregs.h:12580 */
+#define NVMTL_G1_V_028758_10BIT_FORMAT_0_5          2u          /* amdgfxregs.h:12615 */
+#define NVMTL_G1_V_028758_8BIT_FORMAT_0_5           6u          /* amdgfxregs.h:12617 */
+
+/* GFX11 constant alpha blend factors (amdgfxregs.h:12756-12771, GFX11 encoding) */
+#define NVMTL_G1_V_028780_BLEND_CONST_ALPHA_GFX11   17u         /* V_028780_BLEND_CONSTANT_ALPHA_GFX11 */
+#define NVMTL_G1_V_028780_BLEND_INV_CONST_ALPHA_G11 18u         /* 1 - constant alpha on GFX11 */
+
+/* Additional primitive & event types */
+#define NVMTL_G1_V_008958_DI_PT_TRISTRIP            6u          /* amdgfxregs.h:4118 */
+#define NVMTL_G1_V_028A90_VGT_FLUSH                 36u         /* amdgfxregs.h:14282 */
+#define NVMTL_G1_V_028A90_BOTTOM_OF_PIPE_TS         40u         /* amdgfxregs.h:14286 */
+
+/* ACQUIRE_MEM GCR_CNTL extra bitfields (amdgfxregs.h:1194-1250) */
+#define NVMTL_G1_S_587_GLI_INV(x)                   (((uint32_t)(x) & 0x3u) << 0)
+#define NVMTL_G1_V_587_GLI_ALL                      1u
+#define NVMTL_G1_S_587_GLK_WB(x)                    (((uint32_t)(x) & 0x1u) << 6)
+
+/* RELEASE_MEM word 2 (DATA_CTL) fields (amd_cp_packets_gfx11.h:1397-1432) */
+#define NVMTL_G1_S_492_DST_SEL(x)                   (((uint32_t)(x) & 0x3u) << 16)
+#define NVMTL_G1_V_492_DST_MEM                      0u          /* MEMORY_CONTROLLER */
+#define NVMTL_G1_V_492_DST_TC_L2                    1u          /* TC_L2 */
+#define NVMTL_G1_S_492_INT_SEL(x)                   (((uint32_t)(x) & 0x7u) << 24)
+#define NVMTL_G1_V_492_INT_NONE                     0u
+#define NVMTL_G1_S_492_DATA_SEL(x)                  (((uint32_t)(x) & 0x7u) << 29)
+#define NVMTL_G1_V_492_DATA_NONE                    0u
+#define NVMTL_G1_V_492_DATA_64BIT                   2u          /* SEND_64_BIT_DATA */
+
+/* Scissor TL/BR helpers (amdgfxregs.h:10750-10926) */
+#define NVMTL_G1_SCISSOR_TL(x, y) \
+    (((uint32_t)(x) & 0xFFFFu) | (((uint32_t)(y) & 0x7FFFu) << 16) | (1u << 31))
+#define NVMTL_G1_SCISSOR_BR(x, y) \
+    (((uint32_t)(x) & 0xFFFFu) | (((uint32_t)(y) & 0xFFFFu) << 16))
+
+/* SQ_BUF_RSRC attribute-ring V# descriptor bitfields (ac_descriptors.c:907-927) */
+#define NVMTL_G1_ATTR_V_STRIDE(x)                   (((uint32_t)(x) & 0x3FFFu) << 16)
+#define NVMTL_G1_ATTR_V_SWIZZLE_EN(x)               (((uint32_t)(x) & 0x3u)    << 30)
+#define NVMTL_G1_ATTR_V_DST_SEL_XYZW                ((4u << 0) | (5u << 3) | (6u << 6) | (7u << 9))
+#define NVMTL_G1_ATTR_V_FORMAT(x)                   (((uint32_t)(x) & 0x7Fu)   << 12)
+#define NVMTL_G1_ATTR_V_INDEX_STRIDE(x)             (((uint32_t)(x) & 0x3u)    << 21)
+#define NVMTL_G1_ATTR_V_OOB_SELECT(x)               (((uint32_t)(x) & 0x3u)    << 28)
+
+/* Limits */
+#define NVMTL_G1_EXEC_MAX_USER_SGPRS                16u
+#define NVMTL_G1_EXEC_FENCE_ALIGN                   8u
+#define NVMTL_G1_EXEC_MAX_SHADOW_HIST_TOP           8u
+
+/* ---- Status Codes ------------------------------------------------------------------------------------------------ */
+
+typedef enum {
+    NVMTL_G1_EXEC_OK = 0,
+    NVMTL_G1_EXEC_ERR_ARG,             /* Null pointer, invalid count, or malformed config */
+    NVMTL_G1_EXEC_ERR_FALLBACK,        /* Pre-flight nvmtl_g1_classify_pass() failed closed; inspect fallback_mask */
+    NVMTL_G1_EXEC_ERR_BARRIER_PLAN,    /* nvmtl_g1_plan_barriers() overflowed or failed */
+    NVMTL_G1_EXEC_ERR_ATTR_RING,       /* Missing, misaligned, low-window, or out-of-range SPI attribute ring */
+    NVMTL_G1_EXEC_ERR_SHADER_META,     /* Missing ISA VA, non-Wave32, or invalid Stage 3 VS/PS metadata */
+    NVMTL_G1_EXEC_ERR_TEX_DESC,        /* Failed to encode P2 GFX11 T# or S# descriptor */
+    NVMTL_G1_EXEC_ERR_FENCE,           /* Invalid/misaligned fence GPU VA */
+    NVMTL_G1_EXEC_ERR_OVERFLOW,        /* Caller IB buffer too small (atomic rollback: ndw unchanged) */
+    NVMTL_G1_EXEC_ERR_VALIDATE,        /* Built-in IB validator rejected stream */
+} nvmtl_g1_exec_status;
+
+/* ---- Stage 3 Phase 9 Compatible GFX11 VS/PS Shader Metadata ------------------------------------------------------ */
+
+/* Mirrors the VS register metadata exported by tools/stage3_air_nir_poc/air_nir_abi.h (Phase 9)
+ * so compiled AIR->NIR->ACO NGG-VS shaders plug directly into the G1a/G1b executor with zero translation. */
+typedef struct {
+    uint64_t isa_va;                 /* 256B-aligned VMID B GPU VA of Wave32 NGG-VS ISA */
+    uint32_t wave_size;              /* Must be 32 (GFX11 Wave32 interlock) */
+    uint32_t rsrc1;                  /* SPI_SHADER_PGM_RSRC1_GS */
+    uint32_t rsrc2;                  /* SPI_SHADER_PGM_RSRC2_GS */
+    uint32_t rsrc3;                  /* SPI_SHADER_PGM_RSRC3_GS */
+    uint32_t rsrc4;                  /* SPI_SHADER_PGM_RSRC4_GS */
+    uint32_t spi_vs_out_config;      /* SPI_VS_OUT_CONFIG (VS_EXPORT_COUNT / NO_PC_EXPORT) */
+    uint32_t spi_shader_pos_format;  /* SPI_SHADER_POS_FORMAT (must be non-zero, e.g. 4 = 4COMP) */
+    uint32_t pa_cl_vs_out_cntl;      /* PA_CL_VS_OUT_CNTL */
+    uint32_t vs_param_exports;       /* Exported varying count (0..32) */
+    uint32_t vs_has_attr_ring;       /* 1 if shader writes to GFX11 SPI attribute ring */
+    uint32_t user_sgpr_count;        /* Expected user SGPR count (0..16) */
+} nvmtl_g1_exec_vs_shader;
+
+/* Mirrors the PS register metadata exported by tools/stage3_air_nir_poc/air_nir_abi.h (Phase 9). */
+typedef struct {
+    uint64_t isa_va;                 /* 256B-aligned VMID B GPU VA of Wave32 PS ISA */
+    uint32_t wave_size;              /* Must be 32 (GFX11 Wave32 interlock) */
+    uint32_t rsrc1;                  /* SPI_SHADER_PGM_RSRC1_PS */
+    uint32_t rsrc2;                  /* SPI_SHADER_PGM_RSRC2_PS */
+    uint32_t rsrc3;                  /* SPI_SHADER_PGM_RSRC3_PS */
+    uint32_t rsrc4;                  /* SPI_SHADER_PGM_RSRC4_PS */
+    uint32_t spi_ps_input_ena;       /* SPI_PS_INPUT_ENA (non-zero on GFX11) */
+    uint32_t spi_ps_input_addr;      /* SPI_PS_INPUT_ADDR (non-zero on GFX11) */
+    uint32_t spi_ps_in_control;      /* SPI_PS_IN_CONTROL (NUM_INTERP | PS_W32_EN) */
+    uint32_t spi_shader_col_format;  /* SPI_SHADER_COL_FORMAT (e.g. FP16_ABGR = 4) */
+    uint32_t cb_shader_mask;         /* CB_SHADER_MASK (0xF for MRT0) */
+    uint32_t spi_baryc_cntl;         /* SPI_BARYC_CNTL */
+    uint32_t db_shader_control;      /* DB_SHADER_CONTROL (Z_ORDER | KILL_ENABLE) */
+    uint32_t n_ps_input_cntl;        /* 0..16 SPI_PS_INPUT_CNTL_i entries */
+    uint32_t ps_input_cntl[NVMTL_G1_MAX_PS_INPUT_CNTL];
+    uint32_t has_discard;            /* 1 if shader executes nir_demote / air.discard_fragment */
+    uint32_t has_textures;           /* 1 if shader samples Set-0 T#/S# or inline T#/S# */
+    uint32_t user_sgpr_count;        /* Expected user SGPR count (0..16) */
+} nvmtl_g1_exec_ps_shader;
+
+/* Bound shader library for one G1 compositor pass (fixed G1a/G1b archetypes + optional Stage 3 custom pair). */
+typedef struct {
+    nvmtl_g1_exec_vs_shader quad_vs;          /* Quad/rect NGG-VS (used for clear + solid + textured + rounded-rect) */
+    nvmtl_g1_exec_ps_shader solid_ps;         /* Solid-color fill PS (also used for LOAD_CLEAR fullscreen quad) */
+    nvmtl_g1_exec_ps_shader textured_ps;      /* 2D linear textured quad PS */
+    nvmtl_g1_exec_ps_shader rounded_rect_ps;  /* Rounded-rect SDF clip mask PS (Phase 9 compatible) */
+    nvmtl_g1_exec_vs_shader custom_vs;        /* Optional Stage 3 AIR->NIR NGG-VS (for NVMTL_G1_SHADER_AIR_NIR_GFX) */
+    nvmtl_g1_exec_ps_shader custom_ps;        /* Optional Stage 3 AIR->NIR PS (for NVMTL_G1_SHADER_AIR_NIR_GFX) */
+} nvmtl_g1_exec_shader_set;
+
+/* ---- Per-Draw Uniform Payload & Pass Execution Context ----------------------------------------------------------- */
+
+/* Optional per-draw compositor payload (rect/UV/color/rounded-rect SDF params + Set-0 table VA).
+ * Passed as a parallel array draws_aux[0..pass->draw_count-1], or NULL to derive defaults from
+ * pass->draws[i] (fullscreen rect, unit UV [0,1], opaque white). */
+typedef struct {
+    float    dst_rect[4];            /* Pixel-space destination quad (x0, y0, x1, y1); all 0 -> full RT */
+    float    uv_rect[4];             /* Normalized UV rect (u0, v0, u1, v1); all 0 -> (0,0,1,1) */
+    float    color_rgba[4];          /* Solid color / tint / rounded-rect fill RGBA */
+    float    corner_radius_px;       /* Rounded-rect SDF corner radius in pixels */
+    float    border_width_px;        /* Rounded-rect border width in pixels (0 = filled) */
+    uint64_t uniform_buf_va;         /* Optional VMID B uniform buffer BDA (for Stage 3 VS/PS shaders) */
+    uint64_t set0_table_va;          /* Optional VMID B Set-0 descriptor table VA (if 0, inline T#/S# or default) */
+    int      emit_inline_tex_sgprs;  /* 1 = pack P2 8-dw T# + 4-dw S# directly into PS USER_DATA_0..11 (G0.5 style) */
+} nvmtl_g1_exec_draw_aux;
+
+/* Full execution inputs for one G1 compositor pass. */
+typedef struct {
+    const nvmtl_g1_gate_config      *gate;            /* Pre-flight gate config (must allow NATIVE execution) */
+    const nvmtl_g1_render_pass_desc *pass;            /* Validated G1 pass descriptor from nvmtl_native_render_g1_plan.h */
+    const nvmtl_g1_exec_draw_aux    *draw_aux;        /* Optional per-draw rect/UV/color/Set-0 aux array (pass->draw_count) */
+    const nvmtl_g1_exec_shader_set  *shaders;         /* Bound GFX11 Wave32 VS/PS shader set */
+
+    /* Mandatory GFX11 VMID B SPI Attribute Ring backing (64 KiB aligned, high window 0xFFFF8000_xxxx, 64 KiB..16 MiB). */
+    uint64_t                         attr_ring_va;
+    uint32_t                         attr_ring_bytes;
+
+    /* Optional post-pass 64-bit fence write inside RELEASE_MEM for PhxAccel zero-copy display handoff.
+     * When fence_va != 0, RELEASE_MEM writes fence_seq (64-bit) to fence_va (8B aligned VMID B VA). */
+    uint64_t                         fence_va;
+    uint64_t                         fence_seq;
+
+    /* Optional caller-provided Set-0 staging scratch (if non-NULL, populated with P2 T#/S# descriptors for
+     * textured draws when emit_inline_tex_sgprs == 0). */
+    void                            *set0_cpu_buf;
+    size_t                           set0_cpu_cap;
+} nvmtl_g1_exec_pass_input;
+
+/* Execution / encoding outcome report. */
+typedef struct {
+    nvmtl_g1_exec_status    status;
+    nvmtl_g1_pass_verdict   verdict;          /* Exact output of pre-flight nvmtl_g1_classify_pass() */
+    nvmtl_g1_barrier_plan   barriers;         /* Exact output of nvmtl_g1_plan_barriers() */
+    nvmtl_g1_batch_plan     batch;            /* Exact output of nvmtl_g1_plan_batch() */
+    uint32_t                ib_dwords_written;
+    uint32_t                draws_emitted;    /* Includes clear quad draw when requires_clear_draw == 1 */
+    uint32_t                raw_barriers_emitted;
+    uint32_t                ps_flushes_emitted;
+    uint32_t                set0_bytes_written;
+    int                     emitted_attr_ring;
+    int                     emitted_clear_quad;
+    int                     emitted_fence_write;
+} nvmtl_g1_exec_result;
+
+/* ---- Built-In GFX11 G1a IB Validator Diagnostics ----------------------------------------------------------------- */
+
+typedef struct {
+    nvmtl_gfx11_validate_info base;             /* Base G0 CP packet walker diagnostics */
+    uint32_t                  attr_ring_base_val;
+    uint32_t                  attr_ring_size_val;
+    uint32_t                  pre_pass_acquire_count;
+    uint32_t                  inter_draw_raw_count;
+    uint32_t                  inter_draw_ps_flush_count;
+    uint32_t                  vgt_flush_count;
+    uint32_t                  scissor_writes;
+    uint32_t                  blend_writes;
+    uint32_t                  ps_input_cntl_writes;
+    uint32_t                  fence_release_count;
+    uint64_t                  last_vs_isa_va;
+    uint64_t                  last_ps_isa_va;
+    uint64_t                  last_fence_va;
+    int                       saw_attr_ring_base;
+    int                       saw_attr_ring_size;
+    int                       saw_pre_pass_acquire;
+    int                       saw_vgt_flush;
+    int                       saw_post_pass_flush;
+    int                       saw_fence_write;
+    int                       saw_vs_wave32;
+    int                       saw_ps_wave32;
+    uint32_t                  first_bad_dw;
+    const char               *error_reason;
+} nvmtl_g1_exec_validate_info;
+
+/* ---- Shadow Dry-Run Profiler (Read-Only WindowServer / Frame Telemetry) ------------------------------------------ */
+
+typedef struct {
+    nvmtl_g1_fallback_bit bit;
+    uint64_t              count;
+} nvmtl_g1_shadow_reason_rank;
+
+typedef struct {
+    uint64_t           frames_total;
+    uint64_t           frames_fully_eligible;      /* Frames where 100% of render passes qualified for native G1 */
+    uint64_t           frames_partially_eligible;  /* Frames with >=1 eligible pass and >=1 fallback pass */
+    uint64_t           frames_all_fallback;        /* Frames where 0 render passes qualified */
+
+    uint64_t           cur_frame_passes;
+    uint64_t           cur_frame_eligible_passes;
+    uint64_t           cur_frame_draws;
+    uint64_t           cur_frame_eligible_draws;
+    uint64_t           cur_frame_est_ib_dwords;
+    uint64_t           cur_frame_est_set0_bytes;
+    int                in_frame;
+
+    nvmtl_g1_telemetry totals;                     /* Cumulative pass/draw/tier/barrier/reason histogram */
+    uint64_t           est_ib_dwords_total;        /* Cumulative estimated PM4 IB dwords across eligible passes */
+    uint64_t           est_set0_bytes_total;       /* Cumulative estimated Set-0 bytes across eligible passes */
+    uint64_t           max_frame_ib_dwords;        /* Peak single-frame estimated PM4 IB dword budget */
+    uint64_t           max_pass_ib_dwords;         /* Peak single-pass estimated PM4 IB dword budget */
+} nvmtl_g1_shadow_profile_t;
+
+/* ---- Public API -------------------------------------------------------------------------------------------------- */
+
+const char *nvmtl_g1_exec_status_name(nvmtl_g1_exec_status st);
+
+/* Populate default Stage 3 Phase 9 compatible shader descriptors (using the verified Phase 9
+ * register values from docs/STAGE3-AIR-NIR-GRAPHICS-VS-PS.md §3 for quad VS, solid PS,
+ * textured PS, and rounded-rect SDF clip mask PS). Caller provides 256B-aligned VMID B ISA VAs. */
+void nvmtl_g1_exec_init_phase9_quad_vs(nvmtl_g1_exec_vs_shader *out, uint64_t isa_va);
+void nvmtl_g1_exec_init_phase9_solid_ps(nvmtl_g1_exec_ps_shader *out, uint64_t isa_va);
+void nvmtl_g1_exec_init_phase9_textured_ps(nvmtl_g1_exec_ps_shader *out, uint64_t isa_va);
+void nvmtl_g1_exec_init_phase9_rounded_rect_ps(nvmtl_g1_exec_ps_shader *out, uint64_t isa_va);
+
+/* Build a 4-dword GFX11 SPI Attribute Ring V# descriptor matching ac_build_attr_ring_descriptor(GFX11). */
+nvmtl_g1_exec_status nvmtl_g1_exec_build_attr_ring_vdesc(uint64_t attr_ring_va,
+                                                         uint32_t attr_ring_bytes,
+                                                         uint32_t num_params,
+                                                         uint32_t out_vdesc[4]);
+
+/* Map a G1 pixel format + surface descriptor into a P2 GFX11 2D linear T# (8 dwords) using
+ * nvmtl_pm4_write_gfx11_tex2d_linear(), with A8Unorm swizzle fixup (0,0,0,X) and BGR10A2Unorm support. */
+nvmtl_g1_exec_status nvmtl_g1_exec_encode_tex_desc(const nvmtl_g1_surface_desc *surf, uint32_t out_t[8]);
+
+/* Map a G1 sampler descriptor into a P2 GFX11 S# (4 dwords) using nvmtl_pm4_write_gfx11_sampler(). */
+nvmtl_g1_exec_status nvmtl_g1_exec_encode_sampler_desc(const nvmtl_g1_sampler_desc *samp, uint32_t out_s[4]);
+
+/* Standalone G1a/G1b compositor pass PM4 encoder.
+ *   1. Runs nvmtl_g1_classify_pass() first — if ANY fallback bit is set (or effective_mode != NATIVE),
+ *      returns NVMTL_G1_EXEC_ERR_FALLBACK immediately without touching `ib`.
+ *   2. Runs nvmtl_g1_plan_barriers() and nvmtl_g1_plan_batch().
+ *   3. Emits full GFX11 IP_GFX PM4 command stream with atomic rollback on overflow or error.
+ *   4. Self-checks the emitted IB via nvmtl_g1_exec_validate_ib() before returning OK. */
+nvmtl_g1_exec_status nvmtl_g1_exec_encode_pass(nvmtl_gfx11_ib *ib,
+                                               const nvmtl_g1_exec_pass_input *input,
+                                               nvmtl_g1_exec_result *result_out);
+
+/* Strict fail-closed GFX11 G1a/G1b IB validator.
+ * Checks:
+ *   - All base GFX11 IP_GFX CP packet framing, alignment, non-compute, non-legacy-VS invariants,
+ *   - Pre-pass ACQUIRE_MEM texture/L1/L2 invalidation before first draw,
+ *   - Mandatory non-zero SPI_ATTRIBUTE_RING_BASE (0x31118) & SPI_ATTRIBUTE_RING_SIZE (0x3111C) before first draw,
+ *   - Valid non-zero 256B-aligned VS (ES_LO/HI) and PS (PS_LO/HI) shader VAs & Wave32 flags,
+ *   - Optional expected fence write in RELEASE_MEM (when require_fence != 0),
+ *   - Post-pass VGT_FLUSH + CB/GL2 RELEASE_MEM + ACQUIRE_MEM flush after the final draw. */
+nvmtl_g1_exec_status nvmtl_g1_exec_validate_ib(const uint32_t *ib,
+                                               size_t ndw,
+                                               int require_attr_ring,
+                                               int require_fence,
+                                               nvmtl_g1_exec_validate_info *info_out);
+
+/* ---- Shadow Dry-Run Profiler API --------------------------------------------------------------------------------- */
+
+void nvmtl_g1_shadow_profile_init(nvmtl_g1_shadow_profile_t *prof);
+void nvmtl_g1_shadow_profile_begin_frame(nvmtl_g1_shadow_profile_t *prof);
+
+/* Observe one render pass in read-only shadow mode (never emits PM4, never mutates GPU state).
+ * Runs nvmtl_g1_classify_pass(), nvmtl_g1_plan_barriers(), and nvmtl_g1_plan_batch() on eligible passes,
+ * accumulating per-frame and cumulative metrics and fallback histograms.
+ * If `verdict_out` is non-NULL, copies the pass verdict. */
+void nvmtl_g1_shadow_profile_record_pass(nvmtl_g1_shadow_profile_t *prof,
+                                         const nvmtl_g1_gate_config *gate,
+                                         const nvmtl_g1_render_pass_desc *pass,
+                                         nvmtl_g1_pass_verdict *verdict_out);
+
+void nvmtl_g1_shadow_profile_end_frame(nvmtl_g1_shadow_profile_t *prof);
+
+/* Extract top-K fallback reasons sorted descending by count (ties broken by bit index).
+ * Returns number of non-zero reasons written (<= max_out). */
+uint32_t nvmtl_g1_shadow_profile_top_reasons(const nvmtl_g1_shadow_profile_t *prof,
+                                             nvmtl_g1_shadow_reason_rank *out,
+                                             uint32_t max_out);
+
+/* Format a concise human-readable multi-line summary report into `buf` (always NUL-terminated).
+ * Returns bytes written excluding NUL. */
+size_t nvmtl_g1_shadow_profile_format_summary(const nvmtl_g1_shadow_profile_t *prof,
+                                              char *buf,
+                                              size_t buf_len);
+
+#ifdef __cplusplus
+} /* extern "C" */
+#endif
+
+#endif /* NVMTL_NATIVE_RENDER_G1_EXEC_H */
