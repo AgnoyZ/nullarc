@@ -372,6 +372,93 @@ nvmtl_prewarm_status_t nvmtl_spv_prewarm_queue_drain(
 /* Gracefully stop workers, join threads, and free queue resources. */
 void nvmtl_spv_prewarm_queue_destroy(nvmtl_spv_prewarm_queue_t *queue);
 
+/* ---- Phase 2 Driver Wiring Helpers (NVMTLLibraryLoad.m Integration) ------ */
+
+#define NVMTL_PREWARM_DRIVER_ABI_VERSION      1u
+#define NVMTL_PREWARM_DEFAULT_MAX_MIB         512ULL
+#define NVMTL_PREWARM_MIN_MAX_MIB             16ULL
+#define NVMTL_PREWARM_MAX_MAX_MIB             (16ULL * 1024ULL)
+#define NVMTL_PREWARM_DEFAULT_HOTSET_LIMIT    64u
+#define NVMTL_PREWARM_MAX_HOTSET_LIMIT        256u
+#define NVMTL_PREWARM_SUBDIR_NAME             "prewarm"
+
+/* Opt-in gate for `NVMTL_SPV_PREWARM`: fail-closed default 0; returns 1 ONLY
+ * when env_val is exactly "1", "true", "yes", or "on". */
+int nvmtl_spv_prewarm_env_enabled(const char *env_val);
+
+/* Parse `NVMTL_SPV_CACHE_MAX_MIB` into bytes (default 512 MiB, clamped to
+ * [16 MiB, 16384 MiB]; NULL/empty/invalid falls back to 512 MiB). */
+uint64_t nvmtl_spv_prewarm_parse_max_bytes(const char *env_val);
+
+/* Map Metal stage string ("vertex"/"vs", "fragment"/"ps", "kernel"/"cs") to
+ * nvmtl_prewarm_stage_t. Returns NVMTL_PREWARM_STAGE_INVALID for unknown stages. */
+nvmtl_prewarm_stage_t nvmtl_spv_prewarm_stage_from_str(const char *stage);
+
+/* Determine prewarm backend namespace from `gXlateTag` and bindless-all disable
+ * state: returns NVMTL_PREWARM_BACKEND_NATIVE_NB whenever `-nb` is active or
+ * `bindless_all_disabled != 0`, otherwise NVMTL_PREWARM_BACKEND_RADV. */
+nvmtl_prewarm_backend_t nvmtl_spv_prewarm_backend_from_xlate(
+    const char *xlate_tag,
+    int bindless_all_disabled);
+
+/* Resolve effective wave size for prewarm keys from `NVMTL_COMPUTE_WAVE_SIZE`:
+ * "64" -> 64, everything else (including "32", "auto", NULL) -> 32 (preserves
+ * the RDNA 3 Wave32 interlock default). */
+uint32_t nvmtl_spv_prewarm_wave_size_from_env(const char *wave_env);
+
+/* Build a validated prewarm key from NVMTLLibraryLoad metadata.
+ * `mesa_radv_fp` falls back to `xlate_tag` (or "radv-default") when unset so
+ * keys are always non-empty and isolated across translator/Mesa builds.
+ * `app_id` and `profile_tag` are sanitized into safe key tokens. */
+nvmtl_prewarm_status_t nvmtl_spv_prewarm_build_library_key(
+    uint32_t driver_abi_version,
+    uint32_t wave_size,
+    const char *contract_version,
+    const char *mesa_radv_fp,
+    const char *xlate_tag,
+    int bindless_all_disabled,
+    const char *stage_str,
+    const char *profile_tag,
+    const char *app_id,
+    const uint8_t air_sha256[NVMTL_PREWARM_SHA256_BYTES],
+    nvmtl_spv_prewarm_key_t *out_key);
+
+/* Record a spvcache hit or store in the prewarm store.
+ * - On `is_hit != 0`: increments hit_count and updates last_access_ns on an
+ *   existing record (and backfills payload if missing from the prewarm store).
+ * - On `is_hit == 0` (store): atomically writes payload and index metadata
+ *   with bounded LRU enforcement.
+ * Never crashes on corrupt index or disk errors; returns status for telemetry. */
+nvmtl_prewarm_status_t nvmtl_spv_prewarm_store_record_event(
+    nvmtl_spv_prewarm_store_t *store,
+    const nvmtl_spv_prewarm_key_t *key,
+    const void *payload,
+    size_t payload_len,
+    int is_hit);
+
+typedef struct {
+    size_t   planned;
+    size_t   warmed;
+    size_t   verified_corrupt;
+    size_t   failed;
+    uint64_t bytes_warmed;
+    nvmtl_spv_prewarm_evict_report_t evict;
+} nvmtl_spv_prewarm_pass_report_t;
+
+/* Run a single conservative hot-set prewarm + checksum verification + bounded
+ * LRU maintenance pass (intended for a QOS_CLASS_BACKGROUND queue).
+ * Plans top-`max_items` hot entries matching `filter`, loads & integrity-verifies
+ * each payload (warming the OS page cache and invoking `callback` if non-NULL),
+ * quarantines any corrupt entries fail-closed, and enforces `max_bytes` LRU cap. */
+nvmtl_prewarm_status_t nvmtl_spv_prewarm_run_hotset_pass(
+    nvmtl_spv_prewarm_store_t *store,
+    const nvmtl_spv_prewarm_hotset_filter_t *filter,
+    size_t max_items,
+    uint64_t max_bytes,
+    nvmtl_spv_prewarm_callback_fn callback,
+    void *user_ctx,
+    nvmtl_spv_prewarm_pass_report_t *out_report);
+
 #ifdef __cplusplus
 }
 #endif
