@@ -81,6 +81,10 @@ typedef struct { void *rp; void *pipe; void *layout; int has_depth; uint32_t dfm
     uint32_t native_eligible;        /* 1 when the facts passed the Stage 2D ABI gate */
     uint32_t native_refusal;         /* nvmtl_native_fallback reason when not eligible */
     uint32_t native_set0_bindings;   /* public Set-0 storage buffers the module declares */
+    uint32_t native_set0_buf_mask;   /* P2: bit N = Set-0 storage buffer binding N (0..31) */
+    uint32_t native_set0_tex_mask;   /* P2: bit N = Set-0 sampled texture binding 32 + N (0..31) */
+    uint32_t native_set0_stex_mask;  /* P2: bit N = Set-0 storage texture binding 480 + N (0..31) */
+    uint32_t native_set0_samp_mask;  /* P2: bit N = Set-0 sampler binding 160 + N (0..15) */
     uint32_t native_set0_ptr_sgprs;  /* 1 (32-bit high-window pointer) or 2 (64-bit GPUVA), from a compiled variant */
     uint32_t native_set0_user_sgpr;  /* where the set pointer lives in user data */
     uint32_t native_pc_mask;         /* used metal2vulkan grid push-constant members */

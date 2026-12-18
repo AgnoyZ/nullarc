@@ -147,6 +147,12 @@ static NSString *const kTextureKernelSource =
      "                         device float *out [[buffer(0)]],\n"
      "                         uint2 gid [[thread_position_in_grid]]) {\n"
      "    if (gid.x < 16u && gid.y < 16u) out[gid.y * 16u + gid.x] = src.read(gid).x;\n"
+     "}\n"
+     "\n"
+     "kernel void tex_array_copy_f32(texture2d_array<float, access::read> src [[texture(0)]],\n"
+     "                               device float *out [[buffer(0)]],\n"
+     "                               uint2 gid [[thread_position_in_grid]]) {\n"
+     "    if (gid.x < 16u && gid.y < 16u) out[gid.y * 16u + gid.x] = src.read(gid, 0u).x;\n"
      "}\n";
 
 /* ---- fault / WindowServer sampling ----------------------------------------------------------------------------- */
@@ -280,6 +286,7 @@ static int wait_status(id<MTLCommandBuffer> cb, const char *what)
     id<MTLComputePipelineState> p_matmul;
     id<MTLComputePipelineState> p_accum;
     id<MTLComputePipelineState> p_tex;
+    id<MTLComputePipelineState> p_tex_array;
 
     id<MTLBuffer> A, B, C, Y;
     id<MTLBuffer> MA, MB, MC;
@@ -575,8 +582,8 @@ static int test_fallbacks(E2EState *s, const Snap *before)
                ELEMS, ELEMS, ELEMS, ELEMS, max_err, dt);
     }
 
-    /* 4b. Texture-bound compute CB: must fall back to RADV bit-exactly. Bind the buffer before the texture so the
-     * fallback reason is counted by the Stage 2D driver (TEXTURE). */
+    /* 4b. Plain 2D texture-bound compute CB: under P2 (NVMTL_COMPUTE_BACKEND=native) this runs natively via the
+     * GFX11 2D LINEAR T# descriptor path (dispatches_native_textures >= 1) and must match bit-for-bit. */
     {
         const uint32_t row_bytes = TEX_W * 4u * sizeof(float);
         float *px = (float *)calloc((size_t)TEX_ELEMS * 4u, sizeof(float));
@@ -592,9 +599,8 @@ static int test_fallbacks(E2EState *s, const Snap *before)
         td.usage = MTLTextureUsageShaderRead;
         td.storageMode = MTLStorageModeShared;
         id<MTLTexture> tex = [s->dev newTextureWithDescriptor:td];
-        if (!tex) { free(px); fprintf(stderr, "texture fallback: newTextureWithDescriptor returned nil\n"); return 5; }
+        if (!tex) { free(px); fprintf(stderr, "native 2D texture: newTextureWithDescriptor returned nil\n"); return 5; }
         [tex replaceRegion:MTLRegionMake2D(0, 0, TEX_W, TEX_H) mipmapLevel:0 withBytes:px bytesPerRow:row_bytes];
-        free(px);
         memset(s->TexOut.contents, 0, TEX_ELEMS * sizeof(float));
 
         id<MTLCommandBuffer> cb = [s->q commandBuffer];
@@ -606,9 +612,9 @@ static int test_fallbacks(E2EState *s, const Snap *before)
         [e endEncoding];
         const double t0 = now_ms();
         [cb commit];
-        if (wait_status(cb, "texture-bound CB")) return 7;
+        if (wait_status(cb, "texture-bound 2D CB")) { free(px); return 7; }
         const double dt = now_ms() - t0;
-        if (drifted(before, "after texture-bound CB")) return 9;
+        if (drifted(before, "after texture-bound 2D CB")) { free(px); return 9; }
         const float *out = (const float *)s->TexOut.contents;
         size_t bad = 0;
         double max_err = 0.0;
@@ -617,8 +623,43 @@ static int test_fallbacks(E2EState *s, const Snap *before)
             if (!(d <= TOL)) bad++;
             if (d > max_err) max_err = d;
         }
-        if (bad) { fprintf(stderr, "texture-bound CB: %zu/%u texels wrong (max abs err %.3g)\n", bad, TEX_ELEMS, max_err); return 8; }
-        printf("  texture-bound CB: %u/%u texels OK (max abs err %.3g), %.3f ms\n", TEX_ELEMS, TEX_ELEMS, max_err, dt);
+        if (bad) { free(px); fprintf(stderr, "texture-bound 2D CB: %zu/%u texels wrong (max abs err %.3g)\n", bad, TEX_ELEMS, max_err); return 8; }
+        printf("  texture-bound 2D CB (P2 native): %u/%u texels OK (max abs err %.3g), %.3f ms\n", TEX_ELEMS, TEX_ELEMS, max_err, dt);
+
+        /* 4b-fallback. Ineligible 2D-array texture compute CB: must fail closed to RADV with
+         * NVMTL_NATIVE_FALLBACK_TEXTURE and produce bit-exact results. */
+        MTLTextureDescriptor *ad = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA32Float
+                                                                                       width:TEX_W height:TEX_H mipmapped:NO];
+        ad.textureType = MTLTextureType2DArray;
+        ad.arrayLength = 2;
+        ad.usage = MTLTextureUsageShaderRead;
+        ad.storageMode = MTLStorageModeShared;
+        id<MTLTexture> atex = [s->dev newTextureWithDescriptor:ad];
+        if (!atex) { free(px); fprintf(stderr, "texture-array fallback: newTextureWithDescriptor returned nil\n"); return 5; }
+        [atex replaceRegion:MTLRegionMake2D(0, 0, TEX_W, TEX_H) mipmapLevel:0 slice:0 withBytes:px bytesPerRow:row_bytes bytesPerImage:row_bytes * TEX_H];
+        free(px);
+        memset(s->TexOut.contents, 0, TEX_ELEMS * sizeof(float));
+
+        id<MTLCommandBuffer> acb = [s->q commandBuffer];
+        id<MTLComputeCommandEncoder> ae = [acb computeCommandEncoder];
+        [ae setComputePipelineState:s->p_tex_array];
+        [ae setBuffer:s->TexOut offset:0 atIndex:0];
+        [ae setTexture:atex atIndex:0];
+        [ae dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(TEX_W, TEX_H, 1)];
+        [ae endEncoding];
+        const double at0 = now_ms();
+        [acb commit];
+        if (wait_status(acb, "texture-array fallback CB")) return 7;
+        const double adt = now_ms() - at0;
+        if (drifted(before, "after texture-array fallback CB")) return 9;
+        bad = 0; max_err = 0.0;
+        for (uint32_t i = 0; i < TEX_ELEMS; i++) {
+            const double d = fabs((double)out[i] - ((double)i + 0.5));
+            if (!(d <= TOL)) bad++;
+            if (d > max_err) max_err = d;
+        }
+        if (bad) { fprintf(stderr, "texture-array fallback CB: %zu/%u texels wrong (max abs err %.3g)\n", bad, TEX_ELEMS, max_err); return 8; }
+        printf("  texture-array fallback CB: %u/%u texels OK (max abs err %.3g), %.3f ms\n", TEX_ELEMS, TEX_ELEMS, max_err, adt);
     }
 
     /* 4c. Indirect-dispatch compute CB: P1 runs this natively (MEC 3-payload PKT3_DISPATCH_INDIRECT) when
@@ -938,6 +979,11 @@ static int init_state(E2EState *s, NSString **err_out)
     s->p_tex = [s->dev newComputePipelineStateWithFunction:f error:&err];
     if (!s->p_tex) { *err_out = [NSString stringWithFormat:@"pipeline tex_copy_f32 failed: %@", err.localizedDescription]; return 6; }
 
+    f = [tlib newFunctionWithName:@"tex_array_copy_f32"];
+    if (!f) { *err_out = @"MSL function tex_array_copy_f32 missing"; return 6; }
+    s->p_tex_array = [s->dev newComputePipelineStateWithFunction:f error:&err];
+    if (!s->p_tex_array) { *err_out = [NSString stringWithFormat:@"pipeline tex_array_copy_f32 failed: %@", err.localizedDescription]; return 6; }
+
     s->A = make_shared_buffer(s->dev, ELEM_BYTES, "A");
     s->B = make_shared_buffer(s->dev, ELEM_BYTES, "B");
     s->C = make_shared_buffer(s->dev, ELEM_BYTES, "C");
@@ -1078,9 +1124,9 @@ int main(int argc, char **argv)
     /* Native execution proof. */
     const BackendCounts bc = read_backend_counts();
     const int want_native = (strcmp(backend_env, "native") == 0);
-    const long long expected_native = 38ll + 19ll * (long long)iters;   /* 3 first submits + 16 chained + 16 async +
-                                                                          2 event chain + 1 indirect + iters*(3 single
-                                                                          + 16 async) */
+    const long long expected_native = 39ll + 19ll * (long long)iters;   /* 3 first submits + 16 chained + 16 async +
+                                                                          2 event chain + 1 2D texture + 1 indirect +
+                                                                          iters*(3 single + 16 async) */
     printf("backend counters:\n");
     if (!bc.found) {
         printf("  nvmtl_vk_native_compute_stats / nvmtl_vk_compute_backend_counts: not exported/loaded "
@@ -1088,9 +1134,10 @@ int main(int argc, char **argv)
     } else {
         printf("  native compute stats: found\n");
         printf("  dispatches_native=%llu dispatches_radv=%llu dispatches_native_indirect=%llu "
-               "(expected native dispatches for %d iters: %lld)\n",
+               "dispatches_native_textures=%llu (expected native dispatches for %d iters: %lld)\n",
                (unsigned long long)bc.stats.dispatches_native, (unsigned long long)bc.stats.dispatches_radv,
-               (unsigned long long)bc.stats.dispatches_native_indirect, iters, expected_native);
+               (unsigned long long)bc.stats.dispatches_native_indirect,
+               (unsigned long long)bc.stats.dispatches_native_textures, iters, expected_native);
         for (int i = 0; i < NVMTL_NATIVE_FALLBACK_REASON_COUNT; i++) {
             printf("  %-34s selected=%-6llu fallbacks=%llu\n", nvmtl_native_fallback_name((nvmtl_native_fallback)i),
                    (unsigned long long)bc.stats.selected[i], (unsigned long long)bc.stats.fallbacks[i]);
@@ -1121,13 +1168,15 @@ int main(int argc, char **argv)
         if (bc.found) {
             const int tex_fb = bc.stats.fallbacks[NVMTL_NATIVE_FALLBACK_TEXTURE];
             if (bc.stats.dispatches_native >= (uint64_t)expected_native &&
-                bc.stats.dispatches_native_indirect >= 1u && tex_fb >= 1) {
+                bc.stats.dispatches_native_indirect >= 1u &&
+                bc.stats.dispatches_native_textures >= 1u && tex_fb >= 1) {
                 proof_ok = 1;
             } else {
                 fprintf(stderr, "native proof FAILED: native=%llu expected>=%lld, native_indirect=%llu "
-                                "(need>=1), texture_fallbacks=%d (need>=1)\n",
+                                "(need>=1), native_textures=%llu (need>=1), texture_fallbacks=%d (need>=1)\n",
                         (unsigned long long)bc.stats.dispatches_native, expected_native,
-                        (unsigned long long)bc.stats.dispatches_native_indirect, tex_fb);
+                        (unsigned long long)bc.stats.dispatches_native_indirect,
+                        (unsigned long long)bc.stats.dispatches_native_textures, tex_fb);
             }
         } else if (lm.backend_native && lm.eligible && lm.optin) {
             printf("  native proof via NVMTL_LOG markers only (counter symbol unavailable)\n");

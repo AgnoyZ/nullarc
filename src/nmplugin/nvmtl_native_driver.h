@@ -30,12 +30,15 @@
 
 #include "nvmtl_compute_backend.h"
 #include "nvmtl_pm4_compute.h"
+#include "nvmtl_pm4_gfx11_tex.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 #define NVMTL_DRV_NATIVE_MAX_BUFS  32u
+#define NVMTL_DRV_NATIVE_MAX_TEX   32u
+#define NVMTL_DRV_NATIVE_MAX_SAMPS 16u
 #define NVMTL_DRV_NATIVE_MAX_DISPS NVMTL_PM4_BATCH_MAX_DISPATCHES
 
 /* P1: the push-constant member bits an indirect dispatch may read. metal2vulkan's 12-word
@@ -60,6 +63,27 @@ typedef struct {
     uint64_t    native_va;
     uint32_t    native_handle;
 } nvmtl_drv_native_buffer;
+
+/* P2: one bound plain 2D non-array 1-mip 1-sample texture recorded at Metal index 0..31.
+ * `vk_image` / `vk_queue` point to the live nvk_image / nvk_queue for CPU staging read/write across the RADV
+ * optimal-tiled image; `metal_tex` is the opaque NVMTLTexture* retained during native flight so storage writes
+ * can drain safely on retirement. */
+typedef struct {
+    void                  *vk_image;        /* nvk_image* (opaque here) */
+    void                  *vk_queue;        /* nvk_queue* (opaque here) */
+    void                  *metal_tex;       /* opaque NVMTLTexture* for retain across async flight */
+    nvmtl_gfx11_tex_format format;
+    uint32_t               width;
+    uint32_t               height;
+    uint32_t               row_pitch_bytes; /* 256B-aligned linear row pitch */
+    int                    bound;
+} nvmtl_drv_native_texture;
+
+/* P2: one bound eligible simple sampler recorded at Metal index 0..15. */
+typedef struct {
+    nvmtl_gfx11_sampler_desc desc;
+    int                      bound;
+} nvmtl_drv_native_sampler;
 
 typedef struct {
     void    *pipeline;     /* nvk_pipeline* of the dispatch (opaque here) */
@@ -86,6 +110,8 @@ typedef struct nvmtl_drv_native_rec {
     int                 candidate;
     nvmtl_native_fallback why;
     nvmtl_drv_native_buffer  buf[NVMTL_DRV_NATIVE_MAX_BUFS];
+    nvmtl_drv_native_texture tex[NVMTL_DRV_NATIVE_MAX_TEX];
+    nvmtl_drv_native_sampler samp[NVMTL_DRV_NATIVE_MAX_SAMPS];
     nvmtl_drv_native_dispatch disp[NVMTL_DRV_NATIVE_MAX_DISPS];
     uint32_t            n_disp;
     void               *wait_event;
@@ -117,6 +143,17 @@ void nvmtl_vk_native_rec_note_buffer(nvmtl_drv_native_rec *rec, uint32_t binding
                                      size_t size, uint64_t vmid_a,
                                      void *native_buf, const void *native_host, uint64_t native_va,
                                      uint32_t native_handle);
+
+/* P2: record a plain 2D non-array 1-mip 1-sample texture bound at Metal texture index `binding` (0..31).
+ * Any invalid/unsupported dimension, format, pitch, or mid-CB rebind latches NVMTL_NATIVE_FALLBACK_TEXTURE. */
+void nvmtl_vk_native_rec_note_texture(nvmtl_drv_native_rec *rec, uint32_t binding,
+                                      void *vk_image, void *vk_queue, void *metal_tex,
+                                      nvmtl_gfx11_tex_format format, uint32_t width, uint32_t height);
+
+/* P2: record an eligible simple sampler bound at Metal sampler index `binding` (0..15).
+ * Any unsupported mode (comparison, aniso > 1, custom border, mid-CB rebind) latches NVMTL_NATIVE_FALLBACK_TEXTURE. */
+void nvmtl_vk_native_rec_note_sampler(nvmtl_drv_native_rec *rec, uint32_t binding,
+                                      const nvmtl_gfx11_sampler_desc *desc);
 
 /* ---- P0 zero-copy native-backed MTLBuffers ---------------------------------------------------------------- */
 

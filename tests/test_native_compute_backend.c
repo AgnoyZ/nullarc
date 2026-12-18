@@ -31,6 +31,7 @@
 
 #include "nvmtl_compute_backend.h"
 #include "nvmtl_pm4_compute.h"
+#include "nvmtl_pm4_gfx11_tex.h"
 #include "nvmtl_gfx1103_vecadd_u32.h"
 #include "nvmtl_gfx1103_vecadd_spv.h"
 #include "nvmtl_gfx1103_reduce_u32.h"
@@ -5966,6 +5967,581 @@ static void test_async_runtime_indirect_refusals(void)
 }
 
 
+/* ---- Stage 2 P2: GFX11 T# (8-dword), S# (4-dword), RADV 2-pass Set-0 mixed layout, SPIR-V ABI & async E2E ---- */
+
+static void test_p2_gfx11_tex_descriptor_encoding(void)
+{
+    /* Verify every supported format against Mesa's amdgfxregs.h V_008F0C_GFX11_FORMAT_* and SQ_SEL_* encodings. */
+    struct {
+        nvmtl_gfx11_tex_format fmt;
+        uint32_t vk_fmt;
+        uint32_t hw_fmt;
+        uint32_t bpp;
+        uint32_t swz0, swz1, swz2, swz3;
+        uint32_t bc;
+    } cases[] = {
+        { NVMTL_GFX11_TEX_FMT_R8_UNORM,     9u,   1u,  1u, 4u, 0u, 0u, 1u, 0u },
+        { NVMTL_GFX11_TEX_FMT_R8_UINT,      13u,  5u,  1u, 4u, 0u, 0u, 1u, 0u },
+        { NVMTL_GFX11_TEX_FMT_RG8_UNORM,    16u,  14u, 2u, 4u, 5u, 0u, 1u, 0u },
+        { NVMTL_GFX11_TEX_FMT_R16_FLOAT,    76u,  13u, 2u, 4u, 0u, 0u, 1u, 0u },
+        { NVMTL_GFX11_TEX_FMT_R32_FLOAT,    100u, 22u, 4u, 4u, 0u, 0u, 1u, 0u },
+        { NVMTL_GFX11_TEX_FMT_R32_UINT,     98u,  20u, 4u, 4u, 0u, 0u, 1u, 0u },
+        { NVMTL_GFX11_TEX_FMT_R32_SINT,     99u,  21u, 4u, 4u, 0u, 0u, 1u, 0u },
+        { NVMTL_GFX11_TEX_FMT_RGBA8_UNORM,  37u,  42u, 4u, 4u, 5u, 6u, 7u, 0u },
+        { NVMTL_GFX11_TEX_FMT_BGRA8_UNORM,  44u,  42u, 4u, 6u, 5u, 4u, 7u, 4u },
+        { NVMTL_GFX11_TEX_FMT_RGBA8_SRGB,   43u,  66u, 4u, 4u, 5u, 6u, 7u, 0u },
+        { NVMTL_GFX11_TEX_FMT_BGRA8_SRGB,   50u,  66u, 4u, 6u, 5u, 4u, 7u, 4u },
+        { NVMTL_GFX11_TEX_FMT_RGBA16_FLOAT, 97u,  57u, 8u, 4u, 5u, 6u, 7u, 0u },
+        { NVMTL_GFX11_TEX_FMT_RGBA32_FLOAT, 109u, 63u, 16u, 4u, 5u, 6u, 7u, 0u },
+    };
+
+    const uint64_t va = 0x0000123456789A00ull; /* 256B aligned, non-zero upper bits [47:40] = 0x12 */
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        CHECK(nvmtl_gfx11_tex_format_from_vk(cases[i].vk_fmt) == cases[i].fmt);
+        nvmtl_gfx11_tex_format_info info;
+        CHECK(nvmtl_gfx11_tex_format_get_info(cases[i].fmt, &info) == 1);
+        CHECK_EQ_U32(info.img_format, cases[i].hw_fmt);
+        CHECK_EQ_U32(info.bpp, cases[i].bpp);
+
+        const uint32_t w = 37u, h = 19u;
+        const uint32_t pitch = nvmtl_gfx11_tex_linear_pitch(w, cases[i].fmt);
+        CHECK(pitch >= w * cases[i].bpp && (pitch % 256u) == 0u);
+        const uint32_t pitch_px = pitch / cases[i].bpp;
+
+        nvmtl_gfx11_tex2d_linear_desc td;
+        td.gpu_va = va;
+        td.size_bytes = (uint64_t)pitch * h;
+        td.format = cases[i].fmt;
+        td.width = w;
+        td.height = h;
+        td.row_pitch_bytes = pitch;
+
+        uint32_t d[8] = {0};
+        CHECK(nvmtl_pm4_write_gfx11_tex2d_linear(&td, d) == NVMTL_PM4_OK);
+
+        /* WORD0 = va >> 8 */
+        CHECK_EQ_U32(d[0], (uint32_t)(va >> 8));
+        /* WORD1: BASE_HI[7:0], MAX_MIP[19:16]=0, FORMAT_GFX10[28:20], WIDTH_LO[31:30] */
+        CHECK_EQ_U32(d[1] & 0xFFu, 0x12u);
+        CHECK_EQ_U32((d[1] >> 16) & 0xFu, 0u);
+        CHECK_EQ_U32((d[1] >> 20) & 0x1FFu, cases[i].hw_fmt);
+        CHECK_EQ_U32((d[1] >> 30) & 0x3u, (w - 1u) & 0x3u);
+        /* WORD2: WIDTH_HI[13:0], HEIGHT[29:14], RESOURCE_LEVEL[31]=0 on GFX11 */
+        CHECK_EQ_U32(d[2] & 0x3FFFu, (w - 1u) >> 2);
+        CHECK_EQ_U32((d[2] >> 14) & 0xFFFFu, h - 1u);
+        CHECK_EQ_U32((d[2] >> 31) & 1u, 0u);
+        /* WORD3: DST_SEL X/Y/Z/W, BASE_LEVEL=0, LAST_LEVEL=0, SW_MODE=0, BC_SWIZZLE, TYPE=9 (2D) */
+        CHECK_EQ_U32((d[3] >> 0) & 0x7u, cases[i].swz0);
+        CHECK_EQ_U32((d[3] >> 3) & 0x7u, cases[i].swz1);
+        CHECK_EQ_U32((d[3] >> 6) & 0x7u, cases[i].swz2);
+        CHECK_EQ_U32((d[3] >> 9) & 0x7u, cases[i].swz3);
+        CHECK_EQ_U32((d[3] >> 12) & 0xFu, 0u);
+        CHECK_EQ_U32((d[3] >> 16) & 0xFu, 0u);
+        CHECK_EQ_U32((d[3] >> 20) & 0x1Fu, 0u);
+        CHECK_EQ_U32((d[3] >> 25) & 0x7u, cases[i].bc);
+        CHECK_EQ_U32((d[3] >> 28) & 0xFu, 9u);
+        /* WORD4: DEPTH_GFX10[12:0] = (pitch_px - 1) & 0x1FFF, PITCH_MSB[13] = (pitch_px - 1) >> 13 */
+        CHECK_EQ_U32(d[4] & 0x1FFFu, (pitch_px - 1u) & 0x1FFFu);
+        CHECK_EQ_U32((d[4] >> 13) & 1u, (pitch_px - 1u) >> 13);
+        CHECK_EQ_U32((d[4] >> 16) & 0x3FFFu, 0u);
+        /* WORD5: PERF_MOD=4 (0x00400000); WORD6/7 = 0 */
+        CHECK_EQ_U32(d[5], 0x00400000u);
+        CHECK_EQ_U32(d[6], 0u);
+        CHECK_EQ_U32(d[7], 0u);
+    }
+
+    /* High pitch testing PITCH_MSB_GFX103 (bit 13): width = 16384 R8_UNORM -> pitch_px = 16384 -> p_m1 = 16383 (0x3FFF). */
+    {
+        nvmtl_gfx11_tex2d_linear_desc hi;
+        hi.gpu_va = 0xFFFF800000100000ull; /* canonical high VA masked to 48-bit */
+        hi.format = NVMTL_GFX11_TEX_FMT_R8_UNORM;
+        hi.width = 16384u;
+        hi.height = 4u;
+        hi.row_pitch_bytes = 16384u;
+        hi.size_bytes = 16384ull * 4ull;
+        uint32_t d[8] = {0};
+        CHECK(nvmtl_pm4_write_gfx11_tex2d_linear(&hi, d) == NVMTL_PM4_OK);
+        CHECK_EQ_U32(d[0], (uint32_t)((hi.gpu_va & NVMTL_PM4_VA_MASK) >> 8));
+        CHECK_EQ_U32(d[1] & 0xFFu, 0x80u);
+        CHECK_EQ_U32(d[4] & 0x1FFFu, 0x1FFFu);
+        CHECK_EQ_U32((d[4] >> 13) & 1u, 1u);
+    }
+
+    /* Unsupported VkFormat maps to INVALID. */
+    CHECK(nvmtl_gfx11_tex_format_from_vk(0u) == NVMTL_GFX11_TEX_FMT_INVALID);
+    CHECK(nvmtl_gfx11_tex_format_from_vk(133u) == NVMTL_GFX11_TEX_FMT_INVALID); /* BC1 compressed */
+    CHECK(nvmtl_gfx11_tex_format_from_vk(126u) == NVMTL_GFX11_TEX_FMT_INVALID); /* D32_SFLOAT */
+}
+
+static void test_p2_gfx11_tex_and_sampler_refusals(void)
+{
+    nvmtl_gfx11_tex2d_linear_desc good;
+    good.gpu_va = 0x0000000100001000ull;
+    good.size_bytes = 256u * 16u;
+    good.format = NVMTL_GFX11_TEX_FMT_RGBA32_FLOAT;
+    good.width = 16u;
+    good.height = 16u;
+    good.row_pitch_bytes = 256u;
+
+    uint32_t out[8] = { 0xAAAAAAAAu, 0xAAAAAAAAu, 0xAAAAAAAAu, 0xAAAAAAAAu,
+                        0xAAAAAAAAu, 0xAAAAAAAAu, 0xAAAAAAAAu, 0xAAAAAAAAu };
+    CHECK(nvmtl_pm4_write_gfx11_tex2d_linear(NULL, out) == NVMTL_PM4_ERR_ARG);
+    CHECK(nvmtl_pm4_write_gfx11_tex2d_linear(&good, NULL) == NVMTL_PM4_ERR_ARG);
+
+    /* Zero / unaligned VA. */
+    nvmtl_gfx11_tex2d_linear_desc bad = good; bad.gpu_va = 0;
+    CHECK(nvmtl_pm4_write_gfx11_tex2d_linear(&bad, out) == NVMTL_PM4_ERR_ARG);
+    bad = good; bad.gpu_va = 0x0000000100001080ull; /* 128B, not 256B */
+    CHECK(nvmtl_pm4_write_gfx11_tex2d_linear(&bad, out) == NVMTL_PM4_ERR_ARG);
+
+    /* Invalid dimensions. */
+    bad = good; bad.width = 0u;
+    CHECK(nvmtl_pm4_write_gfx11_tex2d_linear(&bad, out) == NVMTL_PM4_ERR_ARG);
+    bad = good; bad.height = 0u;
+    CHECK(nvmtl_pm4_write_gfx11_tex2d_linear(&bad, out) == NVMTL_PM4_ERR_ARG);
+    bad = good; bad.width = 16385u;
+    CHECK(nvmtl_pm4_write_gfx11_tex2d_linear(&bad, out) == NVMTL_PM4_ERR_ARG);
+    bad = good; bad.height = 16385u;
+    CHECK(nvmtl_pm4_write_gfx11_tex2d_linear(&bad, out) == NVMTL_PM4_ERR_ARG);
+
+    /* Non-256B pitch, pitch < width * bpp, pitch_pixels > 16384. */
+    bad = good; bad.row_pitch_bytes = 128u;
+    CHECK(nvmtl_pm4_write_gfx11_tex2d_linear(&bad, out) == NVMTL_PM4_ERR_ARG);
+    bad = good; bad.width = 32u; bad.row_pitch_bytes = 256u; /* 32 * 16 = 512 > 256 */
+    CHECK(nvmtl_pm4_write_gfx11_tex2d_linear(&bad, out) == NVMTL_PM4_ERR_ARG);
+    bad = good; bad.format = NVMTL_GFX11_TEX_FMT_R8_UNORM; bad.row_pitch_bytes = 16384u + 256u;
+    bad.size_bytes = (uint64_t)bad.row_pitch_bytes * bad.height;
+    CHECK(nvmtl_pm4_write_gfx11_tex2d_linear(&bad, out) == NVMTL_PM4_ERR_ARG);
+
+    /* Insufficient backing size. */
+    bad = good; bad.size_bytes = 256u * 16u - 1u;
+    CHECK(nvmtl_pm4_write_gfx11_tex2d_linear(&bad, out) == NVMTL_PM4_ERR_ARG);
+
+    /* Invalid format. */
+    bad = good; bad.format = NVMTL_GFX11_TEX_FMT_INVALID;
+    CHECK(nvmtl_pm4_write_gfx11_tex2d_linear(&bad, out) == NVMTL_PM4_ERR_ARG);
+    bad = good; bad.format = NVMTL_GFX11_TEX_FMT_COUNT;
+    CHECK(nvmtl_pm4_write_gfx11_tex2d_linear(&bad, out) == NVMTL_PM4_ERR_ARG);
+
+    /* Failed calls never touch output. */
+    CHECK_EQ_U32(out[0], 0xAAAAAAAAu);
+    CHECK_EQ_U32(out[7], 0xAAAAAAAAu);
+
+    /* Sampler bitfields & refusals. */
+    nvmtl_gfx11_sampler_desc sg;
+    memset(&sg, 0, sizeof sg);
+    sg.address_u = NVMTL_GFX11_WRAP_CLAMP_TO_EDGE;
+    sg.address_v = NVMTL_GFX11_WRAP_REPEAT;
+    sg.address_w = NVMTL_GFX11_WRAP_CLAMP_TO_BORDER;
+    sg.mag_filter = NVMTL_GFX11_FILTER_NEAREST;
+    sg.min_filter = NVMTL_GFX11_FILTER_NEAREST;
+    sg.mip_filter = NVMTL_GFX11_MIP_NONE;
+    sg.border_color = NVMTL_GFX11_BORDER_OPAQUE_WHITE;
+    sg.unnormalized_coords = 1;
+    sg.compare_enable = 0;
+    sg.max_anisotropy = 1u;
+    sg.min_lod = 0.5f;
+    sg.max_lod = 4.25f;
+
+    uint32_t sd[4] = {0};
+    CHECK(nvmtl_pm4_write_gfx11_sampler(&sg, sd) == NVMTL_PM4_OK);
+    CHECK_EQ_U32(sd[0] & 0x7u, NVMTL_GFX11_WRAP_CLAMP_TO_EDGE);
+    CHECK_EQ_U32((sd[0] >> 3) & 0x7u, NVMTL_GFX11_WRAP_REPEAT);
+    CHECK_EQ_U32((sd[0] >> 6) & 0x7u, NVMTL_GFX11_WRAP_CLAMP_TO_BORDER);
+    CHECK_EQ_U32((sd[0] >> 15) & 1u, 1u);       /* FORCE_UNNORMALIZED */
+    CHECK_EQ_U32((sd[0] >> 27) & 1u, 1u);       /* TRUNC_COORD=1 when min==mag==NEAREST */
+    CHECK_EQ_U32((sd[0] >> 28) & 1u, 0u);       /* DISABLE_CUBE_WRAP=0 */
+    CHECK_EQ_U32(sd[1] & 0xFFFu, 128u);         /* 0.5 * 256 */
+    CHECK_EQ_U32((sd[1] >> 12) & 0xFFFu, 1088u);/* 4.25 * 256 */
+    CHECK_EQ_U32((sd[2] >> 20) & 0x3u, 0u);     /* MAG NEAREST */
+    CHECK_EQ_U32((sd[2] >> 22) & 0x3u, 0u);     /* MIN NEAREST */
+    CHECK_EQ_U32((sd[2] >> 26) & 0x3u, 0u);     /* MIP NONE */
+    CHECK_EQ_U32((sd[2] >> 29) & 1u, 0u);       /* ANISO_OVERRIDE_GFX10=0 */
+    CHECK_EQ_U32((sd[3] >> 30) & 0x3u, NVMTL_GFX11_BORDER_OPAQUE_WHITE);
+
+    /* Linear filtering clears TRUNC_COORD; non-border address modes normalize border_color to 0. */
+    nvmtl_gfx11_sampler_desc sl = sg;
+    sl.address_w = NVMTL_GFX11_WRAP_MIRRORED_REPEAT;
+    sl.mag_filter = NVMTL_GFX11_FILTER_LINEAR;
+    sl.min_filter = NVMTL_GFX11_FILTER_LINEAR;
+    sl.mip_filter = NVMTL_GFX11_MIP_LINEAR;
+    sl.unnormalized_coords = 0;
+    sl.min_lod = -5.0f; /* clamps to 0 */
+    sl.max_lod = 99.0f; /* clamps to 15.0 -> 3840 */
+    CHECK(nvmtl_pm4_write_gfx11_sampler(&sl, sd) == NVMTL_PM4_OK);
+    CHECK_EQ_U32((sd[0] >> 15) & 1u, 0u);
+    CHECK_EQ_U32((sd[0] >> 27) & 1u, 0u);
+    CHECK_EQ_U32(sd[1] & 0xFFFu, 0u);
+    CHECK_EQ_U32((sd[1] >> 12) & 0xFFFu, 15u << 8);
+    CHECK_EQ_U32((sd[2] >> 20) & 0x3u, 1u);
+    CHECK_EQ_U32((sd[2] >> 22) & 0x3u, 1u);
+    CHECK_EQ_U32((sd[2] >> 26) & 0x3u, 2u);
+    CHECK_EQ_U32((sd[3] >> 30) & 0x3u, 0u);
+
+    /* Sampler refusals: custom border color, compare_enable, aniso > 1, inverted LODs, invalid wrap. */
+    uint32_t sentinel[4] = { 0x55555555u, 0x55555555u, 0x55555555u, 0x55555555u };
+    nvmtl_gfx11_sampler_desc sb = sg; sb.border_color = 3u;
+    CHECK(nvmtl_pm4_write_gfx11_sampler(&sb, sentinel) == NVMTL_PM4_ERR_ARG);
+    sb = sg; sb.compare_enable = 1;
+    CHECK(nvmtl_pm4_write_gfx11_sampler(&sb, sentinel) == NVMTL_PM4_ERR_ARG);
+    sb = sg; sb.max_anisotropy = 4u;
+    CHECK(nvmtl_pm4_write_gfx11_sampler(&sb, sentinel) == NVMTL_PM4_ERR_ARG);
+    sb = sg; sb.min_lod = 5.0f; sb.max_lod = 2.0f;
+    CHECK(nvmtl_pm4_write_gfx11_sampler(&sb, sentinel) == NVMTL_PM4_ERR_ARG);
+    sb = sg; sb.address_u = 4u; /* SQ_TEX_CLAMP_HALF_BORDER unsupported */
+    CHECK(nvmtl_pm4_write_gfx11_sampler(&sb, sentinel) == NVMTL_PM4_ERR_ARG);
+    CHECK_EQ_U32(sentinel[0], 0x55555555u);
+}
+
+static void test_p2_radv_set0_mixed_layout(void)
+{
+    /* Case 1: tex_copy_f32 shape: binding 0 (STORAGE_BUFFER, align 16) + binding 32 (SAMPLED_IMAGE, align 32).
+     * Last sorted binding is 32 (align 32) -> first_alignment = 16!
+     *   Pass 0 (align 16): binding 0 at offset 0 (size 16 -> size=16)
+     *   Pass 1 (align 32): binding 32 aligned to 32 -> offset 32 (size 32 -> size=64) */
+    {
+        const nvmtl_set0_layout_binding bs[] = {
+            { 32u, NVMTL_SET0_DESC_SAMPLED_IMAGE },
+            { 0u,  NVMTL_SET0_DESC_STORAGE_BUFFER } /* intentionally unsorted */
+        };
+        nvmtl_set0_mixed_layout lay;
+        CHECK(nvmtl_gfx11_set0_compute_layout(bs, 2u, &lay) == NVMTL_PM4_OK);
+        CHECK_EQ_U32(lay.n_entries, 2u);
+        CHECK_EQ_U32(lay.raw_size, 64u);
+        CHECK_EQ_U32(lay.table_bytes, 64u);
+        const nvmtl_set0_layout_entry *e0 = nvmtl_gfx11_set0_layout_find(&lay, 0u);
+        const nvmtl_set0_layout_entry *e32 = nvmtl_gfx11_set0_layout_find(&lay, 32u);
+        CHECK(e0 != NULL && e32 != NULL);
+        if (e0 && e32) {
+            CHECK_EQ_U32(e0->offset, 0u);
+            CHECK_EQ_U32(e0->size, 16u);
+            CHECK_EQ_U32(e32->offset, 32u);
+            CHECK_EQ_U32(e32->size, 32u);
+        }
+    }
+
+    /* Case 2: binding 0 (STORAGE_BUFFER, 16), binding 32 (SAMPLED_IMAGE, 32), binding 160 (SAMPLER, 16).
+     * Last sorted binding is 160 (align 16) -> first_alignment = 32!
+     *   Pass 0 (align 32): binding 32 at offset 0 (size 32 -> size=32)
+     *   Pass 1 (align 16): binding 0 at offset 32 (size 16 -> size=48), binding 160 at offset 48 (size 16 -> size=64) */
+    {
+        const nvmtl_set0_layout_binding bs[] = {
+            { 0u,   NVMTL_SET0_DESC_STORAGE_BUFFER },
+            { 32u,  NVMTL_SET0_DESC_SAMPLED_IMAGE },
+            { 160u, NVMTL_SET0_DESC_SAMPLER }
+        };
+        nvmtl_set0_mixed_layout lay;
+        CHECK(nvmtl_gfx11_set0_compute_layout(bs, 3u, &lay) == NVMTL_PM4_OK);
+        CHECK_EQ_U32(lay.raw_size, 64u);
+        CHECK_EQ_U32(lay.table_bytes, 64u);
+        CHECK_EQ_U32(nvmtl_gfx11_set0_layout_find(&lay, 32u)->offset, 0u);
+        CHECK_EQ_U32(nvmtl_gfx11_set0_layout_find(&lay, 0u)->offset, 32u);
+        CHECK_EQ_U32(nvmtl_gfx11_set0_layout_find(&lay, 160u)->offset, 48u);
+    }
+
+    /* Case 3: binding 0 (STORAGE_BUFFER, 16), binding 1 (STORAGE_BUFFER, 16), binding 32 (SAMPLED_IMAGE, 32),
+     * binding 160 (SAMPLER, 16), binding 480 (STORAGE_IMAGE, 32).
+     * Last sorted binding is 480 (align 32) -> first_alignment = 16!
+     *   Pass 0 (align 16): binding 0 @ 0, binding 1 @ 16, binding 160 @ 32 (size=48)
+     *   Pass 1 (align 32): align(48,32)=64 -> binding 32 @ 64 (size=96), binding 480 @ 96 (size=128) */
+    {
+        const nvmtl_set0_layout_binding bs[] = {
+            { 480u, NVMTL_SET0_DESC_STORAGE_IMAGE },
+            { 160u, NVMTL_SET0_DESC_SAMPLER },
+            { 32u,  NVMTL_SET0_DESC_SAMPLED_IMAGE },
+            { 1u,   NVMTL_SET0_DESC_STORAGE_BUFFER },
+            { 0u,   NVMTL_SET0_DESC_STORAGE_BUFFER }
+        };
+        nvmtl_set0_mixed_layout lay;
+        CHECK(nvmtl_gfx11_set0_compute_layout(bs, 5u, &lay) == NVMTL_PM4_OK);
+        CHECK_EQ_U32(lay.raw_size, 128u);
+        CHECK_EQ_U32(lay.table_bytes, 128u);
+        CHECK_EQ_U32(nvmtl_gfx11_set0_layout_find(&lay, 0u)->offset, 0u);
+        CHECK_EQ_U32(nvmtl_gfx11_set0_layout_find(&lay, 1u)->offset, 16u);
+        CHECK_EQ_U32(nvmtl_gfx11_set0_layout_find(&lay, 160u)->offset, 32u);
+        CHECK_EQ_U32(nvmtl_gfx11_set0_layout_find(&lay, 32u)->offset, 64u);
+        CHECK_EQ_U32(nvmtl_gfx11_set0_layout_find(&lay, 480u)->offset, 96u);
+    }
+
+    /* Duplicate bindings and zero count refused. */
+    {
+        const nvmtl_set0_layout_binding dup[] = {
+            { 32u, NVMTL_SET0_DESC_SAMPLED_IMAGE },
+            { 32u, NVMTL_SET0_DESC_SAMPLED_IMAGE }
+        };
+        nvmtl_set0_mixed_layout lay;
+        CHECK(nvmtl_gfx11_set0_compute_layout(dup, 2u, &lay) == NVMTL_PM4_ERR_ARG);
+        CHECK(nvmtl_gfx11_set0_compute_layout(dup, 0u, &lay) == NVMTL_PM4_ERR_ARG);
+    }
+}
+
+static void test_p2_spirv_abi_mixed_and_refusals(void)
+{
+    /* Synthetic SPIR-V module: Set 0 binding 0 (StorageBuffer), binding 32 (2D sampled image),
+     * binding 160 (sampler), binding 480 (2D storage image), plus metal2vulkan's 12-word grid push constants. */
+    static const uint32_t mixed_ok_spv[] = {
+        0x07230203u, 0x00010000u, 0u, 40u, 0u,
+        (2u << 16) | 17u, 1u,                                 /* OpCapability Shader */
+        (4u << 16) | 71u, 10u, 34u, 0u,                       /* %10 DescriptorSet 0 */
+        (4u << 16) | 71u, 10u, 33u, 0u,                       /* %10 Binding 0 (buffer) */
+        (4u << 16) | 71u, 11u, 34u, 0u,                       /* %11 DescriptorSet 0 */
+        (4u << 16) | 71u, 11u, 33u, 32u,                      /* %11 Binding 32 (sampled tex 0) */
+        (4u << 16) | 71u, 12u, 34u, 0u,                       /* %12 DescriptorSet 0 */
+        (4u << 16) | 71u, 12u, 33u, 160u,                     /* %12 Binding 160 (sampler 0) */
+        (4u << 16) | 71u, 13u, 34u, 0u,                       /* %13 DescriptorSet 0 */
+        (4u << 16) | 71u, 13u, 33u, 480u,                     /* %13 Binding 480 (storage tex 0) */
+        (4u << 16) | 21u, 1u, 32u, 0u,                        /* %1 = OpTypeInt 32 0 */
+        (3u << 16) | 22u, 2u, 32u,                            /* %2 = OpTypeFloat 32 */
+        (14u << 16) | 30u, 3u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, /* %3 = PC struct (12 u32) */
+        (4u << 16) | 32u, 4u, 9u, 3u,                         /* %4 = ptr PushConstant %3 */
+        (4u << 16) | 59u, 4u, 5u, 9u,                         /* %5 = OpVariable PushConstant */
+        (3u << 16) | 30u, 6u, 1u,                             /* %6 = buf struct */
+        (4u << 16) | 32u, 7u, 12u, 6u,                        /* %7 = ptr StorageBuffer %6 */
+        (4u << 16) | 59u, 7u, 10u, 12u,                       /* %10 = OpVariable StorageBuffer */
+        /* OpTypeImage: id, SampledType=%2, Dim=1(2D), Depth=0, Arrayed=0, MS=0, Sampled=1, Format=0 */
+        (9u << 16) | 25u, 20u, 2u, 1u, 0u, 0u, 0u, 1u, 0u,
+        (4u << 16) | 32u, 21u, 0u, 20u,                       /* %21 = ptr UniformConstant %20 */
+        (4u << 16) | 59u, 21u, 11u, 0u,                       /* %11 = OpVariable UniformConstant (sampled 2D) */
+        (2u << 16) | 26u, 22u,                                /* %22 = OpTypeSampler */
+        (4u << 16) | 32u, 23u, 0u, 22u,                       /* %23 = ptr UniformConstant %22 */
+        (4u << 16) | 59u, 23u, 12u, 0u,                       /* %12 = OpVariable UniformConstant (sampler) */
+        /* Storage 2D image: Sampled=2 */
+        (9u << 16) | 25u, 24u, 2u, 1u, 0u, 0u, 0u, 2u, 0u,
+        (4u << 16) | 32u, 25u, 0u, 24u,                       /* %25 = ptr UniformConstant %24 */
+        (4u << 16) | 59u, 25u, 13u, 0u,                       /* %13 = OpVariable UniformConstant (storage 2D) */
+        (4u << 16) | 43u, 1u, 30u, 3u,                        /* %30 = OpConstant 3 */
+        (5u << 16) | 65u, 4u, 31u, 5u, 30u,                   /* OpAccessChain %5 [%30] (reads pc member 3) */
+    };
+    nvmtl_native_shader_facts f;
+    CHECK(nvmtl_native_facts_from_spirv(mixed_ok_spv, sizeof mixed_ok_spv, &f) == 1);
+    CHECK_EQ_U32(f.set0_storage_buffers, 1u);
+    CHECK_EQ_U32(f.set0_storage_mask, 1u);
+    CHECK_EQ_U32(f.set0_sampled_textures, 1u);
+    CHECK_EQ_U32(f.set0_sampled_mask, 1u);
+    CHECK_EQ_U32(f.set0_storage_textures, 1u);
+    CHECK_EQ_U32(f.set0_storage_tex_mask, 1u);
+    CHECK_EQ_U32(f.set0_samplers, 1u);
+    CHECK_EQ_U32(f.set0_sampler_mask, 1u);
+    CHECK_EQ_U32(f.set0_unsupported_tex, 0u);
+    CHECK_EQ_U32(f.pc_scalar_used, 1u);
+    CHECK(nvmtl_native_abi_classify(&f) == NVMTL_NATIVE_ABI_SET0_MIXED);
+    f.wave32 = 1; f.isa_256_aligned = 1; f.set0_ptr_sgprs = 1u; f.set0_user_sgpr = 0u; f.user_sgpr = 2u;
+    CHECK(nvmtl_native_abi_eligible(&f) == NVMTL_NATIVE_OK);
+
+    /* Refusals: 3D (Dim=2), Cube (Dim=3), Buffer/texel (Dim=5), Arrayed=1, MS=1, Depth=1. */
+    struct { uint32_t dim, depth, arrayed, ms; } bad_imgs[] = {
+        { 0u, 0u, 0u, 0u }, /* 1D */
+        { 2u, 0u, 0u, 0u }, /* 3D */
+        { 3u, 0u, 0u, 0u }, /* Cube */
+        { 5u, 0u, 0u, 0u }, /* Texel Buffer */
+        { 1u, 1u, 0u, 0u }, /* Depth 2D */
+        { 1u, 0u, 1u, 0u }, /* 2D Array */
+        { 1u, 0u, 0u, 1u }, /* 2D MSAA */
+    };
+    for (size_t i = 0; i < sizeof bad_imgs / sizeof bad_imgs[0]; i++) {
+        uint32_t spv[sizeof mixed_ok_spv / 4u];
+        memcpy(spv, mixed_ok_spv, sizeof spv);
+        /* Patch OpTypeImage %20 operands (dim, depth, arrayed, ms). */
+        for (size_t k = 5; k < sizeof spv / 4u; ) {
+            const uint32_t wc = spv[k] >> 16, op = spv[k] & 0xFFFFu;
+            if (op == 25u && spv[k + 1] == 20u) {
+                spv[k + 3] = bad_imgs[i].dim;
+                spv[k + 4] = bad_imgs[i].depth;
+                spv[k + 5] = bad_imgs[i].arrayed;
+                spv[k + 6] = bad_imgs[i].ms;
+                break;
+            }
+            k += wc;
+        }
+        nvmtl_native_shader_facts bf;
+        CHECK(nvmtl_native_facts_from_spirv(spv, sizeof spv, &bf) == 1);
+        CHECK(bf.set0_unsupported_tex >= 1u);
+        CHECK(nvmtl_native_abi_classify(&bf) == NVMTL_NATIVE_ABI_DESCRIPTOR_BUFFERS);
+        bf.wave32 = 1; bf.isa_256_aligned = 1; bf.set0_ptr_sgprs = 1u; bf.user_sgpr = 2u;
+        CHECK(nvmtl_native_abi_eligible(&bf) == NVMTL_NATIVE_FALLBACK_TEXTURE);
+    }
+
+    /* Descriptor array of 2D images (OpTypeArray of OpTypeImage) must be refused fail-closed. */
+    static const uint32_t arr_tex_spv[] = {
+        0x07230203u, 0x00010000u, 0u, 32u, 0u,
+        (2u << 16) | 17u, 1u,
+        (4u << 16) | 71u, 11u, 34u, 0u,
+        (4u << 16) | 71u, 11u, 33u, 32u,
+        (4u << 16) | 21u, 1u, 32u, 0u,
+        (3u << 16) | 22u, 2u, 32u,
+        (4u << 16) | 43u, 1u, 3u, 4u,                         /* length 4 */
+        (9u << 16) | 25u, 20u, 2u, 1u, 0u, 0u, 0u, 1u, 0u,    /* 2D image */
+        (4u << 16) | 28u, 21u, 20u, 3u,                       /* OpTypeArray %20 4 */
+        (4u << 16) | 32u, 22u, 0u, 21u,                       /* ptr UniformConstant %21 */
+        (4u << 16) | 59u, 22u, 11u, 0u,                       /* %11 = OpVariable */
+    };
+    nvmtl_native_shader_facts af;
+    CHECK(nvmtl_native_facts_from_spirv(arr_tex_spv, sizeof arr_tex_spv, &af) == 1);
+    CHECK(af.set0_unsupported_tex >= 1u);
+    CHECK(nvmtl_native_abi_classify(&af) == NVMTL_NATIVE_ABI_DESCRIPTOR_BUFFERS);
+    af.wave32 = 1; af.isa_256_aligned = 1;
+    CHECK(nvmtl_native_abi_eligible(&af) == NVMTL_NATIVE_FALLBACK_TEXTURE);
+}
+
+static void test_p2_async_mixed_tex_sampler_e2e(void)
+{
+    host_mock m;
+    host_mock_init(&m);
+    nvmtl_native_async *rt = NULL;
+    CHECK(s2d_open(&m, &rt, 2000000000ull) == 0);
+    CHECK(rt != NULL);
+    if (!rt) { host_mock_destroy(&m); return; }
+
+    uint64_t isa_va = 0;
+    CHECK(nvmtl_native_async_register_shader(rt, nvmtl_gfx1103_vecadd_set0_u32_isa,
+                                             NVMTL_GFX1103_VECADD_SET0_U32_ISA_DWORDS, &isa_va) == 0);
+    CHECK(isa_va != 0);
+
+    /* Allocate linear 16x16 RGBA32_FLOAT pixel buffer (pitch 256 B, size 4096 B) + output buffer (1024 B). */
+    const uint32_t tex_w = 16u, tex_h = 16u;
+    const uint32_t tex_pitch = nvmtl_gfx11_tex_linear_pitch(tex_w, NVMTL_GFX11_TEX_FMT_RGBA32_FLOAT);
+    CHECK_EQ_U32(tex_pitch, 256u);
+    const size_t tex_bytes = (size_t)tex_pitch * tex_h;
+    float *tex_px = (float *)calloc(1, tex_bytes);
+    float *out_buf = (float *)calloc(256u, sizeof(float));
+    CHECK(tex_px != NULL && out_buf != NULL);
+    if (!tex_px || !out_buf) { free(tex_px); free(out_buf); nvmtl_native_async_close(rt); host_mock_destroy(&m); return; }
+    for (uint32_t i = 0; i < 256u; i++) tex_px[i * 4u] = (float)i + 0.5f;
+
+    nvmtl_native_async_buffer bufs[2];
+    memset(bufs, 0, sizeof bufs);
+    bufs[0].host = out_buf; bufs[0].size = 256u * sizeof(float); bufs[0].vmid_a = S2D_POISON_BASE + 0x1000u;
+    bufs[0].input = 0; bufs[0].output = 1;
+    bufs[1].host = tex_px; bufs[1].size = tex_bytes; bufs[1].vmid_a = S2D_POISON_BASE + 0x2000u;
+    bufs[1].input = 1; bufs[1].output = 0;
+
+    nvmtl_native_async_dispatch ad;
+    memset(&ad, 0, sizeof ad);
+    ad.d.isa = nvmtl_gfx1103_vecadd_set0_u32_isa;
+    ad.d.isa_dwords = NVMTL_GFX1103_VECADD_SET0_U32_ISA_DWORDS;
+    ad.d.isa_gpu_va = isa_va;
+    ad.d.rsrc1 = NVMTL_GFX1103_VECADD_SET0_U32_RSRC1;
+    ad.d.rsrc2 = NVMTL_GFX1103_VECADD_SET0_U32_RSRC2;
+    ad.d.rsrc3 = NVMTL_GFX1103_VECADD_SET0_U32_RSRC3;
+    ad.d.wave_size = 32u;
+    ad.d.tg_size[0] = 16u; ad.d.tg_size[1] = 16u; ad.d.tg_size[2] = 1u;
+    ad.d.grid[0] = 1u; ad.d.grid[1] = 1u; ad.d.grid[2] = 1u;
+    ad.set0_ptr_sgprs = 1u;
+    ad.n_scalars = 1u;
+    ad.scalars[0] = 256u;
+    ad.set0_mixed = 1;
+    ad.n_set0_entries = 3u;
+    /* Binding 0 = output storage buffer (16B), Binding 32 = 2D RGBA32F T# (32B), Binding 160 = S# (16B).
+     * Last sorted binding is 160 (align 16) -> first_alignment = 32 -> T# @ 0, V# @ 32, S# @ 48. */
+    ad.set0_entries[0].binding = 0u;
+    ad.set0_entries[0].kind = NVMTL_SET0_DESC_STORAGE_BUFFER;
+    ad.set0_entries[0].buffer_index = 0u;
+    ad.set0_entries[0].stride_bytes = 4u;
+
+    ad.set0_entries[1].binding = 32u;
+    ad.set0_entries[1].kind = NVMTL_SET0_DESC_SAMPLED_IMAGE;
+    ad.set0_entries[1].buffer_index = 1u;
+    ad.set0_entries[1].tex_format = NVMTL_GFX11_TEX_FMT_RGBA32_FLOAT;
+    ad.set0_entries[1].tex_width = tex_w;
+    ad.set0_entries[1].tex_height = tex_h;
+    ad.set0_entries[1].tex_row_pitch = tex_pitch;
+
+    ad.set0_entries[2].binding = 160u;
+    ad.set0_entries[2].kind = NVMTL_SET0_DESC_SAMPLER;
+    ad.set0_entries[2].buffer_index = NVMTL_NATIVE_ASYNC_UNBOUND;
+    ad.set0_entries[2].sampler.address_u = NVMTL_GFX11_WRAP_CLAMP_TO_EDGE;
+    ad.set0_entries[2].sampler.address_v = NVMTL_GFX11_WRAP_CLAMP_TO_EDGE;
+    ad.set0_entries[2].sampler.address_w = NVMTL_GFX11_WRAP_CLAMP_TO_EDGE;
+    ad.set0_entries[2].sampler.mag_filter = NVMTL_GFX11_FILTER_LINEAR;
+    ad.set0_entries[2].sampler.min_filter = NVMTL_GFX11_FILTER_LINEAR;
+    ad.set0_entries[2].sampler.mip_filter = NVMTL_GFX11_MIP_NONE;
+    ad.set0_entries[2].sampler.border_color = NVMTL_GFX11_BORDER_TRANS_BLACK;
+    ad.set0_entries[2].sampler.max_anisotropy = 1u;
+    ad.set0_entries[2].sampler.min_lod = 0.0f;
+    ad.set0_entries[2].sampler.max_lod = 0.0f;
+
+    nvmtl_native_async_submit_desc desc;
+    memset(&desc, 0, sizeof desc);
+    desc.buffers = bufs;
+    desc.n_buffers = 2u;
+    desc.dispatches = &ad;
+    desc.n_dispatches = 1u;
+
+    uint64_t seq = 0;
+    CHECK(nvmtl_native_async_submit(rt, &desc, &seq) == NVMTL_PM4_OK);
+    CHECK(seq != 0);
+    CHECK(nvmtl_native_async_wait(rt, 2000000000ull) == 0);
+
+    nvmtl_native_async_stats st;
+    nvmtl_native_async_stats_get(rt, &st);
+    CHECK_EQ_U32(st.submits, 1u);
+    CHECK_EQ_U32(st.completed, 1u);
+    CHECK_EQ_U32(st.dispatches_textures, 1u);
+    CHECK_EQ_U32(st.set0_tables_written, 1u);
+
+    /* Inspect the high-window Set-0 table BO in the mock to verify T# @ 0, V# @ 32, S# @ 48! */
+    const uint8_t *tbl_cpu = NULL;
+    for (uint32_t i = 0; i < m.n_bo; i++) {
+        if (m.bo[i].live && m.bo[i].high && (uint32_t)(m.bo[i].gpu_va >> 32) == NVMTL_PM4_DESC_PTR_HIGH) {
+            tbl_cpu = (const uint8_t *)m.bo[i].mem;
+            break;
+        }
+    }
+    CHECK(tbl_cpu != NULL);
+    if (tbl_cpu) {
+        uint32_t t_got[8], v_got[4], s_got[4];
+        memcpy(t_got, tbl_cpu + 0u, sizeof t_got);
+        memcpy(v_got, tbl_cpu + 32u, sizeof v_got);
+        memcpy(s_got, tbl_cpu + 48u, sizeof s_got);
+        /* T# WORD1 format = RGBA32_FLOAT (63), WORD3 type = 2D (9), WORD5 PERF_MOD = 4. */
+        CHECK_EQ_U32((t_got[1] >> 20) & 0x1FFu, NVMTL_GFX11_IMG_FMT_32_32_32_32_FLOAT);
+        CHECK_EQ_U32((t_got[3] >> 28) & 0xFu, NVMTL_GFX11_SQ_RSRC_IMG_2D);
+        CHECK_EQ_U32(t_got[5], 0x00400000u);
+        /* V# WORD3 is hardware-proven uint storage buffer word. */
+        CHECK_EQ_U32(v_got[3], NVMTL_GFX11_WORD3_UINT_BUF);
+        /* S# WORD0 clamp X/Y/Z = CLAMP_TO_EDGE (2), WORD2 MAG/MIN = LINEAR (1). */
+        CHECK_EQ_U32(s_got[0] & 0x7u, NVMTL_GFX11_WRAP_CLAMP_TO_EDGE);
+        CHECK_EQ_U32((s_got[2] >> 20) & 0x3u, NVMTL_GFX11_FILTER_LINEAR);
+        CHECK_EQ_U32((s_got[2] >> 22) & 0x3u, NVMTL_GFX11_FILTER_LINEAR);
+    }
+
+    /* VMID A poison check on a native-backed texture BO: VA colliding with vmid_a must be refused. */
+    uint32_t th = 0;
+    uint64_t tva = 0, tsz = 0;
+    CHECK(host_mock_alloc_window(&m, 4096u, 4096u, 0, 0, &th, &tva, &tsz) == 1);
+    bufs[1].is_native_backed = 1;
+    bufs[1].native_va = tva;
+    bufs[1].native_handle = th;
+    bufs[1].vmid_a = tva; /* poisoned! */
+    CHECK(nvmtl_native_async_submit(rt, &desc, &seq) != NVMTL_PM4_OK);
+    nvmtl_native_async_stats_get(rt, &st);
+    CHECK(st.vmid_refusals >= 1u);
+
+    /* Unaligned texture VA (128B, not 256B) is refused fail-closed. */
+    uint32_t th2 = 0;
+    uint64_t tva2 = 0, tsz2 = 0;
+    CHECK(host_mock_alloc_window(&m, 4096u, 4096u, 0, 0, &th2, &tva2, &tsz2) == 1);
+    bufs[1].native_va = tva2 + 128u;
+    bufs[1].native_handle = th2;
+    bufs[1].vmid_a = S2D_POISON_BASE + 0x5000u;
+    bufs[1].size = 4096u - 128u;
+    CHECK(nvmtl_native_async_submit(rt, &desc, &seq) != NVMTL_PM4_OK);
+
+    /* Stats helper in nvmtl_compute_backend.h tracks dispatches_native_textures cleanly. */
+    NVMTLNativeComputeStats cstats;
+    nvmtl_compute_backend_stats_reset(&cstats);
+    nvmtl_native_compute_stats_note_textures(&cstats, 3u);
+    CHECK_EQ_U32(cstats.dispatches_native_textures, 3u);
+
+    nvmtl_native_async_close(rt);
+    CHECK(host_mock_bo_free_cb(&m, th) == 1);
+    CHECK(host_mock_bo_free_cb(&m, th2) == 1);
+    CHECK_EQ_U32(host_mock_live(&m), 0u);
+    host_mock_destroy(&m);
+    free(tex_px);
+    free(out_buf);
+}
+
 int main(void)
 {
     test_selection_default_is_radv();
@@ -6065,6 +6641,13 @@ int main(void)
     test_runtime_indirect_commit_mock();
     test_async_runtime_indirect_16cb();
     test_async_runtime_indirect_refusals();
+
+    /* Stage 2 P2: GFX11 T#/S# descriptors, RADV 2-pass Set-0 mixed table layout, SPIR-V ABI & async E2E. */
+    test_p2_gfx11_tex_descriptor_encoding();
+    test_p2_gfx11_tex_and_sampler_refusals();
+    test_p2_radv_set0_mixed_layout();
+    test_p2_spirv_abi_mixed_and_refusals();
+    test_p2_async_mixed_tex_sampler_e2e();
 
     if (g_failures) {
         fprintf(stderr, "\n%d of %d checks FAILED\n", g_failures, g_checks);

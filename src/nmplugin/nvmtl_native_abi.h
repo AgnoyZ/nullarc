@@ -82,8 +82,14 @@ typedef struct {
     uint32_t set0_storage_buffers;
     uint32_t set0_storage_mask;      /* bit N = DescriptorSet 0 Binding N is a storage buffer */
     uint32_t set0_uniform_buffers;
-    uint32_t set0_images;            /* sampled images / storage images / texel buffers */
+    uint32_t set0_images;            /* total sampled images + storage images + texel buffers */
     uint32_t set0_samplers;
+    uint32_t set0_sampled_textures;  /* P2: Set-0 bindings 32..63 (Metal [[texture(0..31)]] read) */
+    uint32_t set0_sampled_mask;      /* bit N = Metal texture index N (Set-0 binding 32 + N) */
+    uint32_t set0_storage_textures;  /* P2: Set-0 bindings 480..511 (Metal [[texture(0..31)]] write/rw) */
+    uint32_t set0_storage_tex_mask;  /* bit N = Metal texture index N (Set-0 binding 480 + N) */
+    uint32_t set0_sampler_mask;      /* bit N = Metal sampler index N (Set-0 binding 160 + N) */
+    uint32_t set0_unsupported_tex;   /* non-2D / depth / array / MSAA / texel buffer / descriptor array / high idx */
     uint32_t set2_bindings;          /* the bindless heap */
     int      uses_address_table;     /* Binding 640 */
     uint32_t other_sets;             /* any variable in a set other than 0 and 2 */
@@ -121,6 +127,10 @@ static inline void nvmtl_native_facts_reset(nvmtl_native_shader_facts *f)
 #define NVMTL_ABI_NBUF                  32u
 #define NVMTL_ABI_NTEX                  128u
 #define NVMTL_ABI_NSAMP                 32u
+#define NVMTL_ABI_NATIVE_MAX_TEX        32u   /* P2: supported Metal texture indices 0..31 */
+#define NVMTL_ABI_NATIVE_MAX_SAMP       16u   /* P2: supported Metal sampler indices 0..15 */
+#define NVMTL_ABI_TEX_BINDING_BASE      32u   /* Set-0 binding 32 + N for [[texture(N)]] sampled */
+#define NVMTL_ABI_SAMP_BINDING_BASE     160u  /* Set-0 binding 160 + N for [[sampler(N)]] */
 #define NVMTL_ABI_ADDRESS_BINDING       192u
 #define NVMTL_ABI_ADDRESS_BINDING_NUMBER 640u
 #define NVMTL_ABI_STEX_BASE             193u
@@ -133,6 +143,11 @@ static inline void nvmtl_native_facts_reset(nvmtl_native_shader_facts *f)
 enum {
     NVMTL_SPV_OP_CAPABILITY     = 17,
     NVMTL_SPV_OP_TYPE_INT       = 21,
+    NVMTL_SPV_OP_TYPE_IMAGE     = 25,
+    NVMTL_SPV_OP_TYPE_SAMPLER   = 26,
+    NVMTL_SPV_OP_TYPE_SAMPLED_IMAGE = 27,
+    NVMTL_SPV_OP_TYPE_ARRAY     = 28,
+    NVMTL_SPV_OP_TYPE_RUNTIME_ARRAY = 29,
     NVMTL_SPV_OP_TYPE_POINTER   = 32,
     NVMTL_SPV_OP_TYPE_STRUCT    = 30,
     NVMTL_SPV_OP_VARIABLE       = 59,
@@ -143,6 +158,7 @@ enum {
     NVMTL_SPV_OP_DECORATE       = 71,
     NVMTL_SPV_DEC_BINDING       = 33,
     NVMTL_SPV_DEC_DESCRIPTOR_SET = 34,
+    NVMTL_SPV_DIM_2D            = 1,
     NVMTL_SPV_SC_UNIFORM_CONSTANT = 0,
     NVMTL_SPV_SC_UNIFORM        = 2,
     NVMTL_SPV_SC_PUSH_CONSTANT  = 9,
@@ -311,22 +327,107 @@ static inline int nvmtl_native_facts_from_spirv(const void *spv, size_t bytes, n
         const uint32_t wc = m.w[i] >> 16, op = m.w[i] & 0xffffu;
         if (!wc || i + wc > m.nw) return 0;
         if (op == NVMTL_SPV_OP_VARIABLE && wc >= 4) {
-            const uint32_t id = m.w[i + 2], sc = m.w[i + 3];
+            const uint32_t ptr_type = m.w[i + 1], id = m.w[i + 2], sc = m.w[i + 3];
             if (sc == NVMTL_SPV_SC_UNIFORM_CONSTANT || sc == NVMTL_SPV_SC_UNIFORM ||
                 sc == NVMTL_SPV_SC_STORAGE_BUFFER || sc == NVMTL_SPV_SC_IMAGE) {
                 const nvmtl_abi_decoration *d = nvmtl_abi_decorations(&m, id);
                 if (d && d->has_set && d->has_binding) {
+                    /* Resolve pointee type for array/image/sampler validation (fail-closed). */
+                    uint32_t pointee = 0;
+                    {
+                        const size_t pt = nvmtl_abi_find(&m, NVMTL_SPV_OP_TYPE_POINTER, ptr_type);
+                        if (pt && (m.w[pt] >> 16) >= 4u) pointee = m.w[pt + 3];
+                    }
+                    const int is_array = pointee &&
+                        (nvmtl_abi_find(&m, NVMTL_SPV_OP_TYPE_ARRAY, pointee) != 0 ||
+                         nvmtl_abi_find(&m, NVMTL_SPV_OP_TYPE_RUNTIME_ARRAY, pointee) != 0);
+
                     if (d->set == 0u) {
-                        if (d->binding == NVMTL_ABI_ADDRESS_BINDING_NUMBER) out->uses_address_table = 1;
-                        else if (d->binding < NVMTL_ABI_NBUF) {
-                            out->set0_storage_buffers++;
-                            out->set0_storage_mask |= 1u << d->binding;
+                        if (d->binding == NVMTL_ABI_ADDRESS_BINDING_NUMBER) {
+                            out->uses_address_table = 1;
+                        } else if (d->binding < NVMTL_ABI_NBUF) {
+                            if (sc == NVMTL_SPV_SC_UNIFORM) {
+                                /* metal2vulkan uses StorageBuffer for [[buffer(N)]]; Uniform without BufferBlock
+                                 * or an array of descriptors is refused fail-closed. */
+                                if (is_array) out->set0_unsupported_tex++;
+                                else {
+                                    out->set0_storage_buffers++;
+                                    out->set0_storage_mask |= 1u << d->binding;
+                                }
+                            } else if (sc == NVMTL_SPV_SC_STORAGE_BUFFER) {
+                                if (is_array) out->set0_unsupported_tex++;
+                                else {
+                                    out->set0_storage_buffers++;
+                                    out->set0_storage_mask |= 1u << d->binding;
+                                }
+                            } else {
+                                out->set0_unsupported_tex++;
+                            }
+                        } else if (d->binding < NVMTL_ABI_NBUF + NVMTL_ABI_NTEX) {
+                            /* Sampled texture band: Set-0 binding 32 + idx. Must be plain OpTypeImage(Dim=2D,
+                             * Depth=0, Arrayed=0, MS=0) — reject texel buffers (Dim=Buffer=5), 1D/3D/Cube,
+                             * depth images, arrays, MSAA, combined image-samplers, descriptor arrays, and
+                             * indices >= 32. */
+                            out->set0_images++;
+                            const uint32_t tex_idx = d->binding - NVMTL_ABI_TEX_BINDING_BASE;
+                            const size_t im = (!is_array && pointee)
+                                ? nvmtl_abi_find(&m, NVMTL_SPV_OP_TYPE_IMAGE, pointee) : 0;
+                            if (im && (m.w[im] >> 16) >= 8u && tex_idx < NVMTL_ABI_NATIVE_MAX_TEX) {
+                                /* OpTypeImage: [1]=id [2]=SampledType [3]=Dim [4]=Depth [5]=Arrayed [6]=MS [7]=Sampled */
+                                const uint32_t dim     = m.w[im + 3];
+                                const uint32_t depth   = m.w[im + 4];
+                                const uint32_t arrayed = m.w[im + 5];
+                                const uint32_t ms      = m.w[im + 6];
+                                const uint32_t sampled = m.w[im + 7];
+                                if (dim == NVMTL_SPV_DIM_2D && depth == 0u && arrayed == 0u && ms == 0u &&
+                                    (sampled == 1u || sampled == 0u)) {
+                                    out->set0_sampled_textures++;
+                                    out->set0_sampled_mask |= 1u << tex_idx;
+                                } else {
+                                    out->set0_unsupported_tex++;
+                                }
+                            } else {
+                                out->set0_unsupported_tex++;
+                            }
+                        } else if (d->binding < NVMTL_ABI_ADDRESS_BINDING) {
+                            /* Sampler band: Set-0 binding 160 + idx. Must be scalar OpTypeSampler and idx < 16. */
+                            out->set0_samplers++;
+                            const uint32_t samp_idx = d->binding - NVMTL_ABI_SAMP_BINDING_BASE;
+                            const size_t sm = (!is_array && pointee)
+                                ? nvmtl_abi_find(&m, NVMTL_SPV_OP_TYPE_SAMPLER, pointee) : 0;
+                            if (sm && samp_idx < NVMTL_ABI_NATIVE_MAX_SAMP) {
+                                out->set0_sampler_mask |= 1u << samp_idx;
+                            } else {
+                                out->set0_unsupported_tex++;
+                            }
+                        } else if (d->binding >= NVMTL_ABI_STEX_BINDING_NUMBER &&
+                                   d->binding < NVMTL_ABI_STEX_BINDING_NUMBER + NVMTL_ABI_NSTEX) {
+                            /* Storage image band: Set-0 binding 480 + idx. Must be plain OpTypeImage(Dim=2D,
+                             * Depth=0, Arrayed=0, MS=0, Sampled=2) and idx < 32. */
+                            out->set0_images++;
+                            const uint32_t stex_idx = d->binding - NVMTL_ABI_STEX_BINDING_NUMBER;
+                            const size_t im = (!is_array && pointee)
+                                ? nvmtl_abi_find(&m, NVMTL_SPV_OP_TYPE_IMAGE, pointee) : 0;
+                            if (im && (m.w[im] >> 16) >= 8u && stex_idx < NVMTL_ABI_NATIVE_MAX_TEX) {
+                                const uint32_t dim     = m.w[im + 3];
+                                const uint32_t depth   = m.w[im + 4];
+                                const uint32_t arrayed = m.w[im + 5];
+                                const uint32_t ms      = m.w[im + 6];
+                                const uint32_t sampled = m.w[im + 7];
+                                if (dim == NVMTL_SPV_DIM_2D && depth == 0u && arrayed == 0u && ms == 0u &&
+                                    (sampled == 2u || sampled == 0u)) {
+                                    out->set0_storage_textures++;
+                                    out->set0_storage_tex_mask |= 1u << stex_idx;
+                                } else {
+                                    out->set0_unsupported_tex++;
+                                }
+                            } else {
+                                out->set0_unsupported_tex++;
+                            }
+                        } else {
+                            out->set0_images++;
+                            out->set0_unsupported_tex++;
                         }
-                        else if (d->binding < NVMTL_ABI_NBUF + NVMTL_ABI_NTEX) out->set0_images++;
-                        else if (d->binding < NVMTL_ABI_ADDRESS_BINDING) out->set0_samplers++;
-                        else if (d->binding >= NVMTL_ABI_STEX_BINDING_NUMBER &&
-                                 d->binding < NVMTL_ABI_STEX_BINDING_NUMBER + NVMTL_ABI_NSTEX) out->set0_images++;
-                        else out->set0_images++;
                     } else if (d->set == 2u) {
                         out->set2_bindings++;
                     } else {
@@ -344,11 +445,12 @@ static inline int nvmtl_native_facts_from_spirv(const void *spv, size_t bytes, n
 
 typedef enum {
     NVMTL_NATIVE_ABI_PUSH_CONSTANT_BDA = 0,  /* (A): the Stage 1C push-constant BDA shape */
-    NVMTL_NATIVE_ABI_DESCRIPTOR_BUFFERS = 1, /* (B): metal2vulkan's set-0 storage buffers with an unsupported extra */
+    NVMTL_NATIVE_ABI_DESCRIPTOR_BUFFERS = 1, /* (B): metal2vulkan's set-0 descriptors with an unsupported extra */
     NVMTL_NATIVE_ABI_ADDRESS_TABLE      = 2, /* (B): an array_ref reading binding 640 */
     NVMTL_NATIVE_ABI_BINDLESS_HEAP      = 3, /* (B): reads set 2 */
     NVMTL_NATIVE_ABI_NONE               = 4, /* no usable argument shape at all */
-    NVMTL_NATIVE_ABI_SET0_STORAGE       = 5  /* Stage 2D: pure Set-0 storage buffers + the grid push-constant block */
+    NVMTL_NATIVE_ABI_SET0_STORAGE       = 5, /* Stage 2D: pure Set-0 storage buffers + the grid push-constant block */
+    NVMTL_NATIVE_ABI_SET0_MIXED         = 6  /* P2: Set-0 storage buffers + 2D sampled/storage images + samplers */
 } nvmtl_native_abi_kind;
 
 /* The classifier. Order matters: the address table and the bindless heap are named before the plain descriptor
@@ -357,14 +459,34 @@ typedef enum {
  *
  * Stage 2D: a module that declares ONLY storage buffers in DescriptorSet 0, no images/samplers/uniform buffers,
  * no set 2 and no binding 640, and whose push-constant block is either absent or metal2vulkan's 12-word grid
- * region is SET0_STORAGE -- the shape the native Set-0 descriptor table serves. Everything else stays refused
- * by name. */
+ * region is SET0_STORAGE -- the shape the native Set-0 descriptor table serves.
+ *
+ * P2: a module that declares eligible 2D sampled/storage textures and/or samplers (with or without storage
+ * buffers) in DescriptorSet 0, zero unsupported texture types (no 1D/3D/Cube/Array/MSAA/depth/texel-buffer/
+ * descriptor-array), no uniform buffers, no set 2, no binding 640, and at most metal2vulkan's 12-word grid
+ * push-constant block is SET0_MIXED. Everything else stays refused by name. */
 static inline nvmtl_native_abi_kind nvmtl_native_abi_classify(const nvmtl_native_shader_facts *f)
 {
     if (!f) return NVMTL_NATIVE_ABI_NONE;
     if (f->uses_address_table) return NVMTL_NATIVE_ABI_ADDRESS_TABLE;
     if (f->set2_bindings) return NVMTL_NATIVE_ABI_BINDLESS_HEAP;
-    if (f->set0_images || f->set0_samplers || f->other_sets) return NVMTL_NATIVE_ABI_DESCRIPTOR_BUFFERS;
+    if (f->other_sets || f->set0_unsupported_tex) return NVMTL_NATIVE_ABI_DESCRIPTOR_BUFFERS;
+    if (f->set0_images || f->set0_samplers) {
+        /* P2: eligible only when every declared image/sampler was verified as plain 2D non-array non-MSAA /
+         * scalar sampler (counted in set0_sampled_textures + set0_storage_textures / set0_sampler_mask). A raw
+         * hand-filled struct with only set0_images=1 (and 0 verified textures) stays DESCRIPTOR_BUFFERS so
+         * Stage 2B backward-compatibility checks remain intact. */
+        const uint32_t verified_imgs = f->set0_sampled_textures + f->set0_storage_textures;
+        uint32_t verified_samps = 0u, sm = f->set0_sampler_mask;
+        while (sm) { verified_samps += sm & 1u; sm >>= 1; }
+        if (verified_imgs == f->set0_images && verified_samps == f->set0_samplers &&
+            (verified_imgs > 0u || verified_samps > 0u) &&
+            f->set0_uniform_buffers == 0u && f->pc_bda_members == 0u && f->pc_other_members == 0u &&
+            (!f->has_push_constant || f->pc_scalar_members == 12u)) {
+            return NVMTL_NATIVE_ABI_SET0_MIXED;
+        }
+        return NVMTL_NATIVE_ABI_DESCRIPTOR_BUFFERS;
+    }
     if (f->set0_storage_buffers > 0 && f->set0_uniform_buffers == 0 && f->pc_bda_members == 0 &&
         f->pc_other_members == 0 && (!f->has_push_constant || f->pc_scalar_members == 12u))
         return NVMTL_NATIVE_ABI_SET0_STORAGE;
@@ -382,6 +504,7 @@ static inline const char *nvmtl_native_abi_kind_name(nvmtl_native_abi_kind k)
     case NVMTL_NATIVE_ABI_BINDLESS_HEAP:      return "bindless heap (set 2)";
     case NVMTL_NATIVE_ABI_NONE:               return "no argument shape";
     case NVMTL_NATIVE_ABI_SET0_STORAGE:       return "Set-0 storage buffers (metal2vulkan)";
+    case NVMTL_NATIVE_ABI_SET0_MIXED:         return "Set-0 mixed buffers/textures/samplers (metal2vulkan P2)";
     }
     return "unknown";
 }
@@ -434,17 +557,21 @@ static inline nvmtl_native_fallback nvmtl_native_abi_eligible(const nvmtl_native
     switch (kind) {
     case NVMTL_NATIVE_ABI_PUSH_CONSTANT_BDA:
     case NVMTL_NATIVE_ABI_SET0_STORAGE:
+    case NVMTL_NATIVE_ABI_SET0_MIXED:
         break;
     case NVMTL_NATIVE_ABI_ADDRESS_TABLE:
     case NVMTL_NATIVE_ABI_BINDLESS_HEAP:
     case NVMTL_NATIVE_ABI_DESCRIPTOR_BUFFERS:
+        if (f->set0_unsupported_tex)
+            return NVMTL_NATIVE_FALLBACK_TEXTURE;
         return NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING;
     case NVMTL_NATIVE_ABI_NONE:
         return NVMTL_NATIVE_FALLBACK_DISABLED;
     }
 
-    /* 3. No textures or samplers anywhere (already excluded by the classifier, asserted for the reader). */
-    if (f->set0_images || f->set0_samplers) return NVMTL_NATIVE_FALLBACK_TEXTURE;
+    /* 3. Non-mixed shapes must carry no images or samplers (asserted for the reader). */
+    if (kind != NVMTL_NATIVE_ABI_SET0_MIXED && (f->set0_images || f->set0_samplers))
+        return NVMTL_NATIVE_FALLBACK_TEXTURE;
 
     /* 4. LDS within the hardware limit. */
     if (f->lds_bytes > NVMTL_NATIVE_LDS_MAX) return NVMTL_NATIVE_FALLBACK_LDS_LIMIT;
@@ -452,17 +579,19 @@ static inline nvmtl_native_fallback nvmtl_native_abi_eligible(const nvmtl_native
     /* 6. The ISA must be placed 256-byte aligned (the encoder checks again). */
     if (!f->isa_256_aligned) return NVMTL_NATIVE_FALLBACK_ISA_UNALIGNED;
 
-    if (kind == NVMTL_NATIVE_ABI_SET0_STORAGE) {
+    if (kind == NVMTL_NATIVE_ABI_SET0_STORAGE || kind == NVMTL_NATIVE_ABI_SET0_MIXED) {
         /* 2b. The Set-0 pointer width must be one RADV actually passes (1 = 32-bit high-window, 2 = 64-bit),
          *     the set must sit at user-data word 0, and the used push-constant count must agree with the
          *     compiler's USER_SGPR count: USER_SGPR == set0_ptr_sgprs + pc_scalar_used. */
-        if (f->set0_ptr_sgprs != 1u && f->set0_ptr_sgprs != 2u) return NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING;
-        if (f->set0_user_sgpr != 0u) return NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING;
-        if (f->pc_scalar_used > f->pc_scalar_members) return NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING;
-        if (f->pc_scalar_members && f->pc_scalar_members != 12u) return NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING;
+        const nvmtl_native_fallback bad_why = (kind == NVMTL_NATIVE_ABI_SET0_MIXED)
+            ? NVMTL_NATIVE_FALLBACK_TEXTURE : NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING;
+        if (f->set0_ptr_sgprs != 1u && f->set0_ptr_sgprs != 2u) return bad_why;
+        if (f->set0_user_sgpr != 0u) return bad_why;
+        if (f->pc_scalar_used > f->pc_scalar_members) return bad_why;
+        if (f->pc_scalar_members && f->pc_scalar_members != 12u) return bad_why;
         const uint32_t words = f->set0_ptr_sgprs + f->pc_scalar_used;
-        if (words > 16u) return NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING;
-        if (f->user_sgpr != words) return NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING;
+        if (words > 16u) return bad_why;
+        if (f->user_sgpr != words) return bad_why;
         return NVMTL_NATIVE_OK;
     }
 

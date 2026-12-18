@@ -197,6 +197,7 @@ typedef struct {
     uint64_t dispatches_radv;
     uint64_t fallbacks[NVMTL_NATIVE_FALLBACK_REASON_COUNT];
     uint64_t dispatches_native_indirect;                   /* P1: native PM4 DISPATCH_INDIRECT dispatches */
+    uint64_t dispatches_native_textures;                   /* P2: native PM4 dispatches binding 2D textures/samplers */
 } NVMTLNativeComputeStats;
 
 typedef NVMTLNativeComputeStats nvmtl_compute_backend_stats;
@@ -220,6 +221,12 @@ static inline void nvmtl_compute_backend_stats_note(nvmtl_compute_backend_stats 
 static inline void nvmtl_native_compute_stats_note_indirect(NVMTLNativeComputeStats *s, uint64_t n)
 {
     if (s) s->dispatches_native_indirect += n;
+}
+
+/* P2: count native Set-0 texture/sampler dispatches folded into the counters above. */
+static inline void nvmtl_native_compute_stats_note_textures(NVMTLNativeComputeStats *s, uint64_t n)
+{
+    if (s) s->dispatches_native_textures += n;
 }
 
 #endif /* NVMTL_COMPUTE_BACKEND_H */

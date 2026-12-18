@@ -752,6 +752,74 @@ static void async_slot_release_bindings(nvmtl_native_async *rt, async_slot *s)
     s->n_staged_out = 0;
 }
 
+/* Build the nvmtl_pm4_set0_mixed_table for dispatch `i` from the slot's bindings. Returns 0 on a bad entry. */
+static int async_build_set0_mixed_table(const nvmtl_native_async *rt, const async_slot *s,
+                                        const nvmtl_native_async_dispatch *ad, uint32_t dispatch_index,
+                                        nvmtl_pm4_set0_mixed_table *out)
+{
+    (void)rt;
+    if (!s || !ad || !out) return 0;
+    if (!ad->set0_mixed || ad->n_set0_entries == 0u || ad->n_set0_entries > NVMTL_SET0_MIXED_MAX_ENTRIES)
+        return 0;
+    memset(out, 0, sizeof *out);
+    out->table_va = s->table_gpu_va + (uint64_t)dispatch_index * NVMTL_NATIVE_ASYNC_TABLE_STRIDE;
+    out->ptr_sgprs = ad->set0_ptr_sgprs;
+    out->n_entries = ad->n_set0_entries;
+    out->n_scalars = ad->n_scalars;
+    for (uint32_t k = 0; k < ad->n_scalars && k < NVMTL_PM4_MAX_USER_DATA; k++) out->scalars[k] = ad->scalars[k];
+
+    for (uint32_t k = 0; k < ad->n_set0_entries; k++) {
+        const nvmtl_native_async_set0_entry *src = &ad->set0_entries[k];
+        nvmtl_pm4_set0_mixed_entry *dst = &out->entries[k];
+        dst->binding = src->binding;
+        dst->kind = src->kind;
+        if (src->kind == NVMTL_SET0_DESC_STORAGE_BUFFER) {
+            if (src->buffer_index == NVMTL_NATIVE_ASYNC_UNBOUND) {
+                dst->bound = 0;
+                continue;
+            }
+            if (src->buffer_index >= s->n_bindings) return 0;
+            const async_binding *b = &s->bindings[src->buffer_index];
+            dst->bound = 1;
+            dst->u.buf.gpu_va = b->gpu_va;
+            dst->u.buf.size_bytes = (uint64_t)b->host_size;
+            dst->u.buf.stride_bytes = src->stride_bytes ? src->stride_bytes : 4u;
+        } else if (src->kind == NVMTL_SET0_DESC_SAMPLED_IMAGE || src->kind == NVMTL_SET0_DESC_STORAGE_IMAGE) {
+            if (src->buffer_index == NVMTL_NATIVE_ASYNC_UNBOUND) {
+                dst->bound = 0;
+                continue;
+            }
+            if (src->buffer_index >= s->n_bindings) return 0;
+            const async_binding *b = &s->bindings[src->buffer_index];
+            dst->bound = 1;
+            dst->u.tex.gpu_va = b->gpu_va;
+            dst->u.tex.size_bytes = (uint64_t)b->host_size;
+            dst->u.tex.format = src->tex_format;
+            dst->u.tex.width = src->tex_width;
+            dst->u.tex.height = src->tex_height;
+            dst->u.tex.row_pitch_bytes = src->tex_row_pitch;
+        } else if (src->kind == NVMTL_SET0_DESC_SAMPLER) {
+            dst->bound = 1;
+            dst->u.samp = src->sampler;
+        } else {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int async_dispatch_has_textures(const nvmtl_native_async_dispatch *ad)
+{
+    if (!ad || !ad->set0_mixed) return 0;
+    for (uint32_t k = 0; k < ad->n_set0_entries && k < NVMTL_SET0_MIXED_MAX_ENTRIES; k++) {
+        const nvmtl_set0_desc_kind kind = ad->set0_entries[k].kind;
+        if (kind == NVMTL_SET0_DESC_SAMPLED_IMAGE || kind == NVMTL_SET0_DESC_STORAGE_IMAGE ||
+            kind == NVMTL_SET0_DESC_SAMPLER)
+            return 1;
+    }
+    return 0;
+}
+
 /* Build the nvmtl_pm4_set0_table for dispatch `i` from the slot's bindings. Returns 0 on a bad index. */
 static int async_build_set0_table(const nvmtl_native_async *rt, const async_slot *s,
                                   const nvmtl_native_async_dispatch *ad, uint32_t dispatch_index,
@@ -803,8 +871,8 @@ static nvmtl_pm4_status async_prevalidate(const nvmtl_native_async_submit_desc *
         memset(probe.user_data, 0, sizeof probe.user_data);
         if (ad->air) {
             if (ad->indirect) return NVMTL_PM4_ERR_STATE;
-            if (ad->set0_ptr_sgprs || ad->n_set0_bindings || ad->n_bda_buffers || ad->bda_has_scalar ||
-                ad->n_scalars)
+            if (ad->set0_ptr_sgprs || ad->n_set0_bindings || ad->set0_mixed || ad->n_set0_entries ||
+                ad->n_bda_buffers || ad->bda_has_scalar || ad->n_scalars)
                 return NVMTL_PM4_ERR_STATE;
             if (ad->d.wave_size != 32u) return NVMTL_PM4_ERR_WAVE_SIZE;
             const nvmtl_pm4_status ast =
@@ -843,12 +911,51 @@ static nvmtl_pm4_status async_prevalidate(const nvmtl_native_async_submit_desc *
         }
         if (ad->set0_ptr_sgprs) {
             if (ad->set0_ptr_sgprs != 1u && ad->set0_ptr_sgprs != 2u) return NVMTL_PM4_ERR_STATE;
-            if (ad->n_set0_bindings == 0 || ad->n_set0_bindings > NVMTL_PM4_SET0_MAX_BINDINGS)
-                return NVMTL_PM4_ERR_STATE;
             if (ad->n_scalars > NVMTL_PM4_MAX_USER_DATA - ad->set0_ptr_sgprs) return NVMTL_PM4_ERR_STATE;
-            for (uint32_t k = 0; k < ad->n_set0_bindings; k++) {
-                const uint32_t idx = ad->set0_buffer_index[k];
-                if (idx != NVMTL_NATIVE_ASYNC_UNBOUND && idx >= desc->n_buffers) return NVMTL_PM4_ERR_STATE;
+            if (ad->set0_mixed) {
+                if (ad->n_set0_entries == 0u || ad->n_set0_entries > NVMTL_SET0_MIXED_MAX_ENTRIES)
+                    return NVMTL_PM4_ERR_STATE;
+                nvmtl_set0_layout_binding lb[NVMTL_SET0_MIXED_MAX_ENTRIES];
+                for (uint32_t k = 0; k < ad->n_set0_entries; k++) {
+                    const nvmtl_native_async_set0_entry *e = &ad->set0_entries[k];
+                    lb[k].binding = e->binding;
+                    lb[k].kind = e->kind;
+                    if (e->kind == NVMTL_SET0_DESC_STORAGE_BUFFER) {
+                        if (e->buffer_index != NVMTL_NATIVE_ASYNC_UNBOUND && e->buffer_index >= desc->n_buffers)
+                            return NVMTL_PM4_ERR_STATE;
+                    } else if (e->kind == NVMTL_SET0_DESC_SAMPLED_IMAGE || e->kind == NVMTL_SET0_DESC_STORAGE_IMAGE) {
+                        if (e->buffer_index != NVMTL_NATIVE_ASYNC_UNBOUND) {
+                            if (e->buffer_index >= desc->n_buffers) return NVMTL_PM4_ERR_STATE;
+                            uint32_t probe_t[8];
+                            nvmtl_gfx11_tex2d_linear_desc td;
+                            td.gpu_va = 0x1000ull; /* placeholder 256B-aligned VA for pre-validation */
+                            td.size_bytes = (uint64_t)desc->buffers[e->buffer_index].size;
+                            td.format = e->tex_format;
+                            td.width = e->tex_width;
+                            td.height = e->tex_height;
+                            td.row_pitch_bytes = e->tex_row_pitch;
+                            if (nvmtl_pm4_write_gfx11_tex2d_linear(&td, probe_t) != NVMTL_PM4_OK)
+                                return NVMTL_PM4_ERR_STATE;
+                        }
+                    } else if (e->kind == NVMTL_SET0_DESC_SAMPLER) {
+                        uint32_t probe_s[4];
+                        if (nvmtl_pm4_write_gfx11_sampler(&e->sampler, probe_s) != NVMTL_PM4_OK)
+                            return NVMTL_PM4_ERR_STATE;
+                    } else {
+                        return NVMTL_PM4_ERR_STATE;
+                    }
+                }
+                nvmtl_set0_mixed_layout lay;
+                if (nvmtl_gfx11_set0_compute_layout(lb, ad->n_set0_entries, &lay) != NVMTL_PM4_OK ||
+                    lay.table_bytes > NVMTL_NATIVE_ASYNC_TABLE_STRIDE)
+                    return NVMTL_PM4_ERR_STATE;
+            } else {
+                if (ad->n_set0_bindings == 0 || ad->n_set0_bindings > NVMTL_PM4_SET0_MAX_BINDINGS)
+                    return NVMTL_PM4_ERR_STATE;
+                for (uint32_t k = 0; k < ad->n_set0_bindings; k++) {
+                    const uint32_t idx = ad->set0_buffer_index[k];
+                    if (idx != NVMTL_NATIVE_ASYNC_UNBOUND && idx >= desc->n_buffers) return NVMTL_PM4_ERR_STATE;
+                }
             }
             probe.n_user_data = ad->set0_ptr_sgprs + ad->n_scalars;
             const nvmtl_pm4_status st = nvmtl_pm4_stage1c_validate(&probe);
@@ -1438,15 +1545,36 @@ nvmtl_pm4_status nvmtl_native_async_submit(nvmtl_native_async *rt, const nvmtl_n
                 fail_st = NVMTL_PM4_ERR_STATE;
                 goto rollback;
             }
-            for (uint32_t k = 0; k < ad->n_set0_bindings; k++) {
-                const uint32_t idx = ad->set0_buffer_index[k];
-                if (idx == NVMTL_NATIVE_ASYNC_UNBOUND) continue;
-                if (idx >= s->n_bindings) { fail_st = NVMTL_PM4_ERR_STATE; goto rollback; }
-                const async_binding *sb = &s->bindings[idx];
-                if (!async_arena_owner(rt, sb->gpu_va) || async_poison_hits(rt, sb->gpu_va)) {
-                    rt->stats.vmid_refusals++;
-                    fail_st = NVMTL_PM4_ERR_STATE;
-                    goto rollback;
+            if (ad->set0_mixed) {
+                for (uint32_t k = 0; k < ad->n_set0_entries; k++) {
+                    const nvmtl_native_async_set0_entry *e = &ad->set0_entries[k];
+                    if (e->kind == NVMTL_SET0_DESC_SAMPLER) continue;
+                    const uint32_t idx = e->buffer_index;
+                    if (idx == NVMTL_NATIVE_ASYNC_UNBOUND) continue;
+                    if (idx >= s->n_bindings) { fail_st = NVMTL_PM4_ERR_STATE; goto rollback; }
+                    const async_binding *sb = &s->bindings[idx];
+                    if (!async_arena_owner(rt, sb->gpu_va) || async_poison_hits(rt, sb->gpu_va)) {
+                        rt->stats.vmid_refusals++;
+                        fail_st = NVMTL_PM4_ERR_STATE;
+                        goto rollback;
+                    }
+                    if ((e->kind == NVMTL_SET0_DESC_SAMPLED_IMAGE || e->kind == NVMTL_SET0_DESC_STORAGE_IMAGE) &&
+                        (sb->gpu_va & (NVMTL_GFX11_TEX_VA_ALIGN - 1u)) != 0u) {
+                        fail_st = NVMTL_PM4_ERR_STATE;
+                        goto rollback;
+                    }
+                }
+            } else {
+                for (uint32_t k = 0; k < ad->n_set0_bindings; k++) {
+                    const uint32_t idx = ad->set0_buffer_index[k];
+                    if (idx == NVMTL_NATIVE_ASYNC_UNBOUND) continue;
+                    if (idx >= s->n_bindings) { fail_st = NVMTL_PM4_ERR_STATE; goto rollback; }
+                    const async_binding *sb = &s->bindings[idx];
+                    if (!async_arena_owner(rt, sb->gpu_va) || async_poison_hits(rt, sb->gpu_va)) {
+                        rt->stats.vmid_refusals++;
+                        fail_st = NVMTL_PM4_ERR_STATE;
+                        goto rollback;
+                    }
                 }
             }
         } else {
@@ -1586,24 +1714,56 @@ nvmtl_pm4_status nvmtl_native_async_submit(nvmtl_native_async *rt, const nvmtl_n
                 bd.same_pipeline = ad->same_pipeline;
                 st = nvmtl_pm4_batch_append_dispatch_bda(&batch, &bd, ad->need_barrier);
             } else if (ad->set0_ptr_sgprs) {
-                nvmtl_pm4_set0_table tbl;
-                if (!async_build_set0_table(rt, s, ad, i, &tbl)) {
-                    nvmtl_pm4_batch_abort(&batch);
-                    fail_st = NVMTL_PM4_ERR_STATE;
-                    goto rollback;
-                }
                 uint8_t *dst = (uint8_t *)s->table_cpu + (size_t)i * NVMTL_NATIVE_ASYNC_TABLE_STRIDE;
-                if (nvmtl_pm4_write_set0_table(&tbl, dst, NVMTL_NATIVE_ASYNC_TABLE_STRIDE) != NVMTL_PM4_OK) {
-                    nvmtl_pm4_batch_abort(&batch);
-                    fail_st = NVMTL_PM4_ERR_STATE;
-                    goto rollback;
+                if (ad->set0_mixed) {
+                    nvmtl_pm4_set0_mixed_table mtbl;
+                    if (!async_build_set0_mixed_table(rt, s, ad, i, &mtbl)) {
+                        nvmtl_pm4_batch_abort(&batch);
+                        fail_st = NVMTL_PM4_ERR_STATE;
+                        goto rollback;
+                    }
+                    if (nvmtl_pm4_write_set0_mixed_table(&mtbl, dst, NVMTL_NATIVE_ASYNC_TABLE_STRIDE, NULL) !=
+                        NVMTL_PM4_OK) {
+                        nvmtl_pm4_batch_abort(&batch);
+                        fail_st = NVMTL_PM4_ERR_STATE;
+                        goto rollback;
+                    }
+                    rt->stats.set0_tables_written++;
+                    nvmtl_pm4_stage1c_dispatch p = base;
+                    memset(p.user_data, 0, sizeof p.user_data);
+                    const uint32_t nu = nvmtl_pm4_build_set0_user_data_words(
+                        mtbl.table_va, mtbl.ptr_sgprs, 0u, mtbl.scalars, mtbl.n_scalars, p.user_data);
+                    if (!nu) {
+                        nvmtl_pm4_batch_abort(&batch);
+                        fail_st = NVMTL_PM4_ERR_STATE;
+                        goto rollback;
+                    }
+                    p.n_user_data = nu;
+                    nvmtl_pm4_bda_dispatch bd;
+                    memset(&bd, 0, sizeof bd);
+                    bd.d = p;
+                    bd.need_barrier = ad->need_barrier;
+                    bd.same_pipeline = ad->same_pipeline;
+                    st = nvmtl_pm4_batch_append_dispatch_bda(&batch, &bd, ad->need_barrier);
+                } else {
+                    nvmtl_pm4_set0_table tbl;
+                    if (!async_build_set0_table(rt, s, ad, i, &tbl)) {
+                        nvmtl_pm4_batch_abort(&batch);
+                        fail_st = NVMTL_PM4_ERR_STATE;
+                        goto rollback;
+                    }
+                    if (nvmtl_pm4_write_set0_table(&tbl, dst, NVMTL_NATIVE_ASYNC_TABLE_STRIDE) != NVMTL_PM4_OK) {
+                        nvmtl_pm4_batch_abort(&batch);
+                        fail_st = NVMTL_PM4_ERR_STATE;
+                        goto rollback;
+                    }
+                    rt->stats.set0_tables_written++;
+                    nvmtl_pm4_set0_dispatch sd;
+                    memset(&sd, 0, sizeof sd);
+                    sd.d = base;
+                    sd.table = tbl;
+                    st = nvmtl_pm4_batch_append_dispatch_set0(&batch, &sd, ad->need_barrier, ad->same_pipeline);
                 }
-                rt->stats.set0_tables_written++;
-                nvmtl_pm4_set0_dispatch sd;
-                memset(&sd, 0, sizeof sd);
-                sd.d = base;
-                sd.table = tbl;
-                st = nvmtl_pm4_batch_append_dispatch_set0(&batch, &sd, ad->need_barrier, ad->same_pipeline);
             } else {
                 nvmtl_pm4_stage1c_dispatch p = base;
                 memset(p.user_data, 0, sizeof p.user_data);
@@ -1656,8 +1816,10 @@ nvmtl_pm4_status nvmtl_native_async_submit(nvmtl_native_async *rt, const nvmtl_n
     rt->stats.submits++;
     rt->stats.dispatches += desc->n_dispatches;
     rt->stats.air_dispatches += air_dispatches;
-    for (uint32_t i = 0; i < desc->n_dispatches; i++)
+    for (uint32_t i = 0; i < desc->n_dispatches; i++) {
         if (desc->dispatches[i].indirect) rt->stats.dispatches_indirect++;
+        if (async_dispatch_has_textures(&desc->dispatches[i])) rt->stats.dispatches_textures++;
+    }
     rt->stats.ib_dwords_total += s->ib_dwords;
 
     const int can_submit = (rt->n_submitted == rt->count) &&
