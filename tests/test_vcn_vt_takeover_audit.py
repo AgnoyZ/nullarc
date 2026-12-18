@@ -189,19 +189,66 @@ class TestSourceTreeAndReportPipeline(unittest.TestCase):
         self.assertNotIn("bob", s)
         self.assertIn("/Users/<redacted>/Documents/test.mp4", s)
 
-    def test_audit_real_repo_source_tree_detects_known_gaps(self) -> None:
+    def test_audit_real_repo_source_tree_reflects_landed_fixes(self) -> None:
         sa = audit.audit_source_tree(REPO_ROOT)
         self.assertTrue(sa["repo_root_present"])
         checks = sa["checks"]
         self.assertEqual(checks["vcn_transport_open_order"], ["NMXAccel", "PhxBringup"])
         self.assertTrue(checks["phxaccel_has_ioaccel_nmx_native_proxy"])
         self.assertTrue(checks["nvmtl_device_has_vt_xpc_ctor_for_nvidia"])
-        self.assertFalse(checks["nvmtl_device_has_vt_xpc_ctor_for_amd"])
-        self.assertTrue(checks["nvmtl_vk_mark_opens_phxbringup_directly"])
+        self.assertTrue(checks["nvmtl_device_has_vt_xpc_ctor_for_amd"])
+        self.assertFalse(checks["nvmtl_vk_mark_opens_phxbringup_directly"])
+        self.assertTrue(checks["nvmtl_pm4_phxn_opens_nmxaccel_first"])
+        self.assertEqual(
+            checks["phxvcnvt_registered_fourccs"],
+            ["avc1", "avc3", "hvc1", "hev1", "vp09", "av01"],
+        )
+        self.assertEqual(checks["phxvcnvt_missing_inband_fourcc_registrations"], [])
         finding_ids = {f["id"] for f in sa["findings"]}
-        self.assertIn("VCN-TAKEOVER-01", finding_ids)
-        self.assertIn("VCN-TAKEOVER-02B", finding_ids)
-        self.assertIn("VCN-TAKEOVER-04", finding_ids)
+        self.assertNotIn("VCN-TAKEOVER-01", finding_ids)
+        self.assertNotIn("VCN-TAKEOVER-02B", finding_ids)
+        self.assertNotIn("VCN-TAKEOVER-02C", finding_ids)
+        self.assertNotIn("VCN-TAKEOVER-04", finding_ids)
+
+    def test_audit_synthetic_unpatched_repo_flags_all_takeover_gaps(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "src/nmplugin").mkdir(parents=True)
+            (root / "src/vcn").mkdir(parents=True)
+            (root / "src/nmplugin/NVMTLDevice.m").write_text(
+                '__attribute__((constructor)) static void nvmtl_nvdec_in_decode_service(void) {\n'
+                '  if (v == 0x10de) {}\n'
+                '  nvlog("no NVIDIA GPU");\n'
+                '}\n',
+                encoding="utf-8",
+            )
+            (root / "src/nmplugin/phxvcnvt.m").write_text(
+                'reg(0x61766331u, a, f); reg(0x68766331u, b, f);\n',
+                encoding="utf-8",
+            )
+            (root / "src/vcn/phx_vcn_userclient_transport.cpp").write_text(
+                'static const char *const kCandidates[] = {"PhxBringup", "NMXAccel"};\n',
+                encoding="utf-8",
+            )
+            (root / "src/nmplugin/nvmtl_vk.c").write_text(
+                'static void nvmtl_phx_mark_open(void) {\n'
+                '  IOServiceMatching("PhxBringup");\n'
+                '}\n',
+                encoding="utf-8",
+            )
+            (root / "src/nmplugin/nvmtl_pm4_phxn_c.c").write_text(
+                'int nvmtl_phxn_c_open(nvmtl_phxn_c **out, char *err, size_t err_len) {\n'
+                '  IOServiceMatching("PhxBringup");\n'
+                '}\n',
+                encoding="utf-8",
+            )
+            sa = audit.audit_source_tree(root)
+            finding_ids = {f["id"] for f in sa["findings"]}
+            self.assertIn("VCN-TAKEOVER-01", finding_ids)
+            self.assertIn("VCN-TAKEOVER-02A", finding_ids)
+            self.assertIn("VCN-TAKEOVER-02B", finding_ids)
+            self.assertIn("VCN-TAKEOVER-02C", finding_ids)
+            self.assertIn("VCN-TAKEOVER-04", finding_ids)
 
     def test_collect_audit_report_offline_synthetic_fs(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -246,7 +293,7 @@ class TestSourceTreeAndReportPipeline(unittest.TestCase):
 
             text = audit.format_text_report(report)
             self.assertIn("NullArc VCN 4.0.2 VideoToolbox", text)
-            self.assertIn("VCN-TAKEOVER-01", text)
+            self.assertIn("nvmtl_device_has_vt_xpc_ctor_for_amd: True", text)
 
     def test_cli_offline_json_executes_cleanly(self) -> None:
         cp = subprocess.run(

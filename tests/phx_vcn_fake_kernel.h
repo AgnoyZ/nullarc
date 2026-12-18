@@ -28,6 +28,7 @@ namespace phx_vcn_fake {
 
 constexpr int kOk = 0;
 constexpr int kDenied = static_cast<int>(0xe00002e2u);         // kIOReturnNotPermitted
+constexpr int kNotFound = static_cast<int>(0xe00002f0u);       // kIOReturnNotFound
 constexpr int kUnsupported = static_cast<int>(0xe00002c7u);    // kIOReturnUnsupported
 constexpr int kNoResources = static_cast<int>(0xe00002beu);    // kIOReturnNoResources
 
@@ -141,6 +142,7 @@ struct FakeKernel {
     uint32_t completedFence = 0;
     uint32_t liveContexts = 0;
     std::string openedService;
+    std::vector<std::string> attemptedServices;
     std::vector<uint32_t> selectors;
     std::vector<uint32_t> freedHandles;
     std::map<uint32_t, KernelBuffer> buffers;
@@ -180,11 +182,12 @@ public:
     explicit FakeOps(FakeKernel &k) : kernel_(k) {}
 
     int openService(const char *serviceName, uint32_t type) override {
+        kernel_.attemptedServices.push_back(serviceName ? serviceName : "");
         if (type != 0x4E34384Eu)
             return kDenied;
-        if (kernel_.deny.count(serviceName))
-            return kDenied;
         if (!kernel_.available.count(serviceName))
+            return kNotFound;
+        if (kernel_.deny.count(serviceName))
             return kDenied;
         kernel_.openedService = serviceName;
         return kOk;

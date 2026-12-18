@@ -2375,16 +2375,25 @@ int nvmtl_vk_surface_dirty(uint32_t surfaceID, uint32_t plane) { return nvmtl_vk
 /* the same mark, given up instead of waiting when the accelerator lock is taken (NVRM_SS_PLANE_TRYLOCK; only an NVAccel
    that publishes NVAccelSurfaceWait is asked): 0 marked, 1 the lock was taken, -1 refused */
 int nvmtl_vk_surface_dirty_try(uint32_t surfaceID, uint32_t plane) { return nvmtl_vk_surface_mark_newest(surfaceID, plane, 0x40000000u); }
-// Without NVK the mark goes through PhxBringup (PHXN_SEL_SURF_GPU_MARK, build 34), which hands it to PhxAccel's
-// accelerator; an older kext refuses the selector and WindowServer keeps waiting for its composites itself.
+// Without NVK the mark goes through NMXAccel ('N48N', sandbox-safe IOAccelerator proxy) first,
+// falling back to PhxBringup only if NMXAccel is absent; an older kext refuses the selector and
+// WindowServer keeps waiting for its composites itself.
 static io_connect_t g_phx_mark_conn;
 static pthread_once_t g_phx_mark_once = PTHREAD_ONCE_INIT;
 static void nvmtl_phx_mark_open(void)
 {
-    io_service_t s = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PhxBringup"));
-    if (!s) return;
-    if (IOServiceOpen(s, mach_task_self(), 0x4E34384Eu, &g_phx_mark_conn) != KERN_SUCCESS) g_phx_mark_conn = 0;
-    IOObjectRelease(s);
+    static const char *const kServices[] = { "NMXAccel", "PhxBringup" };
+    for (size_t i = 0; i < sizeof(kServices) / sizeof(kServices[0]); i++) {
+        io_service_t s = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(kServices[i]));
+        if (!s) continue;
+        kern_return_t kr = IOServiceOpen(s, mach_task_self(), 0x4E34384Eu, &g_phx_mark_conn);
+        IOObjectRelease(s);
+        if (kr == KERN_SUCCESS && g_phx_mark_conn) return;
+        g_phx_mark_conn = 0;
+        // If NMXAccel exists but rejected the open with kIOReturnNotPermitted, do not fall through
+        // to a doomed direct PhxBringup open that spams sandbox denials.
+        if (i == 0 && kr == kIOReturnNotPermitted) return;
+    }
 }
 // WindowServer completion mark (NVAccel nvSurfGpuEscape), on NVK's surface escape or PhxBringup's: 0 = the kernel took it
 uint32_t nvmtl_vk_surface_gpu_mark(uint32_t surfaceID, int pending)
