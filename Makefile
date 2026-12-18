@@ -2230,3 +2230,10 @@ test-vcn-browser-audit:
 	python3 -B tools/vcn_vt_takeover_audit.py --offline --json >/dev/null
 	@echo "test-vcn-browser-audit: OK (offline sandbox/VT/source audit unit tests, zero GPU submits)"
 # ---- End VCN Browser & System Media Takeover Audit ----
+
+# ---- Sleep/Wake & External Display Topology Audit (Item 129, read-only & offline tests) ----
+.PHONY: test-sleep-display-audit
+test-sleep-display-audit:
+	python3 -B -m unittest -v tests/test_audit_sleep_display_topo.py
+	@echo "test-sleep-display-audit: OK (offline synthetic fixtures + PII scrubber, zero live mutations)"
+# ---- End Sleep/Wake & External Display Topology Audit ----
