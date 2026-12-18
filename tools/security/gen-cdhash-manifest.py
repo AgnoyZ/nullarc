@@ -59,6 +59,10 @@ DEFAULT_BUNDLES = [
 DEFAULT_DYLIB_DIRS = [
     "/Library/GPUBundles/nvmtl",
 ]
+OPTIONAL_VIDEO_PLUGIN_BUNDLE = "/Library/Video/Plug-Ins/PhxVcnVideoDecoder.bundle"
+OPTIONAL_VIDEO_PLUGIN_BINARY = (
+    OPTIONAL_VIDEO_PLUGIN_BUNDLE + "/Contents/MacOS/PhxVcnVideoDecoder"
+)
 
 # The resolved live GPU tree on this machine (/Library/GPUBundles/NVMTLDriver.bundle is a symlink into it).
 # NMTrust matches on the vnode path csfg_get_path() reports, which is this resolved prefix.
@@ -511,6 +515,12 @@ def main(argv=None):
     ap.add_argument("--emit-trust-list-kext", metavar="DIR",
                     help="write DIR/Contents/Info.plist (pass the NMTrustList.kext directory) from the live GPU "
                          "tree + --extra-binary")
+    ap.add_argument("--include-video-plugin", action="store_true",
+                    help="opt-in: also include PhxVcnVideoDecoder.bundle binary (default: "
+                         "/Library/Video/Plug-Ins/PhxVcnVideoDecoder.bundle/Contents/MacOS/PhxVcnVideoDecoder, "
+                         "remapped by --root or overridden by --video-plugin-bundle); default behavior is unchanged")
+    ap.add_argument("--video-plugin-bundle", metavar="DIR",
+                    help="explicit path to a staged PhxVcnVideoDecoder.bundle (implies --include-video-plugin)")
     ap.add_argument("--gpu-root", metavar="DIR",
                     help="explicit PhxGPU tree (default: GPU_ROOT, remapped by --root)")
     ap.add_argument("--quiet", action="store_true", help="only print the JSON")
@@ -521,13 +531,29 @@ def main(argv=None):
     if gpu_root is None and root:
         gpu_root = os.path.join(root.rstrip("/"), GPU_ROOT.lstrip("/"))
 
+    extra_manifest = list(args.extra)
+    extra_trust = list(args.extra_binary)
+    if args.include_video_plugin or args.video_plugin_bundle:
+        if args.video_plugin_bundle:
+            plugin_bin = os.path.join(
+                args.video_plugin_bundle, "Contents", "MacOS", "PhxVcnVideoDecoder")
+        elif root:
+            plugin_bin = os.path.join(
+                root.rstrip("/"), OPTIONAL_VIDEO_PLUGIN_BINARY.lstrip("/"))
+        else:
+            plugin_bin = OPTIONAL_VIDEO_PLUGIN_BINARY
+        if plugin_bin not in extra_manifest:
+            extra_manifest.append(plugin_bin)
+        if plugin_bin not in extra_trust:
+            extra_trust.append(plugin_bin)
+
     if args.emit_trust_list_kext:
-        return emit_trust_list_kext(args.extra_binary, args.emit_trust_list_kext, gpu_root=gpu_root)
+        return emit_trust_list_kext(extra_trust, args.emit_trust_list_kext, gpu_root=gpu_root)
 
     if args.verify:
         return verify(args.verify)
 
-    manifest = build_manifest(args.extra, root=root)
+    manifest = build_manifest(extra_manifest, root=root)
     if args.json:
         with open(args.json, "w", encoding="utf-8") as fh:
             json.dump(manifest, fh, indent=2, sort_keys=True)
