@@ -40,6 +40,7 @@
 #include "../core/vcn/vcn_device.h"
 #include "../core/vcn/vcn_arena.h"
 #include "../core/vcn/vcn_coherent_pt.h"
+#include "../core/vcn/vcn_vm.h"
 #include "PhxV2Tables.h"
 
 class IOAccelPhxNativeClient;
@@ -192,6 +193,10 @@ public:
     // write takes effect on the next selector) and is false while the service is stopping. Ring/fence/stack live
     // in kernel-private VMID 0, owned by this service; the client only ever submits its own GPUVM IB.
     bool vcnEnabled();
+    // debug.phx_vcn_gpuvm: the dynamic VCN GPUVM BO gate (default 0). Latches the Device gate from the sysctl on
+    // every call; false while debug.phx_vcn_vt is off or the service is stopping. Selectors 130/131 and
+    // PHXN_VCN_F_GPUVM_BO fail closed (Unsupported) while this is off.
+    bool vcnGpuVmEnabled();
     phx::vcn::Device &vcn() { return vcn_; }
     // Root-only firmware staging (selector 125): op 1 stages a <=4 KiB chunk of the payload at fw_buf+offset, op 2
     // issues LOAD_IP_FW type 13 and latches the PSP's answer, op 3 reports the latch. No phxdebug needed.
@@ -236,6 +241,7 @@ public:
     // Registers the 65-row table once, on the first client (the live kext's lazy point).
     void registerSysctlsOnce();
     void registerVcnSysctls();
+    void registerVcnGpuVmSysctls();
     void registerGfxoffSysctls();
     void registerPmGfxMinSysctl();
     void registerPmPowerLimitSysctls();
@@ -327,6 +333,17 @@ private:
         // page to its frame-buffer PA), built once off the Device lock by initCoherentIdentity() and shared by every
         // coherent context.
         uint64_t    coherentPtRoot() const override { return coherentPt_.rootPhys(); }
+        // Stage 1 dynamic per-BO VCN GPUVM mode (PHXN_VCN_F_GPUVM_BO). The shared mutable 4-level table is the
+        // same CoherentPageTable root; these methods own the backing pool (high-UMA primary, SYS_PAGES fallback),
+        // the VA allocator, PTE map/unmap and the MMHUB ENG0 invalidation. No Device lock is held by the caller
+        // for Map/UnmapPt/FreeBacking/Copy; Invalidate is called with the Device lock held and never sleeps.
+        phx::Status gpuVmMap(uint32_t id, uint64_t bytes, uint64_t align, uint32_t flags, uint64_t *vaOut,
+                             uint64_t *bytesOut) override;
+        phx::Status gpuVmUnmapPt(uint32_t id) override;
+        phx::Status gpuVmFreeBacking(uint32_t id, bool quarantine) override;
+        phx::Status gpuVmCopy(uint32_t id, uint64_t offset, void *buf, uint32_t bytes, bool toVm) override;
+        phx::Status gpuVmInvalidate(uint32_t vmidMask) override;
+        uint64_t    vcnVmRoot() const override { return coherentPt_.rootPhys(); }
         // 64 after a successful DPG boot ringtest; the Device starts the client ring exactly where the engine is.
         uint64_t    initialWptr() const override { return bootWptr_; }
 
@@ -350,6 +367,32 @@ private:
         // `poolOff` is a byte offset into the single contiguous pool -- never a per-chunk index.
         struct Arena { bool used = false; uint32_t id = 0; uint64_t poolOff = 0; uint64_t bytes = 0; };
         static constexpr uint32_t kMaxArenas = 4;
+        // Dynamic per-BO VCN GPUVM records (Stage 1). Ids are the Device BO tokens; backing is a high-UMA
+        // carve-out range (primary) or a PHX_OS_MEM_SYS_PAGES allocation (fallback). A quarantined BO keeps its
+        // PTE and backing and is never freed while the GPU may still reference it.
+        struct VcnBo {
+            bool used = false;
+            bool quarantined = false;
+            bool highUma = false;
+            uint32_t id = 0;
+            uint64_t va = 0;
+            uint64_t bytes = 0;
+            phx::uma::HighUmaAllocator::Allocation uma{};
+            phx_os_mem *mem = nullptr;
+        };
+        static constexpr uint32_t kMaxGpuBos = PHXN_VCN_MAX_TOTAL_BO;
+        static constexpr uint64_t kVcnGpuVmUmaOwnerId = 0x56434E47ull;   // 'VCNG': dynamic VCN GPUVM BO owner
+        VcnBo gpuBos_[kMaxGpuBos] = {};
+        phx::vcn::VcnVaAllocator vaAlloc_;
+        phx_os_mutex *gpuVmGateLock_ = nullptr;   // used only to set/clear vmBusy_ (never held over blocking ops)
+        volatile int32_t gpuVmBusy_ = 0;
+        VcnBo *findGpuBo(uint32_t id);
+        const VcnBo *findGpuBo(uint32_t id) const;
+        uint64_t gpuVmPoolBytes() const;
+        bool     vcnVmGateBegin();
+        void     vcnVmGateEnd();
+        // Shared copy path for high-UMA dynamic BOs (same WB/WC alias + cache maintenance as arenaCopySys).
+        phx::Status physCopyRange(uint64_t physBase, uint64_t offset, void *buf, uint32_t bytes, bool toBuffer);
         // The high-UMA pool owner id this device registers for its one arena slice ('VCNA'). It is dedicated: no
         // client BO can own it, so destroyCoherentPt() releases exactly this allocation and nothing else.
         static constexpr uint64_t kVcnUmaOwnerId = 0x56434E41ull;
@@ -407,9 +450,9 @@ private:
         // 1 = dpgStop only (skip SMU PowerDownVcn); 2 = keep-powered (skip dpgStop and SMU PowerDownVcn).
         volatile int32_t  powerDownMode_ = 0;
         phx_os_mutex *arenaLock_ = nullptr;
-        // The MC-VA -> frame-buffer-PA page table the kernel programs into a coherent context's MMHUB VMID. Freed in
-        // teardown().
-        phx::vcn::CoherentPageTable coherentPt_;
+        // The MC-VA -> frame-buffer-PA / dynamic-BO-VA -> backing-PA page table the kernel programs into a VCN
+        // MMHUB VMID. Freed in teardown(); also owns the dynamic BO mappings and the VA allocator.
+        phx::vcn::VcnVmTable coherentPt_;
         bool     up_ = false;
         bool     dpgMode_ = false;
         uint32_t powerUps_ = 0, powerDowns_ = 0;
@@ -587,9 +630,11 @@ private:
     // debug.phx_vcn_vt (its own row, outside the pinned 66) and the read-only VCN observables. The sysctl points at
     // vcnGate_ directly; the Device gate is latched from it on every VCN selector, so a runtime write is honoured.
     int32_t  vcnGate_ = 0;
+    volatile int32_t vcnGpuVmGate_ = 0;   // debug.phx_vcn_gpuvm: dynamic VCN GPUVM gate, DEFAULT 0
     volatile int64_t vcnDecodesSys_ = 0, vcnEncodesSys_ = 0, vcnErrorsSys_ = 0;
     volatile int64_t vcnBulkOpsSys_ = 0, vcnArenaOpsSys_ = 0;   // selector 127 / 126 successful copies
-    volatile int32_t vcnCtxSys_ = 0, vcnPowerRefSys_ = 0, vcnResetsSys_ = 0;
+    volatile int64_t vcnGpuVmBosSys_ = 0, vcnGpuVmBytesSys_ = 0;
+    volatile int32_t vcnCtxSys_ = 0, vcnPowerRefSys_ = 0, vcnResetsSys_ = 0, vcnGpuVmFaultsSys_ = 0;
 
     void         *watchdogTimer_ = nullptr;
     void         *pmTimer_ = nullptr;

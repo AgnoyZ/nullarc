@@ -128,7 +128,7 @@ state and undoes `--park`; `ota-status` is read-only.
 `LEGACY_DAEMONS`: it is warned about in `audit`, never freshly installed from
 a stage, and removed by `uninstall`/migration. The runtime kill switches are
 `phxpm-off`, `phxzc-off`, `phxzc-async-off`, `phxvcn-off`, `phxvcn-arena-bar0`,
-`phxhwcursor-off`, `phxsdma-off`, `phxgfxoff-off`, `phx-off`, and `phxboot-off`.
+`phxvcn-gpuvm-off`, `phxhwcursor-off`, `phxsdma-off`, `phxgfxoff-off`, `phx-off`, and `phxboot-off`.
 
 The upgrade guards and OTA hook are a separate one-shot set in `tools/launchd/`:
 `local.nullarc.bootguard.plist` + `phx-bootguard.sh`,

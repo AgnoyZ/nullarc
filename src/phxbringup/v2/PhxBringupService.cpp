@@ -9,6 +9,7 @@
 #include "PhxV2Backend.h"
 #include "PhxNativeClient.h"
 #include "../amd/phx_vcn40.h"
+#include "../core/phx_atomic.h"
 #include "../core/vcn/vcn_ring.h"
 #include "../core/vcn/vcn_arena.h"
 
@@ -384,7 +385,8 @@ bool PhxBringup::start(IOService *provider) {
     // DPG gating, i.e. release the VCN before the SMU goes away
     vcnHw_.d = this;
     vcnHw_.arenaLock_ = phx_os_mutex_alloc(os_, "v2-vcn-arena", PHX_OS_RANK_NONE);
-    if (!vcnHw_.arenaLock_ || vcn_.init(os_, &vcnHw_) != phx::Status::Ok) {
+    vcnHw_.gpuVmGateLock_ = phx_os_mutex_alloc(os_, "v2-vcn-gpuvm", PHX_OS_RANK_NONE);
+    if (!vcnHw_.arenaLock_ || !vcnHw_.gpuVmGateLock_ || vcn_.init(os_, &vcnHw_) != phx::Status::Ok) {
         IOLog("PhxBringup: v2 VCN device init failed\n");
         teardown();
         return false;
@@ -394,6 +396,9 @@ bool PhxBringup::start(IOService *provider) {
     int32_t vcnVt = 0;
     if (PE_parse_boot_argn("phxvcnvt", &vcnVt, sizeof(vcnVt)) && vcnVt != 0) vcnGate_ = 1;
     vcn_.setGate(vcnGate_ != 0);
+    // debug.phx_vcn_gpuvm is DEFAULT 0 in Stage 1/2: the dynamic BO mode (selectors 130/131, F_GPUVM_BO) fails
+    // closed with Unsupported until a root writes the sysctl (Stage 3 only, with explicit owner approval).
+    vcn_.setGpuVmGate(false);
     // Opt-in idle GFXOFF (Item #67). DEFAULT 0 and the boot arg only seeds the default, exactly like phxvcnvt; a
     // root script may still turn it on at runtime. init() allocates one rank-Client mutex and touches nothing.
     int32_t gfxOff = 0;
@@ -442,9 +447,11 @@ void PhxBringup::teardown() {
     // The VCN is powered down first, while the SMU/PSP block it depends on is still alive; destroy() fails the
     // remaining contexts and drops the kernel ring.
     vcn_.destroy();
-    // With every client gone and the Device torn down, free the coherent identity table before the os context goes.
+    // With every client gone and the Device torn down, free the shared VCN page table (and any non-quarantined
+    // dynamic BO backings) before the os context goes. Quarantined BOs keep their backing until pool teardown.
     vcnHw_.destroyCoherentPt();
     if (vcnHw_.arenaLock_) { phx_os_mutex_free(vcnHw_.arenaLock_); vcnHw_.arenaLock_ = nullptr; }
+    if (vcnHw_.gpuVmGateLock_) { phx_os_mutex_free(vcnHw_.gpuVmGateLock_); vcnHw_.gpuVmGateLock_ = nullptr; }
     // GFX must never be left parked behind a torn-down driver: shutdown() sends DisallowGfxOff while the SMU/PSP
     // are still alive, then the controller's lock is released. Runs after the VCN (whose power-down may wake GFX).
     gfxoff_.shutdown();
@@ -1748,6 +1755,9 @@ void PhxBringup::refreshSysctls() {
     vcnCtxSys_ = static_cast<int32_t>(vcn_.ctxActive());
     vcnPowerRefSys_ = static_cast<int32_t>(vcn_.powerRef());
     vcnResetsSys_ = static_cast<int32_t>(vcn_.resets());
+    vcnGpuVmBosSys_ = static_cast<int64_t>(vcn_.boActive());
+    vcnGpuVmBytesSys_ = static_cast<int64_t>(vcn_.boBytes());
+    vcnGpuVmFaultsSys_ = static_cast<int32_t>(vcn_.boFaults() > 0x7FFFFFFFull ? 0x7FFFFFFFull : vcn_.boFaults());
     // GFXOFF observables. Read only while the gate is on: with debug.phx_gfxoff = 0 the controller takes no lock
     // and reports state 0, so the default-off path issues no MMIO beyond the counters published above.
     if (gfxoff_.enabled()) {
@@ -1929,6 +1939,7 @@ void PhxBringup::registerSysctlsOnce() {
             // The VCN gate and its read-only observables are their own rows (the pinned 66-row table stays
             // byte-identical). Kept in a separate function so this one's stack frame stays under the kernel cap.
             registerVcnSysctls();
+            registerVcnGpuVmSysctls();
             registerGfxoffSysctls();
             registerPmGfxMinSysctl();
             registerPmPowerLimitSysctls();
@@ -1979,6 +1990,23 @@ void PhxBringup::registerVcnSysctls() {
               "VCN powerDown mode (0=Linux DPG stop+SMU default, 1=DPG stop only, 2=keep powered)", 0};
     const int vnr = phx_os_sysctl_register(os_, vn, 15);
     if (vnr != 0) phx_os_log(os_, PHX_OS_LOG_ERROR, "v2: VCN sysctls register failed (%d)", vnr);
+}
+
+// debug.phx_vcn_gpuvm and its read-only observables. DEFAULT 0, so a service that never turns it on behaves
+// exactly like the coherent-arena baseline. Kept in its own small frame (K1 caps a kernel frame at 1024 B).
+void PhxBringup::registerVcnGpuVmSysctls() {
+    struct phx_os_sysctl_def gv[4];
+    memset(gv, 0, sizeof(gv));
+    gv[0] = {"phx_vcn_gpuvm", PHX_OS_SYSCTL_TYPE_INT, const_cast<int32_t *>(&vcnGpuVmGate_),
+             "VCN dynamic per-BO GPUVM mode gate (0 off, default; Stage 1/2 default)", 0};
+    gv[1] = {"phx_vcn_gpuvm_bos", PHX_OS_SYSCTL_TYPE_QUAD, const_cast<int64_t *>(&vcnGpuVmBosSys_),
+             "VCN live dynamic GPUVM BOs", PHX_OS_SYSCTL_RD};
+    gv[2] = {"phx_vcn_gpuvm_bytes", PHX_OS_SYSCTL_TYPE_QUAD, const_cast<int64_t *>(&vcnGpuVmBytesSys_),
+             "VCN live dynamic GPUVM BO bytes", PHX_OS_SYSCTL_RD};
+    gv[3] = {"phx_vcn_gpuvm_faults", PHX_OS_SYSCTL_TYPE_INT, const_cast<int32_t *>(&vcnGpuVmFaultsSys_),
+             "VCN dynamic GPUVM BO refusals/failures", PHX_OS_SYSCTL_RD};
+    const int r = phx_os_sysctl_register(os_, gv, 4);
+    if (r != 0) phx_os_log(os_, PHX_OS_LOG_ERROR, "v2: VCN GPUVM sysctls register failed (%d)", r);
 }
 
 // debug.phx_gfxoff and its read-only observables, as their own rows: the pinned 66-row live table stays
@@ -2242,7 +2270,17 @@ bool PhxBringup::vcnEnabled() {
     const bool on = __atomic_load_n(&vcnGate_, __ATOMIC_ACQUIRE) != 0;
     // The Device reads its gate on every mutating selector, so a runtime sysctl write takes effect on the next call.
     vcn_.setGate(on);
+    vcn_.setGpuVmGate(on && __atomic_load_n(&vcnGpuVmGate_, __ATOMIC_ACQUIRE) != 0);
     return on;
+}
+
+bool PhxBringup::vcnGpuVmEnabled() {
+    if (stopped_ || !os_) return false;
+    const bool vt = __atomic_load_n(&vcnGate_, __ATOMIC_ACQUIRE) != 0;
+    const bool gv = vt && __atomic_load_n(&vcnGpuVmGate_, __ATOMIC_ACQUIRE) != 0;
+    vcn_.setGate(vt);
+    vcn_.setGpuVmGate(gv);
+    return gv;
 }
 
 void PhxBringup::publishVcnProps() {
@@ -2268,6 +2306,12 @@ void PhxBringup::publishVcnProps() {
     setProperty("phx-vcn-arena-backing", backing);
     setProperty("phx-vcn-arena-pool-bytes", static_cast<unsigned long long>(poolBytes), 64);
     if (vaBase) setProperty("phx-vcn-arena-va-base", static_cast<unsigned long long>(vaBase), 64);
+    // Stage 1 dynamic VCN GPUVM gate/progress observables (default off; additive keys outside the pinned table).
+    setProperty("phx-vcn-gpuvm", __atomic_load_n(&vcnGpuVmGate_, __ATOMIC_ACQUIRE) != 0);
+    setProperty("phx-vcn-gpuvm-pool-bytes", static_cast<unsigned long long>(vcnHw_.gpuVmPoolBytes()), 64);
+    setProperty("phx-vcn-gpuvm-bos", static_cast<unsigned long long>(vcn_.boActive()), 32);
+    setProperty("phx-vcn-gpuvm-bytes", static_cast<unsigned long long>(vcn_.boBytes()), 64);
+    setProperty("phx-vcn-gpuvm-faults", static_cast<unsigned long long>(vcn_.boFaults()), 64);
     // The breadcrumb of the last state-machine step, so a wedged create/submit says exactly where it stopped.
     setProperty("phx-vcn-last-step", static_cast<unsigned long long>(vcn_.lastStep()), 32);
     // Coherent-MC arena outcome. initArenaRegion runs under the Device lock and only records the result, so report
@@ -2891,19 +2935,28 @@ phx::Status PhxBringup::VcnHw::initCoherentIdentity() {
         }
     }
     if (!reserved) {
+        // Stage 1: no coherent arena candidate is available, but the shared VCN page table still exists for
+        // dynamic BOs. Keep the refusal latched (coherent creates fail closed) and build the root with the fence
+        // page span only; if there is no fence window there is nothing safe to map and the identity stays absent.
         arenaRefused_ = true;
         arenaRefuseWindowsEnd_ = end;
-        return phx::Status::NoResources;
+        arenaPoolBytes_ = 0;
+        arenaRegionBytes_ = 0;
+        arenaRegionOff_ = 0;
+        if (!fenceOff_) return phx::Status::NoResources;
+    } else {
+        d->vcn_.setLastStep(2);   // pool physical slice reserved (no permanent VA alias)
     }
-    d->vcn_.setLastStep(2);   // pool physical slice reserved (no permanent VA alias)
 
-    phx::vcn::CoherentPageTable::Span spans[2];
+    phx::vcn::VcnVmTable::Span spans[2];
     uint32_t n = 0;
-    spans[n].va = d->fbMcBase_ + arenaRegionOff_;
-    spans[n].phys = d->fbPhys_ + arenaRegionOff_;
-    spans[n].bytes = arenaPoolBytes_;
-    spans[n].mem = nullptr;   // kLocalRw (contiguous phys)
-    n++;
+    if (reserved) {
+        spans[n].va = d->fbMcBase_ + arenaRegionOff_;
+        spans[n].phys = d->fbPhys_ + arenaRegionOff_;
+        spans[n].bytes = arenaPoolBytes_;
+        spans[n].mem = nullptr;   // kLocalRw (contiguous phys)
+        n++;
+    }
     if (fenceOff_) {
         spans[n].va = d->fbMcBase_ + fenceOff_;
         spans[n].bytes = kVcnFencePageBytes;
@@ -2911,12 +2964,13 @@ phx::Status PhxBringup::VcnHw::initCoherentIdentity() {
         spans[n].phys = d->fbPhys_ + fenceOff_;
         n++;
     }
+    if (n == 0) return phx::Status::NoResources;
     const phx::Status s = coherentPt_.build(d->os_, spans, n);
     if (s != phx::Status::Ok) {
         destroyCoherentPt();
         return s;
     }
-    d->vcn_.setLastStep(3);   // coherent table built
+    d->vcn_.setLastStep(3);   // shared VCN table built
     if (arenaLock_) phx_os_mutex_lock(arenaLock_);
     arenasInit_ = false;
     (void)initArenaRegion();
@@ -2932,6 +2986,21 @@ phx::Status PhxBringup::VcnHw::initCoherentIdentity() {
 }
 
 void PhxBringup::VcnHw::destroyCoherentPt() {
+    // Dynamic BO backings: free only non-quarantined BOs. A quarantined BO is DMA-live by contract and is never
+    // returned to the pool; the pool teardown that follows resets its records without reusing those pages.
+    for (uint32_t i = 0; i < kMaxGpuBos; i++) {
+        VcnBo &b = gpuBos_[i];
+        if (!b.used) continue;
+        if (!b.quarantined) {
+            if (b.highUma) {
+                if (d) (void)d->uma_.free(kVcnGpuVmUmaOwnerId, b.uma.slot, b.uma.serial, 0);
+            } else if (b.mem && d && d->os_) {
+                phx_os_mem_free(d->os_, b.mem);
+            }
+        }
+        b = VcnBo{};
+    }
+    vaAlloc_.reset();
     coherentPt_.destroy();
     if (umaHeld_) {
         const phx::Status st = d ? d->uma_.free(kVcnUmaOwnerId, umaAlloc_.slot, umaAlloc_.serial, 0)
@@ -3116,6 +3185,275 @@ phx::Status PhxBringup::VcnHw::arenaCopyBulk(uint32_t id, uint64_t offset, void 
     if (arenaLock_) phx_os_mutex_unlock(arenaLock_);
     if (!found) return phx::Status::NotFound;
     return arenaCopySys(snap, offset, buf, bytes, toArena);
+}
+
+bool PhxBringup::VcnHw::vcnVmGateBegin() {
+    if (!gpuVmGateLock_) return false;
+    static const uintptr_t kGateEvent = 0x564D4731u;   // 'VMG1'
+    phx_os_mutex_lock(gpuVmGateLock_);
+    while (__atomic_load_n(&gpuVmBusy_, __ATOMIC_ACQUIRE) != 0) {
+        (void)phx_os_mutex_sleep(gpuVmGateLock_, reinterpret_cast<void *>(kGateEvent), 0);
+    }
+    __atomic_store_n(&gpuVmBusy_, 1, __ATOMIC_RELEASE);
+    phx_os_mutex_unlock(gpuVmGateLock_);
+    return true;
+}
+
+void PhxBringup::VcnHw::vcnVmGateEnd() {
+    if (!gpuVmGateLock_) return;
+    static const uintptr_t kGateEvent = 0x564D4731u;
+    phx_os_mutex_lock(gpuVmGateLock_);
+    __atomic_store_n(&gpuVmBusy_, 0, __ATOMIC_RELEASE);
+    (void)phx_os_mutex_wake(gpuVmGateLock_, reinterpret_cast<void *>(kGateEvent));
+    phx_os_mutex_unlock(gpuVmGateLock_);
+}
+
+PhxBringup::VcnHw::VcnBo *PhxBringup::VcnHw::findGpuBo(uint32_t id) {
+    if (!id) return nullptr;
+    for (uint32_t i = 0; i < kMaxGpuBos; i++)
+        if (gpuBos_[i].used && gpuBos_[i].id == id) return &gpuBos_[i];
+    return nullptr;
+}
+
+const PhxBringup::VcnHw::VcnBo *PhxBringup::VcnHw::findGpuBo(uint32_t id) const {
+    if (!id) return nullptr;
+    for (uint32_t i = 0; i < kMaxGpuBos; i++)
+        if (gpuBos_[i].used && gpuBos_[i].id == id) return &gpuBos_[i];
+    return nullptr;
+}
+
+uint64_t PhxBringup::VcnHw::gpuVmPoolBytes() const {
+    if (!d) return 0;
+    if (d->uma_.mode() < 1) return 0;
+    return d->uma_.freeBytes();
+}
+
+// Stage 1 dynamic VCN GPUVM BO backing + shared-table mapping. Runs with NO Device lock held; the gate only
+// serializes table mutations (it is released around nothing blocking — no phx_os_mutex is held over any
+// phx_os_mem_alloc/mem_free). High-UMA is the primary backing; PHX_OS_MEM_SYS_PAGES is the fallback.
+phx::Status PhxBringup::VcnHw::gpuVmMap(uint32_t id, uint64_t bytes, uint64_t align, uint32_t flags,
+                                         uint64_t *vaOut, uint64_t *bytesOut) {
+    if (!d || !vaOut || !bytesOut || !id || bytes == 0 || (bytes & 4095ull) || bytes > PHXN_VCN_MAX_BO_BYTES)
+        return phx::Status::BadArgument;
+    if (flags & ~(PHXN_VCN_BO_F_EXEC | PHXN_VCN_BO_F_READ | PHXN_VCN_BO_F_WRITE | PHXN_VCN_BO_F_NO_HIGH_UMA))
+        return phx::Status::BadArgument;
+    if (align == 0) align = 4096ull;
+    if (align < 4096ull || align > (2ull << 20) || (align & (align - 1ull)) != 0)
+        return phx::Status::BadArgument;
+    *vaOut = 0;
+    *bytesOut = 0;
+    if (!coherentPt_.ready()) return phx::Status::NotReady;
+    if (!vcnVmGateBegin()) return phx::Status::Busy;
+    if (findGpuBo(id)) {
+        vcnVmGateEnd();
+        return phx::Status::BadArgument;
+    }
+    VcnBo *slot = nullptr;
+    for (uint32_t i = 0; i < kMaxGpuBos; i++)
+        if (!gpuBos_[i].used) { slot = &gpuBos_[i]; break; }
+    if (!slot) {
+        vcnVmGateEnd();
+        return phx::Status::NoResources;
+    }
+
+    bool highUma = false;
+    phx::uma::HighUmaAllocator::Allocation a{};
+    phx_os_mem *mem = nullptr;
+    if (!(flags & PHXN_VCN_BO_F_NO_HIGH_UMA) && d->uma_.mode() >= 1) {
+        if (d->uma_.alloc(kVcnGpuVmUmaOwnerId, bytes, align, &a) == phx::Status::Ok &&
+            a.bytes >= bytes && a.physBase != 0) {
+            highUma = true;
+        }
+    }
+    if (!highUma) {
+        if (!d->os_ || phx_os_mem_alloc(d->os_, PHX_OS_MEM_SYS_PAGES, bytes, 4096ull, &mem) != 0 || !mem) {
+            vcnVmGateEnd();
+            return phx::Status::NoMemory;
+        }
+        struct phx_os_mem_info info;
+        if (phx_os_mem_info(d->os_, mem, 0, &info) != 0 || !info.kva) {
+            phx_os_mem_free(d->os_, mem);
+            vcnVmGateEnd();
+            return phx::Status::NoMemory;
+        }
+        // Zero the fresh BO (the high-UMA allocator zeroes its own range; SYS_PAGES are not guaranteed zero).
+        memset(info.kva, 0, static_cast<size_t>(bytes));
+        phx::atomic_mfence();
+    }
+    uint64_t va = 0;
+    phx::Status st = vaAlloc_.alloc(bytes, align, &va);
+    if (st == phx::Status::Ok) {
+        st = highUma ? coherentPt_.mapLocal(va, a.physBase, bytes) : coherentPt_.mapMem(va, mem, 0, bytes);
+        if (st != phx::Status::Ok) (void)vaAlloc_.free(va, bytes);
+    }
+    if (st != phx::Status::Ok) {
+        if (highUma) (void)d->uma_.free(kVcnGpuVmUmaOwnerId, a.slot, a.serial, 0);
+        else if (mem && d->os_) phx_os_mem_free(d->os_, mem);
+        vcnVmGateEnd();
+        return st;
+    }
+    *slot = VcnBo{};
+    slot->used = true;
+    slot->id = id;
+    slot->va = va;
+    slot->bytes = bytes;
+    slot->highUma = highUma;
+    if (highUma) slot->uma = a;
+    else slot->mem = mem;
+    *vaOut = va;
+    *bytesOut = bytes;
+    vcnVmGateEnd();
+    return phx::Status::Ok;
+}
+
+phx::Status PhxBringup::VcnHw::gpuVmUnmapPt(uint32_t id) {
+    if (!id) return phx::Status::BadArgument;
+    if (!coherentPt_.ready()) return phx::Status::NotReady;
+    if (!vcnVmGateBegin()) return phx::Status::Busy;
+    VcnBo *b = findGpuBo(id);
+    if (!b) {
+        vcnVmGateEnd();
+        return phx::Status::NotFound;
+    }
+    if (b->quarantined) {   // DMA-live quarantine: never touch the mapping or the backing
+        vcnVmGateEnd();
+        return phx::Status::Ok;
+    }
+    const phx::Status s = coherentPt_.unmap(b->va, b->bytes);
+    vcnVmGateEnd();
+    return s;
+}
+
+phx::Status PhxBringup::VcnHw::gpuVmFreeBacking(uint32_t id, bool quarantine) {
+    if (!id) return phx::Status::BadArgument;
+    if (!vcnVmGateBegin()) return phx::Status::Busy;
+    VcnBo *b = findGpuBo(id);
+    if (!b) {
+        vcnVmGateEnd();
+        return phx::Status::NotFound;
+    }
+    if (quarantine) {
+        // Keep PTE and backing; the BO is DMA-live and must never be reused or freed.
+        b->quarantined = true;
+        vcnVmGateEnd();
+        return phx::Status::Ok;
+    }
+    if (b->quarantined) {
+        vcnVmGateEnd();
+        return phx::Status::Ok;
+    }
+    const uint64_t va = b->va, bytes = b->bytes;
+    const bool highUma = b->highUma;
+    const phx::uma::HighUmaAllocator::Allocation a = b->uma;
+    phx_os_mem *mem = b->mem;
+    *b = VcnBo{};
+    phx::Status st = phx::Status::Ok;
+    if (highUma) {
+        if (d) st = d->uma_.free(kVcnGpuVmUmaOwnerId, a.slot, a.serial, 0);
+    } else if (mem && d && d->os_) {
+        phx_os_mem_free(d->os_, mem);
+    }
+    if (st == phx::Status::Ok || st == phx::Status::NotFound) (void)vaAlloc_.free(va, bytes);
+    vcnVmGateEnd();
+    return st;
+}
+
+// Same bounded <=4 MiB WB/WC alias copy as arenaCopySys, for a high-UMA BO's absolute physical base. No BAR0
+// aperture shortcut: dynamic BO backings are high-UMA carve-out ranges (or SYS_PAGES handled by the caller).
+phx::Status PhxBringup::VcnHw::physCopyRange(uint64_t physBase, uint64_t offset, void *buf, uint32_t bytes,
+                                             bool toBuffer) {
+    if (!buf || !d || !d->os_ || bytes == 0 || (physBase & 4095ull)) return phx::Status::BadArgument;
+    const int32_t cm = __atomic_load_n(&copyMode_, __ATOMIC_ACQUIRE);
+    static constexpr uint64_t kCopyChunkBytes = 4ull << 20;
+    const int kind = (cm == 1) ? PHX_OS_MEM_WC_ALIAS : PHX_OS_MEM_WB_ALIAS;
+    uint8_t *const p = static_cast<uint8_t *>(buf);
+    const uint64_t basePhys = physBase + offset;
+    uint32_t done = 0;
+    while (done < bytes) {
+        const uint64_t curPhys = basePhys + done;
+        const uint64_t pagePhys = curPhys & ~4095ull;
+        const uint64_t headOff = curPhys - pagePhys;
+        uint32_t n = bytes - done;
+        if (headOff + n > kCopyChunkBytes) n = static_cast<uint32_t>(kCopyChunkBytes - headOff);
+        const uint64_t mapLen = ((headOff + n) + 4095ull) & ~4095ull;
+        phx_os_mem *win = nullptr;
+        struct phx_os_mem_info info;
+        if (phx_os_mem_alloc(d->os_, kind, mapLen, pagePhys, &win) != 0 || !win) return phx::Status::NoMemory;
+        if (phx_os_mem_info(d->os_, win, 0, &info) != 0 || !info.kva) {
+            phx_os_mem_free(d->os_, win);
+            return phx::Status::NoMemory;
+        }
+        uint8_t *const kva = static_cast<uint8_t *>(info.kva);
+        const uint64_t flushStart = headOff & ~63ull;
+        const uint64_t flushEnd = ((headOff + n) + 63ull) & ~63ull;
+        const uint64_t flushLen = flushEnd - flushStart;
+        if (toBuffer) {
+            memcpy(kva + headOff, p + done, n);
+            phx_os_cache_maint(d->os_, PHX_OS_CACHE_WB_INV, kva + flushStart, flushLen);
+        } else {
+            phx_os_cache_maint(d->os_, PHX_OS_CACHE_FLUSH_LINE, kva + flushStart, flushLen);
+            memcpy(p + done, kva + headOff, n);
+            phx_os_cache_maint(d->os_, PHX_OS_CACHE_FLUSH_LINE, kva + flushStart, flushLen);
+        }
+        phx_os_mem_free(d->os_, win);
+        done += n;
+    }
+    return phx::Status::Ok;
+}
+
+phx::Status PhxBringup::VcnHw::gpuVmCopy(uint32_t id, uint64_t offset, void *buf, uint32_t bytes, bool toVm) {
+    if (!d || !buf || bytes == 0 || (offset & 3ull)) return phx::Status::BadArgument;
+    if (!vcnVmGateBegin()) return phx::Status::Busy;
+    VcnBo *b = findGpuBo(id);
+    if (!b) {
+        vcnVmGateEnd();
+        return phx::Status::NotFound;
+    }
+    if (offset > b->bytes || bytes > b->bytes - offset) {
+        vcnVmGateEnd();
+        return phx::Status::BadArgument;
+    }
+    phx::Status st = phx::Status::Ok;
+    if (b->highUma) {
+        st = physCopyRange(b->uma.physBase, offset, buf, bytes, toVm);
+    } else if (b->mem && d->os_) {
+        struct phx_os_mem_info info;
+        if (phx_os_mem_info(d->os_, b->mem, 0, &info) != 0 || !info.kva) {
+            st = phx::Status::NotReady;
+        } else {
+            uint8_t *const kva = static_cast<uint8_t *>(info.kva) + offset;
+            if (toVm) {
+                memcpy(kva, buf, bytes);
+                (void)phx_os_cache_maint(d->os_, PHX_OS_CACHE_FLUSH_LINE, kva, bytes);
+            } else {
+                (void)phx_os_cache_maint(d->os_, PHX_OS_CACHE_FLUSH_LINE, kva, bytes);
+                memcpy(buf, kva, bytes);
+            }
+        }
+    } else {
+        st = phx::Status::NotReady;
+    }
+    vcnVmGateEnd();
+    return st;
+}
+
+// MMHUB ENG0 context invalidation for the active VCN VMIDs. Only the per-VMID ENG0 semaphore/request/ack
+// registers are touched (never MMHUB globals, never ENG16). Called with the Device lock held; each poll step is
+// 100 us, within the OS under-lock delay cap, and serializes with Device::programVmid.
+phx::Status PhxBringup::VcnHw::gpuVmInvalidate(uint32_t vmidMask) {
+    using namespace phx::vcn;
+    if (!d) return phx::Status::NotReady;
+    if (!vmidMask) return phx::Status::Ok;
+    for (uint32_t bit = 0; bit < (kClientVmidLast - kClientVmidFirst + 1); bit++) {
+        if (!(vmidMask & (1u << bit))) continue;
+        const uint32_t vmid = kClientVmidFirst + bit;
+        if (!wr(kMmhubInvEng0Sem, 1)) return phx::Status::NotReady;
+        if (!wr(kMmhubInvEng0Req, kMmhubInvReqBase | (1u << vmid))) return phx::Status::NotReady;
+        uint32_t last = 0;
+        if (!pollReg(kMmhubInvEng0Ack, 1u << vmid, 1u << vmid, 100000u, &last)) return phx::Status::Timeout;
+        if (!wr(kMmhubInvEng0Sem, 0)) return phx::Status::NotReady;
+    }
+    return phx::Status::Ok;
 }
 
 uint32_t PhxBringup::VcnHw::fenceValue() {

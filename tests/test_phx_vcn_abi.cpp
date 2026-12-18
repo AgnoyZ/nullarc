@@ -29,6 +29,8 @@ void testSelectorNumbers() {
     assert(PHXN_SEL_VCN_STAGE_FW == 125u);
     assert(PHXN_SEL_VCN_ARENA_IO == 126u);
     assert(PHXN_SEL_VCN_BULK_IO == 127u);
+    assert(PHXN_SEL_VCN_BO == 130u);
+    assert(PHXN_SEL_VCN_BO_IO == 131u);
     // Existing 1.12 selectors are untouched.
     assert(PHXN_SEL_HELLO == 0u && PHXN_SEL_QUERYINFO == 1u && PHXN_SEL_BOCREATE == 3u);
     assert(PHXN_SEL_BOFREE == 4u && PHXN_SEL_GEMVA == 5u && PHXN_SEL_TOPOLOGY == 30u);
@@ -36,7 +38,8 @@ void testSelectorNumbers() {
     // Every new selector is distinct and above the existing ones.
     const uint32_t vcn[] = {PHXN_SEL_VCN_CTX, PHXN_SEL_VCN_CTX_RELEASE, PHXN_SEL_VCN_SUBMIT,
                             PHXN_SEL_VCN_WAIT, PHXN_SEL_VCN_STATS, PHXN_SEL_VCN_STAGE_FW,
-                            PHXN_SEL_VCN_ARENA_IO, PHXN_SEL_VCN_BULK_IO};
+                            PHXN_SEL_VCN_ARENA_IO, PHXN_SEL_VCN_BULK_IO, PHXN_SEL_VCN_BO,
+                            PHXN_SEL_VCN_BO_IO};
     for (size_t i = 0; i < sizeof(vcn) / sizeof(vcn[0]); i++) {
         assert(vcn[i] > PHXN_SEL_TOPOLOGY);
         for (size_t j = i + 1; j < sizeof(vcn) / sizeof(vcn[0]); j++)
@@ -52,6 +55,11 @@ void testCapabilityBitsDoNotCollide() {
     // INFO flags defined by 1.12 occupy bits 0..2; VCN uses bit 9.
     assert((PHXN_INFO_VCN & (PHXN_INFO_HUNG | PHXN_INFO_S1B_POSITIVE | PHXN_INFO_NATIVE_BOOT)) == 0u);
     assert(PHXN_INFO_VCN == 0x00000200u);
+    // Stage 1 dynamic VCN GPUVM capability bits are additive and distinct.
+    assert(PHXN_HELLO_F_VCN_GPUVMB == (1u << 12));
+    assert(PHXN_INFO_VCN_GPUVMB == (1u << 10));
+    assert((PHXN_HELLO_F_VCN_GPUVMB & (PHXN_HELLO_F_MINOR | PHXN_HELLO_F_VCN)) == 0u);
+    assert((PHXN_INFO_VCN_GPUVMB & PHXN_INFO_VCN) == 0u);
     // VCN ABI version lives in phxn_info.reserved[3].
     assert(PHXN_VCN_ABI == 1u);
     assert(offsetof(struct phxn_info, reserved) == 160u);
@@ -89,6 +97,30 @@ void testSizesAndOffsets() {
     assert(offsetof(struct phxn_vcn_bulk_io, bo_offset) == 24u);
     assert(offsetof(struct phxn_vcn_bulk_io, status) == 32u);
     assert(offsetof(struct phxn_vcn_bulk_io, copied) == 36u);
+
+    // Selectors 130/131: dynamic VCN GPUVM BO structs.
+    assert(sizeof(struct phxn_vcn_bo) == 64u);
+    assert(offsetof(struct phxn_vcn_bo, abi) == 0u);
+    assert(offsetof(struct phxn_vcn_bo, handle) == 4u);
+    assert(offsetof(struct phxn_vcn_bo, op) == 8u);
+    assert(offsetof(struct phxn_vcn_bo, flags) == 12u);
+    assert(offsetof(struct phxn_vcn_bo, size) == 16u);
+    assert(offsetof(struct phxn_vcn_bo, alignment) == 24u);
+    assert(offsetof(struct phxn_vcn_bo, va) == 32u);
+    assert(offsetof(struct phxn_vcn_bo, bo_handle) == 40u);
+    assert(offsetof(struct phxn_vcn_bo, status) == 44u);
+    assert(offsetof(struct phxn_vcn_bo, reserved) == 48u);
+    assert(sizeof(struct phxn_vcn_bo_io) == 56u);
+    assert(offsetof(struct phxn_vcn_bo_io, handle) == 0u);
+    assert(offsetof(struct phxn_vcn_bo_io, op) == 4u);
+    assert(offsetof(struct phxn_vcn_bo_io, bo_handle) == 8u);
+    assert(offsetof(struct phxn_vcn_bo_io, staging_handle) == 12u);
+    assert(offsetof(struct phxn_vcn_bo_io, bo_offset) == 16u);
+    assert(offsetof(struct phxn_vcn_bo_io, staging_offset) == 24u);
+    assert(offsetof(struct phxn_vcn_bo_io, bytes) == 32u);
+    assert(offsetof(struct phxn_vcn_bo_io, status) == 36u);
+    assert(offsetof(struct phxn_vcn_bo_io, copied) == 40u);
+    assert(offsetof(struct phxn_vcn_bo_io, reserved) == 44u);
 
     // ctx_in: every field is naturally aligned and reserved[] closes the struct.
     assert(offsetof(struct phxn_vcn_ctx_in, abi) == 0u);
@@ -147,8 +179,18 @@ void testSizesAndOffsets() {
 void testValueContracts() {
     assert(PHXN_VCN_OP_CREATE == 1u && PHXN_VCN_OP_RELEASE == 2u);
     assert(PHXN_VCN_F_GPUVM == 1u && PHXN_VCN_F_MC == 2u && PHXN_VCN_F_COHERENT_MC == 4u);
+    assert(PHXN_VCN_F_GPUVM_BO == 16u && PHXN_VCN_CTX_F_GPUVM_BO == 2u);
     assert(PHXN_VCN_CTX_F_MC_ARENA == 1u);
     assert((PHXN_VCN_F_COHERENT_MC & (PHXN_VCN_F_GPUVM | PHXN_VCN_F_MC)) == 0u);
+    assert((PHXN_VCN_F_GPUVM_BO & (PHXN_VCN_F_GPUVM | PHXN_VCN_F_MC | PHXN_VCN_F_COHERENT_MC)) == 0u);
+    assert(PHXN_VCN_BO_OP_CREATE == 1u && PHXN_VCN_BO_OP_FREE == 2u && PHXN_VCN_BO_OP_QUERY == 3u);
+    assert(PHXN_VCN_BO_F_EXEC == 1u && PHXN_VCN_BO_F_READ == 2u && PHXN_VCN_BO_F_WRITE == 4u &&
+           PHXN_VCN_BO_F_NO_HIGH_UMA == 8u);
+    assert(PHXN_VCN_BO_IO_BO_TO_STAGING == 1u && PHXN_VCN_BO_IO_STAGING_TO_BO == 2u);
+    assert(PHXN_VCN_MAX_BO_BYTES == 512ull * 1024ull * 1024ull);
+    assert(PHXN_VCN_BO_CTX_CAP == 1024ull * 1024ull * 1024ull);
+    assert(PHXN_VCN_BO_CONN_CAP == 2ull * 1024ull * 1024ull * 1024ull);
+    assert(PHXN_VCN_BO_IO_MAX == 32ull * 1024ull * 1024ull);
     assert(PHXN_VCN_CODEC_AVC1 == 0x61766331u);
     assert(PHXN_VCN_CODEC_HVC1 == 0x68766331u);
     assert(PHXN_VCN_CODEC_VP9 == 0x76703039u);

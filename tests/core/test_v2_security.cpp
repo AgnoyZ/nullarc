@@ -336,7 +336,7 @@ void testFwStageAccess() {
     const std::string tables = secRepoFile("src/phxbringup/v2/PhxV2Tables.h");
     CHECK(!tables.empty());
     CHECK(secHas(tables, "{PHXN_SEL_BOOT_FW_STAGE, \"BOOT_FW_STAGE\"}"));
-    CHECK(secHas(tables, "kSelectorCount == 36"));
+    CHECK(secHas(tables, "kSelectorCount == 40"));
     const std::string svc = secRepoFile("src/phxbringup/v2/PhxBringupService.cpp");
     CHECK(!svc.empty());
     const std::string boot = secBody(svc, "IOReturn PhxBringup::bootFwStage(");
