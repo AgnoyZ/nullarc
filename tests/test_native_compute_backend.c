@@ -6605,6 +6605,339 @@ static void test_p2b_bindless_all_and_spvcache_isolation(void)
     CHECK(nvmtl_profile_spv_keep("01234567.kernel.sha256-oldbuild-u2-nb.c3.spv", nb_tag) == 0);
 }
 
+/* ---- Stage 2 P2B fix: tex_sample_f32 (T# + S#) Set-0 RADV AC_UD_CS_STATE extraction & dispatch ---------------- */
+
+static size_t build_synthetic_set0_cache(uint8_t *blob, size_t cap,
+                                         uint32_t rsrc1, uint32_t rsrc2, uint32_t rsrc3,
+                                         uint32_t num_sgprs, uint32_t num_vgprs,
+                                         int8_t set0_idx, uint8_t set0_num,
+                                         int8_t pc_idx, uint8_t pc_num,
+                                         int8_t cs_state_idx, uint8_t cs_state_num)
+{
+    memset(blob, 0, cap);
+
+    /* Full radv_shader_binary_legacy header (0x100 bytes before the size run) carrying
+     * radv_userdata_locations at 0x70, inline push constants at 0xb8, and AC_UD_CS_STATE at 0xec. */
+    const uint32_t exec_dwords = (uint32_t)(sizeof kSelftestExec / sizeof kSelftestExec[0]);
+    const uint32_t exec_bytes = exec_dwords * 4u;
+    const uint32_t code_bytes = exec_bytes + 4u * 4u;
+
+    uint8_t sh[1024];
+    memset(sh, 0, sizeof sh);
+    put_u32(sh, 0x00, NVMTL_RADV_BIN_TYPE_LEGACY);
+    put_u32(sh, NVMTL_RADV_CFG_NUM_SGPRS, num_sgprs);
+    put_u32(sh, NVMTL_RADV_CFG_NUM_VGPRS, num_vgprs);
+    put_u32(sh, NVMTL_RADV_CFG_FLOAT_MODE, 0xC0u);
+    put_u32(sh, NVMTL_RADV_CFG_RSRC1, rsrc1);
+    put_u32(sh, NVMTL_RADV_CFG_RSRC2, rsrc2);
+    put_u32(sh, NVMTL_RADV_CFG_RSRC3, rsrc3);
+
+    /* Default every radv_userdata_info slot to { sgpr_idx = -1, num_sgprs = 0 }. */
+    for (size_t u = NVMTL_RADV_USERDATA_LOCATIONS_OFFSET; u < 0xF0u; u += 2u) {
+        sh[u] = 0xFFu;
+        sh[u + 1u] = 0x00u;
+    }
+    sh[NVMTL_RADV_USERDATA_LOCATIONS_OFFSET]     = (uint8_t)set0_idx;
+    sh[NVMTL_RADV_USERDATA_LOCATIONS_OFFSET + 1] = set0_num;
+    sh[NVMTL_RADV_PUSH_CONSTANT_LOCATIONS_OFFSET]     = (uint8_t)pc_idx;
+    sh[NVMTL_RADV_PUSH_CONSTANT_LOCATIONS_OFFSET + 1] = pc_num;
+    sh[NVMTL_RADV_CS_STATE_LOCATIONS_OFFSET]     = (uint8_t)cs_state_idx;
+    sh[NVMTL_RADV_CS_STATE_LOCATIONS_OFFSET + 1] = cs_state_num;
+
+    const size_t size_at = 0x100u;
+    put_u32(sh, size_at + 0x00, code_bytes);
+    put_u32(sh, size_at + 0x04, exec_bytes);
+    put_u32(sh, size_at + 0x08, 0u);
+    put_u32(sh, size_at + 0x0C, 0u);
+    put_u32(sh, size_at + 0x10, 0u);
+    put_u32(sh, size_at + 0x14, 0u);
+
+    size_t off = size_at + 0x18u;
+    for (uint32_t i = 0; i < exec_dwords; i++) { put_u32(sh, off, kSelftestExec[i]); off += 4u; }
+    for (uint32_t i = 0; i < 4u; i++) { put_u32(sh, off, NVMTL_RADV_S_NOP); off += 4u; }
+    const size_t shader_bytes = off;
+
+    uint8_t tmp[2048];
+    memset(tmp, 0, sizeof tmp);
+    put_u32(tmp, 0, NVMTL_RADV_CACHE_HEADER_SIZE);
+    put_u32(tmp, 4, NVMTL_RADV_CACHE_HEADER_VERSION);
+    put_u32(tmp, 8, NVMTL_RADV_CACHE_VENDOR_AMD);
+    put_u32(tmp, 12, 0x15BFu);
+    put_u32(tmp, 32, 1u);
+
+    size_t o = 36u;
+    const uint32_t key_sz = 32u;
+    put_u32(tmp, o, (uint32_t)-1);
+    put_u32(tmp, o + 4u, key_sz);
+    put_u32(tmp, o + 8u, (uint32_t)shader_bytes);
+    o += 12u;
+    memset(tmp + o, 0x5Au, key_sz);
+    o += key_sz;
+    while (o % NVMTL_RADV_BLOB_ALIGN) tmp[o++] = 0u;
+    memcpy(tmp + o, sh, shader_bytes);
+    o += shader_bytes;
+
+    if (o > cap) return 0u;
+    memcpy(blob, tmp, o);
+    return o;
+}
+
+static void test_p2b_tex_sample_set0_cs_state_extract_and_dispatch(void)
+{
+    /* Exact SPIR-V binding shape of tex_sample_f32:
+     *   Set 0 Binding 0   : StorageBuffer (out)
+     *   Set 0 Binding 32  : 2D sampled OpTypeImage (src)
+     *   Set 0 Binding 160 : OpTypeSampler (smp)
+     *   PushConstant      : 12-word metal2vulkan_dispatch_region, reading members 3 & 4 (thread_base.xy).
+     * When RADV compiles this for GFX11 compute, it emits USER_SGPR = 4:
+     *   s[0]    = Set-0 32-bit descriptor pointer (radv_userdata_locations +0x70: {0, 1})
+     *   s[1..2] = inline push constants members 3 & 4 (+0xb8: {1, 2})
+     *   s[3]    = AC_UD_CS_STATE (+0xec: {3, 1}) with CS_STATE_IS_COMPUTE_QUEUE = 1. */
+    static const uint32_t tex_sample_spv[] = {
+        0x07230203u, 0x00010400u, 0u, 45u, 0u,
+        (2u << 16) | 17u, 1u,                                 /* OpCapability Shader */
+        (4u << 16) | 71u, 10u, 34u, 0u,                       /* %10 DescriptorSet 0 */
+        (4u << 16) | 71u, 10u, 33u, 0u,                       /* %10 Binding 0 (buffer) */
+        (4u << 16) | 71u, 11u, 34u, 0u,                       /* %11 DescriptorSet 0 */
+        (4u << 16) | 71u, 11u, 33u, 32u,                      /* %11 Binding 32 (sampled tex 0) */
+        (4u << 16) | 71u, 12u, 34u, 0u,                       /* %12 DescriptorSet 0 */
+        (4u << 16) | 71u, 12u, 33u, 160u,                     /* %12 Binding 160 (sampler 0) */
+        (4u << 16) | 21u, 1u, 32u, 0u,                        /* %1 = OpTypeInt 32 0 */
+        (3u << 16) | 22u, 2u, 32u,                            /* %2 = OpTypeFloat 32 */
+        (14u << 16) | 30u, 3u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, /* %3 = PC struct (12 u32) */
+        (4u << 16) | 32u, 4u, 9u, 3u,                         /* %4 = ptr PushConstant %3 */
+        (4u << 16) | 59u, 4u, 5u, 9u,                         /* %5 = OpVariable PushConstant */
+        (3u << 16) | 30u, 6u, 2u,                             /* %6 = buf struct */
+        (4u << 16) | 32u, 7u, 12u, 6u,                        /* %7 = ptr StorageBuffer %6 */
+        (4u << 16) | 59u, 7u, 10u, 12u,                       /* %10 = OpVariable StorageBuffer */
+        (9u << 16) | 25u, 20u, 2u, 1u, 0u, 0u, 0u, 1u, 0u,    /* %20 = OpTypeImage 2D Sampled=1 */
+        (4u << 16) | 32u, 21u, 0u, 20u,                       /* %21 = ptr UniformConstant %20 */
+        (4u << 16) | 59u, 21u, 11u, 0u,                       /* %11 = OpVariable sampled 2D */
+        (2u << 16) | 26u, 22u,                                /* %22 = OpTypeSampler */
+        (4u << 16) | 32u, 23u, 0u, 22u,                       /* %23 = ptr UniformConstant %22 */
+        (4u << 16) | 59u, 23u, 12u, 0u,                       /* %12 = OpVariable sampler */
+        (4u << 16) | 43u, 1u, 30u, 3u,                        /* %30 = OpConstant 3 */
+        (4u << 16) | 43u, 1u, 31u, 4u,                        /* %31 = OpConstant 4 */
+        (5u << 16) | 65u, 4u, 32u, 5u, 30u,                   /* OpAccessChain %5 [%30] (pc member 3) */
+        (5u << 16) | 65u, 4u, 33u, 5u, 31u,                   /* OpAccessChain %5 [%31] (pc member 4) */
+    };
+
+    /* 1. SPIR-V classification reproduces tex_sample_f32 exactly. */
+    nvmtl_native_shader_facts nf;
+    CHECK(nvmtl_native_facts_from_spirv(tex_sample_spv, sizeof tex_sample_spv, &nf) == 1);
+    CHECK_EQ_U32(nf.set0_storage_buffers, 1u);
+    CHECK_EQ_U32(nf.set0_storage_mask, 1u);
+    CHECK_EQ_U32(nf.set0_sampled_textures, 1u);
+    CHECK_EQ_U32(nf.set0_sampled_mask, 1u);
+    CHECK_EQ_U32(nf.set0_storage_textures, 0u);
+    CHECK_EQ_U32(nf.set0_samplers, 1u);
+    CHECK_EQ_U32(nf.set0_sampler_mask, 1u);
+    CHECK_EQ_U32(nf.set0_unsupported_tex, 0u);
+    CHECK_EQ_U32(nf.pc_scalar_members, 12u);
+    CHECK_EQ_U32(nf.pc_scalar_used, 2u);
+    CHECK_EQ_U32(nf.pc_scalar_mask, (1u << 3) | (1u << 4));
+    CHECK(nvmtl_native_abi_classify(&nf) == NVMTL_NATIVE_ABI_SET0_MIXED);
+
+    /* 2. Synthetic RADV cache matching live 780M tex_sample_f32 extraction:
+     *    rsrc1=0x202C0001 (16 VGPRs wave32), rsrc2=0x00000988 (USER_SGPR=4, TGID_X/Y_EN), rsrc3=0x30,
+     *    set0=(0,1), pc=(1,2), cs_state=(3,1). */
+    uint8_t cache[2048];
+    const size_t cbytes = build_synthetic_set0_cache(cache, sizeof cache,
+                                                     0x202C0001u, 0x00000988u, 0x00000030u,
+                                                     32u, 16u,
+                                                     0, 1u, 1, 2u, 3, 1u);
+    CHECK(cbytes > 0u);
+
+    nvmtl_radv_extraction ex;
+    CHECK(nvmtl_radv_extract(cache, cbytes, &ex) == NVMTL_RADV_OK);
+    CHECK(ex.abi.vgpr_encoding_matches_wave32);
+    CHECK(ex.abi.have_userdata_locations);
+    CHECK_EQ_U32(ex.abi.user_sgpr, 4u);
+    CHECK(ex.abi.set0_sgpr_idx == 0);
+    CHECK_EQ_U32(ex.abi.set0_num_sgprs, 1u);
+    CHECK(ex.abi.pc_sgpr_idx == 1);
+    CHECK_EQ_U32(ex.abi.pc_num_sgprs, 2u);
+    CHECK(ex.abi.cs_state_sgpr_idx == 3);
+    CHECK_EQ_U32(ex.abi.cs_state_num_sgprs, 1u);
+
+    /* 3. Eligibility accepts USER_SGPR = set0(1) + pc(2) + cs_state(1) = 4. */
+    nf.wave32 = ex.abi.vgpr_encoding_matches_wave32;
+    nf.user_sgpr = ex.abi.user_sgpr;
+    nf.lds_bytes = ex.abi.lds_size_decoded;
+    nf.isa_256_aligned = 1;
+    nf.set0_ptr_sgprs = ex.abi.set0_num_sgprs;
+    nf.set0_user_sgpr = (uint32_t)ex.abi.set0_sgpr_idx;
+    nf.cs_state_sgprs = ex.abi.cs_state_num_sgprs;
+    nf.cs_state_user_sgpr = (uint32_t)ex.abi.cs_state_sgpr_idx;
+    CHECK(nvmtl_native_abi_eligible(&nf) == NVMTL_NATIVE_OK);
+
+    /* 4. Fail-closed refusals on bad cs_state configurations. */
+    {
+        /* Misplaced cs_state SGPR index (expected 3, got 4). */
+        nvmtl_native_shader_facts bad = nf;
+        bad.cs_state_user_sgpr = 4u;
+        CHECK(nvmtl_native_abi_eligible(&bad) == NVMTL_NATIVE_FALLBACK_TEXTURE);
+
+        /* cs_state_sgprs > 1 refused. */
+        bad = nf;
+        bad.cs_state_sgprs = 2u;
+        bad.user_sgpr = 5u;
+        CHECK(nvmtl_native_abi_eligible(&bad) == NVMTL_NATIVE_FALLBACK_TEXTURE);
+
+        /* Unexplained extra user SGPR without cs_state refused (guards against unknown RADV user SGPRs). */
+        bad = nf;
+        bad.cs_state_sgprs = 0u;
+        bad.cs_state_user_sgpr = 0u;
+        CHECK(nvmtl_native_abi_eligible(&bad) == NVMTL_NATIVE_FALLBACK_TEXTURE);
+
+        /* cs_state on a sampler-less SET0_MIXED texture-read shader refused fail-closed. */
+        bad = nf;
+        bad.set0_samplers = 0u;
+        bad.set0_sampler_mask = 0u;
+        CHECK(nvmtl_native_abi_eligible(&bad) == NVMTL_NATIVE_FALLBACK_TEXTURE);
+
+        /* cs_state on a pure SET0_STORAGE buffer shader refused fail-closed. */
+        nvmtl_native_shader_facts storage_bad;
+        nvmtl_native_facts_reset(&storage_bad);
+        storage_bad.set0_storage_buffers = 1u;
+        storage_bad.set0_storage_mask = 1u;
+        storage_bad.has_push_constant = 1;
+        storage_bad.pc_scalar_members = 12u;
+        storage_bad.pc_scalar_used = 2u;
+        storage_bad.pc_scalar_mask = (1u << 3) | (1u << 4);
+        storage_bad.wave32 = 1;
+        storage_bad.isa_256_aligned = 1;
+        storage_bad.set0_ptr_sgprs = 1u;
+        storage_bad.set0_user_sgpr = 0u;
+        storage_bad.cs_state_sgprs = 1u;
+        storage_bad.cs_state_user_sgpr = 3u;
+        storage_bad.user_sgpr = 4u;
+        CHECK(nvmtl_native_abi_classify(&storage_bad) == NVMTL_NATIVE_ABI_SET0_STORAGE);
+        CHECK(nvmtl_native_abi_eligible(&storage_bad) == NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING);
+    }
+
+    /* 5. End-to-end mock async submit with USER_SGPR=4 (set0 + 2 PC scalars + CS_STATE_IS_COMPUTE_QUEUE=1)
+     *    verifies the emitted PM4 IB writes COMPUTE_USER_DATA_0..3 with word[3] == 1 and populates T#/V#/S#. */
+    host_mock m;
+    host_mock_init(&m);
+    nvmtl_native_async *rt = NULL;
+    CHECK(s2d_open(&m, &rt, 2000000000ull) == 0);
+    if (!rt) { host_mock_destroy(&m); return; }
+
+    uint64_t isa_va = 0;
+    CHECK(nvmtl_native_async_register_shader(rt, kSelftestExec,
+                                             (uint32_t)(sizeof kSelftestExec / sizeof kSelftestExec[0]),
+                                             &isa_va) == 0);
+
+    const uint32_t tex_w = 16u, tex_h = 16u;
+    const uint32_t tex_pitch = nvmtl_gfx11_tex_linear_pitch(tex_w, NVMTL_GFX11_TEX_FMT_RGBA32_FLOAT);
+    const size_t tex_bytes = (size_t)tex_pitch * tex_h;
+    float *tex_px = (float *)calloc(1, tex_bytes);
+    float *out_buf = (float *)calloc(256u, sizeof(float));
+    CHECK(tex_px != NULL && out_buf != NULL);
+    if (!tex_px || !out_buf) {
+        free(tex_px); free(out_buf);
+        nvmtl_native_async_close(rt);
+        host_mock_destroy(&m);
+        return;
+    }
+
+    nvmtl_native_async_buffer bufs[2];
+    memset(bufs, 0, sizeof bufs);
+    bufs[0].host = out_buf; bufs[0].size = 256u * sizeof(float); bufs[0].vmid_a = S2D_POISON_BASE + 0x1000u;
+    bufs[0].input = 0; bufs[0].output = 1;
+    bufs[1].host = tex_px; bufs[1].size = tex_bytes; bufs[1].vmid_a = S2D_POISON_BASE + 0x2000u;
+    bufs[1].input = 1; bufs[1].output = 0;
+
+    nvmtl_native_async_dispatch ad;
+    memset(&ad, 0, sizeof ad);
+    ad.d.isa = kSelftestExec;
+    ad.d.isa_dwords = (uint32_t)(sizeof kSelftestExec / sizeof kSelftestExec[0]);
+    ad.d.isa_gpu_va = isa_va;
+    ad.d.rsrc1 = 0x202C0001u;
+    ad.d.rsrc2 = 0x00000988u; /* USER_SGPR=4, TGID_X/Y_EN */
+    ad.d.rsrc3 = 0x00000030u;
+    ad.d.wave_size = 32u;
+    ad.d.tg_size[0] = 16u; ad.d.tg_size[1] = 16u; ad.d.tg_size[2] = 1u;
+    ad.d.grid[0] = 1u; ad.d.grid[1] = 1u; ad.d.grid[2] = 1u;
+    ad.set0_ptr_sgprs = 1u;
+    /* Two grid push-constant words (thread_base.x=0, thread_base.y=0) + trailing AC_UD_CS_STATE=1. */
+    ad.n_scalars = 3u;
+    ad.scalars[0] = 0u;
+    ad.scalars[1] = 0u;
+    ad.scalars[2] = NVMTL_RADV_CS_STATE_IS_COMPUTE_QUEUE_BIT;
+    ad.set0_mixed = 1;
+    ad.n_set0_entries = 3u;
+
+    ad.set0_entries[0].binding = 0u;
+    ad.set0_entries[0].kind = NVMTL_SET0_DESC_STORAGE_BUFFER;
+    ad.set0_entries[0].buffer_index = 0u;
+    ad.set0_entries[0].stride_bytes = 4u;
+
+    ad.set0_entries[1].binding = 32u;
+    ad.set0_entries[1].kind = NVMTL_SET0_DESC_SAMPLED_IMAGE;
+    ad.set0_entries[1].buffer_index = 1u;
+    ad.set0_entries[1].tex_format = NVMTL_GFX11_TEX_FMT_RGBA32_FLOAT;
+    ad.set0_entries[1].tex_width = tex_w;
+    ad.set0_entries[1].tex_height = tex_h;
+    ad.set0_entries[1].tex_row_pitch = tex_pitch;
+
+    ad.set0_entries[2].binding = 160u;
+    ad.set0_entries[2].kind = NVMTL_SET0_DESC_SAMPLER;
+    ad.set0_entries[2].buffer_index = NVMTL_NATIVE_ASYNC_UNBOUND;
+    ad.set0_entries[2].sampler.address_u = NVMTL_GFX11_WRAP_CLAMP_TO_EDGE;
+    ad.set0_entries[2].sampler.address_v = NVMTL_GFX11_WRAP_CLAMP_TO_EDGE;
+    ad.set0_entries[2].sampler.address_w = NVMTL_GFX11_WRAP_CLAMP_TO_EDGE;
+    ad.set0_entries[2].sampler.mag_filter = NVMTL_GFX11_FILTER_NEAREST;
+    ad.set0_entries[2].sampler.min_filter = NVMTL_GFX11_FILTER_NEAREST;
+    ad.set0_entries[2].sampler.mip_filter = NVMTL_GFX11_MIP_NONE;
+    ad.set0_entries[2].sampler.border_color = NVMTL_GFX11_BORDER_TRANS_BLACK;
+    ad.set0_entries[2].sampler.max_anisotropy = 1u;
+    ad.set0_entries[2].sampler.min_lod = 0.0f;
+    ad.set0_entries[2].sampler.max_lod = 15.0f;
+
+    nvmtl_native_async_submit_desc desc;
+    memset(&desc, 0, sizeof desc);
+    desc.buffers = bufs;
+    desc.n_buffers = 2u;
+    desc.dispatches = &ad;
+    desc.n_dispatches = 1u;
+
+    uint64_t seq = 0;
+    CHECK(nvmtl_native_async_submit(rt, &desc, &seq) == NVMTL_PM4_OK);
+    CHECK(seq != 0);
+    CHECK(nvmtl_native_async_wait(rt, 2000000000ull) == 0);
+
+    /* Inspect the submitted IB to verify COMPUTE_USER_DATA_0..3 carry Set-0 table ptr (low 32 bits of the
+     * high-window table BO), PC0=0, PC1=0, CS_STATE=1, and COMPUTE_USER_DATA_4 is NOT written. */
+    uint64_t high_tbl_va = 0;
+    for (uint32_t i = 0; i < m.n_bo; i++) {
+        if (m.bo[i].live && m.bo[i].high && (uint32_t)(m.bo[i].gpu_va >> 32) == NVMTL_PM4_DESC_PTR_HIGH) {
+            high_tbl_va = m.bo[i].gpu_va;
+            break;
+        }
+    }
+    CHECK(high_tbl_va != 0ull);
+    uint32_t ud[4] = { 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu };
+    for (uint32_t k = 0; k < 4u; k++)
+        CHECK(test_find_set_sh_reg(m.last_ib, m.last_ib_dwords, NVMTL_SH_COMPUTE_USER_DATA_0 + k, &ud[k]));
+    CHECK(test_find_set_sh_reg(m.last_ib, m.last_ib_dwords, NVMTL_SH_COMPUTE_USER_DATA_0 + 4u, NULL) == 0);
+    CHECK_EQ_U32(ud[0], (uint32_t)(high_tbl_va & 0xFFFFFFFFu));
+    CHECK_EQ_U32(ud[1], 0u);
+    CHECK_EQ_U32(ud[2], 0u);
+    CHECK_EQ_U32(ud[3], NVMTL_RADV_CS_STATE_IS_COMPUTE_QUEUE_BIT);
+
+    nvmtl_native_async_stats st;
+    nvmtl_native_async_stats_get(rt, &st);
+    CHECK_EQ_U32(st.dispatches_textures, 1u);
+
+    nvmtl_native_async_close(rt);
+    CHECK_EQ_U32(host_mock_live(&m), 0u);
+    host_mock_destroy(&m);
+    free(tex_px);
+    free(out_buf);
+}
+
 int main(void)
 {
     test_selection_default_is_radv();
@@ -6714,6 +7047,7 @@ int main(void)
 
     /* Stage 2 P2B: bindless-all auto-disable on NVMTL_COMPUTE_BACKEND=native & spvcache isolation. */
     test_p2b_bindless_all_and_spvcache_isolation();
+    test_p2b_tex_sample_set0_cs_state_extract_and_dispatch();
 
     if (g_failures) {
         fprintf(stderr, "\n%d of %d checks FAILED\n", g_failures, g_checks);

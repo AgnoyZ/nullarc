@@ -6431,6 +6431,7 @@ static int nvmtl_vk_native_compile_var(nvk_pipeline *p, const uint32_t tg[3])
     uint32_t *isa = NULL;
     uint32_t isa_dwords = 0, r1 = 0, r2 = 0, r3 = 0;
     uint32_t user_sgpr = 0, set0_ptr_sgprs = 0, set0_user_sgpr = 0, lds_bytes = 0;
+    uint32_t cs_state_sgprs = 0, cs_state_user_sgpr = 0;
     int rc = -1;
 
     VkShaderModuleCreateInfo smi = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0,
@@ -6529,6 +6530,10 @@ static int nvmtl_vk_native_compile_var(nvk_pipeline *p, const uint32_t tg[3])
     if (ex.abi.set0_num_sgprs != 1u && ex.abi.set0_num_sgprs != 2u) goto done;
     if (ex.abi.set0_sgpr_idx != 0) goto done;
     if (ex.abi.pc_num_sgprs != p->native_pc_count) goto done;
+    if (ex.abi.pc_num_sgprs > 0u && ex.abi.pc_sgpr_idx != (int32_t)ex.abi.set0_num_sgprs) goto done;
+    if (ex.abi.cs_state_num_sgprs > 1u) goto done;
+    if (ex.abi.cs_state_num_sgprs == 1u &&
+        ex.abi.cs_state_sgpr_idx != (int32_t)(ex.abi.set0_num_sgprs + ex.abi.pc_num_sgprs)) goto done;
     {
         nvmtl_native_shader_facts nf;
         if (!nvmtl_native_facts_from_spirv(p->native_spv, p->native_spv_len, &nf)) goto done;
@@ -6550,10 +6555,14 @@ static int nvmtl_vk_native_compile_var(nvk_pipeline *p, const uint32_t tg[3])
         nf.isa_256_aligned = 1;
         nf.set0_ptr_sgprs = ex.abi.set0_num_sgprs;
         nf.set0_user_sgpr = (uint32_t)ex.abi.set0_sgpr_idx;
+        nf.cs_state_sgprs = ex.abi.cs_state_num_sgprs;
+        nf.cs_state_user_sgpr = ex.abi.cs_state_num_sgprs ? (uint32_t)ex.abi.cs_state_sgpr_idx : 0u;
         if (nvmtl_native_abi_eligible(&nf) != NVMTL_NATIVE_OK) goto done;
         user_sgpr = ex.abi.user_sgpr;
         set0_ptr_sgprs = ex.abi.set0_num_sgprs;
         set0_user_sgpr = (uint32_t)ex.abi.set0_sgpr_idx;
+        cs_state_sgprs = ex.abi.cs_state_num_sgprs;
+        cs_state_user_sgpr = ex.abi.cs_state_num_sgprs ? (uint32_t)ex.abi.cs_state_sgpr_idx : 0u;
         lds_bytes = ex.abi.lds_size_decoded;
     }
     if (ex.shader.isa_bytes == 0 || (ex.shader.isa_bytes & 3u)) goto done;
@@ -6579,18 +6588,19 @@ done:
             v->isa = isa; v->isa_dwords = isa_dwords; v->isa_gpu_va = isa_va;
             v->rsrc1 = r1; v->rsrc2 = r2; v->rsrc3 = r3;
             v->user_sgpr = user_sgpr; v->set0_ptr_sgprs = set0_ptr_sgprs;
-            v->set0_user_sgpr = set0_user_sgpr; v->lds_bytes = lds_bytes;
+            v->set0_user_sgpr = set0_user_sgpr; v->cs_state_sgprs = cs_state_sgprs;
+            v->cs_state_user_sgpr = cs_state_user_sgpr; v->lds_bytes = lds_bytes;
             v->ready = 1;
             p->native_set0_ptr_sgprs = set0_ptr_sgprs;
             p->native_set0_user_sgpr = set0_user_sgpr;
             p->native_user_sgpr = user_sgpr;
             p->native_lds_bytes = lds_bytes;
             if (!p->native_isa_gpu_va) p->native_isa_gpu_va = isa_va;
-            nvlog("native backend: pipeline %p tg %ux%ux%u eligible %s (%u Set-0 buffers, tex 0x%x/stex 0x%x/samp 0x%x, %u pc words, USER_SGPR %u, ISA %u dwords)",
+            nvlog("native backend: pipeline %p tg %ux%ux%u eligible %s (%u Set-0 buffers, tex 0x%x/stex 0x%x/samp 0x%x, %u pc words, cs_state %u, USER_SGPR %u, ISA %u dwords)",
                   (void *)p, tg[0], tg[1], tg[2],
                   is_mixed ? "SET0_MIXED" : "SET0_STORAGE",
                   p->native_set0_bindings, p->native_set0_tex_mask, p->native_set0_stex_mask,
-                  p->native_set0_samp_mask, p->native_pc_count, user_sgpr, isa_dwords);
+                  p->native_set0_samp_mask, p->native_pc_count, cs_state_sgprs, user_sgpr, isa_dwords);
             isa = NULL;
             rc = 0;
         }
@@ -7150,6 +7160,18 @@ int nvmtl_vk_native_commit(nvmtl_drv_native_rec *rec, nvmtl_drv_complete_fn on_c
                 ad->scalars[nsc++] = block[m];
             }
             if (nsc != p->native_pc_count) built = 0;
+            if (v->cs_state_sgprs == 1u) {
+                if (v->cs_state_user_sgpr != v->set0_ptr_sgprs + nsc ||
+                    nsc >= NVMTL_PM4_MAX_USER_DATA - v->set0_ptr_sgprs) {
+                    built = 0;
+                } else {
+                    /* RADV AC_UD_CS_STATE: CS_STATE_IS_COMPUTE_QUEUE (bit 0) = 1 on IP_COMPUTE so any custom
+                     * border color bit is cleared safely on the compute queue (radv_cmd_buffer.c:3236). */
+                    ad->scalars[nsc++] = NVMTL_RADV_CS_STATE_IS_COMPUTE_QUEUE_BIT;
+                }
+            } else if (v->cs_state_sgprs != 0u) {
+                built = 0;
+            }
             ad->n_scalars = nsc;
             ad->need_barrier = rec->disp[i].need_barrier;
             ad->same_pipeline = rec->disp[i].same_pipeline;
