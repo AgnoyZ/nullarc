@@ -232,10 +232,13 @@ static void test_suite_encode_and_validate(void)
     const uint64_t solid_ps_va = 0x0000000100010300ull;
     const uint64_t rt_va       = 0x0000000100100000ull;
     const uint64_t tex_va      = 0x0000000100200000ull;
-    const uint64_t attr_va     = 0xFFFF800000100000ull;
     const uint32_t attr_bytes  = NVMTL_GFX11_ATTR_RING_DEFAULT_BYTES;
 
     for (int i = 0; i < (int)NVMTL_G05_CASE_COUNT; i++) {
+        /* Case 0 uses va_high_first = 0xFFFF800000000000 (exact live first high-window BO VA);
+         * subsequent cases step by attr_bytes to mirror nvmtl_phxn_c_bo_alloc(..., high=1). */
+        const uint64_t attr_va = 0xFFFF800000000000ull + (uint64_t)i * (uint64_t)attr_bytes;
+
         nvmtl_g05_case_spec spec;
         nvmtl_g05_get_suite_case((nvmtl_g05_suite_case_id)i, &spec);
 
@@ -262,12 +265,20 @@ static void test_suite_encode_and_validate(void)
         CHECK(vi.saw_vgt_flush);
         CHECK(vi.gs_user_data_writes == spec.layer_count * 12u);
 
-        /* Verify exact SPI_ATTRIBUTE_RING_BASE/SIZE and SPI_VS_OUT_CONFIG / SPI_PS_IN_CONTROL */
+        /* Verify exact SPI_ATTRIBUTE_RING_BASE (VA[47:16] = 0x8000xxxx per ac_cmdbuf_cp.c:306),
+         * SPI_ATTRIBUTE_RING_SIZE, SPI_VS_OUT_CONFIG, PA_CL_VS_OUT_CNTL, and SPI_PS_INPUT_CNTL_0 */
         uint32_t reg_val = 0u;
+        CHECK(find_last_reg_write(ib.buf, ib.ndw, NVMTL_R_031110_SPI_GS_THROTTLE_CNTL1, &reg_val));
+        CHECK_EQ_U32(reg_val, NVMTL_GFX11_SPI_GS_THROTTLE_CNTL1_VAL);
+        CHECK(find_last_reg_write(ib.buf, ib.ndw, NVMTL_R_031114_SPI_GS_THROTTLE_CNTL2, &reg_val));
+        CHECK_EQ_U32(reg_val, NVMTL_GFX11_SPI_GS_THROTTLE_CNTL2_VAL);
         CHECK(find_last_reg_write(ib.buf, ib.ndw, NVMTL_R_031118_SPI_ATTRIBUTE_RING_BASE, &reg_val));
-        CHECK_EQ_U32(reg_val, (uint32_t)((attr_va & 0xFFFFFFFFull) >> 16));
+        CHECK_EQ_U32(reg_val, (uint32_t)(attr_va >> 16));
+        CHECK_EQ_U32(reg_val >> 16, 0x8000u);
         CHECK(find_last_reg_write(ib.buf, ib.ndw, NVMTL_R_03111C_SPI_ATTRIBUTE_RING_SIZE, &reg_val));
         CHECK_EQ_U32(reg_val, ((attr_bytes >> 16) - 1u) | NVMTL_S_03111C_L1_POLICY(1u));
+        CHECK(find_last_reg_write(ib.buf, ib.ndw, NVMTL_R_02881C_PA_CL_VS_OUT_CNTL, &reg_val));
+        CHECK_EQ_U32(reg_val, 0x00000000u);
         CHECK(find_last_reg_write(ib.buf, ib.ndw, NVMTL_R_0286C4_SPI_VS_OUT_CONFIG, &reg_val));
         CHECK_EQ_U32(reg_val, 0x00000000u); /* VS_EXPORT_COUNT=0 (1 param), NO_PC_EXPORT=0 */
         CHECK(find_last_reg_write(ib.buf, ib.ndw, NVMTL_R_028644_SPI_PS_INPUT_CNTL_0, &reg_val));
@@ -354,6 +365,36 @@ static void test_negative_fail_closed(void)
     CHECK_EQ_U32(nvmtl_gfx11_encode_render_ib(&ib, &g0_draw), NVMTL_GFX11_RENDER_OK);
     nvmtl_g05_validate_info vi;
     CHECK_EQ_U32(nvmtl_g05_validate_pass_ib(ib.buf, ib.ndw, 1, &vi), NVMTL_GFX11_RENDER_ERR_VALIDATE);
+
+    /* Validator rejects a corrupted SPI_ATTRIBUTE_RING_BASE (zero or missing high-window 0x8000 upper 16 bits,
+     * regression test for Wave 4 dw=510 bug where (attr_va & 0xFFFFFFFF) >> 16 dropped VA[47:32]). */
+    nvmtl_gfx11_ib_init(&ib, words, 1024u);
+    CHECK_EQ_U32(nvmtl_g05_encode_pass_ib(&ib, &pass), NVMTL_GFX11_RENDER_OK);
+    size_t ring_base_dw = 0u;
+    for (size_t pos = 0u; pos + 6u <= ib.ndw; ) {
+        const uint32_t hdr = ib.buf[pos];
+        const uint32_t op = (hdr >> 8) & 0xFFu;
+        const uint32_t cnt = (hdr >> 16) & 0x3FFFu;
+        const uint32_t payload = (op == NVMTL_GFX11_PKT3_NOP && cnt == 0x3FFFu) ? 0u : (cnt + 1u);
+        if (op == NVMTL_GFX11_PKT3_SET_UCONFIG_REG && payload == 5u &&
+            NVMTL_GFX11_UCONFIG_REG_BASE + ((ib.buf[pos + 1u] & 0xFFFFu) << 2) == NVMTL_R_031110_SPI_GS_THROTTLE_CNTL1) {
+            ring_base_dw = pos + 4u; /* +0=hdr, +1=idx, +2=CNTL1, +3=CNTL2, +4=RING_BASE */
+            break;
+        }
+        pos += 1u + payload;
+    }
+    CHECK(ring_base_dw != 0u);
+    const uint32_t saved_ring_base = ib.buf[ring_base_dw];
+    CHECK_EQ_U32(saved_ring_base, 0x80000010u);
+    /* Corrupted to truncated low-32 shift 0x00000010 (missing 0x8000 high-window bits) -> MUST FAIL */
+    ib.buf[ring_base_dw] = 0x00000010u;
+    CHECK_EQ_U32(nvmtl_g05_validate_pass_ib(ib.buf, ib.ndw, 1, &vi), NVMTL_GFX11_RENDER_ERR_VALIDATE);
+    /* Corrupted to 0x00000000 -> MUST FAIL */
+    ib.buf[ring_base_dw] = 0x00000000u;
+    CHECK_EQ_U32(nvmtl_g05_validate_pass_ib(ib.buf, ib.ndw, 1, &vi), NVMTL_GFX11_RENDER_ERR_VALIDATE);
+    /* Restored -> PASS */
+    ib.buf[ring_base_dw] = saved_ring_base;
+    CHECK_EQ_U32(nvmtl_g05_validate_pass_ib(ib.buf, ib.ndw, 1, &vi), NVMTL_GFX11_RENDER_OK);
 }
 
 /* 6. Software compositor golden math: nearest 1:1, scissor preservation, premul + srcalpha blend, bilinear scale + padding */
