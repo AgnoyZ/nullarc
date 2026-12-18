@@ -56,6 +56,17 @@ air_nir_gpu_info(void)
 
 static bool lower_top_level_returns(nir_shader *nir);
 static bool lower_fcanonicalize(nir_shader *nir);
+static bool lower_gfx_attr_ring_and_frag_coord(nir_shader *nir, const air_nir_shader *sh);
+
+static enum ac_hw_stage
+hw_stage_for_shader(const air_nir_shader *sh)
+{
+   if (sh->stage == AIR_NIR_STAGE_VERTEX)
+      return AC_HW_NEXT_GEN_GEOMETRY_SHADER;
+   if (sh->stage == AIR_NIR_STAGE_FRAGMENT)
+      return AC_HW_PIXEL_SHADER;
+   return AC_HW_COMPUTE_SHADER;
+}
 
 /* The shared-memory type layout RADV uses for compute (radv_shader.c:334). It is a pure function of the GLSL
  * type, so it is reproduced here rather than linked: this keeps the boundary to libamd_common's compiler half
@@ -185,25 +196,65 @@ air_nir_lower(air_nir_shader *sh, unsigned upto, unsigned omit,
       switch ((pass_index)i) {
       case PASS_SYSVAL:
          progress = nir_lower_system_values(nir);
-         {
+         if (sh->stage == AIR_NIR_STAGE_COMPUTE) {
             nir_lower_compute_system_values_options csv = {0};
             /* The front end reads local ids as a vector, so the index form is not required; leaving this false
              * keeps the ISA shape the Phase 0 report measured. */
             csv.lower_local_invocation_index = false;
             progress |= nir_lower_compute_system_values(nir, &csv);
+         } else if (sh->stage == AIR_NIR_STAGE_VERTEX) {
+            /* GFX11 NGG-VS passthrough lowering (matching G0.5 quad VS & RADV radv_shader.c:1068):
+             * emits `exp prim` + `exp pos0` + attribute-ring `buffer_store_dwordx4` for VARYING_SLOT_VAR0..N. */
+            uint8_t param_offsets[NUM_TOTAL_VARYING_SLOTS];
+            memset(param_offsets, AC_EXP_PARAM_UNDEFINED, sizeof param_offsets);
+            for (unsigned o = 0; o < sh->num_out_meta; o++) {
+               if (sh->out_meta[o].kind == AIR_OUT_VARYING && sh->out_meta[o].varying_idx < 16)
+                  param_offsets[VARYING_SLOT_VAR0 + sh->out_meta[o].varying_idx] =
+                     (uint8_t)sh->out_meta[o].varying_idx;
+            }
+            ac_nir_lower_ngg_options ngg_opts = {0};
+            ngg_opts.compiler_info = &gpu_info()->compiler_info;
+            ngg_opts.max_workgroup_size = 128;
+            ngg_opts.wave_size = 32;
+            ngg_opts.vs_output_param_offset = param_offsets;
+            ngg_opts.has_param_exports = (sh->vs_num_params > 0);
+            ngg_opts.can_cull = false;
+            ngg_opts.num_vertices_per_primitive = 3;
+            ngg_opts.early_prim_export = true;
+            ngg_opts.passthrough = true;
+            uint32_t lds_vtx_size = 0;
+            uint8_t lds_scratch_size = 0;
+            progress |= ac_nir_lower_ngg_nogs(nir, &ngg_opts, &lds_vtx_size, &lds_scratch_size);
+         } else if (sh->stage == AIR_NIR_STAGE_FRAGMENT) {
+            /* GFX11 PS early + late + FS input load lowering (matching G0.5 textured PS & RADV). */
+            ac_nir_lower_ps_early_options early_opts = {0};
+            early_opts.msaa_disabled = true;
+            early_opts.color_mask = 0xFu;
+            progress |= ac_nir_lower_ps_early(nir, &early_opts);
+
+            ac_nir_lower_ps_late_options late_opts = {0};
+            late_opts.gfx_level = GFX11;
+            late_opts.use_aco = true;
+            late_opts.uses_discard = sh->ps_has_discard;
+            late_opts.spi_shader_col_format = sh->ps_spi_col_format;
+            progress |= ac_nir_lower_ps_late(nir, &late_opts);
+
+            progress |= ac_nir_lower_fs_input_loads(nir, &sh->args);
          }
          break;
 
       case PASS_ARGS: {
+         if (sh->stage != AIR_NIR_STAGE_COMPUTE)
+            progress |= lower_gfx_attr_ring_and_frag_coord(nir, sh);
          const ac_nir_lower_intrinsics_to_args_options args_opts = {
             .gfx_level = GFX11,
-            .hw_stage = AC_HW_COMPUTE_SHADER,
+            .hw_stage = hw_stage_for_shader(sh),
             .wave_size = 32,
             .workgroup_size = sh->workgroup_size[0] * sh->workgroup_size[1] * sh->workgroup_size[2],
             .use_llvm = false,
             .load_grid_size_from_user_sgpr = true,
          };
-         progress = ac_nir_lower_intrinsics_to_args(nir, &sh->args, &args_opts);
+         progress |= ac_nir_lower_intrinsics_to_args(nir, &sh->args, &args_opts);
          break;
       }
 
@@ -233,7 +284,7 @@ air_nir_lower(air_nir_shader *sh, unsigned upto, unsigned omit,
          const unsigned wg_threads = sh->workgroup_size[0] * (sh->workgroup_size[1] * sh->workgroup_size[2]);
          const ac_nir_lower_intrinsics_to_args_options post_sg_opts = {
             .gfx_level = GFX11,
-            .hw_stage = AC_HW_COMPUTE_SHADER,
+            .hw_stage = hw_stage_for_shader(sh),
             .wave_size = 32,
             .workgroup_size = wg_threads,
             .use_llvm = false,
@@ -397,6 +448,44 @@ air_nir_lower(air_nir_shader *sh, unsigned upto, unsigned omit,
    (void)err;
    (void)err_len;
    return AIR_NIR_OK;
+}
+
+/* Lower GFX11 graphics ABI intrinsics not handled by ac_nir_lower_intrinsics_to_args:
+ *   - nir_intrinsic_load_ring_attr_amd -> USER_DATA 4-dword GFX11 attribute-ring V# (`sh->attr_ring_arg`)
+ *   - nir_intrinsic_load_frag_coord    -> vec4(frag_pos[0], frag_pos[1], frag_pos[2], frag_pos[3])
+ *   - nir_intrinsic_load_frag_coord_w  -> frcp(frag_pos[3]) */
+static bool
+lower_gfx_attr_ring_and_frag_coord(nir_shader *nir, const air_nir_shader *sh)
+{
+   bool progress = false;
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr_safe(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            nir_builder b = nir_builder_at(nir_before_instr(instr));
+            nir_def *rep = NULL;
+            if (intr->intrinsic == nir_intrinsic_load_ring_attr_amd && sh->vs_has_attr_ring) {
+               rep = ac_nir_load_arg(&b, &sh->args, sh->attr_ring_arg);
+            } else if (intr->intrinsic == nir_intrinsic_load_frag_coord && sh->stage == AIR_NIR_STAGE_FRAGMENT) {
+               nir_def *fx = ac_nir_load_arg(&b, &sh->args, sh->args.frag_pos[0]);
+               nir_def *fy = ac_nir_load_arg(&b, &sh->args, sh->args.frag_pos[1]);
+               nir_def *fz = ac_nir_load_arg(&b, &sh->args, sh->args.frag_pos[2]);
+               nir_def *fw = ac_nir_load_arg(&b, &sh->args, sh->args.frag_pos[3]);
+               rep = nir_vec4(&b, fx, fy, fz, fw);
+            } else if (intr->intrinsic == nir_intrinsic_load_frag_coord_w && sh->stage == AIR_NIR_STAGE_FRAGMENT) {
+               rep = nir_frcp(&b, ac_nir_load_arg(&b, &sh->args, sh->args.frag_pos[3]));
+            }
+            if (rep) {
+               nir_def_rewrite_uses(&intr->def, rep);
+               nir_instr_remove(instr);
+               progress = true;
+            }
+         }
+      }
+   }
+   return nir_progress(progress, nir_shader_get_entrypoint(nir), nir_metadata_control_flow);
 }
 
 /* Fold every nir_op_fcanonicalize away, which is legal exactly when the shader flushes denormals to zero for the
@@ -657,6 +746,98 @@ derive_rsrc(struct ac_shader_config *config, const struct ac_shader_args *args, 
                        ac_get_instr_prefetch_size(GFX11, 3, exec_size));
 }
 
+/* Derive GFX11 NGG-VS (`SPI_SHADER_PGM_RSRC1..4_GS`) and PS (`SPI_SHADER_PGM_RSRC1..4_PS`) register words
+ * matching RADV (`radv_shader.c:1875-2075, 2314-2591`) and Native Render G0/G0.5 (`nvmtl_native_render_g05.c`). */
+static void
+derive_gfx_rsrc_and_meta(const air_nir_shader *sh, struct ac_shader_config *config, unsigned wave_size,
+                         unsigned exec_size, bool wgp_mode, air_nir_stats *stats)
+{
+   const struct radeon_info *info = gpu_info();
+   const bool scratch_en = config->scratch_bytes_per_wave > 0;
+   const unsigned num_shared_vgpr_blocks = config->num_shared_vgprs / 8;
+   unsigned num_input_vgprs = sh->args.num_vgprs_used;
+   if (sh->stage == AIR_NIR_STAGE_FRAGMENT)
+      num_input_vgprs = ac_get_fs_input_vgpr_cnt(config);
+   const unsigned num_vgprs = MAX2(MAX2(config->num_vgprs, num_input_vgprs), 1u);
+   const unsigned num_sgprs = MAX2(config->num_sgprs, sh->args.num_sgprs_used + 2 + 3);
+   config->num_vgprs = num_vgprs;
+   config->num_sgprs = num_sgprs;
+
+   const unsigned inst_pref = ac_get_instr_prefetch_size(GFX11, 3, exec_size);
+   const unsigned lds_alloc = ac_shader_encode_lds_size(
+      config->lds_size, GFX11, sh->stage == AIR_NIR_STAGE_FRAGMENT ? MESA_SHADER_FRAGMENT : MESA_SHADER_VERTEX);
+
+   config->rsrc1 = S_00B848_VGPRS((num_vgprs - 1) / (wave_size == 32 ? 8 : 4)) |
+                   S_00B848_DX10_CLAMP(1) |
+                   S_00B848_FLOAT_MODE(config->float_mode);
+   config->rsrc2 = S_00B12C_USER_SGPR(sh->num_user_sgprs) |
+                   S_00B12C_SCRATCH_EN(scratch_en) |
+                   S_00B22C_USER_SGPR_MSB_GFX10(sh->num_user_sgprs >> 5) |
+                   S_00B22C_SHARED_VGPR_CNT(num_shared_vgpr_blocks);
+
+   uint32_t rsrc3 = 0, rsrc4 = 0;
+   if (sh->stage == AIR_NIR_STAGE_VERTEX) {
+      const unsigned es_vgpr_comp_cnt = sh->vs_needs_instance_id ? 3u : 0u;
+      const unsigned gs_vgpr_comp_cnt = 0u; /* passthrough prim in v0 */
+      config->rsrc1 |= S_00B228_MEM_ORDERED(config->mem_ordered) |
+                       S_00B228_GS_VGPR_COMP_CNT(gs_vgpr_comp_cnt) |
+                       S_00B228_WGP_MODE(wgp_mode);
+      config->rsrc2 |= S_00B22C_ES_VGPR_COMP_CNT(es_vgpr_comp_cnt) |
+                       S_00B22C_LDS_SIZE(lds_alloc);
+
+      unsigned late_alloc_wave64 = 0, cu_mask = 0;
+      ac_compute_late_alloc(info, true, false, scratch_en, &late_alloc_wave64, &cu_mask);
+      rsrc3 = S_00B21C_CU_EN(cu_mask) | S_00B21C_WAVE_LIMIT(0x3Fu);
+      rsrc4 = S_00B204_CU_EN_GFX11(0x1u) |
+              S_00B204_SPI_SHADER_LATE_ALLOC_GS_GFX10(late_alloc_wave64) |
+              S_00B204_INST_PREF_SIZE(inst_pref);
+
+      if (stats) {
+         const unsigned nparams = MAX2(sh->vs_num_params, 1u);
+         const bool no_pc_export = (sh->vs_num_params == 0u);
+         const bool writes_psiz = (sh->nir->info.outputs_written & VARYING_BIT_PSIZ) != 0;
+         stats->rsrc4 = rsrc4;
+         stats->spi_vs_out_config = S_0286C4_VS_EXPORT_COUNT(nparams - 1u) |
+                                    S_0286C4_NO_PC_EXPORT(no_pc_export);
+         stats->spi_shader_pos_format =
+            S_02870C_POS0_EXPORT_FORMAT(V_02870C_SPI_SHADER_4COMP) |
+            S_02870C_POS1_EXPORT_FORMAT(writes_psiz ? V_02870C_SPI_SHADER_4COMP : V_02870C_SPI_SHADER_NONE);
+         stats->pa_cl_vs_out_cntl =
+            S_02881C_USE_VTX_POINT_SIZE(writes_psiz) |
+            S_02881C_VS_OUT_MISC_VEC_ENA(writes_psiz) |
+            S_02881C_VS_OUT_MISC_SIDE_BUS_ENA(writes_psiz);
+         stats->vs_param_exports = sh->vs_num_params;
+         stats->vs_has_attr_ring = sh->vs_has_attr_ring ? 1u : 0u;
+      }
+   } else if (sh->stage == AIR_NIR_STAGE_FRAGMENT) {
+      config->rsrc1 |= S_00B028_MEM_ORDERED(config->mem_ordered);
+      rsrc3 = S_00B01C_CU_EN(0x003Fu) | S_00B01C_WAVE_LIMIT_GFX7(0x3Fu) | S_00B01C_LDS_GROUP_SIZE_GFX11(1u);
+      rsrc4 = S_00B004_CU_EN(0u) | S_00B004_INST_PREF_SIZE(inst_pref);
+
+      if (stats) {
+         const bool param_gen = (!sh->ps_num_interp && config->lds_size > 0);
+         stats->rsrc4 = rsrc4;
+         stats->spi_ps_input_ena = sh->ps_input_ena;
+         stats->spi_ps_input_addr = sh->ps_input_addr;
+         stats->spi_ps_in_control = S_0286D8_NUM_INTERP(sh->ps_num_interp) |
+                                    S_0286D8_PS_W32_EN(wave_size == 32) |
+                                    S_0286D8_PARAM_GEN(param_gen);
+         stats->spi_shader_col_format = sh->ps_spi_col_format;
+         stats->cb_shader_mask = S_02823C_OUTPUT0_ENABLE(0xFu);
+         stats->spi_baryc_cntl = S_0286E0_POS_FLOAT_LOCATION(sh->ps_uses_frag_coord ? 0u : 2u) |
+                                 S_0286E0_FRONT_FACE_ALL_BITS(0u);
+         stats->db_shader_control = S_02880C_KILL_ENABLE(sh->ps_has_discard ? 1u : 0u) |
+                                    S_02880C_Z_ORDER(V_02880C_EARLY_Z_THEN_LATE_Z) |
+                                    S_02880C_CONSERVATIVE_Z_EXPORT(V_02880C_EXPORT_ANY_Z);
+         stats->n_ps_input_cntl = sh->ps_num_interp;
+         for (unsigned i = 0; i < sh->ps_num_interp && i < 16; i++)
+            stats->ps_input_cntl[i] = sh->ps_input_cntl[i];
+         stats->has_discard = sh->ps_has_discard ? 1u : 0u;
+      }
+   }
+   config->rsrc3 = rsrc3;
+}
+
 int
 air_nir_to_isa(air_nir_shader *sh, void **isa, size_t *isa_len, air_nir_stats *stats,
                char *err, size_t err_len)
@@ -678,17 +859,20 @@ air_nir_to_isa(air_nir_shader *sh, void **isa, size_t *isa_len, air_nir_stats *s
    nir_shader *nir = sh->nir;
 
    struct aco_shader_info ac_info = {0};
-   ac_info.hw_stage = AC_HW_COMPUTE_SHADER;
+   ac_info.hw_stage = hw_stage_for_shader(sh);
    ac_info.wave_size = 32;
    /* The total threads in the group: what ACO's wave-count and LDS-per-wave decisions need, and what a
     * 2D or 3D workgroup makes different from its x dimension. */
    ac_info.workgroup_size = sh->workgroup_size[0] * sh->workgroup_size[1] * sh->workgroup_size[2];
    ac_info.lds_size = nir->info.shared_size;
+   if (sh->stage == AIR_NIR_STAGE_FRAGMENT) {
+      ac_info.ps.num_inputs = sh->ps_num_interp;
+      ac_info.ps.spi_ps_input_ena = sh->ps_input_ena;
+      ac_info.ps.spi_ps_input_addr = sh->ps_input_addr;
+   }
 
-   /* radv_should_use_wgp_mode(): a compute shader with no LDS uses WGP mode. The reduce kernel has LDS, so it
-    * does not; that is the same rule the SPIR-V path's extraction follows (its RSRC1 has WGP_MODE clear for
-    * wave32_reduce_u32 and set for vecadd). */
-   bool wgp_mode = nir->info.shared_size == 0;
+   /* radv_should_use_wgp_mode(): compute without LDS and GFX11 NGG-VS use WGP mode; PS does not. */
+   bool wgp_mode = (sh->stage == AIR_NIR_STAGE_FRAGMENT) ? false : (nir->info.shared_size == 0);
 
    struct aco_compiler_options ac_opts = {0};
    ac_opts.compiler_info = &info->compiler_info;
@@ -791,36 +975,38 @@ air_nir_to_isa(air_nir_shader *sh, void **isa, size_t *isa_len, air_nir_stats *s
     * system value: workgroup_id (TGID_X/Y/Z enables) and local_invocation_id (TIDIG_COMP_CNT = dimensions - 1).
     * Enabling only component 0 left 2-D kernels with TGID_Y_EN=0 and TIDIG_COMP_CNT=0, so the hardware never
     * populated workgroup_id.y or local_invocation_id.y (matmul_128_f32 computed with y=0 on live 780M). */
-   bool uses_block_id[3] = {false, false, false};
-   bool uses_thread_id[3] = {false, false, false};
-   for (unsigned i = 0; i < sh->num_arg_meta; i++) {
-      unsigned comps = air_nir_arg_type_components(&sh->arg_meta[i]);
-      if (comps == 0)
-         comps = 1;
-      if (comps > 3)
-         comps = 3;
-      switch (sh->arg_meta[i].kind) {
-      case AIR_ARG_TG_POS:
-         for (unsigned d = 0; d < comps; d++)
-            uses_block_id[d] = true;
-         break;
-      case AIR_ARG_THREAD_POS_GRID:
-         /* load_global_invocation_id expands to workgroup_id * group_size + local_id, so both are read. */
-         for (unsigned d = 0; d < comps; d++) {
-            uses_block_id[d] = true;
-            uses_thread_id[d] = true;
+   if (sh->stage == AIR_NIR_STAGE_COMPUTE) {
+      bool uses_block_id[3] = {false, false, false};
+      bool uses_thread_id[3] = {false, false, false};
+      for (unsigned i = 0; i < sh->num_arg_meta; i++) {
+         unsigned comps = air_nir_arg_type_components(&sh->arg_meta[i]);
+         if (comps == 0)
+            comps = 1;
+         if (comps > 3)
+            comps = 3;
+         switch (sh->arg_meta[i].kind) {
+         case AIR_ARG_TG_POS:
+            for (unsigned d = 0; d < comps; d++)
+               uses_block_id[d] = true;
+            break;
+         case AIR_ARG_THREAD_POS_GRID:
+            /* load_global_invocation_id expands to workgroup_id * group_size + local_id, so both are read. */
+            for (unsigned d = 0; d < comps; d++) {
+               uses_block_id[d] = true;
+               uses_thread_id[d] = true;
+            }
+            break;
+         case AIR_ARG_THREAD_POS:
+            for (unsigned d = 0; d < comps; d++)
+               uses_thread_id[d] = true;
+            break;
+         default:
+            break;
          }
-         break;
-      case AIR_ARG_THREAD_POS:
-         for (unsigned d = 0; d < comps; d++)
-            uses_thread_id[d] = true;
-         break;
-      default:
-         break;
       }
+      derive_rsrc(&cap.config, &sh->args, sh->num_user_sgprs, cap.wave_size, cap.exec_size, wgp_mode,
+                  uses_block_id, uses_thread_id);
    }
-   derive_rsrc(&cap.config, &sh->args, sh->num_user_sgprs, cap.wave_size, cap.exec_size, wgp_mode,
-               uses_block_id, uses_thread_id);
 
    /* Hand back the real instructions only. */
    uint32_t *code = malloc(real_dw * sizeof(uint32_t));
@@ -831,6 +1017,10 @@ air_nir_to_isa(air_nir_shader *sh, void **isa, size_t *isa_len, air_nir_stats *s
 
    if (stats) {
       memset(stats, 0, sizeof *stats);
+      stats->stage = sh->stage;
+      stats->has_textures = sh->has_textures ? 1u : 0u;
+      if (sh->stage != AIR_NIR_STAGE_COMPUTE)
+         derive_gfx_rsrc_and_meta(sh, &cap.config, cap.wave_size, cap.exec_size, wgp_mode, stats);
       stats->instructions = real_dw;
       stats->vgprs = cap.config.num_vgprs;
       stats->sgprs = cap.config.num_sgprs;
