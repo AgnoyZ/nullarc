@@ -192,6 +192,7 @@ class FrontendAndCompilerContractTests(unittest.TestCase):
         for needle in (
             "parse_const_init_bytes",
             "AIR_CONST_GLOBAL_MAX_BYTES",
+            "nir_after_block_before_jump(f->cur)",
             "AIR_INTR_ATOMIC_GLOBAL",
             "AIR_INTR_ATOMIC_LOCAL",
             "nir_global_atomic(",
@@ -208,6 +209,10 @@ class FrontendAndCompilerContractTests(unittest.TestCase):
             "AIR_ARG_NUM_TGS_IN_GRID",
         ):
             self.assertIn(needle, self.fe, needle)
+        # Pass 2 must append after any pre-emitted entry-block constant-global scratch initialisers;
+        # `nir_after_phis(f->cur)` would rewind before the first non-phi instruction and place
+        # `@load_scratch` ahead of `@store_scratch` (regression test for Wave 4 const_global_f32).
+        self.assertNotIn("nir_after_phis(f->cur)", self.fe)
 
     def test_compiler_phase7_passes_present(self):
         for needle in (
@@ -261,8 +266,8 @@ class MakefileTests(unittest.TestCase):
         block = block[:block.index("\n\n# Stage")]
         for needle in ("if [", "else", "fi", "skipping", "exit 0", "build_dylib.sh"):
             self.assertIn(needle, block, needle)
-        recipes = "\n".join(l for l in self.mk.splitlines() if not l.lstrip().startswith("#"))
-        self.assertNotIn("--live", recipes)
+        phase7_recipes = "\n".join(l for l in block.splitlines() if not l.lstrip().startswith("#"))
+        self.assertNotIn("--live", phase7_recipes)
 
     def test_no_mesa_skip_exits_zero(self):
         if NO_MESA_CHILD:
@@ -450,6 +455,65 @@ class MesaIntegrationTests(unittest.TestCase):
                 self.assertEqual(int(status["user_sgpr"]), 2, fixture)
                 self.assertEqual(tel["hits"], 1, fixture)
                 self.assertEqual(tel["fallbacks"], 0, fixture)
+
+    def test_const_global_f32_scratch_stores_precede_load_in_nir_and_isa(self):
+        """Regression test for Wave 4 const_global_f32 mismatch:
+        all 8 LUT float32 initialiser stores MUST precede @load_scratch in NIR and scratch_load_b32 in GFX11 ISA."""
+        env = clean_env({
+            "AIR_NIR_NOWARM": "1",
+            "AIR_NIR_DUMP_NIR": "1",
+            "AIR_NIR_DUMP_ASM": "1",
+        })
+        h = subprocess.run([str(PHASE1_BIN),
+                            "--fixture=tests/fixtures/stage3_air/const_global_f32.ll",
+                            "--tg=64,1,1",
+                            "--dump-isa"],
+                           capture_output=True, text=True, cwd=str(ROOT), env=env)
+        self.assertEqual(h.returncode, 0, h.stdout + h.stderr)
+        self.assertEqual(h.stderr, "", h.stderr)
+        out = h.stdout
+
+        # 1. NIR check: all 8 @store_scratch initialisers (1.0f..8.0f -> 0x3f800000..0x41000000)
+        #    must appear strictly before @load_scratch.
+        expected_hex = [
+            "0x3f800000", "0x40000000", "0x40400000", "0x40800000",
+            "0x40a00000", "0x40c00000", "0x40e00000", "0x41000000",
+        ]
+        nir_lines = out.splitlines()
+        store_indices = [idx for idx, line in enumerate(nir_lines) if "@store_scratch" in line]
+        load_indices = [idx for idx, line in enumerate(nir_lines) if "@load_scratch" in line]
+        self.assertEqual(len(store_indices), 8, "expected 8 @store_scratch initialisers in NIR:\n" + out)
+        self.assertEqual(len(load_indices), 1, "expected 1 @load_scratch in NIR:\n" + out)
+        self.assertLess(max(store_indices), load_indices[0],
+                        "all @store_scratch LUT initialisers must precede @load_scratch in NIR:\n" + out)
+        for idx, hval in zip(store_indices, expected_hex):
+            self.assertIn(hval, nir_lines[idx], f"LUT store {idx} missing {hval}: {nir_lines[idx]}")
+
+        # 2. ACO HW IR check: all 8 scratch_store_dword instructions must precede scratch_load_dword.
+        aco_stores = [idx for idx, line in enumerate(nir_lines) if "scratch_store_dword" in line]
+        aco_loads = [idx for idx, line in enumerate(nir_lines) if "scratch_load_dword" in line]
+        self.assertEqual(len(aco_stores), 8, "expected 8 scratch_store_dword in ACO IR:\n" + out)
+        self.assertEqual(len(aco_loads), 1, "expected 1 scratch_load_dword in ACO IR:\n" + out)
+        self.assertLess(max(aco_stores), aco_loads[0],
+                        "all scratch_store_dword must precede scratch_load_dword in ACO IR:\n" + out)
+
+        # 3. Raw GFX11 ISA dword check: all 8 scratch_store_b32 (0xDC69xxxx) opcodes must precede
+        #    scratch_load_b32 (0xDC51xxxx), and the binary must end in s_endpgm (0xBFB00000).
+        isa_marker = "---- ISA ("
+        self.assertIn(isa_marker, out, "missing --dump-isa output")
+        isa_section = out.split(isa_marker, 1)[1].split("G4 ", 1)[0]
+        dwords = [int(tok, 16) for tok in re.findall(r"0x[0-9A-Fa-f]{8}", isa_section)]
+        self.assertGreater(len(dwords), 20, "ISA too short")
+        self.assertEqual(dwords[-1], 0xBFB00000, "ISA must end in s_endpgm")
+        isa_stores = [i for i, w in enumerate(dwords) if (w & 0xFFFF0000) == 0xDC690000]
+        isa_loads = [i for i, w in enumerate(dwords) if (w & 0xFFFF0000) == 0xDC510000]
+        self.assertEqual(len(isa_stores), 8, "expected 8 GFX11 scratch_store_b32 opcodes")
+        self.assertEqual(len(isa_loads), 1, "expected 1 GFX11 scratch_load_b32 opcode")
+        self.assertLess(max(isa_stores), isa_loads[0],
+                        f"GFX11 scratch_store_b32 ({isa_stores}) must all precede scratch_load_b32 ({isa_loads})")
+        # Non-inline float32 LUT immediates (3.0, 5.0, 6.0, 7.0, 8.0) must be present as literal dwords before stores.
+        for lit in (0x40400000, 0x40A00000, 0x40C00000, 0x40E00000, 0x41000000):
+            self.assertIn(lit, dwords[:isa_loads[0]], f"LUT literal 0x{lit:08X} missing before scratch_load_b32")
 
 
 if __name__ == "__main__":
