@@ -2025,3 +2025,28 @@ check-native-blit-compile:
 test-native-blit: $(TEST_BIN_DIR)/test_native_blit
 	ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_native_blit
 # ---- End Native Compute P3 ----
+
+# ---- Native Render G0 Prototype (Item 116): standalone GFX11 IP_GFX offscreen PM4 encoder & probe ----
+# Strictly offline: pure C11, ZERO Objective-C, ZERO Vulkan, ZERO IOKit, ZERO GPU submissions, ZERO WindowServer.
+$(TEST_BIN_DIR)/test_native_render_g0: tests/test_native_render_g0.c \
+        src/nmplugin/nvmtl_pm4_gfx11_render.h src/nmplugin/nvmtl_pm4_gfx11_render.c Makefile | $(TEST_BIN_DIR)
+	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
+	    -fno-sanitize-recover=all -Isrc/nmplugin $< src/nmplugin/nvmtl_pm4_gfx11_render.c -o $@
+
+build/native_render_g0_probe: tools/native_render_g0_probe.c \
+        src/nmplugin/nvmtl_pm4_gfx11_render.h src/nmplugin/nvmtl_pm4_gfx11_render.c | build
+	$(CC) -std=c11 -Wall -Wextra -Werror -O2 -Isrc/nmplugin \
+	    tools/native_render_g0_probe.c src/nmplugin/nvmtl_pm4_gfx11_render.c -o $@
+
+.PHONY: check-native-render-g0-compile test-native-render-g0
+check-native-render-g0-compile:
+	$(CC) -std=c11 -Wall -Wextra -Werror -Isrc/nmplugin -fsyntax-only src/nmplugin/nvmtl_pm4_gfx11_render.c
+	$(CC) -std=c11 -Wall -Wextra -Werror -Isrc/nmplugin -fsyntax-only tools/native_render_g0_probe.c
+	$(CC) -std=c11 -Wall -Wextra -Werror -Isrc/nmplugin -fsyntax-only tests/test_native_render_g0.c
+	@echo "check-native-render-g0-compile: OK (3 pure-C11 TUs, -Wall -Wextra -Werror, 0 warnings)"
+
+test-native-render-g0: $(TEST_BIN_DIR)/test_native_render_g0 build/native_render_g0_probe
+	$(TEST_BIN_DIR)/test_native_render_g0
+	./build/native_render_g0_probe --dry-run
+	@echo "test-native-render-g0: OK (ASan+UBSan unit suite + dry-run probe, 0 GPU submissions)"
+# ---- End Native Render G0 Prototype ----
