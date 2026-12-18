@@ -6503,6 +6503,69 @@ static void nvmtl_buffer_sync_out(NVMTLBuffer *b)
 
 #pragma mark - Stage 2D opt-in native completion
 
+/* Drain earlier pending RADV command buffers on the same MTLCommandQueue before submitting a native
+ * command buffer directly onto the VMID B MEC ring.
+ *
+ * Why this fence is required (Item 145):
+ *   RADV command buffers execute asynchronously on the `nvmtl.execution` GCD worker ordered by
+ *   `_queue->_reservations`. Native command buffers (both `NVMTL_BLIT_BACKEND=native` and
+ *   `NVMTL_COMPUTE_BACKEND=native`) bypass `_queue->_reservations` and submit immediately on the
+ *   calling thread to `nvmtl_native_async`.
+ *   Consider `cb1` (native blit) -> `cb2` (RADV compute) -> `cb3` (native blit) committed back-to-back
+ *   on one queue without waiting between commits:
+ *     1. `cb1` submits to MEC (holds `in_flight_native_refs=1` on bufA).
+ *     2. `cb2` enters `nvmtl_pending_buffers` and dispatches asynchronously to `nvmtl.execution`; on
+ *        return from `[cb2 commit]`, `nvmtl_native_radv_before` has not yet run (or is blocked waiting
+ *        for `cb1` on bufA), so `in_flight_radv_refs` on bufB is STILL 0!
+ *     3. `cb3` calls `nvmtl_vk_native_buf_acquire(bufB)` -> sees `in_flight_radv_refs == 0` -> submits
+ *        immediately to MEC and copies stale 0x00000000 from bufB to bufC BEFORE `cb2` ever executes!
+ *   Draining any earlier pending RADV command buffer on the same queue (and releasing any reservation
+ *   held by `self` once native submit succeeds) strictly preserves Metal FIFO queue order across
+ *   RADV <-> Native transitions while adding ZERO waits to pure-native command buffer chains. */
+static void nvmtl_native_drain_prior_radv_on_queue(NVMTLCommandBuffer *self)
+{
+    if (!self || !self->_queue) return;
+    /* Never block if invoked from the RADV execution worker itself (would deadlock waiting on self). */
+    if (dispatch_get_specific(&nvmtl_execution_queue_key)) return;
+    for (;;) {
+        NSMutableArray<NVMTLCommandBuffer *> *waitList = nil;
+        nvmtl_blit_queue_order_state orderState = { 0u, 0, 0, 0 };
+        @synchronized ([NVMTLCommandBuffer class]) {
+            NSMutableArray *reservations = self->_queue->_reservations;
+            if (reservations.count) {
+                for (NVMTLQueueReservation *r in reservations) {
+                    NVMTLCommandBuffer *other = r->buffer;
+                    if (!other) continue;
+                    if (other == self) break;
+                    if (!other->_committed && !other->_executionDone) {
+                        orderState.has_uncommitted_prior = 1;
+                    } else if (!other->_executionDone) {
+                        orderState.has_prior_reservation = 1;
+                        orderState.pending_radv_cbs_on_queue++;
+                        if (!waitList) waitList = [NSMutableArray new];
+                        [waitList addObject:other];
+                    }
+                }
+            }
+            if (!waitList && nvmtl_pending_buffers.count) {
+                for (NVMTLCommandBuffer *other in nvmtl_pending_buffers) {
+                    if (other == self || other->_queue != self->_queue || other->_executionDone) continue;
+                    orderState.pending_radv_cbs_on_queue++;
+                    if (!waitList) waitList = [NSMutableArray new];
+                    [waitList addObject:other];
+                }
+            }
+        }
+        if (nvmtl_blit_decide_queue_order(&orderState) != NVMTL_BLIT_ORDER_DRAIN_RADV_THEN_NATIVE ||
+            !waitList.count) {
+            break;
+        }
+        for (NVMTLCommandBuffer *other in waitList) {
+            [other waitUntilCompleted];
+        }
+    }
+}
+
 @implementation NVMTLCommandBuffer (NativeStage2D)
 - (void)nvmtlFinishNative:(int)ok {
     [self nvmtlFinishNativeStatus:ok ? NVMTL_PM4_OK : NVMTL_PM4_ERR_TRANSPORT];
@@ -6534,6 +6597,12 @@ static void nvmtl_buffer_sync_out(NVMTLBuffer *b)
     [_scratch removeAllObjects];
     [(NVMTLResSet *)_resources removeAllObjects];
     [self nvmtlReleaseCapacity];
+    @synchronized ([NVMTLCommandBuffer class]) {
+        if (_reservation) {
+            [self nvmtlReleaseReservation];
+            nvmtl_pump_buffers();
+        }
+    }
     [self nvmtlFinishCallbacks];
 }
 - (BOOL)nvmtlTryNativeCommit {
@@ -6547,10 +6616,42 @@ static void nvmtl_buffer_sync_out(NVMTLBuffer *b)
     nvmtl_drv_blit_rec *brec = _nativeBlit;
     _nativeBlit = NULL;
 
+    /* Preserve strict Metal FIFO order on this MTLCommandQueue across RADV -> Native transitions:
+     * if any earlier committed RADV command buffer on the same queue has not yet finished (and
+     * written back its VMID A -> VMID B coherence copies), drain it before submitting natively.
+     * Pure-native streams have zero pending RADV CBs and skip this immediately.
+     *
+     * Note on explicit -[MTLCommandBuffer enqueue]: if `self` was enqueued behind an uncommitted
+     * earlier reservation on the same queue, draining only committed RADV CBs cannot complete an
+     * uncommitted earlier CB; in that case fail closed to the RADV queue path so Metal's strict
+     * enqueue order is preserved rather than executing out-of-order or spinning. */
+    const BOOL will_try_blit = blit_on && _nativeBlitUsed && brec && !_nativeBlitIneligible &&
+                               brec->candidate && brec->n_ops > 0u;
+    const BOOL will_try_compute = !will_try_blit && compute_on && rec && !_nativeIneligible &&
+                                  rec->candidate && rec->n_disp > 0u;
+    BOOL blocked_by_uncommitted_enqueued = NO;
+    if (will_try_blit || will_try_compute) {
+        nvmtl_native_drain_prior_radv_on_queue(self);
+        @synchronized ([NVMTLCommandBuffer class]) {
+            NSMutableArray *reservations = _queue ? _queue->_reservations : nil;
+            for (NVMTLQueueReservation *r in reservations) {
+                NVMTLCommandBuffer *other = r->buffer;
+                if (!other) continue;
+                if (other == self) break;
+                if (!other->_committed && !other->_executionDone) {
+                    blocked_by_uncommitted_enqueued = YES;
+                    break;
+                }
+            }
+        }
+    }
+
     BOOL submitted_native = NO;
     /* P3B: try standalone native blit CB when NVMTL_BLIT_BACKEND=native and a blit encoder ran with no
      * compute/render/accel/ineligible op on this command buffer. */
     if (blit_on && _nativeBlitUsed) {
+        if (blocked_by_uncommitted_enqueued && brec && brec->candidate)
+            nvmtl_vk_native_blit_rec_note_ineligible(brec, NVMTL_BLIT_FB_INELIGIBLE_OP);
         if (brec && _nativeBlitIneligible && brec->candidate)
             nvmtl_vk_native_blit_rec_note_ineligible(brec, _nativeBlitWhy);
         if (brec && brec->candidate && brec->n_ops > 0u) {
@@ -6574,6 +6675,8 @@ static void nvmtl_buffer_sync_out(NVMTLBuffer *b)
         if (rec) nvmtl_vk_native_rec_free(rec);
     } else if (compute_on && (rec || _nativeIneligible)) {
         if (!rec) return NO;   /* ineligible before any record existed: the encoder already counted the reason */
+        if (blocked_by_uncommitted_enqueued && rec->candidate)
+            nvmtl_vk_native_rec_note_ineligible(rec, NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING);
         if (_nativeIneligible && rec->candidate)
             nvmtl_vk_native_rec_note_ineligible(rec, NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING);
         if (!rec->candidate || rec->n_disp == 0) {
