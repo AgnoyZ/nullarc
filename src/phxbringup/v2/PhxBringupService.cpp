@@ -1556,6 +1556,10 @@ IOReturn PhxBringup::bootBringup(uint32_t op, uint32_t flags, uint64_t out[8]) {
             if (b != phx::Status::Ok) {
                 result = statusToIor(b);
             } else {
+                if ((flags & PHXN_BOOT_F_UNHALT_SDMA) != 0 && mesBoot_.sdmaVerified()) {
+                    // Wave 3 in-kernel boot unhalted SDMA0 and verified readback; publish status immediately.
+                    gfxoffSdmaSys_ = 1;
+                }
                 const phx::ip::BootQueue qc = mesBoot_.computeQueue();
                 const phx::ip::BootQueue qg = mesBoot_.gfxQueue();
                 const phx::Status r0 = sched_.adopt(0, qc.ringOff, qc.ringDw, qc.wbOff, qc.dbByte, qc.wptr,
@@ -1579,6 +1583,7 @@ IOReturn PhxBringup::bootBringup(uint32_t op, uint32_t flags, uint64_t out[8]) {
         __atomic_or_fetch(&startupFlags_, kStartupGfxQueue, __ATOMIC_ACQ_REL);
     }
     if (adopted[0] || adopted[1]) publishStartup();
+    publishGfxoffProps();
 
     __atomic_store_n(&bootState_, result == kIOReturnSuccess ? 2u : 3u, __ATOMIC_RELEASE);
     publishBootState();
@@ -1604,16 +1609,21 @@ void PhxBringup::publishBootState() {
 bool PhxBringup::faultSnapshot(phx::sched::Fault *out) { return sched_.faultSnapshot(out); }
 
 void PhxBringup::schedKillWaves(uint32_t vmid, bool all) {
-    // Recovery path: wake GFX, but proceed even if the wake failed. The kill is the watchdog's stage 1/2 and the
-    // next stage (a full soft reset) is the escalation, not a refusal to act.
-    GfxoffGuard gfx(this);
+    // Recovery path: immediately force GFXOFF fail-closed (gate 0) and wake GFX so a faulted/hung
+    // GPU can never re-enter GFXOFF during or after wave-kill recovery. Proceed even if the wake
+    // failed: the kill is the watchdog's stage 1/2 and the next stage (soft reset) is escalation.
+    __atomic_store_n(&gfxoffGate_, 0, __ATOMIC_RELEASE);
+    (void)gfxoff_.faultDisable();
+    ip::smu13SetGfxParked(gfxoff_.parked());
     phx::ip::Block *b = ipDev_.find(phx::ip::IdGfx);
     if (b && b->ctx) ip::gfxKillWavesLocked(b->ctx, vmid, all);
 }
 void PhxBringup::schedSoftReset() {
-    // Last-resort reset: same rule -- it takes the hold so a parked GFX is powered first, and it must run even if
-    // DisallowGfxOff did not answer, because nothing else can free a wedged ring.
-    GfxoffGuard gfx(this);
+    // Last-resort reset: force GFXOFF fail-closed (gate 0) and wake GFX first, then run softReset
+    // even if DisallowGfxOff did not answer, because nothing else can free a wedged ring.
+    __atomic_store_n(&gfxoffGate_, 0, __ATOMIC_RELEASE);
+    (void)gfxoff_.faultDisable();
+    ip::smu13SetGfxParked(gfxoff_.parked());
     ipDev_.softReset();
     phx::atomic_fetch_add_i32(&softResets_, 1);
 }
@@ -1665,6 +1675,23 @@ void PhxBringup::applyTuningInputs() {
     // reload. With the gate at 0 setEnabled is the no-op fast path (the controller does nothing at all).
     const int32_t offMs = __atomic_load_n(&gfxoffMs_, __ATOMIC_RELAXED);
     gfxoff_.setIdleMs(offMs > 0 ? static_cast<uint32_t>(offMs) : 0u);
+    const int32_t unhaltReq = __atomic_load_n(&gfxoffSdmaUnhalt_, __ATOMIC_RELAXED);
+    if (unhaltReq == 0) {
+        gfxoffSdmaUnhaltDone_ = false;
+    } else if (!gfxoffSdmaUnhaltDone_) {
+        // Opt-in runtime SDMA0 unhalt (Wave 3 no-phxdebug path): runs once per 0->1 edge when ready,
+        // readback-verified and fail-closed. Resetting debug.phx_gfxoff_sdma_unhalt=0 re-arms a retry.
+        const phx::Status ur = gfxoff_.unhaltSdma();
+        if (ur == phx::Status::Ok) {
+            gfxoffSdmaUnhaltDone_ = true;
+            phx_os_log(os_, PHX_OS_LOG_INFO, "v2: opt-in SDMA0 unhalt verified (ready for GFXOFF)");
+        } else if (ur == phx::Status::Faulted) {
+            // Readback failed and controller re-halted SDMA0: latch done so we do not hammer MMIO every tick.
+            gfxoffSdmaUnhaltDone_ = true;
+            __atomic_store_n(&gfxoffSdmaUnhalt_, 0, __ATOMIC_RELEASE);
+            phx_os_log(os_, PHX_OS_LOG_ERROR, "v2: opt-in SDMA0 unhalt verification failed; re-halted (fail-closed)");
+        }
+    }
     gfxoff_.setEnabled(__atomic_load_n(&gfxoffGate_, __ATOMIC_RELAXED) != 0);
 }
 
@@ -1758,9 +1785,12 @@ void PhxBringup::refreshSysctls() {
     vcnGpuVmBosSys_ = static_cast<int64_t>(vcn_.boActive());
     vcnGpuVmBytesSys_ = static_cast<int64_t>(vcn_.boBytes());
     vcnGpuVmFaultsSys_ = static_cast<int32_t>(vcn_.boFaults() > 0x7FFFFFFFull ? 0x7FFFFFFFull : vcn_.boFaults());
-    // GFXOFF observables. Read only while the gate is on: with debug.phx_gfxoff = 0 the controller takes no lock
-    // and reports state 0, so the default-off path issues no MMIO beyond the counters published above.
-    if (gfxoff_.enabled()) {
+    // GFXOFF observables. Always reflect the SDMA snapshot if sampled (including after opt-in
+    // debug.phx_gfxoff_sdma_unhalt=1 while debug.phx_gfxoff=0), and preserve FaultDisabled reason
+    // after a fault-triggered disable. When neither enabled nor sampled, no lock is taken.
+    const bool gfxEn = gfxoff_.enabled();
+    const bool faultDisabled = gfxoff_.faultDisabled();
+    if (gfxEn || gfxoffSdmaUnhaltDone_ || faultDisabled) {
         gfxoffStateSys_ = gfxoff_.state();
         gfxoffRefSys_ = gfxoff_.refcount();
         gfxoffEntriesSys_ = static_cast<int32_t>(gfxoff_.entries());
@@ -1783,13 +1813,15 @@ void PhxBringup::refreshSysctls() {
     } else {
         gfxoffStateSys_ = 0;
         gfxoffRefSys_ = 0;
-        gfxoffSdmaSys_ = -1;
+        // Preserve boot-verified SDMA0 unhalt state (1) if selector 128 ran with --sdma; otherwise unsampled (-1).
+        if (gfxoffSdmaSys_ != 1) gfxoffSdmaSys_ = -1;
         gfxoffReasonSys_ = 0;
         gfxoffEntryUsSys_ = 0;
         gfxoffSdmaF32Sys_ = gfxoffSdmaCntlSys_ = gfxoffSdmaCgcgSys_ = -1;
         gfxoffSdmaStatusSys_ = gfxoffSdmaRbCntlSys_ = -1;
     }
     publishVcnProps();
+    publishGfxoffProps();
     // PM readiness is a RANGE over BOTH ADOPTED QUEUES, not the state latch. The live build-36 acceptance measured
     // state=1 with dpm_min=dpm_max=0 before GFX IMU (setup() ran before the PMFW had a valid DpmClocks table) and
     // 800..2700 after the first adoptQueue's hwInitAll re-ran setup(). Neither is a PM policy input on its own: a
@@ -1813,6 +1845,7 @@ void PhxBringup::publishProps() {
     setProperty("phx-fb-aper-phys", static_cast<unsigned long long>(fbAperPhys_), 64);
     setProperty("phx-fb-aper-len", static_cast<unsigned long long>(fbAperLen_), 64);
     setProperty("phx-startup", static_cast<unsigned long long>(0), 32);
+    publishGfxoffProps();
 }
 
 // The startup contract's observable sequence: kStartupService/ComputeQueue/GfxQueue/Pm/Claimed/Fault, OR-ed by
@@ -1844,6 +1877,27 @@ void PhxBringup::publishUmaProps() {
     setProperty("phx-uma-pilot-host-status", static_cast<unsigned long long>(p.pilotHostStatus), 32);
     setProperty("phx-uma-full-bytes", static_cast<unsigned long long>(p.plan.fullHighWindow.bytes), 64);
     setProperty("phx-uma-full-host-status", static_cast<unsigned long long>(p.fullHostStatus), 32);
+}
+
+void PhxBringup::publishGfxoffProps() {
+    if (!stateLock_) return;
+    const int32_t enabled = gfxoff_.enabled() ? 1 : 0;
+    const uint32_t entries = static_cast<uint32_t>(__atomic_load_n(&gfxoffEntriesSys_, __ATOMIC_RELAXED));
+    const int32_t sdmaOk = __atomic_load_n(&gfxoffSdmaSys_, __ATOMIC_RELAXED);
+    // sdmaOk: 1 = unhalted -> phx-sdma0-halted = 0; 0 = halted -> 1; -1 = unsampled -> -1.
+    const int32_t sdmaHalted = sdmaOk < 0 ? -1 : (sdmaOk == 0 ? 1 : 0);
+    phx_os_mutex_lock(stateLock_);
+    if (!gfxoffPropsPublished_ || enabled != gfxoffPropEnabled_ || entries != gfxoffPropEntries_ ||
+        sdmaHalted != gfxoffPropSdmaHalted_) {
+        gfxoffPropsPublished_ = true;
+        gfxoffPropEnabled_ = enabled;
+        gfxoffPropEntries_ = entries;
+        gfxoffPropSdmaHalted_ = sdmaHalted;
+        setProperty("phx-gfxoff-enabled", enabled != 0);
+        setProperty("phx-gfxoff-entries", static_cast<unsigned long long>(entries), 32);
+        setProperty("phx-sdma0-halted", static_cast<unsigned long long>(static_cast<int64_t>(sdmaHalted)), 32);
+    }
+    phx_os_mutex_unlock(stateLock_);
 }
 
 // ---- sysctls -----------------------------------------------------------------------------------------------------
@@ -2014,7 +2068,7 @@ void PhxBringup::registerVcnGpuVmSysctls() {
 // phx_gfxoff_ms is the idle window in milliseconds (0 = arm on the first quiet tick); phx_gfxoff_state is
 // 0 Disabled, 1 Armed (waiting/holding), 2 Allowed (PMFW may power GFX down), 3 Refused (a safety gate tripped).
 void PhxBringup::registerGfxoffSysctls() {
-    struct phx_os_sysctl_def gf[15];
+    struct phx_os_sysctl_def gf[16];
     memset(gf, 0, sizeof(gf));
     gf[0] = {"phx_gfxoff", PHX_OS_SYSCTL_TYPE_INT, &gfxoffGate_,
              "PhxBringup idle GFXOFF gate (0 off, default); writes latch on the next PM tick", 0};
@@ -2034,7 +2088,7 @@ void PhxBringup::registerGfxoffSysctls() {
              "DisallowGfxOff messages sent", PHX_OS_SYSCTL_RD};
     gf[8] = {"phx_gfxoff_reason", PHX_OS_SYSCTL_TYPE_INT, const_cast<int32_t *>(&gfxoffReasonSys_),
              "GFXOFF last refusal reason (0 none, 1 SDMA halted, 2 SDMA CGCG not ready, 3 Disallow failed, "
-             "4 GFX wake timeout, 5 Allow failed, 6 RLC arm unverified)", PHX_OS_SYSCTL_RD};
+             "4 GFX wake timeout, 5 Allow failed, 6 RLC arm unverified, 7 fault disabled)", PHX_OS_SYSCTL_RD};
     gf[9] = {"phx_gfxoff_entry_us", PHX_OS_SYSCTL_TYPE_INT, const_cast<int32_t *>(&gfxoffEntryUsSys_),
              "Last arm+AllowGfxOff latency, microseconds", PHX_OS_SYSCTL_RD};
     gf[10] = {"phx_gfxoff_sdma_f32", PHX_OS_SYSCTL_TYPE_QUAD, const_cast<int64_t *>(&gfxoffSdmaF32Sys_),
@@ -2047,7 +2101,9 @@ void PhxBringup::registerGfxoffSysctls() {
               "SDMA0_STATUS_REG (0x1285) last sampled, bit 11 CGCG_FENCE", PHX_OS_SYSCTL_RD};
     gf[14] = {"phx_gfxoff_sdma_rb_cntl", PHX_OS_SYSCTL_TYPE_QUAD, const_cast<int64_t *>(&gfxoffSdmaRbCntlSys_),
               "SDMA0_GFX_RB_CNTL (0x12E0) last sampled (read-only diagnostic)", PHX_OS_SYSCTL_RD};
-    const int r = phx_os_sysctl_register(os_, gf, 15);
+    gf[15] = {"phx_gfxoff_sdma_unhalt", PHX_OS_SYSCTL_TYPE_INT, const_cast<int32_t *>(&gfxoffSdmaUnhalt_),
+              "Opt-in safe SDMA0 unhalt without phxdebug=1 (0 off, default; 1 unhalt+verify once)", 0};
+    const int r = phx_os_sysctl_register(os_, gf, 16);
     if (r != 0) phx_os_log(os_, PHX_OS_LOG_ERROR, "v2: GFXOFF sysctls register failed (%d)", r);
 }
 

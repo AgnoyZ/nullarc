@@ -95,6 +95,7 @@ public:
         GfxWakeTimeout = 4,      // GRBM_STATUS never became a plausible powered value
         SmuAllowFailed = 5,      // AllowGfxOff (0x19) refused / mailbox failed
         RlcArmUnverified = 6,    // RLC safe mode did not enter, or PG_CNTL/PG_DELAY_3 readback mismatch
+        FaultDisabled = 7,       // GPU hang/soft-reset tripped fail-closed disable (gate latched 0)
     };
     // The SDMA0 state last sampled by tick() (gate on only; valid=false until first sample). Read-only telemetry;
     // only F32 HALT and the two CGCG control bits gate arming, the rest is published for preflight/audit.
@@ -113,6 +114,16 @@ public:
     void   setEnabled(bool on);   // 0 -> send DisallowGfxOff and restore the non-GFXOFF state at once
     void   setIdleMs(uint32_t ms) { idleMs_ = ms; }
     void   shutdown();            // sleep/teardown: never leave GFX parked behind us
+    // Fail-closed fault/reset disable: immediately disables GFXOFF (enabled=0), wakes GFX if parked,
+    // and records Refusal::FaultDisabled. A caller (e.g. watchdog kill/soft-reset) must also clear the
+    // sysctl gate variable so the next PM tick does not re-enable GFXOFF automatically.
+    Status faultDisable();
+    // Controlled, opt-in SDMA0 unhalt for Wave 3 in-kernel boot (no phxdebug=1 / no phxctl wreg):
+    // verifies GFX is powered (GRBM_STATUS != 0 && != 0xFFFFFFFF), clears SDMA0_F32_CNTL.HALT,
+    // sets SDMA0_CNTL bit 28 + SDMA0_RLC_CGCG_CTRL bit 1, and reads all three back. On any mismatch
+    // or invalid decode, re-halts SDMA0 (fail closed) and returns Faulted/NotReady.
+    // Returns Ok if SDMA0 is verified unhalted + CGCG-ready (including if already unhalted).
+    Status unhaltSdma();
 
     // A refcounted active hold. Every Held/Failed answer must be paired with allow().
     Hold   disallow();
@@ -134,6 +145,8 @@ public:
     uint32_t wakes();     // DisallowGfxOff sent
     int32_t  sdmaOk();    // 1 unhalted, 0 halted, -1 not read yet
     int32_t  refusalReason();   // Refusal, last refusal/success
+    // Lock-free: true if faultDisable() tripped fail-closed disable since init / last setEnabled(true).
+    bool     faultDisabled();
     int32_t  lastEntryUs();     // most recent arm+AllowGfxOff latency, microseconds (0 until first entry)
     SdmaDiag sdmaDiag();        // last SDMA0 register snapshot (sampled=false when never read)
 
@@ -153,6 +166,7 @@ private:
     int32_t       state_ = 0;            // State, under lock_
     int32_t       sdmaOk_ = -1;          // under lock_
     int32_t       refusal_ = 0;          // Refusal, under lock_
+    volatile int32_t faultDisabled_ = 0; // atomic: set by faultDisable(), cleared by init()/setEnabled(true)
     int32_t       entryUs_ = 0;          // last arm latency, under lock_
     SdmaDiag      sdma_{};               // under lock_
     uint32_t      entries_ = 0, errors_ = 0, wakes_ = 0;   // under lock_
