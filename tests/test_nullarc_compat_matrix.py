@@ -1,0 +1,524 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Offline unit tests for tools/nullarc_compat_matrix.py (synthetic fixtures only)."""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import pathlib
+import plistlib
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from typing import Any, Sequence
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT / "tools"))
+
+import nullarc_compat_matrix as cm  # noqa: E402
+
+
+SAMPLE_APP_PROFILES = """\
+# NullArc NVMTL per-process runtime sync profiles
+profile strict_sync surface_commit_wait=1 schedule_after_surface_writes=1
+profile compositor surface_commit_wait=1 schedule_after_surface_writes=1 ws_wait_internal=1
+profile relaxed surface_commit_wait=0 schedule_after_surface_writes=0 ws_wait_internal=0
+
+app FaceTime strict_sync
+app "QuickTime Player" strict_sync
+app UURemote strict_sync
+app VTDecoderXPCService strict_sync
+deny LegacyTestApp
+app WindowServer compositor
+app * relaxed
+"""
+
+
+def _make_fake_app(root: pathlib.Path, rel_path: str, *, version: str, executable: str) -> None:
+    plist_dir = root / rel_path.lstrip("/") / "Contents"
+    plist_dir.mkdir(parents=True, exist_ok=True)
+    with open(plist_dir / "Info.plist", "wb") as fh:
+        plistlib.dump(
+            {
+                "CFBundleShortVersionString": version,
+                "CFBundleExecutable": executable,
+                "CFBundleIdentifier": f"com.example.{executable.lower().replace(' ', '')}",
+            },
+            fh,
+        )
+
+
+class FakeSystem:
+    """Deterministic synthetic macOS + NullArc state for offline tests."""
+
+    def __init__(
+        self,
+        *,
+        ws_pid: int | None = 204,
+        phx_build: int = 36,
+        phx_boot_state: int = 2,
+        vram_source: str = "phx",
+        vram_bytes: int = 512 * 1024 * 1024,
+        faults: dict[str, int | None] | None = None,
+        vcn_decodes: int = 10,
+        vcn_encodes: int = 4,
+        stapm_cur: int = 35,
+        gfx_temp_centi: int = 4500,
+        soc_temp_centi: int = 4600,
+        cpu_temp_mc: int = 51250,
+        cpu_pkg_mw: int = 18500,
+        zc_enabled: int = 1,
+        zc_flips: int = 10000,
+        installed_clis: dict[str, str] | None = None,
+        installed_py_mods: dict[str, str] | None = None,
+        on_workload: Any = None,
+    ) -> None:
+        self.ws_pid = ws_pid
+        self.phx_build = phx_build
+        self.phx_boot_state = phx_boot_state
+        self.vram_source = vram_source
+        self.vram_bytes = vram_bytes
+        self.faults: dict[str, int | None] = {k: 0 for k in cm.FAULT_SYSCTLS}
+        if faults:
+            self.faults.update(faults)
+        self.vcn_decodes = vcn_decodes
+        self.vcn_encodes = vcn_encodes
+        self.stapm_cur = stapm_cur
+        self.gfx_temp_centi = gfx_temp_centi
+        self.soc_temp_centi = soc_temp_centi
+        self.cpu_temp_mc = cpu_temp_mc
+        self.cpu_pkg_mw = cpu_pkg_mw
+        self.zc_enabled = zc_enabled
+        self.zc_flips = zc_flips
+        self.installed_clis = installed_clis or {"python3": "Python 3.12.16", "xcrun": "xcrun version 72."}
+        self.installed_py_mods = installed_py_mods or {}
+        self.on_workload = on_workload
+        self.invoked_workloads: list[tuple[tuple[str, ...], dict[str, str] | None]] = []
+
+    def which(self, name: str) -> str | None:
+        return f"/usr/local/bin/{name}" if name in self.installed_clis else None
+
+    def exec_fn(
+        self,
+        argv: Sequence[str],
+        *,
+        env: dict[str, str] | None = None,
+        timeout: float = 30.0,
+        cwd: str | None = None,
+    ) -> cm.CmdResult:
+        argv_t = tuple(argv)
+        if argv_t[:2] == ("/usr/bin/sw_vers", "-productVersion"):
+            return cm.CmdResult(argv_t, 0, "26.7.2", "")
+        if argv_t[:2] == ("/usr/bin/sw_vers", "-buildVersion"):
+            return cm.CmdResult(argv_t, 0, "25G332", "")
+        if argv_t[:2] == ("/usr/bin/uname", "-m"):
+            return cm.CmdResult(argv_t, 0, "x86_64", "")
+        if argv_t[:2] == ("/usr/bin/uname", "-r"):
+            return cm.CmdResult(argv_t, 0, "25.6.0", "")
+        if argv_t == ("/usr/bin/pgrep", "-x", "WindowServer"):
+            if self.ws_pid is None:
+                return cm.CmdResult(argv_t, 1, "", "")
+            return cm.CmdResult(argv_t, 0, str(self.ws_pid), "")
+        if argv_t[:2] == ("/usr/sbin/sysctl", "-n"):
+            key = argv_t[2]
+            if key in self.faults:
+                v = self.faults[key]
+                return cm.CmdResult(argv_t, 0, str(v), "") if v is not None else cm.CmdResult(argv_t, 1, "", "unknown oid")
+            mapping: dict[str, int] = {
+                "debug.phx_vcn_decodes": self.vcn_decodes,
+                "debug.phx_vcn_encodes": self.vcn_encodes,
+                "debug.phx_pm_stapm_cur_mw": self.stapm_cur,
+                "debug.phx_pm_gfx_temp": self.gfx_temp_centi,
+                "debug.phx_pm_soc_temp": self.soc_temp_centi,
+                "debug.phx_smc_enabled": 1,
+                "debug.phx_smc_temp_mc": self.cpu_temp_mc,
+                "debug.phx_smc_pkg_mw": self.cpu_pkg_mw,
+                "debug.phx_smc_gpu_temp_mc": -1,
+                "debug.phxfb_zerocopy": self.zc_enabled,
+                "debug.phxfb_zc_async": 1,
+                "debug.phxfb_zc_flips": self.zc_flips,
+                "debug.phxfb_hwcursor": 1,
+            }
+            if key in mapping:
+                return cm.CmdResult(argv_t, 0, str(mapping[key]), "")
+            return cm.CmdResult(argv_t, 1, "", "unknown oid")
+        if argv_t == ("/usr/sbin/ioreg", "-r", "-c", "PhxBringup", "-d", "1"):
+            extra = f'\n  "phx-vram-used-bytes" = {self.vram_bytes}' if self.vram_source == "phx" else ""
+            out = (
+                f'+-o PhxBringup\n  "phx-build" = {self.phx_build}\n'
+                f'  "phx-boot-state" = {self.phx_boot_state}{extra}\n'
+            )
+            return cm.CmdResult(argv_t, 0, out, "")
+        if argv_t == ("/usr/sbin/ioreg", "-r", "-c", "NMXAccel", "-d", "1"):
+            out = f'+-o NMXAccel\n  "PerformanceStatistics" = {{"vramUsedBytes"={self.vram_bytes}}}\n'
+            return cm.CmdResult(argv_t, 0, out, "")
+        if argv_t == ("/usr/sbin/ioreg", "-rd1", "-c", "IOPlatformExpertDevice"):
+            out = '"IOPlatformSerialNumber" = "C02FAKE99999"\n"IOPlatformUUID" = "11112222-3333-4444-5555-666677778888"\n'
+            return cm.CmdResult(argv_t, 0, out, "")
+        if argv_t[0] == "python3" and len(argv_t) == 3 and argv_t[1] == "-c" and "import_module" in argv_t[2]:
+            for mod, ver in self.installed_py_mods.items():
+                if repr(mod) in argv_t[2]:
+                    return cm.CmdResult(argv_t, 0, ver, "")
+            return cm.CmdResult(argv_t, 1, "", "ModuleNotFoundError")
+        if argv_t[0].startswith("/usr/local/bin/"):
+            cli_name = os.path.basename(argv_t[0])
+            return cm.CmdResult(argv_t, 0, self.installed_clis.get(cli_name, "present"), "")
+
+        self.invoked_workloads.append((argv_t, dict(env) if env else None))
+        if self.on_workload is not None:
+            return self.on_workload(self, argv_t, env)
+        return cm.CmdResult(argv_t, 0, "PASS avg 1.25 ms 120.0 fps", "")
+
+
+class TestAppProfileParser(unittest.TestCase):
+    def test_first_match_quotes_deny_and_wildcard(self) -> None:
+        cfg = cm.parse_app_profiles_text(SAMPLE_APP_PROFILES)
+        self.assertTrue(cfg.present)
+        self.assertEqual(cfg.parse_errors, ())
+        self.assertEqual(cfg.resolve("FaceTime"), "strict_sync")
+        self.assertEqual(cfg.resolve("QuickTime Player"), "strict_sync")
+        self.assertEqual(cfg.resolve("UURemote"), "strict_sync")
+        self.assertEqual(cfg.resolve("WindowServer"), "compositor")
+        self.assertEqual(cfg.resolve("LegacyTestApp"), "default")
+        self.assertEqual(cfg.resolve("Safari"), "relaxed")
+        self.assertEqual(cfg.resolve("UnknownApp"), "relaxed")
+
+    def test_malformed_file_falls_back_to_default(self) -> None:
+        bad = 'profile broken foo=1\napp "Unterminated strict_sync\nunknown_directive x\n'
+        cfg = cm.parse_app_profiles_text(bad)
+        self.assertGreaterEqual(len(cfg.parse_errors), 2)
+        self.assertEqual(cfg.resolve("Safari"), "default")
+
+
+class TestWave32InterlockValidation(unittest.TestCase):
+    def test_default_matrix_compute_cases_enforce_wave32(self) -> None:
+        matrix = cm.build_default_matrix()
+        compute_cases = [c for c in matrix if c.suite == "compute"]
+        self.assertGreaterEqual(len(compute_cases), 4)
+        for case in compute_cases:
+            self.assertTrue(case.requires_wave32, case.case_id)
+            ok, errs = cm.validate_wave32_env(
+                case.env,
+                require_wave32=case.requires_wave32,
+                allow_nn_expected=case.allow_nn_process,
+            )
+            self.assertTrue(ok, f"{case.case_id}: {errs}")
+
+    def test_rejects_missing_wave32_and_wildcard_allow_nn(self) -> None:
+        ok, errs = cm.validate_wave32_env(
+            {"NVMTL_COMPUTE_WAVE_SIZE": "64", "RADV_PERFTEST": "dccmsaa", "NVMTL_ALLOW_NN": "*"},
+            require_wave32=True,
+            allow_nn_expected="native_compute_mps_bench",
+        )
+        self.assertFalse(ok)
+        joined = " | ".join(errs)
+        self.assertIn("NVMTL_COMPUTE_WAVE_SIZE", joined)
+        self.assertIn("cswave32", joined)
+        self.assertIn("wildcard", joined)
+
+        for forbidden in ("1", "all", "*", "foo,*"):
+            ok2, _ = cm.validate_wave32_env(
+                {"NVMTL_COMPUTE_WAVE_SIZE": "32", "RADV_PERFTEST": "cswave32", "NVMTL_ALLOW_NN": forbidden},
+                require_wave32=True,
+            )
+            self.assertFalse(ok2, f"should reject NVMTL_ALLOW_NN={forbidden}")
+
+
+class TestWatchdogEvaluation(unittest.TestCase):
+    def _snap(self, **overrides: Any) -> cm.TelemetrySnapshot:
+        base: dict[str, Any] = {
+            "timestamp_utc": "2026-12-18T00:00:00Z",
+            "windowserver_pid": 204,
+            "faults": {k: 0 for k in cm.FAULT_SYSCTLS},
+            "vram_used_bytes": 500 * 1024 * 1024,
+            "vram_used_source": "PhxBringup:phx-vram-used-bytes",
+            "vcn_decodes": 10,
+            "vcn_encodes": 5,
+            "stapm_cur_mw_raw": 35,
+            "gfx_temp_c": 45.0,
+            "soc_temp_c": 46.0,
+            "smc_enabled": 1,
+            "cpu_temp_c": 52.0,
+            "cpu_pkg_mw": 18000,
+            "smc_gpu_temp_c": None,
+            "zc_enabled": 1,
+            "zc_flips": 1000,
+            "phx_build": 36,
+            "phx_boot_state": 2,
+        }
+        base.update(overrides)
+        return cm.TelemetrySnapshot(**base)
+
+    def test_clean_delta_passes(self) -> None:
+        pre = self._snap()
+        post = self._snap(
+            vram_used_bytes=504 * 1024 * 1024,
+            vcn_decodes=15,
+            vcn_encodes=7,
+            zc_flips=1240,
+        )
+        v = cm.evaluate_watchdog(pre, post)
+        self.assertTrue(v.passed)
+        self.assertFalse(v.abort_remaining)
+        self.assertFalse(v.windowserver_pid_changed)
+        self.assertEqual(v.vcn_decodes_delta, 5)
+        self.assertEqual(v.vcn_encodes_delta, 2)
+        self.assertEqual(v.zc_flips_delta, 240)
+        self.assertEqual(v.vram_delta_bytes, 4 * 1024 * 1024)
+
+    def test_every_individual_fault_sysctl_trips_abort(self) -> None:
+        self.assertEqual(len(cm.FAULT_SYSCTLS), 7)
+        for fault_key in cm.FAULT_SYSCTLS:
+            pre = self._snap()
+            bad_faults = dict(pre.faults)
+            bad_faults[fault_key] = 1
+            post = self._snap(faults=bad_faults)
+            v = cm.evaluate_watchdog(pre, post)
+            self.assertFalse(v.passed, fault_key)
+            self.assertTrue(v.abort_remaining, fault_key)
+            self.assertEqual(v.fault_deltas[fault_key], 1)
+            self.assertTrue(any(fault_key in r for r in v.reasons))
+
+    def test_windowserver_pid_change_trips_abort(self) -> None:
+        pre = self._snap(windowserver_pid=204)
+        post = self._snap(windowserver_pid=999)
+        v = cm.evaluate_watchdog(pre, post)
+        self.assertFalse(v.passed)
+        self.assertTrue(v.abort_remaining)
+        self.assertTrue(v.windowserver_pid_changed)
+
+
+class TestInventoryDryRunAndGatedRun(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = pathlib.Path(self._tmp.name) / "fakeroot"
+        self.repo = pathlib.Path(self._tmp.name) / "fakerepo"
+        self.root.mkdir()
+        self.repo.mkdir()
+
+        # Populate synthetic apps and app-profiles.conf
+        _make_fake_app(self.root, "/System/Applications/QuickTime Player.app", version="10.5", executable="QuickTime Player")
+        _make_fake_app(self.root, "/Applications/Safari.app", version="27.2", executable="Safari")
+        _make_fake_app(self.root, "/Applications/UURemote.app", version="4.49.1", executable="UURemote")
+        _make_fake_app(self.root, "/Applications/IINA.app", version="1.3.5", executable="IINA")
+
+        prof_path = self.root / "Library/GPUBundles/nvmtl/app-profiles.conf"
+        prof_path.parent.mkdir(parents=True, exist_ok=True)
+        prof_path.write_text(SAMPLE_APP_PROFILES, encoding="utf-8")
+
+        # Populate fake repo probe binaries
+        for rel in (
+            "build/tools/native_compute_metal_e2e",
+            "build/tools/native_compute_mps_bench",
+            "build/native_render_g0_probe",
+            "build/native_render_g05_probe",
+            "tools/vcn/vcn_media_e2e.sh",
+            "tools/vcn/vcn_media_probe.mm",
+        ):
+            p = self.repo / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _runner(self, sys_fake: FakeSystem) -> cm.CommandRunner:
+        return cm.CommandRunner(
+            root=str(self.root),
+            repo_root=str(self.repo),
+            exec_fn=sys_fake.exec_fn,
+            which_fn=sys_fake.which,
+        )
+
+    def test_inventory_and_dry_run_submit_zero_gpu_workloads(self) -> None:
+        fake = FakeSystem(vram_source="nmxaccel")
+        runner = self._runner(fake)
+
+        inv = cm.collect_inventory(runner)
+        self.assertEqual(inv["mode"], "inventory")
+        self.assertEqual(inv["telemetry_snapshot"]["vram_used_source"], "NMXAccel:vramUsedBytes")
+        self.assertEqual(inv["telemetry_snapshot"]["phx_build"], 36)
+        gui_by_id = {a["id"]: a for a in inv["gui_apps"]}
+        self.assertTrue(gui_by_id["uuremote"]["installed"])
+        self.assertEqual(gui_by_id["uuremote"]["nvmtl_profile"], "strict_sync")
+        self.assertEqual(gui_by_id["safari"]["nvmtl_profile"], "relaxed")
+        self.assertEqual(gui_by_id["iina"]["version"], "1.3.5")
+        self.assertFalse(gui_by_id["chrome"]["installed"])
+        self.assertEqual(fake.invoked_workloads, [])
+
+        dry = cm.build_dry_run_report(runner, suite="all")
+        self.assertEqual(dry["mode"], "dry-run")
+        self.assertEqual(dry["live_gpu_submissions"], 0)
+        self.assertTrue(dry["wave32_interlock_valid"])
+        self.assertEqual(len(dry["cases"]), 15)
+        self.assertEqual(fake.invoked_workloads, [])
+
+    def test_run_refuses_without_live_gpu_flag(self) -> None:
+        fake = FakeSystem()
+        runner = self._runner(fake)
+        out = io.StringIO()
+        err = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            rc = cm.main(["--run", "--suite", "compute", "--format", "json"], runner=runner)
+        self.assertEqual(rc, 2)
+        payload = json.loads(out.getvalue())
+        self.assertTrue(payload["refused"])
+        self.assertEqual(fake.invoked_workloads, [])
+
+    def test_run_refuses_wrong_kext_build(self) -> None:
+        fake = FakeSystem(phx_build=37)
+        runner = self._runner(fake)
+        res = cm.run_live_suite(runner, suite="compute", i_understand_live_gpu=True)
+        self.assertTrue(res["refused"])
+        self.assertIn("phx-build=37", res["reason"])
+        self.assertEqual(fake.invoked_workloads, [])
+
+    def test_run_aborts_remaining_cases_on_fault_increment(self) -> None:
+        call_count = {"n": 0}
+
+        def fault_on_second(fs: FakeSystem, argv: tuple[str, ...], env: dict[str, str] | None) -> cm.CmdResult:
+            call_count["n"] += 1
+            if call_count["n"] == 2:
+                fs.faults["debug.phx_hang_kills"] = 1
+            return cm.CmdResult(argv, 0, "avg 2.1 ms", "")
+
+        fake = FakeSystem(on_workload=fault_on_second)
+        runner = self._runner(fake)
+
+        res = cm.run_live_suite(
+            runner,
+            suite="compute",
+            i_understand_live_gpu=True,
+            case_ids=[
+                "compute_metal_e2e_radv",
+                "compute_metal_e2e_native",
+                "compute_metal_e2e_air_nir",
+                "compute_mps_wave32_microbench",
+            ],
+        )
+        self.assertFalse(res["refused"])
+        self.assertFalse(res["passed"])
+        self.assertTrue(res["aborted"])
+        self.assertIn("debug.phx_hang_kills", res["abort_reason"])
+        statuses = [c["status"] for c in res["cases"]]
+        self.assertEqual(statuses, ["PASS", "FAIL", "ABORTED", "ABORTED"])
+        # Only 2 commands actually executed; 3rd and 4th never launched.
+        self.assertEqual(len(fake.invoked_workloads), 2)
+        # Verify Wave32 env was passed to executed workloads.
+        for _, invoked_env in fake.invoked_workloads:
+            assert invoked_env is not None
+            self.assertEqual(invoked_env["NVMTL_COMPUTE_WAVE_SIZE"], "32")
+            self.assertEqual(invoked_env["RADV_PERFTEST"], "cswave32")
+
+    def test_run_aborts_remaining_cases_on_windowserver_pid_change(self) -> None:
+        def crash_ws(fs: FakeSystem, argv: tuple[str, ...], env: dict[str, str] | None) -> cm.CmdResult:
+            fs.ws_pid = 888
+            return cm.CmdResult(argv, 0, "OK", "")
+
+        fake = FakeSystem(on_workload=crash_ws)
+        runner = self._runner(fake)
+        res = cm.run_live_suite(
+            runner,
+            suite="render",
+            i_understand_live_gpu=True,
+            case_ids=["render_native_g0_probe", "render_native_g05_probe"],
+        )
+        self.assertTrue(res["aborted"])
+        self.assertEqual([c["status"] for c in res["cases"]], ["FAIL", "ABORTED"])
+        self.assertEqual(len(fake.invoked_workloads), 1)
+
+    def test_run_clean_pass_and_sanitized_report_outputs(self) -> None:
+        def happy_vcn(fs: FakeSystem, argv: tuple[str, ...], env: dict[str, str] | None) -> cm.CmdResult:
+            fs.vcn_decodes += 30
+            return cm.CmdResult(argv, 0, "decoded 30 frames 120.5 fps", "")
+
+        fake = FakeSystem(on_workload=happy_vcn)
+        runner = self._runner(fake)
+        res = cm.run_live_suite(
+            runner,
+            suite="video",
+            i_understand_live_gpu=True,
+            case_ids=["video_vcn_probe_1080p", "video_ffmpeg_iina_vt_decode"],
+        )
+        self.assertTrue(res["passed"])
+        self.assertEqual(res["counts"]["PASS"], 1)
+        self.assertEqual(res["counts"]["SKIPPED"], 1)
+
+        # Inject synthetic PII into report and verify both JSON and Markdown outputs scrub it.
+        res["synthetic_pii_test"] = (
+            "path=/Users/alice_dev/secret host=alice-macbook.local "
+            "serial=C02FAKE99999 mac=aa:bb:cc:dd:ee:ff ip=192.168.1.42 mail=alice@example.com"
+        )
+        json_out = str(self.repo / "out/report.json")
+        md_out = str(self.repo / "out/report.md")
+        sanitized, json_text, md_text = cm.write_sanitized_outputs(
+            res,
+            runner=runner,
+            json_out=json_out,
+            md_out=md_out,
+            extra_usernames=("alice_dev",),
+            extra_hostnames=("alice-macbook.local",),
+        )
+        for blob in (json_text, md_text, json.dumps(sanitized)):
+            self.assertNotIn("alice_dev", blob)
+            self.assertNotIn("alice-macbook.local", blob)
+            self.assertNotIn("C02FAKE99999", blob)
+            self.assertNotIn("aa:bb:cc:dd:ee:ff", blob)
+            self.assertNotIn("192.168.1.42", blob)
+            self.assertNotIn("alice@example.com", blob)
+        self.assertTrue(os.path.isfile(json_out))
+        self.assertTrue(os.path.isfile(md_out))
+
+    def test_threshold_failures_for_vram_leak_temp_and_observer_deltas(self) -> None:
+        # VRAM leak + over-temp on soak observer fails without tripping fault abort.
+        fake = FakeSystem(
+            vram_bytes=500 * 1024 * 1024,
+            gfx_temp_centi=9200,  # 92.0 C > 90.0 C threshold
+            zc_enabled=0,         # expected 1
+        )
+
+        def grow_vram(_sec: float) -> None:
+            fake.vram_bytes += 64 * 1024 * 1024  # +64 MiB > 32 MiB threshold
+
+        runner = self._runner(fake)
+        res = cm.run_live_suite(
+            runner,
+            suite="render",
+            i_understand_live_gpu=True,
+            case_ids=["render_windowserver_120hz_soak"],
+            observe_sec=0.1,
+            sleep_fn=grow_vram,
+        )
+        self.assertFalse(res["passed"])
+        self.assertFalse(res["aborted"])
+        fails = " | ".join(res["cases"][0]["failures"])
+        self.assertIn("VRAM delta", fails)
+        self.assertIn("gfx_temp_c=92.0", fails)
+        self.assertIn("debug.phxfb_zerocopy=0", fails)
+
+    def test_cli_inventory_and_dry_run_json_and_markdown(self) -> None:
+        fake = FakeSystem()
+        runner = self._runner(fake)
+
+        out_inv = io.StringIO()
+        with redirect_stdout(out_inv):
+            rc1 = cm.main(["--inventory", "--format", "json"], runner=runner)
+        self.assertEqual(rc1, 0)
+        inv_json = json.loads(out_inv.getvalue())
+        self.assertEqual(inv_json["schema"], cm.SCHEMA_VERSION)
+        self.assertEqual(inv_json["mode"], "inventory")
+
+        out_dry = io.StringIO()
+        with redirect_stdout(out_dry):
+            rc2 = cm.main(["--dry-run", "--suite", "compute", "--format", "markdown"], runner=runner)
+        self.assertEqual(rc2, 0)
+        self.assertIn("NVMTL_COMPUTE_WAVE_SIZE=32", out_dry.getvalue())
+        self.assertIn("RADV_PERFTEST=cswave32", out_dry.getvalue())
+        self.assertEqual(fake.invoked_workloads, [])
+
+
+if __name__ == "__main__":
+    unittest.main()
