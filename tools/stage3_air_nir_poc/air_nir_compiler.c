@@ -194,18 +194,18 @@ air_nir_lower(air_nir_shader *sh, unsigned upto, unsigned omit,
          }
          break;
 
-      case PASS_ARGS:
-         progress = ac_nir_lower_intrinsics_to_args(
-            nir, &sh->args,
-            &(ac_nir_lower_intrinsics_to_args_options){
-               .gfx_level = GFX11,
-               .hw_stage = AC_HW_COMPUTE_SHADER,
-               .wave_size = 32,
-               .workgroup_size = sh->workgroup_size[0] * sh->workgroup_size[1] * sh->workgroup_size[2],
-               .use_llvm = false,
-               .load_grid_size_from_user_sgpr = true,
-            });
+      case PASS_ARGS: {
+         const ac_nir_lower_intrinsics_to_args_options args_opts = {
+            .gfx_level = GFX11,
+            .hw_stage = AC_HW_COMPUTE_SHADER,
+            .wave_size = 32,
+            .workgroup_size = sh->workgroup_size[0] * sh->workgroup_size[1] * sh->workgroup_size[2],
+            .use_llvm = false,
+            .load_grid_size_from_user_sgpr = true,
+         };
+         progress = ac_nir_lower_intrinsics_to_args(nir, &sh->args, &args_opts);
          break;
+      }
 
       case PASS_SUBGROUP: {
          /* The options RADV uses for a wave32 compute shader (radv_shader.c:766), minus the LLVM-only choices.
@@ -227,6 +227,19 @@ air_nir_lower(air_nir_shader *sh, unsigned upto, unsigned omit,
             .lower_quad_broadcast_dynamic_to_const = 1,
          };
          progress = nir_lower_subgroups(nir, &so);
+         /* nir_lower_subgroups can synthesize fresh nir_intrinsic_load_subgroup_invocation (e.g. from dynamic
+          * quad_broadcast or shuffle lowering); lower any newly created subgroup intrinsics to args (mbcnt_amd)
+          * because ACO does not select raw load_subgroup_invocation directly. */
+         const unsigned wg_threads = sh->workgroup_size[0] * (sh->workgroup_size[1] * sh->workgroup_size[2]);
+         const ac_nir_lower_intrinsics_to_args_options post_sg_opts = {
+            .gfx_level = GFX11,
+            .hw_stage = AC_HW_COMPUTE_SHADER,
+            .wave_size = 32,
+            .workgroup_size = wg_threads,
+            .use_llvm = false,
+            .load_grid_size_from_user_sgpr = true,
+         };
+         progress |= ac_nir_lower_intrinsics_to_args(nir, &sh->args, &post_sg_opts);
          break;
       }
 
@@ -235,6 +248,10 @@ air_nir_lower(air_nir_shader *sh, unsigned upto, unsigned omit,
          nir_variable_mode modes = nir_var_mem_shared;
          progress = nir_lower_vars_to_explicit_types(nir, modes, shared_var_info);
          progress |= nir_lower_explicit_io(nir, modes, nir_address_format_32bit_offset);
+         /* Split unaligned or oversized shared/global/scratch accesses to match GFX11 alignment rules
+          * (RADV runs ac_nir_lower_mem_access_bit_sizes for the same reason; without it an unaligned
+          * load_shared hits visit_load_shared's align % bytes == 0 assertion in ACO). */
+         progress |= ac_nir_lower_mem_access_bit_sizes(nir, GFX11, false);
          break;
       }
 
@@ -324,6 +341,9 @@ air_nir_lower(air_nir_shader *sh, unsigned upto, unsigned omit,
          progress |= nir_opt_constant_folding(nir);
          progress |= nir_opt_copy_prop(nir);
          progress |= nir_opt_cse(nir);
+         /* Lower flrp (nir_lower_flrp, matching RADV radv_shader.c:822) and run nir_opt_algebraic twice so
+          * lower_fdiv and lower_ineg rules expand any fdiv/flrp/ineg created by idiv or algebraic rewrites. */
+         progress |= nir_lower_flrp(nir, 16 | 32 | 64, false);
          /* ACO has no case for nir_op_fcanonicalize at all (aco_select_nir_alu.cpp's switch has no
           * `case nir_op_fcanonicalize`), so any shader that keeps one reaches its "Unknown NIR ALU instr" path
           * and then fails ACO's own IR validation. nir_opt_algebraic *creates* them: `fmin(a, a)`,
@@ -335,6 +355,11 @@ air_nir_lower(air_nir_shader *sh, unsigned upto, unsigned omit,
           * deliberately *not* run to a fixed point: nir_opt_algebraic and nir_opt_fp_math_ctrl can trade progress
           * back and forth, and the second round below is the one that matters for the op this comment is about.) */
          progress |= nir_opt_algebraic(nir);
+         progress |= nir_opt_constant_folding(nir);
+         progress |= nir_opt_copy_prop(nir);
+         progress |= nir_opt_algebraic(nir);
+         progress |= nir_opt_algebraic_late(nir);
+         progress |= nir_opt_copy_prop(nir);
          progress |= nir_opt_dce(nir);
          break;
 
@@ -346,6 +371,15 @@ air_nir_lower(air_nir_shader *sh, unsigned upto, unsigned omit,
          progress = nir_lower_load_const_to_scalar(nir);
          progress |= nir_normalize_sin_cos(nir);
          progress |= lower_fcanonicalize(nir);
+         /* Final scalarize pass for any non-packed or 1-bit/swizzled vector ALU left after algebraic/pack
+          * (matching RADV's final nir_lower_alu_width before ACO). Using a scalarizing filter prevents invalid
+          * 1-bit vec4 or odd-swizzled 16x2 VOP3P operands from reaching ACO. */
+         {
+            enum amd_gfx_level gfx_level = GFX11;
+            progress |= nir_lower_alu_width(nir, ac_nir_opt_vectorize_cb, &gfx_level);
+         }
+         progress |= nir_opt_copy_prop(nir);
+         progress |= nir_opt_dce(nir);
          break;
 
       default:
@@ -393,9 +427,53 @@ lower_fcanonicalize(nir_shader *nir)
             if (instr->type != nir_instr_type_alu)
                continue;
             nir_alu_instr *alu = nir_instr_as_alu(instr);
-            /* Only single-component defs are handled: a vector canonicalize or same-width f2f is rare, and
-             * rewriting one needs per-component swizzle bookkeeping this backstop deliberately does not do. A
-             * vector one that survives is a compile error ACO reports honestly rather than a wrong result. */
+            /* Handle vector and scalar ineg / fcanonicalize / bool u2u/i2i / fdiv / flrp backstops. */
+            /* 1-bit boolean integer casts (u2uN / i2iN from a 1-bit source): ACO's p_extract requires 8- or
+             * 16-bit source elements, so a 1-bit u2uN/i2iN fails aco_validate.cpp ("Size must be 8 or 16").
+             * Rewrite u2uN(b1) -> b2iN(b1) (0 or 1) and i2iN(b1) -> bcsel(b1, -1, 0) (sign-extended). */
+            if ((alu->op == nir_op_u2u8 || alu->op == nir_op_u2u16 ||
+                 alu->op == nir_op_u2u32 || alu->op == nir_op_u2u64 ||
+                 alu->op == nir_op_i2i8 || alu->op == nir_op_i2i16 ||
+                 alu->op == nir_op_i2i32 || alu->op == nir_op_i2i64) &&
+                alu->src[0].src.ssa->bit_size == 1) {
+               nir_builder b = nir_builder_at(nir_before_instr(instr));
+               nir_def *src = nir_ssa_for_alu_src(&b, alu, 0);
+               unsigned db = alu->def.bit_size;
+               unsigned nc = alu->def.num_components;
+               bool is_signed = alu->op == nir_op_i2i8 || alu->op == nir_op_i2i16 ||
+                                alu->op == nir_op_i2i32 || alu->op == nir_op_i2i64;
+               nir_def *res;
+               if (is_signed) {
+                  nir_def *neg1 = nir_imm_intN_t(&b, -1, db);
+                  nir_def *zero = nir_imm_intN_t(&b, 0, db);
+                  if (nc == 1) {
+                     res = nir_bcsel(&b, src, neg1, zero);
+                  } else {
+                     nir_def *lanes[NIR_MAX_VEC_COMPONENTS];
+                     for (unsigned c = 0; c < nc; c++)
+                        lanes[c] = nir_bcsel(&b, nir_channel(&b, src, c), neg1, zero);
+                     res = nir_vec(&b, lanes, nc);
+                  }
+               } else {
+                  res = nir_b2iN(&b, src, db);
+               }
+               nir_def_rewrite_uses(&alu->def, res);
+               nir_instr_remove(&alu->instr);
+               progress = true;
+               continue;
+            }
+            /* nir_op_ineg is a second op ACO has no case for (both scalar and packed vector, e.g. 16x2).
+             * Rewriting it to isub(0, a) handles any fresh ineg introduced after algebraic passes. */
+            if (alu->op == nir_op_ineg) {
+               nir_builder b = nir_builder_at(nir_before_instr(instr));
+               nir_def *zero = nir_imm_zero(&b, alu->def.num_components, alu->def.bit_size);
+               nir_def *sub = nir_isub(&b, zero, nir_ssa_for_alu_src(&b, alu, 0));
+               nir_def_rewrite_uses(&alu->def, sub);
+               nir_instr_remove(&alu->instr);
+               progress = true;
+               continue;
+            }
+            /* Only single-component defs are handled below for same-width f2f/i2i and fcanonicalize. */
             if (alu->def.num_components != 1)
                continue;
             bool is_f2f = alu->op == nir_op_f2f16 || alu->op == nir_op_f2f32 ||
@@ -413,20 +491,6 @@ lower_fcanonicalize(nir_shader *nir)
                nir_builder b = nir_builder_at(nir_before_instr(instr));
                nir_def *src = nir_ssa_for_alu_src(&b, alu, 0);
                nir_def_rewrite_uses(&alu->def, src);
-               nir_instr_remove(&alu->instr);
-               progress = true;
-               continue;
-            }
-            /* nir_op_ineg is a second op ACO has no case for. nir_opt_algebraic normally rewrites it to
-             * `isub 0, a` through its `lower_ineg` option, but the option is only consulted on the first
-             * algebraic round, and several passes after it (the int64 lowering, the idiv lowering) create fresh
-             * `ineg`s. Rewriting it here is the backstop, and it is the same rewrite the algebraic rule performs:
-             * negation is subtraction from zero by definition. */
-            if (alu->op == nir_op_ineg) {
-               nir_builder b = nir_builder_at(nir_before_instr(instr));
-               nir_def *zero = nir_imm_zero(&b, alu->def.num_components, alu->def.bit_size);
-               nir_def *sub = nir_isub(&b, zero, nir_ssa_for_alu_src(&b, alu, 0));
-               nir_def_rewrite_uses(&alu->def, sub);
                nir_instr_remove(&alu->instr);
                progress = true;
                continue;
