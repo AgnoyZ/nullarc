@@ -741,6 +741,204 @@ static void test_plan_mixed_sequence_and_coherence(void)
     CHECK(src_coh.state == NVMTL_COH_NATIVE);
 }
 
+/* ---- 7. P3B: Env Gate Parsing, Telemetry & Fail-Closed Triggers ---------------------------------------------- */
+
+static void test_p3b_env_gate_and_stats(void)
+{
+    CHECK(nvmtl_blit_backend_parse(NULL) == NVMTL_BLIT_BACKEND_RADV);
+    CHECK(nvmtl_blit_backend_parse("") == NVMTL_BLIT_BACKEND_RADV);
+    CHECK(nvmtl_blit_backend_parse("radv") == NVMTL_BLIT_BACKEND_RADV);
+    CHECK(nvmtl_blit_backend_parse("Native") == NVMTL_BLIT_BACKEND_RADV);
+    CHECK(nvmtl_blit_backend_parse("native ") == NVMTL_BLIT_BACKEND_RADV);
+    CHECK(nvmtl_blit_backend_parse("1") == NVMTL_BLIT_BACKEND_RADV);
+    CHECK(nvmtl_blit_backend_parse("all") == NVMTL_BLIT_BACKEND_RADV);
+    CHECK(nvmtl_blit_backend_parse("native") == NVMTL_BLIT_BACKEND_NATIVE);
+
+    nvmtl_blit_fallback_reason why = NVMTL_BLIT_FB_INELIGIBLE_OP;
+    CHECK(nvmtl_blit_backend_select("native_blit_metal_e2e", NULL, &why) == NVMTL_BLIT_BACKEND_RADV);
+    CHECK(why == NVMTL_BLIT_FB_NONE);
+    CHECK(nvmtl_blit_backend_select("native_blit_metal_e2e", "radv", &why) == NVMTL_BLIT_BACKEND_RADV);
+    CHECK(why == NVMTL_BLIT_FB_DISABLED);
+    CHECK(nvmtl_blit_backend_select("native_blit_metal_e2e", "native", &why) == NVMTL_BLIT_BACKEND_NATIVE);
+    CHECK(why == NVMTL_BLIT_FB_NONE);
+
+    /* Excluded compositor / system processes MUST always stay on RADV even when NVMTL_BLIT_BACKEND=native */
+    CHECK(nvmtl_blit_backend_select("WindowServer", "native", &why) == NVMTL_BLIT_BACKEND_RADV);
+    CHECK(why == NVMTL_BLIT_FB_EXCLUDED_PROCESS);
+    CHECK(nvmtl_blit_backend_select("loginwindow", "native", &why) == NVMTL_BLIT_BACKEND_RADV);
+    CHECK(why == NVMTL_BLIT_FB_EXCLUDED_PROCESS);
+    CHECK(nvmtl_blit_backend_select("Dock", "native", &why) == NVMTL_BLIT_BACKEND_RADV);
+    CHECK(why == NVMTL_BLIT_FB_EXCLUDED_PROCESS);
+    CHECK(nvmtl_blit_backend_select("CoreDisplay", "native", &why) == NVMTL_BLIT_BACKEND_RADV);
+    CHECK(why == NVMTL_BLIT_FB_EXCLUDED_PROCESS);
+    CHECK(nvmtl_blit_backend_select("WindowManager", "native", &why) == NVMTL_BLIT_BACKEND_RADV);
+    CHECK(why == NVMTL_BLIT_FB_EXCLUDED_PROCESS);
+    CHECK(nvmtl_blit_backend_select(NULL, "native", &why) == NVMTL_BLIT_BACKEND_RADV);
+    CHECK(why == NVMTL_BLIT_FB_EXCLUDED_PROCESS);
+
+    /* Fallback reason names non-NULL for all enum values */
+    for (int i = 0; i < (int)NVMTL_BLIT_FB_REASON_COUNT; i++) {
+        CHECK(nvmtl_blit_fallback_reason_name((nvmtl_blit_fallback_reason)i) != NULL);
+    }
+
+    /* Telemetry counters */
+    NVMTLNativeBlitStats st;
+    nvmtl_native_blit_stats_reset(&st);
+    CHECK_EQ_U64(st.blits_native_ok, 0u);
+    CHECK_EQ_U64(st.blits_native_fallback, 0u);
+    nvmtl_native_blit_stats_note_fallback(&st, NVMTL_BLIT_FB_TILED);
+    nvmtl_native_blit_stats_note_fallback(&st, NVMTL_BLIT_FB_TILED);
+    nvmtl_native_blit_stats_note_fallback(&st, NVMTL_BLIT_FB_MISSING_GPUVA);
+    CHECK_EQ_U64(st.blits_native_fallback, 3u);
+    CHECK_EQ_U64(st.blits_native_fallback_reasons[NVMTL_BLIT_FB_TILED], 2u);
+    CHECK_EQ_U64(st.blits_native_fallback_reasons[NVMTL_BLIT_FB_MISSING_GPUVA], 1u);
+}
+
+/* ---- 8. P3B: 2D Linear Sub-Rect Pitch/Offset Math & Fail-Closed Texture Gates -------------------------------- */
+
+static nvmtl_blit_tex2d_info make_valid_tex2d(uint64_t va, uint64_t buf_size, uint64_t base_off,
+                                              uint32_t w, uint32_t h, uint32_t bpp, uint32_t bpr)
+{
+    nvmtl_blit_tex2d_info t;
+    memset(&t, 0, sizeof t);
+    t.gpu_va = va;
+    t.buf_size = buf_size;
+    t.base_offset = base_off;
+    t.bytes_per_row = bpr;
+    t.width = w;
+    t.height = h;
+    t.bpp = bpp;
+    t.mip_levels = 1u;
+    t.array_length = 1u;
+    t.sample_count = 1u;
+    t.is_2d = 1;
+    t.is_linear = 1;
+    t.is_compressed = 0;
+    t.is_depth_stencil = 0;
+    t.format_supported = 1;
+    return t;
+}
+
+static void test_p3b_tex2d_gates_and_subrect_math(void)
+{
+    const uint64_t va_a = 0x0000000100000000ull;
+    const uint64_t va_b = 0x0000000200000000ull;
+    const uint64_t buf_sz = 1ull << 20;
+
+    nvmtl_blit_tex2d_info base = make_valid_tex2d(va_a, buf_sz, 512u, 64u, 32u, 4u, 512u);
+    CHECK(nvmtl_blit_check_tex2d_rect(&base, 0, 0, 0, 0, 0, 64, 32, 1) == NVMTL_BLIT_FB_NONE);
+    CHECK(nvmtl_blit_check_tex2d_rect(&base, 0, 0, 7, 5, 0, 13, 11, 1) == NVMTL_BLIT_FB_NONE);
+
+    /* Fail-closed trigger: tiled / non-linear */
+    nvmtl_blit_tex2d_info tiled = base; tiled.is_linear = 0;
+    CHECK(nvmtl_blit_check_tex2d_rect(&tiled, 0, 0, 0, 0, 0, 8, 8, 1) == NVMTL_BLIT_FB_TILED);
+
+    /* Fail-closed trigger: mip > 0 and mip_levels > 1 */
+    CHECK(nvmtl_blit_check_tex2d_rect(&base, 0, 1, 0, 0, 0, 8, 8, 1) == NVMTL_BLIT_FB_MIP_LEVEL);
+    nvmtl_blit_tex2d_info mip = base; mip.mip_levels = 4u;
+    CHECK(nvmtl_blit_check_tex2d_rect(&mip, 0, 0, 0, 0, 0, 8, 8, 1) == NVMTL_BLIT_FB_MIP_LEVEL);
+
+    /* Fail-closed trigger: slice > 0, arrayLength > 1, z != 0, depth != 1 */
+    CHECK(nvmtl_blit_check_tex2d_rect(&base, 1, 0, 0, 0, 0, 8, 8, 1) == NVMTL_BLIT_FB_ARRAY_SLICE);
+    CHECK(nvmtl_blit_check_tex2d_rect(&base, 0, 0, 0, 0, 1, 8, 8, 1) == NVMTL_BLIT_FB_ARRAY_SLICE);
+    CHECK(nvmtl_blit_check_tex2d_rect(&base, 0, 0, 0, 0, 0, 8, 8, 2) == NVMTL_BLIT_FB_ARRAY_SLICE);
+    nvmtl_blit_tex2d_info arr = base; arr.array_length = 2u;
+    CHECK(nvmtl_blit_check_tex2d_rect(&arr, 0, 0, 0, 0, 0, 8, 8, 1) == NVMTL_BLIT_FB_ARRAY_SLICE);
+
+    /* Fail-closed trigger: missing VMID B GPUVA */
+    nvmtl_blit_tex2d_info nova = base; nova.gpu_va = 0u;
+    CHECK(nvmtl_blit_check_tex2d_rect(&nova, 0, 0, 0, 0, 0, 8, 8, 1) == NVMTL_BLIT_FB_MISSING_GPUVA);
+
+    /* Fail-closed trigger: multisample, non-2D, compressed, depth-stencil, unsupported format */
+    nvmtl_blit_tex2d_info ms = base; ms.sample_count = 4u;
+    CHECK(nvmtl_blit_check_tex2d_rect(&ms, 0, 0, 0, 0, 0, 8, 8, 1) == NVMTL_BLIT_FB_MULTISAMPLE);
+    nvmtl_blit_tex2d_info t3d = base; t3d.is_2d = 0;
+    CHECK(nvmtl_blit_check_tex2d_rect(&t3d, 0, 0, 0, 0, 0, 8, 8, 1) == NVMTL_BLIT_FB_TEXTURE_TYPE);
+    nvmtl_blit_tex2d_info comp = base; comp.is_compressed = 1;
+    CHECK(nvmtl_blit_check_tex2d_rect(&comp, 0, 0, 0, 0, 0, 8, 8, 1) == NVMTL_BLIT_FB_UNSUPPORTED_FMT);
+    nvmtl_blit_tex2d_info ds = base; ds.is_depth_stencil = 1;
+    CHECK(nvmtl_blit_check_tex2d_rect(&ds, 0, 0, 0, 0, 0, 8, 8, 1) == NVMTL_BLIT_FB_UNSUPPORTED_FMT);
+    nvmtl_blit_tex2d_info uf = base; uf.format_supported = 0;
+    CHECK(nvmtl_blit_check_tex2d_rect(&uf, 0, 0, 0, 0, 0, 8, 8, 1) == NVMTL_BLIT_FB_UNSUPPORTED_FMT);
+
+    /* Fail-closed trigger: OOB rect and undersized backing buffer */
+    CHECK(nvmtl_blit_check_tex2d_rect(&base, 0, 0, 60, 0, 0, 8, 8, 1) == NVMTL_BLIT_FB_OVERLAP);
+    nvmtl_blit_tex2d_info small = base; small.buf_size = 512u + 31u * 512u + 64u * 4u - 1u;
+    CHECK(nvmtl_blit_check_tex2d_rect(&small, 0, 0, 0, 0, 0, 64, 32, 1) == NVMTL_BLIT_FB_OVERLAP);
+
+    /* Exact sub-rect pitch/offset math: Buffer -> 2D Texture (non-contiguous padded strides) */
+    nvmtl_blit_2d_span sp;
+    CHECK(nvmtl_blit_plan_buf_to_tex2d(va_b, buf_sz, 128u, 100u, 100u * 11u,
+                                       &base, 0, 0, 7u, 5u, 0u, 13u, 11u, 1u, &sp) == NVMTL_BLIT_FB_NONE);
+    CHECK_EQ_U64(sp.src_va, va_b + 128u);
+    CHECK_EQ_U64(sp.dst_va, va_a + 512u + 5u * 512u + 7u * 4u);
+    CHECK_EQ_U64(sp.src_stride, 100u);
+    CHECK_EQ_U64(sp.dst_stride, 512u);
+    CHECK_EQ_U64(sp.row_bytes, 13u * 4u);
+    CHECK_EQ_U32(sp.rows, 11u);
+    CHECK_EQ_U64(sp.total_bytes, 13u * 4u * 11u);
+    CHECK_EQ_U32(sp.contiguous, 0u);
+
+    /* Contiguous fast-path coalescing (row_bytes == src_stride == dst_stride) */
+    nvmtl_blit_tex2d_info tight = make_valid_tex2d(va_a, buf_sz, 0u, 64u, 8u, 4u, 256u);
+    CHECK(nvmtl_blit_plan_tex2d_to_buf(&tight, 0, 0, 0, 2, 0, 64, 4, 1,
+                                       va_b, buf_sz, 1024u, 256u, 0u, &sp) == NVMTL_BLIT_FB_NONE);
+    CHECK_EQ_U64(sp.src_va, va_a + 2u * 256u);
+    CHECK_EQ_U64(sp.dst_va, va_b + 1024u);
+    CHECK_EQ_U64(sp.total_bytes, 4u * 256u);
+    CHECK_EQ_U32(sp.contiguous, 1u);
+
+    size_t est = 0;
+    CHECK(nvmtl_pm4_gfx11_span2d_estimate_dwords(&sp, 1, &est) == NVMTL_BLIT_OK);
+    CHECK_EQ_U64(est, 7u); /* coalesced into ONE single PKT3_DMA_DATA */
+
+    /* Tex2D -> Tex2D format mismatch rejected; overlapping sub-rect rejected */
+    nvmtl_blit_tex2d_info dst_tex = make_valid_tex2d(va_b, buf_sz, 0u, 64u, 32u, 4u, 256u);
+    CHECK(nvmtl_blit_plan_tex2d_to_tex2d(&base, 0, 0, 0, 0, 0, 8, 8, 1,
+                                         &dst_tex, 0, 0, 0, 0, 0, 0 /* mismatch */, &sp) == NVMTL_BLIT_FB_UNSUPPORTED_FMT);
+    CHECK(nvmtl_blit_plan_tex2d_to_tex2d(&base, 0, 0, 0, 0, 0, 8, 8, 1,
+                                         &base, 0, 0, 4, 4, 0, 1, &sp) == NVMTL_BLIT_FB_OVERLAP);
+    CHECK(nvmtl_blit_plan_tex2d_to_tex2d(&base, 0, 0, 0, 0, 0, 8, 8, 1,
+                                         &dst_tex, 0, 0, 3, 2, 0, 1, &sp) == NVMTL_BLIT_FB_NONE);
+    CHECK_EQ_U64(sp.src_va, va_a + 512u);
+    CHECK_EQ_U64(sp.dst_va, va_b + 2u * 256u + 3u * 4u);
+    CHECK_EQ_U32(sp.contiguous, 0u);
+
+    /* Multi-row padded span emission + multi-op batching + ACQUIRE_MEM coherency ordering */
+    uint32_t ib[256];
+    nvmtl_pm4_cmd cmd;
+    CHECK(nvmtl_pm4_begin(&cmd, ib, 256) == NVMTL_PM4_OK);
+    CHECK(nvmtl_pm4_gfx11_emit_cs_partial_flush(&cmd) == NVMTL_BLIT_OK);
+    CHECK(nvmtl_pm4_gfx11_emit_mec_acquire_mem(&cmd, NVMTL_BLIT_GCR_FULL_COMPUTE) == NVMTL_BLIT_OK);
+    CHECK(nvmtl_pm4_gfx11_emit_fill_buffer(&cmd, va_a, 256u, 0x3Cu, NVMTL_BLIT_FLAG_NONE) == NVMTL_BLIT_OK);
+    CHECK(nvmtl_pm4_gfx11_emit_span2d(&cmd, &sp, 1 /* raw_wait on row 0 */) == NVMTL_BLIT_OK);
+    CHECK(nvmtl_pm4_gfx11_emit_mec_acquire_mem(&cmd, NVMTL_BLIT_GCR_FULL_COMPUTE) == NVMTL_BLIT_OK);
+    ib[cmd.count_dwords++] = NVMTL_PM4_VERIFIED_CLEAR_NOP;
+    ib[cmd.count_dwords++] = NVMTL_PM4_VERIFIED_CLEAR_NOP;
+
+    nvmtl_blit_ib_stats ibs;
+    size_t bad_at = 999999;
+    CHECK(nvmtl_pm4_gfx11_blit_validate_ib(ib, cmd.count_dwords,
+                                           NVMTL_BLIT_VALIDATE_REQUIRE_TAIL_NOPS | NVMTL_BLIT_VALIDATE_REQUIRE_DMA_OP,
+                                           NULL, NULL, &ibs, &bad_at) == NVMTL_BLIT_OK);
+    CHECK_EQ_U32(ibs.event_write_packets, 1u);
+    CHECK_EQ_U32(ibs.acquire_mem_packets, 2u);
+    CHECK_EQ_U32(ibs.fill_packets, 1u);
+    CHECK_EQ_U32(ibs.copy_packets, 8u); /* 8 rows */
+    CHECK_EQ_U32(ibs.nop_packets, 1u);
+    /* Verify exact packet order: EVENT_WRITE @ 0, ACQUIRE_MEM @ 2, FILL @ 10, SPAN row0 (RAW_WAIT) @ 17, ACQUIRE_MEM @ 73 */
+    CHECK_EQ_U32(ib[0], NVMTL_PKT3_EVENT_WRITE_CS_PARTIAL_FLUSH);
+    CHECK_EQ_U32(ib[2], NVMTL_MEC_ACQUIRE_HEADER);
+    CHECK_EQ_U32(ib[10], NVMTL_PKT3_DMA_DATA_HEADER);
+    CHECK_EQ_U32(ib[11], NVMTL_DMA_W1_MEC_FILL_L2);
+    CHECK_EQ_U32(ib[17], NVMTL_PKT3_DMA_DATA_HEADER);
+    CHECK_EQ_U32(ib[18], NVMTL_DMA_W1_MEC_COPY_L2);
+    CHECK((ib[23] & NVMTL_DMA_W6_RAW_WAIT_BIT) != 0u);
+    CHECK((ib[30] & NVMTL_DMA_W6_RAW_WAIT_BIT) == 0u); /* only row 0 has RAW_WAIT */
+    CHECK_EQ_U32(ib[73], NVMTL_MEC_ACQUIRE_HEADER);
+    CHECK_EQ_U32(ib[80], NVMTL_BLIT_GCR_FULL_COMPUTE);
+}
+
 int main(void)
 {
     test_mesa_constants();
@@ -749,6 +947,8 @@ int main(void)
     test_negative_and_vmid_gates();
     test_validator_corruption_cases();
     test_plan_mixed_sequence_and_coherence();
+    test_p3b_env_gate_and_stats();
+    test_p3b_tex2d_gates_and_subrect_math();
 
     printf("test_native_blit: %d checks, %d failures (CPU-only offline ASan+UBSan, 0 GPU submits)\n",
            g_checks, g_failures);

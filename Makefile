@@ -2052,6 +2052,20 @@ check-native-blit-compile:
 
 test-native-blit: $(TEST_BIN_DIR)/test_native_blit
 	ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_native_blit
+
+# P3B: standalone Metal E2E blit harness (compile-only; NEVER run against live GPU without owner approval)
+NATIVE_BLIT_E2E := build/tools/native_blit_metal_e2e
+$(NATIVE_BLIT_E2E): tools/native_blit_metal_e2e.m \
+        src/nmplugin/nvmtl_pm4_gfx11_blit.h src/nmplugin/nvmtl_compute_backend.h \
+        src/nmplugin/nvmtl_pm4_compute.h src/nmplugin/nvmtl_native_buf_coh.h \
+        src/nmplugin/nvmtl_native_vmid.h Makefile
+	mkdir -p build/tools
+	xcrun clang -fobjc-arc -O2 -Wall -Wextra -Werror -Isrc/nmplugin $< \
+	    -framework Metal -framework Foundation -o $@
+
+.PHONY: native-blit-metal-e2e-build
+native-blit-metal-e2e-build: $(NATIVE_BLIT_E2E)
+	@echo "native-blit-metal-e2e-build: OK ($(NATIVE_BLIT_E2E), build only, not executed)"
 # ---- End Native Compute P3 ----
 
 # ---- Native Render G0 Prototype (Items 116 / 118): standalone GFX11 IP_GFX offscreen PM4 encoder & probe ----

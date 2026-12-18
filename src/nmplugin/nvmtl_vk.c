@@ -5546,6 +5546,9 @@ typedef struct {
 } nvmtl_drv_event_slot;
 
 static int g_native_optin_process = -1;
+static int g_native_blit_optin_process = -1;
+static NVMTLNativeBlitStats g_native_blit_stats;
+static pthread_mutex_t g_native_blit_stats_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_native_drv_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_native_drv_events_lock = PTHREAD_MUTEX_INITIALIZER;
 static nvmtl_drv_event_slot g_native_drv_events[NVMTL_DRV_MAX_EVENTS];
@@ -5561,6 +5564,17 @@ int nvmtl_vk_native_optin_process(void)
     g_native_optin_process = optin ? 1 : 0;
     if (optin) nvlog("native compute: opt-in process confirmed (NVMTL_COMPUTE_BACKEND=native)");
     return g_native_optin_process;
+}
+
+int nvmtl_vk_native_blit_optin_process(void)
+{
+    if (g_native_blit_optin_process >= 0) return g_native_blit_optin_process;
+    nvmtl_blit_fallback_reason why = NVMTL_BLIT_FB_NONE;
+    const char *env = getenv("NVMTL_BLIT_BACKEND");
+    const int optin = nvmtl_blit_backend_select(getprogname(), env, &why) == NVMTL_BLIT_BACKEND_NATIVE;
+    g_native_blit_optin_process = optin ? 1 : 0;
+    if (optin) nvlog("native blit: opt-in process confirmed (NVMTL_BLIT_BACKEND=native)");
+    return g_native_blit_optin_process;
 }
 
 /* ---- Stage 3 Phase 5: strict opt-in AIR -> NIR -> ACO attempt -------------------------------------------------
@@ -6181,7 +6195,7 @@ static void native_buf_free_resources(nvmtl_native_buf *nb)
 void *nvmtl_vk_native_buf_create(void *owner, void *radv_map, size_t size)
 {
     (void)owner;
-    if (!nvmtl_vk_native_optin_process()) return NULL;
+    if (!nvmtl_vk_native_any_optin_process()) return NULL;
     if (!nvmtl_native_buf_eligible(1, 1, 1, (uint64_t)size)) return NULL;
     if (!radv_map || !size) return NULL;
 
@@ -7229,6 +7243,436 @@ int nvmtl_vk_native_commit(nvmtl_drv_native_rec *rec, nvmtl_drv_complete_fn on_c
     if (ads_heap) free(ads);
     free(air_plans);
     pthread_mutex_unlock(&g_native_drv_lock);
+    return 0;
+}
+
+/* ---- P3B: independent opt-in native MEC CP-DMA blit runtime --------------------------------------------------- */
+
+void nvmtl_vk_native_blit_count_fallback(nvmtl_blit_fallback_reason why)
+{
+    if (why == NVMTL_BLIT_FB_NONE || why >= NVMTL_BLIT_FB_REASON_COUNT)
+        why = NVMTL_BLIT_FB_INELIGIBLE_OP;
+    pthread_mutex_lock(&g_native_blit_stats_lock);
+    nvmtl_native_blit_stats_note_fallback(&g_native_blit_stats, why);
+    pthread_mutex_unlock(&g_native_blit_stats_lock);
+}
+
+void nvmtl_vk_native_blit_stats(NVMTLNativeBlitStats *out)
+{
+    if (!out) return;
+    pthread_mutex_lock(&g_native_blit_stats_lock);
+    *out = g_native_blit_stats;
+    pthread_mutex_unlock(&g_native_blit_stats_lock);
+}
+
+nvmtl_drv_blit_rec *nvmtl_vk_native_blit_rec_new(void)
+{
+    if (!nvmtl_vk_native_blit_optin_process()) return NULL;
+    nvmtl_drv_blit_rec *r = (nvmtl_drv_blit_rec *)calloc(1, sizeof *r);
+    if (!r) return NULL;
+    r->candidate = 1;
+    r->why = NVMTL_BLIT_FB_NONE;
+    return r;
+}
+
+void nvmtl_vk_native_blit_rec_free(nvmtl_drv_blit_rec *rec)
+{
+    free(rec);
+}
+
+void nvmtl_vk_native_blit_rec_note_ineligible(nvmtl_drv_blit_rec *rec, nvmtl_blit_fallback_reason why)
+{
+    if (!rec || !rec->candidate) return;
+    if (why == NVMTL_BLIT_FB_NONE || why >= NVMTL_BLIT_FB_REASON_COUNT)
+        why = NVMTL_BLIT_FB_INELIGIBLE_OP;
+    rec->candidate = 0;
+    rec->why = why;
+}
+
+void nvmtl_vk_native_blit_rec_note_event(nvmtl_drv_blit_rec *rec, int is_signal, void *event, uint64_t value,
+                                         int have_signaled, uint64_t signaled)
+{
+    if (!rec || !rec->candidate) return;
+    if (!event) { nvmtl_vk_native_blit_rec_note_ineligible(rec, NVMTL_BLIT_FB_INELIGIBLE_OP); return; }
+    pthread_mutex_lock(&g_native_drv_events_lock);
+    nvmtl_drv_event_slot *slot = nvmtl_drv_event_slot_locked(event, 1);
+    if (!slot) {
+        pthread_mutex_unlock(&g_native_drv_events_lock);
+        nvmtl_vk_native_blit_rec_note_ineligible(rec, NVMTL_BLIT_FB_LIMIT);
+        return;
+    }
+    if (have_signaled) nvmtl_native_event_signal(&slot->ev, signaled);
+    if (is_signal) {
+        if (rec->has_signal) rec->event_overflow = 1;
+        else { rec->has_signal = 1; rec->signal_event = event; rec->signal_value = value; }
+        pthread_mutex_unlock(&g_native_drv_events_lock);
+        if (rec->event_overflow) nvmtl_vk_native_blit_rec_note_ineligible(rec, NVMTL_BLIT_FB_INELIGIBLE_OP);
+        return;
+    }
+    const int satisfied_by_metal = have_signaled && signaled >= value;
+    const int satisfied_by_native = slot->promised >= value;
+    if (rec->has_wait || (!satisfied_by_metal && !satisfied_by_native)) rec->event_overflow = 1;
+    else { rec->has_wait = 1; rec->wait_event = event; rec->wait_value = value; rec->wait_satisfied = satisfied_by_metal; }
+    pthread_mutex_unlock(&g_native_drv_events_lock);
+    if (rec->event_overflow) nvmtl_vk_native_blit_rec_note_ineligible(rec, NVMTL_BLIT_FB_INELIGIBLE_OP);
+}
+
+static int blit_rec_track_buf(nvmtl_drv_blit_rec *rec, void *nb, uint64_t size, uint64_t vmid_a, int written)
+{
+    if (!rec || !nb || !size) return 0;
+    for (uint32_t i = 0; i < rec->n_bufs; i++) {
+        if (rec->bufs[i].native_buf == nb) {
+            if (written) rec->bufs[i].written = 1;
+            return 1;
+        }
+    }
+    if (rec->n_bufs >= NVMTL_DRV_BLIT_MAX_BUFS) return 0;
+    nvmtl_drv_blit_buf_ref *ref = &rec->bufs[rec->n_bufs++];
+    ref->native_buf = nb;
+    ref->vmid_a = vmid_a;
+    ref->size = size;
+    ref->written = written ? 1 : 0;
+    return 1;
+}
+
+int nvmtl_vk_native_blit_rec_add_copy_buf(nvmtl_drv_blit_rec *rec,
+                                          void *src_nb, uint64_t src_base_va, uint64_t src_size,
+                                          uint64_t src_vmid_a, uint64_t src_off,
+                                          void *dst_nb, uint64_t dst_base_va, uint64_t dst_size,
+                                          uint64_t dst_vmid_a, uint64_t dst_off,
+                                          uint64_t size)
+{
+    if (!rec) return -1;
+    if (!rec->candidate) return -1;
+    if (!src_nb || !dst_nb || !src_base_va || !dst_base_va) {
+        nvmtl_vk_native_blit_rec_note_ineligible(rec, NVMTL_BLIT_FB_MISSING_GPUVA);
+        return -1;
+    }
+    if (src_off > src_size || size > src_size - src_off ||
+        dst_off > dst_size || size > dst_size - dst_off) {
+        nvmtl_vk_native_blit_rec_note_ineligible(rec, NVMTL_BLIT_FB_OVERLAP);
+        return -1;
+    }
+    if (size == 0u) return 0;
+    if (src_base_va > UINT64_MAX - src_off || dst_base_va > UINT64_MAX - dst_off) {
+        nvmtl_vk_native_blit_rec_note_ineligible(rec, NVMTL_BLIT_FB_OVERLAP);
+        return -1;
+    }
+    const uint64_t src_va = src_base_va + src_off;
+    const uint64_t dst_va = dst_base_va + dst_off;
+    if (nvmtl_pm4_gfx11_ranges_overlap(src_va, size, dst_va, size)) {
+        nvmtl_vk_native_blit_rec_note_ineligible(rec, NVMTL_BLIT_FB_OVERLAP);
+        return -1;
+    }
+    if (rec->n_ops >= NVMTL_DRV_BLIT_MAX_OPS) {
+        nvmtl_vk_native_blit_rec_note_ineligible(rec, NVMTL_BLIT_FB_LIMIT);
+        return -1;
+    }
+    if (!blit_rec_track_buf(rec, src_nb, src_size, src_vmid_a, 0) ||
+        !blit_rec_track_buf(rec, dst_nb, dst_size, dst_vmid_a, 1)) {
+        nvmtl_vk_native_blit_rec_note_ineligible(rec, NVMTL_BLIT_FB_LIMIT);
+        return -1;
+    }
+    nvmtl_drv_blit_op *op = &rec->ops[rec->n_ops++];
+    memset(op, 0, sizeof *op);
+    op->kind = NVMTL_DRV_BLIT_COPY_BUF;
+    op->src_native_buf = src_nb;
+    op->src_va = src_va;
+    op->src_stride = size;
+    op->dst_native_buf = dst_nb;
+    op->dst_va = dst_va;
+    op->dst_stride = size;
+    op->row_bytes = size;
+    op->rows = 1u;
+    op->total_bytes = size;
+    op->contiguous = 1;
+    return 0;
+}
+
+int nvmtl_vk_native_blit_rec_add_fill_buf(nvmtl_drv_blit_rec *rec,
+                                          void *dst_nb, uint64_t dst_base_va, uint64_t dst_size,
+                                          uint64_t dst_vmid_a, uint64_t dst_off,
+                                          uint64_t size, uint8_t value)
+{
+    if (!rec) return -1;
+    if (!rec->candidate) return -1;
+    if (!dst_nb || !dst_base_va) {
+        nvmtl_vk_native_blit_rec_note_ineligible(rec, NVMTL_BLIT_FB_MISSING_GPUVA);
+        return -1;
+    }
+    if (dst_off > dst_size || size > dst_size - dst_off) {
+        nvmtl_vk_native_blit_rec_note_ineligible(rec, NVMTL_BLIT_FB_OVERLAP);
+        return -1;
+    }
+    if (size == 0u) return 0;
+    if (dst_base_va > UINT64_MAX - dst_off) {
+        nvmtl_vk_native_blit_rec_note_ineligible(rec, NVMTL_BLIT_FB_OVERLAP);
+        return -1;
+    }
+    const uint64_t dst_va = dst_base_va + dst_off;
+    if ((dst_va & (NVMTL_GFX11_CPDMA_FILL_ALIGN - 1u)) != 0u ||
+        (size & (NVMTL_GFX11_CPDMA_FILL_ALIGN - 1u)) != 0u) {
+        nvmtl_vk_native_blit_rec_note_ineligible(rec, NVMTL_BLIT_FB_UNALIGNED);
+        return -1;
+    }
+    if (rec->n_ops >= NVMTL_DRV_BLIT_MAX_OPS) {
+        nvmtl_vk_native_blit_rec_note_ineligible(rec, NVMTL_BLIT_FB_LIMIT);
+        return -1;
+    }
+    if (!blit_rec_track_buf(rec, dst_nb, dst_size, dst_vmid_a, 1)) {
+        nvmtl_vk_native_blit_rec_note_ineligible(rec, NVMTL_BLIT_FB_LIMIT);
+        return -1;
+    }
+    nvmtl_drv_blit_op *op = &rec->ops[rec->n_ops++];
+    memset(op, 0, sizeof *op);
+    op->kind = NVMTL_DRV_BLIT_FILL_BUF;
+    op->dst_native_buf = dst_nb;
+    op->dst_va = dst_va;
+    op->dst_stride = size;
+    op->row_bytes = size;
+    op->rows = 1u;
+    op->total_bytes = size;
+    op->contiguous = 1;
+    op->fill_value = value;
+    return 0;
+}
+
+int nvmtl_vk_native_blit_rec_add_span2d(nvmtl_drv_blit_rec *rec, nvmtl_drv_blit_kind kind,
+                                        void *src_nb, uint64_t src_buf_size, uint64_t src_vmid_a,
+                                        void *dst_nb, uint64_t dst_buf_size, uint64_t dst_vmid_a,
+                                        const nvmtl_blit_2d_span *span)
+{
+    if (!rec) return -1;
+    if (!rec->candidate) return -1;
+    if (!span || !src_nb || !dst_nb || !span->src_va || !span->dst_va) {
+        nvmtl_vk_native_blit_rec_note_ineligible(rec, NVMTL_BLIT_FB_MISSING_GPUVA);
+        return -1;
+    }
+    if (span->rows == 0u || span->row_bytes == 0u) return 0;
+    if (rec->n_ops >= NVMTL_DRV_BLIT_MAX_OPS) {
+        nvmtl_vk_native_blit_rec_note_ineligible(rec, NVMTL_BLIT_FB_LIMIT);
+        return -1;
+    }
+    if (!blit_rec_track_buf(rec, src_nb, src_buf_size, src_vmid_a, 0) ||
+        !blit_rec_track_buf(rec, dst_nb, dst_buf_size, dst_vmid_a, 1)) {
+        nvmtl_vk_native_blit_rec_note_ineligible(rec, NVMTL_BLIT_FB_LIMIT);
+        return -1;
+    }
+    nvmtl_drv_blit_op *op = &rec->ops[rec->n_ops++];
+    memset(op, 0, sizeof *op);
+    op->kind = kind;
+    op->src_native_buf = src_nb;
+    op->src_va = span->src_va;
+    op->src_stride = span->src_stride;
+    op->dst_native_buf = dst_nb;
+    op->dst_va = span->dst_va;
+    op->dst_stride = span->dst_stride;
+    op->row_bytes = span->row_bytes;
+    op->rows = span->rows;
+    op->total_bytes = span->total_bytes;
+    op->contiguous = span->contiguous ? 1 : 0;
+    return 0;
+}
+
+int nvmtl_vk_native_blit_commit(nvmtl_drv_blit_rec *rec, nvmtl_drv_complete_fn on_complete, void *user)
+{
+    if (!rec) { nvmtl_vk_native_blit_count_fallback(NVMTL_BLIT_FB_DISABLED); return -1; }
+    if (!rec->candidate) {
+        nvmtl_vk_native_blit_count_fallback(rec->why);
+        return -1;
+    }
+    if (rec->n_ops == 0u) {
+        nvmtl_vk_native_blit_count_fallback(NVMTL_BLIT_FB_DISABLED);
+        return -1;
+    }
+
+    /* Build the standalone GFX11 MEC CP-DMA IB into a temporary host buffer and run the strict packet-walk
+     * validator BEFORE acquiring any coherence refs or taking a ring slot. On any refusal nothing is submitted.
+     * Pre-barrier: CS_PARTIAL_FLUSH + ACQUIRE_MEM(0xC381) so prior compute waves flush to L2.
+     * Post-barrier: ACQUIRE_MEM(0xC381) so subsequent compute shaders and host/RADV readers see fresh L2/DRAM. */
+    uint32_t *ib = (uint32_t *)malloc((size_t)NVMTL_NATIVE_ASYNC_IB_DWORDS * sizeof(uint32_t));
+    if (!ib) {
+        nvmtl_vk_native_blit_count_fallback(NVMTL_BLIT_FB_NOT_INITIALISED);
+        return -1;
+    }
+    nvmtl_pm4_cmd cmd;
+    if (nvmtl_pm4_begin(&cmd, ib, NVMTL_NATIVE_ASYNC_IB_DWORDS) != NVMTL_PM4_OK) {
+        free(ib);
+        nvmtl_vk_native_blit_count_fallback(NVMTL_BLIT_FB_NOT_INITIALISED);
+        return -1;
+    }
+
+    nvmtl_blit_status bst = nvmtl_pm4_gfx11_emit_cs_partial_flush(&cmd);
+    if (bst == NVMTL_BLIT_OK) bst = nvmtl_pm4_gfx11_emit_mec_acquire_mem(&cmd, NVMTL_BLIT_GCR_FULL_COMPUTE);
+    uint64_t total_bytes = 0;
+    for (uint32_t i = 0; i < rec->n_ops && bst == NVMTL_BLIT_OK; i++) {
+        const nvmtl_drv_blit_op *op = &rec->ops[i];
+        const int raw_wait = (i > 0u) ? 1 : 0;
+        if (op->kind == NVMTL_DRV_BLIT_FILL_BUF) {
+            bst = nvmtl_pm4_gfx11_emit_fill_buffer(&cmd, op->dst_va, op->total_bytes, op->fill_value,
+                                                   raw_wait ? NVMTL_BLIT_FLAG_RAW_WAIT : NVMTL_BLIT_FLAG_NONE);
+        } else if (op->contiguous) {
+            bst = nvmtl_pm4_gfx11_emit_copy_buffer(&cmd, op->src_va, op->dst_va, op->total_bytes,
+                                                   raw_wait ? NVMTL_BLIT_FLAG_RAW_WAIT : NVMTL_BLIT_FLAG_NONE);
+        } else {
+            nvmtl_blit_2d_span sp;
+            sp.src_va = op->src_va;
+            sp.dst_va = op->dst_va;
+            sp.src_stride = op->src_stride;
+            sp.dst_stride = op->dst_stride;
+            sp.row_bytes = op->row_bytes;
+            sp.rows = op->rows;
+            sp.total_bytes = op->total_bytes;
+            sp.contiguous = 0;
+            bst = nvmtl_pm4_gfx11_emit_span2d(&cmd, &sp, raw_wait);
+        }
+        total_bytes += op->total_bytes;
+    }
+    if (bst == NVMTL_BLIT_OK) bst = nvmtl_pm4_gfx11_emit_mec_acquire_mem(&cmd, NVMTL_BLIT_GCR_FULL_COMPUTE);
+    if (bst == NVMTL_BLIT_OK) {
+        if ((size_t)cmd.capacity_dwords - (size_t)cmd.count_dwords < (size_t)NVMTL_PM4_VERIFIED_CLEAR_TAIL_DWORDS) {
+            bst = NVMTL_BLIT_ERR_IB_OVERFLOW;
+        } else {
+            cmd.buf[cmd.count_dwords++] = NVMTL_PM4_VERIFIED_CLEAR_NOP;
+            cmd.buf[cmd.count_dwords++] = NVMTL_PM4_VERIFIED_CLEAR_NOP;
+        }
+    }
+    if (bst != NVMTL_BLIT_OK) {
+        free(ib);
+        nvmtl_vk_native_blit_count_fallback(bst == NVMTL_BLIT_ERR_IB_OVERFLOW ? NVMTL_BLIT_FB_LIMIT
+                                          : bst == NVMTL_BLIT_ERR_UNALIGNED   ? NVMTL_BLIT_FB_UNALIGNED
+                                          : bst == NVMTL_BLIT_ERR_OVERLAP     ? NVMTL_BLIT_FB_OVERLAP
+                                          : NVMTL_BLIT_FB_INELIGIBLE_OP);
+        return -1;
+    }
+
+    nvmtl_native_poison poison;
+    nvmtl_native_poison_reset(&poison);
+    uint64_t p_va[NVMTL_DRV_BLIT_MAX_BUFS];
+    uint64_t p_sz[NVMTL_DRV_BLIT_MAX_BUFS];
+    uint32_t n_poison = 0;
+    for (uint32_t i = 0; i < rec->n_bufs && i < NVMTL_DRV_BLIT_MAX_BUFS; i++) {
+        if (rec->bufs[i].vmid_a && rec->bufs[i].size) {
+            int p_ovf = 0;
+            (void)nvmtl_native_poison_add(&poison, rec->bufs[i].vmid_a, rec->bufs[i].size, &p_ovf);
+            if (p_ovf) {
+                free(ib);
+                nvmtl_vk_native_blit_count_fallback(NVMTL_BLIT_FB_VMID_GATE);
+                return -1;
+            }
+            p_va[n_poison] = rec->bufs[i].vmid_a;
+            p_sz[n_poison] = rec->bufs[i].size;
+            n_poison++;
+        }
+    }
+    size_t bad_at = 0;
+    const size_t ib_dwords = (size_t)cmd.count_dwords;
+    bst = nvmtl_pm4_gfx11_blit_validate_ib(ib, ib_dwords,
+                                           NVMTL_BLIT_VALIDATE_REQUIRE_TAIL_NOPS | NVMTL_BLIT_VALIDATE_REQUIRE_DMA_OP,
+                                           NULL, &poison, NULL, &bad_at);
+    if (bst != NVMTL_BLIT_OK || nvmtl_native_ib_scan_poison(ib, ib_dwords, &poison, &bad_at)) {
+        free(ib);
+        nvmtl_vk_native_blit_count_fallback(NVMTL_BLIT_FB_VMID_GATE);
+        return -1;
+    }
+
+    pthread_mutex_lock(&g_native_drv_lock);
+    if (!nvmtl_vk_native_blit_optin_process()) {
+        pthread_mutex_unlock(&g_native_drv_lock);
+        free(ib);
+        nvmtl_vk_native_blit_count_fallback(NVMTL_BLIT_FB_DISABLED);
+        return -1;
+    }
+    if (!nvmtl_vk_native_ensure_open()) {
+        pthread_mutex_unlock(&g_native_drv_lock);
+        free(ib);
+        nvmtl_vk_native_blit_count_fallback(NVMTL_BLIT_FB_NOT_INITIALISED);
+        return -1;
+    }
+
+    nvmtl_drv_event_slot *wait_slot = NULL, *sig_slot = NULL;
+    if (rec->has_wait && !rec->wait_satisfied) {
+        pthread_mutex_lock(&g_native_drv_events_lock);
+        wait_slot = nvmtl_drv_event_slot_locked(rec->wait_event, 0);
+        pthread_mutex_unlock(&g_native_drv_events_lock);
+        if (!wait_slot) {
+            pthread_mutex_unlock(&g_native_drv_lock);
+            free(ib);
+            nvmtl_vk_native_blit_count_fallback(NVMTL_BLIT_FB_INELIGIBLE_OP);
+            return -1;
+        }
+    }
+    if (rec->has_signal) {
+        pthread_mutex_lock(&g_native_drv_events_lock);
+        sig_slot = nvmtl_drv_event_slot_locked(rec->signal_event, 1);
+        pthread_mutex_unlock(&g_native_drv_events_lock);
+        if (!sig_slot) {
+            pthread_mutex_unlock(&g_native_drv_lock);
+            free(ib);
+            nvmtl_vk_native_blit_count_fallback(NVMTL_BLIT_FB_LIMIT);
+            return -1;
+        }
+    }
+
+    nvmtl_drv_done_ctx *ctx = nvmtl_drv_done_ctx_alloc();
+    if (!ctx) {
+        pthread_mutex_unlock(&g_native_drv_lock);
+        free(ib);
+        nvmtl_vk_native_blit_count_fallback(NVMTL_BLIT_FB_NOT_INITIALISED);
+        return -1;
+    }
+    ctx->fn = on_complete;
+    ctx->user = user;
+    if (sig_slot) {
+        ctx->signal_metal = (void *)CFRetain((CFTypeRef)rec->signal_event);
+        ctx->signal_value = rec->signal_value;
+    }
+    for (uint32_t k = 0; k < rec->n_bufs && k < NVMTL_NATIVE_ASYNC_MAX_BINDINGS; k++) {
+        nvmtl_vk_native_buf_acquire(rec->bufs[k].native_buf);
+        ctx->native_bufs[ctx->n_native_bufs++] = rec->bufs[k].native_buf;
+    }
+
+    uint64_t seqno = 0;
+    const nvmtl_pm4_status st = nvmtl_native_async_submit_raw_ib(
+        g_native_async, ib, ib_dwords, p_va, p_sz, n_poison,
+        wait_slot ? &wait_slot->ev : NULL, rec->wait_value,
+        sig_slot ? &sig_slot->ev : NULL, rec->signal_value,
+        nvmtl_drv_done_trampoline, ctx, &seqno);
+    free(ib);
+    if (st != NVMTL_PM4_OK) {
+        for (uint32_t k = 0; k < ctx->n_native_bufs; k++)
+            nvmtl_vk_native_buf_release(ctx->native_bufs[k], 0);
+        ctx->n_native_bufs = 0;
+        if (ctx->signal_metal) CFRelease(ctx->signal_metal);
+        if (ctx->heap) free(ctx);
+        else if (ctx->pool_idx >= 0) __atomic_store_n(&g_native_done_used[ctx->pool_idx], 0, __ATOMIC_RELEASE);
+        pthread_mutex_unlock(&g_native_drv_lock);
+        nvmtl_vk_native_blit_count_fallback(st == NVMTL_PM4_ERR_OVERFLOW ? NVMTL_BLIT_FB_LIMIT
+                                          : st == NVMTL_PM4_ERR_STATE    ? NVMTL_BLIT_FB_VMID_GATE
+                                          : NVMTL_BLIT_FB_NOT_INITIALISED);
+        return -1;
+    }
+    if (sig_slot && rec->signal_value > sig_slot->promised) {
+        pthread_mutex_lock(&g_native_drv_events_lock);
+        if (rec->signal_value > sig_slot->promised) sig_slot->promised = rec->signal_value;
+        pthread_mutex_unlock(&g_native_drv_events_lock);
+    }
+    pthread_mutex_unlock(&g_native_drv_lock);
+
+    pthread_mutex_lock(&g_native_blit_stats_lock);
+    g_native_blit_stats.blits_native_ok += rec->n_ops;
+    g_native_blit_stats.blits_native_cb_submitted++;
+    g_native_blit_stats.blits_native_bytes += total_bytes;
+    for (uint32_t i = 0; i < rec->n_ops; i++) {
+        switch (rec->ops[i].kind) {
+        case NVMTL_DRV_BLIT_COPY_BUF:   g_native_blit_stats.blits_native_copy_buf++; break;
+        case NVMTL_DRV_BLIT_FILL_BUF:   g_native_blit_stats.blits_native_fill_buf++; break;
+        case NVMTL_DRV_BLIT_BUF_TO_TEX: g_native_blit_stats.blits_native_buf_to_tex++; break;
+        case NVMTL_DRV_BLIT_TEX_TO_BUF: g_native_blit_stats.blits_native_tex_to_buf++; break;
+        case NVMTL_DRV_BLIT_TEX_TO_TEX: g_native_blit_stats.blits_native_tex_to_tex++; break;
+        }
+    }
+    pthread_mutex_unlock(&g_native_blit_stats_lock);
     return 0;
 }
 void nvmtl_vk_cmd_dispatch(nvk_cmdbuf *c, nvk_pipeline *p, uint32_t gx, uint32_t gy, uint32_t gz)
