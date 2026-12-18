@@ -5241,7 +5241,7 @@ static void test_async_runtime_air_arg_table_and_scratch(void)
     host_mock_destroy(&m);
 }
 
-/* ---- Stage 2 P1: GFX11 indirect compute dispatch (PKT3_SET_BASE + PKT3_DISPATCH_INDIRECT) ------------------------ */
+/* ---- Stage 2 P1: GFX11 MEC indirect compute dispatch (3-payload PKT3_DISPATCH_INDIRECT) -------------------------- */
 
 static void make_stage1c_indirect(nvmtl_pm4_stage1c_dispatch *d, uint64_t va, uint64_t size, uint32_t offset)
 {
@@ -5268,33 +5268,28 @@ static int indirect_count_packet(const uint32_t *ib, size_t dwords, uint32_t hea
     return n;
 }
 
-static void check_indirect_packet_words(const uint32_t *ib, size_t dwords, uint64_t base_va, uint32_t data_offset)
+static void check_indirect_packet_words(const uint32_t *ib, size_t dwords, uint64_t effective_va)
 {
-    const int sb = indirect_find_packet(ib, dwords, NVMTL_PKT3_SET_BASE_INDIRECT_HEADER);
     const int di = indirect_find_packet(ib, dwords, NVMTL_PKT3_DISPATCH_INDIRECT_HEADER);
-    CHECK(sb >= 0);
-    CHECK(di > sb);
-    if (sb >= 0 && (size_t)sb + 3u < dwords) {
-        CHECK_EQ_U32(ib[sb + 1u], NVMTL_PM4_SET_BASE_BASE_INDEX_INDIRECT);
-        CHECK_EQ_U32(ib[sb + 2u], (uint32_t)(base_va & 0xFFFFFFFFu));
-        CHECK_EQ_U32(ib[sb + 3u], (uint32_t)(base_va >> 32));
-    }
-    if (di >= 0 && (size_t)di + 2u < dwords) {
-        CHECK_EQ_U32(ib[di + 1u], data_offset);
-        CHECK_EQ_U32(ib[di + 2u], NVMTL_INIT_INDIRECT_INITIATOR);
+    CHECK(di >= 0);
+    /* MEC does not accept PKT3_SET_BASE (0x11): the old 0xC0021102 header must never appear. */
+    CHECK(indirect_find_packet(ib, dwords, 0xC0021102u) < 0);
+    if (di >= 0 && (size_t)di + 3u < dwords) {
+        CHECK_EQ_U32(ib[di + 1u], (uint32_t)(effective_va & 0xFFFFFFFFu));
+        CHECK_EQ_U32(ib[di + 2u], (uint32_t)(effective_va >> 32));
+        CHECK_EQ_U32(ib[di + 3u], NVMTL_INIT_INDIRECT_INITIATOR);
     }
 }
 
 static void test_indirect_constants_and_validation(void)
 {
-    /* The packet opcodes and headers match sid.h / Mesa's gfx11 packet table, and the initiator is RADV's
-     * indirect compute initiator: COMPUTE_SHADER_EN | FORCE_START_AT_000 | CS_W32_EN. */
+    /* The MEC packet opcode and header match Mesa's gfx11 compute path, and the initiator is RADV's indirect
+     * compute initiator: COMPUTE_SHADER_EN | FORCE_START_AT_000 | CS_W32_EN. */
     CHECK_EQ_U32(NVMTL_PKT3_OP_SET_BASE, 0x11u);
     CHECK_EQ_U32(NVMTL_PKT3_OP_DISPATCH_INDIRECT, 0x16u);
-    CHECK_EQ_U32(NVMTL_PKT3_SET_BASE_INDIRECT_HEADER, 0xC0021102u);
-    CHECK_EQ_U32(NVMTL_PKT3_DISPATCH_INDIRECT_HEADER, 0xC0011602u);
+    CHECK_EQ_U32(NVMTL_PKT3_DISPATCH_INDIRECT_HEADER, 0xC0021602u);
+    CHECK_EQ_U32(NVMTL_PM4_DISPATCH_INDIRECT_DWORDS, 4u);
     CHECK_EQ_U32(NVMTL_INIT_INDIRECT_INITIATOR, 0x00008005u);
-    CHECK_EQ_U32(NVMTL_PM4_SET_BASE_BASE_INDEX_INDIRECT, 1u);
     CHECK_EQ_U32(NVMTL_PM4_INDIRECT_ARGS_BYTES, 12u);
     CHECK_EQ_U32(NVMTL_GFX11_MAX_TG_DIM, 1024u);
     CHECK_EQ_U32(NVMTL_GFX11_MAX_TG_INVOCATIONS, 1024u);
@@ -5302,12 +5297,13 @@ static void test_indirect_constants_and_validation(void)
 
     const uint32_t tg_ok[3] = { 64, 1, 1 };
     CHECK(nvmtl_pm4_validate_indirect(0x0000000100000000ull, 12u, 0u, tg_ok) == NVMTL_PM4_OK);
-    /* A 4-byte-aligned (not 8) VA is accepted; the encoder folds the low bits into data_offset. */
+    /* A 4-byte-aligned (not 8) VA is accepted: MEC carries the full 64-bit effective VA, so no fold is needed. */
     CHECK(nvmtl_pm4_validate_indirect(0x0000000100000004ull, 12u, 0u, tg_ok) == NVMTL_PM4_OK);
     CHECK(nvmtl_pm4_validate_indirect(0x0000000100000000ull, 64u, 16u, tg_ok) == NVMTL_PM4_OK);
     CHECK(nvmtl_pm4_validate_indirect(0x0000000100000000ull, 64u, 52u, tg_ok) == NVMTL_PM4_OK);
+    CHECK(nvmtl_pm4_validate_indirect(0xFFFFFFFFFFFFFFFCull, 4096u, 0u, tg_ok) == NVMTL_PM4_OK);
 
-    /* Zero VA, unaligned VA, unaligned offset, out-of-bounds and overflow are all refused. */
+    /* Zero VA, unaligned VA, unaligned offset, out-of-bounds and 64-bit wrap are all refused. */
     CHECK(nvmtl_pm4_validate_indirect(0, 12u, 0u, tg_ok) == NVMTL_PM4_ERR_INDIRECT);
     CHECK(nvmtl_pm4_validate_indirect(0x0000000100000002ull, 12u, 0u, tg_ok) == NVMTL_PM4_ERR_INDIRECT);
     CHECK(nvmtl_pm4_validate_indirect(0x0000000100000000ull, 64u, 2u, tg_ok) == NVMTL_PM4_ERR_INDIRECT);
@@ -5315,9 +5311,9 @@ static void test_indirect_constants_and_validation(void)
     CHECK(nvmtl_pm4_validate_indirect(0x0000000100000000ull, 11u, 0u, tg_ok) == NVMTL_PM4_ERR_INDIRECT);
     CHECK(nvmtl_pm4_validate_indirect(0x0000000100000000ull, 0u, 0u, tg_ok) == NVMTL_PM4_ERR_INDIRECT);
     CHECK(nvmtl_pm4_validate_indirect(0x0000000100000000ull, 12u, 0xFFFFFFFFu, tg_ok) == NVMTL_PM4_ERR_INDIRECT);
-    /* offset + fold would overflow the 32-bit DISPATCH_INDIRECT data_offset field. */
-    CHECK(nvmtl_pm4_validate_indirect(0x0000000100000004ull, 0x100000000ull, 0xFFFFFFFCu, tg_ok) ==
-          NVMTL_PM4_ERR_INDIRECT);
+    /* effective_va = indirect_va + offset would wrap a 64-bit GPUVA. */
+    CHECK(nvmtl_pm4_validate_indirect(0xFFFFFFFFFFFFFFFCull, 4096u, 4u, tg_ok) == NVMTL_PM4_ERR_INDIRECT);
+    CHECK(nvmtl_pm4_validate_indirect(0xFFFFFFFFFFFFFFF8ull, 4096u, 12u, tg_ok) == NVMTL_PM4_ERR_INDIRECT);
 
     /* Threadgroup shape: non-zero, each dim <= 1024 and product <= 1024 invocations. */
     const uint32_t tg_zero[3] = { 0, 1, 1 };
@@ -5355,8 +5351,8 @@ static void test_indirect_pm4_encoding(void)
     make_stage1c_indirect(&d, 0x00000123456700ull, 4096u, 0u);
 
     CHECK(nvmtl_pm4_stage1c_validate(&d) == NVMTL_PM4_OK);
-    /* Indirect adds SET_BASE (4) + DISPATCH_INDIRECT (3) = 7 dwords instead of DISPATCH_DIRECT's 5: +2. */
-    CHECK_EQ_U32(nvmtl_pm4_stage1c_dwords(&d), nvmtl_pm4_stage1c_dwords(&direct) + 2u);
+    /* MEC DISPATCH_INDIRECT is 4 dwords, one fewer than DISPATCH_DIRECT's 5. */
+    CHECK_EQ_U32(nvmtl_pm4_stage1c_dwords(&d), nvmtl_pm4_stage1c_dwords(&direct) - 1u);
 
     nvmtl_pm4_cmd c;
     CHECK(nvmtl_pm4_begin(&c, buf, 512) == NVMTL_PM4_OK);
@@ -5365,7 +5361,7 @@ static void test_indirect_pm4_encoding(void)
     CHECK_EQ_U32(c.count_dwords, expected);
     size_t bad_at = 0;
     CHECK(nvmtl_pm4_validate_ib(buf, c.count_dwords, &bad_at) == NVMTL_PM4_OK);
-    check_indirect_packet_words(buf, c.count_dwords, 0x00000123456700ull, 0u);
+    check_indirect_packet_words(buf, c.count_dwords, 0x00000123456700ull);
     CHECK_EQ_U32(indirect_count_packet(buf, c.count_dwords, NVMTL_VC_PKT3_DISPATCH), 0);
     /* The preamble and the tail are unchanged. */
     for (uint32_t i = 0; i < nvmtl_pm4_stage1c_preamble_dwords; i++)
@@ -5373,22 +5369,22 @@ static void test_indirect_pm4_encoding(void)
     CHECK_EQ_U32(buf[c.count_dwords - 2u], 0xFFFF1000u);
     CHECK_EQ_U32(buf[c.count_dwords - 1u], 0xFFFF1000u);
 
-    /* A non-zero offset lands in DISPATCH_INDIRECT's data_offset dword. */
+    /* A non-zero offset is added into the 64-bit effective VA in DISPATCH_INDIRECT. */
     make_stage1c_indirect(&d, 0x00000123456700ull, 4096u, 16u);
     CHECK(nvmtl_pm4_begin(&c, buf, 512) == NVMTL_PM4_OK);
     CHECK(nvmtl_pm4_emit_compute_dispatch_bda(&c, &d) == NVMTL_PM4_OK);
     CHECK(nvmtl_pm4_validate_ib(buf, c.count_dwords, &bad_at) == NVMTL_PM4_OK);
-    check_indirect_packet_words(buf, c.count_dwords, 0x00000123456700ull, 16u);
+    check_indirect_packet_words(buf, c.count_dwords, 0x00000123456710ull);
 
-    /* A 4-mod-8-aligned base VA folds its low 3 bits into data_offset because SET_BASE keeps bits [31:3]. */
+    /* A 4-mod-8-aligned base VA is carried verbatim: MEC takes the full 64-bit effective VA (no SET_BASE fold). */
     make_stage1c_indirect(&d, 0x00000123456704ull, 4096u, 0u);
     CHECK(nvmtl_pm4_stage1c_validate(&d) == NVMTL_PM4_OK);
     CHECK(nvmtl_pm4_begin(&c, buf, 512) == NVMTL_PM4_OK);
     CHECK(nvmtl_pm4_emit_compute_dispatch_bda(&c, &d) == NVMTL_PM4_OK);
     CHECK(nvmtl_pm4_validate_ib(buf, c.count_dwords, &bad_at) == NVMTL_PM4_OK);
-    check_indirect_packet_words(buf, c.count_dwords, 0x00000123456700ull, 4u);
+    check_indirect_packet_words(buf, c.count_dwords, 0x00000123456704ull);
 
-    /* A Set-0 dispatch with an indirect grid uses the same packet pair plus the descriptor-table user data. */
+    /* A Set-0 dispatch with an indirect grid uses the same packet plus the descriptor-table user data. */
     {
         nvmtl_pm4_set0_dispatch sd;
         memset(&sd, 0, sizeof sd);
@@ -5410,7 +5406,7 @@ static void test_indirect_pm4_encoding(void)
         CHECK(nvmtl_pm4_emit_compute_dispatch_set0(&c, &sd) == NVMTL_PM4_OK);
         CHECK_EQ_U32(c.count_dwords, need);
         CHECK(nvmtl_pm4_validate_ib(buf, c.count_dwords, &bad_at) == NVMTL_PM4_OK);
-        check_indirect_packet_words(buf, c.count_dwords, 0x00000123456700ull, 32u);
+        check_indirect_packet_words(buf, c.count_dwords, 0x00000123456720ull);
         CHECK_EQ_U32(indirect_count_packet(buf, c.count_dwords, NVMTL_VC_PKT3_DISPATCH), 0);
     }
 
@@ -5432,11 +5428,11 @@ static void test_indirect_pm4_encoding(void)
         CHECK(nvmtl_pm4_batch_end(&b, &out_dwords) == NVMTL_PM4_OK);
         CHECK(nvmtl_pm4_validate_ib(buf_batch, out_dwords, &bad_at) == NVMTL_PM4_OK);
         CHECK_EQ_U32(indirect_count_packet(buf_batch, out_dwords, NVMTL_VC_PKT3_DISPATCH), 1);
-        CHECK_EQ_U32(indirect_count_packet(buf_batch, out_dwords, NVMTL_PKT3_SET_BASE_INDIRECT_HEADER), 1);
+        CHECK_EQ_U32(indirect_count_packet(buf_batch, out_dwords, 0xC0021102u), 0);
         CHECK_EQ_U32(indirect_count_packet(buf_batch, out_dwords, NVMTL_PKT3_DISPATCH_INDIRECT_HEADER), 1);
-        check_indirect_packet_words(buf_batch, out_dwords, 0x00000123456700ull, 16u);
+        check_indirect_packet_words(buf_batch, out_dwords, 0x00000123456710ull);
 
-        /* Two indirect dispatches in one batch: each emits its own SET_BASE + DISPATCH_INDIRECT. */
+        /* Two indirect dispatches in one batch: each emits its own 4-dword MEC DISPATCH_INDIRECT. */
         CHECK(nvmtl_pm4_batch_begin(&b, buf_batch, 2048) == NVMTL_PM4_OK);
         nvmtl_pm4_bda_dispatch bi0, bi1;
         memset(&bi0, 0, sizeof bi0);
@@ -5447,7 +5443,7 @@ static void test_indirect_pm4_encoding(void)
         CHECK(nvmtl_pm4_batch_append_dispatch_bda(&b, &bi1, 1) == NVMTL_PM4_OK);
         CHECK(nvmtl_pm4_batch_end(&b, &out_dwords) == NVMTL_PM4_OK);
         CHECK(nvmtl_pm4_validate_ib(buf_batch, out_dwords, &bad_at) == NVMTL_PM4_OK);
-        CHECK_EQ_U32(indirect_count_packet(buf_batch, out_dwords, NVMTL_PKT3_SET_BASE_INDIRECT_HEADER), 2);
+        CHECK_EQ_U32(indirect_count_packet(buf_batch, out_dwords, 0xC0021102u), 0);
         CHECK_EQ_U32(indirect_count_packet(buf_batch, out_dwords, NVMTL_PKT3_DISPATCH_INDIRECT_HEADER), 2);
     }
 
@@ -5476,6 +5472,10 @@ static void test_indirect_pm4_encoding(void)
         CHECK(nvmtl_pm4_stage1c_validate(&bad) == NVMTL_PM4_ERR_INDIRECT);
         make_stage1c_indirect(&bad, 0x0000000200000000ull, 0u, 0u);      /* empty buffer */
         CHECK(nvmtl_pm4_stage1c_validate(&bad) == NVMTL_PM4_ERR_INDIRECT);
+        make_stage1c_indirect(&bad, 0xFFFFFFFFFFFFFFFCull, 4096u, 4u);   /* 64-bit effective VA wrap */
+        CHECK(nvmtl_pm4_stage1c_validate(&bad) == NVMTL_PM4_ERR_INDIRECT);
+        CHECK(nvmtl_pm4_emit_compute_dispatch_bda(&probe, &bad) == NVMTL_PM4_ERR_INDIRECT);
+        CHECK_EQ_U32(probe.count_dwords, before);
         make_stage1c_indirect(&bad, 0x0000000200000000ull, 4096u, 0u);
         bad.tg_size[0] = 1025u;                                          /* over GFX11 tg limit */
         CHECK(nvmtl_pm4_stage1c_validate(&bad) == NVMTL_PM4_ERR_INDIRECT);
@@ -5492,85 +5492,95 @@ static void test_indirect_pm4_encoding(void)
 
 static void test_indirect_validate_ib_gate(void)
 {
-    /* A minimal well-formed stream: SET_BASE (BASE_INDEX 1) then DISPATCH_INDIRECT then the proven NOP pair. */
+    /* A minimal well-formed MEC stream: one 4-dword DISPATCH_INDIRECT carrying the 64-bit effective VA, then the
+     * proven NOP pair. No PKT3_SET_BASE is present or accepted. */
     const uint32_t good[] = {
-        NVMTL_PKT3_SET_BASE_INDIRECT_HEADER, 1u, 0x00000100u, 0u,
-        NVMTL_PKT3_DISPATCH_INDIRECT_HEADER, 0u, NVMTL_INIT_INDIRECT_INITIATOR,
+        NVMTL_PKT3_DISPATCH_INDIRECT_HEADER, 0x00000100u, 0u, NVMTL_INIT_INDIRECT_INITIATOR,
         0xFFFF1000u, 0xFFFF1000u
     };
     size_t bad_at = 0;
     CHECK(nvmtl_pm4_validate_ib(good, sizeof good / sizeof good[0], &bad_at) == NVMTL_PM4_OK);
 
-    /* Wrong BASE_INDEX. */
+    /* A 64-bit VA with high bits set is accepted and checked as a whole. */
     {
-        uint32_t ib[9]; memcpy(ib, good, sizeof ib);
-        ib[1] = 0u;
-        CHECK(nvmtl_pm4_validate_ib(ib, 9, &bad_at) == NVMTL_PM4_ERR_STATE);
-        ib[1] = 2u;
-        CHECK(nvmtl_pm4_validate_ib(ib, 9, &bad_at) == NVMTL_PM4_ERR_STATE);
-        ib[1] = 0x101u;   /* reserved high bits set */
-        CHECK(nvmtl_pm4_validate_ib(ib, 9, &bad_at) == NVMTL_PM4_ERR_STATE);
+        uint32_t ib[6]; memcpy(ib, good, sizeof ib);
+        ib[1] = 0x00000200u; ib[2] = 0x00000001u;
+        CHECK(nvmtl_pm4_validate_ib(ib, 6, &bad_at) == NVMTL_PM4_OK);
     }
-    /* Reserved low bits of the SET_BASE address_lo word must be zero. */
+    /* PKT3_SET_BASE (0x11) is refused on MEC streams, both alone and as the legacy SET_BASE + 2-payload
+     * DISPATCH_INDIRECT pair that wedged the CP on live hardware. */
     {
-        uint32_t ib[9]; memcpy(ib, good, sizeof ib);
-        ib[2] = 0x00000101u;
-        CHECK(nvmtl_pm4_validate_ib(ib, 9, &bad_at) == NVMTL_PM4_ERR_STATE);
-    }
-    /* Zero SET_BASE address. */
-    {
-        uint32_t ib[9]; memcpy(ib, good, sizeof ib);
-        ib[2] = 0u; ib[3] = 0u;
-        CHECK(nvmtl_pm4_validate_ib(ib, 9, &bad_at) == NVMTL_PM4_ERR_STATE);
-    }
-    /* DISPATCH_INDIRECT without a preceding SET_BASE. */
-    {
-        const uint32_t ib[] = {
-            NVMTL_PKT3_DISPATCH_INDIRECT_HEADER, 0u, NVMTL_INIT_INDIRECT_INITIATOR,
+        const uint32_t legacy_sb[] = {
+            0xC0021102u, 1u, 0x00000100u, 0u,
             0xFFFF1000u, 0xFFFF1000u
         };
-        CHECK(nvmtl_pm4_validate_ib(ib, sizeof ib / sizeof ib[0], &bad_at) == NVMTL_PM4_ERR_STATE);
+        CHECK(nvmtl_pm4_validate_ib(legacy_sb, sizeof legacy_sb / sizeof legacy_sb[0], &bad_at) == NVMTL_PM4_ERR_STATE);
+        CHECK_EQ_U32(bad_at, 0u);
+        const uint32_t legacy_pair[] = {
+            0xC0021102u, 1u, 0x00000100u, 0u,
+            0xC0011602u, 0u, NVMTL_INIT_INDIRECT_INITIATOR,
+            0xFFFF1000u, 0xFFFF1000u
+        };
+        CHECK(nvmtl_pm4_validate_ib(legacy_pair, sizeof legacy_pair / sizeof legacy_pair[0], &bad_at) ==
+              NVMTL_PM4_ERR_STATE);
+        CHECK_EQ_U32(bad_at, 0u);
     }
-    /* Unaligned data_offset. */
+    /* Zero 64-bit VA. */
     {
-        uint32_t ib[9]; memcpy(ib, good, sizeof ib);
-        ib[5] = 1u;
-        CHECK(nvmtl_pm4_validate_ib(ib, 9, &bad_at) == NVMTL_PM4_ERR_STATE);
+        uint32_t ib[6]; memcpy(ib, good, sizeof ib);
+        ib[1] = 0u; ib[2] = 0u;
+        CHECK(nvmtl_pm4_validate_ib(ib, 6, &bad_at) == NVMTL_PM4_ERR_STATE);
+    }
+    /* Unaligned 64-bit VA (low two bits must be zero). */
+    {
+        uint32_t ib[6]; memcpy(ib, good, sizeof ib);
+        ib[1] = 0x00000101u;
+        CHECK(nvmtl_pm4_validate_ib(ib, 6, &bad_at) == NVMTL_PM4_ERR_STATE);
+        ib[1] = 0x00000102u;
+        CHECK(nvmtl_pm4_validate_ib(ib, 6, &bad_at) == NVMTL_PM4_ERR_STATE);
     }
     /* Initiator must enable the compute shader and wave32. */
     {
-        uint32_t ib[9]; memcpy(ib, good, sizeof ib);
-        ib[6] = NVMTL_INIT_COMPUTE_SHADER_EN | NVMTL_INIT_FORCE_START_AT_000;   /* no CS_W32_EN */
-        CHECK(nvmtl_pm4_validate_ib(ib, 9, &bad_at) == NVMTL_PM4_ERR_STATE);
-        ib[6] = NVMTL_INIT_FORCE_START_AT_000 | NVMTL_INIT_CS_W32_EN;           /* no COMPUTE_SHADER_EN */
-        CHECK(nvmtl_pm4_validate_ib(ib, 9, &bad_at) == NVMTL_PM4_ERR_STATE);
+        uint32_t ib[6]; memcpy(ib, good, sizeof ib);
+        ib[3] = NVMTL_INIT_COMPUTE_SHADER_EN | NVMTL_INIT_FORCE_START_AT_000;   /* no CS_W32_EN */
+        CHECK(nvmtl_pm4_validate_ib(ib, 6, &bad_at) == NVMTL_PM4_ERR_STATE);
+        ib[3] = NVMTL_INIT_FORCE_START_AT_000 | NVMTL_INIT_CS_W32_EN;           /* no COMPUTE_SHADER_EN */
+        CHECK(nvmtl_pm4_validate_ib(ib, 6, &bad_at) == NVMTL_PM4_ERR_STATE);
     }
-    /* SET_BASE with the wrong payload count (op 0x11 with 2 payload dwords instead of 3). */
-    {
-        uint32_t ib[9]; memcpy(ib, good, sizeof ib);
-        ib[0] = NVMTL_PKT3_HEADER(NVMTL_PKT3_OP_SET_BASE, 2) | NVMTL_PKT3_SHADER_TYPE_BIT;
-        CHECK(nvmtl_pm4_validate_ib(ib, 9, &bad_at) == NVMTL_PM4_ERR_STATE);
-    }
-    /* DISPATCH_INDIRECT with the wrong payload count. */
-    {
-        uint32_t ib[9]; memcpy(ib, good, sizeof ib);
-        ib[4] = NVMTL_PKT3_HEADER(NVMTL_PKT3_OP_DISPATCH_INDIRECT, 1) | NVMTL_PKT3_SHADER_TYPE_BIT;
-        CHECK(nvmtl_pm4_validate_ib(ib, 9, &bad_at) == NVMTL_PM4_ERR_STATE);
-    }
-    /* The base is consumed by the dispatch it precedes: a second DISPATCH_INDIRECT without a new SET_BASE fails. */
+    /* The legacy 2-payload DISPATCH_INDIRECT (header 0xC0011602) is refused. */
     {
         const uint32_t ib[] = {
-            NVMTL_PKT3_SET_BASE_INDIRECT_HEADER, 1u, 0x00000100u, 0u,
-            NVMTL_PKT3_DISPATCH_INDIRECT_HEADER, 0u, NVMTL_INIT_INDIRECT_INITIATOR,
-            NVMTL_PKT3_DISPATCH_INDIRECT_HEADER, 0u, NVMTL_INIT_INDIRECT_INITIATOR,
+            0xC0011602u, 0u, NVMTL_INIT_INDIRECT_INITIATOR,
             0xFFFF1000u, 0xFFFF1000u
         };
         CHECK(nvmtl_pm4_validate_ib(ib, sizeof ib / sizeof ib[0], &bad_at) == NVMTL_PM4_ERR_STATE);
-        CHECK_EQ_U32(bad_at, 7u);
+        CHECK_EQ_U32(bad_at, 0u);
     }
-    /* An indirect dispatch without any dispatch at all is refused by the terminator rule. */
+    /* A 4-payload or shader-type-less DISPATCH_INDIRECT header is refused. */
     {
-        const uint32_t ib[] = { NVMTL_PKT3_SET_BASE_INDIRECT_HEADER, 1u, 0x00000100u, 0u, 0xFFFF1000u, 0xFFFF1000u };
+        /* A 4-payload packet: header + 4 payload + terminator pair. */
+        const uint32_t four[] = {
+            NVMTL_PKT3_HEADER(NVMTL_PKT3_OP_DISPATCH_INDIRECT, 4) | NVMTL_PKT3_SHADER_TYPE_BIT,
+            0x00000100u, 0u, NVMTL_INIT_INDIRECT_INITIATOR, 0u,
+            0xFFFF1000u, 0xFFFF1000u
+        };
+        CHECK(nvmtl_pm4_validate_ib(four, sizeof four / sizeof four[0], &bad_at) == NVMTL_PM4_ERR_STATE);
+        uint32_t ib2[6]; memcpy(ib2, good, sizeof ib2);
+        ib2[0] = NVMTL_PKT3_HEADER(NVMTL_PKT3_OP_DISPATCH_INDIRECT, 3);   /* shader-type bit missing */
+        CHECK(nvmtl_pm4_validate_ib(ib2, 6, &bad_at) == NVMTL_PM4_ERR_STATE);
+    }
+    /* Two consecutive MEC indirect dispatches are legal: each carries its own 64-bit VA. */
+    {
+        const uint32_t ib[] = {
+            NVMTL_PKT3_DISPATCH_INDIRECT_HEADER, 0x00000100u, 0u, NVMTL_INIT_INDIRECT_INITIATOR,
+            NVMTL_PKT3_DISPATCH_INDIRECT_HEADER, 0x00000200u, 0u, NVMTL_INIT_INDIRECT_INITIATOR,
+            0xFFFF1000u, 0xFFFF1000u
+        };
+        CHECK(nvmtl_pm4_validate_ib(ib, sizeof ib / sizeof ib[0], &bad_at) == NVMTL_PM4_OK);
+    }
+    /* A stream with no dispatch at all is refused by the terminator rule. */
+    {
+        const uint32_t ib[] = { 0xFFFF1000u, 0xFFFF1000u };
         CHECK(nvmtl_pm4_validate_ib(ib, sizeof ib / sizeof ib[0], &bad_at) == NVMTL_PM4_ERR_STATE);
     }
 }
@@ -5606,7 +5616,7 @@ static void test_native_submit_batch_indirect(void)
     CHECK_EQ_U32(res.indirect_dispatches, 2u);
     CHECK_EQ_U32(m.n_submits, 1u);
     CHECK(nvmtl_pm4_validate_ib(ib, res.ib_dwords, NULL) == NVMTL_PM4_OK);
-    CHECK_EQ_U32(indirect_count_packet(ib, res.ib_dwords, NVMTL_PKT3_SET_BASE_INDIRECT_HEADER), 2);
+    CHECK_EQ_U32(indirect_count_packet(ib, res.ib_dwords, 0xC0021102u), 0);
     CHECK_EQ_U32(indirect_count_packet(ib, res.ib_dwords, NVMTL_PKT3_DISPATCH_INDIRECT_HEADER), 2);
 
     /* A bad indirect descriptor refuses the whole batch as STATE and submits nothing. */
@@ -5664,15 +5674,14 @@ static void test_runtime_indirect_commit_mock(void)
     CHECK(nvmtl_pm4_validate_ib(fx->ib, ib_dwords, NULL) == NVMTL_PM4_OK);
     size_t bad_at = 0;
     CHECK(nvmtl_native_ib_scan_poison(fx->ib, ib_dwords, &rt.poison, &bad_at) == 0);
-    const int sb = indirect_find_packet(fx->ib, ib_dwords, NVMTL_PKT3_SET_BASE_INDIRECT_HEADER);
     const int di = indirect_find_packet(fx->ib, ib_dwords, NVMTL_PKT3_DISPATCH_INDIRECT_HEADER);
-    CHECK(sb >= 0 && di > sb);
-    if (sb >= 0 && di >= 0) {
-        CHECK_EQ_U32(fx->ib[sb + 1u], NVMTL_PM4_SET_BASE_BASE_INDEX_INDIRECT);
-        CHECK_EQ_U32(fx->ib[sb + 2u], (uint32_t)(args_va & 0xFFFFFFFFu));
-        CHECK_EQ_U32(fx->ib[sb + 3u], (uint32_t)(args_va >> 32));
-        CHECK_EQ_U32(fx->ib[di + 1u], 16u);
-        CHECK_EQ_U32(fx->ib[di + 2u], NVMTL_INIT_INDIRECT_INITIATOR);
+    CHECK(di >= 0);
+    CHECK(indirect_find_packet(fx->ib, ib_dwords, 0xC0021102u) < 0);
+    if (di >= 0) {
+        const uint64_t eff = args_va + 16u;
+        CHECK_EQ_U32(fx->ib[di + 1u], (uint32_t)(eff & 0xFFFFFFFFu));
+        CHECK_EQ_U32(fx->ib[di + 2u], (uint32_t)(eff >> 32));
+        CHECK_EQ_U32(fx->ib[di + 3u], NVMTL_INIT_INDIRECT_INITIATOR);
     }
 
     /* A poisoned VMID A args VA is refused by the runtime address gate before any submit. */
@@ -5808,8 +5817,8 @@ static void test_async_runtime_indirect_16cb(void)
     CHECK_EQ_U32(st.zero_copy_bindings, (uint32_t)(kCbs * 4));
     CHECK_EQ_U32(st.vmid_refusals, 0u);
 
-    /* Decode the actual last submitted IB: SET_BASE names the args VMID B VA and DISPATCH_INDIRECT carries the
-     * last CB's offset (15 * 16 = 240) and the wave32 initiator. */
+    /* Decode the actual last submitted IB: the MEC DISPATCH_INDIRECT carries the args VMID B VA plus the last
+     * CB's offset (15 * 16 = 240) as a full 64-bit effective VA, plus the wave32 initiator. */
     const uint32_t dw = m.last_ib_dwords <= (uint32_t)(sizeof m.last_ib / sizeof m.last_ib[0])
         ? m.last_ib_dwords : 0u;
     const uint32_t *ib = m.last_ib;
@@ -5817,18 +5826,15 @@ static void test_async_runtime_indirect_16cb(void)
     if (dw) {
         size_t bad_at = 0;
         CHECK(nvmtl_pm4_validate_ib(ib, dw, &bad_at) == NVMTL_PM4_OK);
-        const int sb = indirect_find_packet(ib, dw, NVMTL_PKT3_SET_BASE_INDIRECT_HEADER);
         const int di = indirect_find_packet(ib, dw, NVMTL_PKT3_DISPATCH_INDIRECT_HEADER);
-        CHECK(sb >= 0 && di > sb);
+        CHECK(di >= 0);
+        CHECK(indirect_find_packet(ib, dw, 0xC0021102u) < 0);
         CHECK_EQ_U32(indirect_count_packet(ib, dw, NVMTL_PKT3_DISPATCH_INDIRECT_HEADER), 1);
-        if (sb >= 0 && (uint32_t)sb + 3u < dw) {
-            CHECK_EQ_U32(ib[sb + 1u], NVMTL_PM4_SET_BASE_BASE_INDEX_INDIRECT);
-            CHECK_EQ_U32(ib[sb + 2u], (uint32_t)(va[3] & 0xFFFFFFFFu));
-            CHECK_EQ_U32(ib[sb + 3u], (uint32_t)(va[3] >> 32));
-        }
-        if (di >= 0 && (uint32_t)di + 2u < dw) {
-            CHECK_EQ_U32(ib[di + 1u], 15u * 16u);
-            CHECK_EQ_U32(ib[di + 2u], NVMTL_INIT_INDIRECT_INITIATOR);
+        if (di >= 0 && (uint32_t)di + 3u < dw) {
+            const uint64_t eff = va[3] + 15u * 16u;
+            CHECK_EQ_U32(ib[di + 1u], (uint32_t)(eff & 0xFFFFFFFFu));
+            CHECK_EQ_U32(ib[di + 2u], (uint32_t)(eff >> 32));
+            CHECK_EQ_U32(ib[di + 3u], NVMTL_INIT_INDIRECT_INITIATOR);
         }
     }
 
@@ -6051,7 +6057,7 @@ int main(void)
     test_async_runtime_air_direct();
     test_async_runtime_air_arg_table_and_scratch();
 
-    /* Stage 2 P1: GFX11 indirect compute dispatch (SET_BASE + DISPATCH_INDIRECT), runtime and async wiring. */
+    /* Stage 2 P1: GFX11 MEC indirect compute dispatch (3-payload DISPATCH_INDIRECT), runtime and async wiring. */
     test_indirect_constants_and_validation();
     test_indirect_pm4_encoding();
     test_indirect_validate_ib_gate();

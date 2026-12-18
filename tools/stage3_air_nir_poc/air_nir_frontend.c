@@ -1048,8 +1048,8 @@ scalar_slot_of(air_nir_shader *sh, unsigned idx)
  * "ushort4" is 4. Apple's compiler emits vector sysvals constantly (a kernel that reads a 2-D thread position
  * declares uint2 and uses both channels), so the width has to come from the metadata rather than being assumed to
  * be 1. Returns 0 when the type name is absent or unrecognised, which the caller treats as scalar. */
-static unsigned
-arg_type_components(const air_arg_meta *m)
+unsigned
+air_nir_arg_type_components(const air_arg_meta *m)
 {
    const char *t = m->type_name;
    if (!t[0])
@@ -1107,7 +1107,7 @@ load_named_arg(air_fn *f, const char *name, bool *is_ptr, unsigned *as)
    unsigned idx = (unsigned)(m - sh->arg_meta);
    /* Vector sysvals are common in AIR (`uint2 %tpos`, `uint3 %gid`). NIR's local/global/workgroup sysvals are
     * already vec3, so the declared width selects a trim of that vector rather than channel 0 always. */
-   unsigned comps = arg_type_components(m);
+   unsigned comps = air_nir_arg_type_components(m);
    if (comps == 0)
       comps = 1;
    if (comps > 3)
@@ -6612,7 +6612,17 @@ air_nir_compile_text(const char *ll, const air_nir_opts *opts, air_nir_shader **
          }
          break;
       case AIR_ARG_THREADS_PER_TG: sh->has_tg_size = true; break;
-      case AIR_ARG_TG_POS: sh->has_wg_id = true; break;
+      case AIR_ARG_TG_POS: {
+         /* uint/uint2/uint3 selects which workgroup-id SGPRs (TGID X/Y/Z) the shader reads. */
+         unsigned comps = air_nir_arg_type_components(m);
+         if (comps == 0)
+            comps = 1;
+         if (comps > 3)
+            comps = 3;
+         for (unsigned d = 0; d < comps; d++)
+            sh->has_wg_id[d] = true;
+         break;
+      }
       case AIR_ARG_THREAD_POS_GRID:
          /* thread_position_in_grid is *expanded*, not read: nir_lower_system_values.c:701-709 rewrites it as
           * workgroup_id * threads_per_threadgroup + local_id. So a kernel whose metadata names only
@@ -6626,8 +6636,19 @@ air_nir_compile_text(const char *ll, const air_nir_opts *opts, air_nir_shader **
           *
           * Only the workgroup id is needed, not the group size: nir_lower_system_values lowers
           * load_workgroup_size to a constant from nir->info.workgroup_size, so no tg_size AC_ARG is required for
-          * this expansion. */
-         sh->has_wg_id = true;
+          * this expansion.
+          *
+          * A vector built-in (uint2/uint3) uses the same prefix of workgroup-id components as nir_load_workgroup_id
+          * produces, so register TGID Y/Z too when the declared type is 2-D/3-D. */
+         {
+            unsigned comps = air_nir_arg_type_components(m);
+            if (comps == 0)
+               comps = 1;
+            if (comps > 3)
+               comps = 3;
+            for (unsigned d = 0; d < comps; d++)
+               sh->has_wg_id[d] = true;
+         }
          break;
       default: break;
       }
@@ -6642,8 +6663,12 @@ air_nir_compile_text(const char *ll, const air_nir_opts *opts, air_nir_shader **
       ac_add_arg(&sh->args, AC_ARG_SGPR, 2, AC_ARG_VALUE, &sh->arg_buf_arg);
    /* RADV order (radv_shader_args.c:669/674): workgroup ids (TGID_X) first, then TG_SIZE, directly after the
     * user-data SGPRs. */
-   if (sh->has_wg_id)
+   if (sh->has_wg_id[0])
       ac_add_arg(&sh->args, AC_ARG_SGPR, 1, AC_ARG_VALUE, &sh->args.workgroup_ids[0]);
+   if (sh->has_wg_id[1])
+      ac_add_arg(&sh->args, AC_ARG_SGPR, 1, AC_ARG_VALUE, &sh->args.workgroup_ids[1]);
+   if (sh->has_wg_id[2])
+      ac_add_arg(&sh->args, AC_ARG_SGPR, 1, AC_ARG_VALUE, &sh->args.workgroup_ids[2]);
    if (sh->has_tg_size)
       ac_add_arg(&sh->args, AC_ARG_SGPR, 1, AC_ARG_VALUE, &sh->args.tg_size);
    ac_add_arg(&sh->args, AC_ARG_VGPR, 1, AC_ARG_VALUE, &sh->args.local_invocation_ids_packed);
@@ -6692,12 +6717,14 @@ air_nir_compile_text(const char *ll, const air_nir_opts *opts, air_nir_shader **
             return AIR_NIR_ERR_NIR;
          }
       }
-      if (sh->has_wg_id) {
-         const uint32_t wi = sh->args.workgroup_ids[0].arg_index;
-         if (!sh->args.workgroup_ids[0].used || wi >= sh->args.arg_count ||
+      for (unsigned d = 0; d < 3; d++) {
+         if (!sh->has_wg_id[d])
+            continue;
+         const uint32_t wi = sh->args.workgroup_ids[d].arg_index;
+         if (!sh->args.workgroup_ids[d].used || wi >= sh->args.arg_count ||
              sh->args.args[wi].file != AC_ARG_SGPR || sh->args.args[wi].offset != next) {
-            air_nir_err(err, err_len, "air_nir_compile_text: internal: workgroup id SGPR offset disagrees with "
-                        "the user-data layout");
+            air_nir_err(err, err_len, "air_nir_compile_text: internal: workgroup id SGPR %u offset disagrees with "
+                        "the user-data layout", d);
             free(sh);
             return AIR_NIR_ERR_NIR;
          }

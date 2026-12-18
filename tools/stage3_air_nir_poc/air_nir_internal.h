@@ -89,7 +89,10 @@ struct air_nir_shader {
    unsigned arg_buffer_bytes;                 /* table size, padded to 8 bytes */
    air_nir_arg_slot arg_buffer_slots[AIR_NIR_MAX_ARGS];
    unsigned num_arg_buffer_slots;
-   bool has_wg_id;
+   /* Which workgroup-id components (X/Y/Z) the module reads. 2-D and 3-D kernels need workgroup_ids[1]
+    * (TGID_Y) and workgroup_ids[2] (TGID_Z) registered and enabled in RSRC2; a single boolean under-covered
+    * them and left the hardware Y/Z ids as undef. */
+   bool has_wg_id[3];
    bool has_tg_size;
    unsigned shared_size;
    unsigned scratch_size;
@@ -110,6 +113,11 @@ struct radeon_info;
 /* The synthetic gfx1103 device the front end and the compiler share, so the nir_shader_compiler_options the
  * front end builds with are the ones the compiler assumes. Never opens a device. */
 const struct radeon_info *air_nir_gpu_info(void);
+
+/* How many components the AIR metadata says an argument has: "uint" is 1, "uint2" is 2, "uint3" is 3,
+ * "ushort4" is 4. Returns 0 when the type name is absent or unrecognised. Shared with the compiler so the
+ * RSRC2 TGID/TIDIG enables follow the same 2-D/3-D sysval width the front end lowers. */
+unsigned air_nir_arg_type_components(const air_arg_meta *m);
 
 /* Format a single-line diagnostic. Always null-terminates when err_len > 0. */
 void air_nir_err(char *err, size_t err_len, const char *fmt, ...)
