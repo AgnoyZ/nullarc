@@ -123,6 +123,17 @@ RULES: Tuple[Rule, ...] = (
 # policy checks, or regex assertions against fake PII/proprietary strings.
 SYNTHETIC_FIXTURE_ALLOWLIST: Set[Tuple[str, str]] = {
     ("tests/security/test_nmtrust_policy.cpp", "personal-home-path"),
+    ("tests/test_audit_peripherals_audio_usb4.py", "personal-home-path"),
+    ("tests/test_audit_peripherals_audio_usb4.py", "hardware-serial"),
+    ("tests/test_audit_peripherals_audio_usb4.py", "platform-uuid"),
+    ("tests/test_audit_peripherals_audio_usb4.py", "mac-address"),
+    ("tests/test_audit_sleep_display_topo.py", "personal-home-path"),
+    ("tests/test_audit_sleep_display_topo.py", "hardware-serial"),
+    ("tests/test_audit_sleep_display_topo.py", "mac-address"),
+    ("tests/test_nullarc_bench_dashboard.py", "personal-home-path"),
+    ("tests/test_nullarc_bench_dashboard.py", "hardware-serial"),
+    ("tests/test_nullarc_bench_dashboard.py", "platform-uuid"),
+    ("tests/test_nullarc_bench_dashboard.py", "mac-address"),
     ("tests/test_nullarc_compat_matrix.py", "personal-home-path"),
     ("tests/test_nullarc_compat_matrix.py", "mac-address"),
     ("tests/test_nullarc_ctl.py", "personal-home-path"),
