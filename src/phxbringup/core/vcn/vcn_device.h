@@ -94,6 +94,41 @@ public:
     // off the Device lock, and is stable for the device's life; every coherent context shares it. The Device programs
     // it into the context's MMHUB VMID exactly as it programs a GPUVM Space root.
     virtual uint64_t coherentPtRoot() const { return 0; }
+
+    // ---- dynamic per-BO VCN GPUVM (PHXN_VCN_F_GPUVM_BO, Stage 1) ---------------------------------------------
+    // `id` is a Device BO token (1..PHXN_VCN_MAX_TOTAL_BO). The backend owns the backing, the shared VCN page
+    // table and the VA allocator; the Device owns ownership, quotas, IB validation and the lifecycle policy.
+    // gpuVmMap/UnmapPt/FreeBacking/Copy may block (backing allocation/free, chunk allocation, WB aliases) and
+    // MUST be called with NO Device lock held; the backend serializes its own table mutations. gpuVmInvalidate
+    // touches only the MMHUB ENG0 semaphore/request/ack registers (never MMHUB globals or ENG16) and is called
+    // WITH the Device lock held so it serializes with programVmid. vmidMask bit i means MMHUB VMID 8+i.
+    // Defaults fail closed (Unsupported) so a backend that does not implement the mode refuses it.
+    virtual Status gpuVmMap(uint32_t id, uint64_t bytes, uint64_t align, uint32_t flags, uint64_t *vaOut,
+                            uint64_t *bytesOut) {
+        (void)id; (void)bytes; (void)align; (void)flags; (void)vaOut; (void)bytesOut;
+        return Status::Unsupported;
+    }
+    // Clears the BO's PTEs (after flushing each leaf) but keeps the backing and the BO record; called with NO
+    // Device lock held. Ok / NotFound / BadArgument.
+    virtual Status gpuVmUnmapPt(uint32_t id) { (void)id; return Status::Unsupported; }
+    // FreeBacking(false): releases and forgets the backing + VA after a successful gpuVmUnmapPt. FreeBacking(true):
+    // DMA-live quarantine — forgets nothing, unmaps nothing, never returns the backing to its pool. Both are
+    // called with NO Device lock held. Ok / NotFound / Faulted.
+    virtual Status gpuVmFreeBacking(uint32_t id, bool quarantine) {
+        (void)id; (void)quarantine; return Status::Unsupported;
+    }
+    // Bounded CPU copy BO<->caller kernel buffer (selector 131). Bounds were checked by the Device; re-checked
+    // here. May block (WB alias mapping). Called with NO Device lock held.
+    virtual Status gpuVmCopy(uint32_t id, uint64_t offset, void *buf, uint32_t bytes, bool toVm) {
+        (void)id; (void)offset; (void)buf; (void)bytes; (void)toVm;
+        return Status::Unsupported;
+    }
+    // MMHUB ENG0 invalidate for the VMIDs whose bits are set in `vmidMask` (bit i = VMID 8+i). Called WITH the
+    // Device lock held; only bounded register polling (<=100 us steps), never sleeps. Ok / NotReady / Timeout.
+    virtual Status gpuVmInvalidate(uint32_t vmidMask) { (void)vmidMask; return Status::Ok; }
+    // Root physical address of the shared VCN 4-level page table (same root coherent contexts use). 0 when the
+    // backend has no VCN table (dynamic create then fails closed NotReady).
+    virtual uint64_t vcnVmRoot() const { return coherentPtRoot(); }
 };
 
 // What the shell supplies for one context: the client's GPUVM identity.
@@ -111,6 +146,10 @@ public:
     // debug.phx_vcn_vt: the fail-closed gate. When off every mutating call returns Unsupported.
     void   setGate(bool on);
     bool   gateOn() const { return __atomic_load_n(&gate_, __ATOMIC_ACQUIRE) != 0; }
+    // debug.phx_vcn_gpuvm: the fail-closed dynamic VCN GPUVM gate (default 0). Independent of gate_: dynamic
+    // create/BO/IO also require gateOn(), and every old mode stays usable with this off.
+    void   setGpuVmGate(bool on);
+    bool   gpuVmGateOn() const { return __atomic_load_n(&gpuVmGate_, __ATOMIC_ACQUIRE) != 0; }
 
     // Latch the PSP's LOAD_IP_FW answer (type 13). Called from both the debug path and root selector 125.
     void   noteFirmwareLoaded(uint64_t fwMc, uint32_t fwBytes);
@@ -171,6 +210,23 @@ public:
     Status wait(uint32_t connId, const phxn_vcn_wait_in &in, bool awake, phxn_vcn_wait_out *out);
     void   stats(uint32_t connId, uint32_t handle, phxn_vcn_stats_out *out);
 
+    // ---- selectors 130/131: dynamic VCN GPUVM BOs -------------------------------------------------------------
+    // One control call (CREATE/FREE/QUERY, selector 130). `in.handle` is the DEVICE context handle the shell
+    // mapped from the connection-local handle; `in.bo_handle` is the connection-local BO handle.
+    Status boControl(uint32_t connId, const phxn_vcn_bo &in, phxn_vcn_bo *out);
+    // Selector 131: copy between one VCN BO and the caller's pinned staging range. `buf` is the kernel staging
+    // buffer the shell resolved and pinned; bounds/offset checks happen here under the Device lock, the copy
+    // runs outside it, and the context copy-pin keeps release/close from racing it.
+    Status boCopy(uint32_t connId, uint32_t handle, uint32_t boHandle, uint64_t offset, void *buf, uint32_t bytes,
+                  bool toVm, uint32_t *copiedOut);
+    // Pure validation of the selector-130 wire struct (no Device/OS state).
+    static Status validateBoIn(const phxn_vcn_bo &in);
+    uint32_t boActive() const { return __atomic_load_n(&boActive_, __ATOMIC_ACQUIRE); }
+    uint64_t boBytes() const { return __atomic_load_n(&boBytes_, __ATOMIC_ACQUIRE); }
+    uint32_t boQuarantined() const { return __atomic_load_n(&boQuarantine_, __ATOMIC_ACQUIRE); }
+    uint64_t boFaults() const { return __atomic_load_n(&boFaults_, __ATOMIC_ACQUIRE); }
+    uint64_t boCopyOps() const { return __atomic_load_n(&boCopyOps_, __ATOMIC_ACQUIRE); }
+
     // ---- lifecycle ----------------------------------------------------------------------------------------------
     // Every context of one connection (clientClose/free). Idempotent.
     void   clientClose(uint32_t connId);
@@ -203,9 +259,12 @@ private:
         // kernel-allocated VRAM arena at MC addresses and runs under a device-assigned MMHUB VMID 8..15 whose
         // page table (pageTableBase = the backend's coherent root) maps each MC VA to its frame-buffer PA.
         bool     coherentMc = false;
+        bool     gpuVmBo = false;
         bool     isEncode = false;
+        bool     closing = false;
         uint32_t arenaId = 0;
-        uint32_t copyPins = 0;                // active lock-free arenaIo/arenaBulk transfers; release/close waits
+        uint32_t copyPins = 0;                // active lock-free arenaIo/arenaBulk/boCopy transfers; release/close waits
+        uint32_t boPins = 0;                  // in-flight boControl pending backend maps; release/close waits
         uint64_t arenaMcBase = 0;
         uint64_t arenaMcBytes = 0;
         // Device-global FENCE sequences this context has issued and not yet seen retired. The Device has ONE
@@ -220,8 +279,35 @@ private:
         bool     quarantined = false;
     };
 
+    struct Bo {
+        bool     used = false;
+        bool     pending = false;
+        bool     quarantined = false;
+        uint32_t id = 0;
+        uint32_t handle = 0;       // connection-local handle 1..PHXN_VCN_MAX_BO_PER_CONN
+        uint32_t connId = 0;
+        uint32_t ctxHandle = 0;    // Device context handle (1..PHXN_VCN_MAX_TOTAL_CTX)
+        uint32_t vmid = 0;         // MMHUB VMID 8..15 of the owning context
+        uint32_t flags = 0;
+        uint64_t va = 0;
+        uint64_t bytes = 0;
+    };
+    static constexpr uint32_t kMaxBos = PHXN_VCN_MAX_TOTAL_BO;
+
     Ctx     *find(uint32_t connId, uint32_t handle);
     Ctx     *findAny(uint32_t handle);
+    // Reaps (safe) or quarantines (DMA-live) every BO owned by one context. Called with NO Device lock held;
+    // `forceQuarantine` means the context is faulted or had in-flight work when it closed.
+    void     reapCtxBos(uint32_t connId, uint32_t ctxHandle, bool forceQuarantine);
+    // Reaps/quarantines every remaining BO (Device::destroy path) — always quarantine: teardown cannot prove the
+    // GPU has stopped, so DMA-live pages are never returned to a pool.
+    void     abandonAllBos();
+    uint32_t activeVmidMaskLocked() const;
+    bool     ibCoveredByBoLocked(const Ctx &c, uint64_t va, uint64_t bytes) const;
+    Bo      *findBoLocked(uint32_t connId, uint32_t ctxHandle, uint32_t handle);
+    static bool boOverlaps(uint64_t a, uint64_t ab, uint64_t b, uint64_t bb) {
+        return a < b + bb && b < a + ab;
+    }
     uint32_t freeSlot();
     uint32_t liveForConn(uint32_t connId) const;
     void     refreshRetired(Ctx &c, uint32_t fence);
@@ -255,6 +341,7 @@ private:
     uint32_t  nextSeq_ = 1;           // device-wide dense FENCE sequence (never reset while the Device lives)
 
     volatile int32_t  gate_ = 0;
+    volatile int32_t  gpuVmGate_ = 0;
     volatile int32_t  fwLoaded_ = 0;
     volatile int32_t  powered_ = 0;
     volatile int32_t  deviceFaulted_ = 0;
@@ -267,6 +354,11 @@ private:
     volatile uint64_t errors_ = 0;
     volatile uint64_t bulkOps_ = 0;    // selector 127 successful copies
     volatile uint64_t arenaOps_ = 0;   // selector 126 successful copies
+    volatile uint64_t boCopyOps_ = 0;  // selector 131 successful copies
+    volatile uint32_t boActive_ = 0;   // live, non-quarantined BOs
+    volatile uint64_t boBytes_ = 0;    // bytes owned by live, non-quarantined BOs
+    volatile uint32_t boQuarantine_ = 0;   // cumulative BOs handed to DMA-live quarantine
+    volatile uint64_t boFaults_ = 0;   // refused/failed dynamic BO operations
     volatile uint32_t lastStep_ = 0;   // Stage 10F breadcrumb (see setLastStep)
     volatile uint32_t autoRecover_ = 0;   // debug.phx_vcn_auto_recover, default 0 (fault, do not power-cycle)
     uint64_t fwMc_ = 0;
@@ -283,6 +375,8 @@ private:
     uint64_t mmhubRoot_[kClientVmidLast - kClientVmidFirst + 1]{};
 
     Ctx      ctx_[kMaxCtx]{};
+    Bo       bos_[kMaxBos]{};
+    uint32_t nextBoId_ = 1;
 };
 
 } // namespace vcn

@@ -32,6 +32,20 @@ static void testWire() {
     CHECK_EQ(sizeof(phxn_vcn_stats_out), 48u);
     CHECK_EQ(sizeof(phxn_vcn_arena_io), 1056u);
     CHECK_EQ(sizeof(phxn_vcn_bulk_io), 40u);
+    CHECK_EQ(sizeof(phxn_vcn_bo), 64u);
+    CHECK_EQ(sizeof(phxn_vcn_bo_io), 56u);
+    CHECK_EQ(offsetof(phxn_vcn_bo, size), 16u);
+    CHECK_EQ(offsetof(phxn_vcn_bo, alignment), 24u);
+    CHECK_EQ(offsetof(phxn_vcn_bo, va), 32u);
+    CHECK_EQ(offsetof(phxn_vcn_bo, bo_handle), 40u);
+    CHECK_EQ(offsetof(phxn_vcn_bo, status), 44u);
+    CHECK_EQ(offsetof(phxn_vcn_bo, reserved), 48u);
+    CHECK_EQ(offsetof(phxn_vcn_bo_io, bo_offset), 16u);
+    CHECK_EQ(offsetof(phxn_vcn_bo_io, staging_offset), 24u);
+    CHECK_EQ(offsetof(phxn_vcn_bo_io, bytes), 32u);
+    CHECK_EQ(offsetof(phxn_vcn_bo_io, status), 36u);
+    CHECK_EQ(offsetof(phxn_vcn_bo_io, copied), 40u);
+    CHECK_EQ(offsetof(phxn_vcn_bo_io, reserved), 44u);
     CHECK_EQ(uint32_t(PHXN_SEL_VCN_CTX), 120u);
     CHECK_EQ(uint32_t(PHXN_SEL_VCN_CTX_RELEASE), 121u);
     CHECK_EQ(uint32_t(PHXN_SEL_VCN_SUBMIT), 122u);
@@ -40,9 +54,26 @@ static void testWire() {
     CHECK_EQ(uint32_t(PHXN_SEL_VCN_STAGE_FW), 125u);
     CHECK_EQ(uint64_t(PHXN_HELLO_F_VCN), uint64_t(1) << 11);
     CHECK_EQ(uint64_t(PHXN_INFO_VCN), uint64_t(1) << 9);
+    CHECK_EQ(uint64_t(PHXN_HELLO_F_VCN_GPUVMB), uint64_t(1) << 12);
+    CHECK_EQ(uint64_t(PHXN_INFO_VCN_GPUVMB), uint64_t(1) << 10);
     CHECK_EQ(uint32_t(PHXN_VCN_ABI), 1u);
     CHECK_EQ(uint32_t(PHXN_VCN_OP_CREATE), 1u);
     CHECK_EQ(uint32_t(PHXN_VCN_OP_RELEASE), 2u);
+    // Stage 1 dynamic VCN GPUVM BOs: selectors 130/131, flags, quotas and operations.
+    CHECK_EQ(uint32_t(PHXN_SEL_VCN_BO), 130u);
+    CHECK_EQ(uint32_t(PHXN_SEL_VCN_BO_IO), 131u);
+    CHECK_EQ(uint32_t(PHXN_VCN_F_GPUVM_BO), 1u << 4);
+    CHECK_EQ(uint32_t(PHXN_VCN_CTX_F_GPUVM_BO), 1u << 1);
+    CHECK_EQ(uint32_t(PHXN_VCN_BO_OP_CREATE), 1u);
+    CHECK_EQ(uint32_t(PHXN_VCN_BO_OP_FREE), 2u);
+    CHECK_EQ(uint32_t(PHXN_VCN_BO_OP_QUERY), 3u);
+    CHECK_EQ(uint32_t(PHXN_VCN_BO_F_EXEC), 1u << 0);
+    CHECK_EQ(uint32_t(PHXN_VCN_BO_IO_BO_TO_STAGING), 1u);
+    CHECK_EQ(uint32_t(PHXN_VCN_BO_IO_STAGING_TO_BO), 2u);
+    CHECK_EQ(uint64_t(PHXN_VCN_MAX_BO_BYTES), 512ull << 20);
+    CHECK_EQ(uint64_t(PHXN_VCN_BO_CTX_CAP), 1ull << 30);
+    CHECK_EQ(uint64_t(PHXN_VCN_BO_CONN_CAP), 2ull << 30);
+    CHECK_EQ(uint32_t(PHXN_VCN_BO_IO_MAX), 32u << 20);
     // Stage 6E coherent all-MC arena: added without moving a single existing field.
     CHECK_EQ(uint32_t(PHXN_SEL_VCN_ARENA_IO), 126u);
     CHECK_EQ(uint64_t(PHXN_VCN_MAX_MC_ARENA), 128ull << 20);
@@ -136,6 +167,63 @@ static void testCtxValidation() {
     in.flags = 0;
     CHECK(vcn::Device::validateCtxIn(in, user, false) == Status::BadArgument);
     CHECK(vcn::Device::validateCtxIn(in, root, true) == Status::BadArgument);
+
+    // Stage 1 dynamic VCN GPUVM: unprivileged, its own exclusive mode, combinable with F_ENCODE only.
+    in = ctxIn(PHXN_VCN_OP_CREATE);
+    in.flags = PHXN_VCN_F_GPUVM_BO;
+    CHECK(vcn::Device::validateCtxIn(in, user, false) == Status::Ok);
+    CHECK(vcn::Device::validateCtxIn(in, root, false) == Status::Ok);
+    in.flags = PHXN_VCN_F_GPUVM_BO | PHXN_VCN_F_ENCODE;
+    CHECK(vcn::Device::validateCtxIn(in, user, false) == Status::Ok);
+    in.flags = PHXN_VCN_F_GPUVM_BO | PHXN_VCN_F_COHERENT_MC;
+    CHECK(vcn::Device::validateCtxIn(in, user, false) == Status::BadArgument);
+    in.flags = PHXN_VCN_F_GPUVM_BO | PHXN_VCN_F_GPUVM;
+    CHECK(vcn::Device::validateCtxIn(in, user, false) == Status::BadArgument);
+    in.flags = PHXN_VCN_F_GPUVM_BO | PHXN_VCN_F_MC;
+    CHECK(vcn::Device::validateCtxIn(in, root, true) == Status::BadArgument);
+    in.flags = PHXN_VCN_F_GPUVM_BO | (1u << 20);
+    CHECK(vcn::Device::validateCtxIn(in, user, false) == Status::BadArgument);
+
+    // Selector 130 wire validation: op/ABI/reserved/size/alignment/handle rules.
+    phxn_vcn_bo b{};
+    b.abi = PHXN_VCN_ABI;
+    b.op = PHXN_VCN_BO_OP_CREATE;
+    b.handle = 1;
+    b.size = 4096;
+    CHECK(vcn::Device::validateBoIn(b) == Status::Ok);
+    b.abi = 2;
+    CHECK(vcn::Device::validateBoIn(b) == Status::Unsupported);
+    b.abi = PHXN_VCN_ABI;
+    b.op = 9;
+    CHECK(vcn::Device::validateBoIn(b) == Status::BadArgument);
+    b.op = PHXN_VCN_BO_OP_CREATE;
+    b.reserved[0] = 1;
+    CHECK(vcn::Device::validateBoIn(b) == Status::BadArgument);
+    b.reserved[0] = 0;
+    b.size = 0;
+    CHECK(vcn::Device::validateBoIn(b) == Status::BadArgument);
+    b.size = PHXN_VCN_MAX_BO_BYTES + 4096;
+    CHECK(vcn::Device::validateBoIn(b) == Status::BadArgument);
+    b.size = 4096;
+    b.alignment = 1000;
+    CHECK(vcn::Device::validateBoIn(b) == Status::BadArgument);
+    b.alignment = 8192;
+    CHECK(vcn::Device::validateBoIn(b) == Status::Ok);
+    b.alignment = 0;
+    b.flags = 1u << 30;
+    CHECK(vcn::Device::validateBoIn(b) == Status::BadArgument);
+    b.flags = PHXN_VCN_BO_F_EXEC;
+    CHECK(vcn::Device::validateBoIn(b) == Status::Ok);
+    b.op = PHXN_VCN_BO_OP_FREE;
+    b.flags = 0;
+    b.bo_handle = 0;
+    CHECK(vcn::Device::validateBoIn(b) == Status::BadArgument);
+    b.bo_handle = 1;
+    CHECK(vcn::Device::validateBoIn(b) == Status::Ok);
+    b.handle = 0;
+    CHECK(vcn::Device::validateBoIn(b) == Status::BadArgument);
+    b.handle = PHXN_VCN_MAX_TOTAL_CTX + 1;
+    CHECK(vcn::Device::validateBoIn(b) == Status::BadArgument);
 }
 
 static void testSubmitValidation() {

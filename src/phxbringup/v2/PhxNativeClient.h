@@ -47,6 +47,8 @@ private:
     IOReturn doVcnStageFw(IOExternalMethodArguments *a);
     IOReturn doVcnArena(IOExternalMethodArguments *a);
     IOReturn doVcnBulk(IOExternalMethodArguments *a);   // selector 127: one BO <-> arena copy, one cache drain
+    IOReturn doVcnBo(IOExternalMethodArguments *a);     // selector 130: dynamic VCN GPUVM BO create/free/query
+    IOReturn doVcnBoIo(IOExternalMethodArguments *a);   // selector 131: dynamic VCN BO <-> connection Sys BO copy
     // selector 128: the in-kernel one-shot MES/KIQ bring-up (Item #77). Root only, NOT behind phxdebug, and the
     // only inputs are a bounded op and flag word -- the geometry comes from the kernel's own live registers.
     IOReturn doBootBringup(IOExternalMethodArguments *a);
@@ -55,7 +57,7 @@ private:
     IOReturn doBootFwStage(IOExternalMethodArguments *a);
     // The ABI handle is CONNECTION-LOCAL (1..8): the Device's 1..64 handle is never exposed, so one client cannot
     // name another connection's context.
-    uint32_t vcnLocalAlloc(uint32_t devHandle, bool coherent = false);
+    uint32_t vcnLocalAlloc(uint32_t devHandle, bool coherent = false, bool gpuVmBo = false);
     uint32_t vcnDevOf(uint32_t localHandle) const;
     void     vcnLocalFree(uint32_t devHandle);
 
@@ -109,6 +111,9 @@ private:
     // (PHXN_VCN_F_COHERENT_MC). Such a context has no GPUVM Space, so doVcnSubmit must not run the VA-side
     // ibCovered() check -- the Device bounds-checks the MC address against its arena instead.
     bool         vcnCoherent_[PHXN_VCN_MAX_CTX + 1] = {};
+    // Per-local-handle mode latch for dynamic VCN GPUVM BO contexts (PHXN_VCN_F_GPUVM_BO): no client Space and no
+    // arena; the Device validates IB VA ownership against its BO table and skips the ibCovered() VA check.
+    bool         vcnGpuVmBo_[PHXN_VCN_MAX_CTX + 1] = {};
     bool         vcnGranted_ = false;                      // HELLO granted PHXN_HELLO_F_VCN to THIS connection
     phx_os_mutex *prepareLock_ = nullptr;
     volatile int32_t preparing_ = 0;

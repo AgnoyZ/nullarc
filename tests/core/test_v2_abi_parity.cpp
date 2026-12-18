@@ -233,14 +233,16 @@ static void testPropTable() {
 }
 
 static void testSelectorTable() {
-    CHECK_EQ(kSelectorCount, 36u);
+    CHECK_EQ(kSelectorCount, 40u);
     std::set<uint32_t> sels;
     for (uint32_t i = 0; i < kSelectorCount; i++) CHECK(sels.insert(kSelectors[i].sel).second);
     for (uint32_t s = 0; s <= 8; s++) CHECK(sels.count(s) == 1);
     CHECK(sels.count(21) && sels.count(22) && sels.count(23) && sels.count(30));
     for (uint32_t s = 100; s <= 114; s++) CHECK(sels.count(s) == 1);
-    // Additive VCN 4.0.2 decode selectors: present in every build, runtime-gated (125 is root-only, not gated).
-    for (uint32_t s = 120; s <= 125; s++) CHECK(sels.count(s) == 1);
+    // Additive VCN 4.0.2 selectors: 120..125 (decode), 126/127 (arena/bulk), 130/131 (dynamic GPUVM BOs).
+    for (uint32_t s = 120; s <= 127; s++) CHECK(sels.count(s) == 1);
+    CHECK(sels.count(PHXN_SEL_VCN_BO) == 1 && PHXN_SEL_VCN_BO == 130u);
+    CHECK(sels.count(PHXN_SEL_VCN_BO_IO) == 1 && PHXN_SEL_VCN_BO_IO == 131u);
     // Item #77: the in-kernel one-shot boot bring-up. Additive, root-only, NOT behind phxdebug -- the whole point
     // is that a boot can come up without the debug selectors above ever being compiled in or gated on.
     CHECK(sels.count(PHXN_SEL_BOOT_BRINGUP) == 1);
@@ -275,7 +277,7 @@ static void testBootFwStageContract() {
     const std::string tables = repoFile("src/phxbringup/v2/PhxV2Tables.h");
     CHECK(!tables.empty());
     CHECK(has(tables, "{PHXN_SEL_BOOT_FW_STAGE, \"BOOT_FW_STAGE\"}"));
-    CHECK(has(tables, "kSelectorCount == 36"));
+    CHECK(has(tables, "kSelectorCount == 40"));
 
     const std::string svc = repoFile("src/phxbringup/v2/PhxBringupService.cpp");
     CHECK(!svc.empty());
