@@ -80,9 +80,17 @@ extern "C" {
 #define NVMTL_RADV_SIZE_SCAN_LIMIT        0x2000u
 
 /* Stage 2D: radv_userdata_locations offsets, from tools/radv_isa_extract.py (measured on this RADV build).
- * Each entry is { int8 sgpr_idx; uint8 num_sgprs; }. */
-#define NVMTL_RADV_USERDATA_LOCATIONS_OFFSET    0x70u
+ * Each entry is { int8 sgpr_idx; uint8 num_sgprs; }.
+ *   0x70: descriptor_sets[0]              (offset 0x00 inside radv_userdata_locations)
+ *   0xb8: shader_data[AC_UD_INLINE_PUSH_CONSTANTS]  (32 sets + 2 heaps + 2 = slot 36 -> +0x48)
+ *   0xec: shader_data[AC_UD_CS_STATE]               (32 sets + 2 heaps + 28 = slot 62 -> +0x7c)
+ * On GFX11 compute shaders that declare a sampler, RADV emits one extra user SGPR for AC_UD_CS_STATE
+ * (`CS_STATE_IS_COMPUTE_QUEUE` bit 0 = 1 on compute queues) after the inline push constants so the shader
+ * clears custom border color pointers on the compute queue (radv_shader_args.c:radv_cs_needs_state_sgpr). */
+#define NVMTL_RADV_USERDATA_LOCATIONS_OFFSET      0x70u
 #define NVMTL_RADV_PUSH_CONSTANT_LOCATIONS_OFFSET 0xb8u
+#define NVMTL_RADV_CS_STATE_LOCATIONS_OFFSET      0xecu
+#define NVMTL_RADV_CS_STATE_IS_COMPUTE_QUEUE_BIT  1u
 
 /* ---- the decoded view --------------------------------------------------------------------------- */
 
@@ -132,18 +140,21 @@ typedef struct {
     int      vgpr_encoding_matches_wave32;   /* vgprs_field == (num_vgprs - 1) / 8 */
     int      vgpr_encoding_matches_wave64;   /* vgprs_field == (num_vgprs - 1) / 4 */
 
-    /* Stage 2D: the descriptor-set / push-constant user-data layout, read from radv_userdata_locations in the
-     * shader binary. `set0_num_sgprs == 1` is RADV's 32-bit descriptor-pointer mode (the shader rebuilds
+    /* Stage 2D: the descriptor-set / push-constant / cs_state user-data layout, read from radv_userdata_locations
+     * in the shader binary. `set0_num_sgprs == 1` is RADV's 32-bit descriptor-pointer mode (the shader rebuilds
      * 0xFFFF8000 itself); 2 is a full 64-bit GPUVA. `pc_num_sgprs` is the number of used push-constant words
      * packed after the descriptor set pointer, and `pc_sgpr_idx` is where the first one lands (normally
-     * set0_num_sgprs). Zero when the build's blob is too short to carry the table; the caller must then refuse
-     * the Set-0 native path rather than guess. */
+     * set0_num_sgprs). `cs_state_num_sgprs` (0 or 1) and `cs_state_sgpr_idx` record AC_UD_CS_STATE, which RADV
+     * appends after inline push constants on compute shaders that use a sampler. Zero/negative when absent or
+     * when the blob is too short to carry the table; the caller refuses Set-0 rather than guess. */
     int      have_userdata_locations;
     int32_t  set0_sgpr_idx;
     uint32_t set0_num_sgprs;
     int      set0_pointer_32bit;
     int32_t  pc_sgpr_idx;
     uint32_t pc_num_sgprs;
+    int32_t  cs_state_sgpr_idx;
+    uint32_t cs_state_num_sgprs;
 } nvmtl_radv_abi;
 
 /* ---- status ------------------------------------------------------------------------------------- */
