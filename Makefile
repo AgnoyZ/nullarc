@@ -2196,3 +2196,19 @@ test-hw-gen: $(TEST_BIN_DIR)/test_hw_generalization
 	python3 -B tests/test_nullarc_probe_hw.py
 	@echo "test-hw-gen: OK (ASan+UBSan C11 suite + Python probe matrix tests)"
 # ---- End Hardware Generalization Phase 1 ----
+
+# ---- Per-Context GPU Hang Isolation & Self-Healing Recovery (Item 127, offline only) ----
+$(TEST_BIN_DIR)/test_ctx_recovery: tests/test_ctx_recovery.c \
+        src/common/phx_ctx_recovery.h src/common/phx_ctx_recovery.c Makefile | $(TEST_BIN_DIR)
+	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
+	    -fno-sanitize-recover=all -Isrc/common $< src/common/phx_ctx_recovery.c -o $@
+
+.PHONY: check-ctx-recovery-compile test-ctx-recovery
+check-ctx-recovery-compile:
+	$(CC) -std=c11 -Wall -Wextra -Werror -pedantic -Isrc/common -fsyntax-only src/common/phx_ctx_recovery.c
+	$(CC) -std=c11 -Wall -Wextra -Werror -Isrc/common -fsyntax-only tests/test_ctx_recovery.c
+	@echo "check-ctx-recovery-compile: OK (pure C11 strict, 0 warnings)"
+
+test-ctx-recovery: $(TEST_BIN_DIR)/test_ctx_recovery
+	ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_ctx_recovery
+# ---- End Per-Context GPU Hang Isolation & Self-Healing Recovery ----
