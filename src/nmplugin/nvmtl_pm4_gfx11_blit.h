@@ -599,6 +599,54 @@ nvmtl_blit_status nvmtl_pm4_gfx11_emit_span2d(nvmtl_pm4_cmd *c,
                                               const nvmtl_blit_2d_span *span,
                                               int raw_wait);
 
+/* ---- P3B Cross-Backend Queue-Order Fence Helper (pure C, lock-free) -----------------------------------------
+ *
+ * When a process enables `NVMTL_BLIT_BACKEND=native` (or `NVMTL_COMPUTE_BACKEND=native`), a single Metal
+ * command queue can carry mixed command buffers across two independent execution backends:
+ *   - RADV (VMID A, executed asynchronously by `nvmtl.execution` via `_queue->_reservations`), and
+ *   - Native MEC (VMID B, submitted directly to `nvmtl_native_async`).
+ *
+ * A native commit bypasses `_queue->_reservations`. If an earlier RADV command buffer on the same queue has
+ * been committed (`nvmtl_pending_buffers`) but has not yet reached `nvmtl_native_radv_before` / `after` (so
+ * `in_flight_radv_refs` is still 0 on the shared buffers), an immediate native submit would race ahead of the
+ * queued RADV command buffer on the GPU: e.g. `Blit1 (native) -> Compute (RADV) -> Blit2 (native)` would run
+ * `Blit2` before `Compute`, reading uninitialized zeros instead of the compute output.
+ *
+ * `nvmtl_blit_decide_queue_order()` encodes the exact decision rule so both `NVMTLObjects.m` and offline
+ * ASan/UBSan unit tests exercise the identical ordering contract:
+ *   - Returns `NVMTL_BLIT_ORDER_DRAIN_RADV_THEN_NATIVE` when at least one earlier committed RADV command
+ *     buffer on the same queue (or a prior committed reservation ahead of this CB) is still pending before
+ *     a native submission may proceed.
+ *   - Returns `NVMTL_BLIT_ORDER_KEEP_ON_RADV` when the CB itself mixes blit + compute/render or sits behind
+ *     an uncommitted explicit `-enqueue` reservation.
+ *   - Returns `NVMTL_BLIT_ORDER_RUN_NATIVE_NOW` on pure-native streams (0 pending RADV CBs) so pure native
+ *     chains incur zero wait overhead. */
+typedef struct {
+    uint32_t pending_radv_cbs_on_queue; /* earlier RADV CBs on the same MTLCommandQueue not yet completed */
+    int      has_prior_reservation;     /* 1 if another CB already holds a queue reservation ahead of self */
+    int      has_uncommitted_prior;     /* 1 if a prior enqueued reservation is not yet committed */
+    int      is_mixed_cb_fallback;      /* 1 if this CB itself mixes blit + compute/render (must stay RADV) */
+} nvmtl_blit_queue_order_state;
+
+typedef enum {
+    NVMTL_BLIT_ORDER_RUN_NATIVE_NOW = 0,     /* no earlier RADV work on queue: submit native immediately */
+    NVMTL_BLIT_ORDER_DRAIN_RADV_THEN_NATIVE, /* earlier RADV CB(s) pending on queue: wait them before native submit */
+    NVMTL_BLIT_ORDER_KEEP_ON_RADV            /* mixed CB or uncommitted prior enqueue: keep CB on RADV */
+} nvmtl_blit_queue_order_action;
+
+static inline nvmtl_blit_queue_order_action
+nvmtl_blit_decide_queue_order(const nvmtl_blit_queue_order_state *st)
+{
+    if (!st || st->is_mixed_cb_fallback) return NVMTL_BLIT_ORDER_KEEP_ON_RADV;
+    if (st->pending_radv_cbs_on_queue > 0u)
+        return NVMTL_BLIT_ORDER_DRAIN_RADV_THEN_NATIVE;
+    if (st->has_uncommitted_prior)
+        return NVMTL_BLIT_ORDER_KEEP_ON_RADV;
+    if (st->has_prior_reservation)
+        return NVMTL_BLIT_ORDER_DRAIN_RADV_THEN_NATIVE;
+    return NVMTL_BLIT_ORDER_RUN_NATIVE_NOW;
+}
+
 #ifdef __cplusplus
 } /* extern "C" */
 #endif

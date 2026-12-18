@@ -939,6 +939,190 @@ static void test_p3b_tex2d_gates_and_subrect_math(void)
     CHECK_EQ_U32(ib[80], NVMTL_BLIT_GCR_FULL_COMPUTE);
 }
 
+/* ---- 9. Item 145: Cross-Backend Native Blit <-> RADV Ordering & Coherency Regression Tests ------------------- */
+
+typedef struct {
+    nvmtl_buf_coh coh;
+    uint32_t      radv_mem[64];   /* VMID A backing */
+    uint32_t      native_mem[64]; /* VMID B backing (also CPU `contents`) */
+} sim_dual_buf;
+
+static void sim_dual_buf_init(sim_dual_buf *b)
+{
+    memset(b, 0, sizeof *b);
+    nvmtl_coh_init(&b->coh);
+}
+
+static void sim_native_acquire(sim_dual_buf *b)
+{
+    /* Mirrors nvmtl_vk_native_buf_acquire: in_flight_radv_refs must already be 0. */
+    CHECK_EQ_U32(b->coh.in_flight_radv_refs, 0u);
+    const int need = nvmtl_coh_native_acquire(&b->coh);
+    if (need) {
+        memcpy(b->native_mem, b->radv_mem, sizeof b->native_mem);
+        nvmtl_coh_native_synced(&b->coh);
+    }
+}
+
+static void sim_native_release(sim_dual_buf *b, int gpu_wrote)
+{
+    (void)nvmtl_coh_native_release(&b->coh, gpu_wrote);
+}
+
+static void sim_radv_before(sim_dual_buf *b)
+{
+    /* Mirrors nvmtl_vk_native_buf_before_radv: in_flight_native_refs must already be 0. */
+    CHECK_EQ_U32(b->coh.in_flight_native_refs, 0u);
+    const int need = nvmtl_coh_radv_acquire(&b->coh);
+    CHECK(need >= 0);
+    if (need == 1) {
+        memcpy(b->radv_mem, b->native_mem, sizeof b->radv_mem);
+        nvmtl_coh_radv_synced(&b->coh);
+    }
+}
+
+static void sim_radv_after(sim_dual_buf *b, int gpu_wrote)
+{
+    const int need = nvmtl_coh_radv_release(&b->coh, gpu_wrote);
+    if (need) {
+        memcpy(b->native_mem, b->radv_mem, sizeof b->native_mem);
+        nvmtl_coh_radv_writeback_done(&b->coh);
+    }
+}
+
+static void test_cross_backend_blit_radv_ordering_and_coherency(void)
+{
+    /* 1. Decision helper: pure-native stream never drains; pending RADV CB on same queue MUST drain;
+     *    mixed CB or uncommitted prior enqueue MUST stay on RADV. */
+    nvmtl_blit_queue_order_state qs;
+    memset(&qs, 0, sizeof qs);
+    CHECK(nvmtl_blit_decide_queue_order(NULL) == NVMTL_BLIT_ORDER_KEEP_ON_RADV);
+    CHECK(nvmtl_blit_decide_queue_order(&qs) == NVMTL_BLIT_ORDER_RUN_NATIVE_NOW);
+
+    qs.pending_radv_cbs_on_queue = 1u;
+    CHECK(nvmtl_blit_decide_queue_order(&qs) == NVMTL_BLIT_ORDER_DRAIN_RADV_THEN_NATIVE);
+
+    qs.pending_radv_cbs_on_queue = 0u;
+    qs.has_prior_reservation = 1;
+    CHECK(nvmtl_blit_decide_queue_order(&qs) == NVMTL_BLIT_ORDER_DRAIN_RADV_THEN_NATIVE);
+
+    qs.has_prior_reservation = 0;
+    qs.has_uncommitted_prior = 1;
+    CHECK(nvmtl_blit_decide_queue_order(&qs) == NVMTL_BLIT_ORDER_KEEP_ON_RADV);
+
+    /* Committed pending RADV CB ahead of an uncommitted one still requests drain first. */
+    qs.pending_radv_cbs_on_queue = 1u;
+    CHECK(nvmtl_blit_decide_queue_order(&qs) == NVMTL_BLIT_ORDER_DRAIN_RADV_THEN_NATIVE);
+
+    qs.is_mixed_cb_fallback = 1;
+    CHECK(nvmtl_blit_decide_queue_order(&qs) == NVMTL_BLIT_ORDER_KEEP_ON_RADV);
+
+    /* 2. Exact Wave 4 Item 145 failure reproduction + fix verification:
+     *    CB1: Native CP-DMA fillBuffer(bufA, 0x5A)
+     *    CB2: RADV Compute bufB[i] = bufA[i] + 0x11223344 (committed async on same queue!)
+     *    CB3: Native CP-DMA copyFromBuffer(bufB -> bufC)
+     *
+     *    Without the cross-backend queue drain before CB3, CB2 is queued in `nvmtl_pending_buffers`
+     *    with `in_flight_radv_refs == 0` on bufB, so CB3 runs immediately and copies 0x00000000.
+     *    With `nvmtl_blit_decide_queue_order()` == DRAIN_RADV_THEN_NATIVE, CB3 drains CB2 first:
+     *    CB1 completes -> CB2 syncs bufA B->A, runs compute, syncs bufB A->B -> CB3 sees 0x6B7C8D9E! */
+    sim_dual_buf bufA, bufB, bufC;
+    sim_dual_buf_init(&bufA);
+    sim_dual_buf_init(&bufB);
+    sim_dual_buf_init(&bufC);
+
+    /* CPU zeroes buffers via `contents` (marks NATIVE). */
+    nvmtl_coh_mark_native(&bufA.coh);
+    nvmtl_coh_mark_native(&bufB.coh);
+    nvmtl_coh_mark_native(&bufC.coh);
+
+    /* CB1 (Native Blit): no pending RADV CBs -> RUN_NATIVE_NOW */
+    uint32_t pending_radv_cbs = 0u;
+    nvmtl_blit_queue_order_state s1 = { pending_radv_cbs, 0, 0, 0 };
+    CHECK(nvmtl_blit_decide_queue_order(&s1) == NVMTL_BLIT_ORDER_RUN_NATIVE_NOW);
+    sim_native_acquire(&bufA);
+    for (size_t i = 0; i < 64; i++) bufA.native_mem[i] = 0x5A5A5A5Au;
+    /* CB1 is still in flight on MEC when CB2 is committed asynchronously! */
+    pending_radv_cbs = 1u; /* CB2 queued in nvmtl_pending_buffers (not yet started by worker) */
+    CHECK_EQ_U32(bufB.coh.in_flight_radv_refs, 0u); /* exact pre-fix race window! */
+
+    /* CB3 (Native Blit) commit sees pending_radv_cbs == 1 -> MUST drain CB2 before acquiring bufB! */
+    nvmtl_blit_queue_order_state s3 = { pending_radv_cbs, 1, 0, 0 };
+    CHECK(nvmtl_blit_decide_queue_order(&s3) == NVMTL_BLIT_ORDER_DRAIN_RADV_THEN_NATIVE);
+
+    /* Draining CB2 waits for CB1 to retire on bufA, executes CB2 on RADV, and writes bufB A->B: */
+    sim_native_release(&bufA, 1); /* CB1 retires */
+    sim_radv_before(&bufA);       /* B->A copies 0x5A5A5A5A */
+    sim_radv_before(&bufB);       /* B->A copies 0x00000000 */
+    for (size_t i = 0; i < 64; i++) bufB.radv_mem[i] = bufA.radv_mem[i] + 0x11223344u;
+    sim_radv_after(&bufA, 1);
+    sim_radv_after(&bufB, 1);     /* A->B copies 0x6B7C8D9E into bufB.native_mem */
+    pending_radv_cbs = 0u;        /* CB2 completed */
+
+    /* Now CB3 proceeds natively on VMID B and copies bufB -> bufC */
+    nvmtl_blit_queue_order_state s3_after = { pending_radv_cbs, 0, 0, 0 };
+    CHECK(nvmtl_blit_decide_queue_order(&s3_after) == NVMTL_BLIT_ORDER_RUN_NATIVE_NOW);
+    sim_native_acquire(&bufB);
+    sim_native_acquire(&bufC);
+    memcpy(bufC.native_mem, bufB.native_mem, sizeof bufC.native_mem);
+    sim_native_release(&bufB, 0);
+    sim_native_release(&bufC, 1);
+
+    for (size_t i = 0; i < 64; i++) {
+        CHECK_EQ_U32(bufC.native_mem[i], 0x6B7C8D9Eu);
+    }
+    CHECK_EQ_U64(bufA.coh.sync_out_copies, 1u);
+    CHECK_EQ_U32(bufA.coh.in_flight_native_refs, 0u);
+    CHECK_EQ_U32(bufB.coh.in_flight_native_refs, 0u);
+    CHECK_EQ_U32(bufC.coh.in_flight_native_refs, 0u);
+    CHECK_EQ_U32(bufB.coh.in_flight_radv_refs, 0u);
+
+    /* 3. Verify that the emitted CP-DMA blit IB itself carries full pre/post L2 writeback+invalidate
+     *    barriers (CS_PARTIAL_FLUSH + ACQUIRE_MEM(0xC381) before and ACQUIRE_MEM(0xC381) after) so
+     *    RADV (VMID A) and CPU coherence copies always observe coherent DRAM/L2 contents. */
+    const uint64_t va_a = 0x0000000100000000ull;
+    const uint64_t va_b = 0x0000000100100000ull;
+    const uint64_t va_c = 0x0000000100200000ull;
+    uint32_t ib1[64], ib3[64];
+    nvmtl_pm4_cmd cmd1, cmd3;
+    CHECK(nvmtl_pm4_begin(&cmd1, ib1, 64) == NVMTL_PM4_OK);
+    CHECK(nvmtl_pm4_gfx11_emit_fill_buffer(&cmd1, va_a, 16384u, 0x5Au,
+                                           NVMTL_BLIT_FLAG_SYNC_BEFORE_COMPUTE |
+                                           NVMTL_BLIT_FLAG_SYNC_AFTER_COMPUTE |
+                                           NVMTL_BLIT_FLAG_FULL_L2_FLUSH_AFTER) == NVMTL_BLIT_OK);
+    ib1[cmd1.count_dwords++] = NVMTL_PM4_VERIFIED_CLEAR_NOP;
+    ib1[cmd1.count_dwords++] = NVMTL_PM4_VERIFIED_CLEAR_NOP;
+    nvmtl_blit_ib_stats st1;
+    CHECK(nvmtl_pm4_gfx11_blit_validate_ib(ib1, cmd1.count_dwords,
+                                           NVMTL_BLIT_VALIDATE_REQUIRE_TAIL_NOPS | NVMTL_BLIT_VALIDATE_REQUIRE_DMA_OP,
+                                           NULL, NULL, &st1, NULL) == NVMTL_BLIT_OK);
+    CHECK_EQ_U32(st1.event_write_packets, 1u);
+    CHECK_EQ_U32(st1.acquire_mem_packets, 2u);
+    CHECK_EQ_U32(st1.fill_packets, 1u);
+    /* Pre-barrier GCR_CNTL at [9] and post-barrier GCR_CNTL at [24] both include GL2_WB | GL2_INV (0xC381). */
+    CHECK_EQ_U32(ib1[9], NVMTL_BLIT_GCR_FULL_COMPUTE);
+    CHECK((ib1[9] & (NVMTL_GCR_GL2_WB | NVMTL_GCR_GL2_INV)) == (NVMTL_GCR_GL2_WB | NVMTL_GCR_GL2_INV));
+    CHECK_EQ_U32(ib1[24], NVMTL_BLIT_GCR_FULL_COMPUTE);
+    CHECK((ib1[24] & (NVMTL_GCR_GL2_WB | NVMTL_GCR_GL2_INV)) == (NVMTL_GCR_GL2_WB | NVMTL_GCR_GL2_INV));
+
+    CHECK(nvmtl_pm4_begin(&cmd3, ib3, 64) == NVMTL_PM4_OK);
+    CHECK(nvmtl_pm4_gfx11_emit_copy_buffer(&cmd3, va_b, va_c, 16384u,
+                                           NVMTL_BLIT_FLAG_SYNC_BEFORE_COMPUTE |
+                                           NVMTL_BLIT_FLAG_SYNC_AFTER_COMPUTE |
+                                           NVMTL_BLIT_FLAG_FULL_L2_FLUSH_AFTER) == NVMTL_BLIT_OK);
+    ib3[cmd3.count_dwords++] = NVMTL_PM4_VERIFIED_CLEAR_NOP;
+    ib3[cmd3.count_dwords++] = NVMTL_PM4_VERIFIED_CLEAR_NOP;
+    nvmtl_blit_ib_stats st3;
+    CHECK(nvmtl_pm4_gfx11_blit_validate_ib(ib3, cmd3.count_dwords,
+                                           NVMTL_BLIT_VALIDATE_REQUIRE_TAIL_NOPS | NVMTL_BLIT_VALIDATE_REQUIRE_DMA_OP,
+                                           NULL, NULL, &st3, NULL) == NVMTL_BLIT_OK);
+    CHECK_EQ_U32(st3.event_write_packets, 1u);
+    CHECK_EQ_U32(st3.acquire_mem_packets, 2u);
+    CHECK_EQ_U32(st3.copy_packets, 1u);
+    CHECK_EQ_U32(ib3[9], NVMTL_BLIT_GCR_FULL_COMPUTE);
+    CHECK_EQ_U32(ib3[24], NVMTL_BLIT_GCR_FULL_COMPUTE);
+}
+
 int main(void)
 {
     test_mesa_constants();
@@ -949,6 +1133,7 @@ int main(void)
     test_plan_mixed_sequence_and_coherence();
     test_p3b_env_gate_and_stats();
     test_p3b_tex2d_gates_and_subrect_math();
+    test_cross_backend_blit_radv_ordering_and_coherency();
 
     printf("test_native_blit: %d checks, %d failures (CPU-only offline ASan+UBSan, 0 GPU submits)\n",
            g_checks, g_failures);
