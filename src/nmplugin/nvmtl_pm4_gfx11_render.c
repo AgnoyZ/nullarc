@@ -365,6 +365,16 @@ nvmtl_gfx11_render_status nvmtl_gfx11_emit_preamble(nvmtl_gfx11_ib *ib)
     const uint32_t gen_scissor[2] = { (1u << 31), (16384u | (16384u << 16)) };
     if ((st = emit_ctx_reg_seq(ib, NVMTL_R_028240_PA_SC_GENERIC_SCISSOR_TL, gen_scissor, 2u)) != NVMTL_GFX11_RENDER_OK) return st;
     if ((st = emit_ctx_reg(ib, NVMTL_R_02835C_PA_SC_TILE_STEERING_OVERRIDE, 0u)) != NVMTL_GFX11_RENDER_OK) return st;
+    /* Explicitly disable GFX11 VRS override/surface rate (radv_cmd_buffer.c:4252-4305):
+     * RADV's allow_flat_shading optimization sets PA_SC_VRS_OVERRIDE_CNTL to OVERRIDE + 2x2
+     * on flat-shaded draws (e.g. WindowServer clears/solid rects). On a shared GFX ring without
+     * CLEAR_STATE, leaving this register uninitialized causes the first draw in an IB to inherit
+     * 2x2 coarse shading (exactly 1/4 pixels match on 1:1 textured quads, sampling the (1,1)
+     * bottom-right texel of each 2x2 block). Force PASSTHRU + 1x1 + VRS_SURFACE_ENABLE=0. */
+    if ((st = emit_ctx_reg(ib, NVMTL_R_0283D0_PA_SC_VRS_OVERRIDE_CNTL,
+                           NVMTL_S_0283D0_VRS_OVERRIDE_RATE_COMBINER_MODE(NVMTL_V_0283D0_SC_VRS_COMB_MODE_PASSTHRU) |
+                           NVMTL_S_0283D0_VRS_RATE(NVMTL_V_0283D0_VRS_SHADING_RATE_1X1) |
+                           NVMTL_S_0283D0_VRS_SURFACE_ENABLE(0u))) != NVMTL_GFX11_RENDER_OK) return st;
     if ((st = emit_ctx_reg(ib, NVMTL_R_0283E4_PA_SC_VRS_RATE_CACHE_CNTL, 0u)) != NVMTL_GFX11_RENDER_OK) return st;
 
     /* CB/DB GL2 cache control: LRU write + LRU read (0) for clean cache behavior (ac_cmdbuf.c:408-427, 521-546) */
@@ -393,6 +403,10 @@ nvmtl_gfx11_render_status nvmtl_gfx11_emit_preamble(nvmtl_gfx11_ib *ib)
     if ((st = emit_ctx_reg(ib, NVMTL_R_028820_PA_CL_NANINF_CNTL, 0u)) != NVMTL_GFX11_RENDER_OK) return st;
     if ((st = emit_ctx_reg(ib, NVMTL_R_028824_PA_SU_LINE_STIPPLE_CNTL, 0u)) != NVMTL_GFX11_RENDER_OK) return st;
     if ((st = emit_ctx_reg(ib, NVMTL_R_028828_PA_SU_LINE_STIPPLE_SCALE, 0x3F800000u)) != NVMTL_GFX11_RENDER_OK) return st;
+    /* PA_SU_PRIM_FILTER_CNTL: 1x default exclusion flags (radv_device.c:1055-1058) */
+    if ((st = emit_ctx_reg(ib, NVMTL_R_02882C_PA_SU_PRIM_FILTER_CNTL,
+                           NVMTL_S_02882C_XMAX_RIGHT_EXCLUSION(1u) |
+                           NVMTL_S_02882C_YMAX_BOTTOM_EXCLUSION(1u))) != NVMTL_GFX11_RENDER_OK) return st;
     /* PA_SU_SMALL_PRIM_FILTER_CNTL: SMALL_PRIM_FILTER_ENABLE(1) | SC_1XMSAA_COMPATIBLE_DISABLE(1<<6) = 0x41 */
     if ((st = emit_ctx_reg(ib, NVMTL_R_028830_PA_SU_SMALL_PRIM_FILTER_CNTL, 0x00000041u)) != NVMTL_GFX11_RENDER_OK) return st;
     /* PA_CL_NGG_CNTL: VERTEX_REUSE_DEPTH(30 << 2) = 0x78 (radv_queue.c:739-741) */
@@ -410,12 +424,19 @@ nvmtl_gfx11_render_status nvmtl_gfx11_emit_preamble(nvmtl_gfx11_ib *ib)
     if ((st = emit_ctx_reg(ib, NVMTL_R_028A48_PA_SC_MODE_CNTL_0, 0x00000002u)) != NVMTL_GFX11_RENDER_OK) return st;
     /* PA_SC_MODE_CNTL_1: WALK_ALIGN8_PRIM_FITS_ST(1<<2) | WALK_FENCE_ENABLE(1<<3) | WALK_FENCE_SIZE(3<<4) = 0x3C */
     if ((st = emit_ctx_reg(ib, NVMTL_R_028A4C_PA_SC_MODE_CNTL_1, 0u)) != NVMTL_GFX11_RENDER_OK) return st;
+    /* 1x MSAA centroid priority & pixel-center (0,0) sample locations (radv_device.c:1016-1067) */
+    const uint32_t zeros2[2] = { 0u, 0u };
+    if ((st = emit_ctx_reg_seq(ib, NVMTL_R_028BD4_PA_SC_CENTROID_PRIORITY_0, zeros2, 2u)) != NVMTL_GFX11_RENDER_OK) return st;
     if ((st = emit_ctx_reg(ib, NVMTL_R_028BDC_PA_SC_LINE_CNTL, 0u)) != NVMTL_GFX11_RENDER_OK) return st;
     if ((st = emit_ctx_reg(ib, NVMTL_R_028BE0_PA_SC_AA_CONFIG, 0u)) != NVMTL_GFX11_RENDER_OK) return st;
     /* PA_SU_VTX_CNTL: PIX_CENTER(1) | ROUND_MODE(ROUND_TO_EVEN=2<<1) | QUANT_MODE(1/256=5<<3) = 0x2D */
     if ((st = emit_ctx_reg(ib, NVMTL_R_028BE4_PA_SU_VTX_CNTL, 0x0000002Du)) != NVMTL_GFX11_RENDER_OK) return st;
     const uint32_t gb_ones[4] = { 0x3F800000u, 0x3F800000u, 0x3F800000u, 0x3F800000u };
     if ((st = emit_ctx_reg_seq(ib, NVMTL_R_028BE8_PA_CL_GB_VERT_CLIP_ADJ, gb_ones, 4u)) != NVMTL_GFX11_RENDER_OK) return st;
+    if ((st = emit_ctx_reg(ib, NVMTL_R_028BF8_PA_SC_AA_SAMPLE_LOCS_PIXEL_X0Y0_0, 0u)) != NVMTL_GFX11_RENDER_OK) return st;
+    if ((st = emit_ctx_reg(ib, NVMTL_R_028C08_PA_SC_AA_SAMPLE_LOCS_PIXEL_X1Y0_0, 0u)) != NVMTL_GFX11_RENDER_OK) return st;
+    if ((st = emit_ctx_reg(ib, NVMTL_R_028C18_PA_SC_AA_SAMPLE_LOCS_PIXEL_X0Y1_0, 0u)) != NVMTL_GFX11_RENDER_OK) return st;
+    if ((st = emit_ctx_reg(ib, NVMTL_R_028C28_PA_SC_AA_SAMPLE_LOCS_PIXEL_X1Y1_0, 0u)) != NVMTL_GFX11_RENDER_OK) return st;
     const uint32_t aa_full[2] = { 0xFFFFFFFFu, 0xFFFFFFFFu };
     if ((st = emit_ctx_reg_seq(ib, NVMTL_R_028C38_PA_SC_AA_MASK_X0Y0_X1Y0, aa_full, 2u)) != NVMTL_GFX11_RENDER_OK) return st;
     if ((st = emit_ctx_reg(ib, NVMTL_R_028C40_PA_SC_SHADER_CONTROL, 0u)) != NVMTL_GFX11_RENDER_OK) return st;
@@ -465,6 +486,9 @@ nvmtl_gfx11_render_status nvmtl_gfx11_emit_preamble(nvmtl_gfx11_ib *ib)
     if ((st = emit_ucfg_reg(ib, NVMTL_R_030968_VGT_INSTANCE_BASE_ID, 0u)) != NVMTL_GFX11_RENDER_OK) return st;
     if ((st = emit_ucfg_reg(ib, NVMTL_R_03097C_GE_STEREO_CNTL, 0u)) != NVMTL_GFX11_RENDER_OK) return st;
     if ((st = emit_ucfg_reg(ib, NVMTL_R_030988_GE_USER_VGPR_EN, 0u)) != NVMTL_GFX11_RENDER_OK) return st;
+    /* GE_VRS_RATE: explicit 1x1 per-draw VRS rate (rate_x=0, rate_y=0, radv_cmd_buffer.c:4815) */
+    if ((st = emit_ucfg_reg(ib, NVMTL_R_03098C_GE_VRS_RATE,
+                            NVMTL_S_03098C_RATE_X(0u) | NVMTL_S_03098C_RATE_Y(0u))) != NVMTL_GFX11_RENDER_OK) return st;
     if ((st = emit_ucfg_reg(ib, NVMTL_R_030A00_PA_SU_LINE_STIPPLE_VALUE, 0u)) != NVMTL_GFX11_RENDER_OK) return st;
     if ((st = emit_ucfg_reg(ib, NVMTL_R_030A04_PA_SC_LINE_STIPPLE_STATE, 0u)) != NVMTL_GFX11_RENDER_OK) return st;
 

@@ -14,11 +14,13 @@ is ready for a separate owner-approved hardware acceptance wave.
 | `src/nmplugin/nvmtl_native_render_g05.h` | Pure-C11 G0.5 multi-layer textured quad compositor API, GFX11 attribute ring & scissor register map | `nvmtl_pm4_gfx11_render.h`, `nvmtl_pm4_gfx11_tex.h` |
 | `src/nmplugin/nvmtl_native_render_g05.c` | Multi-layer PM4 encoder, ACO-compiled Wave32 textured-quad NGG-VS & PS ISA blobs, GFX11 attribute-ring `V#` builder, strict fail-closed CP validator, deterministic software reference compositor | `<math.h>`, `<string.h>` only (zero IOKit/ObjC/Vulkan/Mesa) |
 | `tools/native_render_g05_probe.c` | Standalone offscreen compositor probe (`--dry-run` default: 0 IOKit calls; gated `--live --i-understand-live-gpu` `IP_GFX` 4-case suite with pre/post WindowServer PID + 5 fault sysctl guards and full pixel + padding readback) | `nvmtl_native_render_g05.{h,c}`, `nvmtl_pm4_phxn_c.{h,c}`, `IOKit`/`CoreFoundation` (live path only) |
-| `tests/test_native_render_g05.c` | Offline ASan+UBSan unit test suite (237 assertions: Mesa GFX11 register pins, ACO ISA words, `T#`/`S#`/attr-ring `V#` packing, scissor validation, 4-case IB encode/validate including `va_high_first = 0xFFFF800000000000` -> `SPI_ATTRIBUTE_RING_BASE = 0x80000000`, fail-closed rejections for truncated/zero ring base, software compositor golden math & row-padding OOB detection) | Pure-C11 offline only |
+| `tests/test_native_render_g05.c` | Offline ASan+UBSan unit test suite (339 assertions: Mesa GFX11 register pins, ACO ISA words, `T#`/`S#`/attr-ring `V#` packing, scissor validation, 4-case IB encode/validate including `va_high_first = 0xFFFF800000000000` -> `SPI_ATTRIBUTE_RING_BASE = 0x80000000`, pre-draw VRS 1x1 reset (`PA_SC_VRS_OVERRIDE_CNTL=0`, `GE_VRS_RATE=0`) + 1x sample-location defaults, fail-closed rejections for truncated/zero ring base and non-zero VRS rates, software compositor golden math & row-padding OOB detection) | Pure-C11 offline only |
 | `Makefile` | Added `check-native-render-g05-compile`, `native-render-g05-probe-build`, and `test-native-render-g05` targets | Offline C11 compiler |
 
-Unchanged: G0 (`nvmtl_pm4_gfx11_render.{h,c}`), P2 (`nvmtl_pm4_gfx11_tex.{h,c}`), `NVMTLObjects.m`,
+Unchanged: P2 (`nvmtl_pm4_gfx11_tex.{h,c}`), `NVMTLObjects.m`,
 `nvmtl_pm4_gfx11_blit*`, `tools/stage3_air_nir_poc/**`, and `src/phxbringup/**` (`kKextBuild` remains `36`).
+Shared GFX11 preamble in `nvmtl_pm4_gfx11_render.{h,c}` was hardened in Item 125 to explicitly reset
+VRS and 1x sample-location context/UCONFIG registers before draws.
 
 ---
 
@@ -81,6 +83,37 @@ a GPUVM memory ring (**SPI Attribute Ring**):
 - **Post-Pass Flush & Teardown (`nvmtl_g05_emit_pass_flush`):** emits `EVENT_WRITE(VGT_FLUSH=36)` +
   `EVENT_WRITE(FLUSH_AND_INV_CB_META=46)` + PWS `RELEASE_MEM(FLUSH_AND_INV_CB_DATA_TS=45 | GLM_WB/INV | GLV_INV | GL1_INV | GL2_WB/INV | SEQ=FWD | PWS)`
   + PWS `ACQUIRE_MEM(CP_ME | TS_SELECT | PWS_ENA2 | PWS_ENA)`.
+
+### 2.3 Cold-State GFX11 VRS & Sample-Location Hardening (Item 125)
+
+Because GFX11 does not support `PKT3_CLEAR_STATE` (`ac_gpu_info.c:1126`) and `IP_GFX` is shared
+with `WindowServer` / Mesa RADV, any context or UCONFIG register omitted from the preamble
+retains whatever state the prior RADV draw left on the hardware:
+
+- **Root cause of Run-1 `nearest-rgba8-quad` mismatch (`exact=4096/16384`, `max_delta=3`,
+  `(0,0) got=0xFF200202 want=0xFF200000`):** Mesa RADV's `radv_emit_override_vrs_state()`
+  (`radv_cmd_buffer.c:4275-4304`) enables `2x2` coarse VRS (`R_0283D0_PA_SC_VRS_OVERRIDE_CNTL = 0x51`:
+  `VRS_OVERRIDE_RATE_COMBINER_MODE=OVERRIDE(1) | VRS_RATE=2X2(5)`) whenever a flat-shaded
+  fragment shader runs (`ps->info.ps.allow_flat_shading`, e.g., solid clears / rects from
+  WindowServer or RADV). When G0.5 ran cold after such a draw without writing
+  `R_0283D0_PA_SC_VRS_OVERRIDE_CNTL` or `R_03098C_GE_VRS_RATE`, GFX11 rasterized the
+  `128x128` quad at `2x2` VRS (sampling the `(1, 1)` bottom-right pixel of each `2x2` block
+  where `u, v = (2k+1.5)/128` and broadcasting it to all 4 pixels in the block). For the
+  `CHECKER_GRAD` texture (`R = floor(x * 255 / 127)`, `G = floor(y * 255 / 127)`, `B = 0x20`
+  on 8x8 blocks), `(0, 0)` received texel `(1, 1)` (`R=2, G=2, B=0x20, A=0xFF` = `0xFF200202`
+  instead of `0xFF200000`), exactly `4096/16384` pixels (`1/4`, the odd `(2k+1, 2m+1)` corners)
+  matched, and `max_delta` was `floor(127*255/127) - floor(126*255/127) = 3` (on the 1-step
+  overflow boundary where `255/127 = 2.00787...`).
+- **Fix (`nvmtl_pm4_gfx11_render.c` + `nvmtl_native_render_g05.c`):** `nvmtl_gfx11_emit_preamble()`
+  now explicitly programs `R_0283D0_PA_SC_VRS_OVERRIDE_CNTL = 0` (`PASSTHRU`, `1x1`,
+  `VRS_SURFACE_ENABLE=0`), `R_03098C_GE_VRS_RATE = 0` (`1x1`), `R_02882C_PA_SU_PRIM_FILTER_CNTL = 0xC0000000`
+  (1x default exclusion), `R_028BD4..028BD8_PA_SC_CENTROID_PRIORITY_0/1 = 0`, and
+  `R_028BF8/028C08/028C18/028C28_PA_SC_AA_SAMPLE_LOCS_PIXEL_*_0 = 0` (1x center sample locations),
+  and `nvmtl_g05_validate_pass_ib()` fails closed if either `PA_SC_VRS_OVERRIDE_CNTL` or
+  `GE_VRS_RATE` is missing or non-zero before draw.
+- **Note for G1a (`nvmtl_native_render_g1_exec.c`):** `g1_emit_preamble()` duplicates the G0
+  preamble inline rather than calling `nvmtl_gfx11_emit_preamble()`, so it currently omits the
+  same VRS/sample-location registers and should receive the same reset in its own G1a follow-up.
 
 ---
 
@@ -173,18 +206,20 @@ Authorized live execution (ONLY after explicit owner approval):
 Executed strictly offline with `nice -n 15 make -j2` (0 GPU submissions, 0 IOKit opens, 0 live mutations):
 
 ```text
-$ nice -n 15 make -j2 check-native-render-g05-compile native-render-g05-probe-build test-native-render-g05 test-native-render-g0
+$ nice -n 15 make -j2 check-native-render-g0-compile test-native-render-g0 check-native-render-g05-compile test-native-render-g05 check-native-render-g1-plan-compile test-native-render-g1-plan
 check-native-render-g05-compile: OK (3 pure-C11 TUs, -Wall -Wextra -Werror, 0 warnings)
-test_native_render_g05: 237 passed, 0 failed
+test_native_render_g05: 339 passed, 0 failed
 native_render_g05_probe: DRY-RUN (0 IOKit calls, 0 GPU submissions)
   quad_vs: ndw=62 exec=228B rsrc1=0x082C0001 rsrc2=0x00000018 rsrc3=0x003FFFFD rsrc4=0x023F0001 user_sgprs=12
   tex_ps:  ndw=31 exec=104B rsrc1=0x002C0001 rsrc2=0x00000018 rsrc3=0x007F003F rsrc4=0x00030000 user_sgprs=12
-  DRY-RUN [nearest-rgba8-quad        ] PASS ib=510dw pkts=140 draws=1 attr_ring=1 ps_ic0=1 tex_inv=1 vgt_fl=1 sw_corner=0xFF200000 sw_center=0xFF208080 pad=0B(corrupt=0)
-  DRY-RUN [bgra8-scissor-quad        ] PASS ib=510dw pkts=140 draws=1 attr_ring=1 ps_ic0=1 tex_inv=1 vgt_fl=1 sw_corner=0x11223344 sw_center=0xFF687C50 pad=0B(corrupt=0)
-  DRY-RUN [two-layer-premul-composite] PASS ib=585dw pkts=158 draws=2 attr_ring=1 ps_ic0=1 tex_inv=1 vgt_fl=1 sw_corner=0xFF4080BF sw_center=0xFF607C7F pad=0B(corrupt=0)
-  DRY-RUN [linear-scaled-pad-oob     ] PASS ib=510dw pkts=140 draws=1 attr_ring=1 ps_ic0=1 tex_inv=1 vgt_fl=1 sw_corner=0xFF0000F0 sw_center=0xFF7979B4 pad=11200B(corrupt=0)
+  DRY-RUN [nearest-rgba8-quad        ] PASS ib=535dw pkts=148 draws=1 attr_ring=1 ps_ic0=1 tex_inv=1 vgt_fl=1 sw_corner=0xFF200000 sw_center=0xFF208080 pad=0B(corrupt=0)
+  DRY-RUN [bgra8-scissor-quad        ] PASS ib=535dw pkts=148 draws=1 attr_ring=1 ps_ic0=1 tex_inv=1 vgt_fl=1 sw_corner=0x11223344 sw_center=0xFF687C50 pad=0B(corrupt=0)
+  DRY-RUN [two-layer-premul-composite] PASS ib=610dw pkts=166 draws=2 attr_ring=1 ps_ic0=1 tex_inv=1 vgt_fl=1 sw_corner=0xFF4080BF sw_center=0xFF607C7F pad=0B(corrupt=0)
+  DRY-RUN [linear-scaled-pad-oob     ] PASS ib=535dw pkts=148 draws=1 attr_ring=1 ps_ic0=1 tex_inv=1 vgt_fl=1 sw_corner=0xFF0000F0 sw_center=0xFF7979B4 pad=11200B(corrupt=0)
 native_render_g05_probe: DRY-RUN PASS (0 IOKit calls, 0 GPU submissions)
 test-native-render-g05: OK (ASan+UBSan unit suite + dry-run probe + --live refusal gate, 0 GPU submissions)
 test_native_render_g0: 293 passed, 0 failed
 test-native-render-g0: OK (ASan+UBSan unit suite + dry-run probe + --live refusal gate, 0 GPU submissions)
+test_native_render_g1_plan: 138 passed, 0 failed
+test-native-render-g1-plan: OK (ASan+UBSan unit suite, 0 GPU submissions)
 ```
