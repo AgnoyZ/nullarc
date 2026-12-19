@@ -3,13 +3,20 @@
 #include <string.h>
 #include <ctype.h>
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 static inline int nvmtl_log_fault_word(const char *text, const char *word)
 {
+    if (!text || !word) return 0;
+    const size_t wlen = strlen(word);
+    if (wlen == 0) return 0;
     const char *p = text;
     while ((p = strstr(p, word))) {
         if ((p == text || !isalnum((unsigned char)p[-1])) &&
-            !isalnum((unsigned char)p[5])) return 1;
-        p += 5;
+            !isalnum((unsigned char)p[wlen])) return 1;
+        p += wlen;
     }
     return 0;
 }
@@ -23,6 +30,8 @@ static inline int nvmtl_log_failure(const char *text)
                     nvmtl_log_fault_word(text, "FAULT") || strstr(text, "-> -") ||
                     strstr(text, "missing") || strstr(text, "cannot") ||
                     strstr(text, "unsupported") || strstr(text, "refused") ||
+                    /* Structured GPU hang diagnostics & backend latch-down lines must never be dropped in release syslog. */
+                    strstr(text, "hang_diag:") || strstr(text, "disabling backend") ||
                     /* A PR28 timeout leaves publication unconfirmed, but its message has no generic error keyword. */
                     strstr(text, "surface commit wait: deadline expired") ||
                     /* a draw the plugin dropped leaves the window blank or garbled with nothing else in the log
@@ -33,4 +42,8 @@ static inline int nvmtl_log_failure(const char *text)
                      * and /tmp/nvmtl.log is gone after the reboot that rescues the machine */
                     strstr(text, "no device"));
 }
+
+#ifdef __cplusplus
+}
+#endif
 #endif

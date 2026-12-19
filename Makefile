@@ -2693,3 +2693,31 @@ offline-ci:
 health-check:
 	nice -n 15 python3 -B tools/nullarc_health_check.py
 # ---- End Unified Offline CI Gate & Read-Only Host Health Check ----
+
+# ---- Item 182 (P6-5): Darwin RADV Winsys & Context Resilience / GPU Hang Diagnostics (offline only) ----
+$(TEST_BIN_DIR)/test_winsys_resilience_hang_diag: tests/test_winsys_resilience_hang_diag.cpp \
+        tests/fake_surf_share.h \
+        src/winsys/radv_r3n_winsys.cpp src/winsys/radv_r3n_winsys.h \
+        src/uapi/r3n_user_client.cpp src/uapi/phx_surf_share_client.cpp \
+        src/common/phx_ctx_recovery.c src/common/phx_ctx_recovery.h \
+        src/nmplugin/nvmtl_ctx_resilience.h src/nmplugin/nvmtl_cmd_refusal.h \
+        src/nmplugin/nvmtl_completion.h src/nmplugin/nvmtl_upload_ring.h \
+        src/nmplugin/nvmtl_log_failure.h Makefile | $(TEST_BIN_DIR)
+	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
+	    -fno-sanitize-recover=all -Isrc/common -c src/common/phx_ctx_recovery.c \
+	    -o $(TEST_BIN_DIR)/phx_ctx_recovery_winsys_diag.o
+	$(CXX) $(CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all $(INCLUDES) \
+	    -Isrc/nmplugin -Isrc/common tests/test_winsys_resilience_hang_diag.cpp \
+	    src/winsys/radv_r3n_winsys.cpp src/uapi/r3n_user_client.cpp \
+	    src/uapi/phx_surf_share_client.cpp $(TEST_BIN_DIR)/phx_ctx_recovery_winsys_diag.o \
+	    -framework IOKit -framework CoreFoundation -o $@
+
+.PHONY: check-winsys-compile test-winsys-resilience-hang-diag
+check-winsys-compile:
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -fsyntax-only src/winsys/radv_r3n_winsys.cpp
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -Isrc/nmplugin -Isrc/common -fsyntax-only tests/test_winsys_resilience_hang_diag.cpp
+	@echo "check-winsys-compile: OK (radv_r3n_winsys + resilience test TU, -Wall -Wextra -Werror, 0 warnings)"
+
+test-winsys-resilience-hang-diag: $(TEST_BIN_DIR)/test_winsys_resilience_hang_diag
+	ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_winsys_resilience_hang_diag
+# ---- End Item 182 (P6-5) ----

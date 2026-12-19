@@ -5,6 +5,11 @@
  */
 #ifndef NVMTL_CMD_REFUSAL_H
 #define NVMTL_CMD_REFUSAL_H
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 /*
  * A refused command buffer: why it was refused.
  *
@@ -19,24 +24,62 @@ typedef enum {
     NVMTL_REFUSE_BACKEND_DOWN,   /* the backend is not running in this process */
     NVMTL_REFUSE_POOL,           /* vkCreateCommandPool failed */
     NVMTL_REFUSE_ALLOC,          /* vkAllocateCommandBuffers failed */
-    NVMTL_REFUSE_BEGIN           /* vkBeginCommandBuffer failed */
+    NVMTL_REFUSE_BEGIN,          /* vkBeginCommandBuffer failed */
+    NVMTL_REFUSE_WITNESS_MISSING,/* completion witness missing; backend disabled */
+    NVMTL_REFUSE_FENCE_TIMEOUT,  /* fence wait timed out or device lost */
+    NVMTL_REFUSE_CTX_BANNED      /* kernel banned this context after repeated hangs */
 } nvmtl_refusal;
 
 #define NVMTL_REFUSE_TEXT_BACKEND_DOWN \
     "the Vulkan backend is not running in this process: it failed to start, or a submit, a fence wait or the " \
     "completion check disabled it (look for 'disabling backend' or a start-up failure above)"
-#define NVMTL_REFUSE_TEXT_POOL  "vkCreateCommandPool failed"
-#define NVMTL_REFUSE_TEXT_ALLOC "vkAllocateCommandBuffers failed"
-#define NVMTL_REFUSE_TEXT_BEGIN "vkBeginCommandBuffer failed"
+#define NVMTL_REFUSE_TEXT_POOL            "vkCreateCommandPool failed"
+#define NVMTL_REFUSE_TEXT_ALLOC           "vkAllocateCommandBuffers failed"
+#define NVMTL_REFUSE_TEXT_BEGIN           "vkBeginCommandBuffer failed"
+#define NVMTL_REFUSE_TEXT_WITNESS_MISSING "completion witness missing; backend disabled"
+#define NVMTL_REFUSE_TEXT_FENCE_TIMEOUT   "fence wait timed out or device lost"
+#define NVMTL_REFUSE_TEXT_CTX_BANNED      "kernel banned this context after repeated GPU hangs"
 
 static inline const char *nvmtl_refusal_text(nvmtl_refusal why)
 {
     switch (why) {
-    case NVMTL_REFUSE_BACKEND_DOWN: return NVMTL_REFUSE_TEXT_BACKEND_DOWN;
-    case NVMTL_REFUSE_POOL:         return NVMTL_REFUSE_TEXT_POOL;
-    case NVMTL_REFUSE_ALLOC:        return NVMTL_REFUSE_TEXT_ALLOC;
-    case NVMTL_REFUSE_BEGIN:        return NVMTL_REFUSE_TEXT_BEGIN;
-    default:                        return "no refusal";
+    case NVMTL_REFUSE_BACKEND_DOWN:    return NVMTL_REFUSE_TEXT_BACKEND_DOWN;
+    case NVMTL_REFUSE_POOL:            return NVMTL_REFUSE_TEXT_POOL;
+    case NVMTL_REFUSE_ALLOC:           return NVMTL_REFUSE_TEXT_ALLOC;
+    case NVMTL_REFUSE_BEGIN:           return NVMTL_REFUSE_TEXT_BEGIN;
+    case NVMTL_REFUSE_WITNESS_MISSING: return NVMTL_REFUSE_TEXT_WITNESS_MISSING;
+    case NVMTL_REFUSE_FENCE_TIMEOUT:   return NVMTL_REFUSE_TEXT_FENCE_TIMEOUT;
+    case NVMTL_REFUSE_CTX_BANNED:      return NVMTL_REFUSE_TEXT_CTX_BANNED;
+    default:                           return "no refusal";
     }
 }
+
+static inline const char *nvmtl_refusal_code_name(nvmtl_refusal why)
+{
+    switch (why) {
+    case NVMTL_REFUSE_NONE:            return "NONE";
+    case NVMTL_REFUSE_BACKEND_DOWN:    return "BACKEND_DOWN";
+    case NVMTL_REFUSE_POOL:            return "POOL";
+    case NVMTL_REFUSE_ALLOC:           return "ALLOC";
+    case NVMTL_REFUSE_BEGIN:           return "BEGIN";
+    case NVMTL_REFUSE_WITNESS_MISSING: return "WITNESS_MISSING";
+    case NVMTL_REFUSE_FENCE_TIMEOUT:   return "FENCE_TIMEOUT";
+    case NVMTL_REFUSE_CTX_BANNED:      return "CTX_BANNED";
+    default:                           return "UNKNOWN";
+    }
+}
+
+/* True if this refusal reflects a sticky backend/context latch rather than a one-shot allocation failure. */
+static inline int nvmtl_refusal_is_sticky(nvmtl_refusal why)
+{
+    return why == NVMTL_REFUSE_BACKEND_DOWN ||
+           why == NVMTL_REFUSE_WITNESS_MISSING ||
+           why == NVMTL_REFUSE_FENCE_TIMEOUT ||
+           why == NVMTL_REFUSE_CTX_BANNED;
+}
+
+#ifdef __cplusplus
+}
+#endif
+
 #endif

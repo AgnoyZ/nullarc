@@ -9,8 +9,16 @@
 #pragma once
 #include "../uapi/r3n_user_client.h"
 #include "../uapi/phx_surf_share_client.h"
+#include <stddef.h>
+#include <stdint.h>
+#include <unordered_map>
 
 namespace rdna3 {
+
+constexpr uint64_t kRadvPageSize       = 4096ull;
+constexpr uint64_t kRadvMaxBoSizeBytes = (1ull << 36); // 64 GiB sanity cap (well below 64-bit wrap)
+constexpr uint32_t kRadvIpTypeMax      = 2u;           // 0 = GFX, 1 = Compute, 2 = SDMA
+constexpr uint32_t kRadvValidDomains   = R3N_GEM_DOMAIN_CPU | R3N_GEM_DOMAIN_GTT | R3N_GEM_DOMAIN_VRAM;
 
 struct RadvGpuInfo {
     uint32_t pci_id;
@@ -29,6 +37,23 @@ struct RadvBo {
     uint64_t size;
     uint64_t va;
     void    *cpu_ptr;
+};
+
+struct RadvWinsysStats {
+    uint64_t bo_allocs_ok          = 0;
+    uint64_t bo_allocs_failed      = 0;
+    uint64_t bo_frees              = 0;
+    uint64_t bo_active             = 0;
+    uint64_t va_maps               = 0;
+    uint64_t va_unmaps             = 0;
+    uint64_t va_overlap_rejects    = 0;
+    uint64_t cs_submits_ok         = 0;
+    uint64_t cs_submits_failed     = 0;
+    uint64_t fence_waits_ok        = 0;
+    uint64_t fence_wait_timeouts   = 0;
+    uint64_t fence_wait_errors     = 0;
+    uint64_t last_submitted_seqno  = 0;
+    uint64_t last_retired_seqno    = 0;
 };
 
 // One plane of one IOSurface as this client sees it through selector 23. `bo` is an N48N Shared Bo: it is mapped
@@ -51,13 +76,22 @@ public:
     explicit RadvR3nWinsys(R3nUserClient *client, bool n48nTransport = false);
     ~RadvR3nWinsys();
 
+    RadvR3nWinsys(const RadvR3nWinsys &) = delete;
+    RadvR3nWinsys &operator=(const RadvR3nWinsys &) = delete;
+
     bool init();
+    bool is_initialized() const { return initialized_; }
     const RadvGpuInfo &get_gpu_info() const { return gpu_info_; }
+    const RadvWinsysStats &get_stats() const { return stats_; }
 
     RadvBo *alloc_bo(uint64_t size, uint32_t domain, uint64_t gpu_va);
+    bool add_bo_ref(RadvBo *bo);
+    uint32_t bo_refcount(const RadvBo *bo) const;
     void free_bo(RadvBo *bo);
 
     uint64_t submit_ib(uint32_t ctx_id, uint64_t ib_gpu_va, uint32_t size_dwords, uint32_t ip_type);
+    uint64_t submit_cs(uint32_t ctx_id, const r3n_cs_ib *ibs, uint32_t num_ibs,
+                       const RadvBo *const *bo_list = nullptr, uint32_t num_bos = 0);
     bool wait_fence(uint64_t fence_seqno, uint64_t timeout_ns);
 
     // ---- selector 23 (opt-in) -----------------------------------------------------------------------------------
@@ -88,11 +122,25 @@ public:
     int32_t share_status() const { return share_.kernelStatus(); }
 
 private:
+    struct TrackedBo {
+        RadvBo  *bo;
+        uint32_t handle;
+        uint32_t refcount;
+        uint64_t va;
+        uint64_t size;
+        bool     mapped;
+    };
+
+    bool has_va_overlap(uint64_t va, uint64_t size) const;
+    void release_all_tracked_bos();
+
     R3nUserClient *client_ { nullptr };
     RadvGpuInfo    gpu_info_ = {};
+    RadvWinsysStats stats_ = {};
     bool           initialized_ { false };
     bool           n48n_transport_ { false };
     phx::share::Client share_;
+    std::unordered_map<const RadvBo *, TrackedBo> tracked_bos_;
 };
 
 } // namespace rdna3
