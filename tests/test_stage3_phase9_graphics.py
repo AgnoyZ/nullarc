@@ -177,6 +177,7 @@ class GraphicsCompilerContractTests(unittest.TestCase):
             "AC_HW_PIXEL_SHADER",
             "ac_nir_lower_ngg_nogs",
             "ac_nir_lower_ps_early",
+            "COMPARE_FUNC_ALWAYS",
             "ac_nir_lower_ps_late",
             "ac_nir_lower_fs_input_loads",
             "nir_intrinsic_load_ring_attr_amd",
@@ -320,27 +321,40 @@ class MesaGraphicsIntegrationTests(unittest.TestCase):
             self.assertTrue(p.startswith("/usr/lib/"), p)
 
     def test_vertex_fixture_compiles_wave32_with_ngg_vs_metadata(self):
+        env = dict(os.environ, AIR_NIR_DUMP_ASM="1")
         h = subprocess.run([str(PHASE1_BIN),
                             "--fixture=tests/fixtures/stage3_air/gfx_vs_quad_pos_uv.ll",
                             "--stage=vertex", "--allow-graphics"],
-                           capture_output=True, text=True, cwd=str(ROOT))
+                           capture_output=True, text=True, cwd=str(ROOT), env=env)
         self.assertEqual(h.returncode, 0, h.stdout + h.stderr)
         self.assertEqual(h.stderr, "", h.stderr)
+        asm = h.stdout.replace("\x00", "")
         for needle in (
             "PASS", "wave_size=32", "vs_out_cfg=00000000", "pos_fmt=00000004",
             "pa_cl_vs_out=00000000", "params=1", "attr_ring=1",
         ):
-            self.assertIn(needle, h.stdout, h.stdout)
+            self.assertIn(needle, asm, asm)
+        # Fix #1 hardware SGPR regression gate: s[0:1] ring_offsets prefix places
+        # merged_wave_info=s3, gs_attr_offset=s5, UBO BDA=s[8:9], attr_ring V#=s[10:13] (moved to s[12:15]).
+        self.assertIn("s_lshl_b32 %91:s[3], 8", asm)
+        self.assertIn("s_and_b32 %93:s[5], 0x7fff", asm)
+        self.assertRegex(asm, r"global_load_dwordx4 .*, %\d+:s\[8-9\]")
+        self.assertIn("s_mov_b64 %0:s[12-13]", asm)
+        self.assertNotIn("s_lshl_b32 %91:s[1], 8", asm)
+        self.assertNotRegex(asm, r"global_load_dwordx4 .*, %\d+:s\[6-7\]")
+        self.assertNotIn("buffer_store_dwordx4 %101:s[8-11]", asm)
 
     def test_fragment_fixtures_compile_wave32_with_ps_metadata(self):
         cases = [
             ("gfx_ps_solid_color.ll", False, ("ps_in_ena=00000002", "ps_in_ctrl=00008000", "col_fmt=00000004",
-                                              "cb_mask=0000000F", "interp=0", "discard=0", "tex=0")),
+                                              "cb_mask=0000000F", "baryc=00020000", "interp=0", "discard=0", "tex=0")),
             ("gfx_ps_textured_quad.ll", True, ("ps_in_ena=00000002", "ps_in_ctrl=00008001", "col_fmt=00000004",
-                                               "cb_mask=0000000F", "interp=1", "discard=0", "tex=1")),
+                                               "cb_mask=0000000F", "baryc=00020000", "interp=1", "discard=0", "tex=1")),
             ("gfx_ps_rounded_rect_mask.ll", False, ("ps_in_ena=00000F00", "ps_in_ctrl=00008000", "col_fmt=00000004",
-                                                    "cb_mask=0000000F", "db_ctrl=00000050", "discard=1", "tex=0")),
+                                                    "cb_mask=0000000F", "baryc=00000000", "db_ctrl=00000050",
+                                                    "discard=1", "tex=0")),
         ]
+        env = dict(os.environ, AIR_NIR_DUMP_ASM="1")
         for fixture, need_tex, expected in cases:
             with self.subTest(fixture=fixture):
                 cmd = [str(PHASE1_BIN),
@@ -348,13 +362,23 @@ class MesaGraphicsIntegrationTests(unittest.TestCase):
                        "--stage=fragment", "--allow-graphics"]
                 if need_tex:
                     cmd.append("--allow-textures")
-                h = subprocess.run(cmd, capture_output=True, text=True, cwd=str(ROOT))
+                h = subprocess.run(cmd, capture_output=True, text=True, cwd=str(ROOT), env=env)
                 self.assertEqual(h.returncode, 0, fixture + ": " + h.stdout + h.stderr)
                 self.assertEqual(h.stderr, "", fixture + ": " + h.stderr)
-                self.assertIn("PASS", h.stdout, fixture)
-                self.assertIn("wave_size=32", h.stdout, fixture)
+                asm = h.stdout.replace("\x00", "")
+                self.assertIn("PASS", asm, fixture)
+                self.assertIn("wave_size=32", asm, fixture)
                 for needle in expected:
-                    self.assertIn(needle, h.stdout, fixture + ": " + h.stdout)
+                    self.assertIn(needle, asm, fixture + ": " + asm)
+                # Fix #2 regression gate: no unconditional exec_lo=0 discard or null export for non-discard PS.
+                self.assertNotIn("s_andn2_b32 exec_lo, exec_lo, exec_lo", asm, fixture)
+                self.assertNotRegex(asm, r"s_andn2_b32 .*%0:exec_lo, %0:exec_lo", fixture)
+                if fixture in ("gfx_ps_solid_color.ll", "gfx_ps_textured_quad.ll"):
+                    self.assertNotIn("s_andn2_b32", asm, fixture)
+                    self.assertNotIn("exp  v1: undef,  v1: undef,  v1: undef,  v1: undef", asm, fixture)
+                else:
+                    # Rounded-rect mask must discard ONLY conditionally via v_cmpx_ge_f32, never unconditionally.
+                    self.assertIn("v_cmpx_ge_f32", asm, fixture)
 
     def test_fail_closed_compute_vs_graphics_separation(self):
         # 1. Graphics fixtures rejected in compute-only mode

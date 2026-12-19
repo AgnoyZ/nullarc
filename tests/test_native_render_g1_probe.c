@@ -114,25 +114,36 @@ static void test_phase9_isa_and_metadata(void)
     const nvmtl_g1_probe_isa_blob tps = nvmtl_g1_probe_get_phase9_textured_ps_isa();
     const nvmtl_g1_probe_isa_blob rps = nvmtl_g1_probe_get_phase9_rounded_rect_ps_isa();
 
-    CHECK(vs.ndw == 148u && vs.exec_bytes == 592u && vs.wave_size == 32u && vs.user_sgprs == 6u,
+    CHECK(vs.ndw == 150u && vs.exec_bytes == 600u && vs.wave_size == 32u && vs.user_sgprs == 6u,
           "Phase 9 quad VS ISA size and Wave32 contract pinned");
     CHECK(vs.dwords[vs.ndw - 1u] == NVMTL_G1_PROBE_ENDPGM_OPCODE,
           "Phase 9 quad VS ISA terminates with GFX11 s_endpgm (0xBFB00000)");
+    /* Fix #1 regression pin: s[0:1] ring_offsets prefix shifts NGG-VS user data to s8..
+     * First two instructions move attr_ring V# s[10:13] -> s[12:15] to free s[10:11] for scratch. */
+    CHECK(vs.dwords[0] == 0xBE8E010Cu && vs.dwords[1] == 0xBE8C010Au,
+          "Phase 9 quad VS shifts attr_ring V# from s[10:13] (NOT s[8:11])");
 
-    CHECK(sps.ndw == 14u && sps.exec_bytes == 56u && sps.wave_size == 32u && sps.user_sgprs == 2u,
+    CHECK(sps.ndw == 9u && sps.exec_bytes == 36u && sps.wave_size == 32u && sps.user_sgprs == 2u,
           "Phase 9 solid PS ISA size and Wave32 contract pinned");
     CHECK(sps.dwords[sps.ndw - 1u] == NVMTL_G1_PROBE_ENDPGM_OPCODE,
           "Phase 9 solid PS ISA terminates with s_endpgm");
 
-    CHECK(tps.ndw == 67u && tps.exec_bytes == 268u && tps.wave_size == 32u && tps.user_sgprs == 4u,
+    CHECK(tps.ndw == 63u && tps.exec_bytes == 252u && tps.wave_size == 32u && tps.user_sgprs == 4u,
           "Phase 9 textured PS ISA size and Wave32 contract pinned");
     CHECK(tps.dwords[tps.ndw - 1u] == NVMTL_G1_PROBE_ENDPGM_OPCODE,
           "Phase 9 textured PS ISA terminates with s_endpgm");
 
-    CHECK(rps.ndw == 62u && rps.exec_bytes == 248u && rps.wave_size == 32u && rps.user_sgprs == 2u,
+    CHECK(rps.ndw == 60u && rps.exec_bytes == 240u && rps.wave_size == 32u && rps.user_sgprs == 2u,
           "Phase 9 rounded-rect SDF PS ISA size and Wave32 contract pinned");
     CHECK(rps.dwords[rps.ndw - 1u] == NVMTL_G1_PROBE_ENDPGM_OPCODE,
           "Phase 9 rounded-rect SDF PS ISA terminates with s_endpgm");
+    /* Fix #2 regression pin: solid & textured PS must never contain s_andn2_b32 exec_lo, exec_lo, exec_lo
+     * (0x917E7E7Eu) unconditional discard. */
+    for (uint32_t i = 0u; i < sps.ndw; i++)
+        CHECK(sps.dwords[i] != 0x917E7E7Eu, "solid PS has no unconditional exec_lo=0 discard");
+    for (uint32_t i = 0u; i < tps.ndw; i++)
+        CHECK(tps.dwords[i] != 0x917E7E7Eu && tps.dwords[i] != 0x917E7E05u,
+              "textured PS has no unconditional s_andn2_b32 discard");
 }
 
 /* ---- Test 2: All 4 Scenes PM4 Emission, VA[47:16] Attr Ring & Fail-Closed Rejection ------------------------------ */
