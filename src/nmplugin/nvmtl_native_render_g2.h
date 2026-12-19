@@ -1,0 +1,738 @@
+/*
+ * NullMoth NVIDIA driver for macOS
+ * Copyright (c) 2026 NullMoth Systems.
+ * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+ *
+ * nvmtl_native_render_g2.h - Native Render G2 (Item 159): Pure-C11 GFX11 (gfx1103 Phoenix)
+ * 3D Graphics Pipeline Prototype (Depth/Stencil DB + VBO V# / IBO + MRT CB_COLOR0..3).
+ *
+ * Scope:
+ *   - Pure C11, ZERO Objective-C, ZERO Vulkan, ZERO Mesa runtime, ZERO IOKit dependencies.
+ *   - Extends NullArc's native GFX11 IP_GFX PM4 stack beyond 2D compositing (G0/G0.5/G1)
+ *     into 3D graphics rendering:
+ *       1. Depth / Stencil (DB):
+ *          - DB_Z_INFO (R_028040), DB_STENCIL_INFO (R_028044), DB_Z_READ/WRITE_BASE
+ *            (R_028048/R_028050 + HI R_028068/R_028070), DB_STENCIL_READ/WRITE_BASE
+ *            (R_02804C/R_028054 + HI R_02806C/R_028074), DB_DEPTH_SIZE_XY (R_02801C),
+ *            DB_DEPTH_VIEW (R_028008), DB_DEPTH_CONTROL (R_028800), DB_STENCIL_CONTROL
+ *            (R_02842C), DB_STENCILREFMASK[_BF] (R_028430/R_028434), DB_RENDER_CONTROL
+ *            (R_028000), DB_RENDER_OVERRIDE[_2] (R_02800C/R_028010), DB_SHADER_CONTROL
+ *            (R_02880C), DB_DEPTH_CLEAR (R_02802C), DB_STENCIL_CLEAR (R_028028),
+ *            DB_HTILE_SURFACE (R_028ABC).
+ *       2. Vertex Buffer (V#) & Index Buffer (IBO):
+ *          - GFX11 128-bit SQ_BUF_RSRC_WORD0..3 vertex buffer descriptors (structured /
+ *            raw formats, OOB_SELECT, SWIZZLE_ENABLE_GFX11) + VBO descriptor table staging.
+ *          - PA_CL_VTE_CNTL (R_028818), PA_CL_CLIP_CNTL (R_028810), PA_SU_SC_MODE_CNTL
+ *            (R_028814: cull front/back, CW/CCW face winding, triangle fill mode),
+ *            3D viewport transform (X/Y/Z scale & offset + ZMIN/ZMAX) and scissor.
+ *          - Indexed 3D draws via GFX11 R_03090C_VGT_INDEX_TYPE (SET_UCONFIG_REG_INDEX
+ *            idx=2, VGT_INDEX_16 / VGT_INDEX_32) + PKT3_DRAW_INDEX_2 (0x27, DI_SRC_SEL_DMA)
+ *            with base_vertex (GE_INDX_OFFSET R_030928 + VS user SGPR) & instance_count,
+ *            alongside non-indexed PKT3_DRAW_INDEX_AUTO (0x2D).
+ *       3. Multiple Render Targets (MRT, CB_COLOR0..3):
+ *          - Up to 4 simultaneous color targets (CB_COLORi_* at stride 0x3C for
+ *            BASE/VIEW/INFO/ATTRIB/FDCC/DCC_BASE and stride 0x04 for
+ *            BASE_EXT/DCC_BASE_EXT/ATTRIB2/ATTRIB3), CB_TARGET_MASK (R_028238),
+ *            CB_SHADER_MASK (R_02823C), SPI_SHADER_COL_FORMAT (R_028714),
+ *            SX_PS_DOWNCONVERT (R_028754), SX_BLEND_OPT_EPSILON (R_028758),
+ *            per-RT CB_BLEND0..3_CONTROL (R_028780 + 4*i) and SX_MRT0..3_BLEND_OPT
+ *            (R_028760 + 4*i).
+ *       4. GFX11 Cold-State Safety Preamble (PR #113 + Scratch/Attr-Ring):
+ *          - Explicit 1x1 VRS reset (PA_SC_VRS_OVERRIDE_CNTL=0, GE_VRS_RATE=0),
+ *            1x MSAA centroid priority & pixel-center sample-loc reset,
+ *            48-bit SPI_ATTRIBUTE_RING_BASE (VA[47:16], supporting 0xFFFF800000000000 ->
+ *            0x80000000), SPI_TMPRING_SIZE (R_0286E8) + SPI_GFX_SCRATCH_BASE_LO/HI
+ *            (R_0286EC/R_0286F0).
+ *          - Post-pass DB + CB coherency flush: VGT_FLUSH + CACHE_FLUSH_AND_INV_TS (when
+ *            DB active, per Mesa ac_barrier.c:130-133) or FLUSH_AND_INV_CB_META +
+ *            FLUSH_AND_INV_CB_DATA_TS (color-only) via PWS RELEASE_MEM (with optional
+ *            64-bit EOP fence write) + PWS ACQUIRE_MEM (CP_ME).
+ *       5. Fail-Closed Eligibility Gate, Strict CP Packet Validator, & Software 3D
+ *          Depth-Tested MRT Golden Rasterizer for offline bit-exact verification.
+ *
+ * Every GFX11 register address, bitfield shift, enum value, and CP packet layout is
+ * cross-checked directly against Mesa's amdgfxregs.h, amd_cp_packets_gfx11.h, sid.h,
+ * ac_descriptors.c, ac_cmdbuf.c, ac_cmdbuf_cp.c, ac_barrier.c, and radv_cmd_buffer.c.
+ */
+#ifndef NVMTL_NATIVE_RENDER_G2_H
+#define NVMTL_NATIVE_RENDER_G2_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "nvmtl_pm4_gfx11_render.h"
+#include "nvmtl_pm4_gfx11_tex.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* ---- Verified GFX11 (gfx1103) G2 Register Addresses & Bitfields -------------------------------------------------- */
+
+/* Limits */
+#define NVMTL_G2_MAX_COLOR_TARGETS              4u   /* MRT CB_COLOR0..3 */
+#define NVMTL_G2_MAX_VBOS                       8u   /* Per-draw V# vertex buffer bindings */
+#define NVMTL_G2_MAX_DRAWS                      64u  /* Per-pass draw list limit */
+#define NVMTL_G2_MAX_PS_INPUT_CNTL              16u  /* SPI_PS_INPUT_CNTL_0..15 */
+#define NVMTL_G2_FENCE_ALIGN                    8u
+
+/* Additional PM4 opcodes (sid.h:63-65, amd_cp_packets_gfx11.h:623,1644) */
+#define NVMTL_G2_PKT3_DRAW_INDEX_2              0x27u /* 5 payload dwords: max_size, addr_lo, addr_hi, count, init */
+#define NVMTL_G2_PKT3_INDEX_TYPE_LEGACY         0x2Au /* GFX6-8 legacy opcode; GFX11 uses SET_UCONFIG_REG_INDEX idx=2 */
+
+/* VGT_DRAW_INITIATOR (R_0287F0, amdgfxregs.h:12840-12855) */
+#define NVMTL_G2_V_0287F0_DI_SRC_SEL_DMA        0u    /* Indexed draw via VGT DMA */
+#define NVMTL_G2_V_0287F0_DI_SRC_SEL_AUTO_INDEX 2u    /* Non-indexed draw */
+#define NVMTL_G2_S_0287F0_NOT_EOP(x)            (((uint32_t)(x) & 0x1u) << 5)
+
+/* VGT_INDEX_TYPE (R_03090C, amdgfxregs.h:17685-17697; emitted via SET_UCONFIG_REG_INDEX idx=2 on GFX9+) */
+#define NVMTL_G2_R_03090C_VGT_INDEX_TYPE        0x0003090Cu
+#define NVMTL_G2_V_7A1_INDEX_TYPE               2u    /* amd_cp_packets_gfx11.h:1653 */
+#define NVMTL_G2_V_03090C_VGT_INDEX_16          0u    /* amdgfxregs.h:17689 */
+#define NVMTL_G2_V_03090C_VGT_INDEX_32          1u    /* amdgfxregs.h:17690 */
+#define NVMTL_G2_V_03090C_VGT_INDEX_8           2u    /* amdgfxregs.h:17691 */
+
+/* Additional VGT_PRIMITIVE_TYPE topologies (amdgfxregs.h:4112-4129) */
+#define NVMTL_G2_V_008958_DI_PT_POINTLIST       1u
+#define NVMTL_G2_V_008958_DI_PT_LINELIST        2u
+#define NVMTL_G2_V_008958_DI_PT_LINESTRIP       3u
+#define NVMTL_G2_V_008958_DI_PT_TRILIST         4u
+#define NVMTL_G2_V_008958_DI_PT_TRISTRIP        6u
+
+/* GFX11 Attribute Ring UCONFIG registers (amdgfxregs.h:18633-18696, ac_cmdbuf_cp.c:295-310) */
+#define NVMTL_G2_R_031110_SPI_GS_THROTTLE_CNTL1   0x00031110u
+#define NVMTL_G2_R_031114_SPI_GS_THROTTLE_CNTL2   0x00031114u
+#define NVMTL_G2_R_031118_SPI_ATTRIBUTE_RING_BASE 0x00031118u
+#define NVMTL_G2_R_03111C_SPI_ATTRIBUTE_RING_SIZE 0x0003111Cu
+#define NVMTL_G2_SPI_GS_THROTTLE_CNTL1_VAL        0x12355123u
+#define NVMTL_G2_SPI_GS_THROTTLE_CNTL2_VAL        0x0001544Du
+#define NVMTL_G2_ATTR_RING_BASE_ENCODE(va)        ((uint32_t)((uint64_t)(va) >> 16))
+#define NVMTL_G2_ATTR_RING_ALIGN                  0x00010000u /* 64 KiB */
+#define NVMTL_G2_ATTR_RING_MIN_BYTES              0x00010000u /* 64 KiB */
+#define NVMTL_G2_ATTR_RING_DEFAULT_BYTES          0x000C0000u /* 768 KiB (Phoenix 1 SE) */
+#define NVMTL_G2_ATTR_RING_MAX_BYTES              0x01000000u /* 16 MiB */
+#define NVMTL_G2_S_03111C_MEM_SIZE(x)             (((uint32_t)(x) & 0xFFu) << 0)
+#define NVMTL_G2_S_03111C_BIG_PAGE(x)             (((uint32_t)(x) & 0x1u)  << 16)
+#define NVMTL_G2_S_03111C_L1_POLICY(x)            (((uint32_t)(x) & 0x3u)  << 17)
+
+/* GFX11 Graphics Scratch Context Registers (amdgfxregs.h:12455-12466, ac_cmdbuf_cp.c:388-391) */
+#define NVMTL_G2_R_0286E8_SPI_TMPRING_SIZE        0x000286E8u
+#define NVMTL_G2_R_0286EC_SPI_GFX_SCRATCH_BASE_LO 0x000286ECu
+#define NVMTL_G2_R_0286F0_SPI_GFX_SCRATCH_BASE_HI 0x000286F0u
+#define NVMTL_G2_S_0286E8_WAVES(x)                (((uint32_t)(x) & 0xFFFu)   << 0)
+#define NVMTL_G2_S_0286E8_WAVESIZE(x)             (((uint32_t)(x) & 0x3FFFFu) << 12)
+#define NVMTL_G2_S_0286F0_DATA(x)                 (((uint32_t)(x) & 0xFFu)    << 0)
+
+/* SPI_PS_INPUT_CNTL_0..15 (amdgfxregs.h:11839) */
+#define NVMTL_G2_R_028644_SPI_PS_INPUT_CNTL_0     0x00028644u
+
+/* Depth / Stencil (DB) Context Registers (GFX11 layout, amdgfxregs.h:9408-11550, 12877-13075, radv_cmd_buffer.c:5205-5222) */
+#define NVMTL_G2_R_028008_DB_DEPTH_VIEW           0x00028008u /* amdgfxregs.h:9514 */
+#define NVMTL_G2_R_028014_DB_HTILE_DATA_BASE      0x00028014u /* amdgfxregs.h:9716 */
+#define NVMTL_G2_R_02801C_DB_DEPTH_SIZE_XY        0x0002801Cu /* amdgfxregs.h:9772 (GFX10-11.5) */
+#define NVMTL_G2_R_028028_DB_STENCIL_CLEAR        0x00028028u /* amdgfxregs.h:9810 */
+#define NVMTL_G2_R_02802C_DB_DEPTH_CLEAR          0x0002802Cu /* amdgfxregs.h:9815 */
+#define NVMTL_G2_R_028048_DB_Z_READ_BASE          0x00028048u /* amdgfxregs.h:10192 */
+#define NVMTL_G2_R_02804C_DB_STENCIL_READ_BASE    0x0002804Cu /* amdgfxregs.h:10193 */
+#define NVMTL_G2_R_028050_DB_Z_WRITE_BASE         0x00028050u /* amdgfxregs.h:10199 */
+#define NVMTL_G2_R_028054_DB_STENCIL_WRITE_BASE   0x00028054u /* amdgfxregs.h:10201 */
+#define NVMTL_G2_R_028068_DB_Z_READ_BASE_HI       0x00028068u /* amdgfxregs.h:10348 */
+#define NVMTL_G2_R_02806C_DB_STENCIL_READ_BASE_HI 0x0002806Cu /* amdgfxregs.h:10419 */
+#define NVMTL_G2_R_028070_DB_Z_WRITE_BASE_HI      0x00028070u /* amdgfxregs.h:10462 */
+#define NVMTL_G2_R_028074_DB_STENCIL_WRITE_BASE_HI 0x00028074u /* amdgfxregs.h:10501 */
+#define NVMTL_G2_R_028078_DB_HTILE_DATA_BASE_HI   0x00028078u /* amdgfxregs.h:10539 */
+#define NVMTL_G2_R_028430_DB_STENCILREFMASK       0x00028430u /* amdgfxregs.h:11523 */
+#define NVMTL_G2_R_028434_DB_STENCILREFMASK_BF    0x00028434u /* amdgfxregs.h:11537 */
+#define NVMTL_G2_R_028ABC_DB_HTILE_SURFACE        0x00028ABCu /* amdgfxregs.h:14494 */
+
+/* DB_DEPTH_VIEW (R_028008, amdgfxregs.h:9514-9535) */
+#define NVMTL_G2_S_028008_SLICE_START(x)          (((uint32_t)(x) & 0x7FFu) << 0)
+#define NVMTL_G2_S_028008_SLICE_START_HI(x)       (((uint32_t)(x) & 0x3u)   << 11)
+#define NVMTL_G2_S_028008_SLICE_MAX(x)            (((uint32_t)(x) & 0x7FFu) << 13)
+#define NVMTL_G2_S_028008_Z_READ_ONLY(x)          (((uint32_t)(x) & 0x1u)   << 24)
+#define NVMTL_G2_S_028008_STENCIL_READ_ONLY(x)    (((uint32_t)(x) & 0x1u)   << 25)
+#define NVMTL_G2_S_028008_MIPID_GFX9(x)           (((uint32_t)(x) & 0xFu)   << 26)
+#define NVMTL_G2_S_028008_SLICE_MAX_HI(x)         (((uint32_t)(x) & 0x3u)   << 30)
+
+/* DB_DEPTH_SIZE_XY (R_02801C, amdgfxregs.h:9765-9772) */
+#define NVMTL_G2_S_02801C_X_MAX(x)                (((uint32_t)(x) & 0x3FFFu) << 0)
+#define NVMTL_G2_S_02801C_Y_MAX(x)                (((uint32_t)(x) & 0x3FFFu) << 16)
+
+/* DB_Z_INFO (R_028040, amdgfxregs.h:10053-10120, ac_descriptors.c:1035-1039) */
+#define NVMTL_G2_S_028040_FORMAT(x)               (((uint32_t)(x) & 0x3u)  << 0)
+#define NVMTL_G2_V_028040_Z_INVALID               0u
+#define NVMTL_G2_V_028040_Z_16                    1u
+#define NVMTL_G2_V_028040_Z_24                    2u
+#define NVMTL_G2_V_028040_Z_32_FLOAT              3u
+#define NVMTL_G2_S_028040_NUM_SAMPLES(x)          (((uint32_t)(x) & 0x3u)  << 2)
+#define NVMTL_G2_S_028040_SW_MODE(x)              (((uint32_t)(x) & 0x1Fu) << 4)
+#define NVMTL_G2_S_028040_MAXMIP(x)               (((uint32_t)(x) & 0xFu)  << 16)
+#define NVMTL_G2_S_028040_ITERATE_256(x)          (((uint32_t)(x) & 0x1u)  << 20) /* Required =1 on GFX11 */
+#define NVMTL_G2_S_028040_DECOMPRESS_ON_N_ZPLANES(x) (((uint32_t)(x) & 0xFu) << 23)
+#define NVMTL_G2_S_028040_ALLOW_EXPCLEAR(x)       (((uint32_t)(x) & 0x1u)  << 27)
+#define NVMTL_G2_S_028040_TILE_SURFACE_ENABLE(x)  (((uint32_t)(x) & 0x1u)  << 29)
+
+/* DB_STENCIL_INFO (R_028044, amdgfxregs.h:10121-10190, ac_descriptors.c:1040-1042) */
+#define NVMTL_G2_S_028044_FORMAT(x)               (((uint32_t)(x) & 0x1u)  << 0)
+#define NVMTL_G2_V_028044_STENCIL_INVALID         0u
+#define NVMTL_G2_V_028044_STENCIL_8               1u
+#define NVMTL_G2_S_028044_SW_MODE(x)              (((uint32_t)(x) & 0x1Fu) << 4)
+#define NVMTL_G2_S_028044_ITERATE_256(x)          (((uint32_t)(x) & 0x1u)  << 20) /* Required =1 on GFX11 */
+#define NVMTL_G2_S_028044_ALLOW_EXPCLEAR(x)       (((uint32_t)(x) & 0x1u)  << 27)
+#define NVMTL_G2_S_028044_TILE_STENCIL_DISABLE(x) (((uint32_t)(x) & 0x1u)  << 29)
+
+/* DB_Z_READ/WRITE_BASE_HI & DB_STENCIL_READ/WRITE_BASE_HI (8-bit VA[47:40] = base_256b >> 32) */
+#define NVMTL_G2_S_028068_BASE_HI(x)              (((uint32_t)(x) & 0xFFu) << 0)
+
+/* DB_RENDER_CONTROL (R_028000, amdgfxregs.h:9408-9472) */
+#define NVMTL_G2_S_028000_DEPTH_CLEAR_ENABLE(x)   (((uint32_t)(x) & 0x1u) << 0)
+#define NVMTL_G2_S_028000_STENCIL_CLEAR_ENABLE(x) (((uint32_t)(x) & 0x1u) << 1)
+#define NVMTL_G2_S_028000_STENCIL_COMPRESS_DISABLE(x) (((uint32_t)(x) & 0x1u) << 5)
+#define NVMTL_G2_S_028000_DEPTH_COMPRESS_DISABLE(x)   (((uint32_t)(x) & 0x1u) << 6)
+
+/* DB_RENDER_OVERRIDE (R_02800C, amdgfxregs.h:9540-9620) */
+#define NVMTL_G2_S_02800C_FORCE_HIZ_ENABLE(x)     (((uint32_t)(x) & 0x3u) << 0)
+#define NVMTL_G2_S_02800C_FORCE_HIS_ENABLE0(x)    (((uint32_t)(x) & 0x3u) << 2)
+#define NVMTL_G2_S_02800C_FORCE_HIS_ENABLE1(x)    (((uint32_t)(x) & 0x3u) << 4)
+#define NVMTL_G2_V_02800C_FORCE_OFF               0u
+#define NVMTL_G2_V_02800C_FORCE_DISABLE           2u
+#define NVMTL_G2_S_02800C_DISABLE_VIEWPORT_CLAMP(x) (((uint32_t)(x) & 0x1u) << 16)
+
+/* DB_DEPTH_CONTROL (R_028800, amdgfxregs.h:12877-12915) */
+#define NVMTL_G2_S_028800_STENCIL_ENABLE(x)       (((uint32_t)(x) & 0x1u) << 0)
+#define NVMTL_G2_S_028800_Z_ENABLE(x)             (((uint32_t)(x) & 0x1u) << 1)
+#define NVMTL_G2_S_028800_Z_WRITE_ENABLE(x)       (((uint32_t)(x) & 0x1u) << 2)
+#define NVMTL_G2_S_028800_DEPTH_BOUNDS_ENABLE(x)  (((uint32_t)(x) & 0x1u) << 3)
+#define NVMTL_G2_S_028800_ZFUNC(x)                (((uint32_t)(x) & 0x7u) << 4)
+#define NVMTL_G2_S_028800_BACKFACE_ENABLE(x)      (((uint32_t)(x) & 0x1u) << 7)
+#define NVMTL_G2_S_028800_STENCILFUNC(x)          (((uint32_t)(x) & 0x7u) << 8)
+#define NVMTL_G2_S_028800_STENCILFUNC_BF(x)       (((uint32_t)(x) & 0x7u) << 20)
+
+/* DB_STENCIL_CONTROL (R_02842C, amdgfxregs.h:11487-11521) */
+#define NVMTL_G2_S_02842C_STENCILFAIL(x)          (((uint32_t)(x) & 0xFu) << 0)
+#define NVMTL_G2_S_02842C_STENCILZPASS(x)         (((uint32_t)(x) & 0xFu) << 4)
+#define NVMTL_G2_S_02842C_STENCILZFAIL(x)         (((uint32_t)(x) & 0xFu) << 8)
+#define NVMTL_G2_S_02842C_STENCILFAIL_BF(x)       (((uint32_t)(x) & 0xFu) << 12)
+#define NVMTL_G2_S_02842C_STENCILZPASS_BF(x)      (((uint32_t)(x) & 0xFu) << 16)
+#define NVMTL_G2_S_02842C_STENCILZFAIL_BF(x)      (((uint32_t)(x) & 0xFu) << 20)
+
+/* DB_STENCILREFMASK[_BF] (R_028430/R_028434, amdgfxregs.h:11523-11550) */
+#define NVMTL_G2_S_028430_STENCILTESTVAL(x)       (((uint32_t)(x) & 0xFFu) << 0)
+#define NVMTL_G2_S_028430_STENCILMASK(x)          (((uint32_t)(x) & 0xFFu) << 8)
+#define NVMTL_G2_S_028430_STENCILWRITEMASK(x)     (((uint32_t)(x) & 0xFFu) << 16)
+#define NVMTL_G2_S_028430_STENCILOPVAL(x)         (((uint32_t)(x) & 0xFFu) << 24)
+
+/* DB_SHADER_CONTROL (R_02880C, amdgfxregs.h:13007-13045) */
+#define NVMTL_G2_S_02880C_Z_EXPORT_ENABLE(x)      (((uint32_t)(x) & 0x1u) << 0)
+#define NVMTL_G2_S_02880C_Z_ORDER(x)              (((uint32_t)(x) & 0x3u) << 4)
+#define NVMTL_G2_V_02880C_LATE_Z                  0u
+#define NVMTL_G2_V_02880C_EARLY_Z_THEN_LATE_Z     1u
+#define NVMTL_G2_S_02880C_KILL_ENABLE(x)          (((uint32_t)(x) & 0x1u) << 6)
+#define NVMTL_G2_S_02880C_DEPTH_BEFORE_SHADER(x)  (((uint32_t)(x) & 0x1u) << 12)
+
+/* PA_CL_CLIP_CNTL (R_028810, amdgfxregs.h:13076-13155) */
+#define NVMTL_G2_S_028810_DX_CLIP_SPACE_DEF(x)       (((uint32_t)(x) & 0x1u) << 19)
+#define NVMTL_G2_S_028810_DX_RASTERIZATION_KILL(x)   (((uint32_t)(x) & 0x1u) << 22)
+#define NVMTL_G2_S_028810_DX_LINEAR_ATTR_CLIP_ENA(x) (((uint32_t)(x) & 0x1u) << 24)
+#define NVMTL_G2_S_028810_ZCLIP_NEAR_DISABLE(x)      (((uint32_t)(x) & 0x1u) << 26)
+#define NVMTL_G2_S_028810_ZCLIP_FAR_DISABLE(x)       (((uint32_t)(x) & 0x1u) << 27)
+
+/* PA_SU_SC_MODE_CNTL (R_028814, amdgfxregs.h:13168-13225, radv_cmd_buffer.c:13364-13372) */
+#define NVMTL_G2_S_028814_CULL_FRONT(x)              (((uint32_t)(x) & 0x1u) << 0)
+#define NVMTL_G2_S_028814_CULL_BACK(x)               (((uint32_t)(x) & 0x1u) << 1)
+#define NVMTL_G2_S_028814_FACE(x)                    (((uint32_t)(x) & 0x1u) << 2) /* 0=CCW, 1=CW */
+#define NVMTL_G2_S_028814_POLY_MODE(x)               (((uint32_t)(x) & 0x3u) << 3)
+#define NVMTL_G2_S_028814_POLYMODE_FRONT_PTYPE(x)    (((uint32_t)(x) & 0x7u) << 5)
+#define NVMTL_G2_S_028814_POLYMODE_BACK_PTYPE(x)     (((uint32_t)(x) & 0x7u) << 8)
+#define NVMTL_G2_V_028814_X_DRAW_TRIANGLES           2u
+#define NVMTL_G2_S_028814_PROVOKING_VTX_LAST(x)      (((uint32_t)(x) & 0x1u) << 19)
+
+/* PA_CL_VTE_CNTL (R_028818, amdgfxregs.h:13310-13340) */
+#define NVMTL_G2_S_028818_VPORT_X_SCALE_ENA(x)       (((uint32_t)(x) & 0x1u) << 0)
+#define NVMTL_G2_S_028818_VPORT_X_OFFSET_ENA(x)      (((uint32_t)(x) & 0x1u) << 1)
+#define NVMTL_G2_S_028818_VPORT_Y_SCALE_ENA(x)       (((uint32_t)(x) & 0x1u) << 2)
+#define NVMTL_G2_S_028818_VPORT_Y_OFFSET_ENA(x)      (((uint32_t)(x) & 0x1u) << 3)
+#define NVMTL_G2_S_028818_VPORT_Z_SCALE_ENA(x)       (((uint32_t)(x) & 0x1u) << 4)
+#define NVMTL_G2_S_028818_VPORT_Z_OFFSET_ENA(x)      (((uint32_t)(x) & 0x1u) << 5)
+#define NVMTL_G2_S_028818_VTX_W0_FMT(x)              (((uint32_t)(x) & 0x1u) << 10)
+#define NVMTL_G2_PA_CL_VTE_CNTL_3D_DEFAULT           0x0000043Fu
+
+/* MRT CB_COLORi register offsets (GFX11: 0x3C stride for main regs, 0x04 stride for EXT/ATTRIB2/ATTRIB3) */
+#define NVMTL_G2_CB_COLOR_STRIDE                     0x3Cu
+#define NVMTL_G2_CB_COLOR_BASE(i)                    (NVMTL_R_028C60_CB_COLOR0_BASE + ((uint32_t)(i) * 0x3Cu))
+#define NVMTL_G2_CB_COLOR_VIEW(i)                    (NVMTL_R_028C6C_CB_COLOR0_VIEW + ((uint32_t)(i) * 0x3Cu))
+#define NVMTL_G2_CB_COLOR_INFO(i)                    (NVMTL_R_028C70_CB_COLOR0_INFO + ((uint32_t)(i) * 0x3Cu))
+#define NVMTL_G2_CB_COLOR_ATTRIB(i)                  (NVMTL_R_028C74_CB_COLOR0_ATTRIB + ((uint32_t)(i) * 0x3Cu))
+#define NVMTL_G2_CB_COLOR_FDCC_CONTROL(i)            (NVMTL_R_028C78_CB_COLOR0_FDCC_CONTROL + ((uint32_t)(i) * 0x3Cu))
+#define NVMTL_G2_CB_COLOR_DCC_BASE(i)                (NVMTL_R_028C94_CB_COLOR0_DCC_BASE + ((uint32_t)(i) * 0x3Cu))
+#define NVMTL_G2_CB_COLOR_BASE_EXT(i)                (NVMTL_R_028E40_CB_COLOR0_BASE_EXT + ((uint32_t)(i) * 4u))
+#define NVMTL_G2_CB_COLOR_DCC_BASE_EXT(i)            (NVMTL_R_028EA0_CB_COLOR0_DCC_BASE_EXT + ((uint32_t)(i) * 4u))
+#define NVMTL_G2_CB_COLOR_ATTRIB2(i)                 (NVMTL_R_028EC0_CB_COLOR0_ATTRIB2 + ((uint32_t)(i) * 4u))
+#define NVMTL_G2_CB_COLOR_ATTRIB3(i)                 (NVMTL_R_028EE0_CB_COLOR0_ATTRIB3 + ((uint32_t)(i) * 4u))
+#define NVMTL_G2_CB_BLEND_CONTROL(i)                 (NVMTL_R_028780_CB_BLEND0_CONTROL + ((uint32_t)(i) * 4u))
+#define NVMTL_G2_SX_MRT_BLEND_OPT(i)                 (NVMTL_R_028760_SX_MRT0_BLEND_OPT + ((uint32_t)(i) * 4u))
+
+/* Additional CB_COLOR_INFO format / number encodings (amdgfxregs.h:15845-15885) */
+#define NVMTL_G2_V_028C70_COLOR_8_8_8_8              10u
+#define NVMTL_G2_V_028C70_COLOR_16_16_16_16          12u
+#define NVMTL_G2_V_028C70_COLOR_32_32_32_32          14u
+#define NVMTL_G2_V_028C70_NUMBER_UNORM               0u
+#define NVMTL_G2_V_028C70_NUMBER_SRGB                6u
+#define NVMTL_G2_V_028C70_NUMBER_FLOAT               7u
+
+/* SQ_BUF_RSRC_WORD1 / WORD3 bitfields for GFX11 128-bit V# VBO descriptors (amdgfxregs.h:5446-5890) */
+#define NVMTL_G2_S_008F04_BASE_ADDRESS_HI(x)         (((uint32_t)(x) & 0xFFFFu) << 0)
+#define NVMTL_G2_S_008F04_STRIDE(x)                  (((uint32_t)(x) & 0x3FFFu) << 16)
+#define NVMTL_G2_S_008F04_SWIZZLE_ENABLE_GFX11(x)    (((uint32_t)(x) & 0x3u)    << 30)
+#define NVMTL_G2_S_008F0C_DST_SEL_X(x)               (((uint32_t)(x) & 0x7u)    << 0)
+#define NVMTL_G2_S_008F0C_DST_SEL_Y(x)               (((uint32_t)(x) & 0x7u)    << 3)
+#define NVMTL_G2_S_008F0C_DST_SEL_Z(x)               (((uint32_t)(x) & 0x7u)    << 6)
+#define NVMTL_G2_S_008F0C_DST_SEL_W(x)               (((uint32_t)(x) & 0x7u)    << 9)
+#define NVMTL_G2_S_008F0C_FORMAT_GFX10(x)            (((uint32_t)(x) & 0x7Fu)   << 12)
+#define NVMTL_G2_S_008F0C_INDEX_STRIDE(x)            (((uint32_t)(x) & 0x3u)    << 21)
+#define NVMTL_G2_S_008F0C_OOB_SELECT(x)              (((uint32_t)(x) & 0x3u)    << 28)
+#define NVMTL_G2_V_008F0C_OOB_STRUCTURED_WITH_OFFSET 0u
+#define NVMTL_G2_V_008F0C_OOB_STRUCTURED             1u
+#define NVMTL_G2_V_008F0C_OOB_DISABLED               2u
+#define NVMTL_G2_V_008F0C_OOB_RAW                    3u
+
+/* GFX11 V# formats verified against amdgfxregs.h:5533-5615 */
+#define NVMTL_G2_V_008F0C_FMT_32_FLOAT               22u
+#define NVMTL_G2_V_008F0C_FMT_16_16_FLOAT            29u
+#define NVMTL_G2_V_008F0C_FMT_8_8_8_8_UNORM          42u
+#define NVMTL_G2_V_008F0C_FMT_32_32_FLOAT            50u
+#define NVMTL_G2_V_008F0C_FMT_16_16_16_16_FLOAT      57u
+#define NVMTL_G2_V_008F0C_FMT_32_32_32_FLOAT         60u
+#define NVMTL_G2_V_008F0C_FMT_32_32_32_32_FLOAT      63u
+
+/* Additional DB/CB barrier event types (amdgfxregs.h:14262-14293) */
+#define NVMTL_G2_V_028A90_VGT_FLUSH                  36u
+#define NVMTL_G2_V_028A90_BOTTOM_OF_PIPE_TS          40u
+#define NVMTL_G2_V_028A90_FLUSH_AND_INV_DB_DATA_TS   43u
+#define NVMTL_G2_V_028A90_FLUSH_AND_INV_DB_META      44u
+#define NVMTL_G2_V_028A90_CACHE_FLUSH_AND_INV_TS     20u /* GFX11 combined CB+DB+meta flush (ac_barrier.c:130-133) */
+
+/* RELEASE_MEM word 2 (DATA_CTL) fields (amd_cp_packets_gfx11.h:1397-1432) */
+#define NVMTL_G2_S_492_DST_SEL(x)                    (((uint32_t)(x) & 0x3u) << 16)
+#define NVMTL_G2_S_492_INT_SEL(x)                    (((uint32_t)(x) & 0x7u) << 24)
+#define NVMTL_G2_S_492_DATA_SEL(x)                   (((uint32_t)(x) & 0x7u) << 29)
+#define NVMTL_G2_V_492_DATA_NONE                     0u
+#define NVMTL_G2_V_492_DATA_64BIT                    2u
+
+/* ACQUIRE_MEM GCR_CNTL extra bitfields */
+#define NVMTL_G2_S_587_GLI_INV(x)                    (((uint32_t)(x) & 0x3u) << 0)
+#define NVMTL_G2_V_587_GLI_ALL                       1u
+#define NVMTL_G2_S_587_GLK_WB(x)                     (((uint32_t)(x) & 0x1u) << 6)
+
+/* Scissor TL/BR helper */
+#define NVMTL_G2_SCISSOR_TL(x, y) \
+    (((uint32_t)(x) & 0xFFFFu) | (((uint32_t)(y) & 0x7FFFu) << 16) | (1u << 31))
+#define NVMTL_G2_SCISSOR_BR(x, y) \
+    (((uint32_t)(x) & 0xFFFFu) | (((uint32_t)(y) & 0xFFFFu) << 16))
+
+/* GFX11 Depth swizzle mode constants (addrtypes.h:227-255) */
+#define NVMTL_G2_ADDR_SW_LINEAR                      0u
+#define NVMTL_G2_ADDR_SW_64KB_Z_X                    24u /* Standard GFX11 tiled Z/S mode */
+
+/* ---- Public Enums & Status Codes --------------------------------------------------------------------------------- */
+
+typedef enum {
+    NVMTL_G2_OK = 0,
+    NVMTL_G2_ERR_ARG,
+    NVMTL_G2_ERR_INELIGIBLE,
+    NVMTL_G2_ERR_OVERFLOW,
+    NVMTL_G2_ERR_VALIDATE,
+} nvmtl_g2_status_t;
+
+/* Fail-closed eligibility rejection bitmask (0 = eligible for native G2 3D execution). */
+typedef enum {
+    NVMTL_G2_REJECT_NONE                 = 0u,
+    NVMTL_G2_REJECT_NULL_PASS            = (1u << 0),
+    NVMTL_G2_REJECT_MSAA_UNSUPPORTED     = (1u << 1),  /* sample_count != 1 */
+    NVMTL_G2_REJECT_MRT_COUNT            = (1u << 2),  /* color_target_count == 0 or > 4 (without depth-only) */
+    NVMTL_G2_REJECT_COLOR_FORMAT         = (1u << 3),  /* unsupported CB pixel format */
+    NVMTL_G2_REJECT_COLOR_GEOMETRY       = (1u << 4),  /* bad VA / align / pitch / dim / mismatched MRT dims */
+    NVMTL_G2_REJECT_DEPTH_FORMAT         = (1u << 5),  /* unsupported DB format */
+    NVMTL_G2_REJECT_DEPTH_GEOMETRY       = (1u << 6),  /* bad depth/stencil VA, alignment, or dim mismatch */
+    NVMTL_G2_REJECT_DEPTH_STATE          = (1u << 7),  /* depth/stencil test enabled without attachment, or bad op */
+    NVMTL_G2_REJECT_VIEWPORT_SCISSOR     = (1u << 8),  /* non-finite viewport or out-of-bounds scissor */
+    NVMTL_G2_REJECT_UNSUPPORTED_STAGE    = (1u << 9),  /* tessellation / geometry / mesh / task shaders present */
+    NVMTL_G2_REJECT_ATTR_RING            = (1u << 10), /* missing/invalid 64KiB-aligned high-window attr ring */
+    NVMTL_G2_REJECT_SCRATCH              = (1u << 11), /* shader SCRATCH_EN=1 without valid scratch VA/waves */
+    NVMTL_G2_REJECT_DRAW_LIST            = (1u << 12), /* 0 draws or > NVMTL_G2_MAX_DRAWS */
+    NVMTL_G2_REJECT_SHADER_META          = (1u << 13), /* null/misaligned ISA VA, non-Wave32, bad PS col_format */
+    NVMTL_G2_REJECT_VBO_DESC             = (1u << 14), /* invalid VBO VA, count > 8, stride > 16383, zero size */
+    NVMTL_G2_REJECT_IBO_DESC             = (1u << 15), /* invalid index type, null/misaligned IBO VA, 0 index count */
+    NVMTL_G2_REJECT_BLEND_OR_RASTER      = (1u << 16), /* invalid blend/cull/winding/primitive topology */
+    NVMTL_G2_REJECT_FENCE_VA             = (1u << 17), /* invalid/misaligned optional 64-bit fence VA */
+} nvmtl_g2_reject_bit_t;
+
+typedef enum {
+    NVMTL_G2_COLOR_FMT_NONE = 0,
+    NVMTL_G2_COLOR_FMT_RGBA8_UNORM = 1,
+    NVMTL_G2_COLOR_FMT_BGRA8_UNORM = 2,
+    NVMTL_G2_COLOR_FMT_RGBA8_SRGB  = 3,
+    NVMTL_G2_COLOR_FMT_RGBA16_FLOAT = 4,
+    NVMTL_G2_COLOR_FMT_RGBA32_FLOAT = 5,
+} nvmtl_g2_color_format_t;
+
+typedef enum {
+    NVMTL_G2_DEPTH_FMT_NONE  = 0,
+    NVMTL_G2_DEPTH_FMT_D32F  = 1, /* V_028040_Z_32_FLOAT, stencil disabled */
+    NVMTL_G2_DEPTH_FMT_D24S8 = 2, /* V_028040_Z_24 + V_028044_STENCIL_8 (separate GFX11 stencil plane) */
+    NVMTL_G2_DEPTH_FMT_D32F_S8 = 3, /* V_028040_Z_32_FLOAT + V_028044_STENCIL_8 */
+} nvmtl_g2_depth_format_t;
+
+/* Compare ops match GFX11 DB_DEPTH_CONTROL V_028800_FRAG_* encodings verbatim (0..7). */
+typedef enum {
+    NVMTL_G2_CMP_NEVER    = 0u,
+    NVMTL_G2_CMP_LESS     = 1u,
+    NVMTL_G2_CMP_EQUAL    = 2u,
+    NVMTL_G2_CMP_LEQUAL   = 3u,
+    NVMTL_G2_CMP_GREATER  = 4u,
+    NVMTL_G2_CMP_NOTEQUAL = 5u,
+    NVMTL_G2_CMP_GEQUAL   = 6u,
+    NVMTL_G2_CMP_ALWAYS   = 7u,
+} nvmtl_g2_compare_op_t;
+
+/* Stencil ops match GFX11 DB_STENCIL_CONTROL V_02842C_STENCIL_* encodings verbatim. */
+typedef enum {
+    NVMTL_G2_STENCIL_OP_KEEP          = 0u,
+    NVMTL_G2_STENCIL_OP_ZERO          = 1u,
+    NVMTL_G2_STENCIL_OP_REPLACE       = 3u, /* V_02842C_STENCIL_REPLACE_TEST */
+    NVMTL_G2_STENCIL_OP_INCR_CLAMP    = 5u, /* V_02842C_STENCIL_ADD_CLAMP */
+    NVMTL_G2_STENCIL_OP_DECR_CLAMP    = 6u, /* V_02842C_STENCIL_SUB_CLAMP */
+    NVMTL_G2_STENCIL_OP_INVERT        = 7u,
+    NVMTL_G2_STENCIL_OP_INCR_WRAP     = 8u, /* V_02842C_STENCIL_ADD_WRAP */
+    NVMTL_G2_STENCIL_OP_DECR_WRAP     = 9u, /* V_02842C_STENCIL_SUB_WRAP */
+} nvmtl_g2_stencil_op_t;
+
+typedef enum {
+    NVMTL_G2_CULL_NONE  = 0u,
+    NVMTL_G2_CULL_FRONT = 1u,
+    NVMTL_G2_CULL_BACK  = 2u,
+} nvmtl_g2_cull_mode_t;
+
+typedef enum {
+    NVMTL_G2_FRONT_FACE_CCW = 0u, /* PA_SU_SC_MODE_CNTL.FACE = 0 */
+    NVMTL_G2_FRONT_FACE_CW  = 1u, /* PA_SU_SC_MODE_CNTL.FACE = 1 */
+} nvmtl_g2_front_face_t;
+
+typedef enum {
+    NVMTL_G2_INDEX_NONE   = 0u,
+    NVMTL_G2_INDEX_UINT16 = 1u,
+    NVMTL_G2_INDEX_UINT32 = 2u,
+} nvmtl_g2_index_type_t;
+
+typedef enum {
+    NVMTL_G2_PRIM_TRILIST  = NVMTL_G2_V_008958_DI_PT_TRILIST,
+    NVMTL_G2_PRIM_TRISTRIP = NVMTL_G2_V_008958_DI_PT_TRISTRIP,
+    NVMTL_G2_PRIM_LINELIST = NVMTL_G2_V_008958_DI_PT_LINELIST,
+    NVMTL_G2_PRIM_POINTLIST = NVMTL_G2_V_008958_DI_PT_POINTLIST,
+} nvmtl_g2_prim_type_t;
+
+typedef enum {
+    NVMTL_G2_BLEND_OPAQUE           = 0u,
+    NVMTL_G2_BLEND_PREMUL_SRCOVER   = 1u,
+    NVMTL_G2_BLEND_SRC_ALPHA_OVER   = 2u,
+    NVMTL_G2_BLEND_ADDITIVE         = 3u,
+} nvmtl_g2_blend_mode_t;
+
+typedef enum {
+    NVMTL_G2_VBO_FMT_RAW_R32F       = 0u, /* Raw byte-addressed VBO (OOB_RAW, FMT_32_FLOAT) */
+    NVMTL_G2_VBO_FMT_R32G32_FLOAT   = 1u,
+    NVMTL_G2_VBO_FMT_R32G32B32_FLOAT = 2u,
+    NVMTL_G2_VBO_FMT_R32G32B32A32_FLOAT = 3u,
+    NVMTL_G2_VBO_FMT_R8G8B8A8_UNORM = 4u,
+} nvmtl_g2_vbo_format_t;
+
+/* ---- Core G2 Pass & Draw Descriptors ----------------------------------------------------------------------------- */
+
+typedef struct {
+    uint64_t                gpu_va;           /* 256B-aligned SW_LINEAR GPU VA */
+    uint32_t                width;            /* 1..16384 */
+    uint32_t                height;           /* 1..16384 */
+    uint32_t                pitch_bytes;      /* >= width*bpp, 256B aligned */
+    nvmtl_g2_color_format_t format;
+    nvmtl_g2_blend_mode_t   blend;
+    uint8_t                 write_mask;       /* 4-bit RGBA channel mask (0x1..0xF; 0 defaults to 0xF) */
+} nvmtl_g2_color_target_t;
+
+typedef struct {
+    nvmtl_g2_depth_format_t format;           /* NONE, D32F, D24S8, or D32F_S8 */
+    uint64_t                z_gpu_va;         /* 256B-aligned Z plane GPU VA */
+    uint64_t                stencil_gpu_va;   /* 256B-aligned S8 plane GPU VA (required for D24S8/D32F_S8) */
+    uint32_t                width;            /* Must match color targets */
+    uint32_t                height;           /* Must match color targets */
+    uint32_t                z_sw_mode;        /* 0 (SW_LINEAR) or 24 (SW_64KB_Z_X) */
+    uint32_t                s_sw_mode;        /* 0 (SW_LINEAR) or 24 (SW_64KB_Z_X) */
+    float                   clear_depth;      /* [0.0..1.0], programmed into DB_DEPTH_CLEAR */
+    uint8_t                 clear_stencil;    /* Programmed into DB_STENCIL_CLEAR */
+    int                     z_read_only;      /* DB_DEPTH_VIEW.Z_READ_ONLY */
+    int                     stencil_read_only;/* DB_DEPTH_VIEW.STENCIL_READ_ONLY */
+} nvmtl_g2_depth_target_t;
+
+typedef struct {
+    nvmtl_g2_compare_op_t   compare_op;
+    nvmtl_g2_stencil_op_t   fail_op;
+    nvmtl_g2_stencil_op_t   depth_fail_op;
+    nvmtl_g2_stencil_op_t   pass_op;
+    uint8_t                 reference;
+    uint8_t                 read_mask;
+    uint8_t                 write_mask;
+} nvmtl_g2_stencil_face_t;
+
+typedef struct {
+    int                     depth_test_enable;
+    int                     depth_write_enable;
+    nvmtl_g2_compare_op_t   depth_compare_op;
+    int                     stencil_test_enable;
+    int                     backface_stencil_enable;
+    nvmtl_g2_stencil_face_t front_stencil;
+    nvmtl_g2_stencil_face_t back_stencil;
+    int                     depth_clamp_enable;
+} nvmtl_g2_depth_stencil_state_t;
+
+typedef struct {
+    float    x;
+    float    y;
+    float    width;
+    float    height;
+    float    min_depth; /* Typically 0.0f */
+    float    max_depth; /* Typically 1.0f */
+} nvmtl_g2_viewport_t;
+
+typedef struct {
+    uint32_t x;
+    uint32_t y;
+    uint32_t width;
+    uint32_t height;
+} nvmtl_g2_scissor_t;
+
+typedef struct {
+    nvmtl_g2_cull_mode_t    cull_mode;
+    nvmtl_g2_front_face_t   front_face;
+    int                     provoking_vtx_last;
+} nvmtl_g2_raster_state_t;
+
+typedef struct {
+    uint64_t              gpu_va;       /* 4B-aligned VBO GPU VA */
+    uint32_t              size_bytes;   /* Non-zero buffer byte size (or record count for structured) */
+    uint32_t              stride_bytes; /* 0..16383 bytes per vertex */
+    nvmtl_g2_vbo_format_t format;
+} nvmtl_g2_vbo_binding_t;
+
+typedef struct {
+    uint64_t                isa_va;             /* 256B-aligned Wave32 NGG-VS ISA VA */
+    uint32_t                wave_size;          /* Must be 32 */
+    uint32_t                rsrc1;              /* SPI_SHADER_PGM_RSRC1_GS */
+    uint32_t                rsrc2;              /* SPI_SHADER_PGM_RSRC2_GS */
+    uint32_t                rsrc3;              /* SPI_SHADER_PGM_RSRC3_GS */
+    uint32_t                rsrc4;              /* SPI_SHADER_PGM_RSRC4_GS */
+    uint32_t                vs_param_exports;   /* 0..32 varyings exported to attribute ring */
+    uint64_t                ubo_va;             /* Optional split VS UBO BDA (written to USER_DATA_GS_0..1) */
+    uint32_t                user_sgpr_count;    /* 0..16 */
+} nvmtl_g2_vs_desc_t;
+
+typedef struct {
+    uint64_t                isa_va;             /* 256B-aligned Wave32 PS ISA VA */
+    uint32_t                wave_size;          /* Must be 32 */
+    uint32_t                rsrc1;              /* SPI_SHADER_PGM_RSRC1_PS */
+    uint32_t                rsrc2;              /* SPI_SHADER_PGM_RSRC2_PS */
+    uint32_t                rsrc3;              /* SPI_SHADER_PGM_RSRC3_PS */
+    uint32_t                rsrc4;              /* SPI_SHADER_PGM_RSRC4_PS */
+    uint32_t                spi_ps_input_ena;   /* Non-zero on GFX11 (e.g. PERSP_CENTER_ENA=0x2) */
+    uint32_t                spi_ps_input_addr;  /* Must match ena */
+    uint32_t                num_interp;         /* 0..32 interpolated varying inputs */
+    uint32_t                spi_shader_col_format; /* Per-MRT nibble (bits [3:0]=MRT0 .. [15:12]=MRT3) */
+    uint32_t                cb_shader_mask;     /* Per-MRT 4-bit mask (0xF for MRT0, 0xFF for MRT0..1, 0xFFFF for MRT0..3) */
+    uint32_t                db_shader_control;  /* 0 -> default EARLY_Z_THEN_LATE_Z (0x10) */
+    uint32_t                n_ps_input_cntl;    /* 0..16 */
+    uint32_t                ps_input_cntl[NVMTL_G2_MAX_PS_INPUT_CNTL];
+    uint64_t                ubo_va;             /* Optional split PS UBO BDA (written to USER_DATA_PS_0..1) */
+    uint32_t                user_sgpr_count;    /* 0..16 */
+    int                     has_discard;        /* Sets DB_SHADER_CONTROL.KILL_ENABLE */
+    int                     exports_depth;      /* Sets DB_SHADER_CONTROL.Z_EXPORT_ENABLE + SPI_SHADER_Z_FORMAT */
+} nvmtl_g2_ps_desc_t;
+
+typedef struct {
+    nvmtl_g2_vs_desc_t      vs;
+    nvmtl_g2_ps_desc_t      ps;
+    nvmtl_g2_prim_type_t    prim_type;
+
+    /* VBO descriptor table (up to 8 V# descriptors; optional table VA passed to VS user SGPRs). */
+    uint32_t                vbo_count;
+    nvmtl_g2_vbo_binding_t  vbos[NVMTL_G2_MAX_VBOS];
+    uint64_t                vbo_table_va;       /* Optional GPU VA where V# descriptors reside (if vbo_count > 1) */
+
+    /* Indexed vs non-indexed draw parameters */
+    nvmtl_g2_index_type_t   index_type;         /* NONE -> DRAW_INDEX_AUTO; UINT16/UINT32 -> DRAW_INDEX_2 */
+    uint64_t                ibo_va;             /* 2B (UINT16) or 4B (UINT32) aligned GPU VA */
+    uint32_t                ibo_max_indices;    /* Allocated indices from ibo_va onward (for HW OOB clamping) */
+    uint32_t                vertex_or_index_count;
+    int32_t                 base_vertex;        /* Emitted to GE_INDX_OFFSET (R_030928) + VS user SGPR */
+    uint32_t                instance_count;     /* >= 1 */
+    uint32_t                first_instance;     /* Emitted to VGT_INSTANCE_BASE_ID (R_030968) */
+} nvmtl_g2_draw_t;
+
+typedef struct {
+    /* Attachments */
+    uint32_t                        color_target_count; /* 1..4 (or 0 if depth-only pass) */
+    nvmtl_g2_color_target_t         color_targets[NVMTL_G2_MAX_COLOR_TARGETS];
+    nvmtl_g2_depth_target_t         depth_target;
+
+    /* Pipeline fixed-function state */
+    uint32_t                        sample_count;       /* Must be 1 (MSAA > 1 rejected fail-closed) */
+    nvmtl_g2_viewport_t             viewport;
+    int                             has_scissor;        /* 0 = full target, 1 = use scissor */
+    nvmtl_g2_scissor_t              scissor;
+    nvmtl_g2_raster_state_t         raster;
+    nvmtl_g2_depth_stencil_state_t  depth_stencil;
+
+    /* Unsupported stage flags (non-zero -> fail-closed rejection) */
+    int                             has_tessellation;
+    int                             has_geometry_shader;
+    int                             has_mesh_shader;
+
+    /* GFX11 Attribute Ring (required whenever any draw exports varyings, or always recommended) */
+    uint64_t                        attr_ring_va;       /* 64 KiB aligned high-window VA (0xFFFF8000_xxxx) */
+    uint32_t                        attr_ring_bytes;    /* 64 KiB..16 MiB, multiple of 64 KiB */
+
+    /* GFX11 Graphics Scratch Ring (SPI_TMPRING_SIZE + SPI_GFX_SCRATCH_BASE_LO/HI) */
+    uint64_t                        scratch_va;         /* 256B aligned GPU VA (0 if no scratch needed) */
+    uint32_t                        scratch_waves;      /* Per-SE wave count (0..4095) */
+    uint32_t                        scratch_bytes_per_wave; /* Multiple of 256B on GFX11 */
+
+    /* Optional post-pass 64-bit EOP fence write inside RELEASE_MEM */
+    uint64_t                        fence_va;           /* 8B aligned GPU VA (0 = PWS-only EOP) */
+    uint64_t                        fence_seq;
+
+    /* Draw list */
+    uint32_t                        draw_count;         /* 1..NVMTL_G2_MAX_DRAWS */
+    const nvmtl_g2_draw_t          *draws;
+} nvmtl_g2_pass_desc_t;
+
+typedef struct {
+    int      eligible;        /* 1 if reject_mask == 0, 0 otherwise */
+    uint32_t reject_mask;     /* Bitmask of nvmtl_g2_reject_bit_t */
+    int      needs_attr_ring; /* 1 if any draw has vs_param_exports > 0 */
+    int      needs_depth;     /* 1 if depth_target.format != NONE */
+    int      needs_stencil;   /* 1 if depth_target is D24S8 or D32F_S8 */
+    int      needs_scratch;   /* 1 if scratch_bytes_per_wave > 0 or any shader has SCRATCH_EN */
+    uint32_t active_mrt_mask; /* Bit i set for each active CB_COLORi */
+} nvmtl_g2_eligibility_t;
+
+typedef struct {
+    uint32_t    packet_count;
+    uint32_t    context_reg_writes;
+    uint32_t    sh_reg_writes;
+    uint32_t    uconfig_reg_writes;
+    uint32_t    draw_auto_count;
+    uint32_t    draw_indexed_count;
+    uint32_t    attr_ring_base_val;
+    uint32_t    attr_ring_size_val;
+    uint32_t    cb_target_mask_val;
+    uint32_t    cb_shader_mask_val;
+    uint32_t    db_z_info_val;
+    uint32_t    db_stencil_info_val;
+    uint32_t    db_depth_control_val;
+    uint32_t    pa_su_sc_mode_cntl_val;
+    uint32_t    spi_tmpring_size_val;
+    uint32_t    last_vgt_index_type;
+    uint32_t    cb_base_mask;         /* Bit i set when non-zero CB_COLORi_BASE seen */
+    int         saw_context_control;
+    int         saw_vrs_override_1x1;
+    int         saw_ge_vrs_rate_1x1;
+    int         saw_sample_locs_reset;
+    int         saw_attr_ring_base;
+    int         saw_attr_ring_size;
+    int         saw_spi_tmpring_size;
+    int         saw_vgt_index_type;
+    int         saw_vgt_flush;
+    int         saw_eop_release;
+    int         saw_eop_acquire;
+    int         saw_eop_fence_write;
+    int         saw_db_flush_ts;      /* CACHE_FLUSH_AND_INV_TS or FLUSH_AND_INV_DB_DATA_TS */
+    uint32_t    first_bad_dw;
+    const char *error_reason;
+} nvmtl_g2_validate_info_t;
+
+/* ---- Software 3D Depth-Tested MRT Golden Reference Types --------------------------------------------------------- */
+
+typedef struct {
+    float pos[4];     /* Clip-space (x, y, z, w) — w=1 for already-projected NDC */
+    float color0[4];  /* Linear RGBA output for MRT0 (albedo / primary color) */
+    float color1[4];  /* Linear RGBA output for MRT1 (normal / auxiliary / emission) */
+} nvmtl_g2_sw_vertex_t;
+
+typedef struct {
+    const nvmtl_g2_sw_vertex_t *vertices;
+    uint32_t                    vertex_count;
+    const uint16_t             *indices_u16;  /* Optional 16-bit index buffer */
+    const uint32_t             *indices_u32;  /* Optional 32-bit index buffer */
+    uint32_t                    index_count;  /* Used when indices_u16 or indices_u32 != NULL */
+    int32_t                     base_vertex;
+} nvmtl_g2_sw_mesh_t;
+
+typedef struct {
+    uint32_t                       width;
+    uint32_t                       height;
+    nvmtl_g2_raster_state_t        raster;
+    nvmtl_g2_depth_stencil_state_t depth_stencil;
+    nvmtl_g2_blend_mode_t          blend_rt0;
+    nvmtl_g2_blend_mode_t          blend_rt1;
+    int                            has_scissor;
+    nvmtl_g2_scissor_t             scissor;
+    uint32_t                       mesh_count;
+    const nvmtl_g2_sw_mesh_t      *meshes;
+} nvmtl_g2_sw_scene_t;
+
+/* ---- Public API -------------------------------------------------------------------------------------------------- */
+
+const char *nvmtl_g2_status_name(nvmtl_g2_status_t st);
+
+/* Return bytes-per-pixel for a supported G2 color format (4, 8, or 16), or 0 if invalid. */
+uint32_t nvmtl_g2_color_format_bpp(nvmtl_g2_color_format_t fmt);
+
+/* Build a GFX11 128-bit V# buffer descriptor (SQ_BUF_RSRC_WORD0..3) for a vertex buffer binding. */
+nvmtl_g2_status_t nvmtl_g2_build_vbo_vdesc(const nvmtl_g2_vbo_binding_t *vbo, uint32_t out_vdesc[4]);
+
+/* Build a GFX11 128-bit SPI attribute-ring V# descriptor matching ac_build_attr_ring_descriptor(GFX11). */
+nvmtl_g2_status_t nvmtl_g2_build_attr_ring_vdesc(uint64_t attr_ring_va, uint32_t attr_ring_bytes,
+                                                 uint32_t num_params, uint32_t out_vdesc[4]);
+
+/* Fail-closed eligibility gate for a G2 3D render pass. */
+nvmtl_g2_eligibility_t nvmtl_g2_classify_pass(const nvmtl_g2_pass_desc_t *pass);
+
+/* Emit a complete self-contained GFX11 IP_GFX 3D render pass IB (atomic rollback on error).
+ * Runs nvmtl_g2_classify_pass() first and refuses any ineligible pass with zero IB dwords written. */
+nvmtl_g2_status_t nvmtl_g2_emit_pass(nvmtl_gfx11_ib *ib, const nvmtl_g2_pass_desc_t *pass,
+                                     nvmtl_g2_eligibility_t *elig_out);
+
+/* Strict fail-closed GFX11 IP_GFX CP packet-walk validator for G2 3D IBs.
+ * Checks packet framing, non-compute, non-legacy-VS, 1x1 VRS & sample-loc reset before first draw,
+ * non-zero 48-bit SPI_ATTRIBUTE_RING_BASE when VS exports > 0, CB_TARGET_MASK/CB_SHADER_MASK parity,
+ * valid DB_Z_INFO when depth test/write enabled, VGT_INDEX_TYPE preceding PKT3_DRAW_INDEX_2, and
+ * post-draw DB+CB flush + EOP PWS fence at tail. */
+nvmtl_g2_status_t nvmtl_g2_validate_ib(const uint32_t *ib, size_t ndw,
+                                       int require_fence,
+                                       nvmtl_g2_validate_info_t *info_out);
+
+/* Deterministic CPU software 3D rasterizer with Z-buffer, stencil test, CW/CCW backface culling,
+ * indexed/non-indexed meshes (with base_vertex), and simultaneous 2-RT MRT RGBA8 output.
+ * Buffers:
+ *   - rt0_rgba8: width * height * 4 bytes (required)
+ *   - rt1_rgba8: width * height * 4 bytes (optional; pass NULL for single-RT)
+ *   - depth_f32: width * height floats    (optional; required if depth_test_enable or depth_write_enable)
+ *   - stencil_u8: width * height bytes    (optional; required if stencil_test_enable) */
+nvmtl_g2_status_t nvmtl_g2_sw_render_scene(const nvmtl_g2_sw_scene_t *scene,
+                                           uint8_t *rt0_rgba8,
+                                           uint8_t *rt1_rgba8,
+                                           float *depth_f32,
+                                           uint8_t *stencil_u8);
+
+#ifdef __cplusplus
+} /* extern "C" */
+#endif
+
+#endif /* NVMTL_NATIVE_RENDER_G2_H */
