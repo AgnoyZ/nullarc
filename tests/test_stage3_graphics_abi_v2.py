@@ -455,7 +455,7 @@ class MesaGraphicsAbiV2IntegrationTests(unittest.TestCase):
                 "gfx_ps_rounded_rect_mask.ll", "fragment", False,
                 {
                     "stage": "3", "wave_size": "32", "user_sgprs": "2",
-                    "ps_in_ena": "0x00000F00", "ps_in_addr": "0x00000F00", "ps_in_ctrl": "0x00008000",
+                    "ps_in_ena": "0x00000F02", "ps_in_addr": "0x00000F02", "ps_in_ctrl": "0x00008000",
                     "col_fmt": "0x00000004", "cb_mask": "0x0000000F", "db_ctrl": "0x00000050",
                     "ps_cntl_count": "0", "num_inputs": "0", "num_outputs": "1",
                     "has_discard": "1", "has_textures": "0",

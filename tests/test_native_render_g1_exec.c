@@ -250,9 +250,11 @@ static void test_phase9_meta_and_descriptors(void)
     CHECK(sh.textured_ps.spi_ps_in_control == 0x8001u && sh.textured_ps.n_ps_input_cntl == 1u &&
           sh.textured_ps.has_textures == 1u && sh.textured_ps.spi_baryc_cntl == 0x00020000u,
           "Phase 9 textured PS metadata pinned (including spi_baryc_cntl=0x00020000)");
-    CHECK(sh.rounded_rect_ps.spi_ps_input_ena == 0x0F00u && sh.rounded_rect_ps.db_shader_control == 0x50u &&
+    CHECK(sh.rounded_rect_ps.spi_ps_input_ena == 0x0F02u &&
+          sh.rounded_rect_ps.spi_ps_input_addr == 0x0F02u &&
+          sh.rounded_rect_ps.db_shader_control == 0x50u &&
           sh.rounded_rect_ps.spi_baryc_cntl == 0x00000000u && sh.rounded_rect_ps.has_discard == 1u,
-          "Phase 9 rounded-rect SDF PS metadata pinned (including spi_baryc_cntl=0x00000000)");
+          "Phase 9 rounded-rect SDF PS metadata pinned (spi_ps_input_ena/addr=0x0F02, spi_baryc_cntl=0x00000000)");
 
     /* Attribute-ring V# encoding matches Mesa ac_build_attr_ring_descriptor(GFX11). */
     uint32_t vdesc[4] = { 0 };
@@ -1160,9 +1162,112 @@ static void test_shadow_windowserver_frame_replay(void)
     printf("  %s\n", summary);
 }
 
+static void test_gfx11_spi_ps_input_invariant(void)
+{
+    nvmtl_g1_gate_config gate = make_gate("native", 1 /* allow_g1b */);
+    nvmtl_g1_exec_shader_set sh = make_phase9_shaders();
+    CHECK(sh.rounded_rect_ps.spi_ps_input_ena == 0x0F02u &&
+          sh.rounded_rect_ps.spi_ps_input_addr == 0x0F02u,
+          "rounded_rect_ps defaults to GFX11-valid SPI_PS_INPUT_ENA/ADDR=0x0F02");
+
+    nvmtl_g1_draw_desc draw = make_rounded_rect_draw(NVMTL_G1_BLEND_SRC_ALPHA_OVER, 32u, 40u, 192u, 176u);
+    nvmtl_g1_exec_draw_aux aux;
+    memset(&aux, 0, sizeof aux);
+    aux.dst_rect[0] = 36.0f; aux.dst_rect[1] = 44.0f; aux.dst_rect[2] = 220.0f; aux.dst_rect[3] = 212.0f;
+    aux.corner_radius_px = 20.0f;
+    aux.vs_ubo_va = TEST_UBO_VA + 0u;
+    aux.ps_ubo_va = TEST_UBO_VA + 64u;
+
+    nvmtl_g1_render_pass_desc pass = make_pass(NVMTL_G1_FMT_BGRA8_UNORM, NVMTL_G1_LOAD_DONT_CARE,
+                                               0x000101000000ull, &draw, 1u);
+
+    uint32_t buf[2048];
+    nvmtl_g1_exec_validate_info vi;
+    nvmtl_g1_exec_result res;
+    nvmtl_gfx11_ib ib;
+    nvmtl_gfx11_ib_init(&ib, buf, sizeof buf / sizeof buf[0]);
+
+    nvmtl_g1_exec_pass_input in;
+    memset(&in, 0, sizeof in);
+    in.gate = &gate;
+    in.pass = &pass;
+    in.draw_aux = &aux;
+    in.shaders = &sh;
+    in.attr_ring_va = TEST_ATTR_RING_VA;
+    in.attr_ring_bytes = TEST_ATTR_RING_BYTES;
+    in.scratch_va = TEST_SCRATCH_VA;
+    in.scratch_bytes = TEST_SCRATCH_BYTES;
+
+    /* 1. Valid rounded-rect PS (0x0F02) emits and passes IB validator. */
+    CHECK(nvmtl_g1_exec_encode_pass(&ib, &in, &res) == NVMTL_G1_EXEC_OK,
+          "rounded_rect_ps (0x0F02) encodes OK");
+    CHECK(nvmtl_g1_exec_validate_ib(buf, ib.ndw, 1, 0, &vi) == NVMTL_G1_EXEC_OK &&
+          vi.last_ps_input_ena == 0x0F02u && vi.last_ps_input_addr == 0x0F02u,
+          "rounded_rect_ps (0x0F02) validates OK and records SPI_PS_INPUT_ENA/ADDR");
+
+    /* 2. Negative tests: invalid SPI_PS_INPUT_ENA / ADDR rejected by both emit and validator. */
+    const uint32_t bad_masks[] = { 0x00000F00u, 0x00001000u, 0x00000000u, 0x00000820u };
+    for (size_t i = 0; i < sizeof bad_masks / sizeof bad_masks[0]; i++) {
+        const uint32_t bad = bad_masks[i];
+        nvmtl_g1_exec_shader_set bad_sh = sh;
+        bad_sh.rounded_rect_ps.spi_ps_input_ena = bad;
+        bad_sh.rounded_rect_ps.spi_ps_input_addr = bad;
+        nvmtl_g1_exec_pass_input bad_in = in;
+        bad_in.shaders = &bad_sh;
+        uint32_t bad_buf[2048];
+        nvmtl_gfx11_ib bad_ib;
+        nvmtl_gfx11_ib_init(&bad_ib, bad_buf, sizeof bad_buf / sizeof bad_buf[0]);
+        CHECK(nvmtl_g1_exec_encode_pass(&bad_ib, &bad_in, &res) == NVMTL_G1_EXEC_ERR_SHADER_META &&
+              bad_ib.ndw == 0u,
+              "invalid SPI_PS_INPUT_ENA/ADDR rejected atomically by encoder");
+
+        /* Also tamper a valid IB in-place for ENA and ADDR separately and confirm validator rejects. */
+        uint32_t tampered[2048];
+        memcpy(tampered, buf, ib.ndw * sizeof(uint32_t));
+        size_t pos = 0u;
+        int patched_ena = 0, patched_addr = 0;
+        while (pos < ib.ndw) {
+            uint32_t hdr = tampered[pos];
+            uint32_t op = (hdr >> 8) & 0xFFu;
+            uint32_t cnt = (hdr >> 16) & 0x3FFFu;
+            uint32_t plen = (op == NVMTL_GFX11_PKT3_NOP && cnt == 0x3FFFu) ? 0u : (cnt + 1u);
+            if (op == NVMTL_GFX11_PKT3_SET_CONTEXT_REG) {
+                uint32_t base = NVMTL_GFX11_CONTEXT_REG_BASE + ((tampered[pos + 1u] & 0xFFFFu) << 2);
+                for (uint32_t j = 0u; j + 1u < plen; j++) {
+                    uint32_t r = base + j * 4u;
+                    if (r == NVMTL_R_0286CC_SPI_PS_INPUT_ENA) { tampered[pos + 2u + j] = bad; patched_ena = 1; }
+                }
+            }
+            pos += 1u + (size_t)plen;
+        }
+        CHECK(patched_ena && nvmtl_g1_exec_validate_ib(tampered, ib.ndw, 1, 0, &vi) != NVMTL_G1_EXEC_OK,
+              "validator rejects tampered SPI_PS_INPUT_ENA");
+
+        memcpy(tampered, buf, ib.ndw * sizeof(uint32_t));
+        pos = 0u;
+        while (pos < ib.ndw) {
+            uint32_t hdr = tampered[pos];
+            uint32_t op = (hdr >> 8) & 0xFFu;
+            uint32_t cnt = (hdr >> 16) & 0x3FFFu;
+            uint32_t plen = (op == NVMTL_GFX11_PKT3_NOP && cnt == 0x3FFFu) ? 0u : (cnt + 1u);
+            if (op == NVMTL_GFX11_PKT3_SET_CONTEXT_REG) {
+                uint32_t base = NVMTL_GFX11_CONTEXT_REG_BASE + ((tampered[pos + 1u] & 0xFFFFu) << 2);
+                for (uint32_t j = 0u; j + 1u < plen; j++) {
+                    uint32_t r = base + j * 4u;
+                    if (r == NVMTL_R_0286D0_SPI_PS_INPUT_ADDR) { tampered[pos + 2u + j] = bad; patched_addr = 1; }
+                }
+            }
+            pos += 1u + (size_t)plen;
+        }
+        CHECK(patched_addr && nvmtl_g1_exec_validate_ib(tampered, ib.ndw, 1, 0, &vi) != NVMTL_G1_EXEC_OK,
+              "validator rejects tampered SPI_PS_INPUT_ADDR");
+    }
+}
+
 int main(void)
 {
     test_phase9_meta_and_descriptors();
+    test_gfx11_spi_ps_input_invariant();
     test_multilayer_compositor_pass();
     test_format_blend_scissor_matrix();
     test_inter_draw_hazard_barriers();
