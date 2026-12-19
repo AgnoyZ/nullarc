@@ -2220,7 +2220,8 @@ VCN_TESTS = $(TEST_BIN_DIR)/test_rdna3_vcn_firmware \
         $(TEST_BIN_DIR)/test_phx_vcn_userclient_transport \
         $(TEST_BIN_DIR)/test_phx_vcn_enc_session \
         $(TEST_BIN_DIR)/test_phx_vp9 \
-        $(TEST_BIN_DIR)/test_phx_av1
+        $(TEST_BIN_DIR)/test_phx_av1 \
+        $(TEST_BIN_DIR)/test_phx_av1_vp9_hardening
 
 VT_REAL_SRCS = src/vcn/phx_vcn_userclient_transport.cpp src/vcn/phx_video_decoder.cpp \
         src/vcn/phx_h264_decoder.cpp src/vcn/phx_h264_vcn.cpp src/vcn/phx_h264_parser.cpp \
@@ -2263,6 +2264,9 @@ $(TEST_BIN_DIR)/test_phx_vp9: tests/test_phx_vp9.cpp src/vcn/phx_vp9_parser.cpp 
 
 $(TEST_BIN_DIR)/test_phx_av1: tests/test_phx_av1.cpp src/vcn/phx_av1_parser.cpp src/vcn/phx_av1_parser.h src/vcn/phx_av1_vcn.cpp src/vcn/phx_av1_vcn.h src/vcn/phx_av1_decoder.cpp src/vcn/phx_av1_decoder.h src/vcn/phx_av1_probs.cpp src/vcn/phx_av1_probs.h src/vcn/phx_vp9_probs.cpp src/vcn/phx_vcn_session.cpp src/vcn/phx_vcn_session.h src/vcn/phx_h264_decoder.h src/vcn/phx_h264_vcn.h src/vcn/phx_h264_vcn.cpp src/vcn/phx_hevc_vcn.cpp src/vcn/phx_hevc_vcn.h src/vcn/phx_hevc_parser.cpp src/vcn/phx_hevc_parser.h src/vcn/phx_bitstream.h src/amd/phx_vcn_msg.h | $(TEST_BIN_DIR)
 	$(CXX) $(CXXFLAGS) $(VCN_SAN) $(INCLUDES) tests/test_phx_av1.cpp src/vcn/phx_av1_parser.cpp src/vcn/phx_av1_vcn.cpp src/vcn/phx_av1_decoder.cpp src/vcn/phx_av1_probs.cpp src/vcn/phx_vp9_probs.cpp src/vcn/phx_vcn_session.cpp src/vcn/phx_h264_vcn.cpp src/vcn/phx_hevc_vcn.cpp src/vcn/phx_hevc_parser.cpp -o $@
+
+$(TEST_BIN_DIR)/test_phx_av1_vp9_hardening: tests/test_phx_av1_vp9_hardening.cpp tests/phx_vcn_fake_kernel.h src/vcn/phx_av1_parser.cpp src/vcn/phx_av1_parser.h src/vcn/phx_av1_vcn.cpp src/vcn/phx_av1_vcn.h src/vcn/phx_av1_decoder.cpp src/vcn/phx_av1_decoder.h src/vcn/phx_av1_probs.cpp src/vcn/phx_av1_probs.h src/vcn/phx_vp9_parser.cpp src/vcn/phx_vp9_parser.h src/vcn/phx_vp9_vcn.cpp src/vcn/phx_vp9_vcn.h src/vcn/phx_vp9_decoder.cpp src/vcn/phx_vp9_decoder.h src/vcn/phx_vp9_probs.cpp src/vcn/phx_vp9_probs.h src/vcn/phx_vcn_session.cpp src/vcn/phx_vcn_session.h src/vcn/phx_vcn_userclient_transport.cpp src/vcn/phx_vcn_userclient_transport.h src/vcn/phx_vcn_ring_transport.cpp src/vcn/phx_vcn_ring_transport.h src/vcn/phx_vcn_gpuvm_budget.h src/vcn/phx_vcn_coherent_arena.h src/vcn/phx_vt_routing.cpp src/vcn/phx_vt_routing.h src/vcn/phx_h264_decoder.h src/vcn/phx_h264_vcn.h src/vcn/phx_h264_vcn.cpp src/vcn/phx_hevc_vcn.cpp src/vcn/phx_hevc_vcn.h src/vcn/phx_hevc_parser.cpp src/vcn/phx_hevc_parser.h src/vcn/phx_bitstream.h src/amd/phx_vcn_msg.h | $(TEST_BIN_DIR)
+	$(CXX) $(CXXFLAGS) $(VCN_SAN) $(INCLUDES) tests/test_phx_av1_vp9_hardening.cpp src/vcn/phx_av1_parser.cpp src/vcn/phx_av1_vcn.cpp src/vcn/phx_av1_decoder.cpp src/vcn/phx_av1_probs.cpp src/vcn/phx_vp9_parser.cpp src/vcn/phx_vp9_vcn.cpp src/vcn/phx_vp9_decoder.cpp src/vcn/phx_vp9_probs.cpp src/vcn/phx_vcn_session.cpp src/vcn/phx_vcn_userclient_transport.cpp src/vcn/phx_vcn_ring_transport.cpp src/vcn/phx_vt_routing.cpp src/vcn/phx_h264_vcn.cpp src/vcn/phx_hevc_vcn.cpp src/vcn/phx_hevc_parser.cpp -framework IOKit -framework CoreFoundation -o $@
 
 $(TEST_BIN_DIR)/test_phx_vcn_enc_session: tests/test_phx_vcn_enc_session.cpp src/vcn/phx_vcn_enc_session.cpp src/vcn/phx_vcn_enc_session.h src/amd/phx_vcn_enc_msg.h src/vcn/phx_h264_parser.cpp src/vcn/phx_hevc_parser.cpp | $(TEST_BIN_DIR)
 	$(CXX) $(CXXFLAGS) $(VCN_SAN) $(INCLUDES) tests/test_phx_vcn_enc_session.cpp src/vcn/phx_vcn_enc_session.cpp src/vcn/phx_h264_parser.cpp src/vcn/phx_hevc_parser.cpp -o $@

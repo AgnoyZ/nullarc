@@ -160,6 +160,7 @@ struct Av1FrameHeader {
     uint32_t tileSizes[256] = {};
     uint32_t tileDataOffset = 0;
     uint32_t tileDataSize = 0;
+    uint32_t nextTileIdx = 0;
 
     // Quantization.
     uint8_t baseQIdx = 0;

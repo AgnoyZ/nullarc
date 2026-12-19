@@ -59,7 +59,10 @@ public:
     const SessionParams &sessionParams() const { return session_.params(); }
 
 private:
-    static constexpr uint32_t kNumSlots = 8u;
+    static constexpr uint32_t kNumRefSlots = 8u;
+    // 8 live reference slots + 1 active decode target slot so decoding a new frame when all
+    // 8 reference slots hold distinct frames does not exhaust the DPB with -EBUSY.
+    static constexpr uint32_t kNumDpbSlots = 9u;
     struct SlotState {
         Transport::Buffer buffer{};
         Surface surface{};
@@ -104,8 +107,8 @@ private:
     uint32_t picturesDecoded_ = 0;
     uint32_t framesOutput_ = 0;
     uint32_t sampleCounter_ = 0;
-    uint8_t refMap_[kNumSlots] = {0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f};
-    SlotState slots_[kNumSlots];
+    uint8_t refMap_[kNumRefSlots] = {0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f};
+    SlotState slots_[kNumDpbSlots];
     std::vector<TargetEntry> freeTargets_;
     std::vector<TargetEntry> freeDpbs_;
     Transport::Buffer bitstreamBuf_{};

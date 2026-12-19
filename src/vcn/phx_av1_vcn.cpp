@@ -36,15 +36,20 @@ bool buildAv1Message(const Av1SequenceHeader &seq, const Av1FrameHeader &h,
         return false;
     if (seq.bitDepth != 8 && seq.bitDepth != 10)
         return false;
-    if (h.frameType == 0 || h.frameType == 2)
-        ; // intra
-    if (h.frameWidth == 0 || h.frameHeight == 0 || h.upscaledWidth == 0)
+    if (h.frameWidth == 0 || h.frameHeight == 0 || h.upscaledWidth == 0 ||
+        h.upscaledWidth > seq.maxFrameWidth || h.frameHeight > seq.maxFrameHeight ||
+        seq.maxFrameWidth > 8192u || seq.maxFrameHeight > 8192u)
         return false;
     if (h.tileCols == 0 || h.tileRows == 0 ||
+        h.tileCols > kAv1MaxTileCols || h.tileRows > kAv1MaxTileRows ||
         static_cast<uint32_t>(h.tileCols) * h.tileRows > kAv1MaxNumTiles)
         return false;
     if (av1Version != kAv1Ver0 && av1Version != kAv1Ver1 && av1Version != kAv1Ver2)
         return false;
+    for (uint32_t i = 0; i < kAv1TotalRefsPerFrame; i++) {
+        if (h.refFrameIdx[i] >= kAv1NumRefFrames)
+            return false;
+    }
 
     const bool orderHint = seq.enableOrderHint && seq.orderHintBits > 0;
     const bool refreshFrameUpdate = h.refreshFrameFlags != 0;
@@ -219,14 +224,20 @@ bool buildAv1Message(const Av1SequenceHeader &seq, const Av1FrameHeader &h,
         fg.crOffset = src.crOffset;
         fg.bitDepthMinus8 = static_cast<uint8_t>(seq.bitDepth - 8);
         for (uint32_t i = 0; i < fg.numYPoints; i++) {
+            if (i > 0 && src.scalingPointsY[i][0] <= src.scalingPointsY[i - 1][0])
+                return false;
             fg.scalingPointsY[i][0] = src.scalingPointsY[i][0];
             fg.scalingPointsY[i][1] = src.scalingPointsY[i][1];
         }
         for (uint32_t i = 0; i < fg.numCbPoints; i++) {
+            if (i > 0 && src.scalingPointsCb[i][0] <= src.scalingPointsCb[i - 1][0])
+                return false;
             fg.scalingPointsCb[i][0] = src.scalingPointsCb[i][0];
             fg.scalingPointsCb[i][1] = src.scalingPointsCb[i][1];
         }
         for (uint32_t i = 0; i < fg.numCrPoints; i++) {
+            if (i > 0 && src.scalingPointsCr[i][0] <= src.scalingPointsCr[i - 1][0])
+                return false;
             fg.scalingPointsCr[i][0] = src.scalingPointsCr[i][0];
             fg.scalingPointsCr[i][1] = src.scalingPointsCr[i][1];
         }

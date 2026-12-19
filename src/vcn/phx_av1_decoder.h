@@ -63,7 +63,8 @@ public:
     const SessionParams &sessionParams() const { return session_.params(); }
 
 private:
-    static constexpr uint32_t kNumSlots = 8u;
+    static constexpr uint32_t kNumRefSlots = 8u;
+    static constexpr uint32_t kNumDpbSlots = 9u;   // 8 live references + 1 active decode target
     struct SlotState {
         Transport::Buffer buffer{};
         Surface surface{};
@@ -110,8 +111,8 @@ private:
     uint32_t picturesDecoded_ = 0;
     uint32_t framesOutput_ = 0;
     uint32_t sampleCounter_ = 0;
-    uint8_t refMap_[kNumSlots] = {0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f};
-    SlotState slots_[kNumSlots];
+    uint8_t refMap_[kNumRefSlots] = {0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f};
+    SlotState slots_[kNumDpbSlots];
     std::vector<TargetEntry> freeTargets_;
     std::vector<TargetEntry> freeDpbs_;
     Transport::Buffer bitstreamBuf_{};
