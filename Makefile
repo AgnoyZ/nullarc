@@ -52,6 +52,7 @@ TESTS = $(TEST_BIN_DIR)/test_rdna3_discovery_uma \
         $(TEST_BIN_DIR)/test_nmplugin_cache_integrity \
         $(TEST_BIN_DIR)/test_nmplugin_app_profile \
         $(TEST_BIN_DIR)/test_nmplugin_desc_array \
+        $(TEST_BIN_DIR)/test_nmplugin_tess_synth \
         $(TEST_BIN_DIR)/test_native_compute_backend \
         $(TEST_BIN_DIR)/test_native_compute_zerocopy \
         $(TEST_BIN_DIR)/test_air_nir_loader \
@@ -1202,6 +1203,7 @@ test: $(TESTS) build/phx_surface_accept
 	python3 -B tests/test_render_surface_clear.py
 	python3 -B tests/test_nmplugin_render_pass_integrity.py
 	python3 -B tests/test_nmplugin_release_logging.py
+	python3 -B tests/test_nmplugin_tess_wiring.py
 	python3 -B tests/test_nmplugin_ws_mark_once.py
 	python3 -B tests/test_windowserver_opt.py
 	python3 -B tests/test_nmplugin_surface_epoch.py
@@ -1627,6 +1629,22 @@ $(TEST_BIN_DIR)/test_nmplugin_vertex_amplification: tests/test_nmplugin_vertex_a
 .PHONY: test-nmplugin-vertex-amplification
 test-nmplugin-vertex-amplification: $(TEST_BIN_DIR)/test_nmplugin_vertex_amplification
 	./$(TEST_BIN_DIR)/test_nmplugin_vertex_amplification
+
+# Item 169: CPU-only tessellation synthesizer (TCS/VS SPIR-V) and patch-draw
+# bounds validation. Synthetic SPIR-V fixtures only: no Vulkan/Metal/GPU, no
+# shader cache read, and no live probe.
+$(TEST_BIN_DIR)/test_nmplugin_tess_synth: tests/test_nmplugin_tess_synth.c \
+        src/nmplugin/nvmtl_tess_synth.h src/nmplugin/nvmtl_tess_draw.h \
+        src/nmplugin/nvmtl_sample_positions.h Makefile | $(TEST_BIN_DIR)
+	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
+		-fno-sanitize-recover=all -fno-omit-frame-pointer -Isrc/nmplugin $< -o $@
+
+.PHONY: test-nmplugin-tess-synth test-nmplugin-tess-wiring
+test-nmplugin-tess-synth: $(TEST_BIN_DIR)/test_nmplugin_tess_synth
+	./$(TEST_BIN_DIR)/test_nmplugin_tess_synth
+
+test-nmplugin-tess-wiring:
+	python3 -B tests/test_nmplugin_tess_wiring.py
 
 # Item 76 translator pipeline: pinned-source build script, LGPL patch series,
 # and (when a candidate dylib is staged) CPU-only B-29/B-36 SPIR-V translation.
