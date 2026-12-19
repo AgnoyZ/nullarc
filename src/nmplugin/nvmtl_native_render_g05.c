@@ -896,6 +896,15 @@ nvmtl_gfx11_render_status nvmtl_g05_validate_pass_ib(const uint32_t *ib, size_t 
                     info->scissor_writes++;
                 } else if (r == NVMTL_R_028780_CB_BLEND0_CONTROL) {
                     info->blend_writes++;
+                } else if (r == NVMTL_R_0283D0_PA_SC_VRS_OVERRIDE_CNTL) {
+                    if (!saw_draw_yet) {
+                        /* Must disable VRS override & VRS surface (PASSTHRU + 1x1 + VRS_SURFACE_ENABLE=0 -> 0)
+                         * so textured draws never inherit RADV's 2x2 flat-shading VRS override. */
+                        if (v != 0u)
+                            return fail_g05(info, (uint32_t)pos,
+                                            "PA_SC_VRS_OVERRIDE_CNTL non-zero (must disable coarse VRS override)");
+                        info->saw_vrs_override_1x1 = 1;
+                    }
                 }
             }
             break;
@@ -940,6 +949,13 @@ nvmtl_gfx11_render_status nvmtl_g05_validate_pass_ib(const uint32_t *ib, size_t 
                             return fail_g05(info, (uint32_t)pos, "SPI_ATTRIBUTE_RING_SIZE written after draw");
                         if ((v & NVMTL_S_03111C_L1_POLICY(3u)) != 0u) info->saw_attr_ring_size = 1;
                     }
+                } else if (r == NVMTL_R_03098C_GE_VRS_RATE) {
+                    if (!saw_draw_yet) {
+                        if (v != 0u)
+                            return fail_g05(info, (uint32_t)pos,
+                                            "GE_VRS_RATE non-zero (must program 1x1 per-draw VRS rate)");
+                        info->saw_ge_vrs_rate_1x1 = 1;
+                    }
                 }
             }
             break;
@@ -977,6 +993,9 @@ nvmtl_gfx11_render_status nvmtl_g05_validate_pass_ib(const uint32_t *ib, size_t 
 
     if (!info->saw_pre_draw_tex_inv)
         return fail_g05(info, (uint32_t)ndw, "G0.5 IB missing pre-draw ACQUIRE_MEM texture/L1/L2 invalidation");
+    if (!info->saw_vrs_override_1x1 || !info->saw_ge_vrs_rate_1x1)
+        return fail_g05(info, (uint32_t)ndw,
+                        "G0.5 IB missing pre-draw VRS 1x1 reset (PA_SC_VRS_OVERRIDE_CNTL / GE_VRS_RATE)");
     if (!info->saw_vgt_flush)
         return fail_g05(info, (uint32_t)ndw, "G0.5 IB missing post-draw VGT_FLUSH teardown event");
 
