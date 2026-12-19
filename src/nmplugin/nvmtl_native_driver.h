@@ -286,12 +286,26 @@ int nvmtl_vk_native_render_optin_process(void);
  * the existing RADV submission. On -1 the exact fallback reason is counted in the runtime telemetry. */
 int nvmtl_vk_native_render_commit(nvmtl_g1_runtime_capture *cap, nvmtl_drv_complete_fn on_complete, void *user);
 
-/* 1 when compute, blit, or native render opt-in is active on this process.
+/* ---- Item 171: opt-in native render G2 3D offscreen backend (NVMTL_RENDER_G2=1 / NVMTL_RENDER_G2_ENABLE=1) -- */
+
+struct nvmtl_g2_runtime_capture;
+typedef struct nvmtl_g2_runtime_capture nvmtl_g2_runtime_capture;
+
+/* 1 when the strict G2 opt-in contract holds for this process: the G1 render opt-in contract
+ * (NVMTL_RENDER_BACKEND=native, exact NVMTL_RENDER_ALLOW_PROC match, NVMTL_NO_NATIVE_RENDER != "1")
+ * AND NVMTL_RENDER_G2=1 (or the NVMTL_RENDER_G2_ENABLE=1 alias). Cached; default OFF even when G1 is on. */
+int nvmtl_vk_native_render_g2_optin_process(void);
+
+/* Try to compile/encode/submit a captured offscreen G2 3D render pass on IP_GFX. Returns 0 when submitted
+ * natively, or -1 to fall back to RADV with G2 telemetry updated (zero GPU submission on refusal). */
+int nvmtl_vk_native_render_g2_commit(nvmtl_g2_runtime_capture *cap, nvmtl_drv_complete_fn on_complete, void *user);
+
+/* 1 when compute, blit, or native render (G1 or G2) opt-in is active on this process.
  * Used for P0 persistent VMID B BO allocation and RADV <-> Native coherence boundaries. */
 static inline int nvmtl_vk_native_any_optin_process(void)
 {
     return nvmtl_vk_native_optin_process() || nvmtl_vk_native_blit_optin_process() ||
-           nvmtl_vk_native_render_optin_process();
+           nvmtl_vk_native_render_optin_process() || nvmtl_vk_native_render_g2_optin_process();
 }
 
 nvmtl_drv_blit_rec *nvmtl_vk_native_blit_rec_new(void);

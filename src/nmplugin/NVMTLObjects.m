@@ -17,6 +17,7 @@ static int nvmtl_phoenix_color_gtt(uint32_t format, uint32_t type);
 #include "nvmtl_native_render_g1_shadow.h"
 #include "nvmtl_native_render_g1_runtime.h"
 #include "nvmtl_tess_draw.h"
+#include "nvmtl_native_render_g2_runtime.h"
 #import <objc/runtime.h>
 #import <objc/message.h>
 static int nvmtl_trace_on(void);
@@ -2812,6 +2813,9 @@ unsigned nvmtl_apps1_resolve_miss, nvmtl_apps1_resolve_extra, nvmtl_apps1_ds_res
     BOOL _dumpPso;
     @public nvmtl_g1_shadow_encoder_t *_g1Shadow; /* G1b read-only shadow dry-run profiler (NULL unless NVMTL_RENDER_SHADOW_PROFILE=1) */
     @public nvmtl_g1_runtime_capture *_g1Cap;     /* Item 166: opt-in G1a native render capture (NULL unless NVMTL_RENDER_BACKEND=native) */
+    @public nvmtl_g2_runtime_capture *_g2Cap;     /* Item 171: opt-in G2 3D native render capture (NULL unless NVMTL_RENDER_G2=1) */
+    uint32_t _stencilRefF, _stencilRefB;          /* G2 3D stencil reference tracking */
+    int _depthClipClamp;                          /* G2 3D depth clip mode: 0=clip, 1=clamp */
 }
 - (void)nvmtlDumpBoundFragmentBuffers;
 @end
@@ -3082,6 +3086,177 @@ static void nvmtl_g1_capture_bind_buffer(nvmtl_g1_runtime_capture *cap,
         nvmtl_g1_runtime_capture_set_vertex_buffer(cap, slot, va_b, va_a, nb->_nativeBuf, (uint64_t)nb->_b.size, off);
 }
 
+/* ---- Item 171: Native Render G2 3D Offscreen Capture Helpers ----
+ * Allocated per NVMTLRenderCommandEncoder ONLY when the strict G2 opt-in gate is active (default OFF,
+ * independent of G1). Mirrors 3D pass attachments and fixed-function state into the pure-C G2 capture;
+ * any unsupported state fails closed to the untouched RADV path at commit. */
+static void nvmtl_g2_fill_color_att(NVMTLTexture *t,
+                                    MTLRenderPassColorAttachmentDescriptor *ca,
+                                    nvmtl_g2_runtime_color_attachment *out)
+{
+    memset(out, 0, sizeof *out);
+    if (!t || !ca) return;
+    out->width = (uint32_t)[t width];
+    out->height = (uint32_t)[t height];
+    out->format = (uint32_t)t.pixelFormat;
+    out->sample_count = (uint32_t)t.sampleCount;
+    if (out->sample_count == 0u) out->sample_count = 1u;
+    out->load_action = (uint32_t)ca.loadAction;
+    out->store_action = (uint32_t)ca.storeAction;
+    out->has_resolve = (ca.resolveTexture != nil) ? 1 : 0;
+    MTLClearColor cc = ca.clearColor;
+    out->clear_color[0] = (float)cc.red;
+    out->clear_color[1] = (float)cc.green;
+    out->clear_color[2] = (float)cc.blue;
+    out->clear_color[3] = (float)cc.alpha;
+    /* Only buffer-backed linear native VMID B surfaces are eligible (views fail closed). */
+    if (t->_parent || t->_viewParent) return;
+    NVMTLBuffer *bb = t->_backBuf;
+    if (!bb || !bb->_nativeBuf || bb->_b.size <= t->_backOff) return;
+    const uint64_t nbva = nvmtl_vk_native_buf_va(bb->_nativeBuf);
+    const uint64_t rem = (uint64_t)(bb->_b.size - t->_backOff);
+    out->native_buf = bb->_nativeBuf;
+    out->native_buf_va = nbva;
+    out->native_buf_size = (uint64_t)bb->_b.size;
+    out->gpu_va = nbva + (uint64_t)t->_backOff;
+    out->vmid_a_va = nvmtl_vk_buffer_address(&bb->_b) + (uint64_t)t->_backOff;
+    out->pitch_bytes = (uint32_t)t->_backBPR;
+    uint64_t span = (uint64_t)out->pitch_bytes * (uint64_t)out->height;
+    if (span == 0ull || span > rem) span = rem;
+    out->vmid_a_bytes = span;
+}
+
+static void nvmtl_g2_fill_depth_plane(NVMTLTexture *t,
+                                      uint64_t *gpu_va, uint64_t *va_a, uint64_t *va_a_bytes,
+                                      void **native_buf, uint64_t *native_buf_va, uint64_t *native_buf_size)
+{
+    *gpu_va = 0ull; *va_a = 0ull; *va_a_bytes = 0ull;
+    *native_buf = NULL; *native_buf_va = 0ull; *native_buf_size = 0ull;
+    if (!t || t->_parent || t->_viewParent) return;
+    NVMTLBuffer *bb = t->_backBuf;
+    if (!bb || !bb->_nativeBuf || bb->_b.size <= t->_backOff) return;
+    const uint64_t nbva = nvmtl_vk_native_buf_va(bb->_nativeBuf);
+    const uint64_t rem = (uint64_t)(bb->_b.size - t->_backOff);
+    *native_buf = bb->_nativeBuf;
+    *native_buf_va = nbva;
+    *native_buf_size = (uint64_t)bb->_b.size;
+    *gpu_va = nbva + (uint64_t)t->_backOff;
+    *va_a = nvmtl_vk_buffer_address(&bb->_b) + (uint64_t)t->_backOff;
+    uint64_t span = (uint64_t)t->_backBPR * (uint64_t)[t height];
+    if (span == 0ull || span > rem) span = rem;
+    *va_a_bytes = span;
+}
+
+static void nvmtl_g2_runtime_capture_pass(NVMTLRenderCommandEncoder *e,
+                                          MTLRenderPassDescriptor *d,
+                                          BOOL hasPriorEnc)
+{
+    if (!e || !d || !nvmtl_g2_runtime_enabled()) return;
+    if (e->_cb) e->_cb->_nativeRenderG2Used = YES;
+    nvmtl_g2_runtime_capture *cap = nvmtl_g2_runtime_capture_create();
+    e->_g2Cap = cap;
+    if (!cap) return;
+
+    uint32_t ncol = 0u;
+    for (uint32_t i = 0u; i < NVMTL_NCOL; i++) {
+        if (d.colorAttachments[i].texture) ncol++;
+    }
+    const NSUInteger customSamples = [d getSamplePositions:NULL count:0];
+    nvmtl_g2_runtime_capture_set_pass_info(
+        cap,
+        ncol,
+        d.depthAttachment.texture != nil ? 1 : 0,
+        d.stencilAttachment.texture != nil ? 1 : 0,
+        customSamples > 0 ? 1 : 0,
+        (uint32_t)d.renderTargetWidth,
+        (uint32_t)d.renderTargetHeight,
+        (uint32_t)d.renderTargetArrayLength,
+        d.visibilityResultBuffer != nil ? 1 : 0,
+        hasPriorEnc ? 1 : 0);
+
+    for (uint32_t i = 0u; i < NVMTL_NCOL && i < NVMTL_G2_RUNTIME_MAX_COLOR_TARGETS; i++) {
+        MTLRenderPassColorAttachmentDescriptor *ca = d.colorAttachments[i];
+        if (!ca || !ca.texture) continue;
+        nvmtl_g2_runtime_color_attachment g2ca;
+        if ([(id)ca.texture isKindOfClass:[NVMTLTexture class]]) {
+            nvmtl_g2_fill_color_att((NVMTLTexture *)ca.texture, ca, &g2ca);
+        } else {
+            memset(&g2ca, 0, sizeof g2ca);
+            g2ca.width = (uint32_t)ca.texture.width;
+            g2ca.height = (uint32_t)ca.texture.height;
+            g2ca.format = (uint32_t)ca.texture.pixelFormat;
+            g2ca.sample_count = (uint32_t)(ca.texture.sampleCount ? ca.texture.sampleCount : 1u);
+            g2ca.load_action = (uint32_t)ca.loadAction;
+            g2ca.store_action = (uint32_t)ca.storeAction;
+            g2ca.has_resolve = (ca.resolveTexture != nil) ? 1 : 0;
+        }
+        nvmtl_g2_runtime_capture_set_color_attachment(cap, i, &g2ca);
+    }
+
+    id<MTLTexture> dt = d.depthAttachment.texture;
+    id<MTLTexture> st = d.stencilAttachment.texture;
+    if (dt || st) {
+        nvmtl_g2_runtime_depth_attachment da;
+        memset(&da, 0, sizeof da);
+        da.present = 1;
+        id<MTLTexture> dm = dt ? dt : st;
+        da.width = (uint32_t)dm.width;
+        da.height = (uint32_t)dm.height;
+        da.sample_count = (uint32_t)(dm.sampleCount ? dm.sampleCount : 1u);
+        da.format = dt ? (uint32_t)dt.pixelFormat : 0u;
+        da.stencil_format = st ? (uint32_t)st.pixelFormat : 0u;
+        da.load_action = dt ? (uint32_t)d.depthAttachment.loadAction : 0u;
+        da.store_action = dt ? (uint32_t)d.depthAttachment.storeAction : 0u;
+        da.stencil_load_action = st ? (uint32_t)d.stencilAttachment.loadAction : 0u;
+        da.stencil_store_action = st ? (uint32_t)d.stencilAttachment.storeAction : 0u;
+        da.clear_depth = (float)d.depthAttachment.clearDepth;
+        da.clear_stencil = (uint8_t)((uint32_t)d.stencilAttachment.clearStencil & 0xFFu);
+        da.has_resolve = ((dt && d.depthAttachment.resolveTexture != nil) ||
+                          (st && d.stencilAttachment.resolveTexture != nil)) ? 1 : 0;
+        da.stencil_separate = (dt && st && dt != st) ? 1 : 0;
+        if (dt && [(id)dt isKindOfClass:[NVMTLTexture class]]) {
+            nvmtl_g2_fill_depth_plane((NVMTLTexture *)dt, &da.z_gpu_va, &da.z_vmid_a_va, &da.z_vmid_a_bytes,
+                                      &da.z_native_buf, &da.z_native_buf_va, &da.z_native_buf_size);
+        }
+        if (da.stencil_separate && st && [(id)st isKindOfClass:[NVMTLTexture class]]) {
+            nvmtl_g2_fill_depth_plane((NVMTLTexture *)st, &da.stencil_gpu_va, &da.stencil_vmid_a_va,
+                                      &da.stencil_vmid_a_bytes, &da.stencil_native_buf,
+                                      &da.stencil_native_buf_va, &da.stencil_native_buf_size);
+        }
+        nvmtl_g2_runtime_capture_set_depth_attachment(cap, &da);
+    }
+    const float zero_blend[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    nvmtl_g2_runtime_capture_set_blend_color(cap, zero_blend);
+}
+
+/*
+ * G2 capture binding helper for buffer slots.
+ */
+static void nvmtl_g2_capture_bind_buffer(nvmtl_g2_runtime_capture *cap,
+                                         int is_fragment,
+                                         uint32_t slot,
+                                         NVMTLBuffer *nb,
+                                         uint64_t off,
+                                         uint32_t stride)
+{
+    if (!cap || !nb) return;
+    const uint64_t va_b = nb->_nativeBuf ? (nvmtl_vk_native_buf_va(nb->_nativeBuf) + off) : 0ull;
+    const uint64_t va_a = nvmtl_vk_buffer_address(&nb->_b) + off;
+    if (is_fragment)
+        nvmtl_g2_runtime_capture_set_fragment_buffer(cap, slot, va_b, va_a, nb->_nativeBuf,
+                                                     (uint64_t)nb->_b.size, off);
+    else
+        nvmtl_g2_runtime_capture_set_vertex_buffer(cap, slot, va_b, va_a, nb->_nativeBuf,
+                                                   (uint64_t)nb->_b.size, off, stride);
+}
+
+/* Current dynamic vertex stride for a buffer slot (0 = unset/static). */
+static inline uint32_t nvmtl_capture_vstride(const NVMTLRenderCommandEncoder *e, NSUInteger i)
+{
+    if (!e || i >= NVMTL_NVIN) return 0u;
+    return ((e->_vstrideSet & (1u << i)) != 0u) ? e->_vstride[i] : 0u;
+}
+
 @implementation NVMTLRenderCommandEncoder
 - (void)dealloc {
     if (_g1Shadow) {
@@ -3091,6 +3266,10 @@ static void nvmtl_g1_capture_bind_buffer(nvmtl_g1_runtime_capture *cap,
     if (_g1Cap) {
         nvmtl_g1_runtime_capture_destroy(_g1Cap);
         _g1Cap = NULL;
+    }
+    if (_g2Cap) {
+        nvmtl_g2_runtime_capture_destroy(_g2Cap);
+        _g2Cap = NULL;
     }
 }
 - (NSUInteger)tileWidth { return 0; }
@@ -3454,6 +3633,39 @@ static BOOL nvmtl_pixel_sampler_update(NSMutableDictionary *states, NSString *in
         const char *pair = ([ff isKindOfClass:[NVMTLFunction class]] && ff->_air.length) ? ff->_air.UTF8String : NULL;
         nvmtl_g1_runtime_capture_set_pipeline(_g1Cap, &gpd, vair, pair);
     }
+    if (_g2Cap) {
+        nvmtl_g2_runtime_pipeline g2pd;
+        memset(&g2pd, 0, sizeof g2pd);
+        MTLRenderPipelineDescriptor *g2rpd = p->_descriptor;
+        uint32_t g2cnt = 0u;
+        for (uint32_t ci = 0u; ci < NVMTL_NCOL && ci < 8u; ci++) {
+            MTLRenderPipelineColorAttachmentDescriptor *ca = g2rpd ? g2rpd.colorAttachments[ci] : nil;
+            if (!ca || ca.pixelFormat == MTLPixelFormatInvalid) continue;
+            g2cnt++;
+            if (ci < NVMTL_G2_RUNTIME_MAX_COLOR_TARGETS) {
+                g2pd.color_pixel_format[ci] = (uint32_t)ca.pixelFormat;
+                g2pd.color_write_mask[ci] = (uint32_t)ca.writeMask;
+                g2pd.color_blending_enabled[ci] = ca.blendingEnabled ? 1u : 0u;
+                g2pd.color_rgb_op[ci] = (uint32_t)ca.rgbBlendOperation;
+                g2pd.color_alpha_op[ci] = (uint32_t)ca.alphaBlendOperation;
+                g2pd.color_src_rgb[ci] = (uint32_t)ca.sourceRGBBlendFactor;
+                g2pd.color_dst_rgb[ci] = (uint32_t)ca.destinationRGBBlendFactor;
+                g2pd.color_src_alpha[ci] = (uint32_t)ca.sourceAlphaBlendFactor;
+                g2pd.color_dst_alpha[ci] = (uint32_t)ca.destinationAlphaBlendFactor;
+            }
+        }
+        g2pd.color_attachment_count = g2cnt;
+        g2pd.sample_count = g2rpd ? (uint32_t)g2rpd.rasterSampleCount : 1u;
+        g2pd.has_tessellation = (p->_p.tess != 0u) ? 1 : 0;
+        g2pd.has_fbfetch = (p->_p.fetch_mask != 0u) ? 1 : 0;
+        g2pd.has_storage_write = (p->_p.stex_hi[1] != 0u) ? 1 : 0;
+        g2pd.has_vertex_descriptor = (p->_p.vin_mask != 0u) ? 1 : 0;
+        NVMTLFunction *g2vf = p->_linkedVert ?: (NVMTLFunction *)p->_descriptor.vertexFunction;
+        NVMTLFunction *g2ff = p->_linkedFrag ?: (NVMTLFunction *)p->_descriptor.fragmentFunction;
+        const char *g2vair = ([g2vf isKindOfClass:[NVMTLFunction class]] && g2vf->_air.length) ? g2vf->_air.UTF8String : NULL;
+        const char *g2pair = ([g2ff isKindOfClass:[NVMTLFunction class]] && g2ff->_air.length) ? g2ff->_air.UTF8String : NULL;
+        nvmtl_g2_runtime_capture_set_pipeline(_g2Cap, &g2pd, g2vair, g2pair);
+    }
     if (_cb->_c.pt_open && _cb->_c.pt_pool) {
         static const char kPtHash = 0; NSNumber *hn = objc_getAssociatedObject(p, &kPtHash);
         if (!hn) {
@@ -3497,6 +3709,9 @@ static BOOL nvmtl_pixel_sampler_update(NSMutableDictionary *states, NSString *in
         if (i < NVMTL_G1_MAX_VERTEX_BUFFERS) nvmtl_g1_capture_bind_buffer(_g1Cap, 0, (uint32_t)i, nb, (uint64_t)off);
         else nvmtl_g1_runtime_capture_note_ineligible(_g1Cap, NVMTL_G1_FB_UNSUPPORTED_LAYOUT);
     }
+    if (_g2Cap) {
+        nvmtl_g2_capture_bind_buffer(_g2Cap, 0, (uint32_t)i, nb, (uint64_t)off, nvmtl_capture_vstride(self, i));
+    }
 }
 - (void)setVertexAccelerationStructure:(id<MTLAccelerationStructure>)as atBufferIndex:(NSUInteger)i {
     if (!_cb) return;
@@ -3538,6 +3753,9 @@ static BOOL nvmtl_pixel_sampler_update(NSMutableDictionary *states, NSString *in
         if (i < NVMTL_G1_MAX_VERTEX_BUFFERS) nvmtl_g1_capture_bind_buffer(_g1Cap, 1, (uint32_t)i, nb, (uint64_t)off);
         else nvmtl_g1_runtime_capture_note_ineligible(_g1Cap, NVMTL_G1_FB_UNSUPPORTED_LAYOUT);
     }
+    if (_g2Cap) {
+        nvmtl_g2_capture_bind_buffer(_g2Cap, 1, (uint32_t)i, nb, (uint64_t)off, 0u);
+    }
 }
 static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, size_t *off);
 - (void)nvmtlBindBytes:(const void *)bytes length:(NSUInteger)len atIndex:(NSUInteger)i set:(uint32_t)set {
@@ -3562,6 +3780,10 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
             nvmtl_g1_capture_bind_buffer(_g1Cap, set == NVMTL_SET_FRAGMENT, (uint32_t)i, nb, (uint64_t)roff);
         else
             nvmtl_g1_runtime_capture_note_ineligible(_g1Cap, NVMTL_G1_FB_UNSUPPORTED_LAYOUT);
+    }
+    if (_g2Cap && (set == NVMTL_SET_VERTEX || set == NVMTL_SET_FRAGMENT)) {
+        nvmtl_g2_capture_bind_buffer(_g2Cap, set == NVMTL_SET_FRAGMENT, (uint32_t)i, nb, (uint64_t)roff,
+                                     (set == NVMTL_SET_VERTEX) ? nvmtl_capture_vstride(self, i) : 0u);
     }
 }
 - (void)setVertexBytes:(const void *)b length:(NSUInteger)l atIndex:(NSUInteger)i { [self nvmtlBindBytes:b length:l atIndex:i set:NVMTL_SET_VERTEX]; }
@@ -3670,6 +3892,16 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
                                              0, 0, (uint32_t)count, (uint32_t)instances, 0ull, 0ull,
                                              (uint64_t)start, (uint64_t)baseInstance);
     }
+    if (_g2Cap) {
+        nvmtl_g2_runtime_draw_desc g2dd;
+        memset(&g2dd, 0, sizeof g2dd);
+        g2dd.mtl_prim_type = (uint32_t)type;
+        g2dd.instance_count = (uint32_t)instances;
+        g2dd.vertex_count = (uint32_t)count;
+        g2dd.vertex_start = (uint64_t)start;
+        g2dd.base_instance = (uint64_t)baseInstance;
+        nvmtl_g2_runtime_capture_record_draw(_g2Cap, &g2dd);
+    }
 }
 - (int)nvmtlVertexInputs {
     if (_ps && _ps->_p.tess) { static int said; if (said++ < 8) nvlog("tess: a primitive draw on a tessellation pipeline (%s) — NOT drawn "
@@ -3769,6 +4001,19 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
                                              ind ? 1u : (uint32_t)count, ind ? 1u : (uint32_t)instances,
                                              0ull, 0ull, (uint64_t)start, (uint64_t)base);
     }
+    if (_g2Cap) {
+        nvmtl_g2_runtime_draw_desc g2dd;
+        memset(&g2dd, 0, sizeof g2dd);
+        g2dd.mtl_prim_type = (uint32_t)NVMTL_G2_MTL_PRIM_TRIANGLE;
+        g2dd.indexed = indexed ? 1 : 0;
+        g2dd.indirect = ind != nil ? 1 : 0;
+        g2dd.tessellation = 1;
+        g2dd.vertex_count = (uint32_t)(count ? count : 1u);
+        g2dd.instance_count = (uint32_t)(instances ? instances : 1u);
+        g2dd.vertex_start = (uint64_t)start;
+        g2dd.base_instance = (uint64_t)base;
+        nvmtl_g2_runtime_capture_record_draw(_g2Cap, &g2dd);
+    }
 }
 - (void)drawPatches:(NSUInteger)n patchStart:(NSUInteger)start patchCount:(NSUInteger)count patchIndexBuffer:(id<MTLBuffer>)pib
     patchIndexBufferOffset:(NSUInteger)pibOff instanceCount:(NSUInteger)instances baseInstance:(NSUInteger)base {
@@ -3828,6 +4073,7 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
     [self nvmtlBeginVisibility];
     if (_g1Shadow) nvmtl_g1_shadow_encoder_note_visibility_or_counter(_g1Shadow, 1, 0);
     if (_g1Cap) nvmtl_g1_runtime_capture_note_visibility_or_counter(_g1Cap, 1, 0);
+    if (_g2Cap) nvmtl_g2_runtime_capture_note_visibility_or_counter(_g2Cap, 1, 0);
 }
 - (void)endEncoding {
     if (_g1Shadow) {
@@ -3845,6 +4091,17 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
             nvmtl_g1_runtime_capture_destroy(_g1Cap);
         }
         _g1Cap = NULL;
+    }
+    if (_g2Cap) {
+        nvmtl_g2_runtime_capture_end(_g2Cap);
+        if (_cb && !_cb->_nativeRenderG2) {
+            _cb->_nativeRenderG2 = _g2Cap;
+        } else {
+            if (_cb && _cb->_nativeRenderG2)
+                nvmtl_g2_runtime_capture_note_ineligible(_cb->_nativeRenderG2, NVMTL_G2_FB_UNSUPPORTED_STATE);
+            nvmtl_g2_runtime_capture_destroy(_g2Cap);
+        }
+        _g2Cap = NULL;
     }
     _cb->_nEnd++;
     if (_dumpPso) { _dumpPso = NO; [self nvmtlDumpBoundFragmentBuffers]; }
@@ -3919,6 +4176,10 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
         nvmtl_g1_viewport gvp = { _vp[0], _vp[1], _vp[2], _vp[3], _vp[4], _vp[5] };
         nvmtl_g1_runtime_capture_set_viewport(_g1Cap, &gvp);
     }
+    if (_g2Cap) {
+        nvmtl_g2_viewport_t g2vp = { _vp[0], _vp[1], _vp[2], _vp[3], _vp[4], _vp[5] };
+        nvmtl_g2_runtime_capture_set_viewport(_g2Cap, &g2vp);
+    }
 }
 - (void)setViewports:(const MTLViewport *)v count:(NSUInteger)n { if (v && n) [self setViewport:v[0]]; }
 - (void)setScissorRects:(const MTLScissorRect *)r count:(NSUInteger)n { if (r && n) [self setScissorRect:r[0]]; }
@@ -3933,16 +4194,32 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
         nvmtl_g1_scissor gsc = { (uint32_t)r.x, (uint32_t)r.y, (uint32_t)r.width, (uint32_t)r.height };
         nvmtl_g1_runtime_capture_set_scissor(_g1Cap, &gsc);
     }
+    if (_g2Cap) {
+        nvmtl_g2_scissor_t g2sc = { (uint32_t)r.x, (uint32_t)r.y, (uint32_t)r.width, (uint32_t)r.height };
+        nvmtl_g2_runtime_capture_set_scissor(_g2Cap, &g2sc);
+    }
     if (!_begun) return;
     nvmtl_vk_cmd_set_scissor(&_cb->_c, (int32_t)r.x, (int32_t)r.y, (uint32_t)r.width, (uint32_t)r.height);
 }
 - (void)setCullMode:(MTLCullMode)mode {
     _cull = (_cull & 4) | (mode == MTLCullModeFront ? 1 : mode == MTLCullModeBack ? 2 : 0);
     if (_begun) nvmtl_vk_cmd_set_cull(&_cb->_c, _cull);
+    if (_g2Cap) {
+        uint32_t g2cull = NVMTL_G2_MTL_CULL_NONE;
+        if (mode == MTLCullModeFront) g2cull = NVMTL_G2_MTL_CULL_FRONT;
+        else if (mode == MTLCullModeBack) g2cull = NVMTL_G2_MTL_CULL_BACK;
+        nvmtl_g2_runtime_capture_set_cull_mode(_g2Cap, g2cull);
+    }
 }
 - (void)setFrontFacingWinding:(MTLWinding)w {
     _cull = (_cull & 3) | (w == MTLWindingCounterClockwise ? 4 : 0);
     if (_begun) nvmtl_vk_cmd_set_cull(&_cb->_c, _cull);
+    if (_g2Cap) {
+        const uint32_t rw = (uint32_t)w;
+        const uint32_t g2w = (rw == 0u) ? NVMTL_G2_MTL_WINDING_CW :
+                             ((rw == 1u) ? NVMTL_G2_MTL_WINDING_CCW : rw);
+        nvmtl_g2_runtime_capture_set_front_facing_winding(_g2Cap, g2w);
+    }
 }
 - (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)icb withRange:(NSRange)r {
     NVMTLIndirectCommandBuffer *b = (NVMTLIndirectCommandBuffer *)icb;
@@ -3973,6 +4250,8 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
     nvlog("executeCommandsInBuffer: replayed %lu of %lu slot(s)", (unsigned long)n, (unsigned long)r.length);
 }
 - (void)setDepthClipMode:(MTLDepthClipMode)mode {
+    _depthClipClamp = (mode == MTLDepthClipModeClamp) ? 1 : 0;
+    if (_g2Cap) nvmtl_g2_runtime_capture_set_depth_clip_mode(_g2Cap, (uint32_t)mode);
     if (nvmtl_vk_cmd_set_depth_clip(&_cb->_c, mode == MTLDepthClipModeClip))
         nvlog("setDepthClipMode:%lu REFUSED — VK_EXT_depth_clip_enable is not enabled on this device",
               (unsigned long)mode);
@@ -3980,6 +4259,7 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
 - (void)setTriangleFillMode:(MTLTriangleFillMode)mode {
     if (_g1Shadow) nvmtl_g1_shadow_encoder_set_raster_flags(_g1Shadow, mode == MTLTriangleFillModeLines ? 1 : 0, -1);
     if (_g1Cap) nvmtl_g1_runtime_capture_set_raster_flags(_g1Cap, mode == MTLTriangleFillModeLines ? 1 : 0, -1);
+    if (_g2Cap) nvmtl_g2_runtime_capture_set_line_fill(_g2Cap, mode == MTLTriangleFillModeLines ? 1 : 0);
     if (nvmtl_vk_cmd_set_polygon_mode(&_cb->_c, mode == MTLTriangleFillModeLines))
         nvlog("setTriangleFillMode:%lu REFUSED — VK_EXT_extended_dynamic_state3 is not enabled on this device",
               (unsigned long)mode);
@@ -3998,6 +4278,34 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
         const int dw = (_ds && _ds->_write != 0) ? 1 : 0;
         const int st = (_ds && _ds->_stencil != 0) ? 1 : 0;
         nvmtl_g1_runtime_capture_set_depth_stencil(_g1Cap, dt, dw, st);
+    }
+    if (_g2Cap) {
+        if (!_ds) {
+            nvmtl_g2_runtime_capture_set_depth_stencil(_g2Cap, NULL);
+        } else {
+            nvmtl_g2_runtime_depth_stencil gd;
+            memset(&gd, 0, sizeof gd);
+            gd.depth_write_enable = _ds->_write ? 1u : 0u;
+            gd.depth_compare_function = (uint32_t)_ds->_compare;
+            gd.stencil_active = _ds->_stencil ? 1u : 0u;
+            gd.backface_stencil_enable = (memcmp(_ds->_sf, _ds->_sb, sizeof _ds->_sf) != 0) ? 1u : 0u;
+            gd.front_compare = _ds->_sf[0];
+            gd.front_fail = _ds->_sf[1];
+            gd.front_depth_fail = _ds->_sf[2];
+            gd.front_pass = _ds->_sf[3];
+            gd.front_read_mask = _ds->_sf[4];
+            gd.front_write_mask = _ds->_sf[5];
+            gd.back_compare = _ds->_sb[0];
+            gd.back_fail = _ds->_sb[1];
+            gd.back_depth_fail = _ds->_sb[2];
+            gd.back_pass = _ds->_sb[3];
+            gd.back_read_mask = _ds->_sb[4];
+            gd.back_write_mask = _ds->_sb[5];
+            gd.front_reference = _stencilRefF;
+            gd.back_reference = _stencilRefB;
+            gd.depth_clip_clamp = _depthClipClamp ? 1u : 0u;
+            nvmtl_g2_runtime_capture_set_depth_stencil(_g2Cap, &gd);
+        }
     }
 }
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)type indexCount:(NSUInteger)count indexType:(MTLIndexType)it
@@ -4029,6 +4337,24 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
                                              1, 0, (uint32_t)count, (uint32_t)instances, iba, ibva,
                                              (uint64_t)baseVertex, (uint64_t)baseInstance);
     }
+    if (_g2Cap) {
+        nvmtl_g2_runtime_draw_desc g2dd;
+        memset(&g2dd, 0, sizeof g2dd);
+        g2dd.mtl_prim_type = (uint32_t)type;
+        g2dd.mtl_index_type = (it == MTLIndexTypeUInt32) ? NVMTL_G2_MTL_INDEX_UINT32 :
+                              ((it == MTLIndexTypeUInt16) ? NVMTL_G2_MTL_INDEX_UINT16 : (uint32_t)it);
+        g2dd.indexed = 1;
+        g2dd.index_count = (uint32_t)count;
+        g2dd.instance_count = (uint32_t)instances;
+        g2dd.base_vertex = (int64_t)baseVertex;
+        g2dd.base_instance = (uint64_t)baseInstance;
+        g2dd.ibo_native_buf = b->_nativeBuf;
+        g2dd.ibo_va_b = b->_nativeBuf ? (nvmtl_vk_native_buf_va(b->_nativeBuf) + (uint64_t)off) : 0ull;
+        g2dd.ibo_va_a = nvmtl_vk_buffer_address(&b->_b) + (uint64_t)off;
+        g2dd.ibo_buf_size = (uint64_t)b->_b.size;
+        g2dd.ibo_offset = (uint64_t)off;
+        nvmtl_g2_runtime_capture_record_draw(_g2Cap, &g2dd);
+    }
 }
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)t indexCount:(NSUInteger)n indexType:(MTLIndexType)it
                   indexBuffer:(id<MTLBuffer>)ib indexBufferOffset:(NSUInteger)off instanceCount:(NSUInteger)i {
@@ -4041,17 +4367,27 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
                   instanceCount:1 baseVertex:0 baseInstance:0];
 }
 
-- (void)setStencilReferenceValue:(uint32_t)ref { nvmtl_vk_cmd_set_stencil_ref(&_cb->_c, ref, ref); _hasRef = YES; }
-- (void)setStencilFrontReferenceValue:(uint32_t)f backReferenceValue:(uint32_t)b { nvmtl_vk_cmd_set_stencil_ref(&_cb->_c, f, b); _hasRef = YES; }
+- (void)setStencilReferenceValue:(uint32_t)ref {
+    nvmtl_vk_cmd_set_stencil_ref(&_cb->_c, ref, ref); _hasRef = YES;
+    _stencilRefF = ref; _stencilRefB = ref;
+    if (_g2Cap) nvmtl_g2_runtime_capture_set_stencil_reference(_g2Cap, ref, ref);
+}
+- (void)setStencilFrontReferenceValue:(uint32_t)f backReferenceValue:(uint32_t)b {
+    nvmtl_vk_cmd_set_stencil_ref(&_cb->_c, f, b); _hasRef = YES;
+    _stencilRefF = f; _stencilRefB = b;
+    if (_g2Cap) nvmtl_g2_runtime_capture_set_stencil_reference(_g2Cap, f, b);
+}
 - (void)setDepthBias:(float)bias slopeScale:(float)slope clamp:(float)clamp {
     nvmtl_vk_cmd_set_depth_bias(&_cb->_c, bias, slope, clamp);
     if (_g1Shadow) nvmtl_g1_shadow_encoder_set_raster_flags(_g1Shadow, -1, (bias != 0.0f || slope != 0.0f) ? 1 : 0);
     if (_g1Cap) nvmtl_g1_runtime_capture_set_raster_flags(_g1Cap, -1, (bias != 0.0f || slope != 0.0f) ? 1 : 0);
+    if (_g2Cap) nvmtl_g2_runtime_capture_set_depth_bias(_g2Cap, (bias != 0.0f || slope != 0.0f) ? 1 : 0);
 }
 - (void)setBlendColorRed:(float)r green:(float)g blue:(float)b alpha:(float)a {
     float rgba[4] = { r, g, b, a }; nvmtl_vk_cmd_set_blend_color(&_cb->_c, rgba);
     if (_g1Shadow) nvmtl_g1_shadow_encoder_set_blend_color(_g1Shadow, rgba);
     if (_g1Cap) nvmtl_g1_runtime_capture_set_blend_color(_g1Cap, rgba);
+    if (_g2Cap) nvmtl_g2_runtime_capture_set_blend_color(_g2Cap, rgba);
 }
 - (void)setVertexBufferOffset:(NSUInteger)off atIndex:(NSUInteger)i {
     nvtrace("VBOFF[%lu] -> %lu", (unsigned long)i, (unsigned long)off);
@@ -4061,13 +4397,20 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
     if (_g1Cap && i < NVMTL_G1_MAX_VERTEX_BUFFERS && i < NVMTL_NBUFAT && _vbufAt[i] &&
         [(id)_vbufAt[i] isKindOfClass:[NVMTLBuffer class]])
         nvmtl_g1_capture_bind_buffer(_g1Cap, 0, (uint32_t)i, _vbufAt[i], (uint64_t)off);
+    if (_g2Cap && i < NVMTL_NBUFAT && _vbufAt[i] && [(id)_vbufAt[i] isKindOfClass:[NVMTLBuffer class]])
+        nvmtl_g2_capture_bind_buffer(_g2Cap, 0, (uint32_t)i, _vbufAt[i], (uint64_t)off, nvmtl_capture_vstride(self, i));
 }
 - (void)nvmtlVertexStride:(NSUInteger)st atIndex:(NSUInteger)i {
     if (i >= NVMTL_NVIN) { nvlog("apps-dyn: attributeStride at vertex buffer index %lu is outside [0,%d) — ignored", (unsigned long)i, NVMTL_NVIN); return; }
-    if (st == MTLAttributeStrideStatic) { _vstrideSet &= ~(1u << i); return; }
+    if (st == MTLAttributeStrideStatic) { _vstrideSet &= ~(1u << i);
+        if (_g2Cap && i < NVMTL_G2_RUNTIME_MAX_VERTEX_BUFFERS) nvmtl_g2_runtime_capture_set_vertex_stride(_g2Cap, (uint32_t)i, 0u);
+        return; }
     if (st > UINT32_MAX) { nvlog("apps-dyn: attributeStride %lu at vertex buffer index %lu does not fit — the index keeps NO stride", (unsigned long)st, (unsigned long)i);
-        _vstrideSet &= ~(1u << i); return; }
+        _vstrideSet &= ~(1u << i);
+        if (_g2Cap && i < NVMTL_G2_RUNTIME_MAX_VERTEX_BUFFERS) nvmtl_g2_runtime_capture_set_vertex_stride(_g2Cap, (uint32_t)i, 0u);
+        return; }
     _vstride[i] = (uint32_t)st; _vstrideSet |= 1u << i;
+    if (_g2Cap && i < NVMTL_G2_RUNTIME_MAX_VERTEX_BUFFERS) nvmtl_g2_runtime_capture_set_vertex_stride(_g2Cap, (uint32_t)i, (uint32_t)st);
     nvtrace("VBSTRIDE[%lu] -> %lu", (unsigned long)i, (unsigned long)st);
 }
 - (void)setVertexBuffer:(id<MTLBuffer>)b offset:(NSUInteger)off attributeStride:(NSUInteger)st atIndex:(NSUInteger)i {
@@ -4088,6 +4431,8 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
     if (_g1Cap && i < NVMTL_G1_MAX_VERTEX_BUFFERS && i < NVMTL_NBUFAT && _fbufAt[i] &&
         [(id)_fbufAt[i] isKindOfClass:[NVMTLBuffer class]])
         nvmtl_g1_capture_bind_buffer(_g1Cap, 1, (uint32_t)i, _fbufAt[i], (uint64_t)off);
+    if (_g2Cap && i < NVMTL_NBUFAT && _fbufAt[i] && [(id)_fbufAt[i] isKindOfClass:[NVMTLBuffer class]])
+        nvmtl_g2_capture_bind_buffer(_g2Cap, 1, (uint32_t)i, _fbufAt[i], (uint64_t)off, 0u);
 }
 - (void)setVertexBuffers:(const id<MTLBuffer> __unsafe_unretained [])bufs offsets:(const NSUInteger *)offs withRange:(NSRange)r {
     for (NSUInteger k = 0; k < r.length; k++) if (bufs[k]) [self setVertexBuffer:bufs[k] offset:offs ? offs[k] : 0 atIndex:r.location + k];
@@ -4148,6 +4493,7 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
     nvmtl_sample_counter(_cb, sb, i, self, b);
     if (_g1Shadow) nvmtl_g1_shadow_encoder_note_visibility_or_counter(_g1Shadow, 0, 1);
     if (_g1Cap) nvmtl_g1_runtime_capture_note_visibility_or_counter(_g1Cap, 0, 1);
+    if (_g2Cap) nvmtl_g2_runtime_capture_note_visibility_or_counter(_g2Cap, 0, 1);
 }
 - (void)textureBarrier { nvmtl_vk_cmd_barrier(&_cb->_c); }
 - (void)updateFence:(id<MTLFence>)f afterStages:(MTLRenderStages)st {}
@@ -4174,6 +4520,15 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
         nvmtl_g1_runtime_capture_record_draw(_g1Cap, nvmtl_g1_shadow_map_mtl_prim_type((uint32_t)type),
                                              0, 1, 1u, 1u, 0ull, 0ull, 0ull, 0ull);
     }
+    if (_g2Cap) {
+        nvmtl_g2_runtime_draw_desc g2dd;
+        memset(&g2dd, 0, sizeof g2dd);
+        g2dd.mtl_prim_type = (uint32_t)type;
+        g2dd.indirect = 1;
+        g2dd.vertex_count = 1u;
+        g2dd.instance_count = 1u;
+        nvmtl_g2_runtime_capture_record_draw(_g2Cap, &g2dd);
+    }
 }
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)type indexType:(MTLIndexType)it indexBuffer:(id<MTLBuffer>)idx
           indexBufferOffset:(NSUInteger)ioff indirectBuffer:(id<MTLBuffer>)buf indirectBufferOffset:(NSUInteger)off {
@@ -4196,6 +4551,18 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
     if (_g1Cap) {
         nvmtl_g1_runtime_capture_record_draw(_g1Cap, nvmtl_g1_shadow_map_mtl_prim_type((uint32_t)type),
                                              1, 1, 1u, 1u, 0ull, 0ull, 0ull, 0ull);
+    }
+    if (_g2Cap) {
+        nvmtl_g2_runtime_draw_desc g2dd;
+        memset(&g2dd, 0, sizeof g2dd);
+        g2dd.mtl_prim_type = (uint32_t)type;
+        g2dd.mtl_index_type = (it == MTLIndexTypeUInt32) ? NVMTL_G2_MTL_INDEX_UINT32 :
+                              ((it == MTLIndexTypeUInt16) ? NVMTL_G2_MTL_INDEX_UINT16 : (uint32_t)it);
+        g2dd.indexed = 1;
+        g2dd.indirect = 1;
+        g2dd.index_count = 1u;
+        g2dd.instance_count = 1u;
+        nvmtl_g2_runtime_capture_record_draw(_g2Cap, &g2dd);
     }
 }
 - (void)pushDebugGroup:(NSString *)g {
@@ -4240,6 +4607,7 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
 - (void)setColorStoreAction:(MTLStoreAction)a atIndex:(NSUInteger)i {
     if (_g1Shadow && i == 0) nvmtl_g1_shadow_encoder_note_store_action0(_g1Shadow, nvmtl_g1_shadow_map_mtl_store_action((uint32_t)a));
     if (_g1Cap && i == 0) nvmtl_g1_runtime_capture_note_store_action0(_g1Cap, nvmtl_g1_shadow_map_mtl_store_action((uint32_t)a));
+    if (_g2Cap) nvmtl_g2_runtime_capture_note_color_store_action(_g2Cap, (uint32_t)i, (uint32_t)a);
     BOOL resolve = a == MTLStoreActionMultisampleResolve || a == MTLStoreActionStoreAndMultisampleResolve;
     BOOL planned = i < NVMTL_NCOL && _pass.res[i] != NULL;
     if (resolve && !planned) { nvmtl_apps1_resolve_miss++; static int said; if (said++ < 4)
@@ -4248,11 +4616,13 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
         nvlog("encoder: apps1 setColorStoreAction:%lu atIndex:%lu — the resolve planned for MTLStoreActionUnknown stays: the resolve texture IS written", (unsigned long)a, (unsigned long)i); }
 }
 - (void)setDepthStoreAction:(MTLStoreAction)a {
+    if (_g2Cap) nvmtl_g2_runtime_capture_note_depth_store_action(_g2Cap, (uint32_t)a);
     if (a == MTLStoreActionCustomSampleDepthStore) _pass.depth_store_options |= MTLStoreActionOptionCustomSamplePositions;
     if (a == MTLStoreActionMultisampleResolve || a == MTLStoreActionStoreAndMultisampleResolve) { nvmtl_apps1_ds_resolve_miss++; static int said;
         if (said++ < 4) nvlog("encoder: apps1 setDepthStoreAction:%lu — depth resolve is not built: depth is stored, NOT resolved (apps3)", (unsigned long)a); }
 }
 - (void)setStencilStoreAction:(MTLStoreAction)a {
+    if (_g2Cap) nvmtl_g2_runtime_capture_note_stencil_store_action(_g2Cap, (uint32_t)a);
     if (a == MTLStoreActionMultisampleResolve || a == MTLStoreActionStoreAndMultisampleResolve) { nvmtl_apps1_ds_resolve_miss++; static int said;
         if (said++ < 4) nvlog("encoder: apps1 setStencilStoreAction:%lu — stencil resolve is not built: stencil is stored, NOT resolved (apps3)", (unsigned long)a); }
 }
@@ -6235,7 +6605,13 @@ static void nvmtl_native_done_cb(void *user, uint64_t seqno, nvmtl_pm4_status st
     e->_clear[0] = ca8 ? (float)cc.alpha : (float)cc.red; e->_clear[1] = (float)cc.green; e->_clear[2] = (float)cc.blue; e->_clear[3] = (float)cc.alpha;
     if (![e nvmtlBuildPass:d]) e->_refused = YES;
     if (nvmtl_g1_shadow_enabled()) nvmtl_g1_shadow_capture_pass(e, d, _nEnc > 1);
-    if (nvmtl_g1_runtime_enabled()) {
+    if (nvmtl_g2_runtime_enabled()) {
+        if (_nEnc > 1 && _nativeRenderG2)
+            nvmtl_g2_runtime_capture_note_ineligible(_nativeRenderG2, NVMTL_G2_FB_UNSUPPORTED_STATE);
+        nvmtl_g2_runtime_capture_pass(e, d, _nEnc > 1);
+        if (_nEnc > 1 && e->_g2Cap)
+            nvmtl_g2_runtime_capture_note_ineligible(e->_g2Cap, NVMTL_G2_FB_UNSUPPORTED_STATE);
+    } else if (nvmtl_g1_runtime_enabled()) {
         if (_nEnc > 1 && _nativeRender)
             nvmtl_g1_runtime_capture_note_ineligible(_nativeRender, NVMTL_G1_FB_UNSUPPORTED_LAYOUT);
         nvmtl_g1_runtime_capture_pass(e, d, _nEnc > 1);
@@ -6416,6 +6792,7 @@ static BOOL nvmtl_cb_writes_surfaces(NVMTLCommandBuffer *cb) {
     if (_native) { nvmtl_vk_native_rec_free(_native); _native = NULL; }
     if (_nativeBlit) { nvmtl_vk_native_blit_rec_free(_nativeBlit); _nativeBlit = NULL; }
     if (_nativeRender) { nvmtl_g1_runtime_capture_destroy(_nativeRender); _nativeRender = NULL; }
+    if (_nativeRenderG2) { nvmtl_g2_runtime_capture_destroy(_nativeRenderG2); _nativeRenderG2 = NULL; }
     if (!_committed && _c.cb) nvmtl_vk_cmd_abandon(&_c);
     [self nvmtlReleaseCapacity];
     @synchronized ([NVMTLCommandBuffer class]) {
@@ -7161,13 +7538,20 @@ static void nvmtl_native_drain_prior_radv_on_queue(NVMTLCommandBuffer *self)
             nvmtl_g1_runtime_capture_destroy(_nativeRender);
             _nativeRender = NULL;
         }
+        if (_nativeRenderG2) {
+            nvmtl_g2_runtime_note_attempt_refusal(NVMTL_G2_FB_GATE_OFF);
+            nvmtl_g2_runtime_capture_destroy(_nativeRenderG2);
+            _nativeRenderG2 = NULL;
+        }
         _nativeRenderUsed = NO;
+        _nativeRenderG2Used = NO;
         return NO;
     }
     const BOOL compute_on = nvmtl_vk_native_optin_process() != 0;
     const BOOL blit_on = nvmtl_vk_native_blit_optin_process() != 0;
     const BOOL render_on = nvmtl_vk_native_render_optin_process() != 0;
-    if (!compute_on && !blit_on && !render_on) return NO;
+    const BOOL g2_on = nvmtl_vk_native_render_g2_optin_process() != 0;
+    if (!compute_on && !blit_on && !render_on && !g2_on) return NO;
 
     nvmtl_drv_native_rec *rec = _native;
     _native = NULL;
@@ -7177,6 +7561,10 @@ static void nvmtl_native_drain_prior_radv_on_queue(NVMTLCommandBuffer *self)
     _nativeRender = NULL;
     const BOOL render_used = _nativeRenderUsed ? YES : NO;
     _nativeRenderUsed = NO;
+    nvmtl_g2_runtime_capture *g2cap = _nativeRenderG2;
+    _nativeRenderG2 = NULL;
+    const BOOL g2_used = _nativeRenderG2Used ? YES : NO;
+    _nativeRenderG2Used = NO;
 
     /* Preserve strict Metal FIFO order on this MTLCommandQueue across RADV -> Native transitions:
      * if any earlier committed RADV command buffer on the same queue has not yet finished (and
@@ -7187,16 +7575,19 @@ static void nvmtl_native_drain_prior_radv_on_queue(NVMTLCommandBuffer *self)
      * earlier reservation on the same queue, draining only committed RADV CBs cannot complete an
      * uncommitted earlier CB; in that case fail closed to the RADV queue path so Metal's strict
      * enqueue order is preserved rather than executing out-of-order or spinning. */
-    const BOOL render_candidate = render_on && render_used && rcap && _nEnc == 1 &&
+    const BOOL render_candidate = render_on && !g2_on && render_used && rcap && _nEnc == 1 &&
                                   !_nativeBlitUsed && !brec && !rec && !_nativeIneligible &&
                                   !_nativeBlitIneligible;
+    const BOOL g2_candidate = g2_on && g2_used && g2cap && _nEnc == 1 && !_nativeBlitUsed &&
+                              !brec && !rec && !_nativeIneligible && !_nativeBlitIneligible;
     const BOOL will_try_blit = blit_on && _nativeBlitUsed && brec && !_nativeBlitIneligible &&
                                brec->candidate && brec->n_ops > 0u;
     const BOOL will_try_compute = !will_try_blit && compute_on && rec && !_nativeIneligible &&
                                   rec->candidate && rec->n_disp > 0u;
-    const BOOL will_try_render = !will_try_blit && !will_try_compute && render_candidate;
+    const BOOL will_try_render_g2 = !will_try_blit && !will_try_compute && g2_candidate;
+    const BOOL will_try_render = !will_try_blit && !will_try_compute && !will_try_render_g2 && render_candidate;
     BOOL blocked_by_uncommitted_enqueued = NO;
-    if (will_try_blit || will_try_compute || will_try_render) {
+    if (will_try_blit || will_try_compute || will_try_render || will_try_render_g2) {
         nvmtl_native_drain_prior_radv_on_queue(self);
         @synchronized ([NVMTLCommandBuffer class]) {
             NSMutableArray *reservations = _queue ? _queue->_reservations : nil;
@@ -7293,6 +7684,26 @@ static void nvmtl_native_drain_prior_radv_on_queue(NVMTLCommandBuffer *self)
         /* Another native path submitted or the CB fell back to RADV: count render refusal once. */
         nvmtl_g1_runtime_note_attempt_refusal(rcap ? NVMTL_G1_FB_UNSUPPORTED_LAYOUT : NVMTL_G1_FB_NULL_OR_MALFORMED);
     }
+    BOOL render_g2_submitted = NO;
+    if (!submitted_native && g2_on && g2_used) {
+        if (will_try_render_g2 && !blocked_by_uncommitted_enqueued && g2cap) {
+            void *user = (__bridge_retained void *)self;
+            const int rc = nvmtl_vk_native_render_g2_commit(g2cap, nvmtl_native_done_cb, user);
+            if (rc == 0) {
+                submitted_native = YES;
+                render_g2_submitted = YES;
+            } else {
+                id tmp = (__bridge_transfer id)user;
+                (void)tmp;
+            }
+        } else {
+            const uint64_t why = (!g2cap) ? NVMTL_G2_FB_NULL_OR_MALFORMED : NVMTL_G2_FB_UNSUPPORTED_STATE;
+            nvmtl_g2_runtime_note_attempt_refusal(why);
+        }
+    } else if (g2_on && g2_used && !render_g2_submitted) {
+        nvmtl_g2_runtime_note_attempt_refusal(g2cap ? NVMTL_G2_FB_UNSUPPORTED_STATE : NVMTL_G2_FB_NULL_OR_MALFORMED);
+    }
+    if (g2cap) nvmtl_g2_runtime_capture_destroy(g2cap);
     if (rcap) nvmtl_g1_runtime_capture_destroy(rcap);
     if (!submitted_native) return NO;
     /* Native submission is in flight. Throw away the RADV fallback recording; the existing path is untouched. */

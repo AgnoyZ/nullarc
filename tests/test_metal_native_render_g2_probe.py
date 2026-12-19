@@ -1,0 +1,370 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Offline validation for tools/metal_native_render_g2_probe.m (Item 171 G2 3D render probe).
+
+All tests are strictly offline (zero Metal / GPU calls; `--live --i-understand-live-gpu` is
+never invoked):
+  * Source contract: MIT SPDX header, synthetic MSL 3D shaders (VBO BDA + solid/MRT fragments),
+    five scenes covering non-indexed VBO, indexed VBO+IBO (UInt16 and UInt32), D32F depth,
+    separate stencil + 2-MRT targets, and combined Depth32Float_Stencil8 fail-closed fallback.
+  * Clean compilation with `xcrun clang -fobjc-arc -O2 -Wall -Wextra -Werror` (zero warnings)
+    and framework linkage check (Metal + Foundation only).
+  * Offline modes (`--help`, `--dry-run`, `--self-test`, `--validate-source`) exit 0 with
+    `gpu_calls=0` under control, opt-in, and kill-switch environments.
+  * `--live` without `--i-understand-live-gpu` exits 3 with `gpu_calls=0` and `state=refused`.
+  * Usage errors exit 2 without touching Metal.
+"""
+
+from pathlib import Path
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+PROBE_SRC = ROOT / "tools/metal_native_render_g2_probe.m"
+
+
+def clean_env(extra=None):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("NVMTL_")}
+    if extra:
+        env.update(extra)
+    return env
+
+
+def nice_prefix():
+    return ["nice", "-n", "15"] if shutil.which("nice") else []
+
+
+class MetalNativeRenderG2ProbeTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp = tempfile.TemporaryDirectory(prefix="metal-native-render-g2-probe-")
+        cls.binary = Path(cls._tmp.name) / "metal_native_render_g2_probe"
+        cls.source = PROBE_SRC.read_text(encoding="utf-8")
+        cls.build = subprocess.run(
+            nice_prefix()
+            + [
+                "xcrun",
+                "clang",
+                "-fobjc-arc",
+                "-O2",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-framework",
+                "Metal",
+                "-framework",
+                "Foundation",
+                str(PROBE_SRC),
+                "-o",
+                str(cls.binary),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._tmp.cleanup()
+
+    def test_source_contract_and_license(self):
+        src = self.source
+        self.assertIn("SPDX-License-Identifier: MIT", src)
+        self.assertIn("#import <Metal/Metal.h>", src)
+        self.assertIn("#import <Foundation/Foundation.h>", src)
+
+        # Synthetic MSL 3D shaders and scene identifiers.
+        self.assertIn('kVertexShader  = "g2_vbo_vs"', src)
+        self.assertIn('kSolidShader   = "g2_solid_fs"', src)
+        self.assertIn('kMrtShader     = "g2_mrt_fs"', src)
+        self.assertIn('kSceneVboTriangle   = "vbo_triangle"', src)
+        self.assertIn('kSceneIndexedQuad   = "indexed_quad"', src)
+        self.assertIn('kSceneDepthD32F     = "depth_d32f_overlap"', src)
+        self.assertIn('kSceneStencilMrt    = "stencil_mrt"', src)
+        self.assertIn('kSceneFailClosed    = "failclosed_d16_depth"', src)
+        self.assertIn("vertex G2VSOut g2_vbo_vs", src)
+        self.assertIn("device const G2Vertex *verts [[buffer(0)]]", src)
+        self.assertIn("[[vertex_id]]", src)
+        self.assertIn("[[stage_in]]", src)
+        self.assertIn("fragment float4 g2_solid_fs", src)
+        self.assertIn("fragment G2FSOut g2_mrt_fs", src)
+        self.assertIn("float4 c0 [[color(0)]]", src)
+        self.assertIn("float4 c1 [[color(1)]]", src)
+
+        # Metal API 3D state tokens required by G2 capture.
+        for token in (
+            "MTLLoadActionClear",
+            "MTLLoadActionDontCare",
+            "MTLStoreActionStore",
+            "MTLStoreActionDontCare",
+            "setDepthStencilState:",
+            "setStencilReferenceValue:",
+            "setStencilFrontReferenceValue:",
+            "backReferenceValue:",
+            "setCullMode:",
+            "setFrontFacingWinding:",
+            "setTriangleFillMode:",
+            "drawIndexedPrimitives:",
+            "MTLPrimitiveTypeTriangle",
+            "MTLIndexTypeUInt16",
+            "MTLIndexTypeUInt32",
+            "setVertexBuffer:vb offset:0 attributeStride:sizeof(G2Vertex) atIndex:0",
+            "colorAttachments[0]",
+            "colorAttachments[1]",
+            "depthAttachment",
+            "stencilAttachment",
+            "MTLPixelFormatRGBA8Unorm",
+            "MTLPixelFormatBGRA8Unorm",
+            "MTLPixelFormatDepth32Float",
+            "MTLPixelFormatDepth32Float_Stencil8",
+            "MTLPixelFormatDepth16Unorm",
+            "newTextureWithDescriptor:td offset:0 bytesPerRow:bytes_per_row",
+            "newRenderPipelineStateWithDescriptor:",
+            "newDepthStencilStateWithDescriptor:",
+            "renderCommandEncoderWithDescriptor:",
+            "MTLCompareFunctionLess",
+            "MTLCompareFunctionEqual",
+            "MTLStencilOperationReplace",
+            "MTLStencilOperationKeep",
+            "getBytes:",
+        ):
+            self.assertIn(token, src)
+
+        # Telemetry env vars and structured status tokens.
+        for key in (
+            "NVMTL_RENDER_BACKEND",
+            "NVMTL_RENDER_ALLOW_PROC",
+            "NVMTL_NO_NATIVE_RENDER",
+            "NVMTL_RENDER_G2",
+            "NVMTL_RENDER_G2_ENABLE",
+            "NVMTL_AIR_GRAPHICS_COMPILER",
+        ):
+            self.assertIn(key, src)
+        for token in (
+            "gpu_calls=0",
+            "state=skipped",
+            "state=refused",
+            "reason=missing_i_understand_live_gpu",
+            "--i-understand-live-gpu",
+            "MODE=self-test",
+            "MODE=validate-source",
+            "fail_closed_to_radv=1",
+        ):
+            self.assertIn(token, src)
+
+        # Live device creation only inside live_main(), reached after the explicit ack gate.
+        device_expr = "id<MTLDevice> device = MTLCreateSystemDefaultDevice();"
+        self.assertEqual(src.count(device_expr), 1)
+        live_def = src.index("static int live_main(void)")
+        device_call = src.index(device_expr)
+        main_def = src.index("int main(int argc, char **argv)")
+        ack_gate = src.index("if (!ack_live)")
+        main_live_call = src.index("return live_main();")
+        self.assertLess(live_def, device_call)
+        self.assertLess(device_call, main_def)
+        self.assertLess(main_def, ack_gate)
+        self.assertLess(ack_gate, main_live_call)
+
+        # No live driver/system mutation paths or commands in the probe.
+        for token in (
+            "/Library/GPUBundles",
+            "/System/Library",
+            "/private/var/",
+            "kmutil",
+            "renamex_np",
+            "nvrm610.conf",
+            "codesign",
+        ):
+            self.assertNotIn(token, src)
+
+    def test_compiles_cleanly_with_zero_warnings(self):
+        self.assertEqual(self.build.returncode, 0, self.build.stderr)
+        self.assertEqual(self.build.stderr.strip(), "")
+        self.assertTrue(self.binary.is_file())
+        linkage = subprocess.check_output(
+            ["otool", "-L", str(self.binary)], text=True, timeout=30
+        )
+        self.assertIn("/Metal.framework/", linkage)
+        self.assertIn("/Foundation.framework/", linkage)
+        self.assertNotIn("NVMTLDriver", linkage)
+        self.assertNotIn("libnullarc_air_nir", linkage)
+
+    def test_offline_modes_never_touch_metal(self):
+        for args, tokens in (
+            (["--help"], ["--dry-run", "--self-test", "--validate-source", "--live",
+                          "--i-understand-live-gpu", "--help"]),
+            (["--dry-run"], ["MODE=dry-run", "gpu_calls=0", "state=skipped",
+                             "scene=vbo_triangle", "scene=indexed_quad", "variant=u16",
+                             "variant=u32", "scene=depth_d32f_overlap", "scene=stencil_mrt",
+                             "scene=failclosed_d16_depth", "format=RGBA8Unorm",
+                             "format=BGRA8Unorm", "depth=Depth32Float",
+                             "depth=Depth32Float_Stencil8", "load=clear_depth_stencil",
+                             "depth=Depth16Unorm", "unsupported_depth_format=1", "mrt=2",
+                             "target=64x64", "pixels=4096"]),
+            (["--self-test"], ["MODE=self-test", "gpu_calls=0", "state=ok", "checks="]),
+            (["--validate-source"], ["MODE=validate-source", "gpu_calls=0", "state=ok"]),
+        ):
+            run = subprocess.run(
+                [str(self.binary)] + args,
+                capture_output=True,
+                text=True,
+                timeout=15,
+                env=clean_env(),
+            )
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertEqual(run.stderr, "")
+            for tok in tokens:
+                self.assertIn(tok, run.stdout)
+            self.assertNotIn("MODE=live", run.stdout)
+            self.assertNotIn("gpu_calls=1", run.stdout)
+
+        self_ok = re.search(r"checks=(\d+) passed=(\d+)", subprocess.run(
+            [str(self.binary), "--self-test"], capture_output=True, text=True, timeout=15,
+            env=clean_env()).stdout)
+        self.assertIsNotNone(self_ok)
+        self.assertEqual(self_ok.group(1), self_ok.group(2))
+        self.assertGreater(int(self_ok.group(1)), 16)
+
+    def test_dry_run_env_modes(self):
+        dry_control = subprocess.run(
+            [str(self.binary), "--dry-run"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            env=clean_env(),
+        )
+        self.assertEqual(dry_control.returncode, 0, dry_control.stderr)
+        for tok in (
+            "NVMTL_RENDER_BACKEND=(unset)",
+            "NVMTL_RENDER_ALLOW_PROC=(unset)",
+            "NVMTL_NO_NATIVE_RENDER=(unset)",
+            "NVMTL_RENDER_G2=(unset)",
+            "NVMTL_RENDER_G2_ENABLE=(unset)",
+            "NVMTL_AIR_GRAPHICS_COMPILER=(unset)",
+            "render_mode=control",
+        ):
+            self.assertIn(tok, dry_control.stdout)
+
+        env_optin = clean_env(
+            {
+                "NVMTL_RENDER_BACKEND": "native",
+                "NVMTL_RENDER_ALLOW_PROC": "metal_native_render_g2_probe",
+                "NVMTL_NO_NATIVE_RENDER": "0",
+                "NVMTL_RENDER_G2": "1",
+                "NVMTL_AIR_GRAPHICS_COMPILER": "nir",
+            }
+        )
+        dry_optin = subprocess.run(
+            [str(self.binary), "--dry-run"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            env=env_optin,
+        )
+        self.assertEqual(dry_optin.returncode, 0, dry_optin.stderr)
+        self.assertEqual(dry_optin.stderr, "")
+        for tok in (
+            "NVMTL_RENDER_BACKEND=native",
+            "NVMTL_RENDER_ALLOW_PROC=metal_native_render_g2_probe",
+            "NVMTL_NO_NATIVE_RENDER=0",
+            "NVMTL_RENDER_G2=1",
+            "NVMTL_AIR_GRAPHICS_COMPILER=nir",
+            "render_mode=optin",
+        ):
+            self.assertIn(tok, dry_optin.stdout)
+        self.assertNotIn("MODE=live", dry_optin.stdout)
+
+        # G2 disabled while G1-era vars are set must stay control (default OFF).
+        env_g1_only = clean_env(
+            {
+                "NVMTL_RENDER_BACKEND": "native",
+                "NVMTL_RENDER_ALLOW_PROC": "metal_native_render_g2_probe",
+                "NVMTL_NO_NATIVE_RENDER": "0",
+                "NVMTL_AIR_GRAPHICS_COMPILER": "nir",
+            }
+        )
+        dry_g1 = subprocess.run(
+            [str(self.binary), "--dry-run"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            env=env_g1_only,
+        )
+        self.assertEqual(dry_g1.returncode, 0, dry_g1.stderr)
+        self.assertIn("render_mode=control", dry_g1.stdout)
+
+        env_alias = dict(env_optin)
+        del env_alias["NVMTL_RENDER_G2"]
+        env_alias["NVMTL_RENDER_G2_ENABLE"] = "1"
+        dry_alias = subprocess.run(
+            [str(self.binary), "--dry-run"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            env=env_alias,
+        )
+        self.assertEqual(dry_alias.returncode, 0, dry_alias.stderr)
+        self.assertIn("NVMTL_RENDER_G2_ENABLE=1", dry_alias.stdout)
+        self.assertIn("render_mode=optin", dry_alias.stdout)
+
+        env_kill = dict(env_optin)
+        env_kill["NVMTL_NO_NATIVE_RENDER"] = "1"
+        dry_kill = subprocess.run(
+            [str(self.binary), "--dry-run"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            env=env_kill,
+        )
+        self.assertEqual(dry_kill.returncode, 0, dry_kill.stderr)
+        self.assertIn("NVMTL_NO_NATIVE_RENDER=1", dry_kill.stdout)
+        self.assertIn("render_mode=control", dry_kill.stdout)
+
+    def test_live_requires_explicit_ack_and_usage_errors(self):
+        refused = subprocess.run(
+            [str(self.binary), "--live"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            env=clean_env(),
+        )
+        self.assertEqual(refused.returncode, 3, refused.stderr)
+        self.assertEqual(refused.stderr, "")
+        self.assertIn("MODE=live", refused.stdout)
+        self.assertIn("gpu_calls=0", refused.stdout)
+        self.assertIn("state=refused", refused.stdout)
+        self.assertIn("reason=missing_i_understand_live_gpu", refused.stdout)
+        self.assertNotIn("MODE=dry-run", refused.stdout)
+
+        for argv in (
+            ["--live", "--dry-run"],
+            ["--self-test", "--validate-source"],
+            ["--dry-run", "--i-understand-live-gpu"],
+            ["--self-test", "--i-understand-live-gpu"],
+            [],
+            ["--bogus"],
+        ):
+            bad = subprocess.run(
+                [str(self.binary)] + argv,
+                capture_output=True,
+                text=True,
+                timeout=15,
+                env=clean_env(),
+            )
+            self.assertEqual(bad.returncode, 2, f"argv={argv} stderr={bad.stderr}")
+        bad_arg = subprocess.run(
+            [str(self.binary), "--bogus"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            env=clean_env(),
+        )
+        self.assertRegex(bad_arg.stderr, re.compile(r"unknown argument"))
+
+
+if __name__ == "__main__":
+    unittest.main()

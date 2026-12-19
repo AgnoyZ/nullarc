@@ -36,6 +36,7 @@
 #include "nvmtl_native_buf_coh.h" /* P0 zero-copy: Shared MTLBuffer VMID A/VMID B coherence state machine */
 #include "nvmtl_air_nir_loader.h" /* Stage 3 Phase 5: strict opt-in libnullarc_air_nir.dylib loader */
 #include "nvmtl_native_render_g1_runtime.h" /* Item 166: opt-in G1a native render runtime + capture bridge */
+#include "nvmtl_native_render_g2_runtime.h" /* Item 171: opt-in G2 3D render runtime + capture bridge */
 #include "nvmtl_ctx_resilience.h" /* Phase 2: compositor-aware recovery & native fallback policy */
 static pthread_mutex_t g_resil_lock = PTHREAD_MUTEX_INITIALIZER;
 static nvmtl_ctx_resilience_t g_resil;
@@ -5233,6 +5234,7 @@ typedef struct {
 static int g_native_optin_process = -1;
 static int g_native_blit_optin_process = -1;
 static int g_native_render_optin_process = -1;
+static int g_native_render_g2_optin_process = -1;
 static NVMTLNativeBlitStats g_native_blit_stats;
 static pthread_mutex_t g_native_blit_stats_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_native_drv_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -5272,6 +5274,17 @@ int nvmtl_vk_native_render_optin_process(void)
     g_native_render_optin_process = active ? 1 : 0;
     if (active) nvlog("native render: opt-in process confirmed (NVMTL_RENDER_BACKEND=native)");
     return g_native_render_optin_process;
+}
+
+/* Item 171: strict default-OFF G2 3D opt-in. Requires the full G1 render opt-in contract plus
+ * NVMTL_RENDER_G2=1 (or alias NVMTL_RENDER_G2_ENABLE=1). Independent of G1 so G2 can be bisected. */
+int nvmtl_vk_native_render_g2_optin_process(void)
+{
+    if (g_native_render_g2_optin_process >= 0) return g_native_render_g2_optin_process;
+    const int active = nvmtl_g2_runtime_init_from_env();
+    g_native_render_g2_optin_process = active ? 1 : 0;
+    if (active) nvlog("native render G2: opt-in process confirmed (NVMTL_RENDER_G2=1)");
+    return g_native_render_g2_optin_process;
 }
 
 /* ---- Stage 3 Phase 5: strict opt-in AIR -> NIR -> ACO attempt -------------------------------------------------
@@ -11554,6 +11567,111 @@ int nvmtl_vk_native_render_commit(nvmtl_g1_runtime_capture *cap, nvmtl_drv_compl
 
     nvmtl_g1_runtime_submit_result res;
     const int rc = nvmtl_g1_runtime_encode_and_submit(cap, &io, &res);
+    if (ioctx.submitted) {
+        /* Submission succeeded (or is in flight); done owns all render BOs and native references. */
+        pthread_mutex_unlock(&g_native_drv_lock);
+        return 0;
+    }
+    if (rc == 0) {
+        /* Defensive: encode reported success without submitting. */
+        nvmtl_render_io_free_bos(&ioctx);
+        for (uint32_t i = 0; i < done->n_native_bufs; i++)
+            nvmtl_vk_native_buf_release(done->native_bufs[i], 0);
+        done->n_native_bufs = 0u;
+        nvmtl_drv_done_ctx_discard(done);
+        pthread_mutex_unlock(&g_native_drv_lock);
+        return -1;
+    }
+    /* Nothing was submitted: free render BOs, release native references, recycle completion context. */
+    nvmtl_render_io_free_bos(&ioctx);
+    for (uint32_t i = 0; i < done->n_native_bufs; i++)
+        nvmtl_vk_native_buf_release(done->native_bufs[i], 0);
+    done->n_native_bufs = 0u;
+    nvmtl_drv_done_ctx_discard(done);
+    pthread_mutex_unlock(&g_native_drv_lock);
+    return -1;
+}
+
+/* ---- Item 171: opt-in G2 3D native render offscreen commit bridge ------------------------------------------- */
+
+int nvmtl_vk_native_render_g2_commit(nvmtl_g2_runtime_capture *cap, nvmtl_drv_complete_fn on_complete, void *user)
+{
+    if (!cap) {
+        nvmtl_g2_runtime_note_attempt_refusal(NVMTL_G2_FB_NULL_OR_MALFORMED);
+        return -1;
+    }
+    pthread_mutex_lock(&g_native_drv_lock);
+    if (!nvmtl_vk_native_render_g2_optin_process()) {
+        pthread_mutex_unlock(&g_native_drv_lock);
+        nvmtl_g2_runtime_note_attempt_refusal(NVMTL_G2_FB_GATE_OFF);
+        return -1;
+    }
+    if (!nvmtl_vk_native_ensure_open()) {
+        pthread_mutex_unlock(&g_native_drv_lock);
+        nvmtl_g2_runtime_note_attempt_refusal(NVMTL_G2_FB_IO_OR_SUBMIT);
+        return -1;
+    }
+
+    nvmtl_drv_done_ctx *done = nvmtl_drv_done_ctx_alloc();
+    if (!done) {
+        pthread_mutex_unlock(&g_native_drv_lock);
+        nvmtl_g2_runtime_note_attempt_refusal(NVMTL_G2_FB_NULL_OR_MALFORMED);
+        return -1;
+    }
+    done->fn = on_complete;
+    done->user = user;
+
+    nvmtl_render_io_ctx ioctx;
+    memset(&ioctx, 0, sizeof ioctx);
+    ioctx.tc = g_native_phxn;
+    ioctx.done = done;
+
+    /* Mandatory GFX11 SPI attribute ring BO (high window, 64 KiB aligned, 768 KiB on Phoenix). */
+    uint32_t h = 0u;
+    uint64_t va = 0ull, got = 0ull;
+    if (!nvmtl_phxn_c_bo_alloc(g_native_phxn, NVMTL_G1_ATTR_RING_DEFAULT_BYTES, NVMTL_G1_ATTR_RING_ALIGN,
+                               0u, 1, &h, &va, &got) ||
+        got < NVMTL_G1_ATTR_RING_DEFAULT_BYTES || (va & (NVMTL_G1_ATTR_RING_ALIGN - 1u)) != 0ull ||
+        (uint32_t)(va >> 32) != NVMTL_PM4_DESC_PTR_HIGH) {
+        if (h) (void)nvmtl_phxn_c_bo_free(g_native_phxn, h);
+        nvmtl_drv_done_ctx_discard(done);
+        pthread_mutex_unlock(&g_native_drv_lock);
+        nvmtl_g2_runtime_note_attempt_refusal(NVMTL_G2_FB_IO_OR_SUBMIT);
+        return -1;
+    }
+    const uint64_t attr_va = va;
+    const uint32_t attr_bytes = (uint32_t)got;
+    nvmtl_render_io_track_bo(&ioctx, h);
+
+    /* Acquire zero-copy native backing references (attachments, VBO/FBO, IBO) before submission. */
+    const uint32_t n_nb = nvmtl_g2_runtime_capture_native_buf_count(cap);
+    if (n_nb > NVMTL_NATIVE_ASYNC_MAX_BINDINGS) {
+        nvmtl_render_io_free_bos(&ioctx);
+        nvmtl_drv_done_ctx_discard(done);
+        pthread_mutex_unlock(&g_native_drv_lock);
+        nvmtl_g2_runtime_note_attempt_refusal(NVMTL_G2_FB_NULL_OR_MALFORMED);
+        return -1;
+    }
+    for (uint32_t i = 0; i < n_nb; i++) {
+        void *nb = NULL;
+        if (nvmtl_g2_runtime_capture_native_buf_at(cap, i, &nb, NULL, NULL) != 0 || !nb) continue;
+        nvmtl_vk_native_buf_acquire(nb);
+        done->native_bufs[done->n_native_bufs++] = nb;
+    }
+
+    nvmtl_g2_runtime_submit_io io;
+    memset(&io, 0, sizeof io);
+    io.register_isa = nvmtl_render_io_register_isa;
+    io.alloc_scratch = nvmtl_render_io_alloc_scratch;
+    io.submit_ib = nvmtl_render_io_submit_ib;
+    io.ctx = &ioctx;
+    io.attr_ring_va = attr_va;
+    io.attr_ring_bytes = attr_bytes;
+    io.fence_va = 0ull;
+    io.fence_seq = 0ull;
+
+    nvmtl_g2_runtime_submit_result res;
+    const int rc = nvmtl_g2_runtime_encode_and_submit(cap, &io, &res);
     if (ioctx.submitted) {
         /* Submission succeeded (or is in flight); done owns all render BOs and native references. */
         pthread_mutex_unlock(&g_native_drv_lock);
