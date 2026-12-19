@@ -861,6 +861,134 @@ static void test_texture_desc_table_validation(void)
     CHECK_EQ_U32(nvmtl_air_nir_get_layout(&bad_ov.c, &l, err, sizeof err), NVMTL_AIR_NIR_ERR_LAYOUT);
 }
 
+static void test_texture2d_array_opt_in_gate_before_dlopen(void)
+{
+    nvmtl_air_nir_telemetry t;
+    nvmtl_air_nir_compiled c;
+    nvmtl_air_nir_opts opts;
+    char err[256];
+    static const char arr_ll[] =
+        "define void @k() { ret void }\n"
+        "; texture2d_array<float, access::sample>\n";
+    static const char plain_ll[] = "define void @k() { ret void }\n";
+
+    /* TEX unset and TEX=0: 2D-array modules are refused fail-closed before dlopen. With
+     * NVMTL_AIR_NIR_FLAG_TEXTURE the generic opt-in gate fires; without the flag the dedicated
+     * texture2d_array substring gate fires. Either way telemetry is an unsupported fallback. */
+    for (int pass = 0; pass < 2; pass++) {
+        clear_env();
+        nvmtl_air_nir_loader_reset();
+        nvmtl_air_nir_telemetry_reset();
+        set_env("native", "nir", "/nonexistent/nullarc-phase12-array.dylib");
+        if (pass == 1) setenv("NVMTL_AIR_COMPILER_TEX", "0", 1);
+        opts = make_opts(16, 16, 1);
+        opts.flags = NVMTL_AIR_NIR_FLAG_TEXTURE;
+        memset(&c, 0, sizeof c);
+        err[0] = 0;
+        CHECK_EQ_U32(nvmtl_air_nir_compile(arr_ll, &opts, &c, err, sizeof err),
+                     NVMTL_AIR_NIR_ERR_UNSUPPORTED);
+        CHECK(strstr(err, "refuses texture/sampler or indirect dispatch") != NULL);
+        CHECK(c.isa == NULL);
+        opts.flags = 0;
+        memset(&c, 0, sizeof c);
+        err[0] = 0;
+        CHECK_EQ_U32(nvmtl_air_nir_compile(arr_ll, &opts, &c, err, sizeof err),
+                     NVMTL_AIR_NIR_ERR_UNSUPPORTED);
+        CHECK(strstr(err, "AIR texture2d_array descriptors are not supported at runtime (fail closed)") != NULL);
+        CHECK(c.diagnostic[0] != 0);
+        CHECK(c.isa == NULL);
+        nvmtl_air_nir_telemetry_get(&t);
+        CHECK_EQ_U64(t.attempts, 2);
+        CHECK_EQ_U64(t.fallbacks, 2);
+        CHECK_EQ_U64(t.unsupported_fallbacks, 2);
+        CHECK_EQ_U64(t.compile_failures, 0);
+        CHECK_EQ_U64(t.dlopen_failures, 0);
+        CHECK_EQ_U64(t.dlopen_ok, 0);
+        CHECK_EQ_U64(t.hits, 0);
+    }
+
+    /* TEX=1: 2D-array modules pass the pre-dlopen gates and reach dylib loading; a missing dylib is a
+     * clean DLOPEN failure (not an unsupported-capability refusal), identical to plain modules. */
+    clear_env();
+    nvmtl_air_nir_loader_reset();
+    nvmtl_air_nir_telemetry_reset();
+    set_env("native", "nir", "/nonexistent/nullarc-phase12-array.dylib");
+    setenv("NVMTL_AIR_COMPILER_TEX", "1", 1);
+    opts = make_opts(16, 16, 1);
+    opts.flags = NVMTL_AIR_NIR_FLAG_TEXTURE;
+    memset(&c, 0, sizeof c);
+    err[0] = 0;
+    CHECK_EQ_U32(nvmtl_air_nir_compile(arr_ll, &opts, &c, err, sizeof err), NVMTL_AIR_NIR_ERR_DLOPEN);
+    opts.flags = 0;
+    memset(&c, 0, sizeof c);
+    err[0] = 0;
+    CHECK_EQ_U32(nvmtl_air_nir_compile(arr_ll, &opts, &c, err, sizeof err), NVMTL_AIR_NIR_ERR_DLOPEN);
+    memset(&c, 0, sizeof c);
+    err[0] = 0;
+    CHECK_EQ_U32(nvmtl_air_nir_compile(plain_ll, &opts, &c, err, sizeof err), NVMTL_AIR_NIR_ERR_DLOPEN);
+    nvmtl_air_nir_telemetry_get(&t);
+    CHECK_EQ_U64(t.attempts, 3);
+    CHECK_EQ_U64(t.fallbacks, 3);
+    CHECK_EQ_U64(t.unsupported_fallbacks, 0);
+    CHECK_EQ_U64(t.compile_failures, 0);
+    CHECK_EQ_U64(t.dlopen_failures, 3);
+    CHECK_EQ_U64(t.dlopen_ok, 0);
+    CHECK_EQ_U64(t.hits, 0);
+    clear_env();
+}
+
+static void test_texture2d_array_layout_slot_validation(void)
+{
+    synthetic_shader s;
+    nvmtl_air_nir_layout l;
+    char err[256] = {0};
+    fill_texture_synthetic(&s);
+    s.c.tex_slots[0].kind = NVMTL_AIR_NIR_TEX_KIND_TEXTURE_2D_ARRAY;
+    CHECK_EQ_U32(nvmtl_air_nir_get_layout(&s.c, &l, err, sizeof err), NVMTL_AIR_NIR_OK);
+    CHECK_EQ_U32(l.tex_slots[0].kind, NVMTL_AIR_NIR_TEX_KIND_TEXTURE_2D_ARRAY);
+    CHECK_EQ_U32(l.tex_slots[1].kind, NVMTL_AIR_NIR_TEX_KIND_SAMPLER);
+
+    /* Array write slot (access_write=1) is accepted; other write flags stay refused. */
+    synthetic_shader b = s;
+    b.c.tex_slots[0].access_write = 1u;
+    CHECK_EQ_U32(nvmtl_air_nir_get_layout(&b.c, &l, err, sizeof err), NVMTL_AIR_NIR_OK);
+    CHECK_EQ_U32(l.tex_slots[0].access_write, 1u);
+    b.c.tex_slots[0].access_write = 2u;
+    CHECK_EQ_U32(nvmtl_air_nir_get_layout(&b.c, &l, err, sizeof err), NVMTL_AIR_NIR_ERR_LAYOUT);
+
+    /* Dedicated single 2D-array texture slot without a sampler. */
+    b = s;
+    b.c.n_samplers = 0u;
+    b.c.n_textures = 1u;
+    b.c.n_tex_slots = 1u;
+    b.c.desc_table_bytes = 32u;
+    CHECK_EQ_U32(nvmtl_air_nir_get_layout(&b.c, &l, err, sizeof err), NVMTL_AIR_NIR_OK);
+    CHECK_EQ_U32(l.tex_slots[0].kind, NVMTL_AIR_NIR_TEX_KIND_TEXTURE_2D_ARRAY);
+
+    /* Mixed plain 2D + 2D-array + sampler descriptor table. */
+    synthetic_shader mix;
+    fill_texture_synthetic(&mix);
+    mix.c.n_textures = 2u;
+    mix.c.n_samplers = 1u;
+    mix.c.n_tex_slots = 3u;
+    mix.c.desc_table_bytes = 96u;
+    mix.c.tex_slots[0] = (nvmtl_air_nir_tex_slot){ NVMTL_AIR_NIR_TEX_KIND_TEXTURE_2D, 0u, 0u, 0u };
+    mix.c.tex_slots[1] = (nvmtl_air_nir_tex_slot){ NVMTL_AIR_NIR_TEX_KIND_TEXTURE_2D_ARRAY, 0u, 32u, 0u };
+    mix.c.tex_slots[2] = (nvmtl_air_nir_tex_slot){ NVMTL_AIR_NIR_TEX_KIND_SAMPLER, 0u, 64u, 0u };
+    CHECK_EQ_U32(nvmtl_air_nir_get_layout(&mix.c, &l, err, sizeof err), NVMTL_AIR_NIR_OK);
+    CHECK_EQ_U32(l.tex_slots[1].kind, NVMTL_AIR_NIR_TEX_KIND_TEXTURE_2D_ARRAY);
+    CHECK_EQ_U32(l.tex_slots[2].kind, NVMTL_AIR_NIR_TEX_KIND_SAMPLER);
+
+    /* Kind/count mismatches and unknown kinds stay fail-closed. */
+    b = s;
+    b.c.n_samplers = 2u;
+    b.c.n_textures = 0u;
+    CHECK_EQ_U32(nvmtl_air_nir_get_layout(&b.c, &l, err, sizeof err), NVMTL_AIR_NIR_ERR_LAYOUT);
+    b = s;
+    b.c.tex_slots[0].kind = 3u;
+    CHECK_EQ_U32(nvmtl_air_nir_get_layout(&b.c, &l, err, sizeof err), NVMTL_AIR_NIR_ERR_LAYOUT);
+}
+
 static int unit_main(void)
 {
     clear_env();
@@ -868,6 +996,7 @@ static int unit_main(void)
     test_default_never_dlopens();
     test_missing_dylib_fails_closed();
     test_texture_and_indirect_fall_back_before_dlopen();
+    test_texture2d_array_opt_in_gate_before_dlopen();
     test_direct_user_data_pm4();
     test_overflow_arg_table_pm4();
     test_scratch_pm4();
@@ -875,6 +1004,7 @@ static int unit_main(void)
     test_layout_binding_map_and_telemetry();
     test_texture_desc_table_pm4();
     test_texture_desc_table_validation();
+    test_texture2d_array_layout_slot_validation();
     test_graphics_selection_and_fail_closed_defaults();
     clear_env();
     if (g_failures) {

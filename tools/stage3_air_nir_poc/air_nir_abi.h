@@ -110,7 +110,7 @@ typedef struct {
    uint32_t spi_baryc_cntl;           /* PS: SPI_BARYC_CNTL */
    uint32_t db_shader_control;        /* PS: DB_SHADER_CONTROL (KILL_ENABLE / Z_ORDER) */
    uint32_t n_ps_input_cntl;          /* PS: count of SPI_PS_INPUT_CNTL_i entries */
-   uint32_t ps_input_cntl[16];        /* PS: SPI_PS_INPUT_CNTL_0..15 (OFFSET | FLAT_SHADE) */
+   uint32_t ps_input_cntl[32];        /* PS: SPI_PS_INPUT_CNTL_0..31 (OFFSET | FLAT_SHADE) */
    uint32_t has_discard;              /* PS: 1 if shader executes air.discard_fragment / nir_demote */
    uint32_t has_textures;             /* 1 if shader uses Set-0 T#/S# descriptor table */
 } air_nir_stats;

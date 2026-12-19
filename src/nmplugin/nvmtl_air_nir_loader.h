@@ -105,12 +105,13 @@ typedef struct {
 } nvmtl_air_nir_telemetry;
 
 #define NVMTL_AIR_NIR_MAX_TEX_SLOTS 32u
-#define NVMTL_AIR_NIR_TEX_KIND_TEXTURE_2D 0u
-#define NVMTL_AIR_NIR_TEX_KIND_SAMPLER    1u
+#define NVMTL_AIR_NIR_TEX_KIND_TEXTURE_2D       0u
+#define NVMTL_AIR_NIR_TEX_KIND_SAMPLER          1u
+#define NVMTL_AIR_NIR_TEX_KIND_TEXTURE_2D_ARRAY 2u /* only reachable with NVMTL_AIR_COMPILER_TEX=1 */
 #define NVMTL_AIR_NIR_SGPR_NONE           0xFFFFFFFFu
 
 typedef struct {
-    uint32_t kind;            /* NVMTL_AIR_NIR_TEX_KIND_TEXTURE_2D or _SAMPLER */
+    uint32_t kind;            /* NVMTL_AIR_NIR_TEX_KIND_TEXTURE_2D, _TEXTURE_2D_ARRAY or _SAMPLER */
     uint32_t metal_index;     /* Metal [[texture(N)]] or [[sampler(N)]] index */
     uint32_t table_byte_off;  /* 32-byte-aligned offset in Set-0 T#/S# descriptor table BO */
     uint32_t access_write;    /* 1 for write/read_write storage texture, 0 for read/sample/sampler */

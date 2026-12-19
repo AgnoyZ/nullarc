@@ -65,10 +65,10 @@ typedef struct {
     uint32_t    native_handle;
 } nvmtl_drv_native_buffer;
 
-/* P2: one bound plain 2D non-array 1-mip 1-sample texture recorded at Metal index 0..31.
+/* P2 / Phase 12: one bound plain 2D (or opt-in 2D-array) 1-mip 1-sample texture recorded at Metal index 0..31.
  * `vk_image` / `vk_queue` point to the live nvk_image / nvk_queue for CPU staging read/write across the RADV
  * optimal-tiled image; `metal_tex` is the opaque NVMTLTexture* retained during native flight so storage writes
- * can drain safely on retirement. */
+ * can drain safely on retirement. `array_len` is 0 for plain 2D and 1..8192 layers for MTLTextureType2DArray. */
 typedef struct {
     void                  *vk_image;        /* nvk_image* (opaque here) */
     void                  *vk_queue;        /* nvk_queue* (opaque here) */
@@ -76,6 +76,7 @@ typedef struct {
     nvmtl_gfx11_tex_format format;
     uint32_t               width;
     uint32_t               height;
+    uint32_t               array_len;       /* 0 = plain 2D; 1..8192 = 2D-array layers */
     uint32_t               row_pitch_bytes; /* 256B-aligned linear row pitch */
     int                    bound;
 } nvmtl_drv_native_texture;

@@ -155,15 +155,18 @@ class Stage3_3DExtensionContractTests(unittest.TestCase):
 
     def test_frontend_supports_two_render_targets_and_keeps_single_rt_default(self):
         for needle in (
-            "om->rt_index > 1u",
+            "om->rt_index > 7u",
             "const unsigned rt = om->rt_index;",
             "sem.location = FRAG_RESULT_DATA0 + rt;",
             "BITFIELD64_BIT(FRAG_RESULT_DATA0 + rt)",
-            "rt < 0 || rt > 1",
+            "if (rt < 0)",
+            "if (rt > 7)",
             "om->rt_index = (unsigned)rt;",
             "sh->ps_num_mrt = 1u;",
-            "sh->ps_num_mrt = sh->out_meta[i].rt_index + 1u;",
-            "sh->ps_spi_col_format = (sh->ps_num_mrt >= 2u) ? 0x44u : 4u;",
+            "sh->ps_num_mrt = rt + 1u;",
+            "sh->ps_spi_col_format |= 4u << (rt * 4u);",
+            "sh->ps_cb_shader_mask |= 0xFu << (rt * 4u);",
+            "sh->ps_color_mask |= 0xFu << (rt * 4u);",
             # Existing VS VBO BDA / vertex_id support retained.
             "AIR_ARG_VERTEX_ID",
             "nir_load_vertex_id_zero_base",
@@ -175,9 +178,8 @@ class Stage3_3DExtensionContractTests(unittest.TestCase):
 
     def test_compiler_widens_color_mask_only_for_mrt2(self):
         for needle in (
-            "early_opts.color_mask = (sh->ps_num_mrt >= 2u) ? 0xFFu : 0xFu;",
-            "S_02823C_OUTPUT0_ENABLE(0xFu) |",
-            "(sh->ps_num_mrt >= 2u) ? (0xFu << 4) : 0u",
+            "early_opts.color_mask = sh->ps_color_mask;",
+            "stats->cb_shader_mask = sh->ps_cb_shader_mask;",
             "stats->spi_shader_col_format = sh->ps_spi_col_format;",
             "ac_nir_lower_ps_early",
             "ac_nir_lower_ps_late",

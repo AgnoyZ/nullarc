@@ -90,8 +90,10 @@ typedef struct {
     uint32_t set0_samplers;
     uint32_t set0_sampled_textures;  /* P2: Set-0 bindings 32..63 (Metal [[texture(0..31)]] read) */
     uint32_t set0_sampled_mask;      /* bit N = Metal texture index N (Set-0 binding 32 + N) */
+    uint32_t set0_sampled_array_mask; /* Phase 12: bit N = sampled 2D image is Arrayed=1 (allow_2d_array only) */
     uint32_t set0_storage_textures;  /* P2: Set-0 bindings 480..511 (Metal [[texture(0..31)]] write/rw) */
     uint32_t set0_storage_tex_mask;  /* bit N = Metal texture index N (Set-0 binding 480 + N) */
+    uint32_t set0_storage_array_mask; /* Phase 12: bit N = storage 2D image is Arrayed=1 (allow_2d_array only) */
     uint32_t set0_sampler_mask;      /* bit N = Metal sampler index N (Set-0 binding 160 + N) */
     uint32_t set0_unsupported_tex;   /* non-2D / depth / array / MSAA / texel buffer / descriptor array / high idx */
     uint32_t set2_bindings;          /* the bindless heap */
@@ -242,8 +244,13 @@ static inline const nvmtl_abi_decoration *nvmtl_abi_decorations(const nvmtl_abi_
 
 /* Fill `out` from a module. Returns 1 when the module was readable, 0 when it was not (out is then reset to the
  * "no shape" state, which is a radv fallback). The compiler-derived fields (user_sgpr, wave32, alignment, LDS) are
- * left for the caller: they come from nvmtl_radv_binary, not from the SPIR-V. */
-static inline int nvmtl_native_facts_from_spirv(const void *spv, size_t bytes, nvmtl_native_shader_facts *out)
+ * left for the caller: they come from nvmtl_radv_binary, not from the SPIR-V.
+ *
+ * `allow_2d_array` (Phase 12) admits Arrayed=1 2D sampled/storage images in addition to plain 2D. Only the opt-in
+ * AIR compute AIR->NIR runtime path (NVMTL_AIR_COMPILER=nir + NVMTL_AIR_COMPILER_TEX=1 + Wave32) passes 1; every
+ * other caller uses nvmtl_native_facts_from_spirv() below, which keeps array textures refused fail-closed. */
+static inline int nvmtl_native_facts_from_spirv_ex(const void *spv, size_t bytes, int allow_2d_array,
+                                                   nvmtl_native_shader_facts *out)
 {
     if (!out) return 0;
     nvmtl_native_facts_reset(out);
@@ -383,10 +390,12 @@ static inline int nvmtl_native_facts_from_spirv(const void *spv, size_t bytes, n
                                 const uint32_t arrayed = m.w[im + 5];
                                 const uint32_t ms      = m.w[im + 6];
                                 const uint32_t sampled = m.w[im + 7];
-                                if (dim == NVMTL_SPV_DIM_2D && depth == 0u && arrayed == 0u && ms == 0u &&
+                                if (dim == NVMTL_SPV_DIM_2D && depth == 0u && ms == 0u &&
+                                    (arrayed == 0u || (allow_2d_array && arrayed == 1u)) &&
                                     (sampled == 1u || sampled == 0u)) {
                                     out->set0_sampled_textures++;
                                     out->set0_sampled_mask |= 1u << tex_idx;
+                                    if (arrayed == 1u) out->set0_sampled_array_mask |= 1u << tex_idx;
                                 } else {
                                     out->set0_unsupported_tex++;
                                 }
@@ -418,10 +427,12 @@ static inline int nvmtl_native_facts_from_spirv(const void *spv, size_t bytes, n
                                 const uint32_t arrayed = m.w[im + 5];
                                 const uint32_t ms      = m.w[im + 6];
                                 const uint32_t sampled = m.w[im + 7];
-                                if (dim == NVMTL_SPV_DIM_2D && depth == 0u && arrayed == 0u && ms == 0u &&
+                                if (dim == NVMTL_SPV_DIM_2D && depth == 0u && ms == 0u &&
+                                    (arrayed == 0u || (allow_2d_array && arrayed == 1u)) &&
                                     (sampled == 2u || sampled == 0u)) {
                                     out->set0_storage_textures++;
                                     out->set0_storage_tex_mask |= 1u << stex_idx;
+                                    if (arrayed == 1u) out->set0_storage_array_mask |= 1u << stex_idx;
                                 } else {
                                     out->set0_unsupported_tex++;
                                 }
@@ -443,6 +454,12 @@ static inline int nvmtl_native_facts_from_spirv(const void *spv, size_t bytes, n
         i += wc;
     }
     return 1;
+}
+
+/* Default facts parser: rejects arrayed images fail-closed (unchanged Stage 2D/P2 contract). */
+static inline int nvmtl_native_facts_from_spirv(const void *spv, size_t bytes, nvmtl_native_shader_facts *out)
+{
+    return nvmtl_native_facts_from_spirv_ex(spv, bytes, 0, out);
 }
 
 /* ---- the ABI shape ------------------------------------------------------------------------------------------- */
