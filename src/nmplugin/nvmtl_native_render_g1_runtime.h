@@ -396,6 +396,25 @@ int nvmtl_g1_runtime_capture_native_buf_at(const nvmtl_g1_runtime_capture *cap, 
 int nvmtl_g1_runtime_capture_poison(const nvmtl_g1_runtime_capture *cap,
                                     uint64_t *va, uint64_t *size, uint32_t max);
 
+/* Inspect the active render target and sampled fragment texture VMID B ranges (used by the
+ * unified multi-pass coordinator for RT-to-texture dependency tracking and feedback-loop checks). */
+typedef struct {
+    uint64_t rt_va;
+    uint64_t rt_bytes;
+    uint32_t rt_width;
+    uint32_t rt_height;
+    uint32_t rt_pitch_bytes;
+    nvmtl_g1_pixel_format rt_format;
+    int      has_depth;
+    int      has_stencil;
+    uint32_t sampled_count;
+    uint64_t sampled_va[NVMTL_G1_MAX_DRAWS_PER_PASS];
+    uint64_t sampled_bytes[NVMTL_G1_MAX_DRAWS_PER_PASS];
+} nvmtl_g1_runtime_surface_usage;
+
+int nvmtl_g1_runtime_capture_surface_usage(const nvmtl_g1_runtime_capture *cap,
+                                           nvmtl_g1_runtime_surface_usage *out);
+
 /* ---- Encode & Submit Bridge ------------------------------------------------------------------------------------ */
 
 typedef struct {
@@ -431,6 +450,19 @@ typedef struct {
     nvmtl_g1_exec_result   exec;
     nvmtl_g1_pass_verdict  verdict;
 } nvmtl_g1_runtime_submit_result;
+
+/* Encode a G1a offscreen pass into a caller-owned PM4 IB buffer WITHOUT submitting it or
+ * appending the two tail NOPs. Used by the unified multi-pass coordinator (Item 179 / P6-2)
+ * so G1 2D and G2 3D passes can be chained inside one command buffer with inter-pass barriers.
+ * Does NOT mutate G1 attempt/hit/fallback counters; caller tracks multi-pass telemetry.
+ * On failure, writes *fail_mask_out (if non-NULL) and returns -1. */
+int nvmtl_g1_runtime_encode_pass_ib(const nvmtl_g1_runtime_capture *cap,
+                                    const nvmtl_g1_runtime_submit_io *io,
+                                    uint32_t *ib_out,
+                                    size_t ib_cap_dw,
+                                    size_t *ib_ndw_out,
+                                    nvmtl_g1_runtime_submit_result *res_out,
+                                    uint64_t *fail_mask_out);
 
 /* Compile VS/PS AIR via Graphics ABI v2, enforce all 5 GFX11 invariants, encode the G1a offscreen pass
  * through nvmtl_g1_exec_encode_pass(), re-validate the emitted IB invariants, append the two tail NOPs,
