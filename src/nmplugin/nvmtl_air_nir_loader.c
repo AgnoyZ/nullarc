@@ -84,7 +84,7 @@ static void set_compile_diag(nvmtl_air_nir_compiled *out, const char *msg)
     out->diagnostic[n] = 0;
 }
 
-static int air_parse_bindings(const char *ll, nvmtl_air_nir_compiled *out);
+static int air_parse_bindings(const char *ll, int allow_tex, nvmtl_air_nir_compiled *out);
 
 const char *nvmtl_air_nir_status_name(int status)
 {
@@ -309,10 +309,10 @@ int nvmtl_air_nir_compile(const char *ll, const nvmtl_air_nir_opts *opts, nvmtl_
         set_compile_diag(out, "AIR compiler refuses texture/sampler or indirect dispatch (fail closed)");
         return NVMTL_AIR_NIR_ERR_UNSUPPORTED;
     }
-    /* The front end can lower texture2d_array descriptors for offline/static analysis, but the runtime
-     * descriptor path only encodes 2D T#/S# bindings: refuse 2D-array modules fail-closed before dlopen even
-     * when NVMTL_AIR_COMPILER_TEX=1 is set, so Wave 6 only executes pure 2D textures. */
-    if (strstr(ll, "texture2d_array") != NULL) {
+    /* The front end can lower texture2d_array descriptors for offline/static analysis; at runtime they are
+     * only admitted when NVMTL_AIR_COMPILER_TEX=1 is set. Otherwise refuse 2D-array modules fail-closed
+     * before dlopen so the default path only executes pure 2D textures. */
+    if (strstr(ll, "texture2d_array") != NULL && !allow_tex) {
         g_loader.tel.unsupported_fallbacks++;
         g_loader.tel.fallbacks++;
         pthread_mutex_unlock(&g_loader.lock);
@@ -434,7 +434,7 @@ int nvmtl_air_nir_compile(const char *ll, const nvmtl_air_nir_opts *opts, nvmtl_
     memcpy(out->diagnostic, res.diagnostic, sizeof out->diagnostic);
 
     /* Parse the AIR metadata binding map; a mismatch leaves layout_valid == 0 so the driver falls back. */
-    (void)air_parse_bindings(ll, out);
+    (void)air_parse_bindings(ll, allow_tex, out);
 
     /* Transfer ISA ownership to `out` before the dylib's free clears the result. */
     res.isa = NULL;
@@ -562,7 +562,7 @@ typedef struct {
     int align;
 } air_parsed_arg;
 
-static int air_parse_bindings(const char *ll, nvmtl_air_nir_compiled *out)
+static int air_parse_bindings(const char *ll, int allow_tex, nvmtl_air_nir_compiled *out)
 {
     if (!ll || !out)
         return 0;
@@ -673,13 +673,20 @@ static int air_parse_bindings(const char *ll, nvmtl_air_nir_compiled *out)
             if (!out->has_textures || ntslots >= NVMTL_AIR_NIR_MAX_TEX_SLOTS)
                 return 0;
             if (is_tex) {
-                /* Only plain 2D textures are accepted (mirror air_nir_frontend.c fail-closed filter). */
-                if (air_mem_find(c, clen, "texture2d_array") || air_mem_find(c, clen, "texture3d") ||
-                    air_mem_find(c, clen, "texturecube") || air_mem_find(c, clen, "texture1d") ||
-                    air_mem_find(c, clen, "array_ref"))
+                /* Plain 2D textures are always accepted; 2D-array textures only with NVMTL_AIR_COMPILER_TEX=1.
+                 * Every other texture shape fails closed (mirror air_nir_frontend.c fail-closed filter). */
+                const int is_array = air_mem_find(c, clen, "texture2d_array") != NULL;
+                if (air_mem_find(c, clen, "texture3d") || air_mem_find(c, clen, "texturecube") ||
+                    air_mem_find(c, clen, "texture1d") || air_mem_find(c, clen, "array_ref") ||
+                    air_mem_find(c, clen, "texture2d_ms") || air_mem_find(c, clen, "texture_buffer"))
                     return 0;
+                if (is_array && !allow_tex)
+                    return 0;
+                texs[ntslots].kind = is_array ? NVMTL_AIR_NIR_TEX_KIND_TEXTURE_2D_ARRAY
+                                               : NVMTL_AIR_NIR_TEX_KIND_TEXTURE_2D;
+            } else {
+                texs[ntslots].kind = NVMTL_AIR_NIR_TEX_KIND_SAMPLER;
             }
-            texs[ntslots].kind = is_tex ? NVMTL_AIR_NIR_TEX_KIND_TEXTURE_2D : NVMTL_AIR_NIR_TEX_KIND_SAMPLER;
             texs[ntslots].metal_index = (loc >= 0) ? (uint32_t)loc : (is_tex ? nt : nsamp);
             texs[ntslots].table_byte_off = ntslots * 32u;
             texs[ntslots].access_write = (is_tex && (air_has_token(c, clen, "air.write") ||
@@ -824,7 +831,8 @@ static int validate_layout(const nvmtl_air_nir_compiled *c, char *err, size_t er
                 return NVMTL_AIR_NIR_ERR_LAYOUT;
             }
             units |= 1u << u;
-            if (ts->kind == NVMTL_AIR_NIR_TEX_KIND_TEXTURE_2D) {
+            if (ts->kind == NVMTL_AIR_NIR_TEX_KIND_TEXTURE_2D ||
+                ts->kind == NVMTL_AIR_NIR_TEX_KIND_TEXTURE_2D_ARRAY) {
                 seen_t++;
                 if (ts->access_write > 1u) {
                     set_err(err, err_len, "texture slot has an invalid access_write flag");

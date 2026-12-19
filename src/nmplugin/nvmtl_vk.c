@@ -4691,6 +4691,15 @@ void nvmtl_vk_sampler_destroy(nvk_sampler *s)
     nvmtl_sampler_release(handle);
 }
 
+/* Phase 12: 2D-array images (sampler2DArray / image2DArray) are only admitted into the native Set-0
+ * classifier on the opt-in AIR compute path (NVMTL_AIR_COMPILER=nir + NVMTL_AIR_COMPILER_TEX=1) under the
+ * Wave32 interlock. Every other configuration keeps arrayed images fail-closed (DESCRIPTOR_BUFFERS -> RADV). */
+static int nvmtl_vk_native_air_2darray_allowed(void)
+{
+    return nvmtl_air_nir_enabled() && nvmtl_air_nir_textures_enabled() &&
+           nvmtl_wave_parse(getenv("NVMTL_COMPUTE_WAVE_SIZE")) == 32;
+}
+
 static int nvmtl_native_spv_unsupported_extensions(const void *spv, size_t bytes)
 {
     /* A conservative scan for OpExtension (10). The native Set-0 contract is plain SPIR-V (none of the
@@ -4755,7 +4764,7 @@ static int nvmtl_vk_compute_pipeline_create_g_lifetime_body(const void *cs, size
     const int native_optin = nvmtl_vk_native_optin_process();
     {
         nvmtl_native_shader_facts nf;
-        if (nvmtl_native_facts_from_spirv(cs, n, &nf)) {
+        if (nvmtl_native_facts_from_spirv_ex(cs, n, nvmtl_vk_native_air_2darray_allowed(), &nf)) {
             const nvmtl_native_abi_kind native_kind = nvmtl_native_abi_classify(&nf);
             const int push_constant_bda = native_kind == NVMTL_NATIVE_ABI_PUSH_CONSTANT_BDA &&
                                           nvmtl_native_abi_user_data_words(&nf) > 0;
@@ -4801,7 +4810,8 @@ static int nvmtl_vk_compute_pipeline_create_g_lifetime_body(const void *cs, size
     out->native_refusal = (uint32_t)NVMTL_NATIVE_FALLBACK_DISABLED;
     if (native_optin) {
         nvmtl_native_shader_facts nf;
-        const int have_nf = ag_src && ag_srcn && nvmtl_native_facts_from_spirv(ag_src, ag_srcn, &nf);
+        const int have_nf = ag_src && ag_srcn &&
+            nvmtl_native_facts_from_spirv_ex(ag_src, ag_srcn, nvmtl_vk_native_air_2darray_allowed(), &nf);
         const nvmtl_native_abi_kind kind = have_nf ? nvmtl_native_abi_classify(&nf) : NVMTL_NATIVE_ABI_NONE;
         nvmtl_native_fallback why = NVMTL_NATIVE_FALLBACK_DISABLED;
         out->native_abi_kind = (uint32_t)kind;
@@ -4809,6 +4819,8 @@ static int nvmtl_vk_compute_pipeline_create_g_lifetime_body(const void *cs, size
         out->native_set0_buf_mask = have_nf ? nf.set0_storage_mask : 0;
         out->native_set0_tex_mask = have_nf ? nf.set0_sampled_mask : 0;
         out->native_set0_stex_mask = have_nf ? nf.set0_storage_tex_mask : 0;
+        out->native_set0_tex_array_mask = have_nf ? nf.set0_sampled_array_mask : 0;
+        out->native_set0_stex_array_mask = have_nf ? nf.set0_storage_array_mask : 0;
         out->native_set0_samp_mask = have_nf ? nf.set0_sampler_mask : 0;
         out->native_pc_mask = have_nf ? nf.pc_scalar_mask : 0;
         out->native_pc_count = have_nf ? nf.pc_scalar_used : 0;
@@ -5483,7 +5495,7 @@ static int nvmtl_vk_native_air_plan_build(nvk_pipeline *p, const nvmtl_drv_nativ
             lay.desc_table_bytes > NVMTL_NATIVE_ASYNC_TABLE_STRIDE ||
             lay.desc_table_bytes != lay.n_tex_slots * NVMTL_GFX11_TEX_DESC_BYTES)
             return -1;
-        uint32_t tex_mask = 0u, stex_mask = 0u, samp_mask = 0u;
+        uint32_t tex_mask = 0u, stex_mask = 0u, samp_mask = 0u, array_mask = 0u;
         uint32_t seen_t = 0u, seen_s = 0u;
         for (uint32_t k = 0; k < lay.n_tex_slots; k++) {
             const nvmtl_air_nir_tex_slot *ls = &lay.tex_slots[k];
@@ -5491,34 +5503,60 @@ static int nvmtl_vk_native_air_plan_build(nvk_pipeline *p, const nvmtl_drv_nativ
             ps->metal_index = ls->metal_index;
             ps->table_byte_off = ls->table_byte_off;
             ps->access_write = ls->access_write;
-            if (ls->kind == NVMTL_AIR_NIR_TEX_KIND_TEXTURE_2D) {
+            if (ls->kind == NVMTL_AIR_NIR_TEX_KIND_TEXTURE_2D ||
+                ls->kind == NVMTL_AIR_NIR_TEX_KIND_TEXTURE_2D_ARRAY) {
                 seen_t++;
+                const int is_array = ls->kind == NVMTL_AIR_NIR_TEX_KIND_TEXTURE_2D_ARRAY;
                 const uint32_t mi = ls->metal_index;
                 if (mi >= NVMTL_DRV_NATIVE_MAX_TEX) return -1;
                 const uint32_t bit = 1u << mi;
                 if (!(((p->native_set0_tex_mask | p->native_set0_stex_mask) >> mi) & 1u)) return -1;
                 if (ls->access_write && !((p->native_set0_stex_mask >> mi) & 1u)) return -1;
+                const uint32_t arr_bit =
+                    ((p->native_set0_tex_array_mask | p->native_set0_stex_array_mask) >> mi) & 1u;
+                if (is_array ? !arr_bit : arr_bit != 0u) return -1;
                 const nvmtl_drv_native_texture *rt = &rec->tex[mi];
                 if (!rt->bound || !rt->vk_image || !rt->vk_queue || !rt->metal_tex ||
                     !rt->width || !rt->height || !rt->row_pitch_bytes)
                     return -1;
-                nvmtl_gfx11_tex2d_linear_desc td;
-                memset(&td, 0, sizeof td);
-                td.gpu_va = 0x1000ull;   /* validate-only placeholder: 256B-aligned */
-                td.size_bytes = (uint64_t)rt->row_pitch_bytes * (uint64_t)rt->height;
-                td.format = rt->format;
-                td.width = rt->width;
-                td.height = rt->height;
-                td.row_pitch_bytes = rt->row_pitch_bytes;
                 uint32_t probe[NVMTL_GFX11_TEX_DESC_DWORDS];
-                if (!td.size_bytes || nvmtl_pm4_write_gfx11_tex2d_linear(&td, probe) != NVMTL_PM4_OK)
-                    return -1;
-                ps->kind = NVMTL_NATIVE_ASYNC_AIR_TEX_KIND_TEXTURE_2D;
+                if (is_array) {
+                    if (rt->array_len == 0u || rt->array_len > NVMTL_GFX11_TEX_MAX_ARRAY_LAYERS) return -1;
+                    nvmtl_gfx11_tex2d_array_linear_desc td;
+                    memset(&td, 0, sizeof td);
+                    td.gpu_va = 0x1000ull;   /* validate-only placeholder: 256B-aligned */
+                    td.size_bytes = (uint64_t)rt->row_pitch_bytes * (uint64_t)rt->height *
+                                    (uint64_t)rt->array_len;
+                    td.format = rt->format;
+                    td.width = rt->width;
+                    td.height = rt->height;
+                    td.array_len = rt->array_len;
+                    td.row_pitch_bytes = rt->row_pitch_bytes;
+                    if (!td.size_bytes ||
+                        nvmtl_pm4_write_gfx11_tex2d_array_linear(&td, probe) != NVMTL_PM4_OK)
+                        return -1;
+                } else {
+                    if (rt->array_len != 0u) return -1;
+                    nvmtl_gfx11_tex2d_linear_desc td;
+                    memset(&td, 0, sizeof td);
+                    td.gpu_va = 0x1000ull;   /* validate-only placeholder: 256B-aligned */
+                    td.size_bytes = (uint64_t)rt->row_pitch_bytes * (uint64_t)rt->height;
+                    td.format = rt->format;
+                    td.width = rt->width;
+                    td.height = rt->height;
+                    td.row_pitch_bytes = rt->row_pitch_bytes;
+                    if (!td.size_bytes || nvmtl_pm4_write_gfx11_tex2d_linear(&td, probe) != NVMTL_PM4_OK)
+                        return -1;
+                }
+                ps->kind = is_array ? NVMTL_NATIVE_ASYNC_AIR_TEX_KIND_TEXTURE_2D_ARRAY
+                                    : NVMTL_NATIVE_ASYNC_AIR_TEX_KIND_TEXTURE_2D;
                 ps->tex_format = rt->format;
                 ps->tex_width = rt->width;
                 ps->tex_height = rt->height;
+                ps->tex_array_len = rt->array_len;
                 ps->tex_row_pitch = rt->row_pitch_bytes;
                 tex_mask |= bit;
+                if (is_array) array_mask |= bit;
                 if ((p->native_set0_stex_mask >> mi) & 1u) stex_mask |= bit;
             } else if (ls->kind == NVMTL_AIR_NIR_TEX_KIND_SAMPLER) {
                 seen_s++;
@@ -5539,6 +5577,7 @@ static int nvmtl_vk_native_air_plan_build(nvk_pipeline *p, const nvmtl_drv_nativ
         if (seen_t != lay.n_textures || seen_s != lay.n_samplers) return -1;
         if (tex_mask != (p->native_set0_tex_mask | p->native_set0_stex_mask) ||
             stex_mask != p->native_set0_stex_mask ||
+            array_mask != (p->native_set0_tex_array_mask | p->native_set0_stex_array_mask) ||
             samp_mask != p->native_set0_samp_mask)
             return -1;
     }
@@ -5637,15 +5676,40 @@ void nvmtl_vk_native_rec_note_texture(nvmtl_drv_native_rec *rec, uint32_t bindin
         nvmtl_vk_native_rec_note_ineligible(rec, NVMTL_NATIVE_FALLBACK_TEXTURE);
         return;
     }
+    /* Phase 12: plain 2D (mtl_type 2, 1 layer) or 2D-array (mtl_type 3, 1..8192 layers) 1-mip 1-sample
+     * 1x1-block textures are eligible; everything else stays fail-closed. */
+    const nvk_image *im = (const nvk_image *)vk_image;
+    uint32_t array_len = 0u;
+    if (im->mtl_type == 2u) {
+        if (im->layers != 1u) {
+            nvmtl_vk_native_rec_note_ineligible(rec, NVMTL_NATIVE_FALLBACK_TEXTURE);
+            return;
+        }
+    } else if (im->mtl_type == 3u) {
+        if (im->layers == 0u || im->layers > NVMTL_GFX11_TEX_MAX_ARRAY_LAYERS) {
+            nvmtl_vk_native_rec_note_ineligible(rec, NVMTL_NATIVE_FALLBACK_TEXTURE);
+            return;
+        }
+        array_len = im->layers;
+    } else {
+        nvmtl_vk_native_rec_note_ineligible(rec, NVMTL_NATIVE_FALLBACK_TEXTURE);
+        return;
+    }
+    if (im->mips != 1u || im->samples > 1u || im->bw > 1u || im->bh > 1u) {
+        nvmtl_vk_native_rec_note_ineligible(rec, NVMTL_NATIVE_FALLBACK_TEXTURE);
+        return;
+    }
     const uint32_t pitch = nvmtl_gfx11_tex_linear_pitch(width, format);
+    const uint64_t layers = array_len ? (uint64_t)array_len : 1ull;
     if (!pitch || !height || height > NVMTL_GFX11_TEX_MAX_DIM ||
-        (uint64_t)pitch > (64ull << 20) / (uint64_t)height) {
+        (uint64_t)pitch > ((64ull << 20) / layers) / (uint64_t)height) {
         nvmtl_vk_native_rec_note_ineligible(rec, NVMTL_NATIVE_FALLBACK_TEXTURE);
         return;
     }
     nvmtl_drv_native_texture *t = &rec->tex[binding];
     if (t->bound && rec->n_disp > 0 &&
-        (t->vk_image != vk_image || t->format != format || t->width != width || t->height != height)) {
+        (t->vk_image != vk_image || t->format != format || t->width != width || t->height != height ||
+         t->array_len != array_len)) {
         nvmtl_vk_native_rec_note_ineligible(rec, NVMTL_NATIVE_FALLBACK_TEXTURE);
         return;
     }
@@ -5655,6 +5719,7 @@ void nvmtl_vk_native_rec_note_texture(nvmtl_drv_native_rec *rec, uint32_t bindin
     t->format = format;
     t->width = width;
     t->height = height;
+    t->array_len = array_len;
     t->row_pitch_bytes = pitch;
     t->bound = 1;
 }
@@ -6282,13 +6347,16 @@ static int nvmtl_vk_native_compile_var(nvk_pipeline *p, const uint32_t tg[3])
         ex.abi.cs_state_sgpr_idx != (int32_t)(ex.abi.set0_num_sgprs + ex.abi.pc_num_sgprs)) goto done;
     {
         nvmtl_native_shader_facts nf;
-        if (!nvmtl_native_facts_from_spirv(p->native_spv, p->native_spv_len, &nf)) goto done;
+        if (!nvmtl_native_facts_from_spirv_ex(p->native_spv, p->native_spv_len,
+                                              nvmtl_vk_native_air_2darray_allowed(), &nf)) goto done;
         const nvmtl_native_abi_kind got_kind = nvmtl_native_abi_classify(&nf);
         if (is_mixed) {
             if (got_kind != NVMTL_NATIVE_ABI_SET0_MIXED) goto done;
             if (nf.set0_storage_mask != p->native_set0_buf_mask ||
                 nf.set0_sampled_mask != p->native_set0_tex_mask ||
                 nf.set0_storage_tex_mask != p->native_set0_stex_mask ||
+                nf.set0_sampled_array_mask != p->native_set0_tex_array_mask ||
+                nf.set0_storage_array_mask != p->native_set0_stex_array_mask ||
                 nf.set0_sampler_mask != p->native_set0_samp_mask) goto done;
         } else {
             if (got_kind != NVMTL_NATIVE_ABI_SET0_STORAGE) goto done;
@@ -6371,6 +6439,8 @@ typedef struct {
     void     *vk_queue;      /* nvk_queue* for storage writeback */
     void     *metal_tex;     /* CFRetain'd NVMTLTexture* kept alive until writeback finishes */
     uint32_t  row_pitch_bytes;
+    uint32_t  array_len;     /* 0 = plain 2D; 1..8192 = 2D-array layers */
+    size_t    slice_bytes;   /* bytes per layer in host staging buffer */
     int       writeback;     /* 1 = storage image: write back to vk_image on NVMTL_PM4_OK */
 } nvmtl_drv_tex_stage;
 
@@ -6440,9 +6510,21 @@ static void nvmtl_drv_done_trampoline(void *u, uint64_t seqno, nvmtl_pm4_status 
      * and the retained Metal textures. */
     for (uint32_t i = 0; i < c->n_tex_stages; i++) {
         nvmtl_drv_tex_stage *ts = &c->tex_stages[i];
-        if (status == NVMTL_PM4_OK && ts->writeback && ts->host && ts->vk_image && ts->vk_queue)
-            (void)nvmtl_vk_image_write((nvk_queue *)ts->vk_queue, (nvk_image *)ts->vk_image,
-                                       ts->host, (size_t)ts->row_pitch_bytes);
+        if (status == NVMTL_PM4_OK && ts->writeback && ts->host && ts->vk_image && ts->vk_queue) {
+            if (ts->array_len != 0u && ts->slice_bytes != 0u) {
+                nvk_image *im = (nvk_image *)ts->vk_image;
+                for (uint32_t l = 0; l < ts->array_len; l++) {
+                    if (nvmtl_vk_image_write_region_level_layer(
+                            (nvk_queue *)ts->vk_queue, im,
+                            (const uint8_t *)ts->host + (size_t)l * ts->slice_bytes,
+                            (size_t)ts->row_pitch_bytes, 0, 0, im->w, im->h, 0, l) != 0)
+                        break;
+                }
+            } else {
+                (void)nvmtl_vk_image_write((nvk_queue *)ts->vk_queue, (nvk_image *)ts->vk_image,
+                                           ts->host, (size_t)ts->row_pitch_bytes);
+            }
+        }
         free(ts->host);
         if (ts->metal_tex) CFRelease(ts->metal_tex);
         memset(ts, 0, sizeof *ts);
@@ -6565,7 +6647,8 @@ int nvmtl_vk_native_commit(nvmtl_drv_native_rec *rec, nvmtl_drv_complete_fn on_c
                     if (!pl->air.has_textures) continue;
                     for (uint32_t k = 0; k < pl->air.n_tex_slots; k++) {
                         const nvmtl_native_async_air_tex_slot *ts = &pl->air.tex_slots[k];
-                        if (ts->kind != NVMTL_NATIVE_ASYNC_AIR_TEX_KIND_TEXTURE_2D) continue;
+                        if (ts->kind != NVMTL_NATIVE_ASYNC_AIR_TEX_KIND_TEXTURE_2D &&
+                            ts->kind != NVMTL_NATIVE_ASYNC_AIR_TEX_KIND_TEXTURE_2D_ARRAY) continue;
                         const uint32_t bit = 1u << ts->metal_index;
                         air_read_mask |= bit;
                         if (ts->access_write) air_write_mask |= bit;
@@ -6576,20 +6659,37 @@ int nvmtl_vk_native_commit(nvmtl_drv_native_rec *rec, nvmtl_drv_complete_fn on_c
                     if (!((all_air_tex >> t) & 1u)) continue;
                     const nvmtl_drv_native_texture *rt = &rec->tex[t];
                     if (!rt->bound || !rt->vk_image || !rt->vk_queue || !rt->metal_tex ||
-                        !rt->row_pitch_bytes || !rt->height) {
+                        !rt->width || !rt->row_pitch_bytes || !rt->height) {
                         ok = 0;
                         break;
                     }
+                    const uint32_t layers = rt->array_len ? rt->array_len : 1u;
+                    if (layers > NVMTL_GFX11_TEX_MAX_ARRAY_LAYERS) { ok = 0; break; }
+                    const uint64_t slice64 = (uint64_t)rt->row_pitch_bytes * (uint64_t)rt->height;
+                    if (!slice64 || slice64 > SIZE_MAX / layers) { ok = 0; break; }
+                    const size_t slice_bytes = (size_t)slice64;
+                    const size_t tbytes = slice_bytes * (size_t)layers;
                     if (n_used >= NVMTL_NATIVE_ASYNC_MAX_BINDINGS ||
                         n_tex_stages >= NVMTL_NATIVE_ASYNC_MAX_BINDINGS) {
                         ok = 0;
                         break;
                     }
-                    const size_t tbytes = (size_t)rt->row_pitch_bytes * (size_t)rt->height;
                     void *hbuf = calloc(1, tbytes);
                     if (!hbuf) { ok = 0; break; }
-                    if (nvmtl_vk_image_read((nvk_queue *)rt->vk_queue, (nvk_image *)rt->vk_image, hbuf,
-                                            (size_t)rt->row_pitch_bytes) != 0) {
+                    int rd = 0;
+                    if (rt->array_len != 0u) {
+                        for (uint32_t l = 0; l < layers; l++) {
+                            rd = nvmtl_vk_image_read_region_level_layer(
+                                (nvk_queue *)rt->vk_queue, (nvk_image *)rt->vk_image,
+                                (uint8_t *)hbuf + (size_t)l * slice_bytes,
+                                (size_t)rt->row_pitch_bytes, 0, 0, rt->width, rt->height, 0, l);
+                            if (rd != 0) break;
+                        }
+                    } else {
+                        rd = nvmtl_vk_image_read((nvk_queue *)rt->vk_queue, (nvk_image *)rt->vk_image,
+                                                 hbuf, (size_t)rt->row_pitch_bytes);
+                    }
+                    if (rd != 0) {
                         free(hbuf);
                         ok = 0;
                         break;
@@ -6609,6 +6709,8 @@ int nvmtl_vk_native_commit(nvmtl_drv_native_rec *rec, nvmtl_drv_complete_fn on_c
                     ts->vk_queue = rt->vk_queue;
                     ts->metal_tex = (void *)CFRetain((CFTypeRef)rt->metal_tex);
                     ts->row_pitch_bytes = rt->row_pitch_bytes;
+                    ts->array_len = rt->array_len;
+                    ts->slice_bytes = slice_bytes;
                     ts->writeback = is_write;
                 }
                 if (ok) {
@@ -6616,7 +6718,8 @@ int nvmtl_vk_native_commit(nvmtl_drv_native_rec *rec, nvmtl_drv_complete_fn on_c
                         nvmtl_vk_air_plan *pl = &air_plans[i];
                         for (uint32_t k = 0; k < pl->air.n_tex_slots; k++) {
                             nvmtl_native_async_air_tex_slot *ts = &pl->air.tex_slots[k];
-                            if (ts->kind != NVMTL_NATIVE_ASYNC_AIR_TEX_KIND_TEXTURE_2D) continue;
+                            if (ts->kind != NVMTL_NATIVE_ASYNC_AIR_TEX_KIND_TEXTURE_2D &&
+                                ts->kind != NVMTL_NATIVE_ASYNC_AIR_TEX_KIND_TEXTURE_2D_ARRAY) continue;
                             const uint32_t mi = ts->metal_index;
                             if (mi >= NVMTL_DRV_NATIVE_MAX_TEX || tex_map[mi] < 0) { ok = 0; break; }
                             ts->buffer_index = (uint32_t)tex_map[mi];
@@ -6646,6 +6749,16 @@ int nvmtl_vk_native_commit(nvmtl_drv_native_rec *rec, nvmtl_drv_complete_fn on_c
     nvmtl_native_var *dvars[NVMTL_DRV_NATIVE_MAX_DISPS];
     memset(dvars, 0, sizeof dvars);
     if (!use_air) {
+        /* Phase 12: arrayed Set-0 images are AIR-only; never fall through to the plain-2D SPIR-V/P2 Set-0
+         * descriptor path when any dispatch's pipeline declared an array image. Fail closed to RADV instead. */
+        for (uint32_t i = 0; i < rec->n_disp; i++) {
+            const nvk_pipeline *p = (const nvk_pipeline *)rec->disp[i].pipeline;
+            if (p && (p->native_set0_tex_array_mask | p->native_set0_stex_array_mask)) {
+                pthread_mutex_unlock(&g_native_drv_lock);
+                nvmtl_native_drv_count_fallback(NVMTL_NATIVE_FALLBACK_TEXTURE);
+                return -1;
+            }
+        }
         /* Lazily compile and register each dispatch's (pipeline, threadgroup shape) native Set-0 Wave32 ISA
          * variant into the VMID B arena. A refusal submits nothing and leaves the RADV recording untouched. */
         for (uint32_t i = 0; i < rec->n_disp; i++) {
@@ -6735,6 +6848,11 @@ int nvmtl_vk_native_commit(nvmtl_drv_native_rec *rec, nvmtl_drv_complete_fn on_c
             const nvmtl_drv_native_texture *rt = &rec->tex[t];
             if (!rt->bound || !rt->vk_image || !rt->vk_queue || !rt->metal_tex ||
                 !rt->row_pitch_bytes || !rt->height) {
+                fail_why = NVMTL_NATIVE_FALLBACK_TEXTURE;
+                break;
+            }
+            /* Phase 12: the SPIR-V/P2 Set-0 path never encodes array textures; AIR arrays are handled above. */
+            if (rt->array_len != 0u) {
                 fail_why = NVMTL_NATIVE_FALLBACK_TEXTURE;
                 break;
             }

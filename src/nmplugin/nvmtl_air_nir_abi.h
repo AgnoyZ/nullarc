@@ -103,6 +103,7 @@ typedef struct {
 #define NULLARC_AIR_NIR_SLOT_BUFFER       0u
 #define NULLARC_AIR_NIR_SLOT_SCALAR       1u
 #define NULLARC_AIR_NIR_SLOT_DESC_TABLE   2u  /* opt-in 2D texture/sampler Set-0 T#/S# table GPUVA (2 USER_DATA words) */
+#define NULLARC_AIR_NIR_SLOT_VERTEX_INPUT_TABLE 3u /* opt-in VS vertex-input descriptor table GPUVA (2 USER_DATA words) */
 
 typedef struct {
     uint32_t kind;    /* NULLARC_AIR_NIR_SLOT_BUFFER or NULLARC_AIR_NIR_SLOT_SCALAR */

@@ -655,12 +655,36 @@ static int async_slot_ensure_scratch(nvmtl_native_async *rt, async_slot *s, uint
     return 1;
 }
 
+/* Required linear backing bytes for one AIR texture slot (row_pitch * height * layers); 0 when the slot's
+ * kind/dimensions/layer count are invalid or overflow. Samplers return 0. */
+static uint64_t async_air_tex_required_bytes(const nvmtl_native_async_air_tex_slot *ts)
+{
+    if (!ts) return 0;
+    uint32_t layers;
+    if (ts->kind == NVMTL_NATIVE_ASYNC_AIR_TEX_KIND_TEXTURE_2D) {
+        if (ts->tex_array_len != 0u) return 0;
+        layers = 1u;
+    } else if (ts->kind == NVMTL_NATIVE_ASYNC_AIR_TEX_KIND_TEXTURE_2D_ARRAY) {
+        if (ts->tex_array_len == 0u || ts->tex_array_len > NVMTL_GFX11_TEX_MAX_ARRAY_LAYERS) return 0;
+        layers = ts->tex_array_len;
+    } else {
+        return 0;
+    }
+    if (!ts->tex_width || ts->tex_width > NVMTL_GFX11_TEX_MAX_DIM ||
+        !ts->tex_height || ts->tex_height > NVMTL_GFX11_TEX_MAX_DIM ||
+        ts->tex_row_pitch == 0u || (ts->tex_row_pitch % NVMTL_GFX11_TEX_PITCH_ALIGN) != 0u)
+        return 0;
+    const uint64_t slice = (uint64_t)ts->tex_row_pitch * (uint64_t)ts->tex_height;
+    if (!slice || slice > UINT64_MAX / layers) return 0;
+    return slice * (uint64_t)layers;
+}
+
 static int async_air_tex_desc_valid(const nvmtl_native_async_air_tex_slot *ts, uint64_t gpu_va,
                                     uint64_t size_bytes)
 {
     if (!ts) return 0;
     if (ts->kind == NVMTL_NATIVE_ASYNC_AIR_TEX_KIND_TEXTURE_2D) {
-        if (ts->access_write > 1u) return 0;
+        if (ts->access_write > 1u || ts->tex_array_len != 0u) return 0;
         nvmtl_gfx11_tex2d_linear_desc td;
         memset(&td, 0, sizeof td);
         td.gpu_va = gpu_va;
@@ -671,6 +695,20 @@ static int async_air_tex_desc_valid(const nvmtl_native_async_air_tex_slot *ts, u
         td.row_pitch_bytes = ts->tex_row_pitch;
         uint32_t out[NVMTL_GFX11_TEX_DESC_DWORDS];
         return nvmtl_pm4_write_gfx11_tex2d_linear(&td, out) == NVMTL_PM4_OK;
+    }
+    if (ts->kind == NVMTL_NATIVE_ASYNC_AIR_TEX_KIND_TEXTURE_2D_ARRAY) {
+        if (ts->access_write > 1u) return 0;
+        nvmtl_gfx11_tex2d_array_linear_desc td;
+        memset(&td, 0, sizeof td);
+        td.gpu_va = gpu_va;
+        td.size_bytes = size_bytes;
+        td.format = ts->tex_format;
+        td.width = ts->tex_width;
+        td.height = ts->tex_height;
+        td.array_len = ts->tex_array_len;
+        td.row_pitch_bytes = ts->tex_row_pitch;
+        uint32_t out[NVMTL_GFX11_TEX_DESC_DWORDS];
+        return nvmtl_pm4_write_gfx11_tex2d_array_linear(&td, out) == NVMTL_PM4_OK;
     }
     if (ts->kind == NVMTL_NATIVE_ASYNC_AIR_TEX_KIND_SAMPLER) {
         if (ts->access_write != 0u) return 0;
@@ -717,15 +755,11 @@ static nvmtl_pm4_status async_air_layout_validate(const nvmtl_native_async_air_l
             const uint32_t u = ts->table_byte_off >> 5;
             if (u >= 32u || (units & (1u << u))) return NVMTL_PM4_ERR_STATE;
             units |= 1u << u;
-            if (ts->kind == NVMTL_NATIVE_ASYNC_AIR_TEX_KIND_TEXTURE_2D) {
+            if (ts->kind == NVMTL_NATIVE_ASYNC_AIR_TEX_KIND_TEXTURE_2D ||
+                ts->kind == NVMTL_NATIVE_ASYNC_AIR_TEX_KIND_TEXTURE_2D_ARRAY) {
                 seen_t++;
                 if (ts->buffer_index >= n_buffers) return NVMTL_PM4_ERR_STATE;
-                if (!ts->tex_width || ts->tex_width > NVMTL_GFX11_TEX_MAX_DIM ||
-                    !ts->tex_height || ts->tex_height > NVMTL_GFX11_TEX_MAX_DIM ||
-                    ts->tex_row_pitch == 0u ||
-                    (ts->tex_row_pitch % NVMTL_GFX11_TEX_PITCH_ALIGN) != 0u)
-                    return NVMTL_PM4_ERR_STATE;
-                const uint64_t bytes = (uint64_t)ts->tex_row_pitch * (uint64_t)ts->tex_height;
+                const uint64_t bytes = async_air_tex_required_bytes(ts);
                 if (!bytes || !async_air_tex_desc_valid(ts, 0x1000ull, bytes))
                     return NVMTL_PM4_ERR_STATE;
             } else if (ts->kind == NVMTL_NATIVE_ASYNC_AIR_TEX_KIND_SAMPLER) {
@@ -971,11 +1005,12 @@ static nvmtl_pm4_status async_prevalidate(const nvmtl_native_async_submit_desc *
             if (l->has_textures) {
                 for (uint32_t k = 0; k < l->n_tex_slots; k++) {
                     const nvmtl_native_async_air_tex_slot *ts = &l->tex_slots[k];
-                    if (ts->kind != NVMTL_NATIVE_ASYNC_AIR_TEX_KIND_TEXTURE_2D) continue;
+                    if (ts->kind != NVMTL_NATIVE_ASYNC_AIR_TEX_KIND_TEXTURE_2D &&
+                        ts->kind != NVMTL_NATIVE_ASYNC_AIR_TEX_KIND_TEXTURE_2D_ARRAY) continue;
                     if (ts->buffer_index >= desc->n_buffers) return NVMTL_PM4_ERR_STATE;
                     const nvmtl_native_async_buffer *tb = &desc->buffers[ts->buffer_index];
-                    if (!tb->size ||
-                        (uint64_t)ts->tex_row_pitch * (uint64_t)ts->tex_height > (uint64_t)tb->size ||
+                    const uint64_t need = async_air_tex_required_bytes(ts);
+                    if (!tb->size || !need || need > (uint64_t)tb->size ||
                         !async_air_tex_desc_valid(ts, 0x1000ull, (uint64_t)tb->size))
                         return NVMTL_PM4_ERR_STATE;
                 }
@@ -1643,7 +1678,8 @@ nvmtl_pm4_status nvmtl_native_async_submit(nvmtl_native_async *rt, const nvmtl_n
                 }
                 for (uint32_t k = 0; k < l->n_tex_slots; k++) {
                     const nvmtl_native_async_air_tex_slot *ts = &l->tex_slots[k];
-                    if (ts->kind != NVMTL_NATIVE_ASYNC_AIR_TEX_KIND_TEXTURE_2D) continue;
+                    if (ts->kind != NVMTL_NATIVE_ASYNC_AIR_TEX_KIND_TEXTURE_2D &&
+                        ts->kind != NVMTL_NATIVE_ASYNC_AIR_TEX_KIND_TEXTURE_2D_ARRAY) continue;
                     if (ts->buffer_index >= s->n_bindings) {
                         fail_st = NVMTL_PM4_ERR_STATE;
                         goto rollback;
@@ -1654,9 +1690,9 @@ nvmtl_pm4_status nvmtl_native_async_submit(nvmtl_native_async *rt, const nvmtl_n
                         fail_st = NVMTL_PM4_ERR_STATE;
                         goto rollback;
                     }
-                    if ((sb->gpu_va & (NVMTL_GFX11_TEX_VA_ALIGN - 1u)) != 0u ||
-                        (uint64_t)ts->tex_row_pitch * (uint64_t)ts->tex_height >
-                            (uint64_t)sb->host_size) {
+                    const uint64_t need = async_air_tex_required_bytes(ts);
+                    if ((sb->gpu_va & (NVMTL_GFX11_TEX_VA_ALIGN - 1u)) != 0u || !need ||
+                        need > (uint64_t)sb->host_size) {
                         fail_st = NVMTL_PM4_ERR_STATE;
                         goto rollback;
                     }
@@ -1897,6 +1933,29 @@ nvmtl_pm4_status nvmtl_native_async_submit(nvmtl_native_async *rt, const nvmtl_n
                             td.row_pitch_bytes = ts->tex_row_pitch;
                             uint32_t tdw[NVMTL_GFX11_TEX_DESC_DWORDS];
                             if (nvmtl_pm4_write_gfx11_tex2d_linear(&td, tdw) != NVMTL_PM4_OK) {
+                                nvmtl_pm4_batch_abort(&batch);
+                                fail_st = NVMTL_PM4_ERR_STATE;
+                                goto rollback;
+                            }
+                            memcpy(tmp + ts->table_byte_off, tdw, sizeof tdw);
+                        } else if (ts->kind == NVMTL_NATIVE_ASYNC_AIR_TEX_KIND_TEXTURE_2D_ARRAY) {
+                            if (ts->buffer_index >= s->n_bindings) {
+                                nvmtl_pm4_batch_abort(&batch);
+                                fail_st = NVMTL_PM4_ERR_STATE;
+                                goto rollback;
+                            }
+                            const async_binding *sb = &s->bindings[ts->buffer_index];
+                            nvmtl_gfx11_tex2d_array_linear_desc td;
+                            memset(&td, 0, sizeof td);
+                            td.gpu_va = sb->gpu_va;
+                            td.size_bytes = (uint64_t)sb->host_size;
+                            td.format = ts->tex_format;
+                            td.width = ts->tex_width;
+                            td.height = ts->tex_height;
+                            td.array_len = ts->tex_array_len;
+                            td.row_pitch_bytes = ts->tex_row_pitch;
+                            uint32_t tdw[NVMTL_GFX11_TEX_DESC_DWORDS];
+                            if (nvmtl_pm4_write_gfx11_tex2d_array_linear(&td, tdw) != NVMTL_PM4_OK) {
                                 nvmtl_pm4_batch_abort(&batch);
                                 fail_st = NVMTL_PM4_ERR_STATE;
                                 goto rollback;

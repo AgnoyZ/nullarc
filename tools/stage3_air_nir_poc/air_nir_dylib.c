@@ -371,6 +371,14 @@ fill_graphics_layout(const air_nir_shader *sh, const air_nir_stats *stats, nulla
       out->attr_ring_sgpr_offset = next_ud;
       next_ud += 4u;
    }
+   if (sh->vs_has_vertex_inputs && out->n_arg_slots < NULLARC_AIR_NIR_MAX_SLOTS) {
+      nullarc_air_nir_arg_slot *dst = &out->arg_slots[out->n_arg_slots++];
+      dst->kind = NULLARC_AIR_NIR_SLOT_VERTEX_INPUT_TABLE;
+      dst->index = 0u;
+      dst->offset = next_ud;
+      dst->size = 2u;
+      next_ud += 2u;
+   }
 }
 
 uint32_t
@@ -509,7 +517,8 @@ nullarc_air_nir_compile_graphics(const char *ll, const nullarc_air_nir_graphics_
    out->rsrc4 = stats.rsrc4;
 
    out->num_outputs = sh->num_out_meta;
-   out->num_inputs = (stats.stage == AIR_NIR_STAGE_FRAGMENT) ? stats.n_ps_input_cntl : 0u;
+   out->num_inputs = (stats.stage == AIR_NIR_STAGE_FRAGMENT) ? stats.n_ps_input_cntl
+                     : (stats.stage == AIR_NIR_STAGE_VERTEX) ? sh->vs_num_inputs : 0u;
    out->has_discard = stats.has_discard;
    out->has_textures = stats.has_textures;
    out->n_textures = sh->num_textures;
@@ -530,7 +539,7 @@ nullarc_air_nir_compile_graphics(const char *ll, const nullarc_air_nir_graphics_
       out->spi_baryc_cntl = stats.spi_baryc_cntl;
       out->db_shader_control = stats.db_shader_control;
       out->spi_ps_input_cntl_count = stats.n_ps_input_cntl;
-      for (unsigned i = 0; i < stats.n_ps_input_cntl && i < 16u; i++)
+      for (unsigned i = 0; i < stats.n_ps_input_cntl && i < NULLARC_AIR_NIR_GFX_MAX_PS_INPUT_CNTL; i++)
          out->spi_ps_input_cntl[i] = stats.ps_input_cntl[i];
    }
 

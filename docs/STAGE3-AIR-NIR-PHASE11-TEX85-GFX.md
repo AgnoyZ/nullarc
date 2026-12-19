@@ -140,7 +140,7 @@ Before expansion the same 1,000-file window had 85 failures, including 14 `PARSE
 
 ### 3.2 Runtime loader fail-closed boundary (`src/nmplugin/nvmtl_air_nir_loader.c`)
 
-`nvmtl_air_nir_compile` now rejects any AIR module containing `texture2d_array` before `dlopen` with `NVMTL_AIR_NIR_ERR_UNSUPPORTED`, incrementing `unsupported_fallbacks`/`fallbacks` (not `compile_failures`) and leaving `dlopen_ok = 0`. This applies both when `NVMTL_AIR_COMPILER_TEX` is unset/0 and when it is exactly `1`, so Wave 6 executes only pure-2D/depth2d textures. Pure-2D `NVMTL_AIR_COMPILER_TEX=1` compilation remains unchanged, and `air_parse_bindings` keeps its existing token-level rejection as a second line of defence.
+`nvmtl_air_nir_compile` now rejects any AIR module containing `texture2d_array` before `dlopen` with `NVMTL_AIR_NIR_ERR_UNSUPPORTED`, incrementing `unsupported_fallbacks`/`fallbacks` (not `compile_failures`) and leaving `dlopen_ok = 0`. This applies both when `NVMTL_AIR_COMPILER_TEX` is unset/0 and when it is exactly `1`, so Wave 6 executes only pure-2D/depth2d textures. Pure-2D `NVMTL_AIR_COMPILER_TEX=1` compilation remains unchanged, and `air_parse_bindings` keeps its existing token-level rejection as a second line of defence. *(Phase 12 update: `texture2d_array` is now wired into the opt-in `NVMTL_AIR_COMPILER_TEX=1` runtime path while unset/`0` keeps this pre-`dlopen` refusal; see `docs/STAGE3-AIR-NIR-PHASE12-GFX-TEX2DARRAY.md`.)*
 
 ---
 

@@ -5457,15 +5457,19 @@ static int nvmtl_native_sampler_wrap_from_mtl(uint32_t mode, uint32_t *out)
     NVMTLTexture *nt = (NVMTLTexture *)t;
     nvk_image *im = [nt nvi];
     const MTLStorageMode sm = [nt storageMode];
-    /* Fail closed on anything other than a plain 2D, 1-mip, 1-sample, 1-layer, non-IOSurface, non-view,
+    /* Phase 12: plain 2D (1 layer) or, for the opt-in AIR compute 2D-array runtime path, a 2D-array texture with
+     * 1..8192 layers. Everything else stays fail-closed: 1-mip, 1-sample, 1x1 blocks, non-IOSurface, non-view,
      * non-aliased, non-texture-buffer, non-swizzled, CPU-accessible (Shared/Managed) supported color texture. */
+    const int plain_2d = im && im->mtl_type == (uint32_t)MTLTextureType2D && im->layers == 1u;
+    const int array_2d = im && im->mtl_type == (uint32_t)MTLTextureType2DArray &&
+                         im->layers >= 1u && im->layers <= NVMTL_GFX11_TEX_MAX_ARRAY_LAYERS;
     if (!im || !im->img || !nt->_q ||
         nt->_surf != NULL || nt->_parent != nil || nt->_viewParent != nil || nt->_tbView != NULL ||
         nt->_backBuf != nil || nt->_heap != nil || nt->_subHeap != nil || nt->_aliased ||
         nt->_hasSwz || nt->_sampledDepthView != NULL ||
         (sm != MTLStorageModeShared && sm != MTLStorageModeManaged) ||
-        im->mtl_type != (uint32_t)MTLTextureType2D ||
-        im->layers != 1u || im->mips != 1u || (im->samples > 1u) ||
+        (!plain_2d && !array_2d) ||
+        im->mips != 1u || (im->samples > 1u) ||
         im->bw > 1u || im->bh > 1u || !im->w || !im->h ||
         im->w > NVMTL_GFX11_TEX_MAX_DIM || im->h > NVMTL_GFX11_TEX_MAX_DIM ||
         nt->_fmt == MTLPixelFormatA8Unorm) {

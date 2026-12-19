@@ -51,6 +51,11 @@ extern "C" {
 
 /* SQ_RSRC_IMG_* type encodings (amdgfxregs.h V_008F1C_SQ_RSRC_IMG_*). */
 #define NVMTL_GFX11_SQ_RSRC_IMG_2D      9u
+#define NVMTL_GFX11_SQ_RSRC_IMG_2D_ARRAY 13u
+
+/* GFX11 2D-array layer limit: SQ_IMG_RSRC_WORD4.DEPTH is 13 bits and holds last_layer = array_len - 1
+ * (RADV maxImageArrayLayers == 8192 on GFX10+; radv_physical_device.c:1768). */
+#define NVMTL_GFX11_TEX_MAX_ARRAY_LAYERS 8192u
 
 /* Swizzle mode for linear 2D textures (ADDR_SW_LINEAR). */
 #define NVMTL_GFX11_SW_LINEAR           0u
@@ -151,6 +156,31 @@ typedef struct {
 /* Build an 8-dword GFX11 T# (`SQ_IMG_RSRC_WORD0..7`) for a 2D SW_LINEAR non-array, 1-mip, 1-sample texture.
  * Validates all preconditions fail-closed before writing `out[0..7]`. */
 nvmtl_pm4_status nvmtl_pm4_write_gfx11_tex2d_linear(const nvmtl_gfx11_tex2d_linear_desc *t, uint32_t out[8]);
+
+/* GFX11 texturing as 2D array (`MTLTextureType2DArray`): a 2D SW_LINEAR layered image, 1-mip, 1-sample,
+ * uncompressed. Word3 TYPE = V_008F1C_SQ_RSRC_IMG_2D_ARRAY (13); Word4 DEPTH = array_len - 1 (last_layer),
+ * BASE_ARRAY = 0 (SRV; ignored by hardware), ARRAY_PITCH = 0, PITCH_MSB = 0; Word5 PERF_MOD = 4.
+ *
+ * GFX10.3+ custom pitch is only defined for 1D and 2D non-array images (ac_descriptors.c:694-712), so a 2D array
+ * T# cannot encode a custom row pitch: the hardware derives the linear pitch from width and format. RADV/AddrLib
+ * lays `ADDR_SW_LINEAR` out with pitch = align(width * bpp, 256) bytes and slice stride = pitch * height
+ * (gfx9addrlib ComputeSurfaceLinearPadding / HwlComputeSurfaceInfoLinear). This builder therefore requires
+ * `row_pitch_bytes == nvmtl_gfx11_tex_linear_pitch(width, format)` and
+ * `size_bytes >= row_pitch_bytes * height * array_len`; anything else fails closed without touching `out`. */
+typedef struct {
+    uint64_t               gpu_va;           /* 256-byte aligned VMID B GPU VA */
+    uint64_t               size_bytes;       /* backing buffer length >= row_pitch_bytes * height * array_len */
+    nvmtl_gfx11_tex_format format;
+    uint32_t               width;            /* 1..16384 */
+    uint32_t               height;           /* 1..16384 */
+    uint32_t               array_len;        /* 1..8192 layers */
+    uint32_t               row_pitch_bytes;  /* must equal nvmtl_gfx11_tex_linear_pitch(width, format) */
+} nvmtl_gfx11_tex2d_array_linear_desc;
+
+/* Build an 8-dword GFX11 T# for a 2D-array SW_LINEAR 1-mip 1-sample texture. Validates every precondition
+ * fail-closed before writing `out[0..7]`; on refusal `out` is untouched. */
+nvmtl_pm4_status nvmtl_pm4_write_gfx11_tex2d_array_linear(const nvmtl_gfx11_tex2d_array_linear_desc *t,
+                                                          uint32_t out[8]);
 
 /* ---- GFX11 SQ_IMG_SAMP_WORD0..3 (4-dword S#) constants & builder ------------------------------------------------ */
 

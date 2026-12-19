@@ -58,6 +58,31 @@ static bool lower_top_level_returns(nir_shader *nir);
 static bool lower_fcanonicalize(nir_shader *nir);
 static bool lower_gfx_attr_ring_and_frag_coord(nir_shader *nir, const air_nir_shader *sh);
 
+/* Phase 12: ACO selects no 8-bit integer ALU (aco_select_nir_alu.cpp "Unimplemented NIR instr bit size: div 8"),
+ * while AIR modules routinely carry i8 bit extraction / comparisons (e.g. packed format fields and switch
+ * selectors). Promote every non-conversion 8-bit ALU op and 8-bit phi to 32 bits; conversions stay as
+ * u2u8/i2i8, which ACO does select. Mirrors Mesa's own nir_to_dxil lower_bit_size_callback. */
+static unsigned
+lower_8bit_alu_cb(const nir_instr *instr, void *data)
+{
+   (void)data;
+   if (instr->type == nir_instr_type_phi) {
+      const nir_phi_instr *phi = nir_instr_as_phi(instr);
+      return phi->def.bit_size == 8 ? 32u : 0u;
+   }
+   if (instr->type != nir_instr_type_alu)
+      return 0u;
+   const nir_alu_instr *alu = nir_instr_as_alu(instr);
+   if (nir_op_infos[alu->op].is_conversion || nir_op_is_vec_or_mov(alu->op))
+      return 0u;
+   const unsigned ninputs = nir_op_infos[alu->op].num_inputs;
+   for (unsigned i = 0; i < ninputs; i++) {
+      if (nir_src_bit_size(alu->src[i].src) == 8u)
+         return 32u;
+   }
+   return 0u;
+}
+
 static enum ac_hw_stage
 hw_stage_for_shader(const air_nir_shader *sh)
 {
@@ -144,6 +169,8 @@ typedef enum {
     * address arithmetic shifts a 64-bit index reached ACO's IR validation with one half undefined ("%27 never
     * defined: s2: %31, s1: %58:scc = s_lshl_b64 %27, %30"). */
    PASS_ALU_WIDTH2,
+   /* Phase 12: promote 8-bit integer ALU / phis to 32 bits for ACO. */
+   PASS_BIT_SIZE,
    /* Phase 3 addition. ACO has no integer division or modulo at all: aco_select_nir_alu.cpp has no case for
     * nir_op_udiv/idiv/umod/irem, so each one reaches its `default: isel_err("Unknown NIR ALU instr")`. RADV
     * lowers them with nir_opt_idiv_const + nir_lower_idiv (radv_pipeline.c:490-495) before ACO; this chain did
@@ -159,7 +186,7 @@ typedef enum {
 
 static const char *const PASS_NAMES[PASS_COUNT] = {
    "structurize", "vars_ssa", "sysval", "args", "subgroup", "lds", "global", "const_early", "alu_width",
-   "int64", "alu_width2", "idiv", "cleanup", "pack", "const",
+   "int64", "alu_width2", "bit_size", "idiv", "cleanup", "pack", "const",
 };
 
 unsigned
@@ -208,7 +235,7 @@ air_nir_lower(air_nir_shader *sh, unsigned upto, unsigned omit,
             uint8_t param_offsets[NUM_TOTAL_VARYING_SLOTS];
             memset(param_offsets, AC_EXP_PARAM_UNDEFINED, sizeof param_offsets);
             for (unsigned o = 0; o < sh->num_out_meta; o++) {
-               if (sh->out_meta[o].kind == AIR_OUT_VARYING && sh->out_meta[o].varying_idx < 16)
+               if (sh->out_meta[o].kind == AIR_OUT_VARYING && sh->out_meta[o].varying_idx < 32)
                   param_offsets[VARYING_SLOT_VAR0 + sh->out_meta[o].varying_idx] =
                      (uint8_t)sh->out_meta[o].varying_idx;
             }
@@ -229,7 +256,7 @@ air_nir_lower(air_nir_shader *sh, unsigned upto, unsigned omit,
             /* GFX11 PS early + late + FS input load lowering (matching G0.5 textured PS & RADV). */
             ac_nir_lower_ps_early_options early_opts = {0};
             early_opts.msaa_disabled = true;
-            early_opts.color_mask = (sh->ps_num_mrt >= 2u) ? 0xFFu : 0xFu;
+            early_opts.color_mask = sh->ps_color_mask;
             early_opts.alpha_func = COMPARE_FUNC_ALWAYS;
             progress |= ac_nir_lower_ps_early(nir, &early_opts);
 
@@ -334,6 +361,15 @@ air_nir_lower(air_nir_shader *sh, unsigned upto, unsigned omit,
          progress |= nir_lower_memcpy(nir);
          break;
       }
+
+      case PASS_BIT_SIZE:
+         /* Phase 12: graphics VS/PS only. Compute stays on the Phase 11 lowering so the bounded
+          * --tex-only corpus keeps its exact baseline: promoting 8-bit compares in a compute module
+          * with scratch-backed nested loops reaches an ACO lower_branches assert
+          * (aco_lower_branches.cpp try_remove_simple_block: pred.index < block.index). */
+         if (sh->stage != AIR_NIR_STAGE_COMPUTE)
+            progress = nir_lower_bit_size(nir, lower_8bit_alu_cb, NULL);
+         break;
 
       case PASS_IDIV:
          /* nir_opt_idiv_const turns a division by a constant into a multiply and a shift, which is both what
@@ -824,15 +860,16 @@ derive_gfx_rsrc_and_meta(const air_nir_shader *sh, struct ac_shader_config *conf
                                     S_0286D8_PS_W32_EN(wave_size == 32) |
                                     S_0286D8_PARAM_GEN(param_gen);
          stats->spi_shader_col_format = sh->ps_spi_col_format;
-         stats->cb_shader_mask = S_02823C_OUTPUT0_ENABLE(0xFu) |
-                                 ((sh->ps_num_mrt >= 2u) ? (0xFu << 4) : 0u);
+         stats->cb_shader_mask = sh->ps_cb_shader_mask;
          stats->spi_baryc_cntl = S_0286E0_POS_FLOAT_LOCATION(sh->ps_uses_frag_coord ? 0u : 2u) |
                                  S_0286E0_FRONT_FACE_ALL_BITS(0u);
          stats->db_shader_control = S_02880C_KILL_ENABLE(sh->ps_has_discard ? 1u : 0u) |
+                                    S_02880C_Z_EXPORT_ENABLE(sh->ps_has_depth_out ? 1u : 0u) |
+                                    S_02880C_MASK_EXPORT_ENABLE(sh->ps_has_sample_mask_out ? 1u : 0u) |
                                     S_02880C_Z_ORDER(V_02880C_EARLY_Z_THEN_LATE_Z) |
                                     S_02880C_CONSERVATIVE_Z_EXPORT(V_02880C_EXPORT_ANY_Z);
          stats->n_ps_input_cntl = sh->ps_num_interp;
-         for (unsigned i = 0; i < sh->ps_num_interp && i < 16; i++)
+         for (unsigned i = 0; i < sh->ps_num_interp && i < 32; i++)
             stats->ps_input_cntl[i] = sh->ps_input_cntl[i];
          stats->has_discard = sh->ps_has_discard ? 1u : 0u;
       }
