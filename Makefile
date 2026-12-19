@@ -821,6 +821,38 @@ stage3-air-nir-phase9-dry-run:
 	    MESA_DIR=$(MESA_DIR) MESA_BUILD=$(MESA_BUILD) nice -n 15 python3 -B tests/test_stage3_phase9_graphics.py; \
 	fi
 
+# Stage 3 3D Graphics Extension (Item 161): minimal MRT0+MRT1 fragment outputs (FRAG_RESULT_DATA0/1,
+# SPI_SHADER_COL_FORMAT=0x44, CB_SHADER_MASK=0xFF for MRT2 only; single-RT shaders stay byte-identical)
+# and 3 MIT 3D fixtures (gfx_vs_3d_vbo_color, gfx_ps_3d_vertex_color, gfx_ps_3d_mrt2_color).
+#
+#   check-stage3-3d-graphics         ALWAYS runs. Source/contract tests for the 3D fixtures, MRT2
+#                                    extension (ps_num_mrt), G2 probe Makefile wiring, and RAW privacy
+#                                    audit; with MESA_DIR/MESA_BUILD set it also builds the dylib + harness
+#                                    and verifies all 7 graphics fixtures (0 ACO diagnostics, exact
+#                                    metadata, pinned dual-tree canonical hashes).
+#
+#   test-stage3-3d-graphics          Alias for check-stage3-3d-graphics.
+#
+#   stage3-3d-graphics-dry-run       Runs only when MESA_DIR and MESA_BUILD are set. Builds the dylib
+#                                    and runs the 3D fixture suite. NEVER passes --live; skips cleanly
+#                                    (exit 0) when either variable is unset.
+.PHONY: check-stage3-3d-graphics test-stage3-3d-graphics
+check-stage3-3d-graphics:
+	python3 -B tests/test_stage3_3d_fixtures.py
+	@echo "check-stage3-3d-graphics: OK (3D MRT extension + 3 MIT fixtures + privacy, no Mesa needed)"
+
+test-stage3-3d-graphics: check-stage3-3d-graphics
+
+.PHONY: stage3-3d-graphics-dry-run
+stage3-3d-graphics-dry-run:
+	@if [ -z "$(MESA_DIR)" ] || [ -z "$(MESA_BUILD)" ]; then \
+	    echo "stage3-3d-graphics-dry-run: set MESA_DIR and MESA_BUILD (see docs/STAGE3-AIR-NIR-POC.md §2); skipping."; \
+	    exit 0; \
+	else \
+	    MESA_DIR=$(MESA_DIR) MESA_BUILD=$(MESA_BUILD) nice -n 15 sh $(STAGE3_POC_DIR)/build_dylib.sh $(STAGE3_P5_DYLIB) && \
+	    MESA_DIR=$(MESA_DIR) MESA_BUILD=$(MESA_BUILD) nice -n 15 python3 -B tests/test_stage3_3d_fixtures.py; \
+	fi
+
 # Stage 1B's standalone probe. It links the encoder and the live PhxBringup transport, so it can submit GPU work;
 # the ONLY target that runs it here is `native-compute-probe-dry-run`, which passes --dry-run: the probe returns
 # before the first IOKit call, so it encodes and walks the IB and opens no device. Never run the binary without
@@ -1164,6 +1196,7 @@ test: $(TESTS) build/phx_surface_accept
 	python3 -B tests/test_stage3_phase7.py
 	python3 -B tests/test_stage3_phase8.py
 	python3 -B tests/test_stage3_phase9_graphics.py
+	python3 -B tests/test_stage3_3d_fixtures.py
 	python3 -B tests/test_nmplugin_cswave32_mock.py
 	python3 -B tests/test_build34_wait_deadline.py
 	python3 -B tests/test_build34_ring_backpressure.py
@@ -2282,6 +2315,57 @@ test-native-render-g1-plan: $(TEST_BIN_DIR)/test_native_render_g1_plan
 	ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_native_render_g1_plan
 	@echo "test-native-render-g1-plan: OK (ASan+UBSan unit suite, 0 GPU submissions)"
 # ---- End Native Render G1 Plan ----
+
+# ---- Native Render G2 (Item 161): GFX11 IP_GFX 3D Render Pass + Standalone 3D Probe (offline only) ----
+# Offline unit tests & --dry-run make ZERO IOKit calls, ZERO GPU submissions, and ZERO WindowServer touches.
+# The standalone probe binary links nvmtl_pm4_phxn_c.c + IOKit solely for its explicitly gated
+# `--live --i-understand-live-gpu` execution path (never invoked by `make test-native-render-g2*`).
+$(TEST_BIN_DIR)/test_native_render_g2: tests/test_native_render_g2.c \
+        src/nmplugin/nvmtl_native_render_g2.h src/nmplugin/nvmtl_native_render_g2.c \
+        src/nmplugin/nvmtl_pm4_gfx11_render.h src/nmplugin/nvmtl_pm4_gfx11_render.c Makefile | $(TEST_BIN_DIR)
+	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
+	    -fno-sanitize-recover=all -Isrc/nmplugin $< \
+	    src/nmplugin/nvmtl_native_render_g2.c src/nmplugin/nvmtl_pm4_gfx11_render.c -lm -o $@
+
+$(TEST_BIN_DIR)/test_native_render_g2_probe: tests/test_native_render_g2_probe.c \
+        tools/native_render_g2_probe.c src/nmplugin/nvmtl_native_render_g2.h \
+        src/nmplugin/nvmtl_native_render_g2.c src/nmplugin/nvmtl_pm4_gfx11_render.h \
+        src/nmplugin/nvmtl_pm4_gfx11_render.c Makefile | $(TEST_BIN_DIR)
+	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
+	    -fno-sanitize-recover=all -Isrc/nmplugin $< \
+	    src/nmplugin/nvmtl_native_render_g2.c src/nmplugin/nvmtl_pm4_gfx11_render.c -lm -o $@
+
+build/native_render_g2_probe: tools/native_render_g2_probe.c \
+        src/nmplugin/nvmtl_native_render_g2.h src/nmplugin/nvmtl_native_render_g2.c \
+        src/nmplugin/nvmtl_pm4_gfx11_render.h src/nmplugin/nvmtl_pm4_gfx11_render.c \
+        src/nmplugin/nvmtl_pm4_phxn_c.h src/nmplugin/nvmtl_pm4_phxn_c.c \
+        src/phxbringup/PhxNativeABI.h Makefile | build
+	$(CC) -std=c11 -Wall -Wextra -Werror -O2 -Isrc/nmplugin \
+	    tools/native_render_g2_probe.c src/nmplugin/nvmtl_native_render_g2.c \
+	    src/nmplugin/nvmtl_pm4_gfx11_render.c src/nmplugin/nvmtl_pm4_phxn_c.c \
+	    -framework IOKit -framework CoreFoundation -lm -o $@
+
+.PHONY: native-render-g2-probe-build check-native-render-g2-compile test-native-render-g2 test-native-render-g2-probe
+native-render-g2-probe-build: build/native_render_g2_probe
+
+check-native-render-g2-compile:
+	$(CC) -std=c11 -Wall -Wextra -Werror -Isrc/nmplugin -fsyntax-only src/nmplugin/nvmtl_native_render_g2.c
+	$(CC) -std=c11 -Wall -Wextra -Werror -Isrc/nmplugin -fsyntax-only tools/native_render_g2_probe.c
+	$(CC) -std=c11 -Wall -Wextra -Werror -Isrc/nmplugin -fsyntax-only tests/test_native_render_g2.c
+	$(CC) -std=c11 -Wall -Wextra -Werror -Isrc/nmplugin -fsyntax-only tests/test_native_render_g2_probe.c
+	@echo "check-native-render-g2-compile: OK (4 pure-C11 TUs, -Wall -Wextra -Werror, 0 warnings)"
+
+test-native-render-g2: $(TEST_BIN_DIR)/test_native_render_g2
+	ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_native_render_g2
+	@echo "test-native-render-g2: OK (ASan+UBSan unit suite, 0 GPU submissions)"
+
+test-native-render-g2-probe: $(TEST_BIN_DIR)/test_native_render_g2_probe build/native_render_g2_probe
+	ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_native_render_g2_probe
+	./build/native_render_g2_probe --dry-run --suite --verbose
+	@./build/native_render_g2_probe --live --suite >/dev/null 2>&1; rc=$$?; \
+	    if [ "$$rc" -ne 3 ]; then echo "FAIL: --live without ack exited $$rc (expected 3)"; exit 1; fi
+	@echo "test-native-render-g2-probe: OK (ASan+UBSan unit suite + dry-run 4-scene probe + --live refusal gate, 0 GPU submissions)"
+# ---- End Native Render G2 ----
 
 # ---- Hardware Generalization Phase 1 (Item 126): RDNA3/3.5 profiles, VRAM planner, machine quirks & probe ----
 HW_GEN_SRCS = src/common/phx_hw_profiles.c \

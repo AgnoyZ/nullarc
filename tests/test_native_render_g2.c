@@ -793,6 +793,378 @@ static void test_stencil_pm4_and_sw(void)
     CHECK(rt0[0] == 0u && rt0[1] == 0u, "SW stencil EQUAL rejected corner pixel outside mask");
 }
 
+/* Helper: locate the last (active/final) dword index of a specific register value inside an IB. */
+static int find_reg_value_dw(const uint32_t *ib, size_t ndw, uint32_t target_reg, size_t *dw_out)
+{
+    size_t pos = 0u;
+    int found = 0;
+    size_t last_dw = 0u;
+    while (pos < ndw) {
+        const uint32_t hdr = ib[pos];
+        const uint32_t op = (hdr >> 8) & 0xFFu;
+        const uint32_t cnt = (hdr >> 16) & 0x3FFFu;
+        const uint32_t payload = (op == NVMTL_GFX11_PKT3_NOP && cnt == 0x3FFFu) ? 0u : (cnt + 1u);
+        if (pos + 1u + payload > ndw) break;
+
+        uint32_t space_base = 0u;
+        if (op == NVMTL_GFX11_PKT3_SET_CONTEXT_REG) space_base = NVMTL_GFX11_CONTEXT_REG_BASE;
+        else if (op == NVMTL_GFX11_PKT3_SET_SH_REG) space_base = NVMTL_GFX11_SH_REG_BASE;
+        else if (op == NVMTL_GFX11_PKT3_SET_UCONFIG_REG || op == NVMTL_GFX11_PKT3_SET_UCONFIG_REG_INDEX)
+            space_base = NVMTL_GFX11_UCONFIG_REG_BASE;
+
+        if (space_base != 0u && payload >= 2u) {
+            const uint32_t base_reg = space_base + ((ib[pos + 1u] & 0xFFFFu) << 2);
+            for (uint32_t i = 0u; i < payload - 1u; i++) {
+                if (base_reg + i * 4u == target_reg) {
+                    found = 1;
+                    last_dw = pos + 2u + i;
+                }
+            }
+        }
+        pos += 1u + payload;
+    }
+    if (found && dw_out) *dw_out = last_dw;
+    return found;
+}
+
+/* ---- Test 8: GFX11 Hardware Invariants (Dynamic GE_PC_ALLOC, Split PWS+Fence, SPI_PS, DB SW_MODE) ---------------- */
+
+static void test_gfx11_hw_invariants(void)
+{
+    uint32_t storage[2048];
+    nvmtl_gfx11_ib ib;
+    nvmtl_g2_eligibility_t elig;
+    nvmtl_g2_validate_info_t vinfo;
+
+    nvmtl_g2_draw_t d = make_base_3d_draw(1u, 1, NVMTL_G2_INDEX_UINT16);
+    nvmtl_g2_pass_desc_t p = make_base_3d_pass(&d, 1u, NVMTL_G2_DEPTH_FMT_D32F);
+
+    /* 8a. Dynamic GE_PC_ALLOC: late_alloc>0 -> OVERSUB_EN=1, NUM_PC_LINES=255 */
+    nvmtl_gfx11_ib_init(&ib, storage, sizeof(storage) / sizeof(storage[0]));
+    CHECK(nvmtl_g2_emit_pass(&ib, &p, NULL) == NVMTL_G2_OK, "GE_PC_ALLOC baseline pass emits OK");
+    uint32_t pc_val = 0xFFFFFFFFu;
+    CHECK(find_reg_write(ib.buf, ib.ndw, NVMTL_R_030980_GE_PC_ALLOC, &pc_val) &&
+          (pc_val & NVMTL_S_030980_OVERSUB_EN(1u)) != 0u &&
+          (pc_val & NVMTL_S_030980_NUM_PC_LINES(0x3FFu)) == NVMTL_S_030980_NUM_PC_LINES(255u),
+          "GE_PC_ALLOC late_alloc=63 sets OVERSUB_EN=1 and NUM_PC_LINES=255");
+
+    /* late_alloc == 0 -> OVERSUB_EN MUST be 0 and NUM_PC_LINES == 0 */
+    nvmtl_g2_draw_t d_no_late = d;
+    d_no_late.vs.rsrc4 = d.vs.rsrc4 & ~(0x7Fu << 16); /* clear LATE_ALLOC_GS bits [22:16], keep other bits */
+    d_no_late.vs.rsrc4 &= ~0x00FF0000u;
+    d_no_late.vs.rsrc4 |= 0x01800001u; /* low bits nonzero, LATE_ALLOC_GS == 0 */
+    nvmtl_g2_pass_desc_t p_no_late = make_base_3d_pass(&d_no_late, 1u, NVMTL_G2_DEPTH_FMT_NONE);
+    nvmtl_gfx11_ib_init(&ib, storage, sizeof(storage) / sizeof(storage[0]));
+    CHECK(nvmtl_g2_emit_pass(&ib, &p_no_late, NULL) == NVMTL_G2_OK, "GE_PC_ALLOC late_alloc=0 pass emits OK");
+    pc_val = 0xFFFFFFFFu;
+    CHECK(find_reg_write(ib.buf, ib.ndw, NVMTL_R_030980_GE_PC_ALLOC, &pc_val) && pc_val == 0u,
+          "GE_PC_ALLOC late_alloc=0 emits OVERSUB_EN=0 and NUM_PC_LINES=0");
+    CHECK(nvmtl_g2_validate_ib(ib.buf, ib.ndw, 1, &vinfo) == NVMTL_G2_OK &&
+          vinfo.saw_ge_pc_alloc == 1 && vinfo.ge_pc_alloc_val == 0u,
+          "Validator tracks GE_PC_ALLOC value 0 for late_alloc=0");
+
+    /* 8b. Split PWS flush + PWS ACQUIRE + separate non-PWS 64-bit fence ordering */
+    nvmtl_gfx11_ib_init(&ib, storage, sizeof(storage) / sizeof(storage[0]));
+    CHECK(nvmtl_g2_emit_pass(&ib, &p, NULL) == NVMTL_G2_OK, "Split flush+fence baseline pass emits OK");
+    CHECK(nvmtl_g2_validate_ib(ib.buf, ib.ndw, 1, &vinfo) == NVMTL_G2_OK &&
+          vinfo.saw_eop_after_last_draw == 1 && vinfo.saw_acq_after_last_draw == 1 &&
+          vinfo.saw_fence_after_last_draw == 1 && vinfo.saw_eop_fence_write == 1,
+          "Validator confirms PWS flush -> ACQUIRE -> non-PWS fence ordering after last draw");
+
+    /* Walk post-draw packets and verify exact split structure */
+    size_t last_draw_end = 0u;
+    for (size_t pos = 0u; pos < ib.ndw; ) {
+        const uint32_t hdr = ib.buf[pos];
+        const uint32_t op = (hdr >> 8) & 0xFFu;
+        const uint32_t cnt = (hdr >> 16) & 0x3FFFu;
+        const uint32_t payload = (op == NVMTL_GFX11_PKT3_NOP && cnt == 0x3FFFu) ? 0u : (cnt + 1u);
+        if (op == NVMTL_GFX11_PKT3_DRAW_INDEX_AUTO || op == NVMTL_G2_PKT3_DRAW_INDEX_2)
+            last_draw_end = pos + 1u + payload;
+        pos += 1u + payload;
+    }
+    CHECK(last_draw_end > 0u && last_draw_end < ib.ndw, "Located last draw for post-draw teardown check");
+
+    size_t release_pos[4] = { 0 };
+    uint32_t release_w1[4] = { 0 }, release_w2[4] = { 0 };
+    int n_releases = 0;
+    size_t acq_pos = 0u;
+    int n_acq = 0;
+    for (size_t pos = last_draw_end; pos < ib.ndw; ) {
+        const uint32_t hdr = ib.buf[pos];
+        const uint32_t op = (hdr >> 8) & 0xFFu;
+        const uint32_t cnt = (hdr >> 16) & 0x3FFFu;
+        const uint32_t payload = (op == NVMTL_GFX11_PKT3_NOP && cnt == 0x3FFFu) ? 0u : (cnt + 1u);
+        if (op == NVMTL_GFX11_PKT3_RELEASE_MEM && n_releases < 4) {
+            release_pos[n_releases] = pos;
+            release_w1[n_releases] = ib.buf[pos + 1u];
+            release_w2[n_releases] = ib.buf[pos + 2u];
+            n_releases++;
+        } else if (op == NVMTL_GFX11_PKT3_ACQUIRE_MEM) {
+            acq_pos = pos;
+            n_acq++;
+        }
+        pos += 1u + payload;
+    }
+    CHECK(n_releases == 2 && n_acq == 1, "Post-draw teardown emits exactly 2 RELEASE_MEM + 1 ACQUIRE_MEM");
+    if (n_releases == 2 && n_acq == 1) {
+        const size_t rel_a = release_pos[0], rel_b = release_pos[1];
+        const uint32_t wa1 = release_w1[0], wa2 = release_w2[0];
+        const uint32_t wb1 = release_w1[1], wb2 = release_w2[1];
+        CHECK(rel_a < acq_pos && acq_pos < rel_b, "Ordering is Packet A (PWS flush) < ACQUIRE_MEM < Packet B (fence)");
+        CHECK((wa1 & NVMTL_GFX11_S_491_PWS_ENABLE(1u)) != 0u && wa2 == 0u &&
+              (wa1 & NVMTL_GFX11_S_491_EVENT_TYPE(0x3Fu)) == NVMTL_G2_V_028A90_CACHE_FLUSH_AND_INV_TS &&
+              (wa1 & NVMTL_GFX11_S_491_EVENT_INDEX(0xFu)) == NVMTL_GFX11_S_491_EVENT_INDEX(NVMTL_GFX11_V_491_END_OF_PIPE) &&
+              (wa1 & NVMTL_GFX11_S_491_GL2_WB(1u)) != 0u && (wa1 & NVMTL_GFX11_S_491_GL2_INV(1u)) != 0u,
+              "Packet A is PWS flush CACHE_FLUSH_AND_INV_TS with w2=0");
+        int a_payload_zero = 1;
+        for (size_t k = 3u; k <= 7u; k++) if (ib.buf[rel_a + k] != 0u) a_payload_zero = 0;
+        CHECK(a_payload_zero, "Packet A PWS flush payload address/data/fence dwords are all zero");
+        CHECK((ib.buf[acq_pos + 1u] & NVMTL_GFX11_S_581B_PWS_ENA2(1u)) != 0u &&
+              (ib.buf[acq_pos + 6u] & NVMTL_GFX11_S_586B_PWS_ENA(1u)) != 0u,
+              "ACQUIRE_MEM sets PWS_ENA2 and PWS_ENA");
+        CHECK((wb1 & NVMTL_GFX11_S_491_PWS_ENABLE(1u)) == 0u &&
+              (wb1 & NVMTL_GFX11_S_491_EVENT_TYPE(0x3Fu)) == NVMTL_G2_V_028A90_BOTTOM_OF_PIPE_TS &&
+              wb2 == (NVMTL_G2_S_492_DST_SEL(0u) | NVMTL_G2_S_492_INT_SEL(0u) |
+                      NVMTL_G2_S_492_DATA_SEL(NVMTL_G2_V_492_DATA_64BIT)),
+              "Packet B is non-PWS BOTTOM_OF_PIPE_TS DATA_SEL=64BIT");
+        CHECK(ib.buf[rel_b + 3u] == (uint32_t)(G2_TEST_FENCE_VA & 0xFFFFFFFFull) &&
+              ib.buf[rel_b + 4u] == (uint32_t)(G2_TEST_FENCE_VA >> 32) &&
+              ib.buf[rel_b + 5u] == (uint32_t)(0x1122334455667788ull & 0xFFFFFFFFull) &&
+              ib.buf[rel_b + 6u] == (uint32_t)(0x1122334455667788ull >> 32) && ib.buf[rel_b + 7u] == 0u,
+              "Packet B writes 64-bit fence VA + 64-bit seq");
+    }
+
+    /* Color-only pass with fence: flush event is FLUSH_AND_INV_CB_DATA_TS, split still exact */
+    d_no_late.ps.spi_shader_col_format = NVMTL_V_028714_SPI_SHADER_FP16_ABGR;
+    d_no_late.ps.cb_shader_mask = 0xFu;
+    nvmtl_gfx11_ib_init(&ib, storage, sizeof(storage) / sizeof(storage[0]));
+    CHECK(nvmtl_g2_emit_pass(&ib, &p_no_late, NULL) == NVMTL_G2_OK &&
+          nvmtl_g2_validate_ib(ib.buf, ib.ndw, 1, &vinfo) == NVMTL_G2_OK,
+          "Color-only split PWS flush + fence pass validates OK");
+    CHECK(vinfo.saw_db_flush_ts == 0 && vinfo.saw_fence_after_last_draw == 1,
+          "Color-only split pass sets fence flag without DB flush TS");
+
+    /* No fence_va -> exactly one PWS flush RELEASE_MEM and zero fence release */
+    nvmtl_g2_pass_desc_t p_nofence = p;
+    p_nofence.fence_va = 0ull;
+    nvmtl_gfx11_ib_init(&ib, storage, sizeof(storage) / sizeof(storage[0]));
+    CHECK(nvmtl_g2_emit_pass(&ib, &p_nofence, NULL) == NVMTL_G2_OK, "No-fence pass emits OK");
+    CHECK(nvmtl_g2_validate_ib(ib.buf, ib.ndw, 0, &vinfo) == NVMTL_G2_OK &&
+          vinfo.saw_eop_fence_write == 0 && vinfo.saw_fence_after_last_draw == 0,
+          "No-fence pass validates with require_fence=0 and emits no fence RELEASE_MEM");
+    CHECK(nvmtl_g2_validate_ib(ib.buf, ib.ndw, 1, &vinfo) == NVMTL_G2_ERR_VALIDATE,
+          "No-fence pass rejected when require_fence=1");
+
+    /* 8c. Merged PWS + 64-bit fence RELEASE_MEM MUST be rejected (emitted IB corruption + packet-level) */
+    nvmtl_gfx11_ib_init(&ib, storage, sizeof(storage) / sizeof(storage[0]));
+    CHECK(nvmtl_g2_emit_pass(&ib, &p, NULL) == NVMTL_G2_OK, "Baseline pass emits for merged-RELEASE_MEM corruption");
+    uint32_t merged_ib[1024];
+    memcpy(merged_ib, ib.buf, ib.ndw * sizeof(uint32_t));
+    int patched_merged = 0;
+    {
+        int saw_draw_pkt = 0;
+        for (size_t pos = 0u; pos + 1u + 7u <= ib.ndw; ) {
+            const uint32_t hdr = ib.buf[pos];
+            const uint32_t op = (hdr >> 8) & 0xFFu;
+            const uint32_t cnt = (hdr >> 16) & 0x3FFFu;
+            const uint32_t payload = (op == NVMTL_GFX11_PKT3_NOP && cnt == 0x3FFFu) ? 0u : (cnt + 1u);
+            if (op == NVMTL_GFX11_PKT3_DRAW_INDEX_AUTO || op == NVMTL_G2_PKT3_DRAW_INDEX_2)
+                saw_draw_pkt = 1;
+            if (saw_draw_pkt && op == NVMTL_GFX11_PKT3_RELEASE_MEM && payload == 7u &&
+                (ib.buf[pos + 1u] & NVMTL_GFX11_S_491_PWS_ENABLE(1u)) != 0u &&
+                ib.buf[pos + 2u] == 0u) {
+                merged_ib[pos + 2u] = NVMTL_G2_S_492_DATA_SEL(NVMTL_G2_V_492_DATA_64BIT);
+                merged_ib[pos + 3u] = (uint32_t)(G2_TEST_FENCE_VA & 0xFFFFFFFFull);
+                merged_ib[pos + 4u] = (uint32_t)(G2_TEST_FENCE_VA >> 32);
+                patched_merged = 1;
+                break;
+            }
+            pos += 1u + payload;
+        }
+    }
+    CHECK(patched_merged == 1, "Found post-draw PWS flush RELEASE_MEM packet to merge fence into");
+    CHECK(nvmtl_g2_validate_ib(merged_ib, ib.ndw, 1, &vinfo) == NVMTL_G2_ERR_VALIDATE &&
+          vinfo.error_reason && strstr(vinfo.error_reason, "combine PWS_ENABLE=1") != NULL,
+          "Validator rejects merged PWS_ENABLE=1 + DATA_SEL=64BIT RELEASE_MEM");
+
+    /* Packet-level: standalone merged PWS+fence packet fails with exact reason */
+    const uint32_t merged_pkt[8] = {
+        NVMTL_GFX11_PKT3_HDR(NVMTL_GFX11_PKT3_RELEASE_MEM, 7u),
+        NVMTL_GFX11_S_491_EVENT_TYPE(NVMTL_G2_V_028A90_BOTTOM_OF_PIPE_TS) |
+            NVMTL_GFX11_S_491_EVENT_INDEX(NVMTL_GFX11_V_491_END_OF_PIPE) |
+            NVMTL_GFX11_S_491_PWS_ENABLE(1u),
+        NVMTL_G2_S_492_DST_SEL(0u) | NVMTL_G2_S_492_INT_SEL(0u) |
+            NVMTL_G2_S_492_DATA_SEL(NVMTL_G2_V_492_DATA_64BIT),
+        0x00000000u, 0x00000000u, 0x00000001u, 0x00000000u, 0u,
+    };
+    CHECK(nvmtl_g2_validate_ib(merged_pkt, 8u, 0, &vinfo) == NVMTL_G2_ERR_VALIDATE &&
+          vinfo.error_reason && strstr(vinfo.error_reason, "combine PWS_ENABLE=1") != NULL,
+          "Packet-level validator rejects PWS_ENABLE=1 with DATA_SEL=64BIT");
+
+    /* Fence RELEASE_MEM moved before PWS ACQUIRE_MEM MUST be rejected as out-of-order */
+    nvmtl_gfx11_ib_init(&ib, storage, sizeof(storage) / sizeof(storage[0]));
+    CHECK(nvmtl_g2_emit_pass(&ib, &p, NULL) == NVMTL_G2_OK, "Baseline pass emits for ordering swap test");
+    uint32_t swapped_ib[1024];
+    memcpy(swapped_ib, ib.buf, ib.ndw * sizeof(uint32_t));
+    int swapped = 0;
+    {
+        size_t acq = 0u, fence = 0u;
+        for (size_t pos = 0u; pos + 8u <= ib.ndw; ) {
+            const uint32_t hdr = ib.buf[pos];
+            const uint32_t op = (hdr >> 8) & 0xFFu;
+            const uint32_t cnt = (hdr >> 16) & 0x3FFFu;
+            const uint32_t payload = (op == NVMTL_GFX11_PKT3_NOP && cnt == 0x3FFFu) ? 0u : (cnt + 1u);
+            if (op == NVMTL_GFX11_PKT3_ACQUIRE_MEM &&
+                (ib.buf[pos + 1u] & NVMTL_GFX11_S_581B_PWS_ENA2(1u)) != 0u)
+                acq = pos;
+            if (op == NVMTL_GFX11_PKT3_RELEASE_MEM &&
+                (ib.buf[pos + 1u] & NVMTL_GFX11_S_491_PWS_ENABLE(1u)) == 0u &&
+                ((ib.buf[pos + 2u] >> 29) & 0x7u) == NVMTL_G2_V_492_DATA_64BIT)
+                fence = pos;
+            pos += 1u + payload;
+        }
+        if (acq != 0u && fence == acq + 8u) {
+            memcpy(&swapped_ib[acq], &ib.buf[fence], 8u * sizeof(uint32_t));
+            memcpy(&swapped_ib[fence], &ib.buf[acq], 8u * sizeof(uint32_t));
+            swapped = 1;
+        }
+    }
+    CHECK(swapped == 1, "Located PWS ACQUIRE + fence RELEASE_MEM pair to swap");
+    CHECK(nvmtl_g2_validate_ib(swapped_ib, ib.ndw, 1, &vinfo) == NVMTL_G2_ERR_VALIDATE &&
+          vinfo.error_reason && strstr(vinfo.error_reason, "must follow PWS flush") != NULL,
+          "Validator rejects 64-bit fence RELEASE_MEM before PWS ACQUIRE_MEM");
+
+    /* 8d. SPI_PS_INPUT_ENA / SPI_PS_INPUT_ADDR GFX11 invariants (classify + validator) */
+    nvmtl_g2_pass_desc_t p_bad = p;
+    nvmtl_g2_draw_t d_bad = d;
+    uint32_t orig_ena = d_bad.ps.spi_ps_input_ena;
+    uint32_t orig_addr = d_bad.ps.spi_ps_input_addr;
+    p_bad.draws = &d_bad;
+
+    d_bad.ps.spi_ps_input_ena = 0x0F00u; /* POS_x only, no PERSP/LINEAR/STIPPLE */
+    d_bad.ps.spi_ps_input_addr = orig_addr;
+    elig = nvmtl_g2_classify_pass(&p_bad);
+    CHECK(!elig.eligible && (elig.reject_mask & NVMTL_G2_REJECT_SHADER_META) != 0u,
+          "Classify rejects SPI_PS_INPUT_ENA=0x0F00");
+
+    d_bad.ps.spi_ps_input_ena = orig_ena;
+    d_bad.ps.spi_ps_input_addr = 0x0F00u;
+    elig = nvmtl_g2_classify_pass(&p_bad);
+    CHECK(!elig.eligible && (elig.reject_mask & NVMTL_G2_REJECT_SHADER_META) != 0u,
+          "Classify rejects SPI_PS_INPUT_ADDR=0x0F00");
+
+    d_bad.ps.spi_ps_input_ena = 0x1000u; /* POS_W_FLOAT_ENA without PERSP_x */
+    d_bad.ps.spi_ps_input_addr = orig_addr;
+    elig = nvmtl_g2_classify_pass(&p_bad);
+    CHECK(!elig.eligible && (elig.reject_mask & NVMTL_G2_REJECT_SHADER_META) != 0u,
+          "Classify rejects SPI_PS_INPUT_ENA=0x1000 (POS_W without PERSP)");
+
+    d_bad.ps.spi_ps_input_ena = 0x0880u; /* POS_W (bit 11 = 0x800) + STIPPLE only, no PERSP_x */
+    d_bad.ps.spi_ps_input_addr = orig_addr;
+    elig = nvmtl_g2_classify_pass(&p_bad);
+    CHECK(!elig.eligible && (elig.reject_mask & NVMTL_G2_REJECT_SHADER_META) != 0u,
+          "Classify rejects SPI_PS_INPUT_ENA=0x0880 (POS_W + STIPPLE without PERSP)");
+
+    d_bad.ps.spi_ps_input_ena = 0x00000F02u; /* PERSP all + PERSP_CENTER: valid */
+    d_bad.ps.spi_ps_input_addr = 0x00000F02u;
+    elig = nvmtl_g2_classify_pass(&p_bad);
+    CHECK(elig.eligible && elig.reject_mask == NVMTL_G2_REJECT_NONE,
+          "Classify accepts valid SPI_PS_INPUT_ENA/ADDR=0x00000F02");
+
+    d_bad.ps.spi_ps_input_ena = 0x00001002u; /* POS_W with PERSP_CENTER: valid */
+    d_bad.ps.spi_ps_input_addr = 0x00000002u;
+    elig = nvmtl_g2_classify_pass(&p_bad);
+    CHECK(elig.eligible, "Classify accepts POS_W_FLOAT_ENA with PERSP_CENTER");
+
+    /* Validator rejects corrupted emitted SPI_PS_INPUT_ENA=0x0F00 */
+    nvmtl_gfx11_ib_init(&ib, storage, sizeof(storage) / sizeof(storage[0]));
+    CHECK(nvmtl_g2_emit_pass(&ib, &p, NULL) == NVMTL_G2_OK, "Baseline pass emits for SPI_PS validator test");
+    uint32_t bad_spi[1024];
+    memcpy(bad_spi, ib.buf, ib.ndw * sizeof(uint32_t));
+    size_t ena_dw = 0u;
+    CHECK(find_reg_value_dw(bad_spi, ib.ndw, NVMTL_R_0286CC_SPI_PS_INPUT_ENA, &ena_dw),
+          "Found SPI_PS_INPUT_ENA value dword");
+    bad_spi[ena_dw] = 0x0F00u;
+    CHECK(nvmtl_g2_validate_ib(bad_spi, ib.ndw, 1, &vinfo) == NVMTL_G2_ERR_VALIDATE &&
+          vinfo.error_reason && strstr(vinfo.error_reason, "SPI_PS_INPUT_ENA") != NULL,
+          "Validator rejects IB with SPI_PS_INPUT_ENA=0x0F00");
+
+    memcpy(bad_spi, ib.buf, ib.ndw * sizeof(uint32_t));
+    size_t addr_dw = 0u;
+    CHECK(find_reg_value_dw(bad_spi, ib.ndw, NVMTL_R_0286D0_SPI_PS_INPUT_ADDR, &addr_dw),
+          "Found SPI_PS_INPUT_ADDR value dword");
+    bad_spi[addr_dw] = 0x1000u;
+    CHECK(nvmtl_g2_validate_ib(bad_spi, ib.ndw, 1, &vinfo) == NVMTL_G2_ERR_VALIDATE &&
+          vinfo.error_reason && strstr(vinfo.error_reason, "SPI_PS_INPUT_ADDR") != NULL,
+          "Validator rejects IB with SPI_PS_INPUT_ADDR=0x1000");
+
+    /* 8e. SPI_BARYC_CNTL emission + tracking */
+    CHECK(find_reg_write(ib.buf, ib.ndw, NVMTL_R_0286E0_SPI_BARYC_CNTL, &pc_val) && pc_val == 0u,
+          "SPI_BARYC_CNTL emitted (default 0)");
+    nvmtl_g2_draw_t d_baryc = d;
+    d_baryc.ps.spi_baryc_cntl = NVMTL_G2_S_0286E0_POS_FLOAT_LOCATION(NVMTL_G2_V_0286E0_POS_FLOAT_LOCATION_SAMPLE);
+    nvmtl_g2_pass_desc_t p_baryc = make_base_3d_pass(&d_baryc, 1u, NVMTL_G2_DEPTH_FMT_NONE);
+    nvmtl_gfx11_ib_init(&ib, storage, sizeof(storage) / sizeof(storage[0]));
+    CHECK(nvmtl_g2_emit_pass(&ib, &p_baryc, NULL) == NVMTL_G2_OK &&
+          nvmtl_g2_validate_ib(ib.buf, ib.ndw, 1, &vinfo) == NVMTL_G2_OK,
+          "SPI_BARYC_CNTL POS_FLOAT_LOCATION=SAMPLE pass validates OK");
+    CHECK(find_reg_write(ib.buf, ib.ndw, NVMTL_R_0286E0_SPI_BARYC_CNTL, &pc_val) &&
+          pc_val == 0x00020000u && vinfo.saw_spi_baryc_cntl == 1 && vinfo.spi_baryc_cntl_val == 0x00020000u,
+          "SPI_BARYC_CNTL encodes POS_FLOAT_LOCATION=SAMPLE as 0x00020000");
+
+    /* 8f. GFX11 DB SW_MODE=24 (SW_64KB_Z_X) requirement + 64 KiB VA alignment */
+    nvmtl_g2_pass_desc_t p_depth = p;
+    p_depth.depth_target.z_sw_mode = NVMTL_G2_ADDR_SW_LINEAR;
+    elig = nvmtl_g2_classify_pass(&p_depth);
+    CHECK(!elig.eligible && (elig.reject_mask & NVMTL_G2_REJECT_DEPTH_GEOMETRY) != 0u,
+          "Classify rejects GFX11 DB Z SW_MODE=0 (SW_LINEAR)");
+
+    p_depth = p;
+    p_depth.depth_target.z_gpu_va = G2_TEST_DEPTH_VA + 0x00008000ull; /* 32 KiB, not 64 KiB aligned */
+    elig = nvmtl_g2_classify_pass(&p_depth);
+    CHECK(!elig.eligible && (elig.reject_mask & NVMTL_G2_REJECT_DEPTH_GEOMETRY) != 0u,
+          "Classify rejects non-64KiB-aligned DB Z base VA");
+
+    nvmtl_g2_pass_desc_t p_st = make_base_3d_pass(&d, 1u, NVMTL_G2_DEPTH_FMT_D24S8);
+    p_st.depth_target.s_sw_mode = NVMTL_G2_ADDR_SW_LINEAR;
+    elig = nvmtl_g2_classify_pass(&p_st);
+    CHECK(!elig.eligible && (elig.reject_mask & NVMTL_G2_REJECT_DEPTH_GEOMETRY) != 0u,
+          "Classify rejects GFX11 DB stencil SW_MODE=0 (SW_LINEAR)");
+
+    p_st = make_base_3d_pass(&d, 1u, NVMTL_G2_DEPTH_FMT_D24S8);
+    p_st.depth_target.stencil_gpu_va = G2_TEST_STENCIL_VA + 0x00004000ull;
+    elig = nvmtl_g2_classify_pass(&p_st);
+    CHECK(!elig.eligible && (elig.reject_mask & NVMTL_G2_REJECT_DEPTH_GEOMETRY) != 0u,
+          "Classify rejects non-64KiB-aligned DB stencil base VA");
+
+    /* Validator rejects DB_Z_INFO SW_MODE=0 (linear) with valid format/ITERATE_256 */
+    nvmtl_g2_pass_desc_t p_db = make_base_3d_pass(&d, 1u, NVMTL_G2_DEPTH_FMT_D32F);
+    nvmtl_gfx11_ib_init(&ib, storage, sizeof(storage) / sizeof(storage[0]));
+    CHECK(nvmtl_g2_emit_pass(&ib, &p_db, NULL) == NVMTL_G2_OK, "Depth pass emits for DB SW_MODE validator test");
+    uint32_t bad_sw[1024];
+    memcpy(bad_sw, ib.buf, ib.ndw * sizeof(uint32_t));
+    size_t zinfo_dw = 0u;
+    CHECK(find_reg_value_dw(bad_sw, ib.ndw, NVMTL_R_028040_DB_Z_INFO, &zinfo_dw),
+          "Found DB_Z_INFO value dword");
+    bad_sw[zinfo_dw] &= ~NVMTL_G2_S_028040_SW_MODE(0x1Fu);
+    CHECK(nvmtl_g2_validate_ib(bad_sw, ib.ndw, 1, &vinfo) == NVMTL_G2_ERR_VALIDATE &&
+          vinfo.error_reason && strstr(vinfo.error_reason, "DB_Z_INFO SW_MODE=0") != NULL,
+          "Validator rejects DB_Z_INFO SW_MODE=0 (SW_LINEAR)");
+
+    /* Validator rejects D24S8 DB_STENCIL_INFO SW_MODE=0 */
+    p_st = make_base_3d_pass(&d, 1u, NVMTL_G2_DEPTH_FMT_D24S8);
+    nvmtl_gfx11_ib_init(&ib, storage, sizeof(storage) / sizeof(storage[0]));
+    CHECK(nvmtl_g2_emit_pass(&ib, &p_st, NULL) == NVMTL_G2_OK, "D24S8 pass emits for stencil SW_MODE validator test");
+    memcpy(bad_sw, ib.buf, ib.ndw * sizeof(uint32_t));
+    size_t sinfo_dw = 0u;
+    CHECK(find_reg_value_dw(bad_sw, ib.ndw, NVMTL_R_028044_DB_STENCIL_INFO, &sinfo_dw),
+          "Found DB_STENCIL_INFO value dword");
+    bad_sw[sinfo_dw] &= ~NVMTL_G2_S_028044_SW_MODE(0x1Fu);
+    CHECK(nvmtl_g2_validate_ib(bad_sw, ib.ndw, 1, &vinfo) == NVMTL_G2_ERR_VALIDATE &&
+          vinfo.error_reason && strstr(vinfo.error_reason, "DB_STENCIL_INFO SW_MODE=0") != NULL,
+          "Validator rejects DB_STENCIL_INFO SW_MODE=0 (SW_LINEAR)");
+}
+
 int main(void)
 {
     test_sw_depth_occlusion();
@@ -802,6 +1174,7 @@ int main(void)
     test_cold_state_vrs_high_va_attr_ring_and_scratch();
     test_fail_closed_rejections_and_validator();
     test_stencil_pm4_and_sw();
+    test_gfx11_hw_invariants();
 
     printf("test_native_render_g2: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
