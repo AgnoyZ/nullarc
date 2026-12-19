@@ -971,6 +971,38 @@ int nvmtl_g2_runtime_capture_poison(const nvmtl_g2_runtime_capture *cap,
     return (int)cap->n_poison;
 }
 
+int nvmtl_g2_runtime_capture_surface_usage(const nvmtl_g2_runtime_capture *cap,
+                                           nvmtl_g2_runtime_surface_usage *out)
+{
+    if (!cap || !out) return -1;
+    memset(out, 0, sizeof *out);
+    uint32_t n = 0u;
+    for (uint32_t i = 0u; i < NVMTL_G2_RUNTIME_MAX_COLOR_TARGETS; i++) {
+        if (!cap->has_color[i]) continue;
+        const nvmtl_g2_runtime_color_attachment *ca = &cap->color[i];
+        out->color_va[n] = ca->gpu_va;
+        const uint64_t span = (ca->height > 0u && ca->pitch_bytes > 0u)
+                                  ? ((uint64_t)ca->height * (uint64_t)ca->pitch_bytes)
+                                  : ca->native_buf_size;
+        out->color_bytes[n] = span;
+        out->color_width[n] = ca->width;
+        out->color_height[n] = ca->height;
+        out->color_pitch_bytes[n] = ca->pitch_bytes;
+        out->color_format[n] = ca->format;
+        n++;
+    }
+    out->color_count = n;
+    if (cap->has_depth && cap->depth.present) {
+        out->has_depth = (cap->depth.z_gpu_va != 0ull || cap->has_depth_attachment) ? 1 : 0;
+        out->has_stencil = (cap->depth.stencil_gpu_va != 0ull || cap->has_stencil_attachment) ? 1 : 0;
+        out->depth_va = cap->depth.z_gpu_va;
+        out->depth_bytes = cap->depth.z_native_buf_size;
+        out->stencil_va = cap->depth.stencil_gpu_va;
+        out->stencil_bytes = cap->depth.stencil_native_buf_size;
+    }
+    return 0;
+}
+
 /* ---- GFX11 G2 Invariant Validator ------------------------------------------------------------------------------- */
 
 #define G2_RT_MAX_EXP 96u
@@ -1893,10 +1925,15 @@ const char *nvmtl_g2_runtime_last_error(void)
     return g2_rt_tls_err ? g2_rt_tls_err : "";
 }
 
+static _Thread_local int g2_rt_suppress_telemetry = 0;
+static _Thread_local uint64_t g2_rt_last_fail_mask = NVMTL_G2_FB_NONE;
+
 static int g2_rt_fail(uint64_t mask, const char *why)
 {
     g2_rt_tls_err = why;
-    nvmtl_g2_runtime_note_attempt_fallback(mask);
+    g2_rt_last_fail_mask = mask ? mask : NVMTL_G2_FB_UNSUPPORTED_STATE;
+    if (!g2_rt_suppress_telemetry)
+        nvmtl_g2_runtime_note_attempt_fallback(g2_rt_last_fail_mask);
     return -1;
 }
 
@@ -2008,29 +2045,51 @@ static int g2_rt_register_isa(const nvmtl_g2_runtime_submit_io *io,
     return 0;
 }
 
-int nvmtl_g2_runtime_encode_and_submit(const nvmtl_g2_runtime_capture *cap,
-                                       const nvmtl_g2_runtime_submit_io *io,
-                                       nvmtl_g2_runtime_submit_result *res_out)
+static int g2_rt_encode_pass_internal(const nvmtl_g2_runtime_capture *cap,
+                                      const nvmtl_g2_runtime_submit_io *io,
+                                      int require_submit_cb,
+                                      uint32_t *ib_out,
+                                      size_t ib_cap_dw,
+                                      size_t *ib_ndw_out,
+                                      nvmtl_g2_runtime_submit_result *res_out,
+                                      uint64_t *fail_mask_out)
 {
     g2_rt_tls_err = NULL;
+    g2_rt_last_fail_mask = NVMTL_G2_FB_NONE;
     if (res_out) memset(res_out, 0, sizeof *res_out);
-    (void)__atomic_fetch_add(&g2_rt_st_attempts, 1ull, __ATOMIC_RELAXED);
+    if (ib_ndw_out) *ib_ndw_out = 0u;
+    if (fail_mask_out) *fail_mask_out = NVMTL_G2_FB_NONE;
 
-    if (!cap || !io || !res_out)
-        return g2_rt_fail(NVMTL_G2_FB_NULL_OR_MALFORMED, "null capture/io/result");
+    if (!cap || !io || !res_out || !ib_out || !ib_ndw_out || ib_cap_dw == 0u) {
+        const int r = g2_rt_fail(NVMTL_G2_FB_NULL_OR_MALFORMED, "null capture/io/result");
+        if (fail_mask_out) *fail_mask_out = g2_rt_last_fail_mask;
+        return r;
+    }
 
     nvmtl_g2_runtime_gate rg;
     nvmtl_g2_runtime_gate_get(&rg);
     if (!nvmtl_g2_runtime_enabled() || !rg.active || !rg.g2_requested ||
-        rg.g1.gate.effective_mode != NVMTL_G1_BACKEND_NATIVE)
-        return g2_rt_fail(NVMTL_G2_FB_GATE_OFF, "G2 opt-in gate inactive");
+        rg.g1.gate.effective_mode != NVMTL_G1_BACKEND_NATIVE) {
+        const int r = g2_rt_fail(NVMTL_G2_FB_GATE_OFF, "G2 opt-in gate inactive");
+        if (fail_mask_out) *fail_mask_out = g2_rt_last_fail_mask;
+        return r;
+    }
 
-    if (cap->ineligible_mask != NVMTL_G2_FB_NONE)
-        return g2_rt_fail(cap->ineligible_mask, "capture marked ineligible");
-    if (!cap->finalized)
-        return g2_rt_fail(NVMTL_G2_FB_NULL_OR_MALFORMED, "capture not finalized");
-    if (!io->register_isa || !io->alloc_scratch || !io->submit_ib)
-        return g2_rt_fail(NVMTL_G2_FB_NULL_OR_MALFORMED, "missing submit callbacks");
+    if (cap->ineligible_mask != NVMTL_G2_FB_NONE) {
+        const int r = g2_rt_fail(cap->ineligible_mask, "capture marked ineligible");
+        if (fail_mask_out) *fail_mask_out = g2_rt_last_fail_mask;
+        return r;
+    }
+    if (!cap->finalized) {
+        const int r = g2_rt_fail(NVMTL_G2_FB_NULL_OR_MALFORMED, "capture not finalized");
+        if (fail_mask_out) *fail_mask_out = g2_rt_last_fail_mask;
+        return r;
+    }
+    if (!io->register_isa || !io->alloc_scratch || (require_submit_cb && !io->submit_ib)) {
+        const int r = g2_rt_fail(NVMTL_G2_FB_NULL_OR_MALFORMED, "missing submit callbacks");
+        if (fail_mask_out) *fail_mask_out = g2_rt_last_fail_mask;
+        return r;
+    }
     if (!g2_rt_attr_ring_valid(io->attr_ring_va, io->attr_ring_bytes))
         return g2_rt_fail(NVMTL_G2_FB_UNSUPPORTED_STATE, "invalid attribute ring");
     if (io->fence_va != 0ull && !g2_rt_va_aligned(io->fence_va, NVMTL_G2_FENCE_ALIGN))
@@ -2649,7 +2708,7 @@ int nvmtl_g2_runtime_encode_and_submit(const nvmtl_g2_runtime_capture *cap,
         free(ib_buf);
         goto fail;
     }
-    if (ib.ndw > (size_t)(NVMTL_G2_RUNTIME_MAX_IB_DWORDS - 2u)) {
+    if (ib.ndw > ib_cap_dw || ib.ndw > (size_t)(NVMTL_G2_RUNTIME_MAX_IB_DWORDS - 2u)) {
         free(ib_buf);
         fail_mask = NVMTL_G2_FB_NULL_OR_MALFORMED;
         fail_msg = "G2 IB exceeds capacity";
@@ -2664,35 +2723,13 @@ int nvmtl_g2_runtime_encode_and_submit(const nvmtl_g2_runtime_capture *cap,
         goto fail;
     }
 
-    ib_buf[ib.ndw] = NVMTL_PM4_VERIFIED_CLEAR_NOP;
-    ib_buf[ib.ndw + 1u] = NVMTL_PM4_VERIFIED_CLEAR_NOP;
-    const uint32_t total_dwords = (uint32_t)(ib.ndw + 2u);
-
-    uint64_t p_va[NVMTL_G2_RUNTIME_MAX_POISON];
-    uint64_t p_sz[NVMTL_G2_RUNTIME_MAX_POISON];
-    const int n_poison = nvmtl_g2_runtime_capture_poison(cap, p_va, p_sz, NVMTL_G2_RUNTIME_MAX_POISON);
-    if (n_poison < 0) {
-        free(ib_buf);
-        fail_mask = NVMTL_G2_FB_NULL_OR_MALFORMED;
-        fail_msg = "poison range collection overflow";
-        goto fail;
-    }
-    uint64_t seqno = 0ull;
-    const int sret = io->submit_ib(io->ctx, ib_buf, total_dwords,
-                                   n_poison > 0 ? p_va : NULL, n_poison > 0 ? p_sz : NULL,
-                                   (uint32_t)n_poison, &seqno);
-    if (sret != 0) {
-        free(ib_buf);
-        fail_mask = NVMTL_G2_FB_IO_OR_SUBMIT;
-        fail_msg = "raw IB submit failed";
-        goto fail;
-    }
+    memcpy(ib_out, ib.buf, ib.ndw * sizeof(uint32_t));
+    *ib_ndw_out = ib.ndw;
 
     const uint32_t ds_draws = has_depth_att ? draw_count : 0u;
     const uint32_t mrt_draws = (n_att == 2u) ? draw_count : 0u;
-    nvmtl_g2_runtime_note_attempt_hit(draw_count, indexed_count, ds_draws, mrt_draws);
-    res_out->seqno = seqno;
-    res_out->ib_dwords = total_dwords;
+    res_out->seqno = 0ull;
+    res_out->ib_dwords = (uint32_t)ib.ndw;
     res_out->draws_emitted = draw_count;
     res_out->indexed_draws = indexed_count;
     res_out->depth_stencil_draws = ds_draws;
@@ -2706,8 +2743,82 @@ int nvmtl_g2_runtime_encode_and_submit(const nvmtl_g2_runtime_capture *cap,
 
 fail:
     g2_rt_tls_err = fail_msg;
-    nvmtl_g2_runtime_note_attempt_fallback(fail_mask ? fail_mask : NVMTL_G2_FB_UNSUPPORTED_STATE);
+    g2_rt_last_fail_mask = fail_mask ? fail_mask : NVMTL_G2_FB_UNSUPPORTED_STATE;
+    if (fail_mask_out) *fail_mask_out = g2_rt_last_fail_mask;
+    if (!g2_rt_suppress_telemetry)
+        nvmtl_g2_runtime_note_attempt_fallback(g2_rt_last_fail_mask);
     if (have_vs) nvmtl_g1_runtime_compiled_shader_free(&vs_c);
     if (have_ps) nvmtl_g1_runtime_compiled_shader_free(&ps_c);
     return -1;
+}
+
+int nvmtl_g2_runtime_encode_pass_ib(const nvmtl_g2_runtime_capture *cap,
+                                    const nvmtl_g2_runtime_submit_io *io,
+                                    uint32_t *ib_out,
+                                    size_t ib_cap_dw,
+                                    size_t *ib_ndw_out,
+                                    nvmtl_g2_runtime_submit_result *res_out,
+                                    uint64_t *fail_mask_out)
+{
+    const int saved = g2_rt_suppress_telemetry;
+    g2_rt_suppress_telemetry = 1;
+    const int rc = g2_rt_encode_pass_internal(cap, io, 0, ib_out, ib_cap_dw, ib_ndw_out, res_out, fail_mask_out);
+    if (rc != 0 && fail_mask_out && *fail_mask_out == NVMTL_G2_FB_NONE)
+        *fail_mask_out = g2_rt_last_fail_mask;
+    g2_rt_suppress_telemetry = saved;
+    return rc;
+}
+
+int nvmtl_g2_runtime_encode_and_submit(const nvmtl_g2_runtime_capture *cap,
+                                       const nvmtl_g2_runtime_submit_io *io,
+                                       nvmtl_g2_runtime_submit_result *res_out)
+{
+    g2_rt_tls_err = NULL;
+    if (res_out) memset(res_out, 0, sizeof *res_out);
+    (void)__atomic_fetch_add(&g2_rt_st_attempts, 1ull, __ATOMIC_RELAXED);
+
+    if (!cap || !io || !res_out)
+        return g2_rt_fail(NVMTL_G2_FB_NULL_OR_MALFORMED, "null capture/io/result");
+
+    uint32_t *ib_buf = (uint32_t *)calloc((size_t)NVMTL_G2_RUNTIME_MAX_IB_DWORDS, sizeof(uint32_t));
+    if (!ib_buf)
+        return g2_rt_fail(NVMTL_G2_FB_NULL_OR_MALFORMED, "IB allocation failed");
+
+    size_t ib_ndw = 0u;
+    uint64_t fail_mask = NVMTL_G2_FB_NONE;
+    const int saved = g2_rt_suppress_telemetry;
+    g2_rt_suppress_telemetry = 0;
+    const int enc_rc = g2_rt_encode_pass_internal(cap, io, 1, ib_buf,
+                                                  (size_t)(NVMTL_G2_RUNTIME_MAX_IB_DWORDS - 2u),
+                                                  &ib_ndw, res_out, &fail_mask);
+    g2_rt_suppress_telemetry = saved;
+    if (enc_rc != 0) {
+        free(ib_buf);
+        return -1;
+    }
+
+    ib_buf[ib_ndw] = NVMTL_PM4_VERIFIED_CLEAR_NOP;
+    ib_buf[ib_ndw + 1u] = NVMTL_PM4_VERIFIED_CLEAR_NOP;
+    const uint32_t total_dwords = (uint32_t)(ib_ndw + 2u);
+
+    uint64_t p_va[NVMTL_G2_RUNTIME_MAX_POISON];
+    uint64_t p_sz[NVMTL_G2_RUNTIME_MAX_POISON];
+    const int n_poison = nvmtl_g2_runtime_capture_poison(cap, p_va, p_sz, NVMTL_G2_RUNTIME_MAX_POISON);
+    if (n_poison < 0) {
+        free(ib_buf);
+        return g2_rt_fail(NVMTL_G2_FB_NULL_OR_MALFORMED, "poison range collection overflow");
+    }
+    uint64_t seqno = 0ull;
+    const int sret = io->submit_ib(io->ctx, ib_buf, total_dwords,
+                                   n_poison > 0 ? p_va : NULL, n_poison > 0 ? p_sz : NULL,
+                                   (uint32_t)n_poison, &seqno);
+    free(ib_buf);
+    if (sret != 0)
+        return g2_rt_fail(NVMTL_G2_FB_IO_OR_SUBMIT, "raw IB submit failed");
+
+    nvmtl_g2_runtime_note_attempt_hit(res_out->draws_emitted, res_out->indexed_draws,
+                                      res_out->depth_stencil_draws, res_out->mrt_draws);
+    res_out->seqno = seqno;
+    res_out->ib_dwords = total_dwords;
+    return 0;
 }
