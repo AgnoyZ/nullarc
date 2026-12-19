@@ -119,7 +119,10 @@ enum {
     /* Automatically run LRU eviction on store when total bytes exceed max_bytes. */
     NVMTL_PREWARM_CFG_AUTO_EVICT       = (1u << 2),
     /* Flush index atomically after every store / eviction / corruption cleanup. */
-    NVMTL_PREWARM_CFG_SYNC_INDEX       = (1u << 3)
+    NVMTL_PREWARM_CFG_SYNC_INDEX       = (1u << 3),
+    /* Call fsync(2) on temp files before rename(2) (strict durability mode;
+     * off by default in driver runtime to avoid short-lived exit races). */
+    NVMTL_PREWARM_CFG_FSYNC            = (1u << 4)
 };
 
 enum {
@@ -260,6 +263,16 @@ nvmtl_prewarm_status_t nvmtl_spv_prewarm_format_leaf(
     const nvmtl_spv_prewarm_key_t *key,
     char *out_leaf,
     size_t out_cap);
+
+/* Remove orphaned `*.tmp.<pid>.<seq>` files left behind by crashed or
+ * abruptly terminated processes inside `cache_dir` (never traverses outside
+ * `cache_dir`, never removes live-PID temp files unless `min_age_sec == 0`
+ * and the PID is no longer alive). Returns count of removed files via
+ * `out_removed` if non-NULL. */
+nvmtl_prewarm_status_t nvmtl_spv_prewarm_cleanup_stale_temps(
+    const char *cache_dir,
+    uint64_t min_age_sec,
+    size_t *out_removed);
 
 /* ---- Store Lifecycle, Put/Get, Persistence & Telemetry ------------------- */
 
