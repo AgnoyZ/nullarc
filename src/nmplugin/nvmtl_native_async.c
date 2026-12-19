@@ -936,8 +936,10 @@ static int async_build_set0_table(const nvmtl_native_async *rt, const async_slot
 
 /* ---- submission validation (no side effects) ------------------------------------------------------------------- */
 
-static nvmtl_pm4_status async_prevalidate(const nvmtl_native_async_submit_desc *desc)
+static nvmtl_pm4_status async_prevalidate(const nvmtl_native_async_submit_desc *desc,
+                                          nvmtl_native_p2_reject *out_p2_reject)
 {
+    if (out_p2_reject) *out_p2_reject = NVMTL_NATIVE_P2_REJECT_NONE;
     if (!desc || !desc->dispatches || desc->n_dispatches == 0 ||
         desc->n_dispatches > NVMTL_NATIVE_ASYNC_MAX_DISPATCHES)
         return NVMTL_PM4_ERR_ARG;
@@ -954,10 +956,37 @@ static nvmtl_pm4_status async_prevalidate(const nvmtl_native_async_submit_desc *
         }
     }
 
+    int prior_atomic_shared = 0;
     for (uint32_t i = 0; i < desc->n_dispatches; i++) {
         const nvmtl_native_async_dispatch *ad = &desc->dispatches[i];
         nvmtl_pm4_stage1c_dispatch probe = ad->d;
         memset(probe.user_data, 0, sizeof probe.user_data);
+
+        /* P2 dynamic threadgroup LDS validation & RSRC2.LDS_SIZE patching. */
+        if (ad->p2_lds_enable || ad->p2_lds_state.bound_mask != 0u || ad->p2_lds_state.invalid) {
+            nvmtl_native_p2_lds_state lds_copy = ad->p2_lds_state;
+            const nvmtl_native_p2_reject lr = nvmtl_native_p2_lds_pack(&lds_copy, ad->p2_static_lds_bytes);
+            if (lr != NVMTL_NATIVE_P2_REJECT_NONE) {
+                if (out_p2_reject) *out_p2_reject = lr;
+                return (lr == NVMTL_NATIVE_P2_REJECT_LDS_OVERFLOW) ? NVMTL_PM4_ERR_LDS : NVMTL_PM4_ERR_STATE;
+            }
+            if (nvmtl_native_p2_rsrc2_set_lds(probe.rsrc2, lds_copy.total_lds_bytes, &probe.rsrc2) != 0) {
+                if (out_p2_reject) *out_p2_reject = NVMTL_NATIVE_P2_REJECT_LDS_OVERFLOW;
+                return NVMTL_PM4_ERR_LDS;
+            }
+        }
+        /* P2 atomics gate: reject unsupported ops; shared atomic hazards are resolved by automatic
+         * CS_PARTIAL_FLUSH + ACQUIRE_MEM (0xC381) barrier insertion during IB encoding. */
+        if (ad->p2_atomic_op != NVMTL_NATIVE_ATOMIC_NONE) {
+            const nvmtl_native_p2_reject ar = nvmtl_native_p2_check_atomic(
+                ad->p2_atomic_op, prior_atomic_shared && ad->p2_atomic_shared,
+                (i > 0u) && (ad->need_barrier || ad->p2_atomic_shared));
+            if (ar != NVMTL_NATIVE_P2_REJECT_NONE) {
+                if (out_p2_reject) *out_p2_reject = ar;
+                return NVMTL_PM4_ERR_STATE;
+            }
+            if (ad->p2_atomic_shared) prior_atomic_shared = 1;
+        }
         if (ad->air) {
             if (ad->indirect) return NVMTL_PM4_ERR_STATE;
             if (ad->set0_ptr_sgprs || ad->n_set0_bindings || ad->set0_mixed || ad->n_set0_entries ||
@@ -1476,8 +1505,16 @@ nvmtl_pm4_status nvmtl_native_async_submit(nvmtl_native_async *rt, const nvmtl_n
 {
     if (out_seqno) *out_seqno = 0;
     if (!rt || !desc) return NVMTL_PM4_ERR_ARG;
-    const nvmtl_pm4_status pre = async_prevalidate(desc);
-    if (pre != NVMTL_PM4_OK) return pre;
+    nvmtl_native_p2_reject p2_reject = NVMTL_NATIVE_P2_REJECT_NONE;
+    const nvmtl_pm4_status pre = async_prevalidate(desc, &p2_reject);
+    if (pre != NVMTL_PM4_OK) {
+        if (p2_reject > NVMTL_NATIVE_P2_REJECT_NONE && p2_reject < NVMTL_NATIVE_P2_REJECT_REASON_COUNT) {
+            pthread_mutex_lock(&rt->lock);
+            rt->stats.p2_rejects[p2_reject]++;
+            pthread_mutex_unlock(&rt->lock);
+        }
+        return pre;
+    }
 
     pthread_mutex_lock(&rt->lock);
     if (!rt->opened || rt->closing) {
@@ -1759,16 +1796,41 @@ nvmtl_pm4_status nvmtl_native_async_submit(nvmtl_native_async *rt, const nvmtl_n
 
     /* Encode the whole command buffer into one IB. Set-0 tables are built and written once, in the same pass:
      * the old two-pass version built every table twice. */
+    uint32_t p2_barriers_inserted = 0u;
+    uint32_t p2_lds_count = 0u;
+    uint32_t p2_atomic_count = 0u;
+    uint32_t batch_indirect_count = 0u;
     {
         nvmtl_pm4_batch batch;
         nvmtl_pm4_status st = nvmtl_pm4_batch_begin(&batch, s->ib_cpu, s->ib_capacity_dwords);
         if (st != NVMTL_PM4_OK) { fail_st = NVMTL_PM4_ERR_STATE; goto rollback; }
+        int prior_atomic_shared = 0;
         for (uint32_t i = 0; i < desc->n_dispatches; i++) {
             const nvmtl_native_async_dispatch *ad = &desc->dispatches[i];
             /* P1: resolve the indirect args descriptor from the acquired binding. The binding is zero-copy, so
              * its VMID B VA is already the arena address the CP must read. AIR layouts reject indirect in
              * prevalidate, so their separate `p = ad->d` path below is never combined with these fields. */
             nvmtl_pm4_stage1c_dispatch base = ad->d;
+            if (ad->p2_lds_enable || ad->p2_lds_state.bound_mask != 0u) {
+                nvmtl_native_p2_lds_state lds_copy = ad->p2_lds_state;
+                if (nvmtl_native_p2_lds_pack(&lds_copy, ad->p2_static_lds_bytes) != NVMTL_NATIVE_P2_REJECT_NONE ||
+                    nvmtl_native_p2_rsrc2_set_lds(base.rsrc2, lds_copy.total_lds_bytes, &base.rsrc2) != 0) {
+                    nvmtl_pm4_batch_abort(&batch);
+                    rt->stats.p2_rejects[NVMTL_NATIVE_P2_REJECT_LDS_OVERFLOW]++;
+                    fail_st = NVMTL_PM4_ERR_LDS;
+                    goto rollback;
+                }
+                p2_lds_count++;
+            }
+            int eff_barrier = ad->need_barrier;
+            if (i > 0u && prior_atomic_shared && ad->p2_atomic_shared) {
+                eff_barrier = 1;
+            }
+            if (ad->p2_atomic_op != NVMTL_NATIVE_ATOMIC_NONE) {
+                p2_atomic_count++;
+                if (ad->p2_atomic_shared) prior_atomic_shared = 1;
+            }
+            if (i > 0u && eff_barrier) p2_barriers_inserted++;
             base.indirect = ad->indirect ? 1 : 0;
             if (ad->indirect) {
                 const async_binding *ib = &s->bindings[ad->indirect_buffer_index];
@@ -1776,6 +1838,7 @@ nvmtl_pm4_status nvmtl_native_async_submit(nvmtl_native_async *rt, const nvmtl_n
                 base.indirect_buffer_size = (uint64_t)ib->host_size;
                 base.indirect_offset = ad->indirect_offset;
                 base.grid[0] = base.grid[1] = base.grid[2] = 0;
+                batch_indirect_count++;
             } else {
                 base.indirect_va = 0;
                 base.indirect_buffer_size = 0;
@@ -1783,7 +1846,7 @@ nvmtl_pm4_status nvmtl_native_async_submit(nvmtl_native_async *rt, const nvmtl_n
             }
             if (ad->air) {
                 const nvmtl_native_async_air_layout *l = &ad->air_layout;
-                nvmtl_pm4_stage1c_dispatch p = ad->d;
+                nvmtl_pm4_stage1c_dispatch p = base;
                 memset(p.user_data, 0, sizeof p.user_data);
                 if (l->arg_abi == NULLARC_AIR_NIR_LAYOUT_DIRECT) {
                     for (uint32_t k = 0; k < l->n_arg_slots; k++) {
@@ -1927,9 +1990,9 @@ nvmtl_pm4_status nvmtl_native_async_submit(nvmtl_native_async *rt, const nvmtl_n
                 nvmtl_pm4_bda_dispatch bd;
                 memset(&bd, 0, sizeof bd);
                 bd.d = p;
-                bd.need_barrier = ad->need_barrier;
+                bd.need_barrier = eff_barrier;
                 bd.same_pipeline = ad->same_pipeline;
-                st = nvmtl_pm4_batch_append_dispatch_bda(&batch, &bd, ad->need_barrier);
+                st = nvmtl_pm4_batch_append_dispatch_bda(&batch, &bd, eff_barrier);
             } else if (ad->set0_ptr_sgprs) {
                 uint8_t *dst = (uint8_t *)s->table_cpu + (size_t)i * NVMTL_NATIVE_ASYNC_TABLE_STRIDE;
                 if (ad->set0_mixed) {
@@ -1959,9 +2022,9 @@ nvmtl_pm4_status nvmtl_native_async_submit(nvmtl_native_async *rt, const nvmtl_n
                     nvmtl_pm4_bda_dispatch bd;
                     memset(&bd, 0, sizeof bd);
                     bd.d = p;
-                    bd.need_barrier = ad->need_barrier;
+                    bd.need_barrier = eff_barrier;
                     bd.same_pipeline = ad->same_pipeline;
-                    st = nvmtl_pm4_batch_append_dispatch_bda(&batch, &bd, ad->need_barrier);
+                    st = nvmtl_pm4_batch_append_dispatch_bda(&batch, &bd, eff_barrier);
                 } else {
                     nvmtl_pm4_set0_table tbl;
                     if (!async_build_set0_table(rt, s, ad, i, &tbl)) {
@@ -1979,7 +2042,7 @@ nvmtl_pm4_status nvmtl_native_async_submit(nvmtl_native_async *rt, const nvmtl_n
                     memset(&sd, 0, sizeof sd);
                     sd.d = base;
                     sd.table = tbl;
-                    st = nvmtl_pm4_batch_append_dispatch_set0(&batch, &sd, ad->need_barrier, ad->same_pipeline);
+                    st = nvmtl_pm4_batch_append_dispatch_set0(&batch, &sd, eff_barrier, ad->same_pipeline);
                 }
             } else {
                 nvmtl_pm4_stage1c_dispatch p = base;
@@ -1994,9 +2057,9 @@ nvmtl_pm4_status nvmtl_native_async_submit(nvmtl_native_async *rt, const nvmtl_n
                 nvmtl_pm4_bda_dispatch bd;
                 memset(&bd, 0, sizeof bd);
                 bd.d = p;
-                bd.need_barrier = ad->need_barrier;
+                bd.need_barrier = eff_barrier;
                 bd.same_pipeline = ad->same_pipeline;
-                st = nvmtl_pm4_batch_append_dispatch_bda(&batch, &bd, ad->need_barrier);
+                st = nvmtl_pm4_batch_append_dispatch_bda(&batch, &bd, eff_barrier);
             }
             if (st != NVMTL_PM4_OK) {
                 nvmtl_pm4_batch_abort(&batch);
@@ -2033,6 +2096,12 @@ nvmtl_pm4_status nvmtl_native_async_submit(nvmtl_native_async *rt, const nvmtl_n
     rt->stats.submits++;
     rt->stats.dispatches += desc->n_dispatches;
     rt->stats.air_dispatches += air_dispatches;
+    rt->stats.dispatches_p2_lds += p2_lds_count;
+    rt->stats.dispatches_p2_atomics += p2_atomic_count;
+    rt->stats.p2_barriers_emitted += p2_barriers_inserted;
+    if (batch_indirect_count >= 2u) {
+        rt->stats.dispatches_p2_indirect_batched += batch_indirect_count;
+    }
     for (uint32_t i = 0; i < desc->n_dispatches; i++) {
         if (desc->dispatches[i].indirect) rt->stats.dispatches_indirect++;
         if (async_dispatch_has_textures(&desc->dispatches[i])) rt->stats.dispatches_textures++;

@@ -5232,6 +5232,7 @@ typedef struct {
 } nvmtl_drv_event_slot;
 
 static int g_native_optin_process = -1;
+static int g_native_p2_optin_process = -1;
 static int g_native_blit_optin_process = -1;
 static int g_native_render_optin_process = -1;
 static int g_native_render_g2_optin_process = -1;
@@ -5246,12 +5247,31 @@ static nvmtl_native_async *g_native_async;
 int nvmtl_vk_native_optin_process(void)
 {
     if (g_native_optin_process >= 0) return g_native_optin_process;
+    const char *kill = getenv("NVMTL_NO_NATIVE_COMPUTE");
+    if (kill && kill[0] == '1' && kill[1] == '\0') {
+        g_native_optin_process = 0;
+        return 0;
+    }
     const char *env = getenv("NVMTL_COMPUTE_BACKEND");
     const int optin = nvmtl_compute_backend_parse(env) == NVMTL_BACKEND_NATIVE &&
                       !nvmtl_compute_backend_excluded_process(getprogname());
     g_native_optin_process = optin ? 1 : 0;
     if (optin) nvlog("native compute: opt-in process confirmed (NVMTL_COMPUTE_BACKEND=native)");
     return g_native_optin_process;
+}
+
+int nvmtl_vk_native_p2_optin_process(void)
+{
+    if (g_native_p2_optin_process >= 0) return g_native_p2_optin_process;
+    nvmtl_native_p2_reject why = NVMTL_NATIVE_P2_REJECT_NONE;
+    const int on = nvmtl_native_p2_enabled_env(getprogname(),
+                                               getenv("NVMTL_COMPUTE_BACKEND"),
+                                               getenv("NVMTL_COMPUTE_P2"),
+                                               getenv("NVMTL_NO_NATIVE_COMPUTE"),
+                                               &why);
+    g_native_p2_optin_process = on ? 1 : 0;
+    if (on) nvlog("native compute P2: opt-in confirmed (NVMTL_COMPUTE_P2=1)");
+    return g_native_p2_optin_process;
 }
 
 int nvmtl_vk_native_blit_optin_process(void)
@@ -5681,6 +5701,20 @@ void nvmtl_vk_native_rec_note_sampler(nvmtl_drv_native_rec *rec, uint32_t bindin
     s->bound = 1;
 }
 
+void nvmtl_vk_native_rec_note_tg_memory(nvmtl_drv_native_rec *rec, uint32_t index, uint64_t length_bytes)
+{
+    if (!rec || !rec->candidate) return;
+    if (!nvmtl_vk_native_p2_optin_process()) {
+        nvmtl_vk_native_rec_note_ineligible(rec, NVMTL_NATIVE_FALLBACK_LDS_LIMIT);
+        return;
+    }
+    const nvmtl_native_p2_reject r = nvmtl_native_p2_lds_set(&rec->lds_cur, index, length_bytes,
+                                                             NVMTL_NATIVE_P2_LDS_DEFAULT_ALIGN);
+    if (r != NVMTL_NATIVE_P2_REJECT_NONE) {
+        nvmtl_vk_native_rec_note_ineligible(rec, NVMTL_NATIVE_FALLBACK_LDS_LIMIT);
+    }
+}
+
 static nvmtl_drv_event_slot *nvmtl_drv_event_slot_locked(void *metal, int create)
 {
     if (!metal) return NULL;
@@ -5806,15 +5840,35 @@ int nvmtl_vk_native_rec_record_dispatch(nvmtl_drv_native_rec *rec, void *pipelin
             }
         }
     }
+    int p2_lds_enable = 0;
+    nvmtl_native_p2_lds_state lds_snap;
+    memset(&lds_snap, 0, sizeof lds_snap);
+    if (rec->lds_cur.bound_mask != 0u || rec->lds_cur.invalid) {
+        if (!nvmtl_vk_native_p2_optin_process()) {
+            nvmtl_vk_native_rec_note_ineligible(rec, NVMTL_NATIVE_FALLBACK_LDS_LIMIT);
+            return -1;
+        }
+        lds_snap = rec->lds_cur;
+        if (nvmtl_native_p2_lds_pack(&lds_snap, p->native_lds_bytes) != NVMTL_NATIVE_P2_REJECT_NONE) {
+            nvmtl_vk_native_rec_note_ineligible(rec, NVMTL_NATIVE_FALLBACK_LDS_LIMIT);
+            return -1;
+        }
+        p2_lds_enable = 1;
+    }
     const uint32_t i = rec->n_disp;
     nvmtl_drv_native_dispatch *d = &rec->disp[i];
     memset(d, 0, sizeof *d);
     d->pipeline = pipeline;
     for (int k = 0; k < 3; k++) { d->grid[k] = grid[k]; d->tg[k] = tg[k]; }
     d->need_barrier = need_barrier ? 1 : 0;
+    d->p2_lds_enable = p2_lds_enable;
+    if (p2_lds_enable) d->p2_lds = lds_snap;
     d->same_pipeline = i > 0 && rec->disp[i - 1].pipeline == pipeline &&
                        rec->disp[i - 1].tg[0] == tg[0] && rec->disp[i - 1].tg[1] == tg[1] &&
-                       rec->disp[i - 1].tg[2] == tg[2];
+                       rec->disp[i - 1].tg[2] == tg[2] &&
+                       rec->disp[i - 1].p2_lds_enable == d->p2_lds_enable &&
+                       (!d->p2_lds_enable ||
+                        rec->disp[i - 1].p2_lds.total_lds_bytes == d->p2_lds.total_lds_bytes);
     rec->n_disp++;
     return 0;
 }
@@ -5891,15 +5945,35 @@ int nvmtl_vk_native_rec_record_dispatch_indirect(nvmtl_drv_native_rec *rec, void
             return -1;
         }
     }
+    int p2_lds_enable = 0;
+    nvmtl_native_p2_lds_state lds_snap;
+    memset(&lds_snap, 0, sizeof lds_snap);
+    if (rec->lds_cur.bound_mask != 0u || rec->lds_cur.invalid) {
+        if (!nvmtl_vk_native_p2_optin_process()) {
+            nvmtl_vk_native_rec_note_ineligible(rec, NVMTL_NATIVE_FALLBACK_LDS_LIMIT);
+            return -1;
+        }
+        lds_snap = rec->lds_cur;
+        if (nvmtl_native_p2_lds_pack(&lds_snap, p->native_lds_bytes) != NVMTL_NATIVE_P2_REJECT_NONE) {
+            nvmtl_vk_native_rec_note_ineligible(rec, NVMTL_NATIVE_FALLBACK_LDS_LIMIT);
+            return -1;
+        }
+        p2_lds_enable = 1;
+    }
     const uint32_t i = rec->n_disp;
     nvmtl_drv_native_dispatch *d = &rec->disp[i];
     memset(d, 0, sizeof *d);
     d->pipeline = pipeline;
     for (int k = 0; k < 3; k++) { d->grid[k] = 0; d->tg[k] = tg[k]; }
     d->need_barrier = need_barrier ? 1 : 0;
+    d->p2_lds_enable = p2_lds_enable;
+    if (p2_lds_enable) d->p2_lds = lds_snap;
     d->same_pipeline = i > 0 && rec->disp[i - 1].pipeline == pipeline &&
                        rec->disp[i - 1].tg[0] == tg[0] && rec->disp[i - 1].tg[1] == tg[1] &&
-                       rec->disp[i - 1].tg[2] == tg[2];
+                       rec->disp[i - 1].tg[2] == tg[2] &&
+                       rec->disp[i - 1].p2_lds_enable == d->p2_lds_enable &&
+                       (!d->p2_lds_enable ||
+                        rec->disp[i - 1].p2_lds.total_lds_bytes == d->p2_lds.total_lds_bytes);
     d->indirect = 1;
     d->indirect_native_buf = native_buf;
     d->indirect_native_host = native_host;
@@ -6892,6 +6966,11 @@ int nvmtl_vk_native_commit(nvmtl_drv_native_rec *rec, nvmtl_drv_complete_fn on_c
             ad->air_layout = pl->air;
             ad->need_barrier = rec->disp[i].need_barrier;
             ad->same_pipeline = rec->disp[i].same_pipeline;
+            if (rec->disp[i].p2_lds_enable) {
+                ad->p2_lds_enable = 1;
+                ad->p2_static_lds_bytes = c->lds_bytes;
+                ad->p2_lds_state = rec->disp[i].p2_lds;
+            }
         }
     } else {
         for (uint32_t i = 0; i < rec->n_disp && built; i++) {
@@ -7005,6 +7084,11 @@ int nvmtl_vk_native_commit(nvmtl_drv_native_rec *rec, nvmtl_drv_complete_fn on_c
             ad->n_scalars = nsc;
             ad->need_barrier = rec->disp[i].need_barrier;
             ad->same_pipeline = rec->disp[i].same_pipeline;
+            if (rec->disp[i].p2_lds_enable) {
+                ad->p2_lds_enable = 1;
+                ad->p2_static_lds_bytes = v->lds_bytes;
+                ad->p2_lds_state = rec->disp[i].p2_lds;
+            }
         }
     }
     if (!built) {
@@ -7118,6 +7202,8 @@ int nvmtl_vk_native_commit(nvmtl_drv_native_rec *rec, nvmtl_drv_complete_fn on_c
         g_native_vmid_refusals_seen = after.vmid_refusals;
         if (leak)
             nvmtl_native_drv_count_fallback(NVMTL_NATIVE_FALLBACK_VMID_LEAK);
+        else if (st == NVMTL_PM4_ERR_LDS)
+            nvmtl_native_drv_count_fallback(NVMTL_NATIVE_FALLBACK_LDS_LIMIT);
         else if (st == NVMTL_PM4_ERR_TRANSPORT)
             nvmtl_native_drv_count_fallback(NVMTL_NATIVE_FALLBACK_NOT_INITIALISED);
         else if (n_tex_stages)

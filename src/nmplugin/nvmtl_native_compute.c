@@ -26,7 +26,25 @@ nvmtl_pm4_status nvmtl_native_submit_batch(const nvmtl_pm4_transport *t, uint32_
                                            const nvmtl_native_batch_request *req,
                                            nvmtl_native_batch_result *out)
 {
-    if (out) { out->ib_dwords = 0; out->seqno = 0; out->retired = 0; out->indirect_dispatches = 0; }
+    return nvmtl_native_submit_batch_p2(t, ctx_id, req, NULL, NULL, out);
+}
+
+nvmtl_pm4_status nvmtl_native_submit_batch_p2(const nvmtl_pm4_transport *t, uint32_t ctx_id,
+                                              const nvmtl_native_batch_request *req,
+                                              const nvmtl_native_p2_dispatch_meta *p2_meta,
+                                              nvmtl_native_p2_reject *out_reject,
+                                              nvmtl_native_batch_result *out)
+{
+    if (out_reject) *out_reject = NVMTL_NATIVE_P2_REJECT_NONE;
+    if (out) {
+        out->ib_dwords = 0;
+        out->seqno = 0;
+        out->retired = 0;
+        out->indirect_dispatches = 0;
+        out->p2_lds_dispatches = 0;
+        out->p2_atomic_dispatches = 0;
+        out->p2_barriers_emitted = 0;
+    }
     if (!t || !req || !req->ib || req->ib_capacity_dwords == 0) return NVMTL_PM4_ERR_ARG;
     if (!req->dispatches || req->n_dispatches == 0) return NVMTL_PM4_ERR_ARG;
     if (!t->submit_ib || !t->wait_seq) return NVMTL_PM4_ERR_ARG;
@@ -34,27 +52,89 @@ nvmtl_pm4_status nvmtl_native_submit_batch(const nvmtl_pm4_transport *t, uint32_
      * caller cannot hand a bad address to a real submit. */
     if (!req->ib_gpu_va || (req->ib_gpu_va & 3u)) return NVMTL_PM4_ERR_ARG;
 
-    /* Every dispatch must be encodable before anything is written. The batch engine re-validates each one; this pass
-     * exists so the refusal is reported as STATE (a caller-side eligibility mistake) rather than OVERFLOW. P1:
-     * nvmtl_pm4_stage1c_validate also validates the indirect descriptor (MEC DISPATCH_INDIRECT VA, offset and buffer
-     * bounds, threadgroup limits) carried inside each dispatch. */
+    /* Pre-validate every dispatch + optional P2 metadata before writing a single dword. */
     uint32_t indirect_dispatches = 0;
+    uint32_t p2_lds_dispatches = 0;
+    uint32_t p2_atomic_dispatches = 0;
+    uint32_t p2_barriers_emitted = 0;
+    int prior_atomic_shared = 0;
     for (uint32_t i = 0; i < req->n_dispatches; i++) {
-        const nvmtl_pm4_status st = nvmtl_pm4_stage1c_validate(&req->dispatches[i].d);
-        if (st != NVMTL_PM4_OK) return NVMTL_PM4_ERR_STATE;
-        if (req->dispatches[i].d.indirect) indirect_dispatches++;
+        nvmtl_pm4_stage1c_dispatch probe = req->dispatches[i].d;
+        if (p2_meta) {
+            const nvmtl_native_p2_dispatch_meta *m = &p2_meta[i];
+            if (m->has_dynamic_lds || m->lds.bound_mask != 0u || m->lds.invalid) {
+                nvmtl_native_p2_lds_state lds_copy = m->lds;
+                const nvmtl_native_p2_reject lr = nvmtl_native_p2_lds_pack(&lds_copy, m->static_lds_bytes);
+                if (lr != NVMTL_NATIVE_P2_REJECT_NONE) {
+                    if (out_reject) *out_reject = lr;
+                    return (lr == NVMTL_NATIVE_P2_REJECT_LDS_OVERFLOW) ? NVMTL_PM4_ERR_LDS : NVMTL_PM4_ERR_STATE;
+                }
+                uint32_t patched_rsrc2 = probe.rsrc2;
+                if (nvmtl_native_p2_rsrc2_set_lds(probe.rsrc2, lds_copy.total_lds_bytes, &patched_rsrc2) != 0) {
+                    if (out_reject) *out_reject = NVMTL_NATIVE_P2_REJECT_LDS_OVERFLOW;
+                    return NVMTL_PM4_ERR_LDS;
+                }
+                probe.rsrc2 = patched_rsrc2;
+                p2_lds_dispatches++;
+            }
+            if (m->atomic_op != NVMTL_NATIVE_ATOMIC_NONE) {
+                const int explicit_bar = (i > 0u) && ((req->barriers && req->barriers[i]) ||
+                                                      req->dispatches[i].need_barrier);
+                /* For shared atomic buffers we either accept an explicit caller barrier or emit one below. */
+                const nvmtl_native_p2_reject ar = nvmtl_native_p2_check_atomic(
+                    m->atomic_op, prior_atomic_shared && m->atomic_shared_buffer,
+                    explicit_bar || (i > 0u && m->atomic_shared_buffer));
+                if (ar != NVMTL_NATIVE_P2_REJECT_NONE) {
+                    if (out_reject) *out_reject = ar;
+                    return NVMTL_PM4_ERR_STATE;
+                }
+                p2_atomic_dispatches++;
+                if (m->atomic_shared_buffer) prior_atomic_shared = 1;
+            }
+        }
+        const nvmtl_pm4_status st = nvmtl_pm4_stage1c_validate(&probe);
+        if (st != NVMTL_PM4_OK) {
+            if (out_reject && probe.indirect) {
+                *out_reject = (probe.indirect_va == 0u || (probe.indirect_va & 3u) ||
+                               (probe.indirect_offset & 3u))
+                    ? NVMTL_NATIVE_P2_REJECT_INDIRECT_ALIGN
+                    : NVMTL_NATIVE_P2_REJECT_INDIRECT_BOUNDS;
+            }
+            return NVMTL_PM4_ERR_STATE;
+        }
+        if (probe.indirect) indirect_dispatches++;
     }
 
     nvmtl_pm4_batch b;
     nvmtl_pm4_status st = nvmtl_pm4_batch_begin(&b, req->ib, req->ib_capacity_dwords);
     if (st != NVMTL_PM4_OK) return st;
 
+    prior_atomic_shared = 0;
     for (uint32_t i = 0; i < req->n_dispatches; i++) {
-        const int barrier = req->barriers ? req->barriers[i] : 0;
-        /* Fold the caller's same_pipeline hint into the dispatch's own flag, so the batch engine's identity check is
-         * the one authority on whether the state write is skippable. */
+        int barrier = req->barriers ? req->barriers[i] : req->dispatches[i].need_barrier;
         nvmtl_pm4_bda_dispatch d = req->dispatches[i];
         if (req->same_pipeline) d.same_pipeline = req->same_pipeline[i];
+        if (p2_meta) {
+            const nvmtl_native_p2_dispatch_meta *m = &p2_meta[i];
+            if (m->has_dynamic_lds || m->lds.bound_mask != 0u) {
+                nvmtl_native_p2_lds_state lds_copy = m->lds;
+                if (nvmtl_native_p2_lds_pack(&lds_copy, m->static_lds_bytes) != NVMTL_NATIVE_P2_REJECT_NONE ||
+                    nvmtl_native_p2_rsrc2_set_lds(d.d.rsrc2, lds_copy.total_lds_bytes, &d.d.rsrc2) != 0) {
+                    nvmtl_pm4_batch_abort(&b);
+                    if (out_reject) *out_reject = NVMTL_NATIVE_P2_REJECT_LDS_OVERFLOW;
+                    return NVMTL_PM4_ERR_LDS;
+                }
+            }
+            /* Enforce L1/L2 coherency (CS_PARTIAL_FLUSH + ACQUIRE_MEM 0xC381) before any dispatch that
+             * consumes or updates a shared atomic buffer after a prior atomic dispatch. */
+            if (i > 0u && prior_atomic_shared && m->atomic_shared_buffer) {
+                barrier = 1;
+            }
+            if (m->atomic_op != NVMTL_NATIVE_ATOMIC_NONE && m->atomic_shared_buffer) {
+                prior_atomic_shared = 1;
+            }
+        }
+        if (i > 0u && barrier) p2_barriers_emitted++;
         st = nvmtl_pm4_batch_append_dispatch_bda(&b, &d, barrier);
         if (st != NVMTL_PM4_OK) { nvmtl_pm4_batch_abort(&b); return st == NVMTL_PM4_ERR_OVERFLOW ? st : NVMTL_PM4_ERR_STATE; }
     }
@@ -73,8 +153,15 @@ nvmtl_pm4_status nvmtl_native_submit_batch(const nvmtl_pm4_transport *t, uint32_
     int retired = 0;
     if (!t->wait_seq(t->ctx, seqno, req->timeout_ns, &retired) || !retired) return NVMTL_PM4_ERR_TRANSPORT;
 
-    if (out) { out->ib_dwords = ib_dwords; out->seqno = seqno; out->retired = retired;
-               out->indirect_dispatches = indirect_dispatches; }
+    if (out) {
+        out->ib_dwords = ib_dwords;
+        out->seqno = seqno;
+        out->retired = retired;
+        out->indirect_dispatches = indirect_dispatches;
+        out->p2_lds_dispatches = p2_lds_dispatches;
+        out->p2_atomic_dispatches = p2_atomic_dispatches;
+        out->p2_barriers_emitted = p2_barriers_emitted;
+    }
     return NVMTL_PM4_OK;
 }
 

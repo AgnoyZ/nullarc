@@ -392,6 +392,7 @@ $(TEST_BIN_DIR)/test_native_compute_zerocopy: tests/test_native_compute_zerocopy
         src/nmplugin/nvmtl_compute_backend.h src/nmplugin/nvmtl_pm4_compute.h \
         src/nmplugin/nvmtl_native_buf_coh.h src/nmplugin/nvmtl_native_vmid.h \
         src/nmplugin/nvmtl_native_abi.h src/nmplugin/nvmtl_native_runtime.h \
+        src/nmplugin/nvmtl_native_compute.h \
         src/nmplugin/nvmtl_native_async.h src/nmplugin/nvmtl_native_async.c \
         src/nmplugin/nvmtl_gfx1103_vecadd_set0_u32.h \
         src/nmplugin/nvmtl_pm4_compute.c src/nmplugin/nvmtl_pm4_gfx11_tex.h src/nmplugin/nvmtl_pm4_gfx11_tex.c \
@@ -401,11 +402,39 @@ $(TEST_BIN_DIR)/test_native_compute_zerocopy: tests/test_native_compute_zerocopy
 	    src/nmplugin/nvmtl_pm4_gfx11_tex.c \
 	    src/nmplugin/nvmtl_native_runtime.c src/nmplugin/nvmtl_native_async.c -o $@
 
+# Native Compute P2 offline suite (Item 172 / P5-4): GFX11 dynamic threadgroup LDS (512B blocks),
+# atomics coherency gate (CS_PARTIAL_FLUSH + ACQUIRE_MEM 0xC381), batched PKT3_DISPATCH_INDIRECT,
+# opt-in/kill-switch gating, and telemetry counters. CPU only, ASan + UBSan.
+$(TEST_BIN_DIR)/test_native_compute_p2: tests/test_native_compute_p2.c \
+        src/nmplugin/nvmtl_compute_backend.h src/nmplugin/nvmtl_pm4_compute.h \
+        src/nmplugin/nvmtl_native_compute.h src/nmplugin/nvmtl_native_compute.c \
+        src/nmplugin/nvmtl_native_runtime.h src/nmplugin/nvmtl_native_runtime.c \
+        src/nmplugin/nvmtl_native_async.h src/nmplugin/nvmtl_native_async.c \
+        src/nmplugin/nvmtl_air_nir_loader.h src/nmplugin/nvmtl_air_nir_loader.c \
+        src/nmplugin/nvmtl_pm4_compute.c src/nmplugin/nvmtl_pm4_gfx11_tex.h \
+        src/nmplugin/nvmtl_pm4_gfx11_tex.c src/nmplugin/nvmtl_gfx1103_vecadd_set0_u32.h \
+        Makefile | $(TEST_BIN_DIR)
+	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
+	    -fno-sanitize-recover=all -Isrc/nmplugin $< src/nmplugin/nvmtl_pm4_compute.c \
+	    src/nmplugin/nvmtl_pm4_gfx11_tex.c src/nmplugin/nvmtl_native_compute.c \
+	    src/nmplugin/nvmtl_native_runtime.c src/nmplugin/nvmtl_native_async.c \
+	    src/nmplugin/nvmtl_air_nir_loader.c -o $@
+
+.PHONY: test-native-compute-p2 test-metal-native-compute-p2-probe
+test-native-compute-p2: $(TEST_BIN_DIR)/test_native_compute_p2
+	$(TEST_BIN_DIR)/test_native_compute_p2
+
+test-metal-native-compute-p2-probe:
+	python3 -B tests/test_metal_native_compute_p2_probe.py
+	@echo "test-metal-native-compute-p2-probe: OK (offline Metal API P2 compute probe source/compile/offline tests, 0 GPU submissions)"
+
 .PHONY: test-native-compute-backend
 test-native-compute-backend: $(TEST_BIN_DIR)/test_native_compute_backend \
-                             $(TEST_BIN_DIR)/test_native_compute_zerocopy
+                             $(TEST_BIN_DIR)/test_native_compute_zerocopy \
+                             $(TEST_BIN_DIR)/test_native_compute_p2
 	$(TEST_BIN_DIR)/test_native_compute_backend
 	$(TEST_BIN_DIR)/test_native_compute_zerocopy
+	$(TEST_BIN_DIR)/test_native_compute_p2
 
 # Compile-only: the real transport adapter must type-check against src/uapi/r3n_user_client.h. It is never run by
 # any test; every test uses the in-memory mock. A UAPI mismatch is a build failure here, not a hardware surprise.

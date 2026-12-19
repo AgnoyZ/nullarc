@@ -5886,7 +5886,14 @@ static void nvmtl_zprobe_drain(void) {
     if (nb && nvmtl_vk_native_optin_process()) [self nvmtlNativeRecordBuffer:nb[0] offset:off atIndex:i];
 }
 - (void)setThreadgroupMemoryLength:(NSUInteger)len atIndex:(NSUInteger)i {
-    if (len) [self nvmtlNativeIneligible:NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING];
+    if (nvmtl_vk_native_optin_process()) {
+        if (nvmtl_vk_native_p2_optin_process()) {
+            nvmtl_drv_native_rec *rec = [self nvmtlNativeRec];
+            if (rec) nvmtl_vk_native_rec_note_tg_memory(rec, (uint32_t)i, (uint64_t)len);
+        } else if (len) {
+            [self nvmtlNativeIneligible:NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING];
+        }
+    }
     if (!_tgLen) _tgLen = [NSMutableDictionary new];
     if (nvmtl_zprobe_on()) nvlog("ZENC tgMemory   idx %-3lu length %lu", (unsigned long)i, (unsigned long)len);
     NSUInteger was = [_tgLen[@(i).stringValue] unsignedIntegerValue];

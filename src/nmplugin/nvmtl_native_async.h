@@ -58,6 +58,7 @@
 #include "nvmtl_pm4_compute.h"
 #include "nvmtl_pm4_gfx11_tex.h"
 #include "nvmtl_air_nir_abi.h"
+#include "nvmtl_native_compute.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -242,6 +243,14 @@ typedef struct {
     int      indirect;
     uint32_t indirect_buffer_index;
     uint32_t indirect_offset;
+
+    /* P2 dynamic threadgroup LDS, atomics coherency gate & batched indirect dispatch metadata.
+     * All zero preserves P0/P1 behavior byte-for-byte. */
+    int                       p2_lds_enable;      /* 1 = patch COMPUTE_PGM_RSRC2.LDS_SIZE from static+dynamic LDS */
+    uint32_t                  p2_static_lds_bytes;
+    nvmtl_native_p2_lds_state p2_lds_state;
+    nvmtl_native_atomic_op    p2_atomic_op;       /* NVMTL_NATIVE_ATOMIC_NONE when shader uses no gated atomics */
+    int                       p2_atomic_shared;   /* 1 = buffer shared across dispatches; forces CS_PARTIAL_FLUSH + ACQUIRE_MEM */
 } nvmtl_native_async_dispatch;
 
 #define NVMTL_NATIVE_ASYNC_UNBOUND UINT32_MAX
@@ -290,6 +299,11 @@ typedef struct {
     uint64_t vmid_refusals;
     uint64_t ib_dwords_total;
     uint64_t air_dispatches;        /* Stage 3 Phase 5C: dispatches encoded from an AIR layout */
+    uint64_t dispatches_p2_lds;     /* P2: dispatches encoded with dynamic threadgroup LDS */
+    uint64_t dispatches_p2_atomics; /* P2: dispatches encoded with gated buffer/TG atomics */
+    uint64_t dispatches_p2_indirect_batched; /* P2: batched indirect dispatches (2+ indirect in one CB) */
+    uint64_t p2_barriers_emitted;   /* P2: inter-dispatch CS_PARTIAL_FLUSH + ACQUIRE_MEM barriers inserted */
+    uint64_t p2_rejects[NVMTL_NATIVE_P2_REJECT_REASON_COUNT]; /* P2: fail-closed reject counts */
 } nvmtl_native_async_stats;
 
 typedef struct nvmtl_native_async nvmtl_native_async;
