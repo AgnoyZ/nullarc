@@ -3,12 +3,15 @@
 #
 # Links the host-only AIR front end (air_nir_frontend.c) and the NIR -> ACO compiler half (air_nir_compiler.c)
 # plus the narrow C ABI shim (air_nir_dylib.c) against the external Mesa static libraries in MESA_DIR/MESA_BUILD.
-# The output is libnullarc_air_nir.dylib, exporting ONLY the three narrow ABI symbols from
-# src/nmplugin/nvmtl_air_nir_abi.h:
+# The output is libnullarc_air_nir.dylib, exporting ONLY the six narrow ABI symbols from
+# src/nmplugin/nvmtl_air_nir_abi.h (3 Compute ABI v1 + 3 Graphics ABI v2):
 #
 #   _nullarc_air_nir_abi_version
 #   _nullarc_air_nir_compile
 #   _nullarc_air_nir_result_free
+#   _nullarc_air_nir_graphics_abi_version
+#   _nullarc_air_nir_compile_graphics
+#   _nullarc_air_nir_free_graphics_result
 #
 # -fvisibility=hidden plus an explicit export list keep every Mesa/NIR/ACO symbol local, so the dylib's only
 # dependencies are the system C++/C/zlib runtime (no LLVM, no RADV, no IOKit, no Vulkan, no Metal).
@@ -109,13 +112,16 @@ $B/src/amd/addrlib/libaddrlib.a
 -lc++ -lm -lpthread -lz
 "
 
-# The narrow export list: exactly the three ABI symbols with the Mach-O leading underscore.
+# The narrow export list: exact 3 Compute ABI v1 + 3 Graphics ABI v2 symbols with Mach-O leading underscore.
 EXPORTS=$(mktemp "${TMPDIR:-/tmp}/nullarc_air_nir_exports.XXXXXX") || exit 2
 trap 'rm -f "$EXPORTS"' EXIT INT TERM
 cat > "$EXPORTS" <<'EOF'
 _nullarc_air_nir_abi_version
 _nullarc_air_nir_compile
 _nullarc_air_nir_result_free
+_nullarc_air_nir_graphics_abi_version
+_nullarc_air_nir_compile_graphics
+_nullarc_air_nir_free_graphics_result
 EOF
 
 # shellcheck disable=SC2086
