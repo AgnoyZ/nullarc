@@ -305,6 +305,8 @@ void nvmtl_texture_desc_swizzle(NVMTLTexture *t, MTLTextureDescriptor *d);
 @interface NVMTLCommandBuffer () { @public NSMutableSet *_stTwins; } @end
 /* Item 166: per-command-buffer native G1a render capture (NULL unless NVMTL_RENDER_BACKEND=native opt-in). */
 @interface NVMTLCommandBuffer () { @public nvmtl_g1_runtime_capture *_nativeRender; BOOL _nativeRenderUsed; } @end
+/* Item 171: per-command-buffer native G2 3D render capture (NULL unless NVMTL_RENDER_G2=1 opt-in). */
+@interface NVMTLCommandBuffer () { @public nvmtl_g2_runtime_capture *_nativeRenderG2; BOOL _nativeRenderG2Used; } @end
 @interface NVMTLTexture () { @public nvk_image _stTwin; BOOL _stTwinTried; BOOL _mipsWritten; } @end
 @interface NVMTLDepthStencilState () { @public NSString *_label; } @end
 @interface NVMTLSamplerState () { @public NSString *_label; } - (const nvk_sampler *)nvmtlClampedLo:(float)lo hi:(float)hi; @end

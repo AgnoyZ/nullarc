@@ -1,0 +1,477 @@
+/*
+ * NullMoth NVIDIA driver for macOS
+ * Copyright (c) 2026 NullMoth Systems.
+ * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+ *
+ * nvmtl_native_render_g2_runtime.h - Native Render G2 (Item 171): Runtime Opt-In
+ * Offscreen Wiring for 3D Metal passes (VBO/IBO + D32F/D32F_S8 Depth/Stencil +
+ * MRT0/MRT1 + Metal API 3D Probe integration).
+ *
+ * Pure C11, ZERO Objective-C, ZERO Vulkan, ZERO Mesa runtime, ZERO IOKit dependencies.
+ * Compiles standalone under -std=c11 -Wall -Wextra -Werror with ASan+UBSan.
+ *
+ * STRICT DEFAULT-OFF FAIL-CLOSED CONTRACT
+ *
+ *   Native Render G2 is active ONLY when ALL of the following hold:
+ *     1. NVMTL_NO_NATIVE_RENDER is NOT exact "1" (kill switch overrides everything).
+ *     2. NVMTL_RENDER_BACKEND is exact "native" (unset / "radv" / "shadow" => RADV).
+ *     3. NVMTL_RENDER_ALLOW_PROC is non-empty and explicitly contains the exact
+ *        current process basename (comma-separated exact names; wildcards are refused).
+ *     4. NVMTL_RENDER_G2 is exact "1" (or alias NVMTL_RENDER_G2_ENABLE is exact "1").
+ *        G2 is independently OFF even when G1 is enabled so G1 2D and G2 3D can be
+ *        validated and bisected separately.
+ *   Any other combination leaves effective_mode == RADV and every render pass stays on
+ *   the existing Vulkan/RADV path with zero behavioral change.
+ *
+ *   G2 extends G1 with 3D-only state:
+ *     - VBO BDA (device const Vertex* in USER_DATA_GS[0:1]) + UInt16/UInt32 IBO
+ *       (PKT3_DRAW_INDEX_2 + R_03090C_VGT_INDEX_TYPE via SET_UCONFIG_REG_INDEX idx=2),
+ *     - D32F / D32F_S8 depth/stencil with GFX11 DB SW_64KB_Z_X (24) + 64 KiB-aligned
+ *       DB VAs (linear SW_MODE=0 / unaligned / combined interleaved D32F_S8 fail closed),
+ *     - Up to 2 color render targets (MRT0 + MRT1: SPI_SHADER_COL_FORMAT=0x44,
+ *       CB_SHADER_MASK=0xFF) with clean single-RT parity,
+ *     - Cull mode, front-facing winding, depth compare/write, stencil compare/ops/refs/
+ *       masks, depth clip clamp, depth/color store actions and clear values.
+ *
+ *   Anything outside the supported 3D subset (textures/samplers, tessellation, MSAA,
+ *   indirect draws, clears, resolve actions, line fill, depth bias, vertex descriptors,
+ *   framebuffer fetch, storage writes, LineStrip, invalid state, missing native VMID B
+ *   backing) fails closed back to RADV with an explicit telemetry reject counter.
+ */
+#ifndef NVMTL_NATIVE_RENDER_G2_RUNTIME_H
+#define NVMTL_NATIVE_RENDER_G2_RUNTIME_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "nvmtl_native_render_g1_runtime.h"
+#include "nvmtl_native_render_g2.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* ---- Environment Variable Names & Runtime Limits ---------------------------------------------------------------- */
+
+#define NVMTL_G2_ENV_RENDER_G2        "NVMTL_RENDER_G2"
+#define NVMTL_G2_ENV_RENDER_G2_ENABLE "NVMTL_RENDER_G2_ENABLE"
+
+#define NVMTL_G2_RUNTIME_MAX_COLOR_TARGETS    2u
+#define NVMTL_G2_RUNTIME_MAX_PIPELINES        32u
+#define NVMTL_G2_RUNTIME_MAX_VERTEX_BUFFERS   8u
+#define NVMTL_G2_RUNTIME_MAX_FRAGMENT_BUFFERS 8u
+#define NVMTL_G2_RUNTIME_MAX_NATIVE_BUFS      32u
+#define NVMTL_G2_RUNTIME_MAX_POISON           96u
+#define NVMTL_G2_RUNTIME_MAX_IB_DWORDS        32768u
+#define NVMTL_G2_RUNTIME_DEFAULT_SCRATCH_WAVES 384u
+#define NVMTL_G2_RUNTIME_SPI_BARYC_CNTL       0x00020000u
+#define NVMTL_G2_RUNTIME_ISA_VA_ALIGN         NVMTL_G1_ISA_VA_ALIGN
+
+/* Raw Metal enum values captured by the Objective-C layer (zero Metal dependency here). */
+#define NVMTL_G2_MTL_PRIM_POINT               0u
+#define NVMTL_G2_MTL_PRIM_LINE                1u
+#define NVMTL_G2_MTL_PRIM_LINE_STRIP          2u
+#define NVMTL_G2_MTL_PRIM_TRIANGLE            3u
+#define NVMTL_G2_MTL_PRIM_TRIANGLE_STRIP      4u
+
+#define NVMTL_G2_MTL_INDEX_UINT16             0u
+#define NVMTL_G2_MTL_INDEX_UINT32             1u
+
+#define NVMTL_G2_MTL_LOAD_DONT_CARE           0u
+#define NVMTL_G2_MTL_LOAD_LOAD                1u
+#define NVMTL_G2_MTL_LOAD_CLEAR               2u
+
+#define NVMTL_G2_MTL_STORE_DONT_CARE          0u
+#define NVMTL_G2_MTL_STORE_STORE              1u
+
+#define NVMTL_G2_MTL_PIXEL_FORMAT_RGBA8_UNORM          70u
+#define NVMTL_G2_MTL_PIXEL_FORMAT_RGBA8_UNORM_SRGB     71u
+#define NVMTL_G2_MTL_PIXEL_FORMAT_BGRA8_UNORM          80u
+#define NVMTL_G2_MTL_PIXEL_FORMAT_BGRA8_UNORM_SRGB     81u
+#define NVMTL_G2_MTL_PIXEL_FORMAT_RGBA16_FLOAT         115u
+#define NVMTL_G2_MTL_PIXEL_FORMAT_RGBA32_FLOAT         125u
+#define NVMTL_G2_MTL_PIXEL_FORMAT_DEPTH16_UNORM        250u
+#define NVMTL_G2_MTL_PIXEL_FORMAT_DEPTH32_FLOAT        252u
+#define NVMTL_G2_MTL_PIXEL_FORMAT_STENCIL8             253u
+#define NVMTL_G2_MTL_PIXEL_FORMAT_DEPTH24_UNORM_STENCIL8 255u
+#define NVMTL_G2_MTL_PIXEL_FORMAT_DEPTH32_FLOAT_STENCIL8 260u
+
+/* Raw Metal compare/stencil/blend enum values (validated by the runtime). */
+#define NVMTL_G2_MTL_CMP_NEVER                0u
+#define NVMTL_G2_MTL_CMP_LESS                 1u
+#define NVMTL_G2_MTL_CMP_EQUAL                2u
+#define NVMTL_G2_MTL_CMP_LEQUAL               3u
+#define NVMTL_G2_MTL_CMP_GREATER              4u
+#define NVMTL_G2_MTL_CMP_NOTEQUAL             5u
+#define NVMTL_G2_MTL_CMP_GEQUAL               6u
+#define NVMTL_G2_MTL_CMP_ALWAYS               7u
+#define NVMTL_G2_MTL_STENCIL_KEEP             0u
+#define NVMTL_G2_MTL_STENCIL_ZERO             1u
+#define NVMTL_G2_MTL_STENCIL_REPLACE          2u
+#define NVMTL_G2_MTL_STENCIL_INCR_CLAMP       3u
+#define NVMTL_G2_MTL_STENCIL_DECR_CLAMP       4u
+#define NVMTL_G2_MTL_STENCIL_INVERT           5u
+#define NVMTL_G2_MTL_STENCIL_INCR_WRAP        6u
+#define NVMTL_G2_MTL_STENCIL_DECR_WRAP        7u
+
+#define NVMTL_G2_MTL_WINDING_CW               0u
+#define NVMTL_G2_MTL_WINDING_CCW              1u
+
+#define NVMTL_G2_MTL_CULL_NONE                0u
+#define NVMTL_G2_MTL_CULL_FRONT               1u
+#define NVMTL_G2_MTL_CULL_BACK                2u
+
+#define NVMTL_G2_MTL_CLIP_CLIP                0u
+#define NVMTL_G2_MTL_CLIP_CLAMP               1u
+
+/* ---- Fail-Closed Fallback Reason Bitmask ------------------------------------------------------------------------ */
+
+typedef enum {
+    NVMTL_G2_FB_BIT_GATE_OFF = 0,                 /* G2 opt-in gate inactive (or kill switch / backend != native) */
+    NVMTL_G2_FB_BIT_DEPTH_UNALIGNED_OR_LINEAR = 1,/* DB VA unaligned/<64KiB, SW_MODE!=24, or combined D32F_S8 */
+    NVMTL_G2_FB_BIT_UNSUPPORTED_MRT = 2,          /* 0 or >2 color attachments */
+    NVMTL_G2_FB_BIT_UNSUPPORTED_FORMAT = 3,       /* Unsupported color/depth/stencil pixel format */
+    NVMTL_G2_FB_BIT_UNSUPPORTED_STATE = 4,        /* Unsupported 3D state (clear/resolve/MSAA/textures/tess/etc.) */
+    NVMTL_G2_FB_BIT_SHADER_COMPILE_REJECT = 5,    /* Graphics ABI v2 compiler hook refusal / missing shader */
+    NVMTL_G2_FB_BIT_INVARIANT_REJECT = 6,         /* GFX11 hardware invariant validator rejection */
+    NVMTL_G2_FB_BIT_NULL_OR_MALFORMED = 7,        /* Null descriptor, zero draws, draw/poison overflow */
+    NVMTL_G2_FB_BIT_IO_OR_SUBMIT = 8,             /* ISA register / scratch alloc / raw IB submit failure */
+    NVMTL_G2_FB_REASON_COUNT = 9
+} nvmtl_g2_fallback_bit;
+
+#define NVMTL_G2_FB_NONE                        (0ull)
+#define NVMTL_G2_FB_GATE_OFF                    (1ull << NVMTL_G2_FB_BIT_GATE_OFF)
+#define NVMTL_G2_FB_DEPTH_UNALIGNED_OR_LINEAR   (1ull << NVMTL_G2_FB_BIT_DEPTH_UNALIGNED_OR_LINEAR)
+#define NVMTL_G2_FB_UNSUPPORTED_MRT             (1ull << NVMTL_G2_FB_BIT_UNSUPPORTED_MRT)
+#define NVMTL_G2_FB_UNSUPPORTED_FORMAT          (1ull << NVMTL_G2_FB_BIT_UNSUPPORTED_FORMAT)
+#define NVMTL_G2_FB_UNSUPPORTED_STATE           (1ull << NVMTL_G2_FB_BIT_UNSUPPORTED_STATE)
+#define NVMTL_G2_FB_SHADER_COMPILE_REJECT       (1ull << NVMTL_G2_FB_BIT_SHADER_COMPILE_REJECT)
+#define NVMTL_G2_FB_INVARIANT_REJECT            (1ull << NVMTL_G2_FB_BIT_INVARIANT_REJECT)
+#define NVMTL_G2_FB_NULL_OR_MALFORMED           (1ull << NVMTL_G2_FB_BIT_NULL_OR_MALFORMED)
+#define NVMTL_G2_FB_IO_OR_SUBMIT                (1ull << NVMTL_G2_FB_BIT_IO_OR_SUBMIT)
+
+/* ---- Runtime Gate ---------------------------------------------------------------------------------------------- */
+
+typedef struct {
+    nvmtl_g1_runtime_gate g1;        /* strict G1 runtime contract snapshot */
+    int                   g2_requested; /* 1 iff NVMTL_RENDER_G2 or NVMTL_RENDER_G2_ENABLE == exact "1" */
+    int                   active;    /* 1 iff G1 contract holds AND g2_requested == 1 */
+    char                  process[NVMTL_G1_MAX_PROC_NAME];
+} nvmtl_g2_runtime_gate;
+
+/* Pure gate parser (no getenv, no allocation). Active requires the strict G1 runtime contract AND
+ * NVMTL_RENDER_G2 == exact "1" (or NVMTL_RENDER_G2_ENABLE == exact "1"). When inactive, forces
+ * effective_mode=RADV and gate_refusal_mask |= NVMTL_G1_FB_GATE_DISABLED. Returns 1 if active. */
+int nvmtl_g2_runtime_parse_gate(const char *progname,
+                                const char *backend_env,
+                                const char *allow_proc_env,
+                                const char *kill_switch_env,
+                                const char *g2_env,
+                                const char *g2_enable_env,
+                                nvmtl_g2_runtime_gate *out);
+
+void nvmtl_g2_runtime_configure(const char *progname,
+                                const char *backend_env,
+                                const char *allow_proc_env,
+                                const char *kill_switch_env,
+                                const char *g2_env,
+                                const char *g2_enable_env,
+                                int reset_stats);
+
+/* Evaluate the current process environment once and cache the result. Returns 0 or 1. */
+int nvmtl_g2_runtime_init_from_env(void);
+
+/* Invalidate the cached fast-path state (used by tests before reconfiguring). */
+void nvmtl_g2_runtime_reset_cache(void);
+
+void nvmtl_g2_runtime_gate_get(nvmtl_g2_runtime_gate *out);
+
+/* Cached atomic fast path: -1 uninitialized, 0 disabled (default), 1 active. */
+extern int nvmtl_g2_runtime_state_cached;
+
+static inline int nvmtl_g2_runtime_enabled(void)
+{
+    const int st = __atomic_load_n(&nvmtl_g2_runtime_state_cached, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(st >= 0, 1)) return st;
+    return nvmtl_g2_runtime_init_from_env();
+}
+
+/* ---- Structured Telemetry Counters ------------------------------------------------------------------------------ */
+
+typedef struct {
+    uint64_t g2_attempts;
+    uint64_t g2_submits;
+    uint64_t g2_fallbacks;
+    uint64_t g2_draws;
+    uint64_t g2_indexed_draws;
+    uint64_t g2_depth_stencil_draws;
+    uint64_t g2_mrt_draws;
+    uint64_t g2_compile_attempts;
+    uint64_t g2_compile_rejects;
+    uint64_t fallback_reason_hist[NVMTL_G2_FB_REASON_COUNT];
+} nvmtl_g2_runtime_stats;
+
+void nvmtl_g2_runtime_stats_reset(void);
+void nvmtl_g2_runtime_stats_get(nvmtl_g2_runtime_stats *out);
+void nvmtl_g2_runtime_note_attempt_hit(uint32_t draws, uint32_t indexed_draws,
+                                       uint32_t depth_stencil_draws, uint32_t mrt_draws);
+void nvmtl_g2_runtime_note_attempt_fallback(uint64_t fallback_mask);
+/* Count one refused attempt before encode (e.g. transport open failure): attempts + fallbacks + hist. */
+void nvmtl_g2_runtime_note_attempt_refusal(uint64_t fallback_mask);
+
+/* Format all counters as "key=value ..." (always NUL-terminated). Returns bytes written. */
+size_t nvmtl_g2_runtime_format_stats(const nvmtl_g2_runtime_stats *st, char *buf, size_t buf_len);
+
+/* ---- Graphics ABI v2 Compiler Hook & G2 Shader Metadata Checks -------------------------------------------------- */
+
+/* Delegates to the shared G1 Graphics ABI v2 compiler hook. */
+void nvmtl_g2_runtime_set_graphics_compiler_hook(nvmtl_g1_runtime_gfx_compile_fn fn, void *ctx);
+
+/* Compile AIR text through the shared G1 hook with allow_textures=0 and enforce G2-specific
+ * shader metadata constraints:
+ *   - PS: no textures/samplers, SPI_BARYC_CNTL == 0x00020000, n_buffers <= 1, user_sgprs != 1.
+ *   - VS: n_buffers <= 1, user_sgprs != 1, vs_param_exports > 0 requires user_sgprs >= 6.
+ * Returns 0 on success, -1 on fail-closed refusal (increments g2_compile_attempts/rejects). */
+int nvmtl_g2_runtime_compile_graphics_air(const char *air, uint32_t stage,
+                                          nvmtl_g1_runtime_compiled_shader *out);
+
+/* ---- Per-Encoder Metal 3D Capture State ------------------------------------------------------------------------- */
+
+typedef struct {
+    uint64_t gpu_va;              /* 256B-aligned SW_LINEAR native VMID B VA (base + offset) */
+    uint64_t vmid_a_va;           /* RADV VMID A address (poison range) */
+    uint64_t vmid_a_bytes;
+    void    *native_buf;          /* opaque nvmtl_native_buf * */
+    uint64_t native_buf_va;       /* base native VA of the backing buffer */
+    uint64_t native_buf_size;
+    uint32_t width;
+    uint32_t height;
+    uint32_t pitch_bytes;         /* row pitch (bytes per row) */
+    uint32_t format;              /* raw MTLPixelFormat */
+    uint32_t sample_count;        /* must be 1 */
+    uint32_t load_action;         /* raw MTLLoadAction */
+    uint32_t store_action;        /* raw MTLStoreAction */
+    int      has_resolve;         /* 1 if resolveTexture != nil */
+    float    clear_color[4];
+} nvmtl_g2_runtime_color_attachment;
+
+typedef struct {
+    int      present;
+    uint64_t z_gpu_va;            /* 64 KiB-aligned SW_64KB_Z_X Z plane VA */
+    uint64_t z_vmid_a_va;
+    uint64_t z_vmid_a_bytes;
+    void    *z_native_buf;
+    uint64_t z_native_buf_va;
+    uint64_t z_native_buf_size;
+    uint64_t stencil_gpu_va;      /* 64 KiB-aligned separate S8 plane VA (D32F_S8) */
+    uint64_t stencil_vmid_a_va;
+    uint64_t stencil_vmid_a_bytes;
+    void    *stencil_native_buf;
+    uint64_t stencil_native_buf_va;
+    uint64_t stencil_native_buf_size;
+    int      stencil_separate;    /* 1 iff depth and stencil use distinct textures */
+    uint32_t format;              /* raw MTLPixelFormat of depth attachment */
+    uint32_t stencil_format;      /* raw MTLPixelFormat of stencil attachment */
+    uint32_t width;
+    uint32_t height;
+    uint32_t sample_count;        /* must be 1 */
+    uint32_t load_action;
+    uint32_t store_action;
+    uint32_t stencil_load_action;
+    uint32_t stencil_store_action;
+    float    clear_depth;
+    uint8_t  clear_stencil;
+    int      has_resolve;
+    int      z_read_only;
+    int      stencil_read_only;
+} nvmtl_g2_runtime_depth_attachment;
+
+typedef struct {
+    uint32_t color_pixel_format[NVMTL_G2_RUNTIME_MAX_COLOR_TARGETS];
+    uint32_t color_write_mask[NVMTL_G2_RUNTIME_MAX_COLOR_TARGETS];
+    uint32_t color_blending_enabled[NVMTL_G2_RUNTIME_MAX_COLOR_TARGETS];
+    uint32_t color_rgb_op[NVMTL_G2_RUNTIME_MAX_COLOR_TARGETS];
+    uint32_t color_alpha_op[NVMTL_G2_RUNTIME_MAX_COLOR_TARGETS];
+    uint32_t color_src_rgb[NVMTL_G2_RUNTIME_MAX_COLOR_TARGETS];
+    uint32_t color_dst_rgb[NVMTL_G2_RUNTIME_MAX_COLOR_TARGETS];
+    uint32_t color_src_alpha[NVMTL_G2_RUNTIME_MAX_COLOR_TARGETS];
+    uint32_t color_dst_alpha[NVMTL_G2_RUNTIME_MAX_COLOR_TARGETS];
+    uint32_t color_attachment_count; /* total non-invalid attachments (may exceed 2 -> MRT reject) */
+    uint32_t sample_count;
+    int      has_tessellation;
+    int      has_fbfetch;
+    int      has_storage_write;
+    int      has_vertex_descriptor;
+} nvmtl_g2_runtime_pipeline;
+
+typedef struct {
+    uint32_t depth_write_enable;
+    uint32_t depth_compare_function;
+    uint32_t stencil_active;
+    uint32_t backface_stencil_enable;
+    uint32_t front_compare, front_fail, front_depth_fail, front_pass, front_read_mask, front_write_mask;
+    uint32_t back_compare, back_fail, back_depth_fail, back_pass, back_read_mask, back_write_mask;
+    uint32_t front_reference, back_reference;
+    uint32_t depth_clip_clamp;
+} nvmtl_g2_runtime_depth_stencil;
+
+typedef struct {
+    uint32_t mtl_prim_type;
+    uint32_t mtl_index_type;
+    int      indexed;
+    int      indirect;
+    int      tessellation;
+    uint32_t vertex_count;
+    uint32_t index_count;
+    uint32_t instance_count;
+    uint64_t vertex_start;
+    int64_t  base_vertex;
+    uint64_t base_instance;
+    uint64_t ibo_va_b;
+    uint64_t ibo_va_a;
+    uint64_t ibo_buf_size;
+    uint64_t ibo_offset;
+    void    *ibo_native_buf;
+} nvmtl_g2_runtime_draw_desc;
+
+typedef struct nvmtl_g2_runtime_capture nvmtl_g2_runtime_capture;
+
+nvmtl_g2_runtime_capture *nvmtl_g2_runtime_capture_create(void);
+void nvmtl_g2_runtime_capture_destroy(nvmtl_g2_runtime_capture *cap);
+
+void nvmtl_g2_runtime_capture_set_pass_info(nvmtl_g2_runtime_capture *cap,
+                                            uint32_t color_attachment_count,
+                                            int has_depth_attachment,
+                                            int has_stencil_attachment,
+                                            int has_custom_sample_positions,
+                                            uint32_t rt_width,
+                                            uint32_t rt_height,
+                                            uint32_t rt_array_length,
+                                            int has_visibility_buf,
+                                            int has_prior_radv_encoder);
+void nvmtl_g2_runtime_capture_set_color_attachment(nvmtl_g2_runtime_capture *cap,
+                                                   uint32_t index,
+                                                   const nvmtl_g2_runtime_color_attachment *ca);
+void nvmtl_g2_runtime_capture_set_depth_attachment(nvmtl_g2_runtime_capture *cap,
+                                                   const nvmtl_g2_runtime_depth_attachment *da);
+void nvmtl_g2_runtime_capture_set_pipeline(nvmtl_g2_runtime_capture *cap,
+                                           const nvmtl_g2_runtime_pipeline *pipe,
+                                           const char *vs_air,
+                                           const char *ps_air);
+void nvmtl_g2_runtime_capture_set_depth_stencil(nvmtl_g2_runtime_capture *cap,
+                                                const nvmtl_g2_runtime_depth_stencil *ds);
+void nvmtl_g2_runtime_capture_set_stencil_reference(nvmtl_g2_runtime_capture *cap,
+                                                    uint32_t front_ref, uint32_t back_ref);
+void nvmtl_g2_runtime_capture_set_viewport(nvmtl_g2_runtime_capture *cap,
+                                           const nvmtl_g2_viewport_t *vp);
+void nvmtl_g2_runtime_capture_set_scissor(nvmtl_g2_runtime_capture *cap,
+                                          const nvmtl_g2_scissor_t *sc);
+void nvmtl_g2_runtime_capture_set_cull_mode(nvmtl_g2_runtime_capture *cap, uint32_t cull_mode);
+void nvmtl_g2_runtime_capture_set_front_facing_winding(nvmtl_g2_runtime_capture *cap, uint32_t winding);
+void nvmtl_g2_runtime_capture_set_line_fill(nvmtl_g2_runtime_capture *cap, int line_fill);
+void nvmtl_g2_runtime_capture_set_depth_bias(nvmtl_g2_runtime_capture *cap, int enabled);
+void nvmtl_g2_runtime_capture_set_depth_clip_mode(nvmtl_g2_runtime_capture *cap, uint32_t mode);
+void nvmtl_g2_runtime_capture_set_blend_color(nvmtl_g2_runtime_capture *cap, const float rgba[4]);
+void nvmtl_g2_runtime_capture_set_vertex_buffer(nvmtl_g2_runtime_capture *cap,
+                                                uint32_t slot,
+                                                uint64_t va_b, uint64_t va_a,
+                                                void *native_buf, uint64_t size,
+                                                uint64_t offset, uint32_t stride);
+void nvmtl_g2_runtime_capture_set_vertex_stride(nvmtl_g2_runtime_capture *cap,
+                                                uint32_t slot, uint32_t stride);
+void nvmtl_g2_runtime_capture_set_fragment_buffer(nvmtl_g2_runtime_capture *cap,
+                                                  uint32_t slot,
+                                                  uint64_t va_b, uint64_t va_a,
+                                                  void *native_buf, uint64_t size,
+                                                  uint64_t offset);
+void nvmtl_g2_runtime_capture_note_color_store_action(nvmtl_g2_runtime_capture *cap,
+                                                      uint32_t index, uint32_t raw_store_action);
+void nvmtl_g2_runtime_capture_note_depth_store_action(nvmtl_g2_runtime_capture *cap,
+                                                      uint32_t raw_store_action);
+void nvmtl_g2_runtime_capture_note_stencil_store_action(nvmtl_g2_runtime_capture *cap,
+                                                        uint32_t raw_store_action);
+void nvmtl_g2_runtime_capture_note_visibility_or_counter(nvmtl_g2_runtime_capture *cap,
+                                                         int is_visibility, int is_counter);
+void nvmtl_g2_runtime_capture_note_ineligible(nvmtl_g2_runtime_capture *cap, uint64_t fallback_mask);
+void nvmtl_g2_runtime_capture_add_native_buf(nvmtl_g2_runtime_capture *cap,
+                                             void *native_buf, uint64_t va, uint64_t size);
+void nvmtl_g2_runtime_capture_record_draw(nvmtl_g2_runtime_capture *cap,
+                                          const nvmtl_g2_runtime_draw_desc *draw);
+void nvmtl_g2_runtime_capture_end(nvmtl_g2_runtime_capture *cap);
+
+int nvmtl_g2_runtime_capture_has_draws(const nvmtl_g2_runtime_capture *cap);
+uint64_t nvmtl_g2_runtime_capture_ineligible_mask(const nvmtl_g2_runtime_capture *cap);
+uint32_t nvmtl_g2_runtime_capture_native_buf_count(const nvmtl_g2_runtime_capture *cap);
+int nvmtl_g2_runtime_capture_native_buf_at(const nvmtl_g2_runtime_capture *cap, uint32_t idx,
+                                           void **native_buf, uint64_t *va, uint64_t *size);
+int nvmtl_g2_runtime_capture_poison(const nvmtl_g2_runtime_capture *cap,
+                                    uint64_t *va, uint64_t *size, uint32_t max);
+
+/* ---- GFX11 G2 Invariant Validator ------------------------------------------------------------------------------- */
+
+/* Independent re-validation of the emitted G2 3D IB beyond the core G2 validator:
+ *   - nvmtl_g2_validate_ib() framing/state checks,
+ *   - split PWS RELEASE_MEM vs 64-bit fence RELEASE_MEM (nvmtl_g1_runtime_check_release_mem_split),
+ *   - per-draw VS/PS ISA prefix/alpha_func metadata validation (nvmtl_g1_runtime_validate_vs/ps),
+ *   - dynamic GE_PC_ALLOC derived from VS RSRC4.LATE_ALLOC_GS,
+ *   - SPI_BARYC_CNTL == 0x00020000 and SPI_PS_INPUT_ENA/ADDR validity,
+ *   - DB SW_MODE == 24 (SW_64KB_Z_X), 64 KiB-aligned DB VAs, exact DB_Z/STENCIL_INFO/DEPTH_CONTROL/
+ *     STENCIL_CONTROL/REFMASK/BASE values,
+ *   - MRT parity: single-RT low-nibble only, 2-RT SPI_SHADER_COL_FORMAT=0x44 & CB_SHADER_MASK=0xFF,
+ *   - VS/PS program VAs + RSRC1..4 + USER_DATA_GS/PS BDA match compiled metadata,
+ *   - attribute ring BASE/SIZE, scratch TMPRING_SIZE/BASE, VGT_INDEX_TYPE idx=2, topology,
+ *     DRAW_INDEX_AUTO / DRAW_INDEX_2 payloads, NUM_INSTANCES, GE_INDX_OFFSET, VGT_INSTANCE_BASE_ID.
+ * Returns 0 valid, -1 invalid with *err set to a static diagnostic. */
+int nvmtl_g2_runtime_validate_ib_invariants(const uint32_t *ib, size_t ndw,
+                                            const nvmtl_g2_pass_desc_t *pass,
+                                            const nvmtl_g1_runtime_compiled_shader *const *vs_shaders,
+                                            const nvmtl_g1_runtime_compiled_shader *const *ps_shaders,
+                                            uint32_t draw_count, const char **err);
+
+/* ---- Encode & Submit Bridge ------------------------------------------------------------------------------------ */
+
+typedef struct {
+    /* Register compiled ISA bytes in the VMID B arena and return its 256B-aligned GPU VA. Return 0 on success. */
+    int (*register_isa)(void *ctx, const uint32_t *isa, uint32_t dwords, uint64_t *out_va);
+    /* Allocate a GFX11 graphics scratch BO (256B aligned) >= bytes_per_wave * waves. Return 0 on success. */
+    int (*alloc_scratch)(void *ctx, uint32_t bytes_per_wave, uint32_t waves,
+                         uint64_t *out_va, uint32_t *out_bytes);
+    /* Submit the raw pre-validated IB (already includes the two 0xFFFF1000 tail NOPs) on IP_GFX. Return 0 on success. */
+    int (*submit_ib)(void *ctx, const uint32_t *ib, uint32_t dwords,
+                     const uint64_t *poison_va, const uint64_t *poison_size, uint32_t n_poison,
+                     uint64_t *out_seqno);
+    void *ctx;
+
+    uint64_t attr_ring_va;
+    uint32_t attr_ring_bytes;
+
+    uint64_t fence_va;
+    uint64_t fence_seq;
+} nvmtl_g2_runtime_submit_io;
+
+typedef struct {
+    uint64_t               seqno;
+    uint32_t               ib_dwords;
+    uint32_t               draws_emitted;
+    uint32_t               indexed_draws;
+    uint32_t               depth_stencil_draws;
+    uint32_t               mrt_draws;
+    nvmtl_g2_eligibility_t elig;
+} nvmtl_g2_runtime_submit_result;
+
+/* Validate the captured G2 3D pass, compile VS/PS via the Graphics ABI v2 hook, register ISA,
+ * allocate scratch when needed, emit the G2 pass through nvmtl_g2_emit_pass(), re-validate all
+ * GFX11 hardware invariants, append the two tail NOPs, and submit via io->submit_ib().
+ * Any refusal updates G2 telemetry and returns -1 with zero GPU submission. */
+int nvmtl_g2_runtime_encode_and_submit(const nvmtl_g2_runtime_capture *cap,
+                                       const nvmtl_g2_runtime_submit_io *io,
+                                       nvmtl_g2_runtime_submit_result *res_out);
+
+/* Thread-local diagnostic for the most recent encode_and_submit() refusal (never NULL, "" if none). */
+const char *nvmtl_g2_runtime_last_error(void);
+
+#ifdef __cplusplus
+} /* extern "C" */
+#endif
+
+#endif /* NVMTL_NATIVE_RENDER_G2_RUNTIME_H */

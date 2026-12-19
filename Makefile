@@ -2395,6 +2395,46 @@ test-native-render-g1-runtime: $(TEST_BIN_DIR)/test_native_render_g1_runtime
 	@echo "test-native-render-g1-runtime: OK (ASan+UBSan unit suite, 0 GPU submissions)"
 # ---- End Native Render G1a Runtime Opt-In ----
 
+# ---- Native Render G2a Runtime Opt-In Wiring (Item 171, offline only) ----
+# Offline unit tests link the pure-C11 G2 runtime + G2 core emitter + G1 runtime + GFX11 PM4/ABI helpers.
+# Make ZERO IOKit calls, ZERO GPU submissions, and ZERO WindowServer touches.
+$(TEST_BIN_DIR)/test_native_render_g2_runtime: tests/test_native_render_g2_runtime.c \
+        src/nmplugin/nvmtl_native_render_g2_runtime.h src/nmplugin/nvmtl_native_render_g2_runtime.c \
+        src/nmplugin/nvmtl_native_render_g2.h src/nmplugin/nvmtl_native_render_g2.c \
+        src/nmplugin/nvmtl_native_render_g1_runtime.h src/nmplugin/nvmtl_native_render_g1_runtime.c \
+        src/nmplugin/nvmtl_native_render_g1_plan.h src/nmplugin/nvmtl_native_render_g1_plan.c \
+        src/nmplugin/nvmtl_native_render_g1_exec.h src/nmplugin/nvmtl_native_render_g1_exec.c \
+        src/nmplugin/nvmtl_air_nir_loader.h src/nmplugin/nvmtl_air_nir_loader.c \
+        src/nmplugin/nvmtl_pm4_gfx11_render.h src/nmplugin/nvmtl_pm4_gfx11_render.c \
+        src/nmplugin/nvmtl_pm4_gfx11_tex.h src/nmplugin/nvmtl_pm4_gfx11_tex.c \
+        src/nmplugin/nvmtl_pm4_compute.h src/nmplugin/nvmtl_pm4_compute.c Makefile | $(TEST_BIN_DIR)
+	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
+	    -fno-sanitize-recover=all -Isrc/nmplugin $< \
+	    src/nmplugin/nvmtl_native_render_g2_runtime.c \
+	    src/nmplugin/nvmtl_native_render_g2.c \
+	    src/nmplugin/nvmtl_native_render_g1_runtime.c \
+	    src/nmplugin/nvmtl_native_render_g1_plan.c \
+	    src/nmplugin/nvmtl_native_render_g1_exec.c \
+	    src/nmplugin/nvmtl_air_nir_loader.c \
+	    src/nmplugin/nvmtl_pm4_gfx11_render.c \
+	    src/nmplugin/nvmtl_pm4_gfx11_tex.c \
+	    src/nmplugin/nvmtl_pm4_compute.c -lm -o $@
+
+.PHONY: check-native-render-g2-runtime-compile test-native-render-g2-runtime test-metal-native-render-g2-probe
+check-native-render-g2-runtime-compile:
+	$(CC) -std=c11 -Wall -Wextra -Werror -Isrc/nmplugin -fsyntax-only src/nmplugin/nvmtl_native_render_g2_runtime.c
+	$(CC) -std=c11 -Wall -Wextra -Werror -Isrc/nmplugin -fsyntax-only tests/test_native_render_g2_runtime.c
+	@echo "check-native-render-g2-runtime-compile: OK (2 pure-C11 TUs, -Wall -Wextra -Werror, 0 warnings)"
+
+test-native-render-g2-runtime: $(TEST_BIN_DIR)/test_native_render_g2_runtime
+	ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_native_render_g2_runtime
+	@echo "test-native-render-g2-runtime: OK (ASan+UBSan unit suite, 0 GPU submissions)"
+
+test-metal-native-render-g2-probe:
+	python3 -B tests/test_metal_native_render_g2_probe.py
+	@echo "test-metal-native-render-g2-probe: OK (offline Metal API 3D probe source/compile/offline tests, 0 GPU submissions)"
+# ---- End Native Render G2a Runtime Opt-In Wiring ----
+
 # ---- Native Render G2 (Item 161): GFX11 IP_GFX 3D Render Pass + Standalone 3D Probe (offline only) ----
 # Offline unit tests & --dry-run make ZERO IOKit calls, ZERO GPU submissions, and ZERO WindowServer touches.
 # The standalone probe binary links nvmtl_pm4_phxn_c.c + IOKit solely for its explicitly gated
