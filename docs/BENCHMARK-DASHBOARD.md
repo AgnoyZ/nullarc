@@ -1,8 +1,11 @@
-# NullArc Public Reproducible Performance & Stability Benchmark Dashboard (Item 140)
+# NullArc Public Reproducible Performance & Stability Benchmark Dashboard (Item 140 + Item 164)
 
-**Tool:** `tools/nullarc_bench_dashboard.py` (stdlib-only Python 3, 100% offline)  
-**Offline Unit Tests:** `tests/test_nullarc_bench_dashboard.py`  
+**Tool:** `tools/nullarc_bench_dashboard.py` (stdlib-only Python 3, 100% offline by default)
+**Collector:** `tools/bench/nullarc_bench.sh` (Wave32-interlocked, 7-fault guarded)
+**Offline Unit Tests:** `tests/test_nullarc_bench_dashboard.py`, `tests/test_nullarc_bench_wave6.py`
 **Target Stack:** macOS 26.7.2 (`25G332`, Darwin `25.6.0` `x86_64`) on AMD RDNA 3 `gfx1103` (Radeon 780M), `PhxBringup` v2 (`kKextBuild = 36`, strict AMFI via `NMTrust.kext` + `NMTrustList.kext`).
+
+**Wave 4-6 Coverage Additions:** Native Render G1 multi-layer compositor (4 scenes × 3-run repeatability), Stage 3 AIR→NIR compute + opt-in 2D texture (`NVMTL_AIR_COMPILER_TEX=1`, pure-buffer `894/900 = 99.3%`, bounded 2D texture `541/744 = 72.7%`), P3B native blit 7/7 suite (`blit_compute_blit` + `fallback_unaligned_fill`), VCN 4.0.2 4K GPUVM decode (H.264 / HEVC 8-bit / HEVC Main10 P010 `refs>=3` / AV1 1080p) with `debug.phx_vcn_decodes`/`errors`/`resets` + `BO drain=0`, and GPU sensor telemetry (`SMCPhxSensor` `TG0D`/`PCPG` + `IOAccelerator` clocks/power).
 
 > **Scope & Safety Boundary:** `nullarc_bench_dashboard.py` is strictly an **offline aggregator, regression gate, and Markdown/SVG-HTML report generator**. It never opens GPU devices, never submits GPU/VCN workloads, and never mutates EFI, AuxKC, NVRAM, SIP, AMFI, kexts, or `NVMTLDriver.bundle`. Every historical figure in Section 4 is cited verbatim from already-published NullArc verification reports in `docs/` — offline tests never authorize a new hardware acceptance claim.
 
@@ -32,9 +35,39 @@ nice -n 15 python3 tools/nullarc_bench_dashboard.py \
   --release-name compat-v0.8 --release-name bench-v0.7 \
   --out-html /tmp/nullarc-combined.html
 
-# 4. Run offline unit tests (0 GPU submits)
-nice -n 15 python3 -m unittest -v tests/test_nullarc_bench_dashboard.py
+# 4. Generate the full Wave 4-6 dashboard from the synthetic offline fixture (0 GPU submits)
+nice -n 15 python3 tools/nullarc_bench_dashboard.py --dry-run \
+  --out-md build/bench/dashboard.md --out-html build/bench/dashboard.html --out-json build/bench/dashboard.json
+
+# 5. Import existing subsystem reports (G1-LIVE-REPORT-V*.txt, blit/AIR-NIR/VCN/sensors text or JSON)
+nice -n 15 python3 tools/nullarc_bench_dashboard.py --dry-run \
+  --g1-report G1-LIVE-REPORT-V0400.txt --blit-report blit_e2e.log \
+  --air-nir-report air_nir_e2e.log --vcn-report vcn_4k_gpuvm.log \
+  --sensors-report sensors.log --out-md build/bench/imported.md
+
+# 6. Opt-in live collection (owner-approved hardware run only; NEVER run in offline CI)
+#    Requires --i-understand-live-gpu, Wave32 interlock env, clean 7-fault baseline,
+#    and user-supplied probe binary paths; aborts with exit 3 on any fault drift or
+#    WindowServer PID change:
+#      RADV_PERFTEST=<contains token> NVMTL_COMPUTE_WAVE_SIZE=32 \
+#      nice -n 15 python3 tools/nullarc_bench_dashboard.py --live --i-understand-live-gpu \
+#        --g1-probe build/bench/native_render_g1_probe --g1-runs 3 \
+#        --blit-probe build/tools/native_blit_metal_e2e \
+#        --air-nir-probe build/tools/native_compute_metal_e2e \
+#        --out-json build/bench/live.json
+
+# 7. Run offline unit tests (0 GPU submits)
+nice -n 15 python3 -m unittest -v \
+  tests/test_nullarc_bench_dashboard.py tests/test_nullarc_bench_wave6.py
+
+# 8. Shell collector offline validation (builds helpers with -Werror; 0 GPU submits)
+nice -n 15 bash tools/bench/nullarc_bench.sh --dry-run
 ```
+
+`--dry-run` synthesizes all four G1 scenes × 3 runs, the 7/7 blit suite, AIR→NIR coverage
+(`894/900` pure-buffer, `541/744` opt-in 2D texture), four VCN 4.0.2 rows (4K H.264, 4K HEVC
+8-bit, 4K HEVC Main10 P010 `refs=4`, AV1 1080p), clean 7-fault desktop metrics, and GPU sensor
+telemetry through the real report parsers; it never opens a GPU device or touches live sysctls.
 
 ---
 
@@ -66,6 +99,11 @@ Live measurements fed into the dashboard must be collected under reproducible, s
 | **Render** | `radv` vs `native_render_g0` (solid PM4) & `native_render_g05` (multi-layer textured quad) | Median latency (`latency_ms`), speedup vs `radv`, pixel + `0xA5` row-padding exactness | Lower latency is better; pixel/OOB mismatch is a hard fail |
 | **Media & Power (VCN 4.0.2)** | 1080p / 4K HEVC Main10, AV1 8/10-bit decode | `decode_fps`, `cpu_pct_hw` vs `cpu_pct_sw` (`cpu_reduction_pct`), `stapm_watts` (SMU13 `StapmCurrentLimit` in **W** despite `_mw` sysctl name), `gfx_temp_c`, `soc_temp_c`, `cpu_temp_c` | Higher FPS is better; FPS drop beyond threshold fails gate |
 | **120 Hz Desktop Smoothness** | `WindowServer` zero-copy display pacing | `refresh_hz`, `p50_frame_ms`, `p95_frame_ms`, `p99_frame_ms` (vs `8.33 ms` 120 Hz budget), `zc_hit_rate_pct`, `vbl_late_avg_us`, `windowserver_pid_stable`, all 7 fault sysctl deltas | Lower P99 is better; **any non-zero fault delta or PID change hard-flags RED and fails exit code** |
+| **Render G1 (Wave 6)** | Native `native_render_g1` multi-layer compositor, 4 scenes (`ws-desktop-bg-window`, `ws-three-layer-stack`, `ws-rounded-window-clip`, `ws-fallback-rejection`) × 3 runs | Per-scene median/min/max `gpu_ms`, spread %, `exact_pixels`, `within_tol_pixels`, `tol_lsb`, `max_delta`, `pad_bytes` + `pad_corruptions`, `fence_ok`, 3-run `repeatable` | Any pixel/OOB-padding/fence failure, non-repeatable scene, or missing scene/run fails/warns the gate |
+| **Stage 3 AIR→NIR + 2D Tex** | `radv`, `native_compute_spirv`, `native_compute_air_nir`, `native_compute_air_nir_tex` (`NVMTL_AIR_COMPILER_TEX=1`), optional `metal_air_tex_probe` (`tex_copy_f32`, `tex_sample_f32`) | Dispatch latency (ms), speedup vs RADV, AIR→NIR hits/attempts/fallbacks (`hit_rate_pct`), `compile_failures=0`, `crashes=0`, pure-buffer coverage `894/900 = 99.3%` (overall `882/1196`), 2D texture coverage `541/744 = 72.7%` | Compile failures, crashes, probe bit mismatch, or FAIL status are hard fails |
+| **P3B Native Blit 7/7** | `native_blit` (`blit_compute_blit`, `fallback_unaligned_fill`, buffer/fill/tex paths) vs `radv` | 7/7 suite pass count, per-case matrix, native vs RADV latency, speedup, throughput (MiB/s) | Incomplete/failed suite or failed `blit_compute_blit` / `fallback_unaligned_fill` is a hard fail |
+| **VCN 4.0.2 4K GPUVM** | 4K H.264, 4K HEVC 8-bit, 4K HEVC Main10 (P010, `refs>=3`), AV1 1080p (`debug.phx_vcn_gpuvm=1`) | `decode_fps` / `decode_ms`, `pixel_format` + `refs`, GPUVM on/off, `vcn_decodes_delta` / `vcn_errors_delta` / `vcn_resets_delta`, `bo_drain` | Non-zero errors/resets, `bo_drain != 0`, or FAIL status is a hard fail |
+| **GPU Sensor Telemetry** | `SMCPhxSensor` `TG0D` (°C) / `PCPG` (W), `IOAccelerator` GPU core/memory clocks, temp, total power, `PhxBringup` `debug.phx_pm_*` | Reported in dashboard Section 9 alongside fault gate; optional offline fixtures via `--sensors-report` | Telemetry-only (no gate failure); values preserved through PII scrubbing |
 
 ---
 
@@ -74,74 +112,67 @@ Live measurements fed into the dashboard must be collected under reproducible, s
 `tools/nullarc_bench_dashboard.py` auto-detects three JSON formats:
 
 1. **`nullarc-compat-matrix/1`** — native JSON output from `tools/nullarc_compat_matrix.py --run ... --json-out <file>`. Maps `compute_metal_e2e_{radv,native,air_nir}`, `render_native_g0{,5}_probe`, `video_vcn_probe_*`, watchdog `fault_deltas`, `windowserver_pid_changed`, and `zc_flips_delta` automatically.
-2. **`nullarc_bench`** — native JSON output from `tools/bench/nullarc_bench.sh` (`"tool": "nullarc_bench"`). Maps `surface.relaxed_commit_p50_us`, `vcn.*`, `display.*`, `telemetry.*`, and `gate.*`.
-3. **Standardized Benchmark Snapshot (`nullarc-bench-snapshot/1`)** — canonical multi-backend schema for release tracking:
+2. **`nullarc_bench`** — native JSON output from `tools/bench/nullarc_bench.sh` (`"tool": "nullarc_bench"`). Maps `surface.relaxed_commit_p50_us`, `vcn.*`, `vcn4k.<slug>.*`, `g1.<scene>.r<N>.*`, `blit.*` / `blit.case.*`, `air_nir.*`, `sensors.*` / `telemetry.*`, `display.*`, and `gate.*`.
+3. **Standardized Benchmark Snapshot (`nullarc-bench-snapshot/2`, legacy `/1` accepted)** — canonical multi-backend schema for release tracking. Version `/2` adds optional `g1_scenes`, `blit_suite`, `air_nir`, `sensors`, `mode`, and extended `media` fields (`decode_ms`, `pixel_format`, `refs`, `gpuvm_enabled`, `vcn_errors_delta`, `vcn_resets_delta`, `bo_drain`). Inputs are validated offline before ingestion (schema/version, numeric types, finite numbers, fault delta integers). The dashboard output JSON uses schema `nullarc-bench-dashboard/2` and includes `release_notes_rows`, `g1_rows`, `g1_run_rows`, `blit_rows`, `air_nir_rows`, `sensor_rows`, and `regressions`:
 
 ```json
 {
-  "schema": "nullarc-bench-snapshot/1",
+  "schema": "nullarc-bench-snapshot/2",
   "release": "v0.8.0",
-  "timestamp_utc": "2026-12-18T12:00:00Z",
-  "git_commit": "<short-sha>",
-  "hardware": "Radeon 780M (gfx1103)",
-  "macos_version": "26.7.2 (25G332)",
-  "kext_build": 36,
-  "wave32_interlock": true,
-  "backends": [
+  "mode": "live",
+  "g1_scenes": [
     {
-      "workload": "async_16cb_16kib",
-      "category": "compute",
-      "backend": "radv",
-      "latency_ms": 0.907,
-      "us_per_cb": 56.7,
-      "bit_exact": true,
-      "status": "PASS"
-    },
-    {
-      "workload": "async_16cb_16kib",
-      "category": "compute",
-      "backend": "native_compute_spirv",
-      "latency_ms": 0.407,
-      "us_per_cb": 25.4,
-      "bit_exact": true,
-      "status": "PASS"
+      "scene": "ws-desktop-bg-window",
+      "tier": "g1a",
+      "run": 1,
+      "status": "PASS",
+      "gpu_ms": 0.182,
+      "total_pixels": 65536,
+      "exact_pixels": 65490,
+      "within_tol_pixels": 65536,
+      "tol_lsb": 8,
+      "max_delta": 4,
+      "pad_bytes": 0,
+      "pad_corruptions": 0,
+      "fence_ok": true
     }
   ],
-  "media": [
-    {
-      "workload": "vcn_hevc_main10_4k",
-      "codec": "HEVC Main10",
-      "resolution": "4K",
-      "decode_fps": 120.0,
-      "cpu_pct_hw": 11.2,
-      "cpu_pct_sw": 68.4,
-      "stapm_watts": 19.2,
-      "gfx_temp_c": 44.5,
-      "soc_temp_c": 46.0,
-      "cpu_temp_c": 52.3,
-      "vcn_decodes_delta": 120,
-      "bit_exact": true,
-      "status": "PASS"
-    }
-  ],
-  "desktop": {
-    "refresh_hz": 120.3,
-    "p50_frame_ms": 3.20,
-    "p95_frame_ms": 6.40,
-    "p99_frame_ms": 7.80,
-    "zc_flips": 1430,
-    "zc_fallbacks": 0,
-    "vbl_late_avg_us": 127.0,
-    "windowserver_pid_stable": true,
-    "fault_deltas": {
-      "debug.phx_pm_errors": 0,
-      "debug.phx_hang_kills": 0,
-      "debug.phx_soft_resets": 0,
-      "debug.phx_uma_vram_faults": 0,
-      "debug.phxfb_zc_faults": 0,
-      "debug.phx_vcn_errors": 0,
-      "debug.phx_vcn_resets": 0
-    }
+  "blit_suite": {
+    "tests_total": 7,
+    "cases": {"blit_compute_blit": true, "fallback_unaligned_fill": true},
+    "native_latency_ms": 1.9,
+    "radv_latency_ms": 4.8,
+    "throughput_mib_s": 2140.0,
+    "status": "PASS"
+  },
+  "air_nir": {
+    "radv_compute_ms": 0.950,
+    "native_compute_ms": 0.645,
+    "native_air_nir_ms": 0.610,
+    "air_nir_attempts": 417,
+    "air_nir_hits": 417,
+    "air_nir_fallbacks": 0,
+    "compile_failures": 0,
+    "crashes": 0,
+    "pure_buffer_covered": 894,
+    "pure_buffer_total": 900,
+    "pure_buffer_overall_covered": 882,
+    "pure_buffer_overall_total": 1196,
+    "tex_opt_in_enabled": true,
+    "tex_covered": 541,
+    "tex_total": 744,
+    "tex_probe": [
+      {"kernel": "tex_copy_f32", "radv_ms": 0.42, "native_ms": 0.31, "bit_exact": true, "status": "PASS"}
+    ],
+    "status": "PASS"
+  },
+  "sensors": {
+    "smc_tg0d_c": 41.25,
+    "smc_pcpg_w": 14.8,
+    "ioaccel_gpu_core_clock_mhz": 1800.0,
+    "ioaccel_gpu_memory_clock_mhz": 1200.0,
+    "ioaccel_temp_c": 41.0,
+    "ioaccel_total_power_w": 14.5
   }
 }
 ```
@@ -188,6 +219,16 @@ All measurements below are taken verbatim from published NullArc reports on the 
 | **120 Hz Zero-Copy Pacing (3 s live bench)** | `nullarc_bench.sh --live` display stage | ZC flips `44`, presented `44`, fallbacks **`0`** (`100%` ZC hit rate); late-VBL avg `179 µs`; APU `18.94 W`, GFX temp `39.37 °C` | `0` | `docs/VCN-AV1-VP9-AND-BENCH-REPORT.md` (§3.3) |
 | **SMU 13.0.4 STAPM Thermal Envelope** | 8/12-core sustained load (`CPPC_BOOST=1, MAX=160, EPP=160`) | `StapmCurrentLimit = 50 W` (rock-solid, `6/6` samples), sustained package power `49.3–50.0 W`, `memclk = 937 MHz`, temp `59 °C` | `0` | `docs/SMU13-POWER-LEVELING.md` (Appendix A.3) |
 
+### 4.4 Wave 4-6 Subsystem Baseline Notes (Sourced Strictly from Published `docs/`)
+
+| Subsystem | Verified Baseline / Scope | Offline Dashboard / Collector Support | Source Report |
+|---|---|---|---|
+| **Native Render G1 Multi-Layer Compositor** | 4 scenes (`ws-desktop-bg-window`, `ws-three-layer-stack`, `ws-rounded-window-clip`, `ws-fallback-rejection`); 3-run repeatability, exact/within-tol pixel counts, `max_delta`, `0` corrupt padding bytes, fence OK | `parse_g1_report_file` (live report text/JSON), `--g1-report`, `--g1-probe` `--live`, shell `g1.<scene>.r<N>.*` | `docs/NATIVE-RENDER-G1C-PROBE.md` |
+| **Stage 3 AIR→NIR + Opt-In 2D Texture** | Pure-buffer self-contained coverage `894/900 = 99.3%` (overall `882/1196`); bounded 2D texture opt-in `NVMTL_AIR_COMPILER_TEX=1` coverage `541/744 = 72.7%`; `compile_failures=0`; optional `metal_air_tex_probe` (`tex_copy_f32`, `tex_sample_f32`) | `parse_air_nir_report_file` (text/JSON), `--air-nir-report`, `--air-nir-probe`, `--metal-air-tex-probe`, shell `air_nir.*` | `docs/STAGE3-AIR-NIR-PHASE10-TEX-COV85.md` |
+| **P3B Native Blit & Cross-Queue Coherence** | 7/7 suite including `blit_compute_blit` and `fallback_unaligned_fill`; RADV vs Native latency + throughput | `parse_blit_report_file` (text/JSON), `--blit-report`, `--blit-probe`, shell `blit.case.*` | `docs/NATIVE-COMPUTE-P3B-WIRING.md` |
+| **VCN 4.0.2 4K GPUVM Decode** | 4K H.264, 4K HEVC 8-bit, 4K HEVC Main10 (P010, `refs>=3`), AV1 1080p; `debug.phx_vcn_gpuvm=1`, `debug.phx_vcn_decodes`/`errors`/`resets`, `BO drain=0` | `parse_vcn_report_file` (text/JSON), `--vcn-report`, `--vcn-probe`, shell `vcn4k.<slug>.*` | `docs/VCN-GPUVM-DYNAMIC-BO-DESIGN.md`, `docs/VCN-402-AV1-VP9-ENC-ENHANCEMENTS.md` |
+| **GPU Sensor Telemetry** | `SMCPhxSensor` `TG0D` (°C) / `PCPG` (W), `IOAccelerator` clocks/temp/power, `debug.phx_pm_*` | `parse_sensors_report_file`, `--sensors-report`, live telemetry stage, shell `sensors.*` | `docs/SMCPHX-SENSOR.md`, `docs/POWER-SENSORS-BACKLIGHT-UX.md` |
+
 ---
 
 ## 5. Regression Gate Exit Codes
@@ -195,5 +236,13 @@ All measurements below are taken verbatim from published NullArc reports on the 
 | Exit Code | Meaning |
 |---|---|
 | `0` | All snapshots parsed, 0 fault sysctl drift, WindowServer PID stable, 0 bit-exactness failures, and all metrics within `--fail-on-regression <pct>` (if set). |
-| `1` | Stability or regression failure detected (any non-zero fault delta across the 7 sysctls, WindowServer PID change, bit-exactness/status `FAIL`, or latency/P99/FPS regression exceeding `<pct>%`). |
-| `2` | Invalid CLI arguments, unreadable input file, or malformed JSON. |
+| `1` | Stability or regression failure detected (any non-zero fault delta across the 7 sysctls, WindowServer PID change, bit-exactness/status `FAIL`, G1/blit/AIR-NIR/VCN integrity failure, or latency/P99/FPS regression exceeding `<pct>%`). |
+| `2` | Invalid CLI arguments, unreadable input file, malformed JSON, schema validation error, or `--live` invoked without `--i-understand-live-gpu` / Wave32 interlock. |
+| `3` | `--live` 7-fault sysctl guard abort (pre-run baseline not clean, any of the 7 fault counters changed, or WindowServer PID changed during a stage). |
+
+---
+
+## 6. Privacy & Offline Reproduction
+
+- All Markdown/HTML/JSON outputs are passed through `scrub_pii_text` / `scrub_pii_obj` before being written; Wave 4-6 fields (G1 notes, blit/AIR-NIR/VCN/sensor notes) receive the same redaction.
+- `tools/nullarc_bench_dashboard.py --dry-run` and `tools/bench/nullarc_bench.sh --dry-run` make **zero GPU/Metal/Vulkan/VCN submissions** and never write sysctls or live system files. `--live` is strictly opt-in with explicit acknowledgement, Wave32 interlock verification, and the full 7-sysctl + WindowServer PID guard.
