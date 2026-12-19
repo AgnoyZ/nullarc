@@ -53,6 +53,7 @@ static void clear_env(void)
 {
     unsetenv("NVMTL_COMPUTE_BACKEND");
     unsetenv("NVMTL_AIR_COMPILER");
+    unsetenv("NVMTL_AIR_COMPILER_TEX");
     unsetenv("NVMTL_AIR_GRAPHICS_COMPILER");
     unsetenv("NVMTL_AIR_NIR_DYLIB");
 }
@@ -92,6 +93,15 @@ static void test_selection_rule(void)
     CHECK_EQ_U32(nvmtl_air_nir_selected("native", "nir", "Dock"), 0);
     CHECK_EQ_U32(nvmtl_air_nir_selected("native", "nir", "WindowManager"), 0);
     CHECK_EQ_U32(nvmtl_air_nir_selected("native", "nir", NULL), 0);
+
+    /* Phase 10: NVMTL_AIR_COMPILER_TEX opt-in (default OFF; only exact "1" enables). */
+    CHECK_EQ_U32(nvmtl_air_nir_textures_selected(NULL), 0);
+    CHECK_EQ_U32(nvmtl_air_nir_textures_selected(""), 0);
+    CHECK_EQ_U32(nvmtl_air_nir_textures_selected("0"), 0);
+    CHECK_EQ_U32(nvmtl_air_nir_textures_selected("true"), 0);
+    CHECK_EQ_U32(nvmtl_air_nir_textures_selected("1 "), 0);
+    CHECK_EQ_U32(nvmtl_air_nir_textures_selected("10"), 0);
+    CHECK_EQ_U32(nvmtl_air_nir_textures_selected("1"), 1);
 }
 
 static void test_default_never_dlopens(void)
@@ -213,6 +223,27 @@ static void test_texture_and_indirect_fall_back_before_dlopen(void)
     CHECK_EQ_U64(t.unsupported_fallbacks, 3);
     CHECK_EQ_U64(t.compile_failures, 1);
     opts.wave_size = 32;
+
+    /* Phase 10: with NVMTL_AIR_COMPILER_TEX=1, NVMTL_AIR_NIR_FLAG_TEXTURE passes the pre-dlopen gate
+     * (reaches dlopen and fails closed cleanly on the missing dylib), while NVMTL_AIR_NIR_FLAG_INDIRECT
+     * STILL fails closed before dlopen. */
+    nvmtl_air_nir_loader_reset();
+    nvmtl_air_nir_telemetry_reset();
+    setenv("NVMTL_AIR_COMPILER_TEX", "1", 1);
+    CHECK_EQ_U32(nvmtl_air_nir_textures_enabled(), 1);
+    opts.flags = NVMTL_AIR_NIR_FLAG_INDIRECT | NVMTL_AIR_NIR_FLAG_TEXTURE;
+    memset(&c, 0, sizeof c);
+    CHECK_EQ_U32(nvmtl_air_nir_compile("define void @k() { ret void }", &opts, &c, err, sizeof err),
+                 NVMTL_AIR_NIR_ERR_UNSUPPORTED);
+    opts.flags = NVMTL_AIR_NIR_FLAG_TEXTURE;
+    memset(&c, 0, sizeof c);
+    CHECK_EQ_U32(nvmtl_air_nir_compile("define void @k() { ret void }", &opts, &c, err, sizeof err),
+                 NVMTL_AIR_NIR_ERR_DLOPEN);
+    nvmtl_air_nir_telemetry_get(&t);
+    CHECK_EQ_U64(t.attempts, 2);
+    CHECK_EQ_U64(t.unsupported_fallbacks, 1);
+    CHECK_EQ_U64(t.dlopen_failures, 1);
+    CHECK_EQ_U64(t.compile_failures, 0);
     clear_env();
 }
 
@@ -284,6 +315,8 @@ static void fill_bindings_common(nvmtl_air_nir_bindings *b, const nvmtl_air_nir_
     for (uint32_t i = 0; i < c->n_scalars; i++)
         b->scalar[i] = 1000u + i;
     b->arg_table_va = 0x20000000ull;
+    if (c->has_textures)
+        b->desc_table_va = 0x50000000ull;
     b->isa_gpu_va = 0x400000ull;
     b->grid[0] = 3; b->grid[1] = 2; b->grid[2] = 1;
     b->tg[0] = c->tg[0]; b->tg[1] = c->tg[1]; b->tg[2] = c->tg[2];
@@ -647,6 +680,88 @@ static void test_graphics_selection_and_fail_closed_defaults(void)
     clear_env();
 }
 
+static void test_texture_desc_table_pm4(void)
+{
+    /* Direct layout with 1 buffer (USER_DATA[0:1]) + Set-0 T#/S# desc table (USER_DATA[2:3]): user_sgpr 4. */
+    synthetic_shader s;
+    synthetic_init(&s, 4, 0);
+    s.c.arg_abi = NULLARC_AIR_NIR_LAYOUT_DIRECT;
+    s.c.n_buffers = 1;
+    s.c.n_scalars = 0;
+    s.c.has_textures = 1;
+    s.c.n_textures = 1;
+    s.c.n_samplers = 1;
+    s.c.desc_table_sgpr_offset = 2u;
+    s.c.desc_table_bytes = 64u;
+    s.c.n_tex_slots = 2u;
+    s.c.tex_slots[0] = (nvmtl_air_nir_tex_slot){ NVMTL_AIR_NIR_TEX_KIND_TEXTURE_2D, 0u, 0u, 0u };
+    s.c.tex_slots[1] = (nvmtl_air_nir_tex_slot){ NVMTL_AIR_NIR_TEX_KIND_SAMPLER, 0u, 32u, 0u };
+    s.c.n_arg_slots = 2;
+    s.c.arg_slots[0] = (nullarc_air_nir_arg_slot){ NULLARC_AIR_NIR_SLOT_BUFFER, 0, 0, 2 };
+    s.c.arg_slots[1] = (nullarc_air_nir_arg_slot){ NULLARC_AIR_NIR_SLOT_DESC_TABLE, 0, 2, 2 };
+    s.c.layout_valid = 1;
+    s.c.buffer_binding[0] = 0u;
+
+    nvmtl_air_nir_layout l;
+    char err[256] = {0};
+    CHECK_EQ_U32(nvmtl_air_nir_get_layout(&s.c, &l, err, sizeof err), NVMTL_AIR_NIR_OK);
+    CHECK_EQ_U32(l.has_textures, 1u);
+    CHECK_EQ_U32(l.n_textures, 1u);
+    CHECK_EQ_U32(l.n_samplers, 1u);
+    CHECK_EQ_U32(l.desc_table_sgpr_offset, 2u);
+    CHECK_EQ_U32(l.desc_table_bytes, 64u);
+    CHECK_EQ_U32(l.n_tex_slots, 2u);
+    CHECK_EQ_U32(l.tex_slots[0].kind, NVMTL_AIR_NIR_TEX_KIND_TEXTURE_2D);
+    CHECK_EQ_U32(l.tex_slots[1].kind, NVMTL_AIR_NIR_TEX_KIND_SAMPLER);
+    CHECK_EQ_U32(l.tex_slots[1].table_byte_off, 32u);
+
+    nvmtl_air_nir_bindings b;
+    fill_bindings_common(&b, &s.c);
+    uint32_t words[NULLARC_AIR_NIR_MAX_USER_DATA];
+    uint32_t nwords = 0;
+    CHECK_EQ_U32(nvmtl_air_nir_build_user_data(&s.c, &b, words, &nwords, err, sizeof err), NVMTL_AIR_NIR_OK);
+    CHECK_EQ_U32(nwords, 4u);
+    CHECK_EQ_U32(words[0], (uint32_t)(b.buffer_va[0] & 0xFFFFFFFFu));
+    CHECK_EQ_U32(words[1], (uint32_t)(b.buffer_va[0] >> 32));
+    CHECK_EQ_U32(words[2], (uint32_t)(b.desc_table_va & 0xFFFFFFFFu));
+    CHECK_EQ_U32(words[3], (uint32_t)(b.desc_table_va >> 32));
+
+    uint32_t ib[512];
+    size_t ib_dwords = 0;
+    CHECK_EQ_U32(nvmtl_native_air_emit_ib(&s.c, &b, ib, 512, &ib_dwords, err, sizeof err), NVMTL_PM4_OK);
+    uint32_t v = 0;
+    CHECK(find_set_sh_reg(ib, ib_dwords, NVMTL_SH_COMPUTE_USER_DATA_0 + 2u, &v));
+    CHECK_EQ_U32(v, (uint32_t)(b.desc_table_va & 0xFFFFFFFFu));
+    CHECK(find_set_sh_reg(ib, ib_dwords, NVMTL_SH_COMPUTE_USER_DATA_0 + 3u, &v));
+    CHECK_EQ_U32(v, (uint32_t)(b.desc_table_va >> 32));
+
+    /* Missing or misaligned (<32B) desc_table_va must fail closed. */
+    b.desc_table_va = 0x50000010ull;
+    CHECK_EQ_U32(nvmtl_air_nir_build_user_data(&s.c, &b, words, &nwords, err, sizeof err), NVMTL_AIR_NIR_ERR_LAYOUT);
+    b.desc_table_va = 0ull;
+    CHECK_EQ_U32(nvmtl_air_nir_build_user_data(&s.c, &b, words, &nwords, err, sizeof err), NVMTL_AIR_NIR_ERR_LAYOUT);
+
+    /* Arg-table overflow + textures: USER_DATA[0:1] = arg_table_va, USER_DATA[2:3] = desc_table_va (user_sgpr 4). */
+    synthetic_shader ov;
+    fill_overflow_synthetic(&ov);
+    ov.c.user_sgpr_count = 4u;
+    ov.c.rsrc2 = ((4u << NVMTL_RSRC2_USER_SGPR_SHIFT) & NVMTL_RSRC2_USER_SGPR_MASK);
+    ov.c.has_textures = 1u;
+    ov.c.n_textures = 1u;
+    ov.c.desc_table_sgpr_offset = 2u;
+    ov.c.desc_table_bytes = 32u;
+    ov.c.arg_slots[ov.c.n_arg_slots++] = (nullarc_air_nir_arg_slot){ NULLARC_AIR_NIR_SLOT_DESC_TABLE, 0, 2, 2 };
+    nvmtl_air_nir_bindings bo;
+    fill_bindings_common(&bo, &ov.c);
+    uint8_t table[128];
+    CHECK_EQ_U32(nvmtl_air_nir_fill_arg_table(&ov.c, &bo, table, sizeof table, err, sizeof err), NVMTL_AIR_NIR_OK);
+    CHECK_EQ_U32(nvmtl_air_nir_build_user_data(&ov.c, &bo, words, &nwords, err, sizeof err), NVMTL_AIR_NIR_OK);
+    CHECK_EQ_U32(nwords, 4u);
+    CHECK_EQ_U32(words[0], (uint32_t)(bo.arg_table_va & 0xFFFFFFFFu));
+    CHECK_EQ_U32(words[2], (uint32_t)(bo.desc_table_va & 0xFFFFFFFFu));
+    CHECK_EQ_U32(nvmtl_native_air_emit_ib(&ov.c, &bo, ib, 512, &ib_dwords, err, sizeof err), NVMTL_PM4_OK);
+}
+
 static int unit_main(void)
 {
     clear_env();
@@ -659,6 +774,7 @@ static int unit_main(void)
     test_scratch_pm4();
     test_emit_full_dispatch_overflow_scratch();
     test_layout_binding_map_and_telemetry();
+    test_texture_desc_table_pm4();
     test_graphics_selection_and_fail_closed_defaults();
     clear_env();
     if (g_failures) {
@@ -693,11 +809,12 @@ static const char *layout_name(uint32_t abi)
     return abi == NULLARC_AIR_NIR_LAYOUT_ARG_TABLE ? "arg-table" : "direct";
 }
 
-static int compile_main(const char *path, uint32_t tgx, uint32_t tgy, uint32_t tgz)
+static int compile_main(const char *path, uint32_t tgx, uint32_t tgy, uint32_t tgz, uint32_t req_flags, int dump_isa)
 {
     nvmtl_air_nir_telemetry t;
     nvmtl_air_nir_compiled c;
     nvmtl_air_nir_opts opts = make_opts(tgx, tgy, tgz);
+    opts.flags = req_flags;
     char err[256] = {0};
 
     /* Do not clear the env here: the caller sets the strict opt-in and the dylib path. */
@@ -744,9 +861,14 @@ static int compile_main(const char *path, uint32_t tgx, uint32_t tgy, uint32_t t
     int layout_ok = (pst == NVMTL_PM4_OK) && table_ok;
     if (layout_ok) {
         if (c.arg_abi == NULLARC_AIR_NIR_LAYOUT_ARG_TABLE) {
-            layout_ok = d.n_user_data == 2 &&
+            const uint32_t want_ud = c.has_textures ? 4u : 2u;
+            layout_ok = d.n_user_data == want_ud &&
                         d.user_data[0] == (uint32_t)(b.arg_table_va & 0xFFFFFFFFu) &&
                         d.user_data[1] == (uint32_t)(b.arg_table_va >> 32);
+            if (layout_ok && c.has_textures) {
+                layout_ok = d.user_data[2] == (uint32_t)(b.desc_table_va & 0xFFFFFFFFu) &&
+                            d.user_data[3] == (uint32_t)(b.desc_table_va >> 32);
+            }
         } else {
             layout_ok = d.n_user_data == c.user_sgpr_count;
         }
@@ -776,6 +898,12 @@ static int compile_main(const char *path, uint32_t tgx, uint32_t tgy, uint32_t t
                         v != (uint32_t)(va & 0xFFFFFFFFu)) ib_checks_ok = 0;
                     if (!find_set_sh_reg(ib, ib_dwords, NVMTL_SH_COMPUTE_USER_DATA_0 + s->offset + 1u, &v) ||
                         v != (uint32_t)(va >> 32)) ib_checks_ok = 0;
+                } else if (s->kind == NULLARC_AIR_NIR_SLOT_DESC_TABLE) {
+                    const uint64_t va = b.desc_table_va;
+                    if (!find_set_sh_reg(ib, ib_dwords, NVMTL_SH_COMPUTE_USER_DATA_0 + s->offset, &v) ||
+                        v != (uint32_t)(va & 0xFFFFFFFFu)) ib_checks_ok = 0;
+                    if (!find_set_sh_reg(ib, ib_dwords, NVMTL_SH_COMPUTE_USER_DATA_0 + s->offset + 1u, &v) ||
+                        v != (uint32_t)(va >> 32)) ib_checks_ok = 0;
                 } else {
                     if (!find_set_sh_reg(ib, ib_dwords, NVMTL_SH_COMPUTE_USER_DATA_0 + s->offset, &v) ||
                         v != b.scalar[s->index]) ib_checks_ok = 0;
@@ -787,6 +915,13 @@ static int compile_main(const char *path, uint32_t tgx, uint32_t tgy, uint32_t t
                 !find_set_sh_reg(ib, ib_dwords, NVMTL_SH_COMPUTE_USER_DATA_0 + 1u, &hi) ||
                 lo != (uint32_t)(b.arg_table_va & 0xFFFFFFFFu) ||
                 hi != (uint32_t)(b.arg_table_va >> 32)) ib_checks_ok = 0;
+            if (c.has_textures) {
+                uint32_t dlo = 0, dhi = 0;
+                if (!find_set_sh_reg(ib, ib_dwords, NVMTL_SH_COMPUTE_USER_DATA_0 + 2u, &dlo) ||
+                    !find_set_sh_reg(ib, ib_dwords, NVMTL_SH_COMPUTE_USER_DATA_0 + 3u, &dhi) ||
+                    dlo != (uint32_t)(b.desc_table_va & 0xFFFFFFFFu) ||
+                    dhi != (uint32_t)(b.desc_table_va >> 32)) ib_checks_ok = 0;
+            }
         }
         if (c.scratch_bytes_per_wave) {
             uint32_t lo = 0, hi = 0, tmpring = 0;
@@ -812,11 +947,13 @@ static int compile_main(const char *path, uint32_t tgx, uint32_t tgy, uint32_t t
 
     printf("STATUS rc=%d name=%s isa_bytes=%zu instructions=%u vgprs=%u sgprs=%u lds=%u "
            "rsrc1=0x%08X rsrc2=0x%08X rsrc3=0x%08X user_sgpr=%u scratch=%u layout=%s "
-           "n_buffers=%u n_scalars=%u n_slots=%u arg_buffer_bytes=%u layout_valid=%u bindings=%s "
+           "n_buffers=%u n_scalars=%u n_slots=%u arg_buffer_bytes=%u layout_valid=%u "
+           "has_textures=%u n_textures=%u n_samplers=%u desc_sgpr=0x%X desc_bytes=%u bindings=%s "
            "layout_ok=%d pm4_rc=%d ib_dwords=%zu ib_checks_ok=%d diag=%s\n",
            rc, nvmtl_air_nir_status_name(rc), c.isa_bytes, c.instructions, c.vgprs, c.sgprs, c.lds_bytes,
            c.rsrc1, c.rsrc2, c.rsrc3, c.user_sgpr_count, c.scratch_bytes_per_wave, layout_name(c.arg_abi),
-           c.n_buffers, c.n_scalars, c.n_arg_slots, c.arg_buffer_bytes, c.layout_valid, bindings,
+           c.n_buffers, c.n_scalars, c.n_arg_slots, c.arg_buffer_bytes, c.layout_valid,
+           c.has_textures, c.n_textures, c.n_samplers, c.desc_table_sgpr_offset, c.desc_table_bytes, bindings,
            layout_ok, (int)ist, ib_dwords,
            ib_checks_ok, ierr[0] ? ierr : (perr[0] ? perr : "none"));
     printf("TELEMETRY attempts=%llu hits=%llu fallbacks=%llu dlopen_ok=%llu dlopen_failures=%llu "
@@ -825,6 +962,14 @@ static int compile_main(const char *path, uint32_t tgx, uint32_t tgy, uint32_t t
            (unsigned long long)t.dlopen_ok, (unsigned long long)t.dlopen_failures,
            (unsigned long long)t.abi_mismatches, (unsigned long long)t.compile_failures,
            (unsigned long long)t.unsupported_fallbacks);
+    if (dump_isa && c.isa && c.isa_bytes > 0) {
+        const uint32_t *code = (const uint32_t *)(const void *)c.isa;
+        const size_t n = c.isa_bytes / 4u;
+        printf("COMPUTE_ISA");
+        for (size_t i = 0; i < n; i++)
+            printf(" 0x%08X", code[i]);
+        printf("\n");
+    }
 
     nvmtl_air_nir_compiled_free(&c);
     return (rc == 0 && layout_ok && ib_checks_ok && ib_dwords > 0) ? 0 : 1;
@@ -924,12 +1069,25 @@ static int compile_graphics_main(const char *path, const char *stage_str, uint32
 int main(int argc, char **argv)
 {
     if (argc >= 2 && strcmp(argv[1], "--compile") == 0) {
-        if (argc != 6) {
-            fprintf(stderr, "usage: %s --compile <fixture.ll> <tgx> <tgy> <tgz>\n", argv[0]);
+        if (argc < 6) {
+            fprintf(stderr, "usage: %s --compile <fixture.ll> <tgx> <tgy> <tgz> [--tex-flag] [--dump-isa]\n", argv[0]);
             return 2;
         }
+        uint32_t req_flags = 0u;
+        int dump_isa = 0;
+        for (int i = 6; i < argc; i++) {
+            if (strcmp(argv[i], "--tex-flag") == 0)
+                req_flags |= NVMTL_AIR_NIR_FLAG_TEXTURE;
+            else if (strcmp(argv[i], "--dump-isa") == 0)
+                dump_isa = 1;
+            else {
+                fprintf(stderr, "unknown flag: %s\n", argv[i]);
+                return 2;
+            }
+        }
         return compile_main(argv[2], (uint32_t)strtoul(argv[3], NULL, 10),
-                            (uint32_t)strtoul(argv[4], NULL, 10), (uint32_t)strtoul(argv[5], NULL, 10));
+                            (uint32_t)strtoul(argv[4], NULL, 10), (uint32_t)strtoul(argv[5], NULL, 10),
+                            req_flags, dump_isa);
     }
     if (argc >= 2 && strcmp(argv[1], "--compile-graphics") == 0) {
         if (argc < 4) {
