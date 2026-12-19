@@ -16,6 +16,7 @@ static int nvmtl_phoenix_color_gtt(uint32_t format, uint32_t type);
 #import "nvmtl_surface_key.h"
 #include "nvmtl_native_render_g1_shadow.h"
 #include "nvmtl_native_render_g1_runtime.h"
+#include "nvmtl_tess_draw.h"
 #import <objc/runtime.h>
 #import <objc/message.h>
 static int nvmtl_trace_on(void);
@@ -3720,6 +3721,33 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
         ![self nvmtlTessAddress:pib offset:pibOff align:4 what:"patch index buffer" out:&pix] ||
         ![self nvmtlTessAddress:cpib offset:cpibOff align:(_ps->_p.tess_cpidx == 1 ? 2 : 4) what:"control-point index buffer" out:&cpx] ||
         ![self nvmtlTessAddress:ind offset:indOff align:4 what:"indirect patch-draw buffer" out:&ia]) return;
+    {
+        nvmtl_tess_draw_bounds tb;
+        memset(&tb, 0, sizeof tb);
+        tb.fsz = _ps->_p.tess_fsz ? _ps->_p.tess_fsz : 12u;
+        tb.stepfn = _ps->_p.tess_stepfn;
+        tb.indexed = indexed ? 1u : 0u;
+        tb.cpidx = _ps->_p.tess_cpidx;
+        tb.n = _ps->_p.tess_n;
+        tb.has_pib = pib != nil; tb.has_cpib = cpib != nil; tb.has_ind = ind != nil;
+        tb.fac_size = ((NVMTLBuffer *)_tfb)->_b.size; tb.fac_off = _tfbOff; tb.istride = _tfbStride;
+        tb.pib_size = pib ? ((NVMTLBuffer *)pib)->_b.size : 0; tb.pib_off = pibOff;
+        tb.cpib_size = cpib ? ((NVMTLBuffer *)cpib)->_b.size : 0; tb.cpib_off = cpibOff;
+        tb.ind_size = ind ? ((NVMTLBuffer *)ind)->_b.size : 0; tb.ind_off = indOff;
+        tb.start = start; tb.count = count; tb.instances = instances; tb.base = base;
+        const int tb_err = nvmtl_tess_draw_bounds_check(&tb);
+        if (tb_err) {
+            static const char *const what[] = { "", "tessellation factor buffer", "patch index buffer",
+                                                "control-point index buffer", "indirect patch-draw buffer" };
+            const size_t have = tb_err == NVMTL_TESS_DRAW_FACTOR ? tb.fac_size :
+                                tb_err == NVMTL_TESS_DRAW_PATCH_INDEX ? tb.pib_size :
+                                tb_err == NVMTL_TESS_DRAW_CONTROL_POINT_INDEX ? tb.cpib_size : tb.ind_size;
+            nvlog("tess draw: the %s is too small for this draw (needs %llu bytes, has %zu) — NOT drawn",
+                  (unsigned)tb_err <= (unsigned)NVMTL_TESS_DRAW_INDIRECT ? what[tb_err] : "tessellation buffer",
+                  (unsigned long long)tb.need, have);
+            return;
+        }
+    }
     if (![self nvmtlBindSamplerPipeline]) return;
     nvtrace("DRAW patches %lu cp | vs %s | fs %s | blend %s", (unsigned long)n, _ps->_vname.UTF8String, _ps->_fname.UTF8String, _ps->_blend.UTF8String);
     if (nvmtl_trace_on()) { char bufs_[600]; nvmtl_vk_trace_buffers(&_cb->_c, bufs_, sizeof bufs_); nvtrace("  BUFS%s", bufs_);
@@ -3730,14 +3758,15 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
     if (nvmtl_vk_cmd_draw_patches(&_cb->_c, &_ps->_p, fac, (uint32_t)_tfbStride, _tfScaleSet ? _tfScale : 1.0f, cpx, pix, (uint32_t)start,
                                   (uint32_t)count, (uint32_t)instances, (uint32_t)base, ind ? &((NVMTLBuffer *)ind)->_b : NULL, indOff))
         nvtrace("  NOT DRAWN: a vertex buffer the tessellation pipeline pulls is not bound");
-    if (_g1Shadow) {
+    const int direct_ok = ind || nvmtl_tess_direct_draw_ok((uint32_t)count, (uint32_t)instances);
+    if (_g1Shadow && direct_ok) {
         nvmtl_g1_shadow_encoder_record_draw(_g1Shadow, NVMTL_G1_PRIM_PATCH, indexed ? 1 : 0, ind != nil ? 1 : 0,
-                                            (uint32_t)(count ? count : 1u), (uint32_t)(instances ? instances : 1u),
+                                            ind ? 1u : (uint32_t)count, ind ? 1u : (uint32_t)instances,
                                             0ull, 0ull);
     }
-    if (_g1Cap) {
+    if (_g1Cap && direct_ok) {
         nvmtl_g1_runtime_capture_record_draw(_g1Cap, NVMTL_G1_PRIM_PATCH, indexed ? 1 : 0, ind != nil ? 1 : 0,
-                                             (uint32_t)(count ? count : 1u), (uint32_t)(instances ? instances : 1u),
+                                             ind ? 1u : (uint32_t)count, ind ? 1u : (uint32_t)instances,
                                              0ull, 0ull, (uint64_t)start, (uint64_t)base);
     }
 }
