@@ -56,6 +56,111 @@ extern "C" {
 #define NVMTL_G1_DB_SHADER_Z_ORDER_MASK    0x00000030u
 #define NVMTL_G1_DB_SHADER_Z_ORDER_EARLY_LATE 0x00000010u /* EARLY_Z_THEN_LATE_Z (alpha_func=ALWAYS) */
 #define NVMTL_G1_DB_SHADER_KILL_ENABLE     0x00000040u /* KILL_ENABLE iff shader has discard */
+#define NVMTL_G1_SPI_BARYC_CNTL_SAMPLE_LOC 0x00020000u /* POS_FLOAT_LOCATION=2 (sample) GFX11 invariant */
+
+/* ---- P5-2 (Item 173) WindowServer 2D Compositor Blend / Scissor / Format Helpers -------------------------------- */
+
+/* Numeric values match <Metal/MTLRenderPipeline.h> so pure-C11 code stays framework-free. */
+#define NVMTL_G1_MTL_BLEND_OP_ADD              0u
+#define NVMTL_G1_MTL_BLEND_OP_SUBTRACT         1u
+#define NVMTL_G1_MTL_BLEND_OP_REV_SUBTRACT     2u
+#define NVMTL_G1_MTL_BLEND_OP_MIN              3u
+#define NVMTL_G1_MTL_BLEND_OP_MAX              4u
+
+#define NVMTL_G1_MTL_BLEND_ZERO                0u
+#define NVMTL_G1_MTL_BLEND_ONE                 1u
+#define NVMTL_G1_MTL_BLEND_SRC_COLOR           2u
+#define NVMTL_G1_MTL_BLEND_ONE_MINUS_SRC_COLOR 3u
+#define NVMTL_G1_MTL_BLEND_SRC_ALPHA           4u
+#define NVMTL_G1_MTL_BLEND_ONE_MINUS_SRC_ALPHA 5u
+#define NVMTL_G1_MTL_BLEND_DST_COLOR           6u
+#define NVMTL_G1_MTL_BLEND_ONE_MINUS_DST_COLOR 7u
+#define NVMTL_G1_MTL_BLEND_DST_ALPHA           8u
+#define NVMTL_G1_MTL_BLEND_ONE_MINUS_DST_ALPHA 9u
+#define NVMTL_G1_MTL_BLEND_SRC_ALPHA_SAT       10u
+#define NVMTL_G1_MTL_BLEND_CONST_COLOR         11u
+#define NVMTL_G1_MTL_BLEND_ONE_MINUS_CONST_COL 12u
+#define NVMTL_G1_MTL_BLEND_CONST_ALPHA         13u
+#define NVMTL_G1_MTL_BLEND_ONE_MINUS_CONST_ALP 14u
+#define NVMTL_G1_MTL_BLEND_SRC1_COLOR          15u
+#define NVMTL_G1_MTL_BLEND_ONE_MINUS_SRC1_COL  16u
+#define NVMTL_G1_MTL_BLEND_SRC1_ALPHA          17u
+#define NVMTL_G1_MTL_BLEND_ONE_MINUS_SRC1_ALP  18u
+
+/* Numeric values match <Metal/MTLRenderPipeline.h> MTLColorWriteMask:
+ * None=0, Alpha=1, Blue=2, Green=4, Red=8, All=15. */
+#define NVMTL_G1_MTL_WRITE_MASK_NONE           0x0u
+#define NVMTL_G1_MTL_WRITE_MASK_ALPHA          0x1u
+#define NVMTL_G1_MTL_WRITE_MASK_BLUE           0x2u
+#define NVMTL_G1_MTL_WRITE_MASK_GREEN          0x4u
+#define NVMTL_G1_MTL_WRITE_MASK_RED            0x8u
+#define NVMTL_G1_MTL_WRITE_MASK_RGB            0xEu
+#define NVMTL_G1_MTL_WRITE_MASK_ALL            0xFu
+
+typedef enum {
+    NVMTL_G1_COMP_BLEND_REPLACE = 0,        /* blendingEnabled == 0 */
+    NVMTL_G1_COMP_BLEND_PREMUL_SRCOVER = 1, /* ONE, ONE_MINUS_SRC_ALPHA, ADD */
+    NVMTL_G1_COMP_BLEND_STRAIGHT_ALPHA = 2, /* SRC_ALPHA, ONE_MINUS_SRC_ALPHA, ADD (alpha ONE|SRC_ALPHA, ONE_MINUS_SRC_ALPHA) */
+    NVMTL_G1_COMP_BLEND_ADDITIVE = 3,       /* ONE, ONE, ADD */
+    NVMTL_G1_COMP_BLEND_UNSUPPORTED = 4,    /* fail-closed */
+} nvmtl_g1_compositor_blend_mode;
+
+typedef struct {
+    int      blending_enabled;
+    uint32_t rgb_op;
+    uint32_t alpha_op;
+    uint32_t src_rgb;
+    uint32_t dst_rgb;
+    uint32_t src_alpha;
+    uint32_t dst_alpha;
+    uint32_t mtl_write_mask; /* MTLColorWriteMask (R=8,G=4,B=2,A=1) */
+    int      logic_op_enabled;
+} nvmtl_g1_mtl_blend_desc;
+
+typedef struct {
+    nvmtl_g1_compositor_blend_mode mode;
+    uint32_t cb_blend0_control; /* R_028780_CB_BLEND0_CONTROL */
+    uint32_t cb_color_control;  /* R_028808_CB_COLOR_CONTROL (MODE=CB_NORMAL, ROP3=0xCC) */
+    uint32_t sx_mrt0_blend_opt; /* R_028760_SX_MRT0_BLEND_OPT */
+    uint32_t cb_target_mask;    /* R_028238_CB_TARGET_MASK (R=1,G=2,B=4,A=8 in nibble 0) */
+} nvmtl_g1_compositor_blend_regs;
+
+typedef struct {
+    uint32_t x0, y0, x1, y1;              /* clamped coordinates within [0, rt_w] x [0, rt_h] */
+    uint32_t pa_sc_generic_scissor_tl;    /* R_028240_PA_SC_GENERIC_SCISSOR_TL */
+    uint32_t pa_sc_generic_scissor_br;    /* R_028244_PA_SC_GENERIC_SCISSOR_BR */
+    int      is_empty;                    /* 1 iff x1 <= x0 || y1 <= y0 (zero-area no-op) */
+} nvmtl_g1_compositor_scissor_regs;
+
+typedef struct {
+    uint32_t cb_color0_info;         /* R_028C70_CB_COLOR0_INFO */
+    uint32_t sx_ps_downconvert;      /* R_028754_SX_PS_DOWNCONVERT */
+    uint32_t sx_blend_opt_epsilon;   /* R_028758_SX_BLEND_OPT_EPSILON */
+    int      is_srgb;                /* 1 for BGRA8_SRGB / RGBA8_SRGB, 0 for UNORM */
+    int      is_bgra;                /* 1 for BGRA8_*, 0 for RGBA8_* */
+} nvmtl_g1_compositor_cb0_format_regs;
+
+/* Convert Metal MTLColorWriteMask (R=8,G=4,B=2,A=1) to GFX11 CB_TARGET_MASK nibble (R=1,G=2,B=4,A=8).
+ * Fails closed (-1) if any bits outside 0xF are set. */
+int nvmtl_g1_runtime_mtl_write_mask_to_cb_target_mask(uint32_t mtl_write_mask, uint32_t *cb_target_mask_out);
+
+/* Classify and encode exact GFX11 CB_BLEND0_CONTROL, CB_COLOR_CONTROL, SX_MRT0_BLEND_OPT, and
+ * CB_TARGET_MASK for the WindowServer 2D hot subset. Fails closed (-1) on unsupported factors/ops
+ * (dual-source, MIN/MAX, subtract, constant blend color, logic ops, invalid writeMask). */
+int nvmtl_g1_runtime_encode_blend_state(const nvmtl_g1_mtl_blend_desc *desc,
+                                        nvmtl_g1_compositor_blend_regs *out);
+
+/* Clamp a Metal scissor rect safely to [0, rt_w] x [0, rt_h] without 32-bit overflow and encode
+ * exact GFX11 PA_SC_GENERIC_SCISSOR_TL/BR. Marks out->is_empty=1 when the clamped rect has zero area. */
+int nvmtl_g1_runtime_encode_scissor_regs(const nvmtl_g1_scissor *sc, uint32_t rt_w, uint32_t rt_h,
+                                         nvmtl_g1_compositor_scissor_regs *out);
+
+/* Validate and encode GFX11 CB_COLOR0_INFO + SX_PS_DOWNCONVERT + SX_BLEND_OPT_EPSILON for the
+ * supported 8-bit 2D compositor formats (BGRA8Unorm, RGBA8Unorm, BGRA8Unorm_sRGB, RGBA8Unorm_sRGB).
+ * Fails closed (-1) on any unsupported format. */
+int nvmtl_g1_runtime_encode_cb0_format(nvmtl_g1_pixel_format fmt,
+                                       uint32_t spi_shader_col_format,
+                                       nvmtl_g1_compositor_cb0_format_regs *out);
 
 /* ---- Runtime Gate ---------------------------------------------------------------------------------------------- */
 
@@ -230,6 +335,14 @@ void nvmtl_g1_runtime_capture_set_pipeline(nvmtl_g1_runtime_capture *cap,
                                            const nvmtl_g1_pipeline_desc *pipe,
                                            const char *vs_air,
                                            const char *ps_air);
+/* Extended P5-2 pipeline setter that also carries the exact Metal color-attachment blend
+ * descriptor and per-channel writeMask (supporting Additive, Straight Alpha, Premultiplied
+ * SrcOver, Replace, and partial writeMask while failing closed on unsupported blend ops/factors). */
+void nvmtl_g1_runtime_capture_set_pipeline_blend(nvmtl_g1_runtime_capture *cap,
+                                                 const nvmtl_g1_pipeline_desc *pipe,
+                                                 const nvmtl_g1_mtl_blend_desc *blend_desc,
+                                                 const char *vs_air,
+                                                 const char *ps_air);
 void nvmtl_g1_runtime_capture_set_depth_stencil(nvmtl_g1_runtime_capture *cap,
                                                 int depth_test, int depth_write, int stencil_active);
 void nvmtl_g1_runtime_capture_set_viewport(nvmtl_g1_runtime_capture *cap,
