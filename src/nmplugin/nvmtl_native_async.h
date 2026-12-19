@@ -136,6 +136,27 @@ typedef struct {
  * in the VMID B arena with the same slot layout and passes its 64-bit GPUVA in USER_DATA[0:1] (user_sgpr 2).
  * When scratch_bytes_per_wave > 0 the runtime allocates a scratch BO of at least scratch_size bytes and the
  * encoder emits COMPUTE_DISPATCH_SCRATCH_BASE_LO/HI + COMPUTE_TMPRING_SIZE (GFX11). */
+/* Stage 3 Phase 5C / Phase 10: one opt-in Set-0 T#/S# descriptor-table slot carried by an AIR layout.
+ * AIR metadata lays textures/samplers out at 32-byte strides (`table_byte_off = metadata_slot * 32`).
+ * For TEXTURE_2D, `buffer_index` names the 256B-aligned linear pixel backing in desc->buffers and
+ * `tex_*` carry format/dimensions/pitch; for SAMPLER, `sampler` carries the inline GFX11 S# parameters. */
+typedef struct {
+    uint32_t                 kind;            /* NVMTL_NATIVE_ASYNC_AIR_TEX_KIND_TEXTURE_2D or _SAMPLER */
+    uint32_t                 metal_index;     /* Metal [[texture(N)]] / [[sampler(N)]] binding index */
+    uint32_t                 table_byte_off;  /* 32-byte-aligned offset in the Set-0 descriptor table BO */
+    uint32_t                 access_write;    /* texture: 1 storage write, 0 read/sample; sampler: 0 */
+    uint32_t                 buffer_index;    /* texture: index into submit desc->buffers */
+    nvmtl_gfx11_tex_format   tex_format;      /* TEXTURE_2D pixel format */
+    uint32_t                 tex_width;
+    uint32_t                 tex_height;
+    uint32_t                 tex_row_pitch;   /* 256-byte aligned linear row pitch in bytes */
+    nvmtl_gfx11_sampler_desc sampler;         /* SAMPLER parameters */
+} nvmtl_native_async_air_tex_slot;
+
+#define NVMTL_NATIVE_ASYNC_AIR_MAX_TEX_SLOTS 32u
+#define NVMTL_NATIVE_ASYNC_AIR_TEX_KIND_TEXTURE_2D 0u
+#define NVMTL_NATIVE_ASYNC_AIR_TEX_KIND_SAMPLER    1u
+
 typedef struct {
     uint32_t arg_abi;                 /* NULLARC_AIR_NIR_LAYOUT_DIRECT or _ARG_TABLE */
     uint32_t user_sgpr_count;
@@ -148,6 +169,18 @@ typedef struct {
     uint32_t scalar[NULLARC_AIR_NIR_MAX_SCALARS];         /* inline 32-bit scalar words */
     uint32_t scratch_bytes_per_wave;  /* 0 = no scratch */
     uint64_t scratch_size;            /* required scratch BO size when scratch_bytes_per_wave != 0 */
+
+    /* Opt-in AIR 2D texture/sampler Set-0 descriptor table (Phase 10, gated by NVMTL_AIR_COMPILER_TEX=1).
+     * Zero / desc_table_sgpr_offset == 0 for pure-buffer AIR shaders. When has_textures != 0 the runtime
+     * writes the AIR T#/S# table into this dispatch's slot BO at desc_table_bytes and supplies the 64-bit
+     * table GPUVA through the DESC_TABLE slot (direct USER_DATA) or USER_DATA[2:3] (arg-table mode). */
+    uint32_t has_textures;
+    uint32_t n_textures;
+    uint32_t n_samplers;
+    uint32_t desc_table_sgpr_offset;  /* USER_DATA word offset of the 2-word descriptor-table pointer */
+    uint32_t desc_table_bytes;        /* descriptor table bytes to materialize (<= TABLE_STRIDE) */
+    uint32_t n_tex_slots;             /* entries in tex_slots[] (metadata order) */
+    nvmtl_native_async_air_tex_slot tex_slots[NVMTL_NATIVE_ASYNC_AIR_MAX_TEX_SLOTS];
 } nvmtl_native_async_air_layout;
 
 /* P2: one entry in a mixed Set-0 descriptor table (storage buffer V#, 2D LINEAR texture T#, or sampler S#).
