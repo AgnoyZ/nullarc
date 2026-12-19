@@ -62,7 +62,8 @@ TESTS = $(TEST_BIN_DIR)/test_rdna3_discovery_uma \
         $(TEST_BIN_DIR)/test_build34_bo_handle_dup \
         $(TEST_BIN_DIR)/test_security_hardening \
         $(TEST_BIN_DIR)/test_smcphx \
-        $(TEST_BIN_DIR)/test_native_device_cmdsched
+        $(TEST_BIN_DIR)/test_native_device_cmdsched \
+        $(TEST_BIN_DIR)/test_native_core_runtime
 
 .PHONY: all test clean kext fixtures
 
@@ -2847,3 +2848,27 @@ $(TEST_BIN_DIR)/test_native_device_cmdsched: tests/test_native_device_cmdsched.c
 test-native-device-cmdsched: $(TEST_BIN_DIR)/test_native_device_cmdsched
 	$(TEST_BIN_DIR)/test_native_device_cmdsched
 # ---- End Item 186 (P8-1) ----
+
+# ---- Item 189 (P8-4): Standalone Native Metal Core Runtime Orchestrator (offline only) ----
+$(TEST_BIN_DIR)/test_native_core_runtime: tests/test_native_core_runtime.c \
+        src/nmplugin/nvmtl_native_core_runtime.h src/nmplugin/nvmtl_native_core_runtime.c \
+        src/nmplugin/nvmtl_native_device.h src/nmplugin/nvmtl_native_device.c \
+        src/nmplugin/nvmtl_native_cmdsched.h src/nmplugin/nvmtl_native_cmdsched.c \
+        src/nmplugin/nvmtl_native_isa_cache.h src/nmplugin/nvmtl_native_isa_cache.c \
+        src/nmplugin/nvmtl_native_scratch.h src/nmplugin/nvmtl_native_scratch.c \
+        src/nmplugin/nvmtl_native_heap.h src/nmplugin/nvmtl_native_heap.c \
+        src/nmplugin/nvmtl_native_sync.h src/nmplugin/nvmtl_native_sync.c Makefile | $(TEST_BIN_DIR)
+	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
+	    -fno-sanitize-recover=all -Isrc/nmplugin $< \
+	    src/nmplugin/nvmtl_native_core_runtime.c \
+	    src/nmplugin/nvmtl_native_device.c \
+	    src/nmplugin/nvmtl_native_cmdsched.c \
+	    src/nmplugin/nvmtl_native_isa_cache.c \
+	    src/nmplugin/nvmtl_native_scratch.c \
+	    src/nmplugin/nvmtl_native_heap.c \
+	    src/nmplugin/nvmtl_native_sync.c -o $@
+
+.PHONY: test-native-core-runtime
+test-native-core-runtime: $(TEST_BIN_DIR)/test_native_core_runtime
+	$(TEST_BIN_DIR)/test_native_core_runtime
+# ---- End Item 189 (P8-4) ----
