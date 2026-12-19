@@ -32,6 +32,8 @@ static int g_fail = 0;
 
 #define TEST_ATTR_RING_VA    0xFFFF800000100000ull
 #define TEST_ATTR_RING_BYTES NVMTL_G1_ATTR_RING_DEFAULT_BYTES /* 768 KiB */
+#define TEST_SCRATCH_VA      0x000100400000ull
+#define TEST_SCRATCH_BYTES   (1024u * 1024u) /* 1 MiB >= 384 waves * 2304 B */
 #define TEST_VS_ISA_VA       0x000100010000ull
 #define TEST_SOLID_PS_VA     0x000100011000ull
 #define TEST_TEX_PS_VA       0x000100012000ull
@@ -311,16 +313,19 @@ static void test_multilayer_compositor_pass(void)
     memset(aux, 0, sizeof aux);
     aux[0].dst_rect[2] = 2560.0f; aux[0].dst_rect[3] = 1600.0f;
     aux[0].color_rgba[0] = 0.1f; aux[0].color_rgba[1] = 0.2f; aux[0].color_rgba[2] = 0.3f; aux[0].color_rgba[3] = 1.0f;
-    aux[0].uniform_buf_va = TEST_UBO_VA;
+    aux[0].vs_ubo_va = TEST_UBO_VA + 0u;
+    aux[0].ps_ubo_va = TEST_UBO_VA + 64u;
 
     aux[1].dst_rect[0] = 100.0f; aux[1].dst_rect[1] = 80.0f; aux[1].dst_rect[2] = 1300.0f; aux[1].dst_rect[3] = 980.0f;
     aux[1].uv_rect[2] = 1.0f; aux[1].uv_rect[3] = 1.0f;
-    aux[1].uniform_buf_va = TEST_UBO_VA + 256u;
+    aux[1].vs_ubo_va = TEST_UBO_VA + 256u;
+    aux[1].ps_ubo_va = TEST_UBO_VA + 256u + 64u;
     aux[1].set0_table_va = TEST_SET0_VA;
 
     aux[2].dst_rect[0] = 200.0f; aux[2].dst_rect[1] = 150.0f; aux[2].dst_rect[2] = 1000.0f; aux[2].dst_rect[3] = 750.0f;
     aux[2].corner_radius_px = 12.0f;
-    aux[2].uniform_buf_va = TEST_UBO_VA + 512u;
+    aux[2].vs_ubo_va = TEST_UBO_VA + 512u;
+    aux[2].ps_ubo_va = TEST_UBO_VA + 512u + 64u;
 
     nvmtl_g1_render_pass_desc pass = make_pass(NVMTL_G1_FMT_BGRA8_UNORM, NVMTL_G1_LOAD_CLEAR,
                                                0x000101000000ull, draws, 3u);
@@ -338,6 +343,8 @@ static void test_multilayer_compositor_pass(void)
     inp.shaders = &sh;
     inp.attr_ring_va = TEST_ATTR_RING_VA;
     inp.attr_ring_bytes = TEST_ATTR_RING_BYTES;
+    inp.scratch_va = TEST_SCRATCH_VA;
+    inp.scratch_bytes = TEST_SCRATCH_BYTES;
     inp.fence_va = TEST_FENCE_VA;
     inp.fence_seq = 0x0000000000000042ull;
     inp.set0_cpu_buf = set0_buf;
@@ -370,7 +377,28 @@ static void test_multilayer_compositor_pass(void)
     CHECK(vinfo.saw_fence_write == 1 && vinfo.last_fence_va == TEST_FENCE_VA,
           "validator confirmed 64-bit fence VA");
     CHECK(vinfo.saw_vs_wave32 == 1 && vinfo.saw_ps_wave32 == 1, "validator confirmed Wave32 interlock");
+    CHECK(vinfo.saw_vrs_override_1x1 == 1 && vinfo.saw_ge_vrs_rate_1x1 == 1 &&
+          vinfo.saw_prim_filter_1x == 1 && vinfo.saw_sample_locs_1x == 1,
+          "validator confirmed PR #113 GFX11 cold-state VRS 1x1 + sample-loc reset");
+    CHECK(vinfo.saw_tmpring_size == 1 && vinfo.saw_scratch_base == 1 &&
+          vinfo.saw_any_scratch_en == 1 && vinfo.scratch_base_va == TEST_SCRATCH_VA &&
+          vinfo.tmpring_size_val == res.tmpring_size_val &&
+          NVMTL_G1_G_0286E8_WAVES(vinfo.tmpring_size_val) == NVMTL_G1_SCRATCH_DEFAULT_WAVES_PHOENIX &&
+          NVMTL_G1_G_0286E8_WAVESIZE(vinfo.tmpring_size_val) == (2304u >> 8),
+          "validator confirmed SPI_TMPRING_SIZE + SPI_GFX_SCRATCH_BASE_LO/HI for Phase 9 SCRATCH_EN=1");
     CHECK(vinfo.scissor_writes >= 8u && vinfo.blend_writes >= 4u, "per-draw scissor and blend writes present");
+
+    /* Verify split VS/PS UBO BDAs reached USER_DATA_GS[0..1] vs USER_DATA_PS[0..1] without collision! */
+    uint32_t gs_u0 = 0u, gs_u1 = 0u, ps_u0 = 0u, ps_u1 = 0u;
+    CHECK(ib_find_reg_write(ib_buf, ib.ndw, NVMTL_R_00B230_SPI_SHADER_USER_DATA_GS_0, &gs_u0, NULL) &&
+          ib_find_reg_write(ib_buf, ib.ndw, NVMTL_R_00B230_SPI_SHADER_USER_DATA_GS_0 + 4u, &gs_u1, NULL) &&
+          ib_find_reg_write(ib_buf, ib.ndw, NVMTL_R_00B030_SPI_SHADER_USER_DATA_PS_0, &ps_u0, NULL) &&
+          ib_find_reg_write(ib_buf, ib.ndw, NVMTL_R_00B030_SPI_SHADER_USER_DATA_PS_0 + 4u, &ps_u1, NULL),
+          "VS and PS user-data UBO BDA registers emitted");
+    const uint64_t last_gs_ubo = (uint64_t)gs_u0 | ((uint64_t)gs_u1 << 32);
+    const uint64_t last_ps_ubo = (uint64_t)ps_u0 | ((uint64_t)ps_u1 << 32);
+    CHECK(last_gs_ubo == aux[2].vs_ubo_va && last_ps_ubo == aux[2].ps_ubo_va && last_gs_ubo != last_ps_ubo,
+          "split VS/PS UBO BDAs emitted cleanly to USER_DATA_GS[0..1] and USER_DATA_PS[0..1] with zero collision");
 
     /* Verify rounded-rect PS KILL_ENABLE (DB_SHADER_CONTROL = 0x50) was emitted. */
     uint32_t db_val = 0u;
@@ -447,6 +475,8 @@ static void test_format_blend_scissor_matrix(void)
             inp.shaders = &sh;
             inp.attr_ring_va = TEST_ATTR_RING_VA;
             inp.attr_ring_bytes = TEST_ATTR_RING_BYTES;
+            inp.scratch_va = TEST_SCRATCH_VA;
+            inp.scratch_bytes = TEST_SCRATCH_BYTES;
 
             nvmtl_g1_exec_result res;
             CHECK(nvmtl_g1_exec_encode_pass(&ib, &inp, &res) == NVMTL_G1_EXEC_OK,
@@ -506,6 +536,8 @@ static void test_inter_draw_hazard_barriers(void)
     inp.shaders = &sh;
     inp.attr_ring_va = TEST_ATTR_RING_VA;
     inp.attr_ring_bytes = TEST_ATTR_RING_BYTES;
+    inp.scratch_va = TEST_SCRATCH_VA;
+    inp.scratch_bytes = TEST_SCRATCH_BYTES;
 
     nvmtl_g1_exec_result res;
     CHECK(nvmtl_g1_exec_encode_pass(&ib, &inp, &res) == NVMTL_G1_EXEC_OK,
@@ -545,6 +577,8 @@ static void test_attr_ring_validation_and_rejection(void)
     inp.shaders = &sh;
     inp.attr_ring_va = 0ull;
     inp.attr_ring_bytes = TEST_ATTR_RING_BYTES;
+    inp.scratch_va = TEST_SCRATCH_VA;
+    inp.scratch_bytes = TEST_SCRATCH_BYTES;
 
     nvmtl_g1_exec_result res;
     CHECK(nvmtl_g1_exec_encode_pass(&ib, &inp, &res) == NVMTL_G1_EXEC_ERR_ATTR_RING && ib.ndw == 0u,
@@ -685,6 +719,69 @@ static void test_attr_ring_validation_and_rejection(void)
     CHECK(patched_w32 == 1, "located SPI_PS_IN_CONTROL packet");
     CHECK(nvmtl_g1_exec_validate_ib(corrupted, ib.ndw, 1, 0, &vinfo) == NVMTL_G1_EXEC_ERR_VALIDATE,
           "validator rejects Wave64 PS (missing PS_W32_EN)");
+
+    /* Case 8: PR #113 VRS cold-state regression guard — setting PA_SC_VRS_OVERRIDE_CNTL to RADV's 0x51 rejected! */
+    memcpy(corrupted, ib_buf, ib.ndw * sizeof(uint32_t));
+    int patched_vrs = 0;
+    pos = 0u;
+    while (pos < ib.ndw) {
+        const uint32_t hdr = corrupted[pos];
+        const uint32_t op = (hdr >> 8) & 0xFFu;
+        const uint32_t cf = (hdr >> 16) & 0x3FFFu;
+        const uint32_t payload = (op == NVMTL_GFX11_PKT3_NOP && cf == 0x3FFFu) ? 0u : (cf + 1u);
+        if (op == NVMTL_GFX11_PKT3_SET_CONTEXT_REG && payload == 2u &&
+            (corrupted[pos + 1u] & 0xFFFFu) == NVMTL_GFX11_CTX_IDX(NVMTL_R_0283D0_PA_SC_VRS_OVERRIDE_CNTL)) {
+            corrupted[pos + 2u] = 0x51u; /* RADV allow_flat_shading 2x2 override */
+            patched_vrs = 1;
+            break;
+        }
+        pos += 1u + (size_t)payload;
+    }
+    CHECK(patched_vrs == 1, "located PA_SC_VRS_OVERRIDE_CNTL packet");
+    CHECK(nvmtl_g1_exec_validate_ib(corrupted, ib.ndw, 1, 0, &vinfo) == NVMTL_G1_EXEC_ERR_VALIDATE,
+          "validator rejects non-zero PA_SC_VRS_OVERRIDE_CNTL (0x51)");
+
+    /* Case 9: non-zero GE_VRS_RATE rejected by validator! */
+    memcpy(corrupted, ib_buf, ib.ndw * sizeof(uint32_t));
+    int patched_ge_vrs = 0;
+    pos = 0u;
+    while (pos < ib.ndw) {
+        const uint32_t hdr = corrupted[pos];
+        const uint32_t op = (hdr >> 8) & 0xFFu;
+        const uint32_t cf = (hdr >> 16) & 0x3FFFu;
+        const uint32_t payload = (op == NVMTL_GFX11_PKT3_NOP && cf == 0x3FFFu) ? 0u : (cf + 1u);
+        if (op == NVMTL_GFX11_PKT3_SET_UCONFIG_REG && payload == 2u &&
+            (corrupted[pos + 1u] & 0xFFFFu) == NVMTL_GFX11_UCFG_IDX(NVMTL_R_03098C_GE_VRS_RATE)) {
+            corrupted[pos + 2u] = 0x11u;
+            patched_ge_vrs = 1;
+            break;
+        }
+        pos += 1u + (size_t)payload;
+    }
+    CHECK(patched_ge_vrs == 1, "located GE_VRS_RATE packet");
+    CHECK(nvmtl_g1_exec_validate_ib(corrupted, ib.ndw, 1, 0, &vinfo) == NVMTL_G1_EXEC_ERR_VALIDATE,
+          "validator rejects non-zero GE_VRS_RATE");
+
+    /* Case 10: zeroing SPI_TMPRING_SIZE when RSRC2.SCRATCH_EN=1 rejected by validator! */
+    memcpy(corrupted, ib_buf, ib.ndw * sizeof(uint32_t));
+    int patched_tmp = 0;
+    pos = 0u;
+    while (pos < ib.ndw) {
+        const uint32_t hdr = corrupted[pos];
+        const uint32_t op = (hdr >> 8) & 0xFFu;
+        const uint32_t cf = (hdr >> 16) & 0x3FFFu;
+        const uint32_t payload = (op == NVMTL_GFX11_PKT3_NOP && cf == 0x3FFFu) ? 0u : (cf + 1u);
+        if (op == NVMTL_GFX11_PKT3_SET_CONTEXT_REG && payload == 4u &&
+            (corrupted[pos + 1u] & 0xFFFFu) == NVMTL_GFX11_CTX_IDX(NVMTL_G1_R_0286E8_SPI_TMPRING_SIZE)) {
+            corrupted[pos + 2u] = 0u;
+            patched_tmp = 1;
+            break;
+        }
+        pos += 1u + (size_t)payload;
+    }
+    CHECK(patched_tmp == 1, "located SPI_TMPRING_SIZE..SCRATCH_BASE_HI packet");
+    CHECK(nvmtl_g1_exec_validate_ib(corrupted, ib.ndw, 1, 0, &vinfo) == NVMTL_G1_EXEC_ERR_VALIDATE,
+          "validator rejects zero SPI_TMPRING_SIZE when draw has RSRC2.SCRATCH_EN=1");
 }
 
 /* ---- Test 5b: Clear-Only Pass (0 Draws + LOAD_CLEAR) & Stage 3 AIR_NIR_GFX Custom Shader ------------------------ */
@@ -709,6 +806,8 @@ static void test_clear_only_and_air_nir_custom(void)
     inp.shaders = &sh;
     inp.attr_ring_va = TEST_ATTR_RING_VA;
     inp.attr_ring_bytes = TEST_ATTR_RING_BYTES;
+    inp.scratch_va = TEST_SCRATCH_VA;
+    inp.scratch_bytes = TEST_SCRATCH_BYTES;
 
     nvmtl_g1_exec_result res;
     CHECK(nvmtl_g1_exec_encode_pass(&ib, &inp, &res) == NVMTL_G1_EXEC_OK, "clear-only G1a pass encodes OK");
@@ -745,6 +844,41 @@ static void test_clear_only_and_air_nir_custom(void)
     CHECK(ib_find_reg_write(ib_buf, ib.ndw, NVMTL_R_028754_SX_PS_DOWNCONVERT, &sx_down, NULL) && sx_down == 0u,
           "RGBA16Float disables SX downconvert (NO_CONVERSION=0)");
 
+    /* Test 5c: Scratch ring fail-closed enforcement (missing/undersized scratch BO for SCRATCH_EN=1,
+     * and clean SPI_TMPRING_SIZE=0 reset when all shaders have SCRATCH_EN=0). */
+    nvmtl_g1_exec_pass_input inp_no_scratch = inp;
+    inp_no_scratch.scratch_va = 0ull;
+    inp_no_scratch.scratch_bytes = 0u;
+    nvmtl_gfx11_ib_init(&ib, ib_buf, 1024u);
+    CHECK(nvmtl_g1_exec_encode_pass(&ib, &inp_no_scratch, &res) == NVMTL_G1_EXEC_ERR_SCRATCH && ib.ndw == 0u,
+          "missing scratch BO for SCRATCH_EN=1 shader fails closed with NVMTL_G1_EXEC_ERR_SCRATCH");
+
+    /* Undersized scratch BO (< 2304B per wave) fails closed. */
+    inp_no_scratch.scratch_va = TEST_SCRATCH_VA;
+    inp_no_scratch.scratch_bytes = 1024u;
+    nvmtl_gfx11_ib_init(&ib, ib_buf, 1024u);
+    CHECK(nvmtl_g1_exec_encode_pass(&ib, &inp_no_scratch, &res) == NVMTL_G1_EXEC_ERR_SCRATCH && ib.ndw == 0u,
+          "undersized scratch BO fails closed with NVMTL_G1_EXEC_ERR_SCRATCH");
+
+    /* Zero-scratch shaders (SCRATCH_EN=0) encode cleanly with scratch_va=0 and emit SPI_TMPRING_SIZE=0. */
+    nvmtl_g1_exec_shader_set sh_nosc = sh;
+    sh_nosc.quad_vs.rsrc2 &= ~NVMTL_G1_RSRC2_SCRATCH_EN;
+    sh_nosc.quad_vs.scratch_bytes_per_wave = 0u;
+    sh_nosc.custom_vs.rsrc2 &= ~NVMTL_G1_RSRC2_SCRATCH_EN;
+    sh_nosc.custom_vs.scratch_bytes_per_wave = 0u;
+    sh_nosc.custom_ps.rsrc2 &= ~NVMTL_G1_RSRC2_SCRATCH_EN;
+    sh_nosc.custom_ps.scratch_bytes_per_wave = 0u;
+    inp_no_scratch.shaders = &sh_nosc;
+    inp_no_scratch.scratch_va = 0ull;
+    inp_no_scratch.scratch_bytes = 0u;
+    nvmtl_gfx11_ib_init(&ib, ib_buf, 1024u);
+    CHECK(nvmtl_g1_exec_encode_pass(&ib, &inp_no_scratch, &res) == NVMTL_G1_EXEC_OK &&
+          res.tmpring_size_val == 0u && res.emitted_scratch_ring == 0,
+          "SCRATCH_EN=0 pass encodes cleanly with explicit SPI_TMPRING_SIZE=0");
+    uint32_t zero_tmp = 0xFFFFFFFFu;
+    CHECK(ib_find_reg_write(ib_buf, ib.ndw, NVMTL_G1_R_0286E8_SPI_TMPRING_SIZE, &zero_tmp, NULL) && zero_tmp == 0u,
+          "SCRATCH_EN=0 pass explicitly writes R_0286E8_SPI_TMPRING_SIZE = 0 to clear stale RADV state");
+
     /* Status name sanity & bad fence VA refusal. */
     CHECK(strcmp(nvmtl_g1_exec_status_name(NVMTL_G1_EXEC_OK), "ok") == 0, "status name ok");
     inp.fence_va = TEST_FENCE_VA + 4u; /* misaligned for 64-bit RELEASE_MEM fence */
@@ -775,6 +909,8 @@ static void test_fail_closed_preflight_refusals(void)
     inp.shaders = &sh;
     inp.attr_ring_va = TEST_ATTR_RING_VA;
     inp.attr_ring_bytes = TEST_ATTR_RING_BYTES;
+    inp.scratch_va = TEST_SCRATCH_VA;
+    inp.scratch_bytes = TEST_SCRATCH_BYTES;
 
     nvmtl_g1_exec_result res;
 

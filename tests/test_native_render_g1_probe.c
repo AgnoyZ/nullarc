@@ -92,6 +92,8 @@ static nvmtl_g1_scene_vas make_test_vas(nvmtl_g1_scene_id id)
     vas.attr_ring_bytes = NVMTL_G1_ATTR_RING_DEFAULT_BYTES;
     /* Scene 0 uses exact va_high_first (0xFFFF800000000000) -> SPI_ATTRIBUTE_RING_BASE = 0x80000000 */
     vas.attr_ring_va    = 0xFFFF800000000000ull + (uint64_t)id * (uint64_t)vas.attr_ring_bytes;
+    vas.scratch_va      = 0x0000000100400000ull;
+    vas.scratch_bytes   = 1024u * 1024u;
     vas.quad_vs_va      = 0x0000000100010000ull;
     vas.solid_ps_va     = 0x0000000100010400ull;
     vas.tex_ps_va       = 0x0000000100010800ull;
@@ -166,6 +168,24 @@ static void test_scene_builder_and_pm4_validation(void)
         CHECK(vinfo.saw_fence_write && vinfo.last_fence_va == vas.fence_va,
               "Scene 0 emits post-pass 64-bit RELEASE_MEM fence write");
         CHECK(vinfo.saw_vs_wave32 && vinfo.saw_ps_wave32, "Scene 0 satisfies Wave32 interlock");
+        CHECK(vinfo.saw_vrs_override_1x1 && vinfo.saw_ge_vrs_rate_1x1 &&
+              vinfo.saw_prim_filter_1x && vinfo.saw_sample_locs_1x,
+              "Scene 0 emits PR #113 GFX11 VRS 1x1 + sample-loc cold-state reset");
+        CHECK(vinfo.saw_tmpring_size && vinfo.saw_scratch_base &&
+              vinfo.scratch_base_va == vas.scratch_va && vinfo.tmpring_size_val != 0u,
+              "Scene 0 programs SPI_TMPRING_SIZE + SPI_GFX_SCRATCH_BASE_LO/HI for Phase 9 shaders");
+
+        /* Confirm split VS/PS UBO BDAs: Draw 1 VS UBO = ubo_va+128, PS UBO = ubo_va+192 (zero collision!). */
+        uint32_t gs_u0 = 0u, gs_u1 = 0u, ps_u0 = 0u, ps_u1 = 0u;
+        CHECK(ib_find_reg_write(ib.buf, ib.ndw, NVMTL_R_00B230_SPI_SHADER_USER_DATA_GS_0, &gs_u0, NULL) &&
+              ib_find_reg_write(ib.buf, ib.ndw, NVMTL_R_00B230_SPI_SHADER_USER_DATA_GS_0 + 4u, &gs_u1, NULL) &&
+              ib_find_reg_write(ib.buf, ib.ndw, NVMTL_R_00B030_SPI_SHADER_USER_DATA_PS_0, &ps_u0, NULL) &&
+              ib_find_reg_write(ib.buf, ib.ndw, NVMTL_R_00B030_SPI_SHADER_USER_DATA_PS_0 + 4u, &ps_u1, NULL),
+              "Scene 0 emits split VS and PS UBO BDAs");
+        const uint64_t got_vs_ubo = (uint64_t)gs_u0 | ((uint64_t)gs_u1 << 32);
+        const uint64_t got_ps_ubo = (uint64_t)ps_u0 | ((uint64_t)ps_u1 << 32);
+        CHECK(got_vs_ubo == vas.ubo_va + 128u && got_ps_ubo == vas.ubo_va + 192u,
+              "Scene 0 Draw 1 VS UBO (+128) and PS UBO (+192) are strictly split with zero collision");
     }
 
     /* Scene 1: ws-three-layer-stack (4 draws, 2 textures, 128B Set-0, inter-draw PS_PARTIAL_FLUSH) */
@@ -223,6 +243,17 @@ static void test_scene_builder_and_pm4_validation(void)
         st = nvmtl_g1_exec_validate_ib(ib.buf, ib.ndw, 1, 1, &vinfo);
         CHECK(st == NVMTL_G1_EXEC_OK, "Scene 2 IB passes nvmtl_g1_exec_validate_ib");
         CHECK(vinfo.last_ps_isa_va == vas.rrect_ps_va, "Scene 2 binds Phase 9 rounded-rect PS ISA VA");
+        CHECK(vinfo.saw_vrs_override_1x1 && vinfo.saw_ge_vrs_rate_1x1,
+              "Scene 2 enforces VRS 1x1 cold-state reset");
+        uint32_t rr_gs0 = 0u, rr_gs1 = 0u, rr_ps0 = 0u, rr_ps1 = 0u;
+        CHECK(ib_find_reg_write(ib.buf, ib.ndw, NVMTL_R_00B230_SPI_SHADER_USER_DATA_GS_0, &rr_gs0, NULL) &&
+              ib_find_reg_write(ib.buf, ib.ndw, NVMTL_R_00B230_SPI_SHADER_USER_DATA_GS_0 + 4u, &rr_gs1, NULL) &&
+              ib_find_reg_write(ib.buf, ib.ndw, NVMTL_R_00B030_SPI_SHADER_USER_DATA_PS_0, &rr_ps0, NULL) &&
+              ib_find_reg_write(ib.buf, ib.ndw, NVMTL_R_00B030_SPI_SHADER_USER_DATA_PS_0 + 4u, &rr_ps1, NULL),
+              "Scene 2 emits split VS and PS rounded-rect UBO BDAs");
+        CHECK((((uint64_t)rr_gs0 | ((uint64_t)rr_gs1 << 32)) == vas.ubo_va + 128u) &&
+              (((uint64_t)rr_ps0 | ((uint64_t)rr_ps1 << 32)) == vas.ubo_va + 192u),
+              "Scene 2 rounded-rect VS UBO (+128) and PS SDF params UBO (+192) are split with zero collision");
     }
 
     /* Scene 3: ws-fallback-rejection (MSAA + depth-stencil + tiled -> fail-closed 0 PM4 dwords) */
