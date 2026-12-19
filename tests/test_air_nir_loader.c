@@ -53,6 +53,7 @@ static void clear_env(void)
 {
     unsetenv("NVMTL_COMPUTE_BACKEND");
     unsetenv("NVMTL_AIR_COMPILER");
+    unsetenv("NVMTL_AIR_GRAPHICS_COMPILER");
     unsetenv("NVMTL_AIR_NIR_DYLIB");
 }
 
@@ -548,6 +549,104 @@ static void test_layout_binding_map_and_telemetry(void)
     CHECK_EQ_U64(t.dispatches_air_nir, 0u);
 }
 
+static void test_graphics_selection_and_fail_closed_defaults(void)
+{
+    /* Pure selection rule: default OFF; only exact "nir" enables Graphics ABI v2. */
+    CHECK_EQ_U32(nvmtl_air_nir_graphics_selected(NULL), 0u);
+    CHECK_EQ_U32(nvmtl_air_nir_graphics_selected(""), 0u);
+    CHECK_EQ_U32(nvmtl_air_nir_graphics_selected("spirv"), 0u);
+    CHECK_EQ_U32(nvmtl_air_nir_graphics_selected("NIR"), 0u);
+    CHECK_EQ_U32(nvmtl_air_nir_graphics_selected("nir "), 0u);
+    CHECK_EQ_U32(nvmtl_air_nir_graphics_selected("1"), 0u);
+    CHECK_EQ_U32(nvmtl_air_nir_graphics_selected("nir"), 1u);
+
+    /* Default OFF must never call dlopen or touch telemetry counters. */
+    nvmtl_air_nir_telemetry t;
+    nullarc_air_nir_graphics_result_t r;
+    nvmtl_air_nir_graphics_opts gopts;
+    memset(&gopts, 0, sizeof gopts);
+    gopts.stage = NULLARC_AIR_NIR_STAGE_VERTEX;
+    gopts.wave_size = 32u;
+    gopts.flags = 0u;
+    char err[256];
+
+    static const char *const vals[] = { NULL, "", "spirv", "NIR", "1" };
+    for (size_t i = 0; i < sizeof vals / sizeof vals[0]; i++) {
+        nvmtl_air_nir_loader_reset();
+        nvmtl_air_nir_telemetry_reset();
+        clear_env();
+        if (vals[i]) setenv("NVMTL_AIR_GRAPHICS_COMPILER", vals[i], 1);
+        setenv("NVMTL_AIR_NIR_DYLIB", "/nonexistent/nullarc-gfx-must-not-open.dylib", 1);
+        CHECK_EQ_U32(nvmtl_air_nir_graphics_enabled(), 0u);
+        err[0] = 0;
+        const int rc = nvmtl_air_nir_compile_graphics("define void @v() { ret void }", &gopts, &r, err, sizeof err);
+        CHECK_EQ_U32(rc, NVMTL_AIR_NIR_ERR_NOT_SELECTED);
+        CHECK_EQ_U32(r.reason, NULLARC_AIR_NIR_GFX_REASON_NOT_SELECTED);
+        CHECK(r.isa == NULL);
+        CHECK(r.isa_bytes == 0);
+        nvmtl_air_nir_telemetry_get(&t);
+        CHECK_EQ_U64(t.graphics_attempts, 0u);
+        CHECK_EQ_U64(t.graphics_hits, 0u);
+        CHECK_EQ_U64(t.graphics_unsupported_fallbacks, 0u);
+        CHECK_EQ_U64(t.graphics_compile_failures, 0u);
+        CHECK_EQ_U64(t.graphics_abi_unavailable, 0u);
+        CHECK_EQ_U64(t.dlopen_failures, 0u);
+        nvmtl_air_nir_graphics_result_free(&r);
+    }
+
+    /* Opt-in active: invalid stage, wave_size != 32, unknown flag, and missing dylib all fail closed cleanly. */
+    nvmtl_air_nir_loader_reset();
+    nvmtl_air_nir_telemetry_reset();
+    clear_env();
+    setenv("NVMTL_AIR_GRAPHICS_COMPILER", "nir", 1);
+    setenv("NVMTL_AIR_NIR_DYLIB", "/nonexistent/nullarc-gfx-missing.dylib", 1);
+    CHECK_EQ_U32(nvmtl_air_nir_graphics_enabled(), 1u);
+
+    /* Stage = compute (1) is unsupported by graphics entry point -> unsupported_fallbacks++ before dlopen. */
+    gopts.stage = NULLARC_AIR_NIR_STAGE_COMPUTE;
+    CHECK_EQ_U32(nvmtl_air_nir_compile_graphics("define void @k() { ret void }", &gopts, &r, err, sizeof err),
+                 NVMTL_AIR_NIR_ERR_UNSUPPORTED);
+    CHECK_EQ_U32(r.reason, NULLARC_AIR_NIR_GFX_REASON_UNSUPPORTED_STAGE);
+
+    /* Wave64 interlock violation -> compile_failures++ before dlopen. */
+    gopts.stage = NULLARC_AIR_NIR_STAGE_VERTEX;
+    gopts.wave_size = 64u;
+    CHECK_EQ_U32(nvmtl_air_nir_compile_graphics("define void @v() { ret void }", &gopts, &r, err, sizeof err),
+                 NVMTL_AIR_NIR_ERR_ARG);
+    CHECK_EQ_U32(r.reason, NULLARC_AIR_NIR_GFX_REASON_INVALID_ARG);
+
+    /* Unknown request flag -> unsupported_fallbacks++ before dlopen. */
+    gopts.wave_size = 32u;
+    gopts.flags = (1u << 7);
+    CHECK_EQ_U32(nvmtl_air_nir_compile_graphics("define void @v() { ret void }", &gopts, &r, err, sizeof err),
+                 NVMTL_AIR_NIR_ERR_UNSUPPORTED);
+    CHECK_EQ_U32(r.reason, NULLARC_AIR_NIR_GFX_REASON_UNSUPPORTED_FEATURE);
+
+    /* Missing dylib -> DLOPEN error + graphics_abi_unavailable++. */
+    gopts.flags = 0u;
+    CHECK_EQ_U32(nvmtl_air_nir_compile_graphics("define void @v() { ret void }", &gopts, &r, err, sizeof err),
+                 NVMTL_AIR_NIR_ERR_DLOPEN);
+    CHECK_EQ_U32(r.reason, NULLARC_AIR_NIR_GFX_REASON_ABI_UNAVAILABLE);
+    CHECK(r.isa == NULL);
+
+    nvmtl_air_nir_telemetry_get(&t);
+    CHECK_EQ_U64(t.graphics_attempts, 4u);
+    CHECK_EQ_U64(t.graphics_hits, 0u);
+    CHECK_EQ_U64(t.graphics_unsupported_fallbacks, 2u);
+    CHECK_EQ_U64(t.graphics_compile_failures, 1u);
+    CHECK_EQ_U64(t.graphics_abi_unavailable, 1u);
+    CHECK_EQ_U64(t.dlopen_failures, 1u);
+
+    /* Reason names are non-NULL and well-defined. */
+    CHECK(strcmp(nvmtl_air_nir_graphics_reason_name(NULLARC_AIR_NIR_GFX_REASON_OK), "ok") == 0);
+    CHECK(strcmp(nvmtl_air_nir_graphics_reason_name(NULLARC_AIR_NIR_GFX_REASON_UNSUPPORTED_STAGE),
+                 "unsupported_stage") == 0);
+    CHECK(strcmp(nvmtl_air_nir_graphics_reason_name(NULLARC_AIR_NIR_GFX_REASON_ABI_UNAVAILABLE),
+                 "abi_unavailable") == 0);
+    nvmtl_air_nir_graphics_result_free(NULL);
+    clear_env();
+}
+
 static int unit_main(void)
 {
     clear_env();
@@ -560,6 +659,7 @@ static int unit_main(void)
     test_scratch_pm4();
     test_emit_full_dispatch_overflow_scratch();
     test_layout_binding_map_and_telemetry();
+    test_graphics_selection_and_fail_closed_defaults();
     clear_env();
     if (g_failures) {
         fprintf(stderr, "test_air_nir_loader: %d/%d checks FAILED\n", g_failures, g_checks);
@@ -730,6 +830,97 @@ static int compile_main(const char *path, uint32_t tgx, uint32_t tgy, uint32_t t
     return (rc == 0 && layout_ok && ib_checks_ok && ib_dwords > 0) ? 0 : 1;
 }
 
+static int compile_graphics_main(const char *path, const char *stage_str, uint32_t flags, int dump_isa)
+{
+    nvmtl_air_nir_telemetry t;
+    nullarc_air_nir_graphics_result_t r;
+    nvmtl_air_nir_graphics_opts gopts;
+    memset(&gopts, 0, sizeof gopts);
+    if (strcmp(stage_str, "vertex") == 0)
+        gopts.stage = NULLARC_AIR_NIR_STAGE_VERTEX;
+    else if (strcmp(stage_str, "fragment") == 0)
+        gopts.stage = NULLARC_AIR_NIR_STAGE_FRAGMENT;
+    else if (strcmp(stage_str, "compute") == 0)
+        gopts.stage = NULLARC_AIR_NIR_STAGE_COMPUTE;
+    else
+        gopts.stage = (uint32_t)strtoul(stage_str, NULL, 10);
+    gopts.wave_size = 32u;
+    gopts.flags = flags;
+
+    char err[256] = {0};
+    nvmtl_air_nir_loader_reset();
+    nvmtl_air_nir_telemetry_reset();
+
+    char *ll = read_file(path);
+    if (!ll) {
+        printf("GFX_STATUS rc=%d reason=%u reason_name=fixture-read-error isa_bytes=0\n",
+               NVMTL_AIR_NIR_ERR_ARG, (unsigned)NULLARC_AIR_NIR_GFX_REASON_INVALID_ARG);
+        return 1;
+    }
+
+    const int rc = nvmtl_air_nir_compile_graphics(ll, &gopts, &r, err, sizeof err);
+    free(ll);
+    nvmtl_air_nir_telemetry_get(&t);
+
+    if (rc != NVMTL_AIR_NIR_OK) {
+        printf("GFX_STATUS rc=%d name=%s reason=%u reason_name=%s isa_bytes=0 diag=%s\n",
+               rc, nvmtl_air_nir_status_name(rc), r.reason,
+               nvmtl_air_nir_graphics_reason_name(r.reason),
+               err[0] ? err : (r.diagnostic[0] ? r.diagnostic : "none"));
+        printf("GFX_TELEMETRY graphics_attempts=%llu graphics_hits=%llu "
+               "graphics_unsupported_fallbacks=%llu graphics_compile_failures=%llu "
+               "graphics_abi_unavailable=%llu dlopen_ok=%llu dlopen_failures=%llu\n",
+               (unsigned long long)t.graphics_attempts, (unsigned long long)t.graphics_hits,
+               (unsigned long long)t.graphics_unsupported_fallbacks,
+               (unsigned long long)t.graphics_compile_failures,
+               (unsigned long long)t.graphics_abi_unavailable,
+               (unsigned long long)t.dlopen_ok, (unsigned long long)t.dlopen_failures);
+        nvmtl_air_nir_graphics_result_free(&r);
+        return 1;
+    }
+
+    printf("GFX_STATUS rc=%d abi_version=%u stage=%u reason=%u reason_name=%s "
+           "isa_bytes=%zu instructions=%u vgprs=%u sgprs=%u lds=%u wave_size=%u exec_size=%u "
+           "scratch=%u rsrc1=0x%08X rsrc2=0x%08X rsrc3=0x%08X rsrc4=0x%08X "
+           "user_sgprs=%u desc_sgpr=0x%X attr_ring_sgpr=0x%X arg_abi=%u arg_buffer_bytes=%u "
+           "n_buffers=%u n_scalars=%u n_slots=%u num_inputs=%u num_outputs=%u "
+           "has_discard=%u has_textures=%u n_textures=%u n_samplers=%u "
+           "vs_out_cfg=0x%08X pos_fmt=0x%08X pa_cl_vs_out=0x%08X vs_params=%u vs_attr_ring=%u "
+           "ps_in_ena=0x%08X ps_in_addr=0x%08X ps_in_ctrl=0x%08X col_fmt=0x%08X "
+           "cb_mask=0x%08X baryc=0x%08X db_ctrl=0x%08X ps_cntl_count=%u ps_cntl0=0x%08X\n",
+           rc, r.abi_version, r.stage, r.reason, nvmtl_air_nir_graphics_reason_name(r.reason),
+           r.isa_bytes, r.instructions, r.vgprs, r.sgprs, r.lds_bytes, r.wave_size, r.exec_size,
+           r.scratch_bytes_per_wave, r.rsrc1, r.rsrc2, r.rsrc3, r.rsrc4,
+           r.user_sgprs, r.desc_table_sgpr_offset, r.attr_ring_sgpr_offset, r.arg_abi, r.arg_buffer_bytes,
+           r.n_buffers, r.n_scalars, r.n_arg_slots, r.num_inputs, r.num_outputs,
+           r.has_discard, r.has_textures, r.n_textures, r.n_samplers,
+           r.spi_vs_out_config, r.spi_shader_pos_format, r.pa_cl_vs_out_cntl,
+           r.vs_param_exports, r.vs_has_attr_ring,
+           r.spi_ps_input_ena, r.spi_ps_input_addr, r.spi_ps_in_control, r.spi_shader_col_format,
+           r.cb_shader_mask, r.spi_baryc_cntl, r.db_shader_control, r.spi_ps_input_cntl_count,
+           r.spi_ps_input_cntl_count ? r.spi_ps_input_cntl[0] : 0u);
+    printf("GFX_TELEMETRY graphics_attempts=%llu graphics_hits=%llu "
+           "graphics_unsupported_fallbacks=%llu graphics_compile_failures=%llu "
+           "graphics_abi_unavailable=%llu dlopen_ok=%llu dlopen_failures=%llu\n",
+           (unsigned long long)t.graphics_attempts, (unsigned long long)t.graphics_hits,
+           (unsigned long long)t.graphics_unsupported_fallbacks,
+           (unsigned long long)t.graphics_compile_failures,
+           (unsigned long long)t.graphics_abi_unavailable,
+           (unsigned long long)t.dlopen_ok, (unsigned long long)t.dlopen_failures);
+
+    if (dump_isa && r.isa && r.isa_bytes > 0) {
+        const uint32_t *code = (const uint32_t *)(const void *)r.isa;
+        const size_t n = r.isa_bytes / 4u;
+        printf("GFX_ISA");
+        for (size_t i = 0; i < n; i++)
+            printf(" 0x%08X", code[i]);
+        printf("\n");
+    }
+
+    nvmtl_air_nir_graphics_result_free(&r);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc >= 2 && strcmp(argv[1], "--compile") == 0) {
@@ -739,6 +930,26 @@ int main(int argc, char **argv)
         }
         return compile_main(argv[2], (uint32_t)strtoul(argv[3], NULL, 10),
                             (uint32_t)strtoul(argv[4], NULL, 10), (uint32_t)strtoul(argv[5], NULL, 10));
+    }
+    if (argc >= 2 && strcmp(argv[1], "--compile-graphics") == 0) {
+        if (argc < 4) {
+            fprintf(stderr, "usage: %s --compile-graphics <fixture.ll> <vertex|fragment> [--allow-textures] [--dump-isa]\n",
+                    argv[0]);
+            return 2;
+        }
+        uint32_t flags = 0u;
+        int dump_isa = 0;
+        for (int i = 4; i < argc; i++) {
+            if (strcmp(argv[i], "--allow-textures") == 0)
+                flags |= NULLARC_AIR_NIR_GFX_FLAG_ALLOW_TEXTURES;
+            else if (strcmp(argv[i], "--dump-isa") == 0)
+                dump_isa = 1;
+            else {
+                fprintf(stderr, "unknown flag: %s\n", argv[i]);
+                return 2;
+            }
+        }
+        return compile_graphics_main(argv[2], argv[3], flags, dump_isa);
     }
     return unit_main();
 }
