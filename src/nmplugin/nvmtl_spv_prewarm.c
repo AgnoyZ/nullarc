@@ -22,6 +22,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -584,7 +585,7 @@ static int write_all_fd(int fd, const uint8_t *buf, size_t len)
     return 0;
 }
 
-static int atomic_write_file(const char *path, const uint8_t *data, size_t len)
+static int atomic_write_file_opts(const char *path, const uint8_t *data, size_t len, int do_fsync)
 {
     static _Atomic uint32_t g_tmp_seq = 0;
     char tmp[PATH_MAX];
@@ -605,11 +606,100 @@ static int atomic_write_file(const char *path, const uint8_t *data, size_t len)
 
     int ok = 1;
     if (len > 0 && write_all_fd(fd, data, len) != 0) ok = 0;
-    if (ok) (void)fsync(fd);
+    if (ok && do_fsync) (void)fsync(fd);
     if (close(fd) != 0) ok = 0;
     if (ok && rename(tmp, path) != 0) ok = 0;
     if (!ok) (void)unlink(tmp);
     return ok ? 0 : -1;
+}
+
+static int parse_tmp_leaf_pid(const char *name, pid_t *out_pid)
+{
+    if (!name || !out_pid) return 0;
+    const char *marker = strstr(name, ".tmp.");
+    if (!marker || marker == name) return 0;
+
+    const char *p = marker + 5; /* past ".tmp." */
+    if (*p < '0' || *p > '9') return 0;
+    unsigned long long pid_val = 0;
+    while (*p >= '0' && *p <= '9') {
+        if (pid_val > (unsigned long long)INT_MAX) return 0;
+        pid_val = pid_val * 10ULL + (unsigned long long)(*p - '0');
+        ++p;
+    }
+    if (*p != '.' || pid_val == 0) return 0;
+    ++p;
+    if (*p < '0' || *p > '9') return 0;
+    while (*p >= '0' && *p <= '9') ++p;
+    if (*p != '\0') return 0;
+
+    *out_pid = (pid_t)pid_val;
+    return 1;
+}
+
+static int pid_is_dead_or_gone(pid_t pid)
+{
+    if (pid <= 0) return 1;
+    if (pid == getpid()) return 0;
+    if (kill(pid, 0) == 0) return 0;
+    return (errno == ESRCH) ? 1 : 0;
+}
+
+nvmtl_prewarm_status_t nvmtl_spv_prewarm_cleanup_stale_temps(
+    const char *cache_dir,
+    uint64_t min_age_sec,
+    size_t *out_removed)
+{
+    if (out_removed) *out_removed = 0;
+    if (!cache_dir || cache_dir[0] == '\0') return NVMTL_PREWARM_ERR_ARG;
+
+    char resolved_root[PATH_MAX];
+    if (!realpath(cache_dir, resolved_root)) {
+        return NVMTL_PREWARM_ERR_PATH;
+    }
+    struct stat root_st;
+    if (stat(resolved_root, &root_st) != 0 || !S_ISDIR(root_st.st_mode)) {
+        return NVMTL_PREWARM_ERR_PATH;
+    }
+
+    DIR *dh = opendir(resolved_root);
+    if (!dh) return NVMTL_PREWARM_ERR_IO;
+
+    time_t now_s = time(NULL);
+    size_t removed = 0;
+    struct dirent *de;
+    while ((de = readdir(dh)) != NULL) {
+        if (!nvmtl_spv_prewarm_is_safe_leaf(de->d_name)) continue;
+        pid_t owner_pid = 0;
+        if (!parse_tmp_leaf_pid(de->d_name, &owner_pid)) continue;
+
+        char full[PATH_MAX];
+        if (nvmtl_spv_prewarm_resolve_safe_path(resolved_root, de->d_name,
+                                                full, sizeof full) != NVMTL_PREWARM_OK) {
+            continue;
+        }
+
+        struct stat st;
+        if (lstat(full, &st) != 0 || S_ISLNK(st.st_mode) || !S_ISREG(st.st_mode)) {
+            continue;
+        }
+
+        int stale = 0;
+        if (pid_is_dead_or_gone(owner_pid)) {
+            stale = 1;
+        } else if (min_age_sec > 0 && now_s > st.st_mtime &&
+                   (uint64_t)(now_s - st.st_mtime) >= min_age_sec) {
+            stale = 1;
+        }
+
+        if (stale && unlink(full) == 0) {
+            removed++;
+        }
+    }
+    closedir(dh);
+
+    if (out_removed) *out_removed = removed;
+    return NVMTL_PREWARM_OK;
 }
 
 static nvmtl_prewarm_status_t read_regular_file_bounded(const char *path,
@@ -1080,7 +1170,8 @@ static nvmtl_prewarm_status_t store_flush_locked(nvmtl_spv_prewarm_store_t *s)
     memcpy(buf + 48u, body_sha, sizeof body_sha);
     put_le32(buf + 36u, index_header_crc32c(buf));
 
-    int rc = atomic_write_file(s->index_path, buf, total_len);
+    int do_fsync = (s->cfg.flags & NVMTL_PREWARM_CFG_FSYNC) != 0;
+    int rc = atomic_write_file_opts(s->index_path, buf, total_len, do_fsync);
     free(buf);
     if (rc != 0) return NVMTL_PREWARM_ERR_IO;
 
@@ -1390,6 +1481,9 @@ nvmtl_prewarm_status_t nvmtl_spv_prewarm_store_open(
         return NVMTL_PREWARM_ERR_PATH;
     }
 
+    /* Sweep any orphaned `*.tmp.<dead-pid>.<seq>` files from crashed/exited processes. */
+    (void)nvmtl_spv_prewarm_cleanup_stale_temps(s->cache_dir, 60ULL, NULL);
+
     /* Fail-closed load: a corrupt or unknown-version manifest is quarantined
      * cleanly and the store opens with an empty live index (never crashes). */
     nvmtl_prewarm_status_t rst = store_reload_locked(s);
@@ -1488,7 +1582,8 @@ nvmtl_prewarm_status_t nvmtl_spv_prewarm_store_put(
         return est;
     }
 
-    if (atomic_write_file(full_path, wire, wire_len) != 0) {
+    int do_fsync = (store->cfg.flags & NVMTL_PREWARM_CFG_FSYNC) != 0;
+    if (atomic_write_file_opts(full_path, wire, wire_len, do_fsync) != 0) {
         free(wire);
         pthread_mutex_unlock(&store->lock);
         return NVMTL_PREWARM_ERR_IO;
