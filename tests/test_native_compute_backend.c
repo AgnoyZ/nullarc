@@ -5243,6 +5243,298 @@ static void test_async_runtime_air_arg_table_and_scratch(void)
     host_mock_destroy(&m);
 }
 
+/* ---- Stage 3 Phase 10: AIR Set-0 T#/S# descriptor-table runtime wiring ------------------------------------------ */
+
+static void air_tex_layout_fill(nvmtl_native_async_air_tex_slot *ts, uint32_t kind, uint32_t metal_index,
+                                uint32_t table_byte_off, uint32_t access_write, uint32_t buffer_index)
+{
+    memset(ts, 0, sizeof *ts);
+    ts->kind = kind;
+    ts->metal_index = metal_index;
+    ts->table_byte_off = table_byte_off;
+    ts->access_write = access_write;
+    ts->buffer_index = buffer_index;
+    if (kind == NVMTL_NATIVE_ASYNC_AIR_TEX_KIND_TEXTURE_2D) {
+        ts->tex_format = NVMTL_GFX11_TEX_FMT_RGBA32_FLOAT;
+        ts->tex_width = 16u;
+        ts->tex_height = 16u;
+        ts->tex_row_pitch = 256u;
+    } else {
+        ts->sampler.address_u = NVMTL_GFX11_WRAP_CLAMP_TO_EDGE;
+        ts->sampler.address_v = NVMTL_GFX11_WRAP_CLAMP_TO_EDGE;
+        ts->sampler.address_w = NVMTL_GFX11_WRAP_CLAMP_TO_EDGE;
+        ts->sampler.mag_filter = NVMTL_GFX11_FILTER_LINEAR;
+        ts->sampler.min_filter = NVMTL_GFX11_FILTER_LINEAR;
+        ts->sampler.mip_filter = NVMTL_GFX11_MIP_NONE;
+        ts->sampler.border_color = NVMTL_GFX11_BORDER_TRANS_BLACK;
+        ts->sampler.max_anisotropy = 1u;
+        ts->sampler.min_lod = 0.0f;
+        ts->sampler.max_lod = 0.0f;
+    }
+}
+
+static int air_find_live_bo_at(host_mock *m, uint64_t va, size_t need, const uint8_t **cpu_out)
+{
+    for (uint32_t i = 0; i < m->n_bo; i++) {
+        if (!m->bo[i].live || va < m->bo[i].gpu_va ||
+            va + (uint64_t)need > m->bo[i].gpu_va + m->bo[i].size)
+            continue;
+        if (cpu_out) *cpu_out = (const uint8_t *)m->bo[i].mem + (size_t)(va - m->bo[i].gpu_va);
+        return 1;
+    }
+    return 0;
+}
+
+static void air_check_tex_samp_table(const uint8_t *tbl)
+{
+    uint32_t t_got[8], s_got[4];
+    memcpy(t_got, tbl + 0u, sizeof t_got);
+    memcpy(s_got, tbl + 32u, sizeof s_got);
+    CHECK_EQ_U32((t_got[1] >> 20) & 0x1FFu, NVMTL_GFX11_IMG_FMT_32_32_32_32_FLOAT);
+    CHECK_EQ_U32((t_got[3] >> 28) & 0xFu, NVMTL_GFX11_SQ_RSRC_IMG_2D);
+    CHECK_EQ_U32(t_got[5], 0x00400000u);
+    const uint64_t tva = ((uint64_t)(t_got[1] & 0xFFu) << 40) | ((uint64_t)t_got[0] << 8);
+    CHECK(tva != 0 && (tva & (NVMTL_GFX11_TEX_VA_ALIGN - 1u)) == 0u);
+    CHECK_EQ_U32(s_got[0] & 0x7u, NVMTL_GFX11_WRAP_CLAMP_TO_EDGE);
+    CHECK_EQ_U32((s_got[2] >> 20) & 0x3u, NVMTL_GFX11_FILTER_LINEAR);
+    CHECK_EQ_U32((s_got[2] >> 22) & 0x3u, NVMTL_GFX11_FILTER_LINEAR);
+}
+
+static void test_async_runtime_air_textures_direct(void)
+{
+    static const uint32_t tiny_isa[2] = { NVMTL_GFX11_S_NOP, NVMTL_GFX11_S_ENDPGM };
+    host_mock m;
+    host_mock_init(&m);
+    nvmtl_native_async *rt = NULL;
+    CHECK(s2d_open(&m, &rt, 1000000000ull) == 0);
+    if (!rt) { host_mock_destroy(&m); return; }
+
+    uint64_t isa_va = 0;
+    CHECK(nvmtl_native_async_register_shader(rt, tiny_isa, 2u, &isa_va) == 0);
+
+    uint8_t out_buf[256];
+    float tex_px[1024];
+    memset(out_buf, 0, sizeof out_buf);
+    for (uint32_t i = 0; i < 1024u; i++) tex_px[i] = (float)i + 0.25f;
+    const nvmtl_native_async_buffer bufs[2] = {
+        { out_buf, sizeof out_buf, S2D_POISON_BASE + 0x1100u, 0, 1, 0, 0, 0 },
+        { tex_px, sizeof tex_px, S2D_POISON_BASE + 0x2200u, 1, 0, 0, 0, 0 },
+    };
+
+    nvmtl_native_async_dispatch ad;
+    memset(&ad, 0, sizeof ad);
+    ad.d.isa = tiny_isa;
+    ad.d.isa_dwords = 2u;
+    ad.d.isa_gpu_va = isa_va;
+    ad.d.rsrc2 = (4u << NVMTL_RSRC2_USER_SGPR_SHIFT);
+    ad.d.wave_size = 32;
+    ad.d.tg_size[0] = 16; ad.d.tg_size[1] = 16; ad.d.tg_size[2] = 1;
+    ad.d.grid[0] = 1; ad.d.grid[1] = 1; ad.d.grid[2] = 1;
+    ad.air = 1;
+    nvmtl_native_async_air_layout *l = &ad.air_layout;
+    l->arg_abi = NULLARC_AIR_NIR_LAYOUT_DIRECT;
+    l->user_sgpr_count = 4u;
+    l->n_buffers = 1u;
+    l->n_scalars = 0u;
+    l->n_arg_slots = 2u;
+    l->slots[0] = (nullarc_air_nir_arg_slot){ NULLARC_AIR_NIR_SLOT_BUFFER, 0, 0, 2 };
+    l->slots[1] = (nullarc_air_nir_arg_slot){ NULLARC_AIR_NIR_SLOT_DESC_TABLE, 0, 2, 2 };
+    l->buffer_index[0] = 0u;
+    l->has_textures = 1u;
+    l->n_textures = 1u;
+    l->n_samplers = 1u;
+    l->desc_table_sgpr_offset = 2u;
+    l->desc_table_bytes = 64u;
+    l->n_tex_slots = 2u;
+    air_tex_layout_fill(&l->tex_slots[0], NVMTL_NATIVE_ASYNC_AIR_TEX_KIND_TEXTURE_2D, 0u, 0u, 0u, 1u);
+    air_tex_layout_fill(&l->tex_slots[1], NVMTL_NATIVE_ASYNC_AIR_TEX_KIND_SAMPLER, 0u, 32u, 0u, 0u);
+
+    nvmtl_native_async_submit_desc desc;
+    memset(&desc, 0, sizeof desc);
+    desc.buffers = bufs; desc.n_buffers = 2u;
+    desc.dispatches = &ad; desc.n_dispatches = 1u;
+
+    /* Fail-closed refusals before any submission: bad table metadata, descriptor, sampler or buffer size. */
+    const uint32_t submits_before = (uint32_t)m.submit_count;
+    uint64_t seq = 0;
+    nvmtl_native_async_dispatch bad = ad;
+    bad.air_layout.desc_table_bytes = 0u;
+    CHECK(nvmtl_native_async_submit(rt, &(nvmtl_native_async_submit_desc){
+              bufs, 2, &bad, 1, NULL, 0, NULL, 0, NULL, NULL }, &seq) == NVMTL_PM4_ERR_STATE);
+    bad = ad;
+    bad.air_layout.n_tex_slots = 3u;
+    bad.air_layout.n_textures = 2u;
+    bad.air_layout.n_samplers = 1u;
+    bad.air_layout.desc_table_bytes = 96u;
+    bad.air_layout.tex_slots[2] = bad.air_layout.tex_slots[0];
+    bad.air_layout.tex_slots[2].table_byte_off = 32u;   /* overlaps the sampler slot */
+    CHECK(nvmtl_native_async_submit(rt, &(nvmtl_native_async_submit_desc){
+              bufs, 2, &bad, 1, NULL, 0, NULL, 0, NULL, NULL }, &seq) == NVMTL_PM4_ERR_STATE);
+    bad = ad;
+    bad.air_layout.tex_slots[0].buffer_index = 2u;
+    CHECK(nvmtl_native_async_submit(rt, &(nvmtl_native_async_submit_desc){
+              bufs, 2, &bad, 1, NULL, 0, NULL, 0, NULL, NULL }, &seq) == NVMTL_PM4_ERR_STATE);
+    bad = ad;
+    bad.air_layout.tex_slots[0].tex_row_pitch = 128u;
+    CHECK(nvmtl_native_async_submit(rt, &(nvmtl_native_async_submit_desc){
+              bufs, 2, &bad, 1, NULL, 0, NULL, 0, NULL, NULL }, &seq) == NVMTL_PM4_ERR_STATE);
+    bad = ad;
+    bad.air_layout.tex_slots[1].sampler.max_anisotropy = 2u;
+    CHECK(nvmtl_native_async_submit(rt, &(nvmtl_native_async_submit_desc){
+              bufs, 2, &bad, 1, NULL, 0, NULL, 0, NULL, NULL }, &seq) == NVMTL_PM4_ERR_STATE);
+    bad = ad;
+    bad.air_layout.desc_table_sgpr_offset = 1u;
+    CHECK(nvmtl_native_async_submit(rt, &(nvmtl_native_async_submit_desc){
+              bufs, 2, &bad, 1, NULL, 0, NULL, 0, NULL, NULL }, &seq) == NVMTL_PM4_ERR_STATE);
+    const nvmtl_native_async_buffer short_bufs[2] = {
+        { out_buf, sizeof out_buf, S2D_POISON_BASE + 0x1100u, 0, 1, 0, 0, 0 },
+        { tex_px, 1024u, S2D_POISON_BASE + 0x2200u, 1, 0, 0, 0, 0 },
+    };
+    CHECK(nvmtl_native_async_submit(rt, &(nvmtl_native_async_submit_desc){
+              short_bufs, 2, &ad, 1, NULL, 0, NULL, 0, NULL, NULL }, &seq) == NVMTL_PM4_ERR_STATE);
+    CHECK_EQ_U32((uint32_t)m.submit_count, submits_before);
+
+    CHECK(nvmtl_native_async_submit(rt, &desc, &seq) == NVMTL_PM4_OK);
+    CHECK(seq != 0);
+    CHECK(nvmtl_native_async_wait(rt, 5000000000ull) == 0);
+    nvmtl_native_async_stats st;
+    nvmtl_native_async_stats_get(rt, &st);
+    CHECK_EQ_U32((uint32_t)st.air_dispatches, 1u);
+    CHECK_EQ_U32((uint32_t)st.dispatches_textures, 1u);
+    CHECK_EQ_U32((uint32_t)st.set0_tables_written, 1u);
+
+    uint32_t ud[8];
+    memset(ud, 0, sizeof ud);
+    for (uint32_t k = 0; k < 4u; k++)
+        CHECK(test_find_set_sh_reg(m.last_ib, m.last_ib_dwords, NVMTL_SH_COMPUTE_USER_DATA_0 + k, &ud[k]));
+    CHECK(test_find_set_sh_reg(m.last_ib, m.last_ib_dwords, NVMTL_SH_COMPUTE_USER_DATA_0 + 4u, NULL) == 0);
+    const uint64_t dtable_va = (uint64_t)ud[2] | ((uint64_t)ud[3] << 32);
+    CHECK(dtable_va != 0 && (dtable_va & 31u) == 0u);
+    CHECK_EQ_U32((uint32_t)(dtable_va >> 32), NVMTL_PM4_DESC_PTR_HIGH);
+    const uint8_t *tbl_cpu = NULL;
+    CHECK(air_find_live_bo_at(&m, dtable_va, 64u, &tbl_cpu) == 1);
+    if (tbl_cpu) {
+        air_check_tex_samp_table(tbl_cpu);
+        uint32_t t_got[2];
+        memcpy(t_got, tbl_cpu, sizeof t_got);
+        const uint64_t tva = ((uint64_t)(t_got[1] & 0xFFu) << 40) | ((uint64_t)t_got[0] << 8);
+        const uint8_t *tex_cpu = NULL;
+        CHECK(air_find_live_bo_at(&m, tva, sizeof tex_px, &tex_cpu) == 1);
+        if (tex_cpu) CHECK(memcmp(tex_cpu, tex_px, sizeof tex_px) == 0);
+    }
+
+    nvmtl_native_async_close(rt);
+    CHECK_EQ_U32(host_mock_live(&m), 0u);
+    host_mock_destroy(&m);
+}
+
+static void test_async_runtime_air_textures_arg_table(void)
+{
+    static const uint32_t tiny_isa[2] = { NVMTL_GFX11_S_NOP, NVMTL_GFX11_S_ENDPGM };
+    host_mock m;
+    host_mock_init(&m);
+    nvmtl_native_async *rt = NULL;
+    CHECK(s2d_open(&m, &rt, 1000000000ull) == 0);
+    if (!rt) { host_mock_destroy(&m); return; }
+
+    uint64_t isa_va = 0;
+    CHECK(nvmtl_native_async_register_shader(rt, tiny_isa, 2u, &isa_va) == 0);
+
+    uint8_t out_buf[256];
+    float tex_px[1024];
+    memset(out_buf, 0, sizeof out_buf);
+    for (uint32_t i = 0; i < 1024u; i++) tex_px[i] = (float)(1023u - i) + 0.5f;
+    const nvmtl_native_async_buffer bufs[2] = {
+        { out_buf, sizeof out_buf, S2D_POISON_BASE + 0x3300u, 0, 1, 0, 0, 0 },
+        { tex_px, sizeof tex_px, S2D_POISON_BASE + 0x4400u, 1, 0, 0, 0, 0 },
+    };
+
+    nvmtl_native_async_dispatch ad;
+    memset(&ad, 0, sizeof ad);
+    ad.d.isa = tiny_isa;
+    ad.d.isa_dwords = 2u;
+    ad.d.isa_gpu_va = isa_va;
+    ad.d.rsrc2 = (4u << NVMTL_RSRC2_USER_SGPR_SHIFT);
+    ad.d.wave_size = 32;
+    ad.d.tg_size[0] = 16; ad.d.tg_size[1] = 16; ad.d.tg_size[2] = 1;
+    ad.d.grid[0] = 1; ad.d.grid[1] = 1; ad.d.grid[2] = 1;
+    ad.air = 1;
+    nvmtl_native_async_air_layout *l = &ad.air_layout;
+    l->arg_abi = NULLARC_AIR_NIR_LAYOUT_ARG_TABLE;
+    l->user_sgpr_count = 4u;
+    l->arg_buffer_bytes = 8u;
+    l->n_buffers = 1u;
+    l->n_scalars = 0u;
+    l->n_arg_slots = 2u;
+    l->slots[0] = (nullarc_air_nir_arg_slot){ NULLARC_AIR_NIR_SLOT_BUFFER, 0, 0, 8 };
+    l->slots[1] = (nullarc_air_nir_arg_slot){ NULLARC_AIR_NIR_SLOT_DESC_TABLE, 0, 2, 2 };
+    l->buffer_index[0] = 0u;
+    l->has_textures = 1u;
+    l->n_textures = 1u;
+    l->n_samplers = 1u;
+    l->desc_table_sgpr_offset = 2u;
+    l->desc_table_bytes = 64u;
+    l->n_tex_slots = 2u;
+    air_tex_layout_fill(&l->tex_slots[0], NVMTL_NATIVE_ASYNC_AIR_TEX_KIND_TEXTURE_2D, 0u, 0u, 0u, 1u);
+    air_tex_layout_fill(&l->tex_slots[1], NVMTL_NATIVE_ASYNC_AIR_TEX_KIND_SAMPLER, 0u, 32u, 0u, 0u);
+
+    nvmtl_native_async_submit_desc desc;
+    memset(&desc, 0, sizeof desc);
+    desc.buffers = bufs; desc.n_buffers = 2u;
+    desc.dispatches = &ad; desc.n_dispatches = 1u;
+
+    uint64_t seq = 0;
+    /* Arg-table + textures without USER_DATA[2:3] capacity (user_sgpr_count != 4) is refused. */
+    nvmtl_native_async_dispatch bad = ad;
+    bad.air_layout.user_sgpr_count = 2u;
+    CHECK(nvmtl_native_async_submit(rt, &(nvmtl_native_async_submit_desc){
+              bufs, 2, &bad, 1, NULL, 0, NULL, 0, NULL, NULL }, &seq) == NVMTL_PM4_ERR_STATE);
+    bad = ad;
+    bad.air_layout.tex_slots[0].buffer_index = 2u;
+    CHECK(nvmtl_native_async_submit(rt, &(nvmtl_native_async_submit_desc){
+              bufs, 2, &bad, 1, NULL, 0, NULL, 0, NULL, NULL }, &seq) == NVMTL_PM4_ERR_STATE);
+
+    CHECK(nvmtl_native_async_submit(rt, &desc, &seq) == NVMTL_PM4_OK);
+    CHECK(seq != 0);
+    CHECK(nvmtl_native_async_wait(rt, 5000000000ull) == 0);
+    nvmtl_native_async_stats st;
+    nvmtl_native_async_stats_get(rt, &st);
+    CHECK_EQ_U32((uint32_t)st.air_dispatches, 1u);
+    CHECK_EQ_U32((uint32_t)st.dispatches_textures, 1u);
+    CHECK_EQ_U32((uint32_t)st.set0_tables_written, 1u);
+
+    uint32_t ud[8];
+    memset(ud, 0, sizeof ud);
+    for (uint32_t k = 0; k < 4u; k++)
+        CHECK(test_find_set_sh_reg(m.last_ib, m.last_ib_dwords, NVMTL_SH_COMPUTE_USER_DATA_0 + k, &ud[k]));
+    const uint64_t arg_va = (uint64_t)ud[0] | ((uint64_t)ud[1] << 32);
+    const uint64_t dtable_va = (uint64_t)ud[2] | ((uint64_t)ud[3] << 32);
+    CHECK(arg_va != 0 && (arg_va & 7u) == 0u);
+    CHECK_EQ_U32((uint32_t)(dtable_va >> 32), NVMTL_PM4_DESC_PTR_HIGH);
+    const uint8_t *arg_cpu = NULL;
+    CHECK(air_find_live_bo_at(&m, arg_va, 8u, &arg_cpu) == 1);
+    if (arg_cpu) {
+        uint64_t out_va = 0;
+        memcpy(&out_va, arg_cpu, sizeof out_va);
+        CHECK(out_va != 0 && (out_va & 7u) == 0u);
+    }
+    const uint8_t *tbl_cpu = NULL;
+    CHECK(air_find_live_bo_at(&m, dtable_va, 64u, &tbl_cpu) == 1);
+    if (tbl_cpu) {
+        air_check_tex_samp_table(tbl_cpu);
+        uint32_t t_got[2];
+        memcpy(t_got, tbl_cpu, sizeof t_got);
+        const uint64_t tva = ((uint64_t)(t_got[1] & 0xFFu) << 40) | ((uint64_t)t_got[0] << 8);
+        const uint8_t *tex_cpu = NULL;
+        CHECK(air_find_live_bo_at(&m, tva, sizeof tex_px, &tex_cpu) == 1);
+        if (tex_cpu) CHECK(memcmp(tex_cpu, tex_px, sizeof tex_px) == 0);
+    }
+
+    nvmtl_native_async_close(rt);
+    CHECK_EQ_U32(host_mock_live(&m), 0u);
+    host_mock_destroy(&m);
+}
+
 /* ---- Stage 2 P1: GFX11 MEC indirect compute dispatch (3-payload PKT3_DISPATCH_INDIRECT) -------------------------- */
 
 static void make_stage1c_indirect(nvmtl_pm4_stage1c_dispatch *d, uint64_t va, uint64_t size, uint32_t offset)
@@ -7028,6 +7320,9 @@ int main(void)
     /* Stage 3 Phase 5C: AIR-layout dispatch encoding (direct, argument table, GFX11 scratch). */
     test_async_runtime_air_direct();
     test_async_runtime_air_arg_table_and_scratch();
+    /* Stage 3 Phase 10: AIR 2D texture/sampler Set-0 descriptor-table encoding and refusals. */
+    test_async_runtime_air_textures_direct();
+    test_async_runtime_air_textures_arg_table();
 
     /* Stage 2 P1: GFX11 MEC indirect compute dispatch (3-payload DISPATCH_INDIRECT), runtime and async wiring. */
     test_indirect_constants_and_validation();
