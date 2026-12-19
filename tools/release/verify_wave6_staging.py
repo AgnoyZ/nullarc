@@ -16,7 +16,7 @@ in ``docs/WAVE6-AIR-TEX-STAGING.md`` and ``docs/WAVE6-FINAL-ACCEPTANCE-RUNBOOK.m
      and ``libnvencvt.dylib``): exact 18 exported symbols including
      ``_PhxVcnVtCreateInstance``, plus byte/CDHash parity across all three copies.
    - ``PhxVcnVideoDecoder.bundle``: 5 clear codecs, 0 DRM/FairPlay fourccs,
-     hardware-accelerated flag, ``_PhxVcnVtCreateInstance`` export.
+     hardware-accelerated flag, ``_PhxVcnVideoDecoder_CreateInstance`` export.
 3. ``NMTrustList.kext/Contents/Info.plist``: exact unique CDHash count (default
    9 across 11 trust images), 0 duplicates, covers every staged trust Mach-O.
 4. ``codesign --verify --deep --strict`` check (injectable/synthetic offline).
@@ -295,17 +295,34 @@ def verify_staged_components(
     else:
         try:
             pl = plistlib.loads(vdec_plist.read_bytes())
-            codecs = pl.get("VideoDecoderSpecification") or pl.get("CodecTypes") or []
-            if isinstance(codecs, dict):
-                codec_list = list(codecs.keys())
-            elif isinstance(codecs, list):
-                codec_list = [str(x) for x in codecs]
-            else:
-                codec_list = []
-            # Also support CFBundle VideoDecoderList format used by build_release_bundle.
+            codec_list: list[str] = []
+            impls = pl.get("CMClassImplementations")
+            if isinstance(impls, list) and impls:
+                for idx, impl in enumerate(impls):
+                    if not isinstance(impl, Mapping):
+                        errors.append(f"PhxVcnVideoDecoder.bundle: CMClassImplementations[{idx}] is not a dict")
+                        continue
+                    matching = impl.get("CMMatchingInfo")
+                    if not isinstance(matching, Mapping):
+                        errors.append(f"PhxVcnVideoDecoder.bundle: CMClassImplementations[{idx}] missing CMMatchingInfo")
+                        continue
+                    ct = matching.get("VTCodecType")
+                    if isinstance(ct, str) and ct:
+                        codec_list.append(ct.lower())
+                        if matching.get("VTIsHardwareAccelerated") is not True:
+                            errors.append(
+                                f"PhxVcnVideoDecoder.bundle: codec {ct!r} must set VTIsHardwareAccelerated=true"
+                            )
+            if not codec_list:
+                codecs = pl.get("VideoDecoderSpecification") or pl.get("CodecTypes") or []
+                if isinstance(codecs, dict):
+                    codec_list = [str(k).lower() for k in codecs.keys()]
+                elif isinstance(codecs, list):
+                    codec_list = [str(x).lower() for x in codecs]
+            # Also support legacy synthetic VideoDecoderList format if present.
             if not codec_list and isinstance(pl.get("VideoDecoderList"), list):
                 codec_list = [
-                    str(item.get("CodecType") or "")
+                    str(item.get("CodecType") or "").lower()
                     for item in pl["VideoDecoderList"]
                     if isinstance(item, Mapping) and item.get("CodecType")
                 ]
@@ -316,8 +333,8 @@ def verify_staged_components(
             if missing_clear:
                 errors.append(f"PhxVcnVideoDecoder.bundle missing default clear codecs: {missing_clear}")
             vdec_info = brb.parse_macho_info(vdec_bin)
-            if "_PhxVcnVtCreateInstance" not in set(vdec_info.exported_symbols):
-                errors.append("PhxVcnVideoDecoder missing _PhxVcnVtCreateInstance export")
+            if "_PhxVcnVideoDecoder_CreateInstance" not in set(vdec_info.exported_symbols):
+                errors.append("PhxVcnVideoDecoder missing _PhxVcnVideoDecoder_CreateInstance export")
             summary["video_decoder"] = {
                 "codecs": codec_list,
                 "drm_count": len(drm_hits),
@@ -681,23 +698,38 @@ def build_synthetic_wave6_staging(stage_dir: pathlib.Path) -> pathlib.Path:
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_bytes(vcn_bytes)
 
-    # PhxVcnVideoDecoder.bundle (5 clear codecs, 0 DRM)
+    # PhxVcnVideoDecoder.bundle (5 clear codecs, 0 DRM; matches real CMClassImplementations plist)
     vdec_bin = stage_dir / "vcn-plugin-bundle/PhxVcnVideoDecoder.bundle/Contents/MacOS/PhxVcnVideoDecoder"
     vdec_bin.parent.mkdir(parents=True, exist_ok=True)
     vdec_bytes, _, _ = brb.build_synthetic_macho(
         b"wave6-video-decoder",
         uuid_bytes=bytes.fromhex("11111111222233334444555566660004"),
         dylibs=["/usr/lib/libSystem.B.dylib"],
-        exported_symbols=["_PhxVcnVtCreateInstance"],
+        exported_symbols=[
+            "_PhxVcnVideoDecoder_CreateInstance",
+            "_PhxVcnVideoDecoder_EnsureRegistered",
+            "_PhxVcnPluginProcessAllowed",
+            "_PhxVcnPluginPathIsRootOwnedSafe",
+            "_PhxVcnPluginEvaluateGateWithConf",
+        ],
     )
     vdec_bin.write_bytes(vdec_bytes)
     (vdec_bin.parents[1] / "Info.plist").write_bytes(
         plistlib.dumps(
             {
-                "CFBundleIdentifier": "com.nullarc.PhxVcnVideoDecoder",
+                "CFBundleIdentifier": "org.nullarc.PhxVcnVideoDecoder",
                 "CFBundleExecutable": "PhxVcnVideoDecoder",
-                "VideoDecoderList": [
-                    {"CodecType": c, "HardwareAccelerated": True}
+                "CMClassImplementations": [
+                    {
+                        "CMClassID": "com.apple.videotoolbox.videodecoder",
+                        "CMClassImplementationID": f"org.nullarc.phxvcnvt.plugin.{c}",
+                        "CMFactoryFunction": "PhxVcnVideoDecoder_CreateInstance",
+                        "CMMatchingInfo": {
+                            "VTCodecType": c,
+                            "VTIsHardwareAccelerated": True,
+                            "VTRating": 1100,
+                        },
+                    }
                     for c in brb.EXPECTED_DEFAULT_CODECS
                 ],
             }

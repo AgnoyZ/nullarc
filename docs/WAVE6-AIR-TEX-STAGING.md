@@ -1,6 +1,7 @@
 # Wave 6 — AIR 2D Texture (`T#+S#`) Runtime Wiring, Metal API Probe & Offline Staging
 
-**Status: Unified Wave 6 offline staging complete (0 GPU submissions, 0 live-system mutations).**
+**Status: Superseded for Wave 6 Final by [`docs/WAVE6-FINAL-STAGING-1AA491DF.md`](WAVE6-FINAL-STAGING-1AA491DF.md) (`origin/main` `1aa491df`, PR #114–#134).**
+Earlier unified Wave 6 offline staging baseline (0 GPU submissions, 0 live-system mutations):
 Branch: `AgnoyZ/wave6-unified-staging-4e9b91fe` (Item 168 / P3-3), based on `origin/main` `4e9b91fe`
 (PR #114–#123, including PR #121 VCN hardening and PR #122 AIR 2D texture runtime).
 Date: 2026-12-19.

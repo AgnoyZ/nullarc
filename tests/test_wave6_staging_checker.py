@@ -159,6 +159,44 @@ class TestWave6StagingChecker(unittest.TestCase):
         self.assertFalse(res["scripts"]["dry_run"]["staging_dir_unchanged"])
         self.assertTrue(any("mutated files" in e for e in res["errors"]))
 
+    def test_video_decoder_bundle_cmclass_and_factory_export_checks(self) -> None:
+        # Verify real CMClassImplementations codec extraction & DRM rejection.
+        plist_p = self.stage / "vcn-plugin-bundle/PhxVcnVideoDecoder.bundle/Contents/Info.plist"
+        pl = plistlib.loads(plist_p.read_bytes())
+        self.assertIn("CMClassImplementations", pl)
+
+        # Adding a forbidden DRM fourcc must fail.
+        pl_drm = plistlib.loads(plist_p.read_bytes())
+        pl_drm["CMClassImplementations"].append(
+            {
+                "CMClassID": "com.apple.videotoolbox.videodecoder",
+                "CMFactoryFunction": "PhxVcnVideoDecoder_CreateInstance",
+                "CMMatchingInfo": {
+                    "VTCodecType": "cavc",
+                    "VTIsHardwareAccelerated": True,
+                    "VTRating": 1100,
+                },
+            }
+        )
+        plist_p.write_bytes(plistlib.dumps(pl_drm))
+        res_drm = w6.verify_wave6_staging(self.stage, run_dry_run_scripts=False, codesign_runner=_ok_codesign)
+        self.assertFalse(res_drm["passed"])
+        self.assertTrue(any("forbidden DRM fourccs" in e for e in res_drm["errors"]))
+
+        # Restore plist and replace binary without _PhxVcnVideoDecoder_CreateInstance.
+        plist_p.write_bytes(plistlib.dumps(pl))
+        vdec_bin = self.stage / "vcn-plugin-bundle/PhxVcnVideoDecoder.bundle/Contents/MacOS/PhxVcnVideoDecoder"
+        bad_vdec, _, _ = brb.build_synthetic_macho(
+            b"wave6-video-decoder-bad",
+            uuid_bytes=bytes.fromhex("11111111222233334444555566660004"),
+            dylibs=["/usr/lib/libSystem.B.dylib"],
+            exported_symbols=["_PhxVcnVtCreateInstance"],
+        )
+        vdec_bin.write_bytes(bad_vdec)
+        res_sym = w6.verify_wave6_staging(self.stage, run_dry_run_scripts=False, codesign_runner=_ok_codesign)
+        self.assertFalse(res_sym["passed"])
+        self.assertTrue(any("_PhxVcnVideoDecoder_CreateInstance" in e for e in res_sym["errors"]))
+
 
 if __name__ == "__main__":
     unittest.main()
