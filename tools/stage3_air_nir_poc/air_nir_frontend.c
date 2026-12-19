@@ -6242,9 +6242,10 @@ emit_graphics_output_store(air_fn *f, const air_out_meta *om, nir_def *val)
    }
 
    if (f->sh->stage == AIR_NIR_STAGE_FRAGMENT) {
-      if (om->kind != AIR_OUT_COLOR0 || om->rt_index != 0)
-         return unsupported(f->p, "only single color render target (MRT0) is supported in fragment shaders");
-      sem.location = FRAG_RESULT_DATA0;
+      if (om->kind != AIR_OUT_COLOR0 || om->rt_index > 1u)
+         return unsupported(f->p, "only up to two color render targets (MRT0/MRT1) are supported in fragment shaders");
+      const unsigned rt = om->rt_index;
+      sem.location = FRAG_RESULT_DATA0 + rt;
       sem.num_slots = 1;
       /* Export as 32-bit float vec4; ac_nir_lower_ps_late converts to FP16_ABGR via v_cvt_pkrtz_f16_f32. */
       if (val->bit_size == 16)
@@ -6258,7 +6259,7 @@ emit_graphics_output_store(air_fn *f, const air_out_meta *om, nir_def *val)
                                                  : nir_imm_float(&f->b, c == 3 ? 1.0f : 0.0f);
          val = nir_vec(&f->b, lanes, 4);
       }
-      f->sh->nir->info.outputs_written |= BITFIELD64_BIT(FRAG_RESULT_DATA0);
+      f->sh->nir->info.outputs_written |= BITFIELD64_BIT(FRAG_RESULT_DATA0 + rt);
       nir_store_output(&f->b, val, nir_imm_int(&f->b, 0),
                        .base = 0,
                        .component = 0,
@@ -7535,10 +7536,10 @@ read_kernel_metadata(air_parser *p)
             } else {
                if (md_has(onode, "air.render_target")) {
                   long rt = md_int_after(onode, "air.render_target");
-                  if (rt > 0)
-                     return unsupported(p, "multiple render targets (MRT %ld) are not supported in Phase 9", rt);
+                  if (rt < 0 || rt > 1)
+                     return unsupported(p, "multiple render targets (MRT %ld) beyond MRT1 are not supported", rt);
                   om->kind = AIR_OUT_COLOR0;
-                  om->rt_index = 0;
+                  om->rt_index = (unsigned)rt;
                } else {
                   return unsupported(p, "unsupported fragment shader output descriptor");
                }
@@ -9744,7 +9745,14 @@ air_nir_compile_text(const char *ll, const air_nir_opts *opts, air_nir_shader **
             sh->vs_needs_instance_id = true;
       }
    } else if (sh->stage == AIR_NIR_STAGE_FRAGMENT) {
-      sh->ps_spi_col_format = 4u; /* V_028714_SPI_SHADER_FP16_ABGR for MRT0 */
+      sh->ps_num_mrt = 1u;
+      for (unsigned i = 0; i < sh->num_out_meta; i++) {
+         if (sh->out_meta[i].kind == AIR_OUT_COLOR0 && sh->out_meta[i].rt_index < 2u &&
+             sh->out_meta[i].rt_index + 1u > sh->ps_num_mrt)
+            sh->ps_num_mrt = sh->out_meta[i].rt_index + 1u;
+      }
+      /* FP16_ABGR per nibble: 0x04 for single MRT0 (byte-identical to Phase 9), 0x44 for MRT0+MRT1. */
+      sh->ps_spi_col_format = (sh->ps_num_mrt >= 2u) ? 0x44u : 4u;
       for (unsigned i = 0; i < sh->num_arg_meta; i++) {
          const air_arg_meta *m = &sh->arg_meta[i];
          if (m->kind == AIR_ARG_FRAG_POSITION) {

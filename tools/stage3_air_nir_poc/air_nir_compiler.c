@@ -229,7 +229,7 @@ air_nir_lower(air_nir_shader *sh, unsigned upto, unsigned omit,
             /* GFX11 PS early + late + FS input load lowering (matching G0.5 textured PS & RADV). */
             ac_nir_lower_ps_early_options early_opts = {0};
             early_opts.msaa_disabled = true;
-            early_opts.color_mask = 0xFu;
+            early_opts.color_mask = (sh->ps_num_mrt >= 2u) ? 0xFFu : 0xFu;
             early_opts.alpha_func = COMPARE_FUNC_ALWAYS;
             progress |= ac_nir_lower_ps_early(nir, &early_opts);
 
@@ -824,7 +824,8 @@ derive_gfx_rsrc_and_meta(const air_nir_shader *sh, struct ac_shader_config *conf
                                     S_0286D8_PS_W32_EN(wave_size == 32) |
                                     S_0286D8_PARAM_GEN(param_gen);
          stats->spi_shader_col_format = sh->ps_spi_col_format;
-         stats->cb_shader_mask = S_02823C_OUTPUT0_ENABLE(0xFu);
+         stats->cb_shader_mask = S_02823C_OUTPUT0_ENABLE(0xFu) |
+                                 ((sh->ps_num_mrt >= 2u) ? (0xFu << 4) : 0u);
          stats->spi_baryc_cntl = S_0286E0_POS_FLOAT_LOCATION(sh->ps_uses_frag_coord ? 0u : 2u) |
                                  S_0286E0_FRONT_FACE_ALL_BITS(0u);
          stats->db_shader_control = S_02880C_KILL_ENABLE(sh->ps_has_discard ? 1u : 0u) |

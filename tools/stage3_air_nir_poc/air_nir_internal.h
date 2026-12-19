@@ -75,7 +75,7 @@ typedef enum {
 typedef enum {
    AIR_OUT_POSITION = 0,      /* VS [[position]] -> VARYING_SLOT_POS */
    AIR_OUT_VARYING,           /* VS user varying -> VARYING_SLOT_VAR0 + varying_idx */
-   AIR_OUT_COLOR0,            /* PS [[color(0)]] -> FRAG_RESULT_DATA0 */
+   AIR_OUT_COLOR0,            /* PS [[color(0..1)]] -> FRAG_RESULT_DATA0..1 */
    AIR_OUT_POINT_SIZE,        /* VS [[point_size]] -> VARYING_SLOT_PSIZ */
    AIR_OUT_UNSUPPORTED,
 } air_out_kind;
@@ -166,6 +166,7 @@ struct air_nir_shader {
    bool vs_has_attr_ring;
    struct ac_arg attr_ring_arg;     /* VS USER_DATA: 4-dword GFX11 attribute-ring V# */
    unsigned ps_num_interp;          /* number of VARYING_SLOT_VAR* interpolated by PS */
+   unsigned ps_num_mrt;             /* number of color render targets declared (1 or 2) */
    uint32_t ps_input_ena;           /* SPI_PS_INPUT_ENA */
    uint32_t ps_input_addr;          /* SPI_PS_INPUT_ADDR */
    uint32_t ps_input_cntl[16];      /* SPI_PS_INPUT_CNTL_0..15 */
