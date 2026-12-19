@@ -208,6 +208,7 @@ typedef struct {
     nvmtl_native_async_complete_fn on_complete;
     void *user;
     size_t ib_dwords;
+    nvmtl_pm4_ip_type ip;    /* Item 166: submit IP (COMPUTE default, GFX for native render raw IB) */
 } async_slot;
 
 typedef struct {
@@ -521,6 +522,7 @@ static void async_slot_reset_transient(async_slot *s)
     s->on_complete = NULL;
     s->user = NULL;
     s->ib_dwords = 0;
+    s->ip = NVMTL_PM4_IP_COMPUTE;
 }
 
 static int async_slot_ensure_table(nvmtl_native_async *rt, async_slot *s)
@@ -1192,7 +1194,7 @@ static int async_submit_pending_locked(nvmtl_native_async *rt)
         async_slot_stage_inputs(rt, s);
         uint64_t seq = 0;
         const int ok = rt->t.submit_ib(rt->t.ctx, rt->ctx_id, s->ib_gpu_va, (uint32_t)s->ib_dwords,
-                                       NVMTL_PM4_IP_COMPUTE, &seq);
+                                       s->ip, &seq);
         s->submitted = 1;
         s->submit_ns = mono_ns();
         if (ok && seq) {
@@ -2043,7 +2045,7 @@ nvmtl_pm4_status nvmtl_native_async_submit(nvmtl_native_async *rt, const nvmtl_n
         async_slot_stage_inputs(rt, s);
         uint64_t seq = 0;
         const int ok = rt->t.submit_ib(rt->t.ctx, rt->ctx_id, s->ib_gpu_va, (uint32_t)s->ib_dwords,
-                                       NVMTL_PM4_IP_COMPUTE, &seq);
+                                       s->ip, &seq);
         s->submitted = 1;
         s->submit_ns = mono_ns();
         if (ok && seq) {
@@ -2071,17 +2073,20 @@ rollback:
     return fail_st;
 }
 
-nvmtl_pm4_status nvmtl_native_async_submit_raw_ib(nvmtl_native_async *rt,
-                                                  const uint32_t *ib, size_t ib_dwords,
-                                                  const uint64_t *poison_va, const uint64_t *poison_size,
-                                                  uint32_t n_poison,
-                                                  nvmtl_native_event *wait_event, uint64_t wait_value,
-                                                  nvmtl_native_event *signal_event, uint64_t signal_value,
-                                                  nvmtl_native_async_complete_fn on_complete, void *user,
-                                                  uint64_t *out_seqno)
+nvmtl_pm4_status nvmtl_native_async_submit_raw_ib_ip(nvmtl_native_async *rt,
+                                                     const uint32_t *ib, size_t ib_dwords,
+                                                     const uint64_t *poison_va, const uint64_t *poison_size,
+                                                     uint32_t n_poison,
+                                                     nvmtl_native_event *wait_event, uint64_t wait_value,
+                                                     nvmtl_native_event *signal_event, uint64_t signal_value,
+                                                     nvmtl_native_async_complete_fn on_complete, void *user,
+                                                     nvmtl_pm4_ip_type ip,
+                                                     uint64_t *out_seqno)
 {
     if (out_seqno) *out_seqno = 0;
     if (!rt || !ib || ib_dwords < 2u || ib_dwords > NVMTL_NATIVE_ASYNC_IB_DWORDS) return NVMTL_PM4_ERR_ARG;
+    if (ip != NVMTL_PM4_IP_GFX && ip != NVMTL_PM4_IP_COMPUTE && ip != NVMTL_PM4_IP_SDMA)
+        return NVMTL_PM4_ERR_ARG;
     if (n_poison > 0u && (!poison_va || !poison_size)) return NVMTL_PM4_ERR_ARG;
     if (ib[ib_dwords - 2u] != NVMTL_PM4_VERIFIED_CLEAR_NOP ||
         ib[ib_dwords - 1u] != NVMTL_PM4_VERIFIED_CLEAR_NOP)
@@ -2126,6 +2131,7 @@ nvmtl_pm4_status nvmtl_native_async_submit_raw_ib(nvmtl_native_async *rt,
         return ib_dwords > s->ib_capacity_dwords ? NVMTL_PM4_ERR_OVERFLOW : NVMTL_PM4_ERR_STATE;
     }
     async_slot_reset_transient(s);
+    s->ip = ip;
     memcpy(s->ib_cpu, ib, ib_dwords * sizeof(uint32_t));
     s->ib_dwords = ib_dwords;
     s->wait_event = wait_event;
@@ -2148,7 +2154,7 @@ nvmtl_pm4_status nvmtl_native_async_submit_raw_ib(nvmtl_native_async *rt,
     if (can_submit) {
         uint64_t seq = 0;
         const int ok = rt->t.submit_ib(rt->t.ctx, rt->ctx_id, s->ib_gpu_va, (uint32_t)s->ib_dwords,
-                                       NVMTL_PM4_IP_COMPUTE, &seq);
+                                       s->ip, &seq);
         s->submitted = 1;
         s->submit_ns = mono_ns();
         if (ok && seq) {
@@ -2168,6 +2174,20 @@ nvmtl_pm4_status nvmtl_native_async_submit_raw_ib(nvmtl_native_async *rt,
     pthread_cond_signal(&rt->cond_work);
     pthread_mutex_unlock(&rt->lock);
     return NVMTL_PM4_OK;
+}
+
+nvmtl_pm4_status nvmtl_native_async_submit_raw_ib(nvmtl_native_async *rt,
+                                                  const uint32_t *ib, size_t ib_dwords,
+                                                  const uint64_t *poison_va, const uint64_t *poison_size,
+                                                  uint32_t n_poison,
+                                                  nvmtl_native_event *wait_event, uint64_t wait_value,
+                                                  nvmtl_native_event *signal_event, uint64_t signal_value,
+                                                  nvmtl_native_async_complete_fn on_complete, void *user,
+                                                  uint64_t *out_seqno)
+{
+    return nvmtl_native_async_submit_raw_ib_ip(rt, ib, ib_dwords, poison_va, poison_size, n_poison,
+                                               wait_event, wait_value, signal_event, signal_value,
+                                               on_complete, user, NVMTL_PM4_IP_COMPUTE, out_seqno);
 }
 
 /* ---- poll / wait / stats --------------------------------------------------------------------------------------- */
