@@ -155,90 +155,20 @@ def build_valid_stage_dir(
     drop_trust_hash_for: str | None = None,
     extra_stale_hash: str | None = None,
 ) -> dict[str, tuple[str | None, str | None]]:
-    """Populate a complete synthetic release stage directory.
+    """Populate a complete synthetic v0.8.0 release stage directory.
 
-    Returns mapping rel_path -> (uuid, cdhash20) for every Mach-O written.
+    Thin wrapper around ``build_release_bundle.build_synthetic_v080_stage`` so
+    the offline test fixture stays in lockstep with the bundler's synthetic
+    stage contract. Returns rel_path -> (uuid, cdhash20) for every Mach-O.
     """
-    macho_meta: dict[str, tuple[str | None, str | None]] = {}
-
-    # 1. Kext plists & binaries
-    create_minimal_plist(
-        stage_dir / "EFI/OC/Kexts/PhxBringup.kext/Contents/Info.plist",
-        "org.drip.PhxBringup",
+    meta = brb.build_synthetic_v080_stage(
+        stage_dir,
+        include_air_nir=include_optional_air_nir,
+        unsigned_rel=unsigned_rel,
+        drop_trust_hash_for=drop_trust_hash_for,
+        extra_stale_hash=extra_stale_hash,
     )
-    create_minimal_plist(
-        stage_dir / "EFI/OC/Kexts/NMTrust.kext/Contents/Info.plist",
-        "com.nullarc.NMTrust",
-    )
-    create_minimal_plist(
-        stage_dir / "Library/Extensions/PhxAccel.kext/Contents/Info.plist",
-        "com.luuumi.PhxAccel",
-    )
-
-    kext_bins = [
-        "EFI/OC/Kexts/PhxBringup.kext/Contents/MacOS/PhxBringup",
-        "EFI/OC/Kexts/NMTrust.kext/Contents/MacOS/NMTrust",
-        "Library/Extensions/PhxAccel.kext/Contents/MacOS/PhxAccel",
-    ]
-    for rel in kext_bins:
-        raw, u, cd = build_fake_macho(
-            rel.encode("utf-8"),
-            include_signature=(rel != unsigned_rel),
-        )
-        p = stage_dir / rel
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_bytes(raw)
-        p.chmod(0o755)
-        macho_meta[rel] = (u, cd)
-
-    # 2. Trust-listed GPU binaries
-    trust_list = list(brb.CORE_TRUST_IMAGES)
-    if include_optional_air_nir:
-        trust_list.extend(brb.OPTIONAL_TRUST_IMAGES)
-
-    trust_cdhashes: list[str] = []
-    for rel in trust_list:
-        raw, u, cd = build_fake_macho(
-            rel.encode("utf-8"),
-            include_signature=(rel != unsigned_rel),
-        )
-        p = stage_dir / rel
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_bytes(raw)
-        p.chmod(0o755)
-        macho_meta[rel] = (u, cd)
-        if cd is not None and rel != drop_trust_hash_for:
-            trust_cdhashes.append(cd)
-
-    if extra_stale_hash is not None:
-        trust_cdhashes.append(extra_stale_hash)
-
-    write_nmtrustlist_plist(
-        stage_dir / "Library/Extensions/NMTrustList.kext/Contents/Info.plist",
-        trust_cdhashes,
-    )
-
-    # 3. Support files + internal relative symlink
-    create_minimal_plist(
-        stage_dir / "PhxGPU/NVMTLDriver.bundle/Contents/Info.plist",
-        "com.nullarc.NVMTLDriver",
-    )
-    (stage_dir / "PhxGPU/nvmtl/nvrm610.conf").write_text(
-        "NVMTL_COMPUTE_WAVE_SIZE=32\nRADV_PERFTEST=cswave32\n"
-        "NVMTL_ALLOW_NN=Preview,qlmanage,QuickLookUIService\n",
-        encoding="utf-8",
-    )
-    (stage_dir / "PhxGPU/nvmtl/radeon_icd.json").write_text(
-        json.dumps({"file_format_version": "1.0.0", "ICD": {"library_path": "./libvulkan_radeon.dylib"}})
-        + "\n",
-        encoding="utf-8",
-    )
-    os.symlink("libvulkan.1.4.362.dylib", stage_dir / "PhxGPU/nvmtl/libvulkan.1.dylib")
-
-    (stage_dir / "LICENSE").write_text("PolyForm Noncommercial 1.0.0 / MIT\n", encoding="utf-8")
-    (stage_dir / "THIRD_PARTY_NOTICES.md").write_text("# Third Party Notices\n", encoding="utf-8")
-
-    return macho_meta
+    return meta["macho_meta"]
 
 
 # ---------------------------------------------------------------------------
@@ -623,12 +553,15 @@ class TestBuildReleaseBundle(unittest.TestCase):
             self.assertIn(f"cdhash={cd}", manifest_text)
             self.assertIn(u, notes_text)
             self.assertIn(cd, notes_text)
-        # 9 core + 1 optional libnullarc_air_nir.dylib = 10 unique CDHashes
-        self.assertEqual(len(res1.trust_cdhashes), 10)
+        # 11 trust images (9 core + libnullarc_air_nir + PhxVcnVideoDecoder) share 9 unique CDHashes
+        self.assertEqual(len(res1.trust_cdhashes), 9)
+        self.assertEqual(res1.verification.get("trust_image_count"), 11)
+        self.assertEqual(res1.kext_build, 36)
+        self.assertEqual(res1.verification.get("manifest_schema"), brb.MANIFEST_SCHEMA)
         self.assertIn("abc123456789", notes_text)
 
     def test_cli_with_mock_codesign_binary(self) -> None:
-        build_valid_stage_dir(self.stage, include_optional_air_nir=False)
+        build_valid_stage_dir(self.stage)
         mock_cs = self.root / "mock-codesign.sh"
         mock_cs.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         mock_cs.chmod(0o755)
