@@ -187,7 +187,11 @@ bool h264Description(CMVideoFormatDescriptionRef fmt, vt::FormatDescription &out
         return false;
 
     out = vt::FormatDescription{};
-    out.codec = vt::Codec::Avc1;
+    // Preserve the in-band sample-entry subtype (avc3 vs avc1) so routing selects the matching
+    // registration; the VCN kernel context still receives the canonical 'avc1' FourCC.
+    const FourCharCode subType = CMFormatDescriptionGetMediaSubType(fmt);
+    out.codec = subType == 0x61766333u ? vt::Codec::Avc3 : vt::Codec::Avc1;
+    out.inBandParameterSets = subType == 0x61766333u;
     switch (sps->profileIdc) {
     case 66:
         out.profile = vt::Profile::AvcBaseline;
@@ -266,7 +270,11 @@ bool hevcDescription(CMVideoFormatDescriptionRef fmt, vt::FormatDescription &out
         return false;
 
     out = vt::FormatDescription{};
-    out.codec = vt::Codec::Hvc1;
+    // Preserve the in-band sample-entry subtype (hev1 vs hvc1) so routing selects the matching
+    // registration; the VCN kernel context still receives the canonical 'hvc1' FourCC.
+    const FourCharCode subType = CMFormatDescriptionGetMediaSubType(fmt);
+    out.codec = subType == 0x68657631u ? vt::Codec::Hev1 : vt::Codec::Hvc1;
+    out.inBandParameterSets = subType == 0x68657631u;
     if (sps->generalProfileIdc == 1)
         out.profile = vt::Profile::HevcMain;
     else if (sps->generalProfileIdc == 2)

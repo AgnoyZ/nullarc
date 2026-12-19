@@ -148,7 +148,7 @@ void testNv12SessionAndReconfigure() {
         return created;
     };
     assert(addVcnDecoderSet(registry, factory));
-    assert(registry.count() == 7);
+    assert(registry.count() == 10);
 
     Session session(registry);
     assert(session.create(avcSmall()) == 0);
@@ -490,7 +490,7 @@ void testVp9Av1Session() {
             return created;
         };
         assert(addVcnDecoderSet(registry, factory));
-        assert(registry.count() == 7);
+        assert(registry.count() == 10);
 
         Session session(registry);
         assert(session.create(c.format) == 0);

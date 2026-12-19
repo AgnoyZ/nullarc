@@ -22,10 +22,10 @@ extern "C" {
 #define PHXVCNVT_EXPORT
 #endif
 
-// Registers this decoder for 'avc1', 'hvc1', 'vp09' and 'av01' (VP9/AV1 can be disabled with
-// PHXVCNVT_NO_VP9=1 / PHXVCNVT_NO_AV1=1). rating <= 0 means the default 1000. Returns 0 when every
-// attempted registration succeeded, -ENOSYS when the private VT entry point is absent, or the first
-// non-zero VT status. Calling it more than once re-registers with the same metadata.
+// Registers this decoder for 'avc1', 'avc3', 'hvc1', 'hev1', 'vp09' and 'av01' (VP9/AV1 can be
+// disabled with PHXVCNVT_NO_VP9=1 / PHXVCNVT_NO_AV1=1). rating <= 0 means the default 1000. Returns
+// 0 when every attempted registration succeeded, -ENOSYS when the private VT entry point is absent,
+// or the first non-zero VT status. Calling it more than once re-registers with the same metadata.
 PHXVCNVT_EXPORT int NMXVT_Register(int rating);
 
 // 1 when the format description is a profile this decoder handles: H.264 Baseline/Main/High at
