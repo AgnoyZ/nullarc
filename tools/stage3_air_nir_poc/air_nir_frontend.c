@@ -177,8 +177,14 @@ ty_is_aggregate(const air_type *t)
 #define AIR_MEM_INTRINSIC_MAX_BYTES 256
 #define AIR_MEM_INTRINSIC_MAX_BYTES_V8 512
 
+/* LLVM mangled helper names in stitched/upsampler modules exceed the old 128-byte buffer; truncating them made
+ * distinct template instantiations alias each other (and mis-report as recursive). */
+#define AIR_FN_NAME_MAX 1024
+/* Widest LLVM vector lowered through a scratch blob (real MPS kernels use <128 x float> for 16x8 tiles). */
+#define AIR_WIDE_VEC_MAX 128
+
 typedef struct {
-   char name[128];                          /* the leading '@' is kept, as read_name produces it */
+   char name[AIR_FN_NAME_MAX];              /* the leading '@' is kept, as read_name produces it */
    bool defined;
    bool registered;
    unsigned num_params;
@@ -217,7 +223,7 @@ typedef struct {
    air_sym syms[MAX_SYMS];
    unsigned num_syms;
 
-   char kernel_name[128];
+   char kernel_name[AIR_FN_NAME_MAX];
    uint32_t stage; /* AIR_NIR_STAGE_COMPUTE (1), _VERTEX (2), _FRAGMENT (3) */
    air_arg_meta arg_meta[MAX_ARGS];
    unsigned num_arg_meta;
@@ -787,6 +793,7 @@ static bool skip_fast_math(const char **pp);
 static void register_globals(air_parser *p, air_nir_shader *sh);
 static bool emit_instr(air_fn *f, const char *line, const char *dst_name, const air_type *dst_t);
 static bool find_kernel_body(air_parser *p, char ***body, unsigned *body_len);
+static air_module_fn *find_module_fn(air_parser *p, const char *name);
 static bool read_kernel_metadata(air_parser *p);
 
 static uint32_t
@@ -1339,6 +1346,21 @@ load_named_arg(air_fn *f, const char *name, bool *is_ptr, unsigned *as)
 {
    air_nir_shader *sh = f->sh;
    const air_arg_meta *m = arg_by_name(sh, name);
+   if (!m) {
+      /* Stitched AIR modules can leave air.arg_name off a metadata entry while the entry function's
+       * parameter still carries its positional AIR name (%buffer0, %texture1, ...). LLVM numbers entry
+       * parameters in declaration order, matching the metadata's own argument indices, so resolve by that
+       * exact positional correspondence when the metadata name is absent. */
+      air_module_fn *kfn = find_module_fn(f->p, f->p->kernel_name);
+      if (kfn) {
+         for (unsigned i = 0; i < kfn->num_params && i < sh->num_arg_meta; i++) {
+            if (strcmp(kfn->param_name[i], name) == 0) {
+               m = &sh->arg_meta[i];
+               break;
+            }
+         }
+      }
+   }
    if (!m)
       return NULL;
    unsigned idx = (unsigned)(m - sh->arg_meta);
@@ -1597,7 +1619,7 @@ parse_value(air_fn *f, const char **pp, air_val *out)
       while (*q && isspace((unsigned char)*q))
          q++;
       if (!isdigit((unsigned char)*q)) {
-         if (f->hint->count > 4 && f->hint->count <= 64 && f->hint->elem) {
+         if (f->hint->count > 4 && f->hint->count <= AIR_WIDE_VEC_MAX && f->hint->elem) {
             (*pp)++;
             unsigned es, ea;
             ty_size_align(f->hint->elem, &es, &ea);
@@ -1637,9 +1659,9 @@ parse_value(air_fn *f, const char **pp, air_val *out)
          return true;
       }
    }
-   /* Untyped wide-vector `splat (...)` operand when `f->hint` is a wide vector (> 4..64 lanes). */
+   /* Untyped wide-vector `splat (...)` operand when `f->hint` is a wide vector (> 4..AIR_WIDE_VEC_MAX lanes). */
    if (f->hint && f->hint->kind == TY_VEC && !f->hint->is_array &&
-       f->hint->count > 4 && f->hint->count <= 64 && f->hint->elem &&
+       f->hint->count > 4 && f->hint->count <= AIR_WIDE_VEC_MAX && f->hint->elem &&
        strncmp(*pp, "splat", 5) == 0 && !isalnum((unsigned char)(*pp)[5]) && (*pp)[5] != '_') {
       *pp += 5;
       skip_ws(pp);
@@ -1685,7 +1707,7 @@ parse_value(air_fn *f, const char **pp, air_val *out)
             out->v = nir_imm_int(&f->b, (int)off);
             return true;
          }
-         if (t.kind == TY_VEC && !t.is_array && t.elem && t.count > 4 && t.count <= 64 &&
+         if (t.kind == TY_VEC && !t.is_array && t.elem && t.count > 4 && t.count <= AIR_WIDE_VEC_MAX &&
              accept_word(pp, "splat")) {
             if (!accept(pp, "("))
                return fail(f->p, "expected '(' after wide-vector splat");
@@ -1709,7 +1731,7 @@ parse_value(air_fn *f, const char **pp, air_val *out)
             out->v = base;
             return true;
          }
-         if (t.kind == TY_VEC && !t.is_array && t.elem && t.count > 4 && t.count <= 64 && **pp == '<') {
+         if (t.kind == TY_VEC && !t.is_array && t.elem && t.count > 4 && t.count <= AIR_WIDE_VEC_MAX && **pp == '<') {
             (*pp)++;
             unsigned es, ea;
             ty_size_align(t.elem, &es, &ea);
@@ -1930,7 +1952,7 @@ parse_value(air_fn *f, const char **pp, air_val *out)
       return true;
    }
    if (f->hint && ty_is_aggregate(f->hint) && f->hint->kind == TY_VEC && !f->hint->is_array &&
-       f->hint->elem && f->hint->count > 4 && f->hint->count <= 64 && accept_word(pp, "splat")) {
+       f->hint->elem && f->hint->count > 4 && f->hint->count <= AIR_WIDE_VEC_MAX && accept_word(pp, "splat")) {
       if (!accept(pp, "("))
          return fail(f->p, "expected '(' after wide-vector splat");
       air_val inner;
@@ -2637,6 +2659,20 @@ typedef enum {
    AIR_INTR_GET_WIDTH_TEXTURE_2D,
    AIR_INTR_GET_HEIGHT_TEXTURE_2D,
    AIR_INTR_GET_NUM_MIP_LEVELS_TEXTURE_2D,
+   AIR_INTR_READ_TEXTURE_2D_ARRAY,
+   AIR_INTR_WRITE_TEXTURE_2D_ARRAY,
+   AIR_INTR_SAMPLE_TEXTURE_2D_ARRAY,
+   AIR_INTR_GATHER_TEXTURE_2D_ARRAY,
+   AIR_INTR_GET_WIDTH_TEXTURE_2D_ARRAY,
+   AIR_INTR_GET_HEIGHT_TEXTURE_2D_ARRAY,
+   AIR_INTR_GET_ARRAY_SIZE_TEXTURE_2D_ARRAY,
+   AIR_INTR_GET_NUM_MIP_LEVELS_TEXTURE_2D_ARRAY,
+   AIR_INTR_READ_DEPTH_2D,
+   AIR_INTR_SAMPLE_DEPTH_2D,
+   AIR_INTR_GATHER_DEPTH_2D,
+   AIR_INTR_GET_WIDTH_DEPTH_2D,
+   AIR_INTR_GET_HEIGHT_DEPTH_2D,
+   AIR_INTR_GET_NUM_MIP_LEVELS_DEPTH_2D,
    AIR_INTR_NULL_TEXTURE_2D,
    AIR_INTR_IS_NULL_TEXTURE,
    AIR_INTR_IS_FC_DEFINED,
@@ -2707,6 +2743,20 @@ static const air_intr_entry AIR_INTRS[] = {
    {"air.get_width_texture_2d",    AIR_INTR_GET_WIDTH_TEXTURE_2D},
    {"air.get_height_texture_2d",   AIR_INTR_GET_HEIGHT_TEXTURE_2D},
    {"air.get_num_mip_levels_texture_2d", AIR_INTR_GET_NUM_MIP_LEVELS_TEXTURE_2D},
+   {"air.read_texture_2d_array",         AIR_INTR_READ_TEXTURE_2D_ARRAY},
+   {"air.write_texture_2d_array",        AIR_INTR_WRITE_TEXTURE_2D_ARRAY},
+   {"air.sample_texture_2d_array",       AIR_INTR_SAMPLE_TEXTURE_2D_ARRAY},
+   {"air.gather_texture_2d_array",       AIR_INTR_GATHER_TEXTURE_2D_ARRAY},
+   {"air.get_width_texture_2d_array",    AIR_INTR_GET_WIDTH_TEXTURE_2D_ARRAY},
+   {"air.get_height_texture_2d_array",   AIR_INTR_GET_HEIGHT_TEXTURE_2D_ARRAY},
+   {"air.get_array_size_texture_2d_array", AIR_INTR_GET_ARRAY_SIZE_TEXTURE_2D_ARRAY},
+   {"air.get_num_mip_levels_texture_2d_array", AIR_INTR_GET_NUM_MIP_LEVELS_TEXTURE_2D_ARRAY},
+   {"air.read_depth_2d",                 AIR_INTR_READ_DEPTH_2D},
+   {"air.sample_depth_2d",               AIR_INTR_SAMPLE_DEPTH_2D},
+   {"air.gather_depth_2d",               AIR_INTR_GATHER_DEPTH_2D},
+   {"air.get_width_depth_2d",            AIR_INTR_GET_WIDTH_DEPTH_2D},
+   {"air.get_height_depth_2d",           AIR_INTR_GET_HEIGHT_DEPTH_2D},
+   {"air.get_num_mip_levels_depth_2d",   AIR_INTR_GET_NUM_MIP_LEVELS_DEPTH_2D},
    {"air.get_null_texture_2d",     AIR_INTR_NULL_TEXTURE_2D},
    {"air.is_null_texture_2d_array", AIR_INTR_IS_NULL_TEXTURE},
    {"air.is_null_texture_2d",      AIR_INTR_IS_NULL_TEXTURE},
@@ -3067,7 +3117,7 @@ emit_air_convert(air_fn *f, const char *name, const air_type *dst_t, const air_v
          return fail(f->p, "AIR intrinsic '%s' converts to %ux%u but the call's result type is %ux%u", name,
                      dc, db, want_c, want_b);
    }
-   if (sc > 4 && sc <= 64 && dc == sc) {
+   if (sc > 4 && sc <= AIR_WIDE_VEC_MAX && dc == sc) {
       /* Wide-vector air.convert (e.g. air.convert.f.v16bf16.f.v16f16, air.convert.f.v16f32.f.v16f16):
        * source and destination are scratch blobs; convert lane-by-lane. */
       if (!src->is_ptr || src->as != 0)
@@ -3149,6 +3199,111 @@ coerce_to(air_fn *f, nir_def *v, const air_type *t)
    if (want_bits && v->bit_size != want_bits)
       v = is_float ? nir_f2f_exact(&f->b, v, want_bits) : nir_u2uN(&f->b, v, want_bits);
    return v;
+}
+
+/* ---- texture descriptor / result helpers (Phase 7-11) ---------------------------------------------------- */
+
+static nir_def *
+air_tex_load_tdesc(air_fn *f, nir_def *handle)
+{
+   return nir_load_global(&f->b, 8, 32, handle, .align_mul = 32,
+                          .access = ACCESS_SMEM_AMD | ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+}
+
+static nir_def *
+air_tex_load_sdesc(air_fn *f, nir_def *handle)
+{
+   return nir_load_global(&f->b, 4, 32, handle, .align_mul = 16,
+                          .access = ACCESS_SMEM_AMD | ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+}
+
+/* AIR texture intrinsics return either a bare vector or `{ <4 x T>, i8 }` (the residency-code wrapper);
+ * unwrap to the value field and choose the matching NIR ALU type. */
+static const air_type *
+air_tex_vec_type(const air_type *dst_t, bool *wrap_struct)
+{
+   *wrap_struct = (dst_t->kind == TY_STRUCT && dst_t->num_fields >= 1 && dst_t->field_ty[0]);
+   return *wrap_struct ? dst_t->field_ty[0] : dst_t;
+}
+
+static nir_alu_type
+air_tex_result_type(const air_type *vec_t)
+{
+   unsigned bits = ty_bits(vec_t);
+   if (bits != 16 && bits != 32)
+      bits = 32;
+   if (ty_is_float(vec_t))
+      return bits == 16 ? nir_type_float16 : nir_type_float32;
+   return bits == 16 ? nir_type_uint16 : nir_type_uint32;
+}
+
+static nir_alu_type
+air_tex_store_type(unsigned bits, const char *name)
+{
+   if (bits != 16 && bits != 32)
+      bits = 32;
+   if (strstr(name, ".u."))
+      return bits == 16 ? nir_type_uint16 : nir_type_uint32;
+   if (strstr(name, ".s."))
+      return bits == 16 ? nir_type_int16 : nir_type_int32;
+   return bits == 16 ? nir_type_float16 : nir_type_float32;
+}
+
+/* Optional constant texel-offset operand: AIR passes `i1 is_offset, <2 x i32> offset`. Returns true with
+ * *out NULL when the flag is false/absent, and a 32-bit signed vector of `comps` lanes when enabled. */
+static bool
+air_tex_take_offset(air_fn *f, const air_val *flag, const air_val *offset, unsigned comps, nir_def **out)
+{
+   *out = NULL;
+   if (flag->is_ptr || flag->v->bit_size != 1 ||
+       !nir_src_is_const(nir_src_for_ssa(flag->v)) ||
+       nir_src_as_uint(nir_src_for_ssa(flag->v)) == 0)
+      return true;
+   if (offset->is_ptr || offset->v->num_components < comps)
+      return false;
+   nir_def *v = offset->v;
+   if (v->bit_size != 32)
+      v = nir_i2iN(&f->b, v, 32);
+   if (v->num_components > comps)
+      v = nir_trim_vector(&f->b, v, comps);
+   *out = v;
+   return true;
+}
+
+/* Add a signed integer texel offset to an image_load coordinate (NIR bindless image loads have no offset
+ * source), converting a narrow offset to 32-bit first. */
+static nir_def *
+air_tex_add_coord_offset(air_fn *f, nir_def *coord, const air_val *offset)
+{
+   if (!offset || offset->is_ptr)
+      return coord;
+   nir_def *off = offset->v;
+   if (off->num_components < 2)
+      return coord;
+   if (off->bit_size != 32)
+      off = nir_i2iN(&f->b, off, 32);
+   nir_def *x = nir_iadd(&f->b, nir_channel(&f->b, coord, 0), nir_channel(&f->b, off, 0));
+   nir_def *y = nir_iadd(&f->b, nir_channel(&f->b, coord, 1), nir_channel(&f->b, off, 1));
+   return nir_vec2(&f->b, x, y);
+}
+
+/* Store a texture result into its `{ <N x T>, i8 }` aggregate wrapper blob when AIR wraps it. */
+static bool
+air_tex_finish(air_fn *f, const air_type *dst_t, nir_def *texel, nir_def **out)
+{
+   bool wrap_struct = false;
+   (void)air_tex_vec_type(dst_t, &wrap_struct);
+   if (wrap_struct) {
+      unsigned off = agg_alloc_blob(f, dst_t, true);
+      air_val blob = {.is_ptr = true, .as = 0, .v = nir_imm_int(&f->b, (int)off)};
+      air_val tv = {.is_ptr = false, .as = 0, .v = texel};
+      if (!emit_store(f, tv, blob, 4))
+         return false;
+      *out = blob.v;
+   } else {
+      *out = texel;
+   }
+   return true;
 }
 
 /* Emit one AIR intrinsic call. `dst_t` is the call's result type (TY_VOID for a void call). */
@@ -4055,37 +4210,387 @@ emit_air_intrinsic(air_fn *f, const char *name, const air_type *dst_t, const cha
       return true;
    }
 
+   case AIR_INTR_READ_TEXTURE_2D_ARRAY: {
+      /* air.read_texture_2d_array.<type>(tex_ptr, [sampler], coord_v2i, slice_i, offset_v2i, lod, flags)
+       * Lowers to bindless_image_load with image_dim=2D, image_array=true and coordinate (x, y, slice). */
+      if (!f->p->allow_textures)
+         return unsupported(f->p, "AIR intrinsic '%s' requires opt-in texture compilation", name);
+      if (nops < 4 || !ops[0].is_ptr)
+         return fail(f->p, "%s requires (texture, coord, slice, ...)", name);
+      unsigned coord_idx = (nops >= 3 && ops[1].is_ptr) ? 2u : 1u;
+      if (nops <= coord_idx + 1)
+         return fail(f->p, "%s requires a coordinate and slice", name);
+      nir_def *coord = ops[coord_idx].v;
+      if (coord->num_components < 2)
+         return fail(f->p, "%s requires a 2-component integer coordinate", name);
+      if (coord->bit_size != 32)
+         coord = nir_u2u32(&f->b, coord);
+      nir_def *slice = ops[coord_idx + 1].v;
+      if (slice->bit_size != 32)
+         slice = nir_u2u32(&f->b, slice);
+      nir_def *c2 = nir_vec2(&f->b, nir_channel(&f->b, coord, 0), nir_channel(&f->b, coord, 1));
+      if (coord_idx + 2 < nops)
+         c2 = air_tex_add_coord_offset(f, c2, &ops[coord_idx + 2]);
+      nir_def *c4 = nir_vec4(&f->b, nir_channel(&f->b, c2, 0), nir_channel(&f->b, c2, 1),
+                             slice, nir_imm_int(&f->b, 0));
+      nir_def *lod = nir_imm_int(&f->b, 0);
+      if (coord_idx + 3 < nops && !ops[coord_idx + 3].is_ptr &&
+          ops[coord_idx + 3].v->num_components == 1) {
+         lod = ops[coord_idx + 3].v->bit_size == 32 ? ops[coord_idx + 3].v
+                                                    : nir_u2u32(&f->b, ops[coord_idx + 3].v);
+      }
+      nir_def *t_desc = air_tex_load_tdesc(f, ops[0].v);
+      bool wrap_struct = false;
+      const air_type *vec_t = air_tex_vec_type(dst_t, &wrap_struct);
+      unsigned res_bits = ty_bits(vec_t);
+      if (res_bits != 16 && res_bits != 32)
+         res_bits = 32;
+      unsigned res_comps = ty_comps(vec_t);
+      if (res_comps < 1 || res_comps > 4)
+         res_comps = 4;
+      nir_alu_type dest_type = air_tex_result_type(vec_t);
+      nir_def *texel = nir_bindless_image_load(&f->b, res_comps, res_bits, t_desc, c4,
+                                               nir_imm_int(&f->b, 0), lod,
+                                               .image_dim = GLSL_SAMPLER_DIM_2D,
+                                               .image_array = true,
+                                               .dest_type = dest_type,
+                                               .access = ACCESS_NON_WRITEABLE);
+      return air_tex_finish(f, dst_t, texel, out);
+   }
+
+   case AIR_INTR_WRITE_TEXTURE_2D_ARRAY: {
+      /* air.write_texture_2d_array.<type>(tex_ptr, coord_v2i, slice_i, color_v4, lod, flags) */
+      if (!f->p->allow_textures)
+         return unsupported(f->p, "AIR intrinsic '%s' requires opt-in texture compilation", name);
+      if (nops < 4 || !ops[0].is_ptr)
+         return fail(f->p, "%s requires (texture, coord, slice, color, ...)", name);
+      nir_def *coord = ops[1].v;
+      if (coord->num_components < 2)
+         return fail(f->p, "%s requires a 2-component integer coordinate", name);
+      if (coord->bit_size != 32)
+         coord = nir_u2u32(&f->b, coord);
+      nir_def *slice = ops[2].v;
+      if (slice->bit_size != 32)
+         slice = nir_u2u32(&f->b, slice);
+      nir_def *c4 = nir_vec4(&f->b, nir_channel(&f->b, coord, 0), nir_channel(&f->b, coord, 1),
+                             slice, nir_imm_int(&f->b, 0));
+      nir_def *color = ops[3].v;
+      if (color->bit_size != 16 && color->bit_size != 32)
+         return fail(f->p, "%s on %u-bit color is not supported", name, color->bit_size);
+      nir_def *lod = nir_imm_int(&f->b, 0);
+      if (nops >= 5 && !ops[4].is_ptr && ops[4].v->num_components == 1)
+         lod = ops[4].v->bit_size == 32 ? ops[4].v : nir_u2u32(&f->b, ops[4].v);
+      nir_def *t_desc = air_tex_load_tdesc(f, ops[0].v);
+      nir_bindless_image_store(&f->b, t_desc, c4, nir_imm_int(&f->b, 0), color, lod,
+                               .image_dim = GLSL_SAMPLER_DIM_2D,
+                               .image_array = true,
+                               .src_type = air_tex_store_type(color->bit_size, name));
+      return true;
+   }
+
+   case AIR_INTR_SAMPLE_TEXTURE_2D_ARRAY: {
+      /* air.sample_texture_2d_array.<type>(tex, samp, uv_v2f, slice_i, is_offset, offset_v2i,
+       *                                    is_lod, lod, min_lod, flags)
+       * Lowers to nir_texop_txl (or implicit-LOD tex when short) with is_array=true and a 3-component
+       * (u, v, slice) coordinate. */
+      if (!f->p->allow_textures)
+         return unsupported(f->p, "AIR intrinsic '%s' requires opt-in texture compilation", name);
+      if (nops < 4 || !ops[0].is_ptr || !ops[1].is_ptr)
+         return fail(f->p, "%s requires (texture, sampler, coord, slice, ...)", name);
+      nir_def *coord = ops[2].v;
+      if (coord->num_components < 2)
+         return fail(f->p, "%s requires a 2-component float coordinate", name);
+      if (coord->bit_size != 32)
+         coord = nir_f2f_exact(&f->b, coord, 32);
+      nir_def *slice_i = ops[3].v;
+      if (slice_i->bit_size != 32)
+         slice_i = nir_u2u32(&f->b, slice_i);
+      nir_def *slice_f = nir_u2f32(&f->b, slice_i);
+      nir_def *c3 = nir_vec3(&f->b, nir_channel(&f->b, coord, 0),
+                             nir_channel(&f->b, coord, 1), slice_f);
+      nir_def *lod = nir_imm_float(&f->b, 0.0f);
+      if (nops >= 8 && !ops[7].is_ptr && ops[7].v->num_components == 1)
+         lod = ops[7].v->bit_size == 32 ? ops[7].v : nir_f2f_exact(&f->b, ops[7].v, 32);
+      nir_def *offset = NULL;
+      if (nops >= 6) {
+         if (!air_tex_take_offset(f, &ops[4], &ops[5], 2, &offset))
+            return fail(f->p, "%s has a malformed texel offset", name);
+      }
+      nir_def *t_desc = air_tex_load_tdesc(f, ops[0].v);
+      nir_def *s_desc = air_tex_load_sdesc(f, ops[1].v);
+      bool wrap_struct = false;
+      const air_type *vec_t = air_tex_vec_type(dst_t, &wrap_struct);
+      unsigned res_bits = ty_bits(vec_t);
+      if (res_bits != 16 && res_bits != 32)
+         res_bits = 32;
+      nir_alu_type dest_type = air_tex_result_type(vec_t);
+      bool use_implicit_lod = (f->sh->stage == AIR_NIR_STAGE_FRAGMENT) && (nops < 8);
+      unsigned nsrc = 3 + (use_implicit_lod ? 0u : 1u) + (offset ? 1u : 0u);
+      nir_tex_instr *tex = nir_tex_instr_create(f->sh->nir, nsrc);
+      tex->op = use_implicit_lod ? nir_texop_tex : nir_texop_txl;
+      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      tex->is_array = true;
+      tex->coord_components = 3;
+      tex->dest_type = dest_type;
+      unsigned si = 0;
+      tex->src[si++] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, t_desc);
+      tex->src[si++] = nir_tex_src_for_ssa(nir_tex_src_sampler_handle, s_desc);
+      tex->src[si++] = nir_tex_src_for_ssa(nir_tex_src_coord, c3);
+      if (!use_implicit_lod)
+         tex->src[si++] = nir_tex_src_for_ssa(nir_tex_src_lod, lod);
+      if (offset)
+         tex->src[si++] = nir_tex_src_for_ssa(nir_tex_src_offset, offset);
+      nir_def_init(&tex->instr, &tex->def, 4, res_bits);
+      nir_builder_instr_insert(&f->b, &tex->instr);
+      return air_tex_finish(f, dst_t, &tex->def, out);
+   }
+
+   case AIR_INTR_GATHER_TEXTURE_2D_ARRAY: {
+      /* air.gather_texture_2d_array.<type>(tex, samp, uv_v2f, slice_i, is_offset, offset_v2i, comp, flags)
+       * Lowers to nir_texop_tg4 with is_array=true and a 3-component coordinate. */
+      if (!f->p->allow_textures)
+         return unsupported(f->p, "AIR intrinsic '%s' requires opt-in texture compilation", name);
+      if (nops < 4 || !ops[0].is_ptr || !ops[1].is_ptr)
+         return fail(f->p, "%s requires (texture, sampler, coord, slice, ...)", name);
+      nir_def *coord = ops[2].v;
+      if (coord->num_components < 2)
+         return fail(f->p, "%s requires a 2-component float coordinate", name);
+      if (coord->bit_size != 32)
+         coord = nir_f2f_exact(&f->b, coord, 32);
+      nir_def *slice_i = ops[3].v;
+      if (slice_i->bit_size != 32)
+         slice_i = nir_u2u32(&f->b, slice_i);
+      nir_def *slice_f = nir_u2f32(&f->b, slice_i);
+      nir_def *c3 = nir_vec3(&f->b, nir_channel(&f->b, coord, 0),
+                             nir_channel(&f->b, coord, 1), slice_f);
+      nir_def *offset = NULL;
+      if (nops >= 6) {
+         if (!air_tex_take_offset(f, &ops[4], &ops[5], 2, &offset))
+            return fail(f->p, "%s has a malformed texel offset", name);
+      }
+      unsigned comp = 0;
+      if (nops >= 7 && !ops[6].is_ptr && nir_src_is_const(nir_src_for_ssa(ops[6].v)))
+         comp = (unsigned)(nir_src_as_uint(nir_src_for_ssa(ops[6].v)) & 3u);
+      nir_def *t_desc = air_tex_load_tdesc(f, ops[0].v);
+      nir_def *s_desc = air_tex_load_sdesc(f, ops[1].v);
+      bool wrap_struct = false;
+      const air_type *vec_t = air_tex_vec_type(dst_t, &wrap_struct);
+      unsigned res_bits = ty_bits(vec_t);
+      if (res_bits != 16 && res_bits != 32)
+         res_bits = 32;
+      nir_alu_type dest_type = air_tex_result_type(vec_t);
+      nir_tex_instr *tex = nir_tex_instr_create(f->sh->nir, 3 + (offset ? 1u : 0u));
+      tex->op = nir_texop_tg4;
+      tex->component = comp;
+      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      tex->is_array = true;
+      tex->coord_components = 3;
+      tex->dest_type = dest_type;
+      unsigned si = 0;
+      tex->src[si++] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, t_desc);
+      tex->src[si++] = nir_tex_src_for_ssa(nir_tex_src_sampler_handle, s_desc);
+      tex->src[si++] = nir_tex_src_for_ssa(nir_tex_src_coord, c3);
+      if (offset)
+         tex->src[si++] = nir_tex_src_for_ssa(nir_tex_src_offset, offset);
+      nir_def_init(&tex->instr, &tex->def, 4, res_bits);
+      nir_builder_instr_insert(&f->b, &tex->instr);
+      return air_tex_finish(f, dst_t, &tex->def, out);
+   }
+
+   case AIR_INTR_READ_DEPTH_2D: {
+      /* air.read_depth_2d.<coordbits>.f32(tex, samp, i32 plane, coord_v2i, offset_v2i, lod, flags)
+       * Lowers to a 2D bindless_image_load; only channel 0 is the depth value. */
+      if (!f->p->allow_textures)
+         return unsupported(f->p, "AIR intrinsic '%s' requires opt-in texture compilation", name);
+      if (nops < 3 || !ops[0].is_ptr)
+         return fail(f->p, "%s requires (texture, sampler, coord, ...)", name);
+      unsigned coord_idx = 2u;
+      if (nops >= 4 && !ops[2].is_ptr && ops[2].v->num_components == 1 &&
+          ops[3].v->num_components >= 2)
+         coord_idx = 3u;
+      if (nops <= coord_idx)
+         return fail(f->p, "%s requires a coordinate", name);
+      nir_def *coord = ops[coord_idx].v;
+      if (coord->num_components < 2)
+         return fail(f->p, "%s requires a 2-component integer coordinate", name);
+      if (coord->bit_size != 32)
+         coord = nir_u2u32(&f->b, coord);
+      nir_def *c2 = nir_vec2(&f->b, nir_channel(&f->b, coord, 0), nir_channel(&f->b, coord, 1));
+      if (coord_idx + 1 < nops)
+         c2 = air_tex_add_coord_offset(f, c2, &ops[coord_idx + 1]);
+      nir_def *c4 = nir_vec4(&f->b, nir_channel(&f->b, c2, 0), nir_channel(&f->b, c2, 1),
+                             nir_imm_int(&f->b, 0), nir_imm_int(&f->b, 0));
+      nir_def *lod = nir_imm_int(&f->b, 0);
+      if (coord_idx + 2 < nops && !ops[coord_idx + 2].is_ptr &&
+          ops[coord_idx + 2].v->num_components == 1) {
+         lod = ops[coord_idx + 2].v->bit_size == 32 ? ops[coord_idx + 2].v
+                                                    : nir_u2u32(&f->b, ops[coord_idx + 2].v);
+      }
+      nir_def *t_desc = air_tex_load_tdesc(f, ops[0].v);
+      nir_def *texel4 = nir_bindless_image_load(&f->b, 4, 32, t_desc, c4,
+                                                nir_imm_int(&f->b, 0), lod,
+                                                .image_dim = GLSL_SAMPLER_DIM_2D,
+                                                .image_array = false,
+                                                .dest_type = nir_type_float32,
+                                                .access = ACCESS_NON_WRITEABLE);
+      bool wrap_struct = false;
+      const air_type *vec_t = air_tex_vec_type(dst_t, &wrap_struct);
+      nir_def *scalar = nir_channel(&f->b, texel4, 0);
+      unsigned res_comps = vec_t ? ty_comps(vec_t) : 1u;
+      nir_def *res = (res_comps <= 1) ? scalar : texel4;
+      return air_tex_finish(f, dst_t, res, out);
+   }
+
+   case AIR_INTR_SAMPLE_DEPTH_2D: {
+      /* air.sample_depth_2d.f32(tex, samp, i32 plane, uv_v2f, is_offset, offset_v2i,
+       *                         is_lod, lod, min_lod, flags) -> { float, i8 } */
+      if (!f->p->allow_textures)
+         return unsupported(f->p, "AIR intrinsic '%s' requires opt-in texture compilation", name);
+      if (nops < 3 || !ops[0].is_ptr || !ops[1].is_ptr)
+         return fail(f->p, "%s requires (texture, sampler, coord, ...)", name);
+      unsigned coord_idx = 2u;
+      if (nops >= 4 && !ops[2].is_ptr && ops[2].v->num_components == 1 &&
+          ops[3].v->num_components >= 2)
+         coord_idx = 3u;
+      if (nops <= coord_idx)
+         return fail(f->p, "%s requires a coordinate", name);
+      nir_def *coord = ops[coord_idx].v;
+      if (coord->num_components < 2)
+         return fail(f->p, "%s requires a 2-component float coordinate", name);
+      if (coord->bit_size != 32)
+         coord = nir_f2f_exact(&f->b, coord, 32);
+      nir_def *c2 = nir_trim_vector(&f->b, coord, 2);
+      nir_def *offset = NULL;
+      if (coord_idx + 2 < nops) {
+         if (!air_tex_take_offset(f, &ops[coord_idx + 1], &ops[coord_idx + 2], 2, &offset))
+            return fail(f->p, "%s has a malformed texel offset", name);
+      }
+      nir_def *lod = nir_imm_float(&f->b, 0.0f);
+      if (coord_idx + 4 < nops && !ops[coord_idx + 4].is_ptr &&
+          ops[coord_idx + 4].v->num_components == 1)
+         lod = ops[coord_idx + 4].v->bit_size == 32 ? ops[coord_idx + 4].v
+                                                    : nir_f2f_exact(&f->b, ops[coord_idx + 4].v, 32);
+      nir_def *t_desc = air_tex_load_tdesc(f, ops[0].v);
+      nir_def *s_desc = air_tex_load_sdesc(f, ops[1].v);
+      bool use_implicit_lod = (f->sh->stage == AIR_NIR_STAGE_FRAGMENT) &&
+                              (nops < coord_idx + 5);
+      unsigned nsrc = 3 + (use_implicit_lod ? 0u : 1u) + (offset ? 1u : 0u);
+      nir_tex_instr *tex = nir_tex_instr_create(f->sh->nir, nsrc);
+      tex->op = use_implicit_lod ? nir_texop_tex : nir_texop_txl;
+      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      tex->is_array = false;
+      tex->coord_components = 2;
+      tex->dest_type = nir_type_float32;
+      unsigned si = 0;
+      tex->src[si++] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, t_desc);
+      tex->src[si++] = nir_tex_src_for_ssa(nir_tex_src_sampler_handle, s_desc);
+      tex->src[si++] = nir_tex_src_for_ssa(nir_tex_src_coord, c2);
+      if (!use_implicit_lod)
+         tex->src[si++] = nir_tex_src_for_ssa(nir_tex_src_lod, lod);
+      if (offset)
+         tex->src[si++] = nir_tex_src_for_ssa(nir_tex_src_offset, offset);
+      nir_def_init(&tex->instr, &tex->def, 4, 32);
+      nir_builder_instr_insert(&f->b, &tex->instr);
+      nir_def *scalar = nir_channel(&f->b, &tex->def, 0);
+      return air_tex_finish(f, dst_t, scalar, out);
+   }
+
+   case AIR_INTR_GATHER_DEPTH_2D: {
+      /* air.gather_depth_2d.v4f32(tex, samp, i32 plane, uv_v2f, is_offset, offset_v2i, comp, flags) */
+      if (!f->p->allow_textures)
+         return unsupported(f->p, "AIR intrinsic '%s' requires opt-in texture compilation", name);
+      if (nops < 4 || !ops[0].is_ptr || !ops[1].is_ptr)
+         return fail(f->p, "%s requires (texture, sampler, coord, ...)", name);
+      unsigned coord_idx = 2u;
+      if (nops >= 4 && !ops[2].is_ptr && ops[2].v->num_components == 1 &&
+          ops[3].v->num_components >= 2)
+         coord_idx = 3u;
+      if (nops <= coord_idx)
+         return fail(f->p, "%s requires a coordinate", name);
+      nir_def *coord = ops[coord_idx].v;
+      if (coord->num_components < 2)
+         return fail(f->p, "%s requires a 2-component float coordinate", name);
+      if (coord->bit_size != 32)
+         coord = nir_f2f_exact(&f->b, coord, 32);
+      nir_def *c2 = nir_trim_vector(&f->b, coord, 2);
+      nir_def *offset = NULL;
+      if (coord_idx + 2 < nops) {
+         if (!air_tex_take_offset(f, &ops[coord_idx + 1], &ops[coord_idx + 2], 2, &offset))
+            return fail(f->p, "%s has a malformed texel offset", name);
+      }
+      unsigned comp = 0;
+      if (coord_idx + 3 < nops && !ops[coord_idx + 3].is_ptr &&
+          nir_src_is_const(nir_src_for_ssa(ops[coord_idx + 3].v)))
+         comp = (unsigned)(nir_src_as_uint(nir_src_for_ssa(ops[coord_idx + 3].v)) & 3u);
+      nir_def *t_desc = air_tex_load_tdesc(f, ops[0].v);
+      nir_def *s_desc = air_tex_load_sdesc(f, ops[1].v);
+      bool wrap_struct = false;
+      const air_type *vec_t = air_tex_vec_type(dst_t, &wrap_struct);
+      unsigned res_bits = ty_bits(vec_t);
+      if (res_bits != 16 && res_bits != 32)
+         res_bits = 32;
+      nir_alu_type dest_type = air_tex_result_type(vec_t);
+      nir_tex_instr *tex = nir_tex_instr_create(f->sh->nir, 3 + (offset ? 1u : 0u));
+      tex->op = nir_texop_tg4;
+      tex->component = comp;
+      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      tex->is_array = false;
+      tex->coord_components = 2;
+      tex->dest_type = dest_type;
+      unsigned si = 0;
+      tex->src[si++] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, t_desc);
+      tex->src[si++] = nir_tex_src_for_ssa(nir_tex_src_sampler_handle, s_desc);
+      tex->src[si++] = nir_tex_src_for_ssa(nir_tex_src_coord, c2);
+      if (offset)
+         tex->src[si++] = nir_tex_src_for_ssa(nir_tex_src_offset, offset);
+      nir_def_init(&tex->instr, &tex->def, 4, res_bits);
+      nir_builder_instr_insert(&f->b, &tex->instr);
+      return air_tex_finish(f, dst_t, &tex->def, out);
+   }
+
    case AIR_INTR_GET_WIDTH_TEXTURE_2D:
    case AIR_INTR_GET_HEIGHT_TEXTURE_2D:
-   case AIR_INTR_GET_NUM_MIP_LEVELS_TEXTURE_2D: {
-      /* Extract width / height / mip-levels directly from the GFX11 8-dword T# descriptor (ac_nir_lower_resinfo.c):
-       *   T#[1][31:30] = WIDTH_LO (2 bits), T#[2][11:0] = WIDTH_HI (12 bits) -> width  = (lo | (hi << 2)) + 1
-       *   T#[2][27:14] = HEIGHT   (14 bits)                                  -> height = height + 1
-       *   T#[3][4:0]   = BASE_LEVEL, T#[3][9:5] = LAST_LEVEL -> num_mip_levels = (last_level - base_level) + 1. */
+   case AIR_INTR_GET_NUM_MIP_LEVELS_TEXTURE_2D:
+   case AIR_INTR_GET_WIDTH_TEXTURE_2D_ARRAY:
+   case AIR_INTR_GET_HEIGHT_TEXTURE_2D_ARRAY:
+   case AIR_INTR_GET_NUM_MIP_LEVELS_TEXTURE_2D_ARRAY:
+   case AIR_INTR_GET_WIDTH_DEPTH_2D:
+   case AIR_INTR_GET_HEIGHT_DEPTH_2D:
+   case AIR_INTR_GET_NUM_MIP_LEVELS_DEPTH_2D: {
+      /* Extract width / height / mip-levels directly from the GFX11 8-dword T# descriptor
+       * (ac_nir_lower_resinfo.c; C_00A004/8/0C field masks are complements of the field bits):
+       *   T#[1][31:30] = WIDTH_LO (2 bits), T#[2][13:0] = WIDTH_HI (14 bits) -> width = (lo | (hi << 2)) + 1
+       *   T#[2][29:14] = HEIGHT   (16 bits)                                  -> height = height + 1
+       *   T#[3][15:12] = BASE_LEVEL, T#[3][19:16] = LAST_LEVEL_GFX10 -> num_mip_levels = (last - base) + 1. */
       if (!f->p->allow_textures)
          return unsupported(f->p, "AIR intrinsic '%s' requires opt-in texture compilation", name);
       if (nops < 1 || !ops[0].is_ptr)
          return fail(f->p, "%s requires a texture handle", name);
-      nir_def *t_desc = nir_load_global(&f->b, 8, 32, ops[0].v, .align_mul = 32,
-                                        .access = ACCESS_SMEM_AMD | ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+      nir_def *t_desc = air_tex_load_tdesc(f, ops[0].v);
       nir_def *dim;
-      if (kind == AIR_INTR_GET_NUM_MIP_LEVELS_TEXTURE_2D) {
-         nir_def *base_level = nir_ubfe_imm(&f->b, nir_channel(&f->b, t_desc, 3), 0, 5);
-         nir_def *last_level = nir_ubfe_imm(&f->b, nir_channel(&f->b, t_desc, 3), 5, 5);
+      bool is_mips = (kind == AIR_INTR_GET_NUM_MIP_LEVELS_TEXTURE_2D ||
+                      kind == AIR_INTR_GET_NUM_MIP_LEVELS_TEXTURE_2D_ARRAY ||
+                      kind == AIR_INTR_GET_NUM_MIP_LEVELS_DEPTH_2D);
+      if (is_mips) {
+         nir_def *base_level = nir_ubfe_imm(&f->b, nir_channel(&f->b, t_desc, 3), 12, 4);
+         nir_def *last_level = nir_ubfe_imm(&f->b, nir_channel(&f->b, t_desc, 3), 16, 4);
          dim = nir_iadd_imm(&f->b, nir_isub(&f->b, last_level, base_level), 1);
       } else {
          nir_def *lod = nir_imm_int(&f->b, 0);
          if (nops >= 2 && !ops[1].is_ptr && ops[1].v->num_components == 1)
             lod = ops[1].v->bit_size == 32 ? ops[1].v : nir_u2u32(&f->b, ops[1].v);
-         if (kind == AIR_INTR_GET_WIDTH_TEXTURE_2D) {
+         bool is_width = (kind == AIR_INTR_GET_WIDTH_TEXTURE_2D ||
+                          kind == AIR_INTR_GET_WIDTH_TEXTURE_2D_ARRAY ||
+                          kind == AIR_INTR_GET_WIDTH_DEPTH_2D);
+         if (is_width) {
             nir_def *w_lo = nir_ubfe_imm(&f->b, nir_channel(&f->b, t_desc, 1), 30, 2);
-            nir_def *w_hi = nir_ubfe_imm(&f->b, nir_channel(&f->b, t_desc, 2), 0, 12);
+            nir_def *w_hi = nir_ubfe_imm(&f->b, nir_channel(&f->b, t_desc, 2), 0, 14);
             dim = nir_iadd_imm(&f->b, nir_iadd(&f->b, w_lo, nir_ishl_imm(&f->b, w_hi, 2)), 1);
          } else {
-            nir_def *h = nir_ubfe_imm(&f->b, nir_channel(&f->b, t_desc, 2), 14, 14);
+            nir_def *h = nir_ubfe_imm(&f->b, nir_channel(&f->b, t_desc, 2), 14, 16);
             dim = nir_iadd_imm(&f->b, h, 1);
          }
-         nir_def *base_level = nir_ubfe_imm(&f->b, nir_channel(&f->b, t_desc, 3), 0, 5);
+         nir_def *base_level = nir_ubfe_imm(&f->b, nir_channel(&f->b, t_desc, 3), 12, 4);
          nir_def *level = nir_iadd(&f->b, base_level, lod);
          dim = nir_umax(&f->b, nir_ushr(&f->b, dim, level), nir_imm_int(&f->b, 1));
       }
@@ -4093,6 +4598,27 @@ emit_air_intrinsic(air_fn *f, const char *name, const air_type *dst_t, const cha
       if (bits && bits != 32)
          dim = nir_u2uN(&f->b, dim, bits);
       *out = dim;
+      return true;
+   }
+
+   case AIR_INTR_GET_ARRAY_SIZE_TEXTURE_2D_ARRAY: {
+      /* T#[4][12:0] = last_array (DEPTH_GFX10), T#[4][29:16] = base_array, T#[3][31:28] = TYPE.
+       * A 2D (non-array) descriptor programs DEPTH as pitch, so ac_nir_lower_resinfo clamps last_array to 0. */
+      if (!f->p->allow_textures)
+         return unsupported(f->p, "AIR intrinsic '%s' requires opt-in texture compilation", name);
+      if (nops < 1 || !ops[0].is_ptr)
+         return fail(f->p, "%s requires a texture handle", name);
+      nir_def *t_desc = air_tex_load_tdesc(f, ops[0].v);
+      nir_def *last_array = nir_ubfe_imm(&f->b, nir_channel(&f->b, t_desc, 4), 0, 13);
+      nir_def *base_array = nir_ubfe_imm(&f->b, nir_channel(&f->b, t_desc, 4), 16, 14);
+      nir_def *type = nir_ubfe_imm(&f->b, nir_channel(&f->b, t_desc, 3), 28, 4);
+      nir_def *is_2d = nir_ieq_imm(&f->b, type, 9); /* V_008F1C_SQ_RSRC_IMG_2D */
+      last_array = nir_bcsel(&f->b, is_2d, nir_imm_int(&f->b, 0), last_array);
+      nir_def *layers = nir_iadd_imm(&f->b, nir_isub(&f->b, last_array, base_array), 1);
+      unsigned bits = ty_bits(dst_t);
+      if (bits && bits != 32)
+         layers = nir_u2uN(&f->b, layers, bits);
+      *out = layers;
       return true;
    }
 
@@ -5634,7 +6160,7 @@ emit_call_instr(air_fn *f, const char **pp, const char *dst_name, const air_type
       skip_fast_math(pp);
       skip_operand_attrs(pp);
    }
-   char callee[128];
+   char callee[AIR_FN_NAME_MAX];
    read_name(pp, callee, sizeof callee);
    if (callee[0] != '@')
       return fail(f->p, "a call without an '@' callee is not supported");
@@ -5692,7 +6218,7 @@ emit_binary_instr(air_fn *f, const char *op, const char **pp, const char *dst_na
          return false;
    }
 
-   if (ty_is_aggregate(&op_t) && op_t.kind == TY_VEC && op_t.count > 4 && op_t.count <= 64 && op_t.elem) {
+   if (ty_is_aggregate(&op_t) && op_t.kind == TY_VEC && op_t.count > 4 && op_t.count <= AIR_WIDE_VEC_MAX && op_t.elem) {
       /* Element-wise binary op on a wide vector scratch blob (e.g. <64 x float> fmul on a simdgroup matrix). */
       if (!a.is_ptr || a.as != 0 || !b.is_ptr || b.as != 0)
          return fail(f->p, "wide-vector '%s' requires scratch-blob operands", op);
@@ -7001,7 +7527,7 @@ emit_instr(air_fn *f, const char *line, const char *dst_name, const air_type *ds
          return fail(f->p, "expected ',' before the index of an insertelement");
       if (!parse_value(f, &pp, &i))
          return false;
-      if (vt.kind == TY_VEC && vt.count > 4 && vt.count <= 64 && vt.elem && v.is_ptr && v.as == 0) {
+      if (vt.kind == TY_VEC && vt.count > 4 && vt.count <= AIR_WIDE_VEC_MAX && vt.elem && v.is_ptr && v.as == 0) {
          unsigned size, align, es, ea;
          ty_size_align(&vt, &size, &align);
          ty_size_align(vt.elem, &es, &ea);
@@ -7070,8 +7596,8 @@ emit_instr(air_fn *f, const char *line, const char *dst_name, const air_type *ds
          return fail(f->p, "the mask of a shufflevector must be a constant integer vector");
       /* Wide-vector shufflevector (e.g. `shufflevector <1 x float> %v, <1 x float> poison, <64 x i32> zeroinitializer`,
        * or extracting/suffling from a `<64 x T>` scratch blob): handle splat/zeroinitializer and constant masks up to 64. */
-      if (mask_t.count > 4 && mask_t.count <= 64 && src0_t.kind == TY_VEC && src0_t.elem) {
-         unsigned lane_idx[64];
+      if (mask_t.count > 4 && mask_t.count <= AIR_WIDE_VEC_MAX && src0_t.kind == TY_VEC && src0_t.elem) {
+         unsigned lane_idx[AIR_WIDE_VEC_MAX];
          skip_ws(&pp);
          if (accept_word(&pp, "zeroinitializer")) {
             for (unsigned i = 0; i < mask_t.count; i++)
@@ -7439,7 +7965,7 @@ read_kernel_metadata(air_parser *p)
    const char *at = strchr(node, '@');
    if (!at)
       return fail(p, "%s does not name a function", want_key);
-   char fn[128];
+   char fn[AIR_FN_NAME_MAX];
    const char *q = at;
    read_name(&q, fn, sizeof fn);
    if (fn[0] != '@')
@@ -7633,10 +8159,9 @@ read_kernel_metadata(air_parser *p)
                            : md_has(anode, "air.sampler") ? "sampler" : "imageblock");
             }
             if (md_has(anode, "air.texture")) {
-               /* Only 2D textures (not 2d_array/3d/cube/1d) are modelled; fail closed otherwise. */
-               if (md_has(anode, "texture2d_array") || md_has(anode, "texture3d") ||
-                   md_has(anode, "texturecube") || md_has(anode, "texture1d") ||
-                   md_has(anode, "array_ref")) {
+               /* 2D and 2D-array textures are modelled; 3D/cube/1D and array_ref handles fail closed. */
+               if (md_has(anode, "texture3d") || md_has(anode, "texturecube") ||
+                   md_has(anode, "texture1d") || md_has(anode, "array_ref")) {
                   return unsupported(p, "argument %ld is a non-2D AIR texture, which is not yet supported", idx);
                }
                m->kind = AIR_ARG_TEXTURE_2D;
@@ -7693,7 +8218,7 @@ find_kernel_body(air_parser *p, char ***body, unsigned *body_len)
       const char *at = strchr(s, '@');
       if (!at)
          continue;
-      char fn[128];
+      char fn[AIR_FN_NAME_MAX];
       const char *q = at;
       read_name(&q, fn, sizeof fn);
       if (strcmp(fn, p->kernel_name) == 0) {
@@ -8371,7 +8896,7 @@ typedef struct {
    unsigned next_scope;
    unsigned total_calls;
    unsigned total_lines;
-   char stack[AIR_INLINE_MAX_DEPTH][128];
+   char stack[AIR_INLINE_MAX_DEPTH][AIR_FN_NAME_MAX];
    unsigned depth;
    /* For every block split by a call, original label -> continuation label; applied to phi predecessors after
     * expansion, in order. */
@@ -8413,7 +8938,7 @@ register_module_functions(air_parser *p)
       const char *at = strchr(line, '@');
       if (!at)
          continue;
-      char name[128];
+      char name[AIR_FN_NAME_MAX];
       const char *q = at;
       read_name(&q, name, sizeof name);
       if (name[0] != '@' || find_module_fn(p, name))
@@ -8662,7 +9187,7 @@ parse_helper_call(air_parser *p, const char *line, inline_call *ci)
    ci->ret_txt[rlen] = 0;
 
    skip_ws(&s);
-   char callee[128];
+   char callee[AIR_FN_NAME_MAX];
    read_name(&s, callee, sizeof callee);
    if (callee[0] != '@')
       return false;
@@ -9717,6 +10242,25 @@ air_nir_compile_text(const char *ll, const air_nir_opts *opts, air_nir_shader **
 
    if (!read_kernel_metadata(&p))
       return p.unsupported ? AIR_NIR_ERR_UNSUPPORTED : AIR_NIR_ERR_NO_KERNEL;
+
+   /* MRT1-only fragment shaders (render_target 1 without render_target 0) that also discard fragments hit an
+    * ACO PS export/validation dominance bug (Debug assertion in aco_interface.cpp, Release validation error).
+    * Keep that narrow pattern fail-closed; plain MRT1-only shaders without discard still compile. */
+   if (p.stage == AIR_NIR_STAGE_FRAGMENT && strstr(ll, "@air.discard_fragment") != NULL) {
+      bool has_rt0 = false, has_rt1 = false;
+      for (unsigned i = 0; i < p.num_out_meta; i++) {
+         if (p.out_meta[i].kind != AIR_OUT_COLOR0)
+            continue;
+         if (p.out_meta[i].rt_index == 0u)
+            has_rt0 = true;
+         else if (p.out_meta[i].rt_index == 1u)
+            has_rt1 = true;
+      }
+      if (has_rt1 && !has_rt0) {
+         unsupported(&p, "fragment render target 1 without render target 0 with discard is not supported");
+         return AIR_NIR_ERR_UNSUPPORTED;
+      }
+   }
 
    air_nir_shader *sh = calloc(1, sizeof(*sh));
    if (!sh) {
