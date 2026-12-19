@@ -23,6 +23,7 @@
 #include <string.h>
 #include "phx_surf_span.h"
 #include "nvmtl_surf_share.h"   /* nvmtl_ss_grant: the import seam's real type */
+#include "nvmtl_srgb_storage_compat.h"
 
 /* ---- IOSurface doubles ----
  * Importing <Metal/Metal.h> pulls in the real IOSurfaceRef.h, which declares these functions non-static. The
@@ -110,7 +111,7 @@ static uint32_t nvmtl_vram_tag_bump(IOSurfaceRef surf, NSUInteger plane, uint32_
 /* Field-exact doubles of the real nvmtl_vk.h structs: the extracted production code is compiled against these
  * layouts, so a field the production reads that the double lacks is a compile error, not a silent mismatch. */
 typedef struct { void *buf; void *mem; void *map; size_t size; size_t alloc; int placed; void *pool; size_t poff; int imported; int bar1; size_t moff; int sparse, sysmem; int htype; nvmtl_ss_grant sharedGrant; } nvk_buffer;
-typedef struct { void *img; void *mem; void *view; uint32_t w, h; size_t alloc; uint32_t layout; uint32_t mips; uint32_t fmt, bpp; uint32_t storage, mtl_type, layers; int placed; uint32_t bw, bh; uint32_t samples; uint32_t sysmem; uint32_t vkflags, usage; uint32_t vpair; uint64_t up_token; } nvk_image;
+typedef struct { void *img; void *mem; void *view; void *storage_view; uint32_t w, h; size_t alloc; uint32_t layout; uint32_t mips; uint32_t fmt, bpp; uint32_t storage, mtl_type, layers; int placed; uint32_t bw, bh; uint32_t samples; uint32_t sysmem; uint32_t vkflags, usage; uint32_t vpair; uint64_t up_token; } nvk_image;
 
 int nvmtl_surf_share_import_host(uint32_t surfaceID, const void *base, uint64_t span,
                                  nvmtl_ss_host_import_fn import, void *ctx,
@@ -198,7 +199,7 @@ static char nvmtl_surface_cache_key, nvmtl_surface_keep_key, nvmtl_surface_epoch
  * The production implementation is an @implementation that calls nvmtl_vk_* on dealloc; here the same shape is
  * a class whose fields match exactly, and the extraction compiles the production dealloc logic inline in the
  * root cases. The extracted production functions only construct it and read its fields. */
-@interface NVMTLRetiredBacking : NSObject { @public nvk_image _img; nvk_buffer _buf; void *_view; void *_swzView; } @end
+@interface NVMTLRetiredBacking : NSObject { @public nvk_image _img; nvk_buffer _buf; void *_view; void *_swzView; void *_storageView; } @end
 @implementation NVMTLRetiredBacking @end
 
 /* ---- NVMTLTexture double with exactly the fields the extracted code touches ---- */
@@ -217,7 +218,7 @@ static _Atomic int g_alive;
     IOSurfaceRef _surf;
     nvk_image _i;
     nvk_buffer _hostBuf;
-    void *_ownView, *_swzView, *_sampledDepthView;
+    void *_ownView, *_ownStorageView, *_swzView, *_sampledDepthView;
     NSMutableArray *_retiredBackings;
     id _surfCacheDev;
     NSMapTable *_surfCache;

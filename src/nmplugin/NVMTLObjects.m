@@ -967,7 +967,7 @@ static void nvmtl_retain_resource(NVMTLCommandBuffer *cb, id resource);
 // any way Metal allows - ImageIO makes its HDR output IOSurface textures that way and writes them.
 static void *nvmtl_storage_view_for(NVMTLCommandBuffer *cb, NVMTLTexture *t, BOOL writes) {
     if (!t) return NULL;
-    if (t->_stex) return [t nvview];
+    if (t->_stex) return [t nvstorageview];
     const MTLTextureUsage usage = (MTLTextureUsage)t->_usage;   // not -usage, which answers ShaderRead for Unknown
     if (!writes || !cb || cb->_c.in_rp || t->_parent || (usage && !(usage & MTLTextureUsageShaderWrite))) return NULL;
     nvk_image *im = [t nvi];
@@ -994,7 +994,7 @@ static void *nvmtl_storage_view_for(NVMTLCommandBuffer *cb, NVMTLTexture *t, BOO
         nvmtl_retain_resource(cb, t);
     }
     nvmtl_vk_cmd_prepare_sampled_image(&cb->_c, &t->_stTwin, 1);
-    return t->_stTwin.view;
+    return nvmtl_srgb_select_view(1, t->_stTwin.view, t->_stTwin.storage_view);
 }
 NSDictionary *nvmtl_function_reflection(NVMTLFunction *function);
 static BOOL nvmtl_function_writes_texture(NVMTLFunction *fn, NSUInteger index) {
@@ -1214,6 +1214,13 @@ extern int nvmtl_depthfmt_public(MTLPixelFormat, uint32_t *, uint32_t *);
     return _ownView ? _ownView : image->view;
 }
 - (void *)nvsampleview { nvmtl_surface_ensure_shared(self); return _swzView ? _swzView : [self nvview]; }
+- (void *)nvstorageview {
+    nvmtl_surface_ensure_shared(self);
+    if (_ownStorageView) return _ownStorageView;
+    if (_ownView) return _ownView;
+    nvk_image *image = [self nvi];
+    return nvmtl_srgb_select_view(1, image->view, image->storage_view);
+}
 /* MTLTextureDescriptor.swizzle applies when the texture is sampled or read, not to attachments or shader writes, so it
  * gets a view of its own for the sampled binds and the identity view stays for everything else. IconServices hands
  * gray + alpha image layers over as RG8 with swizzle (r, r, r, g); with the swizzle dropped, alpha landed in green. */
@@ -1242,6 +1249,7 @@ void nvmtl_texture_desc_swizzle(NVMTLTexture *t, MTLTextureDescriptor *d) {
     if (_tbView || _tbAlias) { nvmtl_vk_texel_view_destroy(_tbAlias, _tbView); _tbView = _tbAlias = NULL; }
     if (_resid) nvmtl_resid_texture_gone(_resid);
     if (_ownView) nvmtl_vk_image_view_destroy(_ownView);
+    if (_ownStorageView) nvmtl_vk_image_view_destroy(_ownStorageView);
     if (_swzView) nvmtl_vk_image_view_destroy(_swzView);
     if (!_parent && _parkable && _subHeap && _i.img) nvmtl_heap_park(_subHeap, &_i, _pkey, _heapOffset, _pkLen);
     if (!_parent && _bparkable && _backBuf && _i.img) nvmtl_bpark_put(_backBuf, &_i, _pkey);
@@ -1254,8 +1262,9 @@ void nvmtl_texture_desc_swizzle(NVMTLTexture *t, MTLTextureDescriptor *d) {
             if (old->_img.img) nvmtl_vk_image_destroy(&old->_img);
             if (old->_buf.buf) nvmtl_vk_buffer_destroy(&old->_buf);
             if (old->_view) nvmtl_vk_image_view_destroy(old->_view);
+            if (old->_storageView) nvmtl_vk_image_view_destroy(old->_storageView);
             if (old->_swzView) nvmtl_vk_image_view_destroy(old->_swzView);
-            old->_img = (nvk_image){0}; old->_buf = (nvk_buffer){0}; old->_view = old->_swzView = NULL;
+            old->_img = (nvk_image){0}; old->_buf = (nvk_buffer){0}; old->_view = old->_storageView = old->_swzView = NULL;
         }
         _retiredBackings = nil;
     }
@@ -1661,7 +1670,25 @@ static NVMTLTexture *nvmtl_texbuf_view(NVMTLTexture *t, MTLPixelFormat f) {
     if (nvmtl_vk_image_view_create_range([v nvi], vkf, a8, v->_baseLevel, v->_mips, v->_baseSlice, v->_viewSlices, v->_viewType, &v->_ownView)) {
         nvlog("newTextureView: view create FAILED"); return nil;
     }
-    v->_stex = [v nvi]->storage && !a8 && nvmtl_vk_format_is_storage(vkf);
+    {
+        nvk_image *bi = [v nvi];
+        const int directSt = (!a8 && bi->storage) ? nvmtl_vk_format_is_storage(vkf) : 0;
+        const uint32_t srgbTwin = (!directSt && !a8 && bi->storage) ? nvmtl_srgb_linear_twin(vkf) : 0u;
+        const int twinSt = srgbTwin ? nvmtl_vk_format_is_storage(srgbTwin) : 0;
+        int canStore = 0, needSep = 0; uint32_t stFmt = 0u;
+        nvmtl_srgb_subview_storage_plan(vkf, a8, bi->storage != 0,
+            (bi->vkflags & NVMTL_VK_IMG_CREATE_MUTABLE_BIT) != 0, bi->vpair, bi->fmt,
+            directSt, twinSt, &canStore, &needSep, &stFmt);
+        if (canStore && needSep && stFmt) {
+            if (nvmtl_vk_image_view_create_range(bi, stFmt, 0, v->_baseLevel, v->_mips, v->_baseSlice, v->_viewSlices, v->_viewType, &v->_ownStorageView) == 0) {
+                v->_stex = YES;
+            } else {
+                v->_stex = NO;
+            }
+        } else {
+            v->_stex = canStore != 0;
+        }
+    }
     return v;
 }
 int nvmtl_vk_cmd_attachment_view_fmt(nvk_cmdbuf *c, nvk_image *img, int depth, uint32_t level, uint32_t slice, uint32_t vkfmt, int a8,
@@ -1706,7 +1733,25 @@ static uint32_t nvmtl_tex_attach_vkfmt(NVMTLTexture *t, int *a8) {
         nvlog("newTextureView: pixel format %lu is %u B per element, its texture's is %u B - nil", (unsigned long)f, bpp, [v nvi]->bpp); return nil; }
     uint32_t nslices = (uint32_t)slices.length;
     if (nvmtl_vk_image_view_create_range([v nvi], vkf, a8, v->_baseLevel, v->_mips, v->_baseSlice, nslices, (uint32_t)tt, &v->_ownView)) { nvlog("newTextureView: typed view FAILED"); return nil; }
-    v->_stex = [v nvi]->storage && !a8 && nvmtl_vk_format_is_storage(vkf);
+    {
+        nvk_image *bi = [v nvi];
+        const int directSt = (!a8 && bi->storage) ? nvmtl_vk_format_is_storage(vkf) : 0;
+        const uint32_t srgbTwin = (!directSt && !a8 && bi->storage) ? nvmtl_srgb_linear_twin(vkf) : 0u;
+        const int twinSt = srgbTwin ? nvmtl_vk_format_is_storage(srgbTwin) : 0;
+        int canStore = 0, needSep = 0; uint32_t stFmt = 0u;
+        nvmtl_srgb_subview_storage_plan(vkf, a8, bi->storage != 0,
+            (bi->vkflags & NVMTL_VK_IMG_CREATE_MUTABLE_BIT) != 0, bi->vpair, bi->fmt,
+            directSt, twinSt, &canStore, &needSep, &stFmt);
+        if (canStore && needSep && stFmt) {
+            if (nvmtl_vk_image_view_create_range(bi, stFmt, 0, v->_baseLevel, v->_mips, v->_baseSlice, nslices, (uint32_t)tt, &v->_ownStorageView) == 0) {
+                v->_stex = YES;
+            } else {
+                v->_stex = NO;
+            }
+        } else {
+            v->_stex = canStore != 0;
+        }
+    }
     return v;
 }
 - (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)f textureType:(MTLTextureType)tt
@@ -1726,6 +1771,7 @@ static uint32_t nvmtl_tex_attach_vkfmt(NVMTLTexture *t, int *a8) {
         nvlog("newTextureView:swizzle: par1 the swizzled view could not be built (format %lu) — the view keeps the identity mapping", (unsigned long)f);
         return v; }
     if (v->_ownView) nvmtl_vk_image_view_destroy(v->_ownView);
+    if (v->_ownStorageView) { nvmtl_vk_image_view_destroy(v->_ownStorageView); v->_ownStorageView = NULL; }
     v->_ownView = nv; v->_stex = NO;
     v->_swz = sw; v->_hasSwz = YES;
     nvlog("newTextureView:swizzle: par1 view %p maps r,g,b,a <- %u,%u,%u,%u", (__bridge void *)v, s4[0], s4[1], s4[2], s4[3]);
@@ -3608,6 +3654,13 @@ static BOOL nvmtl_pixel_sampler_update(NSMutableDictionary *states, NSString *in
             "(fmt %u depth %d) — NOT bound, the earlier pipeline keeps drawing", p->_p.cfmt, p->_p.has_depth, _passFmt, _passDepth);
     } else {
         nvmtl_vk_cmd_bind_pipeline(&_cb->_c, &p->_p);
+        /* G12 multi-pipeline state isolation: re-apply encoder dynamic state on pipeline switch
+         * so a second pipeline inside the same render pass never observes stale cull, viewport,
+         * scissor, or depth/stencil state (including 4x MSAA + DEPTH32F passes). */
+        nvmtl_vk_cmd_set_cull(&_cb->_c, _cull);
+        if (_hasVP) nvmtl_vk_cmd_set_viewport(&_cb->_c, _vp[0], _vp[1], _vp[2], _vp[3], _vp[4], _vp[5]);
+        if (_hasSC) nvmtl_vk_cmd_set_scissor(&_cb->_c, (int32_t)_sc[0], (int32_t)_sc[1], _sc[2], _sc[3]);
+        [self nvmtlApplyDepthStencil];
         static int told; if (!told++) nvlog("G12 a second pipeline was bound inside one encoder (first time in this process)");
     }
     if (_g1Shadow) {
@@ -3811,8 +3864,9 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
     nvmtl_surface_in_for_cb(_cb, nt);
     if (nt->_tbView) nvmtl_vk_bind_texel_view(&_cb->_c, NVMTL_SET_VERTEX, (uint32_t)i, nt->_tbView, nt->_tbStorage);
     else {
+    if (nt->_stex && !_cb->_c.in_rp) (void)nvmtl_vk_cmd_prepare_sampled_image(&_cb->_c, [nt nvi], 1);
     if (nvmtl_vk_bind_texture_view(&_cb->_c, NVMTL_SET_VERTEX, (uint32_t)i, [nt nvsampleview])) nvlog("setVertexTexture: bind FAILED");
-    nvmtl_vk_bind_storage_view(&_cb->_c, NVMTL_SET_VERTEX, (uint32_t)i, nt->_stex ? [nt nvview] : NULL);
+    nvmtl_vk_bind_storage_view(&_cb->_c, NVMTL_SET_VERTEX, (uint32_t)i, nt->_stex ? [nt nvstorageview] : NULL);
     }
 }
 - (void)setFragmentSamplerState:(id<MTLSamplerState>)s atIndex:(NSUInteger)i {
@@ -3866,8 +3920,9 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
         rt->_surf ? (unsigned)IOSurfaceGetID(rt->_surf) : 0u, nt->_parent != nil); }
     if (nt->_tbView) nvmtl_vk_bind_texel_view(&_cb->_c, NVMTL_SET_FRAGMENT, (uint32_t)i, nt->_tbView, nt->_tbStorage);
     else {
+    if (nt->_stex && !_cb->_c.in_rp) (void)nvmtl_vk_cmd_prepare_sampled_image(&_cb->_c, [nt nvi], 1);
     if (nvmtl_vk_bind_texture_view(&_cb->_c, NVMTL_SET_FRAGMENT, (uint32_t)i, [nt nvsampleview])) nvlog("setFragmentTexture: bind FAILED");
-    nvmtl_vk_bind_storage_view(&_cb->_c, NVMTL_SET_FRAGMENT, (uint32_t)i, nt->_stex ? [nt nvview] : NULL);
+    nvmtl_vk_bind_storage_view(&_cb->_c, NVMTL_SET_FRAGMENT, (uint32_t)i, nt->_stex ? [nt nvstorageview] : NULL);
     if (!nt->_stex && (nt.usage & MTLTextureUsageShaderWrite)) {
         // a fragment shader writing a texture that has no storage view writes the dummy: say which texture, once per shape
         static NSMutableSet *seen; static os_unfair_lock sl = OS_UNFAIR_LOCK_INIT;

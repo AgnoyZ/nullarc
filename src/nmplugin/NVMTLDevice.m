@@ -1268,6 +1268,20 @@ static void nvmtl_surface_view_resync_locked(NVMTLTexture *t, nvk_image *img, ui
     }
     NVMTLRetiredBacking *old = [NVMTLRetiredBacking new];
     old->_view = t->_ownView; old->_swzView = t->_swzView;
+    if (t->_ownStorageView) {
+        uint32_t stTwin = nvmtl_srgb_linear_twin(vkf);
+        void *ownStorageView = NULL;
+        if (stTwin && img->storage &&
+            nvmtl_vk_image_view_create_range(img, stTwin, 0, t->_baseLevel, t->_mips, t->_baseSlice, t->_viewSlices,
+                                             t->_viewType, &ownStorageView) == 0) {
+            old->_storageView = t->_ownStorageView;
+            t->_ownStorageView = ownStorageView;
+        } else {
+            old->_storageView = t->_ownStorageView;
+            t->_ownStorageView = NULL;
+            t->_stex = NO;
+        }
+    }
     if (t->_retiredBackings) [t->_retiredBackings addObject:old];
     t->_ownView = ownView;
     t->_swzView = swzView;
