@@ -194,6 +194,70 @@ nvmtl_pm4_status nvmtl_pm4_write_gfx11_tex2d_linear(const nvmtl_gfx11_tex2d_line
     return NVMTL_PM4_OK;
 }
 
+nvmtl_pm4_status nvmtl_pm4_write_gfx11_tex2d_array_linear(const nvmtl_gfx11_tex2d_array_linear_desc *t,
+                                                          uint32_t out[8])
+{
+    if (!t || !out) return NVMTL_PM4_ERR_ARG;
+
+    nvmtl_gfx11_tex_format_info info;
+    if (!nvmtl_gfx11_tex_format_get_info(t->format, &info)) return NVMTL_PM4_ERR_ARG;
+
+    const uint64_t va = t->gpu_va & NVMTL_PM4_VA_MASK;
+    if (!va || (va & (NVMTL_GFX11_TEX_VA_ALIGN - 1u)) != 0u) return NVMTL_PM4_ERR_ARG;
+
+    if (t->width == 0u || t->width > NVMTL_GFX11_TEX_MAX_DIM) return NVMTL_PM4_ERR_ARG;
+    if (t->height == 0u || t->height > NVMTL_GFX11_TEX_MAX_DIM) return NVMTL_PM4_ERR_ARG;
+    if (t->array_len == 0u || t->array_len > NVMTL_GFX11_TEX_MAX_ARRAY_LAYERS) return NVMTL_PM4_ERR_ARG;
+
+    /* No custom pitch field exists for a 2D array T#: DEPTH carries last_layer and ARRAY_PITCH is the 3D UAV
+     * switch. Require the canonical 256-byte-aligned linear pitch that GFX11 derives from width and format. */
+    const uint32_t canonical_pitch = nvmtl_gfx11_tex_linear_pitch(t->width, t->format);
+    if (!canonical_pitch || t->row_pitch_bytes != canonical_pitch) return NVMTL_PM4_ERR_ARG;
+    if ((t->row_pitch_bytes % info.bpp) != 0u) return NVMTL_PM4_ERR_ARG;
+    if ((uint64_t)t->row_pitch_bytes < (uint64_t)t->width * (uint64_t)info.bpp) return NVMTL_PM4_ERR_ARG;
+
+    /* Overflow-safe backing size check: size_bytes >= row_pitch_bytes * height * array_len. */
+    if ((uint64_t)t->row_pitch_bytes > UINT64_MAX / (uint64_t)t->height) return NVMTL_PM4_ERR_ARG;
+    const uint64_t slice_bytes = (uint64_t)t->row_pitch_bytes * (uint64_t)t->height;
+    if (slice_bytes > UINT64_MAX / (uint64_t)t->array_len) return NVMTL_PM4_ERR_ARG;
+    const uint64_t need_bytes = slice_bytes * (uint64_t)t->array_len;
+    if (t->size_bytes < need_bytes) return NVMTL_PM4_ERR_ARG;
+
+    const uint32_t w_m1 = t->width - 1u;
+    const uint32_t h_m1 = t->height - 1u;
+    const uint32_t last_layer = t->array_len - 1u;
+
+    /* Exact GFX11 SQ_IMG_RSRC_WORD0..7 encoding matching ac_build_gfx10_texture_descriptor for a 2D_ARRAY SRV
+     * (Mesa src/amd/common/ac_descriptors.c:506-566):
+     *   - WORD3 TYPE = 13 (V_008F1C_SQ_RSRC_IMG_2D_ARRAY); SW_MODE = 0 (ADDR_SW_LINEAR), BASE/LAST_LEVEL = 0.
+     *   - WORD4 = DEPTH(last_layer) | BASE_ARRAY(0); SRV mode ignores BASE_ARRAY and ARRAY_PITCH is 0.
+     *     PITCH_MSB is 0 because the canonical pitch is expressed through WIDTH, not a custom pitch.
+     *   - WORD5 PERF_MOD = 4; MIN_LOD_LO = 0.
+     *   - WORD6/7 = 0 (no DCC / compression metadata). */
+    out[0] = (uint32_t)(va >> 8);
+    out[1] = NVMTL_GFX11_T1_BASE_HI(va >> 40) |
+             NVMTL_GFX11_T1_MAX_MIP(0u) |
+             NVMTL_GFX11_T1_FORMAT(info.img_format) |
+             NVMTL_GFX11_T1_WIDTH_LO(w_m1);
+    out[2] = NVMTL_GFX11_T2_WIDTH_HI(w_m1 >> 2) |
+             NVMTL_GFX11_T2_HEIGHT(h_m1);
+    out[3] = NVMTL_GFX11_T3_DST_SEL_X(info.swizzle[0]) |
+             NVMTL_GFX11_T3_DST_SEL_Y(info.swizzle[1]) |
+             NVMTL_GFX11_T3_DST_SEL_Z(info.swizzle[2]) |
+             NVMTL_GFX11_T3_DST_SEL_W(info.swizzle[3]) |
+             NVMTL_GFX11_T3_BASE_LEVEL(0u) |
+             NVMTL_GFX11_T3_LAST_LEVEL(0u) |
+             NVMTL_GFX11_T3_SW_MODE(NVMTL_GFX11_SW_LINEAR) |
+             NVMTL_GFX11_T3_BC_SWIZZLE(info.bc_swizzle) |
+             NVMTL_GFX11_T3_TYPE(NVMTL_GFX11_SQ_RSRC_IMG_2D_ARRAY);
+    out[4] = NVMTL_GFX11_T4_DEPTH(last_layer) |
+             NVMTL_GFX11_T4_BASE_ARRAY(0u);
+    out[5] = NVMTL_GFX11_T5_PERF_MOD(NVMTL_GFX11_T5_PERF_MOD_DEFAULT);
+    out[6] = 0u;
+    out[7] = 0u;
+    return NVMTL_PM4_OK;
+}
+
 /* ---- GFX11 4-dword S# (SQ_IMG_SAMP_WORD0..3) -------------------------------------------------------------------- */
 
 static int sampler_wrap_valid(uint32_t w)

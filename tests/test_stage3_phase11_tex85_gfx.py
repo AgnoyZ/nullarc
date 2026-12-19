@@ -5,7 +5,8 @@ Always-on (no-Mesa) tests verify:
   * air_nir_frontend.c contains the Phase 11 2D-array and depth2d metadata/lowering cases, expanded
     wide-vector cap (AIR_WIDE_VEC_MAX 128) and long mangled helper name support (AIR_FN_NAME_MAX 1024);
   * non-2D metadata handles (texture3d/texturecube/texture1d/array_ref/imageblock) remain fail-closed in
-    the front end, while the runtime loader rejects texture2d_array fail-closed before dlopen;
+    the front end, and the runtime loader keeps its pre-dlopen texture2d_array gate when TEX is unset/0
+    (Phase 12 wires runtime opt-in only for NVMTL_AIR_COMPILER_TEX=1);
   * Phase 11 hand-written MIT synthetic fixtures (phase11_tex2d_array_f32.ll, phase11_depth2d_f32.ll,
     phase11_gfx_ps_depth.ll) exist, carry SPDX-License-Identifier: MIT, and are well formed;
   * Makefile Phase 11 targets exist, the phase11 dry-run skips cleanly without Mesa, and the new test is
@@ -16,9 +17,10 @@ Always-on (no-Mesa) tests verify:
 When MESA_DIR and MESA_BUILD are set, builds libnullarc_air_nir.dylib + air_nir_phase1 and verifies:
   * nm -gU exports ONLY the exact 6 ABI symbols (3 compute v1 + 3 graphics v2);
   * otool -L links ONLY the exact 3 system libraries (/usr/lib/{libc++.1,libSystem.B,libz.1}.dylib);
-  * phase11_tex2d_array_f32.ll compiles G2/G4 through air_nir_phase1 --allow-textures, yet the runtime
-    loader rejects it fail-closed (rc=-6, dlopen_ok=0, compile_failures=0) with NVMTL_AIR_COMPILER_TEX=1
-    as well as with TEX unset/0;
+  * phase11_tex2d_array_f32.ll compiles G2/G4 through air_nir_phase1 --allow-textures; the runtime
+    loader rejects it fail-closed for TEX unset/0 (rc=-6, dlopen_ok=0, compile_failures=0) and, after
+    the Phase 12 opt-in wiring, compiles it with NVMTL_AIR_COMPILER_TEX=1 (rc=0, layout_ok=1, exact
+    ISA parity against air_nir_phase1);
   * phase11_depth2d_f32.ll compiles through the opt-in loader with NVMTL_AIR_COMPILER_TEX=1 to Wave32
     GFX11 ISA (MIMG image_load/tg4, s_endpgm) with exact dword-for-dword parity against air_nir_phase1,
     and fails closed when TEX is unset or 0;
@@ -175,7 +177,7 @@ class Phase11ContractTests(unittest.TestCase):
             'md_has(anode, "texturecube")',
             'md_has(anode, "texture1d")',
             'md_has(anode, "array_ref")',
-            'md_has(anode, "air.imageblock")',
+            'md_has_key(anode, "air.imageblock")',
             "argument %ld is a non-2D AIR texture, which is not yet supported",
             "fragment render target 1 without render target 0 with discard is not supported",
         ):
@@ -292,7 +294,7 @@ class Phase11MesaIntegrationTests(unittest.TestCase):
                 deps.add(Path(tok).name)
         self.assertEqual(deps, ALLOWED_DEPS, r2.stdout)
 
-    def test_phase11_array_fixture_frontend_g2_and_loader_fail_closed(self):
+    def test_phase11_array_fixture_frontend_g2_and_loader_opt_in(self):
         fx = FIXTURES / "phase11_tex2d_array_f32.ll"
         r = subprocess.run([str(PHASE1_BIN), f"--fixture={fx}", "--allow-textures"],
                            capture_output=True, text=True, cwd=str(ROOT))
@@ -308,7 +310,8 @@ class Phase11MesaIntegrationTests(unittest.TestCase):
             "NVMTL_AIR_COMPILER": "nir",
             "NVMTL_AIR_NIR_DYLIB": str(DYLIB),
         }
-        for tex_val in (None, "0", "1"):
+        # Default and explicit-off TEXTURE opt-in remain fail-closed before dlopen.
+        for tex_val in (None, "0"):
             env = dict(base_env)
             if tex_val is not None:
                 env["NVMTL_AIR_COMPILER_TEX"] = tex_val
@@ -319,6 +322,28 @@ class Phase11MesaIntegrationTests(unittest.TestCase):
             self.assertEqual(tel["unsupported_fallbacks"], "1", f"TEX={tex_val}: {tel}")
             self.assertEqual(tel["compile_failures"], "0", f"TEX={tex_val}: {tel}")
             self.assertEqual(tel["dlopen_ok"], "0", f"TEX={tex_val} must not dlopen")
+
+        # Phase 12 runtime opt-in: NVMTL_AIR_COMPILER_TEX=1 admits texture2d_array descriptors.
+        env = dict(base_env)
+        env["NVMTL_AIR_COMPILER_TEX"] = "1"
+        r = run_loader(["--compile", str(fx), "16", "16", "1", "--tex-flag", "--dump-isa"], env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        st, tel, loaded_isa = parse_compute_output(r.stdout + r.stderr)
+        self.assertEqual(st["rc"], "0", st)
+        self.assertEqual(st["layout_valid"], "1", st)
+        self.assertEqual(st["layout_ok"], "1", st)
+        self.assertEqual(st["ib_checks_ok"], "1", st)
+        self.assertEqual(st["has_textures"], "1", st)
+        self.assertEqual(st["n_textures"], "2", st)
+        self.assertEqual(st["n_samplers"], "1", st)
+        self.assertEqual(st["user_sgpr"], "2", st)
+        self.assertEqual(st["desc_sgpr"], "0x0", st)
+        self.assertEqual(st["desc_bytes"], "96", st)
+        self.assertEqual(tel["hits"], "1", tel)
+        self.assertEqual(tel["dlopen_ok"], "1", tel)
+        self.assertEqual(tel["compile_failures"], "0", tel)
+        self.assertEqual(tel["unsupported_fallbacks"], "0", tel)
+        self.assertEqual(loaded_isa, isa, "array fixture ISA mismatch between loader and air_nir_phase1")
 
     def test_phase11_depth_fixture_loader_opt_in_and_isa_parity(self):
         fx = FIXTURES / "phase11_depth2d_f32.ll"

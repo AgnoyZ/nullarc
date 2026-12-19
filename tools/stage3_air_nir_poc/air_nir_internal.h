@@ -61,6 +61,8 @@ typedef enum {
    AIR_ARG_FRAG_POSITION,     /* air.position input in !air.fragment -> frag_coord */
    AIR_ARG_FRAG_INPUT,        /* air.fragment_input varying -> VARYING_SLOT_VARi */
    AIR_ARG_FRONT_FACING,      /* air.front_facing -> load_front_face */
+   AIR_ARG_SAMPLE_MASK_IN,    /* air.sample_mask_in -> load_sample_mask_in */
+   AIR_ARG_VERTEX_INPUT,      /* air.vertex_input (Phase 12): VS stage_in via a 16-byte descriptor table */
    AIR_ARG_UNSUPPORTED,       /* a recognised AIR argument kind this front end does not implement */
 } air_arg_kind;
 
@@ -70,13 +72,15 @@ typedef enum {
    AIR_INTERP_FLAT,
 } air_interp_mode;
 
-#define AIR_NIR_MAX_STAGE_OUTPUTS 16
+#define AIR_NIR_MAX_STAGE_OUTPUTS 32
 
 typedef enum {
    AIR_OUT_POSITION = 0,      /* VS [[position]] -> VARYING_SLOT_POS */
    AIR_OUT_VARYING,           /* VS user varying -> VARYING_SLOT_VAR0 + varying_idx */
-   AIR_OUT_COLOR0,            /* PS [[color(0..1)]] -> FRAG_RESULT_DATA0..1 */
+   AIR_OUT_COLOR0,            /* PS [[color(0..7)]] -> FRAG_RESULT_DATA0..7 */
    AIR_OUT_POINT_SIZE,        /* VS [[point_size]] -> VARYING_SLOT_PSIZ */
+   AIR_OUT_DEPTH,             /* PS [[depth(any)]] -> FRAG_RESULT_DEPTH (MRTZ export) */
+   AIR_OUT_SAMPLE_MASK,       /* PS [[sample_mask]] -> FRAG_RESULT_SAMPLE_MASK (MRTZ export) */
    AIR_OUT_UNSUPPORTED,
 } air_out_kind;
 
@@ -112,6 +116,8 @@ typedef struct {
    /* Phase 9 graphics fragment input metadata: varying slot & interpolation mode. */
    unsigned varying_idx;
    air_interp_mode interp_mode;
+   /* Phase 12 vertex input metadata: Metal attribute location (0..31). */
+   unsigned input_location;
    char type_name[64];
    char arg_name[64];
 } air_arg_meta;
@@ -165,15 +171,26 @@ struct air_nir_shader {
    bool vs_needs_instance_id;
    bool vs_has_attr_ring;
    struct ac_arg attr_ring_arg;     /* VS USER_DATA: 4-dword GFX11 attribute-ring V# */
-   unsigned ps_num_interp;          /* number of VARYING_SLOT_VAR* interpolated by PS */
-   unsigned ps_num_mrt;             /* number of color render targets declared (1 or 2) */
+   /* Phase 12 VS vertex inputs: a 2-dw USER_DATA BDA to a 32-entry x 16-byte table indexed by
+    * Metal attribute location. Each entry is { u64 buffer_va; u32 stride; u32 offset; }. */
+   bool vs_has_vertex_inputs;
+   unsigned vs_num_inputs;
+   struct ac_arg vs_input_table_arg;
+   unsigned ps_num_interp;          /* number of VARYING_SLOT_VAR* interpolated by PS (<= 32) */
+   unsigned ps_num_mrt;             /* highest written color render target index + 1 (1..8) */
+   uint32_t ps_mrt_mask;            /* bit i set when FRAG_RESULT_DATAi is written */
    uint32_t ps_input_ena;           /* SPI_PS_INPUT_ENA */
    uint32_t ps_input_addr;          /* SPI_PS_INPUT_ADDR */
-   uint32_t ps_input_cntl[16];      /* SPI_PS_INPUT_CNTL_0..15 */
-   uint32_t ps_spi_col_format;      /* V_028714_SPI_SHADER_FP16_ABGR etc. */
+   uint32_t ps_input_cntl[32];      /* SPI_PS_INPUT_CNTL_0..31 */
+   uint32_t ps_spi_col_format;      /* per-MRT nibble: V_028714_SPI_SHADER_FP16_ABGR (4) at 4*i */
+   uint32_t ps_cb_shader_mask;      /* CB_SHADER_MASK: 0xF nibble per written color target */
+   uint32_t ps_color_mask;          /* ac_nir_lower_ps_early color_mask: 0xF nibble per written target */
    bool ps_has_discard;
+   bool ps_has_depth_out;
+   bool ps_has_sample_mask_out;
    bool ps_uses_frag_coord;
    bool ps_uses_front_face;
+   bool ps_uses_sample_mask_in;
    bool ps_uses_persp_center;
    bool ps_uses_linear_center;
 
