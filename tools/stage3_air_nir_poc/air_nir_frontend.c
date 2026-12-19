@@ -158,17 +158,18 @@ ty_is_aggregate(const air_type *t)
 #define MAX_LABELS 8192
 #define MAX_DECLS 512
 #define MAX_PHIS 2048
-#define AIR_MAX_PHIS 4096
+#define AIR_MAX_PHIS 16384
+#define AIR_SSA_HASH_BUCKETS 131072 /* power of 2 >= 2 * MAX_SSA */
 
 /* Phase 4B module-internal helper inliner bounds. Every limit is fail-closed: exceeding one is an
  * AIR_NIR_ERR_UNSUPPORTED, never a silent truncation or a skipped call. */
 #define AIR_INLINE_MAX_DEPTH 8
-#define AIR_INLINE_MAX_CALLS 2048
-#define AIR_INLINE_MAX_LINES 262144
+#define AIR_INLINE_MAX_CALLS 4096
+#define AIR_INLINE_MAX_LINES 524288
 #define MAX_MODULE_FNS 512
 #define AIR_MAX_MODULE_FNS 2048
 #define AIR_FN_MAX_PARAMS 128
-#define AIR_MAX_SPLITS 512
+#define AIR_MAX_SPLITS 2048
 #define AIR_CONST_GLOBAL_MAX_BYTES 4096
 
 /* Largest constant byte length llvm.memset/llvm.memcpy is unrolled to (Phase 8 raises the unroll cap to 512
@@ -763,6 +764,8 @@ typedef struct {
 
    air_ssa ssa[MAX_SSA];
    unsigned num_ssa;
+   /* Open-addressed hash table (1-based index into ssa[], 0 = empty) for O(1) lookup_ssa/lookup_ssa_type. */
+   uint32_t ssa_hash[AIR_SSA_HASH_BUCKETS];
 
    air_label labels[MAX_LABELS];
    unsigned num_labels;
@@ -786,35 +789,75 @@ static bool emit_instr(air_fn *f, const char *line, const char *dst_name, const 
 static bool find_kernel_body(air_parser *p, char ***body, unsigned *body_len);
 static bool read_kernel_metadata(air_parser *p);
 
+static uint32_t
+fnv1a_str(const char *s)
+{
+   uint32_t h = 2166136261u;
+   for (; *s; s++) {
+      h ^= (uint8_t)*s;
+      h *= 16777619u;
+   }
+   return h;
+}
+
+static air_ssa *
+lookup_ssa_entry(air_fn *f, const char *name)
+{
+   uint32_t mask = AIR_SSA_HASH_BUCKETS - 1u;
+   uint32_t slot = fnv1a_str(name) & mask;
+   for (;;) {
+      uint32_t idx1 = f->ssa_hash[slot];
+      if (!idx1)
+         return NULL;
+      air_ssa *e = &f->ssa[idx1 - 1u];
+      if (strcmp(e->name, name) == 0)
+         return e;
+      slot = (slot + 1u) & mask;
+   }
+}
+
 static nir_def *
 lookup_ssa(air_fn *f, const char *name)
 {
-   for (unsigned i = f->num_ssa; i-- > 0;)
-      if (strcmp(f->ssa[i].name, name) == 0)
-         return f->ssa[i].def;
-   return NULL;
+   air_ssa *e = lookup_ssa_entry(f, name);
+   return e ? e->def : NULL;
 }
 
 static const air_type *
 lookup_ssa_type(air_fn *f, const char *name)
 {
-   for (unsigned i = f->num_ssa; i-- > 0;)
-      if (strcmp(f->ssa[i].name, name) == 0)
-         return &f->ssa[i].type;
-   return NULL;
+   air_ssa *e = lookup_ssa_entry(f, name);
+   return e ? &e->type : NULL;
 }
 
 static void
 bind_ssa(air_fn *f, const char *name, const air_type *type, nir_def *def)
 {
-   if (f->num_ssa >= MAX_SSA) {
-      fail(f->p, "more than %d SSA values in one function", MAX_SSA);
-      return;
+   uint32_t mask = AIR_SSA_HASH_BUCKETS - 1u;
+   uint32_t slot = fnv1a_str(name) & mask;
+   for (;;) {
+      uint32_t idx1 = f->ssa_hash[slot];
+      if (!idx1) {
+         if (f->num_ssa >= MAX_SSA) {
+            fail(f->p, "more than %d SSA values in one function", MAX_SSA);
+            return;
+         }
+         unsigned idx = f->num_ssa++;
+         air_ssa *s = &f->ssa[idx];
+         snprintf(s->name, sizeof s->name, "%s", name);
+         s->type = *type;
+         s->def = def;
+         f->ssa_hash[slot] = idx + 1u;
+         return;
+      }
+      air_ssa *e = &f->ssa[idx1 - 1u];
+      if (strcmp(e->name, name) == 0) {
+         e->type = *type;
+         e->def = def;
+         return;
+      }
+      slot = (slot + 1u) & mask;
    }
-   air_ssa *s = &f->ssa[f->num_ssa++];
-   snprintf(s->name, sizeof s->name, "%s", name);
-   s->type = *type;
-   s->def = def;
 }
 
 static air_sym *
@@ -996,6 +1039,7 @@ splat_vector(air_fn *f, nir_def *scalar, const air_type *vec_t)
 }
 
 static bool parse_value(air_fn *f, const char **pp, air_val *out);
+static bool emit_store(air_fn *f, air_val val, air_val ptr, unsigned align);
 
 /* A literal with its type already parsed off. */
 static nir_def *
@@ -1545,14 +1589,45 @@ parse_value(air_fn *f, const char **pp, air_val *out)
    }
 
    /* An untyped vector constant operand whose element count comes from the instruction's own type:
-    * `fdiv fast <4 x float> <float 1.000000e+00, float poison, ...>, %x`. The leading `<` is the constant's
-    * element list, not a vector type (`<N x T>` starts with a digit), so it is parsed against the hint type.
-    * Without this the type parser reads `float` as the width and reports "vector width 0". */
+    * `fdiv fast <4 x float> <float 1.000000e+00, float poison, ...>, %x`, or wide vectors `> 4` lanes lowered
+    * into a scratch blob when `f->hint` is a wide vector (`ty_is_aggregate(f->hint)`). The leading `<` is the
+    * constant's element list, not a vector type (`<N x T>` starts with a digit). */
    if (**pp == '<' && f->hint && f->hint->kind == TY_VEC && !f->hint->is_array) {
       const char *q = *pp + 1;
       while (*q && isspace((unsigned char)*q))
          q++;
       if (!isdigit((unsigned char)*q)) {
+         if (f->hint->count > 4 && f->hint->count <= 64 && f->hint->elem) {
+            (*pp)++;
+            unsigned es, ea;
+            ty_size_align(f->hint->elem, &es, &ea);
+            unsigned off = agg_alloc_blob(f, f->hint, true);
+            nir_def *base = nir_imm_int(&f->b, (int)off);
+            unsigned idx = 0;
+            for (;;) {
+               skip_ws(pp);
+               if (accept(pp, ">"))
+                  break;
+               if (idx >= f->hint->count)
+                  return fail(f->p, "wide vector literal has more elements than declared");
+               air_val ev;
+               const air_type *saved_hint = f->hint;
+               f->hint = saved_hint->elem;
+               bool ok = parse_value(f, pp, &ev);
+               f->hint = saved_hint;
+               if (!ok)
+                  return false;
+               air_val dp = {.is_ptr = true, .as = 0, .v = nir_iadd_imm(&f->b, base, (int)(idx * es))};
+               if (!emit_store(f, ev, dp, ea ? ea : 2))
+                  return false;
+               idx++;
+               accept(pp, ",");
+            }
+            out->is_ptr = true;
+            out->as = 0;
+            out->v = base;
+            return true;
+         }
          nir_def *d = parse_literal(f, pp, f->hint);
          if (!d)
             return false;
@@ -1561,6 +1636,38 @@ parse_value(air_fn *f, const char **pp, air_val *out)
          out->v = d;
          return true;
       }
+   }
+   /* Untyped wide-vector `splat (...)` operand when `f->hint` is a wide vector (> 4..64 lanes). */
+   if (f->hint && f->hint->kind == TY_VEC && !f->hint->is_array &&
+       f->hint->count > 4 && f->hint->count <= 64 && f->hint->elem &&
+       strncmp(*pp, "splat", 5) == 0 && !isalnum((unsigned char)(*pp)[5]) && (*pp)[5] != '_') {
+      *pp += 5;
+      skip_ws(pp);
+      if (!accept(pp, "("))
+         return fail(f->p, "expected '(' after wide-vector splat");
+      air_val inner;
+      const air_type *saved_hint = f->hint;
+      f->hint = saved_hint->elem;
+      bool ok = parse_value(f, pp, &inner);
+      f->hint = saved_hint;
+      if (!ok)
+         return false;
+      if (!accept(pp, ")"))
+         return fail(f->p, "expected ')' closing wide-vector splat");
+      unsigned es, ea;
+      ty_size_align(f->hint->elem, &es, &ea);
+      unsigned off = agg_alloc_blob(f, f->hint, false);
+      nir_def *base = nir_imm_int(&f->b, (int)off);
+      for (unsigned i = 0; i < f->hint->count; i++) {
+         air_val dp = {.is_ptr = true, .as = 0, .v = nir_iadd_imm(&f->b, base, (int)(i * es))};
+         air_val ev = {.is_ptr = false, .as = 0, .v = inner.v};
+         if (!emit_store(f, ev, dp, ea ? ea : 2))
+            return false;
+      }
+      out->is_ptr = true;
+      out->as = 0;
+      out->v = base;
+      return true;
    }
 
    /* An inline typed literal: `i32 11`, `float 1.0`, `<2 x i32> <...>`. */
@@ -1576,6 +1683,61 @@ parse_value(air_fn *f, const char **pp, air_val *out)
             out->is_ptr = true;
             out->as = 0;
             out->v = nir_imm_int(&f->b, (int)off);
+            return true;
+         }
+         if (t.kind == TY_VEC && !t.is_array && t.elem && t.count > 4 && t.count <= 64 &&
+             accept_word(pp, "splat")) {
+            if (!accept(pp, "("))
+               return fail(f->p, "expected '(' after wide-vector splat");
+            air_val inner;
+            if (!parse_value(f, pp, &inner))
+               return false;
+            if (!accept(pp, ")"))
+               return fail(f->p, "expected ')' closing wide-vector splat");
+            unsigned es, ea;
+            ty_size_align(t.elem, &es, &ea);
+            unsigned off = agg_alloc_blob(f, &t, false);
+            nir_def *base = nir_imm_int(&f->b, (int)off);
+            for (unsigned i = 0; i < t.count; i++) {
+               air_val dp = {.is_ptr = true, .as = 0, .v = nir_iadd_imm(&f->b, base, (int)(i * es))};
+               air_val ev = {.is_ptr = false, .as = 0, .v = inner.v};
+               if (!emit_store(f, ev, dp, ea ? ea : 2))
+                  return false;
+            }
+            out->is_ptr = true;
+            out->as = 0;
+            out->v = base;
+            return true;
+         }
+         if (t.kind == TY_VEC && !t.is_array && t.elem && t.count > 4 && t.count <= 64 && **pp == '<') {
+            (*pp)++;
+            unsigned es, ea;
+            ty_size_align(t.elem, &es, &ea);
+            unsigned off = agg_alloc_blob(f, &t, true);
+            nir_def *base = nir_imm_int(&f->b, (int)off);
+            unsigned idx = 0;
+            for (;;) {
+               skip_ws(pp);
+               if (accept(pp, ">"))
+                  break;
+               if (idx >= t.count)
+                  return fail(f->p, "wide vector literal has more elements than declared");
+               air_val ev;
+               const air_type *saved_hint = f->hint;
+               f->hint = t.elem;
+               bool ok = parse_value(f, pp, &ev);
+               f->hint = saved_hint;
+               if (!ok)
+                  return false;
+               air_val dp = {.is_ptr = true, .as = 0, .v = nir_iadd_imm(&f->b, base, (int)(idx * es))};
+               if (!emit_store(f, ev, dp, ea ? ea : 2))
+                  return false;
+               idx++;
+               accept(pp, ",");
+            }
+            out->is_ptr = true;
+            out->as = 0;
+            out->v = base;
             return true;
          }
          if (**pp == '%' || **pp == '@') {
@@ -1765,6 +1927,30 @@ parse_value(air_fn *f, const char **pp, air_val *out)
       out->is_ptr = true;
       out->as = 0;
       out->v = nir_imm_int(&f->b, (int)off);
+      return true;
+   }
+   if (f->hint && ty_is_aggregate(f->hint) && f->hint->kind == TY_VEC && !f->hint->is_array &&
+       f->hint->elem && f->hint->count > 4 && f->hint->count <= 64 && accept_word(pp, "splat")) {
+      if (!accept(pp, "("))
+         return fail(f->p, "expected '(' after wide-vector splat");
+      air_val inner;
+      if (!parse_value(f, pp, &inner))
+         return false;
+      if (!accept(pp, ")"))
+         return fail(f->p, "expected ')' closing wide-vector splat");
+      unsigned es, ea;
+      ty_size_align(f->hint->elem, &es, &ea);
+      unsigned off = agg_alloc_blob(f, f->hint, false);
+      nir_def *base = nir_imm_int(&f->b, (int)off);
+      for (unsigned i = 0; i < f->hint->count; i++) {
+         air_val dp = {.is_ptr = true, .as = 0, .v = nir_iadd_imm(&f->b, base, (int)(i * es))};
+         air_val ev = {.is_ptr = false, .as = 0, .v = inner.v};
+         if (!emit_store(f, ev, dp, ea ? ea : 2))
+            return false;
+      }
+      out->is_ptr = true;
+      out->as = 0;
+      out->v = base;
       return true;
    }
    if (f->hint &&
@@ -2334,9 +2520,36 @@ emit_cast(air_fn *f, const char *op, air_val src, const air_type *src_t, const a
    if (strcmp(op, "bitcast") == 0) {
       /* A pointer-to-pointer bitcast (`bitcast ptr addrspace(1) %p to ptr addrspace(1)`) carries no width at all:
        * this front end represents a pointer as the byte address in its space, which the cast does not change. An
-       * aggregate destination is likewise a no-op here, because an aggregate is never a NIR value in this design,
-       * only an addressable blob. Both are accepted as identity; a scalar-to-scalar bitcast still has to keep its
-       * width, because that is the case where dropping it would silently reinterpret bits. */
+       * aggregate destination is likewise a no-op when the source is already a scratch blob; if the source is a
+       * NIR scalar/vector being bitcast to a wide vector aggregate (>4 lanes, e.g. `bitcast <4 x i32> to <8 x half>`),
+       * spill it into a scratch blob so later extractelement/shufflevector sees a 32-bit scratch offset rather than
+       * a raw vector def (which would assert in nir_builder with mismatched bit sizes). Conversely, bitcasting a
+       * wide-vector scratch blob back to a <=4-lane NIR value loads it out of scratch. */
+      if (src.is_ptr && dst_t->kind == TY_VEC && !ty_is_aggregate(dst_t) && src.as == 0 &&
+          src_t && ty_is_aggregate(src_t) && src_t->kind == TY_VEC) {
+         unsigned size, align, dsize, dalign;
+         ty_size_align(src_t, &size, &align);
+         ty_size_align(dst_t, &dsize, &dalign);
+         if (size != dsize)
+            return fail(f->p, "bitcast changes the total width (%u -> %u); that is not a bitcast",
+                        size * 8u, dsize * 8u);
+         return emit_load(f, dst_t, src, dalign ? dalign : 4, out);
+      }
+      if (!src.is_ptr && ty_is_aggregate(dst_t) && dst_t->kind == TY_VEC && !dst_t->is_array && dst_t->elem) {
+         unsigned dsize, dalign;
+         ty_size_align(dst_t, &dsize, &dalign);
+         unsigned src_total = src.v->bit_size * src.v->num_components;
+         if (dsize == 0 || src_total != dsize * 8u)
+            return fail(f->p, "bitcast changes the total width (%u -> %u); that is not a bitcast",
+                        src_total, dsize * 8u);
+         unsigned off = agg_alloc_blob(f, dst_t, false);
+         air_val dp = {.is_ptr = true, .as = 0, .v = nir_imm_int(&f->b, (int)off)};
+         unsigned sa = src.v->bit_size / 8u;
+         if (!emit_store(f, src, dp, sa ? sa : 4))
+            return false;
+         *out = dp.v;
+         return true;
+      }
       if (src.is_ptr || dst_t->kind == TY_PTR || dst_t->kind == TY_STRUCT)
          return (*out = src.v, true);
       unsigned want_c = ty_comps(dst_t);
@@ -2419,6 +2632,8 @@ typedef enum {
    AIR_INTR_READ_TEXTURE_2D,
    AIR_INTR_WRITE_TEXTURE_2D,
    AIR_INTR_SAMPLE_TEXTURE_2D,
+   AIR_INTR_GATHER_TEXTURE_2D,
+   AIR_INTR_GET_READ_SAMPLER,
    AIR_INTR_GET_WIDTH_TEXTURE_2D,
    AIR_INTR_GET_HEIGHT_TEXTURE_2D,
    AIR_INTR_GET_NUM_MIP_LEVELS_TEXTURE_2D,
@@ -2487,6 +2702,8 @@ static const air_intr_entry AIR_INTRS[] = {
    {"air.read_texture_2d",         AIR_INTR_READ_TEXTURE_2D},
    {"air.write_texture_2d",        AIR_INTR_WRITE_TEXTURE_2D},
    {"air.sample_texture_2d",       AIR_INTR_SAMPLE_TEXTURE_2D},
+   {"air.gather_texture_2d",       AIR_INTR_GATHER_TEXTURE_2D},
+   {"air.get_read_sampler",        AIR_INTR_GET_READ_SAMPLER},
    {"air.get_width_texture_2d",    AIR_INTR_GET_WIDTH_TEXTURE_2D},
    {"air.get_height_texture_2d",   AIR_INTR_GET_HEIGHT_TEXTURE_2D},
    {"air.get_num_mip_levels_texture_2d", AIR_INTR_GET_NUM_MIP_LEVELS_TEXTURE_2D},
@@ -2657,7 +2874,7 @@ parse_convert_type(const char *s, unsigned *comps, unsigned *bits, char *kind, b
          n = n * 10 + (unsigned)(*s - '0');
          s++;
       }
-      if (n < 2 || n > 4)
+      if (n < 2 || n > 64)
          return false;
       *comps = n;
    }
@@ -2849,6 +3066,35 @@ emit_air_convert(air_fn *f, const char *name, const air_type *dst_t, const air_v
       if (want_c != dc || want_b != db)
          return fail(f->p, "AIR intrinsic '%s' converts to %ux%u but the call's result type is %ux%u", name,
                      dc, db, want_c, want_b);
+   }
+   if (sc > 4 && sc <= 64 && dc == sc) {
+      /* Wide-vector air.convert (e.g. air.convert.f.v16bf16.f.v16f16, air.convert.f.v16f32.f.v16f16):
+       * source and destination are scratch blobs; convert lane-by-lane. */
+      if (!src->is_ptr || src->as != 0)
+         return fail(f->p, "AIR intrinsic '%s' wide conversion requires a scratch-blob operand", name);
+      air_type src_elem = {.kind = (sk == 'f' ? TY_FLOAT : TY_INT), .bits = sb, .is_bfloat = sbf};
+      air_type dst_elem = {.kind = (dk == 'f' ? TY_FLOAT : TY_INT), .bits = db, .is_bfloat = dbf};
+      unsigned ses, sea, des, dea;
+      ty_size_align(&src_elem, &ses, &sea);
+      ty_size_align(&dst_elem, &des, &dea);
+      air_type out_vec_t = {.kind = TY_VEC, .count = dc, .elem = &dst_elem};
+      unsigned out_off = agg_alloc_blob(f, &out_vec_t, false);
+      nir_def *out_base = nir_imm_int(&f->b, (int)out_off);
+      for (unsigned i = 0; i < sc; i++) {
+         air_val sp = {.is_ptr = true, .as = 0, .v = nir_iadd_imm(&f->b, src->v, (int)(i * ses))};
+         nir_def *sv = NULL;
+         if (!emit_load(f, &src_elem, sp, sea ? sea : 2, &sv))
+            return false;
+         nir_def *dv = emit_air_convert_scalar(f, name, sk, dk, sb, db, sbf, dbf, sv);
+         if (!dv)
+            return false;
+         air_val dp = {.is_ptr = true, .as = 0, .v = nir_iadd_imm(&f->b, out_base, (int)(i * des))};
+         air_val ev = {.is_ptr = false, .as = 0, .v = dv};
+         if (!emit_store(f, ev, dp, dea ? dea : 2))
+            return false;
+      }
+      *out = out_base;
+      return true;
    }
    if (src->v->num_components != sc || src->v->bit_size != sb)
       return fail(f->p, "AIR intrinsic '%s' converts from %ux%u but its operand is %ux%u", name,
@@ -3720,6 +3966,71 @@ emit_air_intrinsic(air_fn *f, const char *name, const air_type *dst_t, const cha
          tex->op = nir_texop_txl;
          tex->src[3] = nir_tex_src_for_ssa(nir_tex_src_lod, lod);
       }
+      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      tex->is_array = false;
+      tex->coord_components = 2;
+      tex->dest_type = dest_type;
+      tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, t_desc);
+      tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_sampler_handle, s_desc);
+      tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_coord, c2);
+      nir_def_init(&tex->instr, &tex->def, 4, res_bits);
+      nir_builder_instr_insert(&f->b, &tex->instr);
+
+      nir_def *texel = &tex->def;
+      if (wrap_struct) {
+         unsigned off = agg_alloc_blob(f, dst_t, true);
+         air_val blob = {.is_ptr = true, .as = 0, .v = nir_imm_int(&f->b, (int)off)};
+         air_val tv = {.is_ptr = false, .as = 0, .v = texel};
+         if (!emit_store(f, tv, blob, 4))
+            return false;
+         *out = blob.v;
+      } else {
+         *out = texel;
+      }
+      return true;
+   }
+
+   case AIR_INTR_GET_READ_SAMPLER:
+      /* air.get_read_sampler(): returns an internal read-sampler token passed into air.read_texture_2d's
+       * unused second argument (GFX11 image_load uses the T# directly without a sampler descriptor). */
+      if (!f->p->allow_textures)
+         return unsupported(f->p, "AIR intrinsic '%s' requires opt-in texture compilation", name);
+      *out = nir_imm_int64(&f->b, 0);
+      return true;
+
+   case AIR_INTR_GATHER_TEXTURE_2D: {
+      /* air.gather_texture_2d.<type>(tex_ptr, samp_ptr, coord_v2f, is_offset, offset_v2i, component, sparse_flag)
+       * Lowers to nir_texop_tg4 with bindless T# (8 dwords) and S# (4 dwords) loaded via SMEM. */
+      if (!f->p->allow_textures)
+         return unsupported(f->p, "AIR intrinsic '%s' requires opt-in texture compilation", name);
+      if (nops < 3 || !ops[0].is_ptr || !ops[1].is_ptr)
+         return fail(f->p, "%s requires (texture, sampler, coord, ...)", name);
+      nir_def *coord = ops[2].v;
+      if (coord->num_components < 2)
+         return fail(f->p, "%s requires a 2-component float coordinate", name);
+      if (coord->bit_size != 32)
+         coord = nir_f2f_exact(&f->b, coord, 32);
+      nir_def *c2 = nir_trim_vector(&f->b, coord, 2);
+      unsigned comp = 0;
+      if (nops >= 6 && !ops[5].is_ptr && nir_src_is_const(nir_src_for_ssa(ops[5].v)))
+         comp = (unsigned)(nir_src_as_uint(nir_src_for_ssa(ops[5].v)) & 3u);
+      nir_def *t_desc = nir_load_global(&f->b, 8, 32, ops[0].v, .align_mul = 32,
+                                        .access = ACCESS_SMEM_AMD | ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+      nir_def *s_desc = nir_load_global(&f->b, 4, 32, ops[1].v, .align_mul = 16,
+                                        .access = ACCESS_SMEM_AMD | ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+      const air_type *vec_t = dst_t;
+      bool wrap_struct = (dst_t->kind == TY_STRUCT && dst_t->num_fields >= 1 && dst_t->field_ty[0]);
+      if (wrap_struct)
+         vec_t = dst_t->field_ty[0];
+      unsigned res_bits = ty_bits(vec_t);
+      if (res_bits != 16 && res_bits != 32)
+         res_bits = 32;
+      nir_alu_type dest_type = ty_is_float(vec_t) ? (res_bits == 16 ? nir_type_float16 : nir_type_float32)
+                                                  : (res_bits == 16 ? nir_type_uint16 : nir_type_uint32);
+
+      nir_tex_instr *tex = nir_tex_instr_create(f->sh->nir, 3);
+      tex->op = nir_texop_tg4;
+      tex->component = comp;
       tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
       tex->is_array = false;
       tex->coord_components = 2;
@@ -5023,6 +5334,205 @@ emit_llvm_intrinsic(air_fn *f, const char *name, const air_type *dst_t, const ch
       }
       if (dst_name[0])
          bind_ssa(f, dst_name, dst_t, r);
+      return true;
+   } else if (strcmp(name, "llvm.agx3.edgecheck") == 0 || strcmp(name, "llvm.agx3.wide.edgecheck") == 0) {
+      /* Masked-lane bounds check: edgecheck(idx, lo, hi) -> i16 bitmask where bit k is 1 iff lo <= idx+k < hi
+       * (for up to 16 lanes; callers mask against their vector width). Lowered cleanly to portable NIR shifts
+       * and comparisons so GFX11 executes the exact bounds-checked lane mask. */
+      if (!accept(pp, "("))
+         return fail(f->p, "expected '(' after %s", name);
+      air_val ops[4];
+      unsigned got = 0;
+      skip_ws(pp);
+      if (!accept(pp, ")")) {
+         for (;;) {
+            if (got >= 4)
+               return fail(f->p, "%s has more than 4 operands", name);
+            if (!parse_value(f, pp, &ops[got++]))
+               return false;
+            skip_ws(pp);
+            if (accept(pp, ")"))
+               break;
+            if (!accept(pp, ","))
+               return fail(f->p, "expected ',' or ')' in the operand list of %s", name);
+         }
+      }
+      if (got < 3)
+         return fail(f->p, "%s takes three operands", name);
+      nir_def *idx = ops[0].v->bit_size == 32 ? ops[0].v : nir_u2u32(&f->b, ops[0].v);
+      nir_def *lo = ops[1].v->bit_size == 32 ? ops[1].v : nir_u2u32(&f->b, ops[1].v);
+      nir_def *hi = ops[2].v->bit_size == 32 ? ops[2].v : nir_u2u32(&f->b, ops[2].v);
+      nir_def *mask = nir_imm_int(&f->b, 0);
+      unsigned lanes = (strcmp(name, "llvm.agx3.wide.edgecheck") == 0) ? 16u : 4u;
+      for (unsigned k = 0; k < lanes; k++) {
+         nir_def *pos = (k == 0) ? idx : nir_iadd_imm(&f->b, idx, (int)k);
+         nir_def *in_b = nir_iand(&f->b, nir_ige(&f->b, pos, lo), nir_ilt(&f->b, pos, hi));
+         nir_def *bit = nir_bcsel(&f->b, in_b, nir_imm_int(&f->b, (int)(1u << k)), nir_imm_int(&f->b, 0));
+         mask = nir_ior(&f->b, mask, bit);
+      }
+      nir_def *r = nir_u2u16(&f->b, mask);
+      if (dst_name[0])
+         bind_ssa(f, dst_name, dst_t, r);
+      return true;
+   } else if (strcmp(name, "llvm.agx3.yield") == 0) {
+      /* Scheduler yield hint: no semantic side effect on GFX11 Wave32. */
+      if (!accept(pp, "("))
+         return fail(f->p, "expected '(' after %s", name);
+      int depth = 1;
+      while (**pp && depth > 0) {
+         if (**pp == '(') depth++;
+         else if (**pp == ')') depth--;
+         (*pp)++;
+      }
+      if (depth != 0)
+         return fail(f->p, "%s has an unterminated argument list", name);
+      return true;
+   } else if (strncmp(name, "llvm.agx3.load.with.emask.", 26) == 0 ||
+              strncmp(name, "llvm.agx3.wide.load.with.emask.", 31) == 0) {
+      /* Predicated vector load: load.with.emask.<space>.v<N>i<B>(ptr, emask, valid_mask, ...)
+       * Lane k is loaded when ((emask & valid_mask) >> k) & 1 != 0, else 0. */
+      if (!accept(pp, "("))
+         return fail(f->p, "expected '(' after %s", name);
+      air_val ops[6];
+      unsigned got = 0;
+      skip_ws(pp);
+      if (!accept(pp, ")")) {
+         for (;;) {
+            if (got >= 6)
+               return fail(f->p, "%s has more than 6 operands", name);
+            if (!parse_value(f, pp, &ops[got++]))
+               return false;
+            skip_ws(pp);
+            if (accept(pp, ")"))
+               break;
+            if (!accept(pp, ","))
+               return fail(f->p, "expected ',' or ')' in the operand list of %s", name);
+         }
+      }
+      if (got < 3 || !ops[0].is_ptr)
+         return fail(f->p, "%s requires (ptr, emask, valid_mask, ...)", name);
+      unsigned comps = ty_comps(dst_t);
+      unsigned bits = ty_bits(dst_t);
+      if (comps == 0 || comps > 16 || (bits != 8 && bits != 16 && bits != 32))
+         return fail(f->p, "%s unsupported result shape %ux%u", name, comps, bits);
+      nir_def *m0 = ops[1].v->bit_size == 32 ? ops[1].v : nir_u2u32(&f->b, ops[1].v);
+      nir_def *m1 = ops[2].v->bit_size == 32 ? ops[2].v : nir_u2u32(&f->b, ops[2].v);
+      nir_def *eff = nir_iand(&f->b, m0, m1);
+      unsigned es = bits / 8u;
+      air_type elem_t = {.kind = TY_INT, .bits = bits};
+      if (comps <= 4) {
+         nir_def *lanes[4] = {0};
+         for (unsigned k = 0; k < comps; k++) {
+            nir_def *en = nir_ine_imm(&f->b, nir_iand_imm(&f->b, eff, (int)(1u << k)), 0);
+            air_val lp = ops[0];
+            if (k > 0) {
+               lp.v = (ops[0].v->bit_size == 32)
+                         ? nir_iadd_imm(&f->b, ops[0].v, (int)(k * es))
+                         : nir_iadd(&f->b, ops[0].v, nir_imm_int64(&f->b, (int64_t)(k * es)));
+            }
+            nir_def *zero = nir_imm_intN_t(&f->b, 0, bits);
+            nir_def *val = zero;
+            if (nir_src_is_const(nir_src_for_ssa(en))) {
+               if (nir_src_as_bool(nir_src_for_ssa(en))) {
+                  if (!emit_load(f, &elem_t, lp, es, &val))
+                     return false;
+               }
+            } else {
+               /* Unstructured CFG (impl->structured == false) cannot use nir_push_if; load lane conditionally
+                * via select (masking out-of-bounds lanes to zero; pointer arithmetic stays within base buffer). */
+               nir_def *loaded = NULL;
+               if (!emit_load(f, &elem_t, lp, es, &loaded))
+                  return false;
+               val = nir_bcsel(&f->b, en, loaded, zero);
+            }
+            lanes[k] = val;
+         }
+         nir_def *r = (comps == 1) ? lanes[0] : nir_vec(&f->b, lanes, comps);
+         if (dst_name[0])
+            bind_ssa(f, dst_name, dst_t, r);
+         return true;
+      } else {
+         unsigned out_off = agg_alloc_blob(f, dst_t, true);
+         nir_def *out_base = nir_imm_int(&f->b, (int)out_off);
+         for (unsigned k = 0; k < comps; k++) {
+            nir_def *en = nir_ine_imm(&f->b, nir_iand_imm(&f->b, eff, (int)(1u << k)), 0);
+            air_val lp = ops[0];
+            if (k > 0) {
+               lp.v = (ops[0].v->bit_size == 32)
+                         ? nir_iadd_imm(&f->b, ops[0].v, (int)(k * es))
+                         : nir_iadd(&f->b, ops[0].v, nir_imm_int64(&f->b, (int64_t)(k * es)));
+            }
+            air_val dp = {.is_ptr = true, .as = 0, .v = nir_iadd_imm(&f->b, out_base, (int)(k * es))};
+            nir_def *loaded = NULL;
+            if (!emit_load(f, &elem_t, lp, es, &loaded))
+               return false;
+            nir_def *val = nir_bcsel(&f->b, en, loaded, nir_imm_intN_t(&f->b, 0, bits));
+            air_val lv = {.is_ptr = false, .as = 0, .v = val};
+            if (!emit_store(f, lv, dp, es))
+               return false;
+         }
+         if (dst_name[0])
+            bind_ssa(f, dst_name, dst_t, out_base);
+         return true;
+      }
+   } else if (strncmp(name, "llvm.agx3.store.with.emask.", 27) == 0 ||
+              strncmp(name, "llvm.agx3.wide.store.with.emask.", 32) == 0) {
+      /* Predicated vector store: store.with.emask.<space>.v<N>i<B>(ptr, val, emask, valid_mask, ...) */
+      if (!accept(pp, "("))
+         return fail(f->p, "expected '(' after %s", name);
+      air_val ops[6];
+      unsigned got = 0;
+      skip_ws(pp);
+      if (!accept(pp, ")")) {
+         for (;;) {
+            if (got >= 6)
+               return fail(f->p, "%s has more than 6 operands", name);
+            if (!parse_value(f, pp, &ops[got++]))
+               return false;
+            skip_ws(pp);
+            if (accept(pp, ")"))
+               break;
+            if (!accept(pp, ","))
+               return fail(f->p, "expected ',' or ')' in the operand list of %s", name);
+         }
+      }
+      if (got < 4 || !ops[0].is_ptr)
+         return fail(f->p, "%s requires (ptr, val, emask, valid_mask, ...)", name);
+      if (ops[1].is_ptr)
+         return fail(f->p, "%s wide scratch-blob store not yet supported", name);
+      unsigned comps = ops[1].v->num_components;
+      unsigned bits = ops[1].v->bit_size;
+      unsigned es = bits / 8u;
+      air_type elem_t = {.kind = TY_INT, .bits = bits};
+      nir_def *m0 = ops[2].v->bit_size == 32 ? ops[2].v : nir_u2u32(&f->b, ops[2].v);
+      nir_def *m1 = ops[3].v->bit_size == 32 ? ops[3].v : nir_u2u32(&f->b, ops[3].v);
+      nir_def *eff = nir_iand(&f->b, m0, m1);
+      for (unsigned k = 0; k < comps; k++) {
+         nir_def *en = nir_ine_imm(&f->b, nir_iand_imm(&f->b, eff, (int)(1u << k)), 0);
+         air_val dp = ops[0];
+         if (k > 0) {
+            dp.v = (ops[0].v->bit_size == 32)
+                      ? nir_iadd_imm(&f->b, ops[0].v, (int)(k * es))
+                      : nir_iadd(&f->b, ops[0].v, nir_imm_int64(&f->b, (int64_t)(k * es)));
+         }
+         nir_def *lane = (comps == 1) ? ops[1].v : nir_channel(&f->b, ops[1].v, k);
+         if (nir_src_is_const(nir_src_for_ssa(en))) {
+            if (nir_src_as_bool(nir_src_for_ssa(en))) {
+               air_val lv = {.is_ptr = false, .as = 0, .v = lane};
+               if (!emit_store(f, lv, dp, es))
+                  return false;
+            }
+         } else {
+            /* Unstructured CFG: read-modify-write under lane mask so inactive lanes preserve memory. */
+            nir_def *old = NULL;
+            if (!emit_load(f, &elem_t, dp, es, &old))
+               return false;
+            nir_def *merged = nir_bcsel(&f->b, en, lane, old);
+            air_val lv = {.is_ptr = false, .as = 0, .v = merged};
+            if (!emit_store(f, lv, dp, es))
+               return false;
+         }
+      }
       return true;
    } else {
       /* Not one this front end models. Returning false without failing lets the caller produce the diagnostic,

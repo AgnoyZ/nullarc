@@ -119,6 +119,16 @@ int nvmtl_air_nir_enabled(void)
                                   nvmtl_air_nir_progname());
 }
 
+int nvmtl_air_nir_textures_selected(const char *tex_env)
+{
+    return (tex_env && tex_env[0] == '1' && tex_env[1] == '\0') ? 1 : 0;
+}
+
+int nvmtl_air_nir_textures_enabled(void)
+{
+    return nvmtl_air_nir_textures_selected(getenv(NVMTL_AIR_NIR_ENV_TEX));
+}
+
 const char *nvmtl_air_nir_dylib_path(void)
 {
     const char *p = getenv(NVMTL_AIR_NIR_ENV_DYLIB);
@@ -285,10 +295,12 @@ int nvmtl_air_nir_compile(const char *ll, const nvmtl_air_nir_opts *opts, nvmtl_
         set_compile_diag(out, "AIR compiler request is not compute Wave32 with a non-zero workgroup size");
         return NVMTL_AIR_NIR_ERR_ARG;
     }
-    if (opts->flags != 0u) {
-        /* Texture/sampler and indirect dispatch are intentionally outside this pure-buffer AIR compiler:
-         * fail closed and fall back to SPIR-V/P2 without incrementing compile_failures. The unsupported
-         * flag is checked before any dylib load so non-compilable shapes cost no work. */
+    const int allow_tex = nvmtl_air_nir_textures_enabled();
+    if ((opts->flags & ~NVMTL_AIR_NIR_FLAG_TEXTURE) != 0u ||
+        ((opts->flags & NVMTL_AIR_NIR_FLAG_TEXTURE) != 0u && !allow_tex)) {
+        /* Indirect dispatch (always) and texture/sampler shaders (by default when NVMTL_AIR_COMPILER_TEX!=1)
+         * fail closed and fall back to SPIR-V/P2 without incrementing compile_failures. Checked before any
+         * dylib load so non-compilable shapes cost no work. */
         g_loader.tel.unsupported_fallbacks++;
         g_loader.tel.fallbacks++;
         pthread_mutex_unlock(&g_loader.lock);
@@ -313,7 +325,7 @@ int nvmtl_air_nir_compile(const char *ll, const nvmtl_air_nir_opts *opts, nvmtl_
     dopts.tg[0] = opts->tg[0];
     dopts.tg[1] = opts->tg[1];
     dopts.tg[2] = opts->tg[2];
-    dopts.flags = 0u;
+    dopts.flags = allow_tex ? NULLARC_AIR_NIR_OPT_ALLOW_TEXTURES : 0u;
 
     nullarc_air_nir_result res;
     memset(&res, 0, sizeof res);
@@ -322,7 +334,13 @@ int nvmtl_air_nir_compile(const char *ll, const nvmtl_air_nir_opts *opts, nvmtl_
         /* Intentional capability refusal (NULLARC_AIR_NIR_ERR_UNSUPPORTED, e.g. AIR texture/sampler or
          * unimplemented construct) is a clean fail-closed fallback, NOT a compiler failure. Only unexpected
          * compiler/parse/NIR/ACO failures increment compile_failures. */
-        if (rc == NULLARC_AIR_NIR_ERR_UNSUPPORTED)
+        const int is_unsupported =
+            (rc == NULLARC_AIR_NIR_ERR_UNSUPPORTED) ||
+            (rc == NULLARC_AIR_NIR_ERR_NO_KERNEL &&
+             (strstr(res.diagnostic, "is an AIR texture") != NULL ||
+              strstr(res.diagnostic, "is an AIR sampler") != NULL ||
+              strstr(res.diagnostic, "is an AIR imageblock") != NULL));
+        if (is_unsupported)
             g_loader.tel.unsupported_fallbacks++;
         else
             g_loader.tel.compile_failures++;
@@ -334,11 +352,22 @@ int nvmtl_air_nir_compile(const char *ll, const nvmtl_air_nir_opts *opts, nvmtl_
         set_compile_diag(out, res.diagnostic[0] ? res.diagnostic : "AIR -> NIR -> ACO compilation refused");
         g_loader.result_free(&res);
         pthread_mutex_unlock(&g_loader.lock);
-        return rc == NULLARC_AIR_NIR_ERR_UNSUPPORTED ? NVMTL_AIR_NIR_ERR_UNSUPPORTED : NVMTL_AIR_NIR_ERR_COMPILE;
+        return is_unsupported ? NVMTL_AIR_NIR_ERR_UNSUPPORTED : NVMTL_AIR_NIR_ERR_COMPILE;
+    }
+
+    /* Check if the compiled result declares an opt-in Set-0 T#/S# descriptor table slot. */
+    uint32_t desc_table_sgpr = NVMTL_AIR_NIR_SGPR_NONE;
+    uint32_t has_desc_slot = 0u;
+    for (uint32_t i = 0; i < res.n_arg_slots && i < NULLARC_AIR_NIR_MAX_SLOTS; i++) {
+        if (res.arg_slots[i].kind == NULLARC_AIR_NIR_SLOT_DESC_TABLE) {
+            has_desc_slot++;
+            desc_table_sgpr = res.arg_slots[i].offset;
+        }
     }
 
     /* Re-verify every field the PM4 layer depends on; a malformed/truncated result falls back, never executes. */
     const uint32_t *words = (const uint32_t *)(const void *)res.isa;
+    const uint32_t want_arg_ud = 2u + (has_desc_slot ? 2u : 0u);
     int bad = 0;
     if (res.struct_size != (uint32_t)sizeof res || res.abi_version != NULLARC_AIR_NIR_ABI_VERSION)
         bad = 1;
@@ -347,12 +376,12 @@ int nvmtl_air_nir_compile(const char *ll, const nvmtl_air_nir_opts *opts, nvmtl_
     else if ((res.isa_bytes / 4u) > 0 && words[res.isa_bytes / 4u - 1u] != NVMTL_GFX11_S_ENDPGM)
         bad = 1;
     else if (res.n_arg_slots > NULLARC_AIR_NIR_MAX_SLOTS || res.n_buffers > NULLARC_AIR_NIR_MAX_BUFFERS ||
-             res.n_scalars > NULLARC_AIR_NIR_MAX_SCALARS)
+             res.n_scalars > NULLARC_AIR_NIR_MAX_SCALARS || has_desc_slot > 1u)
         bad = 1;
     else if (res.arg_abi != NULLARC_AIR_NIR_LAYOUT_DIRECT && res.arg_abi != NULLARC_AIR_NIR_LAYOUT_ARG_TABLE)
         bad = 1;
     else if (res.arg_abi == NULLARC_AIR_NIR_LAYOUT_ARG_TABLE &&
-             (res.user_sgpr_count != 2u || res.arg_buffer_bytes == 0u ||
+             (res.user_sgpr_count != want_arg_ud || res.arg_buffer_bytes == 0u ||
               res.arg_buffer_bytes > NULLARC_AIR_NIR_ARG_BUFFER_MAX ||
               (res.arg_buffer_bytes & (NULLARC_AIR_NIR_ARG_BUFFER_ALIGN - 1u)) != 0u))
         bad = 1;
@@ -387,6 +416,8 @@ int nvmtl_air_nir_compile(const char *ll, const nvmtl_air_nir_opts *opts, nvmtl_
     out->n_buffers = res.n_buffers;
     out->n_scalars = res.n_scalars;
     out->n_arg_slots = res.n_arg_slots;
+    out->has_textures = has_desc_slot ? 1u : 0u;
+    out->desc_table_sgpr_offset = desc_table_sgpr;
     memcpy(out->arg_slots, res.arg_slots, sizeof out->arg_slots);
     memcpy(out->diagnostic, res.diagnostic, sizeof out->diagnostic);
 
@@ -580,9 +611,11 @@ static int air_parse_bindings(const char *ll, nvmtl_air_nir_compiled *out)
 
     air_parsed_arg bufs[NULLARC_AIR_NIR_MAX_BUFFERS];
     air_parsed_arg scs[NULLARC_AIR_NIR_MAX_SCALARS];
+    nvmtl_air_nir_tex_slot texs[NVMTL_AIR_NIR_MAX_TEX_SLOTS];
     memset(bufs, 0, sizeof bufs);
     memset(scs, 0, sizeof scs);
-    uint32_t nb = 0, ns = 0, nseq = 0;
+    memset(texs, 0, sizeof texs);
+    uint32_t nb = 0, ns = 0, nseq = 0, nt = 0, nsamp = 0, ntslots = 0;
     uint32_t next_loc = 0;
     uint8_t seq_kind[NULLARC_AIR_NIR_MAX_SLOTS];
     uint32_t seq_idx[NULLARC_AIR_NIR_MAX_SLOTS];
@@ -599,22 +632,50 @@ static int air_parse_bindings(const char *ll, nvmtl_air_nir_compiled *out)
         const char *cend = node + nlen;
         const size_t clen = (size_t)(cend - c);
 
-        if (air_has_token(c, clen, "air.texture") || air_has_token(c, clen, "air.sampler") ||
-            air_has_token(c, clen, "air.imageblock"))
-            return 0;   /* textures/samplers are never AIR-encodable */
+        if (air_has_token(c, clen, "air.imageblock"))
+            return 0;   /* imageblocks are never AIR-encodable */
 
+        int is_tex = air_has_token(c, clen, "air.texture");
+        int is_samp = air_has_token(c, clen, "air.sampler");
         int is_buf = air_has_token(c, clen, "air.buffer");
         int is_sysval =
             air_has_token(c, clen, "air.thread_position_in_threadgroup") ||
             air_has_token(c, clen, "air.threads_per_threadgroup") ||
             air_has_token(c, clen, "air.threadgroup_position_in_grid") ||
-            air_has_token(c, clen, "air.thread_position_in_grid");
+            air_has_token(c, clen, "air.thread_position_in_grid") ||
+            air_has_token(c, clen, "air.thread_index_in_threadgroup") ||
+            air_has_token(c, clen, "air.thread_index_in_simdgroup") ||
+            air_has_token(c, clen, "air.simdgroup_index_in_threadgroup") ||
+            air_has_token(c, clen, "air.threads_per_simdgroup") ||
+            air_has_token(c, clen, "air.simdgroups_per_threadgroup") ||
+            air_has_token(c, clen, "air.threadgroups_per_grid") ||
+            air_has_token(c, clen, "air.threads_per_grid");
 
         int loc = -1;
         int has_loc = air_has_token(c, clen, "air.location_index");
         if (has_loc) {
             if (air_meta_get_i32(c, clen, "air.location_index", &loc) != 1 || loc < 0)
                 return 0;
+        }
+        if (is_tex || is_samp) {
+            if (!out->has_textures || ntslots >= NVMTL_AIR_NIR_MAX_TEX_SLOTS)
+                return 0;
+            if (is_tex) {
+                /* Only plain 2D textures are accepted (mirror air_nir_frontend.c fail-closed filter). */
+                if (air_mem_find(c, clen, "texture2d_array") || air_mem_find(c, clen, "texture3d") ||
+                    air_mem_find(c, clen, "texturecube") || air_mem_find(c, clen, "texture1d") ||
+                    air_mem_find(c, clen, "array_ref"))
+                    return 0;
+            }
+            texs[ntslots].kind = is_tex ? NVMTL_AIR_NIR_TEX_KIND_TEXTURE_2D : NVMTL_AIR_NIR_TEX_KIND_SAMPLER;
+            texs[ntslots].metal_index = (loc >= 0) ? (uint32_t)loc : (is_tex ? nt : nsamp);
+            texs[ntslots].table_byte_off = ntslots * 32u;
+            texs[ntslots].access_write = (is_tex && (air_has_token(c, clen, "air.write") ||
+                                                     air_has_token(c, clen, "air.read_write"))) ? 1u : 0u;
+            if (is_tex) nt++;
+            else nsamp++;
+            ntslots++;
+            continue;
         }
         if (is_buf) {
             int as = 1;
@@ -666,11 +727,19 @@ static int air_parse_bindings(const char *ll, nvmtl_air_nir_compiled *out)
         }
     }
 
-    if (nb != out->n_buffers || ns != out->n_scalars || nseq != out->n_arg_slots ||
-        nseq > NULLARC_AIR_NIR_MAX_SLOTS)
+    const uint32_t expect_slots = nseq + (ntslots ? 1u : 0u);
+    if (nb != out->n_buffers || ns != out->n_scalars || expect_slots != out->n_arg_slots ||
+        expect_slots > NULLARC_AIR_NIR_MAX_SLOTS)
+        return 0;
+    if ((ntslots != 0u) != (out->has_textures != 0u))
         return 0;
     for (uint32_t i = 0; i < nseq; i++) {
         if (out->arg_slots[i].kind != seq_kind[i] || out->arg_slots[i].index != seq_idx[i])
+            return 0;
+    }
+    if (ntslots) {
+        if (out->arg_slots[nseq].kind != NULLARC_AIR_NIR_SLOT_DESC_TABLE ||
+            out->arg_slots[nseq].index != 0u || out->arg_slots[nseq].size != 2u)
             return 0;
     }
     for (uint32_t i = 0; i < nb; i++) {
@@ -682,6 +751,12 @@ static int air_parse_bindings(const char *ll, nvmtl_air_nir_compiled *out)
         out->scalar_binding[i] = (uint32_t)scs[i].loc;
         out->scalar_bytes[i] = (uint32_t)scs[i].size;
     }
+    out->n_textures = nt;
+    out->n_samplers = nsamp;
+    out->n_tex_slots = ntslots;
+    out->desc_table_bytes = ntslots * 32u;
+    if (ntslots)
+        memcpy(out->tex_slots, texs, ntslots * sizeof(nvmtl_air_nir_tex_slot));
     out->layout_valid = 1;
     return 1;
 }
@@ -702,15 +777,18 @@ static int validate_layout(const nvmtl_air_nir_compiled *c, char *err, size_t er
         set_err(err, err_len, "compiled argument counts exceed the ABI limits");
         return NVMTL_AIR_NIR_ERR_LAYOUT;
     }
-    if (c->n_arg_slots != c->n_buffers + c->n_scalars) {
-        set_err(err, err_len, "compiled argument slot count disagrees with buffer/scalar counts");
+    const uint32_t desc_slots = c->has_textures ? 1u : 0u;
+    if (c->n_arg_slots != c->n_buffers + c->n_scalars + desc_slots) {
+        set_err(err, err_len, "compiled argument slot count disagrees with buffer/scalar/texture counts");
         return NVMTL_AIR_NIR_ERR_LAYOUT;
     }
 
     uint64_t seen_b = 0, seen_s = 0;
+    uint32_t seen_desc = 0;
     if (c->arg_abi == NULLARC_AIR_NIR_LAYOUT_DIRECT) {
+        const uint32_t want_ud = c->n_buffers * 2u + c->n_scalars + desc_slots * 2u;
         if (c->user_sgpr_count == 0u || c->user_sgpr_count > NULLARC_AIR_NIR_MAX_USER_DATA ||
-            c->user_sgpr_count != c->n_buffers * 2u + c->n_scalars) {
+            c->user_sgpr_count != want_ud) {
             set_err(err, err_len, "direct USER_DATA layout disagrees with user_sgpr_count");
             return NVMTL_AIR_NIR_ERR_LAYOUT;
         }
@@ -732,6 +810,13 @@ static int validate_layout(const nvmtl_air_nir_compiled *c, char *err, size_t er
                     return NVMTL_AIR_NIR_ERR_LAYOUT;
                 }
                 seen_s |= 1ull << s->index;
+            } else if (s->kind == NULLARC_AIR_NIR_SLOT_DESC_TABLE) {
+                want_size = 2u;
+                if (!c->has_textures || s->index != 0u || seen_desc) {
+                    set_err(err, err_len, "direct descriptor-table slot is unexpected or duplicated");
+                    return NVMTL_AIR_NIR_ERR_LAYOUT;
+                }
+                seen_desc = 1u;
             } else {
                 set_err(err, err_len, "unknown argument slot kind");
                 return NVMTL_AIR_NIR_ERR_LAYOUT;
@@ -751,12 +836,13 @@ static int validate_layout(const nvmtl_air_nir_compiled *c, char *err, size_t er
         const uint32_t full = (1u << c->user_sgpr_count) - 1u;
         const uint64_t all_b = c->n_buffers ? ((1ull << c->n_buffers) - 1ull) : 0ull;
         const uint64_t all_s = c->n_scalars ? ((1ull << c->n_scalars) - 1ull) : 0ull;
-        if (mask != full || seen_b != all_b || seen_s != all_s) {
+        if (mask != full || seen_b != all_b || seen_s != all_s || seen_desc != desc_slots) {
             set_err(err, err_len, "direct USER_DATA layout has holes or missing arguments");
             return NVMTL_AIR_NIR_ERR_LAYOUT;
         }
     } else if (c->arg_abi == NULLARC_AIR_NIR_LAYOUT_ARG_TABLE) {
-        if (c->user_sgpr_count != 2u || c->arg_buffer_bytes == 0u ||
+        const uint32_t want_ud = 2u + desc_slots * 2u;
+        if (c->user_sgpr_count != want_ud || c->arg_buffer_bytes == 0u ||
             c->arg_buffer_bytes > NULLARC_AIR_NIR_ARG_BUFFER_MAX ||
             (c->arg_buffer_bytes & (NULLARC_AIR_NIR_ARG_BUFFER_ALIGN - 1u)) != 0u) {
             set_err(err, err_len, "overflow argument-table layout has an invalid table size or user_sgpr");
@@ -779,6 +865,13 @@ static int validate_layout(const nvmtl_air_nir_compiled *c, char *err, size_t er
                     return NVMTL_AIR_NIR_ERR_LAYOUT;
                 }
                 seen_s |= 1ull << s->index;
+            } else if (s->kind == NULLARC_AIR_NIR_SLOT_DESC_TABLE) {
+                if (!c->has_textures || s->index != 0u || s->offset != 2u || s->size != 2u || seen_desc) {
+                    set_err(err, err_len, "argument-table descriptor-table slot is invalid or duplicated");
+                    return NVMTL_AIR_NIR_ERR_LAYOUT;
+                }
+                seen_desc = 1u;
+                continue;
             } else {
                 set_err(err, err_len, "unknown argument-table slot kind");
                 return NVMTL_AIR_NIR_ERR_LAYOUT;
@@ -791,7 +884,7 @@ static int validate_layout(const nvmtl_air_nir_compiled *c, char *err, size_t er
         }
         const uint64_t all_b = c->n_buffers ? ((1ull << c->n_buffers) - 1ull) : 0ull;
         const uint64_t all_s = c->n_scalars ? ((1ull << c->n_scalars) - 1ull) : 0ull;
-        if (seen_b != all_b || seen_s != all_s) {
+        if (seen_b != all_b || seen_s != all_s || seen_desc != desc_slots) {
             set_err(err, err_len, "argument-table layout is missing arguments");
             return NVMTL_AIR_NIR_ERR_LAYOUT;
         }
@@ -830,6 +923,13 @@ int nvmtl_air_nir_get_layout(const nvmtl_air_nir_compiled *c, nvmtl_air_nir_layo
     memcpy(out->buffer_type_align, c->buffer_type_align, sizeof out->buffer_type_align);
     memcpy(out->scalar_binding, c->scalar_binding, sizeof out->scalar_binding);
     memcpy(out->scalar_bytes, c->scalar_bytes, sizeof out->scalar_bytes);
+    out->has_textures = c->has_textures;
+    out->n_textures = c->n_textures;
+    out->n_samplers = c->n_samplers;
+    out->desc_table_sgpr_offset = c->desc_table_sgpr_offset;
+    out->desc_table_bytes = c->desc_table_bytes;
+    out->n_tex_slots = c->n_tex_slots;
+    memcpy(out->tex_slots, c->tex_slots, sizeof out->tex_slots);
     return NVMTL_AIR_NIR_OK;
 }
 
@@ -879,6 +979,13 @@ int nvmtl_air_nir_build_user_data(const nvmtl_air_nir_compiled *c, const nvmtl_a
                 }
                 out_words[s->offset] = (uint32_t)(va & 0xFFFFFFFFu);
                 out_words[s->offset + 1u] = (uint32_t)(va >> 32);
+            } else if (s->kind == NULLARC_AIR_NIR_SLOT_DESC_TABLE) {
+                if (!b->desc_table_va || (b->desc_table_va & 31u) != 0u) {
+                    set_err(err, err_len, "Set-0 texture/sampler descriptor-table GPUVA is missing or not 32-byte aligned");
+                    return NVMTL_AIR_NIR_ERR_LAYOUT;
+                }
+                out_words[s->offset] = (uint32_t)(b->desc_table_va & 0xFFFFFFFFu);
+                out_words[s->offset + 1u] = (uint32_t)(b->desc_table_va >> 32);
             } else {
                 out_words[s->offset] = b->scalar[s->index];
             }
@@ -887,14 +994,25 @@ int nvmtl_air_nir_build_user_data(const nvmtl_air_nir_compiled *c, const nvmtl_a
         return NVMTL_AIR_NIR_OK;
     }
 
-    /* Overflow argument-table ABI: USER_DATA[0:1] is the 64-bit table GPUVA, user_sgpr = 2. */
+    /* Overflow argument-table ABI: USER_DATA[0:1] is the 64-bit table GPUVA, optionally followed by
+     * USER_DATA[2:3] = 64-bit Set-0 T#/S# descriptor table GPUVA when has_textures != 0. */
     if (!b->arg_table_va || (b->arg_table_va & (NULLARC_AIR_NIR_ARG_BUFFER_ALIGN - 1u)) != 0u) {
         set_err(err, err_len, "argument-table BO GPUVA is missing or not 8-byte aligned");
         return NVMTL_AIR_NIR_ERR_LAYOUT;
     }
     out_words[0] = (uint32_t)(b->arg_table_va & 0xFFFFFFFFu);
     out_words[1] = (uint32_t)(b->arg_table_va >> 32);
-    *out_n_words = 2u;
+    if (c->has_textures) {
+        if (!b->desc_table_va || (b->desc_table_va & 31u) != 0u) {
+            set_err(err, err_len, "Set-0 texture/sampler descriptor-table GPUVA is missing or not 32-byte aligned");
+            return NVMTL_AIR_NIR_ERR_LAYOUT;
+        }
+        out_words[2] = (uint32_t)(b->desc_table_va & 0xFFFFFFFFu);
+        out_words[3] = (uint32_t)(b->desc_table_va >> 32);
+        *out_n_words = 4u;
+    } else {
+        *out_n_words = 2u;
+    }
     return NVMTL_AIR_NIR_OK;
 }
 
@@ -924,6 +1042,8 @@ int nvmtl_air_nir_fill_arg_table(const nvmtl_air_nir_compiled *c, const nvmtl_ai
     memset(tmp, 0, c->arg_buffer_bytes);
     for (uint32_t i = 0; i < c->n_arg_slots; i++) {
         const nullarc_air_nir_arg_slot *s = &c->arg_slots[i];
+        if (s->kind == NULLARC_AIR_NIR_SLOT_DESC_TABLE)
+            continue;
         if (s->kind == NULLARC_AIR_NIR_SLOT_BUFFER) {
             const uint64_t va = b->buffer_va[s->index];
             if (!va) {
