@@ -744,12 +744,15 @@ static void test_texture_desc_table_pm4(void)
     /* Arg-table overflow + textures: USER_DATA[0:1] = arg_table_va, USER_DATA[2:3] = desc_table_va (user_sgpr 4). */
     synthetic_shader ov;
     fill_overflow_synthetic(&ov);
+    ov.c.layout_valid = 1u;
     ov.c.user_sgpr_count = 4u;
     ov.c.rsrc2 = ((4u << NVMTL_RSRC2_USER_SGPR_SHIFT) & NVMTL_RSRC2_USER_SGPR_MASK);
     ov.c.has_textures = 1u;
     ov.c.n_textures = 1u;
     ov.c.desc_table_sgpr_offset = 2u;
     ov.c.desc_table_bytes = 32u;
+    ov.c.n_tex_slots = 1u;
+    ov.c.tex_slots[0] = (nvmtl_air_nir_tex_slot){ NVMTL_AIR_NIR_TEX_KIND_TEXTURE_2D, 0u, 0u, 0u };
     ov.c.arg_slots[ov.c.n_arg_slots++] = (nullarc_air_nir_arg_slot){ NULLARC_AIR_NIR_SLOT_DESC_TABLE, 0, 2, 2 };
     nvmtl_air_nir_bindings bo;
     fill_bindings_common(&bo, &ov.c);
@@ -760,6 +763,102 @@ static void test_texture_desc_table_pm4(void)
     CHECK_EQ_U32(words[0], (uint32_t)(bo.arg_table_va & 0xFFFFFFFFu));
     CHECK_EQ_U32(words[2], (uint32_t)(bo.desc_table_va & 0xFFFFFFFFu));
     CHECK_EQ_U32(nvmtl_native_air_emit_ib(&ov.c, &bo, ib, 512, &ib_dwords, err, sizeof err), NVMTL_PM4_OK);
+}
+
+static void fill_texture_synthetic(synthetic_shader *s)
+{
+    synthetic_init(s, 4, 0);
+    s->c.arg_abi = NULLARC_AIR_NIR_LAYOUT_DIRECT;
+    s->c.n_buffers = 1;
+    s->c.n_scalars = 0;
+    s->c.has_textures = 1;
+    s->c.n_textures = 1;
+    s->c.n_samplers = 1;
+    s->c.desc_table_sgpr_offset = 2u;
+    s->c.desc_table_bytes = 64u;
+    s->c.n_tex_slots = 2u;
+    s->c.tex_slots[0] = (nvmtl_air_nir_tex_slot){ NVMTL_AIR_NIR_TEX_KIND_TEXTURE_2D, 0u, 0u, 0u };
+    s->c.tex_slots[1] = (nvmtl_air_nir_tex_slot){ NVMTL_AIR_NIR_TEX_KIND_SAMPLER, 0u, 32u, 0u };
+    s->c.n_arg_slots = 2;
+    s->c.arg_slots[0] = (nullarc_air_nir_arg_slot){ NULLARC_AIR_NIR_SLOT_BUFFER, 0, 0, 2 };
+    s->c.arg_slots[1] = (nullarc_air_nir_arg_slot){ NULLARC_AIR_NIR_SLOT_DESC_TABLE, 0, 2, 2 };
+    s->c.layout_valid = 1;
+    s->c.buffer_binding[0] = 0u;
+}
+
+static void test_texture_desc_table_validation(void)
+{
+    synthetic_shader s;
+    nvmtl_air_nir_layout l;
+    char err[256] = {0};
+    fill_texture_synthetic(&s);
+    CHECK_EQ_U32(nvmtl_air_nir_get_layout(&s.c, &l, err, sizeof err), NVMTL_AIR_NIR_OK);
+
+    /* Textured layout without any tex slot / table bytes is refused. */
+    synthetic_shader b = s;
+    b.c.n_tex_slots = 0u;
+    b.c.desc_table_bytes = 0u;
+    CHECK_EQ_U32(nvmtl_air_nir_get_layout(&b.c, &l, err, sizeof err), NVMTL_AIR_NIR_ERR_LAYOUT);
+    /* desc_table_bytes must equal n_tex_slots * 32. */
+    b = s;
+    b.c.desc_table_bytes = 32u;
+    CHECK_EQ_U32(nvmtl_air_nir_get_layout(&b.c, &l, err, sizeof err), NVMTL_AIR_NIR_ERR_LAYOUT);
+    /* Misaligned, overlapping and out-of-bounds table slots fail closed. */
+    b = s;
+    b.c.tex_slots[1].table_byte_off = 32u;
+    b.c.tex_slots[0].table_byte_off = 32u;
+    CHECK_EQ_U32(nvmtl_air_nir_get_layout(&b.c, &l, err, sizeof err), NVMTL_AIR_NIR_ERR_LAYOUT);
+    b = s;
+    b.c.tex_slots[1].table_byte_off = 16u;
+    CHECK_EQ_U32(nvmtl_air_nir_get_layout(&b.c, &l, err, sizeof err), NVMTL_AIR_NIR_ERR_LAYOUT);
+    b = s;
+    b.c.tex_slots[1].table_byte_off = 64u;
+    CHECK_EQ_U32(nvmtl_air_nir_get_layout(&b.c, &l, err, sizeof err), NVMTL_AIR_NIR_ERR_LAYOUT);
+    /* Unknown kind, sampler write flag, and count/kind mismatches fail closed. */
+    b = s;
+    b.c.tex_slots[1].kind = 7u;
+    CHECK_EQ_U32(nvmtl_air_nir_get_layout(&b.c, &l, err, sizeof err), NVMTL_AIR_NIR_ERR_LAYOUT);
+    b = s;
+    b.c.tex_slots[1].access_write = 1u;
+    CHECK_EQ_U32(nvmtl_air_nir_get_layout(&b.c, &l, err, sizeof err), NVMTL_AIR_NIR_ERR_LAYOUT);
+    b = s;
+    b.c.n_textures = 0u;
+    b.c.n_samplers = 2u;
+    CHECK_EQ_U32(nvmtl_air_nir_get_layout(&b.c, &l, err, sizeof err), NVMTL_AIR_NIR_ERR_LAYOUT);
+    /* Direct desc_table_sgpr_offset must match the DESC_TABLE arg slot offset. */
+    b = s;
+    b.c.desc_table_sgpr_offset = 3u;
+    CHECK_EQ_U32(nvmtl_air_nir_get_layout(&b.c, &l, err, sizeof err), NVMTL_AIR_NIR_ERR_LAYOUT);
+    /* A single write-texture descriptor-table slot is valid. */
+    b = s;
+    b.c.n_samplers = 0u;
+    b.c.n_textures = 1u;
+    b.c.n_tex_slots = 1u;
+    b.c.desc_table_bytes = 32u;
+    b.c.tex_slots[0].access_write = 1u;
+    CHECK_EQ_U32(nvmtl_air_nir_get_layout(&b.c, &l, err, sizeof err), NVMTL_AIR_NIR_OK);
+    CHECK_EQ_U32(l.tex_slots[0].access_write, 1u);
+
+    /* Arg-table overflow + textures requires user_sgpr_count == 4 and desc_table_sgpr_offset == 2. */
+    synthetic_shader ov;
+    fill_overflow_synthetic(&ov);
+    ov.c.layout_valid = 1u;
+    ov.c.user_sgpr_count = 4u;
+    ov.c.rsrc2 = ((4u << NVMTL_RSRC2_USER_SGPR_SHIFT) & NVMTL_RSRC2_USER_SGPR_MASK);
+    ov.c.has_textures = 1u;
+    ov.c.n_textures = 1u;
+    ov.c.desc_table_sgpr_offset = 2u;
+    ov.c.desc_table_bytes = 32u;
+    ov.c.n_tex_slots = 1u;
+    ov.c.tex_slots[0] = (nvmtl_air_nir_tex_slot){ NVMTL_AIR_NIR_TEX_KIND_TEXTURE_2D, 0u, 0u, 0u };
+    ov.c.arg_slots[ov.c.n_arg_slots++] = (nullarc_air_nir_arg_slot){ NULLARC_AIR_NIR_SLOT_DESC_TABLE, 0, 2, 2 };
+    CHECK_EQ_U32(nvmtl_air_nir_get_layout(&ov.c, &l, err, sizeof err), NVMTL_AIR_NIR_OK);
+    synthetic_shader bad_ov = ov;
+    bad_ov.c.user_sgpr_count = 2u;
+    CHECK_EQ_U32(nvmtl_air_nir_get_layout(&bad_ov.c, &l, err, sizeof err), NVMTL_AIR_NIR_ERR_LAYOUT);
+    bad_ov = ov;
+    bad_ov.c.desc_table_sgpr_offset = 0u;
+    CHECK_EQ_U32(nvmtl_air_nir_get_layout(&bad_ov.c, &l, err, sizeof err), NVMTL_AIR_NIR_ERR_LAYOUT);
 }
 
 static int unit_main(void)
@@ -775,6 +874,7 @@ static int unit_main(void)
     test_emit_full_dispatch_overflow_scratch();
     test_layout_binding_map_and_telemetry();
     test_texture_desc_table_pm4();
+    test_texture_desc_table_validation();
     test_graphics_selection_and_fail_closed_defaults();
     clear_env();
     if (g_failures) {

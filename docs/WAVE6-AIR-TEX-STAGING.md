@@ -1,0 +1,215 @@
+# Wave 6 — AIR 2D Texture (`T#+S#`) Runtime Wiring, Metal API Probe & Offline Staging
+
+**Status: Wave 6 offline staging complete (0 GPU submissions, 0 live-system mutations).**
+Branch: `AgnoyZ/wave6-metal-air-tex-probe` (Item 162 / P2-2), based on `origin/main` `9770450` (post-PR #119).
+Date: 2026-12-19.
+
+This document records the Wave 6 delta, the end-to-end `NVMTL_AIR_COMPILER_TEX=1` runtime wiring in
+`NVMTLDriver`, the standalone Metal API 2D texture probe (`tools/metal_air_tex_probe.m`), and the
+offline user-space staging/rollback contract. **No live file was modified and no device was opened**
+(`NVMTLDriver.bundle`, `libnullarc_air_nir.dylib`, `NMTrustList.kext`, AuxKC, EFI, NVRAM, SIP, AMFI,
+`nvrm610.conf`, and `PhxBringup.kext` build 36 are untouched by this work).
+
+---
+
+## 1. Wave 6 delta
+
+| PR | Scope | Contribution to Wave 6 |
+| --- | --- | --- |
+| #114 | Render G1 pre-live hardening | GFX11 VRS reset, split VS/PS UBO BDA, `SPI_TMPRING_SIZE`, live guard |
+| #115 | Render G2 3D pipeline prototype | Standalone GFX11 3D pipeline (DB, VBO/IBO, MRT), offline only |
+| #116 | Stage 3 Graphics ABI v2 (Item 157) | Additive VS/PS ABI v2 (3 more exported symbols, 6 total; compute ABI v1 unchanged) |
+| #117 | Render G1 hardware ABI fixes (Item 158) | NGG-VS SGPR prefix, PS alpha_func, `GE_PC_ALLOC`, split `RELEASE_MEM` |
+| #118 | Stage 3 Phase 10 opt-in 2D texture (Item 160) | Additive `NULLARC_AIR_NIR_OPT_ALLOW_TEXTURES` + `NULLARC_AIR_NIR_SLOT_DESC_TABLE`; loader `NVMTL_AIR_COMPILER_TEX=1` gate; `T#`/`S#` metadata export; front-end gather/wide-vector lowering |
+| #119 | Render G1 Scene 3 SPI fix | `SPI_PS_INPUT_ENA` invariant and Scene 3 PS ISA |
+| **this PR** | **Item 162 / P2-2** | **Driver-side AIR 2D texture runtime glue, Metal API 2D texture AIR probe, offline Wave 6 staging package + rollback contract** |
+
+Wave 6 adds the missing runtime bridge between Phase 10's `nvmtl_air_nir_loader` texture metadata and the
+native compute async runtime, then packages the release dylib, driver bundle, trust-list preview, and probe
+for a future, separately-approved live trial.
+
+---
+
+## 2. End-to-end `NVMTL_AIR_COMPILER_TEX=1` runtime wiring
+
+### 2.1 Audit result
+
+Before this PR, `NVMTLObjects.m` / `NVMTLDevice.m` already fed translator-produced AIR LLVM IR to
+`nvmtl_air_nir_loader`, recorded texture/sampler bindings via `nvmtl_vk_native_rec_note_texture/sampler`,
+and selected the AIR path per compute pipeline once `NVMTL_AIR_COMPILER_TEX=1` was set. The loader already
+carried `has_textures`, `desc_table_sgpr_offset`, and `tex_slots[]`, but the **runtime glue was missing**:
+
+1. `nvmtl_vk.c`'s native AIR plan builder rejected every `p->native_textures` pipeline.
+2. The native async runtime (`nvmtl_native_async.{h,c}`) validated/encoded AIR layouts only for buffers and
+   scalars: it had no descriptor-table slots, no `T#`/`S#` table writer, no texture BO staging, and its
+   address gate/layout validator ignored texture slots.
+
+### 2.2 Glue implemented (fail-closed, default OFF)
+
+- **`src/nmplugin/nvmtl_vk.c`** — `nvmtl_vk_native_air_plan_build()` now accepts pipelines with 2D
+  textures/samplers only when `nvmtl_air_nir_textures_enabled()` is true (`NVMTL_AIR_COMPILER_TEX=1`
+  exact), validates AIR metadata against the recorded Metal texture/sampler descriptors and pipeline
+  Set-0 masks (`read` requires `tex|stex`, `access::write` requires `stex`, samplers require `samp`),
+  and fills `plan->air.tex_slots[]`. `nvmtl_vk_native_commit()` stages AIR-referenced textures into host
+  buffers with writeback only for AIR write slots and cleans up on any failure; texture dispatches are
+  counted in AIR texture telemetry.
+- **`src/nmplugin/nvmtl_native_async.{h,c}`** — extends `nvmtl_native_async_air_layout` with
+  `has_textures`, `n_textures`, `n_samplers`, `desc_table_sgpr_offset`, `desc_table_bytes`,
+  `n_tex_slots`, and `tex_slots[32]` (`texture_2d` / `sampler`, Metal index, 32-byte table offset,
+  access-write flag, staged buffer index, format/dims/pitch/sampler metadata). Adds strict layout and
+  descriptor validation, descriptor-table BO ownership/bounds/poison/alignment checks, texture binding
+  arena checks (256-byte VA alignment + backing size), and PM4 `T#`/`S#` encoding at each slot's
+  32-byte table offset via `nvmtl_pm4_write_gfx11_tex2d_linear` and `nvmtl_pm4_write_gfx11_sampler`.
+  Direct layouts place the table pointer VA in `USER_DATA[desc_table_sgpr_offset:...]`; argument-table
+  layouts use `USER_DATA[0:1]` for the argument table and `USER_DATA[2:3]` for the descriptor table
+  (`user_sgpr_count = 4`).
+- **`src/nmplugin/nvmtl_air_nir_loader.c`** — `validate_layout()` now validates texture/sampler metadata:
+  `desc_table_bytes == n_tex_slots * 32`, aligned non-overlapping 32-byte slots inside the table,
+  valid slot kind/access flags, texture/sampler counts matching the slot enumeration, and direct/arg
+  `desc_table_sgpr_offset` consistency (`USER_DATA` slot offset + 2 user SGPRs).
+- **`NVMTLObjects.m`** required no change: pipeline creation already consumes the loader descriptor metadata
+  and dispatch recording already routes AIR texture pipelines to the native commit path.
+
+### 2.3 AIR descriptor table layout
+
+The AIR program argument metadata places 2D texture and sampler descriptors at 32-byte table strides
+(`table_byte_off = metadata_index * 32`): a `T#` occupies 8 dwords (32 B) and an `S#` occupies 4 dwords
+at its 32-byte slot base. The runtime builds descriptors directly at that offset inside the VMID B
+descriptor-table BO (1024-byte table stride per table slot) and does **not** use the RADV two-pass
+mixed-table layout. All validation (format support, 256-byte row-pitch and VA alignment, bounds, sampler
+feature limits, Set-0 mask coverage) runs before PM4 emission and fails closed to the existing native
+Set-0 / RADV fallback on any mismatch.
+
+### 2.4 Invariants preserved
+
+- `NVMTL_AIR_COMPILER_TEX` unset or any value other than exact `"1"` keeps textures **off**: loaders
+  refuse before `dlopen` (`unsupported_fallbacks`, `compile_failures=0`) and native AIR texture plans are
+  never built (zero behavior change on the default path).
+- `kKextBuild` remains `36`; `src/phxbringup/PhxBringup.cpp`, `nvmtl_native_render_g2.*`, and
+  `tools/stage3_air_nir_poc/air_nir_frontend.c` are untouched.
+- Wave32 compute interlock is preserved: every live Metal compute run must keep
+  `NVMTL_COMPUTE_WAVE_SIZE=32` and `RADV_PERFTEST` carrying the Wave32 token, with scoped
+  `NVMTL_ALLOW_NN` only when required.
+
+---
+
+## 3. Standalone Metal API 2D texture AIR probe
+
+`tools/metal_air_tex_probe.m` is a self-contained, MIT-licensed Objective-C CLI that compiles two real
+MSL compute kernels through public `[MTLDevice newLibraryWithSource:...]` and runs them on a deterministic
+`64x64` `RGBA32Float` texture (a format supported by the GFX11 `T#` encoder: `VK_FORMAT_R32G32B32A32_SFLOAT`
+→ `NVMTL_GFX11_TEX_FMT_RGBA32_FLOAT`):
+
+| Kernel | Binding shape | Verification |
+| --- | --- | --- |
+| `tex_copy_f32` | `texture2d<float, access::read> [[texture(0)]]`, `device float4 *dst [[buffer(0)]]`, `constant uint2 &dims [[buffer(1)]]` | Bit-exact `4096/4096` pixels, `max_delta=0` |
+| `tex_sample_f32` | `texture2d<float, access::sample> [[texture(0)]]`, `sampler [[sampler(0)]]`, same buffers | Linear clamp-to-edge sampler at pixel centers; passes within `1e-3` absolute tolerance and reports exact count |
+
+CLI contract:
+
+- `--help` — print usage, exit 0, zero Metal calls.
+- `--dry-run` — print planned kernels, texture format/dimensions, pixel count, and active
+  `NVMTL_COMPUTE_BACKEND`, `NVMTL_AIR_COMPILER`, `NVMTL_AIR_COMPILER_TEX`, `NVMTL_COMPUTE_WAVE_SIZE`
+  values; prints `gpu_calls=0`; exit 0; zero Metal calls.
+- `--live` — refused with exit 3 and `gpu_calls=0 state=refused` unless `--i-understand-live-gpu` is also
+  supplied; with both flags runs the two dispatches and prints per-kernel `PASS/FAIL`, `pixels`, `exact`,
+  `max_delta`, `elapsed_ms`, and a `summary:` line.
+- Exit codes: `0` pass/help/dry-run, `1` kernel verification failure, `2` usage error, `3` live refused
+  without acknowledgement, `4` Metal setup/runtime failure.
+
+The probe never installs, swaps, signs, or reloads any driver bundle and has no references to live system
+paths or kernel-cache tools.
+
+---
+
+## 4. Verification procedure
+
+### 4.1 Offline gates (performed for this PR; zero GPU)
+
+```sh
+# Unit tests (ASan + UBSan, -Wall -Wextra -Werror)
+nice -n 15 make -j2 build/tests/test_air_nir_loader build/tests/test_native_compute_backend
+nice -n 15 build/tests/test_air_nir_loader
+nice -n 15 build/tests/test_native_compute_backend
+
+# Mesa integration gates (release Mesa tree, no GPU)
+MESA_DIR="$MESA_DIR" MESA_BUILD="$MESA_BUILD" \
+  nice -n 15 python3 -B tests/test_stage3_phase10_tex_cov.py
+MESA_DIR="$MESA_DIR" MESA_BUILD="$MESA_BUILD" \
+  nice -n 15 python3 -B tests/test_stage3_graphics_abi_v2.py
+
+# Offline probe test (compiles probe, checks --help/--dry-run/--live refusal; zero Metal calls)
+nice -n 15 python3 -B tests/test_metal_air_tex_probe.py
+
+# Driver build (0 new warnings) + privacy audit
+nice -n 15 sh src/nmplugin/build.sh
+nice -n 15 python3 -B .github/scripts/privacy_audit.py --diff origin/main
+```
+
+During these gates the staging release dylib is verified with:
+`nm -gU` = exact 6 ABI symbols; `otool -L` = exact 3 system libraries
+(`libc++.1.dylib`, `libSystem.B.dylib`, `libz.1.dylib`).
+
+### 4.2 Future live opt-in procedure (NOT executed in this PR; requires explicit owner approval)
+
+Only after reviewing the staging manifest and scripts, with a fresh backup/rollback path:
+
+1. Run the control first: unset `NVMTL_AIR_COMPILER_TEX` (or set `0`) with
+   `NVMTL_COMPUTE_BACKEND=native NVMTL_AIR_COMPILER=nir NVMTL_COMPUTE_WAVE_SIZE=32` and the Wave32
+   `RADV_PERFTEST` token; confirm the probe reports bit-exact outputs and texture kernels stay on the
+   existing fail-closed fallback path (`dispatches_air_nir` unchanged for textures).
+2. Run the opt-in probe:
+   `NVMTL_COMPUTE_BACKEND=native NVMTL_AIR_COMPILER=nir NVMTL_AIR_COMPILER_TEX=1 NVMTL_COMPUTE_WAVE_SIZE=32`
+   plus the Wave32 `RADV_PERFTEST` token, invoking the staged probe with `--live --i-understand-live-gpu`.
+3. Check per-kernel telemetry (`tex_copy_f32` bit-exact `4096/4096`; `tex_sample_f32` within tolerance),
+   `dispatches_air_nir` / AIR texture counters, all `debug.phx*` fault counters (`0`), WindowServer PID
+   unchanged, `nvrm610.conf` inode unchanged, and zero-copy gates `1/1/1/1/1`.
+4. Any mismatch, fault counter increment, or WindowServer PID change triggers immediate execution of the
+   reviewed rollback script; no reboot is performed automatically.
+
+---
+
+## 5. Offline Wave 6 user-space staging package
+
+The staging package is assembled **outside the repository** (not committed) under a dedicated staging
+directory. It contains:
+
+- `libnullarc_air_nir.dylib` — release build from this branch (`MESA_BUILD=$MESA_DIR/build`, Mesa-min
+  `0001`-only host tree), ad-hoc signed, exact 6 exports, exact 3 system dependencies, plus a Debug
+  `build-dbg` build for parity recording when available.
+- `NVMTLDriver.bundle/` — read-only copy of the live Wave 5B bundle with
+  `Contents/MacOS/NVMTLDriver` replaced by the branch build and the staging bundle re-signed
+  ad-hoc in staging only (nested dylibs and `Info.plist` remain byte-identical to live and the
+  bundle passes `codesign --verify --deep --strict`).
+- `bin/metal_air_tex_probe` — compiled standalone probe.
+- `NMTrustList.kext/` — **preview only** trust-list bundle generated from the staged GPU tree with
+  `tools/security/gen-cdhash-manifest.py --emit-trust-list-kext`, covering the exact 9 unique CDHashes
+  (driver, translate/runtime, Vulkan/RADV, VCN, AIV, `libnullarc_air_nir.dylib`, video decoder).
+- `WAVE6-STAGING-MANIFEST.txt` — old vs staged UUID / CDHash / SHA-256 for every changed binary,
+  trust-list preview entries, offline verification logs, and baseline live invariants.
+- `apply-wave6.sh` and `rollback-wave6.sh` — ready-to-review scripts (`bash -n` validated, **never
+  executed**). Both default to `--dry-run`; `--apply` requires root.
+
+---
+
+## 6. Fail-closed rollback contract
+
+- **No live mutation by default:** `apply-wave6.sh` and `rollback-wave6.sh` do nothing without `--apply`
+  and refuse `--apply` unless running as root. Neither script reboots.
+- **Atomic replacement only:** live replacements use same-volume `renamex_np(..., RENAME_SWAP)` via a
+  compiled helper; live bundles are never overwritten or signed in place.
+- **Backup first:** `--apply` copies the current live `NVMTLDriver.bundle`, `libnullarc_air_nir.dylib`,
+  `NMTrustList.kext`, and `AuxiliaryKernelExtensions.kc` into a timestamped `/private/var/db/...` backup
+  directory with checksums and a generated restore manifest before any swap.
+- **Trust + AuxKC regeneration:** after swapping the signed staged driver/dylib, `NMTrustList.kext` is
+  regenerated with the 9-CDHash manifest and signed (`com.nullarc.NMTrustList`), and AuxKC is rebuilt with
+  `kmutil create` and verified to preserve all 5 required kexts
+  (`AppleMobileDevice`, `HighPointIOP`, `HighPointRR`, `PhxAccel`, `NMTrustList`) before atomic publish.
+- **Preserve hardlinks and identity:** `nvrm610.conf` is never replaced or rewritten (inode `7384478`
+  check); `PhxBringup` remains build `36`; EFI, NVRAM, SIP, and AMFI are never touched.
+- **Rollback:** restores the backed-up Wave 5B `NVMTLDriver` (UUID `009D6216-A058-3A71-A338-405BFF5A9349`)
+  and prior `libnullarc_air_nir.dylib` (UUID `A3AE6F5C-798D-3357-9EED-9494701F73F4`, if replaced) plus the
+  prior `NMTrustList.kext` via atomic swaps, rebuilds the 5-kext AuxKC, and verifies WindowServer PID and
+  `nvrm610.conf` inode are unchanged.
+- **Default-off guarantee:** removing `NVMTL_AIR_COMPILER_TEX=1` disables all AIR 2D texture paths with
+  zero behavioral change on the existing native Set-0 / RADV fallback, regardless of installed binaries.

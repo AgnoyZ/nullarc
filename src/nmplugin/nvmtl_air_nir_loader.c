@@ -10,6 +10,7 @@
  * and changes no driver behaviour. See nvmtl_air_nir_loader.h for the contract.
  */
 #include "nvmtl_air_nir_loader.h"
+#include "nvmtl_pm4_gfx11_tex.h"
 
 #include <ctype.h>
 #include <dlfcn.h>
@@ -778,9 +779,61 @@ static int validate_layout(const nvmtl_air_nir_compiled *c, char *err, size_t er
         return NVMTL_AIR_NIR_ERR_LAYOUT;
     }
     const uint32_t desc_slots = c->has_textures ? 1u : 0u;
-    if (c->n_arg_slots != c->n_buffers + c->n_scalars + desc_slots) {
+    if (c->has_textures > 1u ||
+        c->n_arg_slots != c->n_buffers + c->n_scalars + desc_slots) {
         set_err(err, err_len, "compiled argument slot count disagrees with buffer/scalar/texture counts");
         return NVMTL_AIR_NIR_ERR_LAYOUT;
+    }
+    if (!c->has_textures) {
+        if (c->n_tex_slots != 0u || c->desc_table_bytes != 0u || c->n_textures != 0u ||
+            c->n_samplers != 0u) {
+            set_err(err, err_len, "compiled texture/sampler metadata is set without a descriptor-table slot");
+            return NVMTL_AIR_NIR_ERR_LAYOUT;
+        }
+    } else {
+        if (c->n_tex_slots == 0u || c->n_tex_slots > NVMTL_AIR_NIR_MAX_TEX_SLOTS ||
+            c->n_textures > c->n_tex_slots || c->n_samplers > c->n_tex_slots ||
+            c->n_textures + c->n_samplers != c->n_tex_slots ||
+            c->desc_table_bytes == 0u ||
+            c->desc_table_bytes != c->n_tex_slots * NVMTL_GFX11_TEX_DESC_BYTES) {
+            set_err(err, err_len, "compiled texture/sampler descriptor-table counts are inconsistent");
+            return NVMTL_AIR_NIR_ERR_LAYOUT;
+        }
+        uint32_t units = 0u, seen_t = 0u, seen_s = 0u;
+        for (uint32_t k = 0; k < c->n_tex_slots; k++) {
+            const nvmtl_air_nir_tex_slot *ts = &c->tex_slots[k];
+            if ((ts->table_byte_off & (NVMTL_GFX11_TEX_DESC_BYTES - 1u)) != 0u ||
+                ts->table_byte_off + NVMTL_GFX11_TEX_DESC_BYTES > c->desc_table_bytes) {
+                set_err(err, err_len, "texture/sampler table slot is misaligned or out of bounds");
+                return NVMTL_AIR_NIR_ERR_LAYOUT;
+            }
+            const uint32_t u = ts->table_byte_off / NVMTL_GFX11_TEX_DESC_BYTES;
+            if (u >= NVMTL_AIR_NIR_MAX_TEX_SLOTS || (units & (1u << u))) {
+                set_err(err, err_len, "texture/sampler table slots overlap or exceed the ABI limit");
+                return NVMTL_AIR_NIR_ERR_LAYOUT;
+            }
+            units |= 1u << u;
+            if (ts->kind == NVMTL_AIR_NIR_TEX_KIND_TEXTURE_2D) {
+                seen_t++;
+                if (ts->access_write > 1u) {
+                    set_err(err, err_len, "texture slot has an invalid access_write flag");
+                    return NVMTL_AIR_NIR_ERR_LAYOUT;
+                }
+            } else if (ts->kind == NVMTL_AIR_NIR_TEX_KIND_SAMPLER) {
+                seen_s++;
+                if (ts->access_write != 0u) {
+                    set_err(err, err_len, "sampler slot cannot be write-accessed");
+                    return NVMTL_AIR_NIR_ERR_LAYOUT;
+                }
+            } else {
+                set_err(err, err_len, "texture/sampler table slot has an unknown kind");
+                return NVMTL_AIR_NIR_ERR_LAYOUT;
+            }
+        }
+        if (seen_t != c->n_textures || seen_s != c->n_samplers) {
+            set_err(err, err_len, "texture/sampler slot kinds disagree with n_textures/n_samplers");
+            return NVMTL_AIR_NIR_ERR_LAYOUT;
+        }
     }
 
     uint64_t seen_b = 0, seen_s = 0;
@@ -812,7 +865,8 @@ static int validate_layout(const nvmtl_air_nir_compiled *c, char *err, size_t er
                 seen_s |= 1ull << s->index;
             } else if (s->kind == NULLARC_AIR_NIR_SLOT_DESC_TABLE) {
                 want_size = 2u;
-                if (!c->has_textures || s->index != 0u || seen_desc) {
+                if (!c->has_textures || s->index != 0u || seen_desc ||
+                    c->desc_table_sgpr_offset != s->offset) {
                     set_err(err, err_len, "direct descriptor-table slot is unexpected or duplicated");
                     return NVMTL_AIR_NIR_ERR_LAYOUT;
                 }
@@ -866,7 +920,8 @@ static int validate_layout(const nvmtl_air_nir_compiled *c, char *err, size_t er
                 }
                 seen_s |= 1ull << s->index;
             } else if (s->kind == NULLARC_AIR_NIR_SLOT_DESC_TABLE) {
-                if (!c->has_textures || s->index != 0u || s->offset != 2u || s->size != 2u || seen_desc) {
+                if (!c->has_textures || s->index != 0u || s->offset != 2u || s->size != 2u ||
+                    seen_desc || c->desc_table_sgpr_offset != 2u) {
                     set_err(err, err_len, "argument-table descriptor-table slot is invalid or duplicated");
                     return NVMTL_AIR_NIR_ERR_LAYOUT;
                 }
