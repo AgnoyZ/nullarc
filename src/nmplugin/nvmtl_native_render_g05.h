@@ -174,6 +174,8 @@ typedef struct {
     int                       saw_ps_num_interp;
     int                       saw_pre_draw_tex_inv;
     int                       saw_vgt_flush;
+    int                       saw_vrs_override_1x1;
+    int                       saw_ge_vrs_rate_1x1;
 } nvmtl_g05_validate_info;
 
 /* ---- Reference GFX11 Wave32 Shaders (Mesa ACO, CHIP_PHOENIX / GFX11) --------------------------------------------- */
