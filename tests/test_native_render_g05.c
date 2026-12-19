@@ -86,6 +86,14 @@ static void test_mesa_pins_and_isa(void)
     CHECK_EQ_U32(NVMTL_R_031114_SPI_GS_THROTTLE_CNTL2, 0x00031114u);
     CHECK_EQ_U32(NVMTL_R_031118_SPI_ATTRIBUTE_RING_BASE, 0x00031118u);
     CHECK_EQ_U32(NVMTL_R_03111C_SPI_ATTRIBUTE_RING_SIZE, 0x0003111Cu);
+    CHECK_EQ_U32(NVMTL_R_0283D0_PA_SC_VRS_OVERRIDE_CNTL, 0x000283D0u);
+    CHECK_EQ_U32(NVMTL_R_03098C_GE_VRS_RATE, 0x0003098Cu);
+    CHECK_EQ_U32(NVMTL_R_02882C_PA_SU_PRIM_FILTER_CNTL, 0x0002882Cu);
+    CHECK_EQ_U32(NVMTL_R_028BD4_PA_SC_CENTROID_PRIORITY_0, 0x00028BD4u);
+    CHECK_EQ_U32(NVMTL_R_028BF8_PA_SC_AA_SAMPLE_LOCS_PIXEL_X0Y0_0, 0x00028BF8u);
+    CHECK_EQ_U32(NVMTL_R_028C08_PA_SC_AA_SAMPLE_LOCS_PIXEL_X1Y0_0, 0x00028C08u);
+    CHECK_EQ_U32(NVMTL_R_028C18_PA_SC_AA_SAMPLE_LOCS_PIXEL_X0Y1_0, 0x00028C18u);
+    CHECK_EQ_U32(NVMTL_R_028C28_PA_SC_AA_SAMPLE_LOCS_PIXEL_X1Y1_0, 0x00028C28u);
     CHECK_EQ_U32(NVMTL_GFX11_V_028A90_VGT_FLUSH, 36u);
     CHECK_EQ_U32(NVMTL_GFX11_V_028A90_BOTTOM_OF_PIPE_TS, 40u);
 
@@ -263,11 +271,36 @@ static void test_suite_encode_and_validate(void)
         CHECK(vi.saw_ps_num_interp);
         CHECK(vi.saw_pre_draw_tex_inv);
         CHECK(vi.saw_vgt_flush);
+        CHECK(vi.saw_vrs_override_1x1);
+        CHECK(vi.saw_ge_vrs_rate_1x1);
         CHECK(vi.gs_user_data_writes == spec.layer_count * 12u);
+
+        /* Verify cold-state VRS & 1x sample-location registers are explicitly reset before draw
+         * (prevents inheriting RADV's 2x2 flat-shading VRS override on shared GFX ring, Item 125). */
+        uint32_t reg_val = 0u;
+        CHECK(find_last_reg_write(ib.buf, ib.ndw, NVMTL_R_0283D0_PA_SC_VRS_OVERRIDE_CNTL, &reg_val));
+        CHECK_EQ_U32(reg_val, 0x00000000u);
+        CHECK(find_last_reg_write(ib.buf, ib.ndw, NVMTL_R_03098C_GE_VRS_RATE, &reg_val));
+        CHECK_EQ_U32(reg_val, 0x00000000u);
+        CHECK(find_last_reg_write(ib.buf, ib.ndw, NVMTL_R_028848_PA_CL_VRS_CNTL, &reg_val));
+        CHECK_EQ_U32(reg_val, 0x00000000u);
+        CHECK(find_last_reg_write(ib.buf, ib.ndw, NVMTL_R_02882C_PA_SU_PRIM_FILTER_CNTL, &reg_val));
+        CHECK_EQ_U32(reg_val, 0xC0000000u);
+        CHECK(find_last_reg_write(ib.buf, ib.ndw, NVMTL_R_028BD4_PA_SC_CENTROID_PRIORITY_0, &reg_val));
+        CHECK_EQ_U32(reg_val, 0x00000000u);
+        CHECK(find_last_reg_write(ib.buf, ib.ndw, NVMTL_R_028BD8_PA_SC_CENTROID_PRIORITY_1, &reg_val));
+        CHECK_EQ_U32(reg_val, 0x00000000u);
+        CHECK(find_last_reg_write(ib.buf, ib.ndw, NVMTL_R_028BF8_PA_SC_AA_SAMPLE_LOCS_PIXEL_X0Y0_0, &reg_val));
+        CHECK_EQ_U32(reg_val, 0x00000000u);
+        CHECK(find_last_reg_write(ib.buf, ib.ndw, NVMTL_R_028C08_PA_SC_AA_SAMPLE_LOCS_PIXEL_X1Y0_0, &reg_val));
+        CHECK_EQ_U32(reg_val, 0x00000000u);
+        CHECK(find_last_reg_write(ib.buf, ib.ndw, NVMTL_R_028C18_PA_SC_AA_SAMPLE_LOCS_PIXEL_X0Y1_0, &reg_val));
+        CHECK_EQ_U32(reg_val, 0x00000000u);
+        CHECK(find_last_reg_write(ib.buf, ib.ndw, NVMTL_R_028C28_PA_SC_AA_SAMPLE_LOCS_PIXEL_X1Y1_0, &reg_val));
+        CHECK_EQ_U32(reg_val, 0x00000000u);
 
         /* Verify exact SPI_ATTRIBUTE_RING_BASE (VA[47:16] = 0x8000xxxx per ac_cmdbuf_cp.c:306),
          * SPI_ATTRIBUTE_RING_SIZE, SPI_VS_OUT_CONFIG, PA_CL_VS_OUT_CNTL, and SPI_PS_INPUT_CNTL_0 */
-        uint32_t reg_val = 0u;
         CHECK(find_last_reg_write(ib.buf, ib.ndw, NVMTL_R_031110_SPI_GS_THROTTLE_CNTL1, &reg_val));
         CHECK_EQ_U32(reg_val, NVMTL_GFX11_SPI_GS_THROTTLE_CNTL1_VAL);
         CHECK(find_last_reg_write(ib.buf, ib.ndw, NVMTL_R_031114_SPI_GS_THROTTLE_CNTL2, &reg_val));
@@ -394,6 +427,42 @@ static void test_negative_fail_closed(void)
     CHECK_EQ_U32(nvmtl_g05_validate_pass_ib(ib.buf, ib.ndw, 1, &vi), NVMTL_GFX11_RENDER_ERR_VALIDATE);
     /* Restored -> PASS */
     ib.buf[ring_base_dw] = saved_ring_base;
+    CHECK_EQ_U32(nvmtl_g05_validate_pass_ib(ib.buf, ib.ndw, 1, &vi), NVMTL_GFX11_RENDER_OK);
+
+    /* Validator rejects non-zero PA_SC_VRS_OVERRIDE_CNTL (e.g. RADV 2x2 flat-shading VRS 0x00000051)
+     * and non-zero GE_VRS_RATE (Item 125 regression test). */
+    size_t vrs_override_dw = 0u, ge_vrs_dw = 0u;
+    for (size_t pos = 0u; pos < ib.ndw; ) {
+        const uint32_t hdr = ib.buf[pos];
+        const uint32_t op = (hdr >> 8) & 0xFFu;
+        const uint32_t cnt = (hdr >> 16) & 0x3FFFu;
+        const uint32_t payload = (op == NVMTL_GFX11_PKT3_NOP && cnt == 0x3FFFu) ? 0u : (cnt + 1u);
+        if (op == NVMTL_GFX11_PKT3_SET_CONTEXT_REG && payload >= 2u) {
+            const uint32_t r0 = NVMTL_GFX11_CONTEXT_REG_BASE + ((ib.buf[pos + 1u] & 0xFFFFu) << 2);
+            for (uint32_t k = 0u; k + 1u < payload; k++) {
+                if (r0 + k * 4u == NVMTL_R_0283D0_PA_SC_VRS_OVERRIDE_CNTL)
+                    vrs_override_dw = pos + 2u + k;
+            }
+        } else if (op == NVMTL_GFX11_PKT3_SET_UCONFIG_REG && payload >= 2u) {
+            const uint32_t r0 = NVMTL_GFX11_UCONFIG_REG_BASE + ((ib.buf[pos + 1u] & 0xFFFFu) << 2);
+            for (uint32_t k = 0u; k + 1u < payload; k++) {
+                if (r0 + k * 4u == NVMTL_R_03098C_GE_VRS_RATE)
+                    ge_vrs_dw = pos + 2u + k;
+            }
+        }
+        pos += 1u + payload;
+    }
+    CHECK(vrs_override_dw != 0u);
+    CHECK(ge_vrs_dw != 0u);
+    ib.buf[vrs_override_dw] = NVMTL_S_0283D0_VRS_OVERRIDE_RATE_COMBINER_MODE(NVMTL_V_0283D0_SC_VRS_COMB_MODE_OVERRIDE) |
+                              NVMTL_S_0283D0_VRS_RATE(5u); /* 2x2 VRS override (0x51) */
+    CHECK_EQ_U32(nvmtl_g05_validate_pass_ib(ib.buf, ib.ndw, 1, &vi), NVMTL_GFX11_RENDER_ERR_VALIDATE);
+    ib.buf[vrs_override_dw] = 0u;
+    CHECK_EQ_U32(nvmtl_g05_validate_pass_ib(ib.buf, ib.ndw, 1, &vi), NVMTL_GFX11_RENDER_OK);
+
+    ib.buf[ge_vrs_dw] = NVMTL_S_03098C_RATE_X(1u) | NVMTL_S_03098C_RATE_Y(1u); /* 2x2 per-draw VRS */
+    CHECK_EQ_U32(nvmtl_g05_validate_pass_ib(ib.buf, ib.ndw, 1, &vi), NVMTL_GFX11_RENDER_ERR_VALIDATE);
+    ib.buf[ge_vrs_dw] = 0u;
     CHECK_EQ_U32(nvmtl_g05_validate_pass_ib(ib.buf, ib.ndw, 1, &vi), NVMTL_GFX11_RENDER_OK);
 }
 

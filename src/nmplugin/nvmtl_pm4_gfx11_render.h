@@ -214,6 +214,7 @@ extern "C" {
 #define NVMTL_R_0282D0_PA_SC_VPORT_ZMIN_0         0x000282D0u /* amdgfxregs.h:10962 */
 #define NVMTL_R_0282D4_PA_SC_VPORT_ZMAX_0         0x000282D4u /* amdgfxregs.h:10964 */
 #define NVMTL_R_02835C_PA_SC_TILE_STEERING_OVERRIDE 0x0002835Cu /* amdgfxregs.h:11168 */
+#define NVMTL_R_0283D0_PA_SC_VRS_OVERRIDE_CNTL    0x000283D0u /* amdgfxregs.h:11265 (>= gfx11) */
 #define NVMTL_R_0283E4_PA_SC_VRS_RATE_CACHE_CNTL  0x000283E4u /* ac_cmdbuf.c:500 */
 #define NVMTL_R_02843C_PA_CL_VPORT_XSCALE         0x0002843Cu /* amdgfxregs.h:11552 */
 #define NVMTL_R_028440_PA_CL_VPORT_XOFFSET        0x00028440u /* amdgfxregs.h:11553 */
@@ -229,6 +230,7 @@ extern "C" {
 #define NVMTL_R_028820_PA_CL_NANINF_CNTL          0x00028820u /* ac_cmdbuf.c:507 */
 #define NVMTL_R_028824_PA_SU_LINE_STIPPLE_CNTL    0x00028824u /* ac_cmdbuf.c:508 */
 #define NVMTL_R_028828_PA_SU_LINE_STIPPLE_SCALE   0x00028828u /* radv_queue.c:814 */
+#define NVMTL_R_02882C_PA_SU_PRIM_FILTER_CNTL     0x0002882Cu /* amdgfxregs.h:13555 */
 #define NVMTL_R_028830_PA_SU_SMALL_PRIM_FILTER_CNTL 0x00028830u /* amdgfxregs.h:13589 */
 #define NVMTL_R_028838_PA_CL_NGG_CNTL             0x00028838u /* amdgfxregs.h:13621 */
 #define NVMTL_R_02883C_PA_SU_OVER_RASTERIZATION_CNTL 0x0002883Cu /* ac_cmdbuf.c:509 */
@@ -240,6 +242,8 @@ extern "C" {
 #define NVMTL_R_028A0C_PA_SC_LINE_STIPPLE         0x00028A0Cu /* radv_cmd_buffer.c:13432 */
 #define NVMTL_R_028A48_PA_SC_MODE_CNTL_0          0x00028A48u /* amdgfxregs.h:14023 */
 #define NVMTL_R_028A4C_PA_SC_MODE_CNTL_1          0x00028A4Cu /* amdgfxregs.h:14048 */
+#define NVMTL_R_028BD4_PA_SC_CENTROID_PRIORITY_0  0x00028BD4u /* amdgfxregs.h:15091 */
+#define NVMTL_R_028BD8_PA_SC_CENTROID_PRIORITY_1  0x00028BD8u /* amdgfxregs.h:15116 */
 #define NVMTL_R_028BDC_PA_SC_LINE_CNTL            0x00028BDCu /* amdgfxregs.h:15141 */
 #define NVMTL_R_028BE0_PA_SC_AA_CONFIG            0x00028BE0u /* amdgfxregs.h:15157 */
 #define NVMTL_R_028BE4_PA_SU_VTX_CNTL             0x00028BE4u /* amdgfxregs.h:15189 */
@@ -247,6 +251,10 @@ extern "C" {
 #define NVMTL_R_028BEC_PA_CL_GB_VERT_DISC_ADJ     0x00028BECu /* amdgfxregs.h:15212 */
 #define NVMTL_R_028BF0_PA_CL_GB_HORZ_CLIP_ADJ     0x00028BF0u /* amdgfxregs.h:15213 */
 #define NVMTL_R_028BF4_PA_CL_GB_HORZ_DISC_ADJ     0x00028BF4u /* amdgfxregs.h:15239 */
+#define NVMTL_R_028BF8_PA_SC_AA_SAMPLE_LOCS_PIXEL_X0Y0_0 0x00028BF8u /* amdgfxregs.h:15265 */
+#define NVMTL_R_028C08_PA_SC_AA_SAMPLE_LOCS_PIXEL_X1Y0_0 0x00028C08u /* amdgfxregs.h:15365 */
+#define NVMTL_R_028C18_PA_SC_AA_SAMPLE_LOCS_PIXEL_X0Y1_0 0x00028C18u /* amdgfxregs.h:15369 */
+#define NVMTL_R_028C28_PA_SC_AA_SAMPLE_LOCS_PIXEL_X1Y1_0 0x00028C28u /* amdgfxregs.h:15373 */
 #define NVMTL_R_028C38_PA_SC_AA_MASK_X0Y0_X1Y0    0x00028C38u /* amdgfxregs.h:15377 */
 #define NVMTL_R_028C3C_PA_SC_AA_MASK_X0Y1_X1Y1    0x00028C3Cu /* amdgfxregs.h:15384 */
 #define NVMTL_R_028C40_PA_SC_SHADER_CONTROL       0x00028C40u /* amdgfxregs.h:15392 */
@@ -321,6 +329,7 @@ extern "C" {
 #define NVMTL_R_03097C_GE_STEREO_CNTL             0x0003097Cu /* amdgfxregs.h:17855 */
 #define NVMTL_R_030980_GE_PC_ALLOC                0x00030980u /* amdgfxregs.h:17868 */
 #define NVMTL_R_030988_GE_USER_VGPR_EN            0x00030988u /* amdgfxregs.h:17889 */
+#define NVMTL_R_03098C_GE_VRS_RATE                0x0003098Cu /* amdgfxregs.h:17903 (>= gfx103) */
 #define NVMTL_R_030998_VGT_GS_OUT_PRIM_TYPE       0x00030998u /* amdgfxregs.h:17921 (>= gfx11 uconfig!) */
 #define NVMTL_R_030A00_PA_SU_LINE_STIPPLE_VALUE   0x00030A00u /* ac_cmdbuf.c:613 */
 #define NVMTL_R_030A04_PA_SC_LINE_STIPPLE_STATE   0x00030A04u /* ac_cmdbuf.c:614 */
@@ -337,6 +346,19 @@ extern "C" {
 
 /* GE_MULTI_PRIM_IB_RESET_EN (R_03092C) */
 #define NVMTL_S_03092C_DISABLE_FOR_AUTO_INDEX(x)  (((uint32_t)(x) & 0x1u) << 2) /* amdgfxregs.h:17713 */
+
+/* PA_SC_VRS_OVERRIDE_CNTL (R_0283D0, >= GFX11, amdgfxregs.h:11265-11295) & GE_VRS_RATE (R_03098C) */
+#define NVMTL_S_0283D0_VRS_OVERRIDE_RATE_COMBINER_MODE(x) (((uint32_t)(x) & 0x7u) << 0)
+#define NVMTL_V_0283D0_SC_VRS_COMB_MODE_PASSTHRU          0u
+#define NVMTL_V_0283D0_SC_VRS_COMB_MODE_OVERRIDE          1u
+#define NVMTL_V_0283D0_SC_VRS_COMB_MODE_MIN               2u
+#define NVMTL_S_0283D0_VRS_RATE(x)                        (((uint32_t)(x) & 0xFu) << 4)
+#define NVMTL_V_0283D0_VRS_SHADING_RATE_1X1               0u
+#define NVMTL_S_0283D0_VRS_SURFACE_ENABLE(x)              (((uint32_t)(x) & 0x1u) << 12)
+#define NVMTL_S_02882C_XMAX_RIGHT_EXCLUSION(x)            (((uint32_t)(x) & 0x1u) << 30)
+#define NVMTL_S_02882C_YMAX_BOTTOM_EXCLUSION(x)           (((uint32_t)(x) & 0x1u) << 31)
+#define NVMTL_S_03098C_RATE_X(x)                          (((uint32_t)(x) & 0x3u) << 0)
+#define NVMTL_S_03098C_RATE_Y(x)                          (((uint32_t)(x) & 0x3u) << 4)
 
 /* VGT_SHADER_STAGES_EN (R_028B54, amdgfxregs.h:14665) */
 #define NVMTL_S_028B54_ES_EN(x)                   (((uint32_t)(x) & 0x3u) << 3)
