@@ -1,0 +1,808 @@
+/*
+ * NullMoth NVIDIA driver for macOS
+ * Copyright (c) 2026 NullMoth Systems.
+ * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+ *
+ * tests/test_native_render_g2.c - Comprehensive Offline ASan+UBSan Unit Test Suite
+ * for Native Render G2: 3D Graphics Pipeline Prototype (GFX11 Depth/Stencil +
+ * VBO/IBO + MRT CB_COLOR0..3 + Cold-State VRS/Attr-Ring/Scratch + Software 3D Z-Buffer
+ * Golden Reference) (Item 159).
+ *
+ * Strictly 100% offline: ZERO IOKit calls, ZERO GPU submissions, ZERO live mutations.
+ */
+#include "nvmtl_native_render_g2.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int g_pass = 0;
+static int g_fail = 0;
+
+#define CHECK(cond, msg) do {                                                        \
+    if (cond) {                                                                      \
+        g_pass++;                                                                    \
+    } else {                                                                         \
+        g_fail++;                                                                    \
+        fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__, (msg));            \
+    }                                                                                \
+} while (0)
+
+/* ---- Test Fixture Constants -------------------------------------------------------------------------------------- */
+
+#define G2_TEST_ATTR_RING_HI_FIRST  0xFFFF800000000000ull /* PhxBringup va_high_first -> BASE 0x80000000 */
+#define G2_TEST_ATTR_RING_VA        0xFFFF800000200000ull
+#define G2_TEST_ATTR_RING_BYTES     NVMTL_G2_ATTR_RING_DEFAULT_BYTES /* 768 KiB */
+#define G2_TEST_VS_ISA_VA           0x000100010000ull
+#define G2_TEST_PS_ISA_VA           0x000100020000ull
+#define G2_TEST_VS_UBO_VA           0x000100030000ull
+#define G2_TEST_PS_UBO_VA           0x000100031000ull
+#define G2_TEST_VBO0_VA             0x000100040000ull
+#define G2_TEST_VBO1_VA             0x000100042000ull
+#define G2_TEST_VBO_TABLE_VA        0x000100048000ull
+#define G2_TEST_IBO_VA              0x000100050000ull
+#define G2_TEST_RT0_VA              0x000100100000ull
+#define G2_TEST_RT1_VA              0x000100200000ull
+#define G2_TEST_RT2_VA              0x000100300000ull
+#define G2_TEST_RT3_VA              0x000100400000ull
+#define G2_TEST_DEPTH_VA            0x000100500000ull
+#define G2_TEST_STENCIL_VA          0x000100600000ull
+#define G2_TEST_SCRATCH_VA          0x000100700000ull
+#define G2_TEST_FENCE_VA            0x000100800000ull
+
+/* ---- Fixture Helpers --------------------------------------------------------------------------------------------- */
+
+static nvmtl_g2_color_target_t make_rt(uint64_t va, uint32_t w, uint32_t h,
+                                       nvmtl_g2_color_format_t fmt, nvmtl_g2_blend_mode_t blend)
+{
+    nvmtl_g2_color_target_t rt;
+    memset(&rt, 0, sizeof rt);
+    const uint32_t bpp = nvmtl_g2_color_format_bpp(fmt);
+    rt.gpu_va = va;
+    rt.width = w;
+    rt.height = h;
+    rt.pitch_bytes = ((w * (bpp ? bpp : 4u)) + 255u) & ~255u;
+    rt.format = fmt;
+    rt.blend = blend;
+    rt.write_mask = 0xFu;
+    return rt;
+}
+
+static nvmtl_g2_draw_t make_base_3d_draw(uint32_t mrt_count, int indexed, nvmtl_g2_index_type_t idx_type)
+{
+    nvmtl_g2_draw_t d;
+    memset(&d, 0, sizeof d);
+
+    d.vs.isa_va = G2_TEST_VS_ISA_VA;
+    d.vs.wave_size = 32u;
+    d.vs.rsrc1 = 0x082C0003u;
+    d.vs.rsrc2 = 0x00000014u; /* USER_SGPR=10, SCRATCH_EN=0 */
+    d.vs.rsrc3 = 0x003FFFFDu;
+    d.vs.rsrc4 = 0x01BF0001u;
+    d.vs.vs_param_exports = 2u; /* color + normal/UV */
+    d.vs.ubo_va = G2_TEST_VS_UBO_VA;
+    d.vs.user_sgpr_count = 12u;
+
+    d.ps.isa_va = G2_TEST_PS_ISA_VA;
+    d.ps.wave_size = 32u;
+    d.ps.rsrc1 = 0x002C0001u;
+    d.ps.rsrc2 = 0x00000004u;
+    d.ps.rsrc3 = 0x007F003Fu;
+    d.ps.rsrc4 = 0x00020000u;
+    d.ps.spi_ps_input_ena = NVMTL_S_0286CC_PERSP_CENTER_ENA(1u);
+    d.ps.spi_ps_input_addr = NVMTL_S_0286CC_PERSP_CENTER_ENA(1u);
+    d.ps.num_interp = 2u;
+    d.ps.n_ps_input_cntl = 2u;
+    d.ps.ps_input_cntl[0] = 0u;
+    d.ps.ps_input_cntl[1] = 1u;
+    d.ps.ubo_va = G2_TEST_PS_UBO_VA;
+    d.ps.user_sgpr_count = 2u;
+
+    uint32_t col_fmt = 0u;
+    uint32_t sh_mask = 0u;
+    for (uint32_t i = 0u; i < mrt_count; i++) {
+        col_fmt |= (NVMTL_V_028714_SPI_SHADER_FP16_ABGR << (i * 4u));
+        sh_mask |= (0xFu << (i * 4u));
+    }
+    d.ps.spi_shader_col_format = col_fmt;
+    d.ps.cb_shader_mask = sh_mask;
+
+    d.prim_type = NVMTL_G2_PRIM_TRILIST;
+    d.vbo_count = 1u;
+    d.vbos[0].gpu_va = G2_TEST_VBO0_VA;
+    d.vbos[0].size_bytes = 4096u;
+    d.vbos[0].stride_bytes = 32u;
+    d.vbos[0].format = NVMTL_G2_VBO_FMT_R32G32B32A32_FLOAT;
+
+    if (indexed) {
+        d.index_type = idx_type;
+        d.ibo_va = G2_TEST_IBO_VA;
+        d.ibo_max_indices = 36u;
+        d.vertex_or_index_count = 36u;
+        d.base_vertex = 4;
+    } else {
+        d.index_type = NVMTL_G2_INDEX_NONE;
+        d.vertex_or_index_count = 3u;
+    }
+    d.instance_count = 1u;
+    d.first_instance = 0u;
+    return d;
+}
+
+static nvmtl_g2_pass_desc_t make_base_3d_pass(const nvmtl_g2_draw_t *draw, uint32_t mrt_count,
+                                              nvmtl_g2_depth_format_t dfmt)
+{
+    nvmtl_g2_pass_desc_t p;
+    memset(&p, 0, sizeof p);
+    p.color_target_count = mrt_count;
+    const uint64_t rt_vas[4] = { G2_TEST_RT0_VA, G2_TEST_RT1_VA, G2_TEST_RT2_VA, G2_TEST_RT3_VA };
+    for (uint32_t i = 0u; i < mrt_count && i < 4u; i++) {
+        p.color_targets[i] = make_rt(rt_vas[i], 64u, 64u,
+                                     (i == 1u) ? NVMTL_G2_COLOR_FMT_RGBA16_FLOAT : NVMTL_G2_COLOR_FMT_RGBA8_UNORM,
+                                     (i == 0u) ? NVMTL_G2_BLEND_OPAQUE : NVMTL_G2_BLEND_PREMUL_SRCOVER);
+    }
+
+    p.depth_target.format = dfmt;
+    if (dfmt != NVMTL_G2_DEPTH_FMT_NONE) {
+        p.depth_target.z_gpu_va = G2_TEST_DEPTH_VA;
+        p.depth_target.stencil_gpu_va = (dfmt == NVMTL_G2_DEPTH_FMT_D24S8 || dfmt == NVMTL_G2_DEPTH_FMT_D32F_S8)
+                                            ? G2_TEST_STENCIL_VA : 0ull;
+        p.depth_target.width = 64u;
+        p.depth_target.height = 64u;
+        p.depth_target.z_sw_mode = NVMTL_G2_ADDR_SW_64KB_Z_X;
+        p.depth_target.s_sw_mode = NVMTL_G2_ADDR_SW_64KB_Z_X;
+        p.depth_target.clear_depth = 1.0f;
+        p.depth_target.clear_stencil = 0u;
+    }
+
+    p.sample_count = 1u;
+    p.viewport.x = 0.0f;
+    p.viewport.y = 0.0f;
+    p.viewport.width = 64.0f;
+    p.viewport.height = 64.0f;
+    p.viewport.min_depth = 0.0f;
+    p.viewport.max_depth = 1.0f;
+
+    p.raster.cull_mode = NVMTL_G2_CULL_BACK;
+    p.raster.front_face = NVMTL_G2_FRONT_FACE_CCW;
+
+    p.depth_stencil.depth_test_enable = (dfmt != NVMTL_G2_DEPTH_FMT_NONE) ? 1 : 0;
+    p.depth_stencil.depth_write_enable = (dfmt != NVMTL_G2_DEPTH_FMT_NONE) ? 1 : 0;
+    p.depth_stencil.depth_compare_op = NVMTL_G2_CMP_LESS;
+
+    p.attr_ring_va = G2_TEST_ATTR_RING_VA;
+    p.attr_ring_bytes = G2_TEST_ATTR_RING_BYTES;
+    p.fence_va = G2_TEST_FENCE_VA;
+    p.fence_seq = 0x1122334455667788ull;
+
+    p.draw_count = 1u;
+    p.draws = draw;
+    return p;
+}
+
+/* Helper: search an IB for a specific SET_CONTEXT_REG / SET_UCONFIG_REG / SET_SH_REG write. */
+static int find_reg_write(const uint32_t *ib, size_t ndw, uint32_t target_reg, uint32_t *val_out)
+{
+    size_t pos = 0u;
+    int found = 0;
+    while (pos < ndw) {
+        const uint32_t hdr = ib[pos];
+        const uint32_t op = (hdr >> 8) & 0xFFu;
+        const uint32_t cnt = (hdr >> 16) & 0x3FFFu;
+        const uint32_t payload = (op == NVMTL_GFX11_PKT3_NOP && cnt == 0x3FFFu) ? 0u : (cnt + 1u);
+        if (pos + 1u + payload > ndw) break;
+
+        uint32_t space_base = 0u;
+        if (op == NVMTL_GFX11_PKT3_SET_CONTEXT_REG) space_base = NVMTL_GFX11_CONTEXT_REG_BASE;
+        else if (op == NVMTL_GFX11_PKT3_SET_SH_REG) space_base = NVMTL_GFX11_SH_REG_BASE;
+        else if (op == NVMTL_GFX11_PKT3_SET_UCONFIG_REG || op == NVMTL_GFX11_PKT3_SET_UCONFIG_REG_INDEX)
+            space_base = NVMTL_GFX11_UCONFIG_REG_BASE;
+
+        if (space_base != 0u && payload >= 2u) {
+            const uint32_t base_reg = space_base + ((ib[pos + 1u] & 0xFFFFu) << 2);
+            const uint32_t nvals = payload - 1u;
+            for (uint32_t i = 0u; i < nvals; i++) {
+                if (base_reg + i * 4u == target_reg) {
+                    if (val_out) *val_out = ib[pos + 2u + i];
+                    found = 1;
+                }
+            }
+        }
+        pos += 1u + payload;
+    }
+    return found;
+}
+
+/* ---- Test 1: Software 3D Depth-Test Occlusion (LESS / GREATER / depth-write OFF) --------------------------------- */
+
+static void test_sw_depth_occlusion(void)
+{
+    const uint32_t W = 32u, H = 32u;
+    uint8_t rt0[32u * 32u * 4u];
+    float depth[32u * 32u];
+
+    /* Two overlapping fullscreen-ish CW triangles covering the center (16, 16):
+     *   - Near triangle (red, z = 0.25)
+     *   - Far triangle  (blue, z = 0.75) */
+    const nvmtl_g2_sw_vertex_t tri_near[3] = {
+        { { -0.8f, -0.8f, 0.25f, 1.0f }, { 1.0f, 0.0f, 0.0f, 1.0f }, { 0.0f, 1.0f, 0.0f, 1.0f } },
+        { {  0.8f, -0.8f, 0.25f, 1.0f }, { 1.0f, 0.0f, 0.0f, 1.0f }, { 0.0f, 1.0f, 0.0f, 1.0f } },
+        { {  0.0f,  0.8f, 0.25f, 1.0f }, { 1.0f, 0.0f, 0.0f, 1.0f }, { 0.0f, 1.0f, 0.0f, 1.0f } },
+    };
+    const nvmtl_g2_sw_vertex_t tri_far[3] = {
+        { { -0.8f, -0.8f, 0.75f, 1.0f }, { 0.0f, 0.0f, 1.0f, 1.0f }, { 1.0f, 1.0f, 0.0f, 1.0f } },
+        { {  0.8f, -0.8f, 0.75f, 1.0f }, { 0.0f, 0.0f, 1.0f, 1.0f }, { 1.0f, 1.0f, 0.0f, 1.0f } },
+        { {  0.0f,  0.8f, 0.75f, 1.0f }, { 0.0f, 0.0f, 1.0f, 1.0f }, { 1.0f, 1.0f, 0.0f, 1.0f } },
+    };
+
+    /* 1a. Draw NEAR first then FAR with CMP_LESS + depth_write ON -> NEAR (red) wins, Z=0.25 */
+    memset(rt0, 0, sizeof rt0);
+    for (uint32_t i = 0u; i < W * H; i++) depth[i] = 1.0f;
+
+    nvmtl_g2_sw_mesh_t meshes_near_then_far[2] = {
+        { tri_near, 3u, NULL, NULL, 0u, 0 },
+        { tri_far,  3u, NULL, NULL, 0u, 0 },
+    };
+    nvmtl_g2_sw_scene_t scene;
+    memset(&scene, 0, sizeof scene);
+    scene.width = W;
+    scene.height = H;
+    scene.raster.cull_mode = NVMTL_G2_CULL_NONE;
+    scene.depth_stencil.depth_test_enable = 1;
+    scene.depth_stencil.depth_write_enable = 1;
+    scene.depth_stencil.depth_compare_op = NVMTL_G2_CMP_LESS;
+    scene.blend_rt0 = NVMTL_G2_BLEND_OPAQUE;
+    scene.mesh_count = 2u;
+    scene.meshes = meshes_near_then_far;
+
+    CHECK(nvmtl_g2_sw_render_scene(&scene, rt0, NULL, depth, NULL) == NVMTL_G2_OK,
+          "SW depth LESS near-then-far renders OK");
+    const size_t cidx = 16u * W + 16u;
+    CHECK(rt0[cidx * 4u + 0u] == 255u && rt0[cidx * 4u + 2u] == 0u,
+          "SW depth LESS: near red triangle occludes later far blue triangle");
+    CHECK(fabsf(depth[cidx] - 0.25f) < 1e-4f, "SW depth LESS: Z-buffer holds exact near Z=0.25");
+
+    /* 1b. Draw FAR first then NEAR with CMP_GREATER (reverse-Z) -> FAR (z=0.75 > 0.25) wins */
+    memset(rt0, 0, sizeof rt0);
+    for (uint32_t i = 0u; i < W * H; i++) depth[i] = 0.0f;
+    nvmtl_g2_sw_mesh_t meshes_far_then_near[2] = {
+        { tri_far,  3u, NULL, NULL, 0u, 0 },
+        { tri_near, 3u, NULL, NULL, 0u, 0 },
+    };
+    scene.depth_stencil.depth_compare_op = NVMTL_G2_CMP_GREATER;
+    scene.meshes = meshes_far_then_near;
+    CHECK(nvmtl_g2_sw_render_scene(&scene, rt0, NULL, depth, NULL) == NVMTL_G2_OK,
+          "SW depth GREATER renders OK");
+    CHECK(rt0[cidx * 4u + 0u] == 0u && rt0[cidx * 4u + 2u] == 255u,
+          "SW depth GREATER: z=0.75 blue occludes z=0.25 red");
+    CHECK(fabsf(depth[cidx] - 0.75f) < 1e-4f, "SW depth GREATER: Z-buffer holds exact Z=0.75");
+
+    /* 1c. Depth-write OFF: draw NEAR first (z=0.25 < 1.0 passes, but Z stays 1.0),
+     * then FAR (z=0.75 < 1.0 ALSO passes!) -> FAR overwrites color and Z remains 1.0 */
+    memset(rt0, 0, sizeof rt0);
+    for (uint32_t i = 0u; i < W * H; i++) depth[i] = 1.0f;
+    scene.depth_stencil.depth_compare_op = NVMTL_G2_CMP_LESS;
+    scene.depth_stencil.depth_write_enable = 0;
+    scene.meshes = meshes_near_then_far;
+    CHECK(nvmtl_g2_sw_render_scene(&scene, rt0, NULL, depth, NULL) == NVMTL_G2_OK,
+          "SW depth write-OFF renders OK");
+    CHECK(rt0[cidx * 4u + 0u] == 0u && rt0[cidx * 4u + 2u] == 255u,
+          "SW depth write-OFF: far triangle overwrites near triangle because Z was not written");
+    CHECK(fabsf(depth[cidx] - 1.0f) < 1e-6f, "SW depth write-OFF: Z-buffer unchanged at 1.0");
+}
+
+/* ---- Test 2: Indexed 3D Mesh (UINT16 & UINT32 PKT3_DRAW_INDEX_2 + base_vertex) ----------------------------------- */
+
+static void test_indexed_3d_mesh_pm4_and_sw(void)
+{
+    uint32_t storage[1024];
+    nvmtl_gfx11_ib ib;
+    nvmtl_g2_eligibility_t elig;
+    nvmtl_g2_validate_info_t vinfo;
+
+    /* 2a. UINT16 indexed draw with base_vertex = 4 */
+    nvmtl_g2_draw_t d16 = make_base_3d_draw(1u, 1, NVMTL_G2_INDEX_UINT16);
+    nvmtl_g2_pass_desc_t p16 = make_base_3d_pass(&d16, 1u, NVMTL_G2_DEPTH_FMT_D32F);
+    nvmtl_gfx11_ib_init(&ib, storage, sizeof(storage) / sizeof(storage[0]));
+
+    CHECK(nvmtl_g2_emit_pass(&ib, &p16, &elig) == NVMTL_G2_OK, "UINT16 indexed 3D pass emits OK");
+    CHECK(elig.eligible == 1 && elig.needs_depth == 1 && elig.needs_attr_ring == 1,
+          "UINT16 eligibility flags match");
+    CHECK(nvmtl_g2_validate_ib(ib.buf, ib.ndw, 1, &vinfo) == NVMTL_G2_OK,
+          "UINT16 indexed IB validates OK");
+    CHECK(vinfo.draw_indexed_count == 1u && vinfo.draw_auto_count == 0u,
+          "UINT16 IB emitted exactly 1 PKT3_DRAW_INDEX_2");
+    CHECK(vinfo.saw_vgt_index_type && vinfo.last_vgt_index_type == NVMTL_G2_V_03090C_VGT_INDEX_16,
+          "UINT16 VGT_INDEX_TYPE = VGT_INDEX_16 (0)");
+
+    uint32_t indx_off = 0u;
+    CHECK(find_reg_write(ib.buf, ib.ndw, NVMTL_R_030928_GE_INDX_OFFSET, &indx_off) && indx_off == 4u,
+          "base_vertex=4 encoded in GE_INDX_OFFSET (R_030928)");
+
+    /* 2b. UINT32 indexed draw with base_vertex = 12 */
+    nvmtl_g2_draw_t d32 = make_base_3d_draw(1u, 1, NVMTL_G2_INDEX_UINT32);
+    d32.base_vertex = 12;
+    nvmtl_g2_pass_desc_t p32 = make_base_3d_pass(&d32, 1u, NVMTL_G2_DEPTH_FMT_D24S8);
+    nvmtl_gfx11_ib_init(&ib, storage, sizeof(storage) / sizeof(storage[0]));
+
+    CHECK(nvmtl_g2_emit_pass(&ib, &p32, &elig) == NVMTL_G2_OK, "UINT32 + D24S8 indexed 3D pass emits OK");
+    CHECK(nvmtl_g2_validate_ib(ib.buf, ib.ndw, 1, &vinfo) == NVMTL_G2_OK,
+          "UINT32 + D24S8 indexed IB validates OK");
+    CHECK(vinfo.last_vgt_index_type == NVMTL_G2_V_03090C_VGT_INDEX_32,
+          "UINT32 VGT_INDEX_TYPE = VGT_INDEX_32 (1)");
+    CHECK((vinfo.db_z_info_val & 0x3u) == NVMTL_G2_V_028040_Z_24 &&
+          (vinfo.db_stencil_info_val & 0x1u) == NVMTL_G2_V_028044_STENCIL_8,
+          "D24S8 DB_Z_INFO=Z_24 and DB_STENCIL_INFO=STENCIL_8");
+    CHECK(vinfo.saw_db_flush_ts == 1, "DB-active pass emits GFX11 CACHE_FLUSH_AND_INV_TS");
+
+    /* 2c. Software indexed mesh with base_vertex = 2 (UINT16 and UINT32) */
+    const nvmtl_g2_sw_vertex_t verts[5] = {
+        { { 0.0f, 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 0.0f, 1.0f }, { 0, 0, 0, 1 } }, /* padding 0 */
+        { { 0.0f, 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 0.0f, 1.0f }, { 0, 0, 0, 1 } }, /* padding 1 */
+        { { -0.9f, -0.9f, 0.5f, 1.0f }, { 0.0f, 1.0f, 0.0f, 1.0f }, { 1, 0, 1, 1 } },
+        { {  0.9f, -0.9f, 0.5f, 1.0f }, { 0.0f, 1.0f, 0.0f, 1.0f }, { 1, 0, 1, 1 } },
+        { {  0.0f,  0.9f, 0.5f, 1.0f }, { 0.0f, 1.0f, 0.0f, 1.0f }, { 1, 0, 1, 1 } },
+    };
+    const uint16_t idx16[3] = { 0u, 1u, 2u };
+    const uint32_t idx32[3] = { 0u, 1u, 2u };
+    uint8_t rt16[16u * 16u * 4u], rt32[16u * 16u * 4u];
+    memset(rt16, 0, sizeof rt16);
+    memset(rt32, 0, sizeof rt32);
+
+    nvmtl_g2_sw_mesh_t m16 = { verts, 5u, idx16, NULL, 3u, 2 };
+    nvmtl_g2_sw_mesh_t m32 = { verts, 5u, NULL, idx32, 3u, 2 };
+    nvmtl_g2_sw_scene_t sc;
+    memset(&sc, 0, sizeof sc);
+    sc.width = 16u;
+    sc.height = 16u;
+    sc.mesh_count = 1u;
+    sc.meshes = &m16;
+    CHECK(nvmtl_g2_sw_render_scene(&sc, rt16, NULL, NULL, NULL) == NVMTL_G2_OK, "SW UINT16 base_vertex=2 OK");
+    sc.meshes = &m32;
+    CHECK(nvmtl_g2_sw_render_scene(&sc, rt32, NULL, NULL, NULL) == NVMTL_G2_OK, "SW UINT32 base_vertex=2 OK");
+    CHECK(memcmp(rt16, rt32, sizeof rt16) == 0, "SW UINT16 and UINT32 indexed renders match bit-for-bit");
+    CHECK(rt16[(8u * 16u + 8u) * 4u + 1u] == 255u, "SW indexed base_vertex=2 drew green triangle at center");
+}
+
+/* ---- Test 3: Backface Culling (CW / CCW / FRONT / BACK) in PM4 & Software Rasterizer ----------------------------- */
+
+static void test_backface_culling(void)
+{
+    uint32_t storage[1024];
+    nvmtl_gfx11_ib ib;
+    nvmtl_g2_validate_info_t vinfo;
+
+    /* PM4 PA_SU_SC_MODE_CNTL encoding check for CULL_BACK + CW */
+    nvmtl_g2_draw_t d = make_base_3d_draw(1u, 0, NVMTL_G2_INDEX_NONE);
+    nvmtl_g2_pass_desc_t p = make_base_3d_pass(&d, 1u, NVMTL_G2_DEPTH_FMT_NONE);
+    p.raster.cull_mode = NVMTL_G2_CULL_BACK;
+    p.raster.front_face = NVMTL_G2_FRONT_FACE_CW;
+    nvmtl_gfx11_ib_init(&ib, storage, sizeof(storage) / sizeof(storage[0]));
+
+    CHECK(nvmtl_g2_emit_pass(&ib, &p, NULL) == NVMTL_G2_OK, "Cull BACK + CW pass emits OK");
+    CHECK(nvmtl_g2_validate_ib(ib.buf, ib.ndw, 1, &vinfo) == NVMTL_G2_OK, "Cull BACK + CW IB validates OK");
+    CHECK((vinfo.pa_su_sc_mode_cntl_val & NVMTL_G2_S_028814_CULL_BACK(1u)) != 0u &&
+          (vinfo.pa_su_sc_mode_cntl_val & NVMTL_G2_S_028814_CULL_FRONT(1u)) == 0u &&
+          (vinfo.pa_su_sc_mode_cntl_val & NVMTL_G2_S_028814_FACE(1u)) != 0u,
+          "PA_SU_SC_MODE_CNTL encodes CULL_BACK=1, CULL_FRONT=0, FACE=1 (CW)");
+
+    /* PM4 CULL_FRONT + CCW */
+    p.raster.cull_mode = NVMTL_G2_CULL_FRONT;
+    p.raster.front_face = NVMTL_G2_FRONT_FACE_CCW;
+    nvmtl_gfx11_ib_init(&ib, storage, sizeof(storage) / sizeof(storage[0]));
+    CHECK(nvmtl_g2_emit_pass(&ib, &p, NULL) == NVMTL_G2_OK, "Cull FRONT + CCW pass emits OK");
+    CHECK(nvmtl_g2_validate_ib(ib.buf, ib.ndw, 1, &vinfo) == NVMTL_G2_OK, "Cull FRONT + CCW validates OK");
+    CHECK((vinfo.pa_su_sc_mode_cntl_val & NVMTL_G2_S_028814_CULL_FRONT(1u)) != 0u &&
+          (vinfo.pa_su_sc_mode_cntl_val & NVMTL_G2_S_028814_FACE(1u)) == 0u,
+          "PA_SU_SC_MODE_CNTL encodes CULL_FRONT=1, FACE=0 (CCW)");
+
+    /* Software culling: CW triangle in screen space (y-down): (-0.8,-0.8) -> (0.8,-0.8) -> (0,0.8) has area > 0 */
+    const nvmtl_g2_sw_vertex_t cw_tri[3] = {
+        { { -0.8f, -0.8f, 0.5f, 1.0f }, { 1.0f, 1.0f, 1.0f, 1.0f }, { 0, 0, 0, 1 } },
+        { {  0.8f, -0.8f, 0.5f, 1.0f }, { 1.0f, 1.0f, 1.0f, 1.0f }, { 0, 0, 0, 1 } },
+        { {  0.0f,  0.8f, 0.5f, 1.0f }, { 1.0f, 1.0f, 1.0f, 1.0f }, { 0, 0, 0, 1 } },
+    };
+    nvmtl_g2_sw_mesh_t m = { cw_tri, 3u, NULL, NULL, 0u, 0 };
+    uint8_t rt[16u * 16u * 4u];
+    const size_t c = (8u * 16u + 8u) * 4u;
+
+    nvmtl_g2_sw_scene_t sc;
+    memset(&sc, 0, sizeof sc);
+    sc.width = 16u;
+    sc.height = 16u;
+    sc.mesh_count = 1u;
+    sc.meshes = &m;
+
+    /* Front=CW, Cull=BACK -> CW is front -> visible */
+    memset(rt, 0, sizeof rt);
+    sc.raster.front_face = NVMTL_G2_FRONT_FACE_CW;
+    sc.raster.cull_mode = NVMTL_G2_CULL_BACK;
+    nvmtl_g2_sw_render_scene(&sc, rt, NULL, NULL, NULL);
+    CHECK(rt[c] == 255u, "SW cull BACK + front CW keeps CW triangle");
+
+    /* Front=CCW, Cull=BACK -> CW is back -> culled */
+    memset(rt, 0, sizeof rt);
+    sc.raster.front_face = NVMTL_G2_FRONT_FACE_CCW;
+    sc.raster.cull_mode = NVMTL_G2_CULL_BACK;
+    nvmtl_g2_sw_render_scene(&sc, rt, NULL, NULL, NULL);
+    CHECK(rt[c] == 0u, "SW cull BACK + front CCW culls CW triangle");
+
+    /* Front=CW, Cull=FRONT -> CW is front -> culled */
+    memset(rt, 0, sizeof rt);
+    sc.raster.front_face = NVMTL_G2_FRONT_FACE_CW;
+    sc.raster.cull_mode = NVMTL_G2_CULL_FRONT;
+    nvmtl_g2_sw_render_scene(&sc, rt, NULL, NULL, NULL);
+    CHECK(rt[c] == 0u, "SW cull FRONT + front CW culls CW triangle");
+
+    /* Front=CCW, Cull=FRONT -> CW is back -> visible */
+    memset(rt, 0, sizeof rt);
+    sc.raster.front_face = NVMTL_G2_FRONT_FACE_CCW;
+    sc.raster.cull_mode = NVMTL_G2_CULL_FRONT;
+    nvmtl_g2_sw_render_scene(&sc, rt, NULL, NULL, NULL);
+    CHECK(rt[c] == 255u, "SW cull FRONT + front CCW keeps CW triangle");
+}
+
+/* ---- Test 4: MRT 2-RT & 4-RT Simultaneous Color Targets (CB_COLOR0..3, Masks, Per-RT Blend) ---------------------- */
+
+static void test_mrt_2rt_and_4rt(void)
+{
+    uint32_t storage[1024];
+    nvmtl_gfx11_ib ib;
+    nvmtl_g2_validate_info_t vinfo;
+
+    /* 4a. 2-RT MRT PM4 */
+    nvmtl_g2_draw_t d2 = make_base_3d_draw(2u, 1, NVMTL_G2_INDEX_UINT16);
+    nvmtl_g2_pass_desc_t p2 = make_base_3d_pass(&d2, 2u, NVMTL_G2_DEPTH_FMT_D32F);
+    nvmtl_gfx11_ib_init(&ib, storage, sizeof(storage) / sizeof(storage[0]));
+    CHECK(nvmtl_g2_emit_pass(&ib, &p2, NULL) == NVMTL_G2_OK, "MRT 2-RT pass emits OK");
+    CHECK(nvmtl_g2_validate_ib(ib.buf, ib.ndw, 1, &vinfo) == NVMTL_G2_OK, "MRT 2-RT IB validates OK");
+    CHECK(vinfo.cb_target_mask_val == 0x000000FFu && vinfo.cb_shader_mask_val == 0x000000FFu,
+          "MRT 2-RT CB_TARGET_MASK == CB_SHADER_MASK == 0xFF");
+    CHECK(vinfo.cb_base_mask == 0x3u, "MRT 2-RT programmed CB_COLOR0_BASE and CB_COLOR1_BASE");
+
+    /* 4b. 4-RT MRT PM4 with distinct per-RT blend modes */
+    nvmtl_g2_draw_t d4 = make_base_3d_draw(4u, 1, NVMTL_G2_INDEX_UINT32);
+    nvmtl_g2_pass_desc_t p4 = make_base_3d_pass(&d4, 4u, NVMTL_G2_DEPTH_FMT_D32F_S8);
+    p4.color_targets[0].blend = NVMTL_G2_BLEND_OPAQUE;
+    p4.color_targets[1].blend = NVMTL_G2_BLEND_PREMUL_SRCOVER;
+    p4.color_targets[2].blend = NVMTL_G2_BLEND_SRC_ALPHA_OVER;
+    p4.color_targets[3].blend = NVMTL_G2_BLEND_ADDITIVE;
+    nvmtl_gfx11_ib_init(&ib, storage, sizeof(storage) / sizeof(storage[0]));
+
+    CHECK(nvmtl_g2_emit_pass(&ib, &p4, NULL) == NVMTL_G2_OK, "MRT 4-RT pass emits OK");
+    CHECK(nvmtl_g2_validate_ib(ib.buf, ib.ndw, 1, &vinfo) == NVMTL_G2_OK, "MRT 4-RT IB validates OK");
+    CHECK(vinfo.cb_target_mask_val == 0x0000FFFFu && vinfo.cb_shader_mask_val == 0x0000FFFFu,
+          "MRT 4-RT CB_TARGET_MASK == CB_SHADER_MASK == 0xFFFF");
+    CHECK(vinfo.cb_base_mask == 0xFu, "MRT 4-RT programmed all 4 CB_COLOR0..3_BASE registers");
+
+    uint32_t b0 = 0xFFFFFFFFu, b1 = 0u, b2 = 0u, b3 = 0u;
+    CHECK(find_reg_write(ib.buf, ib.ndw, NVMTL_G2_CB_BLEND_CONTROL(0u), &b0) && b0 == 0u,
+          "MRT0 CB_BLEND0_CONTROL = opaque (0)");
+    CHECK(find_reg_write(ib.buf, ib.ndw, NVMTL_G2_CB_BLEND_CONTROL(1u), &b1) &&
+          (b1 & NVMTL_S_028780_ENABLE(1u)) != 0u, "MRT1 CB_BLEND1_CONTROL enabled (premul)");
+    CHECK(find_reg_write(ib.buf, ib.ndw, NVMTL_G2_CB_BLEND_CONTROL(2u), &b2) &&
+          (b2 & NVMTL_S_028780_ENABLE(1u)) != 0u && b2 != b1,
+          "MRT2 CB_BLEND2_CONTROL distinct (src_alpha_over)");
+    CHECK(find_reg_write(ib.buf, ib.ndw, NVMTL_G2_CB_BLEND_CONTROL(3u), &b3) &&
+          (b3 & NVMTL_S_028780_ENABLE(1u)) != 0u && b3 != b1 && b3 != b2,
+          "MRT3 CB_BLEND3_CONTROL distinct (additive)");
+
+    /* 4c. Software 2-RT MRT simultaneous output with per-RT blend (RT0 opaque, RT1 additive) */
+    uint8_t rt0[16u * 16u * 4u], rt1[16u * 16u * 4u];
+    memset(rt0, 0, sizeof rt0);
+    memset(rt1, 40, sizeof rt1); /* Pre-seed RT1 with 40 to verify additive blend */
+    const nvmtl_g2_sw_vertex_t tri[3] = {
+        { { -0.8f, -0.8f, 0.5f, 1.0f }, { 0.5f, 0.0f, 1.0f, 1.0f }, { 0.2f, 0.4f, 0.0f, 1.0f } },
+        { {  0.8f, -0.8f, 0.5f, 1.0f }, { 0.5f, 0.0f, 1.0f, 1.0f }, { 0.2f, 0.4f, 0.0f, 1.0f } },
+        { {  0.0f,  0.8f, 0.5f, 1.0f }, { 0.5f, 0.0f, 1.0f, 1.0f }, { 0.2f, 0.4f, 0.0f, 1.0f } },
+    };
+    nvmtl_g2_sw_mesh_t m = { tri, 3u, NULL, NULL, 0u, 0 };
+    nvmtl_g2_sw_scene_t sc;
+    memset(&sc, 0, sizeof sc);
+    sc.width = 16u;
+    sc.height = 16u;
+    sc.blend_rt0 = NVMTL_G2_BLEND_OPAQUE;
+    sc.blend_rt1 = NVMTL_G2_BLEND_ADDITIVE;
+    sc.mesh_count = 1u;
+    sc.meshes = &m;
+
+    CHECK(nvmtl_g2_sw_render_scene(&sc, rt0, rt1, NULL, NULL) == NVMTL_G2_OK, "SW 2-RT MRT renders OK");
+    const size_t c = (8u * 16u + 8u) * 4u;
+    CHECK(rt0[c + 0u] == 128u && rt0[c + 2u] == 255u, "SW MRT0 opaque wrote expected purple (128,0,255)");
+    CHECK(rt1[c + 0u] == 91u && rt1[c + 1u] == 142u, "SW MRT1 additive accumulated 40 + (51, 102) = (91, 142)");
+}
+
+/* ---- Test 5: GFX11 Cold-State VRS Reset + 48-Bit High-VA SPI_ATTRIBUTE_RING_BASE (0x80000000) + Scratch ---------- */
+
+static void test_cold_state_vrs_high_va_attr_ring_and_scratch(void)
+{
+    uint32_t storage[1024];
+    nvmtl_gfx11_ib ib;
+    nvmtl_g2_validate_info_t vinfo;
+
+    nvmtl_g2_draw_t d = make_base_3d_draw(1u, 0, NVMTL_G2_INDEX_NONE);
+    d.vs.rsrc2 |= 1u; /* SCRATCH_EN = 1 */
+    nvmtl_g2_pass_desc_t p = make_base_3d_pass(&d, 1u, NVMTL_G2_DEPTH_FMT_D32F);
+    p.attr_ring_va = G2_TEST_ATTR_RING_HI_FIRST; /* 0xFFFF800000000000 -> BASE must be 0x80000000 (NOT 0!) */
+    p.scratch_va = G2_TEST_SCRATCH_VA;
+    p.scratch_waves = 32u;
+    p.scratch_bytes_per_wave = 2304u; /* 9 * 256B */
+
+    nvmtl_gfx11_ib_init(&ib, storage, sizeof(storage) / sizeof(storage[0]));
+    CHECK(nvmtl_g2_emit_pass(&ib, &p, NULL) == NVMTL_G2_OK,
+          "Cold-state VRS + high-VA 0xFFFF800000000000 attr ring + scratch emits OK");
+    CHECK(nvmtl_g2_validate_ib(ib.buf, ib.ndw, 1, &vinfo) == NVMTL_G2_OK,
+          "Cold-state VRS + high-VA attr ring + scratch validates OK");
+
+    CHECK(vinfo.saw_vrs_override_1x1 == 1 && vinfo.saw_ge_vrs_rate_1x1 == 1,
+          "PR #113 PA_SC_VRS_OVERRIDE_CNTL=0 and GE_VRS_RATE=0 emitted before draw");
+    CHECK(vinfo.saw_sample_locs_reset == 1,
+          "PR #113 1x MSAA sample locations reset before draw");
+    CHECK(vinfo.saw_attr_ring_base == 1 && vinfo.attr_ring_base_val == 0x80000000u,
+          "SPI_ATTRIBUTE_RING_BASE encodes 0xFFFF800000000000 as VA[47:16] == 0x80000000");
+    CHECK(vinfo.saw_spi_tmpring_size == 1 &&
+          vinfo.spi_tmpring_size_val == (NVMTL_G2_S_0286E8_WAVES(32u) | NVMTL_G2_S_0286E8_WAVESIZE(9u)),
+          "SPI_TMPRING_SIZE encodes waves=32 and wavesize=9 (2304B/256B)");
+
+    uint32_t s_lo = 0u, s_hi = 0u;
+    CHECK(find_reg_write(ib.buf, ib.ndw, NVMTL_G2_R_0286EC_SPI_GFX_SCRATCH_BASE_LO, &s_lo) &&
+          s_lo == (uint32_t)(G2_TEST_SCRATCH_VA >> 8),
+          "SPI_GFX_SCRATCH_BASE_LO matches scratch_va >> 8");
+    CHECK(find_reg_write(ib.buf, ib.ndw, NVMTL_G2_R_0286F0_SPI_GFX_SCRATCH_BASE_HI, &s_hi) &&
+          s_hi == (uint32_t)(G2_TEST_SCRATCH_VA >> 40),
+          "SPI_GFX_SCRATCH_BASE_HI matches scratch_va >> 40");
+
+    /* V# descriptor builder spot check */
+    uint32_t vdesc[4] = { 0 };
+    CHECK(nvmtl_g2_build_vbo_vdesc(&d.vbos[0], vdesc) == NVMTL_G2_OK, "VBO V# builds OK");
+    CHECK(vdesc[0] == (uint32_t)(G2_TEST_VBO0_VA & 0xFFFFFFFFull) &&
+          ((vdesc[1] >> 16) & 0x3FFFu) == 32u &&
+          vdesc[2] == 4096u &&
+          ((vdesc[3] >> 12) & 0x7Fu) == NVMTL_G2_V_008F0C_FMT_32_32_32_32_FLOAT,
+          "VBO SQ_BUF_RSRC_WORD0..3 matches GFX11 spec");
+}
+
+/* ---- Test 6: Fail-Closed Rejection (MSAA, MRT=5, Bad Depth, Null VA, Tess/GS/Mesh, Corrupted IB) ----------------- */
+
+static void test_fail_closed_rejections_and_validator(void)
+{
+    uint32_t storage[1024];
+    nvmtl_gfx11_ib ib;
+    nvmtl_g2_eligibility_t elig;
+    nvmtl_g2_validate_info_t vinfo;
+
+    nvmtl_g2_draw_t d = make_base_3d_draw(1u, 1, NVMTL_G2_INDEX_UINT16);
+    nvmtl_g2_pass_desc_t p = make_base_3d_pass(&d, 1u, NVMTL_G2_DEPTH_FMT_D32F);
+
+    /* 6a. MSAA = 4 rejected fail-closed with zero IB dwords written */
+    nvmtl_g2_pass_desc_t p_msaa = p;
+    p_msaa.sample_count = 4u;
+    nvmtl_gfx11_ib_init(&ib, storage, sizeof(storage) / sizeof(storage[0]));
+    CHECK(nvmtl_g2_emit_pass(&ib, &p_msaa, &elig) == NVMTL_G2_ERR_INELIGIBLE &&
+          (elig.reject_mask & NVMTL_G2_REJECT_MSAA_UNSUPPORTED) != 0u && ib.ndw == 0u,
+          "MSAA=4 rejected fail-closed with 0 dwords written");
+
+    /* 6b. MRT = 5 rejected */
+    nvmtl_g2_pass_desc_t p_mrt5 = p;
+    p_mrt5.color_target_count = 5u;
+    elig = nvmtl_g2_classify_pass(&p_mrt5);
+    CHECK(!elig.eligible && (elig.reject_mask & NVMTL_G2_REJECT_MRT_COUNT) != 0u,
+          "MRT=5 rejected with REJECT_MRT_COUNT");
+
+    /* 6c. Unsupported depth format rejected */
+    nvmtl_g2_pass_desc_t p_badz = p;
+    p_badz.depth_target.format = (nvmtl_g2_depth_format_t)99;
+    elig = nvmtl_g2_classify_pass(&p_badz);
+    CHECK(!elig.eligible && (elig.reject_mask & NVMTL_G2_REJECT_DEPTH_FORMAT) != 0u,
+          "Unsupported depth format rejected with REJECT_DEPTH_FORMAT");
+
+    /* 6d. Null RT VA & null VS ISA VA rejected */
+    nvmtl_g2_pass_desc_t p_nullva = p;
+    p_nullva.color_targets[0].gpu_va = 0ull;
+    nvmtl_g2_draw_t d_nullisa = d;
+    d_nullisa.vs.isa_va = 0ull;
+    p_nullva.draws = &d_nullisa;
+    elig = nvmtl_g2_classify_pass(&p_nullva);
+    CHECK(!elig.eligible &&
+          (elig.reject_mask & NVMTL_G2_REJECT_COLOR_GEOMETRY) != 0u &&
+          (elig.reject_mask & NVMTL_G2_REJECT_SHADER_META) != 0u,
+          "Null RT VA and null VS ISA VA rejected");
+
+    /* 6e. Tessellation / geometry / mesh stages rejected */
+    nvmtl_g2_pass_desc_t p_mesh = p;
+    p_mesh.has_mesh_shader = 1;
+    elig = nvmtl_g2_classify_pass(&p_mesh);
+    CHECK(!elig.eligible && (elig.reject_mask & NVMTL_G2_REJECT_UNSUPPORTED_STAGE) != 0u,
+          "Mesh shader rejected with REJECT_UNSUPPORTED_STAGE");
+
+    /* 6f. Corrupted IBs caught by nvmtl_g2_validate_ib() */
+    nvmtl_gfx11_ib_init(&ib, storage, sizeof(storage) / sizeof(storage[0]));
+    CHECK(nvmtl_g2_emit_pass(&ib, &p, NULL) == NVMTL_G2_OK, "Baseline IB emits for corruption tests");
+
+    /* Mutate PA_SC_VRS_OVERRIDE_CNTL to non-zero (2x2 coarse override) -> validator MUST reject */
+    uint32_t bad_vrs[1024];
+    memcpy(bad_vrs, ib.buf, ib.ndw * sizeof(uint32_t));
+    int patched = 0;
+    for (size_t i = 0u; i + 2u < ib.ndw; i++) {
+        if (bad_vrs[i] == NVMTL_GFX11_PKT3_HDR(NVMTL_GFX11_PKT3_SET_CONTEXT_REG, 2u) &&
+            bad_vrs[i + 1u] == NVMTL_GFX11_CTX_IDX(NVMTL_R_0283D0_PA_SC_VRS_OVERRIDE_CNTL)) {
+            bad_vrs[i + 2u] = 0x00000051u; /* OVERRIDE + 2x2 */
+            patched = 1;
+            break;
+        }
+    }
+    CHECK(patched == 1, "Found PA_SC_VRS_OVERRIDE_CNTL packet to corrupt");
+    CHECK(nvmtl_g2_validate_ib(bad_vrs, ib.ndw, 1, &vinfo) == NVMTL_G2_ERR_VALIDATE,
+          "Validator rejects IB with non-1x1 PA_SC_VRS_OVERRIDE_CNTL");
+
+    /* Truncate tail EOP fence -> validator MUST reject */
+    CHECK(nvmtl_g2_validate_ib(ib.buf, ib.ndw - 8u, 1, &vinfo) == NVMTL_G2_ERR_VALIDATE,
+          "Validator rejects IB missing tail ACQUIRE_MEM EOP wait");
+
+    /* Corrupt SPI_ATTRIBUTE_RING_BASE to 0 -> validator MUST reject */
+    uint32_t bad_attr[1024];
+    memcpy(bad_attr, ib.buf, ib.ndw * sizeof(uint32_t));
+    int patched_attr = 0;
+    for (size_t i = 0u; i + 5u < ib.ndw; i++) {
+        if (bad_attr[i] == NVMTL_GFX11_PKT3_HDR(NVMTL_GFX11_PKT3_SET_UCONFIG_REG, 5u) &&
+            bad_attr[i + 1u] == NVMTL_GFX11_UCFG_IDX(NVMTL_G2_R_031110_SPI_GS_THROTTLE_CNTL1)) {
+            bad_attr[i + 4u] = 0u; /* Zero SPI_ATTRIBUTE_RING_BASE */
+            patched_attr = 1;
+            break;
+        }
+    }
+    CHECK(patched_attr == 1, "Found SPI_ATTRIBUTE_RING_BASE packet to corrupt");
+    CHECK(nvmtl_g2_validate_ib(bad_attr, ib.ndw, 1, &vinfo) == NVMTL_G2_ERR_VALIDATE,
+          "Validator rejects IB with zero SPI_ATTRIBUTE_RING_BASE when VS exports varyings");
+
+    /* Corrupt VGT_INDEX_TYPE packet to NOP -> validator MUST reject DRAW_INDEX_2 without index type */
+    uint32_t bad_idx[1024];
+    memcpy(bad_idx, ib.buf, ib.ndw * sizeof(uint32_t));
+    int patched_idx = 0;
+    for (size_t i = 0u; i + 2u < ib.ndw; i++) {
+        if (bad_idx[i] == NVMTL_GFX11_PKT3_HDR(NVMTL_GFX11_PKT3_SET_UCONFIG_REG_INDEX, 2u) &&
+            (bad_idx[i + 1u] & 0xFFFFu) == NVMTL_GFX11_UCFG_IDX(NVMTL_G2_R_03090C_VGT_INDEX_TYPE)) {
+            bad_idx[i] = NVMTL_GFX11_PKT3_HDR(NVMTL_GFX11_PKT3_NOP, 2u);
+            bad_idx[i + 1u] = 0u;
+            bad_idx[i + 2u] = 0u;
+            patched_idx = 1;
+            break;
+        }
+    }
+    CHECK(patched_idx == 1, "Found VGT_INDEX_TYPE packet to strip");
+    CHECK(nvmtl_g2_validate_ib(bad_idx, ib.ndw, 1, &vinfo) == NVMTL_G2_ERR_VALIDATE,
+          "Validator rejects PKT3_DRAW_INDEX_2 without preceding VGT_INDEX_TYPE");
+
+    /* Overflow rollback check: tiny buffer must leave ib.ndw untouched */
+    uint32_t tiny[16];
+    nvmtl_gfx11_ib_init(&ib, tiny, 16u);
+    ib.ndw = 3u;
+    CHECK(nvmtl_g2_emit_pass(&ib, &p, NULL) == NVMTL_G2_ERR_OVERFLOW && ib.ndw == 3u,
+          "Buffer overflow rolls back ib.ndw atomically");
+
+    /* CB_TARGET_MASK / CB_SHADER_MASK parity corruption -> validator MUST reject */
+    uint32_t bad_mask[1024];
+    nvmtl_gfx11_ib_init(&ib, storage, sizeof(storage) / sizeof(storage[0]));
+    CHECK(nvmtl_g2_emit_pass(&ib, &p, NULL) == NVMTL_G2_OK, "Baseline IB emits for CB mask parity test");
+    memcpy(bad_mask, ib.buf, ib.ndw * sizeof(uint32_t));
+    int patched_mask = 0;
+    for (size_t i = 0u; i + 2u < ib.ndw; i++) {
+        if (bad_mask[i] == NVMTL_GFX11_PKT3_HDR(NVMTL_GFX11_PKT3_SET_CONTEXT_REG, 2u) &&
+            bad_mask[i + 1u] == NVMTL_GFX11_CTX_IDX(NVMTL_R_02823C_CB_SHADER_MASK)) {
+            bad_mask[i + 2u] = 0u; /* Zero CB_SHADER_MASK while CB_TARGET_MASK=0xF */
+            patched_mask = 1;
+            break;
+        }
+    }
+    CHECK(patched_mask == 1, "Found CB_SHADER_MASK packet to corrupt");
+    CHECK(nvmtl_g2_validate_ib(bad_mask, ib.ndw, 1, &vinfo) == NVMTL_G2_ERR_VALIDATE,
+          "Validator rejects CB_TARGET_MASK/CB_SHADER_MASK parity mismatch");
+
+    /* DB_Z_INFO=0 while DB_DEPTH_CONTROL has Z_ENABLE=1 -> validator MUST reject */
+    uint32_t bad_db[1024];
+    memcpy(bad_db, ib.buf, ib.ndw * sizeof(uint32_t));
+    int patched_db = 0;
+    for (size_t i = 0u; i + 2u < ib.ndw; i++) {
+        if (bad_db[i] == NVMTL_GFX11_PKT3_HDR(NVMTL_GFX11_PKT3_SET_CONTEXT_REG, 2u) &&
+            bad_db[i + 1u] == NVMTL_GFX11_CTX_IDX(NVMTL_R_028040_DB_Z_INFO) &&
+            bad_db[i + 2u] != 0u) {
+            bad_db[i + 2u] = 0u;
+            patched_db = 1;
+            break;
+        }
+    }
+    CHECK(patched_db == 1, "Found active DB_Z_INFO packet to corrupt");
+    CHECK(nvmtl_g2_validate_ib(bad_db, ib.ndw, 1, &vinfo) == NVMTL_G2_ERR_VALIDATE,
+          "Validator rejects depth enabled with invalid DB_Z_INFO=0");
+}
+
+/* ---- Test 7: Stencil Test & Stencil Write Ops (PM4 + Software Golden Reference) ---------------------------------- */
+
+static void test_stencil_pm4_and_sw(void)
+{
+    uint32_t storage[1024];
+    nvmtl_gfx11_ib ib;
+    nvmtl_g2_validate_info_t vinfo;
+
+    nvmtl_g2_draw_t d = make_base_3d_draw(1u, 1, NVMTL_G2_INDEX_UINT16);
+    nvmtl_g2_pass_desc_t p = make_base_3d_pass(&d, 1u, NVMTL_G2_DEPTH_FMT_D24S8);
+    p.depth_stencil.stencil_test_enable = 1;
+    p.depth_stencil.backface_stencil_enable = 1;
+    p.depth_stencil.front_stencil.compare_op = NVMTL_G2_CMP_ALWAYS;
+    p.depth_stencil.front_stencil.fail_op = NVMTL_G2_STENCIL_OP_KEEP;
+    p.depth_stencil.front_stencil.depth_fail_op = NVMTL_G2_STENCIL_OP_KEEP;
+    p.depth_stencil.front_stencil.pass_op = NVMTL_G2_STENCIL_OP_REPLACE;
+    p.depth_stencil.front_stencil.reference = 0x5Au;
+    p.depth_stencil.front_stencil.read_mask = 0xFFu;
+    p.depth_stencil.front_stencil.write_mask = 0xFFu;
+    p.depth_stencil.back_stencil = p.depth_stencil.front_stencil;
+    p.depth_stencil.back_stencil.compare_op = NVMTL_G2_CMP_EQUAL;
+
+    nvmtl_gfx11_ib_init(&ib, storage, sizeof(storage) / sizeof(storage[0]));
+    CHECK(nvmtl_g2_emit_pass(&ib, &p, NULL) == NVMTL_G2_OK, "D24S8 stencil pass emits OK");
+    CHECK(nvmtl_g2_validate_ib(ib.buf, ib.ndw, 1, &vinfo) == NVMTL_G2_OK, "D24S8 stencil IB validates OK");
+    CHECK((vinfo.db_depth_control_val & NVMTL_G2_S_028800_STENCIL_ENABLE(1u)) != 0u &&
+          (vinfo.db_depth_control_val & NVMTL_G2_S_028800_BACKFACE_ENABLE(1u)) != 0u,
+          "DB_DEPTH_CONTROL sets STENCIL_ENABLE and BACKFACE_ENABLE");
+
+    uint32_t sref = 0u;
+    CHECK(find_reg_write(ib.buf, ib.ndw, NVMTL_G2_R_028430_DB_STENCILREFMASK, &sref) &&
+          (sref & 0xFFu) == 0x5Au, "DB_STENCILREFMASK encodes reference 0x5A");
+
+    /* Software stencil write (pass 1 writes 0x5A to center) + stencil mask (pass 2 only draws where stencil == 0x5A) */
+    uint8_t rt0[16u * 16u * 4u];
+    float depth[16u * 16u];
+    uint8_t stencil[16u * 16u];
+    memset(rt0, 0, sizeof rt0);
+    memset(stencil, 0, sizeof stencil);
+    for (uint32_t i = 0u; i < 256u; i++) depth[i] = 1.0f;
+
+    const nvmtl_g2_sw_vertex_t mask_tri[3] = {
+        { { -0.5f, -0.5f, 0.5f, 1.0f }, { 0.2f, 0.2f, 0.2f, 1.0f }, { 0, 0, 0, 1 } },
+        { {  0.5f, -0.5f, 0.5f, 1.0f }, { 0.2f, 0.2f, 0.2f, 1.0f }, { 0, 0, 0, 1 } },
+        { {  0.0f,  0.5f, 0.5f, 1.0f }, { 0.2f, 0.2f, 0.2f, 1.0f }, { 0, 0, 0, 1 } },
+    };
+    const nvmtl_g2_sw_vertex_t full_tri[3] = {
+        { { -1.0f, -1.0f, 0.4f, 1.0f }, { 1.0f, 1.0f, 0.0f, 1.0f }, { 0, 0, 0, 1 } },
+        { {  3.0f, -1.0f, 0.4f, 1.0f }, { 1.0f, 1.0f, 0.0f, 1.0f }, { 0, 0, 0, 1 } },
+        { { -1.0f,  3.0f, 0.4f, 1.0f }, { 1.0f, 1.0f, 0.0f, 1.0f }, { 0, 0, 0, 1 } },
+    };
+    nvmtl_g2_sw_mesh_t m_mask = { mask_tri, 3u, NULL, NULL, 0u, 0 };
+    nvmtl_g2_sw_mesh_t m_full = { full_tri, 3u, NULL, NULL, 0u, 0 };
+    nvmtl_g2_sw_scene_t sc;
+    memset(&sc, 0, sizeof sc);
+    sc.width = 16u;
+    sc.height = 16u;
+    sc.raster.front_face = NVMTL_G2_FRONT_FACE_CW;
+    sc.depth_stencil = p.depth_stencil;
+    sc.mesh_count = 1u;
+    sc.meshes = &m_mask;
+    CHECK(nvmtl_g2_sw_render_scene(&sc, rt0, NULL, depth, stencil) == NVMTL_G2_OK,
+          "SW stencil write pass OK");
+    CHECK(stencil[8u * 16u + 8u] == 0x5Au && stencil[0] == 0u,
+          "SW stencil wrote 0x5A inside mask triangle and 0 outside");
+
+    sc.depth_stencil.front_stencil.compare_op = NVMTL_G2_CMP_EQUAL;
+    sc.depth_stencil.front_stencil.pass_op = NVMTL_G2_STENCIL_OP_KEEP;
+    sc.meshes = &m_full;
+    CHECK(nvmtl_g2_sw_render_scene(&sc, rt0, NULL, depth, stencil) == NVMTL_G2_OK,
+          "SW stencil EQUAL test pass OK");
+    CHECK(rt0[(8u * 16u + 8u) * 4u + 0u] == 255u && rt0[(8u * 16u + 8u) * 4u + 1u] == 255u,
+          "SW stencil EQUAL drew yellow inside mask");
+    CHECK(rt0[0] == 0u && rt0[1] == 0u, "SW stencil EQUAL rejected corner pixel outside mask");
+}
+
+int main(void)
+{
+    test_sw_depth_occlusion();
+    test_indexed_3d_mesh_pm4_and_sw();
+    test_backface_culling();
+    test_mrt_2rt_and_4rt();
+    test_cold_state_vrs_high_va_attr_ring_and_scratch();
+    test_fail_closed_rejections_and_validator();
+    test_stencil_pm4_and_sw();
+
+    printf("test_native_render_g2: %d passed, %d failed\n", g_pass, g_fail);
+    return (g_fail == 0) ? 0 : 1;
+}
