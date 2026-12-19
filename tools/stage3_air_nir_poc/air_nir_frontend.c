@@ -9274,10 +9274,11 @@ air_nir_compile_text(const char *ll, const air_nir_opts *opts, air_nir_shader **
    /* ---- the AC_ARG layout ----
     *
     * Compute (stage == 1): Stage 1C / Phase 4B direct or overflow USER_DATA layout, followed by TGID/TG_SIZE/LID.
-    * Vertex  (stage == 2): GFX11 NGG merged ES/GS layout:
-    *   - First 6 hardware system SGPRs (s0..s5): gs_tg_info, merged_wave_info, tess_offchip_offset,
+    * Vertex  (stage == 2): GFX11 NGG merged ES/GS layout (matching radv_shader_args.c:605-621, 801-819):
+    *   - First 2 hardware-reserved SGPRs (s0..s1): ring_offsets / scratch base.
+    *   - Next 6 hardware system SGPRs (s2..s7): gs_tg_info, merged_wave_info, tess_offchip_offset,
     *     gs_attr_offset, null, null.
-    *   - Followed by USER_DATA SGPRs (SPI_SHADER_USER_DATA_GS_0..): buffers/scalars (or arg_buf_arg),
+    *   - Followed by USER_DATA SGPRs (SPI_SHADER_USER_DATA_GS_0.. at s8..): buffers/scalars (or arg_buf_arg),
     *     optional desc_table_arg, optional 4-dw GFX11 attribute-ring V# (when vs_num_params > 0).
     *   - Hardware VGPRs: v0..v4 (gs_vtx_offset[0..1], gs_prim_id, gs_invocation_id, gs_vtx_offset[2]),
     *     v5 = vertex_id, v6..v7 = unused, v8 = instance_id.
@@ -9354,14 +9355,16 @@ air_nir_compile_text(const char *ll, const air_nir_opts *opts, air_nir_shader **
       }
    }
 
-   /* GFX11 NGG-VS: register the 6 hardware merged-GS system SGPRs FIRST (s0..s5) before user SGPRs (s8..). */
+   /* GFX11 NGG-VS: hardware loads 2 ring_offsets/scratch-base SGPRs (s0..s1) + 6 merged-GS system SGPRs (s2..s7)
+    * before SPI_SHADER_USER_DATA_GS_0.. at s8.. (radv_shader_args.c:605-621, 801-819; live G0.5). */
    if (sh->stage == AIR_NIR_STAGE_VERTEX) {
-      ac_add_arg(&sh->args, AC_ARG_SGPR, 1, AC_ARG_VALUE, &sh->args.gs_tg_info);
-      ac_add_arg(&sh->args, AC_ARG_SGPR, 1, AC_ARG_VALUE, &sh->args.merged_wave_info);
-      ac_add_arg(&sh->args, AC_ARG_SGPR, 1, AC_ARG_VALUE, &sh->args.tess_offchip_offset);
-      ac_add_arg(&sh->args, AC_ARG_SGPR, 1, AC_ARG_VALUE, &sh->args.gs_attr_offset);
-      ac_add_arg(&sh->args, AC_ARG_SGPR, 1, AC_ARG_VALUE, NULL);
-      ac_add_arg(&sh->args, AC_ARG_SGPR, 1, AC_ARG_VALUE, NULL);
+      ac_add_arg(&sh->args, AC_ARG_SGPR, 2, AC_ARG_VALUE, NULL); /* s[0:1]: ring_offsets (HW-reserved) */
+      ac_add_arg(&sh->args, AC_ARG_SGPR, 1, AC_ARG_VALUE, &sh->args.gs_tg_info);          /* s2 */
+      ac_add_arg(&sh->args, AC_ARG_SGPR, 1, AC_ARG_VALUE, &sh->args.merged_wave_info);    /* s3 */
+      ac_add_arg(&sh->args, AC_ARG_SGPR, 1, AC_ARG_VALUE, &sh->args.tess_offchip_offset); /* s4 */
+      ac_add_arg(&sh->args, AC_ARG_SGPR, 1, AC_ARG_VALUE, &sh->args.gs_attr_offset);      /* s5 */
+      ac_add_arg(&sh->args, AC_ARG_SGPR, 1, AC_ARG_VALUE, NULL);                          /* s6 */
+      ac_add_arg(&sh->args, AC_ARG_SGPR, 1, AC_ARG_VALUE, NULL);                          /* s7 */
    }
 
    for (unsigned i = 0; i < sh->num_arg_meta; i++) {

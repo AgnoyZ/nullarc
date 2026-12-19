@@ -230,6 +230,7 @@ air_nir_lower(air_nir_shader *sh, unsigned upto, unsigned omit,
             ac_nir_lower_ps_early_options early_opts = {0};
             early_opts.msaa_disabled = true;
             early_opts.color_mask = 0xFu;
+            early_opts.alpha_func = COMPARE_FUNC_ALWAYS;
             progress |= ac_nir_lower_ps_early(nir, &early_opts);
 
             ac_nir_lower_ps_late_options late_opts = {0};
