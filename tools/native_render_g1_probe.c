@@ -64,52 +64,52 @@
 
 #define NVMTL_G1_PROBE_ENDPGM_OPCODE 0xBFB00000u
 
-/* 1. gfx_vs_quad_pos_uv.ll (NGG-VS, Wave32, 148 dwords / 592 exec B, user_sgpr=6, params=1, attr_ring=1)
+/* 1. gfx_vs_quad_pos_uv.ll (NGG-VS, Wave32, 150 dwords / 600 exec B, user_sgpr=6, params=1, attr_ring=1)
  *    RSRC: 082C0003 / 0000000D / 003FFFFF / 03800001 | vs_out_cfg=00000000 pos_fmt=00000004
- *    ABI:  USER_DATA_GS[0..1] = quad_uniforms BDA { float4 pos_rect_ndc, float4 uv_rect } (32B)
- *          USER_DATA_GS[2..5] = GFX11 SPI Attribute Ring 4-dw V# (stride=16B) */
-static const uint32_t k_g1_phase9_quad_vs_isa[148] = {
-    0xBFB50003u, 0x84008801u, 0xBF870009u, 0x937E00C1u, 0xBFA50002u, 0xF8000941u,
-    0x80808000u, 0x95848001u, 0xBF89FFF0u, 0xBF870009u, 0xBEFE0004u, 0xBFA5006Cu,
-    0x7E000280u, 0xBF850001u, 0xDC5E0000u, 0x08060000u, 0xDC5E0010u, 0x0C060000u,
-    0xD6100001u, 0x02060A9Au, 0xD6100005u, 0x02060AB4u, 0xBF870002u, 0x7C8A0280u,
-    0xD4450000u, 0x02020A80u, 0xBF850005u, 0xDC690000u, 0x007C0080u, 0xDC690004u,
-    0x007C0080u, 0xDC690008u, 0x007C0080u, 0xDC69000Cu, 0x007C0080u, 0xDC690010u,
-    0x007C0080u, 0xDC690014u, 0x007C0080u, 0xDC510000u, 0x027C0080u, 0x7E0C0280u,
-    0xBF890BF7u, 0xD5010005u, 0x00021709u, 0x02081508u, 0xBF8907F7u, 0xCA501D0Cu,
-    0x000600F2u, 0xD5010001u, 0x00021F0Du, 0xBF8903F7u, 0xDC690018u, 0x007C0280u,
-    0xDC510004u, 0x037C0080u, 0xBF8903F7u, 0xDC69001Cu, 0x007C0380u, 0xDC510008u,
-    0x087C0080u, 0xBF8903F7u, 0xDC690020u, 0x007C0880u, 0xDC51000Cu, 0x097C0080u,
-    0xBF8903F7u, 0xDC690024u, 0x007C0980u, 0xDC510010u, 0x0A7C0080u, 0xBF8903F7u,
-    0xDC690028u, 0x007C0A80u, 0xDC510014u, 0x0B7C0080u, 0xBF8903F7u, 0xBF850001u,
-    0xDC69002Cu, 0x007C0B80u, 0xDC750018u, 0x007C0480u, 0xDC510018u, 0x0C7C0080u,
-    0xBF8903F7u, 0xDC690030u, 0x007C0C80u, 0xDC51001Cu, 0x0D7C0080u, 0xBF8903F7u,
-    0xDC690034u, 0x007C0D80u, 0xDC510020u, 0x0E7C0080u, 0xBF8903F7u, 0xDC690038u,
-    0x007C0E80u, 0xDC510024u, 0x0F7C0080u, 0xBF8903F7u, 0xDC69003Cu, 0x007C0F80u,
-    0xDC510028u, 0x107C0080u, 0xBF8903F7u, 0xDC690040u, 0x007C1080u, 0xDC51002Cu,
-    0x117C0080u, 0xBF8903F7u, 0xBF850001u, 0xDC690044u, 0x007C1180u, 0xDC6D0040u,
-    0x007C0080u, 0xBF850001u, 0xDC5D0030u, 0x007C0080u, 0xDC550040u, 0x047C0080u,
-    0x80008701u, 0xBF870499u, 0x8B00C800u, 0x95868000u, 0xBF870009u, 0xBEFE0006u,
-    0xBFA5000Eu, 0x8B03FF03u, 0x00007FFFu, 0xBF8704A9u, 0x84038903u, 0x9301FF01u,
-    0x00040018u, 0x84018501u, 0xBF870099u, 0xD71F0006u, 0x020002C1u, 0x7E100306u,
-    0xBF8903F7u, 0xE0740000u, 0x03820408u, 0xBEFE0004u, 0xBFA50004u, 0xBC7C0000u,
-    0xBF8907F7u, 0xF80008CFu, 0x03020100u, 0xBFB00000u,
+ *    HW:   s[0:1]=ring_offsets, s2=gs_tg_info, s3=merged_wave_info, s4=tess_offchip_offset, s5=gs_attr_offset
+ *    ABI:  USER_DATA_GS[0..1] (s[8:9])   = quad_uniforms BDA { float4 pos_rect_ndc, float4 uv_rect } (32B)
+ *          USER_DATA_GS[2..5] (s[10:13]) = GFX11 SPI Attribute Ring 4-dw V# (stride=16B) */
+static const uint32_t k_g1_phase9_quad_vs_isa[150] = {
+    0xBE8E010Cu, 0xBE8C010Au, 0xBFB50003u, 0x84008803u, 0xBF870009u, 0x937E00C1u,
+    0xBFA50002u, 0xF8000941u, 0x80808000u, 0x95808003u, 0xBF89FFF0u, 0xBF870009u,
+    0xBEFE0000u, 0xBFA5006Cu, 0x7E000280u, 0xBF850001u, 0xDC5E0000u, 0x08080000u,
+    0xDC5E0010u, 0x0C080000u, 0xD6100001u, 0x02060A9Au, 0xD6100005u, 0x02060AB4u,
+    0xBF870002u, 0x7C8A0280u, 0xD4450001u, 0x02020A80u, 0xBF850005u, 0xDC690000u,
+    0x007C0080u, 0xDC690004u, 0x007C0080u, 0xDC690008u, 0x007C0080u, 0xDC69000Cu,
+    0x007C0080u, 0xDC690010u, 0x007C0080u, 0xDC690014u, 0x007C0080u, 0xDC510000u,
+    0x027C0080u, 0x7E0C0280u, 0xBF890BF7u, 0xD5010005u, 0x00061709u, 0x02081508u,
+    0xBF8907F7u, 0xCA501D0Cu, 0x000600F2u, 0xD5010001u, 0x00061F0Du, 0xBF8903F7u,
+    0xDC690018u, 0x007C0280u, 0xDC510004u, 0x037C0080u, 0xBF8903F7u, 0xDC69001Cu,
+    0x007C0380u, 0xDC510008u, 0x087C0080u, 0xBF8903F7u, 0xDC690020u, 0x007C0880u,
+    0xDC51000Cu, 0x097C0080u, 0xBF8903F7u, 0xDC690024u, 0x007C0980u, 0xDC510010u,
+    0x0A7C0080u, 0xBF8903F7u, 0xDC690028u, 0x007C0A80u, 0xDC510014u, 0x0B7C0080u,
+    0xBF8903F7u, 0xBF850001u, 0xDC69002Cu, 0x007C0B80u, 0xDC750018u, 0x007C0480u,
+    0xDC510018u, 0x0C7C0080u, 0xBF8903F7u, 0xDC690030u, 0x007C0C80u, 0xDC51001Cu,
+    0x0D7C0080u, 0xBF8903F7u, 0xDC690034u, 0x007C0D80u, 0xDC510020u, 0x0E7C0080u,
+    0xBF8903F7u, 0xDC690038u, 0x007C0E80u, 0xDC510024u, 0x0F7C0080u, 0xBF8903F7u,
+    0xDC69003Cu, 0x007C0F80u, 0xDC510028u, 0x107C0080u, 0xBF8903F7u, 0xDC690040u,
+    0x007C1080u, 0xDC51002Cu, 0x117C0080u, 0xBF8903F7u, 0xBF850001u, 0xDC690044u,
+    0x007C1180u, 0xDC6D0040u, 0x007C0080u, 0xBF850001u, 0xDC5D0030u, 0x007C0080u,
+    0xDC550040u, 0x047C0080u, 0x80018703u, 0xBF870499u, 0x8B01C801u, 0x95868001u,
+    0xBF870009u, 0xBEFE0006u, 0xBFA5000Eu, 0x8B05FF05u, 0x00007FFFu, 0xBF8704A9u,
+    0x84058905u, 0x9303FF03u, 0x00040018u, 0x84038503u, 0xBF870099u, 0xD71F0006u,
+    0x020006C1u, 0x7E100306u, 0xBF8903F7u, 0xE0740000u, 0x05830408u, 0xBEFE0000u,
+    0xBFA50004u, 0xBC7C0000u, 0xBF8907F7u, 0xF80008CFu, 0x03020100u, 0xBFB00000u,
 };
 
-/* 2. gfx_ps_solid_color.ll (PS, Wave32, 14 dwords / 56 exec B, user_sgpr=2, scratch=0)
- *    RSRC: 002C0001 / 00000004 / 007F003F / 00020000 | ps_in_ena=00000002 ps_in_ctrl=00008000
+/* 2. gfx_ps_solid_color.ll (PS, Wave32, 9 dwords / 36 exec B, user_sgpr=2, scratch=0)
+ *    RSRC: 002C0001 / 00000004 / 007F003F / 00020000 | ps_in_ena=00000002 ps_in_ctrl=00008000 baryc=00020000
  *    ABI:  USER_DATA_PS[0..1] = float4 color_buf BDA (16B) */
-static const uint32_t k_g1_phase9_solid_ps_isa[14] = {
-    0x7E000280u, 0xDC5E0000u, 0x00000000u, 0x917E7E7Eu, 0xBFA50006u, 0xBF8903F7u,
-    0x5E000300u, 0x5E040702u, 0xF8000803u, 0x80800200u, 0xBFB00000u, 0xF8000800u,
-    0x80808080u, 0xBFB00000u,
+static const uint32_t k_g1_phase9_solid_ps_isa[9] = {
+    0x7E000280u, 0xDC5E0000u, 0x00000000u, 0xBF8903F7u, 0x5E000300u, 0x5E040702u,
+    0xF8000803u, 0x80800200u, 0xBFB00000u,
 };
 
-/* 3. gfx_ps_textured_quad.ll (PS, Wave32, 67 dwords / 268 exec B, user_sgpr=4, interp=1, tex=1)
- *    RSRC: 022CC001 / 00000009 / 007F003F / 00040000 | ps_in_ena=00000002 ps_in_ctrl=00008001
+/* 3. gfx_ps_textured_quad.ll (PS, Wave32, 63 dwords / 252 exec B, user_sgpr=4, interp=1, tex=1)
+ *    RSRC: 022CC001 / 00000009 / 007F003F / 00040000 | ps_in_ena=00000002 ps_in_ctrl=00008001 baryc=00020000
  *    ABI:  USER_DATA_PS[0..1] = float4 tint_buf BDA (16B)
  *          USER_DATA_PS[2..3] = Set-0 descriptor table BDA (64B: 32B T# + 16B S#) */
-static const uint32_t k_g1_phase9_textured_ps_isa[67] = {
+static const uint32_t k_g1_phase9_textured_ps_isa[63] = {
     0xBF850001u, 0xF40C0201u, 0xF8000000u, 0xF4080401u, 0xF8000020u, 0xBE85007Eu,
     0xBEFE1C7Eu, 0xBEFD0004u, 0xCE0F0002u, 0xCE0F0103u, 0xCD000104u, 0x040A0102u,
     0xCD000000u, 0x040E0103u, 0xBF870002u, 0xCD010704u, 0x04120302u, 0xCD010705u,
@@ -119,18 +119,17 @@ static const uint32_t k_g1_phase9_textured_ps_isa[67] = {
     0xDC690018u, 0x007C0580u, 0xDC69001Cu, 0x007C0580u, 0xDC5E0000u, 0x04000005u,
     0xBE86007Eu, 0xBF8907F7u, 0xDC750000u, 0x007C0080u, 0xBEFE0005u, 0xDC5D0000u,
     0x007C0080u, 0xBEFE0006u, 0xBF8903F7u, 0xCC214008u, 0x82020104u, 0xCC224008u,
-    0x82020305u, 0xCC214009u, 0x82020506u, 0xCC224009u, 0x82020707u, 0x917E7E05u,
-    0xBFA50003u, 0xF8000803u, 0x80800908u, 0xBFB00000u, 0xF8000800u, 0x80808080u,
-    0xBFB00000u,
+    0x82020305u, 0xCC214009u, 0x82020506u, 0xCC224009u, 0x82020707u, 0xBEFE0005u,
+    0xF8000803u, 0x80800908u, 0xBFB00000u,
 };
 
-/* 4. gfx_ps_rounded_rect_mask.ll (PS, Wave32, 62 dwords / 248 exec B, user_sgpr=2, discard=1, scratch=0)
+/* 4. gfx_ps_rounded_rect_mask.ll (PS, Wave32, 60 dwords / 240 exec B, user_sgpr=2, discard=1, scratch=0)
  *    RSRC: 002CC001 / 00000004 / 007F003F / 00040000 | ps_in_ena=00000F00 db_ctrl=00000050 (KILL_ENABLE)
  *    ABI:  USER_DATA_PS[0..1] = rounded_rect_params BDA (48B):
  *            float4 geom   = { center_x, center_y, half_w, half_h }
  *            float4 rad_aa = { radius_px, inv_aa_width, 0, 0 }
  *            float4 color  = { r, g, b, a } (unpremultiplied; PS premultiplies by a * sdf_cov) */
-static const uint32_t k_g1_phase9_rounded_rect_ps_isa[62] = {
+static const uint32_t k_g1_phase9_rounded_rect_ps_isa[60] = {
     0xBE82007Eu, 0xBEFE1C7Eu, 0x7E040280u, 0xBF850002u, 0xDC5E0000u, 0x04000002u,
     0xDC5E0010u, 0x08000002u, 0xDC5E0020u, 0x0C000002u, 0xBE83007Eu, 0xBF890BF7u,
     0x0A080104u, 0xBF8907F7u, 0xC94C1106u, 0x06040305u, 0x080E1107u, 0xBF8700A2u,
@@ -138,10 +137,9 @@ static const uint32_t k_g1_phase9_rounded_rect_ps_isa[62] = {
     0xD65E0004u, 0x02020B04u, 0xBF870092u, 0x10060703u, 0x56060D06u, 0xBF8700B1u,
     0x7E066703u, 0xBF880FFFu, 0x06060903u, 0x0A100708u, 0xBF870091u, 0x081010F0u,
     0xD5088009u, 0x02021109u, 0xBF870001u, 0x7D2C1280u, 0x91027E02u, 0xBF870009u,
-    0x987E807Eu, 0xBFA1000Fu, 0xBEFE0002u, 0xBF8903F7u, 0x101E130Fu, 0xBF870001u,
-    0x101C1F0Eu, 0xCC214000u, 0x82021F0Cu, 0xCC224000u, 0x82021F0Du, 0x917E7E7Eu,
-    0xBFA50004u, 0x5E1C1F0Eu, 0xF8000803u, 0x80800E00u, 0xBFB00000u, 0xF8000800u,
-    0x80808080u, 0xBFB00000u,
+    0x987E807Eu, 0xBFA1000Du, 0xBEFE0002u, 0xBF8903F7u, 0x101E130Fu, 0xBF8701B1u,
+    0x101C1F0Eu, 0xCC214000u, 0x82021F0Cu, 0xCC224000u, 0x82021F0Du, 0x5E1C1F0Eu,
+    0xF8000803u, 0x80800E00u, 0xBFB00000u, 0xF8000800u, 0x80808080u, 0xBFB00000u,
 };
 
 typedef struct {
@@ -158,7 +156,7 @@ static inline nvmtl_g1_probe_isa_blob nvmtl_g1_probe_get_phase9_quad_vs_isa(void
     nvmtl_g1_probe_isa_blob b = {
         "gfx_vs_quad_pos_uv", k_g1_phase9_quad_vs_isa,
         (uint32_t)(sizeof(k_g1_phase9_quad_vs_isa) / sizeof(k_g1_phase9_quad_vs_isa[0])),
-        592u, 32u, 6u
+        600u, 32u, 6u
     };
     return b;
 }
@@ -168,7 +166,7 @@ static inline nvmtl_g1_probe_isa_blob nvmtl_g1_probe_get_phase9_solid_ps_isa(voi
     nvmtl_g1_probe_isa_blob b = {
         "gfx_ps_solid_color", k_g1_phase9_solid_ps_isa,
         (uint32_t)(sizeof(k_g1_phase9_solid_ps_isa) / sizeof(k_g1_phase9_solid_ps_isa[0])),
-        56u, 32u, 2u
+        36u, 32u, 2u
     };
     return b;
 }
@@ -178,7 +176,7 @@ static inline nvmtl_g1_probe_isa_blob nvmtl_g1_probe_get_phase9_textured_ps_isa(
     nvmtl_g1_probe_isa_blob b = {
         "gfx_ps_textured_quad", k_g1_phase9_textured_ps_isa,
         (uint32_t)(sizeof(k_g1_phase9_textured_ps_isa) / sizeof(k_g1_phase9_textured_ps_isa[0])),
-        268u, 32u, 4u
+        252u, 32u, 4u
     };
     return b;
 }
@@ -188,7 +186,7 @@ static inline nvmtl_g1_probe_isa_blob nvmtl_g1_probe_get_phase9_rounded_rect_ps_
     nvmtl_g1_probe_isa_blob b = {
         "gfx_ps_rounded_rect_mask", k_g1_phase9_rounded_rect_ps_isa,
         (uint32_t)(sizeof(k_g1_phase9_rounded_rect_ps_isa) / sizeof(k_g1_phase9_rounded_rect_ps_isa[0])),
-        248u, 32u, 2u
+        240u, 32u, 2u
     };
     return b;
 }
