@@ -31,12 +31,14 @@
  * Gated --live mode (requires BOTH --live AND --i-understand-live-gpu):
  *   - Calling `--live` without `--i-understand-live-gpu` refuses immediately with exit code 3
  *     without opening IOKit.
- *   - With explicit acknowledgement: snapshots WindowServer PID + all 5 Phx/PhxAMDFB fault
- *     sysctls before/after each scene, verifies kext_build == 36, allocates VMID B BOs
- *     (target, source textures, Set-0/UBO tables, high-window 768 KiB SPI_ATTRIBUTE_RING,
- *     ISA, 64-bit fence, IB), validates every IB fail-closed before submit, verifies
- *     pixel-exact / within-tolerance readback + row-padding OOB sentinels + 64-bit fence
- *     retirement, and frees every BO (asserting 0 leaked BOs).
+ *   - With explicit acknowledgement: snapshots WindowServer PID + all 7 Phx/PhxAMDFB/VCN fault
+ *     sysctls (`phx_pm_errors`, `phx_hang_kills`, `phx_soft_resets`, `phx_uma_vram_faults`,
+ *     `phxfb_zc_faults`, `phx_vcn_errors`, `phx_vcn_resets`) before/after each scene, verifies
+ *     kext_build == 36, allocates VMID B BOs (target, source textures, split VS/PS UBOs, Set-0
+ *     tables, high-window 768 KiB SPI_ATTRIBUTE_RING, 1 MiB GFX11 graphics scratch ring, ISA,
+ *     64-bit fence, IB), validates every IB fail-closed before submit, verifies pixel-exact /
+ *     within-tolerance readback + row-padding OOB sentinels + 64-bit fence retirement, and frees
+ *     every BO (asserting 0 leaked BOs).
  *
  * Pure-C test helpers can be included directly into offline ASan+UBSan unit tests via:
  *   #define NVMTL_G1_PROBE_TEST_HELPERS_ONLY
@@ -200,11 +202,10 @@ static inline nvmtl_g1_probe_isa_blob nvmtl_g1_probe_get_phase9_rounded_rect_ps_
 #define NVMTL_G1_PROBE_MAX_SCENE_DRAWS     4u
 #define NVMTL_G1_PROBE_MAX_SCENE_TEXTURES  2u
 
-/* Stage 3 Phase 9 uniform buffer payloads (128B per draw slot inside the UBO BO).
- * Because `nvmtl_g1_exec_encode_pass()` passes the same `draw_aux[i].uniform_buf_va` to both
- * `USER_DATA_GS[0..1]` (VS) and `USER_DATA_PS[0..1]` (PS), the probe keeps a single unified
- * VS+PS per-draw UBO slot OR—for live Phase 9 shader execution—places VS uniforms at +0 (32B)
- * and PS uniforms at +64 (16B/48B) and notes the split-UBO contract in docs/NATIVE-RENDER-G1C-PROBE.md. */
+/* Stage 3 Phase 9 split VS/PS uniform buffer payloads (128B per draw slot inside the UBO BO):
+ *   - `draw_aux[i].vs_ubo_va = ubo_base + i * 128 +  0` -> USER_DATA_GS[0..1] (VS reads {pos_rect_ndc, uv_rect} at +0)
+ *   - `draw_aux[i].ps_ubo_va = ubo_base + i * 128 + 64` -> USER_DATA_PS[0..1] (PS reads color/tint/rrect params at +0)
+ * Zero collision between NGG-VS and PS constant buffers on GFX11 hardware. */
 typedef struct {
     float pos_rect_ndc[4]; /* (x0, y0, x1, y1) in clip-space NDC [-1..1] */
     float uv_rect[4];      /* (u0, v0, u1, v1) */
@@ -446,11 +447,13 @@ typedef struct {
     uint64_t tex_va[NVMTL_G1_PROBE_MAX_SCENE_TEXTURES];
     uint64_t attr_ring_va;
     uint32_t attr_ring_bytes;
+    uint64_t scratch_va;   /* 256B-aligned VMID B graphics scratch ring BO for Phase 9 SCRATCH_EN=1 shaders */
+    uint32_t scratch_bytes;
     uint64_t quad_vs_va;
     uint64_t solid_ps_va;
     uint64_t tex_ps_va;
     uint64_t rrect_ps_va;
-    uint64_t ubo_va;       /* 4 KiB low-window BO holding VS/PS uniform structs (64B stride) */
+    uint64_t ubo_va;       /* 4 KiB low-window BO holding split VS (+0) / PS (+64) uniform structs (128B stride) */
     uint64_t set0_va;      /* High-window or low-window 4 KiB BO holding 64B-aligned Set-0 T#/S# tables */
     uint64_t fence_va;     /* 8B-aligned 64-bit post-pass RELEASE_MEM fence VA */
     uint64_t fence_seq;
@@ -574,6 +577,8 @@ static inline void nvmtl_g1_probe_build_scene(const nvmtl_g1_scene_spec *spec,
         a0->color_rgba[0] = 0.12f; a0->color_rgba[1] = 0.24f;
         a0->color_rgba[2] = 0.42f; a0->color_rgba[3] = 1.00f;
         a0->uniform_buf_va = ubo_base + 0u;
+        a0->vs_ubo_va = ubo_base + 0u;
+        a0->ps_ubo_va = ubo_base + 64u;
         nvmtl_g1_probe_fill_vs_ubo(&out->vs_ubo[0], a0->dst_rect, a0->uv_rect, spec->rt_width, spec->rt_height);
         memcpy(out->ps_color_ubo[0], a0->color_rgba, sizeof(out->ps_color_ubo[0]));
 
@@ -603,6 +608,8 @@ static inline void nvmtl_g1_probe_build_scene(const nvmtl_g1_scene_spec *spec,
         a1->color_rgba[0] = 1.0f; a1->color_rgba[1] = 1.0f;
         a1->color_rgba[2] = 1.0f; a1->color_rgba[3] = 1.0f;
         a1->uniform_buf_va = ubo_base + 128u;
+        a1->vs_ubo_va = ubo_base + 128u;
+        a1->ps_ubo_va = ubo_base + 128u + 64u;
         a1->set0_table_va = set0_base + 0u;
         out->draw_tex_slot[1] = 0;
         nvmtl_g1_probe_fill_vs_ubo(&out->vs_ubo[1], a1->dst_rect, a1->uv_rect, spec->rt_width, spec->rt_height);
@@ -636,6 +643,8 @@ static inline void nvmtl_g1_probe_build_scene(const nvmtl_g1_scene_spec *spec,
         a0->color_rgba[0] = 0.10f; a0->color_rgba[1] = 0.16f;
         a0->color_rgba[2] = 0.26f; a0->color_rgba[3] = 1.00f;
         a0->uniform_buf_va = ubo_base + 0u;
+        a0->vs_ubo_va = ubo_base + 0u;
+        a0->ps_ubo_va = ubo_base + 64u;
         nvmtl_g1_probe_fill_vs_ubo(&out->vs_ubo[0], a0->dst_rect, a0->uv_rect, spec->rt_width, spec->rt_height);
         memcpy(out->ps_color_ubo[0], a0->color_rgba, sizeof(out->ps_color_ubo[0]));
 
@@ -661,6 +670,8 @@ static inline void nvmtl_g1_probe_build_scene(const nvmtl_g1_scene_spec *spec,
         a1->color_rgba[0] = 1.0f; a1->color_rgba[1] = 1.0f;
         a1->color_rgba[2] = 1.0f; a1->color_rgba[3] = 1.0f;
         a1->uniform_buf_va = ubo_base + 128u;
+        a1->vs_ubo_va = ubo_base + 128u;
+        a1->ps_ubo_va = ubo_base + 128u + 64u;
         a1->set0_table_va = set0_base + 0u;
         out->draw_tex_slot[1] = 0;
         nvmtl_g1_probe_fill_vs_ubo(&out->vs_ubo[1], a1->dst_rect, a1->uv_rect, spec->rt_width, spec->rt_height);
@@ -694,6 +705,8 @@ static inline void nvmtl_g1_probe_build_scene(const nvmtl_g1_scene_spec *spec,
         a2->color_rgba[0] = 1.0f; a2->color_rgba[1] = 1.0f;
         a2->color_rgba[2] = 1.0f; a2->color_rgba[3] = 1.0f;
         a2->uniform_buf_va = ubo_base + 256u;
+        a2->vs_ubo_va = ubo_base + 256u;
+        a2->ps_ubo_va = ubo_base + 256u + 64u;
         a2->set0_table_va = set0_base + 64u;
         out->draw_tex_slot[2] = 1;
         nvmtl_g1_probe_fill_vs_ubo(&out->vs_ubo[2], a2->dst_rect, a2->uv_rect, spec->rt_width, spec->rt_height);
@@ -722,6 +735,8 @@ static inline void nvmtl_g1_probe_build_scene(const nvmtl_g1_scene_spec *spec,
         a3->color_rgba[0] = 0.90f; a3->color_rgba[1] = 0.40f;
         a3->color_rgba[2] = 0.15f; a3->color_rgba[3] = 1.00f;
         a3->uniform_buf_va = ubo_base + 384u;
+        a3->vs_ubo_va = ubo_base + 384u;
+        a3->ps_ubo_va = ubo_base + 384u + 64u;
         nvmtl_g1_probe_fill_vs_ubo(&out->vs_ubo[3], a3->dst_rect, a3->uv_rect, spec->rt_width, spec->rt_height);
         memcpy(out->ps_color_ubo[3], a3->color_rgba, sizeof(out->ps_color_ubo[3]));
         break;
@@ -751,6 +766,8 @@ static inline void nvmtl_g1_probe_build_scene(const nvmtl_g1_scene_spec *spec,
         a0->color_rgba[0] = 0.08f; a0->color_rgba[1] = 0.14f;
         a0->color_rgba[2] = 0.22f; a0->color_rgba[3] = 1.00f;
         a0->uniform_buf_va = ubo_base + 0u;
+        a0->vs_ubo_va = ubo_base + 0u;
+        a0->ps_ubo_va = ubo_base + 64u;
         nvmtl_g1_probe_fill_vs_ubo(&out->vs_ubo[0], a0->dst_rect, a0->uv_rect, spec->rt_width, spec->rt_height);
         memcpy(out->ps_color_ubo[0], a0->color_rgba, sizeof(out->ps_color_ubo[0]));
 
@@ -775,6 +792,8 @@ static inline void nvmtl_g1_probe_build_scene(const nvmtl_g1_scene_spec *spec,
         a1->corner_radius_px = 20.0f;
         a1->border_width_px = 0.0f;
         a1->uniform_buf_va = ubo_base + 128u;
+        a1->vs_ubo_va = ubo_base + 128u;
+        a1->ps_ubo_va = ubo_base + 128u + 64u;
         nvmtl_g1_probe_fill_vs_ubo(&out->vs_ubo[1], a1->dst_rect, a1->uv_rect, spec->rt_width, spec->rt_height);
 
         /* Match gfx_ps_rounded_rect_mask.ll exact uniform struct layout */
@@ -819,6 +838,8 @@ static inline void nvmtl_g1_probe_build_scene(const nvmtl_g1_scene_spec *spec,
     out->input.shaders = &out->shaders;
     out->input.attr_ring_va = vas->attr_ring_va;
     out->input.attr_ring_bytes = vas->attr_ring_bytes;
+    out->input.scratch_va = vas->scratch_va;
+    out->input.scratch_bytes = vas->scratch_bytes;
     out->input.fence_va = vas->fence_va;
     out->input.fence_seq = vas->fence_seq;
     out->input.set0_cpu_buf = set0_cpu_buf;
@@ -1282,6 +1303,7 @@ static inline int nvmtl_g1_probe_parse_cli(int argc, char **argv, nvmtl_g1_probe
 #define PROBE_UBO_BO_BYTES         4096ull
 #define PROBE_SET0_BO_BYTES        4096ull
 #define PROBE_FENCE_BO_BYTES       4096ull
+#define PROBE_SCRATCH_BO_BYTES     (1024ull * 1024ull) /* 1 MiB >= 384 waves * 2304 B (884,736 B) */
 #define PROBE_IB_BO_BYTES          16384ull
 #define PROBE_QUAD_VS_OFFSET       0x0000u
 #define PROBE_SOLID_PS_OFFSET      0x0400u
@@ -1289,12 +1311,15 @@ static inline int nvmtl_g1_probe_parse_cli(int argc, char **argv, nvmtl_g1_probe
 #define PROBE_RRECT_PS_OFFSET      0x0C00u
 #define PROBE_GTT_DOMAIN           2u /* PHX_AMDGPU_GEM_DOMAIN_GTT */
 
+/* All 7 Phx / PhxAMDFB / VCN fault sysctls checked pre-flight, post-submit, and post-teardown. */
 static const char *const k_fault_sysctls[] = {
     "debug.phx_pm_errors",
     "debug.phx_hang_kills",
     "debug.phx_soft_resets",
     "debug.phx_uma_vram_faults",
     "debug.phxfb_zc_faults",
+    "debug.phx_vcn_errors",
+    "debug.phx_vcn_resets",
 };
 #define PROBE_FAULT_COUNT ((int)(sizeof(k_fault_sysctls) / sizeof(k_fault_sysctls[0])))
 
@@ -1306,11 +1331,20 @@ typedef struct {
 
 static int read_sysctl_u64(const char *name, uint64_t *out)
 {
-    uint64_t v = 0u;
-    size_t n = sizeof v;
-    if (sysctlbyname(name, &v, &n, NULL, 0) != 0) return 0;
-    *out = v;
-    return 1;
+    uint64_t v64 = 0u;
+    size_t n = sizeof v64;
+    if (sysctlbyname(name, &v64, &n, NULL, 0) != 0) return 0;
+    if (n == sizeof(uint32_t)) {
+        uint32_t v32 = 0u;
+        memcpy(&v32, &v64, sizeof v32);
+        *out = (uint64_t)v32;
+        return 1;
+    }
+    if (n == sizeof(uint64_t)) {
+        *out = v64;
+        return 1;
+    }
+    return 0;
 }
 
 static pid_t find_windowserver_pid(void)
@@ -1405,6 +1439,8 @@ static int run_dry_run_scene(const nvmtl_g1_scene_spec *spec, int check_padding,
     vas.tex_va[1]       = 0x0000000100300000ull;
     vas.attr_ring_bytes = NVMTL_G1_ATTR_RING_DEFAULT_BYTES; /* 768 KiB */
     vas.attr_ring_va    = 0xFFFF800000000000ull + (uint64_t)spec->id * (uint64_t)vas.attr_ring_bytes;
+    vas.scratch_bytes   = (uint32_t)PROBE_SCRATCH_BO_BYTES; /* 1 MiB for Phase 9 SCRATCH_EN=1 shaders */
+    vas.scratch_va      = 0x0000000100400000ull;
     vas.quad_vs_va      = 0x0000000100010000ull + PROBE_QUAD_VS_OFFSET;
     vas.solid_ps_va     = 0x0000000100010000ull + PROBE_SOLID_PS_OFFSET;
     vas.tex_ps_va       = 0x0000000100010000ull + PROBE_TEX_PS_OFFSET;
@@ -1512,10 +1548,13 @@ static int run_dry_run_scene(const nvmtl_g1_scene_spec *spec, int check_padding,
         ((const uint32_t *)(rt_buf + (size_t)(spec->rt_height / 2u) * (size_t)rt_pitch))[spec->rt_width / 2u];
 
     printf("  DRY-RUN [%-22s] PASS tier=%s ib=%zudw pkts=%u draws=%u ps_fl=%u attr_base=0x%08X "
-           "fence=%d w32=%d sw_corner=0x%08X sw_center=0x%08X pad=%lluB(corrupt=%llu)\n",
+           "vrs=%d tmpring=0x%08X fence=%d w32=%d sw_corner=0x%08X sw_center=0x%08X pad=%lluB(corrupt=%llu)\n",
            spec->name, nvmtl_g1_tier_name(eres.verdict.required_tier), ib.ndw,
            vinfo.base.packet_count, eres.draws_emitted, vinfo.inter_draw_ps_flush_count,
-           vinfo.attr_ring_base_val, vinfo.saw_fence_write,
+           vinfo.attr_ring_base_val,
+           vinfo.saw_vrs_override_1x1 && vinfo.saw_ge_vrs_rate_1x1,
+           vinfo.tmpring_size_val,
+           vinfo.saw_fence_write,
            vinfo.saw_vs_wave32 && vinfo.saw_ps_wave32,
            sample_corner, sample_center,
            (unsigned long long)rep.pad_bytes_checked, (unsigned long long)rep.pad_corruptions);
@@ -1547,9 +1586,9 @@ static int run_single_live_scene(nvmtl_phxn_c *conn, uint32_t ctx_id,
     }
 
     int rc = G1_PROBE_EXIT_TRANSPORT_BO;
-    uint32_t isa_h = 0u, rt_h = 0u, attr_h = 0u, ubo_h = 0u, set0_h = 0u, fence_h = 0u, ib_h = 0u;
+    uint32_t isa_h = 0u, rt_h = 0u, attr_h = 0u, scratch_h = 0u, ubo_h = 0u, set0_h = 0u, fence_h = 0u, ib_h = 0u;
     uint32_t tex_h[NVMTL_G1_PROBE_MAX_SCENE_TEXTURES] = { 0u, 0u };
-    uint64_t isa_va = 0ull, rt_va = 0ull, attr_va = 0ull, ubo_va = 0ull, set0_va = 0ull, fence_va = 0ull, ib_va = 0ull;
+    uint64_t isa_va = 0ull, rt_va = 0ull, attr_va = 0ull, scratch_va = 0ull, ubo_va = 0ull, set0_va = 0ull, fence_va = 0ull, ib_va = 0ull;
     uint64_t tex_va[NVMTL_G1_PROBE_MAX_SCENE_TEXTURES] = { 0ull, 0ull };
     uint64_t dummy_sz = 0ull;
     uint8_t *sw_ref_buf = NULL;
@@ -1559,10 +1598,11 @@ static int run_single_live_scene(nvmtl_phxn_c *conn, uint32_t ctx_id,
     const uint64_t rt_alloc = nvmtl_g1_probe_align_up_u64(rt_bytes, 4096ull);
     const uint32_t attr_bytes = NVMTL_G1_ATTR_RING_DEFAULT_BYTES;
 
-    /* 1. Allocate VMID B BOs (high-window attribute ring + Set-0 table; low-window ISA, RT, UBO, fence, IB, textures). */
+    /* 1. Allocate VMID B BOs (high-window attribute ring + Set-0 table; low-window ISA, RT, scratch, UBO, fence, IB, textures). */
     if (!nvmtl_phxn_c_bo_alloc(conn, PROBE_ISA_BO_BYTES, 4096u, PROBE_GTT_DOMAIN, 0, &isa_h, &isa_va, &dummy_sz) ||
         !nvmtl_phxn_c_bo_alloc(conn, rt_alloc, 4096u, PROBE_GTT_DOMAIN, 0, &rt_h, &rt_va, &dummy_sz) ||
         !nvmtl_phxn_c_bo_alloc(conn, attr_bytes, NVMTL_G1_ATTR_RING_ALIGN, PROBE_GTT_DOMAIN, 1, &attr_h, &attr_va, &dummy_sz) ||
+        !nvmtl_phxn_c_bo_alloc(conn, PROBE_SCRATCH_BO_BYTES, 4096u, PROBE_GTT_DOMAIN, 0, &scratch_h, &scratch_va, &dummy_sz) ||
         !nvmtl_phxn_c_bo_alloc(conn, PROBE_UBO_BO_BYTES, 4096u, PROBE_GTT_DOMAIN, 0, &ubo_h, &ubo_va, &dummy_sz) ||
         !nvmtl_phxn_c_bo_alloc(conn, PROBE_SET0_BO_BYTES, 4096u, PROBE_GTT_DOMAIN, 1, &set0_h, &set0_va, &dummy_sz) ||
         !nvmtl_phxn_c_bo_alloc(conn, PROBE_FENCE_BO_BYTES, 4096u, PROBE_GTT_DOMAIN, 0, &fence_h, &fence_va, &dummy_sz) ||
@@ -1580,14 +1620,15 @@ static int run_single_live_scene(nvmtl_phxn_c *conn, uint32_t ctx_id,
         }
     }
 
-    uint8_t *isa_cpu   = (uint8_t *)nvmtl_phxn_c_bo_cpu_map(conn, isa_h);
-    uint8_t *rt_cpu    = (uint8_t *)nvmtl_phxn_c_bo_cpu_map(conn, rt_h);
-    uint8_t *attr_cpu  = (uint8_t *)nvmtl_phxn_c_bo_cpu_map(conn, attr_h);
-    uint8_t *ubo_cpu   = (uint8_t *)nvmtl_phxn_c_bo_cpu_map(conn, ubo_h);
-    uint8_t *set0_cpu  = (uint8_t *)nvmtl_phxn_c_bo_cpu_map(conn, set0_h);
-    uint64_t *fence_cpu = (uint64_t *)nvmtl_phxn_c_bo_cpu_map(conn, fence_h);
-    uint8_t *ib_cpu    = (uint8_t *)nvmtl_phxn_c_bo_cpu_map(conn, ib_h);
-    if (!isa_cpu || !rt_cpu || !attr_cpu || !ubo_cpu || !set0_cpu || !fence_cpu || !ib_cpu) {
+    uint8_t *isa_cpu     = (uint8_t *)nvmtl_phxn_c_bo_cpu_map(conn, isa_h);
+    uint8_t *rt_cpu      = (uint8_t *)nvmtl_phxn_c_bo_cpu_map(conn, rt_h);
+    uint8_t *attr_cpu    = (uint8_t *)nvmtl_phxn_c_bo_cpu_map(conn, attr_h);
+    uint8_t *scratch_cpu = (uint8_t *)nvmtl_phxn_c_bo_cpu_map(conn, scratch_h);
+    uint8_t *ubo_cpu     = (uint8_t *)nvmtl_phxn_c_bo_cpu_map(conn, ubo_h);
+    uint8_t *set0_cpu    = (uint8_t *)nvmtl_phxn_c_bo_cpu_map(conn, set0_h);
+    uint64_t *fence_cpu  = (uint64_t *)nvmtl_phxn_c_bo_cpu_map(conn, fence_h);
+    uint8_t *ib_cpu      = (uint8_t *)nvmtl_phxn_c_bo_cpu_map(conn, ib_h);
+    if (!isa_cpu || !rt_cpu || !attr_cpu || !scratch_cpu || !ubo_cpu || !set0_cpu || !fence_cpu || !ib_cpu) {
         fprintf(stderr, "LIVE [%s] FAIL missing CPU mapping\n", spec->name);
         goto cleanup;
     }
@@ -1599,6 +1640,7 @@ static int run_single_live_scene(nvmtl_phxn_c *conn, uint32_t ctx_id,
     memcpy(isa_cpu + PROBE_TEX_PS_OFFSET,   k_g1_phase9_textured_ps_isa,    sizeof k_g1_phase9_textured_ps_isa);
     memcpy(isa_cpu + PROBE_RRECT_PS_OFFSET, k_g1_phase9_rounded_rect_ps_isa, sizeof k_g1_phase9_rounded_rect_ps_isa);
     memset(attr_cpu, 0, (size_t)attr_bytes);
+    memset(scratch_cpu, 0, (size_t)PROBE_SCRATCH_BO_BYTES);
     memset(ubo_cpu, 0, (size_t)PROBE_UBO_BO_BYTES);
     memset(set0_cpu, 0, (size_t)PROBE_SET0_BO_BYTES);
     memset(fence_cpu, 0, (size_t)PROBE_FENCE_BO_BYTES);
@@ -1641,6 +1683,8 @@ static int run_single_live_scene(nvmtl_phxn_c *conn, uint32_t ctx_id,
     vas.tex_va[1]       = tex_va[1];
     vas.attr_ring_va    = attr_va;
     vas.attr_ring_bytes = attr_bytes;
+    vas.scratch_va      = scratch_va;
+    vas.scratch_bytes   = (uint32_t)PROBE_SCRATCH_BO_BYTES;
     vas.quad_vs_va      = isa_va + PROBE_QUAD_VS_OFFSET;
     vas.solid_ps_va     = isa_va + PROBE_SOLID_PS_OFFSET;
     vas.tex_ps_va       = isa_va + PROBE_TEX_PS_OFFSET;
@@ -1716,7 +1760,7 @@ static int run_single_live_scene(nvmtl_phxn_c *conn, uint32_t ctx_id,
     }
     const double elapsed_ms = (double)(mono_time_ns() - t0_ns) / 1e6;
 
-    /* 6. Post-submit health snapshot (WindowServer PID + all 5 Phx fault sysctls). */
+    /* 6. Post-submit health snapshot (WindowServer PID + all 7 Phx/PhxAMDFB/VCN fault sysctls). */
     const probe_health_snapshot post = take_health_snapshot();
     if (health_drifted(base_health, &post, "post-submit")) {
         rc = G1_PROBE_EXIT_HEALTH_DRIFT;
@@ -1762,9 +1806,10 @@ cleanup:
     free(sw_ref_buf);
     if (ib_h    && !nvmtl_phxn_c_bo_free(conn, ib_h)    && rc == G1_PROBE_EXIT_OK) rc = G1_PROBE_EXIT_TRANSPORT_BO;
     if (fence_h && !nvmtl_phxn_c_bo_free(conn, fence_h) && rc == G1_PROBE_EXIT_OK) rc = G1_PROBE_EXIT_TRANSPORT_BO;
-    if (set0_h  && !nvmtl_phxn_c_bo_free(conn, set0_h)  && rc == G1_PROBE_EXIT_OK) rc = G1_PROBE_EXIT_TRANSPORT_BO;
-    if (ubo_h   && !nvmtl_phxn_c_bo_free(conn, ubo_h)   && rc == G1_PROBE_EXIT_OK) rc = G1_PROBE_EXIT_TRANSPORT_BO;
-    if (attr_h  && !nvmtl_phxn_c_bo_free(conn, attr_h)  && rc == G1_PROBE_EXIT_OK) rc = G1_PROBE_EXIT_TRANSPORT_BO;
+    if (set0_h    && !nvmtl_phxn_c_bo_free(conn, set0_h)    && rc == G1_PROBE_EXIT_OK) rc = G1_PROBE_EXIT_TRANSPORT_BO;
+    if (ubo_h     && !nvmtl_phxn_c_bo_free(conn, ubo_h)     && rc == G1_PROBE_EXIT_OK) rc = G1_PROBE_EXIT_TRANSPORT_BO;
+    if (scratch_h && !nvmtl_phxn_c_bo_free(conn, scratch_h) && rc == G1_PROBE_EXIT_OK) rc = G1_PROBE_EXIT_TRANSPORT_BO;
+    if (attr_h    && !nvmtl_phxn_c_bo_free(conn, attr_h)    && rc == G1_PROBE_EXIT_OK) rc = G1_PROBE_EXIT_TRANSPORT_BO;
     for (int t = (int)NVMTL_G1_PROBE_MAX_SCENE_TEXTURES - 1; t >= 0; t--) {
         if (tex_h[t] && !nvmtl_phxn_c_bo_free(conn, tex_h[t]) && rc == G1_PROBE_EXIT_OK)
             rc = G1_PROBE_EXIT_TRANSPORT_BO;
