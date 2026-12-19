@@ -309,6 +309,17 @@ int nvmtl_air_nir_compile(const char *ll, const nvmtl_air_nir_opts *opts, nvmtl_
         set_compile_diag(out, "AIR compiler refuses texture/sampler or indirect dispatch (fail closed)");
         return NVMTL_AIR_NIR_ERR_UNSUPPORTED;
     }
+    /* The front end can lower texture2d_array descriptors for offline/static analysis, but the runtime
+     * descriptor path only encodes 2D T#/S# bindings: refuse 2D-array modules fail-closed before dlopen even
+     * when NVMTL_AIR_COMPILER_TEX=1 is set, so Wave 6 only executes pure 2D textures. */
+    if (strstr(ll, "texture2d_array") != NULL) {
+        g_loader.tel.unsupported_fallbacks++;
+        g_loader.tel.fallbacks++;
+        pthread_mutex_unlock(&g_loader.lock);
+        set_err(err, err_len, "AIR texture2d_array descriptors are not supported at runtime (fail closed)");
+        set_compile_diag(out, "AIR texture2d_array descriptors are not supported at runtime (fail closed)");
+        return NVMTL_AIR_NIR_ERR_UNSUPPORTED;
+    }
 
     const char *path = nvmtl_air_nir_dylib_path();
     int st = loader_ensure_locked(path, err, err_len);
