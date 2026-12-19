@@ -129,6 +129,23 @@ uint32_t coherentRefsFor(const FormatDescription &format) {
     return refs;
 }
 
+// The kernel VCN ABI names only the canonical sample-entry FourCCs ('avc1' / 'hvc1'). avc3 /
+// hev1 normalize onto the same VCN contexts after profile validation.
+uint32_t vcnCodecFourcc(Codec codec) {
+    switch (codec) {
+    case Codec::Avc3:
+        return PHXN_VCN_CODEC_AVC1;
+    case Codec::Hev1:
+        return PHXN_VCN_CODEC_HVC1;
+    case Codec::Avc1:
+    case Codec::Hvc1:
+    case Codec::Vp9:
+    case Codec::Av1:
+        return fourcc(codec);
+    }
+    return 0;
+}
+
 } // namespace
 
 CvPixelBufferBackend::CvPixelBufferBackend(VcnTransport &transport, uint32_t waitTimeoutMs)
@@ -143,7 +160,7 @@ int CvPixelBufferBackend::configure(const FormatDescription &format, const Pixel
     if (!planMatches(format, plan))
         return -EINVAL;
     if (plan.format == PixelFormat::P010 &&
-        (format.codec == Codec::Avc1 || format.bitDepth < 10))
+        (format.codec == Codec::Avc1 || format.codec == Codec::Avc3 || format.bitDepth < 10))
         return -EINVAL;
 
     release();
@@ -153,7 +170,7 @@ int CvPixelBufferBackend::configure(const FormatDescription &format, const Pixel
 int CvPixelBufferBackend::configureMock(const FormatDescription &format,
                                         const PixelBufferPlan &plan) {
     VcnCreateContext request{};
-    request.codecFourcc = fourcc(format.codec);
+    request.codecFourcc = vcnCodecFourcc(format.codec);
     request.codedWidth = plan.codedWidth;
     request.codedHeight = plan.codedHeight;
     request.bitDepth = format.bitDepth;
@@ -188,7 +205,7 @@ int CvPixelBufferBackend::configureReal(const FormatDescription &format,
         return -ENOTCONN;
 
     UserClientConfig request{};
-    request.codecFourcc = fourcc(format.codec);
+    request.codecFourcc = vcnCodecFourcc(format.codec);
     request.codedWidth = plan.codedWidth;
     request.codedHeight = plan.codedHeight;
     request.bitDepth = format.bitDepth;
@@ -229,9 +246,11 @@ int CvPixelBufferBackend::configureReal(const FormatDescription &format,
     VideoDecoder::Config decoderConfig{};
     switch (format.codec) {
     case Codec::Avc1:
+    case Codec::Avc3:
         decoderConfig.codec = phx_vcn::Codec::H264;
         break;
     case Codec::Hvc1:
+    case Codec::Hev1:
         decoderConfig.codec = phx_vcn::Codec::Hevc;
         break;
     case Codec::Vp9:

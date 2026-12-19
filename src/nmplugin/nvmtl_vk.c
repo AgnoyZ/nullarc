@@ -2414,7 +2414,7 @@ int nvmtl_vk_surface_dirty(uint32_t surfaceID, uint32_t plane) { return nvmtl_vk
    that publishes NVAccelSurfaceWait is asked): 0 marked, 1 the lock was taken, -1 refused */
 int nvmtl_vk_surface_dirty_try(uint32_t surfaceID, uint32_t plane) { return nvmtl_vk_surface_mark_newest(surfaceID, plane, 0x40000000u); }
 // Without NVK the mark goes through NMXAccel ('N48N', sandbox-safe IOAccelerator proxy) first,
-// falling back to PhxBringup only if NMXAccel is absent; an older kext refuses the selector and
+// falling back to PhxBringup only when NMXAccel is absent; an older kext refuses the selector and
 // WindowServer keeps waiting for its composites itself.
 static io_connect_t g_phx_mark_conn;
 static pthread_once_t g_phx_mark_once = PTHREAD_ONCE_INIT;
@@ -2428,9 +2428,11 @@ static void nvmtl_phx_mark_open(void)
         IOObjectRelease(s);
         if (kr == KERN_SUCCESS && g_phx_mark_conn) return;
         g_phx_mark_conn = 0;
-        // If NMXAccel exists but rejected the open with kIOReturnNotPermitted, do not fall through
-        // to a doomed direct PhxBringup open that spams sandbox denials.
-        if (i == 0 && kr == kIOReturnNotPermitted) return;
+        // NMXAccel is present: never fall through to a direct PhxBringup open (a doomed
+        // iokit-open-user-client IOAccelPhxNativeClient that the sandbox denies -- e.g.
+        // kIOReturnNotPermitted -- in VTDecoderXPCService / WebKit.GPU). Fall back to PhxBringup
+        // only when NMXAccel is absent.
+        if (i == 0) return;
     }
 }
 // WindowServer completion mark (NVAccel nvSurfGpuEscape), on NVK's surface escape or PhxBringup's: 0 = the kernel took it

@@ -33,10 +33,13 @@ namespace vt {
 
 class Backend;
 
-// CMVideoCodecType values, spelled as four-character codes.
+// CMVideoCodecType values, spelled as four-character codes. Avc3 and Hev1 are the in-band
+// parameter-set sample-entry variants of H.264 and HEVC (HLS / fragmented MP4).
 enum class Codec : uint32_t {
     Avc1 = 0x61766331u,  // 'avc1'
+    Avc3 = 0x61766333u,  // 'avc3'
     Hvc1 = 0x68766331u,  // 'hvc1'
+    Hev1 = 0x68657631u,  // 'hev1'
     Vp9  = 0x76703039u,  // 'vp09'
     Av1  = 0x61763031u,  // 'av01'
 };
@@ -88,6 +91,9 @@ struct FormatDescription {
     uint8_t bitDepth = 8;
     uint8_t chromaFormat = 1;  // 1 = 4:2:0
     uint8_t nalLengthSize = 4; // AVCC/HVCC length prefix (1, 2 or 4 bytes)
+    // avc3 / hev1 sample entries may carry SPS/PPS (or VPS/SPS/PPS) in-band in the elementary
+    // stream instead of only in an out-of-band avcC / hvcC record; avc1 / hvc1 require out-of-band.
+    bool inBandParameterSets = false;
     // Reference frames the stream can hold (H.264 max_num_ref_frames, HEVC
     // sps_max_dec_pic_buffering_minus1 + 1). 0 = not parsed; the real path then assumes one.
     uint32_t maxRefFrames = 0;
@@ -133,9 +139,9 @@ private:
     std::vector<DecoderRegistration> entries_;
 };
 
-// Adds the decoders the VCN 4.0.2 stack can back today (H.264 Baseline/Main/High, HEVC Main,
-// HEVC Main10, VP9 Profile 0 8-bit, VP9 Profile 2 10-bit, AV1 Main 8-bit, AV1 Main 10-bit), all
-// using `factory`. Returns false if any registration is refused.
+// Adds the decoders the VCN 4.0.2 stack can back today (H.264 Baseline/Main/High for avc1 and
+// avc3, HEVC Main / Main10 for hvc1 and hev1, VP9 Profile 0 8-bit, VP9 Profile 2 10-bit, AV1 Main
+// 8-bit, AV1 Main 10-bit), all using `factory`. Returns false if any registration is refused.
 bool addVcnDecoderSet(Registry &registry, const BackendFactory &factory);
 
 // The linear layout the existing decoders allocate: width*bytes-per-sample rounded up to 256,

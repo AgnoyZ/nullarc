@@ -777,7 +777,9 @@ static void testConstructorRegistrationGuard(void) {
 }
 
 int main(void) {
+    unsetenv("NVMTL_VCNVT");
     unsetenv("NVMTL_VCN_VT");
+    unsetenv("NMXVT");
     unsetenv("PHXVCNVT_REAL");
     unsetenv("PHXVCNVT_NO_VP9");
     unsetenv("PHXVCNVT_NO_AV1");

@@ -7,9 +7,10 @@
 //  this decoder above the software decoders.
 //
 //  What is real here: codec/profile filtering from the bitstream parameter sets (H.264 Baseline /
-//  Main / High 8-bit 4:2:0 and HEVC Main / Main10, declining 4:2:2, 4:4:4, 12-bit and everything
-//  that is not avc1/hvc1) and registration. The decoder object itself is phxvcnvt_decoder.mm: a
-//  real CMBaseObject/VTVideoDecoder driven by the routing Session and a VcnTransport.
+//  Main / High 8-bit 4:2:0 for avc1/avc3 and HEVC Main / Main10 for hvc1/hev1, declining 4:2:2,
+//  4:4:4, 12-bit and everything outside those codecs) and registration. The decoder object itself
+//  is phxvcnvt_decoder.mm: a real CMBaseObject/VTVideoDecoder driven by the routing Session and a
+//  VcnTransport.
 //
 //  Fail-closed: the create-instance function returns kVTCouldNotFindVideoDecoderErr when no
 //  transport is available (production has none until the M2 user client), so VideoToolbox falls

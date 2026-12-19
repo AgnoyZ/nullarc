@@ -88,8 +88,12 @@ const char *codecName(Codec codec) {
     switch (codec) {
     case Codec::Avc1:
         return "avc1";
+    case Codec::Avc3:
+        return "avc3";
     case Codec::Hvc1:
         return "hvc1";
+    case Codec::Hev1:
+        return "hev1";
     case Codec::Vp9:
         return "vp09";
     case Codec::Av1:
@@ -177,10 +181,14 @@ bool FormatDescription::valid() const {
         return false;
     if (bitDepth == 0 || bitDepth > 16)
         return false;
+    // avc1 / hvc1 are out-of-band sample entries (avcC / hvcC only); only avc3 / hev1 may carry
+    // parameter sets in-band.
+    if ((codec == Codec::Avc1 || codec == Codec::Hvc1) && inBandParameterSets)
+        return false;
     if (isH264Profile(profile))
-        return codec == Codec::Avc1;
+        return codec == Codec::Avc1 || codec == Codec::Avc3;
     if (isHevcProfile(profile))
-        return codec == Codec::Hvc1;
+        return codec == Codec::Hvc1 || codec == Codec::Hev1;
     if (isVp9Profile(profile))
         return codec == Codec::Vp9;
     if (isAv1Profile(profile))
@@ -193,7 +201,8 @@ int Registry::add(const DecoderRegistration &registration) {
         registration.maxBitDepth == 0 || registration.maxWidth == 0 || registration.maxHeight == 0 ||
         registration.rating < 0)
         return -EINVAL;
-    if (registration.codec != Codec::Avc1 && registration.codec != Codec::Hvc1 &&
+    if (registration.codec != Codec::Avc1 && registration.codec != Codec::Avc3 &&
+        registration.codec != Codec::Hvc1 && registration.codec != Codec::Hev1 &&
         registration.codec != Codec::Vp9 && registration.codec != Codec::Av1)
         return -EINVAL;
     for (const DecoderRegistration &entry : entries_) {
@@ -223,7 +232,7 @@ RouteResult Registry::route(const FormatDescription &format) const {
         if (format.codedWidth > entry.maxWidth || format.codedHeight > entry.maxHeight)
             continue;
         if (entry.outputFormat == PixelFormat::P010 &&
-            (format.codec == Codec::Avc1 || format.bitDepth < 10))
+            (format.codec == Codec::Avc1 || format.codec == Codec::Avc3 || format.bitDepth < 10))
             continue;
         if (entry.outputFormat == PixelFormat::Nv12 && format.bitDepth > 10)
             continue;
@@ -277,6 +286,13 @@ bool addVcnDecoderSet(Registry &registry, const BackendFactory &factory) {
            add("org.nullarc.vt.vcn.av1.main8", Codec::Av1, profileBit(Profile::Av1Main), 8,
                8192, 8192, PixelFormat::Nv12) &&
            add("org.nullarc.vt.vcn.av1.main10", Codec::Av1, profileBit(Profile::Av1Main), 10,
+               8192, 8192, PixelFormat::P010) &&
+           // In-band HLS/fMP4 sample entries (avc3 / hev1), mirroring NMXVT_Register().
+           add("org.nullarc.vt.vcn.avc3", Codec::Avc3, avcProfiles, 8, 4096, 4096,
+               PixelFormat::Nv12) &&
+           add("org.nullarc.vt.vcn.hev1", Codec::Hev1, profileBit(Profile::HevcMain), 8, 8192, 8192,
+               PixelFormat::Nv12) &&
+           add("org.nullarc.vt.vcn.hev1.main10", Codec::Hev1, profileBit(Profile::HevcMain10), 10,
                8192, 8192, PixelFormat::P010);
 }
 
@@ -286,7 +302,7 @@ bool computePixelBufferPlan(const FormatDescription &format, PixelFormat pixelFo
     if (!format.valid())
         return false;
     if (pixelFormat == PixelFormat::P010 &&
-        (format.codec == Codec::Avc1 || format.bitDepth < 10))
+        (format.codec == Codec::Avc1 || format.codec == Codec::Avc3 || format.bitDepth < 10))
         return false;
     if (pixelFormat == PixelFormat::Nv12 && format.bitDepth > 10)
         return false;
@@ -301,8 +317,8 @@ bool computePixelBufferPlan(const FormatDescription &format, PixelFormat pixelFo
     // Decoders align the coded height to 32 for H.264/8-bit HEVC and to 64 for 10-bit HEVC, VP9 and
     // AV1 (Mesa ac_vcn_dec_dpb_alignment), whether 10-bit is kept as P010 or dithered into NV12.
     const uint32_t heightAlignment =
-        ((format.codec == Codec::Hvc1 && format.bitDepth == 10) || format.codec == Codec::Vp9 ||
-         format.codec == Codec::Av1)
+        (((format.codec == Codec::Hvc1 || format.codec == Codec::Hev1) && format.bitDepth == 10) ||
+         format.codec == Codec::Vp9 || format.codec == Codec::Av1)
             ? 64u
             : 32u;
     uint64_t alignedHeight = 0;
