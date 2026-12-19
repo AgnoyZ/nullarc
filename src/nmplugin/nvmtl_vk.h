@@ -50,7 +50,7 @@ typedef struct { void *rp; void *pipe; void *layout; int has_depth; uint32_t dfm
     void *mod; uint32_t nvar, capvar; struct nvmtl_cvar { uint32_t l[3]; void *pipe; } *var;
     uint32_t vin_mask;
     uint32_t samples;
-    uint32_t tess, tess_n, tess_cpidx, tess_nvb, tess_vb[8];
+    uint32_t tess, tess_n, tess_fsz, tess_stepfn, tess_cpidx, tess_nvb, tess_vb[8];
     uint32_t ncol, cfmts[NVMTL_NCOL], has_stencil, rmask;
     void **rpx; uint32_t *rpxk, nrpx, crpx;
     uint32_t vin_dyn, vin_stride[32];
@@ -339,6 +339,7 @@ int nvmtl_vk_pipeline_create_blend(const void *vs, size_t vn, const void *fs, si
 #define NVMTL_NVIN 31
 _Static_assert(NVMTL_NVIN <= 32, "nvk_pipeline.vin_stride and every vin mask hold 32 buffer indices");
 #define NVMTL_STRIDE_DYNAMIC 0xFFFFFFFFu
+#define NVMTL_TESS_VIN_DEFINED
 typedef struct { uint32_t nattr; struct { uint32_t location, buffer, mtlfmt, offset; } attr[NVMTL_NVIN];
                  struct { uint32_t stride, step, rate; } layout[NVMTL_NVIN]; } nvk_vertex_input;
 #define NVMTL_TESS_DESC_DEFINED
