@@ -65,6 +65,7 @@ class FakeSystem:
         faults: dict[str, int | None] | None = None,
         vcn_decodes: int = 10,
         vcn_encodes: int = 4,
+        vcn_gpuvm_bos: int | None = 0,
         stapm_cur: int = 35,
         gfx_temp_centi: int = 4500,
         soc_temp_centi: int = 4600,
@@ -86,6 +87,7 @@ class FakeSystem:
             self.faults.update(faults)
         self.vcn_decodes = vcn_decodes
         self.vcn_encodes = vcn_encodes
+        self.vcn_gpuvm_bos = vcn_gpuvm_bos
         self.stapm_cur = stapm_cur
         self.gfx_temp_centi = gfx_temp_centi
         self.soc_temp_centi = soc_temp_centi
@@ -142,6 +144,10 @@ class FakeSystem:
                 "debug.phxfb_zc_flips": self.zc_flips,
                 "debug.phxfb_hwcursor": 1,
             }
+            if key == "debug.phx_vcn_gpuvm_bos":
+                if self.vcn_gpuvm_bos is None:
+                    return cm.CmdResult(argv_t, 1, "", "unknown oid")
+                return cm.CmdResult(argv_t, 0, str(self.vcn_gpuvm_bos), "")
             if key in mapping:
                 return cm.CmdResult(argv_t, 0, str(mapping[key]), "")
             return cm.CmdResult(argv_t, 1, "", "unknown oid")
@@ -518,6 +524,219 @@ class TestInventoryDryRunAndGatedRun(unittest.TestCase):
         self.assertIn("NVMTL_COMPUTE_WAVE_SIZE=32", out_dry.getvalue())
         self.assertIn("RADV_PERFTEST=cswave32", out_dry.getvalue())
         self.assertEqual(fake.invoked_workloads, [])
+
+        out_dry_json = io.StringIO()
+        with redirect_stdout(out_dry_json):
+            rc3 = cm.main(["--dry-run", "--json"], runner=runner)
+        self.assertEqual(rc3, 0)
+        dry_payload = json.loads(out_dry_json.getvalue())
+        self.assertEqual(dry_payload["mode"], "dry-run")
+        self.assertEqual(fake.invoked_workloads, [])
+
+    def test_4k_vcn_probe_self_contained_without_skip_encode_and_bo_drain_settle(self) -> None:
+        sleeps: list[float] = []
+
+        def vcn_4k_self_contained(fs: FakeSystem, argv: tuple[str, ...], env: dict[str, str] | None) -> cm.CmdResult:
+            fs.vcn_decodes += 96
+            fs.vcn_encodes += 51
+            # Simulate transient BO in-flight that drains during post_settle_sec.
+            fs.vcn_gpuvm_bos = 2
+            return cm.CmdResult(argv, 0, "vcn_media_probe: live OK (0 failures)", "")
+
+        def drain_on_settle(sec: float) -> None:
+            sleeps.append(sec)
+            fake.vcn_gpuvm_bos = 0
+
+        fake = FakeSystem(on_workload=vcn_4k_self_contained, vcn_gpuvm_bos=0)
+        runner = self._runner(fake)
+
+        # Dry-run without --media-file must NOT pass --skip-encode.
+        dry = cm.build_dry_run_report(runner, suite="video", case_ids=["video_vcn_probe_4k_hevc_main10"])
+        self.assertEqual(len(dry["cases"]), 1)
+        dry_cmd = dry["cases"][0]["command"]
+        self.assertNotIn("--skip-encode", dry_cmd)
+        self.assertIn("--width", dry_cmd)
+        self.assertIn("3840", dry_cmd)
+        self.assertIn("--height", dry_cmd)
+        self.assertIn("2160", dry_cmd)
+        self.assertIn("--expect-pool-mib", dry_cmd)
+        self.assertIn("128", dry_cmd)
+
+        res = cm.run_live_suite(
+            runner,
+            suite="video",
+            i_understand_live_gpu=True,
+            case_ids=["video_vcn_probe_4k_hevc_main10"],
+            sleep_fn=drain_on_settle,
+        )
+        self.assertTrue(res["passed"])
+        self.assertEqual(res["counts"]["PASS"], 1)
+        self.assertEqual(len(fake.invoked_workloads), 1)
+        invoked_argv = fake.invoked_workloads[0][0]
+        self.assertNotIn("--skip-encode", invoked_argv)
+        self.assertIn("3840", invoked_argv)
+        self.assertIn("2160", invoked_argv)
+        self.assertGreaterEqual(len(sleeps), 1)
+        self.assertGreater(sleeps[0], 0.0)
+        self.assertEqual(res["cases"][0]["watchdog"]["vcn_decodes_delta"], 96)
+        self.assertEqual(res["cases"][0]["watchdog"]["vcn_encodes_delta"], 51)
+        self.assertEqual(res["cases"][0]["watchdog"]["vcn_gpuvm_bos_delta"], 0)
+
+    def test_4k_vcn_probe_keeps_skip_encode_only_with_media_file_and_detects_bo_leak(self) -> None:
+        clip = self.repo / "sample_4k.mov"
+        clip.write_bytes(b"fake-mov")
+
+        def vcn_4k_with_bo_leak(fs: FakeSystem, argv: tuple[str, ...], env: dict[str, str] | None) -> cm.CmdResult:
+            fs.vcn_decodes += 15
+            fs.vcn_gpuvm_bos = 3  # Never drains
+            return cm.CmdResult(argv, 0, "vcn_media_probe: live OK (0 failures)", "")
+
+        fake = FakeSystem(on_workload=vcn_4k_with_bo_leak, vcn_gpuvm_bos=0)
+        runner = self._runner(fake)
+
+        dry = cm.build_dry_run_report(
+            runner,
+            suite="video",
+            case_ids=["video_vcn_probe_4k_hevc_main10"],
+            media_file=str(clip),
+        )
+        dry_cmd = dry["cases"][0]["command"]
+        self.assertIn("--skip-encode", dry_cmd)
+        self.assertIn("--input", dry_cmd)
+        self.assertIn(str(clip), dry_cmd)
+
+        res = cm.run_live_suite(
+            runner,
+            suite="video",
+            i_understand_live_gpu=True,
+            case_ids=["video_vcn_probe_4k_hevc_main10"],
+            media_file=str(clip),
+            sleep_fn=lambda _s: None,
+        )
+        self.assertFalse(res["passed"])
+        self.assertEqual(res["cases"][0]["status"], "FAIL")
+        self.assertIn("--skip-encode", fake.invoked_workloads[0][0])
+        self.assertIn("--input", fake.invoked_workloads[0][0])
+        self.assertIn(str(clip), fake.invoked_workloads[0][0])
+        self.assertTrue(any("vcn_gpuvm_bos_delta" in f for f in res["cases"][0]["failures"]))
+
+    def test_uuremote_observer_idle_skips_cleanly_fault_fails_active_passes(self) -> None:
+        # 1. Idle UURemote (0 VCN delta, 0 faults) -> SKIPPED (interactive_stream_required), suite still passes.
+        fake_idle = FakeSystem()
+        runner_idle = self._runner(fake_idle)
+        res_idle = cm.run_live_suite(
+            runner_idle,
+            suite="video",
+            i_understand_live_gpu=True,
+            case_ids=["video_uuremote_vcn_observer"],
+            observe_sec=0.0,
+        )
+        self.assertTrue(res_idle["passed"])
+        self.assertFalse(res_idle["aborted"])
+        self.assertEqual(res_idle["counts"]["SKIPPED"], 1)
+        self.assertEqual(res_idle["counts"]["FAIL"], 0)
+        self.assertEqual(res_idle["cases"][0]["status"], "SKIPPED")
+        self.assertEqual(res_idle["cases"][0]["skip_code"], "interactive_stream_required")
+        self.assertIn("interactive_stream_required", res_idle["cases"][0]["reason"])
+
+        # 2. Idle UURemote WITH --require-interactive -> FAIL (explicit enforcement).
+        res_req = cm.run_live_suite(
+            runner_idle,
+            suite="video",
+            i_understand_live_gpu=True,
+            case_ids=["video_uuremote_vcn_observer"],
+            observe_sec=0.0,
+            require_interactive=True,
+        )
+        self.assertFalse(res_req["passed"])
+        self.assertEqual(res_req["cases"][0]["status"], "FAIL")
+        self.assertTrue(any("vcn_decodes+encodes_delta=0" in f for f in res_req["cases"][0]["failures"]))
+
+        # 3. Idle UURemote WITH a VCN error/fault -> FAIL + abort immediately (never masked as SKIPPED).
+        fake_fault = FakeSystem()
+
+        def inject_vcn_err(_sec: float) -> None:
+            fake_fault.faults["debug.phx_vcn_errors"] = 1
+
+        res_fault = cm.run_live_suite(
+            self._runner(fake_fault),
+            suite="video",
+            i_understand_live_gpu=True,
+            case_ids=["video_uuremote_vcn_observer"],
+            observe_sec=0.1,
+            sleep_fn=inject_vcn_err,
+        )
+        self.assertFalse(res_fault["passed"])
+        self.assertTrue(res_fault["aborted"])
+        self.assertEqual(res_fault["cases"][0]["status"], "FAIL")
+        self.assertTrue(any("debug.phx_vcn_errors" in f for f in res_fault["cases"][0]["failures"]))
+
+        # 4. Active UURemote stream (VCN decodes increment, 0 faults) -> PASS.
+        fake_active = FakeSystem()
+
+        def simulate_stream(_sec: float) -> None:
+            fake_active.vcn_decodes += 60
+
+        res_active = cm.run_live_suite(
+            self._runner(fake_active),
+            suite="video",
+            i_understand_live_gpu=True,
+            case_ids=["video_uuremote_vcn_observer"],
+            observe_sec=0.1,
+            sleep_fn=simulate_stream,
+        )
+        self.assertTrue(res_active["passed"])
+        self.assertEqual(res_active["counts"]["PASS"], 1)
+        self.assertEqual(res_active["cases"][0]["status"], "PASS")
+        self.assertEqual(res_active["cases"][0]["watchdog"]["vcn_decodes_delta"], 60)
+
+    def test_probe_dir_and_staged_build_discovery(self) -> None:
+        # Remove probes from repo/build and stage them in an explicit --probe-dir + build-wave5.
+        for rel in (
+            "build/tools/native_compute_metal_e2e",
+            "build/native_render_g0_probe",
+        ):
+            (self.repo / rel).unlink()
+
+        staged_dir = pathlib.Path(self._tmp.name) / "staged_probes"
+        staged_dir.mkdir()
+        staged_e2e = staged_dir / "native_compute_metal_e2e"
+        staged_e2e.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        staged_vcn = staged_dir / "vcn_media_probe"
+        staged_vcn.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+
+        wave5_dir = self.repo / "build-wave5"
+        wave5_dir.mkdir()
+        wave5_g0 = wave5_dir / "native_render_g0_probe"
+        wave5_g0.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+
+        discovered = cm.discover_default_probe_dirs(str(self.repo))
+        self.assertIn(str(wave5_dir.resolve()), discovered)
+
+        fake = FakeSystem()
+        runner = cm.CommandRunner(
+            root=str(self.root),
+            repo_root=str(self.repo),
+            probe_dirs=(str(staged_dir),) + discovered,
+            exec_fn=fake.exec_fn,
+            which_fn=fake.which,
+        )
+
+        dry = cm.build_dry_run_report(
+            runner,
+            suite="all",
+            case_ids=["compute_metal_e2e_radv", "render_native_g0_probe", "video_vcn_probe_4k_hevc_main10"],
+        )
+        by_id = {c["case_id"]: c for c in dry["cases"]}
+        self.assertTrue(by_id["compute_metal_e2e_radv"]["available"])
+        self.assertIn(str(staged_e2e.resolve()), by_id["compute_metal_e2e_radv"]["command"])
+        self.assertTrue(by_id["render_native_g0_probe"]["available"])
+        self.assertIn(str(wave5_g0.resolve()), by_id["render_native_g0_probe"]["command"])
+        self.assertEqual(
+            by_id["video_vcn_probe_4k_hevc_main10"]["env"].get("VCN_MEDIA_PROBE_BIN"),
+            str(staged_vcn.resolve()),
+        )
+        self.assertIn("--no-build", by_id["video_vcn_probe_4k_hevc_main10"]["command"])
 
 
 if __name__ == "__main__":
