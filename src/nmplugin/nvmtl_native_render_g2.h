@@ -45,8 +45,13 @@
  *            (R_0286EC/R_0286F0).
  *          - Post-pass DB + CB coherency flush: VGT_FLUSH + CACHE_FLUSH_AND_INV_TS (when
  *            DB active, per Mesa ac_barrier.c:130-133) or FLUSH_AND_INV_CB_META +
- *            FLUSH_AND_INV_CB_DATA_TS (color-only) via PWS RELEASE_MEM (with optional
- *            64-bit EOP fence write) + PWS ACQUIRE_MEM (CP_ME).
+ *            FLUSH_AND_INV_CB_DATA_TS (color-only), followed by a PWS flush RELEASE_MEM
+ *            (PWS_ENABLE=1, DATA_SEL=NONE, zero address/data), a PWS ACQUIRE_MEM (CP_ME),
+ *            and (when fence_va != 0) a separate non-PWS 64-bit EOP fence RELEASE_MEM
+ *            (PWS_ENABLE=0, DATA_SEL=64BIT, BOTTOM_OF_PIPE_TS). Never merged.
+ *          - GFX11 DB SW_MODE audit: gfx11addrlib Gfx11ZSwModeMask allows only
+ *            ADDR_SW_64KB_Z_X (24) / 256KB_Z_X (28); ADDR_SW_LINEAR (0) is unsupported
+ *            for Z/S surfaces. G2 requires 64 KiB-aligned DB VAs and SW_64KB_Z_X (24).
  *       5. Fail-Closed Eligibility Gate, Strict CP Packet Validator, & Software 3D
  *          Depth-Tested MRT Golden Rasterizer for offline bit-exact verification.
  *
@@ -125,6 +130,19 @@ extern "C" {
 
 /* SPI_PS_INPUT_CNTL_0..15 (amdgfxregs.h:11839) */
 #define NVMTL_G2_R_028644_SPI_PS_INPUT_CNTL_0     0x00028644u
+
+/* GFX11 SPI_PS_INPUT_ENA / SPI_PS_INPUT_ADDR hardware invariants (radv_compute_spi_ps_input):
+ *   1. At least one of PERSP_x (0..3), LINEAR_x (4..6), or LINE_STIPPLE_TEX_ENA (7) must be set.
+ *   2. POS_W_FLOAT_ENA (bit 11) requires at least one PERSP_x bit (0..3). */
+#define NVMTL_G2_SPI_PS_PERSP_ANY_MASK            0x0000000Fu
+#define NVMTL_G2_SPI_PS_BARYC_OR_STIPPLE_MASK     0x000000FFu
+#define NVMTL_G2_SPI_PS_POS_W_FLOAT_ENA           (1u << 11)
+
+/* SPI_BARYC_CNTL POS_FLOAT_LOCATION (R_0286E0 bits [17:16], gfx11.json, radv_cmd_buffer.c:4883) */
+#define NVMTL_G2_S_0286E0_POS_FLOAT_LOCATION(x)   (((uint32_t)(x) & 0x3u) << 16)
+#define NVMTL_G2_V_0286E0_POS_FLOAT_LOCATION_CENTER   0u
+#define NVMTL_G2_V_0286E0_POS_FLOAT_LOCATION_CENTROID 1u
+#define NVMTL_G2_V_0286E0_POS_FLOAT_LOCATION_SAMPLE   2u
 
 /* Depth / Stencil (DB) Context Registers (GFX11 layout, amdgfxregs.h:9408-11550, 12877-13075, radv_cmd_buffer.c:5205-5222) */
 #define NVMTL_G2_R_028008_DB_DEPTH_VIEW           0x00028008u /* amdgfxregs.h:9514 */
@@ -330,9 +348,13 @@ extern "C" {
 #define NVMTL_G2_SCISSOR_BR(x, y) \
     (((uint32_t)(x) & 0xFFFFu) | (((uint32_t)(y) & 0xFFFFu) << 16))
 
-/* GFX11 Depth swizzle mode constants (addrtypes.h:227-255) */
-#define NVMTL_G2_ADDR_SW_LINEAR                      0u
-#define NVMTL_G2_ADDR_SW_64KB_Z_X                    24u /* Standard GFX11 tiled Z/S mode */
+/* GFX11 Depth swizzle mode constants (addrtypes.h:227-255).
+ * gfx11addrlib Gfx11ZSwModeMask = (1 << ADDR_SW_64KB_Z_X) | (1 << ADDR_SW_256KB_Z_X);
+ * GFX11 DB hardware does NOT support ADDR_SW_LINEAR (0) for Z/S. G2 supports single-sample
+ * SW_64KB_Z_X (24) with 64 KiB-aligned Z and stencil base VAs. */
+#define NVMTL_G2_ADDR_SW_LINEAR                      0u /* NOT valid for GFX11 DB Z/S */
+#define NVMTL_G2_ADDR_SW_64KB_Z_X                    24u /* Required GFX11 tiled Z/S mode */
+#define NVMTL_G2_DEPTH_BASE_ALIGN                    0x00010000u /* 64 KiB (64KB_Z_X) */
 
 /* ---- Public Enums & Status Codes --------------------------------------------------------------------------------- */
 
@@ -460,12 +482,12 @@ typedef struct {
 
 typedef struct {
     nvmtl_g2_depth_format_t format;           /* NONE, D32F, D24S8, or D32F_S8 */
-    uint64_t                z_gpu_va;         /* 256B-aligned Z plane GPU VA */
-    uint64_t                stencil_gpu_va;   /* 256B-aligned S8 plane GPU VA (required for D24S8/D32F_S8) */
+    uint64_t                z_gpu_va;         /* 64 KiB-aligned Z plane GPU VA (SW_64KB_Z_X) */
+    uint64_t                stencil_gpu_va;   /* 64 KiB-aligned S8 plane GPU VA (SW_64KB_Z_X) */
     uint32_t                width;            /* Must match color targets */
     uint32_t                height;           /* Must match color targets */
-    uint32_t                z_sw_mode;        /* 0 (SW_LINEAR) or 24 (SW_64KB_Z_X) */
-    uint32_t                s_sw_mode;        /* 0 (SW_LINEAR) or 24 (SW_64KB_Z_X) */
+    uint32_t                z_sw_mode;        /* Must be 24 (SW_64KB_Z_X); 0 (linear) rejected on GFX11 */
+    uint32_t                s_sw_mode;        /* Must be 24 (SW_64KB_Z_X); 0 (linear) rejected on GFX11 */
     float                   clear_depth;      /* [0.0..1.0], programmed into DB_DEPTH_CLEAR */
     uint8_t                 clear_stencil;    /* Programmed into DB_STENCIL_CLEAR */
     int                     z_read_only;      /* DB_DEPTH_VIEW.Z_READ_ONLY */
@@ -530,7 +552,7 @@ typedef struct {
     uint32_t                rsrc3;              /* SPI_SHADER_PGM_RSRC3_GS */
     uint32_t                rsrc4;              /* SPI_SHADER_PGM_RSRC4_GS */
     uint32_t                vs_param_exports;   /* 0..32 varyings exported to attribute ring */
-    uint64_t                ubo_va;             /* Optional split VS UBO BDA (written to USER_DATA_GS_0..1) */
+    uint64_t                ubo_va;             /* Optional VS BDA in USER_DATA_GS_0..1 (UBO split or vertex-buffer pointer) */
     uint32_t                user_sgpr_count;    /* 0..16 */
 } nvmtl_g2_vs_desc_t;
 
@@ -547,6 +569,7 @@ typedef struct {
     uint32_t                spi_shader_col_format; /* Per-MRT nibble (bits [3:0]=MRT0 .. [15:12]=MRT3) */
     uint32_t                cb_shader_mask;     /* Per-MRT 4-bit mask (0xF for MRT0, 0xFF for MRT0..1, 0xFFFF for MRT0..3) */
     uint32_t                db_shader_control;  /* 0 -> default EARLY_Z_THEN_LATE_Z (0x10) */
+    uint32_t                spi_baryc_cntl;     /* SPI_BARYC_CNTL (e.g. 0x00020000 POS_FLOAT_LOCATION=SAMPLE) */
     uint32_t                n_ps_input_cntl;    /* 0..16 */
     uint32_t                ps_input_cntl[NVMTL_G2_MAX_PS_INPUT_CNTL];
     uint64_t                ubo_va;             /* Optional split PS UBO BDA (written to USER_DATA_PS_0..1) */
@@ -603,7 +626,7 @@ typedef struct {
     uint32_t                        scratch_waves;      /* Per-SE wave count (0..4095) */
     uint32_t                        scratch_bytes_per_wave; /* Multiple of 256B on GFX11 */
 
-    /* Optional post-pass 64-bit EOP fence write inside RELEASE_MEM */
+    /* Optional separate non-PWS 64-bit EOP fence write RELEASE_MEM (after PWS flush + ACQUIRE) */
     uint64_t                        fence_va;           /* 8B aligned GPU VA (0 = PWS-only EOP) */
     uint64_t                        fence_seq;
 
@@ -653,6 +676,16 @@ typedef struct {
     int         saw_eop_acquire;
     int         saw_eop_fence_write;
     int         saw_db_flush_ts;      /* CACHE_FLUSH_AND_INV_TS or FLUSH_AND_INV_DB_DATA_TS */
+    int         saw_spi_baryc_cntl;
+    uint32_t    spi_baryc_cntl_val;
+    int         saw_spi_ps_input;
+    uint32_t    last_ps_input_ena;
+    uint32_t    last_ps_input_addr;
+    int         saw_ge_pc_alloc;
+    uint32_t    ge_pc_alloc_val;
+    int         saw_eop_after_last_draw;
+    int         saw_acq_after_last_draw;
+    int         saw_fence_after_last_draw;
     uint32_t    first_bad_dw;
     const char *error_reason;
 } nvmtl_g2_validate_info_t;
@@ -711,9 +744,12 @@ nvmtl_g2_status_t nvmtl_g2_emit_pass(nvmtl_gfx11_ib *ib, const nvmtl_g2_pass_des
 
 /* Strict fail-closed GFX11 IP_GFX CP packet-walk validator for G2 3D IBs.
  * Checks packet framing, non-compute, non-legacy-VS, 1x1 VRS & sample-loc reset before first draw,
+ * GFX11 SPI_PS_INPUT_ENA/ADDR invariants (PERSP/LINEAR/STIPPLE required; POS_W requires PERSP),
  * non-zero 48-bit SPI_ATTRIBUTE_RING_BASE when VS exports > 0, CB_TARGET_MASK/CB_SHADER_MASK parity,
- * valid DB_Z_INFO when depth test/write enabled, VGT_INDEX_TYPE preceding PKT3_DRAW_INDEX_2, and
- * post-draw DB+CB flush + EOP PWS fence at tail. */
+ * valid DB_Z_INFO/DB_STENCIL_INFO (format, ITERATE_256=1, SW_MODE!=0 linear) when active,
+ * VGT_INDEX_TYPE preceding PKT3_DRAW_INDEX_2, RELEASE_MEM never merged PWS_ENABLE=1 with
+ * DATA_SEL!=0, and post-draw VGT_FLUSH + PWS flush RELEASE_MEM + PWS ACQUIRE_MEM followed by
+ * separate non-PWS 64-bit EOP fence RELEASE_MEM when required. */
 nvmtl_g2_status_t nvmtl_g2_validate_ib(const uint32_t *ib, size_t ndw,
                                        int require_fence,
                                        nvmtl_g2_validate_info_t *info_out);
