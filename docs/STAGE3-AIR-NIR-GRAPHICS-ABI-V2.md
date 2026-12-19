@@ -89,7 +89,7 @@ All 4 MIT synthetic WindowServer G1 fixtures compiled end-to-end through `nvmtl_
 | `gfx_vs_quad_pos_uv.ll` | NGG-VS (`2`) | 592 B / 148 | 32 | `6` (`attr_ring=2`) | `082C0003 / 0000000D / 003FFFFF / 03800001` | `vs_out_cfg=00000000 pos_fmt=00000004 pa_cl_vs_out=00000000 params=1 attr_ring=1 scratch=2304` | **Exact ISA & RSRC match** |
 | `gfx_ps_solid_color.ll` | PS (`3`) | 56 B / 14 | 32 | `2` | `002C0001 / 00000004 / 007F003F / 00020000` | `ps_in_ena=00000002 ps_in_ctrl=00008000 col_fmt=00000004 cb_mask=0000000F baryc=00020000 db_ctrl=00000010` | **Exact ISA & RSRC match** |
 | `gfx_ps_textured_quad.ll` | PS (`3`) | 268 B / 67 | 32 | `4` (`desc_table=2`) | `022CC001 / 00000009 / 007F003F / 00040000` | `ps_in_ena=00000002 ps_in_ctrl=00008001 col_fmt=00000004 cb_mask=0000000F ps_cntl=1 tex=1 samp=1 scratch=1024` | **Exact ISA & RSRC match** |
-| `gfx_ps_rounded_rect_mask.ll` | PS (`3`) | 248 B / 62 | 32 | `2` | `002CC001 / 00000004 / 007F003F / 00040000` | `ps_in_ena=00000F00 ps_in_ctrl=00008000 col_fmt=00000004 db_ctrl=00000050 discard=1` | **Exact ISA & RSRC match** |
+| `gfx_ps_rounded_rect_mask.ll` | PS (`3`) | 240 B / 60 | 32 | `2` | `002CC001 / 00000004 / 007F003F / 00040000` | `ps_in_ena=00000F02 ps_in_ctrl=00008000 col_fmt=00000004 db_ctrl=00000050 discard=1` | **Exact ISA & RSRC match** |
 
 ### Full Offline Suite Verification
 

@@ -9255,7 +9255,16 @@ air_nir_compile_text(const char *ll, const air_nir_opts *opts, air_nir_shader **
                sh->ps_uses_persp_center = true;
          }
       }
-      /* GFX11 invariant: SPI_PS_INPUT_ENA & SPI_PS_INPUT_ADDR must be non-zero (at least PERSP_CENTER_ENA=0x2). */
+      /* GFX11 SPI_PS_INPUT_ENA / ADDR hardware invariants (aligned with Mesa radv_compute_spi_ps_input):
+       *  1. POS_W_FLOAT_ENA (bit 11) requires at least one PERSP_* barycentric bit (bits 0..3).
+       *  2. Every GFX11 PS must enable at least one of PERSP_* (0..3), LINEAR_* (4..6), or
+       *     LINE_STIPPLE_TEX_ENA (7); POS_*_FLOAT_ENA / FRONT_FACE_ENA alone wedge SPI wave dispatch.
+       * Both fallbacks use PERSP_CENTER_ENA (bit 1) to stay consistent with solid_ps (0x00000002). */
+      enum {
+         AIR_SPI_PS_PERSP_ANY            = 0x000Fu, /* bits 0..3: PERSP_{SAMPLE,CENTER,CENTROID,PULL_MODEL}_ENA */
+         AIR_SPI_PS_BARYC_OR_STIPPLE_ANY = 0x00FFu, /* bits 0..7: PERSP_* | LINEAR_* | LINE_STIPPLE_TEX_ENA */
+         AIR_SPI_PS_POS_W_FLOAT_ENA      = (1u << 11),
+      };
       uint32_t ena = 0;
       if (sh->ps_uses_persp_center)
          ena |= (1u << 1);  /* PERSP_CENTER_ENA */
@@ -9265,8 +9274,10 @@ air_nir_compile_text(const char *ll, const air_nir_opts *opts, air_nir_shader **
          ena |= (1u << 8) | (1u << 9) | (1u << 10) | (1u << 11); /* POS_X/Y/Z/W_FLOAT_ENA */
       if (sh->ps_uses_front_face)
          ena |= (1u << 12); /* FRONT_FACE_ENA */
-      if (ena == 0)
-         ena = (1u << 1);   /* PERSP_CENTER_ENA required non-zero on GFX11 */
+      if ((ena & AIR_SPI_PS_POS_W_FLOAT_ENA) && (ena & AIR_SPI_PS_PERSP_ANY) == 0u)
+         ena |= (1u << 1);  /* Rule 1: POS_W_FLOAT_ENA requires a PERSP_* barycentric set */
+      if ((ena & AIR_SPI_PS_BARYC_OR_STIPPLE_ANY) == 0u)
+         ena |= (1u << 1);  /* Rule 2: at least one PERSP_x, LINEAR_x, or LINE_STIPPLE_TEX_ENA bit required */
       sh->ps_input_ena = ena;
       sh->ps_input_addr = ena;
    }

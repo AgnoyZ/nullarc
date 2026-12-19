@@ -124,18 +124,18 @@ static const uint32_t k_g1_phase9_textured_ps_isa[63] = {
 };
 
 /* 4. gfx_ps_rounded_rect_mask.ll (PS, Wave32, 60 dwords / 240 exec B, user_sgpr=2, discard=1, scratch=0)
- *    RSRC: 002CC001 / 00000004 / 007F003F / 00040000 | ps_in_ena=00000F00 db_ctrl=00000050 (KILL_ENABLE)
+ *    RSRC: 002CC001 / 00000004 / 007F003F / 00040000 | ps_in_ena=00000F02 db_ctrl=00000050 (KILL_ENABLE)
  *    ABI:  USER_DATA_PS[0..1] = rounded_rect_params BDA (48B):
  *            float4 geom   = { center_x, center_y, half_w, half_h }
  *            float4 rad_aa = { radius_px, inv_aa_width, 0, 0 }
  *            float4 color  = { r, g, b, a } (unpremultiplied; PS premultiplies by a * sdf_cov) */
 static const uint32_t k_g1_phase9_rounded_rect_ps_isa[60] = {
-    0xBE82007Eu, 0xBEFE1C7Eu, 0x7E040280u, 0xBF850002u, 0xDC5E0000u, 0x04000002u,
-    0xDC5E0010u, 0x08000002u, 0xDC5E0020u, 0x0C000002u, 0xBE83007Eu, 0xBF890BF7u,
-    0x0A080104u, 0xBF8907F7u, 0xC94C1106u, 0x06040305u, 0x080E1107u, 0xBF8700A2u,
-    0xD5040104u, 0x02020D04u, 0xD5040105u, 0x02020F05u, 0xCA940A80u, 0x06020880u,
-    0xD65E0004u, 0x02020B04u, 0xBF870092u, 0x10060703u, 0x56060D06u, 0xBF8700B1u,
-    0x7E066703u, 0xBF880FFFu, 0x06060903u, 0x0A100708u, 0xBF870091u, 0x081010F0u,
+    0xBE82007Eu, 0xBEFE1C7Eu, 0x7E000280u, 0xBF850002u, 0xDC5E0000u, 0x04000000u,
+    0xDC5E0010u, 0x08000000u, 0xDC5E0020u, 0x0C000000u, 0xBE83007Eu, 0xBF890BF7u,
+    0x0A080504u, 0xBF8907F7u, 0xC94C1106u, 0x06040705u, 0x080E1107u, 0xBF8700A2u,
+    0xD5040104u, 0x02020D04u, 0xD5040105u, 0x02020F05u, 0xCA940A80u, 0x02000880u,
+    0xD65E0004u, 0x02020B04u, 0xBF870092u, 0x10020301u, 0x56020502u, 0xBF8700B1u,
+    0x7E026701u, 0xBF880FFFu, 0x06020901u, 0x0A100308u, 0xBF870091u, 0x081010F0u,
     0xD5088009u, 0x02021109u, 0xBF870001u, 0x7D2C1280u, 0x91027E02u, 0xBF870009u,
     0x987E807Eu, 0xBFA1000Du, 0xBEFE0002u, 0xBF8903F7u, 0x101E130Fu, 0xBF8701B1u,
     0x101C1F0Eu, 0xCC214000u, 0x82021F0Cu, 0xCC224000u, 0x82021F0Du, 0x5E1C1F0Eu,

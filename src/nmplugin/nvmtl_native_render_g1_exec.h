@@ -52,6 +52,15 @@ extern "C" {
 
 /* ---- Additional GFX11 Registers & Bitfields verified against Mesa amdgfxregs.h / amd_cp_packets_gfx11.h ---------- */
 
+/* SPI_PS_INPUT_ENA / SPI_PS_INPUT_ADDR GFX11 hardware invariant masks
+ * (Mesa src/amd/vulkan/radv_shader.c:3991-4019 radv_compute_spi_ps_input()):
+ *  1. POS_W_FLOAT_ENA (bit 11) requires at least one PERSP_x barycentric bit (0..3).
+ *  2. Every GFX11 PS must enable at least one of PERSP_x (0..3), LINEAR_x (4..6),
+ *     or LINE_STIPPLE_TEX_ENA (7); POS_x/FRONT_FACE alone wedge SPI wave dispatch. */
+#define NVMTL_G1_SPI_PS_PERSP_ANY_MASK              0x0000000Fu
+#define NVMTL_G1_SPI_PS_BARYC_OR_STIPPLE_MASK       0x000000FFu
+#define NVMTL_G1_SPI_PS_POS_W_FLOAT_ENA             (1u << 11)
+
 /* SPI_PS_INPUT_CNTL_0..15 (R_028644 + 4*i, amdgfxregs.h:11839) */
 #define NVMTL_G1_R_028644_SPI_PS_INPUT_CNTL_0       0x00028644u
 #define NVMTL_G1_MAX_PS_INPUT_CNTL                  16u
@@ -330,6 +339,8 @@ typedef struct {
     int                       saw_fence_write;
     int                       saw_vs_wave32;
     int                       saw_ps_wave32;
+    uint32_t                  last_ps_input_ena;
+    uint32_t                  last_ps_input_addr;
     uint32_t                  first_bad_dw;
     const char               *error_reason;
 } nvmtl_g1_exec_validate_info;
