@@ -64,6 +64,7 @@ FAULT_SYSCTLS: tuple[str, ...] = (
 TELEMETRY_SYSCTLS: tuple[str, ...] = (
     "debug.phx_vcn_decodes",
     "debug.phx_vcn_encodes",
+    "debug.phx_vcn_gpuvm_bos",
     "debug.phx_pm_stapm_cur_mw",
     "debug.phx_pm_gfx_temp",
     "debug.phx_pm_soc_temp",
@@ -269,12 +270,16 @@ class CommandRunner:
         *,
         root: str = "/",
         repo_root: str | None = None,
+        probe_dirs: Sequence[str] = (),
         exec_fn: Callable[..., CmdResult] | None = None,
         which_fn: Callable[[str], str | None] | None = None,
     ) -> None:
         self.root = os.path.abspath(root) if root != "/" else "/"
         self.repo_root = os.path.abspath(repo_root) if repo_root else str(
             pathlib.Path(__file__).resolve().parent.parent
+        )
+        self.probe_dirs: tuple[str, ...] = tuple(
+            os.path.realpath(p) for p in probe_dirs if p
         )
         self._exec_fn = exec_fn
         self._which_fn = which_fn or shutil.which
@@ -287,6 +292,31 @@ class CommandRunner:
 
     def repo_path(self, rel_path: str) -> str:
         return os.path.join(self.repo_root, rel_path)
+
+    def resolve_probe_path(self, rel_path: str) -> str | None:
+        """Resolve a repo probe binary or script, honoring ``probe_dirs`` for built probes.
+
+        Only ``build/...`` paths consult ``probe_dirs`` (explicit ``--probe-dir``
+        or auto-discovered staged probe directories). Source/script paths like
+        ``tools/vcn/vcn_media_e2e.sh`` always resolve from ``repo_root``.
+        """
+        direct = self.repo_path(rel_path)
+        if os.path.exists(direct):
+            return direct
+        norm = rel_path.replace("\\", "/")
+        if not norm.startswith("build/"):
+            return None
+        sub = norm[len("build/"):]
+        base = os.path.basename(norm)
+        for pdir in self.probe_dirs:
+            for candidate in (
+                os.path.join(pdir, norm),
+                os.path.join(pdir, sub),
+                os.path.join(pdir, base),
+            ):
+                if os.path.isfile(candidate):
+                    return candidate
+        return None
 
     def which(self, name: str) -> str | None:
         return self._which_fn(name)
@@ -616,6 +646,7 @@ class TelemetrySnapshot:
     zc_flips: int | None
     phx_build: int | None
     phx_boot_state: int | None
+    vcn_gpuvm_bos: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return dataclasses.asdict(self)
@@ -732,6 +763,7 @@ def capture_telemetry_snapshot(runner: CommandRunner) -> TelemetrySnapshot:
         zc_flips=sc.get("debug.phxfb_zc_flips"),
         phx_build=io_props["phx_build"],
         phx_boot_state=io_props["phx_boot_state"],
+        vcn_gpuvm_bos=sc.get("debug.phx_vcn_gpuvm_bos"),
     )
 
 
@@ -746,6 +778,7 @@ class WatchdogVerdict:
     vcn_encodes_delta: int | None
     zc_flips_delta: int | None
     windowserver_pid_changed: bool
+    vcn_gpuvm_bos_delta: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return dataclasses.asdict(self)
@@ -804,6 +837,7 @@ def evaluate_watchdog(pre: TelemetrySnapshot, post: TelemetrySnapshot) -> Watchd
         vcn_encodes_delta=_diff(pre.vcn_encodes, post.vcn_encodes),
         zc_flips_delta=_diff(pre.zc_flips, post.zc_flips),
         windowserver_pid_changed=ws_changed,
+        vcn_gpuvm_bos_delta=_diff(pre.vcn_gpuvm_bos, post.vcn_gpuvm_bos),
     )
 
 
@@ -1076,7 +1110,7 @@ def build_default_matrix() -> tuple[WorkloadCase, ...]:
         WorkloadCase(
             case_id="video_vcn_probe_4k_hevc_main10",
             suite="video",
-            title="VCN 4.0.2 Probe: 4K HEVC Main10 Hardware Decode (Post-P0 Gate)",
+            title="VCN 4.0.2 Probe: 4K HEVC Main10 Hardware Encode+Decode (128 MiB pool)",
             kind="automated",
             command=(
                 "nice",
@@ -1092,7 +1126,6 @@ def build_default_matrix() -> tuple[WorkloadCase, ...]:
                 "2160",
                 "--frames",
                 "15",
-                "--skip-encode",
             ),
             env={"NVMTL_VCNVT": "1", "NVMTL_VCN_VT": "1"},
             requires_wave32=False,
@@ -1101,7 +1134,7 @@ def build_default_matrix() -> tuple[WorkloadCase, ...]:
             required_cli_ids=("xcrun",),
             required_py_ids=(),
             required_repo_paths=("tools/vcn/vcn_media_e2e.sh", "tools/vcn/vcn_media_probe.mm"),
-            build_hint="Run after P0 VCN 4K HEVC Main10 / GPUVM fix lands",
+            build_hint="tools/vcn/vcn_media_e2e.sh --dry-run (builds build/vcn_media_probe offline); optional --media-file enables --skip-encode --input <clip>",
             timeout_sec=180,
             thresholds={
                 "fault_delta_max": 0,
@@ -1109,9 +1142,15 @@ def build_default_matrix() -> tuple[WorkloadCase, ...]:
                 "exit_code": 0,
                 "min_vcn_decodes_delta": 1,
                 "vcn_resets_delta_max": 0,
+                "vcn_bo_drain_max": 0,
+                "post_settle_sec": 1.0,
                 "max_wall_sec": 90.0,
             },
-            notes="Validates 4K UHD VCN decode with zero VCN errors/resets and zero UMA VRAM faults.",
+            notes=(
+                "Self-contained 4K UHD (3840x2160) H.264/HEVC/HEVC Main10 P010 encode+decode "
+                "with 128 MiB pool, post-run settle before BO drain check, zero VCN errors/resets, "
+                "and zero UMA VRAM faults. Passes --skip-encode --input <clip> only when --media-file is supplied."
+            ),
         ),
         WorkloadCase(
             case_id="video_ffmpeg_iina_vt_decode",
@@ -1176,13 +1215,18 @@ def build_default_matrix() -> tuple[WorkloadCase, ...]:
                 "min_vcn_decodes_or_encodes_delta": 1,
                 "vram_leak_max_mib": 64.0,
                 "expected_profile": "strict_sync",
+                "interactive_stream_required": True,
             },
             checklist=(
                 "Confirm /Library/GPUBundles/nvmtl/app-profiles.conf maps UURemote, UURemoteServer, UURemoteHelper, UURemoteService -> strict_sync.",
                 "Connect a 1080p/60 or 120Hz remote stream for 60s while observer polls sysctls.",
                 "Verify debug.phx_vcn_decodes and/or debug.phx_vcn_encodes increment with 0 VCN errors/resets and stable VRAM.",
             ),
-            notes="Read-only observer: captures pre/post telemetry across an active UURemote session without injecting input.",
+            notes=(
+                "Read-only observer: captures pre/post telemetry across an active UURemote session "
+                "without injecting input. Reports SKIPPED (interactive_stream_required) when no active "
+                "remote stream produces VCN activity and 0 faults occurred, unless --require-interactive is set."
+            ),
         ),
         # ---------------- Suite 3: Browser Graphics & Media ---------------- #
         WorkloadCase(
@@ -1518,10 +1562,90 @@ def check_case_availability(
         if not entry or not entry.get("installed"):
             missing.append(f"python:{pid}")
     for rel in case.required_repo_paths:
-        full = runner.repo_path(rel)
-        if not os.path.exists(full):
+        if runner.resolve_probe_path(rel) is None:
             missing.append(f"repo:{rel}")
     return (len(missing) == 0, missing)
+
+
+def discover_default_probe_dirs(repo_root: str) -> tuple[str, ...]:
+    """Auto-discover optional staged probe build directories (Wave 5/4/staging layouts)."""
+    repo = pathlib.Path(repo_root).resolve()
+    candidates: list[pathlib.Path] = [
+        repo / "build",
+        repo / "build" / "tools",
+    ]
+    # Check sibling staged build dirs (e.g. build-wave5, build-wave4, build-staging)
+    # inside repo_root and common /tmp/nullarc-wave* staging dirs if present.
+    if repo.is_dir():
+        try:
+            for entry in sorted(repo.iterdir(), reverse=True):
+                if entry.is_dir() and (
+                    entry.name.startswith("build-wave")
+                    or entry.name.startswith("build_wave")
+                    or entry.name.startswith("build-stag")
+                ):
+                    candidates.append(entry)
+                    tools_sub = entry / "tools"
+                    if tools_sub.is_dir():
+                        candidates.append(tools_sub)
+        except OSError:
+            pass
+
+    discovered: list[str] = []
+    seen: set[str] = set()
+    for path in candidates:
+        try:
+            if path.is_dir():
+                resolved = str(path.resolve())
+                if resolved not in seen:
+                    seen.add(resolved)
+                    discovered.append(resolved)
+        except OSError:
+            continue
+    return tuple(discovered)
+
+
+def _resolve_case_command(
+    case: WorkloadCase,
+    *,
+    runner: CommandRunner,
+    model_path: str | None = None,
+    media_file: str | None = None,
+) -> tuple[list[str], list[str], dict[str, str]]:
+    """Resolve placeholders, probe binary paths, and optional external clip flags."""
+    cmd_resolved, missing_args = _substitute_placeholders(
+        case.command, model_path=model_path, media_file=media_file
+    )
+    extra_env: dict[str, str] = {}
+
+    # Rewrite relative build/... probe paths to the resolved staged/repo binary when present.
+    rewritten: list[str] = []
+    for arg in cmd_resolved:
+        norm = arg.replace("\\", "/")
+        if norm.startswith("build/"):
+            found = runner.resolve_probe_path(norm)
+            if found is not None:
+                direct = runner.repo_path(norm)
+                rewritten.append(arg if os.path.abspath(found) == os.path.abspath(direct) else found)
+            else:
+                rewritten.append(arg)
+        else:
+            rewritten.append(arg)
+
+    # For VCN e2e cases: honor a prebuilt staged vcn_media_probe via VCN_MEDIA_PROBE_BIN
+    # when present in probe_dirs, and for the 4K Main10 case attach --skip-encode --input
+    # ONLY when an explicit --media-file clip was supplied.
+    if case.case_id in ("video_vcn_probe_1080p", "video_vcn_probe_4k_hevc_main10"):
+        prebuilt_vcn = runner.resolve_probe_path("build/vcn_media_probe")
+        if prebuilt_vcn is not None and os.path.isfile(prebuilt_vcn):
+            extra_env["VCN_MEDIA_PROBE_BIN"] = prebuilt_vcn
+            if "--no-build" not in rewritten:
+                rewritten.append("--no-build")
+    if case.case_id == "video_vcn_probe_4k_hevc_main10":
+        if media_file and os.path.isfile(media_file):
+            rewritten.extend(["--skip-encode", "--input", media_file])
+
+    return rewritten, missing_args, extra_env
 
 
 # --------------------------------------------------------------------------- #
@@ -1550,6 +1674,8 @@ def build_dry_run_report(
     *,
     suite: str = "all",
     case_ids: Sequence[str] = (),
+    model_path: str | None = None,
+    media_file: str | None = None,
     app_profiles_path: str = DEFAULT_APP_PROFILES_PATH,
     matrix: Sequence[WorkloadCase] | None = None,
 ) -> dict[str, Any]:
@@ -1583,7 +1709,16 @@ def build_dry_run_report(
         elif case.case_id == "render_windowserver_120hz_soak":
             app_prof = profiles.resolve("WindowServer")
 
-        plan_cases.append(case.to_plan_dict(available=available, missing=missing, app_profile=app_prof))
+        plan_dict = case.to_plan_dict(available=available, missing=missing, app_profile=app_prof)
+        cmd_resolved, _, extra_env = _resolve_case_command(
+            case, runner=runner, model_path=model_path, media_file=media_file
+        )
+        plan_dict["command"] = cmd_resolved
+        if extra_env:
+            merged_env = dict(plan_dict["env"])
+            merged_env.update(extra_env)
+            plan_dict["env"] = merged_env
+        plan_cases.append(plan_dict)
 
     return {
         "schema": SCHEMA_VERSION,
@@ -1663,6 +1798,7 @@ def run_live_suite(
     observe_sec: float = 5.0,
     model_path: str | None = None,
     media_file: str | None = None,
+    require_interactive: bool = False,
     app_profiles_path: str = DEFAULT_APP_PROFILES_PATH,
     matrix: Sequence[WorkloadCase] | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
@@ -1736,8 +1872,8 @@ def run_live_suite(
         available, missing = check_case_availability(
             case, runner=runner, gui_apps=gui_map, cli_tools=cli_map, py_modules=py_map
         )
-        cmd_resolved, missing_args = _substitute_placeholders(
-            case.command, model_path=model_path, media_file=media_file
+        cmd_resolved, missing_args, extra_env = _resolve_case_command(
+            case, runner=runner, model_path=model_path, media_file=media_file
         )
         all_missing = missing + missing_args
         if all_missing:
@@ -1778,6 +1914,7 @@ def run_live_suite(
         if case.kind == "automated":
             run_env = dict(os.environ)
             run_env.update(case.env)
+            run_env.update(extra_env)
             cmd_res = runner.run(cmd_resolved, env=run_env, timeout=float(case.timeout_sec), cwd=runner.repo_root)
             cmd_rc = cmd_res.rc
             stdout = cmd_res.stdout
@@ -1788,12 +1925,19 @@ def run_live_suite(
                 sleep_fn(observe_sec)
 
         wall_sec = round(time.monotonic() - t0, 4)
+
+        # Optional post-run settle wait before reading final BO / VRAM / fault counters.
+        post_settle = float(case.thresholds.get("post_settle_sec") or 0.0)
+        if post_settle > 0.0:
+            sleep_fn(post_settle)
+
         post = capture_telemetry_snapshot(runner)
         verdict = evaluate_watchdog(pre, post)
         metrics = _extract_metrics_from_output(stdout, stderr)
         metrics["wall_sec"] = wall_sec
 
         case_failures: list[str] = []
+        skip_reason: str | None = None
         if not verdict.passed:
             case_failures.extend(verdict.reasons)
         if case.kind == "automated" and cmd_rc != case.thresholds.get("exit_code", 0):
@@ -1810,14 +1954,35 @@ def run_live_suite(
                     f"vcn_decodes_delta={verdict.vcn_decodes_delta} < {min_vcn_dec}"
                 )
 
+        vcn_bo_drain_max = case.thresholds.get("vcn_bo_drain_max")
+        if vcn_bo_drain_max is not None and verdict.vcn_gpuvm_bos_delta is not None:
+            if verdict.vcn_gpuvm_bos_delta > int(vcn_bo_drain_max):
+                case_failures.append(
+                    f"vcn_gpuvm_bos_delta=+{verdict.vcn_gpuvm_bos_delta} > {vcn_bo_drain_max} (VCN BO drain leak)"
+                )
+
         min_vcn_any = case.thresholds.get("min_vcn_decodes_or_encodes_delta")
         if min_vcn_any is not None:
             dec_d = verdict.vcn_decodes_delta or 0
             enc_d = verdict.vcn_encodes_delta or 0
-            if (verdict.vcn_decodes_delta is None and verdict.vcn_encodes_delta is None) or (dec_d + enc_d) < int(min_vcn_any):
-                case_failures.append(
-                    f"vcn_decodes+encodes_delta={dec_d + enc_d} < {min_vcn_any}"
-                )
+            no_vcn_activity = (
+                verdict.vcn_decodes_delta is None and verdict.vcn_encodes_delta is None
+            ) or (dec_d + enc_d) < int(min_vcn_any)
+            if no_vcn_activity:
+                if (
+                    case.thresholds.get("interactive_stream_required")
+                    and not require_interactive
+                    and verdict.passed
+                ):
+                    skip_reason = (
+                        "interactive_stream_required: no active remote stream detected "
+                        f"(vcn_decodes+encodes_delta={dec_d + enc_d}, 0 faults; "
+                        "pass --require-interactive to enforce active stream)"
+                    )
+                else:
+                    case_failures.append(
+                        f"vcn_decodes+encodes_delta={dec_d + enc_d} < {min_vcn_any}"
+                    )
 
         min_zc_flips = case.thresholds.get("min_zc_flips_delta")
         if min_zc_flips is not None:
@@ -1854,24 +2019,31 @@ def run_live_suite(
         if zc_req is not None and post.zc_enabled != zc_req:
             case_failures.append(f"debug.phxfb_zerocopy={post.zc_enabled} (expected {zc_req})")
 
-        status = "PASS" if not case_failures else "FAIL"
-        results.append(
-            {
-                "case_id": case.case_id,
-                "suite": case.suite,
-                "title": case.title,
-                "kind": case.kind,
-                "status": status,
-                "exit_code": cmd_rc,
-                "metrics": metrics,
-                "watchdog": verdict.to_dict(),
-                "pre": pre.to_dict(),
-                "post": post.to_dict(),
-                "failures": case_failures,
-                "stdout_tail": stdout[-500:] if stdout else "",
-                "stderr_tail": stderr[-500:] if stderr else "",
-            }
-        )
+        if case_failures:
+            status = "FAIL"
+        elif skip_reason is not None:
+            status = "SKIPPED"
+        else:
+            status = "PASS"
+        result_entry: dict[str, Any] = {
+            "case_id": case.case_id,
+            "suite": case.suite,
+            "title": case.title,
+            "kind": case.kind,
+            "status": status,
+            "exit_code": cmd_rc,
+            "metrics": metrics,
+            "watchdog": verdict.to_dict(),
+            "pre": pre.to_dict(),
+            "post": post.to_dict(),
+            "failures": case_failures,
+            "stdout_tail": stdout[-500:] if stdout else "",
+            "stderr_tail": stderr[-500:] if stderr else "",
+        }
+        if skip_reason is not None:
+            result_entry["reason"] = skip_reason
+            result_entry["skip_code"] = "interactive_stream_required"
+        results.append(result_entry)
 
         if verdict.abort_remaining:
             aborted = True
@@ -2160,14 +2332,42 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Observation window in seconds for observer/soak cases during --run (default: 5.0).",
     )
     parser.add_argument("--model-path", default=None, help="Optional GGUF model path for llama-bench case.")
-    parser.add_argument("--media-file", default=None, help="Optional media clip path for ffmpeg VT case.")
+    parser.add_argument("--media-file", default=None, help="Optional media clip path for ffmpeg VT and 4K VCN decode cases.")
+    parser.add_argument(
+        "--probe-dir",
+        action="append",
+        default=[],
+        help=(
+            "Additional directory to search for prebuilt/staged probe binaries "
+            "(repeatable; checked before auto-discovered staged build directories)."
+        ),
+    )
+    parser.add_argument(
+        "--require-interactive",
+        action="store_true",
+        help=(
+            "Fail interactive stream observer cases (e.g. video_uuremote_vcn_observer) "
+            "instead of reporting SKIPPED when no active remote stream activity is observed."
+        ),
+    )
     parser.add_argument(
         "--app-profiles",
         default=DEFAULT_APP_PROFILES_PATH,
         help=f"Path to app-profiles.conf (default: {DEFAULT_APP_PROFILES_PATH}).",
     )
     parser.add_argument("--root", default="/", help="Optional root prefix for offline fake-root testing.")
-    parser.add_argument("--format", choices=("markdown", "json"), default="markdown", help="Stdout format.")
+    parser.add_argument(
+        "--format",
+        choices=("markdown", "json"),
+        default="markdown",
+        help="Stdout format (default: markdown).",
+    )
+    parser.add_argument(
+        "--json",
+        dest="json_flag",
+        action="store_true",
+        help="Shorthand alias for --format json.",
+    )
     parser.add_argument("--json-out", default=None, help="Write sanitized JSON report to path.")
     parser.add_argument("--md-out", default=None, help="Write sanitized Markdown report to path.")
     return parser
@@ -2176,7 +2376,26 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None, *, runner: CommandRunner | None = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
-    cmd_runner = runner if runner is not None else CommandRunner(root=args.root)
+    if args.json_flag:
+        args.format = "json"
+    if runner is not None:
+        cmd_runner = runner
+        if args.probe_dir:
+            cmd_runner.probe_dirs = tuple(
+                dict.fromkeys(
+                    [os.path.realpath(p) for p in args.probe_dir if p]
+                    + list(cmd_runner.probe_dirs)
+                )
+            )
+    else:
+        default_repo = str(pathlib.Path(__file__).resolve().parent.parent)
+        probe_dirs = tuple(
+            dict.fromkeys(
+                [os.path.realpath(p) for p in args.probe_dir if p]
+                + list(discover_default_probe_dirs(default_repo))
+            )
+        )
+        cmd_runner = CommandRunner(root=args.root, repo_root=default_repo, probe_dirs=probe_dirs)
 
     if args.inventory:
         report = collect_inventory(cmd_runner, app_profiles_path=args.app_profiles)
@@ -2191,6 +2410,8 @@ def main(argv: Sequence[str] | None = None, *, runner: CommandRunner | None = No
             cmd_runner,
             suite=args.suite,
             case_ids=args.case,
+            model_path=args.model_path,
+            media_file=args.media_file,
             app_profiles_path=args.app_profiles,
         )
         _, json_text, md_text = write_sanitized_outputs(
@@ -2225,6 +2446,7 @@ def main(argv: Sequence[str] | None = None, *, runner: CommandRunner | None = No
             observe_sec=args.observe_sec,
             model_path=args.model_path,
             media_file=args.media_file,
+            require_interactive=args.require_interactive,
             app_profiles_path=args.app_profiles,
         )
         _, json_text, md_text = write_sanitized_outputs(
