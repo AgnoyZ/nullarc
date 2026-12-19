@@ -2373,7 +2373,7 @@ test-vt: $(DARWIN_TESTS) build/libphxvcnvt.dylib build/libphxvcnvt-san.dylib
 	env -u NVMTL_VCNVT -u NVMTL_VCN_VT -u NMXVT -u PHXVCNVT_REAL ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_phx_vcn_vt_enc_session build/libphxvcnvt.dylib
 	env -u NVMTL_VCNVT -u NVMTL_VCN_VT -u NMXVT -u PHXVCNVT_REAL ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_phx_vcn_vt_enc_session build/libphxvcnvt-san.dylib
 
-# ---- Native Compute P3: Standalone GFX11 MEC Native Blit Engine (offline only) ----
+# ---- Native Compute P3 + P8-2: Standalone GFX11 MEC Native Blit Engine (offline only) ----
 $(TEST_BIN_DIR)/test_native_blit: tests/test_native_blit.c \
         src/nmplugin/nvmtl_pm4_gfx11_blit.h src/nmplugin/nvmtl_pm4_gfx11_blit.c \
         src/nmplugin/nvmtl_pm4_compute.h src/nmplugin/nvmtl_pm4_compute.c \
@@ -2383,13 +2383,21 @@ $(TEST_BIN_DIR)/test_native_blit: tests/test_native_blit.c \
 	    -fno-sanitize-recover=all -Isrc/nmplugin $< \
 	    src/nmplugin/nvmtl_pm4_gfx11_blit.c src/nmplugin/nvmtl_pm4_compute.c -o $@
 
+$(TEST_BIN_DIR)/test_native_blit_engine: tests/test_native_blit_engine.c \
+        src/nmplugin/nvmtl_native_blit.h src/nmplugin/nvmtl_native_blit.c Makefile | $(TEST_BIN_DIR)
+	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
+	    -fno-sanitize-recover=all -Isrc/nmplugin $< \
+	    src/nmplugin/nvmtl_native_blit.c -lm -o $@
+
 .PHONY: check-native-blit-compile test-native-blit
 check-native-blit-compile:
 	$(CC) -std=c11 -Wall -Wextra -Werror -Isrc/nmplugin -fsyntax-only src/nmplugin/nvmtl_pm4_gfx11_blit.c
-	@echo "check-native-blit-compile: OK (nvmtl_pm4_gfx11_blit.c, C11 strict, no warnings, no link)"
+	$(CC) -std=c11 -Wall -Wextra -Werror -Isrc/nmplugin -fsyntax-only src/nmplugin/nvmtl_native_blit.c
+	@echo "check-native-blit-compile: OK (nvmtl_pm4_gfx11_blit.c + nvmtl_native_blit.c, C11 strict, no warnings, no link)"
 
-test-native-blit: $(TEST_BIN_DIR)/test_native_blit
+test-native-blit: $(TEST_BIN_DIR)/test_native_blit $(TEST_BIN_DIR)/test_native_blit_engine
 	ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_native_blit
+	ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_native_blit_engine
 
 # P3B: standalone Metal E2E blit harness (compile-only; NEVER run against live GPU without owner approval)
 NATIVE_BLIT_E2E := build/tools/native_blit_metal_e2e
