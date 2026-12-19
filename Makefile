@@ -2715,6 +2715,30 @@ test-native-render-multipass: $(TEST_BIN_DIR)/test_native_render_multipass
 	@echo "test-native-render-multipass: OK (ASan+UBSan multi-pass & shadow-diff report suite, 0 GPU submissions)"
 # ---- End Native Render P6-2 (Item 179) ----
 
+# ---- Native Render Present / MSAA / Indirect Extensions (Item 185, P7-3) ----
+# Offline unit tests make ZERO IOKit calls, ZERO Metal/Vulkan calls, and ZERO GPU submissions.
+$(TEST_BIN_DIR)/test_native_render_ext: tests/test_native_render_ext.c \
+        src/nmplugin/nvmtl_native_present_iosurface.h src/nmplugin/nvmtl_native_present_iosurface.c \
+        src/nmplugin/nvmtl_pm4_gfx11_render_ext.h src/nmplugin/nvmtl_pm4_gfx11_render_ext.c \
+        src/nmplugin/nvmtl_pm4_gfx11_render.h src/nmplugin/nvmtl_pm4_gfx11_render.c Makefile | $(TEST_BIN_DIR)
+	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
+	    -fno-sanitize-recover=all -Isrc/nmplugin $< \
+	    src/nmplugin/nvmtl_pm4_gfx11_render.c \
+	    src/nmplugin/nvmtl_pm4_gfx11_render_ext.c \
+	    src/nmplugin/nvmtl_native_present_iosurface.c -o $@
+
+.PHONY: check-native-render-ext-compile test-native-render-ext
+check-native-render-ext-compile:
+	$(CC) -std=c11 -Wall -Wextra -Werror -Isrc/nmplugin -fsyntax-only src/nmplugin/nvmtl_native_present_iosurface.c
+	$(CC) -std=c11 -Wall -Wextra -Werror -Isrc/nmplugin -fsyntax-only src/nmplugin/nvmtl_pm4_gfx11_render_ext.c
+	$(CC) -std=c11 -Wall -Wextra -Werror -Isrc/nmplugin -fsyntax-only tests/test_native_render_ext.c
+	@echo "check-native-render-ext-compile: OK (3 pure-C11 TUs, -Wall -Wextra -Werror, 0 warnings)"
+
+test-native-render-ext: $(TEST_BIN_DIR)/test_native_render_ext
+	ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_native_render_ext
+	@echo "test-native-render-ext: OK (ASan+UBSan Present/MSAA/indirect suite, 0 GPU submissions)"
+# ---- End Native Render P7-3 (Item 185) ----
+
 # ---- Hardware Generalization Phase 1 (Item 126): RDNA3/3.5 profiles, VRAM planner, machine quirks & probe ----
 HW_GEN_SRCS = src/common/phx_hw_profiles.c \
               src/common/phx_vram_policy.c \
