@@ -56,6 +56,7 @@ extern "C" {
 
 #define NVMTL_AIR_NIR_DEFAULT_DYLIB "/Library/GPUBundles/nvmtl/libnullarc_air_nir.dylib"
 #define NVMTL_AIR_NIR_ENV_COMPILER  "NVMTL_AIR_COMPILER"
+#define NVMTL_AIR_NIR_ENV_TEX       "NVMTL_AIR_COMPILER_TEX"
 #define NVMTL_AIR_NIR_ENV_DYLIB     "NVMTL_AIR_NIR_DYLIB"
 #define NVMTL_AIR_NIR_COMPILER_NIR  "nir"
 #define NVMTL_AIR_NIR_ENV_GFX_COMPILER "NVMTL_AIR_GRAPHICS_COMPILER"
@@ -103,6 +104,18 @@ typedef struct {
     uint64_t graphics_abi_unavailable;
 } nvmtl_air_nir_telemetry;
 
+#define NVMTL_AIR_NIR_MAX_TEX_SLOTS 32u
+#define NVMTL_AIR_NIR_TEX_KIND_TEXTURE_2D 0u
+#define NVMTL_AIR_NIR_TEX_KIND_SAMPLER    1u
+#define NVMTL_AIR_NIR_SGPR_NONE           0xFFFFFFFFu
+
+typedef struct {
+    uint32_t kind;            /* NVMTL_AIR_NIR_TEX_KIND_TEXTURE_2D or _SAMPLER */
+    uint32_t metal_index;     /* Metal [[texture(N)]] or [[sampler(N)]] index */
+    uint32_t table_byte_off;  /* 32-byte-aligned offset in Set-0 T#/S# descriptor table BO */
+    uint32_t access_write;    /* 1 for write/read_write storage texture, 0 for read/sample/sampler */
+} nvmtl_air_nir_tex_slot;
+
 /* The driver's view of a compiled shader's dispatch layout plus the Metal binding contract parsed from the AIR
  * metadata. The layout fields mirror the ABI result; the binding arrays map AIR slot indices to Metal binding
  * indices and record the AIR type sizes/alignments so the runtime can fail closed on a mismatch. */
@@ -120,6 +133,14 @@ typedef struct {
     uint32_t buffer_type_align[NULLARC_AIR_NIR_MAX_BUFFERS];
     uint32_t scalar_binding[NULLARC_AIR_NIR_MAX_SCALARS];
     uint32_t scalar_bytes[NULLARC_AIR_NIR_MAX_SCALARS];
+    /* Opt-in 2D texture/sampler Set-0 T#/S# table metadata (0 / SGPR_NONE for pure-buffer kernels). */
+    uint32_t has_textures;
+    uint32_t n_textures;
+    uint32_t n_samplers;
+    uint32_t desc_table_sgpr_offset;
+    uint32_t desc_table_bytes;
+    uint32_t n_tex_slots;
+    nvmtl_air_nir_tex_slot tex_slots[NVMTL_AIR_NIR_MAX_TEX_SLOTS];
 } nvmtl_air_nir_layout;
 
 /* A compiled AIR shader. Owned by the caller; release the ISA copy with nvmtl_air_nir_compiled_free(). */
@@ -151,6 +172,14 @@ typedef struct {
     uint32_t buffer_type_align[NULLARC_AIR_NIR_MAX_BUFFERS];
     uint32_t scalar_binding[NULLARC_AIR_NIR_MAX_SCALARS];
     uint32_t scalar_bytes[NULLARC_AIR_NIR_MAX_SCALARS];
+    /* Opt-in 2D texture/sampler Set-0 T#/S# table metadata (zero / SGPR_NONE for pure-buffer kernels). */
+    uint32_t has_textures;
+    uint32_t n_textures;
+    uint32_t n_samplers;
+    uint32_t desc_table_sgpr_offset;
+    uint32_t desc_table_bytes;
+    uint32_t n_tex_slots;
+    nvmtl_air_nir_tex_slot tex_slots[NVMTL_AIR_NIR_MAX_TEX_SLOTS];
     uint32_t tg[3];
     char diagnostic[NULLARC_AIR_NIR_DIAG_MAX];
 } nvmtl_air_nir_compiled;
@@ -163,6 +192,7 @@ typedef struct {
     uint32_t n_scalars;
 
     uint64_t arg_table_va;     /* overflow ABI: 8-byte-aligned argument-table BO GPUVA */
+    uint64_t desc_table_va;    /* opt-in 2D tex/samp ABI: 32-byte-aligned Set-0 T#/S# table BO GPUVA */
 
     uint64_t scratch_va;       /* required when compiled->scratch_bytes_per_wave != 0 */
     uint64_t scratch_size;
@@ -177,6 +207,13 @@ typedef struct {
 /* Pure selection rule (no getenv, no dlopen), exported for tests and the driver. Returns 1 only for the exact
  * native + nir combination on a process outside the hard exclusion set. */
 int nvmtl_air_nir_selected(const char *compute_backend_env, const char *air_compiler_env, const char *progname);
+
+/* Pure selection rule for opt-in 2D texture/sampler AIR compute compilation (no getenv, no dlopen).
+ * Default OFF (0); returns 1 only when tex_env is exact "1". */
+int nvmtl_air_nir_textures_selected(const char *tex_env);
+
+/* Evaluate NVMTL_AIR_COMPILER_TEX in the current environment. Default OFF (0). Never calls dlopen. */
+int nvmtl_air_nir_textures_enabled(void);
 
 /* Evaluate the current process environment. Returns 1 only when the strict opt-in is active. Never calls dlopen. */
 int nvmtl_air_nir_enabled(void);

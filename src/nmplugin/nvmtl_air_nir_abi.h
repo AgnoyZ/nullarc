@@ -60,12 +60,16 @@ enum {
 
 /* ---- compile request -------------------------------------------------------------------------------------------- */
 
+/* Opt-in compute compile flags for nullarc_air_nir_opts.flags (strictly additive over v1 ABI; 0 = pure-buffer
+ * fail-closed default, preserving 100% binary compatibility with existing v1 callers). */
+#define NULLARC_AIR_NIR_OPT_ALLOW_TEXTURES (1u << 0)
+
 typedef struct {
     uint32_t struct_size;  /* caller sets sizeof(nullarc_air_nir_opts); checked by the dylib */
     uint32_t stage;        /* 1 = compute (the only value this ABI accepts) */
     uint32_t wave_size;    /* must be 32: this path is Wave32 only */
     uint32_t tg[3];        /* workgroup size; every dimension must be non-zero */
-    uint32_t flags;        /* reserved, must be 0 */
+    uint32_t flags;        /* 0 (default pure-buffer) or NULLARC_AIR_NIR_OPT_ALLOW_TEXTURES */
 } nullarc_air_nir_opts;
 
 /* ---- argument layout metadata -----------------------------------------------------------------------------------
@@ -98,6 +102,7 @@ typedef struct {
 
 #define NULLARC_AIR_NIR_SLOT_BUFFER       0u
 #define NULLARC_AIR_NIR_SLOT_SCALAR       1u
+#define NULLARC_AIR_NIR_SLOT_DESC_TABLE   2u  /* opt-in 2D texture/sampler Set-0 T#/S# table GPUVA (2 USER_DATA words) */
 
 typedef struct {
     uint32_t kind;    /* NULLARC_AIR_NIR_SLOT_BUFFER or NULLARC_AIR_NIR_SLOT_SCALAR */
