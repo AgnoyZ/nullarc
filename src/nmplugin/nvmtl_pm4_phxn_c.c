@@ -210,8 +210,13 @@ int nvmtl_phxn_c_open(nvmtl_phxn_c **out, char *err, size_t err_len)
         IOObjectRelease(svc);
         if (kr == KERN_SUCCESS && c->connection != IO_OBJECT_NULL) break;
         c->connection = IO_OBJECT_NULL;
-        if (i == 0 && kr == kIOReturnNotPermitted) {
-            set_err(err, err_len, "IOServiceOpen(NMXAccel) not permitted");
+        if (i == 0) {
+            // NMXAccel exists but refused the open (e.g. kIOReturnNotPermitted inside a sandboxed
+            // VTDecoderXPCService / WebKit.GPU): fail closed instead of poking PhxBringup directly
+            // and triggering an iokit-open-user-client IOAccelPhxNativeClient denial.
+            set_err(err, err_len, kr == kIOReturnNotPermitted
+                                      ? "IOServiceOpen(NMXAccel) not permitted"
+                                      : "IOServiceOpen(NMXAccel) failed");
             goto fail;
         }
     }

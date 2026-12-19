@@ -30,6 +30,55 @@ This audit identifies **six distinct root causes**, ranked by real-world impact:
 | **VCN-TAKEOVER-05** | **OS Boundary (Documented)** | **macOS `x86_64` VideoToolbox VP9 (`vp09`) Broker Rejection (`-12906`)**: Apple's Intel macOS VideoToolbox decoder broker only consults dynamically registered factories for codec types present in its built-in platform codec table (`avc1`, `hvc1`, `av01`). On `x86_64` without `IOGVAXDecode` / `IOAVDHEVCDecodeCapabilities` IORegistry keys, `VTIsHardwareDecodeSupported('vp09') == false` and `VTDecompressionSessionCreate('vp09')` returns `-12906` **before** calling `libphxvcnvt`. | All VideoToolbox consumers for `vp09` (Chrome falls back to libvpx/dav1d; Safari/IINA fall back to SW VP9) |
 | **VCN-TAKEOVER-06** | **Medium (WebKit.GPU)** | **`com.apple.WebKit.GPUProcess.sb` IOKit restrictions**: (a) `(deny iokit-get-properties)` blocks `queryCoherentPoolBytes()` / `queryGpuVmPoolBytes()` from reading `phx-vcn-*-pool-bytes` on `PhxBringup` (falling back to quota defaults), and (b) when `ENABLE_SANDBOX_MESSAGE_FILTER == YES`, the `IOAccelerator` message filter statically lists only legacy Metal/GL selectors (`0,1,2,4..12,14..17,20,24,28..31,39,40,256..267`), omitting VCN selectors `120..127, 130..131` (currently relying on Apple's `(allow (with report) (with telemetry) iokit-external-method)` fallback). | `com.apple.WebKit.GPU` (Safari in-process VT path) |
 
+### Implemented Fixes (Item 163 Hardening Status — Offline Verified)
+
+- **VCN-TAKEOVER-04 (Fixed, offline-verified — `avc3` / `hev1` registration):**
+  - `src/nmplugin/phxvcnvt.m::NMXVT_Register()` registers all six clear FourCCs
+    (`avc1`, `avc3`, `hvc1`, `hev1`, `vp09`, `av01`) with consistent
+    `CMClassImplementationID` metadata (`org.nullarc.phxvcnvt.{avc,avc3,hevc,hev1,vp9,av1}`),
+    `VTIsHardwareAccelerated = YES`, matching `VTRating`, and fail-closed status return.
+  - `PhxVcnVtProfileSupported()`, `phxvcnvtIsSupportedCodec()`, `PhxVcnVtFactoryCalls()` and
+    `PhxVcnVtCreateInstance()` handle `avc3` (H.264 8-bit 4:2:0) and `hev1` (HEVC
+    Main/Main10) identically to `avc1`/`hvc1`, while keeping fail-closed rejection of 10-bit
+    H.264, 4:2:2/4:4:4/12-bit HEVC and unknown profiles.
+  - `src/vcn_plugin_bundle/Info.plist.in` exposes the matching default sample entries
+    (`avc1`, `avc3`, `hvc1`, `hev1`, `av01`; no FairPlay/DRM FourCCs) and
+    `phx_vcn_cm_plugin.c` allows `avc3`/`hev1`.
+  - `src/vcn/phx_vt_routing.{h,cpp}` now models `Codec::Avc3` / `Codec::Hev1` (in-band
+    parameter sets or out-of-band `avcC`/`hvcC`) with dedicated registrations
+    (`org.nullarc.vt.vcn.avc3`, `org.nullarc.vt.vcn.hev1`, `org.nullarc.vt.vcn.hev1.main10`),
+    P010/NV12 pixel plans, and canonical `'avc1'`/`'hvc1'` mapping onto the VCN transport.
+- **VCN-TAKEOVER-02 (Fixed, offline-verified — `NMXAccel`-first sandbox-safe opens):**
+  - `src/nmplugin/nvmtl_vk.c::nvmtl_phx_mark_open()`,
+    `src/nmplugin/nvmtl_pm4_phxn_c.c::nvmtl_phxn_c_open()` and
+    `src/vcn/phx_vcn_userclient_transport.cpp::openFirstService()` try
+    `IOServiceMatching("NMXAccel")` first and fall back to `"PhxBringup"` only when
+    `NMXAccel` is absent. If `NMXAccel` exists and `IOServiceOpen` fails (including
+    `kIOReturnNotPermitted` inside `VTDecoderXPCService` / `WebKit.GPU`), they fail closed
+    instead of issuing a doomed direct `PhxBringup` open.
+  - Why this removes the denial: MACF Sandbox evaluates `iokit-open-user-client` against the
+    service being opened. `NMXAccel` inherits `IOAccelerator` (allowed by
+    `VTDecoderSandboxProfile.sb` and `com.apple.WebKit.GPUProcess.sb`); the kernel then creates
+    `IOAccelNMXNativeProxy`/`IOAccelPhxNativeClient` in kernel space without re-running the
+    userspace sandbox check. Direct `PhxBringup` opens were what produced
+    `Sandbox: VTDecoderXPCService deny(1) iokit-open-user-client IOAccelPhxNativeClient`.
+  - Audit of remaining `IOServiceMatching("PhxBringup")` sites in `src/nmplugin/` and
+    `src/vcn/`: `src/vcn/phx_vcn_userclient_transport.cpp` uses it only for best-effort,
+    read-only `IOServiceGetMatchingService` property reads (`phx-vcn-*-pool-bytes`), never
+    `IOServiceOpen`; `src/nmplugin/nvmtl_pm4_phxn_transport.h` still opens `PhxBringup`
+    directly, but is used only by the standalone offline tool `tools/native_compute_probe.cpp`
+    (not by the driver bundle or sandboxed decode paths); `src/nmplugin/NVMTLObjects.m` has no
+    direct `PhxBringup` open. No live binaries, kexts, configs or sysctls were touched.
+- **Offline verification:** `tests/test_phx_vcn_vt_registration.m` (six-FourCC metadata,
+  fail-closed profile checks), `tests/test_phx_vt_routing.cpp` (`avc3`/`hev1` routing, pixel
+  plans, 4K HEVC Main10 and 4K AV1 coherent-vs-GPUVM budget checks),
+  `tests/test_vcn_browser_hardening.py` (source-level registration/open-order gates plus
+  offline compile-and-run of the routing test), and `tests/test_phx_vcn_vt_backend.mm` /
+  `tests/test_phx_vcn_vt_real_pipeline.mm` (mock backend and real-opener
+  `PhxVcnVtCreateInstance` for `avc3`/`hev1`, fake-kernel dynamic GPUVM 4K preflight). Live
+  verification remains gated on owner approval (Stage 3 dynamic GPUVM enablement,
+  `debug.phx_vcn_gpuvm=1`).
+
 ---
 
 ## 2. Deep Root-Cause Analysis: `VTDecoderXPCService` Sandbox Denial & IOKit Class Rules

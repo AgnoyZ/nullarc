@@ -14,8 +14,11 @@
 #include <utility>
 #include <vector>
 
+#include "vcn/phx_vcn_coherent_arena.h"
+#include "vcn/phx_vcn_gpuvm_budget.h"
 #include "vcn/phx_vt_routing.h"
 
+using namespace phx_vcn;
 using namespace phx_vcn::vt;
 
 namespace {
@@ -137,7 +140,7 @@ DecoderRegistration makeRegistration(const std::string &id, Codec codec, uint32_
 void testRegistrationSelectionAndFallback() {
     auto state = std::make_shared<MockState>();
     Registry registry = makeRegistry(state);
-    assert(registry.count() == 7u);
+    assert(registry.count() == 10u);
 
     const FormatDescription avcHigh = makeFormat(Codec::Avc1, Profile::AvcHigh, 1920, 1080, 8);
     RouteResult route = registry.route(avcHigh);
@@ -176,6 +179,52 @@ void testRegistrationSelectionAndFallback() {
     route = registry.route(av1Main10);
     assert(route.selected && route.index == 6);
     assert(registry.at(route.index)->outputFormat == PixelFormat::P010);
+
+    // In-band HLS/fMP4 sample entries (avc3 / hev1) route to their own registrations without
+    // disturbing the canonical avc1 / hvc1 / vp09 / av01 indices. Both in-band parameter sets and
+    // out-of-band avcC/hvcC form descriptions route.
+    FormatDescription avc3InBand = makeFormat(Codec::Avc3, Profile::AvcHigh, 1920, 1080, 8);
+    avc3InBand.inBandParameterSets = true;
+    route = registry.route(avc3InBand);
+    assert(route.selected && route.index == 7);
+    assert(registry.at(route.index)->outputFormat == PixelFormat::Nv12);
+    assert(strcmp(codecName(Codec::Avc3), "avc3") == 0);
+    assert(fourcc(Codec::Avc3) == 0x61766333u);
+
+    const FormatDescription avc3OutOfBand = makeFormat(Codec::Avc3, Profile::AvcMain, 3840, 2160, 8);
+    route = registry.route(avc3OutOfBand);
+    assert(route.selected && route.index == 7);
+    FormatDescription avc1InBand = makeFormat(Codec::Avc1, Profile::AvcHigh, 1920, 1080, 8);
+    avc1InBand.inBandParameterSets = true;
+    route = registry.route(avc1InBand);
+    assert(!route.selected && strcmp(route.reason, "invalid-format") == 0);
+    FormatDescription hvc1InBand = makeFormat(Codec::Hvc1, Profile::HevcMain, 1920, 1080, 8);
+    hvc1InBand.inBandParameterSets = true;
+    route = registry.route(hvc1InBand);
+    assert(!route.selected && strcmp(route.reason, "invalid-format") == 0);
+
+    FormatDescription hev1Main = makeFormat(Codec::Hev1, Profile::HevcMain, 1920, 1080, 8);
+    hev1Main.inBandParameterSets = true;
+    route = registry.route(hev1Main);
+    assert(route.selected && route.index == 8);
+    assert(registry.at(route.index)->outputFormat == PixelFormat::Nv12);
+    assert(strcmp(codecName(Codec::Hev1), "hev1") == 0);
+    assert(fourcc(Codec::Hev1) == 0x68657631u);
+
+    FormatDescription hev1Main10 = makeFormat(Codec::Hev1, Profile::HevcMain10, 3840, 2160, 10);
+    hev1Main10.inBandParameterSets = true;
+    route = registry.route(hev1Main10);
+    assert(route.selected && route.index == 9);
+    assert(registry.at(route.index)->outputFormat == PixelFormat::P010);
+
+    // In-band avc3 is still 8-bit 4:2:0 only, and avc3/hev1 formats remain codec-matched.
+    FormatDescription avc3TenBit = makeFormat(Codec::Avc3, Profile::AvcHigh, 1920, 1080, 10);
+    route = registry.route(avc3TenBit);
+    assert(!route.selected && strcmp(route.reason, "bit-depth-not-supported") == 0);
+
+    const FormatDescription wrongCodec = makeFormat(Codec::Avc1, Profile::HevcMain, 1920, 1080, 8);
+    route = registry.route(wrongCodec);
+    assert(!route.selected && strcmp(route.reason, "invalid-format") == 0);
 
     // H.264 High 10 is a real profile this candidate does not support.
     const FormatDescription avc10 = makeFormat(Codec::Avc1, Profile::AvcHigh, 1920, 1080, 10);
@@ -261,6 +310,17 @@ void testPixelBufferPlans() {
     assert(!computePixelBufferPlan(avc, PixelFormat::P010, plan));
     const FormatDescription hevcMain = makeFormat(Codec::Hvc1, Profile::HevcMain, 320, 240, 8);
     assert(!computePixelBufferPlan(hevcMain, PixelFormat::P010, plan));
+    FormatDescription avc3 = makeFormat(Codec::Avc3, Profile::AvcHigh, 320, 240, 8);
+    avc3.inBandParameterSets = true;
+    assert(!computePixelBufferPlan(avc3, PixelFormat::P010, plan));
+    assert(computePixelBufferPlan(avc3, PixelFormat::Nv12, plan));
+    assert(plan.lumaStride == 512u && plan.alignedHeight == 256u);
+    const FormatDescription hev1Main10 =
+        makeFormat(Codec::Hev1, Profile::HevcMain10, 320, 240, 10);
+    assert(computePixelBufferPlan(hev1Main10, PixelFormat::P010, p010));
+    assert(p010.lumaStride == 768u && p010.alignedHeight == 256u);
+    const FormatDescription hev1Main = makeFormat(Codec::Hev1, Profile::HevcMain, 320, 240, 8);
+    assert(!computePixelBufferPlan(hev1Main, PixelFormat::P010, plan));
 
     // Crop rectangle is carried through untouched.
     FormatDescription cropped = makeFormat(Codec::Hvc1, Profile::HevcMain, 1920, 1088, 8);
@@ -535,6 +595,52 @@ void testFailureCleanup() {
     }
 }
 
+void testInBandCodecsAndGpuVmBudgets() {
+    auto state = std::make_shared<MockState>();
+    Registry registry = makeRegistry(state);
+
+    // 4K HEVC Main10 hev1 routes to the P010 Main10 registration and plans a 3840x2176 frame.
+    FormatDescription hev1 = makeFormat(Codec::Hev1, Profile::HevcMain10, 3840, 2160, 10);
+    hev1.inBandParameterSets = true;
+    hev1.maxRefFrames = 3;
+    RouteResult route = registry.route(hev1);
+    assert(route.selected && route.index == 9);
+    PixelBufferPlan hev1Plan{};
+    assert(computePixelBufferPlan(hev1, PixelFormat::P010, hev1Plan));
+    assert(hev1Plan.valid());
+    assert(hev1Plan.lumaStride == 7680u);
+    assert(hev1Plan.alignedHeight == 2176u);
+
+    // Coherent 128 MiB refuses 4K HEVC Main10 (refs >= 3); dynamic GPUVM accepts against the
+    // quotas and the live pool budget, and fails closed when the pool is too small.
+    assert(coherentDpbSlotsForStream(PHXN_VCN_CODEC_HVC1, 3840, 2160, 10, 3,
+                                     PHXN_VCN_MAX_MC_ARENA) == 0);
+    assert(gpuVmDpbSlotsForStream(PHXN_VCN_CODEC_HVC1, 3840, 2160, 10, 3) == 3);
+    assert(gpuVmDpbSlotsForStream(PHXN_VCN_CODEC_HVC1, 3840, 2160, 10, 3, 3ull << 30) == 3);
+    assert(gpuVmDpbSlotsForStream(PHXN_VCN_CODEC_HVC1, 3840, 2160, 10, 3, 100ull << 20) == 0);
+
+    // 4K AV1 8/10-bit (refs = 8) routes to the Main8/Main10 registrations, is refused coherent,
+    // and fits dynamic GPUVM with a 3 GiB pool (refused with a 128 MiB pool).
+    FormatDescription av1Main8 = makeFormat(Codec::Av1, Profile::Av1Main, 3840, 2160, 8);
+    route = registry.route(av1Main8);
+    assert(route.selected && route.index == 5);
+    FormatDescription av1Main10 = makeFormat(Codec::Av1, Profile::Av1Main, 3840, 2160, 10);
+    route = registry.route(av1Main10);
+    assert(route.selected && route.index == 6);
+    PixelBufferPlan av1Plan{};
+    assert(computePixelBufferPlan(av1Main10, PixelFormat::P010, av1Plan));
+    assert(av1Plan.valid() && av1Plan.alignedHeight == 2176u);
+
+    assert(coherentDpbSlotsForStream(PHXN_VCN_CODEC_AV1, 3840, 2160, 10, 8,
+                                     PHXN_VCN_MAX_MC_ARENA) == 0);
+    assert(coherentDpbSlotsForStream(PHXN_VCN_CODEC_AV1, 3840, 2160, 8, 8,
+                                     PHXN_VCN_MAX_MC_ARENA) == 0);
+    assert(gpuVmDpbSlotsForStream(PHXN_VCN_CODEC_AV1, 3840, 2160, 10, 8) == 8);
+    assert(gpuVmDpbSlotsForStream(PHXN_VCN_CODEC_AV1, 3840, 2160, 8, 8) == 8);
+    assert(gpuVmDpbSlotsForStream(PHXN_VCN_CODEC_AV1, 3840, 2160, 10, 8, 3ull << 30) == 8);
+    assert(gpuVmDpbSlotsForStream(PHXN_VCN_CODEC_AV1, 3840, 2160, 10, 8, 128ull << 20) == 0);
+}
+
 } // namespace
 
 int main() {
@@ -544,6 +650,7 @@ int main() {
     testSessionOutputsNv12AndP010();
     testSeekAndReconfigure();
     testFailureCleanup();
+    testInBandCodecsAndGpuVmBudgets();
     printf("test_phx_vt_routing: all checks passed\n");
     return 0;
 }

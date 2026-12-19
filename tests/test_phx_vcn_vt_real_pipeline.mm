@@ -1622,6 +1622,142 @@ void testDynamic4KMain10VtPreflight() {
     }
 }
 
+// Item 163: 'avc3' / 'hev1' in-band sample entries create decoder objects through the real
+// opener, keep the canonical VCN codec FourCCs for backend configuration, and honor the 4K HEVC
+// Main10 / 4K AV1 dynamic-GPUVM vs coherent fail-closed budgets.
+void testInBandSampleEntriesAndGpuVmBudgets() {
+    // Real opener: the registered factories create 'avc3' / 'hev1' decoder objects (as well as the
+    // canonical sample entries) and release them cleanly.
+    {
+        FakeKernel kernel;
+        kernel.gpuVmAvailable = true;
+        kernel.gpuVmPoolBytes = 3ull << 30;
+        FakeKernelOpener opener(kernel);
+        PhxVcnVtSetTestRealOpener(&opener);
+        assert(PhxVcnVtDecoderAbiAvailable() == 1);
+        PhxVcnVtResetDiagnostics();
+
+        void *instance = nullptr;
+        assert(PhxVcnVtCreateInstance(0x61766333u, kCFAllocatorDefault, &instance) == noErr);
+        assert(instance != nullptr);
+        assert(PhxVcnVtLiveDecoderObjects() == 1);
+        CFRelease((CFTypeRef)instance);
+        assert(PhxVcnVtLiveDecoderObjects() == 0);
+
+        instance = nullptr;
+        assert(PhxVcnVtCreateInstance(0x68657631u, kCFAllocatorDefault, &instance) == noErr);
+        assert(instance != nullptr);
+        assert(PhxVcnVtLiveDecoderObjects() == 1);
+        CFRelease((CFTypeRef)instance);
+        assert(PhxVcnVtLiveDecoderObjects() == 0);
+
+        const uint32_t canonical[4] = {0x61766331u, 0x68766331u, 0x76703039u, 0x61763031u};
+        for (int i = 0; i < 4; i++) {
+            instance = nullptr;
+            assert(PhxVcnVtCreateInstance(canonical[i], kCFAllocatorDefault, &instance) == noErr);
+            assert(instance != nullptr);
+            CFRelease((CFTypeRef)instance);
+        }
+        assert(PhxVcnVtLiveDecoderObjects() == 0);
+        PhxVcnVtSetTestRealOpener(nullptr);
+        freeKernel(kernel);
+    }
+
+    // 4K HEVC Main10 'hev1' with in-band parameter sets: dynamic GPUVM configures with the
+    // normalized HVC1 FourCC, while the coherent 128 MiB arena refuses it before touching VCN_CTX.
+    {
+        vt::FormatDescription format{};
+        format.codec = vt::Codec::Hev1;
+        format.profile = vt::Profile::HevcMain10;
+        format.codedWidth = 3840;
+        format.codedHeight = 2160;
+        format.displayWidth = 3840;
+        format.displayHeight = 2160;
+        format.bitDepth = 10;
+        format.inBandParameterSets = true;
+        format.maxRefFrames = 5;
+        assert(format.valid());
+        vt::PixelBufferPlan plan{};
+        assert(vt::computePixelBufferPlan(format, vt::PixelFormat::P010, plan));
+        assert(plan.lumaStride == 7680 && plan.alignedHeight == 2176);
+
+        FakeKernel kernel;
+        kernel.gpuVmAvailable = true;
+        kernel.gpuVmPoolBytes = 3ull << 30;
+        FakeKernelOpener opener(kernel);
+        vt::CvPixelBufferBackend backend(opener, 2000);
+        assert(backend.configure(format, plan) == 0);
+        assert(kernel.ctxCreateFlags.size() == 1);
+        assert(kernel.ctxCreateFlags[0] == PHXN_VCN_F_GPUVM_BO);
+        (void)backend.release();
+        assert(kernel.liveContexts == 0);
+        freeKernel(kernel);
+
+        FakeKernel coherent;
+        coherent.gpuVmAvailable = false;
+        FakeKernelOpener coherentOpener(coherent);
+        vt::CvPixelBufferBackend coherentBackend(coherentOpener, 2000);
+        assert(coherentBackend.configure(format, plan) != 0);
+        assert(coherent.ctxCreateFlags.empty() && coherent.selectors.empty());
+        (void)coherentBackend.release();
+        freeKernel(coherent);
+    }
+
+    // 4K AV1 10-bit still uses the dynamic GPUVM planner with the canonical AV1 FourCC.
+    {
+        FakeKernel kernel;
+        kernel.gpuVmAvailable = true;
+        kernel.gpuVmPoolBytes = 3ull << 30;
+        FakeKernelOpener opener(kernel);
+        vt::CvPixelBufferBackend backend(opener, 2000);
+        vt::FormatDescription format{};
+        format.codec = vt::Codec::Av1;
+        format.profile = vt::Profile::Av1Main;
+        format.codedWidth = 3840;
+        format.codedHeight = 2160;
+        format.displayWidth = 3840;
+        format.displayHeight = 2160;
+        format.bitDepth = 10;
+        format.maxRefFrames = 8;
+        vt::PixelBufferPlan plan{};
+        assert(vt::computePixelBufferPlan(format, vt::PixelFormat::P010, plan));
+        assert(backend.configure(format, plan) == 0);
+        assert(kernel.ctxCreateFlags.size() == 1);
+        assert(kernel.ctxCreateFlags[0] == PHXN_VCN_F_GPUVM_BO);
+        (void)backend.release();
+        freeKernel(kernel);
+    }
+
+    // 'avc3' in-band H.264: P010 is rejected, NV12 plans and configures over the coherent arena
+    // (the backend normalizes Avc3 onto the kernel AVC1 FourCC).
+    {
+        FakeKernel kernel;
+        FakeKernelOpener opener(kernel);
+        vt::CvPixelBufferBackend backend(opener, 2000);
+        vt::FormatDescription format{};
+        format.codec = vt::Codec::Avc3;
+        format.profile = vt::Profile::AvcHigh;
+        format.codedWidth = 1920;
+        format.codedHeight = 1080;
+        format.displayWidth = 1920;
+        format.displayHeight = 1080;
+        format.bitDepth = 8;
+        format.inBandParameterSets = true;
+        format.maxRefFrames = 4;
+        assert(format.valid());
+        vt::PixelBufferPlan p010{};
+        assert(!vt::computePixelBufferPlan(format, vt::PixelFormat::P010, p010));
+        vt::PixelBufferPlan plan{};
+        assert(vt::computePixelBufferPlan(format, vt::PixelFormat::Nv12, plan));
+        assert(backend.configure(format, plan) == 0);
+        assert(kernel.ctxCreateFlags.size() == 1);
+        assert(kernel.ctxCreateFlags[0] == PHXN_VCN_F_COHERENT_MC);
+        (void)backend.release();
+        assert(kernel.liveContexts == 0);
+        freeKernel(kernel);
+    }
+}
+
 int main() {
     testRealPipeline();
     testDirectSinkZeroIntermediateAllocation();
@@ -1630,6 +1766,7 @@ int main() {
     testHevcRealPipeline(true);
     testDynamicGpuVmRealPipeline();
     testDynamic4KMain10VtPreflight();
+    testInBandSampleEntriesAndGpuVmBudgets();
     testCoherentErrorFrame();
     testOversizedStreamRefusedBeforeCreate();
     testLegacy58MiBPoolRefuses4K();

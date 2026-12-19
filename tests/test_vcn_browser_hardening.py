@@ -1,0 +1,291 @@
+#!/usr/bin/env python3
+"""Offline hardening tests for VCN browser/streaming decode (Item 163).
+
+Covers:
+  1. VCN-TAKEOVER-04: NMXVT_Register() registers all six clear FourCCs
+     (avc1, avc3, hvc1, hev1, vp09, av01), PhxVcnVtProfileSupported() and
+     phxvcnvtIsSupportedCodec() handle avc3/hev1, and the CM plug-in bundle
+     Info.plist.in advertises the matching default sample entries.
+  2. VCN-TAKEOVER-02: nvmtl_vk.c::nvmtl_phx_mark_open(),
+     nvmtl_pm4_phxn_c.c::nvmtl_phxn_c_open() and
+     phx_vcn_userclient_transport.cpp::openFirstService() try NMXAccel first
+     and fail closed when NMXAccel exists but refuses the open (no direct
+     PhxBringup IOAccelPhxNativeClient sandbox denial).
+  3. Routing: phx_vt_routing.{h,cpp} models Avc3/Hev1 (in-band and out-of-band
+     parameter sets), and test_phx_vt_routing.cpp verifies avc3/hev1 routing
+     plus 4K HEVC Main10 / 4K AV1 GPUVM budget checks. The C++ routing test is
+     compiled into a temporary directory and executed offline (zero GPU/VCN
+     submissions).
+
+Strictly offline: no system files are read or written, no IOKit/GPU calls are
+made by this test.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+PHXVCNVT_M = REPO_ROOT / "src/nmplugin/phxvcnvt.m"
+PHXVCNVT_H = REPO_ROOT / "src/nmplugin/phxvcnvt.h"
+INFO_PLIST_IN = REPO_ROOT / "src/vcn_plugin_bundle/Info.plist.in"
+PLUGIN_SHIM = REPO_ROOT / "src/vcn_plugin_bundle/phx_vcn_cm_plugin.c"
+NVMTL_VK = REPO_ROOT / "src/nmplugin/nvmtl_vk.c"
+NVMTL_PM4 = REPO_ROOT / "src/nmplugin/nvmtl_pm4_phxn_c.c"
+VCN_TRANSPORT = REPO_ROOT / "src/vcn/phx_vcn_userclient_transport.cpp"
+NVMTL_OBJECTS = REPO_ROOT / "src/nmplugin/NVMTLObjects.m"
+VT_ROUTING_H = REPO_ROOT / "src/vcn/phx_vt_routing.h"
+VT_ROUTING_CPP = REPO_ROOT / "src/vcn/phx_vt_routing.cpp"
+VT_ROUTING_TEST = REPO_ROOT / "tests/test_phx_vt_routing.cpp"
+
+EXPECTED_SIX_FOURCCS = ("avc1", "avc3", "hvc1", "hev1", "vp09", "av01")
+FORBIDDEN_DRM_FOURCCS = ("drmi", "zavc", "cavc", "qavc", "qhvc", "chvc", "ohvc", "qvp9", "qav1")
+
+
+def _read(path: Path) -> str:
+    return path.read_text(encoding="utf-8", errors="replace")
+
+
+def _balanced_braces(text: str, brace_pos: int) -> str:
+    depth = 0
+    for idx in range(brace_pos, len(text)):
+        ch = text[idx]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return text[brace_pos : idx + 1]
+    return text[brace_pos:]
+
+
+def _extract_function(text: str, pattern: str) -> str:
+    match = re.search(pattern, text)
+    if not match:
+        return ""
+    brace = text.find("{", match.start())
+    if brace < 0:
+        return ""
+    return _balanced_braces(text, brace)
+
+
+def _fourcc(code: str) -> int:
+    b = code.encode("ascii")
+    assert len(b) == 4
+    return (b[0] << 24) | (b[1] << 16) | (b[2] << 8) | b[3]
+
+
+class TestFourccRegistration(unittest.TestCase):
+    def test_nmxvt_register_registers_all_six_clear_fourccs(self) -> None:
+        src = _read(PHXVCNVT_M)
+        body = _extract_function(src, r"int NMXVT_Register\(int rating\)\s*\{")
+        self.assertTrue(body, "NMXVT_Register() not found")
+        for code in EXPECTED_SIX_FOURCCS:
+            fcc = f"0x{_fourcc(code):08x}u"
+            self.assertRegex(
+                body,
+                rf"\breg\s*\(\s*{re.escape(fcc)}\b",
+                f"NMXVT_Register() does not register {code} ({fcc})",
+            )
+        for impl_id in (
+            "org.nullarc.phxvcnvt.avc",
+            "org.nullarc.phxvcnvt.avc3",
+            "org.nullarc.phxvcnvt.hevc",
+            "org.nullarc.phxvcnvt.hev1",
+            "org.nullarc.phxvcnvt.vp9",
+            "org.nullarc.phxvcnvt.av1",
+        ):
+            self.assertIn(f'@"{impl_id}"', body)
+        self.assertIn("VTIsHardwareAccelerated", body)
+        self.assertIn("@YES", body)
+        # Fail-closed: every registration result participates in ok and is returned in order.
+        for rc_var in ("avcRc", "avc3Rc", "hevcRc", "hev1Rc", "vp9Rc", "av1Rc"):
+            self.assertIn(rc_var, body)
+        reserved = {"drmi", "zavc", "cavc", "qavc", "qhvc", "chvc", "ohvc", "qvp9", "qav1"}
+        for prohibited in reserved:
+            fcc = f"0x{_fourcc(prohibited):08x}u"
+            self.assertNotIn(fcc, body, f"prohibited FourCC {prohibited} registered")
+
+    def test_profile_and_factory_support_include_avc3_and_hev1(self) -> None:
+        src = _read(PHXVCNVT_M)
+        profile = _extract_function(src, r"int PhxVcnVtProfileSupported\([^)]*\)\s*\{")
+        self.assertTrue(profile)
+        self.assertIn("0x61766333u", profile)  # avc3
+        self.assertIn("0x68657631u", profile)  # hev1
+        supported = _extract_function(src, r"static int phxvcnvtIsSupportedCodec\([^)]*\)\s*\{")
+        self.assertTrue(supported)
+        for fcc in ("0x61766331u", "0x61766333u", "0x68766331u", "0x68657631u"):
+            self.assertIn(fcc, supported)
+        # Header advertises all six codecs.
+        header = _read(PHXVCNVT_H)
+        for code in EXPECTED_SIX_FOURCCS:
+            self.assertIn(f"'{code}'", header)
+
+    def test_plugin_bundle_plist_and_shim_cover_avc3_hev1(self) -> None:
+        plist = _read(INFO_PLIST_IN)
+        codec_types = re.findall(
+            r"<key>VTCodecType</key>\s*<string>([^<]+)</string>", plist
+        )
+        self.assertTrue(codec_types)
+        for code in ("avc1", "avc3", "hvc1", "hev1", "av01"):
+            self.assertIn(code, codec_types)
+        for code in FORBIDDEN_DRM_FOURCCS:
+            self.assertNotIn(code, codec_types)
+        self.assertIn("org.nullarc.phxvcnvt.plugin.avc3", plist)
+        self.assertIn("org.nullarc.phxvcnvt.plugin.hev1", plist)
+
+        shim = _read(PLUGIN_SHIM)
+        allowed = _extract_function(shim, r"phx_vcn_plugin_codec_allowed\([^)]*\)\s*\{")
+        self.assertTrue(allowed)
+        self.assertIn("0x61766333u", allowed)
+        self.assertIn("0x68657631u", allowed)
+
+
+class TestSandboxSafeServiceOpen(unittest.TestCase):
+    def test_nvmtl_vk_mark_open_is_nmxaccel_first_and_fails_closed(self) -> None:
+        src = _read(NVMTL_VK)
+        body = _extract_function(src, r"static void nvmtl_phx_mark_open\(void\)\s*\{")
+        self.assertTrue(body, "nvmtl_phx_mark_open() not found")
+        order = re.search(r"kServices\[\]\s*=\s*\{([^}]+)\}", body)
+        self.assertIsNotNone(order)
+        services = re.findall(r'"([^"]+)"', order.group(1))
+        self.assertEqual(services, ["NMXAccel", "PhxBringup"])
+        self.assertNotIn('IOServiceMatching("PhxBringup")', body)
+        self.assertLess(body.find('"NMXAccel"'), body.find('"PhxBringup"'))
+        # If NMXAccel exists but IOServiceOpen fails (e.g. kIOReturnNotPermitted in a sandbox),
+        # return without attempting a direct PhxBringup open.
+        self.assertIn("if (i == 0) return;", body)
+        self.assertIn("IOServiceOpen(s, mach_task_self(), 0x4E34384Eu", body)
+        self.assertGreater(body.find("if (i == 0) return;"), body.find("IOServiceOpen("))
+
+    def test_nvmtl_pm4_phxn_open_is_nmxaccel_first_and_fails_closed(self) -> None:
+        src = _read(NVMTL_PM4)
+        body = _extract_function(src, r"int nvmtl_phxn_c_open\([^)]*\)\s*\{")
+        self.assertTrue(body, "nvmtl_phxn_c_open() not found")
+        order = re.search(r"kServices\[\]\s*=\s*\{([^}]+)\}", body)
+        self.assertIsNotNone(order)
+        services = re.findall(r'"([^"]+)"', order.group(1))
+        self.assertEqual(services, ["NMXAccel", "PhxBringup"])
+        self.assertNotIn('IOServiceMatching("PhxBringup")', body)
+        self.assertLess(body.find('"NMXAccel"'), body.find('"PhxBringup"'))
+        self.assertIn("kIOReturnNotPermitted", body)
+        guard = re.search(r"if \(i == 0\)\s*\{(.*?)\}", body, re.DOTALL)
+        self.assertIsNotNone(guard, "missing NMXAccel fail-closed guard")
+        self.assertIn("goto fail;", guard.group(1))
+        self.assertIn("IOServiceOpen(svc, mach_task_self(), PHXN_UC_TYPE", body)
+
+    def test_vcn_transport_open_is_nmxaccel_first_and_fails_closed(self) -> None:
+        src = _read(VCN_TRANSPORT)
+        body = _extract_function(src, r"bool openFirstService\(UserClientOps &ops\)\s*\{")
+        self.assertTrue(body, "openFirstService() not found")
+        order = re.search(r"kCandidates\[\]\s*=\s*\{([^}]+)\}", body)
+        self.assertIsNotNone(order)
+        self.assertEqual(re.findall(r'"([^"]+)"', order.group(1)), ["NMXAccel", "PhxBringup"])
+        self.assertIn("kIokitNotPermitted", body)
+        guard = re.search(r"if \(i == 0 && kr == kIokitNotPermitted\)\s*(.*)", body)
+        self.assertIsNotNone(guard)
+        self.assertIn("return false;", guard.group(1))
+
+    def test_no_direct_phxbringup_open_literal_outside_audited_sites(self) -> None:
+        # Literal IOServiceMatching("PhxBringup") remains only in:
+        #   - VCN transport read-only property lookups (never opened), and
+        #   - the legacy C++ probe header used only by tools/native_compute_probe.cpp.
+        # Every user-space IOServiceOpen path tries NMXAccel first.
+        literal = 'IOServiceMatching("PhxBringup")'
+        hits = set()
+        for rel_dir in ("src/nmplugin", "src/vcn"):
+            base = REPO_ROOT / rel_dir
+            for path in sorted(base.rglob("*")):
+                if not path.is_file() or path.suffix not in {".c", ".cpp", ".h", ".m", ".mm"}:
+                    continue
+                if literal in _read(path):
+                    hits.add(str(path.relative_to(REPO_ROOT)))
+        self.assertEqual(
+            hits,
+            {
+                "src/nmplugin/nvmtl_pm4_phxn_transport.h",
+                "src/vcn/phx_vcn_userclient_transport.cpp",
+            },
+        )
+        # NVMTLObjects.m is out of scope for edits; record that it has no direct PhxBringup open.
+        if NVMTL_OBJECTS.is_file():
+            objects_src = _read(NVMTL_OBJECTS)
+            self.assertNotIn(literal, objects_src)
+            self.assertNotIn('IOServiceMatching("NMXAccel")', objects_src)
+
+
+class TestVtRoutingInBandAndGpuVmBudgets(unittest.TestCase):
+    def test_routing_sources_model_avc3_hev1_and_inband_parameter_sets(self) -> None:
+        header = _read(VT_ROUTING_H)
+        self.assertIn("Avc3 = 0x61766333u", header)
+        self.assertIn("Hev1 = 0x68657631u", header)
+        self.assertIn("inBandParameterSets", header)
+        cpp = _read(VT_ROUTING_CPP)
+        for impl_id in (
+            "org.nullarc.vt.vcn.avc3",
+            "org.nullarc.vt.vcn.hev1",
+            "org.nullarc.vt.vcn.hev1.main10",
+        ):
+            self.assertIn(impl_id, cpp)
+        self.assertIn("Codec::Avc3", cpp)
+        self.assertIn("Codec::Hev1", cpp)
+
+        test_src = _read(VT_ROUTING_TEST)
+        self.assertIn("Codec::Avc3", test_src)
+        self.assertIn("Codec::Hev1", test_src)
+        self.assertIn("gpuVmDpbSlotsForStream", test_src)
+        self.assertIn("coherentDpbSlotsForStream", test_src)
+        self.assertIn("PHXN_VCN_CODEC_AV1", test_src)
+        self.assertIn("PHXN_VCN_CODEC_HVC1", test_src)
+        self.assertIn("3840, 2160", test_src)
+
+    def test_routing_cpp_test_compiles_and_passes_offline(self) -> None:
+        compiler = shutil.which("clang++") or shutil.which("c++")
+        if not compiler:
+            self.skipTest("no C++ compiler available")
+        with tempfile.TemporaryDirectory(prefix="nullarc-vcn-routing-test-") as tmp:
+            binary = Path(tmp) / "test_phx_vt_routing"
+            cmd = [
+                compiler,
+                "-std=c++17",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-O1",
+                "-Isrc",
+                "-Isrc/amd",
+                "-Isrc/uapi",
+                "-Isrc/winsys",
+                str(VT_ROUTING_TEST),
+                str(VT_ROUTING_CPP),
+                "-o",
+                str(binary),
+            ]
+            res = subprocess.run(cmd, cwd=REPO_ROOT, capture_output=True, text=True, check=False)
+            self.assertEqual(
+                res.returncode,
+                0,
+                f"routing test compile failed:\n{res.stdout}\n{res.stderr}",
+            )
+            env = dict(os.environ)
+            for key in ("NVMTL_VCNVT", "NVMTL_VCN_VT", "NMXVT", "PHXVCNVT_REAL"):
+                env.pop(key, None)
+            run = subprocess.run(
+                [str(binary)], cwd=REPO_ROOT, env=env, capture_output=True, text=True, check=False
+            )
+            self.assertEqual(
+                run.returncode,
+                0,
+                f"routing test failed:\n{run.stdout}\n{run.stderr}",
+            )
+            self.assertIn("test_phx_vt_routing: all checks passed", run.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()
