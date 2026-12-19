@@ -244,14 +244,15 @@ static void test_phase9_meta_and_descriptors(void)
     nvmtl_g1_exec_shader_set sh = make_phase9_shaders();
     CHECK(sh.quad_vs.wave_size == 32u && sh.quad_vs.rsrc1 == 0x082C0003u && sh.quad_vs.rsrc4 == 0x03800001u,
           "Phase 9 quad VS metadata pinned");
-    CHECK(sh.solid_ps.spi_ps_input_ena == 0x2u && sh.solid_ps.spi_ps_in_control == 0x8000u,
-          "Phase 9 solid PS metadata pinned");
+    CHECK(sh.solid_ps.spi_ps_input_ena == 0x2u && sh.solid_ps.spi_ps_in_control == 0x8000u &&
+          sh.solid_ps.spi_baryc_cntl == 0x00020000u,
+          "Phase 9 solid PS metadata pinned (including spi_baryc_cntl=0x00020000)");
     CHECK(sh.textured_ps.spi_ps_in_control == 0x8001u && sh.textured_ps.n_ps_input_cntl == 1u &&
-          sh.textured_ps.has_textures == 1u,
-          "Phase 9 textured PS metadata pinned");
+          sh.textured_ps.has_textures == 1u && sh.textured_ps.spi_baryc_cntl == 0x00020000u,
+          "Phase 9 textured PS metadata pinned (including spi_baryc_cntl=0x00020000)");
     CHECK(sh.rounded_rect_ps.spi_ps_input_ena == 0x0F00u && sh.rounded_rect_ps.db_shader_control == 0x50u &&
-          sh.rounded_rect_ps.has_discard == 1u,
-          "Phase 9 rounded-rect SDF PS metadata pinned");
+          sh.rounded_rect_ps.spi_baryc_cntl == 0x00000000u && sh.rounded_rect_ps.has_discard == 1u,
+          "Phase 9 rounded-rect SDF PS metadata pinned (including spi_baryc_cntl=0x00000000)");
 
     /* Attribute-ring V# encoding matches Mesa ac_build_attr_ring_descriptor(GFX11). */
     uint32_t vdesc[4] = { 0 };
@@ -399,6 +400,79 @@ static void test_multilayer_compositor_pass(void)
     const uint64_t last_ps_ubo = (uint64_t)ps_u0 | ((uint64_t)ps_u1 << 32);
     CHECK(last_gs_ubo == aux[2].vs_ubo_va && last_ps_ubo == aux[2].ps_ubo_va && last_gs_ubo != last_ps_ubo,
           "split VS/PS UBO BDAs emitted cleanly to USER_DATA_GS[0..1] and USER_DATA_PS[0..1] with zero collision");
+
+    /* Fix #3: Phase 9 quad VS has LATE_ALLOC_GS=0 (scratch enabled) -> GE_PC_ALLOC.OVERSUB_EN MUST be 0. */
+    uint32_t ge_pc_alloc_val = 0xFFFFFFFFu;
+    CHECK(ib_find_reg_write(ib_buf, ib.ndw, NVMTL_R_030980_GE_PC_ALLOC, &ge_pc_alloc_val, NULL) &&
+          (ge_pc_alloc_val & 1u) == 0u,
+          "GE_PC_ALLOC.OVERSUB_EN == 0 when VS LATE_ALLOC_GS == 0 (scratch deadlock prevention)");
+
+    /* Fix #4: Post-pass PWS flush RELEASE_MEM (PWS_ENABLE=1, w2=0) and 64-bit fence RELEASE_MEM
+     * (PWS_ENABLE=0, DATA_SEL=64BIT) MUST be separate packets. */
+    uint32_t pws_rel_cnt = 0u, fence_rel_cnt = 0u, bad_combined = 0u;
+    size_t pos = 0u;
+    while (pos < ib.ndw) {
+        const uint32_t hdr = ib_buf[pos];
+        const uint32_t op = (hdr >> 8) & 0xFFu;
+        const uint32_t cf = (hdr >> 16) & 0x3FFFu;
+        const uint32_t payload = (op == NVMTL_GFX11_PKT3_NOP && cf == 0x3FFFu) ? 0u : (cf + 1u);
+        if (op == NVMTL_GFX11_PKT3_RELEASE_MEM && payload >= 7u) {
+            const uint32_t w1 = ib_buf[pos + 1u];
+            const uint32_t w2 = ib_buf[pos + 2u];
+            const int pws_en = ((w1 & NVMTL_GFX11_S_491_PWS_ENABLE(1u)) != 0u);
+            const uint32_t dsel = (w2 >> 29) & 0x7u;
+            if (pws_en && w2 != 0u) bad_combined++;
+            if (pws_en && w2 == 0u) pws_rel_cnt++;
+            if (!pws_en && dsel == NVMTL_G1_V_492_DATA_64BIT) fence_rel_cnt++;
+        }
+        pos += 1u + (size_t)payload;
+    }
+    CHECK(bad_combined == 0u && pws_rel_cnt >= 1u && fence_rel_cnt == 1u,
+          "PWS RELEASE_MEM (w2=0) and 64-bit fence RELEASE_MEM (PWS=0) are strictly split");
+
+    /* Verify validator rejects a combined PWS_ENABLE=1 + DATA_SEL=64BIT RELEASE_MEM packet. */
+    uint32_t bad_ib[2048];
+    memcpy(bad_ib, ib_buf, ib.ndw * sizeof(uint32_t));
+    size_t bpos = 0u;
+    while (bpos < ib.ndw) {
+        const uint32_t hdr = bad_ib[bpos];
+        const uint32_t op = (hdr >> 8) & 0xFFu;
+        const uint32_t cf = (hdr >> 16) & 0x3FFFu;
+        const uint32_t payload = (op == NVMTL_GFX11_PKT3_NOP && cf == 0x3FFFu) ? 0u : (cf + 1u);
+        if (op == NVMTL_GFX11_PKT3_RELEASE_MEM && (bad_ib[bpos + 1u] & NVMTL_GFX11_S_491_PWS_ENABLE(1u))) {
+            bad_ib[bpos + 2u] = NVMTL_G1_S_492_DATA_SEL(NVMTL_G1_V_492_DATA_64BIT);
+            break;
+        }
+        bpos += 1u + (size_t)payload;
+    }
+    nvmtl_g1_exec_validate_info bad_vinfo;
+    CHECK(nvmtl_g1_exec_validate_ib(bad_ib, ib.ndw, 1, 1, &bad_vinfo) == NVMTL_G1_EXEC_ERR_VALIDATE,
+          "validator rejects combined PWS_ENABLE=1 + DATA_SEL!=0 RELEASE_MEM");
+
+    /* Fix #3: Verify non-scratch VS with LATE_ALLOC_GS > 0 emits GE_PC_ALLOC.OVERSUB_EN == 1. */
+    nvmtl_g1_exec_shader_set sh_noscratch = sh;
+    sh_noscratch.quad_vs.rsrc2 &= ~NVMTL_G1_RSRC2_SCRATCH_EN;
+    sh_noscratch.quad_vs.scratch_bytes_per_wave = 0u;
+    sh_noscratch.quad_vs.rsrc4 = (sh.quad_vs.rsrc4 & ~(0x7Fu << 16)) | (63u << 16);
+    nvmtl_g1_draw_desc d_solid = make_solid_draw(NVMTL_G1_BLEND_OPAQUE, 0u, 0u, 640u, 480u);
+    nvmtl_g1_render_pass_desc p_ns = make_pass(NVMTL_G1_FMT_BGRA8_UNORM, NVMTL_G1_LOAD_LOAD,
+                                              0x000101000000ull, &d_solid, 1u);
+    nvmtl_g1_exec_pass_input inp_ns = inp;
+    inp_ns.pass = &p_ns;
+    inp_ns.shaders = &sh_noscratch;
+    inp_ns.draw_aux = &aux[0];
+    inp_ns.scratch_va = 0ull;
+    inp_ns.scratch_bytes = 0u;
+    uint32_t ib_ns_buf[1024];
+    nvmtl_gfx11_ib ib_ns;
+    nvmtl_gfx11_ib_init(&ib_ns, ib_ns_buf, 1024u);
+    nvmtl_g1_exec_result res_ns;
+    CHECK(nvmtl_g1_exec_encode_pass(&ib_ns, &inp_ns, &res_ns) == NVMTL_G1_EXEC_OK,
+          "non-scratch VS with LATE_ALLOC_GS=63 encodes OK");
+    uint32_t ge_pc_ns = 0u;
+    CHECK(ib_find_reg_write(ib_ns_buf, ib_ns.ndw, NVMTL_R_030980_GE_PC_ALLOC, &ge_pc_ns, NULL) &&
+          (ge_pc_ns & 1u) == 1u && ((ge_pc_ns >> 1) & 0x3FFu) == 255u,
+          "GE_PC_ALLOC.OVERSUB_EN == 1 and NUM_PC_LINES == 255 when LATE_ALLOC_GS > 0");
 
     /* Verify rounded-rect PS KILL_ENABLE (DB_SHADER_CONTROL = 0x50) was emitted. */
     uint32_t db_val = 0u;

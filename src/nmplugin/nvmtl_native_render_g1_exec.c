@@ -216,7 +216,7 @@ void nvmtl_g1_exec_init_phase9_solid_ps(nvmtl_g1_exec_ps_shader *out, uint64_t i
     out->spi_ps_in_control     = 0x00008000u; /* NUM_INTERP=0 | PS_W32_EN=1 */
     out->spi_shader_col_format = NVMTL_V_028714_SPI_SHADER_FP16_ABGR;
     out->cb_shader_mask        = 0x0000000Fu;
-    out->spi_baryc_cntl        = 0x00000000u;
+    out->spi_baryc_cntl        = 0x00020000u; /* POS_FLOAT_LOCATION=2 (sample) when !ps_uses_frag_coord */
     out->db_shader_control     = 0x00000010u; /* EARLY_Z_THEN_LATE_Z */
     out->n_ps_input_cntl       = 0u;
     out->has_discard           = 0u;
@@ -240,7 +240,7 @@ void nvmtl_g1_exec_init_phase9_textured_ps(nvmtl_g1_exec_ps_shader *out, uint64_
     out->spi_ps_in_control     = 0x00008001u; /* NUM_INTERP=1 | PS_W32_EN=1 */
     out->spi_shader_col_format = NVMTL_V_028714_SPI_SHADER_FP16_ABGR;
     out->cb_shader_mask        = 0x0000000Fu;
-    out->spi_baryc_cntl        = 0x00000000u;
+    out->spi_baryc_cntl        = 0x00020000u; /* POS_FLOAT_LOCATION=2 (sample) when !ps_uses_frag_coord */
     out->db_shader_control     = 0x00000010u; /* EARLY_Z_THEN_LATE_Z */
     out->n_ps_input_cntl       = 1u;
     out->ps_input_cntl[0]      = 0x00000000u; /* OFFSET=0, smooth perspective */
@@ -1066,7 +1066,10 @@ static nvmtl_g1_exec_status g1_emit_vs_pipeline(nvmtl_gfx11_ib *ib, const nvmtl_
                              NVMTL_S_03096C_PRIM_GRP_SIZE_GFX11(252u);
     if ((st = g1_emit_ucfg_reg(ib, NVMTL_R_03096C_GE_CNTL, ge_cntl)) != NVMTL_G1_EXEC_OK) return st;
 
-    const uint32_t ge_pc_alloc = NVMTL_S_030980_OVERSUB_EN(1u) | NVMTL_S_030980_NUM_PC_LINES(255u);
+    const uint32_t late_alloc = (vs->rsrc4 >> 16) & 0x7Fu;
+    const uint32_t oversub_pc_lines = late_alloc ? 256u : 0u; /* matches RADV: late_alloc ? pc_lines/4 : 0 */
+    const uint32_t ge_pc_alloc = NVMTL_S_030980_OVERSUB_EN(oversub_pc_lines > 0u ? 1u : 0u) |
+                                 NVMTL_S_030980_NUM_PC_LINES(oversub_pc_lines > 0u ? oversub_pc_lines - 1u : 0u);
     return g1_emit_ucfg_reg(ib, NVMTL_R_030980_GE_PC_ALLOC, ge_pc_alloc);
 }
 
@@ -1198,8 +1201,11 @@ static nvmtl_g1_exec_status g1_emit_post_pass_flush_and_fence(nvmtl_gfx11_ib *ib
                                                               uint64_t fence_va,
                                                               uint64_t fence_seq)
 {
-    /* VGT_FLUSH (2) + FLUSH_AND_INV_CB_META (2) + RELEASE_MEM (8) + ACQUIRE_MEM PWS (8) = 20 dwords. */
-    nvmtl_g1_exec_status st = g1_ib_reserve(ib, 20u);
+    /* VGT_FLUSH (2) + FLUSH_AND_INV_CB_META (2) + PWS RELEASE_MEM (8) + ACQUIRE_MEM PWS (8)
+     * + optional separate 64-bit fence RELEASE_MEM (8 when fence_va != 0).
+     * Never combine PWS_ENABLE=1 with DATA_SEL!=0 in the same RELEASE_MEM (Mesa ac_cmdbuf_cp.c). */
+    const size_t need = (fence_va != 0ull) ? 28u : 20u;
+    nvmtl_g1_exec_status st = g1_ib_reserve(ib, need);
     if (st != NVMTL_G1_EXEC_OK) return st;
 
     g1_ib_push(ib, NVMTL_GFX11_PKT3_HDR(NVMTL_GFX11_PKT3_EVENT_WRITE, 1u));
@@ -1210,8 +1216,8 @@ static nvmtl_g1_exec_status g1_emit_post_pass_flush_and_fence(nvmtl_gfx11_ib *ib
     g1_ib_push(ib, NVMTL_GFX11_EVENT_TYPE(NVMTL_GFX11_V_028A90_FLUSH_AND_INV_CB_META) |
                    NVMTL_GFX11_EVENT_INDEX(0u));
 
-    /* RELEASE_MEM: CB data flush+inv, GLM WB/INV, GLV/GL1 INV, GL2 WB/INV, SEQ=FWD, PWS_ENABLE=1.
-     * When fence_va != 0, also writes 64-bit fence_seq to memory for PhxAccel zero-copy handoff. */
+    /* 1) PWS flush RELEASE_MEM: CB data flush+inv, GLM WB/INV, GLV/GL1 INV, GL2 WB/INV,
+     *    SEQ=FWD, PWS_ENABLE=1, rel_w2=0, addr=0, data=0 (matches live-proven G0.5). */
     const uint32_t rel_w1 = NVMTL_GFX11_S_491_EVENT_TYPE(NVMTL_GFX11_V_028A90_FLUSH_AND_INV_CB_DATA_TS) |
                             NVMTL_GFX11_S_491_EVENT_INDEX(NVMTL_GFX11_V_491_END_OF_PIPE) |
                             NVMTL_GFX11_S_491_GLM_WB(1u) |
@@ -1223,25 +1229,13 @@ static nvmtl_g1_exec_status g1_emit_post_pass_flush_and_fence(nvmtl_gfx11_ib *ib
                             NVMTL_GFX11_S_491_SEQ(NVMTL_GFX11_V_491_SEQ_FORWARD) |
                             NVMTL_GFX11_S_491_PWS_ENABLE(1u);
 
-    uint32_t rel_w2 = 0u;
-    uint32_t addr_lo = 0u, addr_hi = 0u, data_lo = 0u, data_hi = 0u;
-    if (fence_va != 0ull) {
-        rel_w2 = NVMTL_G1_S_492_DST_SEL(NVMTL_G1_V_492_DST_MEM) |
-                 NVMTL_G1_S_492_INT_SEL(NVMTL_G1_V_492_INT_NONE) |
-                 NVMTL_G1_S_492_DATA_SEL(NVMTL_G1_V_492_DATA_64BIT);
-        addr_lo = (uint32_t)(fence_va & 0xFFFFFFFFull);
-        addr_hi = (uint32_t)(fence_va >> 32);
-        data_lo = (uint32_t)(fence_seq & 0xFFFFFFFFull);
-        data_hi = (uint32_t)(fence_seq >> 32);
-    }
-
     g1_ib_push(ib, NVMTL_GFX11_PKT3_HDR(NVMTL_GFX11_PKT3_RELEASE_MEM, 7u));
     g1_ib_push(ib, rel_w1);
-    g1_ib_push(ib, rel_w2);
-    g1_ib_push(ib, addr_lo);
-    g1_ib_push(ib, addr_hi);
-    g1_ib_push(ib, data_lo);
-    g1_ib_push(ib, data_hi);
+    g1_ib_push(ib, 0u);
+    g1_ib_push(ib, 0u);
+    g1_ib_push(ib, 0u);
+    g1_ib_push(ib, 0u);
+    g1_ib_push(ib, 0u);
     g1_ib_push(ib, 0u);
 
     const uint32_t acq_w1 = NVMTL_GFX11_S_581B_PWS_STAGE_SEL(NVMTL_GFX11_V_581B_CP_ME) |
@@ -1256,6 +1250,25 @@ static nvmtl_g1_exec_status g1_emit_post_pass_flush_and_fence(nvmtl_gfx11_ib *ib
     g1_ib_push(ib, 0u);
     g1_ib_push(ib, NVMTL_GFX11_S_586B_PWS_ENA(1u));
     g1_ib_push(ib, 0u);
+
+    /* 2) Optional separate 64-bit fence RELEASE_MEM: BOTTOM_OF_PIPE_TS, PWS_ENABLE=0,
+     *    DST_SEL=MEM, DATA_SEL=SEND_64_BIT_DATA for PhxAccel zero-copy handoff. */
+    if (fence_va != 0ull) {
+        const uint32_t fence_w1 = NVMTL_GFX11_S_491_EVENT_TYPE(NVMTL_G1_V_028A90_BOTTOM_OF_PIPE_TS) |
+                                  NVMTL_GFX11_S_491_EVENT_INDEX(NVMTL_GFX11_V_491_END_OF_PIPE) |
+                                  NVMTL_GFX11_S_491_PWS_ENABLE(0u);
+        const uint32_t fence_w2 = NVMTL_G1_S_492_DST_SEL(NVMTL_G1_V_492_DST_MEM) |
+                                  NVMTL_G1_S_492_INT_SEL(NVMTL_G1_V_492_INT_NONE) |
+                                  NVMTL_G1_S_492_DATA_SEL(NVMTL_G1_V_492_DATA_64BIT);
+        g1_ib_push(ib, NVMTL_GFX11_PKT3_HDR(NVMTL_GFX11_PKT3_RELEASE_MEM, 7u));
+        g1_ib_push(ib, fence_w1);
+        g1_ib_push(ib, fence_w2);
+        g1_ib_push(ib, (uint32_t)(fence_va & 0xFFFFFFFFull));
+        g1_ib_push(ib, (uint32_t)(fence_va >> 32));
+        g1_ib_push(ib, (uint32_t)(fence_seq & 0xFFFFFFFFull));
+        g1_ib_push(ib, (uint32_t)(fence_seq >> 32));
+        g1_ib_push(ib, 0u);
+    }
 
     return NVMTL_G1_EXEC_OK;
 }
@@ -2000,21 +2013,27 @@ nvmtl_g1_exec_status nvmtl_g1_exec_validate_ib(const uint32_t *ib,
             const uint32_t w1 = ib[pos + 1u];
             const uint32_t w2 = ib[pos + 2u];
             const uint32_t ev_type = w1 & 0x3Fu;
+            const int pws_en = ((w1 & NVMTL_GFX11_S_491_PWS_ENABLE(1u)) != 0u);
+            const uint32_t data_sel = (w2 >> 29) & 0x7u;
+            if (pws_en && (data_sel != 0u || w2 != 0u))
+                return g1_fail_val(info, (uint32_t)pos,
+                                   "RELEASE_MEM must never combine PWS_ENABLE=1 with non-zero DST/INT/DATA_SEL");
             if (saw_draw_yet &&
                 ev_type == NVMTL_GFX11_V_028A90_FLUSH_AND_INV_CB_DATA_TS &&
                 (w1 & NVMTL_GFX11_S_491_GL2_WB(1u)) != 0u &&
                 (w1 & NVMTL_GFX11_S_491_GL2_INV(1u)) != 0u) {
                 saw_rel_after_last_draw = 1;
-                const uint32_t data_sel = (w2 >> 29) & 0x7u;
-                if (data_sel == NVMTL_G1_V_492_DATA_64BIT) {
-                    const uint64_t fva = (uint64_t)ib[pos + 3u] | ((uint64_t)ib[pos + 4u] << 32);
-                    if (!g1_is_valid_va(fva, NVMTL_G1_EXEC_FENCE_ALIGN))
-                        return g1_fail_val(info, (uint32_t)pos, "RELEASE_MEM fence VA invalid or unaligned");
-                    info->fence_release_count++;
-                    info->last_fence_va = fva;
-                    info->saw_fence_write = 1;
-                    saw_fence_after_last_draw = 1;
-                }
+            }
+            if (saw_draw_yet && !pws_en && data_sel == NVMTL_G1_V_492_DATA_64BIT &&
+                (ev_type == NVMTL_G1_V_028A90_BOTTOM_OF_PIPE_TS ||
+                 ev_type == NVMTL_GFX11_V_028A90_FLUSH_AND_INV_CB_DATA_TS)) {
+                const uint64_t fva = (uint64_t)ib[pos + 3u] | ((uint64_t)ib[pos + 4u] << 32);
+                if (!g1_is_valid_va(fva, NVMTL_G1_EXEC_FENCE_ALIGN))
+                    return g1_fail_val(info, (uint32_t)pos, "RELEASE_MEM fence VA invalid or unaligned");
+                info->fence_release_count++;
+                info->last_fence_va = fva;
+                info->saw_fence_write = 1;
+                saw_fence_after_last_draw = 1;
             }
             break;
         }
