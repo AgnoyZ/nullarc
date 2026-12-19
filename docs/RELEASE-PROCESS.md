@@ -14,7 +14,7 @@ gates required before any owner-approved publication.
 | Stage | Owner | What happens |
 |---|---|---|
 | 1. Staging | Reference Mac (`tools/release/build_release.sh`, root-only) or offline fixture | Populate a stage tree with exact signed artifacts. The helper script is reference-only and is never executed by offline CI. |
-| 2. Source invariants | `tools/build_release_bundle.py` | Verify `kKextBuild=36`, 11 `SMCPhxSensor` keys, `phxfb_bl_gamma`, Graphics ABI v2 declarations, and `NVMTL_AIR_COMPILER_TEX` gate from checked-out source. |
+| 2. Source invariants | `tools/build_release_bundle.py` | Verify `kKextBuild=36`, 11 `SMCPhxSensor` keys, `phxfb_bl_gamma`, Graphics ABI v2 declarations, `NVMTL_AIR_COMPILER_TEX` gate, tessellation bounds/synth headers (PR #128), G1/G2 opt-in gate tokens (PR #127/#129), and optional `--check-privacy-audit` from checked-out source. |
 | 3. Artifact & contract gates | `tools/build_release_bundle.py` | Verify required inventory, PCI ID match against source plists, kext/video bundle schemas, ABI symbol/dylib gates, ACPI SSDT checksum, recovery/install static checks. |
 | 4. Signature & trust parity | `tools/build_release_bundle.py` | `codesign --verify --deep --strict` on every Mach-O and signed bundle; exact **9-CDHash** `NMTrustList.kext` parity (0 missing, 0 stale, 0 duplicates, no unlisted Mach-O under `PhxGPU/`). |
 | 5. Deterministic packaging | `tools/build_release_bundle.py` | Emit `MANIFEST.txt` (`nullarc-release-manifest/2`), `RELEASE_NOTES.md`, `SHA256SUMS.txt`, and deterministic `nullarc-<version>-macos26-x86_64.tar.gz`. |
@@ -103,6 +103,8 @@ Options:
 | `--codesign-bin PATH` | Mock/alternate codesign binary (`NULLARC_CODESIGN_BIN`) |
 | `--git-commit SHA` | Record an explicit commit in `RELEASE_NOTES.md` |
 | `--repo-root PATH` | Override repo root for source-invariant/PCI checks |
+| `--check-privacy-audit` | Run `.github/scripts/privacy_audit.py` and fail closed on any violation |
+| `--privacy-audit-diff REF` | Diff base for `--check-privacy-audit` (default `origin/main`; `""` for full repo scan) |
 | `--json` | Emit structured JSON summary |
 
 ### 3.3 Reference-machine staging helper

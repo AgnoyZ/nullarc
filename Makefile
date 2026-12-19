@@ -2542,3 +2542,22 @@ test-sleep-display-audit:
 	python3 -B -m unittest -v tests/test_audit_sleep_display_topo.py
 	@echo "test-sleep-display-audit: OK (offline synthetic fixtures + PII scrubber, zero live mutations)"
 # ---- End Sleep/Wake & External Display Topology Audit ----
+
+# ---- v0.8.0 Release Pipeline, Benchmark Dashboard & Wave 6 Final Acceptance Automation (Item 177, 100% offline) ----
+.PHONY: test-wave6-staging test-v080-release-automation
+test-wave6-staging:
+	nice -n 15 python3 -B -m unittest -v tests/test_wave6_staging_checker.py
+	nice -n 15 python3 -B tools/release/verify_wave6_staging.py --synthetic-fixture --dry-run --json >/dev/null
+	@echo "test-wave6-staging: OK (offline Wave 6 staging/rollback dry-run verifier, zero live mutations)"
+
+test-v080-release-automation: test-wave6-staging
+	nice -n 15 python3 -B -m unittest -v \
+	    tests/test_release_v080_pipeline.py \
+	    tests/test_nullarc_bench_wave6.py \
+	    tests/test_nullarc_compat_matrix.py \
+	    tests/test_nullarc_bench_dashboard.py \
+	    tests/test_recovery_and_release.py
+	nice -n 15 python3 -B tools/build_release_bundle.py --synthetic-fixture --dry-run --check-privacy-audit --json >/dev/null
+	nice -n 15 python3 -B tools/nullarc_compat_matrix.py --dry-run --format json >/dev/null
+	@echo "test-v080-release-automation: OK (v0.8.0 release + Wave 6 Final bench/compat/staging offline gates)"
+# ---- End v0.8.0 Release Pipeline & Wave 6 Final Acceptance Automation ----

@@ -104,15 +104,48 @@ BLIT_SUITE_CASES: tuple[str, ...] = (
     "fallback_unaligned_fill",
 )
 
-# Phase 10 documented AIR->NIR coverage baselines (offline reference only).
+# Phase 11 documented AIR->NIR coverage baselines (offline reference only).
 AIR_NIR_REFERENCE = {
     "pure_buffer_covered": 894,
     "pure_buffer_total": 900,
     "pure_buffer_overall_covered": 882,
     "pure_buffer_overall_total": 1196,
-    "tex_covered": 541,
+    "tex_covered": 665,
     "tex_total": 744,
+    "tex_pure_2d_covered": 574,
+    "tex_pure_2d_total": 576,
+    "graphics_covered": 48,
+    "graphics_total": 113,
 }
+
+# Native Render G1 Metal API opt-in probe scenes (PR #127).
+G1_METAL_SCENES: tuple[str, ...] = (
+    "solid_quad",
+    "textured_quad",
+    "rounded_rect_clip",
+)
+
+# Native Render G2 3D standalone probe scenes (PR #124).
+G2_STANDALONE_SCENES: tuple[str, ...] = (
+    "3d-indexed-triangle-color",
+    "3d-depth-occlusion",
+    "3d-mrt2-dual-target",
+    "3d-fallback-rejection",
+)
+
+# Native Render G2 Metal API 3D opt-in probe checks (PR #129: 5 scenes / 6 checks).
+G2_METAL_SCENES: tuple[str, ...] = (
+    "vbo_triangle",
+    "indexed_quad_u16",
+    "indexed_quad_u32",
+    "depth_d32f_overlap",
+    "stencil_mrt",
+    "failclosed_d16_depth",
+)
+
+G1_METAL_REPORT_SCHEMA = "nullarc-g1-metal-report/1"
+G2_REPORT_SCHEMA = "nullarc-g2-report/1"
+TESS_GATE_REPORT_SCHEMA = "nullarc-tess-gate-report/1"
 
 # All 7 Phx / VCN / Zero-Copy fault sysctls monitored by NullArc harnesses.
 FAULT_SYSCTLS: tuple[str, ...] = (
@@ -134,6 +167,9 @@ BACKEND_CANONICAL_ORDER: tuple[str, ...] = (
     "native_render_g0",
     "native_render_g05",
     "native_render_g1",
+    "native_render_g1_metal",
+    "native_render_g2",
+    "native_render_g2_metal",
 )
 
 BACKEND_LABELS: dict[str, str] = {
@@ -145,6 +181,9 @@ BACKEND_LABELS: dict[str, str] = {
     "native_render_g0": "Native Render G0",
     "native_render_g05": "Native Render G0.5",
     "native_render_g1": "Native Render G1 (Compositor)",
+    "native_render_g1_metal": "Native Render G1 (Metal Opt-In)",
+    "native_render_g2": "Native Render G2 (3D IP_GFX)",
+    "native_render_g2_metal": "Native Render G2 (Metal 3D Opt-In)",
 }
 
 BACKEND_COLORS: dict[str, str] = {
@@ -156,6 +195,9 @@ BACKEND_COLORS: dict[str, str] = {
     "native_render_g0": "#f59e0b",
     "native_render_g05": "#ec4899",
     "native_render_g1": "#14b8a6",
+    "native_render_g1_metal": "#0d9488",
+    "native_render_g2": "#f97316",
+    "native_render_g2_metal": "#ea580c",
 }
 
 _BACKEND_ALIASES: dict[str, str] = {
@@ -188,6 +230,16 @@ _BACKEND_ALIASES: dict[str, str] = {
     "g1": "native_render_g1",
     "g1_compositor": "native_render_g1",
     "ws_g1": "native_render_g1",
+    "native_render_g1_metal": "native_render_g1_metal",
+    "g1_metal": "native_render_g1_metal",
+    "metal_g1": "native_render_g1_metal",
+    "native_render_g2": "native_render_g2",
+    "render_g2": "native_render_g2",
+    "g2": "native_render_g2",
+    "g2_3d": "native_render_g2",
+    "native_render_g2_metal": "native_render_g2_metal",
+    "g2_metal": "native_render_g2_metal",
+    "metal_g2": "native_render_g2_metal",
     "native_compute_air_nir_tex": "native_compute_air_nir_tex",
     "native_air_nir_tex": "native_compute_air_nir_tex",
     "air_nir_tex": "native_compute_air_nir_tex",
@@ -200,6 +252,7 @@ _COMPAT_CASE_BACKEND_MAP: dict[str, tuple[str, str]] = {
     "compute_metal_e2e_radv": ("metal_compute_e2e", "radv"),
     "compute_metal_e2e_native": ("metal_compute_e2e", "native_compute_spirv"),
     "compute_metal_e2e_air_nir": ("metal_compute_e2e", "native_compute_air_nir"),
+    "compute_air_nir_tex_probe": ("metal_air_tex_probe", "native_compute_air_nir_tex"),
     "compute_air_nir_tex_copy_f32": ("tex_copy_f32", "native_compute_air_nir_tex"),
     "compute_air_nir_tex_sample_f32": ("tex_sample_f32", "native_compute_air_nir_tex"),
     "compute_mps_wave32_microbench": ("mps_wave32_microbench", "radv"),
@@ -208,10 +261,13 @@ _COMPAT_CASE_BACKEND_MAP: dict[str, tuple[str, str]] = {
     "render_native_g0_probe": ("offscreen_solid_quad", "native_render_g0"),
     "render_native_g05_probe": ("offscreen_textured_quad", "native_render_g05"),
     "render_native_g1_probe": ("ws_compositor_g1", "native_render_g1"),
+    "render_native_g1_metal_probe": ("metal_g1_optin_probe", "native_render_g1_metal"),
     "render_native_g1_desktop": ("ws-desktop-bg-window", "native_render_g1"),
     "render_native_g1_stack": ("ws-three-layer-stack", "native_render_g1"),
     "render_native_g1_rounded": ("ws-rounded-window-clip", "native_render_g1"),
     "render_native_g1_fallback": ("ws-fallback-rejection", "native_render_g1"),
+    "render_native_g2_probe": ("native_g2_3d_probe", "native_render_g2"),
+    "render_native_g2_metal_probe": ("metal_g2_3d_optin_probe", "native_render_g2_metal"),
     "blit_native_metal_e2e": ("metal_blit_e2e", "native_blit"),
     "blit_compute_blit": ("blit_compute_blit", "native_blit"),
     "blit_fallback_unaligned_fill": ("fallback_unaligned_fill", "native_blit"),
@@ -745,6 +801,117 @@ class GpuSensorTelemetry:
 
 
 @dataclasses.dataclass(frozen=True)
+class RenderG1MetalSceneResult:
+    """One Native Render G1 Metal opt-in API probe scene result (tools/metal_native_render_g1_probe.m)."""
+
+    scene: str
+    mode: str = "optin"  # optin | control | dry-run
+    status: str = "PASS"
+    pixels: int | None = None
+    exact_pixels: int | None = None
+    elapsed_ms: float | None = None
+    gpu_calls: int | None = None
+    dry_run: bool = False
+    notes: str = ""
+
+    @property
+    def bit_exact(self) -> bool | None:
+        if self.pixels is not None and self.exact_pixels is not None:
+            return self.exact_pixels == self.pixels
+        return None
+
+    def to_dict(self) -> dict[str, Any]:
+        d = dataclasses.asdict(self)
+        d["bit_exact"] = self.bit_exact
+        return d
+
+
+@dataclasses.dataclass(frozen=True)
+class RenderG2SceneResult:
+    """One Native Render G2 3D probe result (native_render_g2_probe.c or metal_native_render_g2_probe.m)."""
+
+    scene: str
+    probe: str = "metal"  # metal | standalone
+    mode: str = "optin"  # optin | control | live | dry-run
+    status: str = "PASS"
+    gpu_ms: float | None = None
+    total_pixels: int | None = None
+    exact_pixels: int | None = None
+    within_tol_pixels: int | None = None
+    max_delta: int | None = None
+    rt_count: int | None = None
+    fence_ok: bool | None = None
+    depth_write_ok: bool | None = None
+    fail_closed_ok: bool | None = None
+    gpu_calls: int | None = None
+    dry_run: bool = False
+    notes: str = ""
+
+    @property
+    def bit_exact(self) -> bool | None:
+        if self.total_pixels is not None and self.exact_pixels is not None:
+            return self.exact_pixels == self.total_pixels
+        return None
+
+    def to_dict(self) -> dict[str, Any]:
+        d = dataclasses.asdict(self)
+        d["bit_exact"] = self.bit_exact
+        return d
+
+
+@dataclasses.dataclass(frozen=True)
+class TessellationSafetyGateReport:
+    """Post-PR #128 tessellation hang-fix offline verification + controlled live readiness gate."""
+
+    offline_synth_checks_passed: int | None = None
+    offline_synth_checks_total: int | None = None
+    offline_wiring_tests_passed: int | None = None
+    offline_wiring_tests_total: int | None = None
+    spirv_val_passed: bool | None = None
+    defects_verified: tuple[str, ...] = ()
+    staged_bundle_verified: bool | None = None
+    trust_list_verified: bool | None = None
+    rollback_verified: bool | None = None
+    live_executed: bool = False
+    hang_kills_delta: int | None = None
+    fault_deltas_clean: bool | None = None
+    status: str = "PASS"
+    notes: str = ""
+
+    @property
+    def offline_ready(self) -> bool:
+        synth_ok = (
+            self.offline_synth_checks_passed is not None
+            and self.offline_synth_checks_total is not None
+            and self.offline_synth_checks_total > 0
+            and self.offline_synth_checks_passed >= self.offline_synth_checks_total
+        )
+        wiring_ok = (
+            self.offline_wiring_tests_passed is not None
+            and self.offline_wiring_tests_total is not None
+            and self.offline_wiring_tests_total > 0
+            and self.offline_wiring_tests_passed >= self.offline_wiring_tests_total
+        )
+        return synth_ok and wiring_ok and (self.spirv_val_passed is not False)
+
+    @property
+    def controlled_live_ready(self) -> bool:
+        return (
+            self.offline_ready
+            and (self.staged_bundle_verified is True)
+            and (self.trust_list_verified is True)
+            and (self.rollback_verified is True)
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        d = dataclasses.asdict(self)
+        d["defects_verified"] = list(self.defects_verified)
+        d["offline_ready"] = self.offline_ready
+        d["controlled_live_ready"] = self.controlled_live_ready
+        return d
+
+
+@dataclasses.dataclass(frozen=True)
 class BenchmarkSnapshot:
     release: str
     source_format: str
@@ -760,6 +927,9 @@ class BenchmarkSnapshot:
     desktop: DesktopSmoothnessMetrics = dataclasses.field(default_factory=DesktopSmoothnessMetrics)
     notes: str = ""
     g1_scenes: tuple[RenderG1SceneResult, ...] = ()
+    g1_metal_scenes: tuple[RenderG1MetalSceneResult, ...] = ()
+    g2_scenes: tuple[RenderG2SceneResult, ...] = ()
+    tess_gate: TessellationSafetyGateReport | None = None
     blit_suite: BlitSuiteReport | None = None
     air_nir: AirNirReport | None = None
     sensors: GpuSensorTelemetry | None = None
@@ -781,6 +951,9 @@ class BenchmarkSnapshot:
             "desktop": self.desktop.to_dict(),
             "notes": self.notes,
             "g1_scenes": [g.to_dict() for g in self.g1_scenes],
+            "g1_metal_scenes": [g.to_dict() for g in self.g1_metal_scenes],
+            "g2_scenes": [g.to_dict() for g in self.g2_scenes],
+            "tess_gate": self.tess_gate.to_dict() if self.tess_gate is not None else None,
             "blit_suite": self.blit_suite.to_dict() if self.blit_suite is not None else None,
             "air_nir": self.air_nir.to_dict() if self.air_nir is not None else None,
             "sensors": self.sensors.to_dict() if self.sensors is not None else None,
@@ -1353,6 +1526,8 @@ def parse_air_nir_report_text(text: str, *, source_label: str = "") -> AirNirRep
     pure_covered = pure_total = None
     overall_covered = overall_total = None
     tex_covered = tex_total = None
+    pure_2d_covered = pure_2d_total = None
+    graphics_covered = graphics_total = None
     for line in text.splitlines():
         low = line.lower()
         pairs = re.findall(r"([0-9][0-9,]*)\s*/\s*([0-9][0-9,]*)", line)
@@ -1363,7 +1538,11 @@ def parse_air_nir_report_text(text: str, *, source_label: str = "") -> AirNirRep
             bv = int(b.replace(",", ""))
             if bv == 0:
                 continue
-            if "tex" in low or "texture" in low:
+            if "graphics" in low and ("vs" in low or "ps" in low or bv == 113):
+                graphics_covered, graphics_total = av, bv
+            elif ("pure-2d" in low or "pure_2d" in low) and bv >= 100:
+                pure_2d_covered, pure_2d_total = av, bv
+            elif "tex" in low or "texture" in low:
                 if "tex_copy" in low or "tex_sample" in low:
                     continue
                 if bv >= 100:
@@ -1430,6 +1609,38 @@ def parse_air_nir_report_text(text: str, *, source_label: str = "") -> AirNirRep
             be = _to_bool(re.search(r"bit[_ ]?exact\s*[=:]\s*([A-Za-z0-9]+)", raw_line).group(1)) if re.search(
                 r"bit[_ ]?exact\s*[=:]\s*([A-Za-z0-9]+)", raw_line
             ) else None
+            # Also parse tools/metal_air_tex_probe.m live format:
+            #   kernel tex_copy_f32: PASS pixels=4096 exact=4096/4096 max_delta=0.000000 tolerance=0.000000 elapsed_ms=0.310 gpu_calls=1
+            m_probe = re.search(
+                rf"kernel\s+{re.escape(kernel)}\s*:\s*(PASS|FAIL)\b(.*)",
+                raw_line,
+                flags=re.IGNORECASE,
+            )
+            if m_probe:
+                rest = m_probe.group(2)
+                elapsed = _re_first_float(r"\belapsed_ms\s*=\s*([0-9]+(?:\.[0-9]+)?)", rest)
+                m_ex = re.search(r"\bexact\s*=\s*(\d+)\s*/\s*(\d+)", rest)
+                if be is None and m_ex:
+                    be = int(m_ex.group(1)) == int(m_ex.group(2))
+                if n_ms is None and r_ms is None and elapsed is not None:
+                    if tex_opt is False:
+                        r_ms = elapsed
+                    else:
+                        n_ms = elapsed
+                st_tok = m_probe.group(1).upper()
+                max_d = _re_first_float(r"\bmax_delta\s*=\s*([0-9]+(?:\.[0-9]+)?)", rest)
+                note = f"max_delta={max_d:.6f}" if max_d is not None else ""
+                tex_probe.append(
+                    AirNirTexKernelResult(
+                        kernel=kernel,
+                        native_ms=n_ms,
+                        radv_ms=r_ms,
+                        bit_exact=be,
+                        status=st_tok,
+                        notes=note,
+                    )
+                )
+                break
             if n_ms is None and r_ms is None:
                 continue
             tex_probe.append(
@@ -1443,7 +1654,14 @@ def parse_air_nir_report_text(text: str, *, source_label: str = "") -> AirNirRep
             )
             break
 
-    status = "FAIL" if re.search(r"RESULT:\s*FAIL|^\s*FAIL\b", text, flags=re.MULTILINE) else "PASS"
+    status = "FAIL" if re.search(r"RESULT:\s*FAIL|^\s*FAIL\b|kernel\s+\w+\s*:\s*FAIL\b|metal_air_tex_probe:\s*FAIL\b", text, flags=re.MULTILINE) else "PASS"
+    note_parts: list[str] = []
+    if source_label:
+        note_parts.append(f"source={source_label}")
+    if pure_2d_covered is not None and pure_2d_total:
+        note_parts.append(f"pure_2d={pure_2d_covered}/{pure_2d_total}")
+    if graphics_covered is not None and graphics_total:
+        note_parts.append(f"graphics={graphics_covered}/{graphics_total}")
     return AirNirReport(
         radv_compute_ms=radv_ms,
         native_compute_ms=native_ms,
@@ -1462,7 +1680,7 @@ def parse_air_nir_report_text(text: str, *, source_label: str = "") -> AirNirRep
         tex_total=tex_total,
         tex_probe=tuple(tex_probe),
         status=status,
-        notes=f"source={source_label}" if source_label else "",
+        notes="; ".join(note_parts),
     )
 
 
@@ -1783,6 +2001,431 @@ def parse_sensors_report_file(path: str | pathlib.Path) -> GpuSensorTelemetry:
     return parse_sensors_text(text, source_label=p.name)
 
 
+# --------------------------------------------------------------------------- #
+# Wave 6 Final Parsers: G1 Metal Probe, G2 3D Probes, Tessellation Safety Gate
+# --------------------------------------------------------------------------- #
+
+def _g1_metal_result_from_dict(item: Mapping[str, Any]) -> RenderG1MetalSceneResult:
+    scene = str(item.get("scene") or item.get("name") or "").strip()
+    mode = str(item.get("mode") or item.get("render_mode") or "optin").strip().lower()
+    raw_status = item.get("status")
+    if isinstance(raw_status, bool):
+        status = "PASS" if raw_status else "FAIL"
+    else:
+        status = str(raw_status or "PASS").upper()
+    return RenderG1MetalSceneResult(
+        scene=scene,
+        mode=mode,
+        status=status,
+        pixels=_to_int(item.get("pixels") if "pixels" in item else item.get("total_pixels")),
+        exact_pixels=_to_int(item.get("exact_pixels") if "exact_pixels" in item else item.get("exact")),
+        elapsed_ms=_to_float(item.get("elapsed_ms") if "elapsed_ms" in item else item.get("gpu_ms")),
+        gpu_calls=_to_int(item.get("gpu_calls")),
+        dry_run=bool(_to_bool(item.get("dry_run")) or mode == "dry-run"),
+        notes=str(item.get("notes") or ""),
+    )
+
+
+def parse_g1_metal_report_text(text: str, *, source_label: str = "") -> list[RenderG1MetalSceneResult]:
+    """Parse tools/metal_native_render_g1_probe.m --dry-run or --live stdout."""
+    results: list[RenderG1MetalSceneResult] = []
+    mode = "optin"
+    is_dry = False
+    m_mode = re.search(r"metal_native_render_g1_probe:\s*MODE=(\S+)", text)
+    if m_mode and m_mode.group(1).lower() == "dry-run":
+        is_dry = True
+        mode = "dry-run"
+    m_rm = re.search(r"\brender_mode=(optin|control)\b", text)
+    if m_rm and not is_dry:
+        mode = m_rm.group(1).lower()
+
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        m_live = re.match(r"^scene\s+([A-Za-z0-9_-]+)\s*:\s*(PASS|FAIL)\b(.*)", line)
+        if m_live:
+            scene = m_live.group(1)
+            status = m_live.group(2).upper()
+            rest = m_live.group(3)
+            pixels = _re_first_int(r"\bpixels=(\d+)", rest)
+            exact = None
+            m_ex = re.search(r"\bexact=(\d+)/(\d+)", rest)
+            if m_ex:
+                exact = int(m_ex.group(1))
+                if pixels is None:
+                    pixels = int(m_ex.group(2))
+            elapsed = _re_first_float(r"\belapsed_ms=([0-9]+(?:\.[0-9]+)?)", rest)
+            gpu_calls = _re_first_int(r"\bgpu_calls=(\d+)", rest)
+            err_m = re.search(r"\berror=([^\s]+)", rest)
+            notes_parts: list[str] = []
+            if err_m:
+                notes_parts.append(f"error={err_m.group(1)}")
+            if source_label:
+                notes_parts.append(f"source={source_label}")
+            results.append(
+                RenderG1MetalSceneResult(
+                    scene=scene,
+                    mode=mode,
+                    status=status,
+                    pixels=pixels,
+                    exact_pixels=exact,
+                    elapsed_ms=elapsed,
+                    gpu_calls=gpu_calls,
+                    dry_run=False,
+                    notes="; ".join(notes_parts),
+                )
+            )
+            continue
+        m_plan = re.match(r"^plan:\s*scene=([A-Za-z0-9_-]+)\b(.*)", line)
+        if m_plan and is_dry:
+            scene = m_plan.group(1)
+            rest = m_plan.group(2)
+            pixels = _re_first_int(r"\bpixels=(\d+)", rest)
+            results.append(
+                RenderG1MetalSceneResult(
+                    scene=scene,
+                    mode="dry-run",
+                    status="PASS",
+                    pixels=pixels,
+                    exact_pixels=pixels,
+                    elapsed_ms=None,
+                    gpu_calls=0,
+                    dry_run=True,
+                    notes=f"source={source_label}" if source_label else "dry-run plan",
+                )
+            )
+    return results
+
+
+def parse_g1_metal_report_file(path: str | pathlib.Path) -> list[RenderG1MetalSceneResult]:
+    p = pathlib.Path(path)
+    text = p.read_text(encoding="utf-8")
+    stripped = text.lstrip()
+    if stripped.startswith(("{", "[")):
+        try:
+            obj = json.loads(text)
+        except json.JSONDecodeError:
+            obj = None
+        if isinstance(obj, list):
+            return [_g1_metal_result_from_dict(x) for x in obj if isinstance(x, Mapping)]
+        if isinstance(obj, Mapping):
+            items = obj.get("scenes") or obj.get("g1_metal_scenes") or obj.get("results") or []
+            if isinstance(items, list):
+                return [_g1_metal_result_from_dict(x) for x in items if isinstance(x, Mapping)]
+    return parse_g1_metal_report_text(text, source_label=p.name)
+
+
+def _g2_result_from_dict(item: Mapping[str, Any]) -> RenderG2SceneResult:
+    scene = str(item.get("scene") or item.get("name") or "").strip()
+    probe = str(item.get("probe") or ("standalone" if scene.startswith("3d-") else "metal")).strip().lower()
+    mode = str(item.get("mode") or item.get("render_mode") or "optin").strip().lower()
+    raw_status = item.get("status")
+    if isinstance(raw_status, bool):
+        status = "PASS" if raw_status else "FAIL"
+    else:
+        status = str(raw_status or "PASS").upper()
+    return RenderG2SceneResult(
+        scene=scene,
+        probe=probe,
+        mode=mode,
+        status=status,
+        gpu_ms=_to_float(item.get("gpu_ms") if "gpu_ms" in item else item.get("elapsed_ms")),
+        total_pixels=_to_int(item.get("total_pixels") if "total_pixels" in item else item.get("pixels")),
+        exact_pixels=_to_int(item.get("exact_pixels") if "exact_pixels" in item else item.get("exact")),
+        within_tol_pixels=_to_int(item.get("within_tol_pixels") if "within_tol_pixels" in item else item.get("within_tol")),
+        max_delta=_to_int(item.get("max_delta")),
+        rt_count=_to_int(item.get("rt_count")),
+        fence_ok=_to_bool(item.get("fence_ok") if "fence_ok" in item else item.get("fence")),
+        depth_write_ok=_to_bool(item.get("depth_write_ok") if "depth_write_ok" in item else item.get("depth_write")),
+        fail_closed_ok=_to_bool(item.get("fail_closed_ok") if "fail_closed_ok" in item else item.get("fail_closed")),
+        gpu_calls=_to_int(item.get("gpu_calls")),
+        dry_run=bool(_to_bool(item.get("dry_run")) or mode == "dry-run"),
+        notes=str(item.get("notes") or ""),
+    )
+
+
+def parse_g2_report_text(text: str, *, source_label: str = "") -> list[RenderG2SceneResult]:
+    """Parse both tools/native_render_g2_probe.c and tools/metal_native_render_g2_probe.m stdout."""
+    results: list[RenderG2SceneResult] = []
+    metal_mode = "optin"
+    metal_dry = False
+    m_mm = re.search(r"metal_native_render_g2_probe:\s*MODE=(\S+)", text)
+    if m_mm and m_mm.group(1).lower() == "dry-run":
+        metal_dry = True
+        metal_mode = "dry-run"
+    m_rm = re.search(r"\brender_mode=(optin|control)\b", text)
+    if m_rm and not metal_dry:
+        metal_mode = m_rm.group(1).lower()
+
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+
+        # 1. tools/native_render_g2_probe.c standalone format:
+        #    DRY-RUN [3d-indexed-triangle-color] PASS ...
+        #    LIVE    [3d-indexed-triangle-color] PASS 256x256 MRT1 draws=1 seq=... gpu=0.210ms fence=OK rt0_pixels=65536 exact=65536 within_tol=65536(tol=2) max_delta=0
+        m_std = re.match(r"^(DRY-RUN|LIVE)\s+\[([^\]]+)\]\s+(PASS|FAIL)\b(.*)", line)
+        if m_std:
+            kind = m_std.group(1).upper()
+            scene = m_std.group(2).strip()
+            status = m_std.group(3).upper()
+            rest = m_std.group(4)
+            is_dry = kind == "DRY-RUN"
+            gpu_ms = _re_first_float(r"\bgpu=([0-9]+(?:\.[0-9]+)?)\s*ms", rest)
+            pixels = _re_first_int(r"\brt0_pixels=(\d+)", rest)
+            if pixels is None:
+                pixels = _re_first_int(r"\bpixels=(\d+)", rest)
+            exact = _re_first_int(r"\bexact=(\d+)", rest)
+            within_tol = _re_first_int(r"\bwithin_tol=(\d+)", rest)
+            max_delta = _re_first_int(r"\bmax_delta=(\d+)", rest)
+            rt_count = 2 if "MRT2" in rest else (1 if "MRT1" in rest else None)
+            fence_ok: bool | None = None
+            m_f = re.search(r"\bfence=(OK|MISMATCH)\b", rest)
+            if m_f:
+                fence_ok = m_f.group(1) == "OK"
+            depth_ok: bool | None = None
+            m_d = re.search(r"\bdepth_write=(OK|MISSING)\b", rest)
+            if m_d:
+                depth_ok = m_d.group(1) == "OK"
+            fail_closed_ok = True if ("fail-closed" in rest.lower() and status == "PASS") else (
+                False if ("fail-closed" in rest.lower() and status == "FAIL") else None
+            )
+            results.append(
+                RenderG2SceneResult(
+                    scene=scene,
+                    probe="standalone",
+                    mode="dry-run" if is_dry else "live",
+                    status=status,
+                    gpu_ms=gpu_ms,
+                    total_pixels=pixels,
+                    exact_pixels=exact,
+                    within_tol_pixels=within_tol,
+                    max_delta=max_delta,
+                    rt_count=rt_count,
+                    fence_ok=fence_ok,
+                    depth_write_ok=depth_ok,
+                    fail_closed_ok=fail_closed_ok,
+                    gpu_calls=0 if is_dry else 1,
+                    dry_run=is_dry,
+                    notes=f"source={source_label}" if source_label else "",
+                )
+            )
+            continue
+
+        # 2. tools/metal_native_render_g2_probe.m live format:
+        #    scene vbo_triangle: PASS pixels=4096 exact=4096/4096 elapsed_ms=0.210 gpu_calls=1
+        m_met = re.match(r"^scene\s+([A-Za-z0-9_-]+)\s*:\s*(PASS|FAIL)\b(.*)", line)
+        if m_met:
+            scene = m_met.group(1)
+            status = m_met.group(2).upper()
+            rest = m_met.group(3)
+            pixels = _re_first_int(r"\bpixels=(\d+)", rest)
+            exact = None
+            m_ex = re.search(r"\bexact=(\d+)/(\d+)", rest)
+            if m_ex:
+                exact = int(m_ex.group(1))
+                if pixels is None:
+                    pixels = int(m_ex.group(2))
+            elapsed = _re_first_float(r"\belapsed_ms=([0-9]+(?:\.[0-9]+)?)", rest)
+            gpu_calls = _re_first_int(r"\bgpu_calls=(\d+)", rest)
+            rt_count = 2 if "mrt" in scene.lower() else 1
+            fail_closed_ok = True if ("failclosed" in scene.lower() and status == "PASS") else (
+                False if ("failclosed" in scene.lower() and status == "FAIL") else None
+            )
+            results.append(
+                RenderG2SceneResult(
+                    scene=scene,
+                    probe="metal",
+                    mode=metal_mode,
+                    status=status,
+                    gpu_ms=elapsed,
+                    total_pixels=pixels,
+                    exact_pixels=exact,
+                    within_tol_pixels=exact,
+                    max_delta=0 if (pixels is not None and exact == pixels) else None,
+                    rt_count=rt_count,
+                    fence_ok=None,
+                    depth_write_ok=(True if "depth" in scene.lower() and status == "PASS" else None),
+                    fail_closed_ok=fail_closed_ok,
+                    gpu_calls=gpu_calls,
+                    dry_run=False,
+                    notes=f"source={source_label}" if source_label else "",
+                )
+            )
+            continue
+
+        # 3. tools/metal_native_render_g2_probe.m --dry-run plan lines
+        m_plan = re.match(r"^plan:\s*scene=([A-Za-z0-9_-]+)\b(.*)", line)
+        if m_plan and metal_dry:
+            scene = m_plan.group(1)
+            rest = m_plan.group(2)
+            pixels = _re_first_int(r"\bpixels=(\d+)", rest)
+            results.append(
+                RenderG2SceneResult(
+                    scene=scene,
+                    probe="metal",
+                    mode="dry-run",
+                    status="PASS",
+                    gpu_ms=None,
+                    total_pixels=pixels,
+                    exact_pixels=pixels,
+                    within_tol_pixels=pixels,
+                    max_delta=0,
+                    rt_count=2 if "mrt" in scene.lower() else 1,
+                    fail_closed_ok=(True if "failclosed" in scene.lower() else None),
+                    gpu_calls=0,
+                    dry_run=True,
+                    notes=f"source={source_label}" if source_label else "dry-run plan",
+                )
+            )
+    return results
+
+
+def parse_g2_report_file(path: str | pathlib.Path) -> list[RenderG2SceneResult]:
+    p = pathlib.Path(path)
+    text = p.read_text(encoding="utf-8")
+    stripped = text.lstrip()
+    if stripped.startswith(("{", "[")):
+        try:
+            obj = json.loads(text)
+        except json.JSONDecodeError:
+            obj = None
+        if isinstance(obj, list):
+            return [_g2_result_from_dict(x) for x in obj if isinstance(x, Mapping)]
+        if isinstance(obj, Mapping):
+            items = obj.get("scenes") or obj.get("g2_scenes") or obj.get("results") or []
+            if isinstance(items, list):
+                return [_g2_result_from_dict(x) for x in items if isinstance(x, Mapping)]
+    return parse_g2_report_text(text, source_label=p.name)
+
+
+def _tess_gate_from_dict(raw: Mapping[str, Any]) -> TessellationSafetyGateReport:
+    defects_raw = raw.get("defects_verified") or ()
+    defects = tuple(str(x) for x in defects_raw) if isinstance(defects_raw, (list, tuple)) else ()
+    return TessellationSafetyGateReport(
+        offline_synth_checks_passed=_to_int(raw.get("offline_synth_checks_passed")),
+        offline_synth_checks_total=_to_int(raw.get("offline_synth_checks_total")),
+        offline_wiring_tests_passed=_to_int(raw.get("offline_wiring_tests_passed")),
+        offline_wiring_tests_total=_to_int(raw.get("offline_wiring_tests_total")),
+        spirv_val_passed=_to_bool(raw.get("spirv_val_passed")),
+        defects_verified=defects,
+        staged_bundle_verified=_to_bool(raw.get("staged_bundle_verified")),
+        trust_list_verified=_to_bool(raw.get("trust_list_verified")),
+        rollback_verified=_to_bool(raw.get("rollback_verified")),
+        live_executed=bool(_to_bool(raw.get("live_executed"))),
+        hang_kills_delta=_to_int(raw.get("hang_kills_delta")),
+        fault_deltas_clean=_to_bool(raw.get("fault_deltas_clean")),
+        status=str(raw.get("status") or "PASS").upper(),
+        notes=str(raw.get("notes") or ""),
+    )
+
+
+def parse_tess_gate_report_text(text: str, *, source_label: str = "") -> TessellationSafetyGateReport:
+    """Parse post-PR #128 tessellation synth/wiring & controlled live readiness report."""
+    synth_pass = synth_total = None
+    m_synth = re.search(
+        r"test_nmplugin_tess_synth:\s*(PASS|FAIL)\s*\((\d+)\s+checks?,\s*(\d+)\s+failures?\)",
+        text,
+        flags=re.IGNORECASE,
+    )
+    if m_synth:
+        synth_total = int(m_synth.group(2))
+        synth_fail = int(m_synth.group(3))
+        synth_pass = max(0, synth_total - synth_fail)
+    else:
+        m_sc = re.search(r"offline_synth_checks\s*=\s*(\d+)\s*/\s*(\d+)", text)
+        if m_sc:
+            synth_pass, synth_total = int(m_sc.group(1)), int(m_sc.group(2))
+
+    wiring_pass = wiring_total = None
+    m_wire = re.search(r"Ran\s+(\d+)\s+tests?\s+in\b.*?\n\s*(OK|FAILED)", text, flags=re.DOTALL)
+    if m_wire:
+        wiring_total = int(m_wire.group(1))
+        wiring_pass = wiring_total if m_wire.group(2) == "OK" else 0
+    else:
+        m_wc = re.search(r"offline_wiring_tests\s*=\s*(\d+)\s*/\s*(\d+)", text)
+        if m_wc:
+            wiring_pass, wiring_total = int(m_wc.group(1)), int(m_wc.group(2))
+
+    spirv_val: bool | None = None
+    if re.search(r"spirv-val\s*[:=]?\s*(PASS|OK|true|1)\b", text, re.I):
+        spirv_val = True
+    elif re.search(r"spirv-val\s*[:=]?\s*(FAIL|false|0)\b", text, re.I):
+        spirv_val = False
+
+    defects: list[str] = []
+    for tok in (
+        "tcs_nan_neg_outer_gate",
+        "patch_id_factor_indexing",
+        "patch_draw_range_bounds",
+        "instance_count_zero",
+        "nan_safe_max_tess_factor",
+    ):
+        if tok in text:
+            defects.append(tok)
+
+    staged_ok = _to_bool(re.search(r"staged_bundle_verified\s*=\s*(\w+)", text).group(1)) if re.search(
+        r"staged_bundle_verified\s*=\s*(\w+)", text
+    ) else None
+    trust_ok = _to_bool(re.search(r"trust_list_verified\s*=\s*(\w+)", text).group(1)) if re.search(
+        r"trust_list_verified\s*=\s*(\w+)", text
+    ) else None
+    rollback_ok = _to_bool(re.search(r"rollback_verified\s*=\s*(\w+)", text).group(1)) if re.search(
+        r"rollback_verified\s*=\s*(\w+)", text
+    ) else None
+    live_exec = bool(
+        _to_bool(re.search(r"live_executed\s*=\s*(\w+)", text).group(1))
+        if re.search(r"live_executed\s*=\s*(\w+)", text)
+        else False
+    )
+    hang_delta = _re_first_int(r"(?:debug\.phx_)?hang_kills(?:_delta)?\s*=\s*(-?\d+)", text)
+    faults_clean = _to_bool(re.search(r"fault_deltas_clean\s*=\s*(\w+)", text).group(1)) if re.search(
+        r"fault_deltas_clean\s*=\s*(\w+)", text
+    ) else None
+
+    status = "PASS"
+    if (
+        re.search(r"RESULT:\s*FAIL|test_nmplugin_tess_synth:\s*FAIL|\bFAILED\b", text)
+        or (hang_delta is not None and hang_delta != 0)
+        or faults_clean is False
+        or spirv_val is False
+    ):
+        status = "FAIL"
+    return TessellationSafetyGateReport(
+        offline_synth_checks_passed=synth_pass,
+        offline_synth_checks_total=synth_total,
+        offline_wiring_tests_passed=wiring_pass,
+        offline_wiring_tests_total=wiring_total,
+        spirv_val_passed=spirv_val,
+        defects_verified=tuple(defects),
+        staged_bundle_verified=staged_ok,
+        trust_list_verified=trust_ok,
+        rollback_verified=rollback_ok,
+        live_executed=live_exec,
+        hang_kills_delta=hang_delta,
+        fault_deltas_clean=faults_clean,
+        status=status,
+        notes=f"source={source_label}" if source_label else "",
+    )
+
+
+def parse_tess_gate_report_file(path: str | pathlib.Path) -> TessellationSafetyGateReport:
+    p = pathlib.Path(path)
+    text = p.read_text(encoding="utf-8")
+    stripped = text.lstrip()
+    if stripped.startswith("{"):
+        try:
+            obj = json.loads(text)
+        except json.JSONDecodeError:
+            obj = None
+        if isinstance(obj, Mapping):
+            inner = obj.get("tess_gate") if isinstance(obj.get("tess_gate"), Mapping) else obj
+            return _tess_gate_from_dict(inner)
+    return parse_tess_gate_report_text(text, source_label=p.name)
+
+
 def _find_nonfinite(obj: Any, path: str = "$") -> list[str]:
     errs: list[str] = []
     if isinstance(obj, float) and (math.isnan(obj) or math.isinf(obj)):
@@ -1903,6 +2546,15 @@ def validate_benchmark_payload(raw: Any) -> list[str]:
         sensors = raw.get("sensors") if "sensors" in raw else raw.get("gpu_sensors")
         if sensors is not None and not isinstance(sensors, Mapping):
             errors.append("'sensors' must be an object")
+        g1m = raw.get("g1_metal_scenes") if "g1_metal_scenes" in raw else raw.get("render_g1_metal")
+        if g1m is not None and not isinstance(g1m, (list, Mapping)):
+            errors.append("'g1_metal_scenes' must be a list or object")
+        g2 = raw.get("g2_scenes") if "g2_scenes" in raw else raw.get("render_g2")
+        if g2 is not None and not isinstance(g2, (list, Mapping)):
+            errors.append("'g2_scenes' must be a list or object")
+        tg = raw.get("tess_gate") if "tess_gate" in raw else raw.get("tessellation_gate")
+        if tg is not None and not isinstance(tg, Mapping):
+            errors.append("'tess_gate' must be an object")
         return errors
 
     # Unknown / legacy bare payload: accept only if it has standard snapshot structure.
@@ -2548,6 +3200,35 @@ def _ingest_standard_snapshot(raw: Mapping[str, Any], *, source_label: str, rele
         _flatten_g1_json(g1_raw, g1_scenes)
         g1_scenes.sort(key=lambda r: (G1_SCENES.index(r.scene) if r.scene in G1_SCENES else 99, r.scene, r.run))
 
+    g1_metal_scenes: list[RenderG1MetalSceneResult] = []
+    g1m_raw = raw.get("g1_metal_scenes") if "g1_metal_scenes" in raw else raw.get("render_g1_metal")
+    if isinstance(g1m_raw, str):
+        g1_metal_scenes.extend(parse_g1_metal_report_text(g1m_raw, source_label=source_label))
+    elif isinstance(g1m_raw, list):
+        g1_metal_scenes.extend(_g1_metal_result_from_dict(x) for x in g1m_raw if isinstance(x, Mapping))
+    elif isinstance(g1m_raw, Mapping):
+        for x in (g1m_raw.get("scenes") or ()):
+            if isinstance(x, Mapping):
+                g1_metal_scenes.append(_g1_metal_result_from_dict(x))
+
+    g2_scenes: list[RenderG2SceneResult] = []
+    g2_raw = raw.get("g2_scenes") if "g2_scenes" in raw else raw.get("render_g2")
+    if isinstance(g2_raw, str):
+        g2_scenes.extend(parse_g2_report_text(g2_raw, source_label=source_label))
+    elif isinstance(g2_raw, list):
+        g2_scenes.extend(_g2_result_from_dict(x) for x in g2_raw if isinstance(x, Mapping))
+    elif isinstance(g2_raw, Mapping):
+        for x in (g2_raw.get("scenes") or ()):
+            if isinstance(x, Mapping):
+                g2_scenes.append(_g2_result_from_dict(x))
+
+    tess_gate: TessellationSafetyGateReport | None = None
+    tg_raw = raw.get("tess_gate") if "tess_gate" in raw else raw.get("tessellation_gate")
+    if isinstance(tg_raw, Mapping):
+        tess_gate = _tess_gate_from_dict(tg_raw)
+    elif isinstance(tg_raw, str):
+        tess_gate = parse_tess_gate_report_text(tg_raw, source_label=source_label)
+
     blit_suite: BlitSuiteReport | None = None
     blit_raw = raw.get("blit_suite") if "blit_suite" in raw else raw.get("blit")
     if isinstance(blit_raw, Mapping):
@@ -2620,6 +3301,9 @@ def _ingest_standard_snapshot(raw: Mapping[str, Any], *, source_label: str, rele
         desktop=desktop,
         notes=str(raw.get("notes") or ""),
         g1_scenes=tuple(g1_scenes),
+        g1_metal_scenes=tuple(g1_metal_scenes),
+        g2_scenes=tuple(g2_scenes),
+        tess_gate=tess_gate,
         blit_suite=blit_suite,
         air_nir=air_nir,
         sensors=sensors,
@@ -2710,6 +3394,9 @@ class DashboardReport:
     passed: bool
     g1_rows: tuple[dict[str, Any], ...] = ()
     g1_run_rows: tuple[dict[str, Any], ...] = ()
+    g1_metal_rows: tuple[dict[str, Any], ...] = ()
+    g2_rows: tuple[dict[str, Any], ...] = ()
+    tess_gate_rows: tuple[dict[str, Any], ...] = ()
     blit_rows: tuple[dict[str, Any], ...] = ()
     air_nir_rows: tuple[dict[str, Any], ...] = ()
     sensor_rows: tuple[dict[str, Any], ...] = ()
@@ -2726,6 +3413,9 @@ class DashboardReport:
             "desktop_rows": list(self.desktop_rows),
             "g1_rows": list(self.g1_rows),
             "g1_run_rows": list(self.g1_run_rows),
+            "g1_metal_rows": list(self.g1_metal_rows),
+            "g2_rows": list(self.g2_rows),
+            "tess_gate_rows": list(self.tess_gate_rows),
             "blit_rows": list(self.blit_rows),
             "air_nir_rows": list(self.air_nir_rows),
             "sensor_rows": list(self.sensor_rows),
@@ -3015,9 +3705,12 @@ def aggregate_dashboard(
         if snap.desktop.has_fault_drift:
             has_any_fault_drift = True
 
-    # 3b. Wave 4-6 structured report rows (G1, Blit, AIR->NIR, sensors).
+    # 3b. Wave 4-6 structured report rows (G1, G1-Metal, G2, Tessellation Gate, Blit, AIR->NIR, sensors).
     g1_run_rows: list[dict[str, Any]] = []
     g1_rows: list[dict[str, Any]] = []
+    g1_metal_rows: list[dict[str, Any]] = []
+    g2_rows: list[dict[str, Any]] = []
+    tess_gate_rows: list[dict[str, Any]] = []
     blit_rows: list[dict[str, Any]] = []
     air_nir_rows: list[dict[str, Any]] = []
     sensor_rows: list[dict[str, Any]] = []
@@ -3030,6 +3723,18 @@ def aggregate_dashboard(
             d = s.to_dict()
             d["release"] = snap.release
             g1_rows.append(d)
+        for gm in snap.g1_metal_scenes:
+            d = gm.to_dict()
+            d["release"] = snap.release
+            g1_metal_rows.append(d)
+        for g2 in snap.g2_scenes:
+            d = g2.to_dict()
+            d["release"] = snap.release
+            g2_rows.append(d)
+        if snap.tess_gate is not None:
+            d = snap.tess_gate.to_dict()
+            d["release"] = snap.release
+            tess_gate_rows.append(d)
         if snap.blit_suite is not None:
             d = snap.blit_suite.to_dict()
             d["release"] = snap.release
@@ -3274,6 +3979,101 @@ def aggregate_dashboard(
                             message=f"Opt-in 2D texture probe {k.kernel} failed in {snap.release}",
                         )
                     )
+
+        # Wave 6 Final: Native Render G1 Metal opt-in probe (PR #127).
+        for gm in snap.g1_metal_scenes:
+            problems = []
+            if gm.status.upper() != "PASS":
+                problems.append(f"status={gm.status}")
+            if gm.bit_exact is False:
+                problems.append(f"exact={gm.exact_pixels}/{gm.pixels}")
+            if problems:
+                regressions.append(
+                    RegressionFinding(
+                        severity="FAIL",
+                        category="render_g1_metal",
+                        metric=f"G1 Metal {gm.scene} ({gm.mode})",
+                        baseline_release="pixel-exact",
+                        candidate_release=snap.release,
+                        baseline_value="PASS",
+                        candidate_value=", ".join(problems),
+                        delta_pct=None,
+                        message=f"Native Render G1 Metal probe failure in {snap.release} ({gm.scene}): {', '.join(problems)}",
+                    )
+                )
+
+        # Wave 6 Final: Native Render G2 3D probes (PR #124 standalone + PR #129 Metal opt-in).
+        for g2 in snap.g2_scenes:
+            problems = []
+            if g2.status.upper() != "PASS":
+                problems.append(f"status={g2.status}")
+            if g2.fence_ok is False:
+                problems.append("fence=MISMATCH")
+            if g2.depth_write_ok is False:
+                problems.append("depth_write=MISSING")
+            if g2.fail_closed_ok is False:
+                problems.append("fail_closed=FAIL")
+            if g2.total_pixels is not None and g2.within_tol_pixels is not None and g2.within_tol_pixels != g2.total_pixels:
+                problems.append(f"within_tol={g2.within_tol_pixels}/{g2.total_pixels}")
+            elif g2.total_pixels is not None and g2.exact_pixels is not None and g2.within_tol_pixels is None and g2.exact_pixels != g2.total_pixels:
+                problems.append(f"exact={g2.exact_pixels}/{g2.total_pixels}")
+            if problems:
+                regressions.append(
+                    RegressionFinding(
+                        severity="FAIL",
+                        category="render_g2",
+                        metric=f"G2 {g2.probe} {g2.scene} ({g2.mode})",
+                        baseline_release="pixel-exact + fence OK",
+                        candidate_release=snap.release,
+                        baseline_value="PASS",
+                        candidate_value=", ".join(problems),
+                        delta_pct=None,
+                        message=f"Native Render G2 3D probe failure in {snap.release} ({g2.probe}/{g2.scene}): {', '.join(problems)}",
+                    )
+                )
+
+        # Wave 6 Final: Tessellation safety regression gate (post-PR #128).
+        if snap.tess_gate is not None:
+            tg = snap.tess_gate
+            tg_problems: list[str] = []
+            if tg.status.upper() == "FAIL":
+                tg_problems.append("status=FAIL")
+            if tg.spirv_val_passed is False:
+                tg_problems.append("spirv-val=FAIL")
+            if (
+                tg.offline_synth_checks_total is not None
+                and tg.offline_synth_checks_passed is not None
+                and tg.offline_synth_checks_passed < tg.offline_synth_checks_total
+            ):
+                tg_problems.append(
+                    f"synth={tg.offline_synth_checks_passed}/{tg.offline_synth_checks_total}"
+                )
+            if (
+                tg.offline_wiring_tests_total is not None
+                and tg.offline_wiring_tests_passed is not None
+                and tg.offline_wiring_tests_passed < tg.offline_wiring_tests_total
+            ):
+                tg_problems.append(
+                    f"wiring={tg.offline_wiring_tests_passed}/{tg.offline_wiring_tests_total}"
+                )
+            if tg.hang_kills_delta is not None and tg.hang_kills_delta != 0:
+                tg_problems.append(f"hang_kills_delta={tg.hang_kills_delta:+d}")
+            if tg.fault_deltas_clean is False:
+                tg_problems.append("fault_deltas_clean=false")
+            if tg_problems:
+                regressions.append(
+                    RegressionFinding(
+                        severity="FAIL",
+                        category="tessellation_safety",
+                        metric="Tessellation Safety Gate (PR #128)",
+                        baseline_release="offline synth/wiring PASS + hang_kills_delta=0",
+                        candidate_release=snap.release,
+                        baseline_value="PASS",
+                        candidate_value=", ".join(tg_problems),
+                        delta_pct=None,
+                        message=f"Tessellation safety gate failed in {snap.release}: {', '.join(tg_problems)}",
+                    )
+                )
 
         # Wave 6: VCN media status/integrity & GPUVM BO drain.
         for m in snap.media:
@@ -3529,6 +4329,9 @@ def aggregate_dashboard(
         passed=passed,
         g1_rows=tuple(g1_rows),
         g1_run_rows=tuple(g1_run_rows),
+        g1_metal_rows=tuple(g1_metal_rows),
+        g2_rows=tuple(g2_rows),
+        tess_gate_rows=tuple(tess_gate_rows),
         blit_rows=tuple(blit_rows),
         air_nir_rows=tuple(air_nir_rows),
         sensor_rows=tuple(sensor_rows),
@@ -3724,6 +4527,85 @@ def render_markdown(report: DashboardReport) -> str:
                 )
     else:
         lines.append("_No Native Render G1 scene rows in provided snapshots._")
+
+    # Section 4b: Wave 6 Final Native Render G1 Metal Opt-In, G2 3D & Tessellation Safety Gate.
+    if report.g1_metal_rows:
+        lines.extend(["", "### Native Render G1 Metal Opt-In API Probe (`metal_native_render_g1_probe`, PR #127)", ""])
+        lines.extend(
+            [
+                "| Release | Scene | Mode | Pixels (Exact / Total) | Elapsed (ms) | GPU Calls | Status |",
+                "|---|---|---|---:|---:|---:|---|",
+            ]
+        )
+        for gm in report.g1_metal_rows:
+            px = (
+                f"{gm.get('exact_pixels') if gm.get('exact_pixels') is not None else '-'} / "
+                f"{gm.get('pixels') if gm.get('pixels') is not None else '-'}"
+            )
+            lines.append(
+                f"| `{gm.get('release', '-')}` | `{gm.get('scene', '-')}` | `{gm.get('mode', '-')}` | "
+                f"{px} | {_fmt_num(gm.get('elapsed_ms'), digits=3)} | "
+                f"{gm.get('gpu_calls') if gm.get('gpu_calls') is not None else '-'} | "
+                f"**{gm.get('status', 'PASS')}** |"
+            )
+
+    if report.g2_rows:
+        lines.extend(["", "### Native Render G2 3D Probes (`native_render_g2_probe` & `metal_native_render_g2_probe`, PR #124 / #129)", ""])
+        lines.extend(
+            [
+                "| Release | Probe | Scene | Mode | RTs | GPU (ms) | Exact / Pixels | Fence | Depth Write | Fail-Closed | Status |",
+                "|---|---|---|---|---:|---:|---:|---|---|---|---|",
+            ]
+        )
+        for g2 in report.g2_rows:
+            px = (
+                f"{g2.get('exact_pixels') if g2.get('exact_pixels') is not None else '-'} / "
+                f"{g2.get('total_pixels') if g2.get('total_pixels') is not None else '-'}"
+            )
+            lines.append(
+                f"| `{g2.get('release', '-')}` | `{g2.get('probe', '-')}` | `{g2.get('scene', '-')}` | "
+                f"`{g2.get('mode', '-')}` | {g2.get('rt_count') if g2.get('rt_count') is not None else '-'} | "
+                f"{_fmt_num(g2.get('gpu_ms'), digits=3)} | {px} | "
+                f"{_fmt_bool(g2.get('fence_ok'), true_str='OK', false_str='MISMATCH')} | "
+                f"{_fmt_bool(g2.get('depth_write_ok'), true_str='OK', false_str='MISSING')} | "
+                f"{_fmt_bool(g2.get('fail_closed_ok'), true_str='PASS', false_str='FAIL')} | "
+                f"**{g2.get('status', 'PASS')}** |"
+            )
+
+    if report.tess_gate_rows:
+        lines.extend(["", "### Tessellation Safety Regression Gate (Post-PR #128)", ""])
+        lines.extend(
+            [
+                "| Release | Offline Synth | Offline Wiring | `spirv-val` | Staged / Trust / Rollback | Live Executed | `hang_kills` Delta | Offline Ready | Controlled Live Ready | Status |",
+                "|---|---|---|---|---|---|---:|---|---|---|",
+            ]
+        )
+        for tg in report.tess_gate_rows:
+            synth = (
+                f"{tg.get('offline_synth_checks_passed')}/{tg.get('offline_synth_checks_total')}"
+                if tg.get("offline_synth_checks_total") is not None
+                else "-"
+            )
+            wiring = (
+                f"{tg.get('offline_wiring_tests_passed')}/{tg.get('offline_wiring_tests_total')}"
+                if tg.get("offline_wiring_tests_total") is not None
+                else "-"
+            )
+            readiness = (
+                f"{_fmt_bool(tg.get('staged_bundle_verified'), true_str='YES', false_str='NO')} / "
+                f"{_fmt_bool(tg.get('trust_list_verified'), true_str='YES', false_str='NO')} / "
+                f"{_fmt_bool(tg.get('rollback_verified'), true_str='YES', false_str='NO')}"
+            )
+            hk = tg.get("hang_kills_delta")
+            hk_txt = f"{hk:+d}" if isinstance(hk, int) and hk != 0 else ("0" if hk == 0 else "-")
+            lines.append(
+                f"| `{tg.get('release', '-')}` | `{synth}` | `{wiring}` | "
+                f"{_fmt_bool(tg.get('spirv_val_passed'), true_str='PASS', false_str='FAIL')} | "
+                f"{readiness} | {_fmt_bool(tg.get('live_executed'), true_str='YES', false_str='NO')} | "
+                f"{hk_txt} | {_fmt_bool(tg.get('offline_ready'), true_str='YES', false_str='NO')} | "
+                f"{_fmt_bool(tg.get('controlled_live_ready'), true_str='YES', false_str='NO')} | "
+                f"**{tg.get('status', 'PASS')}** |"
+            )
 
     # Section 5: Stage 3 AIR->NIR compute & opt-in 2D texture.
     lines.extend(["", "## 5. Stage 3 AIR->NIR Compute & 2D Texture Opt-In (`NVMTL_AIR_COMPILER_TEX=1`)", ""])
@@ -4393,6 +5275,74 @@ def render_html(report: DashboardReport) -> str:
             "</tr>"
         )
 
+    g1_metal_tr: list[str] = []
+    for gm in report.g1_metal_rows:
+        px = (
+            f"{gm.get('exact_pixels') if gm.get('exact_pixels') is not None else '-'} / "
+            f"{gm.get('pixels') if gm.get('pixels') is not None else '-'}"
+        )
+        g1_metal_tr.append(
+            "<tr>"
+            f"<td><code>{_esc(gm.get('release', '-'))}</code></td>"
+            f"<td><code>{_esc(gm.get('scene', '-'))}</code></td>"
+            f"<td><code>{_esc(gm.get('mode', '-'))}</code></td>"
+            f"<td class='num'>{_esc(px)}</td>"
+            f"<td class='num'>{_esc(_fmt_num(gm.get('elapsed_ms'), digits=3))}</td>"
+            f"<td class='num'>{_esc(gm.get('gpu_calls') if gm.get('gpu_calls') is not None else '-')}</td>"
+            f"<td><strong>{_esc(gm.get('status', 'PASS'))}</strong></td>"
+            "</tr>"
+        )
+
+    g2_tr: list[str] = []
+    for g2 in report.g2_rows:
+        px = (
+            f"{g2.get('exact_pixels') if g2.get('exact_pixels') is not None else '-'} / "
+            f"{g2.get('total_pixels') if g2.get('total_pixels') is not None else '-'}"
+        )
+        g2_tr.append(
+            "<tr>"
+            f"<td><code>{_esc(g2.get('release', '-'))}</code></td>"
+            f"<td><code>{_esc(g2.get('probe', '-'))}</code></td>"
+            f"<td><code>{_esc(g2.get('scene', '-'))}</code></td>"
+            f"<td><code>{_esc(g2.get('mode', '-'))}</code></td>"
+            f"<td class='num'>{_esc(g2.get('rt_count') if g2.get('rt_count') is not None else '-')}</td>"
+            f"<td class='num'>{_esc(_fmt_num(g2.get('gpu_ms'), digits=3))}</td>"
+            f"<td class='num'>{_esc(px)}</td>"
+            f"<td>{_esc(_fmt_bool(g2.get('fence_ok'), true_str='OK', false_str='MISMATCH'))}</td>"
+            f"<td>{_esc(_fmt_bool(g2.get('depth_write_ok'), true_str='OK', false_str='MISSING'))}</td>"
+            f"<td>{_esc(_fmt_bool(g2.get('fail_closed_ok'), true_str='PASS', false_str='FAIL'))}</td>"
+            f"<td><strong>{_esc(g2.get('status', 'PASS'))}</strong></td>"
+            "</tr>"
+        )
+
+    tess_tr: list[str] = []
+    for tg in report.tess_gate_rows:
+        synth = (
+            f"{tg.get('offline_synth_checks_passed')}/{tg.get('offline_synth_checks_total')}"
+            if tg.get("offline_synth_checks_total") is not None
+            else "-"
+        )
+        wiring = (
+            f"{tg.get('offline_wiring_tests_passed')}/{tg.get('offline_wiring_tests_total')}"
+            if tg.get("offline_wiring_tests_total") is not None
+            else "-"
+        )
+        hk = tg.get("hang_kills_delta")
+        hk_txt = f"{hk:+d}" if isinstance(hk, int) and hk != 0 else ("0" if hk == 0 else "-")
+        tess_tr.append(
+            "<tr>"
+            f"<td><code>{_esc(tg.get('release', '-'))}</code></td>"
+            f"<td><code>{_esc(synth)}</code></td>"
+            f"<td><code>{_esc(wiring)}</code></td>"
+            f"<td>{_esc(_fmt_bool(tg.get('spirv_val_passed'), true_str='PASS', false_str='FAIL'))}</td>"
+            f"<td>{_esc(_fmt_bool(tg.get('live_executed'), true_str='YES', false_str='NO'))}</td>"
+            f"<td class='num'>{_esc(hk_txt)}</td>"
+            f"<td>{_esc(_fmt_bool(tg.get('offline_ready'), true_str='YES', false_str='NO'))}</td>"
+            f"<td>{_esc(_fmt_bool(tg.get('controlled_live_ready'), true_str='YES', false_str='NO'))}</td>"
+            f"<td><strong>{_esc(tg.get('status', 'PASS'))}</strong></td>"
+            "</tr>"
+        )
+
     reg_html = ""
     if report.regressions:
         reg_rows = []
@@ -4592,7 +5542,12 @@ def render_html(report: DashboardReport) -> str:
   <section class="card">
     <h2>Native Render G1 Multi-Layer Compositor (4 Scenes, 3-Run Repeatability)</h2>
     {'<table><thead><tr><th>Release</th><th>Scene</th><th>Tier</th><th>Runs</th><th>Median GPU (ms)</th><th>Min / Max (ms)</th><th>Spread</th><th>Exact / Within-Tol / Pixels</th><th>Max Delta</th><th>Pad Bytes (Corruptions)</th><th>Fence</th><th>Repeatable</th><th>Status</th></tr></thead><tbody>' + ''.join(g1_tr) + '</tbody></table>' if g1_tr else '<p class="meta">No Native Render G1 scene rows in provided snapshots.</p>'}
+    {('<h3 style="margin-top:16px;font-size:0.95rem;">Native Render G1 Metal Opt-In API Probe (PR #127)</h3><table><thead><tr><th>Release</th><th>Scene</th><th>Mode</th><th>Exact / Pixels</th><th>Elapsed (ms)</th><th>GPU Calls</th><th>Status</th></tr></thead><tbody>' + ''.join(g1_metal_tr) + '</tbody></table>') if g1_metal_tr else ''}
   </section>
+
+  {('<section class="card"><h2>Native Render G2 3D Probes (PR #124 / #129)</h2><table><thead><tr><th>Release</th><th>Probe</th><th>Scene</th><th>Mode</th><th>RTs</th><th>GPU (ms)</th><th>Exact / Pixels</th><th>Fence</th><th>Depth Write</th><th>Fail-Closed</th><th>Status</th></tr></thead><tbody>' + ''.join(g2_tr) + '</tbody></table></section>') if g2_tr else ''}
+
+  {('<section class="card"><h2>Tessellation Safety Regression Gate (Post-PR #128)</h2><table><thead><tr><th>Release</th><th>Offline Synth</th><th>Offline Wiring</th><th>spirv-val</th><th>Live Executed</th><th>hang_kills Delta</th><th>Offline Ready</th><th>Controlled Live Ready</th><th>Status</th></tr></thead><tbody>' + ''.join(tess_tr) + '</tbody></table></section>') if tess_tr else ''}
 
   <section class="card">
     <h2>Stage 3 AIR&rarr;NIR Compute &amp; 2D Texture Opt-In (NVMTL_AIR_COMPILER_TEX=1)</h2>
@@ -4819,6 +5774,15 @@ def _snapshot_from_normalized_dict(d: Mapping[str, Any]) -> BenchmarkSnapshot:
     g1_scenes = tuple(
         _g1_result_from_dict(g) for g in (d.get("g1_scenes") or ()) if isinstance(g, Mapping)
     )
+    g1_metal_scenes = tuple(
+        _g1_metal_result_from_dict(g) for g in (d.get("g1_metal_scenes") or ()) if isinstance(g, Mapping)
+    )
+    g2_scenes = tuple(
+        _g2_result_from_dict(g) for g in (d.get("g2_scenes") or ()) if isinstance(g, Mapping)
+    )
+    tess_gate: TessellationSafetyGateReport | None = None
+    if isinstance(d.get("tess_gate"), Mapping):
+        tess_gate = _tess_gate_from_dict(d["tess_gate"])  # type: ignore[arg-type]
     blit_suite: BlitSuiteReport | None = None
     if isinstance(d.get("blit_suite"), Mapping):
         blit_suite = _blit_report_from_dict(d["blit_suite"])  # type: ignore[arg-type]
@@ -4858,6 +5822,9 @@ def _snapshot_from_normalized_dict(d: Mapping[str, Any]) -> BenchmarkSnapshot:
         desktop=desktop,
         notes=str(d.get("notes", "")),
         g1_scenes=g1_scenes,
+        g1_metal_scenes=g1_metal_scenes,
+        g2_scenes=g2_scenes,
+        tess_gate=tess_gate,
         blit_suite=blit_suite,
         air_nir=air_nir,
         sensors=sensors,
@@ -4968,10 +5935,64 @@ def _dry_run_sensors_fixture() -> str:
     ) + "\n"
 
 
+def _dry_run_g1_metal_fixture() -> str:
+    return "\n".join(
+        [
+            "metal_native_render_g1_probe: MODE=dry-run gpu_calls=0 state=skipped",
+            "env: NVMTL_RENDER_BACKEND=native NVMTL_RENDER_ALLOW_PROC=metal_native_render_g1_probe NVMTL_AIR_GRAPHICS_COMPILER=nir render_mode=optin",
+            "plan: scene=solid_quad shader_vs=g1_vs shader_fs=g1_solid_fs format=BGRA8Unorm target=64x64 pixels=4096 exact_required=1",
+            "plan: scene=textured_quad shader_vs=g1_vs shader_fs=g1_textured_fs format=BGRA8Unorm target=64x64 pixels=4096 exact_required=1",
+            "plan: scene=rounded_rect_clip shader_vs=g1_vs shader_fs=g1_rounded_fs format=BGRA8Unorm target=64x64 pixels=4096 g1b_fallback=radv exact_required=1",
+        ]
+    ) + "\n"
+
+
+def _dry_run_g2_fixture() -> str:
+    return "\n".join(
+        [
+            "native_render_g2_probe: DRY-RUN (0 IOKit calls, 0 GPU submissions)",
+            "  DRY-RUN [3d-indexed-triangle-color] PASS ib=576dw pkts=162 idx_draws=1 pixels=65536 exact=65536",
+            "  DRY-RUN [3d-depth-occlusion       ] PASS ib=624dw pkts=176 draws=2 pixels=65536 exact=65536 depth_write=OK",
+            "  DRY-RUN [3d-mrt2-dual-color       ] PASS ib=640dw pkts=180 draws=1 MRT2 pixels=65536 exact=65536",
+            "  DRY-RUN [3d-fallback-rejection    ] PASS fail-closed: MSAA4x=0dw(mask=0x4) SPI_PS_INPUT_ENA=0x0F00=0dw",
+            "native_render_g2_probe: DRY-RUN PASS (4/4 scenes, 0 IOKit calls, 0 GPU submissions)",
+            "metal_native_render_g2_probe: MODE=dry-run gpu_calls=0 state=skipped",
+            "plan: scene=vbo_triangle target=64x64 pixels=4096",
+            "plan: scene=indexed_quad_u16 target=64x64 pixels=4096",
+            "plan: scene=indexed_quad_u32 target=64x64 pixels=4096",
+            "plan: scene=depth_d32f_overlap target=64x64 pixels=4096",
+            "plan: scene=stencil_mrt target=64x64 pixels=4096",
+            "plan: scene=failclosed_d16_depth target=64x64 pixels=4096",
+        ]
+    ) + "\n"
+
+
+def _dry_run_tess_gate_fixture() -> str:
+    return "\n".join(
+        [
+            "# Tessellation Safety Gate (Post-PR #128, synthetic offline fixture, 0 GPU submissions)",
+            "test_nmplugin_tess_synth: PASS (84 checks, 0 failures)",
+            "spirv-val: PASS",
+            "offline_wiring_tests=5/5",
+            "defects_verified=tcs_nan_neg_outer_gate,patch_id_factor_indexing,patch_draw_range_bounds,instance_count_zero,nan_safe_max_tess_factor",
+            "staged_bundle_verified=true",
+            "trust_list_verified=true",
+            "rollback_verified=true",
+            "live_executed=false",
+            "hang_kills_delta=0",
+            "fault_deltas_clean=true",
+            "RESULT: PASS",
+        ]
+    ) + "\n"
+
+
 def build_dry_run_snapshot(release: str = "v0.8.0-dry-run") -> BenchmarkSnapshot:
     """Build a fully synthetic Wave 4-6 snapshot without touching any GPU or system state."""
     g1_results = parse_g1_report_text(_dry_run_g1_fixture())
     g1_results = [dataclasses.replace(r, dry_run=True) for r in g1_results]
+    g1_metal_results = parse_g1_metal_report_text(_dry_run_g1_metal_fixture())
+    g2_results = parse_g2_report_text(_dry_run_g2_fixture())
+    tess_gate = parse_tess_gate_report_text(_dry_run_tess_gate_fixture())
     blit_suite = parse_blit_report_text(_dry_run_blit_fixture())
     air_nir = parse_air_nir_report_text(_dry_run_air_nir_fixture())
     vcn_entries, _ = parse_vcn_report_text(_dry_run_vcn_fixture())
@@ -5128,6 +6149,9 @@ def build_dry_run_snapshot(release: str = "v0.8.0-dry-run") -> BenchmarkSnapshot
         desktop=desktop,
         notes="Dry-run synthetic Wave 4-6 fixture (0 GPU/Metal/Vulkan/VCN submissions)",
         g1_scenes=tuple(g1_results),
+        g1_metal_scenes=tuple(g1_metal_results),
+        g2_scenes=tuple(g2_results),
+        tess_gate=tess_gate,
         blit_suite=blit_suite,
         air_nir=air_nir,
         sensors=sensors,
@@ -5139,12 +6163,15 @@ def apply_report_overlays(
     snap: BenchmarkSnapshot,
     *,
     g1_reports: Sequence[str | pathlib.Path] = (),
+    g1_metal_report: str | pathlib.Path | None = None,
+    g2_reports: Sequence[str | pathlib.Path] = (),
+    tess_gate_report: str | pathlib.Path | None = None,
     blit_report: str | pathlib.Path | None = None,
     air_nir_report: str | pathlib.Path | None = None,
     vcn_report: str | pathlib.Path | None = None,
     sensors_report: str | pathlib.Path | None = None,
 ) -> BenchmarkSnapshot:
-    """Overlay imported subsystem reports (G1/Blit/AIR-NIR/VCN/Sensors) onto a snapshot."""
+    """Overlay imported subsystem reports (G1/G1-Metal/G2/Tess/Blit/AIR-NIR/VCN/Sensors) onto a snapshot."""
     g1_scenes = snap.g1_scenes
     if g1_reports:
         imported: list[RenderG1SceneResult] = []
@@ -5155,6 +6182,24 @@ def apply_report_overlays(
                 key=lambda r: (G1_SCENES.index(r.scene) if r.scene in G1_SCENES else 99, r.scene, r.run)
             )
             g1_scenes = tuple(imported)
+
+    g1_metal_scenes = snap.g1_metal_scenes
+    if g1_metal_report:
+        imported_g1m = parse_g1_metal_report_file(g1_metal_report)
+        if imported_g1m:
+            g1_metal_scenes = tuple(imported_g1m)
+
+    g2_scenes = snap.g2_scenes
+    if g2_reports:
+        imported_g2: list[RenderG2SceneResult] = []
+        for path in g2_reports:
+            imported_g2.extend(parse_g2_report_file(path))
+        if imported_g2:
+            g2_scenes = tuple(imported_g2)
+
+    tess_gate = snap.tess_gate
+    if tess_gate_report:
+        tess_gate = parse_tess_gate_report_file(tess_gate_report)
 
     blit_suite = snap.blit_suite
     if blit_report:
@@ -5179,6 +6224,9 @@ def apply_report_overlays(
     return dataclasses.replace(
         snap,
         g1_scenes=g1_scenes,
+        g1_metal_scenes=g1_metal_scenes,
+        g2_scenes=g2_scenes,
+        tess_gate=tess_gate,
         blit_suite=blit_suite,
         air_nir=air_nir,
         media=tuple(media),
@@ -5237,6 +6285,31 @@ def check_7_fault_guard(
     if not ws_before or not ws_after or str(ws_before) != str(ws_after):
         violations.append(f"WindowServer PID changed: {ws_before} -> {ws_after}")
     return violations
+
+
+def evaluate_7_fault_deltas(
+    before: Mapping[str, int | None],
+    after: Mapping[str, int | None],
+    ws_before: str | int | None,
+    ws_after: str | int | None,
+) -> dict[str, Any]:
+    """Structured pre/post 7-fault guard delta assertion helper (100% offline-testable)."""
+    ws_b = str(ws_before) if ws_before is not None and str(ws_before) != "" else None
+    ws_a = str(ws_after) if ws_after is not None and str(ws_after) != "" else None
+    violations = check_7_fault_guard(before, after, ws_b, ws_a)
+    deltas: dict[str, int | None] = {}
+    for key in FAULT_SYSCTLS:
+        b = before.get(key)
+        a = after.get(key)
+        deltas[key] = (a - b) if (isinstance(a, int) and isinstance(b, int)) else None
+    ws_stable = bool(ws_b and ws_a and ws_b == ws_a)
+    return {
+        "passed": len(violations) == 0,
+        "deltas": deltas,
+        "violations": violations,
+        "windowserver_pid_stable": ws_stable,
+        "checked_sysctls": list(FAULT_SYSCTLS),
+    }
 
 
 def _require_executable(path: str | pathlib.Path, flag: str) -> str:
@@ -5618,6 +6691,25 @@ def build_arg_parser() -> argparse.ArgumentParser:
         metavar="PATH",
         help="Import Native Render G1 report (G1-LIVE-REPORT-V*.txt or JSON; repeatable).",
     )
+    parser.add_argument(
+        "--g1-metal-report",
+        default=None,
+        metavar="PATH",
+        help="Import Native Render G1 Metal opt-in API probe report (metal_native_render_g1_probe text or JSON).",
+    )
+    parser.add_argument(
+        "--g2-report",
+        action="append",
+        default=[],
+        metavar="PATH",
+        help="Import Native Render G2 3D probe report (native_render_g2_probe or metal_native_render_g2_probe text/JSON; repeatable).",
+    )
+    parser.add_argument(
+        "--tess-gate-report",
+        default=None,
+        metavar="PATH",
+        help="Import post-PR #128 tessellation safety regression gate report (text or JSON).",
+    )
     parser.add_argument("--blit-report", default=None, metavar="PATH", help="Import P3B native blit suite report (text or JSON).")
     parser.add_argument("--air-nir-report", default=None, metavar="PATH", help="Import Stage 3 AIR->NIR + 2D texture report (text or JSON).")
     parser.add_argument("--vcn-report", default=None, metavar="PATH", help="Import VCN 4K GPUVM / AV1 report (text or JSON).")
@@ -5687,6 +6779,9 @@ def _overlay_args(args: argparse.Namespace, snap: BenchmarkSnapshot) -> Benchmar
     return apply_report_overlays(
         snap,
         g1_reports=args.g1_report,
+        g1_metal_report=args.g1_metal_report,
+        g2_reports=args.g2_report,
+        tess_gate_report=args.tess_gate_report,
         blit_report=args.blit_report,
         air_nir_report=args.air_nir_report,
         vcn_report=args.vcn_report,
@@ -5718,7 +6813,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             snap = _overlay_args(args, snap)
             snapshots = [snap]
         elif not args.inputs and any(
-            (args.g1_report, args.blit_report, args.air_nir_report, args.vcn_report, args.sensors_report)
+            (
+                args.g1_report,
+                args.g1_metal_report,
+                args.g2_report,
+                args.tess_gate_report,
+                args.blit_report,
+                args.air_nir_report,
+                args.vcn_report,
+                args.sensors_report,
+            )
         ):
             if len(args.release_name) > 1:
                 raise ValueError("only one --release-name is allowed with report imports")
@@ -5735,7 +6839,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             for idx, path in enumerate(args.inputs):
                 override = args.release_name[idx] if args.release_name else None
                 snapshots.append(load_snapshot_file(path, release_override=override))
-            if any((args.g1_report, args.blit_report, args.air_nir_report, args.vcn_report, args.sensors_report)):
+            if any(
+                (
+                    args.g1_report,
+                    args.g1_metal_report,
+                    args.g2_report,
+                    args.tess_gate_report,
+                    args.blit_report,
+                    args.air_nir_report,
+                    args.vcn_report,
+                    args.sensors_report,
+                )
+            ):
                 snapshots[-1] = _overlay_args(args, snapshots[-1])
 
         report, md_text, _html_text, _json_text = _generate_from_snapshots(

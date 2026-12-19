@@ -5,7 +5,7 @@
 **Offline Unit Tests:** `tests/test_nullarc_bench_dashboard.py`, `tests/test_nullarc_bench_wave6.py`
 **Target Stack:** macOS 26.7.2 (`25G332`, Darwin `25.6.0` `x86_64`) on AMD RDNA 3 `gfx1103` (Radeon 780M), `PhxBringup` v2 (`kKextBuild = 36`, strict AMFI via `NMTrust.kext` + `NMTrustList.kext`).
 
-**Wave 4-6 Coverage Additions:** Native Render G1 multi-layer compositor (4 scenes × 3-run repeatability), Stage 3 AIR→NIR compute + opt-in 2D texture (`NVMTL_AIR_COMPILER_TEX=1`, pure-buffer `894/900 = 99.3%`, bounded 2D texture `541/744 = 72.7%`), P3B native blit 7/7 suite (`blit_compute_blit` + `fallback_unaligned_fill`), VCN 4.0.2 4K GPUVM decode (H.264 / HEVC 8-bit / HEVC Main10 P010 `refs>=3` / AV1 1080p) with `debug.phx_vcn_decodes`/`errors`/`resets` + `BO drain=0`, and GPU sensor telemetry (`SMCPhxSensor` `TG0D`/`PCPG` + `IOAccelerator` clocks/power).
+**Wave 4-6 & Wave 6 Final Coverage Additions:** Native Render G1 multi-layer compositor (4 scenes × 3-run repeatability), Native Render G1 Metal opt-in API probe (`tools/metal_native_render_g1_probe.m`, PR `#127`), Native Render G2 3D probes (`tools/native_render_g2_probe.c` PR `#124` + `tools/metal_native_render_g2_probe.m` PR `#129`), Stage 3 AIR→NIR compute + opt-in 2D texture (`NVMTL_AIR_COMPILER_TEX=1`, pure-buffer `894/900 = 99.3%`, Phase 10 `541/744 = 72.7%` → Phase 11 `665/744 = 89.4%` Release / `89.1%` Debug, pure-2D `574/576 = 99.7%`, graphics `48/113`, PR `#126`), post-PR `#128` tessellation safety regression gate (offline synth/wiring + controlled live readiness), P3B native blit 7/7 suite (`blit_compute_blit` + `fallback_unaligned_fill`), VCN 4.0.2 4K GPUVM decode (H.264 / HEVC 8-bit / HEVC Main10 P010 `refs>=3` / AV1 1080p) with `debug.phx_vcn_decodes`/`errors`/`resets` + `BO drain=0`, GPU sensor telemetry (`SMCPhxSensor` `TG0D`/`PCPG` + `IOAccelerator` clocks/power), and structured 7-fault guard pre/post delta assertions (`evaluate_7_fault_deltas`).
 
 > **Scope & Safety Boundary:** `nullarc_bench_dashboard.py` is strictly an **offline aggregator, regression gate, and Markdown/SVG-HTML report generator**. It never opens GPU devices, never submits GPU/VCN workloads, and never mutates EFI, AuxKC, NVRAM, SIP, AMFI, kexts, or `NVMTLDriver.bundle`. Every historical figure in Section 4 is cited verbatim from already-published NullArc verification reports in `docs/` — offline tests never authorize a new hardware acceptance claim.
 
@@ -39,9 +39,11 @@ nice -n 15 python3 tools/nullarc_bench_dashboard.py \
 nice -n 15 python3 tools/nullarc_bench_dashboard.py --dry-run \
   --out-md build/bench/dashboard.md --out-html build/bench/dashboard.html --out-json build/bench/dashboard.json
 
-# 5. Import existing subsystem reports (G1-LIVE-REPORT-V*.txt, blit/AIR-NIR/VCN/sensors text or JSON)
+# 5. Import existing subsystem reports (G1/G1-Metal/G2/Tessellation/Blit/AIR-NIR/VCN/sensors text or JSON)
 nice -n 15 python3 tools/nullarc_bench_dashboard.py --dry-run \
-  --g1-report G1-LIVE-REPORT-V0400.txt --blit-report blit_e2e.log \
+  --g1-report G1-LIVE-REPORT-V0400.txt --g1-metal-report g1_metal_optin.log \
+  --g2-report g2_standalone.log --g2-report g2_metal_optin.log \
+  --tess-gate-report tess_gate.log --blit-report blit_e2e.log \
   --air-nir-report air_nir_e2e.log --vcn-report vcn_4k_gpuvm.log \
   --sensors-report sensors.log --out-md build/bench/imported.md
 
@@ -103,6 +105,9 @@ Live measurements fed into the dashboard must be collected under reproducible, s
 | **Stage 3 AIR→NIR + 2D Tex** | `radv`, `native_compute_spirv`, `native_compute_air_nir`, `native_compute_air_nir_tex` (`NVMTL_AIR_COMPILER_TEX=1`), optional `metal_air_tex_probe` (`tex_copy_f32`, `tex_sample_f32`) | Dispatch latency (ms), speedup vs RADV, AIR→NIR hits/attempts/fallbacks (`hit_rate_pct`), `compile_failures=0`, `crashes=0`, pure-buffer coverage `894/900 = 99.3%` (overall `882/1196`), 2D texture coverage `541/744 = 72.7%` | Compile failures, crashes, probe bit mismatch, or FAIL status are hard fails |
 | **P3B Native Blit 7/7** | `native_blit` (`blit_compute_blit`, `fallback_unaligned_fill`, buffer/fill/tex paths) vs `radv` | 7/7 suite pass count, per-case matrix, native vs RADV latency, speedup, throughput (MiB/s) | Incomplete/failed suite or failed `blit_compute_blit` / `fallback_unaligned_fill` is a hard fail |
 | **VCN 4.0.2 4K GPUVM** | 4K H.264, 4K HEVC 8-bit, 4K HEVC Main10 (P010, `refs>=3`), AV1 1080p (`debug.phx_vcn_gpuvm=1`) | `decode_fps` / `decode_ms`, `pixel_format` + `refs`, GPUVM on/off, `vcn_decodes_delta` / `vcn_errors_delta` / `vcn_resets_delta`, `bo_drain` | Non-zero errors/resets, `bo_drain != 0`, or FAIL status is a hard fail |
+| **Render G1 Metal Opt-In (PR `#127`)** | `tools/metal_native_render_g1_probe.m` (`solid_quad`, `textured_quad`, `rounded_rect_clip`) | Per-scene pixel exactness (`4096/4096`), `elapsed_ms`, `mode` (`control` vs `optin`), `gpu_calls` (`--g1-metal-report`) | Any scene `FAIL` or pixel mismatch is a hard fail |
+| **Render G2 3D Probes (PR `#124` / `#129`)** | `tools/native_render_g2_probe.c` (4 scenes) & `tools/metal_native_render_g2_probe.m` (5 scenes / 6 checks) | Per-scene pixel exactness, `gpu_ms`, `rt_count` (MRT1/MRT2), `fence_ok`, `depth_write_ok`, `fail_closed_ok` (`--g2-report`, repeatable) | Any scene `FAIL`, pixel mismatch, fence mismatch, missing depth write, or failed fail-closed gate is a hard fail |
+| **Tessellation Safety Gate (PR `#128`)** | Offline `test_nmplugin_tess_synth` (84 checks + `spirv-val`) & `test_nmplugin_tess_wiring` (5 tests) + controlled live readiness | `offline_ready`, `controlled_live_ready` (staged bundle + 9-CDHash trust list + rollback verified), `hang_kills_delta`, `fault_deltas_clean` (`--tess-gate-report`) | Offline check/wiring/`spirv-val` failure or any non-zero `hang_kills_delta` / dirty fault delta is a hard fail |
 | **GPU Sensor Telemetry** | `SMCPhxSensor` `TG0D` (°C) / `PCPG` (W), `IOAccelerator` GPU core/memory clocks, temp, total power, `PhxBringup` `debug.phx_pm_*` | Reported in dashboard Section 9 alongside fault gate; optional offline fixtures via `--sensors-report` | Telemetry-only (no gate failure); values preserved through PII scrubbing |
 
 ---

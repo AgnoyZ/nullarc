@@ -786,6 +786,47 @@ def verify_source_invariants(
             "source invariant check failed: nvmtl_air_nir_loader.h missing NVMTL_AIR_COMPILER_TEX gate"
         )
 
+    # Wave 6 Final (PR #124-#129) source invariants:
+    # - PR #128: tessellation factor sanitization & patch-draw bounds headers
+    # - PR #127: Native Render G1 opt-in runtime gate
+    # - PR #129: Native Render G2 3D opt-in runtime gate (independent from G1)
+    tess_synth_path = root / "src/nmplugin/nvmtl_tess_synth.h"
+    tess_draw_path = root / "src/nmplugin/nvmtl_tess_draw.h"
+    tess_hardened = False
+    if tess_synth_path.is_file() or tess_draw_path.is_file():
+        if not tess_synth_path.is_file() or not tess_draw_path.is_file():
+            raise ReleaseError(
+                "source invariant check failed: nvmtl_tess_synth.h and nvmtl_tess_draw.h must both be present"
+            )
+        tess_draw = _read_repo_text(root, "src/nmplugin/nvmtl_tess_draw.h")
+        if "nvmtl_tess_draw_bounds_check" not in tess_draw or "nvmtl_tess_direct_draw_ok" not in tess_draw:
+            raise ReleaseError(
+                "source invariant check failed: nvmtl_tess_draw.h missing patch-draw bounds/direct validators"
+            )
+        tess_hardened = True
+
+    g1_rt_path = root / "src/nmplugin/nvmtl_native_render_g1_runtime.h"
+    g1_optin_wired = False
+    if g1_rt_path.is_file():
+        g1_rt = _read_repo_text(root, "src/nmplugin/nvmtl_native_render_g1_runtime.h")
+        for token in ("NVMTL_RENDER_BACKEND", "NVMTL_RENDER_ALLOW_PROC", "NVMTL_NO_NATIVE_RENDER"):
+            if token not in g1_rt:
+                raise ReleaseError(
+                    f"source invariant check failed: nvmtl_native_render_g1_runtime.h missing {token}"
+                )
+        g1_optin_wired = True
+
+    g2_rt_path = root / "src/nmplugin/nvmtl_native_render_g2_runtime.h"
+    g2_optin_wired = False
+    if g2_rt_path.is_file():
+        g2_rt = _read_repo_text(root, "src/nmplugin/nvmtl_native_render_g2_runtime.h")
+        for token in ("NVMTL_RENDER_G2", "NVMTL_RENDER_G2_ENABLE"):
+            if token not in g2_rt:
+                raise ReleaseError(
+                    f"source invariant check failed: nvmtl_native_render_g2_runtime.h missing {token}"
+                )
+        g2_optin_wired = True
+
     return {
         "kkext_build": kext_build,
         "smc_keys": list(EXPECTED_SMC_KEYS),
@@ -794,6 +835,9 @@ def verify_source_invariants(
         "air_nir_graphics_abi": 2,
         "air_nir_exports_declared": indexed_symbols,
         "air_nir_texture_env": "NVMTL_AIR_COMPILER_TEX",
+        "tessellation_hardened": tess_hardened,
+        "native_render_g1_optin": g1_optin_wired,
+        "native_render_g2_optin": g2_optin_wired,
     }
 
 
@@ -1637,9 +1681,9 @@ def render_release_notes(
             "VRAM double-buffer, async zero-copy present.",
             "- `SMCPhxSensor.kext`: 11 AppleSMC keys (incl. `TG0D`, `TG0P`, `PCPG`, `PG0R`) + IOAccelerator telemetry.",
             "- `NMTrust.kext` + `NMTrustList.kext`: strict AMFI CDHash parity across every staged userspace trust image.",
-            "- `NVMTLDriver.bundle`: Native Compute P1/P2B + P3B Native Blit, SPV prewarm index, Native Render G0.5/G1/G2, G1b shadow profiler.",
-            "- `libnullarc_air_nir.dylib`: Stage 3 AIR->NIR->ACO Phases 6-10, Graphics ABI v2, opt-in 2D texture gate.",
-            "- `libphxvcnvt.dylib` + `PhxVcnVideoDecoder.bundle`: VCN 4.0.2 cold-start CoreMedia plugin (5 clear codecs).",
+            "- `NVMTLDriver.bundle`: Native Compute P1/P2B + P3B Native Blit, SPV prewarm index, Native Render G0.5/G1/G2 opt-in wiring (Graphics ABI v2, D32F/S8 `SW_MODE=24`, 2-MRT), G1b shadow profiler, and tessellation factor/bounds hang fix (PR #128).",
+            "- `libnullarc_air_nir.dylib`: Stage 3 AIR->NIR->ACO Phases 6-11 (pure-buffer 894/900 = 99.3%, 2D texture window 665/744 = 89.4% Release / 663/744 = 89.1% Debug, pure-2D 99.7%, graphics VS/PS 48/113), Graphics ABI v2, opt-in 2D texture gate.",
+            "- `libphxvcnvt.dylib` + `PhxVcnVideoDecoder.bundle`: VCN 4.0.2 cold-start CoreMedia plugin (5 clear codecs incl. `avc3`/`hev1` routing + NMXAccel-first sandbox hardening, 0 DRM fourccs).",
             "- `phx_boot_bringup`, `SSDT-DYTC-50W.aml`, `tools/recovery-rescue.sh`, `install/` scripts.",
             "",
             "## Verification",
@@ -2355,6 +2399,45 @@ def build_synthetic_v080_stage(
 # ---------------------------------------------------------------------------
 # Main packaging pipeline
 # ---------------------------------------------------------------------------
+def verify_privacy_audit(
+    repo_root: str | os.PathLike[str] | None = None,
+    *,
+    diff_base: str = "origin/main",
+) -> dict[str, Any]:
+    """Run .github/scripts/privacy_audit.py and enforce 0 violations (fail-closed)."""
+    root = pathlib.Path(repo_root).resolve() if repo_root else DEFAULT_REPO_ROOT
+    script = root / ".github/scripts/privacy_audit.py"
+    if not script.is_file():
+        raise ReleaseError(
+            f"privacy audit gate failed: missing {script.relative_to(root)}"
+        )
+    cmd = [sys.executable, "-B", str(script)]
+    if diff_base:
+        cmd.extend(["--diff", diff_base])
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(root),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ReleaseError(f"privacy audit gate execution failed: {exc}") from exc
+    output = (proc.stdout + "\n" + proc.stderr).strip()
+    if proc.returncode != 0:
+        raise ReleaseError(
+            f"privacy audit gate FAILED (rc={proc.returncode}, must report 0 violations):\n{output}"
+        )
+    return {
+        "passed": True,
+        "violations": 0,
+        "diff_base": diff_base or "full-repo",
+        "summary": output.splitlines()[-1] if output else "privacy_audit: OK",
+    }
+
+
 def build_release_bundle(
     *,
     version: str,
@@ -2366,13 +2449,20 @@ def build_release_bundle(
     repo_root: str | os.PathLike[str] | None = None,
     expected_trust_cdhashes: int | None = EXPECTED_TRUST_CDHASH_COUNT,
     dry_run: bool = False,
+    run_privacy_audit: bool = False,
+    privacy_audit_diff_base: str = "origin/main",
 ) -> BuildResult:
     """Validate stage directory, build deterministic release artifacts, and round-trip verify."""
     validate_version(version)
     root = pathlib.Path(repo_root).resolve() if repo_root else DEFAULT_REPO_ROOT
 
-    # 1. Source invariants (kKextBuild=36, SMC keys, backlight gamma, AIR-NIR ABI v2)
+    # 1. Source invariants (kKextBuild=36, SMC keys, backlight gamma, AIR-NIR ABI v2, Wave 6 Final)
     source_invariants = verify_source_invariants(root)
+
+    # Optional privacy audit gate (runs .github/scripts/privacy_audit.py)
+    privacy_audit_info: dict[str, Any] | None = None
+    if run_privacy_audit:
+        privacy_audit_info = verify_privacy_audit(root, diff_base=privacy_audit_diff_base)
 
     stage_path = pathlib.Path(stage_dir).resolve()
     if not stage_path.is_dir():
@@ -2431,6 +2521,10 @@ def build_release_bundle(
         "smc_keys": source_invariants["smc_keys"],
         "smc_key_count": len(source_invariants["smc_keys"]),
         "phxfb_bl_gamma": source_invariants["phxfb_bl_gamma"],
+        "tessellation_hardened": source_invariants["tessellation_hardened"],
+        "native_render_g1_optin": source_invariants["native_render_g1_optin"],
+        "native_render_g2_optin": source_invariants["native_render_g2_optin"],
+        "privacy_audit": privacy_audit_info,
         "source_invariants": source_invariants,
     }
 
@@ -2599,6 +2693,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Explicit git commit SHA to record in RELEASE_NOTES.md (auto-detected if omitted)",
     )
     ap.add_argument(
+        "--check-privacy-audit",
+        action="store_true",
+        help="Run .github/scripts/privacy_audit.py and enforce 0 violations before packaging",
+    )
+    ap.add_argument(
+        "--privacy-audit-diff",
+        default="origin/main",
+        help="Base ref for --check-privacy-audit (default: origin/main; pass '' for full repo scan)",
+    )
+    ap.add_argument(
         "--json",
         action="store_true",
         help="Print structured JSON summary to stdout",
@@ -2640,6 +2744,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             repo_root=args.repo_root,
             expected_trust_cdhashes=args.expect_trust_cdhashes,
             dry_run=effective_dry_run,
+            run_privacy_audit=args.check_privacy_audit,
+            privacy_audit_diff_base=args.privacy_audit_diff,
         )
     except ReleaseError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

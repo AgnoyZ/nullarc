@@ -991,6 +991,46 @@ def build_default_matrix() -> tuple[WorkloadCase, ...]:
             notes="Direct AIR->NIR->ACO compute compilation path with Wave32 interlock.",
         ),
         WorkloadCase(
+            case_id="compute_air_nir_tex_probe",
+            suite="compute",
+            title="AIR->NIR Phase 11+ 2D Texture Metal API Probe (NVMTL_AIR_COMPILER_TEX=1)",
+            kind="automated",
+            command=(
+                "nice",
+                "-n",
+                "15",
+                "build/tools/metal_air_tex_probe",
+                "--live",
+                "--i-understand-live-gpu",
+            ),
+            env={
+                **w32,
+                "NVMTL_COMPUTE_BACKEND": "native",
+                "NVMTL_AIR_COMPILER": "nir",
+                "NVMTL_AIR_COMPILER_TEX": "1",
+            },
+            requires_wave32=True,
+            allow_nn_process=None,
+            required_app_ids=(),
+            required_cli_ids=(),
+            required_py_ids=(),
+            required_repo_paths=("build/tools/metal_air_tex_probe",),
+            build_hint="nice -n 15 xcrun clang -fobjc-arc -O2 -Wall -Wextra -Werror -framework Metal -framework Foundation tools/metal_air_tex_probe.m -o build/tools/metal_air_tex_probe",
+            timeout_sec=120,
+            thresholds={
+                "fault_delta_max": 0,
+                "windowserver_pid_stable": True,
+                "exit_code": 0,
+                "max_wall_sec": 60.0,
+                "vram_leak_max_mib": 16.0,
+            },
+            notes=(
+                "Opt-in AIR->NIR 2D texture probe (tex_copy_f32 bit-exact 4096/4096 + "
+                "tex_sample_f32 within 1e-3 over 64x64 RGBA32Float, Wave32 interlocked). "
+                "Run RADV/default-OFF control first by unsetting NVMTL_AIR_COMPILER_TEX."
+            ),
+        ),
+        WorkloadCase(
             case_id="compute_mps_wave32_microbench",
             suite="compute",
             title="MPS Wave32 Microbench (MatrixMul 128x128 + CNNConv 3x3)",
@@ -1333,6 +1373,151 @@ def build_default_matrix() -> tuple[WorkloadCase, ...]:
                 "vram_leak_max_mib": 4.0,
             },
             notes="4 compositor scenarios: nearest RGBA8, BGRA8 scissor, 2-layer premul alpha, linear scale + OOB guard.",
+        ),
+        WorkloadCase(
+            case_id="render_native_g1_metal_probe",
+            suite="render",
+            title="Native Render G1 Metal API Opt-In Probe (solid/textured/rounded_rect)",
+            kind="automated",
+            command=(
+                "nice",
+                "-n",
+                "15",
+                "build/tools/metal_native_render_g1_probe",
+                "--live",
+                "--i-understand-live-gpu",
+            ),
+            env={
+                "NVMTL_RENDER_BACKEND": "native",
+                "NVMTL_RENDER_ALLOW_PROC": "metal_native_render_g1_probe",
+                "NVMTL_AIR_GRAPHICS_COMPILER": "nir",
+            },
+            requires_wave32=False,
+            allow_nn_process=None,
+            required_app_ids=(),
+            required_cli_ids=(),
+            required_py_ids=(),
+            required_repo_paths=("build/tools/metal_native_render_g1_probe",),
+            build_hint="nice -n 15 xcrun clang -fobjc-arc -O2 -Wall -Wextra -Werror -framework Metal -framework Foundation tools/metal_native_render_g1_probe.m -o build/tools/metal_native_render_g1_probe",
+            timeout_sec=60,
+            thresholds={
+                "fault_delta_max": 0,
+                "windowserver_pid_stable": True,
+                "exit_code": 0,
+                "max_wall_sec": 30.0,
+                "vram_leak_max_mib": 8.0,
+            },
+            notes=(
+                "PR #127 opt-in G1a offscreen Metal API probe (64x64 BGRA8: solid_quad, "
+                "textured_quad on native G1a + rounded_rect_clip fail-closed to RADV). "
+                "Always compare against RADV control (unset NVMTL_RENDER_*)."
+            ),
+        ),
+        WorkloadCase(
+            case_id="render_native_g2_probe",
+            suite="render",
+            title="Native Render G2 Standalone 3D IP_GFX Probe (indexed/depth/MRT2/fallback)",
+            kind="automated",
+            command=(
+                "nice",
+                "-n",
+                "15",
+                "build/native_render_g2_probe",
+                "--live",
+                "--suite",
+                "--i-understand-live-gpu",
+            ),
+            env={},
+            requires_wave32=False,
+            allow_nn_process=None,
+            required_app_ids=(),
+            required_cli_ids=(),
+            required_py_ids=(),
+            required_repo_paths=("build/native_render_g2_probe",),
+            build_hint="nice -n 15 make native-render-g2-probe-build",
+            timeout_sec=60,
+            thresholds={
+                "fault_delta_max": 0,
+                "windowserver_pid_stable": True,
+                "exit_code": 0,
+                "max_wall_sec": 30.0,
+                "vram_leak_max_mib": 8.0,
+            },
+            notes=(
+                "PR #124 standalone GFX11 3D probe: 3d-indexed-triangle-color, 3d-depth-occlusion "
+                "(D32F SW_MODE=24 64KiB), 3d-mrt2-dual-target, and 3d-fallback-rejection."
+            ),
+        ),
+        WorkloadCase(
+            case_id="render_native_g2_metal_probe",
+            suite="render",
+            title="Native Render G2 Metal API 3D Opt-In Probe (VBO/IBO + D32F/S8 + MRT)",
+            kind="automated",
+            command=(
+                "nice",
+                "-n",
+                "15",
+                "build/tools/metal_native_render_g2_probe",
+                "--live",
+                "--i-understand-live-gpu",
+            ),
+            env={
+                "NVMTL_RENDER_BACKEND": "native",
+                "NVMTL_RENDER_ALLOW_PROC": "metal_native_render_g2_probe",
+                "NVMTL_RENDER_G2": "1",
+                "NVMTL_AIR_GRAPHICS_COMPILER": "nir",
+            },
+            requires_wave32=False,
+            allow_nn_process=None,
+            required_app_ids=(),
+            required_cli_ids=(),
+            required_py_ids=(),
+            required_repo_paths=("build/tools/metal_native_render_g2_probe",),
+            build_hint="nice -n 15 xcrun clang -fobjc-arc -O2 -Wall -Wextra -Werror -framework Metal -framework Foundation tools/metal_native_render_g2_probe.m -o build/tools/metal_native_render_g2_probe",
+            timeout_sec=60,
+            thresholds={
+                "fault_delta_max": 0,
+                "windowserver_pid_stable": True,
+                "exit_code": 0,
+                "max_wall_sec": 30.0,
+                "vram_leak_max_mib": 8.0,
+            },
+            notes=(
+                "PR #129 independently default-OFF G2 3D Metal API probe (5 scenes / 6 checks: "
+                "vbo_triangle, indexed_quad_u16/u32, depth_d32f_overlap, stencil_mrt, failclosed_d16_depth)."
+            ),
+        ),
+        WorkloadCase(
+            case_id="render_tessellation_safety_gate",
+            suite="render",
+            title="Tessellation Safety Regression Gate (PR #128 offline synth/wiring + live checklist)",
+            kind="observer",
+            command=(),
+            env={},
+            requires_wave32=False,
+            allow_nn_process=None,
+            required_app_ids=(),
+            required_cli_ids=(),
+            required_py_ids=(),
+            required_repo_paths=("tests/test_nmplugin_tess_wiring.py",),
+            build_hint="nice -n 15 make -j2 test-nmplugin-tess-synth test-nmplugin-tess-wiring",
+            timeout_sec=120,
+            thresholds={
+                "fault_delta_max": 0,
+                "windowserver_pid_stable": True,
+                "hang_kills_delta_max": 0,
+                "vram_leak_max_mib": 32.0,
+            },
+            checklist=(
+                "Confirm offline gates PASS before any live check: make test-nmplugin-tess-synth (84 checks + spirv-val) and make test-nmplugin-tess-wiring (5 tests).",
+                "Confirm staged NVMTLDriver.bundle carrying PR #128 (nvmtl_tess_synth.h + nvmtl_tess_draw.h) is swapped atomically with 9-CDHash NMTrustList + AuxKC.",
+                "Snapshot all 7 fault sysctls and WindowServer PID before/after controlled tessellation check; debug.phx_hang_kills MUST remain 0.",
+                "If any killWaves or fault delta occurs, abort immediately and run rollback-wave6.sh --apply.",
+            ),
+            notes=(
+                "Post-PR #128 tessellation regression gate: read-only telemetry observer paired with "
+                "offline synth/wiring verification and controlled live readiness checklist."
+            ),
         ),
         WorkloadCase(
             case_id="render_windowserver_120hz_soak",
