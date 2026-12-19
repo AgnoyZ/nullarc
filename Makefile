@@ -459,6 +459,23 @@ $(TEST_BIN_DIR)/test_native_compute_p3: tests/test_native_compute_p3.c \
 test-native-compute-p3: $(TEST_BIN_DIR)/test_native_compute_p3
 	$(TEST_BIN_DIR)/test_native_compute_p3
 
+# Native Metal Core Runtime Foundations (Item 184 / P7-2): GFX11 dynamic scratch allocator +
+# TMPRING/scratch-base register programming, MTLHeap GPUVM sub-allocator with aliasing and
+# EOP-fence deferred retirement, and cross-queue MTLEvent/MTLFence timeline sync + GFX11 PM4.
+# Strictly offline CPU-only (ASan + UBSan). Zero live GPU submissions.
+$(TEST_BIN_DIR)/test_native_scratch_heap_sync: tests/test_native_scratch_heap_sync.c \
+        src/nmplugin/nvmtl_native_scratch.h src/nmplugin/nvmtl_native_scratch.c \
+        src/nmplugin/nvmtl_native_heap.h src/nmplugin/nvmtl_native_heap.c \
+        src/nmplugin/nvmtl_native_sync.h src/nmplugin/nvmtl_native_sync.c \
+        Makefile | $(TEST_BIN_DIR)
+	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
+	    -fno-sanitize-recover=all -Isrc/nmplugin $< src/nmplugin/nvmtl_native_scratch.c \
+	    src/nmplugin/nvmtl_native_heap.c src/nmplugin/nvmtl_native_sync.c -o $@
+
+.PHONY: test-native-scratch-heap-sync
+test-native-scratch-heap-sync: $(TEST_BIN_DIR)/test_native_scratch_heap_sync
+	$(TEST_BIN_DIR)/test_native_scratch_heap_sync
+
 test-metal-native-compute-p3-probe:
 	python3 -B tests/test_metal_native_compute_p3_probe.py
 	@echo "test-metal-native-compute-p3-probe: OK (offline Metal API P3 compute probe source/compile/offline tests, 0 GPU submissions)"
