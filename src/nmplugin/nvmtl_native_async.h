@@ -202,6 +202,15 @@ typedef struct {
     uint32_t                 tex_height;
     uint32_t                 tex_row_pitch; /* 256-byte aligned row pitch in bytes */
     nvmtl_gfx11_sampler_desc sampler;       /* SAMPLER parameters */
+
+    /* P3 additive fields for 2D / 2D-Array writable storage UAV textures.
+     * All zero preserves P2 behavior byte-for-byte. */
+    uint32_t                 tex_array_len;    /* 0 for 2D; 1..8192 for 2D-Array */
+    uint32_t                 tex_slice_stride; /* 0 = canonical row_pitch * height; or explicit >= canonical */
+    uint32_t                 tex_sample_count; /* 0 or 1 = non-MSAA; >1 refused fail-closed */
+    uint32_t                 tex_mip_levels;   /* 0 or 1 = single-mip; >1 refused fail-closed */
+    int                      uav_writable;     /* 1 = writable UAV storage texture; 0 refused under p3_uav_strict */
+    int                      p3_uav_strict;    /* 1 = enforce strict P3 UAV SRD validation & format/type gate */
 } nvmtl_native_async_set0_entry;
 
 /* One dispatch in a command buffer. `d.user_data` is ignored for the Set-0 shape (the runtime builds it from the
@@ -254,6 +263,11 @@ typedef struct {
     nvmtl_native_p2_lds_state p2_lds_state;
     nvmtl_native_atomic_op    p2_atomic_op;       /* NVMTL_NATIVE_ATOMIC_NONE when shader uses no gated atomics */
     int                       p2_atomic_shared;   /* 1 = buffer shared across dispatches; forces CS_PARTIAL_FLUSH + ACQUIRE_MEM */
+
+    /* P3 writable storage texture (UAV image store) post-write coherency flags.
+     * All zero preserves P0/P1/P2 behavior byte-for-byte. */
+    int                       p3_uav_store;          /* 1 = dispatch writes UAV storage image; forces inter-dispatch flush */
+    int                       p3_uav_trailing_flush; /* 1 = emit CS_PARTIAL_FLUSH + ACQUIRE_MEM (0xC381) after final dispatch */
 } nvmtl_native_async_dispatch;
 
 #define NVMTL_NATIVE_ASYNC_UNBOUND UINT32_MAX
@@ -307,6 +321,8 @@ typedef struct {
     uint64_t dispatches_p2_indirect_batched; /* P2: batched indirect dispatches (2+ indirect in one CB) */
     uint64_t p2_barriers_emitted;   /* P2: inter-dispatch CS_PARTIAL_FLUSH + ACQUIRE_MEM barriers inserted */
     uint64_t p2_rejects[NVMTL_NATIVE_P2_REJECT_REASON_COUNT]; /* P2: fail-closed reject counts */
+    uint64_t dispatches_p3_uav;     /* P3: dispatches with strict 2D/2D-Array UAV storage textures */
+    uint64_t p3_uav_coherency_flushes; /* P3: post-UAV-store CS_PARTIAL_FLUSH + ACQUIRE_MEM flushes emitted */
 } nvmtl_native_async_stats;
 
 typedef struct nvmtl_native_async nvmtl_native_async;
