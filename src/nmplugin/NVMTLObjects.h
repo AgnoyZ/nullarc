@@ -9,6 +9,7 @@
 #import <Metal/Metal.h>
 #import <IOSurface/IOSurface.h>
 #include "nvmtl_vk.h"
+#include "nvmtl_srgb_storage_compat.h"
 #include "nvmtl_cmd_refusal.h"
 #include "nvmtl_completion.h"
 #include "nvmtl_native_driver.h"   /* P0 zero-copy: nvmtl_vk_native_buf_* helpers and the native record surface */
@@ -47,7 +48,7 @@ static inline void *nvmtl_buf_cpu(NVMTLBuffer *b) {
 // alive until the root texture itself dies. An in-flight command buffer that retained the root may still hold the
 // old VkImage/VkImageView handles; freeing them here (instead of at the swap) is what makes the lazy in-place
 // backing upgrade safe for those command buffers.
-@interface NVMTLRetiredBacking : NSObject { @public nvk_image _img; nvk_buffer _buf; void *_view; void *_swzView; } @end
+@interface NVMTLRetiredBacking : NSObject { @public nvk_image _img; nvk_buffer _buf; void *_view; void *_swzView; void *_storageView; } @end
 @interface NVMTLTexture : NSObject <MTLTexture> {
   @public nvk_image _i; nvk_queue *_q; IOSurfaceRef _surf; MTLPixelFormat _fmt; NSUInteger _plane;
   NVMTLHeap *_heap; NSUInteger _heapOffset;
@@ -56,6 +57,7 @@ static inline void *nvmtl_buf_cpu(NVMTLBuffer *b) {
   NVMTLTexture *_parent;
   void *_sampledDepthView;
   void *_ownView;
+  void *_ownStorageView;
   uint32_t _mips;
   NVMTLTexture *_viewParent;
   uint32_t _viewType, _viewSlices, _relativeLevel, _relativeSlice;
@@ -78,6 +80,7 @@ static inline void *nvmtl_buf_cpu(NVMTLBuffer *b) {
 - (nvk_image *)nvi;
 - (void *)nvview;
 - (void *)nvsampleview;
+- (void *)nvstorageview;
 - (void)nvmtlSurfaceIn;
 - (BOOL)nvmtlSurfaceOut;
 - (BOOL)nvmtlSurfaceOutDirtied:(BOOL)dirtied;

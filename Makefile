@@ -53,6 +53,7 @@ TESTS = $(TEST_BIN_DIR)/test_rdna3_discovery_uma \
         $(TEST_BIN_DIR)/test_nmplugin_app_profile \
         $(TEST_BIN_DIR)/test_nmplugin_desc_array \
         $(TEST_BIN_DIR)/test_nmplugin_tess_synth \
+        $(TEST_BIN_DIR)/test_nmplugin_srgb_storage_compat \
         $(TEST_BIN_DIR)/test_native_compute_backend \
         $(TEST_BIN_DIR)/test_native_compute_zerocopy \
         $(TEST_BIN_DIR)/test_air_nir_loader \
@@ -1707,6 +1708,21 @@ test-nmplugin-tess-synth: $(TEST_BIN_DIR)/test_nmplugin_tess_synth
 
 test-nmplugin-tess-wiring:
 	python3 -B tests/test_nmplugin_tess_wiring.py
+
+# Item 174 (P5-5): CPU-only SceneKit / VFX sRGB + ShaderWrite mutable storage
+# view, dimension-matched dummy storage pool, and G12 multi-pipeline / 4x MSAA
+# + DEPTH32F state isolation. Synthetic fixtures only; no Vulkan/Metal/GPU.
+$(TEST_BIN_DIR)/test_nmplugin_srgb_storage_compat: tests/test_nmplugin_srgb_storage_compat.c \
+        src/nmplugin/nvmtl_srgb_storage_compat.h src/nmplugin/nvmtl_spirv_desc.h Makefile | $(TEST_BIN_DIR)
+	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
+		-fno-sanitize-recover=all -fno-omit-frame-pointer -Isrc/nmplugin $< -o $@
+
+.PHONY: test-nmplugin-srgb-storage-compat test-nmplugin-srgb-storage-wiring
+test-nmplugin-srgb-storage-compat: $(TEST_BIN_DIR)/test_nmplugin_srgb_storage_compat
+	./$(TEST_BIN_DIR)/test_nmplugin_srgb_storage_compat
+
+test-nmplugin-srgb-storage-wiring:
+	python3 -B tests/test_nmplugin_srgb_storage_wiring.py
 
 # Item 76 translator pipeline: pinned-source build script, LGPL patch series,
 # and (when a candidate dylib is staged) CPU-only B-29/B-36 SPIR-V translation.
