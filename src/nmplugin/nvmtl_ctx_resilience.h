@@ -24,10 +24,13 @@
 #define NVMTL_CTX_RESILIENCE_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 
 #include "../common/phx_ctx_recovery.h"
+#include "nvmtl_cmd_refusal.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -37,11 +40,36 @@ extern "C" {
 #define NVMTL_RESILIENCE_COMP_MAX_RECOVERIES      6u
 #define NVMTL_RESILIENCE_NATIVE_FAIL_WINDOW_NS    (30ull * PHX_CTX_NS_PER_SEC)
 #define NVMTL_RESILIENCE_NATIVE_FAIL_THRESHOLD    2u
+#define NVMTL_HANG_DIAG_DRAW_MAX                  64u
 
 typedef enum nvmtl_loss_action {
     NVMTL_LOSS_DISABLE_BACKEND = 0,   /* Latch g_state = -1 (guilty/banned app or exhausted budget) */
     NVMTL_LOSS_COMPOSITOR_RECOVER = 1 /* Keep g_state = 1 for WindowServer innocent reset recovery */
 } nvmtl_loss_action_t;
+
+typedef enum nvmtl_diag_queue_kind {
+    NVMTL_DIAG_QUEUE_UNKNOWN = 0,
+    NVMTL_DIAG_QUEUE_GFX     = 1,
+    NVMTL_DIAG_QUEUE_COMPUTE = 2,
+    NVMTL_DIAG_QUEUE_BLIT    = 3,
+    NVMTL_DIAG_QUEUE_SDMA    = 4,
+    NVMTL_DIAG_QUEUE_PRESENT = 5
+} nvmtl_diag_queue_kind_t;
+
+/* Bounded, privacy-safe snapshot of a GPU hang or slow-submit witness miss.
+ * Never carries filesystem paths, usernames, or private app content. */
+typedef struct nvmtl_hang_diag_info {
+    uint64_t                submit_duration_ms;   /* Elapsed wait/submit duration in ms */
+    uint64_t                budget_ms;            /* Configured wait budget in ms */
+    uint32_t                expected_witness_seq; /* Expected keep-witness sequence (0 if none) */
+    uint32_t                observed_witness_seq; /* Observed keep-witness slot value */
+    nvmtl_diag_queue_kind_t queue_kind;           /* Ring / queue category */
+    nvmtl_refusal           refusal_reason;       /* Sticky or one-shot refusal reason code */
+    int32_t                 vk_result;            /* Underlying VkResult (0 if N/A) */
+    uint32_t                draw_count;           /* Draws/dispatches recorded in the stalled CB */
+    uint32_t                skipped_draws;        /* Draws/dispatches skipped in the stalled CB */
+    char                    last_draw_summary[NVMTL_HANG_DIAG_DRAW_MAX]; /* Bounded sanitized tag */
+} nvmtl_hang_diag_info_t;
 
 typedef struct nvmtl_ctx_resilience {
     phx_ctx_role_t role;
@@ -53,6 +81,13 @@ typedef struct nvmtl_ctx_resilience {
     uint32_t       compositor_synth_cbs;
     uint32_t       backend_disables;
     uint32_t       native_transport_fails;
+    uint32_t       post_disable_refusals;
+    uint32_t       slow_submits;
+    uint64_t       slowest_submit_ms;
+
+    nvmtl_refusal  latch_reason;
+    bool           has_last_hang_diag;
+    nvmtl_hang_diag_info_t last_hang_diag;
 
     uint64_t       comp_fail_ts[NVMTL_RESILIENCE_COMP_MAX_RECOVERIES];
     uint32_t       comp_fail_head;
@@ -76,7 +111,9 @@ static inline uint32_t nvmtl_resil_count_window(const uint64_t *ring, uint32_t c
                                                 uint64_t now_ns, uint64_t window_ns)
 {
     uint32_t n = 0u;
+    if (!ring || cap == 0u) return 0u;
     if (count > cap) count = cap;
+    head %= cap;
     for (uint32_t i = 0u; i < count; i++) {
         const uint32_t idx = (head + cap - 1u - i) % cap;
         const uint64_t ts = ring[idx];
@@ -88,20 +125,120 @@ static inline uint32_t nvmtl_resil_count_window(const uint64_t *ring, uint32_t c
 static inline void nvmtl_resil_push_ts(uint64_t *ring, uint32_t cap,
                                        uint32_t *head, uint32_t *count, uint64_t now_ns)
 {
-    ring[*head] = now_ns;
-    *head = (*head + 1u) % cap;
+    if (!ring || cap == 0u || !head || !count) return;
+    const uint32_t slot = (*head) % cap;
+    ring[slot] = now_ns;
+    *head = (slot + 1u) % cap;
     if (*count < cap) (*count)++;
+}
+
+static inline const char *nvmtl_diag_queue_kind_name(nvmtl_diag_queue_kind_t kind)
+{
+    switch (kind) {
+    case NVMTL_DIAG_QUEUE_GFX:     return "gfx";
+    case NVMTL_DIAG_QUEUE_COMPUTE: return "compute";
+    case NVMTL_DIAG_QUEUE_BLIT:    return "blit";
+    case NVMTL_DIAG_QUEUE_SDMA:    return "sdma";
+    case NVMTL_DIAG_QUEUE_PRESENT: return "present";
+    default:                       return "unknown";
+    }
+}
+
+/* Copy a short technical draw/pass tag into `dst`, stripping path separators and non-printable bytes
+ * so filesystem paths or private app strings can never leak into hang diagnostics. */
+static inline void nvmtl_hang_diag_sanitize_tag(const char *src, char *dst, size_t dst_cap)
+{
+    if (!dst || dst_cap == 0u) return;
+    if (!src || !*src) {
+        snprintf(dst, dst_cap, "none");
+        return;
+    }
+    /* If the caller accidentally passed a path-like string, keep only the short safe token after
+     * scrubbing path separators/colons/whitespace/control characters. */
+    size_t w = 0u;
+    bool saw_path = false;
+    for (size_t i = 0u; src[i] != '\0' && w + 1u < dst_cap; i++) {
+        const unsigned char ch = (unsigned char)src[i];
+        if (ch == '/' || ch == '\\') {
+            saw_path = true;
+            break;
+        }
+        if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+            (ch >= '0' && ch <= '9') || ch == '_' || ch == '-' ||
+            ch == '.' || ch == '=' || ch == ':') {
+            dst[w++] = (char)ch;
+        } else if (ch == ' ' || ch == '\t') {
+            if (w > 0u && dst[w - 1u] != '_') dst[w++] = '_';
+        }
+    }
+    if (saw_path || w == 0u) {
+        snprintf(dst, dst_cap, "%s", saw_path ? "redacted" : "none");
+        return;
+    }
+    dst[w] = '\0';
+}
+
+/* Format a bounded, privacy-safe single-line structured GPU hang diagnostic summary.
+ * Always NUL-terminates `out` (when out != NULL && out_cap > 0) and returns the number of
+ * bytes written (excluding NUL), clamped to out_cap - 1. */
+static inline size_t nvmtl_hang_diag_format(const nvmtl_hang_diag_info_t *info,
+                                            char *out, size_t out_cap)
+{
+    if (!out || out_cap == 0u) return 0u;
+    if (!info) {
+        const int n = snprintf(out, out_cap, "hang_diag: reason=NONE");
+        if (n < 0) { out[0] = '\0'; return 0u; }
+        return ((size_t)n >= out_cap) ? (out_cap - 1u) : (size_t)n;
+    }
+
+    char draw_tag[NVMTL_HANG_DIAG_DRAW_MAX];
+    nvmtl_hang_diag_sanitize_tag(info->last_draw_summary, draw_tag, sizeof draw_tag);
+
+    const int n = snprintf(
+        out, out_cap,
+        "hang_diag: queue=%s dur_ms=%llu budget_ms=%llu witness_exp=%u witness_obs=%u "
+        "reason=%s vk=%d draws=%u skipped=%u last=%s",
+        nvmtl_diag_queue_kind_name(info->queue_kind),
+        (unsigned long long)info->submit_duration_ms,
+        (unsigned long long)info->budget_ms,
+        info->expected_witness_seq,
+        info->observed_witness_seq,
+        nvmtl_refusal_code_name(info->refusal_reason),
+        (int)info->vk_result,
+        info->draw_count,
+        info->skipped_draws,
+        draw_tag);
+    if (n < 0) {
+        out[0] = '\0';
+        return 0u;
+    }
+    return ((size_t)n >= out_cap) ? (out_cap - 1u) : (size_t)n;
+}
+
+/* Record a slow submit duration (ms) for diagnostics without altering backend health. */
+static inline void nvmtl_ctx_resilience_note_slow_submit(nvmtl_ctx_resilience_t *r, uint64_t duration_ms)
+{
+    if (!r) return;
+    r->slow_submits++;
+    if (duration_ms > r->slowest_submit_ms) r->slowest_submit_ms = duration_ms;
 }
 
 /* Decide whether a submit/wait failure should permanently latch `g_state = -1` or allow bounded
  * compositor recovery. `kernel_ctx_banned` should be true only if the kernel explicitly reported
  * this context banned (never true for WindowServer under phx_ctx_recovery). `is_transient_reset`
  * is true for VK_ERROR_DEVICE_LOST / fence timeout / witness reset events where an innocent peer
- * was swept by another client's soft reset. */
+ * was swept by another client's soft reset.
+ *
+ * Idempotent once `backend_latched_down` is true: repeat calls keep the backend disabled and never
+ * resurrect a disabled context or overwrite the initial refusal latch reason. */
 static inline nvmtl_loss_action_t nvmtl_ctx_resilience_on_vk_failure(
     nvmtl_ctx_resilience_t *r, uint64_t now_ns, bool is_transient_reset, bool kernel_ctx_banned)
 {
     if (!r) return NVMTL_LOSS_DISABLE_BACKEND;
+    if (r->backend_latched_down) {
+        r->post_disable_refusals++;
+        return NVMTL_LOSS_DISABLE_BACKEND;
+    }
     if (r->role == PHX_CTX_ROLE_COMPOSITOR && is_transient_reset && !kernel_ctx_banned) {
         const uint32_t recent = nvmtl_resil_count_window(
             r->comp_fail_ts, NVMTL_RESILIENCE_COMP_MAX_RECOVERIES,
@@ -116,13 +253,53 @@ static inline nvmtl_loss_action_t nvmtl_ctx_resilience_on_vk_failure(
     }
     r->backend_latched_down = true;
     r->backend_disables++;
+    if (r->latch_reason == NVMTL_REFUSE_NONE) {
+        r->latch_reason = kernel_ctx_banned ? NVMTL_REFUSE_CTX_BANNED : NVMTL_REFUSE_BACKEND_DOWN;
+    }
     return NVMTL_LOSS_DISABLE_BACKEND;
 }
 
-/* On a healthy submit/wait completion, clear compositor recovery burst state. */
+/* Record a hang diagnostic snapshot along with a VK/witness failure transition. Preserves the
+ * first hang diagnostic once latched down so subsequent refused calls cannot overwrite root cause. */
+static inline nvmtl_loss_action_t nvmtl_ctx_resilience_on_hang_diag(
+    nvmtl_ctx_resilience_t *r, uint64_t now_ns, bool is_transient_reset, bool kernel_ctx_banned,
+    const nvmtl_hang_diag_info_t *diag)
+{
+    if (!r) return NVMTL_LOSS_DISABLE_BACKEND;
+    const bool already_down = r->backend_latched_down;
+    if (diag && diag->submit_duration_ms > r->slowest_submit_ms) {
+        r->slowest_submit_ms = diag->submit_duration_ms;
+    }
+    const nvmtl_loss_action_t action =
+        nvmtl_ctx_resilience_on_vk_failure(r, now_ns, is_transient_reset, kernel_ctx_banned);
+    if (diag && !already_down) {
+        nvmtl_hang_diag_info_t copy = *diag;
+        nvmtl_hang_diag_sanitize_tag(diag->last_draw_summary, copy.last_draw_summary,
+                                     sizeof copy.last_draw_summary);
+        if (action == NVMTL_LOSS_DISABLE_BACKEND && copy.refusal_reason != NVMTL_REFUSE_NONE) {
+            r->latch_reason = copy.refusal_reason;
+        }
+        r->last_hang_diag = copy;
+        r->has_last_hang_diag = true;
+    }
+    return action;
+}
+
+/* Idempotent post-refusal query for subsequent command-buffer / encoder creation attempts.
+ * Returns NVMTL_REFUSE_NONE while healthy, or the latched sticky refusal reason once disabled. */
+static inline nvmtl_refusal nvmtl_ctx_resilience_check_refusal(nvmtl_ctx_resilience_t *r)
+{
+    if (!r) return NVMTL_REFUSE_BACKEND_DOWN;
+    if (!r->backend_latched_down) return NVMTL_REFUSE_NONE;
+    r->post_disable_refusals++;
+    return (r->latch_reason != NVMTL_REFUSE_NONE) ? r->latch_reason : NVMTL_REFUSE_BACKEND_DOWN;
+}
+
+/* On a healthy submit/wait completion, clear compositor recovery burst state.
+ * A latched-down backend stays latched down (never silently re-enabled). */
 static inline void nvmtl_ctx_resilience_on_vk_success(nvmtl_ctx_resilience_t *r)
 {
-    if (!r) return;
+    if (!r || r->backend_latched_down) return;
     r->comp_fail_head = 0u;
     r->comp_fail_count = 0u;
 }

@@ -21,10 +21,36 @@
  * and every other fault to MTLCommandBufferErrorInternal.
  */
 #include <sched.h>
-#include <stdatomic.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <string.h>
+#ifdef __cplusplus
+#include <atomic>
+#define NVMTL_CB_ATOMIC_INT  std::atomic<int>
+#define NVMTL_CB_ATOMIC_UINT std::atomic<unsigned int>
+#define NVMTL_CB_ATOMIC_INIT(p, v) (p)->store((v), std::memory_order_relaxed)
+#define NVMTL_CB_ATOMIC_STORE_REL(p, v) (p)->store((v), std::memory_order_release)
+#define NVMTL_CB_ATOMIC_CAS_WEAK(p, exp, des) \
+    (p)->compare_exchange_weak(*(exp), (des), std::memory_order_acquire, std::memory_order_relaxed)
+#define NVMTL_CB_ATOMIC_CAS_STRONG(p, exp, des) \
+    (p)->compare_exchange_strong(*(exp), (des), std::memory_order_acq_rel, std::memory_order_acquire)
+#define NVMTL_CB_ATOMIC_FETCH_ADD(p, v) (p)->fetch_add((v), std::memory_order_relaxed)
+#else
+#include <stdatomic.h>
+#define NVMTL_CB_ATOMIC_INT  atomic_int
+#define NVMTL_CB_ATOMIC_UINT atomic_uint
+#define NVMTL_CB_ATOMIC_INIT(p, v) atomic_init((p), (v))
+#define NVMTL_CB_ATOMIC_STORE_REL(p, v) atomic_store_explicit((p), (v), memory_order_release)
+#define NVMTL_CB_ATOMIC_CAS_WEAK(p, exp, des) \
+    atomic_compare_exchange_weak_explicit((p), (exp), (des), memory_order_acquire, memory_order_relaxed)
+#define NVMTL_CB_ATOMIC_CAS_STRONG(p, exp, des) \
+    atomic_compare_exchange_strong_explicit((p), (exp), (des), memory_order_acq_rel, memory_order_acquire)
+#define NVMTL_CB_ATOMIC_FETCH_ADD(p, v) atomic_fetch_add_explicit((p), (v), memory_order_relaxed)
+#endif
+
+#ifdef __cplusplus
+extern "C" {
+#endif
 
 /* Vulkan's VkResult values this file names (vulkan_core.h: VK_ERROR_DEVICE_LOST = -4). */
 #define NVMTL_VK_ERROR_OUT_OF_DEVICE_MEMORY (-2)
@@ -81,22 +107,21 @@ static inline int nvmtl_cb_fault_from_metal_error(int code)
  * a later fault is refused (returns 0) and cannot mutate the completed outcome or the retained cause.
  */
 typedef struct {
-    atomic_int lock;        /* 0 = free, 1 = held; held for a few field copies, never across a callback */
-    int recorded;           /* the first fault has been accepted and its fields are final */
-    int fault;              /* nvmtl_cb_fault */
-    int vk_result;          /* VkResult behind the fault, 0 when the fault was not Vulkan's */
-    char detail[192];       /* stage name for submit/wait faults, message for the others */
-    int finalized;          /* exactly one caller wins the completion transition */
-    int outcome;            /* nvmtl_cb_outcome once finalized */
-    atomic_int callbacks_dispatched; /* exactly one caller takes the completed handler list */
-    atomic_uint late_callbacks;      /* handlers added after completion; each is dispatched once */
+    NVMTL_CB_ATOMIC_INT lock;        /* 0 = free, 1 = held; held for a few field copies, never across a callback */
+    int recorded;                    /* the first fault has been accepted and its fields are final */
+    int fault;                       /* nvmtl_cb_fault */
+    int vk_result;                   /* VkResult behind the fault, 0 when the fault was not Vulkan's */
+    char detail[192];                /* stage name for submit/wait faults, message for the others */
+    int finalized;                   /* exactly one caller wins the completion transition */
+    int outcome;                     /* nvmtl_cb_outcome once finalized */
+    NVMTL_CB_ATOMIC_INT callbacks_dispatched; /* exactly one caller takes the completed handler list */
+    NVMTL_CB_ATOMIC_UINT late_callbacks;      /* handlers added after completion; each is dispatched once */
 } nvmtl_cb_state;
 
 static inline void nvmtl_cb_lock(nvmtl_cb_state *s)
 {
     int expected = 0;
-    while (!atomic_compare_exchange_weak_explicit(&s->lock, &expected, 1,
-            memory_order_acquire, memory_order_relaxed)) {
+    while (!NVMTL_CB_ATOMIC_CAS_WEAK(&s->lock, &expected, 1)) {
         expected = 0;
         sched_yield();
     }
@@ -104,16 +129,16 @@ static inline void nvmtl_cb_lock(nvmtl_cb_state *s)
 
 static inline void nvmtl_cb_unlock(nvmtl_cb_state *s)
 {
-    atomic_store_explicit(&s->lock, 0, memory_order_release);
+    NVMTL_CB_ATOMIC_STORE_REL(&s->lock, 0);
 }
 
 static inline void nvmtl_cb_state_init(nvmtl_cb_state *s)
 {
     if (!s) return;
-    memset(s, 0, sizeof *s);
-    atomic_init(&s->lock, 0);
-    atomic_init(&s->callbacks_dispatched, 0);
-    atomic_init(&s->late_callbacks, 0);
+    memset((void *)s, 0, sizeof *s);
+    NVMTL_CB_ATOMIC_INIT(&s->lock, 0);
+    NVMTL_CB_ATOMIC_INIT(&s->callbacks_dispatched, 0);
+    NVMTL_CB_ATOMIC_INIT(&s->late_callbacks, 0);
 }
 
 /* 1 when the first fault has been accepted. */
@@ -150,11 +175,12 @@ static inline int nvmtl_cb_outcome_of(nvmtl_cb_state *s)
 /*
  * Retain the first fault. Returns 1 only for the caller that recorded it, so the log line is emitted once and the
  * caller may publish the matching NSError. Later callers, and callers after finalization, leave the state untouched.
+ * Rejects NVMTL_CB_FAULT_NONE so a spurious zero fault can never lock out the real first failure.
  */
 static inline int nvmtl_cb_note_fault(nvmtl_cb_state *s, int fault, int vk_result, const char *detail)
 {
     int accepted = 0;
-    if (!s) return 0;
+    if (!s || fault == NVMTL_CB_FAULT_NONE) return 0;
     nvmtl_cb_lock(s);
     if (!s->finalized && !s->recorded) {
         s->recorded = 1;
@@ -200,15 +226,14 @@ static inline int nvmtl_cb_take_callbacks(nvmtl_cb_state *s)
 {
     int expected = 0;
     if (!s) return 0;
-    return atomic_compare_exchange_strong_explicit(&s->callbacks_dispatched, &expected, 1,
-        memory_order_acq_rel, memory_order_acquire) ? 1 : 0;
+    return NVMTL_CB_ATOMIC_CAS_STRONG(&s->callbacks_dispatched, &expected, 1) ? 1 : 0;
 }
 
 /* A handler added after the completion handlers were taken runs on its own; count it for the census. */
 static inline int nvmtl_cb_late_handler(nvmtl_cb_state *s, int completion_ready)
 {
     if (!s || !completion_ready) return 0;
-    atomic_fetch_add_explicit(&s->late_callbacks, 1, memory_order_relaxed);
+    NVMTL_CB_ATOMIC_FETCH_ADD(&s->late_callbacks, 1u);
     return 1;
 }
 
@@ -333,5 +358,9 @@ static inline const char *nvmtl_cb_cause(nvmtl_cb_state *s, char *buf, size_t n)
     }
     return buf;
 }
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif
