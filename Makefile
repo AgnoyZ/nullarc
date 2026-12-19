@@ -50,6 +50,7 @@ TESTS = $(TEST_BIN_DIR)/test_rdna3_discovery_uma \
         $(TEST_BIN_DIR)/test_nmplugin_video_decode_gate \
         $(TEST_BIN_DIR)/test_nmplugin_packed_yuv422 \
         $(TEST_BIN_DIR)/test_nmplugin_cache_integrity \
+        $(TEST_BIN_DIR)/test_native_isa_cache \
         $(TEST_BIN_DIR)/test_nmplugin_app_profile \
         $(TEST_BIN_DIR)/test_nmplugin_desc_array \
         $(TEST_BIN_DIR)/test_nmplugin_tess_synth \
@@ -341,6 +342,19 @@ $(TEST_BIN_DIR)/test_nmplugin_cache_integrity: tests/test_nmplugin_cache_integri
         src/nmplugin/nvmtl_cache_rec.h src/nmplugin/nvmtl_cache_version.h | $(TEST_BIN_DIR)
 	$(CC) -std=gnu11 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined \
 	    -fno-sanitize-recover=all -Isrc/nmplugin $< -o $@
+
+# Standalone Native Metal GFX11 ISA disk persistence cache & atomic prewarm engine (Item 183 / P7-1):
+# deterministic SHA-256 keys, NMIS entries with header/payload CRC-32, atomic temp+rename writes,
+# bounded LRU quota, and atomic prewarm index. CPU only, ASan + UBSan, mkdtemp-only disk tests.
+$(TEST_BIN_DIR)/test_native_isa_cache: tests/test_native_isa_cache.c \
+        src/nmplugin/nvmtl_native_isa_cache.h src/nmplugin/nvmtl_native_isa_cache.c \
+        src/nmplugin/nvmtl_file_safety.h Makefile | $(TEST_BIN_DIR)
+	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
+	    -fno-sanitize-recover=all -Isrc/nmplugin $< src/nmplugin/nvmtl_native_isa_cache.c -o $@
+
+.PHONY: test-native-isa-cache
+test-native-isa-cache: $(TEST_BIN_DIR)/test_native_isa_cache
+	$(TEST_BIN_DIR)/test_native_isa_cache
 
 $(TEST_BIN_DIR)/test_nmplugin_app_profile: tests/test_nmplugin_app_profile.c \
         src/nmplugin/nvmtl_app_profile.h | $(TEST_BIN_DIR)
