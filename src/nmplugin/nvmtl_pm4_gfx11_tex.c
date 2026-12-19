@@ -258,6 +258,170 @@ nvmtl_pm4_status nvmtl_pm4_write_gfx11_tex2d_array_linear(const nvmtl_gfx11_tex2
     return NVMTL_PM4_OK;
 }
 
+/* ---- Native Compute P3: GFX11 2D / 2D-Array Storage Texture (UAV Image Store) SRD builders --------------------- */
+
+const char *nvmtl_gfx11_uav_status_name(nvmtl_gfx11_uav_status st)
+{
+    switch (st) {
+    case NVMTL_GFX11_UAV_OK:                     return "ok";
+    case NVMTL_GFX11_UAV_ERR_ARG:                return "invalid UAV argument";
+    case NVMTL_GFX11_UAV_ERR_READ_ONLY:          return "storage texture is read-only";
+    case NVMTL_GFX11_UAV_ERR_TYPE:               return "unsupported texture type (only 2D/2DArray admitted)";
+    case NVMTL_GFX11_UAV_ERR_FORMAT_SRGB:        return "direct sRGB storage write refused (use linear UNORM twin)";
+    case NVMTL_GFX11_UAV_ERR_FORMAT_UNSUPPORTED: return "unsupported storage texture format";
+    case NVMTL_GFX11_UAV_ERR_MSAA:               return "MSAA storage texture refused";
+    case NVMTL_GFX11_UAV_ERR_MIP:                return "multi-mip storage texture refused";
+    case NVMTL_GFX11_UAV_ERR_VA_ALIGN:           return "storage texture GPU VA not 256B aligned";
+    case NVMTL_GFX11_UAV_ERR_DIMS:               return "storage texture dimensions or array length out of range";
+    case NVMTL_GFX11_UAV_ERR_PITCH:              return "storage texture row pitch misaligned or invalid";
+    case NVMTL_GFX11_UAV_ERR_SLICE_STRIDE:       return "storage texture 2D-array slice stride misaligned or invalid";
+    case NVMTL_GFX11_UAV_ERR_BOUNDS:             return "storage texture backing buffer too small";
+    }
+    return "unknown";
+}
+
+int nvmtl_gfx11_tex_format_uav_writable(nvmtl_gfx11_tex_format fmt)
+{
+    switch (fmt) {
+    case NVMTL_GFX11_TEX_FMT_RGBA8_UNORM:
+    case NVMTL_GFX11_TEX_FMT_BGRA8_UNORM:
+    case NVMTL_GFX11_TEX_FMT_RGBA16_FLOAT:
+    case NVMTL_GFX11_TEX_FMT_RGBA32_FLOAT:
+    case NVMTL_GFX11_TEX_FMT_R32_FLOAT:
+    case NVMTL_GFX11_TEX_FMT_R32_UINT:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+nvmtl_gfx11_uav_status nvmtl_gfx11_uav_validate(const nvmtl_gfx11_uav_tex_desc *u)
+{
+    if (!u) return NVMTL_GFX11_UAV_ERR_ARG;
+
+    if (!u->writable) return NVMTL_GFX11_UAV_ERR_READ_ONLY;
+
+    if (u->tex_type == NVMTL_GFX11_TEX_TYPE_2D_MS) return NVMTL_GFX11_UAV_ERR_MSAA;
+    if (u->tex_type != NVMTL_GFX11_TEX_TYPE_2D && u->tex_type != NVMTL_GFX11_TEX_TYPE_2D_ARRAY)
+        return NVMTL_GFX11_UAV_ERR_TYPE;
+
+    if (u->sample_count > 1u) return NVMTL_GFX11_UAV_ERR_MSAA;
+    if (u->mip_levels > 1u) return NVMTL_GFX11_UAV_ERR_MIP;
+
+    if (u->format == NVMTL_GFX11_TEX_FMT_RGBA8_SRGB || u->format == NVMTL_GFX11_TEX_FMT_BGRA8_SRGB)
+        return NVMTL_GFX11_UAV_ERR_FORMAT_SRGB;
+    if (!nvmtl_gfx11_tex_format_uav_writable(u->format))
+        return NVMTL_GFX11_UAV_ERR_FORMAT_UNSUPPORTED;
+
+    nvmtl_gfx11_tex_format_info info;
+    if (!nvmtl_gfx11_tex_format_get_info(u->format, &info))
+        return NVMTL_GFX11_UAV_ERR_FORMAT_UNSUPPORTED;
+
+    const uint64_t va = u->gpu_va & NVMTL_PM4_VA_MASK;
+    if (!va || (va & (NVMTL_GFX11_TEX_VA_ALIGN - 1u)) != 0u)
+        return NVMTL_GFX11_UAV_ERR_VA_ALIGN;
+
+    if (u->width == 0u || u->width > NVMTL_GFX11_TEX_MAX_DIM ||
+        u->height == 0u || u->height > NVMTL_GFX11_TEX_MAX_DIM)
+        return NVMTL_GFX11_UAV_ERR_DIMS;
+
+    uint32_t layers = 1u;
+    if (u->tex_type == NVMTL_GFX11_TEX_TYPE_2D) {
+        if (u->array_len > 1u) return NVMTL_GFX11_UAV_ERR_DIMS;
+        layers = 1u;
+    } else {
+        if (u->array_len == 0u || u->array_len > NVMTL_GFX11_TEX_MAX_ARRAY_LAYERS)
+            return NVMTL_GFX11_UAV_ERR_DIMS;
+        layers = u->array_len;
+    }
+
+    if (u->row_pitch_bytes == 0u || (u->row_pitch_bytes % NVMTL_GFX11_TEX_PITCH_ALIGN) != 0u)
+        return NVMTL_GFX11_UAV_ERR_PITCH;
+    if ((u->row_pitch_bytes % info.bpp) != 0u)
+        return NVMTL_GFX11_UAV_ERR_PITCH;
+    if ((uint64_t)u->row_pitch_bytes < (uint64_t)u->width * (uint64_t)info.bpp)
+        return NVMTL_GFX11_UAV_ERR_PITCH;
+    if ((u->row_pitch_bytes / info.bpp) > NVMTL_GFX11_TEX_MAX_DIM)
+        return NVMTL_GFX11_UAV_ERR_PITCH;
+
+    if (u->tex_type == NVMTL_GFX11_TEX_TYPE_2D_ARRAY) {
+        const uint32_t canonical = nvmtl_gfx11_tex_linear_pitch(u->width, u->format);
+        if (!canonical || u->row_pitch_bytes != canonical)
+            return NVMTL_GFX11_UAV_ERR_PITCH;
+    }
+
+    if ((uint64_t)u->row_pitch_bytes > UINT64_MAX / (uint64_t)u->height)
+        return NVMTL_GFX11_UAV_ERR_BOUNDS;
+    const uint64_t expected_slice = (uint64_t)u->row_pitch_bytes * (uint64_t)u->height;
+    if (u->slice_stride_bytes != 0u) {
+        if ((u->slice_stride_bytes & (NVMTL_GFX11_TEX_PITCH_ALIGN - 1u)) != 0u)
+            return NVMTL_GFX11_UAV_ERR_SLICE_STRIDE;
+        if (u->tex_type == NVMTL_GFX11_TEX_TYPE_2D_ARRAY) {
+            if (u->slice_stride_bytes != expected_slice)
+                return NVMTL_GFX11_UAV_ERR_SLICE_STRIDE;
+        } else if (u->slice_stride_bytes < expected_slice) {
+            return NVMTL_GFX11_UAV_ERR_SLICE_STRIDE;
+        }
+    }
+
+    const uint64_t eff_slice = u->slice_stride_bytes ? u->slice_stride_bytes : expected_slice;
+    if (eff_slice > UINT64_MAX / (uint64_t)layers)
+        return NVMTL_GFX11_UAV_ERR_BOUNDS;
+    const uint64_t need_bytes = eff_slice * (uint64_t)layers;
+    if (u->size_bytes < need_bytes)
+        return NVMTL_GFX11_UAV_ERR_BOUNDS;
+
+    return NVMTL_GFX11_UAV_OK;
+}
+
+nvmtl_pm4_status nvmtl_pm4_write_gfx11_uav_tex_srd(const nvmtl_gfx11_uav_tex_desc *u,
+                                                   uint32_t out[8],
+                                                   nvmtl_gfx11_uav_status *out_reason)
+{
+    if (out_reason) *out_reason = NVMTL_GFX11_UAV_OK;
+    if (!u || !out) {
+        if (out_reason) *out_reason = NVMTL_GFX11_UAV_ERR_ARG;
+        return NVMTL_PM4_ERR_ARG;
+    }
+    const nvmtl_gfx11_uav_status vst = nvmtl_gfx11_uav_validate(u);
+    if (vst != NVMTL_GFX11_UAV_OK) {
+        if (out_reason) *out_reason = vst;
+        return NVMTL_PM4_ERR_ARG;
+    }
+
+    uint32_t tmp[8];
+    nvmtl_pm4_status st;
+    if (u->tex_type == NVMTL_GFX11_TEX_TYPE_2D) {
+        nvmtl_gfx11_tex2d_linear_desc d2;
+        memset(&d2, 0, sizeof d2);
+        d2.gpu_va = u->gpu_va;
+        d2.size_bytes = u->size_bytes;
+        d2.format = u->format;
+        d2.width = u->width;
+        d2.height = u->height;
+        d2.row_pitch_bytes = u->row_pitch_bytes;
+        st = nvmtl_pm4_write_gfx11_tex2d_linear(&d2, tmp);
+    } else {
+        nvmtl_gfx11_tex2d_array_linear_desc da;
+        memset(&da, 0, sizeof da);
+        da.gpu_va = u->gpu_va;
+        da.size_bytes = u->size_bytes;
+        da.format = u->format;
+        da.width = u->width;
+        da.height = u->height;
+        da.array_len = u->array_len;
+        da.row_pitch_bytes = u->row_pitch_bytes;
+        st = nvmtl_pm4_write_gfx11_tex2d_array_linear(&da, tmp);
+    }
+    if (st != NVMTL_PM4_OK) {
+        if (out_reason) *out_reason = NVMTL_GFX11_UAV_ERR_ARG;
+        return st;
+    }
+
+    memcpy(out, tmp, sizeof tmp);
+    return NVMTL_PM4_OK;
+}
+
 /* ---- GFX11 4-dword S# (SQ_IMG_SAMP_WORD0..3) -------------------------------------------------------------------- */
 
 static int sampler_wrap_valid(uint32_t w)
@@ -350,11 +514,13 @@ nvmtl_pm4_status nvmtl_pm4_write_gfx11_sampler(const nvmtl_gfx11_sampler_desc *s
 uint32_t nvmtl_gfx11_set0_desc_size(nvmtl_set0_desc_kind kind)
 {
     switch (kind) {
-    case NVMTL_SET0_DESC_STORAGE_BUFFER: return 16u;
-    case NVMTL_SET0_DESC_SAMPLER:        return 16u;
-    case NVMTL_SET0_DESC_SAMPLED_IMAGE:  return 32u;
-    case NVMTL_SET0_DESC_STORAGE_IMAGE:  return 32u;
-    case NVMTL_SET0_DESC_NONE:           break;
+    case NVMTL_SET0_DESC_STORAGE_BUFFER:      return 16u;
+    case NVMTL_SET0_DESC_SAMPLER:             return 16u;
+    case NVMTL_SET0_DESC_SAMPLED_IMAGE:       return 32u;
+    case NVMTL_SET0_DESC_STORAGE_IMAGE:       return 32u;
+    case NVMTL_SET0_DESC_SAMPLED_IMAGE_ARRAY: return 32u;
+    case NVMTL_SET0_DESC_STORAGE_IMAGE_ARRAY: return 32u;
+    case NVMTL_SET0_DESC_NONE:                break;
     }
     return 0u;
 }
@@ -362,11 +528,13 @@ uint32_t nvmtl_gfx11_set0_desc_size(nvmtl_set0_desc_kind kind)
 uint32_t nvmtl_gfx11_set0_desc_align(nvmtl_set0_desc_kind kind)
 {
     switch (kind) {
-    case NVMTL_SET0_DESC_STORAGE_BUFFER: return 16u;
-    case NVMTL_SET0_DESC_SAMPLER:        return 16u;
-    case NVMTL_SET0_DESC_SAMPLED_IMAGE:  return 32u;
-    case NVMTL_SET0_DESC_STORAGE_IMAGE:  return 32u;
-    case NVMTL_SET0_DESC_NONE:           break;
+    case NVMTL_SET0_DESC_STORAGE_BUFFER:      return 16u;
+    case NVMTL_SET0_DESC_SAMPLER:             return 16u;
+    case NVMTL_SET0_DESC_SAMPLED_IMAGE:       return 32u;
+    case NVMTL_SET0_DESC_STORAGE_IMAGE:       return 32u;
+    case NVMTL_SET0_DESC_SAMPLED_IMAGE_ARRAY: return 32u;
+    case NVMTL_SET0_DESC_STORAGE_IMAGE_ARRAY: return 32u;
+    case NVMTL_SET0_DESC_NONE:                break;
     }
     return 0u;
 }
@@ -505,6 +673,16 @@ nvmtl_pm4_status nvmtl_pm4_write_set0_mixed_table(const nvmtl_pm4_set0_mixed_tab
         } else if (e->kind == NVMTL_SET0_DESC_SAMPLED_IMAGE || e->kind == NVMTL_SET0_DESC_STORAGE_IMAGE) {
             uint32_t tdesc[8];
             st = nvmtl_pm4_write_gfx11_tex2d_linear(&e->u.tex, tdesc);
+            if (st != NVMTL_PM4_OK) return st;
+            memcpy(staging + le->offset, tdesc, sizeof tdesc);
+        } else if (e->kind == NVMTL_SET0_DESC_SAMPLED_IMAGE_ARRAY) {
+            uint32_t tdesc[8];
+            st = nvmtl_pm4_write_gfx11_tex2d_array_linear(&e->u.tex_array, tdesc);
+            if (st != NVMTL_PM4_OK) return st;
+            memcpy(staging + le->offset, tdesc, sizeof tdesc);
+        } else if (e->kind == NVMTL_SET0_DESC_STORAGE_IMAGE_ARRAY) {
+            uint32_t tdesc[8];
+            st = nvmtl_pm4_write_gfx11_uav_tex_srd(&e->u.uav, tdesc, NULL);
             if (st != NVMTL_PM4_OK) return st;
             memcpy(staging + le->offset, tdesc, sizeof tdesc);
         } else if (e->kind == NVMTL_SET0_DESC_SAMPLER) {
