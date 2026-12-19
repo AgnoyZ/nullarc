@@ -61,7 +61,8 @@ TESTS = $(TEST_BIN_DIR)/test_rdna3_discovery_uma \
         $(TEST_BIN_DIR)/test_phx_smu_pm \
         $(TEST_BIN_DIR)/test_build34_bo_handle_dup \
         $(TEST_BIN_DIR)/test_security_hardening \
-        $(TEST_BIN_DIR)/test_smcphx
+        $(TEST_BIN_DIR)/test_smcphx \
+        $(TEST_BIN_DIR)/test_native_device_cmdsched
 
 .PHONY: all test clean kext fixtures
 
@@ -2825,3 +2826,16 @@ check-winsys-compile:
 test-winsys-resilience-hang-diag: $(TEST_BIN_DIR)/test_winsys_resilience_hang_diag
 	ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_winsys_resilience_hang_diag
 # ---- End Item 182 (P6-5) ----
+
+# ---- Item 186 (P8-1): Standalone Native Metal Device Layer & Command Scheduler (offline only) ----
+$(TEST_BIN_DIR)/test_native_device_cmdsched: tests/test_native_device_cmdsched.c \
+        src/nmplugin/nvmtl_native_device.h src/nmplugin/nvmtl_native_device.c \
+        src/nmplugin/nvmtl_native_cmdsched.h src/nmplugin/nvmtl_native_cmdsched.c Makefile | $(TEST_BIN_DIR)
+	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
+	    -fno-sanitize-recover=all -Isrc/nmplugin $< src/nmplugin/nvmtl_native_device.c \
+	    src/nmplugin/nvmtl_native_cmdsched.c -o $@
+
+.PHONY: test-native-device-cmdsched
+test-native-device-cmdsched: $(TEST_BIN_DIR)/test_native_device_cmdsched
+	$(TEST_BIN_DIR)/test_native_device_cmdsched
+# ---- End Item 186 (P8-1) ----
