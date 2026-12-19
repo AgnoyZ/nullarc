@@ -421,12 +421,12 @@ ac_vcn_av1_film_grain_init_scaling(uint8_t scaling_points[][2], uint8_t num, sho
       delta_y = scaling_points[i + 1][1] - scaling_points[i][1];
       delta_x = scaling_points[i + 1][0] - scaling_points[i][0];
 
-      if (delta_x == 0)
+      if (delta_x <= 0)
          continue;
 
       delta = delta_y * (int64_t)((65536 + (delta_x >> 1)) / delta_x);
 
-      for (x = 0; x < delta_x; x++)
+      for (x = 0; x < delta_x && scaling_points[i][0] + x < 256; x++)
          scaling_lut[scaling_points[i][0] + x] = (short)(scaling_points[i][1] + (int32_t)((x * delta + 32768) >> 16));
    }
 

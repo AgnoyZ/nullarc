@@ -69,7 +69,7 @@ struct Vp9FrameHeader {
     // Segmentation state, kept across frames when update_data/update_map are clear.
     uint8_t treeProbs[7] = {255, 255, 255, 255, 255, 255, 255};
     uint8_t predProbs[3] = {255, 255, 255};
-    int8_t featureData[8][4] = {};
+    int16_t featureData[8][4] = {};
     uint8_t featureMask[8] = {};
 
     uint8_t log2TileCols = 0;
@@ -110,5 +110,19 @@ private:
 
 // True for VP9 sync code (0x49 0x83 0x42) parsed from three bytes.
 bool isVp9SyncCode(uint32_t value);
+
+// One frame inside a VP9 Annex B superframe (up to 8 frames per superframe).
+struct Vp9SuperframeSlice {
+    size_t offset = 0;
+    size_t size = 0;
+};
+
+// Parses a VP9 sample into 1..8 individual frame slices per VP9 Annex B superframe syntax.
+// If the sample does not carry a valid superframe marker (0xC0..0xDF), returns 1 slice covering
+// the entire input. If the trailing byte carries the 0b110xxxxx superframe marker, validates the
+// matching leading marker, frame count (1..8), frame-size byte width (1..4), non-zero slice sizes,
+// and exact total byte accounting; returns false on any malformed or truncated superframe index.
+bool parseVp9SuperframeIndex(const uint8_t *data, size_t size, Vp9SuperframeSlice slicesOut[8],
+                             uint32_t &sliceCountOut);
 
 } // namespace phx_vcn

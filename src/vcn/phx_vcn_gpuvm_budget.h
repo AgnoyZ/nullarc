@@ -62,6 +62,13 @@ inline uint64_t gpuVmStreamBytes(uint32_t codecFourcc, uint32_t width, uint32_t 
         return 0;
     if (refs == 0 || refs > kGpuVmMaxRefs)
         return 0;
+    const uint32_t align = gpuVmDpbAlignment(codecFourcc, bitDepth);
+    const uint64_t surface = gpuVmSurfaceBytes(width, height, bitDepth, align);
+    const uint64_t hwCtx = gpuVmHwContextBytes(codecFourcc, width, height, bitDepth, refs);
+    if (surface == 0 || hwCtx == 0)
+        return 0;
+    if (surface > kGpuVmMaxBoBytes || kCoherentSessionContextBytes + hwCtx > kGpuVmMaxBoBytes)
+        return 0;
     return coherentClientArenaBytes(codecFourcc, width, height, bitDepth, refs, ringDwords);
 }
 

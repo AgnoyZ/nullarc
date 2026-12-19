@@ -76,7 +76,7 @@ int Vp9Decoder::ensureSession(uint32_t width, uint32_t height, uint8_t bitDepth)
 }
 
 int Vp9Decoder::acquireTargetBuffer(uint8_t slot, uint32_t width, uint32_t height) {
-    if (slot >= kNumSlots)
+    if (slot >= kNumDpbSlots)
         return -EINVAL;
     SlotState &st = slots_[slot];
     if (st.buffer.handle != 0)
@@ -112,7 +112,7 @@ int Vp9Decoder::acquireTargetBuffer(uint8_t slot, uint32_t width, uint32_t heigh
 }
 
 void Vp9Decoder::recycleTargetBuffer(uint8_t slot) {
-    if (slot >= kNumSlots)
+    if (slot >= kNumDpbSlots)
         return;
     SlotState &st = slots_[slot];
     if (st.buffer.handle != 0) {
@@ -123,7 +123,7 @@ void Vp9Decoder::recycleTargetBuffer(uint8_t slot) {
 }
 
 int Vp9Decoder::ensureDpbBuffer(uint8_t slot, uint32_t width, uint32_t height) {
-    if (slot >= kNumSlots)
+    if (slot >= kNumDpbSlots)
         return -EINVAL;
     SlotState &st = slots_[slot];
     if (st.dpbBuffer.handle != 0)
@@ -159,7 +159,7 @@ int Vp9Decoder::ensureDpbBuffer(uint8_t slot, uint32_t width, uint32_t height) {
 }
 
 void Vp9Decoder::recycleDpbBuffer(uint8_t slot) {
-    if (slot >= kNumSlots)
+    if (slot >= kNumDpbSlots)
         return;
     SlotState &st = slots_[slot];
     if (st.dpbBuffer.handle != 0) {
@@ -170,7 +170,7 @@ void Vp9Decoder::recycleDpbBuffer(uint8_t slot) {
 }
 
 bool Vp9Decoder::slotIsMapped(uint8_t slot) const {
-    for (uint32_t i = 0; i < kNumSlots; i++) {
+    for (uint32_t i = 0; i < kNumRefSlots; i++) {
         if (refMap_[i] != 0x7fu && refMap_[i] == slot)
             return true;
     }
@@ -178,7 +178,7 @@ bool Vp9Decoder::slotIsMapped(uint8_t slot) const {
 }
 
 void Vp9Decoder::reclaimSlot(uint8_t slot) {
-    if (slot >= kNumSlots)
+    if (slot >= kNumDpbSlots)
         return;
     SlotState &st = slots_[slot];
     if (st.readyCount != 0 || st.heldCount != 0 || slotIsMapped(slot))
@@ -188,7 +188,7 @@ void Vp9Decoder::reclaimSlot(uint8_t slot) {
 }
 
 void Vp9Decoder::reclaimUnusedSlots() {
-    for (uint8_t s = 0; s < kNumSlots; s++)
+    for (uint8_t s = 0; s < kNumDpbSlots; s++)
         reclaimSlot(s);
 }
 
@@ -214,11 +214,11 @@ int Vp9Decoder::ensureBitstreamBuffer(size_t requiredBytes) {
 
 int Vp9Decoder::chooseSlot(const uint8_t oldMap[8], uint8_t &slotOut) const {
     uint16_t used = 0;
-    for (uint32_t i = 0; i < kNumSlots; i++) {
-        if (oldMap[i] != 0x7fu && oldMap[i] < kNumSlots)
+    for (uint32_t i = 0; i < kNumRefSlots; i++) {
+        if (oldMap[i] != 0x7fu && oldMap[i] < kNumDpbSlots)
             used |= static_cast<uint16_t>(1u << oldMap[i]);
     }
-    for (uint8_t s = 0; s < kNumSlots; s++) {
+    for (uint8_t s = 0; s < kNumDpbSlots; s++) {
         if (used & (1u << s))
             continue;
         const SlotState &st = slots_[s];
@@ -238,15 +238,15 @@ void Vp9Decoder::emitFrame(const DecodedFrame &frame) {
         return;
     }
     readyFrames_.push_back(frame);
-    if (frame.slotIndex < kNumSlots)
+    if (frame.slotIndex < kNumDpbSlots)
         slots_[frame.slotIndex].readyCount++;
 }
 
 int Vp9Decoder::outputExisting(const Vp9FrameHeader &hdr, int64_t pts) {
-    if (hdr.frameToShow >= 8u)
+    if (hdr.frameToShow >= kNumRefSlots)
         return -EINVAL;
     const uint8_t dpbSlot = refMap_[hdr.frameToShow];
-    if (dpbSlot >= kNumSlots)
+    if (dpbSlot >= kNumDpbSlots)
         return -EINVAL;
     SlotState &st = slots_[dpbSlot];
     if (st.buffer.handle == 0 || st.surface.lumaVa == 0)
@@ -310,11 +310,11 @@ int Vp9Decoder::decodeFrame(const Vp9FrameHeader &hdr, const uint8_t *data, size
 
     // Every distinct DPB slot referenced by frameRefs or the old map becomes an addressable DPB
     // entry.  The current slot is also supplied so TIER2 finds its current-picture DPB slot.
-    Surface refSurfaces[kNumSlots + 1];
-    uint32_t refIds[kNumSlots + 1];
+    Surface refSurfaces[kNumDpbSlots];
+    uint32_t refIds[kNumDpbSlots];
     uint32_t numRefs = 0;
     auto addRef = [&](uint8_t dpbSlot) -> bool {
-        if (dpbSlot >= kNumSlots)
+        if (dpbSlot >= kNumDpbSlots)
             return true;
         for (uint32_t i = 0; i < numRefs; i++)
             if (refIds[i] == dpbSlot)
@@ -330,7 +330,7 @@ int Vp9Decoder::decodeFrame(const Vp9FrameHeader &hdr, const uint8_t *data, size
         if (!addRef(frameRefs[i]))
             return -EINVAL;
     }
-    for (uint32_t i = 0; i < kNumSlots; i++) {
+    for (uint32_t i = 0; i < kNumRefSlots; i++) {
         if (oldMap[i] != 0x7fu && !addRef(oldMap[i]))
             return -EINVAL;
     }
@@ -360,7 +360,7 @@ int Vp9Decoder::decodeFrame(const Vp9FrameHeader &hdr, const uint8_t *data, size
     vcnPic.numRefs = numRefs;
     vcnPic.vp9 = &vp9Msg;
     vcnPic.vp9Probs = &probs;
-    vcnPic.dpbArraySize = kNumSlots;
+    vcnPic.dpbArraySize = kNumRefSlots;
     vcnPic.lowLatency = cfg_.lowLatency ? 1u : 0u;
 
     rc = session_.decode(vcnPic);
@@ -372,7 +372,7 @@ int Vp9Decoder::decodeFrame(const Vp9FrameHeader &hdr, const uint8_t *data, size
     picturesDecoded_++;
 
     // VP9 refresh_frame_flags updates which DPB slot each of the 8 reference entries holds.
-    for (uint32_t i = 0; i < kNumSlots; i++) {
+    for (uint32_t i = 0; i < kNumRefSlots; i++) {
         if (hdr.refreshFrameFlags & (1u << i))
             refMap_[i] = targetSlot;
     }
@@ -424,14 +424,29 @@ int Vp9Decoder::feedFrame(const uint8_t *data, size_t size) {
         return fault_;
     if (!data || size == 0)
         return -EINVAL;
-    const Vp9Parser::Result res = parser_.parseFrame(data, size);
-    if (!res.ok)
+    Vp9SuperframeSlice slices[8];
+    uint32_t sliceCount = 0;
+    if (!parseVp9SuperframeIndex(data, size, slices, sliceCount) || sliceCount == 0)
         return -EINVAL;
-    const int64_t pts = pendingPts_.empty() ? kNoPts : pendingPts_.front();
-    if (!pendingPts_.empty())
-        pendingPts_.pop_front();
-    sampleCounter_++;
-    return decodeFrame(res.header, data, size, pts);
+    for (uint32_t i = 0; i < sliceCount; i++) {
+        const uint8_t *sliceData = data + slices[i].offset;
+        const size_t sliceSize = slices[i].size;
+        const Vp9Parser::Result res = parser_.parseFrame(sliceData, sliceSize);
+        if (!res.ok)
+            return -EINVAL;
+        const bool producesOutput =
+            res.header.showExisting || (res.header.showFrame && !res.header.invisible);
+        int64_t pts = kNoPts;
+        if (producesOutput && !pendingPts_.empty()) {
+            pts = pendingPts_.front();
+            pendingPts_.pop_front();
+        }
+        sampleCounter_++;
+        const int rc = decodeFrame(res.header, sliceData, sliceSize, pts);
+        if (rc != 0)
+            return rc;
+    }
+    return 0;
 }
 
 int Vp9Decoder::flush() {
@@ -448,7 +463,7 @@ bool Vp9Decoder::popFrame(DecodedFrame &out) {
         return false;
     out = readyFrames_.front();
     readyFrames_.pop_front();
-    if (out.slotIndex < kNumSlots) {
+    if (out.slotIndex < kNumDpbSlots) {
         SlotState &st = slots_[out.slotIndex];
         if (st.readyCount > 0)
             st.readyCount--;
@@ -458,7 +473,7 @@ bool Vp9Decoder::popFrame(DecodedFrame &out) {
 }
 
 bool Vp9Decoder::releaseFrame(uint8_t slotIndex) {
-    if (slotIndex >= kNumSlots)
+    if (slotIndex >= kNumDpbSlots)
         return false;
     SlotState &st = slots_[slotIndex];
     if (st.heldCount == 0)
@@ -473,7 +488,7 @@ void Vp9Decoder::releaseOwnedBuffers() {
         transport_.release(bitstreamBuf_);
         bitstreamBuf_ = Transport::Buffer{};
     }
-    for (uint32_t i = 0; i < kNumSlots; i++) {
+    for (uint32_t i = 0; i < kNumDpbSlots; i++) {
         if (slots_[i].buffer.handle != 0)
             transport_.release(slots_[i].buffer);
         if (slots_[i].dpbBuffer.handle != 0)
