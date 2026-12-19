@@ -5552,8 +5552,48 @@ static nvmtl_drv_blit_rec *nvmtl_blit_cb_rec(NVMTLCommandBuffer *cb)
     if (!b) { nvlog("blit fillBuffer: nil buffer"); return; }
     if (!_cb->_resources) _cb->_resources = [NVMTLResSet new];
     [_cb->_resources addObject:b];
-    if (nvmtl_vk_cmd_fill_buffer(&_cb->_c, &b->_b, range.location, range.length, value))
-        nvlog("blit fillBuffer: FAILED");
+    nvmtl_blit_fill_plan fplan;
+    if (nvmtl_blit_plan_unaligned_fill((uint64_t)b->_b.size, (uint64_t)range.location, (uint64_t)range.length, &fplan) != 0) {
+        nvlog("blit fillBuffer: out-of-bounds range (%lu, %lu) for size %zu",
+              (unsigned long)range.location, (unsigned long)range.length, b->_b.size);
+    } else if (!fplan.needs_staging) {
+        if (fplan.mid_len > 0u &&
+            nvmtl_vk_cmd_fill_buffer(&_cb->_c, &b->_b, (size_t)fplan.mid_off, (size_t)fplan.mid_len, value))
+            nvlog("blit fillBuffer: FAILED");
+    } else {
+        /* Vulkan vkCmdFillBuffer requires 4-byte aligned dstOffset and size, whereas Metal
+         * fillBuffer:range:value: permits arbitrary byte offsets and lengths. Decompose into:
+         *   - staged vkCmdCopyBuffer for the unaligned head (<= 6 B) and/or tail (<= 3 B), plus
+         *   - vkCmdFillBuffer for the 4-byte aligned middle interior.
+         * Recording via GPU copy/fill commands preserves strict queue ordering and works identically
+         * for Shared, Managed, and Private buffers without CPU/GPU coherency races. */
+        const size_t st_len = (size_t)(fplan.head_len > fplan.tail_len ? fplan.head_len : fplan.tail_len);
+        size_t roff = 0;
+        NVMTLBuffer *sb = nvmtl_bytes_ring(_cb, st_len, &roff);
+        const BOOL ring = (sb != nil);
+        if (!ring) {
+            sb = [NVMTLBuffer new];
+            if (nvmtl_vk_buffer_create(st_len < 16u ? 16u : st_len, 1, &sb->_b) || !sb->_b.map) {
+                nvlog("blit fillBuffer: unaligned staging buffer create FAILED");
+                sb = nil;
+            } else {
+                if (!_cb->_scratch) _cb->_scratch = [NSMutableArray new];
+                [_cb->_scratch addObject:sb];
+            }
+        }
+        if (sb && sb->_b.map) {
+            memset((uint8_t *)sb->_b.map + roff, value, st_len);
+            if (fplan.head_len > 0u &&
+                nvmtl_vk_cmd_copy_buffer(&_cb->_c, &sb->_b, roff, &b->_b, (size_t)fplan.head_off, (size_t)fplan.head_len))
+                nvlog("blit fillBuffer: unaligned head copy FAILED");
+            if (fplan.mid_len > 0u &&
+                nvmtl_vk_cmd_fill_buffer(&_cb->_c, &b->_b, (size_t)fplan.mid_off, (size_t)fplan.mid_len, value))
+                nvlog("blit fillBuffer: aligned middle fill FAILED");
+            if (fplan.tail_len > 0u &&
+                nvmtl_vk_cmd_copy_buffer(&_cb->_c, &sb->_b, roff, &b->_b, (size_t)fplan.tail_off, (size_t)fplan.tail_len))
+                nvlog("blit fillBuffer: unaligned tail copy FAILED");
+        }
+    }
     if (nvmtl_vk_native_blit_optin_process()) {
         nvmtl_drv_blit_rec *rec = nvmtl_blit_cb_rec(_cb);
         if (rec) {

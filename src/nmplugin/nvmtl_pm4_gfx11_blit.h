@@ -647,6 +647,73 @@ nvmtl_blit_decide_queue_order(const nvmtl_blit_queue_order_state *st)
     return NVMTL_BLIT_ORDER_RUN_NATIVE_NOW;
 }
 
+/* ---- Unaligned fillBuffer Decomposition Planner (pure C, lock-free) ------------------------------------------
+ *
+ * Metal `-[MTLBlitCommandEncoder fillBuffer:range:value:]` accepts arbitrary byte offset and length
+ * (no alignment requirement), whereas Vulkan `vkCmdFillBuffer` (and GFX11 CP-DMA `SRC_SEL=DATA`) strictly
+ * require both `dstOffset` and `size` to be 4-byte aligned.
+ *
+ * `nvmtl_blit_plan_unaligned_fill()` decomposes any validated range `[offset, offset + length)` inside
+ * `buf_size` into at most three disjoint sub-ranges:
+ *   1. `head_len` bytes at `head_off` (0..3 bytes when `offset` is not 4B-aligned, or entire small range
+ *      when it sits inside a single 4B-unaligned span without a 4B-aligned interior),
+ *   2. `mid_len` bytes at `mid_off` (always 4B-aligned offset AND 4B-multiple length -> `vkCmdFillBuffer`),
+ *   3. `tail_len` bytes at `tail_off` (0..3 trailing bytes after the aligned interior).
+ *
+ * Callers emit `head` and `tail` via staged `vkCmdCopyBuffer` (which supports arbitrary byte offsets and
+ * byte lengths on Vulkan/RADV) and `mid` via `vkCmdFillBuffer`, preserving strict GPU queue ordering for
+ * Shared, Managed, and Private buffers alike without CPU/GPU races. */
+typedef struct {
+    uint64_t head_off;
+    uint64_t head_len; /* 0..3 bytes (or <= length when no aligned middle exists; always <= 6) */
+    uint64_t mid_off;
+    uint64_t mid_len;  /* 4-byte aligned offset and 4-byte multiple length (0 when none) */
+    uint64_t tail_off;
+    uint64_t tail_len; /* 0..3 bytes */
+    int      needs_staging; /* 1 iff head_len > 0 || tail_len > 0 */
+} nvmtl_blit_fill_plan;
+
+static inline int nvmtl_blit_plan_unaligned_fill(uint64_t buf_size, uint64_t offset, uint64_t length,
+                                                 nvmtl_blit_fill_plan *out)
+{
+    if (!out) return -1;
+    memset(out, 0, sizeof *out);
+    if (offset > buf_size || length > buf_size - offset) return -1;
+    if (length == 0u) return 0;
+
+    if (((offset | length) & 3u) == 0u) {
+        out->mid_off = offset;
+        out->mid_len = length;
+        out->needs_staging = 0;
+        return 0;
+    }
+
+    const uint64_t end = offset + length;
+    const uint64_t aligned_start = (offset + 3u) & ~(uint64_t)3u;
+    const uint64_t aligned_end = end & ~(uint64_t)3u;
+
+    if (aligned_start >= aligned_end) {
+        /* Entire range fits in a single small unaligned span (1..6 bytes, no 4B-aligned middle). */
+        out->head_off = offset;
+        out->head_len = length;
+        out->needs_staging = 1;
+        return 0;
+    }
+
+    if (aligned_start > offset) {
+        out->head_off = offset;
+        out->head_len = aligned_start - offset;
+    }
+    out->mid_off = aligned_start;
+    out->mid_len = aligned_end - aligned_start;
+    if (end > aligned_end) {
+        out->tail_off = aligned_end;
+        out->tail_len = end - aligned_end;
+    }
+    out->needs_staging = (out->head_len > 0u || out->tail_len > 0u) ? 1 : 0;
+    return 0;
+}
+
 #ifdef __cplusplus
 } /* extern "C" */
 #endif
