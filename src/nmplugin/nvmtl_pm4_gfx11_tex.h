@@ -182,6 +182,86 @@ typedef struct {
 nvmtl_pm4_status nvmtl_pm4_write_gfx11_tex2d_array_linear(const nvmtl_gfx11_tex2d_array_linear_desc *t,
                                                           uint32_t out[8]);
 
+/* ---- Native Compute P3: GFX11 2D / 2D-Array Storage Texture (UAV Image Store) SRD builders ---------------------
+ *
+ * Writable storage textures (MTLTextureUsageShaderWrite / VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) require a strict
+ * subset of GFX11 linear image formats and explicit geometry/access validation.
+ *
+ * Admitted storage UAV formats (6):
+ *   - NVMTL_GFX11_TEX_FMT_RGBA8_UNORM
+ *   - NVMTL_GFX11_TEX_FMT_BGRA8_UNORM
+ *   - NVMTL_GFX11_TEX_FMT_RGBA16_FLOAT
+ *   - NVMTL_GFX11_TEX_FMT_RGBA32_FLOAT
+ *   - NVMTL_GFX11_TEX_FMT_R32_FLOAT
+ *   - NVMTL_GFX11_TEX_FMT_R32_UINT
+ *
+ * Fail-closed refusals:
+ *   - Direct sRGB formats (RGBA8_SRGB / BGRA8_SRGB) without a linear UNORM twin
+ *   - Compressed formats (BC/ASTC/EAC), MSAA (sample_count != 1), mip_levels != 1
+ *   - Unsupported texture types (1D, 3D, Cube, Buffer, MSAA2D)
+ *   - Read-only textures (writable == 0)
+ *   - Misaligned GPU VA (not 256B aligned), misaligned row pitch (not 256B aligned or not multiple of bpp),
+ *     or for 2D-array textures: non-canonical pitch or misaligned/undersized slice stride
+ *   - Backing buffer size_bytes < required bytes (row_pitch * height * array_len) */
+
+typedef enum {
+    NVMTL_GFX11_TEX_TYPE_INVALID  = 0,
+    NVMTL_GFX11_TEX_TYPE_1D       = 1,
+    NVMTL_GFX11_TEX_TYPE_2D       = 2,
+    NVMTL_GFX11_TEX_TYPE_2D_ARRAY = 3,
+    NVMTL_GFX11_TEX_TYPE_3D       = 4,
+    NVMTL_GFX11_TEX_TYPE_CUBE     = 5,
+    NVMTL_GFX11_TEX_TYPE_2D_MS    = 6
+} nvmtl_gfx11_tex_type;
+
+typedef enum {
+    NVMTL_GFX11_UAV_OK = 0,
+    NVMTL_GFX11_UAV_ERR_ARG,
+    NVMTL_GFX11_UAV_ERR_READ_ONLY,
+    NVMTL_GFX11_UAV_ERR_TYPE,
+    NVMTL_GFX11_UAV_ERR_FORMAT_SRGB,
+    NVMTL_GFX11_UAV_ERR_FORMAT_UNSUPPORTED,
+    NVMTL_GFX11_UAV_ERR_MSAA,
+    NVMTL_GFX11_UAV_ERR_MIP,
+    NVMTL_GFX11_UAV_ERR_VA_ALIGN,
+    NVMTL_GFX11_UAV_ERR_DIMS,
+    NVMTL_GFX11_UAV_ERR_PITCH,
+    NVMTL_GFX11_UAV_ERR_SLICE_STRIDE,
+    NVMTL_GFX11_UAV_ERR_BOUNDS
+} nvmtl_gfx11_uav_status;
+
+typedef struct {
+    nvmtl_gfx11_tex_type   tex_type;          /* must be 2D or 2D_ARRAY */
+    nvmtl_gfx11_tex_format format;            /* one of the 6 P3 writable UAV formats */
+    uint64_t               gpu_va;            /* 256-byte aligned VMID B GPU VA */
+    uint64_t               size_bytes;        /* backing buffer length >= slice_stride * layers */
+    uint32_t               width;             /* 1..16384 */
+    uint32_t               height;            /* 1..16384 */
+    uint32_t               array_len;         /* 1 for 2D; 1..8192 for 2D_ARRAY */
+    uint32_t               row_pitch_bytes;   /* 256B aligned; canonical pitch required for 2D_ARRAY */
+    uint64_t               slice_stride_bytes;/* 0 = row_pitch_bytes * height; for 2D_ARRAY must equal row_pitch * height and be 256B aligned */
+    uint32_t               sample_count;      /* 0 or 1 (MSAA > 1 refused fail-closed) */
+    uint32_t               mip_levels;        /* 0 or 1 (mip_levels > 1 refused fail-closed) */
+    int                    writable;          /* must be 1 (read-only textures refused fail-closed) */
+} nvmtl_gfx11_uav_tex_desc;
+
+/* Human-readable UAV validation status name; never NULL. */
+const char *nvmtl_gfx11_uav_status_name(nvmtl_gfx11_uav_status st);
+
+/* Returns 1 iff `fmt` is in the strict P3 writable UAV format allow-list (RGBA8Unorm, BGRA8Unorm,
+ * RGBA16Float, RGBA32Float, R32Float, R32Uint). sRGB and all other formats return 0. */
+int nvmtl_gfx11_tex_format_uav_writable(nvmtl_gfx11_tex_format fmt);
+
+/* Validate a writable GFX11 2D or 2D-Array storage texture (UAV) descriptor without writing output. */
+nvmtl_gfx11_uav_status nvmtl_gfx11_uav_validate(const nvmtl_gfx11_uav_tex_desc *u);
+
+/* Validate and build an 8-dword GFX11 writable storage texture SRD (`SQ_IMG_RSRC_WORD0..7`) for
+ * `MTLTextureType2D` or `MTLTextureType2DArray`. On refusal, `out` is untouched and `*out_reason`
+ * (if non-NULL) receives the exact fail-closed reason. */
+nvmtl_pm4_status nvmtl_pm4_write_gfx11_uav_tex_srd(const nvmtl_gfx11_uav_tex_desc *u,
+                                                   uint32_t out[8],
+                                                   nvmtl_gfx11_uav_status *out_reason);
+
 /* ---- GFX11 SQ_IMG_SAMP_WORD0..3 (4-dword S#) constants & builder ------------------------------------------------ */
 
 #define NVMTL_GFX11_SAMP_DESC_DWORDS    4u
@@ -285,11 +365,13 @@ nvmtl_pm4_status nvmtl_pm4_write_gfx11_sampler(const nvmtl_gfx11_sampler_desc *s
 #define NVMTL_SET0_MIXED_MAX_BYTES      1024u
 
 typedef enum {
-    NVMTL_SET0_DESC_NONE           = 0,
-    NVMTL_SET0_DESC_STORAGE_BUFFER = 1, /* 16 B, align 16 (V#) */
-    NVMTL_SET0_DESC_SAMPLED_IMAGE  = 2, /* 32 B, align 32 (T#) */
-    NVMTL_SET0_DESC_STORAGE_IMAGE  = 3, /* 32 B, align 32 (T#) */
-    NVMTL_SET0_DESC_SAMPLER        = 4  /* 16 B, align 16 (S#) */
+    NVMTL_SET0_DESC_NONE                 = 0,
+    NVMTL_SET0_DESC_STORAGE_BUFFER       = 1, /* 16 B, align 16 (V#) */
+    NVMTL_SET0_DESC_SAMPLED_IMAGE        = 2, /* 32 B, align 32 (T#, 2D) */
+    NVMTL_SET0_DESC_STORAGE_IMAGE        = 3, /* 32 B, align 32 (T#, 2D UAV) */
+    NVMTL_SET0_DESC_SAMPLER              = 4, /* 16 B, align 16 (S#) */
+    NVMTL_SET0_DESC_SAMPLED_IMAGE_ARRAY  = 5, /* 32 B, align 32 (T#, 2D-Array SRV) */
+    NVMTL_SET0_DESC_STORAGE_IMAGE_ARRAY  = 6  /* 32 B, align 32 (T#, 2D-Array UAV) */
 } nvmtl_set0_desc_kind;
 
 typedef struct {
@@ -332,9 +414,11 @@ typedef struct {
     nvmtl_set0_desc_kind kind;
     int                  bound;   /* 0 = leave slot zero-filled; 1 = validate and write descriptor */
     union {
-        nvmtl_pm4_buf_desc            buf;
-        nvmtl_gfx11_tex2d_linear_desc tex;
-        nvmtl_gfx11_sampler_desc      samp;
+        nvmtl_pm4_buf_desc                  buf;
+        nvmtl_gfx11_tex2d_linear_desc       tex;
+        nvmtl_gfx11_tex2d_array_linear_desc tex_array;
+        nvmtl_gfx11_uav_tex_desc            uav;
+        nvmtl_gfx11_sampler_desc            samp;
     } u;
 } nvmtl_pm4_set0_mixed_entry;
 

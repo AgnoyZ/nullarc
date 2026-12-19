@@ -873,6 +873,75 @@ static void async_slot_release_bindings(nvmtl_native_async *rt, async_slot *s)
     s->n_staged_out = 0;
 }
 
+static void async_fill_uav_desc(const nvmtl_native_async_set0_entry *src,
+                                uint64_t gpu_va, uint64_t size_bytes,
+                                nvmtl_gfx11_uav_tex_desc *out)
+{
+    memset(out, 0, sizeof *out);
+    out->gpu_va = gpu_va;
+    out->size_bytes = size_bytes;
+    out->tex_type = (src->kind == NVMTL_SET0_DESC_STORAGE_IMAGE_ARRAY)
+        ? NVMTL_GFX11_TEX_TYPE_2D_ARRAY : NVMTL_GFX11_TEX_TYPE_2D;
+    out->format = src->tex_format;
+    out->width = src->tex_width;
+    out->height = src->tex_height;
+    out->array_len = (src->kind == NVMTL_SET0_DESC_STORAGE_IMAGE_ARRAY) ? src->tex_array_len : 0u;
+    out->row_pitch_bytes = src->tex_row_pitch;
+    out->slice_stride_bytes = src->tex_slice_stride;
+    out->sample_count = src->tex_sample_count ? src->tex_sample_count : 1u;
+    out->mip_levels = src->tex_mip_levels ? src->tex_mip_levels : 1u;
+    out->writable = src->uav_writable ? 1 : 0;
+}
+
+static int async_dispatch_has_p3_uav(const nvmtl_native_async_dispatch *ad)
+{
+    if (!ad) return 0;
+    if (ad->p3_uav_store) return 1;
+    if (ad->air && ad->air_layout.has_textures) {
+        for (uint32_t k = 0; k < ad->air_layout.n_tex_slots && k < NVMTL_NATIVE_ASYNC_AIR_MAX_TEX_SLOTS; k++) {
+            const nvmtl_native_async_air_tex_slot *ts = &ad->air_layout.tex_slots[k];
+            if ((ts->kind == NVMTL_NATIVE_ASYNC_AIR_TEX_KIND_TEXTURE_2D ||
+                 ts->kind == NVMTL_NATIVE_ASYNC_AIR_TEX_KIND_TEXTURE_2D_ARRAY) &&
+                ts->access_write != 0u)
+                return 1;
+        }
+    }
+    if (ad->set0_mixed) {
+        for (uint32_t k = 0; k < ad->n_set0_entries && k < NVMTL_SET0_MIXED_MAX_ENTRIES; k++) {
+            const nvmtl_native_async_set0_entry *e = &ad->set0_entries[k];
+            if (e->kind == NVMTL_SET0_DESC_STORAGE_IMAGE_ARRAY ||
+                (e->kind == NVMTL_SET0_DESC_STORAGE_IMAGE && e->p3_uav_strict))
+                return 1;
+        }
+    }
+    return 0;
+}
+
+/* Emit exact 10-dword GFX11 post-UAV-store coherency flush (CS_PARTIAL_FLUSH + ACQUIRE_MEM 0xC381)
+ * directly into an open batch command stream before nvmtl_pm4_batch_end(). */
+static nvmtl_pm4_status async_emit_uav_coherency(nvmtl_pm4_cmd *cmd)
+{
+    if (!cmd || !cmd->buf) return NVMTL_PM4_ERR_ARG;
+    if (cmd->overflow) return NVMTL_PM4_ERR_OVERFLOW;
+    const uint32_t need = NVMTL_EVENT_WRITE_DWORDS + NVMTL_ACQUIRE_MEM_DWORDS;
+    if (cmd->count_dwords > cmd->capacity_dwords ||
+        cmd->capacity_dwords - cmd->count_dwords < need)
+        return NVMTL_PM4_ERR_OVERFLOW;
+    uint32_t *p = cmd->buf + cmd->count_dwords;
+    p[0] = NVMTL_PKT3_EVENT_WRITE_CS_PARTIAL_FLUSH;
+    p[1] = NVMTL_EVENT_WRITE_CS_PARTIAL_FLUSH;
+    p[2] = NVMTL_PKT3_HEADER(NVMTL_PKT3_OP_ACQUIRE_MEM, 7); /* 0xC0065800 */
+    p[3] = 0u;
+    p[4] = 0xFFFFFFFFu;
+    p[5] = 0x00FFFFFFu;
+    p[6] = 0u;
+    p[7] = 0u;
+    p[8] = 0x0000000Au;
+    p[9] = NVMTL_ACQUIRE_GCR_CNTL; /* 0x0000C381: GLI/GLK/GLV/GL1/GL2 inv + GL2 wb */
+    cmd->count_dwords += need;
+    return NVMTL_PM4_OK;
+}
+
 /* Build the nvmtl_pm4_set0_mixed_table for dispatch `i` from the slot's bindings. Returns 0 on a bad entry. */
 static int async_build_set0_mixed_table(const nvmtl_native_async *rt, const async_slot *s,
                                         const nvmtl_native_async_dispatch *ad, uint32_t dispatch_index,
@@ -905,7 +974,7 @@ static int async_build_set0_mixed_table(const nvmtl_native_async *rt, const asyn
             dst->u.buf.gpu_va = b->gpu_va;
             dst->u.buf.size_bytes = (uint64_t)b->host_size;
             dst->u.buf.stride_bytes = src->stride_bytes ? src->stride_bytes : 4u;
-        } else if (src->kind == NVMTL_SET0_DESC_SAMPLED_IMAGE || src->kind == NVMTL_SET0_DESC_STORAGE_IMAGE) {
+        } else if (src->kind == NVMTL_SET0_DESC_SAMPLED_IMAGE) {
             if (src->buffer_index == NVMTL_NATIVE_ASYNC_UNBOUND) {
                 dst->bound = 0;
                 continue;
@@ -919,6 +988,51 @@ static int async_build_set0_mixed_table(const nvmtl_native_async *rt, const asyn
             dst->u.tex.width = src->tex_width;
             dst->u.tex.height = src->tex_height;
             dst->u.tex.row_pitch_bytes = src->tex_row_pitch;
+        } else if (src->kind == NVMTL_SET0_DESC_SAMPLED_IMAGE_ARRAY) {
+            if (src->buffer_index == NVMTL_NATIVE_ASYNC_UNBOUND) {
+                dst->bound = 0;
+                continue;
+            }
+            if (src->buffer_index >= s->n_bindings) return 0;
+            const async_binding *b = &s->bindings[src->buffer_index];
+            dst->bound = 1;
+            dst->u.tex_array.gpu_va = b->gpu_va;
+            dst->u.tex_array.size_bytes = (uint64_t)b->host_size;
+            dst->u.tex_array.format = src->tex_format;
+            dst->u.tex_array.width = src->tex_width;
+            dst->u.tex_array.height = src->tex_height;
+            dst->u.tex_array.array_len = src->tex_array_len;
+            dst->u.tex_array.row_pitch_bytes = src->tex_row_pitch;
+        } else if (src->kind == NVMTL_SET0_DESC_STORAGE_IMAGE) {
+            if (src->buffer_index == NVMTL_NATIVE_ASYNC_UNBOUND) {
+                dst->bound = 0;
+                continue;
+            }
+            if (src->buffer_index >= s->n_bindings) return 0;
+            const async_binding *b = &s->bindings[src->buffer_index];
+            dst->bound = 1;
+            if (src->p3_uav_strict) {
+                /* Strict P3 UAV path: validate writable format/type/alignment/bounds via UAV builder. */
+                nvmtl_gfx11_uav_tex_desc ud;
+                async_fill_uav_desc(src, b->gpu_va, (uint64_t)b->host_size, &ud);
+                uint32_t probe_uav[8];
+                if (nvmtl_pm4_write_gfx11_uav_tex_srd(&ud, probe_uav, NULL) != NVMTL_PM4_OK) return 0;
+            }
+            dst->u.tex.gpu_va = b->gpu_va;
+            dst->u.tex.size_bytes = (uint64_t)b->host_size;
+            dst->u.tex.format = src->tex_format;
+            dst->u.tex.width = src->tex_width;
+            dst->u.tex.height = src->tex_height;
+            dst->u.tex.row_pitch_bytes = src->tex_row_pitch;
+        } else if (src->kind == NVMTL_SET0_DESC_STORAGE_IMAGE_ARRAY) {
+            if (src->buffer_index == NVMTL_NATIVE_ASYNC_UNBOUND) {
+                dst->bound = 0;
+                continue;
+            }
+            if (src->buffer_index >= s->n_bindings) return 0;
+            const async_binding *b = &s->bindings[src->buffer_index];
+            dst->bound = 1;
+            async_fill_uav_desc(src, b->gpu_va, (uint64_t)b->host_size, &dst->u.uav);
         } else if (src->kind == NVMTL_SET0_DESC_SAMPLER) {
             dst->bound = 1;
             dst->u.samp = src->sampler;
@@ -937,6 +1051,7 @@ static int async_dispatch_has_textures(const nvmtl_native_async_dispatch *ad)
     for (uint32_t k = 0; k < ad->n_set0_entries && k < NVMTL_SET0_MIXED_MAX_ENTRIES; k++) {
         const nvmtl_set0_desc_kind kind = ad->set0_entries[k].kind;
         if (kind == NVMTL_SET0_DESC_SAMPLED_IMAGE || kind == NVMTL_SET0_DESC_STORAGE_IMAGE ||
+            kind == NVMTL_SET0_DESC_SAMPLED_IMAGE_ARRAY || kind == NVMTL_SET0_DESC_STORAGE_IMAGE_ARRAY ||
             kind == NVMTL_SET0_DESC_SAMPLER)
             return 1;
     }
@@ -1093,14 +1208,46 @@ static nvmtl_pm4_status async_prevalidate(const nvmtl_native_async_submit_desc *
                         if (e->buffer_index != NVMTL_NATIVE_ASYNC_UNBOUND) {
                             if (e->buffer_index >= desc->n_buffers) return NVMTL_PM4_ERR_STATE;
                             uint32_t probe_t[8];
-                            nvmtl_gfx11_tex2d_linear_desc td;
-                            td.gpu_va = 0x1000ull; /* placeholder 256B-aligned VA for pre-validation */
+                            if (e->kind == NVMTL_SET0_DESC_STORAGE_IMAGE && e->p3_uav_strict) {
+                                nvmtl_gfx11_uav_tex_desc ud;
+                                async_fill_uav_desc(e, 0x1000ull, (uint64_t)desc->buffers[e->buffer_index].size, &ud);
+                                if (nvmtl_pm4_write_gfx11_uav_tex_srd(&ud, probe_t, NULL) != NVMTL_PM4_OK)
+                                    return NVMTL_PM4_ERR_STATE;
+                            } else {
+                                nvmtl_gfx11_tex2d_linear_desc td;
+                                td.gpu_va = 0x1000ull; /* placeholder 256B-aligned VA for pre-validation */
+                                td.size_bytes = (uint64_t)desc->buffers[e->buffer_index].size;
+                                td.format = e->tex_format;
+                                td.width = e->tex_width;
+                                td.height = e->tex_height;
+                                td.row_pitch_bytes = e->tex_row_pitch;
+                                if (nvmtl_pm4_write_gfx11_tex2d_linear(&td, probe_t) != NVMTL_PM4_OK)
+                                    return NVMTL_PM4_ERR_STATE;
+                            }
+                        }
+                    } else if (e->kind == NVMTL_SET0_DESC_SAMPLED_IMAGE_ARRAY) {
+                        if (e->buffer_index != NVMTL_NATIVE_ASYNC_UNBOUND) {
+                            if (e->buffer_index >= desc->n_buffers) return NVMTL_PM4_ERR_STATE;
+                            uint32_t probe_t[8];
+                            nvmtl_gfx11_tex2d_array_linear_desc td;
+                            memset(&td, 0, sizeof td);
+                            td.gpu_va = 0x1000ull;
                             td.size_bytes = (uint64_t)desc->buffers[e->buffer_index].size;
                             td.format = e->tex_format;
                             td.width = e->tex_width;
                             td.height = e->tex_height;
+                            td.array_len = e->tex_array_len;
                             td.row_pitch_bytes = e->tex_row_pitch;
-                            if (nvmtl_pm4_write_gfx11_tex2d_linear(&td, probe_t) != NVMTL_PM4_OK)
+                            if (nvmtl_pm4_write_gfx11_tex2d_array_linear(&td, probe_t) != NVMTL_PM4_OK)
+                                return NVMTL_PM4_ERR_STATE;
+                        }
+                    } else if (e->kind == NVMTL_SET0_DESC_STORAGE_IMAGE_ARRAY) {
+                        if (e->buffer_index != NVMTL_NATIVE_ASYNC_UNBOUND) {
+                            if (e->buffer_index >= desc->n_buffers) return NVMTL_PM4_ERR_STATE;
+                            uint32_t probe_t[8];
+                            nvmtl_gfx11_uav_tex_desc ud;
+                            async_fill_uav_desc(e, 0x1000ull, (uint64_t)desc->buffers[e->buffer_index].size, &ud);
+                            if (nvmtl_pm4_write_gfx11_uav_tex_srd(&ud, probe_t, NULL) != NVMTL_PM4_OK)
                                 return NVMTL_PM4_ERR_STATE;
                         }
                     } else if (e->kind == NVMTL_SET0_DESC_SAMPLER) {
@@ -1765,7 +1912,9 @@ nvmtl_pm4_status nvmtl_native_async_submit(nvmtl_native_async *rt, const nvmtl_n
                         fail_st = NVMTL_PM4_ERR_STATE;
                         goto rollback;
                     }
-                    if ((e->kind == NVMTL_SET0_DESC_SAMPLED_IMAGE || e->kind == NVMTL_SET0_DESC_STORAGE_IMAGE) &&
+                    if ((e->kind == NVMTL_SET0_DESC_SAMPLED_IMAGE || e->kind == NVMTL_SET0_DESC_STORAGE_IMAGE ||
+                         e->kind == NVMTL_SET0_DESC_SAMPLED_IMAGE_ARRAY ||
+                         e->kind == NVMTL_SET0_DESC_STORAGE_IMAGE_ARRAY) &&
                         (sb->gpu_va & (NVMTL_GFX11_TEX_VA_ALIGN - 1u)) != 0u) {
                         fail_st = NVMTL_PM4_ERR_STATE;
                         goto rollback;
@@ -1836,11 +1985,15 @@ nvmtl_pm4_status nvmtl_native_async_submit(nvmtl_native_async *rt, const nvmtl_n
     uint32_t p2_lds_count = 0u;
     uint32_t p2_atomic_count = 0u;
     uint32_t batch_indirect_count = 0u;
+    uint32_t p3_uav_dispatches = 0u;
+    uint32_t p3_uav_flushes = 0u;
     {
         nvmtl_pm4_batch batch;
         nvmtl_pm4_status st = nvmtl_pm4_batch_begin(&batch, s->ib_cpu, s->ib_capacity_dwords);
         if (st != NVMTL_PM4_OK) { fail_st = NVMTL_PM4_ERR_STATE; goto rollback; }
         int prior_atomic_shared = 0;
+        int prior_uav_store = 0;
+        int need_trailing_uav_flush = 0;
         for (uint32_t i = 0; i < desc->n_dispatches; i++) {
             const nvmtl_native_async_dispatch *ad = &desc->dispatches[i];
             /* P1: resolve the indirect args descriptor from the acquired binding. The binding is zero-copy, so
@@ -1858,13 +2011,27 @@ nvmtl_pm4_status nvmtl_native_async_submit(nvmtl_native_async *rt, const nvmtl_n
                 }
                 p2_lds_count++;
             }
+            const int cur_uav_store = async_dispatch_has_p3_uav(ad);
             int eff_barrier = ad->need_barrier;
             if (i > 0u && prior_atomic_shared && ad->p2_atomic_shared) {
                 eff_barrier = 1;
             }
+            if (i > 0u && prior_uav_store) {
+                eff_barrier = 1;
+                p3_uav_flushes++;
+            }
             if (ad->p2_atomic_op != NVMTL_NATIVE_ATOMIC_NONE) {
                 p2_atomic_count++;
                 if (ad->p2_atomic_shared) prior_atomic_shared = 1;
+            }
+            if (cur_uav_store) {
+                p3_uav_dispatches++;
+                prior_uav_store = 1;
+            } else {
+                prior_uav_store = 0;
+            }
+            if (ad->p3_uav_trailing_flush && cur_uav_store && i + 1u == desc->n_dispatches) {
+                need_trailing_uav_flush = 1;
             }
             if (i > 0u && eff_barrier) p2_barriers_inserted++;
             base.indirect = ad->indirect ? 1 : 0;
@@ -2126,6 +2293,15 @@ nvmtl_pm4_status nvmtl_native_async_submit(nvmtl_native_async *rt, const nvmtl_n
                 goto rollback;
             }
         }
+        if (need_trailing_uav_flush) {
+            st = async_emit_uav_coherency(&batch.cmd);
+            if (st != NVMTL_PM4_OK) {
+                nvmtl_pm4_batch_abort(&batch);
+                fail_st = st == NVMTL_PM4_ERR_OVERFLOW ? st : NVMTL_PM4_ERR_STATE;
+                goto rollback;
+            }
+            p3_uav_flushes++;
+        }
         size_t ib_dwords = 0;
         st = nvmtl_pm4_batch_end(&batch, &ib_dwords);
         if (st != NVMTL_PM4_OK) { fail_st = st; goto rollback; }
@@ -2158,6 +2334,8 @@ nvmtl_pm4_status nvmtl_native_async_submit(nvmtl_native_async *rt, const nvmtl_n
     rt->stats.dispatches_p2_lds += p2_lds_count;
     rt->stats.dispatches_p2_atomics += p2_atomic_count;
     rt->stats.p2_barriers_emitted += p2_barriers_inserted;
+    rt->stats.dispatches_p3_uav += p3_uav_dispatches;
+    rt->stats.p3_uav_coherency_flushes += p3_uav_flushes;
     if (batch_indirect_count >= 2u) {
         rt->stats.dispatches_p2_indirect_batched += batch_indirect_count;
     }

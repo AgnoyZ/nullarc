@@ -422,6 +422,33 @@ $(TEST_BIN_DIR)/test_native_compute_p2: tests/test_native_compute_p2.c \
 	    src/nmplugin/nvmtl_air_nir_loader.c -o $@
 
 .PHONY: test-native-compute-p2 test-metal-native-compute-p2-probe
+# Native Compute P3 offline suite (Item 180 / P6-3): GFX11 2D & 2D-Array writable storage UAV SRDs,
+# fail-closed UAV format/type/alignment/size refusals, post-UAV-store L1/L2 coherency, AIR -> NIR
+# P2/P3 ABI bridge, and llama.cpp / MLX ML operator dispatch patterns. CPU only, ASan + UBSan.
+$(TEST_BIN_DIR)/test_native_compute_p3: tests/test_native_compute_p3.c \
+        src/nmplugin/nvmtl_compute_backend.h src/nmplugin/nvmtl_pm4_compute.h \
+        src/nmplugin/nvmtl_pm4_gfx11_tex.h src/nmplugin/nvmtl_pm4_gfx11_tex.c \
+        src/nmplugin/nvmtl_native_compute.h src/nmplugin/nvmtl_native_compute.c \
+        src/nmplugin/nvmtl_native_compute_p3.h src/nmplugin/nvmtl_native_compute_p3.c \
+        src/nmplugin/nvmtl_native_runtime.h src/nmplugin/nvmtl_native_runtime.c \
+        src/nmplugin/nvmtl_native_async.h src/nmplugin/nvmtl_native_async.c \
+        src/nmplugin/nvmtl_air_nir_loader.h src/nmplugin/nvmtl_air_nir_loader.c \
+        src/nmplugin/nvmtl_pm4_compute.c src/nmplugin/nvmtl_gfx1103_vecadd_set0_u32.h \
+        Makefile | $(TEST_BIN_DIR)
+	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
+	    -fno-sanitize-recover=all -Isrc/nmplugin $< src/nmplugin/nvmtl_pm4_compute.c \
+	    src/nmplugin/nvmtl_pm4_gfx11_tex.c src/nmplugin/nvmtl_native_compute.c \
+	    src/nmplugin/nvmtl_native_runtime.c src/nmplugin/nvmtl_native_async.c \
+	    src/nmplugin/nvmtl_air_nir_loader.c src/nmplugin/nvmtl_native_compute_p3.c -o $@
+
+.PHONY: test-native-compute-p3 test-metal-native-compute-p3-probe
+test-native-compute-p3: $(TEST_BIN_DIR)/test_native_compute_p3
+	$(TEST_BIN_DIR)/test_native_compute_p3
+
+test-metal-native-compute-p3-probe:
+	python3 -B tests/test_metal_native_compute_p3_probe.py
+	@echo "test-metal-native-compute-p3-probe: OK (offline Metal API P3 compute probe source/compile/offline tests, 0 GPU submissions)"
+
 test-native-compute-p2: $(TEST_BIN_DIR)/test_native_compute_p2
 	$(TEST_BIN_DIR)/test_native_compute_p2
 
@@ -432,10 +459,12 @@ test-metal-native-compute-p2-probe:
 .PHONY: test-native-compute-backend
 test-native-compute-backend: $(TEST_BIN_DIR)/test_native_compute_backend \
                              $(TEST_BIN_DIR)/test_native_compute_zerocopy \
-                             $(TEST_BIN_DIR)/test_native_compute_p2
+                             $(TEST_BIN_DIR)/test_native_compute_p2 \
+                             $(TEST_BIN_DIR)/test_native_compute_p3
 	$(TEST_BIN_DIR)/test_native_compute_backend
 	$(TEST_BIN_DIR)/test_native_compute_zerocopy
 	$(TEST_BIN_DIR)/test_native_compute_p2
+	$(TEST_BIN_DIR)/test_native_compute_p3
 
 # Compile-only: the real transport adapter must type-check against src/uapi/r3n_user_client.h. It is never run by
 # any test; every test uses the in-memory mock. A UAPI mismatch is a build failure here, not a hardware surprise.
@@ -454,11 +483,12 @@ check-native-compute-compile:
 	$(CC) -std=c11 -Wall -Wextra -Werror -Isrc/nmplugin -fsyntax-only src/nmplugin/nvmtl_pm4_gfx11_tex.c
 	$(CC) -std=c11 -Wall -Wextra -Werror -Isrc/nmplugin -fsyntax-only src/nmplugin/nvmtl_radv_binary.c
 	$(CC) -std=c11 -Wall -Wextra -Werror -Isrc/nmplugin -fsyntax-only src/nmplugin/nvmtl_native_compute.c
+	$(CC) -std=c11 -Wall -Wextra -Werror -Isrc/nmplugin -fsyntax-only src/nmplugin/nvmtl_native_compute_p3.c
 	$(CC) -std=c11 -Wall -Wextra -Werror -Isrc/nmplugin -fsyntax-only src/nmplugin/nvmtl_native_runtime.c
 	$(CC) -std=c11 -Wall -Wextra -Werror -Isrc/nmplugin -fsyntax-only src/nmplugin/nvmtl_native_async.c
 	$(CC) -std=c11 -Wall -Wextra -Werror -Isrc/nmplugin -fsyntax-only src/nmplugin/nvmtl_pm4_phxn_c.c
 	$(CC) -std=c11 -Wall -Wextra -Werror -Isrc/nmplugin -fsyntax-only src/nmplugin/nvmtl_air_nir_loader.c
-	@echo "check-native-compute-compile: OK (8 translation units, no warnings, no link, no install)"
+	@echo "check-native-compute-compile: OK (9 translation units, no warnings, no link, no install)"
 
 # Compile-only: the whole Metal plugin umbrella (NVMTLDevice.m #includes nvmtl_vk.c) with the Vulkan headers the
 # real build uses. -fsyntax-only, so this never writes NVMTLDriver.new and never runs codesign: it proves the Stage 2

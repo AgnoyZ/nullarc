@@ -142,6 +142,10 @@ int nvmtl_vk_native_optin_process(void);
 /* P2 opt-in gate: 1 only when nvmtl_vk_native_optin_process() == 1 and NVMTL_COMPUTE_P2=1. Cached. */
 int nvmtl_vk_native_p2_optin_process(void);
 
+/* P3 opt-in gate (Item 180): 1 only when nvmtl_vk_native_optin_process() == 1 and NVMTL_COMPUTE_P3=1
+ * (and NVMTL_NO_NATIVE_COMPUTE != "1"). Implemented in nvmtl_native_compute_p3.c. Cached. */
+int nvmtl_vk_native_p3_optin_process(void);
+
 /* P2: record setThreadgroupMemoryLength:atIndex: into the command buffer's native record.
  * When P2 is off (default), non-zero length latches NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING.
  * When P2 is on, validates index and length (<= 64 KiB), latching NVMTL_NATIVE_FALLBACK_LDS_LIMIT
