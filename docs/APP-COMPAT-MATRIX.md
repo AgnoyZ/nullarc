@@ -17,6 +17,7 @@ nice -n 15 python3 tools/nullarc_compat_matrix.py --inventory
 
 # 2. Dry-run full matrix (prints exact commands, Wave32 env vars, fault gates & thresholds; 0 GPU submits)
 nice -n 15 python3 tools/nullarc_compat_matrix.py --dry-run --suite all
+nice -n 15 python3 tools/nullarc_compat_matrix.py --dry-run --json --probe-dir build-wave5 > /dev/null
 
 # 3. Export sanitized Markdown + JSON reports
 nice -n 15 python3 tools/nullarc_compat_matrix.py --dry-run --suite compute \
@@ -130,9 +131,9 @@ All compute cases strictly inject `NVMTL_COMPUTE_WAVE_SIZE=32` and `RADV_PERFTES
 | Case ID | Mode | Build / Prereq | Extra Env | Pass Thresholds |
 |---|---|---|---|---|
 | `video_vcn_probe_1080p` | Automated | `tools/vcn/vcn_media_e2e.sh` + `xcrun` | `NVMTL_VCNVT=1 NVMTL_VCN_VT=1` | `exit_code=0`, `vcn_decodes delta >= 1`, `wall <= 60s` |
-| `video_vcn_probe_4k_hevc_main10` | Automated (post-P0) | `tools/vcn/vcn_media_e2e.sh` + `xcrun` | `NVMTL_VCNVT=1 NVMTL_VCN_VT=1` | `exit_code=0`, `vcn_decodes delta >= 1`, `vcn_resets delta == 0`, `wall <= 90s` |
+| `video_vcn_probe_4k_hevc_main10` | Automated | `tools/vcn/vcn_media_e2e.sh` + `xcrun` (or staged `vcn_media_probe` via `--probe-dir`) | `NVMTL_VCNVT=1 NVMTL_VCN_VT=1` | Self-contained 3840x2160 encode+decode (`--skip-encode --input <clip>` only when `--media-file` is passed); `exit_code=0`, `vcn_decodes delta >= 1`, `vcn_resets delta == 0`, post-settle `vcn_gpuvm_bos delta <= 0`, `wall <= 90s` |
 | `video_ffmpeg_iina_vt_decode` | Automated (optional) | `ffmpeg` + `--media-file <clip>` (plus IINA/QuickTime checklist) | `NVMTL_VCNVT=1 NVMTL_VCN_VT=1` | `exit_code=0`, `vcn_decodes delta >= 1`, `>= 60 fps` |
-| `video_uuremote_vcn_observer` | Observer | `UURemote.app` (`4.49.1`, `strict_sync`) | — | `vcn_decodes + vcn_encodes delta >= 1`, `VRAM delta <= 64 MiB` |
+| `video_uuremote_vcn_observer` | Observer | `UURemote.app` (`4.49.1`, `strict_sync`) | — | `vcn_decodes + vcn_encodes delta >= 1`, `VRAM delta <= 64 MiB`; reports `SKIPPED` (`interactive_stream_required`) when idle with 0 faults unless `--require-interactive` is set (any VCN error/reset/fault still fails immediately) |
 
 ### Suite 3: `browser` — Browser Graphics & Media
 
