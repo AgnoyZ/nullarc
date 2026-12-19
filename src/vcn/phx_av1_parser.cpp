@@ -411,16 +411,22 @@ Av1Parser::Result Av1Parser::parseFrameHeaderPayload(const uint8_t *payload, siz
                                   seq_.additionalFrameIdLengthMinus1 + 3u)
                                : 0u;
     if (seq_.frameIdNumbersPresent) {
+        if (idLen == 0 || idLen > 31u)
+            return out;
         h.currentFrameId = br.bits(idLen);
         const uint32_t diffLen = seq_.deltaFrameIdLengthMinus2 + 2u;
+        if (diffLen == 0 || diffLen >= idLen)
+            return out;
+        const uint32_t diffWindow = 1u << diffLen;
+        const uint32_t idRange = 1u << idLen;
         for (int i = 0; i < 8; i++) {
-            if (h.currentFrameId > (1u << diffLen)) {
+            if (h.currentFrameId > diffWindow) {
                 if (refs[i].frameId > h.currentFrameId ||
-                    refs[i].frameId < h.currentFrameId - (1u << diffLen))
+                    refs[i].frameId < h.currentFrameId - diffWindow)
                     refs[i].valid = false;
             } else {
                 if (refs[i].frameId > h.currentFrameId &&
-                    refs[i].frameId < ((1u << idLen) + h.currentFrameId - (1u << diffLen)))
+                    refs[i].frameId < (idRange + h.currentFrameId - diffWindow))
                     refs[i].valid = false;
             }
         }
@@ -492,6 +498,8 @@ Av1Parser::Result Av1Parser::parseFrameHeaderPayload(const uint8_t *payload, siz
         if (h.useSuperres)
             denom = br.bits(3) + 9u;
         h.superresDenom = static_cast<uint8_t>(denom);
+        if (h.upscaledWidth > seq_.maxFrameWidth || h.frameHeight > seq_.maxFrameHeight)
+            return false;
         h.frameWidth = (h.upscaledWidth * 8u + denom / 2u) / denom;
         return h.frameWidth > 0 && h.frameHeight > 0 && !br.overflowed();
     };
@@ -609,6 +617,8 @@ Av1Parser::Result Av1Parser::parseFrameHeaderPayload(const uint8_t *payload, siz
                 h.refFrameIdx[i] = static_cast<uint8_t>(br.bits(3));
             if (seq_.frameIdNumbersPresent)
                 (void)br.bits(seq_.deltaFrameIdLengthMinus2 + 2u);
+            if (!refs[h.refFrameIdx[i]].valid)
+                return out;
         }
         if (h.frameSizeOverride && !h.errorResilient) {
             bool found = false;
@@ -640,7 +650,11 @@ Av1Parser::Result Av1Parser::parseFrameHeaderPayload(const uint8_t *payload, siz
                 if (h.useSuperres)
                     denom = br.bits(3) + 9u;
                 h.superresDenom = static_cast<uint8_t>(denom);
+                if (h.upscaledWidth > seq_.maxFrameWidth || h.frameHeight > seq_.maxFrameHeight)
+                    return out;
                 h.frameWidth = (h.upscaledWidth * 8u + denom / 2u) / denom;
+                if (h.frameWidth == 0 || h.frameHeight == 0)
+                    return out;
             }
         } else {
             if (!parseFrameSize())
@@ -705,6 +719,8 @@ Av1Parser::Result Av1Parser::parseFrameHeaderPayload(const uint8_t *payload, siz
                 off += tileWidthSb;
             }
             h.tileCols = static_cast<uint8_t>((sbCols + tileWidthSb - 1u) / tileWidthSb);
+            if (h.tileCols == 0 || h.tileCols > kAv1MaxTileCols)
+                return out;
             const uint32_t minLog2TileRows = minLog2Tiles > tileColsLog2 ? minLog2Tiles - tileColsLog2 : 0u;
             tileRowsLog2 = readIncrement(br, minLog2TileRows, maxLog2TileRows);
             const uint32_t tileHeightSb = (sbRows + (1u << tileRowsLog2) - 1u) >> tileRowsLog2;
@@ -715,6 +731,8 @@ Av1Parser::Result Av1Parser::parseFrameHeaderPayload(const uint8_t *payload, siz
                 off += tileHeightSb;
             }
             h.tileRows = static_cast<uint8_t>((sbRows + tileHeightSb - 1u) / tileHeightSb);
+            if (h.tileRows == 0 || h.tileRows > kAv1MaxTileRows)
+                return out;
             h.tileColsLog2 = static_cast<uint8_t>(tileColsLog2);
             h.tileRowsLog2 = static_cast<uint8_t>(tileRowsLog2);
         } else {
@@ -763,6 +781,8 @@ Av1Parser::Result Av1Parser::parseFrameHeaderPayload(const uint8_t *payload, siz
         if (h.tileColsLog2 > 0 || h.tileRowsLog2 > 0) {
             h.contextUpdateTileId = static_cast<uint16_t>(
                 br.bits(static_cast<uint32_t>(h.tileColsLog2) + h.tileRowsLog2));
+            if (h.contextUpdateTileId >= static_cast<uint32_t>(h.tileCols) * h.tileRows)
+                return out;
             h.tileSizeBytes = static_cast<uint8_t>(br.bits(2) + 1u);
         } else {
             h.contextUpdateTileId = 0;
@@ -1097,6 +1117,8 @@ Av1Parser::Result Av1Parser::parseFrameHeaderPayload(const uint8_t *payload, siz
                 for (uint32_t i = 0; i < fg.numYPoints; i++) {
                     fg.scalingPointsY[i][0] = static_cast<uint8_t>(br.bits(8));
                     fg.scalingPointsY[i][1] = static_cast<uint8_t>(br.bits(8));
+                    if (i > 0 && fg.scalingPointsY[i][0] <= fg.scalingPointsY[i - 1][0])
+                        return out;
                 }
                 if (seq_.monoChrome)
                     fg.chromaScalingFromLuma = false;
@@ -1113,6 +1135,8 @@ Av1Parser::Result Av1Parser::parseFrameHeaderPayload(const uint8_t *payload, siz
                     for (uint32_t i = 0; i < fg.numCbPoints; i++) {
                         fg.scalingPointsCb[i][0] = static_cast<uint8_t>(br.bits(8));
                         fg.scalingPointsCb[i][1] = static_cast<uint8_t>(br.bits(8));
+                        if (i > 0 && fg.scalingPointsCb[i][0] <= fg.scalingPointsCb[i - 1][0])
+                            return out;
                     }
                     fg.numCrPoints = static_cast<uint8_t>(br.bits(4));
                     if (fg.numCrPoints > 10)
@@ -1120,6 +1144,8 @@ Av1Parser::Result Av1Parser::parseFrameHeaderPayload(const uint8_t *payload, siz
                     for (uint32_t i = 0; i < fg.numCrPoints; i++) {
                         fg.scalingPointsCr[i][0] = static_cast<uint8_t>(br.bits(8));
                         fg.scalingPointsCr[i][1] = static_cast<uint8_t>(br.bits(8));
+                        if (i > 0 && fg.scalingPointsCr[i][0] <= fg.scalingPointsCr[i - 1][0])
+                            return out;
                     }
                 }
                 fg.grainScalingMinus8 = static_cast<uint8_t>(br.bits(2));
@@ -1172,17 +1198,24 @@ Av1Parser::Result Av1Parser::parseFrameHeaderPayload(const uint8_t *payload, siz
         h.tileDataOffset = payloadAbsOffset + consumed;
         h.tileDataSize = static_cast<uint32_t>(payloadSize - consumed);
         const uint32_t numTiles = static_cast<uint32_t>(h.tileCols) * h.tileRows;
-        if (numTiles == 0)
+        if (numTiles == 0 || numTiles > kAv1MaxTiles || h.tileDataSize == 0)
             return out;
         if (numTiles == 1) {
             h.tileOffsets[0] = h.tileDataOffset;
             h.tileSizes[0] = h.tileDataSize;
         } else {
-            // Single-tile-per-group fallback distribution; multi-tile frame OBU splitting requires
-            // tile size fields, which live at the end of the frame header stream.  Report the full
-            // tile payload for tile 0 and let the caller split using tileInfo offsets if needed.
-            h.tileOffsets[0] = h.tileDataOffset;
-            h.tileSizes[0] = h.tileDataSize;
+            // OBU_FRAME carries tile_group_obu(sz) right after byte_alignment().
+            pending_ = h;
+            pendingValid_ = true;
+            pendingTemporalId_ = temporalId;
+            pendingSpatialId_ = spatialId;
+            Result tg = parseTileGroupPayload(payload + consumed, payloadSize - consumed,
+                                              payloadAbsOffset + consumed);
+            if (!tg.ok || !tg.hasFrame) {
+                pendingValid_ = false;
+                return out;
+            }
+            return tg;
         }
         updateRefsAndCommit(h);
         out.ok = true;
@@ -1222,11 +1255,15 @@ Av1Parser::Result Av1Parser::parseTileGroupPayload(const uint8_t *payload, size_
         if (tgStart > tgEnd || tgEnd >= numTiles)
             return out;
     }
+    if (tgStart != h.nextTileIdx)
+        return out;
     byteAlign(br);
     const uint32_t headerBytes = static_cast<uint32_t>((br.bitOffset() + 7u) / 8u);
     if (headerBytes > payloadSize || br.overflowed())
         return out;
     const uint32_t tileBytes = static_cast<uint32_t>(payloadSize - headerBytes);
+    if (tileBytes == 0)
+        return out;
     const uint32_t tileAbs = absOffset + headerBytes;
     h.tileDataOffset = tileAbs;
     h.tileDataSize = tileBytes;
@@ -1234,45 +1271,43 @@ Av1Parser::Result Av1Parser::parseTileGroupPayload(const uint8_t *payload, size_
     if (numTiles == 1) {
         h.tileOffsets[0] = tileAbs;
         h.tileSizes[0] = tileBytes;
-    } else if (tgStart == 0 && tgEnd == numTiles - 1) {
-        // Parse tile sizes between tiles if the tile-size field width is usable.
-        uint32_t tsb = h.tileSizeBytes >= 1 && h.tileSizeBytes <= 4 ? h.tileSizeBytes : 4u;
+    } else if (tgStart == tgEnd) {
+        h.tileOffsets[tgStart] = tileAbs;
+        h.tileSizes[tgStart] = tileBytes;
+    } else {
+        // Parse tile_size_minus_1 for every tile in [tgStart, tgEnd); the final tile in the group
+        // consumes the remaining bytes. Fail closed on truncated or zero-sized tile payloads.
+        if (h.tileSizeBytes < 1 || h.tileSizeBytes > 4)
+            return out;
+        const uint32_t tsb = h.tileSizeBytes;
         uint32_t pos = 0;
-        bool ok = true;
-        for (uint32_t t = 0; t < numTiles; t++) {
-            uint32_t size = 0;
-            if (t + 1 < numTiles) {
-                if (pos + tsb > tileBytes) {
-                    ok = false;
-                    break;
-                }
+        for (uint32_t t = tgStart; t <= tgEnd; t++) {
+            uint32_t tileSz = 0;
+            if (t < tgEnd) {
+                if (pos > tileBytes || tsb > tileBytes - pos)
+                    return out;
                 uint32_t v = 0;
                 for (uint32_t b = 0; b < tsb; b++)
                     v |= static_cast<uint32_t>(payload[headerBytes + pos + b]) << (8u * b);
                 pos += tsb;
-                size = v + 1u;
-                if (size > tileBytes - pos) {
-                    ok = false;
-                    break;
-                }
+                if (v == 0xffffffffu)
+                    return out;
+                tileSz = v + 1u;
+                if (tileSz > tileBytes - pos)
+                    return out;
             } else {
-                size = tileBytes - pos;
+                tileSz = tileBytes - pos;
+                if (tileSz == 0)
+                    return out;
             }
             h.tileOffsets[t] = tileAbs + pos;
-            h.tileSizes[t] = size;
-            pos += size;
+            h.tileSizes[t] = tileSz;
+            pos += tileSz;
         }
-        if (!ok) {
-            // Fall back to one visible tile region rather than producing bogus offsets.
-            h.tileOffsets[0] = tileAbs;
-            h.tileSizes[0] = tileBytes;
-        }
-    } else {
-        h.tileOffsets[tgStart] = tileAbs;
-        h.tileSizes[tgStart] = tileBytes;
     }
 
     const bool complete = tgEnd == numTiles - 1u;
+    h.nextTileIdx = tgEnd + 1u;
     if (complete) {
         updateRefsAndCommit(h);
         pendingValid_ = false;

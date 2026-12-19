@@ -102,6 +102,18 @@ struct FormatDescription {
     bool valid() const;
 };
 
+// Parses a VP9 'vpcC' v1 FullBox configuration atom into a FormatDescription.
+// Accepts Profile 0 (8-bit 4:2:0) and Profile 2 (10-bit 4:2:0); fails closed on Profile 1/3,
+// 12-bit, non-4:2:0 chroma subsampling, unsupported version, or truncated/out-of-bounds init data.
+bool parseVpccConfig(const uint8_t *data, size_t size, uint32_t width, uint32_t height,
+                     FormatDescription &out);
+
+// Parses an AV1 'av1C' configuration record into a FormatDescription.
+// Accepts Main Profile (0), 8-bit or 10-bit 4:2:0; fails closed on Profile 1/2, monochrome,
+// 12-bit, non-4:2:0 chroma subsampling, bad marker/version, or reserved chroma_sample_position.
+bool parseAv1cConfig(const uint8_t *data, size_t size, uint32_t width, uint32_t height,
+                     bool fullRange, FormatDescription &out);
+
 // One registered decoder: the VTRating-like fields plus the factory the session calls.
 struct DecoderRegistration {
     std::string implementationId;

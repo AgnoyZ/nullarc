@@ -79,7 +79,7 @@ int Av1Decoder::ensureSession(uint32_t width, uint32_t height, uint8_t bitDepth)
 }
 
 int Av1Decoder::acquireTargetBuffer(uint8_t slot, uint32_t width, uint32_t height) {
-    if (slot >= kNumSlots)
+    if (slot >= kNumDpbSlots)
         return -EINVAL;
     SlotState &st = slots_[slot];
     if (st.buffer.handle != 0)
@@ -115,7 +115,7 @@ int Av1Decoder::acquireTargetBuffer(uint8_t slot, uint32_t width, uint32_t heigh
 }
 
 void Av1Decoder::recycleTargetBuffer(uint8_t slot) {
-    if (slot >= kNumSlots)
+    if (slot >= kNumDpbSlots)
         return;
     SlotState &st = slots_[slot];
     if (st.buffer.handle != 0) {
@@ -126,7 +126,7 @@ void Av1Decoder::recycleTargetBuffer(uint8_t slot) {
 }
 
 int Av1Decoder::ensureDpbBuffer(uint8_t slot, uint32_t width, uint32_t height) {
-    if (slot >= kNumSlots)
+    if (slot >= kNumDpbSlots)
         return -EINVAL;
     SlotState &st = slots_[slot];
     if (st.dpbBuffer.handle != 0)
@@ -162,7 +162,7 @@ int Av1Decoder::ensureDpbBuffer(uint8_t slot, uint32_t width, uint32_t height) {
 }
 
 void Av1Decoder::recycleDpbBuffer(uint8_t slot) {
-    if (slot >= kNumSlots)
+    if (slot >= kNumDpbSlots)
         return;
     SlotState &st = slots_[slot];
     if (st.dpbBuffer.handle != 0) {
@@ -173,7 +173,7 @@ void Av1Decoder::recycleDpbBuffer(uint8_t slot) {
 }
 
 bool Av1Decoder::slotIsMapped(uint8_t slot) const {
-    for (uint32_t i = 0; i < kNumSlots; i++) {
+    for (uint32_t i = 0; i < kNumRefSlots; i++) {
         if (refMap_[i] != 0x7fu && refMap_[i] == slot)
             return true;
     }
@@ -181,7 +181,7 @@ bool Av1Decoder::slotIsMapped(uint8_t slot) const {
 }
 
 void Av1Decoder::reclaimSlot(uint8_t slot) {
-    if (slot >= kNumSlots)
+    if (slot >= kNumDpbSlots)
         return;
     SlotState &st = slots_[slot];
     if (st.readyCount != 0 || st.heldCount != 0 || slotIsMapped(slot))
@@ -191,7 +191,7 @@ void Av1Decoder::reclaimSlot(uint8_t slot) {
 }
 
 void Av1Decoder::reclaimUnusedSlots() {
-    for (uint8_t s = 0; s < kNumSlots; s++)
+    for (uint8_t s = 0; s < kNumDpbSlots; s++)
         reclaimSlot(s);
 }
 
@@ -217,11 +217,11 @@ int Av1Decoder::ensureBitstreamBuffer(size_t requiredBytes) {
 
 int Av1Decoder::chooseSlot(const uint8_t oldMap[8], uint8_t &slotOut) const {
     uint16_t used = 0;
-    for (uint32_t i = 0; i < kNumSlots; i++) {
-        if (oldMap[i] != 0x7fu && oldMap[i] < kNumSlots)
+    for (uint32_t i = 0; i < kNumRefSlots; i++) {
+        if (oldMap[i] != 0x7fu && oldMap[i] < kNumDpbSlots)
             used |= static_cast<uint16_t>(1u << oldMap[i]);
     }
-    for (uint8_t s = 0; s < kNumSlots; s++) {
+    for (uint8_t s = 0; s < kNumDpbSlots; s++) {
         if (used & (1u << s))
             continue;
         const SlotState &st = slots_[s];
@@ -241,15 +241,15 @@ void Av1Decoder::emitFrame(const DecodedFrame &frame) {
         return;
     }
     readyFrames_.push_back(frame);
-    if (frame.slotIndex < kNumSlots)
+    if (frame.slotIndex < kNumDpbSlots)
         slots_[frame.slotIndex].readyCount++;
 }
 
 int Av1Decoder::outputExisting(const Av1FrameHeader &hdr, int64_t pts) {
-    if (hdr.frameToShowMapIdx >= 8u)
+    if (hdr.frameToShowMapIdx >= kNumRefSlots)
         return -EINVAL;
     const uint8_t dpbSlot = refMap_[hdr.frameToShowMapIdx];
-    if (dpbSlot >= kNumSlots)
+    if (dpbSlot >= kNumDpbSlots)
         return -EINVAL;
     SlotState &st = slots_[dpbSlot];
     if (st.buffer.handle == 0 || st.surface.lumaVa == 0)
@@ -287,11 +287,13 @@ int Av1Decoder::decodeFrame(const Av1SequenceHeader &seq, const Av1FrameHeader &
         return outputExisting(hdr, pts);
     if (hdr.upscaledWidth == 0 || hdr.frameHeight == 0)
         return -EINVAL;
-    int rc = ensureSession(hdr.upscaledWidth, hdr.frameHeight, seq.bitDepth);
+    const uint32_t sessW = seq.maxFrameWidth >= hdr.upscaledWidth ? seq.maxFrameWidth : hdr.upscaledWidth;
+    const uint32_t sessH = seq.maxFrameHeight >= hdr.frameHeight ? seq.maxFrameHeight : hdr.frameHeight;
+    int rc = ensureSession(sessW, sessH, seq.bitDepth);
     if (rc != 0)
         return rc;
 
-    uint8_t oldMap[8];
+    uint8_t oldMap[kNumRefSlots];
     memcpy(oldMap, refMap_, sizeof(oldMap));
     uint8_t targetSlot = 0;
     rc = chooseSlot(oldMap, targetSlot);
@@ -306,11 +308,11 @@ int Av1Decoder::decodeFrame(const Av1SequenceHeader &seq, const Av1FrameHeader &
         return rc;
     }
 
-    Surface refSurfaces[kNumSlots + 1];
-    uint32_t refIds[kNumSlots + 1];
+    Surface refSurfaces[kNumDpbSlots];
+    uint32_t refIds[kNumDpbSlots];
     uint32_t numRefs = 0;
     auto addRef = [&](uint8_t dpbSlot) -> bool {
-        if (dpbSlot >= kNumSlots)
+        if (dpbSlot >= kNumDpbSlots)
             return true;
         for (uint32_t i = 0; i < numRefs; i++)
             if (refIds[i] == dpbSlot)
@@ -324,13 +326,13 @@ int Av1Decoder::decodeFrame(const Av1SequenceHeader &seq, const Av1FrameHeader &
     };
     for (uint32_t i = 0; i < 7; i++) {
         const uint8_t slot = hdr.refFrameIdx[i];
-        if (slot < 8) {
+        if (slot < kNumRefSlots) {
             const uint8_t dpb = oldMap[slot];
             if (dpb != 0x7fu && !addRef(dpb))
                 return -EINVAL;
         }
     }
-    for (uint32_t i = 0; i < kNumSlots; i++) {
+    for (uint32_t i = 0; i < kNumRefSlots; i++) {
         if (oldMap[i] != 0x7fu && !addRef(oldMap[i]))
             return -EINVAL;
     }
@@ -360,7 +362,7 @@ int Av1Decoder::decodeFrame(const Av1SequenceHeader &seq, const Av1FrameHeader &
     vcnPic.numRefs = numRefs;
     vcnPic.av1 = &av1Msg;
     vcnPic.av1SegmentFg = &segFg;
-    vcnPic.dpbArraySize = kNumSlots;
+    vcnPic.dpbArraySize = kNumRefSlots;
     vcnPic.lowLatency = cfg_.lowLatency ? 1u : 0u;
 
     rc = session_.decode(vcnPic);
@@ -371,7 +373,7 @@ int Av1Decoder::decodeFrame(const Av1SequenceHeader &seq, const Av1FrameHeader &
     }
     picturesDecoded_++;
 
-    for (uint32_t i = 0; i < kNumSlots; i++) {
+    for (uint32_t i = 0; i < kNumRefSlots; i++) {
         if (hdr.refreshFrameFlags & (1u << i))
             refMap_[i] = targetSlot;
     }
@@ -427,9 +429,12 @@ int Av1Decoder::feedFrame(const uint8_t *data, size_t size) {
     if (!res.hasFrame)
         return 0;   // sequence-only or pending frame header sample
     const Av1SequenceHeader seq = parser_.sequenceHeader();
-    const int64_t pts = pendingPts_.empty() ? kNoPts : pendingPts_.front();
-    if (!pendingPts_.empty())
+    const bool producesOutput = res.header.showExisting || res.header.showFrame;
+    int64_t pts = kNoPts;
+    if (producesOutput && !pendingPts_.empty()) {
+        pts = pendingPts_.front();
         pendingPts_.pop_front();
+    }
     sampleCounter_++;
     return decodeFrame(seq, res.header, data, size, pts);
 }
@@ -448,7 +453,7 @@ bool Av1Decoder::popFrame(DecodedFrame &out) {
         return false;
     out = readyFrames_.front();
     readyFrames_.pop_front();
-    if (out.slotIndex < kNumSlots) {
+    if (out.slotIndex < kNumDpbSlots) {
         SlotState &st = slots_[out.slotIndex];
         if (st.readyCount > 0)
             st.readyCount--;
@@ -458,7 +463,7 @@ bool Av1Decoder::popFrame(DecodedFrame &out) {
 }
 
 bool Av1Decoder::releaseFrame(uint8_t slotIndex) {
-    if (slotIndex >= kNumSlots)
+    if (slotIndex >= kNumDpbSlots)
         return false;
     SlotState &st = slots_[slotIndex];
     if (st.heldCount == 0)
@@ -473,7 +478,7 @@ void Av1Decoder::releaseOwnedBuffers() {
         transport_.release(bitstreamBuf_);
         bitstreamBuf_ = Transport::Buffer{};
     }
-    for (uint32_t i = 0; i < kNumSlots; i++) {
+    for (uint32_t i = 0; i < kNumDpbSlots; i++) {
         if (slots_[i].buffer.handle != 0)
             transport_.release(slots_[i].buffer);
         if (slots_[i].dpbBuffer.handle != 0)

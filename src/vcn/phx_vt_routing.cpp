@@ -196,6 +196,101 @@ bool FormatDescription::valid() const {
     return false;
 }
 
+bool parseVpccConfig(const uint8_t *data, size_t size, uint32_t width, uint32_t height,
+                     FormatDescription &out) {
+    out = FormatDescription{};
+    if (!data || size < 12u || width == 0 || height == 0)
+        return false;
+    // ISO/IEC 14496-15 VPCodecConfigurationBox ('vpcC') version 1 FullBox:
+    //   [0] version (=1), [1..3] flags (=0), [4] profile, [5] level,
+    //   [6] bitDepth(4) | chromaSubsampling(3) | videoFullRangeFlag(1),
+    //   [7] colourPrimaries, [8] transferCharacteristics, [9] matrixCoefficients,
+    //   [10..11] codecInitializationDataSize (big-endian; must fit within the box).
+    const uint8_t version = data[0];
+    if (version != 1u || data[1] != 0u || data[2] != 0u || data[3] != 0u)
+        return false;
+    const uint8_t profile = data[4];
+    const uint8_t bitDepth = static_cast<uint8_t>((data[6] >> 4) & 0x0fu);
+    const uint8_t chroma = static_cast<uint8_t>((data[6] >> 1) & 0x07u);
+    const bool fullRange = (data[6] & 0x01u) != 0u;
+    const uint16_t initSize =
+        static_cast<uint16_t>((static_cast<uint16_t>(data[10]) << 8) | data[11]);
+    if (12u + static_cast<size_t>(initSize) > size)
+        return false;
+    // VP9 chromaSubsampling in vpcC: 0 = 4:2:0 vertical, 1 = 4:2:0 colocated with luma.
+    // 2 = 4:2:2, 3 = 4:4:4 (unsupported on VCN 4.0.2).
+    if (chroma != 0u && chroma != 1u)
+        return false;
+
+    Profile vtProfile = Profile::Unsupported;
+    if (profile == 0u && bitDepth == 8u) {
+        vtProfile = Profile::Vp9Profile0;
+    } else if (profile == 2u && bitDepth == 10u) {
+        vtProfile = Profile::Vp9Profile2;
+    } else {
+        return false;
+    }
+
+    FormatDescription desc{};
+    desc.codec = Codec::Vp9;
+    desc.profile = vtProfile;
+    desc.codedWidth = width;
+    desc.codedHeight = height;
+    desc.displayWidth = width;
+    desc.displayHeight = height;
+    desc.bitDepth = bitDepth;
+    desc.chromaFormat = 1u;
+    desc.maxRefFrames = 8u;
+    desc.fullRange = fullRange;
+    if (!desc.valid())
+        return false;
+    out = desc;
+    return true;
+}
+
+bool parseAv1cConfig(const uint8_t *data, size_t size, uint32_t width, uint32_t height,
+                     bool fullRange, FormatDescription &out) {
+    out = FormatDescription{};
+    if (!data || size < 4u || width == 0 || height == 0)
+        return false;
+    // AV1 Codec Configuration Record ('av1C'):
+    //   [0] marker(1)=1 | version(7)=1  -> 0x81
+    //   [1] seq_profile(3) | seq_level_idx_0(5)
+    //   [2] seq_tier_0(1) | high_bitdepth(1) | twelve_bit(1) | monochrome(1)
+    //       | chroma_subsampling_x(1) | chroma_subsampling_y(1) | chroma_sample_position(2)
+    if (data[0] != 0x81u)
+        return false;
+    const uint8_t seqProfile = static_cast<uint8_t>((data[1] >> 5) & 0x07u);
+    const bool highBitdepth = (data[2] & 0x40u) != 0u;
+    const bool twelveBit = (data[2] & 0x20u) != 0u;
+    const bool monochrome = (data[2] & 0x10u) != 0u;
+    const bool subsamplingX = (data[2] & 0x08u) != 0u;
+    const bool subsamplingY = (data[2] & 0x04u) != 0u;
+    const uint8_t chromaSamplePos = static_cast<uint8_t>(data[2] & 0x03u);
+
+    // VCN 4.0.2 accepts AV1 Main Profile (0), 8-bit or 10-bit 4:2:0 only.
+    if (seqProfile != 0u || twelveBit || monochrome || !subsamplingX || !subsamplingY ||
+        chromaSamplePos == 3u)
+        return false;
+
+    const uint8_t bitDepth = highBitdepth ? 10u : 8u;
+    FormatDescription desc{};
+    desc.codec = Codec::Av1;
+    desc.profile = Profile::Av1Main;
+    desc.codedWidth = width;
+    desc.codedHeight = height;
+    desc.displayWidth = width;
+    desc.displayHeight = height;
+    desc.bitDepth = bitDepth;
+    desc.chromaFormat = 1u;
+    desc.maxRefFrames = 8u;
+    desc.fullRange = fullRange;
+    if (!desc.valid())
+        return false;
+    out = desc;
+    return true;
+}
+
 int Registry::add(const DecoderRegistration &registration) {
     if (registration.implementationId.empty() || registration.profileMask == 0 ||
         registration.maxBitDepth == 0 || registration.maxWidth == 0 || registration.maxHeight == 0 ||

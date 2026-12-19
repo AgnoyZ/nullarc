@@ -1039,8 +1039,6 @@ int PhxBringupVcnTransport::arenaBulk(LiveBuffer &b, uint64_t off, uint64_t len,
 bool PhxBringupVcnTransport::ensureStaging(uint64_t needBytes) {
     if (!ops_ || needBytes == 0)
         return false;
-    if (staging_.handle != 0 && staging_.size >= needBytes)
-        return true;
     uint64_t target = needBytes;
     if (target < kStagingBoInitialBytes)
         target = kStagingBoInitialBytes;
@@ -1049,6 +1047,11 @@ bool PhxBringupVcnTransport::ensureStaging(uint64_t needBytes) {
     target = alignUp(target, kVmPageSize);
     if (target > PHXN_VCN_BULK_IO_MAX)
         target = PHXN_VCN_BULK_IO_MAX;
+    // Transfers larger than PHXN_VCN_BULK_IO_MAX (e.g. AV1's 34.83 MiB session+hw_ctx buffer)
+    // are split into staging_.size chunks by gpuVmIo()/arenaBulk(), so a staging BO >= target
+    // already satisfies the request without thrashing or rejecting the transfer.
+    if (staging_.handle != 0 && staging_.size >= target && (staging_.size & 3ull) == 0)
+        return true;
     freeStaging();
 
     phxn_gem_create_in create{};
@@ -1073,7 +1076,7 @@ bool PhxBringupVcnTransport::ensureStaging(uint64_t needBytes) {
         return false;
     const uint32_t handle = static_cast<uint32_t>(scalarOut[0]);
     const uint64_t actual = scalarOut[1] != 0 ? scalarOut[1] : target;
-    if (actual < needBytes || actual > PHXN_VCN_BULK_IO_MAX) {
+    if (actual < target || actual > PHXN_VCN_BULK_IO_MAX || (actual & 3ull) != 0) {
         uint64_t in = handle;
         (void)ops_->callScalar(PHXN_SEL_BOFREE, &in, 1, nullptr, nullptr);
         return false;

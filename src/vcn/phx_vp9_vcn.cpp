@@ -36,7 +36,11 @@ bool buildVp9Message(const Vp9FrameHeader &h, uint8_t currPicIdx,
         return false;
     if (h.profile == 2 && h.bitDepth != 10)
         return false;
-    if (h.width == 0 || h.height == 0)
+    if (h.width == 0 || h.height == 0 || h.width > 8192u || h.height > 8192u)
+        return false;
+    if (h.log2TileCols > 6u || h.log2TileRows > 2u)
+        return false;
+    if (currPicIdx >= 16u)
         return false;
 
     uint32_t flags = 0;
@@ -126,7 +130,7 @@ bool buildVp9Message(const Vp9FrameHeader &h, uint8_t currPicIdx,
 
     if (h.segmentationEnabled) {
         for (uint32_t i = 0; i < kVp9MaxSegments; i++) {
-            const uint32_t d0 = static_cast<uint8_t>(h.featureData[i][0]) & 0xFFFFu;
+            const uint32_t d0 = static_cast<uint16_t>(h.featureData[i][0]) & 0xFFFFu;
             const uint32_t d1 = static_cast<uint8_t>(h.featureData[i][1]) & 0xFFu;
             const uint32_t d2 = static_cast<uint8_t>(h.featureData[i][2]) & 0xFu;
             const uint32_t d3 = static_cast<uint8_t>(h.featureData[i][3]) & 0xFu;

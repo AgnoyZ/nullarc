@@ -8,6 +8,7 @@ namespace phx_vcn {
 namespace {
 
 constexpr uint32_t kVp9SyncCode = 0x498342u;
+constexpr uint32_t kVp9MaxDim = 8192u;
 
 int32_t readSignedInv(BitReader &br, uint32_t bits) {
     const uint32_t mag = br.bits(bits);
@@ -71,6 +72,42 @@ bool isVp9SyncCode(uint32_t value) {
     return value == kVp9SyncCode;
 }
 
+bool parseVp9SuperframeIndex(const uint8_t *data, size_t size, Vp9SuperframeSlice slicesOut[8],
+                             uint32_t &sliceCountOut) {
+    sliceCountOut = 0;
+    if (!data || size == 0 || !slicesOut)
+        return false;
+    const uint8_t marker = data[size - 1];
+    if ((marker & 0xe0u) != 0xc0u) {
+        slicesOut[0] = Vp9SuperframeSlice{0, size};
+        sliceCountOut = 1;
+        return true;
+    }
+    const uint32_t bytesPerFrameSize = ((marker >> 3) & 0x3u) + 1u;
+    const uint32_t framesInSuperframe = (marker & 0x7u) + 1u;
+    const size_t indexSize = 2u + static_cast<size_t>(bytesPerFrameSize) * framesInSuperframe;
+    if (indexSize > size)
+        return false;
+    const size_t indexStart = size - indexSize;
+    if (data[indexStart] != marker)
+        return false;
+    size_t pos = 0;
+    for (uint32_t i = 0; i < framesInSuperframe; i++) {
+        uint64_t frameSize = 0;
+        const size_t szOff = indexStart + 1u + static_cast<size_t>(i) * bytesPerFrameSize;
+        for (uint32_t b = 0; b < bytesPerFrameSize; b++)
+            frameSize |= static_cast<uint64_t>(data[szOff + b]) << (8u * b);
+        if (frameSize == 0 || frameSize > indexStart - pos)
+            return false;
+        slicesOut[i] = Vp9SuperframeSlice{pos, static_cast<size_t>(frameSize)};
+        pos += static_cast<size_t>(frameSize);
+    }
+    if (pos != indexStart)
+        return false;
+    sliceCountOut = framesInSuperframe;
+    return true;
+}
+
 void Vp9Parser::reset() {
     last_ = Vp9FrameHeader{};
     memset(refs_, 0, sizeof(refs_));
@@ -100,6 +137,9 @@ Vp9Parser::Result Vp9Parser::parseFrame(const uint8_t *data, size_t size) {
     if (h.showExisting) {
         h.frameToShow = static_cast<uint8_t>(br.bits(3));
         if (!refs_[h.frameToShow].valid)
+            return out;
+        const uint8_t expectedDepth = (h.profile == 2) ? 10u : 8u;
+        if (refs_[h.frameToShow].bitDepth != expectedDepth)
             return out;
         h.keyFrame = false;
         h.width = refs_[h.frameToShow].width;
@@ -167,6 +207,11 @@ Vp9Parser::Result Vp9Parser::parseFrame(const uint8_t *data, size_t size) {
                 h.displayHeight = h.height;
             }
         } else {
+            // Inter frames inherit bit depth from the profile (Profile 0 -> 8-bit, Profile 2 -> 10-bit)
+            // and require every referenced slot to match.
+            h.bitDepth = (h.profile == 2) ? 10u : 8u;
+            h.subsamplingX = 1;
+            h.subsamplingY = 1;
             h.refreshFrameFlags = static_cast<uint8_t>(br.bits(8));
             for (int i = 0; i < 3; i++) {
                 h.refFrameIdx[i] = static_cast<uint8_t>(br.bits(3));
@@ -174,8 +219,9 @@ Vp9Parser::Result Vp9Parser::parseFrame(const uint8_t *data, size_t size) {
                 h.refFrameSignBias[i] = (sb && !h.errorResilient) ? 1 : 0;
             }
             for (int i = 0; i < 3; i++) {
-                if (!refs_[h.refFrameIdx[i]].valid)
-                    return out;   // missing reference
+                if (!refs_[h.refFrameIdx[i]].valid ||
+                    refs_[h.refFrameIdx[i]].bitDepth != h.bitDepth)
+                    return out;   // missing or mismatched-depth reference
             }
             const bool useRef0 = br.bit() != 0;
             const bool useRef1 = !useRef0 && br.bit() != 0;
@@ -279,19 +325,19 @@ Vp9Parser::Result Vp9Parser::parseFrame(const uint8_t *data, size_t size) {
                 uint8_t mask = 0;
                 if (br.bit()) {
                     mask |= 1u << 0;
-                    h.featureData[i][0] = static_cast<int8_t>(readSignedInv(br, 8));
+                    h.featureData[i][0] = static_cast<int16_t>(readSignedInv(br, 8));
                 } else {
                     h.featureData[i][0] = 0;
                 }
                 if (br.bit()) {
                     mask |= 1u << 1;
-                    h.featureData[i][1] = static_cast<int8_t>(readSignedInv(br, 6));
+                    h.featureData[i][1] = static_cast<int16_t>(readSignedInv(br, 6));
                 } else {
                     h.featureData[i][1] = 0;
                 }
                 if (br.bit()) {
                     mask |= 1u << 2;
-                    h.featureData[i][2] = static_cast<int8_t>(br.bits(2));
+                    h.featureData[i][2] = static_cast<int16_t>(br.bits(2));
                 } else {
                     h.featureData[i][2] = 0;
                 }
@@ -328,9 +374,11 @@ Vp9Parser::Result Vp9Parser::parseFrame(const uint8_t *data, size_t size) {
     h.uncompressedHeaderSize = static_cast<uint32_t>((br.bitOffset() + 7u) / 8u);
     if (br.overflowed())
         return out;
-    if (h.uncompressedHeaderSize + h.compressedHeaderSize > size)
+    if (static_cast<uint64_t>(h.uncompressedHeaderSize) + h.compressedHeaderSize > size)
         return out;
-    if (h.width == 0 || h.height == 0 || h.displayWidth > h.width || h.displayHeight > h.height)
+    if (h.width == 0 || h.height == 0 || h.width > kVp9MaxDim || h.height > kVp9MaxDim ||
+        h.displayWidth == 0 || h.displayHeight == 0 || h.displayWidth > h.width ||
+        h.displayHeight > h.height)
         return out;
 
     // Refresh reference slots on success.
