@@ -78,7 +78,7 @@ All 4 MIT fixtures in `tests/fixtures/stage3_air/` compile identically (exact sa
 | `gfx_vs_quad_pos_uv.ll` | NGG-VS | Sub-rect quad from `vertex_id` + uniform rect → `pos` + `uv` | 148 | 592 | 32 | 108 | 6 | `082C0003/0000000D/003FFFFF/03800001` | `vs_out_cfg=00000000 pos_fmt=00000004 pa_cl_vs_out=00000000 params=1 attr_ring=1` |
 | `gfx_ps_solid_color.ll` | PS | Solid RGBA constant-buffer fill → `mrt0` | 14 | 56 | 16 | 108 | 2 | `002C0001/00000004/007F003F/00020000` | `ps_in_ena=00000002 ps_in_ctrl=00008000 col_fmt=00000004 cb_mask=0000000F interp=0 discard=0` |
 | `gfx_ps_textured_quad.ll` | PS | Interpolated UV + Set-0 2D `sample` + opacity tint → `mrt0` | 67 | 268 | 16 | 108 | 4 | `022CC001/00000009/007F003F/00040000` | `ps_in_ena=00000002 ps_in_ctrl=00008001 col_fmt=00000004 cb_mask=0000000F interp=1 tex=1` |
-| `gfx_ps_rounded_rect_mask.ll` | PS | Analytic SDF rounded-rect clip + `discard` + premul RGBA → `mrt0` | 62 | 248 | 16 | 108 | 2 | `002CC001/00000004/007F003F/00040000` | `ps_in_ena=00000F00 ps_in_ctrl=00008000 col_fmt=00000004 db_ctrl=00000050 discard=1` |
+| `gfx_ps_rounded_rect_mask.ll` | PS | Analytic SDF rounded-rect clip + `discard` + premul RGBA → `mrt0` | 60 | 240 | 16 | 108 | 2 | `002CC001/00000004/007F003F/00040000` | `ps_in_ena=00000F02 ps_in_ctrl=00008000 col_fmt=00000004 db_ctrl=00000050 discard=1` |
 
 Compile latency on Release `build` (`lower+aco`): **0.45 ms – 0.92 ms** per shader (parse: ~37–45 ms uncached text parser).
 
