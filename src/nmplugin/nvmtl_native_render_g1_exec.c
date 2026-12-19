@@ -260,8 +260,8 @@ void nvmtl_g1_exec_init_phase9_rounded_rect_ps(nvmtl_g1_exec_ps_shader *out, uin
     out->rsrc2                 = 0x00000004u;
     out->rsrc3                 = 0x007F003Fu;
     out->rsrc4                 = 0x00040000u;
-    out->spi_ps_input_ena      = 0x00000F00u; /* POS_X/Y/Z/W_FLOAT_ENA (frag_coord) */
-    out->spi_ps_input_addr     = 0x00000F00u;
+    out->spi_ps_input_ena      = 0x00000F02u; /* PERSP_CENTER_ENA | POS_X/Y/Z/W_FLOAT_ENA (GFX11 invariant) */
+    out->spi_ps_input_addr     = 0x00000F02u;
     out->spi_ps_in_control     = 0x00008000u; /* NUM_INTERP=0 | PS_W32_EN=1 */
     out->spi_shader_col_format = NVMTL_V_028714_SPI_SHADER_FP16_ABGR;
     out->cb_shader_mask        = 0x0000000Fu;
@@ -999,13 +999,27 @@ static nvmtl_g1_exec_status g1_validate_vs_meta(const nvmtl_g1_exec_vs_shader *v
     return NVMTL_G1_EXEC_OK;
 }
 
+static int g1_spi_ps_input_valid(uint32_t v)
+{
+    /* GFX11 hardware invariants (radv_compute_spi_ps_input):
+     *  1. At least one of PERSP_x (0..3), LINEAR_x (4..6), or LINE_STIPPLE_TEX_ENA (7).
+     *  2. POS_W_FLOAT_ENA (bit 11) requires at least one PERSP_x bit (0..3). */
+    if ((v & NVMTL_G1_SPI_PS_BARYC_OR_STIPPLE_MASK) == 0u) return 0;
+    if ((v & NVMTL_G1_SPI_PS_POS_W_FLOAT_ENA) != 0u &&
+        (v & NVMTL_G1_SPI_PS_PERSP_ANY_MASK) == 0u)
+        return 0;
+    return 1;
+}
+
 static nvmtl_g1_exec_status g1_validate_ps_meta(const nvmtl_g1_exec_ps_shader *ps)
 {
     if (!ps) return NVMTL_G1_EXEC_ERR_SHADER_META;
     if (ps->wave_size != 32u) return NVMTL_G1_EXEC_ERR_SHADER_META;
     if (!g1_is_valid_va(ps->isa_va, NVMTL_GFX11_ISA_ALIGN)) return NVMTL_G1_EXEC_ERR_SHADER_META;
     if (ps->user_sgpr_count > NVMTL_G1_EXEC_MAX_USER_SGPRS) return NVMTL_G1_EXEC_ERR_SHADER_META;
-    if (ps->spi_ps_input_ena == 0u || ps->spi_ps_input_addr == 0u) return NVMTL_G1_EXEC_ERR_SHADER_META;
+    if (!g1_spi_ps_input_valid(ps->spi_ps_input_ena) ||
+        !g1_spi_ps_input_valid(ps->spi_ps_input_addr))
+        return NVMTL_G1_EXEC_ERR_SHADER_META;
     if ((ps->spi_ps_in_control & NVMTL_S_0286D8_PS_W32_EN(1u)) == 0u) return NVMTL_G1_EXEC_ERR_SHADER_META;
     if ((ps->spi_shader_col_format & 0xFu) == 0u) return NVMTL_G1_EXEC_ERR_SHADER_META;
     if ((ps->cb_shader_mask & 0xFu) == 0u) return NVMTL_G1_EXEC_ERR_SHADER_META;
@@ -1852,6 +1866,16 @@ nvmtl_g1_exec_status nvmtl_g1_exec_validate_ib(const uint32_t *ib,
                     if ((v & NVMTL_S_028B54_GS_W32_EN(1u)) == 0u)
                         return g1_fail_val(info, (uint32_t)pos, "VGT_SHADER_STAGES_EN missing GS_W32_EN (Wave32 interlock)");
                     info->saw_vs_wave32 = 1;
+                } else if (r == NVMTL_R_0286CC_SPI_PS_INPUT_ENA) {
+                    if (!g1_spi_ps_input_valid(v))
+                        return g1_fail_val(info, (uint32_t)pos,
+                                           "SPI_PS_INPUT_ENA violates GFX11 invariant (requires PERSP_x/LINEAR_x/STIPPLE; POS_W requires PERSP_x)");
+                    info->last_ps_input_ena = v;
+                } else if (r == NVMTL_R_0286D0_SPI_PS_INPUT_ADDR) {
+                    if (!g1_spi_ps_input_valid(v))
+                        return g1_fail_val(info, (uint32_t)pos,
+                                           "SPI_PS_INPUT_ADDR violates GFX11 invariant (requires PERSP_x/LINEAR_x/STIPPLE; POS_W requires PERSP_x)");
+                    info->last_ps_input_addr = v;
                 } else if (r == NVMTL_R_0286D8_SPI_PS_IN_CONTROL) {
                     if ((v & NVMTL_S_0286D8_PS_W32_EN(1u)) == 0u)
                         return g1_fail_val(info, (uint32_t)pos, "SPI_PS_IN_CONTROL missing PS_W32_EN (Wave32 interlock)");

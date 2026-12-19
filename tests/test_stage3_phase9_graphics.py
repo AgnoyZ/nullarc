@@ -350,7 +350,7 @@ class MesaGraphicsIntegrationTests(unittest.TestCase):
                                               "cb_mask=0000000F", "baryc=00020000", "interp=0", "discard=0", "tex=0")),
             ("gfx_ps_textured_quad.ll", True, ("ps_in_ena=00000002", "ps_in_ctrl=00008001", "col_fmt=00000004",
                                                "cb_mask=0000000F", "baryc=00020000", "interp=1", "discard=0", "tex=1")),
-            ("gfx_ps_rounded_rect_mask.ll", False, ("ps_in_ena=00000F00", "ps_in_ctrl=00008000", "col_fmt=00000004",
+            ("gfx_ps_rounded_rect_mask.ll", False, ("ps_in_ena=00000F02", "ps_in_addr=00000F02", "ps_in_ctrl=00008000", "col_fmt=00000004",
                                                     "cb_mask=0000000F", "baryc=00000000", "db_ctrl=00000050",
                                                     "discard=1", "tex=0")),
         ]
@@ -370,6 +370,14 @@ class MesaGraphicsIntegrationTests(unittest.TestCase):
                 self.assertIn("wave_size=32", asm, fixture)
                 for needle in expected:
                     self.assertIn(needle, asm, fixture + ": " + asm)
+                # GFX11 SPI_PS_INPUT_ENA/ADDR hardware invariant across every PS fixture.
+                for reg in ("ps_in_ena", "ps_in_addr"):
+                    m_reg = re.search(rf"{reg}=([0-9A-Fa-f]{{8}})", asm)
+                    self.assertIsNotNone(m_reg, f"{fixture}: missing {reg}")
+                    val = int(m_reg.group(1), 16)
+                    self.assertNotEqual(val & 0x00FF, 0, f"{fixture}: {reg}=0x{val:08X} missing PERSP/LINEAR/STIPPLE")
+                    if val & (1 << 11):
+                        self.assertNotEqual(val & 0x000F, 0, f"{fixture}: {reg}=0x{val:08X} has POS_W without PERSP_*")
                 # Fix #2 regression gate: no unconditional exec_lo=0 discard or null export for non-discard PS.
                 self.assertNotIn("s_andn2_b32 exec_lo, exec_lo, exec_lo", asm, fixture)
                 self.assertNotRegex(asm, r"s_andn2_b32 .*%0:exec_lo, %0:exec_lo", fixture)
@@ -379,6 +387,9 @@ class MesaGraphicsIntegrationTests(unittest.TestCase):
                 else:
                     # Rounded-rect mask must discard ONLY conditionally via v_cmpx_ge_f32, never unconditionally.
                     self.assertIn("v_cmpx_ge_f32", asm, fixture)
+                    # GFX11 SPI_PS_INPUT_ENA=0x0F02 reserves v[0..1] for persp_center; frag_pos.{x,y} shift to v[2..3].
+                    self.assertIn("%43:v[2]", asm, fixture)
+                    self.assertIn("%44:v[3]", asm, fixture)
 
     def test_fail_closed_compute_vs_graphics_separation(self):
         # 1. Graphics fixtures rejected in compute-only mode

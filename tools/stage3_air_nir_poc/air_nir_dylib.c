@@ -471,7 +471,10 @@ nullarc_air_nir_compile_graphics(const char *ll, const nullarc_air_nir_graphics_
       return NULLARC_AIR_NIR_ERR_ACO;
    }
    if (stats.stage == AIR_NIR_STAGE_FRAGMENT &&
-       (stats.spi_ps_input_ena == 0u || stats.spi_ps_input_addr == 0u ||
+       ((stats.spi_ps_input_ena & 0x00FFu) == 0u ||
+        (stats.spi_ps_input_addr & 0x00FFu) == 0u ||
+        (((stats.spi_ps_input_ena & (1u << 11)) != 0u) && (stats.spi_ps_input_ena & 0x000Fu) == 0u) ||
+        (((stats.spi_ps_input_addr & (1u << 11)) != 0u) && (stats.spi_ps_input_addr & 0x000Fu) == 0u) ||
         stats.n_ps_input_cntl > NULLARC_AIR_NIR_GFX_MAX_PS_INPUT_CNTL)) {
       out->reason = NULLARC_AIR_NIR_GFX_REASON_SANITY_GATE;
       copy_gfx_diag(out, "air_nir_compile_graphics: PS metadata violated GFX11 SPI_PS_INPUT_ENA invariant");
