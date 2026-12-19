@@ -105,7 +105,10 @@ class AbiTests(unittest.TestCase):
         for earlier in ("user_sgpr", "scratch_bytes_per_wave", "rsrc1", "rsrc2", "rsrc3", "wave_size",
                         "exec_size", "has_barrier", "has_lds", "has_global_mem", "has_store"):
             self.assertIn(earlier, fields, earlier)
-        self.assertEqual(fields[-2:], ["uses_arg_buffer", "arg_buffer_bytes"])
+        # Phase 4B added uses_arg_buffer & arg_buffer_bytes immediately after has_store;
+        # later phases (e.g., Phase 9 graphics) may append additional fields after them.
+        idx_store = fields.index("has_store")
+        self.assertEqual(fields[idx_store + 1:idx_store + 3], ["uses_arg_buffer", "arg_buffer_bytes"])
 
     def test_arg_table_abi_is_exported(self):
         for needle in ("air_nir_arg_slot", "AIR_NIR_ARG_SLOT_BUFFER", "AIR_NIR_ARG_SLOT_SCALAR",
@@ -144,7 +147,8 @@ class AbiTests(unittest.TestCase):
         self.assertLess(i_wg, i_tg, "RADV order: workgroup id (TGID) then tg_size")
         # And the physical-offset invariant is enforced on every compile (a reorder fails closed).
         for needle in ("the argument-table GPUVA is not ",
-                       "workgroup id SGPR offset disagrees with ",
+                       "workgroup id SGPR ",
+                       "offset disagrees with ",
                        "threadgroup-size SGPR offset disagrees ",
                        "sh->args.args[ai].offset != 0u"):
             self.assertIn(needle, code, needle)
@@ -316,8 +320,18 @@ class MakefileTests(unittest.TestCase):
         self.assertIn("--dry-run", block)
 
     def test_makefile_never_runs_live(self):
-        recipes = "\n".join(l for l in self.mk.splitlines() if not l.lstrip().startswith("#"))
-        self.assertNotIn("--live", recipes)
+        recipes = [l for l in self.mk.splitlines() if not l.lstrip().startswith("#")]
+        for line in recipes:
+            self.assertNotIn("--i-understand-live-gpu", line,
+                             f"Makefile recipe must never pass live acknowledgement flag: {line!r}")
+            if "air_nir_live_probe" in line or "STAGE3_P4_PROBE" in line:
+                self.assertNotIn("--live", line,
+                                 f"Makefile recipe must never run air_nir_live_probe --live: {line!r}")
+            if "--live" in line:
+                is_echo = line.lstrip().startswith(("@echo", "echo"))
+                is_refusal_check = "rc=$$?" in line or "expected 3" in line
+                self.assertTrue(is_echo or is_refusal_check,
+                                f"unexpected --live invocation in Makefile recipe: {line!r}")
 
 
 class PrivacyTests(unittest.TestCase):

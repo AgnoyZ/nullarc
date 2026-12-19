@@ -63,15 +63,35 @@ class AppProfileWiringTests(unittest.TestCase):
 
     def test_every_shader_cache_key_carries_the_profile(self):
         # SPIR-V (and, through the same helper, function-constant, linked and
-        # reflection keys) plus AIR text.
+        # reflection keys), AIR text, and the SPIR-V prewarm store key must all
+        # incorporate nvmtl_app_profile_cache_tag().
         self.assertIn("nvmtl_profile_spv_leaf(", self.lib)
         self.assertIn("nvmtl_profile_air_leaf(", self.lib)
         self.assertIn("nvmtl_app_profile_cache_tag()", self.lib)
-        # Both builder call sites must pass the tag: the central SPIR-V builder
-        # (which also serves function-constant, variant, reflection and link
-        # entries) and the AIR text builder.  The Mesa site is in nvmtl_vk.c.
-        self.assertEqual(self.lib.count("nvmtl_app_profile_cache_tag()"), 2,
-                         "expected the tag at the SPIR-V and AIR key sites")
+
+        # Verify each individual cache-key builder passes the profile tag directly:
+        # 1) Central SPIR-V disk cache path (also serves fc, variant, refl, link)
+        spv_fn = self.lib.split("static NSString *nvmtl_spvcache_path_digest(", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("nvmtl_profile_spv_leaf(", spv_fn)
+        self.assertIn("nvmtl_app_profile_cache_tag()", spv_fn,
+                      "SPIR-V cache path builder must pass nvmtl_app_profile_cache_tag()")
+
+        # 2) AIR text cache path
+        air_fn = self.lib.split("static NSString *nvmtl_aircache_path(", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("nvmtl_profile_air_leaf(", air_fn)
+        self.assertIn("nvmtl_app_profile_cache_tag()", air_fn,
+                      "AIR cache path builder must pass nvmtl_app_profile_cache_tag()")
+
+        # 3) Persistent SPIR-V prewarm key builder (Item 128)
+        prewarm_fn = self.lib.split("static BOOL nvmtl_spv_prewarm_make_key(", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("nvmtl_spv_prewarm_build_library_key(", prewarm_fn)
+        self.assertIn("nvmtl_app_profile_cache_tag()", prewarm_fn,
+                      "SPIR-V prewarm key builder must pass nvmtl_app_profile_cache_tag()")
+
+        # Total call sites in NVMTLLibraryLoad.m must cover at least these three key sites.
+        self.assertGreaterEqual(self.lib.count("nvmtl_app_profile_cache_tag()"), 3,
+                                "expected the profile tag at SPIR-V, AIR, and prewarm key sites")
+
         # The stale sweep keeps the current translator and current schema only.
         self.assertIn("nvmtl_profile_spv_keep(de->d_name, gXlateTag)", self.lib)
 

@@ -41,7 +41,10 @@ PATCH = ROOT / "tools/build34_refresh_descriptor.patch"
 # Re-pinned for Item 143 P2B tex_sample_f32 Set-0 AC_UD_CS_STATE extraction
 # and trailing compute-queue state SGPR wiring; the descriptor refresh patch
 # context is unchanged.
-BASELINE_SHA256 = "edc58276471089c172ff4b5f757ee072e8b8122fe6334da7af3e8a98113e66c6"
+# Re-pinned for Item 176 (main 1aa491d after PR #130-#134);
+# tools/build34_refresh_descriptor.patch still applies cleanly with zero
+# context drift.
+BASELINE_SHA256 = "09950b4ee3ace4907a2bd36c4ec261f2c775d7a8c8cf3788ef1da2a940d1452f"
 
 
 def function(text, signature):
@@ -86,6 +89,7 @@ typedef unsigned int mach_port_t;
 #include <vulkan/vulkan.h>
 #include "nvmtl_vk.h"
 #include "nvmtl_rt_desc.h"
+#include "nvmtl_srgb_storage_compat.h"
 static VkResult logged_allocation_error;
 static void nvlog(const char *format, ...) {
     if (!strstr(format, "descriptor set allocation FAILED")) return;
