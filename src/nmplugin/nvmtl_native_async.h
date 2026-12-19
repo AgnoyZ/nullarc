@@ -331,6 +331,19 @@ nvmtl_pm4_status nvmtl_native_async_submit_raw_ib(nvmtl_native_async *rt,
                                                   nvmtl_native_async_complete_fn on_complete, void *user,
                                                   uint64_t *out_seqno);
 
+/* Item 166: raw pre-encoded GFX11 IB submission with an explicit IP type (NVMTL_PM4_IP_GFX for
+ * native render, NVMTL_PM4_IP_COMPUTE for compute/blit). Same validation/poison/tail-NOP contract
+ * as nvmtl_native_async_submit_raw_ib(), which remains a wrapper selecting NVMTL_PM4_IP_COMPUTE. */
+nvmtl_pm4_status nvmtl_native_async_submit_raw_ib_ip(nvmtl_native_async *rt,
+                                                     const uint32_t *ib, size_t ib_dwords,
+                                                     const uint64_t *poison_va, const uint64_t *poison_size,
+                                                     uint32_t n_poison,
+                                                     nvmtl_native_event *wait_event, uint64_t wait_value,
+                                                     nvmtl_native_event *signal_event, uint64_t signal_value,
+                                                     nvmtl_native_async_complete_fn on_complete, void *user,
+                                                     nvmtl_pm4_ip_type ip,
+                                                     uint64_t *out_seqno);
+
 /* Non-blocking: submit any deferred slots whose wait is satisfied and retire whatever has completed with a
  * zero-timeout WAITSEQ query. Writes the number retired this call to *out_completed (optional). Returns the
  * number retired, or -1 on a bad argument. */

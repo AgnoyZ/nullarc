@@ -33,6 +33,7 @@
 #include "nvmtl_accel_wait.h"   /* pure NVAccel/NMXAccel surface-wait match, offline-testable */
 #include "nvmtl_native_buf_coh.h" /* P0 zero-copy: Shared MTLBuffer VMID A/VMID B coherence state machine */
 #include "nvmtl_air_nir_loader.h" /* Stage 3 Phase 5: strict opt-in libnullarc_air_nir.dylib loader */
+#include "nvmtl_native_render_g1_runtime.h" /* Item 166: opt-in G1a native render runtime + capture bridge */
 #include "nvmtl_ctx_resilience.h" /* Phase 2: compositor-aware recovery & native fallback policy */
 static pthread_mutex_t g_resil_lock = PTHREAD_MUTEX_INITIALIZER;
 static nvmtl_ctx_resilience_t g_resil;
@@ -5596,6 +5597,7 @@ typedef struct {
 
 static int g_native_optin_process = -1;
 static int g_native_blit_optin_process = -1;
+static int g_native_render_optin_process = -1;
 static NVMTLNativeBlitStats g_native_blit_stats;
 static pthread_mutex_t g_native_blit_stats_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_native_drv_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -5624,6 +5626,17 @@ int nvmtl_vk_native_blit_optin_process(void)
     g_native_blit_optin_process = optin ? 1 : 0;
     if (optin) nvlog("native blit: opt-in process confirmed (NVMTL_BLIT_BACKEND=native)");
     return g_native_blit_optin_process;
+}
+
+/* Item 166: strict default-OFF render opt-in. Active only when NVMTL_RENDER_BACKEND=native,
+ * NVMTL_RENDER_ALLOW_PROC exactly names this process, and NVMTL_NO_NATIVE_RENDER != "1". */
+int nvmtl_vk_native_render_optin_process(void)
+{
+    if (g_native_render_optin_process >= 0) return g_native_render_optin_process;
+    const int active = nvmtl_g1_runtime_init_from_env();
+    g_native_render_optin_process = active ? 1 : 0;
+    if (active) nvlog("native render: opt-in process confirmed (NVMTL_RENDER_BACKEND=native)");
+    return g_native_render_optin_process;
 }
 
 /* ---- Stage 3 Phase 5: strict opt-in AIR -> NIR -> ACO attempt -------------------------------------------------
@@ -6722,6 +6735,8 @@ typedef struct {
     uint32_t n_native_bufs;
     nvmtl_drv_tex_stage tex_stages[NVMTL_NATIVE_ASYNC_MAX_BINDINGS];
     uint32_t n_tex_stages;
+    uint32_t render_bo_handles[4]; /* Item 166: per-submit render BOs freed on retirement */
+    uint32_t n_render_bos;
     int heap;
     int pool_idx;
 } nvmtl_drv_done_ctx;
@@ -6765,6 +6780,14 @@ static void nvmtl_drv_done_trampoline(void *u, uint64_t seqno, nvmtl_pm4_status 
     for (uint32_t i = 0; i < c->n_native_bufs; i++)
         nvmtl_vk_native_buf_release(c->native_bufs[i], status == NVMTL_PM4_OK);
     c->n_native_bufs = 0;
+    if (c->n_render_bos) {
+        nvmtl_phxn_c *tc = g_native_phxn;
+        if (tc) {
+            for (uint32_t i = 0; i < c->n_render_bos; i++)
+                if (c->render_bo_handles[i]) (void)nvmtl_phxn_c_bo_free(tc, c->render_bo_handles[i]);
+        }
+        c->n_render_bos = 0;
+    }
     /* P2: drain any staged storage texture outputs back into their RADV nvk_image before releasing host buffers
      * and the retained Metal textures. */
     for (uint32_t i = 0; i < c->n_tex_stages; i++) {
@@ -11691,4 +11714,231 @@ void nvmtl_vk_pipeline_destroy(nvk_pipeline *p)
     static _Atomic unsigned long long freed;
     const unsigned long long k = atomic_fetch_add(&freed, 1) + 1;
     if (!(k & (k - 1))) nvlog("psofree: %llu pipeline state(s) freed after their last command buffer completed", k);
+}
+
+/* ---- Item 166: opt-in G1a native render offscreen commit bridge --------------------------------------------- */
+
+typedef struct {
+    nvmtl_phxn_c *tc;
+    nvmtl_drv_done_ctx *done;
+    uint32_t bo_handles[4];
+    uint32_t n_bos;
+    int submitted;
+} nvmtl_render_io_ctx;
+
+static void nvmtl_render_io_track_bo(nvmtl_render_io_ctx *c, uint32_t handle)
+{
+    if (!c || !handle) return;
+    if (c->n_bos < 4u) c->bo_handles[c->n_bos++] = handle;
+    else if (c->tc) (void)nvmtl_phxn_c_bo_free(c->tc, handle);
+}
+
+static void nvmtl_render_io_free_bos(nvmtl_render_io_ctx *c)
+{
+    if (!c || !c->tc) return;
+    for (uint32_t i = 0; i < c->n_bos; i++) {
+        if (c->bo_handles[i]) (void)nvmtl_phxn_c_bo_free(c->tc, c->bo_handles[i]);
+        c->bo_handles[i] = 0u;
+    }
+    c->n_bos = 0u;
+}
+
+static void nvmtl_drv_done_ctx_discard(nvmtl_drv_done_ctx *c)
+{
+    if (!c) return;
+    if (c->signal_metal) CFRelease(c->signal_metal);
+    c->signal_metal = NULL;
+    const int heap = c->heap;
+    const int idx = c->pool_idx;
+    if (heap) free(c);
+    else if (idx >= 0 && idx < NVMTL_DRV_DONE_POOL) __atomic_store_n(&g_native_done_used[idx], 0, __ATOMIC_RELEASE);
+}
+
+static int nvmtl_render_io_register_isa(void *ctx, const uint32_t *isa, uint32_t dwords, uint64_t *out_va)
+{
+    nvmtl_render_io_ctx *c = (nvmtl_render_io_ctx *)ctx;
+    if (!c || !c->done || !g_native_async || !isa || !out_va || dwords == 0u) return -1;
+    uint64_t va = 0ull;
+    if (nvmtl_native_async_register_shader(g_native_async, isa, dwords, &va) != 0) return -1;
+    *out_va = va;
+    return 0;
+}
+
+static int nvmtl_render_io_alloc_scratch(void *ctx, uint32_t bytes_per_wave, uint32_t waves,
+                                         uint64_t *out_va, uint32_t *out_bytes)
+{
+    nvmtl_render_io_ctx *c = (nvmtl_render_io_ctx *)ctx;
+    if (!c || !c->tc || bytes_per_wave == 0u || waves == 0u || !out_va || !out_bytes) return -1;
+    uint64_t total = (uint64_t)bytes_per_wave * (uint64_t)waves;
+    total = (total + 4095ull) & ~4095ull;
+    if (total == 0ull || total > (uint64_t)UINT32_MAX) return -1;
+    uint32_t h = 0u;
+    uint64_t va = 0ull, got = 0ull;
+    if (!nvmtl_phxn_c_bo_alloc(c->tc, total, 256u, 0u, 0, &h, &va, &got)) return -1;
+    if (got < total || (va & 255ull) != 0ull) {
+        (void)nvmtl_phxn_c_bo_free(c->tc, h);
+        return -1;
+    }
+    nvmtl_render_io_track_bo(c, h);
+    *out_va = va;
+    *out_bytes = (uint32_t)got;
+    return 0;
+}
+
+static int nvmtl_render_io_submit_ib(void *ctx, const uint32_t *ib, uint32_t dwords,
+                                     const uint64_t *poison_va, const uint64_t *poison_size, uint32_t n_poison,
+                                     uint64_t *out_seqno)
+{
+    nvmtl_render_io_ctx *c = (nvmtl_render_io_ctx *)ctx;
+    if (!c || !c->done || !g_native_async || !ib || dwords < 2u) return -1;
+    if (c->n_bos > 4u) return -1;
+    /* Transfer BO ownership to the retirement context BEFORE submitting: the callback may run immediately. */
+    c->done->n_render_bos = 0u;
+    for (uint32_t i = 0; i < c->n_bos; i++) c->done->render_bo_handles[c->done->n_render_bos++] = c->bo_handles[i];
+    uint64_t seqno = 0ull;
+    const nvmtl_pm4_status st = nvmtl_native_async_submit_raw_ib_ip(
+        g_native_async, ib, (size_t)dwords, poison_va, poison_size, n_poison,
+        NULL, 0ull, NULL, 0ull, nvmtl_drv_done_trampoline, c->done,
+        NVMTL_PM4_IP_GFX, &seqno);
+    if (st != NVMTL_PM4_OK) {
+        /* Submission refused: async did not consume `done`; keep BO handles in c for caller cleanup. */
+        c->done->n_render_bos = 0u;
+        return -1;
+    }
+    c->n_bos = 0u;
+    c->submitted = 1;
+    if (out_seqno) *out_seqno = seqno;
+    return 0;
+}
+
+int nvmtl_vk_native_render_commit(nvmtl_g1_runtime_capture *cap, nvmtl_drv_complete_fn on_complete, void *user)
+{
+    if (!cap) {
+        nvmtl_g1_runtime_note_attempt_refusal(NVMTL_G1_FB_NULL_OR_MALFORMED);
+        return -1;
+    }
+    pthread_mutex_lock(&g_native_drv_lock);
+    if (!nvmtl_vk_native_render_optin_process()) {
+        pthread_mutex_unlock(&g_native_drv_lock);
+        nvmtl_g1_runtime_note_attempt_refusal(NVMTL_G1_FB_GATE_DISABLED);
+        return -1;
+    }
+    if (!nvmtl_vk_native_ensure_open()) {
+        pthread_mutex_unlock(&g_native_drv_lock);
+        nvmtl_g1_runtime_note_attempt_refusal(NVMTL_G1_FB_UNSUPPORTED_LAYOUT);
+        return -1;
+    }
+
+    nvmtl_drv_done_ctx *done = nvmtl_drv_done_ctx_alloc();
+    if (!done) {
+        pthread_mutex_unlock(&g_native_drv_lock);
+        nvmtl_g1_runtime_note_attempt_refusal(NVMTL_G1_FB_NULL_OR_MALFORMED);
+        return -1;
+    }
+    done->fn = on_complete;
+    done->user = user;
+
+    nvmtl_render_io_ctx ioctx;
+    memset(&ioctx, 0, sizeof ioctx);
+    ioctx.tc = g_native_phxn;
+    ioctx.done = done;
+
+    /* Mandatory GFX11 SPI attribute ring BO (high window, 64 KiB aligned, 768 KiB on Phoenix). */
+    uint32_t h = 0u;
+    uint64_t va = 0ull, got = 0ull;
+    if (!nvmtl_phxn_c_bo_alloc(g_native_phxn, NVMTL_G1_ATTR_RING_DEFAULT_BYTES, NVMTL_G1_ATTR_RING_ALIGN,
+                               0u, 1, &h, &va, &got) ||
+        got < NVMTL_G1_ATTR_RING_DEFAULT_BYTES || (va & (NVMTL_G1_ATTR_RING_ALIGN - 1u)) != 0ull ||
+        (uint32_t)(va >> 32) != NVMTL_PM4_DESC_PTR_HIGH) {
+        if (h) (void)nvmtl_phxn_c_bo_free(g_native_phxn, h);
+        nvmtl_drv_done_ctx_discard(done);
+        pthread_mutex_unlock(&g_native_drv_lock);
+        nvmtl_g1_runtime_note_attempt_refusal(NVMTL_G1_FB_UNSUPPORTED_LAYOUT);
+        return -1;
+    }
+    const uint64_t attr_va = va;
+    const uint32_t attr_bytes = (uint32_t)got;
+    nvmtl_render_io_track_bo(&ioctx, h);
+
+    /* Set-0 T#/S# descriptor table BO (high window, 64B-aligned slots, CPU mapped). */
+    h = 0u; va = 0ull; got = 0ull;
+    if (!nvmtl_phxn_c_bo_alloc(g_native_phxn, NVMTL_G1_RUNTIME_DEFAULT_SET0_BYTES, 256u, 0u, 1, &h, &va, &got) ||
+        got < NVMTL_G1_RUNTIME_SET0_SLOT_BYTES || (va & (NVMTL_G1_RUNTIME_SET0_SLOT_BYTES - 1u)) != 0ull ||
+        (uint32_t)(va >> 32) != NVMTL_PM4_DESC_PTR_HIGH) {
+        if (h) (void)nvmtl_phxn_c_bo_free(g_native_phxn, h);
+        nvmtl_render_io_free_bos(&ioctx);
+        nvmtl_drv_done_ctx_discard(done);
+        pthread_mutex_unlock(&g_native_drv_lock);
+        nvmtl_g1_runtime_note_attempt_refusal(NVMTL_G1_FB_UNSUPPORTED_LAYOUT);
+        return -1;
+    }
+    void *set0_cpu = nvmtl_phxn_c_bo_cpu_map(g_native_phxn, h);
+    if (!set0_cpu) {
+        (void)nvmtl_phxn_c_bo_free(g_native_phxn, h);
+        nvmtl_render_io_free_bos(&ioctx);
+        nvmtl_drv_done_ctx_discard(done);
+        pthread_mutex_unlock(&g_native_drv_lock);
+        nvmtl_g1_runtime_note_attempt_refusal(NVMTL_G1_FB_UNSUPPORTED_LAYOUT);
+        return -1;
+    }
+    const uint64_t set0_va = va;
+    const size_t set0_cap = (size_t)(got < NVMTL_G1_RUNTIME_DEFAULT_SET0_BYTES ? got : NVMTL_G1_RUNTIME_DEFAULT_SET0_BYTES);
+    nvmtl_render_io_track_bo(&ioctx, h);
+
+    /* Acquire zero-copy native backing references so RADV/CPU writers synchronize before the GPU reads/writes. */
+    const uint32_t n_nb = nvmtl_g1_runtime_capture_native_buf_count(cap);
+    if (n_nb > NVMTL_NATIVE_ASYNC_MAX_BINDINGS) {
+        nvmtl_render_io_free_bos(&ioctx);
+        nvmtl_drv_done_ctx_discard(done);
+        pthread_mutex_unlock(&g_native_drv_lock);
+        nvmtl_g1_runtime_note_attempt_refusal(NVMTL_G1_FB_UNSUPPORTED_LAYOUT);
+        return -1;
+    }
+    for (uint32_t i = 0; i < n_nb; i++) {
+        void *nb = NULL;
+        if (nvmtl_g1_runtime_capture_native_buf_at(cap, i, &nb, NULL, NULL) != 0 || !nb) continue;
+        nvmtl_vk_native_buf_acquire(nb);
+        done->native_bufs[done->n_native_bufs++] = nb;
+    }
+
+    nvmtl_g1_runtime_submit_io io;
+    memset(&io, 0, sizeof io);
+    io.register_isa = nvmtl_render_io_register_isa;
+    io.alloc_scratch = nvmtl_render_io_alloc_scratch;
+    io.alloc_zero_bo = NULL;
+    io.submit_ib = nvmtl_render_io_submit_ib;
+    io.ctx = &ioctx;
+    io.attr_ring_va = attr_va;
+    io.attr_ring_bytes = attr_bytes;
+    io.set0_va = set0_va;
+    io.set0_cpu_buf = set0_cpu;
+    io.set0_cap = set0_cap;
+    io.fence_va = 0ull;
+    io.fence_seq = 0ull;
+
+    nvmtl_g1_runtime_submit_result res;
+    const int rc = nvmtl_g1_runtime_encode_and_submit(cap, &io, &res);
+    if (ioctx.submitted) {
+        /* Submission succeeded (or is in flight); done owns all render BOs and native references. */
+        pthread_mutex_unlock(&g_native_drv_lock);
+        return 0;
+    }
+    if (rc == 0) {
+        /* Defensive: encode reported success without submitting. */
+        nvmtl_render_io_free_bos(&ioctx);
+        for (uint32_t i = 0; i < done->n_native_bufs; i++)
+            nvmtl_vk_native_buf_release(done->native_bufs[i], 0);
+        done->n_native_bufs = 0u;
+        nvmtl_drv_done_ctx_discard(done);
+        pthread_mutex_unlock(&g_native_drv_lock);
+        return -1;
+    }
+    /* Nothing was submitted: free render BOs, release native references, recycle completion context. */
+    nvmtl_render_io_free_bos(&ioctx);
+    for (uint32_t i = 0; i < done->n_native_bufs; i++)
+        nvmtl_vk_native_buf_release(done->native_bufs[i], 0);
+    done->n_native_bufs = 0u;
+    nvmtl_drv_done_ctx_discard(done);
+    pthread_mutex_unlock(&g_native_drv_lock);
+    return -1;
 }

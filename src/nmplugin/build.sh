@@ -20,7 +20,7 @@ xcrun clang -std=c11 -arch x86_64 -Wall -Wextra -Werror -O1 -I../common -c ../co
 # Stage 2D + P2: the native compute runtime translation units. NVMTLDevice.m #includes nvmtl_vk.c and the pure-C
 # headers; these eight .c files are linked beside the bundle because the PhxNativeABI, GFX11 T#/S# builders, and
 # async runtime need their own translation units. None of them opens a device unless the opt-in path runs.
-for u in nvmtl_pm4_compute nvmtl_pm4_gfx11_tex nvmtl_pm4_gfx11_blit nvmtl_pm4_gfx11_render nvmtl_radv_binary nvmtl_native_compute nvmtl_native_runtime nvmtl_native_async nvmtl_pm4_phxn_c nvmtl_air_nir_loader nvmtl_native_render_g1_plan nvmtl_native_render_g1_exec nvmtl_native_render_g1_shadow; do
+for u in nvmtl_pm4_compute nvmtl_pm4_gfx11_tex nvmtl_pm4_gfx11_blit nvmtl_pm4_gfx11_render nvmtl_radv_binary nvmtl_native_compute nvmtl_native_runtime nvmtl_native_async nvmtl_pm4_phxn_c nvmtl_air_nir_loader nvmtl_native_render_g1_plan nvmtl_native_render_g1_exec nvmtl_native_render_g1_shadow nvmtl_native_render_g1_runtime; do
   xcrun clang -std=c11 -arch x86_64 -Wall -Wextra -Werror -O1 -I. -I.. -c "$u.c" -o "$OUT/$u.o"
 done
 
@@ -30,6 +30,6 @@ xcrun clang -arch x86_64 -bundle -fobjc-arc -O1 -Wno-protocol -Wno-incomplete-im
   "$OUT/nvmtl_pm4_compute.o" "$OUT/nvmtl_pm4_gfx11_tex.o" "$OUT/nvmtl_pm4_gfx11_blit.o" "$OUT/nvmtl_pm4_gfx11_render.o" "$OUT/nvmtl_radv_binary.o" "$OUT/nvmtl_native_compute.o" \
   "$OUT/nvmtl_native_runtime.o" "$OUT/nvmtl_native_async.o" "$OUT/nvmtl_pm4_phxn_c.o" \
   "$OUT/nvmtl_air_nir_loader.o" \
-  "$OUT/nvmtl_native_render_g1_plan.o" "$OUT/nvmtl_native_render_g1_exec.o" "$OUT/nvmtl_native_render_g1_shadow.o" \
+  "$OUT/nvmtl_native_render_g1_plan.o" "$OUT/nvmtl_native_render_g1_exec.o" "$OUT/nvmtl_native_render_g1_shadow.o" "$OUT/nvmtl_native_render_g1_runtime.o" \
   -framework CoreFoundation -framework Foundation -framework IOKit -framework IOSurface -framework Metal -lc++
 echo "built $OUTBIN"

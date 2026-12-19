@@ -272,11 +272,26 @@ typedef struct nvmtl_drv_blit_rec {
 /* 1 when NVMTL_BLIT_BACKEND=native and this process is not excluded. Cached independently of compute. */
 int nvmtl_vk_native_blit_optin_process(void);
 
-/* 1 when either NVMTL_COMPUTE_BACKEND=native or NVMTL_BLIT_BACKEND=native is active on a non-excluded process.
+/* ---- Item 166: opt-in native render G1a offscreen backend (NVMTL_RENDER_BACKEND=native) ------------------- */
+
+struct nvmtl_g1_runtime_capture;
+typedef struct nvmtl_g1_runtime_capture nvmtl_g1_runtime_capture;
+
+/* 1 when the strict render opt-in contract holds for this process:
+ * NVMTL_RENDER_BACKEND=native, exact NVMTL_RENDER_ALLOW_PROC match, NVMTL_NO_NATIVE_RENDER != "1". Cached. */
+int nvmtl_vk_native_render_optin_process(void);
+
+/* Try to compile/encode/submit a captured offscreen G1a render pass on IP_GFX (NVMTL_PM4_IP_GFX).
+ * Returns 0 when submitted natively (on_complete invoked on the retirement thread), or -1 to fall back to
+ * the existing RADV submission. On -1 the exact fallback reason is counted in the runtime telemetry. */
+int nvmtl_vk_native_render_commit(nvmtl_g1_runtime_capture *cap, nvmtl_drv_complete_fn on_complete, void *user);
+
+/* 1 when compute, blit, or native render opt-in is active on this process.
  * Used for P0 persistent VMID B BO allocation and RADV <-> Native coherence boundaries. */
 static inline int nvmtl_vk_native_any_optin_process(void)
 {
-    return nvmtl_vk_native_optin_process() || nvmtl_vk_native_blit_optin_process();
+    return nvmtl_vk_native_optin_process() || nvmtl_vk_native_blit_optin_process() ||
+           nvmtl_vk_native_render_optin_process();
 }
 
 nvmtl_drv_blit_rec *nvmtl_vk_native_blit_rec_new(void);

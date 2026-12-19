@@ -15,6 +15,7 @@ static int nvmtl_phoenix_color_gtt(uint32_t format, uint32_t type);
 #import "nvmtl_sampler_key.h"
 #import "nvmtl_surface_key.h"
 #include "nvmtl_native_render_g1_shadow.h"
+#include "nvmtl_native_render_g1_runtime.h"
 #import <objc/runtime.h>
 #import <objc/message.h>
 static int nvmtl_trace_on(void);
@@ -2809,6 +2810,7 @@ unsigned nvmtl_apps1_resolve_miss, nvmtl_apps1_resolve_extra, nvmtl_apps1_ds_res
     NSString *_dumpName;
     BOOL _dumpPso;
     @public nvmtl_g1_shadow_encoder_t *_g1Shadow; /* G1b read-only shadow dry-run profiler (NULL unless NVMTL_RENDER_SHADOW_PROFILE=1) */
+    @public nvmtl_g1_runtime_capture *_g1Cap;     /* Item 166: opt-in G1a native render capture (NULL unless NVMTL_RENDER_BACKEND=native) */
 }
 - (void)nvmtlDumpBoundFragmentBuffers;
 @end
@@ -3009,11 +3011,85 @@ static void nvmtl_g1_shadow_capture_pass(NVMTLRenderCommandEncoder *e,
     }
 }
 
+/* ---- Item 166: Native Render G1a Offscreen Capture Helpers ----
+ * Allocated per NVMTLRenderCommandEncoder ONLY when the strict opt-in gate is active
+ * (NVMTL_RENDER_BACKEND=native + exact NVMTL_RENDER_ALLOW_PROC + no NVMTL_NO_NATIVE_RENDER=1).
+ * Mirrors the exact encoder state into the pure-C capture so a single eligible pass can be
+ * encoded/submitted on IP_GFX at commit; any refusal falls back to the untouched RADV path. */
+static void nvmtl_g1_runtime_capture_pass(NVMTLRenderCommandEncoder *e,
+                                          MTLRenderPassDescriptor *d,
+                                          BOOL hasPriorEnc)
+{
+    if (!e || !d || !nvmtl_g1_runtime_enabled()) return;
+    if (e->_cb) e->_cb->_nativeRenderUsed = YES;
+    nvmtl_g1_runtime_capture *cap = nvmtl_g1_runtime_capture_create();
+    e->_g1Cap = cap;
+    if (!cap) return;
+
+    uint32_t ncol = 0u;
+    for (uint32_t i = 0u; i < NVMTL_NCOL; i++) {
+        if (d.colorAttachments[i].texture) ncol++;
+    }
+    const NSUInteger customSamples = [d getSamplePositions:NULL count:0];
+    nvmtl_g1_runtime_capture_set_pass_info(
+        cap,
+        ncol,
+        d.depthAttachment.texture != nil ? 1 : 0,
+        d.stencilAttachment.texture != nil ? 1 : 0,
+        customSamples > 0 ? 1 : 0,
+        (uint32_t)d.renderTargetWidth,
+        (uint32_t)d.renderTargetHeight,
+        (uint32_t)d.renderTargetArrayLength,
+        d.visibilityResultBuffer != nil ? 1 : 0,
+        hasPriorEnc ? 1 : 0);
+
+    MTLRenderPassColorAttachmentDescriptor *ca0 = d.colorAttachments[0];
+    if (ca0 && ca0.texture && [(id)ca0.texture isKindOfClass:[NVMTLTexture class]]) {
+        nvmtl_g1_color_attachment_desc g1ca;
+        memset(&g1ca, 0, sizeof g1ca);
+        nvmtl_g1_shadow_fill_surface((NVMTLTexture *)ca0.texture,
+                                     (uint32_t)ca0.level,
+                                     (uint32_t)ca0.slice,
+                                     1,
+                                     &g1ca.surface);
+        g1ca.load_action = nvmtl_g1_shadow_map_mtl_load_action((uint32_t)ca0.loadAction);
+        g1ca.store_action = nvmtl_g1_shadow_map_mtl_store_action((uint32_t)ca0.storeAction);
+        g1ca.has_resolve_texture = (ca0.resolveTexture != nil) ? 1 : 0;
+        MTLClearColor cc = ca0.clearColor;
+        g1ca.clear_color[0] = (float)cc.red;
+        g1ca.clear_color[1] = (float)cc.green;
+        g1ca.clear_color[2] = (float)cc.blue;
+        g1ca.clear_color[3] = (float)cc.alpha;
+        nvmtl_g1_runtime_capture_set_color0(cap, &g1ca);
+    }
+    const float zero_blend[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    nvmtl_g1_runtime_capture_set_blend_color(cap, zero_blend);
+}
+
+static void nvmtl_g1_capture_bind_buffer(nvmtl_g1_runtime_capture *cap,
+                                         int is_fragment,
+                                         uint32_t slot,
+                                         NVMTLBuffer *nb,
+                                         uint64_t off)
+{
+    if (!cap || !nb) return;
+    const uint64_t va_b = nb->_nativeBuf ? (nvmtl_vk_native_buf_va(nb->_nativeBuf) + off) : 0ull;
+    const uint64_t va_a = nvmtl_vk_buffer_address(&nb->_b) + off;
+    if (is_fragment)
+        nvmtl_g1_runtime_capture_set_fragment_buffer(cap, slot, va_b, va_a, nb->_nativeBuf, (uint64_t)nb->_b.size, off);
+    else
+        nvmtl_g1_runtime_capture_set_vertex_buffer(cap, slot, va_b, va_a, nb->_nativeBuf, (uint64_t)nb->_b.size, off);
+}
+
 @implementation NVMTLRenderCommandEncoder
 - (void)dealloc {
     if (_g1Shadow) {
         nvmtl_g1_shadow_encoder_destroy(_g1Shadow);
         _g1Shadow = NULL;
+    }
+    if (_g1Cap) {
+        nvmtl_g1_runtime_capture_destroy(_g1Cap);
+        _g1Cap = NULL;
     }
 }
 - (NSUInteger)tileWidth { return 0; }
@@ -3366,6 +3442,17 @@ static BOOL nvmtl_pixel_sampler_update(NSMutableDictionary *states, NSString *in
         nvmtl_g1_shadow_fill_pipeline(p, nft, hasMask, &gpd);
         nvmtl_g1_shadow_encoder_set_pipeline(_g1Shadow, &gpd);
     }
+    if (_g1Cap) {
+        uint32_t nft = 0u; int hasMask = 0;
+        nvmtl_g1_runtime_capture_frag_tex_stats(_g1Cap, &nft, &hasMask);
+        nvmtl_g1_pipeline_desc gpd;
+        nvmtl_g1_shadow_fill_pipeline(p, nft, hasMask, &gpd);
+        NVMTLFunction *vf = p->_linkedVert ?: (NVMTLFunction *)p->_descriptor.vertexFunction;
+        NVMTLFunction *ff = p->_linkedFrag ?: (NVMTLFunction *)p->_descriptor.fragmentFunction;
+        const char *vair = ([vf isKindOfClass:[NVMTLFunction class]] && vf->_air.length) ? vf->_air.UTF8String : NULL;
+        const char *pair = ([ff isKindOfClass:[NVMTLFunction class]] && ff->_air.length) ? ff->_air.UTF8String : NULL;
+        nvmtl_g1_runtime_capture_set_pipeline(_g1Cap, &gpd, vair, pair);
+    }
     if (_cb->_c.pt_open && _cb->_c.pt_pool) {
         static const char kPtHash = 0; NSNumber *hn = objc_getAssociatedObject(p, &kPtHash);
         if (!hn) {
@@ -3405,6 +3492,10 @@ static BOOL nvmtl_pixel_sampler_update(NSMutableDictionary *states, NSString *in
         const uint64_t va_a = nvmtl_vk_buffer_address(&nb->_b) + (uint64_t)off;
         nvmtl_g1_shadow_encoder_set_vertex_buffer(_g1Shadow, (uint32_t)i, va_b, va_a);
     }
+    if (_g1Cap) {
+        if (i < NVMTL_G1_MAX_VERTEX_BUFFERS) nvmtl_g1_capture_bind_buffer(_g1Cap, 0, (uint32_t)i, nb, (uint64_t)off);
+        else nvmtl_g1_runtime_capture_note_ineligible(_g1Cap, NVMTL_G1_FB_UNSUPPORTED_LAYOUT);
+    }
 }
 - (void)setVertexAccelerationStructure:(id<MTLAccelerationStructure>)as atBufferIndex:(NSUInteger)i {
     if (!_cb) return;
@@ -3442,6 +3533,10 @@ static BOOL nvmtl_pixel_sampler_update(NSMutableDictionary *states, NSString *in
     if (i < NVMTL_NBUFAT) { _fbufAt[i] = nb; _fbufOff[i] = off; }
     nvtrace_floats("FB", (unsigned long)i, (unsigned long)off, nb->_b.map, 16);
     if (nvmtl_vk_bind_buffer(&_cb->_c, NVMTL_SET_FRAGMENT, (uint32_t)i, &nb->_b, off)) nvlog("setFragmentBuffer: bind FAILED");
+    if (_g1Cap) {
+        if (i < NVMTL_G1_MAX_VERTEX_BUFFERS) nvmtl_g1_capture_bind_buffer(_g1Cap, 1, (uint32_t)i, nb, (uint64_t)off);
+        else nvmtl_g1_runtime_capture_note_ineligible(_g1Cap, NVMTL_G1_FB_UNSUPPORTED_LAYOUT);
+    }
 }
 static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, size_t *off);
 - (void)nvmtlBindBytes:(const void *)bytes length:(NSUInteger)len atIndex:(NSUInteger)i set:(uint32_t)set {
@@ -3461,6 +3556,12 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
     }
     if (i < NVMTL_NBUFAT && set == NVMTL_SET_VERTEX)        { _vbufAt[i] = nb; _vbufOff[i] = roff; }
     else if (i < NVMTL_NBUFAT && set == NVMTL_SET_FRAGMENT) { _fbufAt[i] = nb; _fbufOff[i] = roff; }
+    if (_g1Cap && (set == NVMTL_SET_VERTEX || set == NVMTL_SET_FRAGMENT)) {
+        if (i < NVMTL_G1_MAX_VERTEX_BUFFERS)
+            nvmtl_g1_capture_bind_buffer(_g1Cap, set == NVMTL_SET_FRAGMENT, (uint32_t)i, nb, (uint64_t)roff);
+        else
+            nvmtl_g1_runtime_capture_note_ineligible(_g1Cap, NVMTL_G1_FB_UNSUPPORTED_LAYOUT);
+    }
 }
 - (void)setVertexBytes:(const void *)b length:(NSUInteger)l atIndex:(NSUInteger)i { [self nvmtlBindBytes:b length:l atIndex:i set:NVMTL_SET_VERTEX]; }
 - (void)setFragmentBytes:(const void *)b length:(NSUInteger)l atIndex:(NSUInteger)i { [self nvmtlBindBytes:b length:l atIndex:i set:NVMTL_SET_FRAGMENT]; }
@@ -3493,6 +3594,15 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
             nvmtl_g1_shadow_encoder_set_frag_sampler(_g1Shadow, (uint32_t)i, &gsd);
         } else {
             nvmtl_g1_shadow_encoder_set_frag_sampler(_g1Shadow, (uint32_t)i, NULL);
+        }
+    }
+    if (_g1Cap) {
+        if (ns) {
+            nvmtl_g1_sampler_desc gsd;
+            nvmtl_g1_shadow_fill_sampler(ns, &gsd);
+            nvmtl_g1_runtime_capture_set_frag_sampler(_g1Cap, (uint32_t)i, &gsd);
+        } else {
+            nvmtl_g1_runtime_capture_set_frag_sampler(_g1Cap, (uint32_t)i, NULL);
         }
     }
 }
@@ -3533,6 +3643,11 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
         nvmtl_g1_shadow_fill_surface(nt, 0u, 0u, 0, &gsurf);
         nvmtl_g1_shadow_encoder_set_frag_texture(_g1Shadow, (uint32_t)i, &gsurf);
     }
+    if (_g1Cap) {
+        nvmtl_g1_surface_desc gsurf;
+        nvmtl_g1_shadow_fill_surface(nt, 0u, 0u, 0, &gsurf);
+        nvmtl_g1_runtime_capture_set_frag_texture(_g1Cap, (uint32_t)i, &gsurf);
+    }
 }
 - (void)drawPrimitives:(MTLPrimitiveType)type vertexStart:(NSUInteger)start vertexCount:(NSUInteger)count
          instanceCount:(NSUInteger)instances baseInstance:(NSUInteger)baseInstance {
@@ -3548,6 +3663,11 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
     if (_g1Shadow) {
         nvmtl_g1_shadow_encoder_record_draw(_g1Shadow, nvmtl_g1_shadow_map_mtl_prim_type((uint32_t)type),
                                             0, 0, (uint32_t)count, (uint32_t)instances, 0ull, 0ull);
+    }
+    if (_g1Cap) {
+        nvmtl_g1_runtime_capture_record_draw(_g1Cap, nvmtl_g1_shadow_map_mtl_prim_type((uint32_t)type),
+                                             0, 0, (uint32_t)count, (uint32_t)instances, 0ull, 0ull,
+                                             (uint64_t)start, (uint64_t)baseInstance);
     }
 }
 - (int)nvmtlVertexInputs {
@@ -3615,6 +3735,11 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
                                             (uint32_t)(count ? count : 1u), (uint32_t)(instances ? instances : 1u),
                                             0ull, 0ull);
     }
+    if (_g1Cap) {
+        nvmtl_g1_runtime_capture_record_draw(_g1Cap, NVMTL_G1_PRIM_PATCH, indexed ? 1 : 0, ind != nil ? 1 : 0,
+                                             (uint32_t)(count ? count : 1u), (uint32_t)(instances ? instances : 1u),
+                                             0ull, 0ull, (uint64_t)start, (uint64_t)base);
+    }
 }
 - (void)drawPatches:(NSUInteger)n patchStart:(NSUInteger)start patchCount:(NSUInteger)count patchIndexBuffer:(id<MTLBuffer>)pib
     patchIndexBufferOffset:(NSUInteger)pibOff instanceCount:(NSUInteger)instances baseInstance:(NSUInteger)base {
@@ -3673,12 +3798,24 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
     _visOffset = offset; _visPending = YES;
     [self nvmtlBeginVisibility];
     if (_g1Shadow) nvmtl_g1_shadow_encoder_note_visibility_or_counter(_g1Shadow, 1, 0);
+    if (_g1Cap) nvmtl_g1_runtime_capture_note_visibility_or_counter(_g1Cap, 1, 0);
 }
 - (void)endEncoding {
     if (_g1Shadow) {
         nvmtl_g1_shadow_encoder_end(_g1Shadow, NULL);
         nvmtl_g1_shadow_encoder_destroy(_g1Shadow);
         _g1Shadow = NULL;
+    }
+    if (_g1Cap) {
+        nvmtl_g1_runtime_capture_end(_g1Cap);
+        if (_cb && !_cb->_nativeRender) {
+            _cb->_nativeRender = _g1Cap;
+        } else {
+            if (_cb && _cb->_nativeRender)
+                nvmtl_g1_runtime_capture_note_ineligible(_cb->_nativeRender, NVMTL_G1_FB_UNSUPPORTED_LAYOUT);
+            nvmtl_g1_runtime_capture_destroy(_g1Cap);
+        }
+        _g1Cap = NULL;
     }
     _cb->_nEnd++;
     if (_dumpPso) { _dumpPso = NO; [self nvmtlDumpBoundFragmentBuffers]; }
@@ -3749,6 +3886,10 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
         nvmtl_g1_viewport gvp = { _vp[0], _vp[1], _vp[2], _vp[3], _vp[4], _vp[5] };
         nvmtl_g1_shadow_encoder_set_viewport(_g1Shadow, &gvp);
     }
+    if (_g1Cap) {
+        nvmtl_g1_viewport gvp = { _vp[0], _vp[1], _vp[2], _vp[3], _vp[4], _vp[5] };
+        nvmtl_g1_runtime_capture_set_viewport(_g1Cap, &gvp);
+    }
 }
 - (void)setViewports:(const MTLViewport *)v count:(NSUInteger)n { if (v && n) [self setViewport:v[0]]; }
 - (void)setScissorRects:(const MTLScissorRect *)r count:(NSUInteger)n { if (r && n) [self setScissorRect:r[0]]; }
@@ -3758,6 +3899,10 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
     if (_g1Shadow) {
         nvmtl_g1_scissor gsc = { (uint32_t)r.x, (uint32_t)r.y, (uint32_t)r.width, (uint32_t)r.height };
         nvmtl_g1_shadow_encoder_set_scissor(_g1Shadow, &gsc);
+    }
+    if (_g1Cap) {
+        nvmtl_g1_scissor gsc = { (uint32_t)r.x, (uint32_t)r.y, (uint32_t)r.width, (uint32_t)r.height };
+        nvmtl_g1_runtime_capture_set_scissor(_g1Cap, &gsc);
     }
     if (!_begun) return;
     nvmtl_vk_cmd_set_scissor(&_cb->_c, (int32_t)r.x, (int32_t)r.y, (uint32_t)r.width, (uint32_t)r.height);
@@ -3805,6 +3950,7 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
 }
 - (void)setTriangleFillMode:(MTLTriangleFillMode)mode {
     if (_g1Shadow) nvmtl_g1_shadow_encoder_set_raster_flags(_g1Shadow, mode == MTLTriangleFillModeLines ? 1 : 0, -1);
+    if (_g1Cap) nvmtl_g1_runtime_capture_set_raster_flags(_g1Cap, mode == MTLTriangleFillModeLines ? 1 : 0, -1);
     if (nvmtl_vk_cmd_set_polygon_mode(&_cb->_c, mode == MTLTriangleFillModeLines))
         nvlog("setTriangleFillMode:%lu REFUSED — VK_EXT_extended_dynamic_state3 is not enabled on this device",
               (unsigned long)mode);
@@ -3817,6 +3963,12 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
         const int dw = (_ds && _ds->_write != 0) ? 1 : 0;
         const int st = (_ds && _ds->_stencil != 0) ? 1 : 0;
         nvmtl_g1_shadow_encoder_set_depth_stencil(_g1Shadow, dt, dw, st);
+    }
+    if (_g1Cap) {
+        const int dt = (_ds && _ds->_compare != 7) ? 1 : 0;
+        const int dw = (_ds && _ds->_write != 0) ? 1 : 0;
+        const int st = (_ds && _ds->_stencil != 0) ? 1 : 0;
+        nvmtl_g1_runtime_capture_set_depth_stencil(_g1Cap, dt, dw, st);
     }
 }
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)type indexCount:(NSUInteger)count indexType:(MTLIndexType)it
@@ -3841,6 +3993,13 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
         nvmtl_g1_shadow_encoder_record_draw(_g1Shadow, nvmtl_g1_shadow_map_mtl_prim_type((uint32_t)type),
                                             1, 0, (uint32_t)count, (uint32_t)instances, iba, ibva);
     }
+    if (_g1Cap) {
+        const uint64_t iba = b->_nativeBuf ? (nvmtl_vk_native_buf_va(b->_nativeBuf) + (uint64_t)off) : 0ull;
+        const uint64_t ibva = nvmtl_vk_buffer_address(&b->_b) + (uint64_t)off;
+        nvmtl_g1_runtime_capture_record_draw(_g1Cap, nvmtl_g1_shadow_map_mtl_prim_type((uint32_t)type),
+                                             1, 0, (uint32_t)count, (uint32_t)instances, iba, ibva,
+                                             (uint64_t)baseVertex, (uint64_t)baseInstance);
+    }
 }
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)t indexCount:(NSUInteger)n indexType:(MTLIndexType)it
                   indexBuffer:(id<MTLBuffer>)ib indexBufferOffset:(NSUInteger)off instanceCount:(NSUInteger)i {
@@ -3858,16 +4017,21 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
 - (void)setDepthBias:(float)bias slopeScale:(float)slope clamp:(float)clamp {
     nvmtl_vk_cmd_set_depth_bias(&_cb->_c, bias, slope, clamp);
     if (_g1Shadow) nvmtl_g1_shadow_encoder_set_raster_flags(_g1Shadow, -1, (bias != 0.0f || slope != 0.0f) ? 1 : 0);
+    if (_g1Cap) nvmtl_g1_runtime_capture_set_raster_flags(_g1Cap, -1, (bias != 0.0f || slope != 0.0f) ? 1 : 0);
 }
 - (void)setBlendColorRed:(float)r green:(float)g blue:(float)b alpha:(float)a {
     float rgba[4] = { r, g, b, a }; nvmtl_vk_cmd_set_blend_color(&_cb->_c, rgba);
     if (_g1Shadow) nvmtl_g1_shadow_encoder_set_blend_color(_g1Shadow, rgba);
+    if (_g1Cap) nvmtl_g1_runtime_capture_set_blend_color(_g1Cap, rgba);
 }
 - (void)setVertexBufferOffset:(NSUInteger)off atIndex:(NSUInteger)i {
     nvtrace("VBOFF[%lu] -> %lu", (unsigned long)i, (unsigned long)off);
     if (i < NVMTL_NBUFAT && _vbufAt[i]) _vbufOff[i] = off;
     if (nvmtl_vk_bind_buffer_offset(&_cb->_c, NVMTL_SET_VERTEX, (uint32_t)i, off))
         nvlog("setVertexBufferOffset: nothing bound at vertex index %lu", (unsigned long)i);
+    if (_g1Cap && i < NVMTL_G1_MAX_VERTEX_BUFFERS && i < NVMTL_NBUFAT && _vbufAt[i] &&
+        [(id)_vbufAt[i] isKindOfClass:[NVMTLBuffer class]])
+        nvmtl_g1_capture_bind_buffer(_g1Cap, 0, (uint32_t)i, _vbufAt[i], (uint64_t)off);
 }
 - (void)nvmtlVertexStride:(NSUInteger)st atIndex:(NSUInteger)i {
     if (i >= NVMTL_NVIN) { nvlog("apps-dyn: attributeStride at vertex buffer index %lu is outside [0,%d) — ignored", (unsigned long)i, NVMTL_NVIN); return; }
@@ -3892,6 +4056,9 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
     if (i < NVMTL_NBUFAT && _fbufAt[i]) _fbufOff[i] = off;
     if (nvmtl_vk_bind_buffer_offset(&_cb->_c, NVMTL_SET_FRAGMENT, (uint32_t)i, off))
         nvlog("setFragmentBufferOffset: nothing bound at fragment index %lu", (unsigned long)i);
+    if (_g1Cap && i < NVMTL_G1_MAX_VERTEX_BUFFERS && i < NVMTL_NBUFAT && _fbufAt[i] &&
+        [(id)_fbufAt[i] isKindOfClass:[NVMTLBuffer class]])
+        nvmtl_g1_capture_bind_buffer(_g1Cap, 1, (uint32_t)i, _fbufAt[i], (uint64_t)off);
 }
 - (void)setVertexBuffers:(const id<MTLBuffer> __unsafe_unretained [])bufs offsets:(const NSUInteger *)offs withRange:(NSRange)r {
     for (NSUInteger k = 0; k < r.length; k++) if (bufs[k]) [self setVertexBuffer:bufs[k] offset:offs ? offs[k] : 0 atIndex:r.location + k];
@@ -3951,6 +4118,7 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
 - (void)sampleCountersInBuffer:(id)sb atSampleIndex:(NSUInteger)i withBarrier:(BOOL)b {
     nvmtl_sample_counter(_cb, sb, i, self, b);
     if (_g1Shadow) nvmtl_g1_shadow_encoder_note_visibility_or_counter(_g1Shadow, 0, 1);
+    if (_g1Cap) nvmtl_g1_runtime_capture_note_visibility_or_counter(_g1Cap, 0, 1);
 }
 - (void)textureBarrier { nvmtl_vk_cmd_barrier(&_cb->_c); }
 - (void)updateFence:(id<MTLFence>)f afterStages:(MTLRenderStages)st {}
@@ -3973,6 +4141,10 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
         nvmtl_g1_shadow_encoder_record_draw(_g1Shadow, nvmtl_g1_shadow_map_mtl_prim_type((uint32_t)type),
                                             0, 1, 1u, 1u, 0ull, 0ull);
     }
+    if (_g1Cap) {
+        nvmtl_g1_runtime_capture_record_draw(_g1Cap, nvmtl_g1_shadow_map_mtl_prim_type((uint32_t)type),
+                                             0, 1, 1u, 1u, 0ull, 0ull, 0ull, 0ull);
+    }
 }
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)type indexType:(MTLIndexType)it indexBuffer:(id<MTLBuffer>)idx
           indexBufferOffset:(NSUInteger)ioff indirectBuffer:(id<MTLBuffer>)buf indirectBufferOffset:(NSUInteger)off {
@@ -3991,6 +4163,10 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
     if (_g1Shadow) {
         nvmtl_g1_shadow_encoder_record_draw(_g1Shadow, nvmtl_g1_shadow_map_mtl_prim_type((uint32_t)type),
                                             1, 1, 1u, 1u, 0ull, 0ull);
+    }
+    if (_g1Cap) {
+        nvmtl_g1_runtime_capture_record_draw(_g1Cap, nvmtl_g1_shadow_map_mtl_prim_type((uint32_t)type),
+                                             1, 1, 1u, 1u, 0ull, 0ull, 0ull, 0ull);
     }
 }
 - (void)pushDebugGroup:(NSString *)g {
@@ -4034,6 +4210,7 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
 - (id<MTLDevice>)device { id<MTLDevice> d = _cb ? [_cb device] : nil; return d ? d : (id<MTLDevice>)gNVMTLMainDevice; }
 - (void)setColorStoreAction:(MTLStoreAction)a atIndex:(NSUInteger)i {
     if (_g1Shadow && i == 0) nvmtl_g1_shadow_encoder_note_store_action0(_g1Shadow, nvmtl_g1_shadow_map_mtl_store_action((uint32_t)a));
+    if (_g1Cap && i == 0) nvmtl_g1_runtime_capture_note_store_action0(_g1Cap, nvmtl_g1_shadow_map_mtl_store_action((uint32_t)a));
     BOOL resolve = a == MTLStoreActionMultisampleResolve || a == MTLStoreActionStoreAndMultisampleResolve;
     BOOL planned = i < NVMTL_NCOL && _pass.res[i] != NULL;
     if (resolve && !planned) { nvmtl_apps1_resolve_miss++; static int said; if (said++ < 4)
@@ -6029,6 +6206,13 @@ static void nvmtl_native_done_cb(void *user, uint64_t seqno, nvmtl_pm4_status st
     e->_clear[0] = ca8 ? (float)cc.alpha : (float)cc.red; e->_clear[1] = (float)cc.green; e->_clear[2] = (float)cc.blue; e->_clear[3] = (float)cc.alpha;
     if (![e nvmtlBuildPass:d]) e->_refused = YES;
     if (nvmtl_g1_shadow_enabled()) nvmtl_g1_shadow_capture_pass(e, d, _nEnc > 1);
+    if (nvmtl_g1_runtime_enabled()) {
+        if (_nEnc > 1 && _nativeRender)
+            nvmtl_g1_runtime_capture_note_ineligible(_nativeRender, NVMTL_G1_FB_UNSUPPORTED_LAYOUT);
+        nvmtl_g1_runtime_capture_pass(e, d, _nEnc > 1);
+        if (_nEnc > 1 && e->_g1Cap)
+            nvmtl_g1_runtime_capture_note_ineligible(e->_g1Cap, NVMTL_G1_FB_UNSUPPORTED_LAYOUT);
+    }
     return e;
 }
 - (void)nvmtlRecordDrawable:(id<MTLDrawable>)drawable presentation:(dispatch_block_t)action {
@@ -6202,6 +6386,7 @@ static BOOL nvmtl_cb_writes_surfaces(NVMTLCommandBuffer *cb) {
     nvmtl_res2_cb_done(self);
     if (_native) { nvmtl_vk_native_rec_free(_native); _native = NULL; }
     if (_nativeBlit) { nvmtl_vk_native_blit_rec_free(_nativeBlit); _nativeBlit = NULL; }
+    if (_nativeRender) { nvmtl_g1_runtime_capture_destroy(_nativeRender); _nativeRender = NULL; }
     if (!_committed && _c.cb) nvmtl_vk_cmd_abandon(&_c);
     [self nvmtlReleaseCapacity];
     @synchronized ([NVMTLCommandBuffer class]) {
@@ -6941,15 +7126,28 @@ static void nvmtl_native_drain_prior_radv_on_queue(NVMTLCommandBuffer *self)
     [self nvmtlFinishCallbacks];
 }
 - (BOOL)nvmtlTryNativeCommit {
-    if (nvmtl_vk_native_fallback_forced()) return NO;
+    if (nvmtl_vk_native_fallback_forced()) {
+        if (_nativeRender) {
+            nvmtl_g1_runtime_note_attempt_refusal(NVMTL_G1_FB_GATE_DISABLED);
+            nvmtl_g1_runtime_capture_destroy(_nativeRender);
+            _nativeRender = NULL;
+        }
+        _nativeRenderUsed = NO;
+        return NO;
+    }
     const BOOL compute_on = nvmtl_vk_native_optin_process() != 0;
     const BOOL blit_on = nvmtl_vk_native_blit_optin_process() != 0;
-    if (!compute_on && !blit_on) return NO;
+    const BOOL render_on = nvmtl_vk_native_render_optin_process() != 0;
+    if (!compute_on && !blit_on && !render_on) return NO;
 
     nvmtl_drv_native_rec *rec = _native;
     _native = NULL;
     nvmtl_drv_blit_rec *brec = _nativeBlit;
     _nativeBlit = NULL;
+    nvmtl_g1_runtime_capture *rcap = _nativeRender;
+    _nativeRender = NULL;
+    const BOOL render_used = _nativeRenderUsed ? YES : NO;
+    _nativeRenderUsed = NO;
 
     /* Preserve strict Metal FIFO order on this MTLCommandQueue across RADV -> Native transitions:
      * if any earlier committed RADV command buffer on the same queue has not yet finished (and
@@ -6960,12 +7158,16 @@ static void nvmtl_native_drain_prior_radv_on_queue(NVMTLCommandBuffer *self)
      * earlier reservation on the same queue, draining only committed RADV CBs cannot complete an
      * uncommitted earlier CB; in that case fail closed to the RADV queue path so Metal's strict
      * enqueue order is preserved rather than executing out-of-order or spinning. */
+    const BOOL render_candidate = render_on && render_used && rcap && _nEnc == 1 &&
+                                  !_nativeBlitUsed && !brec && !rec && !_nativeIneligible &&
+                                  !_nativeBlitIneligible;
     const BOOL will_try_blit = blit_on && _nativeBlitUsed && brec && !_nativeBlitIneligible &&
                                brec->candidate && brec->n_ops > 0u;
     const BOOL will_try_compute = !will_try_blit && compute_on && rec && !_nativeIneligible &&
                                   rec->candidate && rec->n_disp > 0u;
+    const BOOL will_try_render = !will_try_blit && !will_try_compute && render_candidate;
     BOOL blocked_by_uncommitted_enqueued = NO;
-    if (will_try_blit || will_try_compute) {
+    if (will_try_blit || will_try_compute || will_try_render) {
         nvmtl_native_drain_prior_radv_on_queue(self);
         @synchronized ([NVMTLCommandBuffer class]) {
             NSMutableArray *reservations = _queue ? _queue->_reservations : nil;
@@ -7006,33 +7208,63 @@ static void nvmtl_native_drain_prior_radv_on_queue(NVMTLCommandBuffer *self)
     }
     if (brec) nvmtl_vk_native_blit_rec_free(brec);
 
-    if (submitted_native) {
-        if (rec) nvmtl_vk_native_rec_free(rec);
-    } else if (compute_on && (rec || _nativeIneligible)) {
-        if (!rec) return NO;   /* ineligible before any record existed: the encoder already counted the reason */
-        if (blocked_by_uncommitted_enqueued && rec->candidate)
-            nvmtl_vk_native_rec_note_ineligible(rec, NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING);
-        if (_nativeIneligible && rec->candidate)
-            nvmtl_vk_native_rec_note_ineligible(rec, NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING);
-        if (!rec->candidate || rec->n_disp == 0) {
-            /* Counts the exact reason the record latched; submits nothing. */
-            (void)nvmtl_vk_native_commit(rec, NULL, NULL);
+    if (!submitted_native) {
+        if (compute_on && (rec || _nativeIneligible)) {
+            if (rec) {
+                if (blocked_by_uncommitted_enqueued && rec->candidate)
+                    nvmtl_vk_native_rec_note_ineligible(rec, NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING);
+                if (_nativeIneligible && rec->candidate)
+                    nvmtl_vk_native_rec_note_ineligible(rec, NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING);
+                if (!rec->candidate || rec->n_disp == 0) {
+                    /* Counts the exact reason the record latched; submits nothing. */
+                    (void)nvmtl_vk_native_commit(rec, NULL, NULL);
+                    nvmtl_vk_native_rec_free(rec);
+                    rec = NULL;
+                } else {
+                    void *user = (__bridge_retained void *)self;
+                    const int rc = nvmtl_vk_native_commit(rec, nvmtl_native_done_cb, user);
+                    nvmtl_vk_native_rec_free(rec);
+                    rec = NULL;
+                    if (rc != 0) {
+                        id tmp = (__bridge_transfer id)user;
+                        (void)tmp;
+                    } else {
+                        submitted_native = YES;
+                    }
+                }
+            }
+            /* !rec with _nativeIneligible: the encoder already counted the reason; no compute submit. */
+        } else if (rec) {
             nvmtl_vk_native_rec_free(rec);
-            return NO;
+            rec = NULL;
         }
-        void *user = (__bridge_retained void *)self;
-        const int rc = nvmtl_vk_native_commit(rec, nvmtl_native_done_cb, user);
+    } else if (rec) {
         nvmtl_vk_native_rec_free(rec);
-        if (rc != 0) {
-            id tmp = (__bridge_transfer id)user;
-            (void)tmp;
-            return NO;
-        }
-        submitted_native = YES;
-    } else {
-        if (rec) nvmtl_vk_native_rec_free(rec);
-        return NO;
+        rec = NULL;
     }
+
+    BOOL render_submitted = NO;
+    if (!submitted_native && render_on && render_used) {
+        if (will_try_render && !blocked_by_uncommitted_enqueued && rcap) {
+            void *user = (__bridge_retained void *)self;
+            const int rc = nvmtl_vk_native_render_commit(rcap, nvmtl_native_done_cb, user);
+            if (rc == 0) {
+                submitted_native = YES;
+                render_submitted = YES;
+            } else {
+                id tmp = (__bridge_transfer id)user;
+                (void)tmp;
+            }
+        } else {
+            /* Refused before commit: count one attempt + exact fallback reason. */
+            const uint64_t why = (!rcap) ? NVMTL_G1_FB_NULL_OR_MALFORMED : NVMTL_G1_FB_UNSUPPORTED_LAYOUT;
+            nvmtl_g1_runtime_note_attempt_refusal(why);
+        }
+    } else if (render_on && render_used && !render_submitted) {
+        /* Another native path submitted or the CB fell back to RADV: count render refusal once. */
+        nvmtl_g1_runtime_note_attempt_refusal(rcap ? NVMTL_G1_FB_UNSUPPORTED_LAYOUT : NVMTL_G1_FB_NULL_OR_MALFORMED);
+    }
+    if (rcap) nvmtl_g1_runtime_capture_destroy(rcap);
     if (!submitted_native) return NO;
     /* Native submission is in flight. Throw away the RADV fallback recording; the existing path is untouched. */
     for (id p in _parts) {
