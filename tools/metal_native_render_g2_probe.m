@@ -1,0 +1,1075 @@
+/*
+ * metal_native_render_g2_probe.m - Item 171 offscreen Metal API 3D probe for Native Render G2.
+ *
+ * SPDX-License-Identifier: MIT
+ *
+ * Exercises five synthetic offscreen 3D scenes through the public Metal API:
+ *
+ *   vbo_triangle             non-indexed VBO triangle into an RGBA8Unorm 64x64 color target
+ *   indexed_quad_u16/_u32    indexed VBO + IBO two-triangle quad with MTLIndexTypeUInt16 and
+ *                            MTLIndexTypeUInt32
+ *   depth_d32f_overlap       D32F depth-tested overlapping quads (near occludes far + clear depth)
+ *   stencil_mrt              stencil-masked 3D draw on a combined MTLPixelFormatDepth32Float_Stencil8
+ *                            attachment (write + test) with 2-MRT offscreen targets
+ *                            (colorAttachments[0] + colorAttachments[1])
+ *   failclosed_d16_depth     unsupported MTLPixelFormatDepth16Unorm depth attachment (must fail
+ *                            closed to RADV without crashing; BGRA8 target)
+ *
+ * The probe is strictly offline-first:
+ *   --help / --dry-run / --self-test / --validate-source exit 0 without calling
+ *   MTLCreateSystemDefaultDevice() or any other Metal entry point (gpu_calls=0).
+ *   --live requires --i-understand-live-gpu or exits 3 with gpu_calls=0.
+ *
+ * Expected native opt-in environment (all required for G2):
+ *   NVMTL_RENDER_BACKEND=native
+ *   NVMTL_RENDER_ALLOW_PROC=metal_native_render_g2_probe
+ *   NVMTL_RENDER_G2=1
+ *   NVMTL_AIR_GRAPHICS_COMPILER=nir
+ *   NVMTL_NO_NATIVE_RENDER=1 is the kill switch and overrides everything.
+ * Unset / radv environments behave as the RADV control path.
+ *
+ * Exit codes: 0 pass (or offline mode); 1 pixel/self-test failure; 2 usage error;
+ *             3 --live refused without --i-understand-live-gpu; 4 Metal setup/runtime failure.
+ *
+ * Build:
+ *   xcrun clang -fobjc-arc -O2 -Wall -Wextra -Werror -framework Metal -framework Foundation \
+ *       tools/metal_native_render_g2_probe.m -o build/tools/metal_native_render_g2_probe
+ */
+
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#define PROBE_DIM        64u
+#define PROBE_PIXELS     (PROBE_DIM * PROBE_DIM)
+#define PROBE_BPP        4u
+#define PROBE_ROW_PITCH  (PROBE_DIM * PROBE_BPP)          /* 256-byte aligned linear row pitch */
+#define PROBE_BUF_BYTES  (PROBE_ROW_PITCH * PROBE_DIM)    /* 16384 bytes per 64x64 image */
+
+static const char *const kVertexShader  = "g2_vbo_vs";
+static const char *const kSolidShader   = "g2_solid_fs";
+static const char *const kMrtShader     = "g2_mrt_fs";
+
+static const char *const kSceneVboTriangle   = "vbo_triangle";
+static const char *const kSceneIndexedQuad   = "indexed_quad";
+static const char *const kSceneDepthD32F     = "depth_d32f_overlap";
+static const char *const kSceneStencilMrt    = "stencil_mrt";
+static const char *const kSceneFailClosed    = "failclosed_d16_depth";
+
+enum {
+    PROBE_SCENE_VBO_TRIANGLE = 0,
+    PROBE_SCENE_INDEXED_QUAD_U16 = 1,
+    PROBE_SCENE_INDEXED_QUAD_U32 = 2,
+    PROBE_SCENE_DEPTH_D32F = 3,
+    PROBE_SCENE_STENCIL_MRT_RT0 = 4,
+    PROBE_SCENE_STENCIL_MRT_RT1 = 5,
+    PROBE_SCENE_FAILCLOSED_D16 = 6
+};
+
+/* 48-byte synthetic vertex layout: clip-space position + two RGBA colors (MRT0/MRT1). */
+typedef struct {
+    float pos[4];
+    float c0[4];
+    float c1[4];
+} G2Vertex;
+
+static NSString *const kProbeShaderSource =
+    @"#include <metal_stdlib>\n"
+     "using namespace metal;\n"
+     "\n"
+     "struct G2Vertex {\n"
+     "    float4 pos;\n"
+     "    float4 c0;\n"
+     "    float4 c1;\n"
+     "};\n"
+     "\n"
+     "struct G2VSOut {\n"
+     "    float4 position [[position]];\n"
+     "    float4 c0;\n"
+     "    float4 c1;\n"
+     "};\n"
+     "\n"
+     "struct G2FSOut {\n"
+     "    float4 c0 [[color(0)]];\n"
+     "    float4 c1 [[color(1)]];\n"
+     "};\n"
+     "\n"
+     "vertex G2VSOut g2_vbo_vs(uint vid [[vertex_id]],\n"
+     "                         device const G2Vertex *verts [[buffer(0)]]) {\n"
+     "    G2Vertex v = verts[vid];\n"
+     "    G2VSOut out;\n"
+     "    out.position = v.pos;\n"
+     "    out.c0 = v.c0;\n"
+     "    out.c1 = v.c1;\n"
+     "    return out;\n"
+     "}\n"
+     "\n"
+     "fragment float4 g2_solid_fs(G2VSOut in [[stage_in]]) {\n"
+     "    return in.c0;\n"
+     "}\n"
+     "\n"
+     "fragment G2FSOut g2_mrt_fs(G2VSOut in [[stage_in]]) {\n"
+     "    G2FSOut out;\n"
+     "    out.c0 = in.c0;\n"
+     "    out.c1 = in.c1;\n"
+     "    return out;\n"
+     "}\n";
+
+static const char *env_or_unset(const char *name)
+{
+    const char *v = getenv(name);
+    return (v && v[0]) ? v : "(unset)";
+}
+
+/* Pure gate mirror: returns 1 only when all G2 opt-in prerequisites are exact. */
+static int probe_optin_selected(const char *backend, const char *allow,
+                                const char *kill, const char *g2, const char *g2_enable)
+{
+    if (kill && strcmp(kill, "1") == 0) return 0;
+    if (!backend || strcmp(backend, "native") != 0) return 0;
+    if (!allow || !allow[0]) return 0;
+    if (!((g2 && strcmp(g2, "1") == 0) || (g2_enable && strcmp(g2_enable, "1") == 0))) return 0;
+    return 1;
+}
+
+static int env_optin_selected(void)
+{
+    return probe_optin_selected(getenv("NVMTL_RENDER_BACKEND"),
+                                getenv("NVMTL_RENDER_ALLOW_PROC"),
+                                getenv("NVMTL_NO_NATIVE_RENDER"),
+                                getenv("NVMTL_RENDER_G2"),
+                                getenv("NVMTL_RENDER_G2_ENABLE"));
+}
+
+static void print_usage(const char *prog)
+{
+    printf("usage: %s --dry-run | --self-test | --validate-source | "
+           "--live --i-understand-live-gpu | --help\n", prog);
+    printf("  --dry-run                  print the planned 3D scenes and active env, call no Metal API\n");
+    printf("  --self-test                run CPU reference verification self-tests, call no Metal API\n");
+    printf("  --validate-source          validate the embedded MSL shader source, call no Metal API\n");
+    printf("  --live                     run the five offscreen 3D scenes on the default Metal device\n");
+    printf("  --i-understand-live-gpu    explicit acknowledgement required by --live\n");
+    printf("  --help                     show this help\n");
+}
+
+static void print_env_summary(void)
+{
+    printf("env: NVMTL_RENDER_BACKEND=%s NVMTL_RENDER_ALLOW_PROC=%s NVMTL_NO_NATIVE_RENDER=%s "
+           "NVMTL_RENDER_G2=%s NVMTL_RENDER_G2_ENABLE=%s NVMTL_AIR_GRAPHICS_COMPILER=%s "
+           "render_mode=%s\n",
+           env_or_unset("NVMTL_RENDER_BACKEND"), env_or_unset("NVMTL_RENDER_ALLOW_PROC"),
+           env_or_unset("NVMTL_NO_NATIVE_RENDER"), env_or_unset("NVMTL_RENDER_G2"),
+           env_or_unset("NVMTL_RENDER_G2_ENABLE"), env_or_unset("NVMTL_AIR_GRAPHICS_COMPILER"),
+           env_optin_selected() ? "optin" : "control");
+}
+
+static void print_dry_run(void)
+{
+    printf("metal_native_render_g2_probe: MODE=dry-run gpu_calls=0 state=skipped\n");
+    print_env_summary();
+    printf("plan: scene=%s shader_vs=%s shader_fs=%s index=none format=RGBA8Unorm target=%ux%u "
+           "pixels=%u depth=none stencil=none mrt=1 expected=rgba_64_128_191_255 exact_required=1\n",
+           kSceneVboTriangle, kVertexShader, kSolidShader, PROBE_DIM, PROBE_DIM, PROBE_PIXELS);
+    printf("plan: scene=%s variant=u16 shader_vs=%s shader_fs=%s index=MTLIndexTypeUInt16 "
+           "format=RGBA8Unorm target=%ux%u pixels=%u depth=none stencil=none mrt=1 "
+           "expected=rgba_128_64_191_255 exact_required=1\n",
+           kSceneIndexedQuad, kVertexShader, kSolidShader, PROBE_DIM, PROBE_DIM, PROBE_PIXELS);
+    printf("plan: scene=%s variant=u32 shader_vs=%s shader_fs=%s index=MTLIndexTypeUInt32 "
+           "format=RGBA8Unorm target=%ux%u pixels=%u depth=none stencil=none mrt=1 "
+           "expected=rgba_128_64_191_255 exact_required=1\n",
+           kSceneIndexedQuad, kVertexShader, kSolidShader, PROBE_DIM, PROBE_DIM, PROBE_PIXELS);
+    printf("plan: scene=%s shader_vs=%s shader_fs=%s format=RGBA8Unorm target=%ux%u pixels=%u "
+           "depth=Depth32Float load=clear_depth_1.0 compare=Less write=yes expected=near_green_left_far_blue_right "
+           "exact_required=1\n",
+           kSceneDepthD32F, kVertexShader, kSolidShader, PROBE_DIM, PROBE_DIM, PROBE_PIXELS);
+    printf("plan: scene=%s shader_vs=%s shader_fs=%s format=RGBA8Unorm mrt=2 targets=2 "
+           "target=%ux%u pixels=%u depth=Depth32Float_Stencil8 combined=1 load=clear_depth_stencil "
+           "stencil_mask=replace compare=Equal expected=left_green_blue_right_black exact_required=1\n",
+           kSceneStencilMrt, kVertexShader, kMrtShader, PROBE_DIM, PROBE_DIM, PROBE_PIXELS);
+    printf("plan: scene=%s shader_vs=%s shader_fs=%s format=BGRA8Unorm target=%ux%u pixels=%u "
+           "depth=Depth16Unorm unsupported_depth_format=1 fail_closed_to_radv=1 expected=bgra_191_64_255_255 "
+           "exact_required=1\n",
+           kSceneFailClosed, kVertexShader, kSolidShader, PROBE_DIM, PROBE_DIM, PROBE_PIXELS);
+    printf("plan: control_env=unset optin_env=NVMTL_RENDER_BACKEND=native "
+           "NVMTL_RENDER_ALLOW_PROC=metal_native_render_g2_probe NVMTL_RENDER_G2=1 "
+           "NVMTL_AIR_GRAPHICS_COMPILER=nir kill_switch=NVMTL_NO_NATIVE_RENDER=1\n");
+}
+
+typedef struct {
+    uint32_t exact;
+    int      has_mismatch;
+    uint32_t first_x;
+    uint32_t first_y;
+    uint8_t  got[4];
+    uint8_t  want[4];
+} verify_result;
+
+/* Build the expected raw pixel bytes for a scene/component. Returns 1 if RGBA order, 0 for BGRA. */
+static void expected_pixel(int kind, uint32_t x, uint32_t y, uint8_t want[4])
+{
+    switch (kind) {
+    case PROBE_SCENE_VBO_TRIANGLE:
+        want[0] = 64u; want[1] = 128u; want[2] = 191u; want[3] = 255u;
+        break;
+    case PROBE_SCENE_INDEXED_QUAD_U16:
+    case PROBE_SCENE_INDEXED_QUAD_U32:
+        want[0] = 128u; want[1] = 64u; want[2] = 191u; want[3] = 255u;
+        break;
+    case PROBE_SCENE_DEPTH_D32F:
+        if (x < PROBE_DIM / 2u) {
+            want[0] = 0u; want[1] = 255u; want[2] = 0u; want[3] = 255u;
+        } else {
+            want[0] = 0u; want[1] = 0u; want[2] = 255u; want[3] = 255u;
+        }
+        break;
+    case PROBE_SCENE_STENCIL_MRT_RT0:
+        if (x < PROBE_DIM / 2u) {
+            want[0] = 0u; want[1] = 255u; want[2] = 0u; want[3] = 255u;
+        } else {
+            want[0] = 0u; want[1] = 0u; want[2] = 0u; want[3] = 255u;
+        }
+        break;
+    case PROBE_SCENE_STENCIL_MRT_RT1:
+        if (x < PROBE_DIM / 2u) {
+            want[0] = 0u; want[1] = 0u; want[2] = 255u; want[3] = 255u;
+        } else {
+            want[0] = 0u; want[1] = 0u; want[2] = 0u; want[3] = 255u;
+        }
+        break;
+    case PROBE_SCENE_FAILCLOSED_D16:
+    default:
+        /* BGRA8 byte order for RGB (1.0, 0.25, 0.75, 1.0). */
+        want[0] = 191u; want[1] = 64u; want[2] = 255u; want[3] = 255u;
+        break;
+    }
+    (void)y;
+}
+
+static void verify_pixels(int kind, const uint8_t *pixels, verify_result *out)
+{
+    memset(out, 0, sizeof *out);
+    for (uint32_t y = 0; y < PROBE_DIM; y++) {
+        const uint8_t *row = pixels + (size_t)y * PROBE_ROW_PITCH;
+        for (uint32_t x = 0; x < PROBE_DIM; x++) {
+            const uint8_t *p = row + (size_t)x * PROBE_BPP;
+            uint8_t want[4];
+            expected_pixel(kind, x, y, want);
+            if (memcmp(p, want, 4u) == 0) {
+                out->exact++;
+            } else if (!out->has_mismatch) {
+                out->has_mismatch = 1;
+                out->first_x = x;
+                out->first_y = y;
+                memcpy(out->got, p, 4u);
+                memcpy(out->want, want, 4u);
+            }
+        }
+    }
+}
+
+static double now_ms(void)
+{
+    return (double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e6;
+}
+
+static id<MTLBuffer> alloc_shared_buffer(id<MTLDevice> device, NSUInteger len)
+{
+    return [device newBufferWithLength:len options:MTLResourceStorageModeShared];
+}
+
+static id<MTLTexture> make_buffer_texture(id<MTLBuffer> buffer, MTLPixelFormat fmt,
+                                          NSUInteger width, NSUInteger height,
+                                          NSUInteger bytes_per_row, MTLTextureUsage usage)
+{
+    if (!buffer) return nil;
+    MTLTextureDescriptor *td =
+        [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt
+                                                           width:width
+                                                          height:height
+                                                       mipmapped:NO];
+    td.usage = usage;
+    td.storageMode = MTLStorageModeShared;
+    return [buffer newTextureWithDescriptor:td offset:0 bytesPerRow:bytes_per_row];
+}
+
+static id<MTLTexture> make_ds_texture(id<MTLDevice> device, MTLPixelFormat fmt,
+                                      NSUInteger width, NSUInteger height)
+{
+    MTLTextureDescriptor *td =
+        [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt
+                                                           width:width
+                                                          height:height
+                                                       mipmapped:NO];
+    td.usage = MTLTextureUsageRenderTarget;
+    td.storageMode = MTLStorageModePrivate;
+    return [device newTextureWithDescriptor:td];
+}
+
+static id<MTLBuffer> make_vertex_buffer(id<MTLDevice> device, const G2Vertex *verts, size_t count)
+{
+    id<MTLBuffer> b = alloc_shared_buffer(device, (NSUInteger)(count * sizeof(G2Vertex)));
+    if (!b) return nil;
+    void *p = b.contents;
+    if (!p) return nil;
+    memcpy(p, verts, count * sizeof(G2Vertex));
+    return b;
+}
+
+static id<MTLRenderPipelineState> make_pipeline(id<MTLDevice> device,
+                                                id<MTLFunction> vs, id<MTLFunction> fs,
+                                                int mrt, MTLPixelFormat fmt0, MTLPixelFormat fmt1,
+                                                NSString *label, NSError **err)
+{
+    MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+    pd.label = label;
+    pd.vertexFunction = vs;
+    pd.fragmentFunction = fs;
+    pd.vertexDescriptor = nil;
+    pd.rasterSampleCount = 1;
+    pd.colorAttachments[0].pixelFormat = fmt0;
+    pd.colorAttachments[0].writeMask = MTLColorWriteMaskAll;
+    if (mrt) {
+        pd.colorAttachments[1].pixelFormat = fmt1;
+        pd.colorAttachments[1].writeMask = MTLColorWriteMaskAll;
+    }
+    return [device newRenderPipelineStateWithDescriptor:pd error:err];
+}
+
+static id<MTLRenderPipelineState> make_depth_pipeline(id<MTLDevice> device,
+                                                      id<MTLFunction> vs, id<MTLFunction> fs,
+                                                      MTLPixelFormat color_fmt,
+                                                      MTLPixelFormat depth_fmt,
+                                                      MTLPixelFormat stencil_fmt,
+                                                      int mrt, MTLPixelFormat fmt1,
+                                                      NSString *label, NSError **err)
+{
+    MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+    pd.label = label;
+    pd.vertexFunction = vs;
+    pd.fragmentFunction = fs;
+    pd.vertexDescriptor = nil;
+    pd.rasterSampleCount = 1;
+    pd.colorAttachments[0].pixelFormat = color_fmt;
+    pd.colorAttachments[0].writeMask = MTLColorWriteMaskAll;
+    if (mrt) {
+        pd.colorAttachments[1].pixelFormat = fmt1;
+        pd.colorAttachments[1].writeMask = MTLColorWriteMaskAll;
+    }
+    pd.depthAttachmentPixelFormat = depth_fmt;
+    pd.stencilAttachmentPixelFormat = stencil_fmt;
+    return [device newRenderPipelineStateWithDescriptor:pd error:err];
+}
+
+static id<MTLDepthStencilState> make_ds_state(id<MTLDevice> device,
+                                              MTLCompareFunction compare, BOOL write_depth,
+                                              int with_stencil,
+                                              MTLCompareFunction stencil_compare,
+                                              MTLStencilOperation stencil_pass_op,
+                                              uint32_t read_mask, uint32_t write_mask_,
+                                              NSString *label)
+{
+    MTLDepthStencilDescriptor *d = [MTLDepthStencilDescriptor new];
+    d.label = label;
+    d.depthCompareFunction = compare;
+    d.depthWriteEnabled = write_depth;
+    if (with_stencil) {
+        MTLStencilDescriptor *sd = [MTLStencilDescriptor new];
+        sd.stencilFailureOperation = MTLStencilOperationKeep;
+        sd.depthFailureOperation = MTLStencilOperationKeep;
+        sd.depthStencilPassOperation = stencil_pass_op;
+        sd.stencilCompareFunction = stencil_compare;
+        sd.readMask = read_mask;
+        sd.writeMask = write_mask_;
+        d.frontFaceStencil = sd;
+        d.backFaceStencil = sd;
+    }
+    return [device newDepthStencilStateWithDescriptor:d];
+}
+
+static int verify_texture(id<MTLTexture> tex, int kind, const char *name, double elapsed)
+{
+    uint8_t *readback = (uint8_t *)calloc(1u, (size_t)PROBE_BUF_BYTES);
+    if (!readback) {
+        printf("scene %s: FAIL error=nomem elapsed_ms=%.3f gpu_calls=1\n", name, elapsed);
+        return 4;
+    }
+    [tex getBytes:readback
+      bytesPerRow:PROBE_ROW_PITCH
+       fromRegion:MTLRegionMake2D(0, 0, PROBE_DIM, PROBE_DIM)
+      mipmapLevel:0];
+    verify_result vr;
+    verify_pixels(kind, readback, &vr);
+    const int pass = (vr.exact == PROBE_PIXELS) && !vr.has_mismatch;
+    printf("scene %s: %s pixels=%u exact=%u/%u elapsed_ms=%.3f gpu_calls=1\n",
+           name, pass ? "PASS" : "FAIL", PROBE_PIXELS, vr.exact, PROBE_PIXELS, elapsed);
+    if (!pass) {
+        printf("scene %s: first_mismatch x=%u y=%u got=%u,%u,%u,%u want=%u,%u,%u,%u\n",
+               name, vr.first_x, vr.first_y, vr.got[0], vr.got[1], vr.got[2], vr.got[3],
+               vr.want[0], vr.want[1], vr.want[2], vr.want[3]);
+    }
+    free(readback);
+    return pass ? 0 : 1;
+}
+
+static int commit_and_wait(id<MTLCommandBuffer> cb, const char *name, double *out_elapsed)
+{
+    const double t0 = now_ms();
+    [cb commit];
+    [cb waitUntilCompleted];
+    const double elapsed = now_ms() - t0;
+    if (out_elapsed) *out_elapsed = elapsed;
+    if (cb.status != MTLCommandBufferStatusCompleted) {
+        NSError *err = cb.error;
+        printf("scene %s: FAIL error=command_buffer_status_%ld detail=%s elapsed_ms=%.3f gpu_calls=1\n",
+               name, (long)cb.status, err ? err.localizedDescription.UTF8String : "none", elapsed);
+        return 4;
+    }
+    return 0;
+}
+
+static const G2Vertex kFullTriVerts[3] = {
+    { { -1.0f, -1.0f, 0.0f, 1.0f }, { 0.25f, 0.50f, 0.75f, 1.0f }, { 0.0f, 0.0f, 0.0f, 1.0f } },
+    { {  3.0f, -1.0f, 0.0f, 1.0f }, { 0.25f, 0.50f, 0.75f, 1.0f }, { 0.0f, 0.0f, 0.0f, 1.0f } },
+    { { -1.0f,  3.0f, 0.0f, 1.0f }, { 0.25f, 0.50f, 0.75f, 1.0f }, { 0.0f, 0.0f, 0.0f, 1.0f } }
+};
+
+static const G2Vertex kQuadVerts[4] = {
+    { { -1.0f, -1.0f, 0.0f, 1.0f }, { 0.50f, 0.25f, 0.75f, 1.0f }, { 0.0f, 0.0f, 0.0f, 1.0f } },
+    { {  1.0f, -1.0f, 0.0f, 1.0f }, { 0.50f, 0.25f, 0.75f, 1.0f }, { 0.0f, 0.0f, 0.0f, 1.0f } },
+    { { -1.0f,  1.0f, 0.0f, 1.0f }, { 0.50f, 0.25f, 0.75f, 1.0f }, { 0.0f, 0.0f, 0.0f, 1.0f } },
+    { {  1.0f,  1.0f, 0.0f, 1.0f }, { 0.50f, 0.25f, 0.75f, 1.0f }, { 0.0f, 0.0f, 0.0f, 1.0f } }
+};
+
+static const uint16_t kQuadIndicesU16[6] = { 0u, 1u, 2u, 2u, 1u, 3u };
+static const uint32_t kQuadIndicesU32[6] = { 0u, 1u, 2u, 2u, 1u, 3u };
+
+static G2Vertex *make_quad_verts(float x0, float x1, float z, const float c0[4], const float c1[4])
+{
+    G2Vertex *v = (G2Vertex *)calloc(6u, sizeof(G2Vertex));
+    if (!v) return NULL;
+    const float xs[6] = { x0, x1, x0, x1, x0, x1 };
+    const float ys[6] = { -1.0f, -1.0f, 1.0f, -1.0f, 1.0f, 1.0f };
+    for (int i = 0; i < 6; i++) {
+        v[i].pos[0] = xs[i];
+        v[i].pos[1] = ys[i];
+        v[i].pos[2] = z;
+        v[i].pos[3] = 1.0f;
+        memcpy(v[i].c0, c0, sizeof(float) * 4u);
+        memcpy(v[i].c1, c1, sizeof(float) * 4u);
+    }
+    return v;
+}
+
+static int run_scene_vbo_triangle(id<MTLCommandQueue> queue,
+                                  id<MTLRenderPipelineState> pso,
+                                  id<MTLTexture> rt_tex)
+{
+    id<MTLDevice> device = queue.device;
+    id<MTLBuffer> vb = make_vertex_buffer(device, kFullTriVerts, 3u);
+    if (!vb) {
+        printf("scene %s: FAIL error=vertex_buffer_alloc\n", kSceneVboTriangle);
+        return 4;
+    }
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    if (!cb) {
+        printf("scene %s: FAIL error=no_command_buffer gpu_calls=0\n", kSceneVboTriangle);
+        return 4;
+    }
+    MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+    /* The full-screen triangle covers every pixel, so the color load is DontCare (native-eligible). */
+    rpd.colorAttachments[0].texture = rt_tex;
+    rpd.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+    rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+
+    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+    if (!enc) {
+        printf("scene %s: FAIL error=no_render_encoder gpu_calls=0\n", kSceneVboTriangle);
+        return 4;
+    }
+    [enc setRenderPipelineState:pso];
+    const MTLViewport vp = { 0.0, 0.0, (double)PROBE_DIM, (double)PROBE_DIM, 0.0, 1.0 };
+    const MTLScissorRect sc = { 0, 0, PROBE_DIM, PROBE_DIM };
+    [enc setViewport:vp];
+    [enc setScissorRect:sc];
+    [enc setCullMode:MTLCullModeNone];
+    [enc setFrontFacingWinding:MTLWindingCounterClockwise];
+    [enc setTriangleFillMode:MTLTriangleFillModeFill];
+    [enc setVertexBuffer:vb offset:0 attributeStride:sizeof(G2Vertex) atIndex:0];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [enc endEncoding];
+
+    double elapsed = 0.0;
+    const int crc = commit_and_wait(cb, kSceneVboTriangle, &elapsed);
+    if (crc != 0) return crc;
+    return verify_texture(rt_tex, PROBE_SCENE_VBO_TRIANGLE, kSceneVboTriangle, elapsed);
+}
+
+static int run_scene_indexed_quad(id<MTLCommandQueue> queue,
+                                   id<MTLRenderPipelineState> pso,
+                                   id<MTLTexture> rt_tex,
+                                   int use_u32)
+{
+    const char *name = use_u32 ? "indexed_quad_u32" : "indexed_quad_u16";
+    id<MTLDevice> device = queue.device;
+    id<MTLBuffer> vb = make_vertex_buffer(device, kQuadVerts, 4u);
+    id<MTLBuffer> ib = alloc_shared_buffer(device, use_u32 ? 24u : 12u);
+    if (!vb || !ib || !ib.contents) {
+        printf("scene %s: FAIL error=buffer_alloc\n", name);
+        return 4;
+    }
+    if (use_u32) {
+        memcpy(ib.contents, kQuadIndicesU32, sizeof kQuadIndicesU32);
+    } else {
+        memcpy(ib.contents, kQuadIndicesU16, sizeof kQuadIndicesU16);
+    }
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    if (!cb) {
+        printf("scene %s: FAIL error=no_command_buffer gpu_calls=0\n", name);
+        return 4;
+    }
+    MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+    /* The full-screen indexed quad covers every pixel, so the color load is DontCare. */
+    rpd.colorAttachments[0].texture = rt_tex;
+    rpd.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+    rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+
+    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+    if (!enc) {
+        printf("scene %s: FAIL error=no_render_encoder gpu_calls=0\n", name);
+        return 4;
+    }
+    [enc setRenderPipelineState:pso];
+    const MTLViewport vp = { 0.0, 0.0, (double)PROBE_DIM, (double)PROBE_DIM, 0.0, 1.0 };
+    const MTLScissorRect sc = { 0, 0, PROBE_DIM, PROBE_DIM };
+    [enc setViewport:vp];
+    [enc setScissorRect:sc];
+    [enc setCullMode:MTLCullModeNone];
+    [enc setFrontFacingWinding:MTLWindingCounterClockwise];
+    [enc setVertexBuffer:vb offset:0 attributeStride:sizeof(G2Vertex) atIndex:0];
+    if (use_u32) {
+        [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle
+                        indexCount:6
+                         indexType:MTLIndexTypeUInt32
+                      indexBuffer:ib
+                indexBufferOffset:0];
+    } else {
+        [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle
+                        indexCount:6
+                         indexType:MTLIndexTypeUInt16
+                      indexBuffer:ib
+                indexBufferOffset:0];
+    }
+    [enc endEncoding];
+
+    double elapsed = 0.0;
+    const int crc = commit_and_wait(cb, name, &elapsed);
+    if (crc != 0) return crc;
+    return verify_texture(rt_tex, use_u32 ? PROBE_SCENE_INDEXED_QUAD_U32 : PROBE_SCENE_INDEXED_QUAD_U16,
+                          name, elapsed);
+}
+
+static int run_scene_depth_d32f(id<MTLCommandQueue> queue,
+                                id<MTLRenderPipelineState> pso,
+                                id<MTLTexture> rt_tex,
+                                id<MTLTexture> depth_tex,
+                                id<MTLDepthStencilState> ds_less_write)
+{
+    id<MTLDevice> device = queue.device;
+    const float green[4] = { 0.0f, 1.0f, 0.0f, 1.0f };
+    const float red[4]   = { 1.0f, 0.0f, 0.0f, 1.0f };
+    const float blue[4]  = { 0.0f, 0.0f, 1.0f, 1.0f };
+    G2Vertex *near_v = make_quad_verts(-1.0f, 0.0f, 0.2f, green, green);
+    G2Vertex *far_v  = make_quad_verts(-1.0f, 1.0f, 0.8f, red, red);
+    G2Vertex *mid_v  = make_quad_verts(0.0f, 1.0f, 0.5f, blue, blue);
+    id<MTLBuffer> near_b = near_v ? make_vertex_buffer(device, near_v, 6u) : nil;
+    id<MTLBuffer> far_b  = far_v ? make_vertex_buffer(device, far_v, 6u) : nil;
+    id<MTLBuffer> mid_b  = mid_v ? make_vertex_buffer(device, mid_v, 6u) : nil;
+    free(near_v); free(far_v); free(mid_v);
+    if (!near_b || !far_b || !mid_b) {
+        printf("scene %s: FAIL error=vertex_buffer_alloc\n", kSceneDepthD32F);
+        return 4;
+    }
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    if (!cb) {
+        printf("scene %s: FAIL error=no_command_buffer gpu_calls=0\n", kSceneDepthD32F);
+        return 4;
+    }
+    MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+    rpd.colorAttachments[0].texture = rt_tex;
+    /* All pixels are covered by the near (left) and mid (right) quads, so the color attachment
+     * load is genuinely DontCare here. */
+    rpd.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+    rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+    rpd.depthAttachment.texture = depth_tex;
+    rpd.depthAttachment.loadAction = MTLLoadActionClear;
+    rpd.depthAttachment.storeAction = MTLStoreActionDontCare;
+    rpd.depthAttachment.clearDepth = 1.0;
+
+    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+    if (!enc) {
+        printf("scene %s: FAIL error=no_render_encoder gpu_calls=0\n", kSceneDepthD32F);
+        return 4;
+    }
+    [enc setRenderPipelineState:pso];
+    [enc setDepthStencilState:ds_less_write];
+    const MTLViewport vp = { 0.0, 0.0, (double)PROBE_DIM, (double)PROBE_DIM, 0.0, 1.0 };
+    const MTLScissorRect sc = { 0, 0, PROBE_DIM, PROBE_DIM };
+    [enc setViewport:vp];
+    [enc setScissorRect:sc];
+    [enc setCullMode:MTLCullModeNone];
+    [enc setFrontFacingWinding:MTLWindingCounterClockwise];
+
+    /* Near (z=0.2, left half) draws first; far (z=0.8, full) must be rejected by the depth
+     * test on the left half; mid (z=0.5, right half) passes over far (0.5 < 0.8). */
+    [enc setVertexBuffer:near_b offset:0 attributeStride:sizeof(G2Vertex) atIndex:0];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+    [enc setVertexBuffer:far_b offset:0 attributeStride:sizeof(G2Vertex) atIndex:0];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+    [enc setVertexBuffer:mid_b offset:0 attributeStride:sizeof(G2Vertex) atIndex:0];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+    [enc endEncoding];
+
+    double elapsed = 0.0;
+    const int crc = commit_and_wait(cb, kSceneDepthD32F, &elapsed);
+    if (crc != 0) return crc;
+    return verify_texture(rt_tex, PROBE_SCENE_DEPTH_D32F, kSceneDepthD32F, elapsed);
+}
+
+static int run_scene_stencil_mrt(id<MTLCommandQueue> queue,
+                                 id<MTLRenderPipelineState> pso_bg,
+                                 id<MTLRenderPipelineState> pso,
+                                 id<MTLTexture> rt0_tex,
+                                 id<MTLTexture> rt1_tex,
+                                 id<MTLTexture> ds_tex,
+                                 id<MTLDepthStencilState> ds_bg,
+                                 id<MTLDepthStencilState> ds_mask,
+                                 id<MTLDepthStencilState> ds_test)
+{
+    id<MTLDevice> device = queue.device;
+    const float black[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+    const float green[4] = { 0.0f, 1.0f, 0.0f, 1.0f };
+    const float blue[4]  = { 0.0f, 0.0f, 1.0f, 1.0f };
+    G2Vertex *bg_v   = make_quad_verts(-1.0f, 1.0f, 0.5f, black, black);
+    G2Vertex *mask_v = make_quad_verts(-1.0f, 0.0f, 0.5f, black, black);
+    G2Vertex *full_v = make_quad_verts(-1.0f, 1.0f, 0.5f, green, blue);
+    id<MTLBuffer> bg_b   = bg_v ? make_vertex_buffer(device, bg_v, 6u) : nil;
+    id<MTLBuffer> mask_b = mask_v ? make_vertex_buffer(device, mask_v, 6u) : nil;
+    id<MTLBuffer> full_b = full_v ? make_vertex_buffer(device, full_v, 6u) : nil;
+    free(bg_v); free(mask_v); free(full_v);
+    if (!bg_b || !mask_b || !full_b) {
+        printf("scene %s: FAIL error=vertex_buffer_alloc\n", kSceneStencilMrt);
+        return 4;
+    }
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    if (!cb) {
+        printf("scene %s: FAIL error=no_command_buffer gpu_calls=0\n", kSceneStencilMrt);
+        return 4;
+    }
+    MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+    /* Both color targets are fully covered by the background quad, so color loads are DontCare.
+     * Depth + stencil share the combined MTLPixelFormatDepth32Float_Stencil8 attachment and clear. */
+    rpd.colorAttachments[0].texture = rt0_tex;
+    rpd.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+    rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+    rpd.colorAttachments[1].texture = rt1_tex;
+    rpd.colorAttachments[1].loadAction = MTLLoadActionDontCare;
+    rpd.colorAttachments[1].storeAction = MTLStoreActionStore;
+    rpd.depthAttachment.texture = ds_tex;
+    rpd.depthAttachment.loadAction = MTLLoadActionClear;
+    rpd.depthAttachment.storeAction = MTLStoreActionDontCare;
+    rpd.depthAttachment.clearDepth = 1.0;
+    rpd.stencilAttachment.texture = ds_tex;
+    rpd.stencilAttachment.loadAction = MTLLoadActionClear;
+    rpd.stencilAttachment.storeAction = MTLStoreActionDontCare;
+    rpd.stencilAttachment.clearStencil = 0;
+
+    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+    if (!enc) {
+        printf("scene %s: FAIL error=no_render_encoder gpu_calls=0\n", kSceneStencilMrt);
+        return 4;
+    }
+    const MTLViewport vp = { 0.0, 0.0, (double)PROBE_DIM, (double)PROBE_DIM, 0.0, 1.0 };
+    const MTLScissorRect sc = { 0, 0, PROBE_DIM, PROBE_DIM };
+    [enc setViewport:vp];
+    [enc setScissorRect:sc];
+    [enc setCullMode:MTLCullModeNone];
+    [enc setFrontFacingWinding:MTLWindingCounterClockwise];
+
+    /* Pass 0: full-screen black background into both color targets (no depth/stencil effects). */
+    [enc setRenderPipelineState:pso_bg];
+    [enc setDepthStencilState:ds_bg];
+    [enc setVertexBuffer:bg_b offset:0 attributeStride:sizeof(G2Vertex) atIndex:0];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+
+    /* Pass 1: left-half quad writes stencil=1 (Replace) on the combined D32F_S8 attachment. */
+    [enc setRenderPipelineState:pso];
+    [enc setDepthStencilState:ds_mask];
+    [enc setStencilReferenceValue:1];
+    [enc setVertexBuffer:mask_b offset:0 attributeStride:sizeof(G2Vertex) atIndex:0];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+
+    /* Pass 2: full-screen quad passes only where stencil == 1; writes green to RT0, blue to RT1. */
+    [enc setDepthStencilState:ds_test];
+    [enc setStencilFrontReferenceValue:1 backReferenceValue:1];
+    [enc setVertexBuffer:full_b offset:0 attributeStride:sizeof(G2Vertex) atIndex:0];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+    [enc endEncoding];
+
+    double elapsed = 0.0;
+    const int crc = commit_and_wait(cb, kSceneStencilMrt, &elapsed);
+    if (crc != 0) return crc;
+    const int rc0 = verify_texture(rt0_tex, PROBE_SCENE_STENCIL_MRT_RT0, "stencil_mrt_rt0", elapsed);
+    const int rc1 = verify_texture(rt1_tex, PROBE_SCENE_STENCIL_MRT_RT1, "stencil_mrt_rt1", elapsed);
+    if (rc0 == 4 || rc1 == 4) return 4;
+    return (rc0 == 0 && rc1 == 0) ? 0 : 1;
+}
+
+static int run_scene_failclosed_d16_depth(id<MTLCommandQueue> queue,
+                                          id<MTLRenderPipelineState> pso,
+                                          id<MTLTexture> rt_tex,
+                                          id<MTLTexture> depth_tex,
+                                          id<MTLDepthStencilState> ds_state)
+{
+    id<MTLDevice> device = queue.device;
+    const float orange[4] = { 1.0f, 0.25f, 0.75f, 1.0f };
+    G2Vertex *tv = make_quad_verts(-1.0f, 1.0f, 0.5f, orange, orange);
+    id<MTLBuffer> vb = tv ? make_vertex_buffer(device, tv, 6u) : nil;
+    free(tv);
+    if (!vb) {
+        printf("scene %s: FAIL error=vertex_buffer_alloc\n", kSceneFailClosed);
+        return 4;
+    }
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    if (!cb) {
+        printf("scene %s: FAIL error=no_command_buffer gpu_calls=0\n", kSceneFailClosed);
+        return 4;
+    }
+    MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+    /* Full-screen quad covers every pixel: DontCare color/depth loads. The unsupported
+     * MTLPixelFormatDepth16Unorm attachment must fail closed to RADV with identical output. */
+    rpd.colorAttachments[0].texture = rt_tex;
+    rpd.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+    rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+    rpd.depthAttachment.texture = depth_tex;
+    rpd.depthAttachment.loadAction = MTLLoadActionDontCare;
+    rpd.depthAttachment.storeAction = MTLStoreActionDontCare;
+
+    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+    if (!enc) {
+        printf("scene %s: FAIL error=no_render_encoder gpu_calls=0\n", kSceneFailClosed);
+        return 4;
+    }
+    [enc setRenderPipelineState:pso];
+    [enc setDepthStencilState:ds_state];
+    const MTLViewport vp = { 0.0, 0.0, (double)PROBE_DIM, (double)PROBE_DIM, 0.0, 1.0 };
+    const MTLScissorRect sc = { 0, 0, PROBE_DIM, PROBE_DIM };
+    [enc setViewport:vp];
+    [enc setScissorRect:sc];
+    [enc setCullMode:MTLCullModeNone];
+    [enc setFrontFacingWinding:MTLWindingCounterClockwise];
+    [enc setVertexBuffer:vb offset:0 attributeStride:sizeof(G2Vertex) atIndex:0];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+    [enc endEncoding];
+
+    double elapsed = 0.0;
+    const int crc = commit_and_wait(cb, kSceneFailClosed, &elapsed);
+    if (crc != 0) return crc;
+    return verify_texture(rt_tex, PROBE_SCENE_FAILCLOSED_D16, kSceneFailClosed, elapsed);
+}
+
+static int run_self_test(void)
+{
+    int checks = 0, passed = 0;
+    uint8_t *buf = (uint8_t *)calloc(1u, (size_t)PROBE_BUF_BYTES);
+    if (!buf) {
+        printf("metal_native_render_g2_probe: MODE=self-test gpu_calls=0 state=fail error=nomem\n");
+        return 1;
+    }
+    for (int kind = PROBE_SCENE_VBO_TRIANGLE; kind <= PROBE_SCENE_FAILCLOSED_D16; kind++) {
+        for (uint32_t y = 0; y < PROBE_DIM; y++) {
+            for (uint32_t x = 0; x < PROBE_DIM; x++) {
+                uint8_t want[4];
+                expected_pixel(kind, x, y, want);
+                memcpy(buf + (size_t)y * PROBE_ROW_PITCH + (size_t)x * PROBE_BPP, want, 4u);
+            }
+        }
+        verify_result vr;
+        verify_pixels(kind, buf, &vr);
+        checks++;
+        if (vr.exact == PROBE_PIXELS && !vr.has_mismatch) passed++;
+        /* Single-pixel corruption must be detected on every scene reference. */
+        buf[0] ^= 0xFFu;
+        verify_pixels(kind, buf, &vr);
+        checks++;
+        if (vr.exact == PROBE_PIXELS - 1u && vr.has_mismatch) passed++;
+    }
+    free(buf);
+
+    /* Gate mirror checks (pure strings, zero environment or Metal access). */
+    const struct {
+        const char *backend, *allow, *kill, *g2, *g2e;
+        int want;
+    } gate_cases[] = {
+        { NULL, NULL, NULL, NULL, NULL, 0 },
+        { "radv", "probe", NULL, "1", NULL, 0 },
+        { "native", "probe", NULL, NULL, NULL, 0 },
+        { "native", "probe", "1", "1", NULL, 0 },
+        { "native", "", NULL, "1", NULL, 0 },
+        { "native", "probe", "0", "1", NULL, 1 },
+        { "native", "probe", NULL, NULL, "1", 1 },
+        { "native", "probe", "0", "0", "1", 1 },
+        { "native", "probe", "0", "yes", "no", 0 },
+        { "native", "probe", "0", "yes", "1", 1 }
+    };
+    for (size_t i = 0; i < sizeof gate_cases / sizeof gate_cases[0]; i++) {
+        checks++;
+        if (probe_optin_selected(gate_cases[i].backend, gate_cases[i].allow,
+                                 gate_cases[i].kill, gate_cases[i].g2, gate_cases[i].g2e) ==
+            gate_cases[i].want) {
+            passed++;
+        }
+    }
+
+    /* Shader source contract self-check. */
+    NSString *src = kProbeShaderSource;
+    const char *required[] = {
+        "vertex G2VSOut g2_vbo_vs", "fragment float4 g2_solid_fs",
+        "fragment G2FSOut g2_mrt_fs", "[[vertex_id]]", "[[stage_in]]",
+        "[[buffer(0)]]", "[[color(0)]]", "[[color(1)]]"
+    };
+    for (size_t i = 0; i < sizeof required / sizeof required[0]; i++) {
+        checks++;
+        if ([src rangeOfString:[NSString stringWithUTF8String:required[i]]].location != NSNotFound)
+            passed++;
+    }
+
+    printf("metal_native_render_g2_probe: MODE=self-test gpu_calls=0 state=%s checks=%d passed=%d\n",
+           passed == checks ? "ok" : "fail", checks, passed);
+    return passed == checks ? 0 : 1;
+}
+
+static int run_validate_source(void)
+{
+    NSString *src = kProbeShaderSource;
+    const char *required[] = {
+        "g2_vbo_vs", "g2_solid_fs", "g2_mrt_fs", "struct G2Vertex",
+        "struct G2VSOut", "struct G2FSOut", "[[vertex_id]]", "[[stage_in]]",
+        "[[buffer(0)]]", "[[color(0)]]", "[[color(1)]]", "float4 pos",
+        "float4 c0", "float4 c1"
+    };
+    int missing = 0;
+    for (size_t i = 0; i < sizeof required / sizeof required[0]; i++) {
+        if ([src rangeOfString:[NSString stringWithUTF8String:required[i]]].location == NSNotFound) {
+            printf("metal_native_render_g2_probe: MODE=validate-source gpu_calls=0 state=fail missing=%s\n",
+                   required[i]);
+            missing++;
+        }
+    }
+    if (missing != 0) return 1;
+    printf("metal_native_render_g2_probe: MODE=validate-source gpu_calls=0 state=ok shaders=3 tokens=%zu\n",
+           sizeof required / sizeof required[0]);
+    return 0;
+}
+
+static int live_main(void)
+{
+    printf("metal_native_render_g2_probe: MODE=live gpu_calls=0 state=starting\n");
+    print_env_summary();
+
+    const double total_t0 = now_ms();
+    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+    if (!device) {
+        printf("metal_native_render_g2_probe: FAIL error=no_metal_device gpu_calls=0\n");
+        return 4;
+    }
+    printf("device: %s\n", device.name ? device.name.UTF8String : "(unknown)");
+
+    NSError *err = nil;
+    id<MTLLibrary> library = [device newLibraryWithSource:kProbeShaderSource options:nil error:&err];
+    if (!library) {
+        printf("metal_native_render_g2_probe: FAIL error=library_compile detail=%s\n",
+               err ? err.localizedDescription.UTF8String : "unknown");
+        return 4;
+    }
+    id<MTLFunction> vs_fn = [library newFunctionWithName:[NSString stringWithUTF8String:kVertexShader]];
+    id<MTLFunction> solid_fn = [library newFunctionWithName:[NSString stringWithUTF8String:kSolidShader]];
+    id<MTLFunction> mrt_fn = [library newFunctionWithName:[NSString stringWithUTF8String:kMrtShader]];
+    if (!vs_fn || !solid_fn || !mrt_fn) {
+        printf("metal_native_render_g2_probe: FAIL error=missing_shader_function vs=%d solid=%d mrt=%d\n",
+               vs_fn ? 1 : 0, solid_fn ? 1 : 0, mrt_fn ? 1 : 0);
+        return 4;
+    }
+
+    id<MTLRenderPipelineState> pso_solid_rgba =
+        make_pipeline(device, vs_fn, solid_fn, 0, MTLPixelFormatRGBA8Unorm, MTLPixelFormatInvalid,
+                      @"g2_solid_rgba8", &err);
+    id<MTLRenderPipelineState> pso_solid_bgra =
+        make_pipeline(device, vs_fn, solid_fn, 0, MTLPixelFormatBGRA8Unorm, MTLPixelFormatInvalid,
+                      @"g2_solid_bgra8", &err);
+    id<MTLRenderPipelineState> pso_solid_depth =
+        make_depth_pipeline(device, vs_fn, solid_fn, MTLPixelFormatRGBA8Unorm,
+                            MTLPixelFormatDepth32Float, MTLPixelFormatInvalid, 0, MTLPixelFormatInvalid,
+                            @"g2_solid_d32f", &err);
+    id<MTLRenderPipelineState> pso_mrt_bg =
+        make_depth_pipeline(device, vs_fn, mrt_fn, MTLPixelFormatRGBA8Unorm,
+                            MTLPixelFormatDepth32Float_Stencil8, MTLPixelFormatDepth32Float_Stencil8,
+                            1, MTLPixelFormatRGBA8Unorm, @"g2_mrt_bg_plain", &err);
+    id<MTLRenderPipelineState> pso_mrt_depth =
+        make_depth_pipeline(device, vs_fn, mrt_fn, MTLPixelFormatRGBA8Unorm,
+                            MTLPixelFormatDepth32Float_Stencil8, MTLPixelFormatDepth32Float_Stencil8,
+                            1, MTLPixelFormatRGBA8Unorm, @"g2_mrt_depth_stencil", &err);
+    id<MTLRenderPipelineState> pso_solid_d16 =
+        make_depth_pipeline(device, vs_fn, solid_fn, MTLPixelFormatBGRA8Unorm,
+                            MTLPixelFormatDepth16Unorm, MTLPixelFormatInvalid,
+                            0, MTLPixelFormatInvalid, @"g2_solid_d16", &err);
+    if (!pso_solid_rgba || !pso_solid_bgra || !pso_solid_depth || !pso_mrt_bg ||
+        !pso_mrt_depth || !pso_solid_d16) {
+        printf("metal_native_render_g2_probe: FAIL error=pipeline_create detail=%s\n",
+               err ? err.localizedDescription.UTF8String : "unknown");
+        return 4;
+    }
+
+    id<MTLCommandQueue> queue = [device newCommandQueue];
+    if (!queue) {
+        printf("metal_native_render_g2_probe: FAIL error=no_command_queue\n");
+        return 4;
+    }
+
+    /* Color targets: buffer-backed linear RGBA8/BGRA8 surfaces (256B-aligned row pitch). */
+    id<MTLBuffer> rt_a_buf = alloc_shared_buffer(device, (NSUInteger)PROBE_BUF_BYTES);
+    id<MTLBuffer> rt_b_buf = alloc_shared_buffer(device, (NSUInteger)PROBE_BUF_BYTES);
+    id<MTLBuffer> rt_c_buf = alloc_shared_buffer(device, (NSUInteger)PROBE_BUF_BYTES);
+    id<MTLBuffer> rt_d_buf = alloc_shared_buffer(device, (NSUInteger)PROBE_BUF_BYTES);
+    id<MTLBuffer> rt_e_buf = alloc_shared_buffer(device, (NSUInteger)PROBE_BUF_BYTES);
+    id<MTLBuffer> rt_f_buf = alloc_shared_buffer(device, (NSUInteger)PROBE_BUF_BYTES);
+    id<MTLBuffer> rt_g_buf = alloc_shared_buffer(device, (NSUInteger)PROBE_BUF_BYTES);
+    id<MTLTexture> rt_a = make_buffer_texture(rt_a_buf, MTLPixelFormatRGBA8Unorm, PROBE_DIM, PROBE_DIM,
+                                              PROBE_ROW_PITCH, MTLTextureUsageRenderTarget);
+    id<MTLTexture> rt_b = make_buffer_texture(rt_b_buf, MTLPixelFormatRGBA8Unorm, PROBE_DIM, PROBE_DIM,
+                                              PROBE_ROW_PITCH, MTLTextureUsageRenderTarget);
+    id<MTLTexture> rt_c = make_buffer_texture(rt_c_buf, MTLPixelFormatRGBA8Unorm, PROBE_DIM, PROBE_DIM,
+                                              PROBE_ROW_PITCH, MTLTextureUsageRenderTarget);
+    id<MTLTexture> rt_d = make_buffer_texture(rt_d_buf, MTLPixelFormatRGBA8Unorm, PROBE_DIM, PROBE_DIM,
+                                              PROBE_ROW_PITCH, MTLTextureUsageRenderTarget);
+    id<MTLTexture> rt_e = make_buffer_texture(rt_e_buf, MTLPixelFormatRGBA8Unorm, PROBE_DIM, PROBE_DIM,
+                                              PROBE_ROW_PITCH, MTLTextureUsageRenderTarget);
+    id<MTLTexture> rt_f = make_buffer_texture(rt_f_buf, MTLPixelFormatRGBA8Unorm, PROBE_DIM, PROBE_DIM,
+                                              PROBE_ROW_PITCH, MTLTextureUsageRenderTarget);
+    id<MTLTexture> rt_g = make_buffer_texture(rt_g_buf, MTLPixelFormatBGRA8Unorm, PROBE_DIM, PROBE_DIM,
+                                              PROBE_ROW_PITCH, MTLTextureUsageRenderTarget);
+    id<MTLTexture> depth_a = make_ds_texture(device, MTLPixelFormatDepth32Float, PROBE_DIM, PROBE_DIM);
+    id<MTLTexture> combo_a = make_ds_texture(device, MTLPixelFormatDepth32Float_Stencil8, PROBE_DIM, PROBE_DIM);
+    id<MTLTexture> depth16_a = make_ds_texture(device, MTLPixelFormatDepth16Unorm, PROBE_DIM, PROBE_DIM);
+    if (!rt_a_buf || !rt_b_buf || !rt_c_buf || !rt_d_buf || !rt_e_buf || !rt_f_buf || !rt_g_buf ||
+        !rt_a || !rt_b || !rt_c || !rt_d || !rt_e || !rt_f || !rt_g ||
+        !depth_a || !combo_a || !depth16_a) {
+        printf("metal_native_render_g2_probe: FAIL error=texture_or_buffer_alloc\n");
+        return 4;
+    }
+
+    id<MTLDepthStencilState> ds_less_write =
+        make_ds_state(device, MTLCompareFunctionLess, YES, 0, MTLCompareFunctionAlways,
+                      MTLStencilOperationKeep, 0u, 0u, @"g2_ds_less_write");
+    id<MTLDepthStencilState> ds_bg =
+        make_ds_state(device, MTLCompareFunctionAlways, NO, 0, MTLCompareFunctionAlways,
+                      MTLStencilOperationKeep, 0u, 0u, @"g2_ds_bg");
+    id<MTLDepthStencilState> ds_stencil_mask =
+        make_ds_state(device, MTLCompareFunctionAlways, NO, 1, MTLCompareFunctionAlways,
+                      MTLStencilOperationReplace, 0xFFu, 0xFFu, @"g2_ds_stencil_mask");
+    id<MTLDepthStencilState> ds_stencil_test =
+        make_ds_state(device, MTLCompareFunctionAlways, NO, 1, MTLCompareFunctionEqual,
+                      MTLStencilOperationKeep, 0xFFu, 0x00u, @"g2_ds_stencil_test");
+    id<MTLDepthStencilState> ds_d16_passthrough =
+        make_ds_state(device, MTLCompareFunctionAlways, NO, 0, MTLCompareFunctionAlways,
+                      MTLStencilOperationKeep, 0u, 0u, @"g2_ds_d16_passthrough");
+    if (!ds_less_write || !ds_bg || !ds_stencil_mask || !ds_stencil_test || !ds_d16_passthrough) {
+        printf("metal_native_render_g2_probe: FAIL error=depth_stencil_state_create\n");
+        return 4;
+    }
+
+    const int rc1 = run_scene_vbo_triangle(queue, pso_solid_rgba, rt_a);
+    const int rc2a = run_scene_indexed_quad(queue, pso_solid_rgba, rt_b, 0);
+    const int rc2b = run_scene_indexed_quad(queue, pso_solid_rgba, rt_c, 1);
+    const int rc3 = run_scene_depth_d32f(queue, pso_solid_depth, rt_d, depth_a, ds_less_write);
+    const int rc4 = run_scene_stencil_mrt(queue, pso_mrt_bg, pso_mrt_depth, rt_e, rt_f, combo_a,
+                                          ds_bg, ds_stencil_mask, ds_stencil_test);
+    const int rc5 = run_scene_failclosed_d16_depth(queue, pso_solid_d16, rt_g, depth16_a, ds_d16_passthrough);
+
+    const double total_ms = now_ms() - total_t0;
+    const int rc_all[6] = { rc1, rc2a, rc2b, rc3, rc4, rc5 };
+    int passed = 0, setup_failed = 0;
+    for (int i = 0; i < 6; i++) {
+        if (rc_all[i] == 0) passed++;
+        if (rc_all[i] == 4) setup_failed = 1;
+    }
+    const int failed_checks = 6 - passed;
+    printf("summary: scenes=5 checks=6 passed=%d failed=%d pixels_each=%u target=%ux%u "
+           "elapsed_ms=%.3f gpu_calls=6\n",
+           passed, failed_checks, PROBE_PIXELS, PROBE_DIM, PROBE_DIM, total_ms);
+    if (setup_failed) return 4;
+    return failed_checks ? 1 : 0;
+}
+
+int main(int argc, char **argv)
+{
+    int want_help = 0, want_dry = 0, want_self = 0, want_validate = 0;
+    int want_live = 0, ack_live = 0;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
+            want_help = 1;
+        } else if (strcmp(argv[i], "--dry-run") == 0) {
+            want_dry = 1;
+        } else if (strcmp(argv[i], "--self-test") == 0) {
+            want_self = 1;
+        } else if (strcmp(argv[i], "--validate-source") == 0) {
+            want_validate = 1;
+        } else if (strcmp(argv[i], "--live") == 0) {
+            want_live = 1;
+        } else if (strcmp(argv[i], "--i-understand-live-gpu") == 0) {
+            ack_live = 1;
+        } else {
+            fprintf(stderr, "unknown argument: %s\n", argv[i]);
+            print_usage(argv[0]);
+            return 2;
+        }
+    }
+    if (want_help) {
+        print_usage(argv[0]);
+        return 0;
+    }
+    const int mode_count = want_dry + want_self + want_validate + want_live;
+    if (mode_count != 1) {
+        print_usage(argv[0]);
+        return 2;
+    }
+    if (!want_live && ack_live) {
+        fprintf(stderr, "--i-understand-live-gpu is only valid with --live\n");
+        return 2;
+    }
+    if (want_dry) {
+        print_dry_run();
+        return 0;
+    }
+    if (want_self) {
+        return run_self_test();
+    }
+    if (want_validate) {
+        return run_validate_source();
+    }
+    if (!ack_live) {
+        printf("metal_native_render_g2_probe: MODE=live gpu_calls=0 state=refused reason=missing_i_understand_live_gpu\n");
+        print_env_summary();
+        return 3;
+    }
+
+    @autoreleasepool {
+        return live_main();
+    }
+}
