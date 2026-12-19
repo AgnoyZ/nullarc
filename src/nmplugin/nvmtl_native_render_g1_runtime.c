@@ -71,6 +71,245 @@ static uint32_t g1_rt_rd32(const uint8_t *p)
     return v;
 }
 
+/* ---- P5-2 (Item 173) WindowServer 2D Compositor Blend / Scissor / Format Encoders ------------------------------- */
+
+int nvmtl_g1_runtime_mtl_write_mask_to_cb_target_mask(uint32_t mtl_write_mask, uint32_t *cb_target_mask_out)
+{
+    if (!cb_target_mask_out) return -1;
+    if ((mtl_write_mask & ~0xFu) != 0u) {
+        *cb_target_mask_out = 0u;
+        return -1;
+    }
+    /* Metal MTLColorWriteMask: Alpha=1, Blue=2, Green=4, Red=8
+     * GFX11 CB_TARGET_MASK:    Red=1,   Green=2, Blue=4, Alpha=8 (nibble 0). */
+    const uint32_t cb_mask = ((mtl_write_mask & 8u) >> 3) |
+                             ((mtl_write_mask & 4u) >> 1) |
+                             ((mtl_write_mask & 2u) << 1) |
+                             ((mtl_write_mask & 1u) << 3);
+    *cb_target_mask_out = cb_mask;
+    return 0;
+}
+
+static int g1_rt_is_dual_src_factor(uint32_t f)
+{
+    return (f >= NVMTL_G1_MTL_BLEND_SRC1_COLOR && f <= NVMTL_G1_MTL_BLEND_ONE_MINUS_SRC1_ALP);
+}
+
+static int g1_rt_is_const_color_factor(uint32_t f)
+{
+    return (f >= NVMTL_G1_MTL_BLEND_CONST_COLOR && f <= NVMTL_G1_MTL_BLEND_ONE_MINUS_CONST_ALP);
+}
+
+int nvmtl_g1_runtime_encode_blend_state(const nvmtl_g1_mtl_blend_desc *desc,
+                                        nvmtl_g1_compositor_blend_regs *out)
+{
+    if (!desc || !out) return -1;
+    memset(out, 0, sizeof *out);
+    out->mode = NVMTL_G1_COMP_BLEND_UNSUPPORTED;
+
+    if (desc->logic_op_enabled) return -1;
+
+    uint32_t cb_target_mask = 0u;
+    if (nvmtl_g1_runtime_mtl_write_mask_to_cb_target_mask(desc->mtl_write_mask, &cb_target_mask) != 0)
+        return -1;
+
+    const uint32_t cb_color_ctrl = NVMTL_S_028808_MODE(NVMTL_V_028808_CB_NORMAL) |
+                                   NVMTL_S_028808_ROP3(NVMTL_V_028808_ROP3_COPY);
+
+    if (!desc->blending_enabled) {
+        out->mode = NVMTL_G1_COMP_BLEND_REPLACE;
+        out->cb_blend0_control = 0u;
+        out->cb_color_control = cb_color_ctrl;
+        out->sx_mrt0_blend_opt =
+            NVMTL_S_028760_COLOR_COMB_FCN(NVMTL_V_028760_OPT_COMB_BLEND_DISABLED) |
+            NVMTL_S_028760_ALPHA_COMB_FCN(NVMTL_V_028760_OPT_COMB_BLEND_DISABLED);
+        out->cb_target_mask = cb_target_mask;
+        return 0;
+    }
+
+    /* Fail closed on dual-source, constant blend color, and non-ADD operations (MIN/MAX/SUBTRACT). */
+    if (g1_rt_is_dual_src_factor(desc->src_rgb) || g1_rt_is_dual_src_factor(desc->dst_rgb) ||
+        g1_rt_is_dual_src_factor(desc->src_alpha) || g1_rt_is_dual_src_factor(desc->dst_alpha))
+        return -1;
+    if (g1_rt_is_const_color_factor(desc->src_rgb) || g1_rt_is_const_color_factor(desc->dst_rgb) ||
+        g1_rt_is_const_color_factor(desc->src_alpha) || g1_rt_is_const_color_factor(desc->dst_alpha))
+        return -1;
+    if (desc->rgb_op != NVMTL_G1_MTL_BLEND_OP_ADD || desc->alpha_op != NVMTL_G1_MTL_BLEND_OP_ADD)
+        return -1;
+
+    /* 1. Source-over premultiplied: (ONE, ONE_MINUS_SRC_ALPHA, ADD) for RGB & Alpha. */
+    if (desc->src_rgb == NVMTL_G1_MTL_BLEND_ONE &&
+        desc->dst_rgb == NVMTL_G1_MTL_BLEND_ONE_MINUS_SRC_ALPHA &&
+        desc->src_alpha == NVMTL_G1_MTL_BLEND_ONE &&
+        desc->dst_alpha == NVMTL_G1_MTL_BLEND_ONE_MINUS_SRC_ALPHA) {
+        out->mode = NVMTL_G1_COMP_BLEND_PREMUL_SRCOVER;
+        out->cb_blend0_control =
+            NVMTL_S_028780_COLOR_SRCBLEND(NVMTL_V_028780_BLEND_ONE) |
+            NVMTL_S_028780_COLOR_COMB_FCN(NVMTL_V_028780_COMB_DST_PLUS_SRC) |
+            NVMTL_S_028780_COLOR_DESTBLEND(NVMTL_V_028780_BLEND_ONE_MINUS_SRC_ALPHA) |
+            NVMTL_S_028780_ALPHA_SRCBLEND(NVMTL_V_028780_BLEND_ONE) |
+            NVMTL_S_028780_ALPHA_COMB_FCN(NVMTL_V_028780_COMB_DST_PLUS_SRC) |
+            NVMTL_S_028780_ALPHA_DESTBLEND(NVMTL_V_028780_BLEND_ONE_MINUS_SRC_ALPHA) |
+            NVMTL_S_028780_SEPARATE_ALPHA_BLEND(1u) |
+            NVMTL_S_028780_ENABLE(1u);
+        out->cb_color_control = cb_color_ctrl;
+        out->sx_mrt0_blend_opt =
+            NVMTL_S_028760_COLOR_SRC_OPT(NVMTL_V_028760_BLEND_OPT_PRESERVE_ALL_IGNORE_NONE) |
+            NVMTL_S_028760_COLOR_DST_OPT(NVMTL_V_028760_BLEND_OPT_PRESERVE_A0_IGNORE_A1) |
+            NVMTL_S_028760_COLOR_COMB_FCN(NVMTL_V_028760_OPT_COMB_ADD) |
+            NVMTL_S_028760_ALPHA_SRC_OPT(NVMTL_V_028760_BLEND_OPT_PRESERVE_ALL_IGNORE_NONE) |
+            NVMTL_S_028760_ALPHA_DST_OPT(NVMTL_V_028760_BLEND_OPT_PRESERVE_A0_IGNORE_A1) |
+            NVMTL_S_028760_ALPHA_COMB_FCN(NVMTL_V_028760_OPT_COMB_ADD);
+        out->cb_target_mask = cb_target_mask;
+        return 0;
+    }
+
+    /* 2. Straight alpha: RGB=(SRC_ALPHA, ONE_MINUS_SRC_ALPHA, ADD),
+     *    Alpha=(ONE|SRC_ALPHA, ONE_MINUS_SRC_ALPHA, ADD). */
+    if (desc->src_rgb == NVMTL_G1_MTL_BLEND_SRC_ALPHA &&
+        desc->dst_rgb == NVMTL_G1_MTL_BLEND_ONE_MINUS_SRC_ALPHA &&
+        (desc->src_alpha == NVMTL_G1_MTL_BLEND_ONE || desc->src_alpha == NVMTL_G1_MTL_BLEND_SRC_ALPHA) &&
+        desc->dst_alpha == NVMTL_G1_MTL_BLEND_ONE_MINUS_SRC_ALPHA) {
+        const uint32_t alpha_src = (desc->src_alpha == NVMTL_G1_MTL_BLEND_SRC_ALPHA)
+                                       ? NVMTL_V_028780_BLEND_SRC_ALPHA
+                                       : NVMTL_V_028780_BLEND_ONE;
+        const uint32_t alpha_src_opt = (desc->src_alpha == NVMTL_G1_MTL_BLEND_SRC_ALPHA)
+                                           ? NVMTL_V_028760_BLEND_OPT_PRESERVE_A1_IGNORE_A0
+                                           : NVMTL_V_028760_BLEND_OPT_PRESERVE_ALL_IGNORE_NONE;
+        out->mode = NVMTL_G1_COMP_BLEND_STRAIGHT_ALPHA;
+        out->cb_blend0_control =
+            NVMTL_S_028780_COLOR_SRCBLEND(NVMTL_V_028780_BLEND_SRC_ALPHA) |
+            NVMTL_S_028780_COLOR_COMB_FCN(NVMTL_V_028780_COMB_DST_PLUS_SRC) |
+            NVMTL_S_028780_COLOR_DESTBLEND(NVMTL_V_028780_BLEND_ONE_MINUS_SRC_ALPHA) |
+            NVMTL_S_028780_ALPHA_SRCBLEND(alpha_src) |
+            NVMTL_S_028780_ALPHA_COMB_FCN(NVMTL_V_028780_COMB_DST_PLUS_SRC) |
+            NVMTL_S_028780_ALPHA_DESTBLEND(NVMTL_V_028780_BLEND_ONE_MINUS_SRC_ALPHA) |
+            NVMTL_S_028780_SEPARATE_ALPHA_BLEND(1u) |
+            NVMTL_S_028780_ENABLE(1u);
+        out->cb_color_control = cb_color_ctrl;
+        out->sx_mrt0_blend_opt =
+            NVMTL_S_028760_COLOR_SRC_OPT(NVMTL_V_028760_BLEND_OPT_PRESERVE_A1_IGNORE_A0) |
+            NVMTL_S_028760_COLOR_DST_OPT(NVMTL_V_028760_BLEND_OPT_PRESERVE_A0_IGNORE_A1) |
+            NVMTL_S_028760_COLOR_COMB_FCN(NVMTL_V_028760_OPT_COMB_ADD) |
+            NVMTL_S_028760_ALPHA_SRC_OPT(alpha_src_opt) |
+            NVMTL_S_028760_ALPHA_DST_OPT(NVMTL_V_028760_BLEND_OPT_PRESERVE_A0_IGNORE_A1) |
+            NVMTL_S_028760_ALPHA_COMB_FCN(NVMTL_V_028760_OPT_COMB_ADD);
+        out->cb_target_mask = cb_target_mask;
+        return 0;
+    }
+
+    /* 3. Additive: (ONE, ONE, ADD) for RGB & Alpha. */
+    if (desc->src_rgb == NVMTL_G1_MTL_BLEND_ONE &&
+        desc->dst_rgb == NVMTL_G1_MTL_BLEND_ONE &&
+        desc->src_alpha == NVMTL_G1_MTL_BLEND_ONE &&
+        desc->dst_alpha == NVMTL_G1_MTL_BLEND_ONE) {
+        out->mode = NVMTL_G1_COMP_BLEND_ADDITIVE;
+        out->cb_blend0_control =
+            NVMTL_S_028780_COLOR_SRCBLEND(NVMTL_V_028780_BLEND_ONE) |
+            NVMTL_S_028780_COLOR_COMB_FCN(NVMTL_V_028780_COMB_DST_PLUS_SRC) |
+            NVMTL_S_028780_COLOR_DESTBLEND(NVMTL_V_028780_BLEND_ONE) |
+            NVMTL_S_028780_ALPHA_SRCBLEND(NVMTL_V_028780_BLEND_ONE) |
+            NVMTL_S_028780_ALPHA_COMB_FCN(NVMTL_V_028780_COMB_DST_PLUS_SRC) |
+            NVMTL_S_028780_ALPHA_DESTBLEND(NVMTL_V_028780_BLEND_ONE) |
+            NVMTL_S_028780_SEPARATE_ALPHA_BLEND(1u) |
+            NVMTL_S_028780_ENABLE(1u);
+        out->cb_color_control = cb_color_ctrl;
+        out->sx_mrt0_blend_opt =
+            NVMTL_S_028760_COLOR_SRC_OPT(NVMTL_V_028760_BLEND_OPT_PRESERVE_ALL_IGNORE_NONE) |
+            NVMTL_S_028760_COLOR_DST_OPT(NVMTL_V_028760_BLEND_OPT_PRESERVE_ALL_IGNORE_NONE) |
+            NVMTL_S_028760_COLOR_COMB_FCN(NVMTL_V_028760_OPT_COMB_ADD) |
+            NVMTL_S_028760_ALPHA_SRC_OPT(NVMTL_V_028760_BLEND_OPT_PRESERVE_ALL_IGNORE_NONE) |
+            NVMTL_S_028760_ALPHA_DST_OPT(NVMTL_V_028760_BLEND_OPT_PRESERVE_ALL_IGNORE_NONE) |
+            NVMTL_S_028760_ALPHA_COMB_FCN(NVMTL_V_028760_OPT_COMB_ADD);
+        out->cb_target_mask = cb_target_mask;
+        return 0;
+    }
+
+    return -1;
+}
+
+int nvmtl_g1_runtime_encode_scissor_regs(const nvmtl_g1_scissor *sc, uint32_t rt_w, uint32_t rt_h,
+                                         nvmtl_g1_compositor_scissor_regs *out)
+{
+    if (!out || rt_w == 0u || rt_h == 0u ||
+        rt_w > NVMTL_GFX11_RT_MAX_DIM || rt_h > NVMTL_GFX11_RT_MAX_DIM)
+        return -1;
+    memset(out, 0, sizeof *out);
+
+    uint64_t x0 = sc ? (uint64_t)sc->x : 0ull;
+    uint64_t y0 = sc ? (uint64_t)sc->y : 0ull;
+    uint64_t x1 = sc ? ((uint64_t)sc->x + (uint64_t)sc->width) : (uint64_t)rt_w;
+    uint64_t y1 = sc ? ((uint64_t)sc->y + (uint64_t)sc->height) : (uint64_t)rt_h;
+
+    if (x0 > (uint64_t)rt_w) x0 = (uint64_t)rt_w;
+    if (y0 > (uint64_t)rt_h) y0 = (uint64_t)rt_h;
+    if (x1 > (uint64_t)rt_w) x1 = (uint64_t)rt_w;
+    if (y1 > (uint64_t)rt_h) y1 = (uint64_t)rt_h;
+    if (x1 < x0) x1 = x0;
+    if (y1 < y0) y1 = y0;
+
+    out->x0 = (uint32_t)x0;
+    out->y0 = (uint32_t)y0;
+    out->x1 = (uint32_t)x1;
+    out->y1 = (uint32_t)y1;
+    out->pa_sc_generic_scissor_tl = NVMTL_G1_SCISSOR_TL(out->x0, out->y0);
+    out->pa_sc_generic_scissor_br = NVMTL_G1_SCISSOR_BR(out->x1, out->y1);
+    out->is_empty = (out->x1 <= out->x0 || out->y1 <= out->y0) ? 1 : 0;
+    return 0;
+}
+
+int nvmtl_g1_runtime_encode_cb0_format(nvmtl_g1_pixel_format fmt,
+                                       uint32_t spi_shader_col_format,
+                                       nvmtl_g1_compositor_cb0_format_regs *out)
+{
+    if (!out) return -1;
+    memset(out, 0, sizeof *out);
+
+    uint32_t num_type = NVMTL_G1_V_028C70_NUMBER_UNORM;
+    uint32_t comp_swap = NVMTL_V_028C70_SWAP_STD;
+    int is_srgb = 0;
+    int is_bgra = 0;
+
+    switch (fmt) {
+    case NVMTL_G1_FMT_BGRA8_UNORM:
+        num_type = NVMTL_G1_V_028C70_NUMBER_UNORM;
+        comp_swap = NVMTL_V_028C70_SWAP_ALT;
+        is_bgra = 1;
+        break;
+    case NVMTL_G1_FMT_RGBA8_UNORM:
+        num_type = NVMTL_G1_V_028C70_NUMBER_UNORM;
+        comp_swap = NVMTL_V_028C70_SWAP_STD;
+        break;
+    case NVMTL_G1_FMT_BGRA8_SRGB:
+        num_type = NVMTL_G1_V_028C70_NUMBER_SRGB;
+        comp_swap = NVMTL_V_028C70_SWAP_ALT;
+        is_srgb = 1;
+        is_bgra = 1;
+        break;
+    case NVMTL_G1_FMT_RGBA8_SRGB:
+        num_type = NVMTL_G1_V_028C70_NUMBER_SRGB;
+        comp_swap = NVMTL_V_028C70_SWAP_STD;
+        is_srgb = 1;
+        break;
+    default:
+        return -1;
+    }
+
+    const int is_fp16 = ((spi_shader_col_format & 0xFu) == NVMTL_V_028714_SPI_SHADER_FP16_ABGR);
+    out->cb_color0_info = NVMTL_S_028C70_FORMAT_GFX11(NVMTL_G1_V_028C70_COLOR_8_8_8_8) |
+                          NVMTL_S_028C70_NUMBER_TYPE(num_type) |
+                          NVMTL_S_028C70_COMP_SWAP(comp_swap) |
+                          NVMTL_S_028C70_BLEND_CLAMP(1u) |
+                          NVMTL_S_028C70_SIMPLE_FLOAT(1u);
+    out->sx_ps_downconvert = is_fp16 ? NVMTL_G1_V_028754_SX_RT_EXPORT_8_8_8_8
+                                     : NVMTL_G1_V_028754_SX_RT_EXPORT_NO_CONV;
+    /* Per Mesa ac_formats.c:881: NUMBER_SRGB leaves sx_blend_opt_epsilon == 0. */
+    out->sx_blend_opt_epsilon = (is_fp16 && !is_srgb) ? NVMTL_G1_V_028758_8BIT_FORMAT_0_5 : 0u;
+    out->is_srgb = is_srgb;
+    out->is_bgra = is_bgra;
+    return 0;
+}
+
 /* ---- Runtime Gate ---------------------------------------------------------------------------------------------- */
 
 static pthread_mutex_t g1_rt_gate_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -773,6 +1012,8 @@ int nvmtl_g1_runtime_validate_ib_invariants(const uint32_t *ib, size_t ndw,
 
 typedef struct {
     nvmtl_g1_pipeline_desc desc;
+    int has_mtl_blend;
+    nvmtl_g1_mtl_blend_desc mtl_blend;
     char *vs_air;
     char *ps_air;
 } g1_rt_pipeline;
@@ -919,10 +1160,11 @@ void nvmtl_g1_runtime_capture_set_color0(nvmtl_g1_runtime_capture *cap,
         g1_rt_capture_add_poison(cap, c.surface.vmid_a_va, c.surface.alloc_bytes);
 }
 
-void nvmtl_g1_runtime_capture_set_pipeline(nvmtl_g1_runtime_capture *cap,
-                                           const nvmtl_g1_pipeline_desc *pipe,
-                                           const char *vs_air,
-                                           const char *ps_air)
+void nvmtl_g1_runtime_capture_set_pipeline_blend(nvmtl_g1_runtime_capture *cap,
+                                                 const nvmtl_g1_pipeline_desc *pipe,
+                                                 const nvmtl_g1_mtl_blend_desc *blend_desc,
+                                                 const char *vs_air,
+                                                 const char *ps_air)
 {
     if (!cap || cap->finalized) return;
     if (!pipe) {
@@ -933,8 +1175,15 @@ void nvmtl_g1_runtime_capture_set_pipeline(nvmtl_g1_runtime_capture *cap,
     }
     const char *vair = vs_air ? vs_air : "";
     const char *pair = ps_air ? ps_air : "";
+    const int has_b = blend_desc ? 1 : 0;
+    nvmtl_g1_mtl_blend_desc bnorm;
+    memset(&bnorm, 0, sizeof bnorm);
+    if (blend_desc) bnorm = *blend_desc;
+
     for (uint32_t i = 0; i < cap->n_pipes; i++) {
         if (memcmp(&cap->pipes[i].desc, pipe, sizeof(*pipe)) == 0 &&
+            cap->pipes[i].has_mtl_blend == has_b &&
+            (!has_b || memcmp(&cap->pipes[i].mtl_blend, &bnorm, sizeof bnorm) == 0) &&
             strcmp(cap->pipes[i].vs_air, vair) == 0 &&
             strcmp(cap->pipes[i].ps_air, pair) == 0) {
             cap->cur_pipe = *pipe;
@@ -964,12 +1213,22 @@ void nvmtl_g1_runtime_capture_set_pipeline(nvmtl_g1_runtime_capture *cap,
     }
     g1_rt_pipeline *e = &cap->pipes[cap->n_pipes];
     e->desc = *pipe;
+    e->has_mtl_blend = has_b;
+    e->mtl_blend = bnorm;
     e->vs_air = vcopy;
     e->ps_air = pcopy;
     cap->cur_pipe = *pipe;
     cap->cur_pipe_idx = cap->n_pipes;
     cap->has_pipeline = 1;
     cap->n_pipes++;
+}
+
+void nvmtl_g1_runtime_capture_set_pipeline(nvmtl_g1_runtime_capture *cap,
+                                           const nvmtl_g1_pipeline_desc *pipe,
+                                           const char *vs_air,
+                                           const char *ps_air)
+{
+    nvmtl_g1_runtime_capture_set_pipeline_blend(cap, pipe, NULL, vs_air, ps_air);
 }
 
 void nvmtl_g1_runtime_capture_set_depth_stencil(nvmtl_g1_runtime_capture *cap,
@@ -1401,6 +1660,130 @@ static uint64_t g1_rt_exec_err_to_mask(nvmtl_g1_exec_status st, uint64_t fallbac
     }
 }
 
+/* Helper: derive an nvmtl_g1_compositor_blend_regs from a captured draw/pipeline.
+ * When the pipeline was registered with nvmtl_g1_runtime_capture_set_pipeline_blend(),
+ * encode directly from the raw Metal descriptor (supports Replace, Premul SrcOver,
+ * Straight Alpha, Additive, and partial writeMask; fails closed on unsupported blends).
+ * Otherwise, map the legacy nvmtl_g1_pipeline_desc.blend + color_write_mask. */
+static int g1_rt_resolve_draw_blend(const nvmtl_g1_draw_desc *d,
+                                    const g1_rt_pipeline *p,
+                                    nvmtl_g1_compositor_blend_regs *out)
+{
+    if (!d || !p || !out) return -1;
+    if (p->has_mtl_blend) {
+        return nvmtl_g1_runtime_encode_blend_state(&p->mtl_blend, out);
+    }
+    nvmtl_g1_mtl_blend_desc bd;
+    memset(&bd, 0, sizeof bd);
+    bd.mtl_write_mask = (uint32_t)d->pipeline.color_write_mask;
+    bd.rgb_op = NVMTL_G1_MTL_BLEND_OP_ADD;
+    bd.alpha_op = NVMTL_G1_MTL_BLEND_OP_ADD;
+    switch (d->pipeline.blend) {
+    case NVMTL_G1_BLEND_OPAQUE:
+        bd.blending_enabled = 0;
+        break;
+    case NVMTL_G1_BLEND_PREMUL_SRCOVER:
+        bd.blending_enabled = 1;
+        bd.src_rgb = NVMTL_G1_MTL_BLEND_ONE;
+        bd.dst_rgb = NVMTL_G1_MTL_BLEND_ONE_MINUS_SRC_ALPHA;
+        bd.src_alpha = NVMTL_G1_MTL_BLEND_ONE;
+        bd.dst_alpha = NVMTL_G1_MTL_BLEND_ONE_MINUS_SRC_ALPHA;
+        break;
+    case NVMTL_G1_BLEND_SRC_ALPHA_OVER:
+        bd.blending_enabled = 1;
+        bd.src_rgb = NVMTL_G1_MTL_BLEND_SRC_ALPHA;
+        bd.dst_rgb = NVMTL_G1_MTL_BLEND_ONE_MINUS_SRC_ALPHA;
+        bd.src_alpha = NVMTL_G1_MTL_BLEND_ONE;
+        bd.dst_alpha = NVMTL_G1_MTL_BLEND_ONE_MINUS_SRC_ALPHA;
+        break;
+    default:
+        return -1;
+    }
+    return nvmtl_g1_runtime_encode_blend_state(&bd, out);
+}
+
+/* Helper: rewrite an emitted G1a IB to apply per-draw P5-2 compositor extensions
+ * (CB_BLEND0_CONTROL, SX_MRT0_BLEND_OPT, CB_TARGET_MASK, and clamped PA_SC_*_SCISSOR_TL/BR)
+ * while preserving every other GFX11 packet, cold VRS/sample-loc reset, and inter-draw barrier.
+ * Expects exec_draw_count draws in src_ib (same order as draw_regs[0..exec_draw_count-1]). */
+static int g1_rt_patch_compositor_ib(const uint32_t *src_ib, size_t src_ndw,
+                                     const nvmtl_g1_compositor_blend_regs *draw_blends,
+                                     const nvmtl_g1_compositor_scissor_regs *draw_scissors,
+                                     uint32_t draw_count,
+                                     uint32_t *dst_ib, size_t dst_cap, size_t *dst_ndw_out)
+{
+    if (!src_ib || !dst_ib || !dst_ndw_out || !draw_blends || !draw_scissors) return -1;
+    size_t pos = 0u;
+    size_t out = 0u;
+    uint32_t draw_idx = 0u;
+
+    while (pos < src_ndw) {
+        const uint32_t hdr = src_ib[pos];
+        const uint32_t op = (hdr >> 8) & 0xFFu;
+        const uint32_t count_field = (hdr >> 16) & 0x3FFFu;
+        const uint32_t payload_dw = (op == NVMTL_GFX11_PKT3_NOP && count_field == 0x3FFFu) ? 0u : (count_field + 1u);
+        const size_t pkt_dw = 1u + (size_t)payload_dw;
+        if (pkt_dw > src_ndw - pos) return -1;
+
+        int handled = 0;
+        if (op == NVMTL_GFX11_PKT3_SET_CONTEXT_REG && payload_dw >= 2u && draw_idx < draw_count) {
+            const uint32_t reg_idx = src_ib[pos + 1u] & 0xFFFFu;
+            const uint32_t nvals = payload_dw - 1u;
+            const uint32_t base_reg = NVMTL_GFX11_CONTEXT_REG_BASE + (reg_idx << 2);
+
+            if (nvals == 1u && base_reg == NVMTL_R_028780_CB_BLEND0_CONTROL) {
+                /* Emit updated CB_BLEND0_CONTROL + per-draw CB_TARGET_MASK. */
+                if (out + 6u > dst_cap) return -1;
+                dst_ib[out++] = NVMTL_GFX11_PKT3_HDR(NVMTL_GFX11_PKT3_SET_CONTEXT_REG, 2u);
+                dst_ib[out++] = NVMTL_GFX11_CTX_IDX(NVMTL_R_028780_CB_BLEND0_CONTROL);
+                dst_ib[out++] = draw_blends[draw_idx].cb_blend0_control;
+                dst_ib[out++] = NVMTL_GFX11_PKT3_HDR(NVMTL_GFX11_PKT3_SET_CONTEXT_REG, 2u);
+                dst_ib[out++] = NVMTL_GFX11_CTX_IDX(NVMTL_R_028238_CB_TARGET_MASK);
+                dst_ib[out++] = draw_blends[draw_idx].cb_target_mask;
+                handled = 1;
+            } else if (nvals == 1u && base_reg == NVMTL_R_028760_SX_MRT0_BLEND_OPT) {
+                if (out + 3u > dst_cap) return -1;
+                dst_ib[out++] = NVMTL_GFX11_PKT3_HDR(NVMTL_GFX11_PKT3_SET_CONTEXT_REG, 2u);
+                dst_ib[out++] = NVMTL_GFX11_CTX_IDX(NVMTL_R_028760_SX_MRT0_BLEND_OPT);
+                dst_ib[out++] = draw_blends[draw_idx].sx_mrt0_blend_opt;
+                handled = 1;
+            } else if (nvals == 2u &&
+                       (base_reg == NVMTL_R_028204_PA_SC_WINDOW_SCISSOR_TL ||
+                        base_reg == NVMTL_R_028240_PA_SC_GENERIC_SCISSOR_TL ||
+                        base_reg == NVMTL_R_028250_PA_SC_VPORT_SCISSOR_0_TL)) {
+                /* Only patch per-draw scissor writes (preamble writes generic scissor before CB0,
+                 * where value is 0x80000000 / 16384x16384). Detect per-draw writes after CB0
+                 * by matching WINDOW/VPORT or non-16384 GENERIC. */
+                const int is_preamble_gen = (base_reg == NVMTL_R_028240_PA_SC_GENERIC_SCISSOR_TL &&
+                                             src_ib[pos + 2u] == (1u << 31) &&
+                                             src_ib[pos + 3u] == (16384u | (16384u << 16)));
+                if (!is_preamble_gen) {
+                    if (out + 4u > dst_cap) return -1;
+                    dst_ib[out++] = NVMTL_GFX11_PKT3_HDR(NVMTL_GFX11_PKT3_SET_CONTEXT_REG, 3u);
+                    dst_ib[out++] = src_ib[pos + 1u];
+                    dst_ib[out++] = draw_scissors[draw_idx].pa_sc_generic_scissor_tl;
+                    dst_ib[out++] = draw_scissors[draw_idx].pa_sc_generic_scissor_br;
+                    handled = 1;
+                }
+            }
+        }
+
+        if (!handled) {
+            if (out + pkt_dw > dst_cap) return -1;
+            memcpy(dst_ib + out, src_ib + pos, pkt_dw * sizeof(uint32_t));
+            out += pkt_dw;
+        }
+        if (op == NVMTL_GFX11_PKT3_DRAW_INDEX_AUTO) {
+            draw_idx++;
+        }
+        pos += pkt_dw;
+    }
+
+    if (draw_idx != draw_count) return -1;
+    *dst_ndw_out = out;
+    return 0;
+}
+
 int nvmtl_g1_runtime_encode_and_submit(const nvmtl_g1_runtime_capture *cap,
                                        const nvmtl_g1_runtime_submit_io *io,
                                        nvmtl_g1_runtime_submit_result *res_out)
@@ -1414,7 +1797,12 @@ int nvmtl_g1_runtime_encode_and_submit(const nvmtl_g1_runtime_capture *cap,
 
     uint64_t fail_mask = NVMTL_G1_FB_NULL_OR_MALFORMED;
     uint32_t *ib_buf = NULL;
+    uint32_t *patched_ib = NULL;
     nvmtl_g1_exec_draw_aux *aux = NULL;
+    nvmtl_g1_draw_desc *exec_draws = NULL;
+    nvmtl_g1_compositor_blend_regs *draw_blends = NULL;
+    nvmtl_g1_compositor_scissor_regs *draw_scissors = NULL;
+    uint32_t *draw_src_idx = NULL;
     nvmtl_g1_runtime_compiled_shader vs_c, solid_c, tex_c;
     memset(&vs_c, 0, sizeof vs_c);
     memset(&solid_c, 0, sizeof solid_c);
@@ -1443,10 +1831,105 @@ int nvmtl_g1_runtime_encode_and_submit(const nvmtl_g1_runtime_capture *cap,
         fail_mask = NVMTL_G1_FB_NULL_OR_MALFORMED;
         goto fail;
     }
+    if (cap->draw_count == 0u || cap->draw_count > NVMTL_G1_MAX_DRAWS_PER_PASS) {
+        fail_mask = NVMTL_G1_FB_NULL_OR_MALFORMED;
+        goto fail;
+    }
 
+    /* 1. Validate color target format & pass-level invariants first so unsupported formats/MSAA/depth
+     *    always report their exact fallback reason before per-draw blend/scissor refinement. */
     nvmtl_g1_render_pass_desc pass = cap->pass;
-    pass.draws = (cap->draw_count > 0u) ? cap->draws : NULL;
-    pass.draw_count = cap->draw_overflow ? (NVMTL_G1_MAX_DRAWS_PER_PASS + 1u) : cap->draw_count;
+    pass.draws = (cap->draw_count > 0u) ? (nvmtl_g1_draw_desc *)cap->draws : NULL;
+    pass.draw_count = cap->draw_count;
+
+    const nvmtl_g1_surface_desc *rt_surf = &cap->pass.color[0].surface;
+    const uint32_t rt_w = (cap->pass.render_target_width > 0u) ? cap->pass.render_target_width : rt_surf->width;
+    const uint32_t rt_h = (cap->pass.render_target_height > 0u) ? cap->pass.render_target_height : rt_surf->height;
+
+    exec_draws = (nvmtl_g1_draw_desc *)calloc(cap->draw_count, sizeof *exec_draws);
+    draw_blends = (nvmtl_g1_compositor_blend_regs *)calloc(cap->draw_count, sizeof *draw_blends);
+    draw_scissors = (nvmtl_g1_compositor_scissor_regs *)calloc(cap->draw_count, sizeof *draw_scissors);
+    draw_src_idx = (uint32_t *)calloc(cap->draw_count, sizeof *draw_src_idx);
+    if (!exec_draws || !draw_blends || !draw_scissors || !draw_src_idx) {
+        fail_mask = NVMTL_G1_FB_NULL_OR_MALFORMED;
+        goto fail;
+    }
+
+    int need_compositor_patch = 0;
+    uint32_t active_draws = 0u;
+    int saw_unsupported_blend = 0;
+    for (uint32_t i = 0u; i < cap->draw_count; i++) {
+        const nvmtl_g1_draw_desc *d = &cap->draws[i];
+        const uint32_t pi = cap->draw_pipe_idx[i];
+        if (pi >= cap->n_pipes) {
+            fail_mask = NVMTL_G1_FB_UNSUPPORTED_SHADER;
+            goto fail;
+        }
+        const g1_rt_pipeline *p = &cap->pipes[pi];
+
+        nvmtl_g1_compositor_blend_regs bregs;
+        if (g1_rt_resolve_draw_blend(d, p, &bregs) != 0) {
+            saw_unsupported_blend = 1;
+            memset(&bregs, 0, sizeof bregs);
+            bregs.mode = NVMTL_G1_COMP_BLEND_UNSUPPORTED;
+        }
+        /* Validate & clamp scissor against RT bounds (overflow-safe). */
+        nvmtl_g1_compositor_scissor_regs sregs;
+        if (rt_w > 0u && rt_h > 0u && rt_w <= NVMTL_GFX11_RT_MAX_DIM && rt_h <= NVMTL_GFX11_RT_MAX_DIM) {
+            if (nvmtl_g1_runtime_encode_scissor_regs(d->has_scissor ? &d->scissor : NULL,
+                                                     rt_w, rt_h, &sregs) != 0) {
+                fail_mask = NVMTL_G1_FB_UNSUPPORTED_LAYOUT;
+                goto fail;
+            }
+            if (sregs.is_empty) {
+                /* Zero-area scissor draw is a clean no-op; skip emitting it. */
+                continue;
+            }
+        } else {
+            memset(&sregs, 0, sizeof sregs);
+        }
+
+        nvmtl_g1_draw_desc nd = *d;
+        if (!saw_unsupported_blend) {
+            /* If P5-2 extended blend (Additive, straight alpha with alpha_src=SRC_ALPHA) or partial
+             * writeMask is used, normalize the classifier copy to a G1a-accepted blend/mask so
+             * nvmtl_g1_classify_pass() still validates every other invariant (surface, tiling,
+             * MSAA, depth, primitive, sampler, format) and then g1_rt_patch_compositor_ib() writes
+             * the exact GFX11 CB_BLEND0_CONTROL, SX_MRT0_BLEND_OPT, and CB_TARGET_MASK. */
+            const int is_ext_blend = (bregs.mode == NVMTL_G1_COMP_BLEND_ADDITIVE) ||
+                                     (bregs.mode == NVMTL_G1_COMP_BLEND_STRAIGHT_ALPHA &&
+                                      p->has_mtl_blend && p->mtl_blend.src_alpha == NVMTL_G1_MTL_BLEND_SRC_ALPHA);
+            const int is_partial_mask = (bregs.cb_target_mask != 0xFu);
+            if (is_ext_blend || is_partial_mask || d->has_scissor) {
+                need_compositor_patch = 1;
+            }
+            if (bregs.mode == NVMTL_G1_COMP_BLEND_ADDITIVE) {
+                nd.pipeline.blend = NVMTL_G1_BLEND_PREMUL_SRCOVER;
+            } else if (bregs.mode == NVMTL_G1_COMP_BLEND_STRAIGHT_ALPHA) {
+                nd.pipeline.blend = NVMTL_G1_BLEND_SRC_ALPHA_OVER;
+            } else if (bregs.mode == NVMTL_G1_COMP_BLEND_PREMUL_SRCOVER) {
+                nd.pipeline.blend = NVMTL_G1_BLEND_PREMUL_SRCOVER;
+            } else {
+                nd.pipeline.blend = NVMTL_G1_BLEND_OPAQUE;
+            }
+            nd.pipeline.color_write_mask = 0xFu;
+        }
+
+        exec_draws[active_draws] = nd;
+        draw_blends[active_draws] = bregs;
+        draw_scissors[active_draws] = sregs;
+        draw_src_idx[active_draws] = i;
+        active_draws++;
+    }
+
+    if (active_draws == 0u) {
+        /* All draws had empty/zero-area scissors: fail closed cleanly without submitting an empty IB. */
+        fail_mask = NVMTL_G1_FB_UNSUPPORTED_LAYOUT;
+        goto fail;
+    }
+
+    pass.draws = exec_draws;
+    pass.draw_count = active_draws;
 
     nvmtl_g1_gate_config gate = rg.gate;
     nvmtl_g1_pass_verdict verdict;
@@ -1455,6 +1938,11 @@ int nvmtl_g1_runtime_encode_and_submit(const nvmtl_g1_runtime_capture *cap,
     res_out->verdict = verdict;
     if (!verdict.eligible || !verdict.execute_native || verdict.fallback_mask != NVMTL_G1_FB_NONE) {
         fail_mask = verdict.fallback_mask ? verdict.fallback_mask : NVMTL_G1_FB_GATE_DISABLED;
+        if (saw_unsupported_blend) fail_mask |= NVMTL_G1_FB_UNSUPPORTED_BLEND;
+        goto fail;
+    }
+    if (saw_unsupported_blend) {
+        fail_mask = NVMTL_G1_FB_UNSUPPORTED_BLEND;
         goto fail;
     }
     /* The offscreen runtime path executes G1a archetypes only. Even when NVMTL_RENDER_ALLOW_G1B=1
@@ -1465,6 +1953,14 @@ int nvmtl_g1_runtime_encode_and_submit(const nvmtl_g1_runtime_capture *cap,
             (pass.color[0].surface.format == NVMTL_G1_FMT_BGR10A2_UNORM ||
              pass.color[0].surface.format == NVMTL_G1_FMT_RGBA16_FLOAT))
             fail_mask = NVMTL_G1_FB_UNSUPPORTED_FMT;
+        goto fail;
+    }
+    /* Explicit CB0 format validation for the 4 supported 8-bit UNORM/sRGB targets. */
+    nvmtl_g1_compositor_cb0_format_regs cb0_fmt_check;
+    if (nvmtl_g1_runtime_encode_cb0_format(pass.color[0].surface.format,
+                                           NVMTL_V_028714_SPI_SHADER_FP16_ABGR,
+                                           &cb0_fmt_check) != 0) {
+        fail_mask = NVMTL_G1_FB_UNSUPPORTED_FMT;
         goto fail;
     }
     if (verdict.requires_clear_draw) {
@@ -1484,14 +1980,15 @@ int nvmtl_g1_runtime_encode_and_submit(const nvmtl_g1_runtime_capture *cap,
         goto fail;
     }
 
-    /* 1. Shader analysis across all draws: only G1a solid-fill and 1-texture quad archetypes. */
+    /* 1. Shader analysis across all active draws: only G1a solid-fill and 1-texture quad archetypes. */
     const char *vs_air = NULL;
     const char *solid_air = NULL;
     const char *tex_air = NULL;
     int need_solid = 0, need_tex = 0;
     for (uint32_t i = 0u; i < pass.draw_count; i++) {
         const nvmtl_g1_draw_desc *d = &pass.draws[i];
-        const uint32_t pi = cap->draw_pipe_idx[i];
+        const uint32_t orig_i = draw_src_idx[i];
+        const uint32_t pi = cap->draw_pipe_idx[orig_i];
         if (pi >= cap->n_pipes) {
             fail_mask = NVMTL_G1_FB_UNSUPPORTED_SHADER;
             goto fail;
@@ -1623,6 +2120,7 @@ int nvmtl_g1_runtime_encode_and_submit(const nvmtl_g1_runtime_capture *cap,
     const int vs_needs_ubo = (vs_c.user_sgprs >= 2u) &&
                              !(vs_c.user_sgprs == 12u && vs_c.vs_has_attr_ring);
     for (uint32_t i = 0u; i < pass.draw_count; i++) {
+        const uint32_t orig_i = draw_src_idx[i];
         aux[i].dst_rect[0] = 0.0f;
         aux[i].dst_rect[1] = 0.0f;
         aux[i].dst_rect[2] = 0.0f;
@@ -1635,8 +2133,8 @@ int nvmtl_g1_runtime_encode_and_submit(const nvmtl_g1_runtime_capture *cap,
         aux[i].color_rgba[1] = 1.0f;
         aux[i].color_rgba[2] = 1.0f;
         aux[i].color_rgba[3] = 1.0f;
-        aux[i].vs_ubo_va = cap->draw_vs_ubo_va[i];
-        aux[i].ps_ubo_va = cap->draw_ps_ubo_va[i];
+        aux[i].vs_ubo_va = cap->draw_vs_ubo_va[orig_i];
+        aux[i].ps_ubo_va = cap->draw_ps_ubo_va[orig_i];
 
         if (vs_needs_ubo && aux[i].vs_ubo_va == 0ull) {
             fail_mask = NVMTL_G1_FB_NO_VMIDB_VA;
@@ -1705,24 +2203,53 @@ int nvmtl_g1_runtime_encode_and_submit(const nvmtl_g1_runtime_capture *cap,
         fail_mask = g1_rt_exec_err_to_mask(est, eres.verdict.fallback_mask);
         goto fail;
     }
-    if (ib.ndw > (size_t)(NVMTL_G1_RUNTIME_MAX_IB_DWORDS - 2u)) {
+
+    uint32_t *final_ib = ib_buf;
+    size_t final_ndw = ib.ndw;
+
+    if (need_compositor_patch) {
+        patched_ib = (uint32_t *)malloc((size_t)NVMTL_G1_RUNTIME_MAX_IB_DWORDS * sizeof(uint32_t));
+        if (!patched_ib) {
+            fail_mask = NVMTL_G1_FB_NULL_OR_MALFORMED;
+            goto fail;
+        }
+        size_t p_ndw = 0u;
+        if (g1_rt_patch_compositor_ib(ib_buf, ib.ndw, draw_blends, draw_scissors, pass.draw_count,
+                                      patched_ib, (size_t)(NVMTL_G1_RUNTIME_MAX_IB_DWORDS - 2u), &p_ndw) != 0) {
+            fail_mask = NVMTL_G1_FB_UNSUPPORTED_LAYOUT;
+            goto fail;
+        }
+        nvmtl_g1_exec_validate_info pvinfo;
+        if (nvmtl_g1_exec_validate_ib(patched_ib, p_ndw, 1, io->fence_va != 0ull ? 1 : 0, &pvinfo) != NVMTL_G1_EXEC_OK) {
+            fail_mask = NVMTL_G1_FB_UNSUPPORTED_LAYOUT;
+            goto fail;
+        }
+        final_ib = patched_ib;
+        final_ndw = p_ndw;
+    }
+
+    if (final_ndw > (size_t)(NVMTL_G1_RUNTIME_MAX_IB_DWORDS - 2u)) {
         fail_mask = NVMTL_G1_FB_UNSUPPORTED_LAYOUT;
         goto fail;
     }
 
-    /* 7. Independent re-validation of all emitted GFX11 hardware invariants. */
-    const nvmtl_g1_exec_ps_shader *first_ps =
-        (pass.draws[0].pipeline.archetype == NVMTL_G1_SHADER_SOLID_FILL) ? &sh.solid_ps : &sh.textured_ps;
+    /* 7. Independent re-validation of all emitted GFX11 hardware invariants (for every bound PS). */
     const char *verr = NULL;
-    if (nvmtl_g1_runtime_validate_ib_invariants(ib.buf, ib.ndw, &sh.quad_vs, first_ps, &verr) != 0) {
+    if (have_solid &&
+        nvmtl_g1_runtime_validate_ib_invariants(final_ib, final_ndw, &sh.quad_vs, &sh.solid_ps, &verr) != 0) {
+        fail_mask = NVMTL_G1_FB_UNSUPPORTED_SHADER;
+        goto fail;
+    }
+    if (have_tex &&
+        nvmtl_g1_runtime_validate_ib_invariants(final_ib, final_ndw, &sh.quad_vs, &sh.textured_ps, &verr) != 0) {
         fail_mask = NVMTL_G1_FB_UNSUPPORTED_SHADER;
         goto fail;
     }
 
     /* 8. Append the two verified tail NOPs required by the async raw-IB submitter. */
-    ib_buf[ib.ndw] = NVMTL_PM4_VERIFIED_CLEAR_NOP;
-    ib_buf[ib.ndw + 1u] = NVMTL_PM4_VERIFIED_CLEAR_NOP;
-    const uint32_t total_dwords = (uint32_t)(ib.ndw + 2u);
+    final_ib[final_ndw] = NVMTL_PM4_VERIFIED_CLEAR_NOP;
+    final_ib[final_ndw + 1u] = NVMTL_PM4_VERIFIED_CLEAR_NOP;
+    const uint32_t total_dwords = (uint32_t)(final_ndw + 2u);
 
     /* 9. Collect VMID A poison ranges and submit. */
     uint64_t p_va[NVMTL_G1_RUNTIME_MAX_POISON];
@@ -1733,7 +2260,7 @@ int nvmtl_g1_runtime_encode_and_submit(const nvmtl_g1_runtime_capture *cap,
         goto fail;
     }
     uint64_t seqno = 0ull;
-    const int sret = io->submit_ib(io->ctx, ib_buf, total_dwords,
+    const int sret = io->submit_ib(io->ctx, final_ib, total_dwords,
                                    n_poison > 0 ? p_va : NULL, n_poison > 0 ? p_sz : NULL,
                                    (uint32_t)n_poison, &seqno);
     if (sret != 0) {
@@ -1747,10 +2274,16 @@ int nvmtl_g1_runtime_encode_and_submit(const nvmtl_g1_runtime_capture *cap,
     res_out->draws_emitted = eres.draws_emitted;
     res_out->set0_bytes_written = eres.set0_bytes_written;
     res_out->exec = eres;
+    res_out->exec.ib_dwords_written = (uint32_t)final_ndw;
     res_out->verdict = eres.verdict;
 
     free(ib_buf);
+    free(patched_ib);
     free(aux);
+    free(exec_draws);
+    free(draw_blends);
+    free(draw_scissors);
+    free(draw_src_idx);
     nvmtl_g1_runtime_compiled_shader_free(&vs_c);
     nvmtl_g1_runtime_compiled_shader_free(&solid_c);
     nvmtl_g1_runtime_compiled_shader_free(&tex_c);
@@ -1759,7 +2292,12 @@ int nvmtl_g1_runtime_encode_and_submit(const nvmtl_g1_runtime_capture *cap,
 fail:
     nvmtl_g1_runtime_note_attempt_fallback(fail_mask);
     free(ib_buf);
+    free(patched_ib);
     free(aux);
+    free(exec_draws);
+    free(draw_blends);
+    free(draw_scissors);
+    free(draw_src_idx);
     nvmtl_g1_runtime_compiled_shader_free(&vs_c);
     nvmtl_g1_runtime_compiled_shader_free(&solid_c);
     nvmtl_g1_runtime_compiled_shader_free(&tex_c);
