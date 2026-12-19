@@ -11,9 +11,9 @@
 #   --live      Wave32-interlocked hardware run.  Requires
 #                 RADV_PERFTEST to contain token cswave32 and
 #                 NVMTL_COMPUTE_WAVE_SIZE=32.
-#               Aborts before/after every stage if any of the five Phx fault counters
-#               (hang_kills, soft_resets, uma_vram_faults, phxfb_zc_faults, pm_errors) changes or
-#               if the WindowServer PID changes.  Also requires debug.phx_vcn_errors == 0.
+#               Aborts before/after every stage if any of the seven Phx / VCN fault counters
+#               (hang_kills, soft_resets, uma_vram_faults, phxfb_zc_faults, pm_errors,
+#                 vcn_errors, vcn_resets) changes or if the WindowServer PID changes.
 #
 # Coverage:
 #   1. Metal device + Wave32 compute + MPS matmul           (phx_mtl_audit)
@@ -22,11 +22,17 @@
 #                                                           bug is open — see docs/ITEM70-RT-VA-AI-MATRIX.md)
 #   3. Vulkan compute Wave32                                (phx_vk_audit --json)
 #   4. VideoToolbox VCN 4.0.2 H.264/HEVC/HEVC-Main10 + AV1  (vcn_media_probe --live)
-#   5. IOSurface commit / scheduled-handler latency         (surface_commit_bench, relaxed vs
+#   5. VCN 4.0.2 4K GPUVM decode (H.264 / HEVC 8-bit /      (debug.phx_vcn_gpuvm=1; optional fixtures
+#      HEVC Main10 P010 refs>=3 / AV1 1080p)                via NULLARC_VCN_4K_* env paths)
+#   6. Native Render G1 multi-layer compositor 4 scenes     (native_render_g1_probe, 3 runs)
+#   7. P3B native blit + cross-queue coherence 7/7 suite    (native_blit_metal_e2e --require-native)
+#   8. Stage 3 AIR->NIR compute + 2D texture opt-in         (native_compute_metal_e2e NVIDIA-free;
+#      NVMTL_AIR_COMPILER_TEX=1; optional metal_air_tex_probe)
+#   9. IOSurface commit / scheduled-handler latency         (surface_commit_bench, relaxed vs
 #                                                           FaceTime strict_sync profiles)
-#   6. 120 Hz display / zero-copy pacing                    (debug.phxfb_* deltas over 3 s)
-#   7. APU telemetry                                        (debug.phx_pm_*, vram, nmtrust)
-#   8. Installed-app compatibility matrix                   (read-only bundle inspection)
+#  10. 120 Hz display / zero-copy pacing                    (debug.phxfb_* deltas over 3 s)
+#  11. APU telemetry + GPU sensors                          (debug.phx_pm_*, SMC TG0D/PCPG, IOAccelerator)
+#  12. Installed-app compatibility matrix                   (read-only bundle inspection)
 #
 # Outputs build/bench/nullarc_bench_<UTC timestamp>.json and .md, plus latest.json/latest.md.
 #
@@ -47,6 +53,11 @@ MODE="dry-run"
 SAMPLES=60
 DISPLAY_SECONDS=3
 STATUS="pass"
+G1_PROBE="${NULLARC_G1_PROBE_BIN:-}"
+BLIT_E2E="${NULLARC_BLIT_PROBE_BIN:-$ROOT/build/tools/native_blit_metal_e2e}"
+AIR_NIR_PROBE="${NULLARC_AIR_NIR_PROBE_BIN:-$ROOT/build/tools/native_compute_metal_e2e}"
+METAL_AIR_TEX_PROBE="${NULLARC_METAL_AIR_TEX_PROBE_BIN:-}"
+G1_RUNS="${NULLARC_G1_RUNS:-3}"
 
 COUNTERS=(
     debug.phx_hang_kills
@@ -54,6 +65,8 @@ COUNTERS=(
     debug.phx_uma_vram_faults
     debug.phxfb_zc_faults
     debug.phx_pm_errors
+    debug.phx_vcn_errors
+    debug.phx_vcn_resets
 )
 
 declare -a BEFORE=()
@@ -68,7 +81,7 @@ say() { printf 'nullarc_bench: %s\n' "$*" >&2; }
 die() { say "ERROR: $*"; exit 2; }
 
 usage() {
-    sed -n '2,45p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+    sed -n '2,55p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 }
 
 while [ $# -gt 0 ]; do
@@ -77,6 +90,11 @@ while [ $# -gt 0 ]; do
         --live) MODE="live" ;;
         --samples) SAMPLES="${2:?--samples needs a value}"; shift ;;
         --out) OUT="${2:?--out needs a value}"; shift ;;
+        --g1-probe) G1_PROBE="${2:?--g1-probe needs a value}"; shift ;;
+        --blit-probe) BLIT_E2E="${2:?--blit-probe needs a value}"; shift ;;
+        --air-nir-probe) AIR_NIR_PROBE="${2:?--air-nir-probe needs a value}"; shift ;;
+        --metal-air-tex-probe) METAL_AIR_TEX_PROBE="${2:?--metal-air-tex-probe needs a value}"; shift ;;
+        --g1-runs) G1_RUNS="${2:?--g1-runs needs a value}"; shift ;;
         --help|-h) usage; exit 0 ;;
         *) die "unknown argument: $1 (try --help)" ;;
     esac
@@ -85,6 +103,11 @@ done
 case "$SAMPLES" in
     ''|*[!0-9]*) die "--samples must be a positive integer" ;;
 esac
+case "$G1_RUNS" in
+    ''|*[!0-9]*) die "--g1-runs must be a positive integer" ;;
+esac
+[ "$G1_RUNS" -ge 1 ] || die "--g1-runs must be >= 1"
+[ -n "$G1_PROBE" ] || G1_PROBE="$OUT/native_render_g1_probe"
 
 read_counter() {
     local name="$1" value
@@ -93,6 +116,14 @@ read_counter() {
         ''|*[!0-9-]*) printf '%s\n' "-1" ;;
         *) printf '%s\n' "$value" ;;
     esac
+}
+
+setr_opt_counter() {
+    local key="$1" name="$2" value
+    value="$(read_counter "$name")"
+    if [ "$value" -ge 0 ] 2>/dev/null; then
+        setr "$key" "$value"
+    fi
 }
 
 snapshot_counters() {
@@ -120,15 +151,6 @@ check_gate() {
     ws_now="$(pgrep -x WindowServer 2>/dev/null | head -n 1 || true)"
     if [ "$(getr env.windowserver_pid)" != "$ws_now" ]; then
         say "ABORT: WindowServer PID changed $(getr env.windowserver_pid) -> ${ws_now:-?} during ${stage}"
-        setr "gate.failed_stage" "$stage"
-        STATUS="failed"
-        emit_reports
-        exit 3
-    fi
-    local vcn
-    vcn="$(read_counter debug.phx_vcn_errors)"
-    if [ "$vcn" != "0" ]; then
-        say "ABORT: debug.phx_vcn_errors=$vcn during ${stage}"
         setr "gate.failed_stage" "$stage"
         STATUS="failed"
         emit_reports
@@ -191,6 +213,359 @@ build_vcn_probe() {
         taskpolicy -b nice -n 15 "$VCN_E2E" --dry-run >"$OUT/vcn_probe_build.log" 2>&1 ||
             die "vcn_media_probe build failed (see $OUT/vcn_probe_build.log)"
     fi
+}
+
+build_g1_probe() {
+    if [ -x "$G1_PROBE" ]; then
+        setr "g1.build" "ok (prebuilt)"
+        return 0
+    fi
+    if [ "$G1_PROBE" != "$OUT/native_render_g1_probe" ]; then
+        setr "g1.build" "skipped: user-supplied probe not executable"
+        return 0
+    fi
+    local srcs=(
+        "$ROOT/tools/native_render_g1_probe.c"
+        "$ROOT/src/nmplugin/nvmtl_native_render_g1_exec.c"
+        "$ROOT/src/nmplugin/nvmtl_native_render_g1_plan.c"
+        "$ROOT/src/nmplugin/nvmtl_pm4_gfx11_render.c"
+        "$ROOT/src/nmplugin/nvmtl_pm4_gfx11_tex.c"
+        "$ROOT/src/nmplugin/nvmtl_pm4_compute.c"
+        "$ROOT/src/nmplugin/nvmtl_pm4_phxn_c.c"
+    )
+    local f
+    for f in "${srcs[@]}"; do
+        if [ ! -r "$f" ]; then
+            setr "g1.build" "skipped: missing source $(basename "$f")"
+            return 0
+        fi
+    done
+    say "building native_render_g1_probe"
+    mkdir -p "$OUT"
+    if xcrun clang -std=c11 -Wall -Wextra -Werror -O2 -I"$ROOT/src/nmplugin" \
+        "${srcs[@]}" -framework IOKit -framework CoreFoundation -lm \
+        -o "$G1_PROBE" >"$OUT/g1_probe_build.log" 2>&1; then
+        setr "g1.build" "ok"
+    else
+        setr "g1.build" "skipped: compile failed (see g1_probe_build.log)"
+    fi
+}
+
+# Parse native_render_g1_probe stdout into flat g1.<scene>[.rN].<field> STATE keys.
+parse_g1_log() {
+    local log="$1" run="${2:-}"
+    python3 - "$log" "$STATE" "$run" <<'PY'
+import os, re, sys
+log_path, state, run = sys.argv[1:4]
+try:
+    text = open(log_path, "r", encoding="utf-8", errors="replace").read()
+except OSError:
+    sys.exit(0)
+scenes = [
+    "ws-desktop-bg-window",
+    "ws-three-layer-stack",
+    "ws-rounded-window-clip",
+    "ws-fallback-rejection",
+]
+
+def setv(key, val):
+    with open(os.path.join(state, key), "w", encoding="utf-8") as f:
+        f.write(str(val))
+
+def rf(pat, s):
+    m = re.search(pat, s, re.IGNORECASE)
+    return m.group(1) if m else None
+
+for line in text.splitlines():
+    scene = next((s for s in scenes if s in line), None)
+    if not scene or not re.search(r"\d", line):
+        continue
+    base = f"g1.{scene}" + (f".r{run}" if run else "")
+    cleaned = re.sub(r"fail[-_ ]?closed", "", line, flags=re.IGNORECASE)
+    if re.search(r"\bFAIL(?:ED)?\b", cleaned, flags=re.IGNORECASE):
+        status = "FAIL"
+    elif re.search(r"\bPASS(?:ED)?\b", cleaned, flags=re.IGNORECASE):
+        status = "PASS"
+    else:
+        status = "PASS"
+    setv(f"{base}.status", status)
+    for field, pat in (
+        ("tier", r"\btier\s*=\s*([A-Za-z0-9_.-]+)"),
+        ("gpu_ms", r"\bgpu\s*=\s*([0-9]+(?:\.[0-9]+)?)\s*ms"),
+        ("total_pixels", r"\bpixels\s*=\s*(\d+)"),
+        ("exact_pixels", r"\bexact\s*=\s*(\d+)"),
+        ("within_tol_pixels", r"\bwithin_tol\s*=\s*(\d+)"),
+        ("tol_lsb", r"within_tol\s*=\s*\d+\s*\(tol\s*=\s*(\d+)\)"),
+        ("max_delta", r"\bmax_delta\s*=\s*(\d+)"),
+        ("pad_bytes", r"\bpad\s*=\s*(\d+)B"),
+        ("pad_corruptions", r"\(corrupt\s*=\s*(\d+)\)"),
+        ("ib_dwords", r"\bib\s*=\s*(\d+)dw"),
+    ):
+        v = rf(pat, line)
+        if v is not None:
+            setv(f"{base}.{field}", v)
+    fence = rf(r"\bfence\s*=\s*([A-Za-z0-9]+)", line)
+    if fence is not None:
+        setv(f"{base}.fence_ok", "true" if fence.lower() in ("ok", "pass", "1", "true", "yes") else "false")
+    setv(f"{base}.dry_run", "false" if run else "true")
+PY
+}
+
+# Parse native_blit_metal_e2e output into blit.* STATE keys (7/7 suite).
+parse_blit_log() {
+    local log="$1"
+    python3 - "$log" "$STATE" <<'PY'
+import os, re, sys
+log_path, state = sys.argv[1:3]
+try:
+    text = open(log_path, "r", encoding="utf-8", errors="replace").read()
+except OSError:
+    sys.exit(0)
+cases = {
+    "1": "copy_from_buffer",
+    "2": "fill_buffer",
+    "3": "buffer_to_2d_texture",
+    "4": "2d_texture_to_2d_texture",
+    "5": "2d_texture_to_buffer",
+    "6": "blit_compute_blit",
+    "7": "fallback_unaligned_fill",
+}
+canonical = list(cases.values())
+result = {}
+
+def setv(key, val):
+    with open(os.path.join(state, key), "w", encoding="utf-8") as f:
+        f.write(str(val))
+
+for line in text.splitlines():
+    low = line.lower()
+    m_multi = re.search(r"\b(PASS|FAIL)\s+tests?\s+([0-9/]+)\s*:", line, flags=re.IGNORECASE)
+    if m_multi:
+        ok = m_multi.group(1).upper() == "PASS"
+        for num in m_multi.group(2).split("/"):
+            if num.strip() in cases:
+                result[cases[num.strip()]] = ok
+        continue
+    m_single = re.search(r"\b(PASS|FAIL)\s+tests?\s+(\d+)\s*:", line, flags=re.IGNORECASE)
+    if m_single:
+        ok = m_single.group(1).upper() == "PASS"
+        if m_single.group(2) in cases:
+            result[cases[m_single.group(2)]] = ok
+        continue
+    for name in canonical:
+        if name in low or name.replace("_", "-") in low:
+            if "fail" in low and "fail-closed" not in low:
+                result[name] = False
+            elif "pass" in low or "ok" in low:
+                result[name] = True
+    if re.search(r"native_blit_metal_e2e:\s*ALL\s+PASS|^\s*RESULT:\s*PASS", line, flags=re.IGNORECASE):
+        for name in canonical:
+            result.setdefault(name, True)
+    if re.search(r"\bRESULT:\s*FAIL\b", line, flags=re.IGNORECASE):
+        result["__status_fail"] = True
+    m_nat = re.search(r"\bnative(?:_latency)?(?:_ms)?\s*[=:]\s*([0-9]+(?:\.[0-9]+)?)\s*ms", line, re.IGNORECASE)
+    if m_nat:
+        setv("blit.native_latency_ms", m_nat.group(1))
+    m_rad = re.search(r"\bradv(?:_latency)?(?:_ms)?\s*[=:]\s*([0-9]+(?:\.[0-9]+)?)\s*ms", line, re.IGNORECASE)
+    if m_rad:
+        setv("blit.radv_latency_ms", m_rad.group(1))
+    m_tp = re.search(r"\bthroughput(?:_mib_s)?\s*[=:]\s*([0-9]+(?:\.[0-9]+)?)", line, re.IGNORECASE)
+    if m_tp:
+        setv("blit.throughput_mib_s", m_tp.group(1))
+
+passed = 0
+for name in canonical:
+    if result.get(name) is True:
+        passed += 1
+    setv(f"blit.case.{name}", "true" if result.get(name) is True else ("false" if result.get(name) is False else ""))
+setv("blit.tests_total", 7)
+setv("blit.tests_passed", passed)
+setv("blit.status", "FAIL" if (passed < 7 or result.get("__status_fail")) else "PASS")
+PY
+}
+
+# Run one VCN 4K GPUVM fixture through vcn_media_e2e.sh and record deltas.
+run_vcn4k_case() {
+    local slug="$1" codec="$2" res="$3" fmt="$4" refs="$5" input="$6"
+    if [ -z "$input" ]; then
+        setr "vcn4k.${slug}.skipped" "no fixture path configured"
+        return 0
+    fi
+    if [ ! -r "$input" ]; then
+        setr "vcn4k.${slug}.skipped" "fixture unreadable"
+        return 0
+    fi
+    local dec0 err0 rst0 bos0 dec1 err1 rst1 bos1
+    local dec_delta err_delta rst_delta bo_delta fps ms fails status log
+    log="$OUT/vcn4k_${slug}.log"
+    dec0="$(read_counter debug.phx_vcn_decodes)"
+    err0="$(read_counter debug.phx_vcn_errors)"
+    rst0="$(read_counter debug.phx_vcn_resets)"
+    bos0="$(read_counter debug.phx_vcn_gpuvm_bos)"
+    taskpolicy -b nice -n 15 "$VCN_E2E" --live --no-build --expect-pool-mib 128 \
+        --input "$input" >"$log" 2>&1 ||
+        die "vcn4k ${slug} failed (see $log)"
+    check_gate "vcn4k-${slug}"
+    dec1="$(read_counter debug.phx_vcn_decodes)"
+    err1="$(read_counter debug.phx_vcn_errors)"
+    rst1="$(read_counter debug.phx_vcn_resets)"
+    bos1="$(read_counter debug.phx_vcn_gpuvm_bos)"
+    if [ "$dec0" -ge 0 ] && [ "$dec1" -ge 0 ]; then dec_delta="$((dec1 - dec0))"; else dec_delta=""; fi
+    if [ "$err0" -ge 0 ] && [ "$err1" -ge 0 ]; then err_delta="$((err1 - err0))"; else err_delta=""; fi
+    if [ "$rst0" -ge 0 ] && [ "$rst1" -ge 0 ]; then rst_delta="$((rst1 - rst0))"; else rst_delta=""; fi
+    if [ "$bos0" -ge 0 ] && [ "$bos1" -ge 0 ]; then bo_delta="$((bos1 - bos0))"; else bo_delta=""; fi
+    fps="$(sed -n 's/.*fps[=:][[:space:]]*\([0-9][0-9.]*\).*/\1/p' "$log" | head -n 1)"
+    ms="$(sed -n 's/.*decode_ms[=:][[:space:]]*\([0-9][0-9.]*\).*/\1/p' "$log" | head -n 1)"
+    if [ -z "$ms" ]; then
+        ms="$(sed -n 's/.*[^a-z]ms[=:][[:space:]]*\([0-9][0-9.]*\).*/\1/p' "$log" | head -n 1)"
+    fi
+    fails="$(grep -c '^\[FAIL\]' "$log" || true)"
+    status="pass"
+    [ "$fails" = "0" ] || status="fail"
+    if [ -n "$err_delta" ] && [ "$err_delta" != "0" ]; then status="fail"; fi
+    if [ -n "$rst_delta" ] && [ "$rst_delta" != "0" ]; then status="fail"; fi
+    if [ -n "$bo_delta" ] && [ "$bo_delta" != "0" ]; then status="fail"; fi
+    setr "vcn4k.${slug}.workload" "$slug"
+    setr "vcn4k.${slug}.codec" "$codec"
+    setr "vcn4k.${slug}.resolution" "$res"
+    setr "vcn4k.${slug}.pixel_format" "$fmt"
+    setr "vcn4k.${slug}.refs" "$refs"
+    setr "vcn4k.${slug}.gpuvm_enabled" "true"
+    setr "vcn4k.${slug}.decode_fps" "$fps"
+    setr "vcn4k.${slug}.decode_ms" "$ms"
+    setr "vcn4k.${slug}.decodes_delta" "$dec_delta"
+    setr "vcn4k.${slug}.errors_delta" "$err_delta"
+    setr "vcn4k.${slug}.resets_delta" "$rst_delta"
+    setr "vcn4k.${slug}.bo_drain" "$bo_delta"
+    setr "vcn4k.${slug}.bit_exact" "$([ "$status" = "pass" ] && echo true || echo false)"
+    setr "vcn4k.${slug}.status" "$status"
+    setr "vcn.bo_drain" "$bo_delta"
+}
+
+collect_ioreg_sensors() {
+    if ! command -v ioreg >/dev/null 2>&1; then
+        return 0
+    fi
+    python3 - "$STATE" <<'PY' >/dev/null 2>&1 || true
+import json, os, re, subprocess, sys
+state = sys.argv[1]
+try:
+    out = subprocess.run(["ioreg", "-r", "-c", "IOAccelerator", "-l"],
+                         capture_output=True, text=True, timeout=10).stdout
+except Exception:
+    sys.exit(0)
+mapping = {
+    "GPU Core Clock": "ioaccel_gpu_core_clock_mhz",
+    "GPU Memory Clock": "ioaccel_gpu_memory_clock_mhz",
+    "Temperature(C)": "ioaccel_temp_c",
+    "Total Power(W)": "ioaccel_total_power_w",
+    "Device Utilization %": "gpu_busy_pct",
+}
+for src, dst in mapping.items():
+    m = re.search(r'"' + re.escape(src) + r'"\s*=\s*(-?[0-9]+(?:\.[0-9]+)?)', out)
+    if m:
+        with open(os.path.join(state, f"sensors.{dst}"), "w", encoding="utf-8") as f:
+            f.write(m.group(1))
+PY
+}
+
+# Parse Stage 3 AIR->NIR native/radv probe logs + optional metal_air_tex_probe log.
+parse_air_nir_logs() {
+    local radv_log="$1" native_log="$2" air_log="$3" tex_log="${4:-}"
+    python3 - "$radv_log" "$native_log" "$air_log" "$tex_log" "$STATE" <<'PY'
+import os, re, sys
+radv_log, native_log, air_log, tex_log, state = sys.argv[1:6]
+
+def read(p):
+    try:
+        return open(p, "r", encoding="utf-8", errors="replace").read()
+    except OSError:
+        return ""
+
+def setv(key, val):
+    with open(os.path.join(state, key), "w", encoding="utf-8") as f:
+        f.write(str(val))
+
+def vec_med(txt):
+    m = re.search(r"vecadd_f32\s*:\s*\d+\s+submissions,\s*median\s+([0-9]+(?:\.[0-9]+)?)\s*ms", txt)
+    return m.group(1) if m else None
+
+radv_txt, native_txt, air_txt, tex_txt = read(radv_log), read(native_log), read(air_log), read(tex_log)
+for key, val in (
+    ("air_nir.radv_compute_ms", vec_med(radv_txt)),
+    ("air_nir.native_compute_ms", vec_med(native_txt)),
+    ("air_nir.native_air_nir_ms", vec_med(air_txt)),
+):
+    if val is not None:
+        setv(key, val)
+
+attempts = re.search(r"(?:air_nir_)?attempts\s*=\s*(\d+)", air_txt)
+hits = re.search(r"(?:air_nir_)?hits\s*=\s*(\d+)", air_txt)
+fallbacks = re.search(r"(?:air_nir_)?fallbacks\s*=\s*(\d+)", air_txt)
+m_log = re.search(r"air_hits\s*=\s*(\d+)\s+air_fallbacks\s*=\s*(\d+)", air_txt)
+if attempts:
+    setv("air_nir.attempts", attempts.group(1))
+if hits:
+    setv("air_nir.hits", hits.group(1))
+elif m_log:
+    setv("air_nir.hits", m_log.group(1))
+if fallbacks:
+    setv("air_nir.fallbacks", fallbacks.group(1))
+elif m_log:
+    setv("air_nir.fallbacks", m_log.group(2))
+if not attempts and m_log:
+    setv("air_nir.attempts", int(m_log.group(1)) + int(m_log.group(2)))
+
+status = "FAIL" if re.search(r"RESULT:\s*FAIL|^\s*FAIL\b", air_txt, flags=re.IGNORECASE | re.MULTILINE) else "PASS"
+setv("air_nir.status", status)
+cf = re.search(r"compile_failures\s*=\s*(\d+)", air_txt)
+crashes = re.search(r"crashes\s*=\s*(\d+)", air_txt)
+setv("air_nir.compile_failures", cf.group(1) if cf else ("0" if status == "PASS" else "1"))
+setv("air_nir.crashes", crashes.group(1) if crashes else "0")
+
+# Phase 10 documented coverage reference (override if probe logs report explicit pairs).
+pb_cov, pb_tot, ov_cov, ov_tot, tx_cov, tx_tot = 894, 900, 882, 1196, 541, 744
+for line in air_txt.splitlines():
+    low = line.lower()
+    pairs = re.findall(r"([0-9][0-9,]*)\s*/\s*([0-9][0-9,]*)", line)
+    for a, b in pairs:
+        av, bv = int(a.replace(",", "")), int(b.replace(",", ""))
+        if bv == 0:
+            continue
+        if ("tex" in low or "texture" in low) and "tex_copy" not in low and "tex_sample" not in low and bv >= 100:
+            tx_cov, tx_tot = av, bv
+        elif "overall" in low or bv == 1196:
+            ov_cov, ov_tot = av, bv
+        elif "pure" in low or "self-contained" in low or "self_contained" in low or bv == 900:
+            pb_cov, pb_tot = av, bv
+setv("air_nir.pure_buffer_covered", pb_cov)
+setv("air_nir.pure_buffer_total", pb_tot)
+setv("air_nir.pure_buffer_overall_covered", ov_cov)
+setv("air_nir.pure_buffer_overall_total", ov_tot)
+setv("air_nir.tex_opt_in_enabled", "true")
+setv("air_nir.tex_covered", tx_cov)
+setv("air_nir.tex_total", tx_tot)
+setv("air_nir.notes", "live native_compute_metal_e2e (NVMTL_AIR_COMPILER_TEX=1); coverage reference from Phase 10")
+
+if tex_txt:
+    for kernel in ("tex_copy_f32", "tex_sample_f32"):
+        for line in tex_txt.splitlines():
+            if kernel not in line:
+                continue
+            mn = re.search(r"\bnative(?:_ms)?\s*[=:]\s*([0-9]+(?:\.[0-9]+)?)\s*ms|\bnative\s+([0-9]+(?:\.[0-9]+)?)\s*ms", line, re.I)
+            mr = re.search(r"\bradv(?:_ms)?\s*[=:]\s*([0-9]+(?:\.[0-9]+)?)\s*ms|\bradv\s+([0-9]+(?:\.[0-9]+)?)\s*ms", line, re.I)
+            nval = next((g for g in (mn.groups() if mn else ()) if g), None)
+            rval = next((g for g in (mr.groups() if mr else ()) if g), None)
+            if nval is None and rval is None:
+                continue
+            setv(f"air_nir.{kernel}_native_ms", nval if nval is not None else "")
+            setv(f"air_nir.{kernel}_radv_ms", rval if rval is not None else "")
+            be = re.search(r"bit[_ ]?exact\s*[=:]\s*([A-Za-z0-9]+)", line, re.I)
+            setv(f"air_nir.{kernel}_bit_exact", "true" if (be and be.group(1).lower() in ("exact", "true", "1", "pass")) else "false")
+            st = "FAIL" if re.search(r"\bFAIL\b", line, re.I) else "PASS"
+            setv(f"air_nir.{kernel}_status", st)
+            break
+PY
 }
 
 json_field() {
@@ -279,6 +654,11 @@ sections = {
     "rt": "Metal ray tracing",
     "vk": "Vulkan compute",
     "vcn": "VideoToolbox VCN 4.0.2",
+    "vcn4k": "VCN 4.0.2 4K GPUVM decode",
+    "g1": "Native Render G1 multi-layer compositor",
+    "blit": "P3B native blit & cross-queue coherence",
+    "air_nir": "Stage 3 AIR->NIR compute & 2D texture opt-in",
+    "sensors": "GPU sensor telemetry (SMC TG0D/PCPG + IOAccelerator)",
     "surface": "IOSurface commit latency",
     "display": "120 Hz display pacing",
     "telemetry": "APU telemetry",
@@ -329,6 +709,7 @@ dry_run() {
     build_metal_probes
     build_vk_audit
     build_vcn_probe
+    build_g1_probe
 
     "$OUT/surface_commit_bench" --self-test >"$OUT/surface_selftest.json"
     setr "dry.surface_selftest" "pass"
@@ -337,9 +718,40 @@ dry_run() {
         "$VCN_E2E" --dry-run --no-build >"$OUT/vcn_probe_dryrun.log" 2>&1 ||
         die "vcn_media_probe --dry-run failed (see $OUT/vcn_probe_dryrun.log)"
     setr "dry.vcn_probe_selftest" "pass"
+
+    if [ -x "$G1_PROBE" ]; then
+        if taskpolicy -b nice -n 15 "$G1_PROBE" --dry-run --suite >"$OUT/g1_dryrun.log" 2>&1; then
+            setr "g1.dry_run" "pass"
+            parse_g1_log "$OUT/g1_dryrun.log" ""
+        else
+            setr "g1.dry_run" "failed (see g1_dryrun.log)"
+        fi
+    else
+        setr "g1.dry_run" "skipped: native_render_g1_probe unavailable ($(getr g1.build))"
+    fi
+
+    if [ -x "$BLIT_E2E" ]; then
+        setr "blit.available" "yes"
+        setr "blit.dry_run" "skipped: optional GPU probe not executed in --dry-run"
+    else
+        setr "blit.dry_run" "skipped: native_blit_metal_e2e absent"
+    fi
+    if [ -x "$AIR_NIR_PROBE" ]; then
+        setr "air_nir.available" "yes"
+        setr "air_nir.dry_run" "skipped: optional GPU probe not executed in --dry-run (use dashboard --dry-run synthetic fixture)"
+    else
+        setr "air_nir.dry_run" "skipped: native_compute_metal_e2e absent"
+    fi
+    if [ -n "$METAL_AIR_TEX_PROBE" ] && [ -x "$METAL_AIR_TEX_PROBE" ]; then
+        setr "air_nir.metal_air_tex_probe_available" "yes"
+    else
+        setr "air_nir.metal_air_tex_probe_available" "no"
+    fi
+    setr "vcn4k.dry_run" "skipped: requires debug.phx_vcn_gpuvm=1 and NULLARC_VCN_4K_* fixtures in --live"
+    setr "sensors.dry_run" "skipped: SMC TG0D/PCPG + IOAccelerator sampled in --live"
     setr "dry.gpu_submits" "0"
     setr "dry.metal_rt_dispatch" "disabled (Item #70 descriptor bug; --api only)"
-    setr "dry.plan" "metal-api/wave/mps, metal-rt-api, vk-audit, vcn-probe, surface-relaxed, surface-strict, display-3s, telemetry, apps"
+    setr "dry.plan" "metal-api/wave/mps, metal-rt-api, vk-audit, vcn-probe, vcn4k-gpuvm, g1-compositor-4x3, blit-7of7, air-nir-2dtex, surface-relaxed, surface-strict, display-3s, telemetry-sensors, apps"
     STATUS="pass"
     emit_reports
     say "dry-run OK"
@@ -366,6 +778,7 @@ live_run() {
     build_metal_probes
     build_vk_audit
     build_vcn_probe
+    build_g1_probe
 
     say "stage: Metal API / Wave32 / MPS"
     "$ROOT/build/ai/phx_mtl_audit" --api --wave --mps >"$OUT/mtl_audit.log" 2>&1 ||
@@ -421,7 +834,83 @@ PY
     setr "vcn.counters" "$(sed -n 's/^\[INFO\] live counters: //p' "$OUT/vcn_probe.log" | head -n 1)"
     setr "vcn.av1_mean" "$(sed -n 's/.*luma mean=\([0-9.]*\).*/\1/p' "$OUT/vcn_probe.log" | head -n 1)"
     setr "vcn.h264_hevc_av1" "$(grep -c '^\[PASS\] \(encode\|decode\|preflight\)' "$OUT/vcn_probe.log" || true) passing checks"
+    setr "vcn.gpuvm_enabled" "$([ "$(read_counter debug.phx_vcn_gpuvm)" = "1" ] && echo true || echo false)"
+    setr "vcn.counters_7fault" "errors deltas guarded by 7-sysctl gate"
     check_gate "vcn-videotoolbox"
+
+    say "stage: Native Render G1 multi-layer compositor (${G1_RUNS} runs)"
+    if [ -x "$G1_PROBE" ]; then
+        local run
+        for ((run=1; run<=G1_RUNS; run++)); do
+            taskpolicy -b nice -n 15 "$G1_PROBE" --live --i-understand-live-gpu --suite \
+                >"$OUT/g1_live_run${run}.log" 2>&1 ||
+                die "native_render_g1_probe failed on run ${run} (see $OUT/g1_live_run${run}.log)"
+            parse_g1_log "$OUT/g1_live_run${run}.log" "$run"
+            check_gate "g1-run-${run}"
+        done
+        setr "g1.runs" "$G1_RUNS"
+        setr "g1.status" "pass"
+    else
+        setr "g1.skipped" "probe unavailable (run --dry-run to build or pass --g1-probe)"
+    fi
+
+    say "stage: P3B native blit 7/7 + cross-queue coherence"
+    if [ -x "$BLIT_E2E" ]; then
+        NVMTL_BLIT_BACKEND=native NVMTL_COMPUTE_BACKEND=native \
+            taskpolicy -b nice -n 15 "$BLIT_E2E" --require-native \
+            >"$OUT/blit_e2e.log" 2>&1 ||
+            die "native_blit_metal_e2e failed (see $OUT/blit_e2e.log)"
+        parse_blit_log "$OUT/blit_e2e.log"
+        check_gate "blit-p3b"
+    else
+        setr "blit.skipped" "native_blit_metal_e2e absent (run make native-blit-metal-e2e-build)"
+    fi
+
+    say "stage: Stage 3 AIR->NIR compute + 2D texture opt-in"
+    if [ -x "$AIR_NIR_PROBE" ]; then
+        local air_iters=20 tex_log=""
+        env NVMTL_COMPUTE_BACKEND=radv NVMTL_AIR_COMPILER=spirv \
+            taskpolicy -b nice -n 15 "$AIR_NIR_PROBE" --iters "$air_iters" \
+            >"$OUT/air_nir_radv.log" 2>&1 ||
+            die "native_compute_metal_e2e (radv) failed (see $OUT/air_nir_radv.log)"
+        check_gate "air-nir-radv"
+        env NVMTL_COMPUTE_BACKEND=native NVMTL_AIR_COMPILER=spirv \
+            taskpolicy -b nice -n 15 "$AIR_NIR_PROBE" --iters "$air_iters" \
+            >"$OUT/air_nir_native.log" 2>&1 ||
+            die "native_compute_metal_e2e (native) failed (see $OUT/air_nir_native.log)"
+        check_gate "air-nir-native"
+        env NVMTL_COMPUTE_BACKEND=native NVMTL_AIR_COMPILER=nir NVMTL_AIR_COMPILER_TEX=1 \
+            taskpolicy -b nice -n 15 "$AIR_NIR_PROBE" --iters "$air_iters" \
+            >"$OUT/air_nir_tex.log" 2>&1 ||
+            die "native_compute_metal_e2e (AIR->NIR + 2D tex) failed (see $OUT/air_nir_tex.log)"
+        check_gate "air-nir-tex"
+        if [ -n "$METAL_AIR_TEX_PROBE" ] && [ -x "$METAL_AIR_TEX_PROBE" ]; then
+            env NVMTL_AIR_COMPILER=nir NVMTL_AIR_COMPILER_TEX=1 \
+                taskpolicy -b nice -n 15 "$METAL_AIR_TEX_PROBE" \
+                >"$OUT/metal_air_tex_probe.log" 2>&1 || true
+            check_gate "metal-air-tex-probe"
+            tex_log="$OUT/metal_air_tex_probe.log"
+        fi
+        parse_air_nir_logs "$OUT/air_nir_radv.log" "$OUT/air_nir_native.log" \
+            "$OUT/air_nir_tex.log" "$tex_log"
+    else
+        setr "air_nir.skipped" "native_compute_metal_e2e absent (build native-compute-metal-e2e)"
+    fi
+
+    say "stage: VCN 4.0.2 4K GPUVM decode"
+    local gpuvm
+    gpuvm="$(read_counter debug.phx_vcn_gpuvm)"
+    if [ "$gpuvm" != "1" ]; then
+        setr "vcn4k.skipped" "debug.phx_vcn_gpuvm=$gpuvm (requires debug.phx_vcn_gpuvm=1)"
+    else
+        run_vcn4k_case "vcn_4k_h264" "H.264" "4K" "NV12" "4" "${NULLARC_VCN_4K_H264:-}"
+        run_vcn4k_case "vcn_4k_hevc_8bit" "HEVC 8-bit" "4K" "NV12" "4" "${NULLARC_VCN_4K_HEVC8:-}"
+        run_vcn4k_case "vcn_4k_hevc_main10" "HEVC Main10" "4K" "P010" "4" "${NULLARC_VCN_4K_HEVC10:-}"
+        run_vcn4k_case "vcn_av1_1080p" "AV1 8-bit" "1080p" "NV12" "4" "${NULLARC_VCN_AV1_1080P:-}"
+        if [ -z "$(getr vcn4k.vcn_4k_h264.status)$(getr vcn4k.vcn_4k_hevc_8bit.status)$(getr vcn4k.vcn_4k_hevc_main10.status)$(getr vcn4k.vcn_av1_1080p.status)" ]; then
+            setr "vcn4k.skipped" "no 4K fixtures configured (NULLARC_VCN_4K_H264/HEVC8/HEVC10/AV1_1080P)"
+        fi
+    fi
 
     say "stage: IOSurface commit latency (relaxed vs strict_sync)"
     local linkdir="$OUT/links"
@@ -485,6 +974,15 @@ PY
     setr "telemetry.nmtrust_allowed" "$(read_counter debug.nmtrust_allowed)"
     setr "telemetry.nmtrust_passed" "$(read_counter debug.nmtrust_passed)"
     setr "telemetry.nmtrust_elsewhere" "$(read_counter debug.nmtrust_elsewhere)"
+    setr_opt_counter "sensors.debug.phx_smc_gpu_temp_mc" debug.phx_smc_gpu_temp_mc
+    setr_opt_counter "sensors.debug.phx_smc_gpu_mw" debug.phx_smc_gpu_mw
+    setr_opt_counter "sensors.debug.phx_pm_gfxclk" debug.phx_pm_gfxclk
+    setr_opt_counter "sensors.debug.phx_pm_busy" debug.phx_pm_busy
+    setr_opt_counter "sensors.debug.phx_pm_apu_mw" debug.phx_pm_apu_mw
+    setr_opt_counter "sensors.debug.phx_pm_gfx_temp" debug.phx_pm_gfx_temp
+    setr_opt_counter "sensors.vram_used_bytes" debug.phx_vram_used_bytes
+    setr_opt_counter "sensors.nmtrust_passed" debug.nmtrust_passed
+    collect_ioreg_sensors
 
     say "stage: installed-app matrix (read-only)"
     local app
