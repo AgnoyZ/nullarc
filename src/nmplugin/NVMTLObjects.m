@@ -16,6 +16,7 @@ static int nvmtl_phoenix_color_gtt(uint32_t format, uint32_t type);
 #import "nvmtl_surface_key.h"
 #include "nvmtl_native_render_g1_shadow.h"
 #include "nvmtl_native_render_g1_runtime.h"
+#include "nvmtl_native_render_shadow_diff.h"
 #include "nvmtl_tess_draw.h"
 #include "nvmtl_native_render_g2_runtime.h"
 #import <objc/runtime.h>
@@ -3627,11 +3628,26 @@ static BOOL nvmtl_pixel_sampler_update(NSMutableDictionary *states, NSString *in
         nvmtl_g1_runtime_capture_frag_tex_stats(_g1Cap, &nft, &hasMask);
         nvmtl_g1_pipeline_desc gpd;
         nvmtl_g1_shadow_fill_pipeline(p, nft, hasMask, &gpd);
+        nvmtl_g1_mtl_blend_desc g1b;
+        memset(&g1b, 0, sizeof g1b);
+        g1b.mtl_write_mask = NVMTL_G1_MTL_WRITE_MASK_ALL;
+        MTLRenderPipelineDescriptor *g1rpd = p->_descriptor;
+        MTLRenderPipelineColorAttachmentDescriptor *g1ca0 = g1rpd ? g1rpd.colorAttachments[0] : nil;
+        if (g1ca0) {
+            g1b.blending_enabled = g1ca0.blendingEnabled ? 1 : 0;
+            g1b.rgb_op = (uint32_t)g1ca0.rgbBlendOperation;
+            g1b.alpha_op = (uint32_t)g1ca0.alphaBlendOperation;
+            g1b.src_rgb = (uint32_t)g1ca0.sourceRGBBlendFactor;
+            g1b.dst_rgb = (uint32_t)g1ca0.destinationRGBBlendFactor;
+            g1b.src_alpha = (uint32_t)g1ca0.sourceAlphaBlendFactor;
+            g1b.dst_alpha = (uint32_t)g1ca0.destinationAlphaBlendFactor;
+            g1b.mtl_write_mask = (uint32_t)g1ca0.writeMask;
+        }
         NVMTLFunction *vf = p->_linkedVert ?: (NVMTLFunction *)p->_descriptor.vertexFunction;
         NVMTLFunction *ff = p->_linkedFrag ?: (NVMTLFunction *)p->_descriptor.fragmentFunction;
         const char *vair = ([vf isKindOfClass:[NVMTLFunction class]] && vf->_air.length) ? vf->_air.UTF8String : NULL;
         const char *pair = ([ff isKindOfClass:[NVMTLFunction class]] && ff->_air.length) ? ff->_air.UTF8String : NULL;
-        nvmtl_g1_runtime_capture_set_pipeline(_g1Cap, &gpd, vair, pair);
+        nvmtl_g1_runtime_capture_set_pipeline_blend(_g1Cap, &gpd, g1ca0 ? &g1b : NULL, vair, pair);
     }
     if (_g2Cap) {
         nvmtl_g2_runtime_pipeline g2pd;
