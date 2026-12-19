@@ -56,6 +56,22 @@ extern "C" {
 #define NVMTL_G1_R_028644_SPI_PS_INPUT_CNTL_0       0x00028644u
 #define NVMTL_G1_MAX_PS_INPUT_CNTL                  16u
 
+/* GFX11 Graphics Scratch Ring context registers (amdgfxregs.h:12455-12466, ac_cmdbuf_cp.c:382-397) */
+#define NVMTL_G1_R_0286E8_SPI_TMPRING_SIZE          0x000286E8u
+#define NVMTL_G1_R_0286EC_SPI_GFX_SCRATCH_BASE_LO   0x000286ECu
+#define NVMTL_G1_R_0286F0_SPI_GFX_SCRATCH_BASE_HI   0x000286F0u
+#define NVMTL_G1_S_0286E8_WAVES(x)                  (((uint32_t)(x) & 0xFFFu)   << 0)
+#define NVMTL_G1_S_0286E8_WAVESIZE(x)               (((uint32_t)(x) & 0x3FFFFu) << 12)
+#define NVMTL_G1_G_0286E8_WAVES(x)                  (((uint32_t)(x) >> 0)  & 0xFFFu)
+#define NVMTL_G1_G_0286E8_WAVESIZE(x)               (((uint32_t)(x) >> 12) & 0x3FFFFu)
+#define NVMTL_G1_SCRATCH_BASE_ALIGN                 256u        /* SPI_GFX_SCRATCH_BASE_LO = va >> 8 */
+#define NVMTL_G1_SCRATCH_WAVESIZE_GRANULARITY       256u        /* GFX11 scratch_wavesize_granularity_shift = 8 */
+#define NVMTL_G1_SCRATCH_MAX_WAVES_PER_SE           0xFFFu      /* 12-bit WAVES field (per SE on GFX11) */
+#define NVMTL_G1_SCRATCH_DEFAULT_WAVES_PHOENIX      384u        /* 32 waves * 12 CUs (1 SE, 2 SA, 6 CU/SA) */
+
+/* RSRC2 SCRATCH_EN bit (identical bit 0 on R_00B22C_SPI_SHADER_PGM_RSRC2_GS & R_00B02C_SPI_SHADER_PGM_RSRC2_PS) */
+#define NVMTL_G1_RSRC2_SCRATCH_EN                   0x00000001u
+
 /* GFX11 Attribute Ring UCONFIG registers (amdgfxregs.h:18633-18696, ac_cmdbuf_cp.c:295-310) */
 #define NVMTL_G1_R_031110_SPI_GS_THROTTLE_CNTL1     0x00031110u
 #define NVMTL_G1_R_031114_SPI_GS_THROTTLE_CNTL2     0x00031114u
@@ -151,6 +167,7 @@ typedef enum {
     NVMTL_G1_EXEC_ERR_SHADER_META,     /* Missing ISA VA, non-Wave32, or invalid Stage 3 VS/PS metadata */
     NVMTL_G1_EXEC_ERR_TEX_DESC,        /* Failed to encode P2 GFX11 T# or S# descriptor */
     NVMTL_G1_EXEC_ERR_FENCE,           /* Invalid/misaligned fence GPU VA */
+    NVMTL_G1_EXEC_ERR_SCRATCH,         /* Invalid/missing/undersized graphics scratch BO for RSRC2.SCRATCH_EN=1 */
     NVMTL_G1_EXEC_ERR_OVERFLOW,        /* Caller IB buffer too small (atomic rollback: ndw unchanged) */
     NVMTL_G1_EXEC_ERR_VALIDATE,        /* Built-in IB validator rejected stream */
 } nvmtl_g1_exec_status;
@@ -172,6 +189,7 @@ typedef struct {
     uint32_t vs_param_exports;       /* Exported varying count (0..32) */
     uint32_t vs_has_attr_ring;       /* 1 if shader writes to GFX11 SPI attribute ring */
     uint32_t user_sgpr_count;        /* Expected user SGPR count (0..16) */
+    uint32_t scratch_bytes_per_wave; /* Per-wave scratch requirement in bytes (256B multiple when RSRC2.SCRATCH_EN=1) */
 } nvmtl_g1_exec_vs_shader;
 
 /* Mirrors the PS register metadata exported by tools/stage3_air_nir_poc/air_nir_abi.h (Phase 9). */
@@ -194,6 +212,7 @@ typedef struct {
     uint32_t has_discard;            /* 1 if shader executes nir_demote / air.discard_fragment */
     uint32_t has_textures;           /* 1 if shader samples Set-0 T#/S# or inline T#/S# */
     uint32_t user_sgpr_count;        /* Expected user SGPR count (0..16) */
+    uint32_t scratch_bytes_per_wave; /* Per-wave scratch requirement in bytes (256B multiple when RSRC2.SCRATCH_EN=1) */
 } nvmtl_g1_exec_ps_shader;
 
 /* Bound shader library for one G1 compositor pass (fixed G1a/G1b archetypes + optional Stage 3 custom pair). */
@@ -217,7 +236,9 @@ typedef struct {
     float    color_rgba[4];          /* Solid color / tint / rounded-rect fill RGBA */
     float    corner_radius_px;       /* Rounded-rect SDF corner radius in pixels */
     float    border_width_px;        /* Rounded-rect border width in pixels (0 = filled) */
-    uint64_t uniform_buf_va;         /* Optional VMID B uniform buffer BDA (for Stage 3 VS/PS shaders) */
+    uint64_t uniform_buf_va;         /* Legacy/shared VMID B uniform buffer BDA (fallback when vs_ubo_va/ps_ubo_va == 0) */
+    uint64_t vs_ubo_va;              /* Split VS uniform buffer BDA for USER_DATA_GS[0..1] (0 -> fallback to uniform_buf_va) */
+    uint64_t ps_ubo_va;              /* Split PS uniform buffer BDA for USER_DATA_PS[0..1] (0 -> fallback to uniform_buf_va) */
     uint64_t set0_table_va;          /* Optional VMID B Set-0 descriptor table VA (if 0, inline T#/S# or default) */
     int      emit_inline_tex_sgprs;  /* 1 = pack P2 8-dw T# + 4-dw S# directly into PS USER_DATA_0..11 (G0.5 style) */
 } nvmtl_g1_exec_draw_aux;
@@ -233,6 +254,14 @@ typedef struct {
     uint64_t                         attr_ring_va;
     uint32_t                         attr_ring_bytes;
 
+    /* GFX11 Graphics Scratch Ring backing (R_0286E8_SPI_TMPRING_SIZE + R_0286EC/F0_SPI_GFX_SCRATCH_BASE_LO/HI).
+     * Mandatory (256B aligned, non-zero, sized for waves * max_scratch_bytes_per_wave) whenever any bound VS/PS
+     * shader in the pass has RSRC2.SCRATCH_EN=1. When all shaders have SCRATCH_EN=0 and scratch_va==0, the
+     * encoder explicitly programs SPI_TMPRING_SIZE=0 and SCRATCH_BASE_LO/HI=0 to clear stale RADV scratch state. */
+    uint64_t                         scratch_va;
+    uint32_t                         scratch_bytes;
+    uint32_t                         scratch_waves;  /* 0 -> auto-derive from scratch_bytes / max_bytes_per_wave (capped to 384) */
+
     /* Optional post-pass 64-bit fence write inside RELEASE_MEM for PhxAccel zero-copy display handoff.
      * When fence_va != 0, RELEASE_MEM writes fence_seq (64-bit) to fence_va (8B aligned VMID B VA). */
     uint64_t                         fence_va;
@@ -242,6 +271,11 @@ typedef struct {
      * textured draws when emit_inline_tex_sgprs == 0). */
     void                            *set0_cpu_buf;
     size_t                           set0_cpu_cap;
+
+    /* Optional split VS/PS UBO VAs used by the auto-emitted LOAD_CLEAR fullscreen quad when
+     * color[0].load_action == NVMTL_G1_LOAD_CLEAR and solid_ps/quad_vs read UBOs (user_sgpr_count != 4). */
+    uint64_t                         clear_vs_ubo_va;
+    uint64_t                         clear_ps_ubo_va;
 } nvmtl_g1_exec_pass_input;
 
 /* Execution / encoding outcome report. */
@@ -255,7 +289,9 @@ typedef struct {
     uint32_t                raw_barriers_emitted;
     uint32_t                ps_flushes_emitted;
     uint32_t                set0_bytes_written;
+    uint32_t                tmpring_size_val; /* Exact R_0286E8_SPI_TMPRING_SIZE value emitted */
     int                     emitted_attr_ring;
+    int                     emitted_scratch_ring;
     int                     emitted_clear_quad;
     int                     emitted_fence_write;
 } nvmtl_g1_exec_result;
@@ -266,6 +302,8 @@ typedef struct {
     nvmtl_gfx11_validate_info base;             /* Base G0 CP packet walker diagnostics */
     uint32_t                  attr_ring_base_val;
     uint32_t                  attr_ring_size_val;
+    uint32_t                  tmpring_size_val;
+    uint64_t                  scratch_base_va;
     uint32_t                  pre_pass_acquire_count;
     uint32_t                  inter_draw_raw_count;
     uint32_t                  inter_draw_ps_flush_count;
@@ -279,6 +317,13 @@ typedef struct {
     uint64_t                  last_fence_va;
     int                       saw_attr_ring_base;
     int                       saw_attr_ring_size;
+    int                       saw_vrs_override_1x1;
+    int                       saw_ge_vrs_rate_1x1;
+    int                       saw_prim_filter_1x;
+    int                       saw_sample_locs_1x;
+    int                       saw_tmpring_size;
+    int                       saw_scratch_base;
+    int                       saw_any_scratch_en;
     int                       saw_pre_pass_acquire;
     int                       saw_vgt_flush;
     int                       saw_post_pass_flush;
@@ -335,6 +380,14 @@ nvmtl_g1_exec_status nvmtl_g1_exec_build_attr_ring_vdesc(uint64_t attr_ring_va,
                                                          uint32_t num_params,
                                                          uint32_t out_vdesc[4]);
 
+/* Compute GFX11 R_0286E8_SPI_TMPRING_SIZE word matching Mesa ac_get_scratch_tmpring_size(GFX11, 1 SE).
+ * Returns NVMTL_G1_EXEC_OK with *tmpring_out = 0 when scratch_bytes_per_wave == 0; otherwise validates
+ * 256B granularity, wave count [1..4095], and buffer capacity >= waves * scratch_bytes_per_wave. */
+nvmtl_g1_exec_status nvmtl_g1_exec_compute_tmpring_size(uint32_t scratch_bytes_per_wave,
+                                                        uint32_t scratch_bytes,
+                                                        uint32_t requested_waves,
+                                                        uint32_t *tmpring_out);
+
 /* Map a G1 pixel format + surface descriptor into a P2 GFX11 2D linear T# (8 dwords) using
  * nvmtl_pm4_write_gfx11_tex2d_linear(), with A8Unorm swizzle fixup (0,0,0,X) and BGR10A2Unorm support. */
 nvmtl_g1_exec_status nvmtl_g1_exec_encode_tex_desc(const nvmtl_g1_surface_desc *surf, uint32_t out_t[8]);
@@ -355,8 +408,12 @@ nvmtl_g1_exec_status nvmtl_g1_exec_encode_pass(nvmtl_gfx11_ib *ib,
 /* Strict fail-closed GFX11 G1a/G1b IB validator.
  * Checks:
  *   - All base GFX11 IP_GFX CP packet framing, alignment, non-compute, non-legacy-VS invariants,
+ *   - Pre-draw GFX11 cold-state VRS 1x1 reset (`PA_SC_VRS_OVERRIDE_CNTL == 0`, `GE_VRS_RATE == 0`),
+ *   - Pre-draw `SPI_TMPRING_SIZE` (0x286E8) + `SPI_GFX_SCRATCH_BASE_LO/HI` (0x286EC/F0) consistency
+ *     with `RSRC2_{GS,PS}.SCRATCH_EN`,
  *   - Pre-pass ACQUIRE_MEM texture/L1/L2 invalidation before first draw,
- *   - Mandatory non-zero SPI_ATTRIBUTE_RING_BASE (0x31118) & SPI_ATTRIBUTE_RING_SIZE (0x3111C) before first draw,
+ *   - Mandatory non-zero SPI_ATTRIBUTE_RING_BASE (0x31118) with high-window VA[47:16] (`0x8000xxxx`)
+ *     & SPI_ATTRIBUTE_RING_SIZE (0x3111C) before first draw,
  *   - Valid non-zero 256B-aligned VS (ES_LO/HI) and PS (PS_LO/HI) shader VAs & Wave32 flags,
  *   - Optional expected fence write in RELEASE_MEM (when require_fence != 0),
  *   - Post-pass VGT_FLUSH + CB/GL2 RELEASE_MEM + ACQUIRE_MEM flush after the final draw. */
