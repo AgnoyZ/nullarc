@@ -1580,6 +1580,49 @@ int nvmtl_g1_runtime_capture_poison(const nvmtl_g1_runtime_capture *cap,
     return (int)cap->n_poison;
 }
 
+int nvmtl_g1_runtime_capture_surface_usage(const nvmtl_g1_runtime_capture *cap,
+                                           nvmtl_g1_runtime_surface_usage *out)
+{
+    if (!cap || !out) return -1;
+    memset(out, 0, sizeof *out);
+    if (cap->pass.color_attachment_count >= 1u) {
+        const nvmtl_g1_surface_desc *rt = &cap->pass.color[0].surface;
+        out->rt_va = rt->vmid_b_va;
+        out->rt_bytes = rt->alloc_bytes;
+        out->rt_width = rt->width;
+        out->rt_height = rt->height;
+        out->rt_pitch_bytes = rt->row_pitch_bytes;
+        out->rt_format = rt->format;
+    }
+    out->has_depth = cap->pass.has_depth_attachment;
+    out->has_stencil = cap->pass.has_stencil_attachment;
+
+    for (uint32_t i = 0u; i < cap->draw_count && i < NVMTL_G1_MAX_DRAWS_PER_PASS; i++) {
+        const nvmtl_g1_draw_desc *d = &cap->draws[i];
+        const uint32_t ntex = (d->n_frag_textures <= NVMTL_G1_MAX_FRAG_TEXTURES)
+                                  ? d->n_frag_textures
+                                  : NVMTL_G1_MAX_FRAG_TEXTURES;
+        for (uint32_t t = 0u; t < ntex; t++) {
+            const uint64_t tva = d->frag_textures[t].vmid_b_va;
+            const uint64_t tsz = d->frag_textures[t].alloc_bytes;
+            if (tva == 0ull) continue;
+            int dup = 0;
+            for (uint32_t k = 0u; k < out->sampled_count; k++) {
+                if (out->sampled_va[k] == tva && out->sampled_bytes[k] == tsz) {
+                    dup = 1;
+                    break;
+                }
+            }
+            if (!dup && out->sampled_count < NVMTL_G1_MAX_DRAWS_PER_PASS) {
+                out->sampled_va[out->sampled_count] = tva;
+                out->sampled_bytes[out->sampled_count] = tsz;
+                out->sampled_count++;
+            }
+        }
+    }
+    return 0;
+}
+
 /* ---- Encode & Submit Bridge ------------------------------------------------------------------------------------ */
 
 static void g1_rt_fill_vs(nvmtl_g1_exec_vs_shader *dst, const nvmtl_g1_runtime_compiled_shader *src, uint64_t isa_va)
@@ -1784,14 +1827,20 @@ static int g1_rt_patch_compositor_ib(const uint32_t *src_ib, size_t src_ndw,
     return 0;
 }
 
-int nvmtl_g1_runtime_encode_and_submit(const nvmtl_g1_runtime_capture *cap,
-                                       const nvmtl_g1_runtime_submit_io *io,
-                                       nvmtl_g1_runtime_submit_result *res_out)
+static int g1_rt_encode_pass_internal(const nvmtl_g1_runtime_capture *cap,
+                                      const nvmtl_g1_runtime_submit_io *io,
+                                      int require_submit_cb,
+                                      uint32_t *ib_out,
+                                      size_t ib_cap_dw,
+                                      size_t *ib_ndw_out,
+                                      nvmtl_g1_runtime_submit_result *res_out,
+                                      uint64_t *fail_mask_out)
 {
-    (void)__atomic_fetch_add(&g1_rt_st_attempts, 1ull, __ATOMIC_RELAXED);
     if (res_out) memset(res_out, 0, sizeof *res_out);
-    if (!cap || !io || !res_out) {
-        nvmtl_g1_runtime_note_attempt_fallback(NVMTL_G1_FB_NULL_OR_MALFORMED);
+    if (ib_ndw_out) *ib_ndw_out = 0u;
+    if (fail_mask_out) *fail_mask_out = NVMTL_G1_FB_NONE;
+    if (!cap || !io || !res_out || !ib_out || !ib_ndw_out || ib_cap_dw == 0u) {
+        if (fail_mask_out) *fail_mask_out = NVMTL_G1_FB_NULL_OR_MALFORMED;
         return -1;
     }
 
@@ -1827,7 +1876,7 @@ int nvmtl_g1_runtime_encode_and_submit(const nvmtl_g1_runtime_capture *cap,
         fail_mask = NVMTL_G1_FB_NULL_OR_MALFORMED;
         goto fail;
     }
-    if (!io->register_isa || !io->alloc_scratch || !io->submit_ib) {
+    if (!io->register_isa || !io->alloc_scratch || (require_submit_cb && !io->submit_ib)) {
         fail_mask = NVMTL_G1_FB_NULL_OR_MALFORMED;
         goto fail;
     }
@@ -2228,7 +2277,7 @@ int nvmtl_g1_runtime_encode_and_submit(const nvmtl_g1_runtime_capture *cap,
         final_ndw = p_ndw;
     }
 
-    if (final_ndw > (size_t)(NVMTL_G1_RUNTIME_MAX_IB_DWORDS - 2u)) {
+    if (final_ndw > ib_cap_dw || final_ndw > (size_t)(NVMTL_G1_RUNTIME_MAX_IB_DWORDS - 2u)) {
         fail_mask = NVMTL_G1_FB_UNSUPPORTED_LAYOUT;
         goto fail;
     }
@@ -2246,31 +2295,11 @@ int nvmtl_g1_runtime_encode_and_submit(const nvmtl_g1_runtime_capture *cap,
         goto fail;
     }
 
-    /* 8. Append the two verified tail NOPs required by the async raw-IB submitter. */
-    final_ib[final_ndw] = NVMTL_PM4_VERIFIED_CLEAR_NOP;
-    final_ib[final_ndw + 1u] = NVMTL_PM4_VERIFIED_CLEAR_NOP;
-    const uint32_t total_dwords = (uint32_t)(final_ndw + 2u);
+    memcpy(ib_out, final_ib, final_ndw * sizeof(uint32_t));
+    *ib_ndw_out = final_ndw;
 
-    /* 9. Collect VMID A poison ranges and submit. */
-    uint64_t p_va[NVMTL_G1_RUNTIME_MAX_POISON];
-    uint64_t p_sz[NVMTL_G1_RUNTIME_MAX_POISON];
-    const int n_poison = nvmtl_g1_runtime_capture_poison(cap, p_va, p_sz, NVMTL_G1_RUNTIME_MAX_POISON);
-    if (n_poison < 0) {
-        fail_mask = NVMTL_G1_FB_UNSUPPORTED_LAYOUT;
-        goto fail;
-    }
-    uint64_t seqno = 0ull;
-    const int sret = io->submit_ib(io->ctx, final_ib, total_dwords,
-                                   n_poison > 0 ? p_va : NULL, n_poison > 0 ? p_sz : NULL,
-                                   (uint32_t)n_poison, &seqno);
-    if (sret != 0) {
-        fail_mask = NVMTL_G1_FB_UNSUPPORTED_LAYOUT;
-        goto fail;
-    }
-
-    nvmtl_g1_runtime_note_attempt_hit();
-    res_out->seqno = seqno;
-    res_out->ib_dwords = total_dwords;
+    res_out->seqno = 0ull;
+    res_out->ib_dwords = (uint32_t)final_ndw;
     res_out->draws_emitted = eres.draws_emitted;
     res_out->set0_bytes_written = eres.set0_bytes_written;
     res_out->exec = eres;
@@ -2290,7 +2319,7 @@ int nvmtl_g1_runtime_encode_and_submit(const nvmtl_g1_runtime_capture *cap,
     return 0;
 
 fail:
-    nvmtl_g1_runtime_note_attempt_fallback(fail_mask);
+    if (fail_mask_out) *fail_mask_out = fail_mask;
     free(ib_buf);
     free(patched_ib);
     free(aux);
@@ -2302,4 +2331,72 @@ fail:
     nvmtl_g1_runtime_compiled_shader_free(&solid_c);
     nvmtl_g1_runtime_compiled_shader_free(&tex_c);
     return -1;
+}
+
+int nvmtl_g1_runtime_encode_pass_ib(const nvmtl_g1_runtime_capture *cap,
+                                    const nvmtl_g1_runtime_submit_io *io,
+                                    uint32_t *ib_out,
+                                    size_t ib_cap_dw,
+                                    size_t *ib_ndw_out,
+                                    nvmtl_g1_runtime_submit_result *res_out,
+                                    uint64_t *fail_mask_out)
+{
+    return g1_rt_encode_pass_internal(cap, io, 0, ib_out, ib_cap_dw, ib_ndw_out, res_out, fail_mask_out);
+}
+
+int nvmtl_g1_runtime_encode_and_submit(const nvmtl_g1_runtime_capture *cap,
+                                       const nvmtl_g1_runtime_submit_io *io,
+                                       nvmtl_g1_runtime_submit_result *res_out)
+{
+    (void)__atomic_fetch_add(&g1_rt_st_attempts, 1ull, __ATOMIC_RELAXED);
+    if (res_out) memset(res_out, 0, sizeof *res_out);
+    if (!cap || !io || !res_out) {
+        nvmtl_g1_runtime_note_attempt_fallback(NVMTL_G1_FB_NULL_OR_MALFORMED);
+        return -1;
+    }
+
+    uint32_t *ib_buf = (uint32_t *)malloc((size_t)NVMTL_G1_RUNTIME_MAX_IB_DWORDS * sizeof(uint32_t));
+    if (!ib_buf) {
+        nvmtl_g1_runtime_note_attempt_fallback(NVMTL_G1_FB_NULL_OR_MALFORMED);
+        return -1;
+    }
+
+    size_t final_ndw = 0u;
+    uint64_t fail_mask = NVMTL_G1_FB_NULL_OR_MALFORMED;
+    if (g1_rt_encode_pass_internal(cap, io, 1, ib_buf,
+                                   (size_t)(NVMTL_G1_RUNTIME_MAX_IB_DWORDS - 2u),
+                                   &final_ndw, res_out, &fail_mask) != 0) {
+        free(ib_buf);
+        nvmtl_g1_runtime_note_attempt_fallback(fail_mask);
+        return -1;
+    }
+
+    /* 8. Append the two verified tail NOPs required by the async raw-IB submitter. */
+    ib_buf[final_ndw] = NVMTL_PM4_VERIFIED_CLEAR_NOP;
+    ib_buf[final_ndw + 1u] = NVMTL_PM4_VERIFIED_CLEAR_NOP;
+    const uint32_t total_dwords = (uint32_t)(final_ndw + 2u);
+
+    /* 9. Collect VMID A poison ranges and submit. */
+    uint64_t p_va[NVMTL_G1_RUNTIME_MAX_POISON];
+    uint64_t p_sz[NVMTL_G1_RUNTIME_MAX_POISON];
+    const int n_poison = nvmtl_g1_runtime_capture_poison(cap, p_va, p_sz, NVMTL_G1_RUNTIME_MAX_POISON);
+    if (n_poison < 0) {
+        free(ib_buf);
+        nvmtl_g1_runtime_note_attempt_fallback(NVMTL_G1_FB_UNSUPPORTED_LAYOUT);
+        return -1;
+    }
+    uint64_t seqno = 0ull;
+    const int sret = io->submit_ib(io->ctx, ib_buf, total_dwords,
+                                   n_poison > 0 ? p_va : NULL, n_poison > 0 ? p_sz : NULL,
+                                   (uint32_t)n_poison, &seqno);
+    free(ib_buf);
+    if (sret != 0) {
+        nvmtl_g1_runtime_note_attempt_fallback(NVMTL_G1_FB_UNSUPPORTED_LAYOUT);
+        return -1;
+    }
+
+    nvmtl_g1_runtime_note_attempt_hit();
+    res_out->seqno = seqno;
+    res_out->ib_dwords = total_dwords;
+    return 0;
 }

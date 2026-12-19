@@ -19,6 +19,9 @@ static int nvmtl_phoenix_color_gtt(uint32_t format, uint32_t type);
 #include "nvmtl_native_render_shadow_diff.h"
 #include "nvmtl_tess_draw.h"
 #include "nvmtl_native_render_g2_runtime.h"
+#include "nvmtl_native_render_multipass.h"
+
+@interface NVMTLCommandBuffer () { @public nvmtl_mp_cb_capture *_nativeRenderMP; } @end
 #import <objc/runtime.h>
 #import <objc/message.h>
 static int nvmtl_trace_on(void);
@@ -4154,22 +4157,48 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
     }
     if (_g1Cap) {
         nvmtl_g1_runtime_capture_end(_g1Cap);
-        if (_cb && !_cb->_nativeRender) {
-            _cb->_nativeRender = _g1Cap;
-        } else {
-            if (_cb && _cb->_nativeRender)
+        if (_cb) {
+            if (!_cb->_nativeRender) {
+                _cb->_nativeRender = _g1Cap;
+            } else {
+                if (!_cb->_nativeRenderMP) {
+                    _cb->_nativeRenderMP = nvmtl_mp_cb_capture_create();
+                    if (_cb->_nativeRenderMP)
+                        (void)nvmtl_mp_cb_capture_add_g1_pass(_cb->_nativeRenderMP, _cb->_nativeRender, 0);
+                }
+                if (_cb->_nativeRenderMP) {
+                    if (nvmtl_mp_cb_capture_add_g1_pass(_cb->_nativeRenderMP, _g1Cap, 1) != 0)
+                        nvmtl_g1_runtime_capture_destroy(_g1Cap);
+                } else {
+                    nvmtl_g1_runtime_capture_destroy(_g1Cap);
+                }
                 nvmtl_g1_runtime_capture_note_ineligible(_cb->_nativeRender, NVMTL_G1_FB_UNSUPPORTED_LAYOUT);
+            }
+        } else {
             nvmtl_g1_runtime_capture_destroy(_g1Cap);
         }
         _g1Cap = NULL;
     }
     if (_g2Cap) {
         nvmtl_g2_runtime_capture_end(_g2Cap);
-        if (_cb && !_cb->_nativeRenderG2) {
-            _cb->_nativeRenderG2 = _g2Cap;
-        } else {
-            if (_cb && _cb->_nativeRenderG2)
+        if (_cb) {
+            if (!_cb->_nativeRenderG2) {
+                _cb->_nativeRenderG2 = _g2Cap;
+            } else {
+                if (!_cb->_nativeRenderMP) {
+                    _cb->_nativeRenderMP = nvmtl_mp_cb_capture_create();
+                    if (_cb->_nativeRenderMP)
+                        (void)nvmtl_mp_cb_capture_add_g2_pass(_cb->_nativeRenderMP, _cb->_nativeRenderG2, 0);
+                }
+                if (_cb->_nativeRenderMP) {
+                    if (nvmtl_mp_cb_capture_add_g2_pass(_cb->_nativeRenderMP, _g2Cap, 1) != 0)
+                        nvmtl_g2_runtime_capture_destroy(_g2Cap);
+                } else {
+                    nvmtl_g2_runtime_capture_destroy(_g2Cap);
+                }
                 nvmtl_g2_runtime_capture_note_ineligible(_cb->_nativeRenderG2, NVMTL_G2_FB_UNSUPPORTED_STATE);
+            }
+        } else {
             nvmtl_g2_runtime_capture_destroy(_g2Cap);
         }
         _g2Cap = NULL;
@@ -6807,6 +6836,7 @@ static BOOL nvmtl_cb_writes_surfaces(NVMTLCommandBuffer *cb) {
     if (!each) (void)nvmtl_surface_commit_wait(self);
 }
 - (id<MTLComputeCommandEncoder>)computeCommandEncoder {
+    if (_nativeRenderMP) nvmtl_mp_cb_capture_note_ineligible(_nativeRenderMP, NVMTL_MP_FB_MIXED_UNSUPPORTED);
     nvmtl_blit_cb_mark_ineligible(self, NVMTL_BLIT_FB_INELIGIBLE_OP);
     NVMTLComputeCommandEncoder *e = [NVMTLComputeCommandEncoder new]; e->_cb = self; _nEnc++; return e;
 }
@@ -6819,6 +6849,7 @@ static BOOL nvmtl_cb_writes_surfaces(NVMTLCommandBuffer *cb) {
 - (id<MTLResourceStateCommandEncoder>)resourceStateCommandEncoder { return nil; }
 - (id<MTLResourceStateCommandEncoder>)resourceStateCommandEncoderWithDescriptor:(MTLResourceStatePassDescriptor *)d { return nil; }
 - (id<MTLBlitCommandEncoder>)blitCommandEncoder {
+    if (_nativeRenderMP) nvmtl_mp_cb_capture_note_ineligible(_nativeRenderMP, NVMTL_MP_FB_MIXED_UNSUPPORTED);
     if (nvmtl_vk_native_optin_process()) {
         _nativeIneligible = YES;
         if (_native) nvmtl_vk_native_rec_note_ineligible(_native, NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING);
@@ -6828,6 +6859,7 @@ static BOOL nvmtl_cb_writes_surfaces(NVMTLCommandBuffer *cb) {
     NVMTLBlitCommandEncoder *e = [NVMTLBlitCommandEncoder new]; e->_cb = self; _nEnc++; return e;
 }
 - (id<MTLAccelerationStructureCommandEncoder>)accelerationStructureCommandEncoder {
+    if (_nativeRenderMP) nvmtl_mp_cb_capture_note_ineligible(_nativeRenderMP, NVMTL_MP_FB_MIXED_UNSUPPORTED);
     if (nvmtl_vk_native_optin_process()) {
         _nativeIneligible = YES;
         if (_native) nvmtl_vk_native_rec_note_ineligible(_native, NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING);
@@ -6875,6 +6907,7 @@ static BOOL nvmtl_cb_writes_surfaces(NVMTLCommandBuffer *cb) {
     if (_nativeBlit) { nvmtl_vk_native_blit_rec_free(_nativeBlit); _nativeBlit = NULL; }
     if (_nativeRender) { nvmtl_g1_runtime_capture_destroy(_nativeRender); _nativeRender = NULL; }
     if (_nativeRenderG2) { nvmtl_g2_runtime_capture_destroy(_nativeRenderG2); _nativeRenderG2 = NULL; }
+    if (_nativeRenderMP) { nvmtl_mp_cb_capture_destroy(_nativeRenderMP); _nativeRenderMP = NULL; }
     if (!_committed && _c.cb) nvmtl_vk_cmd_abandon(&_c);
     [self nvmtlReleaseCapacity];
     @synchronized ([NVMTLCommandBuffer class]) {
@@ -7625,6 +7658,11 @@ static void nvmtl_native_drain_prior_radv_on_queue(NVMTLCommandBuffer *self)
             nvmtl_g2_runtime_capture_destroy(_nativeRenderG2);
             _nativeRenderG2 = NULL;
         }
+        if (_nativeRenderMP) {
+            nvmtl_mp_note_refusal(NVMTL_MP_FB_GATE_OFF);
+            nvmtl_mp_cb_capture_destroy(_nativeRenderMP);
+            _nativeRenderMP = NULL;
+        }
         _nativeRenderUsed = NO;
         _nativeRenderG2Used = NO;
         return NO;
@@ -7647,6 +7685,8 @@ static void nvmtl_native_drain_prior_radv_on_queue(NVMTLCommandBuffer *self)
     _nativeRenderG2 = NULL;
     const BOOL g2_used = _nativeRenderG2Used ? YES : NO;
     _nativeRenderG2Used = NO;
+    nvmtl_mp_cb_capture *mpcap = _nativeRenderMP;
+    _nativeRenderMP = NULL;
 
     /* Preserve strict Metal FIFO order on this MTLCommandQueue across RADV -> Native transitions:
      * if any earlier committed RADV command buffer on the same queue has not yet finished (and
@@ -7784,6 +7824,14 @@ static void nvmtl_native_drain_prior_radv_on_queue(NVMTLCommandBuffer *self)
         }
     } else if (g2_on && g2_used && !render_g2_submitted) {
         nvmtl_g2_runtime_note_attempt_refusal(g2cap ? NVMTL_G2_FB_UNSUPPORTED_STATE : NVMTL_G2_FB_NULL_OR_MALFORMED);
+    }
+    if (mpcap) {
+        /* Multi-pass capture reached commit. The unified multi-pass encoder/submitter is fully
+         * implemented and offline-verified (nvmtl_native_render_multipass.c); live transport
+         * wiring remains fail-closed to the untouched RADV recording in this change. Record the
+         * refusal and destroy the capture so zero partial GPU work or state leaks. */
+        nvmtl_mp_note_refusal(NVMTL_MP_FB_COMMIT_BRIDGE_OFF);
+        nvmtl_mp_cb_capture_destroy(mpcap);
     }
     if (g2cap) nvmtl_g2_runtime_capture_destroy(g2cap);
     if (rcap) nvmtl_g1_runtime_capture_destroy(rcap);

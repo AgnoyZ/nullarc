@@ -407,6 +407,27 @@ int nvmtl_g2_runtime_capture_native_buf_at(const nvmtl_g2_runtime_capture *cap, 
 int nvmtl_g2_runtime_capture_poison(const nvmtl_g2_runtime_capture *cap,
                                     uint64_t *va, uint64_t *size, uint32_t max);
 
+/* Inspect active color/depth attachment VMID B ranges (used by the unified multi-pass
+ * coordinator for RT-to-texture dependency tracking and DB/CB transition barrier planning). */
+typedef struct {
+    uint32_t color_count;
+    uint64_t color_va[NVMTL_G2_RUNTIME_MAX_COLOR_TARGETS];
+    uint64_t color_bytes[NVMTL_G2_RUNTIME_MAX_COLOR_TARGETS];
+    uint32_t color_width[NVMTL_G2_RUNTIME_MAX_COLOR_TARGETS];
+    uint32_t color_height[NVMTL_G2_RUNTIME_MAX_COLOR_TARGETS];
+    uint32_t color_pitch_bytes[NVMTL_G2_RUNTIME_MAX_COLOR_TARGETS];
+    uint32_t color_format[NVMTL_G2_RUNTIME_MAX_COLOR_TARGETS];
+    int      has_depth;
+    int      has_stencil;
+    uint64_t depth_va;
+    uint64_t depth_bytes;
+    uint64_t stencil_va;
+    uint64_t stencil_bytes;
+} nvmtl_g2_runtime_surface_usage;
+
+int nvmtl_g2_runtime_capture_surface_usage(const nvmtl_g2_runtime_capture *cap,
+                                           nvmtl_g2_runtime_surface_usage *out);
+
 /* ---- GFX11 G2 Invariant Validator ------------------------------------------------------------------------------- */
 
 /* Independent re-validation of the emitted G2 3D IB beyond the core G2 validator:
@@ -458,6 +479,19 @@ typedef struct {
     uint32_t               mrt_draws;
     nvmtl_g2_eligibility_t elig;
 } nvmtl_g2_runtime_submit_result;
+
+/* Encode a G2 3D offscreen pass into a caller-owned PM4 IB buffer WITHOUT submitting it or
+ * appending the two tail NOPs. Used by the unified multi-pass coordinator (Item 179 / P6-2)
+ * so G2 3D and G1 2D passes can be chained inside one command buffer with inter-pass barriers.
+ * Does NOT mutate G2 attempt/submit/fallback counters; caller tracks multi-pass telemetry.
+ * On failure, writes *fail_mask_out (if non-NULL) and returns -1. */
+int nvmtl_g2_runtime_encode_pass_ib(const nvmtl_g2_runtime_capture *cap,
+                                    const nvmtl_g2_runtime_submit_io *io,
+                                    uint32_t *ib_out,
+                                    size_t ib_cap_dw,
+                                    size_t *ib_ndw_out,
+                                    nvmtl_g2_runtime_submit_result *res_out,
+                                    uint64_t *fail_mask_out);
 
 /* Validate the captured G2 3D pass, compile VS/PS via the Graphics ABI v2 hook, register ISA,
  * allocate scratch when needed, emit the G2 pass through nvmtl_g2_emit_pass(), re-validate all
