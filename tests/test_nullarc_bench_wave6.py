@@ -968,5 +968,196 @@ class TestShellScriptOffline(unittest.TestCase):
         self.assertNotIn("five Phx fault", text)
 
 
+class TestWave6FinalProbesAndFaultDeltas(unittest.TestCase):
+    def test_parse_g1_metal_probe_live_and_failure_gating(self) -> None:
+        live_ok = "\n".join(
+            [
+                "metal_native_render_g1_probe: MODE=live gpu_calls=0 state=starting",
+                "env: NVMTL_RENDER_BACKEND=native NVMTL_RENDER_ALLOW_PROC=metal_native_render_g1_probe NVMTL_AIR_GRAPHICS_COMPILER=nir render_mode=optin",
+                "scene solid_quad: PASS pixels=4096 exact=4096/4096 elapsed_ms=0.210 gpu_calls=1",
+                "scene textured_quad: PASS pixels=4096 exact=4096/4096 elapsed_ms=0.250 gpu_calls=1",
+                "scene rounded_rect_clip: PASS pixels=4096 exact=4096/4096 elapsed_ms=0.310 gpu_calls=1",
+                "summary: scenes=3 passed=3 failed=0 pixels_each=4096 format=BGRA8Unorm target=64x64 elapsed_ms=0.800 gpu_calls=3",
+            ]
+        )
+        rows = dash.parse_g1_metal_report_text(live_ok)
+        self.assertEqual(len(rows), 3)
+        self.assertEqual([r.scene for r in rows], ["solid_quad", "textured_quad", "rounded_rect_clip"])
+        self.assertTrue(all(r.mode == "optin" and r.bit_exact is True and r.status == "PASS" for r in rows))
+
+        bad_text = live_ok.replace("exact=4096/4096", "exact=4095/4096", 1).replace("scene solid_quad: PASS", "scene solid_quad: FAIL")
+        bad_rows = dash.parse_g1_metal_report_text(bad_text)
+        snap = dataclasses.replace(dash.build_dry_run_snapshot(), g1_metal_scenes=tuple(bad_rows))
+        rep = dash.aggregate_dashboard([snap])
+        self.assertFalse(rep.passed)
+        self.assertTrue(any(r.category == "render_g1_metal" for r in rep.regressions))
+
+    def test_parse_g2_standalone_and_metal_probes(self) -> None:
+        combined = "\n".join(
+            [
+                "LIVE [3d-indexed-triangle-color] PASS 256x256 MRT1 draws=1 seq=11 gpu=0.220ms fence=OK rt0_pixels=65536 exact=65536 within_tol=65536(tol=2) max_delta=0",
+                "LIVE [3d-depth-occlusion       ] PASS 256x256 MRT1 draws=2 seq=12 gpu=0.290ms fence=OK rt0_pixels=65536 exact=65536 within_tol=65536(tol=2) max_delta=0 depth_write=OK",
+                "LIVE [3d-mrt2-dual-color       ] PASS 256x256 MRT2 draws=1 seq=13 gpu=0.310ms fence=OK rt0_pixels=65536 exact=65536 within_tol=65536(tol=2) max_delta=0",
+                "DRY-RUN [3d-fallback-rejection ] PASS fail-closed: MSAA4x=0dw(mask=0x4)",
+                "metal_native_render_g2_probe: MODE=live gpu_calls=0 state=starting",
+                "env: NVMTL_RENDER_BACKEND=native NVMTL_RENDER_G2=1 render_mode=optin",
+                "scene vbo_triangle: PASS pixels=4096 exact=4096/4096 elapsed_ms=0.180 gpu_calls=1",
+                "scene indexed_quad_u16: PASS pixels=4096 exact=4096/4096 elapsed_ms=0.195 gpu_calls=1",
+                "scene indexed_quad_u32: PASS pixels=4096 exact=4096/4096 elapsed_ms=0.198 gpu_calls=1",
+                "scene depth_d32f_overlap: PASS pixels=4096 exact=4096/4096 elapsed_ms=0.240 gpu_calls=1",
+                "scene stencil_mrt_rt0: PASS pixels=4096 exact=4096/4096 elapsed_ms=0.275 gpu_calls=1",
+                "scene stencil_mrt_rt1: PASS pixels=4096 exact=4096/4096 elapsed_ms=0.275 gpu_calls=1",
+                "scene failclosed_d16_depth: PASS pixels=4096 exact=4096/4096 elapsed_ms=0.210 gpu_calls=1",
+            ]
+        )
+        rows = dash.parse_g2_report_text(combined)
+        self.assertEqual(len(rows), 11)
+        standalone = [r for r in rows if r.probe == "standalone"]
+        metal = [r for r in rows if r.probe == "metal"]
+        self.assertEqual(len(standalone), 4)
+        self.assertEqual(len(metal), 7)
+        self.assertEqual(standalone[1].depth_write_ok, True)
+        self.assertEqual(standalone[2].rt_count, 2)
+        self.assertTrue(standalone[3].fail_closed_ok)
+
+        # Depth write missing fails dashboard gate.
+        bad = combined.replace("depth_write=OK", "depth_write=MISSING")
+        bad_snap = dataclasses.replace(dash.build_dry_run_snapshot(), g2_scenes=tuple(dash.parse_g2_report_text(bad)))
+        rep = dash.aggregate_dashboard([bad_snap])
+        self.assertFalse(rep.passed)
+        self.assertTrue(any(r.category == "render_g2" for r in rep.regressions))
+
+    def test_parse_air_nir_phase11_and_metal_air_tex_probe(self) -> None:
+        txt = "\n".join(
+            [
+                "metal_air_tex_probe: MODE=live gpu_calls=0 state=starting",
+                "env: NVMTL_COMPUTE_BACKEND=native NVMTL_AIR_COMPILER=nir NVMTL_AIR_COMPILER_TEX=1 NVMTL_COMPUTE_WAVE_SIZE=32",
+                "2D texture coverage: 665/744 (89.4%)",
+                "pure-2D texture coverage: 574/576 (99.7%)",
+                "graphics VS/PS coverage: 48/113",
+                "kernel tex_copy_f32: PASS pixels=4096 exact=4096/4096 max_delta=0.000000 tolerance=0.000000 elapsed_ms=0.310 gpu_calls=1",
+                "kernel tex_sample_f32: PASS pixels=4096 exact=4096/4096 max_delta=0.000120 tolerance=0.001000 elapsed_ms=0.365 gpu_calls=1",
+                "summary: kernels=2 passed=2 failed=0 pixels_each=4096 dispatches=2 elapsed_ms=0.800",
+            ]
+        )
+        rep = dash.parse_air_nir_report_text(txt)
+        self.assertEqual(rep.tex_covered, 665)
+        self.assertEqual(rep.tex_total, 744)
+        self.assertAlmostEqual(rep.tex_coverage_pct, 89.4, places=1)
+        self.assertIn("pure_2d=574/576", rep.notes)
+        self.assertIn("graphics=48/113", rep.notes)
+        self.assertEqual(len(rep.tex_probe), 2)
+        self.assertEqual(rep.tex_probe[0].kernel, "tex_copy_f32")
+        self.assertTrue(rep.tex_probe[0].bit_exact)
+        self.assertAlmostEqual(rep.tex_probe[0].native_ms, 0.310, places=3)
+
+    def test_parse_tessellation_safety_gate_and_hang_delta_failure(self) -> None:
+        ok_txt = "\n".join(
+            [
+                "test_nmplugin_tess_synth: PASS (84 checks, 0 failures)",
+                "spirv-val: PASS",
+                "Ran 5 tests in 0.012s",
+                "OK",
+                "defects_verified=tcs_nan_neg_outer_gate,patch_id_factor_indexing,patch_draw_range_bounds,instance_count_zero,nan_safe_max_tess_factor",
+                "staged_bundle_verified=true",
+                "trust_list_verified=true",
+                "rollback_verified=true",
+                "live_executed=false",
+                "debug.phx_hang_kills=0",
+                "fault_deltas_clean=true",
+            ]
+        )
+        tg = dash.parse_tess_gate_report_text(ok_txt)
+        self.assertTrue(tg.offline_ready)
+        self.assertTrue(tg.controlled_live_ready)
+        self.assertEqual(len(tg.defects_verified), 5)
+        self.assertEqual(tg.hang_kills_delta, 0)
+        self.assertEqual(tg.status, "PASS")
+
+        hang_txt = ok_txt.replace("debug.phx_hang_kills=0", "debug.phx_hang_kills=1")
+        tg_bad = dash.parse_tess_gate_report_text(hang_txt)
+        self.assertEqual(tg_bad.status, "FAIL")
+        snap = dataclasses.replace(dash.build_dry_run_snapshot(), tess_gate=tg_bad)
+        rep = dash.aggregate_dashboard([snap])
+        self.assertFalse(rep.passed)
+        self.assertTrue(any(r.category == "tessellation_safety" for r in rep.regressions))
+
+    def test_evaluate_7_fault_deltas_assertions(self) -> None:
+        before = {k: 0 for k in dash.FAULT_SYSCTLS}
+        after_clean = {k: 0 for k in dash.FAULT_SYSCTLS}
+        res_ok = dash.evaluate_7_fault_deltas(before, after_clean, 204, 204)
+        self.assertTrue(res_ok["passed"])
+        self.assertTrue(res_ok["windowserver_pid_stable"])
+        self.assertEqual(res_ok["violations"], [])
+        self.assertTrue(all(v == 0 for v in res_ok["deltas"].values()))
+
+        after_hang = dict(after_clean)
+        after_hang["debug.phx_hang_kills"] = 1
+        after_hang["debug.phx_vcn_errors"] = 2
+        res_bad = dash.evaluate_7_fault_deltas(before, after_hang, 204, 999)
+        self.assertFalse(res_bad["passed"])
+        self.assertFalse(res_bad["windowserver_pid_stable"])
+        self.assertEqual(res_bad["deltas"]["debug.phx_hang_kills"], 1)
+        self.assertEqual(res_bad["deltas"]["debug.phx_vcn_errors"], 2)
+        self.assertEqual(len(res_bad["violations"]), 3)
+
+    def test_dry_run_cli_includes_wave6_final_sections_and_overlays(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tdp = pathlib.Path(td)
+            g1m = tdp / "g1m.txt"
+            g1m.write_text(
+                "metal_native_render_g1_probe: MODE=live\n"
+                "env: render_mode=optin\n"
+                "scene solid_quad: PASS pixels=4096 exact=4096/4096 elapsed_ms=0.205 gpu_calls=1\n",
+                encoding="utf-8",
+            )
+            g2 = tdp / "g2.txt"
+            g2.write_text(
+                "LIVE [3d-indexed-triangle-color] PASS 256x256 MRT1 draws=1 seq=1 gpu=0.215ms fence=OK rt0_pixels=65536 exact=65536 within_tol=65536(tol=2) max_delta=0\n",
+                encoding="utf-8",
+            )
+            tg = tdp / "tess.txt"
+            tg.write_text(dash._dry_run_tess_gate_fixture(), encoding="utf-8")
+            md = tdp / "out.md"
+            html = tdp / "out.html"
+            js = tdp / "out.json"
+            rc, _out, err = _run_main(
+                [
+                    "--dry-run",
+                    "--g1-metal-report",
+                    str(g1m),
+                    "--g2-report",
+                    str(g2),
+                    "--tess-gate-report",
+                    str(tg),
+                    "--out-md",
+                    str(md),
+                    "--out-html",
+                    str(html),
+                    "--out-json",
+                    str(js),
+                    "--quiet",
+                ]
+            )
+            self.assertEqual(rc, 0, err)
+            data = json.loads(js.read_text(encoding="utf-8"))
+            self.assertTrue(data["passed"])
+            self.assertEqual(len(data["g1_metal_rows"]), 1)
+            self.assertEqual(len(data["g2_rows"]), 1)
+            self.assertEqual(len(data["tess_gate_rows"]), 1)
+            md_txt = md.read_text(encoding="utf-8")
+            html_txt = html.read_text(encoding="utf-8")
+            for token in (
+                "Native Render G1 Metal Opt-In",
+                "Native Render G2 3D Probes",
+                "Tessellation Safety Regression Gate",
+                "solid_quad",
+                "3d-indexed-triangle-color",
+                "84/84",
+            ):
+                self.assertIn(token, md_txt)
+                self.assertIn(token, html_txt)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -359,7 +359,7 @@ class TestInventoryDryRunAndGatedRun(unittest.TestCase):
         self.assertEqual(dry["mode"], "dry-run")
         self.assertEqual(dry["live_gpu_submissions"], 0)
         self.assertTrue(dry["wave32_interlock_valid"])
-        self.assertEqual(len(dry["cases"]), 15)
+        self.assertEqual(len(dry["cases"]), 20)
         self.assertEqual(fake.invoked_workloads, [])
 
     def test_run_refuses_without_live_gpu_flag(self) -> None:
@@ -737,6 +737,64 @@ class TestInventoryDryRunAndGatedRun(unittest.TestCase):
             str(staged_vcn.resolve()),
         )
         self.assertIn("--no-build", by_id["video_vcn_probe_4k_hevc_main10"]["command"])
+
+    def test_wave6_final_cases_dry_run_and_mocked_live_gates(self) -> None:
+        # Stage the 4 new Wave 6 Final probes and tessellation wiring marker inside the fake repo.
+        for rel in (
+            "build/tools/metal_air_tex_probe",
+            "build/tools/metal_native_render_g1_probe",
+            "build/native_render_g2_probe",
+            "build/tools/metal_native_render_g2_probe",
+            "tests/test_nmplugin_tess_wiring.py",
+        ):
+            p = self.repo / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+
+        fake = FakeSystem()
+        runner = self._runner(fake)
+        wave6_ids = [
+            "compute_air_nir_tex_probe",
+            "render_native_g1_metal_probe",
+            "render_native_g2_probe",
+            "render_native_g2_metal_probe",
+            "render_tessellation_safety_gate",
+        ]
+        dry = cm.build_dry_run_report(runner, suite="all", case_ids=wave6_ids)
+        self.assertEqual(dry["live_gpu_submissions"], 0)
+        by_id = {c["case_id"]: c for c in dry["cases"]}
+        self.assertEqual(set(by_id.keys()), set(wave6_ids))
+        self.assertTrue(all(by_id[k]["available"] for k in wave6_ids))
+        # Verify Wave32 interlock + opt-in envs on AIR-NIR 2D tex, G1 Metal, and G2 Metal probes.
+        self.assertEqual(by_id["compute_air_nir_tex_probe"]["env"].get("NVMTL_AIR_COMPILER_TEX"), "1")
+        self.assertEqual(by_id["compute_air_nir_tex_probe"]["env"].get("NVMTL_COMPUTE_WAVE_SIZE"), "32")
+        self.assertEqual(by_id["render_native_g1_metal_probe"]["env"].get("NVMTL_RENDER_BACKEND"), "native")
+        self.assertEqual(
+            by_id["render_native_g1_metal_probe"]["env"].get("NVMTL_RENDER_ALLOW_PROC"),
+            "metal_native_render_g1_probe",
+        )
+        self.assertEqual(by_id["render_native_g2_metal_probe"]["env"].get("NVMTL_RENDER_G2"), "1")
+        self.assertEqual(
+            by_id["render_native_g2_metal_probe"]["env"].get("NVMTL_RENDER_ALLOW_PROC"),
+            "metal_native_render_g2_probe",
+        )
+        # Verify tessellation safety gate observer aborts cleanly if hang_kills drifts.
+        fake_hang = FakeSystem()
+
+        def inject_hang(_sec: float) -> None:
+            fake_hang.faults["debug.phx_hang_kills"] += 1
+
+        res = cm.run_live_suite(
+            self._runner(fake_hang),
+            suite="render",
+            i_understand_live_gpu=True,
+            case_ids=["render_tessellation_safety_gate"],
+            observe_sec=0.05,
+            sleep_fn=inject_hang,
+        )
+        self.assertFalse(res["passed"])
+        self.assertTrue(res["aborted"])
+        self.assertTrue(any("debug.phx_hang_kills" in f for f in res["cases"][0]["failures"]))
 
 
 if __name__ == "__main__":

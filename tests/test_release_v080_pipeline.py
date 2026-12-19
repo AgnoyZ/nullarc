@@ -1080,6 +1080,101 @@ class TestReleaseScriptAndDocs(unittest.TestCase):
         self.assertIsNone(PERSONAL_PATH_RE.search(doc), "release process doc leaked personal home path")
         self.assertNotIn("{{", doc)
 
+    def test_wave6_final_source_invariants_and_privacy_gate(self) -> None:
+        inv = brb.verify_source_invariants(REPO_ROOT)
+        self.assertEqual(inv["kkext_build"], 36)
+        self.assertTrue(inv.get("tessellation_hardened"))
+        self.assertTrue(inv.get("native_render_g1_optin"))
+        self.assertTrue(inv.get("native_render_g2_optin"))
+
+        # Verify privacy audit helper runs offline and passes on a clean diff or fails cleanly on violation.
+        res = brb.verify_privacy_audit(REPO_ROOT)
+        self.assertTrue(res["passed"])
+        self.assertEqual(res["violations"], 0)
+
+        # Verify --synthetic-fixture --dry-run --check-privacy-audit --json CLI succeeds.
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                str(REPO_ROOT / "tools" / "build_release_bundle.py"),
+                "--synthetic-fixture",
+                "--dry-run",
+                "--check-privacy-audit",
+                "--json",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        payload = json.loads(proc.stdout)
+        self.assertEqual(payload["kext_build"], 36)
+        self.assertEqual(payload["trust_cdhash_count"], 9)
+        self.assertTrue(payload["verified_roundtrip"])
+
+    def test_wave6_final_release_notes_and_runbook_docs(self) -> None:
+        draft = (DOCS_DIR / "RELEASE-v0.8.0-DRAFT.md").read_text(encoding="utf-8")
+        for needle in (
+            "bf4e0100",
+            "#129",
+            "89.4%",
+            "89.1%",
+            "99.7%",
+            "48/113",
+            "PR #121",
+            "PR #124",
+            "PR #126",
+            "PR #127",
+            "PR #128",
+            "PR #129",
+            "metal_native_render_g1_probe",
+            "metal_native_render_g2_probe",
+            "native_render_g2_probe",
+            "WAVE6-FINAL-ACCEPTANCE-RUNBOOK.md",
+            "Live-Verified vs. Wave 6 Final Pending Live Acceptance",
+        ):
+            self.assertIn(needle, draft, f"RELEASE-v0.8.0-DRAFT.md missing Wave 6 Final token: {needle}")
+
+        runbook_path = DOCS_DIR / "WAVE6-FINAL-ACCEPTANCE-RUNBOOK.md"
+        self.assertTrue(runbook_path.is_file(), "docs/WAVE6-FINAL-ACCEPTANCE-RUNBOOK.md missing")
+        runbook = runbook_path.read_text(encoding="utf-8")
+        for needle in (
+            "Step 0:",
+            "Step 1:",
+            "Step 2:",
+            "Step 3:",
+            "Step 4:",
+            "Step 5:",
+            "Step 6:",
+            "Step 7:",
+            "Step 8:",
+            "Step 9:",
+            "Step 10:",
+            "Step 11:",
+            "Step 12:",
+            "verify_wave6_staging.py",
+            "apply-wave6.sh",
+            "rollback-wave6.sh",
+            "RENAME_SWAP",
+            "nvrm610.conf",
+            "nullarc_compat_matrix.py",
+            "NVMTL_AIR_COMPILER_TEX=1",
+            "metal_native_render_g1_probe",
+            "native_render_g2_probe",
+            "metal_native_render_g2_probe",
+            "avc3",
+            "hev1",
+            "debug.phx_hang_kills",
+            "nullarc_bench_dashboard.py",
+            "build_release_bundle.py",
+            "kKextBuild == 36",
+            "recovery-rescue.sh",
+        ):
+            self.assertIn(needle, runbook, f"WAVE6-FINAL-ACCEPTANCE-RUNBOOK.md missing token: {needle}")
+        self.assertIsNone(PERSONAL_PATH_RE.search(runbook), "runbook leaked personal home path")
+        self.assertNotIn("{{", runbook)
+
 
 if __name__ == "__main__":
     unittest.main()

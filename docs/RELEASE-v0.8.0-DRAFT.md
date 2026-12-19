@@ -2,9 +2,11 @@
 
 > **Status: DRAFT — release pipeline preparation only.**
 >
-> This draft is based on `origin/main` at `9770450` (56 merged PRs, `#64`–`#119`, since `v0.7.0`).
+> This draft is based on `origin/main` at `bf4e0100` (66 merged PRs, `#64`–`#129`, since `v0.7.0`,
+> superseding the earlier `9770450` / 56-PR `#64`–`#119` baseline).
 > **No git tag has been created and no GitHub Release has been published.** Final `v0.8.0` packaging and
-> publication remain pending **Wave 6 live packaging sign-off** by the project owner. Nothing in this
+> publication remain pending **Wave 6 Final live acceptance & packaging sign-off** by the project owner
+> (see [`WAVE6-FINAL-ACCEPTANCE-RUNBOOK.md`](WAVE6-FINAL-ACCEPTANCE-RUNBOOK.md)). Nothing in this
 > document authorizes live EFI, AuxKC, NVRAM, SIP, AMFI, or GPU workload mutations; offline gates never
 > substitute for hardware acceptance evidence.
 
@@ -12,31 +14,46 @@
 
 ## 1. Highlights Since v0.7.0
 
-### 1.1 VCN 4.0.2 4K GPUVM Dynamic BO + Cold-Start Video Plugin
+### 1.1 VCN 4.0.2 4K GPUVM Dynamic BO + Cold-Start Video Plugin & Browser Hardening
 
-PRs: `#67`, `#69`, `#81`, `#86`, `#90`, `#104`, `#109`, `#110`.
+PRs: `#67`, `#69`, `#81`, `#86`, `#90`, `#104`, `#109`, `#110`, `#121`.
 
 - **Dynamic GPUVM BO mode (`debug.phx_vcn_gpuvm=1`, opt-in; default `0` coherent fallback)** lifts the
   fixed 128 MiB coherent arena ceiling for high-ref 4K streams while keeping bounded fragmentation.
-- **4K HEVC Main10 P010 acceptance:** `0` errors and `BO drain=0` with dynamic GPUVM BOs.
+- **4K HEVC Main10 P010 acceptance (live-verified Wave 5):** `0` errors and `BO drain=0` with dynamic GPUVM BOs.
 - **`PhxVcnVideoDecoder.bundle`** cold-start CoreMedia VideoToolbox decoder plug-in under
   `/Library/Video/Plug-Ins/`: 5 default clear codecs (`avc1`, `avc3`, `hvc1`, `hev1`, `av01`),
   hardware-accelerated, **zero DRM/FairPlay fourccs** (`drmi`, `zavc`, `cavc`, `qavc`, `qhvc`, `chvc`,
   `ohvc`, `qvp9`, `qav1` forbidden). Experimental `vp09` remains opt-in only.
+- **PR #121 (`avc3`/`hev1` + sandbox hardening — Wave 6 Final pending live acceptance):**
+  `NMXVT_Register` registers `avc3`/`hev1` alongside `avc1`/`hvc1`, handles in-band parameter sets in
+  routing/decoding, and prioritizes `NMXAccel`-first sandbox-safe opens.
 - **`libphxvcnvt.dylib`** exports the exact 18-symbol VCN factory surface including
   `_PhxVcnVtCreateInstance` (Item 155).
 - References: [`VCN-GPUVM-DYNAMIC-BO-DESIGN.md`](VCN-GPUVM-DYNAMIC-BO-DESIGN.md),
   [`VCN-COLD-START-VIDEO-PLUGIN.md`](VCN-COLD-START-VIDEO-PLUGIN.md),
   [`VCN-BROWSER-MEDIA-TAKEOVER.md`](VCN-BROWSER-MEDIA-TAKEOVER.md).
 
-### 1.2 Stage 3 AIR→NIR Compiler Phases 6–10 & Graphics ABI v2
+### 1.2 Stage 3 AIR→NIR Compiler Phases 6–11, Graphics ABI v2 & 2D Texture Runtime
 
-PRs: `#65`, `#74`, `#94`, `#97`, `#108`, `#116`, `#118`.
+PRs: `#65`, `#74`, `#94`, `#97`, `#108`, `#116`, `#118`, `#122`, `#126`.
 
-- **Self-contained pure-buffer coverage:** **894 / 900 (99.3%)** compile cleanly through G1 validation and
-  G2 ACO Wave32 with **0 crashes** in both Debug and Release builds.
-- **Opt-in 2D texture frontend (`NVMTL_AIR_COMPILER_TEX=1`):** coverage rose from `492 / 744` to
-  **541 / 744 (72.7%, +6.6 pp)** with **0 crashes** over the bounded texture corpus.
+- **Self-contained pure-buffer coverage (live-verified Phase 6+P1 compute; offline Phase 10/11):**
+  **894 / 900 (99.3%)** compile cleanly through G1 validation and G2 ACO Wave32 with **0 crashes** in
+  Release (`875 / 900` Debug, 0 crashes).
+- **Opt-in 2D texture frontend (`NVMTL_AIR_COMPILER_TEX=1`, Phase 10 → Phase 11 offline-verified):**
+  bounded 2,000-file texture window rose from Phase 10 (`541 / 744 = 72.7%`, base `536 / 744 = 72.0%`)
+  to **665 / 744 (89.4%)** Release and **663 / 744 (89.1%)** Debug with **0 crashes**; pure-2D
+  (`texture2d` + `depth2d`) reached **574 / 576 (99.7%)** Release / **572 / 576 (99.3%)** Debug.
+  `texture2d_array` is modelled in the offline frontend (`91/91`) while `nvmtl_air_nir_loader.c` rejects
+  it fail-closed at runtime before `dlopen` so Wave 6 executes pure-2D/`depth2d` only.
+- **Graphics VS/PS corpus expansion (PR #126, offline-verified):** rose from `28 / 113` to
+  **48 / 113** (`4/36` VS + `44/77` PS) on both Release and Debug with **0 crashes** and 4/4 Phase 9 G1
+  exact ISA parity preserved.
+- **Driver-side 2D texture runtime wiring & probe (PR #122 — Wave 6 Final pending live acceptance):**
+  `NVMTL_AIR_COMPILER_TEX=1` (default OFF, fail-closed) wires `T#`/`S#` descriptor tables at 32-byte
+  slots into `nvmtl_vk.c` + `nvmtl_native_async.{h,c}` + `nvmtl_air_nir_loader.c`; standalone MIT probe
+  `tools/metal_air_tex_probe.m` (`tex_copy_f32`, `tex_sample_f32`) ready for Wave 6 Final live check.
 - **Graphics ABI v2 (`NULLARC_AIR_NIR_GRAPHICS_ABI_VERSION == 2u`):** VS/PS AIR→GFX11 Wave32 ISA
   compilation with GFX11 register metadata, plus the original Compute ABI v1 surface.
 - **`libnullarc_air_nir.dylib` packaging contract:** exact **6** exported symbols (`nm -gU`) and exact
@@ -47,28 +64,50 @@ PRs: `#65`, `#74`, `#94`, `#97`, `#108`, `#116`, `#118`.
   [`STAGE3-AIR-NIR-PHASE8.md`](STAGE3-AIR-NIR-PHASE8.md),
   [`STAGE3-AIR-NIR-GRAPHICS-VS-PS.md`](STAGE3-AIR-NIR-GRAPHICS-VS-PS.md),
   [`STAGE3-AIR-NIR-PHASE10-TEX-COV85.md`](STAGE3-AIR-NIR-PHASE10-TEX-COV85.md),
+  [`STAGE3-AIR-NIR-PHASE11-TEX85-GFX.md`](STAGE3-AIR-NIR-PHASE11-TEX85-GFX.md),
   [`STAGE3-AIR-NIR-GRAPHICS-ABI-V2.md`](STAGE3-AIR-NIR-GRAPHICS-ABI-V2.md),
-  [`STAGE3-PHASE6-P1-LIVE-ACCEPTANCE.md`](STAGE3-PHASE6-P1-LIVE-ACCEPTANCE.md).
+  [`STAGE3-PHASE6-P1-LIVE-ACCEPTANCE.md`](STAGE3-PHASE6-P1-LIVE-ACCEPTANCE.md),
+  [`WAVE6-AIR-TEX-STAGING.md`](WAVE6-AIR-TEX-STAGING.md).
 
-### 1.3 Native Render G0.5 → G1 Live 780M Multi-Layer Compositor Breakthrough & G2 3D Prototype
+### 1.3 Native Render G0.5 → G1 Live 780M Compositor Breakthrough, G1/G2 Metal Opt-In Wiring & Tessellation Hang Fix
 
-PRs: `#72`, `#73`, `#76`, `#80`, `#98`, `#101`, `#105`, `#107`, `#113`, `#114`, `#115`, `#117`, `#119`.
+PRs: `#72`, `#73`, `#76`, `#80`, `#98`, `#101`, `#105`, `#107`, `#113`, `#114`, `#115`, `#117`, `#119`, `#124`, `#127`, `#128`, `#129`.
 
-- **G0 → G0.5 → G1 progression:** solid fills, textured quads, rounded-rect SDF clips, and multi-layer
-  WindowServer-style compositor scenes on `IP_GFX`.
-- **G1 live 780M compositor breakthrough:** **3/3 × 4/4 live 780M pixel pass, 0 faults** across the
-  multi-layer compositor suite (see [`NATIVE-RENDER-G1C-PROBE.md`](NATIVE-RENDER-G1C-PROBE.md)).
+- **G0 → G0.5 → G1 progression (live-verified):** solid fills, textured quads, rounded-rect SDF clips,
+  and multi-layer WindowServer-style compositor scenes on `IP_GFX`.
+- **G1 live 780M compositor breakthrough (live-verified):** **3/3 × 4/4 live 780M pixel pass, 0 faults**
+  across the multi-layer compositor suite (see [`NATIVE-RENDER-G1C-PROBE.md`](NATIVE-RENDER-G1C-PROBE.md)).
 - **Pre-live hardening and cold-state fixes:** PR #113 VRS 1x1 cold-state reset / attribute-ring base,
   PR #114 pre-live hardening, PR #115 G2 3D pipeline prototype, PR #117 hardware ABI fixes, PR #119 scene-3 SPI fix.
 - **G1b read-only shadow profiler** wired into `NVMTLDriver.bundle` for non-intrusive scene capture.
-- **G2 3D prototype:** depth/stencil (`D32F`, `D24S8`, `D32F+S8`), compare ops, stencil, and 3D pipeline
-  state foundations, verified offline under ASan/UBSan; live 3D deployment remains pending sign-off.
+- **G1 Metal runtime opt-in wiring (PR #127 — offline-verified, pending Wave 6 Final live acceptance):**
+  strict default-OFF gate (`NVMTL_RENDER_BACKEND=native` + exact `NVMTL_RENDER_ALLOW_PROC` +
+  `NVMTL_AIR_GRAPHICS_COMPILER=nir`, kill-switch `NVMTL_NO_NATIVE_RENDER=1`), Graphics ABI v2 VS/PS
+  hook, 5 GFX11 hardware-invariant validators, and standalone MIT probe `tools/metal_native_render_g1_probe.m`
+  (`solid_quad`, `textured_quad`, `rounded_rect_clip`).
+- **G2 3D hardware ABI alignment + Metal 3D opt-in wiring (PR #124, PR #129 — offline-verified, pending Wave 6 Final live acceptance):**
+  GFX11 3D hardware ABI alignment (dynamic `GE_PC_ALLOC`, split PWS vs 64-bit EOP fence `RELEASE_MEM`,
+  `SPI_PS_INPUT_ENA/ADDR` + `SPI_BARYC_CNTL`, DB `SW_MODE=24` `SW_64KB_Z_X` 64 KiB-aligned Z/S, 2-MRT),
+  3D Stage 3 fixtures, standalone `tools/native_render_g2_probe.c`, independent default-OFF Metal 3D gate
+  (`NVMTL_RENDER_G2=1` / `NVMTL_RENDER_G2_ENABLE=1`), and synthetic MIT probe `tools/metal_native_render_g2_probe.m`
+  (5 scenes / 6 checks: `vbo_triangle`, `indexed_quad_u16/u32`, `depth_d32f_overlap`, `stencil_mrt`, `failclosed_d16_depth`).
+- **Tessellation GFX11 ring hang root-cause fix (PR #128 — offline-verified, pending controlled live verification):**
+  eliminates 5 GPU-path defects in `nvmtl_tess_synth.h` / `nvmtl_tess_draw.h` / `NVMTLObjects.m` / `NVMTLDevice.m`:
+  (1) TCS NaN/negative factor sanitization & outer-usable gating before `Log2`/`Ceil`/`Exp2`,
+  (2) per-patch factor offsets indexed by loaded `patch_id` instead of draw order,
+  (3) overflow-safe factor/patch-index/control-point-index/indirect buffer bounds validation before encoding,
+  (4) direct patch draws with `instanceCount == 0` no longer rewritten to 1 instance,
+  (5) NaN-safe `maxTessellationFactor` clamping. Shared-path fix (no app blocklist, no CPU fallback);
+  offline `test-nmplugin-tess-synth` (84 checks ASan+UBSan + `spirv-val`) + `test-nmplugin-tess-wiring` (5 tests) PASS.
 - References: [`NATIVE-RENDER-G05-TEXTURED-QUAD.md`](NATIVE-RENDER-G05-TEXTURED-QUAD.md),
   [`NATIVE-RENDER-G1-WINDOWSERVER-PLAN.md`](NATIVE-RENDER-G1-WINDOWSERVER-PLAN.md),
   [`NATIVE-RENDER-G1A-EXECUTOR.md`](NATIVE-RENDER-G1A-EXECUTOR.md),
   [`NATIVE-RENDER-G1B-SHADOW-WIRING.md`](NATIVE-RENDER-G1B-SHADOW-WIRING.md),
   [`NATIVE-RENDER-G1C-PROBE.md`](NATIVE-RENDER-G1C-PROBE.md),
-  [`NATIVE-RENDER-G2-3D-PIPELINE.md`](NATIVE-RENDER-G2-3D-PIPELINE.md).
+  [`NATIVE-RENDER-G1-METAL-OPTIN.md`](NATIVE-RENDER-G1-METAL-OPTIN.md),
+  [`NATIVE-RENDER-G2-3D-PIPELINE.md`](NATIVE-RENDER-G2-3D-PIPELINE.md),
+  [`NATIVE-RENDER-G2-METAL-OPTIN.md`](NATIVE-RENDER-G2-METAL-OPTIN.md),
+  [`ITEM169-TESS-HANG-FIX.md`](ITEM169-TESS-HANG-FIX.md).
 
 ### 1.4 Native Compute P1/P2B + P3B Native Blit & SPV Prewarm Cache
 
@@ -100,10 +139,22 @@ PRs: `#82`, `#83`, `#84`, `#87`, `#89`, `#95`, `#102`, `#110`.
 - **Recovery & version resilience:** zero-dependency `tools/recovery-rescue.sh` (`--safe-mode`,
   `--restore-backup`, `--restore-efi`) and XNU/SPI version guard (PR #89;
   [`MACOS-VERSION-RESILIENCE.md`](MACOS-VERSION-RESILIENCE.md), [`HCL.md`](HCL.md)).
-- **Reliability controls:** SDMA0 unfreeze and GFXOFF-gated residency (`debug.phx_gfxoff` default `0`;
-  [`GFXOFF-SDMA0-RESIDENCY.md`](GFXOFF-SDMA0-RESIDENCY.md)), Compatibility Matrix harness (PR #84, PR #110;
-  [`APP-COMPAT-MATRIX.md`](APP-COMPAT-MATRIX.md)), and hardware generalization Phase 1 (PR #79;
-  [`HARDWARE-GENERALIZATION-ARCH.md`](HARDWARE-GENERALIZATION-ARCH.md)).
+- **Reliability & release automation (PR #84, PR #110, PR #120, PR #123, PR #125):** SDMA0 unfreeze and
+  GFXOFF-gated residency (`debug.phx_gfxoff` default `0`; [`GFXOFF-SDMA0-RESIDENCY.md`](GFXOFF-SDMA0-RESIDENCY.md)),
+  Compatibility Matrix harness ([`APP-COMPAT-MATRIX.md`](APP-COMPAT-MATRIX.md)), Wave 4–6 Benchmark Dashboard
+  ([`BENCHMARK-DASHBOARD.md`](BENCHMARK-DASHBOARD.md)), Wave 6 offline staging/rollback verifier, and
+  hardware generalization Phase 1 (PR #79; [`HARDWARE-GENERALIZATION-ARCH.md`](HARDWARE-GENERALIZATION-ARCH.md)).
+
+### 1.6 Live-Verified vs. Wave 6 Final Pending Live Acceptance
+
+| Capability / PR Range | Verification Status | Notes |
+| --- | --- | --- |
+| Wave 5 / 5B baseline (`PhxBringup` build 36, `PhxAccel` gamma-2.2 + ZC 120 Hz, `SMCPhxSensor` 11 keys, `NMTrust` strict AMFI, VCN 4K Main10 P010 `BO drain=0`, Stage 3 pure-buffer compute, P3B 7/7 native blit, G1 standalone compositor `3/3 × 4/4` 0 faults) | **Live-verified on 780M (`gfx1103`)** | Cited from published live reports in `docs/`; 0 fault drift, WindowServer PID unchanged. |
+| PR #121 VCN `avc3`/`hev1` routing + NMXAccel-first sandbox opens | **Offline-verified; pending Wave 6 Final live acceptance** | Requires staged `libphxvcnvt.dylib` / nested `libnmxvt`/`libnvencvt` swap. |
+| PR #122 + #126 AIR→NIR Phase 11 2D texture (`89.4%` Release / `89.1%` Debug, pure-2D `99.7%`, graphics `48/113`) + `metal_air_tex_probe` | **Offline-verified; pending Wave 6 Final live acceptance** | Requires staged `libnullarc_air_nir.dylib` + `NVMTLDriver.bundle` swap and opt-in `NVMTL_AIR_COMPILER_TEX=1` probe run. |
+| PR #127 Native Render G1 Metal opt-in wiring + `metal_native_render_g1_probe` | **Offline-verified; pending Wave 6 Final live acceptance** | Default-OFF; requires opt-in `NVMTL_RENDER_BACKEND=native` + exact `NVMTL_RENDER_ALLOW_PROC` live comparison vs RADV control. |
+| PR #124 + #129 Native Render G2 3D ABI + Metal 3D opt-in wiring + `native_render_g2_probe` / `metal_native_render_g2_probe` | **Offline-verified; pending Wave 6 Final live acceptance** | Independently default-OFF (`NVMTL_RENDER_G2=1`); live 3D acceptance not claimed until owner-approved run passes with 0 faults. |
+| PR #128 Tessellation factor sanitization + patch-draw bounds hang fix | **Offline-verified; pending controlled live acceptance** | Shared GPU path in `NVMTLDriver.bundle`; requires staged bundle swap and controlled live check under 7-fault guard. |
 - References: [`SMCPHX-SENSOR.md`](SMCPHX-SENSOR.md),
   [`POWER-SENSORS-BACKLIGHT-UX.md`](POWER-SENSORS-BACKLIGHT-UX.md),
   [`BUILD36-DCN-ZC.md`](BUILD36-DCN-ZC.md).
@@ -129,7 +180,11 @@ Additional gates enforced by the bundler:
 
 - **Source invariants:** `src/phxbringup/v2/PhxV2Tables.h` `kKextBuild == 36`; 11 `SMC_MAKE_IDENTIFIER`
   keys in `SMCPhxSensor.cpp`; `phxfb_bl_gamma` in `phxfb.cpp`; `NULLARC_AIR_NIR_GRAPHICS_ABI_VERSION`
-  `2u` and 6 ABI declarations in `nvmtl_air_nir_abi.h`; `NVMTL_AIR_COMPILER_TEX` in the loader header.
+  `2u` and 6 ABI declarations in `nvmtl_air_nir_abi.h`; `NVMTL_AIR_COMPILER_TEX` in the loader header;
+  tessellation patch-draw bounds/direct-draw validators (`nvmtl_tess_synth.h` / `nvmtl_tess_draw.h`);
+  and strict default-OFF G1/G2 opt-in gate tokens (`nvmtl_native_render_g1_runtime.h` /
+  `nvmtl_native_render_g2_runtime.h`). Optional `--check-privacy-audit` runs `.github/scripts/privacy_audit.py`
+  and fails closed on any non-zero violation count.
 - **PCI table:** `0x19001002 0x15bf1002 0x15c81002 0x164e1002` verified against source for both kexts.
 - **9-CDHash trust parity:** 11 trust images (9 core GPU images + `libnullarc_air_nir.dylib` + the
   `PhxVcnVideoDecoder` plugin binary), where `libnmxvt.dylib`, `libnvencvt.dylib`, and
@@ -218,8 +273,11 @@ See [`INSTALL.md`](INSTALL.md), [`SEAMLESS-UPGRADE-AND-OTA.md`](SEAMLESS-UPGRADE
   soak, multi-stream, and all 4K codec variants remain bounded by the documented tests.
 - **Codec boundaries:** FairPlay/DRM fourccs are excluded. `vp09` is experimental and opt-in only.
   Long-GOP / film-grain / complex-pyramid AV1 streams remain soak-test items.
-- **Native Render G2 3D:** offline pure-C11 + ASan/UBSan foundation; live 3D deployment is not claimed
-  by this draft.
+- **Native Render G1/G2 Metal opt-in & Tessellation fix (PR #124, #127, #128, #129):** offline-verified
+  under ASan/UBSan + `spirv-val` + offline probe tests; live G1/G2 Metal probe execution and controlled
+  tessellation live acceptance remain pending Wave 6 Final owner-approved sign-off (see
+  [`WAVE6-FINAL-ACCEPTANCE-RUNBOOK.md`](WAVE6-FINAL-ACCEPTANCE-RUNBOOK.md)). No live hardware numbers are
+  claimed prior to live execution.
 - **Deferred work:** S0ix sleep and external-display validation remain roadmap items; hardware
   generalization beyond Phase 1 (non-780M APUs / dGPUs) remains planned.
 - **Pending Wave 6 sign-off:** `v0.8.0` tag and GitHub Release publication are intentionally not
