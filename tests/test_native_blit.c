@@ -1123,6 +1123,173 @@ static void test_cross_backend_blit_radv_ordering_and_coherency(void)
     CHECK_EQ_U32(ib3[24], NVMTL_BLIT_GCR_FULL_COMPUTE);
 }
 
+/* ---- 10. Item 125: Unaligned fillBuffer Decomposition & RADV Fallback Coherency Regression Tests ------------- */
+
+static void verify_unaligned_fill_sim(size_t buf_size, size_t offset, size_t length, uint8_t init_byte, uint8_t fill_byte)
+{
+    nvmtl_blit_fill_plan plan;
+    CHECK(nvmtl_blit_plan_unaligned_fill((uint64_t)buf_size, (uint64_t)offset, (uint64_t)length, &plan) == 0);
+
+    /* Alignment invariants on the emitted pieces: */
+    CHECK(plan.head_len <= 6u);
+    CHECK(plan.tail_len <= 3u);
+    if (plan.mid_len > 0u) {
+        CHECK_EQ_U64(plan.mid_off & 3u, 0u);
+        CHECK_EQ_U64(plan.mid_len & 3u, 0u);
+    }
+    CHECK_EQ_U64(plan.head_len + plan.mid_len + plan.tail_len, (uint64_t)length);
+    CHECK_EQ_U32((uint32_t)plan.needs_staging,
+                 (plan.head_len > 0u || plan.tail_len > 0u) ? 1u : 0u);
+
+    /* Simulate GPU execution (head copy + 4B-aligned vkCmdFillBuffer + tail copy) on a fresh buffer. */
+    uint8_t *buf = (uint8_t *)malloc(buf_size ? buf_size : 1u);
+    CHECK(buf != NULL);
+    if (!buf) return;
+    memset(buf, init_byte, buf_size);
+
+    uint8_t stage[16];
+    memset(stage, fill_byte, sizeof stage);
+    if (plan.head_len > 0u) {
+        CHECK(plan.head_off + plan.head_len <= buf_size);
+        memcpy(buf + plan.head_off, stage, (size_t)plan.head_len);
+    }
+    if (plan.mid_len > 0u) {
+        CHECK(plan.mid_off + plan.mid_len <= buf_size);
+        /* Strictly assert 4-byte alignment matching Vulkan vkCmdFillBuffer */
+        CHECK(((plan.mid_off | plan.mid_len) & 3u) == 0u);
+        memset(buf + plan.mid_off, fill_byte, (size_t)plan.mid_len);
+    }
+    if (plan.tail_len > 0u) {
+        CHECK(plan.tail_off + plan.tail_len <= buf_size);
+        memcpy(buf + plan.tail_off, stage, (size_t)plan.tail_len);
+    }
+
+    /* Bit-exact check over entire buffer including untouched guard bytes before and after the range. */
+    for (size_t i = 0; i < buf_size; i++) {
+        const uint8_t exp = (i >= offset && i < offset + length) ? fill_byte : init_byte;
+        if (buf[i] != exp) {
+            fprintf(stderr, "FAIL unaligned_fill(%zu, %zu, %zu) at byte %zu: got 0x%02X expected 0x%02X\n",
+                    buf_size, offset, length, i, buf[i], exp);
+            g_failures++;
+            break;
+        }
+        g_checks++;
+    }
+    free(buf);
+}
+
+static void test_unaligned_fill_fallback_and_coherency(void)
+{
+    /* 1. Exact Wave 5 Test 7 reproduction: buffer size 256, init 0x22, fill range (3, 17) with 0x77.
+     *    Expect head=(3,1), mid=(4,16), tail=(0,0) -> byte 3..19 == 0x77, guards 0..2 and 20..255 == 0x22. */
+    {
+        nvmtl_blit_fill_plan p;
+        CHECK(nvmtl_blit_plan_unaligned_fill(256u, 3u, 17u, &p) == 0);
+        CHECK_EQ_U32((uint32_t)p.needs_staging, 1u);
+        CHECK_EQ_U64(p.head_off, 3u);
+        CHECK_EQ_U64(p.head_len, 1u);
+        CHECK_EQ_U64(p.mid_off, 4u);
+        CHECK_EQ_U64(p.mid_len, 16u);
+        CHECK_EQ_U64(p.tail_len, 0u);
+        verify_unaligned_fill_sim(256u, 3u, 17u, 0x22u, 0x77u);
+    }
+
+    /* 2. Exhaustive matrix of offsets [0..15] and lengths [0..24] inside a 64-byte buffer:
+     *    covers aligned fast-path, head-only, tail-only, head+tail with no mid (1..6B), head+mid+tail. */
+    for (size_t off = 0; off < 16u; off++) {
+        for (size_t len = 0; len <= 24u; len++) {
+            verify_unaligned_fill_sim(64u, off, len, 0x22u, 0x77u);
+        }
+    }
+
+    /* 3. Explicit edge cases: aligned fast path sets needs_staging=0; large multi-chunk unaligned range;
+     *    buffer end boundary; single-byte fills; OOB / overflow / NULL fail-closed. */
+    {
+        nvmtl_blit_fill_plan p;
+        CHECK(nvmtl_blit_plan_unaligned_fill(4096u, 16u, 4064u, &p) == 0);
+        CHECK_EQ_U32((uint32_t)p.needs_staging, 0u);
+        CHECK_EQ_U64(p.mid_off, 16u);
+        CHECK_EQ_U64(p.mid_len, 4064u);
+
+        /* Head + large aligned middle + tail: (1, 65537) -> head (1,3), mid (4,65532), tail (65536,2) */
+        CHECK(nvmtl_blit_plan_unaligned_fill(70000u, 1u, 65537u, &p) == 0);
+        CHECK_EQ_U32((uint32_t)p.needs_staging, 1u);
+        CHECK_EQ_U64(p.head_off, 1u);
+        CHECK_EQ_U64(p.head_len, 3u);
+        CHECK_EQ_U64(p.mid_off, 4u);
+        CHECK_EQ_U64(p.mid_len, 65532u);
+        CHECK_EQ_U64(p.tail_off, 65536u);
+        CHECK_EQ_U64(p.tail_len, 2u);
+        verify_unaligned_fill_sim(70000u, 1u, 65537u, 0x11u, 0xA5u);
+
+        /* 6-byte span straddling one 4-byte boundary without a full 4-byte aligned word: (1, 6) -> [1..7) */
+        CHECK(nvmtl_blit_plan_unaligned_fill(32u, 1u, 6u, &p) == 0);
+        CHECK_EQ_U32((uint32_t)p.needs_staging, 1u);
+        CHECK_EQ_U64(p.head_off, 1u);
+        CHECK_EQ_U64(p.head_len, 6u);
+        CHECK_EQ_U64(p.mid_len, 0u);
+        CHECK_EQ_U64(p.tail_len, 0u);
+        verify_unaligned_fill_sim(32u, 1u, 6u, 0x33u, 0xCCu);
+
+        /* Flush to end of non-4B-multiple buffer */
+        verify_unaligned_fill_sim(19u, 0u, 19u, 0x55u, 0x99u);
+        verify_unaligned_fill_sim(19u, 18u, 1u, 0x55u, 0x99u);
+
+        /* Fail-closed checks: NULL out, OOB offset, OOB length, uint64 wrap */
+        CHECK(nvmtl_blit_plan_unaligned_fill(256u, 0u, 4u, NULL) == -1);
+        CHECK(nvmtl_blit_plan_unaligned_fill(256u, 257u, 1u, &p) == -1);
+        CHECK(nvmtl_blit_plan_unaligned_fill(256u, 250u, 7u, &p) == -1);
+        CHECK(nvmtl_blit_plan_unaligned_fill(256u, UINT64_MAX - 2u, 4u, &p) == -1);
+    }
+
+    /* 4. Dual-VMID coherence check: native blit rejects unaligned fill (NVMTL_BLIT_ERR_UNALIGNED) ->
+     *    falls back to RADV (`before_radv` B->A copies 0x22 -> RADV executes decomposed fill ->
+     *    `after_radv` A->B copies filled bytes back -> CPU `contents` and subsequent native blit see 0x77). */
+    {
+        uint32_t ib[32];
+        nvmtl_pm4_cmd cmd;
+        CHECK(nvmtl_pm4_begin(&cmd, ib, 32) == NVMTL_PM4_OK);
+        CHECK(nvmtl_pm4_gfx11_emit_fill_buffer(&cmd, 0x100000003ull, 17u, 0x77u, NVMTL_BLIT_FLAG_NONE)
+              == NVMTL_BLIT_ERR_UNALIGNED);
+        CHECK_EQ_U32(cmd.count_dwords, 0u);
+
+        sim_dual_buf buf;
+        sim_dual_buf_init(&buf);
+        uint8_t *cpu_view = (uint8_t *)buf.native_mem;
+        uint8_t *radv_view = (uint8_t *)buf.radv_mem;
+        memset(cpu_view, 0x22, sizeof buf.native_mem);
+        nvmtl_coh_mark_native(&buf.coh);
+
+        /* RADV fallback runs for unaligned fillBuffer (3, 17) = 0x77 */
+        sim_radv_before(&buf);
+        nvmtl_blit_fill_plan fp;
+        CHECK(nvmtl_blit_plan_unaligned_fill(sizeof buf.radv_mem, 3u, 17u, &fp) == 0);
+        if (fp.head_len) memset(radv_view + fp.head_off, 0x77, (size_t)fp.head_len);
+        if (fp.mid_len)  memset(radv_view + fp.mid_off,  0x77, (size_t)fp.mid_len);
+        if (fp.tail_len) memset(radv_view + fp.tail_off, 0x77, (size_t)fp.tail_len);
+        sim_radv_after(&buf, 1);
+
+        for (size_t i = 0; i < sizeof buf.native_mem; i++) {
+            const uint8_t exp = (i >= 3u && i < 20u) ? 0x77u : 0x22u;
+            CHECK_EQ_U32(cpu_view[i], exp);
+        }
+
+        /* Subsequent native blit copy reads from `buf` and sees the exact unaligned fill bytes. */
+        sim_dual_buf dst;
+        sim_dual_buf_init(&dst);
+        sim_native_acquire(&buf);
+        sim_native_acquire(&dst);
+        memcpy(dst.native_mem, buf.native_mem, sizeof dst.native_mem);
+        sim_native_release(&buf, 0);
+        sim_native_release(&dst, 1);
+        const uint8_t *dst_view = (const uint8_t *)dst.native_mem;
+        for (size_t i = 0; i < sizeof dst.native_mem; i++) {
+            const uint8_t exp = (i >= 3u && i < 20u) ? 0x77u : 0x22u;
+            CHECK_EQ_U32(dst_view[i], exp);
+        }
+    }
+}
+
 int main(void)
 {
     test_mesa_constants();
@@ -1134,6 +1301,7 @@ int main(void)
     test_p3b_env_gate_and_stats();
     test_p3b_tex2d_gates_and_subrect_math();
     test_cross_backend_blit_radv_ordering_and_coherency();
+    test_unaligned_fill_fallback_and_coherency();
 
     printf("test_native_blit: %d checks, %d failures (CPU-only offline ASan+UBSan, 0 GPU submits)\n",
            g_checks, g_failures);
