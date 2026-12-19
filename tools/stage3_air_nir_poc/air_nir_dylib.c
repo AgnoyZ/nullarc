@@ -71,6 +71,13 @@ fill_layout(const air_nir_shader *sh, const air_nir_stats *stats, nullarc_air_ni
          dst->offset = slots[i].offset;
          dst->size = slots[i].size;
       }
+      if (sh->has_textures && out->n_arg_slots < NULLARC_AIR_NIR_MAX_SLOTS) {
+         nullarc_air_nir_arg_slot *dst = &out->arg_slots[out->n_arg_slots++];
+         dst->kind = NULLARC_AIR_NIR_SLOT_DESC_TABLE;
+         dst->index = 0u;
+         dst->offset = 2u;   /* USER_DATA[2:3], immediately after arg_buf_arg at USER_DATA[0:1] */
+         dst->size = 2u;
+      }
       return;
    }
 
@@ -103,6 +110,13 @@ fill_layout(const air_nir_shader *sh, const air_nir_stats *stats, nullarc_air_ni
          dst->size = 1u;
          sidx++;
       }
+   }
+   if (sh->has_textures && out->n_arg_slots < NULLARC_AIR_NIR_MAX_SLOTS) {
+      nullarc_air_nir_arg_slot *dst = &out->arg_slots[out->n_arg_slots++];
+      dst->kind = NULLARC_AIR_NIR_SLOT_DESC_TABLE;
+      dst->index = 0u;
+      dst->offset = nb * 2u + ns;
+      dst->size = 2u;
    }
 }
 
@@ -138,8 +152,9 @@ nullarc_air_nir_compile(const char *ll, const nullarc_air_nir_opts *opts, nullar
       copy_diag(out, "air_nir_compile: wave_size is not 32");
       return NULLARC_AIR_NIR_ERR_ARG;
    }
-   if (opts->flags != 0u) {
-      copy_diag(out, "air_nir_compile: reserved flags must be 0");
+   /* Accept 0 (pure-buffer default) or additive NULLARC_AIR_NIR_OPT_ALLOW_TEXTURES; reject any unknown bit. */
+   if (opts->flags != 0u && (opts->flags & ~NULLARC_AIR_NIR_OPT_ALLOW_TEXTURES) != 0u) {
+      copy_diag(out, "air_nir_compile: unsupported flag bit in opts->flags");
       return NULLARC_AIR_NIR_ERR_ARG;
    }
    if (!opts->tg[0] || !opts->tg[1] || !opts->tg[2]) {
@@ -157,9 +172,12 @@ nullarc_air_nir_compile(const char *ll, const nullarc_air_nir_opts *opts, nullar
    ai.tg[0] = opts->tg[0];
    ai.tg[1] = opts->tg[1];
    ai.tg[2] = opts->tg[2];
-   /* Fail-closed contract (Phase 7): standard dylib calls compile pure-buffer kernels only and reject
-    * texture/sampler kernels by default. Test harnesses may opt in explicitly via NULLARC_AIR_NIR_ENABLE_TEXTURES=1
-    * without modifying the versioned v1 C ABI or affecting live NVMTLDriver callers. */
+   /* Fail-closed contract (Phase 7 / Phase 10): default opts->flags == 0 compiles pure-buffer kernels only and
+    * rejects texture/sampler kernels as NULLARC_AIR_NIR_ERR_UNSUPPORTED. Callers opt in to 2D T#/S# compute
+    * explicitly via NULLARC_AIR_NIR_OPT_ALLOW_TEXTURES (wired from NVMTL_AIR_COMPILER_TEX=1 in the loader) or
+    * legacy test harness env NULLARC_AIR_NIR_ENABLE_TEXTURES=1. */
+   if (opts->flags & NULLARC_AIR_NIR_OPT_ALLOW_TEXTURES)
+      ai.flags |= AIR_NIR_OPT_ALLOW_TEXTURES;
    const char *tex_env = getenv("NULLARC_AIR_NIR_ENABLE_TEXTURES");
    if (tex_env && tex_env[0] == '1' && tex_env[1] == '\0')
       ai.flags |= AIR_NIR_OPT_ALLOW_TEXTURES;
@@ -168,6 +186,12 @@ nullarc_air_nir_compile(const char *ll, const nullarc_air_nir_opts *opts, nullar
    int rc = air_nir_compile_text(ll, &ai, &sh, diag, sizeof diag);
    if (rc != AIR_NIR_OK) {
       copy_diag(out, diag);
+      /* Classify intentional texture/sampler/imageblock metadata refusals as ERR_UNSUPPORTED so runtime
+       * loaders count them as unsupported_fallbacks rather than compile_failures. */
+      if (rc == AIR_NIR_ERR_NO_KERNEL &&
+          (strstr(diag, "is an AIR texture") || strstr(diag, "is an AIR sampler") ||
+           strstr(diag, "is an AIR imageblock") || strstr(diag, "not supported")))
+         return NULLARC_AIR_NIR_ERR_UNSUPPORTED;
       return rc;
    }
 
@@ -199,9 +223,10 @@ nullarc_air_nir_compile(const char *ll, const nullarc_air_nir_opts *opts, nullar
       air_nir_free(sh);
       return NULLARC_AIR_NIR_ERR_ACO;
    }
+   const uint32_t want_arg_ud = 2u + (sh->has_textures ? 2u : 0u);
    if (stats.uses_arg_buffer &&
        (stats.arg_buffer_bytes == 0 || stats.arg_buffer_bytes > NULLARC_AIR_NIR_ARG_BUFFER_MAX ||
-        stats.user_sgpr != 2u)) {
+        stats.user_sgpr != want_arg_ud)) {
       copy_diag(out, "air_nir_compile: overflow argument-table layout is inconsistent");
       free(isa);
       air_nir_free(sh);
