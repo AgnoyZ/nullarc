@@ -428,7 +428,10 @@ class TestVcnVideoPluginBundle(unittest.TestCase):
             else None
         )
         self.assertEqual(self.live_plugins_before, live_plugins_after)
-        self.assertFalse((LIVE_VIDEO_PLUGINS / "PhxVcnVideoDecoder.bundle").exists())
+        # Verify the offline build never created or modified PhxVcnVideoDecoder.bundle in the live directory.
+        # (A live NullArc host may already have the bundle installed prior to running offline tests.)
+        if self.live_plugins_before is None or "PhxVcnVideoDecoder.bundle" not in self.live_plugins_before:
+            self.assertFalse((LIVE_VIDEO_PLUGINS / "PhxVcnVideoDecoder.bundle").exists())
 
     def test_08_libphxvcnvt_exports_and_dlsym_create_instance_offline(self) -> None:
         # Build libphxvcnvt.dylib offline into tmpdir (-Wall -Wextra -Werror enforced by script).

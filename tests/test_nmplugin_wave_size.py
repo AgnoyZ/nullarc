@@ -281,15 +281,42 @@ int main(void) {
     def test_variant_creation_pins_and_falls_back(self):
         src = VK_SRC.read_text()
         self.assertIn('#include "nvmtl_wave_size.h"', src)
-        # the variant is where the real local size is known: the pin is decided there, from the linearize constant
-        self.assertIn("nvmtl_wave_pin(&g_wave, l, sd[3], &wsize, &wfull)", src)
+        # 1) RADV compute variant creation (nvmtl_compute_variant): real local size + linearize constant
+        m_var = re.search(r"static VkPipeline nvmtl_compute_variant\b.*?\n\}\n", src, re.S)
+        self.assertIsNotNone(m_var, "nvmtl_compute_variant must exist")
+        var_body = m_var.group(0)
+        self.assertEqual(var_body.count("nvmtl_wave_pin("), 1,
+                         "nvmtl_compute_variant must pin via nvmtl_wave_pin exactly once")
+        self.assertIn("nvmtl_wave_pin(&g_wave, l, sd[3], &wsize, &wfull)", var_body)
         # the required subgroup size travels on the stage's pNext chain, and the flag on the same stage
-        self.assertIn("VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO", src)
-        self.assertIn("VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT", src)
+        self.assertIn("VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO", var_body)
+        self.assertIn("VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT", var_body)
         # safety property: a refused pinned pipeline is rebuilt unpinned rather than skipping the dispatch
-        self.assertIn("built UNPINNED instead", src)
-        # the base pipeline (no threadgroup size) is never dispatched, so it carries no pin: exactly one pin site
-        self.assertEqual(src.count("nvmtl_wave_pin("), 1)
+        self.assertIn("built UNPINNED instead", var_body)
+
+        # 2) Native compute ISA variant compiler (nvmtl_vk_native_compile_var): also pins by tg size
+        #    and retries unpinned if the driver refuses the pin
+        m_nat = re.search(r"static int nvmtl_vk_native_compile_var\b.*?\n\}\n", src, re.S)
+        self.assertIsNotNone(m_nat, "nvmtl_vk_native_compile_var must exist")
+        nat_body = m_nat.group(0)
+        self.assertEqual(nat_body.count("nvmtl_wave_pin("), 1,
+                         "nvmtl_vk_native_compile_var must pin via nvmtl_wave_pin exactly once")
+        self.assertIn("nvmtl_wave_pin(&g_wave, tg, 0, &wsize, &wfull)", nat_body)
+        self.assertIn("if (pr != VK_SUCCESS && want_pin)", nat_body)
+        self.assertIn("cpi.stage.pNext = NULL;", nat_body)
+
+        # 3) Base compute pipeline creation (no threadgroup size, never dispatched directly) carries no pin
+        m_base = re.search(r"nvmtl_opaque_CreateComputePipelines\(g_dev, g_vk_pipe_cache, 1, &cpi, NULL, &out->pipe\)", src)
+        self.assertIsNotNone(m_base, "base compute pipeline creation site must exist")
+        base_window = src[max(0, m_base.start() - 600):m_base.end()]
+        self.assertNotIn("nvmtl_wave_pin(", base_window,
+                         "the base compute pipeline (no threadgroup size) must not carry a wave pin")
+        self.assertNotIn("REQUIRED_SUBGROUP_SIZE", base_window,
+                         "the base compute pipeline must not attach a subgroup size pNext")
+
+        # Total pin sites across nvmtl_vk.c must match the two threadgroup-specialized variant paths only
+        self.assertEqual(src.count("nvmtl_wave_pin("), 2,
+                         "unexpected extra nvmtl_wave_pin() site outside compute variant compilers")
 
     def test_feature_is_enabled_only_on_request(self):
         src = VK_SRC.read_text()

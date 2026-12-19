@@ -8,6 +8,7 @@ static unsigned g_ndescPools = 1;
 static pthread_mutex_t g_desc_lock = PTHREAD_MUTEX_INITIALIZER;
 static nvk_buffer g_dummyBuf;
 static nvk_image g_dummyImg, g_dummyStex = { .view = (void *)(uintptr_t)0x222 };
+static void *g_dummyStexViews[NVMTL_STEX_DIM_COUNT];
 static VkSampler g_dummySampler;
 static void *g_dummyTexView;
 static int g_mutable = 1, g_mutable_layout = 1, g_mutable_stex = 1, g_mutable_buf = 1;

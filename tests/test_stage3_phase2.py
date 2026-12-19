@@ -273,8 +273,13 @@ class Phase1BugRegressionTests(unittest.TestCase):
         # AIR_ARG_THREAD_POS_GRID case, but it only produces a value).
         hits = re.findall(r"case AIR_ARG_THREAD_POS_GRID:(.*?)break;", self.code, re.DOTALL)
         self.assertTrue(hits, "AIR_ARG_THREAD_POS_GRID must be handled")
-        self.assertTrue(any("sh->has_wg_id = true;" in h for h in hits),
-                        "the registration switch must set has_wg_id for thread_position_in_grid")
+        # Per-axis bool has_wg_id[3] (1D/2D/3D) or scalar has_wg_id must be marked true for thread_position_in_grid.
+        self.assertTrue(
+            any(re.search(r"sh->has_wg_id(?:\[[^\]]+\])?\s*=\s*true;", h) for h in hits),
+            "the registration switch must set has_wg_id (or has_wg_id[d]) for thread_position_in_grid",
+        )
+        # And the registered axes must actually add workgroup_ids[0..2] system SGPR args.
+        self.assertIn("sh->args.workgroup_ids[0]", self.code)
 
     def test_user_sgprs_counts_only_user_data(self):
         # The workgroup id and the group size arrive as system SGPRs on gfx10+, so they must not be counted in

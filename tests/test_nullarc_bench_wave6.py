@@ -725,6 +725,12 @@ class TestFaultGuardAndLiveSafety(unittest.TestCase):
         dirty[dash.FAULT_SYSCTLS[5]] = 1
         with mock.patch.object(dash, "_guard_snapshot", return_value=(dirty, "100")), mock.patch.object(
             dash, "_run_live_command", side_effect=AssertionError("probe must not run")
+        ), mock.patch.dict(
+            os.environ,
+            {
+                "NVMTL_COMPUTE_WAVE_SIZE": "32",
+                "RADV_PERFTEST": dash.WAVE32_RADV_PERFTEST_TOKEN,
+            },
         ):
             with self.assertRaises(dash.LiveGuardError):
                 dash.collect_live_snapshot(

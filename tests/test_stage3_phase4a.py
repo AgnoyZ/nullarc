@@ -121,13 +121,16 @@ class ScratchEncoderTests(unittest.TestCase):
         for needle in ("!rsrc_en", "bytes_per_wave == 0", "scratch_va == 0",
                        "NVMTL_GFX11_SCRATCH_ALIGN - 1u", "NVMTL_PM4_ERR_SCRATCH"):
             self.assertIn(needle, body, needle)
-        # The CP packet-walk gate tracks the scratch registers and refuses SCRATCH_EN without base/ring.
+        # The CP packet-walk gate tracks the scratch registers and refuses SCRATCH_EN without base/ring
+        # (via the shared ib_dispatch_scratch_ok helper invoked from nvmtl_pm4_validate_ib).
+        gate_section = self.c[self.c.index("static int ib_dispatch_scratch_ok("):]
         gate = self.c[self.c.index("nvmtl_pm4_validate_ib(const uint32_t"):]
+        self.assertIn("ib_dispatch_scratch_ok(", gate)
         self.assertIn("have_scratch_lo", gate)
         self.assertIn("have_scratch_hi", gate)
-        self.assertIn("NVMTL_RSRC2_SCRATCH_EN", gate)
-        self.assertIn("NVMTL_TMPRING_WAVES_MASK", gate)
-        self.assertIn("NVMTL_TMPRING_WAVESIZE_MASK", gate)
+        self.assertIn("NVMTL_RSRC2_SCRATCH_EN", gate_section)
+        self.assertIn("NVMTL_TMPRING_WAVES_MASK", gate_section)
+        self.assertIn("NVMTL_TMPRING_WAVESIZE_MASK", gate_section)
         # The batch pipeline identity includes the scratch state.
         self.assertIn("prev_scratch_va", self.h)
         self.assertIn("prev_scratch_size", self.h)
@@ -266,9 +269,23 @@ class MakefileTests(unittest.TestCase):
         self.assertIn("--dry-run", block)
 
     def test_makefile_never_runs_live(self):
-        # Comments may name the opt-in flag (other targets document it too); no recipe line may contain it.
-        recipes = "\n".join(l for l in self.mk.splitlines() if not l.lstrip().startswith("#"))
-        self.assertNotIn("--live", recipes)
+        # Comments may name the opt-in flag, and offline refusal-gate checks may invoke a probe with
+        # bare `--live` (WITHOUT the explicit acknowledgement flag) solely to assert exit code 3 (refused).
+        # No Makefile recipe line may ever invoke air_nir_live_probe with `--live` or pass the live
+        # acknowledgement flag (`--i-understand-live-gpu`) to any probe.
+        recipes = [l for l in self.mk.splitlines() if not l.lstrip().startswith("#")]
+        for line in recipes:
+            self.assertNotIn("--i-understand-live-gpu", line,
+                             f"Makefile recipe must never pass live acknowledgement flag: {line!r}")
+            if "air_nir_live_probe" in line or "STAGE3_P4_PROBE" in line:
+                self.assertNotIn("--live", line,
+                                 f"Makefile recipe must never run air_nir_live_probe --live: {line!r}")
+            if "--live" in line:
+                # Any other --live reference in a recipe must be either an echo message or a refusal-gate check.
+                is_echo = line.lstrip().startswith(("@echo", "echo"))
+                is_refusal_check = "rc=$$?" in line or "expected 3" in line
+                self.assertTrue(is_echo or is_refusal_check,
+                                f"unexpected --live invocation in Makefile recipe: {line!r}")
 
     def test_probe_binary_is_gitignored(self):
         gitignore = read(ROOT / ".gitignore")
