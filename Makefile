@@ -2298,14 +2298,14 @@ test-vcn: $(VCN_TESTS)
 	done
 
 test-vt: $(DARWIN_TESTS) build/libphxvcnvt.dylib build/libphxvcnvt-san.dylib
-	ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_phx_vcn_vt_backend
-	$(TEST_BIN_DIR)/test_phx_vcn_vt_registration
-	ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_phx_vcn_vt_session --fail-closed build/libphxvcnvt.dylib
-	ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_phx_vcn_vt_session build/libphxvcnvt.dylib
-	ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_phx_vcn_vt_session build/libphxvcnvt-san.dylib
-	ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_phx_vcn_vt_real_pipeline
-	ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_phx_vcn_vt_enc_session build/libphxvcnvt.dylib
-	ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_phx_vcn_vt_enc_session build/libphxvcnvt-san.dylib
+	env -u NVMTL_VCNVT -u NVMTL_VCN_VT -u NMXVT -u PHXVCNVT_REAL ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_phx_vcn_vt_backend
+	env -u NVMTL_VCNVT -u NVMTL_VCN_VT -u NMXVT -u PHXVCNVT_REAL $(TEST_BIN_DIR)/test_phx_vcn_vt_registration
+	env -u NVMTL_VCNVT -u NVMTL_VCN_VT -u NMXVT -u PHXVCNVT_REAL ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_phx_vcn_vt_session --fail-closed build/libphxvcnvt.dylib
+	env -u NVMTL_VCNVT -u NVMTL_VCN_VT -u NMXVT -u PHXVCNVT_REAL ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_phx_vcn_vt_session build/libphxvcnvt.dylib
+	env -u NVMTL_VCNVT -u NVMTL_VCN_VT -u NMXVT -u PHXVCNVT_REAL ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_phx_vcn_vt_session build/libphxvcnvt-san.dylib
+	env -u NVMTL_VCNVT -u NVMTL_VCN_VT -u NMXVT -u PHXVCNVT_REAL ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_phx_vcn_vt_real_pipeline
+	env -u NVMTL_VCNVT -u NVMTL_VCN_VT -u NMXVT -u PHXVCNVT_REAL ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_phx_vcn_vt_enc_session build/libphxvcnvt.dylib
+	env -u NVMTL_VCNVT -u NVMTL_VCN_VT -u NMXVT -u PHXVCNVT_REAL ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_phx_vcn_vt_enc_session build/libphxvcnvt-san.dylib
 
 # ---- Native Compute P3: Standalone GFX11 MEC Native Blit Engine (offline only) ----
 $(TEST_BIN_DIR)/test_native_blit: tests/test_native_blit.c \
@@ -2677,3 +2677,19 @@ test-v080-release-automation: test-wave6-staging
 	nice -n 15 python3 -B tools/nullarc_compat_matrix.py --dry-run --format json >/dev/null
 	@echo "test-v080-release-automation: OK (v0.8.0 release + Wave 6 Final bench/compat/staging offline gates)"
 # ---- End v0.8.0 Release Pipeline & Wave 6 Final Acceptance Automation ----
+
+# ---- Unified Offline CI Gate & Read-Only Host Health Check (Item 176, strictly offline / read-only) ----
+.PHONY: test-health-and-ci offline-ci offline-ci-dry-run health-check
+test-health-and-ci:
+	nice -n 15 python3 -B -m unittest -v tests/test_nullarc_health_and_ci.py
+	@echo "test-health-and-ci: OK (offline mock health fixtures + CI runner unit tests)"
+
+offline-ci-dry-run:
+	nice -n 15 python3 -B tools/nullarc_offline_ci.py --dry-run --jobs 2
+
+offline-ci:
+	nice -n 15 python3 -B tools/nullarc_offline_ci.py --jobs 2
+
+health-check:
+	nice -n 15 python3 -B tools/nullarc_health_check.py
+# ---- End Unified Offline CI Gate & Read-Only Host Health Check ----

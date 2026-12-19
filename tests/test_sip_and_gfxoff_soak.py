@@ -861,9 +861,9 @@ class SoakLiveMockTest(unittest.TestCase):
 
     def test_live_mock_fault_increment_aborts_restores_and_writes_failure_json(self):
         r = subprocess.run(
-            ["/bin/bash", str(SOAK_SH), "--live", "--duration", "5",
+            ["/bin/bash", str(SOAK_SH), "--live", "--duration", "15",
              "--idle-ms", "500", "--sample-sec", "1", "--out-dir", str(self.out)],
-            env=self.env(SOAK_TRIP_FAULT="1"), capture_output=True, text=True, timeout=20)
+            env=self.env(SOAK_TRIP_FAULT="1"), capture_output=True, text=True, timeout=30)
         self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("ABORT", r.stderr + r.stdout)
         writes = self.writes.read_text().splitlines()

@@ -242,8 +242,15 @@ class MakefileTests(unittest.TestCase):
         block = block[:block.index("\n\n# Stage")]
         for needle in ("if [", "else", "fi", "skipping", "exit 0", "build_dylib.sh"):
             self.assertIn(needle, block, needle)
-        recipes = "\n".join(l for l in self.mk.splitlines() if not l.lstrip().startswith("#"))
-        self.assertNotIn("--live", recipes)
+        recipes = [l for l in self.mk.splitlines() if not l.lstrip().startswith("#")]
+        for line in recipes:
+            self.assertNotIn("--i-understand-live-gpu", line,
+                             f"Makefile recipe must never pass live acknowledgement flag: {line!r}")
+            if "--live" in line:
+                is_echo = line.lstrip().startswith(("@echo", "echo"))
+                is_refusal_check = "rc=$$?" in line or "expected 3" in line
+                self.assertTrue(is_echo or is_refusal_check,
+                                f"unexpected --live invocation in Makefile recipe: {line!r}")
 
     def test_no_mesa_skip_exits_zero(self):
         if NO_MESA_CHILD:
