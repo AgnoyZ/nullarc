@@ -46,6 +46,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include "nvmtl_cache_version.h"
@@ -592,11 +593,15 @@ static void test_library_load_source_wiring(void)
     fclose(f);
     src[got] = '\0';
 
-    /* Confirm required opt-in gates, QoS, LRU cap, and isolation hooks are present. */
+    /* Confirm required opt-in gates, QoS, LRU cap, exit flush, dir override, and isolation hooks are present. */
     CHECK(strstr(src, "#include \"nvmtl_spv_prewarm.h\"") != NULL);
     CHECK(strstr(src, "getenv(\"NVMTL_SPV_PREWARM\")") != NULL);
     CHECK(strstr(src, "getenv(\"NVMTL_SPV_CACHE_MAX_MIB\")") != NULL);
+    CHECK(strstr(src, "getenv(\"NVMTL_SPV_CACHE_DIR\")") != NULL);
+    CHECK(strstr(src, "getenv(\"NVMTL_SPVCACHE\")") != NULL);
     CHECK(strstr(src, "QOS_CLASS_BACKGROUND") != NULL);
+    CHECK(strstr(src, "nvmtl_spv_prewarm_flush_on_exit") != NULL);
+    CHECK(strstr(src, "atexit(nvmtl_spv_prewarm_flush_on_exit)") != NULL);
     CHECK(strstr(src, "nvmtl_spv_prewarm_env_enabled") != NULL);
     CHECK(strstr(src, "nvmtl_spv_prewarm_run_hotset_pass") != NULL);
     CHECK(strstr(src, "nvmtl_spv_prewarm_store_record_event") != NULL);
@@ -608,6 +613,92 @@ static void test_library_load_source_wiring(void)
     free(src);
 }
 
+/* ---- Test 6: Short-Lived Multi-Process Relaunch (Wave 5 Item 125 Repro) -- */
+
+static int count_leftover_tmp(const char *dir)
+{
+    DIR *dh = opendir(dir);
+    if (!dh) return -1;
+    int n = 0;
+    struct dirent *de;
+    while ((de = readdir(dh)) != NULL) {
+        if (strstr(de->d_name, ".tmp.") != NULL) n++;
+    }
+    closedir(dh);
+    return n;
+}
+
+static void test_relaunch_index_persistence_and_no_tmp_leak(void)
+{
+    char dir[256];
+    CHECK(make_temp_dir(dir, sizeof dir) == 0);
+
+    uint8_t sha_vs[32], sha_ps[32];
+    nvmtl_spv_prewarm_sha256("wave5_repro_vs", 14u, sha_vs);
+    nvmtl_spv_prewarm_sha256("wave5_repro_ps", 14u, sha_ps);
+
+    nvmtl_spv_prewarm_key_t k_vs, k_ps;
+    CHECK(nvmtl_spv_prewarm_build_library_key(
+              NVMTL_PREWARM_DRIVER_ABI_VERSION, 32u, NVMTL_CACHE_CONTRACT_VERSION,
+              "nvmtl-a1-wave5", "sha256-wave5-u2", 0, "vertex", "",
+              "metal_render_shadow_probe", sha_vs, &k_vs) == NVMTL_PREWARM_OK);
+    CHECK(nvmtl_spv_prewarm_build_library_key(
+              NVMTL_PREWARM_DRIVER_ABI_VERSION, 32u, NVMTL_CACHE_CONTRACT_VERSION,
+              "nvmtl-a1-wave5", "sha256-wave5-u2", 0, "fragment", "",
+              "metal_render_shadow_probe", sha_ps, &k_ps) == NVMTL_PREWARM_OK);
+
+    uint8_t spv_vs[952], spv_ps[1024];
+    make_synthetic_spv(spv_vs, sizeof spv_vs, 0x41u);
+    make_synthetic_spv(spv_ps, sizeof spv_ps, 0x42u);
+
+    /* Launch 1 (separate process): record both VS and PS shaders, flush, close. */
+    pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (pid == 0) {
+        nvmtl_spv_prewarm_store_t *s = NULL;
+        if (nvmtl_spv_prewarm_store_open(dir, NULL, &s) != NVMTL_PREWARM_OK || !s) _exit(10);
+        if (nvmtl_spv_prewarm_store_record_event(s, &k_vs, spv_vs, sizeof spv_vs, 1) != NVMTL_PREWARM_OK) _exit(11);
+        if (nvmtl_spv_prewarm_store_record_event(s, &k_ps, spv_ps, sizeof spv_ps, 1) != NVMTL_PREWARM_OK) _exit(12);
+        nvmtl_spv_prewarm_store_close(s);
+        _exit(0);
+    }
+    int status = 0;
+    CHECK(waitpid(pid, &status, 0) == pid);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
+    char idx_path[512];
+    snprintf(idx_path, sizeof idx_path, "%s/%s", dir, NVMTL_PREWARM_INDEX_FILENAME);
+    CHECK(file_exists(idx_path));
+    CHECK(count_leftover_tmp(dir) == 0);
+
+    /* Launch 2 (relaunch): reopen store and run startup hot-set pass. */
+    nvmtl_spv_prewarm_store_t *store = NULL;
+    CHECK(nvmtl_spv_prewarm_store_open(dir, NULL, &store) == NVMTL_PREWARM_OK);
+    CHECK(nvmtl_spv_prewarm_store_entry_count(store) >= 2u);
+
+    nvmtl_spv_prewarm_hotset_filter_t filter;
+    memset(&filter, 0, sizeof filter);
+    filter.app_bundle_id = "metal_render_shadow_probe";
+    filter.driver_abi_version = NVMTL_PREWARM_DRIVER_ABI_VERSION;
+    filter.wave_size = 32u;
+    filter.backend = NVMTL_PREWARM_BACKEND_RADV;
+    filter.stage_mask = NVMTL_PREWARM_STAGE_MASK_ALL;
+
+    nvmtl_spv_prewarm_pass_report_t rep;
+    CHECK(nvmtl_spv_prewarm_run_hotset_pass(
+              store, &filter, NVMTL_PREWARM_DEFAULT_HOTSET_LIMIT,
+              NVMTL_PREWARM_DEFAULT_MAX_BYTES, NULL, NULL, &rep) == NVMTL_PREWARM_OK);
+    CHECK(rep.planned == 2u);
+    CHECK(rep.warmed == 2u);
+    CHECK(rep.verified_corrupt == 0u);
+    CHECK(rep.failed == 0u);
+    CHECK(rep.bytes_warmed == (uint64_t)(sizeof spv_vs + sizeof spv_ps));
+    CHECK(count_leftover_tmp(dir) == 0);
+
+    nvmtl_spv_prewarm_store_close(store);
+    rm_rf(dir);
+}
+
 int main(void)
 {
     test_env_gate_and_limits();
@@ -615,9 +706,10 @@ int main(void)
     test_record_events_and_hotset_pass();
     test_corruption_recovery_fail_closed();
     test_library_load_source_wiring();
+    test_relaunch_index_persistence_and_no_tmp_leak();
 
     if (g_failures == 0) {
-        printf("PASS: test_nvmtl_spv_prewarm_wiring (%d checks, 5 test groups, 0 failures)\n",
+        printf("PASS: test_nvmtl_spv_prewarm_wiring (%d checks, 6 test groups, 0 failures)\n",
                g_checks);
         return 0;
     }
