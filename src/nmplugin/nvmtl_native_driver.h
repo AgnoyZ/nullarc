@@ -32,6 +32,7 @@
 #include "nvmtl_pm4_compute.h"
 #include "nvmtl_pm4_gfx11_tex.h"
 #include "nvmtl_pm4_gfx11_blit.h"
+#include "nvmtl_native_compute.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -106,6 +107,10 @@ typedef struct {
     uint64_t    indirect_vmid_a;       /* RADV address of the same buffer: poison, never named in the IB */
     uint32_t    indirect_handle;       /* VMID B BO handle */
     uint32_t    indirect_offset;       /* byte offset of the args inside the buffer */
+
+    /* P2 dynamic threadgroup LDS snapshot captured at dispatch record time. */
+    int                       p2_lds_enable;
+    nvmtl_native_p2_lds_state p2_lds;
 } nvmtl_drv_native_dispatch;
 
 typedef struct nvmtl_drv_native_rec {
@@ -116,6 +121,7 @@ typedef struct nvmtl_drv_native_rec {
     nvmtl_drv_native_sampler samp[NVMTL_DRV_NATIVE_MAX_SAMPS];
     nvmtl_drv_native_dispatch disp[NVMTL_DRV_NATIVE_MAX_DISPS];
     uint32_t            n_disp;
+    nvmtl_native_p2_lds_state lds_cur; /* P2: active setThreadgroupMemoryLength:atIndex: table */
     void               *wait_event;
     int                 has_wait;
     uint64_t            wait_value;
@@ -129,8 +135,18 @@ typedef struct nvmtl_drv_native_rec {
 
 typedef void (*nvmtl_drv_complete_fn)(void *user, uint64_t seqno, nvmtl_pm4_status status);
 
-/* 1 when NVMTL_COMPUTE_BACKEND=native and this process is not in the hard exclusion set. Cached. */
+/* 1 when NVMTL_COMPUTE_BACKEND=native and this process is not in the hard exclusion set
+ * (and NVMTL_NO_NATIVE_COMPUTE != "1"). Cached. */
 int nvmtl_vk_native_optin_process(void);
+
+/* P2 opt-in gate: 1 only when nvmtl_vk_native_optin_process() == 1 and NVMTL_COMPUTE_P2=1. Cached. */
+int nvmtl_vk_native_p2_optin_process(void);
+
+/* P2: record setThreadgroupMemoryLength:atIndex: into the command buffer's native record.
+ * When P2 is off (default), non-zero length latches NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING.
+ * When P2 is on, validates index and length (<= 64 KiB), latching NVMTL_NATIVE_FALLBACK_LDS_LIMIT
+ * on overflow or NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING on invalid index/alignment. */
+void nvmtl_vk_native_rec_note_tg_memory(nvmtl_drv_native_rec *rec, uint32_t index, uint64_t length_bytes);
 
 /* Record lifecycle. rec_new returns NULL when the process is not opt-in (or out of memory). */
 nvmtl_drv_native_rec *nvmtl_vk_native_rec_new(void);
