@@ -23,6 +23,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include "nvmtl_spv_prewarm.h"
@@ -868,6 +869,134 @@ static void test_bounds_and_cross_store_reload(void)
     rm_rf(dir);
 }
 
+/* ---- Test 10: Stale `.tmp.<pid>.<seq>` Cleanup & Multi-Process Relaunch -- */
+
+static int count_tmp_files(const char *dir)
+{
+    DIR *dh = opendir(dir);
+    if (!dh) return -1;
+    int count = 0;
+    struct dirent *de;
+    while ((de = readdir(dh)) != NULL) {
+        if (strstr(de->d_name, ".tmp.") != NULL) count++;
+    }
+    closedir(dh);
+    return count;
+}
+
+static void test_stale_tmp_cleanup_and_multiprocess_relaunch(void)
+{
+    char dir[256];
+    CHECK(make_temp_dir(dir, sizeof dir) == 0);
+
+    /* Create a synthetic orphaned temp manifest from a dead PID (simulating a
+     * process killed before rename(2)) plus a live-PID temp file that must NOT
+     * be touched by age-0/dead-PID cleanup. */
+    char dead_tmp[512];
+    char live_tmp[512];
+    snprintf(dead_tmp, sizeof dead_tmp, "%s/%s.tmp.999999.1",
+             dir, NVMTL_PREWARM_INDEX_FILENAME);
+    snprintf(live_tmp, sizeof live_tmp, "%s/%s.tmp.%ld.7",
+             dir, NVMTL_PREWARM_INDEX_FILENAME, (long)getpid());
+
+    {
+        int fd = open(dead_tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        CHECK(fd >= 0);
+        if (fd >= 0) {
+            CHECK(write(fd, "NVPI_ORPHAN_TMP", 15u) == 15);
+            close(fd);
+        }
+        fd = open(live_tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        CHECK(fd >= 0);
+        if (fd >= 0) {
+            CHECK(write(fd, "NVPI_LIVE_TMP", 13u) == 13);
+            close(fd);
+        }
+    }
+    CHECK(file_exists(dead_tmp));
+    CHECK(file_exists(live_tmp));
+
+    /* Opening store must sweep dead-PID orphaned temp files while leaving
+     * current live-PID temp files intact. */
+    nvmtl_spv_prewarm_store_t *store = NULL;
+    CHECK(nvmtl_spv_prewarm_store_open(dir, NULL, &store) == NVMTL_PREWARM_OK);
+    CHECK(!file_exists(dead_tmp));
+    CHECK(file_exists(live_tmp));
+    nvmtl_spv_prewarm_store_close(store);
+    store = NULL;
+
+    /* Remove live_tmp now so we verify 0 leftover .tmp.* after relaunch. */
+    CHECK(unlink(live_tmp) == 0);
+    CHECK(count_tmp_files(dir) == 0);
+
+    /* Multi-process relaunch reproduction:
+     * Child process opens store, records VS + PS entries via record_event
+     * (including legacy-hit backfill), flushes, and exits cleanly. */
+    nvmtl_spv_prewarm_key_t k_vs, k_ps;
+    make_key(&k_vs, 1u, 32u, NVMTL_PREWARM_BACKEND_RADV, NVMTL_PREWARM_STAGE_VS,
+             "nvmtl-a1-test", "metal_render_shadow_probe", "relaunch_vs_shader");
+    make_key(&k_ps, 1u, 32u, NVMTL_PREWARM_BACKEND_RADV, NVMTL_PREWARM_STAGE_PS,
+             "nvmtl-a1-test", "metal_render_shadow_probe", "relaunch_ps_shader");
+
+    uint8_t spv_vs[952], spv_ps[1200];
+    make_synthetic_spv(spv_vs, sizeof spv_vs, 0x31u);
+    make_synthetic_spv(spv_ps, sizeof spv_ps, 0x32u);
+
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (child == 0) {
+        nvmtl_spv_prewarm_store_t *cs = NULL;
+        if (nvmtl_spv_prewarm_store_open(dir, NULL, &cs) != NVMTL_PREWARM_OK || !cs) {
+            _exit(2);
+        }
+        if (nvmtl_spv_prewarm_store_record_event(cs, &k_vs, spv_vs, sizeof spv_vs, 1) != NVMTL_PREWARM_OK) {
+            _exit(3);
+        }
+        if (nvmtl_spv_prewarm_store_record_event(cs, &k_ps, spv_ps, sizeof spv_ps, 0) != NVMTL_PREWARM_OK) {
+            _exit(4);
+        }
+        nvmtl_spv_prewarm_store_close(cs);
+        _exit(0);
+    }
+
+    int status = 0;
+    CHECK(waitpid(child, &status, 0) == child);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
+    /* Verify nvmtl_prewarm_index.bin exists and 0 leftover .tmp.* files remain. */
+    char idx_path[512];
+    snprintf(idx_path, sizeof idx_path, "%s/%s", dir, NVMTL_PREWARM_INDEX_FILENAME);
+    CHECK(file_exists(idx_path));
+    CHECK(count_tmp_files(dir) == 0);
+
+    /* Parent simulates relaunch: open store, run hot-set pass -> entries>=2,
+     * planned>=2, warmed>=2, 0 corrupt, 0 leftover .tmp.* files. */
+    CHECK(nvmtl_spv_prewarm_store_open(dir, NULL, &store) == NVMTL_PREWARM_OK);
+    CHECK(nvmtl_spv_prewarm_store_entry_count(store) == 2u);
+
+    nvmtl_spv_prewarm_hotset_filter_t filt;
+    memset(&filt, 0, sizeof filt);
+    filt.app_bundle_id = "metal_render_shadow_probe";
+    filt.driver_abi_version = 1u;
+    filt.wave_size = 32u;
+    filt.backend = NVMTL_PREWARM_BACKEND_RADV;
+    filt.stage_mask = NVMTL_PREWARM_STAGE_MASK_ALL;
+
+    nvmtl_spv_prewarm_pass_report_t rep;
+    CHECK(nvmtl_spv_prewarm_run_hotset_pass(
+              store, &filt, NVMTL_PREWARM_DEFAULT_HOTSET_LIMIT,
+              NVMTL_PREWARM_DEFAULT_MAX_BYTES, NULL, NULL, &rep) == NVMTL_PREWARM_OK);
+    CHECK(rep.planned == 2u);
+    CHECK(rep.warmed == 2u);
+    CHECK(rep.verified_corrupt == 0u);
+    CHECK(rep.failed == 0u);
+    CHECK(rep.bytes_warmed == (uint64_t)(sizeof spv_vs + sizeof spv_ps));
+    CHECK(count_tmp_files(dir) == 0);
+
+    nvmtl_spv_prewarm_store_close(store);
+    rm_rf(dir);
+}
+
 /* ---- Main ---------------------------------------------------------------- */
 
 int main(void)
@@ -881,11 +1010,12 @@ int main(void)
     test_hotset_and_async_prewarm();
     test_concurrent_readers_writers();
     test_bounds_and_cross_store_reload();
+    test_stale_tmp_cleanup_and_multiprocess_relaunch();
 
     if (g_failures > 0) {
         fprintf(stderr, "FAILED: %d failures across %d checks\n", g_failures, g_checks);
         return 1;
     }
-    printf("PASS: test_nvmtl_spv_prewarm (%d checks, 9 test groups, 0 failures)\n", g_checks);
+    printf("PASS: test_nvmtl_spv_prewarm (%d checks, 10 test groups, 0 failures)\n", g_checks);
     return 0;
 }

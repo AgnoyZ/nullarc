@@ -608,6 +608,13 @@ static void nvmtl_spvcache_drop_stale(const char *dirc) {
 static NSString *nvmtl_spvcache_dir(void) {
     static NSString *dir; static dispatch_once_t once;
     dispatch_once(&once, ^{
+        const char *envDir = getenv("NVMTL_SPV_CACHE_DIR");
+        if (!envDir || !envDir[0]) envDir = getenv("NVMTL_SPVCACHE");
+        if (envDir && envDir[0]) {
+            NSString *explicitDir = @(envDir);
+            if (nvmtl_dir_writable(explicitDir)) { dir = explicitDir; return; }
+            nvlog("spvcache: explicit override %s is not writable - falling back to default spvcache", envDir);
+        }
         NSString *beside = [[nvmtl_aircache_dir() stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"spvcache"];
         NSString *tmp = [NSTemporaryDirectory() stringByAppendingPathComponent:@"nvmtl/spvcache"];
         if (nvmtl_dir_writable(beside)) dir = beside;
@@ -630,15 +637,36 @@ static BOOL nvmtl_spv_prewarm_active(void) {
     return nvmtl_spv_prewarm_env_enabled(getenv("NVMTL_SPV_PREWARM")) ? YES : NO;
 }
 
+static dispatch_queue_t gSpvPrewarmQueue = NULL;
+static _Atomic int gSpvPrewarmExitArmed = 0;
+
+static void nvmtl_spv_prewarm_flush_on_exit(void) {
+    dispatch_queue_t q = gSpvPrewarmQueue;
+    if (!q) return;
+    /* Drain pending async prewarm record blocks (payload + manifest atomic
+     * rename) with a bounded timeout so short-lived processes never leave
+     * an un-renamed `nvmtl_prewarm_index.bin.tmp.<pid>.<seq>` file behind
+     * while guaranteeing shutdown can never hang. */
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    if (!done) return;
+    dispatch_async(q, ^{
+        dispatch_semaphore_signal(done);
+    });
+    (void)dispatch_semaphore_wait(
+        done, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(250LL * NSEC_PER_MSEC)));
+}
+
 static dispatch_queue_t nvmtl_spv_prewarm_bg_queue(void) {
-    static dispatch_queue_t q;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(
             DISPATCH_QUEUE_SERIAL, QOS_CLASS_BACKGROUND, 0);
-        q = dispatch_queue_create("com.nullarc.nvmtl.spv-prewarm", attr);
+        gSpvPrewarmQueue = dispatch_queue_create("com.nullarc.nvmtl.spv-prewarm", attr);
+        if (gSpvPrewarmQueue && !atomic_exchange(&gSpvPrewarmExitArmed, 1)) {
+            (void)atexit(nvmtl_spv_prewarm_flush_on_exit);
+        }
     });
-    return q;
+    return gSpvPrewarmQueue;
 }
 
 static const char *nvmtl_spv_prewarm_app_id(void) {
@@ -770,8 +798,15 @@ static void nvmtl_spv_prewarm_note_async(const unsigned char airSha[CC_SHA256_DI
         @try {
             nvmtl_spv_prewarm_store_t *store = nvmtl_spv_prewarm_store_shared();
             if (store) {
-                (void)nvmtl_spv_prewarm_store_record_event(
+                nvmtl_prewarm_status_t rst = nvmtl_spv_prewarm_store_record_event(
                     store, &key, payloadCopy.bytes, payloadCopy.length, isHit ? 1 : 0);
+                if (rst != NVMTL_PREWARM_OK) {
+                    static _Atomic unsigned errSaid = 0;
+                    if (atomic_fetch_add(&errSaid, 1u) < 4u) {
+                        nvlog("spv prewarm: record_event(%s) failed: %s",
+                              isHit ? "hit" : "store", nvmtl_spv_prewarm_status_str(rst));
+                    }
+                }
             }
         } @catch (NSException *x) {
             nvlog("spv prewarm: record ignored exception %s: %s",
