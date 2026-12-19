@@ -32,6 +32,10 @@ static const char *nvmtl_air_nir_progname(void) { return ""; }
 typedef uint32_t (*nullarc_abi_version_fn)(void);
 typedef int (*nullarc_compile_fn)(const char *, const nullarc_air_nir_opts *, nullarc_air_nir_result *);
 typedef void (*nullarc_result_free_fn)(nullarc_air_nir_result *);
+typedef uint32_t (*nullarc_gfx_abi_version_fn)(void);
+typedef int (*nullarc_gfx_compile_fn)(const char *, const nullarc_air_nir_graphics_opts_t *,
+                                      nullarc_air_nir_graphics_result_t *);
+typedef void (*nullarc_gfx_result_free_fn)(nullarc_air_nir_graphics_result_t *);
 
 typedef struct {
     pthread_mutex_t lock;
@@ -40,6 +44,12 @@ typedef struct {
     nullarc_abi_version_fn version;
     nullarc_compile_fn compile;
     nullarc_result_free_fn result_free;
+    /* Graphics ABI v2 symbols: probed lazily only when nvmtl_air_nir_compile_graphics() is called.
+     * gfx_probe_state: 0 = unprobed, 1 = verified ABI v2 ready, -1 = unavailable / version mismatch. */
+    int gfx_probe_state;
+    nullarc_gfx_abi_version_fn gfx_version;
+    nullarc_gfx_compile_fn gfx_compile;
+    nullarc_gfx_result_free_fn gfx_result_free;
     nvmtl_air_nir_telemetry tel;
 } air_nir_loader_state;
 
@@ -149,6 +159,10 @@ static void loader_unload_locked(void)
     g_loader.version = NULL;
     g_loader.compile = NULL;
     g_loader.result_free = NULL;
+    g_loader.gfx_probe_state = 0;
+    g_loader.gfx_version = NULL;
+    g_loader.gfx_compile = NULL;
+    g_loader.gfx_result_free = NULL;
 }
 
 void nvmtl_air_nir_loader_reset(void)
@@ -174,6 +188,9 @@ static int loader_load_symbol(void *handle, const char *sym, void *fn_out, size_
 _Static_assert(sizeof(nullarc_abi_version_fn) == sizeof(void *), "function and data pointer sizes differ");
 _Static_assert(sizeof(nullarc_compile_fn) == sizeof(void *), "function and data pointer sizes differ");
 _Static_assert(sizeof(nullarc_result_free_fn) == sizeof(void *), "function and data pointer sizes differ");
+_Static_assert(sizeof(nullarc_gfx_abi_version_fn) == sizeof(void *), "function and data pointer sizes differ");
+_Static_assert(sizeof(nullarc_gfx_compile_fn) == sizeof(void *), "function and data pointer sizes differ");
+_Static_assert(sizeof(nullarc_gfx_result_free_fn) == sizeof(void *), "function and data pointer sizes differ");
 
 /* Open and verify the dylib. Caller holds g_loader.lock. Returns NVMTL_AIR_NIR_OK on a usable handle. On failure
  * the telemetry counters are already updated and err holds the reason. */
@@ -1005,4 +1022,254 @@ nvmtl_pm4_status nvmtl_air_nir_prepare_dispatch(const nvmtl_air_nir_compiled *c,
         return vst;
     }
     return NVMTL_PM4_OK;
+}
+
+/* ---- Graphics ABI v2 loader (opt-in via NVMTL_AIR_GRAPHICS_COMPILER=nir, default OFF) --------------------------- */
+
+static void set_gfx_diag(nullarc_air_nir_graphics_result_t *out, const char *msg)
+{
+    if (!out)
+        return;
+    if (!msg)
+        msg = "";
+    size_t n = strlen(msg);
+    if (n >= sizeof(out->diagnostic))
+        n = sizeof(out->diagnostic) - 1u;
+    memcpy(out->diagnostic, msg, n);
+    out->diagnostic[n] = 0;
+}
+
+const char *nvmtl_air_nir_graphics_reason_name(uint32_t reason)
+{
+    switch (reason) {
+    case NULLARC_AIR_NIR_GFX_REASON_OK:                  return "ok";
+    case NULLARC_AIR_NIR_GFX_REASON_INVALID_ARG:         return "invalid_arg";
+    case NULLARC_AIR_NIR_GFX_REASON_UNSUPPORTED_STAGE:   return "unsupported_stage";
+    case NULLARC_AIR_NIR_GFX_REASON_UNSUPPORTED_FEATURE: return "unsupported_feature";
+    case NULLARC_AIR_NIR_GFX_REASON_NO_ENTRY:            return "no_entry";
+    case NULLARC_AIR_NIR_GFX_REASON_PARSE_ERROR:         return "parse_error";
+    case NULLARC_AIR_NIR_GFX_REASON_NIR_ERROR:           return "nir_error";
+    case NULLARC_AIR_NIR_GFX_REASON_ACO_ERROR:           return "aco_error";
+    case NULLARC_AIR_NIR_GFX_REASON_SANITY_GATE:         return "sanity_gate";
+    case NULLARC_AIR_NIR_GFX_REASON_NOMEM:               return "nomem";
+    case NULLARC_AIR_NIR_GFX_REASON_ABI_UNAVAILABLE:     return "abi_unavailable";
+    case NULLARC_AIR_NIR_GFX_REASON_NOT_SELECTED:        return "not_selected";
+    default:                                             return "unknown";
+    }
+}
+
+int nvmtl_air_nir_graphics_selected(const char *graphics_compiler_env)
+{
+    if (!graphics_compiler_env || strcmp(graphics_compiler_env, NVMTL_AIR_NIR_COMPILER_NIR) != 0)
+        return 0;
+    return 1;
+}
+
+int nvmtl_air_nir_graphics_enabled(void)
+{
+    return nvmtl_air_nir_graphics_selected(getenv(NVMTL_AIR_NIR_ENV_GFX_COMPILER));
+}
+
+/* Lazily probe Graphics ABI v2 symbols on the already-open dylib handle. Caller holds g_loader.lock.
+ * Never unloads g_loader.handle on v2 absence so existing v1 compute callers remain 100% unaffected. */
+static int loader_ensure_graphics_locked(const char *path, char *err, size_t err_len)
+{
+    int st = loader_ensure_locked(path, err, err_len);
+    if (st != NVMTL_AIR_NIR_OK) {
+        if (st == NVMTL_AIR_NIR_ERR_ABI)
+            g_loader.tel.graphics_abi_unavailable++;
+        return st;
+    }
+
+    if (g_loader.gfx_probe_state == 1)
+        return NVMTL_AIR_NIR_OK;
+    if (g_loader.gfx_probe_state < 0) {
+        g_loader.tel.graphics_abi_unavailable++;
+        set_err(err, err_len, "loaded dylib does not provide Graphics ABI v2 (v1-only dylib, fail closed)");
+        return NVMTL_AIR_NIR_ERR_ABI;
+    }
+
+    nullarc_gfx_abi_version_fn gfx_ver = NULL;
+    nullarc_gfx_compile_fn gfx_compile = NULL;
+    nullarc_gfx_result_free_fn gfx_free = NULL;
+    if (!loader_load_symbol(g_loader.handle, "nullarc_air_nir_graphics_abi_version", &gfx_ver, sizeof gfx_ver) ||
+        !loader_load_symbol(g_loader.handle, "nullarc_air_nir_compile_graphics", &gfx_compile, sizeof gfx_compile) ||
+        !loader_load_symbol(g_loader.handle, "nullarc_air_nir_free_graphics_result", &gfx_free, sizeof gfx_free)) {
+        g_loader.gfx_probe_state = -1;
+        g_loader.tel.graphics_abi_unavailable++;
+        set_err(err, err_len, "loaded dylib lacks Graphics ABI v2 symbols (v1-only dylib, fail closed)");
+        return NVMTL_AIR_NIR_ERR_ABI;
+    }
+
+    const uint32_t ver = gfx_ver();
+    if (ver != NULLARC_AIR_NIR_GRAPHICS_ABI_VERSION) {
+        g_loader.gfx_probe_state = -1;
+        g_loader.tel.graphics_abi_unavailable++;
+        char buf[256];
+        snprintf(buf, sizeof buf, "dylib Graphics ABI version %u does not match expected %u", ver,
+                 (unsigned)NULLARC_AIR_NIR_GRAPHICS_ABI_VERSION);
+        set_err(err, err_len, buf);
+        return NVMTL_AIR_NIR_ERR_ABI;
+    }
+
+    g_loader.gfx_version = gfx_ver;
+    g_loader.gfx_compile = gfx_compile;
+    g_loader.gfx_result_free = gfx_free;
+    g_loader.gfx_probe_state = 1;
+    return NVMTL_AIR_NIR_OK;
+}
+
+int nvmtl_air_nir_compile_graphics(const char *ll, const nvmtl_air_nir_graphics_opts *opts,
+                                   nullarc_air_nir_graphics_result_t *out, char *err, size_t err_len)
+{
+    if (err && err_len)
+        err[0] = 0;
+    if (!out)
+        return NVMTL_AIR_NIR_ERR_ARG;
+    memset(out, 0, sizeof *out);
+    out->struct_size = (uint32_t)sizeof *out;
+    out->abi_version = NULLARC_AIR_NIR_GRAPHICS_ABI_VERSION;
+    out->desc_table_sgpr_offset = NULLARC_AIR_NIR_GFX_SGPR_NONE;
+    out->attr_ring_sgpr_offset = NULLARC_AIR_NIR_GFX_SGPR_NONE;
+
+    /* DEFAULT PATH: opt-in OFF -> zero dlopen, zero telemetry, immediate fail-closed return. */
+    if (!nvmtl_air_nir_graphics_enabled()) {
+        out->reason = NULLARC_AIR_NIR_GFX_REASON_NOT_SELECTED;
+        set_err(err, err_len, "AIR graphics compiler not selected (NVMTL_AIR_GRAPHICS_COMPILER!=nir)");
+        set_gfx_diag(out, "AIR graphics compiler not selected (NVMTL_AIR_GRAPHICS_COMPILER!=nir)");
+        return NVMTL_AIR_NIR_ERR_NOT_SELECTED;
+    }
+
+    if (!ll || !opts) {
+        out->reason = NULLARC_AIR_NIR_GFX_REASON_INVALID_ARG;
+        set_err(err, err_len, "nvmtl_air_nir_compile_graphics: null argument");
+        set_gfx_diag(out, "nvmtl_air_nir_compile_graphics: null argument");
+        return NVMTL_AIR_NIR_ERR_ARG;
+    }
+
+    pthread_mutex_lock(&g_loader.lock);
+    g_loader.tel.graphics_attempts++;
+
+    out->stage = opts->stage;
+    if (opts->stage != NULLARC_AIR_NIR_STAGE_VERTEX && opts->stage != NULLARC_AIR_NIR_STAGE_FRAGMENT) {
+        g_loader.tel.graphics_unsupported_fallbacks++;
+        pthread_mutex_unlock(&g_loader.lock);
+        out->reason = NULLARC_AIR_NIR_GFX_REASON_UNSUPPORTED_STAGE;
+        set_err(err, err_len, "AIR graphics compiler supports only VERTEX (2) and FRAGMENT (3)");
+        set_gfx_diag(out, "AIR graphics compiler supports only VERTEX (2) and FRAGMENT (3)");
+        return NVMTL_AIR_NIR_ERR_UNSUPPORTED;
+    }
+    if (opts->wave_size != 32u) {
+        g_loader.tel.graphics_compile_failures++;
+        pthread_mutex_unlock(&g_loader.lock);
+        out->reason = NULLARC_AIR_NIR_GFX_REASON_INVALID_ARG;
+        set_err(err, err_len, "AIR graphics compiler requires Wave32 (wave_size == 32)");
+        set_gfx_diag(out, "AIR graphics compiler requires Wave32 (wave_size == 32)");
+        return NVMTL_AIR_NIR_ERR_ARG;
+    }
+    if ((opts->flags & ~NULLARC_AIR_NIR_GFX_FLAG_ALLOW_TEXTURES) != 0u) {
+        g_loader.tel.graphics_unsupported_fallbacks++;
+        pthread_mutex_unlock(&g_loader.lock);
+        out->reason = NULLARC_AIR_NIR_GFX_REASON_UNSUPPORTED_FEATURE;
+        set_err(err, err_len, "AIR graphics compiler refused unknown request flag");
+        set_gfx_diag(out, "AIR graphics compiler refused unknown request flag");
+        return NVMTL_AIR_NIR_ERR_UNSUPPORTED;
+    }
+
+    const char *path = nvmtl_air_nir_dylib_path();
+    const int st = loader_ensure_graphics_locked(path, err, err_len);
+    if (st != NVMTL_AIR_NIR_OK) {
+        if (st == NVMTL_AIR_NIR_ERR_DLOPEN) {
+            /* Missing dylib is an ABI/load unavailability, not a compiler crash. */
+            g_loader.tel.graphics_abi_unavailable++;
+        }
+        out->reason = NULLARC_AIR_NIR_GFX_REASON_ABI_UNAVAILABLE;
+        set_gfx_diag(out, (err && err_len && err[0]) ? err : "Graphics ABI v2 unavailable");
+        pthread_mutex_unlock(&g_loader.lock);
+        return st;
+    }
+
+    nullarc_air_nir_graphics_opts_t dopts;
+    memset(&dopts, 0, sizeof dopts);
+    dopts.struct_size = (uint32_t)sizeof dopts;
+    dopts.stage = opts->stage;
+    dopts.wave_size = 32u;
+    dopts.flags = opts->flags;
+
+    nullarc_air_nir_graphics_result_t res;
+    memset(&res, 0, sizeof res);
+    const int rc = g_loader.gfx_compile(ll, &dopts, &res);
+    if (rc != NULLARC_AIR_NIR_OK) {
+        const int is_unsupported =
+            (rc == NULLARC_AIR_NIR_ERR_UNSUPPORTED ||
+             res.reason == NULLARC_AIR_NIR_GFX_REASON_UNSUPPORTED_STAGE ||
+             res.reason == NULLARC_AIR_NIR_GFX_REASON_UNSUPPORTED_FEATURE);
+        if (is_unsupported)
+            g_loader.tel.graphics_unsupported_fallbacks++;
+        else
+            g_loader.tel.graphics_compile_failures++;
+
+        out->reason = res.reason ? res.reason
+                                 : (is_unsupported ? NULLARC_AIR_NIR_GFX_REASON_UNSUPPORTED_FEATURE
+                                                   : NULLARC_AIR_NIR_GFX_REASON_ACO_ERROR);
+        const char *diag = res.diagnostic[0] ? res.diagnostic : "AIR -> NIR -> ACO graphics compilation refused";
+        set_err(err, err_len, diag);
+        set_gfx_diag(out, diag);
+        g_loader.gfx_result_free(&res);
+        pthread_mutex_unlock(&g_loader.lock);
+        return is_unsupported ? NVMTL_AIR_NIR_ERR_UNSUPPORTED : NVMTL_AIR_NIR_ERR_COMPILE;
+    }
+
+    /* Fail-closed ABI & GFX11 register sanity gate before accepting the compiled graphics ISA. */
+    const uint32_t *words = (const uint32_t *)(const void *)res.isa;
+    int bad = 0;
+    if (res.struct_size != (uint32_t)sizeof res || res.abi_version != NULLARC_AIR_NIR_GRAPHICS_ABI_VERSION)
+        bad = 1;
+    else if (res.stage != opts->stage || res.reason != NULLARC_AIR_NIR_GFX_REASON_OK)
+        bad = 1;
+    else if (!res.isa || res.isa_bytes == 0 || (res.isa_bytes % 4u) != 0 || res.wave_size != 32u)
+        bad = 1;
+    else if (words[res.isa_bytes / 4u - 1u] != NVMTL_GFX11_S_ENDPGM)
+        bad = 1;
+    else if (res.n_arg_slots > NULLARC_AIR_NIR_MAX_SLOTS || res.n_buffers > NULLARC_AIR_NIR_MAX_BUFFERS ||
+             res.n_scalars > NULLARC_AIR_NIR_MAX_SCALARS)
+        bad = 1;
+    else if (res.arg_abi != NULLARC_AIR_NIR_LAYOUT_DIRECT && res.arg_abi != NULLARC_AIR_NIR_LAYOUT_ARG_TABLE)
+        bad = 1;
+    else if (res.arg_abi == NULLARC_AIR_NIR_LAYOUT_ARG_TABLE &&
+             (res.arg_buffer_bytes == 0u || res.arg_buffer_bytes > NULLARC_AIR_NIR_ARG_BUFFER_MAX ||
+              (res.arg_buffer_bytes & (NULLARC_AIR_NIR_ARG_BUFFER_ALIGN - 1u)) != 0u))
+        bad = 1;
+    else if (res.stage == NULLARC_AIR_NIR_STAGE_FRAGMENT &&
+             (res.spi_ps_input_ena == 0u || res.spi_ps_input_addr == 0u ||
+              res.spi_ps_input_cntl_count > NULLARC_AIR_NIR_GFX_MAX_PS_INPUT_CNTL))
+        bad = 1;
+
+    if (bad) {
+        g_loader.tel.graphics_compile_failures++;
+        out->reason = NULLARC_AIR_NIR_GFX_REASON_SANITY_GATE;
+        set_err(err, err_len, "graphics compiler result failed ABI/GFX11 sanity gate (fail closed)");
+        set_gfx_diag(out, "graphics compiler result failed ABI/GFX11 sanity gate (fail closed)");
+        g_loader.gfx_result_free(&res);
+        pthread_mutex_unlock(&g_loader.lock);
+        return NVMTL_AIR_NIR_ERR_COMPILE;
+    }
+
+    /* Transfer ISA ownership cleanly to `out` before clearing `res`. */
+    *out = res;
+    res.isa = NULL;
+    res.isa_bytes = 0;
+    g_loader.gfx_result_free(&res);
+
+    g_loader.tel.graphics_hits++;
+    pthread_mutex_unlock(&g_loader.lock);
+    return NVMTL_AIR_NIR_OK;
+}
+
+void nvmtl_air_nir_graphics_result_free(nullarc_air_nir_graphics_result_t *r)
+{
+    if (!r)
+        return;
+    free(r->isa);
+    memset(r, 0, sizeof *r);
 }

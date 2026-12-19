@@ -58,6 +58,7 @@ extern "C" {
 #define NVMTL_AIR_NIR_ENV_COMPILER  "NVMTL_AIR_COMPILER"
 #define NVMTL_AIR_NIR_ENV_DYLIB     "NVMTL_AIR_NIR_DYLIB"
 #define NVMTL_AIR_NIR_COMPILER_NIR  "nir"
+#define NVMTL_AIR_NIR_ENV_GFX_COMPILER "NVMTL_AIR_GRAPHICS_COMPILER"
 
 /* Status codes. 0 is success; every failure is negative and means "fall back to the existing path". */
 enum {
@@ -94,6 +95,12 @@ typedef struct {
     uint64_t compile_failures;      /* unexpected compiler / parse / NIR / ACO / sanity-gate errors only */
     uint64_t dispatches_air_nir;    /* Stage 3 Phase 5C: dispatches executed on the AIR -> NIR -> ACO ISA */
     uint64_t unsupported_fallbacks; /* P2B: intentional fail-closed capability refusals (textures, indirect, unsupported AIR) */
+    /* Graphics ABI v2 telemetry (default 0 while NVMTL_AIR_GRAPHICS_COMPILER is unset / not "nir") */
+    uint64_t graphics_attempts;
+    uint64_t graphics_hits;
+    uint64_t graphics_unsupported_fallbacks;
+    uint64_t graphics_compile_failures;
+    uint64_t graphics_abi_unavailable;
 } nvmtl_air_nir_telemetry;
 
 /* The driver's view of a compiled shader's dispatch layout plus the Metal binding contract parsed from the AIR
@@ -224,6 +231,39 @@ nvmtl_pm4_status nvmtl_air_nir_prepare_dispatch(const nvmtl_air_nir_compiled *c,
 
 /* Human-readable status name; never NULL. */
 const char *nvmtl_air_nir_status_name(int status);
+
+/* ---- Graphics ABI v2 loader API (opt-in via NVMTL_AIR_GRAPHICS_COMPILER=nir, default OFF) ----------------------
+ *
+ * Strictly additive: compute callers using nvmtl_air_nir_compile() never probe Graphics ABI v2 symbols.
+ * Graphics callers lazily probe the v2 symbols via dlsym() only when NVMTL_AIR_GRAPHICS_COMPILER=nir is active
+ * and nvmtl_air_nir_compile_graphics() is called; loading an older v1-only dylib fails closed with
+ * NVMTL_AIR_NIR_ERR_ABI and out->reason == NULLARC_AIR_NIR_GFX_REASON_ABI_UNAVAILABLE without disturbing v1 compute. */
+
+typedef struct {
+    uint32_t stage;      /* NULLARC_AIR_NIR_STAGE_VERTEX (2) or NULLARC_AIR_NIR_STAGE_FRAGMENT (3) */
+    uint32_t wave_size;  /* must be 32 (GFX11 Wave32 interlock) */
+    uint32_t flags;      /* 0 or NULLARC_AIR_NIR_GFX_FLAG_ALLOW_TEXTURES */
+} nvmtl_air_nir_graphics_opts;
+
+/* Pure selection rule for Graphics ABI v2 (no getenv, no dlopen). Returns 1 only when
+ * graphics_compiler_env is exactly "nir". */
+int nvmtl_air_nir_graphics_selected(const char *graphics_compiler_env);
+
+/* Evaluate NVMTL_AIR_GRAPHICS_COMPILER in the current environment. Default OFF (0). Never calls dlopen. */
+int nvmtl_air_nir_graphics_enabled(void);
+
+/* Compile !air.vertex or !air.fragment AIR LLVM IR text through Graphics ABI v2.
+ * When NVMTL_AIR_GRAPHICS_COMPILER is not "nir", returns NVMTL_AIR_NIR_ERR_NOT_SELECTED immediately without
+ * calling dlopen or touching telemetry. On failure returns a negative NVMTL_AIR_NIR_ERR_*, leaves out->isa NULL,
+ * and sets out->reason + out->diagnostic. On success the caller owns out->isa and must release it with
+ * nvmtl_air_nir_graphics_result_free(out). */
+int nvmtl_air_nir_compile_graphics(const char *ll, const nvmtl_air_nir_graphics_opts *opts,
+                                   nullarc_air_nir_graphics_result_t *out, char *err, size_t err_len);
+
+void nvmtl_air_nir_graphics_result_free(nullarc_air_nir_graphics_result_t *r);
+
+/* Human-readable Graphics ABI v2 fail-closed reason name; never NULL. */
+const char *nvmtl_air_nir_graphics_reason_name(uint32_t reason);
 
 #ifdef __cplusplus
 }

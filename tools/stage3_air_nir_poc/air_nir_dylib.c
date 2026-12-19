@@ -1,14 +1,21 @@
 /*
- * air_nir_dylib.c - Stage 3 Phase 5: the narrow C ABI implementation exported by libnullarc_air_nir.dylib.
+ * air_nir_dylib.c - Stage 3 Phase 5 / Graphics ABI v2: the narrow C ABI implementation exported by
+ * libnullarc_air_nir.dylib.
  *
  * This translation unit is the only bridge between the AIR -> NIR -> ACO front end and the versioned C ABI in
  * src/nmplugin/nvmtl_air_nir_abi.h. It has no IOKit, no Vulkan, no Metal and no device dependency: it links the
- * host-only compiler libraries and exposes exactly three symbols (-fvisibility=hidden plus an export list enforced
- * by tools/stage3_air_nir_poc/build_dylib.sh):
+ * host-only compiler libraries and exposes only the six narrow ABI symbols (-fvisibility=hidden plus an export list
+ * enforced by tools/stage3_air_nir_poc/build_dylib.sh):
  *
- *   nullarc_air_nir_abi_version
- *   nullarc_air_nir_compile
- *   nullarc_air_nir_result_free
+ *   Compute ABI v1 (unchanged, 100% backward compatible):
+ *     nullarc_air_nir_abi_version
+ *     nullarc_air_nir_compile
+ *     nullarc_air_nir_result_free
+ *
+ *   Graphics ABI v2 (strictly additive, opt-in):
+ *     nullarc_air_nir_graphics_abi_version
+ *     nullarc_air_nir_compile_graphics
+ *     nullarc_air_nir_free_graphics_result
  *
  * Every failure is fail-closed: a parse refusal, an unsupported construct, a NIR validation failure, an ACO
  * diagnostic, or an ISA that does not end in s_endpgm returns a negative status and leaves out->isa NULL. The
@@ -227,6 +234,284 @@ nullarc_air_nir_compile(const char *ll, const nullarc_air_nir_opts *opts, nullar
 
 void
 nullarc_air_nir_result_free(nullarc_air_nir_result *out)
+{
+   if (!out)
+      return;
+   free(out->isa);
+   memset(out, 0, sizeof *out);
+}
+
+/* ---- Graphics ABI v2 (strictly additive; Compute ABI v1 above is unchanged) ----------------------------- */
+
+static void
+copy_gfx_diag(nullarc_air_nir_graphics_result_t *out, const char *msg)
+{
+   if (!out)
+      return;
+   if (!msg)
+      msg = "unknown graphics compiler failure";
+   size_t n = strlen(msg);
+   if (n >= sizeof(out->diagnostic))
+      n = sizeof(out->diagnostic) - 1;
+   memcpy(out->diagnostic, msg, n);
+   out->diagnostic[n] = 0;
+}
+
+static uint32_t
+map_gfx_error_reason(int rc, const char *diag)
+{
+   /* read_kernel_metadata() returns AIR_NIR_ERR_NO_KERNEL for unsupported resource/feature metadata (e.g.
+    * textures/samplers when ALLOW_TEXTURES is unset, imageblocks, MRT > 0, tessellation, vertex_input).
+    * Classify those cleanly as UNSUPPORTED_FEATURE rather than NO_ENTRY so callers track unsupported fallbacks
+    * separately from actual compile errors. */
+   if (rc == AIR_NIR_ERR_NO_KERNEL && diag &&
+       (strstr(diag, "is an AIR texture") || strstr(diag, "is an AIR sampler") ||
+        strstr(diag, "is an AIR imageblock") || strstr(diag, "not implemented") ||
+        strstr(diag, "does not implement") || strstr(diag, "unsupported") ||
+        strstr(diag, "not supported")))
+      return NULLARC_AIR_NIR_GFX_REASON_UNSUPPORTED_FEATURE;
+
+   switch (rc) {
+   case AIR_NIR_OK:              return NULLARC_AIR_NIR_GFX_REASON_OK;
+   case AIR_NIR_ERR_ARG:         return NULLARC_AIR_NIR_GFX_REASON_INVALID_ARG;
+   case AIR_NIR_ERR_PARSE:       return NULLARC_AIR_NIR_GFX_REASON_PARSE_ERROR;
+   case AIR_NIR_ERR_UNSUPPORTED: return NULLARC_AIR_NIR_GFX_REASON_UNSUPPORTED_FEATURE;
+   case AIR_NIR_ERR_NO_KERNEL:   return NULLARC_AIR_NIR_GFX_REASON_NO_ENTRY;
+   case AIR_NIR_ERR_NIR:         return NULLARC_AIR_NIR_GFX_REASON_NIR_ERROR;
+   case AIR_NIR_ERR_ACO:         return NULLARC_AIR_NIR_GFX_REASON_ACO_ERROR;
+   case AIR_NIR_ERR_NOMEM:       return NULLARC_AIR_NIR_GFX_REASON_NOMEM;
+   default:                      return NULLARC_AIR_NIR_GFX_REASON_ACO_ERROR;
+   }
+}
+
+static void
+fill_graphics_layout(const air_nir_shader *sh, const air_nir_stats *stats, nullarc_air_nir_graphics_result_t *out)
+{
+   out->arg_abi = stats->uses_arg_buffer ? NULLARC_AIR_NIR_LAYOUT_ARG_TABLE : NULLARC_AIR_NIR_LAYOUT_DIRECT;
+   out->user_sgprs = stats->user_sgpr;
+   out->arg_buffer_bytes = stats->uses_arg_buffer ? stats->arg_buffer_bytes : 0u;
+   out->n_buffers = sh->num_buffers;
+   out->n_scalars = sh->num_scalars;
+   out->n_arg_slots = 0u;
+   out->desc_table_sgpr_offset = NULLARC_AIR_NIR_GFX_SGPR_NONE;
+   out->attr_ring_sgpr_offset = NULLARC_AIR_NIR_GFX_SGPR_NONE;
+
+   /* Compute USER_DATA-relative SGPR offsets matching air_nir_frontend.c registration order:
+    *   - Indirect mode: arg_buf_arg at [0..1] (2 dw)
+    *   - Direct mode:   buffers (2 dw each) and scalars (1 dw each) in metadata order
+    *   - Followed by:   optional desc_table_arg (2 dw), optional attr_ring_arg (4 dw, VS only). */
+   uint32_t next_ud = 0u;
+   if (stats->uses_arg_buffer) {
+      air_nir_arg_slot slots[AIR_NIR_MAX_ARGS];
+      const unsigned n = air_nir_arg_buffer_slots(sh, slots, AIR_NIR_MAX_ARGS);
+      for (unsigned i = 0; i < n && out->n_arg_slots < NULLARC_AIR_NIR_MAX_SLOTS; i++) {
+         nullarc_air_nir_arg_slot *dst = &out->arg_slots[out->n_arg_slots++];
+         dst->kind = slots[i].kind == AIR_NIR_ARG_SLOT_BUFFER ? NULLARC_AIR_NIR_SLOT_BUFFER
+                                                              : NULLARC_AIR_NIR_SLOT_SCALAR;
+         dst->index = slots[i].index;
+         dst->offset = slots[i].offset;
+         dst->size = slots[i].size;
+      }
+      next_ud = 2u;
+   } else {
+      unsigned bidx = 0u, sidx = 0u;
+      for (unsigned i = 0; i < sh->num_arg_meta; i++) {
+         const air_arg_kind k = sh->arg_meta[i].kind;
+         if (k != AIR_ARG_BUFFER && k != AIR_ARG_SCALAR)
+            continue;
+         if (out->n_arg_slots >= NULLARC_AIR_NIR_MAX_SLOTS)
+            break;
+         nullarc_air_nir_arg_slot *dst = &out->arg_slots[out->n_arg_slots++];
+         if (k == AIR_ARG_BUFFER) {
+            dst->kind = NULLARC_AIR_NIR_SLOT_BUFFER;
+            dst->index = bidx++;
+            dst->offset = next_ud;
+            dst->size = 2u;
+            next_ud += 2u;
+         } else {
+            dst->kind = NULLARC_AIR_NIR_SLOT_SCALAR;
+            dst->index = sidx++;
+            dst->offset = next_ud;
+            dst->size = 1u;
+            next_ud += 1u;
+         }
+      }
+   }
+
+   if (sh->has_textures) {
+      out->desc_table_sgpr_offset = next_ud;
+      next_ud += 2u;
+   }
+   if (sh->vs_has_attr_ring) {
+      out->attr_ring_sgpr_offset = next_ud;
+      next_ud += 4u;
+   }
+}
+
+uint32_t
+nullarc_air_nir_graphics_abi_version(void)
+{
+   return NULLARC_AIR_NIR_GRAPHICS_ABI_VERSION;
+}
+
+int
+nullarc_air_nir_compile_graphics(const char *ll, const nullarc_air_nir_graphics_opts_t *opts,
+                                 nullarc_air_nir_graphics_result_t *out)
+{
+   if (!out)
+      return NULLARC_AIR_NIR_ERR_ARG;
+   memset(out, 0, sizeof *out);
+   out->struct_size = (uint32_t)sizeof *out;
+   out->abi_version = NULLARC_AIR_NIR_GRAPHICS_ABI_VERSION;
+   out->desc_table_sgpr_offset = NULLARC_AIR_NIR_GFX_SGPR_NONE;
+   out->attr_ring_sgpr_offset = NULLARC_AIR_NIR_GFX_SGPR_NONE;
+
+   if (!ll || !opts) {
+      out->reason = NULLARC_AIR_NIR_GFX_REASON_INVALID_ARG;
+      copy_gfx_diag(out, "air_nir_compile_graphics: null argument");
+      return NULLARC_AIR_NIR_ERR_ARG;
+   }
+   if (opts->struct_size != (uint32_t)sizeof *opts) {
+      out->reason = NULLARC_AIR_NIR_GFX_REASON_INVALID_ARG;
+      copy_gfx_diag(out, "air_nir_compile_graphics: options struct_size mismatch");
+      return NULLARC_AIR_NIR_ERR_ARG;
+   }
+   out->stage = opts->stage;
+   if (opts->stage != NULLARC_AIR_NIR_STAGE_VERTEX && opts->stage != NULLARC_AIR_NIR_STAGE_FRAGMENT) {
+      out->reason = NULLARC_AIR_NIR_GFX_REASON_UNSUPPORTED_STAGE;
+      copy_gfx_diag(out, "air_nir_compile_graphics: stage must be VERTEX (2) or FRAGMENT (3)");
+      return NULLARC_AIR_NIR_ERR_UNSUPPORTED;
+   }
+   if (opts->wave_size != 32u) {
+      out->reason = NULLARC_AIR_NIR_GFX_REASON_INVALID_ARG;
+      copy_gfx_diag(out, "air_nir_compile_graphics: wave_size must be 32");
+      return NULLARC_AIR_NIR_ERR_ARG;
+   }
+   if ((opts->flags & ~NULLARC_AIR_NIR_GFX_FLAG_ALLOW_TEXTURES) != 0u) {
+      out->reason = NULLARC_AIR_NIR_GFX_REASON_UNSUPPORTED_FEATURE;
+      copy_gfx_diag(out, "air_nir_compile_graphics: unsupported request flag bit set");
+      return NULLARC_AIR_NIR_ERR_UNSUPPORTED;
+   }
+
+   char diag[NULLARC_AIR_NIR_DIAG_MAX];
+   memset(diag, 0, sizeof diag);
+
+   air_nir_opts ai;
+   memset(&ai, 0, sizeof ai);
+   ai.stage = opts->stage == NULLARC_AIR_NIR_STAGE_VERTEX ? AIR_NIR_STAGE_VERTEX : AIR_NIR_STAGE_FRAGMENT;
+   ai.wave_size = 32u;
+   ai.flags = AIR_NIR_OPT_ALLOW_GRAPHICS;
+   if (opts->flags & NULLARC_AIR_NIR_GFX_FLAG_ALLOW_TEXTURES)
+      ai.flags |= AIR_NIR_OPT_ALLOW_TEXTURES;
+
+   air_nir_shader *sh = NULL;
+   int rc = air_nir_compile_text(ll, &ai, &sh, diag, sizeof diag);
+   if (rc != AIR_NIR_OK) {
+      out->reason = map_gfx_error_reason(rc, diag);
+      copy_gfx_diag(out, diag);
+      return out->reason == NULLARC_AIR_NIR_GFX_REASON_UNSUPPORTED_FEATURE
+                ? NULLARC_AIR_NIR_ERR_UNSUPPORTED
+                : rc;
+   }
+
+   /* G1: validate the built NIR and every lowering step. */
+   rc = air_nir_validate(sh, diag, sizeof diag);
+   if (rc != AIR_NIR_OK) {
+      out->reason = map_gfx_error_reason(rc, diag);
+      copy_gfx_diag(out, diag);
+      air_nir_free(sh);
+      return rc;
+   }
+
+   /* G2: lower through the graphics pass chain and compile with ACO at Wave32 / GFX11, zero diagnostics. */
+   void *isa = NULL;
+   size_t isa_len = 0;
+   air_nir_stats stats;
+   memset(&stats, 0, sizeof stats);
+   rc = air_nir_to_isa(sh, &isa, &isa_len, &stats, diag, sizeof diag);
+   if (rc != AIR_NIR_OK) {
+      out->reason = map_gfx_error_reason(rc, diag);
+      copy_gfx_diag(out, diag);
+      free(isa);
+      air_nir_free(sh);
+      return rc;
+   }
+
+   if (!isa || isa_len == 0 || (isa_len % 4u) != 0 || stats.wave_size != 32u ||
+       ((const uint32_t *)isa)[isa_len / 4u - 1u] != 0xBFB00000u) {
+      out->reason = NULLARC_AIR_NIR_GFX_REASON_SANITY_GATE;
+      copy_gfx_diag(out, "air_nir_compile_graphics: compiler result failed the Wave32/s_endpgm sanity gate");
+      free(isa);
+      air_nir_free(sh);
+      return NULLARC_AIR_NIR_ERR_ACO;
+   }
+   if (stats.stage == AIR_NIR_STAGE_FRAGMENT &&
+       (stats.spi_ps_input_ena == 0u || stats.spi_ps_input_addr == 0u ||
+        stats.n_ps_input_cntl > NULLARC_AIR_NIR_GFX_MAX_PS_INPUT_CNTL)) {
+      out->reason = NULLARC_AIR_NIR_GFX_REASON_SANITY_GATE;
+      copy_gfx_diag(out, "air_nir_compile_graphics: PS metadata violated GFX11 SPI_PS_INPUT_ENA invariant");
+      free(isa);
+      air_nir_free(sh);
+      return NULLARC_AIR_NIR_ERR_ACO;
+   }
+   if (stats.uses_arg_buffer &&
+       (stats.arg_buffer_bytes == 0 || stats.arg_buffer_bytes > NULLARC_AIR_NIR_ARG_BUFFER_MAX)) {
+      out->reason = NULLARC_AIR_NIR_GFX_REASON_UNSUPPORTED_FEATURE;
+      copy_gfx_diag(out, "air_nir_compile_graphics: overflow argument-table layout is inconsistent");
+      free(isa);
+      air_nir_free(sh);
+      return NULLARC_AIR_NIR_ERR_UNSUPPORTED;
+   }
+
+   fill_graphics_layout(sh, &stats, out);
+   out->reason = NULLARC_AIR_NIR_GFX_REASON_OK;
+   out->stage = stats.stage;
+   out->isa = (uint8_t *)isa;
+   out->isa_bytes = isa_len;
+   out->instructions = stats.instructions;
+   out->vgprs = stats.vgprs;
+   out->sgprs = stats.sgprs;
+   out->lds_bytes = stats.lds_bytes;
+   out->wave_size = stats.wave_size;
+   out->exec_size = stats.exec_size;
+   out->scratch_bytes_per_wave = stats.scratch_bytes_per_wave;
+   out->rsrc1 = stats.rsrc1;
+   out->rsrc2 = stats.rsrc2;
+   out->rsrc3 = stats.rsrc3;
+   out->rsrc4 = stats.rsrc4;
+
+   out->num_outputs = sh->num_out_meta;
+   out->num_inputs = (stats.stage == AIR_NIR_STAGE_FRAGMENT) ? stats.n_ps_input_cntl : 0u;
+   out->has_discard = stats.has_discard;
+   out->has_textures = stats.has_textures;
+   out->n_textures = sh->num_textures;
+   out->n_samplers = sh->num_samplers;
+
+   if (stats.stage == AIR_NIR_STAGE_VERTEX) {
+      out->spi_vs_out_config = stats.spi_vs_out_config;
+      out->spi_shader_pos_format = stats.spi_shader_pos_format;
+      out->pa_cl_vs_out_cntl = stats.pa_cl_vs_out_cntl;
+      out->vs_param_exports = stats.vs_param_exports;
+      out->vs_has_attr_ring = stats.vs_has_attr_ring;
+   } else if (stats.stage == AIR_NIR_STAGE_FRAGMENT) {
+      out->spi_ps_input_ena = stats.spi_ps_input_ena;
+      out->spi_ps_input_addr = stats.spi_ps_input_addr;
+      out->spi_ps_in_control = stats.spi_ps_in_control;
+      out->spi_shader_col_format = stats.spi_shader_col_format;
+      out->cb_shader_mask = stats.cb_shader_mask;
+      out->spi_baryc_cntl = stats.spi_baryc_cntl;
+      out->db_shader_control = stats.db_shader_control;
+      out->spi_ps_input_cntl_count = stats.n_ps_input_cntl;
+      for (unsigned i = 0; i < stats.n_ps_input_cntl && i < 16u; i++)
+         out->spi_ps_input_cntl[i] = stats.ps_input_cntl[i];
+   }
+
+   air_nir_free(sh);
+   return NULLARC_AIR_NIR_OK;
+}
+
+void
+nullarc_air_nir_free_graphics_result(nullarc_air_nir_graphics_result_t *out)
 {
    if (!out)
       return;
