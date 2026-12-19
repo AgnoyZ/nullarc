@@ -65,6 +65,9 @@ EXPECTED_SYMBOLS = {
     "_nullarc_air_nir_abi_version",
     "_nullarc_air_nir_compile",
     "_nullarc_air_nir_result_free",
+    "_nullarc_air_nir_graphics_abi_version",
+    "_nullarc_air_nir_compile_graphics",
+    "_nullarc_air_nir_free_graphics_result",
 }
 ALLOWED_DEPS = {"libc++.1.dylib", "libSystem.B.dylib", "libz.1.dylib"}
 
