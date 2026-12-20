@@ -49,7 +49,9 @@ PATCH_DIR="$REPO/tools/translator/patches"
 ITEM35_PATCH="$REPO/tools/item35-air-imageblock/0001-imageblock-per-lane-coordinate-scale.patch"
 
 # The C ABI the deployed libnvmtl_translate.dylib (SHA-256 adee7bf5...3b92e50a2)
-# exports, in `nm -gU` form. A candidate must match this set exactly.
+# exports (18 symbols), plus the one setter added by patch 0003 (B-36):
+# _nvmtl_translate_set_vertex_amplification_count. A candidate must match this
+# 19-symbol set exactly.
 EXPECTED_SYMBOLS='_nvmtl_link_externs
 _nvmtl_link_runtime
 _nvmtl_link_visible
@@ -67,6 +69,7 @@ _nvmtl_translate_samplers
 _nvmtl_translate_set_caps
 _nvmtl_translate_set_raster_sample_count
 _nvmtl_translate_set_threadgroup_lengths
+_nvmtl_translate_set_vertex_amplification_count
 _nvmtl_visible_refs'
 
 usage() {

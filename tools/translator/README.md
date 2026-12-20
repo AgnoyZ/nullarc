@@ -86,15 +86,21 @@ Applied in naming order from the extracted source root:
 1. `0001-imageblock-per-lane-coordinate-scale.patch` — Item 35's existing
    per-lane imageblock coordinate bound (kept out of this directory because it
    predates Item 76; disable with `ITEM76_WITH_ITEM35=0`).
-2. `0002-b29-mixed-storage-pointer-load-phi.patch` — lowers a Metal
-   `addrspace(0)` pointer phi that merges a Function alloca with a Private
-   pointer when every use is a load: one load per incoming edge plus a phi of
-   the loaded values. Any other use keeps the existing refusal.
+2. `0002-b29-mixed-storage-pointer-load-phi.patch` — lowers Metal
+   `addrspace(0)` pointer merges/selects that join Function-storage and
+   Private-storage (or distinct Function/Private) pointers: load-only merges
+   emit per-edge loads plus a value phi; store-through or load+store merges
+   emit an integer arm-tag phi with tag-guarded stores and tag-selected loads;
+   cross-storage Function/Private pointer selects emit guarded stores and
+   direct loads. Pointer-escaping or pointer-typed memory uses stay refused.
 3. `0003-b36-vertex-amplification-count-abi.patch` — adds
    `nvmtl_translate_set_vertex_amplification_count(u32)` (per-thread, like the
-   existing raster-sample-count setter) and applies it in the shared option
-   wrapper, so the core's existing `[[amplification_id]]` → `BuiltIn ViewIndex`
-   (`OpCapability MultiView`) lowering is reachable.
+   existing raster-sample-count setter), applies it in the shared option
+   wrapper, and honors an optional `"vertex_amplification"` field in the
+   `nvmtl_translate_samplers` JSON payload, so the core's existing
+   `[[amplification_id]]` → `BuiltIn ViewIndex` (`OpCapability MultiView`, plus
+   `Flat` in fragment stages) and `[[amplification_count]]` constant lowering
+   is reachable.
 
 ## ABI contract
 
@@ -132,7 +138,7 @@ The test checks the repository layout and licence headers, runs the script's
 dry run, applies the patch series with `git apply --check` when the pinned
 source is present, and — when a candidate dylib is available at
 `ITEM76_TRANSLATOR_DYLIB` or `build/translator/libnvmtl_translate.dylib` —
-translates the three synthetic fixtures and validates the SPIR-V. It never
+translates the synthetic B-29/B-36 fixtures and validates the SPIR-V. It never
 loads the live bundle and never submits GPU work.
 
 See [`docs/TRANSLATOR-PIPELINE-B29-B36.md`](../../docs/TRANSLATOR-PIPELINE-B29-B36.md)

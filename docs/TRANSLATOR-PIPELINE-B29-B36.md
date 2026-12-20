@@ -110,11 +110,11 @@ throwaway copy of the extracted tree so the pinned source stays pristine.
 |---|---|
 | Toolchain | rustc/cargo 1.90.0 (rust-version requirement: 1.87) |
 | Unpatched 2.4.1 build | `1e256f1ffbcd52931c08367e5a185c50dcbec84d270f4d938feec90c28f9b45a`, 18 exports |
-| Patched candidate | `fcb09606e79185962a8a42a784ef5263c02700cb3d6e60d3af161322c0cb8e18`, 14,680,272 bytes |
+| Patched candidate | `9c2efceb53077ebc8055de913d3aeebe02b507b8755ab877a258b6b57b328022`, 14,670,032 bytes |
 | Install name | `@rpath/libnvmtl_translate.dylib` |
 | Exports | 19 = the live 18 + `nvmtl_translate_set_vertex_amplification_count` |
 | Signature | ad-hoc (`codesign --force --sign -`), staged only |
-| Staged at | `${HOME}/phx-live-evidence/item76-translator-stage/` (not installed) |
+| Staged at | `build/translator/libnvmtl_translate.dylib` (git-ignored; the earlier load-only candidate remains under `${HOME}/phx-live-evidence/item76-translator-stage/`; neither is installed) |
 
 The candidate is not byte-identical to the live library (different Rust build
 environment and the intentional patches); parity is verified as ABI set,
@@ -153,23 +153,28 @@ native emitter: pointer merge storage mismatch Function vs Private
   at Global("@g_private") across [Local("%local"), Global("@g_private")]
 ```
 
-### 3.3 Patch 0002 — exact load lowering
+### 3.3 Patch 0002 — mixed-storage pointer lowering
 
 `0002-b29-mixed-storage-pointer-load-phi.patch`:
 
-- pre-scans pointer uses (`pointer_load_uses`, `pointer_nonload_uses`) in
-  `emit_function`;
-- when a pointer phi's arms disagree between `Function` and `Private` and
-  **every** use of the phi is a load, emits, per incoming edge, an `OpLoad`
-  from that edge's own pointer, then a phi of the loaded values in the merge
-  block, and marks the load results as already materialized;
-- the load emitter returns the pre-registered value id for those results;
-- any other use (store, call, derived pointer, pointer-typed load) keeps the
-  existing refusal.
+- pre-scans pointer uses (`pointer_load_uses`, `pointer_nonload_uses`,
+  `pointer_non_mem_uses`) in `emit_function`;
+- when a pointer phi's arms are a mix of `Function` and `Private` storage and
+  **every** use of the phi is a non-pointer load, emits, per incoming edge, an
+  `OpLoad` from that edge's own pointer, then a phi of the loaded values in
+  the merge block, and marks the load results as already materialized;
+- when a mixed `Function`/`Private` (or distinct `Function`/`Private`) pointer
+  phi is stored through, or both loaded and stored through, emits an integer
+  arm-tag `OpPhi` in the merge block and lowers each load/store through the
+  phi via tag-selected arm loads (`OpSelect`) and tag-guarded stores
+  (`OpIEqual` + `OpBranchConditional` + `OpStore` to each concrete arm);
+- cross-storage `Function`/`Private` pointer `select`s allow guarded stores
+  and direct arm loads without an invalid pointer select/phi;
+- any pointer-escaping or pointer-typed memory use (for example `ptrtoint`,
+  a derived GEP, or a pointer-typed load/store) keeps the existing refusal.
 
-This is exact: each arm's load executes on the edge where that arm's object
-exists, and the merged value is the value the phi names. It does not introduce
-a pointer phi, select or copy, and does not change alias identity.
+This is exact: each arm's load/store executes on the concrete pointer for the
+active arm, and no Function/Private pointer phi or select is emitted.
 
 Verified with the candidate:
 
@@ -180,14 +185,17 @@ wrote 676 bytes sha256=703481be44dbb515627bec08413c7463602d0ffb295b50c40f834d8d8
 $ spirv-val /tmp/b29.spv   # VALID
 ```
 
-Disassembly shows the loads in the two predecessor blocks (`%23 = OpLoad %uint
-%20` for the alloca, `%25 = OpLoad %uint %g_private`) and
-`%27 = OpPhi %uint %23 %22 %25 %24`; no pointer phi exists.
+Disassembly of the load-only fixture shows the loads in the two predecessor
+blocks (`%23 = OpLoad %uint %20` for the alloca, `%25 = OpLoad %uint
+%g_private`) and `%27 = OpPhi %uint %23 %22 %25 %24`; no pointer phi exists.
+The store-through fixture emits an integer arm-tag `OpPhi %uint` and guarded
+stores to the Function alloca and Private global; `spirv-val` accepts it.
 
-The negative control `b29_pointer_merge_stores.ll` stores through the merged
-pointer. It still fails with `pointer merge storage mismatch Function vs
-Private`, which is correct: a store must name one object, and no Vulkan
-pointer storage class can hold both a Function and a Private pointer.
+The negative control `b29_pointer_merge_escape.ll` converts the merged pointer
+to an integer via `ptrtoint`. It still fails with `pointer merge storage
+mismatch Function vs Private`, which is correct: an escaped address must name
+one concrete object, and no Vulkan pointer storage class can hold both a
+Function and a Private pointer.
 
 ### 3.4 What this does and does not fix
 
@@ -198,14 +206,12 @@ text stops earlier at `unsupported Metal visible function reference`, because
 the plugin first links visible functions; no post-link dump of the failing
 module exists in the cache or evidence directories. At its merge sites the
 module loads **and stores** through the merged pointer group (for example
-`%1338 = load float, ptr %1335` followed by `store float %1338, ptr %1334`),
-so the real B-29 shape is expected to reach the negative-control case rather
-than the load-only case. **B-29 is therefore not closed by this patch.** What
-changed is that the read-only variant (a real and self-contained B-29 class)
-now translates to valid SPIR-V instead of aborting, and the store variant fails
-closed with the same diagnostic. A store-capable lowering needs per-arm
-control-flow duplication or a memory-space-select pass and is a separate,
-larger change; Geekbench 6 Metal is not claimed to work.
+`%1338 = load float, ptr %1335` followed by `store float %1338, ptr %1334`).
+That store-through/load+store merge shape — both mixed `Function`/`Private`
+and two-`Function`-alloca forms, including loop backedges — now translates to
+valid SPIR-V with no pointer phi, and escaping uses remain refused. Geekbench
+6 Metal is still not claimed to work end-to-end until the linked module is
+available offline and a live run is owner-approved.
 
 ## 4. B-36 — vertex amplification `[[amplification_id]]` / `[[amplification_count]]`
 
@@ -239,25 +245,34 @@ raster-sample-count setter:
 thread_local! { static VAC: Cell<u32> = const { Cell::new(0) }; }
 #[no_mangle]
 pub extern "C" fn nvmtl_translate_set_vertex_amplification_count(n: u32) { … }
-fn apply_vac(o) -> o { if vac > 1 { o.vertex_amplification_count = vac; } }
+fn apply_vac(o) -> o { if o.vertex_amplification_count <= 1 { let n = …; if n > 1 { o.vertex_amplification_count = n; } } o }
 ```
 
 and calls `apply_vac` from the shared `apply_tg`, which every translation entry
 (including `nvmtl_translate_samplers` and the retry path) already uses. The
 setter is per-thread, matching the existing sample-count design: the plugin
-calls it before translating the stages of an amplified pipeline.
+calls it before translating the stages of an amplified pipeline. In addition,
+`nvmtl_translate_samplers` accepts an optional `"vertex_amplification"` JSON
+field (1..=32) to set the count for that call without mutating thread-local
+state. Counts outside the valid range fall back to the single-view path.
 
 ### 4.3 Verification
 
 `tests/fixtures/translator/b36_vertex_amplification.ll` declares both
-`[[amplification_id]]` and `[[amplification_count]]`.
+`[[amplification_id]]` and `[[amplification_count]]`;
+`b36_fragment_amplification.ll` covers the fragment stage (`Flat` decoration
+on `ViewIndex`).
 
-| Count | Result | SPIR-V |
+| Case | Result | SPIR-V |
 |---|---|---|
-| 0 / 1 | 432 bytes, `e09bbe60…e9f2c2d5` | no `MultiView`, no `ViewIndex`; `OpConstant %ushort 0` and `%ushort 1` |
-| 2 | 508 bytes, `ef5d70f6…ac57ca28` | `OpCapability MultiView`, `OpDecorate %7 BuiltIn ViewIndex`, `OpConstant %ushort 2` |
+| Vertex count 0 / 1 | 432 bytes, `e09bbe60…e9f2c2d5` | no `MultiView`, no `ViewIndex`; `OpConstant %ushort 0` and `%ushort 1` |
+| Vertex count 2 | 508 bytes, `ef5d70f6…ac57ca28` | `OpCapability MultiView`, `OpDecorate %7 BuiltIn ViewIndex`, `OpConstant %ushort 2` |
+| Vertex count 4 | valid | `OpCapability MultiView`, `BuiltIn ViewIndex`, `OpConstant %ushort 4` |
+| Vertex count 99 (clamped) | valid | single-view constants 0 / 1, no `MultiView` / `ViewIndex` |
+| Fragment count 2 | valid | `OpCapability MultiView`, `BuiltIn ViewIndex`, `Flat`, `OpConstant %ushort 2` |
+| Sampler JSON `vertex_amplification: 2` | valid | `OpCapability MultiView`, `BuiltIn ViewIndex`, `OpConstant %ushort 2` |
 
-Both validate with `spirv-val`. The output is SPIR-V 1.4, where `MultiView` is
+All validate with `spirv-val`. The output is SPIR-V 1.4, where `MultiView` is
 core, so no `OpExtension "SPV_KHR_multiview"` line is needed or emitted; a
 lower SPIR-V target would require the extension, and the module cleanup already
 derives capability requirements from the builtin.

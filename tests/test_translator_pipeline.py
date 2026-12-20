@@ -1,18 +1,25 @@
 #!/usr/bin/env python3
-"""Offline checks for the Item 76 translator pipeline, B-29 and B-36.
+"""Offline checks for the Item 76 / Wave 7B translator pipeline, B-29 and B-36.
 
 Verifies the pinned-source build script and patch series without a network or a
 build, and, when a candidate libnvmtl_translate.dylib is available, translates
-three synthetic AIR modules on the CPU and validates the SPIR-V:
+the synthetic AIR modules on the CPU and validates the SPIR-V:
 
   * B-29 load-only merge: an addrspace(0) pointer phi joining a Function alloca
-    and a Private global now lowers to per-edge loads plus a value phi; the
-    result must be valid SPIR-V with no pointer phi.
-  * B-29 store-through merge: the same merge stored through must stay refused,
-    because no Vulkan pointer storage class can name both objects.
-  * B-36 vertex amplification: with count 2 the vertex stage must declare
-    OpCapability MultiView and BuiltIn ViewIndex and bind the count 2; with
-    count 1 it must keep the single-view constants 0 and 1.
+    and a Private global lowers to per-edge loads plus a value phi; the result
+    must be valid SPIR-V with no pointer phi.
+  * B-29 store-through merges (Function/Private phi, two Function allocas,
+    sliding-window loop backedge, and cross-storage pointer select): the merge
+    lowers via an integer arm-tag phi with tag-guarded stores and tag-selected
+    loads, producing valid SPIR-V with no pointer phi.
+  * B-29 escaping-use negative control: a mixed pointer phi converted via
+    ptrtoint must stay refused with the storage-mismatch diagnostic.
+  * B-36 vertex amplification: with count 2/4 the vertex stage must declare
+    OpCapability MultiView and BuiltIn ViewIndex and bind the requested count;
+    with count 0/1 or an out-of-range count it must keep constants 0 and 1 and
+    declare neither MultiView nor ViewIndex. Fragment amplification must also
+    declare Flat on ViewIndex. The sampler JSON path must honor
+    "vertex_amplification".
 
 No Metal or Vulkan device, no plugin load, no GPU work.
 """
@@ -63,15 +70,41 @@ def translate(libpath, module, stage, count=None):
     lib.nvmtl_translate.argtypes = [
         c.c_char_p, c.c_char_p, c.POINTER(u8p), c.POINTER(c.c_size_t), c.c_char_p, c.c_size_t,
     ]
-    if count is not None:
-        setter = lib.nvmtl_translate_set_vertex_amplification_count
-        setter.argtypes = [c.c_uint32]
-        setter(count)
+    setter = lib.nvmtl_translate_set_vertex_amplification_count
+    setter.argtypes = [c.c_uint32]
+    setter(0 if count is None else count)
     out = u8p()
     size = c.c_size_t()
     err = c.create_string_buffer(8192)
     rc = lib.nvmtl_translate(
         Path(module).read_bytes(), stage.encode(), c.byref(out), c.byref(size), err, len(err)
+    )
+    if rc != 0:
+        return rc, b"", err.value.decode(errors="replace")
+    data = c.string_at(out, size.value)
+    lib.nvmtl_translate_free(out, size.value)
+    return 0, data, ""
+
+
+def translate_samplers(libpath, module, stage, json_text, count=0):
+    lib = c.CDLL(str(libpath))
+    u8p = c.POINTER(c.c_uint8)
+    lib.nvmtl_translate_set_caps.argtypes = [c.c_uint32]
+    lib.nvmtl_translate_set_caps(3)
+    lib.nvmtl_translate_free.argtypes = [u8p, c.c_size_t]
+    lib.nvmtl_translate_samplers.argtypes = [
+        c.c_char_p, c.c_char_p, c.c_char_p, c.POINTER(u8p), c.POINTER(c.c_size_t),
+        c.c_char_p, c.c_size_t,
+    ]
+    setter = lib.nvmtl_translate_set_vertex_amplification_count
+    setter.argtypes = [c.c_uint32]
+    setter(count)
+    out = u8p()
+    size = c.c_size_t()
+    err = c.create_string_buffer(8192)
+    rc = lib.nvmtl_translate_samplers(
+        Path(module).read_bytes(), stage.encode(), json_text.encode(),
+        c.byref(out), c.byref(size), err, len(err),
     )
     if rc != 0:
         return rc, b"", err.value.decode(errors="replace")
@@ -121,7 +154,19 @@ def repository_checks():
     check("README pins the source tarball SHA-256", PINNED_SHA256 in readme)
     check("README names the LGPL-3.0-or-later obligation", "LGPL-3.0-or-later" in readme)
     fixtures = sorted(FIXTURES.glob("*.ll"))
-    check("three synthetic fixtures are committed", len(fixtures) == 3, ", ".join(p.name for p in fixtures))
+    expected_fixtures = {
+        "b29_pointer_merge_loads.ll",
+        "b29_pointer_merge_stores.ll",
+        "b29_pointer_merge_two_allocas_stores.ll",
+        "b29_pointer_merge_loop.ll",
+        "b29_pointer_select_stores.ll",
+        "b29_pointer_merge_escape.ll",
+        "b36_vertex_amplification.ll",
+        "b36_fragment_amplification.ll",
+    }
+    check("all synthetic translator fixtures are committed",
+          {f.name for f in fixtures} == expected_fixtures,
+          ", ".join(p.name for p in fixtures))
     check("fixtures are MIT and synthetically named",
           all("SPDX-License-Identifier: MIT" in f.read_text() and "Synthetic" in f.read_text()
               for f in fixtures))
@@ -143,6 +188,8 @@ def dry_run_check():
     check("dry run pins the tarball SHA-256", PINNED_SHA256 in out)
     check("dry run lists the B-29 and B-36 patches",
           "0002-b29" in out and "0003-b36" in out)
+    check("dry run expects the 19-symbol ABI including the amplification setter",
+          "expected exported symbols: 19" in out)
     check("dry run does not require cargo or a network", "source: missing" in out)
 
 
@@ -160,24 +207,54 @@ def patch_check():
           "0001-imageblock-per-lane-coordinate-scale.patch" in out)
 
 
-def translation_checks(libpath):
-    has_dis = shutil.which("spirv-dis") is not None
-    has_val = shutil.which("spirv-val") is not None
+def _check_mixed_phi_lowering(libpath, fixture, tag, extra_contains=(), expect_tag_phi=True):
+    rc, blob, err = translate(libpath, FIXTURES / fixture, "kernel")
+    check(f"{tag} translates", rc == 0 and len(blob) > 0, err)
+    if rc == 0:
+        check(f"{tag} SPIR-V is valid", validate(blob, tag) is True)
+        asm = disassemble(blob, tag)
+        if asm is not None:
+            check(f"{tag} emits no pointer phi", "OpPhi %_ptr_" not in asm)
+            if expect_tag_phi:
+                check(f"{tag} emits an integer arm-tag phi",
+                      re.search(r"OpPhi %uint %uint_\d+ %\d+ %uint_\d+ %\d+", asm) is not None)
+                check(f"{tag} emits tag-guarded stores",
+                      "OpIEqual %bool" in asm and "OpBranchConditional" in asm and "OpStore" in asm)
+            for token in extra_contains:
+                check(f"{tag} contains {token!r}", token in asm)
+        print(f"     {tag} sha256={hashlib.sha256(blob).hexdigest()} bytes={len(blob)}")
+    return rc == 0
 
+
+def translation_checks(libpath):
+    # B-29 load-only merge: exact per-edge loads + value phi.
     rc, blob, err = translate(libpath, FIXTURES / "b29_pointer_merge_loads.ll", "kernel")
     check("B-29 load-only merge translates", rc == 0 and len(blob) > 0, err)
     if rc == 0:
-        check("B-29 result is valid SPIR-V", validate(blob, "b29") is True)
+        check("B-29 load-only result is valid SPIR-V", validate(blob, "b29") is True)
         asm = disassemble(blob, "b29")
         if asm is not None:
-            check("B-29 emits no pointer phi", "OpPhi %_ptr_" not in asm)
-            check("B-29 emits a value phi over the two loads",
+            check("B-29 load-only emits no pointer phi", "OpPhi %_ptr_" not in asm)
+            check("B-29 load-only emits a value phi over the two loads",
                   re.search(r"OpPhi %uint %\d+ %\d+ %\d+ %\d+", asm) is not None)
         print(f"     b29 sha256={hashlib.sha256(blob).hexdigest()} bytes={len(blob)}")
 
-    rc, _, err = translate(libpath, FIXTURES / "b29_pointer_merge_stores.ll", "kernel")
-    check("B-29 store-through merge stays refused", rc != 0 and "pointer merge storage mismatch" in err, err)
+    # B-29 store-through merges (depthwiseConv_3x3 shapes): arm-tag phi lowering.
+    _check_mixed_phi_lowering(libpath, "b29_pointer_merge_stores.ll", "b29-store-phi")
+    _check_mixed_phi_lowering(libpath, "b29_pointer_merge_two_allocas_stores.ll", "b29-two-allocas")
+    _check_mixed_phi_lowering(libpath, "b29_pointer_merge_loop.ll", "b29-loop-phi")
+    _check_mixed_phi_lowering(
+        libpath, "b29_pointer_select_stores.ll", "b29-select-store",
+        extra_contains=("OpSelectionMerge", "OpLogicalNot", "OpSelect %float"),
+        expect_tag_phi=False,
+    )
 
+    # B-29 escaping use (ptrtoint) must stay refused (no Vulkan storage class).
+    rc, _, err = translate(libpath, FIXTURES / "b29_pointer_merge_escape.ll", "kernel")
+    check("B-29 escaping mixed pointer stays refused",
+          rc != 0 and "pointer merge storage mismatch" in err, err)
+
+    # B-36 vertex amplification: single-view, amplified, and over-range clamp.
     rc, blob, err = translate(libpath, FIXTURES / "b36_vertex_amplification.ll", "vertex", count=0)
     check("B-36 single-view translation still succeeds", rc == 0 and len(blob) > 0, err)
     if rc == 0:
@@ -199,6 +276,59 @@ def translation_checks(libpath):
             check("B-36 amplified declares BuiltIn ViewIndex", "BuiltIn ViewIndex" in asm)
             check("B-36 amplified binds the count 2", "OpConstant %ushort 2" in asm)
         print(f"     b36 sha256={hashlib.sha256(blob).hexdigest()} bytes={len(blob)}")
+
+    rc, blob, err = translate(libpath, FIXTURES / "b36_vertex_amplification.ll", "vertex", count=4)
+    check("B-36 count=4 translation succeeds", rc == 0 and len(blob) > 0, err)
+    if rc == 0:
+        check("B-36 count=4 SPIR-V is valid", validate(blob, "b36-amp4") is True)
+        asm = disassemble(blob, "b36-amp4")
+        if asm is not None:
+            check("B-36 count=4 binds the count 4",
+                  "OpCapability MultiView" in asm and "BuiltIn ViewIndex" in asm
+                  and "OpConstant %ushort 4" in asm)
+
+    rc, blob, err = translate(libpath, FIXTURES / "b36_vertex_amplification.ll", "vertex", count=99)
+    check("B-36 out-of-range count clamps to single-view", rc == 0 and len(blob) > 0, err)
+    if rc == 0:
+        asm = disassemble(blob, "b36-clamp")
+        if asm is not None:
+            check("B-36 clamped count declares no MultiView/ViewIndex",
+                  "OpCapability MultiView" not in asm and "BuiltIn ViewIndex" not in asm
+                  and "OpConstant %ushort 1" in asm)
+
+    # B-36 fragment amplification: Flat-decorated ViewIndex + count constant.
+    rc, blob, err = translate(libpath, FIXTURES / "b36_fragment_amplification.ll", "fragment", count=1)
+    check("B-36 fragment single-view succeeds", rc == 0 and len(blob) > 0, err)
+    if rc == 0:
+        check("B-36 fragment single-view SPIR-V is valid", validate(blob, "b36-frag1") is True)
+        asm = disassemble(blob, "b36-frag1")
+        if asm is not None:
+            check("B-36 fragment single-view declares no MultiView/ViewIndex",
+                  "OpCapability MultiView" not in asm and "BuiltIn ViewIndex" not in asm)
+
+    rc, blob, err = translate(libpath, FIXTURES / "b36_fragment_amplification.ll", "fragment", count=2)
+    check("B-36 fragment amplified translation succeeds", rc == 0 and len(blob) > 0, err)
+    if rc == 0:
+        check("B-36 fragment amplified SPIR-V is valid", validate(blob, "b36-frag2") is True)
+        asm = disassemble(blob, "b36-frag2")
+        if asm is not None:
+            check("B-36 fragment amplified declares MultiView + ViewIndex + Flat + count 2",
+                  "OpCapability MultiView" in asm and "BuiltIn ViewIndex" in asm
+                  and "Flat" in asm and "OpConstant %ushort 2" in asm)
+
+    # B-36 sampler JSON path: explicit vertex_amplification overrides thread-local 0.
+    rc, blob, err = translate_samplers(
+        libpath, FIXTURES / "b36_vertex_amplification.ll", "vertex",
+        '{"samplers":{},"constants":{},"vertex_amplification":2}', count=0,
+    )
+    check("B-36 sampler JSON vertex_amplification=2 succeeds", rc == 0 and len(blob) > 0, err)
+    if rc == 0:
+        check("B-36 sampler JSON SPIR-V is valid", validate(blob, "b36-json") is True)
+        asm = disassemble(blob, "b36-json")
+        if asm is not None:
+            check("B-36 sampler JSON binds MultiView + ViewIndex + count 2",
+                  "OpCapability MultiView" in asm and "BuiltIn ViewIndex" in asm
+                  and "OpConstant %ushort 2" in asm)
 
     needed = ["nvmtl_translate", "nvmtl_translate_set_vertex_amplification_count"]
     exported = subprocess.run(["nm", "-gU", str(libpath)], capture_output=True, text=True).stdout
