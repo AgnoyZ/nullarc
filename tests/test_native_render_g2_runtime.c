@@ -18,6 +18,7 @@
 
 #include "nvmtl_air_nir_abi.h"
 #include "nvmtl_native_render_g2_runtime.h"
+#include "nvmtl_pm4_gfx11_render_ext.h"
 
 static int g_pass;
 static int g_fail;
@@ -70,6 +71,7 @@ typedef struct {
     int bad_vs_isa;
     int bad_ps_isa;
     int force_textures;
+    int force_ps_textures;   /* PS-only textured shader (VS stays non-textured) */
     int force_n_buffers;
     int force_scalars;
     int force_arg_table;
@@ -132,7 +134,8 @@ static void mock_fill_ps_meta(nvmtl_g1_runtime_compiled_shader *s, const mock_co
 {
     const int nb = (c->force_ps_nbuffers >= 0) ? c->force_ps_nbuffers : 1;
     unsigned us = (unsigned)(nb > 0 ? 2 : 0);
-    if (c->force_textures) us += 2u;
+    const int ps_tex = (c->force_textures || c->force_ps_textures) ? 1 : 0;
+    if (ps_tex) us += 2u;
     if (c->force_scalars > 0) us += (unsigned)c->force_scalars;
     if (c->force_arg_table) us = 2u;
     if (c->force_user_sgprs >= 0) us = (unsigned)c->force_user_sgprs;
@@ -163,9 +166,9 @@ static void mock_fill_ps_meta(nvmtl_g1_runtime_compiled_shader *s, const mock_co
     for (uint32_t i = 0u; i < interp && i < NVMTL_G1_MAX_PS_INPUT_CNTL; i++)
         s->spi_ps_input_cntl[i] = i;
     s->has_discard = c->force_ps_discard ? 1u : 0u;
-    s->has_textures = (uint32_t)(c->force_textures ? 1 : 0);
-    s->n_textures = (uint32_t)(c->force_textures ? 1 : 0);
-    s->n_samplers = (uint32_t)(c->force_textures ? 1 : 0);
+    s->has_textures = (uint32_t)ps_tex;
+    s->n_textures = (uint32_t)ps_tex;
+    s->n_samplers = (uint32_t)ps_tex;
     s->arg_abi = c->force_arg_table ? NULLARC_AIR_NIR_LAYOUT_ARG_TABLE : NULLARC_AIR_NIR_LAYOUT_DIRECT;
     s->n_buffers = (uint32_t)(nb > 0 ? nb : 0);
     s->n_scalars = (uint32_t)c->force_scalars;
@@ -458,7 +461,7 @@ static void test_compiler_hook(void)
 
     CHECK(nvmtl_g2_runtime_compile_graphics_air("ps_air", NULLARC_AIR_NIR_STAGE_FRAGMENT, &out) == 0,
           "G2 hook PS compile ok");
-    CHECK(mc_src.ps_calls == 1 && mc_src.last_allow_textures == 0, "G2 hook forces allow_textures=0 for PS");
+    CHECK(mc_src.ps_calls == 1 && mc_src.last_allow_textures == 1, "G2 hook allows PS textures (Wave 7C) while VS stays 0");
     CHECK(out.spi_baryc_cntl == 0x00020000u && out.user_sgprs == 2u && out.n_buffers == 1u &&
           out.spi_shader_col_format == 4u && out.cb_shader_mask == 0xFu, "G2 hook PS metadata");
     nvmtl_g1_runtime_compiled_shader_free(&out);
@@ -487,15 +490,16 @@ static void test_compiler_hook(void)
     CHECK(nvmtl_g2_runtime_compile_graphics_air("ps", NULLARC_AIR_NIR_STAGE_FRAGMENT, &out) == -1,
           "G2 hook rejects PS spi_baryc_cntl 0xA0000");
 
-    /* Textures rejected for both stages. */
+    /* Textures: VS stays fail-closed; a PS with exactly 1 texture + 1 sampler + 4 user SGPRs is accepted. */
     mock_compile_reset(&mc);
     mc.force_textures = 1;
     mock_compile_ctx mc_tex = mc;
     nvmtl_g2_runtime_set_graphics_compiler_hook(mock_compile_graphics, &mc_tex);
     CHECK(nvmtl_g2_runtime_compile_graphics_air("vs", NULLARC_AIR_NIR_STAGE_VERTEX, &out) == -1,
           "G2 hook rejects textured VS");
-    CHECK(nvmtl_g2_runtime_compile_graphics_air("ps", NULLARC_AIR_NIR_STAGE_FRAGMENT, &out) == -1,
-          "G2 hook rejects textured PS");
+    CHECK(nvmtl_g2_runtime_compile_graphics_air("ps", NULLARC_AIR_NIR_STAGE_FRAGMENT, &out) == 0,
+          "G2 hook accepts textured PS (1 texture + 1 sampler + 4 user SGPRs)");
+    if (out.isa) nvmtl_g1_runtime_compiled_shader_free(&out);
 
     /* n_buffers > 1 rejected. */
     mock_compile_reset(&mc);
@@ -977,6 +981,8 @@ static void rig_build_scene(test_rig *r, const scene_opts *o)
 
 /* Walk emitted IB and return the last value written to register `reg` of encoding `kind`.
  * kind: 0 context, 1 SH, 2 UCONFIG, 3 UCONFIG idx=1, 4 UCONFIG idx=2. */
+static int test_ib_reg_seen(const uint32_t *ib, size_t ndw, uint8_t kind, uint32_t reg, uint32_t want);
+
 static int test_ib_find_reg(const uint32_t *ib, size_t ndw, uint8_t kind, uint32_t reg, uint32_t *out)
 {
     int found = 0;
@@ -1246,6 +1252,40 @@ static int test_ib_patch_reg(uint32_t *ib, size_t ndw, uint8_t kind, uint32_t re
         pos += 1u + (size_t)payload;
     }
     return patched;
+}
+
+static int test_ib_reg_seen(const uint32_t *ib, size_t ndw, uint8_t kind, uint32_t reg, uint32_t want)
+{
+    if (!ib) return 0;
+    size_t pos = 0u;
+    while (pos < ndw) {
+        const uint32_t hdr = ib[pos];
+        const uint32_t op = (hdr >> 8) & 0xFFu;
+        const uint32_t cnt = (hdr >> 16) & 0x3FFFu;
+        const uint32_t payload = (op == NVMTL_GFX11_PKT3_NOP && cnt == 0x3FFFu) ? 0u : (cnt + 1u);
+        if (payload > ndw - pos - 1u) return 0;
+        if (op == NVMTL_GFX11_PKT3_SET_CONTEXT_REG || op == NVMTL_GFX11_PKT3_SET_SH_REG ||
+            op == NVMTL_GFX11_PKT3_SET_UCONFIG_REG || op == NVMTL_GFX11_PKT3_SET_UCONFIG_REG_INDEX) {
+            if (payload < 2u) return 0;
+            const uint32_t raw = ib[pos + 1u];
+            const uint32_t idx = raw & 0xFFFFu;
+            uint32_t base = 0u;
+            uint8_t k = 0u;
+            if (op == NVMTL_GFX11_PKT3_SET_CONTEXT_REG) { base = NVMTL_GFX11_CONTEXT_REG_BASE + idx * 4u; k = 0u; }
+            else if (op == NVMTL_GFX11_PKT3_SET_SH_REG) { base = NVMTL_GFX11_SH_REG_BASE + idx * 4u; k = 1u; }
+            else if (op == NVMTL_GFX11_PKT3_SET_UCONFIG_REG) { base = NVMTL_GFX11_UCONFIG_REG_BASE + idx * 4u; k = 2u; }
+            else {
+                base = NVMTL_GFX11_UCONFIG_REG_BASE + idx * 4u;
+                const uint32_t sel = raw >> 28;
+                k = (sel == 1u) ? 3u : ((sel == 2u) ? 4u : 5u);
+            }
+            for (uint32_t i = 0u; i < payload - 1u; i++) {
+                if (k == kind && base + i * 4u == reg && ib[pos + 2u + i] == want) return 1;
+            }
+        }
+        pos += 1u + (size_t)payload;
+    }
+    return 0;
 }
 
 static int test_ib_find_pws_release_pos(const uint32_t *ib, size_t ndw, size_t *out_pos)
@@ -2441,41 +2481,44 @@ static void test_fail_closed_state_matrix(void)
     test_rig r;
 
     /* Load/store actions, resolve, sample count. */
+    /* Wave 7C / P10-3b: Clear is now supported for 1x RGBA8/BGRA8 RT0; unsupported clear formats fail closed. */
     scene_opts_defaults(&o);
     o.load_clear = 1;
-    expect_scene_fail(&o, NVMTL_G2_FB_UNSUPPORTED_STATE, "color loadAction Clear rejected");
+    o.color_fmt0 = NVMTL_G2_MTL_PIXEL_FORMAT_RGBA16_FLOAT;
+    expect_scene_fail(&o, NVMTL_G2_FB_UNSUPPORTED_CLEAR, "color loadAction Clear on RGBA16F rejected");
 
     scene_opts_defaults(&o);
     o.color_has_resolve = 1;
-    expect_scene_fail(&o, NVMTL_G2_FB_UNSUPPORTED_STATE, "color resolve texture rejected");
+    expect_scene_fail(&o, NVMTL_G2_FB_UNSUPPORTED_MSAA, "color resolve texture without 4x source rejected");
 
     scene_opts_defaults(&o);
     o.color_sample_count = 2u;
-    expect_scene_fail(&o, NVMTL_G2_FB_UNSUPPORTED_STATE, "color MSAA sample_count=2 rejected");
+    expect_scene_fail(&o, NVMTL_G2_FB_UNSUPPORTED_MSAA, "color MSAA sample_count=2 rejected");
 
     scene_opts_defaults(&o);
-    o.depth_mode = 1;
-    o.depth_load_clear = 1;
-    expect_scene_fail(&o, NVMTL_G2_FB_UNSUPPORTED_STATE, "depth loadAction Clear rejected");
+    o.pipe_sample_count = 4u;
+    o.color_sample_count = 4u;
+    o.load_clear = 1;
+    expect_scene_fail(&o, NVMTL_G2_FB_UNSUPPORTED_CLEAR, "4x MSAA color clear rejected");
 
     scene_opts_defaults(&o);
     o.depth_mode = 1;
     o.depth_stencil_load_clear = 1;
-    expect_scene_fail(&o, NVMTL_G2_FB_UNSUPPORTED_STATE, "stencil loadAction Clear rejected");
+    expect_scene_fail(&o, NVMTL_G2_FB_UNSUPPORTED_CLEAR, "stencil clear without D32F_S8 plane rejected");
 
     scene_opts_defaults(&o);
     o.depth_mode = 1;
     o.depth_has_resolve = 1;
-    expect_scene_fail(&o, NVMTL_G2_FB_UNSUPPORTED_STATE, "depth resolve texture rejected");
+    expect_scene_fail(&o, NVMTL_G2_FB_UNSUPPORTED_RESOLVE, "depth resolve texture rejected");
 
     scene_opts_defaults(&o);
     o.depth_mode = 1;
     o.depth_sample_count = 2u;
-    expect_scene_fail(&o, NVMTL_G2_FB_UNSUPPORTED_STATE, "depth MSAA sample_count=2 rejected");
+    expect_scene_fail(&o, NVMTL_G2_FB_UNSUPPORTED_MSAA, "depth MSAA sample_count=2 rejected");
 
     scene_opts_defaults(&o);
     o.note_color_store2 = 1;
-    expect_scene_fail(&o, NVMTL_G2_FB_UNSUPPORTED_STATE, "color resolve store action rejected");
+    expect_scene_fail(&o, NVMTL_G2_FB_UNSUPPORTED_MSAA, "color resolve store action without 4x source rejected");
 
     scene_opts_defaults(&o);
     o.depth_mode = 1;
@@ -2506,7 +2549,7 @@ static void test_fail_closed_state_matrix(void)
 
     scene_opts_defaults(&o);
     o.pipe_sample_count = 2u;
-    expect_scene_fail(&o, NVMTL_G2_FB_UNSUPPORTED_STATE, "pipeline sample_count!=1 rejected");
+    expect_scene_fail(&o, NVMTL_G2_FB_UNSUPPORTED_MSAA, "pipeline sample_count=2 rejected");
 
     /* Pass-level ineligible flags. */
     scene_opts_defaults(&o);
@@ -3330,6 +3373,355 @@ static void test_validate_ib_invariants(void)
     ref_pass_destroy(&rr);
 }
 
+
+/* ---- Wave 7C / P10-3b (Item 206): G2 Textures / Clear / MSAA 4x + Resolve Closure Tests ------------------------ */
+
+#define T_SET0_VA       0xFFFF800000500000ull
+#define T_RESOLVE_VA    0xFFFF800000280000ull
+
+static void test_p10_3b_texture_binding(void)
+{
+    test_rig r;
+    scene_opts o;
+    nvmtl_g2_runtime_stats st;
+    uint8_t set0[64];
+    memset(set0, 0, sizeof set0);
+
+    /* Positive: 1 linear VMID-B fragment texture + sampler -> Set-0 T#/S# emitted in PS user data. */
+    rig_init(&r);
+    scene_opts_defaults(&o);
+    rig_begin(&r, &o);
+    r.mc.force_ps_textures = 1;
+    nvmtl_g2_runtime_pipeline pd;
+    memset(&pd, 0, sizeof pd);
+    pd.color_attachment_count = 1u;
+    pd.sample_count = 1u;
+    pd.color_pixel_format[0] = o.color_fmt0;
+    pd.color_write_mask[0] = 0xFu;
+    nvmtl_g2_runtime_capture_set_pipeline(r.cap, &pd, "vs_air", "ps_air_tex");
+    nvmtl_g1_surface_desc tex;
+    memset(&tex, 0, sizeof tex);
+    tex.surface_id = 9u;
+    tex.plane = 0u;
+    tex.vmid_b_va = 0xFFFF800000400000ull;
+    tex.vmid_a_va = 0x000100400000ull;
+    tex.width = 64u;
+    tex.height = 64u;
+    tex.row_pitch_bytes = 256u;
+    tex.alloc_bytes = 16384ull;
+    tex.mip_count = 1u;
+    tex.mip_level = 0u;
+    tex.slice = 0u;
+    tex.array_length = 1u;
+    tex.sample_count = 1u;
+    tex.format = NVMTL_G1_FMT_BGRA8_UNORM;
+    tex.tiling = NVMTL_G1_TILING_LINEAR_BUFFER;
+    tex.tex_type = NVMTL_G1_TEX_2D;
+    tex.last_owner = NVMTL_G1_OWNER_NATIVE;
+    nvmtl_g2_runtime_capture_set_frag_texture(r.cap, 0u, &tex);
+    nvmtl_g1_sampler_desc samp;
+    memset(&samp, 0, sizeof samp);
+    samp.min_filter = NVMTL_G1_FILTER_LINEAR;
+    samp.mag_filter = NVMTL_G1_FILTER_LINEAR;
+    samp.address_u = NVMTL_G1_WRAP_CLAMP_TO_EDGE;
+    samp.address_v = NVMTL_G1_WRAP_CLAMP_TO_EDGE;
+    samp.max_anisotropy = 1u;
+    nvmtl_g2_runtime_capture_set_frag_sampler(r.cap, 0u, &samp);
+    rig_add_draws(&r, &o);
+    rig_end(&r);
+    r.io.set0_va = T_SET0_VA;
+    r.io.set0_cpu_buf = set0;
+    r.io.set0_cap = sizeof set0;
+    rig_install_hook(&r);
+    nvmtl_g2_runtime_stats_reset();
+    const int rc = nvmtl_g2_runtime_encode_and_submit(r.cap, &r.io, &r.res);
+    if (rc != 0) fprintf(stderr, "textured G2 failed: %s\n", nvmtl_g2_runtime_last_error());
+    CHECK(rc == 0 && r.m.submit_calls == 1 && r.res.textured == 1u && r.res.set0_bytes_written == 64u,
+          "G2 textured pass encodes/submits with 64B Set-0 table");
+    uint32_t t0 = 0u, t1 = 0u;
+    memcpy(&t0, set0 + 0, 4);
+    memcpy(&t1, set0 + 4, 4);
+    CHECK(t0 == (uint32_t)((tex.vmid_b_va >> 8) & 0xFFFFFFFFull) &&
+          (set0[32] | set0[33] | set0[34] | set0[35]) != 0u,
+          "Set-0 slot holds encoded GFX11 T# at +0 and S# at +32");
+    uint32_t ud = 0u;
+    CHECK(test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 1u,
+                           NVMTL_R_00B030_SPI_SHADER_USER_DATA_PS_0 + 8u, &ud) == 0 &&
+          ud == (uint32_t)(T_SET0_VA & 0xFFFFFFFFull),
+          "PS USER_DATA_PS[2] carries Set-0 table BDA lo");
+    nvmtl_g2_runtime_stats_get(&st);
+    CHECK(st.g2_textured_draws == 1ull && st.g2_submits == 1ull, "textured draw telemetry counted");
+    nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+    rig_destroy(&r);
+
+    /* Negative: textured PS without a bound texture fails closed (UNSUPPORTED_TEXTURE). */
+    rig_init(&r);
+    scene_opts_defaults(&o);
+    rig_begin(&r, &o);
+    r.mc.force_ps_textures = 1;
+    nvmtl_g2_runtime_capture_set_pipeline(r.cap, &pd, "vs_air", "ps_air_tex");
+    rig_add_draws(&r, &o);
+    rig_end(&r);
+    r.io.set0_va = T_SET0_VA;
+    r.io.set0_cpu_buf = set0;
+    r.io.set0_cap = sizeof set0;
+    rig_install_hook(&r);
+    nvmtl_g2_runtime_stats_reset();
+    CHECK(nvmtl_g2_runtime_encode_and_submit(r.cap, &r.io, &r.res) == -1 && r.m.submit_calls == 0,
+          "textured PS with no bound texture fails closed");
+    expect_stats_fail(NVMTL_G2_FB_UNSUPPORTED_TEXTURE, "missing fragment texture => UNSUPPORTED_TEXTURE");
+    nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+    rig_destroy(&r);
+
+    /* Negative: missing VMID-B VA on bound texture fails closed. */
+    rig_init(&r);
+    scene_opts_defaults(&o);
+    rig_begin(&r, &o);
+    r.mc.force_ps_textures = 1;
+    nvmtl_g2_runtime_capture_set_pipeline(r.cap, &pd, "vs_air", "ps_air_tex");
+    nvmtl_g1_surface_desc bad = tex;
+    bad.vmid_b_va = 0ull;
+    nvmtl_g2_runtime_capture_set_frag_texture(r.cap, 0u, &bad);
+    rig_add_draws(&r, &o);
+    rig_end(&r);
+    r.io.set0_va = T_SET0_VA;
+    r.io.set0_cpu_buf = set0;
+    r.io.set0_cap = sizeof set0;
+    rig_install_hook(&r);
+    nvmtl_g2_runtime_stats_reset();
+    CHECK(nvmtl_g2_runtime_encode_and_submit(r.cap, &r.io, &r.res) == -1 && r.m.submit_calls == 0,
+          "fragment texture missing VMID-B VA fails closed");
+    expect_stats_fail(NVMTL_G2_FB_UNSUPPORTED_TEXTURE, "texture missing VMID-B VA => UNSUPPORTED_TEXTURE");
+    nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+    rig_destroy(&r);
+
+    /* Negative: tiled (non-linear) fragment texture fails closed. */
+    rig_init(&r);
+    scene_opts_defaults(&o);
+    rig_begin(&r, &o);
+    r.mc.force_ps_textures = 1;
+    nvmtl_g2_runtime_capture_set_pipeline(r.cap, &pd, "vs_air", "ps_air_tex");
+    nvmtl_g1_surface_desc tiled = tex;
+    tiled.tiling = NVMTL_G1_TILING_OPTIMAL_TILED;
+    nvmtl_g2_runtime_capture_set_frag_texture(r.cap, 0u, &tiled);
+    rig_add_draws(&r, &o);
+    rig_end(&r);
+    r.io.set0_va = T_SET0_VA;
+    r.io.set0_cpu_buf = set0;
+    r.io.set0_cap = sizeof set0;
+    rig_install_hook(&r);
+    nvmtl_g2_runtime_stats_reset();
+    CHECK(nvmtl_g2_runtime_encode_and_submit(r.cap, &r.io, &r.res) == -1 && r.m.submit_calls == 0,
+          "tiled fragment texture fails closed");
+    expect_stats_fail(NVMTL_G2_FB_UNSUPPORTED_TEXTURE, "tiled fragment texture => UNSUPPORTED_TEXTURE");
+    nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+    rig_destroy(&r);
+}
+
+static void test_p10_3b_msaa4x_resolve(void)
+{
+    test_rig r;
+    scene_opts o;
+    nvmtl_g2_runtime_stats st;
+    uint32_t v = 0u;
+
+    /* Positive: 4x MSAA RT0 with MultisampleResolve target -> MSAA state + validated resolve slice. */
+    rig_init(&r);
+    scene_opts_defaults(&o);
+    o.color_sample_count = 4u;
+    o.pipe_sample_count = 4u;
+    rig_begin(&r, &o);
+    nvmtl_g2_runtime_color_attachment ca;
+    fill_color_att(&ca, T_RT0_VA, T_RT0_VA_A, NVMTL_G2_MTL_PIXEL_FORMAT_BGRA8_UNORM, 64u, 64u, 256u);
+    ca.sample_count = 4u;
+    ca.store_action = NVMTL_G2_MTL_STORE_MULTISAMPLE_RESOLVE;
+    ca.has_resolve = 1;
+    ca.resolve_gpu_va = T_RESOLVE_VA;
+    ca.resolve_vmid_a_va = T_RT0_VA_A + 0x80000ull;
+    ca.resolve_vmid_a_bytes = 64ull * 256ull;
+    ca.resolve_native_buf = (void *)(uintptr_t)0x44444445u;
+    ca.resolve_native_buf_va = T_RESOLVE_VA;
+    ca.resolve_native_buf_size = 64ull * 256ull;
+    ca.resolve_width = 64u;
+    ca.resolve_height = 64u;
+    ca.resolve_pitch_bytes = 256u;
+    ca.resolve_format = NVMTL_G2_MTL_PIXEL_FORMAT_BGRA8_UNORM;
+    nvmtl_g2_runtime_capture_set_color_attachment(r.cap, 0u, &ca);
+    rig_add_draws(&r, &o);
+    rig_end(&r);
+    rig_install_hook(&r);
+    nvmtl_g2_runtime_stats_reset();
+    const int rc = nvmtl_g2_runtime_encode_and_submit(r.cap, &r.io, &r.res);
+    if (rc != 0) fprintf(stderr, "MSAA 4x+resolve failed: %s\n", nvmtl_g2_runtime_last_error());
+    CHECK(rc == 0 && r.m.submit_calls == 1 && r.res.sample_count == 4u && r.res.resolve_emitted == 1u,
+          "G2 4x MSAA pass with resolve encodes/submits");
+    CHECK(test_ib_reg_seen(r.m.last_ib, r.m.last_ib_dwords, 0u,
+                           NVMTL_R_028BE0_PA_SC_AA_CONFIG, NVMTL_EXT_PA_SC_AA_CONFIG_4X),
+          "PA_SC_AA_CONFIG 4x emitted");
+    CHECK(test_ib_reg_seen(r.m.last_ib, r.m.last_ib_dwords, 0u,
+                           NVMTL_R_028BF8_PA_SC_AA_SAMPLE_LOCS_PIXEL_X0Y0_0, NVMTL_EXT_SAMPLE_LOCS_4X),
+          "standard 4x sample locations emitted");
+    CHECK(test_ib_reg_seen(r.m.last_ib, r.m.last_ib_dwords, 0u,
+                           NVMTL_G2_CB_COLOR_ATTRIB(0u),
+                           NVMTL_S_028C74_NUM_FRAGMENTS_GFX11(2u)),
+          "CB_COLOR0_ATTRIB NUM_FRAGMENTS=2 (4x)");
+    /* Resolve slice ends with CB0 bound to resolve dst + its own fullscreen triangle draw. */
+    CHECK(test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 0u,
+                           NVMTL_G2_CB_COLOR_BASE(0u), &v) == 0 &&
+          v == (uint32_t)((T_RESOLVE_VA >> 8) & 0xFFFFFFFFull),
+          "resolve slice binds CB_COLOR0_BASE to resolve target");
+    nvmtl_g2_runtime_stats_get(&st);
+    CHECK(st.g2_msaa_draws == 1ull && st.g2_resolve_passes == 1ull, "MSAA/resolve telemetry counted");
+    nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+    rig_destroy(&r);
+
+    /* Negative: 8x MSAA rejected fail-closed. */
+    {
+        test_rig r8;
+        rig_init(&r8);
+        scene_opts o8;
+        scene_opts_defaults(&o8);
+        o8.pipe_sample_count = 8u;
+        o8.color_sample_count = 8u;
+        rig_build_scene(&r8, &o8);
+        rig_install_hook(&r8);
+        nvmtl_g2_runtime_stats_reset();
+        CHECK(nvmtl_g2_runtime_encode_and_submit(r8.cap, &r8.io, &r8.res) == -1 && r8.m.submit_calls == 0,
+              "8x MSAA rejected fail-closed");
+        expect_stats_fail(NVMTL_G2_FB_UNSUPPORTED_MSAA, "8x MSAA => UNSUPPORTED_MSAA");
+        nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+        rig_destroy(&r8);
+    }
+
+    /* Negative: resolve format mismatch rejected fail-closed. */
+    {
+        test_rig rb;
+        rig_init(&rb);
+        scene_opts ob;
+        scene_opts_defaults(&ob);
+        ob.color_sample_count = 4u;
+        ob.pipe_sample_count = 4u;
+        rig_begin(&rb, &ob);
+        nvmtl_g2_runtime_color_attachment c2;
+        fill_color_att(&c2, T_RT0_VA, T_RT0_VA_A, NVMTL_G2_MTL_PIXEL_FORMAT_BGRA8_UNORM, 64u, 64u, 256u);
+        c2.sample_count = 4u;
+        c2.store_action = NVMTL_G2_MTL_STORE_MULTISAMPLE_RESOLVE;
+        c2.has_resolve = 1;
+        c2.resolve_gpu_va = T_RESOLVE_VA;
+        c2.resolve_native_buf = (void *)(uintptr_t)0x44444446u;
+        c2.resolve_native_buf_va = T_RESOLVE_VA;
+        c2.resolve_native_buf_size = 64ull * 256ull;
+        c2.resolve_width = 64u;
+        c2.resolve_height = 64u;
+        c2.resolve_pitch_bytes = 256u;
+        c2.resolve_format = NVMTL_G2_MTL_PIXEL_FORMAT_RGBA8_UNORM; /* mismatched */
+        nvmtl_g2_runtime_capture_set_color_attachment(rb.cap, 0u, &c2);
+        rig_add_draws(&rb, &ob);
+        rig_end(&rb);
+        rig_install_hook(&rb);
+        nvmtl_g2_runtime_stats_reset();
+        CHECK(nvmtl_g2_runtime_encode_and_submit(rb.cap, &rb.io, &rb.res) == -1 && rb.m.submit_calls == 0,
+              "resolve format mismatch rejected fail-closed");
+        expect_stats_fail(NVMTL_G2_FB_UNSUPPORTED_RESOLVE, "resolve format mismatch => UNSUPPORTED_RESOLVE");
+        nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+        rig_destroy(&rb);
+    }
+
+    /* Negative: resolve target missing VMID-B VA rejected fail-closed. */
+    {
+        test_rig rv;
+        rig_init(&rv);
+        scene_opts ov;
+        scene_opts_defaults(&ov);
+        ov.color_sample_count = 4u;
+        ov.pipe_sample_count = 4u;
+        rig_begin(&rv, &ov);
+        nvmtl_g2_runtime_color_attachment c3;
+        fill_color_att(&c3, T_RT0_VA, T_RT0_VA_A, NVMTL_G2_MTL_PIXEL_FORMAT_BGRA8_UNORM, 64u, 64u, 256u);
+        c3.sample_count = 4u;
+        c3.store_action = NVMTL_G2_MTL_STORE_MULTISAMPLE_RESOLVE;
+        c3.has_resolve = 1;
+        c3.resolve_gpu_va = 0ull; /* missing VMID-B backing */
+        c3.resolve_width = 64u;
+        c3.resolve_height = 64u;
+        c3.resolve_pitch_bytes = 256u;
+        c3.resolve_format = NVMTL_G2_MTL_PIXEL_FORMAT_BGRA8_UNORM;
+        nvmtl_g2_runtime_capture_set_color_attachment(rv.cap, 0u, &c3);
+        rig_add_draws(&rv, &ov);
+        rig_end(&rv);
+        rig_install_hook(&rv);
+        nvmtl_g2_runtime_stats_reset();
+        CHECK(nvmtl_g2_runtime_encode_and_submit(rv.cap, &rv.io, &rv.res) == -1 && rv.m.submit_calls == 0,
+              "resolve target missing VMID-B VA rejected fail-closed");
+        expect_stats_fail(NVMTL_G2_FB_UNSUPPORTED_RESOLVE, "resolve missing VA => UNSUPPORTED_RESOLVE");
+        nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+        rig_destroy(&rv);
+    }
+}
+
+static void test_p10_3b_clear_actions(void)
+{
+    test_rig r;
+    scene_opts o;
+    nvmtl_g2_runtime_stats st;
+    uint32_t v = 0u;
+
+    /* Positive: 1x RGBA8 color LOAD_CLEAR emits verified G0 solid clear prefix before G2 draws. */
+    rig_init(&r);
+    scene_opts_defaults(&o);
+    o.load_clear = 1;
+    o.color_fmt0 = NVMTL_G2_MTL_PIXEL_FORMAT_BGRA8_UNORM;
+    rig_build_scene(&r, &o);
+    rig_install_hook(&r);
+    nvmtl_g2_runtime_stats_reset();
+    const int rc = nvmtl_g2_runtime_encode_and_submit(r.cap, &r.io, &r.res);
+    if (rc != 0) fprintf(stderr, "color clear failed: %s\n", nvmtl_g2_runtime_last_error());
+    CHECK(rc == 0 && r.m.submit_calls == 1 && r.res.clear_emitted == 1u,
+          "G2 color LOAD_CLEAR pass encodes/submits");
+    /* The clear prefix draws a solid fullscreen triangle (3-vertex DRAW_INDEX_AUTO) in addition to
+     * the pass's own draw; total DRAW_INDEX_AUTO packets == 2 (clear + G2 draw). */
+    {
+        size_t pos = 0u, auto_n = 0u;
+        while (pos < r.m.last_ib_dwords) {
+            const uint32_t hdr = r.m.last_ib[pos];
+            const uint32_t op = (hdr >> 8) & 0xFFu;
+            const uint32_t cnt = (hdr >> 16) & 0x3FFFu;
+            const uint32_t pay = (op == NVMTL_GFX11_PKT3_NOP && cnt == 0x3FFFu) ? 0u : (cnt + 1u);
+            if ((size_t)pay > r.m.last_ib_dwords - pos - 1u) break;
+            if (op == NVMTL_GFX11_PKT3_DRAW_INDEX_AUTO) auto_n++;
+            pos += 1u + (size_t)pay;
+        }
+        CHECK(auto_n >= 2u, "color clear prefix emits an extra solid fullscreen draw before G2 draws");
+    }
+    nvmtl_g2_runtime_stats_get(&st);
+    CHECK(st.g2_clear_passes == 1ull && st.g2_submits == 1ull, "clear telemetry counted");
+    nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+    rig_destroy(&r);
+
+    /* Positive: depth LOAD_CLEAR lowers to DB_RENDER_CONTROL.DEPTH_CLEAR_ENABLE + DB_DEPTH_CLEAR. */
+    rig_init(&r);
+    scene_opts_defaults(&o);
+    o.depth_mode = 1;
+    o.depth_load_clear = 1;
+    o.depth_override = 7; /* clear_depth = 0.5 */
+    rig_build_scene(&r, &o);
+    rig_install_hook(&r);
+    nvmtl_g2_runtime_stats_reset();
+    const int rc2 = nvmtl_g2_runtime_encode_and_submit(r.cap, &r.io, &r.res);
+    if (rc2 != 0) fprintf(stderr, "depth clear failed: %s\n", nvmtl_g2_runtime_last_error());
+    CHECK(rc2 == 0 && r.m.submit_calls == 1 && r.res.clear_emitted == 1u,
+          "G2 depth LOAD_CLEAR pass encodes/submits");
+    CHECK(test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 0u,
+                           NVMTL_R_028000_DB_RENDER_CONTROL, &v) == 0 &&
+          (v & NVMTL_G2_S_028000_DEPTH_CLEAR_ENABLE(1u)) != 0u,
+          "depth LOAD_CLEAR sets DB_RENDER_CONTROL.DEPTH_CLEAR_ENABLE");
+    CHECK(test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 0u,
+                           NVMTL_G2_R_02802C_DB_DEPTH_CLEAR, &v) == 0 &&
+          v == test_f32(0.5f), "DB_DEPTH_CLEAR lowers clear depth value");
+    nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+    rig_destroy(&r);
+}
+
 int main(void)
 {
     test_gate_contract();
@@ -3353,6 +3745,9 @@ int main(void)
     test_io_failures_and_attr_ring();
     test_success_variants();
     test_validate_ib_invariants();
+    test_p10_3b_texture_binding();
+    test_p10_3b_msaa4x_resolve();
+    test_p10_3b_clear_actions();
 
     printf("test_native_render_g2_runtime: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

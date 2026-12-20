@@ -53,7 +53,10 @@ PATCH = ROOT / "tools/build34_refresh_descriptor.patch"
 # Re-pinned for Wave 7A / P11-1 (Stage 3 Phase 15 opt-in FC specialization
 # wiring in nvmtl_vk_compute_pipeline_attach_air_fc); tools/build34_refresh_descriptor.patch
 # still applies cleanly with zero context drift.
-BASELINE_SHA256 = "b635caf83300307a2638c74ac29c0b6e8fbf5e843c804a0064d903bddc8103dc"
+# Re-pinned for Wave 7C / P10-3b (Item 206: multi-pass live commit bridge,
+# native present opt-in gate, and G2 Set-0 descriptor table BO in nvmtl_vk.c);
+# tools/build34_refresh_descriptor.patch still applies cleanly with zero drift.
+BASELINE_SHA256 = "4079d72b0d4432e29369842408d76a59b97e53f867f3afa6fe6faa42e77cbb06"
 
 
 def function(text, signature):

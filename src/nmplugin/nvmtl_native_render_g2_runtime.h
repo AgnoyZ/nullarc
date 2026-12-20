@@ -60,6 +60,9 @@ extern "C" {
 #define NVMTL_G2_RUNTIME_MAX_PIPELINES        32u
 #define NVMTL_G2_RUNTIME_MAX_VERTEX_BUFFERS   8u
 #define NVMTL_G2_RUNTIME_MAX_FRAGMENT_BUFFERS 8u
+#define NVMTL_G2_RUNTIME_MAX_FRAG_TEXTURES    8u
+#define NVMTL_G2_RUNTIME_MAX_FRAG_SAMPLERS    8u
+#define NVMTL_G2_RUNTIME_MAX_IOSURF_LEASES    32u
 #define NVMTL_G2_RUNTIME_MAX_NATIVE_BUFS      32u
 #define NVMTL_G2_RUNTIME_MAX_POISON           96u
 #define NVMTL_G2_RUNTIME_MAX_IB_DWORDS        32768u
@@ -83,6 +86,8 @@ extern "C" {
 
 #define NVMTL_G2_MTL_STORE_DONT_CARE          0u
 #define NVMTL_G2_MTL_STORE_STORE              1u
+#define NVMTL_G2_MTL_STORE_MULTISAMPLE_RESOLVE 2u
+#define NVMTL_G2_MTL_STORE_STORE_AND_MULTISAMPLE_RESOLVE 3u
 
 #define NVMTL_G2_MTL_PIXEL_FORMAT_RGBA8_UNORM          70u
 #define NVMTL_G2_MTL_PIXEL_FORMAT_RGBA8_UNORM_SRGB     71u
@@ -136,7 +141,11 @@ typedef enum {
     NVMTL_G2_FB_BIT_INVARIANT_REJECT = 6,         /* GFX11 hardware invariant validator rejection */
     NVMTL_G2_FB_BIT_NULL_OR_MALFORMED = 7,        /* Null descriptor, zero draws, draw/poison overflow */
     NVMTL_G2_FB_BIT_IO_OR_SUBMIT = 8,             /* ISA register / scratch alloc / raw IB submit failure */
-    NVMTL_G2_FB_REASON_COUNT = 9
+    NVMTL_G2_FB_BIT_UNSUPPORTED_TEXTURE = 9,      /* Fragment texture/sampler descriptor/tiling/VMID-B refusal */
+    NVMTL_G2_FB_BIT_UNSUPPORTED_MSAA = 10,        /* Unsupported MSAA sample count / depth parity */
+    NVMTL_G2_FB_BIT_UNSUPPORTED_RESOLVE = 11,     /* Invalid/unsupported MSAA resolve action/target */
+    NVMTL_G2_FB_BIT_UNSUPPORTED_CLEAR = 12,       /* Invalid/unsupported clear action/value/target */
+    NVMTL_G2_FB_REASON_COUNT = 13
 } nvmtl_g2_fallback_bit;
 
 #define NVMTL_G2_FB_NONE                        (0ull)
@@ -149,6 +158,10 @@ typedef enum {
 #define NVMTL_G2_FB_INVARIANT_REJECT            (1ull << NVMTL_G2_FB_BIT_INVARIANT_REJECT)
 #define NVMTL_G2_FB_NULL_OR_MALFORMED           (1ull << NVMTL_G2_FB_BIT_NULL_OR_MALFORMED)
 #define NVMTL_G2_FB_IO_OR_SUBMIT                (1ull << NVMTL_G2_FB_BIT_IO_OR_SUBMIT)
+#define NVMTL_G2_FB_UNSUPPORTED_TEXTURE         (1ull << NVMTL_G2_FB_BIT_UNSUPPORTED_TEXTURE)
+#define NVMTL_G2_FB_UNSUPPORTED_MSAA            (1ull << NVMTL_G2_FB_BIT_UNSUPPORTED_MSAA)
+#define NVMTL_G2_FB_UNSUPPORTED_RESOLVE         (1ull << NVMTL_G2_FB_BIT_UNSUPPORTED_RESOLVE)
+#define NVMTL_G2_FB_UNSUPPORTED_CLEAR           (1ull << NVMTL_G2_FB_BIT_UNSUPPORTED_CLEAR)
 
 /* ---- Runtime Gate ---------------------------------------------------------------------------------------------- */
 
@@ -208,6 +221,10 @@ typedef struct {
     uint64_t g2_mrt_draws;
     uint64_t g2_compile_attempts;
     uint64_t g2_compile_rejects;
+    uint64_t g2_textured_draws;
+    uint64_t g2_msaa_draws;
+    uint64_t g2_resolve_passes;
+    uint64_t g2_clear_passes;
     uint64_t fallback_reason_hist[NVMTL_G2_FB_REASON_COUNT];
 } nvmtl_g2_runtime_stats;
 
@@ -215,6 +232,8 @@ void nvmtl_g2_runtime_stats_reset(void);
 void nvmtl_g2_runtime_stats_get(nvmtl_g2_runtime_stats *out);
 void nvmtl_g2_runtime_note_attempt_hit(uint32_t draws, uint32_t indexed_draws,
                                        uint32_t depth_stencil_draws, uint32_t mrt_draws);
+/* Count Wave 7C / P10-3b closure feature usage on a submitted pass (textures/MSAA/resolve/clear). */
+void nvmtl_g2_runtime_note_closure_hit(uint32_t textured, uint32_t msaa, uint32_t resolve, uint32_t clear);
 void nvmtl_g2_runtime_note_attempt_fallback(uint64_t fallback_mask);
 /* Count one refused attempt before encode (e.g. transport open failure): attempts + fallbacks + hist. */
 void nvmtl_g2_runtime_note_attempt_refusal(uint64_t fallback_mask);
@@ -248,11 +267,22 @@ typedef struct {
     uint32_t height;
     uint32_t pitch_bytes;         /* row pitch (bytes per row) */
     uint32_t format;              /* raw MTLPixelFormat */
-    uint32_t sample_count;        /* must be 1 */
+    uint32_t sample_count;        /* 1 or 4 (4x MSAA) */
     uint32_t load_action;         /* raw MTLLoadAction */
-    uint32_t store_action;        /* raw MTLStoreAction */
+    uint32_t store_action;        /* raw MTLStoreAction (0,1,2,3) */
     int      has_resolve;         /* 1 if resolveTexture != nil */
     float    clear_color[4];
+    /* Resolve target (MTLStoreActionMultisampleResolve / StoreAndMultisampleResolve). */
+    uint64_t resolve_gpu_va;      /* 256B-aligned linear 1x VMID-B VA */
+    uint64_t resolve_vmid_a_va;
+    uint64_t resolve_vmid_a_bytes;
+    void    *resolve_native_buf;
+    uint64_t resolve_native_buf_va;
+    uint64_t resolve_native_buf_size;
+    uint32_t resolve_width;
+    uint32_t resolve_height;
+    uint32_t resolve_pitch_bytes;
+    uint32_t resolve_format;      /* raw MTLPixelFormat of resolveTexture */
 } nvmtl_g2_runtime_color_attachment;
 
 typedef struct {
@@ -274,7 +304,7 @@ typedef struct {
     uint32_t stencil_format;      /* raw MTLPixelFormat of stencil attachment */
     uint32_t width;
     uint32_t height;
-    uint32_t sample_count;        /* must be 1 */
+    uint32_t sample_count;        /* 1 or 4 (must match color sample_count) */
     uint32_t load_action;
     uint32_t store_action;
     uint32_t stencil_load_action;
@@ -384,6 +414,23 @@ void nvmtl_g2_runtime_capture_set_fragment_buffer(nvmtl_g2_runtime_capture *cap,
                                                   uint64_t va_b, uint64_t va_a,
                                                   void *native_buf, uint64_t size,
                                                   uint64_t offset);
+/* Wave 7C / P10-3b: bounded fragment texture/sampler bindings. IOSurface surfaces resolve
+ * their VMID-B VA through the process-global selector-23 import cache (or per-capture override)
+ * and pin a refcounted lease released on capture destroy / fence retirement. */
+void nvmtl_g2_runtime_set_iosurface_vmidb_cache(nvmtl_iosurface_vmidb_cache *cache);
+nvmtl_iosurface_vmidb_cache *nvmtl_g2_runtime_get_iosurface_vmidb_cache(void);
+void nvmtl_g2_runtime_capture_set_iosurface_vmidb_cache(nvmtl_g2_runtime_capture *cap,
+                                                        nvmtl_iosurface_vmidb_cache *cache);
+void nvmtl_g2_runtime_capture_set_frag_texture(nvmtl_g2_runtime_capture *cap,
+                                               uint32_t slot,
+                                               const nvmtl_g1_surface_desc *surf);
+void nvmtl_g2_runtime_capture_set_frag_sampler(nvmtl_g2_runtime_capture *cap,
+                                               uint32_t slot,
+                                               const nvmtl_g1_sampler_desc *samp);
+uint32_t nvmtl_g2_runtime_capture_iosurface_lease_count(const nvmtl_g2_runtime_capture *cap);
+int nvmtl_g2_runtime_capture_iosurface_lease_at(const nvmtl_g2_runtime_capture *cap, uint32_t idx,
+                                                nvmtl_iosurface_vmidb_cache **cache_out,
+                                                nvmtl_iosurface_vmidb_lease *lease_out);
 void nvmtl_g2_runtime_capture_note_color_store_action(nvmtl_g2_runtime_capture *cap,
                                                       uint32_t index, uint32_t raw_store_action);
 void nvmtl_g2_runtime_capture_note_depth_store_action(nvmtl_g2_runtime_capture *cap,
@@ -479,6 +526,11 @@ typedef struct {
     uint64_t attr_ring_va;
     uint32_t attr_ring_bytes;
 
+    /* Optional Set-0 T#/S# staging slot (required when the PS declares textures). */
+    uint64_t set0_va;
+    void    *set0_cpu_buf;
+    size_t   set0_cap;
+
     uint64_t fence_va;
     uint64_t fence_seq;
 } nvmtl_g2_runtime_submit_io;
@@ -490,6 +542,11 @@ typedef struct {
     uint32_t               indexed_draws;
     uint32_t               depth_stencil_draws;
     uint32_t               mrt_draws;
+    uint32_t               set0_bytes_written;
+    uint32_t               sample_count;
+    uint32_t               textured;
+    uint32_t               resolve_emitted;
+    uint32_t               clear_emitted;
     nvmtl_g2_eligibility_t elig;
 } nvmtl_g2_runtime_submit_result;
 

@@ -11,6 +11,7 @@
  * ZERO IOKit calls, ZERO live GPU submissions.
  */
 #include "nvmtl_native_render_g2.h"
+#include "nvmtl_pm4_gfx11_render_ext.h"
 
 #include <math.h>
 #include <string.h>
@@ -341,9 +342,12 @@ nvmtl_g2_eligibility_t nvmtl_g2_classify_pass(const nvmtl_g2_pass_desc_t *pass)
         return e;
     }
 
-    /* 1. Unsupported pipeline stages (tessellation / GS / mesh) & MSAA */
-    if (pass->sample_count != 1u)
+    /* 1. Unsupported pipeline stages (tessellation / GS / mesh) & MSAA (1x or 4x) */
+    const uint32_t sample_count = (pass->sample_count == 0u) ? 1u : pass->sample_count;
+    if (sample_count != 1u && sample_count != 4u)
         e.reject_mask |= NVMTL_G2_REJECT_MSAA_UNSUPPORTED;
+    e.sample_count = sample_count;
+    e.needs_msaa = (sample_count == 4u) ? 1 : 0;
     if (pass->has_tessellation || pass->has_geometry_shader || pass->has_mesh_shader)
         e.reject_mask |= NVMTL_G2_REJECT_UNSUPPORTED_STAGE;
 
@@ -359,6 +363,9 @@ nvmtl_g2_eligibility_t nvmtl_g2_classify_pass(const nvmtl_g2_pass_desc_t *pass)
         for (uint32_t i = 0u; i < pass->color_target_count; i++) {
             const nvmtl_g2_color_target_t *rt = &pass->color_targets[i];
             const uint32_t bpp = nvmtl_g2_color_format_bpp(rt->format);
+            const uint32_t rt_sc = (rt->sample_count == 0u) ? sample_count : rt->sample_count;
+            if (rt_sc != sample_count || (rt_sc != 1u && rt_sc != 4u))
+                e.reject_mask |= NVMTL_G2_REJECT_MSAA_UNSUPPORTED;
             if (bpp == 0u) {
                 e.reject_mask |= NVMTL_G2_REJECT_COLOR_FORMAT;
                 continue;
@@ -388,8 +395,42 @@ nvmtl_g2_eligibility_t nvmtl_g2_classify_pass(const nvmtl_g2_pass_desc_t *pass)
                     e.reject_mask |= NVMTL_G2_REJECT_COLOR_GEOMETRY;
                 }
             }
+            if (rt->has_resolve) {
+                e.needs_resolve = 1;
+                if (i != 0u) {
+                    e.reject_mask |= NVMTL_G2_REJECT_RESOLVE; /* only RT0 resolve is supported */
+                } else if (sample_count != 4u) {
+                    e.reject_mask |= NVMTL_G2_REJECT_MSAA_UNSUPPORTED;
+                } else {
+                    const uint32_t rbpp = nvmtl_g2_color_format_bpp(rt->resolve_format);
+                    const uint64_t src_span = (uint64_t)rt->pitch_bytes * (uint64_t)rt->height * 4ull;
+                    const uint64_t dst_span = (uint64_t)rt->resolve_pitch_bytes * (uint64_t)rt->resolve_height;
+                    if (rbpp == 0u || rt->resolve_format != rt->format ||
+                        rt->resolve_width != rt->width || rt->resolve_height != rt->height ||
+                        !g2_is_valid_va(rt->resolve_gpu_va, NVMTL_GFX11_RT_BASE_ALIGN) ||
+                        (uint64_t)rt->resolve_pitch_bytes < (uint64_t)rt->resolve_width * (uint64_t)rbpp ||
+                        (rt->resolve_pitch_bytes & (NVMTL_GFX11_RT_PITCH_ALIGN - 1u)) != 0u ||
+                        (rt->resolve_pitch_bytes % rbpp) != 0u ||
+                        (rt->resolve_pitch_bytes / rbpp) == 0u ||
+                        (rt->resolve_pitch_bytes / rbpp) > NVMTL_GFX11_RT_MAX_DIM ||
+                        dst_span == 0ull || dst_span > UINT64_MAX - rt->resolve_gpu_va ||
+                        src_span > UINT64_MAX - rt->gpu_va ||
+                        (rt->resolve_gpu_va < rt->gpu_va + src_span &&
+                         rt->gpu_va < rt->resolve_gpu_va + dst_span)) {
+                        e.reject_mask |= NVMTL_G2_REJECT_RESOLVE;
+                    }
+                }
+            }
             e.active_mrt_mask |= (1u << i);
         }
+    }
+
+    /* Optional fragment texture/sampler Set-0 descriptor table. */
+    if (pass->n_frag_textures > 1u || pass->n_frag_samplers > 1u ||
+        (pass->n_frag_textures > 0u &&
+         (!g2_is_valid_va(pass->set0_table_va, 64u) ||
+          (uint32_t)(pass->set0_table_va >> 32) != NVMTL_PM4_DESC_PTR_HIGH))) {
+        e.reject_mask |= NVMTL_G2_REJECT_TEXTURE_DESC;
     }
 
     /* 3. Depth / Stencil attachment & state */
@@ -405,6 +446,11 @@ nvmtl_g2_eligibility_t nvmtl_g2_classify_pass(const nvmtl_g2_pass_desc_t *pass)
             const int has_stencil = (dt->format == NVMTL_G2_DEPTH_FMT_D24S8 ||
                                      dt->format == NVMTL_G2_DEPTH_FMT_D32F_S8);
             e.needs_stencil = has_stencil;
+            const uint32_t dt_sc = (dt->sample_count == 0u) ? sample_count : dt->sample_count;
+            if (dt_sc != sample_count || (dt_sc != 1u && dt_sc != 4u))
+                e.reject_mask |= NVMTL_G2_REJECT_MSAA_UNSUPPORTED;
+            if (sample_count == 4u && dt->format != NVMTL_G2_DEPTH_FMT_D32F)
+                e.reject_mask |= NVMTL_G2_REJECT_MSAA_UNSUPPORTED; /* MSAA DB supports D32F only */
             if (!g2_is_valid_va(dt->z_gpu_va, NVMTL_G2_DEPTH_BASE_ALIGN) ||
                 dt->width == 0u || dt->height == 0u ||
                 dt->width > NVMTL_GFX11_RT_MAX_DIM || dt->height > NVMTL_GFX11_RT_MAX_DIM ||
@@ -593,6 +639,34 @@ static nvmtl_g2_status_t g2_emit_cold_state_preamble(nvmtl_gfx11_ib *ib, const n
         return (rst == NVMTL_GFX11_RENDER_ERR_OVERFLOW) ? NVMTL_G2_ERR_OVERFLOW : NVMTL_G2_ERR_ARG;
 
     nvmtl_g2_status_t st;
+
+    /* Wave 7C / P10-3b: 4x MSAA state via the verified nvmtl_pm4_gfx11_render_ext encoder.
+     * Emits PA_SC_MODE_CNTL_0, PA_SC_AA_CONFIG, DB_EQAA, DB_ALPHA_TO_MASK, standard Metal/D3D
+     * 4x sample locations + centroid priority, CB_COLOR0_ATTRIB/ATTRIB3, DB_Z_INFO/STENCIL_INFO. */
+    if (pass->sample_count == 4u) {
+        const uint32_t rt_w = (pass->color_target_count > 0u) ? pass->color_targets[0].width : pass->depth_target.width;
+        const uint32_t rt_h = (pass->color_target_count > 0u) ? pass->color_targets[0].height : pass->depth_target.height;
+        nvmtl_gfx11_ext_depth_desc ddesc;
+        memset(&ddesc, 0, sizeof ddesc);
+        const nvmtl_gfx11_ext_depth_desc *dp = NULL;
+        if (elig->needs_depth) {
+            ddesc.format = NVMTL_GFX11_DEPTH_FMT_D32_FLOAT;
+            ddesc.width = pass->depth_target.width;
+            ddesc.height = pass->depth_target.height;
+            ddesc.sample_count = 4u;
+            ddesc.sw_mode = pass->depth_target.z_sw_mode;
+            ddesc.z_gpu_va = pass->depth_target.z_gpu_va;
+            ddesc.clear_depth_bits = g2_f32_to_u32(pass->depth_target.clear_depth);
+            ddesc.z_read_only = pass->depth_target.z_read_only ? 1u : 0u;
+            dp = &ddesc;
+        }
+        nvmtl_gfx11_ext_msaa_state msaa;
+        nvmtl_gfx11_ext_status est = nvmtl_gfx11_ext_encode_msaa_state(rt_w, rt_h, 4u, dp, 0u, &msaa);
+        if (est != NVMTL_GFX11_EXT_OK) return NVMTL_G2_ERR_ARG;
+        est = nvmtl_gfx11_ext_emit_msaa_state(ib, &msaa);
+        if (est == NVMTL_GFX11_EXT_ERR_OVERFLOW) return NVMTL_G2_ERR_OVERFLOW;
+        if (est != NVMTL_GFX11_EXT_OK) return NVMTL_G2_ERR_ARG;
+    }
 
     /* GFX11 Graphics Scratch Ring safety programming (ac_cmdbuf_cp.c:388-391):
      * Always explicitly program SPI_TMPRING_SIZE + SPI_GFX_SCRATCH_BASE_LO/HI so a prior
@@ -873,7 +947,8 @@ static nvmtl_g2_status_t g2_emit_mrt_color_targets(nvmtl_gfx11_ib *ib, const nvm
                                  NVMTL_S_028C70_COMP_SWAP(comp_swap) |
                                  NVMTL_S_028C70_BLEND_CLAMP(blend_clamp) |
                                  NVMTL_S_028C70_SIMPLE_FLOAT(1u);
-        const uint32_t cb_attrib = NVMTL_S_028C74_NUM_FRAGMENTS_GFX11(0u) |
+        const uint32_t sample_log2 = (pass->sample_count == 4u) ? 2u : 0u;
+        const uint32_t cb_attrib = NVMTL_S_028C74_NUM_FRAGMENTS_GFX11(sample_log2) |
                                    NVMTL_S_028C74_FORCE_DST_ALPHA_1_GFX11(0u);
         const uint32_t cb_fdcc = 0u;
 
@@ -925,11 +1000,14 @@ static nvmtl_g2_status_t g2_emit_depth_stencil(nvmtl_gfx11_ib *ib, const nvmtl_g
     const nvmtl_g2_depth_target_t *dt = &pass->depth_target;
     const nvmtl_g2_depth_stencil_state_t *ds = &pass->depth_stencil;
 
+    const uint32_t sample_log2 = (pass->sample_count == 4u) ? 2u : 0u;
     if (!elig->needs_depth) {
-        /* Explicit disabled DB state (matches GFX11 color-only invariant). */
+        /* Explicit disabled DB state (matches GFX11 color-only invariant).
+         * For 4x MSAA the null DB_Z_INFO keeps NUM_SAMPLES=2 (log2(4)) per GFX11 MSAA parity. */
+        const uint32_t null_z_info = sample_log2 ? NVMTL_G2_S_028040_NUM_SAMPLES(sample_log2) : 0u;
         if ((st = g2_emit_ctx_reg(ib, NVMTL_R_028000_DB_RENDER_CONTROL, 0u)) != NVMTL_G2_OK) return st;
         if ((st = g2_emit_ctx_reg(ib, NVMTL_R_02800C_DB_RENDER_OVERRIDE, 0u)) != NVMTL_G2_OK) return st;
-        if ((st = g2_emit_ctx_reg(ib, NVMTL_R_028040_DB_Z_INFO, 0u)) != NVMTL_G2_OK) return st;
+        if ((st = g2_emit_ctx_reg(ib, NVMTL_R_028040_DB_Z_INFO, null_z_info)) != NVMTL_G2_OK) return st;
         if ((st = g2_emit_ctx_reg(ib, NVMTL_R_028044_DB_STENCIL_INFO, 0u)) != NVMTL_G2_OK) return st;
         if ((st = g2_emit_ctx_reg(ib, NVMTL_R_028800_DB_DEPTH_CONTROL, 0u)) != NVMTL_G2_OK) return st;
         return g2_emit_ctx_reg(ib, NVMTL_R_02842C_DB_STENCIL_CONTROL, 0u);
@@ -953,7 +1031,9 @@ static nvmtl_g2_status_t g2_emit_depth_stencil(nvmtl_gfx11_ib *ib, const nvmtl_g
     const uint64_t s_base_256b = elig->needs_stencil ? (dt->stencil_gpu_va >> 8) : 0ull;
 
     const uint32_t db_render_control = NVMTL_G2_S_028000_DEPTH_COMPRESS_DISABLE(1u) |
-                                       NVMTL_G2_S_028000_STENCIL_COMPRESS_DISABLE(1u);
+                                       NVMTL_G2_S_028000_STENCIL_COMPRESS_DISABLE(1u) |
+                                       NVMTL_G2_S_028000_DEPTH_CLEAR_ENABLE(dt->depth_clear_enable ? 1u : 0u) |
+                                       NVMTL_G2_S_028000_STENCIL_CLEAR_ENABLE(dt->stencil_clear_enable ? 1u : 0u);
     const uint32_t db_depth_view = NVMTL_G2_S_028008_SLICE_START(0u) |
                                    NVMTL_G2_S_028008_SLICE_MAX(0u) |
                                    NVMTL_G2_S_028008_Z_READ_ONLY(dt->z_read_only ? 1u : 0u) |
@@ -965,7 +1045,7 @@ static nvmtl_g2_status_t g2_emit_depth_stencil(nvmtl_gfx11_ib *ib, const nvmtl_g
     const uint32_t db_depth_size = NVMTL_G2_S_02801C_X_MAX(dt->width - 1u) |
                                    NVMTL_G2_S_02801C_Y_MAX(dt->height - 1u);
     const uint32_t db_z_info = NVMTL_G2_S_028040_FORMAT(db_z_fmt) |
-                               NVMTL_G2_S_028040_NUM_SAMPLES(0u) |
+                               NVMTL_G2_S_028040_NUM_SAMPLES(sample_log2) |
                                NVMTL_G2_S_028040_SW_MODE(dt->z_sw_mode) |
                                NVMTL_G2_S_028040_MAXMIP(0u) |
                                NVMTL_G2_S_028040_ITERATE_256(1u); /* GFX11 requires ITERATE_256=1 */
@@ -1160,7 +1240,7 @@ static nvmtl_g2_status_t g2_emit_draw(nvmtl_gfx11_ib *ib, const nvmtl_g2_pass_de
     if ((st = g2_emit_sh_reg(ib, NVMTL_R_00B004_SPI_SHADER_PGM_RSRC4_PS, d->ps.rsrc4)) != NVMTL_G2_OK) return st;
     if ((st = g2_emit_sh_reg(ib, NVMTL_R_00B018_SPI_SHADER_PGM_CHKSUM_PS, 0u)) != NVMTL_G2_OK) return st;
 
-    if (d->ps.ubo_va != 0ull || d->ps.user_sgpr_count > 0u) {
+    if (d->ps.ubo_va != 0ull || d->ps.user_sgpr_count > 0u || pass->n_frag_textures > 0u) {
         uint32_t ps_ud[NVMTL_GFX11_MAX_USER_SGPRS];
         memset(ps_ud, 0, sizeof ps_ud);
         uint32_t ps_ud_n = d->ps.user_sgpr_count;
@@ -1168,6 +1248,12 @@ static nvmtl_g2_status_t g2_emit_draw(nvmtl_gfx11_ib *ib, const nvmtl_g2_pass_de
             ps_ud[0] = (uint32_t)(d->ps.ubo_va & 0xFFFFFFFFull);
             ps_ud[1] = (uint32_t)(d->ps.ubo_va >> 32);
             if (ps_ud_n < 2u) ps_ud_n = 2u;
+        }
+        /* Wave 7C / P10-3b: Set-0 T#/S# descriptor table BDA in USER_DATA_PS[2:3]. */
+        if (pass->n_frag_textures > 0u) {
+            ps_ud[2] = (uint32_t)(pass->set0_table_va & 0xFFFFFFFFull);
+            ps_ud[3] = (uint32_t)(pass->set0_table_va >> 32);
+            if (ps_ud_n < 4u) ps_ud_n = 4u;
         }
         if ((st = g2_emit_sh_reg_seq(ib, NVMTL_R_00B030_SPI_SHADER_USER_DATA_PS_0, ps_ud, ps_ud_n)) != NVMTL_G2_OK)
             return st;
@@ -1394,6 +1480,9 @@ nvmtl_g2_status_t nvmtl_g2_validate_ib(const uint32_t *ib, size_t ndw,
     int saw_es_pgm = 0, saw_ps_pgm = 0, saw_vgt_stages_ngg = 0, saw_ps_w32 = 0;
     int saw_vgt_prim = 0, saw_num_inst = 0;
     int sample_locs_bits = 0;
+    int sample_locs_4x_bits = 0;
+    uint32_t msaa_state_sc = 0u;
+    uint32_t cb_attrib_val[NVMTL_G2_MAX_COLOR_TARGETS] = { 0u, 0u, 0u, 0u };
     int saw_vs_param_export = 0;
     int saw_cb_target_mask = 0, saw_cb_shader_mask = 0;
     int saw_db_z_base_lo = 0;
@@ -1461,14 +1550,37 @@ nvmtl_g2_status_t nvmtl_g2_validate_ib(const uint32_t *ib, size_t ndw,
 
                 if (r == NVMTL_R_0283D0_PA_SC_VRS_OVERRIDE_CNTL) {
                     if (!saw_draw && v == 0u) info->saw_vrs_override_1x1 = 1;
-                } else if (r == NVMTL_R_028BF8_PA_SC_AA_SAMPLE_LOCS_PIXEL_X0Y0_0 && v == 0u) {
-                    if (!saw_draw) sample_locs_bits |= 1;
-                } else if (r == NVMTL_R_028C08_PA_SC_AA_SAMPLE_LOCS_PIXEL_X1Y0_0 && v == 0u) {
-                    if (!saw_draw) sample_locs_bits |= 2;
-                } else if (r == NVMTL_R_028C18_PA_SC_AA_SAMPLE_LOCS_PIXEL_X0Y1_0 && v == 0u) {
-                    if (!saw_draw) sample_locs_bits |= 4;
-                } else if (r == NVMTL_R_028C28_PA_SC_AA_SAMPLE_LOCS_PIXEL_X1Y1_0 && v == 0u) {
-                    if (!saw_draw) sample_locs_bits |= 8;
+                } else if (r == NVMTL_R_028A48_PA_SC_MODE_CNTL_0) {
+                    if (v == 0x23u) msaa_state_sc = 4u;
+                    else if (v == 0x2u || v == 0x22u) msaa_state_sc = 1u;
+                    else return g2_fail_val(info, (uint32_t)pos, "invalid PA_SC_MODE_CNTL_0 MSAA state");
+                } else if (r == NVMTL_R_028BE0_PA_SC_AA_CONFIG) {
+                    if (v == NVMTL_EXT_PA_SC_AA_CONFIG_4X) msaa_state_sc = 4u;
+                    else if (v == NVMTL_EXT_PA_SC_AA_CONFIG_1X) msaa_state_sc = 1u;
+                    else return g2_fail_val(info, (uint32_t)pos, "invalid PA_SC_AA_CONFIG state");
+                } else if (r == NVMTL_R_028804_DB_EQAA) {
+                    if (v == NVMTL_EXT_DB_EQAA_4X) msaa_state_sc = 4u;
+                    else if (v == NVMTL_EXT_DB_EQAA_BASE) msaa_state_sc = 1u;
+                    else return g2_fail_val(info, (uint32_t)pos, "invalid DB_EQAA state");
+                } else if (r == NVMTL_R_028B70_DB_ALPHA_TO_MASK) {
+                    if (v == NVMTL_EXT_DB_ALPHA_TO_MASK_4X) msaa_state_sc = 4u;
+                    else if (v == NVMTL_EXT_DB_ALPHA_TO_MASK_1X) msaa_state_sc = 1u;
+                    else return g2_fail_val(info, (uint32_t)pos, "invalid DB_ALPHA_TO_MASK state");
+                } else if (r == NVMTL_R_028BD4_PA_SC_CENTROID_PRIORITY_0 || r == NVMTL_R_028BD8_PA_SC_CENTROID_PRIORITY_1) {
+                    if (v == NVMTL_EXT_CENTROID_PRIORITY_4X) msaa_state_sc = 4u;
+                    else if (v == NVMTL_EXT_CENTROID_PRIORITY_1X) msaa_state_sc = 1u;
+                    else return g2_fail_val(info, (uint32_t)pos, "invalid centroid priority state");
+                } else if (r == NVMTL_R_028BF8_PA_SC_AA_SAMPLE_LOCS_PIXEL_X0Y0_0 ||
+                           r == NVMTL_R_028C08_PA_SC_AA_SAMPLE_LOCS_PIXEL_X1Y0_0 ||
+                           r == NVMTL_R_028C18_PA_SC_AA_SAMPLE_LOCS_PIXEL_X0Y1_0 ||
+                           r == NVMTL_R_028C28_PA_SC_AA_SAMPLE_LOCS_PIXEL_X1Y1_0) {
+                    if (!saw_draw) {
+                        const int bit = (r == NVMTL_R_028BF8_PA_SC_AA_SAMPLE_LOCS_PIXEL_X0Y0_0) ? 1 :
+                                        (r == NVMTL_R_028C08_PA_SC_AA_SAMPLE_LOCS_PIXEL_X1Y0_0) ? 2 :
+                                        (r == NVMTL_R_028C18_PA_SC_AA_SAMPLE_LOCS_PIXEL_X0Y1_0) ? 4 : 8;
+                        if (v == 0u) sample_locs_bits |= bit;
+                        else if (v == NVMTL_EXT_SAMPLE_LOCS_4X) sample_locs_4x_bits |= bit;
+                    }
                 } else if (r == NVMTL_G2_R_0286E8_SPI_TMPRING_SIZE) {
                     info->saw_spi_tmpring_size = 1;
                     info->spi_tmpring_size_val = v;
@@ -1526,6 +1638,8 @@ nvmtl_g2_status_t nvmtl_g2_validate_ib(const uint32_t *ib, size_t ndw,
                         else if (r == NVMTL_G2_CB_COLOR_INFO(m)) {
                             if ((v & 0x1Fu) != 0u) active_cb_info_mask |= (1u << m);
                             else active_cb_info_mask &= ~(1u << m);
+                        } else if (r == NVMTL_G2_CB_COLOR_ATTRIB(m)) {
+                            cb_attrib_val[m] = v;
                         }
                     }
                 }
@@ -1631,8 +1745,34 @@ nvmtl_g2_status_t nvmtl_g2_validate_ib(const uint32_t *ib, size_t ndw,
 
             if (!info->saw_vrs_override_1x1 || !info->saw_ge_vrs_rate_1x1)
                 return g2_fail_val(info, (uint32_t)pos, "missing GFX11 1x1 VRS cold-state reset before draw");
-            if (sample_locs_bits != 0xF)
-                return g2_fail_val(info, (uint32_t)pos, "missing GFX11 1x sample-loc reset before draw");
+            const int locs_1x = (sample_locs_bits == 0xF);
+            const int locs_4x = (sample_locs_4x_bits == 0xF);
+            if (!locs_1x && !locs_4x)
+                return g2_fail_val(info, (uint32_t)pos, "missing GFX11 1x/4x sample-loc state before draw");
+            const uint32_t draw_sc = locs_4x ? 4u : 1u;
+            if (msaa_state_sc != 0u && msaa_state_sc != draw_sc)
+                return g2_fail_val(info, (uint32_t)pos, "inconsistent GFX11 MSAA state vs sample locations");
+            if (draw_sc == 4u) {
+                for (uint32_t m = 0u; m < NVMTL_G2_MAX_COLOR_TARGETS; m++) {
+                    if ((info->cb_base_mask & (1u << m)) != 0u &&
+                        (cb_attrib_val[m] & 0x3u) != 2u)
+                        return g2_fail_val(info, (uint32_t)pos, "4x MSAA CB_COLORi_ATTRIB.NUM_FRAGMENTS != 2");
+                }
+                if ((info->db_z_info_val & NVMTL_G2_S_028040_NUM_SAMPLES(0x3u)) !=
+                    NVMTL_G2_S_028040_NUM_SAMPLES(2u))
+                    return g2_fail_val(info, (uint32_t)pos, "4x MSAA DB_Z_INFO.NUM_SAMPLES != 2");
+                info->saw_msaa_4x = 1;
+            } else {
+                for (uint32_t m = 0u; m < NVMTL_G2_MAX_COLOR_TARGETS; m++) {
+                    if ((info->cb_base_mask & (1u << m)) != 0u &&
+                        (cb_attrib_val[m] & 0x3u) != 0u)
+                        return g2_fail_val(info, (uint32_t)pos, "1x CB_COLORi_ATTRIB.NUM_FRAGMENTS != 0");
+                }
+                if ((info->db_z_info_val & NVMTL_G2_S_028040_NUM_SAMPLES(0x3u)) != 0u)
+                    return g2_fail_val(info, (uint32_t)pos, "1x DB_Z_INFO.NUM_SAMPLES != 0");
+                info->saw_msaa_1x_state = 1;
+            }
+            info->sample_count = draw_sc;
             if (!saw_vgt_prim || !saw_num_inst || !saw_es_pgm || !saw_ps_pgm || !saw_vgt_stages_ngg || !saw_ps_w32)
                 return g2_fail_val(info, (uint32_t)pos, "draw emitted before complete NGG-VS/PS/topology setup");
             if (!info->saw_spi_ps_input)
@@ -1760,7 +1900,7 @@ nvmtl_g2_status_t nvmtl_g2_validate_ib(const uint32_t *ib, size_t ndw,
         pos += 1u + (size_t)payload_dw;
     }
 
-    info->saw_sample_locs_reset = (sample_locs_bits == 0xF) ? 1 : 0;
+    info->saw_sample_locs_reset = (sample_locs_bits == 0xF || sample_locs_4x_bits == 0xF) ? 1 : 0;
     info->saw_eop_after_last_draw = saw_eop_after_last_draw;
     info->saw_acq_after_last_draw = saw_acq_after_eop;
     info->saw_fence_after_last_draw = saw_fence_after_last_draw;

@@ -575,13 +575,14 @@ static void test_fail_closed_rejections_and_validator(void)
     nvmtl_g2_draw_t d = make_base_3d_draw(1u, 1, NVMTL_G2_INDEX_UINT16);
     nvmtl_g2_pass_desc_t p = make_base_3d_pass(&d, 1u, NVMTL_G2_DEPTH_FMT_D32F);
 
-    /* 6a. MSAA = 4 rejected fail-closed with zero IB dwords written */
+    /* 6a. Unsupported MSAA = 2 rejected fail-closed with zero IB dwords written
+     * (4x is supported since Wave 7C / P10-3b). */
     nvmtl_g2_pass_desc_t p_msaa = p;
-    p_msaa.sample_count = 4u;
+    p_msaa.sample_count = 2u;
     nvmtl_gfx11_ib_init(&ib, storage, sizeof(storage) / sizeof(storage[0]));
     CHECK(nvmtl_g2_emit_pass(&ib, &p_msaa, &elig) == NVMTL_G2_ERR_INELIGIBLE &&
           (elig.reject_mask & NVMTL_G2_REJECT_MSAA_UNSUPPORTED) != 0u && ib.ndw == 0u,
-          "MSAA=4 rejected fail-closed with 0 dwords written");
+          "MSAA=2 rejected fail-closed with 0 dwords written");
 
     /* 6b. MRT = 5 rejected */
     nvmtl_g2_pass_desc_t p_mrt5 = p;

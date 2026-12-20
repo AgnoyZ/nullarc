@@ -126,7 +126,6 @@ static int mp_mock_compile(const char *air, uint32_t stage, int allow_textures,
                            nvmtl_g1_runtime_compiled_shader *out, void *vctx)
 {
     mp_compile_ctx *c = (mp_compile_ctx *)vctx;
-    (void)air;
     if (!c || !out) return -1;
     c->calls++;
     memset(out, 0, sizeof *out);
@@ -149,7 +148,7 @@ static int mp_mock_compile(const char *air, uint32_t stage, int allow_textures,
         out->vs_param_exports = 1u;
         out->vs_has_attr_ring = 1u;
         out->n_buffers = 1u;
-    } else if (allow_textures) {
+    } else if (allow_textures && air != NULL && strcmp(air, "air:ps-tex") == 0) {
         c->tex_calls++;
         out->rsrc1 = 0x022CC001u;
         out->rsrc2 = 0x00000009u;
@@ -1678,6 +1677,307 @@ static void test_multipass_telemetry(void)
 
 /* ---- Main -------------------------------------------------------------------------------------------------------- */
 
+
+/* ---- Wave 7C / P10-3b (Item 206): Live Multi-Pass Commit Bridge Tests ------------------------------------------ */
+
+typedef struct {
+    int imports;
+    int frees;
+    uint32_t next_bo;
+} mp_fake_iosurf_ctx;
+
+static int mp_fake_import(void *ctx, uint32_t surface_id, uint64_t size, uint64_t align,
+                          uint32_t flags, uint32_t *out_handle, uint64_t *out_va)
+{
+    (void)surface_id; (void)size; (void)align; (void)flags;
+    mp_fake_iosurf_ctx *c = (mp_fake_iosurf_ctx *)ctx;
+    if (!c || !out_handle || !out_va) return -1;
+    c->imports++;
+    c->next_bo++;
+    *out_handle = 0x500u + c->next_bo;
+    *out_va = 0xFFFF800001000000ull + (uint64_t)c->next_bo * 0x100000ull;
+    return 0;
+}
+
+static int mp_fake_free(void *ctx, uint32_t handle)
+{
+    (void)handle;
+    mp_fake_iosurf_ctx *c = (mp_fake_iosurf_ctx *)ctx;
+    if (c) c->frees++;
+    return 0;
+}
+
+typedef struct {
+    nvmtl_iosurface_vmidb_cache *cache;
+    int retain_calls;
+    int release_calls;
+    int fail_retain;
+    uint32_t retained_entry;
+    nvmtl_iosurface_vmidb_lease retained_lease;
+} mp_bridge_mock;
+
+static int mp_bridge_mock_retain(void *ctx, const nvmtl_mp_cb_capture *cb)
+{
+    mp_bridge_mock *b = (mp_bridge_mock *)ctx;
+    b->retain_calls++;
+    if (b->fail_retain) return -1;
+    const uint32_t n = nvmtl_mp_cb_capture_iosurface_lease_count(cb);
+    for (uint32_t i = 0u; i < n; i++) {
+        nvmtl_iosurface_vmidb_cache *ic = NULL;
+        nvmtl_iosurface_vmidb_lease il;
+        memset(&il, 0, sizeof il);
+        if (nvmtl_mp_cb_capture_iosurface_lease_at(cb, i, &ic, &il) == 0 && ic && il.entry_id != 0ull) {
+            if (nvmtl_iosurface_vmidb_retain(ic, &il) != NVMTL_IOSURF_VMIDB_OK) return -1;
+            b->cache = ic;
+            b->retained_entry = (uint32_t)il.entry_id;
+            b->retained_lease = il;
+        }
+    }
+    return 0;
+}
+
+static void mp_bridge_mock_release(void *ctx, int gpu_ok)
+{
+    (void)gpu_ok;
+    mp_bridge_mock *b = (mp_bridge_mock *)ctx;
+    b->release_calls++;
+    if (b->cache && b->retained_entry != 0u) {
+        nvmtl_iosurface_vmidb_release(b->cache, &b->retained_lease);
+        b->retained_entry = 0u;
+    }
+}
+
+static nvmtl_g1_runtime_capture *mp_make_iosurf_g1_pass(nvmtl_iosurface_vmidb_cache *cache)
+{
+    nvmtl_g1_runtime_capture *cap = nvmtl_g1_runtime_capture_create();
+    if (!cap) return NULL;
+    nvmtl_g1_runtime_capture_set_iosurface_vmidb_cache(cap, cache);
+    nvmtl_g1_runtime_capture_set_pass_info(cap, 1u, 0, 0, 0, 64u, 64u, 1u, 0, 0);
+    nvmtl_g1_color_attachment_desc ca;
+    memset(&ca, 0, sizeof ca);
+    ca.surface.surface_id = 42u;
+    ca.surface.plane = 0u;
+    ca.surface.generation = 1u;
+    ca.surface.width = 64u;
+    ca.surface.height = 64u;
+    ca.surface.row_pitch_bytes = 256u;
+    ca.surface.alloc_bytes = 16384ull;
+    ca.surface.mip_level = 0u;
+    ca.surface.slice = 0u;
+    ca.surface.mip_count = 1u;
+    ca.surface.array_length = 1u;
+    ca.surface.sample_count = 1u;
+    ca.surface.format = NVMTL_G1_FMT_BGRA8_UNORM;
+    ca.surface.tiling = NVMTL_G1_TILING_LINEAR_IOSURFACE;
+    ca.surface.tex_type = NVMTL_G1_TEX_2D;
+    ca.surface.is_iosurface = 1;
+    ca.surface.vmid_a_va = 0x000100600000ull;
+    ca.load_action = NVMTL_G1_LOAD_DONT_CARE;
+    ca.store_action = NVMTL_G1_STORE_STORE;
+    ca.clear_color[3] = 1.0f;
+    nvmtl_g1_runtime_capture_set_color0(cap, &ca);
+    nvmtl_g1_viewport vp = { 0.0f, 0.0f, 64.0f, 64.0f, 0.0f, 1.0f };
+    nvmtl_g1_runtime_capture_set_viewport(cap, &vp);
+    nvmtl_g1_scissor sc = { 0u, 0u, 64u, 64u };
+    nvmtl_g1_runtime_capture_set_scissor(cap, &sc);
+    nvmtl_g1_runtime_capture_set_raster_flags(cap, 0, 0);
+    const float bc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    nvmtl_g1_runtime_capture_set_blend_color(cap, bc);
+    nvmtl_g1_runtime_capture_set_vertex_buffer(cap, 0u, MP_G1_VS_UBO_VA, MP_G1_VS_UBO_VA_A, NULL, 4096u, 0u);
+    nvmtl_g1_runtime_capture_set_fragment_buffer(cap, 0u, MP_G1_PS_UBO_VA, MP_G1_PS_UBO_VA_A, NULL, 4096u, 0u);
+    nvmtl_g1_pipeline_desc p;
+    memset(&p, 0, sizeof p);
+    p.wave_size = 32u;
+    p.color_write_mask = 0xFu;
+    p.archetype = NVMTL_G1_SHADER_SOLID_FILL;
+    p.blend = NVMTL_G1_BLEND_OPAQUE;
+    nvmtl_g1_runtime_capture_set_pipeline(cap, &p, "air:vs", "air:ps-solid");
+    nvmtl_g1_runtime_capture_record_draw(cap, NVMTL_G1_PRIM_TRIANGLE, 0, 0, 6u, 1u, 0ull, 0ull, 0ull, 0ull);
+    nvmtl_g1_runtime_capture_end(cap);
+    return cap;
+}
+
+static void test_p10_3b_multipass_bridge(void)
+{
+    mp_rig r;
+    mp_rig_init(&r);
+    mp_configure_g1_g2();
+    nvmtl_mp_bridge_configure(NULL, 1);
+
+    /* Build a 2-pass G2 -> G1 multi-pass capture. */
+    mp_g2_opts g2o;
+    mp_g2_opts_defaults(&g2o);
+    nvmtl_g2_runtime_capture *g2 = mp_make_g2_pass(&g2o);
+    nvmtl_g1_runtime_capture *g1 = mp_make_g1_pass(MP_G1_RT_VA, MP_G1_RT_VA_A,
+                                                   MP_G2_RT0_VA, MP_G2_RT0_VA_A, 0ull, 1);
+    nvmtl_mp_cb_capture *cb = nvmtl_mp_cb_capture_create();
+    CHECK(cb && g2 && g1, "bridge test captures allocated");
+    CHECK(nvmtl_mp_cb_capture_add_g2_pass(cb, g2, 1) == 0 &&
+          nvmtl_mp_cb_capture_add_g1_pass(cb, g1, 1) == 0, "bridge test passes added");
+
+    mp_bridge_mock bm;
+    memset(&bm, 0, sizeof bm);
+    nvmtl_mp_bridge_io bio;
+    memset(&bio, 0, sizeof bio);
+    bio.retain_resources = mp_bridge_mock_retain;
+    bio.release_resources = mp_bridge_mock_release;
+    bio.ctx = &bm;
+    bio.io = r.io;
+
+    /* 1. Opt-in OFF: fails closed with COMMIT_BRIDGE_OFF and zero GPU submissions. */
+    nvmtl_mp_stats_reset();
+    nvmtl_mp_bridge_configure(NULL, 1);
+    CHECK(nvmtl_mp_bridge_commit(cb, &bio, &r.res) == -1, "bridge default OFF fails closed");
+    nvmtl_mp_stats st;
+    nvmtl_mp_stats_get(&st);
+    CHECK(r.m.submit_calls == 0 && bm.retain_calls == 0 &&
+          st.multipass_fallbacks == 1ull &&
+          st.fallback_reason_hist[NVMTL_MP_FB_BIT_COMMIT_BRIDGE_OFF] == 1ull,
+          "bridge OFF => COMMIT_BRIDGE_OFF telemetry + 0 submissions");
+
+    /* 2. Opt-in ON: 2-pass render -> inter-pass barrier -> submit once. */
+    nvmtl_mp_stats_reset();
+    nvmtl_mp_bridge_configure("1", 1);
+    const int rc = nvmtl_mp_bridge_commit(cb, &bio, &r.res);
+    if (rc != 0) fprintf(stderr, "bridge commit failed: %s\n", nvmtl_mp_last_error());
+    CHECK(rc == 0 && r.m.submit_calls == 1 && bm.retain_calls == 1 && bm.release_calls == 0,
+          "bridge ON submits 2-pass unified IB and retains resources");
+    CHECK(r.res.pass_count == 2u && r.res.g2_pass_count == 1u && r.res.g1_pass_count == 1u &&
+          r.res.transitions_emitted == 1u && r.res.fallback_mask == NVMTL_MP_FB_NONE,
+          "bridge result: 2 passes, 1 inter-pass barrier, zero fallback");
+    CHECK(r.m.last_ib && r.m.last_ib_dwords > 100u &&
+          r.m.last_tail0 == NVMTL_PM4_VERIFIED_CLEAR_NOP &&
+          r.m.last_tail1 == NVMTL_PM4_VERIFIED_CLEAR_NOP, "bridge emits unified IB with tail NOPs");
+    mp_ib_trace t;
+    memset(&t, 0, sizeof t);
+    CHECK(mp_walk_packets(r.m.last_ib, (size_t)r.m.last_ib_dwords - 2u, mp_trace_cb, &t) == 0 &&
+          t.draw_index2_count == 1u && t.draw_auto_count == 1u &&
+          t.pws_acquire_full_inv_count >= 1u && t.db_depth_control_zero_count >= 1u,
+          "bridge IB contains both draws + inter-pass CB/DB flush + cold reset");
+    nvmtl_mp_stats_get(&st);
+    CHECK(st.multipass_submits == 1ull && st.multipass_fallbacks == 0ull &&
+          st.fallback_reason_hist[NVMTL_MP_FB_BIT_COMMIT_BRIDGE_OFF] == 0ull,
+          "bridge success telemetry");
+    mp_bridge_mock_release(&bm, 1); /* simulate fence retirement */
+    nvmtl_mp_cb_capture_destroy(cb);
+
+    /* 3. Invalid pass fail-closed: a G2 capture with unaligned DB VA poisons the whole chain. */
+    mp_rig r2;
+    mp_rig_init(&r2);
+    mp_configure_g1_g2();
+    mp_g2_opts bad_o;
+    mp_g2_opts_defaults(&bad_o);
+    bad_o.use_depth = 2; /* unaligned D32F VA */
+    nvmtl_g2_runtime_capture *bad_g2 = mp_make_g2_pass(&bad_o);
+    nvmtl_g1_runtime_capture *ok_g1 = mp_make_g1_pass(MP_G1_RT_VA, MP_G1_RT_VA_A, 0ull, 0ull, 0ull, 0);
+    nvmtl_mp_cb_capture *bad_cb = nvmtl_mp_cb_capture_create();
+    CHECK(bad_cb && bad_g2 && ok_g1, "invalid-pass bridge captures allocated");
+    CHECK(nvmtl_mp_cb_capture_add_g2_pass(bad_cb, bad_g2, 1) == 0 &&
+          nvmtl_mp_cb_capture_add_g1_pass(bad_cb, ok_g1, 1) == 0, "invalid-pass passes added");
+    mp_bridge_mock bm2;
+    memset(&bm2, 0, sizeof bm2);
+    nvmtl_mp_bridge_io bio2;
+    memset(&bio2, 0, sizeof bio2);
+    bio2.retain_resources = mp_bridge_mock_retain;
+    bio2.release_resources = mp_bridge_mock_release;
+    bio2.ctx = &bm2;
+    bio2.io = r2.io;
+    nvmtl_mp_stats_reset();
+    nvmtl_mp_bridge_configure("1", 1);
+    const int rc_bad = nvmtl_mp_bridge_commit(bad_cb, &bio2, &r2.res);
+    CHECK(rc_bad == -1 && r2.m.submit_calls == 0 && bm2.retain_calls == 1 && bm2.release_calls == 1,
+          "invalid pass fails closed and releases retained resources");
+    nvmtl_mp_stats_get(&st);
+    CHECK(st.multipass_fallbacks == 1ull &&
+          st.fallback_reason_hist[NVMTL_MP_FB_BIT_PASS_INELIGIBLE] == 1ull,
+          "invalid pass => PASS_INELIGIBLE telemetry");
+    nvmtl_mp_cb_capture_destroy(bad_cb);
+    mp_rig_destroy(&r2);
+
+    /* 4. Retain failure fails closed at the bridge (IO_OR_SUBMIT). */
+    mp_rig r3;
+    mp_rig_init(&r3);
+    mp_configure_g1_g2();
+    nvmtl_g2_runtime_capture *g2b = mp_make_g2_pass(&g2o);
+    nvmtl_g1_runtime_capture *g1b = mp_make_g1_pass(MP_G1_RT_VA, MP_G1_RT_VA_A, 0ull, 0ull, 0ull, 0);
+    nvmtl_mp_cb_capture *cb3 = nvmtl_mp_cb_capture_create();
+    CHECK(cb3 && g2b && g1b, "retain-fail captures allocated");
+    CHECK(nvmtl_mp_cb_capture_add_g2_pass(cb3, g2b, 1) == 0 &&
+          nvmtl_mp_cb_capture_add_g1_pass(cb3, g1b, 1) == 0, "retain-fail passes added");
+    mp_bridge_mock bm3;
+    memset(&bm3, 0, sizeof bm3);
+    bm3.fail_retain = 1;
+    nvmtl_mp_bridge_io bio3;
+    memset(&bio3, 0, sizeof bio3);
+    bio3.retain_resources = mp_bridge_mock_retain;
+    bio3.release_resources = mp_bridge_mock_release;
+    bio3.ctx = &bm3;
+    bio3.io = r3.io;
+    nvmtl_mp_stats_reset();
+    const int rc_ret = nvmtl_mp_bridge_commit(cb3, &bio3, &r3.res);
+    CHECK(rc_ret == -1 && r3.m.submit_calls == 0 && bm3.retain_calls == 1,
+          "retain failure fails closed with zero submissions");
+    nvmtl_mp_stats_get(&st);
+    CHECK(st.fallback_reason_hist[NVMTL_MP_FB_BIT_IO_OR_SUBMIT] == 1ull,
+          "retain failure => IO_OR_SUBMIT telemetry");
+    nvmtl_mp_cb_capture_destroy(cb3);
+    mp_rig_destroy(&r3);
+
+    /* 5. VMID-B IOSurface lease retention across bridge + release on fence retirement (zero BO leaks). */
+    mp_fake_iosurf_ctx fio;
+    memset(&fio, 0, sizeof fio);
+    nvmtl_iosurface_vmidb_ops iops;
+    memset(&iops, 0, sizeof iops);
+    iops.bo_import_iosurface = mp_fake_import;
+    iops.bo_free = mp_fake_free;
+    iops.ctx = &fio;
+    nvmtl_iosurface_vmidb_cache *cache = nvmtl_iosurface_vmidb_cache_create(&iops, 8u);
+    CHECK(cache != NULL, "fake selector-23 cache created");
+    mp_rig r4;
+    mp_rig_init(&r4);
+    mp_configure_g1_g2();
+    nvmtl_g1_runtime_capture *iso_g1 = mp_make_iosurf_g1_pass(cache);
+    nvmtl_g2_runtime_capture *iso_g2 = mp_make_g2_pass(&g2o);
+    nvmtl_mp_cb_capture *cb4 = nvmtl_mp_cb_capture_create();
+    CHECK(cb4 && iso_g1 && iso_g2, "iosurface lease captures allocated");
+    CHECK(nvmtl_mp_cb_capture_add_g1_pass(cb4, iso_g1, 1) == 0 &&
+          nvmtl_mp_cb_capture_add_g2_pass(cb4, iso_g2, 1) == 0, "iosurface lease passes added");
+    CHECK(fio.imports == 1 && nvmtl_mp_cb_capture_iosurface_lease_count(cb4) == 1u,
+          "G1 IOSurface capture pins 1 VMID-B lease visible to multi-pass coordinator");
+    nvmtl_iosurface_vmidb_cache *lc = NULL;
+    nvmtl_iosurface_vmidb_lease ll;
+    memset(&ll, 0, sizeof ll);
+    CHECK(nvmtl_mp_cb_capture_iosurface_lease_at(cb4, 0u, &lc, &ll) == 0 &&
+          lc == cache && ll.entry_id != 0ull && ll.gpu_va != 0ull,
+          "lease_at returns live selector-23 lease");
+    mp_bridge_mock bm4;
+    memset(&bm4, 0, sizeof bm4);
+    nvmtl_mp_bridge_io bio4;
+    memset(&bio4, 0, sizeof bio4);
+    bio4.retain_resources = mp_bridge_mock_retain;
+    bio4.release_resources = mp_bridge_mock_release;
+    bio4.ctx = &bm4;
+    bio4.io = r4.io;
+    nvmtl_mp_stats_reset();
+    const int rc_iso = nvmtl_mp_bridge_commit(cb4, &bio4, &r4.res);
+    if (rc_iso != 0) fprintf(stderr, "iso bridge failed: %s\n", nvmtl_mp_last_error());
+    CHECK(rc_iso == 0 && r4.m.submit_calls == 1 && bm4.cache == cache &&
+          bm4.retained_entry == (uint32_t)ll.entry_id,
+          "bridge retains VMID-B IOSurface lease across async submit");
+    /* Capture destroy drops its pin; bridge's retained lease keeps the BO pinned until fence retirement. */
+    nvmtl_mp_cb_capture_destroy(cb4);
+    CHECK(fio.frees == 0, "lease still pinned by in-flight bridge retention");
+    mp_bridge_mock_release(&bm4, 1);
+    nvmtl_iosurface_vmidb_stats ist;
+    nvmtl_iosurface_vmidb_stats_get(cache, &ist);
+    CHECK(ist.pinned_entries == 0u && fio.frees == 0,
+          "fence retirement releases final VMID-B lease pin (BO retired on cache destroy)");
+    nvmtl_iosurface_vmidb_cache_destroy(cache);
+    CHECK(fio.frees == 1 && fio.imports == 1, "cache destroy frees imported VMID-B BO (zero BO leaks)");
+    mp_rig_destroy(&r4);
+    mp_rig_destroy(&r);
+}
+
 int main(void)
 {
     test_gate_default_off();
@@ -1688,6 +1988,7 @@ int main(void)
     test_mixed_supported_unsupported_fallback();
     test_shadow_diff_multipass_report();
     test_multipass_telemetry();
+    test_p10_3b_multipass_bridge();
 
     printf("test_native_render_multipass: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

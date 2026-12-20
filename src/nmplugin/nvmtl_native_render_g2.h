@@ -387,6 +387,9 @@ typedef enum {
     NVMTL_G2_REJECT_IBO_DESC             = (1u << 15), /* invalid index type, null/misaligned IBO VA, 0 index count */
     NVMTL_G2_REJECT_BLEND_OR_RASTER      = (1u << 16), /* invalid blend/cull/winding/primitive topology */
     NVMTL_G2_REJECT_FENCE_VA             = (1u << 17), /* invalid/misaligned optional 64-bit fence VA */
+    NVMTL_G2_REJECT_TEXTURE_DESC         = (1u << 18), /* invalid fragment texture/sampler binding or Set-0 table */
+    NVMTL_G2_REJECT_RESOLVE              = (1u << 19), /* invalid MSAA resolve target/format/dims/VA */
+    NVMTL_G2_REJECT_CLEAR                = (1u << 20), /* invalid clear action/clear value/unsupported clear target */
 } nvmtl_g2_reject_bit_t;
 
 typedef enum {
@@ -478,6 +481,14 @@ typedef struct {
     nvmtl_g2_color_format_t format;
     nvmtl_g2_blend_mode_t   blend;
     uint8_t                 write_mask;       /* 4-bit RGBA channel mask (0x1..0xF; 0 defaults to 0xF) */
+    uint32_t                sample_count;     /* 1 or 4 (0 = inherit pass->sample_count) */
+    /* Optional 4x -> 1x resolve target (RT0 only; populated when has_resolve != 0). */
+    int                     has_resolve;
+    uint64_t                resolve_gpu_va;   /* 256B-aligned 1x linear resolve target VA */
+    uint32_t                resolve_width;
+    uint32_t                resolve_height;
+    uint32_t                resolve_pitch_bytes;
+    nvmtl_g2_color_format_t resolve_format;
 } nvmtl_g2_color_target_t;
 
 typedef struct {
@@ -492,6 +503,9 @@ typedef struct {
     uint8_t                 clear_stencil;    /* Programmed into DB_STENCIL_CLEAR */
     int                     z_read_only;      /* DB_DEPTH_VIEW.Z_READ_ONLY */
     int                     stencil_read_only;/* DB_DEPTH_VIEW.STENCIL_READ_ONLY */
+    uint32_t                sample_count;     /* 1 or 4 (0 = inherit pass->sample_count) */
+    int                     depth_clear_enable;   /* DB_RENDER_CONTROL.DEPTH_CLEAR_ENABLE (MTLLoadActionClear) */
+    int                     stencil_clear_enable; /* DB_RENDER_CONTROL.STENCIL_CLEAR_ENABLE (MTLLoadActionClear) */
 } nvmtl_g2_depth_target_t;
 
 typedef struct {
@@ -630,6 +644,13 @@ typedef struct {
     uint64_t                        fence_va;           /* 8B aligned GPU VA (0 = PWS-only EOP) */
     uint64_t                        fence_seq;
 
+    /* Wave 7C / P10-3b: optional fragment texture/sampler Set-0 descriptor table.
+     * When n_frag_textures == 1 the PS USER_DATA_PS[2:3] carries `set0_table_va` (64B-aligned
+     * high-window VMID-B Set-0 slot holding T# at +0 and S# at +32). */
+    uint32_t                        n_frag_textures;    /* 0 or 1 */
+    uint32_t                        n_frag_samplers;    /* 0 or 1 */
+    uint64_t                        set0_table_va;      /* 64B-aligned VMID-B Set-0 T#/S# table VA */
+
     /* Draw list */
     uint32_t                        draw_count;         /* 1..NVMTL_G2_MAX_DRAWS */
     const nvmtl_g2_draw_t          *draws;
@@ -642,6 +663,9 @@ typedef struct {
     int      needs_depth;     /* 1 if depth_target.format != NONE */
     int      needs_stencil;   /* 1 if depth_target is D24S8 or D32F_S8 */
     int      needs_scratch;   /* 1 if scratch_bytes_per_wave > 0 or any shader has SCRATCH_EN */
+    int      needs_msaa;      /* 1 if sample_count == 4 */
+    int      needs_resolve;   /* 1 if RT0 has a 4x -> 1x resolve target */
+    uint32_t sample_count;    /* 1 or 4 */
     uint32_t active_mrt_mask; /* Bit i set for each active CB_COLORi */
 } nvmtl_g2_eligibility_t;
 
@@ -667,6 +691,9 @@ typedef struct {
     int         saw_vrs_override_1x1;
     int         saw_ge_vrs_rate_1x1;
     int         saw_sample_locs_reset;
+    int         saw_msaa_1x_state;
+    int         saw_msaa_4x;
+    uint32_t    sample_count;
     int         saw_attr_ring_base;
     int         saw_attr_ring_size;
     int         saw_spi_tmpring_size;

@@ -519,10 +519,10 @@ static void test_scene_builder_and_pm4_validation(void)
         nvmtl_g2_probe_bundle b0;
         CHECK(nvmtl_g2_probe_build_scene(&spec, &vas, &b0) == 1, "Scene 1 builds for negative tests");
 
-        /* MSAA 4x rejected fail-closed. */
+        /* Unsupported MSAA 2x rejected fail-closed (4x is supported since Wave 7C / P10-3b). */
         {
             nvmtl_g2_pass_desc_t p = b0.pass;
-            p.sample_count = 4u;
+            p.sample_count = 2u;
             nvmtl_g2_status_t st = NVMTL_G2_OK;
             uint32_t mask = 0u;
             size_t ndw = 1u;
@@ -530,7 +530,7 @@ static void test_scene_builder_and_pm4_validation(void)
                                                    &st, &mask, &ndw) == 1 &&
                   st == NVMTL_G2_ERR_INELIGIBLE && (mask & NVMTL_G2_REJECT_MSAA_UNSUPPORTED) != 0u &&
                   ndw == 0u,
-                  "MSAA 4x rejected fail-closed with 0 PM4 dwords");
+                  "MSAA 2x rejected fail-closed with 0 PM4 dwords");
         }
         /* SPI_PS_INPUT_ENA/ADDR invariant negatives: 0x0F00, 0x1000, 0x0880 (POS_W w/o PERSP). */
         static const uint32_t k_bad_ps_inputs[3] = { 0x00000F00u, 0x00001000u, 0x00000880u };

@@ -10,6 +10,8 @@
  */
 #include "nvmtl_native_present_iosurface.h"
 
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 /* ---- Format table aligned with nvmtl_surf_share_fourcc() + nvrm_surfshare_abi.h ------------------------------- */
@@ -681,5 +683,176 @@ nvmtl_present_status nvmtl_present_retire(nvmtl_present_tracker *tracker)
         return NVMTL_PRESENT_ERR_STATE;
     }
     tracker->state = NVMTL_PRESENT_STATE_RETIRED;
+    return NVMTL_PRESENT_OK;
+}
+
+/* ---- Wave 7C / P10-3b (Item 206): Native Present Opt-In Gate & Fence-Sync Glue ------------------------------- */
+
+int nvmtl_present_gate_state_cached = -1;
+static nvmtl_present_native_stats g_present_native_stats;
+
+int nvmtl_present_gate_parse_env(const char *enable_env)
+{
+    return (enable_env && enable_env[0] == '1' && enable_env[1] == '\0') ? 1 : 0;
+}
+
+void nvmtl_present_gate_configure(const char *enable_env, int reset_stats)
+{
+    __atomic_store_n(&nvmtl_present_gate_state_cached,
+                     nvmtl_present_gate_parse_env(enable_env) ? 1 : 0, __ATOMIC_RELEASE);
+    if (reset_stats) nvmtl_present_native_stats_reset();
+}
+
+int nvmtl_present_gate_init_from_env(void)
+{
+    const int st = nvmtl_present_gate_parse_env(getenv(NVMTL_PRESENT_ENV_RENDER_PRESENT)) ? 1 : 0;
+    __atomic_store_n(&nvmtl_present_gate_state_cached, st, __ATOMIC_RELEASE);
+    return st;
+}
+
+void nvmtl_present_gate_reset_cache(void)
+{
+    __atomic_store_n(&nvmtl_present_gate_state_cached, -1, __ATOMIC_RELEASE);
+}
+
+void nvmtl_present_native_stats_reset(void)
+{
+    memset(&g_present_native_stats, 0, sizeof g_present_native_stats);
+}
+
+void nvmtl_present_native_stats_get(nvmtl_present_native_stats *out)
+{
+    if (!out) return;
+    *out = g_present_native_stats;
+}
+
+size_t nvmtl_present_native_format_stats(const nvmtl_present_native_stats *st, char *buf, size_t buf_len)
+{
+    if (!buf || buf_len == 0u) return 0u;
+    buf[0] = '\0';
+    if (!st) return 0u;
+    const int n = snprintf(
+        buf, buf_len,
+        "present_native_attempts=%llu present_native_ok=%llu present_radv_fallbacks=%llu "
+        "present_gate_off=%llu present_invalid_desc=%llu present_non_linear=%llu "
+        "present_bad_fence=%llu present_fence_wait_failed=%llu present_state_errors=%llu",
+        (unsigned long long)st->attempts, (unsigned long long)st->native_presents,
+        (unsigned long long)st->radv_fallbacks, (unsigned long long)st->gate_off,
+        (unsigned long long)st->invalid_desc, (unsigned long long)st->non_linear,
+        (unsigned long long)st->bad_fence, (unsigned long long)st->fence_wait_failed,
+        (unsigned long long)st->state_errors);
+    if (n < 0) { buf[0] = '\0'; return 0u; }
+    if ((size_t)n >= buf_len) { buf[buf_len - 1u] = '\0'; return buf_len - 1u; }
+    return (size_t)n;
+}
+
+int nvmtl_present_native_prepare(const nvmtl_present_desc *desc, uint32_t *reject_mask_out)
+{
+    if (reject_mask_out) *reject_mask_out = NVMTL_PRESENT_REJECT_NONE;
+    if (!nvmtl_present_native_gate_enabled()) {
+        g_present_native_stats.gate_off++;
+        g_present_native_stats.radv_fallbacks++;
+        if (reject_mask_out) *reject_mask_out = NVMTL_PRESENT_REJECT_NATIVE_GATE_OFF;
+        return 0;
+    }
+    if (!desc) {
+        g_present_native_stats.invalid_desc++;
+        g_present_native_stats.radv_fallbacks++;
+        if (reject_mask_out) *reject_mask_out = NVMTL_PRESENT_REJECT_BAD_ARG;
+        return 0;
+    }
+    const uint32_t rej = nvmtl_present_validate_desc(desc, NULL);
+    if (rej != NVMTL_PRESENT_REJECT_NONE) {
+        g_present_native_stats.invalid_desc++;
+        g_present_native_stats.radv_fallbacks++;
+        if (reject_mask_out) *reject_mask_out = rej;
+        return 0;
+    }
+    if (desc->tiling != (uint32_t)NVMTL_PRESENT_TILING_LINEAR) {
+        g_present_native_stats.non_linear++;
+        g_present_native_stats.radv_fallbacks++;
+        if (reject_mask_out) *reject_mask_out = NVMTL_PRESENT_REJECT_NON_DISPLAYABLE_TILING;
+        return 0;
+    }
+    return 1;
+}
+
+nvmtl_present_status nvmtl_present_native_execute(nvmtl_present_tracker *tracker,
+                                                   const nvmtl_present_desc *desc,
+                                                   uint64_t fence_va,
+                                                   uint64_t fence_seq,
+                                                   int depth_active,
+                                                   const nvmtl_present_native_ops *ops,
+                                                   nvmtl_present_native_result *out)
+{
+    if (out) memset(out, 0, sizeof *out);
+    g_present_native_stats.attempts++;
+    uint32_t rej = NVMTL_PRESENT_REJECT_NONE;
+    if (!nvmtl_present_native_prepare(desc, &rej)) {
+        if (out) { out->native_used = 0; out->reject_mask = rej; }
+        return NVMTL_PRESENT_OK; /* clean fallback to RADV */
+    }
+    if (!nvmtl_present_validate_fence_va(fence_va)) {
+        g_present_native_stats.bad_fence++;
+        g_present_native_stats.radv_fallbacks++;
+        if (out) { out->native_used = 0; out->reject_mask = NVMTL_PRESENT_REJECT_MISSING_FENCE; }
+        return NVMTL_PRESENT_ERR_DESC;
+    }
+    if (depth_active != 0 && depth_active != 1) {
+        g_present_native_stats.state_errors++;
+        g_present_native_stats.radv_fallbacks++;
+        if (out) { out->native_used = 0; out->reject_mask = NVMTL_PRESENT_REJECT_BAD_ARG; }
+        return NVMTL_PRESENT_ERR_ARG;
+    }
+
+    nvmtl_present_tracker local;
+    nvmtl_present_tracker *trk = tracker ? tracker : &local;
+    if (!tracker) nvmtl_present_tracker_init(trk);
+
+    nvmtl_present_status st = nvmtl_present_acquire(trk, desc);
+    if (st == NVMTL_PRESENT_OK) st = nvmtl_present_begin_render(trk);
+    uint32_t epbuf[256];
+    nvmtl_gfx11_ib ib;
+    nvmtl_gfx11_ib_init(&ib, epbuf, sizeof(epbuf) / sizeof(epbuf[0]));
+    nvmtl_present_epilogue_info einfo;
+    memset(&einfo, 0, sizeof einfo);
+    if (st == NVMTL_PRESENT_OK)
+        st = nvmtl_present_emit_epilogue(trk, &ib, fence_va, fence_seq, depth_active, &einfo);
+    if (st == NVMTL_PRESENT_OK) {
+        nvmtl_present_epilogue_info vinfo;
+        if (nvmtl_present_validate_epilogue(epbuf, ib.ndw, depth_active, &vinfo) != NVMTL_PRESENT_OK)
+            st = NVMTL_PRESENT_ERR_VALIDATE;
+    }
+    if (st != NVMTL_PRESENT_OK) {
+        g_present_native_stats.state_errors++;
+        g_present_native_stats.radv_fallbacks++;
+        if (out) { out->native_used = 0; out->reject_mask = NVMTL_PRESENT_REJECT_INVALID_EPILOGUE; }
+        return st;
+    }
+    /* Wait for the native GPU fence before any present/scanout action executes. */
+    if (ops && ops->wait_native_fence && ops->wait_native_fence(ops->ctx, fence_seq) != 0) {
+        g_present_native_stats.fence_wait_failed++;
+        g_present_native_stats.radv_fallbacks++;
+        if (out) { out->native_used = 0; out->reject_mask = NVMTL_PRESENT_REJECT_MISSING_FENCE; }
+        return NVMTL_PRESENT_ERR_STATE;
+    }
+    st = nvmtl_present_present(trk);
+    if (st == NVMTL_PRESENT_OK) st = nvmtl_present_retire(trk);
+    if (st != NVMTL_PRESENT_OK) {
+        g_present_native_stats.state_errors++;
+        g_present_native_stats.radv_fallbacks++;
+        if (out) { out->native_used = 0; out->reject_mask = NVMTL_PRESENT_REJECT_OUT_OF_ORDER; }
+        return st;
+    }
+    if (ops && ops->present_drawable) ops->present_drawable(ops->ctx);
+    g_present_native_stats.native_presents++;
+    if (out) {
+        out->native_used = 1;
+        out->reject_mask = NVMTL_PRESENT_REJECT_NONE;
+        out->fence_va = fence_va;
+        out->fence_seq = fence_seq;
+        out->epilogue_dw = ib.ndw;
+        out->epilogue = einfo;
+    }
     return NVMTL_PRESENT_OK;
 }

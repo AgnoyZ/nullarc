@@ -2,6 +2,9 @@
 # SPDX-License-Identifier: MIT
 """Offline validation for tools/metal_native_render_g2_probe.m (Item 171 G2 3D render probe).
 
+Wave 7C / P10-3b (Item 206) extends the probe with textured_quad, msaa4x_resolve and
+multipass_two_pass scenes in addition to the five G2 baseline scenes.
+
 All tests are strictly offline (zero Metal / GPU calls; `--live --i-understand-live-gpu` is
 never invoked):
   * Source contract: MIT SPDX header, synthetic MSL 3D shaders (VBO BDA + solid/MRT fragments),
@@ -86,6 +89,21 @@ class MetalNativeRenderG2ProbeTests(unittest.TestCase):
         self.assertIn('kSceneDepthD32F     = "depth_d32f_overlap"', src)
         self.assertIn('kSceneStencilMrt    = "stencil_mrt"', src)
         self.assertIn('kSceneFailClosed    = "failclosed_d16_depth"', src)
+        self.assertIn('kTexturedShader     = "g2_textured_fs"', src)
+        self.assertIn('kSceneTexturedQuad  = "textured_quad"', src)
+        self.assertIn('kSceneMsaaResolve   = "msaa4x_resolve"', src)
+        self.assertIn('kSceneMultipass     = "multipass_two_pass"', src)
+        self.assertIn("fragment float4 g2_textured_fs", src)
+        self.assertIn("texture2d<float> tex [[texture(0)]]", src)
+        self.assertIn("sampler samp [[sampler(0)]]", src)
+        self.assertIn("tex.sample(samp, in.uv)", src)
+        self.assertIn("MTLTextureType2DMultisample", src)
+        self.assertIn("MTLStoreActionMultisampleResolve", src)
+        self.assertIn("rasterSampleCount = samples", src)
+        self.assertIn("setFragmentTexture:src_tex atIndex:0", src)
+        self.assertIn("setFragmentSamplerState:sampler atIndex:0", src)
+        self.assertIn("renderCommandEncoderWithDescriptor:rpd1", src)
+        self.assertIn("renderCommandEncoderWithDescriptor:rpd2", src)
         self.assertIn("vertex G2VSOut g2_vbo_vs", src)
         self.assertIn("device const G2Vertex *verts [[buffer(0)]]", src)
         self.assertIn("[[vertex_id]]", src)
@@ -204,6 +222,12 @@ class MetalNativeRenderG2ProbeTests(unittest.TestCase):
                              "format=BGRA8Unorm", "depth=Depth32Float",
                              "depth=Depth32Float_Stencil8", "load=clear_depth_stencil",
                              "depth=Depth16Unorm", "unsupported_depth_format=1", "mrt=2",
+                             "scene=textured_quad", "texture=linear",
+                             "scene=msaa4x_resolve", "sample_count=4", "msaa=4x",
+                             "resolve=RGBA8Unorm", "store=MultisampleResolve",
+                             "scene=multipass_two_pass", "passes=2", "encoders=2",
+                             "multipass=NVMTL_RENDER_MULTIPASS=1",
+                             "present=NVMTL_RENDER_PRESENT=1",
                              "target=64x64", "pixels=4096"]),
             (["--self-test"], ["MODE=self-test", "gpu_calls=0", "state=ok", "checks="]),
             (["--validate-source"], ["MODE=validate-source", "gpu_calls=0", "state=ok"]),

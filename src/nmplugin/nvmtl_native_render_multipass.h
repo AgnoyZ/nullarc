@@ -39,6 +39,12 @@ extern "C" {
 
 /* ---- Limits & Constants ----------------------------------------------------------------------------------------- */
 
+/* Wave 7C / P10-3b (Item 206): opt-in live multi-pass commit bridge gate (default OFF).
+ * The bridge is active ONLY when NVMTL_RENDER_MULTIPASS is exact "1" AND the G1/G2 native
+ * render opt-in contract already holds. Any other value leaves the bridge disabled and
+ * every captured multi-pass command buffer fails closed to RADV with COMMIT_BRIDGE_OFF. */
+#define NVMTL_MP_ENV_RENDER_MULTIPASS        "NVMTL_RENDER_MULTIPASS"
+
 #define NVMTL_MP_MAX_PASSES                 16u
 #define NVMTL_MP_MAX_IB_DWORDS              131072u
 #define NVMTL_MP_MAX_POISON                 256u
@@ -300,6 +306,66 @@ int nvmtl_mp_encode_and_submit(const nvmtl_mp_cb_capture *cb,
 
 /* Thread-local diagnostic for the most recent multipass refusal (never NULL, "" if none). */
 const char *nvmtl_mp_last_error(void);
+
+/* ---- Wave 7C / P10-3b (Item 206): Live Multi-Pass Commit Bridge Gate ------------------------------------------- */
+
+/* -1 uninitialized, 0 disabled (default), 1 opt-in multi-pass bridge enabled. */
+extern int nvmtl_mp_bridge_state_cached;
+
+int nvmtl_mp_bridge_init_from_env(void);
+void nvmtl_mp_bridge_reset_cache(void);
+/* Explicit configuration helper for offline tests / deterministic tooling (no getenv). */
+void nvmtl_mp_bridge_configure(const char *enable_env, int reset_stats);
+/* Pure parser: returns 1 iff enable_env is exact "1". */
+int nvmtl_mp_bridge_parse_env(const char *enable_env);
+
+static inline int nvmtl_mp_bridge_enabled(void)
+{
+    const int st = __atomic_load_n(&nvmtl_mp_bridge_state_cached, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(st >= 0, 1)) return st;
+    return nvmtl_mp_bridge_init_from_env();
+}
+
+/* Collect the deduplicated refcounted IOSurface VMID-B leases pinned across every captured
+ * pass so the async submit can retain them across GPU flight and release them on fence
+ * retirement. Returns count written or -1 on invalid args/overflow. */
+uint32_t nvmtl_mp_cb_capture_iosurface_lease_count(const nvmtl_mp_cb_capture *cb);
+int nvmtl_mp_cb_capture_iosurface_lease_at(const nvmtl_mp_cb_capture *cb, uint32_t idx,
+                                           nvmtl_iosurface_vmidb_cache **cache_out,
+                                           nvmtl_iosurface_vmidb_lease *lease_out);
+
+/* Inspect the final captured pass color0 geometry/format/load-action and redirect its
+ * VMID-B VA onto an isolated shadow-diff BO (only succeeds when color0 already has a valid
+ * nonzero VMID-B VA). `is_g2_out` selects G1 vs G2 format interpretation for `fmt_raw_out`. */
+int nvmtl_mp_cb_capture_last_color0_info(const nvmtl_mp_cb_capture *cb,
+                                         int *is_g2_out,
+                                         uint32_t *width_out,
+                                         uint32_t *height_out,
+                                         uint32_t *pitch_bytes_out,
+                                         uint32_t *fmt_raw_out,
+                                         uint32_t *load_action_out,
+                                         uint64_t *gpu_va_out);
+int nvmtl_mp_cb_capture_override_last_color0_va(nvmtl_mp_cb_capture *cb,
+                                                uint64_t shadow_gpu_va,
+                                                uint64_t shadow_bytes);
+
+/* Live commit bridge (nvmtl_vk_native_render_multipass_commit in nvmtl_vk.c provides the real
+ * transport callbacks; offline tests drive it with mock callbacks). The bridge:
+ *   1. refuses fail-closed with COMMIT_BRIDGE_OFF when NVMTL_RENDER_MULTIPASS != "1",
+ *   2. retains every pass's native VMID-B buffers + IOSurface leases via `retain_resources`,
+ *   3. encodes/validates/submits the unified multi-pass IB through `io`,
+ *   4. releases retained resources via `release_resources` on any refusal (zero BO leaks).
+ * On success the caller's completion path owns the retained resources until fence retirement. */
+typedef struct {
+    int (*retain_resources)(void *ctx, const nvmtl_mp_cb_capture *cb);
+    void (*release_resources)(void *ctx, int gpu_ok);
+    void *ctx;
+    nvmtl_mp_submit_io io;
+} nvmtl_mp_bridge_io;
+
+int nvmtl_mp_bridge_commit(const nvmtl_mp_cb_capture *cb,
+                           const nvmtl_mp_bridge_io *bio,
+                           nvmtl_mp_submit_result *res_out);
 
 /* ---- Structured Multi-Pass Telemetry ---------------------------------------------------------------------------- */
 

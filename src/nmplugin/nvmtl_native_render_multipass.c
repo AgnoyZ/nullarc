@@ -116,6 +116,34 @@ size_t nvmtl_mp_format_stats(const nvmtl_mp_stats *st, char *buf, size_t buf_len
     return (size_t)n;
 }
 
+/* ---- Wave 7C / P10-3b (Item 206): Live Multi-Pass Commit Bridge Gate ------------------------------------------- */
+
+int nvmtl_mp_bridge_state_cached = -1;
+
+int nvmtl_mp_bridge_parse_env(const char *enable_env)
+{
+    return (enable_env && enable_env[0] == '1' && enable_env[1] == '\0') ? 1 : 0;
+}
+
+void nvmtl_mp_bridge_configure(const char *enable_env, int reset_stats)
+{
+    __atomic_store_n(&nvmtl_mp_bridge_state_cached,
+                     nvmtl_mp_bridge_parse_env(enable_env) ? 1 : 0, __ATOMIC_RELEASE);
+    if (reset_stats) nvmtl_mp_stats_reset();
+}
+
+int nvmtl_mp_bridge_init_from_env(void)
+{
+    const int st = nvmtl_mp_bridge_parse_env(getenv(NVMTL_MP_ENV_RENDER_MULTIPASS)) ? 1 : 0;
+    __atomic_store_n(&nvmtl_mp_bridge_state_cached, st, __ATOMIC_RELEASE);
+    return st;
+}
+
+void nvmtl_mp_bridge_reset_cache(void)
+{
+    __atomic_store_n(&nvmtl_mp_bridge_state_cached, -1, __ATOMIC_RELEASE);
+}
+
 /* ---- Shadow Pixel Diff Multi-Pass Report ------------------------------------------------------------------------ */
 
 static const char *mp_pass_kind_name(nvmtl_mp_pass_kind k)
@@ -512,6 +540,172 @@ int nvmtl_mp_cb_capture_poison(const nvmtl_mp_cb_capture *cb,
         }
     }
     return (int)total;
+}
+
+/* ---- Wave 7C / P10-3b: Multi-Pass VMID-B Lease Collection & Final-Pass Shadow-Diff Accessors ------------------- */
+
+uint32_t nvmtl_mp_cb_capture_iosurface_lease_count(const nvmtl_mp_cb_capture *cb)
+{
+    if (!cb) return 0u;
+    uint32_t n = 0u;
+    for (uint32_t i = 0u; i < cb->pass_count; i++) {
+        const mp_pass_slot *slot = &cb->passes[i];
+        if (slot->kind == NVMTL_MP_PASS_G1 && slot->g1) {
+            const uint32_t k = nvmtl_g1_runtime_capture_iosurface_lease_count(slot->g1);
+            for (uint32_t j = 0u; j < k; j++) {
+                nvmtl_iosurface_vmidb_cache *c = NULL;
+                nvmtl_iosurface_vmidb_lease l;
+                memset(&l, 0, sizeof l);
+                if (nvmtl_g1_runtime_capture_iosurface_lease_at(slot->g1, j, &c, &l) != 0) continue;
+                int dup = 0;
+                for (uint32_t p = 0u; p < i && !dup; p++) {
+                    const mp_pass_slot *ps = &cb->passes[p];
+                    if (ps->kind != NVMTL_MP_PASS_G1 || !ps->g1) continue;
+                    const uint32_t pk = nvmtl_g1_runtime_capture_iosurface_lease_count(ps->g1);
+                    for (uint32_t q = 0u; q < pk; q++) {
+                        nvmtl_iosurface_vmidb_cache *pc = NULL;
+                        nvmtl_iosurface_vmidb_lease pl;
+                        memset(&pl, 0, sizeof pl);
+                        if (nvmtl_g1_runtime_capture_iosurface_lease_at(ps->g1, q, &pc, &pl) == 0 &&
+                            pc == c && pl.entry_id == l.entry_id) { dup = 1; break; }
+                    }
+                }
+                if (!dup) n++;
+            }
+        } else if (slot->kind == NVMTL_MP_PASS_G2 && slot->g2) {
+            const uint32_t k = nvmtl_g2_runtime_capture_iosurface_lease_count(slot->g2);
+            for (uint32_t j = 0u; j < k; j++) {
+                nvmtl_iosurface_vmidb_cache *c = NULL;
+                nvmtl_iosurface_vmidb_lease l;
+                memset(&l, 0, sizeof l);
+                if (nvmtl_g2_runtime_capture_iosurface_lease_at(slot->g2, j, &c, &l) != 0) continue;
+                int dup = 0;
+                for (uint32_t p = 0u; p < i && !dup; p++) {
+                    const mp_pass_slot *ps = &cb->passes[p];
+                    if (ps->kind != NVMTL_MP_PASS_G2 || !ps->g2) continue;
+                    const uint32_t pk = nvmtl_g2_runtime_capture_iosurface_lease_count(ps->g2);
+                    for (uint32_t q = 0u; q < pk; q++) {
+                        nvmtl_iosurface_vmidb_cache *pc = NULL;
+                        nvmtl_iosurface_vmidb_lease pl;
+                        memset(&pl, 0, sizeof pl);
+                        if (nvmtl_g2_runtime_capture_iosurface_lease_at(ps->g2, q, &pc, &pl) == 0 &&
+                            pc == c && pl.entry_id == l.entry_id) { dup = 1; break; }
+                    }
+                }
+                if (!dup) n++;
+            }
+        }
+    }
+    return n;
+}
+
+int nvmtl_mp_cb_capture_iosurface_lease_at(const nvmtl_mp_cb_capture *cb, uint32_t idx,
+                                           nvmtl_iosurface_vmidb_cache **cache_out,
+                                           nvmtl_iosurface_vmidb_lease *lease_out)
+{
+    if (!cb) return -1;
+    uint32_t n = 0u;
+    for (uint32_t i = 0u; i < cb->pass_count; i++) {
+        const mp_pass_slot *slot = &cb->passes[i];
+        uint32_t k = 0u;
+        if (slot->kind == NVMTL_MP_PASS_G1 && slot->g1)
+            k = nvmtl_g1_runtime_capture_iosurface_lease_count(slot->g1);
+        else if (slot->kind == NVMTL_MP_PASS_G2 && slot->g2)
+            k = nvmtl_g2_runtime_capture_iosurface_lease_count(slot->g2);
+        for (uint32_t j = 0u; j < k; j++) {
+            nvmtl_iosurface_vmidb_cache *c = NULL;
+            nvmtl_iosurface_vmidb_lease l;
+            memset(&l, 0, sizeof l);
+            if (slot->kind == NVMTL_MP_PASS_G1)
+                (void)nvmtl_g1_runtime_capture_iosurface_lease_at(slot->g1, j, &c, &l);
+            else
+                (void)nvmtl_g2_runtime_capture_iosurface_lease_at(slot->g2, j, &c, &l);
+            int dup = 0;
+            for (uint32_t p = 0u; p < i && !dup; p++) {
+                const mp_pass_slot *ps = &cb->passes[p];
+                uint32_t pk = 0u;
+                if (ps->kind == NVMTL_MP_PASS_G1 && ps->g1)
+                    pk = nvmtl_g1_runtime_capture_iosurface_lease_count(ps->g1);
+                else if (ps->kind == NVMTL_MP_PASS_G2 && ps->g2)
+                    pk = nvmtl_g2_runtime_capture_iosurface_lease_count(ps->g2);
+                for (uint32_t q = 0u; q < pk; q++) {
+                    nvmtl_iosurface_vmidb_cache *pc = NULL;
+                    nvmtl_iosurface_vmidb_lease pl;
+                    memset(&pl, 0, sizeof pl);
+                    if (ps->kind == NVMTL_MP_PASS_G1)
+                        (void)nvmtl_g1_runtime_capture_iosurface_lease_at(ps->g1, q, &pc, &pl);
+                    else
+                        (void)nvmtl_g2_runtime_capture_iosurface_lease_at(ps->g2, q, &pc, &pl);
+                    if (pc == c && pl.entry_id == l.entry_id) { dup = 1; break; }
+                }
+            }
+            if (dup) continue;
+            if (n == idx) {
+                if (cache_out) *cache_out = c;
+                if (lease_out) *lease_out = l;
+                return 0;
+            }
+            n++;
+        }
+    }
+    return -1;
+}
+
+int nvmtl_mp_cb_capture_last_color0_info(const nvmtl_mp_cb_capture *cb,
+                                         int *is_g2_out,
+                                         uint32_t *width_out,
+                                         uint32_t *height_out,
+                                         uint32_t *pitch_bytes_out,
+                                         uint32_t *fmt_raw_out,
+                                         uint32_t *load_action_out,
+                                         uint64_t *gpu_va_out)
+{
+    if (!cb || cb->pass_count == 0u) return -1;
+    const mp_pass_slot *slot = &cb->passes[cb->pass_count - 1u];
+    if (slot->kind == NVMTL_MP_PASS_G1 && slot->g1) {
+        uint32_t w = 0u, h = 0u, pitch = 0u;
+        uint64_t alloc = 0ull, va = 0ull;
+        nvmtl_g1_pixel_format gf = NVMTL_G1_FMT_INVALID;
+        nvmtl_g1_load_action la = NVMTL_G1_LOAD_DONT_CARE;
+        if (nvmtl_g1_runtime_capture_color0_info(slot->g1, &w, &h, &pitch, &alloc, &gf, &la, &va) != 0)
+            return -1;
+        if (is_g2_out) *is_g2_out = 0;
+        if (width_out) *width_out = w;
+        if (height_out) *height_out = h;
+        if (pitch_bytes_out) *pitch_bytes_out = pitch;
+        if (fmt_raw_out) *fmt_raw_out = (uint32_t)gf;
+        if (load_action_out) *load_action_out = (uint32_t)la;
+        if (gpu_va_out) *gpu_va_out = va;
+        return 0;
+    }
+    if (slot->kind == NVMTL_MP_PASS_G2 && slot->g2) {
+        uint32_t w = 0u, h = 0u, pitch = 0u, mtl_fmt = 0u, la = 0u;
+        uint64_t va = 0ull;
+        if (nvmtl_g2_runtime_capture_color0_info(slot->g2, &w, &h, &pitch, &mtl_fmt, &la, &va, NULL) != 0)
+            return -1;
+        if (is_g2_out) *is_g2_out = 1;
+        if (width_out) *width_out = w;
+        if (height_out) *height_out = h;
+        if (pitch_bytes_out) *pitch_bytes_out = pitch;
+        if (fmt_raw_out) *fmt_raw_out = mtl_fmt;
+        if (load_action_out) *load_action_out = la;
+        if (gpu_va_out) *gpu_va_out = va;
+        return 0;
+    }
+    return -1;
+}
+
+int nvmtl_mp_cb_capture_override_last_color0_va(nvmtl_mp_cb_capture *cb,
+                                                uint64_t shadow_gpu_va,
+                                                uint64_t shadow_bytes)
+{
+    if (!cb || cb->pass_count == 0u) return -1;
+    mp_pass_slot *slot = &cb->passes[cb->pass_count - 1u];
+    if (slot->kind == NVMTL_MP_PASS_G1 && slot->g1)
+        return nvmtl_g1_runtime_capture_override_color0_va(slot->g1, shadow_gpu_va, shadow_bytes);
+    if (slot->kind == NVMTL_MP_PASS_G2 && slot->g2)
+        return nvmtl_g2_runtime_capture_override_color0_va(slot->g2, shadow_gpu_va);
+    return -1;
 }
 
 /* ---- Low-Level PM4 Emit Helpers --------------------------------------------------------------------------------- */
@@ -1280,6 +1474,11 @@ int nvmtl_mp_encode_and_submit(const nvmtl_mp_cb_capture *cb,
             g2_io.ctx = io->ctx;
             g2_io.attr_ring_va = io->attr_ring_va;
             g2_io.attr_ring_bytes = io->attr_ring_bytes;
+            if (io->set0_cpu_buf && io->set0_va != 0ull && set0_off < io->set0_cap) {
+                g2_io.set0_va = io->set0_va + (uint64_t)set0_off;
+                g2_io.set0_cpu_buf = (uint8_t *)io->set0_cpu_buf + set0_off;
+                g2_io.set0_cap = io->set0_cap - set0_off;
+            }
             /* Suppress per-pass 64-bit fence; coordinator emits single final EOP fence at end. */
             g2_io.fence_va = 0ull;
             g2_io.fence_seq = 0ull;
@@ -1296,6 +1495,14 @@ int nvmtl_mp_encode_and_submit(const nvmtl_mp_cb_capture *cb,
                 const char *g2_err = nvmtl_g2_runtime_last_error();
                 return mp_fail(res_out, mp_reason,
                                (g2_err && g2_err[0] != '\0') ? g2_err : "G2 pass encode/validation failed");
+            }
+            if (g2_res.set0_bytes_written > 0u) {
+                set0_off += mp_align_up((size_t)g2_res.set0_bytes_written, 64u);
+                if (set0_off > io->set0_cap) {
+                    free(unified_buf);
+                    free(pass_buf);
+                    return mp_fail(res_out, NVMTL_MP_FB_IO_OR_SUBMIT, "Set-0 staging buffer overflow across G2 passes");
+                }
             }
             g2_count++;
             total_draws += g2_res.draws_emitted;
@@ -1397,5 +1604,38 @@ int nvmtl_mp_encode_and_submit(const nvmtl_mp_cb_capture *cb,
     res_out->set0_bytes_written = (uint32_t)set0_off;
     res_out->fallback_mask = NVMTL_MP_FB_NONE;
     res_out->validate_info = vinfo;
+    return 0;
+}
+
+/* ---- Wave 7C / P10-3b (Item 206): Live Multi-Pass Commit Bridge ------------------------------------------------ */
+
+int nvmtl_mp_bridge_commit(const nvmtl_mp_cb_capture *cb,
+                           const nvmtl_mp_bridge_io *bio,
+                           nvmtl_mp_submit_result *res_out)
+{
+    if (res_out) memset(res_out, 0, sizeof *res_out);
+    if (!cb || !bio || !bio->io.submit_ib) {
+        nvmtl_mp_note_refusal(NVMTL_MP_FB_NULL_OR_MALFORMED);
+        mp_tls_err = "null capture, bridge io, or submit callback";
+        return -1;
+    }
+    if (!nvmtl_mp_bridge_enabled()) {
+        /* Opt-in gate default OFF: fail closed to RADV with explicit telemetry. */
+        nvmtl_mp_note_refusal(NVMTL_MP_FB_COMMIT_BRIDGE_OFF);
+        mp_tls_err = "NVMTL_RENDER_MULTIPASS != 1 (multi-pass commit bridge disabled)";
+        return -1;
+    }
+    if (bio->retain_resources) {
+        if (bio->retain_resources(bio->ctx, cb) != 0) {
+            nvmtl_mp_note_refusal(NVMTL_MP_FB_IO_OR_SUBMIT);
+            mp_tls_err = "failed to retain multi-pass native VMID-B buffers or IOSurface leases";
+            return -1;
+        }
+    }
+    const int rc = nvmtl_mp_encode_and_submit(cb, &bio->io, res_out);
+    if (rc != 0) {
+        if (bio->release_resources) bio->release_resources(bio->ctx, 0);
+        return -1;
+    }
     return 0;
 }
