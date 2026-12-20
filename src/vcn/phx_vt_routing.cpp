@@ -258,7 +258,13 @@ bool parseAv1cConfig(const uint8_t *data, size_t size, uint32_t width, uint32_t 
     //   [1] seq_profile(3) | seq_level_idx_0(5)
     //   [2] seq_tier_0(1) | high_bitdepth(1) | twelve_bit(1) | monochrome(1)
     //       | chroma_subsampling_x(1) | chroma_subsampling_y(1) | chroma_sample_position(2)
+    //   [3] reserved(3)=0 | initial_presentation_delay_present(1) |
+    //       initial_presentation_delay_minus_one(4) if present, else reserved(4)=0
     if (data[0] != 0x81u)
+        return false;
+    if ((data[3] & 0xe0u) != 0u)
+        return false;
+    if ((data[3] & 0x10u) == 0u && (data[3] & 0x0fu) != 0u)
         return false;
     const uint8_t seqProfile = static_cast<uint8_t>((data[1] >> 5) & 0x07u);
     const bool highBitdepth = (data[2] & 0x40u) != 0u;

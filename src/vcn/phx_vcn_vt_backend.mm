@@ -265,6 +265,9 @@ int CvPixelBufferBackend::configureReal(const FormatDescription &format,
     decoderConfig.maxReorderFrames = 0;  // low latency: one picture in, one picture out
     decoderConfig.lowLatency = true;
     decoderConfig.preferP010For10Bit = true;
+    decoderConfig.expectedWidth = format.codedWidth;
+    decoderConfig.expectedHeight = format.codedHeight;
+    decoderConfig.expectedBitDepth = format.bitDepth;
     videoDecoder_ = std::make_unique<VideoDecoder>(*realTransport_, decoderConfig);
 
     CVPixelBufferRef pb = nullptr;

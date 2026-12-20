@@ -110,7 +110,8 @@ bool parseVpccConfig(const uint8_t *data, size_t size, uint32_t width, uint32_t 
 
 // Parses an AV1 'av1C' configuration record into a FormatDescription.
 // Accepts Main Profile (0), 8-bit or 10-bit 4:2:0; fails closed on Profile 1/2, monochrome,
-// 12-bit, non-4:2:0 chroma subsampling, bad marker/version, or reserved chroma_sample_position.
+// 12-bit, non-4:2:0 chroma subsampling, bad marker/version, reserved chroma_sample_position,
+// or nonzero reserved bits in byte 3.
 bool parseAv1cConfig(const uint8_t *data, size_t size, uint32_t width, uint32_t height,
                      bool fullRange, FormatDescription &out);
 

@@ -124,6 +124,7 @@ std::vector<uint8_t> makeSeqPayload(const SeqSpec &s) {
     w.u(0, 2); // chroma_sample_position
     w.bit(0);  // separate_uv_delta_q
     w.bit(s.filmGrain ? 1u : 0u);
+    w.bit(1);    // trailing_bits(): mandatory single 1 bit before byte alignment
     w.byteAlign();
     return w.bytes;
 }

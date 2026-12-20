@@ -34,6 +34,7 @@
 #include "vcn/phx_vcn_coherent_arena.h"
 #include "vcn/phx_vcn_userclient_transport.h"
 #include "vcn/phx_vcn_vt_backend.h"
+#include "fixtures/av1/av1_keyframes_1080p.inc"
 
 using namespace phx_vcn;
 using namespace phx_vcn_fake;
@@ -460,9 +461,9 @@ CMFormatDescriptionRef makeVp9Format(uint8_t profile, uint8_t bitDepth, uint32_t
 
 CMFormatDescriptionRef makeAv1Format(uint8_t bitDepth, uint32_t width, uint32_t height) {
     // av1C: marker=1/version=1, seq_profile=0/level=8, flags (high bitdepth when 10-bit),
-    // subsampling X/Y = 1, reserved 0x0f.
+    // subsampling X/Y = 1, reserved byte 3 = 0 (no initial_presentation_delay_present).
     const uint8_t flags = static_cast<uint8_t>((bitDepth == 10 ? 0x40u : 0u) | 0x0cu);
-    const uint8_t av1C[4] = {0x81, 0x08, flags, 0x0f};
+    const uint8_t av1C[4] = {0x81, 0x08, flags, 0x00};
     return makeAtomFormat(0x61763031u, width, height, CFSTR("av1C"), av1C, sizeof(av1C));
 }
 
@@ -506,97 +507,16 @@ std::vector<uint8_t> makeVp9KeySample(uint8_t profile, uint8_t bitDepth, uint32_
     return w.bytes;
 }
 
-std::vector<uint8_t> makeAv1Obu(uint8_t type, const std::vector<uint8_t> &payload) {
-    std::vector<uint8_t> out;
-    out.push_back(static_cast<uint8_t>((type << 3) | 0x02u));
-    size_t n = payload.size();
-    do {
-        uint8_t b = static_cast<uint8_t>(n & 0x7fu);
-        n >>= 7;
-        if (n)
-            b |= 0x80u;
-        out.push_back(b);
-    } while (n);
-    out.insert(out.end(), payload.begin(), payload.end());
-    return out;
-}
-
-// Minimal AV1 Main key temporal unit (sequence header + frame OBU), 320x240 8/10-bit.
+// Deterministic, spec-valid 1920x1080 AV1 Main 8/10-bit lossless key temporal units embedded
+// from tests/fixtures/av1/av1_pattern_{8,10}_1080p.ivf frame 0 (sequence_header_obu trailing_bits
+// and libaom lossless tile entropy included). Replaces the malformed hand-built sample whose
+// missing sequence trailing bit / garbage tile payload wedged VCN 4.0.2 10-bit decode.
 std::vector<uint8_t> makeAv1KeySample(bool highBitdepth, uint32_t width, uint32_t height) {
-    BitWriter seq;
-    seq.u(0, 3);    // seq_profile = 0 (Main)
-    seq.bit(0);     // still_picture
-    seq.bit(0);     // reduced_still_picture_header
-    seq.bit(0);     // timing_info_present_flag
-    seq.bit(0);     // initial_display_delay_present_flag
-    seq.u(0, 5);    // operating_points_cnt_minus_1
-    seq.u(0, 12);   // operating_point_idc[0]
-    seq.u(5, 5);    // seq_level_idx[0]
-    seq.u(15, 4);   // frame_width_bits_minus_1
-    seq.u(15, 4);   // frame_height_bits_minus_1
-    seq.u(width - 1u, 16);
-    seq.u(height - 1u, 16);
-    seq.bit(0);     // frame_id_numbers_present_flag
-    seq.bit(0);     // use_128x128_superblock
-    seq.bit(0);     // enable_filter_intra
-    seq.bit(0);     // enable_intra_edge_filter
-    seq.bit(0);     // enable_interintra_compound
-    seq.bit(0);     // enable_masked_compound
-    seq.bit(0);     // enable_warped_motion
-    seq.bit(0);     // enable_dual_filter
-    seq.bit(1);     // enable_order_hint
-    seq.bit(0);     // enable_jnt_comp
-    seq.bit(0);     // enable_ref_frame_mvs
-    seq.bit(0);     // choose_screen_content_tools
-    seq.bit(0);     // seq_force_screen_content_tools = 0
-    seq.u(2, 3);    // order_hint_bits_minus_1 = 2 -> 3 bits
-    seq.bit(0);     // enable_superres
-    seq.bit(0);     // enable_cdef
-    seq.bit(0);     // enable_restoration
-    seq.bit(highBitdepth ? 1u : 0u);
-    seq.bit(0);     // mono_chrome
-    seq.bit(0);     // color_description_present_flag
-    seq.bit(0);     // color_range
-    seq.u(0, 2);    // chroma_sample_position
-    seq.bit(0);     // separate_uv_delta_q
-    seq.bit(0);     // film_grain_params_present
-    seq.byteAlign();
-
-    BitWriter fr;
-    fr.bit(0);       // show_existing_frame
-    fr.u(0, 2);      // frame_type = KEY
-    fr.bit(1);       // show_frame
-    fr.bit(0);       // disable_cdf_update
-    fr.bit(0);       // frame_size_override_flag
-    fr.u(0, 3);      // order_hint
-    fr.bit(0);       // render_and_frame_size_different
-    fr.bit(0);       // disable_frame_end_update_cdf
-    fr.bit(1);       // tile_info: uniform spacing
-    fr.bit(0);       // log2 tile cols
-    fr.bit(0);       // log2 tile rows
-    fr.u(100, 8);    // base_q_idx
-    fr.bit(0);       // delta_q_y_dc present
-    fr.bit(0);       // delta_q_u_dc present
-    fr.bit(0);       // delta_q_u_ac present
-    fr.bit(0);       // using_qmatrix
-    fr.bit(0);       // segmentation_params enabled
-    fr.bit(0);       // delta_q_present (base_q > 0)
-    fr.u(10, 6);     // loop_filter level 0
-    fr.u(10, 6);     // loop_filter level 1
-    fr.u(10, 6);     // loop_filter level 2
-    fr.u(10, 6);     // loop_filter level 3
-    fr.u(0, 3);      // sharpness
-    fr.bit(0);       // loop_filter_delta_enabled
-    fr.bit(0);       // tx_mode increment -> LARGEST
-    fr.bit(0);       // reduced_tx_set
-    fr.byteAlign();
-    for (int i = 0; i < 16; i++)
-        fr.bytes.push_back(static_cast<uint8_t>(0x50 + i));
-
-    std::vector<uint8_t> sample = makeAv1Obu(1, seq.bytes);
-    std::vector<uint8_t> frame = makeAv1Obu(6, fr.bytes);
-    sample.insert(sample.end(), frame.begin(), frame.end());
-    return sample;
+    if (width != 1920u || height != 1080u)
+        return {};
+    const uint8_t *data = highBitdepth ? kAv1Keyframe1080p10 : kAv1Keyframe1080p8;
+    const size_t size = highBitdepth ? kAv1Keyframe1080p10Size : kAv1Keyframe1080p8Size;
+    return std::vector<uint8_t>(data, data + size);
 }
 
 OSStatus decodeOne(VTDecompressionSessionRef session, CMFormatDescriptionRef fmt,
@@ -1758,6 +1678,157 @@ void testInBandSampleEntriesAndGpuVmBudgets() {
     }
 }
 
+// Item 195 Step 4f regression through the real VideoToolbox decoder object: the old 40-byte
+// synthetic AV1 10-bit probe sample (missing sequence_header_obu trailing_bits() and ASCII tile
+// payload) must be rejected with kVTVideoDecoderBadDataErr BEFORE any VCN_SUBMIT/VCN_WAIT, and
+// every BO/context must drain on teardown. The spec-valid embedded 1080p 10-bit keyframe must
+// then decode through the same VT path into P010 with BO drain=0.
+void testVp9Av1MalformedSyntheticPreSubmit() {
+    const uint8_t oldSynthetic10[40] = {
+        0x0a, 0x0c, 0x00, 0x00, 0x00, 0x2f, 0xf8, 0x3b, 0xf8, 0x21, 0xb8, 0x04, 0x10, 0x80,
+        0x32, 0x18, 0x10, 0x11, 0x90, 0x02, 0x8a, 0x28, 0xa0, 0x00, 0x50, 0x51, 0x52, 0x53,
+        0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5a, 0x5b, 0x5c, 0x5d, 0x5e, 0x5f,
+    };
+    NSDictionary *spec = @{
+        (__bridge NSString *)
+        kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder : @YES,
+    };
+    NSDictionary *attrs = @{
+        (__bridge NSString *)kCVPixelBufferPixelFormatTypeKey :
+            @(kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange),
+    };
+
+    // Malformed synthetic 10-bit sample: parser rejects it before any VCN context session/BO/submit.
+    {
+        FakeKernel kernel;
+        kernel.gpuVmAvailable = true;
+        kernel.gpuVmPoolBytes = 1ull << 30;
+        FakeKernelOpener opener(kernel);
+        PhxVcnVtSetTestRealOpener(&opener);
+        assert(PhxVcnVtDecoderAbiAvailable() == 1);
+        assert(NMXVT_Register(0) == 0);
+
+        CMFormatDescriptionRef fmt = makeAv1Format(10, 1920, 1080);
+        Recorder recorder;
+        VTDecompressionOutputCallbackRecord callback = {outputCallback, &recorder};
+        VTDecompressionSessionRef session = nullptr;
+        OSStatus rc = VTDecompressionSessionCreate(kCFAllocatorDefault, fmt,
+                                                   (__bridge CFDictionaryRef)spec,
+                                                   (__bridge CFDictionaryRef)attrs, &callback,
+                                                   &session);
+        assert(rc == noErr && session);
+        assert(hasHardwareProperty(session));
+
+        const auto countSel = [&](uint32_t selector) -> size_t {
+            return static_cast<size_t>(
+                std::count(kernel.selectors.begin(), kernel.selectors.end(), selector));
+        };
+        const size_t bosBefore = kernel.createdVcnBos.size();
+        const size_t boIoBefore = kernel.vcnBoIos.size();
+        const size_t submitsBefore = countSel(PHXN_SEL_VCN_SUBMIT);
+        const size_t waitsBefore = countSel(PHXN_SEL_VCN_WAIT);
+        const size_t ctxBefore = countSel(PHXN_SEL_VCN_CTX);
+        const size_t boCreateBefore = countSel(PHXN_SEL_VCN_BO);
+        const size_t boIoBeforeSel = countSel(PHXN_SEL_VCN_BO_IO);
+
+        rc = decodeOne(session, fmt, oldSynthetic10, sizeof(oldSynthetic10), 1950);
+        assert(rc == noErr);
+        {
+            std::lock_guard<std::mutex> guard(recorder.lock);
+            assert(recorder.frames.size() == 1);
+            const FrameRecord &frame = recorder.frames[0];
+            assert(frame.status == kVTVideoDecoderBadDataErr);
+            assert(frame.pixelFormat == 0 && frame.width == 0 && frame.height == 0);
+            assert(frame.luma.empty() && frame.chroma.empty());
+            assert(frame.ptsMs == 1950ull);
+        }
+        // Teardown selectors (BOFREE / CTX_RELEASE) are expected during fail-closed cleanup, but no
+        // new VCN context, BO allocation, BO I/O, ring submit, or fence wait may be issued.
+        assert(kernel.createdVcnBos.size() == bosBefore);
+        assert(kernel.vcnBoIos.size() == boIoBefore);
+        assert(countSel(PHXN_SEL_VCN_SUBMIT) == submitsBefore);
+        assert(countSel(PHXN_SEL_VCN_WAIT) == waitsBefore);
+        assert(countSel(PHXN_SEL_VCN_CTX) == ctxBefore);
+        assert(countSel(PHXN_SEL_VCN_BO) == boCreateBefore);
+        assert(countSel(PHXN_SEL_VCN_BO_IO) == boIoBeforeSel);
+
+        VTDecompressionSessionInvalidate(session);
+        CFRelease(session);
+        CFRelease(fmt);
+        assert(kernel.liveContexts == 0);
+        assert(kernel.createdVcnBos.size() == kernel.freedVcnBos.size());
+        for (const auto &entry : kernel.vcnBos)
+            assert(!entry.second.live);
+        for (const auto &entry : kernel.buffers)
+            assert(!entry.second.live);
+        PhxVcnVtSetTestRealOpener(nullptr);
+        freeKernel(kernel);
+    }
+
+    // Spec-valid embedded 1080p 10-bit keyframe through the same VT path: clean P010 decode and
+    // BO drain=0.
+    {
+        FakeKernel kernel;
+        kernel.gpuVmAvailable = true;
+        kernel.gpuVmPoolBytes = 1ull << 30;
+        kernel.paintOnSubmit = true;
+        kernel.paintByte = kPaint;
+        FakeKernelOpener opener(kernel);
+        PhxVcnVtSetTestRealOpener(&opener);
+        assert(PhxVcnVtDecoderAbiAvailable() == 1);
+        assert(NMXVT_Register(0) == 0);
+
+        CMFormatDescriptionRef fmt = makeAv1Format(10, 1920, 1080);
+        Recorder recorder;
+        VTDecompressionOutputCallbackRecord callback = {outputCallback, &recorder};
+        VTDecompressionSessionRef session = nullptr;
+        OSStatus rc = VTDecompressionSessionCreate(kCFAllocatorDefault, fmt,
+                                                   (__bridge CFDictionaryRef)spec,
+                                                   (__bridge CFDictionaryRef)attrs, &callback,
+                                                   &session);
+        assert(rc == noErr && session);
+        assert(hasHardwareProperty(session));
+
+        const std::vector<uint8_t> keyframe = makeAv1KeySample(true, 1920, 1080);
+        assert(!keyframe.empty());
+        rc = decodeOne(session, fmt, keyframe.data(), keyframe.size(), 1951);
+        assert(rc == noErr);
+        {
+            std::lock_guard<std::mutex> guard(recorder.lock);
+            assert(recorder.frames.size() == 1);
+            const FrameRecord &frame = recorder.frames[0];
+            assert(frame.status == noErr);
+            assert(frame.pixelFormat == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange);
+            assert(frame.width == 1920 && frame.height == 1080);
+            assert(frame.ptsMs == 1951ull);
+            assert(!frame.luma.empty() && !frame.chroma.empty());
+            for (size_t i = 0; i < frame.luma.size(); i++)
+                assert(frame.luma[i] == kPaint);
+            for (size_t i = 0; i < frame.chroma.size(); i++)
+                assert(frame.chroma[i] == kPaint);
+        }
+        const auto has = [&](uint32_t selector) {
+            return std::find(kernel.selectors.begin(), kernel.selectors.end(), selector) !=
+                   kernel.selectors.end();
+        };
+        assert(has(PHXN_SEL_VCN_CTX));
+        assert(has(PHXN_SEL_VCN_SUBMIT));
+        assert(has(PHXN_SEL_VCN_WAIT));
+
+        VTDecompressionSessionInvalidate(session);
+        CFRelease(session);
+        CFRelease(fmt);
+        assert(kernel.liveContexts == 0);
+        assert(kernel.createdVcnBos.size() == kernel.freedVcnBos.size());
+        for (const auto &entry : kernel.vcnBos)
+            assert(!entry.second.live);
+        for (const auto &entry : kernel.buffers)
+            assert(!entry.second.live);
+        PhxVcnVtSetTestRealOpener(nullptr);
+        freeKernel(kernel);
+    }
+}
+
 int main() {
     testRealPipeline();
     testDirectSinkZeroIntermediateAllocation();
@@ -1773,6 +1844,7 @@ int main() {
     testNoResourcesIsCleanVtError();
     testVp9Av1RealPipeline();
     testVp9Av1ArenaPreflight();
+    testVp9Av1MalformedSyntheticPreSubmit();
     printf("test_phx_vcn_vt_real_pipeline: all checks passed\n");
     return 0;
 }

@@ -283,20 +283,72 @@ int Av1Decoder::decodeFrame(const Av1SequenceHeader &seq, const Av1FrameHeader &
                             const uint8_t *data, size_t size, int64_t pts) {
     if (!seq.valid || !hdr.valid || !data || size == 0 || size > 0xffffffffu)
         return -EINVAL;
+    // Fail closed when the bitstream disagrees with the negotiated container format (av1C /
+    // format description) before touching any VCN context, BO, or ring packet.
+    if (cfg_.expectedBitDepth != 0 && seq.bitDepth != cfg_.expectedBitDepth)
+        return -EINVAL;
+    if (cfg_.expectedWidth != 0 &&
+        (seq.maxFrameWidth > cfg_.expectedWidth || hdr.upscaledWidth > cfg_.expectedWidth))
+        return -EINVAL;
+    if (cfg_.expectedHeight != 0 &&
+        (seq.maxFrameHeight > cfg_.expectedHeight || hdr.frameHeight > cfg_.expectedHeight))
+        return -EINVAL;
     if (hdr.showExisting)
         return outputExisting(hdr, pts);
     if (hdr.upscaledWidth == 0 || hdr.frameHeight == 0)
         return -EINVAL;
-    const uint32_t sessW = seq.maxFrameWidth >= hdr.upscaledWidth ? seq.maxFrameWidth : hdr.upscaledWidth;
-    const uint32_t sessH = seq.maxFrameHeight >= hdr.frameHeight ? seq.maxFrameHeight : hdr.frameHeight;
-    int rc = ensureSession(sessW, sessH, seq.bitDepth);
-    if (rc != 0)
-        return rc;
+    // Pre-submission tile table validation: reject truncated/malformed tile layouts before any
+    // VCN session create, BO allocation, or ring submission.
+    if (hdr.tileCols == 0 || hdr.tileRows == 0)
+        return -EINVAL;
+    const uint32_t numTiles = static_cast<uint32_t>(hdr.tileCols) * hdr.tileRows;
+    if (numTiles == 0 || numTiles > 256u || hdr.nextTileIdx != numTiles)
+        return -EINVAL;
+    if (hdr.tileDataOffset > size || hdr.tileDataSize == 0 ||
+        hdr.tileDataSize > size - hdr.tileDataOffset)
+        return -EINVAL;
+    uint64_t prevTileEnd = 0;
+    for (uint32_t t = 0; t < numTiles; t++) {
+        const uint64_t off = hdr.tileOffsets[t];
+        const uint64_t len = hdr.tileSizes[t];
+        if (len == 0 || off < prevTileEnd || off > size || len > size - off)
+            return -EINVAL;
+        prevTileEnd = off + len;
+    }
 
     uint8_t oldMap[kNumRefSlots];
     memcpy(oldMap, refMap_, sizeof(oldMap));
     uint8_t targetSlot = 0;
-    rc = chooseSlot(oldMap, targetSlot);
+    int rc = chooseSlot(oldMap, targetSlot);
+    if (rc != 0)
+        return rc;
+    const auto refSlotReady = [&](uint8_t dpb) -> bool {
+        return dpb < kNumDpbSlots && slots_[dpb].dpbBuffer.handle != 0 &&
+               slots_[dpb].dpbSurface.lumaVa != 0;
+    };
+    for (uint32_t i = 0; i < 7; i++) {
+        const uint8_t slot = hdr.refFrameIdx[i];
+        if (slot < kNumRefSlots) {
+            const uint8_t dpb = oldMap[slot];
+            if (dpb != 0x7fu && !refSlotReady(dpb))
+                return -EINVAL;
+        }
+    }
+    for (uint32_t i = 0; i < kNumRefSlots; i++) {
+        if (oldMap[i] != 0x7fu && !refSlotReady(oldMap[i]))
+            return -EINVAL;
+    }
+    const Av1OutputFormat outputFormat =
+        (seq.bitDepth == 10 && cfg_.preferP010For10Bit) ? Av1OutputFormat::P010
+                                                        : Av1OutputFormat::Nv12;
+    phx_vcn_msg::MessageAv1 av1Msg{};
+    phx_vcn_msg::Av1SegmentFg segFg{};
+    if (!buildAv1Message(seq, hdr, targetSlot, oldMap, outputFormat, av1Version_, av1Msg, segFg))
+        return -EINVAL;
+
+    const uint32_t sessW = seq.maxFrameWidth >= hdr.upscaledWidth ? seq.maxFrameWidth : hdr.upscaledWidth;
+    const uint32_t sessH = seq.maxFrameHeight >= hdr.frameHeight ? seq.maxFrameHeight : hdr.frameHeight;
+    rc = ensureSession(sessW, sessH, seq.bitDepth);
     if (rc != 0)
         return rc;
     rc = acquireTargetBuffer(targetSlot, codedWidth_, codedHeight_);
@@ -328,21 +380,22 @@ int Av1Decoder::decodeFrame(const Av1SequenceHeader &seq, const Av1FrameHeader &
         const uint8_t slot = hdr.refFrameIdx[i];
         if (slot < kNumRefSlots) {
             const uint8_t dpb = oldMap[slot];
-            if (dpb != 0x7fu && !addRef(dpb))
+            if (dpb != 0x7fu && !addRef(dpb)) {
+                recycleTargetBuffer(targetSlot);
                 return -EINVAL;
+            }
         }
     }
     for (uint32_t i = 0; i < kNumRefSlots; i++) {
-        if (oldMap[i] != 0x7fu && !addRef(oldMap[i]))
+        if (oldMap[i] != 0x7fu && !addRef(oldMap[i])) {
+            recycleTargetBuffer(targetSlot);
             return -EINVAL;
+        }
     }
-    if (!addRef(targetSlot))
+    if (!addRef(targetSlot)) {
+        recycleTargetBuffer(targetSlot);
         return -EINVAL;
-
-    phx_vcn_msg::MessageAv1 av1Msg{};
-    phx_vcn_msg::Av1SegmentFg segFg{};
-    if (!buildAv1Message(seq, hdr, targetSlot, oldMap, outputFormat_, av1Version_, av1Msg, segFg))
-        return -EINVAL;
+    }
 
     rc = ensureBitstreamBuffer(size);
     if (rc != 0)
