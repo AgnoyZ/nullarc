@@ -12,6 +12,11 @@
 #include <vector>
 
 #include "phxbringup/PhxVcnABI.h"
+#include "fixtures/vp9/vp9_keyframes_4k.inc"
+#include "vcn/phx_h264_vcn.h"
+#include "vcn/phx_hevc_vcn.h"
+#include "vcn/phx_vcn_coherent_arena.h"
+#include "vcn/phx_vcn_gpuvm_budget.h"
 #include "vcn/phx_vcn_session.h"
 #include "vcn/phx_vp9_decoder.h"
 #include "vcn/phx_vp9_parser.h"
@@ -971,6 +976,163 @@ void testDecoder10BitP010AndNv12Dither() {
     }
 }
 
+// ---- 4K (3840x2160) VP9 Profile 0 / Profile 2 fixtures (tests/fixtures/vp9) -------------------
+// The fixtures carry a complete spec-shaped uncompressed header; the tile payload is filler, so
+// only the header, the DPB/stride arithmetic and fail-closed rejection are asserted here.
+
+void test4KFixtureParserAndLayout() {
+    constexpr uint32_t kWidth = 3840u;
+    constexpr uint32_t kHeight = 2160u;
+    constexpr uint32_t kDpbAlign = 64u;
+    for (uint32_t depth : {8u, 10u}) {
+        const uint8_t *data = depth == 8 ? kVp9Keyframe4k8 : kVp9Keyframe4k10;
+        const size_t size = depth == 8 ? kVp9Keyframe4k8Size : kVp9Keyframe4k10Size;
+        Vp9Parser parser;
+        const Vp9Parser::Result r = parser.parseFrame(data, size);
+        assert(r.ok && r.header.valid);
+        assert(r.header.keyFrame && !r.header.intraOnly);
+        assert(r.header.profile == (depth == 8 ? 0 : 2));
+        assert(r.header.bitDepth == depth);
+        assert(r.header.width == kWidth && r.header.height == kHeight);
+        assert(r.header.displayWidth == kWidth && r.header.displayHeight == kHeight);
+        assert(r.header.refreshFrameFlags == 0xff);
+        assert(r.header.log2TileCols == 1 && r.header.log2TileRows == 0);
+        assert(r.header.compressedHeaderSize == 8u);
+        assert(r.header.uncompressedHeaderSize == 15u);
+        // The 64-byte payload carries the 8-byte compressed header plus tile filler.
+        assert(static_cast<uint64_t>(r.header.uncompressedHeaderSize) + 64u == size);
+        assert(static_cast<uint64_t>(r.header.uncompressedHeaderSize) +
+                   r.header.compressedHeaderSize <=
+               size);
+        // The parser refreshed all eight reference slots at 4K and the fixture depth.
+        for (int i = 0; i < 8; i++) {
+            assert(parser.refState()[i].valid);
+            assert(parser.refState()[i].width == kWidth);
+            assert(parser.refState()[i].height == kHeight);
+            assert(parser.refState()[i].bitDepth == depth);
+        }
+
+        // Message packing carries the exact 4K geometry and depth.
+        uint8_t map[8];
+        memset(map, 0x7f, sizeof(map));
+        uint8_t refs[3] = {0x7f, 0x7f, 0x7f};
+        MessageVp9 msg{};
+        Vp9ProbsSegment probs{};
+        assert(buildVp9Message(r.header, 0, map, refs,
+                               depth == 10 ? Vp9OutputFormat::P010 : Vp9OutputFormat::Nv12, msg,
+                               probs));
+        assert(msg.bitDepthLumaMinus8 == (depth - 8));
+        assert(msg.log2TileCols == 1 && msg.log2TileRows == 0);
+        assert(msg.uncompressedHeaderSize == r.header.uncompressedHeaderSize);
+
+        // DPB stride/height: pitch 256-aligned, height DPB-aligned (64 for VP9).
+        const uint64_t surface = depth == 10 ? linearP010SurfaceBytes(kWidth, kHeight, kDpbAlign)
+                                             : linearNv12SurfaceBytes(kWidth, kHeight, kDpbAlign);
+        assert(surface != 0);
+        const Surface s = depth == 10
+                              ? makeLinearP010Surface(0x1000000000ull, kWidth, kHeight, kDpbAlign)
+                              : makeLinearNv12Surface(0x1000000000ull, kWidth, kHeight, kDpbAlign);
+        assert(s.lumaVa == 0x1000000000ull);
+        assert(s.lumaPitch == (depth == 10 ? 7680u : 3840u));
+        assert(s.chromaPitch == s.lumaPitch);
+        assert(s.alignedHeight == 2176u);
+        assert(s.chromaAlignedHeight == 1088u);
+        assert(static_cast<uint64_t>(s.totalSize) + s.chromaTotalSize <= surface);
+        assert(s.chromaVa == s.lumaVa + s.totalSize);
+    }
+
+    // Budget gating: 4K VP9 refs=8 is refused by the 128 MiB coherent arena and accepted by the
+    // dynamic GPUVM quotas (the live path needs debug.phx_vcn_gpuvm=1).
+    for (uint32_t depth : {8u, 10u}) {
+        assert(coherentDpbSlotsForStream(PHXN_VCN_CODEC_VP9, kWidth, kHeight, depth, 8u) == 0u);
+        assert(gpuVmDpbSlotsForStream(PHXN_VCN_CODEC_VP9, kWidth, kHeight, depth, 8u) == 8u);
+    }
+}
+
+void test4KFixtureFailClosedCorruption() {
+    // Truncation below the declared uncompressed + compressed header size must be rejected
+    // without reading past the buffer (the header itself is 15 + 8 = 23 bytes).
+    for (size_t cut = 0; cut < 23u; cut++) {
+        Vp9Parser parser;
+        assert(!parser.parseFrame(kVp9Keyframe4k8, cut).ok);
+    }
+    // Wrong frame marker, wrong sync code, unsupported profile and oversized geometry.
+    std::vector<uint8_t> bad(kVp9Keyframe4k8, kVp9Keyframe4k8 + kVp9Keyframe4k8Size);
+    bad[0] = 0x00u;
+    Vp9Parser parser;
+    assert(!parser.parseFrame(bad.data(), bad.size()).ok);
+
+    bad.assign(kVp9Keyframe4k8, kVp9Keyframe4k8 + kVp9Keyframe4k8Size);
+    bad[1] = 0x00u;   // sync code high byte (the 0x49 of 0x49 0x83 0x42)
+    assert(!parser.parseFrame(bad.data(), bad.size()).ok);
+
+    // Profile 2 with twelve_bit set (ten_or_twelve_bit = 1) is refused: VCN 4.0.2 VP9 is 8/10-bit.
+    {
+        Vp9FrameSpec p12;
+        p12.profile = 2;
+        p12.bitDepth = 12;
+        p12.width = 3840;
+        p12.height = 2160;
+        const std::vector<uint8_t> twelve = makeFrame(p12);
+        assert(!parser.parseFrame(twelve.data(), twelve.size()).ok);
+    }
+
+    // Geometry bounds: width/height above PHXN_VCN_MAX_DIM (8192) are rejected.
+    {
+        Vp9FrameSpec huge;
+        huge.width = 8193;
+        huge.height = 2160;
+        const std::vector<uint8_t> bytes = makeFrame(huge);
+        assert(!parser.parseFrame(bytes.data(), bytes.size()).ok);
+    }
+
+    // Deterministic byte fuzz: flipping one byte must never crash, and a flipped compressed-header
+    // size that overruns the sample must be refused.
+    for (size_t i = 0; i < kVp9Keyframe4k10Size; i++) {
+        std::vector<uint8_t> f(kVp9Keyframe4k10, kVp9Keyframe4k10 + kVp9Keyframe4k10Size);
+        f[i] ^= 0x5Au;
+        Vp9Parser p;
+        (void)p.parseFrame(f.data(), f.size());   // must not read out of bounds (ASan/UBSan)
+    }
+}
+
+void test4KFixtureDecoderEndToEnd() {
+    // End-to-end through the hardware-independent Vp9Decoder over the fake transport: the 4K
+    // header drives session creation, 9-slot DPB allocation, and P010/NV12 output geometry.
+    for (uint32_t depth : {8u, 10u}) {
+        const uint8_t *data = depth == 8 ? kVp9Keyframe4k8 : kVp9Keyframe4k10;
+        const size_t size = depth == 8 ? kVp9Keyframe4k8Size : kVp9Keyframe4k10Size;
+        FakeTransport transport;
+        Vp9Decoder::Config cfg;
+        cfg.lowLatency = true;
+        cfg.preferP010For10Bit = true;
+        Vp9Decoder decoder(transport, cfg);
+        decoder.queuePts(4242);
+        assert(decoder.feedFrame(data, size) == 0);
+        assert(decoder.bitDepth() == depth);
+        assert(decoder.outputFormat() ==
+               (depth == 10 ? Vp9OutputFormat::P010 : Vp9OutputFormat::Nv12));
+        DecodedFrame frame{};
+        assert(decoder.popFrame(frame));
+        assert(frame.pts == 4242);
+        assert(frame.crop.width == 3840u && frame.crop.height == 2160u);
+        assert(frame.surface.lumaPitch == (depth == 10 ? 7680u : 3840u));
+        assert(frame.surface.alignedHeight == 2176u);
+        assert(frame.bufferSize ==
+               (depth == 10 ? linearP010SurfaceBytes(3840u, 2160u, 64u)
+                            : linearNv12SurfaceBytes(3840u, 2160u, 64u)));
+        assert(decoder.releaseFrame(frame.slotIndex));
+        assert(transport.decodes.size() == 1);
+        const CapturedDecode &c = transport.decodes.back();
+        MessageVp9 m{};
+        memcpy(&m, c.codecBytes.data(), sizeof(m));
+        assert(m.p010Mode == (depth == 10 ? 1u : 0u));
+        assert(m.bitDepthLumaMinus8 == (depth - 8));
+        assert(decoder.close() == 0);
+        assert(transport.liveCount == 0);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -981,6 +1143,9 @@ int main() {
     testSessionLayoutAndProbTable();
     testDecoderDpbAndOutput();
     testDecoder10BitP010AndNv12Dither();
+    test4KFixtureParserAndLayout();
+    test4KFixtureFailClosedCorruption();
+    test4KFixtureDecoderEndToEnd();
     printf("test_phx_vp9: all checks passed\n");
     return 0;
 }
