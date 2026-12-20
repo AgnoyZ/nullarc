@@ -423,6 +423,57 @@ class MetalNativeComputeP3ProbeTests(unittest.TestCase):
             "MODE=live gpu_calls=0 state=refused reason=missing_i_understand_live_gpu", r_live.stdout
         )
 
+    def test_workload_and_iterations_cli_offline(self):
+        for sel, expected_wl in (
+            ("rmsnorm", "rmsnorm_softmax"),
+            ("gemv", "quant_matmul_gemv"),
+            ("moe", "moe_indirect_batch"),
+            ("uav", "uav_image_filter"),
+        ):
+            res = subprocess.run(
+                [str(self.binary), "--dry-run", "--workload", sel, "--iterations", "3"],
+                capture_output=True,
+                text=True,
+                env=clean_env(),
+            )
+            self.assertEqual(res.returncode, 0, msg=res.stdout + res.stderr)
+            self.assertIn("MODE=dry-run gpu_calls=0 state=skipped", res.stdout)
+            self.assertIn(f"config: workload={sel} iterations=3", res.stdout)
+            self.assertIn(f"plan: workload={expected_wl}", res.stdout)
+
+        for bad_args in (
+            ["--dry-run", "--workload", "unknown"],
+            ["--dry-run", "--workload"],
+            ["--dry-run", "--iterations", "0"],
+            ["--dry-run", "--iterations", "1001"],
+            ["--dry-run", "--iterations", "abc"],
+        ):
+            bad = subprocess.run(
+                [str(self.binary)] + bad_args,
+                capture_output=True,
+                text=True,
+                env=clean_env(),
+            )
+            self.assertEqual(bad.returncode, 2, msg=f"args={bad_args}: {bad.stdout} {bad.stderr}")
+
+    def test_live_dispatch_implementation_contract(self):
+        """Verify live_main() wires all 4 workloads with real Metal dispatch & CPU readback checks."""
+        src = self.source
+        for token in (
+            "live_workload_rmsnorm_softmax",
+            "live_workload_quant_matmul",
+            "live_workload_moe_indirect",
+            "live_workload_uav_filter",
+            "MTLResourceStorageModePrivate",
+            "MTLTextureType2DArray",
+            "replaceRegion:",
+            "getBytes:",
+            "memoryBarrierWithScope:MTLBarrierScopeBuffers",
+            "max_abs_err",
+            "summary: mode=live workloads=",
+        ):
+            self.assertIn(token, src)
+
     def test_all_embedded_msl_static_contract(self):
         """Offline deterministic audit of every Metal probe's embedded MSL source."""
         found = {}

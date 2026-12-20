@@ -44,7 +44,10 @@ PATCH = ROOT / "tools/build34_refresh_descriptor.patch"
 # Re-pinned for Item 176 (main 1aa491d after PR #130-#134);
 # tools/build34_refresh_descriptor.patch still applies cleanly with zero
 # context drift.
-BASELINE_SHA256 = "09950b4ee3ace4907a2bd36c4ec261f2c775d7a8c8cf3788ef1da2a940d1452f"
+# Re-pinned for Item 197 (Wave 7A / P10-1 Compute P3 live dispatch, Private
+# buffer & 2D-Array UAV routing in nvmtl_vk.c); descriptor refresh patch
+# applies cleanly with zero context drift.
+BASELINE_SHA256 = "32762713706ac6a70789403e125f9ff854c5c9b94f2cdb58a9dded49ab079101"
 
 
 def function(text, signature):

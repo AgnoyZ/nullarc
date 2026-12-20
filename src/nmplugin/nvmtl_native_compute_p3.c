@@ -12,8 +12,42 @@
  */
 #include "nvmtl_native_compute_p3.h"
 
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
+
+static pthread_mutex_t g_p3_live_stats_lock = PTHREAD_MUTEX_INITIALIZER;
+static nvmtl_native_p3_stats g_p3_live_stats;
+
+void nvmtl_native_p3_live_stats_get(nvmtl_native_p3_stats *out)
+{
+    if (!out) return;
+    pthread_mutex_lock(&g_p3_live_stats_lock);
+    *out = g_p3_live_stats;
+    pthread_mutex_unlock(&g_p3_live_stats_lock);
+}
+
+void nvmtl_native_p3_live_stats_reset(void)
+{
+    pthread_mutex_lock(&g_p3_live_stats_lock);
+    nvmtl_native_p3_stats_reset(&g_p3_live_stats);
+    pthread_mutex_unlock(&g_p3_live_stats_lock);
+}
+
+void nvmtl_native_p3_live_stats_note_reject(nvmtl_native_p3_reject r)
+{
+    pthread_mutex_lock(&g_p3_live_stats_lock);
+    nvmtl_native_p3_stats_note_reject(&g_p3_live_stats, r);
+    pthread_mutex_unlock(&g_p3_live_stats_lock);
+}
+
+void nvmtl_native_p3_live_stats_note_private_tex(uint64_t n)
+{
+    if (!n) return;
+    pthread_mutex_lock(&g_p3_live_stats_lock);
+    g_p3_live_stats.p3_private_tex_hits += n;
+    pthread_mutex_unlock(&g_p3_live_stats_lock);
+}
 
 static void p3_set_err(char *err, size_t err_len, const char *msg)
 {
@@ -46,6 +80,10 @@ const char *nvmtl_native_p3_reject_name(nvmtl_native_p3_reject r)
     case NVMTL_NATIVE_P3_REJECT_WAVE64_INTERLOCK:       return "Wave32 compute interlock violation";
     case NVMTL_NATIVE_P3_REJECT_LDS_OVERFLOW:           return "LDS size exceeds 64 KiB";
     case NVMTL_NATIVE_P3_REJECT_PATTERN_INVALID:        return "ML/LLM dispatch pattern invariant failed";
+    case NVMTL_NATIVE_P3_REJECT_PRIVATE_NO_VA:          return "Private buffer lacks valid VMID B VA/backing";
+    case NVMTL_NATIVE_P3_REJECT_PRIVATE_BOUNDS:         return "Private buffer exceeds P3 safety bounds";
+    case NVMTL_NATIVE_P3_REJECT_PRIVATE_DESYNC:         return "Private buffer coherency desynchronized";
+    case NVMTL_NATIVE_P3_REJECT_TEX_STORAGE_MODE:       return "texture storage mode requires P3 opt-in";
     case NVMTL_NATIVE_P3_REJECT_REASON_COUNT:           break;
     }
     return "unknown";
@@ -97,20 +135,346 @@ int nvmtl_native_p3_enabled_env(const char *progname,
     return 1;
 }
 
-/* Process-level cached P3 opt-in gate (mirrors nvmtl_vk_native_p2_optin_process without touching
- * nvmtl_vk.c or NVMTLObjects.m). Strict default-OFF unless NVMTL_COMPUTE_BACKEND=native and
- * NVMTL_COMPUTE_P3=1 and NVMTL_NO_NATIVE_COMPUTE!=1 on a non-excluded process. */
+int nvmtl_native_p3_live_enabled_env(const char *progname,
+                                     const char *backend_env,
+                                     const char *p3_env,
+                                     const char *wave_env,
+                                     const char *kill_env,
+                                     nvmtl_native_p3_reject *why)
+{
+    if (!nvmtl_native_p3_enabled_env(progname, backend_env, p3_env, kill_env, why)) {
+        return 0;
+    }
+    /* Strict Wave32 compute interlock: P3 live execution is NEVER allowed with Wave64 or unset wave size. */
+    if (!wave_env || !(wave_env[0] == '3' && wave_env[1] == '2' && wave_env[2] == '\0')) {
+        if (why) *why = NVMTL_NATIVE_P3_REJECT_WAVE64_INTERLOCK;
+        return 0;
+    }
+    return 1;
+}
+
+/* Process-level cached P3 opt-in gate (Item 180 / P10-1). Strict default-OFF unless
+ * NVMTL_COMPUTE_BACKEND=native, NVMTL_COMPUTE_P3=1, NVMTL_COMPUTE_WAVE_SIZE=32, and
+ * NVMTL_NO_NATIVE_COMPUTE!=1 on a non-excluded process. */
 int nvmtl_vk_native_p3_optin_process(void)
 {
     static int cached = -1;
     if (cached >= 0) return cached;
     const char *prog = getprogname();
-    cached = nvmtl_native_p3_enabled_env(prog,
-                                         getenv("NVMTL_COMPUTE_BACKEND"),
-                                         getenv("NVMTL_COMPUTE_P3"),
-                                         getenv("NVMTL_NO_NATIVE_COMPUTE"),
-                                         NULL) ? 1 : 0;
+    cached = nvmtl_native_p3_live_enabled_env(prog,
+                                              getenv("NVMTL_COMPUTE_BACKEND"),
+                                              getenv("NVMTL_COMPUTE_P3"),
+                                              getenv("NVMTL_COMPUTE_WAVE_SIZE"),
+                                              getenv("NVMTL_NO_NATIVE_COMPUTE"),
+                                              NULL) ? 1 : 0;
     return cached;
+}
+
+/* ---- P3 Live Routing: Private Buffer, 2D-Array UAV & Async Submit Bridge (Item 197 / P10-1) --------------------- */
+
+int nvmtl_native_p3_check_private_buf(int p3_optin, uint64_t buf_size, uint64_t offset,
+                                      uint64_t native_va, uint32_t native_handle,
+                                      const void *native_host, int coherent,
+                                      nvmtl_native_p3_reject *out_reject)
+{
+    if (out_reject) *out_reject = NVMTL_NATIVE_P3_REJECT_NONE;
+    if (!p3_optin) {
+        if (out_reject) *out_reject = NVMTL_NATIVE_P3_REJECT_DISABLED;
+        return 0;
+    }
+    if (!buf_size || buf_size > NVMTL_NATIVE_P3_PRIVATE_BUF_MAX_BYTES || offset >= buf_size) {
+        if (out_reject) *out_reject = NVMTL_NATIVE_P3_REJECT_PRIVATE_BOUNDS;
+        return 0;
+    }
+    if (!native_va || (native_va & 3u) != 0u || !native_handle || !native_host) {
+        if (out_reject) *out_reject = NVMTL_NATIVE_P3_REJECT_PRIVATE_NO_VA;
+        return 0;
+    }
+    if (native_va + offset < native_va) {
+        if (out_reject) *out_reject = NVMTL_NATIVE_P3_REJECT_PRIVATE_BOUNDS;
+        return 0;
+    }
+    if (!coherent) {
+        if (out_reject) *out_reject = NVMTL_NATIVE_P3_REJECT_PRIVATE_DESYNC;
+        return 0;
+    }
+    return 1;
+}
+
+int nvmtl_native_p3_check_tex_record(int p3_optin, int is_private, int is_2d_array, uint32_t array_len,
+                                     nvmtl_gfx11_tex_format format, uint32_t width, uint32_t height,
+                                     uint32_t mips, uint32_t samples, nvmtl_native_p3_reject *out_reject)
+{
+    if (out_reject) *out_reject = NVMTL_NATIVE_P3_REJECT_NONE;
+    if (is_private && !p3_optin) {
+        if (out_reject) *out_reject = NVMTL_NATIVE_P3_REJECT_TEX_STORAGE_MODE;
+        return 0;
+    }
+    if (samples > 1u) {
+        if (out_reject) *out_reject = NVMTL_NATIVE_P3_REJECT_UAV_MSAA;
+        return 0;
+    }
+    if (mips != 1u) {
+        if (out_reject) *out_reject = NVMTL_NATIVE_P3_REJECT_UAV_MIP;
+        return 0;
+    }
+    if (!width || !height || width > NVMTL_GFX11_TEX_MAX_DIM || height > NVMTL_GFX11_TEX_MAX_DIM) {
+        if (out_reject) *out_reject = NVMTL_NATIVE_P3_REJECT_UAV_BOUNDS;
+        return 0;
+    }
+    if (is_2d_array) {
+        if (array_len == 0u || array_len > NVMTL_GFX11_TEX_MAX_ARRAY_LAYERS) {
+            if (out_reject) *out_reject = NVMTL_NATIVE_P3_REJECT_UAV_BOUNDS;
+            return 0;
+        }
+    }
+    if (format == NVMTL_GFX11_TEX_FMT_INVALID || format >= NVMTL_GFX11_TEX_FMT_COUNT) {
+        if (out_reject) *out_reject = NVMTL_NATIVE_P3_REJECT_UAV_FORMAT_UNSUPPORTED;
+        return 0;
+    }
+    const uint32_t pitch = nvmtl_gfx11_tex_linear_pitch(width, format);
+    const uint64_t layers = is_2d_array ? (uint64_t)array_len : 1ull;
+    if (!pitch || (uint64_t)pitch > (NVMTL_NATIVE_BUF_MAX_BYTES / layers) / (uint64_t)height) {
+        if (out_reject) *out_reject = NVMTL_NATIVE_P3_REJECT_UAV_BOUNDS;
+        return 0;
+    }
+    return 1;
+}
+
+int nvmtl_native_p3_populate_uav_entry(nvmtl_native_async_set0_entry *e,
+                                       nvmtl_native_async_dispatch *ad,
+                                       uint32_t binding, uint32_t buffer_index,
+                                       nvmtl_gfx11_tex_format format,
+                                       uint32_t width, uint32_t height,
+                                       uint32_t array_len, uint32_t row_pitch_bytes,
+                                       int is_array, int writable, int p3_on,
+                                       nvmtl_native_p3_reject *out_reject)
+{
+    if (out_reject) *out_reject = NVMTL_NATIVE_P3_REJECT_NONE;
+    if (!e || !ad) {
+        if (out_reject) *out_reject = NVMTL_NATIVE_P3_REJECT_UAV_BOUNDS;
+        return 0;
+    }
+    if (is_array) {
+        if (!p3_on) {
+            if (out_reject) *out_reject = NVMTL_NATIVE_P3_REJECT_DISABLED;
+            return 0;
+        }
+        if (array_len == 0u || array_len > NVMTL_GFX11_TEX_MAX_ARRAY_LAYERS) {
+            if (out_reject) *out_reject = NVMTL_NATIVE_P3_REJECT_UAV_BOUNDS;
+            return 0;
+        }
+    } else if (array_len != 0u) {
+        if (out_reject) *out_reject = NVMTL_NATIVE_P3_REJECT_UAV_TYPE;
+        return 0;
+    }
+
+    if (p3_on) {
+        const uint64_t layers = is_array ? (uint64_t)array_len : 1ull;
+        const uint64_t slice_bytes = (uint64_t)row_pitch_bytes * (uint64_t)height;
+        if (!row_pitch_bytes || !height || slice_bytes > (UINT64_MAX / layers)) {
+            if (out_reject) *out_reject = NVMTL_NATIVE_P3_REJECT_UAV_BOUNDS;
+            return 0;
+        }
+        nvmtl_gfx11_uav_tex_desc ud;
+        memset(&ud, 0, sizeof ud);
+        ud.gpu_va = 0x1000ull; /* 256B-aligned placeholder for pre-validation */
+        ud.size_bytes = slice_bytes * layers;
+        ud.tex_type = is_array ? NVMTL_GFX11_TEX_TYPE_2D_ARRAY : NVMTL_GFX11_TEX_TYPE_2D;
+        ud.format = format;
+        ud.width = width;
+        ud.height = height;
+        ud.array_len = is_array ? array_len : 0u;
+        ud.row_pitch_bytes = row_pitch_bytes;
+        ud.slice_stride_bytes = slice_bytes;
+        ud.sample_count = 1u;
+        ud.mip_levels = 1u;
+        ud.writable = writable ? 1 : 0;
+
+        uint32_t probe_srd[8];
+        nvmtl_gfx11_uav_status ust = NVMTL_GFX11_UAV_OK;
+        if (nvmtl_pm4_write_gfx11_uav_tex_srd(&ud, probe_srd, &ust) != NVMTL_PM4_OK) {
+            if (out_reject) *out_reject = nvmtl_native_p3_reject_from_uav(ust);
+            return 0;
+        }
+    }
+
+    memset(e, 0, sizeof *e);
+    e->binding = binding;
+    e->kind = is_array ? NVMTL_SET0_DESC_STORAGE_IMAGE_ARRAY : NVMTL_SET0_DESC_STORAGE_IMAGE;
+    e->buffer_index = buffer_index;
+    e->tex_format = format;
+    e->tex_width = width;
+    e->tex_height = height;
+    e->tex_row_pitch = row_pitch_bytes;
+    if (p3_on) {
+        e->tex_array_len = is_array ? array_len : 0u;
+        e->tex_sample_count = 1u;
+        e->tex_mip_levels = 1u;
+        e->uav_writable = writable ? 1 : 0;
+        e->p3_uav_strict = 1;
+        ad->p3_uav_store = 1;
+        ad->p3_uav_trailing_flush = 1;
+    }
+    return 1;
+}
+
+nvmtl_pm4_status nvmtl_native_p3_async_submit(nvmtl_native_async *rt,
+                                              const nvmtl_native_async_submit_desc *desc,
+                                              uint32_t n_private_bufs,
+                                              nvmtl_native_p3_reject *out_reject,
+                                              nvmtl_native_p3_submit_summary *out_summary,
+                                              uint64_t *out_seqno)
+{
+    if (out_reject) *out_reject = NVMTL_NATIVE_P3_REJECT_NONE;
+    if (out_summary) memset(out_summary, 0, sizeof *out_summary);
+    if (out_seqno) *out_seqno = 0u;
+
+    if (!rt || !desc || !desc->dispatches || desc->n_dispatches == 0u ||
+        desc->n_dispatches > NVMTL_NATIVE_ASYNC_MAX_DISPATCHES) {
+        if (out_reject) *out_reject = NVMTL_NATIVE_P3_REJECT_PATTERN_INVALID;
+        nvmtl_native_p3_live_stats_note_reject(NVMTL_NATIVE_P3_REJECT_PATTERN_INVALID);
+        return NVMTL_PM4_ERR_ARG;
+    }
+
+    uint32_t uav_2d_disps = 0u;
+    uint32_t uav_2d_arr_disps = 0u;
+    uint32_t coherency_flushes = 0u;
+    uint32_t trailing_flushes = 0u;
+    int prior_uav_store = 0;
+
+    for (uint32_t i = 0; i < desc->n_dispatches; i++) {
+        const nvmtl_native_async_dispatch *ad = &desc->dispatches[i];
+        /* Strict Wave32 interlock across every P3 dispatch. */
+        if (ad->d.wave_size != 32u) {
+            if (out_reject) *out_reject = NVMTL_NATIVE_P3_REJECT_WAVE64_INTERLOCK;
+            nvmtl_native_p3_live_stats_note_reject(NVMTL_NATIVE_P3_REJECT_WAVE64_INTERLOCK);
+            return ad->d.nn_shader ? NVMTL_PM4_ERR_WAVE64_NN : NVMTL_PM4_ERR_WAVE_SIZE;
+        }
+
+        int has_uav_2d = 0;
+        int has_uav_arr = 0;
+        if (ad->set0_mixed) {
+            for (uint32_t k = 0; k < ad->n_set0_entries && k < NVMTL_SET0_MIXED_MAX_ENTRIES; k++) {
+                const nvmtl_native_async_set0_entry *e = &ad->set0_entries[k];
+                if (e->kind != NVMTL_SET0_DESC_STORAGE_IMAGE &&
+                    e->kind != NVMTL_SET0_DESC_STORAGE_IMAGE_ARRAY) {
+                    continue;
+                }
+                if (e->buffer_index == NVMTL_NATIVE_ASYNC_UNBOUND) continue;
+                if (e->buffer_index >= desc->n_buffers) {
+                    if (out_reject) *out_reject = NVMTL_NATIVE_P3_REJECT_UAV_BOUNDS;
+                    nvmtl_native_p3_live_stats_note_reject(NVMTL_NATIVE_P3_REJECT_UAV_BOUNDS);
+                    return NVMTL_PM4_ERR_STATE;
+                }
+                const int is_arr = (e->kind == NVMTL_SET0_DESC_STORAGE_IMAGE_ARRAY);
+                if (is_arr || e->p3_uav_strict) {
+                    nvmtl_gfx11_uav_tex_desc ud;
+                    memset(&ud, 0, sizeof ud);
+                    ud.gpu_va = 0x1000ull;
+                    ud.size_bytes = (uint64_t)desc->buffers[e->buffer_index].size;
+                    ud.tex_type = is_arr ? NVMTL_GFX11_TEX_TYPE_2D_ARRAY : NVMTL_GFX11_TEX_TYPE_2D;
+                    ud.format = e->tex_format;
+                    ud.width = e->tex_width;
+                    ud.height = e->tex_height;
+                    ud.array_len = is_arr ? e->tex_array_len : 0u;
+                    ud.row_pitch_bytes = e->tex_row_pitch;
+                    ud.slice_stride_bytes = e->tex_slice_stride;
+                    ud.sample_count = e->tex_sample_count ? e->tex_sample_count : 1u;
+                    ud.mip_levels = e->tex_mip_levels ? e->tex_mip_levels : 1u;
+                    ud.writable = e->uav_writable ? 1 : 0;
+
+                    uint32_t srd[8];
+                    nvmtl_gfx11_uav_status ust = NVMTL_GFX11_UAV_OK;
+                    if (nvmtl_pm4_write_gfx11_uav_tex_srd(&ud, srd, &ust) != NVMTL_PM4_OK) {
+                        const nvmtl_native_p3_reject r = nvmtl_native_p3_reject_from_uav(ust);
+                        if (out_reject) *out_reject = r;
+                        nvmtl_native_p3_live_stats_note_reject(r);
+                        return NVMTL_PM4_ERR_STATE;
+                    }
+                }
+                if (is_arr) has_uav_arr = 1;
+                else if (e->p3_uav_strict) has_uav_2d = 1;
+            }
+        } else if (ad->air && ad->air_layout.has_textures) {
+            for (uint32_t k = 0; k < ad->air_layout.n_tex_slots && k < NVMTL_NATIVE_ASYNC_AIR_MAX_TEX_SLOTS; k++) {
+                const nvmtl_native_async_air_tex_slot *ts = &ad->air_layout.tex_slots[k];
+                if (!ts->access_write) continue;
+                if (ts->kind != NVMTL_NATIVE_ASYNC_AIR_TEX_KIND_TEXTURE_2D &&
+                    ts->kind != NVMTL_NATIVE_ASYNC_AIR_TEX_KIND_TEXTURE_2D_ARRAY) continue;
+                if (ts->buffer_index >= desc->n_buffers) {
+                    if (out_reject) *out_reject = NVMTL_NATIVE_P3_REJECT_UAV_BOUNDS;
+                    nvmtl_native_p3_live_stats_note_reject(NVMTL_NATIVE_P3_REJECT_UAV_BOUNDS);
+                    return NVMTL_PM4_ERR_STATE;
+                }
+                const int is_arr = (ts->kind == NVMTL_NATIVE_ASYNC_AIR_TEX_KIND_TEXTURE_2D_ARRAY);
+                nvmtl_gfx11_uav_tex_desc ud;
+                memset(&ud, 0, sizeof ud);
+                ud.gpu_va = 0x1000ull;
+                ud.size_bytes = (uint64_t)desc->buffers[ts->buffer_index].size;
+                ud.tex_type = is_arr ? NVMTL_GFX11_TEX_TYPE_2D_ARRAY : NVMTL_GFX11_TEX_TYPE_2D;
+                ud.format = ts->tex_format;
+                ud.width = ts->tex_width;
+                ud.height = ts->tex_height;
+                ud.array_len = is_arr ? ts->tex_array_len : 0u;
+                ud.row_pitch_bytes = ts->tex_row_pitch;
+                ud.sample_count = 1u;
+                ud.mip_levels = 1u;
+                ud.writable = 1;
+                uint32_t srd[8];
+                nvmtl_gfx11_uav_status ust = NVMTL_GFX11_UAV_OK;
+                if (nvmtl_pm4_write_gfx11_uav_tex_srd(&ud, srd, &ust) != NVMTL_PM4_OK) {
+                    const nvmtl_native_p3_reject r = nvmtl_native_p3_reject_from_uav(ust);
+                    if (out_reject) *out_reject = r;
+                    nvmtl_native_p3_live_stats_note_reject(r);
+                    return NVMTL_PM4_ERR_STATE;
+                }
+                if (is_arr) has_uav_arr = 1;
+                else has_uav_2d = 1;
+            }
+        }
+
+        const int cur_uav_store = (ad->p3_uav_store || has_uav_2d || has_uav_arr) ? 1 : 0;
+        if (i > 0u && prior_uav_store) {
+            coherency_flushes++;
+        }
+        if (has_uav_2d) uav_2d_disps++;
+        if (has_uav_arr) uav_2d_arr_disps++;
+        prior_uav_store = cur_uav_store;
+        if (cur_uav_store && ad->p3_uav_trailing_flush && i + 1u == desc->n_dispatches) {
+            coherency_flushes++;
+            trailing_flushes++;
+        }
+    }
+
+    const nvmtl_pm4_status st = nvmtl_native_async_submit(rt, desc, out_seqno);
+    if (st != NVMTL_PM4_OK) {
+        nvmtl_native_p3_reject rej = NVMTL_NATIVE_P3_REJECT_PATTERN_INVALID;
+        if (st == NVMTL_PM4_ERR_LDS) rej = NVMTL_NATIVE_P3_REJECT_LDS_OVERFLOW;
+        else if (st == NVMTL_PM4_ERR_WAVE64_NN || st == NVMTL_PM4_ERR_WAVE_SIZE)
+            rej = NVMTL_NATIVE_P3_REJECT_WAVE64_INTERLOCK;
+        if (out_reject) *out_reject = rej;
+        nvmtl_native_p3_live_stats_note_reject(rej);
+        return st;
+    }
+
+    pthread_mutex_lock(&g_p3_live_stats_lock);
+    g_p3_live_stats.dispatches_p3_live += desc->n_dispatches;
+    g_p3_live_stats.dispatches_p3_uav_2d += uav_2d_disps;
+    g_p3_live_stats.dispatches_p3_uav_2d_array += uav_2d_arr_disps;
+    g_p3_live_stats.p3_uav_coherency_flushes += coherency_flushes;
+    g_p3_live_stats.p3_trailing_flushes += trailing_flushes;
+    g_p3_live_stats.p3_private_buf_hits += n_private_bufs;
+    pthread_mutex_unlock(&g_p3_live_stats_lock);
+
+    if (out_summary) {
+        out_summary->p3_dispatches = desc->n_dispatches;
+        out_summary->uav_2d_dispatches = uav_2d_disps;
+        out_summary->uav_2d_array_dispatches = uav_2d_arr_disps;
+        out_summary->coherency_flushes = coherency_flushes;
+        out_summary->trailing_flushes = trailing_flushes;
+    }
+    return NVMTL_PM4_OK;
 }
 
 /* ---- Post-UAV-store L1/L2 coherency emission -------------------------------------------------------------------- */

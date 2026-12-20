@@ -63,6 +63,10 @@ extern "C" {
  * (host <-> VMID B copies), so a burst of huge allocations cannot pin an unbounded amount of extra GTT memory. */
 #define NVMTL_NATIVE_BUF_MAX_BYTES (64ull << 20)
 
+/* P3 opt-in (Item 197 / P10-1): bounded cap for MTLStorageModePrivate buffers admitted to persistent VMID B
+ * backing when NVMTL_COMPUTE_P3=1 + NVMTL_COMPUTE_BACKEND=native + NVMTL_COMPUTE_WAVE_SIZE=32 is active. */
+#define NVMTL_NATIVE_P3_PRIVATE_BUF_MAX_BYTES NVMTL_NATIVE_BUF_MAX_BYTES
+
 typedef enum {
     NVMTL_COH_BOTH_CLEAN = 0,
     NVMTL_COH_NATIVE = 1,
@@ -81,15 +85,30 @@ typedef struct nvmtl_buf_coh {
     uint64_t copies_skipped;    /* boundaries that needed no copy because both copies were clean */
 } nvmtl_buf_coh;
 
+/* P3 extended buffer eligibility predicate (Item 197 / P10-1):
+ *   - Default / non-P3 (`optin_p3 == 0`): strictly identical to P0/P1/P2 (plain Shared <= 64 MiB only).
+ *   - Under P3 opt-in (`optin_native == 1 && optin_p3 == 1`): also admits plain, bounded MTLStorageModePrivate
+ *     buffers (0 < size <= NVMTL_NATIVE_P3_PRIVATE_BUF_MAX_BYTES) with persistent VMID B backing + explicit
+ *     coherency tracking. Managed, heap-placed, imported/no-copy, zero-sized, or oversized buffers stay refused. */
+static inline int nvmtl_native_buf_eligible_p3(int optin_native, int optin_p3,
+                                               int storage_shared, int storage_private,
+                                               int plain, uint64_t size)
+{
+    if (!optin_native || !plain) return 0;
+    if (!size || size > NVMTL_NATIVE_BUF_MAX_BYTES) return 0;
+    if (storage_shared) return 1;
+    if (optin_p3 && storage_private && size <= NVMTL_NATIVE_P3_PRIVATE_BUF_MAX_BYTES) return 1;
+    return 0;
+}
+
 /* Is a buffer allowed onto the persistent VMID B zero-copy path? Everything is opt-in: the default (radv or
  * unset NVMTL_COMPUTE_BACKEND) never calls this with optin_native = 1, so no BO is allocated and no behaviour
  * changes. Only a plain, CPU-mapped Shared buffer at or below NVMTL_NATIVE_BUF_MAX_BYTES qualifies; anything else
- * (Private, Managed, heap-placed, imported/no-copy, oversized) stays on the staged path. */
+ * (Private, Managed, heap-placed, imported/no-copy, oversized) stays on the staged path unless P3 opt-in calls
+ * nvmtl_native_buf_eligible_p3(). */
 static inline int nvmtl_native_buf_eligible(int optin_native, int storage_shared, int plain, uint64_t size)
 {
-    if (!optin_native || !storage_shared || !plain) return 0;
-    if (!size || size > NVMTL_NATIVE_BUF_MAX_BYTES) return 0;
-    return 1;
+    return nvmtl_native_buf_eligible_p3(optin_native, 0, storage_shared, 0, plain, size);
 }
 
 static inline const char *nvmtl_coh_state_name(nvmtl_coh_state s)

@@ -42,6 +42,7 @@
 #include "nvmtl_pm4_gfx11_tex.h"
 #include "nvmtl_air_nir_loader.h"
 #include "nvmtl_native_compute.h"
+#include "nvmtl_native_buf_coh.h"
 #include "nvmtl_native_async.h"
 
 #ifdef __cplusplus
@@ -84,6 +85,10 @@ typedef enum {
     NVMTL_NATIVE_P3_REJECT_WAVE64_INTERLOCK,
     NVMTL_NATIVE_P3_REJECT_LDS_OVERFLOW,
     NVMTL_NATIVE_P3_REJECT_PATTERN_INVALID,
+    NVMTL_NATIVE_P3_REJECT_PRIVATE_NO_VA,
+    NVMTL_NATIVE_P3_REJECT_PRIVATE_BOUNDS,
+    NVMTL_NATIVE_P3_REJECT_PRIVATE_DESYNC,
+    NVMTL_NATIVE_P3_REJECT_TEX_STORAGE_MODE,
     NVMTL_NATIVE_P3_REJECT_REASON_COUNT
 } nvmtl_native_p3_reject;
 
@@ -104,6 +109,65 @@ int nvmtl_native_p3_enabled_env(const char *progname,
                                 const char *p3_env,
                                 const char *kill_env,
                                 nvmtl_native_p3_reject *why);
+
+/* Strict live P3 environment gate (Item 197 / P10-1): requires every nvmtl_native_p3_enabled_env()
+ * check PLUS the explicit Wave32 compute interlock (`wave_env` == exact "32"). Any unset/Wave64/invalid
+ * wave size fails closed with NVMTL_NATIVE_P3_REJECT_WAVE64_INTERLOCK. */
+int nvmtl_native_p3_live_enabled_env(const char *progname,
+                                     const char *backend_env,
+                                     const char *p3_env,
+                                     const char *wave_env,
+                                     const char *kill_env,
+                                     nvmtl_native_p3_reject *why);
+
+/* ---- P3 Live Routing: Private Buffers, 2D-Array UAVs & Async Submit Bridge (Item 197 / P10-1) ------------------- */
+
+/* Validate a bound MTLStorageModePrivate buffer for P3 native compute admission.
+ * Fail-closed whenever P3 opt-in is off, size/offset violates NVMTL_NATIVE_P3_PRIVATE_BUF_MAX_BYTES,
+ * the buffer lacks a valid aligned VMID B VA/handle/host backing, or coherency was desynchronized.
+ * Returns 1 if admitted, 0 on fail-closed refusal (writing *out_reject if non-NULL). */
+int nvmtl_native_p3_check_private_buf(int p3_optin, uint64_t buf_size, uint64_t offset,
+                                      uint64_t native_va, uint32_t native_handle,
+                                      const void *native_host, int coherent,
+                                      nvmtl_native_p3_reject *out_reject);
+
+/* Validate a Metal texture for native compute recording under P3 opt-in (admitting bounded Private
+ * 2D / 2D-Array textures ONLY when p3_optin == 1). Returns 1 if admitted, 0 on fail-closed refusal. */
+int nvmtl_native_p3_check_tex_record(int p3_optin, int is_private, int is_2d_array, uint32_t array_len,
+                                     nvmtl_gfx11_tex_format format, uint32_t width, uint32_t height,
+                                     uint32_t mips, uint32_t samples, nvmtl_native_p3_reject *out_reject);
+
+/* Populate a Set-0 mixed storage texture entry (2D or 2D-Array UAV) and set dispatch P3 coherency flags
+ * (`p3_uav_store`, `p3_uav_trailing_flush`, `uav_writable`, `p3_uav_strict`). When `p3_on == 0`, preserves
+ * P2 2D storage behavior byte-for-byte and refuses 2D-Array storage textures fail-closed.
+ * Returns 1 on success, 0 on fail-closed refusal (leaving *out_reject populated). */
+int nvmtl_native_p3_populate_uav_entry(nvmtl_native_async_set0_entry *e,
+                                       nvmtl_native_async_dispatch *ad,
+                                       uint32_t binding, uint32_t buffer_index,
+                                       nvmtl_gfx11_tex_format format,
+                                       uint32_t width, uint32_t height,
+                                       uint32_t array_len, uint32_t row_pitch_bytes,
+                                       int is_array, int writable, int p3_on,
+                                       nvmtl_native_p3_reject *out_reject);
+
+typedef struct {
+    uint32_t p3_dispatches;
+    uint32_t uav_2d_dispatches;
+    uint32_t uav_2d_array_dispatches;
+    uint32_t coherency_flushes;
+    uint32_t trailing_flushes;
+} nvmtl_native_p3_submit_summary;
+
+/* Live P3 async submission router: enforces Wave32 interlock across every dispatch, strictly validates
+ * all P3 UAV descriptors (2D & 2D-Array) and trailing flush invariants, delegates to
+ * nvmtl_native_async_submit(), and updates process-wide P3 telemetry counters. Fails closed without
+ * submitting anything on any violation. */
+nvmtl_pm4_status nvmtl_native_p3_async_submit(nvmtl_native_async *rt,
+                                              const nvmtl_native_async_submit_desc *desc,
+                                              uint32_t n_private_bufs,
+                                              nvmtl_native_p3_reject *out_reject,
+                                              nvmtl_native_p3_submit_summary *out_summary,
+                                              uint64_t *out_seqno);
 
 /* ---- P3 UAV Storage Texture Coherency Emission & Verification --------------------------------------------------- */
 
@@ -255,6 +319,10 @@ typedef struct {
     uint64_t p3_air_bridge_dispatches;
     uint64_t p3_pattern_verified[5]; /* indexed by nvmtl_native_p3_pattern_kind (1..4) */
     uint64_t p3_rejects[NVMTL_NATIVE_P3_REJECT_REASON_COUNT];
+    uint64_t dispatches_p3_live;
+    uint64_t p3_private_buf_hits;
+    uint64_t p3_private_tex_hits;
+    uint64_t p3_trailing_flushes;
 } nvmtl_native_p3_stats;
 
 static inline void nvmtl_native_p3_stats_reset(nvmtl_native_p3_stats *s)
@@ -267,6 +335,12 @@ static inline void nvmtl_native_p3_stats_note_reject(nvmtl_native_p3_stats *s, n
     if (s && r > NVMTL_NATIVE_P3_REJECT_NONE && r < NVMTL_NATIVE_P3_REJECT_REASON_COUNT)
         s->p3_rejects[r]++;
 }
+
+/* Process-wide thread-safe live P3 telemetry accessors. */
+void nvmtl_native_p3_live_stats_get(nvmtl_native_p3_stats *out);
+void nvmtl_native_p3_live_stats_reset(void);
+void nvmtl_native_p3_live_stats_note_reject(nvmtl_native_p3_reject r);
+void nvmtl_native_p3_live_stats_note_private_tex(uint64_t n);
 
 #ifdef __cplusplus
 } /* extern "C" */

@@ -5584,13 +5584,11 @@ static int nvmtl_nvconv_try(NVMTLComputeCommandEncoder *e, MTLSize grid, MTLSize
         return;
     }
     NVMTLBuffer *nb = (NVMTLBuffer *)b;
-    void *cpu = nvmtl_buf_cpu(nb);
-    if (i >= NVMTL_DRV_NATIVE_MAX_BUFS || !cpu || off >= nb->_b.size) {
+    if (i >= NVMTL_DRV_NATIVE_MAX_BUFS || off >= nb->_b.size) {
         nvmtl_vk_native_rec_note_ineligible(rec, NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING);
         return;
     }
-    const void *host = (const uint8_t *)cpu + off;
-    const size_t size = (size_t)(nb->_b.size - off);
+    const int is_priv = (nb->_storage == MTLStorageModePrivate) ? 1 : 0;
     const uint64_t base = nvmtl_vk_buffer_address(&nb->_b);
     void *nbf = nb->_nativeBuf;
     const void *nhost = NULL;
@@ -5606,6 +5604,29 @@ static int nvmtl_nvconv_try(NVMTLComputeCommandEncoder *e, MTLSize grid, MTLSize
             nbf = NULL;
         }
     }
+    if (is_priv) {
+        const int p3_on = nvmtl_vk_native_p3_optin_process();
+        nvmtl_native_p3_reject pre_rej = NVMTL_NATIVE_P3_REJECT_NONE;
+        const int coh_ok = nbf ? nvmtl_vk_native_buf_is_coherent(nbf) : 0;
+        if (!nvmtl_native_p3_check_private_buf(p3_on, (uint64_t)nb->_b.size, (uint64_t)off,
+                                               nbf ? nvmtl_vk_native_buf_va(nbf) : 0ull,
+                                               nh, nhost, coh_ok, &pre_rej)) {
+            if (p3_on) nvmtl_native_p3_live_stats_note_reject(pre_rej);
+            nvmtl_vk_native_rec_note_ineligible(rec, NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING);
+            return;
+        }
+        const size_t size = (size_t)(nb->_b.size - off);
+        nvmtl_vk_native_rec_note_buffer_p3(rec, (uint32_t)i, nhost, size, base ? base + off : 0,
+                                           nbf, nhost, nva, nh, 1);
+        return;
+    }
+    void *cpu = nvmtl_buf_cpu(nb);
+    if (!cpu) {
+        nvmtl_vk_native_rec_note_ineligible(rec, NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING);
+        return;
+    }
+    const void *host = (const uint8_t *)cpu + off;
+    const size_t size = (size_t)(nb->_b.size - off);
     nvmtl_vk_native_rec_note_buffer(rec, (uint32_t)i, host, size, base ? base + off : 0, nbf, nhost, nva, nh);
 }
 - (void)nvmtlNativeRecordHost:(const void *)host length:(NSUInteger)len atIndex:(NSUInteger)i vmid_a:(uint64_t)vmid_a {
@@ -5645,28 +5666,44 @@ static int nvmtl_native_sampler_wrap_from_mtl(uint32_t mode, uint32_t *out)
     /* Phase 12: plain 2D (1 layer) or, for the opt-in AIR compute 2D-array runtime path, a 2D-array texture with
      * 1..8192 layers. Everything else stays fail-closed: 1-mip, 1-sample, 1x1 blocks, non-IOSurface, non-view,
      * non-aliased, non-texture-buffer, non-swizzled, CPU-accessible (Shared/Managed) supported color texture. */
+    const int p3_on = nvmtl_vk_native_p3_optin_process();
+    const int is_priv = (sm == MTLStorageModePrivate) ? 1 : 0;
     const int plain_2d = im && im->mtl_type == (uint32_t)MTLTextureType2D && im->layers == 1u;
     const int array_2d = im && im->mtl_type == (uint32_t)MTLTextureType2DArray &&
                          im->layers >= 1u && im->layers <= NVMTL_GFX11_TEX_MAX_ARRAY_LAYERS;
+    const int sm_ok = (sm == MTLStorageModeShared || sm == MTLStorageModeManaged || (p3_on && is_priv));
     if (!im || !im->img || !nt->_q ||
         nt->_surf != NULL || nt->_parent != nil || nt->_viewParent != nil || nt->_tbView != NULL ||
         nt->_backBuf != nil || nt->_heap != nil || nt->_subHeap != nil || nt->_aliased ||
         nt->_hasSwz || nt->_sampledDepthView != NULL ||
-        (sm != MTLStorageModeShared && sm != MTLStorageModeManaged) ||
+        !sm_ok ||
         (!plain_2d && !array_2d) ||
         im->mips != 1u || (im->samples > 1u) ||
         im->bw > 1u || im->bh > 1u || !im->w || !im->h ||
         im->w > NVMTL_GFX11_TEX_MAX_DIM || im->h > NVMTL_GFX11_TEX_MAX_DIM ||
         nt->_fmt == MTLPixelFormatA8Unorm) {
+        if (p3_on && is_priv && !sm_ok) nvmtl_native_p3_live_stats_note_reject(NVMTL_NATIVE_P3_REJECT_TEX_STORAGE_MODE);
         [self nvmtlNativeIneligible:NVMTL_NATIVE_FALLBACK_TEXTURE];
         return;
     }
     const nvmtl_gfx11_tex_format fmt = nvmtl_gfx11_tex_format_from_vk(im->fmt);
     if (fmt == NVMTL_GFX11_TEX_FMT_INVALID) {
+        if (p3_on) nvmtl_native_p3_live_stats_note_reject(NVMTL_NATIVE_P3_REJECT_UAV_FORMAT_UNSUPPORTED);
         [self nvmtlNativeIneligible:NVMTL_NATIVE_FALLBACK_TEXTURE];
         return;
     }
-    nvmtl_vk_native_rec_note_texture(rec, (uint32_t)i, im, nt->_q, (__bridge void *)nt, fmt, im->w, im->h);
+    if (p3_on) {
+        nvmtl_native_p3_reject trej = NVMTL_NATIVE_P3_REJECT_NONE;
+        if (!nvmtl_native_p3_check_tex_record(p3_on, is_priv, array_2d, im->layers, fmt,
+                                              im->w, im->h, im->mips, im->samples, &trej)) {
+            nvmtl_native_p3_live_stats_note_reject(trej);
+            [self nvmtlNativeIneligible:NVMTL_NATIVE_FALLBACK_TEXTURE];
+            return;
+        }
+    }
+    const int writable = ((nt->_usage & MTLTextureUsageShaderWrite) != 0 && nt->_stex) ? 1 : 0;
+    nvmtl_vk_native_rec_note_texture_p3(rec, (uint32_t)i, im, nt->_q, (__bridge void *)nt, fmt, im->w, im->h,
+                                        writable, is_priv);
     if (!rec->candidate) _cb->_nativeIneligible = YES;
 }
 - (void)nvmtlNativeRecordSampler:(id<MTLSamplerState>)ss lodMin:(float)lo lodMax:(float)hi hasLodClamp:(BOOL)hasClamp atIndex:(NSUInteger)i {
@@ -6076,7 +6113,7 @@ static void nvmtl_zprobe_drain(void) {
 }
 - (void)setThreadgroupMemoryLength:(NSUInteger)len atIndex:(NSUInteger)i {
     if (nvmtl_vk_native_optin_process()) {
-        if (nvmtl_vk_native_p2_optin_process()) {
+        if (nvmtl_vk_native_p2_optin_process() || nvmtl_vk_native_p3_optin_process()) {
             nvmtl_drv_native_rec *rec = [self nvmtlNativeRec];
             if (rec) nvmtl_vk_native_rec_note_tg_memory(rec, (uint32_t)i, (uint64_t)len);
         } else if (len) {
