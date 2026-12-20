@@ -10,6 +10,7 @@
  * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
  */
 #define _DARWIN_C_SOURCE 1
+#include <dlfcn.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -937,6 +938,124 @@ static void test_texture2d_array_opt_in_gate_before_dlopen(void)
     clear_env();
 }
 
+static void test_texture3d_cube_and_array_ref_gate_before_dlopen(void)
+{
+    nvmtl_air_nir_telemetry t;
+    nvmtl_air_nir_compiled c;
+    nvmtl_air_nir_opts opts = make_opts(16, 16, 1);
+    char err[256];
+    static const char tex3d[] = "define void @k() { ret void }\n; texture3d<float, access::sample>\n";
+    static const char texcube[] = "define void @k() { ret void }\n; texturecube<float, access::sample>\n";
+    static const char arrtex[] = "define void @k() { ret void }\n; array_ref<texture2d<float, sample>>\n";
+    static const char arrtex2[] =
+        "define void @k() { ret void }\n; array_ref<texture2d_array<float, sample>>\n";
+    static const char arrbuf[] = "define void @k() { ret void }\n; array_ref<void>\n";
+    static const struct {
+        const char *ll;
+        const char *diag;
+    } bad[] = {
+        { tex3d, "AIR texture3d/texturecube descriptors are not supported at runtime (fail closed)" },
+        { texcube, "AIR texture3d/texturecube descriptors are not supported at runtime (fail closed)" },
+        { arrtex, "AIR array_ref texture descriptors are not supported at runtime (fail closed)" },
+        { arrtex2, "AIR array_ref texture descriptors are not supported at runtime (fail closed)" },
+    };
+
+    /* Phase 13: even with NVMTL_AIR_COMPILER_TEX=1, texture3d / texturecube / array_ref<texture...>
+     * modules fail closed BEFORE dlopen; unsupported fallback counters increment, compile_failures stays 0. */
+    nvmtl_air_nir_loader_reset();
+    nvmtl_air_nir_telemetry_reset();
+    set_env("native", "nir", "/nonexistent/nullarc-phase13-forbidden.dylib");
+    setenv("NVMTL_AIR_COMPILER_TEX", "1", 1);
+    opts.flags = NVMTL_AIR_NIR_FLAG_TEXTURE;
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+        memset(&c, 0, sizeof c);
+        err[0] = 0;
+        CHECK_EQ_U32(nvmtl_air_nir_compile(bad[i].ll, &opts, &c, err, sizeof err),
+                     NVMTL_AIR_NIR_ERR_UNSUPPORTED);
+        CHECK(strstr(err, bad[i].diag) != NULL);
+        CHECK(strstr(c.diagnostic, bad[i].diag) != NULL);
+        CHECK(c.isa == NULL);
+    }
+    nvmtl_air_nir_telemetry_get(&t);
+    CHECK_EQ_U64(t.attempts, 4);
+    CHECK_EQ_U64(t.fallbacks, 4);
+    CHECK_EQ_U64(t.unsupported_fallbacks, 4);
+    CHECK_EQ_U64(t.compile_failures, 0);
+    CHECK_EQ_U64(t.dlopen_failures, 0);
+    CHECK_EQ_U64(t.dlopen_ok, 0);
+
+    /* Buffer-only array_ref<void> (no array_ref<texture...> metadata) is NOT blocked by the texture guard:
+     * with TEX=1 and a missing dylib it reaches clean DLOPEN failure. */
+    nvmtl_air_nir_loader_reset();
+    nvmtl_air_nir_telemetry_reset();
+    set_env("native", "nir", "/nonexistent/nullarc-phase13-bufarr.dylib");
+    setenv("NVMTL_AIR_COMPILER_TEX", "1", 1);
+    opts.flags = NVMTL_AIR_NIR_FLAG_TEXTURE;
+    memset(&c, 0, sizeof c);
+    err[0] = 0;
+    CHECK_EQ_U32(nvmtl_air_nir_compile(arrbuf, &opts, &c, err, sizeof err), NVMTL_AIR_NIR_ERR_DLOPEN);
+    nvmtl_air_nir_telemetry_get(&t);
+    CHECK_EQ_U64(t.attempts, 1);
+    CHECK_EQ_U64(t.fallbacks, 1);
+    CHECK_EQ_U64(t.unsupported_fallbacks, 0);
+    CHECK_EQ_U64(t.compile_failures, 0);
+    CHECK_EQ_U64(t.dlopen_failures, 1);
+    CHECK_EQ_U64(t.dlopen_ok, 0);
+    clear_env();
+}
+
+static void test_graphics_texture3d_cube_and_array_ref_gate_before_dlopen(void)
+{
+    nvmtl_air_nir_telemetry t;
+    nullarc_air_nir_graphics_result_t r;
+    nvmtl_air_nir_graphics_opts gopts;
+    char err[256];
+    static const char tex3d[] = "define void @f() { ret void }\n; texture3d<float, access::sample>\n";
+    static const char texcube[] = "define void @f() { ret void }\n; texturecube<float, access::sample>\n";
+    static const char arrtex[] = "define void @f() { ret void }\n; array_ref<texture2d<float, sample>>\n";
+    static const struct {
+        const char *ll;
+        const char *diag;
+    } bad[] = {
+        { tex3d, "AIR texture3d/texturecube graphics descriptors are not supported at runtime (fail closed)" },
+        { texcube, "AIR texture3d/texturecube graphics descriptors are not supported at runtime (fail closed)" },
+        { arrtex, "AIR array_ref graphics texture descriptors are not supported at runtime (fail closed)" },
+    };
+
+    memset(&gopts, 0, sizeof gopts);
+    gopts.stage = NULLARC_AIR_NIR_STAGE_FRAGMENT;
+    gopts.wave_size = 32u;
+    gopts.flags = NULLARC_AIR_NIR_GFX_FLAG_ALLOW_TEXTURES;
+
+    nvmtl_air_nir_loader_reset();
+    nvmtl_air_nir_telemetry_reset();
+    clear_env();
+    setenv("NVMTL_AIR_GRAPHICS_COMPILER", "nir", 1);
+    setenv("NVMTL_AIR_NIR_DYLIB", "/nonexistent/nullarc-phase13-gfx-forbidden.dylib", 1);
+    CHECK_EQ_U32(nvmtl_air_nir_graphics_enabled(), 1u);
+
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+        memset(&r, 0, sizeof r);
+        err[0] = 0;
+        CHECK_EQ_U32(nvmtl_air_nir_compile_graphics(bad[i].ll, &gopts, &r, err, sizeof err),
+                     NVMTL_AIR_NIR_ERR_UNSUPPORTED);
+        CHECK_EQ_U32(r.reason, NULLARC_AIR_NIR_GFX_REASON_UNSUPPORTED_FEATURE);
+        CHECK(strstr(err, bad[i].diag) != NULL);
+        CHECK(strstr(r.diagnostic, bad[i].diag) != NULL);
+        CHECK(r.isa == NULL);
+        nvmtl_air_nir_graphics_result_free(&r);
+    }
+    nvmtl_air_nir_telemetry_get(&t);
+    CHECK_EQ_U64(t.graphics_attempts, 3u);
+    CHECK_EQ_U64(t.graphics_hits, 0u);
+    CHECK_EQ_U64(t.graphics_unsupported_fallbacks, 3u);
+    CHECK_EQ_U64(t.graphics_compile_failures, 0u);
+    CHECK_EQ_U64(t.graphics_abi_unavailable, 0u);
+    CHECK_EQ_U64(t.dlopen_failures, 0u);
+    CHECK_EQ_U64(t.dlopen_ok, 0u);
+    clear_env();
+}
+
 static void test_texture2d_array_layout_slot_validation(void)
 {
     synthetic_shader s;
@@ -997,6 +1116,8 @@ static int unit_main(void)
     test_missing_dylib_fails_closed();
     test_texture_and_indirect_fall_back_before_dlopen();
     test_texture2d_array_opt_in_gate_before_dlopen();
+    test_texture3d_cube_and_array_ref_gate_before_dlopen();
+    test_graphics_texture3d_cube_and_array_ref_gate_before_dlopen();
     test_direct_user_data_pm4();
     test_overflow_arg_table_pm4();
     test_scratch_pm4();
@@ -1296,6 +1417,110 @@ static int compile_graphics_main(const char *path, const char *stage_str, uint32
     return 0;
 }
 
+/* ---- --direct-dylib mode: call the exported dylib ABI directly, bypassing the loader's runtime gates --------
+ *
+ * Phase 13 evidence that texture3d / texturecube / array_ref modules compile cleanly in the dylib itself while
+ * nvmtl_air_nir_compile() / nvmtl_air_nir_compile_graphics() still refuse them fail-closed before dlopen.
+ * Runs in the ASan/UBSan-instrumented test binary; the dylib path comes from NVMTL_AIR_NIR_DYLIB. */
+static int direct_dylib_main(const char *path, const char *stage_str, uint32_t flags, int dump_isa)
+{
+    char *ll = read_file(path);
+    if (!ll) {
+        printf("DIRECT_STATUS rc=-1 isa_bytes=0 diag=fixture-read-error\n");
+        return 1;
+    }
+    const char *dpath = getenv("NVMTL_AIR_NIR_DYLIB");
+    if (!dpath || !dpath[0]) {
+        free(ll);
+        printf("DIRECT_STATUS rc=-1 isa_bytes=0 diag=missing-NVMTL_AIR_NIR_DYLIB\n");
+        return 1;
+    }
+    void *h = dlopen(dpath, RTLD_NOW | RTLD_LOCAL);
+    if (!h) {
+        printf("DIRECT_STATUS rc=-1 isa_bytes=0 diag=dlopen-failed:%s\n", dlerror());
+        free(ll);
+        return 1;
+    }
+    int rc = -1;
+    if (strcmp(stage_str, "compute") == 0) {
+        int (*compile)(const char *, const nullarc_air_nir_opts *, nullarc_air_nir_result *) = NULL;
+        void (*result_free)(nullarc_air_nir_result *) = NULL;
+        void *s0 = dlsym(h, "nullarc_air_nir_compile");
+        void *s1 = dlsym(h, "nullarc_air_nir_result_free");
+        if (s0) memcpy(&compile, &s0, sizeof compile);
+        if (s1) memcpy(&result_free, &s1, sizeof result_free);
+        if (!compile || !result_free) {
+            printf("DIRECT_STATUS rc=-1 isa_bytes=0 diag=missing-symbol\n");
+        } else {
+            nullarc_air_nir_opts opts;
+            memset(&opts, 0, sizeof opts);
+            opts.struct_size = (uint32_t)sizeof opts;
+            opts.stage = 1u;
+            opts.wave_size = 32u;
+            opts.tg[0] = 16u;
+            opts.tg[1] = 16u;
+            opts.tg[2] = 1u;
+            opts.flags = (flags & 1u) ? NULLARC_AIR_NIR_OPT_ALLOW_TEXTURES : 0u;
+            nullarc_air_nir_result res;
+            memset(&res, 0, sizeof res);
+            rc = compile(ll, &opts, &res);
+            printf("DIRECT_STATUS rc=%d isa_bytes=%zu instructions=%u vgprs=%u sgprs=%u lds=%u "
+                   "scratch=%u user_sgpr=%u n_buffers=%u n_scalars=%u diag=%s\n",
+                   rc, res.isa_bytes, res.instructions, res.vgprs, res.sgprs, res.lds_bytes,
+                   res.scratch_bytes_per_wave, res.user_sgpr_count, res.n_buffers, res.n_scalars,
+                   res.diagnostic[0] ? res.diagnostic : "none");
+            if (dump_isa && rc == NULLARC_AIR_NIR_OK && res.isa && res.isa_bytes > 0) {
+                const uint32_t *code = (const uint32_t *)(const void *)res.isa;
+                printf("DIRECT_ISA");
+                for (size_t i = 0; i < res.isa_bytes / 4u; i++)
+                    printf(" 0x%08X", code[i]);
+                printf("\n");
+            }
+            result_free(&res);
+        }
+    } else if (strcmp(stage_str, "vertex") == 0 || strcmp(stage_str, "fragment") == 0) {
+        int (*gfx_compile)(const char *, const nullarc_air_nir_graphics_opts_t *,
+                           nullarc_air_nir_graphics_result_t *) = NULL;
+        void (*gfx_free)(nullarc_air_nir_graphics_result_t *) = NULL;
+        void *s0 = dlsym(h, "nullarc_air_nir_compile_graphics");
+        void *s1 = dlsym(h, "nullarc_air_nir_free_graphics_result");
+        if (s0) memcpy(&gfx_compile, &s0, sizeof gfx_compile);
+        if (s1) memcpy(&gfx_free, &s1, sizeof gfx_free);
+        if (!gfx_compile || !gfx_free) {
+            printf("DIRECT_STATUS rc=-1 isa_bytes=0 diag=missing-symbol\n");
+        } else {
+            nullarc_air_nir_graphics_opts_t opts;
+            memset(&opts, 0, sizeof opts);
+            opts.struct_size = (uint32_t)sizeof opts;
+            opts.stage = strcmp(stage_str, "vertex") == 0 ? NULLARC_AIR_NIR_STAGE_VERTEX
+                                                           : NULLARC_AIR_NIR_STAGE_FRAGMENT;
+            opts.wave_size = 32u;
+            opts.flags = (flags & 1u) ? NULLARC_AIR_NIR_GFX_FLAG_ALLOW_TEXTURES : 0u;
+            nullarc_air_nir_graphics_result_t res;
+            memset(&res, 0, sizeof res);
+            rc = gfx_compile(ll, &opts, &res);
+            printf("DIRECT_STATUS rc=%d reason=%u isa_bytes=%zu instructions=%u vgprs=%u sgprs=%u "
+                   "has_textures=%u n_textures=%u n_samplers=%u num_inputs=%u num_outputs=%u diag=%s\n",
+                   rc, (unsigned)res.reason, res.isa_bytes, res.instructions, res.vgprs, res.sgprs,
+                   res.has_textures, res.n_textures, res.n_samplers, res.num_inputs, res.num_outputs,
+                   res.diagnostic[0] ? res.diagnostic : "none");
+            if (dump_isa && rc == NULLARC_AIR_NIR_OK && res.isa && res.isa_bytes > 0) {
+                const uint32_t *code = (const uint32_t *)(const void *)res.isa;
+                printf("DIRECT_ISA");
+                for (size_t i = 0; i < res.isa_bytes / 4u; i++)
+                    printf(" 0x%08X", code[i]);
+                printf("\n");
+            }
+            gfx_free(&res);
+        }
+    } else {
+        printf("DIRECT_STATUS rc=-1 isa_bytes=0 diag=unknown-stage\n");
+    }
+    free(ll);
+    dlclose(h);
+    return rc == 0 ? 0 : 1;
+}
+
 int main(int argc, char **argv)
 {
     if (argc >= 2 && strcmp(argv[1], "--compile") == 0) {
@@ -1338,6 +1563,21 @@ int main(int argc, char **argv)
             }
         }
         return compile_graphics_main(argv[2], argv[3], flags, dump_isa);
+    }
+    if (argc >= 4 && strcmp(argv[1], "--direct-dylib") == 0) {
+        uint32_t flags = 0u;
+        int dump_isa = 0;
+        for (int i = 4; i < argc; i++) {
+            if (strcmp(argv[i], "--allow-textures") == 0)
+                flags |= 1u;
+            else if (strcmp(argv[i], "--dump-isa") == 0)
+                dump_isa = 1;
+            else {
+                fprintf(stderr, "unknown flag: %s\n", argv[i]);
+                return 2;
+            }
+        }
+        return direct_dylib_main(argv[2], argv[3], flags, dump_isa);
     }
     return unit_main();
 }

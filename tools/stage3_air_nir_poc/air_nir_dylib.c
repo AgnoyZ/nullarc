@@ -84,7 +84,7 @@ fill_layout(const air_nir_shader *sh, const air_nir_stats *stats, nullarc_air_ni
    /* Direct USER_DATA: compute the word offsets the front end registered with ac_add_arg(). */
    unsigned nb = 0, ns = 0;
    for (unsigned i = 0; i < sh->num_arg_meta; i++) {
-      if (sh->arg_meta[i].kind == AIR_ARG_BUFFER)
+      if (sh->arg_meta[i].kind == AIR_ARG_BUFFER || sh->arg_meta[i].kind == AIR_ARG_TEXTURE_ARRAY_REF)
          nb++;
       else if (sh->arg_meta[i].kind == AIR_ARG_SCALAR)
          ns++;
@@ -92,12 +92,12 @@ fill_layout(const air_nir_shader *sh, const air_nir_stats *stats, nullarc_air_ni
    unsigned bidx = 0, sidx = 0;
    for (unsigned i = 0; i < sh->num_arg_meta; i++) {
       const air_arg_kind k = sh->arg_meta[i].kind;
-      if (k != AIR_ARG_BUFFER && k != AIR_ARG_SCALAR)
+      if (k != AIR_ARG_BUFFER && k != AIR_ARG_TEXTURE_ARRAY_REF && k != AIR_ARG_SCALAR)
          continue;
       if (out->n_arg_slots >= NULLARC_AIR_NIR_MAX_SLOTS)
          break;
       nullarc_air_nir_arg_slot *dst = &out->arg_slots[out->n_arg_slots++];
-      if (k == AIR_ARG_BUFFER) {
+      if (k == AIR_ARG_BUFFER || k == AIR_ARG_TEXTURE_ARRAY_REF) {
          dst->kind = NULLARC_AIR_NIR_SLOT_BUFFER;
          dst->index = bidx;
          dst->offset = bidx * 2u;
@@ -342,12 +342,12 @@ fill_graphics_layout(const air_nir_shader *sh, const air_nir_stats *stats, nulla
       unsigned bidx = 0u, sidx = 0u;
       for (unsigned i = 0; i < sh->num_arg_meta; i++) {
          const air_arg_kind k = sh->arg_meta[i].kind;
-         if (k != AIR_ARG_BUFFER && k != AIR_ARG_SCALAR)
+         if (k != AIR_ARG_BUFFER && k != AIR_ARG_TEXTURE_ARRAY_REF && k != AIR_ARG_SCALAR)
             continue;
          if (out->n_arg_slots >= NULLARC_AIR_NIR_MAX_SLOTS)
             break;
          nullarc_air_nir_arg_slot *dst = &out->arg_slots[out->n_arg_slots++];
-         if (k == AIR_ARG_BUFFER) {
+         if (k == AIR_ARG_BUFFER || k == AIR_ARG_TEXTURE_ARRAY_REF) {
             dst->kind = NULLARC_AIR_NIR_SLOT_BUFFER;
             dst->index = bidx++;
             dst->offset = next_ud;

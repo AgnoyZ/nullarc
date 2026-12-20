@@ -56,6 +56,8 @@ typedef enum {
    AIR_ARG_THREADS_PER_GRID,  /* air.threads_per_grid */
    AIR_ARG_TEXTURE_2D,        /* air.texture (2D sampled or storage image; Phase 7 opt-in) */
    AIR_ARG_SAMPLER,           /* air.sampler (Phase 7 opt-in) */
+   AIR_ARG_TEXTURE_ARRAY_REF, /* air.texture array_ref<texture2d[_array]<...>> (Phase 13 offline coverage; a
+                               * 64-bit buffer address holding texture handle pointers; runtime fail-closed) */
    AIR_ARG_VERTEX_ID,         /* air.vertex_id (Phase 9 graphics VS) */
    AIR_ARG_INSTANCE_ID,       /* air.instance_id (Phase 9 graphics VS) */
    AIR_ARG_FRAG_POSITION,     /* air.position input in !air.fragment -> frag_coord */
@@ -155,6 +157,7 @@ struct air_nir_shader {
    bool has_num_workgroups;
    /* Phase 7: Set-0 descriptor table base (USER_DATA SGPR pair when textures/samplers are present). */
    bool has_textures;
+   bool has_cube;                     /* Phase 13: at least one cube sampler_dim tex instruction to coordinate-lower */
    unsigned num_textures;
    unsigned num_samplers;
    struct ac_arg desc_table_arg;

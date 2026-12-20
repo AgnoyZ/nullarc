@@ -86,6 +86,28 @@ static void set_compile_diag(nvmtl_air_nir_compiled *out, const char *msg)
 
 static int air_parse_bindings(const char *ll, int allow_tex, nvmtl_air_nir_compiled *out);
 
+/* Phase 13 runtime fail-closed guard: the front end lowers texture3d and texturecube for offline/static
+ * coverage, but runtime GFX11 3D/cube SRD support is not built yet. Any module mentioning these texture
+ * kinds is refused fail-closed before dlopen (even with NVMTL_AIR_COMPILER_TEX=1), so the runtime path
+ * only admits pure 2D and 2D-array textures. */
+static int air_ll_mentions_3d_or_cube_texture(const char *ll)
+{
+    if (!ll)
+        return 0;
+    return strstr(ll, "texture3d") != NULL || strstr(ll, "texturecube") != NULL;
+}
+
+/* Phase 13 runtime fail-closed guard for array_ref texture descriptors. The front end lowers
+ * array_ref<texture2d<...>> / array_ref<texture2d_array<...>> for offline/static coverage, but the runtime
+ * has no dynamic texture-handle array wiring yet. Match only texture array_ref metadata so buffer-only
+ * array_ref<void> argument tables (air.buffer) are not rejected. */
+static int air_ll_mentions_array_ref_texture(const char *ll)
+{
+    if (!ll)
+        return 0;
+    return strstr(ll, "array_ref<texture") != NULL;
+}
+
 const char *nvmtl_air_nir_status_name(int status)
 {
     switch (status) {
@@ -318,6 +340,25 @@ int nvmtl_air_nir_compile(const char *ll, const nvmtl_air_nir_opts *opts, nvmtl_
         pthread_mutex_unlock(&g_loader.lock);
         set_err(err, err_len, "AIR texture2d_array descriptors are not supported at runtime (fail closed)");
         set_compile_diag(out, "AIR texture2d_array descriptors are not supported at runtime (fail closed)");
+        return NVMTL_AIR_NIR_ERR_UNSUPPORTED;
+    }
+    /* Phase 13: texture3d/texturecube stay strictly fail-closed at runtime (no SRD support yet). */
+    if (air_ll_mentions_3d_or_cube_texture(ll)) {
+        g_loader.tel.unsupported_fallbacks++;
+        g_loader.tel.fallbacks++;
+        pthread_mutex_unlock(&g_loader.lock);
+        set_err(err, err_len, "AIR texture3d/texturecube descriptors are not supported at runtime (fail closed)");
+        set_compile_diag(out,
+                         "AIR texture3d/texturecube descriptors are not supported at runtime (fail closed)");
+        return NVMTL_AIR_NIR_ERR_UNSUPPORTED;
+    }
+    /* Phase 13: array_ref texture handles stay strictly fail-closed at runtime (no dynamic T# array support). */
+    if (air_ll_mentions_array_ref_texture(ll)) {
+        g_loader.tel.unsupported_fallbacks++;
+        g_loader.tel.fallbacks++;
+        pthread_mutex_unlock(&g_loader.lock);
+        set_err(err, err_len, "AIR array_ref texture descriptors are not supported at runtime (fail closed)");
+        set_compile_diag(out, "AIR array_ref texture descriptors are not supported at runtime (fail closed)");
         return NVMTL_AIR_NIR_ERR_UNSUPPORTED;
     }
 
@@ -1367,6 +1408,27 @@ int nvmtl_air_nir_compile_graphics(const char *ll, const nvmtl_air_nir_graphics_
         out->reason = NULLARC_AIR_NIR_GFX_REASON_UNSUPPORTED_FEATURE;
         set_err(err, err_len, "AIR graphics compiler refused unknown request flag");
         set_gfx_diag(out, "AIR graphics compiler refused unknown request flag");
+        return NVMTL_AIR_NIR_ERR_UNSUPPORTED;
+    }
+    /* Phase 13: texture3d/texturecube graphics modules compile offline in the frontend/dylib, but stay
+     * strictly fail-closed at runtime before dlopen (no GFX11 3D/cube SRD wiring yet). */
+    if (air_ll_mentions_3d_or_cube_texture(ll)) {
+        g_loader.tel.graphics_unsupported_fallbacks++;
+        pthread_mutex_unlock(&g_loader.lock);
+        out->reason = NULLARC_AIR_NIR_GFX_REASON_UNSUPPORTED_FEATURE;
+        set_err(err, err_len, "AIR texture3d/texturecube graphics descriptors are not supported at runtime (fail closed)");
+        set_gfx_diag(out,
+                     "AIR texture3d/texturecube graphics descriptors are not supported at runtime (fail closed)");
+        return NVMTL_AIR_NIR_ERR_UNSUPPORTED;
+    }
+    /* Phase 13: array_ref texture handles stay strictly fail-closed at runtime (no dynamic T# array support). */
+    if (air_ll_mentions_array_ref_texture(ll)) {
+        g_loader.tel.graphics_unsupported_fallbacks++;
+        pthread_mutex_unlock(&g_loader.lock);
+        out->reason = NULLARC_AIR_NIR_GFX_REASON_UNSUPPORTED_FEATURE;
+        set_err(err, err_len, "AIR array_ref graphics texture descriptors are not supported at runtime (fail closed)");
+        set_gfx_diag(out,
+                     "AIR array_ref graphics texture descriptors are not supported at runtime (fail closed)");
         return NVMTL_AIR_NIR_ERR_UNSUPPORTED;
     }
 

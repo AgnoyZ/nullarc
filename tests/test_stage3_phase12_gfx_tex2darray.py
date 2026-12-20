@@ -275,8 +275,7 @@ class Phase12ContractTests(unittest.TestCase):
     def test_frontend_forbidden_kinds_and_graphics_patterns_fail_closed(self):
         fe = read(FRONTEND_C)
         for needle in (
-            'md_has(anode, "texture3d")',
-            'md_has(anode, "texturecube")',
+            'md_has(anode, "texturecube_array")',
             'md_has(anode, "texture1d")',
             'md_has(anode, "array_ref")',
             'md_has(anode, "texture2d_ms")',
@@ -289,6 +288,10 @@ class Phase12ContractTests(unittest.TestCase):
             self.assertIn(needle, fe, needle)
         self.assertNotIn('md_has(anode, "texture2d_array")', fe,
                          "texture2d_array metadata must now be modelled in the front end")
+        self.assertIn('AIR_INTR_SAMPLE_TEXTURE_3D', fe, "Phase 13 models texture3d in frontend")
+        self.assertIn('AIR_INTR_SAMPLE_TEXTURE_CUBE', fe, "Phase 13 models texturecube in frontend")
+        self.assertIn('AIR texture3d/texturecube descriptors are not supported at runtime (fail closed)',
+                      read(LOADER_C), "runtime loader must fail closed on texture3d/texturecube")
 
     def test_loader_conditional_2d_array_gate_and_slot_kind(self):
         lc = read(LOADER_C)
@@ -668,10 +671,16 @@ class Phase12MesaIntegrationTests(unittest.TestCase):
                     self.assertNotEqual(r.returncode, 0, f"{kind} must fail closed")
                     st, tel, _ = parse_compute_output(r.stdout + r.stderr)
                     self.assertEqual(st["rc"], "-6", f"{kind}: {st}")
-                    self.assertIn("non-2D AIR texture", st.get("diag", ""), st)
+                    if kind in ("texture3d", "texturecube"):
+                        # Phase 13: runtime loader rejects texture3d/texturecube fail-closed before dlopen.
+                        self.assertIn("texture3d/texturecube descriptors are not supported at runtime",
+                                      st.get("diag", ""), st)
+                        self.assertEqual(tel["dlopen_ok"], "0", f"{kind}: {tel}")
+                    else:
+                        self.assertIn("non-2D AIR texture", st.get("diag", ""), st)
+                        self.assertEqual(tel["dlopen_ok"], "1", f"{kind}: {tel}")
                     self.assertEqual(tel["unsupported_fallbacks"], "1", f"{kind}: {tel}")
                     self.assertEqual(tel["compile_failures"], "0", f"{kind}: {tel}")
-                    self.assertEqual(tel["dlopen_ok"], "1", f"{kind}: {tel}")
 
 
 if __name__ == "__main__":
