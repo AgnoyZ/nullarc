@@ -1570,7 +1570,7 @@ static int mp_mock_compile(const char *air, uint32_t stage, int allow_textures,
         out->vs_param_exports = 1u;
         out->vs_has_attr_ring = 1u;
         out->n_buffers = 1u;
-    } else if (allow_textures) {
+    } else if (allow_textures && air != NULL && strcmp(air, "air:ps-tex") == 0) {
         c->tex_calls++;
         out->rsrc1 = 0x022CC001u;
         out->rsrc2 = 0x00000009u;

@@ -1081,12 +1081,13 @@ static inline int nvmtl_g2_probe_run_fallback_checks(const nvmtl_g2_probe_vas *v
         return 0;
     }
 
-    /* 1. MSAA 4x -> NVMTL_G2_REJECT_MSAA_UNSUPPORTED, 0 dwords. */
+    /* 1. Unsupported MSAA (2x) -> NVMTL_G2_REJECT_MSAA_UNSUPPORTED, 0 dwords.
+     * 4x is now supported by Wave 7C / P10-3b, so the fail-closed probe uses 2x. */
     {
         nvmtl_g2_pass_desc_t p = base.pass;
         nvmtl_g2_status_t st = NVMTL_G2_OK;
         size_t ndw = 0u;
-        p.sample_count = 4u;
+        p.sample_count = 2u;
         local.msaa_ok = nvmtl_g2_probe_expect_ineligible(&p, NVMTL_G2_REJECT_MSAA_UNSUPPORTED,
                                                          &st, &local.msaa_mask, &ndw);
     }
@@ -1255,7 +1256,7 @@ static inline int nvmtl_g2_probe_run_dry_scene(const nvmtl_g2_scene_spec *spec,
                     spec->name, fr.msaa_ok, fr.spi_0f00_ok, fr.spi_1000_ok, fr.merged_pws_ok);
             return NVMTL_G2_PROBE_EXIT_ENCODE;
         }
-        printf("  DRY-RUN [%-22s] PASS fail-closed: MSAA4x=0dw(mask=0x%X) SPI_PS_INPUT_ENA=0x0F00=0dw(mask=0x%X) "
+        printf("  DRY-RUN [%-22s] PASS fail-closed: MSAA2x=0dw(mask=0x%X) SPI_PS_INPUT_ENA=0x0F00=0dw(mask=0x%X) "
                "SPI_PS_INPUT_ENA=0x1000=0dw(mask=0x%X) merged_PWS_fence=rejected(dw=%u)\n",
                spec->name, fr.msaa_mask, fr.spi_0f00_mask, fr.spi_1000_mask, fr.merged_dw);
         if (verbose) {

@@ -346,6 +346,27 @@ int nvmtl_vk_native_render_g2_optin_process(void);
  * natively, or -1 to fall back to RADV with G2 telemetry updated (zero GPU submission on refusal). */
 int nvmtl_vk_native_render_g2_commit(nvmtl_g2_runtime_capture *cap, nvmtl_drv_complete_fn on_complete, void *user);
 
+/* ---- Wave 7C / P10-3b (Item 206): Multi-Pass Commit Bridge & Native Present Opt-In ----------------------- */
+
+struct nvmtl_mp_cb_capture;
+typedef struct nvmtl_mp_cb_capture nvmtl_mp_cb_capture;
+struct nvmtl_vk_shadow_diff_session;
+typedef struct nvmtl_vk_shadow_diff_session nvmtl_vk_shadow_diff_session;
+
+/* 1 when NVMTL_RENDER_PRESENT=1 AND the native render opt-in contract holds. Cached; default OFF. */
+int nvmtl_vk_native_present_optin_process(void);
+
+/* Try to encode/validate/submit a captured multi-pass command buffer through the unified GFX11
+ * multi-pass coordinator. Gated behind NVMTL_RENDER_MULTIPASS=1 (default OFF: fails closed with
+ * NVMTL_MP_FB_COMMIT_BRIDGE_OFF). Retains native VMID-B buffers + IOSurface leases across flight. */
+int nvmtl_vk_native_render_multipass_commit(nvmtl_mp_cb_capture *cb, nvmtl_drv_complete_fn on_complete, void *user);
+
+/* Start an isolated native multi-pass shadow-diff submit comparing the FINAL pass color0 output
+ * against the authoritative RADV reference on completion. NULL on skip/refusal. */
+nvmtl_vk_shadow_diff_session *nvmtl_vk_native_render_multipass_shadow_diff_start(nvmtl_mp_cb_capture *cb,
+                                                                                const void *initial_ref_pixels,
+                                                                                size_t initial_ref_bytes);
+
 /* ---- Wave 7A / P10-3a (Item 198): Real IOSurface -> VMID-B Import & Live G1/G2 Shadow-Diff ---------------- */
 
 /* Ensure the process-global selector-23 IOSurface -> VMID-B import cache (backed by a borrowed

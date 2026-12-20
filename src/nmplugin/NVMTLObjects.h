@@ -14,6 +14,7 @@
 #include "nvmtl_completion.h"
 #include "nvmtl_native_driver.h"   /* P0 zero-copy: nvmtl_vk_native_buf_* helpers and the native record surface */
 #include "nvmtl_native_metal_bus_objc.h" /* Item 191 (P9-1): opt-in unified Native Metal execution bus bridge */
+#include "nvmtl_native_present_iosurface.h" /* Wave 7C / P10-3b: opt-in native present fence-sync glue */
 
 static inline NSMutableData *nvmtl_fc_storage(NSUInteger count) {
     const NSUInteger stride = 2 * sizeof(uint32_t) + sizeof(void *) + 16;
@@ -148,6 +149,9 @@ extern id gNVMTLMainDevice;
   @public nvk_cmdbuf _c; NVMTLCommandQueue *_queue; BOOL _committed, _commitMarking; BOOL _capacityHeld; MTLCommandBufferStatus _cbstatus;
   NVMTLTexture *_present;
   NSMutableArray *_presentations;
+  nvmtl_present_desc _presentDesc;   /* Wave 7C / P10-3b: opt-in native present descriptor */
+  BOOL _hasPresentDesc;
+  uint64_t _presentFenceVa;
   NSMutableArray *_handlers;
   NSMutableArray *_scratch;
   NSMutableSet *_resources;

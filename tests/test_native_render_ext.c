@@ -3028,12 +3028,139 @@ static void test_combined_tamper(void)
 
 /* ---- Main -------------------------------------------------------------------------------------------------------- */
 
+
+/* ---- Wave 7C / P10-3b (Item 206): Native Present Gate & Fence-Sync Glue Tests --------------------------------- */
+
+typedef struct {
+    int wait_calls;
+    int present_calls;
+    int order[4];
+    int fail_wait;
+} present_mock_ops;
+
+static int present_mock_wait(void *ctx, uint64_t fence_seq)
+{
+    present_mock_ops *m = (present_mock_ops *)ctx;
+    (void)fence_seq;
+    m->wait_calls++;
+    m->order[m->wait_calls + m->present_calls - 1] = 1; /* wait */
+    return m->fail_wait ? -1 : 0;
+}
+
+static void present_mock_present(void *ctx)
+{
+    present_mock_ops *m = (present_mock_ops *)ctx;
+    m->present_calls++;
+    m->order[m->wait_calls + m->present_calls - 1] = 2; /* present */
+}
+
+static void test_present_native_gate_and_execute(void)
+{
+    nvmtl_present_desc d = present_base_desc();
+    nvmtl_present_tracker tr;
+    nvmtl_present_native_result res;
+    nvmtl_present_native_stats st;
+    char buf[512];
+
+    /* 1. Gate default OFF: prepare/execute fall back cleanly to RADV with GATE_OFF telemetry. */
+    nvmtl_present_gate_configure(NULL, 1);
+    CHECK(nvmtl_present_gate_parse_env("1") == 1 && nvmtl_present_gate_parse_env("0") == 0 &&
+          nvmtl_present_gate_parse_env("yes") == 0 && nvmtl_present_gate_parse_env(NULL) == 0,
+          "present gate parser accepts exact 1 only");
+    uint32_t rej = NVMTL_PRESENT_REJECT_NONE;
+    CHECK(nvmtl_present_native_prepare(&d, &rej) == 0 && rej == NVMTL_PRESENT_REJECT_NATIVE_GATE_OFF,
+          "present gate OFF => RADV fallback");
+    present_mock_ops mo;
+    memset(&mo, 0, sizeof mo);
+    nvmtl_present_native_ops ops;
+    memset(&ops, 0, sizeof ops);
+    ops.wait_native_fence = present_mock_wait;
+    ops.present_drawable = present_mock_present;
+    ops.ctx = &mo;
+    nvmtl_present_tracker_init(&tr);
+    CHECK(nvmtl_present_native_execute(&tr, &d, T_FENCE_VA, 7ull, 0, &ops, &res) == NVMTL_PRESENT_OK &&
+          res.native_used == 0 && res.reject_mask == NVMTL_PRESENT_REJECT_NATIVE_GATE_OFF &&
+          mo.wait_calls == 0 && mo.present_calls == 0 && tr.state == NVMTL_PRESENT_STATE_IDLE,
+          "present gate OFF executes zero native work and leaves tracker IDLE");
+
+    /* 2. Gate ON: invalid descriptor / tiled drawable fall back cleanly. */
+    nvmtl_present_gate_configure("1", 0);
+    nvmtl_present_desc bad = d;
+    bad.width = 0u;
+    CHECK(nvmtl_present_native_prepare(&bad, &rej) == 0 &&
+          (rej & NVMTL_PRESENT_REJECT_BAD_DIMENSIONS) != 0u,
+          "gate ON + invalid descriptor falls back to RADV");
+    bad = d;
+    bad.tiling = (uint32_t)NVMTL_PRESENT_TILING_COMPRESSED;
+    CHECK(nvmtl_present_native_prepare(&bad, &rej) == 0 &&
+          rej == NVMTL_PRESENT_REJECT_NON_DISPLAYABLE_TILING,
+          "gate ON + non-linear tiling falls back to RADV");
+    CHECK(nvmtl_present_native_prepare(NULL, &rej) == 0 && rej == NVMTL_PRESENT_REJECT_BAD_ARG,
+          "gate ON + null descriptor falls back to RADV");
+
+    /* 3. Gate ON + valid linear IOSurface: epilogue emitted, native fence waited, then present. */
+    nvmtl_present_gate_configure("1", 0);
+    nvmtl_present_tracker_init(&tr);
+    memset(&mo, 0, sizeof mo);
+    const nvmtl_present_status est = nvmtl_present_native_execute(&tr, &d, T_FENCE_VA, 77ull, 0, &ops, &res);
+    CHECK(est == NVMTL_PRESENT_OK && res.native_used == 1 && res.reject_mask == NVMTL_PRESENT_REJECT_NONE,
+          "native present execute succeeds with valid linear drawable");
+    CHECK(res.fence_va == T_FENCE_VA && res.fence_seq == 77ull,
+          "native present result carries fence witness");
+    CHECK(res.epilogue_dw == NVMTL_PRESENT_EPILOGUE_DW_COLOR_ONLY &&
+          res.epilogue.saw_pws_release && res.epilogue.saw_pws_acquire && res.epilogue.saw_eop_fence,
+          "native present emits validated flush epilogue with EOP fence");
+    CHECK(mo.wait_calls == 1 && mo.present_calls == 1 &&
+          mo.order[0] == 1 && mo.order[1] == 2,
+          "native present waits for GPU fence BEFORE presenting");
+    CHECK(tr.state == NVMTL_PRESENT_STATE_RETIRED && tr.present_count == 1ull,
+          "present tracker retires after native present");
+    nvmtl_present_native_stats_get(&st);
+    CHECK(st.attempts >= 1ull && st.native_presents == 1ull,
+          "native present success telemetry");
+    const size_t n = nvmtl_present_native_format_stats(&st, buf, sizeof buf);
+    CHECK(n > 0u && n < sizeof buf && strstr(buf, "present_native_ok=1") != NULL &&
+          strstr(buf, "present_gate_off=") != NULL, "native present format_stats");
+
+    /* 4. Missing/invalid fence VA fails closed (no wait, no present, RADV fallback). */
+    nvmtl_present_tracker_init(&tr);
+    memset(&mo, 0, sizeof mo);
+    CHECK(nvmtl_present_native_execute(&tr, &d, 0ull, 1ull, 0, &ops, &res) == NVMTL_PRESENT_ERR_DESC &&
+          res.native_used == 0 && res.reject_mask == NVMTL_PRESENT_REJECT_MISSING_FENCE &&
+          mo.wait_calls == 0 && mo.present_calls == 0,
+          "missing fence VA fails closed before any wait/present");
+    CHECK(nvmtl_present_native_execute(&tr, &d, T_FENCE_VA + 4ull, 1ull, 0, &ops, &res) == NVMTL_PRESENT_ERR_DESC &&
+          res.native_used == 0, "misaligned fence VA fails closed");
+
+    /* 5. Native fence wait failure fails closed without presenting. */
+    nvmtl_present_tracker_init(&tr);
+    memset(&mo, 0, sizeof mo);
+    mo.fail_wait = 1;
+    CHECK(nvmtl_present_native_execute(&tr, &d, T_FENCE_VA, 9ull, 1, &ops, &res) == NVMTL_PRESENT_ERR_STATE &&
+          res.native_used == 0 && mo.wait_calls == 1 && mo.present_calls == 0 &&
+          tr.state == NVMTL_PRESENT_STATE_FLUSHED,
+          "native fence wait failure fails closed with zero present");
+    nvmtl_present_native_stats_get(&st);
+    CHECK(st.fence_wait_failed == 1ull && st.bad_fence >= 1ull && st.invalid_desc >= 3ull &&
+          st.gate_off >= 1ull, "native present failure telemetry");
+
+    /* 6. Deep-path epilogue lowering: 4x MSAA present still uses the same fence split. */
+    nvmtl_present_gate_configure("1", 1);
+    nvmtl_present_tracker_init(&tr);
+    memset(&mo, 0, sizeof mo);
+    CHECK(nvmtl_present_native_execute(&tr, &d, T_FENCE_VA, 11ull, 1, &ops, &res) == NVMTL_PRESENT_OK &&
+          res.native_used == 1 && res.epilogue_dw == NVMTL_PRESENT_EPILOGUE_DW_DEPTH_ACTIVE,
+          "depth-active native present epilogue validated");
+    nvmtl_present_gate_configure(NULL, 1);
+}
+
 int main(void)
 {
     test_present_format_and_names();
     test_present_desc_validation();
     test_present_epilogue();
     test_present_tracker();
+    test_present_native_gate_and_execute();
 
     test_ext_formats_and_sx();
     test_ext_rt_and_cb0();
