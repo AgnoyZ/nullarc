@@ -4503,6 +4503,9 @@ static void nvmtl_pipeline_native_free(nvk_pipeline *p)
     p->native_spv_len = 0;
     free(p->native_air_ll);
     p->native_air_ll = NULL;
+    free(p->native_air_fc_specs);
+    p->native_air_fc_specs = NULL;
+    p->native_air_fc_count = 0;
     for (uint32_t i = 0; i < p->n_native_air_var && i < NVMTL_NATIVE_MAX_AIR_VAR; i++) {
         if (p->native_air_var[i].compiled) {
             nvmtl_air_nir_compiled_free((nvmtl_air_nir_compiled *)p->native_air_var[i].compiled);
@@ -4805,7 +4808,8 @@ void nvmtl_vk_sampler_destroy(nvk_sampler *s)
  * Wave32 interlock. Every other configuration keeps arrayed images fail-closed (DESCRIPTOR_BUFFERS -> RADV). */
 static int nvmtl_vk_native_air_2darray_allowed(void)
 {
-    return nvmtl_air_nir_enabled() && nvmtl_air_nir_textures_enabled() &&
+    return nvmtl_air_nir_enabled() &&
+           (nvmtl_air_nir_textures_enabled() || nvmtl_air_nir_tex3d_enabled()) &&
            nvmtl_wave_parse(getenv("NVMTL_COMPUTE_WAVE_SIZE")) == 32;
 }
 
@@ -5462,11 +5466,14 @@ void nvmtl_vk_compute_pipeline_attach_air(nvk_pipeline *p, const char *ll)
 {
     if (!p || !ll || !ll[0]) return;
     if (!nvmtl_air_nir_enabled()) return;   /* default path: zero behavior change, never dlopen */
-    if (p->native_air_ll && !strcmp(p->native_air_ll, ll)) return;
+    if (p->native_air_ll && !strcmp(p->native_air_ll, ll) && p->native_air_fc_count == 0u) return;
     char *copy = strdup(ll);
     if (!copy) return;
     free(p->native_air_ll);
     p->native_air_ll = copy;
+    free(p->native_air_fc_specs);
+    p->native_air_fc_specs = NULL;
+    p->native_air_fc_count = 0u;
     for (uint32_t i = 0; i < p->n_native_air_var && i < NVMTL_NATIVE_MAX_AIR_VAR; i++) {
         if (p->native_air_var[i].compiled) {
             nvmtl_air_nir_compiled_free((nvmtl_air_nir_compiled *)p->native_air_var[i].compiled);
@@ -5478,6 +5485,32 @@ void nvmtl_vk_compute_pipeline_attach_air(nvk_pipeline *p, const char *ll)
     p->native_air_compiled = NULL;
     memset(p->native_air_tg, 0, sizeof p->native_air_tg);
     p->native_air_attempted = 0;
+}
+
+void nvmtl_vk_compute_pipeline_attach_air_fc(nvk_pipeline *p, const char *ll,
+                                             const void *fc_specs, uint32_t fc_spec_count)
+{
+    if (!p || !ll || !ll[0]) return;
+    if (!nvmtl_air_nir_enabled()) return;   /* default path: zero behavior change, never dlopen */
+    if (fc_spec_count == 0u || !fc_specs || fc_spec_count > NULLARC_AIR_NIR_MAX_FC_SPECS) {
+        nvmtl_vk_compute_pipeline_attach_air(p, ll);
+        return;
+    }
+    const size_t fc_bytes = (size_t)fc_spec_count * sizeof(nullarc_air_nir_fc_spec_t);
+    const int same_ll = (p->native_air_ll && !strcmp(p->native_air_ll, ll));
+    const int same_fc = (p->native_air_fc_count == fc_spec_count) &&
+                        (p->native_air_fc_specs && !memcmp(p->native_air_fc_specs, fc_specs, fc_bytes));
+    if (same_ll && same_fc) return;
+    void *fc_copy = malloc(fc_bytes);
+    if (!fc_copy) return;
+    memcpy(fc_copy, fc_specs, fc_bytes);
+    nvmtl_vk_compute_pipeline_attach_air(p, ll);
+    if (!p->native_air_ll) {
+        free(fc_copy);
+        return;
+    }
+    p->native_air_fc_specs = fc_copy;
+    p->native_air_fc_count = fc_spec_count;
 }
 
 static void nvmtl_vk_native_try_air(nvk_pipeline *p, const uint32_t tg[3])
@@ -5503,7 +5536,10 @@ static void nvmtl_vk_native_try_air(nvk_pipeline *p, const uint32_t tg[3])
     if (p->native_textures) opts.flags |= NVMTL_AIR_NIR_FLAG_TEXTURE;
 
     char err[256] = {0};
-    const int rc = nvmtl_air_nir_compile(p->native_air_ll, &opts, c, err, sizeof err);
+    const int rc = nvmtl_air_nir_compile_ex(
+        p->native_air_ll, &opts,
+        (const nullarc_air_nir_fc_spec_t *)p->native_air_fc_specs, p->native_air_fc_count, NULL,
+        c, err, sizeof err);
     if (rc == NVMTL_AIR_NIR_OK) {
         av->compiled = c;
         av->ready = 1;
@@ -5579,7 +5615,7 @@ static int nvmtl_vk_native_air_plan_build(nvk_pipeline *p, const nvmtl_drv_nativ
     /* Textures/samplers require the same strict opt-in as the loader (NVMTL_AIR_COMPILER_TEX=1) and must
      * agree with the SPIR-V Set-0 classification. A pure-buffer AIR shader must not carry texture metadata. */
     if (lay.has_textures) {
-        if (!nvmtl_air_nir_textures_enabled() || !p->native_textures) return -1;
+        if (!(nvmtl_air_nir_textures_enabled() || nvmtl_air_nir_tex3d_enabled()) || !p->native_textures) return -1;
     } else if (p->native_textures) {
         return -1;
     }

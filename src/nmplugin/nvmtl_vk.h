@@ -101,6 +101,8 @@ typedef struct { void *rp; void *pipe; void *layout; int has_depth; uint32_t dfm
      * process; the default path allocates nothing and never calls dlopen. native_air_compiled caches the last
      * compile result for native_air_tg; any failure leaves the existing SPIR-V/RADV path in charge. */
     char  *native_air_ll;
+    void  *native_air_fc_specs;      /* Phase 15: owned nullarc_air_nir_fc_spec_t[] copy (NULL unless FC opt-in) */
+    uint32_t native_air_fc_count;
     void  *native_air_compiled;      /* legacy alias to the most recent native_air_var[].compiled (not separately owned) */
     uint32_t native_air_tg[3];
     int    native_air_attempted;
@@ -263,6 +265,10 @@ int  nvmtl_vk_compute_pipeline_create(const void *cs, size_t n, nvk_pipeline *ou
 /* Stage 3 Phase 5: attach AIR LLVM IR text to a compute pipeline for the strict opt-in compiler attempt. A no-op
  * (no allocation, no dlopen) unless NVMTL_COMPUTE_BACKEND=native AND NVMTL_AIR_COMPILER=nir is active. */
 void nvmtl_vk_compute_pipeline_attach_air(nvk_pipeline *p, const char *ll);
+/* Stage 3 Phase 15: attach AIR LLVM IR text plus optional marshaled Function Constant specialization specs
+ * (nullarc_air_nir_fc_spec_t[]). A no-op unless NVMTL_COMPUTE_BACKEND=native AND NVMTL_AIR_COMPILER=nir. */
+void nvmtl_vk_compute_pipeline_attach_air_fc(nvk_pipeline *p, const char *ll,
+                                             const void *fc_specs, uint32_t fc_spec_count);
 void nvmtl_vk_cmd_dispatch(nvk_cmdbuf *c, nvk_pipeline *p, uint32_t gx, uint32_t gy, uint32_t gz);
 void nvmtl_vk_cmd_dispatch_threads(nvk_cmdbuf *c, nvk_pipeline *p, const uint32_t threads[3], const uint32_t tg[3]);
 void nvmtl_vk_cmd_dispatch_indirect_tg(nvk_cmdbuf *c, nvk_pipeline *p, nvk_buffer *b, size_t off, const uint32_t tg[3]);

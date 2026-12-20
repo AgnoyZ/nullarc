@@ -274,6 +274,10 @@ typedef struct {
    air_fc_meta fc_meta[AIR_NIR_MAX_FC];
    unsigned num_fc_meta;
    bool has_fc_metadata;
+   /* Phase 15: optional caller-supplied in-memory FC specializations (supersedes NULLARC_AIR_FC_SPEC). */
+   const air_nir_fc_entry *fc_specs;
+   size_t fc_spec_count;
+   const char *fc_spec_str;
    /* Open-addressed hash over syms[] (1-based index, 0 = empty) for O(1) global lookups. */
    uint16_t sym_hash[AIR_SYM_HASH_BUCKETS];
 } air_parser;
@@ -10207,8 +10211,38 @@ fc_key_matches(const char *key, const air_fc_meta *fc)
    return loc >= 0 && fc->location == loc;
 }
 
-/* Parse !air.function_constants metadata and apply any offline specialization from NULLARC_AIR_FC_SPEC.
- * The format of the environment variable is `key=value;key=value`; a key is a global symbol (with or without
+/* Phase 15: verify that an explicit ABI FC data_type matches the AIR !air.function_constants type layout. */
+static bool
+fc_abi_type_matches(uint32_t dt, unsigned bits, unsigned comps, bool is_float, bool is_bool)
+{
+   if (dt == AIR_NIR_FC_TYPE_NONE)
+      return true;
+   if (dt >= AIR_NIR_FC_TYPE_BOOL && dt <= AIR_NIR_FC_TYPE_BOOL4)
+      return is_bool && bits == 8 && comps == (dt - AIR_NIR_FC_TYPE_BOOL + 1u);
+   if (dt >= AIR_NIR_FC_TYPE_INT8 && dt <= AIR_NIR_FC_TYPE_INT8X4)
+      return !is_bool && !is_float && bits == 8 && comps == (dt - AIR_NIR_FC_TYPE_INT8 + 1u);
+   if (dt >= AIR_NIR_FC_TYPE_UINT8 && dt <= AIR_NIR_FC_TYPE_UINT8X4)
+      return !is_bool && !is_float && bits == 8 && comps == (dt - AIR_NIR_FC_TYPE_UINT8 + 1u);
+   if (dt >= AIR_NIR_FC_TYPE_INT16 && dt <= AIR_NIR_FC_TYPE_INT16X4)
+      return !is_bool && !is_float && bits == 16 && comps == (dt - AIR_NIR_FC_TYPE_INT16 + 1u);
+   if (dt >= AIR_NIR_FC_TYPE_UINT16 && dt <= AIR_NIR_FC_TYPE_UINT16X4)
+      return !is_bool && !is_float && bits == 16 && comps == (dt - AIR_NIR_FC_TYPE_UINT16 + 1u);
+   if (dt >= AIR_NIR_FC_TYPE_INT32 && dt <= AIR_NIR_FC_TYPE_INT32X4)
+      return !is_bool && !is_float && bits == 32 && comps == (dt - AIR_NIR_FC_TYPE_INT32 + 1u);
+   if (dt >= AIR_NIR_FC_TYPE_UINT32 && dt <= AIR_NIR_FC_TYPE_UINT32X4)
+      return !is_bool && !is_float && bits == 32 && comps == (dt - AIR_NIR_FC_TYPE_UINT32 + 1u);
+   if (dt >= AIR_NIR_FC_TYPE_HALF && dt <= AIR_NIR_FC_TYPE_HALF4)
+      return is_float && bits == 16 && comps == (dt - AIR_NIR_FC_TYPE_HALF + 1u);
+   if (dt >= AIR_NIR_FC_TYPE_FLOAT && dt <= AIR_NIR_FC_TYPE_FLOAT4)
+      return is_float && bits == 32 && comps == (dt - AIR_NIR_FC_TYPE_FLOAT + 1u);
+   if (dt == AIR_NIR_FC_TYPE_INT64 || dt == AIR_NIR_FC_TYPE_UINT64)
+      return !is_bool && !is_float && bits == 64 && comps == 1u;
+   return false;
+}
+
+/* Parse !air.function_constants metadata and apply any specialization from caller-supplied Phase 15 specs
+ * (opts->fc_specs / opts->fc_spec_str) or offline NULLARC_AIR_FC_SPEC.
+ * The format of the string spec is `key=value;key=value`; a key is a global symbol (with or without
  * the leading '@'), its display name, or `loc<N>`/`<N>`. Values are scalars or comma-separated vectors (bool,
  * integer, float, half; optional <>, (), [] brackets). */
 static bool
@@ -10230,8 +10264,14 @@ read_function_constants(air_parser *p)
       line = eq + 1;
       break;
    }
-   if (!line)
+   if (!line) {
+      if (p->fc_spec_count > 0 && p->fc_specs)
+         return unsupported(p, "function constant spec index %u does not match any declared function constant",
+                            p->fc_specs[0].index);
+      if (p->fc_spec_str && p->fc_spec_str[0])
+         return unsupported(p, "function constant spec string provided for module without !air.function_constants");
       return true;
+   }
    p->has_fc_metadata = true;
 
    const char *q = line;
@@ -10281,7 +10321,45 @@ read_function_constants(air_parser *p)
       p->num_fc_meta++;
    }
 
-   const char *spec = getenv("NULLARC_AIR_FC_SPEC");
+   /* Phase 15: caller-supplied typed FC specialization array (takes precedence over string / env). */
+   if (p->fc_spec_count > 0 && p->fc_specs) {
+      for (size_t sidx = 0; sidx < p->fc_spec_count; sidx++) {
+         const air_nir_fc_entry *e = &p->fc_specs[sidx];
+         air_fc_meta *hit = NULL;
+         for (unsigned i = 0; i < p->num_fc_meta; i++) {
+            if (p->fc_meta[i].location == (long)e->index) {
+               hit = &p->fc_meta[i];
+               break;
+            }
+         }
+         if (!hit)
+            return unsupported(p, "function constant spec index %u does not match any declared function constant",
+                               e->index);
+         unsigned bits = 0, comps = 0;
+         bool is_float = false, is_bool = false;
+         if (!fc_type_layout(hit->type_name, &bits, &comps, &is_float, &is_bool))
+            return unsupported(p, "unsupported function constant type '%s' at index %u",
+                               hit->type_name, e->index);
+         const unsigned expect_bytes = comps * (bits / 8u);
+         if (expect_bytes == 0 || expect_bytes > sizeof hit->value || e->byte_size != expect_bytes)
+            return unsupported(p, "function constant index %u byte size %u disagrees with AIR type '%s' (%u B)",
+                               e->index, e->byte_size, hit->type_name, expect_bytes);
+         if (!fc_abi_type_matches(e->data_type, bits, comps, is_float, is_bool))
+            return unsupported(p, "function constant index %u data_type %u disagrees with AIR type '%s'",
+                               e->index, e->data_type, hit->type_name);
+         memcpy(hit->value, e->value, expect_bytes);
+         if (is_bool) {
+            for (unsigned b = 0; b < expect_bytes; b++)
+               hit->value[b] = hit->value[b] ? 1u : 0u;
+         }
+         hit->size = expect_bytes;
+         hit->specialized = true;
+         hit->is_defined = true;
+      }
+      return true;
+   }
+
+   const char *spec = (p->fc_spec_str && p->fc_spec_str[0]) ? p->fc_spec_str : getenv("NULLARC_AIR_FC_SPEC");
    if (spec && *spec) {
       const char *s = spec;
       while (*s) {
@@ -12331,6 +12409,9 @@ air_nir_compile_text(const char *ll, const air_nir_opts *opts, air_nir_shader **
    p.stage = opts->stage;
    p.allow_textures = (opts->flags & AIR_NIR_OPT_ALLOW_TEXTURES) != 0u;
    p.allow_graphics = (opts->flags & AIR_NIR_OPT_ALLOW_GRAPHICS) != 0u;
+   p.fc_specs = opts->fc_specs;
+   p.fc_spec_count = opts->fc_spec_count;
+   p.fc_spec_str = opts->fc_spec_str;
    split_lines(&p, ll);
 
    if (!read_function_constants(&p))

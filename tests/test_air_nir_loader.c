@@ -55,8 +55,13 @@ static void clear_env(void)
     unsetenv("NVMTL_COMPUTE_BACKEND");
     unsetenv("NVMTL_AIR_COMPILER");
     unsetenv("NVMTL_AIR_COMPILER_TEX");
+    unsetenv("NVMTL_AIR_COMPILER_PHASE15");
+    unsetenv("NVMTL_AIR_COMPILER_FC");
+    unsetenv("NVMTL_AIR_COMPILER_ARGBUF");
+    unsetenv("NVMTL_AIR_COMPILER_TEX3D");
     unsetenv("NVMTL_AIR_GRAPHICS_COMPILER");
     unsetenv("NVMTL_AIR_NIR_DYLIB");
+    unsetenv("NULLARC_AIR_FC_SPEC");
 }
 
 static void set_env(const char *backend, const char *compiler, const char *dylib)
@@ -1259,6 +1264,261 @@ static void test_texture2d_array_layout_slot_validation(void)
     CHECK_EQ_U32(nvmtl_air_nir_get_layout(&b.c, &l, err, sizeof err), NVMTL_AIR_NIR_ERR_LAYOUT);
 }
 
+static void test_phase15_selection_rules(void)
+{
+    /* Master switch NVMTL_AIR_COMPILER_PHASE15: strict exact "1" only. */
+    CHECK_EQ_U32(nvmtl_air_nir_phase15_selected(NULL), 0);
+    CHECK_EQ_U32(nvmtl_air_nir_phase15_selected(""), 0);
+    CHECK_EQ_U32(nvmtl_air_nir_phase15_selected("0"), 0);
+    CHECK_EQ_U32(nvmtl_air_nir_phase15_selected("true"), 0);
+    CHECK_EQ_U32(nvmtl_air_nir_phase15_selected("1 "), 0);
+    CHECK_EQ_U32(nvmtl_air_nir_phase15_selected("1"), 1);
+
+    /* Granular flags: default OFF, master switch enables all 3, granular "1" enables independently,
+     * granular "0" overrides master switch OFF. */
+    CHECK_EQ_U32(nvmtl_air_nir_fc_selected(NULL, NULL), 0);
+    CHECK_EQ_U32(nvmtl_air_nir_argbuf_selected(NULL, NULL), 0);
+    CHECK_EQ_U32(nvmtl_air_nir_tex3d_selected(NULL, NULL), 0);
+
+    CHECK_EQ_U32(nvmtl_air_nir_fc_selected("1", NULL), 1);
+    CHECK_EQ_U32(nvmtl_air_nir_argbuf_selected("1", NULL), 1);
+    CHECK_EQ_U32(nvmtl_air_nir_tex3d_selected("1", NULL), 1);
+
+    CHECK_EQ_U32(nvmtl_air_nir_fc_selected("1", "0"), 0);
+    CHECK_EQ_U32(nvmtl_air_nir_argbuf_selected("1", "0"), 0);
+    CHECK_EQ_U32(nvmtl_air_nir_tex3d_selected("1", "0"), 0);
+
+    CHECK_EQ_U32(nvmtl_air_nir_fc_selected(NULL, "1"), 1);
+    CHECK_EQ_U32(nvmtl_air_nir_fc_selected("0", "1"), 1);
+    CHECK_EQ_U32(nvmtl_air_nir_argbuf_selected(NULL, "1"), 1);
+    CHECK_EQ_U32(nvmtl_air_nir_tex3d_selected(NULL, "1"), 1);
+
+    CHECK_EQ_U32(nvmtl_air_nir_fc_selected(NULL, "true"), 0);
+    CHECK_EQ_U32(nvmtl_air_nir_argbuf_selected("0", "1 "), 0);
+    CHECK_EQ_U32(nvmtl_air_nir_tex3d_selected("true", "10"), 0);
+}
+
+static void test_phase15_fc_metal_marshaling(void)
+{
+    CHECK_EQ_U32(nvmtl_air_nir_fc_type_from_mtl_datatype(53u), NULLARC_AIR_NIR_FC_TYPE_BOOL);
+    CHECK_EQ_U32(nvmtl_air_nir_fc_type_from_mtl_datatype(3u), NULLARC_AIR_NIR_FC_TYPE_FLOAT);
+    CHECK_EQ_U32(nvmtl_air_nir_fc_type_from_mtl_datatype(6u), NULLARC_AIR_NIR_FC_TYPE_FLOAT4);
+    CHECK_EQ_U32(nvmtl_air_nir_fc_type_from_mtl_datatype(16u), NULLARC_AIR_NIR_FC_TYPE_HALF);
+    CHECK_EQ_U32(nvmtl_air_nir_fc_type_from_mtl_datatype(29u), NULLARC_AIR_NIR_FC_TYPE_INT32);
+    CHECK_EQ_U32(nvmtl_air_nir_fc_type_from_mtl_datatype(33u), NULLARC_AIR_NIR_FC_TYPE_UINT32);
+    CHECK_EQ_U32(nvmtl_air_nir_fc_type_from_mtl_datatype(81u), NULLARC_AIR_NIR_FC_TYPE_INT64);
+    CHECK_EQ_U32(nvmtl_air_nir_fc_type_from_mtl_datatype(85u), NULLARC_AIR_NIR_FC_TYPE_UINT64);
+    /* Unsupported MTLDataType values (None/Struct/Matrix/Texture/BFloat) fail closed -> NONE (0). */
+    CHECK_EQ_U32(nvmtl_air_nir_fc_type_from_mtl_datatype(0u), NULLARC_AIR_NIR_FC_TYPE_NONE);
+    CHECK_EQ_U32(nvmtl_air_nir_fc_type_from_mtl_datatype(1u), NULLARC_AIR_NIR_FC_TYPE_NONE);
+    CHECK_EQ_U32(nvmtl_air_nir_fc_type_from_mtl_datatype(7u), NULLARC_AIR_NIR_FC_TYPE_NONE);
+    CHECK_EQ_U32(nvmtl_air_nir_fc_type_from_mtl_datatype(58u), NULLARC_AIR_NIR_FC_TYPE_NONE);
+    CHECK_EQ_U32(nvmtl_air_nir_fc_type_from_mtl_datatype(121u), NULLARC_AIR_NIR_FC_TYPE_NONE);
+
+    CHECK_EQ_U32(nvmtl_air_nir_fc_type_bytes(NULLARC_AIR_NIR_FC_TYPE_BOOL), 1u);
+    CHECK_EQ_U32(nvmtl_air_nir_fc_type_bytes(NULLARC_AIR_NIR_FC_TYPE_HALF), 2u);
+    CHECK_EQ_U32(nvmtl_air_nir_fc_type_bytes(NULLARC_AIR_NIR_FC_TYPE_FLOAT), 4u);
+    CHECK_EQ_U32(nvmtl_air_nir_fc_type_bytes(NULLARC_AIR_NIR_FC_TYPE_FLOAT4), 16u);
+    CHECK_EQ_U32(nvmtl_air_nir_fc_type_bytes(NULLARC_AIR_NIR_FC_TYPE_UINT64), 8u);
+    CHECK_EQ_U32(nvmtl_air_nir_fc_type_bytes(NULLARC_AIR_NIR_FC_TYPE_NONE), 0u);
+
+    uint8_t bval = 0xFFu;
+    float fval = 2.5f;
+    uint32_t indices[2] = { 0u, 1u };
+    uint32_t dtypes[2] = { 53u, 3u }; /* MTLDataTypeBool, MTLDataTypeFloat */
+    uint32_t sizes[2] = { 1u, 4u };
+    const uint8_t *pays[2] = { &bval, (const uint8_t *)&fval };
+    nullarc_air_nir_fc_spec_t specs[4];
+    uint32_t out_n = 0;
+    char err[256] = {0};
+
+    CHECK_EQ_U32(nvmtl_air_nir_fc_marshal_metal(indices, dtypes, sizes, pays, 2u, specs, 4u, &out_n, err, sizeof err),
+                 NVMTL_AIR_NIR_OK);
+    CHECK_EQ_U32(out_n, 2u);
+    CHECK_EQ_U32(specs[0].index, 0u);
+    CHECK_EQ_U32(specs[0].data_type, NULLARC_AIR_NIR_FC_TYPE_BOOL);
+    CHECK_EQ_U32(specs[0].byte_size, 1u);
+    CHECK_EQ_U32(specs[0].value[0], 1u); /* BOOL normalized 0xFF -> 1 */
+    CHECK_EQ_U32(specs[1].index, 1u);
+    CHECK_EQ_U32(specs[1].data_type, NULLARC_AIR_NIR_FC_TYPE_FLOAT);
+    CHECK_EQ_U32(specs[1].byte_size, 4u);
+    float fback = 0.0f;
+    memcpy(&fback, specs[1].value, 4u);
+    CHECK(fback == 2.5f);
+
+    /* Fail-closed refusals: unsupported type, byte_size mismatch, duplicate index, NULL payload. */
+    uint32_t bad_dtypes[2] = { 58u, 3u };
+    CHECK_EQ_U32(nvmtl_air_nir_fc_marshal_metal(indices, bad_dtypes, sizes, pays, 2u, specs, 4u, &out_n, err, sizeof err),
+                 NVMTL_AIR_NIR_ERR_UNSUPPORTED);
+    uint32_t bad_sizes[2] = { 4u, 4u };
+    CHECK_EQ_U32(nvmtl_air_nir_fc_marshal_metal(indices, dtypes, bad_sizes, pays, 2u, specs, 4u, &out_n, err, sizeof err),
+                 NVMTL_AIR_NIR_ERR_UNSUPPORTED);
+    uint32_t dup_indices[2] = { 1u, 1u };
+    CHECK_EQ_U32(nvmtl_air_nir_fc_marshal_metal(dup_indices, dtypes, sizes, pays, 2u, specs, 4u, &out_n, err, sizeof err),
+                 NVMTL_AIR_NIR_ERR_UNSUPPORTED);
+    const uint8_t *null_pays[2] = { &bval, NULL };
+    CHECK_EQ_U32(nvmtl_air_nir_fc_marshal_metal(indices, dtypes, sizes, null_pays, 2u, specs, 4u, &out_n, err, sizeof err),
+                 NVMTL_AIR_NIR_ERR_UNSUPPORTED);
+}
+
+static void test_phase15_opt_in_unblocks_and_unsupported_stays_closed(void)
+{
+    nvmtl_air_nir_telemetry t;
+    nvmtl_air_nir_compiled c;
+    nullarc_air_nir_graphics_result_t gr;
+    nvmtl_air_nir_opts opts = make_opts(16, 16, 1);
+    nvmtl_air_nir_graphics_opts gopts;
+    char err[256];
+
+    static const char fc_ll[] = "define void @k() { ret void }\n; !air.function_constants = !{}\n";
+    static const char ab_ll[] = "define void @k() { ret void }\n; !\"air.indirect_buffer\"\n";
+    static const char t3d_ll[] = "define void @k() { ret void }\n; texture3d<float, access::sample>\n";
+    static const char tcube_ll[] = "define void @k() { ret void }\n; texturecube<float, access::sample>\n";
+    static const char arr2d_ll[] = "define void @k() { ret void }\n; array_ref<texture2d<float, sample>>\n";
+    static const char *const always_unsupported[] = {
+        "define void @k() { ret void }\n; !\"air.clip_distance\"\n",
+        "define void @k() { ret void }\n; !\"air.render_target_array_index\"\n",
+        "define void @k() { ret void }\n; !\"air.viewport_array_index\"\n",
+        "define void @k() { ret void }\n; call void @air.intersect.triangle()\n",
+        "define void @k() { ret void }\n; !\"acceleration_structure\"\n",
+        "define void @k() { ret void }\n; !air.mesh = !{}\n",
+        "define void @k() { ret void }\n; !air.object = !{}\n",
+        "define void @k() { ret void }\n; !\"air.patch\"\n",
+        "define void @k() { ret void }\n; texturecube_array<float, access::sample>\n",
+        "define void @k() { ret void }\n; texture1d<float, access::sample>\n",
+        "define void @k() { ret void }\n; texture2d_ms<float, access::read>\n",
+        "define void @k() { ret void }\n; texture_buffer<float, access::read>\n",
+        "define void @k() { ret void }\n; array_ref<texture3d<float, sample>>\n",
+    };
+
+    /* Granular FC=1: unblocks ONLY FC (reaches dlopen); ArgBuf and 3D stay refused pre-dlopen. */
+    clear_env();
+    nvmtl_air_nir_loader_reset();
+    nvmtl_air_nir_telemetry_reset();
+    set_env("native", "nir", "/nonexistent/nullarc-phase15-fc.dylib");
+    setenv("NVMTL_AIR_COMPILER_FC", "1", 1);
+    opts.flags = 0u;
+    CHECK_EQ_U32(nvmtl_air_nir_compile(fc_ll, &opts, &c, err, sizeof err), NVMTL_AIR_NIR_ERR_DLOPEN);
+    CHECK_EQ_U32(nvmtl_air_nir_compile(ab_ll, &opts, &c, err, sizeof err), NVMTL_AIR_NIR_ERR_UNSUPPORTED);
+    CHECK_EQ_U32(nvmtl_air_nir_compile(t3d_ll, &opts, &c, err, sizeof err), NVMTL_AIR_NIR_ERR_UNSUPPORTED);
+    nvmtl_air_nir_telemetry_get(&t);
+    CHECK_EQ_U64(t.dlopen_failures, 1u);
+    CHECK_EQ_U64(t.unsupported_fallbacks, 2u);
+    CHECK_EQ_U64(t.compile_failures, 0u);
+
+    /* Granular ARGBUF=1: unblocks ONLY ArgBuf. */
+    clear_env();
+    nvmtl_air_nir_loader_reset();
+    nvmtl_air_nir_telemetry_reset();
+    set_env("native", "nir", "/nonexistent/nullarc-phase15-ab.dylib");
+    setenv("NVMTL_AIR_COMPILER_ARGBUF", "1", 1);
+    CHECK_EQ_U32(nvmtl_air_nir_compile(ab_ll, &opts, &c, err, sizeof err), NVMTL_AIR_NIR_ERR_DLOPEN);
+    CHECK_EQ_U32(nvmtl_air_nir_compile(fc_ll, &opts, &c, err, sizeof err), NVMTL_AIR_NIR_ERR_UNSUPPORTED);
+    CHECK_EQ_U32(nvmtl_air_nir_compile(t3d_ll, &opts, &c, err, sizeof err), NVMTL_AIR_NIR_ERR_UNSUPPORTED);
+
+    /* Granular TEX3D=1: unblocks 3D, Cube, array_ref<texture2d<...>> (including FLAG_TEXTURE), keeps FC/ArgBuf closed. */
+    clear_env();
+    nvmtl_air_nir_loader_reset();
+    nvmtl_air_nir_telemetry_reset();
+    set_env("native", "nir", "/nonexistent/nullarc-phase15-tex3d.dylib");
+    setenv("NVMTL_AIR_COMPILER_TEX3D", "1", 1);
+    opts.flags = NVMTL_AIR_NIR_FLAG_TEXTURE;
+    CHECK_EQ_U32(nvmtl_air_nir_compile(t3d_ll, &opts, &c, err, sizeof err), NVMTL_AIR_NIR_ERR_DLOPEN);
+    CHECK_EQ_U32(nvmtl_air_nir_compile(tcube_ll, &opts, &c, err, sizeof err), NVMTL_AIR_NIR_ERR_DLOPEN);
+    CHECK_EQ_U32(nvmtl_air_nir_compile(arr2d_ll, &opts, &c, err, sizeof err), NVMTL_AIR_NIR_ERR_DLOPEN);
+    CHECK_EQ_U32(nvmtl_air_nir_compile(fc_ll, &opts, &c, err, sizeof err), NVMTL_AIR_NIR_ERR_UNSUPPORTED);
+    CHECK_EQ_U32(nvmtl_air_nir_compile(ab_ll, &opts, &c, err, sizeof err), NVMTL_AIR_NIR_ERR_UNSUPPORTED);
+
+    /* Master switch PHASE15=1: unblocks FC, ArgBuf, 3D/Cube/array_ref<texture2d<...>>, while ALWAYS
+     * failing closed pre-dlopen on genuinely unsupported features and malformed FC specs. */
+    clear_env();
+    nvmtl_air_nir_loader_reset();
+    nvmtl_air_nir_telemetry_reset();
+    set_env("native", "nir", "/nonexistent/nullarc-phase15-all.dylib");
+    setenv("NVMTL_AIR_COMPILER_PHASE15", "1", 1);
+    opts.flags = NVMTL_AIR_NIR_FLAG_TEXTURE;
+    CHECK_EQ_U32(nvmtl_air_nir_compile(fc_ll, &opts, &c, err, sizeof err), NVMTL_AIR_NIR_ERR_DLOPEN);
+    CHECK_EQ_U32(nvmtl_air_nir_compile(ab_ll, &opts, &c, err, sizeof err), NVMTL_AIR_NIR_ERR_DLOPEN);
+    CHECK_EQ_U32(nvmtl_air_nir_compile(t3d_ll, &opts, &c, err, sizeof err), NVMTL_AIR_NIR_ERR_DLOPEN);
+    CHECK_EQ_U32(nvmtl_air_nir_compile(tcube_ll, &opts, &c, err, sizeof err), NVMTL_AIR_NIR_ERR_DLOPEN);
+    CHECK_EQ_U32(nvmtl_air_nir_compile(arr2d_ll, &opts, &c, err, sizeof err), NVMTL_AIR_NIR_ERR_DLOPEN);
+
+    /* Granular disable override: PHASE15=1 + FC=0 keeps FC closed. */
+    setenv("NVMTL_AIR_COMPILER_FC", "0", 1);
+    CHECK_EQ_U32(nvmtl_air_nir_compile(fc_ll, &opts, &c, err, sizeof err), NVMTL_AIR_NIR_ERR_UNSUPPORTED);
+    unsetenv("NVMTL_AIR_COMPILER_FC");
+
+    /* Malformed FC spec array fails closed pre-dlopen even under PHASE15=1. */
+    nullarc_air_nir_fc_spec_t bad_fc;
+    memset(&bad_fc, 0, sizeof bad_fc);
+    bad_fc.index = 0u;
+    bad_fc.data_type = NULLARC_AIR_NIR_FC_TYPE_FLOAT;
+    bad_fc.byte_size = 1u; /* disagrees with FLOAT (4 B) */
+    CHECK_EQ_U32(nvmtl_air_nir_compile_ex(fc_ll, &opts, &bad_fc, 1u, NULL, &c, err, sizeof err),
+                 NVMTL_AIR_NIR_ERR_UNSUPPORTED);
+    bad_fc.byte_size = 4u;
+    bad_fc.reserved = 1u; /* non-zero reserved */
+    CHECK_EQ_U32(nvmtl_air_nir_compile_ex(fc_ll, &opts, &bad_fc, 1u, NULL, &c, err, sizeof err),
+                 NVMTL_AIR_NIR_ERR_UNSUPPORTED);
+
+    /* Every genuinely unsupported AIR feature fails closed pre-dlopen even under PHASE15=1 (compute + graphics). */
+    nvmtl_air_nir_telemetry_reset();
+    for (size_t i = 0; i < sizeof always_unsupported / sizeof always_unsupported[0]; i++) {
+        CHECK_EQ_U32(nvmtl_air_nir_compile(always_unsupported[i], &opts, &c, err, sizeof err),
+                     NVMTL_AIR_NIR_ERR_UNSUPPORTED);
+    }
+    nvmtl_air_nir_telemetry_get(&t);
+    CHECK_EQ_U64(t.unsupported_fallbacks, sizeof always_unsupported / sizeof always_unsupported[0]);
+    CHECK_EQ_U64(t.dlopen_failures, 0u);
+    CHECK_EQ_U64(t.compile_failures, 0u);
+
+    /* Graphics path under PHASE15=1: FC, ArgBuf, 3D/Cube unblock to dlopen; unsupported features stay closed. */
+    setenv("NVMTL_AIR_GRAPHICS_COMPILER", "nir", 1);
+    memset(&gopts, 0, sizeof gopts);
+    gopts.stage = NULLARC_AIR_NIR_STAGE_FRAGMENT;
+    gopts.wave_size = 32u;
+    gopts.flags = NULLARC_AIR_NIR_GFX_FLAG_ALLOW_TEXTURES;
+    CHECK_EQ_U32(nvmtl_air_nir_compile_graphics(fc_ll, &gopts, &gr, err, sizeof err), NVMTL_AIR_NIR_ERR_DLOPEN);
+    CHECK_EQ_U32(nvmtl_air_nir_compile_graphics(ab_ll, &gopts, &gr, err, sizeof err), NVMTL_AIR_NIR_ERR_DLOPEN);
+    CHECK_EQ_U32(nvmtl_air_nir_compile_graphics(t3d_ll, &gopts, &gr, err, sizeof err), NVMTL_AIR_NIR_ERR_DLOPEN);
+    CHECK_EQ_U32(nvmtl_air_nir_compile_graphics(tcube_ll, &gopts, &gr, err, sizeof err), NVMTL_AIR_NIR_ERR_DLOPEN);
+    for (size_t i = 0; i < sizeof always_unsupported / sizeof always_unsupported[0]; i++) {
+        CHECK_EQ_U32(nvmtl_air_nir_compile_graphics(always_unsupported[i], &gopts, &gr, err, sizeof err),
+                     NVMTL_AIR_NIR_ERR_UNSUPPORTED);
+        CHECK_EQ_U32(gr.reason, NULLARC_AIR_NIR_GFX_REASON_UNSUPPORTED_FEATURE);
+    }
+    clear_env();
+}
+
+static void test_phase15_tex3d_cube_layout_slot_validation(void)
+{
+    synthetic_shader s;
+    nvmtl_air_nir_layout l;
+    char err[256] = {0};
+
+    clear_env();
+    fill_texture_synthetic(&s);
+    s.c.tex_slots[0].kind = NVMTL_AIR_NIR_TEX_KIND_TEXTURE_3D;
+    CHECK_EQ_U32(nvmtl_air_nir_get_layout(&s.c, &l, err, sizeof err), NVMTL_AIR_NIR_ERR_LAYOUT);
+    s.c.tex_slots[0].kind = NVMTL_AIR_NIR_TEX_KIND_TEXTURE_CUBE;
+    CHECK_EQ_U32(nvmtl_air_nir_get_layout(&s.c, &l, err, sizeof err), NVMTL_AIR_NIR_ERR_LAYOUT);
+
+    setenv("NVMTL_AIR_COMPILER_TEX3D", "1", 1);
+    s.c.tex_slots[0].kind = NVMTL_AIR_NIR_TEX_KIND_TEXTURE_3D;
+    s.c.has_tex3d_or_cube = 1u;
+    CHECK_EQ_U32(nvmtl_air_nir_get_layout(&s.c, &l, err, sizeof err), NVMTL_AIR_NIR_OK);
+    CHECK_EQ_U32(l.tex_slots[0].kind, NVMTL_AIR_NIR_TEX_KIND_TEXTURE_3D);
+    CHECK_EQ_U32(l.has_tex3d_or_cube, 1u);
+
+    s.c.tex_slots[0].kind = NVMTL_AIR_NIR_TEX_KIND_TEXTURE_CUBE;
+    CHECK_EQ_U32(nvmtl_air_nir_get_layout(&s.c, &l, err, sizeof err), NVMTL_AIR_NIR_OK);
+    CHECK_EQ_U32(l.tex_slots[0].kind, NVMTL_AIR_NIR_TEX_KIND_TEXTURE_CUBE);
+
+    s.c.tex_slots[0].kind = 5u; /* unknown kind always rejected */
+    CHECK_EQ_U32(nvmtl_air_nir_get_layout(&s.c, &l, err, sizeof err), NVMTL_AIR_NIR_ERR_LAYOUT);
+    clear_env();
+}
+
 static int unit_main(void)
 {
     clear_env();
@@ -1280,6 +1540,10 @@ static int unit_main(void)
     test_texture_desc_table_validation();
     test_texture2d_array_layout_slot_validation();
     test_graphics_selection_and_fail_closed_defaults();
+    test_phase15_selection_rules();
+    test_phase15_fc_metal_marshaling();
+    test_phase15_opt_in_unblocks_and_unsupported_stays_closed();
+    test_phase15_tex3d_cube_layout_slot_validation();
     clear_env();
     if (g_failures) {
         fprintf(stderr, "test_air_nir_loader: %d/%d checks FAILED\n", g_failures, g_checks);
@@ -1313,7 +1577,93 @@ static const char *layout_name(uint32_t abi)
     return abi == NULLARC_AIR_NIR_LAYOUT_ARG_TABLE ? "arg-table" : "direct";
 }
 
-static int compile_main(const char *path, uint32_t tgx, uint32_t tgy, uint32_t tgz, uint32_t req_flags, int dump_isa)
+/* Parse `--fc-metal=<idx>:<mtl_dtype>:<val>[,...]` and marshal through nvmtl_air_nir_fc_marshal_metal().
+ * Supported scalar test encodings: 53 (Bool), 3 (Float), 29 (Int), 33 (UInt), 45 (Char), 49 (UChar),
+ * 37 (Short), 41 (UShort), 81 (Long), 85 (ULong), or any unknown dtype to test fail-closed refusal. */
+static int parse_fc_metal_arg(const char *arg, nullarc_air_nir_fc_spec_t *out_specs, uint32_t max_specs,
+                              uint32_t *out_count, char *err, size_t err_len)
+{
+    *out_count = 0;
+    if (!arg || !arg[0])
+        return NVMTL_AIR_NIR_OK;
+    uint32_t indices[32];
+    uint32_t dtypes[32];
+    uint32_t sizes[32];
+    uint8_t storage[32][32];
+    const uint8_t *pays[32];
+    size_t n = 0;
+
+    const char *p = arg;
+    while (*p) {
+        if (n >= 32u) {
+            snprintf(err, err_len, "too many --fc-metal entries");
+            return NVMTL_AIR_NIR_ERR_ARG;
+        }
+        const char *comma = strchr(p, ',');
+        char seg[128];
+        size_t slen = comma ? (size_t)(comma - p) : strlen(p);
+        if (slen == 0 || slen >= sizeof seg) {
+            snprintf(err, err_len, "malformed --fc-metal entry");
+            return NVMTL_AIR_NIR_ERR_ARG;
+        }
+        memcpy(seg, p, slen);
+        seg[slen] = 0;
+
+        char *c1 = strchr(seg, ':');
+        char *c2 = c1 ? strchr(c1 + 1, ':') : NULL;
+        if (!c1 || !c2) {
+            snprintf(err, err_len, "--fc-metal entry expected idx:mtl_dtype:val");
+            return NVMTL_AIR_NIR_ERR_ARG;
+        }
+        *c1 = 0;
+        *c2 = 0;
+        const uint32_t idx = (uint32_t)strtoul(seg, NULL, 10);
+        const uint32_t dt = (uint32_t)strtoul(c1 + 1, NULL, 10);
+        const char *vstr = c2 + 1;
+        memset(storage[n], 0, sizeof storage[n]);
+        uint32_t sz = 4u;
+        if (dt == 53u) {
+            uint8_t b = (strcmp(vstr, "true") == 0 || strtol(vstr, NULL, 0) != 0) ? 1u : 0u;
+            storage[n][0] = b;
+            sz = 1u;
+        } else if (dt == 45u || dt == 49u) {
+            storage[n][0] = (uint8_t)strtol(vstr, NULL, 0);
+            sz = 1u;
+        } else if (dt == 37u || dt == 41u) {
+            uint16_t u16 = (uint16_t)strtol(vstr, NULL, 0);
+            memcpy(storage[n], &u16, 2u);
+            sz = 2u;
+        } else if (dt == 3u) {
+            float fv = strtof(vstr, NULL);
+            memcpy(storage[n], &fv, 4u);
+            sz = 4u;
+        } else if (dt == 29u || dt == 33u) {
+            uint32_t u32 = (uint32_t)strtoul(vstr, NULL, 0);
+            memcpy(storage[n], &u32, 4u);
+            sz = 4u;
+        } else if (dt == 81u || dt == 85u) {
+            uint64_t u64 = (uint64_t)strtoull(vstr, NULL, 0);
+            memcpy(storage[n], &u64, 8u);
+            sz = 8u;
+        } else {
+            uint32_t u32 = (uint32_t)strtoul(vstr, NULL, 0);
+            memcpy(storage[n], &u32, 4u);
+            sz = 4u;
+        }
+        indices[n] = idx;
+        dtypes[n] = dt;
+        sizes[n] = sz;
+        pays[n] = storage[n];
+        n++;
+        if (!comma) break;
+        p = comma + 1;
+    }
+    return nvmtl_air_nir_fc_marshal_metal(indices, dtypes, sizes, pays, n,
+                                          out_specs, max_specs, out_count, err, err_len);
+}
+
+static int compile_main(const char *path, uint32_t tgx, uint32_t tgy, uint32_t tgz, uint32_t req_flags,
+                        int dump_isa, const char *fc_spec_str, const char *fc_metal_arg)
 {
     nvmtl_air_nir_telemetry t;
     nvmtl_air_nir_compiled c;
@@ -1325,13 +1675,27 @@ static int compile_main(const char *path, uint32_t tgx, uint32_t tgy, uint32_t t
     nvmtl_air_nir_loader_reset();
     nvmtl_air_nir_telemetry_reset();
 
+    nullarc_air_nir_fc_spec_t fc_specs[32];
+    uint32_t fc_spec_count = 0u;
+    if (fc_metal_arg && fc_metal_arg[0]) {
+        const int mrc = parse_fc_metal_arg(fc_metal_arg, fc_specs, 32u, &fc_spec_count, err, sizeof err);
+        if (mrc != NVMTL_AIR_NIR_OK) {
+            printf("STATUS rc=%d name=%s isa_bytes=0 diag=%s\n", mrc, nvmtl_air_nir_status_name(mrc),
+                   err[0] ? err : "fc-marshal-failed");
+            return 1;
+        }
+    }
+
     char *ll = read_file(path);
     if (!ll) {
         printf("STATUS rc=%d name=fixture-read-error isa_bytes=0\n", NVMTL_AIR_NIR_ERR_ARG);
         return 1;
     }
     memset(&c, 0, sizeof c);
-    const int rc = nvmtl_air_nir_compile(ll, &opts, &c, err, sizeof err);
+    const int rc = (fc_spec_count > 0u || (fc_spec_str && fc_spec_str[0]))
+        ? nvmtl_air_nir_compile_ex(ll, &opts, fc_spec_count ? fc_specs : NULL, fc_spec_count, fc_spec_str,
+                                   &c, err, sizeof err)
+        : nvmtl_air_nir_compile(ll, &opts, &c, err, sizeof err);
     free(ll);
     nvmtl_air_nir_telemetry_get(&t);
     if (rc != NVMTL_AIR_NIR_OK) {
@@ -1452,12 +1816,14 @@ static int compile_main(const char *path, uint32_t tgx, uint32_t tgy, uint32_t t
     printf("STATUS rc=%d name=%s isa_bytes=%zu instructions=%u vgprs=%u sgprs=%u lds=%u "
            "rsrc1=0x%08X rsrc2=0x%08X rsrc3=0x%08X user_sgpr=%u scratch=%u layout=%s "
            "n_buffers=%u n_scalars=%u n_slots=%u arg_buffer_bytes=%u layout_valid=%u "
-           "has_textures=%u n_textures=%u n_samplers=%u desc_sgpr=0x%X desc_bytes=%u bindings=%s "
+           "has_textures=%u n_textures=%u n_samplers=%u desc_sgpr=0x%X desc_bytes=%u "
+           "has_argbuf=%u argbuf_mask=0x%X has_tex3d_or_cube=%u bindings=%s "
            "layout_ok=%d pm4_rc=%d ib_dwords=%zu ib_checks_ok=%d diag=%s\n",
            rc, nvmtl_air_nir_status_name(rc), c.isa_bytes, c.instructions, c.vgprs, c.sgprs, c.lds_bytes,
            c.rsrc1, c.rsrc2, c.rsrc3, c.user_sgpr_count, c.scratch_bytes_per_wave, layout_name(c.arg_abi),
            c.n_buffers, c.n_scalars, c.n_arg_slots, c.arg_buffer_bytes, c.layout_valid,
-           c.has_textures, c.n_textures, c.n_samplers, c.desc_table_sgpr_offset, c.desc_table_bytes, bindings,
+           c.has_textures, c.n_textures, c.n_samplers, c.desc_table_sgpr_offset, c.desc_table_bytes,
+           c.has_argbuf, c.argbuf_mask, c.has_tex3d_or_cube, bindings,
            layout_ok, (int)ist, ib_dwords,
            ib_checks_ok, ierr[0] ? ierr : (perr[0] ? perr : "none"));
     printf("TELEMETRY attempts=%llu hits=%llu fallbacks=%llu dlopen_ok=%llu dlopen_failures=%llu "
@@ -1479,7 +1845,8 @@ static int compile_main(const char *path, uint32_t tgx, uint32_t tgy, uint32_t t
     return (rc == 0 && layout_ok && ib_checks_ok && ib_dwords > 0) ? 0 : 1;
 }
 
-static int compile_graphics_main(const char *path, const char *stage_str, uint32_t flags, int dump_isa)
+static int compile_graphics_main(const char *path, const char *stage_str, uint32_t flags, int dump_isa,
+                                 const char *fc_spec_str, const char *fc_metal_arg)
 {
     nvmtl_air_nir_telemetry t;
     nullarc_air_nir_graphics_result_t r;
@@ -1500,6 +1867,18 @@ static int compile_graphics_main(const char *path, const char *stage_str, uint32
     nvmtl_air_nir_loader_reset();
     nvmtl_air_nir_telemetry_reset();
 
+    nullarc_air_nir_fc_spec_t fc_specs[32];
+    uint32_t fc_spec_count = 0u;
+    if (fc_metal_arg && fc_metal_arg[0]) {
+        const int mrc = parse_fc_metal_arg(fc_metal_arg, fc_specs, 32u, &fc_spec_count, err, sizeof err);
+        if (mrc != NVMTL_AIR_NIR_OK) {
+            printf("GFX_STATUS rc=%d reason=%u reason_name=unsupported_feature isa_bytes=0 diag=%s\n",
+                   mrc, (unsigned)NULLARC_AIR_NIR_GFX_REASON_UNSUPPORTED_FEATURE,
+                   err[0] ? err : "fc-marshal-failed");
+            return 1;
+        }
+    }
+
     char *ll = read_file(path);
     if (!ll) {
         printf("GFX_STATUS rc=%d reason=%u reason_name=fixture-read-error isa_bytes=0\n",
@@ -1507,7 +1886,10 @@ static int compile_graphics_main(const char *path, const char *stage_str, uint32
         return 1;
     }
 
-    const int rc = nvmtl_air_nir_compile_graphics(ll, &gopts, &r, err, sizeof err);
+    const int rc = (fc_spec_count > 0u || (fc_spec_str && fc_spec_str[0]))
+        ? nvmtl_air_nir_compile_graphics_ex(ll, &gopts, fc_spec_count ? fc_specs : NULL, fc_spec_count,
+                                            fc_spec_str, &r, err, sizeof err)
+        : nvmtl_air_nir_compile_graphics(ll, &gopts, &r, err, sizeof err);
     free(ll);
     nvmtl_air_nir_telemetry_get(&t);
 
@@ -1678,16 +2060,22 @@ int main(int argc, char **argv)
 {
     if (argc >= 2 && strcmp(argv[1], "--compile") == 0) {
         if (argc < 6) {
-            fprintf(stderr, "usage: %s --compile <fixture.ll> <tgx> <tgy> <tgz> [--tex-flag] [--dump-isa]\n", argv[0]);
+            fprintf(stderr, "usage: %s --compile <fixture.ll> <tgx> <tgy> <tgz> [--tex-flag] [--dump-isa] [--fc-spec=S] [--fc-metal=M]\n", argv[0]);
             return 2;
         }
         uint32_t req_flags = 0u;
         int dump_isa = 0;
+        const char *fc_spec_str = NULL;
+        const char *fc_metal = NULL;
         for (int i = 6; i < argc; i++) {
             if (strcmp(argv[i], "--tex-flag") == 0)
                 req_flags |= NVMTL_AIR_NIR_FLAG_TEXTURE;
             else if (strcmp(argv[i], "--dump-isa") == 0)
                 dump_isa = 1;
+            else if (strncmp(argv[i], "--fc-spec=", 10) == 0)
+                fc_spec_str = argv[i] + 10;
+            else if (strncmp(argv[i], "--fc-metal=", 11) == 0)
+                fc_metal = argv[i] + 11;
             else {
                 fprintf(stderr, "unknown flag: %s\n", argv[i]);
                 return 2;
@@ -1695,27 +2083,33 @@ int main(int argc, char **argv)
         }
         return compile_main(argv[2], (uint32_t)strtoul(argv[3], NULL, 10),
                             (uint32_t)strtoul(argv[4], NULL, 10), (uint32_t)strtoul(argv[5], NULL, 10),
-                            req_flags, dump_isa);
+                            req_flags, dump_isa, fc_spec_str, fc_metal);
     }
     if (argc >= 2 && strcmp(argv[1], "--compile-graphics") == 0) {
         if (argc < 4) {
-            fprintf(stderr, "usage: %s --compile-graphics <fixture.ll> <vertex|fragment> [--allow-textures] [--dump-isa]\n",
+            fprintf(stderr, "usage: %s --compile-graphics <fixture.ll> <vertex|fragment> [--allow-textures] [--dump-isa] [--fc-spec=S] [--fc-metal=M]\n",
                     argv[0]);
             return 2;
         }
         uint32_t flags = 0u;
         int dump_isa = 0;
+        const char *fc_spec_str = NULL;
+        const char *fc_metal = NULL;
         for (int i = 4; i < argc; i++) {
             if (strcmp(argv[i], "--allow-textures") == 0)
                 flags |= NULLARC_AIR_NIR_GFX_FLAG_ALLOW_TEXTURES;
             else if (strcmp(argv[i], "--dump-isa") == 0)
                 dump_isa = 1;
+            else if (strncmp(argv[i], "--fc-spec=", 10) == 0)
+                fc_spec_str = argv[i] + 10;
+            else if (strncmp(argv[i], "--fc-metal=", 11) == 0)
+                fc_metal = argv[i] + 11;
             else {
                 fprintf(stderr, "unknown flag: %s\n", argv[i]);
                 return 2;
             }
         }
-        return compile_graphics_main(argv[2], argv[3], flags, dump_isa);
+        return compile_graphics_main(argv[2], argv[3], flags, dump_isa, fc_spec_str, fc_metal);
     }
     if (argc >= 4 && strcmp(argv[1], "--direct-dylib") == 0) {
         uint32_t flags = 0u;
