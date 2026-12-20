@@ -1673,17 +1673,29 @@ def render_release_notes(
     lines.extend(
         [
             "",
-            "## Wave 4-6 Artifact Inventory",
+            "## Wave 4-6 Final Artifact Inventory",
             "",
             "- `PhxBringup.kext` (kKextBuild=36): VCN 4K GPUVM dynamic BO (`debug.phx_vcn_gpuvm`), "
-            "SDMA0 unfreeze, GFXOFF-gated residency, single-context hang isolation.",
+            "SDMA0 unfreeze, GFXOFF-gated residency, single-context hang isolation, SMU 13.0.4 telemetry, "
+            "and the `'N48N'` ABI 1.12 direct kernel transport surface.",
             "- `PhxAccel.kext`: Gamma-2.2 logarithmic backlight (`debug.phxfb_bl_gamma`), hardware cursor "
-            "VRAM double-buffer, async zero-copy present.",
+            "VRAM double-buffer, async zero-copy present, and `IOAccelerator` clocks/temperature/power telemetry.",
             "- `SMCPhxSensor.kext`: 11 AppleSMC keys (incl. `TG0D`, `TG0P`, `PCPG`, `PG0R`) + IOAccelerator telemetry.",
             "- `NMTrust.kext` + `NMTrustList.kext`: strict AMFI CDHash parity across every staged userspace trust image.",
-            "- `NVMTLDriver.bundle`: Native Compute P1/P2B + P3B Native Blit, SPV prewarm index, Native Render G0.5/G1/G2 opt-in wiring (Graphics ABI v2, D32F/S8 `SW_MODE=24`, 2-MRT), G1b shadow profiler, and tessellation factor/bounds hang fix (PR #128).",
-            "- `libnullarc_air_nir.dylib`: Stage 3 AIR->NIR->ACO Phases 6-11 (pure-buffer 894/900 = 99.3%, 2D texture window 665/744 = 89.4% Release / 663/744 = 89.1% Debug, pure-2D 99.7%, graphics VS/PS 48/113), Graphics ABI v2, opt-in 2D texture gate.",
-            "- `libphxvcnvt.dylib` + `PhxVcnVideoDecoder.bundle`: VCN 4.0.2 cold-start CoreMedia plugin (5 clear codecs incl. `avc3`/`hev1` routing + NMXAccel-first sandbox hardening, 0 DRM fourccs).",
+            "- `NVMTLDriver.bundle`: Native Compute P0-P3 (LDS/atomics/batched indirect, quant GEMV/storage "
+            "texture), P3B Native Blit, SPV prewarm index, Native Render G0.5/G1/G2 opt-in wiring (Graphics "
+            "ABI v2, D32F/S8 `SW_MODE=24`, 2-MRT, shadow diff, multi-pass), Native Metal blit/argbuf/funcconst/"
+            "scratch/heap/sync/ICB/query/ISA-cache/device-scheduler/core-runtime, direct PhxBringup kernel "
+            "transport, unified opt-in `NVMTL_BACKEND=native` bus (default RADV unchanged), tessellation "
+            "factor/bounds hang fix (PR #128), and PR #154 VCN AV1 10-bit + P3 MSL fixes.",
+            "- `libnullarc_air_nir.dylib`: Stage 3 AIR->NIR->ACO Phases 6-14 (pure-buffer 896/900 = 99.6% "
+            "Release / 887/900 = 98.6% Debug, 2D/3D/cube texture frontend, bounded texture window 711/744 = "
+            "95.6% Release / 695/744 = 93.4% Debug, graphics VS/PS 91/113 = 80.5% Release / 86/113 = 76.1% "
+            "Debug, Function Constants + Argument Buffer/bindless frontend lowering), Graphics ABI v2, "
+            "exact 6 exports / 3 `/usr/lib` deps, opt-in 2D texture gate.",
+            "- `libphxvcnvt.dylib` + `PhxVcnVideoDecoder.bundle`: VCN 4.0.2 cold-start CoreMedia plugin (5 "
+            "clear codecs incl. `avc3`/`hev1` routing + NMXAccel-first sandbox hardening, AV1 8/10-bit "
+            "fail-closed pre-submission validation, 0 DRM fourccs, exact 18 exports).",
             "- `phx_boot_bringup`, `SSDT-DYTC-50W.aml`, `tools/recovery-rescue.sh`, `install/` scripts.",
             "",
             "## Verification",

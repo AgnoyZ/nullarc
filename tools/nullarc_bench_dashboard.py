@@ -460,6 +460,24 @@ def _to_bool(val: Any) -> bool | None:
     return None
 
 
+def _compat_status_bit_exact(status: str) -> bool | None:
+    """Map a compat-matrix case status to bit-exactness.
+
+    Only an executed PASS row is bit-exact (True); FAIL/ABORTED rows are
+    explicit correctness/status failures (False); SKIPPED/PLANNED rows were
+    not executed and remain unknown (None). This keeps documented SKIPPED
+    interactive observers (e.g. ``video_uuremote_vcn_observer`` with no active
+    remote stream) informational instead of misclassifying them as
+    ``bit_exact=False`` regressions.
+    """
+    norm = (status or "").strip().upper()
+    if norm == "PASS":
+        return True
+    if norm in ("FAIL", "ABORTED"):
+        return False
+    return None
+
+
 @dataclasses.dataclass(frozen=True)
 class BackendBenchEntry:
     workload: str
@@ -2692,12 +2710,16 @@ def _ingest_compat_matrix(raw: Mapping[str, Any], *, source_label: str, release_
             continue
 
         # Latency: prefer explicit latency_ms, fallback to wall_sec * 1000.
-        lat_ms = _to_float(metrics.get("latency_ms"))
-        if lat_ms is None and metrics.get("wall_sec") is not None:
-            ws_val = _to_float(metrics.get("wall_sec"))
-            if ws_val is not None:
-                lat_ms = round(ws_val * 1000.0, 4)
-        us_per_cb = _to_float(metrics.get("us_per_cb"))
+        # SKIPPED/PLANNED rows were not executed, so wall_sec is not a latency sample.
+        lat_ms = None
+        us_per_cb = None
+        if status.upper() not in ("SKIPPED", "PLANNED"):
+            lat_ms = _to_float(metrics.get("latency_ms"))
+            if lat_ms is None and metrics.get("wall_sec") is not None:
+                ws_val = _to_float(metrics.get("wall_sec"))
+                if ws_val is not None:
+                    lat_ms = round(ws_val * 1000.0, 4)
+            us_per_cb = _to_float(metrics.get("us_per_cb"))
 
         if case_id in _COMPAT_CASE_BACKEND_MAP:
             workload, backend = _COMPAT_CASE_BACKEND_MAP[case_id]
@@ -2712,7 +2734,7 @@ def _ingest_compat_matrix(raw: Mapping[str, Any], *, source_label: str, release_
                     us_per_cb=us_per_cb,
                     throughput=tps,
                     throughput_unit="tok/s" if tps is not None else "",
-                    bit_exact=(status == "PASS"),
+                    bit_exact=_compat_status_bit_exact(status),
                     status=status,
                     notes=str(c.get("title") or ""),
                 )
@@ -2761,7 +2783,7 @@ def _ingest_compat_matrix(raw: Mapping[str, Any], *, source_label: str, release_
                     soc_temp_c=_to_float(post.get("soc_temp_c")),
                     cpu_temp_c=_to_float(post.get("cpu_temp_c")),
                     vcn_decodes_delta=_to_int(wd.get("vcn_decodes_delta")),
-                    bit_exact=(status == "PASS"),
+                    bit_exact=_compat_status_bit_exact(status),
                     status=status,
                     notes=str(c.get("title") or ""),
                     decode_ms=_to_float(metrics.get("decode_ms")),
@@ -3620,7 +3642,11 @@ def _build_release_notes_rows(
                     "parity": (
                         f"BO drain={m.get('bo_drain')}"
                         if m.get("bo_drain") is not None
-                        else ("bit-exact" if m.get("bit_exact") else "checked")
+                        else (
+                            "skipped"
+                            if str(m.get("status") or "").upper() in ("SKIPPED", "PLANNED")
+                            else ("bit-exact" if m.get("bit_exact") else "checked")
+                        )
                     ),
                     "status": m.get("status", "PASS"),
                     "decode_fps": fps,
@@ -3785,7 +3811,7 @@ def aggregate_dashboard(
             )
         # Hard-flag explicit bit-exactness failures.
         for b in snap.backends:
-            if b.bit_exact is False or b.status.upper() == "FAIL":
+            if b.bit_exact is False or b.status.upper() in ("FAIL", "ABORTED"):
                 regressions.append(
                     RegressionFinding(
                         severity="FAIL",
@@ -4076,8 +4102,10 @@ def aggregate_dashboard(
                 )
 
         # Wave 6: VCN media status/integrity & GPUVM BO drain.
+        # SKIPPED/PLANNED rows carry bit_exact=None and are informational; only
+        # executed failures (FAIL/ABORTED or an explicit bit-exact mismatch) gate.
         for m in snap.media:
-            if m.status.upper() == "FAIL" or m.bit_exact is False:
+            if m.status.upper() in ("FAIL", "ABORTED") or m.bit_exact is False:
                 regressions.append(
                     RegressionFinding(
                         severity="FAIL",

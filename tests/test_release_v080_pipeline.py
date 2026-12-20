@@ -1175,6 +1175,64 @@ class TestReleaseScriptAndDocs(unittest.TestCase):
         self.assertIsNone(PERSONAL_PATH_RE.search(runbook), "runbook leaked personal home path")
         self.assertNotIn("{{", runbook)
 
+    def test_v080_final_release_notes_and_wave6_acceptance_docs(self) -> None:
+        release_path = DOCS_DIR / "RELEASE-v0.8.0.md"
+        acceptance_path = DOCS_DIR / "WAVE6-FINAL-ACCEPTANCE-0642E840.md"
+        self.assertTrue(release_path.is_file(), "docs/RELEASE-v0.8.0.md missing")
+        self.assertTrue(acceptance_path.is_file(), "docs/WAVE6-FINAL-ACCEPTANCE-0642E840.md missing")
+        release_doc = release_path.read_text(encoding="utf-8")
+        acceptance_doc = acceptance_path.read_text(encoding="utf-8")
+        for needle in (
+            "v0.8.0",
+            "0642e840",
+            "PR `#64`–`#155`",
+            "NVMTL_BACKEND=native",
+            "Native Compute P0–P3",
+            "Phase 14",
+            "Function Constants",
+            "Argument Buffer",
+            "PR `#154`",
+            "4K AV1",
+            "-12906",
+            "SMCPhxSensor",
+            "11/11 AppleSMC keys",
+            "88CF7B6B",
+            "3841A77D",
+            "BAD2A66A",
+            "65EF6591",
+            "A3FE3DB6",
+            "F7775D61",
+            "5425B172",
+            "E5E800F4",
+            "9 unique CDHashes",
+            "39/39",
+            "tools/build_release_bundle.py",
+        ):
+            self.assertIn(needle, release_doc, f"RELEASE-v0.8.0.md missing token: {needle}")
+        for needle in (
+            "0642e840",
+            "Wave 6 Final",
+            "88CF7B6B",
+            "3841A77D",
+            "BAD2A66A",
+            "65EF6591",
+            "A3FE3DB6",
+            "F7775D61",
+            "5425B172",
+            "E5E800F4",
+            "8debcaeb",
+            "all 7 fault counters `0 → 0`",
+            "8 PASS / 0 WARN / 0 FAIL",
+            "4K AV1",
+            "-12906",
+            "video_uuremote_vcn_observer",
+            "not needed / not executed",
+        ):
+            self.assertIn(needle, acceptance_doc, f"WAVE6-FINAL-ACCEPTANCE-0642E840.md missing token: {needle}")
+        for name, doc in (("RELEASE-v0.8.0.md", release_doc), ("WAVE6-FINAL-ACCEPTANCE-0642E840.md", acceptance_doc)):
+            self.assertIsNone(PERSONAL_PATH_RE.search(doc), f"{name} leaked personal home path")
+            self.assertNotIn("{{", doc, f"{name} contains unresolved template braces")
+
 
 if __name__ == "__main__":
     unittest.main()
