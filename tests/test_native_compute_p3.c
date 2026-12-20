@@ -1130,6 +1130,315 @@ static void test_p3_env_gate_and_safety(void)
     }
 }
 
+/* ---- Test 7: P3 Live Gate + Wave32 Interlock + Process Opt-In Default-OFF ---------------------- */
+
+extern int nvmtl_vk_native_p3_optin_process(void);
+
+static void test_p3_wave32_interlock_and_optin_process(void)
+{
+    nvmtl_native_p3_reject why = NVMTL_NATIVE_P3_REJECT_NONE;
+
+    /* Default unset -> OFF. */
+    CHECK(nvmtl_native_p3_live_enabled_env("llama-cli", NULL, NULL, NULL, NULL, &why) == 0);
+    CHECK_EQ_U32(why, NVMTL_NATIVE_P3_REJECT_DISABLED);
+
+    /* Native + P3=1 without Wave32 interlock -> refused fail-closed. */
+    CHECK(nvmtl_native_p3_live_enabled_env("llama-cli", "native", "1", NULL, NULL, &why) == 0);
+    CHECK_EQ_U32(why, NVMTL_NATIVE_P3_REJECT_WAVE64_INTERLOCK);
+    CHECK(nvmtl_native_p3_live_enabled_env("llama-cli", "native", "1", "64", NULL, &why) == 0);
+    CHECK_EQ_U32(why, NVMTL_NATIVE_P3_REJECT_WAVE64_INTERLOCK);
+    CHECK(nvmtl_native_p3_live_enabled_env("llama-cli", "native", "1", "16", NULL, &why) == 0);
+    CHECK_EQ_U32(why, NVMTL_NATIVE_P3_REJECT_WAVE64_INTERLOCK);
+
+    /* Explicit opt-in with Wave32 interlock -> ON. */
+    CHECK(nvmtl_native_p3_live_enabled_env("llama-cli", "native", "1", "32", NULL, &why) == 1);
+    CHECK_EQ_U32(why, NVMTL_NATIVE_P3_REJECT_NONE);
+
+    /* P3=0 or radv even with Wave32 -> OFF. */
+    CHECK(nvmtl_native_p3_live_enabled_env("llama-cli", "native", "0", "32", NULL, &why) == 0);
+    CHECK_EQ_U32(why, NVMTL_NATIVE_P3_REJECT_DISABLED);
+    CHECK(nvmtl_native_p3_live_enabled_env("llama-cli", "radv", "1", "32", NULL, &why) == 0);
+    CHECK_EQ_U32(why, NVMTL_NATIVE_P3_REJECT_DISABLED);
+
+    /* Kill switch & excluded system processes always refuse even with Wave32. */
+    CHECK(nvmtl_native_p3_live_enabled_env("llama-cli", "native", "1", "32", "1", &why) == 0);
+    CHECK_EQ_U32(why, NVMTL_NATIVE_P3_REJECT_KILL_SWITCH);
+    CHECK(nvmtl_native_p3_live_enabled_env("WindowServer", "native", "1", "32", NULL, &why) == 0);
+    CHECK_EQ_U32(why, NVMTL_NATIVE_P3_REJECT_DISABLED);
+    CHECK(nvmtl_native_p3_live_enabled_env("CoreDisplay", "native", "1", "32", NULL, &why) == 0);
+    CHECK_EQ_U32(why, NVMTL_NATIVE_P3_REJECT_DISABLED);
+
+    /* Process-level cached opt-in under default clean offline environment stays OFF. */
+    if (!getenv("NVMTL_COMPUTE_P3")) {
+        CHECK(nvmtl_vk_native_p3_optin_process() == 0);
+    }
+}
+
+/* ---- Test 8: Private Buffer & 2D-Array Texture P3 Eligibility + Fail-Closed -------------------- */
+
+static void test_p3_private_buf_and_tex2darray_eligibility(void)
+{
+    /* nvmtl_native_buf_eligible_p3: P3=0 keeps Shared-only; P3=1 admits bounded Private. */
+    CHECK(nvmtl_native_buf_eligible_p3(1, 0, 1, 0, 1, 4096u) == 1);
+    CHECK(nvmtl_native_buf_eligible_p3(1, 0, 0, 1, 1, 4096u) == 0);
+    CHECK(nvmtl_native_buf_eligible_p3(1, 1, 0, 1, 1, 4096u) == 1);
+    CHECK(nvmtl_native_buf_eligible_p3(1, 1, 0, 1, 1, NVMTL_NATIVE_P3_PRIVATE_BUF_MAX_BYTES) == 1);
+    CHECK(nvmtl_native_buf_eligible_p3(1, 1, 0, 1, 1, NVMTL_NATIVE_P3_PRIVATE_BUF_MAX_BYTES + 1u) == 0);
+    CHECK(nvmtl_native_buf_eligible_p3(1, 1, 0, 1, 0, 4096u) == 0);
+    CHECK(nvmtl_native_buf_eligible_p3(0, 1, 0, 1, 1, 4096u) == 0);
+    CHECK(nvmtl_native_buf_eligible_p3(1, 1, 0, 1, 1, 0u) == 0);
+
+    /* Private buffer record-time gate: valid vs fail-closed refusals. */
+    uint8_t dummy_host[64] = {0};
+    nvmtl_native_p3_reject rej = NVMTL_NATIVE_P3_REJECT_NONE;
+    CHECK(nvmtl_native_p3_check_private_buf(1, 4096u, 0u, 0x0000000100100000ull, 7u, dummy_host, 1, &rej) == 1);
+    CHECK_EQ_U32(rej, NVMTL_NATIVE_P3_REJECT_NONE);
+
+    CHECK(nvmtl_native_p3_check_private_buf(0, 4096u, 0u, 0x0000000100100000ull, 7u, dummy_host, 1, &rej) == 0);
+    CHECK_EQ_U32(rej, NVMTL_NATIVE_P3_REJECT_DISABLED);
+
+    CHECK(nvmtl_native_p3_check_private_buf(1, NVMTL_NATIVE_P3_PRIVATE_BUF_MAX_BYTES + 1u, 0u,
+                                            0x0000000100100000ull, 7u, dummy_host, 1, &rej) == 0);
+    CHECK_EQ_U32(rej, NVMTL_NATIVE_P3_REJECT_PRIVATE_BOUNDS);
+
+    CHECK(nvmtl_native_p3_check_private_buf(1, 4096u, 4096u, 0x0000000100100000ull, 7u, dummy_host, 1, &rej) == 0);
+    CHECK_EQ_U32(rej, NVMTL_NATIVE_P3_REJECT_PRIVATE_BOUNDS);
+
+    CHECK(nvmtl_native_p3_check_private_buf(1, 4096u, 0u, 0ull, 7u, dummy_host, 1, &rej) == 0);
+    CHECK_EQ_U32(rej, NVMTL_NATIVE_P3_REJECT_PRIVATE_NO_VA);
+
+    CHECK(nvmtl_native_p3_check_private_buf(1, 4096u, 0u, 0x0000000100100002ull, 7u, dummy_host, 1, &rej) == 0);
+    CHECK_EQ_U32(rej, NVMTL_NATIVE_P3_REJECT_PRIVATE_NO_VA);
+
+    CHECK(nvmtl_native_p3_check_private_buf(1, 4096u, 0u, 0x0000000100100000ull, 0u, dummy_host, 1, &rej) == 0);
+    CHECK_EQ_U32(rej, NVMTL_NATIVE_P3_REJECT_PRIVATE_NO_VA);
+
+    CHECK(nvmtl_native_p3_check_private_buf(1, 4096u, 0u, 0x0000000100100000ull, 7u, NULL, 1, &rej) == 0);
+    CHECK_EQ_U32(rej, NVMTL_NATIVE_P3_REJECT_PRIVATE_NO_VA);
+
+    CHECK(nvmtl_native_p3_check_private_buf(1, 4096u, 0u, 0x0000000100100000ull, 7u, dummy_host, 0, &rej) == 0);
+    CHECK_EQ_U32(rej, NVMTL_NATIVE_P3_REJECT_PRIVATE_DESYNC);
+
+    /* Texture recording gate: Private 2D & 2D-Array admitted only under P3=1; invalid bounds/MSAA/mip fail closed. */
+    CHECK(nvmtl_native_p3_check_tex_record(0, 1, 0, 0u, NVMTL_GFX11_TEX_FMT_RGBA8_UNORM, 64u, 32u, 1u, 1u, &rej) == 0);
+    CHECK_EQ_U32(rej, NVMTL_NATIVE_P3_REJECT_TEX_STORAGE_MODE);
+
+    CHECK(nvmtl_native_p3_check_tex_record(1, 1, 1, 2u, NVMTL_GFX11_TEX_FMT_RGBA8_UNORM, 64u, 32u, 1u, 1u, &rej) == 1);
+    CHECK_EQ_U32(rej, NVMTL_NATIVE_P3_REJECT_NONE);
+
+    CHECK(nvmtl_native_p3_check_tex_record(1, 1, 1, 2u, NVMTL_GFX11_TEX_FMT_RGBA8_UNORM, 64u, 32u, 1u, 4u, &rej) == 0);
+    CHECK_EQ_U32(rej, NVMTL_NATIVE_P3_REJECT_UAV_MSAA);
+
+    CHECK(nvmtl_native_p3_check_tex_record(1, 1, 1, 2u, NVMTL_GFX11_TEX_FMT_RGBA8_UNORM, 64u, 32u, 2u, 1u, &rej) == 0);
+    CHECK_EQ_U32(rej, NVMTL_NATIVE_P3_REJECT_UAV_MIP);
+
+    CHECK(nvmtl_native_p3_check_tex_record(1, 1, 1, 0u, NVMTL_GFX11_TEX_FMT_RGBA8_UNORM, 64u, 32u, 1u, 1u, &rej) == 0);
+    CHECK_EQ_U32(rej, NVMTL_NATIVE_P3_REJECT_UAV_BOUNDS);
+
+    CHECK(nvmtl_native_p3_check_tex_record(1, 1, 1, 8193u, NVMTL_GFX11_TEX_FMT_RGBA8_UNORM, 64u, 32u, 1u, 1u, &rej) == 0);
+    CHECK_EQ_U32(rej, NVMTL_NATIVE_P3_REJECT_UAV_BOUNDS);
+
+    /* Oversized linear staging > 64 MiB fails closed. */
+    CHECK(nvmtl_native_p3_check_tex_record(1, 1, 1, 16u, NVMTL_GFX11_TEX_FMT_RGBA32_FLOAT, 1024u, 1024u, 1u, 1u, &rej) == 0);
+    CHECK_EQ_U32(rej, NVMTL_NATIVE_P3_REJECT_UAV_BOUNDS);
+}
+
+/* ---- Test 9: P3 UAV Flag Propagation, Async Routing, Trailing Flush & Live Telemetry ----------- */
+
+static void test_p3_uav_populate_and_live_async_routing(void)
+{
+    const uint32_t pitch = nvmtl_gfx11_tex_linear_pitch(64u, NVMTL_GFX11_TEX_FMT_RGBA8_UNORM);
+    nvmtl_native_p3_reject rej = NVMTL_NATIVE_P3_REJECT_NONE;
+
+    /* 1. P3 OFF preserves P2 behavior byte-for-byte and refuses 2D-Array UAV. */
+    {
+        nvmtl_native_async_set0_entry e;
+        nvmtl_native_async_dispatch ad;
+        memset(&ad, 0, sizeof ad);
+        CHECK(nvmtl_native_p3_populate_uav_entry(&e, &ad, 481u, 0u, NVMTL_GFX11_TEX_FMT_RGBA8_UNORM,
+                                                 64u, 32u, 0u, pitch, 0, 1, 0, &rej) == 1);
+        CHECK_EQ_U32(e.kind, NVMTL_SET0_DESC_STORAGE_IMAGE);
+        CHECK(e.uav_writable == 0);
+        CHECK(e.p3_uav_strict == 0);
+        CHECK(ad.p3_uav_store == 0);
+        CHECK(ad.p3_uav_trailing_flush == 0);
+
+        CHECK(nvmtl_native_p3_populate_uav_entry(&e, &ad, 481u, 0u, NVMTL_GFX11_TEX_FMT_RGBA8_UNORM,
+                                                 64u, 32u, 2u, pitch, 1, 1, 0, &rej) == 0);
+        CHECK_EQ_U32(rej, NVMTL_NATIVE_P3_REJECT_DISABLED);
+    }
+
+    /* 2. P3 ON populates p3_uav_store, p3_uav_trailing_flush, uav_writable, p3_uav_strict and refuses bad UAVs. */
+    {
+        nvmtl_native_async_set0_entry e;
+        nvmtl_native_async_dispatch ad;
+        memset(&ad, 0, sizeof ad);
+        CHECK(nvmtl_native_p3_populate_uav_entry(&e, &ad, 481u, 1u, NVMTL_GFX11_TEX_FMT_RGBA8_UNORM,
+                                                 64u, 32u, 2u, pitch, 1, 1, 1, &rej) == 1);
+        CHECK_EQ_U32(rej, NVMTL_NATIVE_P3_REJECT_NONE);
+        CHECK_EQ_U32(e.kind, NVMTL_SET0_DESC_STORAGE_IMAGE_ARRAY);
+        CHECK_EQ_U32(e.tex_array_len, 2u);
+        CHECK(e.uav_writable == 1);
+        CHECK(e.p3_uav_strict == 1);
+        CHECK(ad.p3_uav_store == 1);
+        CHECK(ad.p3_uav_trailing_flush == 1);
+
+        /* Fail-closed: read-only UAV rejected. */
+        CHECK(nvmtl_native_p3_populate_uav_entry(&e, &ad, 481u, 1u, NVMTL_GFX11_TEX_FMT_RGBA8_UNORM,
+                                                 64u, 32u, 2u, pitch, 1, 0, 1, &rej) == 0);
+        CHECK_EQ_U32(rej, NVMTL_NATIVE_P3_REJECT_UAV_READ_ONLY);
+
+        /* Fail-closed: sRGB UAV rejected. */
+        CHECK(nvmtl_native_p3_populate_uav_entry(&e, &ad, 481u, 1u, NVMTL_GFX11_TEX_FMT_RGBA8_SRGB,
+                                                 64u, 32u, 2u, pitch, 1, 1, 1, &rej) == 0);
+        CHECK_EQ_U32(rej, NVMTL_NATIVE_P3_REJECT_UAV_FORMAT_SRGB);
+    }
+
+    /* 3. End-to-end nvmtl_native_p3_async_submit() with Private buffer + 2D-Array UAV + trailing flush + telemetry. */
+    {
+        nvmtl_native_p3_live_stats_reset();
+        async_mock am;
+        async_mock_init(&am);
+        nvmtl_pm4_transport at;
+        memset(&at, 0, sizeof at);
+        at.ctx = &am;
+        at.bo_alloc = hm_bo_alloc;
+        at.bo_free = hm_bo_free;
+        at.ctx_create = hm_ctx_create;
+        at.submit_ib = hm_submit_ib;
+        at.wait_seq = hm_wait_seq;
+        nvmtl_native_async_maps maps;
+        memset(&maps, 0, sizeof maps);
+        maps.ctx = &am;
+        maps.bo_alloc_window = hm_alloc_window;
+        maps.bo_cpu_map = hm_map;
+
+        nvmtl_native_async *rt = NULL;
+        CHECK(nvmtl_native_async_open(&rt, at, maps, HM_LOW_BASE, HM_LOW_LAST,
+                                      HM_HIGH_BASE, HM_HIGH_LAST, 2000000000ull) == 0);
+
+        uint64_t isa_va = 0;
+        CHECK(nvmtl_native_async_register_shader(rt, nvmtl_gfx1103_vecadd_set0_u32_isa,
+                                                 NVMTL_GFX1103_VECADD_SET0_U32_ISA_DWORDS, &isa_va) == 0);
+
+        /* Allocate a persistent VMID B BO simulating a P3-admitted Private buffer. */
+        uint32_t priv_h = 0;
+        uint64_t priv_va = 0, priv_got = 0;
+        CHECK(hm_bo_alloc(&am, 4096u, 4096u, 0, &priv_h, &priv_va, &priv_got) == 1);
+        void *priv_host = hm_map(&am, priv_h);
+        CHECK(priv_host != NULL);
+
+        const size_t img_bytes = (size_t)pitch * 32u * 2u;
+        uint8_t *src_img = (uint8_t *)calloc(1, img_bytes);
+        uint8_t *dst_img = (uint8_t *)calloc(1, img_bytes);
+        CHECK(src_img != NULL && dst_img != NULL);
+
+        nvmtl_native_async_buffer bufs[3];
+        memset(bufs, 0, sizeof bufs);
+        bufs[0].host = priv_host; bufs[0].size = 4096u;
+        bufs[0].is_native_backed = 1; bufs[0].native_va = priv_va; bufs[0].native_handle = priv_h;
+        bufs[1].host = src_img; bufs[1].size = img_bytes; bufs[1].input = 1;
+        bufs[2].host = dst_img; bufs[2].size = img_bytes; bufs[2].input = 1; bufs[2].output = 1;
+
+        nvmtl_native_async_dispatch ad;
+        memset(&ad, 0, sizeof ad);
+        ad.d = make_base_dispatch(isa_va, 1u);
+        ad.set0_ptr_sgprs = 1u;
+        ad.set0_mixed = 1;
+        ad.n_set0_entries = 4u;
+
+        ad.set0_entries[0].binding = 0u;
+        ad.set0_entries[0].kind = NVMTL_SET0_DESC_STORAGE_BUFFER;
+        ad.set0_entries[0].buffer_index = 0u;
+        ad.set0_entries[0].stride_bytes = 4u;
+
+        ad.set0_entries[1].binding = 32u;
+        ad.set0_entries[1].kind = NVMTL_SET0_DESC_SAMPLED_IMAGE_ARRAY;
+        ad.set0_entries[1].buffer_index = 1u;
+        ad.set0_entries[1].tex_format = NVMTL_GFX11_TEX_FMT_RGBA8_UNORM;
+        ad.set0_entries[1].tex_width = 64u;
+        ad.set0_entries[1].tex_height = 32u;
+        ad.set0_entries[1].tex_array_len = 2u;
+        ad.set0_entries[1].tex_row_pitch = pitch;
+
+        CHECK(nvmtl_native_p3_populate_uav_entry(&ad.set0_entries[2], &ad, 481u, 2u,
+                                                 NVMTL_GFX11_TEX_FMT_RGBA8_UNORM,
+                                                 64u, 32u, 2u, pitch, 1, 1, 1, &rej) == 1);
+
+        ad.set0_entries[3].binding = 160u;
+        ad.set0_entries[3].kind = NVMTL_SET0_DESC_SAMPLER;
+        ad.set0_entries[3].buffer_index = NVMTL_NATIVE_ASYNC_UNBOUND;
+        ad.set0_entries[3].sampler = make_simple_sampler();
+
+        nvmtl_native_async_submit_desc sdesc;
+        memset(&sdesc, 0, sizeof sdesc);
+        sdesc.buffers = bufs;
+        sdesc.n_buffers = 3u;
+        sdesc.dispatches = &ad;
+        sdesc.n_dispatches = 1u;
+
+        nvmtl_native_p3_submit_summary sum;
+        uint64_t seq = 0;
+        CHECK_EQ_U32(nvmtl_native_p3_async_submit(rt, &sdesc, 1u, &rej, &sum, &seq), NVMTL_PM4_OK);
+        CHECK_EQ_U32(rej, NVMTL_NATIVE_P3_REJECT_NONE);
+        CHECK(seq != 0u);
+        CHECK_EQ_U32(sum.p3_dispatches, 1u);
+        CHECK_EQ_U32(sum.uav_2d_array_dispatches, 1u);
+        CHECK_EQ_U32(sum.trailing_flushes, 1u);
+        CHECK(nvmtl_native_async_drain_all(rt, 2000000000ull) == 0);
+
+        nvmtl_native_p3_ib_audit audit;
+        CHECK_EQ_U32(nvmtl_native_p3_audit_ib(am.last_ib, am.last_ib_dwords, &audit), NVMTL_PM4_OK);
+        CHECK(audit.has_trailing_uav_flush == 1);
+        CHECK_EQ_U32(nvmtl_native_p3_verify_pattern(NVMTL_P3_PATTERN_UAV_IMG_FILTER, &audit),
+                     NVMTL_NATIVE_P3_REJECT_NONE);
+
+        nvmtl_native_p3_stats live_st;
+        nvmtl_native_p3_live_stats_get(&live_st);
+        CHECK_EQ_U64(live_st.dispatches_p3_live, 1u);
+        CHECK_EQ_U64(live_st.dispatches_p3_uav_2d_array, 1u);
+        CHECK_EQ_U64(live_st.p3_private_buf_hits, 1u);
+        CHECK_EQ_U64(live_st.p3_trailing_flushes, 1u);
+        CHECK_EQ_U64(live_st.p3_uav_coherency_flushes, 1u);
+
+        /* Fold into NVMTLNativeComputeStats and verify additive P3 fields. */
+        NVMTLNativeComputeStats cstats;
+        nvmtl_compute_backend_stats_reset(&cstats);
+        nvmtl_native_compute_stats_note_p3(&cstats, sum.p3_dispatches, 1u,
+                                           sum.uav_2d_array_dispatches, sum.trailing_flushes);
+        CHECK_EQ_U64(cstats.dispatches_native_p3, 1u);
+        CHECK_EQ_U64(cstats.p3_private_buf_hits, 1u);
+        CHECK_EQ_U64(cstats.p3_uav_2d_array_hits, 1u);
+        CHECK_EQ_U64(cstats.p3_trailing_flushes, 1u);
+
+        /* Fail-closed Wave64 NN refusal via nvmtl_native_p3_async_submit submits nothing. */
+        const uint64_t sub_before = am.submit_count;
+        ad.d.wave_size = 64u;
+        ad.d.nn_shader = 1;
+        CHECK_EQ_U32(nvmtl_native_p3_async_submit(rt, &sdesc, 1u, &rej, &sum, &seq), NVMTL_PM4_ERR_WAVE64_NN);
+        CHECK_EQ_U32(rej, NVMTL_NATIVE_P3_REJECT_WAVE64_INTERLOCK);
+        CHECK_EQ_U64(am.submit_count, sub_before);
+
+        /* Fail-closed sRGB UAV refusal via nvmtl_native_p3_async_submit submits nothing. */
+        ad.d.wave_size = 32u;
+        ad.d.nn_shader = 0;
+        ad.set0_entries[2].tex_format = NVMTL_GFX11_TEX_FMT_RGBA8_SRGB;
+        CHECK_EQ_U32(nvmtl_native_p3_async_submit(rt, &sdesc, 1u, &rej, &sum, &seq), NVMTL_PM4_ERR_STATE);
+        CHECK_EQ_U32(rej, NVMTL_NATIVE_P3_REJECT_UAV_FORMAT_SRGB);
+        CHECK_EQ_U64(am.submit_count, sub_before);
+
+        nvmtl_native_p3_live_stats_get(&live_st);
+        CHECK_EQ_U64(live_st.p3_rejects[NVMTL_NATIVE_P3_REJECT_WAVE64_INTERLOCK], 1u);
+        CHECK_EQ_U64(live_st.p3_rejects[NVMTL_NATIVE_P3_REJECT_UAV_FORMAT_SRGB], 1u);
+
+        free(src_img);
+        free(dst_img);
+        (void)hm_bo_free(&am, priv_h);
+        nvmtl_native_async_close(rt);
+        async_mock_destroy(&am);
+    }
+}
+
 int main(void)
 {
     test_uav_writable_srd_formats();
@@ -1138,6 +1447,9 @@ int main(void)
     test_air_nir_p3_abi_bridge();
     test_llm_patterns_sync_and_async();
     test_p3_env_gate_and_safety();
+    test_p3_wave32_interlock_and_optin_process();
+    test_p3_private_buf_and_tex2darray_eligibility();
+    test_p3_uav_populate_and_live_async_routing();
 
     if (g_failures) {
         fprintf(stderr, "test_native_compute_p3: FAILED (%d/%d checks failed)\n", g_failures, g_checks);

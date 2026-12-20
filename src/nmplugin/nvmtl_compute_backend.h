@@ -198,6 +198,10 @@ typedef struct {
     uint64_t fallbacks[NVMTL_NATIVE_FALLBACK_REASON_COUNT];
     uint64_t dispatches_native_indirect;                   /* P1: native PM4 DISPATCH_INDIRECT dispatches */
     uint64_t dispatches_native_textures;                   /* P2: native PM4 dispatches binding 2D textures/samplers */
+    uint64_t dispatches_native_p3;                         /* P3: live P3 routed dispatches */
+    uint64_t p3_private_buf_hits;                          /* P3: bounded MTLStorageModePrivate buffer hits */
+    uint64_t p3_uav_2d_array_hits;                         /* P3: 2D-Array writable UAV texture dispatches */
+    uint64_t p3_trailing_flushes;                          /* P3: post-UAV trailing L2/GL2 coherency flushes */
 } NVMTLNativeComputeStats;
 
 typedef NVMTLNativeComputeStats nvmtl_compute_backend_stats;
@@ -227,6 +231,20 @@ static inline void nvmtl_native_compute_stats_note_indirect(NVMTLNativeComputeSt
 static inline void nvmtl_native_compute_stats_note_textures(NVMTLNativeComputeStats *s, uint64_t n)
 {
     if (s) s->dispatches_native_textures += n;
+}
+
+/* P3: count live P3 routed dispatches, Private buffer hits, 2D-Array UAV hits, and trailing flushes. */
+static inline void nvmtl_native_compute_stats_note_p3(NVMTLNativeComputeStats *s,
+                                                      uint64_t p3_dispatches,
+                                                      uint64_t private_buf_hits,
+                                                      uint64_t uav_2d_array_hits,
+                                                      uint64_t trailing_flushes)
+{
+    if (!s) return;
+    s->dispatches_native_p3 += p3_dispatches;
+    s->p3_private_buf_hits += private_buf_hits;
+    s->p3_uav_2d_array_hits += uav_2d_array_hits;
+    s->p3_trailing_flushes += trailing_flushes;
 }
 
 /* P2B: decide whether libnvmtl_translate.dylib should disable bindless-all for this process so compute shaders

@@ -34,6 +34,7 @@
 #include "nvmtl_native_abi.h"        /* Stage 2B: the compute argument-ABI classifier (push-constant BDA vs metal2vulkan) */
 #include "nvmtl_native_vmid.h"       /* Stage 2B: the VMID A / VMID B isolation contract */
 #include "nvmtl_native_async.h"      /* Stage 2D: the async multi-CB ring, events and completion callbacks */
+#include "nvmtl_native_compute_p3.h" /* P3 / Item 197: Private buffer, 2D-Array UAV & live P3 routing */
 #include "nvmtl_pm4_phxn_c.h"        /* Stage 2D: the pure-C PhxNativeABI transport */
 #include "nvmtl_native_driver.h"     /* Stage 2D: the opt-in NVMTLDriver native compute commit surface */
 #include "nvmtl_log_failure.h"
@@ -758,7 +759,12 @@ static __thread int gNoNativeBuf;   /* P0 zero-copy: set for Private/heap/bytesN
     NVMTLBuffer *b = [NVMTLBuffer new];
     b->_storage = (MTLStorageMode)((opt >> MTLResourceStorageModeShift) & 0xF);
     b->_ropt = opt & ((MTLResourceOptions)0xF | ((MTLResourceOptions)0x3 << MTLResourceHazardTrackingModeShift));
-    int hv = (b->_storage == MTLStorageModeShared) || (b->_storage == MTLStorageModeManaged && getenv("NVMTL_MANAGED_SYSMEM"));
+    const int p3_priv_optin = !gNoNativeBuf && b->_storage == MTLStorageModePrivate &&
+                              nvmtl_vk_native_p3_optin_process() &&
+                              nvmtl_native_buf_eligible_p3(1, 1, 0, 1, 1, (uint64_t)len);
+    int hv = (b->_storage == MTLStorageModeShared) ||
+             (b->_storage == MTLStorageModeManaged && getenv("NVMTL_MANAGED_SYSMEM")) ||
+             p3_priv_optin;
     if (nvmtl_vk_buffer_create(len, (hv && b->_storage == MTLStorageModeShared) ? 2 : hv, &b->_b)) {
         if (hv) { nvmtl_alloc_failed("newBufferWithLength"); nvlog("newBufferWithLength: FAILED"); return nil; }
         nvlog("newBufferWithLength:%lu private: VRAM refused - placing it in system memory", (unsigned long)len);
@@ -774,10 +780,15 @@ static __thread int gNoNativeBuf;   /* P0 zero-copy: set for Private/heap/bytesN
     /* P0 zero-copy: in an opt-in native process a plain, CPU-mapped Shared buffer up to 64 MiB gets a persistent
      * VMID B BO whose CPU map becomes -[MTLBuffer contents]. The RADV buffer above stays as the VMID A fallback
      * and its address remains the poison registered at native commit. Default (radv/unset) never reaches here
-     * with optin=1, so no BO is created and no behaviour changes. */
-    if (!gNoNativeBuf && b->_storage == MTLStorageModeShared && !b->_hostPtr && !b->_shadow.map
-        && !b->_heap && !b->_subHeap && b->_b.map && !b->_b.imported && nvmtl_vk_native_any_optin_process())
-        b->_nativeBuf = nvmtl_vk_native_buf_create(NULL, b->_b.map, len);
+     * with optin=1, so no BO is created and no behaviour changes.
+     * P3 opt-in (Item 197): bounded plain Private buffers (<= 64 MiB) also get a persistent VMID B BO + RADV
+     * coherency backing ONLY when NVMTL_COMPUTE_P3=1 + NVMTL_COMPUTE_BACKEND=native + Wave32 interlock is active. */
+    if (!gNoNativeBuf && !b->_hostPtr && !b->_shadow.map && !b->_heap && !b->_subHeap && !b->_b.imported) {
+        if (b->_storage == MTLStorageModeShared && b->_b.map && nvmtl_vk_native_any_optin_process())
+            b->_nativeBuf = nvmtl_vk_native_buf_create(NULL, b->_b.map, len);
+        else if (p3_priv_optin && b->_b.map)
+            b->_nativeBuf = nvmtl_vk_native_buf_create_private(NULL, b->_b.map, len);
+    }
     nvlog("newBufferWithLength:%lu storage %d -> %p%s%s", (unsigned long)len, (int)b->_storage, (__bridge void *)b,
           b->_b.map ? "" : " VRAM", b->_nativeBuf ? " native-backed (VMID B zero-copy)" : ""); return b; }
 
@@ -786,7 +797,7 @@ static __thread int gNoNativeBuf;   /* P0 zero-copy: set for Private/heap/bytesN
     MTLResourceOptions o2 = priv ? ((opt & ~(MTLResourceOptions)(0xF << MTLResourceStorageModeShift)) | MTLResourceStorageModeShared) : opt;
     gZeroSkip = bytes != NULL;
     const int prevNoNative = gNoNativeBuf;
-    if (priv) gNoNativeBuf = 1;
+    if (priv && !nvmtl_vk_native_p3_optin_process()) gNoNativeBuf = 1;
     id<MTLBuffer> b = [self newBufferWithLength:len options:o2];
     gNoNativeBuf = prevNoNative;
     gZeroSkip = 0;

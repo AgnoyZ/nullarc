@@ -447,6 +447,7 @@ $(TEST_BIN_DIR)/test_native_compute_p2: tests/test_native_compute_p2.c \
 $(TEST_BIN_DIR)/test_native_compute_p3: tests/test_native_compute_p3.c \
         src/nmplugin/nvmtl_compute_backend.h src/nmplugin/nvmtl_pm4_compute.h \
         src/nmplugin/nvmtl_pm4_gfx11_tex.h src/nmplugin/nvmtl_pm4_gfx11_tex.c \
+        src/nmplugin/nvmtl_native_buf_coh.h \
         src/nmplugin/nvmtl_native_compute.h src/nmplugin/nvmtl_native_compute.c \
         src/nmplugin/nvmtl_native_compute_p3.h src/nmplugin/nvmtl_native_compute_p3.c \
         src/nmplugin/nvmtl_native_runtime.h src/nmplugin/nvmtl_native_runtime.c \
