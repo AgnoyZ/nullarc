@@ -2668,8 +2668,17 @@ static NVMTLWsSamplerCacheHolder *nvmtl_ws_sampler_holder(void) {
     ps->_attrT = nvmtl_air_max_tg(f);
     if (nvmtl_vk_compute_pipeline_create(f->_spirv.bytes, f->_spirv.length, &ps->_p)) {
         return nvmtl_fail(err, @"newComputePipelineState: vkCreateComputePipelines FAILED"); }
-    /* Stage 3 Phase 5: remember the AIR text only when the strict opt-in is active. Default path: no-op. */
-    if (f->_air.length) nvmtl_vk_compute_pipeline_attach_air(&ps->_p, f->_air.UTF8String);
+    /* Stage 3 Phase 5/15: remember the AIR text (and optional marshaled FC specs) only when the strict opt-in is
+     * active. Default path: no-op. */
+    if (f->_air.length) {
+        if (f->_airFcSpecs.length && (f->_airFcSpecs.length % sizeof(nullarc_air_nir_fc_spec_t)) == 0) {
+            nvmtl_vk_compute_pipeline_attach_air_fc(
+                &ps->_p, f->_air.UTF8String, f->_airFcSpecs.bytes,
+                (uint32_t)(f->_airFcSpecs.length / sizeof(nullarc_air_nir_fc_spec_t)));
+        } else {
+            nvmtl_vk_compute_pipeline_attach_air(&ps->_p, f->_air.UTF8String);
+        }
+    }
     nvlog("newComputePipelineStateWithFunction: %s -> %p (%lu B of SPIR-V)",
           f->_fname.UTF8String, (__bridge void *)ps, (unsigned long)f->_spirv.length);
     nvmtl_vendor_attach_sass(self, ps, f);

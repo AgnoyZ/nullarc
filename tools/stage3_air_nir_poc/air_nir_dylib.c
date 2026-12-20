@@ -33,6 +33,20 @@
 #include "air_nir_abi.h"
 #include "air_nir_internal.h"
 
+_Static_assert((uint32_t)NULLARC_AIR_NIR_FC_TYPE_NONE == (uint32_t)AIR_NIR_FC_TYPE_NONE, "FC type enum mismatch");
+_Static_assert((uint32_t)NULLARC_AIR_NIR_FC_TYPE_BOOL == (uint32_t)AIR_NIR_FC_TYPE_BOOL, "FC type enum mismatch");
+_Static_assert((uint32_t)NULLARC_AIR_NIR_FC_TYPE_BOOL4 == (uint32_t)AIR_NIR_FC_TYPE_BOOL4, "FC type enum mismatch");
+_Static_assert((uint32_t)NULLARC_AIR_NIR_FC_TYPE_INT8 == (uint32_t)AIR_NIR_FC_TYPE_INT8, "FC type enum mismatch");
+_Static_assert((uint32_t)NULLARC_AIR_NIR_FC_TYPE_UINT8X4 == (uint32_t)AIR_NIR_FC_TYPE_UINT8X4, "FC type enum mismatch");
+_Static_assert((uint32_t)NULLARC_AIR_NIR_FC_TYPE_INT16 == (uint32_t)AIR_NIR_FC_TYPE_INT16, "FC type enum mismatch");
+_Static_assert((uint32_t)NULLARC_AIR_NIR_FC_TYPE_UINT16X4 == (uint32_t)AIR_NIR_FC_TYPE_UINT16X4, "FC type enum mismatch");
+_Static_assert((uint32_t)NULLARC_AIR_NIR_FC_TYPE_INT32 == (uint32_t)AIR_NIR_FC_TYPE_INT32, "FC type enum mismatch");
+_Static_assert((uint32_t)NULLARC_AIR_NIR_FC_TYPE_UINT32X4 == (uint32_t)AIR_NIR_FC_TYPE_UINT32X4, "FC type enum mismatch");
+_Static_assert((uint32_t)NULLARC_AIR_NIR_FC_TYPE_HALF == (uint32_t)AIR_NIR_FC_TYPE_HALF, "FC type enum mismatch");
+_Static_assert((uint32_t)NULLARC_AIR_NIR_FC_TYPE_FLOAT == (uint32_t)AIR_NIR_FC_TYPE_FLOAT, "FC type enum mismatch");
+_Static_assert((uint32_t)NULLARC_AIR_NIR_FC_TYPE_FLOAT4 == (uint32_t)AIR_NIR_FC_TYPE_FLOAT4, "FC type enum mismatch");
+_Static_assert((uint32_t)NULLARC_AIR_NIR_FC_TYPE_UINT64 == (uint32_t)AIR_NIR_FC_TYPE_UINT64, "FC type enum mismatch");
+
 /* Optional opt-in diagnostics: summarize Phase 14 function-constant and argument-buffer metadata. Disabled by
  * default so ABI behavior and diagnostics for normal compile calls are unchanged. */
 static void
@@ -135,6 +149,48 @@ fill_layout(const air_nir_shader *sh, const air_nir_stats *stats, nullarc_air_ni
    }
 }
 
+static int
+unpack_fc_specs(const nullarc_air_nir_fc_spec_t *specs, uint32_t count,
+                air_nir_fc_entry **out_entries, char *diag, size_t diag_len)
+{
+   *out_entries = NULL;
+   if (count == 0u)
+      return NULLARC_AIR_NIR_OK;
+   if (!specs || count > NULLARC_AIR_NIR_MAX_FC_SPECS) {
+      snprintf(diag, diag_len, "air_nir_compile: invalid function constant spec table (count=%u)", count);
+      return NULLARC_AIR_NIR_ERR_ARG;
+   }
+   air_nir_fc_entry *buf = (air_nir_fc_entry *)calloc(count, sizeof *buf);
+   if (!buf) {
+      snprintf(diag, diag_len, "air_nir_compile: out of memory allocating function constant specs");
+      return NULLARC_AIR_NIR_ERR_NOMEM;
+   }
+   for (uint32_t i = 0; i < count; i++) {
+      const nullarc_air_nir_fc_spec_t *s = &specs[i];
+      if (s->reserved != 0u || s->byte_size == 0u || s->byte_size > NULLARC_AIR_NIR_MAX_FC_VALUE_BYTES ||
+          s->data_type > (uint32_t)NULLARC_AIR_NIR_FC_TYPE_UINT64) {
+         free(buf);
+         snprintf(diag, diag_len,
+                  "air_nir_compile: malformed function constant spec entry %u (index=%u type=%u size=%u)",
+                  i, s->index, s->data_type, s->byte_size);
+         return NULLARC_AIR_NIR_ERR_ARG;
+      }
+      for (uint32_t j = 0; j < i; j++) {
+         if (buf[j].index == s->index) {
+            free(buf);
+            snprintf(diag, diag_len, "air_nir_compile: duplicate function constant index %u", s->index);
+            return NULLARC_AIR_NIR_ERR_ARG;
+         }
+      }
+      buf[i].index = s->index;
+      buf[i].data_type = s->data_type;
+      buf[i].byte_size = s->byte_size;
+      memcpy(buf[i].value, s->value, s->byte_size);
+   }
+   *out_entries = buf;
+   return NULLARC_AIR_NIR_OK;
+}
+
 uint32_t
 nullarc_air_nir_abi_version(void)
 {
@@ -155,7 +211,8 @@ nullarc_air_nir_compile(const char *ll, const nullarc_air_nir_opts *opts, nullar
       copy_diag(out, "air_nir_compile: null argument");
       return NULLARC_AIR_NIR_ERR_ARG;
    }
-   if (opts->struct_size != (uint32_t)sizeof *opts) {
+   const bool is_ex = (opts->struct_size == (uint32_t)sizeof(nullarc_air_nir_opts_ex));
+   if (opts->struct_size != (uint32_t)sizeof *opts && !is_ex) {
       copy_diag(out, "air_nir_compile: options struct_size mismatch");
       return NULLARC_AIR_NIR_ERR_ARG;
    }
@@ -197,8 +254,30 @@ nullarc_air_nir_compile(const char *ll, const nullarc_air_nir_opts *opts, nullar
    if (tex_env && tex_env[0] == '1' && tex_env[1] == '\0')
       ai.flags |= AIR_NIR_OPT_ALLOW_TEXTURES;
 
+   air_nir_fc_entry *fc_entries = NULL;
+   if (is_ex) {
+      nullarc_air_nir_opts_ex ex;
+      memcpy(&ex, opts, sizeof ex);
+      if ((ex.ext_flags & ~NULLARC_AIR_NIR_EXT_FLAG_ALL) != 0u) {
+         copy_diag(out, "air_nir_compile: unsupported Phase 15 ext_flags bit");
+         return NULLARC_AIR_NIR_ERR_ARG;
+      }
+      if (ex.ext_flags & NULLARC_AIR_NIR_EXT_FLAG_ALLOW_TEX3D)
+         ai.flags |= AIR_NIR_OPT_ALLOW_TEXTURES;
+      const int urc = unpack_fc_specs(ex.fc_specs, ex.fc_spec_count, &fc_entries, diag, sizeof diag);
+      if (urc != NULLARC_AIR_NIR_OK) {
+         copy_diag(out, diag);
+         return urc;
+      }
+      ai.fc_specs = fc_entries;
+      ai.fc_spec_count = ex.fc_spec_count;
+      ai.fc_spec_str = ex.fc_spec_str;
+   }
+
    air_nir_shader *sh = NULL;
    int rc = air_nir_compile_text(ll, &ai, &sh, diag, sizeof diag);
+   free(fc_entries);
+   fc_entries = NULL;
    if (rc != AIR_NIR_OK) {
       copy_diag(out, diag);
       /* Classify intentional texture/sampler/imageblock metadata refusals as ERR_UNSUPPORTED so runtime
@@ -421,7 +500,8 @@ nullarc_air_nir_compile_graphics(const char *ll, const nullarc_air_nir_graphics_
       copy_gfx_diag(out, "air_nir_compile_graphics: null argument");
       return NULLARC_AIR_NIR_ERR_ARG;
    }
-   if (opts->struct_size != (uint32_t)sizeof *opts) {
+   const bool is_ex = (opts->struct_size == (uint32_t)sizeof(nullarc_air_nir_graphics_opts_ex_t));
+   if (opts->struct_size != (uint32_t)sizeof *opts && !is_ex) {
       out->reason = NULLARC_AIR_NIR_GFX_REASON_INVALID_ARG;
       copy_gfx_diag(out, "air_nir_compile_graphics: options struct_size mismatch");
       return NULLARC_AIR_NIR_ERR_ARG;
@@ -454,8 +534,31 @@ nullarc_air_nir_compile_graphics(const char *ll, const nullarc_air_nir_graphics_
    if (opts->flags & NULLARC_AIR_NIR_GFX_FLAG_ALLOW_TEXTURES)
       ai.flags |= AIR_NIR_OPT_ALLOW_TEXTURES;
 
+   air_nir_fc_entry *fc_entries = NULL;
+   if (is_ex) {
+      nullarc_air_nir_graphics_opts_ex_t ex;
+      memcpy(&ex, opts, sizeof ex);
+      if ((ex.ext_flags & ~NULLARC_AIR_NIR_EXT_FLAG_ALL) != 0u) {
+         out->reason = NULLARC_AIR_NIR_GFX_REASON_UNSUPPORTED_FEATURE;
+         copy_gfx_diag(out, "air_nir_compile_graphics: unsupported Phase 15 ext_flags bit");
+         return NULLARC_AIR_NIR_ERR_UNSUPPORTED;
+      }
+      const int urc = unpack_fc_specs(ex.fc_specs, ex.fc_spec_count, &fc_entries, diag, sizeof diag);
+      if (urc != NULLARC_AIR_NIR_OK) {
+         out->reason = (urc == NULLARC_AIR_NIR_ERR_NOMEM) ? NULLARC_AIR_NIR_GFX_REASON_NOMEM
+                                                          : NULLARC_AIR_NIR_GFX_REASON_INVALID_ARG;
+         copy_gfx_diag(out, diag);
+         return urc;
+      }
+      ai.fc_specs = fc_entries;
+      ai.fc_spec_count = ex.fc_spec_count;
+      ai.fc_spec_str = ex.fc_spec_str;
+   }
+
    air_nir_shader *sh = NULL;
    int rc = air_nir_compile_text(ll, &ai, &sh, diag, sizeof diag);
+   free(fc_entries);
+   fc_entries = NULL;
    if (rc != AIR_NIR_OK) {
       out->reason = map_gfx_error_reason(rc, diag);
       copy_gfx_diag(out, diag);
@@ -463,8 +566,6 @@ nullarc_air_nir_compile_graphics(const char *ll, const nullarc_air_nir_graphics_
                 ? NULLARC_AIR_NIR_ERR_UNSUPPORTED
                 : rc;
    }
-
-   note_metadata_summary(sh);
 
    note_metadata_summary(sh);
 

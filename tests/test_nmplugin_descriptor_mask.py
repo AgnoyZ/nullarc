@@ -50,7 +50,10 @@ PATCH = ROOT / "tools/build34_refresh_descriptor.patch"
 # Re-pinned for Wave 7A / P10-3a (Item 198: IOSurface VMID-B selector-23 import
 # bridge + live G1/G2 shadow-diff commit hooks in nvmtl_vk.c);
 # tools/build34_refresh_descriptor.patch still applies cleanly with zero drift.
-BASELINE_SHA256 = "8e649cad28dc1a5b9f4e5289eff7e1487c83c01cc235d1d828a8f2a808f439f8"
+# Re-pinned for Wave 7A / P11-1 (Stage 3 Phase 15 opt-in FC specialization
+# wiring in nvmtl_vk_compute_pipeline_attach_air_fc); tools/build34_refresh_descriptor.patch
+# still applies cleanly with zero context drift.
+BASELINE_SHA256 = "b635caf83300307a2638c74ac29c0b6e8fbf5e843c804a0064d903bddc8103dc"
 
 
 def function(text, signature):
