@@ -610,6 +610,16 @@ def build_suite_catalog() -> List[SuiteSpec]:
             uses_make=True,
         ),
         SuiteSpec(
+            name="security-sdma6-gfxoff-soak",
+            group="security",
+            command=("make", "-j1", "test-gfxoff-sdma0"),
+            description=(
+                "SDMA6 stop/resume/recovery ASan/UBSan suite, GFXOFF state-machine tests, "
+                "and phx_gfxoff_soak.sh CPPC_EPP=160/128/64 fail-closed tests"
+            ),
+            uses_make=True,
+        ),
+        SuiteSpec(
             name="privacy-audit",
             group="security",
             extra_groups=("privacy",),

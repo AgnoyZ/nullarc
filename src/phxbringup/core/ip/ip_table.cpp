@@ -198,7 +198,7 @@ Status bind780m(Device *dev, const BindParams &p) {
     void *c = nullptr;
     if (Block *b = dev->find(IdGfx))  { gfx11Bind(p.os, p.rlcLock, &c); b->ctx = c; }
     if (Block *b = dev->find(IdMes))  { mes11Bind(nullptr, nullptr, &c); b->ctx = c; }
-    if (Block *b = dev->find(IdSdma)) { sdma6Bind(&c); b->ctx = c; }
+    if (Block *b = dev->find(IdSdma)) { sdma6Bind(p.os, &c); b->ctx = c; }
     if (Block *b = dev->find(IdDcn))  { dcn314Bind(&c); b->ctx = c; }
     if (Block *b = dev->find(IdVcn))  { vcn4Bind(dev, 0, &c); b->ctx = c; }
     if (Block *b = dev->find(IdSmu))  { smu13Bind(dev, p.os, p.aperture, p.mcBase, p.pm, &c); b->ctx = c; }

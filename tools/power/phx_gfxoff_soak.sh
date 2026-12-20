@@ -3,21 +3,31 @@
 #
 # --dry-run (default) is 100% offline: it validates arguments and prints the
 # plan with ZERO sysctl/GPU/MMIO/mesboot calls.
-# --live requires root and real hardware.  It pre-flights the five Phx fault
+# --self-test is 100% offline: runs a self-contained mock test suite verifying
+# CPPC_EPP=160 and CPPC_EPP=128 pass, CPPC_EPP=64 fails closed, and any
+# non-zero fault delta aborts and restores debug.phx_gfxoff=0.
+# --live requires root and real hardware.  It pre-flights the Phx fault
 # counters == 0, WindowServer PID, PhxBringup build 36, SDMA0 unhalted state,
-# and CPPC_EPP == 128, then arms debug.phx_gfxoff with --idle-ms and samples
-# telemetry to CSV + JSON.  Any fault increment, gfxoff_errors > 0, WindowServer
-# PID change, or SIGINT/SIGTERM immediately aborts, sets debug.phx_gfxoff=0,
-# records the failure telemetry, and exits non-zero.
+# safe CPPC_EPP (golden baseline 160 or 128, or safe conf value >= 96; never 64),
+# and StapmCurrentLimit health, then arms debug.phx_gfxoff with --idle-ms and
+# samples telemetry to CSV + JSON.  Any fault increment, gfxoff_errors > 0,
+# WindowServer PID change, or SIGINT/SIGTERM immediately aborts, sets
+# debug.phx_gfxoff=0, records the failure telemetry, and exits non-zero.
 set -u
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+SELF_PATH="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
 DURATION=1800
 IDLE_MS=500
 SAMPLE_SEC=5
 WITH_MIX=0
 DRY_RUN=1
+SELF_TEST=0
 OUT_DIR=""
+EXPECT_EPP="${PHX_SOAK_EXPECT_EPP:-}"
+TUNE_CONF="${PHX_SOAK_TUNE_CONF:-/Library/Preferences/local.nullarc.phx-power-tune.conf}"
+MIN_SAFE_EPP=96
+MAX_SAFE_EPP=255
 MIX_EVERY_SEC="${PHX_SOAK_MIX_EVERY_SEC:-60}"
 
 SYSCTL_BIN="${PHX_SOAK_SYSCTL_BIN:-sysctl}"
@@ -29,26 +39,38 @@ VCN_SCRIPT="${PHX_SOAK_VCN_SCRIPT:-$ROOT/tools/vcn/vcn_media_e2e.sh}"
 SLEEP_BIN="${PHX_SOAK_SLEEP_BIN:-sleep}"
 PYTHON_BIN="${PHX_SOAK_PYTHON_BIN:-python3}"
 
+# Core 5 PhxBringup/PhxAccel fault counters (always required) + 2 optional VCN/HW-cursor counters
+# (checked whenever exposed by the running kernel to enforce the full 7-fault guard).
 FAULT_COUNTERS="debug.phx_pm_errors debug.phx_hang_kills debug.phx_soft_resets debug.phx_uma_vram_faults debug.phxfb_zc_faults"
+EXTRA_FAULT_COUNTERS="debug.phx_vcn_errors debug.phxfb_hwcur_errors"
 
 usage() {
     cat <<'EOF'
-Usage: tools/power/phx_gfxoff_soak.sh [--dry-run] [--live] [options]
+Usage: tools/power/phx_gfxoff_soak.sh [--dry-run | --self-test | --live] [options]
 
   --dry-run                 Offline plan only; zero sysctl/GPU/MMIO calls (default)
+  --self-test               Offline mock self-test (EPP=160/128 pass, EPP=64 reject,
+                            fault-delta abort); zero live calls
   --live                    Run the soak on live hardware (root required)
   --duration <sec>          Soak duration in seconds (default 1800 = 30 min)
   --idle-ms <ms>            debug.phx_gfxoff_ms idle threshold (default 500)
   --sample-sec <sec>        CSV sample interval in seconds (default 5)
+  --expect-epp <val>        Explicit expected debug.phx_cppc_epp value (must be in
+                            [96, 255]; default accepts verified safe baseline {128, 160}
+                            plus safe CPPC_EPP configured in phx-power-tune.conf)
+  --tune-conf <path>        Override phx-power-tune.conf path for CPPC_EPP lookup
+                            (default: /Library/Preferences/local.nullarc.phx-power-tune.conf)
   --with-mix                Alternate quiet idle with Wave32 Metal compute
                             (NVMTL_COMPUTE_WAVE_SIZE=32 + RADV_PERFTEST) and
                             VCN probe bursts
   --out-dir <dir>           Output directory for soak.csv, summary.json, mix.log
                             (default: build/gfxoff-soak-<UTC-stamp>)
 
-Live pre-flight: five Phx fault counters == 0, WindowServer PID present,
-PhxBringup build 36, SDMA0 unhalted (sysctl debug.phx_gfxoff_sdma_ok==1 or
-phxctl register check), debug.phx_gfxoff_errors == 0, CPPC_EPP == 128.
+Live pre-flight: Phx fault counters == 0 (5 required + optional VCN/HW-cursor 7-fault
+guard), WindowServer PID present, PhxBringup build 36, SDMA0 unhalted (sysctl
+debug.phx_gfxoff_sdma_ok==1 or phxctl register check), debug.phx_gfxoff_errors == 0,
+CPPC_EPP in safe baseline {128, 160} (or safe conf value >= 96; never < 96 / 64),
+and StapmCurrentLimit / throttler telemetry sanity.
 
 Abort triggers: any fault counter increment, gfxoff_errors > 0, WindowServer
 PID change, SIGINT/SIGTERM.  On abort/exit the harness sets
@@ -74,16 +96,80 @@ is_nonneg_int() {
     return 0
 }
 
+is_safe_epp_value() {
+    is_nonneg_int "$1" && [ "$1" -ge "$MIN_SAFE_EPP" ] && [ "$1" -le "$MAX_SAFE_EPP" ]
+}
+
+# Read CPPC_EPP from phx-power-tune.conf without ever sourcing the file.
+read_conf_epp() {
+    local conf_path="$1" line key val found=""
+    [ -f "$conf_path" ] && [ -r "$conf_path" ] || return 0
+    while IFS= read -r line || [ -n "$line" ]; do
+        line="${line%%#*}"
+        line="$(printf '%s' "$line" | tr -d ' \t\r')"
+        [ -n "$line" ] || continue
+        key="${line%%=*}"
+        val="${line#*=}"
+        [ "$key" = "CPPC_EPP" ] || continue
+        found="$val"
+    done < "$conf_path"
+    printf '%s' "$found"
+}
+
+validate_cppc_epp() {
+    local actual="$1" expect_override="$2" conf_path="$3" conf_epp=""
+    if [ -z "$actual" ] || ! is_nonneg_int "$actual"; then
+        echo "debug.phx_cppc_epp='${actual:-missing}' (missing or non-integer; safe baseline is 128 or 160, never 64)"
+        return 1
+    fi
+    if [ "$actual" -lt "$MIN_SAFE_EPP" ] || [ "$actual" -gt "$MAX_SAFE_EPP" ]; then
+        echo "debug.phx_cppc_epp=$actual (unsafe: must be in [$MIN_SAFE_EPP, $MAX_SAFE_EPP]; <$MIN_SAFE_EPP such as 64 trips throttler=1 @ 540MHz)"
+        return 1
+    fi
+    if [ -n "$expect_override" ]; then
+        if [ "$actual" != "$expect_override" ]; then
+            echo "debug.phx_cppc_epp=$actual (expected $expect_override from --expect-epp)"
+            return 1
+        fi
+        echo "debug.phx_cppc_epp=$actual (matched --expect-epp=$expect_override)"
+        return 0
+    fi
+    conf_epp="$(read_conf_epp "$conf_path")"
+    if [ -n "$conf_epp" ]; then
+        if ! is_safe_epp_value "$conf_epp"; then
+            echo "conf $conf_path has unsafe CPPC_EPP='$conf_epp' (must be in [$MIN_SAFE_EPP, $MAX_SAFE_EPP]; never 64)"
+            return 1
+        fi
+        if [ "$actual" = "$conf_epp" ] || [ "$actual" = "128" ] || [ "$actual" = "160" ]; then
+            echo "debug.phx_cppc_epp=$actual (safe; conf CPPC_EPP=$conf_epp, golden set {128, 160})"
+            return 0
+        fi
+        echo "debug.phx_cppc_epp=$actual (does not match conf CPPC_EPP=$conf_epp or golden baseline {128, 160})"
+        return 1
+    fi
+    if [ "$actual" = "128" ] || [ "$actual" = "160" ]; then
+        echo "debug.phx_cppc_epp=$actual (matched verified golden baseline {128, 160})"
+        return 0
+    fi
+    echo "debug.phx_cppc_epp=$actual (must be 128 or 160, or match safe CPPC_EPP in $conf_path; never 64)"
+    return 1
+}
+
 while [ $# -gt 0 ]; do
     case "$1" in
-        --dry-run) DRY_RUN=1; shift ;;
-        --live) DRY_RUN=0; shift ;;
+        --dry-run) DRY_RUN=1; SELF_TEST=0; shift ;;
+        --self-test) SELF_TEST=1; DRY_RUN=0; shift ;;
+        --live) DRY_RUN=0; SELF_TEST=0; shift ;;
         --duration) [ $# -ge 2 ] || die_usage "--duration needs a value"; DURATION="$2"; shift 2 ;;
         --duration=*) DURATION="${1#--duration=}"; shift ;;
         --idle-ms) [ $# -ge 2 ] || die_usage "--idle-ms needs a value"; IDLE_MS="$2"; shift 2 ;;
         --idle-ms=*) IDLE_MS="${1#--idle-ms=}"; shift ;;
         --sample-sec) [ $# -ge 2 ] || die_usage "--sample-sec needs a value"; SAMPLE_SEC="$2"; shift 2 ;;
         --sample-sec=*) SAMPLE_SEC="${1#--sample-sec=}"; shift ;;
+        --expect-epp) [ $# -ge 2 ] || die_usage "--expect-epp needs a value"; EXPECT_EPP="$2"; shift 2 ;;
+        --expect-epp=*) EXPECT_EPP="${1#--expect-epp=}"; shift ;;
+        --tune-conf) [ $# -ge 2 ] || die_usage "--tune-conf needs a value"; TUNE_CONF="$2"; shift 2 ;;
+        --tune-conf=*) TUNE_CONF="${1#--tune-conf=}"; shift ;;
         --with-mix) WITH_MIX=1; shift ;;
         --out-dir) [ $# -ge 2 ] || die_usage "--out-dir needs a value"; OUT_DIR="$2"; shift 2 ;;
         --out-dir=*) OUT_DIR="${1#--out-dir=}"; shift ;;
@@ -96,12 +182,169 @@ is_pos_int "$DURATION" || die_usage "--duration must be a positive integer"
 is_nonneg_int "$IDLE_MS" || die_usage "--idle-ms must be a non-negative integer"
 is_pos_int "$SAMPLE_SEC" || die_usage "--sample-sec must be a positive integer"
 is_pos_int "$MIX_EVERY_SEC" || die_usage "PHX_SOAK_MIX_EVERY_SEC must be a positive integer"
+if [ -n "$EXPECT_EPP" ]; then
+    is_safe_epp_value "$EXPECT_EPP" || die_usage "--expect-epp must be an integer in [$MIN_SAFE_EPP, $MAX_SAFE_EPP] (never 64)"
+fi
+
+run_self_test() {
+    "$PYTHON_BIN" - "$SELF_PATH" <<'PY'
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+soak_sh = sys.argv[1]
+
+FAKE_SYSCTL = r'''#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+
+sf = Path(os.environ["MOCK_STATE"])
+wf = Path(os.environ["MOCK_WRITES"])
+state = json.loads(sf.read_text())
+args = sys.argv[1:]
+if args[:1] == ["-w"]:
+    for item in args[1:]:
+        k, v = item.split("=", 1)
+        state[k] = v
+        if k == "debug.phx_gfxoff" and v == "1":
+            state["debug.phx_gfxoff_state"] = "2"
+        if k == "debug.phx_gfxoff" and v == "0":
+            state["debug.phx_gfxoff_state"] = "0"
+        with wf.open("a") as fh:
+            fh.write(item + "\n")
+    sf.write_text(json.dumps(state))
+    sys.exit(0)
+if args[:1] == ["-n"] and len(args) == 2:
+    name = args[1]
+    if name == "debug.phx_gfxoff_entries" and state.get("debug.phx_gfxoff") == "1":
+        state[name] = str(int(state.get(name, "0")) + 1)
+        sf.write_text(json.dumps(state))
+    fault_key = os.environ.get("MOCK_TRIP_FAULT", "")
+    if fault_key and name == fault_key and int(state.get("debug.phx_gfxoff_entries", "0")) >= 1:
+        state[name] = "1"
+        sf.write_text(json.dumps(state))
+    if name in state:
+        print(state[name])
+        sys.exit(0)
+    sys.exit(1)
+sys.exit(1)
+'''
+
+def run_case(base: Path, name: str, epp: str, conf_text: str | None = None,
+             trip_fault: str = "", extra_args: list[str] | None = None):
+    cdir = base / name
+    cdir.mkdir(parents=True, exist_ok=True)
+    bdir = cdir / "bin"
+    bdir.mkdir()
+    sysctl = bdir / "sysctl"
+    sysctl.write_text("#!" + sys.executable + "\n" + FAKE_SYSCTL)
+    sysctl.chmod(0o755)
+    pgrep = bdir / "pgrep"
+    pgrep.write_text("#!/bin/bash\necho 4242\n")
+    pgrep.chmod(0o755)
+    ioreg = bdir / "ioreg"
+    ioreg.write_text('#!/bin/bash\nprintf \'+-o PhxBringup\\n  {\\n    "phx-build" = 36\\n  }\\n\'\n')
+    ioreg.chmod(0o755)
+    sleep = bdir / "sleep"
+    sleep.write_text("#!/bin/bash\nexit 0\n")
+    sleep.chmod(0o755)
+
+    state = {
+        "debug.phx_pm_errors": "0",
+        "debug.phx_hang_kills": "0",
+        "debug.phx_soft_resets": "0",
+        "debug.phx_uma_vram_faults": "0",
+        "debug.phxfb_zc_faults": "0",
+        "debug.phx_vcn_errors": "0",
+        "debug.phxfb_hwcur_errors": "0",
+        "debug.phx_cppc_epp": epp,
+        "debug.phx_pm_stapm_cur_mw": "50",
+        "debug.phx_pm_throttler": "0",
+        "debug.phx_gfxoff_sdma_ok": "1",
+        "debug.phx_gfxoff_errors": "0",
+        "debug.phx_gfxoff_state": "0",
+        "debug.phx_gfxoff_entries": "0",
+        "debug.phx_gfxoff_wakes": "0",
+        "debug.phx_gfxoff_reason": "0",
+        "debug.phx_pm_socket_mw": "5000",
+        "debug.phx_pm_apu_mw": "12000",
+        "debug.phx_pm_gfxclk": "800",
+        "debug.phx_pm_busy": "0",
+        "debug.phx_pm_gfx_temp": "4100",
+        "debug.phxfb_zc_flips": "10",
+        "debug.phxfb_vbl_late_us_sum": "0",
+        "debug.phx_gfxoff": "0",
+        "debug.phx_gfxoff_ms": "500",
+    }
+    sf = cdir / "state.json"
+    wf = cdir / "writes.log"
+    sf.write_text(json.dumps(state))
+    wf.write_text("")
+    conf = cdir / "power-tune.conf"
+    if conf_text is not None:
+        conf.write_text(conf_text)
+    out = cdir / "out"
+    env = dict(os.environ,
+               PHX_SOAK_SYSCTL_BIN=str(sysctl),
+               PHX_SOAK_PGREP_BIN=str(pgrep),
+               PHX_SOAK_IOREG_BIN=str(ioreg),
+               PHX_SOAK_SLEEP_BIN=str(sleep),
+               PHX_SOAK_PYTHON_BIN=sys.executable,
+               PHX_SOAK_PHXCTL_BIN=str(cdir / "no-phxctl"),
+               PHX_SOAK_TUNE_CONF=str(conf),
+               MOCK_STATE=str(sf),
+               MOCK_WRITES=str(wf),
+               MOCK_TRIP_FAULT=trip_fault)
+    cmd = ["/bin/bash", soak_sh, "--live", "--duration", "2", "--sample-sec", "1",
+           "--out-dir", str(out)] + (extra_args or [])
+    res = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=20)
+    writes = wf.read_text().splitlines()
+    summary = json.loads((out / "summary.json").read_text()) if (out / "summary.json").exists() else None
+    return res, writes, summary
+
+with tempfile.TemporaryDirectory(prefix="phx_gfxoff_selftest_") as td:
+    base = Path(td)
+    # 1. Golden baseline CPPC_EPP=160 (ThinkBook 16 G6+ AHP) must PASS.
+    r, w, s = run_case(base, "epp160", "160", conf_text="CPPC_EPP=160\n")
+    assert r.returncode == 0, f"EPP=160 failed: {r.stdout}\n{r.stderr}"
+    assert s and s["pass"] is True and s["config"]["cppc_epp"] == 160, s
+    assert w[-1] == "debug.phx_gfxoff=0", w
+
+    # 2. Legacy/generic golden baseline CPPC_EPP=128 must PASS.
+    r, w, s = run_case(base, "epp128", "128", conf_text="CPPC_EPP=128\n")
+    assert r.returncode == 0, f"EPP=128 failed: {r.stdout}\n{r.stderr}"
+    assert s and s["pass"] is True and s["config"]["cppc_epp"] == 128, s
+    assert w[-1] == "debug.phx_gfxoff=0", w
+
+    # 3. Unsafe CPPC_EPP=64 must fail closed in preflight with zero sysctl writes.
+    r, w, _ = run_case(base, "epp64", "64", conf_text="CPPC_EPP=160\n")
+    assert r.returncode != 0, f"EPP=64 unexpectedly passed: {r.stdout}"
+    assert w == [], f"EPP=64 mutated sysctls: {w}"
+
+    # 4. Non-zero fault delta during soak must abort, disarm GFXOFF, and record pass=false.
+    r, w, s = run_case(base, "fault", "160", conf_text="CPPC_EPP=160\n",
+                       trip_fault="debug.phx_vcn_errors")
+    assert r.returncode != 0, f"Fault delta did not abort: {r.stdout}"
+    assert w and w[-1] == "debug.phx_gfxoff=0", w
+    assert s and s["pass"] is False and "debug.phx_vcn_errors" in s["abort_reason"], s
+
+print("phx_gfxoff_soak: self-test OK (EPP=160 pass, EPP=128 pass, EPP=64 fail-closed, fault-delta abort)")
+PY
+}
+
+if [ "$SELF_TEST" = "1" ]; then
+    run_self_test
+    exit $?
+fi
 
 if [ "$DRY_RUN" = "1" ]; then
     echo "phx_gfxoff_soak: DRY-RUN (offline; zero sysctl/GPU/MMIO/mesboot calls)"
     echo "  duration_s=$DURATION idle_ms=$IDLE_MS sample_sec=$SAMPLE_SEC with_mix=$WITH_MIX"
-    echo "  csv_fields: gfxoff_entries,gfxoff_refusals,gfxoff_errors,gfxoff_active,socket_mw,apu_mw,gfxclk,busy,gfx_temp,zc_flips,vbl_late_us,windowserver_pid,phx_pm_errors,phx_hang_kills,phx_soft_resets,phx_uma_vram_faults,phxfb_zc_faults"
-    echo "  preflight: 5 fault counters==0, WindowServer PID, PhxBringup build 36, SDMA0 unhalted, CPPC_EPP==128"
+    echo "  csv_fields: gfxoff_entries,gfxoff_refusals,gfxoff_errors,gfxoff_active,socket_mw,apu_mw,gfxclk,busy,gfx_temp,zc_flips,vbl_late_us,windowserver_pid,phx_pm_errors,phx_hang_kills,phx_soft_resets,phx_uma_vram_faults,phxfb_zc_faults,phx_vcn_errors,phxfb_hwcur_errors"
+    echo "  preflight: 7-fault guard==0 (5 core + optional VCN/HW-cursor), WindowServer PID, PhxBringup build 36, SDMA0 unhalted, CPPC_EPP in {128,160} or safe $TUNE_CONF (>=96, never 64), StapmCurrentLimit/throttler"
     if [ "$WITH_MIX" = "1" ]; then
         echo "  mix: quiet idle + Wave32 Metal compute (NVMTL_COMPUTE_WAVE_SIZE=32, RADV_PERFTEST=cswave32) + VCN probe bursts every ${MIX_EVERY_SEC}s"
     fi
@@ -175,6 +418,15 @@ for c in $FAULT_COUNTERS; do
     [ "$v" = "0" ] || die_preflight "$c='${v:-missing}' (must be 0 before soak)"
 done
 
+ACTIVE_EXTRA_FAULTS=""
+for c in $EXTRA_FAULT_COUNTERS; do
+    v="$(sysctl_val "$c")"
+    if [ -n "$v" ]; then
+        [ "$v" = "0" ] || die_preflight "$c='$v' (must be 0 before soak)"
+        ACTIVE_EXTRA_FAULTS="$ACTIVE_EXTRA_FAULTS $c"
+    fi
+done
+
 WS_PID="$(pgrep_ws)"
 case "$WS_PID" in
     ''|*[!0-9]*) die_preflight "WindowServer PID not found (pgrep -x WindowServer)" ;;
@@ -189,8 +441,17 @@ sdma_info="$(check_sdma_unhalted)" || die_preflight "SDMA0 unhalted state check 
 log "preflight: $sdma_info"
 
 CPPC_EPP="$(sysctl_val debug.phx_cppc_epp)"
-if [ "$CPPC_EPP" != "128" ]; then
-    die_preflight "debug.phx_cppc_epp='${CPPC_EPP:-missing}' (must be 128; never 64)"
+epp_msg="$(validate_cppc_epp "$CPPC_EPP" "$EXPECT_EPP" "$TUNE_CONF")" || die_preflight "$epp_msg"
+log "preflight: $epp_msg"
+
+# Optional STAPM / throttler preflight sanity (fail closed on active throttler or collapsed STAPM < 25 W).
+STAPM_CUR_W="$(sysctl_val debug.phx_pm_stapm_cur_mw)"
+if [ -n "$STAPM_CUR_W" ] && is_nonneg_int "$STAPM_CUR_W" && [ "$STAPM_CUR_W" -gt 0 ] && [ "$STAPM_CUR_W" -lt 25 ]; then
+    die_preflight "debug.phx_pm_stapm_cur_mw=${STAPM_CUR_W}W (< 25W; EC STAPM cliff active)"
+fi
+PM_THROTTLER="$(sysctl_val debug.phx_pm_throttler)"
+if [ -n "$PM_THROTTLER" ] && is_nonneg_int "$PM_THROTTLER" && [ "$PM_THROTTLER" -ne 0 ]; then
+    die_preflight "debug.phx_pm_throttler=$PM_THROTTLER (must be 0 before soak)"
 fi
 
 GFXOFF_ERRORS_BASE="$(sysctl_val debug.phx_gfxoff_errors)"
@@ -216,7 +477,7 @@ BASE_ENTRIES="$(sysctl_val debug.phx_gfxoff_entries)"
 BASE_WAKES="$(sysctl_val debug.phx_gfxoff_wakes)"
 BASE_ZC="$(sysctl_val debug.phxfb_zc_flips)"
 
-CSV_HEADER="timestamp,elapsed_s,phase,gfxoff_entries,gfxoff_refusals,gfxoff_errors,gfxoff_active,gfxoff_state,gfxoff_wakes,gfxoff_reason,socket_mw,apu_mw,gfxclk,busy,gfx_temp,zc_flips,vbl_late_us,windowserver_pid,phx_pm_errors,phx_hang_kills,phx_soft_resets,phx_uma_vram_faults,phxfb_zc_faults"
+CSV_HEADER="timestamp,elapsed_s,phase,gfxoff_entries,gfxoff_refusals,gfxoff_errors,gfxoff_active,gfxoff_state,gfxoff_wakes,gfxoff_reason,socket_mw,apu_mw,gfxclk,busy,gfx_temp,zc_flips,vbl_late_us,windowserver_pid,phx_pm_errors,phx_hang_kills,phx_soft_resets,phx_uma_vram_faults,phxfb_zc_faults,phx_vcn_errors,phxfb_hwcur_errors"
 printf '%s\n' "$CSV_HEADER" > "$CSV_OUT" || die_preflight "cannot write $CSV_OUT"
 
 START_EPOCH="$(date +%s)"
@@ -240,6 +501,8 @@ write_summary() {
     SOAK_SAMPLE_SEC="$SAMPLE_SEC" \
     SOAK_WITH_MIX="$WITH_MIX" \
     SOAK_WS_PID="$WS_PID" \
+    SOAK_CPPC_EPP="$CPPC_EPP" \
+    SOAK_STAPM_CUR_W="$STAPM_CUR_W" \
     SOAK_BASE_ENTRIES="$BASE_ENTRIES" \
     SOAK_BASE_WAKES="$BASE_WAKES" \
     SOAK_BASE_ZC="$BASE_ZC" \
@@ -274,12 +537,19 @@ def env_int(key):
 
 fault_keys = ["phx_pm_errors", "phx_hang_kills", "phx_soft_resets",
               "phx_uma_vram_faults", "phxfb_zc_faults"]
+optional_fault_keys = ["phx_vcn_errors", "phxfb_hwcur_errors"]
 faults = {}
 for key in fault_keys:
     vals = series(key)
     faults[key] = {"max": max(vals) if vals else None,
                    "last": vals[-1] if vals else None,
                    "all_zero": all(v == 0 for v in vals) and bool(vals)}
+for key in optional_fault_keys:
+    vals = series(key)
+    if vals:
+        faults[key] = {"max": max(vals),
+                       "last": vals[-1],
+                       "all_zero": all(v == 0 for v in vals)}
 
 entries = series("gfxoff_entries")
 wakes = series("gfxoff_wakes")
@@ -324,6 +594,8 @@ summary = {
         "sample_sec": env_int("SOAK_SAMPLE_SEC"),
         "with_mix": os.environ.get("SOAK_WITH_MIX") == "1",
         "expected_windowserver_pid": ws_expected,
+        "cppc_epp": env_int("SOAK_CPPC_EPP"),
+        "stapm_cur_w": env_int("SOAK_STAPM_CUR_W"),
     },
     "csv": csv_path,
     "samples": len(rows),
@@ -387,7 +659,7 @@ handle_signal() {
 abort_soak() {
     ABORT_REASON="$1"
     log "ABORT: $ABORT_REASON"
-    for c in $FAULT_COUNTERS; do
+    for c in $FAULT_COUNTERS $ACTIVE_EXTRA_FAULTS; do
         log "  telemetry $c=$(sysctl_val "$c")"
     done
     log "  telemetry gfxoff_state=$(sysctl_val debug.phx_gfxoff_state) entries=$(sysctl_val debug.phx_gfxoff_entries) wakes=$(sysctl_val debug.phx_gfxoff_wakes) errors=$(sysctl_val debug.phx_gfxoff_errors) reason=$(sysctl_val debug.phx_gfxoff_reason)"
@@ -399,7 +671,7 @@ trap 'on_exit' EXIT
 trap 'handle_signal INT 130' INT
 trap 'handle_signal TERM 143' TERM
 
-log "preflight OK: ws_pid=$WS_PID build=36 sdma=ok cppc_epp=128"
+log "preflight OK: ws_pid=$WS_PID build=36 sdma=ok cppc_epp=$CPPC_EPP"
 log "arming debug.phx_gfxoff_ms=$IDLE_MS then debug.phx_gfxoff=1 (duration=${DURATION}s sample=${SAMPLE_SEC}s out=$OUT_DIR)"
 if ! "$SYSCTL_BIN" -w "debug.phx_gfxoff_ms=$IDLE_MS" >/dev/null 2>&1; then
     ABORT_REASON="arm-gfxoff-ms-failed"
@@ -432,7 +704,7 @@ sample_and_check() {
     local phase="$1" now elapsed ts
     local entries refusals errors active state wakes reason
     local socket_mw apu_mw gfxclk busy gfx_temp zc_flips vbl_late ws_now
-    local pm_err hang_kills soft_resets uma_faults zc_faults c v
+    local pm_err hang_kills soft_resets uma_faults zc_faults vcn_err hwcur_err c v
     now="$(date +%s)"
     elapsed=$((now - START_EPOCH))
     ts="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
@@ -458,15 +730,17 @@ sample_and_check() {
     soft_resets="$(sysctl_val debug.phx_soft_resets)"
     uma_faults="$(sysctl_val debug.phx_uma_vram_faults)"
     zc_faults="$(sysctl_val debug.phxfb_zc_faults)"
+    vcn_err="$(sysctl_val debug.phx_vcn_errors)"
+    hwcur_err="$(sysctl_val debug.phxfb_hwcur_errors)"
 
     LAST_SOCKET_MW="$socket_mw"; LAST_APU_MW="$apu_mw"; LAST_GFXCLK="$gfxclk"
     LAST_BUSY="$busy"; LAST_GFX_TEMP="$gfx_temp"; LAST_WS_PID="$ws_now"
 
-    printf '%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s\n' \
+    printf '%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s\n' \
         "$ts" "$elapsed" "$phase" "$entries" "$refusals" "$errors" "$active" "$state" \
         "$wakes" "$reason" "$socket_mw" "$apu_mw" "$gfxclk" "$busy" "$gfx_temp" \
         "$zc_flips" "$vbl_late" "$ws_now" "$pm_err" "$hang_kills" "$soft_resets" \
-        "$uma_faults" "$zc_faults" >> "$CSV_OUT"
+        "$uma_faults" "$zc_faults" "$vcn_err" "$hwcur_err" >> "$CSV_OUT"
 
     if [ "$ws_now" != "$WS_PID" ]; then
         abort_soak "WindowServer PID changed $WS_PID->${ws_now:-missing}"
@@ -476,6 +750,14 @@ sample_and_check() {
                 "debug.phxfb_zc_faults=$zc_faults"; do
         c="${pair%%=*}"
         v="${pair#*=}"
+        [ "$v" = "0" ] || abort_soak "fault counter $c=${v:-missing}"
+    done
+    for c in $ACTIVE_EXTRA_FAULTS; do
+        v=""
+        case "$c" in
+            debug.phx_vcn_errors) v="$vcn_err" ;;
+            debug.phxfb_hwcur_errors) v="$hwcur_err" ;;
+        esac
         [ "$v" = "0" ] || abort_soak "fault counter $c=${v:-missing}"
     done
     case "$errors" in

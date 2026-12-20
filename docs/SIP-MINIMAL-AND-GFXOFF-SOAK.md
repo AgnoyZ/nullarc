@@ -165,9 +165,10 @@ When either key is `1`, the daemon refuses to arm unless all of these pass:
 4. All five fault counters are 0 before starting:
    `debug.phx_pm_errors`, `debug.phx_hang_kills`, `debug.phx_soft_resets`,
    `debug.phx_uma_vram_faults`, `debug.phxfb_zc_faults`.
-5. `CPPC_EPP` stays at the safe default `128`. Values `< 96` (including the
-   known-bad `64` that trips `debug.phx_pm_throttler=1` and clamps CPU cores
-   near 540 MHz) are refused unless explicitly started with `--unsafe-epp`.
+5. `CPPC_EPP` stays in the safe range (`>= 96`, golden baselines `128` generic /
+   `160` ThinkBook 16 G6+ AHP). Values `< 96` (including the known-bad `64`
+   that trips `debug.phx_pm_throttler=1` and clamps CPU cores near 540 MHz)
+   are refused unless explicitly started with `--unsafe-epp`.
 
 `PHX_SDMA_UNHALT=1` unhalts SDMA0 through `phxctl` debug selectors with
 readback verification (clear `SDMA0_F32_CNTL` bit 0 at `0xF89A`, set
@@ -223,9 +224,12 @@ sudo tools/power/phx_gfxoff_soak.sh --live \
   --out-dir /private/var/tmp/gfxoff-soak-mix-$(date -u +%Y%m%d-%H%M%SZ)
 ```
 
-The harness pre-flights the five fault counters = 0, WindowServer PID,
-PhxBringup build 36, SDMA0 unhalted state, `debug.phx_gfxoff_errors = 0`, and
-`CPPC_EPP = 128`. It samples every `--sample-sec` into `soak.csv` and writes
+The harness pre-flights the Phx fault counters = 0 (5 core + optional VCN/HW-cursor
+7-fault guard), WindowServer PID, PhxBringup build 36, SDMA0 unhalted state,
+`debug.phx_gfxoff_errors = 0`, safe `CPPC_EPP` (`160` ThinkBook golden baseline,
+`128` generic baseline, or safe value `>= 96` from `local.nullarc.phx-power-tune.conf`;
+never `64`), and `StapmCurrentLimit` / throttler sanity. It samples every
+`--sample-sec` into `soak.csv` and writes
 `summary.json` with averages/min/max/last values for `socket_mw`, `apu_mw`,
 `gfxclk`, `busy`, `gfx_temp`, `vbl_late_us`, GFXOFF entries/wakes/errors/
 active samples, and all five fault counters. It aborts immediately on any

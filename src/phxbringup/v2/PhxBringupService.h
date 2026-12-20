@@ -27,6 +27,7 @@
 #include "../core/phx_sched.h"
 #include "../core/phx_ip.h"
 #include "../core/ip/gfxoff.h"
+#include "../core/ip/sdma6.h"
 #include "../core/ip/mes11_bootstrap.h"
 #include "../core/ip/fw_stage_bootstrap.h"
 #include "../core/pm_gate.h"
