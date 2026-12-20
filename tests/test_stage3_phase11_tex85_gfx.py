@@ -173,8 +173,7 @@ class Phase11ContractTests(unittest.TestCase):
     def test_frontend_forbidden_kinds_stay_fail_closed(self):
         fe = read(FRONTEND_C)
         for needle in (
-            'md_has(anode, "texture3d")',
-            'md_has(anode, "texturecube")',
+            'md_has(anode, "texturecube_array")',
             'md_has(anode, "texture1d")',
             'md_has(anode, "array_ref")',
             'md_has_key(anode, "air.imageblock")',
@@ -184,6 +183,8 @@ class Phase11ContractTests(unittest.TestCase):
             self.assertIn(needle, fe, needle)
         self.assertNotIn('md_has(anode, "texture2d_array")', fe,
                          "texture2d_array metadata must now be modelled in the front end")
+        self.assertIn('AIR_INTR_SAMPLE_TEXTURE_3D', fe, "Phase 13 models texture3d in frontend")
+        self.assertIn('AIR_INTR_SAMPLE_TEXTURE_CUBE', fe, "Phase 13 models texturecube in frontend")
 
     def test_loader_rejects_texture2d_array_fail_closed(self):
         lc = read(LOADER_C)
