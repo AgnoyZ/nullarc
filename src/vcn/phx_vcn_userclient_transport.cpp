@@ -602,6 +602,7 @@ void PhxBringupVcnTransport::close() {
     nextVa_ = 0;
     nextSyntheticHandle_ = 0x40000000u;
     ib_ = Buffer{};
+    directTarget_ = nullptr;
 }
 
 void PhxBringupVcnTransport::releaseContext() {
@@ -880,14 +881,47 @@ void PhxBringupVcnTransport::flushCpuWrites(const Buffer &buf, uint64_t off, uin
     std::atomic_thread_fence(std::memory_order_seq_cst);
 }
 
+void PhxBringupVcnTransport::armDirectReadback(DirectReadbackTarget *target) {
+    directTarget_ = target;
+}
+
+void PhxBringupVcnTransport::clearDirectReadback() {
+    directTarget_ = nullptr;
+}
+
 int PhxBringupVcnTransport::readback(const Buffer &buf, uint64_t off, uint64_t len) {
     if (!open_ || !ops_)
         return -ENOTCONN;
     if (fault_ != 0)
         return fault_;
-    // Legacy GPUVM BOs map the device memory directly, so there is nothing to copy.
-    if (!coherentMc_ && !dynamicBo_)
+    // Consume the armed single-frame direct target (if any) on exit so a stale pointer can never
+    // outlive one readback call.
+    DirectReadbackTarget *const target = directTarget_;
+    directTarget_ = nullptr;
+
+    // Legacy GPUVM BOs map device memory directly into buf.cpu: no kernel copy is needed. If the
+    // caller armed a direct target, copy once straight from the mapped BO into the locked target
+    // planes (or recognize aliased pointers for true zero-memcpy) and issue a coherency barrier.
+    if (!coherentMc_ && !dynamicBo_) {
+        if (target && off == 0 && target->luma && target->chroma && target->lumaBytes > 0 &&
+            target->chromaBytes > 0 && target->lumaBytes <= buf.size &&
+            target->chromaOffsetInSurface <= buf.size &&
+            target->chromaBytes <= buf.size - target->chromaOffsetInSurface && buf.cpu) {
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            if (target->luma == buf.cpu &&
+                target->chroma == buf.cpu + target->chromaOffsetInSurface) {
+                target->directBoZeroMemcpy = true;
+            } else {
+                memcpy(target->luma, buf.cpu, static_cast<size_t>(target->lumaBytes));
+                memcpy(target->chroma, buf.cpu + target->chromaOffsetInSurface,
+                       static_cast<size_t>(target->chromaBytes));
+                target->directBoZeroMemcpy = false;
+            }
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            target->consumed = true;
+        }
         return 0;
+    }
     if (len == 0)
         return 0;
     LiveBuffer *live = find(buf.handle);
@@ -895,6 +929,49 @@ int PhxBringupVcnTransport::readback(const Buffer &buf, uint64_t off, uint64_t l
         return -EINVAL;
     if (off > live->size || len > live->size - off)
         return -EINVAL;
+
+    // Zero-copy direct-to-IOSurface readback: when the backend verified alignment/stride/format/
+    // bounds and armed a target, transfer luma and chroma straight into the locked destination
+    // planes, eliminating the shadow-buffer staging copy and row-by-row copy loop.
+    if (target && off == 0 && target->luma && target->chroma && target->lumaBytes > 0 &&
+        target->chromaBytes > 0 && target->lumaBytes <= live->size &&
+        target->chromaOffsetInSurface <= live->size &&
+        target->chromaBytes <= live->size - target->chromaOffsetInSurface &&
+        (target->chromaOffsetInSurface & 3ull) == 0 &&
+        (target->lumaBytes & 3ull) == 0 && (target->chromaBytes & 3ull) == 0) {
+        int rc = 0;
+        if (target->contiguous &&
+            target->chroma == target->luma + target->chromaOffsetInSurface &&
+            target->lumaBytes == target->chromaOffsetInSurface) {
+            const uint64_t combined = target->lumaBytes + target->chromaBytes;
+            if (combined <= live->size) {
+                rc = dynamicBo_ ? gpuVmIoTo(*live, 0, combined, target->luma)
+                                : arenaIoTo(*live, 0, combined, target->luma);
+            } else {
+                rc = -EINVAL;
+            }
+        } else {
+            rc = dynamicBo_ ? gpuVmIoTo(*live, 0, target->lumaBytes, target->luma)
+                            : arenaIoTo(*live, 0, target->lumaBytes, target->luma);
+            if (rc == 0) {
+                rc = dynamicBo_
+                         ? gpuVmIoTo(*live, target->chromaOffsetInSurface, target->chromaBytes,
+                                     target->chroma)
+                         : arenaIoTo(*live, target->chromaOffsetInSurface, target->chromaBytes,
+                                     target->chroma);
+            }
+        }
+        if (rc != 0) {
+            fault_ = rc;
+            quarantineAll();
+            return rc;
+        }
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        target->consumed = true;
+        target->directBoZeroMemcpy = false;
+        return 0;
+    }
+
     const int rc = dynamicBo_ ? gpuVmIo(*live, off, len, false)
                               : arenaIo(*live, off, len, false);
     if (rc != 0) {
@@ -902,6 +979,34 @@ int PhxBringupVcnTransport::readback(const Buffer &buf, uint64_t off, uint64_t l
         quarantineAll();
     }
     return rc;
+}
+
+int PhxBringupVcnTransport::gpuVmIoTo(LiveBuffer &b, uint64_t off, uint64_t len, uint8_t *dst) {
+    if (!ops_ || !b.dynamic || !dst || len == 0)
+        return len == 0 ? 0 : -EINVAL;
+    if ((off & 3ull) != 0 || off > b.size || len > b.size - off)
+        return -EINVAL;
+    if (!ensureStaging(len))
+        return -ENOMEM;
+    uint64_t cur = off;
+    const uint64_t end = off + len;
+    uint64_t dstOff = 0;
+    while (cur < end) {
+        uint64_t chunk = end - cur;
+        if (chunk > staging_.size)
+            chunk = staging_.size;
+        if (chunk > PHXN_VCN_BO_IO_MAX)
+            chunk = PHXN_VCN_BO_IO_MAX;
+        if (chunk == 0)
+            return -EINVAL;
+        const int rc = gpuVmIoChunk(b.vcnBoHandle, cur, dst + dstOff, static_cast<uint32_t>(chunk),
+                                    false);
+        if (rc != 0)
+            return rc;
+        cur += chunk;
+        dstOff += chunk;
+    }
+    return 0;
 }
 
 int PhxBringupVcnTransport::gpuVmIo(LiveBuffer &b, uint64_t off, uint64_t len, bool toVm) {
@@ -971,6 +1076,20 @@ int PhxBringupVcnTransport::gpuVmIoChunk(uint32_t boHandle, uint64_t boOffset, u
     return 0;
 }
 
+int PhxBringupVcnTransport::arenaIoTo(LiveBuffer &b, uint64_t off, uint64_t len, uint8_t *dst) {
+    if (!ops_ || !dst || len == 0)
+        return len == 0 ? 0 : -EINVAL;
+    if ((off & 3ull) != 0 || off > b.size || len > b.size - off)
+        return -EINVAL;
+    if (len > PHXN_VCN_ARENA_IO_MAX && !bulkDisabled_) {
+        const int rc = arenaBulk(b, off, len, false, dst);
+        if (rc != kBulkUnsupported)
+            return rc;
+        bulkDisabled_ = true;
+    }
+    return arenaIoLoop(b, off, len, false, dst);
+}
+
 int PhxBringupVcnTransport::arenaIo(LiveBuffer &b, uint64_t off, uint64_t len, bool toArena) {
     if (!ops_ || len == 0)
         return 0;
@@ -979,25 +1098,29 @@ int PhxBringupVcnTransport::arenaIo(LiveBuffer &b, uint64_t off, uint64_t len, b
     // Selector 127 moves a whole range with one IOKit round trip and ONE HDP drain; selector 126 is
     // one call and one drain per 1024 bytes. Tiny writes stay inline on 126 (no staging BO needed).
     if (len > PHXN_VCN_ARENA_IO_MAX && !bulkDisabled_) {
-        const int rc = arenaBulk(b, off, len, toArena);
+        const int rc = arenaBulk(b, off, len, toArena, nullptr);
         if (rc != kBulkUnsupported)
             return rc;
         // A kernel that predates selector 127. The connection stays usable: keep the 126 loop.
         bulkDisabled_ = true;
     }
-    return arenaIoLoop(b, off, len, toArena);
+    return arenaIoLoop(b, off, len, toArena, nullptr);
 }
 
-int PhxBringupVcnTransport::arenaIoLoop(LiveBuffer &b, uint64_t off, uint64_t len, bool toArena) {
+int PhxBringupVcnTransport::arenaIoLoop(LiveBuffer &b, uint64_t off, uint64_t len, bool toArena,
+                                        uint8_t *dstOverride) {
     // Selector 126 requires a 4-byte-aligned arena offset; bytes may be any length. Rounding the
     // start down stays inside this buffer, so a readback can never touch a neighbour's bytes.
+    if (dstOverride && (toArena || (off & 3ull) != 0))
+        return -EINVAL;
     uint64_t cur = off & ~3ull;
     const uint64_t end = off + len;
     while (cur < end) {
         const uint64_t remain = end - cur;
         const uint32_t chunk =
             static_cast<uint32_t>(remain < PHXN_VCN_ARENA_IO_MAX ? remain : PHXN_VCN_ARENA_IO_MAX);
-        const int rc = arenaIoChunk(b.arenaOffset + cur, b.cpu + cur, chunk, toArena);
+        uint8_t *ptr = dstOverride ? (dstOverride + (cur - off)) : (b.cpu + cur);
+        const int rc = arenaIoChunk(b.arenaOffset + cur, ptr, chunk, toArena);
         if (rc != 0)
             return rc;
         cur += chunk;
@@ -1005,10 +1128,13 @@ int PhxBringupVcnTransport::arenaIoLoop(LiveBuffer &b, uint64_t off, uint64_t le
     return 0;
 }
 
-int PhxBringupVcnTransport::arenaBulk(LiveBuffer &b, uint64_t off, uint64_t len, bool toArena) {
+int PhxBringupVcnTransport::arenaBulk(LiveBuffer &b, uint64_t off, uint64_t len, bool toArena,
+                                      uint8_t *dstOverride) {
     if (!ops_ || len == 0)
         return 0;
     if (off > b.size || len > b.size - off)
+        return -EINVAL;
+    if (dstOverride && (toArena || (off & 3ull) != 0))
         return -EINVAL;
     // Selector 127 requires a 4-byte-aligned arena offset. Start at the 4-byte boundary at or below
     // `off`, exactly like the 126 loop; that head stays inside this buffer, never a neighbour's. Size
@@ -1027,8 +1153,9 @@ int PhxBringupVcnTransport::arenaBulk(LiveBuffer &b, uint64_t off, uint64_t len,
             chunk = staging_.size;   // a >32 MiB transfer is split at the staging BO size
         if (chunk == 0 || chunk > PHXN_VCN_BULK_IO_MAX)
             return -EINVAL;
+        uint8_t *ptr = dstOverride ? (dstOverride + (cur - off)) : (b.cpu + cur);
         const int rc =
-            bulkChunk(b.arenaOffset + cur, b.cpu + cur, static_cast<uint32_t>(chunk), toArena);
+            bulkChunk(b.arenaOffset + cur, ptr, static_cast<uint32_t>(chunk), toArena);
         if (rc != 0)
             return rc;
         cur += chunk;

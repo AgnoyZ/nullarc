@@ -2356,7 +2356,8 @@ VCN_TESTS = $(TEST_BIN_DIR)/test_rdna3_vcn_firmware \
         $(TEST_BIN_DIR)/test_phx_av1 \
         $(TEST_BIN_DIR)/test_phx_av1_vp9_hardening
 
-VT_REAL_SRCS = src/vcn/phx_vcn_userclient_transport.cpp src/vcn/phx_video_decoder.cpp \
+VT_REAL_SRCS = src/vcn/phx_vcn_userclient_transport.cpp src/vcn/phx_vcn_zerocopy.cpp \
+        src/vcn/phx_video_decoder.cpp \
         src/vcn/phx_h264_decoder.cpp src/vcn/phx_h264_vcn.cpp src/vcn/phx_h264_parser.cpp \
         src/vcn/phx_hevc_decoder.cpp src/vcn/phx_hevc_vcn.cpp src/vcn/phx_hevc_parser.cpp \
         src/vcn/phx_vp9_decoder.cpp src/vcn/phx_vp9_vcn.cpp src/vcn/phx_vp9_parser.cpp \
@@ -2369,7 +2370,8 @@ DARWIN_TESTS = $(TEST_BIN_DIR)/test_phx_vcn_vt_backend \
         $(TEST_BIN_DIR)/test_phx_vcn_vt_registration \
         $(TEST_BIN_DIR)/test_phx_vcn_vt_session \
         $(TEST_BIN_DIR)/test_phx_vcn_vt_real_pipeline \
-        $(TEST_BIN_DIR)/test_phx_vcn_vt_enc_session
+        $(TEST_BIN_DIR)/test_phx_vcn_vt_enc_session \
+        $(TEST_BIN_DIR)/test_vcn_iosurface_zerocopy
 
 build:
 	mkdir -p $@
@@ -2407,25 +2409,30 @@ $(TEST_BIN_DIR)/test_phx_vcn_enc_session: tests/test_phx_vcn_enc_session.cpp src
 $(TEST_BIN_DIR)/test_phx_vcn_vt_backend: tests/test_phx_vcn_vt_backend.mm src/vcn/phx_vcn_vt_backend.mm src/vcn/phx_vcn_vt_backend.h src/vcn/phx_vcn_coherent_arena.h src/vcn/phx_vcn_gpuvm_budget.h src/vcn/phx_vcn_transport.cpp src/vcn/phx_vcn_transport.h src/vcn/phx_vt_routing.cpp src/vcn/phx_vt_routing.h $(VT_REAL_SRCS) | $(TEST_BIN_DIR)
 	$(CXX) $(CXXFLAGS) -ObjC++ $(VCN_SAN) $(INCLUDES) tests/test_phx_vcn_vt_backend.mm src/vcn/phx_vcn_vt_backend.mm src/vcn/phx_vcn_transport.cpp src/vcn/phx_vt_routing.cpp $(VT_REAL_SRCS) -framework CoreVideo -framework Foundation -framework IOKit -o $@
 
-$(TEST_BIN_DIR)/test_phx_vcn_vt_registration: tests/test_phx_vcn_vt_registration.m src/nmplugin/phxvcnvt.m src/nmplugin/phxvcnvt.h src/nmplugin/phxvcnvt_decoder.mm src/nmplugin/phxvcnvt_spi.h src/vcn/phx_vcn_vt_backend.mm src/vcn/phx_vcn_vt_backend.h src/vcn/phx_vcn_coherent_arena.h src/vcn/phx_vcn_gpuvm_budget.h src/vcn/phx_vcn_transport.cpp src/vcn/phx_vcn_transport.h src/vcn/phx_vt_routing.cpp src/vcn/phx_vt_routing.h src/vcn/phx_h264_parser.cpp src/vcn/phx_h264_parser.h src/vcn/phx_hevc_parser.cpp src/vcn/phx_hevc_parser.h $(VT_REAL_SRCS) | $(TEST_BIN_DIR)
-	$(CXX) $(filter-out -std=%,$(CXXFLAGS)) -fobjc-arc -DPHXVCNVT_TEST_REGISTER $(INCLUDES) tests/test_phx_vcn_vt_registration.m src/nmplugin/phxvcnvt.m src/nmplugin/phxvcnvt_decoder.mm src/vcn/phx_vcn_vt_backend.mm src/vcn/phx_vcn_transport.cpp src/vcn/phx_vt_routing.cpp $(VT_REAL_SRCS) -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework Foundation -framework IOKit -o $@
+$(TEST_BIN_DIR)/test_phx_vcn_vt_registration: tests/test_phx_vcn_vt_registration.m src/nmplugin/phxvcnvt.m src/nmplugin/phxvcnvt.h src/nmplugin/phxvcnvt_decoder.mm src/nmplugin/phxvcnvt_spi.h src/vcn/phx_vcn_vt_backend.mm src/vcn/phx_vcn_vt_backend.h src/vcn/phx_vcn_zerocopy.h src/vcn/phx_vcn_coherent_arena.h src/vcn/phx_vcn_gpuvm_budget.h src/vcn/phx_vcn_transport.cpp src/vcn/phx_vcn_transport.h src/vcn/phx_vt_routing.cpp src/vcn/phx_vt_routing.h src/vcn/phx_h264_parser.cpp src/vcn/phx_h264_parser.h src/vcn/phx_hevc_parser.cpp src/vcn/phx_hevc_parser.h $(VT_REAL_SRCS) | $(TEST_BIN_DIR)
+	$(CXX) $(filter-out -std=%,$(CXXFLAGS)) -fobjc-arc -DPHXVCNVT_TEST_REGISTER $(INCLUDES) tests/test_phx_vcn_vt_registration.m src/nmplugin/phxvcnvt.m src/nmplugin/phxvcnvt_decoder.mm src/vcn/phx_vcn_vt_backend.mm src/vcn/phx_vcn_transport.cpp src/vcn/phx_vt_routing.cpp $(VT_REAL_SRCS) -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework Foundation -framework IOSurface -framework IOKit -o $@
 
-build/libphxvcnvt.dylib: src/nmplugin/phxvcnvt.m src/nmplugin/phxvcnvt.h src/nmplugin/phxvcnvt_decoder.mm src/nmplugin/phxvcnvt_encoder.mm src/nmplugin/phxvcnvt_spi.h src/nmplugin/build-phxvcnvt.sh src/vcn/phx_vcn_vt_backend.mm src/vcn/phx_vcn_gpuvm_budget.h src/vcn/phx_vcn_transport.cpp src/vcn/phx_vt_routing.cpp src/vcn/phx_h264_parser.cpp src/vcn/phx_hevc_parser.cpp src/vcn/phx_vcn_enc_session.cpp src/vcn/phx_vcn_enc_session.h src/amd/phx_vcn_enc_msg.h $(VT_REAL_SRCS) | build
+build/libphxvcnvt.dylib: src/nmplugin/phxvcnvt.m src/nmplugin/phxvcnvt.h src/nmplugin/phxvcnvt_decoder.mm src/nmplugin/phxvcnvt_encoder.mm src/nmplugin/phxvcnvt_spi.h src/nmplugin/build-phxvcnvt.sh src/vcn/phx_vcn_vt_backend.mm src/vcn/phx_vcn_zerocopy.h src/vcn/phx_vcn_gpuvm_budget.h src/vcn/phx_vcn_transport.cpp src/vcn/phx_vt_routing.cpp src/vcn/phx_h264_parser.cpp src/vcn/phx_hevc_parser.cpp src/vcn/phx_vcn_enc_session.cpp src/vcn/phx_vcn_enc_session.h src/amd/phx_vcn_enc_msg.h $(VT_REAL_SRCS) | build
 	sh src/nmplugin/build-phxvcnvt.sh "$(abspath $@)"
 
-build/libphxvcnvt-san.dylib: src/nmplugin/phxvcnvt.m src/nmplugin/phxvcnvt.h src/nmplugin/phxvcnvt_decoder.mm src/nmplugin/phxvcnvt_encoder.mm src/nmplugin/phxvcnvt_spi.h src/nmplugin/build-phxvcnvt.sh src/vcn/phx_vcn_vt_backend.mm src/vcn/phx_vcn_gpuvm_budget.h src/vcn/phx_vcn_transport.cpp src/vcn/phx_vt_routing.cpp src/vcn/phx_h264_parser.cpp src/vcn/phx_hevc_parser.cpp src/vcn/phx_vcn_enc_session.cpp src/vcn/phx_vcn_enc_session.h src/amd/phx_vcn_enc_msg.h $(VT_REAL_SRCS) | build
+build/libphxvcnvt-san.dylib: src/nmplugin/phxvcnvt.m src/nmplugin/phxvcnvt.h src/nmplugin/phxvcnvt_decoder.mm src/nmplugin/phxvcnvt_encoder.mm src/nmplugin/phxvcnvt_spi.h src/nmplugin/build-phxvcnvt.sh src/vcn/phx_vcn_vt_backend.mm src/vcn/phx_vcn_zerocopy.h src/vcn/phx_vcn_gpuvm_budget.h src/vcn/phx_vcn_transport.cpp src/vcn/phx_vt_routing.cpp src/vcn/phx_h264_parser.cpp src/vcn/phx_hevc_parser.cpp src/vcn/phx_vcn_enc_session.cpp src/vcn/phx_vcn_enc_session.h src/amd/phx_vcn_enc_msg.h $(VT_REAL_SRCS) | build
 	PHXVCNVT_SAN_FLAGS="-fsanitize=address,undefined -fno-sanitize-recover=all" sh src/nmplugin/build-phxvcnvt.sh "$(abspath $@)"
 
-$(TEST_BIN_DIR)/test_phx_vcn_vt_session: tests/test_phx_vcn_vt_session.mm src/vcn/phx_vcn_vt_backend.mm src/vcn/phx_vcn_vt_backend.h src/vcn/phx_vcn_coherent_arena.h src/vcn/phx_vcn_gpuvm_budget.h src/vcn/phx_vcn_transport.cpp src/vcn/phx_vcn_transport.h src/vcn/phx_vt_routing.cpp src/vcn/phx_vt_routing.h build/libphxvcnvt.dylib $(VT_REAL_SRCS) | $(TEST_BIN_DIR)
-	$(CXX) $(CXXFLAGS) -ObjC++ $(VCN_SAN) $(INCLUDES) tests/test_phx_vcn_vt_session.mm src/vcn/phx_vcn_vt_backend.mm src/vcn/phx_vcn_transport.cpp src/vcn/phx_vt_routing.cpp $(VT_REAL_SRCS) -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework Foundation -framework IOKit -o $@
+$(TEST_BIN_DIR)/test_phx_vcn_vt_session: tests/test_phx_vcn_vt_session.mm src/vcn/phx_vcn_vt_backend.mm src/vcn/phx_vcn_vt_backend.h src/vcn/phx_vcn_zerocopy.h src/vcn/phx_vcn_coherent_arena.h src/vcn/phx_vcn_gpuvm_budget.h src/vcn/phx_vcn_transport.cpp src/vcn/phx_vcn_transport.h src/vcn/phx_vt_routing.cpp src/vcn/phx_vt_routing.h build/libphxvcnvt.dylib $(VT_REAL_SRCS) | $(TEST_BIN_DIR)
+	$(CXX) $(CXXFLAGS) -ObjC++ $(VCN_SAN) $(INCLUDES) tests/test_phx_vcn_vt_session.mm src/vcn/phx_vcn_vt_backend.mm src/vcn/phx_vcn_transport.cpp src/vcn/phx_vt_routing.cpp $(VT_REAL_SRCS) -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework Foundation -framework IOSurface -framework IOKit -o $@
 
 $(TEST_BIN_DIR)/test_phx_vcn_vt_enc_session: tests/test_phx_vcn_vt_enc_session.mm src/amd/phx_vcn_enc_msg.h src/vcn/phx_hevc_parser.cpp src/vcn/phx_hevc_parser.h build/libphxvcnvt.dylib | $(TEST_BIN_DIR)
 	$(CXX) $(CXXFLAGS) -ObjC++ $(VCN_SAN) $(INCLUDES) tests/test_phx_vcn_vt_enc_session.mm src/vcn/phx_hevc_parser.cpp -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework Foundation -o $@
 
-$(TEST_BIN_DIR)/test_phx_vcn_vt_real_pipeline: tests/test_phx_vcn_vt_real_pipeline.mm tests/fixtures/av1/av1_keyframes_1080p.inc tests/phx_vcn_fake_kernel.h src/nmplugin/phxvcnvt.m src/nmplugin/phxvcnvt.h src/nmplugin/phxvcnvt_decoder.mm src/nmplugin/phxvcnvt_encoder.mm src/nmplugin/phxvcnvt_spi.h src/vcn/phx_vcn_vt_backend.mm src/vcn/phx_vcn_gpuvm_budget.h src/vcn/phx_vcn_transport.cpp src/vcn/phx_vt_routing.cpp src/vcn/phx_h264_parser.cpp src/vcn/phx_hevc_parser.cpp src/vcn/phx_vcn_enc_session.cpp $(VT_REAL_SRCS) | $(TEST_BIN_DIR)
-	$(CXX) $(CXXFLAGS) -ObjC++ $(VCN_SAN) $(INCLUDES) tests/test_phx_vcn_vt_real_pipeline.mm src/nmplugin/phxvcnvt.m src/nmplugin/phxvcnvt_decoder.mm src/nmplugin/phxvcnvt_encoder.mm src/vcn/phx_vcn_vt_backend.mm src/vcn/phx_vcn_transport.cpp src/vcn/phx_vt_routing.cpp src/vcn/phx_vcn_enc_session.cpp $(VT_REAL_SRCS) -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework Foundation -framework IOKit -o $@
+$(TEST_BIN_DIR)/test_phx_vcn_vt_real_pipeline: tests/test_phx_vcn_vt_real_pipeline.mm tests/fixtures/av1/av1_keyframes_1080p.inc tests/phx_vcn_fake_kernel.h src/nmplugin/phxvcnvt.m src/nmplugin/phxvcnvt.h src/nmplugin/phxvcnvt_decoder.mm src/nmplugin/phxvcnvt_encoder.mm src/nmplugin/phxvcnvt_spi.h src/vcn/phx_vcn_vt_backend.mm src/vcn/phx_vcn_zerocopy.h src/vcn/phx_vcn_gpuvm_budget.h src/vcn/phx_vcn_transport.cpp src/vcn/phx_vt_routing.cpp src/vcn/phx_h264_parser.cpp src/vcn/phx_hevc_parser.cpp src/vcn/phx_vcn_enc_session.cpp $(VT_REAL_SRCS) | $(TEST_BIN_DIR)
+	$(CXX) $(CXXFLAGS) -ObjC++ $(VCN_SAN) $(INCLUDES) tests/test_phx_vcn_vt_real_pipeline.mm src/nmplugin/phxvcnvt.m src/nmplugin/phxvcnvt_decoder.mm src/nmplugin/phxvcnvt_encoder.mm src/vcn/phx_vcn_vt_backend.mm src/vcn/phx_vcn_transport.cpp src/vcn/phx_vt_routing.cpp src/vcn/phx_vcn_enc_session.cpp $(VT_REAL_SRCS) -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework Foundation -framework IOSurface -framework IOKit -o $@
 
-.PHONY: test-vcn test-vt
+$(TEST_BIN_DIR)/test_vcn_iosurface_zerocopy: tests/test_vcn_iosurface_zerocopy.mm tests/fixtures/av1/av1_keyframes_4k.inc tests/fixtures/av1/av1_4k_8bit_3840x2160.ivf tests/fixtures/av1/av1_4k_10bit_3840x2160.ivf tests/phx_vcn_fake_kernel.h src/nmplugin/phxvcnvt.m src/nmplugin/phxvcnvt.h src/nmplugin/phxvcnvt_decoder.mm src/nmplugin/phxvcnvt_encoder.mm src/nmplugin/phxvcnvt_spi.h src/vcn/phx_vcn_vt_backend.mm src/vcn/phx_vcn_vt_backend.h src/vcn/phx_vcn_zerocopy.h src/vcn/phx_vcn_zerocopy.cpp src/vcn/phx_vcn_gpuvm_budget.h src/vcn/phx_vcn_transport.cpp src/vcn/phx_vt_routing.cpp src/vcn/phx_vcn_enc_session.cpp $(VT_REAL_SRCS) | $(TEST_BIN_DIR)
+	$(CXX) $(CXXFLAGS) -ObjC++ $(VCN_SAN) $(INCLUDES) tests/test_vcn_iosurface_zerocopy.mm src/nmplugin/phxvcnvt.m src/nmplugin/phxvcnvt_decoder.mm src/nmplugin/phxvcnvt_encoder.mm src/vcn/phx_vcn_vt_backend.mm src/vcn/phx_vcn_transport.cpp src/vcn/phx_vt_routing.cpp src/vcn/phx_vcn_enc_session.cpp $(VT_REAL_SRCS) -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework Foundation -framework IOSurface -framework IOKit -o $@
+
+.PHONY: test-vcn test-vt test-vcn-iosurface-zerocopy
+test-vcn-iosurface-zerocopy: $(TEST_BIN_DIR)/test_vcn_iosurface_zerocopy
+	env -u NVMTL_VCNVT -u NVMTL_VCN_VT -u NMXVT -u PHXVCNVT_REAL -u PHX_VCN_ZEROCOPY_OUT ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_vcn_iosurface_zerocopy
 test-vcn: $(VCN_TESTS)
 	python3 -B tests/test_phx_vcn40_tool.py
 	python3 -B tests/test_phx_vcndecode_tool.py
@@ -2443,6 +2450,7 @@ test-vt: $(DARWIN_TESTS) build/libphxvcnvt.dylib build/libphxvcnvt-san.dylib
 	env -u NVMTL_VCNVT -u NVMTL_VCN_VT -u NMXVT -u PHXVCNVT_REAL ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_phx_vcn_vt_real_pipeline
 	env -u NVMTL_VCNVT -u NVMTL_VCN_VT -u NMXVT -u PHXVCNVT_REAL ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_phx_vcn_vt_enc_session build/libphxvcnvt.dylib
 	env -u NVMTL_VCNVT -u NVMTL_VCN_VT -u NMXVT -u PHXVCNVT_REAL ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_phx_vcn_vt_enc_session build/libphxvcnvt-san.dylib
+	env -u NVMTL_VCNVT -u NVMTL_VCN_VT -u NMXVT -u PHXVCNVT_REAL -u PHX_VCN_ZEROCOPY_OUT ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_vcn_iosurface_zerocopy
 
 # ---- Native Compute P3 + P8-2: Standalone GFX11 MEC Native Blit Engine (offline only) ----
 $(TEST_BIN_DIR)/test_native_blit: tests/test_native_blit.c \

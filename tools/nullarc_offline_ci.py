@@ -81,6 +81,7 @@ STRIPPED_ENV_VARS: Tuple[str, ...] = (
     "NVMTL_COMPUTE_WAVE_SIZE",
     "NVMTL_APP_PROFILES",
     "RADV_PERFTEST",
+    "PHX_VCN_ZEROCOPY_OUT",
 )
 
 # Forbidden live-GPU / system-mutating tokens checked by self-audit and tests.

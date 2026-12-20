@@ -205,6 +205,15 @@ struct OutputSink {
     uint8_t *chroma = nullptr;
     size_t chromaStride = 0;  // bytes
     size_t chromaRows = 0;
+    // Optional IOSurface / CoreVideo metadata populated by callers (e.g. libphxvcnvt) so the
+    // backend can validate zero-copy eligibility (pixel format, backing size, linearity, coherency)
+    // and fail closed to the proven copy path when any precondition is unmet.
+    uint32_t pixelFormat = 0;        // CoreVideo OSType ('420v', '420f', 'x420', 0 = infer from plan)
+    uint32_t planeCount = 2;         // must be 2 for NV12 / P010
+    uint64_t backingSize = 0;        // IOSurfaceGetAllocSize() when known; 0 = unknown
+    bool isIOSurfaceBacked = false;  // true when backed by a real IOSurface
+    bool isLinear = true;            // false for compressed / tiled surfaces (fail closed)
+    bool cpuCoherent = true;         // false if CPU cache coherency is unavailable (fail closed)
 
     bool valid() const {
         return luma && lumaStride > 0 && lumaRows > 0 && chroma && chromaStride > 0 && chromaRows > 0;
@@ -221,6 +230,9 @@ struct OutputFrame {
     // True when decodeTo filled the caller's OutputSink directly and storage was intentionally
     // left empty (no redundant full-frame allocation or copy).
     bool direct = false;
+    // True when the frame took the VCN zero-copy / direct-to-IOSurface readback path (no CPU
+    // shadow-buffer copy and no row-by-row copy loop).
+    bool zeroCopy = false;
 
     bool valid() const {
         return generation != 0 && plan.valid() &&
