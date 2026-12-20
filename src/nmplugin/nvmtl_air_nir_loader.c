@@ -9,6 +9,15 @@
  * (NVMTL_COMPUTE_BACKEND!=native or NVMTL_AIR_COMPILER unset/"spirv") this translation unit never calls dlopen
  * and changes no driver behaviour. See nvmtl_air_nir_loader.h for the contract.
  */
+/* Stage 3 Phase 16: atomic disk ISA cache warm-start (compute ABI v1 + graphics ABI v2). The glue header is
+ * always included; the implementation is embedded for the single-TU legacy test builds that link only this file
+ * with the PM4/native helpers. Production builds compile src/nmplugin/nvmtl_air_nir_isa_cache.c as its own TU
+ * (and nvmtl_native_isa_cache.c separately) with -DNVMTL_AIR_NIR_ISA_CACHE_EXTERNAL. */
+#include "nvmtl_air_nir_isa_cache.h"
+#if !defined(NVMTL_AIR_NIR_ISA_CACHE_EXTERNAL)
+#include "nvmtl_air_nir_isa_cache.c"
+#endif
+
 #include "nvmtl_air_nir_loader.h"
 #include "nvmtl_pm4_gfx11_tex.h"
 
@@ -52,6 +61,13 @@ typedef struct {
     nullarc_gfx_compile_fn gfx_compile;
     nullarc_gfx_result_free_fn gfx_result_free;
     nvmtl_air_nir_telemetry tel;
+    /* Stage 3 Phase 16 disk ISA cache handle (lazily opened while g_loader.lock is held). isa_cache_state:
+     * 0 = not attempted, 1 = open, -1 = unavailable for the current dir/quota config. */
+    nvmtl_air_nir_isa_cache_t *isa_cache;
+    char isa_cache_dir[NVMTL_ISA_CACHE_DIR_MAX];
+    uint64_t isa_cache_max_bytes;
+    uint32_t isa_cache_max_entries;
+    int isa_cache_state;
 } air_nir_loader_state;
 
 static air_nir_loader_state g_loader = {
@@ -174,7 +190,11 @@ static int air_ll_mentions_unsupported_runtime_feature(const char *ll)
            strstr(ll, "texture_buffer") != NULL ||
            strstr(ll, "array_ref<texture3d") != NULL ||
            strstr(ll, "array_ref<texturecube") != NULL ||
-           strstr(ll, "array_ref<texture1d") != NULL;
+           strstr(ll, "array_ref<texture1d") != NULL ||
+           /* Phase 16: visible-function tables and references need indirect-call support and stay fail-closed. */
+           strstr(ll, "visible_function_table") != NULL ||
+           strstr(ll, "visible_function_reference") != NULL ||
+           strstr(ll, "MTL_VISIBLE_FN_REF") != NULL;
 }
 
 const char *nvmtl_air_nir_status_name(int status)
@@ -558,6 +578,141 @@ static int loader_ensure_locked(const char *path, char *err, size_t err_len)
     return NVMTL_AIR_NIR_OK;
 }
 
+/* ---- Stage 3 Phase 16 disk ISA cache glue (all helpers require g_loader.lock) ---- */
+
+static nvmtl_air_nir_isa_cache_t *loader_cache_ensure_locked(void)
+{
+    if (!nvmtl_air_nir_cache_enabled())
+        return NULL;
+    nvmtl_air_nir_isa_cache_config_t cfg;
+    if (!nvmtl_air_nir_isa_cache_config_from_env(&cfg))
+        return NULL;
+    const int same = g_loader.isa_cache && strcmp(g_loader.isa_cache_dir, cfg.dir) == 0 &&
+                     g_loader.isa_cache_max_bytes == cfg.max_bytes &&
+                     g_loader.isa_cache_max_entries == cfg.max_entries;
+    if (same && g_loader.isa_cache_state == 1)
+        return g_loader.isa_cache;
+    if (same && g_loader.isa_cache_state == -1)
+        return NULL;
+    if (g_loader.isa_cache) {
+        nvmtl_air_nir_isa_cache_close(g_loader.isa_cache);
+        g_loader.isa_cache = NULL;
+    }
+    snprintf(g_loader.isa_cache_dir, sizeof g_loader.isa_cache_dir, "%s", cfg.dir);
+    g_loader.isa_cache_max_bytes = cfg.max_bytes;
+    g_loader.isa_cache_max_entries = cfg.max_entries;
+    g_loader.isa_cache_state = 0;
+    nvmtl_air_nir_isa_cache_t *c = NULL;
+    if (nvmtl_air_nir_isa_cache_open(&cfg, &c) == NVMTL_ISA_OK) {
+        g_loader.isa_cache = c;
+        g_loader.isa_cache_state = 1;
+        return c;
+    }
+    g_loader.isa_cache_state = -1;
+    return NULL;
+}
+
+static uint32_t loader_cache_ext_flags(int allow_fc, int allow_argbuf, int allow_tex3d)
+{
+    uint32_t e = 0u;
+    if (allow_fc) e |= NULLARC_AIR_NIR_EXT_FLAG_ALLOW_FC;
+    if (allow_argbuf) e |= NULLARC_AIR_NIR_EXT_FLAG_ALLOW_ARGBUF;
+    if (allow_tex3d) e |= NULLARC_AIR_NIR_EXT_FLAG_ALLOW_TEX3D;
+    return e;
+}
+
+/* Build the key preimage for the currently loaded dylib. Returns 1 on success. */
+static int loader_build_cache_meta_locked(const char *ll, uint32_t abi_version, uint32_t stage,
+                                          uint32_t request_flags, uint32_t ext_flags,
+                                          uint32_t allow_textures, const uint32_t tg[3],
+                                          const nullarc_air_nir_fc_spec_t *fc_specs, uint32_t fc_spec_count,
+                                          const char *fc_spec_str, nvmtl_isa_entry_meta_t *meta)
+{
+    uint8_t dfp[32];
+    const char *path = g_loader.path[0] ? g_loader.path : nvmtl_air_nir_dylib_path();
+    if (nvmtl_air_nir_cache_dylib_fingerprint(path, NVMTL_AIR_NIR_CACHE_COMPILER_TAG, dfp) != 0)
+        return 0;
+    nvmtl_air_nir_cache_id_t id;
+    memset(&id, 0, sizeof id);
+    id.ll = ll;
+    id.ll_len = ll ? strlen(ll) : 0u;
+    id.abi_version = abi_version;
+    id.stage = stage;
+    id.wave_size = 32u;
+    id.request_flags = request_flags;
+    id.ext_flags = ext_flags;
+    id.allow_textures = allow_textures;
+    if (tg) {
+        id.tg[0] = tg[0];
+        id.tg[1] = tg[1];
+        id.tg[2] = tg[2];
+    }
+    id.fc_specs = fc_specs;
+    id.fc_spec_count = fc_spec_count;
+    id.fc_spec_str = fc_spec_str;
+    id.dylib_fingerprint = dfp;
+    return nvmtl_air_nir_cache_build_meta(&id, meta) == NVMTL_ISA_OK;
+}
+
+/* Re-run the compute ABI/PM4 sanity gate over a cache-hit result. Returns 1 when the entry must be rejected. */
+static int loader_cache_validate_compute(const nvmtl_air_nir_compiled *c, const uint32_t tg[3])
+{
+    if (!c || !c->isa || c->isa_bytes == 0u || (c->isa_bytes % 4u) != 0u || c->wave_size != 32u)
+        return 1;
+    const uint32_t *words = (const uint32_t *)(const void *)c->isa;
+    if (words[c->isa_bytes / 4u - 1u] != NVMTL_GFX11_S_ENDPGM)
+        return 1;
+    uint32_t desc_slots = 0u;
+    for (uint32_t i = 0; i < c->n_arg_slots && i < NULLARC_AIR_NIR_MAX_SLOTS; i++)
+        if (c->arg_slots[i].kind == NULLARC_AIR_NIR_SLOT_DESC_TABLE)
+            desc_slots++;
+    if (c->n_arg_slots > NULLARC_AIR_NIR_MAX_SLOTS || c->n_buffers > NULLARC_AIR_NIR_MAX_BUFFERS ||
+        c->n_scalars > NULLARC_AIR_NIR_MAX_SCALARS || desc_slots > 1u)
+        return 1;
+    if (c->arg_abi != NULLARC_AIR_NIR_LAYOUT_DIRECT && c->arg_abi != NULLARC_AIR_NIR_LAYOUT_ARG_TABLE)
+        return 1;
+    const uint32_t want_arg_ud = 2u + (desc_slots ? 2u : 0u);
+    if (c->arg_abi == NULLARC_AIR_NIR_LAYOUT_ARG_TABLE &&
+        (c->user_sgpr_count != want_arg_ud || c->arg_buffer_bytes == 0u ||
+         c->arg_buffer_bytes > NULLARC_AIR_NIR_ARG_BUFFER_MAX ||
+         (c->arg_buffer_bytes & (NULLARC_AIR_NIR_ARG_BUFFER_ALIGN - 1u)) != 0u))
+        return 1;
+    if (c->arg_abi == NULLARC_AIR_NIR_LAYOUT_DIRECT &&
+        (c->user_sgpr_count == 0u || c->user_sgpr_count > NULLARC_AIR_NIR_MAX_USER_DATA))
+        return 1;
+    if (tg && (c->tg[0] != tg[0] || c->tg[1] != tg[1] || c->tg[2] != tg[2]))
+        return 1;
+    return 0;
+}
+
+/* Re-run the graphics ABI/GFX11 sanity gate over a cache-hit result. Returns 1 when the entry must be rejected. */
+static int loader_cache_validate_graphics(const nullarc_air_nir_graphics_result_t *r, uint32_t stage)
+{
+    if (!r || !r->isa || r->isa_bytes == 0u || (r->isa_bytes % 4u) != 0u || r->wave_size != 32u)
+        return 1;
+    const uint32_t *words = (const uint32_t *)(const void *)r->isa;
+    if (words[r->isa_bytes / 4u - 1u] != NVMTL_GFX11_S_ENDPGM)
+        return 1;
+    if (r->struct_size != (uint32_t)sizeof *r || r->abi_version != NULLARC_AIR_NIR_GRAPHICS_ABI_VERSION)
+        return 1;
+    if (r->stage != stage || r->reason != NULLARC_AIR_NIR_GFX_REASON_OK)
+        return 1;
+    if (r->n_arg_slots > NULLARC_AIR_NIR_MAX_SLOTS || r->n_buffers > NULLARC_AIR_NIR_MAX_BUFFERS ||
+        r->n_scalars > NULLARC_AIR_NIR_MAX_SCALARS)
+        return 1;
+    if (r->arg_abi != NULLARC_AIR_NIR_LAYOUT_DIRECT && r->arg_abi != NULLARC_AIR_NIR_LAYOUT_ARG_TABLE)
+        return 1;
+    if (r->arg_abi == NULLARC_AIR_NIR_LAYOUT_ARG_TABLE &&
+        (r->arg_buffer_bytes == 0u || r->arg_buffer_bytes > NULLARC_AIR_NIR_ARG_BUFFER_MAX ||
+         (r->arg_buffer_bytes & (NULLARC_AIR_NIR_ARG_BUFFER_ALIGN - 1u)) != 0u))
+        return 1;
+    if (stage == NULLARC_AIR_NIR_STAGE_FRAGMENT &&
+        (r->spi_ps_input_ena == 0u || r->spi_ps_input_addr == 0u ||
+         r->spi_ps_input_cntl_count > NULLARC_AIR_NIR_GFX_MAX_PS_INPUT_CNTL))
+        return 1;
+    return 0;
+}
+
 int nvmtl_air_nir_compile(const char *ll, const nvmtl_air_nir_opts *opts, nvmtl_air_nir_compiled *out,
                           char *err, size_t err_len)
 {
@@ -713,6 +868,43 @@ int nvmtl_air_nir_compile_ex(const char *ll, const nvmtl_air_nir_opts *opts,
         return st;
     }
 
+    /* Stage 3 Phase 16: disk ISA cache warm-start. The dylib is loaded and ABI-verified above so a cache hit
+     * still counts as a usable compiler (dlopen_ok) and never bypasses the fail-closed opt-in gates. */
+    nvmtl_isa_entry_meta_t cache_meta;
+    memset(&cache_meta, 0, sizeof cache_meta);
+    nvmtl_air_nir_isa_cache_t *cache = NULL;
+    const uint32_t cache_ext_flags = loader_cache_ext_flags(allow_fc, allow_argbuf, allow_tex3d);
+    if (loader_build_cache_meta_locked(ll, NVMTL_ISA_ABI_COMPUTE_V1, NVMTL_ISA_STAGE_CS, opts->flags,
+                                       cache_ext_flags, allow_tex ? 1u : 0u, opts->tg, fc_specs,
+                                       fc_spec_count, fc_spec_str, &cache_meta)) {
+        cache = loader_cache_ensure_locked();
+    }
+    if (cache) {
+        nvmtl_air_nir_compiled cached;
+        memset(&cached, 0, sizeof cached);
+        const nvmtl_isa_status_t cst = nvmtl_air_nir_isa_cache_get_compute(cache, &cache_meta, &cached);
+        if (cst == NVMTL_ISA_OK) {
+            if (!loader_cache_validate_compute(&cached, opts->tg) &&
+                !(allow_argbuf && air_ll_mentions_argument_buffer(ll) && !cached.layout_valid)) {
+                *out = cached;
+                g_loader.tel.hits++;
+                g_loader.tel.cache_hits++;
+                pthread_mutex_unlock(&g_loader.lock);
+                return NVMTL_AIR_NIR_OK;
+            }
+            /* Cache entry failed re-validation: reject it, then fall through to a fresh compile. */
+            free(cached.isa);
+            g_loader.tel.cache_corrupt_rejects++;
+        } else if (cst == NVMTL_ISA_ERR_MISS) {
+            g_loader.tel.cache_misses++;
+        } else if (cst == NVMTL_ISA_ERR_CORRUPT || cst == NVMTL_ISA_ERR_VERSION ||
+                   cst == NVMTL_ISA_ERR_INVARIANT || cst == NVMTL_ISA_ERR_OVERSIZE ||
+                   cst == NVMTL_ISA_ERR_SYMLINK) {
+            g_loader.tel.cache_corrupt_rejects++;
+        }
+        /* Any other status (I/O, OOM) degrades silently to the normal compile path. */
+    }
+
     nullarc_air_nir_result res;
     memset(&res, 0, sizeof res);
     int rc;
@@ -861,6 +1053,10 @@ int nvmtl_air_nir_compile_ex(const char *ll, const nvmtl_air_nir_opts *opts,
     res.isa = NULL;
     res.isa_bytes = 0;
     g_loader.result_free(&res);
+
+    /* Stage 3 Phase 16: persist the freshly compiled result atomically (best-effort; never fails the compile). */
+    if (cache && nvmtl_air_nir_isa_cache_put_compute(cache, &cache_meta, out) == NVMTL_ISA_OK)
+        g_loader.tel.cache_stores++;
 
     g_loader.tel.hits++;
     pthread_mutex_unlock(&g_loader.lock);
@@ -1955,6 +2151,42 @@ int nvmtl_air_nir_compile_graphics_ex(const char *ll, const nvmtl_air_nir_graphi
         return st;
     }
 
+    /* Stage 3 Phase 16: disk ISA cache warm-start for graphics ABI v2 (VS/PS), after the ABI probe above. */
+    nvmtl_isa_entry_meta_t cache_meta;
+    memset(&cache_meta, 0, sizeof cache_meta);
+    nvmtl_air_nir_isa_cache_t *cache = NULL;
+    static const uint32_t zero_tg[3] = {0u, 0u, 0u};
+    const uint32_t cache_ext_flags = loader_cache_ext_flags(allow_fc, allow_argbuf, allow_tex3d);
+    const uint32_t cache_allow_tex =
+        (opts->flags & NULLARC_AIR_NIR_GFX_FLAG_ALLOW_TEXTURES) ? 1u : 0u;
+    if (loader_build_cache_meta_locked(ll, NVMTL_ISA_ABI_GRAPHICS_V2, opts->stage, opts->flags,
+                                       cache_ext_flags, cache_allow_tex, zero_tg, fc_specs,
+                                       fc_spec_count, fc_spec_str, &cache_meta)) {
+        cache = loader_cache_ensure_locked();
+    }
+    if (cache) {
+        nullarc_air_nir_graphics_result_t cached;
+        memset(&cached, 0, sizeof cached);
+        const nvmtl_isa_status_t cst = nvmtl_air_nir_isa_cache_get_graphics(cache, &cache_meta, &cached);
+        if (cst == NVMTL_ISA_OK) {
+            if (!loader_cache_validate_graphics(&cached, opts->stage)) {
+                *out = cached;
+                g_loader.tel.graphics_hits++;
+                g_loader.tel.cache_hits++;
+                pthread_mutex_unlock(&g_loader.lock);
+                return NVMTL_AIR_NIR_OK;
+            }
+            free(cached.isa);
+            g_loader.tel.cache_corrupt_rejects++;
+        } else if (cst == NVMTL_ISA_ERR_MISS) {
+            g_loader.tel.cache_misses++;
+        } else if (cst == NVMTL_ISA_ERR_CORRUPT || cst == NVMTL_ISA_ERR_VERSION ||
+                   cst == NVMTL_ISA_ERR_INVARIANT || cst == NVMTL_ISA_ERR_OVERSIZE ||
+                   cst == NVMTL_ISA_ERR_SYMLINK) {
+            g_loader.tel.cache_corrupt_rejects++;
+        }
+    }
+
     nullarc_air_nir_graphics_result_t res;
     memset(&res, 0, sizeof res);
     int rc;
@@ -2045,6 +2277,10 @@ int nvmtl_air_nir_compile_graphics_ex(const char *ll, const nvmtl_air_nir_graphi
     res.isa = NULL;
     res.isa_bytes = 0;
     g_loader.gfx_result_free(&res);
+
+    /* Stage 3 Phase 16: persist the freshly compiled graphics result atomically (best-effort). */
+    if (cache && nvmtl_air_nir_isa_cache_put_graphics(cache, &cache_meta, out) == NVMTL_ISA_OK)
+        g_loader.tel.cache_stores++;
 
     g_loader.tel.graphics_hits++;
     pthread_mutex_unlock(&g_loader.lock);

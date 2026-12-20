@@ -1702,11 +1702,14 @@ static int compile_main(const char *path, uint32_t tgx, uint32_t tgy, uint32_t t
         printf("STATUS rc=%d name=%s isa_bytes=0 diag=%s\n", rc, nvmtl_air_nir_status_name(rc),
                err[0] ? err : "none");
         printf("TELEMETRY attempts=%llu hits=%llu fallbacks=%llu dlopen_ok=%llu dlopen_failures=%llu "
-               "abi_mismatches=%llu compile_failures=%llu unsupported_fallbacks=%llu\n",
+               "abi_mismatches=%llu compile_failures=%llu unsupported_fallbacks=%llu "
+               "cache_hits=%llu cache_misses=%llu cache_stores=%llu cache_corrupt_rejects=%llu\n",
                (unsigned long long)t.attempts, (unsigned long long)t.hits, (unsigned long long)t.fallbacks,
                (unsigned long long)t.dlopen_ok, (unsigned long long)t.dlopen_failures,
                (unsigned long long)t.abi_mismatches, (unsigned long long)t.compile_failures,
-               (unsigned long long)t.unsupported_fallbacks);
+               (unsigned long long)t.unsupported_fallbacks,
+               (unsigned long long)t.cache_hits, (unsigned long long)t.cache_misses,
+               (unsigned long long)t.cache_stores, (unsigned long long)t.cache_corrupt_rejects);
         nvmtl_air_nir_compiled_free(&c);
         return 1;
     }
@@ -1827,11 +1830,14 @@ static int compile_main(const char *path, uint32_t tgx, uint32_t tgy, uint32_t t
            layout_ok, (int)ist, ib_dwords,
            ib_checks_ok, ierr[0] ? ierr : (perr[0] ? perr : "none"));
     printf("TELEMETRY attempts=%llu hits=%llu fallbacks=%llu dlopen_ok=%llu dlopen_failures=%llu "
-           "abi_mismatches=%llu compile_failures=%llu unsupported_fallbacks=%llu\n",
+           "abi_mismatches=%llu compile_failures=%llu unsupported_fallbacks=%llu "
+           "cache_hits=%llu cache_misses=%llu cache_stores=%llu cache_corrupt_rejects=%llu\n",
            (unsigned long long)t.attempts, (unsigned long long)t.hits, (unsigned long long)t.fallbacks,
            (unsigned long long)t.dlopen_ok, (unsigned long long)t.dlopen_failures,
            (unsigned long long)t.abi_mismatches, (unsigned long long)t.compile_failures,
-           (unsigned long long)t.unsupported_fallbacks);
+           (unsigned long long)t.unsupported_fallbacks,
+           (unsigned long long)t.cache_hits, (unsigned long long)t.cache_misses,
+           (unsigned long long)t.cache_stores, (unsigned long long)t.cache_corrupt_rejects);
     if (dump_isa && c.isa && c.isa_bytes > 0) {
         const uint32_t *code = (const uint32_t *)(const void *)c.isa;
         const size_t n = c.isa_bytes / 4u;
@@ -1900,12 +1906,15 @@ static int compile_graphics_main(const char *path, const char *stage_str, uint32
                err[0] ? err : (r.diagnostic[0] ? r.diagnostic : "none"));
         printf("GFX_TELEMETRY graphics_attempts=%llu graphics_hits=%llu "
                "graphics_unsupported_fallbacks=%llu graphics_compile_failures=%llu "
-               "graphics_abi_unavailable=%llu dlopen_ok=%llu dlopen_failures=%llu\n",
+               "graphics_abi_unavailable=%llu dlopen_ok=%llu dlopen_failures=%llu "
+               "cache_hits=%llu cache_misses=%llu cache_stores=%llu cache_corrupt_rejects=%llu\n",
                (unsigned long long)t.graphics_attempts, (unsigned long long)t.graphics_hits,
                (unsigned long long)t.graphics_unsupported_fallbacks,
                (unsigned long long)t.graphics_compile_failures,
                (unsigned long long)t.graphics_abi_unavailable,
-               (unsigned long long)t.dlopen_ok, (unsigned long long)t.dlopen_failures);
+               (unsigned long long)t.dlopen_ok, (unsigned long long)t.dlopen_failures,
+               (unsigned long long)t.cache_hits, (unsigned long long)t.cache_misses,
+               (unsigned long long)t.cache_stores, (unsigned long long)t.cache_corrupt_rejects);
         nvmtl_air_nir_graphics_result_free(&r);
         return 1;
     }
@@ -1932,12 +1941,15 @@ static int compile_graphics_main(const char *path, const char *stage_str, uint32
            r.spi_ps_input_cntl_count ? r.spi_ps_input_cntl[0] : 0u);
     printf("GFX_TELEMETRY graphics_attempts=%llu graphics_hits=%llu "
            "graphics_unsupported_fallbacks=%llu graphics_compile_failures=%llu "
-           "graphics_abi_unavailable=%llu dlopen_ok=%llu dlopen_failures=%llu\n",
+           "graphics_abi_unavailable=%llu dlopen_ok=%llu dlopen_failures=%llu "
+           "cache_hits=%llu cache_misses=%llu cache_stores=%llu cache_corrupt_rejects=%llu\n",
            (unsigned long long)t.graphics_attempts, (unsigned long long)t.graphics_hits,
            (unsigned long long)t.graphics_unsupported_fallbacks,
            (unsigned long long)t.graphics_compile_failures,
            (unsigned long long)t.graphics_abi_unavailable,
-           (unsigned long long)t.dlopen_ok, (unsigned long long)t.dlopen_failures);
+           (unsigned long long)t.dlopen_ok, (unsigned long long)t.dlopen_failures,
+           (unsigned long long)t.cache_hits, (unsigned long long)t.cache_misses,
+           (unsigned long long)t.cache_stores, (unsigned long long)t.cache_corrupt_rejects);
 
     if (dump_isa && r.isa && r.isa_bytes > 0) {
         const uint32_t *code = (const uint32_t *)(const void *)r.isa;

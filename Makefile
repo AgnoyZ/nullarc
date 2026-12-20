@@ -58,6 +58,7 @@ TESTS = $(TEST_BIN_DIR)/test_rdna3_discovery_uma \
         $(TEST_BIN_DIR)/test_native_compute_backend \
         $(TEST_BIN_DIR)/test_native_compute_zerocopy \
         $(TEST_BIN_DIR)/test_air_nir_loader \
+        $(TEST_BIN_DIR)/test_air_nir_isa_cache \
         $(TEST_BIN_DIR)/test_phx_smu_pm \
         $(TEST_BIN_DIR)/test_build34_bo_handle_dup \
         $(TEST_BIN_DIR)/test_security_hardening \
@@ -399,12 +400,30 @@ $(TEST_BIN_DIR)/test_native_compute_backend: tests/test_native_compute_backend.c
 # encodings. CPU only, ASan + UBSan, no device.
 $(TEST_BIN_DIR)/test_air_nir_loader: tests/test_air_nir_loader.c \
         src/nmplugin/nvmtl_air_nir_abi.h src/nmplugin/nvmtl_air_nir_loader.h \
-        src/nmplugin/nvmtl_air_nir_loader.c src/nmplugin/nvmtl_native_compute.h \
+        src/nmplugin/nvmtl_air_nir_loader.c src/nmplugin/nvmtl_air_nir_isa_cache.h \
+        src/nmplugin/nvmtl_air_nir_isa_cache.c src/nmplugin/nvmtl_native_isa_cache.h \
+        src/nmplugin/nvmtl_native_isa_cache.c src/nmplugin/nvmtl_native_compute.h \
         src/nmplugin/nvmtl_native_compute.c src/nmplugin/nvmtl_pm4_compute.h \
         src/nmplugin/nvmtl_pm4_compute.c src/nmplugin/nvmtl_wave_size.h Makefile | $(TEST_BIN_DIR)
 	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
 	    -fno-sanitize-recover=all -Isrc/nmplugin $< src/nmplugin/nvmtl_air_nir_loader.c \
 	    src/nmplugin/nvmtl_pm4_compute.c src/nmplugin/nvmtl_native_compute.c -o $@
+
+# Stage 3 Phase 16 offline disk ISA cache glue suite: key identity, cold miss -> store -> warm hit byte-for-byte
+# parity (compute VS/PS/FC distinct keys), corrupt/truncated/stale-ABI rejection, kill-switch, concurrent
+# thread safety and size bounds. CPU only, ASan + UBSan, no device, no Mesa, no dylib.
+$(TEST_BIN_DIR)/test_air_nir_isa_cache: tests/test_air_nir_isa_cache.c \
+        src/nmplugin/nvmtl_air_nir_isa_cache.h src/nmplugin/nvmtl_air_nir_isa_cache.c \
+        src/nmplugin/nvmtl_native_isa_cache.h src/nmplugin/nvmtl_native_isa_cache.c \
+        src/nmplugin/nvmtl_air_nir_loader.h src/nmplugin/nvmtl_air_nir_abi.h Makefile | $(TEST_BIN_DIR)
+	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
+	    -fno-sanitize-recover=all -DNVMTL_NATIVE_ISA_CACHE_EXTERNAL -Isrc/nmplugin $< \
+	    src/nmplugin/nvmtl_air_nir_isa_cache.c src/nmplugin/nvmtl_native_isa_cache.c -o $@
+
+.PHONY: test-air-nir-isa-cache
+test-air-nir-isa-cache: $(TEST_BIN_DIR)/test_air_nir_isa_cache
+	ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_air_nir_isa_cache
+	@echo "test-air-nir-isa-cache: OK (Stage 3 Phase 16 disk ISA cache glue, 0 GPU submissions)"
 
 # P0 zero-copy offline suite: coherence state machine, 16-CB zero-copy async, mixed RADV/native boundaries,
 # deferred release, VMID A poison with zero-copy, and the default radv no-op path. CPU only, ASan + UBSan.
@@ -530,7 +549,9 @@ check-native-compute-compile:
 	$(CC) -std=c11 -Wall -Wextra -Werror -Isrc/nmplugin -fsyntax-only src/nmplugin/nvmtl_native_async.c
 	$(CC) -std=c11 -Wall -Wextra -Werror -Isrc/nmplugin -fsyntax-only src/nmplugin/nvmtl_pm4_phxn_c.c
 	$(CC) -std=c11 -Wall -Wextra -Werror -Isrc/nmplugin -fsyntax-only src/nmplugin/nvmtl_air_nir_loader.c
-	@echo "check-native-compute-compile: OK (9 translation units, no warnings, no link, no install)"
+	$(CC) -std=c11 -Wall -Wextra -Werror -DNVMTL_AIR_NIR_ISA_CACHE_EXTERNAL -Isrc/nmplugin -fsyntax-only src/nmplugin/nvmtl_air_nir_loader.c
+	$(CC) -std=c11 -Wall -Wextra -Werror -DNVMTL_NATIVE_ISA_CACHE_EXTERNAL -Isrc/nmplugin -fsyntax-only src/nmplugin/nvmtl_air_nir_isa_cache.c
+	@echo "check-native-compute-compile: OK (11 translation units, no warnings, no link, no install)"
 
 # Compile-only: the whole Metal plugin umbrella (NVMTLDevice.m #includes nvmtl_vk.c) with the Vulkan headers the
 # real build uses. -fsyntax-only, so this never writes NVMTLDriver.new and never runs codesign: it proves the Stage 2
@@ -1110,6 +1131,31 @@ stage3-air-nir-phase15-dry-run:
 	    MESA_DIR=$(MESA_DIR) MESA_BUILD=$(MESA_BUILD) nice -n 15 python3 -B tests/test_stage3_phase15_loader_unblock.py; \
 	fi
 
+# Stage 3 Phase 16 (Wave 7C / P11-2): graphics parity (MRT1-only + air.discard_fragment lowering, visible-function
+# table/reference fail-closed classification) and the atomic disk ISA cache warm-start.
+#
+#   check-stage3-air-nir-phase16     ALWAYS runs (no Mesa needed). Source/contract + ASan/UBSan C unit suites,
+#                                    Makefile/CI wiring and privacy checks.
+#   test-stage3-phase16              Alias for check-stage3-air-nir-phase16.
+#   stage3-air-nir-phase16-dry-run   Runs only when MESA_DIR and MESA_BUILD are set. Builds the dylib + harness and
+#                                    runs the full host-only Phase 16 suite (no --live; skips cleanly otherwise).
+.PHONY: check-stage3-air-nir-phase16 test-stage3-phase16
+check-stage3-air-nir-phase16:
+	python3 -B tests/test_stage3_phase16_graphics_cache.py
+	@echo "check-stage3-air-nir-phase16: OK (MRT1+discard, visible-fn fail-closed, disk ISA cache warm-start, no Mesa needed)"
+
+test-stage3-phase16: check-stage3-air-nir-phase16
+
+.PHONY: stage3-air-nir-phase16-dry-run
+stage3-air-nir-phase16-dry-run:
+	@if [ -z "$(MESA_DIR)" ] || [ -z "$(MESA_BUILD)" ]; then \
+	    echo "stage3-air-nir-phase16-dry-run: set MESA_DIR and MESA_BUILD (see docs/STAGE3-AIR-NIR-POC.md §2); skipping."; \
+	    exit 0; \
+	else \
+	    MESA_DIR=$(MESA_DIR) MESA_BUILD=$(MESA_BUILD) nice -n 15 sh $(STAGE3_POC_DIR)/build_dylib.sh $(STAGE3_P5_DYLIB) && \
+	    MESA_DIR=$(MESA_DIR) MESA_BUILD=$(MESA_BUILD) nice -n 15 python3 -B tests/test_stage3_phase16_graphics_cache.py; \
+	fi
+
 # Stage 1B's standalone probe. It links the encoder and the live PhxBringup transport, so it can submit GPU work;
 # the ONLY target that runs it here is `native-compute-probe-dry-run`, which passes --dry-run: the probe returns
 # before the first IOKit call, so it encodes and walks the IB and opens no device. Never run the binary without
@@ -1460,6 +1506,7 @@ test: $(TESTS) build/phx_surface_accept
 	python3 -B tests/test_stage3_phase13_tex3d_cube.py
 	python3 -B tests/test_stage3_phase14_funcconst_bindless.py
 	python3 -B tests/test_stage3_phase15_loader_unblock.py
+	python3 -B tests/test_stage3_phase16_graphics_cache.py
 	python3 -B tests/test_nmplugin_cswave32_mock.py
 	python3 -B tests/test_build34_wait_deadline.py
 	python3 -B tests/test_build34_ring_backpressure.py
@@ -3132,6 +3179,7 @@ $(TEST_BIN_DIR)/test_native_metal_bus: tests/test_native_metal_bus.c \
         src/nmplugin/nvmtl_native_render_g1_exec.h src/nmplugin/nvmtl_native_render_g1_exec.c \
         src/nmplugin/nvmtl_native_render_shadow_diff.h src/nmplugin/nvmtl_native_render_shadow_diff.c \
         src/nmplugin/nvmtl_air_nir_loader.h src/nmplugin/nvmtl_air_nir_loader.c \
+        src/nmplugin/nvmtl_air_nir_isa_cache.h src/nmplugin/nvmtl_air_nir_isa_cache.c \
         src/nmplugin/nvmtl_pm4_gfx11_render.h src/nmplugin/nvmtl_pm4_gfx11_render.c \
         src/nmplugin/nvmtl_pm4_gfx11_render_ext.h src/nmplugin/nvmtl_pm4_gfx11_render_ext.c \
         src/nmplugin/nvmtl_pm4_gfx11_tex.h src/nmplugin/nvmtl_pm4_gfx11_tex.c \
@@ -3140,7 +3188,7 @@ $(TEST_BIN_DIR)/test_native_metal_bus: tests/test_native_metal_bus.c \
         src/nmplugin/nvmtl_native_icb.h src/nmplugin/nvmtl_native_icb.c \
         src/nmplugin/nvmtl_native_query.h src/nmplugin/nvmtl_native_query.c Makefile | $(TEST_BIN_DIR)
 	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
-	    -fno-sanitize-recover=all -Isrc/nmplugin $< \
+	    -fno-sanitize-recover=all -DNVMTL_AIR_NIR_ISA_CACHE_EXTERNAL -DNVMTL_NATIVE_ISA_CACHE_EXTERNAL -Isrc/nmplugin $< \
 	    src/nmplugin/nvmtl_native_metal_bus.c \
 	    src/nmplugin/nvmtl_native_metal_bus_objc.c \
 	    src/nmplugin/nvmtl_native_phx_transport.c \
@@ -3163,6 +3211,7 @@ $(TEST_BIN_DIR)/test_native_metal_bus: tests/test_native_metal_bus.c \
 	    src/nmplugin/nvmtl_native_render_g1_exec.c \
 	    src/nmplugin/nvmtl_native_render_shadow_diff.c \
 	    src/nmplugin/nvmtl_air_nir_loader.c \
+	    src/nmplugin/nvmtl_air_nir_isa_cache.c \
 	    src/nmplugin/nvmtl_pm4_gfx11_render.c \
 	    src/nmplugin/nvmtl_pm4_gfx11_render_ext.c \
 	    src/nmplugin/nvmtl_pm4_gfx11_tex.c \
@@ -3194,6 +3243,7 @@ $(TEST_BIN_DIR)/test_native_bus_phx_bridge: tests/test_native_bus_phx_bridge.c \
         src/nmplugin/nvmtl_native_render_g1_exec.c \
         src/nmplugin/nvmtl_native_render_shadow_diff.c \
         src/nmplugin/nvmtl_air_nir_loader.c \
+        src/nmplugin/nvmtl_air_nir_isa_cache.h src/nmplugin/nvmtl_air_nir_isa_cache.c \
         src/nmplugin/nvmtl_pm4_gfx11_render.c \
         src/nmplugin/nvmtl_pm4_gfx11_render_ext.c \
         src/nmplugin/nvmtl_pm4_gfx11_tex.c \
@@ -3202,7 +3252,7 @@ $(TEST_BIN_DIR)/test_native_bus_phx_bridge: tests/test_native_bus_phx_bridge.c \
         src/nmplugin/nvmtl_native_icb.c \
         src/nmplugin/nvmtl_native_query.c Makefile | $(TEST_BIN_DIR)
 	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
-	    -fno-sanitize-recover=all -Isrc/nmplugin $< \
+	    -fno-sanitize-recover=all -DNVMTL_AIR_NIR_ISA_CACHE_EXTERNAL -DNVMTL_NATIVE_ISA_CACHE_EXTERNAL -Isrc/nmplugin $< \
 	    src/nmplugin/nvmtl_native_metal_bus.c \
 	    src/nmplugin/nvmtl_native_metal_bus_objc.c \
 	    src/nmplugin/nvmtl_native_phx_transport.c \
@@ -3225,6 +3275,7 @@ $(TEST_BIN_DIR)/test_native_bus_phx_bridge: tests/test_native_bus_phx_bridge.c \
 	    src/nmplugin/nvmtl_native_render_g1_exec.c \
 	    src/nmplugin/nvmtl_native_render_shadow_diff.c \
 	    src/nmplugin/nvmtl_air_nir_loader.c \
+	    src/nmplugin/nvmtl_air_nir_isa_cache.c \
 	    src/nmplugin/nvmtl_pm4_gfx11_render.c \
 	    src/nmplugin/nvmtl_pm4_gfx11_render_ext.c \
 	    src/nmplugin/nvmtl_pm4_gfx11_tex.c \

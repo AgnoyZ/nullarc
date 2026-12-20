@@ -274,6 +274,24 @@ static void isa_sha256(const uint8_t *data, size_t len, uint8_t out[32])
     isa_sha256_final(&ctx, out);
 }
 
+int nvmtl_isa_sha256_bytes(const uint8_t *data, size_t len, uint8_t out_sha256[32])
+{
+    if (!out_sha256) return -1;
+    if (len == 0) {
+        isa_sha256((const uint8_t *)"", 0, out_sha256);
+        return 0;
+    }
+    if (!data) return -1;
+    isa_sha256(data, len, out_sha256);
+    return 0;
+}
+
+uint32_t nvmtl_isa_crc32(const uint8_t *data, size_t len)
+{
+    if (!data || len == 0) return isa_crc32_update(0, (const uint8_t *)"", 0);
+    return isa_crc32_update(0, data, len);
+}
+
 /* ---- Key Computation ----------------------------------------------------- */
 
 #define ISA_KEY_DOMAIN "NMIS-KEY-V1"

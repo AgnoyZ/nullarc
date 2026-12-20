@@ -237,6 +237,14 @@ nvmtl_isa_status_t nvmtl_isa_cache_compute_key(
 void nvmtl_isa_cache_key_to_hex(const nvmtl_isa_cache_key_t *key,
                                 char out_hex[NVMTL_ISA_ENTRY_HEX_LEN + 1u]);
 
+/* Phase 16: public SHA-256 (FIPS 180-4) and CRC-32 (IEEE 802.3) helpers built
+ * on the same self-contained implementations the cache uses for key preimages
+ * and entry integrity, so the AIR->NIR disk-cache glue shares one crypto core.
+ * `out_sha256` receives 32 bytes; returns 0 on success, -1 on NULL output. */
+int nvmtl_isa_sha256_bytes(const uint8_t *data, size_t len,
+                           uint8_t out_sha256[NVMTL_ISA_SHA256_BYTES]);
+uint32_t nvmtl_isa_crc32(const uint8_t *data, size_t len);
+
 const char *nvmtl_isa_status_name(nvmtl_isa_status_t status);
 
 /* ---- Cache Lifecycle ----------------------------------------------------- */

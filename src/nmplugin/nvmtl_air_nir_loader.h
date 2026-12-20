@@ -64,6 +64,9 @@ extern "C" {
 #define NVMTL_AIR_NIR_ENV_DYLIB     "NVMTL_AIR_NIR_DYLIB"
 #define NVMTL_AIR_NIR_COMPILER_NIR  "nir"
 #define NVMTL_AIR_NIR_ENV_GFX_COMPILER "NVMTL_AIR_GRAPHICS_COMPILER"
+/* Stage 3 Phase 16: atomic disk ISA cache warm-start. Enabled by default; "0" is the explicit kill-switch. */
+#define NVMTL_AIR_NIR_ENV_CACHE      "NVMTL_AIR_NIR_CACHE"
+#define NVMTL_AIR_NIR_ENV_CACHE_DIR  "NVMTL_AIR_NIR_CACHE_DIR"
 
 /* Status codes. 0 is success; every failure is negative and means "fall back to the existing path". */
 enum {
@@ -106,6 +109,14 @@ typedef struct {
     uint64_t graphics_unsupported_fallbacks;
     uint64_t graphics_compile_failures;
     uint64_t graphics_abi_unavailable;
+    /* Stage 3 Phase 16 disk ISA cache counters (shared by compute ABI v1 and graphics ABI v2). cache_hits/
+     * cache_misses count lookup outcomes; a cache hit still increments hits/graphics_hits because it is a
+     * successful AIR->NIR->ACO result served from disk. cache_corrupt_rejects counts entries rejected fail-closed
+     * (then recompiled). cache_stores counts successful atomic persists. */
+    uint64_t cache_hits;
+    uint64_t cache_misses;
+    uint64_t cache_stores;
+    uint64_t cache_corrupt_rejects;
 } nvmtl_air_nir_telemetry;
 
 #define NVMTL_AIR_NIR_MAX_TEX_SLOTS 32u

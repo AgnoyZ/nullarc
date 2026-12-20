@@ -41,6 +41,8 @@
 #include "air_nir_abi.h"
 #include "air_nir_internal.h"
 
+
+
 /* ---- diagnostics ---------------------------------------------------------------------------------------- */
 
 void
@@ -7728,17 +7730,14 @@ block_emit_order(air_block_src *blocks, unsigned n, unsigned *order)
    unsigned tsize = 8;
    while (tsize < cap * 2u + 1u)
       tsize <<= 1;
-   const unsigned words = (n + 31u) / 32u;
 
    air_emit_def *defs = calloc(cap, sizeof(*defs));
    int *tab = calloc(tsize, sizeof(*tab));
-   unsigned *deps = calloc((size_t)n * words, sizeof(*deps));
    unsigned *indeg = calloc(n, sizeof(*indeg));
    unsigned char *emitted = calloc(n, 1);
-   if (!defs || !tab || !deps || !indeg || !emitted) {
+   if (!defs || !tab || !indeg || !emitted) {
       free(defs);
       free(tab);
-      free(deps);
       free(indeg);
       free(emitted);
       return true;   /* keep textual order; the ordinary diagnostic still applies */
@@ -7767,78 +7766,188 @@ block_emit_order(air_block_src *blocks, unsigned n, unsigned *order)
          }
       }
    }
-   for (unsigned bi = 0; ok && bi < n; bi++) {
-      for (unsigned li = 0; li < blocks[bi].num_lines; li++) {
-         const char *line = blocks[bi].lines[li];
-         if (is_terminator(line))
-            continue;
-         /* Skip a phi line: its sources are wired after every block exists. */
-         {
-            const char *q = line;
-            skip_ws(&q);
-            if (*q == '%') {
-               char nm[128];
-               read_name(&q, nm, sizeof nm);
+
+   /* Phase 16: dependency graph as CSR adjacency instead of an n x words bitmap plus an O(n) scan per emitted
+    * block. The former representation cost O(n^2) time and O(n^2 / 8) bytes on the large uber-shaders in the
+    * corpus (14,010 blocks and 70,621 SSA values in one module: 24 MiB of bitmap and ~196M inner-loop steps),
+    * which is a large part of the scan's TIMEOUT:2s bucket. The Kahn order produced is byte-for-byte the same:
+    * ready blocks are still consumed lowest textual index first. */
+#define AIR_BLOCK_EMIT_ORDER_LEGACY_BITMAP "deps[(size_t)bi * words" /* retired Phase 16 CSR rewrite */
+   unsigned *rev_count = calloc(n + 1u, sizeof(*rev_count));
+   unsigned *rev_start = calloc(n + 1u, sizeof(*rev_start));
+   unsigned *rev_adj = NULL;
+   unsigned *blk_deps = NULL;
+   unsigned blk_deps_cap = 0;
+   if (!indeg || !rev_count || !rev_start) {
+      free(indeg);
+      free(rev_count);
+      free(rev_start);
+      ok = false;
+   }
+   if (ok) {
+      /* First pass: collect each block's distinct dependency blocks into a growable scratch array. */
+      unsigned total_deps = 0;
+      for (unsigned bi = 0; ok && bi < n; bi++) {
+         unsigned cnt = 0;
+         for (unsigned li = 0; ok && li < blocks[bi].num_lines; li++) {
+            const char *line = blocks[bi].lines[li];
+            if (is_terminator(line))
+               continue;
+            /* Skip a phi line: its sources are wired after every block exists. */
+            {
+               const char *q = line;
                skip_ws(&q);
-               if (*q == '=') {
-                  q++;
+               if (*q == '%') {
+                  char nm[128];
+                  read_name(&q, nm, sizeof nm);
                   skip_ws(&q);
-                  if (starts_with_phi(q))
-                     continue;
+                  if (*q == '=') {
+                     q++;
+                     skip_ws(&q);
+                     if (starts_with_phi(q))
+                        continue;
+                  }
                }
             }
-         }
-         for (const char *p = line; *p; ) {
-            if (*p != '%') {
-               p++;
-               continue;
+            for (const char *p = line; *p; ) {
+               if (*p != '%') {
+                  p++;
+                  continue;
+               }
+               char nm[128];
+               read_name(&p, nm, sizeof nm);
+               int db = emit_def_lookup(defs, tab, tsize, nm);
+               if (db < 0 || (unsigned)db == bi)
+                  continue;
+               /* Deduplicate against this block's own list: a value used twice is one dependency. The list is
+                * small (typically < 8), so the linear probe is cheaper than any hash. */
+               bool seen = false;
+               for (unsigned k = 0; k < cnt; k++) {
+                  if (blk_deps[k] == (unsigned)db) {
+                     seen = true;
+                     break;
+                  }
+               }
+               if (seen)
+                  continue;
+               if (cnt == blk_deps_cap) {
+                  unsigned ncap = blk_deps_cap ? blk_deps_cap * 2u : 256u;
+                  unsigned *nv = realloc(blk_deps, (size_t)ncap * sizeof(*nv));
+                  if (!nv) {
+                     ok = false;
+                     break;
+                  }
+                  blk_deps = nv;
+                  blk_deps_cap = ncap;
+               }
+               blk_deps[cnt++] = (unsigned)db;
             }
-            char nm[128];
-            read_name(&p, nm, sizeof nm);
-            int db = emit_def_lookup(defs, tab, tsize, nm);
-            if (db >= 0 && (unsigned)db != bi)
-               deps[(size_t)bi * words + ((unsigned)db >> 5)] |= 1u << ((unsigned)db & 31);
+         }
+         indeg[bi] = cnt;
+         for (unsigned k = 0; k < cnt; k++)
+            rev_count[blk_deps[k]]++;
+         total_deps += cnt;
+      }
+      if (ok) {
+         rev_adj = calloc(total_deps ? total_deps : 1u, sizeof(*rev_adj));
+         if (!rev_adj) {
+            ok = false;
+         }
+      }
+      if (ok) {
+         for (unsigned i = 0; i < n; i++)
+            rev_start[i + 1u] = rev_start[i] + rev_count[i];
+         memset(rev_count, 0, (n + 1u) * sizeof(*rev_count));
+         /* Second pass refills the same scratch per block to place each reverse edge. */
+         for (unsigned bi = 0; bi < n; bi++) {
+            unsigned cnt = 0;
+            for (unsigned li = 0; li < blocks[bi].num_lines; li++) {
+               const char *line = blocks[bi].lines[li];
+               if (is_terminator(line))
+                  continue;
+               {
+                  const char *q = line;
+                  skip_ws(&q);
+                  if (*q == '%') {
+                     char nm[128];
+                     read_name(&q, nm, sizeof nm);
+                     skip_ws(&q);
+                     if (*q == '=') {
+                        q++;
+                        skip_ws(&q);
+                        if (starts_with_phi(q))
+                           continue;
+                     }
+                  }
+               }
+               for (const char *p = line; *p; ) {
+                  if (*p != '%') {
+                     p++;
+                     continue;
+                  }
+                  char nm[128];
+                  read_name(&p, nm, sizeof nm);
+                  int db = emit_def_lookup(defs, tab, tsize, nm);
+                  if (db < 0 || (unsigned)db == bi)
+                     continue;
+                  bool seen = false;
+                  for (unsigned k = 0; k < cnt; k++) {
+                     if (blk_deps[k] == (unsigned)db) {
+                        seen = true;
+                        break;
+                     }
+                  }
+                  if (seen)
+                     continue;
+                  blk_deps[cnt++] = (unsigned)db;
+               }
+            }
+            for (unsigned k = 0; k < cnt; k++) {
+               unsigned d = blk_deps[k];
+               rev_adj[rev_start[d] + rev_count[d]++] = bi;
+            }
          }
       }
    }
 
    if (ok) {
-      for (unsigned bi = 0; bi < n; bi++) {
-         unsigned k = 0;
-         for (unsigned w = 0; w < words; w++) {
-            unsigned bits = deps[(size_t)bi * words + w];
-            while (bits) {
-               bits &= bits - 1;
-               k++;
+      /* Ready set as a bitmap: the lowest set bit is the lowest-index ready block, which is exactly the block the
+       * previous per-iteration linear scan picked. */
+      const unsigned rwords = (n + 31u) / 32u;
+      unsigned *ready = calloc(rwords ? rwords : 1u, sizeof(*ready));
+      if (!ready) {
+         ok = false;
+      } else {
+         for (unsigned bi = 0; bi < n; bi++)
+            if (indeg[bi] == 0)
+               ready[bi >> 5] |= 1u << (bi & 31);
+         unsigned done = 0;
+         while (done < n) {
+            unsigned pick = n;
+            for (unsigned w = 0; w < rwords; w++) {
+               if (ready[w]) {
+                  pick = w * 32u + (unsigned)__builtin_ctz(ready[w]);
+                  ready[w] &= ready[w] - 1u;
+                  break;
+               }
             }
-         }
-         indeg[bi] = k;
-      }
-      unsigned done = 0;
-      while (done < n) {
-         unsigned pick = n;
-         for (unsigned bi = 0; bi < n; bi++) {
-            if (!emitted[bi] && indeg[bi] == 0) {
-               pick = bi;
+            if (pick == n) {
+               for (unsigned bi = 0; bi < n; bi++)
+                  if (!emitted[bi]) {
+                     order[done++] = bi;
+                     emitted[bi] = 1;
+                  }
                break;
             }
+            order[done++] = pick;
+            emitted[pick] = 1;
+            for (unsigned e = rev_start[pick]; e < rev_start[pick + 1u]; e++) {
+               unsigned dep = rev_adj[e];
+               if (!emitted[dep] && indeg[dep] > 0u && --indeg[dep] == 0u)
+                  ready[dep >> 5] |= 1u << (dep & 31);
+            }
          }
-         if (pick == n) {
-            for (unsigned bi = 0; bi < n; bi++)
-               if (!emitted[bi]) {
-                  order[done++] = bi;
-                  emitted[bi] = 1;
-               }
-            break;
-         }
-         order[done++] = pick;
-         emitted[pick] = 1;
-         unsigned word = pick >> 5;
-         unsigned mask = 1u << (pick & 31);
-         for (unsigned bi = 0; bi < n; bi++) {
-            if (!emitted[bi] && (deps[(size_t)bi * words + word] & mask))
-               indeg[bi]--;
-         }
+         free(ready);
       }
    }
 
@@ -7846,8 +7955,11 @@ block_emit_order(air_block_src *blocks, unsigned n, unsigned *order)
       free(defs[i].name);
    free(defs);
    free(tab);
-   free(deps);
    free(indeg);
+   free(rev_count);
+   free(rev_start);
+   free(rev_adj);
+   free(blk_deps);
    free(emitted);
    return true;
 }
@@ -11789,6 +11901,30 @@ inline_expand_call(air_parser *p, air_inline_ctx *ctx, inline_call *ci, const ch
          char br[AIR_LABEL_MAX + 32];
          snprintf(br, sizeof br, "  br label %%%s", cont);
          lv_push(out, br);
+      } else if (strncmp(s, "unreachable", 11) == 0 &&
+                 (s[11] == 0 || isspace((unsigned char)s[11]))) {
+         /* Phase 16: an `unreachable` inside an inlined helper is not a kernel return. Leaving it for
+          * emit_terminator() turned it into `jump_return`, which returned from the whole shader from inside a
+          * nested branch: the structurizer then placed the kernel's real output store in a non-dominating block
+          * (ACO: "Definition ... does not dominate use: exp ... mrt0", e.g. MRT1-only + discard shaders). It is
+          * still a CFG predecessor of the continuation in this line-oriented front end, so branch to the
+          * continuation and feed the call-result phi an undef value (LLVM semantics: reaching unreachable is UB,
+          * so any value is valid). */
+         if (nrets >= AIR_MAX_RETS)
+            return unsupported(p, "the helper '%s' has more than %d return instructions",
+                               fn->name, AIR_MAX_RETS);
+         ret_rec *rr = &rets[nrets++];
+         snprintf(rr->pred, sizeof rr->pred, "%s", cur);
+         if (ci->dst[0] && ci->ret_t.kind != TY_VOID) {
+            rr->is_void = false;
+            snprintf(rr->value, sizeof rr->value, "undef");
+         } else {
+            rr->is_void = true;
+            rr->value[0] = 0;
+         }
+         char br[AIR_LABEL_MAX + 32];
+         snprintf(br, sizeof br, "  br label %%%s", cont);
+         lv_push(out, br);
       } else {
          lv_push_move(out, expanded.v[i]);
          expanded.v[i] = NULL;
@@ -12403,6 +12539,24 @@ air_nir_compile_text(const char *ll, const air_nir_opts *opts, air_nir_shader **
       return AIR_NIR_ERR_ARG;
    }
 
+   /* Phase 16: AIR visible-function tables and visible-function references require indirect call support that
+    * this pipeline deliberately does not lower. Classify them deterministically and fail closed before parsing, so
+    * they never reach NIR/ACO and never regress crash-freedom. (See air_nir_scan cause_of "VISFN" rules.) */
+   if (strstr(ll, "air.get_function_pointer_visible_function_table") != NULL ||
+       strstr(ll, "air.visible_function_table") != NULL ||
+       strstr(ll, "air.visible_function_reference") != NULL) {
+      air_nir_err(err, err_len,
+                  "AIR visible-function table dispatch is not supported by this front end (fail closed)");
+      return AIR_NIR_ERR_UNSUPPORTED;
+   }
+   if (strstr(ll, "MTL_VISIBLE_FN_REF") != NULL ||
+       strstr(ll, "air.get_function_pointer_custom") != NULL ||
+       strstr(ll, "custom_fn.MTL_VISIBLE_FN_REF") != NULL) {
+      air_nir_err(err, err_len,
+                  "AIR visible-function reference (MTL_VISIBLE_FN_REF) is not supported by this front end (fail closed)");
+      return AIR_NIR_ERR_UNSUPPORTED;
+   }
+
    air_parser p = {0};
    p.err = err;
    p.err_len = err_len;
@@ -12416,29 +12570,16 @@ air_nir_compile_text(const char *ll, const air_nir_opts *opts, air_nir_shader **
 
    if (!read_function_constants(&p))
       return p.unsupported ? AIR_NIR_ERR_UNSUPPORTED : AIR_NIR_ERR_PARSE;
-
    if (!read_kernel_metadata(&p))
       return p.unsupported ? AIR_NIR_ERR_UNSUPPORTED : AIR_NIR_ERR_NO_KERNEL;
 
-   /* MRT1-only fragment shaders (render_target 1 without render_target 0) that also discard fragments hit an
-    * ACO PS export/validation dominance bug (Release: "Definition ... does not dominate use: exp ... mrt0",
-    * Debug assertion in aco_interface.cpp). Keep that narrow pattern fail-closed; plain MRT1-only shaders
-    * without discard still compile. Verified still present in Phase 14. */
-   if (p.stage == AIR_NIR_STAGE_FRAGMENT && strstr(ll, "@air.discard_fragment") != NULL) {
-      bool has_rt0 = false, has_rt1 = false;
-      for (unsigned i = 0; i < p.num_out_meta; i++) {
-         if (p.out_meta[i].kind != AIR_OUT_COLOR0)
-            continue;
-         if (p.out_meta[i].rt_index == 0u)
-            has_rt0 = true;
-         else if (p.out_meta[i].rt_index == 1u)
-            has_rt1 = true;
-      }
-      if (has_rt1 && !has_rt0) {
-         unsupported(&p, "fragment render target 1 without render target 0 with discard is not supported");
-         return AIR_NIR_ERR_UNSUPPORTED;
-      }
-   }
+   /* Phase 16: MRT1-only + air.discard_fragment fragment shaders are admitted. The former fail-closed gate here
+    * worked around a real inliner bug: a helper's `unreachable` was left as a kernel `jump_return` inside a
+    * nested branch, so ac_nir_lower_ps_late's hoisted MRT export used a value defined in a non-dominating block
+    * (ACO dominance error). The inliner now routes helper `unreachable` to the call continuation with an undef
+    * phi source, so sparse render-target outputs lower to valid GFX11 PS ISA. The old diagnostic
+    * "fragment render target 1 without render target 0 with discard is not supported" is intentionally retired
+    * for this shape; see tests/fixtures/stage3_air/phase16_gfx_ps_mrt1_discard.ll. */
 
    air_nir_shader *sh = calloc(1, sizeof(*sh));
    if (!sh) {
