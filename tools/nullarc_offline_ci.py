@@ -3,9 +3,13 @@
 # Copyright (c) 2026 NullArc Contributors
 """Unified, strictly offline CI test runner for NullArc.
 
-Runs deterministic, CPU-only regression suites across five logical groups
-(`nmplugin`, `render`, `compute`, `vcn`, `security`) plus compile checks and
-`.github/scripts/privacy_audit.py`.
+Runs deterministic, CPU-only regression suites across ten logical groups
+(`nmplugin`, `nmplugin-compile`, `native-metal`, `render`, `compute`,
+`stage3-air-nir`, `vcn`, `winsys`, `security`, `privacy`) plus compile checks
+and `.github/scripts/privacy_audit.py`. A suite may carry extra group tags
+(e.g. `compute-native-blit` also belongs to `native-metal`) so the legacy
+groups stay 100% backward compatible while new sweeps can select focused
+subsets.
 
 Safety guarantees:
   - Always runs subprocesses under `nice -n 15` with bounded concurrency
@@ -31,6 +35,7 @@ import os
 from pathlib import Path
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -41,7 +46,18 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 SCHEMA_VERSION = "nullarc-offline-ci/1"
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
-VALID_GROUPS: Tuple[str, ...] = ("nmplugin", "render", "compute", "vcn", "security")
+VALID_GROUPS: Tuple[str, ...] = (
+    "nmplugin",
+    "nmplugin-compile",
+    "native-metal",
+    "render",
+    "compute",
+    "stage3-air-nir",
+    "vcn",
+    "winsys",
+    "security",
+    "privacy",
+)
 ALL_GROUP_CHOICES: Tuple[str, ...] = VALID_GROUPS + ("all",)
 
 # Ambient desktop/driver environment variables stripped from every offline
@@ -86,6 +102,16 @@ class SuiteSpec:
     description: str
     uses_make: bool = False
     timeout_s: Optional[int] = None
+    extra_groups: Tuple[str, ...] = ()
+
+
+def suite_groups(suite: SuiteSpec) -> Tuple[str, ...]:
+    """Return every group tag a suite belongs to (primary group first)."""
+    groups: List[str] = [suite.group]
+    for g in suite.extra_groups:
+        if g not in groups:
+            groups.append(g)
+    return tuple(groups)
 
 
 def build_suite_catalog() -> List[SuiteSpec]:
@@ -98,6 +124,7 @@ def build_suite_catalog() -> List[SuiteSpec]:
         SuiteSpec(
             name="nmplugin-compile",
             group="nmplugin",
+            extra_groups=("nmplugin-compile",),
             command=("make", "-j1", "check-nmplugin-compile"),
             description="Syntax-only compile check for all nmplugin C/ObjC TUs",
             uses_make=True,
@@ -197,11 +224,12 @@ def build_suite_catalog() -> List[SuiteSpec]:
             uses_make=False,
         ),
         # -------------------------------------------------------------------
-        # Group: compute (Native Compute P0/P1/P2/P3B, Blit, Stage 3 AIR->NIR)
+        # Group: compute (Native Compute P0/P1/P2/P3, Blit, Stage 3 AIR->NIR)
         # -------------------------------------------------------------------
         SuiteSpec(
             name="compute-compile-checks",
             group="compute",
+            extra_groups=("native-metal",),
             command=(
                 "make",
                 "-j1",
@@ -215,15 +243,17 @@ def build_suite_catalog() -> List[SuiteSpec]:
         SuiteSpec(
             name="compute-native-backend",
             group="compute",
+            extra_groups=("native-metal",),
             command=("make", "-j1", "test-native-compute-backend"),
-            description="Native compute P0/P1/P2 PM4 encoder, Set-0 & mock transport suite",
+            description="Native compute P0/P1/P2/P3 PM4 encoder, Set-0 & mock transport suite",
             uses_make=True,
         ),
         SuiteSpec(
             name="compute-native-blit",
             group="compute",
+            extra_groups=("native-metal",),
             command=("make", "-j1", "test-native-blit"),
-            description="Native blit P3B CP-DMA offline encoder & mock suite",
+            description="Native blit P3B CP-DMA encoder + P8-2 standalone blit/copy/mipmap engine suite",
             uses_make=True,
         ),
         SuiteSpec(
@@ -236,6 +266,7 @@ def build_suite_catalog() -> List[SuiteSpec]:
         SuiteSpec(
             name="compute-stage3-air-nir-offline",
             group="compute",
+            extra_groups=("stage3-air-nir",),
             command=(
                 py,
                 "-B",
@@ -262,8 +293,120 @@ def build_suite_catalog() -> List[SuiteSpec]:
                     "[subprocess.run([sys.executable, '-B', t], check=True) for t in tests]"
                 ),
             ),
-            description="Stage 3 AIR->NIR offline ABI, frontend, loader & graphics fixture suites",
+            description="Stage 3 AIR->NIR offline ABI, frontend, loader & graphics fixture suites (phase 1-11)",
             uses_make=False,
+        ),
+        # -------------------------------------------------------------------
+        # Group: stage3-air-nir (PR #133/#149 phase 12-13 & C loader ASan suite)
+        # -------------------------------------------------------------------
+        SuiteSpec(
+            name="stage3-air-nir-phase12-13",
+            group="stage3-air-nir",
+            extra_groups=("compute",),
+            command=(
+                "make",
+                "-j1",
+                "check-stage3-air-nir-phase12",
+                "check-stage3-air-nir-phase13",
+            ),
+            description="Stage 3 phase 12 (texture2d_array) & phase 13 (texture3d/cube + fail-closed gates)",
+            uses_make=True,
+        ),
+        SuiteSpec(
+            name="stage3-air-nir-loader",
+            group="stage3-air-nir",
+            command=(
+                "sh",
+                "-c",
+                "make -j1 build/tests/test_air_nir_loader && "
+                "ASAN_OPTIONS=detect_leaks=0 build/tests/test_air_nir_loader",
+            ),
+            description="nvmtl_air_nir_loader C11 ASan/UBSan ABI + fail-closed runtime guard unit suite",
+            uses_make=True,
+        ),
+        # -------------------------------------------------------------------
+        # Group: native-metal (Standalone Native Metal C11 suites, PR #138-#148)
+        # -------------------------------------------------------------------
+        SuiteSpec(
+            name="native-metal-compute-p3",
+            group="native-metal",
+            extra_groups=("compute",),
+            command=(
+                "make",
+                "-j1",
+                "test-native-compute-p3",
+                "test-metal-native-compute-p3-probe",
+            ),
+            description="Native Compute P3 GFX11 storage UAV, AIR P2/P3 bridge & Metal probe offline suite",
+            uses_make=True,
+        ),
+        SuiteSpec(
+            name="native-metal-render-multipass",
+            group="native-metal",
+            extra_groups=("render",),
+            command=(
+                "make",
+                "-j1",
+                "check-native-render-multipass-compile",
+                "test-native-render-multipass",
+            ),
+            description="Native Render P6-2 unified multi-pass & RT-to-texture coordinator suite",
+            uses_make=True,
+        ),
+        SuiteSpec(
+            name="native-metal-isa-cache",
+            group="native-metal",
+            command=("make", "-j1", "test-native-isa-cache"),
+            description="Standalone GFX11 ISA disk persistence cache & atomic prewarm engine suite",
+            uses_make=True,
+        ),
+        SuiteSpec(
+            name="native-metal-scratch-heap-sync",
+            group="native-metal",
+            command=("make", "-j1", "test-native-scratch-heap-sync"),
+            description="Native Metal scratch allocator, MTLHeap GPUVM & cross-queue timeline sync suite",
+            uses_make=True,
+        ),
+        SuiteSpec(
+            name="native-metal-device-cmdsched",
+            group="native-metal",
+            command=("make", "-j1", "test-native-device-cmdsched"),
+            description="Standalone Native Metal device layer & command scheduler offline suite",
+            uses_make=True,
+        ),
+        SuiteSpec(
+            name="native-metal-render-ext",
+            group="native-metal",
+            extra_groups=("render",),
+            command=(
+                "make",
+                "-j1",
+                "check-native-render-ext-compile",
+                "test-native-render-ext",
+            ),
+            description="Native Render P7-3 Present IOSurface, MSAA/resolve & indirect PM4 extensions",
+            uses_make=True,
+        ),
+        SuiteSpec(
+            name="native-metal-argbuf-funcconst",
+            group="native-metal",
+            command=("make", "-j1", "test-native-argbuf-funcconst"),
+            description="Native Metal Argument Buffers (Tier 1/2) & Function Constants runtime suite",
+            uses_make=True,
+        ),
+        SuiteSpec(
+            name="native-metal-icb-query",
+            group="native-metal",
+            command=("make", "-j1", "test-native-icb-query"),
+            description="Native Metal ICB & occlusion/timestamp query foundation offline suite",
+            uses_make=True,
+        ),
+        SuiteSpec(
+            name="native-metal-core-runtime",
+            group="native-metal",
+            command=("make", "-j1", "test-native-core-runtime"),
+            description="Standalone Native Metal core runtime orchestrator offline suite",
+            uses_make=True,
         ),
         # -------------------------------------------------------------------
         # Group: render (Native Render G0/G0.5/G1/G2 & Display offline suites)
@@ -271,6 +414,7 @@ def build_suite_catalog() -> List[SuiteSpec]:
         SuiteSpec(
             name="render-compile-checks",
             group="render",
+            extra_groups=("native-metal",),
             command=(
                 "make",
                 "-j1",
@@ -287,6 +431,7 @@ def build_suite_catalog() -> List[SuiteSpec]:
         SuiteSpec(
             name="render-native-g0-g05",
             group="render",
+            extra_groups=("native-metal",),
             command=("make", "-j1", "test-native-render-g0", "test-native-render-g05"),
             description="Native Render G0 & G0.5 offline suites and live-refusal gate",
             uses_make=True,
@@ -294,13 +439,25 @@ def build_suite_catalog() -> List[SuiteSpec]:
         SuiteSpec(
             name="render-native-g1",
             group="render",
-            command=("make", "-j1", "test-native-render-g1-plan", "test-native-render-g1-runtime"),
-            description="Native Render G1 multi-layer compositor plan & runtime offline suites",
+            extra_groups=("native-metal",),
+            command=(
+                "make",
+                "-j1",
+                "check-native-render-g1-plan-compile",
+                "test-native-render-g1-plan",
+                "check-native-render-g1-runtime-compile",
+                "test-native-render-g1-runtime",
+                "check-native-render-g1-compositor-compile",
+                "test-native-render-g1-compositor",
+                "test-metal-native-render-g1-compositor-probe",
+            ),
+            description="Native Render G1 plan, runtime, compositor/shadow-diff & probe offline suites",
             uses_make=True,
         ),
         SuiteSpec(
             name="render-native-g2",
             group="render",
+            extra_groups=("native-metal",),
             command=(
                 "make",
                 "-j1",
@@ -320,14 +477,33 @@ def build_suite_catalog() -> List[SuiteSpec]:
             uses_make=True,
         ),
         # -------------------------------------------------------------------
+        # Group: winsys (Darwin RADV winsys + resilience/hang diagnostics, PR #137)
+        # -------------------------------------------------------------------
+        SuiteSpec(
+            name="winsys-compile-and-resilience",
+            group="winsys",
+            command=(
+                "make",
+                "-j1",
+                "check-winsys-compile",
+                "test-winsys-resilience-hang-diag",
+            ),
+            description="RADV winsys compile check + context resilience / GPU hang diagnostics suite",
+            uses_make=True,
+        ),
+        # -------------------------------------------------------------------
         # Group: vcn (VCN 4.0.2, VideoToolbox & browser media offline suites)
         # -------------------------------------------------------------------
         SuiteSpec(
             name="vcn-core-offline",
             group="vcn",
             command=("make", "-j1", "test-vcn"),
-            description="VCN 4.0.2 decoder/encoder/ring/VM offline C++ suites",
+            description=(
+                "VCN 4.0.2 decoder/encoder/ring/VM offline C++ suites "
+                "(incl. PR #139 test_phx_av1_vp9_hardening)"
+            ),
             uses_make=True,
+            timeout_s=600,
         ),
         SuiteSpec(
             name="vcn-vt-offline",
@@ -335,6 +511,7 @@ def build_suite_catalog() -> List[SuiteSpec]:
             command=("make", "-j1", "test-vt"),
             description="libphxvcnvt Darwin VideoToolbox offline & fail-closed suites",
             uses_make=True,
+            timeout_s=900,
         ),
         SuiteSpec(
             name="vcn-browser-and-bundle",
@@ -372,6 +549,7 @@ def build_suite_catalog() -> List[SuiteSpec]:
             ),
             description="NMTrust policy, file safety, HW profiles, ctx recovery & SMCPhx suites",
             uses_make=True,
+            timeout_s=420,
         ),
         SuiteSpec(
             name="security-ctl-ai-audit",
@@ -411,8 +589,19 @@ def build_suite_catalog() -> List[SuiteSpec]:
             uses_make=False,
         ),
         SuiteSpec(
+            name="security-wave6-staging",
+            group="security",
+            command=("make", "-j1", "test-wave6-staging"),
+            description=(
+                "Wave 6 staging checker unit suite + verify_wave6_staging.py "
+                "synthetic-fixture dry-run self-check (offline, zero mutations)"
+            ),
+            uses_make=True,
+        ),
+        SuiteSpec(
             name="privacy-audit",
             group="security",
+            extra_groups=("privacy",),
             command=(py, "-B", ".github/scripts/privacy_audit.py"),
             description="Repository-wide privacy & IP leak gate (must report 0 violations)",
             uses_make=False,
@@ -444,6 +633,9 @@ def validate_catalog_offline_only(suites: Sequence[SuiteSpec]) -> None:
                 raise ValueError(
                     f"Suite {suite.name!r} contains forbidden live/mutating token {token!r}"
                 )
+        for grp in suite_groups(suite):
+            if grp not in VALID_GROUPS:
+                raise ValueError(f"Suite {suite.name!r} references unknown group {grp!r}")
 
 
 def select_suites(
@@ -459,7 +651,7 @@ def select_suites(
         unknown = wanted - set(VALID_GROUPS)
         if unknown:
             raise ValueError(f"Unknown group(s): {', '.join(sorted(unknown))}")
-        selected = [s for s in catalog if s.group in wanted]
+        selected = [s for s in catalog if any(g in wanted for g in suite_groups(s))]
 
     if only:
         wanted_names = set(only)
@@ -475,6 +667,17 @@ def select_suites(
 def _tail_lines(text: str, max_lines: int = 20) -> List[str]:
     lines = [ln for ln in text.splitlines() if ln.strip()]
     return lines[-max_lines:]
+
+
+def _kill_process_group(proc: subprocess.Popen[str]) -> None:
+    """Kill a timed-out suite together with every descendant (no orphan compilers)."""
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except OSError:
+        try:
+            proc.kill()
+        except OSError:
+            pass
 
 
 def execute_suite(
@@ -496,6 +699,7 @@ def execute_suite(
         return {
             "name": suite.name,
             "group": suite.group,
+            "groups": list(suite_groups(suite)),
             "description": suite.description,
             "command": wrapped,
             "command_str": cmd_display,
@@ -507,25 +711,37 @@ def execute_suite(
         }
 
     run_env = build_sanitized_env(env)
-    t0 = time.monotonic()
 
     def _invoke() -> Dict[str, Any]:
+        t0 = time.monotonic()
         try:
-            proc = subprocess.run(
+            proc = subprocess.Popen(
                 wrapped,
                 cwd=str(repo_root),
                 env=run_env,
-                capture_output=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 text=True,
-                timeout=effective_timeout,
-                check=False,
+                start_new_session=True,
             )
+            try:
+                stdout, stderr = proc.communicate(timeout=effective_timeout)
+            except subprocess.TimeoutExpired:
+                _kill_process_group(proc)
+                try:
+                    stdout, stderr = proc.communicate(timeout=5)
+                except subprocess.TimeoutExpired:
+                    stdout, stderr = "", ""
+                raise subprocess.TimeoutExpired(
+                    wrapped, effective_timeout, output=stdout, stderr=stderr
+                )
             dt = round(time.monotonic() - t0, 3)
-            combined = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
+            combined = (stdout or "") + ("\n" + stderr if stderr else "")
             status = "PASS" if proc.returncode == 0 else "FAIL"
             return {
                 "name": suite.name,
                 "group": suite.group,
+                "groups": list(suite_groups(suite)),
                 "description": suite.description,
                 "command": wrapped,
                 "command_str": cmd_display,
@@ -537,11 +753,12 @@ def execute_suite(
             }
         except subprocess.TimeoutExpired as exc:
             dt = round(time.monotonic() - t0, 3)
-            out_s = (exc.stdout or "") if isinstance(exc.stdout, str) else ""
-            err_s = (exc.stderr or "") if isinstance(exc.stderr, str) else ""
+            out_s = exc.stdout if isinstance(exc.stdout, str) else ""
+            err_s = exc.stderr if isinstance(exc.stderr, str) else ""
             return {
                 "name": suite.name,
                 "group": suite.group,
+                "groups": list(suite_groups(suite)),
                 "description": suite.description,
                 "command": wrapped,
                 "command_str": cmd_display,
@@ -556,6 +773,7 @@ def execute_suite(
             return {
                 "name": suite.name,
                 "group": suite.group,
+                "groups": list(suite_groups(suite)),
                 "description": suite.description,
                 "command": wrapped,
                 "command_str": cmd_display,
@@ -598,6 +816,7 @@ def run_ci(
                 results_by_name[suite.name] = {
                     "name": suite.name,
                     "group": suite.group,
+                    "groups": list(suite_groups(suite)),
                     "description": suite.description,
                     "command": wrap_with_nice(suite.command, nice_level=nice_level),
                     "command_str": " ".join(

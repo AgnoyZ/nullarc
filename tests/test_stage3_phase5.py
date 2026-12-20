@@ -580,7 +580,12 @@ class MakefileTests(unittest.TestCase):
         compile_target = compile_target[:compile_target.index("\n\n")]
         self.assertIn("nvmtl_air_nir_loader.c", compile_target)
         self.assertIn("nvmtl_pm4_gfx11_tex.c", compile_target)
-        self.assertIn("8 translation units", compile_target)
+        # The compile check grows with each native-compute TU; verify the declared
+        # count matches the actual number of -fsyntax-only recipe lines instead of
+        # pinning an obsolete literal.
+        syntax_count = compile_target.count("-fsyntax-only")
+        self.assertGreaterEqual(syntax_count, 8)
+        self.assertIn(f"{syntax_count} translation units", compile_target)
 
     def test_dylib_and_dry_run_targets_skip_with_exit_zero_without_mesa(self):
         for target in ("stage3-air-nir-dylib", "stage3-air-nir-phase5-dry-run"):
